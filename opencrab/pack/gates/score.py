@@ -21,6 +21,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from opencrab.pack.gates.chunk_bindings import chunk_binding_violations
 from opencrab.pack.jsonl_io import iter_jsonl
 
 NSPACES = ["subject", "community", "policy", "claim", "concept",
@@ -156,9 +157,9 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
         if c.get("document_id") not in res_ids:
             viol += 1
             details.append(f"chunk doc_id≠resource {c['id'][:8]}")
-        if c["id"] not in ev_ids:
-            viol += 1
-            details.append(f"chunk id≠evidence {c['id'][:8]}")
+    binding_violations = chunk_binding_violations(nodes, chunks)
+    viol += len(binding_violations)
+    details.extend(binding_violations)
     # evidence_index 연속성 (없으면 미인덱싱으로 위반 처리)
     by_src = defaultdict(list)
     missing_idx = 0

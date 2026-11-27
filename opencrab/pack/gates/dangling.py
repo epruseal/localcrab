@@ -8,9 +8,11 @@
 초록인데 결함이 남는다:
 
   · dangling  — 모든 엣지의 `source_id`/`target_id` 가 `nodes.jsonl` 의 id 집합에 있다
-  · evidence  — `space == "evidence"` 노드 수 == `chunks.jsonl` 줄 수.
-                증분 누적 팩처럼 `evidence < chunks` 가 **태생인** 팩은 `ev_lt_ok=True`
-                로 완화한다(초과는 그래도 위반이다 — 완화는 한쪽 방향뿐이다).
+  - 청크는 고유 id로 evidence, claim, policy 노드에 붙는다.
+    evidence 노드는 같은 id의 청크를 갖는다.
+    claim과 policy 청크는 metadata 공간과 검색 앵커가 노드와 일치해야 한다.
+  - `ev_lt_ok=True`는 기존 evidence 수 <= 청크 수 판정을 사용한다.
+    이 레거시 모드는 청크 결속을 검사하지 않는다.
 
 **판정만 하고 출력하지 않는다.** 어느 팩을 검사할지, 어떤 팩을 완화할지, 결과를 어떻게
 보여줄지는 전부 호출자의 정책이다.
@@ -20,6 +22,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from opencrab.pack.gates.chunk_bindings import chunk_binding_violations
 from opencrab.pack.jsonl_io import iter_jsonl, jsonl_exists
 
 # 정본 키. 이 세 값이 이 모듈의 존재 이유다 — 추측 키로 인라인 점검하면 오탐이 난다.
@@ -44,21 +47,28 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
     if not (jsonl_exists(nfile) and jsonl_exists(efile)):
         return None
 
-    ids = load_ids(nfile)
-    n_ev = sum(1 for row in iter_jsonl(nfile) if row.get("space") == "evidence")
+    nodes = list(iter_jsonl(nfile))
+    ids = {row[NODE_ID] for row in nodes}
+    n_ev = sum(1 for row in nodes if row.get("space") == "evidence")
     n_edge = dangling = 0
     for e in iter_jsonl(efile):
         n_edge += 1
         if e[EDGE_SRC] not in ids or e[EDGE_TGT] not in ids:
             dangling += 1
-    n_chunk = sum(1 for _ in iter_jsonl(cfile, missing_ok=True))
+    chunks = list(iter_jsonl(cfile, missing_ok=True))
+    n_chunk = len(chunks)
 
-    ev_ok = (n_ev <= n_chunk) if ev_lt_ok else (n_ev == n_chunk)
     reasons: list[str] = []
     if dangling:
         reasons.append("dangling>0")
-    if not ev_ok:
-        reasons.append(f"evidence{'<=' if ev_lt_ok else '=='}chunks 위반")
+    if ev_lt_ok:
+        if n_ev > n_chunk:
+            reasons.append("evidence<=chunks 위반")
+    else:
+        violations = chunk_binding_violations(nodes, chunks)
+        if violations and n_ev != n_chunk:
+            reasons.append("evidence==chunks 위반")
+        reasons.extend(violations)
     return {
         "ok": not reasons,
         "nodes": len(ids),

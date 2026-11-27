@@ -670,6 +670,23 @@ chroma 삭제 뒤 생존, 대조군).
 
 ## 호출자가 반드시 아는 계약 — `gates/score.py`
 
+### 청크 본문은 evidence와 claim 및 policy 노드에 붙인다
+
+`gates.score`와 `gates.dangling`의 기본 경로는 청크 id의 유일성과 같은 팩 입력의 노드 결속을 검사한다.
+evidence 노드는 같은 id의 청크를 가져야 한다. 청크가 없는 evidence는 참조 무결성 감점 대상이다.
+claim과 policy 노드도 같은 id의 본문 청크를 가질 수 있다.
+이 청크는 metadata의 `space`가 노드 공간과 같아야 한다.
+노드 타입의 실제 적재 공간도 같아야 하며 검색용 `metadata.node_id`가 다른 앵커를 가리키면 안 된다.
+규칙 id는 비어 있지 않은 문자열이어야 한다.
+같은 규칙 id의 노드 행은 타입과 중첩 키 순서를 보존한 JSON 표현이 같을 때만 반복으로 허용한다.
+
+`gates.score`의 resource `document_id` 검사와 `evidence_index` 연속성 검사는 이 본문 청크에도 적용된다.
+규칙 본문은 근거를 대체하지 않으므로 근거 추적성은 기존 evidence 연결로 판정한다.
+`gates.dangling(..., ev_lt_ok=True)`는 기존 evidence 수와 청크 수의 단방향 개수 판정을 유지한다.
+이 레거시 완화 경로는 청크 결속을 검사하지 않는다.
+
+재현: `python -m pytest tests/test_pack_gates_score.py tests/test_pack_gates_dangling.py`.
+
 ### 소스 커버리지(3번 항목)는 `document_id` 검증형 폴백을 쓴다
 
 청크의 `source`가 결측(`None`)이거나 빈 문자열이면 **절대 그대로 계수하지 않는다.**

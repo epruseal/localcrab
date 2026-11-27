@@ -172,3 +172,94 @@ class TestMissingFileIsNotAVerdict:
         (d / f"{present}.jsonl").write_text(
             "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
         assert check_pack(d) is None, f"{present} 만 있는데 판정을 냈다 — 검사 불가여야 한다"
+
+
+class TestRuleNodeChunks716:
+    @staticmethod
+    def rows(space="claim"):
+        nodes = [_n("r", "resource"), _n("rule", space), _n("proof", "evidence")]
+        chunks = [
+            {"id": "rule", "document_id": "r", "text": "rule body",
+             "metadata": {"space": space, "evidence_index": 1}},
+            {"id": "proof", "document_id": "r", "text": "proof body",
+             "metadata": {"evidence_index": 2}},
+        ]
+        return nodes, chunks
+
+    @pytest.mark.parametrize("space", ["claim", "policy"])
+    def test_rule_body_is_bound_to_its_node(self, tmp_path, space):
+        nodes, chunks = self.rows(space)
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is True
+
+    @pytest.mark.parametrize("fault", [
+        "orphan", "duplicate", "missing-proof", "concept", "space", "missing-space",
+        "null-meta", "string-meta", "redirect", "list-redirect", "type-override",
+    ])
+    def test_bad_binding_is_rejected(self, tmp_path, fault):
+        nodes, chunks = self.rows()
+        if fault == "orphan":
+            chunks[0]["id"] = "ghost"
+        elif fault == "duplicate":
+            chunks.append(dict(chunks[0], metadata={"space": "claim", "evidence_index": 3}))
+        elif fault == "missing-proof":
+            chunks.pop()
+        elif fault == "concept":
+            nodes[1]["space"] = chunks[0]["metadata"]["space"] = "concept"
+        elif fault == "space":
+            chunks[0]["metadata"]["space"] = "policy"
+        elif fault == "missing-space":
+            chunks[0]["metadata"].pop("space")
+        elif fault == "null-meta":
+            chunks[0]["metadata"] = None
+        elif fault == "string-meta":
+            chunks[0]["metadata"] = "claim"
+        elif fault == "redirect":
+            chunks[0]["metadata"]["node_id"] = "ghost"
+        elif fault == "list-redirect":
+            chunks[0]["metadata"]["node_id"] = []
+        elif fault == "type-override":
+            nodes[1]["node_type"] = "AdminRule"
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is False
+
+    @pytest.mark.parametrize("node_id", [None, "", False, 0, "rule"])
+    def test_matching_or_falsy_display_id_keeps_rule_anchor(self, tmp_path, node_id):
+        nodes, chunks = self.rows()
+        chunks[0]["metadata"]["node_id"] = node_id
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is True
+
+    @pytest.mark.parametrize("detail_pair", [(True, 1), (1, 1.0),
+        ({"a": 1, "b": 2}, {"b": 2, "a": 1})])
+    def test_same_python_value_does_not_hide_conflicting_nodes(self, tmp_path, detail_pair):
+        import copy
+        nodes, chunks = self.rows()
+        nodes[1]["properties"] = {"detail": detail_pair[0]}
+        duplicate = copy.deepcopy(nodes[1])
+        duplicate["properties"]["detail"] = detail_pair[1]
+        assert duplicate == nodes[1]
+        nodes.append(duplicate)
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is False
+
+    def test_identical_node_repeat_is_allowed(self, tmp_path):
+        nodes, chunks = self.rows()
+        nodes.append(dict(nodes[1]))
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is True
+
+    @pytest.mark.parametrize("ident", [7, ""])
+    def test_rule_id_must_be_a_nonempty_string(self, tmp_path, ident):
+        nodes, chunks = self.rows()
+        nodes[1]["id"] = chunks[0]["id"] = ident
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is False
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_conflicting_node_spaces_are_not_last_row_wins(self, tmp_path, reverse):
+        nodes, chunks = self.rows()
+        conflicting = _n("rule", "resource")
+        nodes.insert(0, conflicting) if reverse else nodes.append(conflicting)
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is False

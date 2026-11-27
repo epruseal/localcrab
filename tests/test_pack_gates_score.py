@@ -405,25 +405,25 @@ def _fx_trace_policy_unlinked():
 
 
 def _fx_one_violation():
-    return _base(), [_ge("d1", "claim0", "ghost")], []
+    return _base(evidence=0), [_ge("d1", "claim0", "ghost")], []
 
 
 def _fx_two_violations():
     """양끝 모두 미존재 = 2건. 1건 픽스처와 함께 **감점 계수 3** 을 결정한다."""
-    return _base(), [_ge("d1", "ghost1", "ghost2")], []
+    return _base(evidence=0), [_ge("d1", "ghost1", "ghost2")], []
 
 
 def _fx_dangling_source():
     """src 미존재 분기(위반 상세 메시지)를 지나게 한다."""
-    return _base(), [_ge("g1", "ghost", "evidence0"),
+    return _base(evidence=0), [_ge("g1", "ghost", "claim1"),
                      _ge("c1", "claim0", "resource0", "CITES")], []
 
 
 def _fx_chunk_anchor_violations():
-    """document_id 가 resource 아님 + id 가 evidence 아님 = 2건."""
+    """resource 참조와 노드 결속 오류를 각각 검사한다."""
     chunks = [{"id": "notevidence", "document_id": "notaresource", "source": "s",
                "metadata": {"evidence_index": 1}}]
-    return _base(), [], chunks
+    return _base(evidence=0), [], chunks
 
 
 def _fx_index_zero_based():
@@ -464,7 +464,7 @@ def _fx_balance_69():
 
 def _fx_six_violations():
     """위반 6건 -> 15-18 이 음수. 0 하한이 없으면 참조 무결성이 음수 점수가 된다."""
-    return _base(), [_ge(f"d{i}", f"ghostA{i}", f"ghostB{i}") for i in range(3)], []
+    return _base(evidence=0), [_ge(f"d{i}", f"ghostA{i}", f"ghostB{i}") for i in range(3)], []
 
 
 def _fx_one_resource_covered():
@@ -490,73 +490,73 @@ def _fx_mixed_edge_keys():
 # (축 이름, 픽스처, 기대 sections, 기대 total, 이 행이 무엇을 결정하는가)
 GRID = [
     ("base", _fx_base,
-     {"space": 25, "balance": 10, "source": 0, "trace": 0, "integrity": 15, "scale": 1}, 51,
+     {'space': 25, 'balance': 10, 'source': 0, 'trace': 0, 'integrity': 3, 'scale': 1}, 39,
      "기준선. 이 행이 흔들리면 나머지 행의 델타 해석이 전부 무의미해진다"),
     ("empty-space-costs-8", _fx_empty_space,
-     {"space": 17, "balance": 10, "source": 0, "trace": 0, "integrity": 15, "scale": 1}, 43,
+     {'space': 17, 'balance': 10, 'source': 0, 'trace': 0, 'integrity': 3, 'scale': 1}, 31,
      "빈 space 감점 = 8"),
     ("sparse-space-costs-3", _fx_sparse_space,
-     {"space": 22, "balance": 10, "source": 0, "trace": 0, "integrity": 15, "scale": 1}, 48,
+     {'space': 22, 'balance': 10, 'source': 0, 'trace': 0, 'integrity': 3, 'scale': 1}, 36,
      "노드 3개 미만 space 감점 = 3, 그리고 그 경계가 '<3'"),
     ("balance-threshold-is-inclusive-60", _fx_balance_at_threshold,
-     {"space": 25, "balance": 10, "source": 0, "trace": 0, "integrity": 15, "scale": 1}, 51,
+     {'space': 25, 'balance': 10, 'source': 0, 'trace': 0, 'integrity': 3, 'scale': 1}, 39,
      "균형 임계 0.60 이고 비교가 `<=` (`<` 이면 여기서 감점이 난다)"),
     ("balance-slope-is-50", _fx_balance_over_threshold,
-     {"space": 25, "balance": 8, "source": 0, "trace": 0, "integrity": 15, "scale": 1}, 49,
+     {'space': 25, 'balance': 8, 'source': 0, 'trace': 0, 'integrity': 0, 'scale': 1}, 34,
      "임계 0.60 + 기울기 50. 임계가 0.65 면 10, 기울기가 30 이면 9 가 된다"),
     ("coverage-is-capped-at-one", _fx_coverage_over_one,
      {"space": 25, "balance": 10, "source": 20, "trace": 0, "integrity": 15, "scale": 1}, 71,
      "`min(1.0, ...)` 상한. 없으면 s3=40 이고 total 이 100 을 넘는다"),
     ("coverage-rounds-not-truncates", _fx_coverage_round_half,
-     {"space": 25, "balance": 10, "source": 18, "trace": 0, "integrity": 15, "scale": 1}, 69,
+     {'space': 25, 'balance': 10, 'source': 18, 'trace': 0, 'integrity': 12, 'scale': 1}, 66,
      "17.5 -> 18. `int` 면 17"),
     ("trace-threshold-is-90", _fx_trace_875,
-     {"space": 25, "balance": 10, "source": 0, "trace": 19, "integrity": 15, "scale": 1}, 70,
+     {'space': 25, 'balance': 10, 'source': 0, 'trace': 19, 'integrity': 3, 'scale': 1}, 58,
      "추적 임계 0.90. 0.85 면 87.5% 가 만점이 된다"),
     ("trace-full-credit-is-20", _fx_trace_full,
-     {"space": 25, "balance": 10, "source": 0, "trace": 20, "integrity": 15, "scale": 1}, 71,
+     {'space': 25, 'balance': 10, 'source': 0, 'trace': 20, 'integrity': 3, 'scale': 1}, 59,
      "만점 분기의 상수 20. 이 행이 없으면 20->21 변이가 격자를 통과한다(실증됨)"),
     ("trace-interior-point-55pct", _fx_trace_interior,
-     {"space": 25, "balance": 10, "source": 0, "trace": 12, "integrity": 15, "scale": 1}, 63,
+     {'space': 25, 'balance': 10, 'source': 0, 'trace': 12, 'integrity': 3, 'scale': 1}, 51,
      "임계도 만점도 아닌 구간 내부. 두 점만으로는 구간이 안 닫힌다"),
     ("trace-includes-policy", _fx_trace_policy_unlinked,
-     {"space": 25, "balance": 10, "source": 0, "trace": 17, "integrity": 15, "scale": 1}, 68,
+     {'space': 25, 'balance': 10, 'source': 0, 'trace': 17, 'integrity': 3, 'scale': 1}, 56,
      "추적 대상 = claim·lever·outcome·**policy**. policy 가 빠지면 만점"),
     ("integrity-deducts-3-per-violation", _fx_one_violation,
-     {"space": 25, "balance": 10, "source": 0, "trace": 0, "integrity": 12, "scale": 1}, 48,
+     {'space': 17, 'balance': 10, 'source': 0, 'trace': 0, 'integrity': 12, 'scale': 1}, 40,
      "위반 1건 -> 15-3"),
     ("integrity-scales-linearly", _fx_two_violations,
-     {"space": 25, "balance": 10, "source": 0, "trace": 0, "integrity": 9, "scale": 1}, 45,
+     {'space': 17, 'balance': 10, 'source': 0, 'trace': 0, 'integrity': 9, 'scale': 1}, 37,
      "위반 2건 -> 15-6. 1건 행과 묶여 계수가 3 임을 확정한다"),
     ("dangling-source-counts", _fx_dangling_source,
-     {"space": 25, "balance": 10, "source": 0, "trace": 0, "integrity": 12, "scale": 1}, 48,
+     {'space': 17, 'balance': 10, 'source': 0, 'trace': 0, 'integrity': 12, 'scale': 1}, 40,
      "src 미존재도 위반. 동시에 claim->resource 가 추적 점수를 못 얻는 것도 확인"),
     ("chunk-anchors-count-separately", _fx_chunk_anchor_violations,
-     {"space": 25, "balance": 10, "source": 5, "trace": 0, "integrity": 9, "scale": 1}, 50,
-     "document_id≠resource 와 id≠evidence 는 **각각** 1건"),
+     {'space': 17, 'balance': 10, 'source': 5, 'trace': 0, 'integrity': 9, 'scale': 1}, 42,
+     "document_id의 resource 참조와 청크의 노드 결속을 각각 센다"),
     ("evidence-index-is-one-based", _fx_index_zero_based,
-     {"space": 25, "balance": 10, "source": 5, "trace": 0, "integrity": 12, "scale": 1}, 53,
+     {'space': 25, 'balance': 10, 'source': 5, 'trace': 0, 'integrity': 6, 'scale': 1}, 47,
      "0-based 는 불연속. 연속성 기준이 `range(1, n+1)`"),
     ("missing-index-counts-once-per-pack", _fx_index_missing_three,
-     {"space": 25, "balance": 10, "source": 5, "trace": 0, "integrity": 12, "scale": 1}, 53,
+     {'space': 25, 'balance': 10, 'source': 5, 'trace': 0, 'integrity': 9, 'scale': 1}, 50,
      "미부여 3건이어도 감점은 1건분. 건당이면 s5=6"),
     ("index-order-does-not-matter", _fx_index_out_of_order,
-     {"space": 25, "balance": 10, "source": 5, "trace": 0, "integrity": 15, "scale": 1}, 56,
+     {'space': 25, 'balance': 10, 'source': 5, 'trace': 0, 'integrity': 9, 'scale': 1}, 50,
      "연속성은 **집합**의 성질. `sorted` 가 빠지면 도착 순서가 위반이 된다"),
     ("scores-floor-at-zero", _fx_single_non_evidence,
-     {"space": 0, "balance": 0, "source": 0, "trace": 0, "integrity": 15, "scale": 1}, 16,
+     {'space': 0, 'balance': 0, 'source': 0, 'trace': 0, 'integrity': 3, 'scale': 1}, 4,
      "s1·s2 의 0 하한, 그리고 `total_ne = max(1, ...)` 의 1"),
     ("balance-slope-is-exactly-50", _fx_balance_69,
-     {"space": 25, "balance": 6, "source": 0, "trace": 0, "integrity": 15, "scale": 1}, 47,
+     {'space': 25, 'balance': 6, 'source': 0, 'trace': 0, 'integrity': 3, 'scale': 1}, 35,
      "69% 는 기울기 50 이면 6, 51 이면 5. 반올림 경계를 넘는 점"),
     ("integrity-floors-at-zero", _fx_six_violations,
-     {"space": 25, "balance": 10, "source": 0, "trace": 0, "integrity": 0, "scale": 1}, 36,
+     {'space': 17, 'balance': 10, 'source': 0, 'trace': 0, 'integrity': 0, 'scale': 1}, 28,
      "위반 6건 -> 15-18 이 음수. 하한이 없으면 음수 점수가 나온다"),
     ("expected-sources-floor-is-one", _fx_one_resource_covered,
-     {"space": 22, "balance": 10, "source": 20, "trace": 0, "integrity": 15, "scale": 1}, 68,
+     {'space': 22, 'balance': 10, 'source': 20, 'trace': 0, 'integrity': 6, 'scale': 1}, 59,
      "`max(1, len(res_ids))` 의 1. 2 면 커버리지가 절반이 된다"),
     ("canonical-edge-keys-win", _fx_mixed_edge_keys,
-     {"space": 25, "balance": 10, "source": 0, "trace": 1, "integrity": 15, "scale": 1}, 52,
+     {'space': 25, 'balance': 10, 'source': 0, 'trace': 1, 'integrity': 3, 'scale': 1}, 40,
      "정규 키가 있으면 대량 import 키로 덮지 않는다(`and`, 그리고 키 이름 자체)"),
 ]
 
@@ -669,7 +669,7 @@ class TestViolationDetailsAreReported:
         (_fx_dangling_source, "edge src 미존재"),
         (_fx_one_violation, "edge tgt 미존재"),
         (_fx_chunk_anchor_violations, "chunk doc_id≠resource"),
-        (_fx_chunk_anchor_violations, "chunk id≠evidence"),
+        (_fx_chunk_anchor_violations, "chunk id≠node"),
         (_fx_index_missing_three, "evidence_index 미부여 3건"),
         (_fx_index_zero_based, "evidence_index 불연속"),
     ], ids=["edge-src", "edge-tgt", "chunk-doc", "chunk-id",
@@ -730,7 +730,7 @@ class TestBulkImportEdgeKeysAreNormalized:
 
         assert r_alt["sections"] == r_canon["sections"], (
             "from_id/to_id/relation 을 못 읽었다 — 이 포맷의 팩이 통째로 오판된다")
-        assert r_alt["sections"]["trace"] == 19 and r_alt["sections"]["integrity"] == 15
+        assert r_alt["sections"]["trace"] == 19 and r_alt["sections"]["integrity"] == 3
 
 
 class TestStructKeySetIsExactlyNine:
@@ -867,7 +867,7 @@ class TestGapMessagesStayBounded:
         chunks = [{"id": self.LONG_ID, "document_id": "notaresource", "source": "s",
                    "metadata": {"evidence_index": 1}}]
         r = grade_pack(_pack(tmp_path / "t-chunk", _base(), [], chunks))
-        self._assert_truncated(r, ["chunk doc_id≠resource ", "chunk id≠evidence "])
+        self._assert_truncated(r, ["chunk doc_id≠resource ", "chunk id≠node "])
 
 
 class TestReportRendersTheGapList:
@@ -1091,3 +1091,94 @@ class TestIntegrityToleratesNullMetadataAndMissingSource:
         ]
         r = grade_pack(_pack(tmp_path / "orphan-src", nodes, [], chunks))
         assert not any("evidence_index 불연속" in g for g in r["gaps"]), r["gaps"]
+
+
+class TestRuleNodeChunks716:
+    @staticmethod
+    def rows(space="claim"):
+        nodes = [_n("r", "resource"), _n("rule", space), _n("proof", "evidence")]
+        chunks = [
+            {"id": "rule", "document_id": "r", "text": "rule body",
+             "metadata": {"space": space, "evidence_index": 1}},
+            {"id": "proof", "document_id": "r", "text": "proof body",
+             "metadata": {"evidence_index": 2}},
+        ]
+        return nodes, chunks
+
+    @pytest.mark.parametrize("space", ["claim", "policy"])
+    def test_rule_body_is_bound_to_its_node(self, tmp_path, space):
+        nodes, chunks = self.rows(space)
+        result = grade_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["sections"]["integrity"] == 15
+
+    @pytest.mark.parametrize("fault", [
+        "orphan", "duplicate", "missing-proof", "concept", "space", "missing-space",
+        "null-meta", "string-meta", "redirect", "list-redirect", "type-override",
+    ])
+    def test_bad_binding_is_rejected(self, tmp_path, fault):
+        nodes, chunks = self.rows()
+        if fault == "orphan":
+            chunks[0]["id"] = "ghost"
+        elif fault == "duplicate":
+            chunks.append(dict(chunks[0], metadata={"space": "claim", "evidence_index": 3}))
+        elif fault == "missing-proof":
+            chunks.pop()
+        elif fault == "concept":
+            nodes[1]["space"] = chunks[0]["metadata"]["space"] = "concept"
+        elif fault == "space":
+            chunks[0]["metadata"]["space"] = "policy"
+        elif fault == "missing-space":
+            chunks[0]["metadata"].pop("space")
+        elif fault == "null-meta":
+            chunks[0]["metadata"] = None
+        elif fault == "string-meta":
+            chunks[0]["metadata"] = "claim"
+        elif fault == "redirect":
+            chunks[0]["metadata"]["node_id"] = "ghost"
+        elif fault == "list-redirect":
+            chunks[0]["metadata"]["node_id"] = []
+        elif fault == "type-override":
+            nodes[1]["node_type"] = "AdminRule"
+        result = grade_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["sections"]["integrity"] < 15
+
+    @pytest.mark.parametrize("node_id", [None, "", False, 0, "rule"])
+    def test_matching_or_falsy_display_id_keeps_rule_anchor(self, tmp_path, node_id):
+        nodes, chunks = self.rows()
+        chunks[0]["metadata"]["node_id"] = node_id
+        result = grade_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["sections"]["integrity"] == 15
+
+    @pytest.mark.parametrize("detail_pair", [(True, 1), (1, 1.0),
+        ({"a": 1, "b": 2}, {"b": 2, "a": 1})])
+    def test_same_python_value_does_not_hide_conflicting_nodes(self, tmp_path, detail_pair):
+        import copy
+        nodes, chunks = self.rows()
+        nodes[1]["properties"] = {"detail": detail_pair[0]}
+        duplicate = copy.deepcopy(nodes[1])
+        duplicate["properties"]["detail"] = detail_pair[1]
+        assert duplicate == nodes[1]
+        nodes.append(duplicate)
+        result = grade_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["sections"]["integrity"] < 15
+
+    def test_identical_node_repeat_is_allowed(self, tmp_path):
+        nodes, chunks = self.rows()
+        nodes.append(dict(nodes[1]))
+        result = grade_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["sections"]["integrity"] == 15
+
+    @pytest.mark.parametrize("ident", [7, ""])
+    def test_rule_id_must_be_a_nonempty_string(self, tmp_path, ident):
+        nodes, chunks = self.rows()
+        nodes[1]["id"] = chunks[0]["id"] = ident
+        result = grade_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["sections"]["integrity"] < 15
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_conflicting_node_spaces_are_not_last_row_wins(self, tmp_path, reverse):
+        nodes, chunks = self.rows()
+        conflicting = _n("rule", "resource")
+        nodes.insert(0, conflicting) if reverse else nodes.append(conflicting)
+        result = grade_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["sections"]["integrity"] < 15
