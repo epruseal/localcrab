@@ -429,12 +429,16 @@ class TestBindingCounterexamples716:
     @pytest.mark.parametrize(("fault", "violates"), REFERENCE_FAULTS)
     def test_bad_reference_is_a_violation_not_an_exception(self, tmp_path, fault, violates):
         d = _pack(tmp_path, *_reference_case(fault))
+        # document_id는 score만 검사하므로 그것만 틀린 팩은 dangling 두 모드에서 통과한다.
+        score_only = fault in ("document-id-list-only", "document-id-bool-only")
         checked = not fault.startswith("document-id-") or fault == "document-id-bool-matches-int"
         checked = checked and fault not in ("evidence-index-mixed", "source-list")
         for ev_lt_ok in (False, True):
             result = check_pack(d, ev_lt_ok=ev_lt_ok)
             both_modes = fault.startswith("edge") or fault in (
                 "none", "unbound-node-list-id", "unlinked-claim-without-label")
+            if score_only:
+                assert result["ok"] is True, (fault, ev_lt_ok, result["reasons"])
             if checked and (ev_lt_ok is False or both_modes):
                 assert result["ok"] is not violates, (fault, ev_lt_ok, result["reasons"])
 

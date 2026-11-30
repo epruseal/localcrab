@@ -53,6 +53,10 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     chunks = load("chunks.jsonl")
     if not nodes:
         return None
+    # counts와 규모 항목은 base처럼 입력 행 수를 쓴다. 아래에서 떼어 내는 행도 센다.
+    counts = {"nodes": len(nodes), "edges": len(edges), "chunks": len(chunks)}
+    # 공간 분포, 균형, 미상 키, 보고서도 입력 객체 행을 센다. 참조 판정만 걸러진 행을 쓴다.
+    object_nodes = [n for n in nodes if isinstance(n, dict)]
     # id를 키로 쓰기 전에 문자열 id가 없는 노드 행과 객체가 아닌 행을 떼어 참조 무결성 위반으로 센다.
     nodes, unusable_nodes = split_unusable_nodes(nodes)
     edges, unusable_edges = split_rows(edges, "edge")
@@ -70,7 +74,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
 
     nid = {n["id"]: n for n in nodes}
     by_space = defaultdict(list)
-    for n in nodes:
+    for n in object_nodes:
         by_space[n['space']].append(n)
     res_ids = {n["id"] for n in nodes if n["space"] == "resource"}
     ev_ids  = {n["id"] for n in nodes if n["space"] == "evidence"}
@@ -93,7 +97,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     line(f"1. 9-space 커버리지     : {s1}/25   ({ {sp:len(by_space.get(sp,[])) for sp in NSPACES} })")
 
     # ── 2. 공간 균형 (10) — evidence 제외 ──
-    non_ev = [n for n in nodes if n["space"] != "evidence"]
+    non_ev = [n for n in object_nodes if n["space"] != "evidence"]
     sp_cnt = Counter(n["space"] for n in non_ev)
     total_ne = max(1, len(non_ev))
     # **비-evidence 가 하나도 없는 팩이 있다.** 그러면 `most_common(1)[0]` 이
@@ -218,7 +222,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     struct_keys = {"id", "workspace_id", "label", "node_type", "space",
                     "source_type", "created_at", "properties", "degree"}
     stray_keys = Counter()
-    for n in nodes:
+    for n in object_nodes:
         for k in n:
             if k not in struct_keys:
                 stray_keys[k] += 1
@@ -237,17 +241,20 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
 
     # ── 6. 규모/풍부도 (10) ──
     s6 = 10
-    for label, val, thr in [("nodes",len(nodes),250),("edges",len(edges),300),("chunks",len(chunks),120)]:
+    for label, val, thr in [("nodes",counts["nodes"],250),("edges",counts["edges"],300),("chunks",counts["chunks"],120)]:
         if val < thr:
             s6 -= 3
             gaps.append(f'[scale] {label}={val}(<{thr})')
     s6 = max(0, s6)
-    line(f"6. 규모/풍부도          : {s6}/10   (nodes={len(nodes)} edges={len(edges)} chunks={len(chunks)})")
+    line(f"6. 규모/풍부도          : {s6}/10   (nodes={counts['nodes']} edges={counts['edges']} chunks={counts['chunks']})")
 
     total = s1+s2+s3+s4+s5+s6
     line("─"*52)
-    types = (n.get("node_type") for n in nodes)
-    line(f"   node_type: {dict(Counter(t if is_hashable(t) else repr(t) for t in types))}")
+    types = [n.get("node_type") for n in object_nodes]
+    line(f"   node_type: {dict(Counter(t for t in types if is_hashable(t)))}")
+    unhashable_types = sum(1 for t in types if not is_hashable(t))
+    if unhashable_types:
+        line(f"   node_type 해시 불가 {unhashable_types}건")
     if gaps:
         line("\n[갭 목록]")
         for g in gaps:
@@ -259,5 +266,5 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
                      "trace": s4, "integrity": s5, "scale": s6},
         "report": report,
         "gaps": gaps,
-        "counts": {"nodes": len(nodes), "edges": len(edges), "chunks": len(chunks)},
+        "counts": counts,
     }

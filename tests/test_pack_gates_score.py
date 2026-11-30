@@ -1358,3 +1358,34 @@ class TestBindingCounterexamples716:
         report = grade_pack(_pack(tmp_path, nodes, edges, chunks))["report"]
         line = next(item for item in report if item.strip().startswith("node_type:"))
         assert ", 1: 1" in line and "'1': 1" in line
+
+    def test_counts_use_input_rows(self, tmp_path):
+        """잘못된 행을 판정에서 빼도 counts와 규모 항목은 base처럼 입력 행 수를 쓴다."""
+        nodes, edges, chunks = _reference_case("none")
+        nodes.append({**_n("x"), "id": 1})
+        edges.append(None)
+        chunks.append(None)
+        result = grade_pack(_pack(tmp_path, nodes, edges, chunks))
+        assert result["counts"] == {"nodes": len(nodes), "edges": len(edges), "chunks": len(chunks)}
+
+    def test_report_keeps_unhashable_node_types_apart(self, tmp_path):
+        """목록 node_type은 문자열 "[]"와 합치지 않고 따로 보고한다."""
+        nodes, edges, chunks = _reference_case("none")
+        nodes += [{**_n("c1"), "node_type": []}, {**_n("c2"), "node_type": "[]"}]
+        report = grade_pack(_pack(tmp_path, nodes, edges, chunks))["report"]
+        line = next(item for item in report if item.strip().startswith("node_type:"))
+        assert "'[]': 1" in line
+        assert any("해시 불가 1건" in item for item in report)
+
+    def test_distribution_sections_use_input_rows(self, tmp_path):
+        """잘못된 id의 행은 참조 판정에서만 빠진다. 공간 분포와 균형과 규모는 입력 행으로 센다."""
+        def sections(sub, ident):
+            nodes, edges, chunks = _reference_case("none")
+            for sp in ("subject", "community", "policy", "claim", "resource", "evidence", "lever", "outcome"):
+                nodes += [_n(f"{sp}{i}", sp) for i in range(3)]
+            nodes += [{**_n(f"c{i}"), "id": ident(i)} for i in range(3)]
+            return grade_pack(_pack(tmp_path / sub, nodes, edges, chunks))["sections"]
+        good, bad = sections("good", lambda i: f"c{i}"), sections("bad", lambda i: i + 1)
+        keys = ("space", "balance", "scale")
+        assert {k: bad[k] for k in keys} == {k: good[k] for k in keys}
+        assert bad["integrity"] < good["integrity"]
