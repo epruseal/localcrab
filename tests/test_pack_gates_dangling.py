@@ -453,3 +453,17 @@ class TestBindingCounterexamples716:
         result = check_pack(_pack(tmp_path, *_reference_case("concept-list-type")))
         assert result["ok"] is False
         assert "evidence==chunks 위반" not in result["reasons"]
+
+    @pytest.mark.parametrize("with_chunk", [False, True])
+    def test_counts_use_input_rows(self, tmp_path, with_chunk):
+        """잘못된 id의 행도 evidence 수와 nodes 수에 든다. 개수 판정은 입력 행 수로 한다."""
+        nodes = [{"id": 1, "label": "x", "node_type": "Concept", "space": "evidence"}]
+        chunks = [{"id": "ghost"}] if with_chunk else []
+        pack = _pack(tmp_path, nodes, [], chunks)
+        relaxed, default = check_pack(pack, ev_lt_ok=True), check_pack(pack)
+        for result in (relaxed, default):
+            assert result["ok"] is False
+            assert (result["nodes"], result["evidence"], result["chunks"]) == (1, 1, len(chunks))
+        assert ("evidence<=chunks 위반" in relaxed["reasons"]) is (not with_chunk)
+        if with_chunk:
+            assert "evidence==chunks 위반" not in default["reasons"]

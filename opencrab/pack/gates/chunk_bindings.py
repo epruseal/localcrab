@@ -46,6 +46,17 @@ def node_type_violations(nodes: list[dict]) -> list[str]:
             if not is_hashable(node.get("node_type", "Concept"))]
 
 
+def count_distinct_ids(rows: list) -> int:
+    """입력 행의 id 수를 base처럼 집합으로 센다.
+
+    id가 없거나 null이거나 해시할 수 없는 행과 객체가 아닌 행은 한 행씩 센다.
+    그래서 잘못된 행이 참조 판정에서 빠져도 입력 행 수는 줄지 않는다.
+    """
+    keyed = [row["id"] for row in rows
+             if isinstance(row, dict) and row.get("id") is not None and is_hashable(row["id"])]
+    return len(set(keyed)) + len(rows) - len(keyed)
+
+
 def is_ref(value, ids) -> bool:
     """참조 값이 문자열이고 ids에 있으면 참이다.
 

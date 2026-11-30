@@ -28,6 +28,7 @@ from typing import Any
 
 from opencrab.pack.gates.chunk_bindings import (
     chunk_binding_violations,
+    count_distinct_ids,
     evidence_node_violations,
     is_ref,
     node_type_violations,
@@ -57,10 +58,13 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
     if not (jsonl_exists(nfile) and jsonl_exists(efile)):
         return None
 
+    rows = list(iter_jsonl(nfile))
+    # 노드 수와 evidence 수는 base처럼 입력 행으로 센다. 잘못된 행은 참조 판정에서만 빠진다.
+    n_nodes = count_distinct_ids(rows)
+    n_ev = sum(1 for row in rows if isinstance(row, dict) and row.get("space") == "evidence")
     # id를 집합 키로 쓰기 전에 문자열 id가 없는 행을 떼어 두 모드 모두 위반으로 보고한다.
-    nodes, unusable_nodes = split_unusable_nodes(list(iter_jsonl(nfile)))
+    nodes, unusable_nodes = split_unusable_nodes(rows)
     ids = {row[NODE_ID] for row in nodes}
-    n_ev = sum(1 for row in nodes if row.get("space") == "evidence")
     n_edge = dangling = 0
     for e in iter_jsonl(efile):
         n_edge += 1
@@ -85,7 +89,7 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
         reasons.extend(bindings + node_type_violations(nodes))
     return {
         "ok": not reasons,
-        "nodes": len(ids),
+        "nodes": n_nodes,
         "edges": n_edge,
         "dangling": dangling,
         "evidence": n_ev,

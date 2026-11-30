@@ -124,4 +124,3 @@ def test_rule_body_survives_loads(tmp_path, monkeypatch, layout, first):
             store.close()
     print(json.dumps({'layout': layout, 'first': first, 'records': records}, ensure_ascii=False), flush=True)
     assert not any(row['stage'] == 'exception' for row in records), records
-
