@@ -479,3 +479,8 @@ class TestBindingCounterexamples716:
     def test_duplicate_node_rows_count_once(self, tmp_path):
         result = check_pack(_pack(tmp_path, [_n("a"), _n("a"), _n("b")], []))
         assert (result["ok"], result["nodes"]) == (True, 2)
+
+    def test_duplicate_hashable_non_string_ids_count_once(self, tmp_path):
+        """해시할 수 있는 비문자열 id도 base처럼 중복 없이 센다. 두 행 모두 위반이다."""
+        result = check_pack(_pack(tmp_path, [{**_n("a"), "id": 7}, {**_n("b"), "id": 7}], []))
+        assert (result["ok"], result["nodes"]) == (False, 1)
