@@ -12,6 +12,8 @@
     evidence 노드는 같은 id의 청크를 갖고, 같은 id의 evidence 행은 한 줄이다.
     claim과 policy 청크는 metadata 공간과 검색 앵커가 노드와 일치해야 한다.
     같은 id의 노드 행은 전부 보고 판정하므로 행 순서는 결과를 바꾸지 않는다.
+  - id가 문자열이 아닌 노드 행은 두 모드 모두 위반이다. 객체가 아닌 엣지 행과
+    문자열이 아닌 엣지 참조는 dangling으로 센다.
   - `ev_lt_ok=True`는 기존 evidence 수 <= 청크 수 판정을 사용한다.
     evidence가 청크보다 많으면 이 완화 모드에서도 위반이다.
     이 레거시 모드는 청크 결속을 검사하지 않는다.
@@ -27,6 +29,8 @@ from typing import Any
 from opencrab.pack.gates.chunk_bindings import (
     chunk_binding_violations,
     evidence_node_violations,
+    is_ref,
+    node_type_violations,
     split_unusable_nodes,
 )
 from opencrab.pack.jsonl_io import iter_jsonl, jsonl_exists
@@ -53,14 +57,16 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
     if not (jsonl_exists(nfile) and jsonl_exists(efile)):
         return None
 
-    # id를 집합 키로 쓰기 전에 쓸 수 없는 id의 행을 떼어 두 모드 모두 위반으로 보고한다.
+    # id를 집합 키로 쓰기 전에 문자열 id가 없는 행을 떼어 두 모드 모두 위반으로 보고한다.
     nodes, unusable_nodes = split_unusable_nodes(list(iter_jsonl(nfile)))
     ids = {row[NODE_ID] for row in nodes}
     n_ev = sum(1 for row in nodes if row.get("space") == "evidence")
     n_edge = dangling = 0
     for e in iter_jsonl(efile):
         n_edge += 1
-        if e[EDGE_SRC] not in ids or e[EDGE_TGT] not in ids:
+        # 객체가 아닌 행과 문자열이 아닌 참조는 어떤 노드에도 닿지 않으므로 dangling이다.
+        # 참조 키가 없으면 종전처럼 KeyError다(추측 키를 받지 않는다).
+        if not isinstance(e, dict) or not is_ref(e[EDGE_SRC], ids) or not is_ref(e[EDGE_TGT], ids):
             dangling += 1
     chunks = list(iter_jsonl(cfile, missing_ok=True))
     n_chunk = len(chunks)
@@ -72,7 +78,8 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
         if n_ev > n_chunk:
             reasons.append("evidence<=chunks 위반")
     else:
-        violations = chunk_binding_violations(nodes, chunks) + evidence_node_violations(nodes, chunks)
+        violations = (chunk_binding_violations(nodes, chunks) + evidence_node_violations(nodes, chunks)
+                      + node_type_violations(nodes))
         if violations and n_ev != n_chunk:
             reasons.append("evidence==chunks 위반")
         reasons.extend(violations)

@@ -36,18 +36,42 @@ def _hashable(value) -> bool:
     return True
 
 
-def split_unusable_nodes(nodes: list[dict]) -> tuple[list[dict], list[str]]:
-    """id가 없거나 해시할 수 없는 노드 행을 떼어 내고 위반으로 돌려준다.
+def node_type_violations(nodes: list[dict]) -> list[str]:
+    """적재기가 처리하지 못하는 node_type을 노드 행마다 보고한다. 두 게이트가 함께 쓴다.
+
+    적재기는 null과 정수 같은 미등록 값을 공간 기본 타입으로 바꾸고, 해시할 수 없는 값에서만
+    예외를 낸다(`normalize.resolve_node_space_type`). 게이트도 같은 값만 위반으로 본다.
+    """
+    return [f"node 타입 오류 {_short(node.get('id'))}" for node in nodes
+            if not _hashable(node.get("node_type", "Concept"))]
+
+
+def is_ref(value, ids) -> bool:
+    """참조 값이 문자열이고 ids에 있으면 참이다.
+
+    문자열만 받으므로 JSON의 true와 1이 같은 키로 맞지 않고, 목록 값도 예외를 내지 않는다.
+    """
+    return isinstance(value, str) and value in ids
+
+
+def split_rows(rows: list, kind: str) -> tuple[list[dict], list[str]]:
+    """객체가 아닌 행을 떼어 내고 위반으로 돌려준다."""
+    usable = [row for row in rows if isinstance(row, dict)]
+    return usable, [f"{kind} 행 객체 아님"] * (len(rows) - len(usable))
+
+
+def split_unusable_nodes(nodes: list) -> tuple[list[dict], list[str]]:
+    """id가 비어 있지 않은 문자열이 아닌 노드 행을 떼어 내고 위반으로 돌려준다.
 
     두 게이트는 노드 id를 사전과 집합의 키로 쓰므로 그 전에 이 함수를 부른다.
     """
     usable, violations = [], []
     for node in nodes:
-        if isinstance(node, dict) and "id" in node and _hashable(node["id"]):
+        if isinstance(node, dict) and _valid_id(node.get("id")):
             usable.append(node)
         else:
             ident = node.get("id") if isinstance(node, dict) else None
-            violations.append(f"node id 누락 또는 해시 불가 {_short(ident)}")
+            violations.append(f"node id 문자열 아님 또는 누락 {_short(ident)}")
     return usable, violations
 
 
@@ -87,9 +111,8 @@ def chunk_binding_violations(nodes: list[dict], chunks: list[dict]) -> list[str]
             continue
         node = group[0]
         node_type = node.get("node_type", "Concept")
-        if not isinstance(node_type, str):
-            violations.append(f"chunk node 타입 오류 {_short(ident)}")
-            continue
+        if not _hashable(node_type):
+            continue  # node_type_violations가 보고한다.
         space = node.get("space")
         if space == "evidence":
             continue
@@ -119,8 +142,6 @@ def evidence_node_violations(nodes: list[dict], chunks: list[dict]) -> list[str]
         ident = node.get("id")
         if not _valid_id(ident):
             violations.append(f"node id 문자열 아님 {_short(ident)}")
-        elif ident not in chunk_ids and not isinstance(node.get("node_type", "Concept"), str):
-            violations.append(f"node 타입 오류 {_short(ident)}")
     for ident, group in rows.items():
         evidence_rows = sum(1 for node in group if node.get("space") == "evidence")
         if evidence_rows > 1:

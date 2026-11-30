@@ -286,6 +286,59 @@ ORDER_CASES = [
 ]
 
 
+def _reference_case(fault):
+    """Return a valid claim pack, then break one id or reference by fault name."""
+    nodes = [_n("r", "resource"), _n("rule", "claim")]
+    edges = [_e("rule", "r")]
+    chunks = [_chunk("rule", 1, "claim")]
+    if fault == "edge-list-ref":
+        nodes.append({**_n("x", "evidence"), "id": []})
+        edges[0]["source_id"] = []
+    elif fault == "edge-missing-ref":
+        edges[0].pop("source_id")
+    elif fault == "edge-missing-id-dangling":
+        edges.append({"source_id": "rule", "target_id": "ghost", "label": "cites"})
+    elif fault == "edge-row-null":
+        edges.append(None)
+    elif fault == "document-id-list":
+        edges.clear()
+        nodes[0]["id"] = []
+        chunks[0]["document_id"] = []
+    elif fault == "document-id-bool-matches-int":
+        edges.clear()
+        nodes[0]["id"] = 1
+        chunks[0]["document_id"] = True
+    elif fault == "chunk-row-null":
+        chunks.append(None)
+    elif fault == "evidence-index-mixed":
+        nodes.append(_n("proof", "evidence"))
+        chunks.append(_chunk("proof", "2"))
+    elif fault == "source-list":
+        chunks[0]["source"] = ["x"]
+    elif fault == "unbound-node-list-id":
+        nodes.append({**_n("x"), "id": []})
+    elif fault in ("evidence-null-type", "evidence-int-type"):
+        nodes.append({**_n("proof", "evidence"), "node_type": None if "null" in fault else 1})
+        chunks.append(_chunk("proof", 2))
+    elif fault == "claim-null-type-no-chunk":
+        nodes.append({**_n("rule2", "claim"), "node_type": None})
+    elif fault == "concept-list-type":
+        nodes.append({**_n("c"), "node_type": []})
+    return nodes, edges, chunks
+
+
+# 이름과 위반 여부. source는 참조 값이 아니라 출처 표기이므로 목록이면 없는 값으로 본다.
+# node_type은 적재기처럼 null과 정수를 공간 기본 타입으로 받고, 해시할 수 없는 값만 위반이다.
+REFERENCE_FAULTS = [
+    ("none", False), ("edge-list-ref", True),
+    ("edge-missing-id-dangling", True), ("edge-row-null", True), ("document-id-list", True),
+    ("document-id-bool-matches-int", True), ("chunk-row-null", True),
+    ("evidence-index-mixed", True), ("source-list", False), ("unbound-node-list-id", True),
+    ("evidence-null-type", False), ("evidence-int-type", False),
+    ("claim-null-type-no-chunk", False), ("concept-list-type", True),
+]
+
+
 class TestBindingCounterexamples716:
     """기본 경로는 종전 개수 판정이 잡던 경우를 모두 잡고 행 순서와 무관하다."""
 
@@ -362,3 +415,19 @@ class TestBindingCounterexamples716:
         result = check_pack(_pack(tmp_path, nodes, [], chunks))
         assert result["ok"] is False
         assert any("타입 오류" in reason for reason in result["reasons"])
+
+    @pytest.mark.parametrize(("fault", "violates"), REFERENCE_FAULTS)
+    def test_bad_reference_is_a_violation_not_an_exception(self, tmp_path, fault, violates):
+        d = _pack(tmp_path, *_reference_case(fault))
+        checked = fault not in ("document-id-list", "evidence-index-mixed", "source-list")
+        for ev_lt_ok in (False, True):
+            result = check_pack(d, ev_lt_ok=ev_lt_ok)
+            both_modes = fault.startswith("edge") or fault in ("none", "unbound-node-list-id")
+            if checked and (ev_lt_ok is False or both_modes):
+                assert result["ok"] is not violates, (fault, ev_lt_ok, result["reasons"])
+
+    def test_missing_edge_key_keeps_the_guessed_key_error(self, tmp_path):
+        """엣지 참조 키가 없으면 종전처럼 KeyError다. 추측 키를 조용히 받지 않는 기존 계약이다."""
+        d = _pack(tmp_path, *_reference_case("edge-missing-ref"))
+        with pytest.raises(KeyError):
+            check_pack(d)
