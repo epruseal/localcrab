@@ -1,58 +1,104 @@
-"""score와 dangling의 기본 경로가 청크 결속을 함께 검사한다."""
+"""score와 dangling의 기본 경로가 청크 결속을 함께 검사한다.
+
+판정은 같은 id의 노드 행 전부를 기준으로 한다. 행 순서는 결과를 바꾸지 않는다.
+청크 쪽 판정은 score와 dangling이 함께 쓴다. evidence 노드 쪽 판정은 종전 개수 판정을
+대신하므로 dangling만 쓴다.
+"""
 from __future__ import annotations
 
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 
 from opencrab.pack.normalize import chroma_safe_meta, resolve_node_space_type
 
+# 튜플은 해시할 수 없는 space 값도 예외 없이 비교한다.
+RULE_SPACES = ("claim", "policy")
+BOUND_SPACES = (*RULE_SPACES, "evidence")
+
+
+def _valid_id(ident) -> bool:
+    return isinstance(ident, str) and bool(ident)
+
+
+def _short(ident) -> str:
+    return str(ident)[:8]
+
+
+def _chunk_id(chunk):
+    return chunk.get("id") if isinstance(chunk, dict) else None
+
+
+def _index_nodes(nodes: list[dict]):
+    """문자열 id의 노드 행 전부와, 표현이 다른 행이 있는 id를 돌려준다."""
+    rows = defaultdict(list)
+    for node in nodes:
+        ident = node.get("id")
+        if _valid_id(ident):
+            rows[ident].append(node)
+    conflicting = {
+        ident for ident, group in rows.items()
+        if len({json.dumps(node, sort_keys=False, ensure_ascii=False) for node in group}) > 1
+    }
+    return rows, conflicting
+
 
 def chunk_binding_violations(nodes: list[dict], chunks: list[dict]) -> list[str]:
-    """청크의 노드 결속 오류와 본문이 없는 evidence를 반환한다."""
-    by_id = {}
-    originals = {}
-    conflicting = set()
-    for node in nodes:
-        ident = node["id"]
-        original = json.dumps(node, sort_keys=False, ensure_ascii=False)
-        if ident in originals and originals[ident] != original:
-            conflicting.add(ident)
-        originals[ident] = original
-        by_id[ident] = node
-
-    counts = Counter(chunk["id"] for chunk in chunks)
+    """청크마다 노드 결속 오류를 반환한다. score와 dangling이 함께 쓴다."""
+    rows, conflicting = _index_nodes(nodes)
     violations = []
+    counts = Counter(ident for ident in map(_chunk_id, chunks) if _valid_id(ident))
     for ident, count in counts.items():
         if count > 1:
-            violations.append(f"chunk id 중복 {str(ident)[:8]}")
+            violations.append(f"chunk id 중복 {_short(ident)}")
     for chunk in chunks:
-        ident = chunk["id"]
-        short = str(ident)[:8]
-        node = by_id.get(ident)
-        if node is None:
-            violations.append(f"chunk id≠node {short}")
+        ident = _chunk_id(chunk)
+        if not _valid_id(ident):
+            violations.append(f"chunk id 문자열 아님 {_short(ident)}")
             continue
+        group = rows.get(ident)
+        if not group:
+            violations.append(f"chunk id≠node {_short(ident)}")
+            continue
+        if ident in conflicting:
+            violations.append(f"chunk node id 충돌 {_short(ident)}")
+            continue
+        node = group[0]
         space = node.get("space")
         if space == "evidence":
             continue
-        if space not in {"claim", "policy"}:
-            violations.append(f"chunk space 허용 밖 {short}")
+        if space not in RULE_SPACES:
+            violations.append(f"chunk space 허용 밖 {_short(ident)}")
             continue
-        if not isinstance(ident, str) or not ident:
-            violations.append(f"chunk id 문자열 아님 {short}")
-        if ident in conflicting:
-            violations.append(f"chunk node id 충돌 {short}")
-        effective, _ = resolve_node_space_type(space, node.get("node_type", "Concept"))
-        if effective != space:
-            violations.append(f"chunk node 적재 space 불일치 {short}")
+        node_type = node.get("node_type", "Concept")
+        if not isinstance(node_type, str):
+            violations.append(f"chunk node 타입 오류 {_short(ident)}")
+        elif resolve_node_space_type(space, node_type)[0] != space:
+            violations.append(f"chunk node 적재 space 불일치 {_short(ident)}")
         metadata = chunk.get("metadata")
         metadata = metadata if isinstance(metadata, dict) else {}
         if metadata.get("space") != space:
-            violations.append(f"chunk metadata space 불일치 {short}")
+            violations.append(f"chunk metadata space 불일치 {_short(ident)}")
         display_id = chroma_safe_meta(metadata).get("node_id")
         if display_id and display_id != ident:
-            violations.append(f"chunk metadata node_id 불일치 {short}")
-    for ident, node in by_id.items():
-        if node.get("space") == "evidence" and ident not in counts:
-            violations.append(f"evidence chunk 미존재 {str(ident)[:8]}")
+            violations.append(f"chunk metadata node_id 불일치 {_short(ident)}")
+    return violations
+
+
+def evidence_node_violations(nodes: list[dict], chunks: list[dict]) -> list[str]:
+    """evidence 노드 쪽 결속 오류를 반환한다. 종전 개수 판정을 대신하므로 dangling만 쓴다."""
+    rows, conflicting = _index_nodes(nodes)
+    chunk_ids = {ident for ident in map(_chunk_id, chunks) if _valid_id(ident)}
+    violations = []
+    for node in nodes:
+        if node.get("space") in BOUND_SPACES and not _valid_id(node.get("id")):
+            violations.append(f"node id 문자열 아님 {_short(node.get('id'))}")
+    for ident, group in rows.items():
+        evidence_rows = sum(1 for node in group if node.get("space") == "evidence")
+        if evidence_rows > 1:
+            violations.append(f"evidence 노드 중복 {_short(ident)}")
+        if evidence_rows and ident not in chunk_ids:
+            violations.append(f"evidence chunk 미존재 {_short(ident)}")
+        bound = any(node.get("space") in BOUND_SPACES for node in group)
+        if bound and ident in conflicting and ident not in chunk_ids:
+            violations.append(f"node id 충돌 {_short(ident)}")
     return violations

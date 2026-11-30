@@ -672,20 +672,26 @@ chroma 삭제 뒤 생존, 대조군).
 
 ### 청크 본문은 evidence와 claim 및 policy 노드에 붙인다
 
-`gates.score`와 `gates.dangling`의 기본 경로는 청크 id의 유일성과 같은 팩 입력의 노드 결속을 검사한다.
-evidence 노드는 같은 id의 청크를 가져야 한다. 청크가 없는 evidence는 참조 무결성 감점 대상이다.
+`gates.score`와 `gates.dangling`의 기본 경로는 청크마다 노드 결속을 검사한다(`gates.chunk_bindings`).
+청크 id는 비어 있지 않은 문자열이고 팩 안에서 유일하며 같은 팩 입력의 노드 id다.
 claim과 policy 노드도 같은 id의 본문 청크를 가질 수 있다.
 이 청크는 metadata의 `space`가 노드 공간과 같아야 한다.
 노드 타입의 실제 적재 공간도 같아야 하며 검색용 `metadata.node_id`가 다른 앵커를 가리키면 안 된다.
-규칙 id는 비어 있지 않은 문자열이어야 한다.
-같은 규칙 id의 노드 행은 타입과 중첩 키 순서를 보존한 JSON 표현이 같을 때만 반복으로 허용한다.
+같은 id의 노드 행은 타입과 중첩 키 순서를 보존한 JSON 표현이 같을 때만 반복으로 허용한다.
+판정은 같은 id의 노드 행 전부를 보므로 행 순서는 결과를 바꾸지 않는다.
+잘못된 id나 `node_type`은 예외가 아니라 위반으로 보고한다.
+
+evidence 노드 쪽 판정은 `gates.dangling` 기본 경로만 한다. 종전 개수 등식이 맡던 판정이기 때문이다.
+evidence 노드는 같은 id의 청크를 가져야 하고, 같은 id의 evidence 행은 내용이 같아도 한 줄만 허용한다.
+`gates.score` 참조 무결성은 종전처럼 청크 쪽 결속만 센다. 그래서 base에서 점수를 받던 팩의 점수는
+청크 없는 evidence 때문에 바뀌지 않는다.
 
 `gates.score`의 resource `document_id` 검사와 `evidence_index` 연속성 검사는 이 본문 청크에도 적용된다.
 규칙 본문은 근거를 대체하지 않으므로 근거 추적성은 기존 evidence 연결로 판정한다.
 `gates.dangling(..., ev_lt_ok=True)`는 기존 evidence 수와 청크 수의 단방향 개수 판정을 유지한다.
 이 레거시 완화 경로는 청크 결속을 검사하지 않는다.
 
-재현: `python -m pytest tests/test_pack_gates_score.py tests/test_pack_gates_dangling.py`.
+재현: `python -m pytest tests/test_pack_gates_score.py tests/test_pack_gates_dangling.py`. 행 순서와 잘못된 id의 반례는 두 파일의 `TestBindingCounterexamples716`에 있다.
 
 ### 소스 커버리지(3번 항목)는 `document_id` 검증형 폴백을 쓴다
 

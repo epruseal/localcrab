@@ -156,7 +156,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     for c in chunks:
         if c.get("document_id") not in res_ids:
             viol += 1
-            details.append(f"chunk doc_id≠resource {c['id'][:8]}")
+            details.append(f"chunk doc_id≠resource {str(c.get('id'))[:8]}")
     binding_violations = chunk_binding_violations(nodes, chunks)
     viol += len(binding_violations)
     details.extend(binding_violations)
@@ -232,7 +232,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
 
     total = s1+s2+s3+s4+s5+s6
     line("─"*52)
-    line(f"   node_type: {dict(Counter(n['node_type'] for n in nodes))}")
+    line(f"   node_type: {dict(Counter(str(n.get('node_type')) for n in nodes))}")
     if gaps:
         line("\n[갭 목록]")
         for g in gaps:

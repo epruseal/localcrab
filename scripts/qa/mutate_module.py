@@ -98,6 +98,8 @@ PACK_SUITES: dict[str, tuple[str, ...]] = {
     "opencrab/pack/delete_journal.py": ("tests/test_delete_pack_journal.py",),
     "opencrab/pack/gates/score.py": ("tests/test_pack_gates_score.py",),
     "opencrab/pack/gates/dangling.py": ("tests/test_pack_gates_dangling.py",),
+    "opencrab/pack/gates/chunk_bindings.py": ("tests/test_pack_gates_score.py",
+                                             "tests/test_pack_gates_dangling.py"),
     "opencrab/pack/gates/grammar_fit.py": ("tests/test_pack_gates_grammar_fit.py",),
 }
 

@@ -9,9 +9,11 @@
 
   · dangling  — 모든 엣지의 `source_id`/`target_id` 가 `nodes.jsonl` 의 id 집합에 있다
   - 청크는 고유 id로 evidence, claim, policy 노드에 붙는다.
-    evidence 노드는 같은 id의 청크를 갖는다.
+    evidence 노드는 같은 id의 청크를 갖고, 같은 id의 evidence 행은 한 줄이다.
     claim과 policy 청크는 metadata 공간과 검색 앵커가 노드와 일치해야 한다.
+    같은 id의 노드 행은 전부 보고 판정하므로 행 순서는 결과를 바꾸지 않는다.
   - `ev_lt_ok=True`는 기존 evidence 수 <= 청크 수 판정을 사용한다.
+    evidence가 청크보다 많으면 이 완화 모드에서도 위반이다.
     이 레거시 모드는 청크 결속을 검사하지 않는다.
 
 **판정만 하고 출력하지 않는다.** 어느 팩을 검사할지, 어떤 팩을 완화할지, 결과를 어떻게
@@ -22,7 +24,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from opencrab.pack.gates.chunk_bindings import chunk_binding_violations
+from opencrab.pack.gates.chunk_bindings import chunk_binding_violations, evidence_node_violations
 from opencrab.pack.jsonl_io import iter_jsonl, jsonl_exists
 
 # 정본 키. 이 세 값이 이 모듈의 존재 이유다 — 추측 키로 인라인 점검하면 오탐이 난다.
@@ -65,7 +67,7 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
         if n_ev > n_chunk:
             reasons.append("evidence<=chunks 위반")
     else:
-        violations = chunk_binding_violations(nodes, chunks)
+        violations = chunk_binding_violations(nodes, chunks) + evidence_node_violations(nodes, chunks)
         if violations and n_ev != n_chunk:
             reasons.append("evidence==chunks 위반")
         reasons.extend(violations)

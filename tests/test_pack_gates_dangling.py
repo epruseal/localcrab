@@ -13,6 +13,7 @@ import json
 
 import pytest
 
+from opencrab.pack.gates.chunk_bindings import chunk_binding_violations
 from opencrab.pack.gates.dangling import EDGE_SRC, EDGE_TGT, NODE_ID, check_pack
 
 
@@ -261,5 +262,82 @@ class TestRuleNodeChunks716:
         nodes, chunks = self.rows()
         conflicting = _n("rule", "resource")
         nodes.insert(0, conflicting) if reverse else nodes.append(conflicting)
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is False
+
+
+def _chunk(ident, index, space=None, **meta):
+    metadata = {"evidence_index": index, **meta}
+    if space is not None:
+        metadata["space"] = space
+    return {"id": ident, "document_id": "r", "text": f"{ident} body", "metadata": metadata}
+
+
+# (이름, 순서가 바뀌는 두 노드 행, 나머지 노드 행, 청크). 같은 id의 두 행은 행 순서와
+# 관계없이 같은 판정을 받아야 한다(구현 후 검증의 반례).
+ORDER_CASES = [
+    ("shadowed-evidence", [_n("proof", "evidence"), _n("proof", "concept")], [], []),
+    ("rule-also-evidence", [_n("rule", "claim"), _n("rule", "evidence")],
+     [_n("proof", "evidence")], [_chunk("rule", 1, "claim"), _chunk("proof", 2)]),
+    ("bound-evidence-also-concept", [_n("proof", "evidence"), _n("proof", "concept")], [],
+     [_chunk("proof", 1)]),
+    ("rule-evidence-redirect", [_n("rule", "claim"), _n("rule", "evidence")], [],
+     [_chunk("rule", 1, "concept", node_id="ghost")]),
+]
+
+
+class TestBindingCounterexamples716:
+    """기본 경로는 종전 개수 판정이 잡던 경우를 모두 잡고 행 순서와 무관하다."""
+
+    def test_evidence_without_chunk_still_fails(self, tmp_path):
+        nodes = [_n("r", "resource"), _n("axis", "evidence"), _n("proof", "evidence")]
+        result = check_pack(_pack(tmp_path, nodes, [], [_chunk("proof", 1)]))
+        assert result["ok"] is False
+        assert any(reason.startswith("evidence chunk 미존재") for reason in result["reasons"])
+
+    def test_duplicate_chunk_and_missing_evidence_are_both_reported(self, tmp_path):
+        nodes = [_n("r", "resource"), _n("a", "evidence"), _n("b", "evidence")]
+        result = check_pack(_pack(tmp_path, nodes, [], [_chunk("a", 1), _chunk("a", 2)]))
+        assert result["ok"] is False
+        assert any(reason.startswith("chunk id 중복") for reason in result["reasons"])
+        assert any(reason.startswith("evidence chunk 미존재") for reason in result["reasons"])
+
+    @pytest.mark.parametrize("variant", ["identical", "different-properties"])
+    def test_repeated_evidence_rows_fail_like_the_count_check(self, tmp_path, variant):
+        second = _n("proof", "evidence")
+        if variant == "different-properties":
+            second["properties"] = {"note": "other"}
+        nodes = [_n("r", "resource"), _n("proof", "evidence"), second]
+        d = _pack(tmp_path, nodes, [], [_chunk("proof", 1)])
+        assert check_pack(d)["ok"] is False
+        assert check_pack(d, ev_lt_ok=True)["ok"] is False
+
+    @pytest.mark.parametrize("name", [case[0] for case in ORDER_CASES])
+    def test_row_order_does_not_change_verdict(self, tmp_path, name):
+        _, pair, rest, chunks = next(case for case in ORDER_CASES if case[0] == name)
+        results = []
+        for index, rows in enumerate([pair, pair[::-1]]):
+            nodes = [_n("r", "resource"), *rows, *rest]
+            results.append(check_pack(_pack(tmp_path / str(index), nodes, [], chunks)))
+        assert [r["ok"] for r in results] == [False, False]
+        assert sorted(results[0]["reasons"]) == sorted(results[1]["reasons"])
+
+    def test_chunk_side_list_matches_score_contract(self):
+        nodes = [_n("r", "resource"), _n("axis", "evidence"), _n("proof", "evidence")]
+        assert chunk_binding_violations(nodes, [_chunk("proof", 1)]) == []
+
+    @pytest.mark.parametrize("fault", ["bool-matches-int", "list-id", "missing-id", "list-node-type"])
+    def test_bad_identity_is_a_violation_not_an_exception(self, tmp_path, fault):
+        nodes = [_n("r", "resource"), _n("rule", "claim"), _n("proof", "evidence")]
+        chunks = [_chunk("rule", 1, "claim"), _chunk("proof", 2)]
+        if fault == "bool-matches-int":
+            nodes[2]["id"] = 1
+            chunks[1]["id"] = True
+        elif fault == "list-id":
+            chunks[1]["id"] = []
+        elif fault == "missing-id":
+            chunks[1].pop("id")
+        elif fault == "list-node-type":
+            nodes[1]["node_type"] = []
         result = check_pack(_pack(tmp_path, nodes, [], chunks))
         assert result["ok"] is False
