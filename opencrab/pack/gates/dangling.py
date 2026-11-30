@@ -78,11 +78,11 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
         if n_ev > n_chunk:
             reasons.append("evidence<=chunks 위반")
     else:
-        violations = (chunk_binding_violations(nodes, chunks) + evidence_node_violations(nodes, chunks)
-                      + node_type_violations(nodes))
-        if violations and n_ev != n_chunk:
+        bindings = chunk_binding_violations(nodes, chunks) + evidence_node_violations(nodes, chunks)
+        # 개수 사유는 결속 위반의 요약이므로 결속과 무관한 타입 오류로는 붙이지 않는다.
+        if bindings and n_ev != n_chunk:
             reasons.append("evidence==chunks 위반")
-        reasons.extend(violations)
+        reasons.extend(bindings + node_type_violations(nodes))
     return {
         "ok": not reasons,
         "nodes": len(ids),

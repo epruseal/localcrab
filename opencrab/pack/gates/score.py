@@ -23,6 +23,7 @@ from typing import Any
 
 from opencrab.pack.gates.chunk_bindings import (
     chunk_binding_violations,
+    is_hashable,
     is_ref,
     node_type_violations,
     split_rows,
@@ -149,7 +150,8 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     rate = len(linked) / max(1, len(need))
     s4 = 20 if rate >= 0.90 else max(0, round(20 * rate / 0.90))
     if rate < 0.90:
-        unl = [n["label"] for n in need if not linked_from.get(n["id"])][:8]
+        # 적재기처럼 label이 없으면 id를 쓴다. 걸러진 끝점 때문에 새로 이 줄에 오는 노드도 있다.
+        unl = [n.get("label", n["id"]) for n in need if not linked_from.get(n["id"])][:8]
         gaps.append(f"[trace] 추적성 {rate:.0%}(<90%) 미연결 예: {unl}")
     line(f"4. 근거 추적성          : {s4}/20   ({len(linked)}/{len(need)} = {rate:.0%})")
 
@@ -244,7 +246,8 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
 
     total = s1+s2+s3+s4+s5+s6
     line("─"*52)
-    line(f"   node_type: {dict(Counter(str(n.get('node_type')) for n in nodes))}")
+    types = (n.get("node_type") for n in nodes)
+    line(f"   node_type: {dict(Counter(t if is_hashable(t) else repr(t) for t in types))}")
     if gaps:
         line("\n[갭 목록]")
         for g in gaps:

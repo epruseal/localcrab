@@ -1241,6 +1241,14 @@ def _reference_case(fault):
         nodes.append({**_n("rule2", "claim"), "node_type": None})
     elif fault == "concept-list-type":
         nodes.append({**_n("c"), "node_type": []})
+    elif fault == "unlinked-claim-without-label":
+        nodes[1].pop("label")
+        nodes.append({**_n("x", "evidence"), "id": 1})
+        edges[:] = [_e("rule", 1)]
+    elif fault == "document-id-list-only":
+        chunks[0]["document_id"] = []
+    elif fault == "document-id-bool-only":
+        chunks[0]["document_id"] = True
     return nodes, edges, chunks
 
 
@@ -1253,6 +1261,8 @@ REFERENCE_FAULTS = [
     ("evidence-index-mixed", True), ("source-list", False), ("unbound-node-list-id", True),
     ("evidence-null-type", False), ("evidence-int-type", False),
     ("claim-null-type-no-chunk", False), ("concept-list-type", True),
+    ("unlinked-claim-without-label", True), ("document-id-list-only", True),
+    ("document-id-bool-only", True),
 ]
 
 
@@ -1340,3 +1350,11 @@ class TestBindingCounterexamples716:
         d = _pack(tmp_path, *_reference_case("edge-missing-ref"))
         with pytest.raises(KeyError):
             grade_pack(d)
+
+    def test_report_keeps_distinct_node_type_values(self, tmp_path):
+        """보고서는 JSON 값 1과 "1"을 base처럼 따로 센다."""
+        nodes, edges, chunks = _reference_case("none")
+        nodes += [{**_n("c1"), "node_type": 1}, {**_n("c2"), "node_type": "1"}]
+        report = grade_pack(_pack(tmp_path, nodes, edges, chunks))["report"]
+        line = next(item for item in report if item.strip().startswith("node_type:"))
+        assert ", 1: 1" in line and "'1': 1" in line

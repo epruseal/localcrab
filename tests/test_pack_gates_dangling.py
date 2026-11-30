@@ -324,6 +324,14 @@ def _reference_case(fault):
         nodes.append({**_n("rule2", "claim"), "node_type": None})
     elif fault == "concept-list-type":
         nodes.append({**_n("c"), "node_type": []})
+    elif fault == "unlinked-claim-without-label":
+        nodes[1].pop("label")
+        nodes.append({**_n("x", "evidence"), "id": 1})
+        edges[:] = [_e("rule", 1)]
+    elif fault == "document-id-list-only":
+        chunks[0]["document_id"] = []
+    elif fault == "document-id-bool-only":
+        chunks[0]["document_id"] = True
     return nodes, edges, chunks
 
 
@@ -336,6 +344,8 @@ REFERENCE_FAULTS = [
     ("evidence-index-mixed", True), ("source-list", False), ("unbound-node-list-id", True),
     ("evidence-null-type", False), ("evidence-int-type", False),
     ("claim-null-type-no-chunk", False), ("concept-list-type", True),
+    ("unlinked-claim-without-label", True), ("document-id-list-only", True),
+    ("document-id-bool-only", True),
 ]
 
 
@@ -419,10 +429,12 @@ class TestBindingCounterexamples716:
     @pytest.mark.parametrize(("fault", "violates"), REFERENCE_FAULTS)
     def test_bad_reference_is_a_violation_not_an_exception(self, tmp_path, fault, violates):
         d = _pack(tmp_path, *_reference_case(fault))
-        checked = fault not in ("document-id-list", "evidence-index-mixed", "source-list")
+        checked = not fault.startswith("document-id-") or fault == "document-id-bool-matches-int"
+        checked = checked and fault not in ("evidence-index-mixed", "source-list")
         for ev_lt_ok in (False, True):
             result = check_pack(d, ev_lt_ok=ev_lt_ok)
-            both_modes = fault.startswith("edge") or fault in ("none", "unbound-node-list-id")
+            both_modes = fault.startswith("edge") or fault in (
+                "none", "unbound-node-list-id", "unlinked-claim-without-label")
             if checked and (ev_lt_ok is False or both_modes):
                 assert result["ok"] is not violates, (fault, ev_lt_ok, result["reasons"])
 
@@ -431,3 +443,9 @@ class TestBindingCounterexamples716:
         d = _pack(tmp_path, *_reference_case("edge-missing-ref"))
         with pytest.raises(KeyError):
             check_pack(d)
+
+    def test_unrelated_violation_does_not_add_the_count_reason(self, tmp_path):
+        """결속 위반이 없으면 다른 위반이 있어도 evidence==chunks 사유를 붙이지 않는다."""
+        result = check_pack(_pack(tmp_path, *_reference_case("concept-list-type")))
+        assert result["ok"] is False
+        assert "evidence==chunks 위반" not in result["reasons"]

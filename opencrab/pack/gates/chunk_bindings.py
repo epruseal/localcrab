@@ -28,7 +28,7 @@ def _chunk_id(chunk):
     return chunk.get("id") if isinstance(chunk, dict) else None
 
 
-def _hashable(value) -> bool:
+def is_hashable(value) -> bool:
     try:
         hash(value)
     except TypeError:
@@ -43,7 +43,7 @@ def node_type_violations(nodes: list[dict]) -> list[str]:
     예외를 낸다(`normalize.resolve_node_space_type`). 게이트도 같은 값만 위반으로 본다.
     """
     return [f"node 타입 오류 {_short(node.get('id'))}" for node in nodes
-            if not _hashable(node.get("node_type", "Concept"))]
+            if not is_hashable(node.get("node_type", "Concept"))]
 
 
 def is_ref(value, ids) -> bool:
@@ -111,7 +111,7 @@ def chunk_binding_violations(nodes: list[dict], chunks: list[dict]) -> list[str]
             continue
         node = group[0]
         node_type = node.get("node_type", "Concept")
-        if not _hashable(node_type):
+        if not is_hashable(node_type):
             continue  # node_type_violations가 보고한다.
         space = node.get("space")
         if space == "evidence":
