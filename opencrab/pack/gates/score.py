@@ -152,13 +152,14 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     for e in edges:
         if is_ref(e["source_id"], nid) and is_ref(e["target_id"], trace_targets):
             linked_from[e["source_id"]].add(e["target_id"])
-    need = [n for n in nodes if n["space"] in trace_spaces]
-    linked = [n for n in need if linked_from.get(n["id"])]
+    # 분모는 기대치이므로 입력 행으로 센다. 연결 판정(분자)만 문자열 id를 요구한다.
+    need = [n for n in object_nodes if n["space"] in trace_spaces]
+    linked = [n for n in need if is_ref(n.get("id"), linked_from)]
     rate = len(linked) / max(1, len(need))
     s4 = 20 if rate >= 0.90 else max(0, round(20 * rate / 0.90))
     if rate < 0.90:
         # 적재기처럼 label이 없으면 id를 쓴다. 걸러진 끝점 때문에 새로 이 줄에 오는 노드도 있다.
-        unl = [n.get("label", n["id"]) for n in need if not linked_from.get(n["id"])][:8]
+        unl = [n.get("label", n.get("id")) for n in need if not is_ref(n.get("id"), linked_from)][:8]
         gaps.append(f"[trace] 추적성 {rate:.0%}(<90%) 미연결 예: {unl}")
     line(f"4. 근거 추적성          : {s4}/20   ({len(linked)}/{len(need)} = {rate:.0%})")
 

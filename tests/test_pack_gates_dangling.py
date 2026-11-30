@@ -467,3 +467,15 @@ class TestBindingCounterexamples716:
         assert ("evidence<=chunks 위반" in relaxed["reasons"]) is (not with_chunk)
         if with_chunk:
             assert "evidence==chunks 위반" not in default["reasons"]
+
+
+    @pytest.mark.parametrize("conflict", [True, False])
+    def test_claim_rows_without_chunk_conflict_only_when_different(self, tmp_path, conflict):
+        """청크 없는 claim의 같은 id 행은 내용이 다를 때만 node id 충돌이다."""
+        second = {**_n("q", "claim"), "label": "other"} if conflict else _n("q", "claim")
+        result = check_pack(_pack(tmp_path, [_n("q", "claim"), second], []))
+        assert result["reasons"] == (["node id 충돌 q"] if conflict else [])
+
+    def test_duplicate_node_rows_count_once(self, tmp_path):
+        result = check_pack(_pack(tmp_path, [_n("a"), _n("a"), _n("b")], []))
+        assert (result["ok"], result["nodes"]) == (True, 2)

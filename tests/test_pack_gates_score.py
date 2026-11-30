@@ -1415,3 +1415,50 @@ class TestBindingCounterexamples716:
         section = "source" if case.startswith("source") else case
         assert bad[section] == good[section]
         assert bad["integrity"] < good["integrity"]
+
+
+    @pytest.mark.parametrize("fault", ["numeric", "empty", "list", "missing"])
+    def test_trace_denominator_uses_input_rows(self, tmp_path, fault):
+        """연결 없는 추적 노드의 id를 망가뜨려도 추적성 분모는 줄지 않는다."""
+        def build(sub, broken):
+            nodes = [_n("r", "resource"), _n("e", "evidence"), _n("q1", "claim"), _n("q2", "claim")]
+            if broken:
+                if fault == "missing":
+                    nodes[3].pop("id")
+                else:
+                    nodes[3]["id"] = {"numeric": 2, "empty": "", "list": []}[fault]
+            return grade_pack(_pack(tmp_path / sub, nodes, [_e("q1", "e")], [_chunk("e", 1)]))["sections"]
+        good, bad = build("good", False), build("bad", True)
+        assert good["trace"] == 11
+        assert bad["trace"] == good["trace"]
+        assert bad["integrity"] < good["integrity"]
+
+    def test_duplicate_resource_rows_count_once_as_sources(self, tmp_path):
+        """같은 id의 resource 행 둘은 base처럼 소스 하나다."""
+        nodes = [_n("r", "resource"), _n("r", "resource"), _n("rule", "claim")]
+        result = grade_pack(_pack(tmp_path, nodes, [], [_chunk("rule", 1, "claim")]))
+        assert result["sections"]["source"] == 20
+
+    def test_list_source_with_foreign_document_is_one_violation(self, tmp_path):
+        """목록 source와 resource 아닌 document_id는 예외 없이 document_id 위반 하나다."""
+        nodes, edges, chunks = _reference_case("none")
+        chunks[0].update(source=["x"], document_id="ghost")
+        result = grade_pack(_pack(tmp_path, nodes, edges, chunks))
+        assert result["sections"]["integrity"] == 12
+
+    def test_chunks_without_id_are_not_duplicates(self):
+        nodes = [_n("r", "resource")]
+        chunks = [{"document_id": "r"}, {"document_id": "r"}]
+        assert chunk_binding_violations(nodes, chunks) == ["chunk id 문자열 아님 None"] * 2
+
+    @pytest.mark.parametrize("node_type", [None, 1])
+    def test_default_type_rule_chunk_is_still_checked(self, node_type):
+        """null과 정수 node_type의 claim 청크도 공간과 metadata 검사를 받는다."""
+        nodes = [_n("r", "resource"), {**_n("rule", "claim"), "node_type": node_type}]
+        assert chunk_binding_violations(nodes, [_chunk("rule", 1, "concept")]) == [
+            "chunk metadata space 불일치 rule"]
+
+    def test_out_of_space_chunk_reports_one_violation(self):
+        nodes = [_n("r", "resource"), _n("c")]
+        assert chunk_binding_violations(nodes, [_chunk("c", 1, "claim", node_id="ghost")]) == [
+            "chunk space 허용 밖 c"]
