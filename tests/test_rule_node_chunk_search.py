@@ -32,7 +32,11 @@ def test_rule_body_survives_loads(tmp_path, monkeypatch, layout, first):
     d = root / f'{layout}-{first}'
     d.mkdir(parents=True)
     monkeypatch.setenv('LOCAL_DATA_DIR', str(d))
-    shared = SharedSqliteFile(str(d / 'single.db')) if layout == 'single' else None
+    shared = None
+    if layout == 'single':
+        from scripts.probe_single_db_crash import _supported_single_fixture
+
+        shared = SharedSqliteFile(str(_supported_single_fixture(d, dim=32)))
     kw = {'shared': shared} if shared else {}
     def db(name):
         return str(d / ('single.db' if shared else name))
