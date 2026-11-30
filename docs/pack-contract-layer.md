@@ -680,15 +680,21 @@ claim과 policy 노드도 같은 id의 본문 청크를 가질 수 있다.
 같은 id의 노드 행은 타입과 중첩 키 순서를 보존한 JSON 표현이 같을 때만 반복으로 허용한다.
 판정은 같은 id의 노드 행 전부를 보므로 행 순서는 결과를 바꾸지 않는다.
 잘못된 행과 참조는 예외가 아니라 위반으로 보고한다. 두 게이트의 기본 경로는 다음을 위반으로 센다.
-`gates.dangling`은 잘못된 엣지 행과 참조를 dangling으로 센다. 잘못된 노드 id는 `ev_lt_ok` 모드에서도 위반이다.
-`gates.dangling`의 `nodes`와 `evidence` 수와 개수 판정은 base처럼 입력 행을 센다.
 
 - 객체가 아닌 노드 행, 엣지 행, 청크 행.
 - id가 비어 있지 않은 문자열이 아닌 노드 행. 이 행은 참조 판정에서 빠지므로 이 행을 가리키는 참조도 위반이 된다.
   `gates.score`의 공간 커버리지, 균형, 규모, 기대 소스 수, `counts`, 보고서는 base처럼 입력 행을 센다.
-  기대 소스 수에서 id가 없거나 null이거나 해시할 수 없는 resource 행은 한 행씩 센다.
+  기대 소스 수에서 id가 없거나 null이거나 해시할 수 없는 resource 행은 한 행씩 센다(`count_distinct_ids`).
+  base는 null id를 하나로 셌고 id가 없는 행에서 예외를 냈다.
 - 엣지 `source_id`와 `target_id`의 값이 문자열 노드 id가 아닌 경우. JSON `true`와 `1`은 같은 id로 보지 않는다.
 - 적재기가 처리하지 못하는 `node_type`(목록처럼 해시할 수 없는 값). 적재기처럼 null과 정수 같은 미등록 값은 공간 기본 타입으로 보고 위반으로 세지 않는다.
+
+`gates.dangling`은 잘못된 엣지 행과 참조를 dangling으로 센다. 잘못된 노드 id는 `ev_lt_ok` 모드에서도 위반이다.
+`gates.dangling`의 반환 수치와 개수 판정은 잘못된 행을 빼지 않고 센다. 두 필드의 집계 단위는 다르다.
+
+- `evidence`와 개수 판정은 id와 관계없이 `space`가 `evidence`인 객체 행마다 센다. base와 같다.
+- `nodes`는 null이 아니고 해시할 수 있는 id를 중복 없이 세고, 나머지 행은 한 행씩 센다.
+  그래서 id가 null인 행이 여럿이면 하나로 세던 base보다 값이 크다. id가 없는 행은 base에서 예외였다.
 
 청크 `document_id`는 종전처럼 `gates.score`만 검사한다. 값이 문자열 resource id가 아니면 위반이다.
 `gates.score`는 숫자가 아닌 `evidence_index`가 섞이면 불연속으로 센다. 목록 같은 문자열 아닌 `source`는 없는 값으로 본다.
