@@ -1377,7 +1377,7 @@ class TestBindingCounterexamples716:
         assert "'[]': 1" in line
         assert any("해시 불가 1건" in item for item in report)
 
-    @pytest.mark.parametrize("case", ["space", "balance", "scale", "source"])
+    @pytest.mark.parametrize("case", ["space", "balance", "scale", "source", "source-missing-ids"])
     def test_distribution_sections_use_input_rows(self, tmp_path, case):
         """잘못된 id의 행은 참조 판정에서만 빠진다. 분포, 규모, 기대 소스 수는 입력 행으로 센다.
 
@@ -1398,6 +1398,12 @@ class TestBindingCounterexamples716:
                 nodes[0]["id"] = 1 if bad else "n0"
                 return nodes, []
             nodes = [_n("r1", "resource"), {**_n("r2", "resource"), "id": 2 if bad else "r2"}, _n("e", "evidence")]
+            if case == "source-missing-ids":
+                # id 키가 없는 resource 행 둘은 서로 다른 소스로 센다.
+                nodes.insert(2, _n("r3", "resource"))
+                if bad:
+                    nodes[1].pop("id")
+                    nodes[2].pop("id")
             chunk = {"id": "e", "source": "r1", "document_id": "r1", "text": "e body",
                      "metadata": {"evidence_index": 1}}
             return nodes, [chunk]
@@ -1406,5 +1412,6 @@ class TestBindingCounterexamples716:
         bad_nodes, bad_chunks = build(True)
         good = grade_pack(_pack(tmp_path / "good", good_nodes, [], good_chunks))["sections"]
         bad = grade_pack(_pack(tmp_path / "bad", bad_nodes, [], bad_chunks))["sections"]
-        assert bad[case] == good[case]
+        section = "source" if case.startswith("source") else case
+        assert bad[section] == good[section]
         assert bad["integrity"] < good["integrity"]
