@@ -1377,15 +1377,34 @@ class TestBindingCounterexamples716:
         assert "'[]': 1" in line
         assert any("해시 불가 1건" in item for item in report)
 
-    def test_distribution_sections_use_input_rows(self, tmp_path):
-        """잘못된 id의 행은 참조 판정에서만 빠진다. 공간 분포와 균형과 규모는 입력 행으로 센다."""
-        def sections(sub, ident):
-            nodes, edges, chunks = _reference_case("none")
-            for sp in ("subject", "community", "policy", "claim", "resource", "evidence", "lever", "outcome"):
-                nodes += [_n(f"{sp}{i}", sp) for i in range(3)]
-            nodes += [{**_n(f"c{i}"), "id": ident(i)} for i in range(3)]
-            return grade_pack(_pack(tmp_path / sub, nodes, edges, chunks))["sections"]
-        good, bad = sections("good", lambda i: f"c{i}"), sections("bad", lambda i: i + 1)
-        keys = ("space", "balance", "scale")
-        assert {k: bad[k] for k in keys} == {k: good[k] for k in keys}
+    @pytest.mark.parametrize("case", ["space", "balance", "scale", "source"])
+    def test_distribution_sections_use_input_rows(self, tmp_path, case):
+        """잘못된 id의 행은 참조 판정에서만 빠진다. 분포, 규모, 기대 소스 수는 입력 행으로 센다.
+
+        경우마다 걸러진 행으로 세면 점수가 달라지는 입력을 쓴다.
+        """
+        def build(bad):
+            if case == "space":
+                nodes = [_n("r", "resource"), _n("rule", "claim")]
+                for sp in ("subject", "community", "policy", "claim", "resource", "evidence", "lever", "outcome"):
+                    nodes += [_n(f"{sp}{i}", sp) for i in range(3)]
+                nodes += [{**_n(f"c{i}"), "id": i + 1 if bad else f"c{i}"} for i in range(3)]
+                return nodes, []
+            if case == "balance":
+                nodes = [_n("r", "resource"), _n("r2", "resource")] + [_n(f"c{i}") for i in range(3)]
+                return nodes + [{**_n("c9"), "id": 9 if bad else "c9"}], []
+            if case == "scale":
+                nodes = [_n(f"n{i}") for i in range(250)]
+                nodes[0]["id"] = 1 if bad else "n0"
+                return nodes, []
+            nodes = [_n("r1", "resource"), {**_n("r2", "resource"), "id": 2 if bad else "r2"}, _n("e", "evidence")]
+            chunk = {"id": "e", "source": "r1", "document_id": "r1", "text": "e body",
+                     "metadata": {"evidence_index": 1}}
+            return nodes, [chunk]
+
+        good_nodes, good_chunks = build(False)
+        bad_nodes, bad_chunks = build(True)
+        good = grade_pack(_pack(tmp_path / "good", good_nodes, [], good_chunks))["sections"]
+        bad = grade_pack(_pack(tmp_path / "bad", bad_nodes, [], bad_chunks))["sections"]
+        assert bad[case] == good[case]
         assert bad["integrity"] < good["integrity"]

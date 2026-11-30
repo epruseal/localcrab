@@ -114,7 +114,11 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     line(f"2. 공간 균형            : {s2}/10   (최다 비-evidence space '{top_sp}' {ratio:.0%})")
 
     # ── 3. 소스 커버리지 (20) — 청크 보유 소스 / 기대 소스 수 ──
-    expected_src = force_src if force_src else max(1, len(res_ids))
+    # 기대 소스 수는 분포 지표처럼 입력 resource 행으로 센다. 해시할 수 있는 id는 base처럼
+    # 집합으로 세고, 해시할 수 없거나 없는 id의 행은 한 행씩 센다.
+    res_keys = [n.get("id") for n in object_nodes if n["space"] == "resource"]
+    n_res = len({k for k in res_keys if is_hashable(k)}) + sum(1 for k in res_keys if not is_hashable(k))
+    expected_src = force_src if force_src else max(1, n_res)
     # 결측(None)·빈 문자열은 source 문자열로서 절대 계수되지 않는다(2026-08-13
     # 리뷰 결함 폐쇄) — 종전엔 `{c.get("source") for c in chunks}` 가 source 없는
     # 청크의 None 을 그대로 집합에 넣어 "소스 1개"로 잘못 세었다(document_id
