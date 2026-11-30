@@ -143,16 +143,13 @@ def chunk_binding_violations(nodes: list[dict], chunks: list[dict]) -> list[str]
 
 
 def evidence_node_violations(nodes: list[dict], chunks: list[dict]) -> list[str]:
-    """evidence 노드 쪽 결속 오류를 반환한다. 종전 개수 판정을 대신하므로 dangling만 쓴다."""
+    """evidence 노드 쪽 결속 오류를 반환한다. 종전 개수 판정을 대신하므로 dangling만 쓴다.
+
+    nodes는 split_unusable_nodes를 거친 행이다. 잘못된 id는 그 함수가 이미 보고했다.
+    """
     rows, conflicting = _index_nodes(nodes)
     chunk_ids = {ident for ident in map(_chunk_id, chunks) if _valid_id(ident)}
     violations = []
-    for node in nodes:
-        if node.get("space") not in BOUND_SPACES:
-            continue
-        ident = node.get("id")
-        if not _valid_id(ident):
-            violations.append(f"node id 문자열 아님 {_short(ident)}")
     for ident, group in rows.items():
         evidence_rows = sum(1 for node in group if node.get("space") == "evidence")
         if evidence_rows > 1:

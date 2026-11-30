@@ -484,3 +484,9 @@ class TestBindingCounterexamples716:
         """해시할 수 있는 비문자열 id도 base처럼 중복 없이 센다. 두 행 모두 위반이다."""
         result = check_pack(_pack(tmp_path, [{**_n("a"), "id": 7}, {**_n("b"), "id": 7}], []))
         assert (result["ok"], result["nodes"]) == (False, 1)
+
+    def test_evidence_row_conflict_without_chunk_reports_both_reasons(self, tmp_path):
+        """청크 없는 evidence가 다른 공간 행과 충돌하면 결손과 충돌을 모두 보고한다."""
+        result = check_pack(_pack(tmp_path, [_n("proof", "evidence"), _n("proof", "concept")], []))
+        assert result["reasons"] == [
+            "evidence==chunks 위반", "evidence chunk 미존재 proof", "node id 충돌 proof"]
