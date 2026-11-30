@@ -341,3 +341,24 @@ class TestBindingCounterexamples716:
             nodes[1]["node_type"] = []
         result = check_pack(_pack(tmp_path, nodes, [], chunks))
         assert result["ok"] is False
+
+    @pytest.mark.parametrize("fault", ["list-node-id", "missing-node-id"])
+    def test_unusable_node_id_is_a_violation_not_an_exception(self, tmp_path, fault):
+        nodes = [_n("r", "resource"), _n("rule", "claim"), _n("proof", "evidence")]
+        chunks = [_chunk("rule", 1, "claim"), _chunk("proof", 2)]
+        if fault == "list-node-id":
+            nodes[2]["id"] = []
+        else:
+            nodes[2].pop("id")
+        d = _pack(tmp_path, nodes, [], chunks)
+        assert check_pack(d)["ok"] is False
+        assert check_pack(d, ev_lt_ok=True)["ok"] is False
+
+    @pytest.mark.parametrize("with_chunk", [True, False])
+    def test_bad_evidence_node_type_is_a_violation(self, tmp_path, with_chunk):
+        nodes = [_n("r", "resource"), _n("proof", "evidence")]
+        nodes[1]["node_type"] = []
+        chunks = [_chunk("proof", 1)] if with_chunk else []
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is False
+        assert any("타입 오류" in reason for reason in result["reasons"])

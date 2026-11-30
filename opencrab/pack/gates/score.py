@@ -21,7 +21,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from opencrab.pack.gates.chunk_bindings import chunk_binding_violations
+from opencrab.pack.gates.chunk_bindings import chunk_binding_violations, split_unusable_nodes
 from opencrab.pack.jsonl_io import iter_jsonl
 
 NSPACES = ["subject", "community", "policy", "claim", "concept",
@@ -46,6 +46,8 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     chunks = load("chunks.jsonl")
     if not nodes:
         return None
+    # id를 키로 쓰기 전에 쓸 수 없는 id의 행을 떼어 참조 무결성 위반으로 센다.
+    nodes, unusable_nodes = split_unusable_nodes(nodes)
 
     force_src = expected_sources
     # 엣지 포맷 정규화: 대량 import 포맷(from_id/to_id/relation) → 채점 포맷(source_id/target_id/label)
@@ -144,8 +146,8 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     line(f"4. 근거 추적성          : {s4}/20   ({len(linked)}/{len(need)} = {rate:.0%})")
 
     # ── 5. 참조 무결성 (15) ──
-    viol = 0
-    details = []
+    viol = len(unusable_nodes)
+    details = list(unusable_nodes)
     for e in edges:
         if e["source_id"] not in nid:
             viol += 1

@@ -24,7 +24,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from opencrab.pack.gates.chunk_bindings import chunk_binding_violations, evidence_node_violations
+from opencrab.pack.gates.chunk_bindings import (
+    chunk_binding_violations,
+    evidence_node_violations,
+    split_unusable_nodes,
+)
 from opencrab.pack.jsonl_io import iter_jsonl, jsonl_exists
 
 # 정본 키. 이 세 값이 이 모듈의 존재 이유다 — 추측 키로 인라인 점검하면 오탐이 난다.
@@ -49,7 +53,8 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
     if not (jsonl_exists(nfile) and jsonl_exists(efile)):
         return None
 
-    nodes = list(iter_jsonl(nfile))
+    # id를 집합 키로 쓰기 전에 쓸 수 없는 id의 행을 떼어 두 모드 모두 위반으로 보고한다.
+    nodes, unusable_nodes = split_unusable_nodes(list(iter_jsonl(nfile)))
     ids = {row[NODE_ID] for row in nodes}
     n_ev = sum(1 for row in nodes if row.get("space") == "evidence")
     n_edge = dangling = 0
@@ -60,7 +65,7 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
     chunks = list(iter_jsonl(cfile, missing_ok=True))
     n_chunk = len(chunks)
 
-    reasons: list[str] = []
+    reasons: list[str] = list(unusable_nodes)
     if dangling:
         reasons.append("dangling>0")
     if ev_lt_ok:

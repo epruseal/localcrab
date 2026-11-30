@@ -28,6 +28,29 @@ def _chunk_id(chunk):
     return chunk.get("id") if isinstance(chunk, dict) else None
 
 
+def _hashable(value) -> bool:
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
+
+
+def split_unusable_nodes(nodes: list[dict]) -> tuple[list[dict], list[str]]:
+    """id가 없거나 해시할 수 없는 노드 행을 떼어 내고 위반으로 돌려준다.
+
+    두 게이트는 노드 id를 사전과 집합의 키로 쓰므로 그 전에 이 함수를 부른다.
+    """
+    usable, violations = [], []
+    for node in nodes:
+        if isinstance(node, dict) and "id" in node and _hashable(node["id"]):
+            usable.append(node)
+        else:
+            ident = node.get("id") if isinstance(node, dict) else None
+            violations.append(f"node id 누락 또는 해시 불가 {_short(ident)}")
+    return usable, violations
+
+
 def _index_nodes(nodes: list[dict]):
     """문자열 id의 노드 행 전부와, 표현이 다른 행이 있는 id를 돌려준다."""
     rows = defaultdict(list)
@@ -63,16 +86,17 @@ def chunk_binding_violations(nodes: list[dict], chunks: list[dict]) -> list[str]
             violations.append(f"chunk node id 충돌 {_short(ident)}")
             continue
         node = group[0]
+        node_type = node.get("node_type", "Concept")
+        if not isinstance(node_type, str):
+            violations.append(f"chunk node 타입 오류 {_short(ident)}")
+            continue
         space = node.get("space")
         if space == "evidence":
             continue
         if space not in RULE_SPACES:
             violations.append(f"chunk space 허용 밖 {_short(ident)}")
             continue
-        node_type = node.get("node_type", "Concept")
-        if not isinstance(node_type, str):
-            violations.append(f"chunk node 타입 오류 {_short(ident)}")
-        elif resolve_node_space_type(space, node_type)[0] != space:
+        if resolve_node_space_type(space, node_type)[0] != space:
             violations.append(f"chunk node 적재 space 불일치 {_short(ident)}")
         metadata = chunk.get("metadata")
         metadata = metadata if isinstance(metadata, dict) else {}
@@ -90,8 +114,13 @@ def evidence_node_violations(nodes: list[dict], chunks: list[dict]) -> list[str]
     chunk_ids = {ident for ident in map(_chunk_id, chunks) if _valid_id(ident)}
     violations = []
     for node in nodes:
-        if node.get("space") in BOUND_SPACES and not _valid_id(node.get("id")):
-            violations.append(f"node id 문자열 아님 {_short(node.get('id'))}")
+        if node.get("space") not in BOUND_SPACES:
+            continue
+        ident = node.get("id")
+        if not _valid_id(ident):
+            violations.append(f"node id 문자열 아님 {_short(ident)}")
+        elif ident not in chunk_ids and not isinstance(node.get("node_type", "Concept"), str):
+            violations.append(f"node 타입 오류 {_short(ident)}")
     for ident, group in rows.items():
         evidence_rows = sum(1 for node in group if node.get("space") == "evidence")
         if evidence_rows > 1:

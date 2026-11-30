@@ -1259,3 +1259,20 @@ class TestBindingCounterexamples716:
             nodes[1]["node_type"] = []
         result = grade_pack(_pack(tmp_path, nodes, [], chunks))
         assert result["sections"]["integrity"] < 15
+
+    @pytest.mark.parametrize("fault", ["list-node-id", "missing-node-id"])
+    def test_unusable_node_id_is_a_violation_not_an_exception(self, tmp_path, fault):
+        nodes = [_n("r", "resource"), _n("rule", "claim"), _n("proof", "evidence")]
+        chunks = [_chunk("rule", 1, "claim"), _chunk("proof", 2)]
+        if fault == "list-node-id":
+            nodes[2]["id"] = []
+        else:
+            nodes[2].pop("id")
+        result = grade_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["sections"]["integrity"] < 15
+
+    def test_bad_evidence_node_type_is_a_violation(self, tmp_path):
+        nodes = [_n("r", "resource"), _n("proof", "evidence")]
+        nodes[1]["node_type"] = []
+        result = grade_pack(_pack(tmp_path, nodes, [], [_chunk("proof", 1)]))
+        assert result["sections"]["integrity"] < 15
