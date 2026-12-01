@@ -961,8 +961,9 @@ class SqliteVecStore(_SqliteConnMixin):
                 rows.extend(self._knn(qvec, fetch_k, pack=pk))
             rows.sort(key=lambda r: r["distance"])
             return rows
-        # `allow_ann` (#671) is true in five-file mode, or in single-file mode inside the query's
-        # own read snapshot. `_get_ann_cache` reads the invalidation epoch first. No database
+        # `allow_ann` (#671) is true in five-file mode on a connection without an open
+        # transaction (#705), or in single-file mode inside the query's own read snapshot.
+        # `_get_ann_cache` reads the invalidation epoch first. No database
         # read may come between the BEGIN of that snapshot and the epoch read.
         if allow_ann and self._ann == "binary" and self._has_bit_column and (
             predicate is None or pack_scope is not None
@@ -1391,9 +1392,10 @@ class SqliteVecStore(_SqliteConnMixin):
         chunks = [rowids[i:i + _ANN_BLOCK_MAX] for i in range(0, len(rowids), _ANN_BLOCK_MAX)]
         own_snapshot = len(chunks) > 1 and not conn.in_transaction
         metadata: dict[int, Any] = {}
-        if own_snapshot:
-            conn.execute("BEGIN")
         try:
+            # Inside the try: BEGIN can raise after it opened the transaction (#705).
+            if own_snapshot:
+                conn.execute("BEGIN")
             for chunk in chunks:
                 metadata.update(conn.execute(sql, (json.dumps(chunk),)).fetchall())
         finally:

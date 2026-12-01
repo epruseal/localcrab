@@ -786,6 +786,7 @@ A. 스냅숏을 먼저 정하고 fallback을 그 결과에 묶는다. `query()`�
 B. 쓰기 구간 밖 공유 모드 읽기를 한 스냅숏으로 감싼다. `snapshot_opened`가 참이면 `query()`가 `try` 안에서 `_open_snapshot()`(`BEGIN`)을 열고 `finally`에서 `rollback()`한다. 열기를 `try` 밖에 두면 `BEGIN` 뒤 예외가 롤백을 건너뛰어 그 스레드 연결에 트랜잭션이 남고 다음 `unit_of_work`가 거부된다. 스냅숏 안에서 캐시 신선도 판정과 빌드, 후보 후필터, 정밀 재계산이 돈다. 최종 `predicate`는 메모리에 가져온 행에 적용한다. `_open_snapshot()`은 시험이 스냅숏 없는 음성 대조를 만들 이음매이다.
 
 C. `_select_query_mode()`가 `allow_ann`을 받는다. `query()`는 `allow_ann = (self._shared is None) or snapshot_opened`로 넘긴다. 다섯 파일 모드는 그대로이다.
+- 변경(#705): 다섯 파일 모드도 연결에 트랜잭션이 열려 있으면 `allow_ann`이 거짓이다. 롤백이 연결의 변경 누계를 되돌리지 않아, 트랜잭션 안에서 빌드한 캐시가 롤백 뒤에 쓰이는 일을 막는다. 규칙은 `docs/issue-705-ann-scope-freshness.md` 9.1절에 있다.
 
 D. ANN 캐시 신선도는 다섯 파일 모드의 규칙을 바꾸지 않는다. `_get_ann_cache`는 `_ann_cache_fresh`를 잠금 밖과 안에서 부르고, 그 시점에 캐시가 `None`이 아니면 매 호출이 연결의 `data_version`을 기록한다. 캐시가 `None`이면 잠금 밖과 안의 신선도 호출을 모두 건너뛰고 `data_version`도 기록하지 않는다. 첫 호출에서 `data_version`이 바뀌었으면 거짓이다. 둘째 호출은 `data_version`이 기록값과 같으므로 벡터 표 `_rowids`의 `max(rowid)`가 캐시의 값과 같은지만 본다. 단일 모드에서는 질의가 스냅숏 안에서 `data_version`을 읽으므로 두 호출의 값이 같다. 그래서 그래프, 문서, 레지스트리 쓰기가 `data_version`을 올려도 벡터 `max(rowid)`가 그대로면 캐시를 유지한다. 벡터 삽입은 `max(rowid)`를 올려 다음 질의가 재빌드한다.
 - 알려진 한계(기존 동작): 가장 큰 rowid가 아닌 행만 지운 삭제는 `max(rowid)`가 그대로라 캐시가 낡은 채 남을 수 있다. 낡은 id는 정밀 재계산이 건너뛰므로(I4) 영향은 재현율이다. 다섯 파일 모드에도 있으며 #706이 추적한다.

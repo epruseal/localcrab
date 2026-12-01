@@ -811,3 +811,46 @@ def test_chunks_of_one_block_read_one_commit_state(opened, monkeypatch):
     assert other.get_by_id(first) is None and other.get_by_id(second) is None  # the delete committed
     assert (block[0] in matched) == (block[4] in matched), (matched, first, second)
     assert not conn.in_transaction
+
+
+class _FailingConn:
+    """실제 연결을 감싸 한 자리에서 예외를 낸다. `begin`은 BEGIN이 트랜잭션을 연 뒤에 낸다."""
+
+    def __init__(self, conn, where):
+        self._real, self._where, self._reads = conn, where, 0
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def execute(self, sql, *params):
+        cursor = self._real.execute(sql, *params)
+        if self._where == "begin" and sql.strip().upper() == "BEGIN":
+            raise sqlite3.OperationalError("interrupted")
+        if "_auxiliary" in sql:
+            self._reads += 1
+            if self._where == "second_chunk" and self._reads == 2:
+                raise sqlite3.OperationalError("interrupted")
+        return cursor
+
+
+@pytest.mark.parametrize("where", ["begin", "second_chunk"])
+def test_block_transaction_closes_on_errors(opened, monkeypatch, where):
+    """AC15: 블록이 연 읽기 트랜잭션은 시작 문장이나 조각 읽기의 예외 뒤에도 닫힌다.
+
+    예외는 호출자에게 전해지고, 같은 연결의 다음 쓰기가 성공한다.
+    """
+    monkeypatch.setattr(f"{VEC_MODULE}._ANN_BLOCK_MAX", 4)
+    _p, _s, vec = opened("five")
+    _load(vec)
+    assert vec.query("synthetic document 2 topic 2")  # builds the cache
+    cache = vec._ann_cache
+    real = vec._conn
+    failing = _FailingConn(real, where)
+    with monkeypatch.context() as patch:
+        patch.setattr(SqliteVecStore, "_conn", property(lambda self: failing))
+        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+            vec._matching_rows(cache, np.arange(8), lambda meta: True)
+    assert vec._conn is real
+    assert not real.in_transaction
+    vec.delete(["n05"])
+    assert vec.get_by_id("n05") is None
