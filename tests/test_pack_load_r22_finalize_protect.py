@@ -983,7 +983,7 @@ def _reopen(template, d, monkeypatch):
 
 
 def _finalize_with_deep_node(tmp_path, monkeypatch, template, depth):
-    """n6 속성에 깊이 `depth` 의 리스트를 넣고 n6 과 정상 후보 n7 을 입력에서 빼 마감한다.
+    """n6 속성 객체의 중첩 깊이를 `depth` 로 만들고 n6 과 정상 후보 n7 을 입력에서 빼 마감한다.
 
     `template` 저장소의 사본에서 시작한다. 마감에 넘기는 반영 엣지는 스냅샷 엣지 전부라
     독립 엣지 정리는 아무 엣지도 지우지 않는다.
@@ -992,7 +992,8 @@ def _finalize_with_deep_node(tmp_path, monkeypatch, template, depth):
     env = _reopen(template, tmp_path / f"{template.layout}-{depth}", monkeypatch)
     try:
         live = _live(env)
-        _set_props(env, "graph_nodes", "node_id=?", ("n6",), deep=_nested_list(depth))
+        # `depth` 는 속성 객체 깊이(`_nesting_depth` 기준)다. 객체가 한 단이므로 리스트는 한 단 얕다.
+        _set_props(env, "graph_nodes", "node_id=?", ("n6",), deep=_nested_list(depth - 1))
         events, handler = _capture(env, monkeypatch)
         _run_with_low_limit(env, live, set(live["nodes"]) - {"n6", "n7"}, events, handler)
         state = ("n6" in _graph_ids(env), bool(_doc_spaces(env, "n6")), "n6" in _vector_ids(env))
