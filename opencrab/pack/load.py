@@ -4416,9 +4416,9 @@ def incremental_finalize(
     입력 노드 id 인데 현재 그래프 행이 없는 청크 후보는 `reason=input_node_missing` 경고를 남기고
     원본과 슬롯을 모두 남긴다. 입력 청크 id 인데 현재 원본 행이 없는 노드 후보는
     `reason=input_chunk_missing` 으로 보호한다.
-    이 보존은 이번 실행 밖의 작성자가 재판정이 읽은 원본과 그래프 행, 그리고 이 팩 벡터 행을 마감까지
-    바꾸지 않는다는 전제(모든 작성자가 운영 쓰기 잠금을 지킨다)에서 성립한다. 순서, 사유 코드, 전제는
-    6-2절에 있다.
+    이 보존은 이번 실행 밖의 작성자가 재판정이 읽은 원본과 그래프 행을 재판정부터, 이 팩 벡터 행을
+    스냅샷부터 마감 끝까지 바꾸지 않는다는 전제(모든 작성자가 운영 쓰기 잠금을 지킨다)에서 성립한다.
+    순서, 사유 코드, 전제는 6-2절에 있다.
     """
     require_live_data("incremental_finalize")
     principal = _require_bound_principal()
