@@ -1185,7 +1185,8 @@ def pack_live_counts(pack_name: str, graph, docs, vec) -> dict[str, int | None]:
 
     결손의 **원인**(grammar 공간쌍 미정의 등)은 판정하지 않는다 — 숫자만 낸다.
 
-    **`vectors` 는 `int | None`.** 벡터 카운트는 `_vec_backend()` 를 거친다 —
+    **`vectors` 는 `int | None`.** 벡터 카운트는 `available` 을 한 번 읽고 참일 때만
+    `_vec_shape()` 로 모양을 판별한다(`_vec_backend()` 와 같은 게이트를 펼친 형태) —
     종전에는 `getattr(vec, "_conn")` 를 직접 봐서 Chroma·pgvector 에서 **항상 0**
     이었다(둘 다 `_conn` 을 안 낸다). 팩 단위 카운트를 낼 수 있으면(`sql`/
     `chroma`/`sqlalchemy`) 실제로 세어 `int` 를 돌려주고(빈 스토어면 `0`), 낼 수
@@ -4254,12 +4255,41 @@ def _current_graph_rows(graph, ids) -> dict[str, list[tuple[str, object]]]:
 
 
 def _readable_props(raw) -> dict | None:
-    """그래프 속성을 dict 로 해석한다. 해석하지 못하거나 객체가 아니면 `None`."""
+    """그래프 속성을 실제 그래프 삭제와 같은 해석기로 읽는다. 해석하지 못하면 `None`.
+
+    `decode_properties` 는 `_sql_graph_base.delete_node` 가 노드 행과 인접 엣지에 쓰는
+    해석기다. 중복 키 문자열, 객체가 아닌 값, 드라이버가 디코딩한 리스트를 손상으로 본다.
+    """
+    from opencrab.stores._graph_common import decode_properties
+
     try:
-        props = _as_json_dict(raw)
-    except (ValueError, TypeError, RecursionError):
+        props, corrupted = decode_properties(raw)
+    except RecursionError:
         return None
-    return props if isinstance(props, dict) else None
+    return None if corrupted else props
+
+
+def _unreadable_incident_edges(graph, ids) -> set[str]:
+    """`ids` 가운데 인접 엣지 속성을 해석하지 못하는 id 를 낸다.
+
+    `_sql_graph_base.delete_node` 와 같은 행 집합(`from_id` 나 `to_id` 가 그 id)과 같은
+    해석기를 쓴다. 그 삭제는 이런 엣지가 하나라도 있으면 노드 삭제를 거부한다.
+    """
+    edges = graph._table("graph_edges")
+    found: set[str] = set()
+    # 배치 하나가 IN 목록 둘을 쓰므로 SQLite 파라미터 상한 아래로 절반 크기를 쓴다.
+    for batch in _batched(sorted(ids), 250):
+        froms, from_params = _in_names("fid", batch)
+        tos, to_params = _in_names("tid", batch)
+        members = set(batch)
+        for from_id, to_id, properties in graph._fetch_all(
+            f"SELECT from_id, to_id, properties FROM {edges} "
+            f"WHERE from_id IN ({froms}) OR to_id IN ({tos})",
+            {**from_params, **to_params},
+        ):
+            if _readable_props(properties) is None:
+                found.update({from_id, to_id} & members)
+    return found
 
 
 def _finalize_protection(graph, pack_name: str, live_nodes: dict, node_candidates: set[str],
@@ -4270,10 +4300,14 @@ def _finalize_protection(graph, pack_name: str, live_nodes: dict, node_candidate
     `props_unreadable`, `anchor`, `type_changed`, `owner_conflict`, `owner_unreadable` 순서로
     처음 맞는 하나를 받는다. 노드 삭제 후보가 아닌 doc 축 후보는 현재 그래프 행이 있을 때만
     `props_unreadable`, `anchor`, `owner_conflict`, `added_after_snapshot` 가운데 하나를 받는다.
-    현재 그래프 행이 없는 id 는 보호하지 않는다. 계약: `docs/pack-contract-layer.md` 6-2절.
+    현재 그래프 행이 없는 id 는 보호하지 않는다. 앞 사유도 단일 모드 가드의 사유도 받지 않은
+    노드 삭제 후보는 인접 엣지 속성을 해석하지 못하면 `owner_unreadable` 을 받는다. 다섯 파일과
+    PG 그래프 삭제도 그런 엣지가 있으면 노드 삭제를 거부하기 때문이다.
+    계약: `docs/pack-contract-layer.md` 6-2절.
     """
     refusal = getattr(graph, "node_delete_refusal", None)
     protected: dict[str, tuple[str, str]] = {}
+    edge_check: set[str] = set()
     for node_id in node_candidates | doc_candidates:
         rows = current.get(node_id)
         if not rows:
@@ -4290,10 +4324,10 @@ def _finalize_protection(graph, pack_name: str, live_nodes: dict, node_candidate
                 reason = "type_changed"
             elif any(props.get("pack_id") != pack_name for props in typed):
                 reason = "owner_conflict"
-            elif callable(refusal):
-                reason = refusal(snapshot_type, node_id, pack_name)
             else:
-                reason = None
+                reason = refusal(snapshot_type, node_id, pack_name) if callable(refusal) else None
+                if reason is None:
+                    edge_check.add(node_id)
         elif any(props.get("pack_id") != pack_name for _, props in parsed):
             reason = "owner_conflict"
         else:
@@ -4301,6 +4335,8 @@ def _finalize_protection(graph, pack_name: str, live_nodes: dict, node_candidate
         if reason is not None:
             node_type = live_nodes[node_id][0] if node_id in node_candidates else parsed[0][0]
             protected[node_id] = (node_type, reason)
+    for node_id in _unreadable_incident_edges(graph, edge_check):
+        protected[node_id] = (live_nodes[node_id][0], "owner_unreadable")
     return protected
 
 
@@ -4357,6 +4393,8 @@ def incremental_finalize(
     행을 한 번 읽는다. 스냅샷 뒤 앵커가 되거나 타입이나 소유가 바뀐 노드, 속성을 해석하지 못하는
     노드, 단일 모드 그래프 가드가 거부할 노드는 `reason=` 경고를 남기고 doc 축, 벡터, 그래프
     삭제에서 모두 뺀다. 이번 실행 뒤에도 그래프 행이 남는 id 의 슬롯은 두 벡터 삭제가 남긴다.
+    입력 노드 id 인데 현재 그래프 행이 없는 청크 후보는 `reason=input_node_missing` 경고를 남기고
+    원본과 슬롯을 모두 남긴다.
     이 보존은 재판정부터 실행 끝까지 다른 작성자가 상태를 바꾸지 않는다는 전제에서 성립한다.
     순서, 사유 코드, 전제는 6-2절에 있다.
     """
@@ -4456,6 +4494,13 @@ def incremental_finalize(
     node_del_candidates = node_del_candidates - set(protected)
     doc_del_candidates = doc_del_candidates - set(protected)
     remaining = set(current) - node_del_candidates
+    # 보류: 입력 노드 id 인데 현재 그래프 행이 없는 청크 후보. 그 슬롯은 입력 노드 id 라서 두 벡터
+    # 삭제에서 빠진다. 원본까지 지우면 슬롯이 소유 행 없이 남으므로 원본도 남긴다. 같은 입력의
+    # 다음 실행은 노드 적재가 그래프 행을 다시 쓴 뒤 원본만 지운다. 슬롯 삭제 범위는 넓히지 않는다.
+    # 슬롯이 그 사이 다른 팩 것이 됐을 수 있어서다.
+    held = {i for i in chunk_del_candidates if i in bypack_node_ids and i not in current}
+    for source_id in sorted(held):
+        log.warning("마감 보류(%s) chunk/%s reason=input_node_missing", pack_name, source_id)
 
     # ── doc 축 정리: 후보 노드의 모든 space 행을 그래프 노드보다 먼저 지운다(#636) ──
     # load_nodes_incremental 의 F4-c 가 매 증분 실시간으로 대부분 정리하지만,
@@ -4532,7 +4577,8 @@ def incremental_finalize(
                         vec_orphan_del += len(batch)
 
         # 청크 벡터 삭제: 입력 노드 id 와 이번 실행 뒤에도 그래프 행이 남는 id 의 슬롯은
-        # 그 노드가 소유하므로 남긴다(#724). 그래프 행이 없는 id 는 원본과 슬롯을 함께 지운다.
+        # 그 노드가 소유하므로 남긴다(#724). 입력 노드 id 가 아니고 그래프 행도 없는 id 는 원본과
+        # 슬롯을 함께 지운다. 입력 노드 id 인데 그래프 행이 없는 id(`held`)는 원본도 남긴다.
         vec_del_ids = [
             i for i in chunk_del_candidates if i not in bypack_node_ids and i not in remaining
         ]
@@ -4593,10 +4639,11 @@ def incremental_finalize(
             "다음 증분이 다시 시도한다(#636)", pack_name, node_deferred)
 
     # ── 청크 삭제 (delete_pack과 동일 배치 패턴): 벡터를 다 지운 청크만 ──────
+    chunk_targets = chunk_del_candidates - held
     chunk_del_list = [
-        i for i in chunk_del_candidates if not (keep_owners or i in vec_failed)
+        i for i in chunk_targets if not (keep_owners or i in vec_failed)
     ]
-    chunk_vec_deferred = len(chunk_del_candidates) - len(chunk_del_list)
+    chunk_vec_deferred = len(chunk_targets) - len(chunk_del_list)
     for batch in _batched(chunk_del_list):
         try:
             # 삭제 경계의 예외는 경고로 남기고 계속한다.
