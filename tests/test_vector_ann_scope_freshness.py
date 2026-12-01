@@ -11,7 +11,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import sqlite3
 import subprocess
 import sys
@@ -228,9 +230,12 @@ def test_scoped_space_filter_matches_exact_reference(opened, monkeypatch, mode):
     _path, _shared, vec = opened(mode, ef=_query_ef)
     _write_rows(vec, rows)
     rerank = _counter(monkeypatch, vec, "_knn_bit_rerank")
+    refined = _refined(monkeypatch, vec)
     where = _build_chroma_where(spaces=["far"], pack_ids=packs)
     hits = vec.query("Q", n_results=5, where=where)
     assert rerank, "the binary ANN path must serve the large-scope query"
+    # 후보 단계가 실패해 정확 경로로 답한 경우와 구별한다.
+    assert refined, "the ANN path, not the exact fallback, must answer"
     assert _ids(hits) == _reference(rows, where, 5)
 
 
@@ -251,12 +256,14 @@ def test_scoped_candidates_widen_past_the_first_block(opened, monkeypatch, mode,
     _path, _shared, vec = opened(mode, ef=_query_ef, ann_coarse_k=16)
     _write_rows(vec, rows)
     rerank = _counter(monkeypatch, vec, "_knn_bit_rerank")
+    refined = _refined(monkeypatch, vec)
     if kind == "residual":
         where = _build_chroma_where(spaces=["far"], pack_ids=["N0", "N1", "N2", "F0", "F1"])
     else:
         where = {"pack_id": {"$in": ["F0", "F1"]}}
     hits = vec.query("Q", n_results=5, where=where)
     assert rerank
+    assert refined, "the ANN path, not the exact fallback, must answer"
     assert _ids(hits) == _reference(rows, where, 5)
 
 
@@ -406,9 +413,9 @@ def test_same_connection_write_by_another_store_is_seen(opened, monkeypatch):
     def warm():
         # 빌드 뒤 두 번째 질의가 stamp 비교를 통과해 빠른 경로 기록을 남긴다.
         # 그래서 아래 쓰기 뒤의 질의는 stamp가 아니라 빠른 경로를 먼저 만난다.
+        # 내부 기록은 단언하지 않는다. 수정 전 코드에도 이 시험이 삭제 단언까지 닿아야 한다.
         assert vec.query("synthetic document 2 topic 2")
         assert vec.query("synthetic document 2 topic 2")
-        assert vec._ann_seen.record[0] is vec._conn
 
     warm()
     seen = _refined(monkeypatch, vec)
@@ -437,8 +444,10 @@ def test_reopened_connection_does_not_reuse_the_record(opened, monkeypatch, mode
 
     def reader():
         assert vec.query("synthetic document 2 topic 2")
-        old_conn, old_dv, old_changes, _serial = vec._ann_seen.record
-        assert old_conn is vec._conn
+        # 옛 연결의 값은 연결에서 직접 읽는다. 수정 전 코드에도 이 시험이 동작 단언까지 닿아야 한다.
+        old_conn = vec._conn
+        old_dv = old_conn.execute("PRAGMA data_version").fetchone()[0]
+        old_changes = old_conn.total_changes
         _external_delete(path, f"DELETE FROM {vec._table} WHERE pack_id = ?", "B")
         vec._discard_conn(old_conn)
         new_conn = vec._conn
@@ -685,3 +694,120 @@ def test_drop_waits_for_the_epoch_lock(opened):
     thread.join(30)
     assert "error" not in box, box
     assert vec._ann_cache is None and vec._ann_epoch == epoch + 1
+
+
+# ---------------------------------------------------------------------------
+# 구현 후 검증 1회차 지적: 열린 트랜잭션, 표 이름 대소문자, 메타데이터 읽기 단위
+# ---------------------------------------------------------------------------
+
+
+def test_open_transaction_query_does_not_touch_the_cache(opened, monkeypatch):
+    """AC11: 다섯 파일 모드에서 열린 트랜잭션 안의 질의는 캐시를 빌드하지 않는다.
+
+    롤백은 `total_changes`를 되돌리지 않는다. 트랜잭션 안에서 미커밋 상태로 빌드한 캐시가
+    남으면 롤백 뒤 질의가 지운 적 없는 행을 잃는다.
+    """
+    _p, _s, vec = opened("five")
+    _load(vec)
+    assert vec.query("synthetic document 2 topic 2")
+    assert vec.query("synthetic document 2 topic 2")
+    conn = vec._conn
+    build = _counter(monkeypatch, vec, "_build_ann_cache")
+    conn.execute("BEGIN")
+    try:
+        conn.execute(f"DELETE FROM {vec._table} WHERE node_id = ?", ("n05",))
+        for _ in range(2):
+            hits = vec.query("synthetic document 2 topic 2", n_results=N)
+            assert hits and "n05" not in _ids(hits)
+    finally:
+        conn.rollback()
+    assert not build
+    seen = _refined(monkeypatch, vec)
+    hits = vec.query("synthetic document 2 topic 2", n_results=N)
+    assert "n05" in _ids(hits)
+    assert "n05" in seen
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_table_name_case_still_uses_the_ann_path(opened, monkeypatch, mode):
+    """AC12: 소문자로 만든 표를 대문자 이름으로 연 저장소가 큰 범위 질의를 ANN 경로로 답한다."""
+    monkeypatch.setattr(f"{VEC_MODULE}._PACK_KNN_MAX", 1)
+    _p, _s, lower = opened(mode, collection_name="vectors_case")
+    _load_mixed(lower)
+    _p, _s, upper = opened(mode, collection_name="VECTORS_CASE")
+    assert upper._ann_layout(upper._conn) is not None
+    refined = _refined(monkeypatch, upper)
+    where = _build_chroma_where(spaces=["s1"], pack_ids=["A", "B"])
+    hits = upper.query("synthetic document 3 topic 3", n_results=N, where=where)
+    assert refined, "the ANN path, not the exact fallback, must answer"
+    assert hits and all(_build_predicate(where)(hit["metadata"]) for hit in hits)
+    monkeypatch.setattr(upper, "_ann", "")
+    assert _ids(hits) == _ids(upper.query("synthetic document 3 topic 3", n_results=N, where=where))
+
+
+_JSON_ARG = re.compile(r"json_each\('(\[[^']*\])'\)")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_metadata_statement_reads_at_most_the_block_cap(opened, monkeypatch, mode):
+    """AC13: 후보 예산(16)이 블록 상한(4)보다 커도 메타데이터 SQL 문 하나는 상한 이하의 행만 읽는다."""
+    monkeypatch.setattr(f"{VEC_MODULE}._PACK_KNN_MAX", 1)
+    monkeypatch.setattr(f"{VEC_MODULE}._VEC0_K_MAX", 16)
+    monkeypatch.setattr(f"{VEC_MODULE}._ANN_BLOCK_MAX", 4)
+    rows = _widen_rows()
+    _path, _shared, vec = opened(mode, ef=_query_ef, ann_coarse_k=16)
+    _write_rows(vec, rows)
+    assert vec.query("Q")  # builds the cache
+    refined = _refined(monkeypatch, vec)
+    where = _build_chroma_where(spaces=["far"], pack_ids=["N0", "N1", "N2", "F0", "F1"])
+    conn = vec._conn
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        hits = vec.query("Q", n_results=5, where=where)
+    finally:
+        conn.set_trace_callback(None)
+    reads = [
+        len(json.loads(match.group(1)))
+        for s in statements
+        if not s.lstrip().startswith("--") and "_auxiliary" in s
+        for match in [_JSON_ARG.search(s)]
+        if match
+    ]
+    assert reads, statements
+    assert max(reads) <= 4, reads
+    assert sum(reads) > 4, reads  # the first block of 16 rows was read in chunks
+    assert refined
+    assert _ids(hits) == _reference(rows, where, 5)
+
+
+def test_chunks_of_one_block_read_one_commit_state(opened, monkeypatch):
+    """AC14: 다섯 파일 모드에서 한 블록의 두 조각 사이에 다른 연결이 두 조각의 행을 하나씩 지우고
+    commit해도 그 블록의 후보에는 두 행이 모두 있거나 모두 없다."""
+    monkeypatch.setattr(f"{VEC_MODULE}._ANN_BLOCK_MAX", 4)
+    _p, _s, vec = opened("five")
+    _p, _s, other = opened("five")  # same file, another store object and connection
+    _load(vec)
+    assert vec.query("synthetic document 2 topic 2")  # builds the cache
+    cache = vec._ann_cache
+    block = np.arange(8)
+    first, second = str(cache.ids[block[0]]), str(cache.ids[block[4]])
+    conn = vec._conn
+    started = []
+
+    def trace(statement):
+        if statement.lstrip().startswith("--") or "_auxiliary" not in statement:
+            return
+        started.append(1)
+        if len(started) == 2:
+            other.delete([first, second])
+
+    conn.set_trace_callback(trace)
+    try:
+        matched = vec._matching_rows(cache, block, lambda meta: True)
+    finally:
+        conn.set_trace_callback(None)
+    assert len(started) == 2
+    assert other.get_by_id(first) is None and other.get_by_id(second) is None  # the delete committed
+    assert (block[0] in matched) == (block[4] in matched), (matched, first, second)
+    assert not conn.in_transaction

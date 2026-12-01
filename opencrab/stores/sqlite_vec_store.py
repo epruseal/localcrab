@@ -871,10 +871,13 @@ class SqliteVecStore(_SqliteConnMixin):
                 conn.rollback()
         else:
             # This is five-file mode, or single-file mode inside an open transaction (no ANN there).
+            # Five-file mode follows the same rule inside an open transaction (#705): a cache
+            # built or stamped there could hold uncommitted rows, and a rollback does not lower
+            # `total_changes`, so the fast freshness path would keep using that cache.
             rows = self._select_query_mode(
                 qvec, pack_values, predicate, fetch_k, n_results,
                 pack_scope=pack_scope, scope_pack_only=scope_pack_only,
-                allow_ann=self._shared is None,
+                allow_ann=self._shared is None and not self._conn.in_transaction,
             )
 
         hits: list[dict[str, Any]] = []
@@ -1028,7 +1031,10 @@ class SqliteVecStore(_SqliteConnMixin):
         values and scoped queries take the exact path (#705).
         """
         row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (self._table,)
+            # SQLite identifiers ignore ASCII case, and the store accepts a table name that
+            # differs from the created one only in case.
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+            (self._table,),
         ).fetchone()
         match = re.search(r"\bUSING\s+vec0\s*\((.*)\)\s*$", (row[0] if row else "") or "",
                           re.IGNORECASE | re.DOTALL)
@@ -1311,7 +1317,7 @@ class SqliteVecStore(_SqliteConnMixin):
           remaining rows by hamming distance. No database read.
         - otherwise: walk the scope rows in hamming order in blocks (the first
           ``budget`` rows, then blocks of twice the previous size, at most
-          ``_ANN_BLOCK_MAX``). One SQL statement per block reads the metadata by
+          ``_ANN_BLOCK_MAX``). ``_matching_rows`` reads the metadata of a block by
           rowid from ``{table}_auxiliary``, and ``predicate`` (the full filter
           of the post-filter) judges each row. The walk stops when ``budget``
           rows matched or the scope rows are used up. Every matching row of the
@@ -1367,18 +1373,32 @@ class SqliteVecStore(_SqliteConnMixin):
     ) -> list[int]:
         """Rows of ``block`` (indices into ``cache``) whose stored metadata passes ``predicate``.
 
-        One statement reads the metadata of the whole block by rowid. The rowids are bound
-        as one JSON array, so the block size is not limited by the bind-variable cap.
+        Each statement reads the metadata of at most ``_ANN_BLOCK_MAX`` rows by rowid. The
+        rowids are bound as one JSON array, so a statement is not limited by the
+        bind-variable cap. All chunks of one block read the same commit state: single-file
+        mode is already inside the query's read snapshot, and five-file mode wraps two or
+        more chunks in one read transaction of its own (#705). Five-file mode reaches this
+        only on a connection without an open transaction (see ``query``).
         """
         if len(block) == 0:
             return []
         rowids = cache.rowids[block].tolist()
-        rows = self._conn.execute(
+        conn = self._conn
+        sql = (
             f"SELECT rowid, {cache.meta_column} FROM {self._table}_auxiliary"  # noqa: S608
-            " WHERE rowid IN (SELECT value FROM json_each(?))",
-            (json.dumps(rowids),),
-        ).fetchall()
-        metadata = {row[0]: row[1] for row in rows}
+            " WHERE rowid IN (SELECT value FROM json_each(?))"
+        )
+        chunks = [rowids[i:i + _ANN_BLOCK_MAX] for i in range(0, len(rowids), _ANN_BLOCK_MAX)]
+        own_snapshot = len(chunks) > 1 and not conn.in_transaction
+        metadata: dict[int, Any] = {}
+        if own_snapshot:
+            conn.execute("BEGIN")
+        try:
+            for chunk in chunks:
+                metadata.update(conn.execute(sql, (json.dumps(chunk),)).fetchall())
+        finally:
+            if own_snapshot:
+                conn.rollback()
         return [
             index
             for index, rowid in zip(block.tolist(), rowids)

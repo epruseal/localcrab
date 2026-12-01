@@ -91,13 +91,13 @@ sqlite-vec 표준 차원(KURE 1024d)과 맞지 않기 때문이다. sqlite-vec�
   - metadata 필터는 vec0 제약(컬럼 최대 16개, `= != < <= > >=` 6연산자, partition key
     최대 4개)에 묶임 — `pack_id` 등가 필터에는 충분하나 임의 중첩 쿼리는 미지원.
 
-#### 4.1 binary 2단계 양자화 (`VECTOR_ANN=binary`) — 전역 검색 가속
+#### 4.1 binary 2단계 양자화 (`VECTOR_ANN=binary`) — 전역 검색과 큰 팩 범위 검색 가속
 
 sqlite-vec 백엔드 전용 옵트인 기능이며 **기본 off**(미설정 시 기존 exact 경로 100% 불변).
 
 **동작 원리.** float 임베딩(1024×4B)의 **부호 1bit 사본**(`embedding_bit bit[1024]`,
 128B/벡터)을 같은 vec0 테이블에 함께 저장(내구 표현·쓰기 시 동기 유지)하고,
-**전역(무필터) 검색**을 인프로세스 캐시 기반 2단계로 답한다:
+**전역(무필터) 검색**과 **큰 팩 범위(팩 32개 초과) 검색**을 인프로세스 캐시 기반 2단계로 답한다(큰 범위의 후보 단계는 아래 문단):
 
 1. **coarse**: 쿼리 벡터의 부호 비트로 RAM bit 행렬(~23MB) hamming 스캔(numpy
    XOR+`bitwise_count`) → 후보 C개(`VECTOR_ANN_COARSE_K`, 기본 512). 179k 기준 ~16ms.
@@ -116,13 +116,16 @@ MATCH 스캔은 ~336ms(행당 vtab 오버헤드), 임의 point 접근은 ~0.76ms
 비교한다. 그래서 다른 프로세스가 가장 큰 rowid가 아닌 행을 지워도, 같은 연결을 쓰는
 다른 저장소 객체가 써도 다음 쿼리가 재빌드한다. 비벡터 commit은 stamp를 바꾸지 않으므로
 재빌드하지 않는다(#707). 대량 적재 중 전역 ANN 쿼리는 배치마다 재빌드(~3s)를 유발할 수 있다.
+연결에 트랜잭션이 열려 있으면 그 쿼리는 두 모드 모두 캐시를 쓰지 않고 exact 경로로 답한다.
+미커밋 상태로 빌드한 캐시가 롤백 뒤에 남지 않게 하려는 규칙이다.
 설계: `docs/issue-705-ann-scope-freshness.md`.
 
 **팩 32개(`_PACK_KNN_MAX`) 이하의 pack-scoped 검색은 ANN을 타지 않는다** — partition key
 사전필터로 이미 ~8ms라 exact 유지(위 §4.1의 안전 기본). 그보다 큰 팩 범위(읽을 수 있는
 팩 전체 등, #147 3.4(c))는 이 2단계 경로를 탄다. 그때 후보는 범위 안에서 조건 전체에 맞는
 행을 hamming 순서로 모은 것이다(#705). 팩 조건만 있으면 캐시에 든 partition 값으로 고르고,
-`space` 같은 다른 조건이 있으면 행의 메타데이터를 블록 단위로 읽어 판정한다. 후보 예산은
+`space` 같은 다른 조건이 있으면 행의 메타데이터를 블록 단위로 읽어 판정한다. SQL 문 하나는
+많아야 65536행을 읽는다. 블록이 그보다 크면 나눠 읽고, 나눈 조각들은 같은 커밋 상태를 읽는다. 후보 예산은
 `max(VECTOR_ANN_COARSE_K, 4096)`개다. 조건이 희소하거나 맞는 행이 없으면 범위 전체의
 메타데이터를 읽어 그 쿼리가 느려진다. 팩 조건 없이 다른 조건만 있는 쿼리는 exact 경로로
 4096개를 받은 뒤 거른다. 어느 경로든 최종 접근 판정은 결과 행의 메타데이터로 다시 하므로
@@ -476,7 +479,7 @@ opencrab serve
 | `VECTOR_BACKEND` | _(미설정: §2 조건부 규칙)_ | `chroma` \| `sqlite-vec` \| `pgvector` |
 | `VECTOR_DB_FILE` | `vectors.db` | sqlite-vec 벡터 DB 파일명(`LOCAL_DATA_DIR` 하위) |
 | `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. 단일 모드(`SINGLE_SQLITE_FILE`)에서는 게시 DB의 표와 이름이나 `EMBED_DIM`이 다르면 벡터 저장소 생성을 거부한다(MCP 서버는 첫 도구 호출에서, REST 앱은 기동할 때 실패한다) |
-| `VECTOR_ANN` | _(미설정 = off)_ | `binary` = 전역 검색 2단계 양자화 가속(§4.1, sqlite-vec 전용) |
+| `VECTOR_ANN` | _(미설정 = off)_ | `binary` = 전역 검색과 큰 팩 범위(팩 32개 초과) 검색의 2단계 양자화 가속(§4.1, sqlite-vec 전용) |
 | `VECTOR_ANN_COARSE_K` | `512` | binary 2단계 coarse 후보 수 C(recall 튜닝 노브). 큰 팩 범위 검색의 후보 예산은 `max(C, 4096)`. 코드 상한 없음(캐시 행 수가 상한) |
 | `PG_EF_SEARCH` | `500` | pgvector HNSW 쿼리 세션 파라미터 `hnsw.ef_search`(recall/속도 트레이드오프, pgvector 전용). §4.2 재측정으로 값을 150에서 500으로 올렸다(recall@10 게이트 ≥0.95 확보) |
 | `EMBEDDING_BACKEND` | `openai` | `openai` = OpenAI 호환 서버+GGUF 폴백, `local` = minilm |
