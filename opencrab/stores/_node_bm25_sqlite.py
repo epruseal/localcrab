@@ -77,6 +77,13 @@ class ReindexError(RuntimeError):
     """``reindex_key`` failed for one key; the message names the key."""
 
 
+class IndexIntegrityError(RuntimeError):
+    """The snapshot of a ``ready`` index fails a serving check (#554).
+
+    The message names the broken condition, not its cause.
+    """
+
+
 RowToNode = Callable[[Any], dict[str, Any]]
 
 
@@ -418,6 +425,37 @@ def _placeholders(n: int) -> str:
     return ",".join("?" for _ in range(n))
 
 
+def serving_fault(conn: sqlite3.Connection, *, pending: bool) -> str | None:
+    """Return the first serving check that the snapshot fails, or ``None`` (#554).
+
+    The caller holds the read snapshot of a ``ready`` index; the checks only read.
+    Product writes keep every condition (docs/issue-554-bm25-serving-check.md 3.1).
+    ``pending`` tells whether the snapshot has pending rows: the ``doc_nodes`` row
+    count is compared only when it has none, as the open check does (#541 design 5.2).
+    The counts do not compare id sets, so a change that keeps every count passes;
+    ``verify`` reports it.
+    """
+    stats = conn.execute(f"SELECT doc_count, total_len FROM {STATS} WHERE id=1").fetchone()
+    if stats is None:
+        return "stats row missing"
+    doc_count, total_len = int(stats[0]), int(stats[1])
+    docs = int(conn.execute(f"SELECT COUNT(*) FROM {DOCS}").fetchone()[0])
+    if docs != doc_count:
+        return f"index rows {docs} differ from stats doc_count {doc_count}"
+    sizes = int(conn.execute(f"SELECT COUNT(*) FROM {FTS}_docsize").fetchone()[0])
+    if sizes != doc_count:
+        return f"FTS docsize rows {sizes} differ from stats doc_count {doc_count}"
+    # The instance table reads the first occurrence only; the row table would count
+    # every occurrence of the first term.
+    if total_len > 0 and conn.execute(f"SELECT 1 FROM {VINST} LIMIT 1").fetchone() is None:
+        return f"FTS vocabulary empty while stats total_len is {total_len}"
+    if not pending:
+        rows = int(conn.execute("SELECT COUNT(*) FROM doc_nodes").fetchone()[0])
+        if rows != doc_count:
+            return f"doc_nodes rows {rows} differ from stats doc_count {doc_count} with no pending rows"
+    return None
+
+
 def search(
     conn: sqlite3.Connection,
     row_to_node: RowToNode,
@@ -487,6 +525,15 @@ def _search(
     q_terms = [fts_term(t) for t in tokenize(question)]
     if not q_terms or not pack_set:
         return empty, warnings
+    # #554: the state row alone does not prove that the index tables agree. A session
+    # exists only when no connection committed since the version token was read, so a
+    # pass recorded for this version holds for this snapshot too (#667 design 5.2).
+    if session is None or not session.serving_checked():
+        fault = serving_fault(conn, pending=n_pending > 0)
+        if fault is not None:
+            raise IndexIntegrityError(f"node BM25 index fails a serving check: {fault}")
+        if session is not None:
+            session.mark_serving_checked()
     stats = conn.execute(f"SELECT doc_count, total_len FROM {STATS} WHERE id=1").fetchone()
     n_docs = int(stats[0]) if stats else 0
     if n_docs <= 0:

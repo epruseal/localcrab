@@ -367,6 +367,17 @@ def _drop_triggers(store) -> sqlite3.Connection:
     return raw
 
 
+def _remove_behind_the_triggers(raw: sqlite3.Connection, node_id: str) -> None:
+    """Delete a row behind the triggers and add an unrelated one, so the row count stays.
+
+    #554: a row count that differs from the stats with no pending key fails the serving
+    check before the search starts. Keeping the count reaches the row check of #567.
+    """
+    raw.execute("DELETE FROM doc_nodes WHERE node_id=?", (node_id,))
+    raw.execute("INSERT INTO doc_nodes VALUES "
+                "('evidence','filler','Note','{\"text\":\"zzfiller\",\"pack_id\":\"pz\"}','2026-01-01')")
+
+
 def test_retokeniser_finds_a_row_removed_behind_the_triggers(tmp_path, monkeypatch, forced,
                                                              caplog):
     store = _store(tmp_path)
@@ -376,7 +387,7 @@ def test_retokeniser_finds_a_row_removed_behind_the_triggers(tmp_path, monkeypat
     top = _full(store, monkeypatch, q, ["pa"], limit=5)[0][0]["node_id"]
     # Remove a top row behind the triggers: the snapshot has no pending key.
     with _drop_triggers(store) as raw:
-        raw.execute("DELETE FROM doc_nodes WHERE node_id=?", (top,))
+        _remove_behind_the_triggers(raw, top)
     full, _ = _full(store, monkeypatch, q, ["pa"], limit=5)
     got, _ = _search(store, q, ["pa"], limit=5)
     assert top not in {h["node_id"] for h in got}
@@ -396,7 +407,7 @@ def test_row_check_falls_back_without_retokenising(tmp_path, monkeypatch, forced
     top = _full(store, monkeypatch, q, ["pa"], limit=5)[0][0]["node_id"]
     with _drop_triggers(store) as raw:
         if change == "delete":
-            raw.execute("DELETE FROM doc_nodes WHERE node_id=?", (top,))
+            _remove_behind_the_triggers(raw, top)
         else:
             raw.execute("UPDATE doc_nodes SET properties=json_set(properties, '$.pack_id', 'pz') "
                         "WHERE node_id=?", (top,))
