@@ -293,8 +293,10 @@ class Settings(BaseSettings):
     #   "binary"         : binary 2단계 양자화(docs/vector-backends.md §4.1). 전역(pack 미지정) 검색을
     #                      ① bit 해밍 coarse(부호 1bit 사본, 후보 C개 추림) →
     #                      ② float cosine rerank 로 답해 179k×1024d 브루트포스
-    #                      p95 ~868ms 를 ~30ms 대로 낮춘다. pack-scoped 검색은
-    #                      partition 사전필터로 이미 ~8ms 라 exact 유지(안전 기본).
+    #                      p95 ~868ms 를 ~30ms 대로 낮춘다. 팩이 _PACK_KNN_MAX(32)개
+    #                      이하인 pack-scoped 검색은 partition 사전필터로 이미 ~8ms 라
+    #                      exact 유지(안전 기본). 그보다 큰 팩 범위 질의도 이 경로를
+    #                      타며 후보는 범위 안에서 조건에 맞는 행으로 고른다(#705).
     #
     # 전제: vec0 테이블에 embedding_bit 컬럼 필요. 신규/빈 DB 는 생성 시 자동 포함,
     #       기존 DB 는 scripts/migrate_add_binary_quantization.py 로 비파괴 backfill
@@ -310,8 +312,9 @@ class Settings(BaseSettings):
         # Literal["", "binary"] — pydantic-settings 호환을 위해 str 사용
     )
     # binary 2단계의 coarse 후보 수 C (recall 튜닝 노브). C↑ → exact 근접·느려짐.
-    # recall@10 >= 0.95 게이트를 통과하는 최소값을 벤치로 채택(docs/vector-backends.md §4.1). vec0 k 상한
-    # (4096)으로 클램프됨.
+    # recall@10 >= 0.95 게이트를 통과하는 최소값을 벤치로 채택(docs/vector-backends.md §4.1).
+    # 전역 검색은 hamming 상위 C개를 후보로 쓴다. 큰 팩 범위 질의는 max(C, 4096)개를 조건에 맞는
+    # 행의 후보 예산으로 쓴다(#705). 코드는 상한으로 자르지 않으며 캐시 행 수가 실제 상한이다.
     vector_ann_coarse_k: int = Field(default=512, alias="VECTOR_ANN_COARSE_K")
 
     # ------------------------------------------------------------------

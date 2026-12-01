@@ -346,20 +346,27 @@ def test_build_that_crosses_a_commit_does_not_install_a_stale_cache(env, monkeyp
     assert "n05" not in _ids(vec.query("synthetic document 1 topic 1", n_results=N))
 
 
-class _PausingDict(dict):
-    """`get`의 첫 호출(PRAGMA data_version 직후, 스냅숏이 이미 고정됨)에서 멈춘다."""
+class _PausingRecord:
+    """신선도 기록의 첫 읽기(PRAGMA data_version 직후, 스냅숏이 이미 고정됨)에서 멈춘다.
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    `threading.local`이 아니다. 시험은 기록을 한 스레드에서만 읽는다."""
+
+    def __init__(self):
         self.paused, self.resume = threading.Event(), threading.Event()
         self._armed = True
+        self._value = None
 
-    def get(self, key, default=None):
+    @property
+    def record(self):
         if self._armed:
             self._armed = False
             self.paused.set()
             assert self.resume.wait(30)
-        return super().get(key, default)
+        return self._value
+
+    @record.setter
+    def record(self, value):
+        self._value = value
 
 
 def test_warm_path_pins_epoch_before_the_snapshot(env, monkeypatch):
@@ -368,8 +375,8 @@ def test_warm_path_pins_epoch_before_the_snapshot(env, monkeypatch):
     vec.query("synthetic document 1 topic 1")
     writer.upsert_texts(["new doc"], [{"pack_id": "A", "space": "s1"}], ["added"])
     build = _counter(monkeypatch, vec, "_build_ann_cache")
-    pausing = _PausingDict(vec._conn_dv)
-    vec._conn_dv = pausing
+    pausing = _PausingRecord()
+    vec._ann_seen = pausing
     thread, box = _in_thread(lambda: vec.query("synthetic document 1 topic 1", n_results=N))
     assert pausing.paused.wait(30)
     with shared.unit_of_work():
@@ -547,13 +554,16 @@ def test_identity_candidate_filter_still_returns_only_scoped_rows(tmp_path, monk
     vec = _open(path, shared)
     called = []
 
-    def identity(cand, cache, pack_scope):
+    def identity(cache, ham, pack_scope, predicate, budget, *, pack_only):
+        """No candidate judgement: every cached row is a candidate."""
+        import numpy as np
+
         called.append(1)
-        return cand
+        return np.arange(len(cache.ids))
 
     try:
         _load_mixed(vec)
-        monkeypatch.setattr(vec, "_filter_candidates_by_pack", identity)
+        monkeypatch.setattr(vec, "_scoped_candidates", identity)
         hits = vec.query("synthetic document 3 topic 3", n_results=N, where=_scope_where(["s1"]))
         assert called
         assert hits

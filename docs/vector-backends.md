@@ -109,14 +109,24 @@ sqlite-vec 백엔드 전용 옵트인 기능이며 **기본 off**(미설정 시 
 MATCH 스캔은 ~336ms(행당 vtab 오버헤드), 임의 point 접근은 ~0.76ms/행(접근마다
 4MB 벡터 청크 실체화)이라 vec0 네이티브 2단계는 ~730ms — 게이트(≤100ms) 불달성.
 캐시는 첫 전역 ANN 쿼리에서 지연 빌드(~3s, vec0 shadow 청크 직독 — vtab 풀스캔은
-~97s)되고, 이 스토어의 쓰기 시 즉시 무효화 + 쿼리마다 O(1) 신선도 체크
-(`{table}_rowids` max rowid, `PRAGMA data_version`)로 외부 라이터 변경을 감지해
-재빌드한다. 대량 적재 중 전역 ANN 쿼리는 배치마다 재빌드(~3s)를 유발할 수 있다.
+~97s)되고, 이 스토어의 쓰기는 commit 뒤 즉시 캐시를 무효화한다. 쿼리마다 하는
+신선도 체크는 두 단계다(#706). 먼저 연결의 `PRAGMA data_version`과 변경 누계
+(`total_changes`)를 읽고, 이 스레드가 같은 연결과 같은 캐시에서 남긴 기록과 같으면
+그대로 쓴다. 다르면 stamp `(max(rowid), count(*))`(`{table}_rowids`)를 빌드 때 값과
+비교한다. 그래서 다른 프로세스가 가장 큰 rowid가 아닌 행을 지워도, 같은 연결을 쓰는
+다른 저장소 객체가 써도 다음 쿼리가 재빌드한다. 비벡터 commit은 stamp를 바꾸지 않으므로
+재빌드하지 않는다(#707). 대량 적재 중 전역 ANN 쿼리는 배치마다 재빌드(~3s)를 유발할 수 있다.
+설계: `docs/issue-705-ann-scope-freshness.md`.
 
-**pack-scoped 검색과 잔여 필터(where) 쿼리는 ANN을 타지 않는다** — pack 은
-partition key 사전필터로 이미 ~8ms라 exact 유지(위 §4.1의 안전 기본), 잔여 필터는
-post-filter 후보 풀을 보존하기 위해 exact 폴백. 따라서 pack isolation 특성은
-ANN on/off와 무관하게 동일하다.
+**팩 32개(`_PACK_KNN_MAX`) 이하의 pack-scoped 검색은 ANN을 타지 않는다** — partition key
+사전필터로 이미 ~8ms라 exact 유지(위 §4.1의 안전 기본). 그보다 큰 팩 범위(읽을 수 있는
+팩 전체 등, #147 3.4(c))는 이 2단계 경로를 탄다. 그때 후보는 범위 안에서 조건 전체에 맞는
+행을 hamming 순서로 모은 것이다(#705). 팩 조건만 있으면 캐시에 든 partition 값으로 고르고,
+`space` 같은 다른 조건이 있으면 행의 메타데이터를 블록 단위로 읽어 판정한다. 후보 예산은
+`max(VECTOR_ANN_COARSE_K, 4096)`개다. 조건이 희소하거나 맞는 행이 없으면 범위 전체의
+메타데이터를 읽어 그 쿼리가 느려진다. 팩 조건 없이 다른 조건만 있는 쿼리는 exact 경로로
+4096개를 받은 뒤 거른다. 어느 경로든 최종 접근 판정은 결과 행의 메타데이터로 다시 하므로
+pack isolation 특성은 ANN on/off와 무관하게 동일하다.
 
 **스키마 감지 게이팅.** vec0는 테이블에 bit 컬럼이 있으면 모든 INSERT에 bit 값을
 요구한다(NULL 불허). 따라서 쓰기 경로는 config 플래그가 아니라 **실제 테이블 스키마**
@@ -467,7 +477,7 @@ opencrab serve
 | `VECTOR_DB_FILE` | `vectors.db` | sqlite-vec 벡터 DB 파일명(`LOCAL_DATA_DIR` 하위) |
 | `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. 단일 모드(`SINGLE_SQLITE_FILE`)에서는 게시 DB의 표와 이름이나 `EMBED_DIM`이 다르면 벡터 저장소 생성을 거부한다(MCP 서버는 첫 도구 호출에서, REST 앱은 기동할 때 실패한다) |
 | `VECTOR_ANN` | _(미설정 = off)_ | `binary` = 전역 검색 2단계 양자화 가속(§4.1, sqlite-vec 전용) |
-| `VECTOR_ANN_COARSE_K` | `512` | binary 2단계 coarse 후보 수 C(recall 튜닝 노브, ≤4096) |
+| `VECTOR_ANN_COARSE_K` | `512` | binary 2단계 coarse 후보 수 C(recall 튜닝 노브). 큰 팩 범위 검색의 후보 예산은 `max(C, 4096)`. 코드 상한 없음(캐시 행 수가 상한) |
 | `PG_EF_SEARCH` | `500` | pgvector HNSW 쿼리 세션 파라미터 `hnsw.ef_search`(recall/속도 트레이드오프, pgvector 전용). §4.2 재측정으로 값을 150에서 500으로 올렸다(recall@10 게이트 ≥0.95 확보) |
 | `EMBEDDING_BACKEND` | `openai` | `openai` = OpenAI 호환 서버+GGUF 폴백, `local` = minilm |
 | `OPENAI_API_BASE` | `http://<server-host>:1234/v1` | OpenAI 호환 서버 주소. 콤마로 여러 URL 을 나열하면 순서대로 시도하는 체인이 된다(예: `http://a:1234/v1,http://b:1234/v1`) — 첫 서버 장애 시 다음 서버, 전부 장애 시 GGUF 폴백. 단일 URL 이면 기존과 동일 |
