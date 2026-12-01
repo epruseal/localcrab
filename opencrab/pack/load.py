@@ -51,7 +51,7 @@ import logging
 import re
 import sys
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from decimal import Decimal
 from functools import wraps
 from pathlib import Path
@@ -4254,11 +4254,48 @@ def _current_graph_rows(graph, ids) -> dict[str, list[tuple[str, object]]]:
     return rows
 
 
+# 재판정의 속성 판독이 실제 그래프 삭제보다 남겨 두는 Python 프레임 수(#750). 그래프
+# 삭제는 저장소 래퍼와 트랜잭션 콜백을 거쳐 재판정보다 깊은 곳에서 같은 해석기를 부른다.
+# 해석기는 중첩 한 단마다 프레임 하나를 쓰므로, 이 여유분이 그 차이를 덮어야 두 판정이
+# 같다. 보존 쪽으로만 넉넉하게 잡은 값이다.
+_DECODE_FRAME_MARGIN = 100
+
+
+def _nesting_depth(value) -> int:
+    """객체와 리스트의 중첩 깊이를 반복문으로 센다. 최상위 객체가 1 이다."""
+    deepest = 0
+    pending = [(value, 1)]
+    while pending:
+        item, depth = pending.pop()
+        if isinstance(item, Mapping):
+            children = item.values()
+        elif isinstance(item, (list, tuple)):
+            children = item
+        else:
+            continue
+        deepest = max(deepest, depth)
+        pending.extend((child, depth + 1) for child in children)
+    return deepest
+
+
+def _stack_depth() -> int:
+    """호출자 기준 현재 Python 스택의 프레임 수."""
+    frame, depth = sys._getframe(1), 0
+    while frame is not None:
+        depth += 1
+        frame = frame.f_back
+    return depth
+
+
 def _readable_props(raw) -> dict | None:
     """그래프 속성을 실제 그래프 삭제와 같은 해석기로 읽는다. 해석하지 못하면 `None`.
 
     `decode_properties` 는 `_sql_graph_base.delete_node` 가 노드 행과 인접 엣지에 쓰는
     해석기다. 중복 키 문자열, 객체가 아닌 값, 드라이버가 디코딩한 리스트를 손상으로 본다.
+    해석기는 재귀로 검사하므로 성공 여부가 호출 지점의 스택 깊이에 달려 있다. 그래서
+    해석에 성공해도 중첩 깊이와 지금 스택 깊이와 `_DECODE_FRAME_MARGIN` 의 합이 재귀
+    한도에 닿으면 `None` 을 낸다. 실제 삭제가 더 깊은 곳에서 같은 값을 거부할 수 있기
+    때문이다(#750).
     """
     from opencrab.stores._graph_common import decode_properties
 
@@ -4266,7 +4303,11 @@ def _readable_props(raw) -> dict | None:
         props, corrupted = decode_properties(raw)
     except RecursionError:
         return None
-    return None if corrupted else props
+    if corrupted:
+        return None
+    if _nesting_depth(props) + _stack_depth() + _DECODE_FRAME_MARGIN >= sys.getrecursionlimit():
+        return None
+    return props
 
 
 def _unreadable_incident_edges(graph, ids) -> set[str]:
@@ -4319,6 +4360,8 @@ def _finalize_protection(graph, docs, pack_name: str, live_nodes: dict, node_can
     PG 그래프 삭제도 그런 엣지가 있으면 노드 삭제를 거부하기 때문이다. 그다음으로 입력 청크 id 인
     노드 삭제 후보는 현재 청크 원본 행이 없으면 `input_chunk_missing` 을 받는다. 그 슬롯은 입력 청크
     id 라서 두 벡터 삭제에서 빠지므로, 그래프 노드를 지우면 소유 행 없이 남는다.
+    노드 행과 인접 엣지의 판독은 `_readable_props` 로 한다. 재귀 한도 근처의 중첩 깊이는
+    실제 삭제가 거부할 수 있으므로 해석 실패로 본다(#750).
     계약: `docs/pack-contract-layer.md` 6-2절.
     """
     refusal = getattr(graph, "node_delete_refusal", None)

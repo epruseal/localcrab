@@ -15,10 +15,14 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
 import sqlite3
+import sys
+from pathlib import Path
 
 import pytest
 
+import tests.test_single_incremental_load as base
 from opencrab.auth import principal_scope
 from opencrab.pack import load as pack_load
 from tests.test_single_incremental_load import (
@@ -910,5 +914,169 @@ def test_pack_live_counts_folds_an_available_read_failure_into_unknown(tmp_path,
         counts = pack_load.pack_live_counts(PACK, env.graph, env.docs, failing)
         assert counts == dict(normal, vectors=None), (normal, counts)
         assert isinstance(normal["vectors"], int)
+    finally:
+        env.close()
+
+
+# ───────────────────── 속성 깊이 경계(#750, A13) ─────────────────────
+
+# 시험 안에서 재귀 한도를 "지금 스택 깊이 + 이 값" 으로 낮춘다. 마감 내부 호출과 탐색할
+# 중첩 깊이가 함께 들어갈 만큼 잡는다.
+_LOW_LIMIT_SPAN = 400
+_GONE, _KEPT = (False, False, False), (True, True, True)
+
+
+def _nested_list(depth):
+    """중첩 깊이가 `depth` 인 빈 리스트를 반복문으로 만든다."""
+    value: list = []
+    for _ in range(depth - 1):
+        value = [value]
+    return value
+
+
+def _stack_now():
+    frame, depth = sys._getframe(1), 0
+    while frame is not None:
+        depth += 1
+        frame = frame.f_back
+    return depth
+
+
+def _run_with_low_limit(env, live, nodes, events, handler):
+    """재귀 한도를 지금 스택 깊이 + `_LOW_LIMIT_SPAN` 으로 낮춘 채 마감하고 한도를 되돌린다."""
+    saved = sys.getrecursionlimit()
+    sys.setrecursionlimit(_stack_now() + _LOW_LIMIT_SPAN)
+    try:
+        _run_logged(env, live, nodes, set(live["chunks"]), events, handler)
+    finally:
+        sys.setrecursionlimit(saved)
+
+
+def _initial_template(tmp_path, monkeypatch, layout):
+    """첫 적재까지 마친 저장소를 만들고 닫는다. 깊이마다 이 파일들의 사본에서 시작한다."""
+    env = _Env(layout, tmp_path / f"{layout}-template", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+    finally:
+        env.close()
+    return env
+
+
+def _reopen(template, d, monkeypatch):
+    """닫은 템플릿의 저장소 파일을 `d` 로 복사하고 `_Env` 와 같은 구성으로 다시 연다."""
+    shutil.copytree(template.d, d)
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(d))
+    paths = {role: d / Path(path).relative_to(template.d) for role, path in template.paths.items()}
+    env = _Env.__new__(_Env)
+    env.layout, env.d, env.user_id, env.paths = template.layout, d, template.user_id, paths
+    env.shared, kw = None, {}
+    if template.layout == "single":
+        env.path = paths["graph"]
+        env.shared = base.SharedSqliteFile(str(env.path))
+        kw = {"shared": env.shared}
+    env.graph = base.LocalGraphStore(str(paths["graph"]), **kw)
+    env.docs = base.LocalSQLDocStore(str(paths["doc"]), **kw)
+    env.vec = base.SqliteVecStore(str(paths["vec"]), embedding_function=base._embed, dim=base.DIM, **kw)
+    env.sql = base.SQLStore(f"sqlite:///{paths['registry']}", **kw)
+    env.builder = base.OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
+    return env
+
+
+def _finalize_with_deep_node(tmp_path, monkeypatch, template, depth):
+    """n6 속성에 깊이 `depth` 의 리스트를 넣고 n6 과 정상 후보 n7 을 입력에서 빼 마감한다.
+
+    `template` 저장소의 사본에서 시작한다. 마감에 넘기는 반영 엣지는 스냅샷 엣지 전부라
+    독립 엣지 정리는 아무 엣지도 지우지 않는다.
+    반환: (n6 의 (그래프 행, doc 행, 슬롯) 존재 여부, 사건 목록).
+    """
+    env = _reopen(template, tmp_path / f"{template.layout}-{depth}", monkeypatch)
+    try:
+        live = _live(env)
+        _set_props(env, "graph_nodes", "node_id=?", ("n6",), deep=_nested_list(depth))
+        events, handler = _capture(env, monkeypatch)
+        _run_with_low_limit(env, live, set(live["nodes"]) - {"n6", "n7"}, events, handler)
+        state = ("n6" in _graph_ids(env), bool(_doc_spaces(env, "n6")), "n6" in _vector_ids(env))
+        assert "n7" not in _graph_ids(env), "정상 후보를 지우지 않았다"
+        return state, events
+    finally:
+        env.close()
+
+
+def _assert_consistent(state, events, depth):
+    """그래프 행만 남는 혼합 상태가 없다. 남으면 첫 쓰기 전에 `props_unreadable` 로 알렸다."""
+    assert state in (_GONE, _KEPT), f"깊이 {depth}: 혼합 상태 {state}, {events}"
+    if state == _KEPT:
+        assert _reasons(events, "n6") == ["props_unreadable"], (depth, events)
+        _assert_warning_precedes_writes(events, "n6", "props_unreadable", "n7")
+    else:
+        assert _reasons(events, "n6") == [], (depth, events)
+
+
+def test_nesting_depth_is_counted_without_recursion():
+    """깊이 세기는 재귀 한도보다 깊은 값도 반복문으로 센다."""
+    assert pack_load._nesting_depth({"a": 1}) == 1
+    assert pack_load._nesting_depth({"a": [1, {"b": "x"}]}) == 3
+    assert pack_load._nesting_depth({"a": [1, {"b": []}]}) == 4, "빈 컨테이너도 한 단이다"
+    assert pack_load._nesting_depth("text") == 0
+    deep = _nested_list(sys.getrecursionlimit() + 50)
+    assert pack_load._nesting_depth({"v": deep}) == sys.getrecursionlimit() + 51
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_shallow_nested_properties_are_deleted_normally(tmp_path, monkeypatch, layout):
+    """정상: 몇 단 중첩된 속성의 후보는 그래프 행, doc 행, 슬롯이 모두 지워진다."""
+    template = _initial_template(tmp_path, monkeypatch, layout)
+    state, events = _finalize_with_deep_node(tmp_path, monkeypatch, template, 3)
+    assert state == _GONE, events
+    _assert_consistent(state, events, 3)
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_properties_deeper_than_the_recursion_limit_are_kept(tmp_path, monkeypatch, layout):
+    """오류: 재귀 한도를 넘는 깊이는 해석부터 실패해 `props_unreadable` 로 세 가지가 남는다."""
+    depth = _LOW_LIMIT_SPAN + 50
+    template = _initial_template(tmp_path, monkeypatch, layout)
+    state, events = _finalize_with_deep_node(tmp_path, monkeypatch, template, depth)
+    assert state == _KEPT, events
+    _assert_consistent(state, events, depth)
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_no_depth_leaves_a_graph_row_without_its_doc_rows_and_slot(tmp_path, monkeypatch, layout):
+    """경계: 깊이 3부터 `_LOW_LIMIT_SPAN` 까지 어느 깊이에서도 그래프 행만 남지 않는다(#750).
+
+    낮춘 재귀 한도에서 모든 깊이를 차례로 검사한다. 깊이 사이의 단조성은 가정하지 않는다.
+    구간에 지워진 깊이와 보호된 깊이가 모두 있어 구간이 보호 경계를 지난다.
+    """
+    template = _initial_template(tmp_path, monkeypatch, layout)
+    seen = {}
+    for depth in range(3, _LOW_LIMIT_SPAN + 1):
+        state, events = _finalize_with_deep_node(tmp_path, monkeypatch, template, depth)
+        _assert_consistent(state, events, depth)
+        seen[depth] = state
+    assert set(seen.values()) == {_GONE, _KEPT}, seen
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_deep_incident_edge_keeps_the_candidate(tmp_path, monkeypatch, layout):
+    """엣지: 인접 엣지 속성만 깊은 후보는 `owner_unreadable` 로 노드 행, doc 행, 슬롯, 그 엣지가 남는다.
+
+    그 엣지는 이번 입력의 엣지에 남아 독립 엣지 정리 후보가 아니다.
+    """
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        _set_props(env, "graph_edges", "from_id=? AND to_id=?", ("n4", "n5"),
+                   deep=_nested_list(_LOW_LIMIT_SPAN + 50))
+        edge = _edge_row(env, "n4", "n5")
+        events, handler = _capture(env, monkeypatch)
+        _run_with_low_limit(env, live, set(live["nodes"]) - {"n5", "n7"}, events, handler)
+        assert _reasons(events, "n5") == ["owner_unreadable"], events
+        _assert_warning_precedes_writes(events, "n5", "owner_unreadable", "n7")
+        assert "n5" in _graph_ids(env)
+        assert _doc_spaces(env, "n5") == {"resource"} and "n5" in _vector_ids(env)
+        assert _edge_row(env, "n4", "n5") == edge
+        assert "n7" not in _graph_ids(env), "정상 후보를 지우지 않았다"
     finally:
         env.close()
