@@ -813,6 +813,16 @@ def _remove_gold_fts_row(path: str) -> None:
     _raw(path, f"DELETE FROM {nbm.FTS} WHERE rowid=?", (_gold_key(path),))
 
 
+def _add_docs_row(path: str) -> None:
+    """A DOCS row with no FTS row and no node: the index has more rows than the stats."""
+    _raw(path, f"INSERT INTO {nbm.DOCS} VALUES (999999,'evidence','ghost','a',1,'2026-01-01')")
+
+
+def _add_fts_row(path: str) -> None:
+    """An FTS row with no DOCS row: the docsize table has more rows than the stats."""
+    _raw(path, f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES (999999, 'zzghost')")
+
+
 def _remove_stats_row(path: str) -> None:
     _raw(path, f"DELETE FROM {nbm.STATS}")
 
@@ -831,6 +841,8 @@ _DAMAGE = [
     pytest.param(_remove_gold_entry, "unavailable", id="e3i-entry-removed"),
     pytest.param(_remove_gold_docs_row, "unavailable", id="docs-row-removed"),
     pytest.param(_remove_gold_fts_row, "unavailable", id="fts-row-removed"),
+    pytest.param(_add_docs_row, "unavailable", id="docs-row-added"),
+    pytest.param(_add_fts_row, "unavailable", id="fts-row-added"),
     pytest.param(_remove_stats_row, "memory", id="stats-row-removed"),
     pytest.param(_add_row_without_trigger, "memory", id="row-added-without-trigger"),
 ]
