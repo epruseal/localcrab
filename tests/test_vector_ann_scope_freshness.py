@@ -401,16 +401,64 @@ def test_same_connection_write_by_another_store_is_seen(opened, monkeypatch):
     path, shared, vec = opened("single")
     _p, _s, other = opened("single", shared=shared)
     _load(vec)
-    assert vec.query("synthetic document 2 topic 2")
     assert other._conn is vec._conn
+
+    def warm():
+        # 빌드 뒤 두 번째 질의가 stamp 비교를 통과해 빠른 경로 기록을 남긴다.
+        # 그래서 아래 쓰기 뒤의 질의는 stamp가 아니라 빠른 경로를 먼저 만난다.
+        assert vec.query("synthetic document 2 topic 2")
+        assert vec.query("synthetic document 2 topic 2")
+        assert vec._ann_seen.record[0] is vec._conn
+
+    warm()
     seen = _refined(monkeypatch, vec)
     other.delete(["n05"])
     assert vec.query("synthetic document 2 topic 2", n_results=N)
     assert seen and "n05" not in seen
+    warm()
     seen.clear()
     other.upsert_texts(["brand new document"], [{"pack_id": "A", "space": "s1"}], ["added"])
     assert "added" in _ids(vec.query("brand new document", n_results=N))
     assert "added" in seen
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_reopened_connection_does_not_reuse_the_record(opened, monkeypatch, mode):
+    """연결을 폐기한 스레드는 옛 연결의 빠른 경로 기록을 믿지 않는다.
+
+    다른 프로세스가 그 사이에 commit해도 새 연결은 닫힌 연결과 같은 data_version과
+    total_changes를 낼 수 있다. 두 연결은 연결 객체로만 구별된다.
+    """
+    path, _shared, vec = opened(mode)
+    _load(vec)
+    assert vec.query("synthetic document 2 topic 2")  # the cache now holds pack B
+    deleted = [rid for i, rid in enumerate(IDS) if PACKS[i % 3] == "B"]
+    seen = _refined(monkeypatch, vec)
+
+    def reader():
+        assert vec.query("synthetic document 2 topic 2")
+        old_conn, old_dv, old_changes, _serial = vec._ann_seen.record
+        assert old_conn is vec._conn
+        _external_delete(path, f"DELETE FROM {vec._table} WHERE pack_id = ?", "B")
+        vec._discard_conn(old_conn)
+        new_conn = vec._conn
+        assert new_conn is not old_conn
+        # 이 시험이 기대는 충돌: 다른 연결이 같은 값을 낸다.
+        assert (new_conn.execute("PRAGMA data_version").fetchone()[0], new_conn.total_changes) == (
+            old_dv,
+            old_changes,
+        )
+        seen.clear()
+        vec.query("synthetic document 2 topic 2", n_results=N)
+        _scoped_query(vec, N)
+        return list(seen)
+
+    monkeypatch.setattr(f"{VEC_MODULE}._PACK_KNN_MAX", 1)
+    thread, box = _in_thread(reader)
+    thread.join(60)
+    assert "error" not in box, box
+    assert box["value"]
+    assert not set(box["value"]) & set(deleted), sorted(set(box["value"]) & set(deleted))
 
 
 # ---------------------------------------------------------------------------

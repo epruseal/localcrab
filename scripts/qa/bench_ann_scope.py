@@ -11,13 +11,14 @@
   ``AUTOINCREMENT``이고 가장 큰 rowid를 지운 뒤 넣은 행이 더 큰 rowid를 받는다는 사실을 보인다.
 - ``build <db> <rows>``: 팩 60개, 군집 64개, 공간 6개(+ 희소 공간 ``rare`` 약 0.5%)인 합성 DB를 만든다.
   같은 인자는 같은 DB를 만든다.
-- ``measure <db> <label> <out.json> [--reference] [--ann binary|off]``: 질의 종류마다 지연을 재고,
-  ``--reference``이면 팩별 정확 KNN 정답과 비교한 재현율과 같은 후보 규칙의 시뮬레이션 재현율을 더한다.
+- ``measure <db> <label> <out.json> [--reference] [--ann binary|off] [--kinds a,b]``: 질의 종류마다
+  지연을 재고, ``--reference``이면 팩별 정확 KNN 정답과 비교한 재현율과 같은 후보 규칙의 시뮬레이션
+  재현율을 더한다. ``--kinds``는 잴 질의 종류를 고른다(기본은 전부).
 
 질의 종류: ``global``(필터 없음), ``scope``(팩 60개), ``scope_common``(팩 60개 + 질의 군집의 공간),
 ``scope_offcluster``(팩 60개 + 다른 군집의 공간), ``scope_rare``, ``scope_absent``(맞는 행 없음),
 ``scope33``(팩 33개 + 질의 군집의 공간), ``scope33_pack``(팩 33개만), ``residual_only``(공간 조건만,
-팩 조건 없음).
+팩 조건 없음), ``residual_offcluster``(다른 군집의 공간만), ``residual_rare``(희소 공간만).
 
 실행 예:
     python scripts/qa/bench_ann_scope.py build /tmp/synth.db 180000
@@ -78,12 +79,14 @@ def _where(kind, cluster):
         "scope33": _build_chroma_where(spaces=common, pack_ids=PACKS[:33]),
         "scope33_pack": _build_chroma_where(spaces=None, pack_ids=PACKS[:33]),
         "residual_only": _build_chroma_where(spaces=common, pack_ids=None),
+        "residual_offcluster": _build_chroma_where(spaces=[f"sp{(cluster + 1) % 6}"], pack_ids=None),
+        "residual_rare": _build_chroma_where(spaces=["rare"], pack_ids=None),
     }[kind]
 
 
 KINDS = [
     "global", "scope", "scope_common", "scope_offcluster", "scope_rare", "scope_absent",
-    "scope33", "scope33_pack", "residual_only",
+    "scope33", "scope33_pack", "residual_only", "residual_offcluster", "residual_rare",
 ]
 
 
@@ -251,7 +254,11 @@ def cmd_measure(args):
     cache = store._ann_cache if ann else None
     budget = max(store._ann_coarse_k, sqlite_vec_store._VEC0_K_MAX)
     results = {}
-    for kind in KINDS:
+    kinds = args.kinds.split(",") if args.kinds else KINDS
+    unknown = sorted(set(kinds) - set(KINDS))
+    if unknown:
+        raise SystemExit(f"unknown kinds: {unknown}")
+    for kind in kinds:
         times, counts, recalls, simulated = [], [], [], []
         for run in range(RUNS + WARMUP):
             cluster = run % CLUSTERS
@@ -310,6 +317,7 @@ def main():
     measure.add_argument("out")
     measure.add_argument("--reference", action="store_true")
     measure.add_argument("--ann", choices=["binary", "off"], default="binary")
+    measure.add_argument("--kinds", default="", help="comma-separated subset of the query kinds")
     args = parser.parse_args()
     {"schema": cmd_schema, "build": cmd_build, "measure": cmd_measure}[args.command](args)
 
