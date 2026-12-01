@@ -21,6 +21,15 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from opencrab.pack.gates.chunk_bindings import (
+    chunk_binding_violations,
+    count_distinct_ids,
+    is_hashable,
+    is_ref,
+    node_type_violations,
+    split_rows,
+    split_unusable_nodes,
+)
 from opencrab.pack.jsonl_io import iter_jsonl
 
 NSPACES = ["subject", "community", "policy", "claim", "concept",
@@ -45,6 +54,14 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     chunks = load("chunks.jsonl")
     if not nodes:
         return None
+    # counts와 규모 항목은 base처럼 입력 행 수를 쓴다. 아래에서 떼어 내는 행도 센다.
+    counts = {"nodes": len(nodes), "edges": len(edges), "chunks": len(chunks)}
+    # 공간 분포, 균형, 미상 키, 보고서도 입력 객체 행을 센다. 참조 판정만 걸러진 행을 쓴다.
+    object_nodes = [n for n in nodes if isinstance(n, dict)]
+    # id를 키로 쓰기 전에 문자열 id가 없는 노드 행과 객체가 아닌 행을 떼어 참조 무결성 위반으로 센다.
+    nodes, unusable_nodes = split_unusable_nodes(nodes)
+    edges, unusable_edges = split_rows(edges, "edge")
+    chunks, unusable_chunks = split_rows(chunks, "chunk")
 
     force_src = expected_sources
     # 엣지 포맷 정규화: 대량 import 포맷(from_id/to_id/relation) → 채점 포맷(source_id/target_id/label)
@@ -58,7 +75,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
 
     nid = {n["id"]: n for n in nodes}
     by_space = defaultdict(list)
-    for n in nodes:
+    for n in object_nodes:
         by_space[n['space']].append(n)
     res_ids = {n["id"] for n in nodes if n["space"] == "resource"}
     ev_ids  = {n["id"] for n in nodes if n["space"] == "evidence"}
@@ -81,7 +98,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     line(f"1. 9-space 커버리지     : {s1}/25   ({ {sp:len(by_space.get(sp,[])) for sp in NSPACES} })")
 
     # ── 2. 공간 균형 (10) — evidence 제외 ──
-    non_ev = [n for n in nodes if n["space"] != "evidence"]
+    non_ev = [n for n in object_nodes if n["space"] != "evidence"]
     sp_cnt = Counter(n["space"] for n in non_ev)
     total_ne = max(1, len(non_ev))
     # **비-evidence 가 하나도 없는 팩이 있다.** 그러면 `most_common(1)[0]` 이
@@ -98,7 +115,9 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     line(f"2. 공간 균형            : {s2}/10   (최다 비-evidence space '{top_sp}' {ratio:.0%})")
 
     # ── 3. 소스 커버리지 (20) — 청크 보유 소스 / 기대 소스 수 ──
-    expected_src = force_src if force_src else max(1, len(res_ids))
+    # 기대 소스 수는 분포 지표처럼 입력 resource 행으로 센다.
+    n_res = count_distinct_ids([n for n in object_nodes if n["space"] == "resource"])
+    expected_src = force_src if force_src else max(1, n_res)
     # 결측(None)·빈 문자열은 source 문자열로서 절대 계수되지 않는다(2026-08-13
     # 리뷰 결함 폐쇄) — 종전엔 `{c.get("source") for c in chunks}` 가 source 없는
     # 청크의 None 을 그대로 집합에 넣어 "소스 1개"로 잘못 세었다(document_id
@@ -110,11 +129,11 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     src_with_chunk = set()
     for c in chunks:
         s = c.get("source")
-        if s:
+        if isinstance(s, str) and s:
             src_with_chunk.add(s)
         else:
             d_id = c.get("document_id")
-            if d_id in res_ids:               # resource 소속 검증형 폴백
+            if is_ref(d_id, res_ids):         # resource 소속 검증형 폴백
                 src_with_chunk.add(d_id)
     got = len(src_with_chunk)
     cov = min(1.0, got / expected_src)
@@ -131,34 +150,36 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     trace_targets = ev_ids
     linked_from = defaultdict(set)
     for e in edges:
-        if e["source_id"] in nid and e["target_id"] in trace_targets:
+        if is_ref(e["source_id"], nid) and is_ref(e["target_id"], trace_targets):
             linked_from[e["source_id"]].add(e["target_id"])
-    need = [n for n in nodes if n["space"] in trace_spaces]
-    linked = [n for n in need if linked_from.get(n["id"])]
+    # 분모는 기대치이므로 입력 행으로 센다. 연결 판정(분자)만 문자열 id를 요구한다.
+    need = [n for n in object_nodes if n["space"] in trace_spaces]
+    linked = [n for n in need if is_ref(n.get("id"), linked_from)]
     rate = len(linked) / max(1, len(need))
     s4 = 20 if rate >= 0.90 else max(0, round(20 * rate / 0.90))
     if rate < 0.90:
-        unl = [n["label"] for n in need if not linked_from.get(n["id"])][:8]
+        # 적재기처럼 label이 없으면 id를 쓴다. 걸러진 끝점 때문에 새로 이 줄에 오는 노드도 있다.
+        unl = [n.get("label", n.get("id")) for n in need if not is_ref(n.get("id"), linked_from)][:8]
         gaps.append(f"[trace] 추적성 {rate:.0%}(<90%) 미연결 예: {unl}")
     line(f"4. 근거 추적성          : {s4}/20   ({len(linked)}/{len(need)} = {rate:.0%})")
 
     # ── 5. 참조 무결성 (15) ──
-    viol = 0
-    details = []
+    details = unusable_nodes + unusable_edges + unusable_chunks + node_type_violations(nodes)
+    viol = len(details)
     for e in edges:
-        if e["source_id"] not in nid:
+        if not is_ref(e["source_id"], nid):
             viol += 1
-            details.append(f"edge src 미존재 {e['id'][:8]}")
-        if e["target_id"] not in nid:
+            details.append(f"edge src 미존재 {str(e.get('id'))[:8]}")
+        if not is_ref(e["target_id"], nid):
             viol += 1
-            details.append(f"edge tgt 미존재 {e['id'][:8]}")
+            details.append(f"edge tgt 미존재 {str(e.get('id'))[:8]}")
     for c in chunks:
-        if c.get("document_id") not in res_ids:
+        if not is_ref(c.get("document_id"), res_ids):
             viol += 1
-            details.append(f"chunk doc_id≠resource {c['id'][:8]}")
-        if c["id"] not in ev_ids:
-            viol += 1
-            details.append(f"chunk id≠evidence {c['id'][:8]}")
+            details.append(f"chunk doc_id≠resource {str(c.get('id'))[:8]}")
+    binding_violations = chunk_binding_violations(nodes, chunks)
+    viol += len(binding_violations)
+    details.extend(binding_violations)
     # evidence_index 연속성 (없으면 미인덱싱으로 위반 처리)
     by_src = defaultdict(list)
     missing_idx = 0
@@ -175,7 +196,8 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
             missing_idx += 1
             continue
         src = c.get("source")
-        if not src:
+        if not (isinstance(src, str) and src):
+            src = None
             # source 결측 청크를 전부 같은 None 키로 묶으면 서로 무관한 청크들이
             # 한 그룹으로 뭉쳐 evidence_index 연속성을 오판한다(2026-08-13 리뷰
             # 지적). 섹션 3(소스 커버리지)과 같은 검증형 폴백을 쓴다 — source 가
@@ -184,7 +206,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
             # 귀속 불가능한 청크를 억지로 묶는 것보다 연속성 판정에서 제외하는
             # 편이 안전하다.
             d_id = c.get("document_id")
-            if d_id in res_ids:
+            if is_ref(d_id, res_ids):
                 src = d_id
         if src:
             by_src[src].append(ei)
@@ -192,8 +214,9 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
         viol += 1
         details.append(f'evidence_index 미부여 {missing_idx}건')
     for src, idxs in by_src.items():
-        idxs = sorted(idxs)
-        if idxs != list(range(1, len(idxs)+1)):
+        # 숫자가 아닌 값이 섞이면 정렬이 예외를 내므로 정렬 전에 불연속으로 본다.
+        numeric = all(isinstance(i, (int, float)) and not isinstance(i, bool) for i in idxs)
+        if not numeric or sorted(idxs) != list(range(1, len(idxs)+1)):
             viol += 1
             details.append(f'evidence_index 불연속 @{src}')
     # 노드 커스텀 필드 위치 — 최상위에 펼쳐져 있으면 소비자가 못 읽어 라이브에서 소실된다.
@@ -203,7 +226,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     struct_keys = {"id", "workspace_id", "label", "node_type", "space",
                     "source_type", "created_at", "properties", "degree"}
     stray_keys = Counter()
-    for n in nodes:
+    for n in object_nodes:
         for k in n:
             if k not in struct_keys:
                 stray_keys[k] += 1
@@ -222,16 +245,20 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
 
     # ── 6. 규모/풍부도 (10) ──
     s6 = 10
-    for label, val, thr in [("nodes",len(nodes),250),("edges",len(edges),300),("chunks",len(chunks),120)]:
+    for label, val, thr in [("nodes",counts["nodes"],250),("edges",counts["edges"],300),("chunks",counts["chunks"],120)]:
         if val < thr:
             s6 -= 3
             gaps.append(f'[scale] {label}={val}(<{thr})')
     s6 = max(0, s6)
-    line(f"6. 규모/풍부도          : {s6}/10   (nodes={len(nodes)} edges={len(edges)} chunks={len(chunks)})")
+    line(f"6. 규모/풍부도          : {s6}/10   (nodes={counts['nodes']} edges={counts['edges']} chunks={counts['chunks']})")
 
     total = s1+s2+s3+s4+s5+s6
     line("─"*52)
-    line(f"   node_type: {dict(Counter(n['node_type'] for n in nodes))}")
+    types = [n.get("node_type") for n in object_nodes]
+    line(f"   node_type: {dict(Counter(t for t in types if is_hashable(t)))}")
+    unhashable_types = sum(1 for t in types if not is_hashable(t))
+    if unhashable_types:
+        line(f"   node_type 해시 불가 {unhashable_types}건")
     if gaps:
         line("\n[갭 목록]")
         for g in gaps:
@@ -243,5 +270,5 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
                      "trace": s4, "integrity": s5, "scale": s6},
         "report": report,
         "gaps": gaps,
-        "counts": {"nodes": len(nodes), "edges": len(edges), "chunks": len(chunks)},
+        "counts": counts,
     }

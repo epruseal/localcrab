@@ -13,6 +13,7 @@ import json
 
 import pytest
 
+from opencrab.pack.gates.chunk_bindings import chunk_binding_violations
 from opencrab.pack.gates.dangling import EDGE_SRC, EDGE_TGT, NODE_ID, check_pack
 
 
@@ -172,3 +173,320 @@ class TestMissingFileIsNotAVerdict:
         (d / f"{present}.jsonl").write_text(
             "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
         assert check_pack(d) is None, f"{present} 만 있는데 판정을 냈다 — 검사 불가여야 한다"
+
+
+class TestRuleNodeChunks716:
+    @staticmethod
+    def rows(space="claim"):
+        nodes = [_n("r", "resource"), _n("rule", space), _n("proof", "evidence")]
+        chunks = [
+            {"id": "rule", "document_id": "r", "text": "rule body",
+             "metadata": {"space": space, "evidence_index": 1}},
+            {"id": "proof", "document_id": "r", "text": "proof body",
+             "metadata": {"evidence_index": 2}},
+        ]
+        return nodes, chunks
+
+    @pytest.mark.parametrize("space", ["claim", "policy"])
+    def test_rule_body_is_bound_to_its_node(self, tmp_path, space):
+        nodes, chunks = self.rows(space)
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is True
+
+    @pytest.mark.parametrize("fault", [
+        "orphan", "duplicate", "missing-proof", "concept", "space", "missing-space",
+        "null-meta", "string-meta", "redirect", "list-redirect", "type-override",
+    ])
+    def test_bad_binding_is_rejected(self, tmp_path, fault):
+        nodes, chunks = self.rows()
+        if fault == "orphan":
+            chunks[0]["id"] = "ghost"
+        elif fault == "duplicate":
+            chunks.append(dict(chunks[0], metadata={"space": "claim", "evidence_index": 3}))
+        elif fault == "missing-proof":
+            chunks.pop()
+        elif fault == "concept":
+            nodes[1]["space"] = chunks[0]["metadata"]["space"] = "concept"
+        elif fault == "space":
+            chunks[0]["metadata"]["space"] = "policy"
+        elif fault == "missing-space":
+            chunks[0]["metadata"].pop("space")
+        elif fault == "null-meta":
+            chunks[0]["metadata"] = None
+        elif fault == "string-meta":
+            chunks[0]["metadata"] = "claim"
+        elif fault == "redirect":
+            chunks[0]["metadata"]["node_id"] = "ghost"
+        elif fault == "list-redirect":
+            chunks[0]["metadata"]["node_id"] = []
+        elif fault == "type-override":
+            nodes[1]["node_type"] = "AdminRule"
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is False
+
+    @pytest.mark.parametrize("node_id", [None, "", False, 0, "rule"])
+    def test_matching_or_falsy_display_id_keeps_rule_anchor(self, tmp_path, node_id):
+        nodes, chunks = self.rows()
+        chunks[0]["metadata"]["node_id"] = node_id
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is True
+
+    @pytest.mark.parametrize("detail_pair", [(True, 1), (1, 1.0),
+        ({"a": 1, "b": 2}, {"b": 2, "a": 1})])
+    def test_same_python_value_does_not_hide_conflicting_nodes(self, tmp_path, detail_pair):
+        import copy
+        nodes, chunks = self.rows()
+        nodes[1]["properties"] = {"detail": detail_pair[0]}
+        duplicate = copy.deepcopy(nodes[1])
+        duplicate["properties"]["detail"] = detail_pair[1]
+        assert duplicate == nodes[1]
+        nodes.append(duplicate)
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is False
+
+    def test_identical_node_repeat_is_allowed(self, tmp_path):
+        nodes, chunks = self.rows()
+        nodes.append(dict(nodes[1]))
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is True
+
+    @pytest.mark.parametrize("ident", [7, ""])
+    def test_rule_id_must_be_a_nonempty_string(self, tmp_path, ident):
+        nodes, chunks = self.rows()
+        nodes[1]["id"] = chunks[0]["id"] = ident
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is False
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_conflicting_node_spaces_are_not_last_row_wins(self, tmp_path, reverse):
+        nodes, chunks = self.rows()
+        conflicting = _n("rule", "resource")
+        nodes.insert(0, conflicting) if reverse else nodes.append(conflicting)
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is False
+
+
+def _chunk(ident, index, space=None, **meta):
+    metadata = {"evidence_index": index, **meta}
+    if space is not None:
+        metadata["space"] = space
+    return {"id": ident, "document_id": "r", "text": f"{ident} body", "metadata": metadata}
+
+
+# (이름, 순서가 바뀌는 두 노드 행, 나머지 노드 행, 청크). 같은 id의 두 행은 행 순서와
+# 관계없이 같은 판정을 받아야 한다(구현 후 검증의 반례).
+ORDER_CASES = [
+    ("shadowed-evidence", [_n("proof", "evidence"), _n("proof", "concept")], [], []),
+    ("rule-also-evidence", [_n("rule", "claim"), _n("rule", "evidence")],
+     [_n("proof", "evidence")], [_chunk("rule", 1, "claim"), _chunk("proof", 2)]),
+    ("bound-evidence-also-concept", [_n("proof", "evidence"), _n("proof", "concept")], [],
+     [_chunk("proof", 1)]),
+    ("rule-evidence-redirect", [_n("rule", "claim"), _n("rule", "evidence")], [],
+     [_chunk("rule", 1, "concept", node_id="ghost")]),
+]
+
+
+def _reference_case(fault):
+    """Return a valid claim pack, then break one id or reference by fault name."""
+    nodes = [_n("r", "resource"), _n("rule", "claim")]
+    edges = [_e("rule", "r")]
+    chunks = [_chunk("rule", 1, "claim")]
+    if fault == "edge-list-ref":
+        nodes.append({**_n("x", "evidence"), "id": []})
+        edges[0]["source_id"] = []
+    elif fault == "edge-missing-ref":
+        edges[0].pop("source_id")
+    elif fault == "edge-missing-id-dangling":
+        edges.append({"source_id": "rule", "target_id": "ghost", "label": "cites"})
+    elif fault == "edge-row-null":
+        edges.append(None)
+    elif fault == "document-id-list":
+        edges.clear()
+        nodes[0]["id"] = []
+        chunks[0]["document_id"] = []
+    elif fault == "document-id-bool-matches-int":
+        edges.clear()
+        nodes[0]["id"] = 1
+        chunks[0]["document_id"] = True
+    elif fault == "chunk-row-null":
+        chunks.append(None)
+    elif fault == "evidence-index-mixed":
+        nodes.append(_n("proof", "evidence"))
+        chunks.append(_chunk("proof", "2"))
+    elif fault == "source-list":
+        chunks[0]["source"] = ["x"]
+    elif fault == "unbound-node-list-id":
+        nodes.append({**_n("x"), "id": []})
+    elif fault in ("evidence-null-type", "evidence-int-type"):
+        nodes.append({**_n("proof", "evidence"), "node_type": None if "null" in fault else 1})
+        chunks.append(_chunk("proof", 2))
+    elif fault == "claim-null-type-no-chunk":
+        nodes.append({**_n("rule2", "claim"), "node_type": None})
+    elif fault == "concept-list-type":
+        nodes.append({**_n("c"), "node_type": []})
+    elif fault == "unlinked-claim-without-label":
+        nodes[1].pop("label")
+        nodes.append({**_n("x", "evidence"), "id": 1})
+        edges[:] = [_e("rule", 1)]
+    elif fault == "document-id-list-only":
+        chunks[0]["document_id"] = []
+    elif fault == "document-id-bool-only":
+        chunks[0]["document_id"] = True
+    return nodes, edges, chunks
+
+
+# 이름과 위반 여부. source는 참조 값이 아니라 출처 표기이므로 목록이면 없는 값으로 본다.
+# node_type은 적재기처럼 null과 정수를 공간 기본 타입으로 받고, 해시할 수 없는 값만 위반이다.
+REFERENCE_FAULTS = [
+    ("none", False), ("edge-list-ref", True),
+    ("edge-missing-id-dangling", True), ("edge-row-null", True), ("document-id-list", True),
+    ("document-id-bool-matches-int", True), ("chunk-row-null", True),
+    ("evidence-index-mixed", True), ("source-list", False), ("unbound-node-list-id", True),
+    ("evidence-null-type", False), ("evidence-int-type", False),
+    ("claim-null-type-no-chunk", False), ("concept-list-type", True),
+    ("unlinked-claim-without-label", True), ("document-id-list-only", True),
+    ("document-id-bool-only", True),
+]
+
+
+class TestBindingCounterexamples716:
+    """기본 경로는 종전 개수 판정이 잡던 경우를 모두 잡고 행 순서와 무관하다."""
+
+    def test_evidence_without_chunk_still_fails(self, tmp_path):
+        nodes = [_n("r", "resource"), _n("axis", "evidence"), _n("proof", "evidence")]
+        result = check_pack(_pack(tmp_path, nodes, [], [_chunk("proof", 1)]))
+        assert result["ok"] is False
+        assert any(reason.startswith("evidence chunk 미존재") for reason in result["reasons"])
+
+    def test_duplicate_chunk_and_missing_evidence_are_both_reported(self, tmp_path):
+        nodes = [_n("r", "resource"), _n("a", "evidence"), _n("b", "evidence")]
+        result = check_pack(_pack(tmp_path, nodes, [], [_chunk("a", 1), _chunk("a", 2)]))
+        assert result["ok"] is False
+        assert any(reason.startswith("chunk id 중복") for reason in result["reasons"])
+        assert any(reason.startswith("evidence chunk 미존재") for reason in result["reasons"])
+
+    @pytest.mark.parametrize("variant", ["identical", "different-properties"])
+    def test_repeated_evidence_rows_fail_like_the_count_check(self, tmp_path, variant):
+        second = _n("proof", "evidence")
+        if variant == "different-properties":
+            second["properties"] = {"note": "other"}
+        nodes = [_n("r", "resource"), _n("proof", "evidence"), second]
+        d = _pack(tmp_path, nodes, [], [_chunk("proof", 1)])
+        assert check_pack(d)["ok"] is False
+        assert check_pack(d, ev_lt_ok=True)["ok"] is False
+
+    @pytest.mark.parametrize("name", [case[0] for case in ORDER_CASES])
+    def test_row_order_does_not_change_verdict(self, tmp_path, name):
+        _, pair, rest, chunks = next(case for case in ORDER_CASES if case[0] == name)
+        results = []
+        for index, rows in enumerate([pair, pair[::-1]]):
+            nodes = [_n("r", "resource"), *rows, *rest]
+            results.append(check_pack(_pack(tmp_path / str(index), nodes, [], chunks)))
+        assert [r["ok"] for r in results] == [False, False]
+        assert sorted(results[0]["reasons"]) == sorted(results[1]["reasons"])
+
+    def test_chunk_side_list_matches_score_contract(self):
+        nodes = [_n("r", "resource"), _n("axis", "evidence"), _n("proof", "evidence")]
+        assert chunk_binding_violations(nodes, [_chunk("proof", 1)]) == []
+
+    @pytest.mark.parametrize("fault", ["bool-matches-int", "list-id", "missing-id", "list-node-type"])
+    def test_bad_identity_is_a_violation_not_an_exception(self, tmp_path, fault):
+        nodes = [_n("r", "resource"), _n("rule", "claim"), _n("proof", "evidence")]
+        chunks = [_chunk("rule", 1, "claim"), _chunk("proof", 2)]
+        if fault == "bool-matches-int":
+            nodes[2]["id"] = 1
+            chunks[1]["id"] = True
+        elif fault == "list-id":
+            chunks[1]["id"] = []
+        elif fault == "missing-id":
+            chunks[1].pop("id")
+        elif fault == "list-node-type":
+            nodes[1]["node_type"] = []
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is False
+
+    @pytest.mark.parametrize("fault", ["list-node-id", "missing-node-id"])
+    def test_unusable_node_id_is_a_violation_not_an_exception(self, tmp_path, fault):
+        nodes = [_n("r", "resource"), _n("rule", "claim"), _n("proof", "evidence")]
+        chunks = [_chunk("rule", 1, "claim"), _chunk("proof", 2)]
+        if fault == "list-node-id":
+            nodes[2]["id"] = []
+        else:
+            nodes[2].pop("id")
+        d = _pack(tmp_path, nodes, [], chunks)
+        assert check_pack(d)["ok"] is False
+        assert check_pack(d, ev_lt_ok=True)["ok"] is False
+
+    @pytest.mark.parametrize("with_chunk", [True, False])
+    def test_bad_evidence_node_type_is_a_violation(self, tmp_path, with_chunk):
+        nodes = [_n("r", "resource"), _n("proof", "evidence")]
+        nodes[1]["node_type"] = []
+        chunks = [_chunk("proof", 1)] if with_chunk else []
+        result = check_pack(_pack(tmp_path, nodes, [], chunks))
+        assert result["ok"] is False
+        assert any("타입 오류" in reason for reason in result["reasons"])
+
+    @pytest.mark.parametrize(("fault", "violates"), REFERENCE_FAULTS)
+    def test_bad_reference_is_a_violation_not_an_exception(self, tmp_path, fault, violates):
+        d = _pack(tmp_path, *_reference_case(fault))
+        # document_id는 score만 검사하므로 그것만 틀린 팩은 dangling 두 모드에서 통과한다.
+        score_only = fault in ("document-id-list-only", "document-id-bool-only")
+        checked = not fault.startswith("document-id-") or fault == "document-id-bool-matches-int"
+        checked = checked and fault not in ("evidence-index-mixed", "source-list")
+        for ev_lt_ok in (False, True):
+            result = check_pack(d, ev_lt_ok=ev_lt_ok)
+            both_modes = fault.startswith("edge") or fault in (
+                "none", "unbound-node-list-id", "unlinked-claim-without-label")
+            if score_only:
+                assert result["ok"] is True, (fault, ev_lt_ok, result["reasons"])
+            if checked and (ev_lt_ok is False or both_modes):
+                assert result["ok"] is not violates, (fault, ev_lt_ok, result["reasons"])
+
+    def test_missing_edge_key_keeps_the_guessed_key_error(self, tmp_path):
+        """엣지 참조 키가 없으면 종전처럼 KeyError다. 추측 키를 조용히 받지 않는 기존 계약이다."""
+        d = _pack(tmp_path, *_reference_case("edge-missing-ref"))
+        with pytest.raises(KeyError):
+            check_pack(d)
+
+    def test_unrelated_violation_does_not_add_the_count_reason(self, tmp_path):
+        """결속 위반이 없으면 다른 위반이 있어도 evidence==chunks 사유를 붙이지 않는다."""
+        result = check_pack(_pack(tmp_path, *_reference_case("concept-list-type")))
+        assert result["ok"] is False
+        assert "evidence==chunks 위반" not in result["reasons"]
+
+    @pytest.mark.parametrize("with_chunk", [False, True])
+    def test_counts_use_input_rows(self, tmp_path, with_chunk):
+        """잘못된 id의 행도 evidence 수와 nodes 수에 든다. 개수 판정은 입력 행 수로 한다."""
+        nodes = [{"id": 1, "label": "x", "node_type": "Concept", "space": "evidence"}]
+        chunks = [{"id": "ghost"}] if with_chunk else []
+        pack = _pack(tmp_path, nodes, [], chunks)
+        relaxed, default = check_pack(pack, ev_lt_ok=True), check_pack(pack)
+        for result in (relaxed, default):
+            assert result["ok"] is False
+            assert (result["nodes"], result["evidence"], result["chunks"]) == (1, 1, len(chunks))
+        assert ("evidence<=chunks 위반" in relaxed["reasons"]) is (not with_chunk)
+        if with_chunk:
+            assert "evidence==chunks 위반" not in default["reasons"]
+
+
+    @pytest.mark.parametrize("conflict", [True, False])
+    def test_claim_rows_without_chunk_conflict_only_when_different(self, tmp_path, conflict):
+        """청크 없는 claim의 같은 id 행은 내용이 다를 때만 node id 충돌이다."""
+        second = {**_n("q", "claim"), "label": "other"} if conflict else _n("q", "claim")
+        result = check_pack(_pack(tmp_path, [_n("q", "claim"), second], []))
+        assert result["reasons"] == (["node id 충돌 q"] if conflict else [])
+
+    def test_duplicate_node_rows_count_once(self, tmp_path):
+        result = check_pack(_pack(tmp_path, [_n("a"), _n("a"), _n("b")], []))
+        assert (result["ok"], result["nodes"]) == (True, 2)
+
+    def test_duplicate_hashable_non_string_ids_count_once(self, tmp_path):
+        """해시할 수 있는 비문자열 id도 base처럼 중복 없이 센다. 두 행 모두 위반이다."""
+        result = check_pack(_pack(tmp_path, [{**_n("a"), "id": 7}, {**_n("b"), "id": 7}], []))
+        assert (result["ok"], result["nodes"]) == (False, 1)
+
+    def test_evidence_row_conflict_without_chunk_reports_both_reasons(self, tmp_path):
+        """청크 없는 evidence가 다른 공간 행과 충돌하면 결손과 충돌을 모두 보고한다."""
+        result = check_pack(_pack(tmp_path, [_n("proof", "evidence"), _n("proof", "concept")], []))
+        assert result["reasons"] == [
+            "evidence==chunks 위반", "evidence chunk 미존재 proof", "node id 충돌 proof"]
