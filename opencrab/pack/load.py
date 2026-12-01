@@ -4412,12 +4412,13 @@ def incremental_finalize(
     현재 상태 재판정(#724, #725, #728): 안전핀 다음, 첫 데이터 삭제 전에 후보 id 의 현재 그래프
     행을 한 번 읽는다. 스냅샷 뒤 앵커가 되거나 타입이나 소유가 바뀐 노드, 속성을 해석하지 못하는
     노드, 단일 모드 그래프 가드가 거부할 노드는 `reason=` 경고를 남기고 doc 축, 벡터, 그래프
-    삭제에서 모두 뺀다. 이번 실행 뒤에도 그래프 행이 남는 id 의 슬롯은 두 벡터 삭제가 남긴다.
+    삭제에서 모두 뺀다. 재판정 시점에 남는 id 의 슬롯은 두 벡터 삭제가 남긴다.
     입력 노드 id 인데 현재 그래프 행이 없는 청크 후보는 `reason=input_node_missing` 경고를 남기고
     원본과 슬롯을 모두 남긴다. 입력 청크 id 인데 현재 원본 행이 없는 노드 후보는
     `reason=input_chunk_missing` 으로 보호한다.
-    이 보존은 재판정의 근거로 삼은 원본, 그래프, 벡터 행이 소유 팩과 무관하게 마감까지 바뀌지 않는다는
-    전제(모든 작성자가 운영 쓰기 잠금을 지킨다)에서 성립한다. 순서, 사유 코드, 전제는 6-2절에 있다.
+    이 보존은 이번 실행 밖의 작성자가 재판정이 읽은 원본과 그래프 행, 그리고 이 팩 벡터 행을 마감까지
+    바꾸지 않는다는 전제(모든 작성자가 운영 쓰기 잠금을 지킨다)에서 성립한다. 순서, 사유 코드, 전제는
+    6-2절에 있다.
     """
     require_live_data("incremental_finalize")
     principal = _require_bound_principal()
@@ -4501,9 +4502,11 @@ def incremental_finalize(
     # 후보는 스냅샷(`live`)으로 정했다. 스냅샷 뒤 앵커가 되거나 타입이나 소유가 바뀐 노드,
     # 단일 모드 그래프 가드가 거부할 노드를 여기서 거른다. 예전에는 거부가 그래프 노드 삭제
     # 단계에서야 드러나 그 노드의 doc 행과 벡터가 이미 지워진 뒤였다(#725). 보호 id 는 doc 축,
-    # 두 벡터 삭제, 그래프 노드 삭제에서 모두 빠진다. `remaining` 은 이 실행 뒤에도 그래프
-    # 행이 남는 id 다. 슬롯은 남는 소유 행을 따라 남으므로(6-2절 공유 id) 두 벡터 삭제 목록이
-    # 함께 뺀다(#724). 안전핀 비율은 위에서 판정 전 후보로 이미 계산했다.
+    # 두 벡터 삭제, 그래프 노드 삭제에서 모두 빠진다. `remaining` 은 재판정 시점에 남는 id 다
+    # (현재 그래프 행 가운데 노드 삭제 대상이 아닌 id). 슬롯은 남는 소유 행을 따라 남으므로
+    # (6-2절 공유 id) 두 벡터 삭제 목록이 함께 뺀다(#724). 노드 삭제 대상의 doc 삭제만 실패하면
+    # 그 그래프 행은 남지만 `remaining` 에 들지 않으므로 고아 정리가 슬롯을 지운다(6-1절).
+    # 안전핀 비율은 위에서 판정 전 후보로 이미 계산했다.
     vec_orphan_candidates = live_vecids - (bypack_node_ids | bypack_chunk_ids)
     current = _current_graph_rows(
         graph, node_del_candidates | doc_del_candidates | chunk_del_candidates | vec_orphan_candidates)
@@ -4569,7 +4572,7 @@ def incremental_finalize(
             "노드와 청크 원본을 지우지 않는다(#640)", pack_name, vec_mode)
     elif vec_mode == "ready":
         # 벡터 고아 정리: live vec_ids 가운데 이번 적재의 노드와 청크 어느 쪽 id 도 아닌 것.
-        # 스냅샷 앵커와 이번 실행 뒤에도 그래프 행이 남는 id(`remaining`)는 뺀다.
+        # 스냅샷 앵커와 재판정 시점에 남는 id(`remaining`)는 뺀다.
         vec_orphans = [
             i for i in vec_orphan_candidates if not _is_anchor(i) and i not in remaining
         ]
@@ -4598,7 +4601,7 @@ def incremental_finalize(
                     if orphan:
                         vec_orphan_del += len(batch)
 
-        # 청크 벡터 삭제: 입력 노드 id 와 이번 실행 뒤에도 그래프 행이 남는 id 의 슬롯은
+        # 청크 벡터 삭제: 입력 노드 id 와 재판정 시점에 남는 id(`remaining`)의 슬롯은
         # 그 노드가 소유하므로 남긴다(#724). 입력 노드 id 가 아니고 그래프 행도 없는 id 는 원본과
         # 슬롯을 함께 지운다. 입력 노드 id 인데 그래프 행이 없는 id(`held`)는 원본도 남긴다.
         vec_del_ids = [
