@@ -563,6 +563,24 @@ def test_candidate_that_became_an_anchor_after_the_snapshot_is_kept(tmp_path, mo
 
 
 @pytest.mark.parametrize("layout", _LAYOUTS)
+def test_candidate_whose_properties_became_unreadable_is_kept(tmp_path, monkeypatch, layout):
+    """스냅샷 뒤 속성이 객체가 아닌 값이 된 후보는 `props_unreadable` 로 세 가지가 남는다."""
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        _raw(env, "UPDATE graph_nodes SET properties='[]' WHERE node_id='n6'")
+        events, handler = _capture(env)
+        _run_logged(env, live, set(live["nodes"]) - {"n6", "n7"}, set(live["chunks"]), events, handler)
+        assert _reasons(events, "n6") == ["props_unreadable"], events
+        assert "n6" in _graph_ids(env)
+        assert _doc_spaces(env, "n6") == {"resource"} and "n6" in _vector_ids(env)
+        assert "n7" not in _graph_ids(env), "사유 없는 후보를 지우지 않았다"
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
 def test_candidate_whose_type_changed_after_the_snapshot_is_kept(tmp_path, monkeypatch, layout):
     """스냅샷 뒤 타입만 바뀐 후보는 그래프 행, 문서, 벡터가 모두 남는다."""
     env = _Env(layout, tmp_path / layout, monkeypatch)
