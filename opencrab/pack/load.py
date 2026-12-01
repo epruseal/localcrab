@@ -4505,7 +4505,8 @@ def incremental_finalize(
     # 두 벡터 삭제, 그래프 노드 삭제에서 모두 빠진다. `remaining` 은 재판정 시점에 남는 id 다
     # (현재 그래프 행 가운데 노드 삭제 대상이 아닌 id). 슬롯은 남는 소유 행을 따라 남으므로
     # (6-2절 공유 id) 두 벡터 삭제 목록이 함께 뺀다(#724). 노드 삭제 대상의 doc 삭제만 실패하면
-    # 그 그래프 행은 남지만 `remaining` 에 들지 않으므로 고아 정리가 슬롯을 지운다(6-1절).
+    # 그 그래프 행은 남지만 `remaining` 에 들지 않는다. 그 id 가 입력 청크 id 가 아니면 고아
+    # 정리가 슬롯을 지우고, 입력 청크 id 이면 고아 후보가 아니므로 슬롯이 남는다(6-1절).
     # 안전핀 비율은 위에서 판정 전 후보로 이미 계산했다.
     vec_orphan_candidates = live_vecids - (bypack_node_ids | bypack_chunk_ids)
     current = _current_graph_rows(
