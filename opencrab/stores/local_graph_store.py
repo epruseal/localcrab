@@ -219,6 +219,49 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
                 raise RuntimeError("graph edge owner is not validated")
         return super().delete_edge(from_id, relation, to_id, owner_pack_id=owner_pack_id)
 
+    @staticmethod
+    def _node_delete_owner_rows(conn, node_type: str, node_id: str) -> list:
+        """Rows whose owner the single-file node delete guard checks.
+
+        The guard in ``delete_node`` and the read-only ``node_delete_refusal``
+        use this one query, so the two checks see the same rows.
+        """
+        return conn.execute(
+            "SELECT properties FROM graph_nodes WHERE node_id=? AND node_type=? "
+            "UNION ALL SELECT properties FROM graph_edges WHERE from_id=? OR to_id=?",
+            (node_id, node_type, node_id, node_id),
+        ).fetchall()
+
+    def node_delete_refusal(self, node_type: str, node_id: str, pack_id: str) -> str | None:
+        """Predict the single-file ``delete_node`` owner guard without a write unit.
+
+        Return ``None`` if the guard does not apply or would allow the delete
+        for ``pack_id``. Return ``"owner_unreadable"`` if a checked row has
+        properties that the strict parser rejects. Return ``"owner_conflict"``
+        if a checked row has another owner. The guard result is the same when a
+        unit validates only ``pack_id`` and the rows do not change (#725). This
+        method has no side effects. It does not authorize a write.
+        """
+        if self._shared is None:
+            return None
+        from opencrab.common.graph_identity import parse_properties_object
+
+        conn = self._shared.connection()
+        marker = conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='pack_delete_operations'"
+        ).fetchone()
+        if marker is None:
+            return None
+        conflict = False
+        for (raw,) in self._node_delete_owner_rows(conn, node_type, node_id):
+            try:
+                owner = parse_properties_object(raw).get("pack_id")
+            except (ValueError, RecursionError):
+                return "owner_unreadable"
+            if not isinstance(owner, str) or owner != pack_id:
+                conflict = True
+        return "owner_conflict" if conflict else None
+
     def delete_node(self, node_type: str, node_id: str) -> bool:
         if self._shared is not None and self._shared.in_unit_of_work:
             conn = self._shared.connection()
@@ -226,11 +269,7 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
                 "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='pack_delete_operations'"
             ).fetchone()
             if marker is not None:
-                rows = conn.execute(
-                    "SELECT properties FROM graph_nodes WHERE node_id=? AND node_type=? "
-                    "UNION ALL SELECT properties FROM graph_edges WHERE from_id=? OR to_id=?",
-                    (node_id, node_type, node_id, node_id),
-                ).fetchall()
+                rows = self._node_delete_owner_rows(conn, node_type, node_id)
                 validated = self._shared._uow.validated_packs
                 requested = self._requested_owner(next(iter(validated)) if len(validated) == 1 else None)
                 for row in rows:

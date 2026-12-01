@@ -1192,6 +1192,7 @@ def pack_live_counts(pack_name: str, graph, docs, vec) -> dict[str, int | None]:
     없으면(백엔드 미지원·미가용) `None` 을 돌려준다. **`0` 과 `None` 은 다른
     사실이다** — `0` 은 "세어보니 없다", `None` 은 "셀 방법이 없어 모른다"다.
     이 둘을 섞으면 "벡터 0건"이라는 잘못된 결론이 조용히 보고서에 남는다.
+    `available` 읽기가 예외를 내도 `vectors` 는 `None` 이고 다른 세 축은 그대로 센다(#653).
 
     graph/doc SQL 은 `build_count_sql()`(named 플레이스홀더, 방언 중립)을
     `_fetch_one` 으로 실행한다 — sqlite/PG 어느 쪽에서도 `_conn` 을 직접 열지
@@ -1207,7 +1208,15 @@ def pack_live_counts(pack_name: str, graph, docs, vec) -> dict[str, int | None]:
     d = docs._row_get(docs._fetch_one(doc_sql["docs"], {"pack": pack_name}), "n")
 
     v: int | None
-    kind, handle, table = _vec_backend(vec)
+    # `available` 읽기의 예외는 벡터 칸만 미확인(`None`)으로 접는다(#653). 증분 마감은 삭제를
+    # 모두 마친 뒤 이 함수로 대사한다. 여기서 예외가 나가면 이미 끝난 삭제의 반환 dict 를
+    # 잃는다. `_vec_backend()` 와 같은 게이트를 한 번만 읽도록 여기서 펼친다. 그 밖의
+    # 예외(모양 판별, 카운트 질의, 컬렉션 조회)는 종전대로 호출자에게 전파한다.
+    try:
+        available = bool(getattr(vec, "available", False))
+    except Exception:
+        available = False
+    kind, handle, table = _vec_shape(vec) if available else (None, None, None)
     if kind == "sql":
         v = handle.execute(
             f"SELECT COUNT(*) FROM {table} WHERE pack_id = ?", (pack_name,)
@@ -4227,6 +4236,74 @@ def load_chunks_incremental(
     return c_new, c_txt, c_meta, c_same, err, bypack_ids, vec_unrecovered
 
 
+def _current_graph_rows(graph, ids) -> dict[str, list[tuple[str, object]]]:
+    """`ids` 의 현재 그래프 노드 행을 `{node_id: [(node_type, raw_properties), ...]}` 로 읽는다.
+
+    방언 훅(`_fetch_all`, `_table`)만 쓴다. 팩 술어를 걸지 않는다. 다른 팩의 행도 읽는다.
+    """
+    rows: dict[str, list[tuple[str, object]]] = {}
+    for batch in _batched(sorted(ids)):
+        names, params = _in_names("cid", batch)
+        for node_type, node_id, properties in graph._fetch_all(
+            f"SELECT node_type, node_id, properties FROM {graph._table('graph_nodes')} "
+            f"WHERE node_id IN ({names})",
+            params,
+        ):
+            rows.setdefault(node_id, []).append((node_type, properties))
+    return rows
+
+
+def _readable_props(raw) -> dict | None:
+    """그래프 속성을 dict 로 해석한다. 해석하지 못하거나 객체가 아니면 `None`."""
+    try:
+        props = _as_json_dict(raw)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return props if isinstance(props, dict) else None
+
+
+def _finalize_protection(graph, pack_name: str, live_nodes: dict, node_candidates: set[str],
+                         doc_candidates: set[str], current: dict) -> dict[str, tuple[str, str]]:
+    """마감 후보 가운데 이번 실행에서 지우지 않을 id 와 그 사유를 정한다(#725, #728).
+
+    반환은 `{node_id: (node_type, reason)}` 이다. 사유는 고정 코드다. 노드 삭제 후보는
+    `props_unreadable`, `anchor`, `type_changed`, `owner_conflict`, `owner_unreadable` 순서로
+    처음 맞는 하나를 받는다. 노드 삭제 후보가 아닌 doc 축 후보는 현재 그래프 행이 있을 때만
+    `props_unreadable`, `anchor`, `owner_conflict`, `added_after_snapshot` 가운데 하나를 받는다.
+    현재 그래프 행이 없는 id 는 보호하지 않는다. 계약: `docs/pack-contract-layer.md` 6-2절.
+    """
+    refusal = getattr(graph, "node_delete_refusal", None)
+    protected: dict[str, tuple[str, str]] = {}
+    for node_id in node_candidates | doc_candidates:
+        rows = current.get(node_id)
+        if not rows:
+            continue
+        parsed = [(node_type, _readable_props(raw)) for node_type, raw in rows]
+        if any(props is None for _, props in parsed):
+            reason = "props_unreadable"
+        elif any(_is_anchor_node(node_id, props) for _, props in parsed):
+            reason = "anchor"
+        elif node_id in node_candidates:
+            snapshot_type = live_nodes[node_id][0]
+            typed = [props for node_type, props in parsed if node_type == snapshot_type]
+            if not typed:
+                reason = "type_changed"
+            elif any(props.get("pack_id") != pack_name for props in typed):
+                reason = "owner_conflict"
+            elif callable(refusal):
+                reason = refusal(snapshot_type, node_id, pack_name)
+            else:
+                reason = None
+        elif any(props.get("pack_id") != pack_name for _, props in parsed):
+            reason = "owner_conflict"
+        else:
+            reason = "added_after_snapshot"
+        if reason is not None:
+            node_type = live_nodes[node_id][0] if node_id in node_candidates else parsed[0][0]
+            protected[node_id] = (node_type, reason)
+    return protected
+
+
 @_loader_write_boundary
 def incremental_finalize(
     pack_name: str,
@@ -4275,6 +4352,13 @@ def incremental_finalize(
     지우지 않는다. 그래서 중단이나 벡터 실패 뒤에도 이 팩 벡터 가운데 그래프 노드 id 도 청크
     원본 id 도 아닌 행이 새로 생기지 않는다. 벗어나는 조건과 회수 경로는
     `docs/pack-contract-layer.md` 의 6-2절에 있다.
+
+    현재 상태 재판정(#724, #725, #728): 안전핀 다음, 첫 데이터 삭제 전에 후보 id 의 현재 그래프
+    행을 한 번 읽는다. 스냅샷 뒤 앵커가 되거나 타입이나 소유가 바뀐 노드, 속성을 해석하지 못하는
+    노드, 단일 모드 그래프 가드가 거부할 노드는 `reason=` 경고를 남기고 doc 축, 벡터, 그래프
+    삭제에서 모두 뺀다. 이번 실행 뒤에도 그래프 행이 남는 id 의 슬롯은 두 벡터 삭제가 남긴다.
+    이 보존은 재판정부터 실행 끝까지 다른 작성자가 상태를 바꾸지 않는다는 전제에서 성립한다.
+    순서, 사유 코드, 전제는 6-2절에 있다.
     """
     require_live_data("incremental_finalize")
     principal = _require_bound_principal()
@@ -4354,6 +4438,25 @@ def incremental_finalize(
                 "--force-delete 로 강행하십시오."
             )
 
+    # ── 현재 상태 재판정: 첫 데이터 삭제 전에 지우지 않을 id 를 정한다(#724, #725, #728) ──
+    # 후보는 스냅샷(`live`)으로 정했다. 스냅샷 뒤 앵커가 되거나 타입이나 소유가 바뀐 노드,
+    # 단일 모드 그래프 가드가 거부할 노드를 여기서 거른다. 예전에는 거부가 그래프 노드 삭제
+    # 단계에서야 드러나 그 노드의 doc 행과 벡터가 이미 지워진 뒤였다(#725). 보호 id 는 doc 축,
+    # 두 벡터 삭제, 그래프 노드 삭제에서 모두 빠진다. `remaining` 은 이 실행 뒤에도 그래프
+    # 행이 남는 id 다. 슬롯은 남는 소유 행을 따라 남으므로(6-2절 공유 id) 두 벡터 삭제 목록이
+    # 함께 뺀다(#724). 안전핀 비율은 위에서 판정 전 후보로 이미 계산했다.
+    vec_orphan_candidates = live_vecids - (bypack_node_ids | bypack_chunk_ids)
+    current = _current_graph_rows(
+        graph, node_del_candidates | doc_del_candidates | chunk_del_candidates | vec_orphan_candidates)
+    protected = _finalize_protection(
+        graph, pack_name, live_nodes, node_del_candidates, doc_del_candidates, current)
+    for node_id in sorted(protected):
+        node_type, reason = protected[node_id]
+        log.warning("마감 보호(%s) %s/%s reason=%s", pack_name, node_type, node_id, reason)
+    node_del_candidates = node_del_candidates - set(protected)
+    doc_del_candidates = doc_del_candidates - set(protected)
+    remaining = set(current) - node_del_candidates
+
     # ── doc 축 정리: 후보 노드의 모든 space 행을 그래프 노드보다 먼저 지운다(#636) ──
     # load_nodes_incremental 의 F4-c 가 매 증분 실시간으로 대부분 정리하지만,
     # 그 경로를 안 거치는 자리(아래 노드 삭제 경로 등)의 doc 삭제도 여기서 합류한다.
@@ -4399,9 +4502,9 @@ def incremental_finalize(
             "노드와 청크 원본을 지우지 않는다(#640)", pack_name, vec_mode)
     elif vec_mode == "ready":
         # 벡터 고아 정리: live vec_ids 가운데 이번 적재의 노드와 청크 어느 쪽 id 도 아닌 것.
-        # 앵커는 노드 삭제와 동일하게 보호 — 현재 앵커 벡터 0건이나 향후 생겨도 오삭제 방지
+        # 스냅샷 앵커와 이번 실행 뒤에도 그래프 행이 남는 id(`remaining`)는 뺀다.
         vec_orphans = [
-            i for i in live_vecids - (bypack_node_ids | bypack_chunk_ids) if not _is_anchor(i)
+            i for i in vec_orphan_candidates if not _is_anchor(i) and i not in remaining
         ]
         def delete_vectors(ids, *, orphan):
             nonlocal vec_orphan_del
@@ -4428,7 +4531,11 @@ def incremental_finalize(
                     if orphan:
                         vec_orphan_del += len(batch)
 
-        vec_del_ids = [i for i in chunk_del_candidates if i not in bypack_node_ids]
+        # 청크 벡터 삭제: 입력 노드 id 와 이번 실행 뒤에도 그래프 행이 남는 id 의 슬롯은
+        # 그 노드가 소유하므로 남긴다(#724). 그래프 행이 없는 id 는 원본과 슬롯을 함께 지운다.
+        vec_del_ids = [
+            i for i in chunk_del_candidates if i not in bypack_node_ids and i not in remaining
+        ]
         if shared is not None:
             delete_vectors(vec_orphans, orphan=True)
             delete_vectors(vec_del_ids, orphan=False)

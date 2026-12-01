@@ -1,0 +1,648 @@
+"""증분 마감의 쓰기 전 보호 (#724, #725, #728, #653).
+
+- #724: 청크 벡터 삭제는 이번 실행 뒤에도 남는 그래프 노드(앵커 포함)의 슬롯을 지우지 않는다.
+- #725: 단일 모드에서 그래프 노드 삭제가 소유 충돌로 거부될 후보는 쓰기 전에 알리고,
+  그 후보의 문서와 벡터도 지우지 않는다.
+- #728: 상태 스냅샷 뒤 앵커가 되거나 타입이 바뀐 후보는 지우지 않는다.
+- #653: 마감 끝 대사의 가용성 읽기가 실패해도 반환 dict 를 돌려주고 벡터 칸을 미확인으로 낸다.
+
+같은 합성 상태를 다섯 파일 모드와 단일 SQLite 모드에서 만든다(`_Env`). 스냅샷 뒤의 다른
+쓰기 주체는 저장소 API 를 거치지 않는 원시 SQL 로 흉내 낸다.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+
+import pytest
+
+from opencrab.auth import principal_scope
+from opencrab.pack import load as pack_load
+from tests.test_single_incremental_load import (
+    _FIRST,
+    OTHER,
+    PACK,
+    _Env,
+    _other_rows,
+    _seed_write,
+)
+
+_LAYOUTS = ["five", "single"]
+
+
+def _live(env):
+    with principal_scope(env.principal):
+        return pack_load.live_pack_state(PACK, env.graph, env.docs, env.vec)
+
+
+def _finalize(env, live, nodes, chunks, *, vec=None, edges=None):
+    with principal_scope(env.principal):
+        return pack_load.incremental_finalize(
+            PACK, env.graph, env.docs, env.vec if vec is None else vec, live,
+            set(nodes), set(chunks), set(live["edges"] if edges is None else edges),
+            True, len(nodes), len(chunks), sql=env.sql)
+
+
+def _vector_ids(env, pack=PACK):
+    from tests.test_single_incremental_load import _connection
+
+    with _connection(env.paths["vec"]) as conn:
+        return {row[0] for row in conn.execute(
+            "SELECT node_id FROM vectors_kure WHERE pack_id=?", (pack,))}
+
+
+def _graph_ids(env):
+    with sqlite3.connect(env.paths["graph"]) as conn:
+        return {row[0] for row in conn.execute("SELECT node_id FROM graph_nodes")}
+
+
+def _source_ids(env):
+    with sqlite3.connect(env.paths["doc"]) as conn:
+        return {row[0] for row in conn.execute("SELECT source_id FROM doc_sources")}
+
+
+def _doc_spaces(env, node_id):
+    with sqlite3.connect(env.paths["doc"]) as conn:
+        return {row[0] for row in conn.execute(
+            "SELECT space FROM doc_nodes WHERE node_id=?", (node_id,))}
+
+
+def _ownerless(env):
+    return _vector_ids(env) - _graph_ids(env) - _source_ids(env)
+
+
+def _set_props(env, table, where, params, **changes):
+    """저장소 API 를 거치지 않고 속성을 바꾼다. 스냅샷 뒤의 다른 쓰기 주체를 흉내 낸다."""
+    with sqlite3.connect(env.paths["graph"]) as conn:
+        rows = conn.execute(f"SELECT rowid, properties FROM {table} WHERE {where}", params).fetchall()
+        assert rows, f"전제: {table} 행이 있다"
+        for rowid, raw in rows:
+            props = json.loads(raw)
+            props.update(changes)
+            for key in [k for k, v in props.items() if v is None]:
+                del props[key]
+            conn.execute(f"UPDATE {table} SET properties=? WHERE rowid=?", (json.dumps(props), rowid))
+
+
+def _raw(env, statement, params=()):
+    """그래프 저장소 파일에 원시 SQL 한 문장을 실행한다."""
+    with sqlite3.connect(env.paths["graph"]) as conn:
+        assert conn.execute(statement, params).rowcount >= 1, f"전제: {statement}"
+
+
+def _capture(env, monkeypatch=None):
+    """경고 로그와 (주어지면) 데이터 삭제 호출을 한 목록에 순서대로 모은다."""
+    events: list = []
+    if monkeypatch is not None:
+        _record_writes(env, monkeypatch, events)
+    return events, _Events(events)
+
+
+def _run_logged(env, live, nodes, chunks, events, handler):
+    logging.getLogger().addHandler(handler)
+    try:
+        return _finalize(env, live, nodes, chunks)
+    finally:
+        logging.getLogger().removeHandler(handler)
+
+
+_PROTECT = {"anchor", "type_changed", "props_unreadable", "owner_conflict", "owner_unreadable"}
+
+
+def _reasons(events, node_id):
+    """보호 경고의 사유 코드를 순서대로 낸다. 삭제 실패 경고와 엣지 경고는 빼낸다."""
+    pattern = re.compile(rf"/{re.escape(node_id)} reason=(\w+)$")
+    found = []
+    for kind, message, _ in events:
+        match = pattern.search(message) if kind == "log" else None
+        if match and match.group(1) in _PROTECT:
+            found.append(match.group(1))
+    return found
+
+
+# ───────────────────────── #724 ─────────────────────────
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_chunk_vector_delete_keeps_the_slot_of_a_remaining_anchor_node(tmp_path, monkeypatch, layout):
+    """앵커 노드와 id 를 함께 쓰는 청크가 입력에서 빠지면 원본만 지우고 슬롯은 남긴다.
+
+    앵커 노드가 없는 `dataset:` 접두 청크와 일반 청크는 종전대로 원본과 슬롯을 함께 지운다.
+    """
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        anchor, bare = f"dataset:{PACK}", "dataset:no-node"
+        _seed_write(env, lambda: env.graph.upsert_node(
+            "Dataset", anchor, {"pack_id": PACK, "created_by": "title-backfill"}, "resource"))
+        for sid in (anchor, bare):
+            _seed_write(env, lambda sid=sid: env.docs.upsert_source(sid, f"본문 {sid}", {"pack_id": PACK}))
+            _seed_write(env, lambda sid=sid: env.vec.upsert_texts([f"본문 {sid}"], [{"pack_id": PACK}], [sid]))
+        live = _live(env)
+        assert {anchor, bare} <= set(live["chunks"]) and {anchor, bare} <= live["vec_ids"], "전제"
+        other = _other_rows(env)
+
+        res = _finalize(env, live, set(live["nodes"]) - {anchor},
+                        set(live["chunks"]) - {anchor, bare, "c8"})
+
+        assert anchor in _vector_ids(env), "남는 앵커 노드의 슬롯을 지웠다"
+        assert anchor in _graph_ids(env), "앵커 노드를 지웠다"
+        assert anchor not in _source_ids(env), "입력에서 빠진 앵커 id 청크의 원본을 지우지 않았다"
+        assert not ({bare, "c8"} & (_vector_ids(env) | _source_ids(env))), "일반 청크를 지우지 않았다"
+        assert _ownerless(env) == set(), f"소유 행 없는 벡터가 생겼다: {_ownerless(env)}"
+        assert res["chunk_del"] == 3, res
+        assert _other_rows(env) == other
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_property_only_anchor_keeps_its_slot_and_doc_rows(tmp_path, monkeypatch, layout):
+    """접두 없이 `created_by` 로만 앵커인 노드도 같은 id 청크가 빠질 때 슬롯이 남는다.
+
+    그래프 행만 앵커가 되고 doc 행 속성은 그대로이므로 doc 축 후보에도 든다. 그 doc 행도 남는다.
+    """
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _set_props(env, "graph_nodes", "node_id='n4'", (), created_by="title-backfill")
+        _seed_write(env, lambda: env.docs.upsert_source("n4", "본문 n4", {"pack_id": PACK}))
+        live = _live(env)
+        assert "n4" in live["chunks"] and "n4" in live["vec_ids"] and "n4" in live["doc_node_spaces"], "전제"
+
+        _finalize(env, live, set(live["nodes"]) - {"n4"}, set(live["chunks"]) - {"n4"})
+
+        assert "n4" in _vector_ids(env), "남는 속성 앵커 노드의 슬롯을 지웠다"
+        assert "n4" in _graph_ids(env)
+        assert _doc_spaces(env, "n4") == {"resource"}, "그래프에서 앵커인 노드의 doc 행을 지웠다"
+        assert "n4" not in _source_ids(env), "입력에서 빠진 청크 원본을 지우지 않았다"
+        assert _ownerless(env) == set()
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_anchor_row_that_vanished_after_the_snapshot_does_not_keep_the_slot(tmp_path, monkeypatch, layout):
+    """대조군. 스냅샷의 앵커 노드 행이 마감 전에 사라지면 같은 id 청크의 슬롯도 지운다."""
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        anchor = f"dataset:{PACK}"
+        _seed_write(env, lambda: env.graph.upsert_node(
+            "Dataset", anchor, {"pack_id": PACK, "created_by": "title-backfill"}, "resource"))
+        _seed_write(env, lambda: env.docs.upsert_source(anchor, "본문 앵커", {"pack_id": PACK}))
+        _seed_write(env, lambda: env.vec.upsert_texts(["본문 앵커"], [{"pack_id": PACK}], [anchor]))
+        live = _live(env)
+        assert anchor in live["nodes"], "전제"
+        _raw(env, "DELETE FROM graph_nodes WHERE node_id=?", (anchor,))
+
+        _finalize(env, live, set(live["nodes"]) - {anchor}, set(live["chunks"]) - {anchor})
+
+        assert anchor not in (_vector_ids(env) | _source_ids(env) | _graph_ids(env))
+        assert _ownerless(env) == set()
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+@pytest.mark.parametrize("late", ["dataset:late", "late1"])
+def test_anchor_created_after_the_snapshot_keeps_the_slot(tmp_path, monkeypatch, layout, late):
+    """스냅샷 뒤 같은 id 의 앵커 노드가 생기면 그 id 청크가 빠져도 슬롯이 남는다.
+
+    스냅샷에는 그 id 의 그래프 행과 doc 행이 없다. `dataset:` 접두 id 는 종전에도 고아 정리에서
+    빠졌고 청크 벡터 삭제만 슬롯을 지웠다. 접두 없는 `late1` 은 두 벡터 삭제가 모두 슬롯을 지웠다.
+    그 id 는 보호 집합이 아니라 남는 id 집합에만 들므로 보호 경고가 없다. 보호 경고가 없다는 점에서
+    A3 대조군(보호 집합과 남는 id 집합이 모두 비는 실행)과 구분된다.
+    """
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _seed_write(env, lambda: env.docs.upsert_source(late, "본문 늦은 앵커", {"pack_id": PACK}))
+        _seed_write(env, lambda: env.vec.upsert_texts(["본문 늦은 앵커"], [{"pack_id": PACK}], [late]))
+        live = _live(env)
+        assert late not in live["nodes"] and late not in live["doc_node_spaces"], "전제"
+        assert late in live["chunks"] and late in live["vec_ids"], "전제"
+        _seed_write(env, lambda: env.graph.upsert_node(
+            "Dataset", late, {"pack_id": PACK, "created_by": "title-backfill"}, "resource"))
+
+        events, handler = _capture(env)
+        _run_logged(env, live, set(live["nodes"]), set(live["chunks"]) - {late}, events, handler)
+
+        assert late in _vector_ids(env), "스냅샷 뒤 생긴 앵커 노드의 슬롯을 지웠다"
+        assert late in _graph_ids(env)
+        assert late not in _source_ids(env)
+        assert _ownerless(env) == set()
+        assert _reasons(events, late) == [], events
+    finally:
+        env.close()
+
+
+# ───────────────────────── #725 ─────────────────────────
+
+
+def _record_writes(env, monkeypatch, events):
+    for store, name in (("docs", "delete_node_doc"), ("vec", "delete"), ("graph", "delete_node"),
+                        ("docs", "delete_sources_with_state"), ("graph", "delete_edge")):
+        obj = getattr(env, store)
+        real = getattr(obj, name)
+
+        def wrapped(*args, _real=real, _name=f"{store}.{name}", **kwargs):
+            events.append(("write", _name, args))
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(obj, name, wrapped)
+
+
+class _Events(logging.Handler):
+    def __init__(self, events):
+        super().__init__(logging.WARNING)
+        self.events = events
+
+    def emit(self, record):
+        self.events.append(("log", record.getMessage(), ()))
+
+
+@pytest.mark.parametrize("clean", [False, True])
+def test_owner_conflict_candidate_is_reported_before_writes_and_left_untouched(
+        tmp_path, monkeypatch, clean):
+    """다른 팩 엣지가 걸린 후보는 쓰기 전에 사유가 나오고 어느 저장소에서도 바뀌지 않는다.
+
+    `clean` 이면 충돌 없는 후보 하나를 더한다. 그 후보는 종전대로 지운다.
+    """
+    env = _Env("single", tmp_path / "single", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        _set_props(env, "graph_edges", "from_id='n2' AND to_id='n3'", (), pack_id=OTHER)
+        before = env.snapshot()
+        drop = {"n3", "n7"} if clean else {"n3"}
+        events, handler = _capture(env, monkeypatch)
+        res = _run_logged(env, live, set(live["nodes"]) - drop, set(live["chunks"]), events, handler)
+
+        assert env.graph.get_node("Document", "n3") is not None
+        assert _doc_spaces(env, "n3") == {"resource"}, "거부될 후보의 문서를 지웠다"
+        assert "n3" in _vector_ids(env), "거부될 후보의 벡터를 지웠다"
+        reported = [i for i, e in enumerate(events)
+                    if e[0] == "log" and re.search(r"/n3 reason=owner_conflict$", e[1])]
+        assert reported, f"쓰기 전 사유가 보이지 않는다: {events}"
+        writes = [i for i, e in enumerate(events) if e[0] == "write"]
+        assert not writes or reported[0] < writes[0], f"사유보다 쓰기가 먼저다: {events}"
+        assert not [e for e in events if e[0] == "write" and "n3" in repr(e[2])], (
+            f"거부될 후보에 쓰기를 시도했다: {events}")
+        if clean:
+            assert env.graph.get_node("Document", "n7") is None and "n7" not in _vector_ids(env)
+            assert res["node_del"] == 1, res
+        else:
+            assert env.snapshot() == before, "충돌 후보만 있는데 저장소가 바뀌었다"
+            assert res["node_del"] == 0, res
+
+        # 같은 입력의 다음 실행도 같은 사유로 남긴다.
+        again, handler = _capture(env)
+        _run_logged(env, _live(env), set(live["nodes"]) - drop, set(live["chunks"]), again, handler)
+        assert _reasons(again, "n3") == ["owner_conflict"], again
+        assert env.graph.get_node("Document", "n3") is not None
+        assert _doc_spaces(env, "n3") == {"resource"} and "n3" in _vector_ids(env)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_candidate_whose_node_row_moved_to_another_pack_is_kept_on_both_runs(tmp_path, monkeypatch, layout):
+    """스냅샷 뒤 노드 행의 소유가 다른 팩으로 바뀐 후보는 그래프 행, doc 행, 슬롯이 남는다.
+
+    다음 실행의 `live_pack_state` 는 그 노드를 읽지 않으므로 그 id 는 doc 축 후보로만 들어온다.
+    그 실행도 같은 사유로 doc 행과 슬롯을 남긴다.
+    """
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        _set_props(env, "graph_nodes", "node_id='n6'", (), pack_id=OTHER)
+        nodes = set(live["nodes"]) - {"n6"}
+        events, handler = _capture(env)
+        _run_logged(env, live, nodes, set(live["chunks"]), events, handler)
+        assert _reasons(events, "n6") == ["owner_conflict"], events
+        assert "n6" in _graph_ids(env)
+        assert _doc_spaces(env, "n6") == {"resource"} and "n6" in _vector_ids(env)
+
+        again = _live(env)
+        assert "n6" not in again["nodes"] and "n6" in again["doc_node_spaces"], "전제"
+        events, handler = _capture(env)
+        _run_logged(env, again, nodes, set(live["chunks"]), events, handler)
+        assert _reasons(events, "n6") == ["owner_conflict"], events
+        assert _doc_spaces(env, "n6") == {"resource"}, "다음 실행이 소유가 바뀐 노드의 문서를 지웠다"
+        assert "n6" in _vector_ids(env), "다음 실행이 소유가 바뀐 노드의 슬롯을 지웠다"
+        assert "n6" in _graph_ids(env)
+    finally:
+        env.close()
+
+
+def _set_doc_props(env, node_id, **changes):
+    with sqlite3.connect(env.paths["doc"]) as conn:
+        rows = conn.execute("SELECT rowid, properties FROM doc_nodes WHERE node_id=?", (node_id,)).fetchall()
+        assert rows, "전제: doc 행이 있다"
+        for rowid, raw in rows:
+            props = json.loads(raw)
+            props.update(changes)
+            conn.execute("UPDATE doc_nodes SET properties=? WHERE rowid=?", (json.dumps(props), rowid))
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_moved_node_whose_doc_row_is_an_anchor_is_kept_without_a_second_warning(tmp_path, monkeypatch, layout):
+    """소유가 바뀐 노드의 doc 행이 doc 속성으로 앵커면 다음 실행은 그 id 를 벡터 고아 후보로만 읽는다.
+
+    그 id 는 남는 id 집합에 들어 경고 없이 그래프 행, doc 행, 슬롯이 남는다.
+    """
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        _set_props(env, "graph_nodes", "node_id='n6'", (), pack_id=OTHER)
+        _set_doc_props(env, "n6", created_by="title-backfill")
+        nodes = set(live["nodes"]) - {"n6"}
+        events, handler = _capture(env)
+        _run_logged(env, live, nodes, set(live["chunks"]), events, handler)
+        assert _reasons(events, "n6") == ["owner_conflict"], events
+
+        again = _live(env)
+        assert "n6" not in again["nodes"] and "n6" not in again["doc_node_spaces"], "전제"
+        assert "n6" in again["vec_ids"], "전제"
+        events, handler = _capture(env)
+        _run_logged(env, again, nodes, set(live["chunks"]), events, handler)
+        assert _reasons(events, "n6") == [], events
+        assert "n6" in _graph_ids(env)
+        assert _doc_spaces(env, "n6") == {"resource"} and "n6" in _vector_ids(env)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_vanished_node_row_keeps_the_slot_of_a_remaining_input_chunk(tmp_path, monkeypatch, layout):
+    """노드 행이 사라지고 다른 팩 엣지만 남은 후보라도 같은 id 청크가 입력에 남으면 슬롯은 청크를 따라 남는다.
+
+    사유는 없다. doc 행은 지우고 청크 원본과 슬롯은 남긴다.
+    """
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _seed_write(env, lambda: env.docs.upsert_source("n3", "본문 n3", {"pack_id": PACK}))
+        live = _live(env)
+        assert "n3" in live["chunks"] and "n3" in live["vec_ids"], "전제"
+        _set_props(env, "graph_edges", "from_id='n2' AND to_id='n3'", (), pack_id=OTHER)
+        _raw(env, "DELETE FROM graph_nodes WHERE node_id='n3'")
+        events, handler = _capture(env)
+        _run_logged(env, live, set(live["nodes"]) - {"n3"}, set(live["chunks"]), events, handler)
+
+        assert _reasons(events, "n3") == [], events
+        assert _doc_spaces(env, "n3") == set()
+        assert "n3" in _vector_ids(env) and "n3" in _source_ids(env)
+        assert _ownerless(env) == set()
+    finally:
+        env.close()
+
+
+def test_overlapping_reasons_report_only_the_first_reason(tmp_path, monkeypatch):
+    """스냅샷 뒤 앵커가 되고 다른 팩 엣지도 걸린 후보는 `anchor` 하나로 경고되고 세 가지가 남는다."""
+    env = _Env("single", tmp_path / "single", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        _set_props(env, "graph_nodes", "node_id='n3'", (), created_by="title-backfill")
+        _set_props(env, "graph_edges", "from_id='n2' AND to_id='n3'", (), pack_id=OTHER)
+        events, handler = _capture(env)
+        _run_logged(env, live, set(live["nodes"]) - {"n3"}, set(live["chunks"]), events, handler)
+        assert _reasons(events, "n3") == ["anchor"], events
+        assert "n3" in _graph_ids(env)
+        assert _doc_spaces(env, "n3") == {"resource"} and "n3" in _vector_ids(env)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+@pytest.mark.parametrize("change,expected", [("anchor_owner", "anchor"), ("type_owner", "type_changed")])
+def test_owner_change_combined_with_a_higher_reason_reports_the_higher_reason(
+        tmp_path, monkeypatch, layout, change, expected):
+    """소유 변경이 앵커 변경이나 타입 변경과 겹치면 앞선 사유 하나로 경고하고 세 가지가 남는다."""
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        if change == "anchor_owner":
+            _set_props(env, "graph_nodes", "node_id='n6'", (), pack_id=OTHER, created_by="title-backfill")
+        else:
+            _set_props(env, "graph_nodes", "node_id='n6'", (), pack_id=OTHER)
+            _raw(env, "UPDATE graph_nodes SET node_type='Concept' WHERE node_id='n6'")
+        events, handler = _capture(env)
+        _run_logged(env, live, set(live["nodes"]) - {"n6"}, set(live["chunks"]), events, handler)
+        assert _reasons(events, "n6") == [expected], events
+        assert "n6" in _graph_ids(env)
+        assert _doc_spaces(env, "n6") == {"resource"} and "n6" in _vector_ids(env)
+    finally:
+        env.close()
+
+
+def test_candidate_whose_node_row_vanished_is_not_protected_by_a_foreign_edge(tmp_path, monkeypatch):
+    """대조군. 노드 행이 사라지고 다른 팩 엣지만 남은 후보는 보호하지 않는다.
+
+    doc 행과 슬롯을 지우고 소유 행 없는 이 팩 벡터를 만들지 않는다.
+    """
+    env = _Env("single", tmp_path / "single", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        _set_props(env, "graph_edges", "from_id='n2' AND to_id='n3'", (), pack_id=OTHER)
+        _raw(env, "DELETE FROM graph_nodes WHERE node_id='n3'")
+        events, handler = _capture(env)
+        _run_logged(env, live, set(live["nodes"]) - {"n3"}, set(live["chunks"]), events, handler)
+
+        assert _reasons(events, "n3") == [], events
+        assert _doc_spaces(env, "n3") == set()
+        assert "n3" not in _vector_ids(env)
+        assert _ownerless(env) == set()
+    finally:
+        env.close()
+
+
+def _strip_pack_id(env, table, where):
+    with sqlite3.connect(env.paths["graph"]) as conn:
+        for rowid, raw in conn.execute(f"SELECT rowid, properties FROM {table} WHERE {where}").fetchall():
+            props = json.loads(raw)
+            props.pop("pack_id", None)
+            conn.execute(f"UPDATE {table} SET properties=? WHERE rowid=?", (json.dumps(props), rowid))
+
+
+def test_owner_precheck_agrees_with_the_delete_guard(tmp_path, monkeypatch):
+    """사전 소유 판정과 인가된 쓰기 단위 안의 그래프 삭제 가드는 같은 상태에서 같은 결과를 낸다."""
+    env = _Env("single", tmp_path / "single", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _set_props(env, "graph_nodes", "node_id='n7'", (), pack_id=OTHER)
+        _set_props(env, "graph_edges", "from_id='n2' AND to_id='n3'", (), pack_id=OTHER)
+        _strip_pack_id(env, "graph_edges", "from_id='n4' AND to_id='n5'")
+        # 중복 키 객체는 SQLite JSON 검사를 통과하고 그래프 속성 해석기는 거부한다.
+        _raw(env, "UPDATE graph_nodes SET properties=? WHERE node_id='n8'",
+             (f'{{"pack_id": "{PACK}", "pack_id": "{PACK}"}}',))
+        # n2 에는 다른 팩 엣지(n2-n3)와 엄격 해석이 거부하는 엣지(n1-n2)가 함께 걸린다. 가드는
+        # 어느 행을 먼저 만나도 거부한다. 사전 판정은 행 순서와 무관하게 해석 실패를 앞세운다.
+        _raw(env, "UPDATE graph_edges SET properties=? WHERE from_id='n1' AND to_id='n2'",
+             (f'{{"pack_id": "{PACK}", "pack_id": "{PACK}"}}',))
+        expected = {"n6": None, "n7": "owner_conflict", "n3": "owner_conflict",
+                    "n4": "owner_conflict", "n8": "owner_unreadable", "n2": "owner_unreadable"}
+        for node_id, reason in expected.items():
+            assert env.graph.node_delete_refusal("Document", node_id, PACK) == reason, node_id
+            try:
+                _seed_write(env, lambda node_id=node_id: env.graph.delete_node("Document", node_id))
+            except Exception:
+                allowed = False
+            else:
+                allowed = True
+            assert allowed == (reason is None), (node_id, reason)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_no_conflict_means_no_precheck_output(tmp_path, monkeypatch, layout):
+    """대조군. 충돌이 없으면 보호 경고가 없고 후보를 종전대로 지운다."""
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        events, handler = _capture(env)
+        res = _run_logged(env, live, set(live["nodes"]) - {"n3"}, set(live["chunks"]) - {"c3"}, events, handler)
+        assert [e for e in events if any(f"reason={code}" in e[1] for code in _PROTECT)] == [], events
+        assert env.graph.get_node("Document", "n3") is None
+        assert _doc_spaces(env, "n3") == set() and "n3" not in _vector_ids(env)
+        assert "c3" not in (_vector_ids(env) | _source_ids(env))
+        assert res == {"node_del": 1, "chunk_del": 1, "edge_del": 0,
+                       "vec_orphan_del": 2, "doc_orphan_del": 1}, res
+    finally:
+        env.close()
+
+
+# ───────────────────────── #728 ─────────────────────────
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_candidate_that_became_an_anchor_after_the_snapshot_is_kept(tmp_path, monkeypatch, layout):
+    """스냅샷 뒤 `title-backfill` 앵커가 된 후보는 그래프, 문서, 벡터가 모두 남는다.
+
+    같은 입력의 다음 실행은 그 노드를 그래프 앵커로 읽어 노드 후보에서 빼지만 doc 행은 doc
+    속성으로 판정하므로 doc 축 후보에 든다. 그 실행에서도 doc 행이 남는다.
+    """
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        _set_props(env, "graph_nodes", "node_id='n3'", (), created_by="title-backfill")
+        other = _other_rows(env)
+        nodes = set(live["nodes"]) - {"n3", "n7"}
+        events, handler = _capture(env)
+        res = _run_logged(env, live, nodes, set(live["chunks"]), events, handler)
+        assert env.graph.get_node("Document", "n3") is not None, "앵커가 된 후보를 지웠다"
+        assert _doc_spaces(env, "n3") == {"resource"}, "앵커가 된 후보의 문서를 지웠다"
+        assert "n3" in _vector_ids(env), "앵커가 된 후보의 벡터를 지웠다"
+        assert env.graph.get_node("Document", "n7") is None, "일반 후보를 지우지 않았다"
+        assert _reasons(events, "n3") == ["anchor"], events
+        assert res["node_del"] == 1, res
+        assert _other_rows(env) == other
+
+        again = _live(env)
+        assert "n3" in again["doc_node_spaces"], "전제: 다음 실행의 doc 축 후보에 든다"
+        events, handler = _capture(env)
+        _run_logged(env, again, nodes, set(live["chunks"]), events, handler)
+        assert _reasons(events, "n3") == ["anchor"], events
+        assert _doc_spaces(env, "n3") == {"resource"}, "다음 실행이 앵커의 문서를 지웠다"
+        assert "n3" in _vector_ids(env) and "n3" in _graph_ids(env)
+        assert _other_rows(env) == other
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_candidate_whose_type_changed_after_the_snapshot_is_kept(tmp_path, monkeypatch, layout):
+    """스냅샷 뒤 타입만 바뀐 후보는 그래프 행, 문서, 벡터가 모두 남는다."""
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        _raw(env, "UPDATE graph_nodes SET node_type='Concept' WHERE node_id='n6'")
+        events, handler = _capture(env)
+        res = _run_logged(env, live, set(live["nodes"]) - {"n6", "n7"}, set(live["chunks"]), events, handler)
+        assert _reasons(events, "n6") == ["type_changed"], events
+        assert "n6" in _graph_ids(env), "타입이 바뀐 후보를 지웠다"
+        assert _doc_spaces(env, "n6") == {"resource"}, "타입이 바뀐 후보의 문서를 지웠다"
+        assert "n6" in _vector_ids(env), "타입이 바뀐 후보의 벡터를 지웠다"
+        assert "n7" not in _graph_ids(env), "일반 후보를 지우지 않았다"
+        assert res["node_del"] == 1, res
+    finally:
+        env.close()
+
+
+# ───────────────────────── #653 ─────────────────────────
+
+
+class _AvailableOnce:
+    """첫 `available` 읽기는 참, 뒤 읽기는 예외를 내는 감싸개다. 나머지는 감싼 저장소로 넘긴다."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.reads = 0
+
+    @property
+    def available(self):
+        self.reads += 1
+        if self.reads > 1:
+            raise RuntimeError("available read failed")
+        return True
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+@pytest.mark.parametrize("stateful", [False, True])
+def test_reconciliation_survives_a_second_available_read_failure(tmp_path, monkeypatch, capsys, stateful):
+    """두 번째 가용성 읽기가 실패해도 반환 dict 를 돌려주고 벡터 칸을 미확인으로 낸다.
+
+    `stateful=False` 는 대조군이다. 반환 dict 와 출력이 종전과 같다.
+    """
+    env = _Env("five", tmp_path / "five", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        vec = _AvailableOnce(env.vec) if stateful else env.vec
+        capsys.readouterr()
+        res = _finalize(env, live, set(live["nodes"]) - {"n8"}, set(live["chunks"]) - {"c8"}, vec=vec)
+        out = capsys.readouterr().out
+        # 입력에서 빠진 노드와 청크의 벡터는 둘 다 고아 정리가 지운다.
+        assert res == {"node_del": 1, "chunk_del": 1, "edge_del": 0,
+                       "vec_orphan_del": 2, "doc_orphan_del": 1}, res
+        assert "n8" not in _vector_ids(env) and "c8" not in _vector_ids(env)
+        c = pack_load.pack_live_counts(PACK, env.graph, env.docs, env.vec)
+        vec_part = ("vec ? (기대 14, 미확인)" if stateful
+                    else f"vec {c['vectors']} (기대 14 {c['vectors'] - 14:+d})")
+        assert out == (
+            f"  [{PACK}] 3원 대사: graph {c['nodes']} (by-pack 7 {c['nodes'] - 7:+d}) / "
+            f"doc {c['docs']} (by-pack 7 {c['docs'] - 7:+d}) / {vec_part}\n"
+            f"  [{PACK}] 증분 삭제: 노드 1 / 청크 1 / 엣지 0 / 벡터고아 2 / doc고아 1\n"
+        ), out
+    finally:
+        env.close()
+
+
+def test_pack_live_counts_folds_an_available_read_failure_into_unknown(tmp_path, monkeypatch):
+    """가용성 읽기 실패는 벡터 칸만 `None` 으로 접고 나머지 축은 그대로 센다."""
+    env = _Env("five", tmp_path / "five", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        normal = pack_load.pack_live_counts(PACK, env.graph, env.docs, env.vec)
+        failing = _AvailableOnce(env.vec)
+        failing.reads = 1
+        counts = pack_load.pack_live_counts(PACK, env.graph, env.docs, failing)
+        assert counts == dict(normal, vectors=None), (normal, counts)
+        assert isinstance(normal["vectors"], int)
+    finally:
+        env.close()
