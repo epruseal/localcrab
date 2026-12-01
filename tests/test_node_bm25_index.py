@@ -15,6 +15,7 @@ import pytest
 from opencrab.ontology import bm25 as bm25_mod
 from opencrab.ontology.bm25 import BM25Index
 from opencrab.ontology.query import HybridQuery
+from opencrab.stores import _node_bm25_cache as cmod
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
@@ -836,14 +837,26 @@ _DAMAGE = [
 
 
 def _assert_unavailable(hq) -> None:
-    hits, warnings = hq._bm25_search_with_warnings("alpha omega", None, 10, pack_ids=["a"])
-    assert (hits, warnings) == ([], [nbm.UNAVAILABLE_WARNING])
+    # Twice: a search after a checked one must check again (no pass is reused).
+    for _ in range(2):
+        hits, warnings = hq._bm25_search_with_warnings("alpha omega", None, 10, pack_ids=["a"])
+        assert (hits, warnings) == ([], [nbm.UNAVAILABLE_WARNING])
     per_pack, warnings = hq._bm25_search_per_pack_with_warnings("alpha omega", None, 10, pack_ids=["a"])
     assert (per_pack, warnings) == ({"a": []}, [nbm.UNAVAILABLE_WARNING])
 
 
+@pytest.fixture(params=["cache-on", "cache-off"])
+def cache_switch(request, monkeypatch):
+    """Run with the #667 posting cache on and off; the store reads the switch when it opens."""
+    if request.param == "cache-off":
+        monkeypatch.setenv(cmod.SWITCH, "0")
+    else:
+        monkeypatch.delenv(cmod.SWITCH, raising=False)
+    return request.param
+
+
 @pytest.mark.parametrize(("damage", "reopened"), _DAMAGE)
-def test_damaged_ready_index_reports_unavailable(tmp_path, damage, reopened):
+def test_damaged_ready_index_reports_unavailable(tmp_path, damage, reopened, cache_switch):
     store = _gold_store(tmp_path)
     path = str(tmp_path / "doc.db")
     hq = _hybrid(store)
@@ -864,6 +877,43 @@ def test_damaged_ready_index_reports_unavailable(tmp_path, damage, reopened):
         expected = {"gold", "late"} if damage is _add_row_without_trigger else {"gold"}
         assert {h["node_id"] for h in hits[: len(expected)]} == expected
     again.shutdown_bm25()
+
+
+def _warm(hq) -> None:
+    hits, warnings = hq._bm25_search_with_warnings("alpha omega", None, 10, pack_ids=["a"])
+    assert hits[0]["node_id"] == "gold" and warnings == []
+
+
+def test_an_open_cursor_does_not_hide_a_damaged_version(tmp_path, cache_switch):
+    """An open SELECT pins an old snapshot while the #667 token already sees the new version."""
+    store = _gold_store(tmp_path)
+    path = str(tmp_path / "doc.db")
+    hq = _hybrid(store)
+    _warm(hq)
+    cursor = store._conn.execute("SELECT node_id FROM doc_nodes")
+    assert cursor.fetchone() is not None
+    assert not store._conn.in_transaction
+    _remove_gold_entry(path)
+    # The cursor keeps the old snapshot, so a clean answer from it is consistent.
+    hits, warnings = hq._bm25_search_with_warnings("alpha omega", None, 10, pack_ids=["a"])
+    assert warnings in ([], [nbm.UNAVAILABLE_WARNING])
+    cursor.close()
+    _assert_unavailable(hq)
+    hq.shutdown_bm25()
+
+
+def test_a_damage_committed_by_the_search_connection_is_reported(tmp_path, cache_switch):
+    """PRAGMA data_version does not change for the connection's own commits."""
+    store = _gold_store(tmp_path)
+    hq = _hybrid(store)
+    _warm(hq)
+    conn = store._conn
+    key = conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id='gold'").fetchone()[0]
+    conn.execute(f"DELETE FROM {nbm.FTS} WHERE rowid=?", (key,))
+    conn.execute(f"DELETE FROM {nbm.DOCS} WHERE doc_key=?", (key,))
+    conn.commit()
+    _assert_unavailable(hq)
+    hq.shutdown_bm25()
 
 
 def test_serving_check_stays_quiet_across_normal_index_states(tmp_path, monkeypatch):

@@ -525,15 +525,12 @@ def _search(
     q_terms = [fts_term(t) for t in tokenize(question)]
     if not q_terms or not pack_set:
         return empty, warnings
-    # #554: the state row alone does not prove that the index tables agree. A session
-    # exists only when no connection committed since the version token was read, so a
-    # pass recorded for this version holds for this snapshot too (#667 design 5.2).
-    if session is None or not session.serving_checked():
-        fault = serving_fault(conn, pending=n_pending > 0)
-        if fault is not None:
-            raise IndexIntegrityError(f"node BM25 index fails a serving check: {fault}")
-        if session is not None:
-            session.mark_serving_checked()
+    # #554: the state row alone does not prove that the index tables agree. Every search
+    # checks its own snapshot. A pass is not reused: the #667 version token can be newer
+    # than the snapshot that an open cursor on this connection keeps.
+    fault = serving_fault(conn, pending=n_pending > 0)
+    if fault is not None:
+        raise IndexIntegrityError(f"node BM25 index fails a serving check: {fault}")
     stats = conn.execute(f"SELECT doc_count, total_len FROM {STATS} WHERE id=1").fetchone()
     n_docs = int(stats[0]) if stats else 0
     if n_docs <= 0:

@@ -35,8 +35,6 @@ class _Generation:
         self.stats: dict[str, tuple[int, int]] = {}
         self.postings: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
         self.bytes = 0
-        # #554: a snapshot of this version passed the serving check.
-        self.serving_checked = False
 
 
 class PostingCache:
@@ -101,17 +99,6 @@ class PostingCache:
                 self.counts["postings_hits"] += 1
             return found
 
-    def _serving_checked(self, token: Hashable) -> bool:
-        with self._lock:
-            gen = self._current(token)
-            return gen is not None and gen.serving_checked
-
-    def _mark_serving_checked(self, token: Hashable) -> None:
-        with self._lock:
-            gen = self._current(token)
-            if gen is not None:
-                gen.serving_checked = True
-
     def _postings_put(self, token: Hashable, term: str, keys: np.ndarray, tf: np.ndarray) -> bool:
         size = int(keys.nbytes + tf.nbytes)
         if size > self._max_bytes:
@@ -150,13 +137,6 @@ class Session:
 
     def postings_get(self, term: str) -> tuple[np.ndarray, np.ndarray] | None:
         return self._cache._postings_get(self._token, term)
-
-    def serving_checked(self) -> bool:
-        """True when a snapshot of this version already passed the serving check (#554)."""
-        return self._cache._serving_checked(self._token)
-
-    def mark_serving_checked(self) -> None:
-        self._cache._mark_serving_checked(self._token)
 
     def postings_put(self, term: str, keys: np.ndarray, tf: np.ndarray) -> bool:
         """Take the two arrays. They become read-only; the caller must not change them."""

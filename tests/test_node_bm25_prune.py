@@ -397,6 +397,26 @@ def test_retokeniser_finds_a_row_removed_behind_the_triggers(tmp_path, monkeypat
     assert "node row" in caplog.text or "missing row" in caplog.text
 
 
+def test_a_row_removed_behind_the_triggers_alone_reports_unavailable(tmp_path, monkeypatch):
+    """#554 behavior change: the original set-up of the test above, without the filler row.
+
+    The row count then differs from the stats with no pending key. Before #554 the row
+    check of #567 answered; now the serving check reports the index as unavailable.
+    """
+    from tests.test_node_bm25_index import _hybrid
+
+    store = _store(tmp_path)
+    _skewed(store)
+    q = "qxrare alpha"
+    top = _full(store, monkeypatch, q, ["pa"], limit=5)[0][0]["node_id"]
+    with _drop_triggers(store) as raw:
+        raw.execute("DELETE FROM doc_nodes WHERE node_id=?", (top,))
+    assert store.node_bm25_ready()
+    hq = _hybrid(store)
+    assert hq._bm25_search_with_warnings(q, None, 5, pack_ids=["pa"]) == ([], [nbm.UNAVAILABLE_WARNING])
+    hq.shutdown_bm25()
+
+
 @pytest.mark.parametrize("change", ["delete", "move"])
 def test_row_check_falls_back_without_retokenising(tmp_path, monkeypatch, forced, caplog,
                                                    change):
