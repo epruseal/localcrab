@@ -240,7 +240,9 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
         properties that the strict parser rejects. Return ``"owner_conflict"``
         if a checked row has another owner. The guard result is the same when a
         unit validates only ``pack_id`` and the rows do not change (#725). This
-        method has no side effects. It does not authorize a write.
+        method does not write data and does not change the rollback state. A
+        call from a new thread can open and register a connection for that
+        thread. It does not authorize a write.
         """
         if self._shared is None:
             return None

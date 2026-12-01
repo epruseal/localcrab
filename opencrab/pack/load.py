@@ -4292,8 +4292,22 @@ def _unreadable_incident_edges(graph, ids) -> set[str]:
     return found
 
 
-def _finalize_protection(graph, pack_name: str, live_nodes: dict, node_candidates: set[str],
-                         doc_candidates: set[str], current: dict) -> dict[str, tuple[str, str]]:
+def _current_source_ids(docs, ids) -> set[str]:
+    """`ids` 가운데 현재 청크 원본 행(`doc_sources`)이 있는 id 를 낸다. 팩 술어를 걸지 않는다."""
+    found: set[str] = set()
+    for batch in _batched(sorted(ids)):
+        names, params = _in_names("sid", batch)
+        for row in docs._fetch_all(
+            f"SELECT source_id FROM {docs._table('doc_sources')} WHERE source_id IN ({names})",
+            params,
+        ):
+            found.add(docs._row_get(row, "source_id"))
+    return found
+
+
+def _finalize_protection(graph, docs, pack_name: str, live_nodes: dict, node_candidates: set[str],
+                         doc_candidates: set[str], input_chunks: set[str],
+                         current: dict) -> dict[str, tuple[str, str]]:
     """마감 후보 가운데 이번 실행에서 지우지 않을 id 와 그 사유를 정한다(#725, #728).
 
     반환은 `{node_id: (node_type, reason)}` 이다. 사유는 고정 코드다. 노드 삭제 후보는
@@ -4302,7 +4316,9 @@ def _finalize_protection(graph, pack_name: str, live_nodes: dict, node_candidate
     `props_unreadable`, `anchor`, `owner_conflict`, `added_after_snapshot` 가운데 하나를 받는다.
     현재 그래프 행이 없는 id 는 보호하지 않는다. 앞 사유도 단일 모드 가드의 사유도 받지 않은
     노드 삭제 후보는 인접 엣지 속성을 해석하지 못하면 `owner_unreadable` 을 받는다. 다섯 파일과
-    PG 그래프 삭제도 그런 엣지가 있으면 노드 삭제를 거부하기 때문이다.
+    PG 그래프 삭제도 그런 엣지가 있으면 노드 삭제를 거부하기 때문이다. 그다음으로 입력 청크 id 인
+    노드 삭제 후보는 현재 청크 원본 행이 없으면 `input_chunk_missing` 을 받는다. 그 슬롯은 입력 청크
+    id 라서 두 벡터 삭제에서 빠지므로, 그래프 노드를 지우면 소유 행 없이 남는다.
     계약: `docs/pack-contract-layer.md` 6-2절.
     """
     refusal = getattr(graph, "node_delete_refusal", None)
@@ -4337,6 +4353,10 @@ def _finalize_protection(graph, pack_name: str, live_nodes: dict, node_candidate
             protected[node_id] = (node_type, reason)
     for node_id in _unreadable_incident_edges(graph, edge_check):
         protected[node_id] = (live_nodes[node_id][0], "owner_unreadable")
+    source_check = {i for i in edge_check if i in input_chunks and i not in protected}
+    if source_check:
+        for node_id in source_check - _current_source_ids(docs, source_check):
+            protected[node_id] = (live_nodes[node_id][0], "input_chunk_missing")
     return protected
 
 
@@ -4394,9 +4414,10 @@ def incremental_finalize(
     노드, 단일 모드 그래프 가드가 거부할 노드는 `reason=` 경고를 남기고 doc 축, 벡터, 그래프
     삭제에서 모두 뺀다. 이번 실행 뒤에도 그래프 행이 남는 id 의 슬롯은 두 벡터 삭제가 남긴다.
     입력 노드 id 인데 현재 그래프 행이 없는 청크 후보는 `reason=input_node_missing` 경고를 남기고
-    원본과 슬롯을 모두 남긴다.
-    이 보존은 재판정부터 실행 끝까지 다른 작성자가 상태를 바꾸지 않는다는 전제에서 성립한다.
-    순서, 사유 코드, 전제는 6-2절에 있다.
+    원본과 슬롯을 모두 남긴다. 입력 청크 id 인데 현재 원본 행이 없는 노드 후보는
+    `reason=input_chunk_missing` 으로 보호한다.
+    이 보존은 재판정의 근거로 삼은 원본, 그래프, 벡터 행이 소유 팩과 무관하게 마감까지 바뀌지 않는다는
+    전제(모든 작성자가 운영 쓰기 잠금을 지킨다)에서 성립한다. 순서, 사유 코드, 전제는 6-2절에 있다.
     """
     require_live_data("incremental_finalize")
     principal = _require_bound_principal()
@@ -4487,7 +4508,8 @@ def incremental_finalize(
     current = _current_graph_rows(
         graph, node_del_candidates | doc_del_candidates | chunk_del_candidates | vec_orphan_candidates)
     protected = _finalize_protection(
-        graph, pack_name, live_nodes, node_del_candidates, doc_del_candidates, current)
+        graph, docs, pack_name, live_nodes, node_del_candidates, doc_del_candidates,
+        bypack_chunk_ids, current)
     for node_id in sorted(protected):
         node_type, reason = protected[node_id]
         log.warning("마감 보호(%s) %s/%s reason=%s", pack_name, node_type, node_id, reason)

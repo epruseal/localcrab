@@ -110,7 +110,7 @@ def _run_logged(env, live, nodes, chunks, events, handler):
 
 
 _PROTECT = {"anchor", "type_changed", "props_unreadable", "owner_conflict", "owner_unreadable",
-            "added_after_snapshot", "input_node_missing"}
+            "added_after_snapshot", "input_node_missing", "input_chunk_missing"}
 
 
 def _take_node_row(env, node_id):
@@ -138,6 +138,15 @@ def _edge_row(env, from_id, to_id):
 
 
 _DUPLICATE = f'{{"pack_id": "{PACK}", "pack_id": "{PACK}"}}'
+
+
+def _assert_warning_precedes_writes(events, node_id, reason, deleted):
+    """정상 후보 `deleted` 의 삭제 호출이 실제로 있었고, 그 실행의 첫 쓰기보다 경고가 먼저다."""
+    writes = [i for i, e in enumerate(events) if e[0] == "write"]
+    assert any(deleted in repr(events[i][2]) for i in writes), f"정상 후보 {deleted} 의 삭제 호출이 없다: {events}"
+    warned = [i for i, e in enumerate(events)
+              if e[0] == "log" and e[1].endswith(f"/{node_id} reason={reason}")]
+    assert warned and warned[0] < writes[0], f"경고가 첫 쓰기보다 늦다: {events}"
 
 
 def _reasons(events, node_id):
@@ -647,15 +656,18 @@ def test_input_node_without_a_graph_row_holds_its_chunk_source_and_slot(tmp_path
         live = _live(env)
         assert "n4" in live["chunks"] and "n4" in live["vec_ids"] and "n4" in live["nodes"], "전제"
         taken = _take_node_row(env, "n4")
-        nodes, chunks = set(live["nodes"]), set(live["chunks"]) - {"n4"}
+        # 정상 청크 c8 도 같은 실행에서 지워 경고와 첫 쓰기의 순서를 비교한다.
+        nodes, chunks = set(live["nodes"]), set(live["chunks"]) - {"n4", "c8"}
 
-        events, handler = _capture(env)
+        events, handler = _capture(env, monkeypatch)
         res = _run_logged(env, live, nodes, chunks, events, handler)
         assert _reasons(events, "n4") == ["input_node_missing"], events
+        _assert_warning_precedes_writes(events, "n4", "input_node_missing", "c8")
         assert "n4" in _source_ids(env), "그래프 행 없는 입력 노드 id 의 원본을 지웠다"
         assert "n4" in _vector_ids(env), "입력 노드 id 의 슬롯을 지웠다"
+        assert "c8" not in (_source_ids(env) | _vector_ids(env)), "정상 청크를 지우지 않았다"
         assert _ownerless(env) == set(), f"소유 행 없는 벡터가 생겼다: {_ownerless(env)}"
-        assert res["chunk_del"] == 0, res
+        assert res["chunk_del"] == 1, res
 
         _put_node_row(env, taken)
         events, handler = _capture(env)
@@ -692,6 +704,45 @@ def test_vanished_anchor_that_stays_in_the_node_input_is_held(tmp_path, monkeypa
 
         assert _reasons(events, anchor) == ["input_node_missing"], events
         assert anchor in _source_ids(env) and anchor in _vector_ids(env)
+        assert _ownerless(env) == set()
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_node_candidate_whose_input_chunk_source_vanished_is_kept(tmp_path, monkeypatch, layout):
+    """청크는 입력에 남고 같은 id 노드만 빠졌는데 재판정 전에 원본이 사라지면 그래프 노드와 슬롯을 남긴다.
+
+    그 슬롯은 입력 청크 id 라서 두 벡터 삭제에서 빠진다. 그래프 노드까지 지우면 소유 행 없이 남는다.
+    원본이 돌아온 다음 실행은 doc 행과 그래프 노드를 지우고 원본과 슬롯을 남긴다.
+    """
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _seed_write(env, lambda: env.docs.upsert_source("n4", "본문 n4", {"pack_id": PACK}))
+        live = _live(env)
+        assert "n4" in live["chunks"] and "n4" in live["vec_ids"] and "n4" in live["nodes"], "전제"
+        _seed_write(env, lambda: env.docs.delete_sources_with_state(["n4"]))
+        assert "n4" not in _source_ids(env) and "n4" in _vector_ids(env), "전제"
+        # 정상 후보 n7 도 같은 실행에서 지워 경고와 첫 쓰기의 순서를 비교한다.
+        nodes, chunks = set(live["nodes"]) - {"n4", "n7"}, set(live["chunks"])
+
+        events, handler = _capture(env, monkeypatch)
+        _run_logged(env, live, nodes, chunks, events, handler)
+        assert _reasons(events, "n4") == ["input_chunk_missing"], events
+        _assert_warning_precedes_writes(events, "n4", "input_chunk_missing", "n7")
+        assert "n4" in _graph_ids(env), "원본이 사라진 입력 청크 id 의 그래프 노드를 지웠다"
+        assert _doc_spaces(env, "n4") == {"resource"} and "n4" in _vector_ids(env)
+        assert "n7" not in _graph_ids(env), "정상 후보를 지우지 않았다"
+        assert _ownerless(env) == set(), f"소유 행 없는 벡터가 생겼다: {_ownerless(env)}"
+
+        _seed_write(env, lambda: env.docs.upsert_source("n4", "본문 n4", {"pack_id": PACK}))
+        events, handler = _capture(env)
+        _run_logged(env, _live(env), nodes, chunks, events, handler)
+        assert _reasons(events, "n4") == [], events
+        assert "n4" not in _graph_ids(env), "원본이 돌아온 뒤 그래프 노드를 지우지 않았다"
+        assert _doc_spaces(env, "n4") == set()
+        assert "n4" in _source_ids(env) and "n4" in _vector_ids(env)
         assert _ownerless(env) == set()
     finally:
         env.close()
@@ -741,12 +792,15 @@ def test_candidate_with_an_unreadable_incident_edge_is_kept(tmp_path, monkeypatc
         _raw(env, "UPDATE graph_edges SET properties=? WHERE from_id='n4' AND to_id='n5'", (_DUPLICATE,))
         edge = _edge_row(env, "n4", "n5")
         events, handler = _capture(env, monkeypatch)
-        _run_logged(env, live, set(live["nodes"]) - {"n5"}, set(live["chunks"]), events, handler)
+        # 정상 후보 n7 도 같은 실행에서 지워 경고와 첫 쓰기의 순서를 비교한다.
+        _run_logged(env, live, set(live["nodes"]) - {"n5", "n7"}, set(live["chunks"]), events, handler)
         assert _reasons(events, "n5") == ["owner_unreadable"], events
+        _assert_warning_precedes_writes(events, "n5", "owner_unreadable", "n7")
         assert "n5" in _graph_ids(env)
         assert _doc_spaces(env, "n5") == {"resource"} and "n5" in _vector_ids(env)
         assert _edge_row(env, "n4", "n5") == edge
         assert not [e for e in events if e[0] == "write" and "n5" in repr(e[2])], events
+        assert "n7" not in _graph_ids(env), "정상 후보를 지우지 않았다"
     finally:
         env.close()
 
