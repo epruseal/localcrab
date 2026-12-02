@@ -376,29 +376,34 @@ class _SqliteConnMixin:
                 return
             raise
 
-    def _discard_conn(self, conn: sqlite3.Connection) -> None:
-        """오염된(busy_timeout 복원 실패) 스레드-로컬 커넥션을 폐기한다.
+    def _discard_conn(self, conn: sqlite3.Connection, *, strict: bool = False) -> None:
+        """연결을 닫고 저장소 연결 목록에서 뺀다.
 
-        다음에 같은 스레드가 ``self._conn`` 에 접근하면 ``_new_conn()`` 이 새
-        커넥션을 만들며, 그 경로가 ``_configure_connection()``(SqliteVecStore
-        의 busy_timeout=5000 포함)과 sqlite3 기본 타임아웃을 다시 정상
-        적용하므로 계약이 그 시점에 회복된다. ``_all_conns`` 목록 변경은
-        ``_new_conn()``/``close()`` 와 같은 ``_conns_lock`` 으로 보호한다 —
-        쓰기 직렬화 락(``self._lock``)과는 별개의 불변식이다.
+        ``strict``이면 닫기 실패를 전달하고 목록을 보존한다. 기본 모드도 공유 연결의 닫기가
+        실패하면 마지막 소유자의 종료 재시도를 위해 목록을 보존한다.
+
+        대상이 현재 스레드 연결이면 포인터를 비운다. 다음 ``self._conn`` 접근은 새 연결을
+        만들고 ``_configure_connection()`` 설정을 적용한다. 전용 표지 연결의 폐기는 스레드
+        연결을 바꾸지 않는다. 닫기와 ``_all_conns`` 변경은 ``_new_conn()``과 ``close()``가
+        쓰는 ``_conns_lock``으로 보호한다.
         """
-        try:
-            conn.close()
-        except Exception as exc:
-            logger.debug(
-                "%s._discard_conn: close error: %s", type(self).__name__,
-                "connection_close_failed" if self._shared is not None and self._shared.safe_log_active else exc,
-            )
         from opencrab.stores import _fts_rowid_guard
 
-        _fts_rowid_guard.unregister(conn)
-        if getattr(self._local, "conn", None) is conn:
-            self._local.conn = None
         with self._conns_lock:
+            if getattr(self._local, "conn", None) is conn:
+                self._local.conn = None
+            try:
+                conn.close()
+            except Exception as exc:
+                if strict:
+                    raise
+                logger.debug(
+                    "%s._discard_conn: close error: %s", type(self).__name__,
+                    "connection_close_failed" if self._shared is not None and self._shared.safe_log_active else exc,
+                )
+                if self._shared is not None:
+                    return
+            _fts_rowid_guard.unregister(conn)
             if conn in self._all_conns:
                 self._all_conns.remove(conn)
 

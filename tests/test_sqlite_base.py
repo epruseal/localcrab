@@ -117,6 +117,66 @@ class TestError:
 # ---------------------------------------------------------------------------
 
 
+def test_shared_discard_serializes_close_with_registration(tmp_path):
+    from opencrab.stores._single_file import SharedSqliteFile
+
+    path = str(tmp_path / "shared.db")
+    sqlite3.connect(path).close()
+    shared = SharedSqliteFile(path, checked=True)
+    owner = _SqliteConnMixin()
+    owner._init_conn_state(path, shared)
+    locked = []
+
+    class Connection:
+        def close(self):
+            acquired = shared.conns_lock.acquire(blocking=False)
+            locked.append(not acquired)
+            if acquired:
+                shared.conns_lock.release()
+
+    conn = Connection()
+    shared.all_conns.append(conn)
+    try:
+        owner._discard_conn(conn)
+        assert locked == [True]
+        assert conn not in shared.all_conns
+    finally:
+        owner.close()
+
+
+def test_shared_discard_failure_keeps_lifetime_until_retry(tmp_path):
+    from opencrab.stores._single_file import SharedSqliteFile
+
+    path = str(tmp_path / "shared.db")
+    sqlite3.connect(path).close()
+    shared = SharedSqliteFile(path, checked=True)
+    owner = _SqliteConnMixin()
+    owner._init_conn_state(path, shared)
+
+    class Connection(sqlite3.Connection):
+        fail = True
+
+        def close(self):
+            if self.fail:
+                raise sqlite3.OperationalError("close failed")
+            super().close()
+
+    conn = sqlite3.connect(path, factory=Connection)
+    shared.all_conns.append(conn)
+    owner._discard_conn(conn)
+    try:
+        assert conn in shared.all_conns
+        with pytest.raises(RuntimeError, match="close"):
+            owner.close()
+        assert shared._lifetime_lock is not None
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        conn.fail = False
+        owner.close()
+    assert shared.all_conns == []
+    assert shared._lifetime_lock is None
+
+
 class TestTx:
     """``_tx()`` — commit-on-success / rollback-on-exception transaction boundary.
 

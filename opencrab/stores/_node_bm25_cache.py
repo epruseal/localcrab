@@ -158,7 +158,8 @@ class TokenSource:
     the one opened. A replaced file needs a restart and the source stays off (design 5.2).
     """
 
-    def __init__(self, path: str, connect: Callable[[], sqlite3.Connection]) -> None:
+    def __init__(self, path: str, connect: Callable[[], sqlite3.Connection], *,
+                 close: Callable[[sqlite3.Connection], None] | None = None) -> None:
         """Open the connection now, not at the first query. A connection opened after a file
         replacement would adopt the new file and hide the replacement. A failed open turns the
         source off for good."""
@@ -168,6 +169,8 @@ class TokenSource:
         self._ident: tuple[int, int] | None = None
         self._off = False
         self._seq = 0
+        self._close = close if close is not None else lambda conn: conn.close()
+        conn = None
         try:
             before = os.stat(self._path)
             conn = connect()
@@ -177,12 +180,16 @@ class TokenSource:
             _fts_rowid_guard.unregister(conn)
             after = os.stat(self._path)
             if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-                conn.close()
                 raise OSError("database file replaced while opening")
             self._conn = conn
             self._ident = (after.st_dev, after.st_ino)
         except (sqlite3.Error, OSError):
             self._off = True
+            if conn is not None:
+                try:
+                    self._close(conn)
+                except (sqlite3.Error, OSError):
+                    pass
 
     def __call__(self) -> Hashable | None:
         return self.read()[0]
@@ -215,7 +222,7 @@ class TokenSource:
             conn, self._conn = self._conn, None
         if conn is not None:
             try:
-                conn.close()
+                self._close(conn)
             except sqlite3.Error:
                 pass
 
