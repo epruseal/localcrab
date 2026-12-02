@@ -362,6 +362,30 @@ def test_token_source_unregisters_closed_connection(store):
     assert guard.lookup(conn) is None
 
 
+def test_unregister_is_idempotent_and_forces_exact_fallback(store, immediate):
+    docs, shared, conn = store
+    _warm(docs, shared)
+    guard.unregister(conn)
+    guard.unregister(conn)
+    assert guard.lookup(conn) is None
+    with _unit(shared):
+        with _trace(conn) as statements:
+            nbm._require_empty_rowid(conn, 999)
+        assert _vocab_reads(statements)
+        assert not any("GROUP BY doc" in sql for sql in statements)
+
+
+def test_shared_close_unregisters_connections(tmp_path):
+    shared = SharedSqliteFile(str(tmp_path / "closed.db"))
+    conn = shared.connection()
+    assert guard.lookup(conn) is not None
+    shared.close()
+    assert guard.lookup(conn) is None
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+    guard.unregister(conn)
+
+
 def test_certificate_waits_for_open_after(store):
     docs, shared, conn = store
     with _trace(conn) as statements:
