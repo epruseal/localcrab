@@ -280,8 +280,11 @@ def test_cli_single_mode_reads_all_tables_through_the_factory_store(cli_env, mon
 @pytest.mark.parametrize(("text", "others"), [
     ('{"pack_id":"pa","x":"\\uc624","pack_id":"pb","y":[1,2]}', {"x": "오", "y": [1, 2]}),
     ('{"pack_id":"pa","pack\\u005fid":"pb","x":1}', {"x": 1}),
-    ("{pack_id:'pa',pack_id:'pb',x:1}", {"x": 1}),
     ('{"pack_id":"pb","pack_id":"pa","pack_id":"pc","x":1}', {"x": 1}),
+    # The guard skips these rows: json_set would change "\v" or drop the tail after NUL.
+    ("{pack_id:'pa',pack_id:'pb',x:1}", None),
+    ('{"pack_id":"pa","pack_id":"pb","x":"\\v"}', None),
+    ('{"pack_id":"pa","pack_id":"pb"}' + chr(0) + "KEEP", None),
 ])
 def test_repair_sql_keeps_the_chosen_value_and_other_keys(tmp_path, text, others):
     conn = _db(tmp_path / "x.db", docs=False)
@@ -293,11 +296,18 @@ def test_repair_sql_keeps_the_chosen_value_and_other_keys(tmp_path, text, others
     removed = "properties"
     for _ in range(count):
         removed = f"json_remove({removed}, '$.pack_id')"
-    conn.execute(f"UPDATE graph_nodes SET properties = json_set({removed}, '$.pack_id', ?)"
-                 " WHERE rowid = ? AND node_type = ? AND node_id = ?", ("pa", 1, "T", "fix"))
-    fixed = json.loads(conn.execute("SELECT properties FROM graph_nodes WHERE rowid = 1").fetchone()[0])
-    assert fixed == {**others, "pack_id": "pa"}
+    updated = conn.execute(f"UPDATE graph_nodes SET properties = json_set({removed}, '$.pack_id', ?)"
+                           " WHERE rowid = ? AND node_type = ? AND node_id = ?"
+                           " AND json_valid(properties) = 1 AND instr(CAST(properties AS BLOB), x'00') = 0",
+                           ("pa", 1, "T", "fix")).rowcount
+    raw = conn.execute("SELECT properties FROM graph_nodes WHERE rowid = 1").fetchone()[0]
     assert conn.execute("SELECT properties FROM graph_nodes WHERE rowid = 2").fetchone()[0] == other_before
     result = oka.scan_table(conn, "graph_nodes", "properties", ("node_type", "node_id"))
-    assert [row["key"]["node_id"] for row in result["rows"]] == ["other"]
+    if others is None:
+        assert (updated, raw) == (0, text)
+        assert [row["key"]["node_id"] for row in result["rows"]] == ["fix", "other"]
+    else:
+        assert updated == 1
+        assert json.loads(raw) == {**others, "pack_id": "pa"}
+        assert [row["key"]["node_id"] for row in result["rows"]] == ["other"]
     assert conn.execute("SELECT count(*) FROM graph_nodes").fetchone()[0] == 2
