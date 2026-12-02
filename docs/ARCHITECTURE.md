@@ -745,6 +745,10 @@ grep -rn "ON CONFLICT" --include="*.py" opencrab/ scripts/
 grep -rn "json_get(\|json_truthy_text(" --include="*.py" opencrab/
 ```
 
+같은 객체에 키가 두 번 나오면 `json_extract`는 첫 값을, 파이썬은 마지막 값을 읽는다. 쓰기 단계의
+`dump_props`가 이런 텍스트를 거부한다. 이미 들어온 행은 `opencrab packs owner-key-audit`로 찾는다
+(#416, `docs/issue-416-owner-key-duplicates.md`).
+
 ### 확인
 
 버전 출력만으로는 부족하므로 함수 실행까지 확인한다.
