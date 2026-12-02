@@ -320,10 +320,38 @@ def _negotiate_pack_id(
     thing that differs between the two callers is the ``status`` the row is
     inserted with.
 
-    An INSERT that raises is reconciled here rather than propagated -- see the
-    ``except`` below for why an unknown outcome must not be read as "no row".
+    An INSERT that raises is reconciled in ``_claim_pack_id`` rather than
+    propagated -- see the ``except`` there for why an unknown outcome must not
+    be read as "no row".
     """
     for candidate in _pack_id_candidates(pack_id):
+        if _claim_pack_id(
+            sql, candidate, owner_id, title, description, forked_from, status=status
+        ):
+            return candidate
+    raise RuntimeError(f"could not allocate a unique pack_id for {pack_id!r}")
+
+
+def _claim_pack_id(
+    sql: Any,
+    candidate: str,
+    owner_id: str,
+    title: str | None,
+    description: str | None,
+    forked_from: str | None,
+    *,
+    status: str,
+    was_absent: bool | None = None,
+) -> bool:
+    """One INSERT attempt for ``candidate``, with the unknown-outcome
+    reconciliation. True when the row landed as this owner's, False on a
+    pack_id conflict. Shared by ``_negotiate_pack_id`` (one call per
+    candidate) and ``reserve_exact_pack_id`` (one call, no suffix).
+
+    ``was_absent`` lets a caller that already read the registry pass that
+    reading in. ``None`` reads it here.
+    """
+    if was_absent is None:
         # Evidence gathered BEFORE the attempt, because afterwards it cannot
         # be. If the INSERT's outcome is lost, the only way to tell "my row
         # landed" from "a row was already sitting here" is to know the id was
@@ -344,33 +372,64 @@ def _negotiate_pack_id(
         # need per-attempt evidence the row itself carries (a creation token
         # column), which is a schema change, not a tightening of this check.
         was_absent = _row_absent(sql, candidate)
-        try:
-            landed = _insert_pack(
-                sql, candidate, owner_id, title, description, forked_from, status=status
-            )
-        except Exception:
-            # An INSERT that raises means the OUTCOME is unknown, not that no
-            # row exists: a commit can succeed and its acknowledgement still
-            # fail. Propagating blind would strand a committed row under an id
-            # NOBODY holds -- on a collision this function chose a random
-            # suffix the caller never sees, and while the row is `creating` it
-            # is absent from that owner's every listing, so nothing could
-            # reach it again.
-            #
-            # So re-read -- but only trust the answer where the id was free
-            # beforehand. Without that, a row the same owner had already left
-            # at this id in this same status would answer "ours" and be
-            # adopted, and the cost is not a wrong id in a message: the caller
-            # would go on to write this creation's anchor and content into
-            # that OLD pack, which keeps its old title and description, when
-            # it should have negotiated a suffixed slug and got a pack of its
-            # own.
-            if was_absent and _row_is_ours(sql, candidate, owner_id, status):
-                return candidate
-            raise
-        if landed:
-            return candidate
-    raise RuntimeError(f"could not allocate a unique pack_id for {pack_id!r}")
+    try:
+        landed = _insert_pack(
+            sql, candidate, owner_id, title, description, forked_from, status=status
+        )
+    except Exception:
+        # An INSERT that raises means the OUTCOME is unknown, not that no
+        # row exists: a commit can succeed and its acknowledgement still
+        # fail. Propagating blind would strand a committed row under an id
+        # NOBODY holds -- on a collision `_negotiate_pack_id` chose a random
+        # suffix the caller never sees, and while the row is `creating` it
+        # is absent from that owner's every listing, so nothing could
+        # reach it again.
+        #
+        # So re-read -- but only trust the answer where the id was free
+        # beforehand. Without that, a row the same owner had already left
+        # at this id in this same status would answer "ours" and be
+        # adopted, and the cost is not a wrong id in a message: the caller
+        # would go on to write this creation's anchor and content into
+        # that OLD pack, which keeps its old title and description, when
+        # it should have negotiated a suffixed slug and got a pack of its
+        # own.
+        if was_absent and _row_is_ours(sql, candidate, owner_id, status):
+            return True
+        raise
+    return landed
+
+
+def reserve_exact_pack_id(
+    sql: Any,
+    owner_id: str,
+    pack_id: str,
+    title: str | None = None,
+    description: str | None = None,
+) -> bool:
+    """Reserve exactly ``pack_id`` for ``owner_id`` in status ``creating``.
+
+    This function never negotiates a suffix. It returns True when the row
+    landed as this owner's. It returns False when the id is occupied.
+
+    The function reads the registry before the INSERT. If a row is present,
+    or if the read fails, the function returns False and does not try the
+    INSERT. Thus a caller can give the same response for an occupied id and
+    for an id of another owner, and a pending deletion that keeps its row
+    does not reach ``_insert_pack``. The same ``_write_lock()`` that guards
+    ``_claim_pack_id`` keeps this read and the INSERT together.
+    """
+    if not _row_absent(sql, pack_id):
+        return False
+    return _claim_pack_id(
+        sql,
+        pack_id,
+        owner_id,
+        title,
+        description,
+        None,
+        status=PACK_STATUS_CREATING,
+        was_absent=True,
+    )
 
 
 def _pack_id_candidates(pack_id: str) -> Iterator[str]:
