@@ -1249,6 +1249,7 @@ class HybridQuery:
             vector_hits = self._vector_search(
                 question, spaces, profile.vector_limit,
                 pack_ids=pack_ids, include_unpackaged=include_unpackaged,
+                warnings=warnings,
             )
         if vector_hits and embed_trace.last_from_fallback:
             warnings.append(_EMBED_FALLBACK_WARNING)
@@ -1844,15 +1845,13 @@ class HybridQuery:
         *,
         pack_ids: list[str],
         include_unpackaged: bool = False,
+        warnings: list[str] | None = None,
     ) -> list[QueryResult]:
-        """Run ChromaDB semantic similarity search.
+        """벡터 검색을 실행하고 예외 재시도에서도 팩 조건을 유지한다.
 
-        Pack filtering uses Chroma's ``where`` clause when ``include_unpackaged``
-        is False (server-side enforcement). When the server rejects the
-        combined clause (older Chroma builds), we fall back to a wider scan
-        and apply the filter in Python. ``include_unpackaged=True`` always
-        uses the Python post-filter path since Chroma cannot express
-        "in set OR is null" directly in a single clause.
+        재시도는 팩 조건만 저장소에 전달하고 팩과 space를 사후 검사한다.
+        첫 조회가 실패하면 요청별 warnings에 불완전 가능성을 남긴다.
+        include_unpackaged의 기존 사후 필터 경로는 그대로 둔다.
         """
         if not self._chroma.available:
             logger.debug("ChromaDB unavailable, skipping vector search.")
@@ -1869,6 +1868,7 @@ class HybridQuery:
                 where = _build_chroma_where(spaces=spaces, pack_ids=pack_ids)
                 effective_pack_filter = None
 
+            fallback_spaces: set[str] | None = None
             n_results = _vector_request_size(limit, overfetch=use_post_filter)
             try:
                 hits = self._chroma.query(
@@ -1877,10 +1877,14 @@ class HybridQuery:
                     where=where,
                 )
             except Exception as exc:
-                # Some Chroma versions error on $and / $in clauses. Fall back
-                # to a wider scan + Python post-filter.
-                logger.warning("Chroma where filter rejected (%s); using post-filter fallback.", exc)
-                fallback_where = _build_chroma_where(spaces=spaces, pack_ids=None)
+                # 제한 창 뒤의 사후 필터는 정답을 놓칠 수 있으므로 팩 조건은 유지한다.
+                logger.warning("Chroma where filter rejected (%s); using scoped fallback.", exc)
+                if warnings is not None:
+                    warnings.append(
+                        "vector: the initial search failed; fallback results may be incomplete"
+                    )
+                fallback_where = _build_chroma_where(pack_ids=pack_ids)
+                fallback_spaces = set(spaces) if spaces else None
                 hits = self._chroma.query(
                     query_text=question,
                     # This request starts from the limit, not from n_results,
@@ -1893,6 +1897,8 @@ class HybridQuery:
             results: list[QueryResult] = []
             for hit in hits:
                 meta = hit.get("metadata") or {}
+                if fallback_spaces is not None and meta.get("space") not in fallback_spaces:
+                    continue
                 if effective_pack_filter is not None:
                     # #147: in_pack_scope, not infer_pack_id. The latter
                     # will read a pack id out of source_path/source_id when

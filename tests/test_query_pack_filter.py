@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from opencrab.ontology.query import HybridQuery, _build_chroma_where
+from opencrab.stores.sqlite_vec_store import SqliteVecStore
 
 # ---------------------------------------------------------------------------
 # T3 — _build_chroma_where four cases
@@ -104,6 +107,80 @@ def test_t12_vector_search_fallback_on_exception() -> None:
     assert query_mock.call_count == 2
     # Only pack-a hit survives the Python post-filter.
     assert [r.node_id for r in results] == ["n1"]
+
+
+@pytest.mark.parametrize("spaces", [None, ["claim"]])
+def test_767_fallback_keeps_scoped_answer(tmp_path, monkeypatch, spaces) -> None:
+    store = SqliteVecStore(
+        str(tmp_path / "vectors.db"),
+        embedding_function=lambda texts: [[1.0, 0.0] for _ in texts],
+        dim=2,
+    )
+    try:
+        foreign_ids = [f"foreign-{i}" for i in range(110)]
+        ids = [*foreign_ids, "answer"]
+        store.upsert_precomputed(
+            [f"document {node_id}" for node_id in ids],
+            [
+                {"pack_id": "pack-b", "space": "claim", "node_id": node_id}
+                for node_id in foreign_ids
+            ] + [{"pack_id": "pack-a", "space": "claim", "node_id": "answer"}],
+            ids,
+            [[1.0, 0.0] for _ in foreign_ids] + [[0.0, 1.0]],
+        )
+        hybrid = HybridQuery(store, MagicMock(available=False))
+        options = dict(
+            pack_ids=["pack-a"], spaces=spaces, limit=1,
+            use_bm25=False, use_fts=False, use_rerank=False,
+        )
+        normal = hybrid.query("question", **options)
+        assert [item.node_id for item in normal] == ["answer"]
+        original = store.query
+        requests = []
+
+        def reject_first(**kwargs):
+            requests.append(kwargs)
+            if len(requests) == 1:
+                raise ValueError("synthetic filter rejection")
+            return original(**kwargs)
+
+        monkeypatch.setattr(store, "query", reject_first)
+        fallback = hybrid.query("question", **options)
+        assert [item.to_dict() for item in fallback] == [item.to_dict() for item in normal]
+        assert requests[1]["where"] == {"pack_id": "pack-a"}
+        assert any("vector:" in warning and "incomplete" in warning for warning in fallback.warnings)
+        monkeypatch.setattr(store, "query", original)
+        restored = hybrid.query("question", **options)
+        assert restored.warnings == normal.warnings
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("reject_all", [False, True])
+def test_767_fallback_reports_incomplete_without_leaking_scope(reject_all) -> None:
+    foreign = {
+        "id": "foreign", "document": "foreign", "distance": 0.0,
+        "metadata": {"node_id": "foreign", "pack_id": "pack-b", "space": "claim"},
+    }
+    wrong_space = {
+        "id": "wrong-space", "document": "wrong-space", "distance": 0.1,
+        "metadata": {"node_id": "wrong-space", "pack_id": "pack-a", "space": "policy"},
+    }
+
+    def rejected(**kwargs):
+        if reject_all or "$and" in (kwargs["where"] or {}):
+            raise ValueError("synthetic filter rejection")
+        return [foreign, wrong_space]
+
+    hybrid = _make_hybrid_with_chroma(MagicMock(side_effect=rejected))
+    outcome = hybrid.query(
+        "question", pack_ids=["pack-a"], spaces=["claim"],
+        use_bm25=False, use_fts=False, use_rerank=False,
+    )
+    assert outcome.results == []
+    assert any("vector:" in warning and "incomplete" in warning for warning in outcome.warnings)
+    assert hybrid._chroma.query.call_count == 2
+    assert hybrid._chroma.query.call_args.kwargs["where"] == {"pack_id": "pack-a"}
 
 
 def test_t12_vector_search_post_filter_when_unpackaged() -> None:
