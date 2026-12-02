@@ -381,6 +381,15 @@ def test_cli_real_root_backup_apply_and_reverse(tmp_path, monkeypatch):
             bm25.drain(conn, docs._row_to_node, 100)
         runner = CliRunner()
         args = ["packs", "move-nodes", "--from", source, "--to", "move-target", "--node-id", "move-node"]
+        rejected_backup = tmp_path / "rejected-backups"
+        rejected_backup.mkdir()
+        for option, value in (("--space", ""), ("--node-type", ""), ("--space", " "), ("--node-type", " ")):
+            rejected = runner.invoke(main, ["packs", "move-nodes", "--from", source, "--to", "move-target",
+                option, value, "--where", "title=move title", "--apply", "--manifest", str(tmp_path / "rejected.json"),
+                "--backup-to", str(rejected_backup)])
+            assert rejected.exit_code in (1, 2), rejected.output
+            assert not list(rejected_backup.iterdir()) and not (tmp_path / "rejected.json").exists()
+            assert json.loads(shared.connection().execute("SELECT properties FROM graph_nodes WHERE node_id='move-node'").fetchone()[0])["pack_id"] == source
         absent = runner.invoke(main, ["packs", "move-nodes", "--from", source, "--to", "move-target",
                                       "--where", "absent=None"])
         assert absent.exit_code == 1 and "invalid_node_selection" in absent.output
@@ -395,10 +404,21 @@ def test_cli_real_root_backup_apply_and_reverse(tmp_path, monkeypatch):
         assert applied.exit_code == 0, applied.output
         backups = list((tmp_path / "backups").glob("backup.*"))
         assert backups and backup.verify_backup_set(backups[0])["files_verified"] == 2
-        reversed_result = runner.invoke(main, ["packs", "move-nodes", "--reverse", "--manifest", str(manifest),
-                                                "--manifest-sha256", hashlib.sha256(manifest.read_bytes()).hexdigest(),
-                                                "--backup-to", str(tmp_path / "reverse-backups")])
+        original_manifest = manifest.read_bytes()
+        receipt = hashlib.sha256(original_manifest).hexdigest()
+        settings.vector_collection = settings.vector_collection.upper()
+        replay_args = ["packs", "move-nodes", "--manifest", str(manifest), "--manifest-sha256", receipt,
+                       "--backup-to", str(tmp_path / "reverse-backups")]
+        for mode in ("--resume", "--reverse"):
+            for option in ("--space", "--node-type"):
+                rejected = runner.invoke(main, [*replay_args, mode, option, ""])
+                assert rejected.exit_code == 2, rejected.output
+                assert not list((tmp_path / "reverse-backups").iterdir())
+        resumed = runner.invoke(main, [*replay_args, "--resume"])
+        assert resumed.exit_code == 0, resumed.output
+        reversed_result = runner.invoke(main, [*replay_args, "--reverse"])
         assert reversed_result.exit_code == 0, reversed_result.output
+        assert manifest.read_bytes() == original_manifest
     finally:
         for store in (sql, vec, docs, graph):
             store.close()

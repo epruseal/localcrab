@@ -99,6 +99,14 @@ def _fingerprint(value):
                                      separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
+def validate_selection(node_ids=(), node_type=None, space=None, where=()):
+    """선택값의 명시 여부와 빈 문자열을 구분한다."""
+    if node_type == "" or space == "":
+        raise ValueError("empty selection value")
+    if node_ids and (node_type is not None or space is not None or where):
+        raise ValueError("selection ids and conditions are exclusive")
+
+
 class MoveNodes:
     """계획과 원장을 기준으로 배치별 소속 변경을 실행한다."""
 
@@ -265,8 +273,7 @@ class MoveNodes:
              with_neighbors=False, batch_rows=500):
         if batch_rows < 1:
             raise ValueError("batch_rows must be positive")
-        if node_ids and (node_type or space or where):
-            raise ValueError("selection ids and conditions are exclusive")
+        validate_selection(node_ids, node_type, space, where)
         with self._snapshot() as conn:
             packs = self._packs(conn, source, target)
             config = self._index_config(conn)
@@ -338,8 +345,14 @@ class MoveNodes:
         return row.get("node_id", row.get("source_id"))
 
     def _validate_manifest(self, plan):
-        if plan["version"] != 1 or plan["collection"] != self.table:
+        collection = plan["collection"]
+        if plan["version"] != 1 or not isinstance(collection, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", collection):
             raise MoveConflictError("manifest_format")
+        with self._snapshot() as conn:
+            if not conn.execute("SELECT ? = ? COLLATE NOCASE", (collection, self.table)).fetchone()[0]:
+                raise MoveConflictError("manifest_format")
+        self.table = collection
+        self.keys = {**_KEYS, self.table: ("node_id",), bm25.DOCS: ("space", "node_id")}
         if not isinstance(plan["ids"], list) or not plan["ids"] or any(not isinstance(key, str) for key in plan["ids"]):
             raise MoveConflictError("manifest_ids")
         if len(plan["ids"]) != len(set(plan["ids"])) or any(key.startswith("dataset:") for key in plan["ids"]):

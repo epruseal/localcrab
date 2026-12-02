@@ -1342,17 +1342,20 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
 
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
-    from opencrab.pack.move import MoveNodes
+    from opencrab.pack.move import MoveNodes, validate_selection
 
     replay = resume or reverse
-    selection = source or target or node_ids or node_ids_file or node_type or space or conditions or with_neighbors
+    selection = (source is not None or target is not None or node_ids or node_ids_file is not None
+                 or node_type is not None or space is not None or conditions or with_neighbors)
     from click.core import ParameterSource
 
     explicit_batch = click.get_current_context().get_parameter_source("batch_rows") == ParameterSource.COMMANDLINE
     if resume and reverse or replay and (apply_changes or selection or explicit_batch):
         raise click.UsageError("재개와 역방향은 선택 옵션 및 --apply와 함께 쓰지 않는다.")
-    if (node_ids or node_ids_file) and (node_type or space or conditions):
-        raise click.UsageError("명시 id와 조건 선택은 함께 쓰지 않는다.")
+    try:
+        validate_selection(node_ids or node_ids_file, node_type, space, conditions)
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
     if replay and not manifest_sha256:
         raise click.UsageError("재개와 역방향에는 --manifest-sha256이 필요하다.")
     if manifest_sha256 and not replay:

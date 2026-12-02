@@ -62,6 +62,59 @@ def test_collection_case_and_result_rows(env, monkeypatch):
     print("MOVE_BATCH_LOCK", result["batches"])
 
 
+@pytest.mark.parametrize("option", ["space", "node_type"])
+@pytest.mark.parametrize("value", ["", " "])
+def test_explicit_blank_selection_does_not_mean_omitted(env, option, value):
+    before = _state(env)
+    if value == "":
+        with pytest.raises(ValueError, match="selection"):
+            env.mover.plan("alpha", "destination-long", where=[("title", "searchable a")], **{option: value})
+    else:
+        with pytest.raises(MoveConflictError, match="invalid_node_selection"):
+            env.mover.plan("alpha", "destination-long", where=[("title", "searchable a")], **{option: value})
+    assert not env.backups and not env.manifest.exists() and _state(env) == before
+    assert env.mover.plan("alpha", "destination-long", where=[("title", "searchable a")])["ids"] == ["a"]
+
+
+@pytest.mark.parametrize("option", ["--space", "--node-type"])
+@pytest.mark.parametrize("mode", ["apply", "resume", "reverse"])
+def test_cli_empty_selection_refuses_before_store_and_backup(env, monkeypatch, option, mode):
+    from click.testing import CliRunner
+
+    from opencrab.cli import main
+
+    _apply(env, _plan(env))
+    receipt = hashlib.sha256(env.manifest.read_bytes()).hexdigest()
+    env.backups.clear()
+    before = _state(env)
+    monkeypatch.setattr("opencrab.cli._make_stores", lambda *args, **kwargs: pytest.fail("store opened"))
+    args = ["packs", "move-nodes", option, "", "--manifest", str(env.manifest), "--backup-to", str(env.backup)]
+    if mode == "apply":
+        args += ["--apply", "--from", "alpha", "--to", "destination-long", "--where", "title=searchable a"]
+    else:
+        args += ["--" + mode, "--manifest-sha256", receipt]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 2, result.output
+    assert not env.backups and _state(env) == before
+
+
+@pytest.mark.parametrize("old_name,new_name", [("vectors_kure", "VECTORS_KURE"), ("VECTORS_KURE", "vectors_kure")])
+def test_collection_alias_replay_keeps_original_manifest_and_receipt(env, monkeypatch, old_name, new_name):
+    env.mover.table = old_name
+    env.mover.keys = {key: value for key, value in env.mover.keys.items() if key.lower() != "vectors_kure"}
+    env.mover.keys[old_name] = ("node_id",)
+    plan = _plan(env)
+    _apply(env, plan)
+    original = env.manifest.read_bytes()
+    receipt = hashlib.sha256(original).hexdigest()
+    monkeypatch.setattr(env.vec, "_table", new_name)
+    mover = MoveNodes(env.shared, env.graph, env.docs, env.vec, env.principal)
+    assert mover.resume(env.manifest, manifest_sha256=receipt, backup_to=env.backup)["verified"]
+    assert mover.resume(env.manifest, manifest_sha256=receipt, backup_to=env.backup, reverse=True)["verified"]
+    assert env.manifest.read_bytes() == original
+    assert all(json.loads(row[0])["pack_id"] == "alpha" for row in env.conn.execute("SELECT properties FROM doc_nodes"))
+
+
 def test_where_missing_key_does_not_equal_none(env):
     with pytest.raises(MoveConflictError, match="invalid_node_selection"):
         env.mover.plan("alpha", "destination-long", where=[("absent", "None")])
