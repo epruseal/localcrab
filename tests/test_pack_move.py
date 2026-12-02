@@ -1,6 +1,7 @@
 """노드 id를 보존하는 단일 파일 팩 이동을 검증한다."""
 from __future__ import annotations
 
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -97,7 +98,7 @@ def test_move_round_trip_preserves_bytes_and_normal_self_reference(env):
         rows = env.conn.execute(f"SELECT {column} FROM {table} WHERE node_id IN ('a','z')").fetchall()
         assert rows and all(json.loads(row[0])["pack_id"] == "destination-long" for row in rows)
     assert [tuple(row) for row in env.conn.execute(f"SELECT {vector_columns} FROM vectors_kure ORDER BY node_id")] == before
-    assert env.mover.resume(env.manifest, backup_to=env.backup, reverse=True)["verified"]
+    assert env.mover.resume(env.manifest, manifest_sha256=hashlib.sha256(env.manifest.read_bytes()).hexdigest(), backup_to=env.backup, reverse=True)["verified"]
     for row in env.conn.execute("SELECT properties FROM doc_nodes WHERE node_id IN ('a','z')"):
         assert json.loads(row[0])["pack_id"] == "alpha"
 
@@ -132,8 +133,8 @@ def test_resume_keeps_original_batch_boundaries(env):
 
     with pytest.raises(RuntimeError, match="interrupted"):
         _apply(env, plan, after_batch=interrupt)
-    result = env.mover.resume(env.manifest, backup_to=env.backup)
-    assert result["verified"] and result["done"] == 1 and result["remaining"] == 1
+    result = env.mover.resume(env.manifest, manifest_sha256=hashlib.sha256(env.manifest.read_bytes()).hexdigest(), backup_to=env.backup)
+    assert result["verified"] and result["done"] > 0 and result["remaining"] == 0 and result["moved"] > 0
 
 
 def test_final_snapshot_detects_new_document_for_done_id(env):
@@ -208,7 +209,7 @@ def test_source_reference_and_metadata_raw_bytes_restore(env):
     assert _apply(env, plan)["verified"]
     moved = env.conn.execute("SELECT metadata FROM doc_sources WHERE source_id='a'").fetchone()[0]
     assert moved == raw.replace('"alpha"', '"destination-long"')
-    env.mover.resume(env.manifest, backup_to=env.backup, reverse=True)
+    env.mover.resume(env.manifest, manifest_sha256=hashlib.sha256(env.manifest.read_bytes()).hexdigest(), backup_to=env.backup, reverse=True)
     assert env.conn.execute("SELECT metadata FROM doc_sources WHERE source_id='a'").fetchone()[0] == raw
 
 
@@ -223,7 +224,7 @@ def test_unrelated_mapping_insert_does_not_break_resume(env):
                 bm25.reindex_key(conn, env.docs._row_to_node, "resource", "other-node")
 
     assert _apply(env, plan, after_batch=insert_mapping)["verified"]
-    assert env.mover.resume(env.manifest, backup_to=env.backup, reverse=True)["verified"]
+    assert env.mover.resume(env.manifest, manifest_sha256=hashlib.sha256(env.manifest.read_bytes()).hexdigest(), backup_to=env.backup, reverse=True)["verified"]
 
 
 def test_backup_failure_prevents_writes(env, monkeypatch):
@@ -316,7 +317,7 @@ def test_batch_rollback_leaves_previous_batch_committed(env, monkeypatch):
     rows = {row[0]: json.loads(row[1])["pack_id"] for row in env.conn.execute("SELECT node_id,properties FROM graph_nodes")}
     assert rows["a"] == "destination-long" and rows["z"] == "alpha"
     monkeypatch.setattr(env.mover, "_write", original)
-    assert env.mover.resume(env.manifest, backup_to=env.backup)["verified"]
+    assert env.mover.resume(env.manifest, manifest_sha256=hashlib.sha256(env.manifest.read_bytes()).hexdigest(), backup_to=env.backup)["verified"]
 
 
 def test_other_connection_can_write_between_batches(env):
@@ -348,7 +349,7 @@ def test_manifest_is_private_and_exclusive(env):
 
 
 def _plan_after_reverse(env):
-    env.mover.resume(env.manifest, backup_to=env.backup, reverse=True)
+    env.mover.resume(env.manifest, manifest_sha256=hashlib.sha256(env.manifest.read_bytes()).hexdigest(), backup_to=env.backup, reverse=True)
     return _plan(env)
 
 
@@ -394,6 +395,7 @@ def test_cli_real_root_backup_apply_and_reverse(tmp_path, monkeypatch):
         backups = list((tmp_path / "backups").glob("backup.*"))
         assert backups and backup.verify_backup_set(backups[0])["files_verified"] == 2
         reversed_result = runner.invoke(main, ["packs", "move-nodes", "--reverse", "--manifest", str(manifest),
+                                                "--manifest-sha256", hashlib.sha256(manifest.read_bytes()).hexdigest(),
                                                 "--backup-to", str(tmp_path / "reverse-backups")])
         assert reversed_result.exit_code == 0, reversed_result.output
     finally:

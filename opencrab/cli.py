@@ -1330,12 +1330,14 @@ def packs() -> None:
 @click.option("--batch-rows", type=click.IntRange(min=1), default=500, show_default=True)
 @click.option("--apply", "apply_changes", is_flag=True)
 @click.option("--manifest", type=click.Path(dir_okay=False), default=None)
+@click.option("--manifest-sha256", default=None, help="적용 결과의 외부 원장 SHA256을 지정한다.")
 @click.option("--backup-to", type=click.Path(), default=None)
 @click.option("--resume", is_flag=True)
 @click.option("--reverse", is_flag=True)
 def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, conditions,
-                     with_neighbors, batch_rows, apply_changes, manifest, backup_to, resume, reverse):
+                     with_neighbors, batch_rows, apply_changes, manifest, manifest_sha256, backup_to, resume, reverse):
     """노드 id를 보존해 팩 소속을 옮긴다. 기본 동작은 dry run이다."""
+    import hashlib
     import sqlite3
 
     from opencrab.auth import require_local_principal
@@ -1349,6 +1351,12 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
     explicit_batch = click.get_current_context().get_parameter_source("batch_rows") == ParameterSource.COMMANDLINE
     if resume and reverse or replay and (apply_changes or selection or explicit_batch):
         raise click.UsageError("재개와 역방향은 선택 옵션 및 --apply와 함께 쓰지 않는다.")
+    if (node_ids or node_ids_file) and (node_type or space or conditions):
+        raise click.UsageError("명시 id와 조건 선택은 함께 쓰지 않는다.")
+    if replay and not manifest_sha256:
+        raise click.UsageError("재개와 역방향에는 --manifest-sha256이 필요하다.")
+    if manifest_sha256 and not replay:
+        raise click.UsageError("--manifest-sha256은 재개와 역방향에만 쓴다.")
     if (apply_changes or replay) and not (manifest and backup_to):
         raise click.UsageError("쓰기에는 --manifest와 --backup-to가 필요하다.")
     if not replay and (not source or not target):
@@ -1363,6 +1371,8 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
         where.append((key, value))
     stores = None
     try:
+        if replay and hashlib.sha256(Path(manifest).read_bytes()).hexdigest() != manifest_sha256:
+            raise ValueError("manifest_digest_mismatch")
         cfg = get_settings()
         if not cfg.single_sqlite_file:
             raise RuntimeError("single_sqlite_required")
@@ -1370,7 +1380,7 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
         stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
         mover = MoveNodes(stores.doc._shared, stores.graph, stores.doc, stores.vector, principal, settings=cfg)
         if replay:
-            result = mover.resume(manifest, backup_to=backup_to, reverse=reverse)
+            result = mover.resume(manifest, manifest_sha256=manifest_sha256, backup_to=backup_to, reverse=reverse)
             result["mode"] = "reverse" if reverse else "resume"
         else:
             ids = list(node_ids)
@@ -1382,10 +1392,14 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
                       "selected": plan["selected"], "expanded": plan["expanded"], "rows": len(plan["entries"]),
                       "blocked": [], "conflicts": [], "verified": False}
             if apply_changes:
-                result.update(mover.apply(plan, manifest=manifest, backup_to=backup_to))
+                result.update(mover.apply(plan, manifest=manifest, backup_to=backup_to,
+                                         on_manifest=lambda receipt: click.echo(json.dumps(receipt), err=True)))
         console.print_json(json.dumps(result, ensure_ascii=False))
     except (RuntimeError, ValueError, OSError, KeyError, TypeError, sqlite3.Error) as exc:
-        console.print_json(json.dumps({"verified": False, "conflicts": [str(exc)]}, ensure_ascii=False))
+        failure = {"verified": False, "conflicts": [str(exc)]}
+        if getattr(exc, "manifest_sha256", None):
+            failure.update(manifest=exc.manifest_path, manifest_sha256=exc.manifest_sha256)
+        console.print_json(json.dumps(failure, ensure_ascii=False))
         raise SystemExit(1) from exc
     finally:
         if stores:

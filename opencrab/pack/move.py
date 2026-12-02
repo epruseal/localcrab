@@ -156,7 +156,7 @@ class MoveNodes:
         from opencrab.stores.sqlite_vec_store import _is_vec0
 
         tables = [row[0] for row in conn.execute("SELECT name,sql FROM main.sqlite_master WHERE type='table'") if _is_vec0(row[1])]
-        if tables != [self.table]:
+        if [name.lower() for name in tables] != [self.table.lower()]:
             raise MoveConflictError("extra_vector_collection")
 
     def _rows(self, conn, ids):
@@ -265,6 +265,8 @@ class MoveNodes:
              with_neighbors=False, batch_rows=500):
         if batch_rows < 1:
             raise ValueError("batch_rows must be positive")
+        if node_ids and (node_type or space or where):
+            raise ValueError("selection ids and conditions are exclusive")
         with self._snapshot() as conn:
             packs = self._packs(conn, source, target)
             config = self._index_config(conn)
@@ -278,7 +280,7 @@ class MoveNodes:
                     props = _object(row["properties"])
                     if (props.get("pack_id") == source and (not node_type or row["node_type"] == node_type)
                             and (not space or row["space_id"] == space)
-                            and all(str(props.get(key)) == value for key, value in where)):
+                            and all(key in props and str(props[key]) == value for key, value in where)):
                         ids.add(key)
             selected = len(ids)
             if with_neighbors:
@@ -433,9 +435,16 @@ class MoveNodes:
             if cur.rowcount != 1:
                 raise MoveConflictError("conditional_update_count")
         if table == "doc_nodes":
-            bm25.reindex_key(conn, self.docs._row_to_node, before[keys[0]], before[keys[1]])
+            old_pack = _object(before["properties"])["pack_id"]
+            new_pack = _object(after["properties"])["pack_id"]
+            bm25.require_mapping_owner(conn, before["space"], before["node_id"], old_pack)
+            cur = conn.execute(f"UPDATE main.{bm25.DOCS} SET pack_id=? WHERE space=? AND node_id=? AND pack_id=?",
+                               (new_pack, before["space"], before["node_id"], old_pack))
+            if cur.rowcount != 1:
+                raise MoveConflictError("mapping_update_count")
+            bm25.reindex_key(conn, self.docs._row_to_node, before[keys[0]], before[keys[1]], requested_pack=new_pack)
 
-    def apply(self, plan, *, manifest, backup_to, after_batch=None):
+    def apply(self, plan, *, manifest, backup_to, after_batch=None, on_manifest=None):
         self._validate_manifest(plan)
         if not manifest or not backup_to:
             raise ValueError("manifest and backup_to required")
@@ -454,12 +463,29 @@ class MoveNodes:
             os.fsync(directory)
         finally:
             os.close(directory)
-        return self._execute(plan, backup_to=backup_to, after_batch=after_batch)
+        receipt = hashlib.sha256(payload).hexdigest()
+        if on_manifest:
+            on_manifest({"manifest": str(path), "manifest_sha256": receipt})
+        try:
+            result = self._execute(plan, backup_to=backup_to, after_batch=after_batch)
+        except BaseException as exc:
+            exc.manifest_path = str(path)
+            exc.manifest_sha256 = receipt
+            raise
+        result.update(manifest=str(path), manifest_sha256=receipt)
+        return result
 
-    def resume(self, manifest, *, backup_to, reverse=False, after_batch=None):
-        plan = _decode(_object(Path(manifest).read_text()))
+    def resume(self, manifest, *, backup_to, manifest_sha256=None, reverse=False, after_batch=None):
+        if not manifest_sha256 or not re.fullmatch(r"[0-9a-f]{64}", manifest_sha256):
+            raise MoveConflictError("manifest_sha256_required")
+        raw = Path(manifest).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != manifest_sha256:
+            raise MoveConflictError("manifest_digest_mismatch")
+        plan = _decode(_object(raw.decode("utf-8")))
         self._validate_manifest(plan)
-        return self._execute(plan, backup_to=backup_to, reverse=reverse, after_batch=after_batch)
+        result = self._execute(plan, backup_to=backup_to, reverse=reverse, after_batch=after_batch)
+        result.update(manifest=str(manifest), manifest_sha256=manifest_sha256)
+        return result
 
     def _execute(self, plan, *, backup_to, reverse=False, after_batch=None):
         if not backup_to:
@@ -467,7 +493,9 @@ class MoveNodes:
         outcome = backup_single_root(Path(self.shared.db_path).parent, backup_to, settings=self.settings)
         if outcome.counts().get("error", 0):
             raise MoveConflictError("backup_failed")
-        result = {"verified": False, "done": 0, "remaining": 0, "batches": {"count": 0, "max_hold_seconds": 0.0}}
+        result = {"verified": False, "done": 0, "remaining": 0, "moved": 0,
+                  "backup": str(outcome.set_dir), "rows": len(plan["entries"]),
+                  "batches": {"count": 0, "max_hold_seconds": 0.0}}
         for index, batch in enumerate(plan["batches"]):
             entries = [plan["entries"][number] for number in batch]
             ids = {self._entry_node(item) for item in entries}
@@ -477,12 +505,14 @@ class MoveNodes:
                 self.shared.validate_pack_writes(plan["packs"])
                 states = self._check(conn, plan, ids, reverse=reverse)
                 if states == {"done"}:
-                    result["done"] += 1
+                    result["done"] += len(entries)
                 else:
                     for item in entries:
                         self._write(conn, item, reverse)
+                    if self._check(conn, plan, ids, reverse=reverse) != {"done"}:
+                        raise MoveConflictError("batch_not_complete")
                     self.vec._invalidate_ann_after_write()
-                    result["remaining"] += 1
+                    result["moved"] += len(entries)
             result["batches"]["count"] += 1
             result["batches"]["max_hold_seconds"] = max(result["batches"]["max_hold_seconds"], time.monotonic() - start)
             if after_batch:
