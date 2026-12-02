@@ -161,7 +161,7 @@ def test_backup_snapshot_serializes_journal_change(tmp_path, monkeypatch, change
             _backup(built, tmp_path / "bk")
 
 
-@pytest.mark.parametrize("variant", ["pack", "registry", "hash"])
+@pytest.mark.parametrize("variant", ["pack", "registry", "hash", "from_space", "to_space", "endpoint", "missing_endpoint"])
 def test_backup_rejects_changed_atomic_evidence(tmp_path, monkeypatch, variant):
     import hashlib
 
@@ -172,6 +172,12 @@ def test_backup_rejects_changed_atomic_evidence(tmp_path, monkeypatch, variant):
 
     built = _authorized_and_pointed(tmp_path, monkeypatch)
     graph, docs, vec, sql = _make_four(_single_settings(built.root))
+    shared = graph.shared_file
+    with shared.unit_of_work() as conn:
+        shared.validate_pack_writes({built.pack_id: shared.pack_incarnation(built.pack_id)})
+        graph.upsert_node("Thing", "sample", {"pack_id": built.pack_id}, "evidence")
+        graph.upsert_edge("Thing", "sample", "rel", "Thing", "sample", {"pack_id": built.pack_id})
+        conn.execute("INSERT INTO ontology_edges(from_space,from_id,relation,to_space,to_id) VALUES ('evidence','sample','rel','evidence','sample')")
     with principal_scope(Principal(user_id=built.owner, is_local=True, disabled=False)):
         delete_pack(built.pack_id, graph, docs, vec, sql=sql)
     _close_all((graph, docs, vec, sql))
@@ -189,8 +195,16 @@ def test_backup_rejects_changed_atomic_evidence(tmp_path, monkeypatch, variant):
                 payload.pop("sha256")
                 if variant == "registry":
                     payload["registry"]["nodes"] = [["other", "never-a-content-node"]]
+                if variant in ("from_space", "to_space"):
+                    payload["registry"]["edges"][0][0 if variant == "from_space" else 3] = "other"
+                if variant == "endpoint":
+                    payload["registry"]["endpoints"][0][0] = "other"
+                    payload["registry"]["edges"][0][0] = "other"
+                    payload["registry"]["edges"][0][3] = "other"
+                if variant == "missing_endpoint":
+                    payload["registry"]["endpoints"] = []
                 digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-                payload["sha256"] = digest if variant == "registry" else "bad"
+                payload["sha256"] = "bad" if variant == "hash" else digest
                 conn.execute("UPDATE pack_delete_operations SET evidence_json=?", (json.dumps(payload),))
             return [list(value) for value in conn.execute("SELECT operation_id,pack_id,incarnation,state,result_json,evidence_json FROM pack_delete_operations ORDER BY operation_id")]
 

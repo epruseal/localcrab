@@ -1917,6 +1917,7 @@ def _atomic_delete_registry_keys(conn, scope):
     """현재 그래프가 증명하는 공간의 등록부 키만 고정한다."""
     nodes = []
     edges = []
+    endpoints = set()
     for node_type, node_id, space in scope["nodes"]:
         if conn.execute("SELECT 1 FROM ontology_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone():
             row = conn.execute("SELECT node_type FROM ontology_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
@@ -1939,7 +1940,8 @@ def _atomic_delete_registry_keys(conn, scope):
         key = (spaces[0], from_id, relation, spaces[1], to_id)
         if key in map(tuple, registered):
             edges.append(key)
-    return {"nodes": sorted(nodes), "edges": sorted(edges)}
+            endpoints.update(((spaces[0], from_id), (spaces[1], to_id)))
+    return {"nodes": sorted(nodes), "edges": sorted(edges), "endpoints": sorted(endpoints)}
 
 
 def _atomic_delete_registry(conn, registry):
@@ -1975,9 +1977,9 @@ def _verify_atomic_delete_evidence(raw, operation_id, incarnation, result, pack_
         if value["sha256"] != hashlib.sha256(encoded.encode()).hexdigest():
             raise ValueError("atomic evidence hash differs")
         registry = value["registry"]
-        if not isinstance(registry, dict) or set(registry) != {"nodes", "edges"}:
+        if not isinstance(registry, dict) or set(registry) != {"nodes", "edges", "endpoints"}:
             raise ValueError("atomic registry kinds differ")
-        for kind, length in (("nodes", 2), ("edges", 5)):
+        for kind, length in (("nodes", 2), ("edges", 5), ("endpoints", 2)):
             keys = registry[kind]
             if not isinstance(keys, list) or any(not isinstance(key, list) or len(key) != length or any(not isinstance(part, str) or not part for part in key) for key in keys):
                 raise ValueError("atomic registry key is invalid")
@@ -1990,6 +1992,17 @@ def _verify_atomic_delete_evidence(raw, operation_id, incarnation, result, pack_
         edge_keys = {tuple(key) for key in content["edges"]}
         if any((key[1], key[2], key[4]) not in edge_keys for key in registry["edges"]):
             raise ValueError("atomic registry edge has no content key")
+        endpoint_spaces = {node_id: space for space, node_id in registry["endpoints"]}
+        if len(endpoint_spaces) != len(registry["endpoints"]):
+            raise ValueError("atomic endpoint spaces differ")
+        required_ids = {key[index] for key in registry["edges"] for index in (1, 4)}
+        if set(endpoint_spaces) != required_ids:
+            raise ValueError("atomic endpoint proof is incomplete")
+        content_spaces = {node_id: space for _kind, node_id, space in content["nodes"]}
+        if any(node_id in content_spaces and content_spaces[node_id] != space for node_id, space in endpoint_spaces.items()):
+            raise ValueError("atomic endpoint differs from content space")
+        if any(endpoint_spaces[key[1]] != key[0] or endpoint_spaces[key[4]] != key[3] for key in registry["edges"]):
+            raise ValueError("atomic registry edge spaces differ")
         return value
     except (ValueError, TypeError, KeyError) as exc:
         raise delete_journal.DeletePackJournalConflict("atomic delete evidence is invalid") from exc
@@ -2052,14 +2065,22 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
             if shared.pack_incarnation(pack_name) != journal["incarnation"]:
                 raise RuntimeError("delete pack incarnation changed")
             predecessor = _atomic_delete_predecessor(conn, pack_name, journal["incarnation"])
-            from opencrab.stores._single_file import _schema_tokens, ascii_identifier
+            from sqlalchemy.dialects.sqlite import dialect
 
-            for table, ddl in conn.execute("SELECT name,sql FROM main.sqlite_master WHERE type='table'").fetchall():
-                tokens = _schema_tokens(ddl)
-                is_vec0 = any(tokens[index:index + 3] == ("using", "vec0", "(") for index in range(len(tokens)))
-                if ascii_identifier(table) != ascii_identifier(vec._table) and is_vec0:
-                    quoted = table.replace('"', '""')
-                    if conn.execute(f'SELECT 1 FROM "{quoted}" WHERE pack_id=? LIMIT 1', (pack_name,)).fetchone():
+            from opencrab.stores._single_file import ascii_identifier
+
+            tables = conn.execute("SELECT name,type FROM pragma_table_list WHERE schema='main'").fetchall()
+            if not any(ascii_identifier(name) == ascii_identifier(vec._table) and kind == "virtual" for name, kind in tables):
+                raise RuntimeError("selected vector collection metadata is missing")
+            quote = dialect().identifier_preparer.quote_identifier
+            for table, kind in tables:
+                if kind != "virtual" or ascii_identifier(table) == ascii_identifier(vec._table):
+                    continue
+                columns = conn.execute("SELECT name FROM pragma_table_xinfo(?, 'main')", (table,)).fetchall()
+                if not columns:
+                    raise RuntimeError("vector collection metadata is missing")
+                if any(ascii_identifier(column[0]) == "pack_id" for column in columns):
+                    if conn.execute(f'SELECT 1 FROM main.{quote(table)} WHERE pack_id=? LIMIT 1', (pack_name,)).fetchone():
                         raise RuntimeError("another vector collection contains pack records")
             conn.execute(
                 "INSERT INTO pack_delete_operations(operation_id,pack_id,incarnation,predecessor,state) VALUES (?,?,?,?,'pending')",
@@ -2132,6 +2153,7 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
             payload = {"mode": "atomic", "pack_id": pack_name, "content": evidence, "registry": registry}
             encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
             evidence = {**payload, "sha256": hashlib.sha256(encoded.encode()).hexdigest()}
+            _verify_atomic_delete_evidence(json.dumps(evidence), journal["operation_id"], journal["incarnation"], result, pack_name)
         if scope["vectors"]:
             _invalidate_vec_ann(vec)
         changed = conn.execute(
@@ -2310,6 +2332,7 @@ def delete_pack(
     """
     require_live_data("delete_pack")
     principal = _require_bound_principal()
+    authorize_delete(sql, principal, pack_name)
     if is_single_file(graph, docs, vec, sql):
         marker = sql.shared_file.connection().execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pack_delete_operations'"
@@ -2318,8 +2341,7 @@ def delete_pack(
             return _atomic_single_file_delete(
                 sql.shared_file, sql, principal, pack_name, graph, docs, vec, resume, lock_timeout,
             )
-    # 비소유자는 잠금 파일과 저널에 닿기 전에 여기서 거부된다.
-    authorize_delete(sql, principal, pack_name)
+    # 비소유자는 스토어와 잠금 파일 및 저널에 닿기 전에 거부된다.
     pg_uow = getattr(sql, "_pg_uow", None)
     if pg_uow is not None and pg_uow.active:
         raise RuntimeError("delete_pack cannot run inside a PostgreSQL unit of work")
@@ -2362,7 +2384,7 @@ def delete_pack(
                 # 항목을 덮어써 최종 값을 결정한다.
                 "axes": {name: {"done": False} for name in _DELETE_JOURNAL_AXES},
             }
-            delete_journal.save_journal(data_dir, pack_name, journal)
+            delete_journal.save_journal(data_dir, pack_name, journal, **({"timeout": lock_timeout} if lock_timeout is not None else {}))
 
         resumed = existed_before   # 저널이 이번 호출 전부터 있었으면 이전 부분 실행이 있었다
         axes = journal["axes"]
@@ -2372,7 +2394,7 @@ def delete_pack(
 
         def _commit_axis(name: str, entry: dict) -> None:
             axes[name] = entry
-            delete_journal.save_journal(data_dir, pack_name, journal)
+            delete_journal.save_journal(data_dir, pack_name, journal, **({"timeout": lock_timeout} if lock_timeout is not None else {}))
 
         # ── graph_nodes/node_twin_loop 공용 조회: pack_id == pack_name 인 노드 ──
         #

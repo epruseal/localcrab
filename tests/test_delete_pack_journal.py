@@ -2110,3 +2110,28 @@ class TestSaveJournalWindowsDirFsyncSkip:
             tmp_path, "posix-pack", {"schema": delete_journal.JOURNAL_SCHEMA}
         )
         assert len(calls) == 2  # 파일 fsync 1회 + 디렉터리 fsync 1회
+
+
+def test_multifile_delete_journal_lock_uses_requested_timeout(tmp_path, monkeypatch, live):
+    """다중 파일 삭제도 저널 잠금의 요청 대기 상한을 지킨다."""
+    sql = _register(tmp_path, "sample")
+    ready, release = threading.Event(), threading.Event()
+
+    def hold():
+        with delete_journal.journal_lock(tmp_path):
+            ready.set()
+            release.wait(3)
+
+    worker = threading.Thread(target=hold)
+    worker.start()
+    try:
+        assert ready.wait(3)
+        with pytest.raises(TimeoutError):
+            _delete("sample", *live, _NoVec(), sql=sql, lock_timeout=0.01)
+        assert delete_journal.load_journal(tmp_path, "sample") is None
+        assert get_pack(sql, "sample") is not None
+    finally:
+        release.set()
+        worker.join(4)
+        sql.close()
+    assert not worker.is_alive()

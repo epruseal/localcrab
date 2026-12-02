@@ -48,7 +48,7 @@ def test_legacy_history_always_refuses_without_guessing(populated, kind):  # noq
     assert _state(shared) == before
 
 
-@pytest.mark.parametrize("declaration", ['"vec0"', 'vec0'])
+@pytest.mark.parametrize("declaration", ['"vec0"', 'vec0', "'vec0'", '[vec0]', '`vec0`', '/* sqlite */ vec0', '-- sqlite\nvec0'])
 def test_other_collection_declaration_refuses(populated, declaration):  # noqa: F811
     conn = populated[1].connection()
     conn.execute(f"CREATE VIRTUAL TABLE vectors_extra USING {declaration}(node_id TEXT PRIMARY KEY, embedding FLOAT[4], +pack_id TEXT)")

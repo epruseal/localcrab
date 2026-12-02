@@ -134,9 +134,9 @@ def journal_lock(data_dir: str | os.PathLike[str], *, timeout: float | None = No
     return file_lock("delete-journals.lock", str(Path(data_dir).resolve()), timeout=timeout)
 
 
-def save_journal(data_dir: str | os.PathLike[str], pack_name: str, payload: dict[str, Any]) -> None:
+def save_journal(data_dir: str | os.PathLike[str], pack_name: str, payload: dict[str, Any], *, timeout: float | None = None) -> None:
     """저널 잠금 안에서 임시 파일을 원자적으로 교체한다."""
-    with journal_lock(data_dir):
+    with journal_lock(data_dir, timeout=timeout):
         _save_journal(data_dir, pack_name, payload)
 
 
