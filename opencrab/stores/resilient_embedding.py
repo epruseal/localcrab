@@ -46,12 +46,55 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from opencrab.stores._embedding_utils import l2_normalize
 
 logger = logging.getLogger(__name__)
+
+
+# ── 폴백 사용 기록 (#709) ─────────────────────────────────────────────────
+# 로컬 GGUF 폴백의 벡터는 원격 primary 의 벡터와 약간 다르다. 그래서 폴백이 질의
+# 문장을 임베딩하면 벡터 점수와 순위가 달라질 수 있다. 질의 경로가 그 사실을
+# 응답에 알릴 수 있도록, 한 구간 안에서 이 스레드의 마지막 성공 임베딩 호출을 폴백이
+# 처리했는지 기록한다. 기록은 스레드마다 따로 있어 다른 스레드의 동시 질의가 보거나
+# 바꾸지 못한다.
+_trace_local = threading.local()
+
+
+class FallbackTrace:
+    """``fallback_trace()`` 구간 하나의 기록. ``last_from_fallback`` 은 구간 안의 마지막
+    성공 임베딩 호출을 폴백이 처리했으면 True 다. 성공한 호출이 없으면 False 다."""
+
+    def __init__(self) -> None:
+        self.last_from_fallback = False
+
+
+@contextmanager
+def fallback_trace() -> Iterator[FallbackTrace]:
+    """이 스레드에서 구간 안의 마지막 성공 임베딩 호출을 폴백이 처리했는지 기록한다(#709).
+
+    primary 가 성공하면 False, 폴백이 성공하면 True 로 덮는다. 그래서 앞선 호출이 폴백을
+    썼어도 뒤의 재시도를 primary 가 처리하면 False 가 된다. 임베딩이 예외로 끝난 호출은
+    벡터를 만들지 않았으므로 기록을 바꾸지 않는다. 구간이 겹치면 가장 안쪽 구간만 기록을
+    받고, 안쪽 구간이 닫히면 바깥 구간이 다시 받는다. 구간 밖의 호출과 다른 스레드의
+    호출은 기록하지 않는다.
+    """
+    trace = FallbackTrace()
+    previous = getattr(_trace_local, "current", None)
+    _trace_local.current = trace
+    try:
+        yield trace
+    finally:
+        _trace_local.current = previous
+
+
+def _record_backend(from_fallback: bool) -> None:
+    trace = getattr(_trace_local, "current", None)
+    if trace is not None:
+        trace.last_from_fallback = from_fallback
 
 
 def _label(ef: Any, index: int) -> str:
@@ -199,6 +242,7 @@ class ResilientEmbeddingFunction:
                 self._unhealthy_until[i] = 0.0
                 # 건너뛴 재시도 대상이 있으면 성공해도 그 차례를 남긴다.
                 self._resume = 0 if first_skipped is None else first_skipped
+            _record_backend(False)
             return out
 
         with self._state_lock:
@@ -213,7 +257,9 @@ class ResilientEmbeddingFunction:
             )
         else:
             logger.info("임베딩 폴백: 로컬 GGUF (모든 primary 장애 또는 unhealthy)")
-        return self._fallback(input)
+        out = self._fallback(input)
+        _record_backend(True)
+        return out
 
     @property
     def fallback_calls(self) -> int:

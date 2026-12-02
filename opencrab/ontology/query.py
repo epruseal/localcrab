@@ -33,8 +33,17 @@ from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
 from opencrab.stores._source_integrity import validate_source_row_payload
 from opencrab.stores.chroma_store import ChromaStore
 from opencrab.stores.neo4j_store import Neo4jStore
+from opencrab.stores.resilient_embedding import fallback_trace
 
 logger = logging.getLogger(__name__)
+
+# #709: the local fallback model embeds a text slightly differently from the
+# remote embedding server, so vector scores and close ranks can change. The text
+# names no endpoint and no error detail.
+_EMBED_FALLBACK_WARNING = (
+    "embedding: the local fallback model embedded this question, so vector "
+    "scores and close ranks can differ slightly from the primary embedding server"
+)
 
 # Edge-type weights for graph expansion scoring
 _EDGE_WEIGHTS: dict[str, float] = {
@@ -1231,10 +1240,17 @@ class HybridQuery:
             )
 
         # --- Stage 1: Vector similarity search ---
-        vector_hits = self._vector_search(
-            question, spaces, profile.vector_limit,
-            pack_ids=pack_ids, include_unpackaged=include_unpackaged,
-        )
+        # #709: every vector store embeds the question in this thread, so the
+        # thread-local trace sees which backend made the query vector. The
+        # vector leg retries only after a failed store call, so the last
+        # successful embedding is the one behind the returned hits.
+        with fallback_trace() as embed_trace:
+            vector_hits = self._vector_search(
+                question, spaces, profile.vector_limit,
+                pack_ids=pack_ids, include_unpackaged=include_unpackaged,
+            )
+        if embed_trace.last_from_fallback:
+            warnings.append(_EMBED_FALLBACK_WARNING)
         if vector_hits:
             vector_items = [r.to_dict() for r in vector_hits]
             for result, item in zip(vector_hits, vector_items):
