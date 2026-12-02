@@ -21,6 +21,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from opencrab.stores import _fts_rowid_guard as _rowid_guard
+
 
 class DerivedRowProtectionError(RuntimeError):
     """단일 모드의 파생 행 보호를 통과하지 못했다."""
@@ -131,12 +133,25 @@ def _protected_vocab(conn: sqlite3.Connection) -> str:
     return require_protection_vocab(conn, create=True)
 
 
+def _certificate(conn: sqlite3.Connection, vocab: str) -> frozenset[int]:
+    try:
+        return _rowid_guard.dirty_rowids(conn, vocab, f"main.{FTS}_docsize", f"main.{CONTENT}")
+    except Exception as exc:
+        raise DerivedRowProtectionError("source FTS certificate failed") from exc
+
+
 def _rowid_occupied(conn: sqlite3.Connection, vocab: str, rowid: int) -> bool:
-    return any(conn.execute(sql, (rowid,)).fetchone() is not None for sql in (
+    if any(conn.execute(sql, (rowid,)).fetchone() is not None for sql in (
         f"SELECT 1 FROM main.{CONTENT} WHERE id=?",
         f"SELECT 1 FROM main.{FTS}_docsize WHERE id=?",
-        f"SELECT 1 FROM {vocab} WHERE doc=? LIMIT 1",
-    ))
+    )):
+        return True
+    # #777: 덮개 행이 없을 때만 게시물을 묻는다. 유효한 정결 인증이 있으면 어휘를 읽지 않는다.
+    return _rowid_guard.has_postings(
+        conn, FTS, rowid,
+        lambda: _certificate(conn, vocab),
+        lambda: conn.execute(f"SELECT 1 FROM {vocab} WHERE doc=? LIMIT 1", (rowid,)).fetchone() is not None,
+    )
 
 
 def delete_protected(conn: sqlite3.Connection, source_id: str) -> None:
@@ -256,6 +271,7 @@ def prune_orphans(conn: sqlite3.Connection) -> dict[str, Any]:
         f"DELETE FROM {FTS} WHERE rowid IN "
         f"(SELECT c.id FROM {CONTENT} AS c WHERE {ORPHAN_CONDITION})"
     ).rowcount
+    _rowid_guard.touch(conn)
     if deleted != count:
         # The write transaction holds the database, so the two counts agree.
         # Raise, and so roll back, if they do not.

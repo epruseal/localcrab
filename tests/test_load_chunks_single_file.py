@@ -1377,10 +1377,13 @@ def test_checkpoint_internal_logs_follow_safe_selection(tmp_path, monkeypatch, c
     discarded = []
 
     def discard(conn):
+        from opencrab.stores import _fts_rowid_guard
+
         assert conn is old
         original_discard(conn)
         assert store._local.conn is None
         assert conn not in store._all_conns
+        assert _fts_rowid_guard.lookup(conn) is None
         discarded.append(conn)
 
     def execute(conn, sql):

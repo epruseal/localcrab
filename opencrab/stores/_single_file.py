@@ -19,6 +19,8 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from opencrab.stores import _fts_rowid_guard
+
 logger = logging.getLogger(__name__)
 
 
@@ -699,6 +701,7 @@ class SharedSqliteFile:
         for conn in self.all_conns:
             try:
                 conn.close()
+                _fts_rowid_guard.unregister(conn)
             except BaseException as exc:  # noqa: BLE001
                 logger.error("SharedSqliteFile: close error: %s", exc)
                 remaining.append(conn)
@@ -774,6 +777,7 @@ class SharedSqliteFile:
                 for hook in self._hooks:
                     hook(conn)
                 self.all_conns.append(conn)
+                _fts_rowid_guard.register(conn)
             except BaseException:
                 conn.close()
                 raise
@@ -1090,6 +1094,7 @@ class SharedSqliteFile:
                 if conn.in_transaction:
                     raise RuntimeError("unit_of_work cannot start inside an open transaction")
                 conn.execute("BEGIN IMMEDIATE")
+                _fts_rowid_guard.unit_begin(conn)
                 self._uow.rollback_only = False
                 self._uow.validated_packs = {}
                 self._uow.delete_operation = None
@@ -1116,6 +1121,7 @@ class SharedSqliteFile:
                 self._uow.rollback_only = True
                 if depth == 0:
                     self._uow.after_commit = []
+                    _fts_rowid_guard.unit_end(conn, committed=False)
                     try:
                         conn.rollback()
                         if outcome is not None:
@@ -1137,6 +1143,7 @@ class SharedSqliteFile:
             if depth == 0:
                 if self._uow.rollback_only:
                     self._uow.after_commit = []
+                    _fts_rowid_guard.unit_end(conn, committed=False)
                     if outcome is not None:
                         outcome["rollback_only"] = True
                     try:
@@ -1149,10 +1156,14 @@ class SharedSqliteFile:
                         outcome["state"] = "rolled_back"
                     raise RollbackOnlyError("shared unit of work is rollback-only")
                 try:
+                    # 트랜잭션이 커밋 전에 이미 사라졌으면 커밋이 아무것도 쓰지 않는다.
+                    open_before_commit = conn.in_transaction
                     conn.commit()
+                    _fts_rowid_guard.unit_end(conn, committed=open_before_commit)
                     if outcome is not None:
                         outcome["state"] = "committed"
                 except BaseException:
+                    _fts_rowid_guard.unit_end(conn, committed=False)
                     self._uow.after_commit = []
                     # commit이 실패하면 열린 트랜잭션이 연결에 남지 않게 되돌린다.
                     try:
@@ -1197,6 +1208,7 @@ class SharedSqliteFile:
         try:
             yield conn
         except BaseException:
+            _fts_rowid_guard.touch(conn)
             try:
                 conn.execute("ROLLBACK TO SAVEPOINT tx_join")
                 conn.execute("RELEASE SAVEPOINT tx_join")
