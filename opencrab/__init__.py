@@ -5,5 +5,5 @@ Inspired by carcinization: all agent environments eventually evolve toward
 ontology-structured forms.
 """
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 __author__ = "OpenCrab Contributors"
