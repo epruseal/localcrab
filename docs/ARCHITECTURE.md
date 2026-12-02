@@ -121,6 +121,12 @@ stdio 분기, `opencrab.mcp.server.main`, HTTP lifespan)는 이 예외로 기동
 다섯 파일 모드는 유지보수 스크립트가 `write.lock`을 파일 교체 장벽으로 쓰므로 기존 동작을
 유지한다. 재현 명령: `pytest tests/test_store_lock_free_bootstrap_691.py`.
 
+MCP 쓰기 도구는 컨텍스트 초기화 잠금을 `write.lock`보다 먼저 얻는다(#684).
+handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽기는 이 잠금을 거치지 않는다.
+초기화 잠금 대기와 `write.lock` 대기는 `WRITE_LOCK_TIMEOUT`의 상한을 나눠 쓴다.
+초기화 잠금에서 상한을 넘기면 호출은 `TimeoutError`로 끝나고 handler는 실행되지 않는다.
+재현 명령: `pytest tests/test_mcp_context_lock_order_684.py`.
+
 ---
 
 ## 2. LocalSQLDocStore 선택 근거

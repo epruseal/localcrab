@@ -484,15 +484,11 @@ def _call_kind(item: Any, principal: Principal) -> str | None:
 def _choose_pool(items: list[Any], principal: Principal) -> str | None:
     """Which pool runs these request items; None keeps them on the loop.
 
-    Cold-context rule: while the MCP tool context is still empty, every call
-    that will reach a tool runs on the write pool, whatever its kind. Building
-    the context takes ``_context_init_lock`` and, in the store constructors,
-    ``write.lock``; a write tool takes ``write.lock`` first and then waits for
-    the init lock. With a reader building on another thread the two wait for
-    each other (the reader's ``write.lock`` wait ends at its timeout, the
-    writer's init-lock wait only when the reader lets go). One thread that
-    builds, the write thread, cannot do that. ``_context`` is rebound when the
-    build publishes, so it is read here as a package attribute, at call time.
+    컨텍스트가 비어 있으면 읽기 도구도 쓰기 풀에서 실행한다. 이 풀 선택은
+    첫 초기화를 한 워커에 모으는 기존 정책이다. 도구 계층은 이 선택과 별개로
+    초기화 잠금을 write.lock보다 먼저 얻어 잠금 역전을 막는다(#684).
+    초기화가 끝나면 읽기 도구는 읽기 풀을 사용한다. 컨텍스트 게시가 딕셔너리를
+    재바인딩하므로 호출 시점의 패키지 속성을 읽는다.
     """
     kinds = [k for k in (_call_kind(item, principal) for item in items) if k is not None]
     if not kinds:
