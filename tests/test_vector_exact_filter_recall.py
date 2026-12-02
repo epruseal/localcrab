@@ -486,6 +486,24 @@ def test_failing_fallback_on_retry_returns_the_first_result(opened, monkeypatch)
     assert _ids(store.query("Q", n_results=2, where={"space": "s"})) == ["kept"]
 
 
+def test_short_restricted_knn_is_no_answer(opened, caplog):
+    """id로 제한한 KNN이 요청보다 적은 행을 내면(연결이 json_each 값을 숨김) 정확한 답이 아니다. 첫 KNN 결과를 낸다."""
+    rows = _rows(["P0", "P1"]) + [MID]
+    _path, store = opened("five", "", rows)
+    conn = store._conn
+    conn.set_authorizer(
+        lambda action, arg1, arg2, *_rest: sqlite3.SQLITE_IGNORE
+        if action == sqlite3.SQLITE_READ and arg1 == "json_each" and arg2 == "value" else sqlite3.SQLITE_OK
+    )
+    try:
+        where = _build_chroma_where(spaces=["far"], pack_ids=None)
+        with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
+            assert _ids(store.query("Q", n_results=4, where=where)) == ["mid"]
+        assert "code=exact_filter_fallback_failed" in caplog.text
+    finally:
+        conn.set_authorizer(None)
+
+
 @pytest.mark.parametrize("mode", MODES)
 def test_query_inside_a_transaction_reads_no_data_version(opened, monkeypatch, mode):
     """단일 파일 모드의 질의 스냅숏과 호출자 트랜잭션 안에서는 이미 한 읽기 상태다."""

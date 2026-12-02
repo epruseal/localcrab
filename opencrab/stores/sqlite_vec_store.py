@@ -1199,12 +1199,18 @@ class SqliteVecStore(_SqliteConnMixin):
                 ids.append(node_id)
         if not ids:
             return []
+        k = min(int(n_results), len(ids))
         found = conn.execute(
             f"SELECT node_id, distance, document, metadata FROM {self._table}"  # noqa: S608
             " WHERE embedding MATCH ? AND k = ? AND node_id IN (SELECT value FROM json_each(?))"
             " ORDER BY distance",
-            [self._serialize(qvec), min(int(n_results), len(ids)), json.dumps(ids)],
+            [self._serialize(qvec), k, json.dumps(ids)],
         ).fetchall()
+        if len(found) != k:
+            # Each matched id has a vector row, so an exact answer has k rows. Fewer rows (a
+            # connection that hides the json_each values, or a delete between the two
+            # statements) is no exact answer, and the caller keeps its own rows.
+            raise sqlite3.DatabaseError("restricted KNN returned fewer rows than matched ids")
         return [self._knn_row(r) for r in found]
 
     # ------------------------------------------------------------------
