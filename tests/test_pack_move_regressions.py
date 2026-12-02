@@ -6,7 +6,7 @@ import pytest
 
 from opencrab.auth import Principal, principal_scope
 from opencrab.ontology.builder import OntologyBuilder
-from opencrab.pack.move import MoveConflictError
+from opencrab.pack.move import MoveConflictError, MoveNodes
 from opencrab.pack.ownership import create_pack
 from opencrab.stores import _node_bm25_sqlite as bm25
 from tests.test_pack_move import _apply, _plan
@@ -28,6 +28,38 @@ def test_fts_next_slot_collision_rolls_back_batch(env):
     with pytest.raises(RuntimeError):
         _apply(env, plan)
     assert _state(env) == before
+
+
+def test_reindex_uses_new_owner_and_checks_result_before_commit(env, monkeypatch):
+    original = bm25.reindex_key
+
+    def corrupt(conn, row_to_node, space, node_id, **kwargs):
+        assert conn.in_transaction
+        assert kwargs.get("requested_pack") == "destination-long"
+        assert conn.execute(f"SELECT pack_id FROM {bm25.DOCS} WHERE space=? AND node_id=?",
+                            (space, node_id)).fetchone()[0] == "destination-long"
+        original(conn, row_to_node, space, node_id, **kwargs)
+        conn.execute(f"UPDATE {bm25.DOCS} SET dl=dl+1 WHERE space=? AND node_id=?", (space, node_id))
+
+    monkeypatch.setattr(bm25, "reindex_key", corrupt)
+    plan = _plan(env)
+    before = _state(env)
+    with pytest.raises(MoveConflictError, match="bm25_mapping_content"):
+        _apply(env, plan)
+    assert _state(env) == before
+
+
+def test_collection_case_and_result_rows(env, monkeypatch):
+    monkeypatch.setattr(env.vec, "_table", "VECTORS_KURE")
+    mover = MoveNodes(env.shared, env.graph, env.docs, env.vec, env.principal)
+    plan = mover.plan("alpha", "destination-long", node_ids=["a", "z"], batch_rows=1)
+    result = mover.apply(plan, manifest=env.manifest, backup_to=env.backup)
+    assert result["verified"] and result["remaining"] == 0
+    assert result["moved"] == result["rows"] == len(plan["entries"])
+    assert result["done"] == 0 and result["backup"] == str(env.backup)
+    assert result["batches"]["count"] == len(plan["batches"])
+    assert result["batches"]["max_hold_seconds"] > 0
+    print("MOVE_BATCH_LOCK", result["batches"])
 
 
 def test_where_missing_key_does_not_equal_none(env):

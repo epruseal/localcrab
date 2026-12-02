@@ -379,10 +379,11 @@ def test_cli_real_root_backup_apply_and_reverse(tmp_path, monkeypatch):
             while not bm25.is_ready(conn):
                 bm25.backfill_step(conn, docs._row_to_node, 100)
             bm25.drain(conn, docs._row_to_node, 100)
-        for store in (sql, vec, docs, graph):
-            store.close()
         runner = CliRunner()
         args = ["packs", "move-nodes", "--from", source, "--to", "move-target", "--node-id", "move-node"]
+        absent = runner.invoke(main, ["packs", "move-nodes", "--from", source, "--to", "move-target",
+                                      "--where", "absent=None"])
+        assert absent.exit_code == 1 and "invalid_node_selection" in absent.output
         dry = runner.invoke(main, args)
         assert dry.exit_code == 0, dry.output
         manifest = tmp_path / "manifest.json"
