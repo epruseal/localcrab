@@ -5307,7 +5307,9 @@ def test_loader_layout_accepts_packs_migrated_by_alter(tmp_path, monkeypatch, er
     assert columns == head + ["created_at", "updated_at"] + tail
 
 
-@pytest.mark.parametrize("change", ["type", "default", "not_null", "check", "missing", "extra"])
+@pytest.mark.parametrize("change", [
+    "type", "default", "not_null", "quoted_not_null", "references", "check", "missing", "extra",
+])
 def test_loader_layout_rejects_migrated_packs_with_different_columns(tmp_path, monkeypatch, change):
     """#769: 열 순서만 너그럽게 본다. 열 정의가 다르거나 열 집합이 다르면 계속 거부한다."""
     head = list(_LEGACY_PACKS_HEAD)
@@ -5318,6 +5320,11 @@ def test_loader_layout_rejects_migrated_packs_with_different_columns(tmp_path, m
         head[2] = "visibility TEXT NOT NULL DEFAULT 'public'"
     elif change == "not_null":
         head[1] = "owner_id TEXT REFERENCES users (user_id)"
+    elif change == "quoted_not_null":
+        # SQLite는 따옴표로 감싼 NOT NULL을 선언 타입의 일부로 읽는다. 열은 NULL을 받는다.
+        head[1] = 'owner_id TEXT "NOT" "NULL" REFERENCES users (user_id)'
+    elif change == "references":
+        head[1] = "owner_id TEXT NOT NULL REFERENCES other_users (user_id)"
     elif change == "check":
         time.append("status TEXT NOT NULL DEFAULT 'ready' CHECK (status IN ('ready'))")
     elif change == "missing":
@@ -5328,22 +5335,49 @@ def test_loader_layout_rejects_migrated_packs_with_different_columns(tmp_path, m
         _check_migrated_packs_layout(tmp_path, monkeypatch, _legacy_packs_ddl(*head, *time), node_indexes=False)
 
 
-def test_schema_comparison_ignores_only_ordinary_column_order():
-    """#769: 일반 표의 열 순서만 무시한다. 표 제약 순서, 가상 표, 따옴표 구분자는 그대로 엄격하다."""
+def test_schema_comparison_ignores_only_requested_column_order():
+    """#769: 요청한 일반 표의 열 순서만 무시한다. 나머지 차이와 모호한 구문은 그대로 거부한다."""
     from opencrab.stores._single_file import _same_schema
 
+    def same(found, expected):
+        return _same_schema(found, expected, any_column_order=True)
+
     expected = "CREATE TABLE IF NOT EXISTS t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 0, CHECK (a <> ''), UNIQUE (b))"
-    assert _same_schema("CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))", expected)
-    assert not _same_schema("CREATE TABLE t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 0, UNIQUE (b), CHECK (a <> ''))", expected)
-    assert not _same_schema("CREATE TABLE t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 1, CHECK (a <> ''), UNIQUE (b))", expected)
-    assert not _same_schema("CREATE TABLE u (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))", expected)
-    assert not _same_schema("CREATE TABLE t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 0, CHECK (a <> ''), UNIQUE (b)) STRICT", expected)
-    assert not _same_schema('CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0 "," a TEXT PRIMARY KEY, CHECK (a <> \'\'), UNIQUE (b))', expected)
-    assert not _same_schema("CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b)",
-                            expected)
+    reordered = "CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))"
+    assert same(reordered, expected)
+    assert not _same_schema(reordered, expected)
+    assert not same("CREATE TABLE t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 0, UNIQUE (b), CHECK (a <> ''))", expected)
+    assert not same("CREATE TABLE t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 1, CHECK (a <> ''), UNIQUE (b))", expected)
+    assert not same("CREATE TABLE u (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))", expected)
+    assert not same("CREATE TABLE t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 0, CHECK (a <> ''), UNIQUE (b)) STRICT", expected)
+    assert not same("CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b)", expected)
+    # 정규화가 따옴표를 벗기면 아래 저장 DDL은 기대 DDL과 같은 토큰이 된다. SQLite의 실제 제약은 다르다.
+    assert not same('CREATE TABLE t (b INTEGER "NOT" "NULL" DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> \'\'), UNIQUE (b))',
+                    expected)
+    assert not same('CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0 "," a TEXT PRIMARY KEY, CHECK (a <> \'\'), UNIQUE (b))', expected)
+    assert not same("CREATE TABLE t ([b INTEGER NOT NULL DEFAULT 0, a] TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))", expected)
+    assert not same("CREATE TABLE t (`b INTEGER NOT NULL DEFAULT 0, a` TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))", expected)
+    assert not same("CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, -- x\n CHECK (a <> ''), UNIQUE (b))",
+                    expected)
+    assert not same("CREATE TABLE t (b INTEGER NOT NULL /* x */ DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))",
+                    expected)
+    assert same("CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> '--\"'), UNIQUE (b))",
+                expected.replace("''", "'--\"'"))
     fts = "CREATE VIRTUAL TABLE f USING fts5(a, b)"
-    assert _same_schema(fts, fts)
-    assert not _same_schema("CREATE VIRTUAL TABLE f USING fts5(b, a)", fts)
+    assert same(fts, fts)
+    assert not same("CREATE VIRTUAL TABLE f USING fts5(b, a)", fts)
+
+
+def test_loader_layout_rejects_reordered_fts_shadow_table(supported_stores):
+    """#769: 열 순서 예외는 packs에만 건다. FTS5는 그림자 표에 열 목록 없이 쓰므로 순서가 다르면 거부한다."""
+    _path, shared, graph, docs, vec = supported_stores
+    conn = shared.connection()
+    conn.execute("DROP TABLE doc_sources_fts_docsize")
+    conn.execute("CREATE TABLE 'doc_sources_fts_docsize'(sz BLOB, id INTEGER PRIMARY KEY)")
+    conn.commit()
+    with pytest.raises(RuntimeError, match="unsupported single SQLite object: doc_sources_fts_docsize"):
+        with shared.unit_of_work():
+            shared.require_write_layout(node_indexes=False, docs=docs, graph=graph, vec=vec)
 
 
 def test_requested_pack_rejects_ambiguous_empty_delete_and_rolls_back(supported_stores):

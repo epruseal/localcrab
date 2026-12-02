@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 import sqlite3
 import stat
 import threading
@@ -25,15 +26,8 @@ def ascii_identifier(value: str) -> str:
     return value.translate(str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"))
 
 def _schema_tokens(sql: str) -> tuple[str, ...]:
-    import re
-
     tokens = re.findall(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|[a-zA-Z_][a-zA-Z_0-9]*|[^\s]", sql or "")
-    # 따옴표 식별자는 평범한 식별자일 때만 따옴표를 벗긴다. 그래야 "," 같은 이름이 구분 토큰과 같아지지 않는다.
-    result = tuple(
-        ascii_identifier(token[1:-1]) if token.startswith('"') and re.fullmatch(r'"[a-zA-Z_][a-zA-Z_0-9]*"', token)
-        else token if token.startswith(("'", '"')) else ascii_identifier(token)
-        for token in tokens
-    )
+    result = tuple(token if token.startswith("'") else ascii_identifier(token.strip('"')) for token in tokens)
     return tuple(token for index, token in enumerate(result) if not (
         token == "if" and result[index:index + 3] == ("if", "not", "exists")
         or token == "not" and index and result[index - 1:index + 2] == ("if", "not", "exists")
@@ -49,9 +43,15 @@ def _table_layout(sql: str) -> tuple | None:
 
     ``ALTER TABLE ... ADD COLUMN``은 새 열을 마지막 열 뒤에 붙인다. 그래서 이관을 거친 표는 현재 DDL과
     열 순서만 다를 수 있다(#769). 키는 표 머리, 정렬한 열 정의, 순서를 지킨 표 제약, 닫는 괄호 뒤 토큰이다.
-    열 정의 안의 타입, 기본값, NOT NULL, CHECK, REFERENCES는 그대로 비교한다. 일반 표가 아니면 None을
-    돌려주고 호출자는 토큰 열 전체를 비교한다.
+    열 정의 안의 타입, 기본값, NOT NULL, CHECK, REFERENCES는 그대로 비교한다.
+
+    큰따옴표, 대괄호, 백틱 식별자와 주석이 있으면 None을 돌려준다. 토큰 정규화는 따옴표를 벗기므로
+    따옴표로 감싼 키워드가 제약과 같아지고, 대괄호와 백틱 안 쉼표는 열 구분자로 읽힌다. 이관 코드가 만든
+    DDL에는 이런 구문이 없다. 일반 표가 아니어도 None이다.
     """
+    unquoted = re.sub(r"'(?:''|[^'])*'", "''", sql or "")
+    if re.search(r'["`\[]|--|/\*', unquoted):
+        return None
     tokens = _schema_tokens(sql)
     if tokens[:2] != ("create", "table") or "(" not in tokens:
         return None
@@ -81,10 +81,12 @@ def _table_layout(sql: str) -> tuple | None:
     return tokens[:start], tuple(columns), constraints, tokens[end + 1:]
 
 
-def _same_schema(found: str, expected: str) -> bool:
-    layout = _table_layout(expected)
-    if layout is not None:
-        return _table_layout(found) == layout
+def _same_schema(found: str, expected: str, *, any_column_order: bool = False) -> bool:
+    """저장 DDL과 기대 DDL을 토큰으로 비교한다. any_column_order는 일반 표의 열 순서만 무시한다."""
+    if any_column_order:
+        layout = _table_layout(expected)
+        if layout is not None:
+            return _table_layout(found) == layout
     return _schema_tokens(found) == _schema_tokens(expected)
 
 
@@ -812,9 +814,11 @@ class SharedSqliteFile:
             "SELECT type, name, tbl_name, sql FROM main.sqlite_master"
         )}
 
-        def require(name, kind="table", ddl=None):
+        def require(name, kind="table", ddl=None, *, any_column_order=False):
             found = objects.get(ascii_identifier(name))
-            if found is None or found[0] != kind or (ddl is not None and not _same_schema(found[2], ddl)):
+            if found is None or found[0] != kind or (
+                ddl is not None and not _same_schema(found[2], ddl, any_column_order=any_column_order)
+            ):
                 raise PackWriteRejectedError(f"unsupported single SQLite object: {name}")
 
         require("packs")
@@ -827,7 +831,9 @@ class SharedSqliteFile:
                 if node_indexes and name in {"ontology_nodes", "ontology_edges"}:
                     require(name, ddl=ddl)
                 elif name == "packs":
-                    require(name, ddl=ddl.rstrip().removesuffix(")") + ", incarnation TEXT)")
+                    # 보호 표 가운데 packs만 ALTER ADD COLUMN 이관 이력이 있다(#769). 나머지 표의 열 순서는
+                    # 위치로 쓰는 코드(FTS5 그림자 표 등)가 있으므로 그대로 엄격하게 본다.
+                    require(name, ddl=ddl.rstrip().removesuffix(")") + ", incarnation TEXT)", any_column_order=True)
         for ddl in _PACK_WRITE_TABLES:
             require(ddl.split()[2], ddl=ddl)
         journal_columns = {row[1] for row in conn.execute("PRAGMA main.table_info(pack_delete_operations)")}
