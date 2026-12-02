@@ -224,15 +224,23 @@ def cmd_measure(args) -> None:
             control_visible = control_visible or any(
                 n["node_id"].startswith("ctrl-") for n in listing["nodes"]
             )
+        # The default page holds only the first rows, so also ask for the control
+        # pack by id: alice must see none of it, whatever the page order.
+        direct = tools.ontology_list_nodes(pack_id=CONTROL_PACK)
+        control_visible = control_visible or bool(direct.get("nodes")) or bool(direct.get("total"))
         report["list_nodes"] = _summary(list_ms)
         report["list_nodes_totals"] = sorted(totals)
+        report["list_nodes_total_is_own_nodes"] = totals == {meta["nodes"]}
         report["list_nodes_control_visible"] = control_visible
     # 양성 대조: 대조군 팩은 소유자 bob의 같은 계열 질의에는 들어간다. 그래야 위의
     # "대조군이 결과에 없다"가 빈 대조군 때문이 아니라는 것이 보인다.
     bob = Principal(user_id=meta["bob"], is_local=False, disabled=False)
     with principal_scope(bob), patch.object(tools, "_get_context", return_value=ctx):
         owner_view = tools.ontology_query(question=QUESTIONS[0], pack_family=FAMILY)
+        owner_list = tools.ontology_list_nodes(pack_id=CONTROL_PACK)
     report["control_pack_in_owner_family"] = CONTROL_PACK in owner_view["pack_filter"]["pack_ids"]
+    # Positive control for the direct list check above: the owner sees the rows.
+    report["control_pack_listed_for_owner"] = owner_list.get("total") == CONTROL_NODES
     for store in (graph, docs, vec):
         store.close()
     sql._engine.dispose()
