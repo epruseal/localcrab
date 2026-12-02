@@ -61,6 +61,7 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+from opencrab.stores import _fts_rowid_guard
 from opencrab.stores import _source_fts_sqlite as _sfts
 from opencrab.stores._graph_common import decode_properties
 from opencrab.stores._json import dump_props
@@ -864,6 +865,7 @@ class _SqlDocStoreBase(abc.ABC):
                     "INSERT INTO doc_sources_fts(source_id, text) VALUES (:source_id, :text)",
                     {"source_id": source_id, "text": current.text},
                 )
+                _fts_rowid_guard.touch(conn)
         return source_id
 
     def delete_sources_with_state(self, source_ids: list[str]) -> int:

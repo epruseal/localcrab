@@ -22,6 +22,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator
 from typing import Any
 
+from opencrab.stores import _fts_rowid_guard as _rowid_guard
 from opencrab.stores import _node_bm25_cache as _cache
 from opencrab.stores import _node_bm25_prune as _prune
 from opencrab.stores._source_fts_sqlite import DerivedRowProtectionError
@@ -172,6 +173,7 @@ def _reset(conn: sqlite3.Connection, max_text_chars: int | None) -> None:
     """Clear every index row and restart at backfill (design 5.2)."""
     conn.execute(f"DELETE FROM {DOCS}")
     conn.execute(f"INSERT INTO {FTS}({FTS}) VALUES ('delete-all')")
+    _rowid_guard.touch(conn)
     conn.execute(f"DELETE FROM {PENDING}")
     conn.execute(f"INSERT OR REPLACE INTO {STATS}(id, doc_count, total_len) VALUES (1, 0, 0)")
     _set_meta(
@@ -260,9 +262,15 @@ def require_mapping_owner(conn, space: str, node_id: str, requested_pack: str) -
 
 def _require_empty_rowid(conn, rowid: int) -> None:
     try:
-        occupied = (
-            conn.execute(f"SELECT 1 FROM main.{FTS}_docsize WHERE id=?", (rowid,)).fetchone()
-            or conn.execute(f"SELECT 1 FROM main.{VINST} WHERE doc=? LIMIT 1", (rowid,)).fetchone()
+        # #777: 덮개 행은 늘 점 조회한다. 게시물 유무는 유효한 정결 인증이 있으면 그것으로 답한다.
+        occupied = conn.execute(
+            f"SELECT 1 FROM main.{FTS}_docsize WHERE id=?", (rowid,)
+        ).fetchone() is not None or _rowid_guard.has_postings(
+            conn, FTS, rowid,
+            lambda: _rowid_guard.dirty_rowids(conn, f"main.{VINST}", f"main.{FTS}_docsize"),
+            lambda: conn.execute(
+                f"SELECT 1 FROM main.{VINST} WHERE doc=? LIMIT 1", (rowid,)
+            ).fetchone() is not None,
         )
     except Exception as exc:
         raise DerivedRowProtectionError(f"BM25 FTS rowid check failed: {rowid}") from exc
@@ -285,6 +293,9 @@ def reindex_key(
     _require_format(meta)
     max_text_chars = _decode_chars(meta.get("max_text_chars"))
     protected = requested_pack is not None
+    if not protected:
+        # #777: 판정 없는 재색인은 덮개 행이 남은 rowid에 다시 넣을 수 있으므로 인증을 버린다.
+        _rowid_guard.touch(conn)
     if protected:
         try:
             require_mapping_owner(conn, space, node_id, requested_pack)

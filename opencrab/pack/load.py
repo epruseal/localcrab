@@ -1860,7 +1860,7 @@ def _independent_single_file_delete_keys(conn, pack_name, vec):
 
 def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph, docs, vec):
     """검증한 삭제 작업의 모든 저장소 변경과 완료 상태를 함께 커밋한다."""
-    from opencrab.stores import _node_bm25_sqlite, _source_fts_sqlite
+    from opencrab.stores import _fts_rowid_guard, _node_bm25_sqlite, _source_fts_sqlite
 
     if shared.in_unit_of_work:
         shared.mark_rollback_only()
@@ -1895,6 +1895,7 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
             conn.execute("DELETE FROM doc_source_integrity WHERE source_id=?", (source_id,))
             if docs._fts_ok:
                 conn.execute(_source_fts_sqlite.delete_sql("= :source_id"), {"source_id": source_id})
+                _fts_rowid_guard.touch(conn)
         for from_id, relation, to_id in scope["edges"]:
             if conn.execute(
                 "DELETE FROM graph_edges WHERE from_id=? AND relation=? AND to_id=?",
