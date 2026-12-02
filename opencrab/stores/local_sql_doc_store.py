@@ -61,6 +61,30 @@ from opencrab.stores._sqlite_base import _SqliteConnMixin, ddl_is_noop
 logger = logging.getLogger(__name__)
 
 
+def _hit_metadata(raw: str | None) -> dict[str, Any] | None:
+    """Decode one keyword-hit metadata cell, or return ``None`` (#763).
+
+    The WHERE clause selects rows through ``json_valid(..., 3)``, which also
+    accepts JSON5 text. ``json.loads`` rejects such text with ``ValueError``,
+    and rejects an integer longer than the digit limit too. The caller skips a
+    ``None`` row so that one unreadable row does not fail the whole search.
+    """
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _warn_skipped_hits(skipped: int) -> None:
+    # Log only a count and a fixed reason code: never the row id or its content.
+    if skipped:
+        logger.warning(
+            "keyword search skipped hits whose metadata does not decode: "
+            "skipped=%d reason=metadata_unreadable", skipped)
+
+
 class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
     """SQLite-backed document store with the same interface as MongoStore /
     LocalDocStore.
@@ -871,6 +895,12 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         an empty search leg -- the same class of "oh no exception → 0
         results, unnoticed" swallow issue #147 §3.4(c) closes for the
         vector/graph legs.
+
+        UNREADABLE METADATA (#763): the WHERE clause can select a row whose
+        metadata ``json.loads`` cannot decode, for example JSON5 text. The
+        method skips such a row and returns the other hits. It logs one
+        warning with the skip count. A skipped row still counts against the
+        SQL ``LIMIT``, so the method can return fewer than ``limit`` hits.
         """
         if not self._available or not self._fts_ok:
             return []
@@ -893,8 +923,12 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             params,
         ).fetchall()
         out: list[dict[str, Any]] = []
+        skipped = 0
         for r in rows:
-            meta = json.loads(r["meta"]) if r["meta"] else {}
+            meta = _hit_metadata(r["meta"])
+            if meta is None:
+                skipped += 1
+                continue
             out.append({
                 "source_id": r["sid"],
                 "node_id": meta.get("node_id") or r["sid"],
@@ -904,6 +938,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             })
             if len(out) >= limit:
                 break
+        _warn_skipped_hits(skipped)
         return out
 
     def _keyword_where(
@@ -952,6 +987,9 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         never compete with a large pack's hits. Packs without a hit are
         absent from the returned dict. Empty ``pack_ids``, ``per_pack_limit
         <= 0`` or an unavailable index return ``{}`` without querying.
+        A hit whose metadata does not decode is skipped as in
+        ``keyword_search`` (#763). A pack whose only hits are skipped is
+        absent from the returned dict.
         """
         if not self._available or not self._fts_ok:
             return {}
@@ -983,8 +1021,12 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             params,
         ).fetchall()
         out: dict[str, list[dict[str, Any]]] = {}
+        skipped = 0
         for r in rows:
-            meta = json.loads(r["meta"]) if r["meta"] else {}
+            meta = _hit_metadata(r["meta"])
+            if meta is None:
+                skipped += 1
+                continue
             out.setdefault(r["pid"], []).append({
                 "source_id": r["sid"],
                 "node_id": meta.get("node_id") or r["sid"],
@@ -992,4 +1034,5 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 "metadata": meta,
                 "score": -float(r["rank"] or 0.0),  # bm25: lower is better, so flip the sign
             })
+        _warn_skipped_hits(skipped)
         return out
