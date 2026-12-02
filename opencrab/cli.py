@@ -1914,56 +1914,6 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
         raise SystemExit(3)
 
 
-@packs.command("owner-key-audit")
-@click.option("--limit", type=int, default=None, help="List at most N rows per table (counts stay complete).")
-def packs_owner_key_audit(limit: int | None) -> None:
-    """List rows whose JSON holds a duplicate top-level owner key (#416). Read-only.
-
-    Single mode reads through the factory graph store, so the generation
-    binding check applies. Five-file mode opens graph.db and doc_store.db with
-    mode=ro. Exit 0 when clean or not applicable (pg, docker), 3 when rows were
-    found, 1 when a table failed or the run was interrupted.
-    See docs/issue-416-owner-key-duplicates.md.
-    """
-    from opencrab.config import get_settings
-    from opencrab.stores import owner_key_audit as oka
-
-    cfg = get_settings()
-    graph_tables, doc_tables = ("graph_nodes", "graph_edges"), ("doc_nodes", "doc_sources")
-    graph = None
-    opened: list[Any] = []
-    try:
-        if cfg.single_sqlite_file:
-            from opencrab.stores.factory import make_graph_store
-
-            try:
-                graph = make_graph_store(cfg)
-                conn = graph._conn if graph.available else None
-            except Exception:  # noqa: BLE001 -- a lock timeout or refused binding is a failed audit
-                conn = None
-            sources = [(conn, graph_tables + doc_tables)]
-        elif cfg.is_local:
-            data = Path(cfg.local_data_dir)
-            docs_conn = oka.open_read_only(str(data / "doc_store.db"))
-            opened.append(docs_conn)
-            sources = [(docs_conn, doc_tables)]
-            if cfg.storage_mode == "local":
-                graph_conn = oka.open_read_only(str(data / "graph.db"))
-                opened.append(graph_conn)
-                sources.insert(0, (graph_conn, graph_tables))
-        else:
-            sources = []
-        report = oka.audit(sources, limit=limit)
-    finally:
-        for conn in opened:
-            if conn is not None:
-                conn.close()
-        if graph is not None:
-            graph.close()
-    console.print_json(json.dumps(report))
-    raise SystemExit({"failed": 1, "incomplete": 1, "found": 3}.get(report["status"], 0))
-
-
 # ---------------------------------------------------------------------------
 # user group (#144)
 # ---------------------------------------------------------------------------
