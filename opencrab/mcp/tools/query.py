@@ -85,6 +85,17 @@ logger = logging.getLogger(__name__)
                     "items": {"type": "string"},
                     "description": "Restrict retrieval to one or more pack_ids. Wins over auto_pack.",
                 },
+                "pack_family": {
+                    "type": "string",
+                    "description": (
+                        "Restrict retrieval to a family of packs you can read: the pack "
+                        "whose id equals this value and every pack whose id starts with "
+                        "this value followed by '-', '.' or '_' (\"conv\" takes \"conv-a\", "
+                        "not \"convx\"). Joined with pack_ids. Wins over auto_pack. A family "
+                        "with no readable pack searches nothing and adds a warning. Must "
+                        "not end with '-', '.' or '_'. (#585)"
+                    ),
+                },
                 "auto_pack": {
                     "type": "boolean",
                     "description": "Pick the most relevant pack from the local registry (deterministic).",
@@ -131,6 +142,7 @@ def ontology_query(
     include_unpackaged: bool = False,
     include_pack_provenance: bool = True,
     include_canonical_ids: bool = True,
+    pack_family: str | None = None,
 ) -> dict[str, Any]:
     """
     Run a hybrid vector + BM25 + graph query against the ontology.
@@ -189,6 +201,11 @@ def ontology_query(
     auto_pack:
         When True (and pack_ids is empty), pick the most relevant pack from
         the local registry using deterministic keyword scoring.
+    pack_family:
+        Optional family name (#585). Its members are the readable packs whose
+        id is the name or starts with the name and a separator; they join
+        ``pack_ids``. See ``pack_selection.resolve_packs``. An invalid value
+        returns ``{"error": ...}`` before any search or billing event.
     include_unpackaged:
         IGNORED (#147). Kept as an argument so existing callers do not
         break, but it is never honoured: data belonging to no pack is
@@ -208,7 +225,11 @@ def ontology_query(
     from opencrab.config import get_settings
     from opencrab.mcp.tools import _current_read_scope, _get_context
     from opencrab.services.canonical_ids import enrich as enrich_canonical
-    from opencrab.services.pack_selection import mcp_warning_text, resolve_packs
+    from opencrab.services.pack_selection import (
+        mcp_warning_text,
+        resolve_packs,
+        validate_pack_family,
+    )
 
     if isinstance(limit, float) and limit.is_integer():
         limit = int(limit)
@@ -217,6 +238,13 @@ def ontology_query(
 
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise ValueError("offset must be an integer >= 0")
+
+    # #585: checked before the selection and the search, so a rejected value
+    # never reaches the billing event below.
+    try:
+        pack_family = validate_pack_family(pack_family)
+    except ValueError as exc:
+        return {"error": str(exc)}
 
     ctx = _get_context()
     cfg = get_settings()
@@ -235,6 +263,7 @@ def ontology_query(
         principal=principal,
         hybrid=ctx["hybrid"],
         spaces=spaces,
+        pack_family=pack_family,
     )
     effective_pack_ids = selection.effective_pack_ids
     selected_packs = selection.selected_packs
@@ -339,6 +368,8 @@ def ontology_query(
                 "auto_pack": bool(auto_pack),
                 "include_unpackaged": selection.include_unpackaged_effective,
             }
+            if selection.pack_family is not None:
+                response["pack_filter"]["pack_family"] = selection.pack_family
             if pack_filter_warnings:
                 response["pack_filter"]["warnings"] = pack_filter_warnings
         # #511: drop results from the tail when the response is over budget.
