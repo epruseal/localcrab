@@ -933,9 +933,10 @@ class SqliteVecStore(_SqliteConnMixin):
         """Single vec0 KNN. `k` is assumed already clamped to _VEC0_K_MAX."""
         sql = (
             f"SELECT node_id, distance, document, metadata FROM {self._table}"
-            " WHERE embedding MATCH ? AND k = ?"
+            " WHERE embedding MATCH ? AND k = ? AND distance <= ?"
         )
-        params: list[Any] = [self._serialize(qvec), k]
+        # vec0의 거리 조건은 NULL을 k 후보에 넣지 않는다. 숫자 거리 범위는 좁히지 않는다.
+        params: list[Any] = [self._serialize(qvec), k, math.inf]
         if pack is not None:
             sql += " AND pack_id = ?"
             params.append(pack)
@@ -1176,6 +1177,24 @@ class SqliteVecStore(_SqliteConnMixin):
             return rows
         return matched
 
+    def _knn_distances(self, qvec: list[float], ids: list[str]) -> dict[str, Any]:
+        """요청 ID의 실제 KNN 거리를 읽는다. NULL을 제외하는 조건은 넣지 않는다."""
+        distances = {}
+        qser = self._serialize(qvec)
+        unique_ids = list(dict.fromkeys(ids))
+        for start in range(0, len(unique_ids), _VEC0_K_MAX):
+            batch = unique_ids[start:start + _VEC0_K_MAX]
+            rows = self._conn.execute(
+                f"SELECT distance, node_id FROM {self._table}"  # noqa: S608
+                " WHERE embedding MATCH ? AND k = ?"
+                " AND node_id IN (SELECT value FROM json_each(?)) ORDER BY distance",
+                [qser, len(batch), json.dumps(batch)],
+            ).fetchall()
+            if len(rows) != len(batch) or {row["node_id"] for row in rows} != set(batch):
+                raise sqlite3.DatabaseError("cannot confirm KNN distance of the requested id")
+            distances.update((row["node_id"], row["distance"]) for row in rows)
+        return distances
+
     def _knn_matching(
         self,
         qvec: list[float],
@@ -1207,30 +1226,48 @@ class SqliteVecStore(_SqliteConnMixin):
         partition_column, metadata_column = layout
         scope = None if partitions is None else set(partitions)
         ids: list[str] = []
-        for node_id, partition, raw in conn.execute(
+        cursor = conn.execute(
             f"SELECT r.id, c.{partition_column}, a.{metadata_column}"  # noqa: S608
             f" FROM {self._table}_rowids r"
             f" JOIN {self._table}_chunks c ON c.chunk_id = r.chunk_id"
             f" JOIN {self._table}_auxiliary a ON a.rowid = r.rowid"
-        ):
-            if scope is not None and partition not in scope:
-                continue
-            if predicate(json.loads(raw) if raw else {}):
-                ids.append(node_id)
+        )
+        while block := cursor.fetchmany(_VEC0_K_MAX):
+            distances = None
+            for node_id, partition, raw in block:
+                if scope is not None and partition not in scope:
+                    continue
+                try:
+                    matches = predicate(json.loads(raw) if raw else {})
+                except Exception:
+                    if distances is None:
+                        try:
+                            distances = self._knn_distances(qvec, [
+                                row[0] for row in block if scope is None or row[1] in scope
+                            ])
+                        except Exception:
+                            distances = {}
+                    if node_id in distances and distances[node_id] is None:
+                        continue
+                    raise
+                if matches:
+                    ids.append(node_id)
         if not ids:
             return []
         k = min(int(n_results), len(ids))
         found = conn.execute(
             f"SELECT node_id, distance, document, metadata FROM {self._table}"  # noqa: S608
             " WHERE embedding MATCH ? AND k = ? AND node_id IN (SELECT value FROM json_each(?))"
-            " ORDER BY distance",
-            [self._serialize(qvec), k, json.dumps(ids)],
+            " AND distance <= ? ORDER BY distance",
+            [self._serialize(qvec), k, json.dumps(ids), math.inf],
         ).fetchall()
         if len(found) != k:
-            # Each matched id has a vector row, so an exact answer has k rows. Fewer rows (a
-            # connection that hides the json_each values, or a delete between the two
-            # statements) is no exact answer, and the caller keeps its own rows.
-            raise sqlite3.DatabaseError("restricted KNN returned fewer rows than matched ids")
+            # NULL 거리만 빠진 경우와 ID 누락을 구분한다. 일반 길이 조회에는 추가 읽기가 없다.
+            distances = self._knn_distances(qvec, ids)
+            if set(distances) != set(ids) or len(found) != min(
+                k, sum(distance is not None for distance in distances.values()),
+            ):
+                raise sqlite3.DatabaseError("restricted KNN returned fewer rows than matched ids")
         return [self._knn_row(r) for r in found]
 
     # ------------------------------------------------------------------
@@ -1548,7 +1585,16 @@ class SqliteVecStore(_SqliteConnMixin):
             if len(cand) == 0:
                 return []
         refine_ids = self._ann_rerank_candidates(cache, cand, qvec, n_results)
-        return self._ann_refine_exact(qvec, refine_ids)
+        rows = self._ann_refine_exact(qvec, refine_ids)
+        if len(rows) < n_results and len(rows) < len(refine_ids):
+            returned = {row["id"] for row in rows}
+            try:
+                omitted = self._knn_distances(qvec, [nid for nid in refine_ids if nid not in returned])
+            except Exception:
+                omitted = {}
+            if any(distance is None for distance in omitted.values()):
+                return None
+        return rows
 
     def _scoped_candidates(
         self,
@@ -1721,6 +1767,13 @@ class SqliteVecStore(_SqliteConnMixin):
             ).fetchone()
             if row is None:  # deleted concurrently
                 continue
+            if row["distance"] is None:
+                try:
+                    null_distance = self._knn_distances(qvec, [nid])[nid] is None
+                except Exception:
+                    null_distance = False
+                if null_distance:
+                    continue
             meta = json.loads(row["metadata"]) if row["metadata"] else {}
             scored.append(
                 {
