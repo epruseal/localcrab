@@ -73,10 +73,13 @@ class QueryRequest(BaseModel):
     pack_family: StrictStr | None = Field(
         default=None,
         description=(
-            "Restrict search to a family of packs you can read: the pack whose id equals "
-            "this value and every pack whose id starts with it followed by '-', '.' or '_'. "
-            "Joined with pack_ids; wins over auto_pack. A family with no readable pack "
-            "searches nothing. (#585)"
+            "Search a family of packs with one value. Members are the packs you can read "
+            "whose id equals this value or starts with it followed by '-', '.' or '_' "
+            "(\"conv\" takes \"conv-a\", not \"convx\"). Packs you cannot read never join. "
+            "Joined with pack_ids (union). Wins over auto_pack. A family with no readable "
+            "pack returns empty results and a warning; it never widens to all your packs, "
+            "and the keyword fallback does not run. Null is the same as omission. Must not "
+            "end with '-', '.' or '_'. (#585)"
         ),
     )
     auto_pack: bool = Field(default=False, description="Auto-select the best-matching pack for the question.")
@@ -478,7 +481,7 @@ async def lifespan(app: FastAPI) -> Any:
 
 app = FastAPI(
     title="OpenCrab SaaS API",
-    version="1.1.0",
+    version="1.2.0",
     lifespan=lifespan,
 )
 

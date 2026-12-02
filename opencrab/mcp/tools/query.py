@@ -42,7 +42,12 @@ logger = logging.getLogger(__name__)
             "returned, `results_truncated` is true, `omitted_results` is the number "
             "dropped, and `next_offset` resumes the same query window. If no result can be "
             "returned within the budget, the response is "
-            "{\"error\": \"response_too_large\", \"message\": ...}. (#511)"
+            "{\"error\": \"response_too_large\", \"message\": ...}. (#511) "
+            "pack_family names a family of packs with one value: the packs you can read "
+            "whose id equals it or starts with it followed by '-', '.' or '_' "
+            "(\"conv\" takes \"conv-a\", not \"convx\"). Packs you cannot read never join. "
+            "It is joined with pack_ids. A family with no readable pack returns empty "
+            "results and a warning; it never widens to all your packs. (#585)"
         ),
         "inputSchema": {
             "type": "object",
@@ -89,12 +94,14 @@ logger = logging.getLogger(__name__)
                     # null is the same as omission (#585).
                     "type": ["string", "null"],
                     "description": (
-                        "Restrict retrieval to a family of packs you can read: the pack "
-                        "whose id equals this value and every pack whose id starts with "
-                        "this value followed by '-', '.' or '_' (\"conv\" takes \"conv-a\", "
-                        "not \"convx\"). Joined with pack_ids. Wins over auto_pack. A family "
-                        "with no readable pack searches nothing and adds a warning. Must "
-                        "not end with '-', '.' or '_'. (#585)"
+                        "Search a family of packs with one value. Members are the packs "
+                        "you can read whose id equals this value or starts with it "
+                        "followed by '-', '.' or '_' (\"conv\" takes \"conv-a\", not "
+                        "\"convx\"). Packs you cannot read never join. Joined with "
+                        "pack_ids (union). Wins over auto_pack. A family with no readable "
+                        "pack returns empty results and a warning; it never widens to all "
+                        "your packs. Null is the same as omission. Must not end with '-', "
+                        "'.' or '_'. (#585)"
                     ),
                 },
                 "auto_pack": {

@@ -310,7 +310,7 @@ def _write_default_env(path: Path) -> None:
 LOCAL_DATA_DIR={default_data_dir}
 CHROMA_COLLECTION=opencrab_vectors
 MCP_SERVER_NAME=localcrab
-MCP_SERVER_VERSION=1.1.0-localcrab
+MCP_SERVER_VERSION=1.2.0-localcrab
 LOG_LEVEL=INFO
 """
     path.write_text(content)
@@ -915,9 +915,12 @@ def extract(
     "--pack-family",
     default=None,
     help=(
-        "Restrict the query to a family of packs you can read: the pack whose ID equals "
-        "this value and every pack whose ID starts with it followed by '-', '.' or '_'. "
-        "Joined with --pack-id; wins over --auto-pack."
+        "Search a family of packs with one value. Members are the packs you can read "
+        "whose ID equals this value or starts with it followed by '-', '.' or '_' "
+        "('conv' takes 'conv-a', not 'convx'). Packs you cannot read never join. "
+        "Joined with --pack-id (union). Wins over --auto-pack. A family with no "
+        "readable pack returns empty results and a warning; it never widens to all "
+        "your packs. Must not end with '-', '.' or '_'."
     ),
 )
 @click.option(
