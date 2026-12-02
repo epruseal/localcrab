@@ -4602,9 +4602,9 @@ def incremental_finalize(
     # 두 벡터 삭제, 그래프 노드 삭제에서 모두 빠진다. `remaining` 은 재판정 시점에 남는 id 다
     # (현재 그래프 행 가운데 노드 삭제 대상이 아닌 id). 슬롯은 남는 소유 행을 따라 남으므로
     # (6-2절 공유 id) 두 벡터 삭제 목록이 함께 뺀다(#724). 노드 삭제 대상의 doc 삭제만 실패하면
-    # 그 그래프 행은 남지만 `remaining` 에 들지 않는다. 그 id 가 입력 청크 id 가 아니고 이번에
-    # 남는 원본 행도 없으면 고아 정리가 슬롯을 지운다. 입력 청크 id 이면 고아 후보가 아니고, 남는
-    # 원본 행이 있으면 `remaining` 에 들므로(#762) 슬롯이 남는다(6-1절).
+    # 그 그래프 행은 남지만 `remaining` 에 들지 않는다. 그 id 가 입력 청크 id 가 아니고 재판정이
+    # 남긴 원본 행도 없으면 고아 정리가 슬롯을 지운다. 입력 청크 id 이면 고아 후보가 아니고, 재판정이
+    # 남긴 원본 행이 있으면 `remaining` 에 들므로(#762) 슬롯이 남는다(6-1절).
     # 안전핀 비율은 위에서 판정 전 후보로 이미 계산했다.
     vec_orphan_candidates = live_vecids - (bypack_node_ids | bypack_chunk_ids)
     current = _current_graph_rows(
@@ -4625,7 +4625,8 @@ def incremental_finalize(
     held = {i for i in chunk_del_candidates if i in bypack_node_ids and i not in current}
     for source_id in sorted(held):
         log.warning("마감 보류(%s) chunk/%s reason=input_node_missing", pack_name, source_id)
-    # 보류: 스냅샷 뒤 소유가 바뀌거나 판정할 수 없게 된 청크 원본(#762). 원본은 지우지 않고, 그 id 와
+    # 보류: 현재 소유를 요청 팩으로 확정하지 못한 청크 원본(#762). 스냅샷 뒤 소유 변경, 해석 실패,
+    # 두 판독기의 불일치가 여기 든다. 원본은 지우지 않고, 그 id 와
     # 현재 원본 행이 있는 비청크 벡터 고아는 남는 id 에 넣어 두 벡터 삭제에서 뺀다. 슬롯은 남는
     # 원본을 따라 남는다.
     source_hold, source_kept = _finalize_source_hold(

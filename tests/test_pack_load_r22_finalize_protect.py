@@ -1083,9 +1083,7 @@ def test_deep_incident_edge_keeps_the_candidate(tmp_path, monkeypatch, layout):
         env.close()
 
 
-
-
-# ───────────────────── 청크 원본의 현재 소유 재판정(#762) ─────────────────────
+# 청크 원본의 현재 소유 재판정(#762)
 
 
 def _set_source_metadata(env, source_id, raw):
@@ -1275,7 +1273,7 @@ def test_source_hold_reads_pg_jsonb_types_with_the_owner_predicate():
 
     url = os.environ.get("OPENCRAB_PG_TEST_URL")
     if not url:
-        pytest.skip("OPENCRAB_PG_TEST_URL not set — PG store tests skipped")
+        pytest.skip("OPENCRAB_PG_TEST_URL not set; PG store tests skipped")
     from sqlalchemy import create_engine, text
 
     from opencrab.stores.pg_doc_store import PgDocStore
