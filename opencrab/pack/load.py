@@ -5015,6 +5015,9 @@ def incremental_finalize(
                         raise RuntimeError("vector owner lookup is unreadable")
                     if owned:
                         col.delete(ids=sorted(owned))
+                        survivors = _id_set(col.get(ids=sorted(owned), where={"pack_id": pack_name}, include=[]))
+                        if survivors is None or survivors:
+                            raise RuntimeError("vector delete is unconfirmed")
                     return len(owned)
             raise RuntimeError("vector owner lookup is unsupported")
 
