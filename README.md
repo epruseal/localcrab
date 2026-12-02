@@ -18,7 +18,7 @@ LocalCrab은 **로컬에서 실행하는 온톨로지 지식 서비스**입니�
 - **팩 내보내기** (선택): 구축한 그래프를 OpenCrab Pack v1 ZIP으로 내보내기 가능.
 - **단일 파일 배치** (선택, 기본 꺼짐): 다섯 SQLite 파일을 root 디렉터리 하나의 `single.db`로 합쳐 운영한다(`SINGLE_SQLITE_FILE`). 전환 절차는 [마이그레이션](#마이그레이션)에 있다.
 
-버전 1.2.0. 버전 규칙은 [Semantic Versioning 2.0.0](https://semver.org/)이고, 공개 API 범위와 버전별 저장소 배치는 [docs/migrations.md](./docs/migrations.md)에 있다.
+버전 1.3.0. 버전 규칙은 [Semantic Versioning 2.0.0](https://semver.org/)이고, 공개 API 범위와 버전별 저장소 배치는 [docs/migrations.md](./docs/migrations.md)에 있다.
 
 ---
 
@@ -201,11 +201,17 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 
 명시 id와 조건 선택은 함께 지정하지 않는다. `--where`는 키가 존재하고 값의 문자열이 같을 때만 선택한다. 경계 간선이 있으면 거부하며 `--with-neighbors`는 원 팩의 이웃까지 선택을 확장한다.
 
-적용에는 `--apply --manifest <새-원장-파일> --backup-to <root-밖-기존-백업-디렉터리>`가 필요하다. 도구는 원장을 저장하고 백업한 뒤 배치별로 쓴다. `--batch-rows`는 쓰기 배치 크기를 정하며 단일 노드의 행은 나누지 않는다. 잠금 안에서 이동 집합 전체의 키와 외부 표시 참조를 읽으므로 이 옵션은 읽기량이나 잠금 시간을 제한하지 않는다. 첫 쓰기 전에 표준 오류로 출력한 원장 경로와 `manifest_sha256`을 원장과 분리해 보관한다. 정상 결과에도 같은 해시를 출력한다.
+적용에는 `--apply --manifest <새-원장-파일> --backup-to <root-밖-기존-백업-디렉터리>`가 필요하다. 도구는 원장을 저장하고 백업한 뒤 배치별로 쓴다. `--batch-rows`는 쓰기 배치 크기를 정하며 연결성분의 노드와 간선은 나누지 않는다. 연결성분 하나가 크기를 넘으면 그 성분만 한 배치로 처리한다.
+
+잠금 안에서 이동 집합 전체의 키와 외부 표시 참조를 읽으므로 이 옵션은 읽기량이나 잠금 시간을 제한하지 않는다. 첫 쓰기 전에 표준 오류로 출력한 원장 경로와 `manifest_sha256`을 원장과 분리해 보관한다. 정상 결과에도 같은 해시를 출력한다.
 
 중단 뒤에는 `--resume --manifest <원장> --manifest-sha256 <저장한-해시> --backup-to <기존-백업-디렉터리>`로 남은 배치를 처리한다. `--reverse`에도 같은 해시가 필요하며 누락이나 불일치면 백업과 쓰기 전에 거부한다. `--reverse`는 같은 원장으로 이동 전 상태를 복원한다. 재개와 역방향에는 선택 옵션을 지정하지 않는다.
 
+과거 원장이 연결성분을 여러 배치로 갈랐다면 재개와 역방향은 그 구간을 한 트랜잭션으로 처리한다. 이미 완료한 노드는 다시 쓰지 않으며 원장과 해시는 바꾸지 않는다. 과거 부분 이동으로 숨은 간선은 해당 구간의 성공 전까지 숨을 수 있다.
+
 원장과 현재 행이 다르면 충돌로 멈추며 이미 커밋한 배치는 유지한다. 원장에는 원문과 임베딩이 있으므로 비공개로 보관한다. 메모리 BM25 캐시의 즉시 갱신은 지원하지 않으며 범위 검색 확인에는 활성 DB BM25 경로를 쓴다.
+
+적용과 재개 및 역방향의 각 실행은 새 `operation_id`로 구분한다. 기존 logger는 시작, 커밋한 배치, 완료, 실패와 취소를 단조 경과 시간 및 집계와 함께 기록한다. 실행 결과와 실행 중 실패 결과에도 같은 식별자를 넣는다. 원장 검증 전에 거부된 호출은 실행 기록을 만들지 않는다. 팩 이름, 노드 id, 경로와 예외 원문은 기록하지 않는다.
 
 `ingest`/`extract`의 종료 코드 계약(#189): `0`은 실패한 파일이 없음(빈 파일 스킵 포함, 처리 대상 파일이 0건인 경우도 포함), `3`은 파일 1건 이상 실패(부분 실패, 성공한 파일은 그대로 반영), `1`은 API 키 누락·로컬 사용자 미부트스트랩 같은 사전 조건 실패나 예상 밖 예외로 인한 비정상 종료다. (Click 자체가 잘못된 호출에 `2`를 이미 예약해 쓰므로 부분 실패에는 다른 코드를 쓴다.)
 
@@ -428,7 +434,7 @@ opencrab serve
 | `MCP_HTTP_HOST` | `127.0.0.1` | `serve --transport http`의 기본 바인드 주소(`--host`가 덮는다) |
 | `MCP_HTTP_PORT` | `8765` | `serve --transport http`의 기본 포트(`--port`가 덮는다) |
 | `MCP_SERVER_NAME` | `opencrab` | MCP `serverInfo`에 보이는 서버 이름 |
-| `MCP_SERVER_VERSION` | `1.2.0` | MCP `serverInfo`에 보이는 서버 버전 |
+| `MCP_SERVER_VERSION` | `1.3.0` | MCP `serverInfo`에 보이는 서버 버전 |
 | `NEO4J_USER`, `NEO4J_PASSWORD` | `neo4j`, `opencrab` | docker 모드 Neo4j 계정 |
 | `MONGODB_DB` | `opencrab` | docker 모드 MongoDB 데이터베이스 이름 |
 | `CHROMA_COLLECTION` | `opencrab_vectors` | `EMBEDDING_BACKEND=local`일 때 쓰는 Chroma 컬렉션 이름 |

@@ -5,14 +5,27 @@ import base64
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import time
 from pathlib import Path
+from uuid import uuid4
 
 from opencrab.locking import write_lock
 from opencrab.stores import _node_bm25_sqlite as bm25
 from opencrab.stores.backup import backup_single_root
+
+logger = logging.getLogger(__name__)
+
+
+def _event(operation_id, start, phase, mode, **counts):
+    try:
+        logger.info(json.dumps({"schema": 1, "operation_id": operation_id, "phase": phase,
+                                "mode": mode, "elapsed": time.monotonic() - start, **counts}))
+    except BaseException:
+        pass
+
 
 _KEYS = {
     "graph_nodes": ("node_id",),
@@ -320,11 +333,11 @@ class MoveNodes:
                     after = self._derived(transformed_docs[(before["space"], before["node_id"])], config)
                     entries.append({"table": table, "before": before, "after": after})
             batches, current, size = [], [], 0
-            by_node = {node_id: [] for node_id in ids}
+            by_node = {node: [] for node in ids}
             for index, item in enumerate(entries):
                 by_node[self._entry_node(item)].append(index)
-            for node_id in sorted(ids):
-                owned = by_node[node_id]
+            for component in self._components(ids, entries):
+                owned = sorted(number for node in component for number in by_node[node])
                 if current and size + len(owned) > batch_rows:
                     batches.append(current)
                     current, size = [], 0
@@ -336,6 +349,47 @@ class MoveNodes:
                     "collection": self.table, "ids": sorted(ids), "selected": selected,
                     "expanded": len(ids) - selected, "index": config, "entries": entries,
                     "batches": batches, "batch_rows": batch_rows}
+
+    @staticmethod
+    def _components(ids, entries):
+        neighbors = {node: set() for node in ids}
+        for item in entries:
+            if item["table"] == "graph_edges":
+                left, right = item["before"]["from_id"], item["before"]["to_id"]
+                neighbors[left].add(right)
+                neighbors[right].add(left)
+        remaining = set(ids)
+        components = []
+        for first in sorted(ids):
+            if first not in remaining:
+                continue
+            pending = [first]
+            component = set()
+            while pending:
+                node = pending.pop()
+                if node not in component:
+                    component.add(node)
+                    pending.extend(neighbors[node] - component)
+            remaining.difference_update(component)
+            components.append(component)
+        return components
+
+    def _execution_batches(self, plan):
+        # 과거 원장의 경계는 유지하되 연결성분을 가른 인접 구간만 하나의 트랜잭션으로 묶는다.
+        owners = {self._entry_node(plan["entries"][number]): index
+                  for index, batch in enumerate(plan["batches"]) for number in batch}
+        reach = list(range(len(plan["batches"])))
+        for component in self._components(plan["ids"], plan["entries"]):
+            first, last = min(owners[node] for node in component), max(owners[node] for node in component)
+            reach[first] = max(reach[first], last)
+        groups, current, end = [], [], -1
+        for index, batch in enumerate(plan["batches"]):
+            current.extend(batch)
+            end = max(end, reach[index])
+            if index == end:
+                groups.append(current)
+                current = []
+        return groups
 
     @staticmethod
     def _entry_node(entry):
@@ -398,7 +452,7 @@ class MoveNodes:
         if len({self._key(item["table"], item["before"]) for item in entries}) != len(entries):
             raise MoveConflictError("manifest_duplicate_key")
 
-    def _check(self, conn, plan, ids, *, final=False, reverse=False):
+    def _check(self, conn, plan, ids, *, final=False, reverse=False, remaining_nodes=None):
         if self._packs(conn, plan["from"], plan["to"]) != plan["packs"]:
             raise MoveConflictError("pack_incarnation_changed")
         if self._index_config(conn) != plan["index"]:
@@ -411,17 +465,24 @@ class MoveNodes:
             raise MoveConflictError("row_keys_changed")
         start, end = ("after", "before") if reverse else ("before", "after")
         states = set()
+        node_states = {}
         for item in expected:
             actual = _fingerprint(current[self._key(item["table"], item["before"])])
             if actual == _fingerprint(item[end]):
-                states.add("done")
+                state = "done"
             elif actual == _fingerprint(item[start]):
-                states.add("remaining")
+                state = "remaining"
             else:
                 raise MoveConflictError("row_content_changed")
+            states.add(state)
+            node_states.setdefault(self._entry_node(item), set()).add(state)
         if final and states != {"done"}:
             raise MoveConflictError("move_incomplete")
-        if not final and len(states) != 1:
+        if remaining_nodes is not None:
+            if any(len(value) != 1 for value in node_states.values()):
+                raise MoveConflictError("mixed_batch")
+            remaining_nodes.update(node for node, value in node_states.items() if value == {"remaining"})
+        elif not final and len(states) != 1:
             raise MoveConflictError("mixed_batch")
         return states
 
@@ -496,11 +557,27 @@ class MoveNodes:
             raise MoveConflictError("manifest_digest_mismatch")
         plan = _decode(_object(raw.decode("utf-8")))
         self._validate_manifest(plan)
-        result = self._execute(plan, backup_to=backup_to, reverse=reverse, after_batch=after_batch)
+        result = self._execute(plan, backup_to=backup_to, reverse=reverse, after_batch=after_batch,
+                               mode="reverse" if reverse else "resume")
         result.update(manifest=str(manifest), manifest_sha256=manifest_sha256)
         return result
 
-    def _execute(self, plan, *, backup_to, reverse=False, after_batch=None):
+    def _execute(self, plan, *, backup_to, reverse=False, after_batch=None, mode="apply"):
+        operation_id, started = uuid4().hex, time.monotonic()
+        _event(operation_id, started, "start", mode)
+        try:
+            result = self._run(plan, backup_to=backup_to, reverse=reverse, after_batch=after_batch,
+                               operation_id=operation_id, started=started, mode=mode)
+        except BaseException as exc:
+            phase = "cancelled" if isinstance(exc, (KeyboardInterrupt, SystemExit)) else "failed"
+            _event(operation_id, started, phase, mode)
+            exc.operation_id = operation_id
+            raise
+        _event(operation_id, started, "completed", mode, moved=result["moved"], done=result["done"])
+        result["operation_id"] = operation_id
+        return result
+
+    def _run(self, plan, *, backup_to, reverse, after_batch, operation_id, started, mode):
         if not backup_to:
             raise ValueError("backup_to required")
         outcome = backup_single_root(Path(self.shared.db_path).parent, backup_to, settings=self.settings)
@@ -509,25 +586,27 @@ class MoveNodes:
         result = {"verified": False, "done": 0, "remaining": 0, "moved": 0,
                   "backup": str(outcome.set_dir), "rows": len(plan["entries"]),
                   "batches": {"count": 0, "max_hold_seconds": 0.0}}
-        for index, batch in enumerate(plan["batches"]):
+        for index, batch in enumerate(self._execution_batches(plan)):
             entries = [plan["entries"][number] for number in batch]
             ids = {self._entry_node(item) for item in entries}
             with write_lock(str(Path(self.shared.db_path).parent), purpose="pack-move"), self.shared.unit_of_work() as conn:
                 start = time.monotonic()
                 self.shared.require_write_layout(node_indexes=True, docs=self.docs, graph=self.graph, vec=self.vec)
                 self.shared.validate_pack_writes(plan["packs"])
-                states = self._check(conn, plan, ids, reverse=reverse)
-                if states == {"done"}:
-                    result["done"] += len(entries)
-                else:
-                    for item in entries:
-                        self._write(conn, item, reverse)
-                    if self._check(conn, plan, ids, reverse=reverse) != {"done"}:
-                        raise MoveConflictError("batch_not_complete")
+                remaining = set()
+                self._check(conn, plan, ids, reverse=reverse, remaining_nodes=remaining)
+                pending = [item for item in entries if self._entry_node(item) in remaining]
+                result["done"] += len(entries) - len(pending)
+                for item in pending:
+                    self._write(conn, item, reverse)
+                if self._check(conn, plan, ids, reverse=reverse) != {"done"}:
+                    raise MoveConflictError("batch_not_complete")
+                if pending:
                     self.vec._invalidate_ann_after_write()
-                    result["moved"] += len(entries)
+                result["moved"] += len(pending)
             result["batches"]["count"] += 1
             result["batches"]["max_hold_seconds"] = max(result["batches"]["max_hold_seconds"], time.monotonic() - start)
+            _event(operation_id, started, "batch", mode, batch=index, rows=len(entries), moved=len(pending))
             if after_batch:
                 after_batch(index)
         with self._snapshot() as conn:
