@@ -4616,7 +4616,7 @@ def _finalize_source_hold(docs, pack_name: str, chunk_ids: set[str],
     (`_doc_owner_pred`)다. 해석 실패나 두 판독기의 불일치는 `owner_unreadable`, 둘 다 요청 팩
     소유가 아니면 `owner_conflict` 다. 현재 원본 행이 없는 후보는 판정하지 않는다.
     `kept` 는 이번 실행이 지우지 않는 현재 원본 행의 id 다. `hold` 와, `chunk_ids` 가 아닌
-    `orphan_ids` 가운데 원본 행이 있는 id 다. 슬롯은 그 원본을 따라 남는다.
+    `orphan_ids` 가운데 원본 행이 있는 id 다. 슬롯은 원본 보호와 별도로 현재 소유를 확인한다(#744, #786).
     계약: `docs/pack-contract-layer.md` 6-2절.
     """
     from opencrab.stores._graph_common import decode_properties
@@ -4707,6 +4707,58 @@ def _finalize_protection(graph, docs, pack_name: str, live_nodes: dict, node_can
     return protected
 
 
+def _finalize_shared_vector_ids(graph, docs, pack_name, ids, node_targets, source_kept):
+    """남는 다른 팩 원본만 참조하는 슬롯 후보를 낸다(#744, #786)."""
+    from opencrab.stores._graph_common import decode_properties
+
+    reclaimable = set(ids)
+    for store, table, key, column in (
+        (graph, "graph_nodes", "node_id", "properties"),
+        (docs, "doc_sources", "source_id", "metadata"),
+    ):
+        candidates = reclaimable - node_targets if table == "graph_nodes" else reclaimable & source_kept
+        if store._dialect.name == "sqlite":
+            object_sql = f"CASE WHEN {json_valid_expr(column)} THEN json_type({column}) = 'object' ELSE 0 END"
+        else:
+            object_sql = f"jsonb_typeof({column}) = 'object'"
+        for batch in _batched(sorted(candidates)):
+            names, params = _in_names("shared", batch)
+            for item_id, raw, is_object in store._fetch_all(
+                f"SELECT {key}, {column}, {object_sql} AS is_object FROM {store._table(table)} "
+                f"WHERE {key} IN ({names})", params,
+            ):
+                if table == "graph_nodes":
+                    props = _readable_props(raw)
+                    owner = props.get("pack_id") if props is not None else None
+                    valid = props is not None and not _is_anchor_node(item_id, props)
+                else:
+                    try:
+                        props, corrupted = decode_properties(raw)
+                    except Exception:
+                        props, corrupted = {}, True
+                    owner = _source_owner(props) if not corrupted else None
+                    valid = not corrupted
+                if not (valid and is_object
+                        and isinstance(owner, str) and owner and owner != pack_name):
+                    reclaimable.discard(item_id)
+                elif table == "doc_sources":
+                    owned = store._fetch_one(
+                        f"SELECT source_id FROM {store._table(table)} WHERE source_id=:sid "
+                        f"AND {_doc_owner_pred(store._dialect)}", {"sid": item_id, "pack": owner})
+                    if owned is None:
+                        reclaimable.discard(item_id)
+    # doc 축 뒤에도 남은 요청 팩 행은 그래프 유무와 무관하게 슬롯을 보호한다.
+    for batch in _batched(sorted(reclaimable)):
+        names, params = _in_names("shared", batch)
+        for row in docs._fetch_all(
+            f"SELECT node_id FROM {docs._table('doc_nodes')} WHERE node_id IN ({names}) "
+            f"AND {_json_str_eq(docs._dialect, 'properties', 'pack_id', 'pack')}",
+            {**params, "pack": pack_name},
+        ):
+            reclaimable.discard(docs._row_get(row, "node_id"))
+    return reclaimable
+
+
 @_loader_write_boundary
 def incremental_finalize(
     pack_name: str,
@@ -4765,7 +4817,9 @@ def incremental_finalize(
     `reason=input_chunk_missing` 으로 보호한다. 청크 후보의 현재 원본 행은 해석기와 SQL 소유
     술어가 모두 요청 팩 소유로 볼 때만 지운다. 그렇지 않으면 `reason=owner_unreadable` 이나
     `reason=owner_conflict` 경고를 남기고 원본과 슬롯을 남긴다(#762). 현재 원본 행이 있는 비청크
-    벡터 고아의 슬롯도 남긴다.
+    벡터 고아의 슬롯도 남긴다. 다만 정상 다른 팩 원본만으로 남는 id는 현재 슬롯 소유를 따로
+    확인해 요청 팩 슬롯만 회수한다(#744, #786). 입력 id, 그래프 보호 id와 앵커,
+    doc 축 뒤 남은 요청 팩 doc 행은 이 회수에서 제외한다.
     이 보존은 이번 실행 밖의 작성자가 재판정이 읽은 원본과 그래프 행을 재판정부터, 이 팩 벡터 행을
     스냅샷부터 마감 끝까지 바꾸지 않는다는 전제(모든 작성자가 운영 쓰기 잠금을 지킨다)에서 성립한다.
     순서, 사유 코드, 전제는 6-2절에 있다.
@@ -4932,17 +4986,52 @@ def incremental_finalize(
             "벡터 백엔드 상태 미확인(%s, %s): 벡터 삭제를 확인할 수 없어 이번 실행은 그래프 "
             "노드와 청크 원본을 지우지 않는다(#640)", pack_name, vec_mode)
     elif vec_mode == "ready":
+        shared_candidates = (vec_orphan_candidates | chunk_del_candidates) & remaining
+        shared_candidates -= bypack_node_ids | bypack_chunk_ids | set(protected)
+        shared_candidates = {i for i in shared_candidates if not _is_anchor(i)}
+        shared_vectors = _finalize_shared_vector_ids(
+            graph, docs, pack_name, shared_candidates, node_del_candidates, source_kept)
+
+        def delete_owned_vectors(ids):
+            kind, handle, _table = _vec_shape(vec)
+            if kind == "sql":
+                owners = vec._slot_owners(handle, ids)
+                owned = [i for i in ids if owners.get(i) == pack_name]
+                if owned:
+                    vec.delete(owned)
+                return len(owned)
+            if kind == "sqlalchemy":
+                with vec._pg_connection() as conn:
+                    owners = vec._slot_owners(conn, ids)
+                owned = [i for i in ids if owners.get(i) == pack_name]
+                if owned:
+                    vec.delete(owned)
+                return len(owned)
+            if kind == "chroma":
+                with _chroma_locked_handle(vec, handle) as col:
+                    owned = _id_set(col.get(ids=ids, where={"pack_id": pack_name}, include=[]))
+                    if owned is None or not owned <= set(ids):
+                        raise RuntimeError("vector owner lookup is unreadable")
+                    if owned:
+                        col.delete(ids=sorted(owned))
+                    return len(owned)
+            raise RuntimeError("vector owner lookup is unsupported")
+
         # 벡터 고아 정리: live vec_ids 가운데 이번 적재의 노드와 청크 어느 쪽 id 도 아닌 것.
         # 스냅샷 앵커와 재판정 시점에 남는 id(`remaining`)는 뺀다.
         vec_orphans = [
             i for i in vec_orphan_candidates if not _is_anchor(i) and i not in remaining
         ]
-        def delete_vectors(ids, *, orphan):
+        def delete_vectors(ids, *, orphan, owned_only=False):
             nonlocal vec_orphan_del
             for batch in _batched(ids):
                 try:
                     with write_unit():
-                        vec.delete(batch)
+                        if owned_only:
+                            deleted = delete_owned_vectors(batch)
+                        else:
+                            vec.delete(batch)
+                            deleted = len(batch)
                 except Exception as exc:
                     if shared is None:
                         vec_failed.update(batch)
@@ -4951,16 +5040,20 @@ def incremental_finalize(
                     for sid in batch:
                         try:
                             with write_unit():
-                                vec.delete([sid])
+                                if owned_only:
+                                    deleted = delete_owned_vectors([sid])
+                                else:
+                                    vec.delete([sid])
+                                    deleted = 1
                         except Exception:
                             vec_failed.add(sid)
                             log.warning("벡터 삭제 오류(%s) %s reason=vector_delete_failed", pack_name, sid)
                         else:
                             if orphan:
-                                vec_orphan_del += 1
+                                vec_orphan_del += deleted
                 else:
                     if orphan:
-                        vec_orphan_del += len(batch)
+                        vec_orphan_del += deleted
 
         # 청크 벡터 삭제: 입력 노드 id 와 재판정 시점에 남는 id(`remaining`)의 슬롯은
         # 그 노드가 소유하므로 남긴다(#724). 입력 노드 id 가 아니고 그래프 행도 없는 id 는 원본과
@@ -4968,6 +5061,7 @@ def incremental_finalize(
         vec_del_ids = [
             i for i in chunk_del_candidates if i not in bypack_node_ids and i not in remaining
         ]
+        delete_vectors(sorted(shared_vectors), orphan=True, owned_only=True)
         if shared is not None:
             delete_vectors(vec_orphans, orphan=True)
             delete_vectors(vec_del_ids, orphan=False)
