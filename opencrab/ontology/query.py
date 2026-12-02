@@ -1242,14 +1242,15 @@ class HybridQuery:
         # --- Stage 1: Vector similarity search ---
         # #709: every vector store embeds the question in this thread, so the
         # thread-local trace sees which backend made the query vector. The
-        # vector leg retries only after a failed store call, so the last
-        # successful embedding is the one behind the returned hits.
+        # vector leg retries only after a failed store call, so when it returns
+        # hits, the last successful embedding is the one behind them. Without
+        # hits there are no vector scores, so there is nothing to warn about.
         with fallback_trace() as embed_trace:
             vector_hits = self._vector_search(
                 question, spaces, profile.vector_limit,
                 pack_ids=pack_ids, include_unpackaged=include_unpackaged,
             )
-        if embed_trace.last_from_fallback:
+        if vector_hits and embed_trace.last_from_fallback:
             warnings.append(_EMBED_FALLBACK_WARNING)
         if vector_hits:
             vector_items = [r.to_dict() for r in vector_hits]

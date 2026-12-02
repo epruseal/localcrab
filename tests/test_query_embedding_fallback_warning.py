@@ -1,7 +1,7 @@
 """Query warning when the local fallback model embeds the question (#709).
 
-The remote embedding servers return the same vector for the same text. The
-local GGUF fallback returns a slightly different vector, so vector scores, the
+The local GGUF fallback can return a slightly different vector from the remote
+embedding server for the same text, so vector scores, the
 order and the top set of a hybrid query can change when the fallback serves the
 question. The query outcome says so in ``warnings``. The record is per call and
 per thread, so a concurrent query on another thread never sees it.
@@ -213,6 +213,31 @@ def test_failed_fallback_adds_no_warning() -> None:
     assert _embedding_warnings(outcome.warnings) == []
 
 
+def test_failed_retry_after_fallback_attempt_adds_no_warning() -> None:
+    """The fallback embedded the first attempt, then the store call failed.
+    The retry also failed, so the vector leg returns no hits. No vector score
+    exists, so the trace from the first attempt must not become a warning."""
+    store = MagicMock()
+    store.available = True
+    ef = _ef()
+    calls = {"n": 0}
+
+    def query(*, query_text: str, n_results: int, where: Any = None) -> list[dict]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            ef([query_text])
+        raise RuntimeError("store unavailable")
+
+    store.query = MagicMock(side_effect=query)
+    outcome = _hybrid(store).query(
+        "fallback question", pack_ids=["pack-a"], use_bm25=False, use_fts=False
+    )
+
+    assert store.query.call_count == 2
+    assert outcome.results == []
+    assert _embedding_warnings(outcome.warnings) == []
+
+
 def _run_ordered(first: str, second: str) -> dict[str, list[str]]:
     """Two threads share one embedding function and one HybridQuery. Both
     queries are inside their vector leg before either embeds. Then ``first``
@@ -332,4 +357,56 @@ def test_trace_keeps_the_backend_of_the_last_successful_call() -> None:
             failing(["fallback second"])
         except RuntimeError:
             pass
+    assert trace.last_from_fallback is False
+
+
+class _OneVector:
+    """Backend that returns one vector for any batch. A long text splits into
+    several windows, so pooling then fails with IndexError."""
+
+    api_base = _PRIMARY_BASE
+
+    def __call__(self, input: list[str]) -> list[list[float]]:
+        return [[1.0, 0.0]]
+
+    def name(self) -> str:
+        return "kure_v1"
+
+
+_LONG_TEXT = "x" * 20000
+
+
+def test_pooling_failure_keeps_the_previous_record() -> None:
+    """A call that raises in pooling returned no vector to its caller, so the
+    trace keeps the backend of the earlier successful call."""
+    from opencrab.stores.resilient_embedding import fallback_trace
+
+    ef = _ef()
+    short_primary = ResilientEmbeddingFunction(
+        primary=[_OneVector()], fallback=_Fallback(), health_ttl=0.0, max_backoff=0.0
+    )
+    with fallback_trace() as trace:
+        ef(["fallback first"])
+        try:
+            short_primary([_LONG_TEXT])
+        except IndexError:
+            pass
+        else:
+            raise AssertionError("pooling did not fail")
+    assert trace.last_from_fallback is True
+
+    short_fallback = ResilientEmbeddingFunction(
+        primary=[_Primary(script=[True])],
+        fallback=_OneVector(),
+        health_ttl=0.0,
+        max_backoff=0.0,
+    )
+    with fallback_trace() as trace:
+        ef(["plain first"])
+        try:
+            short_fallback([_LONG_TEXT])
+        except IndexError:
+            pass
+        else:
+            raise AssertionError("pooling did not fail")
     assert trace.last_from_fallback is False
