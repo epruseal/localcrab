@@ -862,7 +862,7 @@ def test_cleanup_boundary_preserves_rollback_only_priority(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("stage", ["decoder", "validator"])
-def test_nonshared_property_depth_preserves_original_exception(tmp_path, monkeypatch, stage):
+def test_nonshared_property_depth_uses_shared_corruption_contract(tmp_path, monkeypatch, stage):
     from opencrab.common import graph_identity
     from opencrab.stores._graph_common import decode_properties
 
@@ -877,11 +877,39 @@ def test_nonshared_property_depth_preserves_original_exception(tmp_path, monkeyp
     monkeypatch.setattr(graph_identity.json if stage == "decoder" else graph_identity,
                         "loads" if stage == "decoder" else "_validate_json", fail)
     try:
-        for read in (lambda: graph_identity.parse_properties_object('{}'),
-                     lambda: decode_properties('{}'),
-                     lambda: env.docs.get_source("source")):
-            with pytest.raises(RecursionError) as caught:
-                read()
+        with pytest.raises(RecursionError) as caught:
+            graph_identity.parse_properties_object('{}')
+        assert caught.value is original
+        assert decode_properties('{}') == ({}, True)
+        source = env.docs.get_source("source")
+        assert source["text"] == "body"
+        assert source["metadata"] == {}
+        assert source["property_decode_error"] is True
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("stage", ["decoder", "validator"])
+def test_guarded_source_depth_preserves_direct_parser_contract(tmp_path, monkeypatch, stage):
+    from opencrab.common import graph_identity
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    env = _Env("single", tmp_path)
+    original = RecursionError(f"{stage} depth")
+    assert env.run() == (N, 0)
+
+    def fail(*_args, **_kwargs):
+        raise original
+
+    monkeypatch.setattr(graph_identity.json if stage == "decoder" else graph_identity,
+                        "loads" if stage == "decoder" else "_validate_json", fail)
+    try:
+        expected = graph_identity.PropertyDecodeDepthError if stage == "decoder" else RecursionError
+        with pytest.raises(expected) as caught:
+            env.docs.get_source("c0")
+        if stage == "decoder":
+            assert caught.value.__cause__ is original
+        else:
             assert caught.value is original
     finally:
         env.close()

@@ -5,6 +5,8 @@ JSONB coercion, identifier regex).
 
 from __future__ import annotations
 
+import pytest
+
 from opencrab.stores._graph_common import (
     IDENT_RE,
     _as_dict,
@@ -184,6 +186,72 @@ class TestDecodeProperties:
         props, corrupted = decode_properties('{"a": NaN}')
         assert props == {}
         assert corrupted is True
+
+    @pytest.mark.parametrize("stage", ["decoder", "validator"])
+    def test_recursion_error_is_corrupted(self, monkeypatch, stage):
+        from opencrab.common import graph_identity
+
+        def fail(*_args, **_kwargs):
+            raise RecursionError("depth")
+
+        monkeypatch.setattr(
+            graph_identity.json if stage == "decoder" else graph_identity,
+            "loads" if stage == "decoder" else "_validate_json",
+            fail,
+        )
+        assert decode_properties('{"pack_id":"fixture"}') == ({}, True)
+
+    def test_unrelated_runtime_error_propagates(self, monkeypatch):
+        from opencrab.common import graph_identity
+
+        original = RuntimeError("unrelated")
+
+        def fail(*_args, **_kwargs):
+            raise original
+
+        monkeypatch.setattr(graph_identity, "_validate_json", fail)
+        with pytest.raises(RuntimeError) as caught:
+            decode_properties("{}")
+        assert caught.value is original
+
+    @pytest.mark.parametrize("depth", [20, 995])
+    def test_sqlite_graph_reads_preserve_good_row_with_nested_row(self, tmp_path, depth):
+        from opencrab.common.graph_identity import GraphPropertyCorruptionError
+        from opencrab.stores.local_graph_store import LocalGraphStore
+
+        store = LocalGraphStore(str(tmp_path / "graph.db"))
+        raw = '{"pack_id":"fixture","nested":' + "[" * depth + "0" + "]" * depth + "}"
+        good = {"pack_id": "fixture", "name": "good"}
+        try:
+            store.upsert_node("Concept", "good", good)
+            store.upsert_node("Concept", "nested", {"pack_id": "fixture"})
+            assert store._conn.execute("SELECT json_valid(?)", (raw,)).fetchone()[0] == 1
+            store._conn.execute(
+                "UPDATE graph_nodes SET properties=? WHERE node_id=?", (raw, "nested")
+            )
+            store._conn.commit()
+            for rows in (
+                store.export_nodes(pack_id="fixture"),
+                store.export_nodes_scoped(["fixture"], limit=10),
+            ):
+                assert len(rows) == 2
+                good_row = next(row for row in rows if row["props"].get("id") == "good")
+                assert good_row["props"] == {**good, "id": "good"}
+                assert "property_decode_error" not in good_row
+                other = next(row for row in rows if row is not good_row)
+                if depth == 995:
+                    assert other["props"] == {}
+                    assert other["property_decode_error"] is True
+                else:
+                    assert "nested" in other["props"]
+                    assert "property_decode_error" not in other
+            if depth == 995:
+                with pytest.raises(GraphPropertyCorruptionError):
+                    store.get_node("Concept", "nested")
+            else:
+                assert "nested" in store.get_node("Concept", "nested")
+        finally:
+            store.close()
 
     def test_other_types_are_corrupted(self):
         props, corrupted = decode_properties(42)

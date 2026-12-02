@@ -34,6 +34,28 @@ def _source(store, source_id: str, pack_id: str) -> None:
 
 
 class TestListSourcesScopedSql:
+    @pytest.mark.parametrize("depth", [20, 995])
+    def test_nested_metadata_preserves_normal_source(self, store, depth):
+        _source(store, "good", PACK_A)
+        _source(store, "nested", PACK_A)
+        raw = '{"pack_id":"pack-a","nested":' + "[" * depth + "0" + "]" * depth + "}"
+        assert store._conn.execute("SELECT json_valid(?)", (raw,)).fetchone()[0] == 1
+        store._exec_write(
+            "UPDATE doc_sources SET metadata=:raw WHERE source_id=:id",
+            {"raw": raw, "id": "nested"},
+        )
+        rows = {row["source_id"]: row for row in store.list_sources_scoped([PACK_A])}
+        assert set(rows) == {"good", "nested"}
+        assert rows["good"]["metadata"] == {"pack_id": PACK_A}
+        assert rows["good"]["text"] == "text of good"
+        assert "property_decode_error" not in rows["good"]
+        if depth == 995:
+            assert rows["nested"]["metadata"] == {}
+            assert rows["nested"]["property_decode_error"] is True
+        else:
+            assert "nested" in rows["nested"]["metadata"]
+            assert "property_decode_error" not in rows["nested"]
+
     def test_returns_only_sources_for_the_requested_packs(self, store):
         _source(store, "a1", PACK_A)
         _source(store, "a2", PACK_A)

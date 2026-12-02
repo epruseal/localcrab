@@ -320,7 +320,9 @@ row-at-a-time 기록은 되돌리지 않는다. 단일 SQLite 모드는 일반 g
 고정 사유 코드로 warning에 기록한 뒤 같은 예외 객체를 전파한다. 직접 JSON 디코더의 깊이 오류인
 `PropertyDecodeDepthError`만 해당 노드의 err로 세고 다음 노드를 처리한다. 디코딩 뒤 검증의
 `RecursionError`는 일반 getter 오류와 같은 중단 계약을 따른다. 공유 getter만 직접 디코더의
-깊이 오류를 분류한다. 일반 parser와 비공유 판독은 원 `RecursionError`를 전파한다.
+깊이 오류를 분류한다. 일반 parser는 원 `RecursionError`를 전파한다.
+`decode_properties`를 거치는 판독은 디코더나 후속 검증의 재귀 오류를 기존 손상 표식으로 처리한다.
+다섯 파일 `get_source`도 이 공유 계약을 따른다.
 손상 JSON은 한 번만 디코딩하며 기존 손상 표식을 유지한다.
 
 이 경로는 새 덮어쓰기를 막는다. 기존에 잘못된 vector가 있으나 source가 same인 상태를
