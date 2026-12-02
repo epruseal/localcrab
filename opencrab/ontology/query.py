@@ -18,6 +18,7 @@ import ctypes
 import dataclasses
 import logging
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -1017,8 +1018,28 @@ class HybridQuery:
                 question, pack_ids=pack_ids, spaces=spaces, limit=limit, per_pack=per_pack
             )
         except Exception as exc:  # noqa: BLE001 -- reported as a coverage warning
-            logger.warning("node BM25 index search error: %s", exc)
-            from opencrab.stores._node_bm25_sqlite import UNAVAILABLE_WARNING
+            from opencrab.stores._node_bm25_sqlite import UNAVAILABLE_WARNING, IndexIntegrityError
+
+            reason = "query_failed"
+            if isinstance(exc, IndexIntegrityError):
+                reason = "integrity_failed"
+                if len(exc.args) == 1 and type(exc.args[0]) is str:
+                    prefix = "node BM25 index fails a serving check: "
+                    conditions = (
+                        ("stats row missing", "stats_missing"),
+                        (r"index rows -?[0-9]+ differ from stats doc_count -?[0-9]+", "index_rows"),
+                        (r"FTS docsize rows -?[0-9]+ differ from stats doc_count -?[0-9]+", "fts_rows"),
+                        (r"FTS vocabulary empty while stats total_len is -?[0-9]+", "vocabulary_empty"),
+                        (r"doc_nodes rows -?[0-9]+ differ from stats doc_count -?[0-9]+ with no pending rows",
+                         "node_rows"),
+                    )
+                    for pattern, code in conditions:
+                        if re.fullmatch(re.escape(prefix) + pattern, exc.args[0]):
+                            reason = code
+                            break
+            logger.warning(
+                "node BM25 index search error: reason=%s exception=%s", reason, type(exc).__name__
+            )
 
             return ({} if per_pack else []), [UNAVAILABLE_WARNING]
         if result is None:
