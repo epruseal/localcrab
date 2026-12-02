@@ -60,8 +60,8 @@ def _get_pg_engine(url: str) -> Any:
 #   5. 이 잠금 -> 수명 잠금 flock: 새 공유 파일을 열 때 최대 WRITE_LOCK_TIMEOUT(기본 120초).
 #   6. shared.lock -> 이 잠금: 금지한다. 작업 단위 안의 생성은 이 잠금을 잡기 전에 _refuse_inside_unit이
 #      거부한다. 1번과 맞물리면 시간 제한 없는 교착이 된다.
-# 소유자만 등록하는 hold_single_file은 훅이 없어 직렬화할 이유가 없으므로 이 잠금 밖에서 등록한다. 그래서
-# 레지스트리만 읽는 호출이 다른 스레드의 쓰기 단위를 기다리지 않는다.
+# 임시 소유자는 이 잠금 안에서 conns_lock만 잡아 등록한다. 마지막 해제와 등록을 같은 잠금으로 가른다.
+# hold_single_file의 실제 acquire는 이 잠금 밖이므로 쓰기 단위 대기가 레지스트리 조회를 막지 않는다.
 _SINGLE_FILES: dict[str, Any] = {}
 _SINGLE_FILES_LOCK = threading.RLock()
 
@@ -102,15 +102,16 @@ def _single_mode_checks(settings: Settings) -> str:
     return path
 
 
-def _open_single_file(path: str) -> Any:
-    """경로의 열린 공유 객체를 돌려준다. 없으면 만들고 결속을 검증한 뒤 등록한다."""
+def _open_single_file(path: str, owner: object | None = None) -> Any:
+    """열린 공유 객체를 돌려준다. owner가 있으면 반환 전에 임시 소유자로 등록한다."""
     from opencrab.stores._single_file import SharedSqliteFile
 
     _refuse_inside_unit()
     with _SINGLE_FILES_LOCK:
         shared = _SINGLE_FILES.get(path)
-        if shared is not None and not shared._closed:
-            return shared
+        if shared is not None:
+            if shared.reserve(owner) if owner is not None else not shared._closed:
+                return shared
         shared = SharedSqliteFile(path, checked=True)
         try:
             root = os.path.dirname(path)
@@ -122,8 +123,21 @@ def _open_single_file(path: str) -> Any:
         except BaseException:
             shared.close()
             raise
+        if owner is not None:
+            shared.reserve(owner)
         _SINGLE_FILES[path] = shared
         return shared
+
+
+@contextlib.contextmanager
+def _reserved_single_file(path: str) -> Iterator[Any]:
+    """객체 선택부터 호출 종료까지 임시 소유자로 공유 파일 수명을 지킨다."""
+    owner = object()
+    shared = _open_single_file(path, owner)
+    try:
+        yield shared
+    finally:
+        shared.release(owner)
 
 
 def _build_on_single_file(shared: Any, build: Any) -> Any:
@@ -155,8 +169,8 @@ def make_graph_store(settings: Settings) -> Any:
         from opencrab.stores.local_graph_store import LocalGraphStore
 
         path = _single_mode_checks(settings)
-        shared = _open_single_file(path)
-        return _build_on_single_file(shared, lambda: LocalGraphStore(db_path=path, shared=shared))
+        with _reserved_single_file(path) as shared:
+            return _build_on_single_file(shared, lambda: LocalGraphStore(db_path=path, shared=shared))
     if settings.storage_mode == "pg":
         from opencrab.stores.pg_graph_store import PGGraphStore
 
@@ -265,21 +279,20 @@ def make_vector_store(settings: Settings) -> Any:
         from opencrab.stores.sqlite_vec_store import SqliteVecStore
 
         if single_path:
-            shared = _open_single_file(single_path)
+            with _reserved_single_file(single_path) as shared:
+                def build() -> Any:
+                    return SqliteVecStore(
+                        db_path=single_path,
+                        embedding_function=_make_kure_embedding_function(settings),
+                        dim=settings.embed_dim,
+                        collection_name=settings.vector_collection,
+                        ann=settings.vector_ann,
+                        ann_coarse_k=settings.vector_ann_coarse_k,
+                        shared=shared,
+                        guard_existing_table=True,
+                    )
 
-            def build() -> Any:
-                return SqliteVecStore(
-                    db_path=single_path,
-                    embedding_function=_make_kure_embedding_function(settings),
-                    dim=settings.embed_dim,
-                    collection_name=settings.vector_collection,
-                    ann=settings.vector_ann,
-                    ann_coarse_k=settings.vector_ann_coarse_k,
-                    shared=shared,
-                    guard_existing_table=True,
-                )
-
-            return _build_on_single_file(shared, build)
+                return _build_on_single_file(shared, build)
 
         db_path = os.path.join(settings.local_data_dir, settings.vector_db_file)
         ef = _make_kure_embedding_function(settings)
@@ -387,8 +400,8 @@ def make_doc_store(settings: Settings) -> Any:
         from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
         path = _single_mode_checks(settings)
-        shared = _open_single_file(path)
-        return _build_on_single_file(shared, lambda: LocalSQLDocStore(path, shared=shared))
+        with _reserved_single_file(path) as shared:
+            return _build_on_single_file(shared, lambda: LocalSQLDocStore(path, shared=shared))
     if settings.is_local:
         # LocalDocStore (JSON) → LocalSQLDocStore (SQLite).
         # See module docstring in local_sql_doc_store.py for full rationale.
@@ -415,8 +428,8 @@ def make_sql_store(settings: Settings) -> Any:
 
     if getattr(settings, "single_sqlite_file", ""):
         path = _single_mode_checks(settings)
-        shared = _open_single_file(path)
-        return _build_on_single_file(shared, lambda: SQLStore(url=f"sqlite:///{path}", shared=shared))
+        with _reserved_single_file(path) as shared:
+            return _build_on_single_file(shared, lambda: SQLStore(url=f"sqlite:///{path}", shared=shared))
     url = settings.postgres_url if settings.storage_mode in ("docker", "pg") else settings.sqlite_url
     engine = _get_pg_engine(url) if settings.storage_mode == "pg" else None
     return SQLStore(url=url, engine=engine)
@@ -431,16 +444,16 @@ def hold_single_file(settings: Settings) -> Iterator[None]:
     첫 factory 호출이 이미 열린 공유 객체를 재사용하게 한다. 결속 검증이 실패하면 write.lock이 생기기
     전에 거부되므로 미승인 root에 새 파일이 남지 않는다. SINGLE_SQLITE_FILE이 비어 있으면 아무것도 하지 않는다.
 
-    이름 없는 소유자를 훅 없이 등록하므로 acquire의 훅 검사 블록을 지나지 않고, 그래서 레지스트리 잠금 밖에서
-    등록한다. 블록이 끝나면 소유자를 풀고 마지막 소유자이면 공유 객체가 닫힌다.
+    임시 소유자가 객체 선택부터 실제 acquire까지 수명을 지킨다. acquire는 레지스트리 잠금 밖에서
+    실행한다. 블록이 끝나면 소유자를 풀고 마지막 소유자이면 공유 객체가 닫힌다.
     """
     if not getattr(settings, "single_sqlite_file", ""):
         yield
         return
     path = _single_mode_checks(settings)
-    shared = _open_single_file(path)
-    owner = object()
-    shared.acquire(owner, None)
+    with _reserved_single_file(path) as shared:
+        owner = object()
+        shared.acquire(owner, None)
     try:
         yield
     finally:
@@ -469,10 +482,10 @@ def make_auth_sql_store(settings: Settings) -> Any:
         _refuse_inside_unit()
         try:
             path = _single_mode_checks(settings)
-            shared = _open_single_file(path)
-            store = _build_on_single_file(
-                shared, lambda: SQLStore(url=f"sqlite:///{path}", create_tables=False, shared=shared)
-            )
+            with _reserved_single_file(path) as shared:
+                store = _build_on_single_file(
+                    shared, lambda: SQLStore(url=f"sqlite:///{path}", create_tables=False, shared=shared)
+                )
             if not getattr(store, "available", False):
                 store.close()
                 raise SingleFileUnavailableError("single SQLite store is not available")
