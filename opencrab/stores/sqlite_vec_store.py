@@ -933,9 +933,10 @@ class SqliteVecStore(_SqliteConnMixin):
         """Single vec0 KNN. `k` is assumed already clamped to _VEC0_K_MAX."""
         sql = (
             f"SELECT node_id, distance, document, metadata FROM {self._table}"
-            " WHERE embedding MATCH ? AND k = ?"
+            " WHERE embedding MATCH ? AND k = ? AND distance <= ?"
         )
-        params: list[Any] = [self._serialize(qvec), k]
+        # vec0의 거리 조건은 NULL을 k 후보에 넣지 않는다. 숫자 거리 범위는 좁히지 않는다.
+        params: list[Any] = [self._serialize(qvec), k, math.inf]
         if pack is not None:
             sql += " AND pack_id = ?"
             params.append(pack)
@@ -1176,6 +1177,36 @@ class SqliteVecStore(_SqliteConnMixin):
             return rows
         return matched
 
+    def _cosine_distances(self, qvec: list[float], ids: list[str]) -> dict[str, Any]:
+        """실제 조회 대상이 cosine 표일 때 요청 ID의 거리를 읽는다."""
+        conn = self._conn
+        databases = sorted(
+            conn.execute("PRAGMA database_list").fetchall(),
+            key=lambda row: -2 if row[1] == "temp" else -1 if row[1] == "main" else row[0],
+        )
+        definition = None
+        for database in databases:
+            schema = '"' + database[1].replace('"', '""') + '"'
+            row = conn.execute(
+                f"SELECT sql FROM {schema}.sqlite_master"  # noqa: S608
+                " WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view')",
+                (self._table,),
+            ).fetchone()
+            if row is not None:
+                definition = row[0]
+                break
+        if not re.search(
+            r"\bembedding\s+float\s*\[\s*\d+\s*\]\s+distance_metric\s*=\s*cosine\b",
+            definition or "", re.IGNORECASE,
+        ):
+            raise sqlite3.DatabaseError("cannot confirm cosine metric of the query table")
+        rows = conn.execute(
+            f"SELECT node_id, vec_distance_cosine(embedding, ?) FROM {self._table}"  # noqa: S608
+            " WHERE node_id IN (SELECT value FROM json_each(?))",
+            [self._serialize(qvec), json.dumps(ids)],
+        ).fetchall()
+        return {row[0]: row[1] for row in rows}
+
     def _knn_matching(
         self,
         qvec: list[float],
@@ -1215,7 +1246,17 @@ class SqliteVecStore(_SqliteConnMixin):
         ):
             if scope is not None and partition not in scope:
                 continue
-            if predicate(json.loads(raw) if raw else {}):
+            try:
+                matches = predicate(json.loads(raw) if raw else {})
+            except Exception:
+                try:
+                    distances = self._cosine_distances(qvec, [node_id])
+                except Exception:
+                    distances = {}
+                if node_id in distances and distances[node_id] is None:
+                    continue
+                raise
+            if matches:
                 ids.append(node_id)
         if not ids:
             return []
@@ -1223,14 +1264,16 @@ class SqliteVecStore(_SqliteConnMixin):
         found = conn.execute(
             f"SELECT node_id, distance, document, metadata FROM {self._table}"  # noqa: S608
             " WHERE embedding MATCH ? AND k = ? AND node_id IN (SELECT value FROM json_each(?))"
-            " ORDER BY distance",
-            [self._serialize(qvec), k, json.dumps(ids)],
+            " AND distance <= ? ORDER BY distance",
+            [self._serialize(qvec), k, json.dumps(ids), math.inf],
         ).fetchall()
         if len(found) != k:
-            # Each matched id has a vector row, so an exact answer has k rows. Fewer rows (a
-            # connection that hides the json_each values, or a delete between the two
-            # statements) is no exact answer, and the caller keeps its own rows.
-            raise sqlite3.DatabaseError("restricted KNN returned fewer rows than matched ids")
+            # NULL 거리만 빠진 경우와 ID 누락을 구분한다. 일반 길이 조회에는 추가 읽기가 없다.
+            distances = self._cosine_distances(qvec, ids)
+            if set(distances) != set(ids) or len(found) != min(
+                k, sum(distance is not None for distance in distances.values()),
+            ):
+                raise sqlite3.DatabaseError("restricted KNN returned fewer rows than matched ids")
         return [self._knn_row(r) for r in found]
 
     # ------------------------------------------------------------------
@@ -1720,6 +1763,9 @@ class SqliteVecStore(_SqliteConnMixin):
                 (qser, nid),
             ).fetchone()
             if row is None:  # deleted concurrently
+                continue
+            if row["distance"] is None:
+                self._cosine_distances(qvec, [nid])
                 continue
             meta = json.loads(row["metadata"]) if row["metadata"] else {}
             scored.append(
