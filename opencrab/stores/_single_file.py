@@ -90,6 +90,31 @@ def _same_schema(found: str, expected: str, *, any_column_order: bool = False) -
     return _schema_tokens(found) == _schema_tokens(expected)
 
 
+# 제품 코드의 예전 버전이 실제로 만든 표 DDL이다(#769). CREATE TABLE IF NOT EXISTS는 있는 표를 다시
+# 만들지 않으므로 그 버전으로 만든 표는 예전 DDL을 그대로 가진다. 원문은 git 이력에서 옮긴다. 추측한 변형은
+# 넣지 않는다.
+# - doc_sources: LocalSQLDocStore 첫 구현의 DDL이다. 방언 통합 refactor가 source_id에 NOT NULL을 더했다.
+#   쓰기 경로는 늘 source_id를 넣는다.
+_LEGACY_TABLE_DDL = {
+    "doc_sources": (
+        """
+    CREATE TABLE IF NOT EXISTS doc_sources (
+        source_id   TEXT PRIMARY KEY,
+        text        TEXT NOT NULL DEFAULT '',
+        metadata    TEXT NOT NULL DEFAULT '{}',
+        ingested_at TEXT NOT NULL
+    )
+    """,
+    ),
+}
+
+
+def _schema_matches(name: str, kind: str, found: str, expected: str, *, any_column_order: bool = False) -> bool:
+    """저장 DDL이 기대 DDL이나 같은 표의 예전 제품 DDL과 같은지 확인한다."""
+    candidates = (expected, *(_LEGACY_TABLE_DDL.get(ascii_identifier(name), ()) if kind == "table" else ()))
+    return any(_same_schema(found, ddl, any_column_order=any_column_order) for ddl in candidates)
+
+
 _PACK_WRITE_TRIGGERS = (
     'CREATE TRIGGER pack_incarnation_new AFTER INSERT ON packs\n            WHEN NEW.incarnation IS NULL\n            BEGIN\n                UPDATE packs SET incarnation = lower(hex(randomblob(16))) WHERE pack_id = NEW.pack_id;\n            END',
     "CREATE TRIGGER pack_incarnation_valid BEFORE INSERT ON packs\n            WHEN NEW.incarnation IS NOT NULL AND\n                 (length(NEW.incarnation) != 32 OR NEW.incarnation GLOB '*[^0-9a-f]*')\n            BEGIN\n                SELECT RAISE(ABORT, 'invalid pack incarnation');\n            END",
@@ -817,7 +842,7 @@ class SharedSqliteFile:
         def require(name, kind="table", ddl=None, *, any_column_order=False):
             found = objects.get(ascii_identifier(name))
             if found is None or found[0] != kind or (
-                ddl is not None and not _same_schema(found[2], ddl, any_column_order=any_column_order)
+                ddl is not None and not _schema_matches(name, kind, found[2], ddl, any_column_order=any_column_order)
             ):
                 raise PackWriteRejectedError(f"unsupported single SQLite object: {name}")
 

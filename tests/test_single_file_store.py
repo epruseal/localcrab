@@ -5270,10 +5270,15 @@ def _legacy_packs_ddl(*columns: str) -> str:
 
 def _check_migrated_packs_layout(tmp_path, monkeypatch, legacy_ddl, *, node_indexes):
     """이전 DDL의 packs를 실제 SQLStore 이관과 병합기에 통과시킨 뒤 쓰기 배치를 검사한다."""
+    return _check_legacy_layout(tmp_path, monkeypatch, {"opencrab.db": legacy_ddl}, node_indexes=node_indexes)
+
+
+def _check_legacy_layout(tmp_path, monkeypatch, legacy_ddl, *, node_indexes):
+    """원본 파일에 예전 DDL을 먼저 만든 뒤 실제 저장소와 병합기로 단일 DB를 만들고 쓰기 배치를 검사한다."""
     from scripts.probe_single_db_crash import _supported_single_fixture
 
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    path = str(_supported_single_fixture(tmp_path, dim=DIM, legacy_packs_ddl=legacy_ddl))
+    path = str(_supported_single_fixture(tmp_path, dim=DIM, legacy_ddl=legacy_ddl))
     shared = SharedSqliteFile(path)
     graph = LocalGraphStore(path, shared=shared)
     docs = LocalSQLDocStore(path, shared=shared)
@@ -5333,6 +5338,31 @@ def test_loader_layout_rejects_migrated_packs_with_different_columns(tmp_path, m
         time.append("extra TEXT")
     with pytest.raises(RuntimeError, match="unsupported single SQLite object: packs"):
         _check_migrated_packs_layout(tmp_path, monkeypatch, _legacy_packs_ddl(*head, *time), node_indexes=False)
+
+
+# LocalSQLDocStore 첫 구현이 만든 doc_sources DDL이다(방언 통합 refactor 이전 git 이력의 원문).
+_FIRST_DOC_SOURCES_DDL = """
+    CREATE TABLE IF NOT EXISTS doc_sources (
+        source_id   TEXT PRIMARY KEY,
+        text        TEXT NOT NULL DEFAULT '',
+        metadata    TEXT NOT NULL DEFAULT '{}',
+        ingested_at TEXT NOT NULL
+    )
+    """
+
+
+@pytest.mark.parametrize("node_indexes", [False, True])
+def test_loader_layout_accepts_doc_sources_from_first_doc_store(tmp_path, monkeypatch, node_indexes):
+    """#769: 제품의 예전 버전이 만든 doc_sources DDL도 쓰기 배치 검사를 통과한다."""
+    _check_legacy_layout(tmp_path, monkeypatch, {"doc_store.db": _FIRST_DOC_SOURCES_DDL}, node_indexes=node_indexes)
+
+
+def test_loader_layout_rejects_doc_sources_outside_product_history(tmp_path, monkeypatch):
+    """#769: 예전 제품 DDL과도 다른 doc_sources는 계속 거부한다."""
+    ddl = _FIRST_DOC_SOURCES_DDL.replace("text        TEXT NOT NULL DEFAULT '',", "text        TEXT,")
+    assert ddl != _FIRST_DOC_SOURCES_DDL
+    with pytest.raises(RuntimeError, match="unsupported single SQLite object: doc_sources"):
+        _check_legacy_layout(tmp_path, monkeypatch, {"doc_store.db": ddl}, node_indexes=False)
 
 
 def test_schema_comparison_ignores_only_requested_column_order():
