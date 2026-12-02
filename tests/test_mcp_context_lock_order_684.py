@@ -201,6 +201,8 @@ def test_zero_timeout_refuses_a_busy_context_lock(monkeypatch, tmp_path, local_e
     monkeypatch.setenv("WRITE_LOCK_TIMEOUT", "0")
     get_settings.cache_clear()
     errors = []
+    probe = _ObservedLock()
+    monkeypatch.setattr(tools, "_context_init_lock", probe)
 
     def waiter():
         try:
@@ -216,6 +218,7 @@ def test_zero_timeout_refuses_a_busy_context_lock(monkeypatch, tmp_path, local_e
         assert not thread.is_alive()
     assert len(errors) == 1
     assert "context initialisation lock" in errors[0]
+    assert probe.timeouts == [None, 0.0]
 
 
 def test_initialized_reader_finishes_during_a_write(monkeypatch, tmp_path, local_env):
