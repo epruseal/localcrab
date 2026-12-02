@@ -315,6 +315,172 @@ def test_closing_a_source_survives_a_failing_connection_close(tmp_path):
     real.close()
 
 
+@pytest.mark.parametrize("mode", ["shared", "local"])
+@pytest.mark.parametrize("phase", ["close", "replacement", "stat-failure"])
+def test_token_disposal_removes_connection_from_owner(tmp_path, monkeypatch, mode, phase):
+    from opencrab.stores._single_file import SharedSqliteFile
+    from opencrab.stores._sqlite_base import _SqliteConnMixin
+
+    path = str(tmp_path / "token.db")
+    _file_db(path).close()
+    shared = SharedSqliteFile(path, checked=True) if mode == "shared" else None
+    owner = _SqliteConnMixin()
+    owner._init_conn_state(path, shared)
+    opened = []
+    real_stat = os.stat
+    calls = 0
+
+    def stat(*args, **kwargs):
+        nonlocal calls
+        if args[0] == path:
+            calls += 1
+            if calls == 2:
+                if phase == "stat-failure":
+                    raise OSError("stat failed")
+                if phase == "replacement":
+                    info = real_stat(*args, **kwargs)
+                    return type("Stat", (), {"st_dev": info.st_dev, "st_ino": info.st_ino + 1})()
+        return real_stat(*args, **kwargs)
+
+    def connect():
+        nonlocal calls
+        opened.append(owner._new_conn())
+        calls = 1
+        monkeypatch.setattr(cmod.os, "stat", stat)
+        return opened[-1]
+
+    src = cmod.TokenSource(path, connect, close=lambda conn: owner._discard_conn(conn, strict=True))
+    monkeypatch.setattr(cmod.os, "stat", real_stat)
+    try:
+        if phase == "close":
+            assert src() is not None
+        else:
+            assert src() is None
+        src.close()
+        src.close()
+        assert opened[0] not in owner._all_conns
+        with pytest.raises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("mode", ["shared", "local"])
+@pytest.mark.parametrize("phase", ["close", "replacement"])
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, OSError, RuntimeError])
+def test_token_failed_disposal_preserves_retry(tmp_path, monkeypatch, caplog, mode, phase, error):
+    from opencrab.stores._single_file import SharedSqliteFile
+    from opencrab.stores._sqlite_base import _SqliteConnMixin
+
+    path = str(tmp_path / "token.db")
+    _file_db(path).close()
+    shared = SharedSqliteFile(path, checked=True) if mode == "shared" else None
+    owner = _SqliteConnMixin()
+    owner._init_conn_state(path, shared)
+    opened = []
+
+    class Connection(sqlite3.Connection):
+        calls = 0
+        fail = True
+
+        def close(self):
+            self.calls += 1
+            if self.fail:
+                raise error("close failed")
+            super().close()
+
+    real_stat = os.stat
+    def connect():
+        conn = sqlite3.connect(path, factory=Connection)
+        owner._all_conns.append(conn)
+        opened.append(conn)
+        if phase == "replacement":
+            info = real_stat(path)
+            monkeypatch.setattr(cmod.os, "stat", lambda *_a, **_k: type(
+                "Stat", (), {"st_dev": info.st_dev, "st_ino": info.st_ino + 1})())
+        return conn
+
+    def action():
+        src = cmod.TokenSource(path, connect, close=lambda conn: owner._discard_conn(conn, strict=True))
+        if phase == "close":
+            src.close()
+
+    propagates = error is RuntimeError or (phase == "close" and error is OSError)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="opencrab.stores._sqlite_base"):
+            if propagates:
+                with pytest.raises(error, match="close failed"):
+                    action()
+            else:
+                action()
+        assert not [record for record in caplog.records if record.name == "opencrab.stores._sqlite_base"]
+        assert opened[0] in owner._all_conns
+        assert opened[0].execute("SELECT 1").fetchone()[0] == 1
+        opened[0].fail = False
+    finally:
+        monkeypatch.setattr(cmod.os, "stat", real_stat)
+        opened[0].fail = False
+        owner.close()
+    assert opened[0].calls == 2
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")
+    if shared is not None:
+        assert shared._lifetime_lock is None
+        assert shared.all_conns == []
+
+
+@pytest.mark.parametrize("mode", ["shared", "local"])
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, OSError, RuntimeError])
+def test_store_token_close_preserves_strict_callback(tmp_path, monkeypatch, mode, error):
+    from opencrab.stores._single_file import SharedSqliteFile
+
+    path = str(tmp_path / "store.db")
+    _file_db(path).close()
+    shared = SharedSqliteFile(path, checked=True) if mode == "shared" else None
+    other_owner = object()
+    if shared is not None:
+        shared.acquire(other_owner, None)
+    real_connect = sqlite3.connect
+
+    class Connection(sqlite3.Connection):
+        fail = False
+        calls = 0
+
+        def close(self):
+            self.calls += 1
+            if self.fail:
+                self.fail = False
+                raise error("token close failed")
+            super().close()
+
+    def connect(*args, **kwargs):
+        return real_connect(*args, **kwargs, factory=Connection)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    store = LocalSQLDocStore(path, shared=shared)
+    token_conn = store._bm25_token._conn
+    token_conn.fail = True
+    try:
+        if error is sqlite3.OperationalError:
+            store.close()
+        else:
+            with pytest.raises(error, match="token close failed"):
+                store.close()
+        if error is not sqlite3.OperationalError or shared is not None:
+            assert token_conn in store._all_conns
+            assert token_conn.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        store.close()
+        if shared is not None:
+            shared.release(other_owner)
+    assert token_conn.calls == 2
+    with pytest.raises(sqlite3.ProgrammingError):
+        token_conn.execute("SELECT 1")
+    assert store._all_conns == []
+    if shared is not None:
+        assert shared._lifetime_lock is None
+
+
 def test_a_store_opens_its_token_connection_when_it_is_made(tmp_path):
     store = _store(tmp_path)
     assert store._bm25_token._conn is not None
