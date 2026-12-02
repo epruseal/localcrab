@@ -5,6 +5,7 @@ Design: docs/issue-541-db-bm25.md (section 9 lists these tests).
 
 from __future__ import annotations
 
+import logging
 import random
 import sqlite3
 import threading
@@ -858,6 +859,7 @@ _DAMAGE = [
     (nbm.IndexIntegrityError, "FTS vocabulary empty while stats total_len is 7", "vocabulary_empty"),
     (nbm.IndexIntegrityError, "doc_nodes rows 4 differ from stats doc_count 5 with no pending rows",
      "node_rows"),
+    (nbm.IndexIntegrityError, "unknown prefix: stats row missing", "integrity_failed"),
     (nbm.IndexIntegrityError, "stats row missing secret_756", "integrity_failed"),
     (nbm.IndexIntegrityError, "secret_756", "integrity_failed"),
 ])
@@ -866,7 +868,8 @@ def test_node_index_failure_log_keeps_only_safe_diagnostics(
 ):
     store = _store(tmp_path)
     message = ("node BM25 index fails a serving check: " + detail
-               if error_type is nbm.IndexIntegrityError else detail)
+               if error_type is nbm.IndexIntegrityError and not detail.startswith("unknown prefix:")
+               else detail)
 
     def fail(*args, **kwargs):
         raise error_type(message)
@@ -881,6 +884,7 @@ def test_node_index_failure_log_keeps_only_safe_diagnostics(
         assert warnings == [nbm.UNAVAILABLE_WARNING]
         records = [r for r in caplog.records if r.name == "opencrab.ontology.query"]
         assert len(records) == 1
+        assert records[0].levelno == logging.WARNING
         assert records[0].getMessage() == (
             f"node BM25 index search error: reason={reason} exception={error_type.__name__}"
         )
