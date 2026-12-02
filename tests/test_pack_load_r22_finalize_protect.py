@@ -1081,3 +1081,227 @@ def test_deep_incident_edge_keeps_the_candidate(tmp_path, monkeypatch, layout):
         assert "n7" not in _graph_ids(env), "정상 후보를 지우지 않았다"
     finally:
         env.close()
+
+
+
+
+# ───────────────────── 청크 원본의 현재 소유 재판정(#762) ─────────────────────
+
+
+def _set_source_metadata(env, source_id, raw):
+    """저장소 API 를 거치지 않고 청크 원본의 메타데이터 문자열을 바꾼다. 다른 쓰기 주체를 흉내 낸다."""
+    with sqlite3.connect(env.paths["doc"]) as conn:
+        assert conn.execute("UPDATE doc_sources SET metadata=? WHERE source_id=?",
+                            (raw, source_id)).rowcount == 1, f"전제: {source_id} 원본 행이 있다"
+
+
+def _source_and_slot(env, source_id):
+    """원본 행(본문, 메타데이터)과 슬롯 행 전체를 낸다. 실행 전후 내용이 같은지 비교한다."""
+    from tests.test_single_incremental_load import _connection
+
+    with sqlite3.connect(env.paths["doc"]) as conn:
+        source = conn.execute("SELECT text, metadata FROM doc_sources WHERE source_id=?",
+                              (source_id,)).fetchall()
+    with _connection(env.paths["vec"]) as conn:
+        slot = conn.execute("SELECT * FROM vectors_kure WHERE node_id=?", (source_id,)).fetchall()
+    return source, slot
+
+
+def _hold_warnings(events, source_id):
+    """`chunk/<id>` 보류 경고 원문 목록."""
+    return [message for kind, message, _ in events
+            if kind == "log" and message.startswith("마감 보류(") and f" chunk/{source_id} " in message]
+
+
+# SQLite 의 json_extract 는 중복 키의 첫 값을 읽으므로 이 행은 팩 술어로는 요청 팩 소유로 읽힌다.
+_SOURCE_CHANGES = {
+    "foreign": (json.dumps({"pack_id": OTHER}), "owner_conflict", []),
+    "duplicate": (f'{{"pack_id": "{PACK}", "pack_id": "{OTHER}"}}', "owner_unreadable",
+                  ["owner_unreadable"]),
+}
+
+
+@pytest.mark.parametrize("change", sorted(_SOURCE_CHANGES))
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_chunk_source_whose_owner_changed_after_the_snapshot_keeps_source_and_slot(
+        tmp_path, monkeypatch, layout, change):
+    """스냅샷 뒤 소유가 바뀌거나 판정할 수 없게 된 청크 원본은 원본과 슬롯이 변하지 않고 첫 쓰기 전에 보류 경고가 나온다.
+
+    다음 실행도 원본과 슬롯을 바꾸지 않는다. 다른 팩 소유가 된 원본은 다음 스냅샷의 청크 후보가 아니고 벡터
+    고아 후보로만 들어오므로 경고 없이 남는다. 소유가 요청 팩으로 돌아오면 종전대로 원본과 슬롯을 지운다.
+    """
+    raw, reason, again_reasons = _SOURCE_CHANGES[change]
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        assert "c3" in live["chunks"] and "c3" in live["vec_ids"], "전제"
+        _set_source_metadata(env, "c3", raw)
+        kept = _source_and_slot(env, "c3")
+        assert kept[0] and kept[1], "전제"
+        # 정상 청크 c8 도 같은 실행에서 지워 경고와 첫 쓰기의 순서를 비교한다.
+        nodes, chunks = set(live["nodes"]), set(live["chunks"]) - {"c3", "c8"}
+
+        events, handler = _capture(env, monkeypatch)
+        res = _run_logged(env, live, nodes, chunks, events, handler)
+        assert _hold_warnings(events, "c3") == [f"마감 보류({PACK}) chunk/c3 reason={reason}"], events
+        assert _reasons(events, "c3") == [reason], events
+        _assert_warning_precedes_writes(events, "c3", reason, "c8")
+        assert not [e for e in events if e[0] == "write" and "c3" in repr(e[2])], (
+            f"보류한 원본에 쓰기를 시도했다: {events}")
+        assert _source_and_slot(env, "c3") == kept, "보류한 원본이나 슬롯이 바뀌었다"
+        assert "c8" not in (_source_ids(env) | _vector_ids(env)), "정상 청크를 지우지 않았다"
+        assert _ownerless(env) == set(), f"소유 행 없는 벡터가 생겼다: {_ownerless(env)}"
+        assert (res["chunk_del"], res["vec_orphan_del"]) == (1, 1), res
+
+        events, handler = _capture(env)
+        _run_logged(env, _live(env), nodes, chunks, events, handler)
+        assert _reasons(events, "c3") == again_reasons, events
+        assert _source_and_slot(env, "c3") == kept, "다음 실행이 원본이나 슬롯을 바꿨다"
+
+        _set_source_metadata(env, "c3", json.dumps({"pack_id": PACK}))
+        events, handler = _capture(env)
+        res = _run_logged(env, _live(env), nodes, chunks, events, handler)
+        assert _reasons(events, "c3") == [], events
+        assert "c3" not in (_source_ids(env) | _vector_ids(env)), "소유가 돌아온 청크를 지우지 않았다"
+        assert res["chunk_del"] == 1, res
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_shared_id_node_is_deleted_while_its_moved_chunk_source_keeps_the_slot(tmp_path, monkeypatch, layout):
+    """공유 id 의 노드와 청크가 함께 입력에서 빠지고 원본 소유만 바뀌면 그래프 노드와 doc 행만 지운다.
+
+    슬롯은 남는 청크 원본을 따라 남는다.
+    """
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _seed_write(env, lambda: env.docs.upsert_source("n4", "본문 n4", {"pack_id": PACK}))
+        live = _live(env)
+        assert "n4" in live["chunks"] and "n4" in live["vec_ids"] and "n4" in live["nodes"], "전제"
+        _set_source_metadata(env, "n4", json.dumps({"pack_id": OTHER}))
+        kept = _source_and_slot(env, "n4")
+
+        events, handler = _capture(env)
+        _run_logged(env, live, set(live["nodes"]) - {"n4"}, set(live["chunks"]) - {"n4"}, events, handler)
+        assert _hold_warnings(events, "n4") == [f"마감 보류({PACK}) chunk/n4 reason=owner_conflict"], events
+        assert _reasons(events, "n4") == ["owner_conflict"], events
+        assert "n4" not in _graph_ids(env) and _doc_spaces(env, "n4") == set(), "빠진 노드를 지우지 않았다"
+        assert _source_and_slot(env, "n4") == kept, "남는 청크 원본이나 그 슬롯이 바뀌었다"
+        assert _ownerless(env) == set(), f"소유 행 없는 벡터가 생겼다: {_ownerless(env)}"
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_input_node_hold_takes_precedence_over_the_source_owner_hold(tmp_path, monkeypatch, layout):
+    """입력 노드 보류 id 는 원본 소유가 바뀌어도 `input_node_missing` 경고 하나만 받고 원본과 슬롯이 남는다."""
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _seed_write(env, lambda: env.docs.upsert_source("n4", "본문 n4", {"pack_id": PACK}))
+        live = _live(env)
+        assert "n4" in live["chunks"] and "n4" in live["vec_ids"] and "n4" in live["nodes"], "전제"
+        _take_node_row(env, "n4")
+        _set_source_metadata(env, "n4", json.dumps({"pack_id": OTHER}))
+        kept = _source_and_slot(env, "n4")
+
+        events, handler = _capture(env)
+        _run_logged(env, live, set(live["nodes"]), set(live["chunks"]) - {"n4"}, events, handler)
+        assert _reasons(events, "n4") == ["input_node_missing"], events
+        assert _source_and_slot(env, "n4") == kept, "입력 노드 보류 id 의 원본이나 슬롯이 바뀌었다"
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_malformed_json_sources_do_not_stop_the_finalize(tmp_path, monkeypatch, layout):
+    """유효하지 않은 JSON 메타데이터의 원본이 있어도 마감은 예외 없이 끝나고 그 원본과 슬롯을 바꾸지 않는다.
+
+    c3 은 스냅샷 뒤 손상된 청크 후보라 `owner_unreadable` 로 보류한다. c5 는 스냅샷 전에 손상돼 청크 후보가
+    아니고 벡터 고아 후보로만 들어온다. 현재 원본 행이 있으므로 경고 없이 슬롯이 남는다.
+    """
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _set_source_metadata(env, "c5", "{bad")
+        live = _live(env)
+        assert "c5" not in live["chunks"] and "c5" in live["vec_ids"] and "c3" in live["chunks"], "전제"
+        _set_source_metadata(env, "c3", "{bad")
+        kept = {i: _source_and_slot(env, i) for i in ("c3", "c5")}
+        nodes, chunks = set(live["nodes"]), set(live["chunks"]) - {"c3", "c8"}
+
+        events, handler = _capture(env)
+        res = _run_logged(env, live, nodes, chunks, events, handler)
+        assert _hold_warnings(events, "c3") == [f"마감 보류({PACK}) chunk/c3 reason=owner_unreadable"], events
+        assert _reasons(events, "c5") == [], events
+        assert {i: _source_and_slot(env, i) for i in ("c3", "c5")} == kept, "손상 원본이나 그 슬롯이 바뀌었다"
+        assert "c8" not in (_source_ids(env) | _vector_ids(env)), "정상 청크를 지우지 않았다"
+        assert res["chunk_del"] == 1, res
+    finally:
+        env.close()
+
+
+def test_deep_owned_source_metadata_is_not_held(tmp_path, monkeypatch):
+    """원본 판정은 그래프 판정의 깊이 여유를 쓰지 않는다. 가드와 같은 해석기가 읽는 깊은 정상 원본은 지운다."""
+    env = _Env("five", tmp_path / "five", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        saved = sys.getrecursionlimit()
+        limit = _stack_now() + _LOW_LIMIT_SPAN
+        raw = json.dumps({"pack_id": PACK, "deep": _nested_list(_LOW_LIMIT_SPAN - 60)})
+        _set_source_metadata(env, "c3", raw)
+        sys.setrecursionlimit(limit)
+        try:
+            assert pack_load._readable_props(raw) is None, "전제: 깊이 여유를 쓰면 해석 실패로 본다"
+            hold, kept = pack_load._finalize_source_hold(env.docs, PACK, {"c3"}, set())
+        finally:
+            sys.setrecursionlimit(saved)
+        assert (hold, kept) == ({}, set())
+    finally:
+        env.close()
+
+
+def test_source_hold_reads_pg_jsonb_types_with_the_owner_predicate():
+    """실제 PostgreSQL 에서 해석기와 SQL 술어가 갈리는 메타데이터는 보류하고 정상 소유 행은 지운다.
+
+    JSONB 문자열 스칼라는 드라이버가 `str` 로 넘겨 해석기는 객체로 읽지만 술어는 비소유로 본다.
+    `1e-400` 은 드라이버 값이 0.0 이라 해석기는 `source` 로 대체하지만 술어는 0 이 아닌 수로 본다.
+    """
+    import os
+    import uuid
+
+    url = os.environ.get("OPENCRAB_PG_TEST_URL")
+    if not url:
+        pytest.skip("OPENCRAB_PG_TEST_URL not set — PG store tests skipped")
+    from sqlalchemy import create_engine, text
+
+    from opencrab.stores.pg_doc_store import PgDocStore
+
+    engine = create_engine(url)
+    schema = f"t{uuid.uuid4().hex[:12]}_762"
+    store = PgDocStore(engine, schema=schema)
+    rows = {
+        "s_ok": f'{{"pack_id": "{PACK}"}}',
+        "s_str": json.dumps(json.dumps({"pack_id": PACK})),
+        "s_num": f'{{"pack_id": 1e-400, "source": "{PACK}"}}',
+        "s_null": "null",
+        "s_other": f'{{"pack_id": "{OTHER}"}}',
+    }
+    try:
+        with engine.begin() as conn:
+            for source_id, metadata in rows.items():
+                conn.execute(text(
+                    f'INSERT INTO "{schema}".doc_sources(source_id, text, metadata, ingested_at) '
+                    "VALUES (:sid, '', CAST(:meta AS jsonb), now())"), {"sid": source_id, "meta": metadata})
+        hold, kept = pack_load._finalize_source_hold(store, PACK, set(rows), {"s_ok", "s_other"})
+        assert hold == {"s_str": "owner_unreadable", "s_num": "owner_unreadable",
+                        "s_null": "owner_conflict", "s_other": "owner_conflict"}
+        assert kept == set(hold)
+    finally:
+        store.close()
+        with engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        engine.dispose()

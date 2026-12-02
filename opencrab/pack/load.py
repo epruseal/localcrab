@@ -2616,16 +2616,23 @@ def _same_pack_source(docs, source_id: str, pack_name: str) -> bool:
     metadata = record.get("metadata")
     if not isinstance(metadata, dict):
         raise RuntimeError("doc source metadata is malformed for vector collision protection")
+    return _source_owner(metadata) == pack_name
+
+
+def _source_owner(metadata: Mapping) -> str | None:
+    """해석된 청크 원본 메타데이터의 소유 팩. 소유 팩이 없으면 `None`.
+
+    `pack_id` 가 비어 있지 않은 문자열이면 그 값이다. `pack_id` 가 없거나 `null`, `false`,
+    `""`, 숫자 0 이면 문자열 `source` 다. 그 밖의 값에는 소유 팩이 없다. 단일 모드 원본
+    가드(`_require_owner`)와 `_doc_owner_pred` 의 스칼라 판정이 쓰는 규칙이다.
+    """
     pack_id = metadata.get("pack_id")
-    if isinstance(pack_id, str):
-        if pack_id:
-            return pack_id == pack_name
-        return isinstance(metadata.get("source"), str) and metadata["source"] == pack_name
-    if pack_id is None or pack_id is False:
-        return isinstance(metadata.get("source"), str) and metadata["source"] == pack_name
-    if isinstance(pack_id, (int, float)) and not isinstance(pack_id, bool) and pack_id == 0:
-        return isinstance(metadata.get("source"), str) and metadata["source"] == pack_name
-    return False
+    if isinstance(pack_id, str) and pack_id:
+        return pack_id
+    absent = pack_id is None or pack_id is False or pack_id == "" or (
+        isinstance(pack_id, (int, float)) and not isinstance(pack_id, bool) and pack_id == 0)
+    source = metadata.get("source")
+    return source if absent and isinstance(source, str) else None
 
 
 def _require_bound_principal():
@@ -4346,6 +4353,50 @@ def _current_source_ids(docs, ids) -> set[str]:
     return found
 
 
+def _finalize_source_hold(docs, pack_name: str, chunk_ids: set[str],
+                          orphan_ids: set[str]) -> tuple[dict[str, str], set[str]]:
+    """청크 원본의 현재 소유를 지우기 전에 다시 판정한다(#762). 반환은 `(hold, kept)` 다.
+
+    `hold` 는 `chunk_ids` 가운데 원본 삭제에서 뺄 id 와 사유 코드다. 현재 원본 행이 있는 후보는
+    두 판독기가 모두 요청 팩 소유로 볼 때만 지운다. 하나는 단일 모드 원본 가드와 같은 해석기
+    (`decode_properties`)와 `_source_owner` 규칙이고, 다른 하나는 스냅샷이 쓴 SQL 술어
+    (`_doc_owner_pred`)다. 해석 실패나 두 판독기의 불일치는 `owner_unreadable`, 둘 다 요청 팩
+    소유가 아니면 `owner_conflict` 다. 현재 원본 행이 없는 후보는 판정하지 않는다.
+    `kept` 는 이번 실행이 지우지 않는 현재 원본 행의 id 다. `hold` 와, `chunk_ids` 가 아닌
+    `orphan_ids` 가운데 원본 행이 있는 id 다. 슬롯은 그 원본을 따라 남는다.
+    계약: `docs/pack-contract-layer.md` 6-2절.
+    """
+    from opencrab.stores._graph_common import decode_properties
+
+    owned = _doc_owner_pred(docs._dialect)
+    if docs._dialect.name == "sqlite":
+        # 결과 열의 AND 는 유효하지 않은 JSON 에서 오류를 낸다. CASE 로 그 행을 거짓으로 접는다.
+        owned = f"(CASE WHEN {json_valid_expr('metadata')} THEN {owned} ELSE 0 END)"
+    hold: dict[str, str] = {}
+    for batch in _batched(sorted(chunk_ids)):
+        names, params = _in_names("sid", batch)
+        for row in docs._fetch_all(
+            f"SELECT source_id, metadata, {owned} AS owned FROM {docs._table('doc_sources')} "
+            f"WHERE source_id IN ({names})",
+            {**params, "pack": pack_name},
+        ):
+            source_id = docs._row_get(row, "source_id")
+            sql_owned = bool(docs._row_get(row, "owned"))  # SQL NULL 은 거짓이다.
+            try:
+                metadata, corrupted = decode_properties(docs._row_get(row, "metadata"))
+            except Exception:
+                corrupted = True
+            if corrupted:
+                hold[source_id] = "owner_unreadable"
+                continue
+            parsed_owned = _source_owner(metadata) == pack_name
+            if parsed_owned and sql_owned:
+                continue
+            hold[source_id] = "owner_unreadable" if parsed_owned or sql_owned else "owner_conflict"
+    orphans = orphan_ids - chunk_ids
+    return hold, set(hold) | (_current_source_ids(docs, orphans) if orphans else set())
+
+
 def _finalize_protection(graph, docs, pack_name: str, live_nodes: dict, node_candidates: set[str],
                          doc_candidates: set[str], input_chunks: set[str],
                          current: dict) -> dict[str, tuple[str, str]]:
@@ -4458,7 +4509,10 @@ def incremental_finalize(
     삭제에서 모두 뺀다. 재판정 시점에 남는 id 의 슬롯은 두 벡터 삭제가 남긴다.
     입력 노드 id 인데 현재 그래프 행이 없는 청크 후보는 `reason=input_node_missing` 경고를 남기고
     원본과 슬롯을 모두 남긴다. 입력 청크 id 인데 현재 원본 행이 없는 노드 후보는
-    `reason=input_chunk_missing` 으로 보호한다.
+    `reason=input_chunk_missing` 으로 보호한다. 청크 후보의 현재 원본 행은 해석기와 SQL 소유
+    술어가 모두 요청 팩 소유로 볼 때만 지운다. 그렇지 않으면 `reason=owner_unreadable` 이나
+    `reason=owner_conflict` 경고를 남기고 원본과 슬롯을 남긴다(#762). 현재 원본 행이 있는 비청크
+    벡터 고아의 슬롯도 남긴다.
     이 보존은 이번 실행 밖의 작성자가 재판정이 읽은 원본과 그래프 행을 재판정부터, 이 팩 벡터 행을
     스냅샷부터 마감 끝까지 바꾸지 않는다는 전제(모든 작성자가 운영 쓰기 잠금을 지킨다)에서 성립한다.
     순서, 사유 코드, 전제는 6-2절에 있다.
@@ -4548,8 +4602,9 @@ def incremental_finalize(
     # 두 벡터 삭제, 그래프 노드 삭제에서 모두 빠진다. `remaining` 은 재판정 시점에 남는 id 다
     # (현재 그래프 행 가운데 노드 삭제 대상이 아닌 id). 슬롯은 남는 소유 행을 따라 남으므로
     # (6-2절 공유 id) 두 벡터 삭제 목록이 함께 뺀다(#724). 노드 삭제 대상의 doc 삭제만 실패하면
-    # 그 그래프 행은 남지만 `remaining` 에 들지 않는다. 그 id 가 입력 청크 id 가 아니면 고아
-    # 정리가 슬롯을 지우고, 입력 청크 id 이면 고아 후보가 아니므로 슬롯이 남는다(6-1절).
+    # 그 그래프 행은 남지만 `remaining` 에 들지 않는다. 그 id 가 입력 청크 id 가 아니고 이번에
+    # 남는 원본 행도 없으면 고아 정리가 슬롯을 지운다. 입력 청크 id 이면 고아 후보가 아니고, 남는
+    # 원본 행이 있으면 `remaining` 에 들므로(#762) 슬롯이 남는다(6-1절).
     # 안전핀 비율은 위에서 판정 전 후보로 이미 계산했다.
     vec_orphan_candidates = live_vecids - (bypack_node_ids | bypack_chunk_ids)
     current = _current_graph_rows(
@@ -4570,6 +4625,14 @@ def incremental_finalize(
     held = {i for i in chunk_del_candidates if i in bypack_node_ids and i not in current}
     for source_id in sorted(held):
         log.warning("마감 보류(%s) chunk/%s reason=input_node_missing", pack_name, source_id)
+    # 보류: 스냅샷 뒤 소유가 바뀌거나 판정할 수 없게 된 청크 원본(#762). 원본은 지우지 않고, 그 id 와
+    # 현재 원본 행이 있는 비청크 벡터 고아는 남는 id 에 넣어 두 벡터 삭제에서 뺀다. 슬롯은 남는
+    # 원본을 따라 남는다.
+    source_hold, source_kept = _finalize_source_hold(
+        docs, pack_name, chunk_del_candidates - held, vec_orphan_candidates)
+    for source_id in sorted(source_hold):
+        log.warning("마감 보류(%s) chunk/%s reason=%s", pack_name, source_id, source_hold[source_id])
+    remaining |= source_kept
 
     # ── doc 축 정리: 후보 노드의 모든 space 행을 그래프 노드보다 먼저 지운다(#636) ──
     # load_nodes_incremental 의 F4-c 가 매 증분 실시간으로 대부분 정리하지만,
@@ -4708,7 +4771,7 @@ def incremental_finalize(
             "다음 증분이 다시 시도한다(#636)", pack_name, node_deferred)
 
     # ── 청크 삭제 (delete_pack과 동일 배치 패턴): 벡터를 다 지운 청크만 ──────
-    chunk_targets = chunk_del_candidates - held
+    chunk_targets = chunk_del_candidates - held - set(source_hold)
     chunk_del_list = [
         i for i in chunk_targets if not (keep_owners or i in vec_failed)
     ]
