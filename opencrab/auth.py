@@ -645,7 +645,7 @@ def require_local_principal() -> Principal:
             raise RuntimeError(
                 "Could not open the SQL store. This is not a missing bootstrap -- "
                 "the database exists (or is remote) but did not connect. Check the "
-                "preceding 'SQL store unavailable' log line for the driver error, "
+                "preceding 'SQL store unavailable' log line for the failure code and exception type, "
                 "then the file permissions or the PostgreSQL connection settings."
             )
 

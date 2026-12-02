@@ -195,6 +195,81 @@ def test_lock_held_in_another_data_dir_does_not_affect_construction(tmp_path, sh
         store.close()
 
 
+@pytest.mark.parametrize("phase,provided", [
+    ("engine", False), ("connect", False), ("probe", False), ("ddl", False),
+    ("connect", True), ("probe", True), ("ddl", True),
+])
+def test_sql_connect_failure_log_withholds_exception_details(monkeypatch, caplog, phase, provided):
+    import logging
+    from unittest.mock import MagicMock
+
+    import sqlalchemy
+    from sqlalchemy.exc import StatementError
+
+    from opencrab.stores import sql_store as store_mod
+    from opencrab.stores.sql_store import SQLStore
+
+    monkeypatch.setattr(store_mod, "enable_sqlite_fk", lambda engine: None)
+    sentinels = ("SQL_SENTINEL", "BIND_SENTINEL", "TOKEN_HASH_SENTINEL")
+    error = StatementError(
+        sentinels[2], f"SELECT {sentinels[0]}", {"secret": sentinels[1]}, RuntimeError(sentinels[2])
+    )
+    engine = MagicMock()
+    engine.url = sqlalchemy.engine.make_url("sqlite:///:memory:")
+    connection = engine.connect.return_value.__enter__.return_value
+    create = MagicMock(return_value=engine)
+    monkeypatch.setattr(sqlalchemy, "create_engine", create)
+    if phase == "engine":
+        create.side_effect = error
+    elif phase == "connect":
+        engine.connect.side_effect = error
+    elif phase == "probe":
+        connection.execute.side_effect = error
+    else:
+        monkeypatch.setattr(SQLStore, "_create_tables", MagicMock(side_effect=error))
+
+    with caplog.at_level(logging.DEBUG, logger="opencrab.stores.sql_store"):
+        store = SQLStore("sqlite:///:memory:", engine=engine if provided else None)
+    try:
+        assert store.available is False
+        engine.dispose.assert_not_called()
+        warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        record = warnings[0]
+        assert record.getMessage() == "SQL store unavailable (reason=connect_failed, exception=StatementError)"
+        assert record.exc_info is None
+        for sentinel in sentinels:
+            assert sentinel not in caplog.text
+            assert sentinel not in repr(record.__dict__)
+    finally:
+        store.close()
+    assert engine.dispose.call_count == int(not provided and phase != "engine")
+
+
+@pytest.mark.parametrize("provided", [False, True], ids=["owned", "provided"])
+@pytest.mark.parametrize("interrupted", [False, True], ids=["lock-timeout", "interrupt"])
+def test_sql_connect_preserves_exception_identity_and_cleanup(monkeypatch, provided, interrupted):
+    from unittest.mock import MagicMock
+
+    import sqlalchemy
+
+    from opencrab.locking import StoreBootstrapLockTimeoutError
+    from opencrab.stores import sql_store as store_mod
+    from opencrab.stores.sql_store import SQLStore
+
+    monkeypatch.setattr(store_mod, "enable_sqlite_fk", lambda engine: None)
+    error = KeyboardInterrupt() if interrupted else StoreBootstrapLockTimeoutError("injected timeout")
+    engine = MagicMock()
+    engine.url = sqlalchemy.engine.make_url("sqlite:///:memory:")
+    monkeypatch.setattr(sqlalchemy, "create_engine", MagicMock(return_value=engine))
+    monkeypatch.setattr(SQLStore, "_create_tables", MagicMock(side_effect=error))
+
+    with pytest.raises(type(error)) as caught:
+        SQLStore("sqlite:///:memory:", engine=engine if provided else None)
+    assert caught.value is error
+    assert engine.dispose.call_count == int(not provided)
+
+
 # ---------------------------------------------------------------------------
 # 헬퍼 단위
 # ---------------------------------------------------------------------------
