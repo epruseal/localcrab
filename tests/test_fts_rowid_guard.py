@@ -351,6 +351,17 @@ def test_certificate_unused_without_unit_transaction(store, immediate, where):
             nbm._require_empty_rowid(conn, key)
 
 
+def test_token_source_unregisters_closed_connection(store):
+    from opencrab.stores._node_bm25_cache import TokenSource
+
+    _, shared, _ = store
+    token = TokenSource(shared.db_path, shared.new_conn)
+    conn = token._conn
+    assert conn is not None and guard.lookup(conn) is None
+    token.close()
+    assert guard.lookup(conn) is None
+
+
 def test_certificate_waits_for_open_after(store):
     docs, shared, conn = store
     with _trace(conn) as statements:

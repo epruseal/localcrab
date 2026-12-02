@@ -393,6 +393,9 @@ class _SqliteConnMixin:
                 "%s._discard_conn: close error: %s", type(self).__name__,
                 "connection_close_failed" if self._shared is not None and self._shared.safe_log_active else exc,
             )
+        from opencrab.stores import _fts_rowid_guard
+
+        _fts_rowid_guard.unregister(conn)
         if getattr(self._local, "conn", None) is conn:
             self._local.conn = None
         with self._conns_lock:

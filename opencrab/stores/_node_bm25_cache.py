@@ -171,6 +171,10 @@ class TokenSource:
         try:
             before = os.stat(self._path)
             conn = connect()
+            # 전용 읽기 연결은 보호 쓰기를 하지 않는다. 공유 팩토리의 인증 등록을 즉시 해제한다.
+            from opencrab.stores import _fts_rowid_guard
+
+            _fts_rowid_guard.unregister(conn)
             after = os.stat(self._path)
             if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
                 conn.close()
