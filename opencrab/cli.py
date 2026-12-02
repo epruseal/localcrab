@@ -912,6 +912,18 @@ def extract(
     help="Restrict the query to one or more pack IDs. May be repeated.",
 )
 @click.option(
+    "--pack-family",
+    default=None,
+    help=(
+        "Search a family of packs with one value. Members are the packs you can read "
+        "whose ID equals this value or starts with it followed by '-', '.' or '_' "
+        "('conv' takes 'conv-a', not 'convx'). Packs you cannot read never join. "
+        "Joined with --pack-id (union). Wins over --auto-pack. A family with no "
+        "readable pack returns empty results and a warning; it never widens to all "
+        "your packs. Must not end with '-', '.' or '_'."
+    ),
+)
+@click.option(
     "--auto-pack",
     is_flag=True,
     default=False,
@@ -941,6 +953,7 @@ def query(
     offset: int,
     json_output: bool,
     pack_ids: tuple[str, ...],
+    pack_family: str | None,
     auto_pack: bool,
     include_unpackaged: bool,
     show_pack: bool,
@@ -952,7 +965,17 @@ def query(
     from opencrab.ontology.query import HybridQuery
     from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
     from opencrab.services import result_caps
-    from opencrab.services.pack_selection import cli_warning_text, resolve_packs
+    from opencrab.services.pack_selection import (
+        cli_warning_text,
+        resolve_packs,
+        validate_pack_family,
+    )
+
+    # #585: a bad family name is a usage error, before any store is opened.
+    try:
+        pack_family = validate_pack_family(pack_family)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--pack-family") from exc
 
     # #147: CLI query is a read entry point like the MCP/REST ones and must
     # derive its filter from the same readable-pack scope -- previously this
@@ -998,6 +1021,7 @@ def query(
         principal=principal,
         hybrid=hybrid,
         spaces=space_filter,
+        pack_family=pack_family,
     )
     effective_pack_ids = selection.effective_pack_ids
     selected_packs = selection.selected_packs
@@ -1053,6 +1077,8 @@ def query(
             "total": len(results),
             "results": result_dicts,
         }
+        if selection.pack_family is not None:
+            envelope["pack_filter"]["pack_family"] = selection.pack_family
         envelope = result_caps.apply_response_budget(
             envelope,
             offset=offset,

@@ -657,11 +657,14 @@ class TestOntologyQueryDescription:
 
         return TOOL_SCHEMAS["ontology_query"]["description"]
 
-    def test_description_does_not_contain_the_substring_pack(self):
-        # ``tool_search`` matches descriptions by a case-insensitive substring.
-        # A "pack" here moves the tool into the description-match group of
-        # the query "pack" (tests/test_tool_catalog_search.py).
-        assert "pack" not in self._description().lower()
+    def test_description_states_the_pack_family_behavior(self):
+        # #585: clients read this description, not the README, so it states the
+        # pack_family rule. This puts the tool in the description-match group
+        # of the tool_search query "pack" (tests/test_tool_catalog_search.py).
+        text = self._description()
+        for token in ("pack_family", "'-', '.' or '_'", "you can read",
+                      "joined with pack_ids", "empty", "never widens"):
+            assert token in text
 
     @pytest.mark.parametrize(
         "token",

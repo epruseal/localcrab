@@ -44,6 +44,15 @@ AUTO_PACK_PROBE_COVERAGE = "auto_pack_probe_coverage"
 AUTO_PACK_PROBE_SLOW = "auto_pack_probe_slow"
 # The warning text of ``_node_bm25_sqlite.SLOW_WARNING`` starts with this prefix.
 PROBE_LATENCY_PREFIX = "BM25 latency over budget"
+# #585: the caller named a pack family and auto_pack is ignored.
+PACK_FAMILY_OVERRIDE_AUTO = "pack_family_override_auto"
+# #585: the named family has no pack the caller can read. Members come from the
+# read scope only, so this reads the same whether or not someone else's private
+# pack uses the prefix (#143 invariant 7).
+PACK_FAMILY_EMPTY = "pack_family_empty"
+# #585: a family member is the family name itself or the name followed by one of
+# these characters. Without a boundary, "proj" would also take "project-x".
+PACK_FAMILY_SEPARATORS = ("-", ".", "_")
 
 
 @dataclass(frozen=True)
@@ -71,6 +80,45 @@ class PackSelection:
     # actually happened from one place instead of hardcoding False in three
     # response builders.
     include_unpackaged_effective: bool = False
+    # #585: the validated pack_family the caller gave, or None.
+    pack_family: str | None = None
+    # #585: True when pack_family was given and no readable pack belongs to it,
+    # whatever pack_ids added. REST skips its whole-scope keyword fallback then:
+    # the caller named a family to narrow the search, not to widen it.
+    family_matched_nothing: bool = False
+
+
+def validate_pack_family(value: Any) -> str | None:
+    """Return ``value`` when it is a usable pack family name, or None for "not given".
+
+    ``None`` (omitted or explicit JSON null) means "not given". Any other value
+    must be a non-empty string whose last character is not a separator. There is
+    no pack id format check: ids made from titles may hold non-ASCII letters, and
+    a name that matches no id simply has no members. The message names only the
+    input rule, never a pack.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ValueError("pack_family must be a non-empty string")
+    if value.endswith(PACK_FAMILY_SEPARATORS):
+        raise ValueError("pack_family must not end with '-', '.' or '_'")
+    return value
+
+
+def family_members(scope: frozenset[str], family: str) -> list[str]:
+    """The packs in ``scope`` that belong to ``family``, sorted.
+
+    A pack belongs when its id equals ``family`` or starts with ``family``
+    followed by a separator. Only ``scope`` is read, so a pack outside the
+    caller's read scope can never become a member.
+    """
+    return sorted(
+        pack_id
+        for pack_id in scope
+        if pack_id == family
+        or (pack_id.startswith(family) and pack_id[len(family)] in PACK_FAMILY_SEPARATORS)
+    )
 
 
 @observed("selection")
@@ -87,6 +135,7 @@ def resolve_packs(
     principal: Any,
     hybrid: Any = None,
     spaces: list[str] | None = None,
+    pack_family: str | None = None,
 ) -> PackSelection:
     """Resolve the effective pack filter shared by the MCP/REST/CLI query paths.
 
@@ -120,6 +169,15 @@ def resolve_packs(
     question uses can still be selected if its own data contains that noun.
     Passing ``hybrid=None`` (the default) skips this fallback entirely and
     reproduces the pre-#400 behaviour exactly.
+
+    ``pack_family`` (#585) names a family of packs (see ``family_members``).
+    Its members join ``pack_ids`` before the scope intersection, so the
+    result equals a query that lists the same members in ``pack_ids``. A
+    named family counts as an explicit choice even with no member: auto_pack
+    stays off, and when nothing else is named the effective list is empty
+    (search nothing), not the whole scope. An invalid value raises
+    ``ValueError`` whatever ``raise_on_error`` is; callers validate first with
+    ``validate_pack_family`` to answer with their own error shape.
     """
     from opencrab.ontology.pack_registry import (
         _choose_by_content_with_warnings,
@@ -135,17 +193,31 @@ def resolve_packs(
     # resurrect auto_pack exactly when every requested id fell outside the
     # scope -- silently answering a different question than the one asked,
     # out of packs the caller did not name.
-    requested_explicit = bool(pack_ids)
+    family = validate_pack_family(pack_family)
+    members = family_members(scope, family) if family is not None else []
+    requested_explicit = bool(pack_ids) or family is not None
 
-    effective, dropped_any = narrow(scope, pack_ids)
+    requested = list(pack_ids or []) + members
+    if family is not None and not requested:
+        # #585: an empty family searches nothing. narrow() reads an empty
+        # request as "the whole scope", which is the meaning of pack_ids=[]
+        # and must not leak into a family that matched nothing.
+        effective, dropped_any = [], False
+    else:
+        effective, dropped_any = narrow(scope, requested)
     selected_packs: list[dict[str, Any]] = []
     warnings: list[PackWarning] = []
 
     if dropped_any:
         warnings.append(PackWarning(PACK_IDS_OUT_OF_SCOPE))
+    if family is not None and not members:
+        warnings.append(PackWarning(PACK_FAMILY_EMPTY))
 
     if requested_explicit and auto_pack:
-        warnings.append(PackWarning(PACK_IDS_OVERRIDE_AUTO))
+        if pack_ids:
+            warnings.append(PackWarning(PACK_IDS_OVERRIDE_AUTO))
+        if family is not None:
+            warnings.append(PackWarning(PACK_FAMILY_OVERRIDE_AUTO))
         auto_pack = False
 
     if auto_pack:
@@ -237,7 +309,10 @@ def resolve_packs(
     if include_unpackaged:
         warnings.append(PackWarning(INCLUDE_UNPACKAGED_NOOP))
 
-    return PackSelection(effective, selected_packs, warnings, auto_pack, False)
+    return PackSelection(
+        effective, selected_packs, warnings, auto_pack, False, family,
+        family is not None and not members,
+    )
 
 
 # --- Interface adapters: code -> wording (channel is the caller's concern) ---
@@ -268,6 +343,8 @@ _MCP_WARNINGS = {
         "auto_pack content probe ran past its latency budget on a query with very "
         "common terms; the response may be slower than the documented limit"
     ),
+    PACK_FAMILY_OVERRIDE_AUTO: "pack_family provided; ignoring auto_pack",
+    PACK_FAMILY_EMPTY: "pack_family matched no packs you can read",
 }
 
 _CLI_WARNINGS = {
@@ -290,6 +367,8 @@ _CLI_WARNINGS = {
         "with very common terms; the response may be slower than the documented "
         "limit."
     ),
+    PACK_FAMILY_OVERRIDE_AUTO: "warning: --pack-family provided; ignoring --auto-pack.",
+    PACK_FAMILY_EMPTY: "warning: --pack-family matched no packs you can read.",
 }
 
 

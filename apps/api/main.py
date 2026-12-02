@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, Field, StrictInt, StrictStr, field_validator
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(REPO_ROOT / "apps" / ".env", override=False)
@@ -32,7 +32,11 @@ from opencrab.ontology.impact import ImpactEngine
 from opencrab.ontology.query import HybridQuery
 from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
 from opencrab.pack.write_gate import reject_boundary_identity
-from opencrab.services.pack_selection import mcp_warning_text, resolve_packs
+from opencrab.services.pack_selection import (
+    mcp_warning_text,
+    resolve_packs,
+    validate_pack_family,
+)
 from opencrab.stores.factory import (
     make_doc_store,
     make_graph_store,
@@ -66,8 +70,26 @@ class QueryRequest(BaseModel):
     offset: StrictInt = Field(default=0, ge=0, description="Start index in the fixed result window.")
     graph_depth: int = Field(default=1, ge=1, le=4, description="Neighborhood expansion depth.")
     pack_ids: list[str] | None = Field(default=None, description="Restrict search to these content packs.")
+    pack_family: StrictStr | None = Field(
+        default=None,
+        description=(
+            "Search a family of packs with one value. Members are the packs you can read "
+            "whose id equals this value or starts with it followed by '-', '.' or '_' "
+            "(\"conv\" takes \"conv-a\", not \"convx\"). Packs you cannot read never join. "
+            "Joined with pack_ids (union). Wins over auto_pack. A family with no readable "
+            "pack returns empty results and a warning; it never widens to all your packs, "
+            "and the keyword fallback does not run. Null is the same as omission. Must not "
+            "end with '-', '.' or '_'. (#585)"
+        ),
+    )
     auto_pack: bool = Field(default=False, description="Auto-select the best-matching pack for the question.")
     include_unpackaged: bool = Field(default=False, description=("IGNORED (#147). Reads are always scoped to the packs you can read; data belonging to no pack is outside every scope. Passing true returns a warning, not unpackaged rows."))
+
+    @field_validator("pack_family")
+    @classmethod
+    def _check_pack_family(cls, value: str | None) -> str | None:
+        # #585: the same rule as MCP; a ValueError here becomes a 422 response.
+        return validate_pack_family(value)
 
 
 class ImpactRequest(BaseModel):
@@ -762,6 +784,7 @@ def query_ontology(
         principal=auth.principal,
         hybrid=ctx.hybrid,
         spaces=payload.spaces,
+        pack_family=payload.pack_family,
     )
 
     outcome = ctx.hybrid.query(
@@ -776,7 +799,10 @@ def query_ontology(
     results = primary_results[payload.offset:payload.limit]
 
     keyword_fallback: list[dict[str, Any]] = []
-    if not primary_results:
+    # #585: a named family that matched no readable pack gets no whole-scope
+    # fallback, even when pack_ids added packs to search. A family with members
+    # keeps the fallback, the same as pack_ids naming the same packs.
+    if not primary_results and not selection.family_matched_nothing:
         # #147: the CALLER'S FULL readable scope, not selection.effective_pack_ids.
         # This fallback only fires when the primary (pack-filtered) search came
         # up empty, and its job is to widen the search -- narrowing it to the
@@ -795,6 +821,8 @@ def query_ontology(
         "auto_pack": selection.auto_pack_active,
         "include_unpackaged": selection.include_unpackaged_effective,
     }
+    if selection.pack_family is not None:
+        pack_filter["pack_family"] = selection.pack_family
     if selection.warnings:
         pack_filter["warnings"] = [mcp_warning_text(w) for w in selection.warnings]
 

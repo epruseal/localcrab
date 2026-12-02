@@ -119,6 +119,11 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("scripts/search_faults.py", "_actor_writer"): "fault injection harness, isolated scenario copy",
     ("scripts/search_faults.py", "sc_d2"): "fault injection harness, isolated scenario copy",
     ("scripts/search_faults.py", "sc_r1"): "fault injection harness, isolated scenario copy",
+    # #585: the latency benchmark builds a synthetic DB in a directory it creates
+    # (build refuses an existing directory) and never opens the live stores.
+    ("scripts/qa/bench_pack_family.py", "_write_nodes"): (
+        "#585 benchmark; writes synthetic rows into its own new temporary DB only"
+    ),
     ("scripts/seed_ontology.py", "seed"): "operator seeding tool, binds a principal",
     ("scripts/import_obsidian_vault.py", "_import_vault_unlocked"): (
         "operator import tool, binds a principal"
