@@ -246,6 +246,7 @@ def decode_properties(value: Any) -> tuple[dict[str, Any], bool]:
     (identity preserved, no defensive copy) with ``corrupted=False``.
     Anything else is validated through ``parse_properties_object`` -- no new
     parsing logic, reusing the parser already used at write time.
+    디코더나 후속 검증이 재귀 한도를 넘으면 기존 손상 반환을 사용한다.
     """
     if value is None:
         # properties/metadata 컬럼은 SQLite와 PG 양쪽 다 NOT NULL DEFAULT '{}'다
@@ -259,7 +260,7 @@ def decode_properties(value: Any) -> tuple[dict[str, Any], bool]:
         return value, False
     try:
         return parse_properties_object(value), False
-    except GraphPropertyValidationError:
+    except (GraphPropertyValidationError, RecursionError):
         return {}, True
 
 
