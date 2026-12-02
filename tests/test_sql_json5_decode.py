@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
+import types
 
 import pytest
 
+from opencrab.stores import local_sql_doc_store
 from opencrab.stores._sql_dialect import sqlite_json5_valid_supported
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
@@ -41,6 +44,18 @@ def _set_raw_metadata(store: LocalSQLDocStore, source_id: str, raw: str) -> None
     store._conn.commit()
 
 
+@pytest.fixture(autouse=True)
+def _default_int_digit_limit():
+    # big-0 행은 파이썬 기본 정수 자릿수 한도에 기댄다. PYTHONINTMAXSTRDIGITS가
+    # 다른 값이어도 같은 결과가 나오도록 한도를 기본값으로 고정하고 복원한다.
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        yield
+    finally:
+        sys.set_int_max_str_digits(previous)
+
+
 @pytest.fixture()
 def doc_store(tmp_path):
     store = LocalSQLDocStore(str(tmp_path / "doc.db"))
@@ -55,7 +70,7 @@ def doc_store(tmp_path):
 
 
 def test_sqlite_selects_every_unreadable_fixture_row(doc_store):
-    # 시험의 전제: 세 행 모두 SQL 선별을 통과하고 파이썬 디코드는 실패한다.
+    # 시험의 전제: 디코드에 실패하는 픽스처 행 모두가 SQL 선별을 통과하고 파이썬 디코드는 실패한다.
     pack_expr = doc_store._dialect.json_truthy_text("metadata", "pack_id")
     for sid, raw in _UNREADABLE_META.items():
         row = doc_store._conn.execute(
@@ -116,3 +131,32 @@ def test_keyword_search_without_unreadable_rows_logs_nothing(tmp_path, caplog):
     assert [hit["metadata"] for hit in hits] == [_OK_META]
     assert [hit["metadata"] for hit in per_pack["packA"]] == [_OK_META]
     assert _warnings(caplog, "reason=metadata_unreadable") == []
+
+
+def test_keyword_search_skips_a_row_whose_decode_overflows_the_stack(
+        tmp_path, caplog, monkeypatch):
+    # SQLite가 받는 깊이에서 json.loads는 보통 스택에서 RecursionError를 내지 않는다.
+    # 깊은 호출 스택에서 나는 경우를 대역 디코더로 만든다.
+    store = LocalSQLDocStore(str(tmp_path / "doc.db"))
+    if not store.supports_keyword:
+        pytest.skip("FTS5 unavailable in this SQLite build")
+    store.upsert_source("ok-0", "keyword alpha", dict(_OK_META))
+    store.upsert_source("deep-0", "keyword deep", {"pack_id": "packA", "node_id": "n-deep"})
+
+    def loads(raw):
+        if "n-deep" in raw:
+            raise RecursionError("maximum recursion depth exceeded")
+        return json.loads(raw)
+
+    monkeypatch.setattr(local_sql_doc_store, "json", types.SimpleNamespace(loads=loads))
+    try:
+        with caplog.at_level(logging.WARNING):
+            hits = store.keyword_search("keyword", pack_ids=["packA"], limit=20)
+            per_pack = store.keyword_search_per_pack(
+                "keyword", pack_ids=["packA"], per_pack_limit=20)
+    finally:
+        store.close()
+    assert [hit["source_id"] for hit in hits] == ["ok-0"]
+    assert [hit["source_id"] for hit in per_pack["packA"]] == ["ok-0"]
+    msgs = _warnings(caplog, "reason=metadata_unreadable")
+    assert len(msgs) == 2 and all("skipped=1" in m for m in msgs), msgs

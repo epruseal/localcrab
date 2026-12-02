@@ -64,10 +64,11 @@ logger = logging.getLogger(__name__)
 def _hit_metadata(raw: str | None) -> dict[str, Any] | None:
     """Decode one keyword-hit metadata cell, or return ``None`` (#763).
 
-    The WHERE clause selects rows through ``json_valid(..., 3)``, which also
-    accepts JSON5 text. ``json.loads`` rejects such text with ``ValueError``,
-    and rejects an integer longer than the digit limit too. The caller skips a
-    ``None`` row so that one unreadable row does not fail the whole search.
+    On SQLite 3.45 or later, the WHERE clause selects rows through
+    ``json_valid(..., 3)``, which also accepts JSON5 text. ``json.loads``
+    rejects such text with ``ValueError``, and rejects an integer longer than
+    the digit limit too. The caller skips a ``None`` row so that one
+    unreadable row does not fail the whole search.
     """
     if not raw:
         return {}
