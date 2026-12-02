@@ -887,6 +887,15 @@ class SqliteVecStore(_SqliteConnMixin):
                 allow_ann=self._shared is None and not self._conn.in_transaction,
             )
 
+        return self._post_filter(rows, predicate, n_results)
+
+    @staticmethod
+    def _post_filter(
+        rows: list[dict[str, Any]],
+        predicate: Callable[[dict[str, Any]], bool] | None,
+        n_results: int,
+    ) -> list[dict[str, Any]]:
+        """The first ``n_results`` rows that pass ``predicate``, in the order of ``rows``."""
         hits: list[dict[str, Any]] = []
         for row in rows:
             if predicate is not None and not predicate(row["metadata"]):
@@ -1010,8 +1019,10 @@ class SqliteVecStore(_SqliteConnMixin):
         that this path returned before #739 at the same moment. They serve the query (through
         the post-filter of ``query()``) when every attempt sees a change, when the value
         cannot be read, or when a later step (a fallback check or a repeated read) raises.
-        Only the first KNN and its completeness walk can raise to the caller, as the KNN and
-        the post-filter did before #739.
+        A repeated attempt serves the query only when it is complete or its fallback gives
+        the exact answer, and the post-filter of its rows does not raise. So a repeated read
+        never answers worse than the first attempt. Only the first KNN and its completeness
+        walk can raise to the caller, as the KNN and the post-filter did before #739.
         """
         watch = predicate is not None and not self._conn.in_transaction
         before = self._data_version() if watch else None
@@ -1027,6 +1038,10 @@ class SqliteVecStore(_SqliteConnMixin):
                     rows, calls = self._exact_knn(qvec, fetch_k, packs)
                     missed = self._may_have_missed(rows, calls, predicate, fetch_k, n_results)
                 answer = self._exact_fallback(qvec, predicate, n_results, rows, packs) if missed else rows
+                if attempt:
+                    if missed and answer is rows:
+                        return first
+                    self._post_filter(answer, predicate, n_results)
                 after = self._data_version()
                 if before is None or after is None:
                     return first

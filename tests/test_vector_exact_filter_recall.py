@@ -447,6 +447,45 @@ def test_failing_retry_returns_the_first_result(opened, monkeypatch, caplog):
     assert "code=exact_retry_failed" in caplog.text
 
 
+def _after_first_knn(monkeypatch, store, action):
+    """`store._knn`의 첫 호출이 끝난 직후에만 `action()`을 실행한다."""
+    original = store._knn
+    done = []
+
+    def knn(qvec, k, pack):
+        result = original(qvec, k, pack)
+        if not done:
+            done.append(1)
+            action()
+        return result
+
+    monkeypatch.setattr(store, "_knn", knn)
+
+
+def test_retry_rows_that_break_the_post_filter_return_the_first_result(opened, monkeypatch):
+    """재시도가 읽은 행의 메타데이터가 객체가 아니면(다른 연결이 그 사이에 넣음) 첫 시도의 결과를 낸다."""
+    rows = [("kept", "P0", "s", _at(10, 1))] + [(f"x{i}", "P0", "t", _at(20 + i, 2 + i)) for i in range(3)]
+    path, store = opened("five", "", rows)
+    _after_first_knn(monkeypatch, store,
+                     lambda: _raw_insert(path, store._table, "listmeta", "P0", _at(0.5, 6), "[]"))
+    assert _ids(store.query("Q", n_results=2, where={"space": "s"})) == ["kept"]
+
+
+def test_failing_fallback_on_retry_returns_the_first_result(opened, monkeypatch):
+    """재시도의 대체 질의가 정확한 답을 내지 못하면 그 시도의 절단 결과가 아니라 첫 시도의 결과를 낸다."""
+    rows = [(f"n{i}", "P0", "t", _at(1 + i, 1 + i)) for i in range(K_CAP - 1)]
+    rows += [("kept", "P0", "s", _at(K_CAP + 0.5, 9)), ("far", "P0", "s", _at(60, 10))]
+    path, store = opened("five", "", rows)
+
+    def push():
+        _raw_insert(path, store._table, "n_new", "P0", _at(0.5, 11),
+                    json.dumps({"pack_id": "P0", "space": "t"}))
+        _raw_insert(path, store._table, "broken", "P0", _at(170, 12), "{")
+
+    _once_before(monkeypatch, store, "_knn_matching", push)
+    assert _ids(store.query("Q", n_results=2, where={"space": "s"})) == ["kept"]
+
+
 @pytest.mark.parametrize("mode", MODES)
 def test_query_inside_a_transaction_reads_no_data_version(opened, monkeypatch, mode):
     """단일 파일 모드의 질의 스냅숏과 호출자 트랜잭션 안에서는 이미 한 읽기 상태다."""
