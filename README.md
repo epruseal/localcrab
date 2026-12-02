@@ -18,7 +18,7 @@ LocalCrab은 **로컬에서 실행하는 온톨로지 지식 서비스**입니�
 - **팩 내보내기** (선택): 구축한 그래프를 OpenCrab Pack v1 ZIP으로 내보내기 가능.
 - **단일 파일 배치** (선택, 기본 꺼짐): 다섯 SQLite 파일을 root 디렉터리 하나의 `single.db`로 합쳐 운영한다(`SINGLE_SQLITE_FILE`). 전환 절차는 [마이그레이션](#마이그레이션)에 있다.
 
-버전 1.1.0. 버전 규칙은 [Semantic Versioning 2.0.0](https://semver.org/)이고, 공개 API 범위와 버전별 저장소 배치는 [docs/migrations.md](./docs/migrations.md)에 있다.
+버전 1.2.0. 버전 규칙은 [Semantic Versioning 2.0.0](https://semver.org/)이고, 공개 API 범위와 버전별 저장소 배치는 [docs/migrations.md](./docs/migrations.md)에 있다.
 
 ---
 
@@ -233,7 +233,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | | `ontology_lever_simulate` | 레버 조정 시 하위 outcome 변화 시뮬레이션 |
 | **콘텐츠 팩** | `content_pack_list` | 적재된 팩 목록 (노드 수·타이틀) |
 | | `pack_create` | 팩 신규 생성 + 노드·엣지·텍스트 인제스트 |
-| | `pack_ingest` | 기존 팩에 노드·엣지·텍스트 추가 |
+| | `pack_ingest` | 기존 팩에 노드, 엣지, 텍스트 추가. `create_if_missing=true`이면 없는 팩을 요청한 `pack_id` 그대로 비공개로 만들고 같은 호출에서 적재. 자기 ready 팩이 이미 있으면 그 팩에 적재하고, 내용 없이 부르면 `no content provided`. 다른 소유자의 팩(삭제 대기 포함), 미완성 팩, 잘못된 id, 유효한 내용 없이 없는 팩을 요청한 호출에는 팩을 만들지 않고 아무것도 쓰지 않으며 플래그 없는 호출과 같은 응답(not-found, 다른 소유자의 공개 ready 팩은 `PACK_NOT_WRITABLE`) |
 | | `pack_publish` | 팩 가시성 설정 (소유자 전용: private / public-read / public-fork) |
 | | `pack_fork` | 공개-fork 팩의 노드·엣지·소스·벡터를 재임베딩 없이 새 팩으로 복사 |
 | | `pack_diagnose_residue` | 읽기 전용 진단: `content_pack_list`의 `node_count=0`이 데이터 유실 잔재인지 무해한 등록부 흔적인지 그래프·문서·벡터 5축을 세어 4분류로 판정 (#407) |
@@ -417,7 +417,7 @@ opencrab serve
 | `MCP_HTTP_HOST` | `127.0.0.1` | `serve --transport http`의 기본 바인드 주소(`--host`가 덮는다) |
 | `MCP_HTTP_PORT` | `8765` | `serve --transport http`의 기본 포트(`--port`가 덮는다) |
 | `MCP_SERVER_NAME` | `opencrab` | MCP `serverInfo`에 보이는 서버 이름 |
-| `MCP_SERVER_VERSION` | `1.1.0` | MCP `serverInfo`에 보이는 서버 버전 |
+| `MCP_SERVER_VERSION` | `1.2.0` | MCP `serverInfo`에 보이는 서버 버전 |
 | `NEO4J_USER`, `NEO4J_PASSWORD` | `neo4j`, `opencrab` | docker 모드 Neo4j 계정 |
 | `MONGODB_DB` | `opencrab` | docker 모드 MongoDB 데이터베이스 이름 |
 | `CHROMA_COLLECTION` | `opencrab_vectors` | `EMBEDDING_BACKEND=local`일 때 쓰는 Chroma 컬렉션 이름 |

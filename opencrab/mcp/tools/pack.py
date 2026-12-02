@@ -1175,6 +1175,401 @@ def _rank_packs(query: str, enriched: list[dict[str, Any]]) -> list[dict[str, An
     return [t[2] for t in scored]
 
 
+def _finalize_reserved_pack(
+    ctx: dict[str, Any],
+    slug: str,
+    subject_id: str,
+    title: str,
+    description: str | None,
+    *,
+    tool_name: str,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Write the anchor of a pack reserved in ``creating`` and finalize its row.
+
+    ``pack_create`` and ``pack_ingest(create_if_missing=True)`` share this
+    lifecycle (#170, #584). The function returns ``(error, [])`` when the
+    caller must stop without ingest. The error is the response to return
+    unchanged. The function returns ``(None, anchor_optional_failures)`` when
+    the row is ``ready``.
+
+    The registry rules are the ones in ``pack_create``'s docstring. The
+    function deletes the row only on an anchor identity conflict before the
+    anchor write. A later failure never deletes the row. It demotes the row
+    to ``partial``, or it leaves the row ``creating`` when the promotion
+    outcome is unknown and the anchor is confirmed. ``packs repair-registry``
+    handles that row. ``tool_name`` only sets the prefix of the operator
+    log lines.
+    """
+    from opencrab.mcp.tools import _clean_str
+    from opencrab.ontology.builder import store_write_failures, store_write_succeeded
+    from opencrab.pack.lifecycle import (
+        ANCHOR_ABSENT,
+        ANCHOR_GRAPH,
+        ANCHOR_OPTIONAL_ONLY,
+        PROBE_PRESENT,
+        anchor_verdict,
+        probe_anchor,
+    )
+    from opencrab.pack.ownership import (
+        PACK_STATUS_CREATING,
+        PACK_STATUS_READY,
+        _insert_pack,
+        anchor_node_id,
+        delete_pack_row,
+        get_pack,
+        mark_pack_partial,
+        mark_pack_ready,
+    )
+
+    graph = ctx["neo4j"]
+    docs = ctx["mongo"]
+    vector = ctx["chroma"]
+    anchor_id = anchor_node_id(slug)
+
+    # #146 P1(a): the slug is only assigned above (registry may have
+    # suffixed it on collision), so the anchor identity probe -- same
+    # _node_probes 3-way check the node/edge loops use -- has to run here,
+    # AFTER registration but BEFORE builder.add_node, so no store is ever
+    # written to when the anchor identity is already someone else's.
+    anchor_probe_reason = _node_probe_conflict(ctx, "resource", "Dataset", anchor_id, slug)
+    if anchor_probe_reason is not None:
+        # THE ONLY DELETE IN THIS FUNCTION (#170, design v4 §3.0):
+        # builder.add_node has not been called yet -- not here, not on any
+        # earlier iteration, because this is the first and only anchor
+        # write attempt this call makes -- so "no content was written for
+        # this pack_id" is proven by control flow, no probe needed. The
+        # slug was also reserved by begin_pack_creation a few lines above,
+        # in THIS call, so no other request can have written under it
+        # either. Both of those stop holding the instant builder.add_node
+        # is actually called below, which is why no later branch in this
+        # function deletes anything.
+        error_msg = _identity_reject_message("node", anchor_id, anchor_probe_reason)
+        try:
+            deleted = delete_pack_row(
+                ctx["sql"], slug, subject_id, only_status=(PACK_STATUS_CREATING,)
+            )
+        except Exception:
+            deleted = False
+        if not deleted:
+            # Delete failed outright, or matched zero rows (something else
+            # moved this row out of 'creating' between begin_pack_creation
+            # and here -- e.g. an operator's manual intervention, since no
+            # other code path touches a 'creating' row before the writer
+            # runs). Leaving it behind would strand a phantom 'creating'
+            # row forever, so demote it instead: a 'partial' row is at
+            # least visible to `packs repair-registry`'s reporting, where a
+            # stuck 'creating' row is not (repair only acts on rows older
+            # than its threshold, but reports both).
+            try:
+                mark_pack_partial(ctx["sql"], slug, subject_id)
+            except Exception:
+                logger.warning(
+                    tool_name + ": could not demote pack_id=%s after a failed "
+                    "compensating delete (identity-conflict branch)", slug,
+                )
+        return _pack_error(ctx, slug, subject_id, error_msg), []
+
+    anchor_result: dict[str, Any] | None = None
+    anchor_exc: Exception | None = None
+    try:
+        anchor_result = ctx["builder"].add_node(
+            space="resource",
+            node_type="Dataset",
+            node_id=anchor_id,
+            properties={
+                "pack_id": slug,
+                "title": _clean_str(title),
+                "description": _clean_str(description or ""),
+                "created_by": "localcrab-mcp",
+            },
+            pack_id=slug,
+            pack_anchor=True,
+        )
+    except Exception as exc:
+        anchor_exc = exc
+        # #168: `anchor_exc` also drives `graph_landed`'s value below, so
+        # this branch keeps storing the exception object itself rather than
+        # a pre-formatted string. The caller-facing text is built from it
+        # further down (see the `write_detail` assignment) via the type
+        # name only -- never str(exc). Full detail goes to the operator log
+        # here, at the point it is caught.
+        logger.error(
+            tool_name + ": anchor node write raised for pack_id=%s: %s",
+            slug, exc, exc_info=True,
+        )
+
+    # ------------------------------------------------------------------
+    # PAST THIS POINT, NOTHING IN THIS FUNCTION DELETES THE REGISTRY ROW
+    # (#170, design v4 §3.0 -- the rule is stated once, at the top of this
+    # function, and enforced here by simply never calling delete_pack_row
+    # again). Two reasons a probe-based delete would be unsafe from here
+    # on, both measured against this codebase rather than assumed:
+    #   (1) "the anchor probe came back absent" has never implied "this
+    #       pack has zero content". When this was written the standing
+    #       counterexample was load.py's chunk loader writing docs/vector
+    #       outside write_gate.authorize; #205 closed that one, but the
+    #       implication only ever held as long as EVERY writer was known
+    #       and gated, which is a property a future writer can quietly
+    #       take away without touching this file.
+    #   (2) store_write_succeeded() is fail-closed: a commit followed by a
+    #       dropped connection reads as "not landed" even when it landed,
+    #       and a slow remote graph backend can still be about to commit
+    #       after this function has already decided to act. Deleting on
+    #       that ambiguity would delete the registry row out from under a
+    #       pack whose anchor lands a moment later -- a graph ORPHAN with
+    #       no registry row, exactly the state
+    #       read_scope.assert_registry_covers_graph refuses to boot with.
+    # Every failure from here on is a 'partial' demotion instead.
+    # ------------------------------------------------------------------
+    anchor_stores = anchor_result.get("stores") if isinstance(anchor_result, dict) else None
+    # Same per-store inspection as _ingest_into_pack: add_node doesn't raise
+    # for a per-store failure, it reports "error: ..."/"unavailable" (graph)
+    # inside the returned stores map. graph is the system of record, so the
+    # positive store_write_succeeded() check is the single source of truth
+    # for whether the anchor actually landed -- not just "no error
+    # reported".
+    graph_landed = anchor_exc is None and store_write_succeeded(anchor_stores or {}, "graph")
+
+    if anchor_exc is not None:
+        # #168: the exception was already logged in full at the except site
+        # above -- this caller-facing text carries only the type name.
+        write_detail = f"anchor node write raised ({type(anchor_exc).__name__})"
+    else:
+        graph_failures = [
+            f for f in store_write_failures(anchor_stores or {}) if f.startswith("graph:")
+        ]
+        write_detail = "anchor node write did not confirm in graph: " + (
+            "; ".join(graph_failures) or "graph write did not succeed"
+        )
+
+    if not graph_landed:
+        # store_write_succeeded()'s fail-closed reading may simply be
+        # wrong -- re-probe the stores directly (the #146 follow-up's
+        # "애매한 커밋 후 재조회") before believing "not landed".
+        verdict = anchor_verdict(probe_anchor(graph, docs, vector, slug))
+        if verdict == ANCHOR_GRAPH:
+            # The ambiguous commit actually landed. Join the normal success
+            # path below exactly as if store_write_succeeded had said so
+            # the first time.
+            graph_landed = True
+        else:
+            # optional-only / absent / unverifiable all take the SAME
+            # registry action (mark_pack_partial, never delete) but must
+            # give the operator a DISTINGUISHABLE reason (design v4 §3.5).
+            if verdict == ANCHOR_OPTIONAL_ONLY:
+                probe_detail = (
+                    "re-probe found the anchor in an optional store (docs/vector) "
+                    "but NOT in graph -- by this system's definition the pack does "
+                    "not exist yet"
+                )
+            elif verdict == ANCHOR_ABSENT:
+                probe_detail = "re-probe found the anchor in no store at all"
+            else:  # ANCHOR_UNVERIFIABLE
+                probe_detail = (
+                    "the anchor's landing status could not be verified (graph "
+                    "unavailable, or the re-probe itself failed)"
+                )
+            try:
+                mark_pack_partial(ctx["sql"], slug, subject_id)
+            except Exception:
+                logger.warning(
+                    tool_name + ": could not demote pack_id=%s after an "
+                    "unconfirmed anchor write (verdict=%s)", slug, verdict,
+                )
+            return _pack_error(
+                ctx, slug, subject_id,
+                f"{write_detail}. {probe_detail}. Pack '{slug}' marked "
+                f"partial, not deleted -- see #170 design v4 §3.0.",
+            ), []
+
+    # graph_landed is True here, either from the direct check above or from
+    # the re-probe's ANCHOR_GRAPH verdict.
+    try:
+        finalized = mark_pack_ready(ctx["sql"], slug, subject_id)
+    except Exception:
+        # The registry can be briefly unreachable (locked SQLite, a dropped
+        # connection) with the graph anchor already committed. Letting that
+        # propagate would abandon the call OUTSIDE this function's response
+        # contract: the caller would get an exception instead of the
+        # assigned pack_id -- which after slug suffixing they cannot
+        # reconstruct -- while the row sits in 'creating'. Fall into the
+        # reconciliation below instead, which re-reads the row and is
+        # already written for exactly this question ("the transition's
+        # outcome is unknown, what IS the row now?"). If the UPDATE did land
+        # before the raise, the re-read sees 'ready' and this call continues
+        # normally.
+        logger.warning(
+            tool_name + ": finalizing pack_id=%s raised; reconciling", slug,
+            exc_info=True,
+        )
+        finalized = False
+
+    if not finalized:
+        # mark_pack_ready only matches a row that is STILL 'creating' and
+        # STILL owned by subject_id (see its own docstring). Reaching here
+        # therefore means either that call raised (above) or another actor
+        # moved the row -- no branch above this point deletes or reassigns
+        # it, so this function's own control flow never produces the
+        # sub-cases below (design v4 §3.5).
+        try:
+            row = get_pack(ctx["sql"], slug)
+        except Exception as exc:
+            # #168: str(exc) here would put a registry-read backend error
+            # straight into an MCP response. Full detail on the operator log.
+            logger.error(
+                tool_name + ": get_pack failed while reconciling pack_id=%s "
+                "after an anchor write: %s", slug, exc, exc_info=True,
+            )
+            return _pack_error(
+                ctx, slug, subject_id,
+                f"could not reconcile pack '{slug}' after anchor write "
+                f"({type(exc).__name__})",
+            ), []
+
+        if row is None:
+            # No delete branch in this design reaches this point (see the
+            # comment block above) -- only a manual `DELETE FROM packs` can
+            # produce it. The anchor write above may still have landed in
+            # graph, so re-register (status='ready') to avoid leaving a
+            # graph ORPHAN with no registry row -- but ONLY when the graph
+            # anchor is POSITIVELY confirmed for THIS slug; an unconfirmed
+            # anchor must not be re-registered on a guess.
+            try:
+                anchor_confirmed = (
+                    probe_anchor(graph, docs, vector, slug).get("graph") == PROBE_PRESENT
+                )
+            except Exception:
+                anchor_confirmed = False
+            reregistered = False
+            if anchor_confirmed:
+                try:
+                    # PK-safe: if someone else's row already occupies this
+                    # exact slug, _insert_pack returns False instead of
+                    # overwriting it -- this call never writes into another
+                    # subject's pack. That False is kept, not discarded:
+                    # "we tried" and "it landed" are different claims and the
+                    # message below makes one of them.
+                    reregistered = _insert_pack(
+                        ctx["sql"], slug, subject_id, _clean_str(title),
+                        _clean_str(description or ""), None, status=PACK_STATUS_READY,
+                    )
+                    if not reregistered:
+                        # PK conflict: some other row already holds this slug.
+                        # Server-side only -- the response below must not say
+                        # so (see its comment).
+                        logger.warning(
+                            tool_name + ": re-registration of orphaned anchor "
+                            "pack_id=%s did not land; the slug is already "
+                            "held by another row", slug,
+                        )
+                except Exception:
+                    reregistered = False
+                    logger.warning(
+                        tool_name + ": re-registration of orphaned anchor "
+                        "pack_id=%s raised", slug, exc_info=True,
+                    )
+            # Either way: no ingest. This call cannot safely attribute the
+            # missing row to its own control flow, so it never proceeds as
+            # if it had succeeded.
+            return _pack_error(
+                ctx, slug, subject_id,
+                (
+                    f"pack '{slug}'s registry row was missing when finalizing "
+                    f"the anchor write (not caused by this call -- see #170 "
+                    f"design v4 §3.5); "
+                    + (
+                        "re-registered as ready since its graph anchor is "
+                        "confirmed present, but "
+                        if reregistered
+                        # "not confirmed to land" rather than "did not
+                        # land": one of the two causes is a raised insert,
+                        # and an insert that raises after committing DID
+                        # land. Same rule the anchor probe and the registry
+                        # status already follow here -- not knowing is its
+                        # own answer, never the negative one.
+                        #
+                        # Deliberately silent on WHY, too. The
+                        # two causes are a PK conflict and a raised insert,
+                        # and naming the first would report that the slug is
+                        # occupied -- the one fact slug negotiation exists to
+                        # keep out of responses (#143 invariant 7). Saying it
+                        # for the raised case would also assert a cause never
+                        # checked. Both are distinguished in the server log.
+                        else "re-registration was attempted (its graph anchor "
+                        "is confirmed present) but was not confirmed to land "
+                        "-- see the server log; "
+                        if anchor_confirmed
+                        else "NOT re-registered because its graph anchor could "
+                        "not be confirmed present, and "
+                    )
+                    + "this call did not ingest -- retry pack_ingest separately."
+                ),
+            ), []
+
+        if row["owner_id"] != subject_id:
+            # Someone else now owns this pack_id row -- never write into
+            # it, never demote it (it may be their perfectly healthy pack),
+            # never ingest.
+            return _pack_error(
+                ctx, slug, subject_id,
+                f"pack '{slug}' is no longer owned by this caller after "
+                f"the anchor write; refusing to finalize or ingest.",
+                disclose_status=False,
+            ), []
+
+        if row["status"] != PACK_STATUS_READY:
+            # Still ours but not 'ready', and WHICH not-ready decides the
+            # action -- the two get here for opposite reasons.
+            #
+            # 'creating' and ours is the state mark_pack_ready's own WHERE
+            # matches, so it cannot be a rejection: the attempt above raised
+            # before landing. Nobody else has said anything about this pack,
+            # and the anchor is confirmed in graph, so the repair pass will
+            # promote it on its next run. Demoting it here would trade that
+            # self-healing row for a 'partial' one, which repair deliberately
+            # never touches -- turning a transient registry blip into work
+            # that waits for a human. Leave it and say so.
+            #
+            # 'partial' means some other actor -- a repair-pass demotion, an
+            # operator -- reached a conclusion with information this call
+            # does not have. Design v4 §9 rejected self-promotion here on
+            # purpose, so that conclusion is confirmed rather than overruled.
+            if row["status"] != PACK_STATUS_CREATING:
+                try:
+                    mark_pack_partial(ctx["sql"], slug, subject_id)
+                except Exception:
+                    pass
+                detail = (
+                    f"was moved to status={row['status']!r} by another "
+                    f"process before this call could finalize it"
+                )
+            else:
+                detail = (
+                    "could not be marked ready (the registry write did not "
+                    "go through); its graph anchor is confirmed, so "
+                    "'packs repair-registry' will promote it"
+                )
+            return _pack_error(
+                ctx, slug, subject_id,
+                f"pack '{slug}' {detail}; ingest skipped.",
+            ), []
+
+        # row["status"] == "ready" and it is ours: a repair pass (or an
+        # operator's --promote) already promoted it between our anchor
+        # write and this check. Join the success path exactly as if
+        # mark_pack_ready had returned True itself.
+
+    # The pack is 'ready' here, either because mark_pack_ready just
+    # transitioned it or because the reconciliation above found it already
+    # there. Anything left in anchor_stores is optional-store-only --
+    # filtered to exclude any stale "graph:" entry from an earlier ambiguous
+    # attempt the re-probe above has since confirmed actually landed.
+    anchor_optional_failures = [
+        f for f in store_write_failures(anchor_stores or {}) if not f.startswith("graph:")
+    ]
+    return None, anchor_optional_failures
+
+
 @tool(
     "pack_create",
     {
@@ -1294,26 +1689,7 @@ def pack_create(
     """
     from opencrab.auth import current_principal
     from opencrab.mcp.tools import _clean_str, _get_context
-    from opencrab.ontology.builder import store_write_failures, store_write_succeeded
-    from opencrab.pack.lifecycle import (
-        ANCHOR_ABSENT,
-        ANCHOR_GRAPH,
-        ANCHOR_OPTIONAL_ONLY,
-        PROBE_PRESENT,
-        anchor_verdict,
-        probe_anchor,
-    )
-    from opencrab.pack.ownership import (
-        PACK_STATUS_CREATING,
-        PACK_STATUS_READY,
-        _insert_pack,
-        anchor_node_id,
-        begin_pack_creation,
-        delete_pack_row,
-        get_pack,
-        mark_pack_partial,
-        mark_pack_ready,
-    )
+    from opencrab.pack.ownership import anchor_node_id, begin_pack_creation
 
     principal = current_principal()
     tenant_id = "default"
@@ -1349,8 +1725,6 @@ def pack_create(
 
     ctx = _get_context()
     graph = ctx["neo4j"]
-    docs = ctx["mongo"]
-    vector = ctx["chroma"]
     # #146 P1(a): reject before the registry row is created -- if the graph
     # (system of record for pack content, and where the identity-ownership
     # probes below read from) is down, there is nothing safe to register.
@@ -1394,348 +1768,11 @@ def pack_create(
         return {"error": f"pack registration failed ({type(exc).__name__})"}
 
     anchor_id = anchor_node_id(slug)
-
-    # #146 P1(a): the slug is only assigned above (registry may have
-    # suffixed it on collision), so the anchor identity probe -- same
-    # _node_probes 3-way check the node/edge loops use -- has to run here,
-    # AFTER registration but BEFORE builder.add_node, so no store is ever
-    # written to when the anchor identity is already someone else's.
-    anchor_probe_reason = _node_probe_conflict(ctx, "resource", "Dataset", anchor_id, slug)
-    if anchor_probe_reason is not None:
-        # THE ONLY DELETE IN THIS FUNCTION (#170, design v4 §3.0):
-        # builder.add_node has not been called yet -- not here, not on any
-        # earlier iteration, because this is the first and only anchor
-        # write attempt this call makes -- so "no content was written for
-        # this pack_id" is proven by control flow, no probe needed. The
-        # slug was also reserved by begin_pack_creation a few lines above,
-        # in THIS call, so no other request can have written under it
-        # either. Both of those stop holding the instant builder.add_node
-        # is actually called below, which is why no later branch in this
-        # function deletes anything.
-        error_msg = _identity_reject_message("node", anchor_id, anchor_probe_reason)
-        try:
-            deleted = delete_pack_row(
-                ctx["sql"], slug, subject_id, only_status=(PACK_STATUS_CREATING,)
-            )
-        except Exception:
-            deleted = False
-        if not deleted:
-            # Delete failed outright, or matched zero rows (something else
-            # moved this row out of 'creating' between begin_pack_creation
-            # and here -- e.g. an operator's manual intervention, since no
-            # other code path touches a 'creating' row before the writer
-            # runs). Leaving it behind would strand a phantom 'creating'
-            # row forever, so demote it instead: a 'partial' row is at
-            # least visible to `packs repair-registry`'s reporting, where a
-            # stuck 'creating' row is not (repair only acts on rows older
-            # than its threshold, but reports both).
-            try:
-                mark_pack_partial(ctx["sql"], slug, subject_id)
-            except Exception:
-                logger.warning(
-                    "pack_create: could not demote pack_id=%s after a failed "
-                    "compensating delete (identity-conflict branch)", slug,
-                )
-        return _pack_error(ctx, slug, subject_id, error_msg)
-
-    anchor_result: dict[str, Any] | None = None
-    anchor_exc: Exception | None = None
-    try:
-        anchor_result = ctx["builder"].add_node(
-            space="resource",
-            node_type="Dataset",
-            node_id=anchor_id,
-            properties={
-                "pack_id": slug,
-                "title": _clean_str(title),
-                "description": _clean_str(description or ""),
-                "created_by": "localcrab-mcp",
-            },
-            pack_id=slug,
-            pack_anchor=True,
-        )
-    except Exception as exc:
-        anchor_exc = exc
-        # #168: `anchor_exc` also drives `graph_landed`'s value below, so
-        # this branch keeps storing the exception object itself rather than
-        # a pre-formatted string. The caller-facing text is built from it
-        # further down (see the `write_detail` assignment) via the type
-        # name only -- never str(exc). Full detail goes to the operator log
-        # here, at the point it is caught.
-        logger.error(
-            "pack_create: anchor node write raised for pack_id=%s: %s",
-            slug, exc, exc_info=True,
-        )
-
-    # ------------------------------------------------------------------
-    # PAST THIS POINT, NOTHING IN THIS FUNCTION DELETES THE REGISTRY ROW
-    # (#170, design v4 §3.0 -- the rule is stated once, at the top of this
-    # function, and enforced here by simply never calling delete_pack_row
-    # again). Two reasons a probe-based delete would be unsafe from here
-    # on, both measured against this codebase rather than assumed:
-    #   (1) "the anchor probe came back absent" has never implied "this
-    #       pack has zero content". When this was written the standing
-    #       counterexample was load.py's chunk loader writing docs/vector
-    #       outside write_gate.authorize; #205 closed that one, but the
-    #       implication only ever held as long as EVERY writer was known
-    #       and gated, which is a property a future writer can quietly
-    #       take away without touching this file.
-    #   (2) store_write_succeeded() is fail-closed: a commit followed by a
-    #       dropped connection reads as "not landed" even when it landed,
-    #       and a slow remote graph backend can still be about to commit
-    #       after this function has already decided to act. Deleting on
-    #       that ambiguity would delete the registry row out from under a
-    #       pack whose anchor lands a moment later -- a graph ORPHAN with
-    #       no registry row, exactly the state
-    #       read_scope.assert_registry_covers_graph refuses to boot with.
-    # Every failure from here on is a 'partial' demotion instead.
-    # ------------------------------------------------------------------
-    anchor_stores = anchor_result.get("stores") if isinstance(anchor_result, dict) else None
-    # Same per-store inspection as _ingest_into_pack: add_node doesn't raise
-    # for a per-store failure, it reports "error: ..."/"unavailable" (graph)
-    # inside the returned stores map. graph is the system of record, so the
-    # positive store_write_succeeded() check is the single source of truth
-    # for whether the anchor actually landed -- not just "no error
-    # reported".
-    graph_landed = anchor_exc is None and store_write_succeeded(anchor_stores or {}, "graph")
-
-    if anchor_exc is not None:
-        # #168: the exception was already logged in full at the except site
-        # above -- this caller-facing text carries only the type name.
-        write_detail = f"anchor node write raised ({type(anchor_exc).__name__})"
-    else:
-        graph_failures = [
-            f for f in store_write_failures(anchor_stores or {}) if f.startswith("graph:")
-        ]
-        write_detail = "anchor node write did not confirm in graph: " + (
-            "; ".join(graph_failures) or "graph write did not succeed"
-        )
-
-    if not graph_landed:
-        # store_write_succeeded()'s fail-closed reading may simply be
-        # wrong -- re-probe the stores directly (the #146 follow-up's
-        # "애매한 커밋 후 재조회") before believing "not landed".
-        verdict = anchor_verdict(probe_anchor(graph, docs, vector, slug))
-        if verdict == ANCHOR_GRAPH:
-            # The ambiguous commit actually landed. Join the normal success
-            # path below exactly as if store_write_succeeded had said so
-            # the first time.
-            graph_landed = True
-        else:
-            # optional-only / absent / unverifiable all take the SAME
-            # registry action (mark_pack_partial, never delete) but must
-            # give the operator a DISTINGUISHABLE reason (design v4 §3.5).
-            if verdict == ANCHOR_OPTIONAL_ONLY:
-                probe_detail = (
-                    "re-probe found the anchor in an optional store (docs/vector) "
-                    "but NOT in graph -- by this system's definition the pack does "
-                    "not exist yet"
-                )
-            elif verdict == ANCHOR_ABSENT:
-                probe_detail = "re-probe found the anchor in no store at all"
-            else:  # ANCHOR_UNVERIFIABLE
-                probe_detail = (
-                    "the anchor's landing status could not be verified (graph "
-                    "unavailable, or the re-probe itself failed)"
-                )
-            try:
-                mark_pack_partial(ctx["sql"], slug, subject_id)
-            except Exception:
-                logger.warning(
-                    "pack_create: could not demote pack_id=%s after an "
-                    "unconfirmed anchor write (verdict=%s)", slug, verdict,
-                )
-            return _pack_error(
-                ctx, slug, subject_id,
-                f"{write_detail}. {probe_detail}. Pack '{slug}' marked "
-                f"partial, not deleted -- see #170 design v4 §3.0.",
-            )
-
-    # graph_landed is True here, either from the direct check above or from
-    # the re-probe's ANCHOR_GRAPH verdict.
-    try:
-        finalized = mark_pack_ready(ctx["sql"], slug, subject_id)
-    except Exception:
-        # The registry can be briefly unreachable (locked SQLite, a dropped
-        # connection) with the graph anchor already committed. Letting that
-        # propagate would abandon the call OUTSIDE this function's response
-        # contract: the caller would get an exception instead of the
-        # assigned pack_id -- which after slug suffixing they cannot
-        # reconstruct -- while the row sits in 'creating'. Fall into the
-        # reconciliation below instead, which re-reads the row and is
-        # already written for exactly this question ("the transition's
-        # outcome is unknown, what IS the row now?"). If the UPDATE did land
-        # before the raise, the re-read sees 'ready' and this call continues
-        # normally.
-        logger.warning(
-            "pack_create: finalizing pack_id=%s raised; reconciling", slug,
-            exc_info=True,
-        )
-        finalized = False
-
-    if not finalized:
-        # mark_pack_ready only matches a row that is STILL 'creating' and
-        # STILL owned by subject_id (see its own docstring). Reaching here
-        # therefore means either that call raised (above) or another actor
-        # moved the row -- no branch above this point deletes or reassigns
-        # it, so this function's own control flow never produces the
-        # sub-cases below (design v4 §3.5).
-        try:
-            row = get_pack(ctx["sql"], slug)
-        except Exception as exc:
-            # #168: str(exc) here would put a registry-read backend error
-            # straight into an MCP response. Full detail on the operator log.
-            logger.error(
-                "pack_create: get_pack failed while reconciling pack_id=%s "
-                "after an anchor write: %s", slug, exc, exc_info=True,
-            )
-            return _pack_error(
-                ctx, slug, subject_id,
-                f"could not reconcile pack '{slug}' after anchor write "
-                f"({type(exc).__name__})",
-            )
-
-        if row is None:
-            # No delete branch in this design reaches this point (see the
-            # comment block above) -- only a manual `DELETE FROM packs` can
-            # produce it. The anchor write above may still have landed in
-            # graph, so re-register (status='ready') to avoid leaving a
-            # graph ORPHAN with no registry row -- but ONLY when the graph
-            # anchor is POSITIVELY confirmed for THIS slug; an unconfirmed
-            # anchor must not be re-registered on a guess.
-            try:
-                anchor_confirmed = (
-                    probe_anchor(graph, docs, vector, slug).get("graph") == PROBE_PRESENT
-                )
-            except Exception:
-                anchor_confirmed = False
-            reregistered = False
-            if anchor_confirmed:
-                try:
-                    # PK-safe: if someone else's row already occupies this
-                    # exact slug, _insert_pack returns False instead of
-                    # overwriting it -- this call never writes into another
-                    # subject's pack. That False is kept, not discarded:
-                    # "we tried" and "it landed" are different claims and the
-                    # message below makes one of them.
-                    reregistered = _insert_pack(
-                        ctx["sql"], slug, subject_id, _clean_str(title),
-                        _clean_str(description or ""), None, status=PACK_STATUS_READY,
-                    )
-                    if not reregistered:
-                        # PK conflict: some other row already holds this slug.
-                        # Server-side only -- the response below must not say
-                        # so (see its comment).
-                        logger.warning(
-                            "pack_create: re-registration of orphaned anchor "
-                            "pack_id=%s did not land; the slug is already "
-                            "held by another row", slug,
-                        )
-                except Exception:
-                    reregistered = False
-                    logger.warning(
-                        "pack_create: re-registration of orphaned anchor "
-                        "pack_id=%s raised", slug, exc_info=True,
-                    )
-            # Either way: no ingest. This call cannot safely attribute the
-            # missing row to its own control flow, so it never proceeds as
-            # if it had succeeded.
-            return _pack_error(
-                ctx, slug, subject_id,
-                (
-                    f"pack '{slug}'s registry row was missing when finalizing "
-                    f"the anchor write (not caused by this call -- see #170 "
-                    f"design v4 §3.5); "
-                    + (
-                        "re-registered as ready since its graph anchor is "
-                        "confirmed present, but "
-                        if reregistered
-                        # "not confirmed to land" rather than "did not
-                        # land": one of the two causes is a raised insert,
-                        # and an insert that raises after committing DID
-                        # land. Same rule the anchor probe and the registry
-                        # status already follow here -- not knowing is its
-                        # own answer, never the negative one.
-                        #
-                        # Deliberately silent on WHY, too. The
-                        # two causes are a PK conflict and a raised insert,
-                        # and naming the first would report that the slug is
-                        # occupied -- the one fact slug negotiation exists to
-                        # keep out of responses (#143 invariant 7). Saying it
-                        # for the raised case would also assert a cause never
-                        # checked. Both are distinguished in the server log.
-                        else "re-registration was attempted (its graph anchor "
-                        "is confirmed present) but was not confirmed to land "
-                        "-- see the server log; "
-                        if anchor_confirmed
-                        else "NOT re-registered because its graph anchor could "
-                        "not be confirmed present, and "
-                    )
-                    + "this call did not ingest -- retry pack_ingest separately."
-                ),
-            )
-
-        if row["owner_id"] != subject_id:
-            # Someone else now owns this pack_id row -- never write into
-            # it, never demote it (it may be their perfectly healthy pack),
-            # never ingest.
-            return _pack_error(
-                ctx, slug, subject_id,
-                f"pack '{slug}' is no longer owned by this caller after "
-                f"the anchor write; refusing to finalize or ingest.",
-                disclose_status=False,
-            )
-
-        if row["status"] != PACK_STATUS_READY:
-            # Still ours but not 'ready', and WHICH not-ready decides the
-            # action -- the two get here for opposite reasons.
-            #
-            # 'creating' and ours is the state mark_pack_ready's own WHERE
-            # matches, so it cannot be a rejection: the attempt above raised
-            # before landing. Nobody else has said anything about this pack,
-            # and the anchor is confirmed in graph, so the repair pass will
-            # promote it on its next run. Demoting it here would trade that
-            # self-healing row for a 'partial' one, which repair deliberately
-            # never touches -- turning a transient registry blip into work
-            # that waits for a human. Leave it and say so.
-            #
-            # 'partial' means some other actor -- a repair-pass demotion, an
-            # operator -- reached a conclusion with information this call
-            # does not have. Design v4 §9 rejected self-promotion here on
-            # purpose, so that conclusion is confirmed rather than overruled.
-            if row["status"] != PACK_STATUS_CREATING:
-                try:
-                    mark_pack_partial(ctx["sql"], slug, subject_id)
-                except Exception:
-                    pass
-                detail = (
-                    f"was moved to status={row['status']!r} by another "
-                    f"process before this call could finalize it"
-                )
-            else:
-                detail = (
-                    "could not be marked ready (the registry write did not "
-                    "go through); its graph anchor is confirmed, so "
-                    "'packs repair-registry' will promote it"
-                )
-            return _pack_error(
-                ctx, slug, subject_id,
-                f"pack '{slug}' {detail}; ingest skipped.",
-            )
-
-        # row["status"] == "ready" and it is ours: a repair pass (or an
-        # operator's --promote) already promoted it between our anchor
-        # write and this check. Join the success path exactly as if
-        # mark_pack_ready had returned True itself.
-
-    # The pack is 'ready' here, either because mark_pack_ready just
-    # transitioned it or because the reconciliation above found it already
-    # there. Anything left in anchor_stores is optional-store-only --
-    # filtered to exclude any stale "graph:" entry from an earlier ambiguous
-    # attempt the re-probe above has since confirmed actually landed.
-    anchor_optional_failures = [
-        f for f in store_write_failures(anchor_stores or {}) if not f.startswith("graph:")
-    ]
+    error, anchor_optional_failures = _finalize_reserved_pack(
+        ctx, slug, subject_id, title, description, tool_name="pack_create"
+    )
+    if error is not None:
+        return error
 
     source_id: str | None = None
     if text:
@@ -1783,9 +1820,23 @@ def pack_create(
     "pack_ingest",
     {
         "description": (
-            "Add content into an EXISTING localcrab ontology pack. "
+            "Add content into a localcrab ontology pack that you own. "
             "Caller supplies pre-extracted nodes/edges and/or raw text; the server does NOT call any LLM. "
-            "The call fails if the pack does not exist. Use pack_create first. "
+            "Without create_if_missing, the call fails if the pack does not exist. Use pack_create first. "
+            "With create_if_missing=true, one call creates a missing pack and ingests into it. "
+            "The server creates a pack only when create_if_missing is exactly the boolean true "
+            "and pack_id is a string. "
+            "It creates the pack only under the requested pack_id and never picks a different id. "
+            "A new pack is private. "
+            "If you already own a ready pack with that id, the server does not create a pack. "
+            "It ingests into the existing pack and returns created=false. "
+            "A call without content on that pack gets the usual 'no content provided' error. "
+            "In the other cases the server creates no pack, writes nothing, and gives the same response "
+            "as a call without the flag. These cases are a pack of another owner, an unfinished pack, "
+            "a pack of another owner under deletion, an invalid pack_id, and a missing pack "
+            "with no valid content. "
+            "That response is the not-found error, except for a public ready pack of another owner, "
+            "which gets PACK_NOT_WRITABLE. "
             "The tool lists a node or text whose id already names a different node in node_errors. "
             "It does not write that item. It still processes the rest of the request.\n\n"
             + _NINE_SPACE_HINT
@@ -1795,7 +1846,50 @@ def pack_create(
             "properties": {
                 "pack_id": {
                     "type": "string",
-                    "description": "Existing pack_id to add content into.",
+                    "description": "The pack_id to add content into. With create_if_missing=true, also the exact id of a pack to create.",
+                },
+                "create_if_missing": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Create the pack when it does not exist, then ingest in the same call. "
+                        "Only the boolean true enables this; any other value keeps the default behaviour. "
+                        "pack_id must be a string. The server uses exactly pack_id and never negotiates another id. "
+                        "A new pack is private, and the response has created=true. "
+                        "If you already own a ready pack with that id, the server ingests into it and returns "
+                        "created=false. The created key appears only when this flag is the boolean true and "
+                        "the call reaches the ingest. "
+                        "The server creates nothing and gives the same response as without the flag for: "
+                        "a pack of another owner, an unfinished pack (yours included), a pack of another owner "
+                        "under deletion, an invalid pack_id, and a missing pack with no valid content. "
+                        "A call without content on your ready pack gets the usual 'no content provided' error. "
+                        "Valid content is a string text, or nodes or edges as lists of objects, "
+                        "with at least one of them non-empty. "
+                        "That response is the not-found error, except PACK_NOT_WRITABLE for a public ready pack "
+                        "of another owner. "
+                        "Creation adds no billing event beyond the one for the ingest. "
+                        "If another request takes the pack_id first, the response is the not-found error. "
+                        "If the registry insert raises an error, the server reads the row again. "
+                        "When the row is the one this call wrote, the call continues and can succeed. "
+                        "Otherwise the response is 'pack registration failed'. "
+                        "If creation stops after the reservation, the error response names pack_id and "
+                        "registry_status. A pack left in registry_status creating or partial needs the "
+                        "operator command 'packs repair-registry'."
+                    ),
+                },
+                "create_title": {
+                    "type": "string",
+                    "description": (
+                        "Title of a new pack. The server uses it only when create_if_missing is exactly "
+                        "the boolean true and the pack does not exist. Defaults to pack_id; a value that "
+                        "is not a string is ignored. "
+                        "The new pack gets exactly the requested pack_id, never another id, and is private. "
+                        "If you already own a ready pack with that id, the server does not create a pack, "
+                        "ingests into it, and does not change its title. "
+                        "For a pack of another owner, including one under deletion, the server creates nothing "
+                        "and gives the same response as a call without create_if_missing. "
+                        "The 'title' argument stays the document title."
+                    ),
                 },
                 "nodes": {
                     "type": "array",
@@ -1860,9 +1954,12 @@ def pack_ingest(
     title: str | None = None,
     source_id: str | None = None,
     text_as_node: bool = True,
+    create_if_missing: bool = False,
+    create_title: str | None = None,
 ) -> dict[str, Any]:
     """
-    Add content into an EXISTING localcrab ontology pack.
+    Add content into an EXISTING localcrab ontology pack, or create it first
+    when ``create_if_missing is True`` (#584).
 
     Caller supplies pre-extracted nodes/edges; the server does NOT call any LLM.
     Optional text becomes an evidence/TextUnit graph node (#74):
@@ -1873,7 +1970,8 @@ def pack_ingest(
     makes no node for a source_id too long to survive a pack fork's id remap
     (the doc_sources row and vector are still written); text_as_node=True has
     no such carve-out.
-    Fails if the pack does not exist — use pack_create first.
+    Without ``create_if_missing=True``, the call fails if the pack does not
+    exist (use pack_create first).
     The ``ingest`` billing event's subject is the caller's server-derived
     ``current_principal()`` (#145) -- never a client argument; tenant_id
     stays fixed at 'default'.
@@ -1891,14 +1989,24 @@ def pack_ingest(
     checked, not ownership). Now only the owner can write -- #143 invariant
     4 ("쓰기는 소유자만") enforced here for the first time, not a
     regression.
+
+    #584 ``create_if_missing``: the existing flow runs first and is not
+    changed. Only a ``PackNotFoundError`` with the flag set to the boolean
+    True goes to ``_create_and_ingest``. That path gives the same not-found
+    response, and writes nothing, for every case where the flag must not
+    create a pack: another owner's row, an unfinished row, a pending
+    deletion, an invalid id, and a call without content. A ready pack of the
+    caller takes the existing path and the response adds ``created: False``.
     """
     from opencrab.auth import current_principal
     from opencrab.mcp.tools import _clean_str, _get_context
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, assert_writable
 
     principal = current_principal()
-    tenant_id = "default"
     subject_id = principal.user_id
+    # The creation path needs the argument as sent: `_clean_str` turns a
+    # non-string (JSON null, false, 41) into "None"/"False"/"41".
+    requested_pack_id = pack_id
     pack_id = _clean_str(pack_id)
 
     ctx = _get_context()
@@ -1914,10 +2022,26 @@ def pack_ingest(
         # #143 invariant 7: identical response for "doesn't exist at all"
         # and "exists but it's someone else's private pack" -- existence of
         # a private pack must not be observable to non-owners.
-        return {
+        not_found = {
             "error": "pack not found; use pack_create first",
             "pack_id": pack_id,
         }
+        # `is True`, not truthiness: a string "true" or 1 keeps today's answer.
+        if create_if_missing is not True or not isinstance(requested_pack_id, str):
+            return not_found
+        return _create_and_ingest(
+            ctx,
+            pack_id,
+            subject_id,
+            not_found,
+            nodes=nodes,
+            edges=edges,
+            text=text,
+            title=title,
+            source_id=source_id,
+            text_as_node=text_as_node,
+            create_title=create_title,
+        )
     except PackForbiddenError:
         # A visible (public) pack owned by someone else -- existence is
         # already observable (content_pack_list), so this can safely say
@@ -1961,6 +2085,38 @@ def pack_ingest(
     except Exception:
         pass
 
+    ingest_result = _pack_ingest_content(
+        pack_id,
+        subject_id,
+        nodes=nodes,
+        edges=edges,
+        text=text,
+        title=title,
+        source_id=source_id,
+        text_as_node=text_as_node,
+    )
+    result = {"status": "ok", "pack_id": pack_id, **ingest_result}
+    if create_if_missing is True:
+        result["created"] = False
+    return result
+
+
+def _pack_ingest_content(
+    pack_id: str,
+    subject_id: str,
+    *,
+    nodes: list[dict[str, Any]] | None,
+    edges: list[dict[str, Any]] | None,
+    text: str | None,
+    title: str | None,
+    source_id: str | None,
+    text_as_node: bool,
+) -> dict[str, Any]:
+    """The ``pack_ingest`` write step, shared by its existing-pack path and its
+    ``create_if_missing`` path (#584) so that both derive the same source id
+    and record the same metadata."""
+    from opencrab.mcp.tools import _clean_str
+
     sid = source_id
     if text and not sid:
         digest = hashlib.sha1(
@@ -1970,7 +2126,7 @@ def pack_ingest(
         ).hexdigest()[:12]
         sid = f"{pack_id}:doc:{digest}"
 
-    ingest_result = _ingest_into_pack(
+    return _ingest_into_pack(
         pack_id,
         nodes=nodes,
         edges=edges,
@@ -1978,11 +2134,134 @@ def pack_ingest(
         source_id=sid,
         metadata={"title": _clean_str(title or ""), "source": "pack_ingest"},
         text_as_node=text_as_node,
-        tenant_id=tenant_id,
+        tenant_id="default",
         subject_id=subject_id,
     )
 
-    return {"status": "ok", "pack_id": pack_id, **ingest_result}
+
+def _creatable_content(nodes: Any, edges: Any, text: Any) -> bool:
+    """Is this content enough to create a pack for (#584)?
+
+    Two separate checks. Form: each given argument (not None) has its
+    schema shape -- ``text`` is a str, ``nodes`` and ``edges`` are lists of
+    dicts (an empty list included). Presence: at least one of them is
+    non-empty. A value that fails the form check would reach the ingest
+    converted (``text=41`` stored as "41") after the pack already exists.
+
+    The existing-pack path keeps its own looser check and its per-item
+    error reports. JSON null counts as an omitted argument, as it does there.
+    """
+    if text is not None and not isinstance(text, str):
+        return False
+    for items in (nodes, edges):
+        if items is not None and not (
+            isinstance(items, list) and all(isinstance(item, dict) for item in items)
+        ):
+            return False
+    return bool(text or nodes or edges)
+
+
+def _create_and_ingest(
+    ctx: dict[str, Any],
+    pack_id: str,
+    subject_id: str,
+    not_found: dict[str, Any],
+    *,
+    nodes: list[dict[str, Any]] | None,
+    edges: list[dict[str, Any]] | None,
+    text: str | None,
+    title: str | None,
+    source_id: str | None,
+    text_as_node: bool,
+    create_title: str | None,
+) -> dict[str, Any]:
+    """Create ``pack_id`` for ``subject_id`` and ingest into it (#584).
+
+    ``pack_ingest`` calls this only after ``assert_writable`` raised
+    ``PackNotFoundError`` and only when ``create_if_missing is True``. The
+    caller passes its own not-found response as ``not_found``.
+
+    ``pack_ingest`` also calls it only when the ``pack_id`` it received was a
+    string. Otherwise the converted id ("None", "41") would become a pack.
+
+    The function returns ``not_found`` unchanged, and writes nothing, in these
+    cases:
+
+    - the content fails ``_creatable_content``;
+    - the id fails the ``pack_create`` explicit-id format check;
+    - the registry has a row under the id, or the registry read fails;
+    - the INSERT finds the id taken.
+
+    So the flag never tells a caller more than the plain call does about
+    another owner's pack, an unfinished pack, or a pending deletion (#143
+    invariant 7).
+
+    After the reservation, the anchor lifecycle is the one ``pack_create``
+    runs (``_finalize_reserved_pack``). Its error response goes back
+    unchanged. A new pack is private, and its description is empty. The
+    ingest bills once through ``_ingest_into_pack``; the creation adds no
+    billing event. Optional-store anchor failures go to ``anchor_errors``
+    and do not change ``status``.
+
+    ``dispatch_tool`` runs ``pack_ingest`` inside ``_write_lock()``, so the
+    ``assert_writable`` read, the reservation, and the ingest of one call do
+    not interleave with another writer in the same deployment. The lock
+    does not span hosts.
+    """
+    from opencrab.mcp.tools import _clean_str
+    from opencrab.pack.ownership import (
+        PACK_ID_BUDGET,
+        reserve_exact_pack_id,
+        validate_pack_id_format,
+    )
+
+    if not _creatable_content(nodes, edges, text):
+        return not_found
+    if validate_pack_id_format(pack_id, max_len=PACK_ID_BUDGET) is not None:
+        return not_found
+
+    # A non-string title is ignored rather than converted into one.
+    new_title = (
+        _clean_str(create_title) if isinstance(create_title, str) else ""
+    ) or pack_id
+    try:
+        reserved = reserve_exact_pack_id(
+            ctx["sql"], subject_id, pack_id, title=new_title, description=""
+        )
+    except Exception as exc:
+        # #168: the response carries the type name only; the log has the rest.
+        logger.error(
+            "pack_ingest: reserving pack_id=%s raised: %s", pack_id, exc, exc_info=True,
+        )
+        return {"error": f"pack registration failed ({type(exc).__name__})"}
+    if not reserved:
+        return not_found
+
+    error, anchor_optional_failures = _finalize_reserved_pack(
+        ctx, pack_id, subject_id, new_title, "", tool_name="pack_ingest"
+    )
+    if error is not None:
+        return error
+
+    ingest_result = _pack_ingest_content(
+        pack_id,
+        subject_id,
+        nodes=nodes,
+        edges=edges,
+        text=text,
+        title=title,
+        source_id=source_id,
+        text_as_node=text_as_node,
+    )
+    result = {
+        "status": "ok",
+        "pack_id": pack_id,
+        **ingest_result,
+        "created": True,
+    }
+    if anchor_optional_failures:
+        result["anchor_errors"] = anchor_optional_failures
+    return result
 
 
 @tool(

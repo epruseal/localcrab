@@ -52,6 +52,8 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 규칙: 모든 오류가 아래 "최종" 행에 속하고 저장 실패가 없으면 `retryable`은 false다. 하나라도 "재시도" 행의 오류가 있으면 true다. `retryable`이 false일 때만 `reject_codes`가 있고, 최종 행의 코드를 정렬해 중복 없이 담는다. `ok` 결과에는 두 필드가 없다. `pack_create` 응답에도 두 필드가 없다.
 
+`create_if_missing=true`로 팩을 만든 `pack_ingest` 호출도 같은 적재 경로를 거치므로 이 표를 그대로 따른다(#584). 그 호출이 싣는 `anchor_errors`는 앵커의 선택 저장소 실패를 알릴 뿐이며 `status`, `retryable`, `reject_codes`를 바꾸지 않는다.
+
 | 경로 | 오류 | 분류 | 코드 |
 |---|---|---|---|
 | 노드 루프 | 소유권 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
