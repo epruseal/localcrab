@@ -262,6 +262,67 @@ def test_distance_probe_requires_the_requested_row(opened):
         store._knn_distances(Q, ["missing"])
 
 
+@pytest.mark.parametrize("mode", ["five", "single"])
+def test_ann_null_pool_recovers_a_negative_cosine_neighbor(opened, mode):
+    rows = [(f"z{i}", "P0", "far", ZERO) for i in range(32)] + [ROWS[-1]]
+    store = opened("pool", mode, "binary", rows=rows)
+    assert [row["id"] for row in store.query("Q", 1)] == ["opposite"]
+
+
+def test_ann_without_nulls_does_not_gain_an_exact_fallback(opened, monkeypatch):
+    store = opened("pool", ann="binary")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("NULL 없는 ANN은 exact로 복귀하지 않는다")
+
+    monkeypatch.setattr(store, "_exact_filtered", forbidden)
+    assert store.query("Q", 1)[0]["id"] == "near"
+
+
+def test_ann_null_pool_preserves_exact_fallback_error(opened, monkeypatch):
+    rows = [(f"z{i}", "P0", "far", ZERO) for i in range(32)] + [ROWS[-1]]
+    store = opened("pool", ann="binary", rows=rows)
+    error = sqlite3.OperationalError("exact failed")
+
+    def fail(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(store, "_exact_filtered", fail)
+    with pytest.raises(sqlite3.OperationalError) as caught:
+        store.query("Q", 1)
+    assert caught.value is error
+
+
+def test_predicate_errors_probe_a_block_without_evaluating_later_rows(opened, monkeypatch):
+    monkeypatch.setattr(f"{VEC_MODULE}._VEC0_K_MAX", 4)
+    rows = [(f"z{i}", "P0", "far", ZERO) for i in range(3)] + [ROWS[-1], ROWS[0]]
+    store = opened("errors", rows=rows)
+    evaluated = []
+    error = ValueError("first nonnull error")
+    original = store._knn_distances
+    probes = []
+
+    def probe(qvec, ids):
+        probes.append(ids)
+        return original(qvec, ids)
+
+    def predicate(metadata):
+        evaluated.append(metadata["order"])
+        raise error
+
+    for index, (rid, _p, _s, _v) in enumerate(rows):
+        store._conn.execute(f"UPDATE {store._table} SET metadata = ? WHERE node_id = ?",
+                            [json.dumps({"order": index}), rid])
+    store._conn.commit()
+    monkeypatch.setattr(store, "_knn_distances", probe)
+    with pytest.raises(ValueError) as caught:
+        store._knn_matching(Q, predicate, 1, None)
+    assert caught.value is error
+    assert evaluated == [0, 1, 2, 3]
+    assert len(probes) == 1
+    assert len(probes[0]) == 4
+
+
 def test_valid_distance_metadata_error_is_not_suppressed(opened):
     store = opened("metadata")
     store._conn.execute(

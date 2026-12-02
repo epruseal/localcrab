@@ -1226,26 +1226,32 @@ class SqliteVecStore(_SqliteConnMixin):
         partition_column, metadata_column = layout
         scope = None if partitions is None else set(partitions)
         ids: list[str] = []
-        for node_id, partition, raw in conn.execute(
+        cursor = conn.execute(
             f"SELECT r.id, c.{partition_column}, a.{metadata_column}"  # noqa: S608
             f" FROM {self._table}_rowids r"
             f" JOIN {self._table}_chunks c ON c.chunk_id = r.chunk_id"
             f" JOIN {self._table}_auxiliary a ON a.rowid = r.rowid"
-        ):
-            if scope is not None and partition not in scope:
-                continue
-            try:
-                matches = predicate(json.loads(raw) if raw else {})
-            except Exception:
-                try:
-                    distances = self._knn_distances(qvec, [node_id])
-                except Exception:
-                    distances = {}
-                if node_id in distances and distances[node_id] is None:
+        )
+        while block := cursor.fetchmany(_VEC0_K_MAX):
+            distances = None
+            for node_id, partition, raw in block:
+                if scope is not None and partition not in scope:
                     continue
-                raise
-            if matches:
-                ids.append(node_id)
+                try:
+                    matches = predicate(json.loads(raw) if raw else {})
+                except Exception:
+                    if distances is None:
+                        try:
+                            distances = self._knn_distances(qvec, [
+                                row[0] for row in block if scope is None or row[1] in scope
+                            ])
+                        except Exception:
+                            distances = {}
+                    if node_id in distances and distances[node_id] is None:
+                        continue
+                    raise
+                if matches:
+                    ids.append(node_id)
         if not ids:
             return []
         k = min(int(n_results), len(ids))
@@ -1579,7 +1585,16 @@ class SqliteVecStore(_SqliteConnMixin):
             if len(cand) == 0:
                 return []
         refine_ids = self._ann_rerank_candidates(cache, cand, qvec, n_results)
-        return self._ann_refine_exact(qvec, refine_ids)
+        rows = self._ann_refine_exact(qvec, refine_ids)
+        if len(rows) < n_results and len(rows) < len(refine_ids):
+            returned = {row["id"] for row in rows}
+            try:
+                omitted = self._knn_distances(qvec, [nid for nid in refine_ids if nid not in returned])
+            except Exception:
+                omitted = {}
+            if any(distance is None for distance in omitted.values()):
+                return None
+        return rows
 
     def _scoped_candidates(
         self,
