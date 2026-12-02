@@ -2158,6 +2158,13 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
             encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
             evidence = {**payload, "sha256": hashlib.sha256(encoded.encode()).hexdigest()}
             _verify_atomic_delete_evidence(json.dumps(evidence), journal["operation_id"], journal["incarnation"], result, pack_name)
+            deleted_ids = {node_id for _kind, node_id, _space in scope["nodes"]}
+            for space, node_id in registry["endpoints"]:
+                if node_id in deleted_ids:
+                    continue
+                row = conn.execute("SELECT properties,space_id FROM graph_nodes WHERE node_id=?", (node_id,)).fetchone()
+                if row is None or _atomic_delete_space(*row) != space:
+                    raise delete_journal.DeletePackJournalConflict("atomic external endpoint differs from graph space")
         if scope["vectors"]:
             _invalidate_vec_ann(vec)
         changed = conn.execute(

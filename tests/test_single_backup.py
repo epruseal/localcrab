@@ -213,18 +213,39 @@ def test_backup_rejects_changed_atomic_evidence(tmp_path, monkeypatch, variant):
                 digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
                 payload["sha256"] = "bad" if variant == "hash" else digest
                 conn.execute("UPDATE pack_delete_operations SET evidence_json=?", (json.dumps(payload),))
-            return [list(value) for value in conn.execute("SELECT operation_id,pack_id,incarnation,state,result_json,evidence_json FROM pack_delete_operations ORDER BY operation_id")]
+            operations = [list(value) for value in conn.execute("SELECT operation_id,pack_id,incarnation,state,result_json,evidence_json FROM pack_delete_operations ORDER BY operation_id")]
+        conn.close()
+        return operations
+
+    def assert_cause(error):
+        causes = []
+        while error is not None:
+            causes.append(str(error))
+            error = error.__cause__
+        expected = {
+            "pack": "atomic evidence pack differs",
+            "registry": "atomic registry node has no content key",
+            "hash": "atomic evidence hash differs",
+            "from_space": "atomic registry edge spaces differ",
+            "to_space": "atomic registry edge spaces differ",
+            "endpoint": "atomic endpoint differs from content space",
+            "missing_endpoint": "atomic endpoint proof is incomplete",
+            "content_space": "atomic content node spaces differ",
+        }[variant]
+        assert expected in causes
 
     alter(built.root / "single.db")
-    with pytest.raises(bk.BackupError):
+    with pytest.raises(bk.BackupError) as created:
         _backup(built, tmp_path / "rejected")
+    assert_cause(created.value)
     operations = alter(valid.set_dir / "single.db")
     manifest = json.loads((valid.set_dir / "MANIFEST.json").read_text())
     manifest["files"] = bk._manifest_files(valid.set_dir)
     manifest["single_db_recovery"]["operations"] = operations
     (valid.set_dir / "MANIFEST.json").write_text(json.dumps(manifest))
-    with pytest.raises(bk.BackupError):
+    with pytest.raises(bk.BackupError) as verified:
         bk.verify_backup_set(valid.set_dir)
+    assert_cause(verified.value)
 
 
 def test_wal_copy_does_not_keep_journal_lock(tmp_path, monkeypatch):

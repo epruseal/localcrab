@@ -215,3 +215,31 @@ def test_content_space_conflict_refuses_completion(populated, monkeypatch, merge
         assert _state(shared) == before
     else:
         assert _delete(populated) == (2, 1, 1)
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_external_endpoint_matches_graph_before_completion(populated, monkeypatch, corrupt):  # noqa: F811
+    shared, graph = populated[1:3]
+    with shared.unit_of_work() as conn:
+        shared.validate_pack_writes({"p": shared.pack_incarnation("p")})
+        graph.upsert_edge("Thing", "q1", "ref", "Thing", "q2", {"pack_id": "p"})
+        conn.execute("INSERT INTO ontology_edges(from_space,from_id,relation,to_space,to_id) VALUES ('concept','q1','ref','concept','q2')")
+    original = load._atomic_delete_registry
+
+    def record(conn, registry):
+        original(conn, registry)
+        if corrupt:
+            registry["endpoints"] = [("wrong" if identity == "q2" else space, identity) for space, identity in registry["endpoints"]]
+            registry["edges"] = [(left, source, relation, "wrong", target) for left, source, relation, _right, target in registry["edges"]]
+
+    monkeypatch.setattr(load, "_atomic_delete_registry", record)
+    before = _state(shared)
+    vectors = list(shared.connection().execute("SELECT node_id,pack_id FROM vectors_kure"))
+    if corrupt:
+        with pytest.raises(delete_journal.DeletePackJournalConflict, match="external endpoint differs from graph space"):
+            _delete(populated)
+        assert _state(shared) == before
+        assert list(shared.connection().execute("SELECT node_id,pack_id FROM vectors_kure")) == vectors
+    else:
+        assert _delete(populated) == (1, 1, 1)
+        assert graph.get_node("Thing", "q2") is not None
