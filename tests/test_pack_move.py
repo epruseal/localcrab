@@ -149,7 +149,9 @@ def test_final_snapshot_detects_new_document_for_done_id(env):
         _apply(env, plan, after_batch=insert_after_first)
 
 
-@pytest.mark.parametrize("kind", ["mixed", "display", "mapping_missing", "pending", "missing_pack"])
+@pytest.mark.parametrize("kind", ["mixed", "display", "mapping_missing", "pending", "missing_pack",
+                                 "duplicate", "alias", "bad_json", "owner", "graph_display", "external_display",
+                                 "mapping_time", "index_backfill", "name_collision"])
 def test_plan_refuses_anomalies(env, kind):
     with env.shared.unit_of_work() as conn:
         if kind == "mixed":
@@ -160,6 +162,26 @@ def test_plan_refuses_anomalies(env, kind):
             conn.execute(f"DELETE FROM {bm25.DOCS} WHERE node_id='a'")
         elif kind == "pending":
             conn.execute(f"INSERT OR IGNORE INTO {bm25.PENDING}(space,node_id) VALUES ('resource','a')")
+        elif kind == "duplicate":
+            conn.execute("UPDATE vectors_kure SET metadata=? WHERE node_id='a'", ('{"pack_id":"alpha","pack_id":"alpha"}',))
+        elif kind == "alias":
+            conn.execute("UPDATE vectors_kure SET metadata=? WHERE node_id='a'", ('{"pack_id":"alpha","pack":"alpha"}',))
+        elif kind == "bad_json":
+            conn.execute("UPDATE vectors_kure SET metadata='[]' WHERE node_id='a'")
+        elif kind == "owner":
+            conn.execute("UPDATE vectors_kure SET metadata=? WHERE node_id='a'", ('{"pack_id":"alpha","owner_id":"foreign"}',))
+        elif kind == "graph_display":
+            conn.execute("UPDATE graph_nodes SET properties=? WHERE node_id='a'", ('{"pack_id":"alpha","id":"different"}',))
+        elif kind == "external_display":
+            conn.execute("INSERT INTO graph_nodes(node_id,node_type,space_id,properties) VALUES (?,?,?,?)",
+                         ("external", "Document", "resource", '{"pack_id":"other","id":"a"}'))
+        elif kind == "mapping_time":
+            conn.execute(f"UPDATE {bm25.DOCS} SET updated_at='different' WHERE node_id='a'")
+        elif kind == "index_backfill":
+            conn.execute(f"UPDATE {bm25.META} SET value='backfill' WHERE key='state'")
+        elif kind == "name_collision":
+            conn.execute("INSERT INTO graph_nodes(node_id,node_type,space_id,properties) VALUES (?,?,?,?)",
+                         ("destination-long", "Document", "resource", '{"pack_id":"other"}'))
         else:
             conn.execute("UPDATE vectors_kure SET metadata='{}' WHERE node_id='a'")
     with pytest.raises(MoveConflictError):
