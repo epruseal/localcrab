@@ -1094,11 +1094,11 @@ def _set_source_metadata(env, source_id, raw):
 
 
 def _source_and_slot(env, source_id):
-    """원본 행(본문, 메타데이터)과 슬롯 행 전체를 낸다. 실행 전후 내용이 같은지 비교한다."""
+    """원본과 슬롯의 전 열을 낸다. 실행 전후 내용이 같은지 비교한다."""
     from tests.test_single_incremental_load import _connection
 
     with sqlite3.connect(env.paths["doc"]) as conn:
-        source = conn.execute("SELECT text, metadata FROM doc_sources WHERE source_id=?",
+        source = conn.execute("SELECT * FROM doc_sources WHERE source_id=?",
                               (source_id,)).fetchall()
     with _connection(env.paths["vec"]) as conn:
         slot = conn.execute("SELECT * FROM vectors_kure WHERE node_id=?", (source_id,)).fetchall()
@@ -1168,7 +1168,7 @@ def test_chunk_source_whose_owner_changed_after_the_snapshot_keeps_source_and_sl
 
 
 @pytest.mark.parametrize("layout", _LAYOUTS)
-def test_shared_id_node_is_deleted_while_its_moved_chunk_source_keeps_the_slot(tmp_path, monkeypatch, layout):
+def test_shared_id_node_and_owned_slot_are_deleted_while_foreign_source_is_kept(tmp_path, monkeypatch, layout):
     """다른 팩 원본은 남기고 입력에서 빠진 요청 팩 노드와 슬롯은 지운다."""
     env = _Env(layout, tmp_path / layout, monkeypatch)
     try:
@@ -1476,3 +1476,75 @@ def test_shared_vector_pg_distinguishes_foreign_objects_from_string_scalars():
         with engine.begin() as conn:
             conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         engine.dispose()
+
+
+def test_shared_vector_pg_deletes_normal_target_and_keeps_scalar_target(tmp_path, monkeypatch):
+    """실제 PG 삭제 단계는 정상 객체 슬롯만 지우고 문자열 스칼라 슬롯은 남긴다."""
+    import os
+    from contextlib import nullcontext
+
+    from sqlalchemy import create_engine, text
+
+    from opencrab.stores._pg_url import normalize_pg_url
+    from opencrab.stores._sql_dialect import POSTGRES
+    from opencrab.stores.pg_vector_store import PgVectorStore
+
+    url = os.environ.get("OPENCRAB_PG_TEST_URL")
+    if not url:
+        pytest.skip("OPENCRAB_PG_TEST_URL not set; PG store tests skipped")
+    engine = create_engine(normalize_pg_url(url))
+    env = _Env("five", tmp_path / "registry", monkeypatch)
+    class EndVectorStage(BaseException):
+        pass
+    with engine.connect() as conn:
+        class Reader:
+            _dialect = POSTGRES
+            _table = staticmethod(lambda name: "pg_temp." + name)
+            _row_get = staticmethod(lambda row, key: row._mapping[key])
+            def _fetch_all(self, statement, params):
+                return conn.execute(text(statement), params).all()
+            def _fetch_one(self, statement, params):
+                return conn.execute(text(statement), params).first()
+            def _exec_write(self, *args):
+                raise AssertionError("unexpected document write")
+            def delete_node(self, *args):
+                raise EndVectorStage()
+            delete_edge = _exec_write
+        class Vector(PgVectorStore):
+            def __init__(self):
+                self._engine, self._available, self._table = engine, True, "pg_temp.slots"
+            def _pg_connection(self, *, write=False):
+                return nullcontext(conn)
+        keys = {"ordinary", "scalar_target", "scalar_control"}
+        targets = keys - {"scalar_control"}
+        try:
+            for definition in (
+                "slots(node_id text, pack_id text)",
+                "graph_nodes(node_id text, node_type text, properties jsonb)",
+                "graph_edges(from_id text, to_id text, properties jsonb)",
+                "doc_sources(source_id text, metadata jsonb)",
+                "doc_nodes(node_id text, properties jsonb)",
+            ):
+                conn.exec_driver_sql("CREATE TEMP TABLE " + definition)
+            for key in keys:
+                values = {"id": key, "pack": PACK, "foreign": OTHER}
+                conn.execute(text("INSERT INTO pg_temp.slots VALUES (:id,:pack)"), values)
+                conn.execute(text("INSERT INTO pg_temp.doc_sources VALUES "
+                                  "(:id,jsonb_build_object('pack_id',CAST(:foreign AS text)))"), values)
+                obj = "jsonb_build_object('pack_id',CAST(:pack AS text))"
+                props = obj if key == "ordinary" else "to_jsonb(CAST(" + obj + " AS text))"
+                conn.execute(text("INSERT INTO pg_temp.graph_nodes VALUES (:id,'Document'," + props + ")"), values)
+            state = {"nodes": {key: ("Document", "resource", {"pack_id": PACK}) for key in targets},
+                     "chunks": {}, "edges": set(), "vec_ids": keys, "doc_node_spaces": {}}
+            before = conn.exec_driver_sql("SELECT * FROM pg_temp.doc_sources ORDER BY source_id").all()
+            with principal_scope(env.principal), pytest.raises(EndVectorStage):
+                reader = Reader()
+                pack_load.incremental_finalize(PACK, reader, reader, Vector(), state,
+                                               {"input"}, set(), set(), True, 1, 0, sql=env.sql)
+            assert set(conn.exec_driver_sql("SELECT node_id FROM pg_temp.slots").scalars()) == {
+                "scalar_target", "scalar_control"}
+            assert conn.exec_driver_sql("SELECT * FROM pg_temp.doc_sources ORDER BY source_id").all() == before
+        finally:
+            conn.rollback()
+            env.close()
+            engine.dispose()

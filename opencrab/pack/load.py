@@ -4716,7 +4716,7 @@ def _finalize_shared_vector_ids(graph, docs, pack_name, ids, node_targets, sourc
         (graph, "graph_nodes", "node_id", "properties"),
         (docs, "doc_sources", "source_id", "metadata"),
     ):
-        candidates = reclaimable - node_targets if table == "graph_nodes" else reclaimable & source_kept
+        candidates = reclaimable if table == "graph_nodes" else reclaimable & source_kept
         if store._dialect.name == "sqlite":
             object_sql = f"CASE WHEN {json_valid_expr(column)} THEN json_type({column}) = 'object' ELSE 0 END"
         else:
@@ -4738,8 +4738,9 @@ def _finalize_shared_vector_ids(graph, docs, pack_name, ids, node_targets, sourc
                         props, corrupted = {}, True
                     owner = _source_owner(props) if not corrupted else None
                     valid = not corrupted
+                deleting_node = table == "graph_nodes" and item_id in node_targets
                 if not (valid and is_object
-                        and isinstance(owner, str) and owner and owner != pack_name):
+                        and (deleting_node or isinstance(owner, str) and owner and owner != pack_name)):
                     reclaimable.discard(item_id)
                 elif table == "doc_sources":
                     owned = store._fetch_one(
