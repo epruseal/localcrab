@@ -89,7 +89,6 @@ BINARY 2-STAGE ANN (VECTOR_ANN=binary, docs/vector-backends.md section 4.1):
 
 from __future__ import annotations
 
-import contextlib
 import itertools
 import json
 import logging
@@ -99,7 +98,7 @@ import sqlite3
 import struct
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
@@ -170,6 +169,12 @@ def _declared_dim(sql: str | None) -> int | None:
 # post-filter over at most this many rows per KNN call. When that cut can drop a
 # match, the exact path answers with `_knn_matching` instead (#739).
 _VEC0_K_MAX = 4096
+
+# Attempts of a filtered exact query on a five-file connection outside a transaction to
+# read its KNN rows and fallback in one commit state (#739, `_exact_filtered`). A change of
+# `PRAGMA data_version` between two reads (a commit or a checkpoint of another connection)
+# starts the next attempt.
+_EXACT_STATE_ATTEMPTS = 3
 
 # Threshold (issue #147 §3.4(c)) separating "cheap exact per-pack KNN" from
 # "single unpartitioned KNN + Python pack post-filter" (the binary ANN candidate
@@ -959,17 +964,11 @@ class SqliteVecStore(_SqliteConnMixin):
         The two exact branches with a filter check their KNN results with
         ``_may_have_missed``. When a matching row can lie past the ``fetch_k`` cut of a
         KNN call, ``_exact_fallback`` answers with an exact KNN over the matching rows
-        of the same partitions (#739). Both run in one read state
-        (``_exact_read_state``).
+        of the same partitions (#739). The answer comes from one commit state
+        (``_exact_filtered``).
         """
         if pack_values:
-            with self._exact_read_state(predicate):
-                calls = [self._knn(qvec, fetch_k, pack=pk) for pk in pack_values]
-                rows = [row for part in calls for row in part]
-                rows.sort(key=lambda r: r["distance"])
-                if self._may_have_missed(rows, calls, predicate, fetch_k, n_results):
-                    return self._exact_fallback(qvec, predicate, n_results, rows, pack_values)
-            return rows
+            return self._exact_filtered(qvec, predicate, fetch_k, n_results, pack_values)
         # `allow_ann` (#671) is true in five-file mode on a connection without an open
         # transaction (#705), or in single-file mode inside the query's own read snapshot.
         # `_get_ann_cache` reads the invalidation epoch first. No database
@@ -983,37 +982,84 @@ class SqliteVecStore(_SqliteConnMixin):
             )
             if rows_ann is not None:
                 return rows_ann
-        with self._exact_read_state(predicate):
-            rows = self._knn(qvec, fetch_k, pack=None)
-            if self._may_have_missed(rows, [rows], predicate, fetch_k, n_results):
-                return self._exact_fallback(qvec, predicate, n_results, rows, None)
-        return rows
+        return self._exact_filtered(qvec, predicate, fetch_k, n_results, None)
 
     # ------------------------------------------------------------------
     # Exact path: recovery of matches past the top-k cut (#739)
     # ------------------------------------------------------------------
 
-    @contextlib.contextmanager
-    def _exact_read_state(
-        self, predicate: Callable[[dict[str, Any]], bool] | None
-    ) -> Iterator[None]:
-        """Let the KNN calls of a filtered exact query and its fallback read one commit state.
+    def _exact_filtered(
+        self,
+        qvec: list[float],
+        predicate: Callable[[dict[str, Any]], bool] | None,
+        fetch_k: int,
+        n_results: int,
+        packs: list[str] | None,
+    ) -> list[dict[str, Any]]:
+        """Exact KNN (one call per pack in ``packs``, else one global call) and, when its
+        cut can miss a match, ``_exact_fallback`` (#739).
 
-        Single-file mode is already inside the query's read snapshot, and a caller's open
-        transaction is used as it is. On a five-file connection without an open transaction,
-        open a read transaction here and close it with a rollback. An unfiltered query has no
-        fallback and opens nothing.
+        The answer must come from one commit state. Single-file mode is already inside the
+        query's read snapshot, and a caller's open transaction is used as it is. A filtered
+        query on a five-file connection outside a transaction runs no transaction statement
+        (a connection can refuse BEGIN or ROLLBACK, and before #739 this path ran none).
+        It reads ``PRAGMA data_version`` before and after all reads of one attempt instead.
+        The same value proves that no other connection committed in between. A changed
+        value can also come from a checkpoint without a write, so the attempt is repeated,
+        at most ``_EXACT_STATE_ATTEMPTS`` times. When every attempt sees a change, or the
+        value cannot be read, the post-filter of the first attempt's KNN rows serves the
+        query: the rows that this path returned before #739 at the same moment.
         """
-        conn = self._conn
-        own = predicate is not None and not conn.in_transaction
+        watch = predicate is not None and not self._conn.in_transaction
+        first: list[dict[str, Any]] | None = None
+        for _attempt in range(_EXACT_STATE_ATTEMPTS):
+            before = self._data_version() if watch else None
+            rows, calls = self._exact_knn(qvec, fetch_k, packs)
+            if first is None:
+                first = rows
+            answer = rows
+            if self._may_have_missed(rows, calls, predicate, fetch_k, n_results):
+                answer = self._exact_fallback(qvec, predicate, n_results, rows, packs)
+            if not watch:
+                return answer
+            after = self._data_version()
+            if before is None or after is None:
+                return first
+            if after == before:
+                return answer
+        logger.warning(
+            "exact filtered query saw a new commit state on every attempt, the first KNN "
+            "result serves the query: code=exact_read_state_changed"
+        )
+        return first if first is not None else []
+
+    def _exact_knn(
+        self, qvec: list[float], fetch_k: int, packs: list[str] | None
+    ) -> tuple[list[dict[str, Any]], list[list[dict[str, Any]]]]:
+        """KNN rows merged in distance order, and the rows of each KNN call."""
+        if packs is None:
+            rows = self._knn(qvec, fetch_k, pack=None)
+            return rows, [rows]
+        calls = [self._knn(qvec, fetch_k, pack=pk) for pk in packs]
+        rows = [row for part in calls for row in part]
+        rows.sort(key=lambda r: r["distance"])
+        return rows, calls
+
+    def _data_version(self) -> int | None:
+        """``PRAGMA data_version`` of this connection, or None when it cannot be read.
+
+        The statement runs to its end, so it holds no read transaction afterwards. The log
+        carries a fixed code and the exception type only (docs/observability-rules.md).
+        """
         try:
-            # Inside the try: BEGIN can raise after it opened the transaction (#705).
-            if own:
-                conn.execute("BEGIN")
-            yield
-        finally:
-            if own:
-                conn.rollback()
+            return int(self._conn.execute("PRAGMA data_version").fetchall()[0][0])
+        except sqlite3.Error as exc:
+            logger.warning(
+                "exact filtered query cannot check its commit state, the first KNN result "
+                "serves the query: code=exact_read_state_unavailable type=%s",
+                type(exc).__name__,
+            )
+            return None
 
     @staticmethod
     def _may_have_missed(

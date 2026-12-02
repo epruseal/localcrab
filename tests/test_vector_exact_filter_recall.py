@@ -267,26 +267,171 @@ def test_non_text_primary_key_returns_the_prior_result(tmp_path, monkeypatch, ca
         store.close()
 
 
-def test_fallback_reads_the_state_of_the_first_knn(opened, monkeypatch):
-    """다섯 파일 모드: 첫 KNN 뒤 대체 질의 전에 다른 연결이 맞는 행을 지워도 첫 KNN의 읽기 상태로 답한다."""
-    rows = _rows(["P0", "P1"]) + [("mid", "P0", "far", _at(0.2, 7))]
-    path, store = opened("five", "", rows)
-    original = store._knn_matching
+# ---------------------------------------------------------------------------
+# 다섯 파일 모드의 읽기 상태: 트랜잭션 문장 없이 data_version으로 확인한다
+# ---------------------------------------------------------------------------
 
-    def delete_then_match(*args, **kwargs):
+
+def _other_conn(path, sql):
+    """다른 연결로 SQL 하나를 실행하고 커밋한다."""
+    other = sqlite3.connect(path)
+    try:
+        other.enable_load_extension(True)
+        sqlite_vec.load(other)
+        other.execute(sql)
+        other.commit()
+    finally:
+        other.close()
+
+
+def _once_before(monkeypatch, store, name, action):
+    """`store.<name>`의 첫 호출 전에만 `action()`을 실행한다."""
+    original = getattr(store, name)
+    done = []
+
+    def wrapper(*args, **kwargs):
+        if not done:
+            done.append(1)
+            action()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, name, wrapper)
+
+
+MID = ("mid", "P0", "far", _at(0.2, 7))
+
+
+def test_commit_between_knn_and_fallback_answers_from_one_state(opened, monkeypatch, caplog):
+    """첫 KNN 뒤 대체 질의 전에 다른 연결이 맞는 행을 지우고 커밋하면, 다시 읽어 커밋 뒤 상태의 정답을 낸다."""
+    rows = _rows(["P0", "P1"]) + [MID]
+    path, store = opened("five", "", rows)
+    _once_before(monkeypatch, store, "_knn_matching",
+                 lambda: _other_conn(path, f"DELETE FROM {store._table} WHERE node_id = 'mid'"))
+    where = _build_chroma_where(spaces=["far"], pack_ids=None)
+    with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
+        hits = _ids(store.query("Q", n_results=4, where=where))
+    assert hits == _reference(rows[:-1], where, 4)
+    assert "code=exact_read_state" not in caplog.text
+
+
+def test_checkpoint_between_knn_and_fallback_keeps_the_answer(opened, monkeypatch):
+    """쓰기 없는 체크포인트도 data_version을 바꿀 수 있다. 다시 읽으므로 정답을 버리지 않는다."""
+    rows = _rows(["P0", "P1"]) + [MID]
+    path, store = opened("five", "", rows)
+    _once_before(monkeypatch, store, "_knn_matching",
+                 lambda: _other_conn(path, "PRAGMA wal_checkpoint(TRUNCATE)"))
+    versions = iter([1, 2, 2, 2])
+    monkeypatch.setattr(store, "_data_version", lambda: next(versions))
+    where = _build_chroma_where(spaces=["far"], pack_ids=None)
+    assert _ids(store.query("Q", n_results=4, where=where)) == _reference(rows, where, 4)
+
+
+def test_state_changing_on_every_attempt_returns_the_first_result(opened, monkeypatch, caplog):
+    """시도마다 상태가 바뀌면 첫 시도의 첫 KNN 후필터 결과(#739 전 결과)를 낸다."""
+    rows = _rows(["P0", "P1"]) + [MID]
+    path, store = opened("five", "", rows)
+    _once_before(monkeypatch, store, "_knn_matching",
+                 lambda: _other_conn(path, f"DELETE FROM {store._table} WHERE node_id = 'mid'"))
+    versions = iter(range(100))
+    monkeypatch.setattr(store, "_data_version", lambda: next(versions))
+    calls = _calls(monkeypatch, store, "_knn_matching")
+    where = _build_chroma_where(spaces=["far"], pack_ids=None)
+    with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
+        hits = _ids(store.query("Q", n_results=4, where=where))
+    assert hits == ["mid"]  # 첫 시도의 첫 KNN(mid + near 7개)을 거른 결과
+    assert len(calls) == 3
+    assert "code=exact_read_state_changed" in caplog.text
+
+
+def test_commit_between_pack_knn_calls_answers_from_one_state(opened, monkeypatch):
+    """팩별 자리: 첫 팩의 KNN 뒤 다른 연결이 커밋하면 두 상태가 섞인 답을 내지 않는다."""
+    rows = [("a", "P0", "s", _at(3, 1)), ("x0", "P0", "t", _at(5, 2)), ("x1", "P1", "t", _at(7, 3))]
+    path, store = opened("five", "", rows)
+
+    def move():
         other = sqlite3.connect(path)
         try:
             other.enable_load_extension(True)
             sqlite_vec.load(other)
-            other.execute(f"DELETE FROM {store._table} WHERE node_id = 'mid'")
+            other.execute(f"DELETE FROM {store._table} WHERE node_id = 'a'")
+            other.execute(
+                f"INSERT INTO {store._table}(node_id, pack_id, embedding, document, metadata)"
+                " VALUES (?, ?, ?, ?, ?)",
+                ("b", "P1", _at(4, 4).tobytes(), "doc b", json.dumps({"pack_id": "P1", "space": "s"})),
+            )
             other.commit()
         finally:
             other.close()
-        return original(*args, **kwargs)
 
-    monkeypatch.setattr(store, "_knn_matching", delete_then_match)
+    original = store._knn
+
+    def knn(qvec, k, pack):
+        result = original(qvec, k, pack)
+        if pack == "P0" and not getattr(knn, "done", False):
+            knn.done = True
+            move()
+        return result
+
+    monkeypatch.setattr(store, "_knn", knn)
+    where = _build_chroma_where(spaces=["s"], pack_ids=["P0", "P1"])
+    assert _ids(store.query("Q", n_results=2, where=where)) in (["a"], ["b"])
+
+
+@pytest.mark.parametrize("kind", ["deny_begin", "interrupt_in_transaction"])
+def test_connection_that_refuses_transactions_still_answers(opened, kind):
+    """정확 경로는 트랜잭션 문장을 실행하지 않는다. 그 문장을 막는 연결에서도 정답을 내고 트랜잭션을 남기지 않는다."""
+    rows = _rows(["P0", "P1"])
+    _path, store = opened("five", "", rows)
+    conn = store._conn
+    if kind == "deny_begin":
+        conn.set_authorizer(
+            lambda action, arg1, *_rest: sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_TRANSACTION and arg1 == "BEGIN" else sqlite3.SQLITE_OK
+        )
+    else:
+        conn.set_progress_handler(lambda: int(conn.in_transaction), 1)
+    try:
+        where = _build_chroma_where(spaces=["far"], pack_ids=None)
+        assert _ids(store.query("Q", n_results=4, where=where)) == _reference(rows, where, 4)
+        assert not conn.in_transaction
+    finally:
+        conn.set_authorizer(None)
+        conn.set_progress_handler(None, 1)
+
+
+def test_unreadable_data_version_returns_the_first_result(opened, caplog):
+    """data_version을 읽지 못하면 대체 질의 결과를 쓰지 않고 첫 KNN 후필터 결과를 낸다."""
+    rows = _rows(["P0", "P1"])
+    _path, store = opened("five", "", rows)
+    conn = store._conn
+    conn.set_authorizer(
+        lambda action, arg1, *_rest: sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_PRAGMA and arg1 == "data_version" else sqlite3.SQLITE_OK
+    )
+    try:
+        where = _build_chroma_where(spaces=["far"], pack_ids=None)
+        with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
+            assert store.query("Q", n_results=4, where=where) == []
+        assert "code=exact_read_state_unavailable" in caplog.text
+    finally:
+        conn.set_authorizer(None)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_query_inside_a_transaction_reads_no_data_version(opened, monkeypatch, mode):
+    """단일 파일 모드의 질의 스냅숏과 호출자 트랜잭션 안에서는 이미 한 읽기 상태다."""
+    rows = _rows(["P0", "P1"])
+    _path, store = opened(mode, "", rows)
+    calls = _calls(monkeypatch, store, "_data_version")
     where = _build_chroma_where(spaces=["far"], pack_ids=None)
-    assert _ids(store.query("Q", n_results=4, where=where)) == _reference(rows, where, 4)
+    if mode == "five":
+        store._conn.execute("BEGIN")
+    try:
+        assert _ids(store.query("Q", n_results=4, where=where)) == _reference(rows, where, 4)
+    finally:
+        if mode == "five":
+            store._conn.rollback()
+    assert calls == []
 
 
 @pytest.mark.parametrize("mode", MODES)
