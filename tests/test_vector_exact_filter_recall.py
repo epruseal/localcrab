@@ -417,6 +417,36 @@ def test_unreadable_data_version_returns_the_first_result(opened, caplog):
         conn.set_authorizer(None)
 
 
+def test_ignored_data_version_returns_the_first_result(opened, caplog):
+    """authorizer가 data_version을 IGNORE로 막으면 그 PRAGMA는 행 없이 끝난다. 예외 없이 첫 KNN 후필터 결과를 낸다."""
+    rows = _rows(["P0", "P1"]) + [MID]
+    _path, store = opened("five", "", rows)
+    conn = store._conn
+    conn.set_authorizer(
+        lambda action, arg1, *_rest: sqlite3.SQLITE_IGNORE
+        if action == sqlite3.SQLITE_PRAGMA and arg1 == "data_version" else sqlite3.SQLITE_OK
+    )
+    try:
+        where = _build_chroma_where(spaces=["far"], pack_ids=None)
+        with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
+            assert _ids(store.query("Q", n_results=4, where=where)) == ["mid"]
+        assert "code=exact_read_state_unavailable" in caplog.text
+    finally:
+        conn.set_authorizer(None)
+
+
+def test_failing_retry_returns_the_first_result(opened, monkeypatch, caplog):
+    """다시 읽기가 예외를 내면(다른 연결이 그 사이에 깨진 메타데이터 행을 넣음) 첫 시도의 결과를 낸다."""
+    rows = _rows(["P0", "P1"]) + [MID]
+    path, store = opened("five", "", rows)
+    _once_before(monkeypatch, store, "_knn_matching",
+                 lambda: _raw_insert(path, store._table, "broken", "P0", _at(0.5, 6), "{"))
+    where = _build_chroma_where(spaces=["far"], pack_ids=None)
+    with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
+        assert _ids(store.query("Q", n_results=4, where=where)) == ["mid"]
+    assert "code=exact_retry_failed" in caplog.text
+
+
 @pytest.mark.parametrize("mode", MODES)
 def test_query_inside_a_transaction_reads_no_data_version(opened, monkeypatch, mode):
     """단일 파일 모드의 질의 스냅숏과 호출자 트랜잭션 안에서는 이미 한 읽기 상태다."""

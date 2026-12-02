@@ -1006,32 +1006,44 @@ class SqliteVecStore(_SqliteConnMixin):
         It reads ``PRAGMA data_version`` before and after all reads of one attempt instead.
         The same value proves that no other connection committed in between. A changed
         value can also come from a checkpoint without a write, so the attempt is repeated,
-        at most ``_EXACT_STATE_ATTEMPTS`` times. When every attempt sees a change, or the
-        value cannot be read, the post-filter of the first attempt's KNN rows serves the
-        query: the rows that this path returned before #739 at the same moment.
+        at most ``_EXACT_STATE_ATTEMPTS`` times. The first attempt's KNN rows are the rows
+        that this path returned before #739 at the same moment. They serve the query (through
+        the post-filter of ``query()``) when every attempt sees a change, when the value
+        cannot be read, or when a later step (a fallback check or a repeated read) raises.
+        Only the first KNN and its completeness walk can raise to the caller, as the KNN and
+        the post-filter did before #739.
         """
         watch = predicate is not None and not self._conn.in_transaction
-        first: list[dict[str, Any]] | None = None
-        for _attempt in range(_EXACT_STATE_ATTEMPTS):
-            before = self._data_version() if watch else None
-            rows, calls = self._exact_knn(qvec, fetch_k, packs)
-            if first is None:
-                first = rows
-            answer = rows
-            if self._may_have_missed(rows, calls, predicate, fetch_k, n_results):
-                answer = self._exact_fallback(qvec, predicate, n_results, rows, packs)
-            if not watch:
-                return answer
-            after = self._data_version()
-            if before is None or after is None:
-                return first
-            if after == before:
-                return answer
+        before = self._data_version() if watch else None
+        first, calls = self._exact_knn(qvec, fetch_k, packs)
+        missed = self._may_have_missed(first, calls, predicate, fetch_k, n_results)
+        if not watch:
+            return self._exact_fallback(qvec, predicate, n_results, first, packs) if missed else first
+        try:
+            rows = first
+            for attempt in range(_EXACT_STATE_ATTEMPTS):
+                if attempt:
+                    before = self._data_version()
+                    rows, calls = self._exact_knn(qvec, fetch_k, packs)
+                    missed = self._may_have_missed(rows, calls, predicate, fetch_k, n_results)
+                answer = self._exact_fallback(qvec, predicate, n_results, rows, packs) if missed else rows
+                after = self._data_version()
+                if before is None or after is None:
+                    return first
+                if after == before:
+                    return answer
+        except Exception as exc:
+            logger.warning(
+                "exact filtered query failed to read one commit state again, the first KNN "
+                "result serves the query: code=exact_retry_failed type=%s",
+                type(exc).__name__,
+            )
+            return first
         logger.warning(
             "exact filtered query saw a new commit state on every attempt, the first KNN "
             "result serves the query: code=exact_read_state_changed"
         )
-        return first if first is not None else []
+        return first
 
     def _exact_knn(
         self, qvec: list[float], fetch_k: int, packs: list[str] | None
@@ -1048,12 +1060,14 @@ class SqliteVecStore(_SqliteConnMixin):
     def _data_version(self) -> int | None:
         """``PRAGMA data_version`` of this connection, or None when it cannot be read.
 
-        The statement runs to its end, so it holds no read transaction afterwards. The log
-        carries a fixed code and the exception type only (docs/observability-rules.md).
+        The statement runs to its end, so it holds no read transaction afterwards. Any
+        failure gives None: an error, or no row (an authorizer that answers SQLITE_IGNORE).
+        The log carries a fixed code and the exception type only
+        (docs/observability-rules.md).
         """
         try:
             return int(self._conn.execute("PRAGMA data_version").fetchall()[0][0])
-        except sqlite3.Error as exc:
+        except Exception as exc:
             logger.warning(
                 "exact filtered query cannot check its commit state, the first KNN result "
                 "serves the query: code=exact_read_state_unavailable type=%s",
