@@ -543,11 +543,13 @@ class SharedSqliteFile:
             conn.execute("BEGIN")
             if conn.execute("SELECT 1 FROM temp.sqlite_master LIMIT 1").fetchone() is not None:
                 return None
-            # 잠금 경로는 이 스레드의 공유 연결로 판정하므로 그 연결의 temp 객체도 본다. 연결을 새로 만들지 않는다.
+            # 잠금 경로는 이 스레드의 공유 연결로 판정하므로 그 연결의 temp 객체와 문자열 변환도 본다.
+            # 판정 연결과 같은 읽기 결과를 낸다고 확인하지 못하면 None이다. 연결을 새로 만들지 않는다.
             current = getattr(self.local, "conn", None)
-            if current is not None and current.execute(
-                "SELECT 1 FROM temp.sqlite_master LIMIT 1"
-            ).fetchone() is not None:
+            if current is not None and (
+                current.text_factory is not str
+                or current.execute("SELECT 1 FROM temp.sqlite_master LIMIT 1").fetchone() is not None
+            ):
                 return None
             # main을 먼저 읽어 읽기 스냅숏을 연 뒤 저널 모드를 본다.
             conn.execute("SELECT count(*) FROM main.sqlite_master").fetchone()

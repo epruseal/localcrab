@@ -576,14 +576,23 @@ class SQLStore:
                     self._register_refusal_recheck()
                 raise RuntimeError("unmanaged single-file check refused the open") from self._open_refusal
 
+            engine_has_temp = False
             with self._engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
+                if self._shared is not None and self._is_sqlite:
+                    # #691: 잠금 경로는 이 엔진의 연결로 판정한다. 그 연결에 temp 객체가 있으면 판정 연결과
+                    # 결과가 다를 수 있으므로 잠금 경로로 간다.
+                    engine_has_temp = conn.execute(
+                        text("SELECT 1 FROM temp.sqlite_master LIMIT 1")
+                    ).first() is not None
 
             self._available = True
             logger.info("SQL store connected (%s)", self._url.split("@")[-1])
             # #691: 결속을 검증한 단일 파일의 스키마가 최신이면 write.lock과 _create_tables()를 건너뛴다.
             if self._create_tables_on_connect and (
-                self._shared is None or self._shared.read_snapshot(self._current_schema_state) is None
+                self._shared is None
+                or engine_has_temp
+                or self._shared.read_snapshot(self._current_schema_state) is None
             ):
                 # issue #141 항목 2: 부트스트랩 DDL을 write.lock 으로 감싼다
                 # (SQLite 전용, PG/in-memory 는 write_lock_for_store 가 no-op).

@@ -402,6 +402,46 @@ def test_ac3_temp_object_on_thread_connection_takes_lock_path(tmp_path, monkeypa
         graph.close()
 
 
+def test_ac3_bytes_text_factory_on_thread_connection_takes_lock_path(tmp_path, monkeypatch):
+    """현재 스레드 공유 연결의 문자열 변환이 판정 연결과 다르면 잠금 경로다."""
+    from opencrab.stores import factory
+
+    built = _authorized(tmp_path, monkeypatch)
+    graph = factory.make_graph_store(_single_settings(built.root))
+    try:
+        conn = graph.shared_file.connection()
+        conn.text_factory = bytes
+        _assert_lock_path(built, monkeypatch, "make_doc_store")
+        conn.text_factory = str
+    finally:
+        graph.close()
+
+
+def test_ac3_temp_object_on_sql_engine_connection_takes_lock_path(tmp_path, monkeypatch):
+    """SQLStore가 판정에 쓰는 엔진 연결에 temp 객체가 있으면 잠금 경로다."""
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.pool import StaticPool
+
+    from opencrab.stores import factory
+    from opencrab.stores.sql_store import SQLStore
+
+    built = _authorized(tmp_path, monkeypatch)
+    graph = factory.make_graph_store(_single_settings(built.root))
+    url = f"sqlite:///{built.root / 'single.db'}"
+    engine = create_engine(url, poolclass=StaticPool, connect_args={"check_same_thread": False})
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("CREATE TEMP TABLE packs (note TEXT)"))
+        with _Holder(str(built.root)) as holder:
+            with pytest.raises(TimeoutError) as caught:
+                SQLStore(url, shared=graph.shared_file, engine=engine)
+            assert holder.alive()
+        assert type(caught.value).__name__ == _TIMEOUT_NAME
+    finally:
+        engine.dispose()
+        graph.close()
+
+
 # ---------------------------------------------------------------------------
 # AC4: 트리거 이름 대소문자만 바뀐 root
 # ---------------------------------------------------------------------------
