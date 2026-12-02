@@ -4809,8 +4809,22 @@ class TestStubsMatchTheRealStoreContract:
             if isinstance(x, ast.Call) and isinstance(x.func, ast.Attribute)
             and isinstance(x.func.value, ast.Name) and x.func.value.id == "vec"
         }
-        # `available` 은 속성이라 Call 에 안 잡힌다. 메서드만 본다.
-        missing = sorted(called - set(dir(_RecordingVec)))
+        from opencrab.stores.pg_vector_store import PgVectorStore
+        from opencrab.stores.sqlite_vec_store import SqliteVecStore
+        from tests import test_pack_load_r22_finalize_protect as finalize
+
+        backend_calls = {
+            "_slot_owners": (SqliteVecStore, PgVectorStore),
+            "_pg_connection": (PgVectorStore,),
+        }
+        for method, stores in backend_calls.items():
+            assert method in called
+            assert all(callable(getattr(store, method, None)) for store in stores)
+        assert callable(finalize.test_foreign_graph_does_not_keep_owned_stale_chunk_slot)
+        assert callable(finalize.test_shared_vector_pg_deletes_normal_target_and_keeps_scalar_target)
+        # 위 두 행동 시험은 실제 SQL 소유 열과 PG 삭제 경계를 실행한다.
+        # `available`은 속성이다. 나머지 공통 호출은 기록 대역이 전량 제공한다.
+        missing = sorted(called - backend_calls.keys() - set(dir(_RecordingVec)))
         assert not missing, (
             f"load.py 가 vec.{missing} 를 부르는데 _RecordingVec 에 없다 — "
             "그 경로는 테스트에서 실행조차 안 된다")
