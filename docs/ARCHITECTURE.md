@@ -768,6 +768,13 @@ python3 -c 'import sqlite3; print(sqlite3.connect(":memory:").execute("SELECT js
 SQL에서 `json_extract()`를 쓴다. upsert 경로 역시 그대로 타므로 3.24.0 하한도
 적용된다.
 
+SQLite 3.45 이상에서 이 술어는 JSON5 텍스트도 통과시킨다. `json.loads()`는 그런 텍스트와
+자릿수 한도를 넘는 정수를 읽지 못한다. `keyword_search()`와 `keyword_search_per_pack()`은
+메타데이터를 읽지 못한 행만 결과에서 빼고, 뺀 건수를 경고 로그 한 줄로 남긴다(#763).
+뺀 행도 SQL의 건수 절단(`keyword_search()`의 `LIMIT`, `keyword_search_per_pack()`의 팩별
+순번 절단)에 들어가므로 결과가 요청 건수보다 적을 수 있다. 팩 증분 적재의 라이브
+상태 읽기(`live_pack_state`)는 그런 행을 만나면 지금처럼 예외로 멈춘다.
+
 ---
 
 ## 8. 임베딩 백엔드 (EMBEDDING_BACKEND)
