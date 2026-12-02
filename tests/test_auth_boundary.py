@@ -421,6 +421,8 @@ class TestPrincipalResolutionCreatesNothing:
             require_local_principal()
         assert "opencrab init" not in str(excinfo.value)
         assert "did not connect" in str(excinfo.value)
+        assert "failure code and exception type" in str(excinfo.value)
+        assert "driver error" not in str(excinfo.value)
 
     def test_postgres_path_does_not_run_ddl(self, env, monkeypatch):
         """Pins create_tables=False on the remote branch. Without it the
