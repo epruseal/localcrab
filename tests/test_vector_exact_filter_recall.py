@@ -486,6 +486,49 @@ def test_failing_fallback_on_retry_returns_the_first_result(opened, monkeypatch)
     assert _ids(store.query("Q", n_results=2, where={"space": "s"})) == ["kept"]
 
 
+def test_concurrent_delete_in_retry_fallback_tries_the_next_attempt(opened, monkeypatch):
+    """재시도의 대체 질의가 동시 삭제로 행이 모자라도 상태가 바뀌었으면 다음 시도가 한 상태의 답을 낸다.
+
+    첫 팩의 KNN 뒤 a가 지워지고 b가 들어오므로 첫 시도의 행은 두 상태를 섞는다(a와 b).
+    둘째 시도의 id 제한 KNN이 시작될 때 far가 지워진다. 셋째 시도는 마지막 상태(b만 맞음)를 읽는다.
+    """
+    rows = [(f"n{i}", "P0", "t", _at(1 + i, 1 + i)) for i in range(K_CAP - 1)]
+    rows += [("a", "P0", "s", _at(K_CAP + 0.5, 9)), ("far", "P0", "s", _at(60, 10))]
+    path, store = opened("five", "", rows)
+
+    def move():
+        other = sqlite3.connect(path)
+        try:
+            other.enable_load_extension(True)
+            sqlite_vec.load(other)
+            other.execute(f"DELETE FROM {store._table} WHERE node_id = 'a'")
+            other.execute(
+                f"INSERT INTO {store._table}(node_id, pack_id, embedding, document, metadata)"
+                " VALUES (?, ?, ?, ?, ?)",
+                ("b", "P1", _at(K_CAP + 1, 11).tobytes(), "doc b", json.dumps({"pack_id": "P1", "space": "s"})),
+            )
+            other.commit()
+        finally:
+            other.close()
+
+    _after_first_knn(monkeypatch, store, move)
+    restricted = []
+
+    def trace(sql):
+        if sql.startswith("SELECT node_id, distance") and "json_each" in sql:
+            restricted.append(1)
+            if len(restricted) == 2:
+                _other_conn(path, f"DELETE FROM {store._table} WHERE node_id = 'far'")
+
+    store._conn.set_trace_callback(trace)
+    try:
+        where = _build_chroma_where(spaces=["s"], pack_ids=["P0", "P1"])
+        assert _ids(store.query("Q", n_results=3, where=where)) == ["b"]
+    finally:
+        store._conn.set_trace_callback(None)
+    assert len(restricted) == 2
+
+
 def test_short_restricted_knn_is_no_answer(opened, caplog):
     """id로 제한한 KNN이 요청보다 적은 행을 내면(연결이 json_each 값을 숨김) 정확한 답이 아니다. 첫 KNN 결과를 낸다."""
     rows = _rows(["P0", "P1"]) + [MID]

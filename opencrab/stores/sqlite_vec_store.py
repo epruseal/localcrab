@@ -1020,7 +1020,9 @@ class SqliteVecStore(_SqliteConnMixin):
         the post-filter of ``query()``) when every attempt sees a change, when the value
         cannot be read, or when a later step (a fallback check or a repeated read) raises.
         A repeated attempt serves the query only when it is complete or its fallback gives
-        the exact answer, and the post-filter of its rows does not raise. So a repeated read
+        the exact answer, and the post-filter of its rows does not raise. A repeated attempt
+        without an exact answer gives the first rows if the state did not change, and else
+        starts the next attempt. So a repeated read
         never answers worse than the first attempt. Only the first KNN and its completeness
         walk can raise to the caller, as the KNN and the post-filter did before #739.
         """
@@ -1038,15 +1040,17 @@ class SqliteVecStore(_SqliteConnMixin):
                     rows, calls = self._exact_knn(qvec, fetch_k, packs)
                     missed = self._may_have_missed(rows, calls, predicate, fetch_k, n_results)
                 answer = self._exact_fallback(qvec, predicate, n_results, rows, packs) if missed else rows
-                if attempt:
-                    if missed and answer is rows:
-                        return first
+                # A repeated attempt whose fallback gave no exact answer does not serve the
+                # query. A concurrent commit can cause that, so a changed state still tries
+                # the next attempt.
+                exact = not (attempt and missed and answer is rows)
+                if attempt and exact:
                     self._post_filter(answer, predicate, n_results)
                 after = self._data_version()
                 if before is None or after is None:
                     return first
                 if after == before:
-                    return answer
+                    return answer if exact else first
         except Exception as exc:
             logger.warning(
                 "exact filtered query failed to read one commit state again, the first KNN "
