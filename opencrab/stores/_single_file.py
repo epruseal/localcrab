@@ -379,6 +379,8 @@ class SharedSqliteFile:
         if failed_shared_file(self.db_path) is not None:
             raise RuntimeError("failed SQLite file owner requires close retry")
         self._checked = checked
+        # #691: validate_binding이 끝까지 성공했을 때만 참이다. read_snapshot의 자격이다.
+        self._binding_verified = False
         self._file_handle: int | None = None
         self._lifetime_lock: Any = None
         if checked:
@@ -476,6 +478,7 @@ class SharedSqliteFile:
     def validate_binding(self, root: str, ledger_dir_fd: int, target_dir_fd: int,
                          ledger_name: str, manifest_name: str, marker_name: str) -> None:
         """checked 파일의 수명 잠금 안에서 세대 결속을 검사한다."""
+        self._binding_verified = False
         if not self._checked:
             raise RuntimeError("single SQLite binding requires a checked file")
         self._check_file_identity()
@@ -514,6 +517,53 @@ class SharedSqliteFile:
         if (parent_after.st_dev, parent_after.st_ino) != (ledger_stat.st_dev, ledger_stat.st_ino):
             raise RuntimeError("single SQLite ledger directory changed")
         self._check_file_identity()
+        self._binding_verified = True
+
+    def read_snapshot(self, probe: Callable[[sqlite3.Connection], Any]) -> Any:
+        """판정 전용 읽기 연결의 한 읽기 트랜잭션에서 ``probe(conn)``을 부르고 그 값을 돌려준다(#691).
+
+        ``None``이면 호출자는 잠금 경로로 간다. 결속 검증 표지가 없거나, 파일이 닫혔거나, 현재 스레드가
+        작업 단위 안이면 ``probe``를 부르지 않고 ``None``이다. 판정 연결은 ``mode=ro``로 열고 공유 연결
+        목록과 스레드 연결에 넣지 않는다. 등록된 설정 훅을 걸고 저널 모드는 바꾸지 않는다. 판정 연결이나
+        현재 스레드의 기존 공유 연결에 temp 객체가 있거나, 저널 모드가 wal이 아니면 ``None``이다.
+        판정 중 예외는 종류 이름만 기록하고 ``None``이다. 연결은 어느 경로로 끝나도 닫는다.
+        """
+        if not self._binding_verified or self._closed or self.in_unit_of_work or sqlite_unit_active():
+            return None
+        conn = None
+        try:
+            self._check_file_identity()
+            conn = sqlite3.connect(Path(self.db_path).as_uri() + "?mode=ro", uri=True)
+            self._check_file_identity()
+            conn.row_factory = sqlite3.Row
+            with self.conns_lock:
+                hooks = list(self._hooks)
+            for hook in hooks:
+                hook(conn)
+            conn.execute("BEGIN")
+            if conn.execute("SELECT 1 FROM temp.sqlite_master LIMIT 1").fetchone() is not None:
+                return None
+            # 잠금 경로는 이 스레드의 공유 연결로 판정하므로 그 연결의 temp 객체도 본다. 연결을 새로 만들지 않는다.
+            current = getattr(self.local, "conn", None)
+            if current is not None and current.execute(
+                "SELECT 1 FROM temp.sqlite_master LIMIT 1"
+            ).fetchone() is not None:
+                return None
+            # main을 먼저 읽어 읽기 스냅숏을 연 뒤 저널 모드를 본다.
+            conn.execute("SELECT count(*) FROM main.sqlite_master").fetchone()
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            if not isinstance(mode, str) or mode.lower() != "wal":
+                return None
+            return probe(conn)
+        except Exception as exc:
+            logger.warning("single SQLite schema snapshot failed: %s", type(exc).__name__)
+            return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception as exc:
+                    logger.warning("single SQLite schema snapshot close failed: %s", type(exc).__name__)
 
     def acquire(self, owner: Any, hook: ConnHook | None) -> None:
         """저장소를 등록한다. ``hook``은 그 저장소가 연결에 거는 추가 설정이다.

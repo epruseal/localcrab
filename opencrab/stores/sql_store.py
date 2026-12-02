@@ -362,6 +362,14 @@ _TABLES_SQL_SQLITE = [
     "CREATE INDEX IF NOT EXISTS idx_packs_visibility ON packs (visibility)",
 ]
 
+# The two indexes that the packs migrations build after their ALTER. #691 compares
+# the stored definitions with these exact statements.
+_PACKS_ONE_DEFAULT_INDEX_SQLITE = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_packs_one_default "
+    "ON packs (owner_id) WHERE is_default = 1"
+)
+_PACKS_STATUS_INDEX = "CREATE INDEX IF NOT EXISTS idx_packs_status ON packs (status)"
+
 
 # ---------------------------------------------------------------------------
 # rebac_policies.granted value domain (#152)
@@ -573,7 +581,10 @@ class SQLStore:
 
             self._available = True
             logger.info("SQL store connected (%s)", self._url.split("@")[-1])
-            if self._create_tables_on_connect:
+            # #691: 결속을 검증한 단일 파일의 스키마가 최신이면 write.lock과 _create_tables()를 건너뛴다.
+            if self._create_tables_on_connect and (
+                self._shared is None or self._shared.read_snapshot(self._current_schema_state) is None
+            ):
                 # issue #141 항목 2: 부트스트랩 DDL을 write.lock 으로 감싼다
                 # (SQLite 전용, PG/in-memory 는 write_lock_for_store 가 no-op).
                 with store_bootstrap_lock(write_lock_for_store(self)):
@@ -587,6 +598,21 @@ class SQLStore:
         except Exception as exc:
             logger.warning("SQL store unavailable: %s", exc)
             self._available = False
+
+    @staticmethod
+    def _current_schema_state(conn: Any) -> dict[str, Any] | None:
+        """#691: ``_create_tables()``가 아무것도 바꾸지 않는 SQLite 상태면 빈 dict를, 아니면 None을 돌려준다.
+
+        정적 DDL과 packs 이주의 두 색인이 아무것도 하지 않고, 두 ALTER가 건너뛰는 열이 모두 있어야 한다.
+        """
+        from opencrab.stores._sqlite_base import ddl_is_noop
+
+        if not ddl_is_noop(conn, [*_TABLES_SQL_SQLITE, _PACKS_ONE_DEFAULT_INDEX_SQLITE, _PACKS_STATUS_INDEX]):
+            return None
+        columns = {row[1] for row in conn.execute("PRAGMA main.table_info(packs)")}
+        if not {"is_default", "status"} <= columns:
+            return None
+        return {}
 
     def _register_refusal_recheck(self) -> None:
         """거부를 기록한 엔진이 새 DBAPI 연결을 만들기 전에 보호 검사를 다시 부른다(#671).
@@ -721,12 +747,7 @@ class SQLStore:
             # only the fully-written `= 1` / `= TRUE` form matches) -- keep
             # the two in sync if this predicate ever changes.
             if self._is_sqlite:
-                conn.execute(
-                    text(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_packs_one_default "
-                        "ON packs (owner_id) WHERE is_default = 1"
-                    )
-                )
+                conn.execute(text(_PACKS_ONE_DEFAULT_INDEX_SQLITE))
             else:
                 conn.execute(
                     text(
@@ -879,7 +900,7 @@ class SQLStore:
                         logger.error("packs.status migration failed: %s", exc)
                         raise
 
-            conn.execute(text("CREATE INDEX IF NOT EXISTS idx_packs_status ON packs (status)"))
+            conn.execute(text(_PACKS_STATUS_INDEX))
 
     @contextlib.contextmanager
     def _pg_connection(self, *, write: bool = False):

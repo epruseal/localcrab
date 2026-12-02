@@ -295,7 +295,7 @@ source 형태의 `node_id`는 `source_id`와 같다. `doc_sources`의 메타데�
 `ensure_default_pack`은 새 기본 팩의 ID를 무작위(`secrets.token_hex`)로 정하므로 새 적재마다 기본 팩 ID가 다르다. 대사는 `is_default`가 참인 행의 `pack_id`를 `default:<owner_id>`로 바꿔 해시한다. 대신 다음 두 조건을 따로 확인한다. 기본 팩 ID는 모듈의 기본 팩 접두사(`_DEFAULT_PACK_ID_PREFIX`)로 시작한다. 기본 팩 ID를 `pack_id`로 가진 `doc_nodes`, `doc_sources`, vector 행이 하나도 없다. 코퍼스는 기본 팩에 문서를 두지 않으므로 이 정규화는 검색과 권한에 영향을 주는 값을 숨기지 않는다. 주체 A의 기본 팩은 읽기 범위에 들어가지만 비어 있다.
 
 - `load`는 모든 쓰기를 마친 뒤 store를 닫고 관측 상태를 계산한다. 관측 상태가 기대 상태와 같을 때만 `load-complete.json`을 마지막으로 쓴다. 이 파일에는 코퍼스 manifest digest와 기대 상태가 있다. 같지 않으면 `load`는 차이 나는 표 이름을 출력하고 0이 아닌 코드로 끝난다.
-- 관측 상태는 store 생성자가 아니라 읽기 전용 SQLite 연결(`file:<경로>?mode=ro` URI)로 읽는다. store 생성자는 `write.lock`, WAL 설정, DDL을 실행하므로 대사에 쓰지 않는다. vector의 본문과 메타데이터는 vec0 테이블의 보조 열을 같은 읽기 전용 연결로 읽는다(sqlite-vec 확장을 읽기 전용 연결에 적재한다).
+- 관측 상태는 store 생성자가 아니라 읽기 전용 SQLite 연결(`file:<경로>?mode=ro` URI)로 읽는다. store 생성자는 다섯 파일 모드에서 `write.lock`, WAL 설정, DDL을 실행하므로 대사에 쓰지 않는다(단일 모드에서 스키마가 최신일 때만 잠금 없이 끝난다, #691). vector의 본문과 메타데이터는 vec0 테이블의 보조 열을 같은 읽기 전용 연결로 읽는다(sqlite-vec 확장을 읽기 전용 연결에 적재한다).
 - `run`은 시작할 때 이 파일이 없거나, 코퍼스 manifest digest와 코퍼스에서 다시 계산한 기대 상태가 파일의 값과 다르면 측정 없이 `INCOMPLETE`로 끝난다.
 - `run`은 적재 디렉터리의 DB 파일(WAL과 SHM 포함)을 새 실행 디렉터리로 복사하고, 복사본의 관측 상태를 같은 읽기 전용 방식으로 계산해 기대 상태와 대사한다. 다르면 `INCOMPLETE`다. 실행 디렉터리가 이미 있으면 거부한다. 부분 적재, 잘못된 적재, 이전 실행의 잔여 쓰기는 이 대사에서 걸린다. 두 설정은 같은 초기 상태에서 시작하고, freshness와 동시 쓰기는 적재 디렉터리를 바꾸지 않는다.
 

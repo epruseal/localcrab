@@ -56,7 +56,7 @@ from opencrab.stores import _source_fts_sqlite as _sfts
 from opencrab.stores._graph_common import decode_properties
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.stores._sql_doc_base import DOC_STORE_SCHEMA, _SqlDocStoreBase
-from opencrab.stores._sqlite_base import _SqliteConnMixin
+from opencrab.stores._sqlite_base import _SqliteConnMixin, ddl_is_noop
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +124,10 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
              same three tables/indexes, same statement order, dialect-shared
              with pg_doc_store.py — created in a single transaction for atomicity.
         """
+        # #691: 결속을 검증한 단일 파일의 스키마가 최신이면 write.lock 없이 끝낸다.
+        if self._lock_free_bootstrap():
+            logger.info("LocalSQLDocStore initialised at %s", self._db_path)
+            return
         # 핵심 DDL(본체 3테이블)은 _tx() 없이 conn.commit() 그대로 둔다: 실패하면
         # _available=False 로 남고 이후 모든 쓰기는 _require_available()에서 막혀
         # _tx()까지 도달하지 못하므로, 여기서 미완료로 남는 부분 실행분이 나중
@@ -177,11 +181,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 try:
                     with self._tx() as tx_conn:
                         cur = tx_conn.cursor()
-                        cur.execute(
-                            "CREATE VIRTUAL TABLE IF NOT EXISTS doc_sources_fts USING fts5("
-                            "source_id UNINDEXED, text, "
-                            "tokenize='unicode61 remove_diacritics 0')"
-                        )
+                        cur.execute(_sfts.FTS_DDL)
                         # #642: source_id lookup index on the FTS5 content table.
                         # CREATE INDEX is DDL, so it commits on its own and stays
                         # if a later statement of this block fails.
@@ -229,6 +229,27 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         except Exception as exc:
             logger.warning("node BM25 index unavailable (graceful): %s", exc)
             self._node_bm25_ok = False
+
+    def _current_schema_state(self, conn: Any) -> dict[str, Any] | None:
+        """#691: 보호된 단일 문서 DB에서 잠금 경로가 쓰지 않고 끝나는 상태면 그 경로의 속성 값을 돌려준다.
+
+        잠금 경로의 보호 분기는 핵심 DDL을 돌린 뒤 두 읽기 전용 판정만 부른다. 보호 표가 있고 핵심 DDL,
+        source FTS DDL과 색인, node BM25 DDL 전체가 아무것도 하지 않을 때만 같은 판정을 이 연결에서 부른다.
+        """
+        if conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='pack_delete_operations'"
+        ).fetchone() is None:
+            return None
+        statements = [
+            *SQLITE.render_ddl(DOC_STORE_SCHEMA), _sfts.FTS_DDL, _sfts.INDEX_DDL, *_nbm.ddl_statements(),
+        ]
+        if not ddl_is_noop(conn, statements):
+            return None
+        return {
+            "_available": True,
+            "_fts_ok": self._read_only_fts_ok(conn),
+            "_node_bm25_ok": self._read_only_node_bm25_ok(conn),
+        }
 
     def _shared_guarded(self) -> bool:
         """공유 모드이고 pack_delete_operations 표가 있는지. ``_tx()``의 보호와 같은 질의다."""

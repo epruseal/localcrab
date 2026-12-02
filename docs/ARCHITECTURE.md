@@ -115,6 +115,12 @@ stdio 분기, `opencrab.mcp.server.main`, HTTP lifespan)는 이 예외로 기동
 `available=False`로 남는다. 재현 명령:
 `pytest tests/test_store_bootstrap_lock_timeout_578.py`.
 
+단일 모드만 잠금 없는 부트스트랩을 쓴다(#691). 결속을 검증한 단일 파일에서 판정 전용 읽기
+연결이 스키마가 최신(잠금 경로가 아무것도 바꾸지 않을 상태)이라고 판정하면, 네 생성자는
+`write.lock` 없이 잠금 경로와 같은 플래그로 끝난다. 판정이 불확실하면 잠금 경로로 간다.
+다섯 파일 모드는 유지보수 스크립트가 `write.lock`을 파일 교체 장벽으로 쓰므로 기존 동작을
+유지한다. 재현 명령: `pytest tests/test_store_lock_free_bootstrap_691.py`.
+
 ---
 
 ## 2. LocalSQLDocStore 선택 근거
