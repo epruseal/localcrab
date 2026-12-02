@@ -124,7 +124,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -898,8 +898,12 @@ def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set
     } if journal_dir.exists() else set()
     if actual_journals != set(journals.values()):
         raise BackupError("single SQLite recovery journal files differ from manifest")
-    from opencrab.pack.load import _verify_single_file_delete_evidence
+    from opencrab.pack.load import (
+        _verify_atomic_delete_evidence,
+        _verify_single_file_delete_evidence,
+    )
 
+    atomic_ids = set()
     by_id = {}
     for operation_id, pack_id, incarnation, state, result_json, evidence_json in rows:
         try:
@@ -907,7 +911,12 @@ def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set
                 raise ValueError("duplicate operation")
             result = json.loads(result_json) if result_json is not None else None
             if state == "committed":
-                _verify_single_file_delete_evidence(evidence_json, operation_id, incarnation, result)
+                evidence = json.loads(evidence_json)
+                if isinstance(evidence, dict) and evidence.get("mode") == "atomic":
+                    _verify_atomic_delete_evidence(evidence_json, operation_id, incarnation, result, pack_id)
+                    atomic_ids.add(operation_id)
+                else:
+                    _verify_single_file_delete_evidence(evidence_json, operation_id, incarnation, result)
             elif state != "pending" or result is not None or evidence_json is not None:
                 raise ValueError("invalid pending operation")
             by_id[operation_id] = (pack_id, incarnation, state, result)
@@ -933,7 +942,15 @@ def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set
         if by_id.get(operation_id) != (pack_id, journal["incarnation"], journal["state"], journal["result"]):
             raise BackupError("single SQLite recovery journal differs from operation")
         matched.add(operation_id)
-    if set(by_id) != matched:
+    if atomic_ids:
+        if journals or atomic_ids != set(by_id):
+            raise BackupError("single SQLite recovery mixes atomic and unresolved operations")
+        conn = sqlite3.connect((root / database).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+        try:
+            _atomic_backup_operations(conn)
+        finally:
+            conn.close()
+    elif set(by_id) != matched:
         raise BackupError("single SQLite recovery operation has no verified journal")
 
 
@@ -1547,23 +1564,50 @@ _SINGLE_TARGETS: tuple[BackupTarget, ...] = (
 _DELETE_TRACE_MESSAGE = "삭제 저널 단위(B5)가 준비되지 않은 상태에서 삭제 흔적이 있다"
 
 
-def _require_no_delete_traces(data_dir: Path, staged_single: Path) -> None:
-    """삭제 거부가 유지된다는 전제(설계 A3)를 검증한다. 흔적이 있으면 B5가 필요하므로 거부한다."""
+def _atomic_backup_operations(conn) -> list[list[Any]]:
+    """원자 완료 이력과 세대 종료를 백업 경계에서 검증한다."""
+    from opencrab.pack.load import _verify_atomic_delete_evidence
+
+    rows = conn.execute(
+        "SELECT operation_id,pack_id,incarnation,state,result_json,evidence_json FROM pack_delete_operations ORDER BY operation_id"
+    ).fetchall()
+    full = {row[0]: row for row in conn.execute(
+        "SELECT operation_id,pack_id,incarnation,predecessor FROM pack_delete_operations"
+    )}
+    if conn.execute("SELECT 1 FROM pack_delete_active LIMIT 1").fetchone():
+        raise BackupError(f"{_DELETE_TRACE_MESSAGE}: active deletion remains")
+    ended = set()
+    for operation_id, pack_id, incarnation, state, result_json, evidence_json in rows:
+        try:
+            if state != "committed":
+                raise ValueError("pending deletion")
+            result = json.loads(result_json)
+            _verify_atomic_delete_evidence(evidence_json, operation_id, incarnation, result, pack_id)
+            identity = (pack_id, incarnation)
+            if identity in ended or full[operation_id][3] is not None:
+                raise ValueError("atomic generation has a predecessor or successor")
+            ended.add(identity)
+            if conn.execute("SELECT 1 FROM packs WHERE incarnation=?", (incarnation,)).fetchone():
+                raise ValueError("atomic generation remains registered")
+        except Exception as exc:
+            raise BackupError(f"{_DELETE_TRACE_MESSAGE}: deletion is not a verified atomic completion") from exc
+    return [list(row) for row in rows]
+
+
+def _require_no_delete_journals(data_dir: Path) -> None:
     journals = data_dir / "delete-pack-journals"
     if journals.is_symlink() or (journals.exists() and (not journals.is_dir() or any(journals.iterdir()))):
         raise BackupError(f"{_DELETE_TRACE_MESSAGE}: delete-pack-journals가 비어 있지 않다")
+
+
+def _require_no_delete_traces(data_dir: Path, staged_single: Path) -> list[list[Any]]:
+    """포착한 DB에서는 검증한 원자 완료 이력만 허용한다."""
+    _require_no_delete_journals(data_dir)
     conn = sqlite3.connect(staged_single.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     try:
-        try:
-            rows = conn.execute("SELECT count(*) FROM pack_delete_operations").fetchone()[0]
-        except sqlite3.OperationalError as exc:
-            if "no such table" not in str(exc):
-                raise
-            rows = 0
+        return _atomic_backup_operations(conn)
     finally:
         conn.close()
-    if rows:
-        raise BackupError(f"{_DELETE_TRACE_MESSAGE}: pack_delete_operations에 행이 있다")
 
 
 def backup_single_root(
@@ -1657,7 +1701,8 @@ def backup_single_root(
                     billing_acquired = time.monotonic()
                     os.mkdir(staging, 0o700)
                     staging_owned = True
-                    outcome = _run_targets(targets, data_dir, staging, final, say, timeout, pins=pins, jobs=jobs)
+                    outcome = _run_targets(targets, data_dir, staging, final, say, timeout,
+                                           pins=pins, jobs=jobs, single_delete_guard=True)
                 released = time.monotonic()
                 lock_info = {
                     "wait_seconds": round(acquired - wait_started, 3),
@@ -1667,13 +1712,17 @@ def backup_single_root(
                     "released_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
                 }
                 _finish_jobs(jobs, pins, staging, say, timeout)
-                _require_no_delete_traces(data_dir, staging / "single.db")
+                conn = sqlite3.connect((staging / "single.db").resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+                try:
+                    operations = _atomic_backup_operations(conn)
+                finally:
+                    conn.close()
                 recovery = {
                     "backup_id": secrets.token_hex(16),
                     "database": "single.db",
                     "billing": "billing.db",
                     "journals": {},
-                    "operations": [],
+                    "operations": operations,
                 }
                 outcome.manifest = _write_manifest(
                     staging, outcome, set_id=set_id, lock_info=lock_info, recovery=recovery
@@ -1775,6 +1824,7 @@ def _run_targets(
     *,
     pins: _SnapshotPins,
     jobs: list[_Job],
+    single_delete_guard: bool = False,
 ) -> BackupOutcome:
     """Capture every target while write.lock is held (#510).
 
@@ -1842,14 +1892,24 @@ def _run_targets(
             )
 
         if target.kind == "sqlite":
-            journal_mode, snapshot = pins.open_snapshot(source)
-            if snapshot is None:
-                backup_sqlite(source, destination, deadline=time.monotonic() + timeout)
-                capture = "copied_under_lock"
-                note = "online .backup() under write.lock + integrity_check"
-            else:
-                capture = "wal_snapshot"
-                note = "online .backup() from a pinned WAL snapshot + integrity_check"
+            guard = single_delete_guard and target.location == "single.db"
+            from opencrab.pack import delete_journal
+
+            with delete_journal.journal_lock(data_dir, timeout=timeout) if guard else nullcontext():
+                if guard:
+                    _require_no_delete_journals(data_dir)
+                journal_mode, snapshot = pins.open_snapshot(source)
+                if guard and snapshot is not None:
+                    _atomic_backup_operations(snapshot.connection)
+                if snapshot is None:
+                    backup_sqlite(source, destination, deadline=time.monotonic() + timeout)
+                    if guard:
+                        _require_no_delete_traces(data_dir, destination)
+                    capture = "copied_under_lock"
+                    note = "online .backup() under write.lock + integrity_check"
+                else:
+                    capture = "wal_snapshot"
+                    note = "online .backup() from a pinned WAL snapshot + integrity_check"
             entry = BackupEntry(
                 target.label,
                 "verified",

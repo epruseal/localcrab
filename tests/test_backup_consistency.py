@@ -714,7 +714,7 @@ class TestSingleDatabaseRecovery:
                                    "operations": [operation]},
         }
         (tmp_path / bk.MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
-        assert bk.verify_backup_set(tmp_path)["files_verified"] == 3
+        assert bk.verify_backup_set(tmp_path)["files_verified"] == len(manifest["files"])
 
     @pytest.mark.parametrize("current_state", ["committed", "pending"])
     @pytest.mark.parametrize("recreated", [False, True])

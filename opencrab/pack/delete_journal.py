@@ -1,7 +1,7 @@
 """`delete_pack` 재개 저널 — 크래시로 남은 부분 삭제 상태를 식별한다(#327).
 
-`delete_pack` 은 graph·doc·vector 세 스토어를 **따로** 커밋한다(크로스 스토어 단일
-트랜잭션이 없다). 중간에 죽으면 일부 축만 지워진 채 남는데, 이 모듈이 그 상태를
+다섯 파일과 PG 경로의 `delete_pack`은 graph, doc, vector를 따로 커밋한다.
+지원 단일 SQLite의 공개 삭제는 DB 안에서 원자 완료하므로 이 외부 저널을 만들지 않는다. 중간에 죽으면 일부 축만 지워진 채 남는데, 이 모듈이 그 상태를
 기록하고 다음 실행이 읽어 판단하게 한다.
 
 **계약은 명시-확인 전용이다(리드 재정, opencrab-dump #61 rename 저널과 동형의 원자적
@@ -127,7 +127,20 @@ def load_journal(
     return payload
 
 
-def save_journal(data_dir: str | os.PathLike[str], pack_name: str, payload: dict[str, Any]) -> None:
+def journal_lock(data_dir: str | os.PathLike[str], *, timeout: float | None = None):
+    """저널 변경과 백업 포착을 같은 root에서 직렬화한다."""
+    from opencrab.locking import file_lock
+
+    return file_lock("delete-journals.lock", str(Path(data_dir).resolve()), timeout=timeout)
+
+
+def save_journal(data_dir: str | os.PathLike[str], pack_name: str, payload: dict[str, Any], *, timeout: float | None = None) -> None:
+    """저널 잠금 안에서 임시 파일을 원자적으로 교체한다."""
+    with journal_lock(data_dir, timeout=timeout):
+        _save_journal(data_dir, pack_name, payload)
+
+
+def _save_journal(data_dir: str | os.PathLike[str], pack_name: str, payload: dict[str, Any]) -> None:
     """임시파일 + fsync + `os.replace` 로 원자적 교체(opencrab-dump #61 rename 저널과 동형).
 
     쓰기 도중 죽어도(예: `os.replace` 직전) 기존 저널 파일은 그대로 남는다 —
@@ -165,4 +178,5 @@ def save_journal(data_dir: str | os.PathLike[str], pack_name: str, payload: dict
 
 def clear_journal(data_dir: str | os.PathLike[str], pack_name: str) -> None:
     """모든 축이 `done` 이면 호출자가 부른다 — 완료된 삭제의 저널을 치운다."""
-    journal_path(data_dir, pack_name).unlink(missing_ok=True)
+    with journal_lock(data_dir):
+        journal_path(data_dir, pack_name).unlink(missing_ok=True)
