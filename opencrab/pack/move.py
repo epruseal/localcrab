@@ -1,0 +1,493 @@
+"""단일 SQLite 파일에서 노드 id를 보존해 팩 소속을 옮긴다."""
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+from opencrab.locking import write_lock
+from opencrab.stores import _node_bm25_sqlite as bm25
+from opencrab.stores.backup import backup_single_root
+
+_KEYS = {
+    "graph_nodes": ("node_id",),
+    "graph_edges": ("from_id", "relation", "to_id"),
+    "doc_nodes": ("space", "node_id"),
+    "doc_sources": ("source_id",),
+}
+
+
+class MoveConflictError(RuntimeError):
+    """원장이나 팩 이동의 전제와 다른 상태다."""
+
+
+def _object(raw):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise MoveConflictError("duplicate_json_key")
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(raw, object_pairs_hook=pairs, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise MoveConflictError("invalid_json") from exc
+    if not isinstance(value, dict):
+        raise MoveConflictError("json_object_required")
+    return value
+
+
+def _retag(raw, source, target):
+    """최상위 태그 문자열만 교체하고 나머지 JSON 원문은 보존한다."""
+    obj = _object(raw)
+    decoder = json.JSONDecoder()
+    pos = raw.index("{") + 1
+    edits = []
+    while True:
+        while pos < len(raw) and raw[pos].isspace():
+            pos += 1
+        if raw[pos] == "}":
+            break
+        key, pos = decoder.raw_decode(raw, pos)
+        while raw[pos].isspace():
+            pos += 1
+        pos += 1
+        while raw[pos].isspace():
+            pos += 1
+        start = pos
+        _, pos = decoder.raw_decode(raw, pos)
+        if key == "pack_id" or (key == "source" and obj[key] == source):
+            edits.append((start, pos, json.dumps(target, ensure_ascii=False)))
+        while raw[pos].isspace():
+            pos += 1
+        if raw[pos] == ",":
+            pos += 1
+    for start, end, value in reversed(edits):
+        raw = raw[:start] + value + raw[end:]
+    return raw
+
+
+def _encode(value):
+    if isinstance(value, bytes):
+        return {"bytes": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, dict):
+        return {key: _encode(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_encode(item) for item in value]
+    return value
+
+
+def _decode(value):
+    if isinstance(value, dict):
+        if set(value) == {"bytes"}:
+            return base64.b64decode(value["bytes"], validate=True)
+        return {key: _decode(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_decode(item) for item in value]
+    return value
+
+
+def _fingerprint(value):
+    return hashlib.sha256(json.dumps(_encode(value), sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+class MoveNodes:
+    """계획과 원장을 기준으로 배치별 소속 변경을 실행한다."""
+
+    def __init__(self, shared, graph, docs, vec, principal, *, settings=None):
+        if shared is None or docs._shared is not shared or vec._shared is not shared:
+            raise MoveConflictError("single_sqlite_required")
+        if not principal.is_local or principal.disabled:
+            raise MoveConflictError("local_principal_required")
+        if graph._shared is not shared:
+            raise MoveConflictError("single_sqlite_required")
+        self.shared, self.docs, self.vec, self.principal = shared, docs, vec, principal
+        self.graph = graph
+        self.settings = settings
+        self.table = vec._table
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.table):
+            raise MoveConflictError("invalid_collection")
+        self.keys = {**_KEYS, self.table: ("node_id",), bm25.DOCS: ("space", "node_id")}
+
+    @contextlib.contextmanager
+    def _snapshot(self):
+        with self.shared.lock:
+            conn = self.shared.connection()
+            if conn.in_transaction:
+                raise MoveConflictError("nested_snapshot")
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                conn.rollback()
+
+    def _packs(self, conn, source, target):
+        if not source or not target or source == target:
+            raise MoveConflictError("distinct_packs_required")
+        incarnations = {}
+        for pack in (source, target):
+            row = conn.execute("SELECT owner_id,status,incarnation FROM main.packs WHERE pack_id=?", (pack,)).fetchone()
+            if not row or row[0] != self.principal.user_id or row[1] != "ready" or not row[2]:
+                raise MoveConflictError("pack_not_writable")
+            if conn.execute("SELECT 1 FROM main.pack_delete_operations WHERE pack_id=? AND state='pending'", (pack,)).fetchone():
+                raise MoveConflictError("pack_deletion_pending")
+            incarnations[pack] = row[2]
+        return incarnations
+
+    def _index_config(self, conn):
+        if not bm25.is_ready(conn):
+            raise MoveConflictError("bm25_not_ready")
+        meta = dict(conn.execute(f"SELECT key,value FROM main.{bm25.META}"))
+        return {key: meta.get(key) for key in ("format", "max_text_chars")}
+
+    def _global_checks(self, conn, source, target):
+        for table, key in (("graph_nodes", "node_id"), ("doc_nodes", "node_id"),
+                           ("doc_sources", "source_id"), (self.table, "node_id")):
+            if conn.execute(f'SELECT 1 FROM main."{table}" WHERE "{key}" IN (?,?) LIMIT 1', (source, target)).fetchone():
+                raise MoveConflictError("content_name_collision")
+        from opencrab.stores.sqlite_vec_store import _is_vec0
+
+        tables = [row[0] for row in conn.execute("SELECT name,sql FROM main.sqlite_master WHERE type='table'") if _is_vec0(row[1])]
+        if tables != [self.table]:
+            raise MoveConflictError("extra_vector_collection")
+
+    def _rows(self, conn, ids):
+        ids = set(ids)
+        result = []
+        encoded_ids = json.dumps(sorted(ids))
+        scope = "(SELECT value FROM json_each(?))"
+        for table in self.keys:
+            if table == bm25.DOCS:
+                continue
+            if table == "graph_edges":
+                predicate = f"from_id IN {scope} OR to_id IN {scope}"
+                params = (encoded_ids, encoded_ids)
+            else:
+                id_column = "source_id" if table == "doc_sources" else "node_id"
+                predicate = f"{id_column} IN {scope}"
+                params = (encoded_ids,)
+                if table != "doc_nodes":
+                    column = "properties" if table == "graph_nodes" else "metadata"
+                    display = "id" if table == "graph_nodes" else "node_id"
+                    # 외부 표시 참조 검사는 배치마다 전량 스캔한다. 임베딩 열은 읽지 않는다.
+                    for physical, raw_meta in conn.execute(
+                        f'SELECT "{id_column}","{column}" FROM main."{table}" WHERE {id_column} NOT IN {scope}', params
+                    ):
+                        if _object(raw_meta).get(display) in ids:
+                            raise MoveConflictError("external_display_reference")
+            for raw in conn.execute(f'SELECT * FROM main."{table}" WHERE {predicate}', params):
+                row = dict(raw)
+                if table == "graph_edges":
+                    inside = (row["from_id"] in ids, row["to_id"] in ids)
+                    if any(inside) and not all(inside):
+                        raise MoveConflictError("crossing_edge")
+                    selected = all(inside)
+                    column, display, physical = "properties", None, None
+                else:
+                    physical = row["source_id"] if table == "doc_sources" else row["node_id"]
+                    selected = physical in ids
+                    column = "metadata" if table in ("doc_sources", self.table) else "properties"
+                    display = "id" if table == "graph_nodes" else "node_id" if column == "metadata" else None
+                if selected or display:
+                    obj = _object(row[column])
+                    if selected and display and display in obj and obj[display] != physical:
+                        raise MoveConflictError("display_id_mismatch")
+                    if not selected and display and obj.get(display) in ids:
+                        raise MoveConflictError("external_display_reference")
+                if selected:
+                    result.append((table, row))
+        return result
+
+    def _logical_mapping(self, conn, row):
+        mapping = dict(row)
+        doc_key = mapping.pop("doc_key")
+        mapping["tokens"] = [tuple(item) for item in conn.execute(
+            f"SELECT offset,term FROM main.{bm25.VINST} WHERE doc=? ORDER BY offset,term", (doc_key,))]
+        return mapping
+
+    def _derived(self, row, config):
+        node = self.docs._row_to_node(row)
+        limit = int(config["max_text_chars"] or "0")
+        terms = bm25.node_terms(node, limit if limit > 0 else None)
+        return {"space": row["space"], "node_id": row["node_id"],
+                "pack_id": _object(row["properties"])["pack_id"], "dl": len(terms),
+                "updated_at": str(row["updated_at"] or ""),
+                "tokens": [(index, term) for index, term in enumerate(terms)]}
+
+    def _collect(self, conn, ids, config):
+        result = self._rows(conn, ids)
+        docs = {(row["space"], row["node_id"]): row for table, row in result if table == "doc_nodes"}
+        mappings = {}
+        for row in conn.execute(f"SELECT * FROM main.{bm25.DOCS} WHERE node_id IN (SELECT value FROM json_each(?))",
+                                (json.dumps(sorted(ids)),)):
+            mappings[(row["space"], row["node_id"])] = self._logical_mapping(conn, row)
+        if set(docs) != set(mappings):
+            raise MoveConflictError("bm25_mapping_keys")
+        for key, doc in docs.items():
+            if _fingerprint(mappings[key]) != _fingerprint(self._derived(doc, config)):
+                raise MoveConflictError("bm25_mapping_content")
+            result.append((bm25.DOCS, mappings[key]))
+        for row in conn.execute(f"SELECT space,node_id FROM main.{bm25.PENDING}"):
+            if row[1] in ids:
+                raise MoveConflictError("bm25_pending")
+        return result
+
+    def _key(self, table, row):
+        return (table, *(row[key] for key in self.keys[table]))
+
+    def _transform(self, table, row, source, target):
+        changed = dict(row)
+        if table == bm25.DOCS:
+            raise MoveConflictError("derived_transform_requires_document")
+        column = "metadata" if table in (self.table, "doc_sources") else "properties"
+        obj = _object(row[column])
+        if obj.get("pack_id") != source or "pack" in obj:
+            raise MoveConflictError("mixed_pack_or_alias")
+        for marker in ("owner_id", "user_id"):
+            if marker in obj and obj[marker] != self.principal.user_id:
+                raise MoveConflictError("ownership_marker_mismatch")
+        if table == self.table:
+            if row["pack_id"] != source:
+                raise MoveConflictError("vector_partition_mismatch")
+            changed["pack_id"] = target
+        changed[column] = _retag(row[column], source, target)
+        return changed
+
+    def plan(self, source, target, *, node_ids=(), node_type=None, space=None, where=(),
+             with_neighbors=False, batch_rows=500):
+        if batch_rows < 1:
+            raise ValueError("batch_rows must be positive")
+        with self._snapshot() as conn:
+            packs = self._packs(conn, source, target)
+            config = self._index_config(conn)
+            self._global_checks(conn, source, target)
+            graph = {row["node_id"]: dict(row) for row in conn.execute("SELECT * FROM main.graph_nodes")}
+            ids = set(node_ids)
+            if not ids:
+                if not (node_type or space or where):
+                    raise ValueError("selection required")
+                for key, row in graph.items():
+                    props = _object(row["properties"])
+                    if (props.get("pack_id") == source and (not node_type or row["node_type"] == node_type)
+                            and (not space or row["space_id"] == space)
+                            and all(str(props.get(key)) == value for key, value in where)):
+                        ids.add(key)
+            selected = len(ids)
+            if with_neighbors:
+                edges = list(conn.execute("SELECT from_id,to_id FROM main.graph_edges"))
+                while True:
+                    added = set()
+                    for left, right in edges:
+                        if (left in ids) != (right in ids):
+                            other = right if left in ids else left
+                            if (other in graph and not other.startswith("dataset:")
+                                    and _object(graph[other]["properties"]).get("pack_id") == source):
+                                added.add(other)
+                    if not added:
+                        break
+                    ids.update(added)
+            if not ids or not ids <= graph.keys() or any(key.startswith("dataset:") for key in ids):
+                raise MoveConflictError("invalid_node_selection")
+            rows = self._collect(conn, ids, config)
+            entries = []
+            transformed_docs = {}
+            for table, before in rows:
+                if table == bm25.DOCS:
+                    continue
+                after = self._transform(table, before, source, target)
+                if table == "doc_nodes":
+                    transformed_docs[(before["space"], before["node_id"])] = after
+                entries.append({"table": table, "before": before, "after": after})
+            for table, before in rows:
+                if table == bm25.DOCS:
+                    after = self._derived(transformed_docs[(before["space"], before["node_id"])], config)
+                    entries.append({"table": table, "before": before, "after": after})
+            batches, current, size = [], [], 0
+            by_node = {node_id: [] for node_id in ids}
+            for index, item in enumerate(entries):
+                by_node[self._entry_node(item)].append(index)
+            for node_id in sorted(ids):
+                owned = by_node[node_id]
+                if current and size + len(owned) > batch_rows:
+                    batches.append(current)
+                    current, size = [], 0
+                current.extend(owned)
+                size += len(owned)
+            if current:
+                batches.append(current)
+            return {"version": 1, "from": source, "to": target, "packs": packs,
+                    "collection": self.table, "ids": sorted(ids), "selected": selected,
+                    "expanded": len(ids) - selected, "index": config, "entries": entries,
+                    "batches": batches, "batch_rows": batch_rows}
+
+    @staticmethod
+    def _entry_node(entry):
+        row = entry["before"]
+        if entry["table"] == "graph_edges":
+            return max(row["from_id"], row["to_id"])
+        return row.get("node_id", row.get("source_id"))
+
+    def _validate_manifest(self, plan):
+        if plan["version"] != 1 or plan["collection"] != self.table:
+            raise MoveConflictError("manifest_format")
+        if not isinstance(plan["ids"], list) or not plan["ids"] or any(not isinstance(key, str) for key in plan["ids"]):
+            raise MoveConflictError("manifest_ids")
+        if len(plan["ids"]) != len(set(plan["ids"])) or any(key.startswith("dataset:") for key in plan["ids"]):
+            raise MoveConflictError("manifest_ids")
+        with self._snapshot() as conn:
+            columns = {table: {row[1] for row in conn.execute(f'PRAGMA main.table_info("{table}")')}
+                       for table in self.keys if table != bm25.DOCS}
+        entries = plan["entries"]
+        indexes = [index for batch in plan["batches"] for index in batch]
+        if sorted(indexes) != list(range(len(entries))) or len(indexes) != len(set(indexes)):
+            raise MoveConflictError("manifest_batches")
+        node_batches = {}
+        for batch_number, batch in enumerate(plan["batches"]):
+            if not batch:
+                raise MoveConflictError("manifest_empty_batch")
+            for number in batch:
+                node_id = self._entry_node(entries[number])
+                if node_batches.setdefault(node_id, batch_number) != batch_number:
+                    raise MoveConflictError("manifest_split_node")
+        if set(node_batches) != set(plan["ids"]):
+            raise MoveConflictError("manifest_node_keys")
+        if {item["before"]["node_id"] for item in entries if item["table"] == "graph_nodes"} != set(plan["ids"]):
+            raise MoveConflictError("manifest_graph_keys")
+        docs = {}
+        for entry in entries:
+            table, before, after = entry["table"], entry["before"], entry["after"]
+            if table not in self.keys or self._entry_node(entry) not in plan["ids"]:
+                raise MoveConflictError("manifest_row")
+            if table != bm25.DOCS:
+                if set(before) != columns[table] or set(after) != columns[table]:
+                    raise MoveConflictError("manifest_columns")
+                expected = self._transform(table, before, plan["from"], plan["to"])
+                if _fingerprint(expected) != _fingerprint(after):
+                    raise MoveConflictError("manifest_transform")
+                if table == "doc_nodes":
+                    docs[(before["space"], before["node_id"])] = (before, after)
+        for entry in entries:
+            if entry["table"] == bm25.DOCS:
+                key = (entry["before"]["space"], entry["before"]["node_id"])
+                for row, doc in zip((entry["before"], entry["after"]), docs[key], strict=True):
+                    if _fingerprint(row) != _fingerprint(self._derived(doc, plan["index"])):
+                        raise MoveConflictError("manifest_mapping")
+        if len({self._key(item["table"], item["before"]) for item in entries}) != len(entries):
+            raise MoveConflictError("manifest_duplicate_key")
+
+    def _check(self, conn, plan, ids, *, final=False, reverse=False):
+        if self._packs(conn, plan["from"], plan["to"]) != plan["packs"]:
+            raise MoveConflictError("pack_incarnation_changed")
+        if self._index_config(conn) != plan["index"]:
+            raise MoveConflictError("bm25_config_changed")
+        self._global_checks(conn, plan["from"], plan["to"])
+        rows = self._collect(conn, set(plan["ids"]), plan["index"])
+        current = {self._key(table, row): row for table, row in rows}
+        expected = [entry for entry in plan["entries"] if self._entry_node(entry) in ids]
+        if set(current) != {self._key(item["table"], item["before"]) for item in plan["entries"]}:
+            raise MoveConflictError("row_keys_changed")
+        start, end = ("after", "before") if reverse else ("before", "after")
+        states = set()
+        for item in expected:
+            actual = _fingerprint(current[self._key(item["table"], item["before"])])
+            if actual == _fingerprint(item[end]):
+                states.add("done")
+            elif actual == _fingerprint(item[start]):
+                states.add("remaining")
+            else:
+                raise MoveConflictError("row_content_changed")
+        if final and states != {"done"}:
+            raise MoveConflictError("move_incomplete")
+        if not final and len(states) != 1:
+            raise MoveConflictError("mixed_batch")
+        return states
+
+    def _write(self, conn, item, reverse):
+        table = item["table"]
+        if table == bm25.DOCS:
+            return
+        before, after = (item["after"], item["before"]) if reverse else (item["before"], item["after"])
+        keys = self.keys[table]
+        if table == self.table:
+            cur = conn.execute(f'DELETE FROM main."{table}" WHERE node_id=? AND pack_id=?',
+                               (before["node_id"], before["pack_id"]))
+            if cur.rowcount != 1:
+                raise MoveConflictError("vector_delete_count")
+            columns = list(after)
+            slots = ["vec_bit(?)" if column == "embedding_bit" else "?" for column in columns]
+            names = ",".join(f'"{column}"' for column in columns)
+            conn.execute(f'INSERT INTO main."{table}"({names}) VALUES ({",".join(slots)})', list(after.values()))
+        else:
+            column = "metadata" if table == "doc_sources" else "properties"
+            predicate = " AND ".join(f'"{key}" IS ?' for key in before)
+            cur = conn.execute(f'UPDATE main."{table}" SET "{column}"=? WHERE {predicate}',
+                               [after[column], *before.values()])
+            if cur.rowcount != 1:
+                raise MoveConflictError("conditional_update_count")
+        if table == "doc_nodes":
+            bm25.reindex_key(conn, self.docs._row_to_node, before[keys[0]], before[keys[1]])
+
+    def apply(self, plan, *, manifest, backup_to, after_batch=None):
+        self._validate_manifest(plan)
+        if not manifest or not backup_to:
+            raise ValueError("manifest and backup_to required")
+        path = Path(manifest)
+        root = Path(self.shared.db_path).resolve().parent
+        if path.resolve().is_relative_to(root):
+            raise MoveConflictError("manifest_inside_data_root")
+        payload = json.dumps(_encode(plan), ensure_ascii=False, allow_nan=False).encode()
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return self._execute(plan, backup_to=backup_to, after_batch=after_batch)
+
+    def resume(self, manifest, *, backup_to, reverse=False, after_batch=None):
+        plan = _decode(_object(Path(manifest).read_text()))
+        self._validate_manifest(plan)
+        return self._execute(plan, backup_to=backup_to, reverse=reverse, after_batch=after_batch)
+
+    def _execute(self, plan, *, backup_to, reverse=False, after_batch=None):
+        if not backup_to:
+            raise ValueError("backup_to required")
+        outcome = backup_single_root(Path(self.shared.db_path).parent, backup_to, settings=self.settings)
+        if outcome.counts().get("error", 0):
+            raise MoveConflictError("backup_failed")
+        result = {"verified": False, "done": 0, "remaining": 0, "batches": {"count": 0, "max_hold_seconds": 0.0}}
+        for index, batch in enumerate(plan["batches"]):
+            entries = [plan["entries"][number] for number in batch]
+            ids = {self._entry_node(item) for item in entries}
+            start = time.monotonic()
+            with write_lock(str(Path(self.shared.db_path).parent), purpose="pack-move"), self.shared.unit_of_work() as conn:
+                self.shared.require_write_layout(node_indexes=True, docs=self.docs, graph=self.graph, vec=self.vec)
+                self.shared.validate_pack_writes(plan["packs"])
+                states = self._check(conn, plan, ids, reverse=reverse)
+                if states == {"done"}:
+                    result["done"] += 1
+                else:
+                    for item in entries:
+                        self._write(conn, item, reverse)
+                    self.vec._invalidate_ann_after_write()
+                    result["remaining"] += 1
+            result["batches"]["count"] += 1
+            result["batches"]["max_hold_seconds"] = max(result["batches"]["max_hold_seconds"], time.monotonic() - start)
+            if after_batch:
+                after_batch(index)
+        with self._snapshot() as conn:
+            self._check(conn, plan, set(plan["ids"]), final=True, reverse=reverse)
+        result["verified"] = True
+        return result

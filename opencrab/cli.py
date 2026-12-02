@@ -1318,6 +1318,79 @@ def packs() -> None:
     """Inspect and maintain local OpenCrab packs."""
 
 
+@packs.command("move-nodes")
+@click.option("--from", "source", default=None, help="원 팩 id를 지정한다.")
+@click.option("--to", "target", default=None, help="목적 팩 id를 지정한다.")
+@click.option("--node-id", "node_ids", multiple=True, help="이동할 노드 id를 지정한다.")
+@click.option("--node-ids-file", type=click.Path(exists=True, dir_okay=False), default=None)
+@click.option("--node-type", default=None)
+@click.option("--space", default=None)
+@click.option("--where", "conditions", multiple=True, help="최상위 속성 조건 KEY=VALUE를 지정한다.")
+@click.option("--with-neighbors", is_flag=True)
+@click.option("--batch-rows", type=click.IntRange(min=1), default=500, show_default=True)
+@click.option("--apply", "apply_changes", is_flag=True)
+@click.option("--manifest", type=click.Path(dir_okay=False), default=None)
+@click.option("--backup-to", type=click.Path(), default=None)
+@click.option("--resume", is_flag=True)
+@click.option("--reverse", is_flag=True)
+def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, conditions,
+                     with_neighbors, batch_rows, apply_changes, manifest, backup_to, resume, reverse):
+    """노드 id를 보존해 팩 소속을 옮긴다. 기본 동작은 dry run이다."""
+    from opencrab.auth import require_local_principal
+    from opencrab.config import get_settings
+    from opencrab.pack.move import MoveNodes
+
+    replay = resume or reverse
+    selection = source or target or node_ids or node_ids_file or node_type or space or conditions or with_neighbors
+    from click.core import ParameterSource
+
+    explicit_batch = click.get_current_context().get_parameter_source("batch_rows") == ParameterSource.COMMANDLINE
+    if resume and reverse or replay and (apply_changes or selection or explicit_batch):
+        raise click.UsageError("재개와 역방향은 선택 옵션 및 --apply와 함께 쓰지 않는다.")
+    if (apply_changes or replay) and not (manifest and backup_to):
+        raise click.UsageError("쓰기에는 --manifest와 --backup-to가 필요하다.")
+    if not replay and (not source or not target):
+        raise click.UsageError("--from과 --to가 필요하다.")
+    if not apply_changes and not replay and (manifest or backup_to):
+        raise click.UsageError("dry run에는 원장과 백업 경로를 지정하지 않는다.")
+    where = []
+    for condition in conditions:
+        key, separator, value = condition.partition("=")
+        if not key or not separator:
+            raise click.UsageError("--where는 KEY=VALUE 형식이다.")
+        where.append((key, value))
+    stores = None
+    try:
+        cfg = get_settings()
+        if not cfg.single_sqlite_file:
+            raise RuntimeError("single_sqlite_required")
+        principal = require_local_principal()
+        stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
+        mover = MoveNodes(stores.doc._shared, stores.graph, stores.doc, stores.vector, principal, settings=cfg)
+        if replay:
+            result = mover.resume(manifest, backup_to=backup_to, reverse=reverse)
+            result["mode"] = "reverse" if reverse else "resume"
+        else:
+            ids = list(node_ids)
+            if node_ids_file:
+                ids.extend(line.strip() for line in Path(node_ids_file).read_text().splitlines() if line.strip())
+            plan = mover.plan(source, target, node_ids=ids, node_type=node_type, space=space,
+                              where=where, with_neighbors=with_neighbors, batch_rows=batch_rows)
+            result = {"mode": "apply" if apply_changes else "dry_run", "from": source, "to": target,
+                      "selected": plan["selected"], "expanded": plan["expanded"], "rows": len(plan["entries"]),
+                      "blocked": [], "conflicts": [], "verified": False}
+            if apply_changes:
+                result.update(mover.apply(plan, manifest=manifest, backup_to=backup_to))
+        console.print_json(json.dumps(result, ensure_ascii=False))
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
+        console.print_json(json.dumps({"verified": False, "conflicts": [str(exc)]}, ensure_ascii=False))
+        raise SystemExit(1) from exc
+    finally:
+        if stores:
+            for store in (stores.sql, stores.doc, stores.vector, stores.graph):
+                store.close()
+
+
 @packs.command("list")
 def packs_list() -> None:
     """List packs found under <local_data_dir>/packs/."""
