@@ -165,6 +165,8 @@ class TestOneCallCreateAndIngest:
         assert get_pack(stack["sql"], "titled-584")["title"] == "Project title"
         assert get_pack(stack["sql"], "untitled-584")["title"] == "untitled-584"
         assert get_pack(stack["sql"], "titled-584")["visibility"] == "private"
+        # The anchor takes the pack title, never the document title.
+        assert _graph_node(stack, anchor_node_id("titled-584")).get("title") == "Project title"
 
 
 # ---------------------------------------------------------------------------
@@ -470,3 +472,138 @@ class TestFailureBetweenCreationAndIngest:
         assert result["status"] == "ok"
         assert result["created"] is True
         assert result["anchor_errors"] and "vector" in result["anchor_errors"][0]
+
+
+# ---------------------------------------------------------------------------
+# Post-implementation round 1: malformed input must not create a pack, and the
+# exact reservation's unknown-outcome INSERT is reconciled.
+# ---------------------------------------------------------------------------
+
+
+def _all_pack_ids(sql) -> list[str]:
+    with sql._engine.connect() as conn:
+        return sorted(r[0] for r in conn.execute(_sql_text("SELECT pack_id FROM packs")))
+
+
+class TestMalformedInputCreatesNothing:
+    @pytest.mark.parametrize("raw_id", [None, False, 41])
+    def test_non_string_pack_id_gets_todays_response_and_writes_nothing(self, stack, raw_id):
+        before = _all_pack_ids(stack["sql"])
+
+        flagged = _ingest(stack, pack_id=raw_id, nodes=[NODE], create_if_missing=True)
+        plain = _ingest(stack, pack_id=raw_id, nodes=[NODE])
+
+        assert flagged == plain
+        assert flagged["error"] == "pack not found; use pack_create first"
+        assert _all_pack_ids(stack["sql"]) == before
+        assert _graph_node(stack, "e-584-1") is None
+        stack["billing"].on_ingest.assert_not_called()
+
+    def test_non_string_pack_id_through_dispatch_writes_nothing(self, stack):
+        from opencrab.mcp.tools import dispatch_tool
+
+        before = _all_pack_ids(stack["sql"])
+        with patch("opencrab.mcp.tools._get_context", return_value=stack):
+            with principal_scope(ALICE):
+                flagged = dispatch_tool(
+                    "pack_ingest", {"pack_id": None, "nodes": [NODE], "create_if_missing": True}
+                )
+                plain = dispatch_tool("pack_ingest", {"pack_id": None, "nodes": [NODE]})
+
+        assert flagged == plain
+        assert _all_pack_ids(stack["sql"]) == before
+        stack["billing"].on_ingest.assert_not_called()
+
+    def test_integer_id_of_an_own_ready_pack_keeps_the_existing_path(self, stack):
+        # The string check runs only where today's call answers not found, so
+        # an integer that today's path reads as an existing own pack still
+        # ingests there.
+        create_pack(stack["sql"], ALICE.user_id, "41")
+
+        result = _ingest(stack, pack_id=41, nodes=[NODE], create_if_missing=True)
+
+        assert result["status"] == "ok"
+        assert result["pack_id"] == "41"
+        assert result["created"] is False
+        assert stack["billing"].on_ingest.call_count == 1
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            {"text": 41},
+            {"nodes": NODE},
+            {"nodes": [41]},
+            {"text": "본문", "nodes": [41]},
+            {"text": "본문", "edges": "not-a-list"},
+        ],
+        ids=["int-text", "dict-nodes", "int-node", "text-plus-bad-node", "text-plus-bad-edges"],
+    )
+    def test_malformed_content_gets_not_found_and_writes_nothing(self, stack, content):
+        result = _ingest(stack, pack_id="bad-content-584", create_if_missing=True, **content)
+
+        assert result == {
+            "error": "pack not found; use pack_create first",
+            "pack_id": "bad-content-584",
+        }
+        assert _pack_rows(stack["sql"], "bad-content-584") == []
+        stack["billing"].on_ingest.assert_not_called()
+
+    def test_text_with_an_empty_node_list_is_created(self, stack):
+        result = _ingest(stack, pack_id="text-empty-584", text="본문", nodes=[],
+                         create_if_missing=True)
+
+        assert result["status"] == "ok"
+        assert result["created"] is True
+        assert result["text_ingested"] is True
+        assert _pack_rows(stack["sql"], "text-empty-584") == [
+            ("text-empty-584", ALICE.user_id, PACK_STATUS_READY)
+        ]
+
+    def test_non_string_create_title_falls_back_to_the_pack_id(self, stack):
+        result = _ingest(stack, pack_id="int-title-584", nodes=[NODE], create_if_missing=True,
+                         create_title=41)
+
+        assert result["created"] is True
+        assert get_pack(stack["sql"], "int-title-584")["title"] == "int-title-584"
+
+    def test_string_flag_on_an_own_ready_pack_has_no_created_key(self, stack):
+        create_pack(stack["sql"], ALICE.user_id, "mine-str-584")
+
+        result = _ingest(stack, pack_id="mine-str-584", nodes=[NODE], create_if_missing="true")
+
+        assert result["status"] == "ok"
+        assert "created" not in result
+
+
+class TestReservationInsertOutcomeUnknown:
+    def test_insert_that_lands_then_raises_is_reconciled_as_created(self, stack):
+        from opencrab.pack import ownership
+
+        real_insert = ownership._insert_pack
+
+        def landed_then_raised(*args, **kwargs):
+            assert real_insert(*args, **kwargs)
+            raise RuntimeError("acknowledgement lost")
+
+        with patch("opencrab.pack.ownership._insert_pack", side_effect=landed_then_raised):
+            first = _ingest(stack, pack_id="ack-584", nodes=[NODE], create_if_missing=True)
+
+        assert first["status"] == "ok"
+        assert first["created"] is True
+        assert _pack_rows(stack["sql"], "ack-584") == [
+            ("ack-584", ALICE.user_id, PACK_STATUS_READY)
+        ]
+        assert stack["billing"].on_ingest.call_count == 1
+
+        again = _ingest(stack, pack_id="ack-584", nodes=[NODE], create_if_missing=True)
+        assert again["created"] is False
+
+    def test_insert_that_raises_without_landing_reports_registration_failure(self, stack):
+        with patch("opencrab.pack.ownership._insert_pack",
+                   side_effect=RuntimeError("registry down")):
+            result = _ingest(stack, pack_id="down-reg-584", nodes=[NODE], create_if_missing=True)
+
+        assert result == {"error": "pack registration failed (RuntimeError)"}
+        assert _pack_rows(stack["sql"], "down-reg-584") == []
+        assert _graph_node(stack, "e-584-1") is None
+        stack["billing"].on_ingest.assert_not_called()

@@ -233,7 +233,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | | `ontology_lever_simulate` | 레버 조정 시 하위 outcome 변화 시뮬레이션 |
 | **콘텐츠 팩** | `content_pack_list` | 적재된 팩 목록 (노드 수·타이틀) |
 | | `pack_create` | 팩 신규 생성 + 노드·엣지·텍스트 인제스트 |
-| | `pack_ingest` | 기존 팩에 노드, 엣지, 텍스트 추가. `create_if_missing=true`이면 없는 팩을 요청한 `pack_id` 그대로 비공개로 만들고 같은 호출에서 적재(다른 소유자의 팩, 미완성 팩, 삭제 대기 팩은 플래그 없는 호출과 같은 not-found 응답) |
+| | `pack_ingest` | 기존 팩에 노드, 엣지, 텍스트 추가. `create_if_missing=true`이면 없는 팩을 요청한 `pack_id` 그대로 비공개로 만들고 같은 호출에서 적재. 다른 소유자의 팩(삭제 대기 포함), 미완성 팩, 잘못된 id나 내용에는 팩을 만들지 않고 플래그 없는 호출과 같은 응답(not-found, 다른 소유자의 공개 ready 팩은 `PACK_NOT_WRITABLE`) |
 | | `pack_publish` | 팩 가시성 설정 (소유자 전용: private / public-read / public-fork) |
 | | `pack_fork` | 공개-fork 팩의 노드·엣지·소스·벡터를 재임베딩 없이 새 팩으로 복사 |
 | | `pack_diagnose_residue` | 읽기 전용 진단: `content_pack_list`의 `node_count=0`이 데이터 유실 잔재인지 무해한 등록부 흔적인지 그래프·문서·벡터 5축을 세어 4분류로 판정 (#407) |

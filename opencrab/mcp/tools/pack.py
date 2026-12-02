@@ -1194,8 +1194,11 @@ def _finalize_reserved_pack(
 
     The registry rules are the ones in ``pack_create``'s docstring. The
     function deletes the row only on an anchor identity conflict before the
-    anchor write. Every later failure demotes the row to ``partial``.
-    ``tool_name`` only sets the prefix of the operator log lines.
+    anchor write. A later failure never deletes the row. It demotes the row
+    to ``partial``, or it leaves the row ``creating`` when the promotion
+    outcome is unknown and the anchor is confirmed. ``packs repair-registry``
+    handles that row. ``tool_name`` only sets the prefix of the operator
+    log lines.
     """
     from opencrab.mcp.tools import _clean_str
     from opencrab.ontology.builder import store_write_failures, store_write_succeeded
@@ -1821,13 +1824,17 @@ def pack_create(
             "Caller supplies pre-extracted nodes/edges and/or raw text; the server does NOT call any LLM. "
             "Without create_if_missing, the call fails if the pack does not exist. Use pack_create first. "
             "With create_if_missing=true, one call creates a missing pack and ingests into it. "
-            "The server creates a pack only when create_if_missing is exactly the boolean true. "
+            "The server creates a pack only when create_if_missing is exactly the boolean true "
+            "and pack_id is a string. "
             "It creates the pack only under the requested pack_id and never picks a different id. "
+            "A new pack is private. "
             "If you already own a ready pack with that id, the server does not create a pack. "
             "It ingests into the existing pack and returns created=false. "
-            "A pack of another owner, an unfinished pack, or a pack under deletion gets the same "
-            "not-found response as a call without the flag, and the server creates nothing. "
-            "A new pack is private. "
+            "When the server does not create a pack, it gives the same response as a call without the flag "
+            "and writes nothing. This covers a pack of another owner, an unfinished pack, "
+            "a pack of another owner under deletion, an invalid pack_id, and a call without valid content. "
+            "That response is the not-found error, except for a public ready pack of another owner, "
+            "which gets PACK_NOT_WRITABLE. "
             "The tool lists a node or text whose id already names a different node in node_errors. "
             "It does not write that item. It still processes the rest of the request.\n\n"
             + _NINE_SPACE_HINT
@@ -1845,25 +1852,37 @@ def pack_create(
                     "description": (
                         "Create the pack when it does not exist, then ingest in the same call. "
                         "Only the boolean true enables this; any other value keeps the default behaviour. "
-                        "The server uses exactly pack_id and never negotiates another id. "
-                        "If you already own a ready pack with that id, the server ingests into it and returns created=false. "
-                        "A pack of another owner, an unfinished pack (yours included), or a pack under deletion "
-                        "gets the same not-found response as without the flag. "
-                        "An invalid pack_id or a call without nodes, edges, or text also gets that response "
-                        "and creates nothing. "
-                        "A new pack is private. The response has created=true. "
+                        "pack_id must be a string. The server uses exactly pack_id and never negotiates another id. "
+                        "A new pack is private, and the response has created=true. "
+                        "If you already own a ready pack with that id, the server ingests into it and returns "
+                        "created=false. The created key appears only when this flag is the boolean true and "
+                        "the call reaches the ingest. "
+                        "The server creates nothing and gives the same response as without the flag for: "
+                        "a pack of another owner, an unfinished pack (yours included), a pack of another owner "
+                        "under deletion, an invalid pack_id, and a call without valid content. "
+                        "Valid content is a string text, or nodes or edges as lists of objects, "
+                        "with at least one of them non-empty. "
+                        "That response is the not-found error, except PACK_NOT_WRITABLE for a public ready pack "
+                        "of another owner. "
                         "Creation adds no billing event beyond the one for the ingest. "
-                        "If creation stops before the ingest, the error response names pack_id and registry_status. "
-                        "A pack left in registry_status creating or partial needs the operator command "
-                        "'packs repair-registry'."
+                        "If the registry insert fails, the response is 'pack registration failed'. "
+                        "If creation stops after the reservation, the error response names pack_id and "
+                        "registry_status. A pack left in registry_status creating or partial needs the "
+                        "operator command 'packs repair-registry'."
                     ),
                 },
                 "create_title": {
                     "type": "string",
                     "description": (
-                        "Title of the pack that create_if_missing=true creates. Defaults to pack_id. "
-                        "The server uses it only when it creates the pack; it never changes the title "
-                        "of an existing pack. The 'title' argument stays the document title."
+                        "Title of a new pack. The server uses it only when create_if_missing is exactly "
+                        "the boolean true and the pack does not exist. Defaults to pack_id; a value that "
+                        "is not a string is ignored. "
+                        "The new pack gets exactly the requested pack_id, never another id, and is private. "
+                        "If you already own a ready pack with that id, the server does not create a pack, "
+                        "ingests into it, and does not change its title. "
+                        "For a pack of another owner, including one under deletion, the server creates nothing "
+                        "and gives the same response as a call without create_if_missing. "
+                        "The 'title' argument stays the document title."
                     ),
                 },
                 "nodes": {
@@ -1945,7 +1964,8 @@ def pack_ingest(
     makes no node for a source_id too long to survive a pack fork's id remap
     (the doc_sources row and vector are still written); text_as_node=True has
     no such carve-out.
-    Fails if the pack does not exist — use pack_create first.
+    Without ``create_if_missing=True``, the call fails if the pack does not
+    exist (use pack_create first).
     The ``ingest`` billing event's subject is the caller's server-derived
     ``current_principal()`` (#145) -- never a client argument; tenant_id
     stays fixed at 'default'.
@@ -1978,6 +1998,9 @@ def pack_ingest(
 
     principal = current_principal()
     subject_id = principal.user_id
+    # The creation path needs the argument as sent: `_clean_str` turns a
+    # non-string (JSON null, false, 41) into "None"/"False"/"41".
+    requested_pack_id = pack_id
     pack_id = _clean_str(pack_id)
 
     ctx = _get_context()
@@ -1998,7 +2021,7 @@ def pack_ingest(
             "pack_id": pack_id,
         }
         # `is True`, not truthiness: a string "true" or 1 keeps today's answer.
-        if create_if_missing is not True:
+        if create_if_missing is not True or not isinstance(requested_pack_id, str):
             return not_found
         return _create_and_ingest(
             ctx,
@@ -2110,6 +2133,28 @@ def _pack_ingest_content(
     )
 
 
+def _creatable_content(nodes: Any, edges: Any, text: Any) -> bool:
+    """Is this content enough to create a pack for (#584)?
+
+    Two separate checks. Form: each given argument (not None) has its
+    schema shape -- ``text`` is a str, ``nodes`` and ``edges`` are lists of
+    dicts (an empty list included). Presence: at least one of them is
+    non-empty. A value that fails the form check would reach the ingest
+    converted (``text=41`` stored as "41") after the pack already exists.
+
+    The existing-pack path keeps its own looser check and its per-item
+    error reports. JSON null counts as an omitted argument, as it does there.
+    """
+    if text is not None and not isinstance(text, str):
+        return False
+    for items in (nodes, edges):
+        if items is not None and not (
+            isinstance(items, list) and all(isinstance(item, dict) for item in items)
+        ):
+            return False
+    return bool(text or nodes or edges)
+
+
 def _create_and_ingest(
     ctx: dict[str, Any],
     pack_id: str,
@@ -2130,10 +2175,13 @@ def _create_and_ingest(
     ``PackNotFoundError`` and only when ``create_if_missing is True``. The
     caller passes its own not-found response as ``not_found``.
 
+    ``pack_ingest`` also calls it only when the ``pack_id`` it received was a
+    string. Otherwise the converted id ("None", "41") would become a pack.
+
     The function returns ``not_found`` unchanged, and writes nothing, in these
     cases:
 
-    - the call has no nodes, edges, or text;
+    - the content fails ``_creatable_content``;
     - the id fails the ``pack_create`` explicit-id format check;
     - the registry has a row under the id, or the registry read fails;
     - the INSERT finds the id taken.
@@ -2161,12 +2209,15 @@ def _create_and_ingest(
         validate_pack_id_format,
     )
 
-    if not (nodes or edges or text):
+    if not _creatable_content(nodes, edges, text):
         return not_found
     if validate_pack_id_format(pack_id, max_len=PACK_ID_BUDGET) is not None:
         return not_found
 
-    new_title = _clean_str(create_title or "") or pack_id
+    # A non-string title is ignored rather than converted into one.
+    new_title = (
+        _clean_str(create_title) if isinstance(create_title, str) else ""
+    ) or pack_id
     try:
         reserved = reserve_exact_pack_id(
             ctx["sql"], subject_id, pack_id, title=new_title, description=""
