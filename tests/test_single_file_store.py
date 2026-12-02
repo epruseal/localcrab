@@ -1502,7 +1502,7 @@ def test_single_file_delete_rejects_legacy_journal_path(stores):
     conn.commit()
     try:
         with principal_scope(Principal(user_id=owner, is_local=True, disabled=False)):
-            with pytest.raises(RuntimeError, match="single.*delet"):
+            with pytest.raises(RuntimeError, match="single SQLite pack incarnation schema is missing"):
                 delete_pack("p", graph, docs, vec, sql=sql)
         assert conn.execute("SELECT count(*) FROM packs WHERE pack_id='p'").fetchone()[0] == 1
     finally:
@@ -3747,38 +3747,28 @@ def test_delete_helper_rejects_unregistered_incident_edge_without_changes(stores
         sql.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=RuntimeError,  # 설계가 정한 거부만 흡수한다. 같은 문구는 T-N7(factory 시험)이 정확히 단언한다.
-    reason="delete_pack는 pack_delete_operations 표가 있는 단일 SQLite 파일에서 거부된다. "
-    "삭제 저널 단위(followup_671_delete_journal_unit)가 그 거부를 풀 때 이 xfail을 지우고 시험을 켠다.",
-)
-def test_single_file_delete_reserves_before_external_journal(stores, monkeypatch):
+def test_single_file_delete_reserves_before_external_journal(supported_stores, monkeypatch):
     from opencrab.auth import Principal, create_user, principal_scope
     from opencrab.pack import delete_journal
     from opencrab.pack.load import delete_pack
     from opencrab.pack.ownership import create_pack
 
-    path, shared, graph, docs, vec = stores
+    path, shared, graph, docs, vec = supported_stores
     sql = SQLStore(f"sqlite:///{path}", shared=shared)
     owner = create_user(sql, "owner", is_local=True)
     create_pack(sql, owner, "p")
-    conn = shared.connection()
-    conn.execute("ALTER TABLE packs ADD COLUMN incarnation TEXT")
-    conn.execute("UPDATE packs SET incarnation=? WHERE pack_id='p'", ("a" * 32,))
-    conn.execute("CREATE TABLE pack_delete_operations (operation_id TEXT PRIMARY KEY, pack_id TEXT, incarnation TEXT, state TEXT, result_json TEXT, evidence_json TEXT)")
-    conn.commit()
+    incarnation = shared.pack_incarnation("p")
 
     def fail_journal(*_args, **_kwargs):
-        raise OSError("journal failure")
+        raise AssertionError("atomic deletion must not write an external journal")
 
     monkeypatch.setattr(delete_journal, "save_journal", fail_journal)
     try:
         with principal_scope(Principal(user_id=owner, is_local=True, disabled=False)):
-            with pytest.raises(OSError, match="journal failure"):
-                delete_pack("p", graph, docs, vec, sql=sql)
-        row = conn.execute("SELECT pack_id, incarnation, state FROM pack_delete_operations").fetchone()
-        assert tuple(row) == ("p", "a" * 32, "pending")
+            assert delete_pack("p", graph, docs, vec, sql=sql) == (0, 0, 0)
+        row = shared.connection().execute("SELECT pack_id, incarnation, state FROM pack_delete_operations").fetchone()
+        assert tuple(row) == ("p", incarnation, "committed")
+        assert get_pack(sql, "p") is None
     finally:
         sql.close()
 

@@ -178,9 +178,9 @@ Settings와 factory 연결은 시제품에 넣지 않았다. 3단계에서 넣�
 ### 7.3 지원하지 않는 기능
 
 - 단일 모드의 사용자 생성: `opencrab init`은 `.env`를 만들기 전에 거부한다. bootstrap-on-empty는 읽기 전용이라 사용자를 만들지 않는다. 단일 root의 사용자와 토큰은 병합 입력에서 온다. 인증 세 경로(stdio와 CLI의 `require_local_principal`, `maybe_bootstrap_on_empty`, HTTP 토큰 조회)는 단일 DB를 읽는다. 열기 실패는 HTTP에서 503과 `Retry-After`다(`tests/test_single_mode_auth_lock_order.py`의 T12-N2, N3, N4, E3, E8).
-- backfill과 `backup_data_dir`의 직접 호출: 단일 모드를 거부한다(T-E8 a와 b, 후속 `followup_671_backup_backfill_single`). `backfill_space`, `migrate_to_local`, `reconcile_doc_graph_nodes`가 단일 모드에서 조용히 백업을 얻지 않게 하려는 거부다. 단일 모드 백업은 CLI `python -m opencrab.stores.backup --to <목적지>`가 `backup_single_root`로 만든다. 세트에는 `single.db`, `billing.db`, `MANIFEST.json`만 들어가고 `--exclude`는 거부된다. 삭제 흔적(`pack_delete_operations` 행이나 `delete-pack-journals` 파일)이 있으면 삭제 저널 단위가 준비될 때까지 거부한다.
+- backfill과 `backup_data_dir`의 직접 호출: 단일 모드를 거부한다(T-E8 a와 b, 후속 `followup_671_backup_backfill_single`). `backfill_space`, `migrate_to_local`, `reconcile_doc_graph_nodes`가 단일 모드에서 조용히 백업을 얻지 않게 하려는 거부다. 단일 모드 백업은 CLI `python -m opencrab.stores.backup --to <목적지>`가 `backup_single_root`로 만든다. 세트에는 `single.db`, `billing.db`, `MANIFEST.json`만 들어가고 `--exclude`는 거부된다. 검증한 원자 완료 이력은 백업에 포함한다. 미해결 예약, 비원자 완료 이력과 외부 저널 파일은 계속 거부한다.
 - 관리 CLI: `packs backfill-pack-id --apply`와 `packs source-fts-orphans --apply`는 단일 모드에서 명시 문구로 거부한다(T-E8 c와 d, T12-E5). user와 token 관리 명령은 단일 모드를 모른다(후속 `followup_671_admin_cli_single`).
-- fork는 단일 모드에서 거부한다. 증분 노드 정리와 마감은 지원 스키마에서 공개 삭제 메서드를 독립 쓰기 단위로 실행한다(#719). 각 단위는 실제 연결의 구성, 호출 시작 세대 및 요청 팩을 검증하고 재인가한다. `delete_pack`의 별도 삭제 저널 계약은 이 변경이 바꾸지 않는다.
+- fork는 단일 모드에서 거부한다. 증분 노드 정리와 마감은 지원 스키마에서 공개 삭제 메서드를 독립 쓰기 단위로 실행한다(#719). 각 단위는 실제 연결의 구성, 호출 시작 세대 및 요청 팩을 검증하고 재인가한다. 운영자 `delete_pack`은 지원 구성에서 콘텐츠와 등록부 및 세대를 한 트랜잭션으로 회수한다. 외부 저널은 만들지 않고 완료 증거를 DB 작업표에 남긴다. `resume=True`는 새 삭제를 시작하지 않는다. 기존 외부 저널과 미해결 예약 및 귀속 불명 등록부 잔여는 무변경 거부한다.
 
 증분 진입은 삭제 저널, 그래프 가드, BM25, 원본 FTS, 벡터 가용성과 공유할 수 없는 metadata 훅을 확인한다. 두 직접 청크 진입은 원본과 무결성, FTS 및 벡터 구성을 요구한다. 미사용 노드 등록부, 노드 문서, 감사 표와 노드 BM25는 요구하지 않는다. 노드 로더의 빌더는 임베딩 뒤 실제 쓰기 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 독립 빌더와 원본 writer의 기대 세대 인자는 이 로더 검사를 켜지 않는다.
 

@@ -93,6 +93,74 @@ def test_t1_backup_set_names_and_block(tmp_path, monkeypatch):
     assert report["files_verified"] == 2
 
 
+@pytest.mark.parametrize("recreate", [False, True])
+def test_backup_after_atomic_delete(tmp_path, monkeypatch, recreate):
+    from opencrab.auth import Principal, principal_scope
+    from opencrab.pack.load import delete_pack
+    from opencrab.pack.ownership import create_pack
+    from opencrab.stores import backup as bk
+    from tests.test_factory_single_file import _close_all, _make_four
+
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    graph, docs, vec, sql = _make_four(_single_settings(built.root))
+    try:
+        with principal_scope(Principal(user_id=built.owner, is_local=True, disabled=False)):
+            delete_pack(built.pack_id, graph, docs, vec, sql=sql)
+        if recreate:
+            create_pack(sql, built.owner, built.pack_id)
+        outcome = _backup(built, tmp_path / "bk")
+        assert bk.verify_backup_set(outcome.set_dir)["files_verified"] == 2
+        assert outcome.manifest["single_db_recovery"]["operations"]
+        assert outcome.manifest["single_db_recovery"]["journals"] == {}
+    finally:
+        _close_all((graph, docs, vec, sql))
+
+
+@pytest.mark.parametrize("change", ["save", "clear"])
+def test_backup_snapshot_serializes_journal_change(tmp_path, monkeypatch, change):
+    import threading
+
+    from opencrab.pack import delete_journal
+    from opencrab.stores import backup as bk
+
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    started, finished = threading.Event(), threading.Event()
+    errors = []
+    worker = None
+    original = bk._SnapshotPins.open_snapshot
+
+    def mutate():
+        started.set()
+        try:
+            if change == "save":
+                delete_journal.save_journal(built.root, built.pack_id, {"schema": 1, "axes": {}})
+            else:
+                delete_journal.clear_journal(built.root, built.pack_id)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            finished.set()
+
+    def snapshot(pins, source):
+        nonlocal worker
+        result = original(pins, source)
+        if source.name == "single.db":
+            worker = threading.Thread(target=mutate)
+            worker.start()
+            assert started.wait(5)
+            assert not finished.wait(0.1)
+        return result
+
+    monkeypatch.setattr(bk._SnapshotPins, "open_snapshot", snapshot)
+    outcome = _backup(built, tmp_path / "bk")
+    worker.join(5)
+    assert not worker.is_alive() and not errors
+    assert bk.verify_backup_set(outcome.set_dir)["files_verified"] == 2
+    if change == "save":
+        with pytest.raises(bk.BackupError):
+            _backup(built, tmp_path / "bk")
+
+
 def test_t2_backup_data_dir_stays_refused(tmp_path, monkeypatch):
     """T2: backup_data_dir의 단일 거부는 그대로다(T-E8 a와 같은 단언)."""
     from opencrab.stores import backup as bk
@@ -330,7 +398,7 @@ def test_t13_backup_does_not_checkpoint_the_live_file(tmp_path, monkeypatch):
         outcome = _backup(built, tmp_path / "bk")
         assert hashlib.sha256((built.root / "single.db").read_bytes()).hexdigest() == before_sha
         assert wal.stat().st_size == before_wal
-        allowed = {"single.db-wal", "single.db-shm", "write.lock", "billing.db.lock"}
+        allowed = {"single.db-wal", "single.db-shm", "write.lock", "billing.db.lock", "delete-journals.lock"}
         assert set(os.listdir(built.root)) - before_names <= allowed
         assert _set_counts(outcome.set_dir, "single.db").get("zz_t13") == 2000
     finally:

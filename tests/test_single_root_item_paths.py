@@ -36,7 +36,6 @@ _TOKEN2 = "t13quuxzorb"
 _TAG = "t13tag"
 _QUESTION = f"{_TOKEN} {_TOKEN2} {_TAG}"
 _OTHER_ID = "t13-outside-scope"
-_NO_PACK_DELETE = "single SQLite deletion is not yet supported"
 
 # 읽기 경로가 root에 만들면 안 되는 이름(옛 다섯 파일, 삭제 저널, .env)과, 저장소를 여는 읽기 명령이
 # 만들 수 있는 새 이름(설계 10판 8절 머리 문단). 순수 읽기 함수의 허용 새 이름은 빈 집합이다.
@@ -266,8 +265,8 @@ def test_t13_e1_packs_absent_is_enrichment_loss_only(tmp_path, monkeypatch):
     assert not (built.root / "packs").exists()
 
 
-def test_t13_e2_single_mode_delete_stays_refused(tmp_path, monkeypatch):
-    """T13-E2: 단일 모드 delete_pack은 첫 쓰기 앞에서 거부되고 root에 저널과 삭제 잠금이 생기지 않는다."""
+def test_t13_e2_single_mode_delete_uses_only_root_lock(tmp_path, monkeypatch):
+    """원자 삭제는 root에 팩 잠금만 남기고 외부 저널을 만들지 않는다."""
     from opencrab.auth import principal_scope
     from opencrab.pack.load import delete_pack
 
@@ -276,15 +275,14 @@ def test_t13_e2_single_mode_delete_stays_refused(tmp_path, monkeypatch):
     try:
         before = _listing(built.root)
         with principal_scope(_owner(built)):
-            with pytest.raises(RuntimeError, match=_NO_PACK_DELETE):
-                delete_pack(built.pack_id, graph, docs, vec, sql=sql)
+            delete_pack(built.pack_id, graph, docs, vec, sql=sql)
         after = _listing(built.root)
     finally:
         _close_all((graph, docs, vec, sql))
     assert "delete-pack-journals" not in after
-    assert not [name for name in after if name.startswith("delete-pack-")], sorted(after)
-    # 저장소를 호출 전에 열어 두었으므로 전후 항목 집합은 같다.
-    _assert_names_change(before, after, NO_NEW_NAMES)
+    from opencrab.pack import delete_journal
+
+    _assert_names_change(before, after, {"write.lock", "delete-journals.lock", delete_journal.lock_filename(built.pack_id)})
 
 
 # ---------------------------------------------------------------------------

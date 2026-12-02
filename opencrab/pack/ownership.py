@@ -927,9 +927,9 @@ def promote_partial_pack(sql: Any, pack_id: str, owner_id: str) -> bool:
     Recovery for a failed fork is NOT promotion: an operator removes the
     stranded content with ops ``delete_pack`` and the caller re-forks. See
     ``repair_incomplete_packs``'s docstring for that procedure's exact
-    limits (the registry row survives ``delete_pack`` and keeps occupying
-    the preferred slug; the age threshold used to detect a dead fork must
-    stay clear of a healthy fork's expected duration).
+    limits. 다섯 파일과 PG에서는 삭제 뒤 등록부 행이 남아 같은 이름을 차지한다.
+    지원 단일 SQLite의 원자 삭제는 등록부와 세대도 함께 끝낸다.
+    The age threshold must exceed the expected duration of a healthy fork.
     """
     row = get_pack(sql, pack_id)
     if (

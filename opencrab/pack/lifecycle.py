@@ -565,8 +565,9 @@ def repair_incomplete_packs(
 
     - ``delete_pack`` (``opencrab/pack/load.py``) takes a required ``sql``
       handle to check that the caller owns the pack (#434) and to compare
-      the pack identity on resume, but it does not modify the registry -- the stranded ``partial`` row
-      stays, and it keeps occupying the fork's preferred slug (``{src}-fork``
+      the pack identity on resume. 지원 단일 SQLite는 등록부와 팩 세대도 함께 삭제한다.
+      다섯 파일과 PG는 등록부를 보존한다. 그 경우 미완성 행은 남아 같은 이름을 차지한다.
+      The remaining row occupies the preferred slug (``{src}-fork``
       by default). A re-fork requesting that same slug does not fail on
       this; it relies on ``begin_pack_creation``'s existing collision
       negotiation to land on a suffixed id instead, exactly as any other
