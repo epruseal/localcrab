@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 import sqlite3
 import stat
 import threading
@@ -25,8 +26,6 @@ def ascii_identifier(value: str) -> str:
     return value.translate(str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"))
 
 def _schema_tokens(sql: str) -> tuple[str, ...]:
-    import re
-
     tokens = re.findall(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|[a-zA-Z_][a-zA-Z_0-9]*|[^\s]", sql or "")
     result = tuple(token if token.startswith("'") else ascii_identifier(token.strip('"')) for token in tokens)
     return tuple(token for index, token in enumerate(result) if not (
@@ -34,6 +33,97 @@ def _schema_tokens(sql: str) -> tuple[str, ...]:
         or token == "not" and index and result[index - 1:index + 2] == ("if", "not", "exists")
         or token == "exists" and index > 1 and result[index - 2:index + 1] == ("if", "not", "exists")
     ))
+
+
+_TABLE_CONSTRAINT_STARTS = frozenset({"constraint", "primary", "unique", "check", "foreign"})
+
+
+def _table_layout(sql: str) -> tuple | None:
+    """일반 CREATE TABLE에서 열 순서를 뺀 비교 키를 만든다.
+
+    ``ALTER TABLE ... ADD COLUMN``은 새 열을 마지막 열 뒤에 붙인다. 그래서 이관을 거친 표는 현재 DDL과
+    열 순서만 다를 수 있다(#769). 키는 표 머리, 정렬한 열 정의, 순서를 지킨 표 제약, 닫는 괄호 뒤 토큰이다.
+    열 정의 안의 타입, 기본값, NOT NULL, CHECK, REFERENCES는 그대로 비교한다.
+
+    큰따옴표, 대괄호, 백틱 식별자와 주석이 있으면 None을 돌려준다. 토큰 정규화는 따옴표를 벗기므로
+    따옴표로 감싼 키워드가 제약과 같아지고, 대괄호와 백틱 안 쉼표는 열 구분자로 읽힌다. 이관 코드가 만든
+    DDL에는 이런 구문이 없다. 일반 표가 아니어도 None이다.
+    """
+    unquoted = re.sub(r"'(?:''|[^'])*'", "''", sql or "")
+    if re.search(r'["`\[]|--|/\*', unquoted):
+        return None
+    tokens = _schema_tokens(sql)
+    if tokens[:2] != ("create", "table") or "(" not in tokens:
+        return None
+    start = tokens.index("(")
+    items: list[tuple[str, ...]] = []
+    current: list[str] = []
+    depth = 0
+    for index in range(start + 1, len(tokens)):
+        token = tokens[index]
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            if depth == 0:
+                items.append(tuple(current))
+                end = index
+                break
+            depth -= 1
+        elif token == "," and depth == 0:
+            items.append(tuple(current))
+            current = []
+            continue
+        current.append(token)
+    else:
+        return None
+    columns = sorted(item for item in items if item and item[0] not in _TABLE_CONSTRAINT_STARTS)
+    constraints = tuple(item for item in items if not item or item[0] in _TABLE_CONSTRAINT_STARTS)
+    return tokens[:start], tuple(columns), constraints, tokens[end + 1:]
+
+
+def _same_schema(found: str, expected: str, *, any_column_order: bool = False) -> bool:
+    """저장 DDL과 기대 DDL을 토큰으로 비교한다. any_column_order는 일반 표의 열 순서만 무시한다."""
+    if any_column_order:
+        layout = _table_layout(expected)
+        if layout is not None:
+            return _table_layout(found) == layout
+    return _schema_tokens(found) == _schema_tokens(expected)
+
+
+# 제품 코드의 예전 버전이 실제로 만든 표 DDL이다(#769). CREATE TABLE IF NOT EXISTS는 있는 표를 다시
+# 만들지 않으므로 그 버전으로 만든 표는 예전 DDL을 그대로 가진다. 원문은 git 이력에서 옮긴다. 추측한 변형은
+# 넣지 않는다.
+# - doc_sources, audit_log: LocalSQLDocStore 첫 구현의 DDL이다. 방언 통합 refactor가 source_id와 event_id에
+#   NOT NULL을 더했다. 쓰기 경로는 늘 두 키를 넣는다.
+_LEGACY_TABLE_DDL = {
+    "doc_sources": (
+        """
+    CREATE TABLE IF NOT EXISTS doc_sources (
+        source_id   TEXT PRIMARY KEY,
+        text        TEXT NOT NULL DEFAULT '',
+        metadata    TEXT NOT NULL DEFAULT '{}',
+        ingested_at TEXT NOT NULL
+    )
+    """,
+    ),
+    "audit_log": (
+        """
+    CREATE TABLE IF NOT EXISTS audit_log (
+        event_id    TEXT PRIMARY KEY,
+        event_type  TEXT NOT NULL,
+        subject_id  TEXT,
+        details     TEXT NOT NULL DEFAULT '{}',
+        timestamp   TEXT NOT NULL
+    )
+    """,
+    ),
+}
+
+
+def _schema_matches(name: str, kind: str, found: str, expected: str, *, any_column_order: bool = False) -> bool:
+    """저장 DDL이 기대 DDL이나 같은 표의 예전 제품 DDL과 같은지 확인한다."""
+    candidates = (expected, *(_LEGACY_TABLE_DDL.get(ascii_identifier(name), ()) if kind == "table" else ()))
+    return any(_same_schema(found, ddl, any_column_order=any_column_order) for ddl in candidates)
 
 
 _PACK_WRITE_TRIGGERS = (
@@ -812,9 +902,11 @@ class SharedSqliteFile:
             "SELECT type, name, tbl_name, sql FROM main.sqlite_master"
         )}
 
-        def require(name, kind="table", ddl=None):
+        def require(name, kind="table", ddl=None, *, any_column_order=False):
             found = objects.get(ascii_identifier(name))
-            if found is None or found[0] != kind or (ddl is not None and _schema_tokens(found[2]) != _schema_tokens(ddl)):
+            if found is None or found[0] != kind or (
+                ddl is not None and not _schema_matches(name, kind, found[2], ddl, any_column_order=any_column_order)
+            ):
                 raise PackWriteRejectedError(f"unsupported single SQLite object: {name}")
 
         require("packs")
@@ -827,7 +919,9 @@ class SharedSqliteFile:
                 if node_indexes and name in {"ontology_nodes", "ontology_edges"}:
                     require(name, ddl=ddl)
                 elif name == "packs":
-                    require(name, ddl=ddl.rstrip().removesuffix(")") + ", incarnation TEXT)")
+                    # 보호 표 가운데 packs만 ALTER ADD COLUMN 이관 이력이 있다(#769). 나머지 표의 열 순서는
+                    # 위치로 쓰는 코드(FTS5 그림자 표 등)가 있으므로 그대로 엄격하게 본다.
+                    require(name, ddl=ddl.rstrip().removesuffix(")") + ", incarnation TEXT)", any_column_order=True)
         for ddl in _PACK_WRITE_TABLES:
             require(ddl.split()[2], ddl=ddl)
         journal_columns = {row[1] for row in conn.execute("PRAGMA main.table_info(pack_delete_operations)")}

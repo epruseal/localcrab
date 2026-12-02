@@ -5252,6 +5252,189 @@ def test_chunk_layout_ignores_unused_tables(supported_stores):
         shared.require_write_layout(node_indexes=False, docs=docs, graph=graph, vec=vec)
 
 
+_LEGACY_PACKS_HEAD = (
+    "pack_id TEXT PRIMARY KEY",
+    "owner_id TEXT NOT NULL REFERENCES users (user_id)",
+    "visibility TEXT NOT NULL DEFAULT 'private'",
+    "title TEXT",
+    "description TEXT",
+    "forked_from TEXT",
+)
+_LEGACY_PACKS_TIME = ("created_at TEXT DEFAULT (datetime('now'))", "updated_at TEXT DEFAULT (datetime('now'))")
+_LEGACY_IS_DEFAULT = "is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1))"
+
+
+def _legacy_packs_ddl(*columns: str) -> str:
+    return "CREATE TABLE packs (\n    " + ",\n    ".join(columns) + "\n)"
+
+
+def _check_migrated_packs_layout(tmp_path, monkeypatch, legacy_ddl, *, node_indexes):
+    """이전 DDL의 packs를 실제 SQLStore 이관과 병합기에 통과시킨 뒤 쓰기 배치를 검사한다."""
+    return _check_legacy_layout(tmp_path, monkeypatch, {"opencrab.db": legacy_ddl}, node_indexes=node_indexes)
+
+
+def _check_legacy_layout(tmp_path, monkeypatch, legacy_ddl, *, node_indexes):
+    """원본 파일에 예전 DDL을 먼저 만든 뒤 실제 저장소와 병합기로 단일 DB를 만들고 쓰기 배치를 검사한다."""
+    from scripts.probe_single_db_crash import _supported_single_fixture
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    path = str(_supported_single_fixture(tmp_path, dim=DIM, legacy_ddl=legacy_ddl))
+    shared = SharedSqliteFile(path)
+    graph = LocalGraphStore(path, shared=shared)
+    docs = LocalSQLDocStore(path, shared=shared)
+    vec = SqliteVecStore(path, embedding_function=_embed, dim=DIM, shared=shared)
+    sql = SQLStore(f"sqlite:///{path}", shared=shared)
+    try:
+        columns = [row[1] for row in shared.connection().execute("PRAGMA main.table_info(packs)")]
+        with shared.unit_of_work():
+            shared.require_write_layout(node_indexes=node_indexes, docs=docs, graph=graph, vec=vec)
+        return columns
+    finally:
+        sql.close()
+        for store in (vec, docs, graph):
+            store.close()
+
+
+@pytest.mark.parametrize("node_indexes", [False, True])
+@pytest.mark.parametrize("era", ["before_is_default", "before_status"])
+def test_loader_layout_accepts_packs_migrated_by_alter(tmp_path, monkeypatch, era, node_indexes):
+    """#769: ALTER 이관이 열 순서를 바꾼 packs도 쓰기 배치 검사를 통과한다."""
+    if era == "before_is_default":
+        ddl = _legacy_packs_ddl(*_LEGACY_PACKS_HEAD, *_LEGACY_PACKS_TIME)
+        tail = ["is_default", "status", "incarnation"]
+    else:
+        ddl = _legacy_packs_ddl(*_LEGACY_PACKS_HEAD, _LEGACY_IS_DEFAULT, *_LEGACY_PACKS_TIME)
+        tail = ["status", "incarnation"]
+    columns = _check_migrated_packs_layout(tmp_path, monkeypatch, ddl, node_indexes=node_indexes)
+    head = ["pack_id", "owner_id", "visibility", "title", "description", "forked_from"]
+    if era == "before_status":
+        head.append("is_default")
+    assert columns == head + ["created_at", "updated_at"] + tail
+
+
+@pytest.mark.parametrize("change", [
+    "type", "default", "not_null", "quoted_not_null", "references", "check", "missing", "extra",
+])
+def test_loader_layout_rejects_migrated_packs_with_different_columns(tmp_path, monkeypatch, change):
+    """#769: 열 순서만 너그럽게 본다. 열 정의가 다르거나 열 집합이 다르면 계속 거부한다."""
+    head = list(_LEGACY_PACKS_HEAD)
+    time = list(_LEGACY_PACKS_TIME)
+    if change == "type":
+        head[2] = "visibility INTEGER NOT NULL DEFAULT 'private'"
+    elif change == "default":
+        head[2] = "visibility TEXT NOT NULL DEFAULT 'public'"
+    elif change == "not_null":
+        head[1] = "owner_id TEXT REFERENCES users (user_id)"
+    elif change == "quoted_not_null":
+        # SQLite는 따옴표로 감싼 NOT NULL을 선언 타입의 일부로 읽는다. 열은 NULL을 받는다.
+        head[1] = 'owner_id TEXT "NOT" "NULL" REFERENCES users (user_id)'
+    elif change == "references":
+        head[1] = "owner_id TEXT NOT NULL REFERENCES other_users (user_id)"
+    elif change == "check":
+        time.append("status TEXT NOT NULL DEFAULT 'ready' CHECK (status IN ('ready'))")
+    elif change == "missing":
+        del head[5]
+    else:
+        time.append("extra TEXT")
+    with pytest.raises(RuntimeError, match="unsupported single SQLite object: packs"):
+        _check_migrated_packs_layout(tmp_path, monkeypatch, _legacy_packs_ddl(*head, *time), node_indexes=False)
+
+
+# LocalSQLDocStore 첫 구현이 만든 doc_sources DDL이다(방언 통합 refactor 이전 git 이력의 원문).
+_FIRST_DOC_SOURCES_DDL = """
+    CREATE TABLE IF NOT EXISTS doc_sources (
+        source_id   TEXT PRIMARY KEY,
+        text        TEXT NOT NULL DEFAULT '',
+        metadata    TEXT NOT NULL DEFAULT '{}',
+        ingested_at TEXT NOT NULL
+    )
+    """
+
+
+@pytest.mark.parametrize("node_indexes", [False, True])
+def test_loader_layout_accepts_doc_sources_from_first_doc_store(tmp_path, monkeypatch, node_indexes):
+    """#769: 제품의 예전 버전이 만든 doc_sources DDL도 쓰기 배치 검사를 통과한다."""
+    _check_legacy_layout(tmp_path, monkeypatch, {"doc_store.db": _FIRST_DOC_SOURCES_DDL}, node_indexes=node_indexes)
+
+
+def test_loader_layout_rejects_doc_sources_outside_product_history(tmp_path, monkeypatch):
+    """#769: 예전 제품 DDL과도 다른 doc_sources는 계속 거부한다."""
+    ddl = _FIRST_DOC_SOURCES_DDL.replace("text        TEXT NOT NULL DEFAULT '',", "text        TEXT,")
+    assert ddl != _FIRST_DOC_SOURCES_DDL
+    with pytest.raises(RuntimeError, match="unsupported single SQLite object: doc_sources"):
+        _check_legacy_layout(tmp_path, monkeypatch, {"doc_store.db": ddl}, node_indexes=False)
+
+
+# LocalSQLDocStore 첫 구현이 만든 audit_log DDL이다(방언 통합 refactor 이전 git 이력의 원문).
+_FIRST_AUDIT_LOG_DDL = """
+    CREATE TABLE IF NOT EXISTS audit_log (
+        event_id    TEXT PRIMARY KEY,
+        event_type  TEXT NOT NULL,
+        subject_id  TEXT,
+        details     TEXT NOT NULL DEFAULT '{}',
+        timestamp   TEXT NOT NULL
+    )
+    """
+
+
+def test_loader_layout_accepts_audit_log_from_first_doc_store(tmp_path, monkeypatch):
+    """#769: 제품의 예전 버전이 만든 audit_log DDL도 노드 쓰기 배치 검사를 통과한다."""
+    _check_legacy_layout(tmp_path, monkeypatch, {"doc_store.db": _FIRST_AUDIT_LOG_DDL}, node_indexes=True)
+
+
+def test_loader_layout_rejects_audit_log_outside_product_history(tmp_path, monkeypatch):
+    """#769: 예전 제품 DDL과도 다른 audit_log는 계속 거부한다."""
+    ddl = _FIRST_AUDIT_LOG_DDL.replace("event_type  TEXT NOT NULL,", "event_type  TEXT,")
+    assert ddl != _FIRST_AUDIT_LOG_DDL
+    with pytest.raises(RuntimeError, match="unsupported single SQLite object: audit_log"):
+        _check_legacy_layout(tmp_path, monkeypatch, {"doc_store.db": ddl}, node_indexes=True)
+
+
+def test_schema_comparison_ignores_only_requested_column_order():
+    """#769: 요청한 일반 표의 열 순서만 무시한다. 나머지 차이와 모호한 구문은 그대로 거부한다."""
+    from opencrab.stores._single_file import _same_schema
+
+    def same(found, expected):
+        return _same_schema(found, expected, any_column_order=True)
+
+    expected = "CREATE TABLE IF NOT EXISTS t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 0, CHECK (a <> ''), UNIQUE (b))"
+    reordered = "CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))"
+    assert same(reordered, expected)
+    assert not _same_schema(reordered, expected)
+    assert not same("CREATE TABLE t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 0, UNIQUE (b), CHECK (a <> ''))", expected)
+    assert not same("CREATE TABLE t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 1, CHECK (a <> ''), UNIQUE (b))", expected)
+    assert not same("CREATE TABLE u (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))", expected)
+    assert not same("CREATE TABLE t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 0, CHECK (a <> ''), UNIQUE (b)) STRICT", expected)
+    assert not same("CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b)", expected)
+    # 정규화가 따옴표를 벗기면 아래 저장 DDL은 기대 DDL과 같은 토큰이 된다. SQLite의 실제 제약은 다르다.
+    assert not same('CREATE TABLE t (b INTEGER "NOT" "NULL" DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> \'\'), UNIQUE (b))',
+                    expected)
+    assert not same('CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0 "," a TEXT PRIMARY KEY, CHECK (a <> \'\'), UNIQUE (b))', expected)
+    assert not same("CREATE TABLE t ([b INTEGER NOT NULL DEFAULT 0, a] TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))", expected)
+    assert not same("CREATE TABLE t (`b INTEGER NOT NULL DEFAULT 0, a` TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))", expected)
+    assert not same("CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, -- x\n CHECK (a <> ''), UNIQUE (b))",
+                    expected)
+    assert not same("CREATE TABLE t (b INTEGER NOT NULL /* x */ DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))",
+                    expected)
+    assert same("CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> '--\"'), UNIQUE (b))",
+                expected.replace("''", "'--\"'"))
+    fts = "CREATE VIRTUAL TABLE f USING fts5(a, b)"
+    assert same(fts, fts)
+    assert not same("CREATE VIRTUAL TABLE f USING fts5(b, a)", fts)
+
+
+def test_loader_layout_rejects_reordered_fts_shadow_table(supported_stores):
+    """#769: 열 순서 예외는 packs에만 건다. FTS5는 그림자 표에 열 목록 없이 쓰므로 순서가 다르면 거부한다."""
+    _path, shared, graph, docs, vec = supported_stores
+    conn = shared.connection()
+    conn.execute("DROP TABLE doc_sources_fts_docsize")
+    conn.execute("CREATE TABLE 'doc_sources_fts_docsize'(sz BLOB, id INTEGER PRIMARY KEY)")
+    conn.commit()
+    with pytest.raises(RuntimeError, match="unsupported single SQLite object: doc_sources_fts_docsize"):
+        with shared.unit_of_work():
+            shared.require_write_layout(node_indexes=False, docs=docs, graph=graph, vec=vec)
+
+
 def test_requested_pack_rejects_ambiguous_empty_delete_and_rolls_back(supported_stores):
     from opencrab.auth import create_user
     from opencrab.pack.ownership import create_pack

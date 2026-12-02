@@ -65,8 +65,15 @@ def _paths(layout: str, d: Path) -> tuple[Path, Path]:
     return d / "doc_store.db", d / "vectors.db"
 
 
-def _supported_single_fixture(directory: Path, *, dim: int, collection_name: str = "vectors_kure") -> Path:
-    """실제 이관기가 만든 빈 지원 스키마를 합성 시험에 제공한다."""
+def _supported_single_fixture(directory: Path, *, dim: int, collection_name: str = "vectors_kure",
+                              legacy_ddl: dict[str, str] | None = None) -> Path:
+    """실제 이관기가 만든 빈 단일 DB를 합성 시험에 제공한다.
+
+    legacy_ddl이 없으면 지원 스키마다. legacy_ddl은 원본 파일 이름(예: opencrab.db)과 SQL 스크립트의 짝이다.
+    값을 주면 저장소를 열기 전에 그 원본 파일에 그 스크립트를 먼저 실행한다. 저장소의 CREATE TABLE IF NOT EXISTS는 그 표를
+    다시 만들지 않는다. packs면 SQLStore가 그 DDL에 없는 is_default와 status만 ALTER로 더하고 병합기는
+    incarnation을 더한다. 그 DDL에 따라 결과가 지원 스키마가 아닐 수 있다.
+    """
     from opencrab.stores.local_graph_store import LocalGraphStore
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
     from opencrab.stores.sql_store import SQLStore
@@ -75,6 +82,12 @@ def _supported_single_fixture(directory: Path, *, dim: int, collection_name: str
 
     source = directory / "fixture-source"
     source.mkdir()
+    for filename, ddl in (legacy_ddl or {}).items():
+        conn = sqlite3.connect(source / filename)
+        try:
+            conn.executescript(ddl)
+        finally:
+            conn.close()
     stores = [
         LocalGraphStore(str(source / "graph.db")),
         LocalSQLDocStore(str(source / "doc_store.db")),
