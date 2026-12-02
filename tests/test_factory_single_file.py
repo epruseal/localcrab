@@ -679,6 +679,46 @@ def test_single_lifetime_lock_is_shared_while_open(tmp_path, monkeypatch):
     _assert_lock_free(built.root)
 
 
+def test_close_second_doc_then_open_graph(tmp_path, monkeypatch):
+    from opencrab.stores import factory
+    from opencrab.stores.sql_store import shared_write_unit
+
+    monkeypatch.setenv("SINGLE_SQLITE_FILE", "")
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    settings = _single_settings(built.root)
+    graph, docs, vec, sql = stores = _make_four(settings)
+    shared = sql.shared_file
+    conn = shared.connection()
+    extra = second_doc = None
+    try:
+        second_doc = factory.make_doc_store(settings)
+        token_conn = second_doc._bm25_token._conn
+        second_doc.close()
+        second_doc.close()
+        extra = factory.make_graph_store(settings)
+        assert token_conn not in shared.all_conns
+        with pytest.raises(sqlite3.ProgrammingError):
+            token_conn.execute("SELECT 1")
+        assert docs._bm25_token() is not None
+        assert shared.connection() is conn
+        assert all(c.execute("SELECT 1").fetchone()[0] == 1 for c in shared.all_conns)
+        with shared_write_unit(sql):
+            shared.validate_pack_writes({built.pack_id: built.incarnations[0]})
+            graph.upsert_node("Entity", "n2", {"pack_id": built.pack_id, "name": "node two"})
+            docs.upsert_node_doc("space1", "Entity", "n2", {"pack_id": built.pack_id, "name": "node two"})
+        assert conn.execute("SELECT count(*) FROM graph_nodes WHERE node_id='n2'").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM doc_nodes WHERE node_id='n2'").fetchone()[0] == 1
+    finally:
+        if extra is not None:
+            extra.close()
+        if second_doc is not None:
+            second_doc.close()
+        _close_all(stores)
+    assert shared.all_conns == []
+    assert shared._lifetime_lock is None
+    _assert_lock_free(built.root)
+
+
 def test_single_add_read_round_trip(tmp_path, monkeypatch):
     """T-N6: 팩 검증 뒤 graph와 doc 노드를 쓰고, 닫았다 다시 연 저장소가 읽는다. BM25 pending은 비어 있다."""
     from opencrab.stores import _node_bm25_sqlite as nbm

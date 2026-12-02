@@ -117,6 +117,94 @@ class TestError:
 # ---------------------------------------------------------------------------
 
 
+def test_shared_discard_serializes_close_with_registration(tmp_path):
+    from opencrab.stores._single_file import SharedSqliteFile
+
+    path = str(tmp_path / "shared.db")
+    sqlite3.connect(path).close()
+    shared = SharedSqliteFile(path, checked=True)
+    owner = _SqliteConnMixin()
+    owner._init_conn_state(path, shared)
+    locked = []
+
+    real_lock = shared.conns_lock
+    registrations = []
+    other = object()
+
+    class BoundaryLock:
+        armed = True
+
+        def __enter__(self):
+            real_lock.acquire()
+
+        def __exit__(self, *_args):
+            real_lock.release()
+            if self.armed:
+                self.armed = False
+                shared.acquire(other, lambda _conn: None)
+                registrations.append(other)
+
+        def acquire(self, **kwargs):
+            return real_lock.acquire(**kwargs)
+
+        def release(self):
+            real_lock.release()
+
+    class Connection(sqlite3.Connection):
+        def close(self):
+            acquired = shared.conns_lock.acquire(blocking=False)
+            locked.append(not acquired)
+            if acquired:
+                shared.conns_lock.release()
+            super().close()
+
+    conn = sqlite3.connect(path, factory=Connection)
+    shared.all_conns.append(conn)
+    shared.conns_lock = owner._conns_lock = BoundaryLock()
+    try:
+        owner._discard_conn(conn)
+        assert locked == [True]
+        assert registrations == [other]
+        assert conn not in shared.all_conns
+    finally:
+        shared.conns_lock = owner._conns_lock = real_lock
+        shared.release(other)
+        owner.close()
+
+
+def test_shared_discard_failure_keeps_lifetime_until_retry(tmp_path):
+    from opencrab.stores._single_file import SharedSqliteFile
+
+    path = str(tmp_path / "shared.db")
+    sqlite3.connect(path).close()
+    shared = SharedSqliteFile(path, checked=True)
+    owner = _SqliteConnMixin()
+    owner._init_conn_state(path, shared)
+
+    class Connection(sqlite3.Connection):
+        fail = True
+
+        def close(self):
+            if self.fail:
+                raise sqlite3.OperationalError("close failed")
+            super().close()
+
+    conn = sqlite3.connect(path, factory=Connection)
+    shared.all_conns.append(conn)
+    owner._discard_conn(conn)
+    try:
+        assert conn in shared.all_conns
+        with pytest.raises(RuntimeError, match="close"):
+            owner.close()
+        assert shared._lifetime_lock is not None
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        conn.fail = False
+        owner.close()
+    assert shared.all_conns == []
+    assert shared._lifetime_lock is None
+
+
 class TestTx:
     """``_tx()`` — commit-on-success / rollback-on-exception transaction boundary.
 
