@@ -65,6 +65,28 @@
 
 이 함수는 멱등이다. 같은 키를 여러 번 불러도 마지막 상태는 현재 행 하나를 반영한다. 기존 메모리 색인과 같은 함수(`_row_to_node`, `_node_text`, `tokenize`, `scope_pack_id`)를 쓰므로 `pack_id`(참으로 평가되는 값은 문자열로 바꾸고, `0`, `False`, 빈 문자열, 빈 리스트, 빈 사전 같은 거짓 값은 무소속으로 본다), 깨진 properties JSON(`properties={}`와 `property_decode_error`), 빈 `pack_id`의 처리가 기존과 같다. 깨진 행과 무소속 행도 색인에 들어가 N과 df에 기여하고, 범위 키가 빈 문자열이라 어떤 검색 결과에도 나오지 않는다. 기존 창도 이런 행을 담았으므로 같다.
 
+### 4.2.1 단일 모드의 보호 rowid 판정(#777, #729)
+
+단일 모드 보호 쓰기는 옛 FTS 행을 지운 뒤와 새 rowid를 넣기 전에 잔여 게시물을 검사한다.
+노드의 docsize와 원본의 content 및 docsize는 항상 점 조회한다. 덮개 행이 없을 때
+`fts5vocab instance`의 `doc` 조건 조회를 반복하면 매번 색인 전체를 읽는다.
+
+`_fts_rowid_guard`는 연결마다 색인별 인증을 둔다. 인증은 문서별 어휘 출현 수와 docsize의
+SQLite varint 토큰 수 합이 다른 rowid 집합이다. 원본은 content와 docsize 중 하나만 있는
+rowid도 넣는다. 집합 밖 rowid는 게시물이 없다고 판정하고 집합 안 rowid는 정확 조회한다.
+
+인증은 `data_version`, main의 `schema_version`, 연결의 쓰기 세대가 같고 작업 단위의
+트랜잭션이 살아 있을 때만 쓴다. 단위 밖 쓰기, 커밋 실패, 저장점 롤백과 판정 없는 제품
+FTS 쓰기가 인증을 무효화한다. 첫 인증 전에는 정확 조회를 누적한다. 다음 인증은 정확 조회가
+직전 인증 계산 시간만큼 쌓인 뒤 만든다. 인증 계산 자체는 색인 전체를 읽으므로 그 쓰기는 지연된다.
+등록되지 않은 연결과 다섯 파일 모드는 종전 정확 조회를 유지한다.
+
+이 판정은 FTS5가 쓴 그림자 행 값에 기댄다. 그림자 행의 값이나 원본 content 본문을 직접
+고치는 일과 같은 단위 안의 외부 직접 SQL은 지원 경계 밖이다. 보호 실패는
+`DerivedRowProtectionError`이며 단일 모드 작업 단위 전체를 되돌린다.
+검사는 `tests/test_fts_rowid_guard.py`와 `tests/test_single_derived_protection.py`로 재현한다.
+실행 환경과 자원 제한은 [게이트 레시피](./gate-recipes.md)를 따른다.
+
 ### 4.3 토큰 보존
 
 `tokenize`의 토큰은 공백 없는 `\w` 문자열이다. Python의 ASCII `\w`는 영숫자와 `_`뿐이다. `ascii` 토크나이저는 ASCII가 아닌 문자를 모두 토큰 문자로 보고, `tokenchars '_'`로 `_`도 토큰 문자로 둔다. 그래서 공백으로 이은 토큰 열을 FTS5가 다시 나누면 원래 토큰 열과 같다. ASCII 대문자 접기는 이미 소문자인 토큰에 영향이 없다. 시험이 이 왕복을 확인한다(9절).
