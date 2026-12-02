@@ -5365,6 +5365,31 @@ def test_loader_layout_rejects_doc_sources_outside_product_history(tmp_path, mon
         _check_legacy_layout(tmp_path, monkeypatch, {"doc_store.db": ddl}, node_indexes=False)
 
 
+# LocalSQLDocStore 첫 구현이 만든 audit_log DDL이다(방언 통합 refactor 이전 git 이력의 원문).
+_FIRST_AUDIT_LOG_DDL = """
+    CREATE TABLE IF NOT EXISTS audit_log (
+        event_id    TEXT PRIMARY KEY,
+        event_type  TEXT NOT NULL,
+        subject_id  TEXT,
+        details     TEXT NOT NULL DEFAULT '{}',
+        timestamp   TEXT NOT NULL
+    )
+    """
+
+
+def test_loader_layout_accepts_audit_log_from_first_doc_store(tmp_path, monkeypatch):
+    """#769: 제품의 예전 버전이 만든 audit_log DDL도 노드 쓰기 배치 검사를 통과한다."""
+    _check_legacy_layout(tmp_path, monkeypatch, {"doc_store.db": _FIRST_AUDIT_LOG_DDL}, node_indexes=True)
+
+
+def test_loader_layout_rejects_audit_log_outside_product_history(tmp_path, monkeypatch):
+    """#769: 예전 제품 DDL과도 다른 audit_log는 계속 거부한다."""
+    ddl = _FIRST_AUDIT_LOG_DDL.replace("event_type  TEXT NOT NULL,", "event_type  TEXT,")
+    assert ddl != _FIRST_AUDIT_LOG_DDL
+    with pytest.raises(RuntimeError, match="unsupported single SQLite object: audit_log"):
+        _check_legacy_layout(tmp_path, monkeypatch, {"doc_store.db": ddl}, node_indexes=True)
+
+
 def test_schema_comparison_ignores_only_requested_column_order():
     """#769: 요청한 일반 표의 열 순서만 무시한다. 나머지 차이와 모호한 구문은 그대로 거부한다."""
     from opencrab.stores._single_file import _same_schema

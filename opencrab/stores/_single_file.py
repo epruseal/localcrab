@@ -93,8 +93,8 @@ def _same_schema(found: str, expected: str, *, any_column_order: bool = False) -
 # 제품 코드의 예전 버전이 실제로 만든 표 DDL이다(#769). CREATE TABLE IF NOT EXISTS는 있는 표를 다시
 # 만들지 않으므로 그 버전으로 만든 표는 예전 DDL을 그대로 가진다. 원문은 git 이력에서 옮긴다. 추측한 변형은
 # 넣지 않는다.
-# - doc_sources: LocalSQLDocStore 첫 구현의 DDL이다. 방언 통합 refactor가 source_id에 NOT NULL을 더했다.
-#   쓰기 경로는 늘 source_id를 넣는다.
+# - doc_sources, audit_log: LocalSQLDocStore 첫 구현의 DDL이다. 방언 통합 refactor가 source_id와 event_id에
+#   NOT NULL을 더했다. 쓰기 경로는 늘 두 키를 넣는다.
 _LEGACY_TABLE_DDL = {
     "doc_sources": (
         """
@@ -103,6 +103,17 @@ _LEGACY_TABLE_DDL = {
         text        TEXT NOT NULL DEFAULT '',
         metadata    TEXT NOT NULL DEFAULT '{}',
         ingested_at TEXT NOT NULL
+    )
+    """,
+    ),
+    "audit_log": (
+        """
+    CREATE TABLE IF NOT EXISTS audit_log (
+        event_id    TEXT PRIMARY KEY,
+        event_type  TEXT NOT NULL,
+        subject_id  TEXT,
+        details     TEXT NOT NULL DEFAULT '{}',
+        timestamp   TEXT NOT NULL
     )
     """,
     ),
