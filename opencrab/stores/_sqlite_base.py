@@ -57,9 +57,10 @@ def ddl_is_noop(conn: sqlite3.Connection, statements: Iterable[str]) -> bool:
     """모든 ``CREATE ... IF NOT EXISTS`` 문장이 ``conn``의 main 스키마에서 아무것도 하지 않는지 판정한다(#691).
 
     각 문장의 이름(ASCII 대소문자 무시)과 종류가 같은 객체가 main에 있어야 한다. 색인, 트리거, 가상 표는
-    ``sqlite_master.sql`` 원문이 SQLite가 그 문장을 저장하는 형태와 정확히 같아야 한다. 그 형태는
-    ``CREATE [UNIQUE] <종류> `` 뒤에 이름부터의 문장 원문을 그대로 붙인 것이다(SQLite 3.46.1 실측).
-    토큰 정규화는 하지 않는다. 일반 표는 이름과 종류만 본다. 게시와 ALTER가 표 원문을 정당하게 바꾸기
+    ``sqlite_master.sql`` 원문이 ``CREATE [UNIQUE] <종류> `` 뒤에 이름부터의 문장 원문을 그대로 붙인
+    문자열과 정확히 같아야 한다. 지금 문장들에서는 이것이 SQLite가 저장하는 형태다(SQLite 3.46.1 실측).
+    저장 형태가 이와 다른 문장(예: 끝 공백을 SQLite가 다르게 남기는 트리거)은 거짓이 되어 잠금 경로로
+    간다. 토큰 정규화는 하지 않는다. 일반 표는 이름과 종류만 본다. 게시와 ALTER가 표 원문을 정당하게 바꾸기
     때문이다. 필요한 열은 저장소별 판정이 따로 본다. 형태가 다르거나 없거나 어긋나면 거짓이다.
     """
     from opencrab.stores._single_file import ascii_identifier
