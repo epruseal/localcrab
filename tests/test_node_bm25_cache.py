@@ -429,6 +429,58 @@ def test_token_failed_disposal_preserves_retry(tmp_path, monkeypatch, caplog, mo
         assert shared.all_conns == []
 
 
+@pytest.mark.parametrize("mode", ["shared", "local"])
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, OSError, RuntimeError])
+def test_store_token_close_preserves_strict_callback(tmp_path, monkeypatch, mode, error):
+    from opencrab.stores._single_file import SharedSqliteFile
+
+    path = str(tmp_path / "store.db")
+    _file_db(path).close()
+    shared = SharedSqliteFile(path, checked=True) if mode == "shared" else None
+    other_owner = object()
+    if shared is not None:
+        shared.acquire(other_owner, None)
+    real_connect = sqlite3.connect
+
+    class Connection(sqlite3.Connection):
+        fail = False
+        calls = 0
+
+        def close(self):
+            self.calls += 1
+            if self.fail:
+                self.fail = False
+                raise error("token close failed")
+            super().close()
+
+    def connect(*args, **kwargs):
+        return real_connect(*args, **kwargs, factory=Connection)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    store = LocalSQLDocStore(path, shared=shared)
+    token_conn = store._bm25_token._conn
+    token_conn.fail = True
+    try:
+        if error is sqlite3.OperationalError:
+            store.close()
+        else:
+            with pytest.raises(error, match="token close failed"):
+                store.close()
+        if error is not sqlite3.OperationalError or shared is not None:
+            assert token_conn in store._all_conns
+            assert token_conn.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        store.close()
+        if shared is not None:
+            shared.release(other_owner)
+    assert token_conn.calls == 2
+    with pytest.raises(sqlite3.ProgrammingError):
+        token_conn.execute("SELECT 1")
+    assert store._all_conns == []
+    if shared is not None:
+        assert shared._lifetime_lock is None
+
+
 def test_a_store_opens_its_token_connection_when_it_is_made(tmp_path):
     store = _store(tmp_path)
     assert store._bm25_token._conn is not None

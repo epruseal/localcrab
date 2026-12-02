@@ -127,20 +127,48 @@ def test_shared_discard_serializes_close_with_registration(tmp_path):
     owner._init_conn_state(path, shared)
     locked = []
 
-    class Connection:
+    real_lock = shared.conns_lock
+    registrations = []
+    other = object()
+
+    class BoundaryLock:
+        armed = True
+
+        def __enter__(self):
+            real_lock.acquire()
+
+        def __exit__(self, *_args):
+            real_lock.release()
+            if self.armed:
+                self.armed = False
+                shared.acquire(other, lambda _conn: None)
+                registrations.append(other)
+
+        def acquire(self, **kwargs):
+            return real_lock.acquire(**kwargs)
+
+        def release(self):
+            real_lock.release()
+
+    class Connection(sqlite3.Connection):
         def close(self):
             acquired = shared.conns_lock.acquire(blocking=False)
             locked.append(not acquired)
             if acquired:
                 shared.conns_lock.release()
+            super().close()
 
-    conn = Connection()
+    conn = sqlite3.connect(path, factory=Connection)
     shared.all_conns.append(conn)
+    shared.conns_lock = owner._conns_lock = BoundaryLock()
     try:
         owner._discard_conn(conn)
         assert locked == [True]
+        assert registrations == [other]
         assert conn not in shared.all_conns
     finally:
+        shared.conns_lock = owner._conns_lock = real_lock
+        shared.release(other)
         owner.close()
 
 
