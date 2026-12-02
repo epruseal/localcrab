@@ -605,7 +605,7 @@ class SQLStore:
             self.close()
             raise
         except Exception as exc:
-            logger.warning("SQL store unavailable: %s", exc)
+            logger.warning("SQL store unavailable (reason=connect_failed, exception=%s)", type(exc).__name__)
             self._available = False
 
     @staticmethod
