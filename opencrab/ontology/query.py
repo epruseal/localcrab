@@ -1897,8 +1897,10 @@ class HybridQuery:
             results: list[QueryResult] = []
             for hit in hits:
                 meta = hit.get("metadata") or {}
-                if fallback_spaces is not None and meta.get("space") not in fallback_spaces:
-                    continue
+                if fallback_spaces is not None:
+                    space = meta.get("space")
+                    if not isinstance(space, str) or space not in fallback_spaces:
+                        continue
                 if effective_pack_filter is not None:
                     # #147: in_pack_scope, not infer_pack_id. The latter
                     # will read a pack id out of source_path/source_id when

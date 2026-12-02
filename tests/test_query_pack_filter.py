@@ -124,13 +124,13 @@ def test_767_fallback_keeps_scoped_answer(tmp_path, monkeypatch, spaces) -> None
             [
                 {"pack_id": "pack-b", "space": "claim", "node_id": node_id}
                 for node_id in foreign_ids
-            ] + [{"pack_id": "pack-a", "space": "claim", "node_id": "answer"}],
+            ] + [{"pack_id": "pack-c", "space": "claim", "node_id": "answer"}],
             ids,
             [[1.0, 0.0] for _ in foreign_ids] + [[0.0, 1.0]],
         )
         hybrid = HybridQuery(store, MagicMock(available=False))
         options = dict(
-            pack_ids=["pack-a"], spaces=spaces, limit=1,
+            pack_ids=["pack-a", "pack-c"], spaces=spaces, limit=1,
             use_bm25=False, use_fts=False, use_rerank=False,
         )
         normal = hybrid.query("question", **options)
@@ -147,7 +147,7 @@ def test_767_fallback_keeps_scoped_answer(tmp_path, monkeypatch, spaces) -> None
         monkeypatch.setattr(store, "query", reject_first)
         fallback = hybrid.query("question", **options)
         assert [item.to_dict() for item in fallback] == [item.to_dict() for item in normal]
-        assert requests[1]["where"] == {"pack_id": "pack-a"}
+        assert requests[1]["where"] == {"pack_id": {"$in": ["pack-a", "pack-c"]}}
         assert any("vector:" in warning and "incomplete" in warning for warning in fallback.warnings)
         monkeypatch.setattr(store, "query", original)
         restored = hybrid.query("question", **options)
@@ -181,6 +181,63 @@ def test_767_fallback_reports_incomplete_without_leaking_scope(reject_all) -> No
     assert any("vector:" in warning and "incomplete" in warning for warning in outcome.warnings)
     assert hybrid._chroma.query.call_count == 2
     assert hybrid._chroma.query.call_args.kwargs["where"] == {"pack_id": "pack-a"}
+
+
+@pytest.mark.parametrize("invalid_space", [["claim"], {"space": "claim"}, None, "policy"])
+def test_767_fallback_skips_invalid_space_without_losing_answer(invalid_space) -> None:
+    answer = {
+        "id": "answer", "document": "answer", "distance": 0.1,
+        "metadata": {"node_id": "answer", "pack_id": "pack-a", "space": "claim"},
+    }
+    invalid = {
+        "id": "invalid", "document": "invalid", "distance": 0.2,
+        "metadata": {"node_id": "invalid", "pack_id": "pack-a", "space": invalid_space},
+    }
+    hybrid = _make_hybrid_with_chroma(MagicMock(side_effect=[ValueError("rejected"), [answer, invalid]]))
+    outcome = hybrid.query(
+        "question", pack_ids=["pack-a"], spaces=["claim"],
+        use_bm25=False, use_fts=False, use_rerank=False,
+    )
+    assert [item.node_id for item in outcome] == ["answer"]
+    assert any("vector:" in warning and "incomplete" in warning for warning in outcome.warnings)
+
+
+def test_767_space_cut_reports_incomplete(tmp_path, monkeypatch) -> None:
+    store = SqliteVecStore(
+        str(tmp_path / "vectors.db"),
+        embedding_function=lambda texts: [[1.0, 0.0] for _ in texts],
+        dim=2,
+    )
+    try:
+        ids = [*[f"near-{i}" for i in range(110)], "answer"]
+        store.upsert_precomputed(
+            [f"document {node_id}" for node_id in ids],
+            [
+                {"pack_id": "pack-a", "space": "policy", "node_id": node_id}
+                for node_id in ids[:-1]
+            ] + [{"pack_id": "pack-a", "space": "claim", "node_id": "answer"}],
+            ids,
+            [[1.0, 0.0] for _ in ids[:-1]] + [[0.0, 1.0]],
+        )
+        hybrid = HybridQuery(store, MagicMock(available=False))
+        options = dict(
+            pack_ids=["pack-a"], spaces=["claim"], limit=1,
+            use_bm25=False, use_fts=False, use_rerank=False,
+        )
+        assert [item.node_id for item in hybrid.query("question", **options)] == ["answer"]
+        original = store.query
+
+        def reject_combined(**kwargs):
+            if "$and" in (kwargs["where"] or {}):
+                raise ValueError("synthetic filter rejection")
+            return original(**kwargs)
+
+        monkeypatch.setattr(store, "query", reject_combined)
+        outcome = hybrid.query("question", **options)
+        assert outcome.results == []
+        assert any("vector:" in warning and "incomplete" in warning for warning in outcome.warnings)
+    finally:
+        store.close()
 
 
 def test_t12_vector_search_post_filter_when_unpackaged() -> None:
