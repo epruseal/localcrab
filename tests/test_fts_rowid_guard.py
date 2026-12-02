@@ -326,17 +326,29 @@ def test_rollback_drops_certificate(store, immediate, monkeypatch, rollback):
     assert _vocab_reads(statements), "the next check must not use the old certificate"
 
 
-def test_certificate_unused_outside_unit(store, immediate):
+@pytest.mark.parametrize("where", ["outside_unit", "transaction_gone"])
+def test_certificate_unused_without_unit_transaction(store, immediate, where):
     docs, shared, conn = store
     _warm(docs, shared)
     key = conn.execute(f"SELECT max(doc_key) + 1 FROM {nbm.DOCS}").fetchone()[0]
-    conn.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES ({key}, 'orphanword')")
-    conn.execute(f"DELETE FROM {nbm.FTS}_docsize WHERE id={key}")
-    conn.execute("SELECT 1").fetchone()
-    assert conn.in_transaction
-    with pytest.raises(sfts.DerivedRowProtectionError):
-        nbm._require_empty_rowid(conn, key)
-    conn.rollback()
+    if where == "outside_unit":
+        conn.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES ({key}, 'orphanword')")
+        conn.execute(f"DELETE FROM {nbm.FTS}_docsize WHERE id={key}")
+        assert conn.in_transaction
+        with pytest.raises(sfts.DerivedRowProtectionError):
+            nbm._require_empty_rowid(conn, key)
+        conn.rollback()
+        return
+    with _unit(shared):
+        _node(docs, "builds", "the certificate")
+        key += 1
+        conn.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES ({key}, 'orphanword')")
+        conn.execute(f"DELETE FROM {nbm.FTS}_docsize WHERE id={key}")
+        # 단위 안에서 트랜잭션이 사라진 상태(자동 롤백과 같은 꼴)를 만든다.
+        conn.commit()
+        assert not conn.in_transaction
+        with pytest.raises(sfts.DerivedRowProtectionError):
+            nbm._require_empty_rowid(conn, key)
 
 
 def test_certificate_waits_for_open_after(store):
