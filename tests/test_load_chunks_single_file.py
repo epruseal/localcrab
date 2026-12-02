@@ -1376,14 +1376,19 @@ def test_checkpoint_internal_logs_follow_safe_selection(tmp_path, monkeypatch, c
     trace = []
     discarded = []
 
-    def discard(conn):
+    def discard(conn, *, strict=False):
         from opencrab.stores import _fts_rowid_guard
 
+        if strict:
+            return original_discard(conn, strict=True)
         assert conn is old
         original_discard(conn)
         assert store._local.conn is None
-        assert conn not in store._all_conns
-        assert _fts_rowid_guard.lookup(conn) is None
+        if boundary == "close" and shared is not None:
+            assert conn in store._all_conns
+        else:
+            assert conn not in store._all_conns
+            assert _fts_rowid_guard.lookup(conn) is None
         discarded.append(conn)
 
     def execute(conn, sql):
