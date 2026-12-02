@@ -38,12 +38,54 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# #691: 부트스트랩 문장의 앞머리. 이름은 따옴표 없는 식별자만 받는다(다른 형태는 판정하지 않고 거짓이다).
+_BOOTSTRAP_HEAD = re.compile(
+    r"\s*CREATE\s+(UNIQUE\s+)?(INDEX|TABLE|VIRTUAL\s+TABLE|TRIGGER)\s+IF\s+NOT\s+EXISTS\s+"
+    r"([A-Za-z_][A-Za-z_0-9]*)(?![A-Za-z_0-9.])"
+)
+
+
+def ddl_is_noop(conn: sqlite3.Connection, statements: Iterable[str]) -> bool:
+    """모든 ``CREATE ... IF NOT EXISTS`` 문장이 ``conn``의 main 스키마에서 아무것도 하지 않는지 판정한다(#691).
+
+    각 문장의 이름(ASCII 대소문자 무시)과 종류가 같은 객체가 main에 있어야 한다. 색인, 트리거, 가상 표는
+    ``sqlite_master.sql`` 원문이 ``CREATE [UNIQUE] <종류> `` 뒤에 이름부터의 문장 원문을 그대로 붙인
+    문자열과 정확히 같아야 한다. 지금 문장들에서는 이것이 SQLite가 저장하는 형태다(SQLite 3.46.1 실측).
+    저장 형태가 이와 다른 문장(예: 끝 공백을 SQLite가 다르게 남기는 트리거)은 거짓이 되어 잠금 경로로
+    간다. 토큰 정규화는 하지 않는다. 일반 표는 이름과 종류만 본다. 게시와 ALTER가 표 원문을 정당하게 바꾸기
+    때문이다. 필요한 열은 저장소별 판정이 따로 본다. 형태가 다르거나 없거나 어긋나면 거짓이다.
+    """
+    from opencrab.stores._single_file import ascii_identifier
+
+    objects: dict[str, list[tuple[str, str | None]]] = {}
+    for kind, name, sql in conn.execute("SELECT type, name, sql FROM main.sqlite_master"):
+        objects.setdefault(ascii_identifier(name), []).append((kind, sql))
+    for statement in statements:
+        match = _BOOTSTRAP_HEAD.match(statement)
+        if match is None:
+            return False
+        unique, keyword, name = match.groups()
+        keyword = " ".join(keyword.split())
+        if unique and keyword != "INDEX":
+            return False
+        kind = "table" if keyword.endswith("TABLE") else keyword.lower()
+        found = [sql for found_kind, sql in objects.get(ascii_identifier(name), []) if found_kind == kind]
+        if len(found) != 1:
+            return False
+        if keyword == "TABLE":
+            continue
+        stored = "CREATE " + ("UNIQUE " if unique else "") + keyword + " " + statement[match.start(3):]
+        if found[0] != stored:
+            return False
+    return True
 
 
 class _SqliteConnMixin:
@@ -391,6 +433,28 @@ class _SqliteConnMixin:
         # store's _init_db raises it again instead of degrading.
         with store_bootstrap_lock(write_lock(data_dir)):
             yield
+
+    def _current_schema_state(self, conn: sqlite3.Connection) -> dict[str, Any] | None:
+        """``conn``의 상태에서 잠금 경로가 스키마를 바꾸지 않고 끝나면 그 경로가 정할 속성 값을 돌려준다.
+
+        아니면 ``None``이다(#691). 기본은 늘 ``None``이고 저장소가 자기 판정으로 바꾼다.
+        """
+        return None
+
+    def _lock_free_bootstrap(self) -> bool:
+        """결속을 검증한 공유 파일의 스키마가 최신이면 write.lock 없이 생성을 끝낸다(#691).
+
+        참이면 ``read_snapshot``이 판정 연결에서 낸 속성 값을 적용했고 호출자는 잠금 경로를 건너뛴다.
+        공유 파일이 없거나 판정이 ``None``이면 거짓이고 호출자는 잠금 경로로 간다.
+        """
+        if self._shared is None:
+            return False
+        state = self._shared.read_snapshot(self._current_schema_state)
+        if state is None:
+            return False
+        for name, value in state.items():
+            setattr(self, name, value)
+        return True
 
     def _require_available(self) -> None:
         if not getattr(self, "_available", False):

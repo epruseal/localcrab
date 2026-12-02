@@ -29,6 +29,10 @@ class DerivedRowProtectionError(RuntimeError):
 FTS = "doc_sources_fts"
 CONTENT = "doc_sources_fts_content"
 INDEX = "idx_doc_sources_fts_source_id"
+FTS_DDL = (
+    f"CREATE VIRTUAL TABLE IF NOT EXISTS {FTS} USING fts5("
+    "source_id UNINDEXED, text, tokenize='unicode61 remove_diacritics 0')"
+)
 INDEX_DDL = f"CREATE INDEX IF NOT EXISTS {INDEX} ON {CONTENT}(c0)"
 
 _DECLARED_COLUMNS = ["source_id", "text"]

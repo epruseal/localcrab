@@ -307,7 +307,17 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
         three instead of introducing a 4th, stricter behaviour."""
         conn.create_function("lower", 1, lambda s: None if s is None else str(s).lower())
 
+    def _current_schema_state(self, conn: sqlite3.Connection) -> dict[str, Any] | None:
+        """#691: 스키마가 target이면 잠금 경로도 DDL을 돌리지 않는다. 그 경로와 같은 속성 값을 돌려준다."""
+        if self._classify_schema(conn) != "target":
+            return None
+        return {"_schema_state": "target", "_available": True}
+
     def _init_db(self) -> None:
+        # #691: 결속을 검증한 단일 파일의 스키마가 최신이면 write.lock 없이 끝낸다.
+        if self._lock_free_bootstrap():
+            logger.info("LocalGraphStore initialised at %s", self._db_path)
+            return
         # issue #141 항목 2: 분류(_classify_schema)와 DDL 실행 사이에 다른
         # 프로세스가 끼어들면 "fresh" 로 오판한 채 CREATE TABLE 을 겹쳐 실행할
         # 수 있다 — 분류부터 최종 가용성 판정까지 통째로 write.lock 안에서

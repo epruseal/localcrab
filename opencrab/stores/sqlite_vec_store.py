@@ -437,37 +437,53 @@ class SqliteVecStore(_SqliteConnMixin):
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({self._table})")]
         return "embedding_bit" in cols
 
+    def _current_schema_state(self, conn: Any) -> dict[str, Any] | None:
+        """#691: 기존 vec0 표가 설정과 맞고 정의가 생성 문장과 같으면 잠금 경로의 속성 값을 돌려준다.
+
+        잠금 경로의 생성 문장은 표가 있으면 아무것도 하지 않는다. bit 열 유무는 실제 표에서 정한다.
+        기존 표 검사가 거부하면 예외가 나고 호출자는 잠금 경로에서 같은 거부를 받는다.
+        """
+        from opencrab.stores._sqlite_base import ddl_is_noop
+
+        self._check_existing_table(conn)
+        has_bit = self._detect_bit_column(conn)
+        if not ddl_is_noop(conn, [self._create_table_sql(with_bit=has_bit)]):
+            return None
+        return {"_has_bit_column": has_bit, "_available": True}
+
     def _init_db(self) -> None:
         # issue #141 항목 2: CREATE TABLE 을 write.lock 으로 감싼다(재진입
         # 가능하므로 이미 락을 쥔 진입점 안에서도 안전).
         try:
             import os
 
-            parent = os.path.dirname(self._db_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with self._bootstrap_lock():
-                conn = self._conn
-                if self._guard_existing_table:
-                    self._check_existing_table(conn)
-                # New/empty DBs get the bit column at CREATE when ann=binary; an
-                # EXISTING float-only table is left untouched (IF NOT EXISTS) — vec0
-                # cannot ALTER TABLE ADD COLUMN, so pre-existing DBs are upgraded by
-                # scripts/migrate_add_binary_quantization.py (rebuild pattern).
-                conn.execute(self._create_table_sql(with_bit=(self._ann == "binary")))
-                conn.commit()
-                # Gate the write path on the ACTUAL schema, not the config flag:
-                # once embedding_bit exists vec0 rejects INSERTs without it, and a
-                # never-migrated DB must keep the original INSERT byte-for-byte.
-                self._has_bit_column = self._detect_bit_column(conn)
-                if self._ann == "binary" and not self._has_bit_column:
-                    logger.warning(
-                        "SqliteVecStore: ann='binary' requested but table '%s' has "
-                        "no embedding_bit column — falling back to exact search. "
-                        "Run scripts/migrate_add_binary_quantization.py to backfill.",
-                        self._table,
-                    )
-                self._available = True
+            # #691: 결속을 검증한 단일 파일의 표가 최신이면 write.lock 없이 끝낸다.
+            if not self._lock_free_bootstrap():
+                parent = os.path.dirname(self._db_path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with self._bootstrap_lock():
+                    conn = self._conn
+                    if self._guard_existing_table:
+                        self._check_existing_table(conn)
+                    # New/empty DBs get the bit column at CREATE when ann=binary; an
+                    # EXISTING float-only table is left untouched (IF NOT EXISTS) — vec0
+                    # cannot ALTER TABLE ADD COLUMN, so pre-existing DBs are upgraded by
+                    # scripts/migrate_add_binary_quantization.py (rebuild pattern).
+                    conn.execute(self._create_table_sql(with_bit=(self._ann == "binary")))
+                    conn.commit()
+                    # Gate the write path on the ACTUAL schema, not the config flag:
+                    # once embedding_bit exists vec0 rejects INSERTs without it, and a
+                    # never-migrated DB must keep the original INSERT byte-for-byte.
+                    self._has_bit_column = self._detect_bit_column(conn)
+                    self._available = True
+            if self._ann == "binary" and not self._has_bit_column:
+                logger.warning(
+                    "SqliteVecStore: ann='binary' requested but table '%s' has "
+                    "no embedding_bit column — falling back to exact search. "
+                    "Run scripts/migrate_add_binary_quantization.py to backfill.",
+                    self._table,
+                )
             logger.info(
                 "SqliteVecStore initialised at %s (table=%s, dim=%d, ann=%s, "
                 "bit_column=%s)",
