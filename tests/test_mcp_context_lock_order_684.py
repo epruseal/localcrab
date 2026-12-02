@@ -33,10 +33,15 @@ class _ObservedLock:
     def __init__(self):
         self.lock = threading.RLock()
         self.writer_attempted = threading.Event()
+        self.reader_attempted = threading.Event()
+        self.timeouts = []
 
     def acquire(self, *args, **kwargs):
+        self.timeouts.append(kwargs.get("timeout"))
         if threading.current_thread().name == "writer":
             self.writer_attempted.set()
+        if threading.current_thread().name == "reader":
+            self.reader_attempted.set()
         return self.lock.acquire(*args, **kwargs)
 
     def release(self):
@@ -67,8 +72,9 @@ def local_env(monkeypatch):
 @pytest.mark.usefixtures("_context")
 @pytest.mark.parametrize("mode", ["five", "single"])
 @pytest.mark.parametrize("repair", [False, True], ids=["current", "bootstrap"])
+@pytest.mark.parametrize("first", ["reader", "writer"])
 def test_first_read_and_write_finish_without_timeout(
-    tmp_path, monkeypatch, local_env, mode, repair
+    tmp_path, monkeypatch, local_env, mode, repair, first
 ):
     built = _authorized_root(tmp_path, monkeypatch)
     if mode == "single":
@@ -89,7 +95,8 @@ def test_first_read_and_write_finish_without_timeout(
 
     def graph(cfg):
         entered.set()
-        assert probe.writer_attempted.wait(_WAIT)
+        other = probe.writer_attempted if first == "reader" else probe.reader_attempted
+        assert other.wait(_WAIT)
         return real_graph(cfg)
 
     monkeypatch.setattr(factory, "make_graph_store", graph)
@@ -107,14 +114,15 @@ def test_first_read_and_write_finish_without_timeout(
         "write", "ontology_add_node",
         {"space": "resource", "node_type": "Dataset", "node_id": "lock-order", "properties": {}},
     ))
-    reader.start()
+    first_thread, second_thread = (reader, writer) if first == "reader" else (writer, reader)
+    first_thread.start()
     try:
         assert entered.wait(_WAIT)
-        writer.start()
+        second_thread.start()
     finally:
-        reader.join(_WAIT)
-        if writer.ident is not None:
-            writer.join(_WAIT)
+        first_thread.join(_WAIT)
+        if second_thread.ident is not None:
+            second_thread.join(_WAIT)
     assert not reader.is_alive()
     assert not writer.is_alive()
     assert errors == {}, {key: repr(exc) for key, exc in errors.items()}
@@ -143,7 +151,7 @@ def test_same_process_writer_wait_remains_bounded(monkeypatch, tmp_path, local_e
     thread.start()
     try:
         assert held.wait(_WAIT)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(TimeoutError, match="context initialisation lock"):
             with tools._write_lock():
                 pytest.fail("경합 중인 쓰기가 실행됐다")
         assert thread.is_alive()
@@ -160,7 +168,8 @@ def test_context_wait_uses_the_remaining_write_budget(monkeypatch, tmp_path, loc
     monkeypatch.setenv("WRITE_LOCK_TIMEOUT", "1")
     get_settings.cache_clear()
     ticks = iter([10.0, 10.25])
-    monkeypatch.setattr(tools, "_context_init_lock", _ObservedLock())
+    probe = _ObservedLock()
+    monkeypatch.setattr(tools, "_context_init_lock", probe)
     import opencrab.locking as locking
 
     seen = []
@@ -174,6 +183,7 @@ def test_context_wait_uses_the_remaining_write_budget(monkeypatch, tmp_path, loc
     monkeypatch.setattr(tools, "monotonic", lambda: next(ticks), raising=False)
     with tools._write_lock():
         pass
+    assert probe.timeouts == [1.0]
     assert seen == [0.75]
 
 
@@ -184,6 +194,28 @@ def test_zero_timeout_allows_free_locks(monkeypatch, tmp_path, local_env):
     with tools._write_lock():
         with tools._write_lock():
             pass
+
+
+def test_zero_timeout_refuses_a_busy_context_lock(monkeypatch, tmp_path, local_env):
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("WRITE_LOCK_TIMEOUT", "0")
+    get_settings.cache_clear()
+    errors = []
+
+    def waiter():
+        try:
+            with tools._write_lock():
+                errors.append("entered")
+        except TimeoutError as exc:
+            errors.append(str(exc))
+
+    with tools._context_init_lock:
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        thread.join(_WAIT)
+        assert not thread.is_alive()
+    assert len(errors) == 1
+    assert "context initialisation lock" in errors[0]
 
 
 def test_initialized_reader_finishes_during_a_write(monkeypatch, tmp_path, local_env):
@@ -255,12 +287,22 @@ def test_external_write_lock_timeout_releases_context_lock(monkeypatch, tmp_path
             with tools._write_lock():
                 pytest.fail("외부 쓰기 잠금과 겹쳐 실행됐다")
         assert type(caught.value) is TimeoutError
+        assert "context initialisation lock" not in str(caught.value)
     finally:
         holder.stdin.close()
         holder.wait(timeout=_WAIT)
     assert holder.returncode == 0
-    with tools._write_lock():
-        pass
+    acquired = []
+
+    def retry():
+        with tools._write_lock():
+            acquired.append(True)
+
+    thread = threading.Thread(target=retry)
+    thread.start()
+    thread.join(_WAIT)
+    assert not thread.is_alive()
+    assert acquired == [True]
 
 
 def test_first_write_failure_releases_both_locks(
@@ -304,7 +346,7 @@ def test_first_write_failure_releases_both_locks(
 @pytest.mark.parametrize("name,arguments", [
     ("schema_pack_install", {"name": "../invalid"}),
     ("schema_pack_uninstall", {"name": "../invalid"}),
-    ("harness_promotion_apply", {"package": {"package_id": "probe", "nodes": [], "edges": []}, "dry_run": True}),
+    ("harness_promotion_apply", {"package": {"package_id": "probe", "mission_id": "mission", "run_id": "run", "nodes": [], "edges": []}, "dry_run": True}),
 ])
 def test_context_free_tools_do_not_initialize(monkeypatch, tmp_path, local_env, name, arguments):
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
@@ -315,7 +357,11 @@ def test_context_free_tools_do_not_initialize(monkeypatch, tmp_path, local_env, 
 
     monkeypatch.setattr(tools, "_get_context", unexpected)
     with principal_scope(Principal(user_id="actor", is_local=True, disabled=False)):
-        assert isinstance(tools.dispatch_tool(name, arguments), dict)
+        result = tools.dispatch_tool(name, arguments)
+        assert isinstance(result, dict)
+        if name == "harness_promotion_apply":
+            assert result["dry_run"] is True
+            assert result["errors"] == []
 
 
 @pytest.mark.parametrize("case", ["value", "no_principal", "hidden", "arguments"])

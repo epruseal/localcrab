@@ -230,10 +230,9 @@ _context: dict[str, Any] = {}
 # 쓰기 wrapper가 먼저 잡은 잠금에 같은 스레드의 첫 초기화가 다시 진입한다(#684).
 _context_init_lock = threading.RLock()
 
-# The thread currently running the initialisation body, or None. Only ever
-# set while _context_init_lock is held, so "this marker is me" is equivalent
-# to "I hold the lock" -- which is what lets _build_context() below refuse a
-# caller that bypassed the lock.
+# 초기화 본문을 실행하는 스레드를 표시한다. 초기화 본문 밖에서는 None이다.
+# 이 표시가 현재 스레드를 가리키면 그 스레드는 초기화 잠금을 보유한다.
+# 쓰기 wrapper는 초기화 본문에 들어가기 전에도 잠금을 보유할 수 있다.
 #
 # It holds the Thread object rather than its ident because the OS reuses a
 # finished thread's ident, and a reused ident would let an unrelated thread
@@ -318,9 +317,9 @@ def _build_context() -> dict[str, Any]:
 
     "Not a separate entry point" is enforced rather than merely documented:
     calling this directly would run every factory again and overwrite
-    ``_context``, re-creating the duplication #192 exists to remove. Since the
-    ownership marker is only ever set while the lock is held, requiring it to
-    name this thread is the same as requiring the lock.
+    ``_context``, re-creating the duplication #192 exists to remove.
+    소유자 표시는 잠금 안의 초기화 본문에서만 설정한다. 이 함수는 표시가 현재
+    스레드를 가리키는지 확인해 초기화 본문 밖에서 직접 들어온 호출을 거부한다.
     """
     global _context
 
