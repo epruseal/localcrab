@@ -16,7 +16,8 @@
   - ``family``: ``ontology_query(pack_family="fam")``
   - ``pack_ids``: ``ontology_query(pack_ids=<alice의 계열 팩 전부>)``
   - ``list_nodes``: ``ontology_list_nodes()``(읽기 범위 전체)
-  질문마다 두 질의의 ``results``가 같은지, 대조군 팩의 노드가 결과에 없는지도 낸다.
+  질문마다 모든 반복에서 두 질의가 오류 없이 같은 ``results``를 냈는지, 결과가 비지 않았는지,
+  대조군 팩이 결과와 유효 팩 목록에 없었는지, 유효 팩 수가 몇이었는지도 낸다.
 
 실행 예:
     python scripts/qa/bench_pack_family.py build /tmp/pf-10 10 6000
@@ -178,18 +179,29 @@ def cmd_measure(args) -> None:
                 family(question)
                 listed(question)
             fam_ms, ids_ms = [], []
+            # Every flag below holds for every measured run, not for one of them.
             equal = True
+            nonempty = True
             control_leak = False
-            nonempty = False
+            control_in_effective = False
+            effective_counts: set[int] = set()
             for _ in range(args.runs):
                 ms, fam_resp = _timed(lambda: family(question))
                 fam_ms.append(ms)
                 ms, ids_resp = _timed(lambda: listed(question))
                 ids_ms.append(ms)
-                equal = equal and fam_resp.get("results") == ids_resp.get("results")
-                nonempty = nonempty or bool(fam_resp.get("results"))
-                ids = [r["node_id"] for r in fam_resp.get("results", [])]
+                answered = all(
+                    "error" not in r and isinstance(r.get("results"), list)
+                    for r in (fam_resp, ids_resp)
+                )
+                equal = equal and answered and fam_resp["results"] == ids_resp["results"]
+                nonempty = nonempty and answered and bool(fam_resp["results"])
+                ids = [r["node_id"] for resp in (fam_resp, ids_resp)
+                       for r in resp.get("results", [])]
                 control_leak = control_leak or any(i.startswith("ctrl-") for i in ids)
+                effective = fam_resp.get("pack_filter", {}).get("pack_ids", [])
+                control_in_effective = control_in_effective or CONTROL_PACK in effective
+                effective_counts.add(len(effective))
             report["questions"].append({
                 "question": question,
                 "family": _summary(fam_ms),
@@ -197,19 +209,24 @@ def cmd_measure(args) -> None:
                 "results_equal": equal,
                 "results_nonempty": nonempty,
                 "control_in_results": control_leak,
-                "effective_pack_count": len(fam_resp["pack_filter"]["pack_ids"]),
+                "control_in_effective_pack_ids": control_in_effective,
+                "effective_pack_counts": sorted(effective_counts),
             })
         list_ms = []
+        totals: set[int] = set()
+        control_visible = False
         for _ in range(args.warmup):
             tools.ontology_list_nodes()
         for _ in range(args.runs):
             ms, listing = _timed(lambda: tools.ontology_list_nodes())
             list_ms.append(ms)
+            totals.add(listing["total"])
+            control_visible = control_visible or any(
+                n["node_id"].startswith("ctrl-") for n in listing["nodes"]
+            )
         report["list_nodes"] = _summary(list_ms)
-        report["list_nodes_total"] = listing["total"]
-        report["list_nodes_control_visible"] = any(
-            n["node_id"].startswith("ctrl-") for n in listing["nodes"]
-        )
+        report["list_nodes_totals"] = sorted(totals)
+        report["list_nodes_control_visible"] = control_visible
     # 양성 대조: 대조군 팩은 소유자 bob의 같은 계열 질의에는 들어간다. 그래야 위의
     # "대조군이 결과에 없다"가 빈 대조군 때문이 아니라는 것이 보인다.
     bob = Principal(user_id=meta["bob"], is_local=False, disabled=False)

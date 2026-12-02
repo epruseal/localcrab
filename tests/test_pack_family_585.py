@@ -202,12 +202,27 @@ class TestMembershipRule:
     def test_empty_family_with_readable_pack_ids_searches_those(self):
         sel = self._resolve(pack_family="nosuchfamily", pack_ids=["other"])
         assert sel.effective_pack_ids == ["other"]
+        # The family still matched nothing, even though pack_ids left something to search.
+        assert [w.code for w in sel.warnings] == [pack_selection.PACK_FAMILY_EMPTY]
+        assert sel.family_matched_nothing is True
 
-    @pytest.mark.parametrize("family", ["conv", "nosuchfamily"])
-    def test_family_turns_auto_pack_off(self, family):
+    def test_family_with_members_did_not_match_nothing(self):
+        assert self._resolve(pack_family="conv").family_matched_nothing is False
+        assert self._resolve(pack_ids=["other"]).family_matched_nothing is False
+
+    @pytest.mark.parametrize(
+        ("family", "codes"),
+        [
+            ("conv", [pack_selection.PACK_FAMILY_OVERRIDE_AUTO]),
+            ("nosuchfamily", [pack_selection.PACK_FAMILY_EMPTY,
+                              pack_selection.PACK_FAMILY_OVERRIDE_AUTO]),
+        ],
+    )
+    def test_family_turns_auto_pack_off(self, family, codes):
         sel = self._resolve(pack_family=family, auto_pack=True)
         assert sel.auto_pack_active is False
-        assert pack_selection.PACK_FAMILY_OVERRIDE_AUTO in {w.code for w in sel.warnings}
+        # The warning names the argument actually given: no pack_ids warning here.
+        assert [w.code for w in sel.warnings] == codes
 
     def test_no_family_keeps_the_whole_scope(self):
         sel = self._resolve()
@@ -258,9 +273,12 @@ class TestMcpFamilyQuery:
         bob = _mcp_ask(ctx, world["bob"], TERM, pack_family=FAMILY, limit=25)
         assert f"n-{FOREIGN_PRIVATE}" in _ids(bob)
 
-    def test_foreign_private_pack_present_or_absent_reads_the_same(
+    def test_foreign_private_pack_present_or_absent_selects_the_same(
         self, world, world_without_foreign, monkeypatch
     ):
+        # The selection (pack_filter) and the result node set do not depend on
+        # someone else's private pack. Scores use whole-index statistics, the
+        # same as a pack_ids query, so this compares node sets, not scores.
         with_ctx = _mcp_ctx(world, monkeypatch)
         with_resp = _mcp_ask(with_ctx, world["alice"], TERM, pack_family=FAMILY, limit=25)
         without_ctx = _mcp_ctx(world_without_foreign, monkeypatch)
@@ -299,6 +317,21 @@ class TestMcpFamilyQuery:
         ctx = _mcp_ctx(world, monkeypatch)
         resp = _mcp_ask(ctx, world["alice"], TERM)
         assert set(resp["pack_filter"]) == {"pack_ids", "auto_pack", "include_unpackaged"}
+
+    @pytest.mark.parametrize("params", [{}, {"pack_family": "conv"}, {"pack_family": None}])
+    def test_published_schema_accepts_omission_string_and_null(self, params):
+        # A client that validates arguments against the published inputSchema
+        # must be able to send an explicit null (the same as omission).
+        jsonschema = pytest.importorskip("jsonschema")
+        from opencrab.mcp.tools._registry import tools_for_principal
+
+        principal = Principal(user_id="u", is_local=True, disabled=False)
+        (schema,) = [
+            t["inputSchema"] for t in tools_for_principal(principal)
+            if t["name"] == "ontology_query"
+        ]
+        validator = jsonschema.Draft202012Validator(schema)
+        assert [e.message for e in validator.iter_errors({"question": "q", **params})] == []
 
     def test_provenance_off_hides_pack_filter(self, world, monkeypatch):
         ctx = _mcp_ctx(world, monkeypatch)
@@ -362,6 +395,21 @@ class TestRestFamilyQuery:
         assert resp["results"] == []
         assert resp["keyword_fallback"] == []
 
+    def test_empty_family_with_readable_pack_ids_runs_no_keyword_fallback(
+        self, world, monkeypatch
+    ):
+        ctx = _rest_ctx(world, monkeypatch)
+        # Control: "conv" holds no OTHER_TERM, so pack_ids alone widens to the fallback.
+        control = _rest_ask(ctx, world["alice"], OTHER_TERM, pack_ids=["conv"])
+        assert control["results"] == []
+        assert control["keyword_fallback"]
+        resp = _rest_ask(
+            ctx, world["alice"], OTHER_TERM, pack_ids=["conv"], pack_family="nosuchfamily"
+        )
+        assert resp["pack_filter"]["pack_ids"] == ["conv"]
+        assert resp["results"] == []
+        assert resp["keyword_fallback"] == []
+
     @pytest.mark.parametrize("bad", ["", "conv-", 5, ["conv"]])
     def test_invalid_family_is_rejected_by_the_request_model(self, bad):
         from pydantic import ValidationError
@@ -419,7 +467,7 @@ class TestCliFamilyQuery:
 
         result = CliRunner().invoke(main, ["query", TERM, "--json-envelope", *args])
         assert result.exit_code == 0, result.output
-        return result, json.loads(result.output[result.output.index("{"):])
+        return result, json.loads(result.stdout)
 
     def test_family_equals_pack_ids_over_the_same_members(self, cli_world):
         _, family = self._envelope(["--pack-family", FAMILY])
@@ -433,7 +481,9 @@ class TestCliFamilyQuery:
     def test_empty_family_warns_on_stderr(self, cli_world):
         result, env = self._envelope(["--pack-family", "nosuchfamily"])
         assert env["results"] == []
-        assert "--pack-family matched no packs you can read" in result.output
+        assert "--pack-family matched no packs you can read" in result.stderr
+        # stdout holds only the JSON envelope, parsed above.
+        assert "matched no packs" not in result.stdout
 
     def test_invalid_family_is_a_usage_error(self, cli_world):
         from click.testing import CliRunner

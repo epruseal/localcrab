@@ -796,10 +796,10 @@ def query_ontology(
     results = primary_results[payload.offset:payload.limit]
 
     keyword_fallback: list[dict[str, Any]] = []
-    # #585: a named family that left nothing to search searches nothing, so it
-    # gets no whole-scope fallback either. A non-empty family keeps the fallback,
-    # the same as pack_ids naming the same packs.
-    if not primary_results and not selection.family_searches_nothing:
+    # #585: a named family that matched no readable pack gets no whole-scope
+    # fallback, even when pack_ids added packs to search. A family with members
+    # keeps the fallback, the same as pack_ids naming the same packs.
+    if not primary_results and not selection.family_matched_nothing:
         # #147: the CALLER'S FULL readable scope, not selection.effective_pack_ids.
         # This fallback only fires when the primary (pack-filtered) search came
         # up empty, and its job is to widen the search -- narrowing it to the

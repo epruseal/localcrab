@@ -82,15 +82,10 @@ class PackSelection:
     include_unpackaged_effective: bool = False
     # #585: the validated pack_family the caller gave, or None.
     pack_family: str | None = None
-
-    @property
-    def family_searches_nothing(self) -> bool:
-        """True when a named family left nothing to search (the empty-family contract).
-
-        REST uses this to skip its whole-scope keyword fallback: an empty family
-        searches nothing, unlike ``pack_ids=[]`` (the whole scope).
-        """
-        return self.pack_family is not None and not self.effective_pack_ids
+    # #585: True when pack_family was given and no readable pack belongs to it,
+    # whatever pack_ids added. REST skips its whole-scope keyword fallback then:
+    # the caller named a family to narrow the search, not to widen it.
+    family_matched_nothing: bool = False
 
 
 def validate_pack_family(value: Any) -> str | None:
@@ -314,7 +309,10 @@ def resolve_packs(
     if include_unpackaged:
         warnings.append(PackWarning(INCLUDE_UNPACKAGED_NOOP))
 
-    return PackSelection(effective, selected_packs, warnings, auto_pack, False, family)
+    return PackSelection(
+        effective, selected_packs, warnings, auto_pack, False, family,
+        family is not None and not members,
+    )
 
 
 # --- Interface adapters: code -> wording (channel is the caller's concern) ---

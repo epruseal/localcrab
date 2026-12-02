@@ -86,7 +86,8 @@ logger = logging.getLogger(__name__)
                     "description": "Restrict retrieval to one or more pack_ids. Wins over auto_pack.",
                 },
                 "pack_family": {
-                    "type": "string",
+                    # null is the same as omission (#585).
+                    "type": ["string", "null"],
                     "description": (
                         "Restrict retrieval to a family of packs you can read: the pack "
                         "whose id equals this value and every pack whose id starts with "
