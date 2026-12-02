@@ -577,7 +577,7 @@ BM25 쪽 제외 시점은 색인 경로마다 다르다. SQLite 노드 색인(#5
 `node_not_found` 결과를 모두 없애지 않는다. 청크 벡터와 아래 공유 id 슬롯은 종전처럼 그래프 조회에서
 `node_not_found` 를 낸다.
 
-**백엔드 갈래.** 두 함수는 `_vec_mode()` 하나로 벡터 백엔드를 가른다. `available` 이 참이면 `ready`,
+**백엔드 갈래.** `incremental_finalize`와 다섯 파일 및 PG의 `delete_pack`은 `_vec_mode()`로 벡터 백엔드를 가른다. 단일 공개 원자 삭제는 실제 SQLite 메타데이터와 공유 저장소 구성을 검증한다. `available` 이 참이면 `ready`,
 가용하지 않고 모양(`_vec_shape`)이 없으면 `absent`(벡터 저장소 없음), 모양이 있으면 `unavailable`,
 `available` 읽기가 예외면 `available-unknown`, 모양 판별이 예외면 `shape-unknown` 이다. 뒤의 세 갈래는
 벡터 삭제를 확인할 수 없다는 뜻이다.

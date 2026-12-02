@@ -1998,7 +1998,11 @@ def _verify_atomic_delete_evidence(raw, operation_id, incarnation, result, pack_
         required_ids = {key[index] for key in registry["edges"] for index in (1, 4)}
         if set(endpoint_spaces) != required_ids:
             raise ValueError("atomic endpoint proof is incomplete")
-        content_spaces = {node_id: space for _kind, node_id, space in content["nodes"]}
+        content_spaces = {}
+        for _kind, node_id, space in content["nodes"]:
+            if node_id in content_spaces and content_spaces[node_id] != space:
+                raise ValueError("atomic content node spaces differ")
+            content_spaces[node_id] = space
         if any(node_id in content_spaces and content_spaces[node_id] != space for node_id, space in endpoint_spaces.items()):
             raise ValueError("atomic endpoint differs from content space")
         if any(endpoint_spaces[key[1]] != key[0] or endpoint_spaces[key[4]] != key[3] for key in registry["edges"]):
@@ -2069,17 +2073,17 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
 
             from opencrab.stores._single_file import ascii_identifier
 
-            tables = conn.execute("SELECT name,type FROM pragma_table_list WHERE schema='main'").fetchall()
+            tables = [(row[1], row[2]) for row in conn.execute("PRAGMA main.table_list") if row[0] == "main"]
             if not any(ascii_identifier(name) == ascii_identifier(vec._table) and kind == "virtual" for name, kind in tables):
                 raise RuntimeError("selected vector collection metadata is missing")
             quote = dialect().identifier_preparer.quote_identifier
             for table, kind in tables:
                 if kind != "virtual" or ascii_identifier(table) == ascii_identifier(vec._table):
                     continue
-                columns = conn.execute("SELECT name FROM pragma_table_xinfo(?, 'main')", (table,)).fetchall()
+                columns = [row[1] for row in conn.execute(f"PRAGMA main.table_xinfo({quote(table)})")]
                 if not columns:
                     raise RuntimeError("vector collection metadata is missing")
-                if any(ascii_identifier(column[0]) == "pack_id" for column in columns):
+                if any(ascii_identifier(column) == "pack_id" for column in columns):
                     if conn.execute(f'SELECT 1 FROM main.{quote(table)} WHERE pack_id=? LIMIT 1', (pack_name,)).fetchone():
                         raise RuntimeError("another vector collection contains pack records")
             conn.execute(

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -167,3 +168,50 @@ def test_column_space_preserves_other_space_document(populated):  # noqa: F811
     _delete(populated)
     assert docs.get_node_doc("concept", "n") is not None
     assert docs.get_node_doc("evidence", "n") is None
+
+
+@pytest.mark.parametrize("schema", ["main", "temp"])
+@pytest.mark.parametrize("metadata", ["pragma_table_list", "pragma_table_xinfo"])
+def test_metadata_shadow_cannot_hide_owned_collection(populated, schema, metadata):  # noqa: F811
+    conn = populated[1].connection()
+    conn.execute("CREATE VIRTUAL TABLE vectors_extra USING vec0(node_id TEXT PRIMARY KEY, embedding FLOAT[4], +pack_id TEXT)")
+    conn.execute("INSERT INTO vectors_extra VALUES ('extra','[1,0,0,0]','p')")
+    if metadata == "pragma_table_list":
+        conn.execute(f"CREATE TABLE {schema}.pragma_table_list(name TEXT,type TEXT,schema TEXT)")
+        conn.execute(f"INSERT INTO {schema}.pragma_table_list VALUES ('vectors_kure','virtual','main')")
+    else:
+        conn.execute(f"CREATE TABLE {schema}.pragma_table_xinfo(name TEXT)")
+    conn.commit()
+    assert any(row[1] == "vectors_extra" and row[2] == "virtual" for row in conn.execute("PRAGMA main.table_list"))
+    before = _state(populated[1])
+    with pytest.raises((RuntimeError, sqlite3.DatabaseError)):
+        _delete(populated)
+    assert _state(populated[1]) == before
+    assert conn.execute("SELECT count(*) FROM vectors_extra WHERE pack_id='p'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("merge_ids", [False, True])
+def test_content_space_conflict_refuses_completion(populated, monkeypatch, merge_ids):  # noqa: F811
+    shared, graph = populated[1:3]
+    with shared.unit_of_work():
+        shared.validate_pack_writes({"p": shared.pack_incarnation("p")})
+        graph.upsert_node("Thing", "control", {"pack_id": "p"}, "concept")
+    original = load._single_file_delete_evidence
+    first = True
+
+    def record(operation, generation, result, keys):
+        nonlocal first
+        if first and merge_ids:
+            keys = dict(keys)
+            keys["nodes"] = [(kind, "n" if identity == "control" else identity, space) for kind, identity, space in keys["nodes"]]
+        first = False
+        return original(operation, generation, result, keys)
+
+    monkeypatch.setattr(load, "_single_file_delete_evidence", record)
+    before = _state(shared)
+    if merge_ids:
+        with pytest.raises(delete_journal.DeletePackJournalConflict):
+            _delete(populated)
+        assert _state(shared) == before
+    else:
+        assert _delete(populated) == (2, 1, 1)

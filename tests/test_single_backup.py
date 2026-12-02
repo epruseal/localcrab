@@ -161,7 +161,7 @@ def test_backup_snapshot_serializes_journal_change(tmp_path, monkeypatch, change
             _backup(built, tmp_path / "bk")
 
 
-@pytest.mark.parametrize("variant", ["pack", "registry", "hash", "from_space", "to_space", "endpoint", "missing_endpoint"])
+@pytest.mark.parametrize("variant", ["pack", "registry", "hash", "from_space", "to_space", "endpoint", "missing_endpoint", "content_space"])
 def test_backup_rejects_changed_atomic_evidence(tmp_path, monkeypatch, variant):
     import hashlib
 
@@ -176,6 +176,7 @@ def test_backup_rejects_changed_atomic_evidence(tmp_path, monkeypatch, variant):
     with shared.unit_of_work() as conn:
         shared.validate_pack_writes({built.pack_id: shared.pack_incarnation(built.pack_id)})
         graph.upsert_node("Thing", "sample", {"pack_id": built.pack_id}, "evidence")
+        graph.upsert_node("Thing", "control", {"pack_id": built.pack_id}, "concept")
         graph.upsert_edge("Thing", "sample", "rel", "Thing", "sample", {"pack_id": built.pack_id})
         conn.execute("INSERT INTO ontology_edges(from_space,from_id,relation,to_space,to_id) VALUES ('evidence','sample','rel','evidence','sample')")
     with principal_scope(Principal(user_id=built.owner, is_local=True, disabled=False)):
@@ -203,6 +204,12 @@ def test_backup_rejects_changed_atomic_evidence(tmp_path, monkeypatch, variant):
                     payload["registry"]["edges"][0][3] = "other"
                 if variant == "missing_endpoint":
                     payload["registry"]["endpoints"] = []
+                if variant == "content_space":
+                    from opencrab.pack.load import _single_file_delete_evidence
+
+                    content = payload["content"]
+                    content["keys"]["nodes"] = [[kind, "sample" if identity == "control" else identity, space] for kind, identity, space in content["keys"]["nodes"]]
+                    payload["content"] = _single_file_delete_evidence(content["operation_id"], content["incarnation"], content["result"], content["keys"])
                 digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
                 payload["sha256"] = "bad" if variant == "hash" else digest
                 conn.execute("UPDATE pack_delete_operations SET evidence_json=?", (json.dumps(payload),))
