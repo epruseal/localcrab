@@ -65,8 +65,13 @@ def _paths(layout: str, d: Path) -> tuple[Path, Path]:
     return d / "doc_store.db", d / "vectors.db"
 
 
-def _supported_single_fixture(directory: Path, *, dim: int, collection_name: str = "vectors_kure") -> Path:
-    """실제 이관기가 만든 빈 지원 스키마를 합성 시험에 제공한다."""
+def _supported_single_fixture(directory: Path, *, dim: int, collection_name: str = "vectors_kure",
+                              legacy_packs_ddl: str | None = None) -> Path:
+    """실제 이관기가 만든 빈 지원 스키마를 합성 시험에 제공한다.
+
+    legacy_packs_ddl을 주면 원본 opencrab.db의 packs 표를 그 DDL로 먼저 만든다. 그 뒤 SQLStore의 이관과
+    병합기가 실제로 ALTER를 적용한다.
+    """
     from opencrab.stores.local_graph_store import LocalGraphStore
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
     from opencrab.stores.sql_store import SQLStore
@@ -75,6 +80,13 @@ def _supported_single_fixture(directory: Path, *, dim: int, collection_name: str
 
     source = directory / "fixture-source"
     source.mkdir()
+    if legacy_packs_ddl is not None:
+        conn = sqlite3.connect(source / "opencrab.db")
+        try:
+            conn.execute(legacy_packs_ddl)
+            conn.commit()
+        finally:
+            conn.close()
     stores = [
         LocalGraphStore(str(source / "graph.db")),
         LocalSQLDocStore(str(source / "doc_store.db")),

@@ -28,12 +28,64 @@ def _schema_tokens(sql: str) -> tuple[str, ...]:
     import re
 
     tokens = re.findall(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|[a-zA-Z_][a-zA-Z_0-9]*|[^\s]", sql or "")
-    result = tuple(token if token.startswith("'") else ascii_identifier(token.strip('"')) for token in tokens)
+    # 따옴표 식별자는 평범한 식별자일 때만 따옴표를 벗긴다. 그래야 "," 같은 이름이 구분 토큰과 같아지지 않는다.
+    result = tuple(
+        ascii_identifier(token[1:-1]) if token.startswith('"') and re.fullmatch(r'"[a-zA-Z_][a-zA-Z_0-9]*"', token)
+        else token if token.startswith(("'", '"')) else ascii_identifier(token)
+        for token in tokens
+    )
     return tuple(token for index, token in enumerate(result) if not (
         token == "if" and result[index:index + 3] == ("if", "not", "exists")
         or token == "not" and index and result[index - 1:index + 2] == ("if", "not", "exists")
         or token == "exists" and index > 1 and result[index - 2:index + 1] == ("if", "not", "exists")
     ))
+
+
+_TABLE_CONSTRAINT_STARTS = frozenset({"constraint", "primary", "unique", "check", "foreign"})
+
+
+def _table_layout(sql: str) -> tuple | None:
+    """일반 CREATE TABLE에서 열 순서를 뺀 비교 키를 만든다.
+
+    ``ALTER TABLE ... ADD COLUMN``은 새 열을 마지막 열 뒤에 붙인다. 그래서 이관을 거친 표는 현재 DDL과
+    열 순서만 다를 수 있다(#769). 키는 표 머리, 정렬한 열 정의, 순서를 지킨 표 제약, 닫는 괄호 뒤 토큰이다.
+    열 정의 안의 타입, 기본값, NOT NULL, CHECK, REFERENCES는 그대로 비교한다. 일반 표가 아니면 None을
+    돌려주고 호출자는 토큰 열 전체를 비교한다.
+    """
+    tokens = _schema_tokens(sql)
+    if tokens[:2] != ("create", "table") or "(" not in tokens:
+        return None
+    start = tokens.index("(")
+    items: list[tuple[str, ...]] = []
+    current: list[str] = []
+    depth = 0
+    for index in range(start + 1, len(tokens)):
+        token = tokens[index]
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            if depth == 0:
+                items.append(tuple(current))
+                end = index
+                break
+            depth -= 1
+        elif token == "," and depth == 0:
+            items.append(tuple(current))
+            current = []
+            continue
+        current.append(token)
+    else:
+        return None
+    columns = sorted(item for item in items if item and item[0] not in _TABLE_CONSTRAINT_STARTS)
+    constraints = tuple(item for item in items if not item or item[0] in _TABLE_CONSTRAINT_STARTS)
+    return tokens[:start], tuple(columns), constraints, tokens[end + 1:]
+
+
+def _same_schema(found: str, expected: str) -> bool:
+    layout = _table_layout(expected)
+    if layout is not None:
+        return _table_layout(found) == layout
+    return _schema_tokens(found) == _schema_tokens(expected)
 
 
 _PACK_WRITE_TRIGGERS = (
@@ -762,7 +814,7 @@ class SharedSqliteFile:
 
         def require(name, kind="table", ddl=None):
             found = objects.get(ascii_identifier(name))
-            if found is None or found[0] != kind or (ddl is not None and _schema_tokens(found[2]) != _schema_tokens(ddl)):
+            if found is None or found[0] != kind or (ddl is not None and not _same_schema(found[2], ddl)):
                 raise PackWriteRejectedError(f"unsupported single SQLite object: {name}")
 
         require("packs")

@@ -5252,6 +5252,100 @@ def test_chunk_layout_ignores_unused_tables(supported_stores):
         shared.require_write_layout(node_indexes=False, docs=docs, graph=graph, vec=vec)
 
 
+_LEGACY_PACKS_HEAD = (
+    "pack_id TEXT PRIMARY KEY",
+    "owner_id TEXT NOT NULL REFERENCES users (user_id)",
+    "visibility TEXT NOT NULL DEFAULT 'private'",
+    "title TEXT",
+    "description TEXT",
+    "forked_from TEXT",
+)
+_LEGACY_PACKS_TIME = ("created_at TEXT DEFAULT (datetime('now'))", "updated_at TEXT DEFAULT (datetime('now'))")
+_LEGACY_IS_DEFAULT = "is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1))"
+
+
+def _legacy_packs_ddl(*columns: str) -> str:
+    return "CREATE TABLE packs (\n    " + ",\n    ".join(columns) + "\n)"
+
+
+def _check_migrated_packs_layout(tmp_path, monkeypatch, legacy_ddl, *, node_indexes):
+    """이전 DDL의 packs를 실제 SQLStore 이관과 병합기에 통과시킨 뒤 쓰기 배치를 검사한다."""
+    from scripts.probe_single_db_crash import _supported_single_fixture
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    path = str(_supported_single_fixture(tmp_path, dim=DIM, legacy_packs_ddl=legacy_ddl))
+    shared = SharedSqliteFile(path)
+    graph = LocalGraphStore(path, shared=shared)
+    docs = LocalSQLDocStore(path, shared=shared)
+    vec = SqliteVecStore(path, embedding_function=_embed, dim=DIM, shared=shared)
+    sql = SQLStore(f"sqlite:///{path}", shared=shared)
+    try:
+        columns = [row[1] for row in shared.connection().execute("PRAGMA main.table_info(packs)")]
+        with shared.unit_of_work():
+            shared.require_write_layout(node_indexes=node_indexes, docs=docs, graph=graph, vec=vec)
+        return columns
+    finally:
+        sql.close()
+        for store in (vec, docs, graph):
+            store.close()
+
+
+@pytest.mark.parametrize("node_indexes", [False, True])
+@pytest.mark.parametrize("era", ["before_is_default", "before_status"])
+def test_loader_layout_accepts_packs_migrated_by_alter(tmp_path, monkeypatch, era, node_indexes):
+    """#769: ALTER 이관이 열 순서를 바꾼 packs도 쓰기 배치 검사를 통과한다."""
+    if era == "before_is_default":
+        ddl = _legacy_packs_ddl(*_LEGACY_PACKS_HEAD, *_LEGACY_PACKS_TIME)
+        tail = ["is_default", "status", "incarnation"]
+    else:
+        ddl = _legacy_packs_ddl(*_LEGACY_PACKS_HEAD, _LEGACY_IS_DEFAULT, *_LEGACY_PACKS_TIME)
+        tail = ["status", "incarnation"]
+    columns = _check_migrated_packs_layout(tmp_path, monkeypatch, ddl, node_indexes=node_indexes)
+    head = ["pack_id", "owner_id", "visibility", "title", "description", "forked_from"]
+    if era == "before_status":
+        head.append("is_default")
+    assert columns == head + ["created_at", "updated_at"] + tail
+
+
+@pytest.mark.parametrize("change", ["type", "default", "not_null", "check", "missing", "extra"])
+def test_loader_layout_rejects_migrated_packs_with_different_columns(tmp_path, monkeypatch, change):
+    """#769: 열 순서만 너그럽게 본다. 열 정의가 다르거나 열 집합이 다르면 계속 거부한다."""
+    head = list(_LEGACY_PACKS_HEAD)
+    time = list(_LEGACY_PACKS_TIME)
+    if change == "type":
+        head[2] = "visibility INTEGER NOT NULL DEFAULT 'private'"
+    elif change == "default":
+        head[2] = "visibility TEXT NOT NULL DEFAULT 'public'"
+    elif change == "not_null":
+        head[1] = "owner_id TEXT REFERENCES users (user_id)"
+    elif change == "check":
+        time.append("status TEXT NOT NULL DEFAULT 'ready' CHECK (status IN ('ready'))")
+    elif change == "missing":
+        del head[5]
+    else:
+        time.append("extra TEXT")
+    with pytest.raises(RuntimeError, match="unsupported single SQLite object: packs"):
+        _check_migrated_packs_layout(tmp_path, monkeypatch, _legacy_packs_ddl(*head, *time), node_indexes=False)
+
+
+def test_schema_comparison_ignores_only_ordinary_column_order():
+    """#769: 일반 표의 열 순서만 무시한다. 표 제약 순서, 가상 표, 따옴표 구분자는 그대로 엄격하다."""
+    from opencrab.stores._single_file import _same_schema
+
+    expected = "CREATE TABLE IF NOT EXISTS t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 0, CHECK (a <> ''), UNIQUE (b))"
+    assert _same_schema("CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))", expected)
+    assert not _same_schema("CREATE TABLE t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 0, UNIQUE (b), CHECK (a <> ''))", expected)
+    assert not _same_schema("CREATE TABLE t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 1, CHECK (a <> ''), UNIQUE (b))", expected)
+    assert not _same_schema("CREATE TABLE u (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b))", expected)
+    assert not _same_schema("CREATE TABLE t (a TEXT PRIMARY KEY, b INTEGER NOT NULL DEFAULT 0, CHECK (a <> ''), UNIQUE (b)) STRICT", expected)
+    assert not _same_schema('CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0 "," a TEXT PRIMARY KEY, CHECK (a <> \'\'), UNIQUE (b))', expected)
+    assert not _same_schema("CREATE TABLE t (b INTEGER NOT NULL DEFAULT 0, a TEXT PRIMARY KEY, CHECK (a <> ''), UNIQUE (b)",
+                            expected)
+    fts = "CREATE VIRTUAL TABLE f USING fts5(a, b)"
+    assert _same_schema(fts, fts)
+    assert not _same_schema("CREATE VIRTUAL TABLE f USING fts5(b, a)", fts)
+
+
 def test_requested_pack_rejects_ambiguous_empty_delete_and_rolls_back(supported_stores):
     from opencrab.auth import create_user
     from opencrab.pack.ownership import create_pack
