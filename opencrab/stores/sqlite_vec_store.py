@@ -89,6 +89,7 @@ BINARY 2-STAGE ANN (VECTOR_ANN=binary, docs/vector-backends.md section 4.1):
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import logging
@@ -98,7 +99,7 @@ import sqlite3
 import struct
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
@@ -165,13 +166,14 @@ def _declared_dim(sql: str | None) -> int | None:
 
 # vec0 hard-caps the KNN `k` parameter at 4096 (0.1.9). Any query MUST clamp
 # fetch_k to this or it raises OperationalError. Pack constraints are pushed
-# down to the partition key so the common filters stay exact at any scale; only
-# residual constraints (e.g. `space`) fall back to a bounded post-filter.
+# down to the partition key; residual constraints (e.g. `space`) are a
+# post-filter over at most this many rows per KNN call. When that cut can drop a
+# match, the exact path answers with `_knn_matching` instead (#739).
 _VEC0_K_MAX = 4096
 
 # Threshold (issue #147 §3.4(c)) separating "cheap exact per-pack KNN" from
-# "single unpartitioned KNN + Python pack post-filter, approximate beyond
-# _VEC0_K_MAX". `query()`'s per-pack partitioned path below (one vec0 KNN
+# "single unpartitioned KNN + Python pack post-filter" (the binary ANN candidate
+# stage when it is on, else the exact path with the #739 fallback). `query()`'s per-pack partitioned path below (one vec0 KNN
 # call per pack in `pack_values`, each ~8ms per this module's own preflight
 # measurement — see the module docstring's "WHY IN-PROCESS") stays exact and
 # keeps this store's existing performance/recall for a scope at or under this
@@ -835,9 +837,10 @@ class SqliteVecStore(_SqliteConnMixin):
             pack_only = False
 
         # No filter / fully pushed-down pack filter → k = n_results is exact.
-        # Residual (non-pack) post-filter → scan up to vec0's k cap for best-effort
-        # recall: the residual field is filtered in Python, so matches beyond the
-        # 4096 nearest cannot be recovered (a hard vec0 k limit). Localcrab only
+        # Residual (non-pack) post-filter → each KNN call reads up to vec0's k cap and
+        # the residual field is filtered in Python. When a matching row can lie past
+        # that cut, `_select_query_mode` answers with `_knn_matching`, an exact KNN
+        # over the ids of the matching rows (#739). Localcrab only
         # emits pack (exact, pushed down) and space filters; space is only written
         # to vector metadata starting with builder.py's #51 fix, so vectors ingested
         # before that fix still have no "space" key and match nothing here (missing
@@ -848,11 +851,10 @@ class SqliteVecStore(_SqliteConnMixin):
         # The large-scope pack fallback above has two paths. With ann="binary" the ANN
         # candidate stage takes matching rows of the scope only (#705, see
         # `_scoped_candidates`), so no candidate budget is spent on rows the final filter
-        # drops. Without the ANN path (ann="", no bit column, or an ANN failure) it is a
-        # DELIBERATE, DOCUMENTED approximation (issue #147 §3.4(c), same character as
-        # #143's "overfetch then filter", not a leak): a caller whose matching rows sort
-        # past the global top-`_VEC0_K_MAX` nearest neighbours misses them, compared to
-        # today's exact per-pack KNN below the threshold.
+        # drops. Without the ANN path (ann="", no bit column, or an ANN failure) it takes
+        # the exact path: one global KNN of `_VEC0_K_MAX` rows, the post-filter, and the
+        # #739 fallback when the cut can drop a match. The fallback does not serve a
+        # request above `_VEC0_K_MAX` rows or a table without the standard layout.
         if predicate is None or pack_only:
             fetch_k = min(max(int(n_results), 1), _VEC0_K_MAX)
         else:
@@ -908,18 +910,17 @@ class SqliteVecStore(_SqliteConnMixin):
             sql += " AND pack_id = ?"
             params.append(pack)
         sql += " ORDER BY distance"
-        out: list[dict[str, Any]] = []
-        for row in self._conn.execute(sql, params).fetchall():
-            meta = json.loads(row["metadata"]) if row["metadata"] else {}
-            out.append(
-                {
-                    "id": row["node_id"],
-                    "document": row["document"],
-                    "metadata": meta,
-                    "distance": float(row["distance"]),
-                }
-            )
-        return out
+        return [self._knn_row(row) for row in self._conn.execute(sql, params).fetchall()]
+
+    @staticmethod
+    def _knn_row(row: Any) -> dict[str, Any]:
+        """One result row of a vec0 KNN statement as the dict that ``query()`` returns."""
+        return {
+            "id": row["node_id"],
+            "document": row["document"],
+            "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
+            "distance": float(row["distance"]),
+        }
 
     def _select_query_mode(
         self,
@@ -954,12 +955,20 @@ class SqliteVecStore(_SqliteConnMixin):
           is not pushable) → exact brute-force KNN of ``fetch_k`` rows, then the
           post-filter in ``query()``.
         - otherwise → plain exact brute-force KNN.
+
+        The two exact branches with a filter check their KNN results with
+        ``_may_have_missed``. When a matching row can lie past the ``fetch_k`` cut of a
+        KNN call, ``_exact_fallback`` answers with an exact KNN over the matching rows
+        of the same partitions (#739). Both run in one read state
+        (``_exact_read_state``).
         """
         if pack_values:
-            rows: list[dict[str, Any]] = []
-            for pk in pack_values:
-                rows.extend(self._knn(qvec, fetch_k, pack=pk))
-            rows.sort(key=lambda r: r["distance"])
+            with self._exact_read_state(predicate):
+                calls = [self._knn(qvec, fetch_k, pack=pk) for pk in pack_values]
+                rows = [row for part in calls for row in part]
+                rows.sort(key=lambda r: r["distance"])
+                if self._may_have_missed(rows, calls, predicate, fetch_k, n_results):
+                    return self._exact_fallback(qvec, predicate, n_results, rows, pack_values)
             return rows
         # `allow_ann` (#671) is true in five-file mode on a connection without an open
         # transaction (#705), or in single-file mode inside the query's own read snapshot.
@@ -974,7 +983,154 @@ class SqliteVecStore(_SqliteConnMixin):
             )
             if rows_ann is not None:
                 return rows_ann
-        return self._knn(qvec, fetch_k, pack=None)
+        with self._exact_read_state(predicate):
+            rows = self._knn(qvec, fetch_k, pack=None)
+            if self._may_have_missed(rows, [rows], predicate, fetch_k, n_results):
+                return self._exact_fallback(qvec, predicate, n_results, rows, None)
+        return rows
+
+    # ------------------------------------------------------------------
+    # Exact path: recovery of matches past the top-k cut (#739)
+    # ------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _exact_read_state(
+        self, predicate: Callable[[dict[str, Any]], bool] | None
+    ) -> Iterator[None]:
+        """Let the KNN calls of a filtered exact query and its fallback read one commit state.
+
+        Single-file mode is already inside the query's read snapshot, and a caller's open
+        transaction is used as it is. On a five-file connection without an open transaction,
+        open a read transaction here and close it with a rollback. An unfiltered query has no
+        fallback and opens nothing.
+        """
+        conn = self._conn
+        own = predicate is not None and not conn.in_transaction
+        try:
+            # Inside the try: BEGIN can raise after it opened the transaction (#705).
+            if own:
+                conn.execute("BEGIN")
+            yield
+        finally:
+            if own:
+                conn.rollback()
+
+    @staticmethod
+    def _may_have_missed(
+        rows: list[dict[str, Any]],
+        calls: list[list[dict[str, Any]]],
+        predicate: Callable[[dict[str, Any]], bool] | None,
+        k: int,
+        n_results: int,
+    ) -> bool:
+        """Can the post-filter of ``query()`` miss a matching row of these KNN results? (#739)
+
+        ``rows`` are the results of ``calls`` merged in distance order. A call that returned
+        ``k`` rows is cut: each row that it left out is not nearer than its last row (finite
+        cosine distances). This walk judges the same rows in the same order as the
+        post-filter and stops at the same row, so it raises only where the post-filter
+        raises. The result is complete when no call is cut, or when the n-th matching row is
+        not farther than the last row of each cut call.
+        """
+        if predicate is None:
+            return False
+        cut = [part[-1]["distance"] for part in calls if len(part) >= k]
+        if not cut:
+            return False
+        hits = 0
+        for row in rows:
+            if predicate(row["metadata"]):
+                hits += 1
+                if hits >= n_results:
+                    return row["distance"] > min(cut)
+        return True
+
+    def _exact_fallback(
+        self,
+        qvec: list[float],
+        predicate: Callable[[dict[str, Any]], bool],
+        n_results: int,
+        rows: list[dict[str, Any]],
+        partitions: list[str] | None,
+    ) -> list[dict[str, Any]]:
+        """Answer a query whose KNN results may miss matches with ``_knn_matching`` (#739).
+
+        It keeps ``rows`` (the cut KNN results) when one KNN statement cannot hold the request
+        (``n_results`` above ``_VEC0_K_MAX``), when the table does not have the layout that
+        ``_knn_matching`` needs, or when the fallback raises. A query that returned results
+        before #739 still returns results, and a query that raised still raises in the
+        post-filter. The log carries a fixed code and the exception type only
+        (docs/observability-rules.md).
+        """
+        if n_results > _VEC0_K_MAX:
+            return rows
+        try:
+            matched = self._knn_matching(qvec, predicate, n_results, partitions)
+        except Exception as exc:
+            logger.warning(
+                "exact filtered fallback failed, the cut KNN result serves the query: "
+                "code=exact_filter_fallback_failed type=%s",
+                type(exc).__name__,
+            )
+            return rows
+        if matched is None:
+            logger.warning(
+                "exact filtered fallback needs the standard vector table layout, the cut KNN "
+                "result serves the query: code=exact_filter_fallback_unsupported"
+            )
+            return rows
+        return matched
+
+    def _knn_matching(
+        self,
+        qvec: list[float],
+        predicate: Callable[[dict[str, Any]], bool],
+        n_results: int,
+        partitions: list[str] | None,
+    ) -> list[dict[str, Any]] | None:
+        """Exact top ``n_results`` of the rows that pass ``predicate`` (#739).
+
+        It reads the id, the partition (``pack_id``) value and the metadata of every row from
+        the shadow tables, keeps the rows whose partition value is in ``partitions`` (all
+        rows when None) and whose metadata passes ``predicate``, and runs one vec0 KNN
+        restricted to their ids. The metadata is decoded as ``_knn`` decodes it, so a row
+        that this returns passes the post-filter of ``query()`` too. Returns None when the
+        table does not declare ``node_id TEXT PRIMARY KEY`` (the KNN id constraint and
+        ``{table}_rowids.id`` need it) or ``_ann_layout`` cannot locate the columns.
+        """
+        conn = self._conn
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+            (self._table,),
+        ).fetchone()
+        if not re.search(r"\bnode_id\s+TEXT\s+PRIMARY\s+KEY\b", (row[0] if row else "") or "",
+                         re.IGNORECASE):
+            return None
+        layout = self._ann_layout(conn)
+        if layout is None:
+            return None
+        partition_column, metadata_column = layout
+        scope = None if partitions is None else set(partitions)
+        ids: list[str] = []
+        for node_id, partition, raw in conn.execute(
+            f"SELECT r.id, c.{partition_column}, a.{metadata_column}"  # noqa: S608
+            f" FROM {self._table}_rowids r"
+            f" JOIN {self._table}_chunks c ON c.chunk_id = r.chunk_id"
+            f" JOIN {self._table}_auxiliary a ON a.rowid = r.rowid"
+        ):
+            if scope is not None and partition not in scope:
+                continue
+            if predicate(json.loads(raw) if raw else {}):
+                ids.append(node_id)
+        if not ids:
+            return []
+        found = conn.execute(
+            f"SELECT node_id, distance, document, metadata FROM {self._table}"  # noqa: S608
+            " WHERE embedding MATCH ? AND k = ? AND node_id IN (SELECT value FROM json_each(?))"
+            " ORDER BY distance",
+            [self._serialize(qvec), min(int(n_results), len(ids)), json.dumps(ids)],
+        ).fetchall()
+        return [self._knn_row(r) for r in found]
 
     # ------------------------------------------------------------------
     # Binary 2-stage ANN (docs/vector-backends.md §4.1): in-process cache path
