@@ -161,7 +161,8 @@ def test_null_rows_outside_pack_do_not_change_its_top_k(opened):
 
 
 @pytest.mark.parametrize("temporary", [False, True])
-def test_l2_zero_row_does_not_become_a_cosine_null_exclusion(opened, temporary):
+@pytest.mark.parametrize("metric", ["l2", "l2 /* embedding float[8] distance_metric=cosine */"])
+def test_l2_zero_row_does_not_become_a_cosine_null_exclusion(opened, temporary, metric):
     store = opened("metric")
     if temporary:
         ddl = store._create_table_sql().replace(
@@ -170,18 +171,19 @@ def test_l2_zero_row_does_not_become_a_cosine_null_exclusion(opened, temporary):
     else:
         store._conn.execute(f"DROP TABLE {store._table}")
         ddl = store._create_table_sql()
-    store._conn.execute(ddl.replace("distance_metric=cosine", "distance_metric=l2"))
+    store._conn.execute(ddl.replace("distance_metric=cosine", f"distance_metric={metric}"))
     store._conn.execute(store._insert_sql(), store._insert_params("zero", "zero", {}, ZERO))
     store._conn.commit()
     assert store._knn(Q, 1, None)[0]["distance"] == 1.0
-    with pytest.raises(sqlite3.DatabaseError, match="cannot confirm cosine metric"):
-        store._cosine_distances(Q, ["zero"])
-    with pytest.raises(sqlite3.DatabaseError, match="cannot confirm cosine metric"):
+    assert store._knn_distances(Q, ["zero"]) == {"zero": 1.0}
+    with pytest.raises(TypeError):
         store._ann_refine_exact(Q, ["zero"])
     store._conn.execute(f"UPDATE {store._table} SET metadata = ? WHERE node_id = ?", ["{", "zero"])
     store._conn.commit()
     with pytest.raises(json.JSONDecodeError):
         store._knn_matching(Q, lambda metadata: True, 1, None)
+    with pytest.raises(json.JSONDecodeError):
+        store._ann_refine_exact(Q, ["zero"])
 
 
 def test_metadata_error_keeps_original_exception_when_null_check_fails(opened, monkeypatch):
@@ -194,9 +196,34 @@ def test_metadata_error_keeps_original_exception_when_null_check_fails(opened, m
     def unreadable(*_args):
         raise sqlite3.OperationalError("unreadable")
 
-    monkeypatch.setattr(store, "_cosine_distances", unreadable)
+    monkeypatch.setattr(store, "_knn_distances", unreadable)
     with pytest.raises(json.JSONDecodeError):
         store._knn_matching(Q, lambda metadata: True, 1, None)
+
+
+@pytest.mark.parametrize("temporary", [False, True])
+def test_float32_cosine_null_uses_actual_knn_distance(opened, temporary):
+    store = opened("metric")
+    if temporary:
+        ddl = store._create_table_sql().replace(
+            f"IF NOT EXISTS {store._table}", f"IF NOT EXISTS temp.{store._table}", 1,
+        )
+    else:
+        store._conn.execute(f"DROP TABLE {store._table}")
+        ddl = store._create_table_sql()
+    store._conn.execute(ddl.replace("embedding float[", "embedding float32["))
+    for rid, vec in [("zero", ZERO), ("near", Q)]:
+        store._conn.execute(store._insert_sql(), store._insert_params(rid, rid, {}, vec))
+    store._conn.commit()
+    assert store._knn_distances(Q, ["zero", "near"]) == {"zero": None, "near": 0.0}
+    assert [row["id"] for row in store._knn_matching(Q, lambda metadata: True, 2, None)] == ["near"]
+    assert [row["id"] for row in store._ann_refine_exact(Q, ["zero", "near"])] == ["near"]
+
+
+def test_distance_probe_requires_the_requested_row(opened):
+    store = opened("probe")
+    with pytest.raises(sqlite3.DatabaseError, match="cannot confirm KNN distance"):
+        store._knn_distances(Q, ["missing"])
 
 
 def test_valid_distance_metadata_error_is_not_suppressed(opened):
