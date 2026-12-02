@@ -471,8 +471,8 @@ class MoveNodes:
         for index, batch in enumerate(plan["batches"]):
             entries = [plan["entries"][number] for number in batch]
             ids = {self._entry_node(item) for item in entries}
-            start = time.monotonic()
             with write_lock(str(Path(self.shared.db_path).parent), purpose="pack-move"), self.shared.unit_of_work() as conn:
+                start = time.monotonic()
                 self.shared.require_write_layout(node_indexes=True, docs=self.docs, graph=self.graph, vec=self.vec)
                 self.shared.validate_pack_writes(plan["packs"])
                 states = self._check(conn, plan, ids, reverse=reverse)

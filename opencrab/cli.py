@@ -1336,6 +1336,8 @@ def packs() -> None:
 def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, conditions,
                      with_neighbors, batch_rows, apply_changes, manifest, backup_to, resume, reverse):
     """노드 id를 보존해 팩 소속을 옮긴다. 기본 동작은 dry run이다."""
+    import sqlite3
+
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
     from opencrab.pack.move import MoveNodes
@@ -1382,7 +1384,7 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
             if apply_changes:
                 result.update(mover.apply(plan, manifest=manifest, backup_to=backup_to))
         console.print_json(json.dumps(result, ensure_ascii=False))
-    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError, sqlite3.Error) as exc:
         console.print_json(json.dumps({"verified": False, "conflicts": [str(exc)]}, ensure_ascii=False))
         raise SystemExit(1) from exc
     finally:

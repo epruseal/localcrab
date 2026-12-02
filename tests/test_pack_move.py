@@ -20,16 +20,31 @@ from scripts.probe_single_db_crash import _supported_single_fixture
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(tmp_path, monkeypatch, request):
     root = tmp_path / "root"
     root.mkdir()
     monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
-    path = _supported_single_fixture(root, dim=4)
+    binary = getattr(request, "param", False)
+    dim = 32 if binary else 4
+    path = _supported_single_fixture(root, dim=dim)
+    if binary:
+        import sqlite3
+
+        import sqlite_vec
+
+        conn = sqlite3.connect(path)
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.execute("DROP TABLE vectors_kure")
+        conn.execute("CREATE VIRTUAL TABLE vectors_kure USING vec0(node_id TEXT PRIMARY KEY, pack_id TEXT PARTITION KEY, "
+                     "embedding float[32] distance_metric=cosine, embedding_bit bit[32], +document TEXT, +metadata TEXT)")
+        conn.commit()
+        conn.close()
     shared = SharedSqliteFile(str(path))
     graph = LocalGraphStore(str(path), shared=shared)
     docs = LocalSQLDocStore(str(path), shared=shared)
-    vec = SqliteVecStore(str(path), dim=4, shared=shared,
-                         embedding_function=lambda texts: [[1.0, 0.0, 0.5, 0.0] for _ in texts])
+    vec = SqliteVecStore(str(path), dim=dim, shared=shared, ann="binary" if binary else "",
+                         embedding_function=lambda texts: [([1.0, 0.0, 0.5, 0.0] * (dim // 4)) for _ in texts])
     sql = SQLStore(f"sqlite:///{path}", shared=shared)
     user = create_user(sql, "owner", is_local=True)
     for pack in ("alpha", "destination-long", "other"):
@@ -70,8 +85,10 @@ def _apply(env, plan, **kwargs):
     return env.mover.apply(plan, manifest=env.manifest, backup_to=env.backup, **kwargs)
 
 
+@pytest.mark.parametrize("env", [False, True], indirect=True)
 def test_move_round_trip_preserves_bytes_and_normal_self_reference(env):
-    before = [tuple(row) for row in env.conn.execute("SELECT node_id, embedding FROM vectors_kure ORDER BY node_id")]
+    vector_columns = "node_id,embedding,embedding_bit" if env.vec._has_bit_column else "node_id,embedding"
+    before = [tuple(row) for row in env.conn.execute(f"SELECT {vector_columns} FROM vectors_kure ORDER BY node_id")]
     plan = _plan(env)
     result = _apply(env, plan)
     assert result["verified"]
@@ -79,7 +96,7 @@ def test_move_round_trip_preserves_bytes_and_normal_self_reference(env):
     for table, column in (("graph_nodes", "properties"), ("doc_nodes", "properties"), ("vectors_kure", "metadata")):
         rows = env.conn.execute(f"SELECT {column} FROM {table} WHERE node_id IN ('a','z')").fetchall()
         assert rows and all(json.loads(row[0])["pack_id"] == "destination-long" for row in rows)
-    assert [tuple(row) for row in env.conn.execute("SELECT node_id, embedding FROM vectors_kure ORDER BY node_id")] == before
+    assert [tuple(row) for row in env.conn.execute(f"SELECT {vector_columns} FROM vectors_kure ORDER BY node_id")] == before
     assert env.mover.resume(env.manifest, backup_to=env.backup, reverse=True)["verified"]
     for row in env.conn.execute("SELECT properties FROM doc_nodes WHERE node_id IN ('a','z')"):
         assert json.loads(row[0])["pack_id"] == "alpha"
