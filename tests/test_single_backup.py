@@ -161,6 +161,79 @@ def test_backup_snapshot_serializes_journal_change(tmp_path, monkeypatch, change
             _backup(built, tmp_path / "bk")
 
 
+@pytest.mark.parametrize("variant", ["pack", "registry", "hash"])
+def test_backup_rejects_changed_atomic_evidence(tmp_path, monkeypatch, variant):
+    import hashlib
+
+    from opencrab.auth import Principal, principal_scope
+    from opencrab.pack.load import delete_pack
+    from opencrab.stores import backup as bk
+    from tests.test_factory_single_file import _close_all, _make_four
+
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    graph, docs, vec, sql = _make_four(_single_settings(built.root))
+    with principal_scope(Principal(user_id=built.owner, is_local=True, disabled=False)):
+        delete_pack(built.pack_id, graph, docs, vec, sql=sql)
+    _close_all((graph, docs, vec, sql))
+    valid = _backup(built, tmp_path / "valid")
+
+    def alter(path):
+        with sqlite3.connect(path) as conn:
+            conn.execute("DROP TRIGGER IF EXISTS pack_delete_committed_immutable")
+            conn.execute("DROP TRIGGER IF EXISTS pack_delete_identity_immutable")
+            row = conn.execute("SELECT operation_id,evidence_json FROM pack_delete_operations").fetchone()
+            if variant == "pack":
+                conn.execute("UPDATE pack_delete_operations SET pack_id='wrong-pack'")
+            else:
+                payload = json.loads(row[1])
+                payload.pop("sha256")
+                if variant == "registry":
+                    payload["registry"]["nodes"] = [["other", "never-a-content-node"]]
+                digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+                payload["sha256"] = digest if variant == "registry" else "bad"
+                conn.execute("UPDATE pack_delete_operations SET evidence_json=?", (json.dumps(payload),))
+            return [list(value) for value in conn.execute("SELECT operation_id,pack_id,incarnation,state,result_json,evidence_json FROM pack_delete_operations ORDER BY operation_id")]
+
+    alter(built.root / "single.db")
+    with pytest.raises(bk.BackupError):
+        _backup(built, tmp_path / "rejected")
+    operations = alter(valid.set_dir / "single.db")
+    manifest = json.loads((valid.set_dir / "MANIFEST.json").read_text())
+    manifest["files"] = bk._manifest_files(valid.set_dir)
+    manifest["single_db_recovery"]["operations"] = operations
+    (valid.set_dir / "MANIFEST.json").write_text(json.dumps(manifest))
+    with pytest.raises(bk.BackupError):
+        bk.verify_backup_set(valid.set_dir)
+
+
+def test_wal_copy_does_not_keep_journal_lock(tmp_path, monkeypatch):
+    import threading
+
+    from opencrab.pack import delete_journal
+    from opencrab.stores import backup as bk
+
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    original = bk.backup_sqlite
+    finished = threading.Event()
+    workers = []
+
+    def copy(source, destination, **kwargs):
+        if source.name == "single.db" and kwargs.get("src_conn") is not None:
+            worker = threading.Thread(target=lambda: (delete_journal.clear_journal(built.root, built.pack_id), finished.set()))
+            workers.append(worker)
+            worker.start()
+            assert finished.wait(5)
+        return original(source, destination, **kwargs)
+
+    monkeypatch.setattr(bk, "backup_sqlite", copy)
+    result = _backup(built, tmp_path / "bk")
+    for worker in workers:
+        worker.join(5)
+        assert not worker.is_alive()
+    assert finished.is_set()
+    assert bk.verify_backup_set(result.set_dir)["files_verified"] == 2
+
+
 def test_t2_backup_data_dir_stays_refused(tmp_path, monkeypatch):
     """T2: backup_data_dir의 단일 거부는 그대로다(T-E8 a와 같은 단언)."""
     from opencrab.stores import backup as bk

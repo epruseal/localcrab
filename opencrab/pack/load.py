@@ -1262,8 +1262,8 @@ def fallback_tag_without_pack_id_counts(graph, docs) -> dict[str, int]:
     없는 행은 보존한다" 문단이 이미 그 행을 "무해하다(읽는 코드가 0곳)"고 판정한 별개의
     키다 — 이 진단과 섞으면 이미 판정된 무해 잔여가 새 결함처럼 보인다.
 
-    **`graph_edges` 는 독립 회수 경로가 없다** — `delete_pack` 은 `graph_edges` 를
-    직접 조회/삭제하지 않고 `graph.delete_node()` 의 cascade 로만 지운다. 그 cascade는
+    다섯 파일과 PG의 `delete_pack`은 엣지를 독립 회수하지 않고 노드 cascade로 지운다.
+    단일 SQLite의 공개 원자 삭제는 직접 대상 소유 엣지도 회수한다. 그 cascade는
     **엣지 자신의 태그와 무관하게** 걸린다 — 양 끝 노드 중 하나가 `pack_id` 로 회수되면
     `source`/`source_id`-only 로만 태그된 엣지도 함께 사라진다(양 끝 노드가 어느 팩에도
     안 걸릴 때만 이 함수가 세는 잔여로 남는다, 회귀 고정:
@@ -1562,6 +1562,14 @@ def _reserve_single_file_delete(shared, sql, principal, pack_name: str) -> tuple
         if row is None or not row[0]:
             raise delete_journal.DeletePackJournalConflict("pack incarnation is missing")
         incarnation = str(row[0])
+        for operation_id, result_json, raw in conn.execute(
+            "SELECT operation_id,result_json,evidence_json FROM pack_delete_operations WHERE pack_id=? AND incarnation=? AND state='committed'",
+            (pack_name, incarnation),
+        ).fetchall():
+            evidence = json.loads(raw)
+            if isinstance(evidence, dict) and evidence.get("mode") == "atomic":
+                _verify_atomic_delete_evidence(raw, operation_id, incarnation, json.loads(result_json), pack_name)
+                raise delete_journal.DeletePackJournalConflict("pack incarnation already ended")
         pending = conn.execute(
             "SELECT 1 FROM pack_delete_operations WHERE pack_id = ? AND state = 'pending'",
             (pack_name,),
@@ -1691,6 +1699,10 @@ def _single_file_delete_history_references(conn, pack_name, current_scope, incar
             raise delete_journal.DeletePackJournalConflict("delete result is invalid") from exc
         if not isinstance(result, list) or len(result) != 3 or any(type(n) is not int or n < 0 for n in result):
             raise delete_journal.DeletePackJournalConflict("delete result is invalid")
+        evidence = json.loads(evidence_json)
+        if isinstance(evidence, dict) and evidence.get("mode") == "atomic":
+            _verify_atomic_delete_evidence(evidence_json, operation_id, incarnation, result, pack_name)
+            raise delete_journal.DeletePackJournalConflict("pack incarnation already ended")
         keys = _verify_single_file_delete_evidence(evidence_json, operation_id, incarnation, result)
         edges.update(map(tuple, keys["edges"]))
         twins.update(map(tuple, keys["doc_twins"]))
@@ -1722,6 +1734,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
 
     for table, column, keys in (
         ("graph_nodes", "properties", ("pack_id",)),
+        *((("graph_edges", "properties", ("pack_id",)),) if atomic else ()),
         ("doc_nodes", "properties", ("pack_id",)),
         ("doc_sources", "metadata", ("pack_id", "source")),
     ):
@@ -1939,7 +1952,7 @@ def _atomic_delete_registry(conn, registry):
             raise RuntimeError("delete registry edge changed")
 
 
-def _verify_atomic_delete_evidence(raw, operation_id, incarnation, result):
+def _verify_atomic_delete_evidence(raw, operation_id, incarnation, result, pack_name):
     """원자 완료 증거와 등록부 키의 해시를 대조한다."""
     def pairs(items):
         values = {}
@@ -1953,9 +1966,11 @@ def _verify_atomic_delete_evidence(raw, operation_id, incarnation, result):
         if not isinstance(result, list) or len(result) != 3 or any(type(count) is not int or count < 0 for count in result):
             raise ValueError("atomic result is invalid")
         value = json.loads(raw, object_pairs_hook=pairs)
-        if not isinstance(value, dict) or set(value) != {"mode", "content", "registry", "sha256"} or value["mode"] != "atomic":
+        if not isinstance(value, dict) or set(value) != {"mode", "pack_id", "content", "registry", "sha256"} or value["mode"] != "atomic":
             raise ValueError("atomic evidence fields differ")
-        payload = {key: value[key] for key in ("mode", "content", "registry")}
+        if value["pack_id"] != pack_name:
+            raise ValueError("atomic evidence pack differs")
+        payload = {key: value[key] for key in ("mode", "pack_id", "content", "registry")}
         encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         if value["sha256"] != hashlib.sha256(encoded.encode()).hexdigest():
             raise ValueError("atomic evidence hash differs")
@@ -1968,67 +1983,31 @@ def _verify_atomic_delete_evidence(raw, operation_id, incarnation, result):
                 raise ValueError("atomic registry key is invalid")
             if keys != sorted(keys) or len(keys) != len({tuple(key) for key in keys}):
                 raise ValueError("atomic registry keys are not unique")
-        _verify_single_file_delete_evidence(json.dumps(value["content"]), operation_id, incarnation, result)
+        content = _verify_single_file_delete_evidence(json.dumps(value["content"]), operation_id, incarnation, result)
+        node_keys = {(space, node_id) for _kind, node_id, space in content["nodes"]}
+        if any(tuple(key) not in node_keys for key in registry["nodes"]):
+            raise ValueError("atomic registry node has no content key")
+        edge_keys = {tuple(key) for key in content["edges"]}
+        if any((key[1], key[2], key[4]) not in edge_keys for key in registry["edges"]):
+            raise ValueError("atomic registry edge has no content key")
         return value
     except (ValueError, TypeError, KeyError) as exc:
         raise delete_journal.DeletePackJournalConflict("atomic delete evidence is invalid") from exc
 
 
 def _atomic_delete_predecessor(conn, pack_name, incarnation):
-    """같은 세대의 선행 작업과 잔여 등록부를 검증한다."""
-    from opencrab.stores._graph_common import decode_properties
-
+    """이전 삭제 이력이 있는 같은 세대는 새 원자 삭제에서 거부한다."""
     rows = conn.execute(
-        "SELECT operation_id,incarnation,predecessor,state,result_json,evidence_json FROM pack_delete_operations WHERE pack_id=? AND incarnation=?",
+        "SELECT state FROM pack_delete_operations WHERE pack_id=? AND incarnation=?",
         (pack_name, incarnation),
     ).fetchall()
-    if any(row[3] != "committed" for row in rows):
+    if any(row[0] == "pending" for row in rows):
         raise delete_journal.DeletePackJournalPending("pack deletion is pending")
-    previous = {}
-    successors = set()
-    for operation_id, generation, predecessor, _state, result_json, raw in rows:
-        result = json.loads(result_json)
-        evidence = json.loads(raw)
-        if isinstance(evidence, dict) and evidence.get("mode") == "atomic":
-            _verify_atomic_delete_evidence(raw, operation_id, generation, result)
-            raise delete_journal.DeletePackJournalConflict("pack incarnation already ended")
-        keys = _verify_single_file_delete_evidence(raw, operation_id, generation, result)
-        previous[operation_id] = predecessor
-        if predecessor is not None:
-            if predecessor in successors:
-                raise delete_journal.DeletePackJournalConflict("delete history has multiple successors")
-            successors.add(predecessor)
-        for node_type, node_id, space in keys["nodes"]:
-            if not conn.execute("SELECT 1 FROM ontology_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone():
-                continue
-            current = conn.execute("SELECT properties,space_id FROM graph_nodes WHERE node_id=?", (node_id,)).fetchone()
-            props, corrupt = decode_properties(current[0]) if current else ({}, True)
-            if corrupt or not isinstance(props.get("pack_id"), str) or props["pack_id"] == pack_name or _atomic_delete_space(*current) != space:
-                raise delete_journal.DeletePackJournalConflict("historical registry ownership is unknown")
-        for edge in keys["edges"]:
-            if conn.execute("SELECT 1 FROM ontology_edges WHERE from_id=? AND relation=? AND to_id=?", edge).fetchone():
-                current = conn.execute("SELECT properties FROM graph_edges WHERE from_id=? AND relation=? AND to_id=?", edge).fetchone()
-                props, corrupt = decode_properties(current[0]) if current else ({}, True)
-                if corrupt or not isinstance(props.get("pack_id"), str) or props["pack_id"] == pack_name:
-                    raise delete_journal.DeletePackJournalConflict("historical registry ownership is unknown")
-    if any(parent is not None and parent not in previous for parent in previous.values()):
-        raise delete_journal.DeletePackJournalConflict("delete history predecessor is missing")
-    roots = [key for key, parent in previous.items() if parent is None]
-    tails = set(previous) - successors
-    if previous and (len(roots) != 1 or len(tails) != 1):
-        raise delete_journal.DeletePackJournalConflict("delete history is not a chain")
-    tail = next(iter(tails), None)
-    seen = set()
-    cursor = tail
-    while cursor is not None and cursor not in seen:
-        seen.add(cursor)
-        cursor = previous[cursor]
-    if cursor is not None or len(seen) != len(previous):
-        raise delete_journal.DeletePackJournalConflict("delete history is not a chain")
-    active = conn.execute("SELECT incarnation,operation_id,state FROM pack_delete_active WHERE pack_id=?", (pack_name,)).fetchone()
-    if active is not None and tuple(active) != (incarnation, tail, "stable"):
-        raise delete_journal.DeletePackJournalConflict("active delete pointer differs")
-    return tail
+    if rows:
+        raise delete_journal.DeletePackJournalConflict("pack incarnation has prior deletion history")
+    if conn.execute("SELECT 1 FROM pack_delete_active WHERE pack_id=?", (pack_name,)).fetchone():
+        raise delete_journal.DeletePackJournalConflict("active delete pointer exists")
+    return None
 
 
 def _atomic_single_file_delete(shared, sql, principal, pack_name, graph, docs, vec, resume, lock_timeout):
@@ -2049,7 +2028,7 @@ def _atomic_single_file_delete(shared, sql, principal, pack_name, graph, docs, v
     root = str(Path(shared.db_path).resolve().parent)
     with write_lock(root, timeout=lock_timeout):
         with file_lock(delete_journal.lock_filename(pack_name), root, timeout=lock_timeout):
-            with delete_journal.journal_lock(root):
+            with delete_journal.journal_lock(root, timeout=lock_timeout):
                 path = delete_journal.journal_path(root, pack_name)
                 if path.exists() or path.is_symlink():
                     raise delete_journal.DeletePackJournalConflict("external deletion journal exists")
@@ -2073,10 +2052,12 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
             if shared.pack_incarnation(pack_name) != journal["incarnation"]:
                 raise RuntimeError("delete pack incarnation changed")
             predecessor = _atomic_delete_predecessor(conn, pack_name, journal["incarnation"])
-            from opencrab.stores.sqlite_vec_store import _is_vec0
+            from opencrab.stores._single_file import _schema_tokens, ascii_identifier
 
             for table, ddl in conn.execute("SELECT name,sql FROM main.sqlite_master WHERE type='table'").fetchall():
-                if table != vec._table and _is_vec0(ddl):
+                tokens = _schema_tokens(ddl)
+                is_vec0 = any(tokens[index:index + 3] == ("using", "vec0", "(") for index in range(len(tokens)))
+                if ascii_identifier(table) != ascii_identifier(vec._table) and is_vec0:
                     quoted = table.replace('"', '""')
                     if conn.execute(f'SELECT 1 FROM "{quoted}" WHERE pack_id=? LIMIT 1', (pack_name,)).fetchone():
                         raise RuntimeError("another vector collection contains pack records")
@@ -2091,7 +2072,8 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
         if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pack_delete_active'"
         ).fetchone():
-            _single_file_delete_history_references(conn, pack_name, scope, journal["incarnation"] if atomic else None)
+            if not atomic:
+                _single_file_delete_history_references(conn, pack_name, scope, journal["incarnation"])
         confirmation = _independent_single_file_delete_keys(conn, pack_name, vec, atomic=atomic)
         registry = _atomic_delete_registry_keys(conn, scope) if atomic else None
         if set(scope) != set(confirmation) or any(set(map(tuple, scope[kind])) != confirmation[kind] for kind in scope):
@@ -2141,7 +2123,13 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
         evidence = _single_file_delete_evidence(journal["operation_id"], journal["incarnation"], result, scope)
         if atomic:
             _atomic_delete_registry(conn, registry)
-            payload = {"mode": "atomic", "content": evidence, "registry": registry}
+            for space, node_id in registry["nodes"]:
+                if conn.execute("SELECT 1 FROM ontology_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone():
+                    raise RuntimeError("delete registry node remains")
+            for key in registry["edges"]:
+                if conn.execute("SELECT 1 FROM ontology_edges WHERE from_space=? AND from_id=? AND relation=? AND to_space=? AND to_id=?", key).fetchone():
+                    raise RuntimeError("delete registry edge remains")
+            payload = {"mode": "atomic", "pack_id": pack_name, "content": evidence, "registry": registry}
             encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
             evidence = {**payload, "sha256": hashlib.sha256(encoded.encode()).hexdigest()}
         if scope["vectors"]:

@@ -127,11 +127,11 @@ def load_journal(
     return payload
 
 
-def journal_lock(data_dir: str | os.PathLike[str]):
+def journal_lock(data_dir: str | os.PathLike[str], *, timeout: float | None = None):
     """저널 변경과 백업 포착을 같은 root에서 직렬화한다."""
     from opencrab.locking import file_lock
 
-    return file_lock("delete-journals.lock", str(Path(data_dir).resolve()))
+    return file_lock("delete-journals.lock", str(Path(data_dir).resolve()), timeout=timeout)
 
 
 def save_journal(data_dir: str | os.PathLike[str], pack_name: str, payload: dict[str, Any]) -> None:

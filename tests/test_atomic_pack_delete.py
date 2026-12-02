@@ -154,14 +154,9 @@ def test_atomic_delete_real_legacy_registry_residue(populated, reuse):
             graph.upsert_node("Thing", "n", {"pack_id": "q"}, "evidence")
     before = _state(shared)
     with principal_scope(principal):
-        if reuse:
-            assert delete_pack("p", graph, docs, vec, sql=sql) == (0, 0, 0)
-            assert shared.connection().execute("SELECT 1 FROM ontology_nodes WHERE space='evidence' AND node_id='n'").fetchone()
-            assert graph.get_node("Thing", "n") is not None
-        else:
-            with pytest.raises(delete_journal.DeletePackJournalConflict, match="registry"):
-                delete_pack("p", graph, docs, vec, sql=sql)
-            assert _state(shared) == before
+        with pytest.raises(delete_journal.DeletePackJournalConflict, match="prior deletion history"):
+            delete_pack("p", graph, docs, vec, sql=sql)
+    assert _state(shared) == before
 
 
 @pytest.mark.parametrize("state", ["creating", "partial", "ready"])
@@ -276,14 +271,9 @@ def test_atomic_delete_rejects_invalid_active_pointer(populated, pointer_state):
     conn.commit()
     before = _state(shared)
     with principal_scope(principal):
-        if pointer_state == "stable":
+        with pytest.raises((delete_journal.DeletePackJournalConflict, delete_journal.DeletePackJournalPending)):
             delete_pack("p", graph, docs, vec, sql=sql)
-            rows = conn.execute("SELECT operation_id,predecessor FROM pack_delete_operations").fetchall()
-            assert len(rows) == 2 and any(row[1] == "old" for row in rows)
-        else:
-            with pytest.raises((delete_journal.DeletePackJournalConflict, delete_journal.DeletePackJournalPending)):
-                delete_pack("p", graph, docs, vec, sql=sql)
-            assert _state(shared) == before
+    assert _state(shared) == before
 
 
 def test_atomic_delete_authorization_before_new_operation(populated):

@@ -266,7 +266,7 @@ def test_t13_e1_packs_absent_is_enrichment_loss_only(tmp_path, monkeypatch):
 
 
 def test_t13_e2_single_mode_delete_uses_only_root_lock(tmp_path, monkeypatch):
-    """원자 삭제는 root에 팩 잠금만 남기고 외부 저널을 만들지 않는다."""
+    """원자 삭제는 root에 쓰기와 저널 및 팩 잠금을 남기고 외부 저널을 만들지 않는다."""
     from opencrab.auth import principal_scope
     from opencrab.pack.load import delete_pack
 

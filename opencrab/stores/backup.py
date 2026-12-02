@@ -913,7 +913,7 @@ def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set
             if state == "committed":
                 evidence = json.loads(evidence_json)
                 if isinstance(evidence, dict) and evidence.get("mode") == "atomic":
-                    _verify_atomic_delete_evidence(evidence_json, operation_id, incarnation, result)
+                    _verify_atomic_delete_evidence(evidence_json, operation_id, incarnation, result, pack_id)
                     atomic_ids.add(operation_id)
                 else:
                     _verify_single_file_delete_evidence(evidence_json, operation_id, incarnation, result)
@@ -1582,7 +1582,7 @@ def _atomic_backup_operations(conn) -> list[list[Any]]:
             if state != "committed":
                 raise ValueError("pending deletion")
             result = json.loads(result_json)
-            _verify_atomic_delete_evidence(evidence_json, operation_id, incarnation, result)
+            _verify_atomic_delete_evidence(evidence_json, operation_id, incarnation, result, pack_id)
             identity = (pack_id, incarnation)
             if identity in ended or full[operation_id][3] is not None:
                 raise ValueError("atomic generation has a predecessor or successor")
@@ -1895,7 +1895,7 @@ def _run_targets(
             guard = single_delete_guard and target.location == "single.db"
             from opencrab.pack import delete_journal
 
-            with delete_journal.journal_lock(data_dir) if guard else nullcontext():
+            with delete_journal.journal_lock(data_dir, timeout=timeout) if guard else nullcontext():
                 if guard:
                     _require_no_delete_journals(data_dir)
                 journal_mode, snapshot = pins.open_snapshot(source)
