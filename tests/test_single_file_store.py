@@ -306,6 +306,50 @@ def test_registry_writes_join_shared_transaction(tmp_path):
         sql.close()
 
 
+def test_reservation_serializes_closed_check_and_owner_append(tmp_path):
+    """닫힘 검사와 소유자 추가 사이의 마지막 해제를 연결 목록 잠금이 막는다."""
+    shared = SharedSqliteFile(str(tmp_path / "single.db"))
+    old, new = object(), object()
+    shared.acquire(old, None)
+    appending, release_attempted, released = threading.Event(), threading.Event(), threading.Event()
+    problems = []
+
+    class Users(list):
+        def append(self, owner):
+            appending.set()
+            assert release_attempted.wait(5)
+            if not shared.conns_lock.locked():
+                assert released.wait(5)
+            return super().append(owner)
+
+    shared._users = Users(shared._users)
+
+    def close_old():
+        try:
+            assert appending.wait(5)
+            release_attempted.set()
+            shared.release(old)
+            released.set()
+        except BaseException as exc:  # noqa: BLE001
+            problems.append(exc)
+
+    worker = threading.Thread(target=close_old)
+    worker.start()
+    try:
+        assert shared.reserve(new)
+        worker.join(timeout=10)
+        assert not shared._closed
+        assert new in shared._users
+    finally:
+        worker.join(timeout=10)
+        shared.release(new)
+        shared.release(old)
+    assert not worker.is_alive()
+    assert problems == []
+    assert released.is_set()
+    assert shared._closed
+
+
 def test_shared_connection_creation_is_closed_if_hook_fails(tmp_path):
     shared = SharedSqliteFile(str(tmp_path / "single.db"))
     owner = object()

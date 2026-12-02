@@ -195,7 +195,7 @@ Settings와 factory 연결은 시제품에 넣지 않았다. 3단계에서 넣�
   main의 billing SQL 저장소는 `billing.db`가 열리면 available이 True다. 열리지 않으면 available이 False다. 이 변경은 표식 검사가 sqlite 오류나 OS 오류로 그 파일을 판정하지 못하면 False다(전수 목록이 아닌 예: 헤더나 스키마를 읽지 못하는 손상 파일, 읽기를 막는 잠금이 걸린 WAL 파일, `-wal`이나 `-shm`을 만들거나 열 수 없는 WAL 파일, 회복하지 못한 hot journal이 남은 롤백 파일). 이 차이는 거부 기록이 있으면 파일을 열지 않기 때문이며 설계가 받아들인 차이다. 데이터 디렉터리나 그 상위 디렉터리를 탐색할 수 없으면 이 변경에서는 생성자가 예외를 올린다(#700). 잠겨 있기만 한 롤백 저널 `billing.db`는 main과 이 변경 둘 다 available이 True다.
 
   REST 인증 조회는 예외를 종류별로 분류하므로 잠금(BUSY와 LOCKED) 중에는 store-busy 503을 그대로 남기고 그 밖의 코드는 main과 같이 500이다.
-- 한 공유 객체 위에서 저장소를 동시에 만드는 일: 훅을 등록하는 생성은 factory의 레지스트리 잠금 안에서 한 번에 하나씩 일어난다(T12-N8). 작업 단위 안의 저장소 생성은 그 잠금을 잡기 전에 거부한다(T12-G8, G10). 남은 한계는 둘이다. 열린 공유 객체를 받은 뒤 소유자를 등록하기 전에 다른 스레드가 마지막 소유자를 풀면 등록이 실패한다. 쓰기 도구의 첫 호출이 `write.lock` 안에서 컨텍스트를 만드는 기존 순서 반전은 비단일 모드와 같이 남는다.
+- 한 공유 객체 위에서 저장소를 동시에 만드는 일: 훅을 등록하는 생성은 factory의 레지스트리 잠금 안에서 한 번에 하나씩 일어난다(T12-N8). 작업 단위 안의 저장소 생성은 그 잠금을 잡기 전에 거부한다(T12-G8, G10). 객체 선택과 훅 없는 임시 소유자 등록은 마지막 해제와 같은 연결 목록 잠금으로 가른다. 임시 소유자는 실제 소유자 등록까지 수명을 지키며 오류가 나면 해제된다(`tests/test_factory_single_file.py`의 `test_single_owner_survives_release_after_open`, `test_single_reservation_competes_with_last_release`, `test_single_reservation_releases_on_error`). MCP 쓰기 진입은 컨텍스트 초기화 잠금을 `write.lock`보다 먼저 잡아 첫 읽기와 쓰기의 초기화 순서 반전을 막는다(`tests/test_mcp_context_lock_order_684.py`).
 
 ### 7.4 롤백
 

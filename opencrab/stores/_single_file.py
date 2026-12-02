@@ -659,6 +659,14 @@ class SharedSqliteFile:
                 except Exception as exc:
                     logger.warning("single SQLite schema snapshot close failed: %s", type(exc).__name__)
 
+    def reserve(self, owner: object) -> bool:
+        """훅 없는 임시 소유자를 등록한다. 닫힌 객체에는 등록하지 않는다."""
+        with self.conns_lock:
+            if self._closed:
+                return False
+            self._users.append(owner)
+            return True
+
     def acquire(self, owner: Any, hook: ConnHook | None) -> None:
         """저장소를 등록한다. ``hook``은 그 저장소가 연결에 거는 추가 설정이다.
 

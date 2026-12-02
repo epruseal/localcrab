@@ -614,6 +614,186 @@ def test_single_billing_store_uses_root_billing_db(tmp_path, monkeypatch):
         _close_all((graph, docs, vec, sql))
 
 
+@pytest.mark.parametrize("maker", ["hold_single_file", *_FACTORY_NAMES, "make_auth_sql_store"])
+def test_single_owner_survives_release_after_open(tmp_path, monkeypatch, _fresh_single_registry, maker):
+    """객체 열기 직후 기존 마지막 소유자가 풀려도 새 호출은 열린 객체를 받는다."""
+    from opencrab.stores import factory
+
+    built = _authorized_root(tmp_path, monkeypatch)
+    _point_at(monkeypatch, built.root)
+    settings = _single_settings(built.root)
+    old = factory.make_sql_store(settings)
+    shared = old.shared_file
+    real_open = factory._open_single_file
+    released = []
+
+    def open_then_release(*args, **kwargs):
+        result = real_open(*args, **kwargs)
+        closer = threading.Thread(target=old.close)
+        closer.start()
+        closer.join(timeout=10)
+        assert not closer.is_alive()
+        released.append(True)
+        return result
+
+    monkeypatch.setattr(factory, "_open_single_file", open_then_release)
+    made = None
+    try:
+        if maker == "hold_single_file":
+            with factory.hold_single_file(settings):
+                assert not shared._closed
+                assert shared.connection().execute("SELECT 1").fetchone()[0] == 1
+        else:
+            made = getattr(factory, maker)(settings)
+            assert made.shared_file is shared
+            assert made.available
+            assert not shared._closed
+    finally:
+        if made is not None:
+            made.close()
+        old.close()
+    assert released == [True]
+    assert shared._closed
+    assert shared._users == []
+
+
+def test_single_new_object_is_reserved_before_publication(tmp_path, monkeypatch, _fresh_single_registry):
+    """새 객체 공개 직후 다른 hold가 끝나도 첫 hold의 등록이 성공한다."""
+    from opencrab.stores import factory
+
+    built = _authorized_root(tmp_path, monkeypatch)
+    _point_at(monkeypatch, built.root)
+    settings = _single_settings(built.root)
+    real_open = factory._open_single_file
+    nested = False
+    seen = []
+
+    def open_then_hold(*args, **kwargs):
+        nonlocal nested
+        shared = real_open(*args, **kwargs)
+        if not nested:
+            nested = True
+            errors = []
+
+            def hold():
+                try:
+                    with factory.hold_single_file(settings):
+                        seen.append(shared)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            worker = threading.Thread(target=hold)
+            worker.start()
+            worker.join(timeout=10)
+            assert not worker.is_alive()
+            assert errors == []
+        return shared
+
+    monkeypatch.setattr(factory, "_open_single_file", open_then_hold)
+    with factory.hold_single_file(settings):
+        shared = _fresh_single_registry[settings.single_sqlite_file]
+        assert seen == [shared]
+        assert not shared._closed
+        assert shared.connection().execute("SELECT 1").fetchone()[0] == 1
+    assert shared._closed
+    assert shared._users == []
+
+
+@pytest.mark.parametrize("release_first", [False, True])
+def test_single_reservation_competes_with_last_release(tmp_path, monkeypatch, _fresh_single_registry, release_first):
+    """임시 등록과 마지막 해제의 양쪽 순서에서 열린 객체를 반환한다."""
+    from opencrab.stores import factory
+    from opencrab.stores._single_file import SharedSqliteFile
+
+    built = _authorized_root(tmp_path, monkeypatch)
+    _point_at(monkeypatch, built.root)
+    settings = _single_settings(built.root)
+    old = factory.make_sql_store(settings)
+    shared = old.shared_file
+    real_reserve = SharedSqliteFile.reserve
+    reached, proceed = threading.Event(), threading.Event()
+    observed, errors = [], []
+
+    def reserve(self, owner):
+        if self is shared:
+            if release_first:
+                reached.set()
+                assert proceed.wait(10)
+            result = real_reserve(self, owner)
+            if not release_first:
+                reached.set()
+                assert proceed.wait(10)
+            return result
+        return real_reserve(self, owner)
+
+    monkeypatch.setattr(SharedSqliteFile, "reserve", reserve)
+
+    def register():
+        try:
+            with factory.hold_single_file(settings):
+                current = _fresh_single_registry[settings.single_sqlite_file]
+                assert not current._closed
+                assert current.connection().execute("SELECT 1").fetchone()[0] == 1
+                observed.append(current)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    worker = threading.Thread(target=register)
+    try:
+        worker.start()
+        assert reached.wait(10)
+        old.close()
+        assert shared._closed is release_first
+    finally:
+        proceed.set()
+        worker.join(timeout=20)
+        old.close()
+    assert not worker.is_alive()
+    assert errors == []
+    assert len(observed) == 1
+    assert (observed[0] is shared) is not release_first
+    assert observed[0]._closed
+    assert observed[0]._users == []
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("failure", ["hold", "constructor"])
+def test_single_reservation_releases_on_error(tmp_path, monkeypatch, _fresh_single_registry, existing, failure):
+    """본문과 생성자 오류는 임시 소유자를 풀고 기존 소유자의 연결을 보존한다."""
+    from opencrab.stores import factory
+
+    built = _authorized_root(tmp_path, monkeypatch)
+    _point_at(monkeypatch, built.root)
+    settings = _single_settings(built.root)
+    old = factory.make_sql_store(settings) if existing else None
+    shared = old.shared_file if old is not None else None
+    conn = shared.connection() if shared is not None else None
+    users = list(shared._users) if shared is not None else []
+
+    def fail(_settings):
+        raise ValueError("injected construction failure")
+
+    try:
+        with pytest.raises(ValueError, match="injected"):
+            if failure == "hold":
+                with factory.hold_single_file(settings):
+                    raise ValueError("injected hold failure")
+            else:
+                monkeypatch.setattr(factory, "_make_kure_embedding_function", fail)
+                factory.make_vector_store(settings)
+        current = _fresh_single_registry[settings.single_sqlite_file]
+        assert current._users == users
+        assert current._closed is not existing
+        if existing:
+            assert current is shared
+            assert shared.connection() is conn
+            assert conn.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        if old is not None:
+            old.close()
+    assert _fresh_single_registry[settings.single_sqlite_file]._closed
+
+
 def test_single_second_call_reuses_open_shared_file(tmp_path, monkeypatch, _fresh_single_registry):
     """T-N4: 열린 객체가 있으면 같은 객체를 쓴다(F-15). write.lock을 쥔 채라도 성공한다(F-21 대조군)."""
     from opencrab.locking import write_lock
