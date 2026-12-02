@@ -442,17 +442,24 @@ def test_a_write_by_any_connection_starts_a_new_generation(tmp_path, lowered):
 
 
 def test_a_warm_query_reads_no_vocabulary_table(tmp_path, lowered):
-    """Negative control: only statements on the two fts5vocab tables are counted."""
+    """Negative control: only statements on the two fts5vocab tables are counted.
+
+    #554: every search reads the first row of the instance table in its serving check.
+    That read does not depend on the query terms, so only that exact statement is left out.
+    """
     store = _store(tmp_path)
     _skewed(store)
     q = "qxrare alpha beta gamma"
     seen: list[str] = []
     store._conn.set_trace_callback(seen.append)
+    probe = f"SELECT 1 FROM {nbm.VINST} LIMIT 1"
 
     def vocab_reads():
         seen.clear()
         _search(store, q, ["pa"], limit=10)
-        return sum(1 for sql in seen if nbm.VINST in sql or nbm.VROW in sql)
+        assert sum(1 for sql in seen if sql.strip() == probe) == 1
+        return sum(1 for sql in seen
+                   if (nbm.VINST in sql or nbm.VROW in sql) and sql.strip() != probe)
 
     counts = [vocab_reads() for _ in range(4)]
     assert counts[0] > 0 and counts[-1] == 0, counts

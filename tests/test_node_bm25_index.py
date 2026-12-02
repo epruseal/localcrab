@@ -15,6 +15,7 @@ import pytest
 from opencrab.ontology import bm25 as bm25_mod
 from opencrab.ontology.bm25 import BM25Index
 from opencrab.ontology.query import HybridQuery
+from opencrab.stores import _node_bm25_cache as cmod
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
@@ -755,4 +756,238 @@ def test_drop_after_drain_before_snapshot_uses_the_memory_path(tmp_path, monkeyp
     hits, warnings = hq._bm25_search_with_warnings("alpha", None, 10, pack_ids=["a"])
     assert [h["node_id"] for h in hits] == ["k"]
     assert not any("unavailable" in w for w in warnings)
+    hq.shutdown_bm25()
+
+
+# ---------------------------------------------------------------------------
+# #554: a ready index that fails a serving check is reported, not served silently
+# ---------------------------------------------------------------------------
+
+
+def _gold_store(tmp_path) -> LocalSQLDocStore:
+    store = _store(tmp_path)
+    store.upsert_node_doc("evidence", "Note", "gold", {"text": "alpha omega", "pack_id": "a"})
+    for i in range(4):
+        store.upsert_node_doc("evidence", "Note", f"d{i}", {"text": f"alpha beta{i}", "pack_id": "a"})
+    assert store.node_bm25_verify()["ok"] is True
+    return store
+
+
+def _damage_structure_record(path: str) -> None:
+    """E2a of scripts/search_faults.py: flip four bytes of the FTS5 structure record."""
+    conn = sqlite3.connect(path)
+    try:
+        table = f"{nbm.FTS}_data"
+        block = conn.execute(f"SELECT block FROM {table} WHERE id=10").fetchone()[0]
+        data = bytearray(block)
+        n = len(data)
+        for pos in (n // 2, n // 3, (2 * n) // 3, 4):
+            if 0 <= pos < n:
+                data[pos] ^= 0xFF
+        conn.execute(f"UPDATE {table} SET block=? WHERE id=10", (bytes(data),))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _gold_key(path: str) -> int:
+    conn = sqlite3.connect(path)
+    try:
+        return int(conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id='gold'").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def _remove_gold_entry(path: str) -> None:
+    """E3i: the DOCS row and the FTS row of the gold document go; stats stay."""
+    key = _gold_key(path)
+    _raw(path, f"DELETE FROM {nbm.FTS} WHERE rowid=?", (key,))
+    _raw(path, f"DELETE FROM {nbm.DOCS} WHERE doc_key=?", (key,))
+
+
+def _remove_gold_docs_row(path: str) -> None:
+    _raw(path, f"DELETE FROM {nbm.DOCS} WHERE doc_key=?", (_gold_key(path),))
+
+
+def _remove_gold_fts_row(path: str) -> None:
+    _raw(path, f"DELETE FROM {nbm.FTS} WHERE rowid=?", (_gold_key(path),))
+
+
+def _add_docs_row(path: str) -> None:
+    """A DOCS row with no FTS row and no node: the index has more rows than the stats."""
+    _raw(path, f"INSERT INTO {nbm.DOCS} VALUES (999999,'evidence','ghost','a',1,'2026-01-01')")
+
+
+def _add_fts_row(path: str) -> None:
+    """An FTS row with no DOCS row: the docsize table has more rows than the stats."""
+    _raw(path, f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES (999999, 'zzghost')")
+
+
+def _remove_stats_row(path: str) -> None:
+    _raw(path, f"DELETE FROM {nbm.STATS}")
+
+
+def _add_row_without_trigger(path: str) -> None:
+    """A doc_nodes row that no trigger recorded: the index never sees it."""
+    _raw(path, f"DROP TRIGGER {nbm.TRIGGERS[0]}")
+    _raw(path, "INSERT INTO doc_nodes VALUES "
+               "('evidence','late','Note','{\"text\":\"alpha omega\",\"pack_id\":\"a\"}','2026-01-01')")
+
+
+# The reopened store either reports the damage the same way or, when the open check of
+# design 5.2 restarts the index at backfill, answers from the memory path.
+_DAMAGE = [
+    pytest.param(_damage_structure_record, "unavailable", id="e2a-structure-record"),
+    pytest.param(_remove_gold_entry, "unavailable", id="e3i-entry-removed"),
+    pytest.param(_remove_gold_docs_row, "unavailable", id="docs-row-removed"),
+    pytest.param(_remove_gold_fts_row, "unavailable", id="fts-row-removed"),
+    pytest.param(_add_docs_row, "unavailable", id="docs-row-added"),
+    pytest.param(_add_fts_row, "unavailable", id="fts-row-added"),
+    pytest.param(_remove_stats_row, "memory", id="stats-row-removed"),
+    pytest.param(_add_row_without_trigger, "memory", id="row-added-without-trigger"),
+]
+
+
+def _assert_unavailable(hq) -> None:
+    # Twice: a search after a checked one must check again (no pass is reused).
+    for _ in range(2):
+        hits, warnings = hq._bm25_search_with_warnings("alpha omega", None, 10, pack_ids=["a"])
+        assert (hits, warnings) == ([], [nbm.UNAVAILABLE_WARNING])
+    per_pack, warnings = hq._bm25_search_per_pack_with_warnings("alpha omega", None, 10, pack_ids=["a"])
+    assert (per_pack, warnings) == ({"a": []}, [nbm.UNAVAILABLE_WARNING])
+
+
+@pytest.fixture(params=["cache-on", "cache-off"])
+def cache_switch(request, monkeypatch):
+    """Run with the #667 posting cache on and off; the store reads the switch when it opens."""
+    if request.param == "cache-off":
+        monkeypatch.setenv(cmod.SWITCH, "0")
+    else:
+        monkeypatch.delenv(cmod.SWITCH, raising=False)
+    return request.param
+
+
+@pytest.mark.parametrize(("damage", "reopened"), _DAMAGE)
+def test_damaged_ready_index_reports_unavailable(tmp_path, damage, reopened, cache_switch):
+    store = _gold_store(tmp_path)
+    path = str(tmp_path / "doc.db")
+    hq = _hybrid(store)
+    hits, warnings = hq._bm25_search_with_warnings("alpha omega", None, 10, pack_ids=["a"])
+    assert hits[0]["node_id"] == "gold" and warnings == []
+    damage(path)
+    assert store.node_bm25_ready()  # the state row still says ready
+    _assert_unavailable(hq)  # the running store
+    hq.shutdown_bm25()
+    assert store.node_bm25_verify()["ok"] is False
+    again = _hybrid(LocalSQLDocStore(path))
+    if reopened == "unavailable":
+        _assert_unavailable(again)
+    else:
+        assert not again._doc_store.node_bm25_ready()
+        hits, warnings = again._bm25_search_with_warnings("alpha omega", None, 10, pack_ids=["a"])
+        assert warnings == []
+        expected = {"gold", "late"} if damage is _add_row_without_trigger else {"gold"}
+        assert {h["node_id"] for h in hits[: len(expected)]} == expected
+    again.shutdown_bm25()
+
+
+def _warm(hq) -> None:
+    hits, warnings = hq._bm25_search_with_warnings("alpha omega", None, 10, pack_ids=["a"])
+    assert hits[0]["node_id"] == "gold" and warnings == []
+
+
+def test_an_open_cursor_does_not_hide_a_damaged_version(tmp_path, cache_switch):
+    """An open SELECT pins an old snapshot while the #667 token already sees the new version."""
+    store = _gold_store(tmp_path)
+    path = str(tmp_path / "doc.db")
+    hq = _hybrid(store)
+    _warm(hq)
+    cursor = store._conn.execute("SELECT node_id FROM doc_nodes")
+    assert cursor.fetchone() is not None
+    assert not store._conn.in_transaction
+    _remove_gold_entry(path)
+    # The cursor keeps the old snapshot, so a clean answer from it is consistent.
+    hits, warnings = hq._bm25_search_with_warnings("alpha omega", None, 10, pack_ids=["a"])
+    assert warnings in ([], [nbm.UNAVAILABLE_WARNING])
+    cursor.close()
+    _assert_unavailable(hq)
+    hq.shutdown_bm25()
+
+
+def test_a_damage_committed_by_the_search_connection_is_reported(tmp_path, cache_switch):
+    """PRAGMA data_version does not change for the connection's own commits."""
+    store = _gold_store(tmp_path)
+    hq = _hybrid(store)
+    _warm(hq)
+    conn = store._conn
+    key = conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id='gold'").fetchone()[0]
+    conn.execute(f"DELETE FROM {nbm.FTS} WHERE rowid=?", (key,))
+    conn.execute(f"DELETE FROM {nbm.DOCS} WHERE doc_key=?", (key,))
+    conn.commit()
+    _assert_unavailable(hq)
+    hq.shutdown_bm25()
+
+
+def test_serving_check_stays_quiet_across_normal_index_states(tmp_path, monkeypatch):
+    """Controls: every state that the store writes passes the serving check."""
+    store = _store(tmp_path)
+    path = str(tmp_path / "doc.db")
+    hq = _hybrid(store)
+
+    def quiet(word: str = "alpha") -> list[str]:
+        hits, warnings = hq._bm25_search_with_warnings(word, None, 10, pack_ids=["a"])
+        assert not any(w.startswith("BM25 coverage unavailable") for w in warnings), warnings
+        return [h["node_id"] for h in hits]
+
+    def search_while_locked(write) -> list[str]:
+        """Search while another connection holds the write lock, so pending rows stay."""
+        other = sqlite3.connect(path, timeout=0)
+        try:
+            write(other)
+            other.commit()
+            other.execute("BEGIN IMMEDIATE")  # the search cannot drain while this lock is held
+            rows = other.execute("SELECT COUNT(*) FROM doc_nodes").fetchone()[0]
+            indexed = other.execute(f"SELECT doc_count FROM {nbm.STATS}").fetchone()[0]
+            assert rows != indexed  # the pending rows make the counts differ
+            hits, warnings = hq._bm25_search_with_warnings("alpha", None, 10, pack_ids=["a"])
+        finally:
+            other.rollback()
+            other.close()
+        assert len(warnings) == 1 and warnings[0].startswith("BM25 coverage pending changes"), warnings
+        return sorted(h["node_id"] for h in hits)
+
+    assert quiet() == []  # empty ready index: no rows, no terms
+    store.upsert_node_doc("evidence", "---", "--", {"text": ""})  # rows without terms only
+    assert store._conn.execute(f"SELECT total_len FROM {nbm.STATS}").fetchone()[0] == 0
+    assert quiet() == []
+    for i in range(3):
+        store.upsert_node_doc("evidence", "Note", f"d{i}", {"text": f"alpha beta{i}", "pack_id": "a"})
+    store.upsert_node_doc("evidence", "Note", "d0", {"text": "alpha gamma", "pack_id": "a"})
+    assert sorted(quiet()) == ["d0", "d1", "d2"]
+    assert store.delete_node_doc("evidence", "--")
+    assert sorted(quiet()) == ["d0", "d1", "d2"]
+    # an outside insert: doc_nodes holds one row more than the stats
+    assert search_while_locked(lambda c: c.execute(
+        "INSERT INTO doc_nodes VALUES "
+        "('evidence','x','Note','{\"text\":\"alpha\",\"pack_id\":\"a\"}','2026-01-01')")) == ["d0", "d1", "d2"]
+    assert sorted(quiet()) == ["d0", "d1", "d2", "x"]  # drained
+    # a store write that fails after the index update: the savepoint rolls the index
+    # change back, the trigger's pending row stays (design 4.4)
+    real_reindex = nbm.reindex_key
+
+    def fail_after_update(*a, **k):
+        real_reindex(*a, **k)
+        raise RuntimeError("injected")
+
+    with monkeypatch.context() as m:
+        m.setattr(nbm, "reindex_key", fail_after_update)
+        store.upsert_node_doc("evidence", "Note", "y", {"text": "alpha", "pack_id": "a"})
+    assert store.node_bm25_status()["pending"] == 1
+    assert search_while_locked(lambda c: None) == ["d0", "d1", "d2", "x"]
+    assert sorted(quiet()) == ["d0", "d1", "d2", "x", "y"]
+    # an outside delete: doc_nodes holds one row less than the stats
+    assert search_while_locked(lambda c: c.execute(
+        "DELETE FROM doc_nodes WHERE node_id='d1'")) == ["d0", "d2", "x", "y"]
+    assert sorted(quiet()) == ["d0", "d2", "x", "y"]
+    assert store.node_bm25_verify()["ok"] is True
     hq.shutdown_bm25()
