@@ -68,6 +68,7 @@ import logging
 import threading
 from collections.abc import Callable
 from contextlib import contextmanager
+from time import monotonic
 from typing import Any
 
 from opencrab.locking import lock_data_dir
@@ -124,13 +125,10 @@ def _write_lock(purpose: str | None = None):
     taken, because a chroma-backed server holds chroma.lock for its whole
     lifetime and takes write.lock repeatedly inside it.
 
-    dispatch_tool inverts that on one path: the FIRST write tool call builds
-    the context inside this lock, and building it takes chroma.lock. The
-    inversion is bounded, not removed -- the chroma side times out
-    (CHROMA_LOCK_TIMEOUT) and releases this lock, and the migration's own
-    write.lock wait is bounded too, so neither side hangs. See
-    scripts/migrate_to_local.py:_migrate_vectors_locked for why removing it
-    structurally is a follow-up rather than part of this change.
+    컨텍스트 초기화 잠금을 먼저 잡아 첫 읽기와 쓰기의 잠금 역전을 막는다(#684).
+    handler는 필요할 때만 컨텍스트를 만든다. 초기화된 읽기는 잠금을 거치지 않는다.
+    초기화 잠금 대기와 write.lock 대기는 WRITE_LOCK_TIMEOUT의 상한을 나눠 쓴다.
+    첫 쓰기가 chroma.lock을 write.lock 뒤에 얻는 기존 순서는 그대로다(#140).
 
     Goes through ``opencrab.locking.write_lock`` rather than calling
     ``file_lock`` directly (#69): a bare ``file_lock("write.lock", ...)``
@@ -151,11 +149,21 @@ def _write_lock(purpose: str | None = None):
     empty.
     """
     from opencrab.config import get_settings
-    from opencrab.locking import write_lock
+    from opencrab.locking import default_lock_wait_timeout, write_lock
     from opencrab.stores.factory import hold_single_file
 
-    with hold_single_file(get_settings()), write_lock(_lock_data_dir(), purpose=purpose):
-        yield
+    timeout = default_lock_wait_timeout()
+    started = monotonic()
+    if not _context_init_lock.acquire(timeout=timeout):
+        raise TimeoutError("write.lock entry timed out at context initialisation lock")
+    try:
+        remaining = max(0.0, timeout - (monotonic() - started))
+        with hold_single_file(get_settings()), write_lock(
+            _lock_data_dir(), purpose=purpose, timeout=remaining,
+        ):
+            yield
+    finally:
+        _context_init_lock.release()
 
 
 def _clean_str(s: str) -> str:
@@ -219,7 +227,8 @@ _context: dict[str, Any] = {}
 #
 # Scope: threads within one process. Cross-process initialisation is a
 # separate concern owned by write.lock / chroma.lock (#140, #141).
-_context_init_lock = threading.Lock()
+# 쓰기 wrapper가 먼저 잡은 잠금에 같은 스레드의 첫 초기화가 다시 진입한다(#684).
+_context_init_lock = threading.RLock()
 
 # The thread currently running the initialisation body, or None. Only ever
 # set while _context_init_lock is held, so "this marker is me" is equivalent
@@ -230,12 +239,9 @@ _context_init_lock = threading.Lock()
 # finished thread's ident, and a reused ident would let an unrelated thread
 # read as the owner. Object identity never collides that way.
 #
-# As a re-entry tripwire it catches SAME-THREAD re-entry only: a factory that
-# calls back into _get_context() on its own thread. No factory does that today
-# (verified across opencrab/), but a plain Lock would turn a future re-entry
-# into a silent deadlock, and an RLock would let the re-entrant call run the
-# factories a second time -- recreating the very duplication this fix exists
-# to remove. Failing fast is the only option that stays diagnosable.
+# 소유자 검사는 같은 스레드의 factory가 _get_context에 다시 진입하면 즉시 거부한다.
+# RLock은 쓰기 wrapper에서 첫 초기화로의 재진입만 허용한다. factory의 재진입까지
+# 허용하면 같은 저장소의 중복 인스턴스를 만들므로 소유자 검사를 유지한다.
 #
 # LIMIT: a factory that hands the work to a CHILD thread and waits for it
 # still deadlocks. The child has a different identity, so it passes the guard
