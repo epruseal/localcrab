@@ -46,12 +46,55 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from opencrab.stores._embedding_utils import l2_normalize
 
 logger = logging.getLogger(__name__)
+
+
+# ── 폴백 사용 기록 (#709) ─────────────────────────────────────────────────
+# 로컬 GGUF 폴백의 벡터는 원격 primary 의 벡터와 약간 다르다. 그래서 폴백이 질의
+# 문장을 임베딩하면 벡터 점수와 순위가 달라질 수 있다. 질의 경로가 그 사실을
+# 응답에 알릴 수 있도록, 한 구간 안에서 이 스레드의 마지막 성공 임베딩 호출을 폴백이
+# 처리했는지 기록한다. 기록은 스레드마다 따로 있어 다른 스레드의 동시 질의가 보거나
+# 바꾸지 못한다.
+_trace_local = threading.local()
+
+
+class FallbackTrace:
+    """``fallback_trace()`` 구간 하나의 기록. ``last_from_fallback`` 은 구간 안의 마지막
+    성공 임베딩 호출을 폴백이 처리했으면 True 다. 성공한 호출이 없으면 False 다."""
+
+    def __init__(self) -> None:
+        self.last_from_fallback = False
+
+
+@contextmanager
+def fallback_trace() -> Iterator[FallbackTrace]:
+    """이 스레드에서 구간 안의 마지막 성공 임베딩 호출을 폴백이 처리했는지 기록한다(#709).
+
+    primary 가 성공하면 False, 폴백이 성공하면 True 로 덮는다. 그래서 앞선 호출이 폴백을
+    썼어도 뒤의 재시도를 primary 가 처리하면 False 가 된다. 임베딩이나 장문 풀링이 예외로
+    끝난 호출은 호출자에게 벡터를 돌려주지 않았으므로 기록을 바꾸지 않는다. 구간이 겹치면
+    가장 안쪽 구간만 기록을 받고, 안쪽 구간이 닫히면 바깥 구간이 다시 받는다. 구간 밖의
+    호출과 다른 스레드의 호출은 기록하지 않는다.
+    """
+    trace = FallbackTrace()
+    previous = getattr(_trace_local, "current", None)
+    _trace_local.current = trace
+    try:
+        yield trace
+    finally:
+        _trace_local.current = previous
+
+
+def _record_backend(from_fallback: bool) -> None:
+    trace = getattr(_trace_local, "current", None)
+    if trace is not None:
+        trace.last_from_fallback = from_fallback
 
 
 def _label(ef: Any, index: int) -> str:
@@ -151,16 +194,19 @@ class ResilientEmbeddingFunction:
     # ChromaDB EmbeddingFunction 프로토콜
     # ------------------------------------------------------------------
 
-    def _embed_chain(self, input: list[str]) -> list[list[float]]:
+    def _embed_chain(self, input: list[str]) -> tuple[list[list[float]], bool]:
         """시도 대상 primary 를 순서대로 시도 → 전부 실패/건너뜀 시 fallback.
 
         시도 대상: 한 번도 실패하지 않았거나 건너뜀 기한이 지난 primary.
         스캔은 _resume 위치부터 시작해 한 바퀴 돈다. 예산은 이미 실패한 적이
         있는 primary(재시도 대상)에만 걸리고, 호출의 첫 시도는 예산 검사를
         받지 않는다. 예산에 걸린 재시도 대상은 건너뛰고 스캔을 계속한다(뒤에
-        한 번도 실패하지 않은 primary 가 있을 수 있다)."""
+        한 번도 실패하지 않은 primary 가 있을 수 있다).
+
+        반환값은 (벡터 목록, 폴백이 처리했는지)다. 폴백 기록(#709)은 공개 호출이
+        풀링까지 끝낸 뒤 ``__call__`` 이 남긴다."""
         if not input:
-            return []
+            return [], False
 
         count = len(self._primaries)
         t0 = self._clock()
@@ -199,7 +245,7 @@ class ResilientEmbeddingFunction:
                 self._unhealthy_until[i] = 0.0
                 # 건너뛴 재시도 대상이 있으면 성공해도 그 차례를 남긴다.
                 self._resume = 0 if first_skipped is None else first_skipped
-            return out
+            return out, False
 
         with self._state_lock:
             self._resume = 0 if first_skipped is None else first_skipped
@@ -213,7 +259,7 @@ class ResilientEmbeddingFunction:
             )
         else:
             logger.info("임베딩 폴백: 로컬 GGUF (모든 primary 장애 또는 unhealthy)")
-        return self._fallback(input)
+        return self._fallback(input), True
 
     @property
     def fallback_calls(self) -> int:
@@ -237,9 +283,10 @@ class ResilientEmbeddingFunction:
             spans.append((len(expanded), len(expanded) + len(ws)))
             expanded.extend(ws)
 
-        vecs = self._embed_chain(expanded)
+        vecs, from_fallback = self._embed_chain(expanded)
 
         if len(expanded) == len(input):
+            _record_backend(from_fallback)
             return vecs
         out: list[list[float]] = []
         for a, b in spans:
@@ -250,6 +297,8 @@ class ResilientEmbeddingFunction:
                 dim = len(vecs[a])
                 pooled = [sum(vecs[j][k] for j in range(a, b)) / n for k in range(dim)]
                 out.append(l2_normalize(pooled))
+        # #709: 풀링이 예외로 끝나면 이 줄에 닿지 않아 기록이 바뀌지 않는다.
+        _record_backend(from_fallback)
         return out
 
     def name(self) -> str:
