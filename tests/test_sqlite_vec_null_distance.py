@@ -220,6 +220,42 @@ def test_float32_cosine_null_uses_actual_knn_distance(opened, temporary):
     assert [row["id"] for row in store._ann_refine_exact(Q, ["zero", "near"])] == ["near"]
 
 
+@pytest.mark.parametrize("temporary", [False, True])
+@pytest.mark.parametrize("metric", ["cosine", "l2"])
+def test_distance_probe_batches_unique_ids_across_the_cap(opened, monkeypatch, temporary, metric):
+    monkeypatch.setattr(f"{VEC_MODULE}._VEC0_K_MAX", 2)
+    store = opened("batches")
+    if temporary:
+        ddl = store._create_table_sql().replace(
+            f"IF NOT EXISTS {store._table}", f"IF NOT EXISTS temp.{store._table}", 1,
+        )
+    else:
+        store._conn.execute(f"DROP TABLE {store._table}")
+        ddl = store._create_table_sql()
+    store._conn.execute(ddl.replace("embedding float[", "embedding float32[").replace(
+        "distance_metric=cosine", f"distance_metric={metric}",
+    ))
+    ids = ["z0", "n0", "z1", "n1", "z2"]
+    for index, rid in enumerate(ids):
+        vec = ZERO if index % 2 == 0 else Q
+        store._conn.execute(store._insert_sql(), store._insert_params(rid, rid, {}, vec))
+    store._conn.commit()
+    queries = []
+    store._conn.set_trace_callback(
+        lambda sql: queries.append(sql) if sql.startswith("SELECT distance, node_id") else None,
+    )
+    try:
+        distances = store._knn_distances(Q, ids + ids)
+    finally:
+        store._conn.set_trace_callback(None)
+    assert len(queries) == 3
+    assert set(distances) == set(ids)
+    assert all(distances[rid] == 0.0 for rid in ["n0", "n1"])
+    assert all(distances[rid] == (None if metric == "cosine" else 1.0) for rid in ["z0", "z1", "z2"])
+    with pytest.raises(sqlite3.DatabaseError, match="cannot confirm KNN distance"):
+        store._knn_distances(Q, [*ids, "missing"])
+
+
 def test_distance_probe_requires_the_requested_row(opened):
     store = opened("probe")
     with pytest.raises(sqlite3.DatabaseError, match="cannot confirm KNN distance"):

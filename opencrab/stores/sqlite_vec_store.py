@@ -1181,16 +1181,18 @@ class SqliteVecStore(_SqliteConnMixin):
         """요청 ID의 실제 KNN 거리를 읽는다. NULL을 제외하는 조건은 넣지 않는다."""
         distances = {}
         qser = self._serialize(qvec)
-        for node_id in ids:
+        unique_ids = list(dict.fromkeys(ids))
+        for start in range(0, len(unique_ids), _VEC0_K_MAX):
+            batch = unique_ids[start:start + _VEC0_K_MAX]
             rows = self._conn.execute(
                 f"SELECT distance, node_id FROM {self._table}"  # noqa: S608
-                " WHERE embedding MATCH ? AND k = 1"
+                " WHERE embedding MATCH ? AND k = ?"
                 " AND node_id IN (SELECT value FROM json_each(?)) ORDER BY distance",
-                [qser, json.dumps([node_id])],
+                [qser, len(batch), json.dumps(batch)],
             ).fetchall()
-            if len(rows) != 1 or rows[0]["node_id"] != node_id:
+            if len(rows) != len(batch) or {row["node_id"] for row in rows} != set(batch):
                 raise sqlite3.DatabaseError("cannot confirm KNN distance of the requested id")
-            distances[node_id] = rows[0]["distance"]
+            distances.update((row["node_id"], row["distance"]) for row in rows)
         return distances
 
     def _knn_matching(
