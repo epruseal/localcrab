@@ -657,6 +657,48 @@ def test_single_owner_survives_release_after_open(tmp_path, monkeypatch, _fresh_
     assert shared._users == []
 
 
+def test_single_new_object_is_reserved_before_publication(tmp_path, monkeypatch, _fresh_single_registry):
+    """새 객체 공개 직후 다른 hold가 끝나도 첫 hold의 등록이 성공한다."""
+    from opencrab.stores import factory
+
+    built = _authorized_root(tmp_path, monkeypatch)
+    _point_at(monkeypatch, built.root)
+    settings = _single_settings(built.root)
+    real_open = factory._open_single_file
+    nested = False
+    seen = []
+
+    def open_then_hold(*args, **kwargs):
+        nonlocal nested
+        shared = real_open(*args, **kwargs)
+        if not nested:
+            nested = True
+            errors = []
+
+            def hold():
+                try:
+                    with factory.hold_single_file(settings):
+                        seen.append(shared)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            worker = threading.Thread(target=hold)
+            worker.start()
+            worker.join(timeout=10)
+            assert not worker.is_alive()
+            assert errors == []
+        return shared
+
+    monkeypatch.setattr(factory, "_open_single_file", open_then_hold)
+    with factory.hold_single_file(settings):
+        shared = _fresh_single_registry[settings.single_sqlite_file]
+        assert seen == [shared]
+        assert not shared._closed
+        assert shared.connection().execute("SELECT 1").fetchone()[0] == 1
+    assert shared._closed
+    assert shared._users == []
+
+
 @pytest.mark.parametrize("release_first", [False, True])
 def test_single_reservation_competes_with_last_release(tmp_path, monkeypatch, _fresh_single_registry, release_first):
     """임시 등록과 마지막 해제의 양쪽 순서에서 열린 객체를 반환한다."""
