@@ -31,6 +31,8 @@ _ADMIN_TOOL_NAMES = {"schema_pack_install", "schema_pack_uninstall", "harness_pr
 # Base-measured literal (design v4 §4.4): substring "pack", local view.
 # Name-match group first (catalog order), then description-only group
 # (catalog order). tool_search's own description deliberately avoids "pack".
+# ontology_query joins the description group because its description states
+# the pack_family behavior for clients (#585).
 _PACK_QUERY_EXPECTED = [
     "content_pack_list",
     "schema_pack_list",
@@ -41,6 +43,7 @@ _PACK_QUERY_EXPECTED = [
     "pack_publish",
     "pack_fork",
     "pack_diagnose_residue",
+    "ontology_query",
     "ontology_list_nodes",
     "ontology_list_edges",
     "harness_promotion_apply",
