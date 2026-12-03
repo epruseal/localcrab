@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -628,8 +629,10 @@ def test_independent_oracle_detects_both_event_edges_bypass():
     assert calls.count("query") != sum(e["kind"] == "start" and e["operation"] == "query" for e in bypass.events)
 
 
-def _generate_corpus(source, corpus):
+def _generate_corpus(source, corpus, *, temp=None):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(source))
+    if temp is not None:
+        env["TMPDIR"] = str(temp)
     result = subprocess.run([sys.executable, "-B", str(source / "scripts/search_corpus.py"),
                              "generate", "--preset", "S0", "--seed", "542", "--out", str(corpus)],
                             cwd=source, env=env, capture_output=True, text=True, timeout=300)
@@ -700,6 +703,39 @@ def test_actual_harness_active_disabled_s0(tmp_path, monkeypatch):
     assert [q["legs"] for q in reports[0]["queries"]] == [q["legs"] for q in reports[1]["queries"]]
 
 
+@pytest.fixture(scope="module")
+def _completed_s0(tmp_path_factory):
+    from scripts import search_baseline as h
+    from scripts.search_corpus import manifest_digest
+
+    source = tmp_path_factory.mktemp("trace-s0")
+    corpus, work, temp = (source / name for name in ("corpus", "work", "temp"))
+    temp.mkdir()
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(temp))
+    _generate_corpus(root, corpus, temp=temp)
+    result = subprocess.run(
+        [sys.executable, "-B", str(root / "scripts/search_baseline.py"),
+         "load", "--corpus", str(corpus), "--work", str(work)],
+        cwd=root, env=env, capture_output=True, text=True, timeout=300,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    marker = json.loads((work / "load-complete.json").read_text())
+    expected = h.expected_state(corpus)
+    observed, problems = h.observed_state(work)
+    assert marker["manifest_digest"] == manifest_digest(corpus)
+    assert marker["expected"] == expected == observed and not problems
+    return source
+
+
+@pytest.fixture
+def _s0_copy(tmp_path, _completed_s0):
+    corpus, work = tmp_path / "corpus", tmp_path / "work"
+    shutil.copytree(_completed_s0 / "corpus", corpus)
+    shutil.copytree(_completed_s0 / "work", work)
+    return corpus, work
+
+
 @pytest.mark.parametrize("stage,exc_type", [
     ("pre_request", RuntimeError),
     ("pre_request", asyncio.CancelledError),
@@ -710,13 +746,11 @@ def test_actual_harness_active_disabled_s0(tmp_path, monkeypatch):
     ("consume", RuntimeError),
     ("consume", asyncio.CancelledError),
 ])
-def test_harness_attempt_failure_ledger(tmp_path, monkeypatch, stage, exc_type):
+def test_harness_attempt_failure_ledger(tmp_path, monkeypatch, stage, exc_type, _s0_copy):
     from scripts import search_baseline as h
 
     _harness_paths(tmp_path, monkeypatch)
-    corpus, work = tmp_path / "corpus", tmp_path / "work"
-    _generate_corpus(Path(__file__).resolve().parents[1], corpus)
-    assert h.cmd_load(corpus, work) == 0
+    corpus, work = _s0_copy
     args = SimpleNamespace(corpus=str(corpus), work=str(work), run_dir=str(tmp_path / "run"),
                            out=str(tmp_path / "report.json"), config="default", repeats=1,
                            fresh_timeout=3., concurrent_seconds=.2, concurrent_rate=5.)
@@ -841,14 +875,12 @@ def test_harness_attempt_failure_ledger(tmp_path, monkeypatch, stage, exc_type):
 
 @pytest.mark.parametrize("body_type", [RuntimeError, asyncio.CancelledError, SystemExit])
 @pytest.mark.parametrize("clock_type", [RuntimeError, asyncio.CancelledError])
-def test_request_error_clock_preserves_identity_and_cleanup(tmp_path, monkeypatch, body_type, clock_type):
+def test_request_error_clock_preserves_identity_and_cleanup(tmp_path, monkeypatch, body_type, clock_type, _s0_copy):
     from opencrab.services import pack_selection
     from scripts import search_baseline as h
 
     _harness_paths(tmp_path, monkeypatch)
-    corpus, work = tmp_path / "corpus", tmp_path / "work"
-    _generate_corpus(Path(__file__).resolve().parents[1], corpus)
-    assert h.cmd_load(corpus, work) == 0
+    corpus, work = _s0_copy
     args = SimpleNamespace(corpus=str(corpus), work=str(work), run_dir=str(tmp_path / "run"),
                            out=str(tmp_path / "report.json"), config="default", repeats=1,
                            fresh_timeout=3., concurrent_seconds=.2, concurrent_rate=5.,
@@ -895,13 +927,11 @@ def test_request_error_clock_preserves_identity_and_cleanup(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("failure_type", [SystemExit, asyncio.CancelledError])
-def test_writer_baseexception_rejects_lifecycle(tmp_path, monkeypatch, failure_type):
+def test_writer_baseexception_rejects_lifecycle(tmp_path, monkeypatch, failure_type, _s0_copy):
     from scripts import search_baseline as h
 
     _harness_paths(tmp_path, monkeypatch)
-    corpus, work = tmp_path / "corpus", tmp_path / "work"
-    _generate_corpus(Path(__file__).resolve().parents[1], corpus)
-    assert h.cmd_load(corpus, work) == 0
+    corpus, work = _s0_copy
     args = SimpleNamespace(corpus=str(corpus), work=str(work), run_dir=str(tmp_path / "run"),
                            out=str(tmp_path / "report.json"), config="default", repeats=1,
                            fresh_timeout=3., concurrent_seconds=.2, concurrent_rate=5.,
@@ -929,13 +959,11 @@ def test_writer_baseexception_rejects_lifecycle(tmp_path, monkeypatch, failure_t
 
 
 
-def test_writer_record_failure_prevents_success(tmp_path, monkeypatch):
+def test_writer_record_failure_prevents_success(tmp_path, monkeypatch, _s0_copy):
     from scripts import search_baseline as h
 
     _harness_paths(tmp_path, monkeypatch)
-    corpus, work = tmp_path / "corpus", tmp_path / "work"
-    _generate_corpus(Path(__file__).resolve().parents[1], corpus)
-    assert h.cmd_load(corpus, work) == 0
+    corpus, work = _s0_copy
     class FailingWriterState(dict):
         def __setitem__(self, key, value):
             if key == "completed":
@@ -953,13 +981,11 @@ def test_writer_record_failure_prevents_success(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("stage", ["start", "join"])
-def test_writer_partial_start_and_join_cancellation(tmp_path, monkeypatch, stage):
+def test_writer_partial_start_and_join_cancellation(tmp_path, monkeypatch, stage, _s0_copy):
     from scripts import search_baseline as h
 
     _harness_paths(tmp_path, monkeypatch)
-    corpus, work = tmp_path / "corpus", tmp_path / "work"
-    _generate_corpus(Path(__file__).resolve().parents[1], corpus)
-    assert h.cmd_load(corpus, work) == 0
+    corpus, work = _s0_copy
     args = SimpleNamespace(corpus=str(corpus), work=str(work), run_dir=str(tmp_path / "run"),
                            out=str(tmp_path / "report.json"), config="default", repeats=1,
                            fresh_timeout=3., concurrent_seconds=.2, concurrent_rate=5.,
@@ -995,13 +1021,11 @@ def test_writer_partial_start_and_join_cancellation(tmp_path, monkeypatch, stage
     assert not h.lifecycle_observe(owner)
 
 
-def test_harness_writer_error_keeps_report_and_joins(tmp_path, monkeypatch):
+def test_harness_writer_error_keeps_report_and_joins(tmp_path, monkeypatch, _s0_copy):
     from scripts import search_baseline as h
 
     _harness_paths(tmp_path, monkeypatch)
-    corpus, work = tmp_path / "corpus", tmp_path / "work"
-    _generate_corpus(Path(__file__).resolve().parents[1], corpus)
-    assert h.cmd_load(corpus, work) == 0
+    corpus, work = _s0_copy
     args = SimpleNamespace(corpus=str(corpus), work=str(work), run_dir=str(tmp_path / "run"),
                            out=str(tmp_path / "report.json"), config="default", repeats=1,
                            fresh_timeout=3., concurrent_seconds=.2, concurrent_rate=5.)
@@ -1027,13 +1051,11 @@ def test_harness_writer_error_keeps_report_and_joins(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("exc_type", [None, RuntimeError, asyncio.CancelledError])
-def test_concurrent_metric_oracle(tmp_path, monkeypatch, exc_type):
+def test_concurrent_metric_oracle(tmp_path, monkeypatch, exc_type, _s0_copy):
     from scripts import search_baseline as h
 
     _harness_paths(tmp_path, monkeypatch)
-    corpus, work = tmp_path / "corpus", tmp_path / "work"
-    _generate_corpus(Path(__file__).resolve().parents[1], corpus)
-    assert h.cmd_load(corpus, work) == 0
+    corpus, work = _s0_copy
     args = SimpleNamespace(corpus=str(corpus), work=str(work), run_dir=str(tmp_path / "run"),
                            out=str(tmp_path / "report.json"), config="default", repeats=1,
                            fresh_timeout=3., concurrent_seconds=2., concurrent_rate=5.)
@@ -1110,14 +1132,12 @@ def test_concurrent_metric_oracle(tmp_path, monkeypatch, exc_type):
 
 
 @pytest.mark.parametrize("exc_type", [RuntimeError, asyncio.CancelledError])
-def test_harness_concurrent_failure_joins_writer(tmp_path, monkeypatch, exc_type):
+def test_harness_concurrent_failure_joins_writer(tmp_path, monkeypatch, exc_type, _s0_copy):
     from opencrab.services import pack_selection
     from scripts import search_baseline as h
 
     _harness_paths(tmp_path, monkeypatch)
-    corpus, work = tmp_path / "corpus", tmp_path / "work"
-    _generate_corpus(Path(__file__).resolve().parents[1], corpus)
-    assert h.cmd_load(corpus, work) == 0
+    corpus, work = _s0_copy
     args = SimpleNamespace(corpus=str(corpus), work=str(work), run_dir=str(tmp_path / "run"),
                            out=str(tmp_path / "report.json"), config="default", repeats=1,
                            fresh_timeout=3., concurrent_seconds=2., concurrent_rate=5.)

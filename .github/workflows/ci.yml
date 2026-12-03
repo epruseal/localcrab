@@ -80,4 +80,13 @@ jobs:
           export OPENCRAB_ISSUE80_NEO4J_CAPABILITY_FILE="$capability_file"
           export OPENCRAB_ISSUE80_NEO4J_DISPOSABLE=1
           export OPENCRAB_ISSUE80_SERVICE_APPLY=1
-          pytest -q --cov=opencrab -o addopts=''
+          pytest -q --cov=opencrab -o addopts='' --durations=30 --junitxml=.pytest_cache/pytest-results.xml
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-results
+          path: .pytest_cache/pytest-results.xml
+          include-hidden-files: true
+          if-no-files-found: warn
