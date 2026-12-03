@@ -1094,11 +1094,11 @@ def _set_source_metadata(env, source_id, raw):
 
 
 def _source_and_slot(env, source_id):
-    """원본 행(본문, 메타데이터)과 슬롯 행 전체를 낸다. 실행 전후 내용이 같은지 비교한다."""
+    """원본과 슬롯의 전 열을 낸다. 실행 전후 내용이 같은지 비교한다."""
     from tests.test_single_incremental_load import _connection
 
     with sqlite3.connect(env.paths["doc"]) as conn:
-        source = conn.execute("SELECT text, metadata FROM doc_sources WHERE source_id=?",
+        source = conn.execute("SELECT * FROM doc_sources WHERE source_id=?",
                               (source_id,)).fetchall()
     with _connection(env.paths["vec"]) as conn:
         slot = conn.execute("SELECT * FROM vectors_kure WHERE node_id=?", (source_id,)).fetchall()
@@ -1123,10 +1123,9 @@ _SOURCE_CHANGES = {
 @pytest.mark.parametrize("layout", _LAYOUTS)
 def test_chunk_source_whose_owner_changed_after_the_snapshot_keeps_source_and_slot(
         tmp_path, monkeypatch, layout, change):
-    """스냅샷 뒤 소유가 바뀌거나 판정할 수 없게 된 청크 원본은 원본과 슬롯이 변하지 않고 첫 쓰기 전에 보류 경고가 나온다.
+    """소유가 바뀐 원본은 보존한다. 정상 다른 팩 원본이면 요청 팩 슬롯만 회수한다.
 
-    다음 실행도 원본과 슬롯을 바꾸지 않는다. 다른 팩 소유가 된 원본은 다음 스냅샷의 청크 후보가 아니고 벡터
-    고아 후보로만 들어오므로 경고 없이 남는다. 소유가 요청 팩으로 돌아오면 종전대로 원본과 슬롯을 지운다.
+    해석 불명 원본은 슬롯도 보존한다. 원본 소유가 돌아오면 다음 마감이 원본을 지운다.
     """
     raw, reason, again_reasons = _SOURCE_CHANGES[change]
     env = _Env(layout, tmp_path / layout, monkeypatch)
@@ -1145,17 +1144,18 @@ def test_chunk_source_whose_owner_changed_after_the_snapshot_keeps_source_and_sl
         assert _hold_warnings(events, "c3") == [f"마감 보류({PACK}) chunk/c3 reason={reason}"], events
         assert _reasons(events, "c3") == [reason], events
         _assert_warning_precedes_writes(events, "c3", reason, "c8")
-        assert not [e for e in events if e[0] == "write" and "c3" in repr(e[2])], (
-            f"보류한 원본에 쓰기를 시도했다: {events}")
-        assert _source_and_slot(env, "c3") == kept, "보류한 원본이나 슬롯이 바뀌었다"
+        assert not [e for e in events if e[0] == "write" and e[1] == "docs.delete_sources_with_state"
+                    and "c3" in repr(e[2])], f"보류한 원본에 쓰기를 시도했다: {events}"
+        expected = (kept[0], []) if change == "foreign" else kept
+        assert _source_and_slot(env, "c3") == expected, "원본 보존이나 슬롯 소유 판정이 어긋났다"
         assert "c8" not in (_source_ids(env) | _vector_ids(env)), "정상 청크를 지우지 않았다"
         assert _ownerless(env) == set(), f"소유 행 없는 벡터가 생겼다: {_ownerless(env)}"
-        assert (res["chunk_del"], res["vec_orphan_del"]) == (1, 1), res
+        assert (res["chunk_del"], res["vec_orphan_del"]) == (1, 2 if change == "foreign" else 1), res
 
         events, handler = _capture(env)
         _run_logged(env, _live(env), nodes, chunks, events, handler)
         assert _reasons(events, "c3") == again_reasons, events
-        assert _source_and_slot(env, "c3") == kept, "다음 실행이 원본이나 슬롯을 바꿨다"
+        assert _source_and_slot(env, "c3") == expected, "다음 실행이 원본이나 슬롯을 바꿨다"
 
         _set_source_metadata(env, "c3", json.dumps({"pack_id": PACK}))
         events, handler = _capture(env)
@@ -1168,11 +1168,8 @@ def test_chunk_source_whose_owner_changed_after_the_snapshot_keeps_source_and_sl
 
 
 @pytest.mark.parametrize("layout", _LAYOUTS)
-def test_shared_id_node_is_deleted_while_its_moved_chunk_source_keeps_the_slot(tmp_path, monkeypatch, layout):
-    """공유 id 의 노드와 청크가 함께 입력에서 빠지고 원본 소유만 바뀌면 그래프 노드와 doc 행만 지운다.
-
-    슬롯은 남는 청크 원본을 따라 남는다.
-    """
+def test_shared_id_node_and_owned_slot_are_deleted_while_foreign_source_is_kept(tmp_path, monkeypatch, layout):
+    """다른 팩 원본은 남기고 입력에서 빠진 요청 팩 노드와 슬롯은 지운다."""
     env = _Env(layout, tmp_path / layout, monkeypatch)
     try:
         env.run(*_FIRST, env.d / "initial")
@@ -1187,7 +1184,7 @@ def test_shared_id_node_is_deleted_while_its_moved_chunk_source_keeps_the_slot(t
         assert _hold_warnings(events, "n4") == [f"마감 보류({PACK}) chunk/n4 reason=owner_conflict"], events
         assert _reasons(events, "n4") == ["owner_conflict"], events
         assert "n4" not in _graph_ids(env) and _doc_spaces(env, "n4") == set(), "빠진 노드를 지우지 않았다"
-        assert _source_and_slot(env, "n4") == kept, "남는 청크 원본이나 그 슬롯이 바뀌었다"
+        assert _source_and_slot(env, "n4") == (kept[0], []), "다른 팩 원본 보존이나 요청 팩 슬롯 회수가 어긋났다"
         assert _ownerless(env) == set(), f"소유 행 없는 벡터가 생겼다: {_ownerless(env)}"
     finally:
         env.close()
@@ -1303,3 +1300,260 @@ def test_source_hold_reads_pg_jsonb_types_with_the_owner_predicate():
         with engine.begin() as conn:
             conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         engine.dispose()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+@pytest.mark.parametrize("slot", ["owned", "foreign", "mismatch", "lookup_failed", "delete_failed", "crash"])
+def test_foreign_graph_does_not_keep_owned_stale_chunk_slot(tmp_path, monkeypatch, layout, slot):
+    """다른 팩 그래프를 보존하고 현재 요청 팩 소유 슬롯만 회수한다."""
+    from tests.test_single_incremental_load import _connection
+
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _seed_write(env, lambda: env.docs.upsert_source("o1", "shared chunk", {"pack_id": PACK}))
+        _seed_write(env, lambda: env.vec.upsert_texts(["shared chunk"], [{"pack_id": PACK}], ["o1"]))
+        live = _live(env)
+        nodes, chunks = set(live["nodes"]), set(live["chunks"]) - {"o1"}
+        if slot in ("foreign", "mismatch"):
+            with _connection(env.paths["vec"]) as conn:
+                metadata = {"pack_id": OTHER if slot == "foreign" else PACK}
+                row = conn.execute(
+                    "SELECT embedding, document FROM vectors_kure WHERE node_id='o1'").fetchone()
+                conn.execute("DELETE FROM vectors_kure WHERE node_id='o1'")
+                conn.execute(
+                    "INSERT INTO vectors_kure(node_id,pack_id,embedding,document,metadata) VALUES(?,?,?,?,?)",
+                    ("o1", OTHER, row[0], row[1], json.dumps(metadata)))
+                conn.commit()
+        with sqlite3.connect(env.paths["graph"]) as conn:
+            graph_before = conn.execute("SELECT * FROM graph_nodes WHERE node_id='o1'").fetchall()
+        before = _source_and_slot(env, "o1")
+        owners, delete = env.vec._slot_owners, env.vec.delete
+        class Interrupted(BaseException):
+            pass
+        def lookup(conn, ids):
+            if slot == "lookup_failed" and "o1" in ids:
+                raise RuntimeError("injected owner lookup failure")
+            return owners(conn, ids)
+        def remove(ids):
+            if "o1" in ids and slot == "delete_failed":
+                raise RuntimeError("injected vector delete failure")
+            result = delete(ids)
+            if "o1" in ids and slot == "crash":
+                raise Interrupted()
+            return result
+        with monkeypatch.context() as inject:
+            inject.setattr(env.vec, "_slot_owners", lookup)
+            inject.setattr(env.vec, "delete", remove)
+            if slot == "crash":
+                with pytest.raises(Interrupted):
+                    _finalize(env, live, nodes, chunks)
+            else:
+                _finalize(env, live, nodes, chunks)
+        with sqlite3.connect(env.paths["graph"]) as conn:
+            assert conn.execute("SELECT * FROM graph_nodes WHERE node_id='o1'").fetchall() == graph_before
+        after = _source_and_slot(env, "o1")
+        if slot in ("lookup_failed", "delete_failed", "crash"):
+            assert after[0] == before[0], "미확인 벡터의 원본을 지웠다"
+        else:
+            assert after[0] == [], "지울 청크 원본이 남았다"
+        if slot in ("foreign", "mismatch"):
+            assert after[1] == before[1], "다른 팩 슬롯을 지웠다"
+        elif slot in ("lookup_failed", "delete_failed"):
+            assert after[1] == before[1], "실패한 슬롯이 바뀌었다"
+        elif slot == "owned":
+            assert after[1] == [], "요청 팩 낡은 슬롯이 남았다"
+        _finalize(env, _live(env), nodes, chunks)
+        final = _source_and_slot(env, "o1")
+        assert final[0] == []
+        assert final[1] == (before[1] if slot in ("foreign", "mismatch") else [])
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_foreign_source_without_graph_keeps_a_remaining_doc_anchor_slot(tmp_path, monkeypatch, layout):
+    """그래프가 없어도 요청 팩 doc 앵커는 슬롯을 보호한다."""
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _set_doc_props(env, "n4", created_by="title-backfill")
+        _take_node_row(env, "n4")
+        _seed_write(env, lambda: env.docs.upsert_source("n4", "foreign source", {"pack_id": PACK}))
+        _set_source_metadata(env, "n4", json.dumps({"pack_id": OTHER}))
+        kept = _source_and_slot(env, "n4")
+        live = _live(env)
+        _finalize(env, live, set(live["nodes"]), set(live["chunks"]))
+        assert _source_and_slot(env, "n4") == kept
+        assert _doc_spaces(env, "n4") == {"resource"}
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("owner", [PACK, OTHER])
+@pytest.mark.parametrize("deletion", ["normal", "silent_partial", "recheck_failed"])
+def test_shared_slot_chroma_uses_one_lock_and_preserves_foreign_slot(tmp_path, monkeypatch, owner, deletion):
+    """Chroma 후보 조회와 원시 삭제는 같은 잠금을 한 번만 잡는다."""
+    from tests.test_pack_load import _FakeChromaCollection
+
+    class Lock:
+        depth = 0
+        def __enter__(self):
+            assert self.depth == 0, "비재진입 잠금을 다시 잡았다"
+            self.depth += 1
+        def __exit__(self, *args):
+            self.depth -= 1
+    class Collection(_FakeChromaCollection):
+        def get(self, ids=None, where=None, include=None):
+            if ids is not None:
+                assert lock.depth == 1
+                if deletion == "recheck_failed" and self.delete_calls:
+                    raise RuntimeError("injected confirmation failure")
+                ids = [i for i in ids if self._rows.get(i) == (where or {}).get("pack_id")]
+            return super().get(ids=ids, where=where, include=include)
+        def delete(self, ids):
+            assert lock.depth == 1
+            return super().delete(ids)
+    class Vec:
+        available = True
+        def delete(self, ids):
+            raise AssertionError("잠금 안에서 공개 delete를 부르면 안 된다")
+    env = _Env("five", tmp_path / "five", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _seed_write(env, lambda: env.docs.upsert_source("o1", "shared chunk", {"pack_id": PACK}))
+        live = _live(env)
+        lock = Lock()
+        vec = Vec()
+        vec._lock = lock
+        vec._collection = Collection({"o1": owner, "oc1": OTHER})
+        if deletion == "silent_partial":
+            vec._collection.lossy_delete_ids.add("o1")
+        live["vec_ids"] = {"o1"} if owner == PACK else set()
+        result = _finalize(env, live, set(live["nodes"]), set(live["chunks"]) - {"o1"}, vec=vec)
+        unconfirmed = owner == PACK and deletion != "normal"
+        assert ("o1" in vec._collection._rows) == (owner == OTHER or deletion == "silent_partial")
+        assert ("o1" in _source_ids(env)) == unconfirmed, "미확인 삭제의 원본 보류가 어긋났다"
+        assert result["vec_orphan_del"] == int(owner == PACK and deletion == "normal")
+        assert result["chunk_del"] == int(not unconfirmed)
+        assert vec._collection._rows["oc1"] == OTHER
+        assert "o1" in _graph_ids(env)
+    finally:
+        env.close()
+
+
+def test_shared_vector_pg_distinguishes_foreign_objects_from_string_scalars():
+    """PG 정상 다른 팩 객체만 슬롯 회수를 허용한다."""
+    import os
+    import uuid
+
+    from sqlalchemy import create_engine, text
+
+    from opencrab.stores._pg_url import normalize_pg_url
+    from opencrab.stores.pg_doc_store import PgDocStore
+    from opencrab.stores.pg_graph_store import PGGraphStore
+
+    url = os.environ.get("OPENCRAB_PG_TEST_URL")
+    if not url:
+        pytest.skip("OPENCRAB_PG_TEST_URL not set; PG store tests skipped")
+    engine = create_engine(normalize_pg_url(url))
+    schema = f"t{uuid.uuid4().hex[:12]}_744"
+    graph, docs = PGGraphStore(engine, schema=schema), PgDocStore(engine, schema=schema)
+    objects = {"object": {"pack_id": OTHER}, "string": json.dumps({"pack_id": OTHER}), "unowned": {}}
+    try:
+        with engine.begin() as conn:
+            for suffix, props in objects.items():
+                for prefix in ("g", "s"):
+                    node_id = prefix + suffix
+                    if prefix == "g":
+                        conn.execute(text(
+                            f'INSERT INTO "{schema}".graph_nodes(node_type,node_id,space_id,properties) '
+                            "VALUES ('Document',:id,'resource',CAST(:raw AS jsonb))"),
+                            {"id": node_id, "raw": json.dumps(props)})
+                    else:
+                        conn.execute(text(
+                            f'INSERT INTO "{schema}".doc_sources(source_id,text,metadata,ingested_at) '
+                            "VALUES (:id,'',CAST(:raw AS jsonb),now())"),
+                            {"id": node_id, "raw": json.dumps(props)})
+        ids = {prefix + suffix for prefix in ("g", "s") for suffix in objects}
+        reclaim = pack_load._finalize_shared_vector_ids(graph, docs, PACK, ids, set(),
+                                                       {"s" + suffix for suffix in objects})
+        assert reclaim == {"gobject", "sobject"}
+    finally:
+        graph.close()
+        docs.close()
+        with engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        engine.dispose()
+
+
+def test_shared_vector_pg_deletes_normal_target_and_keeps_scalar_target(tmp_path, monkeypatch):
+    """실제 PG 삭제 단계는 정상 객체 슬롯만 지우고 문자열 스칼라 슬롯은 남긴다."""
+    import os
+    from contextlib import nullcontext
+
+    from sqlalchemy import create_engine, text
+
+    from opencrab.stores._pg_url import normalize_pg_url
+    from opencrab.stores._sql_dialect import POSTGRES
+    from opencrab.stores.pg_vector_store import PgVectorStore
+
+    url = os.environ.get("OPENCRAB_PG_TEST_URL")
+    if not url:
+        pytest.skip("OPENCRAB_PG_TEST_URL not set; PG store tests skipped")
+    engine = create_engine(normalize_pg_url(url))
+    env = _Env("five", tmp_path / "registry", monkeypatch)
+    class EndVectorStage(BaseException):
+        pass
+    with engine.connect() as conn:
+        class Reader:
+            _dialect = POSTGRES
+            _table = staticmethod(lambda name: "pg_temp." + name)
+            _row_get = staticmethod(lambda row, key: row._mapping[key])
+            def _fetch_all(self, statement, params):
+                return conn.execute(text(statement), params).all()
+            def _fetch_one(self, statement, params):
+                return conn.execute(text(statement), params).first()
+            def _exec_write(self, *args):
+                raise AssertionError("unexpected document write")
+            def delete_node(self, *args):
+                raise EndVectorStage()
+            delete_edge = _exec_write
+        class Vector(PgVectorStore):
+            def __init__(self):
+                self._engine, self._available, self._table = engine, True, "pg_temp.slots"
+            def _pg_connection(self, *, write=False):
+                return nullcontext(conn)
+        keys = {"ordinary", "scalar_target", "scalar_control"}
+        targets = keys - {"scalar_control"}
+        try:
+            for definition in (
+                "slots(node_id text, pack_id text)",
+                "graph_nodes(node_id text, node_type text, properties jsonb)",
+                "graph_edges(from_id text, to_id text, properties jsonb)",
+                "doc_sources(source_id text, metadata jsonb)",
+                "doc_nodes(node_id text, properties jsonb)",
+            ):
+                conn.exec_driver_sql("CREATE TEMP TABLE " + definition)
+            for key in keys:
+                values = {"id": key, "pack": PACK, "foreign": OTHER}
+                conn.execute(text("INSERT INTO pg_temp.slots VALUES (:id,:pack)"), values)
+                conn.execute(text("INSERT INTO pg_temp.doc_sources VALUES "
+                                  "(:id,jsonb_build_object('pack_id',CAST(:foreign AS text)))"), values)
+                obj = "jsonb_build_object('pack_id',CAST(:pack AS text))"
+                props = obj if key == "ordinary" else "to_jsonb(CAST(" + obj + " AS text))"
+                conn.execute(text("INSERT INTO pg_temp.graph_nodes VALUES (:id,'Document'," + props + ")"), values)
+            state = {"nodes": {key: ("Document", "resource", {"pack_id": PACK}) for key in targets},
+                     "chunks": {}, "edges": set(), "vec_ids": keys, "doc_node_spaces": {}}
+            before = conn.exec_driver_sql("SELECT * FROM pg_temp.doc_sources ORDER BY source_id").all()
+            with principal_scope(env.principal), pytest.raises(EndVectorStage):
+                reader = Reader()
+                pack_load.incremental_finalize(PACK, reader, reader, Vector(), state,
+                                               {"input"}, set(), set(), True, 1, 0, sql=env.sql)
+            assert set(conn.exec_driver_sql("SELECT node_id FROM pg_temp.slots").scalars()) == {
+                "scalar_target", "scalar_control"}
+            assert conn.exec_driver_sql("SELECT * FROM pg_temp.doc_sources ORDER BY source_id").all() == before
+        finally:
+            conn.rollback()
+            env.close()
+            engine.dispose()
