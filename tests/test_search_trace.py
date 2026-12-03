@@ -629,8 +629,10 @@ def test_independent_oracle_detects_both_event_edges_bypass():
     assert calls.count("query") != sum(e["kind"] == "start" and e["operation"] == "query" for e in bypass.events)
 
 
-def _generate_corpus(source, corpus):
+def _generate_corpus(source, corpus, *, temp=None):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(source))
+    if temp is not None:
+        env["TMPDIR"] = str(temp)
     result = subprocess.run([sys.executable, "-B", str(source / "scripts/search_corpus.py"),
                              "generate", "--preset", "S0", "--seed", "542", "--out", str(corpus)],
                             cwd=source, env=env, capture_output=True, text=True, timeout=300)
@@ -711,16 +713,13 @@ def _completed_s0(tmp_path_factory):
     temp.mkdir()
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(temp))
-    commands = [
-        ["search_corpus.py", "generate", "--preset", "S0", "--seed", "542", "--out", str(corpus)],
-        ["search_baseline.py", "load", "--corpus", str(corpus), "--work", str(work)],
-    ]
-    for script, *args in commands:
-        result = subprocess.run(
-            [sys.executable, "-B", str(root / "scripts" / script), *args],
-            cwd=root, env=env, capture_output=True, text=True, timeout=300,
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
+    _generate_corpus(root, corpus, temp=temp)
+    result = subprocess.run(
+        [sys.executable, "-B", str(root / "scripts/search_baseline.py"),
+         "load", "--corpus", str(corpus), "--work", str(work)],
+        cwd=root, env=env, capture_output=True, text=True, timeout=300,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
     marker = json.loads((work / "load-complete.json").read_text())
     expected = h.expected_state(corpus)
     observed, problems = h.observed_state(work)
