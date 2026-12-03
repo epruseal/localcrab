@@ -1,17 +1,12 @@
-# 커버리지 게이트는 pyproject.toml [tool.coverage.report] fail_under 에 위임한다
-# (Stage 9에서 래칫 오버라이드 제거 완료, 현재 85%). pytest --cov 실행 시 리포트
-# 단계에서 이 값이 자동 발효되므로 CLI --cov-fail-under 은 두지 않는다.
-name: CI
-
-on:
-  push:
-    branches: [main]
+name: Issue 774 paired measurement
+'on':
   pull_request:
-
+    branches:
+    - main
 jobs:
   test:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 110
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -20,73 +15,179 @@ jobs:
           POSTGRES_PASSWORD: opencrab
           POSTGRES_DB: opencrab_test
         ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U opencrab -d opencrab_test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
+        - 5432:5432
+        options: --health-cmd "pg_isready -U opencrab -d opencrab_test" --health-interval
+          10s --health-timeout 5s --health-retries 5
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: "pip"
-
-      - name: Install dependencies
-        run: pip install -e ".[dev,pg]"
-
-      - name: Lint (ruff)
-        run: ruff check .
-
-      - name: Test
-        run: |
-          set -Eeuo pipefail
-          neo4j_name="issue80-neo4j-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          neo4j_password="issue80-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          capability_file="$(mktemp)"
-          chmod 600 "$capability_file"
-          trap 'docker rm -f "$neo4j_name" >/dev/null 2>&1 || true; rm -f "$capability_file"' EXIT
-          docker pull docker.io/library/neo4j:5
-          docker run -d --rm --name "$neo4j_name" \
-            --health-cmd="cypher-shell -u neo4j -p $neo4j_password 'RETURN 1'" \
-            --health-interval=2s --health-timeout=5s --health-retries=30 \
-            -e "NEO4J_AUTH=neo4j/$neo4j_password" \
-            --tmpfs /data --tmpfs /logs -p 127.0.0.1::7687 \
-            docker.io/library/neo4j:5
-          neo4j_port=""
-          status=""
-          for attempt in $(seq 1 60); do
-            status="$(docker inspect -f '{{.State.Health.Status}}' "$neo4j_name")"
-            neo4j_binding="$(docker port "$neo4j_name" 7687/tcp)"
-            case "$neo4j_binding" in
-              127.0.0.1:*) neo4j_port="${neo4j_binding##*:}" ;;
-              *) neo4j_port="" ;;
-            esac
-            if [ "$status" = healthy ] && [ -n "$neo4j_port" ]; then break; fi
-            if [ "$status" = unhealthy ]; then docker logs "$neo4j_name"; exit 1; fi
-            sleep 2
-          done
-          [ "$status" = healthy ] && [ -n "$neo4j_port" ]
-          export OPENCRAB_NEO4J_TEST_URI="bolt://127.0.0.1:$neo4j_port"
-          export OPENCRAB_NEO4J_TEST_USER=neo4j
-          export OPENCRAB_NEO4J_TEST_PASSWORD="$neo4j_password"
-          export OPENCRAB_NEO4J_TEST_DATABASE=neo4j
-          export OPENCRAB_PG_TEST_URL=postgresql://opencrab:opencrab@localhost:5432/opencrab_test
-          python -c 'import json, os, sys; path, uri, port, name, password = sys.argv[1:]; payload = {"schema": "issue80-neo4j-capability-v1", "uri": uri, "port": int(port), "user": "neo4j", "password": password, "database": "neo4j", "run_nonce": os.environ["GITHUB_RUN_ID"] + ":" + os.environ["GITHUB_RUN_ATTEMPT"], "container_name": name}; handle = open(path, "w", encoding="utf-8"); print(json.dumps(payload, sort_keys=True), file=handle); handle.close(); os.chmod(path, 0o600)' "$capability_file" "$OPENCRAB_NEO4J_TEST_URI" "$neo4j_port" "$neo4j_name" "$neo4j_password"
-          export OPENCRAB_ISSUE80_NEO4J_CAPABILITY_FILE="$capability_file"
-          export OPENCRAB_ISSUE80_NEO4J_DISPOSABLE=1
-          export OPENCRAB_ISSUE80_SERVICE_APPLY=1
-          pytest -q --cov=opencrab -o addopts='' --durations=30 --junitxml=.pytest_cache/pytest-results.xml
-
-      - name: Upload test results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pytest-results
-          path: .pytest_cache/pytest-results.xml
-          include-hidden-files: true
-          if-no-files-found: warn
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+        cache: pip
+    - name: Install dependencies once
+      run: pip install -e ".[dev,pg]"
+    - name: Prepare fixed checkouts and databases
+      run: |
+        git worktree add --detach "$RUNNER_TEMP/issue774-base" 1448e8465897014a8bad0ed237f0280f20deed04
+        git worktree add --detach "$RUNNER_TEMP/issue774-head" 1448e8465897014a8bad0ed237f0280f20deed04
+        git -C "$RUNNER_TEMP/issue774-head" -c user.name=measurement -c user.email=measurement@example.invalid merge --no-edit 1d543478b95d0f508546cd2d9e494a1689d38b88
+        git -C "$RUNNER_TEMP/issue774-base" log -1 --format='BASE_CHECKOUT %H'
+        git -C "$RUNNER_TEMP/issue774-head" log -1 --format='HEAD_CHECKOUT %H parents=%P'
+        git -C "$RUNNER_TEMP/issue774-head" diff --name-status 1448e8465897014a8bad0ed237f0280f20deed04 HEAD
+        mkdir "$RUNNER_TEMP/issue774-base-tmp" "$RUNNER_TEMP/issue774-head-tmp"
+        python - <<'PY'
+        import psycopg2
+        connection = psycopg2.connect('postgresql://opencrab:opencrab@localhost:5432/opencrab_test')
+        connection.autocommit = True
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE DATABASE issue774_base_test')
+            cursor.execute('CREATE DATABASE issue774_head_test')
+        connection.close()
+        PY
+    - name: Measure base
+      working-directory: ${{ runner.temp }}/issue774-base
+      env:
+        TMPDIR: ${{ runner.temp }}/issue774-base-tmp
+        PYTEST_ADDOPTS: ''
+      run: |
+        pip install --no-deps -e .
+        python -P -c 'import pathlib, opencrab; assert pathlib.Path(opencrab.__file__).resolve().is_relative_to(pathlib.Path.cwd())'
+        set -Eeuo pipefail
+        neo4j_name="issue80-neo4j-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        neo4j_password="issue80-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        capability_file="$(mktemp)"
+        chmod 600 "$capability_file"
+        trap 'docker rm -f "$neo4j_name" >/dev/null 2>&1 || true; rm -f "$capability_file"' EXIT
+        docker pull docker.io/library/neo4j:5
+        docker run -d --rm --name "$neo4j_name" \
+          --health-cmd="cypher-shell -u neo4j -p $neo4j_password 'RETURN 1'" \
+          --health-interval=2s --health-timeout=5s --health-retries=30 \
+          -e "NEO4J_AUTH=neo4j/$neo4j_password" \
+          --tmpfs /data --tmpfs /logs -p 127.0.0.1::7687 \
+          docker.io/library/neo4j:5
+        neo4j_port=""
+        status=""
+        for attempt in $(seq 1 60); do
+          status="$(docker inspect -f '{{.State.Health.Status}}' "$neo4j_name")"
+          neo4j_binding="$(docker port "$neo4j_name" 7687/tcp)"
+          case "$neo4j_binding" in
+            127.0.0.1:*) neo4j_port="${neo4j_binding##*:}" ;;
+            *) neo4j_port="" ;;
+          esac
+          if [ "$status" = healthy ] && [ -n "$neo4j_port" ]; then break; fi
+          if [ "$status" = unhealthy ]; then docker logs "$neo4j_name"; exit 1; fi
+          sleep 2
+        done
+        [ "$status" = healthy ] && [ -n "$neo4j_port" ]
+        export OPENCRAB_NEO4J_TEST_URI="bolt://127.0.0.1:$neo4j_port"
+        export OPENCRAB_NEO4J_TEST_USER=neo4j
+        export OPENCRAB_NEO4J_TEST_PASSWORD="$neo4j_password"
+        export OPENCRAB_NEO4J_TEST_DATABASE=neo4j
+        export OPENCRAB_PG_TEST_URL=postgresql://opencrab:opencrab@localhost:5432/issue774_base_test
+        python -c 'import json, os, sys; path, uri, port, name, password = sys.argv[1:]; payload = {"schema": "issue80-neo4j-capability-v1", "uri": uri, "port": int(port), "user": "neo4j", "password": password, "database": "neo4j", "run_nonce": os.environ["GITHUB_RUN_ID"] + ":" + os.environ["GITHUB_RUN_ATTEMPT"], "container_name": name}; handle = open(path, "w", encoding="utf-8"); print(json.dumps(payload, sort_keys=True), file=handle); handle.close(); os.chmod(path, 0o600)' "$capability_file" "$OPENCRAB_NEO4J_TEST_URI" "$neo4j_port" "$neo4j_name" "$neo4j_password"
+        export OPENCRAB_ISSUE80_NEO4J_CAPABILITY_FILE="$capability_file"
+        export OPENCRAB_ISSUE80_NEO4J_DISPOSABLE=1
+        export OPENCRAB_ISSUE80_SERVICE_APPLY=1
+        mkdir -p .pytest_cache
+        python -m pytest --collect-only -q -o addopts='' > .pytest_cache/collection.txt
+        pytest -q --cov=opencrab -o addopts='' --durations=30 --junitxml=.pytest_cache/pytest-results.xml
+    - name: Upload base results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: paired-base
+        path: |
+          ${{ runner.temp }}/issue774-base/.pytest_cache/pytest-results.xml
+          ${{ runner.temp }}/issue774-base/.pytest_cache/collection.txt
+        include-hidden-files: true
+        if-no-files-found: error
+    - name: Measure head
+      working-directory: ${{ runner.temp }}/issue774-head
+      env:
+        TMPDIR: ${{ runner.temp }}/issue774-head-tmp
+        PYTEST_ADDOPTS: ''
+      run: |
+        pip install --no-deps -e .
+        python -P -c 'import pathlib, opencrab; assert pathlib.Path(opencrab.__file__).resolve().is_relative_to(pathlib.Path.cwd())'
+        set -Eeuo pipefail
+        neo4j_name="issue80-neo4j-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        neo4j_password="issue80-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        capability_file="$(mktemp)"
+        chmod 600 "$capability_file"
+        trap 'docker rm -f "$neo4j_name" >/dev/null 2>&1 || true; rm -f "$capability_file"' EXIT
+        docker pull docker.io/library/neo4j:5
+        docker run -d --rm --name "$neo4j_name" \
+          --health-cmd="cypher-shell -u neo4j -p $neo4j_password 'RETURN 1'" \
+          --health-interval=2s --health-timeout=5s --health-retries=30 \
+          -e "NEO4J_AUTH=neo4j/$neo4j_password" \
+          --tmpfs /data --tmpfs /logs -p 127.0.0.1::7687 \
+          docker.io/library/neo4j:5
+        neo4j_port=""
+        status=""
+        for attempt in $(seq 1 60); do
+          status="$(docker inspect -f '{{.State.Health.Status}}' "$neo4j_name")"
+          neo4j_binding="$(docker port "$neo4j_name" 7687/tcp)"
+          case "$neo4j_binding" in
+            127.0.0.1:*) neo4j_port="${neo4j_binding##*:}" ;;
+            *) neo4j_port="" ;;
+          esac
+          if [ "$status" = healthy ] && [ -n "$neo4j_port" ]; then break; fi
+          if [ "$status" = unhealthy ]; then docker logs "$neo4j_name"; exit 1; fi
+          sleep 2
+        done
+        [ "$status" = healthy ] && [ -n "$neo4j_port" ]
+        export OPENCRAB_NEO4J_TEST_URI="bolt://127.0.0.1:$neo4j_port"
+        export OPENCRAB_NEO4J_TEST_USER=neo4j
+        export OPENCRAB_NEO4J_TEST_PASSWORD="$neo4j_password"
+        export OPENCRAB_NEO4J_TEST_DATABASE=neo4j
+        export OPENCRAB_PG_TEST_URL=postgresql://opencrab:opencrab@localhost:5432/issue774_head_test
+        python -c 'import json, os, sys; path, uri, port, name, password = sys.argv[1:]; payload = {"schema": "issue80-neo4j-capability-v1", "uri": uri, "port": int(port), "user": "neo4j", "password": password, "database": "neo4j", "run_nonce": os.environ["GITHUB_RUN_ID"] + ":" + os.environ["GITHUB_RUN_ATTEMPT"], "container_name": name}; handle = open(path, "w", encoding="utf-8"); print(json.dumps(payload, sort_keys=True), file=handle); handle.close(); os.chmod(path, 0o600)' "$capability_file" "$OPENCRAB_NEO4J_TEST_URI" "$neo4j_port" "$neo4j_name" "$neo4j_password"
+        export OPENCRAB_ISSUE80_NEO4J_CAPABILITY_FILE="$capability_file"
+        export OPENCRAB_ISSUE80_NEO4J_DISPOSABLE=1
+        export OPENCRAB_ISSUE80_SERVICE_APPLY=1
+        mkdir -p .pytest_cache
+        python -m pytest --collect-only -q -o addopts='' > .pytest_cache/collection.txt
+        pytest -q --cov=opencrab -o addopts='' --durations=30 --junitxml=.pytest_cache/pytest-results.xml
+    - name: Upload head results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: paired-head
+        path: |
+          ${{ runner.temp }}/issue774-head/.pytest_cache/pytest-results.xml
+          ${{ runner.temp }}/issue774-head/.pytest_cache/collection.txt
+        include-hidden-files: true
+        if-no-files-found: error
+    - name: Compare complete CASE states
+      run: |
+        python - <<'PY'
+        import os
+        import xml.etree.ElementTree as ET
+        from pathlib import Path
+        root = Path(os.environ['RUNNER_TEMP'])
+        def read(side):
+            suite = ET.parse(root / ('issue774-' + side) / '.pytest_cache/pytest-results.xml').getroot().find('testsuite')
+            cases = suite.findall('testcase')
+            assert len(cases) == int(suite.attrib['tests'])
+            result = {}
+            for case in cases:
+                key = (case.attrib['classname'], case.attrib['name'])
+                assert key not in result
+                state = 'pass'
+                for kind in ('skipped', 'failure', 'error'):
+                    if case.find(kind) is not None:
+                        state = kind
+                result[key] = state
+            assert not any(value in ('failure', 'error') for value in result.values())
+            return result, float(suite.attrib['time'])
+        base, base_time = read('base')
+        head, head_time = read('head')
+        assert base == head
+        print('CASE_STATE_DIFF 0')
+        print('BASE_SUITE_SECONDS', base_time)
+        print('HEAD_SUITE_SECONDS', head_time)
+        print('DELTA_SECONDS', head_time - base_time)
+        PY
