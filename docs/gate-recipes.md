@@ -794,12 +794,16 @@ find . -name '__pycache__' -type d -prune -exec rm -rf {} +
 |---|---|---|---|
 | 린트 | `make lint` 타깃 | `ruff check .` | 3번 참고, 게이트는 `ruff check .` |
 | 설치 | `dev-install` 타깃(`[dev]`) | `[dev,pg]` | 게이트는 `[dev,pg]`로 직접 설치. `agent-plugin.yml`은 `[dev]`만 설치하는데 그쪽은 패키징 검증이 목적이라 별개 |
-| 테스트 | `test` 타깃 | `--cov=opencrab -o addopts=''` | 4번 참고, 회귀 대사는 `--cov` 없이 |
+| 테스트 | `test` 타깃 | `--cov=opencrab -o addopts='' --durations=30 --junitxml=.pytest_cache/pytest-results.xml` | 4번 참고, 회귀 대사는 `--cov` 없이 |
 | 커버리지 | `coverage` 타깃 | 위 `--cov` 포함 실행 | 게이트 값(`fail_under`)은 동일하게 발효, 로컬/CI 전용 구분 아님 |
 | 인터프리터 | venv의 `python --version`으로 확인 | `ci.yml`의 `python-version` 설정으로 확인 | 결과 불일치 시 우선 의심 축 |
 
 추가로 CI는 issue80 Neo4j 계열까지 disposable 컨테이너로 띄워 실행하지만
 로컬 기본 게이트는 그렇게 하지 않는다(5번과 연결).
+
+CI는 pytest의 느린 시험 목록을 로그에 남긴다. `Upload test results` 단계는
+이번 실행의 JUnit XML을 `pytest-results` 아티팩트로 수집한다. XML이 없거나
+불완전하면 해당 실행의 시험 결과를 확인한 것으로 판정하지 않는다.
 
 ## 합성 검색 trace 검사
 
