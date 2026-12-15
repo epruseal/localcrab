@@ -255,6 +255,27 @@ def test_cached_scope_statistics_keep_scopes_apart(tmp_path, monkeypatch):
     assert _shape(only) == _shape(steel)
 
 
+def test_scope_df_recounts_from_the_vocabulary_when_the_match_count_differs(tmp_path, caplog):
+    """A MATCH set that is not the posting set falls back to the instance vocabulary."""
+    store = LocalSQLDocStore(str(tmp_path / "fallback.db"))
+    _write(store, _rows(random.Random(10), ["pa", "pb"], 80, "n")
+           + _secret_rows(random.Random(11), 40))
+    with store._tx() as conn:
+        df, cf = conn.execute(f"SELECT doc, cnt FROM {nbm.VROW} WHERE term='steel'").fetchone()
+        assert df > 0
+        caplog.clear()
+        right = nbm._scope_frequencies(conn, None, ("pa",), {"steel": df}, {"steel": cf})
+        assert "vocabulary table" not in caplog.text
+        wrong = nbm._scope_frequencies(conn, None, ("pa",), {"steel": df + 1}, {"steel": cf})
+        assert "vocabulary table" in caplog.text
+        want = conn.execute(
+            f"SELECT count(*) FROM {nbm.DOCS} d WHERE d.pack_id='pa' AND d.doc_key IN "
+            f"(SELECT doc FROM {nbm.VINST} WHERE term='steel')"
+        ).fetchone()[0]
+    assert right == wrong == {"steel": want}
+    assert 0 < want < df
+
+
 # ---------------------------------------------------------------------------
 # pending warning
 # ---------------------------------------------------------------------------
