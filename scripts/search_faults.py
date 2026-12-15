@@ -16,6 +16,7 @@ own copy of the load directory. The load directory is read only.
 from __future__ import annotations
 
 import argparse
+import functools
 import gc
 import hashlib
 import json
@@ -1220,6 +1221,56 @@ class _Cancel:
 _OPCODES = 100
 
 
+class _CancelSlot:
+    """Puts a cancel handler on the store connection for one call (design 4.2).
+
+    The store can replace its connection during the call. For example, an interrupted
+    ``busy_timeout`` restore closes the connection, and the next access opens a new one
+    (``_restore_busy_timeout``). The slot clears the handler only on a connection that the
+    store still uses. The slot runs no SQL on the store connection: with SQLite builds that
+    count handler steps across statements, an extra statement moves every cancel point.
+    """
+
+    def __init__(self, store: Any) -> None:
+        self.store = store
+        self.replaced = 0
+        self._closed_ok = True
+
+    def call(self, handler: Any, fn: Callable[[], Any]) -> Any:
+        conn = self.store._conn
+        conn.set_progress_handler(handler, _OPCODES)
+        try:
+            return fn()
+        finally:
+            if self.store._conn is conn:
+                conn.set_progress_handler(None, 0)
+            else:
+                self.replaced += 1
+                self._closed_ok = _is_closed(conn)
+
+    def state(self) -> dict[str, Any] | None:
+        """Problems of the store connection after a call, or ``None``.
+
+        The connection must have no open transaction. A connection that the store
+        replaced must be closed, so that its handler cannot fire again.
+        """
+        problems = {}
+        if self.store._conn.in_transaction:
+            problems["in_tx"] = True
+        if not self._closed_ok:
+            problems["replaced_connection_open"] = True
+        self._closed_ok = True
+        return problems or None
+
+
+def _is_closed(conn: sqlite3.Connection) -> bool:
+    try:
+        conn.total_changes  # noqa: B018 -- raises on a closed connection
+    except sqlite3.ProgrammingError:
+        return True
+    return False
+
+
 def _cancel_points(n: int, head: int, spread: int) -> list[int]:
     points = set(range(1, min(head, n) + 1))
     if n > head:
@@ -1238,17 +1289,17 @@ def sc_c1(sc: Scenario) -> None:
     keys = ctx.gold_keys()
     want = [h["node_id"] for h in ctx.reference_oracle.search(
         q["text"], spaces=q["spaces"], limit=limit, pack_ids=eff)]
-    conn = svc.docs._conn
+    slot = _CancelSlot(svc.docs)
 
-    def call(handler: Any) -> tuple[list[str], list[str], Exception | None]:
-        conn.set_progress_handler(handler, _OPCODES)
+    def search() -> tuple[list[str], list[str], Exception | None]:
         try:
             hits, warns = svc.hq._bm25_search_with_warnings(q["text"], q["spaces"], limit, pack_ids=eff)
             return [h["node_id"] for h in hits], list(warns), None
         except Exception as exc:  # noqa: BLE001 -- recorded as a stage violation
             return [], [], exc
-        finally:
-            conn.set_progress_handler(None, 0)
+
+    def call(handler: Any) -> tuple[list[str], list[str], Exception | None]:
+        return slot.call(handler, search)
 
     make_pending(sc.dir, keys)
     counter = _Cancel(0)
@@ -1281,10 +1332,12 @@ def sc_c1(sc: Scenario) -> None:
         if free:
             svc.docs._lock.release()
         problems = keys_invariant(sc.dir, keys)
-        if conn.in_transaction or not free or problems:
+        conn_state = slot.state()
+        if conn_state or not free or problems:
             sc.check(st, "invariant", f"state after cancel point {k}", False,
-                     {"in_tx": conn.in_transaction, "lock_free": free, "problems": problems})
+                     {"connection": conn_state, "lock_free": free, "problems": problems})
     st["notes"]["outcomes"] = outcomes
+    st["notes"]["replaced_connections"] = slot.replaced
     sc.inject(st, "at least one cancellation fired", fired > 0, fired)
     sc.check(st, "surface", "each point is equal, flagged or an equal fallback", not bad, bad[:20])
     verify = ro_verify(sc.dir)
@@ -1308,13 +1361,9 @@ def sc_c2(sc: Scenario) -> None:
     limit = _profile(q).bm25_limit
     want = [h["node_id"] for h in ctx.reference_oracle.search(
         q["text"], spaces=q["spaces"], limit=limit, pack_ids=eff)]
-    conn = svc.docs._conn
+    slot = _CancelSlot(svc.docs)
 
-    def call(handler: Any) -> tuple[list[str], list[str], Exception | None, str]:
-        hq = HybridQuery(svc.vec, sb.NoGraph())
-        hq._doc_store = svc.docs
-        path = "db" if hq._node_index_store() is not None else "memory"
-        conn.set_progress_handler(handler, _OPCODES)
+    def search(hq: Any, path: str) -> tuple[list[str], list[str], Exception | None, str]:
         try:
             ctx.watchdog.op_start("c2_call")
             hits, warns = hq._bm25_search_with_warnings(q["text"], q["spaces"], limit, pack_ids=eff)
@@ -1323,7 +1372,14 @@ def sc_c2(sc: Scenario) -> None:
             return [], [], exc, path
         finally:
             ctx.watchdog.op_end()
-            conn.set_progress_handler(None, 0)
+
+    def call(handler: Any) -> tuple[list[str], list[str], Exception | None, str]:
+        hq = HybridQuery(svc.vec, sb.NoGraph())
+        hq._doc_store = svc.docs
+        path = "db" if hq._node_index_store() is not None else "memory"
+        try:
+            return slot.call(handler, functools.partial(search, hq, path))
+        finally:
             hq.shutdown_bm25()
             del hq
             gc.collect()
@@ -1355,10 +1411,12 @@ def sc_c2(sc: Scenario) -> None:
         free = svc.docs._lock.acquire(blocking=False)
         if free:
             svc.docs._lock.release()
-        if conn.in_transaction or not free or problems:
+        conn_state = slot.state()
+        if conn_state or not free or problems:
             sc.check(st, "invariant", f"state after cancel point {k}", False,
-                     {"in_tx": conn.in_transaction, "lock_free": free, "problems": problems})
+                     {"connection": conn_state, "lock_free": free, "problems": problems})
     st["notes"]["outcomes"] = outcomes
+    st["notes"]["replaced_connections"] = slot.replaced
     sc.inject(st, "at least one cancellation fired", fired > 0, fired)
     sc.check(st, "surface", "each point is equal or flagged", not bad, bad[:20])
     problems = backfill_invariant(sc.dir)

@@ -542,6 +542,40 @@ def test_an_interrupted_drain_or_search_leaves_no_transaction(tmp_path):
         assert not conn.in_transaction, k
 
 
+def test_an_interrupted_busy_timeout_restore_gives_the_same_hits_on_a_new_connection(
+        tmp_path, monkeypatch):
+    """The drain restores ``busy_timeout`` after its batches. An interrupt there closes the
+    connection (``_restore_busy_timeout``). The search continues on a new connection, gives
+    the same hits, and that connection has the normal timeout and no transaction."""
+    store = LocalSQLDocStore(str(tmp_path / "restore.db"))
+    _write(store, _rows(random.Random(11), ["pa", "pb"], 40, "n"))
+    old = store._conn
+    normal = old.execute("PRAGMA busy_timeout").fetchone()[0]
+    _update(store, "n0002", "steel beam restored", "pa")
+    assert nbm.has_pending(old)
+    real_exec = store._exec
+
+    def interrupted(conn, sql):
+        if sql.startswith("PRAGMA busy_timeout="):
+            raise sqlite3.OperationalError("interrupted")
+        return real_exec(conn, sql)
+
+    monkeypatch.setattr(store, "_exec", interrupted)
+    hits, warnings = store.node_bm25_search("steel", pack_ids=["pa"], limit=10)
+    monkeypatch.undo()
+    new = store._conn
+    assert new is not old
+    with pytest.raises(sqlite3.ProgrammingError):
+        old.total_changes  # noqa: B018 -- the store closed the old connection
+    assert not new.in_transaction
+    assert new.execute("PRAGMA busy_timeout").fetchone()[0] == normal
+    # The drain committed before the restore, so the search saw no pending key.
+    assert warnings == []
+    assert store.node_bm25_status()["pending"] == 0
+    again, _ = _db(store, "steel", ["pa"])
+    assert _shape(hits) == _shape(again)
+
+
 def test_a_search_inside_a_caller_transaction_keeps_it_and_its_writes(tmp_path):
     """The drain cannot BEGIN inside the caller's transaction and must not roll it back."""
     store = LocalSQLDocStore(str(tmp_path / "outer.db"))
