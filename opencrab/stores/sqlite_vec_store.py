@@ -249,9 +249,9 @@ class _AnnBuffer:
     """Row storage of the ANN cache with spare capacity (#820).
 
     A cache holds the first ``n`` rows of a buffer as views. ``used`` is the number of rows
-    written so far. Rows at ``used`` and after belong to no cache, so an update that starts
-    from a cache of exactly ``used`` rows can append there without touching any array that a
-    query reads. Every write happens under the store's build lock.
+    written so far. No cache holds a row at ``used`` or after. An update from a cache of
+    exactly ``used`` rows appends there, so no array that a query reads changes. Every write
+    happens under the store's build lock.
     """
 
     __slots__ = ("bits", "q8", "scale", "used")
@@ -386,7 +386,8 @@ class SqliteVecStore(_SqliteConnMixin):
         self._ann_cache: _AnnCache | None = None
         # The last installed cache (#820). A write drops `_ann_cache` but keeps this one, and
         # the next build updates it with the changed rows instead of reading every row again.
-        # A cache failure clears it. Read and written under `_ann_cache_lock` or at install.
+        # A failed or skipped update clears it. Every write holds `_ann_epoch_lock`; the
+        # build reads it under `_ann_cache_lock`.
         self._ann_base: _AnnCache | None = None
         self._ann_cache_lock = threading.Lock()
         # Invalidation generation (issue #671). Bumped under `_ann_epoch_lock` by every
@@ -1483,8 +1484,9 @@ class SqliteVecStore(_SqliteConnMixin):
         chunk_id, chunk_offset, ...) and write their quantized rows into ``buffer`` at
         ``start`` and after, in the order of ``maps``.
 
-        Each chunk BLOB that holds a row of ``maps`` is read once. A missing chunk or a
-        chunk size that is not a multiple of the dimension raises RuntimeError.
+        Each chunk BLOB that holds a row of ``maps`` is read once. A missing chunk, a
+        chunk size that is not a multiple of the dimension, or an offset outside the chunk
+        raises RuntimeError. A failed read raises the driver's error.
         """
         import numpy as np
 
@@ -1508,6 +1510,8 @@ class SqliteVecStore(_SqliteConnMixin):
             arr = arr.reshape(-1, self._dim)
             pos_idx = np.fromiter((e[0] for e in entries), dtype=np.int64)
             off_idx = np.fromiter((e[1] for e in entries), dtype=np.int64)
+            if off_idx.min() < 0 or off_idx.max() >= len(arr):
+                raise RuntimeError(f"ANN cache: chunk {cid} has no row at an offset of its rows")
             sub = arr[off_idx]
             bits_sub, q8_sub, scale_sub = self._quantize_rows(sub)
             buffer.bits[pos_idx] = bits_sub
@@ -1542,13 +1546,18 @@ class SqliteVecStore(_SqliteConnMixin):
         if match is None:
             return False
         for column in match.group(1).split(","):
-            vector = re.match(r"\s*(\w+)\s+(float|bit|int8)\s*\[\s*(\d+)\s*\]", column, re.IGNORECASE)
-            if vector is not None:
-                return (
-                    vector.group(1) == "embedding"
-                    and vector.group(2).lower() == "float"
-                    and int(vector.group(3)) == self._dim
-                )
+            # Only vector columns have a `[N]` type. vec0 accepts aliases for each element
+            # type (for example `f32` and `float32` for float, `i8` for int8). Any other
+            # spelling of the first vector column (a quoted name, say) fails the check.
+            if re.search(r"\[\s*\d+\s*\]", column) is None:
+                continue
+            vector = re.match(r"\s*(\w+)\s+(\w+)\s*\[\s*(\d+)\s*\]", column)
+            return (
+                vector is not None
+                and vector.group(1) == "embedding"
+                and vector.group(2).lower() in ("float", "f32", "float32")
+                and int(vector.group(3)) == self._dim
+            )
         return False
 
     def _skip_ann_update(self, reason: str) -> None:
@@ -1566,22 +1575,29 @@ class SqliteVecStore(_SqliteConnMixin):
         does not hold; the caller then takes a full build. When it returns a cache, every
         field equals what ``_build_ann_cache`` reads from the same state.
 
-        Premises. ``base`` is the last installed cache, and the caller's read state is not
-        older than the state of ``base`` (see ``_get_ann_cache``). The rowid of
-        ``{table}_rowids`` is AUTOINCREMENT, so rows committed since ``base`` have rowids
-        above ``base.stamp[0]``, and a rowid at or below it is a row of ``base``. This
-        store writes vectors only by INSERT and DELETE, and vec0 rejects an UPDATE of the
-        partition key, so the vector and the partition value of a rowid do not change.
+        Premises:
 
-        Steps: compare the table declaration with ``base``; read the current stamp; read
-        the new rows; when the count shows a deletion, list the current rowids at or below
-        the base maximum and keep those rows of ``base``; read and quantize the new rows
-        with the same code as the full build; number the partition codes in rowid order of
-        first appearance, as the full build does; check the result against the stamp.
+        - ``base`` is the last installed cache. The caller's read state is not older than
+          the state of ``base`` (see ``_get_ann_cache``).
+        - The rowid of ``{table}_rowids`` is AUTOINCREMENT. So a row committed after
+          ``base`` has a rowid above ``base.stamp[0]``, and a lower rowid is a row of
+          ``base``.
+        - The vector and the partition value of a rowid do not change. This store and the
+          pack move write vectors only by DELETE and INSERT. vec0 rejects an UPDATE of the
+          partition key. An in-place UPDATE of ``embedding`` outside these paths is not
+          supported (docs/vector-backends.md).
 
-        Arrays of ``base`` are never written. Kept rows go to a new buffer. New rows are
-        appended into the spare rows of ``base.buffer`` only when ``base`` ends at the
-        buffer's ``used`` mark, which no cache reads past.
+        Steps:
+
+        1. Compare the table declaration with ``base``, and read the current stamp.
+        2. Read the new rows. When the count shows a deletion, list the current rowids at
+           or below the base maximum, and keep those rows of ``base``.
+        3. Read and quantize the new rows with the code of the full build.
+        4. Number the partition codes in rowid order of first appearance, as the full
+           build does. Check the result against the stamp.
+
+        The arrays of ``base`` are never written. Kept rows go to a new buffer. New rows go
+        into the spare rows of ``base.buffer`` only when ``base`` ends at its ``used`` mark.
         """
         import numpy as np
 
@@ -1599,14 +1615,16 @@ class SqliteVecStore(_SqliteConnMixin):
         if not self._rowids_autoincrement(conn):
             return self._skip_ann_update("not_autoincrement")
         base_max, base_n = base.stamp
-        if base_max is None or len(base.ids) != base_n or len(base.rowids) != base_n:
-            return self._skip_ann_update("base_mismatch")
         max_rowid, count = conn.execute(
             f"SELECT max(rowid), count(*) FROM {table}_rowids"  # noqa: S608
         ).fetchone()
         if count == 0:
             return self._skip_ann_update("empty_table")
         if max_rowid < base_max:
+            # Not needed for equality: the rowid check below would keep the update correct.
+            # A full build here also covers a table created again with a new rowid sequence,
+            # which is outside the #706 proof. The cost is one full build after the newest
+            # rows are deleted.
             return self._skip_ann_update("stamp_regressed")
         if (max_rowid, count) == base.stamp:
             # The same stamp means the same rows (`_ann_cache_fresh`): a dropped cache after a
@@ -1637,17 +1655,14 @@ class SqliteVecStore(_SqliteConnMixin):
                 )),
                 dtype=np.int64,
             )
-            if len(current) != kept or kept > base_n:
-                return self._skip_ann_update("count_mismatch")
             keep_idx = np.searchsorted(base.rowids, current)
             if len(current) and (
                 int(keep_idx.max()) >= base_n
                 or not np.array_equal(base.rowids[keep_idx], current)
             ):
                 return self._skip_ann_update("unknown_rowid")
+            kept = len(current)
         total = kept + added
-        if total == 0:
-            return self._skip_ann_update("empty_table")
         names = list(base.pack_names) if base.pack_names is not None else []
         if layout is not None and not all(
             value is None or type(value) is str
@@ -1674,7 +1689,9 @@ class SqliteVecStore(_SqliteConnMixin):
                 np.take(old.scale, keep_idx, axis=0, out=buffer.scale[:kept], mode="clip")
         try:
             self._read_ann_rows(conn, new_maps, buffer, kept)
-        except RuntimeError:
+        except (RuntimeError, TypeError, ValueError, sqlite3.Error):
+            # A chunk that cannot be read or parsed. The full build reads every chunk again
+            # in the same read state, and raises in turn when the fault is still there.
             return self._skip_ann_update("vector_chunk")
 
         new_rowids = np.fromiter((m[0] for m in new_maps), dtype=np.int64, count=added)
@@ -1685,7 +1702,7 @@ class SqliteVecStore(_SqliteConnMixin):
             rowids = np.concatenate([base.rowids[keep_idx], new_rowids])
             ids = [base.ids[i] for i in keep_idx.tolist()]
         ids.extend(m[1] for m in new_maps)
-        if int(rowids[-1]) != max_rowid or len(rowids) != count:
+        if len(rowids) != count or int(rowids[-1]) != max_rowid:
             return self._skip_ann_update("stamp_mismatch")
         packs = pack_names = None
         if layout is not None:
@@ -1738,6 +1755,18 @@ class SqliteVecStore(_SqliteConnMixin):
         # The install count is read here too (#707): it is not a database read.
         epoch = self._ann_epoch
         installs = self._ann_installs
+        try:
+            return self._obtain_ann_cache(epoch, installs)
+        except Exception:
+            # A failure gives no base to trust, so the next build reads every row (#820).
+            # A cache installed by another query since this one started stays the base.
+            with self._ann_epoch_lock:
+                if self._ann_installs == installs:
+                    self._ann_base = None
+            raise
+
+    def _obtain_ann_cache(self, epoch: int, installs: int) -> _AnnCache | None:
+        """The body of ``_get_ann_cache`` after it read ``epoch`` and ``installs``."""
         cache = self._ann_cache
         if cache is not None and self._ann_cache_fresh(cache):
             return cache
@@ -1774,7 +1803,16 @@ class SqliteVecStore(_SqliteConnMixin):
                     conn.execute("BEGIN")
                 cache = self._update_ann_cache(base) if base is not None else None
                 updated = cache is not None
-                if cache is None:
+                if updated:
+                    added = int((cache.rowids > base.stamp[0]).sum())
+                    removed = len(base.ids) - (len(cache.ids) - added)
+                else:
+                    # Release the base before the full build, so that its arrays are not
+                    # held while the new ones are allocated (the installed cache can still
+                    # hold them).
+                    base = None
+                    with self._ann_epoch_lock:
+                        self._ann_base = None
                     cache = self._build_ann_cache()
             finally:
                 if own_snapshot:
@@ -1785,13 +1823,12 @@ class SqliteVecStore(_SqliteConnMixin):
                     self._ann_base = cache
                     self._ann_installs += 1
             if cache is not None and updated:
-                added = int((cache.rowids > base.stamp[0]).sum())
                 logger.info(
                     "SqliteVecStore: ANN cache updated: code=ann_cache_updated vectors=%d "
                     "added=%d removed=%d seconds=%.3f",
                     len(cache.ids),
                     added,
-                    len(base.ids) - (len(cache.ids) - added),
+                    removed,
                     time.perf_counter() - t0,
                 )
             elif cache is not None:
@@ -1845,8 +1882,6 @@ class SqliteVecStore(_SqliteConnMixin):
                 exc,
             )
             self._ann_cache = None
-            # The next build reads every row again (#820): a failure gives no base to trust.
-            self._ann_base = None
             return None
         if cache is None:
             return None

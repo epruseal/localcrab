@@ -436,6 +436,134 @@ def test_vector_layout_check_reads_the_first_vector_column(opened, monkeypatch):
     assert not vec._ann_vector_layout_ok(vec._conn)
 
 
+@pytest.mark.parametrize("element", ["i8", "int8", "bit"])
+def test_vector_layout_check_sees_element_type_aliases(opened, monkeypatch, element):
+    """vec0의 자료형 별칭(`i8` 등)으로 선언한 열이 먼저 오면 첫 벡터 열이 embedding이 아니다."""
+    path, vec = opened("five", dim=64)
+    vec._conn.execute(
+        f"CREATE VIRTUAL TABLE alias_first USING vec0(node_id TEXT PRIMARY KEY, aux {element}[64], "
+        "embedding float[64] distance_metric=cosine, pack_id text partition key, "
+        "+document TEXT, +metadata TEXT)"
+    )
+    vec._conn.execute(
+        "CREATE VIRTUAL TABLE f32_named USING vec0(node_id TEXT PRIMARY KEY, "
+        "embedding f32[64] distance_metric=cosine, pack_id text partition key, "
+        "+document TEXT, +metadata TEXT)"
+    )
+    vec._conn.commit()
+    monkeypatch.setattr(vec, "_table", "alias_first")
+    assert not vec._ann_vector_layout_ok(vec._conn)
+    monkeypatch.setattr(vec, "_table", "f32_named")
+    assert vec._ann_vector_layout_ok(vec._conn)
+
+
+def test_rowids_autoincrement_check_reads_the_table_definition(opened, monkeypatch):
+    path, vec = opened("five")
+    assert vec._rowids_autoincrement(vec._conn)
+    vec._conn.execute(
+        'CREATE TABLE "plain_rowids"(rowid INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, '
+        "chunk_id INTEGER, chunk_offset INTEGER)"
+    )
+    vec._conn.commit()
+    monkeypatch.setattr(vec, "_table", "plain")
+    assert not vec._rowids_autoincrement(vec._conn)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_sqlite_error_on_a_chunk_read_falls_back_to_a_full_build(opened, monkeypatch, caplog, mode):
+    """청크 읽기의 실제 SQLite 오류도 고정 사유 코드를 남기고 같은 읽기 상태의 전체 빌드로 간다."""
+    path, vec = opened(mode)
+    _seed(vec)
+    _refresh(vec)
+    _upsert(vec, ["x"], ["A"])
+    conn = vec._conn
+    chunks = f"{vec._table}_vector_chunks00"
+    denied = []
+
+    def authorizer(action, arg1, arg2, dbname, source):
+        if action == sqlite3.SQLITE_READ and arg1 == chunks and not denied:
+            denied.append(arg2)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(authorizer)
+    try:
+        cache = _expect_fallback(vec, monkeypatch, caplog, "vector_chunk")
+    finally:
+        conn.set_authorizer(None)
+    assert denied and "x" in cache.ids
+
+
+def test_chunk_offset_outside_the_chunk_raises(opened):
+    from opencrab.stores.sqlite_vec_store import _AnnBuffer
+
+    path, vec = opened("five")
+    _seed(vec)
+    rowid, node, chunk, _offset = vec._conn.execute(
+        f"SELECT rowid, id, chunk_id, chunk_offset FROM {vec._table}_rowids LIMIT 1"
+    ).fetchone()
+    with pytest.raises(RuntimeError, match="offset"):
+        vec._read_ann_rows(vec._conn, [(rowid, node, chunk, 10**6)], _AnnBuffer(1, vec._dim), 0)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_fallback_reason_codes_of_ordinary_states(opened, monkeypatch, caplog, mode):
+    """최대 rowid 삭제, 빈 표, 빈 기준은 고정 사유 코드를 남기고 전체 빌드로 간다."""
+    path, vec = opened(mode)
+    ids = _seed(vec)
+    _refresh(vec)
+    vec.delete([ids[-1]])
+    _expect_fallback(vec, monkeypatch, caplog, "stamp_regressed")
+    monkeypatch.undo()
+    caplog.clear()
+    vec.delete(ids[:-1])
+    with caplog.at_level(logging.INFO, logger=VEC_MODULE):
+        assert vec.query("document 1", n_results=5) == []
+    assert "code=ann_update_fallback reason=empty_table" in caplog.text
+    caplog.clear()
+    _upsert(vec, ["again"], ["A"])
+    _expect_fallback(vec, monkeypatch, caplog, "empty_base")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_update_without_partition_layout_equals_full_build(opened, monkeypatch, mode):
+    """`_ann_layout`이 열을 찾지 못한 표(팩 값 없는 캐시)도 같은 규칙으로 증분한다."""
+    path, vec = opened(mode)
+    _seed(vec)
+    monkeypatch.setattr(vec, "_ann_layout", lambda conn: None)
+    base = _refresh(vec)
+    assert base.packs is None and base.meta_column is None
+    paths = _Paths(monkeypatch, vec)
+    vec.delete(["n010"])
+    _upsert(vec, ["x"], ["A"])
+    cache = _check_against_full(vec)
+    assert cache.packs is None and cache.pack_names is None
+    assert (paths.updated, paths.skipped) == (1, 0)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_failure_keeps_a_base_installed_by_another_query(opened, monkeypatch, mode):
+    """실패한 질의는 자기가 시작한 뒤 다른 질의가 설치한 기준을 지우지 않는다."""
+    path, vec = opened(mode)
+    _seed(vec)
+    newer = _refresh(vec)
+
+    def install_then_fail(epoch, installs):
+        with vec._ann_epoch_lock:
+            vec._ann_installs += 1  # another query installed `newer` meanwhile
+        raise sqlite3.OperationalError("injected")
+
+    def fail(epoch, installs):
+        raise sqlite3.OperationalError("injected")
+
+    monkeypatch.setattr(vec, "_obtain_ann_cache", install_then_fail)
+    assert vec.query("document 1", n_results=5)  # the exact path serves the query
+    assert vec._ann_base is newer
+    monkeypatch.setattr(vec, "_obtain_ann_cache", fail)
+    assert vec.query("document 1", n_results=5)
+    assert vec._ann_base is None  # no install since this query started
+
+
 def test_five_file_update_and_build_read_in_one_transaction(opened, monkeypatch):
     path, vec = opened("five")
     _seed(vec)
@@ -455,7 +583,9 @@ def test_five_file_update_and_build_read_in_one_transaction(opened, monkeypatch)
     _refresh(vec)
     _upsert(vec, ["x"], ["A"])
     _refresh(vec)
-    assert seen == [("build", True), ("update", True)]
+    vec.delete(["x"])  # the largest rowid: the update gives way to a full build
+    _refresh(vec)
+    assert seen == [("build", True), ("update", True), ("update", True), ("build", True)]
     assert not vec._conn.in_transaction
 
 
