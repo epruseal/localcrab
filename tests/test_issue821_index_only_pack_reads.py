@@ -435,13 +435,14 @@ def test_writes_after_read_are_visible(store):
 
 
 def _fail_index_only(store: LocalGraphStore, monkeypatch, message: str) -> list[str]:
-    """Make the first index-only statement raise ``message``; the gate and
-    the guarded SQL run normally. Returns the statements that raised."""
+    """Make every index-only statement raise ``message``; the gate and the
+    guarded SQL run normally. Returns the statements that raised. A retry
+    that reused an index-only statement would raise again."""
     raised: list[str] = []
     orig_all, orig_one = store._fetch_all, store._fetch_one
 
     def is_fast(sql: str) -> bool:
-        return "INDEXED BY" in sql and not raised
+        return "INDEXED BY" in sql
 
     def fetch_all(sql, params):
         if is_fast(sql):
