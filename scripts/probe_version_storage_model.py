@@ -206,7 +206,9 @@ def _rules(dialect: str, p: str) -> list[tuple[str, str, str, str, str]]:
             return f"({c}->>'pack_id')"
 
         def nopack(c):
-            return f"({c} - 'pack_id')"
+            # JSONB equality treats 1 and 1.0 as equal, but the content digest does not (B1 of
+            # round 3). The text form of jsonb keeps the numeric scale, so compare the text bytes.
+            return f"({c} - 'pack_id')::text"
 
     def is_content(ref):
         return f"EXISTS (SELECT 1 FROM {p}content_revisions WHERE content_id = {ref})"
@@ -266,6 +268,13 @@ def _rules(dialect: str, p: str) -> list[tuple[str, str, str, str, str]]:
         ("evidence_own", "state_evidence", "INSERT",
          f"{is_source('NEW.source_id')} AND {source_pack('NEW.source_id')} {d} "
          f"{version_pack('NEW.version_id')}", own),
+        # N4 of round 3: rows of a revision or a state are added only by the transaction that
+        # created it. record_clock.last_seq is the seq of the open writer under the clock row lock.
+        ("src_seq", "content_sources", "INSERT",
+         f"(SELECT first_recorded_seq FROM {p}content_revisions WHERE content_id = NEW.content_id) "
+         f"{d} (SELECT last_seq FROM {p}record_clock WHERE id = 1)", imm),
+        ("evidence_seq", "state_evidence", "INSERT",
+         f"NEW.recorded_from_seq {d} (SELECT last_seq FROM {p}record_clock WHERE id = 1)", hist),
         ("state_upd", "version_states", "UPDATE",
          f"OLD.recorded_to_seq IS NOT NULL OR NEW.recorded_to_seq IS NULL "
          f"OR NEW.version_id {d} OLD.version_id OR NEW.recorded_from_seq {d} OLD.recorded_from_seq "
@@ -312,6 +321,10 @@ def core(fk, f, fhi, tk, t):
 
 class OverlapRejectedError(Exception):
     """The commit-time overlap check refused the transaction."""
+
+
+class DigestMismatchError(Exception):
+    """The digest of the stored rows differs from the candidate digest of the input."""
 
 
 class Db:
@@ -455,28 +468,40 @@ class Db:
         self.exec("INSERT INTO {p}logical_targets VALUES (?, ?, ?, ?)", (lid, pack, axis, seq))
         self.exec("INSERT INTO {p}result_units VALUES (?, ?, ?)", (lid, jur, tz))
 
+    def _decode(self, value) -> dict:
+        return value if isinstance(value, dict) else json.loads(value)
+
     def version(self, vid, lid, pack, seq, source="src-X", parallel="", jur="KR", chunks=1,
-                text="body", edges=()):
-        """Design 7.2 step 6: node, edges, vectors, sources, then the revision row."""
+                text="body", edges=(), node_extra=None, edge_extra=None):
+        """Design 7.2 step 6: node, edges, vectors, sources, then the revision row.
+
+        The candidate digest comes from the input. Just before registration the
+        digest is computed again from the stored rows; a difference rolls back.
+        """
         self.exec("INSERT INTO {p}versions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                   (vid, lid, pack, jur, source, parallel, vid, seq))
         cid = "vc:" + vid
-        props = {"pack_id": pack, "title": "t"}
+        props = {"pack_id": pack, "title": "t", **(node_extra or {})}
+        eprops = {"pack_id": pack, **(edge_extra or {})}
+        parts = [f"{text} part {i}" for i in range(chunks)]
+        cand_edges = [(r, t, _content_props(eprops)) for r, t in edges]
+        candidate = content_digest("Article", props, text, parts, cand_edges)
         self.exec("INSERT INTO {p}graph_nodes VALUES (?, ?)", (cid, self.js(props)))
         for relation, to_id in edges:
-            self.exec("INSERT INTO {p}graph_edges VALUES (?, ?, ?, ?)",
-                      (cid, relation, to_id, self.js({"pack_id": pack})))
-        actual = [tuple(r) for r in self.exec("SELECT relation, to_id FROM {p}graph_edges WHERE from_id = ?",
-                                               (cid,)).fetchall()]
-        parts = [f"{text} part {i}" for i in range(chunks)]
+            self.exec("INSERT INTO {p}graph_edges VALUES (?, ?, ?, ?)", (cid, relation, to_id, self.js(eprops)))
+        stored_props = self._decode(self.exec("SELECT properties FROM {p}graph_nodes WHERE node_id = ?",
+                                              (cid,)).fetchone()[0])
+        stored_edges = [(r, t, _content_props(self._decode(pr))) for r, t, pr in self.exec(
+            "SELECT relation, to_id, properties FROM {p}graph_edges WHERE from_id = ?", (cid,)).fetchall()]
+        if content_digest("Article", stored_props, text, parts, stored_edges) != candidate:
+            raise DigestMismatchError("version_digest_mismatch")
         rows = [(cid if i == 0 else f"{cid}#{i}", body) for i, body in enumerate([text] + parts)]
         for sid, body in rows:
             if self.dialect == "pg":  # Design 7.2: vector first, then source, like load_chunks (R8).
                 self.exec("INSERT INTO {p}vectors VALUES (?, ?, ?)", (sid, body, self.js({"pack_id": pack})))
             self.exec("INSERT INTO {p}doc_sources VALUES (?, ?, ?)", (sid, body, self.js({"pack_id": pack})))
         self.exec("INSERT INTO {p}content_revisions VALUES (?, ?, ?, ?, ?)",
-                  (cid, vid, content_digest("Article", props, text, parts, actual),
-                   body_digest("Article", props, text), seq))
+                  (cid, vid, candidate, body_digest("Article", props, text), seq))
         for i, (sid, body) in enumerate(rows):
             self.exec("INSERT INTO {p}content_sources VALUES (?, ?, ?, ?, ?)",
                       (cid, i, "body" if i == 0 else "chunk", sid,
@@ -572,7 +597,7 @@ def run_cases(db: Db) -> list[tuple[str, str, str]]:
         try:
             result = body()
             db.commit()  # Deferred foreign keys are checked here (design 5.2, R1).
-        except OverlapRejectedError as exc:
+        except (OverlapRejectedError, DigestMismatchError) as exc:
             db.rollback()
             result = "rejected-by-check: " + str(exc).split(" ")[0]
         except errors as exc:
@@ -811,9 +836,75 @@ def run_cases(db: Db) -> list[tuple[str, str, str]]:
     case("R3 R12 change the relation of a content edge", "rejected-by-db: version_content_immutable",
          change_edge)
     stored = db.exec("SELECT content_digest FROM {p}content_revisions WHERE content_id = 'vc:M'").fetchone()[0]
-    actual = [tuple(r) for r in db.exec("SELECT relation, to_id FROM {p}graph_edges WHERE from_id = 'vc:M'")]
+    actual = [(r, t, _content_props(db._decode(pr))) for r, t, pr in
+              db.exec("SELECT relation, to_id, properties FROM {p}graph_edges WHERE from_id = 'vc:M'")]
     note("R3 stored content_digest matches the actual outgoing edge rows", "True",
          stored == content_digest("Article", {"pack_id": "pk-a", "title": "t"}, "m", ["m part 0"], actual))
+
+    # B1 (round 3): a number written as 1 and as 1.0 gives different digest bytes. JSONB equality
+    # treats them as equal, so the PostgreSQL trigger compares the text form.
+    def weighted():
+        s = db.alloc()
+        cid = db.version("W", "L-9", "pk-a", s, source="src-W", text="w", edges=[("CITES", "L-3")],
+                         node_extra={"weight": 1}, edge_extra={"weight": 1})
+        db.state("W", cid, s, "unknown", None, "unbounded", None)
+        db.stamp(tick())
+        return "accepted"
+
+    case("B1 setup: revision with integer node and edge properties (stored digest rechecked)", "accepted",
+         weighted)
+    one_point_zero = '{"pack_id": "pk-a", "title": "t", "weight": 1.0}'
+
+    def node_int_to_float():
+        db.exec("UPDATE {p}graph_nodes SET properties = ? WHERE node_id = 'vc:W'", (one_point_zero,))
+        return "accepted"
+
+    case("B1 change a revision node property from 1 to 1.0", "rejected-by-db: version_content_immutable",
+         node_int_to_float)
+
+    def edge_int_to_float():
+        db.exec("UPDATE {p}graph_edges SET properties = ? WHERE from_id = 'vc:W'",
+                ('{"pack_id": "pk-a", "weight": 1.0}',))
+        return "accepted"
+
+    case("B1 change a content edge property from 1 to 1.0", "rejected-by-db: version_content_immutable",
+         edge_int_to_float)
+
+    def same_representation():
+        db.exec("UPDATE {p}graph_nodes SET properties = ? WHERE node_id = 'vc:W'",
+                (db.js({"pack_id": "pk-a", "title": "t", "weight": 1}),))
+        db.exec("UPDATE {p}graph_edges SET properties = ? WHERE from_id = 'vc:W'",
+                (db.js({"pack_id": "pk-a", "weight": 1}),))
+        return "accepted"
+
+    case("B1 control: rewrite node and edge with the same representation", "accepted", same_representation)
+    w_props = db._decode(db.exec("SELECT properties FROM {p}graph_nodes WHERE node_id = 'vc:W'").fetchone()[0])
+    w_edges = [(r, t, _content_props(db._decode(pr))) for r, t, pr in
+               db.exec("SELECT relation, to_id, properties FROM {p}graph_edges WHERE from_id = 'vc:W'")]
+    w_stored = db.exec("SELECT content_digest FROM {p}content_revisions WHERE content_id = 'vc:W'").fetchone()[0]
+    note("B1 digest recomputed from the stored rows equals the registered digest", "True",
+         content_digest("Article", w_props, "w", ["w part 0"], w_edges) == w_stored)
+
+    # N4 (round 3): a past revision or a past state gets no new rows.
+    def chunk_to_past_revision():
+        db.alloc()
+        db.exec("INSERT INTO {p}doc_sources VALUES ('vc:W#9', 'late chunk', ?)", (db.js({"pack_id": "pk-a"}),))
+        db.exec("INSERT INTO {p}content_sources VALUES ('vc:W', 9, 'chunk', 'vc:W#9', 'x')")
+        db.stamp(tick())
+        return "accepted"
+
+    case("N4 add a chunk source to a revision of an earlier transaction",
+         "rejected-by-db: version_content_immutable", chunk_to_past_revision)
+
+    def evidence_to_past_state():
+        s = db.alloc()
+        past = db.exec("SELECT recorded_from_seq FROM {p}version_states WHERE version_id = 'W'").fetchone()[0]
+        db.evidence("W", past, "vc:W")
+        db.stamp(tick())
+        return f"accepted (current seq {s})"
+
+    case("N4 add evidence to a state of an earlier transaction", "rejected-by-db: version_history_immutable",
+         evidence_to_past_state)
 
     # R4: logical target ownership in both write orders, and version edge endpoints.
     def target_foreign_node():
@@ -1040,6 +1131,12 @@ def run_cases(db: Db) -> list[tuple[str, str, str]]:
          next_batch_moves_node_only)
 
     if db.dialect == "pg":
+        # B1 control: jsonb equality misses 1 -> 1.0, the text form does not.
+        eq, text_eq = db.exec("SELECT '{\"w\": 1}'::jsonb = '{\"w\": 1.0}'::jsonb, "
+                              "'{\"w\": 1}'::jsonb::text = '{\"w\": 1.0}'::jsonb::text").fetchone()
+        db.rollback()
+        note("B1 control: pg jsonb equal, jsonb text equal for 1 and 1.0", "True False", f"{eq} {text_eq}")
+
         # R6: the PostgreSQL vector table is protected by a trigger, so old code cannot change it.
         def vec_upsert():
             db.exec("INSERT INTO {p}vectors VALUES ('vc:A#1', 'changed', ?) ON CONFLICT (node_id) DO UPDATE "
