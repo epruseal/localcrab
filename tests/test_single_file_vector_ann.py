@@ -262,6 +262,7 @@ def test_top_row_delete_and_external_insert_rebuild_but_non_vector_commit_does_n
     path, shared, vec, make = env
     _other_shared, writer = make()
     build = _counter(monkeypatch, vec, "_build_ann_cache")
+    update = _counter(monkeypatch, vec, "_update_ann_cache")
     rerank = _counter(monkeypatch, vec, "_knn_bit_rerank")
     vec.query("synthetic document 1 topic 1")
     assert len(build) == 1
@@ -271,14 +272,16 @@ def test_top_row_delete_and_external_insert_rebuild_but_non_vector_commit_does_n
     side.commit()
     side.close()
     vec.query("synthetic document 1 topic 1")
-    assert len(build) == 1
+    assert len(build) == 1 and not update
     writer.upsert_texts(["new doc"], [{"pack_id": "A", "space": "s1"}], ["added"])
     assert "added" in _ids(vec.query("new doc", n_results=N + 2))
-    assert len(build) == 2
-    writer.delete(["added"])  # the largest rowid: max(rowid) drops, so the next query rebuilds
+    assert len(build) == 1 and len(update) == 1  # #820: the external insert is applied as an update
+    # The largest rowid: max(rowid) drops below the base maximum, so the next query takes a
+    # full build (#820 `stamp_regressed`).
+    writer.delete(["added"])
     hits = vec.query("synthetic document 1 topic 1", n_results=N + 2)
     assert "added" not in _ids(hits)
-    assert len(build) == 3 and len(rerank) == 4
+    assert len(build) == 2 and len(update) == 2 and len(rerank) == 4
 
 
 def test_in_place_metadata_update_is_visible_without_rebuilding(env, monkeypatch):
