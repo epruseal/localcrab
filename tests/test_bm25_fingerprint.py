@@ -1317,14 +1317,14 @@ def test_411_per_pack_search_probes_once_and_matches_loop() -> None:
     packs = [f"p{i}" for i in range(12)]
     hybrid, doc_store = _warm_hybrid(packs)
     try:
-        loop_hits = {
-            p: hybrid._bm25_search("alpha", spaces=None, limit=5, pack_ids=[p])
-            for p in packs
-        }
+        # #781: one call scores all packs with the statistics of all of them.
+        want = hybrid._bm25.state.index.search_per_pack("alpha", limit=5, pack_ids=packs)
+        expected = {p: [dict(h, source="bm25") for h in want.get(p, [])] for p in packs}
         doc_store.bm25_fingerprint.reset_mock()
         got = hybrid._bm25_search_per_pack("alpha", None, 5, pack_ids=packs)
         assert doc_store.bm25_fingerprint.call_count == 1
-        assert got == loop_hits
+        assert got == expected
+        assert all(got[p] for p in packs)
 
         doc_store.bm25_fingerprint.reset_mock()
         registry = [PackInfo(pack_id=p, title=p, description="") for p in packs]
@@ -1357,7 +1357,7 @@ def test_411_per_pack_search_pins_state_across_publish() -> None:
     hybrid, _doc_store = _warm_hybrid(packs)
     try:
         pinned = hybrid._bm25.state
-        real_search = pinned.index.search
+        real_search = pinned.index.search_per_pack
         seen = []
 
         def publish_after_first(*args, **kwargs):
@@ -1373,9 +1373,9 @@ def test_411_per_pack_search_pins_state_across_publish() -> None:
             seen.append(1)
             return real_search(*args, **kwargs)
 
-        pinned.index.search = publish_after_first
+        pinned.index.search_per_pack = publish_after_first
         got = hybrid._bm25_search_per_pack("alpha", None, 5, pack_ids=packs)
-        assert len(seen) == 2  # both packs searched the pinned index
+        assert len(seen) == 1  # #781: one call searched both packs on the pinned index
         assert got["b"], "second pack must still see the pinned generation"
     finally:
         hybrid.shutdown_bm25()
@@ -1405,7 +1405,7 @@ def test_411_per_pack_search_instance_override_returns_none_before_probe() -> No
 def test_411_per_pack_search_exception_returns_none() -> None:
     hybrid, _doc_store = _warm_hybrid(["a"])
     try:
-        hybrid._bm25.state.index.search = MagicMock(side_effect=RuntimeError("boom"))
+        hybrid._bm25.state.index.search_per_pack = MagicMock(side_effect=RuntimeError("boom"))
         assert hybrid._bm25_search_per_pack("alpha", None, 5, pack_ids=["a"]) is None
     finally:
         hybrid.shutdown_bm25()

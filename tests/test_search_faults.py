@@ -94,6 +94,81 @@ def test_s0_fault_run_injects_every_scenario(tmp_path):
         assert (tmp_path / "faults" / scenario["id"] / "result.json").exists()
 
 
+_HEAVY = ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 2000) "
+          "SELECT count(*) FROM c")
+
+
+class _Counting:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self) -> int:
+        self.calls += 1
+        return 0
+
+
+def _slot_store(tmp_path):
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+
+    return LocalSQLDocStore(str(tmp_path / "slot.db"))
+
+
+def test_cancel_slot_follows_a_store_that_replaced_its_connection(tmp_path):
+    """#781: an interrupted busy_timeout restore closes the store connection mid-call (CI C1)."""
+    store = _slot_store(tmp_path)
+    slot = faults._CancelSlot(store)
+    old = store._conn
+    handler = _Counting()
+
+    def replace() -> str:
+        old.execute(_HEAVY).fetchone()
+        store._discard_conn(old)
+        return "done"
+
+    assert slot.call(handler, replace) == "done"
+    assert handler.calls > 0
+    assert slot.replaced == 1
+    assert slot.state() is None
+    new = store._conn
+    assert new is not old
+    seen = handler.calls
+    new.execute(_HEAVY).fetchone()
+    assert handler.calls == seen
+    store.close()
+
+
+def test_cancel_slot_clears_the_handler_and_reports_an_open_transaction(tmp_path):
+    store = _slot_store(tmp_path)
+    slot = faults._CancelSlot(store)
+    conn = store._conn
+    handler = _Counting()
+    slot.call(handler, lambda: conn.execute("BEGIN"))
+    assert slot.replaced == 0
+    assert slot.state() == {"in_tx": True}
+    conn.rollback()
+    seen = handler.calls
+    conn.execute(_HEAVY).fetchone()
+    assert handler.calls == seen
+    assert slot.state() is None
+    store.close()
+
+
+def test_cancel_slot_reports_a_replaced_connection_that_stays_open(tmp_path):
+    store = _slot_store(tmp_path)
+    slot = faults._CancelSlot(store)
+    old = store._conn
+
+    def swap() -> None:
+        store._local.conn = store._new_conn()
+
+    slot.call(_Counting(), swap)
+    assert slot.replaced == 1
+    assert slot.state() == {"replaced_connection_open": True}
+    old.set_progress_handler(None, 0)
+    old.close()
+    store.close()
+
+
 @pytest.mark.parametrize(("ro_delay", "budget_scale", "scenarios"), [
     pytest.param("0.5", "1", "C3,K1", id="parent_stall"),
     pytest.param("0", "50", "C3", id="fast_runner"),

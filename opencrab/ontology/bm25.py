@@ -159,11 +159,15 @@ class BM25Index:
         index = BM25Index.build(doc_store.list_nodes(limit=10000))
         results = index.search("machine learning", pack_ids=["my-pack"], limit=10)
 
-    The index is a build-time snapshot. ``build`` computes token lists, IDF,
-    average length and pack membership (``_pack_buckets``) once. Do not
-    mutate the input nodes afterwards. ``search`` re-checks each candidate's
-    pack against the requested scope, so a node moved out of a pack never
-    appears for it. A node moved into a pack stays invisible until a rebuild.
+    The index is a build-time snapshot. ``build`` computes token lists and
+    pack membership (``_pack_buckets``) once. Do not mutate the input nodes
+    afterwards. ``search`` re-checks each candidate's pack against the
+    requested scope, so a node moved out of a pack never appears for it. A
+    node moved into a pack stays invisible until a rebuild.
+
+    #781: a search takes N, the average length and each query term's document
+    frequency from the documents of the requested packs only. Documents of
+    other packs in the index do not change its results or scores.
     """
 
     def __init__(self) -> None:
@@ -172,9 +176,8 @@ class BM25Index:
         # #411: scope_pack_id -> ascending doc positions. Lets a search walk
         # only the requested packs' documents instead of the whole index.
         self._pack_buckets: dict[str, list[int]] = {}
-        self._df: Counter[str] = Counter()           # document frequency
-        self._avgdl: float = 0.0                     # average document length
-        self._idf: dict[str, float] = {}             # IDF cache
+        # #781: N, avgdl and df come from the requested packs at search time, so the
+        # index keeps no corpus-wide statistics.
         # Build-time fingerprint of the source doc set; consumers compare it
         # against the live store fingerprint to decide whether to rebuild.
         self._fingerprint: tuple[int, str] = (0, "")
@@ -232,22 +235,8 @@ class BM25Index:
             if pid is not None:
                 idx._pack_buckets.setdefault(pid, []).append(pos)
 
-        # Document frequency
-        for toks in idx._tokens:
-            for term in set(toks):
-                idx._df[term] += 1
-
-        # Average document length
-        total_len = sum(len(t) for t in idx._tokens)
-        idx._avgdl = total_len / max(len(idx._tokens), 1)
-
-        # Pre-compute IDF for all known terms
-        n = len(nodes)
-        for term, df in idx._df.items():
-            idx._idf[term] = bm25_idf(n, df)
-
         idx._fingerprint = fingerprint if fingerprint is not None else compute_fingerprint(nodes)
-        logger.debug("BM25Index built: %d nodes, %d unique terms", n, len(idx._idf))
+        logger.debug("BM25Index built: %d nodes, %d packs", len(nodes), len(idx._pack_buckets))
         return idx
 
     @property
@@ -296,6 +285,37 @@ class BM25Index:
             to no pack is outside every read scope (#143 invariant 5), so
             passing True does not surface legacy rows.
         """
+        return [self._hit(i, score) for i, score, _pid in self._scored(query, spaces, pack_ids)[:limit]]
+
+    def search_per_pack(
+        self,
+        query: str,
+        spaces: list[str] | None = None,
+        limit: int = 10,
+        *,
+        pack_ids: list[str],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return the top ``limit`` hits of each requested pack (#781).
+
+        One call scores every requested pack with the statistics of all of
+        them, as ``search`` with the same ``pack_ids`` does, and cuts the list
+        of each pack. A pack without a hit is absent. ``limit`` slices each
+        pack's list as ``search`` slices its one list.
+        """
+        groups: dict[str, list[tuple[int, float]]] = {}
+        for i, score, pid in self._scored(query, spaces, pack_ids):
+            groups.setdefault(pid, []).append((i, score))
+        out: dict[str, list[dict[str, Any]]] = {}
+        for pid, scored in groups.items():
+            hits = [self._hit(i, score) for i, score in scored[:limit]]
+            if hits:
+                out[pid] = hits
+        return out
+
+    def _scored(
+        self, query: str, spaces: list[str] | None, pack_ids: list[str]
+    ) -> list[tuple[int, float, str]]:
+        """``(position, score, pack)`` of each match, best first, ties by position."""
         q_tokens = _tokenize(query)
         if not q_tokens or not self._docs:
             return []
@@ -305,8 +325,14 @@ class BM25Index:
         # not honoured -- rows outside every pack are outside every read
         # scope (#143 invariant 5).
         _pack_set: set[str] = set(pack_ids or ())
+        q_set = set(q_tokens)
 
-        scores: list[tuple[int, float]] = []
+        # #781: N, the total length and the document frequency count every
+        # document of the requested packs, also those the space filter drops.
+        n_docs = 0
+        total_len = 0
+        df: Counter[str] = Counter()
+        candidates: list[tuple[int, str, dict[str, int], int]] = []
 
         # #411: walk only the documents of the requested packs. The bucket is
         # a build-time snapshot, so each candidate's pack is re-checked with
@@ -314,44 +340,52 @@ class BM25Index:
         for pack_id in _pack_set:
             for i in self._pack_buckets.get(pack_id, ()):
                 doc = self._docs[i]
-                # Space filter
-                if spaces and doc.get("space") not in spaces:
-                    continue
                 # Pack filter (#147). Unconditional: an EMPTY pack set never
                 # reaches this loop, and a document with no pack_id is in no
                 # bucket. The index is a process-wide singleton holding every
                 # user's nodes; isolation rests on this scope check.
                 if not in_pack_scope(doc, _pack_set):
                     continue
-
                 toks = self._tokens[i]
-                score = bm25_score(q_tokens, Counter(toks), self._idf, len(toks), self._avgdl)
+                n_docs += 1
+                total_len += len(toks)
+                counts = Counter(toks)
+                tf = {term: counts[term] for term in q_set if term in counts}
+                df.update(tf.keys())
+                # Space filter
+                if tf and not (spaces and doc.get("space") not in spaces):
+                    candidates.append((i, pack_id, tf, len(toks)))
 
-                if score > 0:
-                    scores.append((i, score))
+        if not n_docs:
+            return []
+        avgdl = total_len / n_docs
+        idf = {term: bm25_idf(n_docs, count) for term, count in df.items()}
+        scores: list[tuple[int, float, str]] = []
+        for i, pack_id, tf, dl in candidates:
+            score = bm25_score(q_tokens, tf, idf, dl, avgdl)
+            if score > 0:
+                scores.append((i, score, pack_id))
 
         # Ties keep ascending document position, as the old stable
         # reverse-sort over a position-ordered scan did.
         scores.sort(key=lambda x: (-x[1], x[0]))
+        return scores
 
-        results = []
-        for idx, score in scores[:limit]:
-            doc = self._docs[idx]
-            # #147: the same strict rule the filter above used. Reporting a
-            # pack_id derived by a looser rule than the one that admitted the
-            # row would put a value in the response that no access decision
-            # was ever made on.
-            pid = scope_pack_id(doc)
-            results.append({
-                "node_id": doc.get("node_id"),
-                "space": doc.get("space"),
-                "node_type": doc.get("node_type"),
-                "score": round(score, 4),
-                "properties": doc.get("properties") or {},
-                "text": _node_text(doc),
-                "pack_id": pid,
-            })
-        return results
+    def _hit(self, idx: int, score: float) -> dict[str, Any]:
+        doc = self._docs[idx]
+        # #147: the same strict rule the filter above used. Reporting a
+        # pack_id derived by a looser rule than the one that admitted the
+        # row would put a value in the response that no access decision
+        # was ever made on.
+        return {
+            "node_id": doc.get("node_id"),
+            "space": doc.get("space"),
+            "node_type": doc.get("node_type"),
+            "score": round(score, 4),
+            "properties": doc.get("properties") or {},
+            "text": _node_text(doc),
+            "pack_id": scope_pack_id(doc),
+        }
 
     def __len__(self) -> int:
         return len(self._docs)

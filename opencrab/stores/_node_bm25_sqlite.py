@@ -375,6 +375,76 @@ def pending_count(conn: sqlite3.Connection) -> int:
     return int(conn.execute(f"SELECT COUNT(*) FROM {PENDING}").fetchone()[0])
 
 
+def scope_pending_keys(
+    conn: sqlite3.Connection, row_to_node: RowToNode, pack_set: list[str]
+) -> list[tuple[str, str]]:
+    """Pending keys that a search of ``pack_set`` sees, in key order (#781).
+
+    A key counts when its indexed row is in one of the packs or its current
+    ``doc_nodes`` row is. The current pack uses ``scope_pack_id``, the rule that
+    fills ``pack_id`` of the index rows. A key of no requested pack does not count.
+    """
+    from opencrab.ontology.pack_provenance import scope_pack_id
+
+    allowed = sorted(set(pack_set))
+    if not allowed:
+        return []
+    # The pack list appears three times and is bound once (numbered parameters).
+    marks = _numbered(1, len(allowed))
+    # One SQL pass drops the keys that are surely out of scope: no indexed row in the packs, and
+    # a current row whose valid JSON properties carry a text pack_id outside the packs. Python
+    # then confirms the rest with ``scope_pack_id``. The SQL test drops a key only when that
+    # rule also gives an out-of-scope pack (or none for a corrupted row), so the result is the
+    # same as a Python check of every key. Out-of-scope rows that SQL drops cost no Python
+    # work; rows with an escaped NUL, broken JSON or a non-text pack_id still go to Python.
+    # SQLite JSON functions cut a key or a value at an escaped NUL (``\u0000``), so a key such
+    # as ``"pack_id\u0000x"`` can read as ``pack_id``. Rows with that escape go to Python.
+    rows = conn.execute(
+        f"SELECT p.space, p.node_id, d.pack_id IN ({marks}) FROM {PENDING} p "
+        f"LEFT JOIN {DOCS} d ON d.space = p.space AND d.node_id = p.node_id "
+        "LEFT JOIN doc_nodes n ON n.space = p.space AND n.node_id = p.node_id "
+        f"WHERE d.pack_id IN ({marks}) OR (n.node_id IS NOT NULL AND NOT ("
+        "json_valid(n.properties) AND instr(n.properties, '\\u0000') = 0 "
+        "AND json_type(n.properties, '$.pack_id') = 'text' "
+        f"AND json_extract(n.properties, '$.pack_id') NOT IN ({marks}))) "
+        "ORDER BY p.space, p.node_id",
+        allowed,
+    ).fetchall()
+    found: list[tuple[str, str]] = []
+    for space, node_id, indexed_in_scope in rows:
+        if indexed_in_scope:
+            found.append((space, node_id))
+            continue
+        row = conn.execute(
+            f"SELECT {_NODE_COLUMNS} FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)
+        ).fetchone()
+        if row is not None and scope_pack_id(row_to_node(row)) in allowed:
+            found.append((space, node_id))
+    return found
+
+
+def drain_keys(
+    conn: sqlite3.Connection, row_to_node: RowToNode, keys: list[tuple[str, str]]
+) -> int:
+    """Reindex the given keys that are still pending (#781). Returns how many it processed.
+
+    The search-time drain finds the keys of its scope once with ``scope_pending_keys`` and
+    gives them here in batches. A key that another writer drained in between is skipped.
+    """
+    meta = _meta(conn)
+    _require_format(meta)
+    done = 0
+    for space, node_id in keys:
+        still = conn.execute(
+            f"SELECT 1 FROM {PENDING} WHERE space=? AND node_id=?", (space, node_id)
+        ).fetchone()
+        if still is None:
+            continue
+        _reindex_or_raise(conn, row_to_node, space, node_id, meta)
+        done += 1
+    return done
+
+
 def has_pending(conn: sqlite3.Connection) -> bool:
     return conn.execute(f"SELECT 1 FROM {PENDING} LIMIT 1").fetchone() is not None
 
@@ -436,6 +506,15 @@ def _placeholders(n: int) -> str:
     return ",".join("?" for _ in range(n))
 
 
+def _numbered(first: int, n: int) -> str:
+    """``?first, ..., ?(first + n - 1)``: numbered parameters that a statement can reuse.
+
+    #781: a value list that appears more than once in a statement is bound once, so the
+    statement needs no more SQL variables than the list has values.
+    """
+    return ",".join(f"?{i}" for i in range(first, first + n))
+
+
 def serving_fault(conn: sqlite3.Connection, *, pending: bool) -> str | None:
     """Return the first serving check that the snapshot fails, or ``None`` (#554).
 
@@ -465,6 +544,80 @@ def serving_fault(conn: sqlite3.Connection, *, pending: bool) -> str | None:
         if rows != doc_count:
             return f"doc_nodes rows {rows} differ from stats doc_count {doc_count} with no pending rows"
     return None
+
+
+def _scope_statistics(
+    conn: sqlite3.Connection,
+    session: Any | None,
+    pack_set: list[str],
+    n_docs: int,
+    dfs: dict[str, int],
+    cfs: dict[str, int],
+) -> tuple[int, int, dict[str, int]]:
+    """``(N, total length, df per term)`` of the indexed documents in ``pack_set`` (#781).
+
+    ``dfs`` and ``cfs`` are the index-wide values of the query terms. A session of the
+    #667 cache keeps the values of one database version.
+    """
+    key = tuple(pack_set)
+    docs = session.scope_get(("docs", key)) if session is not None else None
+    if docs is None:
+        row = conn.execute(
+            f"SELECT COUNT(*), TOTAL(dl) FROM {DOCS} WHERE pack_id IN ({_placeholders(len(key))})",
+            key,
+        ).fetchone()
+        docs = (int(row[0]), int(row[1]))
+        if session is not None:
+            session.scope_put(("docs", key), docs)
+    n_scope, len_scope = docs
+    if n_scope == n_docs:
+        # Every indexed document is in the scope, so the index-wide df is the scope df.
+        return n_scope, len_scope, dict(dfs)
+    return n_scope, len_scope, _scope_frequencies(conn, session, key, dfs, cfs)
+
+
+def _scope_frequencies(
+    conn: sqlite3.Connection,
+    session: Any | None,
+    key: tuple[str, ...],
+    dfs: dict[str, int],
+    cfs: dict[str, int],
+) -> dict[str, int]:
+    """df of each term among the indexed documents of the packs in ``key`` (#781).
+
+    The count reads the term's MATCH set, the same set as the pruner's ``_match_docs``.
+    The statement also counts the whole MATCH set. When that count differs from the
+    index-wide df, the term's df is counted again from the instance vocabulary, which the
+    full computation reads. A heavy term's value is cached, as its index-wide pair is (#667).
+    """
+    # ?1 is the MATCH term (used twice); the packs follow, so the statement binds the term once.
+    marks = _numbered(2, len(key))
+    out: dict[str, int] = {}
+    for term, df in dfs.items():
+        heavy = session is not None and cfs[term] > _prune.FULL_SCAN_CF_MAX
+        if heavy:
+            hit = session.scope_get(("df", term, key))
+            if hit is not None:
+                out[term] = hit[0]
+                continue
+        match = '"' + term.replace('"', '""') + '"'
+        total, scoped = conn.execute(
+            f"SELECT (SELECT count(*) FROM {FTS} WHERE {FTS} MATCH ?1), count(*) "
+            f"FROM {FTS} f JOIN {DOCS} d ON d.doc_key = f.rowid "
+            f"WHERE {FTS} MATCH ?1 AND d.pack_id IN ({marks})",
+            [match, *key],
+        ).fetchone()
+        if int(total) != df:
+            logger.warning("node BM25 scope df read the vocabulary table: match count differs")
+            scoped = conn.execute(
+                f"SELECT count(DISTINCT v.doc) FROM {VINST} v JOIN {DOCS} d ON d.doc_key = v.doc "
+                f"WHERE v.term = ?1 AND d.pack_id IN ({marks})",
+                [term, *key],
+            ).fetchone()[0]
+        out[term] = int(scoped)
+        if heavy:
+            session.scope_put(("df", term, key), (int(scoped),))
+    return out
 
 
 def search(
@@ -529,10 +682,15 @@ def _search(
     # the one read before BEGIN and gives a cache session only when no commit came between.
     session = cache_scope.open() if cache_scope is not None else None
     warnings: list[str] = []
+    pack_set = sorted({p for p in pack_ids if p})
+    # #781: the warning counts only the pending keys of the requested packs. The count of the
+    # whole table still chooses the serving check and the pruning entry below; both keep the
+    # result the same.
     n_pending = pending_count(conn)
     if n_pending:
-        warnings.append(PENDING_WARNING.format(n=n_pending))
-    pack_set = sorted({p for p in pack_ids if p})
+        n_seen = len(scope_pending_keys(conn, row_to_node, pack_set))
+        if n_seen:
+            warnings.append(PENDING_WARNING.format(n=n_seen))
     q_terms = [fts_term(t) for t in tokenize(question)]
     if not q_terms or not pack_set:
         return empty, warnings
@@ -546,17 +704,16 @@ def _search(
     n_docs = int(stats[0]) if stats else 0
     if n_docs <= 0:
         return empty, warnings
-    avgdl = int(stats[1]) / n_docs
 
     uniq = list(dict.fromkeys(q_terms))
-    idf: dict[str, float] = {}
+    # ``dfs`` and ``cfs`` are index-wide. They choose paths, check the MATCH sets of the
+    # pruner and explain the latency warning. The scores use the scope values below (#781).
     dfs: dict[str, int] = {}
     cfs: dict[str, int] = {}
     # #667: heavy terms come from the cache. The vocabulary read costs time in proportion to
     # the term's occurrences, so only the terms the cache does not hold are read.
     cached, missing = _cache.cached_stats(session, uniq)
     for term, (df, cnt) in cached.items():
-        idf[term] = bm25_idf(n_docs, df)
         dfs[term] = df
         cfs[term] = cnt
     if missing:
@@ -565,7 +722,6 @@ def _search(
             missing,
         ):
             if df:
-                idf[term] = bm25_idf(n_docs, int(df))
                 dfs[term] = int(df)
                 cfs[term] = int(cnt)
                 if session is not None and int(cnt) > _prune.FULL_SCAN_CF_MAX:
@@ -577,6 +733,13 @@ def _search(
         1 for term, df in dfs.items()
         if 2 * df > n_docs or cfs[term] > _prune.FULL_SCAN_CF_MAX
     )
+    # #781: N, avgdl and df of the scores come from the indexed documents of the requested
+    # packs, so documents of other packs do not change the scores or the order.
+    n_scope, len_scope, scope_df = _scope_statistics(conn, session, pack_set, n_docs, dfs, cfs)
+    if n_scope <= 0:
+        return empty, warnings
+    avgdl = len_scope / n_scope
+    idf = {term: bm25_idf(n_scope, df) for term, df in scope_df.items() if df > 0}
 
     def full_scored() -> list[tuple]:
         space_sql = ""

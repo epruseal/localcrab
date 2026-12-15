@@ -47,6 +47,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
@@ -483,8 +484,14 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             logger.debug("node BM25 status read failed: %s", exc)
             return False
 
-    def _node_bm25_try_drain(self) -> None:
-        """Drain pending keys without waiting for locks (design 4.6)."""
+    def _node_bm25_try_drain(self, pack_ids: list[str] | None = None) -> None:
+        """Drain pending keys without waiting for locks (design 4.6).
+
+        #781: the keys of ``pack_ids`` go first. One SQL pass finds them, and the time budget
+        starts after that pass. The first scope batch and the first whole-table batch always
+        run; more batches run while the budget lasts. The pass time grows with the whole
+        pending table, so a large backlog adds that time to the search.
+        """
         if self._shared is not None and self._shared.in_unit_of_work:
             # #671: inside a unit of work this thread already holds the writer lock and an open
             # transaction. A drain here would BEGIN a nested transaction and roll the unit back.
@@ -502,16 +509,28 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             old_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
             conn.execute(f"PRAGMA busy_timeout={int(self._NODE_BM25_DRAIN_BUSY_MS)}")
             try:
+                batch = self._NODE_BM25_DRAIN_BATCH
+                scope = sorted({p for p in pack_ids or () if p})
+                # One pass finds the keys of the scope; the batches below only take them.
+                # The budget starts after this pass, so a long pass over many pending keys
+                # of other packs cannot skip the first scope batch.
+                keys = _nbm.scope_pending_keys(conn, self._row_to_node, scope) if scope else []
                 deadline = time.monotonic() + self._NODE_BM25_DRAIN_SECONDS
-                while time.monotonic() < deadline:
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        done = _nbm.drain(conn, self._row_to_node, self._NODE_BM25_DRAIN_BATCH)
-                        conn.commit()
-                    except BaseException:
-                        conn.rollback()
-                        raise
-                    if done < self._NODE_BM25_DRAIN_BATCH:
+                for start in range(0, len(keys), batch):
+                    part = keys[start : start + batch]
+                    self._node_bm25_drain_tx(
+                        conn, lambda c, part=part: _nbm.drain_keys(c, self._row_to_node, part)
+                    )
+                    if time.monotonic() >= deadline:
+                        break
+                # The whole-table drain always takes at least one batch, as before #781, so
+                # pending keys of other packs (or of no pack) still drain when the scope step
+                # used the budget.
+                while True:
+                    done = self._node_bm25_drain_tx(
+                        conn, lambda c: _nbm.drain(c, self._row_to_node, batch)
+                    )
+                    if done < batch or time.monotonic() >= deadline:
                         break
             finally:
                 self._restore_busy_timeout(conn, old_timeout)
@@ -519,6 +538,25 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             logger.debug("node BM25 search-time drain skipped: %s", exc)
         finally:
             self._lock.release()
+
+    @staticmethod
+    def _node_bm25_drain_tx(conn: Any, step: Callable[[Any], int]) -> int:
+        """Run one drain batch in its own write transaction. Returns the processed count.
+
+        An interrupt (progress handler) can stop ``BEGIN IMMEDIATE`` after it opened the
+        transaction, so BEGIN is inside the rollback guard. A transaction that the caller
+        already holds makes BEGIN fail and is left alone.
+        """
+        outer = conn.in_transaction
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            done = step(conn)
+            conn.commit()
+        except BaseException:
+            if not outer and conn.in_transaction:
+                conn.rollback()
+            raise
+        return done
 
     def node_bm25_search(
         self,
@@ -536,7 +574,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         """
         if not self.supports_node_bm25:
             return None
-        self._node_bm25_try_drain()
+        self._node_bm25_try_drain(pack_ids)
         conn = self._conn
         own = not conn.in_transaction
         # #667: read the version token before BEGIN. A caller that already holds a
@@ -544,9 +582,11 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         scope = None
         if own and self._bm25_cache is not None and self._bm25_token is not None:
             scope = _ncache.Scope.before_begin(self._bm25_cache, self._bm25_token)
-        if own:
-            conn.execute("BEGIN")
         try:
+            # BEGIN is inside the try: an interrupted BEGIN can leave the transaction open,
+            # and the commit below then closes it (a commit with no transaction does nothing).
+            if own:
+                conn.execute("BEGIN")
             return _nbm.search(
                 conn, self._row_to_node, query,
                 pack_ids=pack_ids, spaces=spaces, limit=limit, per_pack=per_pack,

@@ -119,8 +119,8 @@ FTS5는 32768바이트보다 긴 용어를 바이트 단위로 자른다. 잘린
 2. pending 소진(4.6절).
 3. 하나의 읽기 트랜잭션에서 아래를 읽는다. 한 스냅숏이므로 stats, df, tf, pending, 상태가 서로 맞는다.
    - `meta.state`와 `meta.format`. 이 스냅숏에서 상태가 `ready`가 아니거나 형식이 이 코드의 형식과 다르면(다른 프로세스가 재설정했거나 지웠거나 다른 형식으로 바꾸었으면) DB 검색을 멈추고 기존 경로로 돌아간다. 검색 진입 전의 상태 확인(`node_bm25_ready`)도 같은 두 조건을 본다.
-   - 이 스냅숏의 pending 키 수. 0보다 크면 4.6절의 pending 경고를 낸다. 2번 소진과 이 스냅숏 사이에 다른 프로세스가 직접 SQL로 쓴 변경도 여기서 잡힌다.
-   - stats의 `doc_count`(N)와 `total_len`. N이 0이면 빈 결과다. `avgdl = total_len / N`이다.
+   - 이 스냅숏의 pending 키 수. 0보다 크면 4.6절의 pending 경고를 낸다. #781 이후 경고의 수는 요청 팩 범위에 걸린 키만 센다([issue-781-bm25-scope-stats.md](./issue-781-bm25-scope-stats.md) 3.2절). 2번 소진과 이 스냅숏 사이에 다른 프로세스가 직접 SQL로 쓴 변경도 여기서 잡힌다.
+   - stats의 `doc_count`(N)와 `total_len`. N이 0이면 빈 결과다. `avgdl = total_len / N`이다. #781 이후 점수의 N, avgdl, df는 요청 팩 범위의 색인 문서로 계산하고, 색인 전체 값은 서빙 검사와 경로 선택에만 쓴다(issue-781 문서 3.1절).
    - 고유 질의 용어의 df(`vrow`). df가 없는 용어는 기존처럼 건너뛴다.
    - 용어마다 `vinst`와 docs를 이어 요청 팩(빈 문자열 제외)과 `spaces` 안의 `(doc_key, tf)`를 얻는다. 후보마다 `dl`, `updated_at`, `space`, `node_id`, `pack_id`를 얻는다.
 4. 후보마다 `q_tokens`를 원래 순서(중복 포함)로 돌며 기존과 같은 식으로 점수를 더한다. 식은 `bm25.py`의 공용 함수 하나에 두고 메모리 색인과 DB 색인이 함께 부른다. 그래서 부동소수 연산 순서까지 같다.
@@ -131,7 +131,7 @@ FTS5는 32768바이트보다 긴 용어를 바이트 단위로 자른다. 잘린
 
 pending 행이 남은 동안 N, df, avgdl에는 아직 반영되지 않은 변경이 빠져 있다. 그동안 다른 문서의 점수가 전량 오라클과 조금 다를 수 있다. 이 상태는 늘 pending 경고와 함께 나온다.
 
-자동 팩 선택의 팩별 탐침(`_bm25_search_per_pack`)은 같은 계산을 한 번 하고 팩별로 상위 `limit`개씩 나눈다. 점수 통계가 전역이므로 팩마다 따로 부른 결과와 같다. 팩별 모드의 검사는 현재 팩이 색인 팩과 같을 것을 요구한다.
+자동 팩 선택의 팩별 탐침(`_bm25_search_per_pack`)은 같은 계산을 한 번 하고 팩별로 상위 `limit`개씩 나눈다. #781 이후 점수 통계는 그 호출이 요청한 팩 전체의 값이므로, 팩마다 따로 부른 결과가 아니라 같은 팩 집합 검색에서 그 팩의 항목을 고른 결과와 같다(issue-781 문서 2절). 팩별 모드의 검사는 현재 팩이 색인 팩과 같을 것을 요구한다.
 
 탐침의 coverage 경고는 선택 결과에 전달한다. `HybridQuery`에 `(팩별 결과, 경고)`를 돌려주는 `_bm25_search_per_pack_with_warnings`를 두고, `pack_registry`에 경고를 함께 돌려주는 `_choose_by_content_with_warnings`를 둔다. 기존 `_bm25_search_per_pack`과 `_choose_by_content`는 이 둘을 감싸 기존 반환 모양을 유지한다. `resolve_packs`는 탐침 경고가 있으면 새 선택 경고 코드 `auto_pack_probe_coverage`를 더한다. 문구 표는 `_MCP_WARNINGS`와 `_CLI_WARNINGS` 둘이고 두 표 모두에 이 코드를 넣는다. MCP 응답과 REST 응답(`apps/api/main.py`)은 `mcp_warning_text`를, CLI는 `cli_warning_text`를 쓴다. 탐침 때 pending이나 색인 오류로 선택이 달라졌고 최종 검색 때 그 상태가 풀렸어도 응답에 탐침 당시의 사실이 남는다. 기존 메모리 경로의 팩별 탐침도 같은 메서드로 자기 coverage 경고를 전달한다.
 
@@ -139,7 +139,7 @@ pending 행이 남은 동안 N, df, avgdl에는 아직 반영되지 않은 변�
 
 ### 4.6 pending 소진과 경고 계약
 
-- 검색은 `pending`이 있는지 `EXISTS`로 확인한다. 있으면 저장소 쓰기 트랜잭션(`BEGIN IMMEDIATE`)에서 키 묶음을 `reindex_key`로 처리한다. 묶음 크기와 검색 한 번의 시간 예산은 모듈 상수다. 예산이 끝나면 멈춘다.
+- 검색은 `pending`이 있는지 `EXISTS`로 확인한다. 있으면 저장소 쓰기 트랜잭션(`BEGIN IMMEDIATE`)에서 키 묶음을 `reindex_key`로 처리한다. 묶음 크기와 검색 한 번의 시간 예산은 모듈 상수다. 예산이 끝나면 멈춘다. #781 이후에는 요청 팩 범위의 키를 먼저 처리하고, 예산은 범위 키 탐색 뒤에 시작하며, 첫 범위 묶음과 첫 전체 묶음은 늘 돈다([issue-781-bm25-scope-stats.md](./issue-781-bm25-scope-stats.md) 3.2절과 4절).
 - 4.5절 3번의 스냅숏에서 pending이 남아 있으면 검색 결과와 함께 `BM25 coverage pending changes: <n> node rows are not indexed yet` 경고를 낸다. 소진이 잠금이나 읽기 전용 파일 때문에 실패해도 같은 경고를 낸다.
 - DB 색인 질의가 예외를 내면 빈 결과와 `BM25 coverage unavailable: node index query failed` 경고를 낸다. 기존 경로의 예외 삼킴(빈 결과, 경고 없음)은 DB 경로에 옮기지 않는다. 검색 스냅숏의 정합 점검(#554)에 걸린 검색도 같은 예외 경로로 이 경고를 낸다.
 - 검색의 소진은 잠금을 기다리지 않는다. 기존 `_tx`는 시간 제한 없는 프로세스 내부 `threading.Lock`을 먼저 얻으므로, 소진은 `_tx`를 쓰지 않고 그 잠금을 `acquire(blocking=False)`로 시도한다. 실패하면 소진을 건너뛴다. 잠금을 얻으면 같은 연결의 `busy_timeout`을 짧은 값(모듈 상수, 수십 ms)으로 낮춘 뒤 `BEGIN IMMEDIATE`를 실행하고, 끝나면 원래 값으로 되돌린다. 기존 `_checkpoint_if_wal_large`의 낮추기와 되돌리기 방식을 그대로 쓴다. `SQLITE_BUSY`면 소진을 건너뛴다. 건너뛴 검색은 스냅숏의 pending으로 경고를 내고 pending 키를 결과에서 뺀다. 그래서 검색 지연에 더해지는 잠금 대기는 위 짧은 값과 시간 예산으로 묶인다. 소진 묶음 크기는 한 묶음의 처리 시간이 예산을 크게 넘지 않게 정한다.
