@@ -3,15 +3,17 @@
 Part A checks the reference status rule of section 6 of the design. It is a
 pure function over version periods. It runs the #806 examples and the new
 #809 examples (several no-overlap units in one result unit) with
-counterexamples.
+counterexamples. It also checks minute and second valid_at as the whole
+unit (T-19) and the response for the sequence bound 0.
 
 Part B checks the timeline read of section 7 on stand-in tables. It runs the
 same keyset query on SQLite and, with --pg-url, on PostgreSQL. It checks that
 a paged walk at a fixed sequence bound B returns the full control list with
 no gap and no duplicate, also when rows are added, corrected and retracted
 between pages. It checks the range filter, the unknown tail group, the total,
-the pack scope and the byte order of text tie keys. The two backends must
-give the same rows.
+the pack scope and the byte order of text tie keys. It also checks the
+bound 0, a pack move between pages, result units fixed at B and the
+permission join. The two backends must give the same rows.
 
 Part C prints query plans for the keyset query at a synthetic size. It does
 not judge the plans.
@@ -303,11 +305,66 @@ def part_a() -> int:
     rows.append(("P-05 ended key and future key", classify([Gx, Hx], day_window("2026-03-01")),
                  ("gap", day("2026-01-01"), day("2026-07-01"))))
     rows.append(("P-06 never plus live", classify([N, A], day_window("2026-03-01")), ("selected", ("A",), ("src-X",))))
-    # Counterexample: "latest loaded row" rule picks the wrong version on E-03 t2.
-    # The reference rule picks A above; a "latest loaded row" rule picks B.
-    latest_loaded = [A2, B2][-1]["name"]
-    rows.append(("counterexample: latest-loaded rule on E-03 t2 picks", latest_loaded, "B"))
+    # Round 2, finding 1: minute and second valid_at are the whole unit (T-19).
+    switch = us(datetime(2026, 7, 1, 10, 20, 30, tzinfo=SEOUL))
+    Am = V("A", val("2026-01-01"), ("value", switch))
+    Bm = V("B", ("value", switch), UNB)
+    rows.append(("minute valid_at with a switch inside the minute",
+                 classify([Am, Bm], unit_window("2026-07-01T10:20+09:00")),
+                 ("indeterminate", ("A", "B"), ("coarse_value",))))
+    rows.append(("second valid_at with the switch at its start",
+                 classify([Am, Bm], unit_window("2026-07-01T10:20:30+09:00")), ("selected", ("B",), ("src-X",))))
+    rows.append(("control: minute valid_at before the switch minute",
+                 classify([Am, Bm], unit_window("2026-07-01T10:19+09:00")), ("selected", ("A",), ("src-X",))))
+    rows.append(("control: microsecond valid_at is one instant",
+                 classify([Am, Bm], unit_window("2026-07-01T10:20:29.999999+09:00")),
+                 ("selected", ("A",), ("src-X",))))
+    rows.append(("counterexample: round 1 one-microsecond rule on the minute value",
+                 classify([Am, Bm], instant("2026-07-01T10:20:00+09:00")), ("selected", ("A",), ("src-X",))))
+    # Round 2, finding 11: "latest loaded" counterexample with different record sequences.
+    # A first recorded at seq 1, B at seq 2, both corrected at seq 3 (E-03 t2 shape).
+    first_seq = {"A": 1, "B": 2}
+    latest_loaded = max(first_seq, key=first_seq.get)
+    rows.append(("reference on corrected A and B picks", classify([A2, B2], day_window("2026-07-15"))[1], ("A",)))
+    rows.append(("counterexample: latest first-recorded version picks", latest_loaded, "B"))
+    # Round 2, finding 7: the answer for bound 0 and a negative bound.
+    rows.append(("bound 0 renders known_at", render_known(0, MIN_US), (None, "before_first_record")))
+    rows.append(("control: bound 1 renders known_at", render_known(1, day("2026-03-01")),
+                 ("2026-02-28T15:00:00+00:00", "seq")))
+    rows.append(("negative known_seq", check_known_seq(-1), "invalid_known_seq"))
+    rows.append(("counterexample: plain conversion of the seq 0 time", plain_render(MIN_US), "OverflowError"))
     return report("status", rows)
+
+
+def unit_window(text: str) -> tuple[int, int]:
+    """A minute, second or microsecond valid_at as its precision unit (T-19)."""
+    dt = datetime.fromisoformat(text)
+    clock = text.split("T", 1)[1]
+    if "." in clock:
+        step = timedelta(microseconds=1)
+    elif clock[:8].count(":") == 2:
+        step = timedelta(seconds=1)
+    else:
+        step = timedelta(minutes=1)
+    return us(dt), us(dt + step)
+
+
+def render_known(seq: int, recorded_us: int):
+    """Response known_at for a bound given by known_seq (design 5.3)."""
+    if seq == 0:
+        return None, "before_first_record"
+    return plain_render(recorded_us), "seq"
+
+
+def plain_render(value_us: int) -> str:
+    try:
+        return (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=value_us)).isoformat()
+    except OverflowError:
+        return "OverflowError"
+
+
+def check_known_seq(seq: int) -> str:
+    return "invalid_known_seq" if seq < 0 else "ok"
 
 
 # --- Part B: timeline keyset on stand-in tables --------------------------------
@@ -316,7 +373,12 @@ def part_a() -> int:
 DDL = [
     "CREATE TABLE {s}record_tx (seq BIGINT PRIMARY KEY, recorded_us BIGINT NOT NULL UNIQUE)",
     "CREATE TABLE {s}versions (version_id TEXT PRIMARY KEY, logical_id TEXT NOT NULL, pack_id TEXT NOT NULL,"
-    " axis_kind TEXT NOT NULL, first_recorded_seq BIGINT NOT NULL)",
+    " axis_kind TEXT NOT NULL, first_recorded_seq BIGINT NOT NULL, jurisdiction TEXT)",
+    "CREATE TABLE {s}packs (pack_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, visibility TEXT NOT NULL,"
+    " status TEXT NOT NULL, incarnation BIGINT NOT NULL, member_gen BIGINT NOT NULL)",
+    "CREATE TABLE {s}logical_targets (logical_id TEXT PRIMARY KEY, first_recorded_seq BIGINT NOT NULL)",
+    "CREATE TABLE {s}result_units (logical_id TEXT NOT NULL, jurisdiction TEXT NOT NULL,"
+    " PRIMARY KEY (logical_id, jurisdiction))",
     "CREATE TABLE {s}version_states (version_id TEXT NOT NULL, recorded_from_seq BIGINT NOT NULL,"
     " recorded_to_seq BIGINT, event_kind TEXT, event_us BIGINT, event_end_us BIGINT,"
     " valid_from_kind TEXT, valid_from_us BIGINT, valid_from_hi_us BIGINT,"
@@ -325,6 +387,10 @@ DDL = [
     "CREATE INDEX {s}ix_versions_first ON {s2}versions (first_recorded_seq, version_id)",
     "CREATE INDEX {s}ix_states_valid ON {s2}version_states (valid_from_us, version_id{c})",
 ]
+
+
+INSERT_VERSION = ("INSERT INTO {p}versions (version_id, logical_id, pack_id, axis_kind, first_recorded_seq,"
+                  " jurisdiction) VALUES (?, ?, ?, ?, ?, ?)")
 
 
 class DB:
@@ -367,14 +433,14 @@ class Writer:
         self.db.run("INSERT INTO {p}record_tx VALUES (?, ?)", (self.seq, self.clock))
         return self.seq
 
-    def event(self, seq, vid, logical, pack, ev_from, ev_to, kind="value"):
-        self.db.run("INSERT INTO {p}versions VALUES (?, ?, ?, 'event', ?)", (vid, logical, pack, seq))
+    def event(self, seq, vid, logical, pack, ev_from, ev_to, kind="value", jurisdiction="kr"):
+        self.db.run(INSERT_VERSION, (vid, logical, pack, "event", seq, jurisdiction))
         self.db.run(
             "INSERT INTO {p}version_states (version_id, recorded_from_seq, event_kind, event_us, event_end_us)"
             " VALUES (?, ?, ?, ?, ?)", (vid, seq, kind, ev_from, ev_to))
 
     def valid(self, seq, vid, logical, pack, kind, f, hi=None):
-        self.db.run("INSERT INTO {p}versions VALUES (?, ?, ?, 'valid', ?)", (vid, logical, pack, seq))
+        self.db.run(INSERT_VERSION, (vid, logical, pack, "valid", seq, "kr"))
         self.db.run(
             "INSERT INTO {p}version_states (version_id, recorded_from_seq, valid_from_kind, valid_from_us,"
             " valid_from_hi_us) VALUES (?, ?, ?, ?, ?)", (vid, seq, kind, f, hi))
@@ -540,6 +606,18 @@ def part_b(db: DB, tag: str):
     val_asc = walk(db, "valid", B1, packs)
     outputs["val"] = val_asc
     rows.append(("valid asc: unbounded, uncertain, value, unknown", val_asc, ["ver:vc", "ver:vb", "ver:va", "ver:vd"]))
+    val_desc = walk(db, "valid", B1, packs, desc=True)
+    outputs["val_desc"] = val_desc
+    rows.append(("valid desc keeps unknown last", val_desc, ["ver:va", "ver:vb", "ver:vc", "ver:vd"]))
+    rec_desc = walk(db, "recorded", B1, packs, desc=True)
+    outputs["rec_desc"] = rec_desc
+    rows.append(("recorded desc is the reverse of asc", rec_desc, list(reversed(rec))))
+    clock = dict(db.run("SELECT seq, recorded_us FROM {p}record_tx"))
+    rec_rng = walk(db, "recorded", B1, packs, rng=(clock[2], clock[4]))
+    outputs["rec_rng"] = rec_rng
+    rows.append(("recorded range [seq 2 time, seq 4 time)", rec_rng,
+                 [("ver:e2", "definite"), ("ver:e0", "definite")]))
+    rows.append(("recorded range total", timeline_total(db, "recorded", B1, packs, (clock[2], clock[4])), 2))
     # Past bound: before the e1 correction (E-12 known_at 10:20 analogue).
     B_before = B1 - 1
     past = walk(db, "event", B_before, packs)
@@ -592,7 +670,163 @@ def part_b(db: DB, tag: str):
     outputs["ties"] = ties
     rows.append(("text tie order is UTF-8 byte order", ties,
                  sorted(["ver:Z", "ver:a", "ver:é", "ver:가"], key=lambda x: x.encode())))
+    rows += scope_checks(db, w, t, minute, outputs)
     return report(tag, rows), outputs
+
+
+# --- Part B, round 2: bound 0, pack moves, result units, scope -----------------
+
+
+def resolve_bound(db: DB, known_us: int) -> int:
+    """B for a known_at value: the last sequence recorded at or before it (#807 S-03)."""
+    return db.run("SELECT max(seq) FROM {p}record_tx WHERE recorded_us <= ?", (known_us,))[0][0]
+
+
+def pack_gens(db: DB, packs):
+    marks = ",".join(db.ph for _ in packs)
+    sql = f"SELECT pack_id, incarnation, member_gen FROM {db.p}packs WHERE pack_id IN ({marks}) ORDER BY pack_id"
+    return [tuple(r) for r in db.run(sql, list(packs))]
+
+
+def move(db: DB, w: Writer, vid: str, src: str, dst: str):
+    """Stand-in U3 move: one transaction moves the row and bumps both pack generations."""
+    db.begin()
+    w.tx()
+    db.run("UPDATE {p}versions SET pack_id = ? WHERE version_id = ?", (dst, vid))
+    db.run("UPDATE {p}packs SET member_gen = member_gen + 1 WHERE pack_id IN (?, ?)", (src, dst))
+    db.commit()
+
+
+def checked_walk(db: DB, bound: int, packs, *, check=True, between=None):
+    """Event walk whose cursor stores the pack generations (design 9.1)."""
+    gens = pack_gens(db, packs)
+    out, after, pages = [], None, 0
+    while True:
+        if check and pack_gens(db, packs) != gens:
+            return "cursor_stale:pack_changed"
+        page = timeline_page(db, "event", bound, packs, after=after, limit=2)
+        pages += 1
+        if not page:
+            return out
+        out += [r[0] for r in page]
+        after = tuple(page[-1][1:5])
+        if between and pages == 1:
+            between()
+
+
+def units_at(db: DB, logical: str, bound: int, packs):
+    """Result units of a logical id at B, from versions first recorded at or before B (design 6.3)."""
+    marks = ",".join(db.ph for _ in packs)
+    sql = (f"SELECT DISTINCT jurisdiction FROM {db.p}versions WHERE logical_id = {db.ph}"
+           f" AND first_recorded_seq <= {db.ph} AND pack_id IN ({marks}) ORDER BY jurisdiction")
+    return [r[0] for r in db.run(sql, [logical, bound] + list(packs))]
+
+
+def target_at(db: DB, logical: str, bound: int, packs):
+    row = db.run("SELECT first_recorded_seq FROM {p}logical_targets WHERE logical_id = ?", (logical,))
+    if not row:
+        return ("not_found",)
+    if row[0][0] > bound:
+        return ("not_applicable",)
+    return ("units", tuple(units_at(db, logical, bound, packs)))
+
+
+def direct_at(db: DB, vid: str, bound: int, packs):
+    marks = ",".join(db.ph for _ in packs)
+    sql = (f"SELECT jurisdiction FROM {db.p}versions WHERE version_id = {db.ph}"
+           f" AND first_recorded_seq <= {db.ph} AND pack_id IN ({marks})")
+    row = db.run(sql, [vid, bound] + list(packs))
+    return ("unit", row[0][0]) if row else ("not_recorded", None)
+
+
+def scoped_versions(db: DB, caller: str, family):
+    """One statement: the family list and the full read permission (design 5.4)."""
+    if not family:
+        return []
+    marks = ",".join(db.ph for _ in family)
+    sql = (f"SELECT v.version_id FROM {db.p}versions v JOIN {db.p}packs p ON p.pack_id = v.pack_id"
+           f" WHERE v.pack_id IN ({marks}) AND p.status = 'ready'"
+           f" AND (p.owner_id = {db.ph} OR p.visibility <> 'private') ORDER BY v.version_id")
+    return [r[0] for r in db.run(sql, list(family) + [caller])]
+
+
+def scope_checks(db: DB, w: Writer, t, minute, outputs):
+    rows = []
+    # Finding 7: a known_at before the first record resolves to B = 0.
+    rows.append(("known_at before the first record resolves to B 0",
+                 resolve_bound(db, day("2026-01-01")), 0))
+    rows.append(("timeline total at B 0", timeline_total(db, "event", 0, ["pk"]), 0))
+    rows.append(("B 0 response known_at", render_known(0, db.run("SELECT recorded_us FROM {p}record_tx WHERE seq = 0")[0][0]),
+                 (None, "before_first_record")))
+    first_us = db.run("SELECT recorded_us FROM {p}record_tx WHERE seq = 1")[0][0]
+    rows.append(("control: known_at at the first record resolves to B 1", resolve_bound(db, first_us), 1))
+    # Finding 2: pack moves between pages.
+    db.begin()
+    for pid, owner, vis in (("pa", "u1", "public"), ("pb", "u1", "public"), ("pp", "u2", "private"),
+                            ("pd", "u1", "public")):
+        db.run("INSERT INTO {p}packs VALUES (?, ?, ?, 'ready', 1, 1)", (pid, owner, vis))
+    s = w.tx()
+    for i, vid in enumerate(("ver:m1", "ver:m2", "ver:m3", "ver:m4")):
+        w.event(s, vid, "evt:" + vid, "pa", t("12:00") + i * minute, t("12:00") + (i + 1) * minute)
+    w.event(s, "ver:n1", "evt:n1", "pb", t("12:30"), t("12:30") + minute)
+    w.event(s, "ver:p1", "evt:p1", "pp", t("12:40"), t("12:40") + minute)
+    for i, vid in enumerate(("ver:d1", "ver:d2", "ver:d3")):
+        w.event(s, vid, "evt:" + vid, "pd", t("12:50") + i * minute, t("12:50") + (i + 1) * minute)
+    db.commit()
+    Bm = w.seq
+    control = walk(db, "event", Bm, ["pa"], limit=100)
+    rows.append(("move control list", control, ["ver:m1", "ver:m2", "ver:m3", "ver:m4"]))
+    rows.append(("control: checked walk without a move equals control", checked_walk(db, Bm, ["pa"]), control))
+    lost = checked_walk(db, Bm, ["pa"], check=False, between=lambda: move(db, w, "ver:m3", "pa", "pb"))
+    outputs["move_lost"] = lost
+    rows.append(("counterexample: unchecked walk across a move loses the moved row", lost,
+                 ["ver:m1", "ver:m2", "ver:m4"]))
+    rows.append(("reverse move between pages gives cursor_stale on the source",
+                 checked_walk(db, Bm, ["pa"], between=lambda: move(db, w, "ver:m3", "pb", "pa")),
+                 "cursor_stale:pack_changed"))
+    rows.append(("restart after the reverse move equals control", checked_walk(db, w.seq, ["pa"]), control))
+    rows.append(("move into the target pack gives cursor_stale on the target",
+                 checked_walk(db, w.seq, ["pb"], between=lambda: move(db, w, "ver:m4", "pa", "pb")),
+                 "cursor_stale:pack_changed"))
+    rows.append(("control: pack outside the move keeps its cursor",
+                 checked_walk(db, w.seq, ["pd"], between=lambda: move(db, w, "ver:m4", "pb", "pa")),
+                 ["ver:d1", "ver:d2", "ver:d3"]))
+    # Finding 3: result units fixed at B.
+    db.begin()
+    s = w.tx()
+    db.run("INSERT INTO {p}logical_targets VALUES (?, ?)", ("law:9", s))
+    db.run("INSERT INTO {p}result_units VALUES (?, ?)", ("law:9", "kr"))
+    w.event(s, "ver:j0", "law:9", "pa", t("13:00"), t("13:00") + minute, jurisdiction="kr")
+    db.commit()
+    Bu = w.seq
+    db.begin()
+    s = w.tx()
+    w.event(s, "ver:j1", "law:9", "pa", t("13:10"), t("13:10") + minute, jurisdiction="us")
+    db.run("INSERT INTO {p}result_units VALUES (?, ?)", ("law:9", "us"))
+    db.run("INSERT INTO {p}logical_targets VALUES (?, ?)", ("law:10", s))
+    db.run("INSERT INTO {p}result_units VALUES (?, ?)", ("law:10", "kr"))
+    w.event(s, "ver:k0", "law:10", "pa", t("13:20"), t("13:20") + minute, jurisdiction="kr")
+    db.commit()
+    now = w.seq
+    units_bu = units_at(db, "law:9", Bu, ["pa"])
+    outputs["units_bu"] = units_bu
+    rows.append(("units at B before the new jurisdiction", units_bu, ["kr"]))
+    current = [r[0] for r in db.run("SELECT jurisdiction FROM {p}result_units WHERE logical_id = ?"
+                                    " ORDER BY jurisdiction", ("law:9",))]
+    rows.append(("counterexample: current result_units at the old B differ", current == units_bu, False))
+    rows.append(("control: units at the newest B", units_at(db, "law:9", now, ["pa"]), ["kr", "us"]))
+    rows.append(("logical target first recorded after B", target_at(db, "law:10", Bu, ["pa"]), ("not_applicable",)))
+    rows.append(("control: the same target at the newest B", target_at(db, "law:10", now, ["pa"]), ("units", ("kr",))))
+    rows.append(("unknown logical target", target_at(db, "law:404", now, ["pa"]), ("not_found",)))
+    rows.append(("direct id first recorded after B", direct_at(db, "ver:j1", Bu, ["pa"]), ("not_recorded", None)))
+    rows.append(("control: the same direct id at the newest B", direct_at(db, "ver:j1", now, ["pa"]), ("unit", "us")))
+    # Finding 4: empty family and permission in the same statement.
+    rows.append(("empty family reads nothing", scoped_versions(db, "u1", []), []))
+    scoped = scoped_versions(db, "u1", ["pb", "pp"])
+    outputs["scoped"] = scoped
+    rows.append(("private pack of another owner is not read", "ver:p1" in scoped, False))
+    rows.append(("control: owner reads the private pack", "ver:p1" in scoped_versions(db, "u2", ["pp"]), True))
+    return rows
 
 
 def walk_from(db, axis, bound, packs, after):
@@ -641,7 +875,7 @@ def bulk(db: DB, n: int):
     for i in range(1, n + 1):
         db.run("INSERT INTO {p}record_tx VALUES (?, ?)", (i, base + i))
         vid = f"ver:{i:08x}"
-        db.run("INSERT INTO {p}versions VALUES (?, ?, ?, 'event', ?)", (vid, f"evt:{i}", f"pk{i % 2}", i))
+        db.run(INSERT_VERSION, (vid, f"evt:{i}", f"pk{i % 2}", "event", i, "kr"))
         ev = base + (i * 7919 % n) * 1_000_000
         db.run("INSERT INTO {p}version_states (version_id, recorded_from_seq, event_kind, event_us, event_end_us)"
                " VALUES (?, ?, 'value', ?, ?)", (vid, i, ev, ev + 1_000_000))
