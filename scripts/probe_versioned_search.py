@@ -15,7 +15,11 @@ the cut.
 Part A also checks the pinned arrival rule of section 6.5 (a corrected revision is not
 admitted, the #809 in_period value alone keeps it) and the next page rule of section 9
 (the replaced coordinates are accepted and give the same set), and the zero-version
-first page of section 8.1 (as_of with next_offset binds the next page).
+first page of section 8.1 (as_of with next_offset binds the next page), and the version
+store gate of section 5.4 (no condition before version writes are enabled).
+
+Part C also checks the display id normalization of section 7.1 and the arrival table
+of section 6.5 (mixed anchors in both orders, an arrival that is an anchor).
 
 The vector case also runs the retry path of section 6.1 with spaces: the predicate and
 the revision space go into the store query; a metadata space post filter and a filter
@@ -94,7 +98,15 @@ DDL = [
     "CREATE TABLE {s}content_sources (content_id TEXT NOT NULL, source_id TEXT PRIMARY KEY)",
     "CREATE TABLE {s}qwin (zone TEXT PRIMARY KEY, q0 BIGINT NOT NULL, q1 BIGINT NOT NULL)",
     "CREATE INDEX {s2}ix_states_content ON {s}version_states (content_id)",
+    "CREATE TABLE {s}legacy_docs (store TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,"
+    " PRIMARY KEY (store, id))",
 ]
+
+# Plain keyword leg over one store of legacy_docs (design 5.4). The prefix condition is
+# added only in a version store.
+LEGACY_SEARCH_SQL = ("SELECT id FROM {p}legacy_docs WHERE store = ? AND body LIKE ? {extra}"
+                     " ORDER BY id LIMIT ?")
+PREFIX_EXTRA = "AND id NOT LIKE ?"  # bound to 'vrev:%' (no literal percent for psycopg2)
 
 # The admission predicate of design section 5.2. A source row is admitted when it belongs
 # to the revision that the version state open at B points to, and that state is a
@@ -395,6 +407,34 @@ def part_a(db: DB, tag: str) -> int:
                  page_z(head) == first_z, True))
     rows.append(("counterexample: next page without as_of sees the version written after page 1",
                  page_z(head + 1) == first_z, False))
+
+    # Version store gate (design 5.4). Store "old" holds a legacy plain row with a reserved
+    # prefix; the #808 9.3 check counts it and keeps version writes off. Store "new" has none.
+    for store, rid, body in (("old", "vrev:legacy", "tariff schedule"), ("old", "doc1", "tariff note"),
+                             ("new", "doc2", "tariff note"), ("new", "doc3", "tariff schedule")):
+        db.run("INSERT INTO {p}legacy_docs VALUES (?, ?, ?)", (store, rid, body))
+
+    def reserved_count(store: str) -> int:
+        return db.run("SELECT count(*) FROM {p}legacy_docs WHERE store = ? AND (id LIKE ?"
+                      " OR id LIKE ? OR id LIKE ?)", (store, "vrev:%", "ver:%", "evt:%"))[0][0]
+
+    def search(store: str, extra: str) -> list[str]:
+        sql = LEGACY_SEARCH_SQL.replace("{extra}", extra)
+        args = (store, "%tariff%", "vrev:%", 10) if extra else (store, "%tariff%", 10)
+        return [r[0] for r in db.run(sql, args)]
+
+    def search_by_rule(store: str) -> list[str]:
+        version_store = reserved_count(store) == 0  # same state as the version write gate
+        return search(store, PREFIX_EXTRA if version_store else "")
+
+    rows.append(("store with a legacy reserved id is not a version store", reserved_count("old") > 0, True))
+    rows.append(("non version store: search equals the unchanged search", search_by_rule("old"),
+                 search("old", "")))
+    rows.append(("non version store: the legacy vrev row is still found", "vrev:legacy" in search_by_rule("old"),
+                 True))
+    rows.append(("version store: prefix condition keeps the same result", search_by_rule("new"), search("new", "")))
+    rows.append(("counterexample: prefix condition on every store loses the legacy row",
+                 "vrev:legacy" in search("old", PREFIX_EXTRA), False))
     return report(tag, rows)
 
 
@@ -643,7 +683,90 @@ def part_c() -> int:
     by_logical = merge("logical")
     rows.append(("counterexample: merge by logical id joins texts of two versions",
                  by_logical["L3"]["text"], "rate is 10 percent\nrate is 12 percent"))
-    return report("merge", rows)
+
+    # Display id normalization (design 7.1). A plain chunk row keeps a stale metadata node_id
+    # equal to an admitted revision id. content_sources maps revision rows only.
+    content_sources = {"vrev:A": "vrev:A", "vrev:A#1": "vrev:A"}
+    legs = [
+        {"row": "vrev:A#1", "meta_node": None, "text": "revision text"},
+        {"row": "doc9#2", "meta_node": "vrev:A", "text": "ordinary text"},
+    ]
+
+    def key_current(h):
+        return h["meta_node"] or content_sources.get(h["row"], h["row"])
+
+    def key_normalized(h):
+        if h["row"] in content_sources:
+            return content_sources[h["row"]]
+        meta = h["meta_node"]
+        if meta and (meta.startswith("vrev:") or meta.startswith("ver:")):
+            return h["row"]
+        return meta or h["row"]
+
+    def rerank_merge(key):
+        out: dict[str, str] = {}
+        for h in legs:
+            k = key(h)
+            out[k] = h["text"] if k not in out else out[k] + "\n" + h["text"]
+        return out
+
+    def flat_merge(key):
+        out: dict[str, str] = {}
+        for h in legs:
+            out.setdefault(key(h), h["text"])
+        return out
+
+    rows.append(("normalized key keeps the plain chunk apart (rerank merge)",
+                 rerank_merge(key_normalized), {"vrev:A": "revision text", "doc9#2": "ordinary text"}))
+    rows.append(("normalized key keeps both hits (flat merge)", len(flat_merge(key_normalized)), 2))
+    rows.append(("counterexample: metadata node_id key joins revision and plain text (rerank merge)",
+                 rerank_merge(key_current)["vrev:A"], "revision text\nordinary text"))
+    rows.append(("counterexample: metadata node_id key drops one hit (flat merge)", len(flat_merge(key_current)), 1))
+    bad = report("merge", rows)
+
+    # Arrival interpretations (design 6.5). Plain anchor N1 and revision anchor vrev:R both
+    # reach logical target L; the edge from vrev:R resolves L in two jurisdictions.
+    rows = []
+    revision_edges = {"vrev:R": [("L", "cites", "kr"), ("L", "cites", "us")]}
+    plain_edges = {"N1": ["L"]}
+
+    def expand_first_context(anchors):
+        """Current shape: one context per node, first writer wins, anchors are seen."""
+        seen, ctx = set(anchors), {}
+        for a in anchors:
+            for to, rel, jur in revision_edges.get(a, []):
+                if to not in seen:
+                    ctx.setdefault(to, []).append((a, rel, jur))
+            for to in plain_edges.get(a, []):
+                if to not in seen:
+                    seen.add(to)
+                    ctx.setdefault(to, [])
+            for to, _r, _j in revision_edges.get(a, []):
+                seen.add(to)
+        return {k: sorted(v) for k, v in ctx.items()}, seen
+
+    def expand_table(anchors):
+        """Design: collect arrivals by node id apart from seen, attach after the merge."""
+        table: dict[str, list] = {}
+        results = set(anchors)
+        for a in anchors:
+            for to, rel, jur in revision_edges.get(a, []):
+                table.setdefault(to, []).append((a, rel, jur))
+                results.add(to)
+            results.update(plain_edges.get(a, []))
+        return {n: sorted(table[n]) for n in results if n in table}
+
+    want = {"L": [("vrev:R", "cites", "kr"), ("vrev:R", "cites", "us")]}
+    rows.append(("table: revision anchor first", expand_table(["vrev:R", "N1"]), want))
+    rows.append(("table: plain anchor first", expand_table(["N1", "vrev:R"]), want))
+    rows.append(("table: arrival node is itself an anchor", expand_table(["L", "vrev:R"]), want))
+    first_ctx, _ = expand_first_context(["N1", "vrev:R"])
+    rows.append(("counterexample: first context with the plain anchor first loses the arrivals",
+                 first_ctx.get("L"), []))
+    anchor_ctx, _ = expand_first_context(["L", "vrev:R"])
+    rows.append(("counterexample: first context with the arrival as an anchor has no context",
+                 anchor_ctx.get("L"), None))
+    return bad + report("arrivals", rows)
 
 
 # --- Part D: timings -----------------------------------------------------------------
