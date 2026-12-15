@@ -98,8 +98,8 @@ def build_doc_dataset():
     for pack in PACKS:
         for i in range(30):
             sid = f"{pack}_src{i}"
-            text = f"{keywords[pack]} document number {i} about {pack} systems and SQL tips"
-            sources.append((sid, text, {"node_id": f"{pack}_d{i % 20}", "pack_id": pack}))
+            source_text = f"{keywords[pack]} document number {i} about {pack} systems and SQL tips"
+            sources.append((sid, source_text, {"node_id": f"{pack}_d{i % 20}", "pack_id": pack}))
     return doc_nodes, sources
 
 
@@ -113,8 +113,8 @@ def load_graph(store, nodes, edges):
 def load_docs(store, space, doc_nodes, sources):
     for node_type, node_id, props in doc_nodes:
         store.upsert_node_doc(space, node_type, node_id, props)
-    for source_id, text, meta in sources:
-        store.upsert_source(source_id, text, meta)
+    for source_id, source_text, meta in sources:
+        store.upsert_source(source_id, source_text, meta)
 
 
 # ---------------------------------------------------------------------------

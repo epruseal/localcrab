@@ -95,6 +95,24 @@ diff <("<워크트리>/.venv/bin/ruff" check --show-files . 2>&1 | sort) \
 내놓아 성립하지 않는다. `--show-files`는 위반 유무와 무관하게 검사 대상
 파일을 그대로 나열한다.) 게이트는 `ruff check .`를 직접 쓴다.
 
+**ruff 판 고정(이슈 #816)**: `pyproject.toml`의 dev 의존성은 ruff를 `==`로
+정확히 고정한다. CI 두 워크플로(`ci.yml`, `agent-plugin.yml`)는 `.[dev...]`를
+설치하므로 같은 판을 쓴다. ruff는 0.x 판이라 patch 판에서도 규칙 판정이
+바뀐다. 범위 지정은 코드를 바꾸지 않아도 새 판이 나오는 순간 모든 PR의
+CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서에 판 번호를
+박지 않는다.
+
+고정 판을 올리는 절차:
+
+1. 격리 가상환경에 새 판을 설치한다.
+   `python3 -m venv <임시>/ruffvenv && <임시>/ruffvenv/bin/pip install ruff==<새 판>`
+2. 워크트리 루트에서 `<임시>/ruffvenv/bin/ruff check .`를 실행한다.
+3. 보고된 위반을 고친다. 시험 의미를 바꾸지 않는다.
+4. `pyproject.toml`의 고정 값을 새 판으로 바꾼다.
+5. `uv lock`으로 `uv.lock`을 다시 만들고 `uv lock --check`가 통과하는지 확인한다.
+6. 위반 수정, 고정 값, `uv.lock`을 한 PR에 담는다. 그 PR의 CI `Lint (ruff)`
+   단계가 통과하는지 확인한다.
+
 ## 4. 전체 스위트 실행과 필수 환경변수
 
 ```bash
