@@ -102,6 +102,7 @@ PACK_ID TYPE UNIFICATION (Stage 6b Deliverable 2, user-approved: unify to
 from __future__ import annotations
 
 import abc
+import contextlib
 import hashlib
 import json
 import logging
@@ -173,6 +174,7 @@ from opencrab.stores._sql_dialect import (
     SqlDialect,
     TableSpec,
     json_valid_expr,
+    sqlite_json5_valid_supported,
 )
 
 logger = logging.getLogger(__name__)
@@ -3270,10 +3272,224 @@ class _SqlGraphStoreBase(abc.ABC):
             out |= {str(r[0]) for r in rows if r[0]}
         return out
 
+    # issue #821: the pack index that the index-only reads below rely on.
+    _PACK_INDEX_NAME = "idx_nodes_pack"
+
+    @contextlib.contextmanager
+    def _sqlite_read_snapshot(self) -> Iterator[None]:
+        """issue #821: hold one SQLite read snapshot across several SELECTs.
+
+        The guarded ``list_packs`` SQL is one statement, so its counts and
+        titles come from one committed state. The index-only form issues
+        several statements. A deferred ``BEGIN`` makes them all read the
+        state at the first read (WAL keeps that snapshot until the end).
+        A connection that is already in a transaction keeps its own one.
+        Only SQLite adopters with a ``_conn`` call this."""
+        conn = self._conn
+        if conn.in_transaction:
+            yield
+            return
+        conn.execute("BEGIN")
+        try:
+            yield
+        finally:
+            conn.execute("ROLLBACK")
+
+    def _pack_index_reads_exact(self) -> bool:
+        """issue #821: True when a read of ``idx_nodes_pack`` alone gives the
+        same answer as the guarded SQL that ``list_packs`` and
+        ``count_exported_nodes_scoped`` use.
+
+        The guarded SQL reads ``pack_id`` through ``json_get_safe`` (NULL for
+        a row that ``json_valid_expr`` rejects) and, for the scoped count,
+        through ``json_truthy_text``. The index key is the bare
+        ``json_extract``. The two agree when all of these hold:
+
+        1. The dialect is SQLite. PostgreSQL's ``->>`` turns ``0`` and
+           ``false`` into ``'0'`` and ``'false'``, so its truthy clause is
+           needed, and a PG expression index gives no index-only scan.
+        2. ``json_valid_expr`` renders ``json_valid(col, 3)``. Then it accepts
+           exactly the TEXT values that ``json_extract`` parses (one JSON5
+           parser). On SQLite 3.42 to 3.44 ``json_extract`` reads JSON5 that
+           the strict ``json_valid(col)`` rejects.
+        3. ``idx_nodes_pack`` exists with its canonical expression. Without
+           it the index-only shapes would scan the table once per pack.
+        4. ``node_id`` alone has a unique, non-partial index (the target
+           schema's primary key). The anchor lookup reads one row by
+           ``node_id``. The legacy schema keys rows by ``(node_type,
+           node_id)``, so two anchors can share one ``node_id`` there, and
+           the lookup would also scan the table.
+        5. Every ``properties`` value is stored as TEXT. ``json_extract``
+           also reads a JSONB BLOB, which ``json_valid(col, 3)`` rejects.
+           Every write path in this package binds serialized TEXT, so a BLOB
+           can only come from an outside writer. This store checks the
+           table once (one ``typeof`` scan, which does not parse JSON) and
+           keeps the answer for its lifetime. A BLOB written by an outside
+           process after that check is outside this contract.
+
+        A malformed TEXT row still raises in ``json_extract``; the callers
+        then rerun the guarded SQL once (issue #415).
+        """
+        if self._dialect.name != "sqlite" or not sqlite_json5_valid_supported():
+            return False
+        table = self._table("graph_nodes")
+        rows = self._fetch_all(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = :name AND tbl_name = :tbl",
+            {"name": self._PACK_INDEX_NAME, "tbl": table},
+        )
+        expected = "".join(f"on{table}({self._dialect.json_get('properties', 'pack_id')})".lower().split())
+        if not rows or not "".join((rows[0][0] or "").lower().split()).endswith(expected):
+            return False
+        unique_node_id = self._fetch_one(
+            "SELECT 1 FROM pragma_index_list(:tbl) AS il "
+            "WHERE il.\"unique\" = 1 AND il.partial = 0 "
+            "AND (SELECT COUNT(*) FROM pragma_index_info(il.name)) = 1 "
+            "AND (SELECT ii.name FROM pragma_index_info(il.name) AS ii) = 'node_id'",
+            {"tbl": table},
+        )
+        if unique_node_id is None:
+            return False
+        all_text = getattr(self, "_graph_properties_all_text", None)
+        if all_text is None:
+            row = self._fetch_one(
+                f"SELECT 1 FROM {table} WHERE typeof(properties) <> 'text' LIMIT 1",  # noqa: S608
+                {},
+            )
+            all_text = row is None
+            if not all_text:
+                logger.warning(
+                    "graph_nodes holds a non-TEXT properties value; pack listing "
+                    "and scoped node counts use the guarded full-row SQL"
+                )
+            self._graph_properties_all_text = all_text
+        return all_text
+
+    def _list_packs_index_only(self, min_nodes: int) -> list[dict[str, Any]]:
+        """issue #821: ``list_packs`` from ``idx_nodes_pack`` and primary-key
+        lookups. Same rows, values and order as ``_list_packs_guarded`` when
+        ``_pack_index_reads_exact()`` is true.
+
+        - Groups: the distinct index keys, read by skipping through the
+          index (``MIN(key) WHERE key > previous``). SQLite's ``=``, ``>``,
+          ``MIN`` and ``GROUP BY`` share one comparison rule (type order,
+          then BINARY), so each key is one ``GROUP BY`` group.
+        - Count: ``COUNT(*) WHERE key = value``, read from the index only.
+        - Order: the guarded SQL feeds groups to the ``ORDER BY COUNT(*)
+          DESC`` sorter in ascending key order; SQLite's in-memory sorter
+          returns ties in reverse input order. This method returns the same
+          order, so a caller that keys by ``str(pack_id)`` (where a number
+          ``1`` and a string ``"1"`` collide) keeps the same entry.
+        - Text keys: the anchor is the row ``dataset:<key>`` read by primary
+          key, used only when its own ``pack_id`` is the key (the guarded
+          SQL only sees anchors inside the group). ``source_package_title``
+          is read from the group only when the anchor title is NULL.
+        - Numeric keys: a data error, rare. The guarded aggregate runs for
+          that one group, so the per-row ``'dataset:' || pid`` test and the
+          reported spelling come from the same SQL as before. A group that
+          mixes integer and real spellings of one value has no defined
+          spelling in either path.
+        """
+        table = self._table("graph_nodes")
+        idx = self._PACK_INDEX_NAME
+        key = self._dialect.json_get("properties", "pack_id")
+        groups = self._fetch_all(
+            f"""
+            WITH RECURSIVE v(p) AS (
+                SELECT (SELECT MIN({key}) FROM {table} INDEXED BY {idx})
+                UNION ALL
+                SELECT (SELECT MIN({key}) FROM {table} INDEXED BY {idx} WHERE {key} > v.p)
+                FROM v WHERE v.p IS NOT NULL
+            )
+            SELECT p, n FROM (
+                SELECT p, (SELECT COUNT(*) FROM {table} INDEXED BY {idx} WHERE {key} = v.p) AS n
+                FROM v WHERE p IS NOT NULL
+            ) WHERE n >= :min_nodes
+            """,  # noqa: S608
+            {"min_nodes": min_nodes},
+        )
+        pid = self._dialect.json_get_safe("properties", "pack_id")
+        title = self._dialect.json_get_safe("properties", "title")
+        src_title = self._dialect.json_get_safe("properties", "source_package_title")
+        desc = self._dialect.json_get_safe("properties", "description")
+        rows: list[tuple[Any, int, Any, Any]] = []
+        for value, node_count in groups:
+            if isinstance(value, str):
+                anchor = self._fetch_one(
+                    f"SELECT {title}, {desc} FROM {table} WHERE node_id = :aid AND {pid} = :p",  # noqa: S608
+                    {"aid": "dataset:" + value, "p": value},
+                )
+                sample_title = anchor[0] if anchor else None
+                sample_description = anchor[1] if anchor else None
+                if sample_title is None:
+                    found = self._fetch_one(
+                        f"SELECT MAX({src_title}) FROM {table} INDEXED BY {idx} WHERE {key} = :p",  # noqa: S608
+                        {"p": value},
+                    )
+                    sample_title = found[0] if found else None
+                rows.append((
+                    value,
+                    node_count,
+                    "" if sample_title is None else sample_title,
+                    "" if sample_description is None else sample_description,
+                ))
+                continue
+            found = self._fetch_one(
+                f"""
+                SELECT {pid}, COUNT(*),
+                    COALESCE(MAX(CASE WHEN node_id = 'dataset:' || ({pid}) THEN {title} END),
+                             MAX({src_title}), ''),
+                    COALESCE(MAX(CASE WHEN node_id = 'dataset:' || ({pid}) THEN {desc} END), '')
+                FROM {table} INDEXED BY {idx}
+                WHERE {key} = :p AND {pid} IS NOT NULL
+                GROUP BY {pid}
+                """,  # noqa: S608
+                {"p": value},
+            )
+            if found is not None and found[1] >= min_nodes:
+                rows.append((found[0], found[1], found[2], found[3]))
+        rows.reverse()
+        rows.sort(key=lambda r: -r[1])
+        return [
+            {
+                "pack_id": str(pack_id),
+                "node_count": node_count,
+                "sample_title": sample_title or "",
+                "sample_description": sample_description or "",
+            }
+            for pack_id, node_count, sample_title, sample_description in rows
+        ]
+
     def list_packs(self, min_nodes: int = 1) -> list[dict[str, Any]]:
         """pack_id is unified to ``str`` on BOTH backends (Stage 6b Deliverable
-        2 — see module docstring's "PACK_ID TYPE UNIFICATION")."""
+        2 — see module docstring's "PACK_ID TYPE UNIFICATION").
+
+        issue #821: on SQLite this reads only ``idx_nodes_pack`` and primary
+        keys when ``_pack_index_reads_exact()`` allows it (see
+        ``_list_packs_index_only``). A malformed JSON row makes that path
+        raise; this method then runs the guarded SQL once (issue #415). All
+        statements of one call read one snapshot."""
         self._require_available()
+        if self._dialect.name != "sqlite":
+            return self._list_packs_guarded(min_nodes)
+        with self._sqlite_read_snapshot():
+            if self._pack_index_reads_exact():
+                try:
+                    return self._list_packs_index_only(min_nodes)
+                except Exception as exc:
+                    if not self._is_malformed_json_error(exc):
+                        raise
+                    logger.warning(
+                        "list_packs hit malformed JSON on the index-only path; "
+                        "retrying once with the guarded SQL: %s",
+                        exc,
+                    )
+            return self._list_packs_guarded(min_nodes)
+
+    def _list_packs_guarded(self, min_nodes: int) -> list[dict[str, Any]]:
+        """The full-row ``GROUP BY`` form of ``list_packs``. It reads every
+        node row and parses its JSON. Kept as the reference result and as
+        the path for PostgreSQL and the cases listed in
+        ``_pack_index_reads_exact``."""
         table = self._table("graph_nodes")
         # issue #415: json_get_safe (not the bare json_get) -- this aggregate
         # query has no index-preserving fast path to protect (unlike
@@ -3541,14 +3757,52 @@ class _SqlGraphStoreBase(abc.ABC):
         """Exact ``COUNT(*)`` counterpart to ``export_nodes_scoped``, same
         predicate, no LIMIT (issue #54's "total must not be capped by a
         display limit" reasoning, applied to the scoped predicate). Empty
-        ``pack_ids`` -> ``0`` without querying."""
+        ``pack_ids`` -> ``0`` without querying.
+
+        issue #821: when ``_pack_index_reads_exact()`` is true the first
+        attempt counts ``json_extract(properties,'$.pack_id') IN <scope>``
+        from ``idx_nodes_pack`` alone and drops the truthy clause. A row
+        whose key equals a non-empty scope string holds a JSON string or a
+        composite whose JSON text is that string; ``json_truthy_text`` then
+        returns the same non-empty text, so the clause is always true. The
+        empty string is the one scope value whose rows the clause rejects,
+        so it is removed from the scope. The page query
+        (``export_nodes_scoped``) keeps ``_scoped_node_where`` unchanged.
+        The retry after a malformed JSON error is the guarded SQL."""
         self._require_available()
         if not pack_ids:
             return 0
+        if self._dialect.name != "sqlite":
+            return self._count_exported_nodes_scoped(sorted(set(pack_ids)), space, index_only=False)
+        # The gate and the count read one snapshot (see _sqlite_read_snapshot).
+        with self._sqlite_read_snapshot():
+            index_only = self._pack_index_reads_exact()
+            packs_sorted = sorted(set(pack_ids))
+            if index_only:
+                packs_sorted = [p for p in packs_sorted if p != ""]
+                if not packs_sorted:
+                    return 0
+            return self._count_exported_nodes_scoped(packs_sorted, space, index_only=index_only)
+
+    def _count_exported_nodes_scoped(
+        self, packs_sorted: list[str], space: str | None, *, index_only: bool
+    ) -> int:
         table = self._table("graph_nodes")
-        packs_sorted = sorted(set(pack_ids))
 
         def build(safe: bool) -> tuple[str, dict[str, Any]]:
+            if index_only and not safe:
+                frag, transform = self._dialect.in_string_array(
+                    self._dialect.json_get("properties", "pack_id"), ":sc_packs"
+                )
+                params = {"sc_packs": transform(packs_sorted)}
+                source = f"{table} INDEXED BY {self._PACK_INDEX_NAME}"
+                if space:
+                    # space_id is not in the pack index, so leave the plan
+                    # choice (idx_nodes_space or idx_nodes_pack) to SQLite.
+                    source = table
+                    frag = f"{frag} AND space_id = :space"
+                    params["space"] = space
+                return f"SELECT COUNT(*) FROM {source} WHERE {frag}", params  # noqa: S608
             where_sql, transform = self._scoped_node_where("properties", "sc_packs", safe=safe)
             where_parts = [where_sql]
             params: dict[str, Any] = {"sc_packs": transform(packs_sorted)}
