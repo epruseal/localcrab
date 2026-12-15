@@ -3,8 +3,8 @@
 The census supports docs/issue-811-time-migration.md section 3 and the install
 check of section 6.1. It opens the file with mode=ro and PRAGMA query_only. Each
 query uses its own short connection, so no read transaction stays open. The
-output has counts, key names and value shapes only. A shape replaces each digit
-with 9 and each word with W or H, so the output holds no field values.
+output has counts, key names and format names only. A format name comes from
+the fixed FORMATS list or is "other", so the output holds no field values.
 
     python3 scripts/census_time_fields.py <single.db path>
 
@@ -37,6 +37,9 @@ TIME_COLUMNS = [
     ("ontology_edges", "created_at"),
     ("packs", "created_at"),
     ("packs", "updated_at"),
+    ("node_aliases", "created_at"),
+    ("duplicate_candidates", "created_at"),
+    ("duplicate_candidates", "resolved_at"),
 ]
 JSON_COLUMNS = [
     ("graph_nodes", "properties"),
@@ -73,13 +76,30 @@ def query(path: str, sql: str):
         conn.close()
 
 
+# Named value formats. The census prints only these names, never a value or a part of one.
+FORMATS = [
+    ("iso_datetime_offset", r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([+-]\d{2}:?\d{2})"),
+    ("iso_datetime_utc_z", r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?Z"),
+    ("naive_datetime", r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?"),
+    ("date", r"\d{4}-\d{2}-\d{2}"),
+    ("year_month", r"\d{4}-\d{2}"),
+    ("year", r"\d{4}"),
+    ("digits8", r"\d{8}"),
+    ("dotted_date", r"\d{4}\.\s?\d{1,2}\.\s?\d{1,2}\.?"),
+    ("dotted_datetime", r"\d{4}\.\s?\d{1,2}\.\s?\d{1,2}\.\s?\d{1,2}:\d{2}"),
+    ("epoch_number", r"\d{9,10}(\.\d+)?"),
+    ("empty", r"\s*"),
+]
+
+
 def shape(value) -> str:
     if value is None:
-        return "<null>"
-    s = re.sub(r"[0-9]", "9", str(value))
-    s = re.sub(r"[가-힣]+", "H", s)
-    s = re.sub(r"[A-Za-z]{2,}", "W", s)
-    return s[:40]
+        return "null"
+    s = str(value)
+    for name, pattern in FORMATS:
+        if re.fullmatch(pattern, s):
+            return name
+    return "other"
 
 
 def tables(path: str) -> set[str]:
@@ -97,16 +117,16 @@ def main() -> int:
     path = sys.argv[1]
     present = tables(path)
 
-    print("== server-written time columns: value shapes")
+    print("== server-written time columns: value formats")
     for table, col in TIME_COLUMNS:
         if table not in present:
             print(f"{table}.{col}: absent")
             continue
         start = time.monotonic()
         shapes = Counter(shape(r[0]) for r in query(path, f'SELECT "{col}" FROM "{table}"'))
-        print(f"{table}.{col}: {shapes.most_common(4)} ({time.monotonic() - start:.1f}s)")
+        print(f"{table}.{col}: {shapes.most_common()} ({time.monotonic() - start:.1f}s)")
 
-    print("== time-like JSON keys: key, value shapes")
+    print("== time-like JSON keys: key, value formats")
     for table, col in JSON_COLUMNS:
         if table not in present:
             continue
@@ -118,7 +138,7 @@ def main() -> int:
             safe = str(key).replace("'", "''")
             values = query(path, f"SELECT json_extract(\"{col}\", '$.\"{safe}\"') FROM \"{table}\" "
                                  f"WHERE json_valid(\"{col}\") AND json_type(\"{col}\", '$.\"{safe}\"') IS NOT NULL")
-            print(f"{table}.{col} {key!r}: rows={n} shapes={Counter(shape(v[0]) for v in values).most_common(4)}")
+            print(f"{table}.{col} {key!r}: rows={n} formats={Counter(shape(v[0]) for v in values).most_common()}")
 
     print("== reserved prefix row ids: ver, vrev, evt")
     for table, col in ID_COLUMNS:
