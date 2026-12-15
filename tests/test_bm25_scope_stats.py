@@ -289,7 +289,7 @@ class _WrongMatchCounts:
         self._conn = conn
 
     def execute(self, sql, params=()):
-        if "MATCH ?), count(*)" in sql:
+        if "MATCH ?1), count(*)" in sql:
             return _Rows([(10**6, 10**6 - 1)])
         return self._conn.execute(sql, params)
 
@@ -486,7 +486,9 @@ def test_drain_keys_skips_a_key_that_another_drain_took(tmp_path, monkeypatch):
     conn = store._conn
     keys = nbm.scope_pending_keys(conn, store._row_to_node, ["pa"])
     assert keys == [("evidence", "n0001")]
-    assert store.node_bm25_sync_pending() == 0
+    with store._tx(immediate=True) as c:
+        assert nbm.drain_keys(c, store._row_to_node, keys) == 1
+    assert store.node_bm25_status()["pending"] == 0
     before = conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id = 'n0001'").fetchone()
     changes = conn.total_changes
     with store._tx(immediate=True) as c:
@@ -538,6 +540,84 @@ def test_an_interrupted_drain_or_search_leaves_no_transaction(tmp_path):
         finally:
             conn.set_progress_handler(None, 0)
         assert not conn.in_transaction, k
+
+
+def test_a_search_inside_a_caller_transaction_keeps_it_and_its_writes(tmp_path):
+    """The drain cannot BEGIN inside the caller's transaction and must not roll it back."""
+    store = LocalSQLDocStore(str(tmp_path / "outer.db"))
+    _write(store, _rows(random.Random(10), ["pa"], 20, "n"))
+    conn = store._conn
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
+            "VALUES ('evidence', 'k-uncommitted', 'Note', ?, '2026-05-01T00:00:00+00:00')",
+            (json.dumps({"text": "qxalpha", "pack_id": "pa"}),))
+        assert nbm.has_pending(conn)
+        _db(store, "steel", ["pa"], limit=5)
+        assert conn.in_transaction
+        row = conn.execute("SELECT 1 FROM doc_nodes WHERE node_id = 'k-uncommitted'").fetchone()
+        assert row is not None
+    finally:
+        conn.rollback()
+    assert conn.execute("SELECT 1 FROM doc_nodes WHERE node_id = 'k-uncommitted'").fetchone() is None
+
+
+_VAR_LIMIT = 40
+
+
+def _limit_variables(*stores):
+    for store in stores:
+        store._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, _VAR_LIMIT)
+
+
+def _many_packs(n):
+    """``pa``, ``pb`` and fillers up to ``n`` requested packs."""
+    return ["pa", "pb"] + [f"pz{i:03d}" for i in range(n - 2)]
+
+
+def test_scope_pending_lookup_binds_the_pack_list_once(tmp_path, monkeypatch):
+    """A scope of more than a third of the variable limit with an out-of-scope pending key."""
+    with_secret, without = _twins(tmp_path, 1)
+    _hold_pending(with_secret, monkeypatch)
+    _update(with_secret, "s0001", "qxalpha changed", _SECRET)
+    assert with_secret.node_bm25_status()["pending"] == 1
+    _limit_variables(with_secret, without)
+    packs = _many_packs(_VAR_LIMIT // 2)
+    for q in ("qxalpha steel", "load frame joint"):
+        for per_pack in (False, True):
+            got, got_w = _db(with_secret, q, packs, limit=10, per_pack=per_pack)
+            want, want_w = _db(without, q, packs, limit=10, per_pack=per_pack)
+            assert got_w == want_w == []
+            assert (_per_shape(got) if per_pack else _shape(got)) == \
+                (_per_shape(want) if per_pack else _shape(want))
+    # The search-time drain also binds the list once: without the hold it drains the key.
+    monkeypatch.undo()
+    _limit_variables(with_secret)
+    _db(with_secret, "steel", packs, limit=5)
+    assert with_secret.node_bm25_status()["pending"] == 0
+
+
+@pytest.mark.parametrize("prune_mode", ["forced", "off"])
+def test_scope_df_and_pruning_bind_the_match_term_once(tmp_path, monkeypatch, prune_mode):
+    """A scope one below the variable limit, with and without out-of-scope indexed documents."""
+    if prune_mode == "forced":
+        monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
+    else:
+        monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "0")
+    with_secret, without = _twins(tmp_path, 2)
+    _limit_variables(with_secret, without)
+    packs = _many_packs(_VAR_LIMIT - 1)
+    compared = 0
+    for q in _QUESTIONS:
+        for per_pack in (False, True):
+            got, got_w = _db(with_secret, q, packs, limit=10, per_pack=per_pack)
+            want, want_w = _db(without, q, packs, limit=10, per_pack=per_pack)
+            assert got_w == want_w == [], q
+            assert (_per_shape(got) if per_pack else _shape(got)) == \
+                (_per_shape(want) if per_pack else _shape(want)), q
+            compared += len(got)
+    assert compared > 0
 
 
 def _python_scope_keys(conn, row_to_node, pack_set):

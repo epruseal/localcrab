@@ -139,7 +139,7 @@ pending 행이 남은 동안 N, df, avgdl에는 아직 반영되지 않은 변�
 
 ### 4.6 pending 소진과 경고 계약
 
-- 검색은 `pending`이 있는지 `EXISTS`로 확인한다. 있으면 저장소 쓰기 트랜잭션(`BEGIN IMMEDIATE`)에서 키 묶음을 `reindex_key`로 처리한다. 묶음 크기와 검색 한 번의 시간 예산은 모듈 상수다. 예산이 끝나면 멈춘다.
+- 검색은 `pending`이 있는지 `EXISTS`로 확인한다. 있으면 저장소 쓰기 트랜잭션(`BEGIN IMMEDIATE`)에서 키 묶음을 `reindex_key`로 처리한다. 묶음 크기와 검색 한 번의 시간 예산은 모듈 상수다. 예산이 끝나면 멈춘다. #781 이후에는 요청 팩 범위의 키를 먼저 처리하고, 예산은 범위 키 탐색 뒤에 시작하며, 첫 범위 묶음과 첫 전체 묶음은 늘 돈다([issue-781-bm25-scope-stats.md](./issue-781-bm25-scope-stats.md) 3.2절과 4절).
 - 4.5절 3번의 스냅숏에서 pending이 남아 있으면 검색 결과와 함께 `BM25 coverage pending changes: <n> node rows are not indexed yet` 경고를 낸다. 소진이 잠금이나 읽기 전용 파일 때문에 실패해도 같은 경고를 낸다.
 - DB 색인 질의가 예외를 내면 빈 결과와 `BM25 coverage unavailable: node index query failed` 경고를 낸다. 기존 경로의 예외 삼킴(빈 결과, 경고 없음)은 DB 경로에 옮기지 않는다. 검색 스냅숏의 정합 점검(#554)에 걸린 검색도 같은 예외 경로로 이 경고를 낸다.
 - 검색의 소진은 잠금을 기다리지 않는다. 기존 `_tx`는 시간 제한 없는 프로세스 내부 `threading.Lock`을 먼저 얻으므로, 소진은 `_tx`를 쓰지 않고 그 잠금을 `acquire(blocking=False)`로 시도한다. 실패하면 소진을 건너뛴다. 잠금을 얻으면 같은 연결의 `busy_timeout`을 짧은 값(모듈 상수, 수십 ms)으로 낮춘 뒤 `BEGIN IMMEDIATE`를 실행하고, 끝나면 원래 값으로 되돌린다. 기존 `_checkpoint_if_wal_large`의 낮추기와 되돌리기 방식을 그대로 쓴다. `SQLITE_BUSY`면 소진을 건너뛴다. 건너뛴 검색은 스냅숏의 pending으로 경고를 내고 pending 키를 결과에서 뺀다. 그래서 검색 지연에 더해지는 잠금 대기는 위 짧은 값과 시간 예산으로 묶인다. 소진 묶음 크기는 한 묶음의 처리 시간이 예산을 크게 넘지 않게 정한다.

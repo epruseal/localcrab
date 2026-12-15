@@ -389,13 +389,14 @@ def scope_pending_keys(
     allowed = sorted(set(pack_set))
     if not allowed:
         return []
-    marks = ",".join("?" * len(allowed))
+    # The pack list appears three times and is bound once (numbered parameters).
+    marks = _numbered(1, len(allowed))
     # One SQL pass drops the keys that are surely out of scope: no indexed row in the packs, and
     # a current row whose valid JSON properties carry a text pack_id outside the packs. Python
     # then confirms the rest with ``scope_pack_id``. The SQL test drops a key only when that
     # rule also gives an out-of-scope pack (or none for a corrupted row), so the result is the
-    # same as a Python check of every key, at a cost that does not grow per out-of-scope key in
-    # Python. Many pending keys of other packs then cannot use up the drain budget.
+    # same as a Python check of every key. Out-of-scope rows that SQL drops cost no Python
+    # work; rows with an escaped NUL, broken JSON or a non-text pack_id still go to Python.
     # SQLite JSON functions cut a key or a value at an escaped NUL (``\u0000``), so a key such
     # as ``"pack_id\u0000x"`` can read as ``pack_id``. Rows with that escape go to Python.
     rows = conn.execute(
@@ -407,7 +408,7 @@ def scope_pending_keys(
         "AND json_type(n.properties, '$.pack_id') = 'text' "
         f"AND json_extract(n.properties, '$.pack_id') NOT IN ({marks}))) "
         "ORDER BY p.space, p.node_id",
-        (*allowed, *allowed, *allowed),
+        allowed,
     ).fetchall()
     found: list[tuple[str, str]] = []
     for space, node_id, indexed_in_scope in rows:
@@ -505,6 +506,15 @@ def _placeholders(n: int) -> str:
     return ",".join("?" for _ in range(n))
 
 
+def _numbered(first: int, n: int) -> str:
+    """``?first, ..., ?(first + n - 1)``: numbered parameters that a statement can reuse.
+
+    #781: a value list that appears more than once in a statement is bound once, so the
+    statement needs no more SQL variables than the list has values.
+    """
+    return ",".join(f"?{i}" for i in range(first, first + n))
+
+
 def serving_fault(conn: sqlite3.Connection, *, pending: bool) -> str | None:
     """Return the first serving check that the snapshot fails, or ``None`` (#554).
 
@@ -580,7 +590,8 @@ def _scope_frequencies(
     index-wide df, the term's df is counted again from the instance vocabulary, which the
     full computation reads. A heavy term's value is cached, as its index-wide pair is (#667).
     """
-    marks = _placeholders(len(key))
+    # ?1 is the MATCH term (used twice); the packs follow, so the statement binds the term once.
+    marks = _numbered(2, len(key))
     out: dict[str, int] = {}
     for term, df in dfs.items():
         heavy = session is not None and cfs[term] > _prune.FULL_SCAN_CF_MAX
@@ -591,16 +602,16 @@ def _scope_frequencies(
                 continue
         match = '"' + term.replace('"', '""') + '"'
         total, scoped = conn.execute(
-            f"SELECT (SELECT count(*) FROM {FTS} WHERE {FTS} MATCH ?), count(*) "
+            f"SELECT (SELECT count(*) FROM {FTS} WHERE {FTS} MATCH ?1), count(*) "
             f"FROM {FTS} f JOIN {DOCS} d ON d.doc_key = f.rowid "
-            f"WHERE {FTS} MATCH ? AND d.pack_id IN ({marks})",
-            [match, match, *key],
+            f"WHERE {FTS} MATCH ?1 AND d.pack_id IN ({marks})",
+            [match, *key],
         ).fetchone()
         if int(total) != df:
             logger.warning("node BM25 scope df read the vocabulary table: match count differs")
             scoped = conn.execute(
                 f"SELECT count(DISTINCT v.doc) FROM {VINST} v JOIN {DOCS} d ON d.doc_key = v.doc "
-                f"WHERE v.term = ? AND d.pack_id IN ({marks})",
+                f"WHERE v.term = ?1 AND d.pack_id IN ({marks})",
                 [term, *key],
             ).fetchone()[0]
         out[term] = int(scoped)

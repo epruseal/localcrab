@@ -371,17 +371,22 @@ def _match_docs(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """(doc keys, dl, group) of the term's documents in the open packs and spaces."""
     match = '"' + term.replace('"', '""') + '"'
-    cond = f"d.pack_id IN ({','.join('?' * len(open_packs))})"
-    params: list[Any] = [match, match, *open_packs]
+    # #781: numbered parameters bind the MATCH term once (?1) though it appears twice, so the
+    # statement needs no more SQL variables than the full computation path.
+    n_packs = len(open_packs)
+    cond = "d.pack_id IN (" + ",".join(f"?{i}" for i in range(2, 2 + n_packs)) + ")"
+    params: list[Any] = [match, *open_packs]
     if spaces:
-        cond += f" AND d.space IN ({','.join('?' * len(spaces))})"
+        first = 2 + n_packs
+        cond += " AND d.space IN (" + ",".join(
+            f"?{i}" for i in range(first, first + len(spaces))) + ")"
         params += list(spaces)
     pack_col = ", group_concat(d.pack_id, char(31))" if per_pack else ""
     row = conn.execute(
-        f"SELECT (SELECT count(*) FROM {fts} WHERE {fts} MATCH ?), count(*), "
+        f"SELECT (SELECT count(*) FROM {fts} WHERE {fts} MATCH ?1), count(*), "
         f"group_concat(d.doc_key, ' '), group_concat(d.dl, ' '){pack_col} "
         f"FROM {fts} f JOIN {docs} d ON d.doc_key = f.rowid "
-        f"WHERE {fts} MATCH ? AND {cond}",
+        f"WHERE {fts} MATCH ?1 AND {cond}",
         params,
     ).fetchone()
     # Design 6.5: the MATCH set must be the posting set of the term.
