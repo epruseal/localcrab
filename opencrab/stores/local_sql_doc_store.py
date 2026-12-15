@@ -487,9 +487,10 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
     def _node_bm25_try_drain(self, pack_ids: list[str] | None = None) -> None:
         """Drain pending keys without waiting for locks (design 4.6).
 
-        #781: the keys of ``pack_ids`` go first. One SQL pass finds them, so many pending
-        keys of other packs cannot use up the budget before them. The whole-table drain then
-        runs at least one batch and goes on while the budget lasts.
+        #781: the keys of ``pack_ids`` go first. One SQL pass finds them, and the time budget
+        starts after that pass. The first scope batch and the first whole-table batch always
+        run; more batches run while the budget lasts. The pass time grows with the whole
+        pending table, so a large backlog adds that time to the search.
         """
         if self._shared is not None and self._shared.in_unit_of_work:
             # #671: inside a unit of work this thread already holds the writer lock and an open
@@ -508,19 +509,20 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             old_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
             conn.execute(f"PRAGMA busy_timeout={int(self._NODE_BM25_DRAIN_BUSY_MS)}")
             try:
-                deadline = time.monotonic() + self._NODE_BM25_DRAIN_SECONDS
                 batch = self._NODE_BM25_DRAIN_BATCH
                 scope = sorted({p for p in pack_ids or () if p})
-                if scope:
-                    # One pass finds the keys of the scope; the batches below only take them.
-                    keys = _nbm.scope_pending_keys(conn, self._row_to_node, scope)
-                    for start in range(0, len(keys), batch):
-                        if time.monotonic() >= deadline:
-                            break
-                        part = keys[start : start + batch]
-                        self._node_bm25_drain_tx(
-                            conn, lambda c, part=part: _nbm.drain_keys(c, self._row_to_node, part)
-                        )
+                # One pass finds the keys of the scope; the batches below only take them.
+                # The budget starts after this pass, so a long pass over many pending keys
+                # of other packs cannot skip the first scope batch.
+                keys = _nbm.scope_pending_keys(conn, self._row_to_node, scope) if scope else []
+                deadline = time.monotonic() + self._NODE_BM25_DRAIN_SECONDS
+                for start in range(0, len(keys), batch):
+                    part = keys[start : start + batch]
+                    self._node_bm25_drain_tx(
+                        conn, lambda c, part=part: _nbm.drain_keys(c, self._row_to_node, part)
+                    )
+                    if time.monotonic() >= deadline:
+                        break
                 # The whole-table drain always takes at least one batch, as before #781, so
                 # pending keys of other packs (or of no pack) still drain when the scope step
                 # used the budget.

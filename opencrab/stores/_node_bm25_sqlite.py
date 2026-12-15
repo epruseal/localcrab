@@ -396,12 +396,15 @@ def scope_pending_keys(
     # rule also gives an out-of-scope pack (or none for a corrupted row), so the result is the
     # same as a Python check of every key, at a cost that does not grow per out-of-scope key in
     # Python. Many pending keys of other packs then cannot use up the drain budget.
+    # SQLite JSON functions cut a key or a value at an escaped NUL (``\u0000``), so a key such
+    # as ``"pack_id\u0000x"`` can read as ``pack_id``. Rows with that escape go to Python.
     rows = conn.execute(
         f"SELECT p.space, p.node_id, d.pack_id IN ({marks}) FROM {PENDING} p "
         f"LEFT JOIN {DOCS} d ON d.space = p.space AND d.node_id = p.node_id "
         "LEFT JOIN doc_nodes n ON n.space = p.space AND n.node_id = p.node_id "
         f"WHERE d.pack_id IN ({marks}) OR (n.node_id IS NOT NULL AND NOT ("
-        "json_valid(n.properties) AND json_type(n.properties, '$.pack_id') = 'text' "
+        "json_valid(n.properties) AND instr(n.properties, '\\u0000') = 0 "
+        "AND json_type(n.properties, '$.pack_id') = 'text' "
         f"AND json_extract(n.properties, '$.pack_id') NOT IN ({marks}))) "
         "ORDER BY p.space, p.node_id",
         (*allowed, *allowed, *allowed),

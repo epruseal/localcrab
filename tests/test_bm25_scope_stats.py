@@ -444,10 +444,55 @@ def test_whole_table_drain_takes_one_batch_when_the_scope_step_used_the_budget(
             "VALUES (?, ?, ?, ?, ?)", rows)
     assert store.node_bm25_status()["pending"] == 11
     monkeypatch.setattr(lsds, "time", _NoBudgetClock())
-    _, warnings = _db(store, "qxalpha", ["pa"], limit=5)
-    # No scope batch ran. One whole-table batch ran (key order: the secret keys first).
-    assert store.node_bm25_status()["pending"] == 11 - 4
-    assert warnings == [_pending_warning(1)]
+    hits, warnings = _db(store, "qxalpha", ["pa"], limit=5)
+    # The first scope batch always runs, then one whole-table batch (secret keys first).
+    assert "z-new" in [h["node_id"] for h in hits]
+    assert warnings == []
+    assert store.node_bm25_status()["pending"] == 11 - 1 - 4
+
+
+def test_a_scope_pass_longer_than_the_budget_still_drains_the_scope_keys(tmp_path, monkeypatch):
+    """Real clock: the pass over a large backlog must not use the budget of the scope batch."""
+    store = LocalSQLDocStore(str(tmp_path / "slowpass.db"))
+    _write(store, _rows(random.Random(10), ["pa"], 20, "n"))
+    monkeypatch.setattr(store, "_NODE_BM25_DRAIN_BATCH", 4)
+    rows = [("evidence", f"a-secret{i:02d}", "Note",
+             json.dumps({"text": "qxalpha", "pack_id": _SECRET}), "2026-05-01T00:00:00+00:00")
+            for i in range(10)]
+    rows.append(("evidence", "z-new", "Note", json.dumps({"text": "qxalpha", "pack_id": "pa"}),
+                 "2026-05-01T00:00:00+00:00"))
+    with store._tx() as conn:
+        conn.executemany(
+            "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
+            "VALUES (?, ?, ?, ?, ?)", rows)
+    real = nbm.scope_pending_keys
+
+    def slow(conn, row_to_node, pack_set):
+        time.sleep(store._NODE_BM25_DRAIN_SECONDS * 2)
+        return real(conn, row_to_node, pack_set)
+
+    monkeypatch.setattr(nbm, "scope_pending_keys", slow)
+    hits, warnings = _db(store, "qxalpha", ["pa"], limit=5)
+    assert "z-new" in [h["node_id"] for h in hits]
+    assert warnings == []
+
+
+def test_drain_keys_skips_a_key_that_another_drain_took(tmp_path, monkeypatch):
+    store = LocalSQLDocStore(str(tmp_path / "taken.db"))
+    _write(store, _rows(random.Random(10), ["pa"], 20, "n"))
+    _hold_pending(store, monkeypatch)
+    _update(store, "n0001", "qxalpha changed", "pa")
+    conn = store._conn
+    keys = nbm.scope_pending_keys(conn, store._row_to_node, ["pa"])
+    assert keys == [("evidence", "n0001")]
+    assert store.node_bm25_sync_pending() == 0
+    before = conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id = 'n0001'").fetchone()
+    changes = conn.total_changes
+    with store._tx(immediate=True) as c:
+        assert nbm.drain_keys(c, store._row_to_node, keys) == 0
+    assert conn.total_changes == changes
+    after = conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id = 'n0001'").fetchone()
+    assert after == before
 
 
 class _InterruptAt:
@@ -531,6 +576,12 @@ def test_scope_pending_keys_match_the_python_rule_and_skip_out_of_scope_rows_in_
         "x-nan": '{"text": "t", "pack_id": "pa", "w": NaN}',
         "x-pa": '{"text": "t", "pack_id": "pa"}',
         "x-7": '{"text": "t", "pack_id": "7"}',
+        # SQLite JSON functions cut at an escaped NUL: the key reads as pack_id there.
+        "x-nul-key": '{"pack_id\\u0000x": "secret", "pack_id": "pa", "text": "t"}',
+        "x-nul-val": '{"pack_id": "pa\\u0000", "text": "t"}',
+        "x-esc-key": '{"pack\\u005fid": "pa", "text": "t"}',
+        "x-ko-esc": '{"pack_id": "\\ud329", "text": "t"}',
+        "x-ko-raw": '{"pack_id": "팩", "text": "t"}',
     }
     with store._tx() as conn:
         for node_id, props in odd.items():
@@ -553,7 +604,8 @@ def test_scope_pending_keys_match_the_python_rule_and_skip_out_of_scope_rows_in_
         return store._row_to_node(row)
 
     conn = store._conn
-    for scope in (["pa"], ["pb"], ["pa", "pb"], ["7"], [_SECRET], ["none-such"]):
+    for scope in (["pa"], ["pb"], ["pa", "pb"], ["7"], [_SECRET], ["none-such"], ["팩"],
+                  ["pa\x00"]):
         want = _python_scope_keys(conn, store._row_to_node, scope)
         calls["n"] = 0
         got = nbm.scope_pending_keys(conn, counted, scope)
@@ -563,6 +615,9 @@ def test_scope_pending_keys_match_the_python_rule_and_skip_out_of_scope_rows_in_
             assert calls["n"] < 20, calls["n"]
     assert ("evidence", "x-7") in _python_scope_keys(conn, store._row_to_node, ["7"])
     assert ("evidence", "x-num") in _python_scope_keys(conn, store._row_to_node, ["7"])
+    assert ("evidence", "x-nul-key") in _python_scope_keys(conn, store._row_to_node, ["pa"])
+    assert {("evidence", "x-ko-esc"), ("evidence", "x-ko-raw")} <= set(
+        _python_scope_keys(conn, store._row_to_node, ["팩"]))
 
 
 # ---------------------------------------------------------------------------
