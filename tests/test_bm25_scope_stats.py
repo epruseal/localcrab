@@ -479,9 +479,10 @@ def test_an_interrupted_drain_or_search_leaves_no_transaction(tmp_path):
         finally:
             conn.set_progress_handler(None, 0)
         assert not conn.in_transaction, k
+    # No pending key: the drain returns after its check, so the early opcodes include the
+    # BEGIN of the search.
+    assert store.node_bm25_status()["pending"] == 0
     for k in range(1, 40):
-        with store._tx() as c:
-            c.execute("UPDATE doc_nodes SET updated_at = updated_at || '' WHERE node_id = 'n0001'")
         handler = _InterruptAt(k)
         conn.set_progress_handler(handler, 1)
         try:
