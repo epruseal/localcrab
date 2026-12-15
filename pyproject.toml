@@ -78,7 +78,9 @@ dev = [
     "pytest-cov>=5.0",
     "black>=24.0",
     "isort>=5.13",
-    "ruff>=0.4",
+    # 정확한 판으로 고정한다(#816). 0.x 판은 patch 판에서도 판정이 바뀐다.
+    # 갱신 절차는 docs/gate-recipes.md 3절에 있다.
+    "ruff==0.17.7",
     "mypy>=1.10",
     # packaging/agent-plugin 검증기(canonical_validate)의 직접 의존 (#246).
     # chromadb 전이 의존으로도 설치되지만 직접 사용 의존은 직접 선언한다.
