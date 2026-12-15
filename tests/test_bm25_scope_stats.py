@@ -450,6 +450,49 @@ def test_whole_table_drain_takes_one_batch_when_the_scope_step_used_the_budget(
     assert warnings == [_pending_warning(1)]
 
 
+class _InterruptAt:
+    """Progress handler that interrupts the k-th callback once."""
+
+    def __init__(self, k: int) -> None:
+        self.k, self.calls, self.fired = k, 0, False
+
+    def __call__(self) -> int:
+        self.calls += 1
+        if not self.fired and self.calls == self.k:
+            self.fired = True
+            return 1
+        return 0
+
+
+def test_an_interrupted_drain_or_search_leaves_no_transaction(tmp_path):
+    """A cancel at any opcode, BEGIN included, must not leave the connection in a transaction."""
+    store = LocalSQLDocStore(str(tmp_path / "cancel.db"))
+    _write(store, _rows(random.Random(10), ["pa", "pb"], 30, "n"))
+    conn = store._conn
+    for k in range(1, 40):
+        handler = _InterruptAt(k)
+        conn.set_progress_handler(handler, 1)
+        try:
+            store._node_bm25_drain_tx(conn, lambda c: 0)
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.set_progress_handler(None, 0)
+        assert not conn.in_transaction, k
+    for k in range(1, 40):
+        with store._tx() as c:
+            c.execute("UPDATE doc_nodes SET updated_at = updated_at || '' WHERE node_id = 'n0001'")
+        handler = _InterruptAt(k)
+        conn.set_progress_handler(handler, 1)
+        try:
+            store.node_bm25_search("steel", pack_ids=["pa"], limit=5)
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.set_progress_handler(None, 0)
+        assert not conn.in_transaction, k
+
+
 def _python_scope_keys(conn, row_to_node, pack_set):
     """Oracle: the #781 scope rule checked in Python for every pending key."""
     from opencrab.ontology.pack_provenance import scope_pack_id

@@ -539,13 +539,20 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
 
     @staticmethod
     def _node_bm25_drain_tx(conn: Any, step: Callable[[Any], int]) -> int:
-        """Run one drain batch in its own write transaction. Returns the processed count."""
-        conn.execute("BEGIN IMMEDIATE")
+        """Run one drain batch in its own write transaction. Returns the processed count.
+
+        An interrupt (progress handler) can stop ``BEGIN IMMEDIATE`` after it opened the
+        transaction, so BEGIN is inside the rollback guard. A transaction that the caller
+        already holds makes BEGIN fail and is left alone.
+        """
+        outer = conn.in_transaction
         try:
+            conn.execute("BEGIN IMMEDIATE")
             done = step(conn)
             conn.commit()
         except BaseException:
-            conn.rollback()
+            if not outer and conn.in_transaction:
+                conn.rollback()
             raise
         return done
 
@@ -573,9 +580,11 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         scope = None
         if own and self._bm25_cache is not None and self._bm25_token is not None:
             scope = _ncache.Scope.before_begin(self._bm25_cache, self._bm25_token)
-        if own:
-            conn.execute("BEGIN")
         try:
+            # BEGIN is inside the try: an interrupted BEGIN can leave the transaction open,
+            # and the commit below then closes it (a commit with no transaction does nothing).
+            if own:
+                conn.execute("BEGIN")
             return _nbm.search(
                 conn, self._row_to_node, query,
                 pack_ids=pack_ids, spaces=spaces, limit=limit, per_pack=per_pack,
