@@ -459,8 +459,9 @@ def test_a_scope_pass_longer_than_the_budget_still_drains_the_scope_keys(tmp_pat
     rows = [("evidence", f"a-secret{i:02d}", "Note",
              json.dumps({"text": "qxalpha", "pack_id": _SECRET}), "2026-05-01T00:00:00+00:00")
             for i in range(10)]
-    rows.append(("evidence", "z-new", "Note", json.dumps({"text": "qxalpha", "pack_id": "pa"}),
-                 "2026-05-01T00:00:00+00:00"))
+    # Six scope keys with batch 4: the second scope batch needs the budget after the pass.
+    rows += [("evidence", f"z-new{i}", "Note", json.dumps({"text": "qxalpha", "pack_id": "pa"}),
+              "2026-05-01T00:00:00+00:00") for i in range(6)]
     with store._tx() as conn:
         conn.executemany(
             "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
@@ -472,8 +473,8 @@ def test_a_scope_pass_longer_than_the_budget_still_drains_the_scope_keys(tmp_pat
         return real(conn, row_to_node, pack_set)
 
     monkeypatch.setattr(nbm, "scope_pending_keys", slow)
-    hits, warnings = _db(store, "qxalpha", ["pa"], limit=5)
-    assert "z-new" in [h["node_id"] for h in hits]
+    hits, warnings = _db(store, "qxalpha", ["pa"], limit=10)
+    assert {f"z-new{i}" for i in range(6)} <= {h["node_id"] for h in hits}
     assert warnings == []
 
 
