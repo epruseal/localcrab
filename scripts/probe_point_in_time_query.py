@@ -1,0 +1,739 @@
+"""Reduced probe for the #809 read contract (docs/issue-809-point-in-time-query.md).
+
+Part A checks the reference status rule of section 6 of the design. It is a
+pure function over version periods. It runs the #806 examples and the new
+#809 examples (several no-overlap units in one result unit) with
+counterexamples.
+
+Part B checks the timeline read of section 7 on stand-in tables. It runs the
+same keyset query on SQLite and, with --pg-url, on PostgreSQL. It checks that
+a paged walk at a fixed sequence bound B returns the full control list with
+no gap and no duplicate, also when rows are added, corrected and retracted
+between pages. It checks the range filter, the unknown tail group, the total,
+the pack scope and the byte order of text tie keys. The two backends must
+give the same rows.
+
+Part C prints query plans for the keyset query at a synthetic size. It does
+not judge the plans.
+
+The probe does not open a product store. SQLite runs in a new temporary
+directory. PostgreSQL runs in a new schema that the probe drops at the end.
+Each case prints "ok" or "MISMATCH". Any MISMATCH gives exit code 1.
+"""
+
+# The upper-case names follow the version names of the #806 examples (A, B, E-03 t1, ...).
+# ruff: noqa: N802, N806
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+SEOUL = ZoneInfo("Asia/Seoul")
+MIN_US = -(2**63)
+# Sort sentinel for an unbounded start. It stays inside both integer types as a literal.
+UNBOUNDED_SORT = -(2**62)
+
+
+def us(dt: datetime) -> int:
+    delta = dt.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def day(text: str) -> int:
+    """Start of a calendar day in Asia/Seoul, as UTC microseconds (T-13)."""
+    y, m, d = (int(p) for p in text.split("-"))
+    return us(datetime(y, m, d, tzinfo=SEOUL))
+
+
+def day_window(text: str) -> tuple[int, int]:
+    y, m, d = (int(p) for p in text.split("-"))
+    start = datetime(y, m, d, tzinfo=SEOUL)
+    return us(start), us(start + timedelta(days=1))
+
+
+def instant(text: str) -> tuple[int, int]:
+    """An instant query value is the one-microsecond window [q, q + 1)."""
+    q = us(datetime.fromisoformat(text))
+    return q, q + 1
+
+
+def report(tag: str, rows) -> int:
+    bad = 0
+    for name, observed, expected in rows:
+        status = "ok" if observed == expected else "MISMATCH"
+        bad += status != "ok"
+        print(f"[{tag}] {status} {name}: {observed}" + ("" if status == "ok" else f" (expected {expected})"))
+    return bad
+
+
+# --- Part A: status rule ------------------------------------------------------
+
+
+def V(name, start, end, *, source="src-X", parallel="", body=None, end_kind=None,
+      never=False, condition=False):
+    """A version state at the resolved bound B.
+
+    start and end are ("value", us), ("uncertain", lo, hi), ("unknown",) or
+    ("unbounded",). Dates use day().
+    """
+    return {
+        "name": name, "start": start, "end": end, "source": source, "parallel": parallel,
+        "body": body if body is not None else name, "end_kind": end_kind,
+        "never": never, "condition": condition,
+    }
+
+
+def val(text):
+    return ("value", day(text))
+
+
+UNB = ("unbounded",)
+UNK = ("unknown",)
+
+
+def _start_side(b, q0, q1):
+    kind = b[0]
+    if kind == "unbounded":
+        return "in"
+    if kind == "unknown":
+        return "unknown"
+    if kind == "value":
+        f = b[1]
+        return "in" if f <= q0 else ("after" if f >= q1 else "partial")
+    lo, hi = b[1], b[2]
+    return "in" if hi <= q0 else ("after" if lo >= q1 else "uncertain")
+
+
+def _end_side(b, q0, q1):
+    kind = b[0]
+    if kind == "unbounded":
+        return "in"
+    if kind == "unknown":
+        return "unknown"
+    if kind == "value":
+        t = b[1]
+        return "in" if t >= q1 else ("before" if t <= q0 else "partial")
+    lo, hi = b[1], b[2]
+    return "in" if lo >= q1 else ("before" if hi <= q0 else "uncertain")
+
+
+REASON = {"unknown": "unknown_boundary", "uncertain": "uncertain_boundary", "partial": "coarse_value"}
+
+
+def classify(versions, window, *, source=None):
+    """Reference status rule (design section 6). Returns a comparable tuple."""
+    q0, q1 = window
+    rows = [v for v in versions if source is None or v["source"] == source]
+    if not rows:
+        return ("not_recorded",)
+    live = [v for v in rows if not v["never"]]
+    if not live:
+        return ("ended", "never_effective")
+    definite, indeterminate, before, after = [], [], [], []
+    for v in live:
+        s, e = _start_side(v["start"], q0, q1), _end_side(v["end"], q0, q1)
+        if s == "after":
+            after.append(v)
+        elif e == "before":
+            before.append(v)
+        elif s == "in" and e == "in":
+            definite.append(v)
+        else:
+            sides = {s, e}
+            reason = next(REASON[k] for k in ("unknown", "uncertain", "partial") if k in sides)
+            indeterminate.append((v, reason))
+    candidates = definite + [v for v, _ in indeterminate]
+    if candidates:
+        by_unit: dict = {}
+        for v in definite:
+            by_unit.setdefault((v["source"], v["parallel"]), []).append(v["name"])
+        integrity = any(len(names) > 1 for names in by_unit.values())
+        by_key: dict = {}
+        for v in definite:
+            by_key.setdefault(v["parallel"], set()).add(v["body"])
+        names = tuple(sorted(v["name"] for v in candidates))
+        if integrity or any(len(bodies) > 1 for bodies in by_key.values()):
+            return ("conflict", names) + (("integrity_warning",) if integrity else ())
+        if indeterminate:
+            return ("indeterminate", names, tuple(sorted({r for _, r in indeterminate})))
+        if len(by_key) > 1 or any(v["condition"] for v in candidates):
+            return ("conditional", names)
+        return ("selected", names, tuple(sorted({v["source"] for v in definite})))
+
+    def upper(b):
+        return b[1] if b[0] == "value" else b[2]
+
+    def lower(b):
+        return b[1]
+
+    if before and after:
+        return ("gap", max(upper(v["end"]) for v in before), min(lower(v["start"]) for v in after))
+    if after:
+        return ("not_yet_effective", min(lower(v["start"]) for v in after))
+    last = max(upper(v["end"]) for v in before)
+    tied = [v for v in before if upper(v["end"]) == last]
+    if all(v["end_kind"] for v in tied):
+        return ("ended", last, tuple(sorted({v["end_kind"] for v in tied})))
+    return ("gap", last, None)
+
+
+def part_a() -> int:
+    rows = []
+    A = V("A", val("2026-01-01"), val("2026-07-01"))
+    B = V("B", val("2026-07-01"), UNB)
+    # E-01
+    for q, exp in [
+        (day_window("2026-06-30"), "A"), (instant("2026-06-30T23:59:59.999999+09:00"), "A"),
+        (day_window("2026-07-01"), "B"), (instant("2026-07-01T00:00:00+09:00"), "B"),
+        (instant("2026-06-30T15:00:00+00:00"), "B"), (instant("2026-06-30T14:59:59+00:00"), "A"),
+    ]:
+        rows.append((f"E-01 {q}", classify([A, B], q), ("selected", (exp,), ("src-X",))))
+    # E-03 and E-03b: the state sets at two bounds are given directly.
+    A2 = V("A", val("2026-01-01"), val("2026-08-01"))
+    B2 = V("B", val("2026-08-01"), UNB)
+    rows.append(("E-03 known t1", classify([A, B], day_window("2026-07-15")), ("selected", ("B",), ("src-X",))))
+    rows.append(("E-03 known t2", classify([A2, B2], day_window("2026-07-15")), ("selected", ("A",), ("src-X",))))
+    rows.append(("E-03b only B corrected", classify([A, B2], day_window("2026-07-15")),
+                 ("gap", day("2026-07-01"), day("2026-08-01"))))
+    # E-04
+    A4 = V("A", val("2026-01-01"), val("2027-01-01"))
+    C4 = V("C", val("2027-01-01"), UNB)
+    rows.append(("E-04 now in 2026", classify([A4, C4], instant("2026-12-15T12:00:00+09:00")),
+                 ("selected", ("A",), ("src-X",))))
+    rows.append(("E-04 2027-01-02", classify([A4, C4], day_window("2027-01-02")), ("selected", ("C",), ("src-X",))))
+    rows.append(("E-04 L-9 only future", classify([C4], instant("2026-12-15T12:00:00+09:00")),
+                 ("not_yet_effective", day("2027-01-01"))))
+    # E-05
+    D = V("D", val("2025-01-01"), val("2026-01-01"), end_kind="repealed")
+    rows.append(("E-05 2025-12-31", classify([D], day_window("2025-12-31")), ("selected", ("D",), ("src-X",))))
+    rows.append(("E-05 2026-01-01", classify([D], day_window("2026-01-01")),
+                 ("ended", day("2026-01-01"), ("repealed",))))
+    rows.append(("E-05 end instant", classify([D], instant("2026-01-01T00:00:00+09:00")),
+                 ("ended", day("2026-01-01"), ("repealed",))))
+    De = dict(D, end_kind="expired")
+    rows.append(("E-05 expired", classify([De], day_window("2026-01-01")), ("ended", day("2026-01-01"), ("expired",))))
+    Dn = dict(D, end_kind=None)
+    rows.append(("E-05 no marker", classify([Dn], day_window("2026-01-01")), ("gap", day("2026-01-01"), None)))
+    N = V("N", None, None, never=True)
+    rows.append(("E-05 never_effective only", classify([N], day_window("2026-05-01")), ("ended", "never_effective")))
+    # E-06
+    A6 = V("A", val("2026-01-01"), val("2026-03-01"))
+    B6 = V("B", val("2026-04-01"), UNB)
+    rows.append(("E-06 gap", classify([A6, B6], day_window("2026-03-15")),
+                 ("gap", day("2026-03-01"), day("2026-04-01"))))
+    rows.append(("E-06 B start", classify([A6, B6], day_window("2026-04-01")), ("selected", ("B",), ("src-X",))))
+    # E-07
+    U = V("U", UNK, UNB)
+    rows.append(("E-07 08-01", classify([U, A], day_window("2026-08-01")),
+                 ("indeterminate", ("U",), ("unknown_boundary",))))
+    rows.append(("E-07 05-01", classify([U, A], day_window("2026-05-01")),
+                 ("indeterminate", ("A", "U"), ("unknown_boundary",))))
+    # E-08
+    A8 = V("A", val("2026-01-01"), UNB, source="src-X", body="x")
+    A8y = V("A'", val("2026-01-01"), UNB, source="src-Y", body="y")
+    A8s = V("A'", val("2026-01-01"), UNB, source="src-Y", body="x")
+    rows.append(("E-08 body differs", classify([A8, A8y], day_window("2026-02-01")), ("conflict", ("A", "A'"))))
+    rows.append(("E-08 source src-X", classify([A8, A8y], day_window("2026-02-01"), source="src-X"),
+                 ("selected", ("A",), ("src-X",))))
+    rows.append(("E-08 same body", classify([A8, A8s], day_window("2026-02-01")),
+                 ("selected", ("A", "A'"), ("src-X", "src-Y"))))
+    A8o = V("A2", val("2026-01-15"), UNB, source="src-X", body="x")
+    rows.append(("E-08 same unit overlap read", classify([A8, A8o], day_window("2026-02-01")),
+                 ("conflict", ("A", "A2"), "integrity_warning")))
+    # E-09
+    M = V("M", ("uncertain", day("2026-03-01"), day("2026-04-01")), UNB)
+    rows.append(("E-09 M 03-15", classify([M], day_window("2026-03-15")),
+                 ("indeterminate", ("M",), ("uncertain_boundary",))))
+    rows.append(("E-09 M 04-01", classify([M], day_window("2026-04-01")), ("selected", ("M",), ("src-X",))))
+    M2 = V("M2", ("value", day("2026-03-01")), UNB)
+    rows.append(("E-09 M2 03-15", classify([M2], day_window("2026-03-15")), ("selected", ("M2",), ("src-X",))))
+    noon = us(datetime(2026, 7, 1, 12, tzinfo=SEOUL))
+    P = V("P", val("2026-01-01"), ("value", noon))
+    Q = V("Q", ("value", noon), UNB)
+    rows.append(("E-09 P Q day", classify([P, Q], day_window("2026-07-01")),
+                 ("indeterminate", ("P", "Q"), ("coarse_value",))))
+    rows.append(("E-09 P Q 11:00", classify([P, Q], instant("2026-07-01T11:00:00+09:00")),
+                 ("selected", ("P",), ("src-X",))))
+    # T-25: uncertain start, value end
+    T25 = V("T", ("uncertain", day("2026-03-01"), day("2026-04-01")), val("2026-03-15"))
+    rows.append(("T-25 03-20 excluded", classify([T25], day_window("2026-03-20")), ("gap", day("2026-03-15"), None)))
+    rows.append(("T-25 03-10", classify([T25], day_window("2026-03-10")),
+                 ("indeterminate", ("T",), ("uncertain_boundary",))))
+    # E-10, E-10b
+    Bc = dict(B, condition=True)
+    rows.append(("E-10 08-01", classify([A, Bc], day_window("2026-08-01")), ("conditional", ("B",))))
+    rows.append(("E-10 06-01", classify([A, Bc], day_window("2026-06-01")), ("selected", ("A",), ("src-X",))))
+    G = V("G", val("2026-07-01"), UNB, parallel="k=a", body="g")
+    H = V("H", val("2026-07-01"), UNB, parallel="k=b", body="h")
+    G2 = V("G'", val("2026-07-01"), UNB, parallel="k=a", body="g2", source="src-Y")
+    rows.append(("E-10b G H", classify([G, H], day_window("2026-08-01")), ("conditional", ("G", "H"))))
+    rows.append(("E-10b G H G'", classify([G, H, G2], day_window("2026-08-01")), ("conflict", ("G", "G'", "H"))))
+    # E-11
+    A3 = V("A3", val("2025-01-01"), val("2026-07-01"))
+    B3 = V("B3", val("2026-07-01"), UNB)
+    A5 = V("A5", val("2025-01-01"), val("2027-01-01"))
+    B5 = V("B5", val("2027-01-01"), UNB)
+    rows.append(("E-11 art3 06-01", classify([A3, B3], day_window("2026-06-01")), ("selected", ("A3",), ("src-X",))))
+    rows.append(("E-11 art3 08-01", classify([A3, B3], day_window("2026-08-01")), ("selected", ("B3",), ("src-X",))))
+    rows.append(("E-11 art5 08-01", classify([A5, B5], day_window("2026-08-01")), ("selected", ("A5",), ("src-X",))))
+    # #809 examples: several no-overlap units in one result unit (P-01..P-05)
+    X = V("X", val("2025-01-01"), val("2026-01-01"), end_kind="repealed")
+    Y = V("Y", val("2025-01-01"), val("2025-06-01"), source="src-Y")
+    rows.append(("P-01 latest end has marker", classify([X, Y], day_window("2026-02-01")),
+                 ("ended", day("2026-01-01"), ("repealed",))))
+    Yl = V("Y", val("2025-01-01"), val("2026-03-01"), source="src-Y")
+    rows.append(("P-02 latest end has no marker", classify([X, Yl], day_window("2026-04-01")),
+                 ("gap", day("2026-03-01"), None)))
+    Yt = V("Y", val("2025-01-01"), val("2026-01-01"), source="src-Y", end_kind="expired")
+    rows.append(("P-03 tie with two markers", classify([X, Yt], day_window("2026-02-01")),
+                 ("ended", day("2026-01-01"), ("expired", "repealed"))))
+    Yu = dict(Yt, end_kind=None)
+    rows.append(("P-04 tie with one unmarked", classify([X, Yu], day_window("2026-02-01")),
+                 ("gap", day("2026-01-01"), None)))
+    Gx = V("G", val("2025-01-01"), val("2026-01-01"), parallel="k=a", end_kind="repealed")
+    Hx = V("H", val("2026-07-01"), UNB, parallel="k=b")
+    rows.append(("P-05 ended key and future key", classify([Gx, Hx], day_window("2026-03-01")),
+                 ("gap", day("2026-01-01"), day("2026-07-01"))))
+    rows.append(("P-06 never plus live", classify([N, A], day_window("2026-03-01")), ("selected", ("A",), ("src-X",))))
+    # Counterexample: "latest loaded row" rule picks the wrong version on E-03 t2.
+    # The reference rule picks A above; a "latest loaded row" rule picks B.
+    latest_loaded = [A2, B2][-1]["name"]
+    rows.append(("counterexample: latest-loaded rule on E-03 t2 picks", latest_loaded, "B"))
+    return report("status", rows)
+
+
+# --- Part B: timeline keyset on stand-in tables --------------------------------
+
+
+DDL = [
+    "CREATE TABLE {s}record_tx (seq BIGINT PRIMARY KEY, recorded_us BIGINT NOT NULL UNIQUE)",
+    "CREATE TABLE {s}versions (version_id TEXT PRIMARY KEY, logical_id TEXT NOT NULL, pack_id TEXT NOT NULL,"
+    " axis_kind TEXT NOT NULL, first_recorded_seq BIGINT NOT NULL)",
+    "CREATE TABLE {s}version_states (version_id TEXT NOT NULL, recorded_from_seq BIGINT NOT NULL,"
+    " recorded_to_seq BIGINT, event_kind TEXT, event_us BIGINT, event_end_us BIGINT,"
+    " valid_from_kind TEXT, valid_from_us BIGINT, valid_from_hi_us BIGINT,"
+    " PRIMARY KEY (version_id, recorded_from_seq))",
+    "CREATE INDEX {s}ix_states_event ON {s2}version_states (event_us, event_end_us, version_id{c})",
+    "CREATE INDEX {s}ix_versions_first ON {s2}versions (first_recorded_seq, version_id)",
+    "CREATE INDEX {s}ix_states_valid ON {s2}version_states (valid_from_us, version_id{c})",
+]
+
+
+class DB:
+    """Thin wrapper over one connection with the dialect differences."""
+
+    def __init__(self, conn, kind: str, prefix: str):
+        self.conn, self.kind, self.p = conn, kind, prefix
+        self.ph = "?" if kind == "sqlite" else "%s"
+        self.coll = "BINARY" if kind == "sqlite" else '"C"'
+
+    def q(self, sql: str) -> str:
+        return sql.replace("?", self.ph).replace("{p}", self.p)
+
+    def run(self, sql: str, args=()):
+        cur = self.conn.cursor()
+        cur.execute(self.q(sql), args)
+        try:
+            return cur.fetchall()
+        except Exception:
+            return []
+
+    def begin(self):
+        if self.kind == "sqlite":
+            self.conn.execute("BEGIN")
+
+    def commit(self):
+        self.conn.commit()
+
+
+class Writer:
+    """Stand-in version writer: one sequence and one record time per call."""
+
+    def __init__(self, db: DB, start_us: int):
+        self.db, self.seq, self.clock = db, 0, start_us
+        db.run("INSERT INTO {p}record_tx VALUES (?, ?)", (0, MIN_US))
+
+    def tx(self):
+        self.seq += 1
+        self.clock += 60_000_000
+        self.db.run("INSERT INTO {p}record_tx VALUES (?, ?)", (self.seq, self.clock))
+        return self.seq
+
+    def event(self, seq, vid, logical, pack, ev_from, ev_to, kind="value"):
+        self.db.run("INSERT INTO {p}versions VALUES (?, ?, ?, 'event', ?)", (vid, logical, pack, seq))
+        self.db.run(
+            "INSERT INTO {p}version_states (version_id, recorded_from_seq, event_kind, event_us, event_end_us)"
+            " VALUES (?, ?, ?, ?, ?)", (vid, seq, kind, ev_from, ev_to))
+
+    def valid(self, seq, vid, logical, pack, kind, f, hi=None):
+        self.db.run("INSERT INTO {p}versions VALUES (?, ?, ?, 'valid', ?)", (vid, logical, pack, seq))
+        self.db.run(
+            "INSERT INTO {p}version_states (version_id, recorded_from_seq, valid_from_kind, valid_from_us,"
+            " valid_from_hi_us) VALUES (?, ?, ?, ?, ?)", (vid, seq, kind, f, hi))
+
+    def correct_event(self, seq, vid, ev_from, ev_to):
+        self.db.run("UPDATE {p}version_states SET recorded_to_seq = ? WHERE version_id = ?"
+                    " AND recorded_to_seq IS NULL", (seq, vid))
+        self.db.run(
+            "INSERT INTO {p}version_states (version_id, recorded_from_seq, event_kind, event_us, event_end_us)"
+            " VALUES (?, ?, 'value', ?, ?)", (vid, seq, ev_from, ev_to))
+
+    def retract(self, seq, vid):
+        self.db.run("UPDATE {p}version_states SET recorded_to_seq = ? WHERE version_id = ?"
+                    " AND recorded_to_seq IS NULL", (seq, vid))
+
+
+def axis_sql(axis: str):
+    """Group, sort keys and the axis filter for one timeline axis (design 7.2)."""
+    if axis == "event":
+        grp = "CASE WHEN s.event_kind = 'value' THEN 0 ELSE 1 END"
+        k1, k2 = "COALESCE(s.event_us, 0)", "COALESCE(s.event_end_us, 0)"
+        return grp, k1, k2, "v.axis_kind = 'event'"
+    if axis == "valid":
+        grp = "CASE WHEN s.valid_from_kind IN ('value', 'uncertain', 'unbounded') THEN 0 ELSE 1 END"
+        k1 = f"CASE WHEN s.valid_from_kind = 'unbounded' THEN {UNBOUNDED_SORT} ELSE COALESCE(s.valid_from_us, 0) END"
+        k2 = (f"CASE WHEN s.valid_from_kind = 'unbounded' THEN {UNBOUNDED_SORT} "
+              "WHEN s.valid_from_kind = 'uncertain' THEN s.valid_from_hi_us ELSE COALESCE(s.valid_from_us, 0) END")
+        return grp, k1, k2, "v.axis_kind = 'valid'"
+    # A bare integer in ORDER BY is a column position, so the constant keys are expressions.
+    zero = "(v.first_recorded_seq * 0)"
+    return zero, "v.first_recorded_seq", zero, "1 = 1"
+
+
+def timeline_where(db: DB, axis: str, bound: int, packs, rng):
+    grp, k1, k2, axis_pred = axis_sql(axis)
+    marks = ",".join(db.ph for _ in packs) or "NULL"
+    where = [
+        f"v.pack_id IN ({marks})", axis_pred,
+        f"s.recorded_from_seq <= {db.ph}",
+        f"(s.recorded_to_seq IS NULL OR s.recorded_to_seq > {db.ph})",
+    ]
+    args = list(packs) + [bound, bound]
+    match = "'definite'"
+    if rng is not None:
+        r0, r1 = rng
+        if axis == "event":
+            where.append(f"({grp}) = 0 AND s.event_us < {db.ph} AND s.event_end_us > {db.ph}")
+            args += [r1, r0]
+            match = (f"CASE WHEN s.event_us >= {db.ph} AND s.event_end_us <= {db.ph} "
+                     "THEN 'definite' ELSE 'indeterminate' END")
+        elif axis == "recorded":
+            where.append(f"(SELECT t.recorded_us FROM {db.p}record_tx t WHERE t.seq = v.first_recorded_seq)"
+                         f" >= {db.ph} AND (SELECT t.recorded_us FROM {db.p}record_tx t"
+                         f" WHERE t.seq = v.first_recorded_seq) < {db.ph}")
+            args += [r0, r1]
+        else:
+            raise ValueError("valid range not probed")
+    return grp, k1, k2, " AND ".join(where), args, match, rng
+
+
+def timeline_page(db: DB, axis: str, bound: int, packs, *, desc=False, after=None, limit=2, rng=None):
+    grp, k1, k2, where, args, match, rng = timeline_where(db, axis, bound, packs, rng)
+    match_args = [rng[0], rng[1]] if (rng is not None and axis == "event") else []
+    # Sort key (design 7.2): group, two axis keys, then the version id in UTF-8 byte order.
+    vid = f"s.version_id COLLATE {db.coll}"
+    key = f"({grp}), ({k1}), ({k2}), {vid}"
+    if after is not None:
+        g, a1, a2, a3 = after
+        op = "<" if desc else ">"
+        where += (f" AND (({grp}) > {db.ph} OR (({grp}) = {db.ph} AND "
+                  f"(({k1}), ({k2}), {vid}) {op} ({db.ph}, {db.ph}, {db.ph})))")
+        args += [g, g, a1, a2, a3]
+    d = " DESC" if desc else ""
+    order = f"({grp}), ({k1}){d}, ({k2}){d}, {vid}{d}"
+    sql = (f"SELECT v.version_id, {key}, {match} FROM {db.p}versions v JOIN {db.p}version_states s"
+           f" ON s.version_id = v.version_id WHERE {where} ORDER BY {order} LIMIT {limit}")
+    return db.run(sql, match_args + args)
+
+
+def timeline_total(db: DB, axis: str, bound: int, packs, rng=None):
+    _, _, _, where, args, _, _ = timeline_where(db, axis, bound, packs, rng)
+    sql = (f"SELECT count(*) FROM {db.p}versions v JOIN {db.p}version_states s"
+           f" ON s.version_id = v.version_id WHERE {where}")
+    return db.run(sql, args)[0][0]
+
+
+def unknown_total(db: DB, bound: int, packs):
+    marks = ",".join(db.ph for _ in packs)
+    sql = (f"SELECT count(*) FROM {db.p}versions v JOIN {db.p}version_states s ON s.version_id = v.version_id"
+           f" WHERE v.pack_id IN ({marks}) AND v.axis_kind = 'event' AND s.event_kind = 'unknown'"
+           f" AND s.recorded_from_seq <= {db.ph} AND (s.recorded_to_seq IS NULL OR s.recorded_to_seq > {db.ph})")
+    return db.run(sql, list(packs) + [bound, bound])[0][0]
+
+
+def walk(db, axis, bound, packs, *, desc=False, limit=2, between=None, rng=None):
+    out, after, pages = [], None, 0
+    while True:
+        page = timeline_page(db, axis, bound, packs, desc=desc, after=after, limit=limit, rng=rng)
+        pages += 1
+        if not page:
+            return out
+        out += [(r[0], r[-1]) if rng is not None else r[0] for r in page]
+        last = page[-1]
+        after = tuple(last[1:5])
+        if between and pages == 1:
+            between()
+
+
+def seed(db: DB):
+    """E-12 events, ties, an unknown event, coarse events, other pack rows."""
+    t = lambda hm: us(datetime(2026, 3, 1, int(hm[:2]), int(hm[3:]), tzinfo=SEOUL))  # noqa: E731
+    minute = 60_000_000
+    w = Writer(db, us(datetime(2026, 3, 1, 9, 0, tzinfo=SEOUL)))
+    db.begin()
+    s1 = w.tx()
+    w.event(s1, "ver:e1", "evt:e1", "pk", t("10:00"), t("10:00") + minute)
+    s2 = w.tx()
+    w.event(s2, "ver:e2", "evt:e2", "pk", t("10:05"), t("10:05") + minute)
+    s3 = w.tx()
+    w.event(s3, "ver:e0", "evt:e0", "pk", t("09:50"), t("09:50") + minute)
+    s4 = w.tx()
+    # Tie: two events at the same minute, one at second precision inside it.
+    w.event(s4, "ver:t2", "evt:t2", "pk", t("10:05"), t("10:05") + minute)
+    w.event(s4, "ver:t1", "evt:t1", "pk", t("10:05"), t("10:05") + minute)
+    w.event(s4, "ver:ts", "evt:ts", "pk", t("10:05"), t("10:05") + 1_000_000)
+    # Coarse event: the whole day.
+    d0, d1 = day_window("2026-03-01")
+    w.event(s4, "ver:cd", "evt:cd", "pk", d0, d1)
+    # Unknown event time.
+    w.event(s4, "ver:un", "evt:un", "pk", None, None, kind="unknown")
+    # Another pack that the reader may not read.
+    w.event(s4, "ver:o1", "evt:o1", "other", t("09:00"), t("09:00") + minute)
+    # Valid axis rows.
+    w.valid(s4, "ver:va", "law:3", "pk", "value", day("2026-07-01"))
+    w.valid(s4, "ver:vb", "law:3", "pk", "uncertain", day("2026-03-01"), day("2026-04-01"))
+    w.valid(s4, "ver:vc", "law:4", "pk", "unbounded", None)
+    w.valid(s4, "ver:vd", "law:5", "pk", "unknown", None)
+    s5 = w.tx()
+    # Event time correction of e1 to 09:45, before e0 (W-T07b analogue).
+    w.correct_event(s5, "ver:e1", t("09:45"), t("09:45") + minute)
+    db.commit()
+    return w, t, minute
+
+
+def part_b(db: DB, tag: str):
+    rows, outputs = [], {}
+    w, t, minute = seed(db)
+    B1 = w.seq
+    packs = ["pk"]
+    ev_asc = walk(db, "event", B1, packs)
+    outputs["ev_asc"] = ev_asc
+    rows.append(("event asc order", ev_asc,
+                 ["ver:cd", "ver:e1", "ver:e0", "ver:ts", "ver:e2", "ver:t1", "ver:t2", "ver:un"]))
+    ev_desc = walk(db, "event", B1, packs, desc=True)
+    outputs["ev_desc"] = ev_desc
+    rows.append(("event desc keeps unknown last", ev_desc,
+                 ["ver:t2", "ver:t1", "ver:e2", "ver:ts", "ver:e0", "ver:e1", "ver:cd", "ver:un"]))
+    rows.append(("event total equals walk", timeline_total(db, "event", B1, packs), len(ev_asc)))
+    rows.append(("other pack never appears", "ver:o1" in ev_asc + ev_desc, False))
+    rec = walk(db, "recorded", B1, packs)
+    outputs["rec"] = rec
+    rows.append(("recorded asc keeps first record slot of corrected e1", rec[:3], ["ver:e1", "ver:e2", "ver:e0"]))
+    val_asc = walk(db, "valid", B1, packs)
+    outputs["val"] = val_asc
+    rows.append(("valid asc: unbounded, uncertain, value, unknown", val_asc, ["ver:vc", "ver:vb", "ver:va", "ver:vd"]))
+    # Past bound: before the e1 correction (E-12 known_at 10:20 analogue).
+    B_before = B1 - 1
+    past = walk(db, "event", B_before, packs)
+    rows.append(("bound before correction keeps e1 at its old slot after e0",
+                 past.index("ver:e1") > past.index("ver:e0"), True))
+    rows.append(("bound after correction puts e1 before e0", ev_asc.index("ver:e1") < ev_asc.index("ver:e0"), True))
+    # Range filter on the event axis: [09:40, 10:05).
+    rng = (t("09:40"), t("10:05"))
+    ranged = walk(db, "event", B1, packs, rng=rng, limit=2)
+    outputs["ranged"] = ranged
+    rows.append(("event range keeps coarse day as indeterminate", ranged,
+                 [("ver:cd", "indeterminate"), ("ver:e1", "definite"), ("ver:e0", "definite")]))
+    rows.append(("range total", timeline_total(db, "event", B1, packs, rng), 3))
+    rows.append(("unknown excluded from range and counted", unknown_total(db, B1, packs), 1))
+    # Mid-walk changes: a late event, a correction and a retraction after page 1.
+    control = walk(db, "event", B1, packs, limit=100)
+
+    def between():
+        db.begin()
+        s = w.tx()
+        w.event(s, "ver:late", "evt:late", "pk", t("09:40"), t("09:40") + minute)
+        w.correct_event(s, "ver:e2", t("09:30"), t("09:30") + minute)
+        w.retract(s, "ver:t1")
+        db.commit()
+
+    paged = walk(db, "event", B1, packs, limit=2, between=between)
+    rows.append(("paged walk at fixed B equals control", paged, control))
+    rows.append(("paged walk has no duplicate", len(paged) == len(set(paged)), True))
+    B2 = w.seq
+    fresh = walk(db, "event", B2, packs)
+    outputs["fresh"] = fresh
+    rows.append(("fresh walk sees corrected e2 and the late event first", fresh[:4],
+                 ["ver:cd", "ver:e2", "ver:late", "ver:e1"]))
+    rows.append(("fresh walk drops retracted t1", "ver:t1" in fresh, False))
+    rows.append(("total at B1 unchanged after later writes", timeline_total(db, "event", B1, packs), len(control)))
+    rewalk = walk(db, "event", B1, packs, limit=2)
+    rows.append(("re-walk at B1 after later writes equals control", rewalk, control))
+    # Counterexample: page 1 at B1, the rest at the newest bound B2.
+    first = timeline_page(db, "event", B1, packs, limit=2)
+    late_bound = [r[0] for r in first] + walk_from(db, "event", B2, packs, tuple(first[-1][1:5]))
+    rows.append(("counterexample: moving B between pages differs from both snapshots",
+                 late_bound in (control, fresh), False))
+    # Byte order of text tie keys: version ids that differ only by non-ASCII bytes.
+    db.begin()
+    s = w.tx()
+    for vid in ("ver:Z", "ver:a", "ver:é", "ver:가"):
+        w.event(s, vid, "evt:" + vid, "pk", t("11:00"), t("11:00") + minute)
+    db.commit()
+    ties = [v for v in walk(db, "event", w.seq, packs, limit=100) if v in ("ver:Z", "ver:a", "ver:é", "ver:가")]
+    outputs["ties"] = ties
+    rows.append(("text tie order is UTF-8 byte order", ties,
+                 sorted(["ver:Z", "ver:a", "ver:é", "ver:가"], key=lambda x: x.encode())))
+    return report(tag, rows), outputs
+
+
+def walk_from(db, axis, bound, packs, after):
+    out = []
+    while True:
+        page = timeline_page(db, axis, bound, packs, after=after, limit=2)
+        if not page:
+            return out
+        out += [r[0] for r in page]
+        after = tuple(page[-1][1:5])
+
+
+def make_sqlite(path: str) -> DB:
+    conn = sqlite3.connect(path, isolation_level=None)
+    db = DB(conn, "sqlite", "")
+    for stmt in DDL:
+        db.run(stmt.replace("{s}", "").replace("{s2}", "").replace("{c}", ""))
+    conn.commit()
+    return db
+
+
+def make_pg(url: str):
+    import psycopg2
+
+    schema = f"probe809_{os.getpid()}_{os.urandom(4).hex()}"
+    conn = psycopg2.connect(url)
+    cur = conn.cursor()
+    cur.execute(f"CREATE SCHEMA {schema}")
+    for stmt in DDL:
+        if stmt.startswith("CREATE INDEX"):
+            cur.execute(stmt.replace("{s}", "").replace("{s2}", schema + ".").replace("{c}", " COLLATE \"C\""))
+        else:
+            cur.execute(stmt.replace("{s}", schema + ".").replace("{s2}", schema + "."))
+    conn.commit()
+    return DB(conn, "pg", schema + "."), schema
+
+
+# --- Part C: plans --------------------------------------------------------------
+
+
+def bulk(db: DB, n: int):
+    """n events in two packs; a third of them corrected once."""
+    db.begin()
+    base = us(datetime(2026, 1, 1, tzinfo=SEOUL))
+    db.run("INSERT INTO {p}record_tx VALUES (?, ?)", (0, MIN_US))
+    for i in range(1, n + 1):
+        db.run("INSERT INTO {p}record_tx VALUES (?, ?)", (i, base + i))
+        vid = f"ver:{i:08x}"
+        db.run("INSERT INTO {p}versions VALUES (?, ?, ?, 'event', ?)", (vid, f"evt:{i}", f"pk{i % 2}", i))
+        ev = base + (i * 7919 % n) * 1_000_000
+        db.run("INSERT INTO {p}version_states (version_id, recorded_from_seq, event_kind, event_us, event_end_us)"
+               " VALUES (?, ?, 'value', ?, ?)", (vid, i, ev, ev + 1_000_000))
+    for i in range(1, n + 1, 3):
+        seq = n + i
+        vid = f"ver:{i:08x}"
+        db.run("INSERT INTO {p}record_tx VALUES (?, ?)", (seq, base + seq))
+        db.run("UPDATE {p}version_states SET recorded_to_seq = ? WHERE version_id = ? AND recorded_to_seq IS NULL",
+               (seq, vid))
+        ev = base + (i * 104729 % n) * 1_000_000
+        db.run("INSERT INTO {p}version_states (version_id, recorded_from_seq, event_kind, event_us, event_end_us)"
+               " VALUES (?, ?, 'value', ?, ?)", (vid, seq, ev, ev + 1_000_000))
+    db.commit()
+    if db.kind == "sqlite":
+        db.run("ANALYZE")
+    else:
+        db.run("ANALYZE " + db.p + "versions")
+        db.run("ANALYZE " + db.p + "version_states")
+        db.commit()
+    return 2 * n
+
+
+def part_c(db: DB, n: int, tag: str):
+    """Two forms of the same first page of the known group (design 7.2 and 12).
+
+    The expression form sorts by the CASE keys of part B. The phase form reads
+    the known group with plain columns, so an index in the sort order can
+    serve it. Both forms must return the same rows.
+    """
+    bound = bulk(db, n)
+    grp, k1, k2, where, args, match, _ = timeline_where(db, "event", bound, ["pk0"], None)
+    vid = f"s.version_id COLLATE {db.coll}"
+    expr = (f"SELECT s.version_id FROM {db.p}versions v JOIN {db.p}version_states s ON s.version_id = v.version_id"
+            f" WHERE {where} ORDER BY ({grp}), ({k1}), ({k2}), {vid} LIMIT 50")
+    phase = (f"SELECT s.version_id FROM {db.p}version_states s JOIN {db.p}versions v ON v.version_id = s.version_id"
+             f" WHERE {where} AND s.event_kind = 'value' ORDER BY s.event_us, s.event_end_us, {vid} LIMIT 50")
+    explain = "EXPLAIN QUERY PLAN " if db.kind == "sqlite" else "EXPLAIN "
+    pages = {}
+    for name, sql in (("expression", expr), ("phase", phase)):
+        started = time.perf_counter()
+        pages[name] = [r[0] for r in db.run(sql, args)]
+        took = (time.perf_counter() - started) * 1000
+        print(f"[{tag}-plan] {name} form rows={len(pages[name])} first-page ms={took:.1f} n={n}")
+        for row in db.run(explain + sql, args):
+            print(f"[{tag}-plan]   {row[-1]}")
+    return report(f"{tag}-plan", [("phase form equals expression form", pages["phase"], pages["expression"])])
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sqlite-dir", required=True, help="existing parent directory for a new temporary directory")
+    ap.add_argument("--pg-url", help="PostgreSQL test database URL")
+    ap.add_argument("--n", type=int, default=20000, help="synthetic size for part C")
+    opts = ap.parse_args()
+    print("sqlite", sqlite3.sqlite_version)
+    bad = part_a()
+    tmp = tempfile.mkdtemp(prefix="probe809-", dir=opts.sqlite_dir)
+    try:
+        sdb = make_sqlite(os.path.join(tmp, "b.sqlite"))
+        b_bad, s_out = part_b(sdb, "sqlite")
+        bad += b_bad
+        sdb.conn.close()
+        cdb = make_sqlite(os.path.join(tmp, "c.sqlite"))
+        bad += part_c(cdb, opts.n, "sqlite")
+        cdb.conn.close()
+        if opts.pg_url:
+            pdb, schema = make_pg(opts.pg_url)
+            try:
+                p_bad, p_out = part_b(pdb, "pg")
+                bad += p_bad
+                bad += report("parity", [(f"sqlite equals pg: {k}", s_out[k], p_out[k]) for k in s_out])
+            finally:
+                pdb.conn.rollback()
+                pdb.run(f"DROP SCHEMA {schema} CASCADE")
+                pdb.commit()
+                pdb.conn.close()
+            cpg, cschema = make_pg(opts.pg_url)
+            try:
+                bad += part_c(cpg, opts.n, "pg")
+            finally:
+                cpg.conn.rollback()
+                cpg.run(f"DROP SCHEMA {cschema} CASCADE")
+                cpg.commit()
+                left = cpg.run("SELECT count(*) FROM information_schema.schemata WHERE schema_name IN (?, ?)",
+                               (schema, cschema))
+                print("pg probe schemas left:", left[0][0])
+                cpg.conn.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("MISMATCH count:", bad)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
