@@ -276,17 +276,26 @@ class TestMcpFamilyQuery:
     def test_foreign_private_pack_present_or_absent_selects_the_same(
         self, world, world_without_foreign, monkeypatch
     ):
-        # The selection (pack_filter) and the result node set do not depend on
-        # someone else's private pack. Scores use whole-index statistics, the
-        # same as a pack_ids query, so this compares node sets, not scores.
+        # The selection (pack_filter), the results with their order and scores, and
+        # the warnings do not depend on someone else's private pack. #781: the BM25
+        # statistics come from the searched packs, not from the whole index.
         with_ctx = _mcp_ctx(world, monkeypatch)
-        with_resp = _mcp_ask(with_ctx, world["alice"], TERM, pack_family=FAMILY, limit=25)
         without_ctx = _mcp_ctx(world_without_foreign, monkeypatch)
-        without_resp = _mcp_ask(
-            without_ctx, world_without_foreign["alice"], TERM, pack_family=FAMILY, limit=25
-        )
-        assert sorted(_ids(with_resp)) == sorted(_ids(without_resp))
-        assert with_resp["pack_filter"] == without_resp["pack_filter"]
+        for kwargs in (
+            {"pack_family": FAMILY},
+            {"pack_ids": _readable_members(world)},
+            {"auto_pack": True},
+            {},
+        ):
+            with_resp = _mcp_ask(with_ctx, world["alice"], TERM, limit=25, **kwargs)
+            without_resp = _mcp_ask(
+                without_ctx, world_without_foreign["alice"], TERM, limit=25, **kwargs
+            )
+            assert with_resp["results"], kwargs
+            assert with_resp["results"] == without_resp["results"], kwargs
+            assert with_resp.get("warnings") == without_resp.get("warnings"), kwargs
+            if kwargs:  # the whole scope lists each world's own random default pack id
+                assert with_resp["pack_filter"] == without_resp["pack_filter"], kwargs
 
     def test_foreign_public_pack_joins_the_family(self, world, monkeypatch):
         ctx = _mcp_ctx(world, monkeypatch)

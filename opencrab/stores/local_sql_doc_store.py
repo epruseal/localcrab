@@ -47,6 +47,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
@@ -483,8 +484,12 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             logger.debug("node BM25 status read failed: %s", exc)
             return False
 
-    def _node_bm25_try_drain(self) -> None:
-        """Drain pending keys without waiting for locks (design 4.6)."""
+    def _node_bm25_try_drain(self, pack_ids: list[str] | None = None) -> None:
+        """Drain pending keys without waiting for locks (design 4.6).
+
+        #781: the keys of ``pack_ids`` go first. Pending keys of other packs then use
+        only the budget that is left, so they cannot keep a key of the search pending.
+        """
         if self._shared is not None and self._shared.in_unit_of_work:
             # #671: inside a unit of work this thread already holds the writer lock and an open
             # transaction. A drain here would BEGIN a nested transaction and roll the unit back.
@@ -503,16 +508,23 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             conn.execute(f"PRAGMA busy_timeout={int(self._NODE_BM25_DRAIN_BUSY_MS)}")
             try:
                 deadline = time.monotonic() + self._NODE_BM25_DRAIN_SECONDS
-                while time.monotonic() < deadline:
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        done = _nbm.drain(conn, self._row_to_node, self._NODE_BM25_DRAIN_BATCH)
-                        conn.commit()
-                    except BaseException:
-                        conn.rollback()
-                        raise
-                    if done < self._NODE_BM25_DRAIN_BATCH:
-                        break
+                batch = self._NODE_BM25_DRAIN_BATCH
+                scope = sorted({p for p in pack_ids or () if p})
+                steps: list[Callable[[Any], int]] = []
+                if scope:
+                    steps.append(lambda c: _nbm.drain_scope(c, self._row_to_node, scope, batch))
+                steps.append(lambda c: _nbm.drain(c, self._row_to_node, batch))
+                for step in steps:
+                    while time.monotonic() < deadline:
+                        conn.execute("BEGIN IMMEDIATE")
+                        try:
+                            done = step(conn)
+                            conn.commit()
+                        except BaseException:
+                            conn.rollback()
+                            raise
+                        if done < batch:
+                            break
             finally:
                 self._restore_busy_timeout(conn, old_timeout)
         except Exception as exc:  # noqa: BLE001 -- busy, read-only file, format change
@@ -536,7 +548,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         """
         if not self.supports_node_bm25:
             return None
-        self._node_bm25_try_drain()
+        self._node_bm25_try_drain(pack_ids)
         conn = self._conn
         own = not conn.in_transaction
         # #667: read the version token before BEGIN. A caller that already holds a

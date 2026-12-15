@@ -33,6 +33,9 @@ class _Generation:
         self.token = token
         self.stamp = stamp
         self.stats: dict[str, tuple[int, int]] = {}
+        # #781: statistics of one requested pack set. The key is a tuple whose first item
+        # names the value ("docs" or "df"), so it never meets a key of ``stats``.
+        self.scope: dict[tuple, tuple[int, ...]] = {}
         self.postings: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
         self.bytes = 0
 
@@ -46,7 +49,8 @@ class PostingCache:
         self._max_bytes = max_bytes
         self._max_stats = max_stats
         # Totals over the life of the cache. Tests read them.
-        self.counts = {"stats_hits": 0, "postings_hits": 0, "stores": 0}
+        self.counts = {"stats_hits": 0, "postings_hits": 0, "scope_hits": 0, "stores": 0,
+                       "scope_stores": 0}
 
     def open_session(self, token: Hashable | None, stamp: int) -> Session | None:
         """Bind a session to ``token``, the version of the caller's snapshot.
@@ -83,6 +87,23 @@ class PostingCache:
                 return False
             gen.stats[term] = (df, cf)
             self.counts["stores"] += 1
+            return True
+
+    def _scope_get(self, token: Hashable, key: tuple) -> tuple[int, ...] | None:
+        with self._lock:
+            gen = self._current(token)
+            found = gen.scope.get(key) if gen is not None else None
+            if found is not None:
+                self.counts["scope_hits"] += 1
+            return found
+
+    def _scope_put(self, token: Hashable, key: tuple, value: tuple[int, ...]) -> bool:
+        with self._lock:
+            gen = self._current(token)
+            if gen is None or (key not in gen.scope and len(gen.scope) >= self._max_stats):
+                return False
+            gen.scope[key] = value
+            self.counts["scope_stores"] += 1
             return True
 
     def _postings_has(self, token: Hashable, term: str) -> bool:
@@ -131,6 +152,12 @@ class Session:
 
     def stats_put(self, term: str, df: int, cf: int) -> bool:
         return self._cache._stats_put(self._token, term, df, cf)
+
+    def scope_get(self, key: tuple) -> tuple[int, ...] | None:
+        return self._cache._scope_get(self._token, key)
+
+    def scope_put(self, key: tuple, value: tuple[int, ...]) -> bool:
+        return self._cache._scope_put(self._token, key, value)
 
     def has_postings(self, term: str) -> bool:
         return self._cache._postings_has(self._token, term)

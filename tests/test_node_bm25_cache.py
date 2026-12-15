@@ -75,14 +75,16 @@ def test_session_reads_back_what_it_wrote():
     s = cache.open_session("t1", 1)
     assert s is not None
     assert s.stats_get("a") is None and not s.has_postings("a") and s.postings_get("a") is None
-    assert cache.counts == {"stats_hits": 0, "postings_hits": 0, "stores": 0}  # misses count nothing
+    assert cache.counts == {"stats_hits": 0, "postings_hits": 0, "scope_hits": 0, "stores": 0,
+                            "scope_stores": 0}  # misses count nothing
     assert s.stats_put("a", 5, 9) is True
     assert s.postings_put("a", *_arrays()) is True
     assert s.stats_get("a") == (5, 9)
     keys, tf = s.postings_get("a")
     assert keys.tolist() == [0, 1, 2] and tf.tolist() == [1, 1, 1]
     assert s.has_postings("a")
-    assert cache.counts == {"stats_hits": 1, "postings_hits": 1, "stores": 2}
+    assert cache.counts == {"stats_hits": 1, "postings_hits": 1, "scope_hits": 0, "stores": 2,
+                            "scope_stores": 0}
     with pytest.raises(ValueError):
         keys[0] = 7
 
@@ -785,7 +787,9 @@ def test_a_term_is_cached_only_above_the_full_scan_bound(tmp_path, monkeypatch, 
     monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", 150)
     for per_pack in (False, True, False, True):
         _search(store, "qxrare", ["pa"], limit=10, per_pack=per_pack)
-    assert cache.counts == {"stats_hits": 0, "postings_hits": 0, "stores": 0}
+    # #781: the scope values have their own counts (tests/test_bm25_scope_stats.py).
+    assert {k: cache.counts[k] for k in ("stats_hits", "postings_hits", "stores")} == \
+        {"stats_hits": 0, "postings_hits": 0, "stores": 0}
     assert lowered[-1]["cache_stores"] == 0 and lowered[-1]["cache_hits"] == 0
     monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", 149)
     _search(store, "qxrare", ["pa"], limit=10, per_pack=True)

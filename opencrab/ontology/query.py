@@ -1604,10 +1604,11 @@ class HybridQuery:
         The content fallback probes every candidate pack. A per-pack
         ``_bm25_search`` call runs the fingerprint probe (a whole-table
         ``COUNT(*)``) each time. This method probes once, pins the state, and
-        searches each pack on that state. Hits per pack equal the per-pack
-        loop's hits while the state does not change. If a worker publishes a
-        new state mid-call, the remaining packs still search the pinned state
-        (one consistent generation, as in a single ``query()``).
+        searches all packs on that state in one call (one consistent
+        generation, as in a single ``query()``). #781: the scores use the
+        statistics of all requested packs, so they differ from a loop of
+        one-pack searches; each pack's hits are the hits of that pack in a
+        search over all requested packs.
 
         Returns ``None`` when the caller must loop over ``_bm25_search``: an
         instance-level ``_bm25_search`` override exists, the cold build raised,
@@ -1646,11 +1647,14 @@ class HybridQuery:
             state = self._bm25_acquire_state()
             if state is None:
                 return None, []
+            # #781: one call scores every pack with the statistics of all of them,
+            # as the DB node index does in per-pack mode.
+            found = state.index.search_per_pack(
+                question, spaces=spaces, limit=limit, pack_ids=pack_ids
+            )
             out: dict[str, list[dict[str, Any]]] = {}
             for pid in pack_ids:
-                hits = state.index.search(
-                    question, spaces=spaces, limit=limit, pack_ids=[pid]
-                )
+                hits = found.get(pid, [])
                 for hit in hits:
                     hit["source"] = "bm25"
                 out[pid] = hits

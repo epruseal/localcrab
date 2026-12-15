@@ -88,6 +88,12 @@ def _oracle(store, q, packs, spaces=None, limit=10):
     return index.search(q, spaces=spaces, limit=limit, pack_ids=packs)
 
 
+def _oracle_per_pack(store, q, packs, spaces=None, limit=10):
+    nodes = store.list_nodes(limit=10**9)
+    index = BM25Index.build(nodes, max_text_chars=bm25_mod.max_text_chars_setting())
+    return index.search_per_pack(q, spaces=spaces, limit=limit, pack_ids=packs)
+
+
 def _shape(hits):
     return [(h["node_id"], h["space"], h["node_type"], h["score"], h["pack_id"], h["text"],
              h["properties"]) for h in hits]
@@ -152,8 +158,10 @@ def test_pruned_path_equals_full_scan_and_memory_oracle(tmp_path, monkeypatch, f
                 per_full, _ = _full(store, monkeypatch, q, scope, None, limit, per_pack=True)
                 assert {p: _shape(h) for p, h in per.items()} == \
                     {p: _shape(h) for p, h in per_full.items()}, (q, scope, limit)
+                # #781: per-pack mode scores with the statistics of the whole call.
+                want_per = _oracle_per_pack(store, q, scope, None, limit)
                 for pid in scope:
-                    assert _shape(per.get(pid, [])) == _shape(_oracle(store, q, [pid], None, limit))
+                    assert _shape(per.get(pid, [])) == _shape(want_per.get(pid, []))
     assert forced["select"] > 0
     assert FALLBACK not in caplog.text
 
@@ -303,7 +311,7 @@ def test_entry_conditions_use_the_full_scan(tmp_path, monkeypatch, forced):
         raw.execute("UPDATE doc_nodes SET properties=json_set(properties, '$.text', 'qxrare') "
                     "WHERE node_id='c0000'")
     with monkeypatch.context() as m:
-        m.setattr(store, "_node_bm25_try_drain", lambda: None)
+        m.setattr(store, "_node_bm25_try_drain", lambda *a, **k: None)
         _hits, warnings = _search(store, q, ["pa"], limit=5)
     assert forced["select"] == 0
     assert warnings and warnings[0].startswith("BM25 coverage pending changes")

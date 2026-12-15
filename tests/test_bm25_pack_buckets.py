@@ -9,6 +9,7 @@ must not walk every indexed document.
 from __future__ import annotations
 
 import itertools
+import math
 import random
 from collections import Counter
 from typing import Any
@@ -32,6 +33,17 @@ def _oracle_search(
     if not q_tokens or not index._docs:
         return []
     pack_set = set(pack_ids or ())
+    # #781: N, avgdl and df come from every document of the requested packs
+    # (all spaces), not from the whole index.
+    in_scope = [
+        toks for doc, toks in zip(index._docs, index._tokens) if in_pack_scope(doc, pack_set)
+    ]
+    if not in_scope:
+        return []
+    n_docs = len(in_scope)
+    avgdl = sum(len(toks) for toks in in_scope) / n_docs
+    df = Counter(term for toks in in_scope for term in set(toks))
+    idf = {term: math.log((n_docs - c + 0.5) / (c + 0.5) + 1) for term, c in df.items()}
     scores: list[tuple[int, float]] = []
     for i, (doc, toks) in enumerate(zip(index._docs, index._tokens)):
         if spaces and doc.get("space") not in spaces:
@@ -42,14 +54,14 @@ def _oracle_search(
         tf_map = Counter(toks)
         score = 0.0
         for term in q_tokens:
-            if term not in index._idf:
+            if term not in idf:
                 continue
             tf = tf_map.get(term, 0)
             num = tf * (_K1 + 1)
-            den = tf + _K1 * (1 - _B + _B * dl / max(index._avgdl, 1))
+            den = tf + _K1 * (1 - _B + _B * dl / max(avgdl, 1))
             # #550: BM25+ lower bound for a term the document holds.
             if tf > 0:
-                score += index._idf[term] * (num / den + _DELTA)
+                score += idf[term] * (num / den + _DELTA)
         if score > 0:
             scores.append((i, score))
     scores.sort(key=lambda x: x[1], reverse=True)
