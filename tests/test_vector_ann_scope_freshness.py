@@ -86,6 +86,24 @@ def _counter(monkeypatch, obj, name):
     return calls
 
 
+def _cache_builds(monkeypatch, vec):
+    """새 캐시를 만든 횟수: 전체 빌드와 성공한 증분 갱신(#820)을 함께 센다.
+
+    증분 갱신이 전제 불충족으로 None을 내면 뒤따르는 전체 빌드만 센다."""
+    calls = []
+    for name in ("_build_ann_cache", "_update_ann_cache"):
+        original = getattr(vec, name)
+
+        def wrapper(*args, _original=original, **kwargs):
+            result = _original(*args, **kwargs)
+            if result is not None:
+                calls.append(1)
+            return result
+
+        monkeypatch.setattr(vec, name, wrapper)
+    return calls
+
+
 def _in_thread(fn):
     box = {}
 
@@ -500,9 +518,11 @@ def test_waiting_queries_after_non_vector_commit_build_at_most_once(opened, monk
     recorded.wait(30)
     vec._drop_ann_cache()
     _non_vector_commit(path)
-    build = _counter(monkeypatch, vec, "_build_ann_cache")
+    build = _cache_builds(monkeypatch, vec)
     exact = _counter(monkeypatch, vec, "_knn")
-    paused, resume = _pause_once(monkeypatch, vec, "_quantize_rows")
+    # #820: the dropped cache stays as the base, so the first waiter updates it (no row
+    # changed, nothing to quantize). Pause there, inside the build lock.
+    paused, resume = _pause_once(monkeypatch, vec, "_update_ann_cache")
     real_lock = vec._ann_cache_lock
     attempts = []
     all_waiting = threading.Event()
@@ -554,7 +574,7 @@ def test_older_snapshot_does_not_replace_a_newer_cache(opened, monkeypatch, clea
     _load(vec)
     assert vec.query("synthetic document 1 topic 1")
     writer.upsert_texts(["first external document"], [{"pack_id": "A", "space": "s1"}], ["ext1"])
-    build = _counter(monkeypatch, vec, "_build_ann_cache")
+    build = _cache_builds(monkeypatch, vec)
     real_lock = vec._ann_cache_lock
     entered, release = threading.Event(), threading.Event()
     state = {"calls": 0}

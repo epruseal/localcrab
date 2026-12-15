@@ -62,12 +62,15 @@ BINARY 2-STAGE ANN (VECTOR_ANN=binary, docs/vector-backends.md section 4.1):
     per-row point access costs ~0.76ms (each read materialises a 4MB vector
     chunk), so a vec0-native coarse+rerank lands at ~730ms. The in-process
     cache (bit matrix + int8 matrix ≈ 207MB RAM at 179k×1024d) brings the
-    2-stage query to tens of ms. The cache is built lazily (~3s — direct
-    shadow-chunk reads; a vtab full scan would be ~97s), kept fresh via
-    explicit invalidation after this store's commits and a check of every
-    use (PRAGMA data_version and the connection's total_changes, then the
-    stamp ``(max(rowid), count(*))`` of ``{table}_rowids``; see
-    ``_ann_cache_fresh``), and rebuilt on any detected change.
+    2-stage query to tens of ms. The cache is built lazily (~3s at the size
+    above, more at a larger corpus — direct shadow-chunk reads; a vtab full
+    scan would be ~97s), kept fresh via explicit invalidation after this
+    store's commits and a check of every use (PRAGMA data_version and the
+    connection's total_changes, then the stamp ``(max(rowid), count(*))`` of
+    ``{table}_rowids``; see ``_ann_cache_fresh``). On a detected change the
+    last installed cache is updated with the changed rows only, and the result
+    equals a full build field by field (#820, ``_update_ann_cache``). When a
+    premise of the update fails, the cache is built again in full.
 
     Preflight facts (verified on sqlite-vec 0.1.9):
     - float + bit vector columns CAN coexist in one vec0 table; the bit column
@@ -238,6 +241,45 @@ _ANN_SERIALS = itertools.count(1)
 _ANN_BLOCK_MAX = 65536
 
 
+# Spare rows of an ANN row buffer (#820): a sixteenth of the rows, at least this many.
+_ANN_SPARE_MIN = 256
+
+
+class _AnnBuffer:
+    """Row storage of the ANN cache with spare capacity (#820).
+
+    A cache holds the first ``n`` rows of a buffer as views. ``used`` is the number of rows
+    written so far. Rows at ``used`` and after belong to no cache, so an update that starts
+    from a cache of exactly ``used`` rows can append there without touching any array that a
+    query reads. Every write happens under the store's build lock.
+    """
+
+    __slots__ = ("bits", "q8", "scale", "used")
+
+    def __init__(self, rows: int, dim: int) -> None:
+        import numpy as np
+
+        capacity = rows + max(rows // 16, _ANN_SPARE_MIN)
+        self.bits = np.empty((capacity, dim // 8), dtype=np.uint8)
+        self.q8 = np.empty((capacity, dim), dtype=np.int8)
+        self.scale = np.empty(capacity, dtype=np.float32)
+        self.used = 0
+
+    @property
+    def capacity(self) -> int:
+        return len(self.scale)
+
+    def views(self, rows: int) -> tuple[Any, Any, Any]:
+        """The first ``rows`` rows as ``(bits, q8, scale)``. The bit rows are viewed as
+        uint64 when the row width allows it: XOR+popcount is ~8x faster."""
+        import numpy as np
+
+        bits = self.bits[:rows]
+        if bits.shape[1] % 8 == 0:
+            bits = bits.view(np.uint64)
+        return bits, self.q8[:rows], self.scale[:rows]
+
+
 class _AnnCache:
     """In-process 2-stage ANN cache (docs/vector-backends.md §4.1).
 
@@ -248,17 +290,18 @@ class _AnnCache:
 
     ``stamp`` is ``(max(rowid), row count)`` of ``{table}_rowids`` when the cache was built
     (#706). ``serial`` is unique within the process. ``meta_column`` names the
-    ``{table}_auxiliary`` column that holds the metadata JSON, or is None.
+    ``{table}_auxiliary`` column that holds the metadata JSON, or is None. ``buffer`` is the
+    ``_AnnBuffer`` behind ``bits``, ``q8`` and ``scale``, or None for an empty cache (#820).
     """
 
     __slots__ = (
         "ids", "bits", "q8", "scale", "rowids", "packs", "pack_names", "meta_column",
-        "stamp", "serial",
+        "stamp", "serial", "buffer",
     )
 
     def __init__(
         self, ids, bits, q8, scale, *, rowids=None, packs=None, pack_names=None,
-        meta_column=None, stamp=(None, 0),
+        meta_column=None, stamp=(None, 0), buffer=None,
     ) -> None:
         self.ids = ids
         self.bits = bits
@@ -270,6 +313,7 @@ class _AnnCache:
         self.meta_column = meta_column
         self.stamp = stamp
         self.serial = next(_ANN_SERIALS)
+        self.buffer = buffer
 
 
 class SqliteVecStore(_SqliteConnMixin):
@@ -340,6 +384,10 @@ class SqliteVecStore(_SqliteConnMixin):
         # In-process ANN cache (docs/vector-backends.md §4.1). Built lazily on the first global ANN
         # query; invalidated by this store's writes and by freshness checks.
         self._ann_cache: _AnnCache | None = None
+        # The last installed cache (#820). A write drops `_ann_cache` but keeps this one, and
+        # the next build updates it with the changed rows instead of reading every row again.
+        # A cache failure clears it. Read and written under `_ann_cache_lock` or at install.
+        self._ann_base: _AnnCache | None = None
         self._ann_cache_lock = threading.Lock()
         # Invalidation generation (issue #671). Bumped under `_ann_epoch_lock` by every
         # post-commit invalidation; a build installs its cache only if the generation it
@@ -1382,7 +1430,8 @@ class SqliteVecStore(_SqliteConnMixin):
 
         Derives per row: sign bits (== vec_quantize_binary, see _sign_bits) and
         symmetric int8 quantization (scale = max|v|/127). Peak transient memory
-        ≈ one chunk (~4MB) + the cache itself (~210MB at 179k×1024d).
+        ≈ one chunk (~4MB) + the cache itself (~210MB at 179k×1024d) with the
+        spare rows of its ``_AnnBuffer`` (a sixteenth, #820).
 
         It also keeps each row's rowid and partition (``pack_id``) value, read
         from ``{table}_chunks`` (#705). vec0 rejects an UPDATE of a partition
@@ -1423,14 +1472,25 @@ class SqliteVecStore(_SqliteConnMixin):
         if n == 0:
             return _AnnCache(ids=[], bits=None, q8=None, scale=None, **extra)
         ids: list[str] = [m[1] for m in maps]
-        # group output positions by chunk
+        buffer = _AnnBuffer(n, self._dim)
+        self._read_ann_rows(conn, maps, buffer, 0)
+        buffer.used = n
+        bits, q8, scale = buffer.views(n)
+        return _AnnCache(ids=ids, bits=bits, q8=q8, scale=scale, buffer=buffer, **extra)
+
+    def _read_ann_rows(self, conn: Any, maps: list[Any], buffer: _AnnBuffer, start: int) -> None:
+        """Read the float vectors of ``maps`` (rows of ``{table}_rowids``: rowid, id,
+        chunk_id, chunk_offset, ...) and write their quantized rows into ``buffer`` at
+        ``start`` and after, in the order of ``maps``.
+
+        Each chunk BLOB that holds a row of ``maps`` is read once. A missing chunk or a
+        chunk size that is not a multiple of the dimension raises RuntimeError.
+        """
+        import numpy as np
+
         by_chunk: dict[int, list[tuple[int, int]]] = {}
         for pos, m in enumerate(maps):
-            by_chunk.setdefault(m[2], []).append((pos, m[3]))
-
-        bits = np.empty((n, self._dim // 8), dtype=np.uint8)
-        q8 = np.empty((n, self._dim), dtype=np.int8)
-        scale = np.empty(n, dtype=np.float32)
+            by_chunk.setdefault(m[2], []).append((start + pos, m[3]))
         for cid, entries in by_chunk.items():
             blob = conn.execute(
                 f"SELECT vectors FROM {self._table}_vector_chunks00"
@@ -1450,13 +1510,206 @@ class SqliteVecStore(_SqliteConnMixin):
             off_idx = np.fromiter((e[1] for e in entries), dtype=np.int64)
             sub = arr[off_idx]
             bits_sub, q8_sub, scale_sub = self._quantize_rows(sub)
-            bits[pos_idx] = bits_sub
-            q8[pos_idx] = q8_sub
-            scale[pos_idx] = scale_sub
-        # uint64 view speeds XOR+popcount ~8× when the row width allows it
-        if bits.shape[1] % 8 == 0:
-            bits = bits.view(np.uint64)
-        return _AnnCache(ids=ids, bits=bits, q8=q8, scale=scale, **extra)
+            buffer.bits[pos_idx] = bits_sub
+            buffer.q8[pos_idx] = q8_sub
+            buffer.scale[pos_idx] = scale_sub
+
+    def _rowids_autoincrement(self, conn: Any) -> bool:
+        """Is the rowid of ``{table}_rowids`` AUTOINCREMENT? The incremental update needs
+        it: a row committed after the base was built must have a larger rowid (#706, #820)."""
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+            (f"{self._table}_rowids",),
+        ).fetchone()
+        sql = (row[0] if row else "") or ""
+        return re.search(
+            r"\browid\s+INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", sql, re.IGNORECASE
+        ) is not None
+
+    def _ann_vector_layout_ok(self, conn: Any) -> bool:
+        """Is the first vector column of the vec0 declaration ``embedding float[dim]``?
+
+        ``_read_ann_rows`` reads ``{table}_vector_chunks00`` as float vectors of the
+        configured dimension. When the declaration differs, the full build reads other
+        values, and an update would keep the base values instead (#820).
+        """
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+            (self._table,),
+        ).fetchone()
+        match = re.search(r"\bUSING\s+vec0\s*\((.*)\)\s*$", (row[0] if row else "") or "",
+                          re.IGNORECASE | re.DOTALL)
+        if match is None:
+            return False
+        for column in match.group(1).split(","):
+            vector = re.match(r"\s*(\w+)\s+(float|bit|int8)\s*\[\s*(\d+)\s*\]", column, re.IGNORECASE)
+            if vector is not None:
+                return (
+                    vector.group(1) == "embedding"
+                    and vector.group(2).lower() == "float"
+                    and int(vector.group(3)) == self._dim
+                )
+        return False
+
+    def _skip_ann_update(self, reason: str) -> None:
+        """Log why the incremental update gives way to a full build. Fixed codes only."""
+        logger.info(
+            "SqliteVecStore: ANN cache incremental update skipped, full build follows: "
+            "code=ann_update_fallback reason=%s",
+            reason,
+        )
+
+    def _update_ann_cache(self, base: _AnnCache) -> _AnnCache | None:
+        """The cache of the current rows, made from ``base`` and the rows changed since (#820).
+
+        Returns None, after a log line with a fixed reason code, when a premise of the update
+        does not hold; the caller then takes a full build. When it returns a cache, every
+        field equals what ``_build_ann_cache`` reads from the same state.
+
+        Premises. ``base`` is the last installed cache, and the caller's read state is not
+        older than the state of ``base`` (see ``_get_ann_cache``). The rowid of
+        ``{table}_rowids`` is AUTOINCREMENT, so rows committed since ``base`` have rowids
+        above ``base.stamp[0]``, and a rowid at or below it is a row of ``base``. This
+        store writes vectors only by INSERT and DELETE, and vec0 rejects an UPDATE of the
+        partition key, so the vector and the partition value of a rowid do not change.
+
+        Steps: compare the table declaration with ``base``; read the current stamp; read
+        the new rows; when the count shows a deletion, list the current rowids at or below
+        the base maximum and keep those rows of ``base``; read and quantize the new rows
+        with the same code as the full build; number the partition codes in rowid order of
+        first appearance, as the full build does; check the result against the stamp.
+
+        Arrays of ``base`` are never written. Kept rows go to a new buffer. New rows are
+        appended into the spare rows of ``base.buffer`` only when ``base`` ends at the
+        buffer's ``used`` mark, which no cache reads past.
+        """
+        import numpy as np
+
+        conn = self._conn
+        table = self._table
+        if base.buffer is None or not base.ids:
+            return self._skip_ann_update("empty_base")
+        layout = self._ann_layout(conn)
+        if (layout is None) != (base.packs is None) or (
+            layout is not None and layout[1] != base.meta_column
+        ):
+            return self._skip_ann_update("layout_changed")
+        if not self._ann_vector_layout_ok(conn):
+            return self._skip_ann_update("vector_layout")
+        if not self._rowids_autoincrement(conn):
+            return self._skip_ann_update("not_autoincrement")
+        base_max, base_n = base.stamp
+        if base_max is None or len(base.ids) != base_n or len(base.rowids) != base_n:
+            return self._skip_ann_update("base_mismatch")
+        max_rowid, count = conn.execute(
+            f"SELECT max(rowid), count(*) FROM {table}_rowids"  # noqa: S608
+        ).fetchone()
+        if count == 0:
+            return self._skip_ann_update("empty_table")
+        if max_rowid < base_max:
+            return self._skip_ann_update("stamp_regressed")
+        if (max_rowid, count) == base.stamp:
+            # The same stamp means the same rows (`_ann_cache_fresh`): a dropped cache after a
+            # write that changed no vector row, or after a rollback.
+            return base
+        if layout is None:
+            new_maps = conn.execute(
+                f"SELECT rowid, id, chunk_id, chunk_offset FROM {table}_rowids"  # noqa: S608
+                " WHERE rowid > ? ORDER BY rowid",
+                (base_max,),
+            ).fetchall()
+        else:
+            new_maps = conn.execute(
+                f"SELECT r.rowid, r.id, r.chunk_id, r.chunk_offset, c.{layout[0]}"  # noqa: S608
+                f" FROM {table}_rowids r"
+                f" LEFT JOIN {table}_chunks c ON c.chunk_id = r.chunk_id"
+                " WHERE r.rowid > ? ORDER BY r.rowid",
+                (base_max,),
+            ).fetchall()
+        added = len(new_maps)
+        kept = count - added
+        keep_idx = None
+        if kept != base_n:
+            current = np.fromiter(
+                (r[0] for r in conn.execute(
+                    f"SELECT rowid FROM {table}_rowids WHERE rowid <= ? ORDER BY rowid",  # noqa: S608
+                    (base_max,),
+                )),
+                dtype=np.int64,
+            )
+            if len(current) != kept or kept > base_n:
+                return self._skip_ann_update("count_mismatch")
+            keep_idx = np.searchsorted(base.rowids, current)
+            if len(current) and (
+                int(keep_idx.max()) >= base_n
+                or not np.array_equal(base.rowids[keep_idx], current)
+            ):
+                return self._skip_ann_update("unknown_rowid")
+        total = kept + added
+        if total == 0:
+            return self._skip_ann_update("empty_table")
+        names = list(base.pack_names) if base.pack_names is not None else []
+        if layout is not None and not all(
+            value is None or type(value) is str
+            for value in itertools.chain(names, (m[4] for m in new_maps))
+        ):
+            # Codes are dict keys; non-text values (1 and 1.0 and True are one key) could
+            # number differently from the full build after a deletion.
+            return self._skip_ann_update("pack_value_type")
+
+        old = base.buffer
+        if keep_idx is None and old.used == base_n and old.capacity >= total:
+            buffer = old
+        else:
+            buffer = _AnnBuffer(total, self._dim)
+            if keep_idx is None:
+                buffer.bits[:base_n] = old.bits[:base_n]
+                buffer.q8[:base_n] = old.q8[:base_n]
+                buffer.scale[:base_n] = old.scale[:base_n]
+            else:
+                # The indices are checked above; mode="clip" writes into `out` directly,
+                # while the default mode copies through a temporary of the same size.
+                np.take(old.bits, keep_idx, axis=0, out=buffer.bits[:kept], mode="clip")
+                np.take(old.q8, keep_idx, axis=0, out=buffer.q8[:kept], mode="clip")
+                np.take(old.scale, keep_idx, axis=0, out=buffer.scale[:kept], mode="clip")
+        try:
+            self._read_ann_rows(conn, new_maps, buffer, kept)
+        except RuntimeError:
+            return self._skip_ann_update("vector_chunk")
+
+        new_rowids = np.fromiter((m[0] for m in new_maps), dtype=np.int64, count=added)
+        if keep_idx is None:
+            rowids = np.concatenate([base.rowids, new_rowids])
+            ids = list(base.ids)
+        else:
+            rowids = np.concatenate([base.rowids[keep_idx], new_rowids])
+            ids = [base.ids[i] for i in keep_idx.tolist()]
+        ids.extend(m[1] for m in new_maps)
+        if int(rowids[-1]) != max_rowid or len(rowids) != count:
+            return self._skip_ann_update("stamp_mismatch")
+        packs = pack_names = None
+        if layout is not None:
+            codes = {name: code for code, name in enumerate(names)}
+            new_codes = np.fromiter(
+                (codes.setdefault(m[4], len(codes)) for m in new_maps), dtype=np.int32, count=added
+            )
+            kept_codes = base.packs if keep_idx is None else base.packs[keep_idx]
+            combined = np.concatenate([kept_codes, new_codes])
+            extended = list(codes)
+            # Renumber by first appearance in rowid order, as `_build_ann_cache` does.
+            uniq, first, inverse = np.unique(combined, return_index=True, return_inverse=True)
+            order = np.argsort(first, kind="stable")
+            rank = np.empty(len(uniq), dtype=np.int32)
+            rank[order] = np.arange(len(uniq), dtype=np.int32)
+            packs = rank[inverse.reshape(-1)].astype(np.int32, copy=False)
+            pack_names = [extended[int(code)] for code in uniq[order]]
+        buffer.used = total  # it only grows: a shared buffer was used up to base_n <= total
+        bits, q8, scale = buffer.views(total)
+        return _AnnCache(
+            ids=ids, bits=bits, q8=q8, scale=scale, rowids=rowids, packs=packs,
+            pack_names=pack_names, meta_column=base.meta_column,
+            stamp=(max_rowid, count), buffer=buffer,
+        )
 
     def _invalidate_ann_after_write(self) -> None:
         """Drop the ANN cache after a vector write, once the write is committed.
@@ -1464,6 +1717,9 @@ class SqliteVecStore(_SqliteConnMixin):
         In a single-file unit of work the commit happens later, so the drop runs as a
         post-commit callback (not called on rollback). Dropping before the commit would let a
         concurrent query rebuild the cache from the pre-commit snapshot and keep it.
+
+        The drop keeps ``_ann_base``: the next build updates it with the changed rows
+        (#820, ``_update_ann_cache``).
         """
         shared = self._shared
         if shared is not None and shared.in_unit_of_work:
@@ -1502,12 +1758,43 @@ class SqliteVecStore(_SqliteConnMixin):
                 # hold an older snapshot and would replace the newer cache. Take the exact path.
                 return None
             t0 = time.perf_counter()
-            cache = self._build_ann_cache()
+            # The base was installed before this query read `installs` (the count has not
+            # changed since), so its read state is not newer than this query's snapshot,
+            # which is pinned after that read. `_update_ann_cache` relies on this.
+            base = self._ann_base
+            conn = self._conn
+            # Five-file mode reaches here outside a transaction. All reads of the update and
+            # of the full build then share one read transaction of their own (#820). It
+            # starts after the epoch read above. Single-file mode is already inside the
+            # query's snapshot.
+            own_snapshot = not conn.in_transaction
+            try:
+                # Inside the try: BEGIN can raise after it opened the transaction (#705).
+                if own_snapshot:
+                    conn.execute("BEGIN")
+                cache = self._update_ann_cache(base) if base is not None else None
+                updated = cache is not None
+                if cache is None:
+                    cache = self._build_ann_cache()
+            finally:
+                if own_snapshot:
+                    conn.rollback()
             with self._ann_epoch_lock:
                 if self._ann_epoch == epoch:
                     self._ann_cache = cache
+                    self._ann_base = cache
                     self._ann_installs += 1
-            if cache is not None:
+            if cache is not None and updated:
+                added = int((cache.rowids > base.stamp[0]).sum())
+                logger.info(
+                    "SqliteVecStore: ANN cache updated: code=ann_cache_updated vectors=%d "
+                    "added=%d removed=%d seconds=%.3f",
+                    len(cache.ids),
+                    added,
+                    len(base.ids) - (len(cache.ids) - added),
+                    time.perf_counter() - t0,
+                )
+            elif cache is not None:
                 logger.info(
                     "SqliteVecStore: ANN cache built — %d vectors in %.1fs",
                     len(cache.ids),
@@ -1558,6 +1845,8 @@ class SqliteVecStore(_SqliteConnMixin):
                 exc,
             )
             self._ann_cache = None
+            # The next build reads every row again (#820): a failure gives no base to trust.
+            self._ann_base = None
             return None
         if cache is None:
             return None
