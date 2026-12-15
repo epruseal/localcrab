@@ -29,7 +29,9 @@ Each case prints "ok" or "MISMATCH". Any MISMATCH gives exit code 1.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
@@ -346,7 +348,109 @@ def part_a() -> int:
     Ta = V("T-b", val("2026-01-01"), ("value", day("2026-03-01")), end_kind="repealed")
     Tb = V("T-a", val("2026-01-01"), ("uncertain", day("2026-02-01"), day("2026-03-01")), end_kind="repealed")
     rows.append(("tied ends report the boundary of the first version id", tie_representative([Ta, Tb]), "T-a"))
+    # v4: findings 1 to 4 of round 3.
+    rows += request_size_cases() + direct_id_cases() + never_effective_cases() + version_ref_cases()
     return report("status", rows)
+
+
+# Stand-in for QUERY_RESPONSE_CHAR_BUDGET (#511) and an example REQUEST_CHAR_LIMIT below it (design 5.1).
+RESPONSE_BUDGET = 500_000
+REQUEST_CHAR_LIMIT = 100_000
+ROW_MAX = 20_000  # a generous stand-in for the largest bounded row
+
+
+def cursor_chars(request: dict) -> int:
+    body = json.dumps({"v": 1, "request": request, "B": 2**62, "epoch": "e" * 64, "digest": "d" * 64,
+                       "key": ["k" * 400] * 8}, separators=(",", ":"))
+    return len(base64.urlsafe_b64encode(body.encode()))
+
+
+def check_request(request: dict) -> str:
+    size = len(json.dumps(request, separators=(",", ":")))
+    return "request_too_large" if size > REQUEST_CHAR_LIMIT else "ok"
+
+
+def request_size_cases():
+    many = {"mode": "timeline", "axis": "event", "pack_ids": [f"{i:04d}" + "p" * 196 for i in range(2000)]}
+    under = {"mode": "timeline", "axis": "event", "pack_ids": [f"{i:04d}" + "p" * 196 for i in range(480)]}
+    return [
+        ("counterexample: 2000 long pack_ids make the cursor larger than the budget",
+         cursor_chars(many) > RESPONSE_BUDGET, True),
+        ("request over REQUEST_CHAR_LIMIT is rejected", check_request(many), "request_too_large"),
+        ("control: request under the limit is accepted", check_request(under), "ok"),
+        ("request under the limit, its cursor and one row fit the budget",
+         2 * cursor_chars(under) + ROW_MAX <= RESPONSE_BUDGET, True),
+    ]
+
+
+def direct_rows(mode: str, ids, *, dedupe=True):
+    """Rows for direct ids in an empty scope (design 5.4 and 6.4)."""
+    keys = sorted(set(ids)) if dedupe else sorted(ids)
+    return [((x, ""), 0) for x in keys] if mode == "as_of" else []
+
+
+def direct_id_cases():
+    ids = ["law:X", "law:X", "law:Y"]
+
+    def walk_keys(rows):
+        out, last = [], None
+        while True:
+            page = [r for r in rows if last is None or r > last][:1]
+            if not page:
+                return out
+            out += page
+            last = page[-1]
+
+    dup = direct_rows("as_of", ids, dedupe=False)
+    return [
+        ("as_of direct ids are a set", [r[0][0] for r in direct_rows("as_of", ids)], ["law:X", "law:Y"]),
+        ("as_of page size 1 walk over the set keeps every row", len(walk_keys(direct_rows("as_of", ids))), 2),
+        ("counterexample: duplicate ids lose a row on a strict key resume", len(walk_keys(dup)) < len(dup), True),
+        ("history gives no stand-in rows", direct_rows("history", ids), []),
+        ("timeline gives no stand-in rows", direct_rows("timeline", ids), []),
+    ]
+
+
+def never_effective_cases():
+    # Two versions repealed before effect by different sources and dates (#806 section 6 condition b).
+    versions = [("ver:n1", "src-A", "2026-02-01", "repealed"), ("ver:n2", "src-B", "2026-03-01", "withdrawn")]
+    end_rows = [((vid, "end", 0), {"source": src, "source_date": d, "end_kind": k}) for vid, src, d, k in versions]
+    kept = sorted((r[1]["source"], r[1]["source_date"], r[1]["end_kind"]) for r in end_rows)
+    # Round 3 shape: one source_dates value on the unit row, from the first version id.
+    unit_dates = [min(versions, key=lambda v: v[0].encode())[2]]
+    return [
+        ("end evidence rows keep each source, date and end_kind", kept,
+         [("src-A", "2026-02-01", "repealed"), ("src-B", "2026-03-01", "withdrawn")]),
+        ("counterexample: one unit-level date drops the other decision date", unit_dates, ["2026-02-01"]),
+    ]
+
+
+def version_ref(states, content: str, bound: int):
+    """Design 10.2: the latest state up to B that pointed to the content, with current use.
+
+    states: (recorded_from_seq, recorded_to_seq or None, content_id).
+    """
+    seen = [s for s in states if s[2] == content and s[0] <= bound]
+    if not seen:
+        return None
+    latest = max(seen, key=lambda s: s[0])
+    open_at_b = latest[1] is None or latest[1] > bound
+    return latest[0], (latest[1] if not open_at_b else None), open_at_b
+
+
+def version_ref_cases():
+    corrected = [(1, 3, "vrev:C1"), (3, None, "vrev:C2")]
+    retracted = [(1, 4, "vrev:C1")]
+    reused = [(1, 3, "vrev:C1"), (3, 5, "vrev:C2"), (5, None, "vrev:C1")]
+    open_at_b = [s for s in corrected if s[2] == "vrev:C1" and s[0] <= 6 and (s[1] is None or s[1] > 6)]
+    return [
+        ("corrected content: latest state and not in current use", version_ref(corrected, "vrev:C1", 6), (1, 3, False)),
+        ("counterexample: open states at B for corrected content are empty", open_at_b, []),
+        ("retracted content: latest state and not in current use", version_ref(retracted, "vrev:C1", 6), (1, 4, False)),
+        ("reused content: the newest state is in current use", version_ref(reused, "vrev:C1", 6), (5, None, True)),
+        ("before the correction the end is masked", version_ref(corrected, "vrev:C1", 2), (1, None, True)),
+        ("content not pointed to before B", version_ref(corrected, "vrev:C2", 2), None),
+    ]
 
 
 def as_of_rows(units):
@@ -464,6 +568,7 @@ DDL = [
     " status TEXT NOT NULL, incarnation BIGINT NOT NULL, member_gen BIGINT NOT NULL)",
     "CREATE TABLE {s}logical_targets (logical_id TEXT PRIMARY KEY, pack_id TEXT NOT NULL, axis_kind TEXT NOT NULL,"
     " first_recorded_seq BIGINT NOT NULL)",
+    "CREATE TABLE {s}graph_nodes (node_id TEXT PRIMARY KEY, pack_id TEXT NOT NULL)",
     "CREATE TABLE {s}result_units (logical_id TEXT NOT NULL, jurisdiction TEXT NOT NULL,"
     " PRIMARY KEY (logical_id, jurisdiction))",
     "CREATE TABLE {s}version_states (version_id TEXT NOT NULL, recorded_from_seq BIGINT NOT NULL,"
@@ -570,7 +675,7 @@ def timeline_where(db: DB, axis: str, bound: int, packs, rng):
         f"(s.recorded_to_seq IS NULL OR s.recorded_to_seq > {db.ph})",
     ]
     args = list(packs) + [bound, bound]
-    match = "'definite'"
+    match, match_args = "'definite'", []
     if rng is not None:
         r0, r1 = rng
         if axis == "event":
@@ -578,19 +683,32 @@ def timeline_where(db: DB, axis: str, bound: int, packs, rng):
             args += [r1, r0]
             match = (f"CASE WHEN s.event_us >= {db.ph} AND s.event_end_us <= {db.ph} "
                      "THEN 'definite' ELSE 'indeterminate' END")
+            match_args = [r0, r1]
         elif axis == "recorded":
             where.append(f"(SELECT t.recorded_us FROM {db.p}record_tx t WHERE t.seq = v.first_recorded_seq)"
                          f" >= {db.ph} AND (SELECT t.recorded_us FROM {db.p}record_tx t"
                          f" WHERE t.seq = v.first_recorded_seq) < {db.ph}")
             args += [r0, r1]
         else:
-            raise ValueError("valid range not probed")
-    return grp, k1, k2, " AND ".join(where), args, match, rng
+            # Design 7.3: the start interval [a0, a1); unbounded is a point at minus infinity.
+            a0 = f"CASE WHEN s.valid_from_kind = 'unbounded' THEN {UNBOUNDED_SORT} ELSE s.valid_from_us END"
+            a1 = (f"CASE WHEN s.valid_from_kind = 'unbounded' THEN {UNBOUNDED_SORT + 1}"
+                  " WHEN s.valid_from_kind = 'uncertain' THEN s.valid_from_hi_us ELSE s.valid_from_us + 1 END")
+            where.append(f"({grp}) = 0 AND ({a0}) < {db.ph}")
+            args.append(r1)
+            if r0 is not None:
+                where.append(f"({a1}) > {db.ph}")
+                args.append(r0)
+                match = f"CASE WHEN ({a0}) >= {db.ph} AND ({a1}) <= {db.ph} THEN 'definite' ELSE 'indeterminate' END"
+                match_args = [r0, r1]
+            else:
+                match = f"CASE WHEN ({a1}) <= {db.ph} THEN 'definite' ELSE 'indeterminate' END"
+                match_args = [r1]
+    return grp, k1, k2, " AND ".join(where), args, match, match_args
 
 
 def timeline_page(db: DB, axis: str, bound: int, packs, *, desc=False, after=None, limit=2, rng=None):
-    grp, k1, k2, where, args, match, rng = timeline_where(db, axis, bound, packs, rng)
-    match_args = [rng[0], rng[1]] if (rng is not None and axis == "event") else []
+    grp, k1, k2, where, args, match, match_args = timeline_where(db, axis, bound, packs, rng)
     # Sort key (design 7.2): group, two axis keys, then the version id in UTF-8 byte order.
     vid = f"s.version_id COLLATE {db.coll}"
     key = f"({grp}), ({k1}), ({k2}), {vid}"
@@ -618,6 +736,15 @@ def unknown_total(db: DB, bound: int, packs):
     marks = ",".join(db.ph for _ in packs)
     sql = (f"SELECT count(*) FROM {db.p}versions v JOIN {db.p}version_states s ON s.version_id = v.version_id"
            f" WHERE v.pack_id IN ({marks}) AND v.axis_kind = 'event' AND s.event_kind = 'unknown'"
+           f" AND s.recorded_from_seq <= {db.ph} AND (s.recorded_to_seq IS NULL OR s.recorded_to_seq > {db.ph})")
+    return db.run(sql, list(packs) + [bound, bound])[0][0]
+
+
+def valid_unknown_total(db: DB, bound: int, packs):
+    grp, _, _, axis_pred = axis_sql("valid")
+    marks = ",".join(db.ph for _ in packs)
+    sql = (f"SELECT count(*) FROM {db.p}versions v JOIN {db.p}version_states s ON s.version_id = v.version_id"
+           f" WHERE v.pack_id IN ({marks}) AND {axis_pred} AND ({grp}) = 1"
            f" AND s.recorded_from_seq <= {db.ph} AND (s.recorded_to_seq IS NULL OR s.recorded_to_seq > {db.ph})")
     return db.run(sql, list(packs) + [bound, bound])[0][0]
 
@@ -665,6 +792,7 @@ def seed(db: DB):
     w.valid(s4, "ver:vb", "law:3", "pk", "uncertain", day("2026-03-01"), day("2026-04-01"))
     w.valid(s4, "ver:vc", "law:4", "pk", "unbounded", None)
     w.valid(s4, "ver:vd", "law:5", "pk", "unknown", None)
+    w.valid(s4, "ver:ve", "law:6", "pk", "never_effective", None)
     s5 = w.tx()
     # Event time correction of e1 to 09:45, before e0 (W-T07b analogue).
     w.correct_event(s5, "ver:e1", t("09:45"), t("09:45") + minute)
@@ -692,10 +820,27 @@ def part_b(db: DB, tag: str):
     rows.append(("recorded asc keeps first record slot of corrected e1", rec[:3], ["ver:e1", "ver:e2", "ver:e0"]))
     val_asc = walk(db, "valid", B1, packs)
     outputs["val"] = val_asc
-    rows.append(("valid asc: unbounded, uncertain, value, unknown", val_asc, ["ver:vc", "ver:vb", "ver:va", "ver:vd"]))
+    rows.append(("valid asc: unbounded, uncertain, value, then unknown and never_effective", val_asc,
+                 ["ver:vc", "ver:vb", "ver:va", "ver:vd", "ver:ve"]))
     val_desc = walk(db, "valid", B1, packs, desc=True)
     outputs["val_desc"] = val_desc
-    rows.append(("valid desc keeps unknown last", val_desc, ["ver:va", "ver:vb", "ver:vc", "ver:vd"]))
+    rows.append(("valid desc keeps the unknown group last", val_desc,
+                 ["ver:va", "ver:vb", "ver:vc", "ver:ve", "ver:vd"]))
+    # v4, finding 8: valid_from range [03-15, 07-01) and an open lower end, both directions, page size 1.
+    vr = (day("2026-03-15"), day("2026-07-01"))
+    for desc in (False, True):
+        got = walk(db, "valid", B1, packs, rng=vr, limit=1, desc=desc)
+        rows.append((f"valid range keeps the crossing uncertain start only (desc={desc})", got,
+                     [("ver:vb", "indeterminate")]))
+    open_lo = (None, day("2026-07-02"))
+    vo = walk(db, "valid", B1, packs, rng=open_lo, limit=1)
+    outputs["valid_open"] = vo
+    rows.append(("valid range with an open lower end includes the unbounded start", vo,
+                 [("ver:vc", "definite"), ("ver:vb", "definite"), ("ver:va", "definite")]))
+    rows.append(("valid range desc with an open lower end", walk(db, "valid", B1, packs, rng=open_lo, limit=1, desc=True),
+                 [("ver:va", "definite"), ("ver:vb", "definite"), ("ver:vc", "definite")]))
+    rows.append(("valid range total", timeline_total(db, "valid", B1, packs, open_lo), 3))
+    rows.append(("valid unknown_total counts unknown and never_effective", valid_unknown_total(db, B1, packs), 2))
     rec_desc = walk(db, "recorded", B1, packs, desc=True)
     outputs["rec_desc"] = rec_desc
     rows.append(("recorded desc is the reverse of asc", rec_desc, list(reversed(rec))))
@@ -829,10 +974,15 @@ def checked_walk(db: DB, bound: int, caller: str, *, pack_ids=None, family=None,
 def units_at(db: DB, logical: str, bound: int, packs):
     """Result units of a logical id at B, from versions first recorded at or before B (design 6.3)."""
     marks = ",".join(db.ph for _ in packs)
-    sql = (f"SELECT DISTINCT jurisdiction FROM {db.p}versions WHERE logical_id = {db.ph}"
-           f" AND axis_kind = 'valid' AND first_recorded_seq <= {db.ph} AND pack_id IN ({marks})"
-           f" ORDER BY jurisdiction")
-    return [r[0] for r in db.run(sql, [logical, bound] + list(packs))]
+    sql = (f"SELECT DISTINCT v.jurisdiction FROM {db.p}versions v WHERE v.logical_id = {db.ph}"
+           f" AND v.axis_kind = 'valid' AND v.first_recorded_seq <= {db.ph} AND v.pack_id IN ({marks})"
+           f" AND {ALIVE} ORDER BY v.jurisdiction")
+    return [r[0] for r in db.run(sql, [logical, bound] + list(packs) + [bound, bound])]
+
+
+# A version has a recorded state at B (design 6.4: units with only retracted versions drop out).
+ALIVE = ("EXISTS (SELECT 1 FROM {p}version_states s WHERE s.version_id = v.version_id"
+         " AND s.recorded_from_seq <= ? AND (s.recorded_to_seq IS NULL OR s.recorded_to_seq > ?))")
 
 
 def lookup(db: DB, logical: str, bound: int, packs):
@@ -843,7 +993,9 @@ def lookup(db: DB, logical: str, bound: int, packs):
     row = db.run(f"SELECT axis_kind FROM {db.p}logical_targets WHERE logical_id = {db.ph} AND pack_id IN ({marks})",
                  [logical] + list(packs))
     if not row:
-        return [("not_found", None)]
+        node = db.run(f"SELECT 1 FROM {db.p}graph_nodes WHERE node_id = {db.ph} AND pack_id IN ({marks})",
+                      [logical] + list(packs))
+        return [("not_applicable", None)] if node else [("not_found", None)]
     if row[0][0] == "event":
         return [("not_applicable", None)]
     units = units_at(db, logical, bound, packs)
@@ -855,10 +1007,10 @@ def list_units(db: DB, bound: int, packs):
     if not packs:
         return []
     marks = ",".join(db.ph for _ in packs)
-    sql = (f"SELECT DISTINCT logical_id COLLATE {db.coll} AS lid, jurisdiction COLLATE {db.coll} AS jur"
-           f" FROM {db.p}versions WHERE axis_kind = 'valid'"
-           f" AND first_recorded_seq <= {db.ph} AND pack_id IN ({marks}) ORDER BY lid, jur")
-    return [tuple(r) for r in db.run(sql, [bound] + list(packs))]
+    sql = (f"SELECT DISTINCT v.logical_id COLLATE {db.coll} AS lid, v.jurisdiction COLLATE {db.coll} AS jur"
+           f" FROM {db.p}versions v WHERE v.axis_kind = 'valid'"
+           f" AND v.first_recorded_seq <= {db.ph} AND v.pack_id IN ({marks}) AND {ALIVE} ORDER BY lid, jur")
+    return [tuple(r) for r in db.run(sql, [bound] + list(packs) + [bound, bound])]
 
 
 def scoped_versions(db: DB, caller: str, packs):
@@ -970,6 +1122,24 @@ def scope_checks(db: DB, w: Writer, t, minute, outputs):
     rows.append(("as_of list has valid-axis units only, in byte order", listed,
                  [("law:10", "kr"), ("law:9", "kr"), ("law:9", "us")]))
     rows.append(("as_of list at the old B", list_units(db, Bu, ["pa"]), [("law:9", "kr")]))
+    # v4, finding 7: a normal graph node and a unit whose only version is retracted.
+    db.begin()
+    s = w.tx()
+    db.run("INSERT INTO {p}graph_nodes VALUES (?, ?)", ("node:plain", "pa"))
+    db.run("INSERT INTO {p}logical_targets VALUES (?, ?, ?, ?)", ("law:11", "pa", "valid", s))
+    w.valid(s, "ver:r0", "law:11", "pa", "value", day0, jurisdiction="kr")
+    db.commit()
+    Br = w.seq
+    db.begin()
+    w.retract(w.tx(), "ver:r0")
+    db.commit()
+    rows.append(("normal graph node is not_applicable", lookup(db, "node:plain", w.seq, ["pa"]),
+                 [("not_applicable", None)]))
+    rows.append(("retracted-only unit leaves the list", ("law:11", "kr") in list_units(db, w.seq, ["pa"]), False))
+    rows.append(("retracted-only unit direct lookup is not_recorded", lookup(db, "law:11", w.seq, ["pa"]),
+                 [("not_recorded", None)]))
+    rows.append(("control: before the retraction the unit is listed", ("law:11", "kr") in list_units(db, Br, ["pa"]),
+                 True))
     # Finding 4 and 9: the pack_selection union rule and permission in the same statement.
     rows.append(("empty family alone is the empty scope", resolve_scope(db, "u1", family="fam-none"), []))
     rows.append(("empty scope lists nothing", list_units(db, now, resolve_scope(db, "u1", family="fam-none")), []))
