@@ -12,6 +12,13 @@ predicate inside the WHERE clause and a sqlite-vec leg with the cut check and
 the id restricted fallback. Each leg has a counterexample that filters after
 the cut.
 
+Part A also checks the pinned arrival rule of section 6.5 (a corrected revision is not
+admitted, the #809 in_period value alone keeps it) and the next page rule of section 9
+(the replaced coordinates are accepted and give the same set).
+
+Part B also checks the memory BM25 window of section 6.3: a window cut before admission
+loses the current revision, the DB index path keeps it.
+
 Part C checks the merge key of section 7: a key by logical id joins the texts
 of two versions, a key by revision id does not.
 
@@ -88,10 +95,7 @@ DDL = [
 # to the revision that the version state open at B points to, and that state is a
 # candidate of #809 section 6.1 for the query window of its result unit. An event
 # version has no valid axis, so its open state alone admits it.
-ADMIT_SQL = """
-SELECT cs.source_id
-FROM {p}content_sources cs
-JOIN {p}version_states s ON s.content_id = cs.content_id
+_STATE_JOINS = """
 JOIN {p}versions v ON v.version_id = s.version_id
 LEFT JOIN {p}result_units u ON u.logical_id = v.logical_id AND u.jurisdiction = v.jurisdiction
 LEFT JOIN {p}qwin w ON w.zone = CASE WHEN EXISTS (SELECT 1 FROM {p}qwin WHERE zone = '*')
@@ -105,6 +109,21 @@ WHERE s.recorded_from_seq <= ? AND (s.recorded_to_seq IS NULL OR s.recorded_to_s
     AND NOT ((s.valid_to_kind = 'value' AND s.valid_to_us <= w.q0)
           OR (s.valid_to_kind = 'uncertain' AND s.valid_to_hi_us <= w.q0))))
 """
+
+ADMIT_SQL = """
+SELECT cs.source_id
+FROM {p}content_sources cs
+JOIN {p}version_states s ON s.content_id = cs.content_id
+""" + _STATE_JOINS
+
+# Counterexample shape for a pinned arrival (finding 1 of round 1): the #809 section 6.5
+# in_period value classifies the B state of the version that owns the revision, without
+# a check that the B state still points at that revision.
+IN_PERIOD_ONLY_SQL = """
+SELECT DISTINCT s0.content_id
+FROM {p}version_states s0
+JOIN {p}version_states s ON s.version_id = s0.version_id
+""" + _STATE_JOINS
 
 
 class DB:
@@ -288,6 +307,58 @@ def part_a(db: DB, tag: str) -> int:
     by_zone = admitted(windows["day by zone"], 2)
     rows.append(("counterexample: one Seoul window for both zones differs from the zone window",
                  one == by_zone, False))
+
+    # Pinned arrival (design 6.5): an edge pinned to vrev:fix-old stays after the correction at seq 3.
+    def in_period_only(window: dict[str, tuple[int, int]], bound: int) -> set[str]:
+        admitted(window, bound)  # loads the window rows
+        return {r[0] for r in db.run(IN_PERIOD_ONLY_SQL, (bound, bound, "P"))}
+
+    inst = windows["instant"]
+    rows.append(("pinned fix-old at B=2 (before the correction): admitted",
+                 "vrev:fix-old" in admitted(inst, 2), True))
+    rows.append(("pinned fix-old at B=4 (after the correction): admitted",
+                 "vrev:fix-old" in admitted(inst, 4), False))
+    rows.append(("pinned fix-new at B=4: admitted", "vrev:fix-new" in admitted(inst, 4), True))
+    rows.append(("counterexample: in_period alone keeps fix-old at B=4",
+                 "vrev:fix-old" in in_period_only(inst, 4), True))
+
+    # Next page coordinates (design section 9). Record clock: seq k was recorded at clock[k].
+    clock = {k: 1_000_000 * k for k in range(1, 6)}
+    head = 5
+
+    def validate(call: dict) -> str | None:
+        if "valid_at" in call and "valid_window" in call:
+            return "conflicting_coordinates"
+        if "known_at" in call and "known_seq" in call:
+            return "conflicting_coordinates"
+        if ("known_seq" in call) != ("epoch" in call):
+            return "conflicting_coordinates"
+        return None
+
+    def resolve(call: dict) -> tuple[int, dict[str, tuple[int, int]]]:
+        if "known_seq" in call:
+            bound = call["known_seq"]
+        elif "known_at" in call:
+            bound = max((k for k, t in clock.items() if t <= call["known_at"]), default=0)
+        else:
+            bound = head
+        window = call.get("valid_window") or call.get("valid_at") or inst
+        return bound, window
+
+    first = {"valid_at": inst, "known_at": clock[2] + 1}
+    b1, w1 = resolve(first)
+    as_of = {"known_seq": b1, "epoch": "e1", "valid_window": w1}
+    page1 = admitted(w1, b1)
+    naive = {**first, **as_of}
+    rows.append(("counterexample: next page adds as_of to the given coordinates", validate(naive),
+                 "conflicting_coordinates"))
+    replaced = {k: v for k, v in naive.items() if k not in ("valid_at", "known_at")}
+    rows.append(("next page replaces valid_at and known_at: accepted", validate(replaced), None))
+    rows.append((f"next page replaces valid_at and known_at: same admitted set ({len(page1)} rows)",
+                 admitted(*resolve(replaced)[::-1]) == page1, True))
+    offset_only = {"valid_at": inst}
+    rows.append(("control: offset only after later records sees another set",
+                 admitted(*resolve(offset_only)[::-1]) == page1, False))
     return report(tag, rows)
 
 
@@ -320,6 +391,54 @@ def fts_leg(tmp: str) -> int:
     rows.append(("counterexample: filter after LIMIT loses the current revision", "vrev:cur#1" in after, False))
     conn.close()
     return report("fts", rows)
+
+
+def memory_window_leg(tmp: str) -> int:
+    """Finding 2 of round 1: the memory BM25 window cuts before admission.
+
+    The memory path indexes only the newest rows of the store (the #506 window). The DB
+    index has no window. Both rank with the same FTS5 rank here, so the only difference
+    is the window. The current revision was written first; later writes add future and
+    expired revisions of the same article.
+    """
+    rows = []
+    conn = sqlite3.connect(os.path.join(tmp, "window.db"), isolation_level=None)
+    conn.execute("CREATE VIRTUAL TABLE docs USING fts5(node_id UNINDEXED, body)")
+    conn.execute("INSERT INTO docs VALUES ('vrev:cur', 'customs duty rate article nine')")
+    for i in range(20):
+        conn.execute("INSERT INTO docs VALUES (?, 'customs duty rate article nine amended')", (f"vrev:v{i}",))
+    conn.execute("INSERT INTO docs VALUES ('plain1', 'customs office hours')")
+    admitted = {"vrev:cur"}
+    window_rows = 8
+    limit = 3
+    match = '"customs" OR "duty"'
+
+    def ok(nid: str) -> bool:
+        return not nid.startswith("vrev:") or nid in admitted
+
+    newest = [r[0] for r in conn.execute("SELECT rowid FROM docs ORDER BY rowid DESC LIMIT ?", (window_rows,))]
+    ranked_all = [r[0] for r in conn.execute(
+        "SELECT node_id FROM docs WHERE docs MATCH ? ORDER BY rank", (match,))]
+    ranked_window = [r[0] for r in conn.execute(
+        "SELECT node_id FROM docs WHERE docs MATCH ? AND rowid IN (SELECT value FROM json_each(?))"
+        " ORDER BY rank", (match, json.dumps(newest)))]
+    oracle = [x for x in ranked_all if ok(x)][:limit]
+    db_index = [r[0] for r in conn.execute(
+        "SELECT node_id FROM docs WHERE docs MATCH ? AND (node_id NOT LIKE 'vrev:%'"
+        " OR node_id IN (SELECT value FROM json_each(?))) ORDER BY rank LIMIT ?",
+        (match, json.dumps(sorted(admitted)), limit))]
+    memory_admit = [x for x in ranked_window if ok(x)][:limit]
+    rows.append(("DB index path with the predicate before the cut equals the oracle", db_index, oracle))
+    rows.append(("oracle keeps the current revision", "vrev:cur" in oracle, True))
+    rows.append(("counterexample: window then admission loses the current revision",
+                 "vrev:cur" in memory_admit, False))
+    # Design rule for a version scope without a ready DB index: drop revision hits from the
+    # memory path (and warn). No unadmitted revision can appear, and plain hits stay.
+    degraded = [x for x in ranked_window if not x.startswith("vrev:")][:limit]
+    rows.append(("degraded memory path holds no revision", any(x.startswith("vrev:") for x in degraded), False))
+    rows.append(("degraded memory path keeps the plain hit in the window", degraded, ["plain1"]))
+    conn.close()
+    return report("window", rows)
 
 
 def _vec(rng: random.Random, dim: int) -> list[float]:
@@ -530,6 +649,7 @@ def main() -> int:
                 schemas_left = left[0][0]
                 db.conn.close()
         bad += fts_leg(tmp)
+        bad += memory_window_leg(tmp)
         bad += vec_leg(tmp)
         bad += part_c()
         part_d(tmp, args.n)
