@@ -272,8 +272,37 @@ def test_scope_df_recounts_from_the_vocabulary_when_the_match_count_differs(tmp_
             f"SELECT count(*) FROM {nbm.DOCS} d WHERE d.pack_id='pa' AND d.doc_key IN "
             f"(SELECT doc FROM {nbm.VINST} WHERE term='steel')"
         ).fetchone()[0]
-    assert right == wrong == {"steel": want}
+        # A MATCH statement whose whole and scope counts are both wrong: the value must come
+        # from the vocabulary recount, not from the scope count of the MATCH statement.
+        caplog.clear()
+        broken = nbm._scope_frequencies(_WrongMatchCounts(conn), None, ("pa",),
+                                        {"steel": df}, {"steel": cf})
+        assert "vocabulary table" in caplog.text
+    assert right == wrong == broken == {"steel": want}
     assert 0 < want < df
+
+
+class _WrongMatchCounts:
+    """A connection whose MATCH count statement returns a wrong whole and scope count."""
+
+    def __init__(self, conn) -> None:
+        self._conn = conn
+
+    def execute(self, sql, params=()):
+        if "MATCH ?), count(*)" in sql:
+            return _Rows([(10**6, 10**6 - 1)])
+        return self._conn.execute(sql, params)
+
+
+class _Rows:
+    def __init__(self, rows) -> None:
+        self._rows = rows
+
+    def fetchone(self):
+        return self._rows[0]
+
+    def fetchall(self):
+        return list(self._rows)
 
 
 # ---------------------------------------------------------------------------
@@ -377,8 +406,119 @@ def test_search_time_drain_takes_the_keys_of_the_search_first(tmp_path, monkeypa
     hits, warnings = _db(store, "qxalpha", ["pa"], limit=5)
     assert hits and hits[0]["node_id"] == "z-new"
     assert warnings == []
-    # The one batch went to the search's key; the other keys wait for the next drain.
-    assert store.node_bm25_status()["pending"] == 12
+    # The scope batch took the search's key. The whole-table drain then took one batch of
+    # other keys; the rest wait for the next drain.
+    assert store.node_bm25_status()["pending"] == 12 - 4
+
+
+class _NoBudgetClock:
+    """``time`` for the store module: the drain deadline has passed at every check."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def monotonic(self) -> float:
+        self.calls += 1
+        return 0.0 if self.calls == 1 else 1e9
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def test_whole_table_drain_takes_one_batch_when_the_scope_step_used_the_budget(
+        tmp_path, monkeypatch):
+    """Pending keys of other packs, or of no pack, still drain when searches use the budget."""
+    from opencrab.stores import local_sql_doc_store as lsds
+
+    store = LocalSQLDocStore(str(tmp_path / "starve.db"))
+    _write(store, _rows(random.Random(10), ["pa"], 20, "n"))
+    monkeypatch.setattr(store, "_NODE_BM25_DRAIN_BATCH", 4)
+    rows = [("evidence", f"a-secret{i:02d}", "Note",
+             json.dumps({"text": "qxalpha", "pack_id": _SECRET}), "2026-05-01T00:00:00+00:00")
+            for i in range(10)]
+    rows.append(("evidence", "z-new", "Note", json.dumps({"text": "qxalpha", "pack_id": "pa"}),
+                 "2026-05-01T00:00:00+00:00"))
+    with store._tx() as conn:
+        conn.executemany(
+            "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
+            "VALUES (?, ?, ?, ?, ?)", rows)
+    assert store.node_bm25_status()["pending"] == 11
+    monkeypatch.setattr(lsds, "time", _NoBudgetClock())
+    _, warnings = _db(store, "qxalpha", ["pa"], limit=5)
+    # No scope batch ran. One whole-table batch ran (key order: the secret keys first).
+    assert store.node_bm25_status()["pending"] == 11 - 4
+    assert warnings == [_pending_warning(1)]
+
+
+def _python_scope_keys(conn, row_to_node, pack_set):
+    """Oracle: the #781 scope rule checked in Python for every pending key."""
+    from opencrab.ontology.pack_provenance import scope_pack_id
+
+    out = []
+    for space, node_id in conn.execute(
+            f"SELECT space, node_id FROM {nbm.PENDING} ORDER BY space, node_id").fetchall():
+        indexed = conn.execute(f"SELECT pack_id FROM {nbm.DOCS} WHERE space=? AND node_id=?",
+                               (space, node_id)).fetchone()
+        if indexed is not None and indexed[0] in pack_set:
+            out.append((space, node_id))
+            continue
+        row = conn.execute(f"SELECT {nbm._NODE_COLUMNS} FROM doc_nodes "
+                           "WHERE space=? AND node_id=?", (space, node_id)).fetchone()
+        if row is not None and scope_pack_id(row_to_node(row)) in pack_set:
+            out.append((space, node_id))
+    return out
+
+
+def test_scope_pending_keys_match_the_python_rule_and_skip_out_of_scope_rows_in_sql(
+        tmp_path, monkeypatch):
+    store = LocalSQLDocStore(str(tmp_path / "keys.db"))
+    _write(store, _rows(random.Random(10), ["pa", "pb"], 40, "n")
+           + _secret_rows(random.Random(11), 20))
+    _hold_pending(store, monkeypatch)
+    odd = {
+        "x-num": '{"text": "t", "pack_id": 7}',
+        "x-true": '{"text": "t", "pack_id": true}',
+        "x-empty": '{"text": "t", "pack_id": ""}',
+        "x-none": '{"text": "t"}',
+        "x-array": '["pa"]',
+        "x-broken": '{not json',
+        "x-dup-out": '{"pack_id": "secret", "pack_id": "pa"}',
+        "x-dup-in": '{"pack_id": "pa", "pack_id": "secret"}',
+        "x-nan": '{"text": "t", "pack_id": "pa", "w": NaN}',
+        "x-pa": '{"text": "t", "pack_id": "pa"}',
+        "x-7": '{"text": "t", "pack_id": "7"}',
+    }
+    with store._tx() as conn:
+        for node_id, props in odd.items():
+            conn.execute("INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at)"
+                         " VALUES ('evidence', ?, 'Note', ?, '2026-05-01T00:00:00+00:00')",
+                         (node_id, props))
+        conn.executemany(
+            "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
+            "VALUES ('evidence', ?, 'Note', ?, '2026-05-01T00:00:00+00:00')",
+            [(f"y-out{i:03d}", json.dumps({"text": "t", "pack_id": _SECRET})) for i in range(300)])
+        conn.execute("DELETE FROM doc_nodes WHERE node_id IN ('n0000', 's0000')")
+        conn.execute("UPDATE doc_nodes SET properties = ? WHERE node_id = 's0001'",
+                     (json.dumps({"text": "moved", "pack_id": "pa"}),))
+        conn.execute("UPDATE doc_nodes SET properties = ? WHERE node_id = 'n0001'",
+                     (json.dumps({"text": "moved", "pack_id": _SECRET}),))
+    calls = {"n": 0}
+
+    def counted(row):
+        calls["n"] += 1
+        return store._row_to_node(row)
+
+    conn = store._conn
+    for scope in (["pa"], ["pb"], ["pa", "pb"], ["7"], [_SECRET], ["none-such"]):
+        want = _python_scope_keys(conn, store._row_to_node, scope)
+        calls["n"] = 0
+        got = nbm.scope_pending_keys(conn, counted, scope)
+        assert got == want, scope
+        if scope == ["pa"]:
+            # The 300 rows of the other pack never reach Python.
+            assert calls["n"] < 20, calls["n"]
+    assert ("evidence", "x-7") in _python_scope_keys(conn, store._row_to_node, ["7"])
+    assert ("evidence", "x-num") in _python_scope_keys(conn, store._row_to_node, ["7"])
 
 
 # ---------------------------------------------------------------------------

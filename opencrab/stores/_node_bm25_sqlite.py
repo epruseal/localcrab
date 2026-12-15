@@ -386,17 +386,29 @@ def scope_pending_keys(
     """
     from opencrab.ontology.pack_provenance import scope_pack_id
 
-    allowed = set(pack_set)
+    allowed = sorted(set(pack_set))
     if not allowed:
         return []
-    found: list[tuple[str, str]] = []
+    marks = ",".join("?" * len(allowed))
+    # One SQL pass drops the keys that are surely out of scope: no indexed row in the packs, and
+    # a current row whose valid JSON properties carry a text pack_id outside the packs. Python
+    # then confirms the rest with ``scope_pack_id``. The SQL test drops a key only when that
+    # rule also gives an out-of-scope pack (or none for a corrupted row), so the result is the
+    # same as a Python check of every key, at a cost that does not grow per out-of-scope key in
+    # Python. Many pending keys of other packs then cannot use up the drain budget.
     rows = conn.execute(
-        f"SELECT p.space, p.node_id, d.pack_id FROM {PENDING} p "
+        f"SELECT p.space, p.node_id, d.pack_id IN ({marks}) FROM {PENDING} p "
         f"LEFT JOIN {DOCS} d ON d.space = p.space AND d.node_id = p.node_id "
-        "ORDER BY p.space, p.node_id"
+        "LEFT JOIN doc_nodes n ON n.space = p.space AND n.node_id = p.node_id "
+        f"WHERE d.pack_id IN ({marks}) OR (n.node_id IS NOT NULL AND NOT ("
+        "json_valid(n.properties) AND json_type(n.properties, '$.pack_id') = 'text' "
+        f"AND json_extract(n.properties, '$.pack_id') NOT IN ({marks}))) "
+        "ORDER BY p.space, p.node_id",
+        (*allowed, *allowed, *allowed),
     ).fetchall()
-    for space, node_id, indexed_pack in rows:
-        if indexed_pack in allowed:
+    found: list[tuple[str, str]] = []
+    for space, node_id, indexed_in_scope in rows:
+        if indexed_in_scope:
             found.append((space, node_id))
             continue
         row = conn.execute(
@@ -407,20 +419,26 @@ def scope_pending_keys(
     return found
 
 
-def drain_scope(
-    conn: sqlite3.Connection, row_to_node: RowToNode, pack_set: list[str], max_rows: int
+def drain_keys(
+    conn: sqlite3.Connection, row_to_node: RowToNode, keys: list[tuple[str, str]]
 ) -> int:
-    """Reindex up to ``max_rows`` pending keys of ``pack_set`` (#781). Returns the count.
+    """Reindex the given keys that are still pending (#781). Returns how many it processed.
 
-    The search-time drain calls this before ``drain``, so pending keys of other
-    packs do not use up the budget before the keys that the search sees.
+    The search-time drain finds the keys of its scope once with ``scope_pending_keys`` and
+    gives them here in batches. A key that another writer drained in between is skipped.
     """
     meta = _meta(conn)
     _require_format(meta)
-    keys = scope_pending_keys(conn, row_to_node, pack_set)[:max_rows]
+    done = 0
     for space, node_id in keys:
+        still = conn.execute(
+            f"SELECT 1 FROM {PENDING} WHERE space=? AND node_id=?", (space, node_id)
+        ).fetchone()
+        if still is None:
+            continue
         _reindex_or_raise(conn, row_to_node, space, node_id, meta)
-    return len(keys)
+        done += 1
+    return done
 
 
 def has_pending(conn: sqlite3.Connection) -> bool:

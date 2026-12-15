@@ -487,8 +487,9 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
     def _node_bm25_try_drain(self, pack_ids: list[str] | None = None) -> None:
         """Drain pending keys without waiting for locks (design 4.6).
 
-        #781: the keys of ``pack_ids`` go first. Pending keys of other packs then use
-        only the budget that is left, so they cannot keep a key of the search pending.
+        #781: the keys of ``pack_ids`` go first. One SQL pass finds them, so many pending
+        keys of other packs cannot use up the budget before them. The whole-table drain then
+        runs at least one batch and goes on while the budget lasts.
         """
         if self._shared is not None and self._shared.in_unit_of_work:
             # #671: inside a unit of work this thread already holds the writer lock and an open
@@ -510,27 +511,43 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 deadline = time.monotonic() + self._NODE_BM25_DRAIN_SECONDS
                 batch = self._NODE_BM25_DRAIN_BATCH
                 scope = sorted({p for p in pack_ids or () if p})
-                steps: list[Callable[[Any], int]] = []
                 if scope:
-                    steps.append(lambda c: _nbm.drain_scope(c, self._row_to_node, scope, batch))
-                steps.append(lambda c: _nbm.drain(c, self._row_to_node, batch))
-                for step in steps:
-                    while time.monotonic() < deadline:
-                        conn.execute("BEGIN IMMEDIATE")
-                        try:
-                            done = step(conn)
-                            conn.commit()
-                        except BaseException:
-                            conn.rollback()
-                            raise
-                        if done < batch:
+                    # One pass finds the keys of the scope; the batches below only take them.
+                    keys = _nbm.scope_pending_keys(conn, self._row_to_node, scope)
+                    for start in range(0, len(keys), batch):
+                        if time.monotonic() >= deadline:
                             break
+                        part = keys[start : start + batch]
+                        self._node_bm25_drain_tx(
+                            conn, lambda c, part=part: _nbm.drain_keys(c, self._row_to_node, part)
+                        )
+                # The whole-table drain always takes at least one batch, as before #781, so
+                # pending keys of other packs (or of no pack) still drain when the scope step
+                # used the budget.
+                while True:
+                    done = self._node_bm25_drain_tx(
+                        conn, lambda c: _nbm.drain(c, self._row_to_node, batch)
+                    )
+                    if done < batch or time.monotonic() >= deadline:
+                        break
             finally:
                 self._restore_busy_timeout(conn, old_timeout)
         except Exception as exc:  # noqa: BLE001 -- busy, read-only file, format change
             logger.debug("node BM25 search-time drain skipped: %s", exc)
         finally:
             self._lock.release()
+
+    @staticmethod
+    def _node_bm25_drain_tx(conn: Any, step: Callable[[Any], int]) -> int:
+        """Run one drain batch in its own write transaction. Returns the processed count."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            done = step(conn)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return done
 
     def node_bm25_search(
         self,

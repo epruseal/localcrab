@@ -2382,7 +2382,7 @@ def _actor_search(directory: Path, args: argparse.Namespace) -> int:
         from opencrab.stores import _node_bm25_sqlite as nbm
 
         original_drain = nbm.drain
-        original_drain_scope = nbm.drain_scope
+        original_drain_keys = nbm.drain_keys
         drains = {"n": 0}
 
         def hold_if_due(done: int) -> int:
@@ -2396,13 +2396,13 @@ def _actor_search(directory: Path, args: argparse.Namespace) -> int:
         def hold_drain(conn: Any, row_to_node: Any, max_rows: int) -> int:
             return hold_if_due(original_drain(conn, row_to_node, max_rows))
 
-        def hold_drain_scope(conn: Any, row_to_node: Any, pack_set: list[str], max_rows: int) -> int:
+        def hold_drain_keys(conn: Any, row_to_node: Any, keys: list[tuple[str, str]]) -> int:
             # #781: the search-time drain takes the keys of the search scope first, so a
-            # drain transaction can be a scope step. Count both kinds.
-            return hold_if_due(original_drain_scope(conn, row_to_node, pack_set, max_rows))
+            # drain transaction can be a scope batch. Count both kinds.
+            return hold_if_due(original_drain_keys(conn, row_to_node, keys))
 
         nbm.drain = hold_drain
-        nbm.drain_scope = hold_drain_scope
+        nbm.drain_keys = hold_drain_keys
     rows = json.loads(Path(args.search_file).read_text(encoding="utf-8"))
     if not args.loop:
         _search_rows(hq, rows)
