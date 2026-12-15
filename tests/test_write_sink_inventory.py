@@ -124,6 +124,13 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("scripts/qa/bench_pack_family.py", "_write_nodes"): (
         "#585 benchmark; writes synthetic rows into its own new temporary DB only"
     ),
+    # #811 probe (G7, G8): compares writes of the real PGGraphStore before and
+    # after the trigger install, so it must call the store directly. The store
+    # opens a new probe811g_ schema in the --pg-url database and the probe
+    # drops that schema at the end.
+    ("scripts/probe_time_migration.py", "write"): (
+        "#811 probe; writes one synthetic node into its own new probe schema, dropped at exit"
+    ),
     ("scripts/seed_ontology.py", "seed"): "operator seeding tool, binds a principal",
     ("scripts/import_obsidian_vault.py", "_import_vault_unlocked"): (
         "operator import tool, binds a principal"
