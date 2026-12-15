@@ -174,7 +174,7 @@ def revision_texts(item: dict) -> list[str]:
     return [item["text"]] + [f"{item['text']} part {i}" for i in range(item["chunks"])]
 
 
-def legacy_rows(db: Db, lid: str) -> dict:
+def legacy_rows(db: Db, lid: str, v3_rule: bool = False) -> dict:
     """Every legacy content row of one target, with the owner check of design 7.2.
 
     A row is legacy content of X when pack P owns it. An identity slot of X (the id X or a
@@ -204,7 +204,9 @@ def legacy_rows(db: Db, lid: str) -> dict:
                                 (*sorted(slots), lid)).fetchall():
         if vid in owned:
             continue
-        if pk == PACK:
+        if pk == PACK and vid not in slots and not v3_rule and claimed_elsewhere(db, vid):
+            foreign.append("shared:vec:" + vid)  # v4: the id names a row that is not content of X.
+        elif pk == PACK:
             vecs.append((vid, doc))
         elif vid in slots:
             foreign.append(("unattributed:" if pk is None else "foreign:") + "vec:" + vid)
@@ -214,6 +216,16 @@ def legacy_rows(db: Db, lid: str) -> dict:
     srcs, vecs, foreign = sorted(srcs), sorted(vecs), sorted(foreign)
     digest = sha(json.dumps([srcs, vecs, content, foreign], sort_keys=True))
     return {"sources": srcs, "vectors": vecs, "props": content, "foreign": foreign, "digest": digest}
+
+
+def claimed_elsewhere(db: Db, vid: str) -> bool:
+    """A vector found only through metadata node_id = X whose id is also a source or a node id.
+
+    That source or node is not content of X (it is not in the slots of X), so the vector
+    slot is shared with another target or a preserved row.
+    """
+    return (db.exec("SELECT 1 FROM {p}doc_sources WHERE source_id = ?", (vid,)).fetchone() is not None
+            or db.exec("SELECT 1 FROM {p}graph_nodes WHERE node_id = ?", (vid,)).fetchone() is not None)
 
 
 def v2_vector_ids(db: Db, lid: str) -> list[str]:
@@ -241,6 +253,8 @@ def classify(item: dict) -> str:
     time = item.get("time")
     if time is None:
         return "not_migrated"
+    if time.get("never"):  # Repealed before it took effect (T-24, E-05): needs end evidence.
+        return "record_with_evidence" if time.get("end_evidence") else "not_migrated"
     if time["from"][0] == "unknown" and time["to"][0] == "unknown":
         return "record_unknown"
     return "record_with_evidence"
@@ -250,19 +264,30 @@ WRITES = ("recorded", "corrected", "unchanged")
 
 
 def current_state(db: Db, lid: str):
-    """(recorded_from_seq, body text, time tuple) of the current state of ver:<lid>, or None."""
-    row = db.exec("SELECT s.recorded_from_seq, d.text, s.valid_from_kind, s.valid_from_us, s.valid_to_kind, "
-                  "s.valid_to_us FROM {p}version_states s JOIN {p}content_sources cs ON cs.content_id = s.content_id "
-                  "AND cs.ordinal = 0 JOIN {p}doc_sources d ON d.source_id = cs.source_id "
-                  "WHERE s.version_id = ? AND s.recorded_to_seq IS NULL", ("ver:" + lid,)).fetchone()
-    return None if row is None else (row[0], row[1], tuple(row[2:]))
+    """(recorded_from_seq, revision texts in ordinal order, time tuple) of the current state, or None."""
+    row = db.exec("SELECT recorded_from_seq, content_id, valid_from_kind, valid_from_us, valid_to_kind, valid_to_us, "
+                  "never_effective FROM {p}version_states WHERE version_id = ? AND recorded_to_seq IS NULL",
+                  ("ver:" + lid,)).fetchone()
+    if row is None:
+        return None
+    texts = [r[0] for r in db.exec("SELECT d.text FROM {p}content_sources cs JOIN {p}doc_sources d "
+                                   "ON d.source_id = cs.source_id WHERE cs.content_id = ? ORDER BY cs.ordinal",
+                                   (row[1],)).fetchall()]
+    return row[0], texts, (*row[2:6], bool(row[6]))
 
 
-def dry_run(db: Db, item: dict, expected) -> str:
+def item_time(item: dict) -> tuple:
+    (fk, f), (tk, t) = item["time"]["from"], item["time"]["to"]
+    return fk, f, tk, t, bool(item["time"].get("never"))
+
+
+def dry_run(db: Db, item: dict, expected, v3_rule: bool = False) -> str:
     """Stand-in for the dry_run of the version write (issue 808 8.2 and 8.3), keyed by version key.
 
     expected is None, "absent" or the recorded_from_seq of the current state. The stand-in has
-    one epoch, so the epoch part of expected is left out.
+    one epoch, so the epoch part of expected is left out. The content compare covers the body
+    and every chunk, like content_digest (issue 807 3.1). v3_rule shows the v3 stand-in that
+    compared the body only.
     """
     lid = item["logical_id"]
     if db.exec("SELECT 1 FROM {p}versions WHERE version_id = ?", ("ver:" + lid,)).fetchone() is None:
@@ -270,8 +295,8 @@ def dry_run(db: Db, item: dict, expected) -> str:
     cur = current_state(db, lid)
     if cur is None:
         return "version_state_conflict"
-    (fk, f), (tk, t) = item["time"]["from"], item["time"]["to"]
-    if cur[1] == item["text"] and cur[2] == (fk, f, tk, t):
+    same_content = cur[1][:1] == [item["text"]] if v3_rule else cur[1] == revision_texts(item)
+    if same_content and cur[2] == item_time(item):
         return "unchanged"
     if expected is None:
         return "version_precondition_required"
@@ -351,8 +376,13 @@ def switch(db: Db, item: dict, planned: dict, now_us: int, fail_before_commit: b
             else:
                 cid = add_revision(db, vid, seq, item)
                 db.close(vid, seq)
-            (fk, f), (tk, t) = item["time"]["from"], item["time"]["to"]
-            db.state(vid, cid, seq, fk, f, tk, t)
+            fk, f, tk, t, never = item_time(item)
+            if never:  # Issue 807 check: no valid boundary kinds and end_kind never_effective.
+                db.state(vid, cid, seq, None, None, None, None, end_kind="never_effective", never=1)
+            else:
+                db.state(vid, cid, seq, fk, f, tk, t)
+            if never:  # The end evidence points at the body source of the revision.
+                db.evidence(vid, seq, cid, purpose="end")
             by_doc = {doc for _, doc in legacy["vectors"]}
             if db.dialect == "sqlite":  # The PostgreSQL stand-in writes revision vectors with the revision.
                 for sid, body in db.exec("SELECT d.source_id, d.text FROM {p}content_sources cs JOIN {p}doc_sources d "
@@ -450,6 +480,16 @@ def classify_at(db: Db, lid: str, b, valid_us: int, v2_rule: bool = False):
     if hits:
         return ("hit", hits, indet)
     return ("indeterminate", [], indet) if indet else ("none", [], [])
+
+
+def version_search(db: Db, term: str, b: int, valid_us: int) -> list[str]:
+    """Search stand-in over revisions (issue 810 5.2): the state at bound b must accept valid_us.
+    A never_effective state is never a candidate."""
+    return sorted({r[0] for r in db.exec(
+        "SELECT s.content_id FROM {p}version_states s JOIN {p}content_sources cs ON cs.content_id = s.content_id "
+        "JOIN {p}doc_sources d ON d.source_id = cs.source_id WHERE s.recorded_from_seq <= ? "
+        "AND (s.recorded_to_seq IS NULL OR s.recorded_to_seq > ?) AND s.never_effective = 0 "
+        "AND s.core_from_us <= ? AND s.core_to_us > ? AND d.text = ?", (b, b, valid_us, valid_us, term)).fetchall()})
 
 
 def preserve_check(db: Db, targets: set[str], build: dict[str, str]) -> dict:
@@ -672,7 +712,156 @@ def run_migration_cases(be) -> list[tuple[str, str, str]]:
                 f"after={classify_at(db, 'L-13', bnd, day(60))[0]} before={classify_at(db, 'L-13', bnd, day(40))[0]} "
                 f"v2_after={classify_at(db, 'L-13', bnd, day(60), v2_rule=True)[0]}",
                 "after=none before=indeterminate v2_after=indeterminate"))
+
+    # Verdict 3 blocker 1: a same-pack vector whose id is another row, found only through node_id = X.
+    legacy_target(db, "L-14", "fourteen", 0)
+    w(db, "INSERT INTO {p}doc_sources VALUES (?, ?, ?)", ("Y-14", "fourteen", db.js({"pack_id": PACK, "node_id": "Y-14"})))
+    w(db, f"INSERT INTO {db.vt} VALUES (?, ?, ?)", ("Y-14", "fourteen", db.js({"pack_id": PACK, "node_id": "L-14"})))
+    m = {"logical_id": "L-14", "text": "fourteen", "chunks": 0, "time": ev}
+    v3_takes = "Y-14" in [v for v, _ in legacy_rows(db, "L-14", v3_rule=True)["vectors"]]
+    p_m = plan(db, m, all_chunks_in_input)
+    out.append(("M26 same-pack vector of another row found by node_id = X: refused as shared (the v3 rule deleted it)",
+                f"v3_takes={v3_takes} owner={p_m['owner']} {switch(db, m, p_m, t0 + 19)} vec={count_vec(db, 'Y-14')}",
+                "v3_takes=True owner=['shared:vec:Y-14'] legacy_owner_mismatch vec=1"))
+
+    # Non-blocking note of verdict 3: a registered body with one more chunk is a content change.
+    legacy_target(db, "L-15", "fifteen", 1)
+    db.begin()
+    s = db.alloc()
+    db.target("L-15", PACK, s)
+    cid = db.version("ver:L-15", "L-15", PACK, s, text="fifteen", chunks=0)
+    db.state("ver:L-15", cid, s, "value", day(0), "unbounded", None)
+    db.stamp(t0 + 20)
     db.commit()
+    q = {"logical_id": "L-15", "text": "fifteen", "chunks": 1, "time": ev}
+    out.append(("M27 registered body without the chunk, input with the chunk: a content change, not unchanged",
+                f"v3_stub={dry_run(db, q, None, v3_rule=True)} now={dry_run(db, q, None)}",
+                "v3_stub=unchanged now=version_precondition_required"))
+    db.commit()
+
+    # Verdict 3 blocker 3: repealed before it took effect, with end evidence.
+    legacy_target(db, "L-16", "sixteen", 0)
+    r = {"logical_id": "L-16", "text": "sixteen", "chunks": 0,
+         "time": {"from": (None, None), "to": (None, None), "never": True, "end_evidence": True}}
+    res_r = switch(db, r, plan(db, r, all_chunks_in_input), t0 + 21)
+    bnd = db.resolve(None, t0 + 40)
+    ends = db.exec("SELECT COUNT(*) FROM {p}state_evidence WHERE version_id = 'ver:L-16' AND purpose = 'end'").fetchone()[0]
+    out.append(("M28 never_effective with end evidence: recorded, no search hit at any coordinate, state ended, end evidence",
+                f"class={classify(r)} {res_r} search={[len(version_search(db, 'sixteen', bnd, v)) for v in (day(0), day(300))]} "
+                f"state={classify_at(db, 'L-16', bnd, day(50))[0]} end_evidence={ends} ordinary={ordinary_hits(db, 'sixteen')}",
+                "class=record_with_evidence recorded search=[0, 0] state=none end_evidence=1 ordinary=0"))
+    out.append(("M29 search check uses an accepted coordinate and a unique term: hit inside, none before the start",
+                f"inside={len(version_search(db, 'article three', bnd, day(50)))} "
+                f"before={len(version_search(db, 'article three', bnd, day(0) - 1))}", "inside=1 before=0"))
+    db.commit()
+    return out
+
+
+# -- preserved rows under the ordinary loader (design 7.1 and 7.4, verdict 3 blocker 2) ----------
+
+PRESERVE_DDL = (
+    "CREATE TABLE {p}pv_nodes (node_id TEXT PRIMARY KEY, props TEXT NOT NULL)",
+    "CREATE TABLE {p}pv_docs (node_id TEXT NOT NULL, space TEXT NOT NULL, props TEXT NOT NULL, "
+    "PRIMARY KEY (node_id, space))",
+    "CREATE TABLE {p}pv_sources (source_id TEXT PRIMARY KEY, text TEXT NOT NULL, ingested_at INTEGER NOT NULL)",
+    "CREATE TABLE {p}pv_vectors (node_id TEXT PRIMARY KEY, document TEXT NOT NULL)",
+    "CREATE TABLE {p}pv_edges (from_id TEXT NOT NULL, relation TEXT NOT NULL, to_id TEXT NOT NULL, "
+    "props TEXT NOT NULL, PRIMARY KEY (from_id, relation, to_id))",
+)
+
+
+def pv_snapshot(db: Db) -> dict:
+    snap = {t: _rows(db.exec(f"SELECT * FROM {{p}}pv_{t}")) for t in ("nodes", "docs", "sources", "vectors", "edges")}
+    snap["read_order"] = [r[0] for r in db.exec("SELECT source_id FROM {p}pv_sources ORDER BY ingested_at, source_id")]
+    db.commit()
+    return snap
+
+
+def ordinary_load(db: Db, build: dict, skip: set[str], now: int) -> None:
+    """Stand-in of the incremental loader on the ordinary rows of a build.
+
+    Like load_nodes_incremental it rewrites the node and deletes doc rows of spaces the build
+    does not name (_cleanup_stale_doc_spaces). Like load_chunks_incremental it rewrites the
+    source with a new ingested_at and embeds a missing vector. skip holds the preserved ids.
+    """
+    for nid, (props, spaces) in build["nodes"].items():
+        if nid in skip:
+            continue
+        db.exec("DELETE FROM {p}pv_nodes WHERE node_id = ?", (nid,))
+        db.exec("INSERT INTO {p}pv_nodes VALUES (?, ?)", (nid, props))
+        for (space,) in db.exec("SELECT space FROM {p}pv_docs WHERE node_id = ?", (nid,)).fetchall():
+            if space not in spaces:
+                db.exec("DELETE FROM {p}pv_docs WHERE node_id = ? AND space = ?", (nid, space))
+    for sid, text in build["chunks"].items():
+        if sid in skip:
+            continue
+        db.exec("DELETE FROM {p}pv_sources WHERE source_id = ?", (sid,))
+        db.exec("INSERT INTO {p}pv_sources VALUES (?, ?, ?)", (sid, text, now))
+        if db.exec("SELECT 1 FROM {p}pv_vectors WHERE node_id = ?", (sid,)).fetchone() is None:
+            db.exec("INSERT INTO {p}pv_vectors VALUES (?, ?)", (sid, text))
+    for (f, rel, t), props in build["edges"].items():
+        if f in skip:
+            continue
+        db.exec("DELETE FROM {p}pv_edges WHERE from_id = ? AND relation = ? AND to_id = ?", (f, rel, t))
+        db.exec("INSERT INTO {p}pv_edges VALUES (?, ?, ?, ?)", (f, rel, t, json.dumps(props, sort_keys=True)))
+    db.commit()
+
+
+def edge_check(db: Db, build_edges: dict, preserved: set[str]) -> dict:
+    """Preserved edges compared by normalized key (from, relation, to) and sorted-key properties."""
+    def norm(props) -> str:
+        return json.dumps(db._decode(props) if isinstance(props, str) else props, sort_keys=True)
+
+    live = {(f, r, t): norm(p) for f, r, t, p in db.exec("SELECT * FROM {p}pv_edges").fetchall() if f in preserved}
+    built = {k: norm(v) for k, v in build_edges.items() if k[0] in preserved}
+    db.commit()
+    return {"preserved_edge_missing": sorted(k for k in live if k not in built),
+            "preserved_edge_changed": sorted(k for k in live if k in built and built[k] != live[k])}
+
+
+def run_preserve_cases(be) -> list[tuple[str, str, str]]:
+    out: list[tuple[str, str, str]] = []
+
+    def seed(name: str) -> Db:
+        db = be.open(name)
+        for stmt in PRESERVE_DDL:
+            db.exec(stmt)
+        rows = {
+            "pv_nodes": [("K-1", '{"a": 1, "b": 2}'), ("K-2", '{"a": 3}')],
+            "pv_docs": [("K-1", "law", '{"a": 1}'), ("K-1", "concept", '{"a": 1}'), ("K-2", "law", '{"a": 3}')],
+            "pv_sources": [("K-1", "kept one", 30), ("K-2", "kept two", 10), ("K-2#c0", "kept two part", 20)],
+            "pv_vectors": [("K-1", "kept one"), ("K-2", "kept two")],  # K-2#c0 has no vector.
+            "pv_edges": [("K-1", "cites", "K-2", '{"w": 1, "pack_id": "P"}')],
+        }
+        for table, values in rows.items():
+            for v in values:
+                db.exec(f"INSERT INTO {{p}}{table} VALUES ({','.join('?' * len(v))})", v)
+        db.commit()
+        return db
+
+    # The build gives the preserved rows back byte for byte, in one doc space only (the build's view).
+    build = {"nodes": {"K-1": ('{"a": 1, "b": 2}', {"law"}), "K-2": ('{"a": 3}', {"law"})},
+             "chunks": {"K-1": "kept one", "K-2": "kept two", "K-2#c0": "kept two part"},
+             "edges": {("K-1", "cites", "K-2"): {"pack_id": "P", "w": 1}}}
+    preserved = {"K-1", "K-2", "K-2#c0"}
+    ctl = seed("pvctl")
+    before = pv_snapshot(ctl)
+    ordinary_load(ctl, build, set(), 99)
+    after = pv_snapshot(ctl)
+    changed = sorted(t for t in before if before[t] != after[t])
+    out.append(("V1 control: the v3 run writes preserved rows through the loader; rows and read order change",
+                f"changed={changed}", "changed=['docs', 'edges', 'read_order', 'sources', 'vectors']"))
+    db = seed("pv")
+    before = pv_snapshot(db)
+    ordinary_load(db, build, preserved, 99)
+    out.append(("V2 v4 run skips preserved rows in node, chunk, edge and cleanup paths: rows and read order same",
+                f"same={pv_snapshot(db) == before}", "same=True"))
+    out.append(("V3 preserved edges compared by normalized key and properties: same, changed and missing",
+                f"same={edge_check(db, build['edges'], preserved)} "
+                f"changed={edge_check(db, {('K-1', 'cites', 'K-2'): {'pack_id': 'P', 'w': 2}}, preserved)['preserved_edge_changed']} "
+                f"missing={edge_check(db, {}, preserved)['preserved_edge_missing']}",
+                "same={'preserved_edge_missing': [], 'preserved_edge_changed': []} "
+                "changed=[('K-1', 'cites', 'K-2')] missing=[('K-1', 'cites', 'K-2')]"))
     return out
 
 
@@ -998,7 +1187,7 @@ def run_old_layout_case() -> tuple[str, str, str]:
     after = old_sqlite_layout_accepts(conn)
     conn.close()
     return ("P6 current product layout check: accepts packs before install, refuses it after member_gen "
-            "(old SQLite code fails closed; a kept column blocks a return to old code)",
+            "(old writes that run this check fail closed; a kept column blocks a return to old code)",
             f"before={before} after={after}", "before=True after=False")
 
 
@@ -1239,6 +1428,7 @@ def main() -> int:
         be = SqliteBackend(work)
         try:
             bad += report("sqlite-migrate", run_migration_cases(be))
+            bad += report("sqlite-preserve", run_preserve_cases(be))
             bad += report("sqlite-restore", run_restore_cases(be))
         finally:
             be.close()
@@ -1249,6 +1439,7 @@ def main() -> int:
         pg = PgBackend(args.pg_url)
         try:
             bad += report("pg-migrate", run_migration_cases(pg))
+            bad += report("pg-preserve", run_preserve_cases(pg))
             bad += report("pg-restore", run_restore_cases(pg))
         finally:
             pg.close()
