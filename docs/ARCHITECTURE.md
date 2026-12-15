@@ -218,7 +218,9 @@ ctx["hybrid"].invalidate_bm25_cache()  # → epoch를 올려 재빌드 후 atomi
 > `unicode61` 한+영)로 색인한다. 원문을 다시 쓰거나 지울 때는 FTS5 content 표의 `source_id`
 > 색인(`idx_doc_sources_fts_source_id`)으로 FTS 행을 찾아 rowid로 지운다. 원문이 없는 FTS 행은
 > `opencrab packs source-fts-orphans`가 보고하고 `--apply`가 지운다(#642,
-> `docs/issue-642-source-fts-lookup.md`). 다른 백엔드(Mongo/pgvector)는 동일 capability로 구현.
+> `docs/issue-642-source-fts-lookup.md`). 순위는 FTS5 bm25 식을 요청 팩 범위의 통계로
+> 계산하므로 범위 밖 원문이 점수와 순서를 바꾸지 않는다(#814,
+> `docs/issue-814-fts-scope-stats.md`). 다른 백엔드(Mongo/pgvector)는 동일 capability로 구현.
 > 구현은 `opencrab/stores/local_sql_doc_store.py`와 `opencrab/stores/pg_doc_store.py`를 참고한다.
 
 이 경로에서 JSON 파일 백엔드는 매 쿼리마다 `nodes.json` 전체를 파싱한다. 데이터가
@@ -777,8 +779,8 @@ SQL에서 `json_extract()`를 쓴다. upsert 경로 역시 그대로 타므로 3
 SQLite 3.45 이상에서 이 술어는 JSON5 텍스트도 통과시킨다. `json.loads()`는 그런 텍스트와
 자릿수 한도를 넘는 정수를 읽지 못한다. `keyword_search()`와 `keyword_search_per_pack()`은
 메타데이터를 읽지 못한 행만 결과에서 빼고, 뺀 건수를 경고 로그 한 줄로 남긴다(#763).
-뺀 행도 SQL의 건수 절단(`keyword_search()`의 `LIMIT`, `keyword_search_per_pack()`의 팩별
-순번 절단)에 들어가므로 결과가 요청 건수보다 적을 수 있다. 팩 증분 적재의 라이브
+뺀 행도 건수 절단(`keyword_search()`의 `limit`, `keyword_search_per_pack()`의 팩별
+절단)에 들어가므로 결과가 요청 건수보다 적을 수 있다. 팩 증분 적재의 라이브
 상태 읽기(`live_pack_state`)는 그런 행을 만나면 지금처럼 예외로 멈춘다.
 
 ---

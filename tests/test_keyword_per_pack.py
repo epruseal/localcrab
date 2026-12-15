@@ -1,9 +1,10 @@
 """#437: one-MATCH per-pack FTS probe of the content fallback.
 
-The control group is the old loop: ``keyword_search`` called once per pack.
-``keyword_search_per_pack`` and the ``_choose_by_content`` wiring must return
-the same hits and the same selection, ties included, while the doc-store
-call count stays independent of the candidate pack count.
+The control group of the hits is one ``keyword_search`` over all the
+requested packs, cut per pack (#814: one statistic for the whole call).
+The ``_choose_by_content`` wiring must make the same selection as the old
+loop (``keyword_search`` once per pack) on this data, ties included, while
+the doc-store call count stays independent of the candidate pack count.
 """
 from __future__ import annotations
 
@@ -44,11 +45,18 @@ def _seed(store: LocalSQLDocStore) -> list[str]:
 
 
 def _loop(store, query, pack_ids, limit, spaces=None):
-    out = {}
-    for pid in pack_ids:
-        hits = store.keyword_search(query, pack_ids=[pid], limit=limit, spaces=spaces)
-        if hits:
-            out[pid] = hits
+    """#814: one search over every requested pack, cut per pack.
+
+    Every pack of a per-pack call is scored with the statistics of all the
+    requested packs, so the control group is the joint search, not a search
+    per pack.
+    """
+    joint = store.keyword_search(query, pack_ids=pack_ids, limit=100_000, spaces=spaces)
+    out: dict[str, list] = {}
+    for hit in joint:
+        bucket = out.setdefault(str(hit["metadata"]["pack_id"]), [])
+        if len(bucket) < limit:
+            bucket.append(hit)
     return out
 
 
