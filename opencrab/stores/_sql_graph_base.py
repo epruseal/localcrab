@@ -102,6 +102,7 @@ PACK_ID TYPE UNIFICATION (Stage 6b Deliverable 2, user-approved: unify to
 from __future__ import annotations
 
 import abc
+import contextlib
 import hashlib
 import json
 import logging
@@ -3274,6 +3275,26 @@ class _SqlGraphStoreBase(abc.ABC):
     # issue #821: the pack index that the index-only reads below rely on.
     _PACK_INDEX_NAME = "idx_nodes_pack"
 
+    @contextlib.contextmanager
+    def _sqlite_read_snapshot(self) -> Iterator[None]:
+        """issue #821: hold one SQLite read snapshot across several SELECTs.
+
+        The guarded ``list_packs`` SQL is one statement, so its counts and
+        titles come from one committed state. The index-only form issues
+        several statements. A deferred ``BEGIN`` makes them all read the
+        state at the first read (WAL keeps that snapshot until the end).
+        A connection that is already in a transaction keeps its own one.
+        Only SQLite adopters with a ``_conn`` call this."""
+        conn = self._conn
+        if conn.in_transaction:
+            yield
+            return
+        conn.execute("BEGIN")
+        try:
+            yield
+        finally:
+            conn.execute("ROLLBACK")
+
     def _pack_index_reads_exact(self) -> bool:
         """issue #821: True when a read of ``idx_nodes_pack`` alone gives the
         same answer as the guarded SQL that ``list_packs`` and
@@ -3293,7 +3314,12 @@ class _SqlGraphStoreBase(abc.ABC):
            the strict ``json_valid(col)`` rejects.
         3. ``idx_nodes_pack`` exists with its canonical expression. Without
            it the index-only shapes would scan the table once per pack.
-        4. Every ``properties`` value is stored as TEXT. ``json_extract``
+        4. ``node_id`` alone has a unique, non-partial index (the target
+           schema's primary key). The anchor lookup reads one row by
+           ``node_id``. The legacy schema keys rows by ``(node_type,
+           node_id)``, so two anchors can share one ``node_id`` there, and
+           the lookup would also scan the table.
+        5. Every ``properties`` value is stored as TEXT. ``json_extract``
            also reads a JSONB BLOB, which ``json_valid(col, 3)`` rejects.
            Every write path in this package binds serialized TEXT, so a BLOB
            can only come from an outside writer. This store checks the
@@ -3313,6 +3339,15 @@ class _SqlGraphStoreBase(abc.ABC):
         )
         expected = "".join(f"on{table}({self._dialect.json_get('properties', 'pack_id')})".lower().split())
         if not rows or not "".join((rows[0][0] or "").lower().split()).endswith(expected):
+            return False
+        unique_node_id = self._fetch_one(
+            "SELECT 1 FROM pragma_index_list(:tbl) AS il "
+            "WHERE il.\"unique\" = 1 AND il.partial = 0 "
+            "AND (SELECT COUNT(*) FROM pragma_index_info(il.name)) = 1 "
+            "AND (SELECT ii.name FROM pragma_index_info(il.name) AS ii) = 'node_id'",
+            {"tbl": table},
+        )
+        if unique_node_id is None:
             return False
         all_text = getattr(self, "_graph_properties_all_text", None)
         if all_text is None:
@@ -3365,10 +3400,12 @@ class _SqlGraphStoreBase(abc.ABC):
                 SELECT (SELECT MIN({key}) FROM {table} INDEXED BY {idx} WHERE {key} > v.p)
                 FROM v WHERE v.p IS NOT NULL
             )
-            SELECT p, (SELECT COUNT(*) FROM {table} INDEXED BY {idx} WHERE {key} = v.p)
-            FROM v WHERE p IS NOT NULL
+            SELECT p, n FROM (
+                SELECT p, (SELECT COUNT(*) FROM {table} INDEXED BY {idx} WHERE {key} = v.p) AS n
+                FROM v WHERE p IS NOT NULL
+            ) WHERE n >= :min_nodes
             """,  # noqa: S608
-            {},
+            {"min_nodes": min_nodes},
         )
         pid = self._dialect.json_get_safe("properties", "pack_id")
         title = self._dialect.json_get_safe("properties", "title")
@@ -3376,8 +3413,6 @@ class _SqlGraphStoreBase(abc.ABC):
         desc = self._dialect.json_get_safe("properties", "description")
         rows: list[tuple[Any, int, Any, Any]] = []
         for value, node_count in groups:
-            if node_count < min_nodes:
-                continue
             if isinstance(value, str):
                 anchor = self._fetch_one(
                     f"SELECT {title}, {desc} FROM {table} WHERE node_id = :aid AND {pid} = :p",  # noqa: S608
@@ -3431,20 +3466,24 @@ class _SqlGraphStoreBase(abc.ABC):
         issue #821: on SQLite this reads only ``idx_nodes_pack`` and primary
         keys when ``_pack_index_reads_exact()`` allows it (see
         ``_list_packs_index_only``). A malformed JSON row makes that path
-        raise; this method then runs the guarded SQL once (issue #415)."""
+        raise; this method then runs the guarded SQL once (issue #415). All
+        statements of one call read one snapshot."""
         self._require_available()
-        if self._pack_index_reads_exact():
-            try:
-                return self._list_packs_index_only(min_nodes)
-            except Exception as exc:
-                if not self._is_malformed_json_error(exc):
-                    raise
-                logger.warning(
-                    "list_packs hit malformed JSON on the index-only path; "
-                    "retrying once with the guarded SQL: %s",
-                    exc,
-                )
-        return self._list_packs_guarded(min_nodes)
+        if self._dialect.name != "sqlite":
+            return self._list_packs_guarded(min_nodes)
+        with self._sqlite_read_snapshot():
+            if self._pack_index_reads_exact():
+                try:
+                    return self._list_packs_index_only(min_nodes)
+                except Exception as exc:
+                    if not self._is_malformed_json_error(exc):
+                        raise
+                    logger.warning(
+                        "list_packs hit malformed JSON on the index-only path; "
+                        "retrying once with the guarded SQL: %s",
+                        exc,
+                    )
+            return self._list_packs_guarded(min_nodes)
 
     def _list_packs_guarded(self, min_nodes: int) -> list[dict[str, Any]]:
         """The full-row ``GROUP BY`` form of ``list_packs``. It reads every
@@ -3733,13 +3772,22 @@ class _SqlGraphStoreBase(abc.ABC):
         self._require_available()
         if not pack_ids:
             return 0
+        if self._dialect.name != "sqlite":
+            return self._count_exported_nodes_scoped(sorted(set(pack_ids)), space, index_only=False)
+        # The gate and the count read one snapshot (see _sqlite_read_snapshot).
+        with self._sqlite_read_snapshot():
+            index_only = self._pack_index_reads_exact()
+            packs_sorted = sorted(set(pack_ids))
+            if index_only:
+                packs_sorted = [p for p in packs_sorted if p != ""]
+                if not packs_sorted:
+                    return 0
+            return self._count_exported_nodes_scoped(packs_sorted, space, index_only=index_only)
+
+    def _count_exported_nodes_scoped(
+        self, packs_sorted: list[str], space: str | None, *, index_only: bool
+    ) -> int:
         table = self._table("graph_nodes")
-        packs_sorted = sorted(set(pack_ids))
-        index_only = self._pack_index_reads_exact()
-        if index_only:
-            packs_sorted = [p for p in packs_sorted if p != ""]
-            if not packs_sorted:
-                return 0
 
         def build(safe: bool) -> tuple[str, dict[str, Any]]:
             if index_only and not safe:

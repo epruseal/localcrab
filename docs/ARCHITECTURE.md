@@ -400,7 +400,7 @@ def run_cypher(self, cypher: str, params=None) -> list[dict]:
 
 | 기능 | 우회 방법 |
 | --- | --- |
-| `content_pack_list` | `LocalGraphStore.list_packs()` — `idx_nodes_pack`을 건너뛰며 읽는 팩별 COUNT와 앵커 기본키 조회(#821). 동등 조건이 깨지면 SQLite GROUP BY `json_get_safe` |
+| `content_pack_list` | `LocalGraphStore.list_packs()` — SQLite GROUP BY `json_extract` |
 | `ontology_lever_simulate` | `LocalGraphStore.find_by_relations()` — 1-홉 relation 필터 |
 | `export` | `LocalGraphStore.export_nodes()` / `export_edges()` |
 | `analyse` | `LocalGraphStore.get_node_by_id()` |

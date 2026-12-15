@@ -88,7 +88,7 @@ def _seed_odd_shapes(store: LocalGraphStore) -> None:
         ("j5a", "{pack_id: 'alpha', title: 'j5',}"),
         ("j5b", "{pack_id: 'json5pack', source_package_title: 'J5 Src'}"),
         ("dataset:json5pack", "{pack_id: 'json5pack', title: 'J5 Anchor', description: 'J5 D',}"),
-        # Text that equals another pack id only after a type change.
+        # Non-ASCII pack id and source title.
         ("u1", _props(pack_id="unicode-팩", source_package_title="유니코드")),
     ]
     for row in rows:
@@ -244,7 +244,9 @@ def _issued(store: LocalGraphStore, call) -> list[tuple[str, dict[str, Any]]]:
     return [
         (sql, params)
         for sql, params in issued
-        if "sqlite_master" not in sql and "typeof(properties)" not in sql
+        if "sqlite_master" not in sql
+        and "typeof(properties)" not in sql
+        and "pragma_index_list" not in sql
     ]
 
 
@@ -432,12 +434,137 @@ def test_writes_after_read_are_visible(store):
     assert {r["pack_id"]: r["node_count"] for r in store.list_packs(0)}["fresh"] == 2
 
 
-def test_other_sqlite_error_is_not_swallowed(store, monkeypatch):
+def _fail_index_only(store: LocalGraphStore, monkeypatch, message: str) -> list[str]:
+    """Make the first index-only statement raise ``message``; the gate and
+    the guarded SQL run normally. Returns the statements that raised."""
+    raised: list[str] = []
+    orig_all, orig_one = store._fetch_all, store._fetch_one
+
+    def is_fast(sql: str) -> bool:
+        return "INDEXED BY" in sql and not raised
+
+    def fetch_all(sql, params):
+        if is_fast(sql):
+            raised.append(sql)
+            raise sqlite3.OperationalError(message)
+        return orig_all(sql, params)
+
+    def fetch_one(sql, params):
+        if is_fast(sql):
+            raised.append(sql)
+            raise sqlite3.OperationalError(message)
+        return orig_one(sql, params)
+
+    monkeypatch.setattr(store, "_fetch_all", fetch_all)
+    monkeypatch.setattr(store, "_fetch_one", fetch_one)
+    return raised
+
+
+def test_malformed_error_on_index_only_path_retries_guarded_sql(store, monkeypatch, caplog):
+    """Fault injection: the index stays, the gate is true, and the first
+    index-only statement raises the malformed-JSON error."""
     _seed_odd_shapes(store)
+    expected_packs = _current(store, monkeypatch, lambda: store.list_packs(0))
+    expected_count = _current(store, monkeypatch, lambda: store.count_exported_nodes_scoped(["alpha", ""]))
+    with monkeypatch.context() as m:
+        raised = _fail_index_only(store, m, "malformed JSON")
+        assert store.list_packs(0) == expected_packs
+        assert len(raised) == 1 and "WITH RECURSIVE" in raised[0]
+    assert "retrying once with the guarded SQL" in caplog.text
+    with monkeypatch.context() as m:
+        raised = _fail_index_only(store, m, "malformed JSON")
+        assert store.count_exported_nodes_scoped(["alpha", ""]) == expected_count
+        assert len(raised) == 1 and "COUNT(*)" in raised[0]
 
-    def boom(sql, params):
-        raise sqlite3.OperationalError("no such column: nope")
 
-    monkeypatch.setattr(store, "_fetch_all", boom)
-    with pytest.raises(sqlite3.OperationalError, match="no such column"):
-        store.list_packs(0)
+def test_other_sqlite_error_on_index_only_path_is_not_swallowed(store, monkeypatch):
+    _seed_odd_shapes(store)
+    with monkeypatch.context() as m:
+        raised = _fail_index_only(store, m, "no such column: nope")
+        with pytest.raises(sqlite3.OperationalError, match="no such column"):
+            store.list_packs(0)
+        assert len(raised) == 1
+    with monkeypatch.context() as m:
+        raised = _fail_index_only(store, m, "no such column: nope")
+        with pytest.raises(sqlite3.OperationalError, match="no such column"):
+            store.count_exported_nodes_scoped(["alpha"])
+        assert len(raised) == 1
+    # The read snapshot is closed after the error.
+    assert not store._conn.in_transaction
+
+
+def test_pack_index_with_another_expression_uses_current_sql(store):
+    store._conn.execute("DROP INDEX idx_nodes_pack")
+    store._conn.execute("CREATE INDEX idx_nodes_pack ON graph_nodes(json_extract(properties, '$.title'))")
+    store._conn.commit()
+    assert store._pack_index_reads_exact() is False
+
+
+def test_legacy_schema_uses_current_sql(monkeypatch):
+    """Legacy schema: (node_type, node_id) key, so two anchors can share one
+    node_id. The index-only anchor lookup would pick one arbitrarily."""
+    from tests.issue80_migration import FixtureHandle
+
+    with FixtureHandle.create() as fixture:
+        fixture.create_legacy()
+        fixture.seed(nodes=(
+            ("Dataset", "dataset:alpha", None, {"pack_id": "alpha", "title": "Real Title", "description": "D2"}),
+            ("Alias", "dataset:alpha", None, {"pack_id": "alpha", "title": "Alias", "description": "D1"}),
+            ("Item", "m1", None, {"pack_id": "alpha", "source_package_title": "Src"}),
+        ))
+        legacy = LocalGraphStore(str(fixture.db_path))
+        try:
+            assert legacy.schema_state == "legacy_migration_required"
+            assert legacy._pack_index_reads_exact() is False
+            new = legacy.list_packs(0)
+            old = _current(legacy, monkeypatch, lambda: legacy.list_packs(0))
+            assert new == old
+            assert new[0]["node_count"] == 3
+            assert legacy.count_exported_nodes_scoped(["alpha"]) == 3
+        finally:
+            legacy.close()
+
+
+def test_list_packs_reads_one_snapshot(store, monkeypatch, tmp_path):
+    """A write committed by another connection between the group query and
+    the anchor lookup must not mix two states in one answer."""
+    _insert(store, "m1", _props(pack_id="alpha"))
+    _insert(store, "dataset:alpha", _props(pack_id="alpha", title="Old"))
+    other = sqlite3.connect(str(tmp_path / "graph.db"))
+    orig = store._fetch_all
+    done: list[bool] = []
+
+    def fetch_all(sql, params):
+        rows = orig(sql, params)
+        if "WITH RECURSIVE" in sql and not done:
+            done.append(True)
+            other.execute(
+                "UPDATE graph_nodes SET properties = :p WHERE node_id = 'dataset:alpha'",
+                {"p": _props(pack_id="alpha", title="New")},
+            )
+            other.execute(
+                "INSERT INTO graph_nodes VALUES ('Item', 'm2', NULL, :p)", {"p": _props(pack_id="alpha")}
+            )
+            other.commit()
+        return rows
+
+    monkeypatch.setattr(store, "_fetch_all", fetch_all)
+    try:
+        rows = store.list_packs(0)
+    finally:
+        other.close()
+    assert done
+    assert [(r["node_count"], r["sample_title"]) for r in rows] == [(2, "Old")]
+    assert not store._conn.in_transaction
+    monkeypatch.undo()
+    assert [(r["node_count"], r["sample_title"]) for r in store.list_packs(0)] == [(3, "New")]
+
+
+def test_min_nodes_filter_runs_in_sql(store):
+    _seed_odd_shapes(store)
+    issued = _issued(store, lambda: store.list_packs(4))
+    groups = [p for s, p in issued if "WITH RECURSIVE" in s]
+    assert groups == [{"min_nodes": 4}]
+    # Only alpha (5 rows) passes, so only its anchor is read.
+    anchors = [p for s, p in issued if "node_id = :aid" in s]
+    assert anchors == [{"aid": "dataset:alpha", "p": "alpha"}]
