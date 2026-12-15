@@ -1926,7 +1926,15 @@ def _run_targets(
 
         status: Status
         if target.kind == "directory":
-            _copy_directory(source, destination)
+            if target.location == "delete-pack-journals":
+                # 삭제 저널의 저장(임시 파일과 교체)과 완료 정리(unlink)는 저널 잠금 아래에서
+                # 일어난다. 같은 잠금 아래에서 복사해야 열거와 복사 사이에 파일이 바뀌지 않는다(#682).
+                from opencrab.pack import delete_journal
+
+                with delete_journal.journal_lock(data_dir, timeout=timeout):
+                    _copy_directory(source, destination)
+            else:
+                _copy_directory(source, destination)
             status = "unverified"
             note = _directory_note(target, destination, source)
         else:  # opaque

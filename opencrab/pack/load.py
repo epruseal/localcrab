@@ -1514,7 +1514,7 @@ def _delete_pack_vectors(
     return chunk_vec_del, kind, vec_confirmed
 
 
-_DELETE_JOURNAL_AXES = ("node_twin_loop", "doc_node_extra_and_sources", "graph_nodes", "vectors")
+_DELETE_JOURNAL_AXES = delete_journal.JOURNAL_AXES
 
 
 def _delete_pack_pending_message(pack_name: str, journal: dict, graph, docs, vec) -> str:
@@ -2331,6 +2331,12 @@ def delete_pack(
     `resume=True` 라도 `DeletePackJournalConflict` 로 거부한다. 자동 재개는 없다.
     모든 재개는 운영자의 명시 확인을 요구한다.
 
+    **완료 정리(#682).** 한 호출이 정상 종료하면서 네 축을 모두 `done` 으로 두면 반환
+    전에 저널을 지운다(새 삭제와 재개 모두). 같은 팩의 다음 삭제는 저널 없이 시작한다.
+    축 하나라도 `done` 이 아니면 저널을 남긴다. 진입에서 읽은 저널은 모든 축이 `done`
+    이어도 위 규칙(기본 보고, 명시 재개)을 따른다. 재개 도중 죽은 저널도 모든 축이 참일
+    수 있어 완료로 접지 않는다.
+
     **소유권 인가(#434).** `sql` 은 키워드 전용 필수 인자다(등록부 `SQLStore`).
     진입에서 `require_live_data`, principal 확인, `write_gate.authorize_delete` 순으로
     건 뒤에야 잠금 파일, 저널, 스토어에 닿는다. 잠금을 잡은 뒤 저널을 읽기 전에 한 번
@@ -2717,10 +2723,19 @@ def delete_pack(
                 "벡터 축 미완(%s): 그래프 노드와 doc_sources 삭제를 보류했다. 벡터 "
                 "백엔드를 확인한 뒤 resume=True 로 다시 실행해라(#640)", pack_name)
 
-        # 저널은 여기서 자동으로 치우지 않는다. `clear_journal` 자신의 docstring이
-        # 명시하듯 "호출자가 부른다" — 이 함수가 그 호출자가 되어 완료 직후 스스로
-        # 지우면, 완료 직후 저널을 다시 읽어 축 상태를 확인하려는 코드(테스트 포함)가
-        # `load_journal` 의 `None` 을 만난다. 저널 정리는 별도 유지보수 동작으로 남긴다.
+        # 이번 호출이 정상 종료하며 모든 축을 done 으로 두었으면 저널을 지운다(#682).
+        # 남겨 두면 같은 팩의 다음 삭제가 resume 없이 언제나 Pending 으로 멈춘다.
+        # 팩 잠금 안이라 같은 팩의 다른 삭제는 중간 상태를 보지 못한다. 정리 전에
+        # 죽어 남은 완료 저널은 다음 호출이 다른 저널처럼 보고하고 resume 이 정리한다.
+        # 정리 실패는 이미 커밋된 삭제 결과를 바꾸지 않으므로 경고만 남긴다.
+        if delete_journal.is_complete(journal):
+            try:
+                delete_journal.clear_journal(
+                    data_dir, pack_name,
+                    **({"timeout": lock_timeout} if lock_timeout is not None else {}),
+                )
+            except OSError as exc:
+                log.warning("삭제 저널 정리 실패(%s): %s", pack_name, _safe_str(exc))
 
         # 백엔드 이름은 `_vec_backend` 판별 결과에서 가져온다 — 종전엔 "sqlite-vec" 고정
         # 문자열이라 chroma·pgvector 로 돌아도 sqlite-vec 라고 찍혔다(#165). kind 를 그대로
