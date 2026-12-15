@@ -13,6 +13,7 @@ tokens.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import random
 import re
@@ -412,6 +413,73 @@ def test_cache_follows_the_snapshot_under_an_open_cursor(tmp_path):
     assert _per_shape(per) == _per_shape(
         fresh.keyword_search_per_pack("alpha", pack_ids=["pa"], per_pack_limit=50))
     writer.close()
+
+
+def _swap_cached_packs(cache) -> int:
+    """Reverse the pack names of every cached row map. The rank then gives each
+    hit the pack of another source: the state of a stale cache entry."""
+    swapped = 0
+    for key, value in list(cache._entries.items()):
+        if len(value.packs) > 1:
+            cache._entries[key] = dataclasses.replace(value, packs=tuple(reversed(value.packs)))
+            swapped += 1
+    return swapped
+
+
+def test_pack_mismatch_recomputes_once_without_the_cache(tmp_path, caplog):
+    """Lead ruling: when the text read finds another pack than the rank, the store
+    drops the cache and ranks once more without it in the same snapshot. A correct
+    recompute gives the normal result."""
+    store = _store(tmp_path / "doc.db")
+    _fill(store, _corpus(3, 60))
+    if store._fts_scope_cache is None:
+        pytest.skip("no data_version token source")
+    scope = ["pa", "pb"]
+    want = _shape(store.keyword_search("alpha beta", pack_ids=scope, limit=20))
+    want_per = _per_shape(store.keyword_search_per_pack("alpha beta", pack_ids=scope,
+                                                        per_pack_limit=5))
+    assert want and _swap_cached_packs(store._fts_scope_cache) > 0
+    with caplog.at_level("WARNING", logger="opencrab.stores.local_sql_doc_store"):
+        got = _shape(store.keyword_search("alpha beta", pack_ids=scope, limit=20))
+    assert got == want
+    assert any("recompute" in r.getMessage() for r in caplog.records)
+    assert _swap_cached_packs(store._fts_scope_cache) == 0
+    store.keyword_search("alpha beta", pack_ids=scope, limit=20)
+    assert _swap_cached_packs(store._fts_scope_cache) > 0
+    got_per = _per_shape(store.keyword_search_per_pack("alpha beta", pack_ids=scope,
+                                                       per_pack_limit=5))
+    assert got_per == want_per
+
+
+def test_pack_mismatch_after_the_recompute_is_an_error(tmp_path, monkeypatch):
+    """A mismatch that the recompute without the cache does not remove is a defect.
+    The store raises after exactly one recompute and returns no text."""
+    import opencrab.stores._source_fts_rank as frank
+
+    store = _store(tmp_path / "doc.db")
+    _fill(store, _corpus(4, 60))
+    real_rank = frank.rank
+    calls = []
+
+    def wrong_pack(conn, query, scope, *, committed, open_cache=None):
+        calls.append(open_cache is not None)
+        ranked = real_rank(conn, query, scope, committed=committed, open_cache=open_cache)
+        return dataclasses.replace(ranked, packs=tuple(reversed(ranked.packs)))
+
+    monkeypatch.setattr(frank, "rank", wrong_pack)
+    with pytest.raises(RuntimeError, match="does not match the snapshot"):
+        store.keyword_search("alpha beta", pack_ids=["pa", "pb"], limit=20)
+    assert len(calls) == 2
+    assert calls[1] is False
+    conn = store._conn
+    conn.execute("BEGIN")
+    try:
+        calls.clear()
+        with pytest.raises(RuntimeError, match="does not match the snapshot"):
+            store.keyword_search_per_pack("alpha beta", pack_ids=["pa", "pb"], per_pack_limit=5)
+        assert calls == [False, False]
+    finally:
+        conn.rollback()
 
 
 def test_search_inside_a_caller_transaction_sees_uncommitted_rows(tmp_path):

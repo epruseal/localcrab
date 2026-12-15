@@ -161,6 +161,11 @@ class ScopeCache:
                 self._entries.clear()
         return _Bound(self, token)
 
+    def clear(self) -> None:
+        """Drop every value. The next query of the generation builds them again."""
+        with self._lock:
+            self._entries.clear()
+
     def _get(self, token: Hashable, key: tuple) -> Any:
         with self._lock:
             if token != self._token or key not in self._entries:

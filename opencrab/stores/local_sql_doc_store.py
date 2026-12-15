@@ -1040,30 +1040,51 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             if own:
                 conn.execute("BEGIN")
             hits = pick(_frank.rank(conn, query, scope, committed=own, open_cache=open_cache))
-            if not hits:
-                return []
-            rows = {
-                r["rid"]: r
-                for r in conn.execute(
-                    f"SELECT c.id AS rid, c.c0 AS sid, s.text AS text, s.metadata AS meta, "
-                    f"CAST(({scope.pack_expr}) AS BLOB) AS pack "
-                    f"FROM {_sfts.CONTENT} c JOIN doc_sources s ON s.source_id = c.c0 "
-                    "WHERE c.id IN (SELECT value FROM json_each(:ids))",
-                    # One JSON array bind, whatever the hit count (SQL variable limit).
-                    {"ids": "[" + ",".join(str(int(h.rowid)) for h in hits) + "]"},
-                )
-            }
-            # The rank and this read see one snapshot, so each hit row is there with
-            # the pack of the rank. Anything else is a defect; it must not return
-            # the text of a source outside the requested packs.
-            for h in hits:
-                row = rows.get(h.rowid)
-                if row is None or row["pack"] != h.pack_id.encode("utf-8", "surrogatepass"):
+            found = self._keyword_rows(conn, scope, hits)
+            if found is None:
+                # Lead ruling (#814): drop the cache and rank once more without it in
+                # the same snapshot. A second mismatch is a defect.
+                logger.warning("source FTS rank does not match the snapshot; "
+                               "recompute without the scope cache")
+                if cache is not None:
+                    cache.clear()
+                hits = pick(_frank.rank(conn, query, scope, committed=own))
+                found = self._keyword_rows(conn, scope, hits)
+                if found is None:
                     raise RuntimeError("source FTS rank does not match the snapshot")
-            return [(h, rows[h.rowid]) for h in hits]
+            return found
         finally:
             if own:
                 conn.commit()
+
+    @staticmethod
+    def _keyword_rows(
+        conn: Any, scope: _frank.Scope, hits: list[_frank.Hit]
+    ) -> list[tuple[_frank.Hit, Any]] | None:
+        """Read the text rows of ``hits``. ``None`` when a row is absent or has another pack.
+
+        The rank and this read see one snapshot, so each hit row is there with the
+        pack of the rank. A mismatch must not return the text of a source outside
+        the requested packs.
+        """
+        if not hits:
+            return []
+        rows = {
+            r["rid"]: r
+            for r in conn.execute(
+                f"SELECT c.id AS rid, c.c0 AS sid, s.text AS text, s.metadata AS meta, "
+                f"CAST(({scope.pack_expr}) AS BLOB) AS pack "
+                f"FROM {_sfts.CONTENT} c JOIN doc_sources s ON s.source_id = c.c0 "
+                "WHERE c.id IN (SELECT value FROM json_each(:ids))",
+                # One JSON array bind, whatever the hit count (SQL variable limit).
+                {"ids": "[" + ",".join(str(int(h.rowid)) for h in hits) + "]"},
+            )
+        }
+        for h in hits:
+            row = rows.get(h.rowid)
+            if row is None or row["pack"] != h.pack_id.encode("utf-8", "surrogatepass"):
+                return None
+        return [(h, rows[h.rowid]) for h in hits]
 
     def keyword_search_per_pack(
         self,
