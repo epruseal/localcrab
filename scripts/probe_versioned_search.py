@@ -14,7 +14,12 @@ the cut.
 
 Part A also checks the pinned arrival rule of section 6.5 (a corrected revision is not
 admitted, the #809 in_period value alone keeps it) and the next page rule of section 9
-(the replaced coordinates are accepted and give the same set).
+(the replaced coordinates are accepted and give the same set), and the zero-version
+first page of section 8.1 (as_of with next_offset binds the next page).
+
+The vector case also runs the retry path of section 6.1 with spaces: the predicate and
+the revision space go into the store query; a metadata space post filter and a filter
+after the cut are counterexamples.
 
 Part B also checks the memory BM25 window of section 6.3: a window cut before admission
 loses the current revision, the DB index path keeps it.
@@ -359,6 +364,37 @@ def part_a(db: DB, tag: str) -> int:
     offset_only = {"valid_at": inst}
     rows.append(("control: offset only after later records sees another set",
                  admitted(*resolve(offset_only)[::-1]) == page1, False))
+
+    # Zero-version first page (design 8.1). Pack Z has no version at the first page (head 5).
+    def has_versions(pack: str, bound: int) -> bool:
+        return bool(db.run("SELECT 1 FROM {p}versions v JOIN {p}version_states s ON s.version_id = v.version_id"
+                           " WHERE v.pack_id = ? AND s.recorded_from_seq <= ?", (pack, bound)))
+
+    def emits_as_of(time_args: bool, flag: bool, next_offset: bool, tables: bool) -> bool:
+        return tables and (time_args or flag or next_offset)
+
+    def page_z(bound: int) -> set[str]:
+        if not has_versions("Z", bound):
+            return set()  # prefix condition only: no revision row passes
+        db.run("DELETE FROM {p}qwin")
+        db.run("INSERT INTO {p}qwin VALUES ('*', ?, ?)", inst["*"])
+        return {r[0] for r in db.run(ADMIT_SQL, (bound, bound, "Z"))}
+
+    first_z = page_z(head)
+    rows.append(("zero-version first page: as_of emitted with next_offset",
+                 emits_as_of(False, has_versions("Z", head), True, True), True))
+    rows.append(("zero-version first page: no as_of without next_offset",
+                 emits_as_of(False, has_versions("Z", head), False, True), False))
+    rows.append(("deployment without version tables: no as_of", emits_as_of(False, False, True, False), False))
+    db.run("INSERT INTO {p}versions VALUES ('ver:z1', 'Lz', 'Z', 'kr', 'valid')")
+    db.run("INSERT INTO {p}result_units VALUES ('Lz', 'kr', 'Asia/Seoul')")
+    db.run("INSERT INTO {p}version_states (version_id, recorded_from_seq, content_id, valid_from_kind,"
+           " valid_to_kind) VALUES ('ver:z1', 6, 'vrev:z1', 'unbounded', 'unbounded')")
+    db.run("INSERT INTO {p}content_sources VALUES ('vrev:z1', 'vrev:z1')")
+    rows.append(("zero-version next page bound to as_of B=5 keeps the first page set",
+                 page_z(head) == first_z, True))
+    rows.append(("counterexample: next page without as_of sees the version written after page 1",
+                 page_z(head + 1) == first_z, False))
     return report(tag, rows)
 
 
@@ -526,6 +562,53 @@ def vec_leg(tmp: str) -> int:
     rows.append(("oracle holds both current revisions", admitted <= set(oracle), True))
     rows.append(("counterexample: filter after a cut of n loses the current revisions",
                  admitted <= set(naive), False))
+
+    # Retry path with spaces = [S] (design 6.1). Revision rows carry no metadata space;
+    # their space comes from the revision node. Half of the expired revisions are in T.
+    spaces = {"S"}
+    rev_space = {nid: ("T" if i % 2 else "S")
+                 for i, nid in enumerate(sorted(x for x in data if x.startswith("vrev:")))}
+    rev_space.update({"vrev:Pcur#1": "S", "vrev:Qcur#1": "S"})
+    meta_space = {nid: ("S" if i % 2 else "T")
+                  for i, nid in enumerate(sorted(x for x in data if not x.startswith("vrev:")))}
+
+    def ok_space(nid: str) -> bool:
+        if nid.startswith("vrev:"):
+            return nid in admitted and rev_space[nid] in spaces
+        return meta_space[nid] in spaces
+
+    def store_query(fetch_k: int, pred):
+        """One store query that applies the predicate before the cut (cut check plus fallback)."""
+        calls = [knn(fetch_k, p) for p in packs]
+        merged = sorted((r for c in calls for r in c), key=lambda r: r[1])
+        cut = [c[-1][1] for c in calls if len(c) >= fetch_k]
+        hits = [r for r in merged if pred(r[0])][:n]
+        if not (bool(cut) and (len(hits) < n or hits[-1][1] > min(cut))):
+            return [h[0] for h in hits]
+        ids = [nid for nid, (pack, _e) in data.items() if pack in packs and pred(nid)]
+        return [r[0] for r in conn.execute(
+            "SELECT node_id FROM v WHERE embedding MATCH ? AND k = ?"
+            " AND node_id IN (SELECT value FROM json_each(?)) ORDER BY distance",
+            (json.dumps(q), n, json.dumps(ids))).fetchall()]
+
+    oracle_s = [nid for nid, _d in sorted(
+        ((nid, _cos_dist(q, e)) for nid, (pack, e) in data.items() if pack in packs and ok_space(nid)),
+        key=lambda r: r[1])][:n]
+    normal = store_query(n, ok_space)
+    retry = store_query(3 * n, ok_space)  # retry passes the same predicate into the store query
+    rows.append(("spaces=[S] normal path equals the oracle", normal, oracle_s))
+    rows.append(("spaces=[S] retry path with the predicate in the store query equals the normal path",
+                 retry, normal))
+    rows.append(("spaces=[S] oracle holds both current revisions", admitted <= set(oracle_s), True))
+    wide = sorted((r for p in packs for r in knn(200, p)), key=lambda r: r[1])
+    by_meta = [nid for nid, _d in wide if (nid in admitted or not nid.startswith("vrev:"))
+               and meta_space.get(nid) in spaces][:n]
+    rows.append(("counterexample: retry with a metadata space post filter loses the revisions",
+                 admitted & set(by_meta), set()))
+    short = sorted((r for p in packs for r in knn(3 * n, p)), key=lambda r: r[1])
+    after_cut = [nid for nid, _d in short if ok_space(nid)][:n]
+    rows.append(("counterexample: retry that filters after its cut loses the current revisions",
+                 admitted <= set(after_cut), False))
     conn.close()
     return report("vec", rows)
 
