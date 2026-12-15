@@ -49,7 +49,7 @@
 아래는 범위 밖 데이터에 여전히 기댈 수 있는 경로다. 후속 이슈가 있는 항목은 그 번호를 적는다.
 
 - **SQLite FTS 레그(`keyword_search`, `keyword_search_per_pack`)**: FTS5 내장 `bm25()`가 표 전체의 통계를 쓴다. 팩 조건은 순위 계산 뒤의 WHERE다. 자동 선택의 콘텐츠 탐침도 이 함수를 쓰므로 `use_fts=False`인 질의의 팩 선택도 FTS 점수에 영향을 받는다. Python 재구현은 FTS 토큰화와 구절 빈도 재현이 필요해 별도 설계로 분리한다(#814). PG의 `ts_rank`와 `similarity`는 문서 하나만 본다.
-- **메모리 경로의 창**: 창(#506의 행 상한과 문자 예산)은 저장소 전체의 최근순이다. 창이 잘리면 범위 밖 최근 문서가 범위 안 문서를 창 밖으로 밀어내 결과와 통계가 바뀐다. 이때 `BM25 coverage partial rows` 경고가 붙는다. 이 경고와 `total unknown`, `missing requested pack ids`의 판정도 저장소 전체 행 수를 쓴다. 창이 잘리지 않으면 3.3절대로 범위 밖 문서와 무관하다. SQLite 문서 저장소의 기본 경로는 창이 없는 DB 색인(#541)이다(#815).
+- **메모리 경로의 창**: 창(#506의 행 상한과 문자 예산)은 저장소 전체의 최근순이다. 창이 잘리면 범위 밖 최근 문서가 범위 안 문서를 창 밖으로 밀어내 결과와 통계가 바뀐다. 이때 `BM25 coverage partial rows` 경고가 붙는다. 이 경고와 `total unknown`, `missing requested pack ids`의 판정도 저장소 전체 행 수를 쓴다. 경고 문구에는 행 수를 싣지 않지만, 경고가 붙는지 여부는 범위 밖 데이터의 양에 따라 바뀐다. 창이 잘리지 않으면 3.3절대로 범위 밖 문서와 무관하다. SQLite 문서 저장소의 기본 경로는 창이 없는 DB 색인(#541)이라 이 차이가 없다. `test_default_db_index_path_has_no_window_that_out_of_scope_rows_can_fill`이 창을 넘는 범위 밖 최신 행으로 이를 확인하고, 메모리 경로의 차이를 대조군으로 함께 본다(#815).
 - **지연 경고(`SLOW_WARNING`)**: 경고 여부는 실행 시간과 흔한 용어 판정에 달려 있다. 흔한 용어 판정과 문구의 용어 수는 색인 전체 df와 cf를 쓴다. 이 경고는 비용을 설명하고 비용은 색인 전체 크기에 비례하므로 바꾸지 않는다.
 - **서빙 검사 실패(`UNAVAILABLE_WARNING`)**: 색인 전체의 정합성 장애다.
 - **동시성과 시간 예산**: 검색 시 소진은 잠금을 기다리지 않고 시간 예산 안에서만 돈다. 다른 쓰기가 잠금을 쥐고 있거나 범위 안 pending이 예산보다 많으면 범위 안 키가 남고, 그 사실은 pending 경고로 알린다.
@@ -67,8 +67,8 @@
 
 ## 6. 시험
 
-- `tests/test_bm25_scope_stats.py`: 같은 범위 안 코퍼스를 범위 밖 비공개 팩이 있는 저장소와 없는 저장소에 넣고 DB 경로(일반, 팩별, 가지치기 강제, 전체 계산, 기본), 메모리 경로(일반, 팩별), `HybridQuery`(DB 색인과 메모리 경로, 재순위 켬과 끔, FTS 끔, 팩별 탐침)의 결과, 순서, 점수, 경고가 같은지 본다. DB 경로와 메모리 오라클의 동등, 범위 문서 0, 범위 밖에만 있는 용어, 범위가 색인 전체일 때 추가 조회 없음, 캐시 세대 교체, 같은 세대에서 범위를 바꿔 가며 읽기, 팩 순서와 중복과 빈 값, pending 경고의 범위 판정(이동, 삭제, 깨진 properties), 혼합 대기열에서 검색 범위 키의 우선 소진을 시험한다.
-- `tests/test_pack_family_585.py`: MCP `ontology_query`(팩 계열, 명시 `pack_ids`, `auto_pack`, 전체 범위)의 응답 결과와 경고가 다른 사용자의 비공개 팩 유무와 무관하게 같다.
+- `tests/test_bm25_scope_stats.py`: 같은 범위 안 코퍼스를 범위 밖 비공개 팩이 있는 저장소와 없는 저장소에 넣고 DB 경로(일반, 팩별, 가지치기 강제, 전체 계산, 기본), 메모리 경로(일반, 팩별), `HybridQuery`(DB 색인과 메모리 경로, 재순위 켬과 끔, FTS 끔, 팩별 탐침)의 결과, 순서, 점수, 경고가 같은지 본다. DB 경로와 메모리 오라클의 동등, 범위 문서 0, 범위 밖에만 있는 용어, 범위가 색인 전체일 때 추가 조회 없음, 캐시 세대 교체, 같은 세대에서 범위를 바꿔 가며 읽기, 팩 순서와 중복과 빈 값, pending 경고의 범위 판정(이동, 삭제, 깨진 properties), 혼합 대기열에서 검색 범위 키의 우선 소진, MATCH 집합 수가 전역 df와 다를 때의 어휘 표 재계산, 창을 넘는 범위 밖 최신 행에도 DB 색인 경로가 같은 결과를 내는지를 시험한다.
+- `tests/test_pack_family_585.py`: MCP `ontology_query`(팩 계열, 명시 `pack_ids`, `auto_pack`, 전체 범위)의 응답 결과와 경고가 다른 사용자의 비공개 팩 유무와 무관하게 같다. 이 고정 데이터는 팩마다 노드가 하나라 변경 전 코드에서도 통과한다. 범위 밖 통계의 구별은 위 시험이 맡는다. `auto_pack`의 FTS 탐침 차이는 #814의 범위다.
 - 기존 오라클 시험(`tests/test_node_bm25_index.py`, `tests/test_node_bm25_prune.py`, `tests/test_node_bm25_cache.py`, `tests/test_bm25_pack_buckets.py`, `tests/test_bm25_fingerprint.py`)은 2절의 범위 규칙과 팩별 계약으로 바꿨다.
 
 재현: `python -m pytest tests/test_bm25_scope_stats.py tests/test_pack_family_585.py -q`.

@@ -485,3 +485,40 @@ def test_hybrid_query_ignores_an_out_of_scope_pack(tmp_path, monkeypatch, db_ind
     finally:
         hq_with.shutdown_bm25()
         hq_without.shutdown_bm25()
+
+
+def test_default_db_index_path_has_no_window_that_out_of_scope_rows_can_fill(
+    tmp_path, monkeypatch
+):
+    """The memory window is a residual (#815). The default SQLite path has no window.
+
+    The out-of-scope rows are newer than every in-scope row and outnumber the window.
+    The memory path loses the in-scope rows (control). The DB index path does not.
+    """
+    import opencrab.ontology.query as query_mod
+
+    monkeypatch.setattr(query_mod, "_BM25_NODE_LIMIT", 100)
+    with_secret, without = _twins(tmp_path, 3, n_secret=120)
+    q, scope = "qxalpha steel beam", ["pa", "pb"]
+
+    def ask(db_index):
+        monkeypatch.setenv("OPENCRAB_BM25_DB_INDEX", db_index)
+        out = []
+        for store in (with_secret, without):
+            hq = _hybrid(store)
+            try:
+                res = hq.query(q, pack_ids=scope, limit=8, use_fts=False, use_rerank=False)
+                out.append(([r.to_dict() for r in res.results], res.warnings))
+            finally:
+                hq.shutdown_bm25()
+        return out
+
+    (got, got_w), (want, want_w) = ask("1")
+    assert want, "no result; the comparison would be vacuous"
+    assert got == want and got_w == want_w
+    # Control: the windowed memory path does depend on the out-of-scope rows.
+    (mem_got, mem_w), (mem_want, _) = ask("0")
+    assert mem_got != mem_want
+    partial = [w for w in mem_w if "BM25 coverage partial rows" in w]
+    # The text names no row count, so it carries no number about other packs.
+    assert partial and not any(ch.isdigit() for w in partial for ch in w.replace("BM25", ""))
