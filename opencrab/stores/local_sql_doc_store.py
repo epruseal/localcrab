@@ -918,13 +918,14 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         filters the results but not the statistics. Equal scores keep FTS
         rowid order.
 
-        ``spaces`` (issue #52): strict space-membership filter pushed into
-        the SQL WHERE clause (``json_extract(s.metadata, '$.space')``, via
-        ``self._dialect.json_get`` — the same extractor the graph store's
-        pack filter uses), not a Python post-filter.
+        ``spaces`` (issue #52): strict space-membership filter. Since #814 it
+        is a SQL condition (``self._dialect.json_get_safe`` on
+        ``s.metadata``, '$.space') on the matched in-scope rows, before the
+        ``limit`` cut.
 
-        PACK FILTER (issue #147 §3.6, rewritten from a Python post-filter to
-        SQL): the OLD implementation lazily imported
+        PACK FILTER (issue #147 §3.6; #814 moved it into the row map): a row
+        is in scope when ``json_truthy_text(s.metadata, 'pack_id')`` equals a
+        requested pack id, compared as bytes. History: the OLD implementation lazily imported
         ``opencrab.ontology.pack_provenance.matches_pack_filter`` inside this
         method, applied it AFTER an overfetch (``max(1, limit) * 5`` rows),
         and treated an import failure as "no filter" (``matches_pack_filter
@@ -932,12 +933,8 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         top of a filter (``matches_pack_filter``/``infer_pack_id``) that
         also inferred ``pack_id`` from ``source_path``/``source_id`` regex
         matches, which is spoofable by anything that can set its own
-        metadata. Both are gone: the predicate is now
-        ``json_truthy_text(s.metadata,'pack_id') IN <array bind>`` (via
-        ``self._dialect.in_string_array`` -- ``_sql_dialect.py``), pushed
-        into the SAME WHERE clause as ``spaces``, ahead of ``LIMIT`` -- so
-        the ``* 5`` overfetch is also gone: every row that reaches ``LIMIT``
-        already matched every filter, nothing needs a second Python pass.
+        metadata. Both are gone, and so is the ``* 5`` overfetch: every row
+        that reaches the ``limit`` cut already matched every filter.
 
         ``pack_ids`` has NO DEFAULT (every authorized caller must supply a
         concrete scope) -- empty ``pack_ids`` returns ``[]`` WITHOUT
@@ -969,11 +966,11 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         results, unnoticed" swallow issue #147 §3.4(c) closes for the
         vector/graph legs.
 
-        UNREADABLE METADATA (#763): the WHERE clause can select a row whose
+        UNREADABLE METADATA (#763): the rank can select a row whose
         metadata ``json.loads`` cannot decode, for example JSON5 text. The
         method skips such a row and returns the other hits. It logs one
         warning with the skip count. A skipped row still counts against the
-        SQL ``LIMIT``, so the method can return fewer than ``limit`` hits.
+        ``limit`` cut, so the method can return fewer than ``limit`` hits.
         """
         if not self._available or not self._fts_ok:
             return []
@@ -1048,13 +1045,21 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             rows = {
                 r["rid"]: r
                 for r in conn.execute(
-                    f"SELECT c.id AS rid, c.c0 AS sid, s.text AS text, s.metadata AS meta "
+                    f"SELECT c.id AS rid, c.c0 AS sid, s.text AS text, s.metadata AS meta, "
+                    f"CAST(({scope.pack_expr}) AS BLOB) AS pack "
                     f"FROM {_sfts.CONTENT} c JOIN doc_sources s ON s.source_id = c.c0 "
                     "WHERE c.id IN (SELECT value FROM json_each(:ids))",
                     # One JSON array bind, whatever the hit count (SQL variable limit).
                     {"ids": "[" + ",".join(str(int(h.rowid)) for h in hits) + "]"},
                 )
             }
+            # The rank and this read see one snapshot, so each hit row is there with
+            # the pack of the rank. Anything else is a defect; it must not return
+            # the text of a source outside the requested packs.
+            for h in hits:
+                row = rows.get(h.rowid)
+                if row is None or row["pack"] != h.pack_id.encode("utf-8", "surrogatepass"):
+                    raise RuntimeError("source FTS rank does not match the snapshot")
             return [(h, rows[h.rowid]) for h in hits]
         finally:
             if own:

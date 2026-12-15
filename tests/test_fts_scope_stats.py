@@ -326,6 +326,94 @@ def test_missing_docsize_row_is_an_error(tmp_path):
         store.keyword_search_per_pack("beta", pack_ids=["pa"], per_pack_limit=3)
 
 
+def test_missing_docsize_rows_inside_a_caller_transaction_are_an_error(tmp_path):
+    """With every docsize row gone, the search raises; it does not see an empty table."""
+    store = _store(tmp_path / "doc.db")
+    _fill(store, [("a", "alpha beta", {"pack_id": "pa"}), ("b", "beta", {"pack_id": "pa"})])
+    conn = store._conn
+    conn.execute("BEGIN")
+    try:
+        conn.execute("DELETE FROM doc_sources_fts_docsize")
+        with pytest.raises(RuntimeError, match="docsize"):
+            store.keyword_search("beta", pack_ids=["pa"])
+    finally:
+        conn.rollback()
+
+
+def test_pack_id_that_is_not_utf8_outside_the_scope(tmp_path):
+    """A pack id with a lone surrogate (not valid UTF-8 in the database) does not stop
+    a search of other packs, and its source stays out of the result."""
+    rows = [("a", "alpha beta", {"pack_id": "pa"}), ("b", "alpha", {"pack_id": "pb"})]
+    store = _store(tmp_path / "doc.db")
+    _fill(store, rows)
+    try:
+        store.upsert_source("bad", "alpha alpha", {"pack_id": "\ud800"})
+    except (UnicodeError, ValueError, sqlite3.Error):
+        pytest.skip("the store refuses a lone surrogate in the pack id")
+    plain = _store(tmp_path / "plain.db")
+    _fill(plain, rows)
+    for scope in (["pa"], ["pa", "pb"]):
+        assert _shape(store.keyword_search("alpha", pack_ids=scope, limit=50)) == \
+            _shape(plain.keyword_search("alpha", pack_ids=scope, limit=50)), scope
+        assert _per_shape(store.keyword_search_per_pack("alpha", pack_ids=scope, per_pack_limit=5)) \
+            == _per_shape(plain.keyword_search_per_pack("alpha", pack_ids=scope, per_pack_limit=5))
+
+
+def test_row_map_matches_the_sql_join():
+    """The row map has the text rows of the SQL join: NULL does not match NULL and
+    duplicate FTS rows count per row. A non-text id matches nothing (product writes
+    bind text). An older schema allows a NULL source id, so the table has no NOT NULL."""
+    from opencrab.stores import _source_fts_rank as frank
+    from opencrab.stores._source_fts_sqlite import FTS_DDL
+    from opencrab.stores._sql_dialect import SQLITE
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE doc_sources(source_id TEXT PRIMARY KEY, text TEXT, metadata TEXT)")
+    conn.execute(FTS_DDL)
+    meta = '{"pack_id": "pa"}'
+    for sid in (None, "a", "7", b"x"):
+        conn.execute("INSERT INTO doc_sources VALUES (?, 'alpha', ?)", (sid, meta))
+    for sid in (None, "a", "a", 7, b"x", b"a", "orphan"):
+        conn.execute("INSERT INTO doc_sources_fts(source_id, text) VALUES (?, 'alpha')", (sid,))
+    pack_expr = SQLITE.json_truthy_text("s.metadata", "pack_id")
+    want = [r[0] for r in conn.execute(
+        "SELECT c.id FROM doc_sources_fts_content c JOIN doc_sources s ON s.source_id = c.c0 "
+        "WHERE typeof(c.c0) = 'text' AND typeof(s.source_id) = 'text' ORDER BY c.id")]
+    got = frank._all_rows(conn, pack_expr)
+    assert got.rowids.tolist() == want == [2, 3]
+
+
+def test_cache_follows_the_snapshot_under_an_open_cursor(tmp_path):
+    """An open cursor keeps an old snapshot on the connection while the version token
+    is new. A row map from that snapshot must not serve a later, newer snapshot:
+    the reused FTS rowid now belongs to a source of another pack."""
+    rows = [("a", "alpha beta", {"pack_id": "pa"}), ("b", "beta", {"pack_id": "pa"}),
+            ("c", "gamma", {"pack_id": "pa"})]
+    path = tmp_path / "doc.db"
+    store = _store(path)
+    _fill(store, rows + [("last", "alpha alpha", {"pack_id": "pa"})])
+    if store._fts_scope_cache is None:
+        pytest.skip("no data_version token source")
+    conn = store._conn
+    cursor = conn.execute("SELECT source_id FROM doc_sources")
+    assert cursor.fetchone() is not None
+    writer = _store(path)
+    writer.delete_sources_with_state(["last"])
+    writer.upsert_source("other", "alpha alpha", {"pack_id": "pb"})
+    store.keyword_search("alpha", pack_ids=["pa"], limit=50)
+    store.keyword_search_per_pack("alpha", pack_ids=["pa"], per_pack_limit=50)
+    cursor.close()
+    fresh = _store(tmp_path / "fresh.db")
+    _fill(fresh, rows + [("other", "alpha alpha", {"pack_id": "pb"})])
+    got = store.keyword_search("alpha", pack_ids=["pa"], limit=50)
+    assert all(hit["source_id"] != "other" for hit in got)
+    assert _shape(got) == _shape(fresh.keyword_search("alpha", pack_ids=["pa"], limit=50))
+    per = store.keyword_search_per_pack("alpha", pack_ids=["pa"], per_pack_limit=50)
+    assert _per_shape(per) == _per_shape(
+        fresh.keyword_search_per_pack("alpha", pack_ids=["pa"], per_pack_limit=50))
+    writer.close()
+
+
 def test_search_inside_a_caller_transaction_sees_uncommitted_rows(tmp_path):
     """The FTS5 averages record keeps the old totals until commit. A search inside
     the caller's transaction must use the rows that the transaction sees."""

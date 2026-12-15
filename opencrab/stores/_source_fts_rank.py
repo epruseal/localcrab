@@ -51,6 +51,8 @@ DOCSIZE = f"{FTS}_docsize"
 DATA = f"{FTS}_data"
 # FTS5 keeps the row count and the token total of each column in this record.
 _AVERAGES_ID = 1
+# FTS5 keeps its segment structure, with a write counter, in this record.
+_STRUCTURE_ID = 10
 
 
 @dataclass(frozen=True)
@@ -128,8 +130,9 @@ _EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), ())
 class ScopeCache:
     """In-process cache of ``ScopeRows`` for one database version.
 
-    Keys: ``("all", pack_expr)`` holds every row with a source, and
-    ``("rows", key)`` holds the rows of one requested pack set.
+    Keys: ``("all", pack_expr, mark)`` holds every row with a source, and
+    ``("rows", key, mark)`` holds the rows of one requested pack set. ``mark``
+    is the ``_snapshot_mark`` of the snapshot that built the value.
 
     One cache per store. A value is valid only for the version token that the
     store read before its snapshot and confirmed after the first read in it
@@ -250,6 +253,20 @@ def _whole_totals(conn: sqlite3.Connection, *, committed: bool) -> tuple[int, in
     return n_rows, tokens
 
 
+def _snapshot_mark(conn: sqlite3.Connection) -> tuple:
+    """The FTS5 averages and structure records of the snapshot.
+
+    FTS5 rewrites the structure record at every commit that changes the FTS
+    table, also for a delete or an update of the unindexed column. Every
+    product write of ``doc_sources`` also writes the FTS row of the source. So
+    an equal mark means an equal row map.
+    """
+    return tuple(conn.execute(
+        f"SELECT id, block FROM {DATA} WHERE id IN (?, ?) ORDER BY id",
+        (_AVERAGES_ID, _STRUCTURE_ID),
+    ).fetchall())
+
+
 def _all_rows(conn: sqlite3.Connection, pack_expr: str) -> ScopeRows:
     """Every FTS row that has a source, with its length and the pack of its source.
 
@@ -259,18 +276,25 @@ def _all_rows(conn: sqlite3.Connection, pack_expr: str) -> ScopeRows:
     three plain scans, because a SQL join with one index lookup per row is
     slower at a large row count. The result serves every pack set of one
     snapshot.
+
+    Source ids and pack ids come back as bytes (``_key_bytes``). SQLite
+    compares text by bytes too, and a value that is not valid UTF-8, such as a
+    pack id outside the scope, then cannot stop the search. A NULL source id
+    matches nothing, as in the SQL join; see ``_key_bytes`` for other types.
     """
     packs: dict[Any, int] = {}
     source_pack = {
         sid: packs.setdefault(pack_id, len(packs))
-        for sid, pack_id in conn.execute(f"SELECT s.source_id, {pack_expr} FROM doc_sources s")
+        for sid, pack_id in conn.execute(
+            f"SELECT {_key_bytes('s.source_id')}, CAST(({pack_expr}) AS BLOB) FROM doc_sources s")
+        if sid is not None
     }
     sizes = dict(conn.execute(f"SELECT id, sz FROM {DOCSIZE}"))
     rowids: list[int] = []
     lengths: list[int] = []
     pack_index: list[int] = []
-    for rowid, sid in conn.execute(f"SELECT id, c0 FROM {CONTENT} ORDER BY id"):
-        pack = source_pack.get(sid)
+    for rowid, sid in conn.execute(f"SELECT id, {_key_bytes('c0')} FROM {CONTENT} ORDER BY id"):
+        pack = source_pack.get(sid) if sid is not None else None
         if pack is None:
             continue
         sz = sizes.get(rowid)
@@ -288,13 +312,28 @@ def _all_rows(conn: sqlite3.Connection, pack_expr: str) -> ScopeRows:
     )
 
 
+def _key_bytes(column: str) -> str:
+    """SQL that reads a text join key as bytes, and any other value as NULL.
+
+    Product writes bind source ids as text on both sides. Text equals text in
+    SQLite when the bytes are equal, so the text rows join as in SQL. A
+    non-text id (only a manual write makes one) matches nothing here.
+    """
+    return f"CASE WHEN typeof({column}) = 'text' THEN CAST({column} AS BLOB) END"
+
+
 def _select(rows: ScopeRows, key: tuple[str, ...]) -> ScopeRows:
-    """The rows of ``rows`` whose pack id is one of ``key``."""
-    wanted = set(key)
-    chosen = np.asarray([i for i, p in enumerate(rows.packs) if p in wanted], dtype=np.int64)
+    """The rows of ``rows`` whose pack id is one of ``key``.
+
+    ``rows.packs`` holds pack ids as bytes. The result names each requested
+    pack by its ``key`` string and every other pack by ``None``.
+    """
+    wanted = {p.encode("utf-8", "surrogatepass"): p for p in key}
+    names = tuple(wanted.get(p) if p is not None else None for p in rows.packs)
+    chosen = np.asarray([i for i, p in enumerate(names) if p is not None], dtype=np.int64)
     mask = np.isin(rows.pack_index, chosen)
     lengths = rows.lengths[mask]
-    return ScopeRows(rows.rowids[mask], lengths, rows.pack_index[mask], rows.packs,
+    return ScopeRows(rows.rowids[mask], lengths, rows.pack_index[mask], names,
                      int(lengths.sum()))
 
 
@@ -347,15 +386,20 @@ def rank(
     quoted = phrases(query)
     if not quoted:
         return _EMPTY
+    # The first read pins the snapshot. Its mark is part of every cache key, so a
+    # cached value serves only the snapshot state that built it, even when the
+    # version token and this snapshot disagree (a statement that an open cursor
+    # keeps on the connection holds an older snapshot).
+    mark = _snapshot_mark(conn) if committed else None
     n_whole, tokens_whole = _whole_totals(conn, committed=committed)
-    if n_whole <= 0 or tokens_whole <= 0:
-        return _EMPTY
-    cache = open_cache() if open_cache is not None else None
-    in_scope: ScopeRows = _cached(cache, ("rows", scope.key), lambda: _select(
-        _cached(cache, ("all", scope.pack_expr), lambda: _all_rows(conn, scope.pack_expr)),
+    cache = open_cache() if open_cache is not None and mark is not None else None
+    # The row map comes before the empty-table exit, so a missing docsize row
+    # raises even when the docsize table is empty.
+    in_scope: ScopeRows = _cached(cache, ("rows", scope.key, mark), lambda: _select(
+        _cached(cache, ("all", scope.pack_expr, mark), lambda: _all_rows(conn, scope.pack_expr)),
         scope.key))
     n_scope = len(in_scope.rowids)
-    if n_scope <= 0 or in_scope.tokens <= 0:
+    if n_whole <= 0 or tokens_whole <= 0 or n_scope <= 0 or in_scope.tokens <= 0:
         return _EMPTY
 
     avgdl_whole = float(tokens_whole) / float(n_whole)

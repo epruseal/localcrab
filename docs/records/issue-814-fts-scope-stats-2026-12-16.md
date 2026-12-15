@@ -9,7 +9,7 @@
 - 질의: `common3`과 `common6`은 거의 모든 원문에 나오는 단어 3개와 6개다. `mid_rare`는 중간 빈도 단어와 희귀 단어, `rare`는 희귀 단어 하나다.
 - 범위: `scope4`(p0~p3), `small1`(p1), `all`(모든 팩).
 - 측정: 경우마다 새 저장소에서 6번 부른다. `first`는 첫 호출(범위 캐시 비어 있음, 페이지 캐시 따뜻함), `median`은 나머지 5번의 중앙값이다. `search`는 `keyword_search(limit=20)`, `per_pack`은 `keyword_search_per_pack(per_pack_limit=50)`이다. base는 이 변경 전 main이다.
-- 재현: `bench_fts.py build <트리> <db>` 뒤 `bench_fts.py measure <트리> <db> 1 <out.json>`. 스크립트는 이슈 코멘트에 있다.
+- 재현: `bench_fts.py build <트리> <db>` 뒤 `bench_fts.py measure <트리> <db> 1 <out.json>`. 스크립트(`bench_fts.py`)는 #814 이슈 코멘트에 있다. 큰 벌은 `BENCH_DOCS=230000`으로 만들었다.
 
 단위는 ms이며 `first / median`이다.
 
