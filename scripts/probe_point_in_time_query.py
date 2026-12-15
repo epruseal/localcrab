@@ -29,6 +29,7 @@ Each case prints "ok" or "MISMATCH". Any MISMATCH gives exit code 1.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import sqlite3
@@ -327,13 +328,94 @@ def part_a() -> int:
     latest_loaded = max(first_seq, key=first_seq.get)
     rows.append(("reference on corrected A and B picks", classify([A2, B2], day_window("2026-07-15"))[1], ("A",)))
     rows.append(("counterexample: latest first-recorded version picks", latest_loaded, "B"))
-    # Round 2, finding 7: the answer for bound 0 and a negative bound.
-    rows.append(("bound 0 renders known_at", render_known(0, MIN_US), (None, "before_first_record")))
-    rows.append(("control: bound 1 renders known_at", render_known(1, day("2026-03-01")),
+    # Round 2 and 3, finding 7: the response known_at on the three paths to B = 0.
+    given = "2026-01-01T00:00:00+09:00"
+    now = us(datetime(2026, 12, 15, 9, 0, tzinfo=SEOUL))
+    rows.append(("known_seq 0 renders known_at", render_known("seq", 0, MIN_US), (None, "seq")))
+    rows.append(("given known_at before the first record keeps the given value",
+                 render_known("given", 0, MIN_US, given=given), (given, "given")))
+    rows.append(("omitted known_at on an empty store keeps now_r",
+                 render_known("current", 0, MIN_US, now=now), (plain_render(now), "current")))
+    rows.append(("control: known_seq 1 renders known_at", render_known("seq", 1, day("2026-03-01")),
                  ("2026-02-28T15:00:00+00:00", "seq")))
     rows.append(("negative known_seq", check_known_seq(-1), "invalid_known_seq"))
     rows.append(("counterexample: plain conversion of the seq 0 time", plain_render(MIN_US), "OverflowError"))
+    # Round 3, finding 3: as_of row keys resume at every boundary.
+    rows += row_key_cases()
+    # Round 3, finding 10: the boundary object of tied ends comes from the first version id.
+    Ta = V("T-b", val("2026-01-01"), ("value", day("2026-03-01")), end_kind="repealed")
+    Tb = V("T-a", val("2026-01-01"), ("uncertain", day("2026-02-01"), day("2026-03-01")), end_kind="repealed")
+    rows.append(("tied ends report the boundary of the first version id", tie_representative([Ta, Tb]), "T-a"))
     return report("status", rows)
+
+
+def as_of_rows(units):
+    """Rows of one as_of page in output order, each with its design 6.3 key.
+
+    units: list of (unit_key, unit_evidence, candidates); candidates are
+    (version_id, evidence, edges) and edges are (relation, to_id, jurisdictions).
+    """
+    rows = []
+    for unit, unit_ev, cands in units:
+        rows.append(((unit, 0), ("unit", unit)))
+        for vid, purpose, ordinal in unit_ev:
+            rows.append(((unit, 1, vid, purpose, ordinal), ("unit_evidence", vid, purpose, ordinal)))
+        for vid, evidence, edges in cands:
+            rows.append(((unit, 2, vid, 0), ("candidate", vid)))
+            for purpose, ordinal in evidence:
+                rows.append(((unit, 2, vid, 1, purpose, ordinal), ("evidence", vid, purpose, ordinal)))
+            for relation, to_id, jurisdictions in edges:
+                for j in jurisdictions:
+                    rows.append(((unit, 2, vid, 2, relation, to_id, j), ("edge", vid, relation, to_id, j)))
+    return rows
+
+
+def resume_all(rows, key_of, limit=1):
+    """Page through rows in output order. Each page starts after the last cursor key."""
+    out, last = [], None
+    while True:
+        page = [r for r in rows if last is None or key_of(r) > last][:limit]
+        if not page:
+            return [r[1] for r in out]
+        out += page
+        last = key_of(page[-1])
+
+
+def row_key_cases():
+    units = [
+        (("law:1", "kr"), [("ver:x", "end", 0)], [
+            ("ver:a", [("basis", 0), ("condition", 0)], [("cites", "law:9", ["kr", "us"])]),
+            ("ver:b", [("basis", 0)], [("cites", "law:8", ["kr"]), ("refers", "vrev:1", [None])]),
+        ]),
+        (("law:2", "kr"), [], [("ver:c", [], [])]),
+    ]
+    rows = as_of_rows(units)
+    expected = [r[1] for r in rows]
+
+    def fixed(r):
+        return tuple("" if p is None else p for p in r[0])
+
+    def kind_first(r):
+        # Round 2 cursor key: unit key, then the row kind, then the row's own key.
+        kind = {"unit": 0, "unit_evidence": 1, "candidate": 2, "evidence": 3, "edge": 4}[r[1][0]]
+        return (r[0][0], kind) + tuple("" if p is None else p for p in r[1][1:])
+
+    lost = [r for r in expected if r not in resume_all(rows, kind_first)]
+    return [
+        ("as_of output order equals the row key order", [r[1] for r in sorted(rows, key=fixed)], expected),
+        ("as_of resume at every row boundary equals one read", resume_all(rows, fixed), expected),
+        ("as_of resume with page size 3 equals one read", resume_all(rows, fixed, limit=3), expected),
+        ("counterexample: unit key then row kind loses the second candidate", ("candidate", "ver:b") in lost, True),
+    ]
+
+
+def tie_representative(ended):
+    def upper(b):
+        return b[1] if b[0] == "value" else b[2]
+
+    last = max(upper(v["end"]) for v in ended)
+    tied = [v for v in ended if upper(v["end"]) == last]
+    return min(tied, key=lambda v: v["name"].encode())["name"]
 
 
 def unit_window(text: str) -> tuple[int, int]:
@@ -349,10 +431,14 @@ def unit_window(text: str) -> tuple[int, int]:
     return us(dt), us(dt + step)
 
 
-def render_known(seq: int, recorded_us: int):
-    """Response known_at for a bound given by known_seq (design 5.3)."""
+def render_known(path: str, seq: int, recorded_us: int, *, given=None, now=None):
+    """Response known_at and its source on the three paths (design 5.3 step 2)."""
+    if path == "given":
+        return given, "given"
+    if path == "current":
+        return plain_render(now), "current"
     if seq == 0:
-        return None, "before_first_record"
+        return None, "seq"
     return plain_render(recorded_us), "seq"
 
 
@@ -376,7 +462,8 @@ DDL = [
     " axis_kind TEXT NOT NULL, first_recorded_seq BIGINT NOT NULL, jurisdiction TEXT)",
     "CREATE TABLE {s}packs (pack_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, visibility TEXT NOT NULL,"
     " status TEXT NOT NULL, incarnation BIGINT NOT NULL, member_gen BIGINT NOT NULL)",
-    "CREATE TABLE {s}logical_targets (logical_id TEXT PRIMARY KEY, first_recorded_seq BIGINT NOT NULL)",
+    "CREATE TABLE {s}logical_targets (logical_id TEXT PRIMARY KEY, pack_id TEXT NOT NULL, axis_kind TEXT NOT NULL,"
+    " first_recorded_seq BIGINT NOT NULL)",
     "CREATE TABLE {s}result_units (logical_id TEXT NOT NULL, jurisdiction TEXT NOT NULL,"
     " PRIMARY KEY (logical_id, jurisdiction))",
     "CREATE TABLE {s}version_states (version_id TEXT NOT NULL, recorded_from_seq BIGINT NOT NULL,"
@@ -439,8 +526,8 @@ class Writer:
             "INSERT INTO {p}version_states (version_id, recorded_from_seq, event_kind, event_us, event_end_us)"
             " VALUES (?, ?, ?, ?, ?)", (vid, seq, kind, ev_from, ev_to))
 
-    def valid(self, seq, vid, logical, pack, kind, f, hi=None):
-        self.db.run(INSERT_VERSION, (vid, logical, pack, "valid", seq, "kr"))
+    def valid(self, seq, vid, logical, pack, kind, f, hi=None, jurisdiction="kr"):
+        self.db.run(INSERT_VERSION, (vid, logical, pack, "valid", seq, jurisdiction))
         self.db.run(
             "INSERT INTO {p}version_states (version_id, recorded_from_seq, valid_from_kind, valid_from_us,"
             " valid_from_hi_us) VALUES (?, ?, ?, ?, ?)", (vid, seq, kind, f, hi))
@@ -697,14 +784,39 @@ def move(db: DB, w: Writer, vid: str, src: str, dst: str):
     db.commit()
 
 
-def checked_walk(db: DB, bound: int, packs, *, check=True, between=None):
-    """Event walk whose cursor stores the pack generations (design 9.1)."""
-    gens = pack_gens(db, packs)
+FAMILIES = {"fam-ab": ["pa", "pb"], "fam-none": []}
+
+
+def readable(db: DB, caller: str):
+    sql = ("SELECT pack_id FROM {p}packs WHERE status = 'ready' AND (owner_id = ? OR visibility <> 'private')"
+           " ORDER BY pack_id")
+    return [r[0] for r in db.run(sql, (caller,))]
+
+
+def resolve_scope(db: DB, caller: str, pack_ids=None, family=None):
+    """Design 5.4: the pack_selection union rule, then the permission predicate in the same transaction."""
+    members = FAMILIES[family] if family is not None else []
+    requested = list(pack_ids or []) + members
+    if family is not None and not requested:
+        return []
+    scope = readable(db, caller)
+    return scope if not requested else [p for p in scope if p in requested]
+
+
+def scope_digest(db: DB, packs) -> str:
+    """Cursor value for the pack set (design 9.1): one digest, not the list."""
+    return hashlib.sha256(repr(pack_gens(db, packs) if packs else []).encode()).hexdigest()
+
+
+def checked_walk(db: DB, bound: int, caller: str, *, pack_ids=None, family=None, check=True, between=None):
+    """Event walk whose cursor stores the scope digest and rebuilds the scope on each page (design 9.2)."""
+    packs = resolve_scope(db, caller, pack_ids, family)
+    digest = scope_digest(db, packs)
     out, after, pages = [], None, 0
     while True:
-        if check and pack_gens(db, packs) != gens:
+        if check and scope_digest(db, resolve_scope(db, caller, pack_ids, family)) != digest:
             return "cursor_stale:pack_changed"
-        page = timeline_page(db, "event", bound, packs, after=after, limit=2)
+        page = timeline_page(db, "event", bound, packs, after=after, limit=2) if packs else []
         pages += 1
         if not page:
             return out
@@ -718,36 +830,50 @@ def units_at(db: DB, logical: str, bound: int, packs):
     """Result units of a logical id at B, from versions first recorded at or before B (design 6.3)."""
     marks = ",".join(db.ph for _ in packs)
     sql = (f"SELECT DISTINCT jurisdiction FROM {db.p}versions WHERE logical_id = {db.ph}"
-           f" AND first_recorded_seq <= {db.ph} AND pack_id IN ({marks}) ORDER BY jurisdiction")
+           f" AND axis_kind = 'valid' AND first_recorded_seq <= {db.ph} AND pack_id IN ({marks})"
+           f" ORDER BY jurisdiction")
     return [r[0] for r in db.run(sql, [logical, bound] + list(packs))]
 
 
-def target_at(db: DB, logical: str, bound: int, packs):
-    row = db.run("SELECT first_recorded_seq FROM {p}logical_targets WHERE logical_id = ?", (logical,))
-    if not row:
-        return ("not_found",)
-    if row[0][0] > bound:
-        return ("not_applicable",)
-    return ("units", tuple(units_at(db, logical, bound, packs)))
-
-
-def direct_at(db: DB, vid: str, bound: int, packs):
+def lookup(db: DB, logical: str, bound: int, packs):
+    """as_of rows for one direct logical id (design 6.4)."""
+    if not packs:
+        return [("not_found", None)]
     marks = ",".join(db.ph for _ in packs)
-    sql = (f"SELECT jurisdiction FROM {db.p}versions WHERE version_id = {db.ph}"
-           f" AND first_recorded_seq <= {db.ph} AND pack_id IN ({marks})")
-    row = db.run(sql, [vid, bound] + list(packs))
-    return ("unit", row[0][0]) if row else ("not_recorded", None)
+    row = db.run(f"SELECT axis_kind FROM {db.p}logical_targets WHERE logical_id = {db.ph} AND pack_id IN ({marks})",
+                 [logical] + list(packs))
+    if not row:
+        return [("not_found", None)]
+    if row[0][0] == "event":
+        return [("not_applicable", None)]
+    units = units_at(db, logical, bound, packs)
+    return [("unit", j) for j in units] if units else [("not_recorded", None)]
 
 
-def scoped_versions(db: DB, caller: str, family):
-    """One statement: the family list and the full read permission (design 5.4)."""
-    if not family:
+def list_units(db: DB, bound: int, packs):
+    """as_of list units: valid-axis versions first recorded at or before B (design 6.4)."""
+    if not packs:
         return []
-    marks = ",".join(db.ph for _ in family)
+    marks = ",".join(db.ph for _ in packs)
+    sql = (f"SELECT DISTINCT logical_id COLLATE {db.coll} AS lid, jurisdiction COLLATE {db.coll} AS jur"
+           f" FROM {db.p}versions WHERE axis_kind = 'valid'"
+           f" AND first_recorded_seq <= {db.ph} AND pack_id IN ({marks}) ORDER BY lid, jur")
+    return [tuple(r) for r in db.run(sql, [bound] + list(packs))]
+
+
+def scoped_versions(db: DB, caller: str, packs):
+    """One statement: the requested packs and the full read permission (design 5.4)."""
+    marks = ",".join(db.ph for _ in packs)
     sql = (f"SELECT v.version_id FROM {db.p}versions v JOIN {db.p}packs p ON p.pack_id = v.pack_id"
            f" WHERE v.pack_id IN ({marks}) AND p.status = 'ready'"
            f" AND (p.owner_id = {db.ph} OR p.visibility <> 'private') ORDER BY v.version_id")
-    return [r[0] for r in db.run(sql, list(family) + [caller])]
+    return [r[0] for r in db.run(sql, list(packs) + [caller])]
+
+
+def set_visibility(db: DB, pack: str, visibility: str):
+    db.begin()
+    db.run("UPDATE {p}packs SET visibility = ? WHERE pack_id = ?", (visibility, pack))
+    db.commit()
 
 
 def scope_checks(db: DB, w: Writer, t, minute, outputs):
@@ -756,8 +882,8 @@ def scope_checks(db: DB, w: Writer, t, minute, outputs):
     rows.append(("known_at before the first record resolves to B 0",
                  resolve_bound(db, day("2026-01-01")), 0))
     rows.append(("timeline total at B 0", timeline_total(db, "event", 0, ["pk"]), 0))
-    rows.append(("B 0 response known_at", render_known(0, db.run("SELECT recorded_us FROM {p}record_tx WHERE seq = 0")[0][0]),
-                 (None, "before_first_record")))
+    seq0_us = db.run("SELECT recorded_us FROM {p}record_tx WHERE seq = 0")[0][0]
+    rows.append(("known_seq 0 response known_at", render_known("seq", 0, seq0_us), (None, "seq")))
     first_us = db.run("SELECT recorded_us FROM {p}record_tx WHERE seq = 1")[0][0]
     rows.append(("control: known_at at the first record resolves to B 1", resolve_bound(db, first_us), 1))
     # Finding 2: pack moves between pages.
@@ -774,57 +900,91 @@ def scope_checks(db: DB, w: Writer, t, minute, outputs):
         w.event(s, vid, "evt:" + vid, "pd", t("12:50") + i * minute, t("12:50") + (i + 1) * minute)
     db.commit()
     Bm = w.seq
+    stale = "cursor_stale:pack_changed"
     control = walk(db, "event", Bm, ["pa"], limit=100)
     rows.append(("move control list", control, ["ver:m1", "ver:m2", "ver:m3", "ver:m4"]))
-    rows.append(("control: checked walk without a move equals control", checked_walk(db, Bm, ["pa"]), control))
-    lost = checked_walk(db, Bm, ["pa"], check=False, between=lambda: move(db, w, "ver:m3", "pa", "pb"))
+    rows.append(("control: checked walk without a move equals control",
+                 checked_walk(db, Bm, "u1", pack_ids=["pa"]), control))
+    lost = checked_walk(db, Bm, "u1", pack_ids=["pa"], check=False,
+                        between=lambda: move(db, w, "ver:m3", "pa", "pb"))
     outputs["move_lost"] = lost
     rows.append(("counterexample: unchecked walk across a move loses the moved row", lost,
                  ["ver:m1", "ver:m2", "ver:m4"]))
-    rows.append(("reverse move between pages gives cursor_stale on the source",
-                 checked_walk(db, Bm, ["pa"], between=lambda: move(db, w, "ver:m3", "pb", "pa")),
-                 "cursor_stale:pack_changed"))
-    rows.append(("restart after the reverse move equals control", checked_walk(db, w.seq, ["pa"]), control))
-    rows.append(("move into the target pack gives cursor_stale on the target",
-                 checked_walk(db, w.seq, ["pb"], between=lambda: move(db, w, "ver:m4", "pa", "pb")),
-                 "cursor_stale:pack_changed"))
+    rows.append(("move back into the walked pack gives cursor_stale",
+                 checked_walk(db, Bm, "u1", pack_ids=["pa"], between=lambda: move(db, w, "ver:m3", "pb", "pa")),
+                 stale))
+    rows.append(("restart after the reverse move equals control",
+                 checked_walk(db, w.seq, "u1", pack_ids=["pa"]), control))
+    rows.append(("move out of the walked pack gives cursor_stale",
+                 checked_walk(db, w.seq, "u1", pack_ids=["pa"], between=lambda: move(db, w, "ver:m4", "pa", "pb")),
+                 stale))
+    rows.append(("move into another walked pack gives cursor_stale",
+                 checked_walk(db, w.seq, "u1", pack_ids=["pb"], between=lambda: move(db, w, "ver:m1", "pa", "pb")),
+                 stale))
     rows.append(("control: pack outside the move keeps its cursor",
-                 checked_walk(db, w.seq, ["pd"], between=lambda: move(db, w, "ver:m4", "pb", "pa")),
+                 checked_walk(db, w.seq, "u1", pack_ids=["pd"], between=lambda: move(db, w, "ver:m1", "pb", "pa")),
                  ["ver:d1", "ver:d2", "ver:d3"]))
-    # Finding 3: result units fixed at B.
+    rows.append(("widened read scope gives cursor_stale",
+                 checked_walk(db, w.seq, "u1", between=lambda: set_visibility(db, "pp", "public")), stale))
+    set_visibility(db, "pp", "private")
+    rows.append(("narrowed read scope gives cursor_stale",
+                 checked_walk(db, w.seq, "u2", pack_ids=["pp", "pd"], between=lambda: set_visibility(db, "pd", "private")),
+                 stale))
+    set_visibility(db, "pd", "public")
+    # Finding 3 and 5: result units fixed at B, from valid-axis versions only.
+    day0 = day("2026-01-01")
     db.begin()
     s = w.tx()
-    db.run("INSERT INTO {p}logical_targets VALUES (?, ?)", ("law:9", s))
+    db.run("INSERT INTO {p}logical_targets VALUES (?, ?, ?, ?)", ("law:9", "pa", "valid", s))
     db.run("INSERT INTO {p}result_units VALUES (?, ?)", ("law:9", "kr"))
-    w.event(s, "ver:j0", "law:9", "pa", t("13:00"), t("13:00") + minute, jurisdiction="kr")
+    w.valid(s, "ver:j0", "law:9", "pa", "value", day0, jurisdiction="kr")
+    db.run("INSERT INTO {p}logical_targets VALUES (?, ?, ?, ?)", ("evt:z", "pa", "event", s))
+    w.event(s, "ver:z0", "evt:z", "pa", t("13:00"), t("13:00") + minute)
     db.commit()
     Bu = w.seq
     db.begin()
     s = w.tx()
-    w.event(s, "ver:j1", "law:9", "pa", t("13:10"), t("13:10") + minute, jurisdiction="us")
+    w.valid(s, "ver:j1", "law:9", "pa", "value", day0, jurisdiction="us")
     db.run("INSERT INTO {p}result_units VALUES (?, ?)", ("law:9", "us"))
-    db.run("INSERT INTO {p}logical_targets VALUES (?, ?)", ("law:10", s))
+    db.run("INSERT INTO {p}logical_targets VALUES (?, ?, ?, ?)", ("law:10", "pa", "valid", s))
     db.run("INSERT INTO {p}result_units VALUES (?, ?)", ("law:10", "kr"))
-    w.event(s, "ver:k0", "law:10", "pa", t("13:20"), t("13:20") + minute, jurisdiction="kr")
+    w.valid(s, "ver:k0", "law:10", "pa", "value", day0, jurisdiction="kr")
     db.commit()
     now = w.seq
-    units_bu = units_at(db, "law:9", Bu, ["pa"])
+    units_bu = lookup(db, "law:9", Bu, ["pa"])
     outputs["units_bu"] = units_bu
-    rows.append(("units at B before the new jurisdiction", units_bu, ["kr"]))
+    rows.append(("units at B before the new jurisdiction", units_bu, [("unit", "kr")]))
     current = [r[0] for r in db.run("SELECT jurisdiction FROM {p}result_units WHERE logical_id = ?"
                                     " ORDER BY jurisdiction", ("law:9",))]
-    rows.append(("counterexample: current result_units at the old B differ", current == units_bu, False))
-    rows.append(("control: units at the newest B", units_at(db, "law:9", now, ["pa"]), ["kr", "us"]))
-    rows.append(("logical target first recorded after B", target_at(db, "law:10", Bu, ["pa"]), ("not_applicable",)))
-    rows.append(("control: the same target at the newest B", target_at(db, "law:10", now, ["pa"]), ("units", ("kr",))))
-    rows.append(("unknown logical target", target_at(db, "law:404", now, ["pa"]), ("not_found",)))
-    rows.append(("direct id first recorded after B", direct_at(db, "ver:j1", Bu, ["pa"]), ("not_recorded", None)))
-    rows.append(("control: the same direct id at the newest B", direct_at(db, "ver:j1", now, ["pa"]), ("unit", "us")))
-    # Finding 4: empty family and permission in the same statement.
-    rows.append(("empty family reads nothing", scoped_versions(db, "u1", []), []))
+    rows.append(("counterexample: current result_units at the old B differ", current, ["kr", "us"]))
+    rows.append(("control: units at the newest B", lookup(db, "law:9", now, ["pa"]),
+                 [("unit", "kr"), ("unit", "us")]))
+    rows.append(("logical target created after B is not_recorded without jurisdiction",
+                 lookup(db, "law:10", Bu, ["pa"]), [("not_recorded", None)]))
+    rows.append(("control: the same target at the newest B", lookup(db, "law:10", now, ["pa"]), [("unit", "kr")]))
+    rows.append(("unknown logical target", lookup(db, "law:404", now, ["pa"]), [("not_found", None)]))
+    rows.append(("event target is not_applicable", lookup(db, "evt:z", now, ["pa"]), [("not_applicable", None)]))
+    rows.append(("target outside the scope is not_found", lookup(db, "law:9", now, ["pd"]), [("not_found", None)]))
+    listed = list_units(db, now, ["pa"])
+    outputs["listed"] = listed
+    rows.append(("as_of list has valid-axis units only, in byte order", listed,
+                 [("law:10", "kr"), ("law:9", "kr"), ("law:9", "us")]))
+    rows.append(("as_of list at the old B", list_units(db, Bu, ["pa"]), [("law:9", "kr")]))
+    # Finding 4 and 9: the pack_selection union rule and permission in the same statement.
+    rows.append(("empty family alone is the empty scope", resolve_scope(db, "u1", family="fam-none"), []))
+    rows.append(("empty scope lists nothing", list_units(db, now, resolve_scope(db, "u1", family="fam-none")), []))
+    rows.append(("empty scope gives one not_found per direct id",
+                 [lookup(db, x, now, resolve_scope(db, "u1", family="fam-none")) for x in ("law:9", "law:10")],
+                 [[("not_found", None)], [("not_found", None)]]))
+    rows.append(("empty family with pack_ids reads the pack_ids",
+                 resolve_scope(db, "u1", pack_ids=["pb"], family="fam-none"), ["pb"]))
+    rows.append(("family members are read", resolve_scope(db, "u1", family="fam-ab"), ["pa", "pb"]))
+    rows.append(("no request reads every readable pack", resolve_scope(db, "u1"), ["pa", "pb", "pd"]))
+    rows.append(("requested private pack of another owner is dropped",
+                 resolve_scope(db, "u1", pack_ids=["pb", "pp"]), ["pb"]))
     scoped = scoped_versions(db, "u1", ["pb", "pp"])
     outputs["scoped"] = scoped
-    rows.append(("private pack of another owner is not read", "ver:p1" in scoped, False))
+    rows.append(("permission join drops the private pack rows", "ver:p1" in scoped, False))
     rows.append(("control: owner reads the private pack", "ver:p1" in scoped_versions(db, "u2", ["pp"]), True))
     return rows
 
