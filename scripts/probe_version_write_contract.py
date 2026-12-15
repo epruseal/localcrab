@@ -6,6 +6,11 @@ the version writer while its own transaction has taken a sequence from the
 clock row and has not yet written the record_tx row. A row trigger checks
 this marker. The probe uses stand-in tables. It does not open a product store.
 
+The probe also checks reference rules with counterexamples and controls:
+the state decision of section 8.2, the fork copy refusal of section 11.3
+(on both databases), and the local date-time rule of section 7.3.
+Rows named "round2" show the old rule on the same counterexample.
+
 SQLite cases run in a new temporary directory. With --pg-url the probe also
 runs the PostgreSQL cases in a new schema and drops the schema at the end.
 Each case prints "ok" or "MISMATCH". Any MISMATCH gives exit code 1.
@@ -113,7 +118,217 @@ def sqlite_cases(path: str) -> list[tuple[str, str, str]]:
     return rows
 
 
+# --- State decision (section 8.2) -------------------------------------------
+
+CONFLICT = "version_state_conflict"
+REQUIRED = "version_precondition_required"
+
+
+def decide(op: str, expected, state: dict, digest: str | None = None) -> str:
+    """Reference decision of section 8.2.
+
+    state["kind"] is "absent", "current" or "retracted". A current state has
+    "epoch", "seq" (recorded_from_seq) and "digest". A retracted state has
+    "epoch", "last_seq" (recorded_from_seq of the last state) and
+    "retracted_seq" (recorded_to_seq of the last state).
+    """
+    kind = state["kind"]
+    if op == "record" and kind == "current" and digest == state["digest"]:
+        return "unchanged"
+    if expected is None:
+        return "recorded" if op == "record" and kind == "absent" else REQUIRED
+    if expected == "absent":
+        return "recorded" if op == "record" and kind == "absent" else CONFLICT
+    if expected.get("epoch") != state.get("epoch"):
+        return CONFLICT
+    if op == "record":
+        if "recorded_from_seq" in expected:
+            ok = kind == "current" and expected["recorded_from_seq"] == state["seq"]
+            return "corrected" if ok else CONFLICT
+        ok = kind == "retracted" and expected.get("retracted_seq") == state["retracted_seq"]
+        return "recorded" if ok else CONFLICT
+    if "recorded_from_seq" not in expected:
+        return CONFLICT
+    n = expected["recorded_from_seq"]
+    if kind == "current" and n == state["seq"]:
+        return "retracted"
+    if kind == "retracted" and n == state["last_seq"]:
+        return "unchanged"
+    return CONFLICT
+
+
+def decide_round2(op: str, expected, state: dict, digest: str | None = None) -> str:
+    """The round 2 text, kept to show that the counterexamples are real."""
+    kind = state["kind"]
+    if op == "record" and kind == "current" and digest == state["digest"]:
+        return "unchanged"
+    if expected is None:
+        return "recorded" if op == "record" and kind == "absent" else REQUIRED
+    stored = "absent" if kind == "absent" else (
+        {"epoch": state["epoch"], "recorded_from_seq": state["seq"]} if kind == "current"
+        else {"epoch": state["epoch"], "retracted_seq": state["retracted_seq"]}
+    )
+    if expected != stored:
+        return CONFLICT
+    if op == "retract":
+        return "retracted"
+    return {"absent": "recorded", "current": "corrected", "retracted": "recorded"}[kind]
+
+
+def state_cases() -> list[tuple[str, str, str]]:
+    absent = {"kind": "absent"}
+    cur = {"kind": "current", "epoch": "e1", "seq": 7, "digest": "d2"}
+    ret = {"kind": "retracted", "epoch": "e1", "last_seq": 7, "retracted_seq": 9}
+    at7 = {"epoch": "e1", "recorded_from_seq": 7}
+    at5 = {"epoch": "e1", "recorded_from_seq": 5}
+    rows = [
+        # Normal controls.
+        ("first record, no expected", decide("record", None, absent, "d1"), "recorded"),
+        ("first record, absent", decide("record", "absent", absent, "d1"), "recorded"),
+        ("correction with current seq", decide("record", at7, cur, "d3"), "corrected"),
+        ("retract with current seq", decide("retract", at7, cur), "retracted"),
+        ("retract retry after lost reply", decide("retract", at7, ret), "unchanged"),
+        ("restore with retracted seq", decide("record", {"epoch": "e1", "retracted_seq": 9}, ret, "d2"), "recorded"),
+        # Counterexamples of round 2, blocking item 1.
+        ("same digest retry with absent", decide("record", "absent", cur, "d2"), "unchanged"),
+        ("same digest retry with old seq", decide("record", at5, cur, "d2"), "unchanged"),
+        ("same digest retry, no expected", decide("record", None, cur, "d2"), "unchanged"),
+        ("retract on absent with absent", decide("retract", "absent", absent), CONFLICT),
+        ("retract on retracted with retracted_seq",
+         decide("retract", {"epoch": "e1", "retracted_seq": 9}, ret), CONFLICT),
+        ("retract with seq closed by correction", decide("retract", at5, cur), CONFLICT),
+        ("retract on absent, no expected", decide("retract", None, absent), REQUIRED),
+        ("other epoch", decide("record", {"epoch": "e0", "recorded_from_seq": 7}, cur, "d3"), CONFLICT),
+        # Different digest stays refused.
+        ("old first record, no expected", decide("record", None, cur, "d1"), REQUIRED),
+        ("old first record, absent", decide("record", "absent", cur, "d1"), CONFLICT),
+        ("old correction", decide("record", at5, cur, "d1"), CONFLICT),
+        ("old first record after retract", decide("record", None, ret, "d1"), REQUIRED),
+        # The round 2 text on the same counterexamples.
+        ("round2 text: retract on absent with absent", decide_round2("retract", "absent", absent), "retracted"),
+        ("round2 text: retract on retracted with retracted_seq",
+         decide_round2("retract", {"epoch": "e1", "retracted_seq": 9}, ret), "retracted"),
+    ]
+    return rows
+
+
+# --- Fork copy re-ingest (section 11.3) -------------------------------------
+
+FORK_FORBIDDEN = "fork_copy_reingest_forbidden"
+
+
+def fork_cases(conn, ph: str, table: str) -> list[tuple[str, str, str]]:
+    """Run the fork copy refusal on stand-in rows. ph is the paramstyle mark."""
+    cur = conn.cursor()
+    cur.execute(f"CREATE TABLE {table} (logical_id TEXT PRIMARY KEY, pack_id TEXT NOT NULL, forked_from_id TEXT)")
+
+    def count(pack):
+        cur.execute(f"SELECT count(*) FROM {table} WHERE pack_id = {ph}", (pack,))
+        return cur.fetchone()[0]
+
+    def ingest(pack, eid, fork_check=True):
+        if fork_check:
+            cur.execute(f"SELECT 1 FROM {table} WHERE pack_id = {ph} AND forked_from_id = {ph}", (pack, eid))
+            if cur.fetchone():
+                return FORK_FORBIDDEN
+        cur.execute(f"SELECT pack_id FROM {table} WHERE logical_id = {ph}", (eid,))
+        owner = cur.fetchone()
+        if owner:
+            return "unchanged" if owner[0] == pack else "owner_conflict"
+        cur.execute(f"INSERT INTO {table} VALUES ({ph}, {ph}, NULL)", (eid, pack))
+        return "recorded"
+
+    e = "evt:e1"
+    rows = [("original pack records E", ingest("A", e), "recorded")]
+    cur.execute(f"INSERT INTO {table} VALUES ({ph}, 'F', {ph})", (e + "~s1", e))
+    before = count("F")
+    rows.append(("fork pack re-ingest of E, original alive", ingest("F", e), FORK_FORBIDDEN))
+    rows.append(("control: original pack re-ingest of E", ingest("A", e), "unchanged"))
+    cur.execute(f"DELETE FROM {table} WHERE pack_id = 'A'")
+    rows.append(("fork pack re-ingest of E, original deleted", ingest("F", e), FORK_FORBIDDEN))
+    rows.append(("fork pack target count unchanged", str(count("F")), str(before)))
+    rows.append(("control: other pack records new event", ingest("C", "evt:e2"), "recorded"))
+    rows.append(("control: fork pack records new event", ingest("F", "evt:e3"), "recorded"))
+    rows.append(("round2 rule: fork pack re-ingest after delete", ingest("F", e, fork_check=False), "recorded"))
+    cur.execute(f"SELECT count(*) FROM {table} WHERE logical_id = {ph} OR forked_from_id = {ph}", (e, e))
+    rows.append(("round2 rule leaves E and its fork copy together", str(cur.fetchone()[0]), "2"))
+    cur.close()
+    return rows
+
+
+# --- Local date-time (section 7.3) ------------------------------------------
+
+
+def resolve_local(text: str, zone: str):
+    """Return (result, attrs). The value takes zone only when it has no offset."""
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
+
+    value = datetime.fromisoformat(text)
+    if value.tzinfo is not None:
+        return "accepted", {"time_zone_source": {"kind": "value"}}
+    tz = ZoneInfo(zone)
+    instants = []
+    back = []
+    for fold in (0, 1):
+        utc = value.replace(tzinfo=tz, fold=fold).astimezone(UTC)
+        instants.append(utc)
+        back.append(utc.astimezone(tz).replace(tzinfo=None) == value)
+    if instants[0] == instants[1] and back[0]:
+        return "accepted", {"time_zone_source": {"kind": "source_declaration", "name": tz.key}}
+    if back[0] and back[1]:
+        return "time_zone_ambiguous", None
+    if not back[0] and not back[1]:
+        return "time_nonexistent", None
+    return "unexpected", None
+
+
+def resolve_round2(text: str, zone: str) -> str:
+    """The round 2 rule: attach the zone with no check."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    datetime.fromisoformat(text).replace(tzinfo=ZoneInfo(zone))
+    return "accepted"
+
+
+def time_cases() -> list[tuple[str, str, str]]:
+    ny = "America/New_York"
+    ok, attrs = resolve_local("2026-03-08T12:00", ny)
+    rows = [
+        ("fold: 2026-11-01T01:30 New York", resolve_local("2026-11-01T01:30", ny)[0], "time_zone_ambiguous"),
+        ("gap: 2026-03-08T02:30 New York", resolve_local("2026-03-08T02:30", ny)[0], "time_nonexistent"),
+        ("gap at midnight: 2026-09-06T00:00 Santiago",
+         resolve_local("2026-09-06T00:00", "America/Santiago")[0], "time_nonexistent"),
+        ("control: 2026-03-08T12:00 New York", ok, "accepted"),
+        ("control: IANA name kept", (attrs or {}).get("time_zone_source", {}).get("name", ""), ny),
+        ("control: 2026-03-08T02:30 Seoul", resolve_local("2026-03-08T02:30", "Asia/Seoul")[0], "accepted"),
+        ("control: fold time with offset", resolve_local("2026-11-01T01:30-04:00", ny)[0], "accepted"),
+        ("round2 rule: fold time", resolve_round2("2026-11-01T01:30", ny), "accepted"),
+        ("round2 rule: gap time", resolve_round2("2026-03-08T02:30", ny), "accepted"),
+    ]
+    return rows
+
+
 # --- PostgreSQL -------------------------------------------------------------
+
+
+def pg_fork_cases(url: str) -> int:
+    import psycopg2
+
+    schema = f"probe808f_{os.getpid()}_{os.urandom(4).hex()}"
+    conn = psycopg2.connect(url)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"CREATE SCHEMA {schema}")
+        rows = fork_cases(conn, "%s", f"{schema}.logical_targets")
+    finally:
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM information_schema.schemata WHERE schema_name = %s", (schema,))
+            print("pg fork schema left after rollback:", cur.fetchone()[0])
+        conn.close()
+    return report("pg-fork", rows)
 
 
 def pg_cases(url: str) -> int:
@@ -255,10 +470,18 @@ def main() -> int:
     try:
         print("sqlite", sqlite3.sqlite_version)
         bad = report("sqlite-reserve", sqlite_cases(os.path.join(work, "cases.db")))
+        fork_db = sqlite3.connect(os.path.join(work, "fork.db"))
+        try:
+            bad += report("sqlite-fork", fork_cases(fork_db, "?", "logical_targets"))
+        finally:
+            fork_db.close()
     finally:
         shutil.rmtree(work)
+    bad += report("state", state_cases())
+    bad += report("time", time_cases())
     if args.pg_url:
         bad += pg_cases(args.pg_url)
+        bad += pg_fork_cases(args.pg_url)
     print("mismatches:", bad)
     return 1 if bad else 0
 
