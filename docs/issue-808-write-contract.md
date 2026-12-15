@@ -60,7 +60,7 @@
 - W-01. 판본 쓰기 입구는 하나다. 모든 판본 표 쓰기는 판본 쓰기 함수(가칭 `record_versions`)를 거친다. MCP, REST, CLI, 팩 적재기는 이 함수를 부르는 얇은 어댑터다(7절).
 - W-02. 기존 쓰기 경로(빌더, `write_source`, 청크 적재기, 추출, 승격)는 판본 입력을 받지 않는다. 시간 인자를 기존 `ontology_add_node`나 `pack_ingest`에 더하지 않는다. 추출 모델이 낸 날짜는 판본 시간 축에 들어갈 길이 없다(7.6절).
 - W-03. 판본 구분은 입력의 판본 키가 정한다. 같은 판본 키의 다른 내용은 그 판본의 내용 정정이고, 다른 `version_key`는 새 판본이다. 서버는 내용 비교로 새 판본인지 정정인지 추측하지 않는다(8절).
-- W-04. 쓰기 단위는 판본 상태를 선언하는 항목의 묶음이다. 같은 상태 재입력은 아무것도 쓰지 않는다. 같은 digest의 재입력은 `expected`와 무관하게 무쓰기 성공이다. 현재 상태나 철회 상태를 바꾸는 항목은 기대 상태(`expected`)를 함께 보낸다. 재시도는 처음 묶음을 그대로 다시 보낸다. 이것이 T-42의 멱등 키와 정정 충돌 검사다(8.2절).
+- W-04. 쓰기 단위는 판본 상태를 선언하는 항목의 묶음이다. 같은 상태 재입력은 아무것도 쓰지 않는다. 한 묶음에는 판본 키 하나에 항목 하나만 둔다. 같은 `epoch` 안에서 같은 digest의 재입력은 `expected` 형태와 무관하게 무쓰기 성공이다. 현재 상태나 철회 상태를 바꾸는 항목은 기대 상태(`expected`)를 함께 보낸다. 재시도는 처음 묶음을 그대로 다시 보낸다. 이것이 T-42의 멱등 키와 정정 충돌 검사다(8.2절).
 - W-05. 철회는 명시적 항목으로만 한다. 이번 입력에 판본이 없다는 사실은 철회가 아니다. 증분 마감, 재적재, 정리 도구는 판본 이력을 닫거나 지우지 않는다(10절).
 - W-06. 판본 쓰기 묶음 하나는 트랜잭션 하나다. 그래프 노드, 노드 문서, 엣지, 벡터, 원문, 판본 표, `record_tx`가 함께 확정되거나 함께 되돌아간다. 임베딩은 트랜잭션 전에 계산한다(9.1절).
 - W-07. 판본이 소유하는 행의 id 접두사 `ver:`, `vrev:`, `evt:`는 예약한다. 예약 id의 행은 판본 쓰기 트랜잭션만 만든다. 판정은 같은 트랜잭션의 기록 표식(시계 행을 올렸고 `record_tx` 행을 아직 넣지 않음)으로 한다. 그래서 기존 적재기와 판본 쓰기는 같은 새 id를 두고 경쟁하지 않는다. 이것이 #807 N2의 복수 id 잠금 순서 문제의 답이다(9.3절).
@@ -105,7 +105,7 @@
 |---|---|
 | `pack_id` | 쓰기 대상 팩 하나(S-08). 기존 `resolve_write_pack`과 `authorize`를 거친다 |
 | `sources` | 출처 키별 선언. 지금은 `time_zone`(IANA 이름) 하나다(T-11) |
-| `items` | 항목 목록. 순서는 결과 보고의 순서일 뿐 의미가 없다 |
+| `items` | 항목 목록. 순서는 결과 보고의 순서일 뿐 의미가 없다. 판본 키 하나에 항목 하나만 둔다(8.2절 1번) |
 | `dry_run` | 참이면 쓰지 않고 항목마다 현재 상태와 예상 결과를 낸다(8.3절) |
 
 항목 하나는 판본 하나의 목표 상태를 선언한다. 작업 종류는 `op`이고 `record`와 `retract` 둘이다.
@@ -243,7 +243,12 @@
 
 판정은 쓰기 트랜잭션 안에서 잠금을 쥔 뒤에 한다(9.2절). 아래 두 표가 모든 조합이다. 표에 없는 조합은 없다.
 
-`record` 항목은 먼저 무쓰기 성공을 본다. 현재 상태가 있고 후보 `state_digest`가 그 값과 같으면 `expected`가 무엇이든(없음, `"absent"`, 옛 순번 포함) `unchanged`다. 쓸 것이 없으므로 덮어쓰기도 없다. 그 밖의 경우는 아래 표다.
+판정 순서는 아래와 같다.
+
+1. 묶음 검사: 서버가 계산한 판본 키(판본 id)가 묶음 안에서 둘 이상이면 상태를 읽기 전에 묶음 전체를 `version_duplicate_in_batch`로 거부한다. `op`와 내용이 같아도 같다. 그래서 같은 판본의 상충 항목(기록과 철회, 서로 다른 정정)이 항목 순서에 따라 다른 결과를 내지 않고, 재시도가 첫 실행과 다른 판정을 받지 않는다.
+2. epoch 검사: 순번형 `expected`(`recorded_from_seq` 또는 `retracted_seq`)의 `epoch`가 저장소의 현재 기록선과 다르면 digest를 보기 전에 `version_state_conflict`다. 미등록 판본에 순번형 `expected`를 보낸 경우도 충돌이다.
+3. 무쓰기 성공: `record` 항목은 현재 상태가 있고 후보 `state_digest`가 그 값과 같으면 `unchanged`다. 이때 `expected`는 없음, `"absent"`, 같은 `epoch`의 옛 순번 가운데 무엇이어도 된다. 쓸 것이 없으므로 덮어쓰기도 없다.
+4. 그 밖의 경우는 아래 표다.
 
 | `record`의 `expected` | 미등록 | 현재(다른 digest) | 철회 |
 |---|---|---|---|
@@ -260,22 +265,22 @@
 | `"absent"` 또는 `retracted_seq` | `version_state_conflict` | `version_state_conflict` | `version_state_conflict` |
 | `{epoch, recorded_from_seq: N}` | `version_state_conflict` | 현재가 `N`이면 철회 `retracted`, 아니면 `version_state_conflict` | 상태 `N`이 마지막 상태이고 철회로 닫혔으면 `unchanged`(같은 철회의 재시도), 아니면 `version_state_conflict` |
 
-"철회로 닫힘"은 그 상태의 `recorded_to_seq` 순번에 같은 판본의 새 상태가 없다는 뜻이다. 정정으로 닫힌 상태는 같은 순번에 새 상태가 있으므로 구분된다. `epoch`가 다르면 모든 칸이 `version_state_conflict`다. `version_state_conflict`는 지금 저장 상태(미등록, 현재의 `epoch`와 `recorded_from_seq`와 `state_digest`, 철회의 `epoch`와 `retracted_seq`)를 알린다.
+"철회로 닫힘"은 그 상태의 `recorded_to_seq` 순번에 같은 판본의 새 상태가 없다는 뜻이다. 정정으로 닫힌 상태는 같은 순번에 새 상태가 있으므로 구분된다. 두 표는 2번 epoch 검사를 통과한 항목에만 쓴다. `version_state_conflict`는 지금 저장 상태(미등록, 현재의 `epoch`와 `recorded_from_seq`와 `state_digest`, 철회의 `epoch`와 `retracted_seq`)를 알린다.
 
 이 판정이 주는 성질은 아래와 같다.
 
 - 같은 묶음의 재시도는 안전하다. 확정된 `record` 항목은 무쓰기 성공으로 `unchanged`, 확정된 `retract` 항목은 철회 칸의 `unchanged`다. 확정되지 않은 항목은 처음과 같은 판정을 받는다. 확정 결과를 모르는 연결 끊김 뒤에도 같다. `"absent"`를 적은 첫 기록의 응답을 잃어도 재시도는 `unchanged`다.
 - 늦게 도착한 옛 요청이 뒤의 정정이나 철회를 덮어쓰지 않는다. 내용이 다른 옛 첫 기록 요청은 `version_precondition_required`나 `version_state_conflict`, 옛 정정 요청은 `version_state_conflict`다. 철회된 판본은 철회 순번을 적은 명시적 복구로만 다시 기록된다.
 - 두 작성자가 같은 판본을 동시에 정정하면 뒤 작성자는 앞 작성자의 확정을 기다린 뒤 판정을 받는다. 두 내용이 같으면 뒤 작성자는 `unchanged`, 다르면 `version_state_conflict`다. 작성자는 다시 읽고 판단한다.
-- 순번은 저장소 기록선 안에서만 뜻이 있으므로 `epoch`를 함께 비교한다. 복원 뒤의 옛 기대 상태는 거부된다(#807 모델 5.4절).
+- 순번은 저장소 기록선 안에서만 뜻이 있으므로 `epoch`를 digest보다 먼저 비교한다. 복원 뒤의 옛 기대 상태는 내용이 같아도 거부되고, 그 항목이 든 묶음 전체가 되돌아간다(#807 모델 5.4절). 그래서 복원 전 요청의 묶음이 일부 항목만 통과하지 않는다.
 
 재시도는 처음 보낸 묶음을 `expected`까지 그대로 다시 보내는 것이다. 적재기는 재시도 때 `dry_run`으로 `expected`를 새로 채우지 않는다. 새로 채우면 다른 작성자의 뒤 정정을 옛 내용으로 덮어쓰기 때문이다. 기대 상태를 새로 읽는 것은 새 원자료로 새 적재를 시작하는 새 결정일 때만이다(8.3절).
 
 ### 8.3 dry_run
 
-`dry_run`은 쓰기 트랜잭션을 열지 않는 읽기다. 항목마다 계산한 `version_id`, `content_id`, 저장 상태(8.2절의 셋 가운데 하나와 그 값), 현재 상태의 `state_digest`, 그리고 1~3번 판정이 낼 예상 결과를 돌려준다.
+`dry_run`은 쓰기 트랜잭션을 열지 않는 읽기다. 항목마다 계산한 `version_id`, `content_id`, 저장 상태(8.2절의 셋 가운데 하나와 그 값), 현재 상태의 `state_digest`, 그리고 8.2절 판정 순서와 두 표가 낼 예상 결과를 돌려준다. 판본 키가 중복된 묶음은 `dry_run`에서도 8.2절 1번대로 `version_duplicate_in_batch`로 거부한다.
 
-원자료를 권위로 삼는 전량 재적재 적재기(예: 새로 빌드한 법령 팩)는 실행을 시작할 때 한 번 `dry_run`으로 기대 상태를 읽어 묶음에 넣는다. 이것은 지금 증분 적재가 `live_pack_state` 스냅숏을 먼저 읽는 흐름과 같다. 그 실행 안의 재시도는 같은 묶음을 쓴다. `dry_run` 결과와 실제 쓰기 사이에 다른 작성자가 확정하면 3번이 거부하고, 적재기는 그 항목을 보고하고 멈춘다. 같은 원자료 빌드로 실행을 다시 시작하는 것은 운영자의 새 결정이며 그때 기대 상태를 다시 읽는다. 옛 빌드의 입력 파일을 다시 적재하면 뒤의 정정을 옛 값으로 되돌리는 정정이 된다. 그래서 적재기는 마지막으로 적재한 원자료 빌드 식별자를 자기 적재 기록에 두고 그보다 옛 빌드의 실행을 거부한다. 이 기록과 빌드 순서 규칙은 적재기의 것이다. 판본 상태와 `state_digest`에 넣지 않는다. 내용이 같은 새 빌드가 매번 정정을 만들지 않게 하기 위해서다.
+원자료를 권위로 삼는 전량 재적재 적재기(예: 새로 빌드한 법령 팩)는 실행을 시작할 때 한 번 `dry_run`으로 기대 상태를 읽어 묶음에 넣는다. 이것은 지금 증분 적재가 `live_pack_state` 스냅숏을 먼저 읽는 흐름과 같다. 그 실행 안의 재시도는 같은 묶음을 쓴다. `dry_run` 결과와 실제 쓰기 사이에 다른 작성자가 확정하면 8.2절의 표가 `version_state_conflict`로 거부하고, 적재기는 그 항목을 보고하고 멈춘다. 같은 원자료 빌드로 실행을 다시 시작하는 것은 운영자의 새 결정이며 그때 기대 상태를 다시 읽는다. 옛 빌드의 입력 파일을 다시 적재하면 뒤의 정정을 옛 값으로 되돌리는 정정이 된다. 그래서 적재기는 마지막으로 적재한 원자료 빌드 식별자를 자기 적재 기록에 두고 그보다 옛 빌드의 실행을 거부한다. 이 기록과 빌드 순서 규칙은 적재기의 것이다. 판본 상태와 `state_digest`에 넣지 않는다. 내용이 같은 새 빌드가 매번 정정을 만들지 않게 하기 위해서다.
 
 ## 9. 원자성, 실패, 동시 쓰기
 
@@ -357,10 +362,10 @@
 - 벡터 저장소 자신도 표 이름을 f-string으로 만든다(`sqlite_vec_store.py`와 `pg_vector_store.py`의 `f"INSERT INTO {self._table} ..."`, `f"DELETE FROM {self._table} ..."` 형태). 그래서 표 이름 리터럴로 SQL을 고르면 이 위치를 놓친다.
 - 그래서 벡터 축 시험은 세 가지를 함께 모은다.
   - 벡터 저장소 클래스의 쓰기와 삭제 메서드 호출(속성, 이름, `getattr` 결과).
-  - 쓰기 SQL 실행 전부. 수집 범위는 벡터 모듈(`opencrab/stores/`의 벡터 저장소 파일과 벡터 표를 다루는 `pack`과 `scripts` 모듈) 안의 모든 `execute`와 `executemany` 호출, 그리고 어느 모듈이든 벡터 연결 핸들(벡터 저장소의 연결이나 `_conn` 속성에서 얻은 객체)에서 부르는 `execute`와 `executemany`다. 인자가 문자열 리터럴, f-string(`JoinedStr`), `text(...)` 감싸기, 이름 변수이면 그 문자열 조각을 모아 첫 키워드가 `INSERT`, `UPDATE`, `DELETE`, `REPLACE`인 것을 쓰기로 본다. 문자열을 정적으로 풀 수 없는 호출은 쓰기로 보고 분류를 요구한다. 표 이름 일치는 쓰지 않는다.
+  - 쓰기 SQL 실행 전부. 수집 범위는 벡터 모듈(`opencrab/stores/`의 벡터 저장소 파일과 벡터 표를 다루는 `pack`과 `scripts` 모듈) 안의 모든 `execute`와 `executemany` 호출, 그리고 어느 모듈이든 벡터 연결 핸들(벡터 저장소의 연결이나 `_conn` 속성에서 얻은 객체)에서 부르는 `execute`와 `executemany`다. 인자가 문자열 리터럴, f-string(`JoinedStr`), `text(...)` 감싸기, 이름 변수이면 그 문자열 조각을 모은다. 읽기로 보는 것은 주석을 뺀 첫 키워드가 `SELECT`이고 문장 어디에도 쓰기 키워드(`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `UPSERT`, `MERGE`, `DROP`, `CREATE`, `ALTER`, `TRUNCATE`)가 없는 문장뿐이다. 그 밖의 문장은 모두 쓰기로 보고 분류를 요구한다. `WITH ... UPDATE`, `WITH ... DELETE` 같은 `WITH` 문, `PRAGMA`, 문자열을 정적으로 풀 수 없는 호출도 쓰기다. 저장소에 이미 `WITH ... UPDATE` 형태의 벡터 표 갱신 스크립트가 있다. 표 이름 일치는 쓰지 않는다. 잘못 쓰기로 분류된 읽기는 "판본 행에 닿지 않음(이유)"으로 분류하면 된다.
   - 벡터 메타데이터를 직접 바꾸는 함수.
 - 각 위치는 "판본 소유 id 검사를 거침" 또는 "판본 행에 닿지 않음(이유)"으로 분류한다. 가능한 직접 SQL 경로는 판본 소유 id 검사를 가진 벡터 저장소 함수로 모은다.
-- 이 시험은 네 변이에서 실패해야 한다. 이미 허용된 함수 안에 검사 없는 직접 벡터 갱신을 더한 변이, 새 모듈에 벡터 표 직접 SQL을 더한 변이, 벡터 저장소에 f-string 동적 표 이름의 `DELETE`를 더한 변이, 벡터 연결 핸들로 임베딩 열을 바꾸는 `UPDATE`를 다른 모듈에 더한 변이다. 정적 수집이 놓친 경로는 #807 모델 16.2절의 검증 질의(벡터 문서와 원문 본문의 불일치)가 사후에 센다.
+- 이 시험은 여섯 변이에서 실패해야 한다. 이미 허용된 함수 안에 검사 없는 직접 벡터 갱신을 더한 변이, 새 모듈에 벡터 표 직접 SQL을 더한 변이, 벡터 저장소에 f-string 동적 표 이름의 `DELETE`를 더한 변이, 벡터 연결 핸들로 임베딩 열을 바꾸는 `UPDATE`를 다른 모듈에 더한 변이, 임베딩만 바꾸는 `WITH ... UPDATE`를 더한 변이, `WITH ... DELETE`를 더한 변이다. 임베딩만 바꾸는 갱신은 #807 모델 16.2절의 문서와 원문 불일치 질의가 세지 못하므로 이 시험이 유일한 보호다. 문서를 바꾸는 경로가 정적 수집을 빠져나가면 #807 모델 16.2절의 검증 질의(벡터 문서와 원문 본문의 불일치)가 사후에 센다.
 - 스키마 판정: 새 보호 트리거와 예약 id 트리거를 기대 목록에 넣는 곳은 `_require_unshadowed_storage`만이 아니다. `local_graph_store.py`와 `pg_graph_store.py`의 그래프 스키마 판정도 지금은 그래프 표의 트리거를 보면 배치를 `partial`로 분류한다. 두 판정에 같은 기대 목록을 넣는다. 회귀 시험은 새 트리거가 있는 정상 배치의 쓰기 재개와 목록에 없는 트리거의 거부를 함께 고정한다.
 - 같은 방식으로 원문, 그래프, 노드 문서의 삭제와 메타데이터 재작성 호출도 분류한다. 이 표들은 DB 트리거가 막으므로 이 분류는 거부 소음을 줄이는 용도다.
 - 백필과 메타데이터 재작성(`packs backfill-pack-id`, `scripts/backfill_*`, `migrate_pack_ownership`)은 판본 소유 id를 건너뛰고 수를 보고한다. 보호 행의 `pack_id` 밖 키 변경은 트리거가 거부하기 때문이다.
@@ -404,8 +409,8 @@
 - 쓰기 전에 대응표 전체를 만들고 모든 참조(개정본 엣지의 도착, `state_evidence`, `predecessor_version_id`, 청크 메타데이터의 `content_id`)가 대응표 안에서 풀리는지 검증한다. 하나라도 풀리지 않으면 아무것도 쓰지 않고 거부한다(`version_fork_unresolved_reference`). 그 뒤 논리 대상의 근거 닫힘 단위로 나눈 여러 판본 쓰기 묶음으로 쓴다. 근거가 묶음 사이를 넘지 않는다. 대상 팩은 `ready`가 되기 전까지 읽기 범위에 없으므로 묶음 사이의 중간 상태가 보이지 않는다.
 - 새 기록의 순번, 기록 시각, 기록자는 fork 쓰기 트랜잭션의 것이고(T-02) 7절과 9절의 규칙을 그대로 받는다. 새 상태의 `attrs.forked_from`에 원본 `version_id`, `recorded_from_seq`, `epoch`, B를 남긴다.
 - 대응표: 논리 대상 id를 기존 `fork_remap` 규칙(같은 salt)으로 바꾸고, 판본 키와 판본 id, 개정본 id, 원문 id를 다시 계산한다. 위 참조들을 같은 표로 바꾼다.
-- 사건 논리 대상의 `evt:` id도 다른 논리 대상처럼 `fork_remap`의 접미사 규칙으로 바꾼다. 사건 키에서 다시 계산하지 않는다. fork는 복사한 모든 논리 대상의 `logical_targets.forked_from_id`에 원본 논리 대상 id를 적는다. 이 열은 색인을 두고 쓴 뒤 바꾸지 않는다.
-- fork로 복사한 대상의 원자료 재입력은 원본의 존재와 무관하게 거부한다(`fork_copy_reingest_forbidden`). 사건이 주된 경우다. 판본 쓰기가 새 논리 대상을 만들 때 같은 검사를 하므로 클라이언트가 원본 `logical_id`를 다시 보낸 유효 축 대상도 같다. 사건이면 판본 쓰기는 `source_key`와 `event_key`로 `evt:` id E를 계산한 뒤, E를 소유한 논리 대상이 있는지와 별도로 쓰기 대상 팩 안에 `forked_from_id = E`인 논리 대상이 있는지 본다. 있으면 거부한다. 이 검사는 소유 검사보다 먼저 한다. 그래서 원본 팩이 살아 있든 지워졌든 같은 오류가 나온다. 원본 팩 자신의 재적재는 그 팩에 사본이 없으므로 이 검사에 걸리지 않는다. 그래서 fork 팩 안에 E와 E의 fork 사본이 함께 생기는 일이 없다. 이 검사는 같은 트랜잭션에서 E의 잠금(9.2절) 뒤에 한다. fork 사본의 사건은 fork 시점 B의 사본으로 남는다. 같은 원자료를 다시 받아야 하면 원본 팩이나 그 사본이 없는 다른 팩에 적재한다. 이 선택은 단순성을 위한 것이다. 사본 사건을 원자료와 다시 잇는 정정 경로는 필요가 생기면 후속 이슈로 정한다. 같은 원자료 사건을 두 팩이 각자 소유하는 일은 #807 모델 10.1절의 범위 밖(팩 사이 같은 실제 대상)이다.
+- 사건 논리 대상의 `evt:` id도 다른 논리 대상처럼 `fork_remap`의 접미사 규칙으로 바꾼다. 사건 키에서 다시 계산하지 않는다. fork는 복사한 모든 논리 대상의 `logical_targets.forked_from_id`에 최초 원자료 논리 대상 id를 적는다. 복사 원본의 `forked_from_id`가 있으면(원본도 fork 사본이면) 그 값을 물려받고, 없으면 복사 원본의 id를 적는다. 그래서 A의 E를 F로, F를 G로 거듭 fork해도 G 사본의 값은 E다. 직접 부모는 위 상태의 `attrs.forked_from`(직접 부모 판본의 `version_id`와 순번)에 따로 남는다. 이 열은 색인을 두고 쓴 뒤 바꾸지 않는다.
+- fork로 복사한 대상의 원자료 재입력은 원본의 존재와 무관하게 거부한다(`fork_copy_reingest_forbidden`). 사건이 주된 경우다. 판본 쓰기가 새 논리 대상을 만들 때 같은 검사를 하므로 클라이언트가 원본 `logical_id`를 다시 보낸 유효 축 대상도 같다. 사건이면 판본 쓰기는 `source_key`와 `event_key`로 `evt:` id E를 계산한 뒤, E를 소유한 논리 대상이 있는지와 별도로 쓰기 대상 팩 안에 `forked_from_id = E`인 논리 대상이 있는지 본다. 있으면 거부한다. 이 검사는 소유 검사보다 먼저 한다. 그래서 원본 팩과 중간 fork 팩이 살아 있든 지워졌든 같은 오류가 나온다. 원본 팩 자신의 재적재는 그 팩에 사본이 없으므로 이 검사에 걸리지 않는다. 그래서 fork 팩 안에 E와 E의 fork 사본이 함께 생기는 일이 없다. 이 검사는 같은 트랜잭션에서 E의 잠금(9.2절) 뒤에 한다. fork 사본의 사건은 fork 시점 B의 사본으로 남는다. 같은 원자료를 다시 받아야 하면 원본 팩이나 그 사본이 없는 다른 팩에 적재한다. 이 선택은 단순성을 위한 것이다. 사본 사건을 원자료와 다시 잇는 정정 경로는 필요가 생기면 후속 이슈로 정한다. 같은 원자료 사건을 두 팩이 각자 소유하는 일은 #807 모델 10.1절의 범위 밖(팩 사이 같은 실제 대상)이다.
 
 ## 12. PostgreSQL 팩 세대와 삭제 표식(S-13 해제)
 
@@ -431,6 +436,8 @@
 | W-T05 | 같은 digest의 재도착. `expected: "absent"`로 확정된 첫 기록의 응답을 잃고 재시도, `expected` 없는 같은 내용 재시도, 정정 뒤 정정 내용과 같은 옛 순번 요청 | 모두 `unchanged`. 쓰기가 없고 `record_tx`가 늘지 않는다 |
 | W-T05a | 다른 digest의 재도착. 정정 뒤 옛 첫 기록 요청(`expected` 없음과 `"absent"`), 옛 정정 요청 | `version_precondition_required`, `version_state_conflict`, `version_state_conflict`. 현재 상태가 바뀌지 않는다 |
 | W-T05b | 철회 확정 뒤 응답을 잃고 같은 `retract` 재시도, 철회 뒤 옛 첫 기록 요청, 철회 순번을 적은 명시적 복구, 옛 원자료 빌드의 전량 적재 재실행 | `unchanged`, `version_precondition_required`, `recorded`, 적재기의 빌드 거부. 복구 전에는 철회 상태가 유지된다 |
+| W-T05e | 복원으로 `epoch`가 바뀐 뒤 옛 `epoch`의 `recorded_from_seq`와 `retracted_seq`에 현재와 같은 digest를 적은 `record`. 그 항목과 미등록 판본의 `record`를 함께 넣은 묶음 | 두 항목 모두 `version_state_conflict`. 혼합 묶음은 전체가 되돌아가 미등록 판본도 기록되지 않고 `record_tx`가 늘지 않는다 |
+| W-T05f | 같은 판본 키의 항목 둘을 넣은 묶음. 기록과 철회, 서로 다른 정정 둘, 같은 기록 둘. 각각 두 순서로, `dry_run`과 실제 쓰기 모두 | 모두 `version_duplicate_in_batch`. 순서와 무관하다. 순번과 저장 행이 바뀌지 않는다 |
 | W-T05d | `retract` 조합 전부(8.2절 둘째 표). 미등록 대상의 `retract`, 철회 상태에 `retracted_seq`나 `"absent"`를 적은 `retract`, 정정으로 닫힌 옛 순번의 `retract`, 다른 `epoch` | `version_precondition_required`나 `version_state_conflict`. 표의 각 칸과 같다. 쓰기가 없다 |
 | W-T05c | `expected` 안의 `epoch`와 `recorded_from_seq`로 하는 정상 정정, `expected` 밖의 `epoch`, `expected` 안의 `recorded_to_seq` | 정상 정정은 `corrected`. 나머지 둘은 `recorded_time_not_client_settable` |
 | W-T06 | 두 작성자가 같은 판본을 다른 내용으로 동시에 정정 | 하나만 `corrected`, 다른 하나는 `version_state_conflict` |
@@ -451,7 +458,7 @@
 | W-T18 | 판본 구성 행의 메타데이터 | `source` 키가 없다. `_doc_owner_pred`와 해석기가 팩 소유로 읽는다 |
 | W-T19 | 팩 삭제의 원자 경로와, 내부 함수 수준에서 저널 경로를 중간 중단 뒤 재개 | 판본 표와 구성 행이 모두 없다. `record_tx`는 남는다. 다른 팩의 판본은 그대로다 |
 | W-T19b | 단일 SQLite 공개 `delete_pack`에 `resume=True`를 보냄 | 지금처럼 거부한다. 판본 행이 있어도 같고 판본 행이 바뀌지 않는다. 저널 재개는 W-T19의 내부 경로만 맡는다 |
-| W-T20 | 쓰기 경로 목록 시험(10.4절) | 수집한 모든 위치가 분류되어 있다. 10.4절의 네 변이(허용 함수 안의 검사 없는 벡터 갱신, 새 모듈의 벡터 표 직접 SQL, 동적 표 이름 `DELETE`, 벡터 연결 핸들의 임베딩 `UPDATE`)에서 각각 실패한다 |
+| W-T20 | 쓰기 경로 목록 시험(10.4절) | 수집한 모든 위치가 분류되어 있다. 10.4절의 여섯 변이(허용 함수 안의 검사 없는 벡터 갱신, 새 모듈의 벡터 표 직접 SQL, 동적 표 이름 `DELETE`, 벡터 연결 핸들의 임베딩 `UPDATE`, 임베딩만 바꾸는 `WITH ... UPDATE`, `WITH ... DELETE`)에서 각각 실패한다. 쓰기 키워드가 없는 `SELECT`만 읽기로 분류된다 |
 | W-T21 | 운영 도구(백필, 정리, 재구축) | 판본 소유 행을 건너뛰고 수를 보고한다. 이관 도구는 판본 표가 있으면 시작 전에 거부한다 |
 | W-T22 | 법령 적재기 | 조문 판본마다 `basis_kind`가 있다. 법 전체 시행일을 쓴 판본은 `law_default_checked`나 `law_default_unchecked`다(T-51) |
 
@@ -470,7 +477,7 @@
 | W-F01 | fork | 새 팩에 B의 현재 상태만 있다. 새 순번이다. `attrs.forked_from`이 원본을 가리킨다 |
 | W-F02 | fork 수집 스냅숏을 잡은 뒤 원본 팩에 판본 등록 | 새 팩에 그 판본이 없다. 원본 팩에는 있다 |
 | W-F03 | 대응표에 없는 참조 | `version_fork_unresolved_reference`. 대상 팩에 아무것도 쓰지 않는다 |
-| W-F04 | fork 뒤 원본 팩 삭제. 그 뒤 fork 팩에 같은 원자료 사건과 원본 `logical_id`의 유효 축 대상을 다시 입력. 대조군으로 원본 팩이 살아 있을 때 원본 팩 자신의 재적재 | 새 팩의 검증 질의 0. 청크 메타데이터의 `content_id`가 새 팩 개정본을 가리킨다. 두 재입력은 `fork_copy_reingest_forbidden`이고 fork 팩의 논리 대상 수가 그대로다. 원본 팩 재적재는 `unchanged` |
+| W-F04 | fork 뒤 원본 팩 삭제. 그 뒤 fork 팩에 같은 원자료 사건과 원본 `logical_id`의 유효 축 대상을 다시 입력. 재fork(A에서 F, F에서 G) 뒤 원본 살아 있음, 중간 팩 F 삭제, 원본 A 삭제 각각에서 G에 같은 원자료 사건 재입력. 대조군으로 원본 팩 자신의 재적재와, 사본이 없는 다른 팩의 같은 사건 적재(원본 삭제 뒤) | 새 팩의 검증 질의 0. 청크 메타데이터의 `content_id`가 새 팩 개정본을 가리킨다. 모든 재입력은 `fork_copy_reingest_forbidden`이고 fork 팩의 논리 대상 수가 그대로다. G 사본의 `forked_from_id`는 최초 id, G 상태의 `attrs.forked_from`은 F 사본의 판본을 가리킨다. 원본 팩 재적재는 `unchanged`, 다른 팩 적재는 `recorded` |
 | W-F05 | 여러 묶음 가운데 하나에서 실패, 응답 유실 뒤 fork 재호출, 그 뒤 운영자의 명시적 `delete_pack` | 실패한 대상 팩은 `partial`이고 남은 판본 행이 질의 결과에 없다. 재호출은 새 대상 팩과 새 salt의 새 fork다. 명시적 삭제 뒤 그 팩의 판본 표와 구성 행이 모두 없다 |
 
 ### 13.3 PostgreSQL 해제 시험(S-13)
@@ -488,7 +495,7 @@
 
 | #808 받아들임 기준 | 충족 위치 |
 |---|---|
-| A를 적재한 뒤 B를 적재하고 재시도해도 A가 남고 B가 중복되지 않는다 | 8.2절, 10절, W-T01, W-T02, W-T05, W-T05a, W-T05b, W-T05d, W-T08 |
+| A를 적재한 뒤 B를 적재하고 재시도해도 A가 남고 B가 중복되지 않는다 | 8.2절, 10절, W-T01, W-T02, W-T05, W-T05a, W-T05b, W-T05d, W-T05e, W-T05f, W-T08 |
 | 시행일을 정정한 전후 인지 조회와 소급 적재를 구분한다 | 8.1절, W-T03, W-T04 |
 | 증분 마감, 삭제, fork, 이동 각각이 판본 이력을 어떻게 다루는지 계약과 시험 사례를 제시한다 | 10절, 11절, W-T08~W-T10, W-T19, W-T19b, W-M01~W-M08, W-F01~W-F05 |
 | 중간 실패나 동시 적재가 유효 기간 중복 또는 원문과 벡터의 다른 판본 조합을 남기지 않는다 | 9절, W-T06, W-T06b, W-T11, W-T11b, W-T12, 13.3절 |
@@ -523,7 +530,7 @@
 |---|---|
 | `recorded_time_not_client_settable`, `time_zone_required`, `invalid_time_zone`, `time_zone_ambiguous`, `time_nonexistent`, `invalid_time_value`, `invalid_period_reversed`, `invalid_period_empty`, `time_boundary_required`, `inclusive_end_requires_date`, `end_kind_requires_end`, `end_evidence_required`, `time_evidence_required` | 입력 검증(7절) |
 | `event_key_required`, `event_version_fields_forbidden`, `version_key_required`, `axis_kind_conflict`, `logical_target_mismatch`, `result_unit_time_zone_conflict`, `version_identity_conflict` | 입력 검증과 등록(7.2절) |
-| `version_precondition_required`, `version_state_conflict` | 기대 상태(8.2절) |
+| `version_duplicate_in_batch`, `version_precondition_required`, `version_state_conflict` | 묶음 검사와 기대 상태(8.2절) |
 | `version_period_overlap`, `version_digest_mismatch`, `version_content_immutable`, `version_history_immutable`, `version_owner_mismatch`, `version_edge_endpoint_mismatch` | 트랜잭션 안(#807 모델 11절) |
 | `reserved_id` | 예약 id 쓰기(9.3절) |
 | `version_write_unavailable` | 공유 작업 단위가 아님, 판본 쓰기가 꺼짐(S-10), PostgreSQL 해제 전(S-13) |
@@ -546,8 +553,8 @@ python3 scripts/probe_version_write_contract.py --sqlite-dir <존재하는 상�
 
 - SQLite: 표식 없는 쓰기의 `vrev:`, `evt:` id 거부와 일반 id 수용, 예약 id upsert 거부, 표식이 열린 트랜잭션의 수용, `record_tx` 행 뒤의 거부, 확정 뒤 다음 쓰기의 거부, 표식이 열린 채 `record_tx` 없이 확정하는 트랜잭션의 거부와 그 뒤 표식 닫힘.
 - PostgreSQL: 대조군으로 트리거 없는 표에서 예약 id 둘을 반대 순서로 쓰는 판본 쓰기와 upsert 적재가 각 방향으로 상대를 기다림. 두 대기를 한 연결씩 차례로 확인하므로 동시 교착 검출 자체를 재현한 것은 아니다. 동시 교착은 13.3절의 해제 시험이 확인한다. 트리거가 있는 표에서 표식을 연 판본 쓰기는 두 id를 쓰고, 다른 트랜잭션의 upsert는 새 예약 id와 판본 쓰기가 쥔 예약 id 모두에서 기다리지 않고 거부됨. 일반 id는 영향 없음. `record_tx` 행 뒤의 거부, 확정된 예약 id의 upsert 거부, 표식이 열린 채 확정하는 트랜잭션의 거부.
-- 상태 판정(8.2절): 두 표의 모든 칸을 순수 함수로 확인한다. 반례는 같은 digest와 `"absent"`의 재시도가 충돌이 되는 것, 미등록이나 철회 상태의 `retract`가 통과하는 것이다. 정상 대조군은 첫 기록, 정정, 철회, 철회 재시도의 `unchanged`, 복구다.
-- fork 사본 재입력(11.3절): 두 DB의 대역 `logical_targets` 표에서 원본 팩, fork 팩, `forked_from_id`를 만든다. 원본 삭제 전과 뒤에 fork 팩으로의 같은 사건 재입력이 거부되고 논리 대상 수가 그대로인지 본다. 대조군은 원본 팩 자신의 재적재 수용, 사본이 없는 다른 팩의 새 사건 수용이다.
+- 상태 판정(8.2절): 판정 순서와 두 표의 대표 칸을 순수 함수로 확인한다. 전체 칸의 시험은 W-T05 계열이 맡는다. 반례는 같은 digest와 `"absent"`의 재시도가 충돌이 되는 것, 미등록이나 철회 상태의 `retract`가 통과하는 것, 다른 `epoch`의 같은 digest가 `unchanged`가 되는 것, 같은 판본 키의 두 항목(기록과 철회, 다른 정정 둘, 같은 기록 둘)이 순서에 따라 다른 결과를 내는 것이다. 혼합 묶음은 하나라도 거부되면 전체가 되돌아가는지 본다. 정상 대조군은 첫 기록, 정정, 철회, 철회 재시도의 `unchanged`, 복구, 같은 `epoch` 옛 순번의 같은 digest 재시도, 판본 키가 다른 두 항목의 묶음이다.
+- fork 사본 재입력(11.3절): 두 DB의 대역 `logical_targets` 표에서 원본 팩, fork 팩, `forked_from_id`를 만든다. 원본 삭제 전과 뒤에 fork 팩으로의 같은 사건 재입력이 거부되고 논리 대상 수가 그대로인지 본다. 재fork(F에서 G)의 사본이 최초 id를 물려받는지, 원본 생존, 중간 팩 삭제, 원본 삭제 각각에서 G의 재입력이 같은 오류로 거부되는지도 본다. 대조군은 원본 팩 자신의 재적재 수용, 사본이 없는 다른 팩의 새 사건 수용과 원본 삭제 뒤 같은 사건 수용이다.
 - 현지 일시(7.3절): 서버 tzdata로 일광 절약 시간대의 겹친 시각과 건너뛴 시각이 각각 `time_zone_ambiguous`, `time_nonexistent`가 되고, 같은 날 보통 시각, 오프셋을 적은 값, 일광 절약이 없는 시간대의 값은 받는지 본다.
 
 실행 결과는 이슈 코멘트에 둔다. 이 탐침은 판정식의 성질만 확인한다. 실제 트리거 문장, 실제 벡터 표, 실제 적재기 경쟁은 13.3절의 해제 시험이 확인한다.

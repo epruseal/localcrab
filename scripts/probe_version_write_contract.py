@@ -9,7 +9,7 @@ this marker. The probe uses stand-in tables. It does not open a product store.
 The probe also checks reference rules with counterexamples and controls:
 the state decision of section 8.2, the fork copy refusal of section 11.3
 (on both databases), and the local date-time rule of section 7.3.
-Rows named "round2" show the old rule on the same counterexample.
+Rows named "round2" or "round3" show the old rule on the same counterexample.
 
 SQLite cases run in a new temporary directory. With --pg-url the probe also
 runs the PostgreSQL cases in a new schema and drops the schema at the end.
@@ -133,14 +133,14 @@ def decide(op: str, expected, state: dict, digest: str | None = None) -> str:
     "retracted_seq" (recorded_to_seq of the last state).
     """
     kind = state["kind"]
+    if isinstance(expected, dict) and expected.get("epoch") != state.get("epoch"):
+        return CONFLICT
     if op == "record" and kind == "current" and digest == state["digest"]:
         return "unchanged"
     if expected is None:
         return "recorded" if op == "record" and kind == "absent" else REQUIRED
     if expected == "absent":
         return "recorded" if op == "record" and kind == "absent" else CONFLICT
-    if expected.get("epoch") != state.get("epoch"):
-        return CONFLICT
     if op == "record":
         if "recorded_from_seq" in expected:
             ok = kind == "current" and expected["recorded_from_seq"] == state["seq"]
@@ -155,6 +155,43 @@ def decide(op: str, expected, state: dict, digest: str | None = None) -> str:
     if kind == "retracted" and n == state["last_seq"]:
         return "unchanged"
     return CONFLICT
+
+
+DUPLICATE = "version_duplicate_in_batch"
+
+
+def decide_batch(items: list[tuple], states: dict) -> str:
+    """Decide one batch. items are (version_key, op, expected, digest).
+
+    A duplicate version key refuses the batch before any state is read.
+    One refused item refuses the whole batch.
+    """
+    keys = [item[0] for item in items]
+    if len(set(keys)) != len(keys):
+        return DUPLICATE
+    results = [decide(op, exp, states[key], dig) for key, op, exp, dig in items]
+    refused = [r for r in results if r in (CONFLICT, REQUIRED)]
+    return f"rejected {refused[0]}" if refused else " ".join(results)
+
+
+def decide_round3(op: str, expected, state: dict, digest: str | None = None) -> str:
+    """The round 3 text: same digest before the epoch check."""
+    if op == "record" and state["kind"] == "current" and digest == state["digest"]:
+        return "unchanged"
+    return decide(op, expected, state, digest)
+
+
+def decide_batch_round3(items: list[tuple], states: dict) -> str:
+    """The round 3 text: no duplicate check, items in input order."""
+    local = dict(states)
+    out = []
+    for key, op, exp, dig in items:
+        result = decide(op, exp, local[key], dig)
+        out.append(result)
+        if result == "retracted":
+            st = local[key]
+            local[key] = {"kind": "retracted", "epoch": st["epoch"], "last_seq": st["seq"], "retracted_seq": 99}
+    return " ".join(out)
 
 
 def decide_round2(op: str, expected, state: dict, digest: str | None = None) -> str:
@@ -209,6 +246,36 @@ def state_cases() -> list[tuple[str, str, str]]:
         ("round2 text: retract on retracted with retracted_seq",
          decide_round2("retract", {"epoch": "e1", "retracted_seq": 9}, ret), "retracted"),
     ]
+    # Round 3 blocking item 1: the epoch check comes before the digest.
+    cur2 = {"kind": "current", "epoch": "e2", "seq": 7, "digest": "d2"}
+    old7 = {"epoch": "e1", "recorded_from_seq": 7}
+    rows += [
+        ("old epoch, same digest, recorded_from_seq", decide("record", old7, cur2, "d2"), CONFLICT),
+        ("old epoch, same digest, retracted_seq",
+         decide("record", {"epoch": "e1", "retracted_seq": 9}, cur2, "d2"), CONFLICT),
+        ("mixed batch: old epoch item and new key",
+         decide_batch([("v1", "record", old7, "d2"), ("v2", "record", None, "d9")], {"v1": cur2, "v2": absent}),
+         f"rejected {CONFLICT}"),
+        ("control: batch of two keys, same epoch",
+         decide_batch([("v1", "record", at7, "d2"), ("v2", "record", None, "d9")], {"v1": cur, "v2": absent}),
+         "unchanged recorded"),
+        ("round3 text: old epoch, same digest", decide_round3("record", old7, cur2, "d2"), "unchanged"),
+    ]
+    # Round 3 blocking item 2: one item for each version key in a batch.
+    pairs = {
+        "record and retract": [("v1", "record", at7, "d2"), ("v1", "retract", at7, None)],
+        "two corrections": [("v1", "record", at7, "d3"), ("v1", "record", at7, "d4")],
+        "same record twice": [("v1", "record", at7, "d3"), ("v1", "record", at7, "d3")],
+    }
+    for name, items in pairs.items():
+        rows.append((f"duplicate key, {name}", decide_batch(items, {"v1": cur}), DUPLICATE))
+        rows.append((f"duplicate key, {name}, reversed", decide_batch(items[::-1], {"v1": cur}), DUPLICATE))
+    rec_ret = pairs["record and retract"]
+    rows += [
+        ("round3 text: record and retract", decide_batch_round3(rec_ret, {"v1": cur}), "unchanged retracted"),
+        ("round3 text: record and retract, reversed",
+         decide_batch_round3(rec_ret[::-1], {"v1": cur}), f"retracted {CONFLICT}"),
+    ]
     return rows
 
 
@@ -220,7 +287,23 @@ FORK_FORBIDDEN = "fork_copy_reingest_forbidden"
 def fork_cases(conn, ph: str, table: str) -> list[tuple[str, str, str]]:
     """Run the fork copy refusal on stand-in rows. ph is the paramstyle mark."""
     cur = conn.cursor()
-    cur.execute(f"CREATE TABLE {table} (logical_id TEXT PRIMARY KEY, pack_id TEXT NOT NULL, forked_from_id TEXT)")
+    cur.execute(
+        f"CREATE TABLE {table} (logical_id TEXT PRIMARY KEY, pack_id TEXT NOT NULL, "
+        "forked_from_id TEXT, parent_id TEXT)"
+    )
+
+    def fork_copy(src, dst, salt, keep_root=True):
+        # parent_id stands in for attrs.forked_from (the direct parent).
+        root = "COALESCE(forked_from_id, logical_id)" if keep_root else "logical_id"
+        cur.execute(
+            f"INSERT INTO {table} SELECT logical_id || {ph}, {ph}, {root}, logical_id "
+            f"FROM {table} WHERE pack_id = {ph}",
+            ("~" + salt, dst, src),
+        )
+
+    def forked_from(lid):
+        cur.execute(f"SELECT forked_from_id, parent_id FROM {table} WHERE logical_id = {ph}", (lid,))
+        return ", ".join(str(v) for v in cur.fetchone())
 
     def count(pack):
         cur.execute(f"SELECT count(*) FROM {table} WHERE pack_id = {ph}", (pack,))
@@ -235,12 +318,12 @@ def fork_cases(conn, ph: str, table: str) -> list[tuple[str, str, str]]:
         owner = cur.fetchone()
         if owner:
             return "unchanged" if owner[0] == pack else "owner_conflict"
-        cur.execute(f"INSERT INTO {table} VALUES ({ph}, {ph}, NULL)", (eid, pack))
+        cur.execute(f"INSERT INTO {table} VALUES ({ph}, {ph}, NULL, NULL)", (eid, pack))
         return "recorded"
 
     e = "evt:e1"
     rows = [("original pack records E", ingest("A", e), "recorded")]
-    cur.execute(f"INSERT INTO {table} VALUES ({ph}, 'F', {ph})", (e + "~s1", e))
+    fork_copy("A", "F", "s1")
     before = count("F")
     rows.append(("fork pack re-ingest of E, original alive", ingest("F", e), FORK_FORBIDDEN))
     rows.append(("control: original pack re-ingest of E", ingest("A", e), "unchanged"))
@@ -252,6 +335,32 @@ def fork_cases(conn, ph: str, table: str) -> list[tuple[str, str, str]]:
     rows.append(("round2 rule: fork pack re-ingest after delete", ingest("F", e, fork_check=False), "recorded"))
     cur.execute(f"SELECT count(*) FROM {table} WHERE logical_id = {ph} OR forked_from_id = {ph}", (e, e))
     rows.append(("round2 rule leaves E and its fork copy together", str(cur.fetchone()[0]), "2"))
+
+    # Round 3 blocking item 3: a fork of a fork keeps the first source id.
+    cur.execute(f"DELETE FROM {table}")
+    rows.append(("refork: original pack records E", ingest("A", e), "recorded"))
+    fork_copy("A", "F", "s1")
+    fork_copy("F", "G", "s2")
+    g = e + "~s1~s2"
+    rows.append(("refork: G copy keeps first id, parent is F copy", forked_from(g), f"{e}, {e}~s1"))
+    g_before = count("G")
+    rows.append(("refork: G re-ingest, all packs alive", ingest("G", e), FORK_FORBIDDEN))
+    cur.execute(f"DELETE FROM {table} WHERE pack_id = 'F'")
+    rows.append(("refork: G re-ingest, middle pack F deleted", ingest("G", e), FORK_FORBIDDEN))
+    cur.execute(f"DELETE FROM {table} WHERE pack_id = 'A'")
+    rows.append(("refork: G re-ingest, original A deleted", ingest("G", e), FORK_FORBIDDEN))
+    rows.append(("refork: G target count unchanged", str(count("G")), str(g_before)))
+    rows.append(("control: other pack records same E after A deleted", ingest("C", e), "recorded"))
+    rows.append(("control: other pack re-ingest of its E", ingest("C", e), "unchanged"))
+
+    # The round 3 rule stored the direct parent id.
+    cur.execute(f"DELETE FROM {table}")
+    ingest("A", e)
+    fork_copy("A", "F", "s1", keep_root=False)
+    fork_copy("F", "G", "s2", keep_root=False)
+    rows.append(("round3 rule: G re-ingest, all packs alive", ingest("G", e), "owner_conflict"))
+    cur.execute(f"DELETE FROM {table} WHERE pack_id = 'A'")
+    rows.append(("round3 rule: G re-ingest after A deleted", ingest("G", e), "recorded"))
     cur.close()
     return rows
 
