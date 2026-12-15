@@ -399,15 +399,39 @@ def test_cache_follows_writes(tmp_path):
     _fill(store, rows)
     for _ in range(2):
         store.keyword_search("alpha", pack_ids=["pa", "pb"])
-    if store._bm25_cache is not None:
-        assert store._bm25_cache.counts["scope_stores"] >= 1
-        assert store._bm25_cache.counts["scope_hits"] >= 1
+    if store._fts_scope_cache is not None:
+        assert store._fts_scope_cache.counts["stores"] >= 1
+        assert store._fts_scope_cache.counts["hits"] >= 1
     store.upsert_source("new", "alpha gamma gamma", {"pack_id": "pa"})
     fresh = _store(tmp_path / "fresh.db")
     _fill(fresh, rows + [("new", "alpha gamma gamma", {"pack_id": "pa"})])
     for q in ("alpha", "gamma alpha"):
         assert _shape(store.keyword_search(q, pack_ids=["pa", "pb"], limit=500)) == \
             _shape(fresh.keyword_search(q, pack_ids=["pa", "pb"], limit=500)), q
+
+
+def test_row_map_built_once_per_generation(tmp_path, monkeypatch):
+    """Pack sets of one generation share one row map; a write builds a new one."""
+    from opencrab.stores import _source_fts_rank as frank
+
+    store = _store(tmp_path / "doc.db")
+    _fill(store, _corpus(4, 30))
+    if store._fts_scope_cache is None:
+        pytest.skip("no data_version token source")
+    real = frank._all_rows
+    builds = []
+
+    def counting(conn, pack_expr):
+        builds.append(pack_expr)
+        return real(conn, pack_expr)
+
+    monkeypatch.setattr(frank, "_all_rows", counting)
+    for scope in (["pa"], ["pa", "pb"], ["pb", "pc"], ["pa"]):
+        store.keyword_search("alpha", pack_ids=scope)
+    assert len(builds) == 1
+    store.upsert_source("new", "alpha gamma", {"pack_id": "pa"})
+    store.keyword_search("alpha", pack_ids=["pa"])
+    assert len(builds) == 2
 
 
 def test_large_frequency_round_trips():

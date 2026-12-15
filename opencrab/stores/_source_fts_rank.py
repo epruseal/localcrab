@@ -22,9 +22,13 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Hashable
 from dataclasses import dataclass
 from typing import Any
+
+import numpy as np
 
 from opencrab.stores._fts_rowid_guard import size_total, varint
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS
@@ -48,21 +52,18 @@ DATA = f"{FTS}_data"
 # FTS5 keeps the row count and the token total of each column in this record.
 _AVERAGES_ID = 1
 
-CACHE_KEY = "fts_docs"
-
 
 @dataclass(frozen=True)
 class Scope:
     """What the store gives the rank: the pack and space SQL of one call.
 
-    ``pack_expr`` is the text pack id of ``s.metadata``. ``pack_frag`` tests it
-    against the parameters in ``params``. ``space_cond`` is a SQL condition on
-    ``s.metadata`` (``None`` keeps every row). ``key`` is the sorted requested
-    pack set without duplicates and empty values; the cache uses it.
+    ``pack_expr`` is the SQL of the text pack id of ``s.metadata``. ``space_cond``
+    is a SQL condition on ``s.metadata`` with the parameters in ``params``
+    (``None`` keeps every row). ``key`` is the sorted requested pack set without
+    duplicates and empty values. A row is in scope when its pack id is in ``key``.
     """
 
     pack_expr: str
-    pack_frag: str
     params: dict[str, Any]
     space_cond: str | None
     key: tuple[str, ...]
@@ -77,6 +78,119 @@ class Hit:
     pack_id: str
 
 
+@dataclass(frozen=True)
+class ScopeRows:
+    """The FTS rows of one requested pack set, sorted by rowid.
+
+    ``pack_index`` points into ``packs``. ``tokens`` is the sum of ``lengths``.
+    """
+
+    rowids: np.ndarray
+    lengths: np.ndarray
+    pack_index: np.ndarray
+    packs: tuple[str, ...]
+    tokens: int
+
+
+@dataclass(frozen=True)
+class Ranked:
+    """The ranked rows of one call: score descending, then rowid ascending."""
+
+    rowids: np.ndarray
+    scores: np.ndarray
+    pack_index: np.ndarray
+    packs: tuple[str, ...]
+
+    def top(self, limit: int) -> list[Hit]:
+        """The first ``limit`` rows."""
+        return [self._hit(i) for i in range(min(limit, len(self.rowids)))]
+
+    def per_pack(self, limit: int) -> list[Hit]:
+        """The first ``limit`` rows of each pack, packs in pack id order."""
+        order = np.argsort(self.pack_index, kind="stable")
+        grouped = self.pack_index[order]
+        out: list[Hit] = []
+        present = (int(p) for p in np.unique(grouped))
+        for pack in sorted(present, key=lambda p: self.packs[p]):
+            lo = int(np.searchsorted(grouped, pack, side="left"))
+            hi = int(np.searchsorted(grouped, pack, side="right"))
+            out.extend(self._hit(int(i)) for i in order[lo:min(hi, lo + limit)])
+        return out
+
+    def _hit(self, i: int) -> Hit:
+        return Hit(int(self.rowids[i]), float(self.scores[i]),
+                   self.packs[int(self.pack_index[i])])
+
+
+_EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), ())
+
+
+class ScopeCache:
+    """In-process cache of ``ScopeRows`` for one database version.
+
+    Keys: ``("all", pack_expr)`` holds every row with a source, and
+    ``("rows", key)`` holds the rows of one requested pack set.
+
+    One cache per store. A value is valid only for the version token that the
+    store read before its snapshot and confirmed after the first read in it
+    (the #667 rule). A snapshot older than the current generation gets
+    nothing, so a slow query cannot replace a newer generation. The cache keeps
+    the ``max_entries`` most recently used values of the current generation.
+    """
+
+    def __init__(self, max_entries: int = 8) -> None:
+        self._lock = threading.Lock()
+        self._token: Hashable | None = None
+        self._stamp = 0
+        self._entries: OrderedDict[tuple, Any] = OrderedDict()
+        self._max = max_entries
+        # Totals over the life of the cache. Tests read them.
+        self.counts = {"hits": 0, "stores": 0}
+
+    def bind(self, token: Hashable | None, stamp: int) -> _Bound | None:
+        if token is None:
+            return None
+        with self._lock:
+            if token != self._token:
+                if self._token is not None and self._stamp > stamp:
+                    return None
+                self._token, self._stamp = token, stamp
+                self._entries.clear()
+        return _Bound(self, token)
+
+    def _get(self, token: Hashable, key: tuple) -> Any:
+        with self._lock:
+            if token != self._token or key not in self._entries:
+                return None
+            self._entries.move_to_end(key)
+            self.counts["hits"] += 1
+            return self._entries[key]
+
+    def _put(self, token: Hashable, key: tuple, value: Any) -> None:
+        with self._lock:
+            if token != self._token:
+                return
+            self._entries[key] = value
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max:
+                self._entries.popitem(last=False)
+            self.counts["stores"] += 1
+
+
+class _Bound:
+    """A cache bound to one confirmed version token."""
+
+    def __init__(self, cache: ScopeCache, token: Hashable) -> None:
+        self._cache = cache
+        self._token = token
+
+    def get(self, key: tuple) -> Any:
+        return self._cache._get(self._token, key)
+
+    def put(self, key: tuple, value: Any) -> None:
+        self._cache._put(self._token, key, value)
+
+
 def phrases(query: str) -> list[str]:
     """Return the quoted FTS5 phrase of each ``\\w+`` token, in query order."""
     return [f'"{token}"' for token in re.findall(r"\w+", query or "", flags=re.UNICODE)]
@@ -88,21 +202,26 @@ def idf(n_rows: int, n_hits: int) -> float:
     return value if value > 0.0 else _IDF_FLOOR
 
 
-def invert_frequency(score: float, phrase_idf: float, k: float) -> int:
-    """Return the phrase count of one row from its one-phrase ``bm25()`` score.
+def invert_frequency(score: Any, phrase_idf: float, k: Any) -> Any:
+    """Return the phrase counts of rows from their one-phrase ``bm25()`` scores.
 
     ``score`` is ``-bm25(fts, 0.0, INVERT_WEIGHT)``. ``k`` is
     ``K1 * (1 - B + B * length / avgdl)`` with the whole-table average length.
-    The result must be a count of one or more; anything else raises, because
+    Both may be numpy arrays of the same shape; a scalar gives an ``int``.
+    Every result must be a count of one or more; anything else raises, because
     it means the FTS5 formula is not the one this module assumes.
     """
-    denominator = phrase_idf * (K1 + 1.0) - score
-    if not (math.isfinite(score) and math.isfinite(denominator)) or denominator <= 0.0:
+    s = np.asarray(score, dtype=np.float64)
+    denominator = phrase_idf * (K1 + 1.0) - s
+    with np.errstate(all="ignore"):
+        count = s * np.asarray(k, dtype=np.float64) / denominator / INVERT_WEIGHT
+    nearest = np.rint(count)
+    ok = (np.isfinite(count) & (denominator > 0.0) & (nearest >= 1.0)
+          & (np.abs(count - nearest) <= _TOLERANCE))
+    if not bool(np.all(ok)):
         raise RuntimeError("source FTS frequency inversion failed")
-    count = score * k / denominator / INVERT_WEIGHT
-    nearest = round(count)
-    if nearest < 1 or abs(count - nearest) > _TOLERANCE:
-        raise RuntimeError("source FTS frequency inversion failed")
+    if nearest.ndim == 0:
+        return int(nearest)
     return nearest
 
 
@@ -131,39 +250,82 @@ def _whole_totals(conn: sqlite3.Connection, *, committed: bool) -> tuple[int, in
     return n_rows, tokens
 
 
-def _scope_totals(conn: sqlite3.Connection, scope: Scope) -> tuple[int, int]:
-    """Row count and token total of the FTS rows whose source is in the packs.
+def _all_rows(conn: sqlite3.Connection, pack_expr: str) -> ScopeRows:
+    """Every FTS row that has a source, with its length and the pack of its source.
 
-    The join is the one the keyword search uses, so a duplicate FTS row counts
-    once per row and an orphan FTS row does not count.
+    The rows are the rows of the join that the keyword search uses
+    (``doc_sources.source_id = content.c0``): a duplicate FTS row counts once
+    per row and an orphan FTS row does not count. The join runs in Python on
+    three plain scans, because a SQL join with one index lookup per row is
+    slower at a large row count. The result serves every pack set of one
+    snapshot.
     """
-    n_rows = tokens = 0
-    for (sz,) in conn.execute(
-        f"SELECT d.sz FROM {CONTENT} c JOIN doc_sources s ON s.source_id = c.c0 "
-        f"LEFT JOIN {DOCSIZE} d ON d.id = c.id WHERE {scope.pack_frag}",
-        scope.params,
-    ):
+    packs: dict[Any, int] = {}
+    source_pack = {
+        sid: packs.setdefault(pack_id, len(packs))
+        for sid, pack_id in conn.execute(f"SELECT s.source_id, {pack_expr} FROM doc_sources s")
+    }
+    sizes = dict(conn.execute(f"SELECT id, sz FROM {DOCSIZE}"))
+    rowids: list[int] = []
+    lengths: list[int] = []
+    pack_index: list[int] = []
+    for rowid, sid in conn.execute(f"SELECT id, c0 FROM {CONTENT} ORDER BY id"):
+        pack = source_pack.get(sid)
+        if pack is None:
+            continue
+        sz = sizes.get(rowid)
         if sz is None:
             raise RuntimeError("source FTS docsize row missing")
-        n_rows += 1
-        tokens += size_total(sz)
-    return n_rows, tokens
+        rowids.append(rowid)
+        lengths.append(size_total(sz))
+        pack_index.append(pack)
+    return ScopeRows(
+        np.asarray(rowids, dtype=np.int64),
+        np.asarray(lengths, dtype=np.float64),
+        np.asarray(pack_index, dtype=np.int64),
+        tuple(packs),
+        sum(lengths),
+    )
 
 
-def _phrase_rows(conn: sqlite3.Connection, phrase: str, scope: Scope) -> tuple[int, list[Any]]:
-    """Whole-table match count and the in-scope rows of one phrase."""
-    n_whole = conn.execute(
-        f"SELECT count(*) FROM {FTS} WHERE {FTS} MATCH :match", {"match": phrase}
-    ).fetchone()[0]
-    space_ok = f"(CASE WHEN {scope.space_cond} THEN 1 ELSE 0 END)" if scope.space_cond else "1"
-    rows = conn.execute(
-        f"SELECT f.rowid, bm25({FTS}, 0.0, :weight), d.sz, {scope.pack_expr}, {space_ok} "
-        f"FROM {FTS} f JOIN doc_sources s ON s.source_id = f.source_id "
-        f"LEFT JOIN {DOCSIZE} d ON d.id = f.rowid "
-        f"WHERE {FTS} MATCH :match AND {scope.pack_frag}",
-        {**scope.params, "weight": INVERT_WEIGHT, "match": phrase},
-    ).fetchall()
-    return int(n_whole), rows
+def _select(rows: ScopeRows, key: tuple[str, ...]) -> ScopeRows:
+    """The rows of ``rows`` whose pack id is one of ``key``."""
+    wanted = set(key)
+    chosen = np.asarray([i for i, p in enumerate(rows.packs) if p in wanted], dtype=np.int64)
+    mask = np.isin(rows.pack_index, chosen)
+    lengths = rows.lengths[mask]
+    return ScopeRows(rows.rowids[mask], lengths, rows.pack_index[mask], rows.packs,
+                     int(lengths.sum()))
+
+
+def _space_filter(conn: sqlite3.Connection, scope: Scope, rowids: np.ndarray) -> np.ndarray:
+    """The mask of ``rowids`` whose source meets the space condition of ``scope``."""
+    if not len(rowids):
+        return np.zeros(0, dtype=bool)
+    kept = np.fromiter((r[0] for r in conn.execute(
+        f"SELECT c.id FROM {CONTENT} c JOIN doc_sources s ON s.source_id = c.c0 "
+        f"WHERE c.id IN (SELECT value FROM json_each(:fts_rowids)) AND {scope.space_cond}",
+        {**scope.params, "fts_rowids": "[" + ",".join(str(int(r)) for r in rowids) + "]"},
+    )), dtype=np.int64)
+    return np.isin(rowids, kept)
+
+
+def _cached(cache: _Bound | None, key: tuple, build: Callable[[], Any]) -> Any:
+    found = cache.get(key) if cache is not None else None
+    if found is None:
+        found = build()
+        if cache is not None:
+            cache.put(key, found)
+    return found
+
+
+def _locate(sorted_ids: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Positions of ``ids`` in ``sorted_ids`` and the mask of ids found there."""
+    pos = np.searchsorted(sorted_ids, ids)
+    inside = pos < len(sorted_ids)
+    found = np.zeros(len(ids), dtype=bool)
+    found[inside] = sorted_ids[pos[inside]] == ids[inside]
+    return pos, found
 
 
 def rank(
@@ -172,69 +334,65 @@ def rank(
     scope: Scope,
     *,
     committed: bool,
-    open_cache: Callable[[], Any] | None = None,
-) -> list[Hit]:
+    open_cache: Callable[[], _Bound | None] | None = None,
+) -> Ranked:
     """Rank every in-scope row that matches ``query`` and meets the space condition.
 
     The order is score descending, then FTS rowid ascending: the order in
     which FTS5 returns rows of equal rank. ``committed`` is true when the
     caller opened the read transaction itself, so the connection holds no
-    uncommitted write. ``open_cache`` returns a ``_node_bm25_cache.Session``
-    or ``None``; it runs after the first read, which pins the snapshot.
+    uncommitted write. ``open_cache`` returns a bound ``ScopeCache`` or
+    ``None``; it runs after the first read, which pins the snapshot.
     """
     quoted = phrases(query)
     if not quoted:
-        return []
+        return _EMPTY
     n_whole, tokens_whole = _whole_totals(conn, committed=committed)
     if n_whole <= 0 or tokens_whole <= 0:
-        return []
-    session = open_cache() if open_cache is not None else None
-    key = (CACHE_KEY, *scope.key)
-    cached = session.scope_get(key) if session is not None else None
-    if cached is not None:
-        n_scope, tokens_scope = cached
-    else:
-        n_scope, tokens_scope = _scope_totals(conn, scope)
-        if session is not None:
-            session.scope_put(key, (n_scope, tokens_scope))
-    if n_scope <= 0 or tokens_scope <= 0:
-        return []
+        return _EMPTY
+    cache = open_cache() if open_cache is not None else None
+    in_scope: ScopeRows = _cached(cache, ("rows", scope.key), lambda: _select(
+        _cached(cache, ("all", scope.pack_expr), lambda: _all_rows(conn, scope.pack_expr)),
+        scope.key))
+    n_scope = len(in_scope.rowids)
+    if n_scope <= 0 or in_scope.tokens <= 0:
+        return _EMPTY
 
     avgdl_whole = float(tokens_whole) / float(n_whole)
-    avgdl_scope = float(tokens_scope) / float(n_scope)
-    counts: dict[int, dict[str, int]] = {}
-    rows_info: dict[int, tuple[int, str, bool]] = {}
-    scope_hits: dict[str, int] = {}
+    # Per distinct phrase: positions in ``in_scope`` of the matching rows and their counts.
+    found: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for phrase in dict.fromkeys(quoted):
-        n_hits, rows = _phrase_rows(conn, phrase, scope)
-        scope_hits[phrase] = len(rows)
-        whole_idf = idf(n_whole, n_hits)
-        for rowid, value, sz, pack_id, space_ok in rows:
-            if sz is None:
-                raise RuntimeError("source FTS docsize row missing")
-            length = size_total(sz)
-            k = K1 * (1 - B + B * length / avgdl_whole)
-            counts.setdefault(rowid, {})[phrase] = invert_frequency(-value, whole_idf, k)
-            rows_info[rowid] = (length, pack_id, bool(space_ok))
+        matched = conn.execute(
+            f"SELECT rowid, bm25({FTS}, 0.0, :weight) FROM {FTS} WHERE {FTS} MATCH :match",
+            {"weight": INVERT_WEIGHT, "match": phrase},
+        ).fetchall()
+        ids = np.fromiter((m[0] for m in matched), dtype=np.int64, count=len(matched))
+        values = np.fromiter((m[1] for m in matched), dtype=np.float64, count=len(matched))
+        pos, hit = _locate(in_scope.rowids, ids)
+        where = pos[hit]
+        k = K1 * (1 - B + B * in_scope.lengths[where] / avgdl_whole)
+        counts = invert_frequency(-values[hit], idf(n_whole, len(matched)), k) \
+            if len(where) else np.zeros(0)
+        found[phrase] = (where, counts)
 
-    scope_idf = {phrase: idf(n_scope, n) for phrase, n in scope_hits.items()}
-    hits: list[Hit] = []
-    for rowid, (length, pack_id, space_ok) in rows_info.items():
-        if not space_ok:
-            continue
-        hits.append(Hit(rowid, _score(quoted, counts[rowid], scope_idf, length, avgdl_scope),
-                        pack_id))
-    hits.sort(key=lambda h: (-h.score, h.rowid))
-    return hits
+    candidates = np.unique(np.concatenate([w for w, _c in found.values()]))
+    if scope.space_cond is not None:
+        candidates = candidates[_space_filter(conn, scope, in_scope.rowids[candidates])]
+    if not len(candidates):
+        return _EMPTY
 
-
-def _score(quoted: Sequence[str], row_counts: dict[str, int], scope_idf: dict[str, float],
-           length: int, avgdl: float) -> float:
-    """FTS5 bm25 of one row, in the operation order of fts5Bm25Function."""
-    score = 0.0
+    avgdl_scope = float(in_scope.tokens) / float(n_scope)
+    norm = 1 - B + B * in_scope.lengths[candidates] / avgdl_scope
+    scores = np.zeros(len(candidates))
     for phrase in quoted:
-        freq = float(row_counts.get(phrase, 0))
-        score += scope_idf[phrase] * (
-            (freq * (K1 + 1.0)) / (freq + K1 * (1 - B + B * length / avgdl))
-        )
-    return score
+        where, counts = found[phrase]
+        freq = np.zeros(len(candidates))
+        slot, present = _locate(candidates, where)
+        freq[slot[present]] = counts[present]
+        phrase_idf = idf(n_scope, len(where))
+        # FTS5 operation order: score += idf * ((f * (k1 + 1)) / (f + k1 * norm)).
+        scores = scores + phrase_idf * ((freq * (K1 + 1.0)) / (freq + K1 * norm))
+    rowids = in_scope.rowids[candidates]
+    order = np.lexsort((rowids, -scores))
+    return Ranked(rowids[order], scores[order], in_scope.pack_index[candidates][order],
+                  in_scope.packs)

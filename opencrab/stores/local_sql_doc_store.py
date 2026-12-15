@@ -132,6 +132,9 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         # off or the node index is unsupported. The switch is read once, here.
         self._bm25_cache: _ncache.PostingCache | None = None
         self._bm25_token: _ncache.TokenSource | None = None
+        # #814: rows of the requested pack sets for the source FTS rank. It shares the
+        # version token of the node BM25 cache and stays None when that token is off.
+        self._fts_scope_cache: _frank.ScopeCache | None = None
         self._init_conn_state(db_path, shared)
         try:
             self._init_db()
@@ -142,6 +145,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                     close=lambda conn: self._discard_conn(conn, strict=True),
                 )
                 self._bm25_cache = _ncache.PostingCache()
+                self._fts_scope_cache = _frank.ScopeCache()
         except BaseException as exc:
             # _init_db와 캐시 생성의 실패가 생성자 밖으로 나가면 등록한 공유 소유자를
             # 풀지 않아 수명 잠금이 남는다(#671). 잠금 시간 초과는 _init_db가 이미 닫고
@@ -979,7 +983,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             return []
         if not self._conn:
             return []
-        rows = self._keyword_ranked(query, pack_ids, spaces, lambda hits: hits[:limit])
+        rows = self._keyword_ranked(query, pack_ids, spaces, lambda ranked: ranked.top(limit))
         out: list[dict[str, Any]] = []
         skipped = 0
         for hit, row in rows:
@@ -995,8 +999,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         """Pack and space SQL of one FTS keyword call (#147 pack predicate, #52 spaces)."""
         packs = tuple(sorted({p for p in pack_ids if p}))
         pack_expr = self._dialect.json_truthy_text("s.metadata", "pack_id")
-        pack_frag, transform = self._dialect.in_string_array(pack_expr, ":packs")
-        params: dict[str, Any] = {"packs": transform(list(packs))}
+        params: dict[str, Any] = {}
         space_cond = None
         if spaces:
             # issue #415: json_get_safe -- one syntactically malformed
@@ -1005,16 +1008,16 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             names = [f"space{i}" for i in range(len(spaces))]
             space_cond = f"{space_expr} IN ({', '.join(':' + n for n in names)})"
             params.update(zip(names, spaces, strict=True))
-        return _frank.Scope(pack_expr, pack_frag, params, space_cond, packs)
+        return _frank.Scope(pack_expr, params, space_cond, packs)
 
     def _keyword_ranked(
         self,
         query: str,
         pack_ids: list[str],
         spaces: list[str] | None,
-        pick: Callable[[list[_frank.Hit]], list[_frank.Hit]],
+        pick: Callable[[_frank.Ranked], list[_frank.Hit]],
     ) -> list[tuple[_frank.Hit, Any]]:
-        """Rank in one read snapshot, keep ``pick(hits)`` and read their rows.
+        """Rank in one read snapshot, keep ``pick(ranked)`` and read their rows.
 
         The store opens the read transaction when the connection has none,
         like ``node_bm25_search``. A caller transaction stays open and gets
@@ -1023,18 +1026,23 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         scope = self._keyword_scope(pack_ids, spaces)
         conn = self._conn
         own = not conn.in_transaction
-        cache_scope = None
-        if own and self._bm25_cache is not None and self._bm25_token is not None:
-            cache_scope = _ncache.Scope.before_begin(self._bm25_cache, self._bm25_token)
+        open_cache = None
+        token_source, cache = self._bm25_token, self._fts_scope_cache
+        if own and token_source is not None and cache is not None:
+            # #667 rule: read the version token before BEGIN and confirm it after the
+            # first read pins the snapshot. Equal tokens mean no commit in between.
+            pre, stamp = token_source.read()
+
+            def open_cache() -> Any:
+                if pre is None or token_source() != pre:
+                    return None
+                return cache.bind(pre, stamp)
         try:
             # BEGIN is inside the try: an interrupted BEGIN can leave the transaction
             # open, and the commit below then closes it.
             if own:
                 conn.execute("BEGIN")
-            hits = pick(_frank.rank(
-                conn, query, scope, committed=own,
-                open_cache=cache_scope.open if cache_scope is not None else None,
-            ))
+            hits = pick(_frank.rank(conn, query, scope, committed=own, open_cache=open_cache))
             if not hits:
                 return []
             rows = {
@@ -1086,17 +1094,11 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         if not self._conn:
             return {}
 
-        def per_pack(hits: list[_frank.Hit]) -> list[_frank.Hit]:
-            kept: dict[str, list[_frank.Hit]] = {}
-            for hit in hits:
-                bucket = kept.setdefault(hit.pack_id, [])
-                if len(bucket) < per_pack_limit:
-                    bucket.append(hit)
-            return [hit for pid in sorted(kept) for hit in kept[pid]]
-
         out: dict[str, list[dict[str, Any]]] = {}
         skipped = 0
-        for hit, row in self._keyword_ranked(query, pack_ids, spaces, per_pack):
+        for hit, row in self._keyword_ranked(
+            query, pack_ids, spaces, lambda ranked: ranked.per_pack(per_pack_limit)
+        ):
             meta = _hit_metadata(row["meta"])
             if meta is None:
                 skipped += 1
