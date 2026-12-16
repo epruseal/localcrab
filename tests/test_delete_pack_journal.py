@@ -232,6 +232,36 @@ def _live_node_ids(graph, node_ids: list[str]) -> set[str]:
     return {nid for nid in node_ids if graph.get_node("Document", nid) is not None}
 
 
+@pytest.fixture
+def completed(monkeypatch):
+    """완료 정리(#682) 직전의 저널을 팩별로 담는다.
+
+    완료한 호출은 반환 전에 저널을 지운다. 그 호출이 남긴 축 상태는 이 사본으로 본다.
+    같은 팩이 다시 완료하면 마지막 사본으로 바뀐다.
+    """
+    snapshots: dict = {}
+    original = delete_journal.clear_journal
+
+    def _record(data_dir, pack_name, **kwargs):
+        snapshots[pack_name] = delete_journal.load_journal(data_dir, pack_name)
+        return original(data_dir, pack_name, **kwargs)
+
+    monkeypatch.setattr(delete_journal, "clear_journal", _record)
+    return snapshots
+
+
+def _reopen(tmp_path, pack_name: str, snapshot: dict, axis: str) -> None:
+    """완료 사본을 축 `axis` 하나만 미완료로 바꿔 저널로 되살린다.
+
+    완료한 삭제는 저널을 지우므로(#682) 다음 호출은 새 삭제가 된다. 완료 축의
+    재확인과 스킵 분기는 재개 분기의 계약이다. 그래서 그 시험은 검사 대상이 아닌
+    다른 축 하나가 미완료인 중단 저널에서 `resume=True` 를 건다.
+    """
+    journal = json.loads(json.dumps(snapshot))
+    journal["axes"][axis] = {"done": False, "count": 0}
+    delete_journal.save_journal(tmp_path, pack_name, journal)
+
+
 class _ChromaShapedButUnavailable:
     """`_collection` 을 가진(chroma 모양) 벡터 스토어지만 `available=False` —
     로컬 지적 4가 겨냥한 "연결·초기화 실패" 를 흉내낸다. `_NoVec`(그런 속성이
@@ -418,14 +448,13 @@ class TestJournalAtomicity:
             delete_journal.load_journal(tmp_path, "pack-notadict")
 
     def test_clear_journal_actually_removes_the_file_and_is_idempotent(self, tmp_path):
-        """`clear_journal` 은 "호출자가 부른다"(자기 docstring)는 유지보수 동작이다
-        — 아무 테스트도 이 함수를 직접 부르지 않았다(mutation testing 실증, #327):
-        본문을 통째로 지워도, `unlink(missing_ok=True)` 를 `missing_ok=False` 로
-        바꿔도 스위트가 그대로 통과했다.
+        """`clear_journal` 은 완료한 `delete_pack` 이 반환 전에 부른다(#682).
+        이 시험은 함수 자체를 직접 부른다(#327 mutation testing 에서 본문을 지워도
+        스위트가 통과했던 빈틈을 막는다).
 
         두 가지를 확인한다: (1) 저널이 있으면 지운 뒤 `load_journal` 이 `None` 을
         돌려준다, (2) 이미 없는 상태에서 다시 불러도 예외 없이 조용히 넘어간다
-        (`missing_ok=True` 계약 — 유지보수 스크립트가 두 번 불러도 안전해야 한다).
+        (`missing_ok=True` 계약 — 두 번 불러도 안전해야 한다).
         """
         delete_journal.save_journal(
             tmp_path, "pack-clear",
@@ -833,7 +862,7 @@ class TestDefaultResumeRequiresExplicitConfirmation:
 
 class TestDoneFlagAloneGatesReexecution:
     def test_partial_node_deletion_without_any_crash_leaves_graph_axis_not_done(
-        self, live, tmp_path
+        self, live, tmp_path, completed
     ):
         """그래프 삭제 루프는 노드별 예외를 삼키고 진행한다(load.py, `except
         Exception as exc: deleted = False`) — **크래시 없이 정상 종료해도** 일부만
@@ -869,8 +898,8 @@ class TestDoneFlagAloneGatesReexecution:
 
         # 재실행 — 명시 플래그로 남은 p2까지 마저 지운다(기본 호출은 이제 무쓰기 보고다).
         _delete("partial-pack", graph, docs, _NoVec(), resume=True, sql=_registry(tmp_path))
-        journal2 = delete_journal.load_journal(tmp_path, "partial-pack")
-        assert journal2["axes"]["graph_nodes"]["done"] is True
+        assert completed["partial-pack"]["axes"]["graph_nodes"]["done"] is True
+        assert delete_journal.load_journal(tmp_path, "partial-pack") is None
         assert _live_node_ids(graph, node_ids) == set(), "재실행 뒤에도 p2가 남아 있다"
 
 
@@ -879,7 +908,7 @@ class TestDoneFlagAloneGatesReexecution:
 # ---------------------------------------------------------------------------
 
 class TestVectorUnconfirmedNeverBecomesDone:
-    def test_pre_delete_query_unreadable_leaves_vector_axis_not_done(self, live, tmp_path):
+    def test_pre_delete_query_unreadable_leaves_vector_axis_not_done(self, live, tmp_path, completed):
         """G22(`test_pack_load.py`)와 같은 판독 불가 응답을 삭제 **전** 조회에
         주입한다. 기존 계약(0건 삭제·delete 미호출)은 그대로 성립해야 하고,
         **추가로** 저널의 vectors 축이 `done=False` 로 남아야 한다 — "카운트
@@ -909,11 +938,11 @@ class TestVectorUnconfirmedNeverBecomesDone:
         vec2 = _FakeChromaVec({"a1": "vecpack", "a2": "vecpack"})
         _register(tmp_path, "vecpack")
         _delete("vecpack", graph, docs, vec2, resume=True, sql=_registry(tmp_path))
-        journal2 = delete_journal.load_journal(tmp_path, "vecpack")
-        assert journal2["axes"]["vectors"]["done"] is True
+        assert completed["vecpack"]["axes"]["vectors"]["done"] is True
+        assert delete_journal.load_journal(tmp_path, "vecpack") is None
         assert vec2._collection.delete_calls, "복구 후 재실행에서 실제 삭제가 안 일어났다"
 
-    def test_structurally_unsupported_backend_is_done_immediately(self, live, tmp_path):
+    def test_structurally_unsupported_backend_is_done_immediately(self, live, tmp_path, completed):
         """대조군 — `_NoVec` 은 백엔드 모양 자체가 없다(구조적 미지원). 대기할
         것이 없으므로 즉시 done=True(#165 기존 계약과 동형).
 
@@ -924,10 +953,10 @@ class TestVectorUnconfirmedNeverBecomesDone:
         graph, docs = live
         _seed_pack(graph, docs, tmp_path, "novec-pack", ["z1"])
         _delete("novec-pack", graph, docs, _NoVec(), sql=_registry(tmp_path))
-        journal = delete_journal.load_journal(tmp_path, "novec-pack")
+        journal = completed["novec-pack"]
         assert journal["axes"]["vectors"] == {"done": True, "clean": True, "count": 0}
 
-    def test_connection_failure_shaped_backend_stays_not_done(self, live, tmp_path):
+    def test_connection_failure_shaped_backend_stays_not_done(self, live, tmp_path, completed):
         """[로컬 지적 4] `_collection` 을 가진 chroma 모양 객체지만
         `available=False` 인 경우는 "구조적 미지원" 이 아니라 "연결·초기화 실패"
         다 — 재시도하면 나을 수 있으므로 즉시 done 을 확정하면 안 된다. `_NoVec`
@@ -949,8 +978,8 @@ class TestVectorUnconfirmedNeverBecomesDone:
         # 연결이 복구된 뒤 resume=True로 재실행하면 실제로 확인되고 done=True로 수렴한다.
         vec2 = _FakeChromaVec({"w1": "vecfail-pack"})
         _delete("vecfail-pack", graph, docs, vec2, resume=True, sql=_registry(tmp_path))
-        journal2 = delete_journal.load_journal(tmp_path, "vecfail-pack")
-        assert journal2["axes"]["vectors"]["done"] is True
+        assert completed["vecfail-pack"]["axes"]["vectors"]["done"] is True
+        assert delete_journal.load_journal(tmp_path, "vecfail-pack") is None
 
     def test_shape_probe_exception_marks_unconfirmed_not_structural(
         self, live, tmp_path
@@ -1077,7 +1106,7 @@ class TestDoneJournalDriftRecheck:
         )
 
     def test_orphan_doc_nodes_added_after_completion_are_swept_on_resume(
-        self, live, tmp_path
+        self, live, tmp_path, completed
     ):
         """[리뷰 지적 1] `doc_node_extra_and_sources` 축이 이미 done=True 로
         완료된 뒤, 같은 팩 이름으로 태그된 고아 doc_nodes 행이 **새로** 생기면
@@ -1092,8 +1121,9 @@ class TestDoneJournalDriftRecheck:
         _seed_pack(graph, docs, tmp_path, "docdrift-pack", ["e1"])
         n1, *_ = _delete("docdrift-pack", graph, docs, _NoVec(), sql=_registry(tmp_path))
         assert n1 == 1
-        journal = delete_journal.load_journal(tmp_path, "docdrift-pack")
+        journal = completed["docdrift-pack"]
         assert journal["axes"]["doc_node_extra_and_sources"]["done"] is True
+        _reopen(tmp_path, "docdrift-pack", journal, "graph_nodes")
 
         # 완료 이후 유입을 흉내낸다 — 같은 pack_id 로 태그된 고아 doc_nodes 행을
         # 그래프 트윈 없이 직접 심는다(`test_pack_load.py` 의 "보강 경로" 검사와
@@ -1116,11 +1146,11 @@ class TestDoneJournalDriftRecheck:
         assert n2 == 1, (
             f"완료 이후 유입된 고아 doc_nodes 행이 재개에서 안 지워졌다 (실제 {n2})"
         )
-        journal2 = delete_journal.load_journal(tmp_path, "docdrift-pack")
-        assert journal2["axes"]["doc_node_extra_and_sources"]["done"] is True
+        assert completed["docdrift-pack"]["axes"]["doc_node_extra_and_sources"]["done"] is True
+        assert delete_journal.load_journal(tmp_path, "docdrift-pack") is None
 
     def test_doc_sources_only_drift_without_doc_nodes_is_swept_on_resume(
-        self, live, tmp_path
+        self, live, tmp_path, completed
     ):
         """[리뷰 지적 1 잔여 사각 보강] `live_docs`(doc_sources 드리프트)만
         단독으로도 축을 재시도시켜야 한다 — 위 고아 doc_nodes 테스트는
@@ -1137,8 +1167,9 @@ class TestDoneJournalDriftRecheck:
         _seed_pack(graph, docs, tmp_path, "docsrcdrift-pack", ["j1"])
         n1, *_ = _delete("docsrcdrift-pack", graph, docs, _NoVec(), sql=_registry(tmp_path))
         assert n1 == 1
-        journal = delete_journal.load_journal(tmp_path, "docsrcdrift-pack")
+        journal = completed["docsrcdrift-pack"]
         assert journal["axes"]["doc_node_extra_and_sources"]["done"] is True
+        _reopen(tmp_path, "docsrcdrift-pack", journal, "graph_nodes")
 
         # 완료 이후 유입을 흉내낸다 — doc_nodes 는 건드리지 않고 doc_sources
         # (청크) 행만 같은 pack_id 로 직접 upsert 한다.
@@ -1152,11 +1183,11 @@ class TestDoneJournalDriftRecheck:
         assert docs.get_source("orphan-chunk-1") is None, (
             "완료 이후 유입된 doc_sources 행이 재개에서 안 지워졌다"
         )
-        journal2 = delete_journal.load_journal(tmp_path, "docsrcdrift-pack")
-        assert journal2["axes"]["doc_node_extra_and_sources"]["done"] is True
+        assert completed["docsrcdrift-pack"]["axes"]["doc_node_extra_and_sources"]["done"] is True
+        assert delete_journal.load_journal(tmp_path, "docsrcdrift-pack") is None
 
     def test_done_vectors_axis_rechecked_when_backend_becomes_unavailable(
-        self, live, tmp_path
+        self, live, tmp_path, completed
     ):
         """[리뷰 지적 1+2] vectors 축이 `available=True` 백엔드로 이미
         done=True 완료된 뒤, 같은 팩을 (모양은 chroma 지만) `available=False`
@@ -1171,8 +1202,9 @@ class TestDoneJournalDriftRecheck:
         _seed_pack(graph, docs, tmp_path, "vecdrift-pack", ["f1"])
         vec1 = _FakeChromaVec({"f1": "vecdrift-pack"})
         _delete("vecdrift-pack", graph, docs, vec1, sql=_registry(tmp_path))
-        journal = delete_journal.load_journal(tmp_path, "vecdrift-pack")
+        journal = completed["vecdrift-pack"]
         assert journal["axes"]["vectors"]["done"] is True
+        _reopen(tmp_path, "vecdrift-pack", journal, "doc_node_extra_and_sources")
 
         vec2 = _ChromaShapedButUnavailable()
         _delete("vecdrift-pack", graph, docs, vec2, resume=True, sql=_registry(tmp_path))
@@ -1183,7 +1215,7 @@ class TestDoneJournalDriftRecheck:
         )
 
     def test_available_vectors_axis_requeries_and_reopens_on_live_drift(
-        self, live, tmp_path
+        self, live, tmp_path, completed
     ):
         """[재리뷰 P1, id 3948759915] `available=True` 인 채로 완료된 vectors
         축도, 완료 이후 이 팩에 재유입된 라이브 벡터가 있으면 재개 호출이
@@ -1203,6 +1235,7 @@ class TestDoneJournalDriftRecheck:
         _seed_pack(graph, docs, tmp_path, "vecnodrift-pack", ["g1"])
         vec1 = _FakeChromaVec({"g1": "vecnodrift-pack"})
         _delete("vecnodrift-pack", graph, docs, vec1, sql=_registry(tmp_path))
+        _reopen(tmp_path, "vecnodrift-pack", completed["vecnodrift-pack"], "doc_node_extra_and_sources")
 
         # 완료 이후 재유입을 흉내낸다 — 새 핸들에 같은 pack_id 로 라이브
         # 벡터가 다시 존재하는 상태를 만든다(동시 writer 나 부분 복원 등).
@@ -1220,11 +1253,11 @@ class TestDoneJournalDriftRecheck:
         # 실제로 사라졌음을 직접 확인한다(설계검증 v5 DISAGREE 반영).
         post = pack_load._live_vec_ids(vec2, "vecnodrift-pack")
         assert "g1" not in post, f"재유입된 벡터 g1 이 재개 뒤에도 실제로 남아 있다: {post!r}"
-        journal = delete_journal.load_journal(tmp_path, "vecnodrift-pack")
-        assert journal["axes"]["vectors"]["done"] is True
+        assert completed["vecnodrift-pack"]["axes"]["vectors"]["done"] is True
+        assert delete_journal.load_journal(tmp_path, "vecnodrift-pack") is None
 
     def test_malformed_chroma_peek_response_is_treated_as_unconfirmed_not_empty(
-        self, live, tmp_path
+        self, live, tmp_path, completed
     ):
         """[codex PR 리뷰 P1, 2026-09-07] peek 이 chroma 조회 응답을 판독할
         수 없으면(malformed, 예: `"ids"` 키 없는 dict) 이를 "확인된 0건"과
@@ -1247,8 +1280,9 @@ class TestDoneJournalDriftRecheck:
         _seed_pack(graph, docs, tmp_path, "vecmalformedpeek-pack", ["q1"])
         vec1 = _FakeChromaVec({"q1": "vecmalformedpeek-pack"})
         _delete("vecmalformedpeek-pack", graph, docs, vec1, sql=_registry(tmp_path))
-        journal = delete_journal.load_journal(tmp_path, "vecmalformedpeek-pack")
+        journal = completed["vecmalformedpeek-pack"]
         assert journal["axes"]["vectors"]["done"] is True
+        _reopen(tmp_path, "vecmalformedpeek-pack", journal, "doc_node_extra_and_sources")
 
         # 재유입 — 완료 이후 같은 pack_id 로 q1 이 다시 존재.
         vec2 = _FakeChromaVec({"q1": "vecmalformedpeek-pack"})
@@ -1263,11 +1297,11 @@ class TestDoneJournalDriftRecheck:
             "peek 의 malformed 응답을 '재유입 없음'으로 오인해 재유입된 q1 "
             f"이 재개 뒤에도 실제로 남아 있다: {post!r}"
         )
-        journal2 = delete_journal.load_journal(tmp_path, "vecmalformedpeek-pack")
-        assert journal2["axes"]["vectors"]["done"] is True
+        assert completed["vecmalformedpeek-pack"]["axes"]["vectors"]["done"] is True
+        assert delete_journal.load_journal(tmp_path, "vecmalformedpeek-pack") is None
 
     def test_peek_does_not_reread_available_when_rechecking_a_done_axis(
-        self, live, tmp_path
+        self, live, tmp_path, completed
     ):
         """[검증 라운드 M4] 이미 done=True·available=True 인 vectors 축을
         재개 호출이 peek 할 때도 `available` 은 드리프트 탐침이 최초에
@@ -1290,8 +1324,9 @@ class TestDoneJournalDriftRecheck:
         _seed_pack(graph, docs, tmp_path, "vecpeekreread-pack", ["p1"])
         vec1 = _AvailableCountingChromaVec({"p1": "vecpeekreread-pack"})
         _delete("vecpeekreread-pack", graph, docs, vec1, sql=_registry(tmp_path))
-        journal = delete_journal.load_journal(tmp_path, "vecpeekreread-pack")
+        journal = completed["vecpeekreread-pack"]
         assert journal["axes"]["vectors"]["done"] is True
+        _reopen(tmp_path, "vecpeekreread-pack", journal, "doc_node_extra_and_sources")
 
         # 재유입 없음 — 완료된 팩에 남은 라이브 벡터가 없는 정상 상태.
         vec2 = _AvailableCountingChromaVec({})
@@ -1302,11 +1337,11 @@ class TestDoneJournalDriftRecheck:
             "드리프트 탐침의 최초 1회로 끝나야 한다(캐시한 backend 를 "
             "peek 이 재사용하지 않고 다시 조회했다는 뜻)"
         )
-        journal2 = delete_journal.load_journal(tmp_path, "vecpeekreread-pack")
-        assert journal2["axes"]["vectors"]["done"] is True
+        assert completed["vecpeekreread-pack"]["axes"]["vectors"]["done"] is True
+        assert delete_journal.load_journal(tmp_path, "vecpeekreread-pack") is None
 
     def test_available_is_read_exactly_once_per_delete_pack_call(
-        self, live, tmp_path
+        self, live, tmp_path, completed
     ):
         """[리뷰 P2] `delete_pack` 은 shaped 벡터스토어의 `available` 을 호출당
         정확히 한 번만 읽어야 한다. 위 드리프트 탐침이 한 번 읽고
@@ -1327,7 +1362,7 @@ class TestDoneJournalDriftRecheck:
         assert vec._reads == 1, (
             f"available 을 {vec._reads}번 읽었다 — 호출당 정확히 1번이어야 한다"
         )
-        journal = delete_journal.load_journal(tmp_path, "vecdoubleread-pack")
+        journal = completed["vecdoubleread-pack"]
         assert journal["axes"]["vectors"]["done"] is True, (
             "available 이중 읽기로 vectors 축이 저널에 기록되지 못했다: "
             f"{journal['axes']['vectors']!r}"
@@ -1361,7 +1396,7 @@ class TestDoneJournalDriftRecheck:
         )
 
     def test_available_read_failure_rechecks_previously_done_vectors_axis(
-        self, live, tmp_path
+        self, live, tmp_path, completed
     ):
         """[리뷰 P2-2, 설계검증 r1 DISAGREE 반영] vectors 축이 이미
         done=True 로 완료된 뒤, 재개 호출에서 `available` 읽기 자체가
@@ -1380,8 +1415,9 @@ class TestDoneJournalDriftRecheck:
         _seed_pack(graph, docs, tmp_path, "vecreadfailresume-pack", ["n1"])
         vec1 = _FakeChromaVec({"n1": "vecreadfailresume-pack"})
         _delete("vecreadfailresume-pack", graph, docs, vec1, sql=_registry(tmp_path))
-        journal = delete_journal.load_journal(tmp_path, "vecreadfailresume-pack")
+        journal = completed["vecreadfailresume-pack"]
         assert journal["axes"]["vectors"]["done"] is True
+        _reopen(tmp_path, "vecreadfailresume-pack", journal, "doc_node_extra_and_sources")
 
         vec2 = _AvailableRaisesAlways()
         _delete(
@@ -1396,7 +1432,7 @@ class TestDoneJournalDriftRecheck:
         )
 
     def test_shape_probe_exception_at_drift_computation_forces_retry(
-        self, live, tmp_path
+        self, live, tmp_path, completed
     ):
         """[#327 재리뷰 지적 2, 호출자 레벨 보강] vectors 축이 이미 done=True
         로 완료된 뒤, 재개 호출에서 `available` 읽기는 성공하지만(`False`)
@@ -1420,8 +1456,9 @@ class TestDoneJournalDriftRecheck:
         _seed_pack(graph, docs, tmp_path, "shapehostileresume-pack", ["o1"])
         vec1 = _FakeChromaVec({"o1": "shapehostileresume-pack"})
         _delete("shapehostileresume-pack", graph, docs, vec1, sql=_registry(tmp_path))
-        journal = delete_journal.load_journal(tmp_path, "shapehostileresume-pack")
+        journal = completed["shapehostileresume-pack"]
         assert journal["axes"]["vectors"]["done"] is True
+        _reopen(tmp_path, "shapehostileresume-pack", journal, "doc_node_extra_and_sources")
 
         vec2 = _ShapeProbeHostile()
         _delete(
@@ -1433,7 +1470,7 @@ class TestDoneJournalDriftRecheck:
         )
 
     def test_new_graph_node_added_after_completion_is_swept_on_resume(
-        self, live, tmp_path
+        self, live, tmp_path, completed
     ):
         """[재리뷰 P1, id 3947844473; 상위 원지적 id 3946096629]
         `node_twin_loop`/`graph_nodes` 축이 이미 `done=True`로 완료된 뒤, 같은
@@ -1454,10 +1491,11 @@ class TestDoneJournalDriftRecheck:
         _seed_pack(graph, docs, tmp_path, "graphdrift-pack", ["m1"])
         n1, *_ = _delete("graphdrift-pack", graph, docs, _NoVec(), sql=_registry(tmp_path))
         assert n1 == 1
-        journal = delete_journal.load_journal(tmp_path, "graphdrift-pack")
+        journal = completed["graphdrift-pack"]
         assert journal["axes"]["node_twin_loop"]["done"] is True
         assert journal["axes"]["graph_nodes"]["done"] is True
         assert graph.get_node("Document", "m1") is None
+        _reopen(tmp_path, "graphdrift-pack", journal, "doc_node_extra_and_sources")
 
         # 완료 이후 유입을 흉내낸다 — 같은 팩에 새 노드 m2 를 재적재한다.
         _seed_pack(graph, docs, tmp_path, "graphdrift-pack", ["m2"])
@@ -1475,9 +1513,10 @@ class TestDoneJournalDriftRecheck:
         assert docs.get_node_doc("resource", "m2") is None, (
             "완료 이후 유입된 노드의 doc 트윈이 재개에서 안 지워졌다"
         )
-        journal2 = delete_journal.load_journal(tmp_path, "graphdrift-pack")
+        journal2 = completed["graphdrift-pack"]
         assert journal2["axes"]["node_twin_loop"]["done"] is True
         assert journal2["axes"]["graph_nodes"]["done"] is True
+        assert delete_journal.load_journal(tmp_path, "graphdrift-pack") is None
 
 
 # ---------------------------------------------------------------------------
@@ -1486,7 +1525,7 @@ class TestDoneJournalDriftRecheck:
 
 class TestDocAxisStickyFailureFlag:
     def test_doc_delete_failure_leaves_node_twin_loop_not_done_and_gates_graph_axis(
-        self, live, tmp_path
+        self, live, tmp_path, completed
     ):
         """[로컬 지적 7] `node_twin_loop` 의 개별 `docs.delete_node_doc()` 실패는
         기존처럼 삼키고 계속 진행하되(관용 계약 불변), 하나라도 삼켰으면 sticky
@@ -1526,9 +1565,10 @@ class TestDocAxisStickyFailureFlag:
         assert journal["axes"]["graph_nodes"].get("done") is not True
 
         _delete("docfail-pack", graph, docs, _NoVec(), resume=True, sql=_registry(tmp_path))
-        journal2 = delete_journal.load_journal(tmp_path, "docfail-pack")
+        journal2 = completed["docfail-pack"]
         assert journal2["axes"]["node_twin_loop"]["done"] is True
         assert journal2["axes"]["graph_nodes"]["done"] is True
+        assert delete_journal.load_journal(tmp_path, "docfail-pack") is None
         assert _live_node_ids(graph, node_ids) == set()
 
 
@@ -1556,7 +1596,7 @@ def _run_kill_script(tmp_path: Path, body: str) -> subprocess.CompletedProcess:
 
 class TestMultipleCrashPoints:
     def test_sigkill_right_after_doc_axis_commits_reports_then_completes_only_with_resume_flag(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, completed
     ):
         """1번째 훅 위치: doc 축(node_twin_loop + doc_node_extra_and_sources)의
         마지막 커밋 직후·graph 축 진입 이전에 실 SIGKILL. [리드 재정의 핵심 계약]
@@ -1651,9 +1691,10 @@ class TestMultipleCrashPoints:
 
             # 2단계: 명시 플래그로 완주.
             _n, _c, _v = _delete("crash-pack", graph, docs, _NoVec(), user="crash-user", resume=True, sql=_registry(tmp_path))
-            journal_after = delete_journal.load_journal(tmp_path, "crash-pack")
+            journal_after = completed["crash-pack"]
             assert journal_after["axes"]["graph_nodes"]["done"] is True
             assert journal_after["axes"]["vectors"]["done"] is True
+            assert delete_journal.load_journal(tmp_path, "crash-pack") is None
             assert graph.get_node("Document", "k1") is None
             assert graph.get_node("Document", "k2") is None
         finally:
@@ -1661,7 +1702,7 @@ class TestMultipleCrashPoints:
             docs.close()
 
     def test_sigkill_right_after_graph_axis_commits_reports_then_completes_only_with_resume_flag(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, completed
     ):
         """2번째 훅 위치: graph 축 완료 직후. [리드 재정의 핵심 계약] 무플래그
         재실행은 보고만 하고 멈추며(doc 축은 다시 불리지 않는다 — 이미 done),
@@ -1754,8 +1795,9 @@ class TestMultipleCrashPoints:
             assert doc_calls == [], (
                 f"doc 축이 이미 done인데도 resume=True 재개가 다시 실행했다: {doc_calls}"
             )
-            journal = delete_journal.load_journal(tmp_path, "crash-pack-2")
+            journal = completed["crash-pack-2"]
             assert journal["axes"]["vectors"]["done"] is True
+            assert delete_journal.load_journal(tmp_path, "crash-pack-2") is None
         finally:
             graph.close()
             docs.close()
@@ -1812,12 +1854,12 @@ class TestResumeSummaryText:
 
 class TestResumeSkipDoesNotReuseCountInReturnValue:
     def test_graph_nodes_skip_branch_does_not_add_prior_count_to_node_del(
-        self, live, tmp_path
+        self, live, tmp_path, completed
     ):
         """1회차가 노드 3개를 정상 완료시키면 `graph_nodes` 축에 `done=True,
-        count=3`이 남는다. `delete_pack`은 완료 저널을 스스로 지우지 않으므로
-        2회차 `resume=True`는 이미 done인 `graph_nodes`를 스킵 분기(`elif
-        _axis_done("graph_nodes")`)로 탄다. 그 분기는 이번 실행에서 아무
+        count=3`이 기록된다. 완료한 호출은 저널을 지우므로(#682) 그 사본을
+        다른 축 하나만 미완료로 되살린다. 2회차 `resume=True`는 이미 done인
+        `graph_nodes`를 스킵 분기(`elif _axis_done("graph_nodes")`)로 탄다. 그 분기는 이번 실행에서 아무
         노드도 지우지 않았으므로 반환값의 `node_del`은 0이어야 한다.
 
         역변이: `elif _axis_done("graph_nodes"): node_del +=
@@ -1832,8 +1874,9 @@ class TestResumeSkipDoesNotReuseCountInReturnValue:
             "graphskip-pack", graph, docs, _NoVec(), sql=_registry(tmp_path)
         )
         assert node_del == 3
-        journal = delete_journal.load_journal(tmp_path, "graphskip-pack")
+        journal = completed["graphskip-pack"]
         assert journal["axes"]["graph_nodes"] == {"done": True, "count": 3}
+        _reopen(tmp_path, "graphskip-pack", journal, "doc_node_extra_and_sources")
 
         node_del2, _chunk_sql_del2, _chunk_vec_del2 = _delete(
             "graphskip-pack", graph, docs, _NoVec(), resume=True, sql=_registry(tmp_path)
@@ -1843,10 +1886,11 @@ class TestResumeSkipDoesNotReuseCountInReturnValue:
         )
 
     def test_vectors_skip_branch_does_not_reuse_prior_count_or_backend_label(
-        self, live, tmp_path, capsys
+        self, live, tmp_path, capsys, completed
     ):
         """1회차가 chroma 모양 벡터스토어로 2건을 확인·삭제해 `vectors` 축에
-        `done=True, count=2`가 남는다. 2회차 `resume=True`는 라이브 벡터
+        `done=True, count=2`가 기록된다. 완료한 호출은 저널을 지우므로(#682)
+        그 사본을 다른 축 하나만 미완료로 되살린다. 2회차 `resume=True`는 라이브 벡터
         재유입 여부를 peek 으로 한 번 확인하지만(#327 재리뷰 P1), 이 팩에는
         재유입이 없으므로(빈 백엔드) peek 이 드리프트를 확정하지 않고 그대로
         스킵 분기(`else: chunk_vec_del = ...`)를 탄다. peek 은 조회일 뿐
@@ -1871,8 +1915,9 @@ class TestResumeSkipDoesNotReuseCountInReturnValue:
         _register(tmp_path, "vectorskip-pack")
         _delete("vectorskip-pack", graph, docs, vec, sql=_registry(tmp_path))
         capsys.readouterr()  # 1회차 출력은 버린다 — 2회차(재개) 출력만 본다
-        journal = delete_journal.load_journal(tmp_path, "vectorskip-pack")
+        journal = completed["vectorskip-pack"]
         assert journal["axes"]["vectors"] == {"done": True, "clean": True, "count": 2}
+        _reopen(tmp_path, "vectorskip-pack", journal, "doc_node_extra_and_sources")
 
         vec2 = _FakeChromaVec({})  # available=True, 열거는 되지만 결과 0건(재유입 없음)
         _node_del, _chunk_sql_del, chunk_vec_del = _delete(

@@ -20,6 +20,9 @@
   4. 저널이 찢어져 파싱할 수 없으면 "없음"으로 접지 않고 `DeletePackJournalCorrupt`
      를 던진다 — 소유 증거가 있는데 없는 것처럼 굴면 다른 실행이 같은 팩에 겹쳐
      쓴다.
+  5. 한 호출이 정상 종료하면서 모든 축을 `done` 으로 두면 `delete_pack` 이 반환 전에
+     `clear_journal` 로 저널을 지운다(#682). 그래서 같은 팩의 다음 삭제는 저널 없이
+     시작한다. 진입에서 읽은 저널은 축 상태와 관계없이 1~3을 따른다.
 
 축 값의 재실행 여부는 **`done` 플래그로만** 판정한다(`count`/`clean` 이 채워져
 있어도 그것을 "이미 실행됨"의 근거로 쓰지 않는다) — 정상 종료해도 개별 노드 실패를
@@ -36,6 +39,9 @@ from pathlib import Path
 from typing import Any
 
 JOURNAL_SCHEMA = 1
+
+# 다섯 파일과 PG `delete_pack` 의 축 이름 정본(schema 1). 완료 판정과 저널 초기화가 함께 쓴다.
+JOURNAL_AXES = ("node_twin_loop", "doc_node_extra_and_sources", "graph_nodes", "vectors")
 
 
 class DeletePackJournalCorrupt(Exception):  # noqa: N818 - public domain exception name
@@ -176,7 +182,36 @@ def _save_journal(data_dir: str | os.PathLike[str], pack_name: str, payload: dic
         os.close(dir_fd)
 
 
-def clear_journal(data_dir: str | os.PathLike[str], pack_name: str) -> None:
-    """모든 축이 `done` 이면 호출자가 부른다 — 완료된 삭제의 저널을 치운다."""
-    with journal_lock(data_dir):
+def is_complete(journal: Any) -> bool:
+    """schema 1 저널의 모든 축이 정확히 `done=True` 이면 참이다.
+
+    축이 빠졌거나 `done` 이 `True` 가 아니거나 모양이 다르면 거짓이다(보수적 판정).
+    `schema` 도 정확히 정수 1이어야 한다. `True` 와 `1.0` 은 `== 1` 이지만 완료로 보지 않는다.
+    진입한 저널을 끝난 삭제로 접는 데 쓰지 않는다. 재개 도중 죽은 저널도 모든 축이
+    참일 수 있기 때문이다(#682). 한 호출이 정상 종료한 뒤의 정리 판정에만 쓴다.
+    """
+    if not isinstance(journal, dict):
+        return False
+    schema = journal.get("schema")
+    if type(schema) is not int or schema != JOURNAL_SCHEMA:
+        return False
+    axes = journal.get("axes")
+    if not isinstance(axes, dict):
+        return False
+    return all(
+        isinstance(axes.get(name), dict) and axes[name].get("done") is True
+        for name in JOURNAL_AXES
+    )
+
+
+def clear_journal(
+    data_dir: str | os.PathLike[str], pack_name: str, *, timeout: float | None = None,
+) -> None:
+    """완료된 삭제의 저널을 저널 잠금 아래에서 지운다.
+
+    `delete_pack` 은 한 호출이 정상 종료하면서 모든 축을 `done` 으로 둔 때만 부른다(#682).
+    `unlink` 한 번이라 중간 상태가 없다. 지우기 전에 죽으면 완료 저널이 남고, 다음
+    호출은 그것을 다른 저널과 같이 보고한다. 운영자의 `resume=True` 가 정리한다.
+    """
+    with journal_lock(data_dir, timeout=timeout):
         journal_path(data_dir, pack_name).unlink(missing_ok=True)

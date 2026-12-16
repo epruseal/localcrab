@@ -20,7 +20,7 @@
 | `normalize.py` | 순수 정규화 함수 — 라벨·공간 해석(`resolve_node_space_type`, `resolve_edge`), grammar 판정(`fits`류) | 부작용 없음(스토어 쓰기·env·파일 I/O 없음). 적재 경로·grammar 게이트·리포트가 **같은 함수**를 호출해야 판정이 갈라지지 않는다 |
 | `build.py` | 생산자 헬퍼 — `Pack(slug, title)` 클래스. uid 네임스페이싱, evidence/청크 생성, 빌드타임 검증 | `schema.py`/`jsonl_io.py` 계약대로 쓰는 쪽이며 집합·표를 재선언하지 않는다 |
 | `load.py` | 적재기 — 3-jsonl을 그래프/문서/SQL/벡터 4스토어에 반영 | 쓰기 함수는 각자 `live_data.require_live_data()`를 호출한다(진입점 한 곳에서만 부르면 진입점을 우회하는 직접 호출 경로에서 가드가 빠진다) |
-| `delete_journal.py` | `delete_pack`의 크로스 스토어 부분 삭제 재개 저널(#327) — 저널 원자적 읽기/쓰기·예외 타입 정본 | 저널 자체를 정리(`clear_journal`)하는 결정은 안 한다 — "호출자가 부른다"(자기 docstring), `delete_pack`은 완료해도 스스로 안 지운다 |
+| `delete_journal.py` | `delete_pack`의 크로스 스토어 부분 삭제 재개 저널(#327) — 저널 원자적 읽기/쓰기·예외 타입·축 이름(`JOURNAL_AXES`)·완료 판정(`is_complete`) 정본 | 정리 시점은 정하지 않는다. `delete_pack`이 정상 종료하며 모든 축을 `done`으로 둔 호출에서만 `clear_journal`을 부른다(#682) |
 | `live_data.py` | 쓰기 경로 공통 가드 — 대상 데이터 디렉터리가 실재하는지 확인 | 값을 어떤 방식으로도 정규화(expanduser 등)하지 않는다 — 정규화는 항상 수용 집합을 넓히고, 넓어진 만큼이 엉뚱한 저장소로 잘못 쓸 위험이다 |
 | `gates/` | 구조 품질 게이트 3종 — `dangling.py`(참조 무결성 + evidence/chunk 대사), `grammar_fit.py`(적재 시 grammar로 튕길 엣지 사전 예측), `score.py`(100점 루브릭 채점 `grade_pack`) | **판정만 하고 출력하지 않는다** — 형식·argv·종료코드는 호출자 CLI 몫. 팩 종류별 도메인 지식(어느 팩이 어떤 출처를 가져야 하는가 등)은 여기 두지 않는다 — 그러면 패키지가 특정 팩 컬렉션을 알게 되어 단방향 의존이 깨진다 |
 | `cloud.py` | 3-jsonl → `opencrab-cloud-pack-v1` ZIP (OpenCrab Cloud 업로드용) | `assembler.py`와는 **다른 산출물** — 아래 참조 |
@@ -494,9 +494,32 @@ principal 확인, 소유권 검사 순으로 건 뒤에야 잠금 파일, 저널
 존재를 알 수 없고(`PackNotFoundError`) ready 팩도 지우지 못한다. 검사 뒤 소유권이
 바뀌는 창은 청크 로더와 같은 의도한 모서리다. 재현: `pytest tests/test_pack_delete_gate.py -q`.
 
-완료된 저널은 `delete_pack` 이 스스로 지우지 않는다 — `clear_journal()` 자신의
-docstring 이 "호출자가 부른다"고 명시하며, 완료 직후 축 상태를 다시 확인하려는
-호출자(테스트 포함)가 `load_journal` 의 `None` 을 만나면 안 되기 때문이다.
+**완료 정리(#682).** 한 호출이 정상 종료하면서 네 축을 모두 `done` 으로 두면 `delete_pack` 은
+반환 전에 `clear_journal()` 로 저널을 지운다. 새 삭제와 `resume=True` 재개 모두 같다. 그래서 "삭제
+뒤 재적재" 로더는 같은 팩을 다시 `resume` 없이 지운다. 축 하나라도 `done` 이 아니면 저널을 남긴다.
+
+- 판정은 `delete_journal.is_complete()` 하나로 한다. 축이 빠졌거나 `done` 이 정확히 `True` 가
+  아니거나 `schema` 가 정수 1이 아니면 미완료다.
+- 판정 대상은 이번 호출이 끝난 뒤의 저널이다. 모든 축이 `done` 인 저널로 진입해 재개해도
+  이번 호출이 축 하나를 끝내지 못하면 저널을 남긴다.
+- 진입에서 읽은 저널은 모든 축이 `done` 이어도 위 1~4를 따른다(기본 보고, 명시 재개). 재개
+  도중 죽은 저널도 드리프트로 다시 들어간 축의 이전 `done` 이 남아 모든 축이 참일 수 있다.
+  그래서 완료로 접지 않는다.
+- 정리는 호출 전체를 감싸는 팩 삭제 잠금 안에서, 저널 잠금 아래 `unlink` 한 번으로 한다. 같은
+  팩의 다른 삭제는 중간 상태를 보지 못한다. 다섯 파일 백업도 저널 디렉터리를 같은 저널 잠금
+  아래에서 복사한다.
+- 마지막 축 커밋과 `unlink` 사이에 죽으면 완료 저널이 남는다. 다음 호출은 그것을 보고하고
+  `resume=True` 가 완주하며 정리한다. 재개할 축이 없으므로 재개 가능성을 잃지 않는다. 같은 이유로
+  `unlink` 뒤 디렉터리 fsync 는 하지 않는다.
+- 정리가 `OSError`(잠금 대기 초과 포함)로 실패하면 이미 커밋된 삭제 결과를 그대로 반환하고 경고를
+  남긴다. 남은 완료 저널은 위와 같이 처리한다.
+- 이 수정 이전에 남은 완료 저널도 같다. 그 팩의 다음 삭제는 Pending 을 보고하고 `resume=True` 한
+  번이 정리한다. 다만 위 3번의 동일성 검사는 그대로라, 등록 행의 `created_at` 이 저널의 스냅샷과
+  다르면 `resume=True` 도 `DeletePackJournalConflict` 로 거부한다. 다섯 파일 `delete_pack` 은 등록 행을
+  지우지 않으므로 삭제 뒤 재적재만으로는 이 경우가 생기지 않는다. 삭제 잠금 파일
+  (`delete-pack-<slug>.lock`)은 flock 대상이라 그대로 남는다(#639).
+
+재현: `pytest tests/test_delete_pack_journal_clear.py -q`.
 
 다섯 파일과 PG의 외부 저널 계약은 다른 쓰기 진입점의 저널 펜스와 동일 이름 재생성의 세대 구분을 다루지 않는다. 단일 공개 원자 삭제는 시작 세대를 검증하고 종료하며 재개 호출을 거부한다.
 
