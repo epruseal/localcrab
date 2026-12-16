@@ -213,11 +213,14 @@ def test_it16_partial_schema_is_refused(world):
     conn = sqlite3.connect(str(world.db))
     try:
         conn.execute("DROP INDEX idx_versions_pack")
+        # 열도 지워 둔다. partial이면 거부하므로 더할 열이 없어도 계획은 그 열을 보이지 않는다.
+        conn.execute("ALTER TABLE packs DROP COLUMN member_gen")
         conn.commit()
     finally:
         conn.close()
     plan = admin.install_plan(world.settings)
     assert plan["schema_state"] == "partial" and plan["blocked"] == ["unexpected_object"]
+    assert plan["columns_to_add"] == []
     before = _sha(world.db)
     with pytest.raises(admin.AdminError) as caught:
         admin.install_apply(world.settings)
@@ -226,6 +229,7 @@ def test_it16_partial_schema_is_refused(world):
         admin.rotate_apply(world.settings)
     assert rotated.value.error == "unexpected_object"
     assert _sha(world.db) == before
+    assert world.scalar("SELECT count(*) FROM pragma_table_info('packs') WHERE name = 'member_gen'") == 0
     report = admin.verify_store(world.settings)
     assert report["ok"] is False and "partial_schema" in report["problems"]
 
