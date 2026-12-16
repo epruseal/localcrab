@@ -37,6 +37,29 @@ python3 -m venv .venv
 소속이라 `[dev,pg]` 설치 없이는 애초에 없다. 넷 중 하나라도 import가
 실패하면 위 설치 명령이 온전히 끝나지 않은 것이다.
 
+**tokenizers 상한(이슈 #854)**: `pyproject.toml`의 기본 의존성은
+`tokenizers`에 상한을 둔다. tokenizers는 chromadb의 전이 의존성이다.
+tokenizers 1.0은 `Tokenizer.enable_truncation`과 `enable_padding`을 없앴다.
+chromadb 기본 임베딩(ONNX MiniLM)은 둘을 부르므로 그 임베딩을 쓰는 Chroma
+노드 쓰기가 `'tokenizers.Tokenizer' object has no attribute 'enable_truncation'`으로
+실패한다. 이 임베딩은 `EMBEDDING_BACKEND=local`과 시험이 쓴다. 기본값
+`openai`는 다른 임베딩 함수를 쓰므로 이 경로를 거치지 않는다. CI는 `uv.lock` 없이 설치하므로 상한이 없으면 새 판을 그대로
+받는다. 상한 값은 `pyproject.toml`이 정본이다.
+
+상한을 푸는 절차:
+
+1. 격리 가상환경에 새 chromadb 판과 tokenizers 1.x를 설치한다.
+2. 그 가상환경에서 기본 임베딩 한 건이 성공하는지 확인한다.
+   `<임시>/venv/bin/python -c "from chromadb.utils.embedding_functions import DefaultEmbeddingFunction as F; print(len(F()(['x'])[0]))"`
+3. 성공하면 `pyproject.toml`의 chromadb 하한을 그 판으로 올리고 tokenizers
+   상한 줄과 그 주석을 지운다. 옛 chromadb가 tokenizers 1.x와 함께
+   설치되면 같은 실패가 다시 나기 때문이다. 이 문단도 함께 지운다.
+4. `uv lock`으로 `uv.lock`을 다시 만들고 `uv lock --check`가 통과하는지
+   확인한다.
+5. 새 설치 가상환경에서 `tests/test_pack_fork.py`,
+   `tests/test_pack_fork_faults.py`, `tests/test_pack_ingest_create_if_missing.py`,
+   `tests/test_issue74_ingest_graph_parity.py`가 통과하는지 확인한다.
+
 **PostgreSQL 드라이버 계약(이슈 #414)**: 이 저장소는 PG 드라이버로
 `psycopg2-binary`만 설치하고 `psycopg`(v3)는 설치하지 않는다. SQLAlchemy
 2.1부터 드라이버를 명시하지 않은 `postgresql://` URL의 기본 DBAPI가
