@@ -51,6 +51,7 @@ from opencrab.stores._single_file import (
 from opencrab.stores.mongo_store import MongoStore
 from opencrab.stores.neo4j_store import Neo4jStore
 from opencrab.stores.sql_store import SQLStore, shared_write_unit
+from opencrab.versions.owned import reject_reserved
 
 logger = logging.getLogger(__name__)
 
@@ -360,6 +361,8 @@ class OntologyBuilder:
             authorize_fork_copy(self._sql, principal, pack_id)
         else:
             authorize(self._sql, principal, pack_id)
+        # 판본 소유 id의 접두사는 판본 쓰기만 쓴다(#808 계약 W-07).
+        reject_reserved(node_id)
         props = validate_node_input(
             properties, space=space, node_type=node_type,
             principal=principal, pack_id=pack_id, origin=origin,
@@ -769,6 +772,8 @@ class OntologyBuilder:
         """
         edge_result = validate_edge(from_space, to_space, relation)
         edge_result.raise_if_invalid()
+        # 예약 id에서 나가는 엣지는 판본 쓰기만 쓴다. 도착이 예약 id인 엣지는 막지 않는다(#808 계약 9.3절).
+        reject_reserved(from_id)
         if replace_own and (origin != "server" or fork_copy):
             raise ValueError(
                 "replace_own is only for the pack loader's server-origin replay"

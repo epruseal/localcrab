@@ -103,20 +103,44 @@ def pack_has_versions(conn: sqlite3.Connection, pack_id: str) -> bool:
     ).fetchone() is not None
 
 
-def check_vector_write(conn: sqlite3.Connection, ids: Iterable[Any]) -> None:
+def check_vector_write(conn: sqlite3.Connection, ids: Iterable[Any], *, inserting: bool = True) -> None:
     """``vec0`` 쓰기 함수의 보호(#807 모델 8.1절). ``vec0``는 트리거를 받지 않는다.
 
     판본 소유 원문 id의 벡터는 바꾸거나 지우지 못한다. 예약 id의 새 벡터는 기록 표식이 열린 판본 쓰기
-    트랜잭션만 쓴다.
+    트랜잭션만 쓴다. 삭제(``inserting=False``)는 소유 검사만 받는다. 팩 삭제가 판본 표를 지운 뒤의
+    예약 id 행은 더 이상 판본 소유가 아니기 때문이다.
     """
     values = [v for v in ids if isinstance(v, str)]
-    if not values or not tables_present(conn):
-        if any(is_reserved(v) for v in values):
-            raise ReservedIdError(next(v for v in values if is_reserved(v)))
+    present = bool(values) and tables_present(conn)
+    if present:
+        owned = owned_source_ids(conn, values)
+        if owned:
+            raise VersionOwnedRowError("version_content_immutable", sorted(owned)[0])
+    if not inserting:
         return
-    owned = owned_source_ids(conn, values)
-    if owned:
-        raise VersionOwnedRowError("version_content_immutable", sorted(owned)[0])
     reserved = [v for v in values if is_reserved(v)]
-    if reserved and not marker_open(conn):
+    if reserved and not (present and marker_open(conn)):
         raise ReservedIdError(reserved[0])
+
+
+def delete_pack_versions(conn: sqlite3.Connection, pack_id: str) -> dict[str, int]:
+    """팩 하나의 판본 이력을 지운다(#807 모델 10.3절, #808 계약 11.1절).
+
+    호출자는 같은 트랜잭션에 그 팩의 ``pending`` 삭제 작업을 둔다. 트리거가 그 조건으로만 삭제를 받는다.
+    ``record_tx``와 ``record_clock``은 지우지 않는다.
+    """
+    if not tables_present(conn):
+        return {}
+    versions = "(SELECT version_id FROM main.versions WHERE pack_id = :p)"
+    statements = (
+        ("state_evidence", f"DELETE FROM main.state_evidence WHERE version_id IN {versions}"),
+        ("version_states", f"DELETE FROM main.version_states WHERE version_id IN {versions}"),
+        ("content_sources", "DELETE FROM main.content_sources WHERE content_id IN (SELECT content_id FROM "
+                            f"main.content_revisions WHERE version_id IN {versions})"),
+        ("content_revisions", f"DELETE FROM main.content_revisions WHERE version_id IN {versions}"),
+        ("versions", "DELETE FROM main.versions WHERE pack_id = :p"),
+        ("result_units", "DELETE FROM main.result_units WHERE logical_id IN "
+                         "(SELECT logical_id FROM main.logical_targets WHERE pack_id = :p)"),
+        ("logical_targets", "DELETE FROM main.logical_targets WHERE pack_id = :p"),
+    )
+    return {table: conn.execute(sql, {"p": pack_id}).rowcount for table, sql in statements}

@@ -620,6 +620,21 @@ class SqliteVecStore(_SqliteConnMixin):
             json.dumps(meta),
         )
 
+    def _require_version_free(self, conn, ids, *, inserting: bool = True) -> None:
+        """판본 소유 벡터와 예약 id를 지킨다(#807 모델 8.1절, #808 계약 9.3절).
+
+        ``vec0``는 트리거를 받지 않으므로 이 검사가 쓰기 함수의 보호다. 판본 소유 id의 벡터는 바꾸거나
+        지우지 못하고, 예약 id의 새 벡터는 기록 표식이 열린 판본 쓰기만 쓴다.
+        """
+        from opencrab.versions.owned import check_vector_write
+
+        try:
+            check_vector_write(conn, ids, inserting=inserting)
+        except ValueError:
+            if self._shared is not None and self._shared.in_unit_of_work:
+                self._shared.mark_rollback_only()
+            raise
+
     def _require_pack_owners(self, owners) -> None:
         shared = self._shared
         if shared is None or not shared.in_unit_of_work:
@@ -660,6 +675,7 @@ class SqliteVecStore(_SqliteConnMixin):
         vectors = self._embed(texts)
         insert_sql = self._insert_sql()
         with self._tx() as conn:
+            self._require_version_free(conn, ids)
             self._require_pack_owners([slot_owner(meta) for meta in clean_meta])
             for _id, text, meta, vec in zip(ids, texts, clean_meta, vectors):
                 conn.execute(insert_sql, self._insert_params(_id, text, meta, vec))
@@ -720,6 +736,7 @@ class SqliteVecStore(_SqliteConnMixin):
         clean_meta = [_sanitize_metadata(m) for m in metadatas]
         insert_sql = self._insert_sql()
         with self._tx() as conn:
+            self._require_version_free(conn, ids)
             owners = self._slot_owners(conn, ids)
             self._require_pack_owners([slot_owner(meta) for meta in clean_meta] + list(owners.values()))
             reject_foreign_slot_writes(ids, clean_meta, owners)
@@ -810,6 +827,7 @@ class SqliteVecStore(_SqliteConnMixin):
         if not ids:
             return
         with self._tx() as conn:
+            self._require_version_free(conn, ids, inserting=False)
             if self._shared is not None and self._shared.in_unit_of_work:
                 self._require_pack_owners(list(self._slot_owners(conn, ids).values()))
             for _id in ids:
@@ -2177,6 +2195,7 @@ class SqliteVecStore(_SqliteConnMixin):
             return []
         insert_sql = self._insert_sql()
         with self._tx() as conn:
+            self._require_version_free(conn, [record["id"] for record in clean])
             self._require_pack_owners([pack_id])
             for record in clean:
                 meta = _sanitize_metadata(record["metadata"])
