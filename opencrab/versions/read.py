@@ -400,9 +400,14 @@ def _finish(ctx: Ctx, mode: str, page: list[tuple[list[Any], dict[str, Any]]], m
         resp["page_truncated"] = truncated
         return resp
 
+    def sink(k: int) -> None:
+        if ctx.reader.key_sink is not None:
+            ctx.reader.key_sink.extend(list(key) for key, _row in page[:k])
+
     budget = result_caps.QUERY_RESPONSE_CHAR_BUDGET
     full = build(len(page), False)
     if result_caps._wire_length(full) <= budget:
+        sink(len(page))
         return full
     lo, hi = 0, len(page) - 1  # 예산 안에 드는 가장 큰 k
     while lo < hi:
@@ -414,6 +419,7 @@ def _finish(ctx: Ctx, mode: str, page: list[tuple[list[Any], dict[str, Any]]], m
     if lo == 0:
         # 오류 모양은 이 도구의 다른 오류와 같다(13절).
         return {"error": "response_too_large", "detail": "one row does not fit the response budget"}
+    sink(lo)
     return build(lo, True)
 
 
@@ -1046,15 +1052,20 @@ def _timeline(ctx: Ctx, first: bool) -> dict[str, Any]:
 
 def read_versions(req: Request, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any) -> dict[str, Any]:
     """정규화한 요청 하나를 읽는다. 오류는 ``ReadError``로 올린다."""
+    with read_tx.open_reader(graph=graph, docs=docs, vec=vec, sql=sql) as reader:
+        return read_with_reader(reader, req, principal)
+
+
+def read_with_reader(reader: read_tx.Reader, req: Request, principal: Any) -> dict[str, Any]:
+    """열린 읽기 트랜잭션 하나에서 요청 하나를 읽는다. ``versions verify --as``도 이 함수를 쓴다(#811 8.4절)."""
     mode = req.cursor["mode"] if req.cursor is not None else req.args["mode"]
     first = req.cursor is None
-    with read_tx.open_reader(graph=graph, docs=docs, vec=vec, sql=sql) as reader:
-        ctx = _begin(reader, req, principal)
-        if mode == "as_of":
-            return _as_of(ctx, first)
-        if mode == "history":
-            return _history(ctx, first)
-        return _timeline(ctx, first)
+    ctx = _begin(reader, req, principal)
+    if mode == "as_of":
+        return _as_of(ctx, first)
+    if mode == "history":
+        return _history(ctx, first)
+    return _timeline(ctx, first)
 
 
 # ---------------------------------------------------------------------------

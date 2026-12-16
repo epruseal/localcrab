@@ -166,6 +166,7 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
   오버라이드. 미설정 시 `shutil.which("opencrab")`으로 폴백하며, 폴백도
   실패하면 스킵이 아니라 실패로 처리된다(의도된 설계다. `sys.executable`로
   조용히 대체하지 않는다).
+- git 기록: `tests/test_versions_admin.py`의 옛 코드 시험은 #839 병합 커밋의 부모 트리를 기록에서 꺼낸다. 얕은 clone에서는 건너뛰지 않고 실패하므로 먼저 `git fetch --unshallow`를 실행한다(CI checkout은 `fetch-depth: 0`).
 - `--basetemp`: 6번의 회귀 대사 절에서 다룬다(파괴적 동작이라 별도 절보다
   대사 절차 안에서 설명하는 편이 낫다).
 - `--cov` 회피: 로컬 전체 스위트 재실행(회귀 대사용)은 `--cov` 없이 돈다.

@@ -2039,6 +2039,67 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
 
 
 # ---------------------------------------------------------------------------
+# versions group (#845, docs/issue-811-time-migration.md 6절, 8절)
+# ---------------------------------------------------------------------------
+
+
+@main.group()
+def versions() -> None:
+    """판본 쓰기 켜기와 검증(#811 V1). 단일 SQLite 배치만 받는다."""
+
+
+def _versions_run(action) -> None:
+    """명령 하나를 실행하고 JSON을 낸다. 거부는 그 종료 코드로 끝난다."""
+    from opencrab.config import get_settings
+    from opencrab.versions.admin import AdminError
+
+    try:
+        result = action(get_settings())
+    except AdminError as exc:
+        console.print_json(json.dumps(exc.payload(), ensure_ascii=False, default=str))
+        raise SystemExit(exc.rc) from exc
+    console.print_json(json.dumps(result, ensure_ascii=False, default=str))
+    if result.get("ok") is False:
+        raise SystemExit(1)
+
+
+@versions.command("install")
+@click.option("--apply", "apply_changes", is_flag=True, help="설치한다. 없으면 계획만 낸다.")
+def versions_install(apply_changes: bool) -> None:
+    """판본 표와 트리거를 설치한다(#811 6.2절). 기본은 읽기 전용 계획이다. 정비 구간에서만 --apply한다."""
+    from opencrab.versions import admin
+
+    _versions_run(admin.install_apply if apply_changes else admin.install_plan)
+
+
+@versions.command("rotate-epoch")
+@click.option("--apply", "apply_changes", is_flag=True, help="epoch를 바꾼다. 없으면 계획만 낸다.")
+def versions_rotate_epoch(apply_changes: bool) -> None:
+    """판본 기록선의 epoch를 새 값으로 바꾼다(#811 8절). 쓰기 가능한 사본을 서비스에 붙이기 전에 쓴다."""
+    from opencrab.versions import admin
+
+    _versions_run(admin.rotate_apply if apply_changes else admin.rotate_plan)
+
+
+@versions.command("verify")
+@click.option("--pack", "pack_id", default=None, help="판본 행과 구성 행을 이 팩으로 한정한다.")
+@click.option("--file", "file_path", type=click.Path(dir_okay=False), default=None,
+              help="백업 세트의 single.db를 불변 읽기로 검증한다.")
+@click.option("--as", "as_user", default=None, help="이 사용자의 읽기 범위로 결과 대조 digest를 낸다.")
+@click.option("--export-snapshot", is_flag=True, help="PostgreSQL 전용이다(#847).")
+def versions_verify(pack_id: str | None, file_path: str | None, as_user: str | None, export_snapshot: bool) -> None:
+    """판본 무결성, 예약 접두사, digest, 기록선, tzdata 재계산 대상을 읽기 전용으로 낸다(#811 8.4절)."""
+    from opencrab.versions import admin
+
+    def action(settings):
+        if export_snapshot:
+            raise admin.AdminError("unsupported_backend", "--export-snapshot is for PostgreSQL", admin.RC_UNSUPPORTED)
+        return admin.verify_store(settings, file=file_path, pack=pack_id, as_user=as_user)
+
+    _versions_run(action)
+
+
+# ---------------------------------------------------------------------------
 # user group (#144)
 # ---------------------------------------------------------------------------
 

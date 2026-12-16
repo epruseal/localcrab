@@ -196,6 +196,9 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs source-fts-orphans` | `doc_sources` 행이 없는 소스 FTS 행을 보고하고 `--apply`로 지움([issue-642](./docs/issue-642-source-fts-lookup.md)) |
 | `opencrab packs repair-registry` | 생성이 끝나지 않은 팩 등록부 행을 판정·해소 (`--older-than`, `--promote`, `--apply`)[^repair] |
 | `opencrab packs repair-anchors` | `ready` 팩이 잃어버린 graph 앵커를 다시 만듦 (`--pack-id`, `--apply`)[^anchors] |
+| `opencrab versions install` | 단일 SQLite 파일에 판본 표와 트리거를 설치한다. 기본은 읽기 전용 계획이고 `--apply`는 서비스를 멈춘 정비 구간에서만 된다([#811 6.2절](./docs/issue-811-time-migration.md)) |
+| `opencrab versions verify` | 판본 무결성, 예약 접두사, digest, 기록선, tzdata 재계산 대상을 읽기 전용으로 낸다 (`--pack`, `--file <세트>/single.db`, `--as <사용자>`, [#811 8.4절](./docs/issue-811-time-migration.md)) |
+| `opencrab versions rotate-epoch` | 판본 기록선의 `epoch`를 새 값으로 바꾼다. 기본은 계획이고 `--apply`로 적용한다. 단일 root 복원은 게시 전에 같은 갱신을 한다([#811 8.1절](./docs/issue-811-time-migration.md)) |
 
 `packs move-nodes`는 같은 로컬 소유자의 ready 팩 사이에서만 동작한다. `--from <원-팩> --to <목적-팩> --node-id <노드-id>`로 대상을 고른다. `--node-id`는 반복하거나 `--node-ids-file <파일>`로 줄마다 지정한다. 조건 선택에는 `--node-type`, `--space`, `--where KEY=VALUE`를 쓴다. `--node-type`과 `--space`의 빈 문자열은 거부한다. 공백 문자열은 자르지 않고 실제 값과 비교한다.
 

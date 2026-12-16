@@ -15,7 +15,7 @@ from typing import Any
 from opencrab.common.json_transport import serialize_tool_result
 from opencrab.services import result_caps
 from opencrab.services.result_caps import _SOURCE_LOCATOR_VERSION
-from opencrab.stores._source_integrity import validate_source_row_payload
+from opencrab.stores._source_integrity import source_range_from_record
 
 from ._registry import AccessTier, safe_tool_error, tool
 
@@ -512,7 +512,6 @@ def ontology_lever_simulate(
 _RANGE_INVALID_LOCATOR = {"error": "invalid_source_locator"}
 _RANGE_NOT_FOUND = {"error": "source_not_found"}
 _RANGE_UNAVAILABLE = {"error": "full_text_unavailable"}
-_RANGE_STALE = {"error": "stale_source_locator"}
 _RANGE_INVALID = {"error": "invalid_source_range"}
 
 
@@ -634,45 +633,7 @@ def ontology_get_source_range(
     except Exception:  # Store errors must not disclose source identifiers.
         logger.exception("exact source range lookup failed")
         return dict(_RANGE_NOT_FOUND)
-    if not isinstance(record, Mapping):
-        return dict(_RANGE_NOT_FOUND)
-    metadata = record.get("metadata")
-    if not isinstance(metadata, Mapping) or metadata.get("pack_id") != locator["pack_id"]:
-        return dict(_RANGE_NOT_FOUND)
-
-    validated = validate_source_row_payload(
-        record,
-        permitted_packs=set(scope) & {locator["pack_id"]},
-        expected_source_id=locator["source_id"],
-    )
-    if validated is None:
-        return dict(_RANGE_UNAVAILABLE)
-    source_id, _pack_id, text, digest = validated
-    if digest != locator["source_digest"]:
-        return dict(_RANGE_STALE)
-
-    raw = text.encode("utf-8")
-    if offset_bytes >= len(raw):
-        return dict(_RANGE_INVALID)
-    end = min(len(raw), offset_bytes + length_bytes)
-    if raw[offset_bytes] & 0xC0 == 0x80 or (
-        end < len(raw) and raw[end] & 0xC0 == 0x80
-    ):
-        return dict(_RANGE_INVALID)
-    try:
-        chunk = raw[offset_bytes:end].decode("utf-8", "strict")
-    except UnicodeDecodeError:
-        return dict(_RANGE_INVALID)
-    if not chunk:
-        return dict(_RANGE_INVALID)
-    response: dict[str, Any] = {
-        "source_id": source_id,
-        "offset_bytes": offset_bytes,
-        "length_bytes": len(raw[offset_bytes:end]),
-        "total_bytes": len(raw),
-        "source_digest": digest,
-        "text": chunk,
-    }
-    if end < len(raw):
-        response["next_offset_bytes"] = end
+    response = source_range_from_record(record, locator, scope, offset_bytes, length_bytes)
+    if "error" in response:
+        return response
     return _range_response(response)

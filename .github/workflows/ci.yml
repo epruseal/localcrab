@@ -29,6 +29,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 옛 코드 시험(tests/test_versions_admin.py, #811 I-T16, I-T19)이 #839 직전 트리를 기록에서 꺼낸다.
+          fetch-depth: 0
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5

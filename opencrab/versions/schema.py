@@ -151,6 +151,11 @@ def _reserved(col: str) -> str:
     return "(" + " OR ".join(f"substr({col}, 1, {len(p)}) = '{p}'" for p in RESERVED_PREFIXES) + ")"
 
 
+def reserved_sql(col: str) -> str:
+    """``col``이 예약 접두사로 시작한다는 SQL 조건. 예약 id 트리거와 설치 점검이 같은 조건을 쓴다(#811 6.1절)."""
+    return _reserved(col)
+
+
 def _is_content(ref: str) -> str:
     return f"EXISTS (SELECT 1 FROM content_revisions WHERE content_id = {ref})"
 

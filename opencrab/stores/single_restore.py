@@ -8,6 +8,8 @@
 적용 순서(설계 5판 8절):
   S1 독점 수명 잠금(timeout 0)과 write.lock
   S2 세트 두 파일을 root 안 임시 이름으로 복사하고 sha256을 대조한다
+  S2b 임시 single.db 사본에 판본 기록선(record_clock)이 있으면 epoch를 새 값으로 바꾸고 WAL을 반영하고
+      fsync한다(#811 8.1절). 확인이 어긋나면 게시하지 않고 임시 사본을 지운다(root 그대로)
   S3 live single.db에 보존 링크를 건다(이 시점부터 마지막 rename까지 nlink가 2라 factory 경유 열기가 막힌다)
   S4 곁파일 여섯(-wal, -shm, -journal)을 보존 이름으로 옮긴다
   S5 billing.db에 보존 링크를 걸고 임시 파일을 그 이름 위로 rename한다
@@ -220,6 +222,21 @@ def _stage_copies(plan: _Plan) -> None:
         raise
 
 
+def _rotate_staged_epoch(plan: _Plan) -> bool:
+    """S2b: 임시 single.db 사본의 epoch를 바꾼다. 판본 표가 없는 사본(설치 전 백업)은 건너뛴다."""
+    from opencrab.versions.admin import rotate_staged_copy
+
+    return rotate_staged_copy(plan.tmp_path(_SINGLE))
+
+
+def _drop_staged(plan: _Plan) -> None:
+    """게시 전 거부에서 이 적용의 임시 사본과 그 곁파일을 지운다."""
+    for name in plan.files:
+        tmp = plan.tmp_path(name)
+        for path in (tmp, *(Path(f"{tmp}{suffix}") for suffix in _SIDECAR_SUFFIXES)):
+            path.unlink(missing_ok=True)
+
+
 def _fsync_dir(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -271,6 +288,14 @@ def _replace_under_locks(plan: _Plan, say: Callable[[str], None]) -> int:
     except Exception as exc:
         say(f"거부: 임시 복사 단계에서 실패했다(root는 그대로다): {exc}")
         return RC_REFUSED
+    try:
+        rotated = _rotate_staged_epoch(plan)  # S2b
+    except Exception as exc:
+        _drop_staged(plan)
+        say(f"거부: 판본 기록선의 epoch 갱신(S2b)에서 실패했다. 게시하지 않았다(root는 그대로다): {exc}")
+        return RC_REFUSED
+    if rotated:
+        say("S2b: 임시 사본의 판본 기록선 epoch를 새 값으로 바꿨다")
     try:
         _swap_files(plan)
         problems = _check_replaced(plan.root, plan.baseline)  # S8

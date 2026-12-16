@@ -16,7 +16,6 @@ from unittest.mock import patch
 import pytest
 
 from opencrab.mcp import tools
-from opencrab.mcp.tools import query as mcp_query
 from opencrab.ontology import query as query_mod
 from opencrab.stores._source_integrity import strict_utf8_digest
 from tests import _issue516_flow as flow
@@ -132,7 +131,8 @@ def test_query_and_range_use_the_shared_validator(monkeypatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(query_mod, "validate_source_row_payload", recording)
-    monkeypatch.setattr(mcp_query, "validate_source_row_payload", recording)
+    # 범위 도구는 공유 모듈의 source_range_from_record를 거쳐 같은 검사 함수를 부른다(#845).
+    monkeypatch.setattr(shared, "validate_source_row_payload", recording)
     reader = _Reader(_row())
     assert query_mod._source_provenance(reader, "s1", TEXT, permitted_packs={PACK})
     assert _range(reader)["text"] == TEXT
