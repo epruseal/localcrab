@@ -635,3 +635,131 @@ def test_it15_single_sqlite_fork_is_still_refused(env):
             assert out == {"error": "single SQLite fork is not yet supported"}
             assert env.counts() == before
         env.reopen()
+
+
+# --- 원장 형식과 형제 경로 ---------------------------------------------------------------------------
+
+
+def test_manifest_target_id_bytes_is_not_read_as_binary(env, no_backup):
+    """논리 대상 id가 ``bytes``여도 원장의 재개와 역방향이 동작한다.
+
+    원장 디코더는 키가 ``bytes`` 하나인 객체를 바이트 값으로 읽는다. 원장은 사용자 id를 객체 키로 쓰지 않는다.
+    """
+    env.record(batch(law_item("bytes", "rev1", body="bytes body")))
+    env.seed_node("aaa")
+    before = composition(env)
+    plan = mover(env).plan(PACK, OTHER, node_ids=["aaa", "bytes"], batch_rows=1)
+    assert [t for t, _ in plan["versions"]["contents"]] == ["bytes"]
+
+    def stop(index):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt) as info:
+        apply(env, plan, after_batch=stop)
+    resumed = replay(env, failed_manifest(info))
+    assert resumed["verified"] and target_pack(env, "bytes") == OTHER and _node_pack(env, "aaa") == OTHER
+    back = replay(env, resumed, reverse=True)
+    assert back["verified"] and composition(env) == before and _node_pack(env, "aaa") == PACK
+
+
+@pytest.mark.parametrize("shape", ["object", "bad_pair", "unknown_revision", "duplicate_target"])
+def test_manifest_versions_shape_is_checked(env, no_backup, tmp_path, shape):
+    law_with_history(env, "law:A")
+    plan = mover(env).plan(PACK, OTHER, node_ids=["law:A"])
+    pairs = plan["versions"]["contents"]
+    if shape == "object":
+        plan["versions"]["contents"] = {t: cs for t, cs in pairs}
+    elif shape == "bad_pair":
+        plan["versions"]["contents"] = [[pairs[0][0]]]
+    elif shape == "unknown_revision":
+        plan["versions"]["contents"] = [[pairs[0][0], [*pairs[0][1], "vrev:absent"]]]
+    else:
+        plan["versions"]["contents"] = [pairs[0], pairs[0]]
+    path = tmp_path / "shape.json"
+    path.write_bytes(json.dumps(_encode(plan)).encode())
+    receipt = hashlib.sha256(path.read_bytes()).hexdigest()
+    before = composition(env)
+    with pytest.raises(MoveConflictError, match="manifest_format"):
+        mover(env).resume(path, manifest_sha256=receipt, backup_to=tmp_path / "backup")
+    assert composition(env) == before
+
+
+def test_evidence_only_link_keeps_both_targets_in_one_batch(env, no_backup):
+    """근거 연결만 있는 두 논리 대상은 ``batch_rows=1``에서도 한 배치에 든다."""
+    law_with_history(env, "law:A")
+    cite(env, "law:B", "law:A")
+    plan = mover(env).plan(PACK, OTHER, node_ids=["law:A", "law:B"], batch_rows=1)
+    assert len(plan["batches"]) == 1
+    result = apply(env, plan)
+    assert result["verified"] and target_pack(env, "law:A") == target_pack(env, "law:B") == OTHER
+
+
+def test_neighbors_reaching_a_revision_take_the_whole_bundle(env, no_backup):
+    """이웃 확장이 개정본 노드에 닿으면 그 논리 대상 묶음 전체를 더한다."""
+    law_with_history(env, "law:A")
+    env.record(batch(law_item("law:B", "rev1", body="law:B body", edges=[{"relation": "cites", "to_id": "law:A"}])))
+    with pytest.raises(MoveConflictError, match="crossing_edge"):
+        mover(env).plan(PACK, OTHER, node_ids=["law:A"])
+    plan = mover(env).plan(PACK, OTHER, node_ids=["law:A"], with_neighbors=True)
+    assert "law:B" in plan["ids"] and plan["logical_targets"] == 2
+    result = apply(env, plan)
+    assert result["verified"] and target_pack(env, "law:A") == target_pack(env, "law:B") == OTHER
+
+
+def test_missing_member_gen_refuses_then_install_adds_it(env, no_backup):
+    """``member_gen``이 없는 판본 저장소는 판본 행 이동을 거부한다. 설치된 저장소의 재설치가 열을 더한다."""
+    law_with_history(env, "law:A")
+    planned = mover(env).plan(PACK, OTHER, node_ids=["law:A"])
+    with shared_write_unit(env.sql) as conn:
+        conn.execute("ALTER TABLE packs DROP COLUMN member_gen")
+    assert not vschema.has_member_gen(env.conn)
+    with pytest.raises(MoveConflictError, match="version_move_unsupported"):
+        mover(env).plan(PACK, OTHER, node_ids=["law:A"])
+    # 열이 있을 때 만든 원장도 배치 검사에서 같은 이름으로 멈춘다(원시 SQLite 오류가 아니다).
+    before = composition(env)
+    with pytest.raises(MoveConflictError, match="version_move_unsupported"):
+        apply(env, planned)
+    assert composition(env) == before
+    env.install()
+    assert vschema.has_member_gen(env.conn)
+    assert mover(env).plan(PACK, OTHER, node_ids=["law:A"])["logical_targets"] == 1
+
+
+def _rewrite_packs(env, old, new):
+    env.close()
+    conn = sqlite3.connect(env.path)
+    try:
+        conn.execute("PRAGMA writable_schema = ON")
+        cur = conn.execute("UPDATE sqlite_master SET sql = replace(sql, ?, ?) WHERE type = 'table' "
+                           "AND name = 'packs'", (old, new))
+        assert cur.rowcount == 1
+        conn.commit()
+    finally:
+        conn.close()
+    env.open()
+
+
+@pytest.mark.parametrize("change", ["none", "dropped", "extra", "gen_type", "gen_default"])
+def test_packs_layout_accepts_only_the_member_gen_shapes(env, change):
+    """쓰기 배치 대조는 ``member_gen``이 없거나 정의대로 있는 ``packs``만 받는다."""
+    gen_column = vschema.MEMBER_GEN_COLUMN
+    if change == "dropped":
+        with shared_write_unit(env.sql) as conn:
+            conn.execute("ALTER TABLE packs DROP COLUMN member_gen")
+    elif change == "extra":
+        with shared_write_unit(env.sql) as conn:
+            conn.execute("ALTER TABLE packs ADD COLUMN extra TEXT")
+    elif change == "gen_type":
+        _rewrite_packs(env, gen_column, gen_column.replace("INTEGER", "TEXT"))
+    elif change == "gen_default":
+        _rewrite_packs(env, gen_column, "member_gen INTEGER")
+
+    def layout():
+        with env.shared.unit_of_work():
+            env.shared.require_write_layout(node_indexes=True, docs=env.docs, graph=env.graph, vec=env.vec)
+
+    if change in ("none", "dropped"):
+        layout()
+    else:
+        with pytest.raises(Exception, match="unsupported single SQLite object: packs"):
+            layout()

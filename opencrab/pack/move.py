@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 # 원장 형식 판. 판 2는 판본 묶음(#808 계약 11.2절)을 담는다. 판 1 원장의 재개와 역방향은 거부한다(#811 10절).
 MANIFEST_VERSION = 2
+# 원문을 옮긴 이동의 결과 안내(#808 계약 11.2절). CLI는 판본 쓰기 모듈을 직접 참조하지 않으므로 여기서 낸다.
+LOCATOR_NOTICE = versions_move.LOCATOR_NOTICE
 
 
 def _event(operation_id, start, phase, mode, **counts):
@@ -199,7 +201,10 @@ class MoveNodes:
         if not pending:
             return []
         with _version_errors():
-            return versions_move.require_unchanged(conn, pending, plan["versions"], _owners(plan))
+            targets = versions_move.require_unchanged(conn, pending, plan["versions"], _owners(plan))
+        if targets and not versions_schema.has_member_gen(conn):
+            raise MoveConflictError(versions_move.UNSUPPORTED)
+        return targets
 
     def _index_config(self, conn):
         if not bm25.is_ready(conn):
@@ -516,11 +521,15 @@ class MoveNodes:
         versions = plan.get("versions")
         if not isinstance(versions, dict) or set(versions) != {"contents", "evidence"}:
             raise MoveConflictError("manifest_format")
-        contents, evidence = versions["contents"], versions["evidence"]
+        pairs, evidence = versions["contents"], versions["evidence"]
         ids = set(plan["ids"]) if isinstance(plan["ids"], list) else set()
-        if not isinstance(contents, dict) or not isinstance(evidence, list) or any(
-                not isinstance(cs, list) or any(not isinstance(c, str) or c not in ids for c in cs)
-                for cs in contents.values()) or not set(contents) <= ids:
+        if not isinstance(pairs, list) or not isinstance(evidence, list) or any(
+                not isinstance(p, list) or len(p) != 2 or not isinstance(p[0], str) or not isinstance(p[1], list)
+                for p in pairs):
+            raise MoveConflictError("manifest_format")
+        contents = versions_move.manifest_contents(versions)
+        if len(contents) != len(pairs) or not set(contents) <= ids or any(
+                any(not isinstance(c, str) or c not in ids for c in cs) for cs in contents.values()):
             raise MoveConflictError("manifest_format")
         if any(not isinstance(p, list) or len(p) != 2 or any(not isinstance(t, str) or t not in contents for t in p)
                for p in evidence):
@@ -710,8 +719,9 @@ class MoveNodes:
         with self._snapshot() as conn:
             self._check(conn, plan, set(plan["ids"]), final=True, reverse=reverse)
             with _version_errors():
-                versions_move.require_consistent(conn, sorted(plan["versions"]["contents"]), self.table)
+                versions_move.require_consistent(
+                    conn, sorted(versions_move.manifest_contents(plan["versions"])), self.table)
         if result["locators_invalidated"]:
-            result["locator_notice"] = versions_move.LOCATOR_NOTICE
+            result["locator_notice"] = LOCATOR_NOTICE
         result["verified"] = True
         return result

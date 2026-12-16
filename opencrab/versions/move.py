@@ -31,14 +31,23 @@ class Closure:
     evidence: list[tuple[str, str]] = field(default_factory=list)
 
     def manifest(self) -> dict[str, Any]:
-        """원장(판 2)의 ``versions`` 값."""
-        return {"contents": {t: sorted(cs) for t, cs in sorted(self.contents.items())},
+        """원장(판 2)의 ``versions`` 값.
+
+        ``contents``는 ``[논리 대상, [개정본...]]`` 쌍의 목록이다. 사용자 id를 JSON 객체 키로 쓰지 않는다.
+        원장 디코더는 키가 ``bytes`` 하나인 객체를 바이트 값으로 읽기 때문이다.
+        """
+        return {"contents": [[t, sorted(cs)] for t, cs in sorted(self.contents.items())],
                 "evidence": [list(p) for p in sorted(set(self.evidence))]}
+
+
+def manifest_contents(versions: dict[str, Any]) -> dict[str, list[str]]:
+    """원장 ``versions``의 ``contents`` 쌍 목록을 논리 대상별 개정본 목록으로 읽는다."""
+    return {t: list(cs) for t, cs in versions["contents"]}
 
 
 def links(versions: dict[str, Any]) -> list[list[str]]:
     """배치 분할이 나누지 않을 연결. 논리 대상과 개정본, 선택 안의 근거 연결이다."""
-    pairs = [[t, c] for t, cs in versions["contents"].items() for c in cs]
+    pairs = [[t, c] for t, cs in manifest_contents(versions).items() for c in cs]
     return pairs + [list(p) for p in versions["evidence"] if p[0] != p[1]]
 
 
@@ -137,7 +146,7 @@ def require_unchanged(conn: sqlite3.Connection, pending: set[str], plan_versions
     쓰지 않는 노드는 보지 않는다. 그래서 남은 일반 노드에만 판본이 생겨도 완료된 배치의 역방향은 막히지 않는다
     (#811 10절 1번). 옮길 논리 대상 목록을 낸다.
     """
-    expected = {t: list(cs) for t, cs in plan_versions["contents"].items() if t in pending}
+    expected = {t: cs for t, cs in manifest_contents(plan_versions).items() if t in pending}
     targets = targets_in(conn, pending)
     if targets != set(expected):
         raise MoveSelectionError(PARTIAL)
