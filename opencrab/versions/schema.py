@@ -378,7 +378,13 @@ def expected_triggers() -> dict[str, str]:
     return {name: ddl for name, (kind, ddl) in expected_objects().items() if kind == "trigger"}
 
 
+@lru_cache(maxsize=256)
 def _tokens(sql: str) -> tuple[str, ...]:
+    """DDL 문장의 비교 토큰. 같은 문자열의 결과를 기억한다.
+
+    ``schema_state``는 판본 읽기(#840)와 ``ontology_get_node``의 판본 필드(#841)마다 불린다.
+    저장된 DDL 문장은 거의 바뀌지 않으므로 토큰화를 매번 다시 하지 않는다. 비교 자체는 매번 한다.
+    """
     from opencrab.stores._single_file import _schema_tokens
 
     return _schema_tokens(sql)
