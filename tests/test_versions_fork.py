@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+import re
+import struct
 import threading
 import time
 
@@ -17,7 +19,12 @@ from opencrab.ontology.builder import OntologyBuilder
 from opencrab.pack import fork as forkmod
 from opencrab.pack import load as pack_load
 from opencrab.pack.fork_remap import REMAP_SEP
-from opencrab.pack.ownership import create_pack, delete_pack_row
+from opencrab.pack.ownership import (
+    begin_pack_creation,
+    create_pack,
+    delete_pack_row,
+    mark_pack_partial,
+)
 from opencrab.stores.sql_store import shared_write_unit
 from opencrab.versions import fork as vfork
 from opencrab.versions import write as vwrite
@@ -53,12 +60,12 @@ def current(env, pack):
     return env.conn.execute(CURRENT, (pack,)).fetchall()
 
 
-def seed_edge(env, frm, to, *, pack=PACK, relation="cites"):
+def seed_edge(env, frm, to, *, pack=PACK, relation="cites", props=None):
     """일반 엣지 하나를 기존 그래프 쓰기로 쓴다. 도착은 개정본일 수 있다."""
     with shared_write_unit(env.sql):
         env.shared.validate_pack_writes({pack: env.shared.pack_incarnation(pack)})
         env.shared._uow.requested_pack = pack
-        env.graph.upsert_edge("Document", frm, relation, "Document", to, {"pack_id": pack})
+        env.graph.upsert_edge("Document", frm, relation, "Document", to, {"pack_id": pack, **(props or {})})
         env.sql.register_edge("resource", frm, relation, "resource", to)
 
 
@@ -517,3 +524,422 @@ def test_version_batch_rejected_by_the_reserved_id_trigger_leaves_no_row(env, mo
     delete(env, dst)
     assert set(pack_rows(env, dst).values()) == {0}
     assert env.violations() == {}
+
+
+def anchor_only(env, dst):
+    """대상 팩의 벡터가 앵커 자신의 벡터 하나뿐인지 본다."""
+    return [r[0] for r in env.conn.execute(f"SELECT node_id FROM {env.vec._table} WHERE pack_id = ?",  # noqa: S608
+                                           (dst,))] == [f"dataset:{dst}"]
+
+
+def test_plain_fork_vector_import_with_missing_ids_lands_no_vector(env):
+    hybrid = plain_pack_with_source(env, OTHER)
+    try:
+        before = source_state(env, OTHER)
+        real = env.vec.import_vectors
+
+        def report_one_less(records, *, pack_id):
+            return real(records, pack_id=pack_id)[:-1]
+
+        env.vec.import_vectors = report_one_less
+        out = fork(env, OTHER)
+        dst = out["pack_id"]
+        assert out["status"] == "partial", out
+        found = re.fullmatch(r"vector import landed only (\d+)/(\d+) records", out["error"])
+        assert found and int(found[1]) < int(found[2]), out
+        # 저장소가 모든 행을 넣었어도 목록이 모자라면 단위 전체를 되돌린다.
+        assert anchor_only(env, dst)
+        assert source_state(env, OTHER) == before
+        assert env.scalar("SELECT status FROM packs WHERE pack_id = ?", (dst,)) == "partial"
+    finally:
+        hybrid.shutdown_bm25()
+
+
+def test_plain_fork_vector_import_authorizes_again_in_its_unit(env, monkeypatch):
+    hybrid = plain_pack_with_source(env, OTHER)
+    try:
+        real = forkmod.remap_vector_metadata
+        moved: list[str] = []
+
+        def demote_then_remap(meta, mapping, **kw):
+            if not moved:
+                # 다른 행위자가 예약을 creating 밖으로 옮긴다. 세대는 그대로다.
+                assert mark_pack_partial(env.sql, kw["dst_pack"], env.user_id)
+                moved.append(kw["dst_pack"])
+            return real(meta, mapping, **kw)
+
+        monkeypatch.setattr(forkmod, "remap_vector_metadata", demote_then_remap)
+        out = fork(env, OTHER)
+        dst = out["pack_id"]
+        assert moved == [dst]
+        assert out["status"] == "partial" and out["error"].startswith("vector import failed ("), out
+        assert anchor_only(env, dst)
+    finally:
+        hybrid.shutdown_bm25()
+
+
+# --- 예약 세대 -----------------------------------------------------------------------------------
+
+
+def test_reservation_recreated_before_the_pin_gets_no_write(env, monkeypatch):
+    env.record(batch(law_item("law:A", "rev1")))
+    real = forkmod.begin_pack_creation
+    seen: dict[str, str] = {}
+
+    def reserve_then_recreate(sql, owner_id, slug, **kw):
+        dst = real(sql, owner_id, slug, **kw)
+        seen["old"] = env.shared.pack_incarnation(dst)
+        assert delete_pack_row(env.sql, dst, owner_id)
+        # 같은 소유자, 같은 원본, creating인 다른 세대의 행이다.
+        assert begin_pack_creation(env.sql, owner_id, dst, forked_from=PACK) == dst
+        seen["dst"], seen["new"] = dst, env.shared.pack_incarnation(dst)
+        return dst
+
+    monkeypatch.setattr(forkmod, "begin_pack_creation", reserve_then_recreate)
+    out = fork(env, PACK)
+    dst = seen["dst"]
+    assert seen["new"] != seen["old"]
+    # 그 행은 이 예약이 아니므로 지우지 않고, 상태도 알리지 않는다.
+    assert "pack_id" not in out, out
+    assert out["error"] == ("pack registry state inconsistent after reservation; reservation cleanup could not "
+                            "be confirmed; operator inspection required"), out
+    assert env.scalar("SELECT status FROM packs WHERE pack_id = ?", (dst,)) == "creating"
+    assert env.shared.pack_incarnation(dst) == seen["new"]
+    assert set(pack_rows(env, dst).values()) == {0}
+
+
+def test_pack_recreated_before_promotion_is_not_reported_as_ours(env, monkeypatch):
+    env.seed_node("plain", pack=OTHER, props={"title": "plain"})
+    real = forkmod.mark_pack_ready
+    seen: dict[str, str] = {}
+
+    def recreate_then_promote(sql, dst, owner_id, **kw):
+        seen["dst"] = dst
+        assert delete_pack_row(env.sql, dst, owner_id)
+        # 같은 소유자, 같은 원본의 ready 행이다. 이 fork의 행이 아니다.
+        assert create_pack(env.sql, owner_id, dst, forked_from=OTHER) == dst
+        seen["new"] = env.shared.pack_incarnation(dst)
+        return real(sql, dst, owner_id, **kw)
+
+    monkeypatch.setattr(forkmod, "mark_pack_ready", recreate_then_promote)
+    out = fork(env, OTHER)
+    dst = seen["dst"]
+    assert out["status"] == "partial", out
+    assert out["registry_status_observed"] == "unknown" and out["registry_transition_confirmed"] is False, out
+    assert env.scalar("SELECT status FROM packs WHERE pack_id = ?", (dst,)) == "ready"
+    assert env.shared.pack_incarnation(dst) == seen["new"]
+
+
+def test_demote_does_not_report_a_same_owner_creating_row_of_another_incarnation(env):
+    env.seed_node("plain", pack=OTHER, props={"title": "plain"})
+    builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
+    real = builder.add_node
+    seen: dict[str, str] = {}
+
+    def recreate_then_write(*args, **kw):
+        if not seen:
+            dst = kw["pack_id"]
+            seen["dst"], seen["old"] = dst, env.shared.pack_incarnation(dst)
+            assert delete_pack_row(env.sql, dst, env.user_id)
+            assert begin_pack_creation(env.sql, env.user_id, dst, forked_from=OTHER) == dst
+            seen["new"] = env.shared.pack_incarnation(dst)
+        return real(*args, **kw)
+
+    builder.add_node = recreate_then_write
+    out = fork(env, OTHER, builder)
+    assert seen["new"] != seen["old"]
+    assert out["status"] == "partial", out
+    assert out["registry_status_observed"] == "unknown" and out["registry_transition_confirmed"] is False, out
+    assert env.scalar("SELECT status FROM packs WHERE pack_id = ?", (seen["dst"],)) == "creating"
+    assert set(pack_rows(env, seen["dst"]).values()) == {0}
+
+
+def test_promotion_whose_response_is_lost_reads_back_as_ok(env, monkeypatch):
+    env.record(batch(law_item("law:A", "rev1")))
+    real = forkmod.mark_pack_ready
+
+    def promote_then_lose_the_response(*args, **kw):
+        assert real(*args, **kw)
+        raise RuntimeError("injected lost response")
+
+    monkeypatch.setattr(forkmod, "mark_pack_ready", promote_then_lose_the_response)
+    out = fork(env, PACK)
+    assert out["status"] == "ok", out
+    assert out["registry_status_observed"] == "ready" and out["registry_transition_confirmed"] is True
+    assert env.scalar("SELECT status FROM packs WHERE pack_id = ?", (out["pack_id"],)) == "ready"
+
+
+# --- 스냅숏 -------------------------------------------------------------------------------------
+
+
+def test_snapshot_setup_failure_closes_its_transaction(env, monkeypatch):
+    env.record(batch(law_item("law:A", "rev1")))
+
+    def fail():
+        raise RuntimeError("injected failure after BEGIN")
+
+    monkeypatch.setattr(forkmod, "_after_snapshot_hook", fail)
+    packs = env.scalar("SELECT count(*) FROM packs")
+    with pytest.raises(RuntimeError, match="injected failure after BEGIN"):
+        fork(env, PACK)
+    assert env.conn.in_transaction is False
+    assert env.scalar("SELECT count(*) FROM packs") == packs
+    monkeypatch.setattr(forkmod, "_after_snapshot_hook", None)
+    env.record(batch(law_item("law:B", "rev1")))
+    assert fork(env, PACK)["status"] == "ok"
+
+
+def test_source_row_changed_before_the_snapshot_is_not_found(env, monkeypatch):
+    env.record(batch(law_item("law:A", "rev1")))
+    real = forkmod.get_pack
+
+    def read_then_change(sql, pack_id):
+        row = real(sql, pack_id)
+        with shared_write_unit(env.sql) as conn:
+            env.shared.validate_pack_writes({pack_id: env.shared.pack_incarnation(pack_id)})
+            conn.execute("UPDATE packs SET visibility = 'public-read' WHERE pack_id = ?", (pack_id,))
+        return row
+
+    monkeypatch.setattr(forkmod, "get_pack", read_then_change)
+    packs = env.scalar("SELECT count(*) FROM packs")
+    out = fork(env, PACK)
+    assert out == {"error": "pack not found", "pack_id": PACK}, out
+    assert env.scalar("SELECT count(*) FROM packs") == packs
+    assert env.conn.in_transaction is False
+
+
+def test_default_title_and_description_come_from_the_snapshot(env, monkeypatch):
+    env.record(batch(law_item("law:A", "rev1")))
+    real = forkmod.get_pack
+    changed: list[str] = []
+
+    def read_then_rename(sql, pack_id):
+        row = real(sql, pack_id)
+        if not changed:
+            with shared_write_unit(env.sql) as conn:
+                env.shared.validate_pack_writes({pack_id: env.shared.pack_incarnation(pack_id)})
+                conn.execute("UPDATE packs SET title = 'renamed', description = 'redescribed' WHERE pack_id = ?",
+                             (pack_id,))
+            changed.append(pack_id)
+        return row
+
+    monkeypatch.setattr(forkmod, "get_pack", read_then_rename)
+    out = fork(env, PACK)
+    assert out["status"] == "ok", out
+    assert tuple(env.conn.execute("SELECT title, description FROM packs WHERE pack_id = ?",
+                                  (out["pack_id"],)).fetchone()) == ("renamed", "redescribed")
+
+
+def test_logical_targets_over_the_node_cap_are_refused_before_the_collection(env, monkeypatch):
+    env.record(batch(law_item("law:A", "rev1"), law_item("law:B", "rev1")))
+    monkeypatch.setattr(forkmod, "FORK_MAX_NODES", 1)
+
+    def never(*_args):
+        raise AssertionError("collect ran over the node cap")
+
+    monkeypatch.setattr(vfork, "collect", never)
+    packs = env.scalar("SELECT count(*) FROM packs")
+    out = fork(env, PACK)
+    assert out == {"error": "pack too large to fork: more than 1 nodes"}, out
+    assert env.scalar("SELECT count(*) FROM packs") == packs
+
+
+# --- 6c 이름 공간 경계 ----------------------------------------------------------------------------
+
+
+def test_logical_target_id_equal_to_the_pack_id_is_refused(env):
+    env.record(batch(law_item(PACK, "rev1")))
+    env.seed_node("g1", props={"title": "g1", "document_id": PACK})
+    packs = env.scalar("SELECT count(*) FROM packs")
+    before = env.counts()
+    out = fork(env, PACK)
+    assert "pack_id" not in out and f"id {PACK!r} is identical to the pack's own id" in out["error"], out
+    assert env.counts() == before
+    assert env.scalar("SELECT count(*) FROM packs") == packs
+
+
+# --- W-F01, W-F03 보강 ---------------------------------------------------------------------------
+
+
+def refused(env, out, packs, before):
+    _refused_without_writes(env, out)
+    assert env.counts() == before
+    assert env.scalar("SELECT count(*) FROM packs") == packs
+
+
+def test_wf03_revision_edge_to_a_past_revision_writes_nothing(env):
+    a = env.record(batch(law_item("law:A", "rev1", body="law A first")))["items"][0]
+    env.record(batch(law_item("law:B", "rev1", body="law B", edges=[{"relation": "cites",
+                                                                      "to_id": a["content_id"]}])))
+    env.record(batch(law_item("law:A", "rev1", body="law A corrected", expected=expected_of(env, a["version_id"]))))
+    packs, before = env.scalar("SELECT count(*) FROM packs"), env.counts()
+    refused(env, fork(env, PACK), packs, before)
+
+
+def test_wf03_predecessor_of_a_retracted_version_writes_nothing(env):
+    first = env.record(batch(law_item("law:A", "rev1", valid_from="2026-01-01", valid_to="2026-07-01")))["items"][0]
+    env.record(batch(law_item("law:A", "rev2", valid_from="2026-07-01",
+                              predecessor={"jurisdiction": "KR", "source_key": "src-a", "version_key": "rev1"})))
+    env.record(batch(law_item("law:A", "rev1", op="retract", expected=expected_of(env, first["version_id"]))))
+    packs, before = env.scalar("SELECT count(*) FROM packs"), env.counts()
+    refused(env, fork(env, PACK), packs, before)
+
+
+def test_wf03_evidence_on_a_retracted_version_writes_nothing(env):
+    a = env.record(batch(law_item("law:A", "rev1", body="law A first")))["items"][0]
+    env.record(batch(law_item("law:B", "rev1", body="law B", evidence=[
+        {"purpose": "basis", "source_id": a["content_id"], "offset_bytes": 0, "length_bytes": 3}])))
+    env.record(batch(law_item("law:A", "rev1", op="retract", expected=expected_of(env, a["version_id"]))))
+    packs, before = env.scalar("SELECT count(*) FROM packs"), env.counts()
+    refused(env, fork(env, PACK), packs, before)
+
+
+def copied_states(env, pack):
+    return env.conn.execute(
+        "SELECT v.version_id, v.logical_id, v.version_key, s.predecessor_version_id, v.first_recorded_seq "
+        "FROM versions v JOIN version_states s ON s.version_id = v.version_id AND s.recorded_to_seq IS NULL "
+        "WHERE v.pack_id = ? ORDER BY v.logical_id, v.version_key", (pack,)).fetchall()
+
+
+def test_wf01_retracted_version_is_not_copied_and_the_predecessor_is_remapped(env):
+    env.record(batch(law_item("law:A", "rev1", valid_from="2026-01-01", valid_to="2026-07-01")))
+    env.record(batch(law_item("law:A", "rev2", valid_from="2026-07-01",
+                              predecessor={"jurisdiction": "KR", "source_key": "src-a", "version_key": "rev1"})))
+    gone = env.record(batch(law_item("law:C", "rev1")))["items"][0]
+    env.record(batch(law_item("law:C", "rev1", op="retract", expected=expected_of(env, gone["version_id"]))))
+    out = fork(env, PACK)
+    assert out["status"] == "ok", out
+    dst = out["pack_id"]
+    rows = copied_states(env, dst)
+    assert [(r[1].split(REMAP_SEP)[0], r[2]) for r in rows] == [("law:A", "rev1"), ("law:A", "rev2")]
+    # 사본 rev2의 선행 판본은 원본 rev1이 아니라 사본 rev1이다.
+    assert rows[0][3] is None and rows[1][3] == rows[0][0]
+    # 철회된 판본은 복사하지 않는다. 논리 대상은 판본 없이 복사한다.
+    c_new = env.scalar("SELECT logical_id FROM logical_targets WHERE pack_id = ? AND forked_from_id = 'law:C'",
+                       (dst,))
+    assert c_new is not None
+    assert env.scalar("SELECT count(*) FROM versions WHERE logical_id = ?", (c_new,)) == 0
+    assert env.violations() == {}
+    # 원본 팩 삭제가 사본의 선행 판본 참조에 막히지 않는다.
+    delete(env, PACK)
+    assert env.scalar("SELECT count(*) FROM versions WHERE pack_id = ?", (PACK,)) == 0
+    assert copied_states(env, dst) == rows
+    assert env.violations() == {}
+
+
+def test_revision_edge_to_a_current_revision_is_remapped(env):
+    a = env.record(batch(law_item("law:A", "rev1", body="law A")))["items"][0]
+    env.record(batch(law_item("law:B", "rev1", body="law B", edges=[{"relation": "cites",
+                                                                      "to_id": a["content_id"]}])))
+    out = fork(env, PACK)
+    assert out["status"] == "ok", out
+    rows = {r[1].split(REMAP_SEP)[0]: r[7] for r in current(env, out["pack_id"])}
+    assert env.scalar("SELECT to_id FROM graph_edges WHERE from_id = ?", (rows["law:B"],)) == rows["law:A"]
+    assert env.violations() == {}
+
+
+def test_reference_key_in_target_props_is_kept_and_counted(env):
+    env.seed_node("g1", props={"title": "g1"})
+    item = law_item("law:A", "rev1")
+    item["target"]["properties"]["document_id"] = "g1"
+    env.record(batch(item))
+    out = fork(env, PACK)
+    assert out["status"] == "ok", out
+    lid = env.scalar("SELECT logical_id FROM logical_targets WHERE pack_id = ?", (out["pack_id"],))
+    assert json.loads(env.scalar("SELECT properties FROM graph_nodes WHERE node_id = ?", (lid,)))["document_id"] \
+        == "g1"
+    assert out["unverified_refs"] >= 1, out
+
+
+def test_version_vectors_are_copied_without_re_embedding(env):
+    env.record(batch(law_item("law:A", "rev1", chunks=["chunk one"])))
+    table = env.vec._table
+    src = sorted(bytes(r[0]) for r in env.conn.execute(
+        f"SELECT embedding FROM {table} WHERE pack_id = ? AND node_id IN "  # noqa: S608
+        "(SELECT source_id FROM content_sources)", (PACK,)))
+    assert src
+    # fork 안의 재임베딩은 이 벡터를 낸다.
+    env.vec._ef = lambda texts: [[9.0, 9.0, 9.0, 9.0] for _ in texts]
+    out = fork(env, PACK)
+    assert out["status"] == "ok", out
+    got = sorted(bytes(r[0]) for r in env.conn.execute(
+        f"SELECT embedding FROM {table} WHERE pack_id = ? AND node_id IN "  # noqa: S608
+        "(SELECT source_id FROM content_sources)", (out["pack_id"],)))
+    assert got == src
+    assert struct.pack("4f", 9.0, 9.0, 9.0, 9.0) not in got
+
+
+def test_batches_keep_each_component_whole(env, monkeypatch):
+    history(env, "law:A")
+    b = env.record(batch(law_item("law:B", "rev1", body="law B body")))["items"][0]
+    env.record(batch(law_item("law:D", "rev1", body="law D", edges=[{"relation": "cites", "to_id": "law:B"}],
+                              evidence=[{"purpose": "basis", "source_id": b["content_id"], "offset_bytes": 0,
+                                         "length_bytes": 3}])))
+    env.record(batch(law_item("law:C", "rev1")))
+    monkeypatch.setattr(vfork, "BATCH_VERSIONS", 1)
+    out = fork(env, PACK)
+    assert out["status"] == "ok", out
+    seqs: dict[str, set[int]] = {}
+    for row in copied_states(env, out["pack_id"]):
+        seqs.setdefault(row[1].split(REMAP_SEP)[0], set()).add(row[4])
+    # 상한을 넘는 성분(law:A의 판본 둘)도 묶음 하나다. 근거로 이어진 law:B와 law:D는 같은 묶음이다.
+    assert len(seqs["law:A"]) == 1
+    assert seqs["law:B"] == seqs["law:D"]
+    assert len(set.union(*seqs.values())) == 3
+    assert env.violations() == {}
+
+
+def test_valid_axis_copy_refuses_reingest_after_the_source_pack_is_deleted(env):
+    env.record(batch(law_item("law:A", "rev1")))
+    out = fork(env, PACK)
+    assert out["status"] == "ok", out
+    copy = out["pack_id"]
+    delete(env, PACK)
+    targets = pack_rows(env, copy)["logical_targets"]
+    assert reingest_error(env, law_item("law:A", "rev1"), copy) == "fork_copy_reingest_forbidden"
+    assert pack_rows(env, copy)["logical_targets"] == targets
+    # 대조군: 사본이 없는 다른 팩은 같은 판본을 적재한다.
+    assert env.record(batch(law_item("law:A", "rev1"), pack=OTHER))["items"][0]["result"] == "recorded"
+
+
+def test_plain_pack_fork_copies_all_four_axes(env):
+    hybrid = plain_pack_with_source(env, OTHER)
+    try:
+        table = env.vec._table
+        src_ids = {r[0] for r in env.conn.execute(f"SELECT node_id FROM {table} WHERE pack_id = ?",  # noqa: S608
+                                                  (OTHER,))}
+        out = fork(env, OTHER)
+        assert out["status"] == "ok", out
+        dst = out["pack_id"]
+        copied = out["copied"]
+        assert "versions" not in copied
+        assert copied["edges"] == 1 and copied["sources"] == 1 and copied["vectors"] >= 1 and copied["nodes"] >= 2
+        assert env.scalar("SELECT status FROM packs WHERE pack_id = ?", (dst,)) == "ready"
+        dst_ids = {r[0] for r in env.conn.execute(f"SELECT node_id FROM {table} WHERE pack_id = ?",  # noqa: S608
+                                                  (dst,))}
+        # 원본 벡터마다 대응 id의 사본이 있다. 나머지 하나는 새 앵커의 벡터다.
+        assert f"dataset:{dst}" in dst_ids
+        assert {i.split(REMAP_SEP)[0] for i in dst_ids - {f"dataset:{dst}"}} == src_ids - {f"dataset:{OTHER}"}
+        assert env.scalar(f"SELECT count(*) FROM {table} WHERE pack_id = ?", (dst,)) == len(dst_ids)  # noqa: S608
+        assert env.violations() == {}
+    finally:
+        hybrid.shutdown_bm25()
+
+
+def test_h4_reads_general_edges_to_revisions_again(env, monkeypatch):
+    env.record(batch(law_item("law:A", "rev1")))
+    env.seed_node("g1", props={"title": "g1"})
+    seed_edge(env, "g1", content_of(env, "law:A"), props={"probe": "yes"})
+    real = forkmod.remap_props
+
+    def leave_one_reference(props, mapping, **kw):
+        out, unverified = real(props, mapping, **kw)
+        if props.get("probe") == "yes":
+            out["node_id"] = "g1"
+        return out, unverified
+
+    monkeypatch.setattr(forkmod, "remap_props", leave_one_reference)
+    out = fork(env, PACK)
+    assert out["status"] == "partial", out
+    assert out["error"].startswith("H4 post-write verification found leaked references"), out
+    assert "node_id='g1'" in out["error"]

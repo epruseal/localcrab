@@ -90,6 +90,7 @@ owner:
 from __future__ import annotations
 
 import logging
+import secrets
 from collections.abc import Callable
 from typing import Any
 
@@ -407,24 +408,42 @@ def _h4_scan(obj: dict[str, Any], mapping_keys: set[str], src_pack: str, *, chec
     return hits
 
 
+class _ImportShortfallError(Exception):
+    """Step 17's import returned fewer ids than it got records. The write unit rolls back."""
+
+    def __init__(self, landed: int, total: int) -> None:
+        super().__init__(f"vector import landed only {landed}/{total} records")
+        self.landed = landed
+        self.total = total
+
+
 def _import_vectors(
-    sql: Any, vector: Any, records: list[dict[str, Any]], *, dst: str, incarnation: str | None,
+    sql: Any, vector: Any, records: list[dict[str, Any]], *,
+    dst: str, incarnation: str | None, principal: Principal,
 ) -> list[str]:
     """Run step 17's raw vector import.
 
     With a pinned pack incarnation (a single SQLite store), the import runs in one shared write
-    unit that validates that incarnation. The vector store then accepts ``dst`` as the owner of the
-    records (#844).
+    unit (#844). In that unit, the import validates the incarnation and authorizes the fork copy
+    again. The vector store then accepts ``dst`` as the owner of the records. When the store
+    returns fewer ids than records, ``_ImportShortfallError`` rolls back the whole unit.
     """
     if incarnation is None:
         return vector.import_vectors(records, pack_id=dst)
+    from opencrab.pack.write_gate import authorize_fork_copy
     from opencrab.stores.sql_store import shared_write_unit
 
     shared = sql.shared_file
     with shared_write_unit(sql):
         shared.validate_pack_writes({dst: incarnation})
         shared._uow.requested_pack = dst
-        return vector.import_vectors(records, pack_id=dst)
+        authorize_fork_copy(sql, principal, dst)
+        landed = vector.import_vectors(records, pack_id=dst)
+        landed_set = set(landed or [])
+        missing = [r["id"] for r in records if r["id"] not in landed_set]
+        if missing:
+            raise _ImportShortfallError(len(landed_set), len(records))
+        return landed
 
 
 def _h4_verify(
@@ -434,6 +453,8 @@ def _h4_verify(
     src_pack_id: str,
     version_nodes: set[str] | None = None,
     version_sources: int = 0,
+    version_revisions: set[str] | None = None,
+    version_edges: int = 0,
 ) -> list[str]:
     """Re-read the just-written copy and confirm design §4-A predicates 1-2
     against it. Returns a list of hit descriptions (empty = clean). Limits
@@ -442,11 +463,15 @@ def _h4_verify(
 
     ``version_nodes`` are the copied logical targets (#844). Their properties are copied without
     change, so this scan skips them. ``version_sources`` is the number of copied revision sources,
-    which the source export also returns.
+    which the source export also returns. ``version_revisions`` are the copied revisions and
+    ``version_edges`` is the number of their edges. With revisions, the edge read also gets the
+    edges at revisions, so a general edge to a revision is read again. The scan skips the edges
+    from a revision, because the version path copies them without change.
     """
     mapping_keys = set(mapping.keys())
     hits: list[str] = []
     version_nodes = version_nodes or set()
+    version_revisions = version_revisions or set()
 
     if written_nodes:
         for row in graph.export_nodes_scoped([dst], written_nodes + len(version_nodes) + 1):
@@ -456,7 +481,14 @@ def _h4_verify(
             hits.extend(_h4_scan(props, mapping_keys, src_pack_id))
 
     if written_edges:
-        for row in graph.export_edges_scoped([dst], written_edges + 1):
+        edge_rows = (
+            graph.export_edges_scoped([dst], written_edges + version_edges + 1, include_revisions=True)
+            if version_revisions
+            else graph.export_edges_scoped([dst], written_edges + 1)
+        )
+        for row in edge_rows:
+            if _node_id({"props": row.get("source_props") or {}}) in version_revisions:
+                continue
             rel_props = row.get("rel_props") or {}
             hits.extend(_h4_scan(rel_props, mapping_keys, src_pack_id))
             for endpoint_key in ("source_props", "target_props"):
@@ -671,13 +703,19 @@ class _ReadSnapshot:
         if conn.in_transaction:
             raise _reject("pack_fork cannot run inside an open transaction")
         conn.execute("BEGIN")
-        # A deferred BEGIN takes its snapshot at the first read.
-        self.incarnated = conn.execute(
-            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='pack_delete_operations'"
-        ).fetchone() is not None
+        try:
+            # A deferred BEGIN takes its snapshot at the first read.
+            self.incarnated = conn.execute(
+                "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='pack_delete_operations'"
+            ).fetchone() is not None
+            if _after_snapshot_hook is not None:
+                _after_snapshot_hook()
+        except BaseException:
+            # The caller gets no object to close, so the transaction ends here.
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
         self.conn = conn
-        if _after_snapshot_hook is not None:
-            _after_snapshot_hook()
 
     def close(self) -> bool:
         """End the snapshot. Returns False when the transaction ended before this call."""
@@ -742,10 +780,16 @@ def _fork_pack_inner(
     vcol: vfork.Collected | None = None
     if snapshot.conn is not None:
         row = snapshot.conn.execute(
-            "SELECT status, owner_id, visibility FROM main.packs WHERE pack_id = ?", (src_pack_id,)
+            "SELECT status, owner_id, visibility, title, description FROM main.packs WHERE pack_id = ?",
+            (src_pack_id,),
         ).fetchone()
-        if row is None or tuple(row) != (src.get("status"), src.get("owner_id"), src.get("visibility")):
+        if row is None or tuple(row[:3]) != (src.get("status"), src.get("owner_id"), src.get("visibility")):
             raise _RejectedError({"error": "pack not found", "pack_id": src_pack_id})
+        # The default title and description of the copy also come from the snapshot.
+        src = {**src, "title": row[3], "description": row[4]}
+        # Every logical target is a node of the copy. The node cap applies before the collection.
+        if vfork.target_count(snapshot.conn, src_pack_id) > FORK_MAX_NODES:
+            raise _reject(f"pack too large to fork: more than {FORK_MAX_NODES} nodes")
         if vfork.current_count(snapshot.conn, src_pack_id) > FORK_MAX_VERSIONS:
             raise _reject(f"pack too large to fork: more than {FORK_MAX_VERSIONS} versions")
         vcol = vfork.collect(snapshot.conn, src_pack_id)
@@ -1090,8 +1134,12 @@ def _fork_pack_inner(
     # so rejecting on it would be over-rejection -- same rule §13-9's length
     # check follows), and O(1) rather than a scan because `src_pack_id` is
     # the only value whose presence as a key changes a rewrite's meaning.
+    # #844: the version rows join the same mapping at step 7, so their source ids join the guard.
+    version_ids: set[str] = set() if vcol is None else set(vcol.mapping)
     collides = [
-        axis for axis, ids in (("node", surviving_node_ids), ("source", surviving_source_ids_set))
+        axis for axis, ids in (
+            ("node", surviving_node_ids), ("source", surviving_source_ids_set), ("version", version_ids),
+        )
         if src_pack_id in ids
     ]
     if collides:
@@ -1455,10 +1503,16 @@ def _fork_pack_inner(
     owner_id = principal.user_id
     fork_title = title if title is not None else src.get("title")
     fork_description = description if description is not None else src.get("description")
+    # #844: in a single SQLite store with pack incarnations, the reservation INSERT sets the
+    # incarnation that this call chose. Every later write and registry change names it, so none of
+    # them acts on a row that another actor made under the same pack_id.
+    shared = getattr(sql, "shared_file", None) if snapshot.incarnated else None
+    incarnation: str | None = None if shared is None else secrets.token_hex(16)
     try:
         dst = begin_pack_creation(
             sql, owner_id, requested_slug,
             title=fork_title, description=fork_description, forked_from=src_pack_id,
+            **({} if incarnation is None else {"incarnation": incarnation}),
         )
     except Exception as exc:
         # #168: this is the same "pack registration failed" leak pattern
@@ -1471,12 +1525,27 @@ def _fork_pack_inner(
         )
         raise _reject(f"pack registration failed ({type(exc).__name__})") from exc
 
-    # #844: the incarnation of this reservation, set in step 10. Every later write and registry change
-    # names it, so none of them changes a pack that another actor recreated under the same name.
-    incarnation: str | None = None
-
     def _registry_kw() -> dict[str, Any]:
         return {} if incarnation is None else {"incarnation": incarnation}
+
+    def _registry_row() -> dict[str, Any] | None:
+        """Re-read the registry row of ``dst``.
+
+        With a pinned incarnation, the read also gets the incarnation in the same statement. A row
+        of another incarnation is the row of another actor, even with the same owner and the same
+        ``forked_from``. The result then has no owner, so no caller reads it as this reservation.
+        """
+        if incarnation is None:
+            return get_pack(sql, dst)
+        assert shared is not None
+        found = shared.connection().execute(
+            "SELECT owner_id, forked_from, status, incarnation FROM main.packs WHERE pack_id = ?", (dst,)
+        ).fetchone()
+        if found is None:
+            return None
+        if found[3] != incarnation:
+            return {"owner_id": None, "forked_from": None, "status": None}
+        return {"owner_id": found[0], "forked_from": found[1], "status": found[2]}
 
     def _compensate_reservation(reason: str) -> _RejectedError:
         """Confirmed (never assumed) compensating delete of the just-reserved
@@ -1495,7 +1564,7 @@ def _fork_pack_inner(
         requery_ok = True
         row: dict[str, Any] | None = None
         try:
-            row = get_pack(sql, dst)
+            row = _registry_row()
         except Exception:
             requery_ok = False
 
@@ -1547,16 +1616,15 @@ def _fork_pack_inner(
         dst_anchor = anchor_node_id(dst)
         mapping[src_anchor] = dst_anchor
 
-        # step 10 (cont'd, #844): pin the incarnation of the reserved row. Only a row of this fork
-        # (same owner, `creating`, same `forked_from`) is pinned.
-        shared = getattr(sql, "shared_file", None) if snapshot.incarnated else None
-        if shared is not None:
-            reserved = shared.connection().execute(
-                "SELECT incarnation, owner_id, status, forked_from FROM main.packs WHERE pack_id = ?", (dst,)
-            ).fetchone()
-            if reserved is None or tuple(reserved[1:]) != (owner_id, "creating", src_pack_id) or not reserved[0]:
-                raise _reject("pack registry state inconsistent after reservation")
-            incarnation = str(reserved[0])
+        # step 10 (cont'd, #844): the row under `dst` must still be this reservation. A row that
+        # another actor made under the same pack_id has another incarnation, and the compensation
+        # below does not delete it.
+        if incarnation is not None:
+            reserved = _registry_row()
+            if reserved is None or (reserved["owner_id"], reserved["status"], reserved["forked_from"]) != (
+                owner_id, "creating", src_pack_id,
+            ):
+                raise _compensate_reservation("pack registry state inconsistent after reservation")
         if vcol is not None and incarnation is None:
             raise _compensate_reservation("version fork needs the single SQLite pack incarnation")
 
@@ -1728,7 +1796,7 @@ def _fork_pack_inner(
             requery_ok = True
             row: dict[str, Any] | None = None
             try:
-                row = get_pack(sql, dst)
+                row = _registry_row()
             except Exception as exc:
                 requery_ok = False
                 logger.warning(
@@ -1973,7 +2041,12 @@ def _fork_pack_inner(
                 new_rec["metadata"] = meta
                 records.append(new_rec)
             try:
-                landed_ids = _import_vectors(sql, vector, records, dst=dst, incarnation=incarnation)
+                landed_ids = _import_vectors(
+                    sql, vector, records, dst=dst, incarnation=incarnation, principal=principal,
+                )
+            except _ImportShortfallError as exc:
+                # #844: the unit rolled back, so no record of the batch is left in the store.
+                tier2_failure = str(exc)
             except Exception as exc:
                 # #168: a real backend vector-store write call -- str(exc)
                 # here would put whatever the store attaches to its message
@@ -2022,6 +2095,8 @@ def _fork_pack_inner(
                 src_pack_id=src_pack_id,
                 version_nodes=set() if vcol is None else {t.new for t in vcol.targets.values()},
                 version_sources=0 if vcol is None else len(vcol.new_sources),
+                version_revisions=set() if vcol is None else vcol.new_revisions,
+                version_edges=0 if vcol is None else vcol.revision_edges,
             )
             if leaked:
                 tier2_failure = f"H4 post-write verification found leaked references: {leaked[:5]}"
@@ -2077,7 +2152,7 @@ def _fork_pack_inner(
             requery_ok = True
             requery: dict[str, Any] | None = None
             try:
-                requery = get_pack(sql, dst)
+                requery = _registry_row()
             except Exception as exc:
                 requery_ok = False
                 logger.warning(

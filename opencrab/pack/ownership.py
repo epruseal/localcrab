@@ -221,6 +221,7 @@ def _insert_pack(
     *,
     conn: Any = None,
     status: str = PACK_STATUS_READY,
+    incarnation: str | None = None,
 ) -> bool:
     """Attempt one INSERT. True on success, False if pack_id is already
     taken (PK violation). A plain SELECT-then-INSERT would race two
@@ -245,6 +246,10 @@ def _insert_pack(
     every *production* INSERT must say what it means instead of leaning on
     that default -- see ``tests/test_packs_lifecycle_registry.py``'s INSERT
     contract test.
+
+    ``incarnation`` (#844) is the incarnation the new row gets in a single
+    SQLite store with pack incarnations. The caller then knows its own row
+    without a second read. Other stores ignore it.
     """
     from sqlalchemy import text
     from sqlalchemy.exc import IntegrityError
@@ -282,7 +287,15 @@ def _insert_pack(
                     ).fetchone()
                     if pending:
                         raise RuntimeError("pack deletion is pending")
-                    shared_conn.execute(str(stmt), params)
+                    if incarnation is None:
+                        shared_conn.execute(str(stmt), params)
+                    else:
+                        shared_conn.execute(
+                            "INSERT INTO packs (pack_id, owner_id, visibility, title, description, "
+                            "forked_from, status, incarnation) "
+                            "VALUES (:pid, :oid, 'private', :title, :desc, :forked, :status, :inc)",
+                            {**params, "inc": incarnation},
+                        )
                 return True
             except sqlite3.IntegrityError as exc:
                 if getattr(exc, "sqlite_errorname", None) in (
@@ -312,6 +325,7 @@ def _negotiate_pack_id(
     forked_from: str | None,
     *,
     status: str,
+    incarnation: str | None = None,
 ) -> str:
     """Shared slug-collision retry for ``create_pack``/``begin_pack_creation``
     (#170) -- both need EXACTLY the same negotiation (see ``create_pack``'s
@@ -326,7 +340,8 @@ def _negotiate_pack_id(
     """
     for candidate in _pack_id_candidates(pack_id):
         if _claim_pack_id(
-            sql, candidate, owner_id, title, description, forked_from, status=status
+            sql, candidate, owner_id, title, description, forked_from, status=status,
+            incarnation=incarnation,
         ):
             return candidate
     raise RuntimeError(f"could not allocate a unique pack_id for {pack_id!r}")
@@ -342,6 +357,7 @@ def _claim_pack_id(
     *,
     status: str,
     was_absent: bool | None = None,
+    incarnation: str | None = None,
 ) -> bool:
     """One INSERT attempt for ``candidate``, with the unknown-outcome
     reconciliation. True when the row landed as this owner's, False on a
@@ -374,7 +390,8 @@ def _claim_pack_id(
         was_absent = _row_absent(sql, candidate)
     try:
         landed = _insert_pack(
-            sql, candidate, owner_id, title, description, forked_from, status=status
+            sql, candidate, owner_id, title, description, forked_from, status=status,
+            incarnation=incarnation,
         )
     except Exception:
         # An INSERT that raises means the OUTCOME is unknown, not that no
@@ -513,6 +530,8 @@ def begin_pack_creation(
     title: str | None = None,
     description: str | None = None,
     forked_from: str | None = None,
+    *,
+    incarnation: str | None = None,
 ) -> str:
     """Reserve a pack_id in ``status='creating'`` -- the start of the
     two-phase creation lifecycle (#170, design v4 §3.2/§3.5): the slug is
@@ -532,9 +551,15 @@ def begin_pack_creation(
     Same slug negotiation as ``create_pack`` (see its docstring) -- this is
     the ``status='creating'`` sibling of that call, for a pack whose
     completeness isn't known yet.
+
+    ``incarnation`` (#844): in a single SQLite store with pack incarnations,
+    the row gets this value in the same transaction as the INSERT. A fork
+    names it on every later change, so it never acts on a row that another
+    actor made under the same pack_id.
     """
     return _negotiate_pack_id(
-        sql, owner_id, pack_id, title, description, forked_from, status=PACK_STATUS_CREATING
+        sql, owner_id, pack_id, title, description, forked_from, status=PACK_STATUS_CREATING,
+        incarnation=incarnation,
     )
 
 

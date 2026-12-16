@@ -19,7 +19,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/mcp/http_app.py', 'mcp_delete', 'vector_method'): ('128a110318afe9aa', 'untouched: FastAPI route decorator, not a vector store'),
     ('opencrab/ontology/builder.py', 'add_node', 'vector_method'): ('f16aef13ed0b2057', 'checked: calls a vector store method that runs _require_version_free'),
     ('opencrab/ontology/query.py', 'ingest', 'vector_method'): ('121f452756306b78', 'checked: calls a vector store method that runs _require_version_free'),
-    ('opencrab/pack/fork.py', '__init__', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/pack/fork.py', '__init__', 'vector_sql'): ('399d1ca472e905e7', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/pack/fork.py', '_import_vectors', 'vector_method'): ('3c31869b7455c87c', 'checked: calls a vector store method that runs _require_version_free; version vectors are written by the version path (#844)'),
     ('opencrab/pack/fork.py', 'close', 'vector_sql'): ('587fa628a9fe4642', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/pack/load.py', '_apply_single_file_delete', 'vector_sql'): ('ea10872a5d034fb0', 'checked: delete_pack_versions removes the pack version rows first in the same transaction'),

@@ -111,9 +111,12 @@ class Collected:
     unverified: int = 0
 
     @property
-    def new_nodes(self) -> set[str]:
-        return {t.new for t in self.targets.values()} | {
-            r.content.content_id for r in self.revisions.values() if r.content is not None}
+    def new_revisions(self) -> set[str]:
+        return {r.content.content_id for r in self.revisions.values() if r.content is not None}
+
+    @property
+    def revision_edges(self) -> int:
+        return sum(len(r.edges) for r in self.revisions.values())
 
     @property
     def new_sources(self) -> set[str]:
@@ -124,6 +127,13 @@ def _props(raw: Any, drop: frozenset[str]) -> dict[str, Any]:
     from opencrab.common.graph_identity import parse_properties_object
 
     return {k: v for k, v in parse_properties_object(raw).items() if k not in drop}
+
+
+def target_count(conn: sqlite3.Connection, pack_id: str) -> int:
+    """팩의 논리 대상 수. 판본 표가 없으면 0이다."""
+    if not owned.tables_present(conn):
+        return 0
+    return int(conn.execute("SELECT COUNT(*) FROM logical_targets WHERE pack_id = ?", (pack_id,)).fetchone()[0])
 
 
 def current_count(conn: sqlite3.Connection, pack_id: str) -> int:
