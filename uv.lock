@@ -1387,6 +1387,7 @@ dependencies = [
     { name = "rich" },
     { name = "sqlalchemy" },
     { name = "sqlite-vec" },
+    { name = "tokenizers" },
     { name = "uvicorn" },
 ]
 
@@ -1438,6 +1439,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.17.7" },
     { name = "sqlalchemy", specifier = ">=2.0" },
     { name = "sqlite-vec", specifier = ">=0.1.9" },
+    { name = "tokenizers", specifier = "<1" },
     { name = "uvicorn", specifier = ">=0.28" },
 ]
 provides-extras = ["dev", "gguf", "kuzu", "pg"]

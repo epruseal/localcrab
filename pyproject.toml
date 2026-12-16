@@ -29,6 +29,13 @@ dependencies = [
     "python-dotenv>=1.0",
     "neo4j>=5.0",
     "chromadb>=0.5",
+    # tokenizers: chromadb 전이 의존성이지만 상한을 직접 둔다(이슈 #854).
+    # tokenizers 1.0은 Tokenizer.enable_truncation/enable_padding을 없앴고
+    # chromadb 기본 임베딩(ONNX MiniLM)이 둘을 부르므로 Chroma 쓰기가 실패한다.
+    # 해제 조건: tokenizers 1.x에서 기본 임베딩에 성공하는 chromadb 판이 나오면
+    # chromadb 하한을 그 판으로 올리고 이 줄을 지운다. 절차는
+    # docs/gate-recipes.md 1절 "tokenizers 상한".
+    "tokenizers<1",
     "sqlite-vec>=0.1.9",
     # numpy: sqlite-vec binary 2단계 양자화(VECTOR_ANN=binary)의 sign-bit 패킹/
     # hamming coarse(np.bitwise_count는 numpy 2.0+)/int8 rerank. chromadb 전이
