@@ -205,6 +205,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('scripts/qa/bench_vector_backend.py', 'bench_binary', 'vector_sql'): ('2f7a0e8def5a81c1', 'untouched: writes only its own temporary or synthetic database'),
     ('scripts/qa/bench_vector_backend.py', 'bench_pg', 'vector_sql'): ('188a4739467e26c5', 'untouched: writes only its own temporary or synthetic database'),
     ('scripts/qa/bench_vector_backend.py', 'main', 'vector_sql'): ('8849de0e33b070b9', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/qa/bench_versioned_search.py', '_write_plain', 'vector_method'): ('d8b673b6d1d6152e', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/qa/bench_versioned_search.py', 'cmd_measure', 'vector_sql'): ('50e1609b51aec86d', 'untouched: writes only its own temporary or synthetic database'),
     ('scripts/recover_source_vectors.py', 'apply', 'vector_method'): ('ac3396c6b62b160a', 'checked: calls a vector store method that runs _require_version_free'),
     ('scripts/recover_source_vectors.py', 'get_source', 'vector_sql'): ('0f875dee9b5a7264', 'untouched: connection setup, schema read or read snapshot statement'),
     ('scripts/recover_source_vectors.py', 'vector_identity', 'vector_sql'): ('0f875dee9b5a7264', 'untouched: connection setup, schema read or read snapshot statement'),

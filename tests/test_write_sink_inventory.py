@@ -130,6 +130,12 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("scripts/qa/bench_pack_family.py", "_write_nodes"): (
         "#585 benchmark; writes synthetic rows into its own new temporary DB only"
     ),
+    # #842: the version search benchmark builds a synthetic single file in a
+    # directory it creates (build refuses an existing directory). It never opens
+    # the live stores.
+    ("scripts/qa/bench_versioned_search.py", "_write_plain"): (
+        "#842 benchmark; writes synthetic rows into its own new temporary DB only"
+    ),
     # #811 probe (G7, G8): compares graph writes of a real PGGraphStore that
     # connected before the trigger install with one that connected after it,
     # so it must call the store directly. The store

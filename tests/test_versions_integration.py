@@ -831,10 +831,12 @@ def test_external_entry_is_not_opened():
 
     CLI만 운영 명령 모듈(``admin``: #811 V1의 install, verify, rotate-epoch)을 더 참조한다. 그 모듈은 판본
     쓰기 함수를 부르지 않는다. 그래서 판본 쓰기 입구는 여전히 닫혀 있다.
+
+    혼합 검색의 시점 판본(#842)은 읽기 쪽 모듈 ``search``를 쓴다. 그 모듈도 판본 쓰기 모듈을 참조하지 않는다.
     """
     import re
 
-    read_side = {"read", "read_args", "coords"}
+    read_side = {"read", "read_args", "coords", "search"}
     operator = {"admin"}
     roots = [REPO / "opencrab" / "mcp", REPO / "opencrab" / "cli.py", REPO / "apps"]
     for root in roots:
@@ -844,13 +846,19 @@ def test_external_entry_is_not_opened():
             assert "record_versions" not in text, path
             allowed = read_side | operator if path == REPO / "opencrab" / "cli.py" else read_side
             for m in re.finditer(r"opencrab\.versions(?:\.(\w+))?(?: import ([\w, ]+))?", text):
-                names = {m.group(1)} if m.group(1) else {n.strip() for n in (m.group(2) or "").split(",")}
+                names = {m.group(1)} if m.group(1) else _imported_names(m.group(2))
                 assert names and names <= allowed, (path, m.group(0))
-    admin_text = (REPO / "opencrab" / "versions" / "admin.py").read_text(encoding="utf-8")
-    assert "record_versions" not in admin_text
-    for m in re.finditer(r"opencrab\.versions(?:\.(\w+))?(?: import ([\w, ]+))?", admin_text):
-        names = {m.group(1)} if m.group(1) else {n.strip() for n in (m.group(2) or "").split(",")}
-        assert "write" not in names, m.group(0)
+    for module in ("admin", "search"):
+        module_text = (REPO / "opencrab" / "versions" / f"{module}.py").read_text(encoding="utf-8")
+        assert "record_versions" not in module_text, module
+        for m in re.finditer(r"opencrab\.versions(?:\.(\w+))?(?: import ([\w, ]+))?", module_text):
+            names = {m.group(1)} if m.group(1) else _imported_names(m.group(2))
+            assert "write" not in names, (module, m.group(0))
+
+
+def _imported_names(clause: str | None) -> set[str]:
+    """``import a, b as c``의 이름 목록에서 별칭을 뺀 모듈 이름들."""
+    return {n.strip().split(" as ")[0].strip() for n in (clause or "").split(",") if n.strip()}
 
 
 # --- 판정과 시간 해석의 참조 대조 ------------------------------------------------------------
