@@ -1603,9 +1603,14 @@ def test_single_admin_cli_backfill_pack_id_refusals(tmp_path, monkeypatch):
     assert hashlib.sha256((built.root / "graph.db").read_bytes()).hexdigest() == digest
 
 
-def test_single_delete_and_fork_gates_stay_fail_closed(tmp_path, monkeypatch):
-    """게시 root의 원자 삭제와 기존 fork 거부를 각각 확인한다."""
+def test_single_delete_and_fork_preflight_on_the_published_root(tmp_path, monkeypatch):
+    """게시 root에서 fork가 일반 사전 검사를 거치고(#844), 원본 팩의 원자 삭제를 확인한다.
+
+    이관 자료의 노드는 ``space``가 없어 Tier 1로 빠진다. 그래서 fork는 기존 완전성 하한으로 거부하고 아무것도
+    쓰지 않는다. 옛 단일 파일 fork 거부 대신 이 규칙이 응답을 정한다.
+    """
     from opencrab.auth import Principal, principal_scope
+    from opencrab.ontology.builder import OntologyBuilder
     from opencrab.pack.fork import fork_pack
     from opencrab.pack.load import delete_pack
 
@@ -1617,11 +1622,14 @@ def test_single_delete_and_fork_gates_stay_fail_closed(tmp_path, monkeypatch):
                   for t in ("graph_nodes", "doc_nodes", "packs", "pack_delete_operations")}
         assert before["packs"] >= 1
         principal = Principal(user_id=built.owner, is_local=True, disabled=False)
+        builder = OntologyBuilder(graph, docs, sql, vec=vec)
         with principal_scope(principal):
-            result = fork_pack(sql, graph, docs, vec, None, None, principal=principal, src_pack_id=built.pack_id)
-            assert result == {"error": "single SQLite fork is not yet supported"}, result
+            result = fork_pack(sql, graph, docs, vec, None, builder, principal=principal, src_pack_id=built.pack_id)
+            assert result == {"error": "fork rejected: node loss ratio 1/1 exceeds the 10% completeness floor"}, \
+                result
             after_fork = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in before}
             assert after_fork == before
+            assert not conn.in_transaction
             delete_pack(built.pack_id, graph, docs, vec, sql=sql)
         assert conn.execute("SELECT 1 FROM packs WHERE pack_id=?", (built.pack_id,)).fetchone() is None
         assert conn.execute("SELECT state FROM pack_delete_operations").fetchone()[0] == "committed"

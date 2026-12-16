@@ -90,6 +90,7 @@ owner:
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from opencrab.auth import Principal
@@ -124,8 +125,13 @@ from opencrab.pack.write_gate import (
 from opencrab.stores._graph_common import domain_labels
 from opencrab.stores._source_integrity import SourceCopyState, strict_utf8_digest
 from opencrab.stores._vector_base import validate_import_records
+from opencrab.versions import fork as vfork
+from opencrab.versions.errors import VersionWriteError
 
 logger = logging.getLogger(__name__)
+
+# Test hook. A single SQLite fork calls it right after it opens the preflight read snapshot (#844 W-F02).
+_after_snapshot_hook: Callable[[], None] | None = None
 
 # ---------------------------------------------------------------------------
 # Tunables
@@ -142,6 +148,8 @@ FORK_MAX_NODES = 20_000
 FORK_MAX_EDGES = 50_000
 FORK_MAX_SOURCES = 10_000
 FORK_MAX_VECTORS = 50_000
+# Current versions of a versioned pack (#844). Each version copies one revision node and its sources.
+FORK_MAX_VERSIONS = 20_000
 
 # Design v7 §5-1 step 8b / §6, verbatim value.
 FORK_MAX_LOSS_RATIO = 0.10
@@ -399,23 +407,52 @@ def _h4_scan(obj: dict[str, Any], mapping_keys: set[str], src_pack: str, *, chec
     return hits
 
 
+def _import_vectors(
+    sql: Any, vector: Any, records: list[dict[str, Any]], *, dst: str, incarnation: str | None,
+) -> list[str]:
+    """Run step 17's raw vector import.
+
+    With a pinned pack incarnation (a single SQLite store), the import runs in one shared write
+    unit that validates that incarnation. The vector store then accepts ``dst`` as the owner of the
+    records (#844).
+    """
+    if incarnation is None:
+        return vector.import_vectors(records, pack_id=dst)
+    from opencrab.stores.sql_store import shared_write_unit
+
+    shared = sql.shared_file
+    with shared_write_unit(sql):
+        shared.validate_pack_writes({dst: incarnation})
+        shared._uow.requested_pack = dst
+        return vector.import_vectors(records, pack_id=dst)
+
+
 def _h4_verify(
     graph: Any, docs: Any, vector: Any, *,
     dst: str, mapping: dict[str, str],
     written_nodes: int, written_edges: int, written_sources: int, written_vectors: int,
     src_pack_id: str,
+    version_nodes: set[str] | None = None,
+    version_sources: int = 0,
 ) -> list[str]:
     """Re-read the just-written copy and confirm design §4-A predicates 1-2
     against it. Returns a list of hit descriptions (empty = clean). Limits
     are the EXACT counts this call itself just wrote, not the §5-1 CAPs --
     this is re-reading our own bounded output, not untrusted source data.
+
+    ``version_nodes`` are the copied logical targets (#844). Their properties are copied without
+    change, so this scan skips them. ``version_sources`` is the number of copied revision sources,
+    which the source export also returns.
     """
     mapping_keys = set(mapping.keys())
     hits: list[str] = []
+    version_nodes = version_nodes or set()
 
     if written_nodes:
-        for row in graph.export_nodes_scoped([dst], written_nodes + 1):
+        for row in graph.export_nodes_scoped([dst], written_nodes + len(version_nodes) + 1):
             props = row.get("props") or {}
+            if props.get("id") in version_nodes:
+                continue
             hits.extend(_h4_scan(props, mapping_keys, src_pack_id))
 
     if written_edges:
@@ -428,7 +465,7 @@ def _h4_verify(
                     hits.append(f"{endpoint_key}.id={endpoint_id!r} (unremapped source-space id)")
 
     if written_sources:
-        for row in docs.list_sources_scoped([dst], written_sources + 1):
+        for row in docs.list_sources_scoped([dst], written_sources + version_sources + 1):
             # design §12-3: the row's own STRUCTURAL source_id column, not
             # just metadata -- a source whose id itself was never remapped
             # (unlike a node, whose id lives inside props/REFERENCE_KEYS,
@@ -525,8 +562,12 @@ def fork_pack(
     new_pack_id: str | None = None,
     title: str | None = None,
     description: str | None = None,
+    channel: str = "mcp",
 ) -> dict[str, Any]:
     """Fork ``src_pack_id`` into a brand-new pack owned by ``principal``.
+
+    A versioned pack in a single SQLite store also gets its current versions (#844). The copy keeps
+    the version identity keys and the state, and records ``channel`` on each version transaction.
 
     Not idempotent (design §7): every call mints a fresh salt and, on
     success, a fresh ``pack_id`` -- retrying a call that already succeeded
@@ -589,22 +630,64 @@ def fork_pack(
             "hint": "the owner has not published this pack with visibility=public-fork",
         }
 
-    from opencrab.stores._single_file import is_single_file
-
-    if is_single_file(sql, graph, docs, vector):
-        marker = sql.shared_file.connection().execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pack_delete_operations'"
-        ).fetchone()
-        if marker is not None:
-            return {"error": "single SQLite fork is not yet supported"}
+    if channel not in vfork.CHANNELS:
+        raise ValueError(f"unsupported channel: {channel!r}")
+    snapshot: _ReadSnapshot | None = None
     try:
+        snapshot = _ReadSnapshot(sql, graph, docs, vector)
         return _fork_pack_inner(
             sql, graph, docs, vector, hybrid, builder,
             principal=principal, src=src, src_pack_id=src_pack_id,
             new_pack_id=new_pack_id, title=title, description=description,
+            snapshot=snapshot, channel=channel,
         )
     except _RejectedError as rejected:
         return rejected.response
+    except vfork.VersionForkError as rejected:
+        # Raised only in preflight, before the reservation, so no registry row exists.
+        return rejected.response()
+    finally:
+        if snapshot is not None:
+            snapshot.close()
+
+
+class _ReadSnapshot:
+    """One read transaction on the shared connection of a single SQLite store (#844).
+
+    The preflight reads every source pack row in this transaction. A concurrent write that commits
+    after the snapshot opens is not in the copy, and the copy has no half of such a write. The
+    snapshot closes before the reservation, because the reservation and the writes need the
+    connection for their own transactions. Other configurations get no snapshot.
+    """
+
+    def __init__(self, sql: Any, graph: Any, docs: Any, vector: Any) -> None:
+        from opencrab.stores._single_file import is_single_file
+
+        self.conn: Any = None
+        self.incarnated = False
+        if not is_single_file(sql, graph, docs, vector):
+            return
+        conn = sql.shared_file.connection()
+        if conn.in_transaction:
+            raise _reject("pack_fork cannot run inside an open transaction")
+        conn.execute("BEGIN")
+        # A deferred BEGIN takes its snapshot at the first read.
+        self.incarnated = conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='pack_delete_operations'"
+        ).fetchone() is not None
+        self.conn = conn
+        if _after_snapshot_hook is not None:
+            _after_snapshot_hook()
+
+    def close(self) -> bool:
+        """End the snapshot. Returns False when the transaction ended before this call."""
+        conn, self.conn = self.conn, None
+        if conn is None:
+            return True
+        held = bool(conn.in_transaction)
+        if held:
+            conn.execute("ROLLBACK")
+        return held
 
 
 def _verified_source_copy_state(
@@ -642,6 +725,7 @@ def _fork_pack_inner(
     sql: Any, graph: Any, docs: Any, vector: Any, hybrid: Any, builder: Any,
     *, principal: Principal, src: dict[str, Any], src_pack_id: str,
     new_pack_id: str | None, title: str | None, description: str | None,
+    snapshot: _ReadSnapshot, channel: str,
 ) -> dict[str, Any]:
     # ---------------- §5-1 step 3: fail-closed availability ----------------
     if not getattr(graph, "available", False):
@@ -653,16 +737,40 @@ def _fork_pack_inner(
     ):
         raise _reject("vector store unavailable")
 
+    # #844: in a single SQLite store, every read below runs in one snapshot. The authorization above
+    # read the registry through another connection, so the snapshot reads the source row again.
+    vcol: vfork.Collected | None = None
+    if snapshot.conn is not None:
+        row = snapshot.conn.execute(
+            "SELECT status, owner_id, visibility FROM main.packs WHERE pack_id = ?", (src_pack_id,)
+        ).fetchone()
+        if row is None or tuple(row) != (src.get("status"), src.get("owner_id"), src.get("visibility")):
+            raise _RejectedError({"error": "pack not found", "pack_id": src_pack_id})
+        if vfork.current_count(snapshot.conn, src_pack_id) > FORK_MAX_VERSIONS:
+            raise _reject(f"pack too large to fork: more than {FORK_MAX_VERSIONS} versions")
+        vcol = vfork.collect(snapshot.conn, src_pack_id)
+
     # ---------------- §5-1 step 4: CAP+1 reads, vector pre-count ----------------
     nodes = graph.export_nodes_scoped([src_pack_id], FORK_MAX_NODES + 1)
     if len(nodes) > FORK_MAX_NODES:
         raise _reject(f"pack too large to fork: more than {FORK_MAX_NODES} nodes")
-    edges = graph.export_edges_scoped([src_pack_id], FORK_MAX_EDGES + 1)
+    # A versioned pack also reads the edges at revisions. The revision edges are copied with their
+    # versions, and a general edge to a revision gets the endpoint of the copied revision.
+    edges = graph.export_edges_scoped(
+        [src_pack_id], FORK_MAX_EDGES + 1, **({} if vcol is None else {"include_revisions": True})
+    )
     if len(edges) > FORK_MAX_EDGES:
         raise _reject(f"pack too large to fork: more than {FORK_MAX_EDGES} edges")
     sources = docs.list_sources_scoped([src_pack_id], FORK_MAX_SOURCES + 1)
     if len(sources) > FORK_MAX_SOURCES:
         raise _reject(f"pack too large to fork: more than {FORK_MAX_SOURCES} sources")
+    if vcol is not None:
+        # Version rows are copied by the version path. They are not general content, so they are
+        # not in the loss ratios below either.
+        revision_ids = vcol.owned_nodes - set(vcol.targets)
+        nodes = [r for r in nodes if _node_id(r) not in vcol.owned_nodes]
+        edges = [r for r in edges if _node_id({"props": r.get("source_props") or {}}) not in revision_ids]
+        sources = [r for r in sources if _source_id(r) not in vcol.owned_sources]
 
     vector_count = _count_pack_vectors(vector, src_pack_id, FORK_MAX_VECTORS)
     if vector_count is None:
@@ -677,6 +785,8 @@ def _fork_pack_inner(
     # build_mapping must then remap with the SAME salt -- drawing it twice
     # would measure one length and write another.
     salt = new_salt()
+    if vcol is not None:
+        vfork.remap(vcol, salt)
 
     # ---------------- §5-1 steps 5-6: id recovery + grammar/property + ----------------
     # ---------------- alias-conflict validation (all Tier 1)          ----------------
@@ -844,6 +954,11 @@ def _fork_pack_inner(
         # 엣지가 구 앵커를 가리킴").
         from_ok = from_id in surviving_node_ids or from_id == src_anchor
         to_ok = to_id in surviving_node_ids or to_id == src_anchor
+        if vcol is not None:
+            # #844: a logical target is a copied endpoint. A revision endpoint must be a current
+            # revision; `endpoint` rejects the whole fork for any other revision.
+            from_ok = from_ok or from_id in vcol.targets
+            to_ok = to_ok or vfork.endpoint(vcol, to_id) is not None
         if not from_ok or not to_ok:
             # Dropped because an endpoint node itself did not survive (id
             # missing, grammar-invalid, or alias-conflicted) -- not a defect
@@ -939,6 +1054,21 @@ def _fork_pack_inner(
         surviving_sources.append(record)
         surviving_source_ids_set.add(source_id)
 
+    # #844: the source text and its copy state are read here, in the preflight snapshot, and not at
+    # write time. A failed state read still demotes the fork at the write position of that source
+    # (step 16), so the response is the same as before.
+    source_prepared: dict[str, tuple[str, SourceCopyState | None, str | None]] = {}
+    for record in surviving_sources:
+        old_id = _source_id(record)
+        text = record.get("text") or ""
+        if not text:
+            # Defense against a backend returning an incomplete row.
+            fetched = docs.get_source(old_id) if hasattr(docs, "get_source") else None
+            if isinstance(fetched, dict):
+                text = fetched.get("text") or ""
+        source_state, state_failure = _verified_source_copy_state(docs, old_id, text)
+        source_prepared[old_id] = (text, source_state, state_failure)
+
     # ---------------- §5-1 step 6c: pack-id / content-id namespace guard ----------------
     # Design §14: `_remap_reference_keys` resolves ONE string against TWO
     # namespaces -- the content-id space (the mapping's keys) and the pack-id
@@ -986,6 +1116,9 @@ def _fork_pack_inner(
         surviving_node_ids, surviving_source_ids_set,
         salt=salt, src_anchor=src_anchor, dst_anchor=src_anchor,
     )
+    if vcol is not None:
+        # General content that refers to a version row gets the id of the copied row.
+        mapping.update(vcol.mapping)
 
     # ---------------- §5-1 step 6b: vector classification (uses mapping) ----------------
     # Positive-check philosophy per record, mirroring _fork_leg_ok's own
@@ -1025,6 +1158,13 @@ def _fork_pack_inner(
     # scope; an operator hitting this in practice is the upgrade signal.
     if len(exported_vectors) > FORK_MAX_VECTORS:
         raise _reject(f"pack too large to fork: more than {FORK_MAX_VECTORS} vectors")
+    if vcol is not None:
+        # #844: revision source vectors go with their versions, without re-embedding.
+        version_vectors = [r for r in exported_vectors if isinstance(r, dict) and r.get("id") in vcol.owned_sources]
+        exported_vectors = [
+            r for r in exported_vectors if not (isinstance(r, dict) and r.get("id") in vcol.owned_sources)
+        ]
+        vfork.attach_vectors(vcol, version_vectors)
     vector_errors: list[str] = []
     skipped_anchor_vector = 0
     skipped_vector_orphans = 0
@@ -1304,6 +1444,11 @@ def _fork_pack_inner(
             retired_alias_dropped, src_pack_id,
         )
 
+    # #844: the preflight reads end here. A snapshot that ended early gave reads from more than one
+    # state, so the fork stops before it reserves anything.
+    if not snapshot.close():
+        raise _reject("internal error: the preflight read snapshot ended before the reservation")
+
     # =====================================================================
     # §5-2 reservation (steps 9-12)
     # =====================================================================
@@ -1326,6 +1471,13 @@ def _fork_pack_inner(
         )
         raise _reject(f"pack registration failed ({type(exc).__name__})") from exc
 
+    # #844: the incarnation of this reservation, set in step 10. Every later write and registry change
+    # names it, so none of them changes a pack that another actor recreated under the same name.
+    incarnation: str | None = None
+
+    def _registry_kw() -> dict[str, Any]:
+        return {} if incarnation is None else {"incarnation": incarnation}
+
     def _compensate_reservation(reason: str) -> _RejectedError:
         """Confirmed (never assumed) compensating delete of the just-reserved
         ``creating`` row (design §12-4). Never raises -- even a failed
@@ -1334,7 +1486,7 @@ def _fork_pack_inner(
         promises a later, unguaranteed operator action ("will age-demote").
         """
         try:
-            deleted = delete_pack_row(sql, dst, owner_id, only_status=("creating",))
+            deleted = delete_pack_row(sql, dst, owner_id, only_status=("creating",), **_registry_kw())
         except Exception:
             deleted = False
         if deleted:
@@ -1394,6 +1546,19 @@ def _fork_pack_inner(
         # a dict assignment), but the boundary itself is what this aligns).
         dst_anchor = anchor_node_id(dst)
         mapping[src_anchor] = dst_anchor
+
+        # step 10 (cont'd, #844): pin the incarnation of the reserved row. Only a row of this fork
+        # (same owner, `creating`, same `forked_from`) is pinned.
+        shared = getattr(sql, "shared_file", None) if snapshot.incarnated else None
+        if shared is not None:
+            reserved = shared.connection().execute(
+                "SELECT incarnation, owner_id, status, forked_from FROM main.packs WHERE pack_id = ?", (dst,)
+            ).fetchone()
+            if reserved is None or tuple(reserved[1:]) != (owner_id, "creating", src_pack_id) or not reserved[0]:
+                raise _reject("pack registry state inconsistent after reservation")
+            incarnation = str(reserved[0])
+        if vcol is not None and incarnation is None:
+            raise _compensate_reservation("version fork needs the single SQLite pack incarnation")
 
         # step 10 (cont'd): the destination half of §14's namespace guard.
         # §5-1 step 6c cleared `src_pack_id`; `dst` could not be checked
@@ -1463,6 +1628,30 @@ def _fork_pack_inner(
         )
         if anchor_reason:
             raise _compensate_reservation(identity_reject_message("node", dst_anchor, anchor_reason))
+        if vcol is not None:
+            # #844: the same probe for the version rows. The version write checks them again in its
+            # own transaction.
+            for target in vcol.targets.values():
+                reason = node_identity_conflict(
+                    graph, docs, vector, space=target.space, node_type=target.node_type,
+                    node_id=target.new, pack_id=dst,
+                )
+                if reason:
+                    raise _compensate_reservation(identity_reject_message("node", target.new, reason))
+            for revision in vcol.revisions.values():
+                content = revision.content
+                assert content is not None
+                space = vcol.targets[vcol.copies[revision.version_old].target_old].space
+                reason = node_identity_conflict(
+                    graph, docs, vector, space=space, node_type=content.node_type,
+                    node_id=content.content_id, pack_id=dst,
+                )
+                if reason:
+                    raise _compensate_reservation(identity_reject_message("node", content.content_id, reason))
+                for new_source in content.source_ids():
+                    reason = source_identity_conflict(docs, vector, source_id=new_source, pack_id=dst)
+                    if reason:
+                        raise _compensate_reservation(identity_reject_message("source", new_source, reason))
     except _RejectedError:
         raise
     except Exception as exc:
@@ -1498,8 +1687,21 @@ def _fork_pack_inner(
     written_edges = 0
     written_sources = 0
     written_vectors = 0
+    written_versions = 0
     imported_source_payload: list[dict[str, Any]] = []
     imported_vector_payload: list[dict[str, Any]] = []
+
+    def _copied() -> dict[str, int]:
+        copied = {
+            "nodes": written_nodes,
+            "edges": written_edges,
+            "sources": written_sources,
+            "vectors": written_vectors,
+        }
+        if vcol is not None:
+            # #844: current versions copied with their revision, sources and vectors.
+            copied["versions"] = written_versions
+        return copied
 
     def _demote(reason: str) -> dict[str, Any]:
         """Demote the reservation to ``partial`` and report what the demotion
@@ -1510,7 +1712,7 @@ def _fork_pack_inner(
         no matter what the registry does underneath it.
         """
         try:
-            promoted = mark_pack_partial(sql, dst, owner_id)
+            promoted = mark_pack_partial(sql, dst, owner_id, **_registry_kw())
         except Exception as exc:
             promoted = False
             logger.warning("pack_fork: mark_pack_partial raised for pack_id=%s: %s", dst, exc)
@@ -1595,12 +1797,7 @@ def _fork_pack_inner(
             "forked_from": src_pack_id,
             "visibility": "private",
             "error": reason,
-            "copied": {
-                "nodes": written_nodes,
-                "edges": written_edges,
-                "sources": written_sources,
-                "vectors": written_vectors,
-            },
+            "copied": _copied(),
             "skipped": {
                 "nodes_alias_conflict": skipped_alias_nodes,
                 "edges_alias_conflict": skipped_alias_edges,
@@ -1636,6 +1833,8 @@ def _fork_pack_inner(
     # of leaking past this function; the already-written legs are reported
     # via `written_*`, which live outside this try (design §12-1 R2).
     # =====================================================================
+    # #844: only a store with pack incarnations takes the pinned value.
+    incarnation_kw: dict[str, Any] = {} if incarnation is None else {"_expected_pack_incarnation": incarnation}
     try:
         # step 13: anchor.
         anchor_receipt = builder.add_node(
@@ -1647,13 +1846,34 @@ def _fork_pack_inner(
                 "created_by": "localcrab-mcp:pack_fork",
                 "forked_from": src_pack_id,
             },
-            pack_id=dst, pack_anchor=True,
+            pack_id=dst, pack_anchor=True, **incarnation_kw,
         )
         if not _fork_leg_ok(anchor_receipt, "anchor"):
             return _demote("anchor write did not confirm across all stores")
 
+        # step 13b (#844): versions, before the general nodes. A general edge can then point to a
+        # copied logical target or revision. Each batch is one version transaction.
+        if vcol is not None:
+            assert incarnation is not None
+            try:
+                for group in vcol.groups:
+                    written_versions += vfork.write_group(
+                        vcol, group, shared=sql.shared_file, graph=graph, docs=docs, vec=vector, sql=sql,
+                        principal=principal, pack=dst, incarnation=incarnation, channel=channel,
+                    )
+            except VersionWriteError as exc:
+                logger.error("pack_fork: version write failed for dst pack_id=%s: %s", dst, exc, exc_info=True)
+                tier2_failure = f"version write failed ({exc.error})"
+            if written_versions and hybrid is not None:
+                try:
+                    hybrid.invalidate_bm25_cache()
+                except Exception:  # noqa: BLE001 -- the next query rebuilds the cache.
+                    pass
+            if tier2_failure is None:
+                unverified_refs_total += vcol.unverified
+
         # step 14: nodes.
-        for old_id in surviving_node_ids:
+        for old_id in surviving_node_ids if tier2_failure is None else ():
             record = surviving_nodes_by_id[old_id]
             new_id = mapping[old_id]
             props, unverified = remap_props(
@@ -1664,7 +1884,7 @@ def _fork_pack_inner(
             receipt = builder.add_node(
                 space=props.get("space"), node_type=node_type, node_id=new_id,
                 properties=props, pack_id=dst, origin="server", fork_copy=True,
-                write_vector=False,
+                write_vector=False, **incarnation_kw,
             )
             if not _fork_leg_ok(receipt, "node"):
                 tier2_failure = f"node {old_id!r} -> {new_id!r} write failed"
@@ -1696,7 +1916,7 @@ def _fork_pack_inner(
                     from_space, new_from, record["relation"],
                     to_space, new_to,
                     properties=rel_props, pack_id=dst, origin="server",
-                    fork_copy=True,
+                    fork_copy=True, **incarnation_kw,
                 )
                 if not _fork_leg_ok(receipt, "edge"):
                     tier2_failure = f"edge {from_id!r}->{to_id!r} write failed"
@@ -1712,13 +1932,7 @@ def _fork_pack_inner(
                 meta, unverified = remap_props(
                     record.get("metadata") or {}, mapping, src_pack=src_pack_id, dst_pack=dst,
                 )
-                text = record.get("text") or ""
-                if not text:
-                    # Defense against a backend returning an incomplete row.
-                    fetched = docs.get_source(old_id) if hasattr(docs, "get_source") else None
-                    if isinstance(fetched, dict):
-                        text = fetched.get("text") or ""
-                source_state, state_failure = _verified_source_copy_state(docs, old_id, text)
+                text, source_state, state_failure = source_prepared[old_id]
                 if source_state is None:
                     tier2_failure = f"source {old_id!r} -> {new_id!r} {state_failure}"
                     break
@@ -1734,6 +1948,7 @@ def _fork_pack_inner(
                     # a fork copies, it does not backfill.
                     write_graph=False,
                     source_copy_state=source_state,
+                    **incarnation_kw,
                 )
                 if not _fork_leg_ok(receipt, "source"):
                     tier2_failure = f"source {old_id!r} -> {new_id!r} write failed"
@@ -1758,7 +1973,7 @@ def _fork_pack_inner(
                 new_rec["metadata"] = meta
                 records.append(new_rec)
             try:
-                landed_ids = vector.import_vectors(records, pack_id=dst)
+                landed_ids = _import_vectors(sql, vector, records, dst=dst, incarnation=incarnation)
             except Exception as exc:
                 # #168: a real backend vector-store write call -- str(exc)
                 # here would put whatever the store attaches to its message
@@ -1805,6 +2020,8 @@ def _fork_pack_inner(
                 written_nodes=written_nodes, written_edges=written_edges,
                 written_sources=written_sources, written_vectors=written_vectors,
                 src_pack_id=src_pack_id,
+                version_nodes=set() if vcol is None else {t.new for t in vcol.targets.values()},
+                version_sources=0 if vcol is None else len(vcol.new_sources),
             )
             if leaked:
                 tier2_failure = f"H4 post-write verification found leaked references: {leaked[:5]}"
@@ -1847,7 +2064,7 @@ def _fork_pack_inner(
 
         # step 19: promote to ready.
         try:
-            finalized = mark_pack_ready(sql, dst, owner_id)
+            finalized = mark_pack_ready(sql, dst, owner_id, **_registry_kw())
         except Exception as exc:
             finalized = False
             logger.warning("pack_fork: mark_pack_ready raised for pack_id=%s: %s", dst, exc)
@@ -1889,12 +2106,7 @@ def _fork_pack_inner(
             "pack_id": dst,
             "forked_from": src_pack_id,
             "visibility": "private",
-            "copied": {
-                "nodes": written_nodes,
-                "edges": written_edges,
-                "sources": written_sources,
-                "vectors": written_vectors,
-            },
+            "copied": _copied(),
             "skipped": {
                 "nodes_alias_conflict": skipped_alias_nodes,
                 "edges_alias_conflict": skipped_alias_edges,

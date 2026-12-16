@@ -244,6 +244,8 @@ class _Planner:
                 self.batch_zones.setdefault((it.logical_id, it.jurisdiction), it.unit_zone)
         # 같은 묶음의 기록 항목이 등록할 논리 대상 id. 내용 엣지의 도착이 될 수 있다.
         self.batch_targets = {it.logical_id for it in batch.items if it.op == "record"}
+        # fork 사본 재입력 검사를 마친 논리 대상 id.
+        self.fork_checked: set[str] = set()
 
     # 참조 해석 --------------------------------------------------------------
 
@@ -318,11 +320,6 @@ class _Planner:
         stored = conn.execute("SELECT pack_id, axis_kind FROM logical_targets WHERE logical_id = ?",
                               (item.logical_id,)).fetchone()
         axis = "event" if item.event else "valid"
-        if stored is None and item.logical_id not in self.target_axes:
-            if conn.execute("SELECT 1 FROM logical_targets WHERE pack_id = ? AND forked_from_id = ?",
-                            (self.pack, item.logical_id)).fetchone() is not None:
-                raise VersionWriteError("fork_copy_reingest_forbidden", item=i, version_id=item.version_id,
-                                        detail="this pack holds a fork copy of the target")
         node = conn.execute("SELECT node_type, space_id, properties FROM graph_nodes WHERE node_id = ?",
                             (item.logical_id,)).fetchone()
         if node is not None:
@@ -402,8 +399,24 @@ class _Planner:
 
     # 항목 ------------------------------------------------------------------
 
+    def reject_fork_copy(self, item: Item) -> None:
+        """fork 사본의 원자료 재입력을 거부한다(#808 계약 11.3절).
+
+        쓰기 팩 안에 ``forked_from_id``가 이 논리 대상 id인 논리 대상이 있으면 거부한다. 원본 팩과 중간 fork
+        팩이 살아 있든 지워졌든 같은 오류가 나도록 판본 소유와 논리 대상 소유 검사보다 먼저 한다.
+        """
+        if item.logical_id in self.fork_checked:
+            return
+        if self.conn.execute("SELECT 1 FROM logical_targets WHERE pack_id = ? AND forked_from_id = ?",
+                             (self.pack, item.logical_id)).fetchone() is not None:
+            raise VersionWriteError("fork_copy_reingest_forbidden", item=item.index, version_id=item.version_id,
+                                    detail="this pack holds a fork copy of the target")
+        self.fork_checked.add(item.logical_id)
+
     def plan(self, item: Item) -> Planned:
         conn, i = self.conn, item.index
+        if item.op == "record":
+            self.reject_fork_copy(item)
         version_row = conn.execute("SELECT logical_id, pack_id FROM versions WHERE version_id = ?",
                                    (item.version_id,)).fetchone()
         if version_row is not None and version_row[1] != self.pack:
@@ -482,7 +495,8 @@ class _Stores:
 
 
 def _write_target(conn: sqlite3.Connection, stores: _Stores, p: Planned, pack: str,
-                  props: dict[str, Any] | None, seq: int) -> None:
+                  props: dict[str, Any] | None, seq: int, *, forked_from_id: str | None = None) -> None:
+    """논리 대상 노드와 ``logical_targets`` 행. fork 사본은 ``forked_from_id``에 최초 원자료 id를 받는다."""
     from opencrab.pack.write_gate import identity_reject_message, node_identity_conflict
 
     item = p.item
@@ -500,7 +514,7 @@ def _write_target(conn: sqlite3.Connection, stores: _Stores, p: Planned, pack: s
         stores.docs.write_version_node_doc(item.space, item.node_type, item.logical_id, props)
         stores.sql.register_node(item.space, item.node_type, item.logical_id)
     conn.execute("INSERT INTO logical_targets (logical_id, pack_id, axis_kind, first_recorded_seq, forked_from_id) "
-                 "VALUES (?, ?, ?, ?, NULL)", (item.logical_id, pack, p.axis_kind, seq))
+                 "VALUES (?, ?, ?, ?, ?)", (item.logical_id, pack, p.axis_kind, seq, forked_from_id))
 
 
 def _endpoint(conn: sqlite3.Connection, to_id: str, pack: str, item: Item) -> tuple[str, str]:

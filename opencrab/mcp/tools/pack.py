@@ -2411,7 +2411,13 @@ def pack_publish(pack_id: str, visibility: str) -> dict[str, Any]:
             "\"creating\"/\"missing\"/\"unknown\"); `registry_transition_"
             "confirmed` is true only when that matches the status this "
             "call was trying to leave behind -- false means the outcome "
-            "could not be verified, not that it failed."
+            "could not be verified, not that it failed. In a single "
+            "SQLite store, a versioned pack also gets the current state of "
+            "each version with its revision, sources, and vectors, and "
+            "`copied.versions` gives their number. Past states and past "
+            "revisions are not copied. A reference that the copy cannot "
+            "resolve stops the fork before it writes anything "
+            "(`version_fork_unresolved_reference`)."
         ),
         "inputSchema": {
             "type": "object",

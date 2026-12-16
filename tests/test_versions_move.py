@@ -620,20 +620,31 @@ def test_it18_cli_refuses_resume_with_reverse(env, tmp_path):
 # --- I-T15(회귀): 단일 SQLite fork ------------------------------------------------------------------
 
 
-def test_it15_single_sqlite_fork_is_still_refused(env):
+def test_it15_single_sqlite_fork_after_u4(env):
+    """I-T15의 U4 뒤 기대(#811 9절): 판본 팩은 판본 인식 복사, 일반 팩은 성공. 재시작 전후가 같다."""
+    from opencrab.auth import principal_scope
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.pack.fork import fork_pack
 
     law_with_history(env, "law:A")
-    env.seed_node("plain", pack=OTHER)
+    env.seed_node("plain", pack=OTHER, props={"title": "plain"})
+    current = env.scalar("SELECT count(*) FROM versions v JOIN version_states s ON s.version_id = v.version_id "
+                         "AND s.recorded_to_seq IS NULL WHERE v.pack_id = ?", (PACK,))
     for _ in range(2):
         builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
-        for pack in (PACK, OTHER):
-            before = env.counts()
-            out = fork_pack(env.sql, env.graph, env.docs, env.vec, None, builder, principal=env.principal,
-                            src_pack_id=pack)
-            assert out == {"error": "single SQLite fork is not yet supported"}
-            assert env.counts() == before
+        with principal_scope(env.principal):
+            versioned = fork_pack(env.sql, env.graph, env.docs, env.vec, None, builder,
+                                  principal=env.principal, src_pack_id=PACK)
+            plain = fork_pack(env.sql, env.graph, env.docs, env.vec, None, builder,
+                              principal=env.principal, src_pack_id=OTHER)
+        assert versioned["status"] == "ok" and versioned["copied"]["versions"] == current, versioned
+        assert env.scalar("SELECT count(*) FROM versions WHERE pack_id = ?", (versioned["pack_id"],)) == current
+        assert plain["status"] == "ok" and "versions" not in plain["copied"], plain
+        assert env.scalar("SELECT count(*) FROM graph_nodes WHERE node_id LIKE 'plain~%' AND "
+                          "json_extract(properties, '$.pack_id') = ?", (plain["pack_id"],)) == 1
+        for pack in (versioned["pack_id"], plain["pack_id"]):
+            assert env.scalar("SELECT status FROM packs WHERE pack_id = ?", (pack,)) == "ready"
+        assert env.violations() == {}
         env.reopen()
 
 

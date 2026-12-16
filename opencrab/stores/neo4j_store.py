@@ -1602,8 +1602,12 @@ class Neo4jStore:
             record = result.single()
             return int(record["total"]) if record else 0
 
-    def export_edges_scoped(self, pack_ids: list[str], limit: int) -> list[dict[str, Any]]:
-        """AND rule (issue #147 §3.4(b)) -- BOTH endpoints' ``pack_id``
+    def export_edges_scoped(
+        self, pack_ids: list[str], limit: int, *, include_revisions: bool = False
+    ) -> list[dict[str, Any]]:
+        """``include_revisions`` has no effect here: no revision rows (#844).
+
+        AND rule (issue #147 §3.4(b)) -- BOTH endpoints' ``pack_id``
         must be in ``pack_ids``, AND the edge's own ``pack_id`` (if it has
         one) must also be in ``pack_ids`` -- the opposite of
         ``export_edges``' OR-across-endpoints predicate, for the same

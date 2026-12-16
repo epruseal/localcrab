@@ -3875,7 +3875,9 @@ class _SqlGraphStoreBase(abc.ABC):
         row = self._fetch_one_json_safe(build)
         return int(row[0]) if row else 0
 
-    def export_edges_scoped(self, pack_ids: list[str], limit: int) -> list[dict[str, Any]]:
+    def export_edges_scoped(
+        self, pack_ids: list[str], limit: int, *, include_revisions: bool = False
+    ) -> list[dict[str, Any]]:
         """Authorization-scoped edge export (issue #147 §3.4(b)) -- AND
         rule, the exact OPPOSITE of ``export_edges``'s 5-way OR:
         ``a.pack_id in scope AND b.pack_id in scope AND (e.pack_id IS NULL
@@ -3901,13 +3903,19 @@ class _SqlGraphStoreBase(abc.ABC):
 
         #809 10.1: an edge with a revision node (``vrev:``) at either end is
         not listed, ahead of ``LIMIT``. ``count_exported_edges_scoped``
-        applies the same condition."""
+        applies the same condition. ``include_revisions=True`` lists those
+        edges too, for the fork of a versioned pack (#844), which copies the
+        revision edges itself and remaps the other ones."""
         self._require_available()
         if not pack_ids or limit <= 0:
             return []
         nodes = self._table("graph_nodes")
         edges = self._table("graph_edges")
         packs_sorted = sorted(set(pack_ids))
+        revision_filter = (
+            "" if include_revisions
+            else f"AND {not_content_sql('e.from_id')} AND {not_content_sql('e.to_id')}"
+        )
 
         def build(safe: bool) -> tuple[str, dict[str, Any]]:
             a_where, transform = self._scoped_node_where("a.properties", "sc_packs", safe=safe)
@@ -3930,7 +3938,7 @@ class _SqlGraphStoreBase(abc.ABC):
                 JOIN {nodes} a ON e.from_type=a.node_type AND e.from_id=a.node_id
                 JOIN {nodes} b ON e.to_type=b.node_type   AND e.to_id=b.node_id
                 WHERE {a_where} AND {b_where} AND {edge_cond}
-                  AND {not_content_sql("e.from_id")} AND {not_content_sql("e.to_id")}
+                  {revision_filter}
                 LIMIT :lim
             """
             params = {"sc_packs": transform(packs_sorted), "lim": limit}

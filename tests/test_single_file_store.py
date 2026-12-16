@@ -1461,8 +1461,9 @@ def test_direct_store_write_rejects_pending_pack(stores):
         sql.close()
 
 
-def test_single_db_fork_refuses_before_destination_reservation(stores):
-    from opencrab.auth import Principal, create_user
+def test_single_db_fork_without_incarnation_schema_copies_the_pack(stores):
+    """판본 표와 팩 세대가 없는 단일 파일도 일반 팩 fork를 마친다(#844). 세대를 고정하지 않는다."""
+    from opencrab.auth import Principal, create_user, principal_scope
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.ontology.query import HybridQuery
     from opencrab.pack.fork import fork_pack
@@ -1473,15 +1474,20 @@ def test_single_db_fork_refuses_before_destination_reservation(stores):
     owner = create_user(sql, "owner", is_local=True)
     create_pack(sql, owner, "origin")
     conn = shared.connection()
-    conn.execute("CREATE TABLE pack_delete_operations (operation_id TEXT PRIMARY KEY)")
-    conn.commit()
     hybrid = HybridQuery(vec, graph, doc_store=docs)
+    principal = Principal(user_id=owner, is_local=True, disabled=False)
     try:
-        result = fork_pack(sql, graph, docs, vec, hybrid, OntologyBuilder(graph, docs, sql, vec=vec),
-                           principal=Principal(user_id=owner, is_local=True, disabled=False),
-                           src_pack_id="origin", new_pack_id="copy")
-        assert result["error"] == "single SQLite fork is not yet supported"
-        assert conn.execute("SELECT count(*) FROM packs WHERE pack_id='copy'").fetchone()[0] == 0
+        builder = OntologyBuilder(graph, docs, sql, vec=vec)
+        with principal_scope(principal):
+            builder.add_node(space="resource", node_type="Document", node_id="origin-doc",
+                             properties={"title": "doc"}, pack_id="origin")
+            result = fork_pack(sql, graph, docs, vec, hybrid, builder, principal=principal,
+                               src_pack_id="origin", new_pack_id="copy")
+        assert result["status"] == "ok", result
+        assert "versions" not in result["copied"]
+        assert conn.execute("SELECT status FROM packs WHERE pack_id='copy'").fetchone()[0] == "ready"
+        assert conn.execute("SELECT count(*) FROM graph_nodes WHERE node_id LIKE 'origin-doc~%' "
+                            "AND json_extract(properties, '$.pack_id')='copy'").fetchone()[0] == 1
     finally:
         hybrid.shutdown_bm25()
         sql.close()

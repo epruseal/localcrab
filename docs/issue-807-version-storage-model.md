@@ -408,7 +408,7 @@ S-11, S-14, S-15의 강제 방법이다. 보호 대상은 `content_revisions`의
 2. 배치 검사: 각 변경 배치의 잠금과 트랜잭션 안에서 그 배치가 고른 id가 판본 소유 행(`logical_targets`, `content_revisions`, `content_sources`)에 있는지 다시 본다. 있으면 그 배치를 되돌리고 `version_move_unsupported`로 멈춘다. 재개와 역방향 이동도 같은 배치 경로를 쓰므로 같은 검사를 거친다. 멈춘 이동은 판본 행이 생긴 대상을 건드리지 않은 상태로 남고 백업에서 복구할 수 있다.
 3. DB: 배치 검사를 빠뜨려도 S-15의 팩 일치 트리거가 판본 소유 행만 옮기는 쓰기를 거부한다. 예를 들어 앞 배치가 고른 일반 노드 L에 판본이 등록된 뒤 다음 배치가 L의 그래프 노드만 옮기면, 논리 대상 노드 트리거가 거부한다.
 
-fork는 지금 단일 SQLite에서 전체를 거부한다(`pack/fork.py`의 `is_single_file` 분기, "single SQLite fork is not yet supported"). 이 제한을 풀 때는 판본 유무 검사와 원본 수집을 같은 읽기 트랜잭션(같은 스냅숏)에서 한다.
+단일 SQLite fork는 #844 전까지 전체를 거부했다("single SQLite fork is not yet supported"). #844가 이 제한을 풀었다. 판본 유무 검사와 원본 수집은 같은 읽기 트랜잭션(같은 스냅숏)에서 한다(`pack/fork.py`의 `_ReadSnapshot`, `versions/fork.py`).
 
 PostgreSQL fork는 지금 동작한다. 원본의 그래프, 원문, 벡터를 수집해 새 id로 대상 팩에 쓴다. 원본 보호 행을 바꾸지 않으므로 8.1절의 트리거가 막지 못한다. 판본을 모르는 fork는 판본 표 행 없이 개정본 노드와 원문을 복사하고, 청크 메타데이터의 `content_id`는 `fork_remap.REFERENCE_KEYS`에 없어 원본 팩의 개정본 id로 남는다. 원본 팩을 지우면 그 참조가 끊어진다. 그래서 PostgreSQL에 판본 행이 생기는 시점, 즉 S-13 해제의 전제로 아래를 둔다.
 

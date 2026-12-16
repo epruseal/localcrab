@@ -406,9 +406,11 @@ v1의 digest는 판본 표만 넣어 개정본 노드 속성의 변화를 놓쳤
 
 | 배치와 단계 | 판본 팩 fork | 일반 팩 fork |
 |---|---|---|
-| 단일 SQLite, 단일 파일 fork 지원 전(지금) | 판본과 무관한 기존 거부(`single SQLite fork is not yet supported`, `fork.py`) | 같은 기존 거부 |
+| 단일 SQLite, 단일 파일 fork 지원 전(#844 전) | 판본과 무관한 기존 거부(`single SQLite fork is not yet supported`, `fork.py`) | 같은 기존 거부 |
 | 단일 SQLite, 단일 파일 fork 지원 뒤, #808 U4 전 | 진입 전 거부(`version_fork_unsupported`) | 성공 |
-| 단일 SQLite, #808 U4 뒤 | 판본 인식 복사(#808 계약 11.3절) | 성공 |
+| 단일 SQLite, #808 U4 뒤(지금, #844) | 판본 인식 복사(#808 계약 11.3절) | 성공 |
+
+#844는 단일 파일 fork 지원과 U4를 함께 열었다. 그래서 둘째 줄의 단계는 배포된 적이 없다.
 | PostgreSQL, #808 U5 뒤(U4의 PostgreSQL 부분 포함, #808 계약 17절) | 판본 인식 복사 | 성공 |
 
 - 일반 팩 fork가 되는 단계에서 트리거는 일반 id 사본을 받는다(탐침 G4).

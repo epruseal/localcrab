@@ -739,7 +739,16 @@ def resolve_write_pack(
     return ensure_default_pack(sql, principal.user_id)
 
 
-def _guarded_pack_change(sql: Any, pack_id: str, statement: str, params: dict[str, Any]) -> bool | None:
+def _guarded_pack_change(
+    sql: Any, pack_id: str, statement: str, params: dict[str, Any], *, incarnation: str | None = None,
+) -> bool | None:
+    """Run one registry change in a single SQLite unit after the pack incarnation check.
+
+    Returns None outside the supported single SQLite schema; the caller then uses its own engine path.
+    With incarnation, a row of a different incarnation is not changed and the result is False. A
+    fork pins the incarnation of its reservation so it never changes a pack recreated under the same name
+    (#844).
+    """
     shared = getattr(sql, "shared_file", None)
     if shared is None:
         return None
@@ -757,6 +766,8 @@ def _guarded_pack_change(sql: Any, pack_id: str, statement: str, params: dict[st
             return False
         if not row[0]:
             raise RuntimeError("pack incarnation is missing")
+        if incarnation is not None and row[0] != incarnation:
+            return False
         shared.validate_pack_writes({pack_id: row[0]})
         return conn.execute(statement, params).rowcount > 0
 
@@ -767,6 +778,7 @@ def delete_pack_row(
     owner_id: str,
     *,
     only_status: tuple[str, ...] | None = None,
+    incarnation: str | None = None,
 ) -> bool:
     """Delete ONE row from the ``packs`` registry table -- ``pack_id`` AND
     ``owner_id`` must both match (an owner can only ever remove their own
@@ -805,7 +817,9 @@ def delete_pack_row(
         for i, st in enumerate(only_status):
             params[f"st{i}"] = st
 
-    guarded = _guarded_pack_change(sql, pack_id, f"DELETE FROM packs WHERE {where}", params)
+    guarded = _guarded_pack_change(
+        sql, pack_id, f"DELETE FROM packs WHERE {where}", params, incarnation=incarnation,
+    )
     if guarded is not None:
         return guarded
     with sql._engine.begin() as conn:
@@ -816,7 +830,7 @@ def delete_pack_row(
         return result.rowcount > 0
 
 
-def mark_pack_ready(sql: Any, pack_id: str, owner_id: str) -> bool:
+def mark_pack_ready(sql: Any, pack_id: str, owner_id: str, *, incarnation: str | None = None) -> bool:
     """``creating`` -> ``ready``. Returns True iff a row actually
     transitioned.
 
@@ -835,7 +849,9 @@ def mark_pack_ready(sql: Any, pack_id: str, owner_id: str) -> bool:
         f"UPDATE packs SET status = 'ready', updated_at = {now_expr(sql)} "
         "WHERE pack_id = :pid AND owner_id = :oid AND status = 'creating'"
     )
-    guarded = _guarded_pack_change(sql, pack_id, statement, {"pid": pack_id, "oid": owner_id})
+    guarded = _guarded_pack_change(
+        sql, pack_id, statement, {"pid": pack_id, "oid": owner_id}, incarnation=incarnation,
+    )
     if guarded is not None:
         return guarded
     with sql._engine.begin() as conn:
@@ -846,7 +862,7 @@ def mark_pack_ready(sql: Any, pack_id: str, owner_id: str) -> bool:
         return result.rowcount > 0
 
 
-def mark_pack_partial(sql: Any, pack_id: str, owner_id: str) -> bool:
+def mark_pack_partial(sql: Any, pack_id: str, owner_id: str, *, incarnation: str | None = None) -> bool:
     """``creating`` -> ``partial``. Returns True iff a row actually
     transitioned.
 
@@ -863,7 +879,9 @@ def mark_pack_partial(sql: Any, pack_id: str, owner_id: str) -> bool:
         f"UPDATE packs SET status = 'partial', updated_at = {now_expr(sql)} "
         "WHERE pack_id = :pid AND owner_id = :oid AND status = 'creating'"
     )
-    guarded = _guarded_pack_change(sql, pack_id, statement, {"pid": pack_id, "oid": owner_id})
+    guarded = _guarded_pack_change(
+        sql, pack_id, statement, {"pid": pack_id, "oid": owner_id}, incarnation=incarnation,
+    )
     if guarded is not None:
         return guarded
     with sql._engine.begin() as conn:

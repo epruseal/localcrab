@@ -709,6 +709,7 @@ class OntologyBuilder:
         replace_own: bool = False,
         _atomic_inner: bool = False,
         _loader_write: bool = False,
+        _expected_pack_incarnation: str | None = None,
     ) -> dict[str, Any]:
         """
         Add a directed edge between two nodes.
@@ -796,7 +797,9 @@ class OntologyBuilder:
         pg_uow = common_pg_uow(*required)
         if not _atomic_inner and (pg_uow is not None or is_single_file(*required)):
             shared = self._sql.shared_file
-            incarnation = shared.pack_incarnation(pack_id) if shared is not None else None
+            incarnation = _expected_pack_incarnation
+            if incarnation is None and shared is not None:
+                incarnation = shared.pack_incarnation(pack_id)
             output = None
             try:
                 manager = pg_uow.unit_of_work() if pg_uow is not None else shared_write_unit(self._sql, safe_log=_loader_write)

@@ -901,7 +901,9 @@ class GraphStoreExtended(Protocol):
         """
         ...
 
-    def export_edges_scoped(self, pack_ids: list[str], limit: int) -> list[dict[str, Any]]:
+    def export_edges_scoped(
+        self, pack_ids: list[str], limit: int, *, include_revisions: bool = False
+    ) -> list[dict[str, Any]]:
         """Authorization-scoped edge export -- AND rule, the opposite of
         ``export_edges``' 5-way OR: BOTH endpoints' ``pack_id`` must be in
         ``pack_ids``, AND the edge's own ``pack_id`` (if it has one) must
@@ -914,7 +916,9 @@ class GraphStoreExtended(Protocol):
         ``export_edges``.
 
         Empty ``pack_ids`` -> ``[]`` without querying. ``limit <= 0`` ->
-        ``[]``, matching ``export_edges``' contract.
+        ``[]``, matching ``export_edges``' contract. Edges with a revision
+        node at either end are left out unless ``include_revisions=True``
+        (#841, #844).
         """
         ...
 
