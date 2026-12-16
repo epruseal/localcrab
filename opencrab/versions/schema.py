@@ -15,6 +15,8 @@ import secrets
 import sqlite3
 from functools import lru_cache
 
+from opencrab.versions.read_sql import SQLITE_READ_INDEX_DDL
+
 RESERVED_PREFIXES = ("ver:", "vrev:", "evt:")
 MIN_US = -(2 ** 63)
 
@@ -110,7 +112,7 @@ INDEX_DDL = (
     "CREATE INDEX idx_logical_targets_pack ON logical_targets(pack_id)",
     "CREATE INDEX idx_logical_targets_forked ON logical_targets(pack_id, forked_from_id) "
     "WHERE forked_from_id IS NOT NULL",
-)
+) + SQLITE_READ_INDEX_DDL  # 판본 읽기 색인(#809 계약 12절)
 
 # 판본 쓰기 트랜잭션만 연다. 시계 행을 올렸고 record_tx 행을 아직 넣지 않은 상태다(W-07, W-08).
 MARKER_OPEN = (

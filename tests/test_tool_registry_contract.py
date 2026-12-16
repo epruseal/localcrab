@@ -52,6 +52,7 @@ GOLDEN_TOOL_NAMES = [
     "tool_search",
     "pack_diagnose_residue",
     "ontology_get_source_range",
+    "ontology_versions",
 ]
 
 
