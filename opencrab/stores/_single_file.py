@@ -858,11 +858,13 @@ class SharedSqliteFile:
 
     def _require_unshadowed_storage(self, conn) -> None:
         from opencrab.stores import _node_bm25_sqlite as nbm
+        from opencrab.versions.schema import TABLES as VERSION_TABLES
 
         protected = {
             "packs", "pack_delete_operations", "pack_delete_active", "doc_nodes",
             "doc_sources", "doc_source_integrity", "audit_log", "ontology_nodes",
             "ontology_edges", "graph_nodes", "graph_edges", "idx_doc_sources_fts_source_id",
+            *VERSION_TABLES,
         }
         protected.update(
             ascii_identifier(row[0]) for row in conn.execute("SELECT name FROM main.sqlite_master")
@@ -883,8 +885,14 @@ class SharedSqliteFile:
         for name, kind, table in conn.execute("SELECT name, type, tbl_name FROM temp.sqlite_master"):
             if ascii_identifier(name) in protected or (kind == "trigger" and ascii_identifier(table) in protected):
                 raise PackWriteRejectedError("temporary object shadows protected SQLite storage")
+        from opencrab.versions import schema as vschema
+
+        # 판본 객체는 전부 있거나 전부 없어야 한다(#808 U1). 일부만 있으면 일반 쓰기도 시작하지 않는다.
+        if vschema.schema_state(conn) == vschema.VersionSchemaState.PARTIAL:
+            raise PackWriteRejectedError("single SQLite version schema is partially installed")
         expected = {ascii_identifier(ddl.split()[5]): ddl for ddl in nbm.ddl_statements() if ddl.startswith("CREATE TRIGGER")}
         expected.update({ascii_identifier(ddl.split()[2]): ddl for ddl in _PACK_WRITE_TRIGGERS})
+        expected.update(vschema.expected_triggers())
         for name, table, ddl in conn.execute(
             "SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type='trigger'"
         ):
@@ -894,11 +902,16 @@ class SharedSqliteFile:
                 raise PackWriteRejectedError("unexpected trigger on protected SQLite storage")
         for (table_name,) in conn.execute("SELECT name FROM main.sqlite_master WHERE type='table'").fetchall():
             escaped = table_name.replace('"', '""')
+            keys: dict[int, list[Any]] = {}
             for key in conn.execute(f'PRAGMA main.foreign_key_list("{escaped}")'):
+                keys.setdefault(int(key[0]), []).append(tuple(key))
+            for rows in keys.values():
                 # 지원 스키마의 FK는 NO ACTION이다. 연쇄 동작은 별도 자식 표에서도 거부한다.
-                if ascii_identifier(key[2]) in protected and any(
-                    str(action).upper() in {"CASCADE", "SET NULL", "SET DEFAULT"} for action in (key[5], key[6])
-                ):
+                # 허용 목록은 판본 이동의 versions -> logical_targets ON UPDATE CASCADE 하나다(#808 계약 11.2절).
+                if ascii_identifier(rows[0][2]) in protected and any(
+                    str(action).upper() in {"CASCADE", "SET NULL", "SET DEFAULT"}
+                    for row in rows for action in (row[5], row[6])
+                ) and not vschema.is_allowed_cascade(table_name, rows):
                     raise PackWriteRejectedError("unexpected foreign key action on protected SQLite storage")
 
     def require_write_layout(self, *, node_indexes: bool, docs=None, graph=None, vec=None) -> None:

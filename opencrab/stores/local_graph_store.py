@@ -483,8 +483,13 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
         # graph-owned residue.  Unrelated objects in the same database are
         # intentionally ignored.  String literals are not dependencies, so a
         # documentation view containing the text "graph_nodes" stays unrelated.
+        from opencrab.versions.schema import matches_expected_trigger
+
         for kind, _name, tbl_name, sql in all_objects:
             if kind not in ("trigger", "view"):
+                continue
+            # 판본 보호 트리거는 기대 목록과 문장이 같을 때만 그래프 소유 잔여물이 아니다(#808 계약 10.4절).
+            if kind == "trigger" and matches_expected_trigger(str(_name), sql):
                 continue
             text = dependency_tokens(sql or "").lower()
             if tbl_name in graph_tables or any(re.search(rf"\b{table}\b", text) for table in graph_tables):
