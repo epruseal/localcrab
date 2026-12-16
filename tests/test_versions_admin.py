@@ -570,6 +570,21 @@ def test_verify_reads_whole_body_locators_that_start_with_a_multibyte_char(world
                                       evidence=[{"purpose": "basis", "ordinal": 0},
                                                 {"purpose": "basis", "ordinal": 1}])))
     assert out["items"][0]["result"] == "recorded", out
+    world.open()
+    try:
+        rows = world.call(mode="as_of", logical_ids=["law:K:1"], valid_at="2026-08-01", limit=100)["items"]
+    finally:
+        world.close()
+    locs = [loc for item in rows for loc in admin._locators(item)]
+    assert locs, rows
+    conn = admin.connect_read(world.db, immutable=False)
+    try:
+        docs = admin._doc_reader(conn)
+        for loc in locs:
+            got = admin._range_result(docs, [PACK], loc, None, None)
+            assert "error" not in got, (loc["source_id"], got)
+    finally:
+        conn.close()
     res = _verify(world, as_user=world.user_id)["results"]
     assert res["locators"] > 0
     assert res["locator_errors"] == {}, res
