@@ -355,6 +355,52 @@ def test_wt17_protected_rows_cannot_change(env):
     assert env.counts() == before
 
 
+def test_store_mutation_methods_on_version_rows_are_refused_by_db_triggers(env):
+    """원문, 그래프, 노드 문서의 삭제와 메타데이터 재작성은 쓰기 경로 목록의 분류가 아니라 DB 트리거가 막는다
+    (#808 계약 10.4절). 목록 분류 없이 저장소 메서드를 바로 불러도 DB 트리거나 저장소 보호가 거부하고 판본 소유
+    행이 바뀌지 않는다."""
+    content, source = _recorded_plain(env)
+    space, node_type = "resource", "Document"
+    meta = {"pack_id": PACK, "content_id": content, "role": "chunk", "ordinal": 1, "extra": 1}
+    attempts = {
+        "graph.upsert_node": lambda c: env.graph.upsert_node(node_type, content, {"pack_id": PACK, "x": 1}, space),
+        "graph.delete_node": lambda c: env.graph.delete_node(node_type, content),
+        "graph.delete_edge": lambda c: env.graph.delete_edge(content, "cites", "plain", owner_pack_id=PACK),
+        "graph.delete_node(target)": lambda c: env.graph.delete_node(node_type, "plain"),
+        "docs.upsert_node_doc": lambda c: env.docs.upsert_node_doc(space, node_type, content, {"pack_id": PACK}),
+        "docs.delete_node_doc": lambda c: env.docs.delete_node_doc(space, content),
+        "docs.upsert_source": lambda c: env.docs.upsert_source(source, "changed text", meta),
+        "docs.delete_sources_with_state": lambda c: env.docs.delete_sources_with_state([source]),
+        "sql.metadata": lambda c: c.execute("UPDATE doc_sources SET metadata = '{}' WHERE source_id = ?", (source,)),
+    }
+    def snapshot():
+        q = env.conn.execute
+        return (env.counts(),
+                [tuple(r) for r in q("SELECT node_id, node_type, properties FROM graph_nodes "
+                                     "WHERE node_id IN (?, 'plain') ORDER BY node_id", (content,))],
+                [tuple(r) for r in q("SELECT from_id, relation, to_id, properties FROM graph_edges WHERE from_id = ?",
+                                     (content,))],
+                [tuple(r) for r in q("SELECT space, node_id, properties FROM doc_nodes WHERE node_id = ?", (content,))],
+                [tuple(r) for r in q("SELECT source_id, text, metadata FROM doc_sources WHERE source_id = ?",
+                                     (source,))])
+
+    first = snapshot()
+    outcome = {}
+    for name, attempt in attempts.items():
+        try:
+            _in_unit(env, attempt)
+            outcome[name] = "no change"
+        except Exception as exc:  # noqa: BLE001 -- 거부 이름만 본다.
+            outcome[name] = "refused" if any(word in repr(exc) or word in str(exc.__cause__) for word in (
+                "version_content_immutable", "version_history_immutable", "version_owner_mismatch",
+                "derived_protection_rejected", "reserved_id", "node identity conflict")) else repr(exc)
+        assert snapshot() == first, name
+    # 모든 시도가 거부로 끝나고 행은 그대로다. 그래프 노드 갱신은 저장소의 식별 검사가 먼저 거부한다. 같은 갱신의
+    # 직접 SQL은 W-T17이 트리거 거부로 고정한다.
+    assert outcome == dict.fromkeys(attempts, "refused"), outcome
+    assert env.violations() == {}
+
+
 def test_wt18_version_metadata_is_owned_by_the_pack(env):
     from opencrab.stores._graph_common import decode_properties
 
