@@ -808,6 +808,14 @@ def main() -> int:
     vector_src_table = args.vector_src_table or settings.vector_collection
     vector_dst_table = args.vector_dst_table or settings.embed_collection
     only = {s.strip() for s in args.only.split(",") if s.strip()}
+    # #808 10.4: check every selected source before any work. A single SQLite source
+    # (the only layout with version tables, S-09) must not fail only after an
+    # earlier store of a mixed source set has already migrated.
+    from opencrab.stores._single_file import reject_unmanaged_single_file
+
+    for kind, source_path in (("graph", graph_db), ("doc", doc_db), ("sql", sql_db), ("vector", vector_db)):
+        if kind in only:
+            reject_unmanaged_single_file(source_path)
     # Reject graph apply before target construction or credential probes.
     # Dry-run is read-only and uses ``inspect_graph_source`` below to report
     # whether an explicit identity mapping is needed.

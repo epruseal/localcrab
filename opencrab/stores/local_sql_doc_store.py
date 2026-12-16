@@ -524,6 +524,40 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 conn.execute("RELEASE SAVEPOINT node_bm25")
             return rowcount
 
+    def write_version_node_doc(self, space: str, node_type: str, node_id: str, properties: dict[str, Any]) -> None:
+        """판본 개정본의 노드 문서와 BM25 키를 쓴다(#808 계약 9.1절).
+
+        일반 노드 쓰기와 달리 색인 실패를 저장점에서 삼키지 않는다. 실패는 판본 쓰기 묶음 전체를 되돌린다.
+        그래서 확정된 개정본은 노드 BM25 항목을 늘 가지고 대기 키가 남지 않는다.
+        """
+        from datetime import UTC, datetime
+
+        from opencrab.stores._json import dump_props
+
+        self._require_available()
+        if self._shared is None or not self._shared.in_unit_of_work or not self._node_bm25_ok:
+            raise RuntimeError("version node documents need the single SQLite unit with node BM25")
+        sql = self._dialect.upsert(
+            self._table("doc_nodes"),
+            ["space", "node_id", "node_type", "properties", "updated_at"],
+            conflict_cols=["space", "node_id"],
+            update_cols=["node_type", "properties", "updated_at"],
+            json_columns=["properties"],
+        )
+        params = {
+            "space": space, "node_id": node_id, "node_type": node_type,
+            "properties": dump_props(properties),
+            "updated_at": self._dialect.bind_value_for_timestamp(datetime.now(UTC)),
+        }
+        with self._tx() as conn:
+            requested_pack = self._requested_pack((space, node_id))
+            if requested_pack is None:
+                raise RuntimeError("version node documents need a requested pack")
+            self._require_owner(params["properties"], requested_pack, (space, node_id))
+            _nbm.require_mapping_owner(conn, space, node_id, requested_pack)
+            conn.execute(sql, params)
+            _nbm.reindex_key(conn, self._row_to_node, space, node_id, requested_pack=requested_pack)
+
     def node_bm25_ready(self) -> bool:
         """True when the index is ready in this code's format."""
         if not self.supports_node_bm25:
@@ -862,6 +896,11 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         if not self._shared_guarded():
             return super().rewrite_source_metadata(source_id, metadata, source_state)
         with self._tx(immediate=True) as conn:
+            from opencrab.versions.owned import owned_source_ids
+
+            # 판본 소유 원문은 메타데이터 재작성을 건너뛴다(#808 계약 10.3절). 트리거가 거부하기 전에 뺀다.
+            if owned_source_ids(conn, [source_id]):
+                return None
             try:
                 self._source_guard(conn, source_id, metadata, writing=True)
                 row = conn.execute(

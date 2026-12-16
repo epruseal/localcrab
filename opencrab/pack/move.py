@@ -15,6 +15,7 @@ from uuid import uuid4
 from opencrab.locking import write_lock
 from opencrab.stores import _node_bm25_sqlite as bm25
 from opencrab.stores.backup import backup_single_root
+from opencrab.versions import owned as versions_owned
 
 logger = logging.getLogger(__name__)
 
@@ -160,8 +161,17 @@ class MoveNodes:
                 raise MoveConflictError("pack_not_writable")
             if conn.execute("SELECT 1 FROM main.pack_delete_operations WHERE pack_id=? AND state='pending'", (pack,)).fetchone():
                 raise MoveConflictError("pack_deletion_pending")
+            # S-12: 판본 행이 있는 팩의 이동은 #808 11.2절 해제 전까지 거부한다(#807 모델 10.2절).
+            if versions_owned.pack_has_versions(conn, pack):
+                raise MoveConflictError("version_move_unsupported")
             incarnations[pack] = row[2]
         return incarnations
+
+    @staticmethod
+    def _require_version_free(conn, ids):
+        """배치 검사(#807 모델 10.2절 둘째 지점). 고른 id가 판본 소유 행이면 그 배치를 멈춘다."""
+        if versions_owned.owned_node_ids(conn, ids) or versions_owned.owned_source_ids(conn, ids):
+            raise MoveConflictError("version_move_unsupported")
 
     def _index_config(self, conn):
         if not bm25.is_ready(conn):
@@ -458,6 +468,7 @@ class MoveNodes:
         if self._index_config(conn) != plan["index"]:
             raise MoveConflictError("bm25_config_changed")
         self._global_checks(conn, plan["from"], plan["to"])
+        self._require_version_free(conn, set(plan["ids"]))
         rows = self._collect(conn, set(plan["ids"]), plan["index"])
         current = {self._key(table, row): row for table, row in rows}
         expected = [entry for entry in plan["entries"] if self._entry_node(entry) in ids]

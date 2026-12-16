@@ -81,6 +81,7 @@ from opencrab.stores._pg_uow import common_pg_uow
 from opencrab.stores._single_file import is_single_file
 from opencrab.stores._sql_dialect import SQLITE, SqlDialect, json_valid_expr
 from opencrab.stores._vector_base import slot_owner
+from opencrab.versions.owned import is_reserved as is_reserved_id
 
 # 로거 이름은 `__name__` 이다. 이관 전에는 호출자 스크립트 파일명으로 고정돼 있었는데
 # 그 이름에 의존하는 곳은 정의 자신뿐이었다(전수 grep 1건).
@@ -1065,6 +1066,12 @@ def _vec_meta_update(vec, chunk_id: str, meta: dict, pack_id: str) -> bool:
                     if not owner_valid:
                         shared.mark_rollback_only()
                         raise RuntimeError("vector owner is not validated")
+            # vec0에는 트리거가 없다. 판본 소유 벡터의 메타데이터는 이 검사만 지킨다(#808 계약 10.3절).
+            from opencrab.versions.owned import owned_source_ids
+
+            if owned_source_ids(handle, [chunk_id]):
+                log.warning("벡터 메타 갱신 건너뜀 %s reason=version_owned", chunk_id)
+                return False
             cur = handle.execute(
                 f"UPDATE {table} SET metadata = ? WHERE node_id = ? AND pack_id = ?",
                 (_json.dumps(meta, ensure_ascii=False), chunk_id, pack_id))
@@ -2103,6 +2110,10 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
         registry = _atomic_delete_registry_keys(conn, scope) if atomic else None
         if set(scope) != set(confirmation) or any(set(map(tuple, scope[kind])) != confirmation[kind] for kind in scope):
             raise RuntimeError("delete scope changed before mutation")
+        # 판본 이력을 먼저 지운다(#808 계약 11.1절). 그 뒤 구성 행은 보호 대상이 아니다.
+        from opencrab.versions.owned import delete_pack_versions
+
+        delete_pack_versions(conn, pack_name)
         for space, node_id in scope["doc_twins"] + scope["doc_extras"]:
             if conn.execute("DELETE FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)).rowcount != 1:
                 raise RuntimeError("node document deletion could not be confirmed")
@@ -2769,6 +2780,8 @@ def live_pack_state(pack_name: str, graph, docs, vec) -> dict:
         쿼리들은 각자 `docs._fetch_all` 로 독립 호출한다(PG 는 매 호출이 단명
         커넥션 — sqlite 처럼 하나의 커넥션을 계속 쥐고 있지 않는다). 앵커는
         뺀다 — 앵커는 삭제 후보가 아니므로 대사 대상도 아니다.
+      version_owned: {"targets", "contents", "sources", "nodes"} 판본 소유 id 집합(#808 계약
+        10.2절). 판본 표가 없는 저장소는 모두 빈 집합이다.
     """
     _require_sql_hooks(graph, _GRAPH_SQL_HOOKS, "graph 스토어")
     _require_sql_hooks(docs, _DOC_SQL_HOOKS, "doc 스토어")
@@ -2859,10 +2872,54 @@ def live_pack_state(pack_name: str, graph, docs, vec) -> dict:
         space = docs._row_get(row, "space")
         doc_node_spaces.setdefault(node_id, set()).add(space)
 
+    # 판본 소유 id를 따로 낸다(#808 계약 10.2절). 개정본 노드, 원문과 개정본 엣지는 여기서 뺀다.
+    # 논리 대상 노드는 `nodes`와 `doc_node_spaces`에 남긴다. 입력에 있는 논리 대상의 같음 판정을
+    # `load_nodes_incremental`이 지금처럼 하게 하기 위해서다. `incremental_finalize`는 진입에서
+    # `version_owned`의 모든 id를 라이브 집합에서 뺀다.
+    owned = version_owned_ids(graph, pack_name)
+    for node_id in owned["contents"]:
+        nodes.pop(node_id, None)
+        doc_node_spaces.pop(node_id, None)
+    for source_id in owned["sources"]:
+        chunks.pop(source_id, None)
+    if owned["contents"]:
+        edges = {edge for edge in edges if edge[0] not in owned["contents"]}
+    vec_ids = vec_ids - owned["sources"] - owned["contents"]
+
     return {
         "nodes": nodes, "chunks": chunks, "edges": edges, "vec_ids": vec_ids,
-        "doc_node_spaces": doc_node_spaces,
+        "doc_node_spaces": doc_node_spaces, "version_owned": owned,
     }
+
+
+def version_owned_ids(graph, pack_name: str) -> dict[str, set]:
+    """팩 하나의 판본 소유 id(#808 계약 10.1절). 판본 표가 없는 저장소는 빈 집합이다."""
+    from opencrab.versions.owned import pack_owned
+
+    shared = getattr(graph, "shared_file", None)
+    if shared is None:
+        return {"targets": set(), "contents": set(), "sources": set(), "nodes": set()}
+    return pack_owned(shared.connection(), pack_name)
+
+
+def _merge_owned(*parts: dict[str, set] | None) -> dict[str, set]:
+    """판본 소유 id 집합 여럿을 축별로 합친다. ``None``은 건너뛴다."""
+    merged: dict[str, set] = {"targets": set(), "contents": set(), "sources": set(), "nodes": set()}
+    for part in parts:
+        for key, ids in (part or {}).items():
+            merged.setdefault(key, set()).update(ids)
+    return merged
+
+
+def _version_owned_now(graph, ids: set[str]) -> set[str]:
+    """`ids` 가운데 지금 판본 소유인 id(논리 대상, 개정본, 원문). 판본 표가 없으면 빈 집합이다."""
+    from opencrab.versions.owned import owned_node_ids, owned_source_ids
+
+    shared = getattr(graph, "shared_file", None)
+    if shared is None or not ids:
+        return set()
+    conn = shared.connection()
+    return owned_node_ids(conn, ids) | owned_source_ids(conn, ids)
 
 
 def _same_pack_source(docs, source_id: str, pack_name: str) -> bool:
@@ -3296,7 +3353,8 @@ def load_nodes_incremental(
         다음 실행이 `doc_node_spaces` 를 다시 계산해 재시도한다.
         """
         nonlocal cleanup_err
-        if not doc_node_spaces:
+        if not doc_node_spaces or node_id in version_owned:
+            # 판본 소유 id는 이종 공간 정리에서 건너뛴다(#808 계약 10.2절).
             return
         stale = doc_node_spaces.get(node_id, set()) - {space} - already_deleted_spaces
         for other_space in stale:
@@ -3342,6 +3400,9 @@ def load_nodes_incremental(
         return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
                                   docs=docs, graph=graph, vec=vec, node_indexes=True)
 
+    # 판본 소유 id(#808 계약 10.2절). 이종 공간 정리와 구 타입 행 정리가 건너뛴다.
+    version_owned = version_owned_ids(graph, pack_name)["nodes"]
+
     # #374: same 판정이 문서 sink 자신의 값(node_type 컬럼, properties)도 보도록
     # 문서 행 지문을 한 번 읽는다. 호출자가 넘긴 `doc_node_spaces` 는 행 존재만
     # 말하므로 값 비교에는 못 쓴다. 시그니처를 바꾸지 않으려고 이 함수가 직접 읽는다
@@ -3379,6 +3440,12 @@ def load_nodes_incremental(
 
     for row in iter_jsonl(nodes_file):  # shard-aware 논리 스트림
         space, node_type, node_id, props = transform_node(pack_name, row)
+        if is_reserved_id(node_id):
+            # 판본 소유 id의 접두사는 판본 쓰기만 쓴다. DB 트리거보다 먼저 거부한다(#808 계약 10.3절).
+            skip += 1
+            grammar_reasons[("reserved_id", "node_id", "unreserved", "reserved")] += 1
+            log.warning("노드 %s/%s/%s reason=reserved_id", space, node_type, node_id)
+            continue
         id_map[node_id] = (space, node_type)
         bypack_ids.add(node_id)  # add 성공 여부와 무관하게 항상(엣지 endpoint·삭제 대조용)
         file_types[node_id] = node_type  # same-continue 앞 — same 판정 노드도 스윕 대상에 든다
@@ -3586,6 +3653,8 @@ def load_nodes_incremental(
         # that identity conflict; this cleanup remains only for legacy rows
         # observed by a read-only migration or recovery path.
         stale_typed = (live[0], live[1] or space) if (live and live[0] != node_type) else None
+        if stale_typed is not None and node_id in version_owned:
+            stale_typed = None  # 논리 대상의 구 타입 행은 지우지 않는다(#808 계약 10.2절).
 
         # Read the source before the broad write try. A missing source reader,
         # source error, or malformed result must stop before this node can
@@ -3793,6 +3862,8 @@ def load_nodes_incremental(
             continue
         if _is_anchor(node_id):
             continue                        # 실데이터 도달 불가지만 다른 삭제 지점과 일관
+        if node_id in version_owned:
+            continue                        # 판본 소유 id는 건너뛴다(#808 계약 10.2절)
         for stale_type in types - {file_type}:
             try:
                 with write_unit():
@@ -4162,6 +4233,11 @@ def load_chunks(
                 log.debug("청크 중복 ID skip: %s", chunk_id)
                 continue
             seen_ids.add(chunk_id)
+            if is_reserved_id(chunk_id):
+                # 판본 소유 id의 접두사는 판본 쓰기만 쓴다. 쓰기 전에 거부한다(#808 계약 W-07).
+                err += 1
+                log.warning("청크(%s) %s reason=reserved_id", pack_name, chunk_id)
+                continue
             # #110: 전량 적재기는 라이브 값을 읽지 않는다. 유효한 원본 space, 없으면 evidence 를 넣고
             # 기존 레코드 위 재적재는 라이브의 비기본 space 를 이 결과로 바꾼다.
             # 결정기는 원본 row 를 읽고 변환 사본의 space 는 참조하지 않는다.
@@ -4233,6 +4309,7 @@ def load_chunks_incremental(
     principal = _require_bound_principal()
     authorize(sql, principal, pack_name)
     c_new = c_txt = c_meta = c_same = err = 0
+    reserved_skips = 0  # #808 계약 10.3절: 예약 id 청크는 쓰지 않고 센다
     vec_unrecovered = 0  # #332: 열거 불가 백엔드에서 존재를 확인 못 한 c_same 후보 수
     pg_uow = common_pg_uow(vec, docs, sql)
     sqlite_shared = is_single_file(vec, docs, sql)
@@ -4387,6 +4464,11 @@ def load_chunks_incremental(
                 log.debug("청크 중복 ID skip: %s", chunk_id)
                 continue
             seen_ids.add(chunk_id)
+            if is_reserved_id(chunk_id):
+                # 판본 소유 id의 접두사는 판본 쓰기만 쓴다(#808 계약 10.3절).
+                reserved_skips += 1
+                log.warning("청크(%s) %s reason=reserved_id", pack_name, chunk_id)
+                continue
             bypack_ids.add(chunk_id)  # 중복 제외 후
 
             live = live_chunks.get(chunk_id)
@@ -4487,6 +4569,8 @@ def load_chunks_incremental(
                 flush()
 
     flush()
+    if reserved_skips:
+        print(f"    청크(증분) reason=reserved_id 건너뜀 {reserved_skips}", flush=True)
     if vec_unrecovered:
         # #332: 실행당 1회, 세 원인 중 무엇으로 미확인이 남았는지 정확히
         # 구분한다 — 안내 문구가 실제 원인과 어긋나면(예: 옵트아웃인데 "조회
@@ -4790,11 +4874,18 @@ def incremental_finalize(
     chunks_total: int,
     *,
     sql,
+    version_input: set[str] | None = None,
 ) -> dict:
     """증분 삭제 + 3원 대사. live는 live_pack_state()의 반환 dict.
 
     반환: {"node_del":…, "chunk_del":…, "edge_del":…, "vec_orphan_del":…,
-           "doc_orphan_del":…}
+           "doc_orphan_del":…}. 판본 소유 행이 있는 팩은 `version_owned`(축별 건너뛴 수),
+           `version_targets_absent`(이번 노드 입력에 없는 논리 대상 id)와 `versions_absent`(이번
+           입력에 없는 판본 id)를 더 받는다. 둘 다 보고만 한다. `version_input`은 이번 실행이 판본 쓰기
+           함수에 넘긴 판본 id다. 없으면 노드 입력에 없는 논리 대상의 판본을 입력에 없는 판본으로 본다.
+
+    판본 소유 id(#808 계약 10.2절)는 진입에서 라이브 집합에서 빠지고, 재판정 시점에 판본 소유인
+    id는 사유 `version_owned`로 doc 축, 두 벡터 삭제, 그래프 노드 삭제, 청크 원문 삭제에서 빠진다.
 
     `sql`(#434): 키워드 전용 필수 인자다. 이 함수는 라이브에만 남은 노드, 문서, 청크,
     엣지, 벡터를 **지운다.** 진입에서 `require_live_data`, principal 확인,
@@ -4857,6 +4948,17 @@ def incremental_finalize(
     live_edges  = live["edges"]
     live_vecids = live["vec_ids"]
     doc_node_spaces = live["doc_node_spaces"]  # F4-b: {node_id: {space, ...}}
+    # 판본 소유 id는 삭제 후보와 두 안전핀의 분자와 분모에서 모두 뺀다(#808 계약 10.2절, W-05).
+    # 스냅숏의 소유 집합에 지금 소유 집합을 더한다. 스냅숏 뒤 판본 쓰기가 등록한 논리 대상도
+    # 안전핀 입력과 라이브 집합에서 빠진다. 이 키가 없는 옛 형태의 스냅숏은 지금 집합만 쓴다.
+    owned_live = _merge_owned(live.get("version_owned"), version_owned_ids(graph, pack_name))
+    owned_ids = set(owned_live["nodes"]) | set(owned_live["sources"])
+    if owned_ids:
+        live_nodes = {k: v for k, v in live_nodes.items() if k not in owned_ids}
+        live_chunks = {k: v for k, v in live_chunks.items() if k not in owned_ids}
+        live_edges = {edge for edge in live_edges if edge[0] not in owned_live["contents"]}
+        live_vecids = set(live_vecids) - owned_ids
+        doc_node_spaces = {k: v for k, v in doc_node_spaces.items() if k not in owned_ids}
 
     def _is_anchor(node_id: str) -> bool:
         return _is_anchor_node(node_id, live_nodes.get(node_id, (None, None, {}))[2])
@@ -4864,12 +4966,15 @@ def incremental_finalize(
     node_del = chunk_del = edge_del = vec_orphan_del = doc_orphan_del = 0
 
     # ── 안전핀 0: by-pack 파일 누락 의심 (0-항목인데 라이브엔 데이터 존재) ──
-    if not bypack_node_ids and live_nodes:
+    # 입력 쪽도 판본 소유 id를 뺀 집합으로 센다. 입력에 논리 대상만 남아도 일반 노드 입력 0건을 잡는다.
+    pin_node_input = set(bypack_node_ids) - owned_ids
+    pin_chunk_input = set(bypack_chunk_ids) - owned_ids
+    if not pin_node_input and live_nodes:
         sys.exit(
             f"ERROR: [{pack_name}] by-pack 노드 0건 · 라이브 {len(live_nodes)}건 —"
             " by-pack 파일 누락 의심 — 삭제 폭주 방지 중단"
         )
-    if not bypack_chunk_ids and live_chunks:
+    if not pin_chunk_input and live_chunks:
         sys.exit(
             f"ERROR: [{pack_name}] by-pack 청크 0건 · 라이브 {len(live_chunks)}건 —"
             " by-pack 파일 누락 의심 — 삭제 폭주 방지 중단"
@@ -4935,12 +5040,27 @@ def incremental_finalize(
     protected = _finalize_protection(
         graph, docs, pack_name, live_nodes, node_del_candidates, doc_del_candidates,
         bypack_chunk_ids, current)
+    # 재판정 시점에 판본 소유인 id(#808 계약 10.2절). 스냅숏 뒤 판본 쓰기가 기존 노드를 논리 대상으로
+    # 등록한 경우를 잡는다. 노드와 doc 축 후보는 사유 `version_owned`로 보호하고, 청크 후보와
+    # 벡터 고아는 남는 id에 넣어 원문 삭제와 두 벡터 삭제에서 뺀다.
+    version_now = _version_owned_now(
+        graph, node_del_candidates | doc_del_candidates | chunk_del_candidates | vec_orphan_candidates)
+    for node_id in version_now & (node_del_candidates | doc_del_candidates):
+        if node_id in live_nodes:
+            node_type = live_nodes[node_id][0]
+        else:
+            node_type = current[node_id][0][0] if current.get(node_id) else "-"
+        protected[node_id] = (node_type, "version_owned")
+    version_held = version_now & chunk_del_candidates
+    for source_id in sorted(version_held):
+        log.warning("마감 보류(%s) chunk/%s reason=version_owned", pack_name, source_id)
     for node_id in sorted(protected):
         node_type, reason = protected[node_id]
         log.warning("마감 보호(%s) %s/%s reason=%s", pack_name, node_type, node_id, reason)
     node_del_candidates = node_del_candidates - set(protected)
     doc_del_candidates = doc_del_candidates - set(protected)
-    remaining = set(current) - node_del_candidates
+    chunk_del_candidates = chunk_del_candidates - version_held
+    remaining = (set(current) - node_del_candidates) | version_now
     # 보류: 입력 노드 id 인데 현재 그래프 행이 없는 청크 후보. 그 슬롯은 입력 노드 id 라서 두 벡터
     # 삭제에서 빠진다. 원본까지 지우면 슬롯이 소유 행 없이 남으므로 원본도 남긴다. 같은 입력의
     # 다음 실행은 노드 적재가 그래프 행을 다시 쓴 뒤 원본만 지운다. 슬롯 삭제 범위는 넓히지 않는다.
@@ -5003,7 +5123,7 @@ def incremental_finalize(
             "노드와 청크 원본을 지우지 않는다(#640)", pack_name, vec_mode)
     elif vec_mode == "ready":
         shared_candidates = (vec_orphan_candidates | chunk_del_candidates) & remaining
-        shared_candidates -= bypack_node_ids | bypack_chunk_ids | set(protected)
+        shared_candidates -= bypack_node_ids | bypack_chunk_ids | set(protected) | version_now
         shared_candidates = {i for i in shared_candidates if not _is_anchor(i)}
         shared_vectors = _finalize_shared_vector_ids(
             graph, docs, pack_name, shared_candidates, node_del_candidates, source_kept)
@@ -5225,11 +5345,48 @@ def incremental_finalize(
         f"벡터고아 {vec_orphan_del} / doc고아 {doc_orphan_del}",
         flush=True,
     )
+    # 판본 소유로 건너뛴 수를 축별로 센다. 이번 입력에 없는 논리 대상은 보고만 한다(#808 계약 10.2절).
+    # 보고는 지금 팩의 전체 논리 대상과 판본으로 한다. 진입 뒤에 등록된 판본도 빠지지 않는다.
+    targets_now = set(owned_live["targets"]) | version_owned_ids(graph, pack_name)["targets"]
+    version_owned = {
+        "targets": len(targets_now),
+        "contents": len(owned_live["contents"]),
+        "sources": len(owned_live["sources"]),
+        "rechecked": len(version_now),
+    }
+    absent_targets = sorted(targets_now - bypack_node_ids)
+    absent_versions: list[str] = []
+    shared_file = getattr(graph, "shared_file", None)
+    if shared_file is not None and targets_now:
+        from opencrab.versions.owned import pack_versions_of_targets
 
-    return {
+        if version_input is not None:
+            every = pack_versions_of_targets(shared_file.connection(), pack_name, targets_now)
+            absent_versions = sorted(set(every) - set(version_input))
+        elif absent_targets:
+            absent_versions = pack_versions_of_targets(shared_file.connection(), pack_name, absent_targets)
+    if any(version_owned.values()):
+        print(
+            f"  [{pack_name}] 판본 소유 건너뜀: 논리 대상 {version_owned['targets']} / "
+            f"개정본 {version_owned['contents']} / 원문 {version_owned['sources']} / "
+            f"재판정 {version_owned['rechecked']} / 입력에 없는 논리 대상 {len(absent_targets)} / "
+            f"입력에 없는 판본 {len(absent_versions)}",
+            flush=True,
+        )
+        # 입력에 없는 판본은 보고만 한다. 철회나 삭제가 아니다(W-05).
+        for version_id in absent_versions:
+            log.info("마감 보고(%s) 입력에 없는 판본 %s reason=version_owned", pack_name, version_id)
+
+    result = {
         "node_del": node_del,
         "chunk_del": chunk_del,
         "edge_del": edge_del,
         "vec_orphan_del": vec_orphan_del,
         "doc_orphan_del": doc_orphan_del,
     }
+    # 판본 소유 행이 없는 팩의 반환 모양은 그대로다.
+    if any(version_owned.values()):
+        result["version_owned"] = version_owned
+        result["version_targets_absent"] = absent_targets
+        result["versions_absent"] = absent_versions
+    return result

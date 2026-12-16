@@ -492,6 +492,18 @@ REJECT_NODE_CONFLICT = "node_identity_conflict"
 REJECT_DERIVED_CONFLICT = "derived_id_conflict"
 REJECT_FOREIGN_PACK = "foreign_pack_identity"
 REJECT_GRAMMAR = "grammar_rejected"
+# #808 W-07: a general write used a version-owned id prefix.
+REJECT_RESERVED_ID = "reserved_id"
+
+
+def is_reserved_id(value: Any) -> bool:
+    """True when ``value`` uses a version-owned id prefix (#808 W-07, 9.3).
+
+    General writers ask the gate, not the version package, so the external
+    entries keep no import of the version write function (S-10)."""
+    from opencrab.versions.owned import is_reserved
+
+    return is_reserved(value)
 
 
 def node_conflict_message(ident: str) -> str:

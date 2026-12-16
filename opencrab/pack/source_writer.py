@@ -135,6 +135,10 @@ def validate_source_input(
     ``write_source`` and ``preflight_source_write`` both run this one function,
     so the two cannot disagree on what a request must look like.
     """
+    from opencrab.versions.owned import reject_reserved
+
+    # 판본 소유 id의 접두사는 판본 쓰기만 쓴다(#808 계약 W-07).
+    reject_reserved(source_id)
     meta = stamp(
         metadata, principal=principal, pack_id=pack_id, keys=SOURCE_STAMPED,
         origin=origin,

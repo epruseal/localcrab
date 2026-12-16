@@ -69,6 +69,12 @@ ALLOWED: dict[tuple[str, str], str] = {
     # tests/test_pack_load_chunk_authz.py refuses a non-owner behaviourally.
     ("opencrab/pack/load.py", "flush"): "writer 3 -- gate runs at loader entry",
     ("opencrab/pack/load.py", "flush_single"): "writer 3 -- gate runs at loader entry",
+    # --- writer 4: the version write function (#839, #808 contract 9.1) ---
+    # record_versions authorizes the pack at entry and runs every write in one
+    # shared unit of work. These two helpers run only inside that call.
+    ("opencrab/versions/write.py", "_write_target"): "writer 4 -- gate runs at record_versions entry",
+    ("opencrab/versions/write.py", "_write_content"): "writer 4 -- gate runs at record_versions entry",
+    ("opencrab/versions/write.py", "_write_content_node"): "writer 4 -- gate runs at record_versions entry",
     # --- explicitly out of scope (issue #148 acceptance narrowed to pack
     #     content writes; these are operator tools run locally, not client
     #     surfaces) ---
@@ -211,6 +217,7 @@ def test_the_scan_actually_finds_the_writers():
     ("opencrab/pack/source_writer.py", "write_source"),
     ("opencrab/pack/load.py", "load_chunks"),
     ("opencrab/pack/load.py", "load_chunks_incremental"),
+    ("opencrab/versions/write.py", "record_versions"),
 ])
 def test_each_writer_authorizes(writer):
     """The writers must call the gate's authorize, not merely stamp.

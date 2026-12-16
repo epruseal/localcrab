@@ -1,0 +1,363 @@
+"""벡터 축 쓰기 경로 목록 시험(#808 계약 10.4절, W-T20).
+
+SQLite ``vec0``는 트리거를 받지 않는다. 그래서 벡터를 쓰거나 지우는 모든 위치를 정적으로 모으고, 각 위치를
+"판본 소유 id 검사를 거침"(``checked:``) 또는 "판본 행에 닿지 않음"(``untouched:`` 이유)으로 분류한다.
+수집기는 ``tests/_vector_sink_scan.py``다. 값의 첫 칸은 그 위치의 근거 목록 지문이다. 허용 함수 안에
+문장 하나만 더해도 지문이 바뀌어 이 시험이 다시 분류를 요구한다. 지문은
+``scripts``가 아니라 이 시험의 ``_regenerate`` 출력으로 갱신한다.
+"""
+
+from __future__ import annotations
+
+import ast
+
+import pytest
+
+from tests._vector_sink_scan import REPO, call_sites, classify_sql, fingerprint
+
+ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
+    ('opencrab/mcp/http_app.py', 'mcp_delete', 'vector_method'): ('128a110318afe9aa', 'untouched: FastAPI route decorator, not a vector store'),
+    ('opencrab/ontology/builder.py', 'add_node', 'vector_method'): ('f16aef13ed0b2057', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/ontology/query.py', 'ingest', 'vector_method'): ('121f452756306b78', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/pack/fork.py', '_fork_pack_inner', 'vector_method'): ('977105f3b51be17c', 'checked: calls a vector store method that runs _require_version_free; single SQLite fork is refused'),
+    ('opencrab/pack/load.py', '_apply_single_file_delete', 'vector_sql'): ('ea10872a5d034fb0', 'checked: delete_pack_versions removes the pack version rows first in the same transaction'),
+    ('opencrab/pack/load.py', '_atomic_delete_registry', 'vector_sql'): ('a6706f29599690c0', 'untouched: registry, journal or non-vector table statement'),
+    ('opencrab/pack/load.py', '_delete_pack_vectors', 'vector_method'): ('ecfee8539bbb8427', 'untouched: runs only after the single SQLite branch of delete_pack returns; other layouts hold no version rows (S-09)'),
+    ('opencrab/pack/load.py', '_delete_pack_vectors', 'vector_sql'): ('cae140c82665bfb1', 'untouched: runs only after the single SQLite branch of delete_pack returns; other layouts hold no version rows (S-09)'),
+    ('opencrab/pack/load.py', '_independent_single_file_delete_keys', 'vector_sql'): ('f7164f015e9496a5', 'untouched: dynamic SELECT of delete keys'),
+    ('opencrab/pack/load.py', '_live_vec_ids', 'vector_sql'): ('fc7ec06bb2153be2', 'untouched: dynamic SELECT of vector ids'),
+    ('opencrab/pack/load.py', '_loader_shared_entry', 'vector_sql'): ('bd878a920d8f4708', 'untouched: registry, journal or non-vector table statement'),
+    ('opencrab/pack/load.py', '_reserve_single_file_delete', 'vector_sql'): ('95e45a9d1f661085', 'untouched: registry, journal or non-vector table statement'),
+    ('opencrab/pack/load.py', '_resume_single_file_delete', 'vector_sql'): ('50b521a82ce2d1b5', 'untouched: dynamic SELECT of the delete journal'),
+    ('opencrab/pack/load.py', '_single_file_delete_history_references', 'vector_sql'): ('b1cb323dab4315df', 'untouched: dynamic SELECT of history'),
+    ('opencrab/pack/load.py', '_vec_meta_update', 'vector_method'): ('8340041426e9bba5', 'checked: owned_source_ids skips version-owned ids first'),
+    ('opencrab/pack/load.py', '_vec_meta_update', 'vector_sql'): ('118fe896fbb4247c', 'checked: owned_source_ids skips version-owned ids first'),
+    ('opencrab/pack/load.py', 'delete_owned_vectors', 'vector_method'): ('0f0c049ce98119c4', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/pack/load.py', 'delete_vectors', 'vector_method'): ('0334d4f00eac8c76', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/pack/load.py', 'flush', 'vector_method'): ('532eea4d159fae27', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/pack/load.py', 'flush_single', 'vector_method'): ('532eea4d159fae27', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/pack/load.py', 'incremental_finalize', 'vector_method'): ('0334d4f00eac8c76', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/pack/load.py', 'load_chunks_incremental', 'vector_meta'): ('1b753286bd6ec189', 'checked: reserved ids are skipped first, and _vec_meta_update skips version-owned ids'),
+    ('opencrab/pack/load.py', 'pack_live_counts', 'vector_sql'): ('53a68404104a0daa', 'untouched: dynamic SELECT COUNT'),
+    ('opencrab/pack/move.py', '_snapshot', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/pack/move.py', '_validate_manifest', 'vector_sql'): ('73ae57b098d38d48', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/pack/move.py', '_write', 'vector_sql'): ('8e6533a5c8200091', 'checked: _check runs _require_version_free in the same batch transaction (S-12)'),
+    ('opencrab/stores/_single_file.py', '_require_unshadowed_storage', 'vector_sql'): ('398ccb7f2afac8bc', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', '_unit_of_work', 'vector_sql'): ('930a777039908789', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', 'joined_tx', 'vector_sql'): ('74f39223d23adba1', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', 'new_conn', 'vector_sql'): ('a12cbdaa0ad330c0', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', 'pack_incarnation', 'vector_sql'): ('513bdc3ba5724d44', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', 'read_snapshot', 'vector_sql'): ('7d3d420f9dde508f', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', 'require_write_layout', 'vector_sql'): ('5c79949f0703748a', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_sqlite_base.py', '_exec', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: graph and document store executor; vector rows use the vector store'),
+    ('opencrab/stores/_sqlite_base.py', '_new_conn', 'vector_sql'): ('a12cbdaa0ad330c0', 'untouched: graph and document store executor; vector rows use the vector store'),
+    ('opencrab/stores/_sqlite_base.py', '_tx', 'vector_sql'): ('b665f6e8b9d0de63', 'untouched: graph and document store executor; vector rows use the vector store'),
+    ('opencrab/stores/chroma_store.py', '_rollback', 'vector_method'): ('8340041426e9bba5', 'untouched: chroma is never the single SQLite vector store'),
+    ('opencrab/stores/local_sql_doc_store.py', '_exec_node_write', 'vector_sql'): ('595c7ba7d4ec2b2a', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_exec_scoped_write_many', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_exec_write', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_fetch_all', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_fetch_one', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_init_db', 'vector_sql'): ('cff755013b7c1bbc', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_keyword_ranked', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_node_bm25_drain_tx', 'vector_sql'): ('930a777039908789', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_node_bm25_try_drain', 'vector_sql'): ('6dbd296942360d78', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_write_source_state', 'vector_sql'): ('2ee5c481c7993c22', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', 'delete_sources_with_state', 'vector_sql'): ('6f7fb2051a4638e9', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', 'log_event', 'vector_sql'): ('a7cba4cb67bbef8b', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', 'node_bm25_search', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', 'node_bm25_verify', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', 'rewrite_source_metadata', 'vector_sql'): ('59d1f2299f278b9e', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', 'write_version_node_doc', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/pg_vector_store.py', '_ensure_schema', 'vector_sql'): ('1a715b324e238c2e', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
+    ('opencrab/stores/pg_vector_store.py', '_upsert_vectors', 'vector_sql'): ('54b8340b6811a2a6', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
+    ('opencrab/stores/pg_vector_store.py', 'add_texts', 'vector_sql'): ('ff556e037a1d5f1a', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
+    ('opencrab/stores/pg_vector_store.py', 'delete', 'vector_sql'): ('89bb7d23e4439e6c', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
+    ('opencrab/stores/pg_vector_store.py', 'import_vectors', 'vector_sql'): ('ff556e037a1d5f1a', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
+    ('opencrab/stores/pg_vector_store.py', 'query', 'vector_sql'): ('1d3ecb63f6349e4e', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
+    ('opencrab/stores/pg_vector_store.py', 'reset_collection', 'vector_sql'): ('e364d98c2276eef8', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
+    ('opencrab/stores/sqlite_vec_store.py', '_ann_cache_fresh', 'vector_sql'): ('8415d69bd6c6d1c0', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/stores/sqlite_vec_store.py', '_ann_layout', 'vector_sql'): ('27eb5aba40928415', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/stores/sqlite_vec_store.py', '_configure_connection', 'vector_sql'): ('3fb0d11e1ded7901', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/stores/sqlite_vec_store.py', '_data_version', 'vector_sql'): ('8415d69bd6c6d1c0', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/stores/sqlite_vec_store.py', '_detect_bit_column', 'vector_sql'): ('2f7a0e8def5a81c1', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/stores/sqlite_vec_store.py', '_init_db', 'vector_sql'): ('321505511b6e6a55', 'untouched: CREATE of the vector table'),
+    ('opencrab/stores/sqlite_vec_store.py', '_matching_rows', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/stores/sqlite_vec_store.py', '_obtain_ann_cache', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/stores/sqlite_vec_store.py', '_open_snapshot', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/stores/sqlite_vec_store.py', 'add_texts', 'vector_sql'): ('e1ec70d75bc358cd', 'checked: the sqlite-vec method runs _require_version_free before it writes'),
+    ('opencrab/stores/sqlite_vec_store.py', 'delete', 'vector_sql'): ('87532f93c155fc7f', 'checked: the sqlite-vec method runs _require_version_free before it writes'),
+    ('opencrab/stores/sqlite_vec_store.py', 'import_vectors', 'vector_sql'): ('e1ec70d75bc358cd', 'checked: the sqlite-vec method runs _require_version_free before it writes'),
+    ('opencrab/stores/sqlite_vec_store.py', 'reset_collection', 'vector_sql'): ('aa9737aa4399a424', 'untouched: refuses a single SQLite file'),
+    ('opencrab/stores/sqlite_vec_store.py', 'upsert_precomputed', 'vector_sql'): ('f11491a23c9406eb', 'checked: the sqlite-vec method runs _require_version_free before it writes'),
+    ('opencrab/versions/owned.py', '_subset', 'vector_sql'): ('8a3836f8f2cd8c28', 'untouched: dynamic SELECT of version tables'),
+    ('opencrab/versions/owned.py', 'delete_pack_versions', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: deletes version tables, not vector rows, under the pending delete operation'),
+    ('opencrab/versions/write.py', '_write_content', 'vector_method'): ('7c63ccc3856fc05e', 'checked: the version write itself, under the open record marker'),
+    ('scripts/backfill_space.py', '_failure_report', 'vector_sql'): ('0f875dee9b5a7264', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/backfill_space.py', '_inc', 'vector_sql'): ('fef4eb2a0f7d94e4', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/backfill_space.py', '_limited_cursor', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/backfill_space.py', '_next_held_occurrence', 'vector_sql'): ('36acf81ade11174e', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/backfill_space.py', '_note_report', 'vector_sql'): ('2e29a42db5754286', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/backfill_space.py', '_plan_state', 'vector_sql'): ('4362e6fee4ccd133', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/backfill_space.py', '_run_dry_run', 'vector_sql'): ('6d929211f2af51e7', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/backfill_space.py', '_scan_apply_state', 'vector_sql'): ('4ce6ee25ada11d84', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/backfill_space.py', '_state_inc', 'vector_sql'): ('2a35034be239aaa2', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/backfill_space.py', '_write_batches', 'vector_sql'): ('23b168abda51663b', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/backfill_space.py', '_write_one_batch', 'vector_sql'): ('7b01fd67454daed0', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/backfill_space.py', '_write_state_batches', 'vector_sql'): ('8c9c8fd647786ab6', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/backfill_space.py', '_write_state_one_batch', 'vector_sql'): ('11e18ebf413fa76f', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/backfill_space.py', 'reconcile_state', 'vector_sql'): ('fac471cca0f591b6', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/bench_single_db.py', 'billing_probe_loop', 'vector_sql'): ('bb04469ecf07f9b4', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/bench_single_db.py', 'cmd_latency', 'vector_sql'): ('7094db50d7f35db1', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/bench_single_db.py', 'cmd_maintenance', 'vector_sql'): ('4e824b2375f1f457', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/bench_single_db.py', 'cte', 'vector_sql'): ('1dd1e28aff45641e', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/bench_single_db.py', 'restore_copy', 'vector_method'): ('8fc40b88f0024a66', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/bench_single_db.py', 'restore_copy', 'vector_sql'): ('9a6b319baa731496', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/bench_single_db.py', 'writer_loop', 'vector_method'): ('fe3cfe61354e3a36', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/cleanup_openclaw_heartbeat_493.py', '_begin_write', 'vector_sql'): ('41999f5d511f78bc', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/cleanup_openclaw_heartbeat_493.py', '_delete_document', 'vector_sql'): ('a233f5360f511a1d', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/cleanup_openclaw_heartbeat_493.py', '_delete_graph', 'vector_sql'): ('f2c8898739a2a6d0', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/cleanup_openclaw_heartbeat_493.py', '_delete_vector', 'vector_sql'): ('c7bf118249d624d2', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/cleanup_openclaw_heartbeat_493.py', '_ensure_vector_table', 'vector_sql'): ('2f7a0e8def5a81c1', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/cleanup_openclaw_heartbeat_493.py', '_registry_delete', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/cleanup_openclaw_heartbeat_493.py', 'version', 'vector_sql'): ('8415d69bd6c6d1c0', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/merge_sqlite_stores.py', '_authorize_preflight', 'vector_sql'): ('c21fff1dea8cab2b', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/merge_sqlite_stores.py', '_columns', 'vector_sql'): ('1bbdcf6916e290a0', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/merge_sqlite_stores.py', '_copy_table', 'vector_sql'): ('26783f13cb6daaef', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/merge_sqlite_stores.py', '_needs_physical_rowid', 'vector_sql'): ('9d06d29c5d3d6ee7', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/merge_sqlite_stores.py', '_publication_checkpoint', 'vector_sql'): ('b49c9ac8b8c53940', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/merge_sqlite_stores.py', '_publication_inputs', 'vector_sql'): ('2ce4d3d261f98581', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/merge_sqlite_stores.py', '_publication_table_counts', 'vector_sql'): ('2aa3b6339cb3afdb', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/merge_sqlite_stores.py', '_vec_samples', 'vector_sql'): ('9d06d29c5d3d6ee7', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/merge_sqlite_stores.py', '_verify_published', 'vector_sql'): ('c21fff1dea8cab2b', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/merge_sqlite_stores.py', 'finalize', 'vector_sql'): ('c49dcfae445e402c', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/merge_sqlite_stores.py', 'inspect_source', 'vector_sql'): ('c7d6f0e1da47ce23', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/merge_sqlite_stores.py', 'main', 'vector_sql'): ('5703922d81e137ae', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/merge_sqlite_stores.py', 'merge', 'vector_sql'): ('d61a8297ebd426b3', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/merge_sqlite_stores.py', 'verify', 'vector_sql'): ('148e3efe2fbaf18c', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
+    ('scripts/migrate_add_binary_quantization.py', '_connect', 'vector_sql'): ('a12cbdaa0ad330c0', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/migrate_add_binary_quantization.py', '_copy_rows', 'vector_sql'): ('d8f2b6a19e7ae1bd', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/migrate_add_binary_quantization.py', '_has_column', 'vector_sql'): ('2f7a0e8def5a81c1', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/migrate_add_binary_quantization.py', 'main', 'vector_sql'): ('3b6f927e02c41310', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/migrate_chroma_to_sqlite_vec.py', '_copy_chroma_to_vec0', 'vector_method'): ('d1a9dc1a209736c3', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/migrate_chroma_to_sqlite_vec.py', '_copy_chroma_to_vec0', 'vector_sql'): ('14dcee0dc001730a', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/migrate_pack_ownership.py', '_backfill_vector', 'vector_method'): ('ac3396c6b62b160a', 'checked: calls a vector store method that runs _require_version_free'),
+    ('scripts/migrate_sqlite_to_pg.py', '_copy', 'vector_sql'): ('bb52005019e96990', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/migrate_sqlite_to_pg.py', '_copy_natural_key', 'vector_sql'): ('4a3ba334feb411ad', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/migrate_sqlite_to_pg.py', '_fetch_batches', 'vector_sql'): ('18ba5c477fc5ca4c', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/migrate_sqlite_to_pg.py', 'migrate_doc', 'vector_sql'): ('6cf6e3a17a722fa9', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/migrate_sqlite_to_pg.py', 'migrate_vector', 'vector_sql'): ('d60f57805e39f9cd', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/migrate_to_local.py', 'migrate_sql', 'vector_sql'): ('c549f4478ce57f6c', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/probe_single_db_crash.py', 'inspect', 'vector_sql'): ('2adffca0631babb9', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_time_migration.py', '_schema', 'vector_sql'): ('adadcfaec81fa8e3', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_time_migration.py', 'close', 'vector_sql'): ('4ebc9c1dd9a81dc1', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_time_migration.py', 'copy', 'vector_sql'): ('55921e0ffee88432', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_time_migration.py', 'install_sqlite', 'vector_sql'): ('9dbd014faac767d5', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_time_migration.py', 'open', 'vector_sql'): ('723db6f1523f6e19', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_time_migration.py', 'pg_cases', 'vector_sql'): ('3e2b0deb096c754f', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_time_migration.py', 'pg_install', 'vector_sql'): ('6ac0d6764a5c6709', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_time_migration.py', 'pg_uninstall', 'vector_sql'): ('4c36d4be90b3006a', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_time_migration.py', 'run_old_layout_case', 'vector_sql'): ('a54e7501500cc927', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_time_migration.py', 'run_prefix_cases', 'vector_sql'): ('d8797e0e15e5864a', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_time_migration.py', 'try_insert', 'vector_sql'): ('0f168261ad811311', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_version_storage_model.py', '_sqlite', 'vector_sql'): ('0e8a54dd692d69a5', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_version_storage_model.py', 'begin', 'vector_sql'): ('930a777039908789', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_version_storage_model.py', 'commit', 'vector_sql'): ('79663c1d3b43ceaf', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_version_storage_model.py', 'cost', 'vector_sql'): ('3e3b30f45edb57fd', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_version_storage_model.py', 'exec', 'vector_sql'): ('258e96b472254e93', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_version_storage_model.py', 'execute', 'vector_sql'): ('15dc0fb635cdf4eb', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_version_storage_model.py', 'main', 'vector_sql'): ('0a4540e8c33c7122', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_version_storage_model.py', 'pg_cases', 'vector_sql'): ('834adee497970206', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_version_storage_model.py', 'pg_lock_order', 'vector_sql'): ('c043a8b5d4fe58b5', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_version_storage_model.py', 'rollback', 'vector_sql'): ('587fa628a9fe4642', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_version_storage_model.py', 'try_exec', 'vector_sql'): ('9bd012db895143bd', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_versioned_search.py', 'fts_leg', 'vector_sql'): ('a2fcebbc3510a558', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_versioned_search.py', 'make_pg', 'vector_sql'): ('6532e0eb89ad30a7', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_versioned_search.py', 'make_sqlite', 'vector_sql'): ('766245882fc05d6e', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_versioned_search.py', 'memory_window_leg', 'vector_sql'): ('539da20524eccd70', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_versioned_search.py', 'part_d', 'vector_sql'): ('a485c32aa5baaf5c', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_versioned_search.py', 'run', 'vector_sql'): ('0f397de3e1cd973a', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_versioned_search.py', 'timed', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/probe_versioned_search.py', 'vec_leg', 'vector_sql'): ('9f4ad6eb4fc7dfb8', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/qa/bench_ann_scope.py', 'cmd_build', 'vector_sql'): ('e1ec70d75bc358cd', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/qa/bench_ann_scope.py', 'cmd_measure', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/qa/bench_ann_scope.py', 'cmd_schema', 'vector_sql'): ('1f89f735ac9c04e0', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/qa/bench_pack_family.py', '_write_nodes', 'vector_method'): ('5e48e1c29c94c710', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/qa/bench_vector_backend.py', 'bench_binary', 'vector_sql'): ('2f7a0e8def5a81c1', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/qa/bench_vector_backend.py', 'bench_pg', 'vector_sql'): ('188a4739467e26c5', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/qa/bench_vector_backend.py', 'main', 'vector_sql'): ('8849de0e33b070b9', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/recover_source_vectors.py', 'apply', 'vector_method'): ('ac3396c6b62b160a', 'checked: calls a vector store method that runs _require_version_free'),
+    ('scripts/recover_source_vectors.py', 'get_source', 'vector_sql'): ('0f875dee9b5a7264', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('scripts/recover_source_vectors.py', 'vector_identity', 'vector_sql'): ('0f875dee9b5a7264', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('scripts/repair_pgvector_legacy_none_owner.py', 'audit', 'vector_sql'): ('58cee781d1e14a52', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
+    ('scripts/repair_pgvector_legacy_none_owner.py', 'detect', 'vector_sql'): ('3731b425d76e8e50', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
+    ('scripts/repair_pgvector_legacy_none_owner.py', 'repair', 'vector_sql'): ('fb8aae5f15084ac6', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
+    ('scripts/repair_pgvector_legacy_none_owner.py', 'rollback', 'vector_sql'): ('d5ae22ad7b13cc22', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
+    ('scripts/repair_store_mismatch_499.py', '_distinct', 'vector_sql'): ('9c0896246c555c81', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/repair_store_mismatch_499.py', '_registry_delete', 'vector_sql'): ('5a85728cf8e77e74', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/repair_store_mismatch_499.py', 'execute_leg', 'vector_method'): ('fe3cfe61354e3a36', 'checked: calls a vector store method that runs _require_version_free; the tool refuses a single SQLite root'),
+    ('scripts/repair_store_mismatch_499.py', 'open_reader', 'vector_sql'): ('dcd34ad0c0effc34', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/repair_store_mismatch_499.py', 'snapshot', 'vector_sql'): ('cc6349556ddb9831', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/search_baseline.py', '_cmd_run_with_watchdog', 'vector_sql'): ('3f8c1957616c4f2a', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/search_baseline.py', '_create_users', 'vector_sql'): ('9d989753c1504806', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/search_baseline.py', 'cmd_load', 'vector_method'): ('927785b96b2fca1b', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/search_baseline.py', 'cmd_load', 'vector_sql'): ('0df22d4afc7496f8', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/search_baseline.py', 'locked_delete', 'vector_method'): ('4d8a9ebbc30a92f7', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/search_baseline.py', 'write_doc', 'vector_method'): ('5e48e1c29c94c710', 'untouched: writes only its own temporary or synthetic database'),
+}
+
+
+def _problems(sites) -> list[str]:
+    out = []
+    for key in sorted(sites):
+        if key not in ALLOWED:
+            out.append(f"unclassified {key}")
+        elif ALLOWED[key][0] != fingerprint(sites[key]):
+            out.append(f"changed {key} -> {fingerprint(sites[key])}")
+    out.extend(f"stale {key}" for key in sorted(set(ALLOWED) - set(sites)))
+    return out
+
+
+def _regenerate(sites) -> str:  # pragma: no cover - 갱신 도구
+    return "\n".join(f"    {key!r}: ({fingerprint(sites[key])!r}, ...)," for key in sorted(sites))
+
+
+def test_every_vector_write_site_is_classified():
+    problems = _problems(call_sites())
+    assert not problems, "벡터 쓰기 위치를 다시 분류한다:\n" + "\n".join(problems)
+
+
+def test_every_reason_is_one_of_the_two_classes():
+    bad = [key for key, (_fp, reason) in ALLOWED.items()
+           if not reason.startswith(("checked: ", "untouched: "))]
+    assert not bad
+
+
+def test_the_scan_covers_the_three_axes():
+    sites = call_sites()
+    assert ("opencrab/ontology/builder.py", "add_node", "vector_method") in sites
+    assert ("opencrab/stores/sqlite_vec_store.py", "delete", "vector_sql") in sites
+    assert ("opencrab/pack/load.py", "load_chunks_incremental", "vector_meta") in sites
+
+
+@pytest.mark.parametrize(("sql", "kind"), [
+    ("SELECT node_id FROM vec_items WHERE pack_id = ?", "read"),
+    ("  -- note\n select count(*) from t", "read"),
+    ("/* c */ SELECT 1", "read"),
+    ("SELECT 1; DELETE FROM vec_items", "write"),
+    ("WITH x AS (SELECT 1) SELECT * FROM x", "write"),
+    ("WITH x AS (SELECT 1) UPDATE vec_items SET embedding = ?", "write"),
+    ("WITH x AS (SELECT 1) DELETE FROM vec_items", "write"),
+    ("PRAGMA table_info(vec_items)", "write"),
+    ("INSERT INTO vec_items VALUES (?)", "write"),
+])
+def test_only_a_select_without_write_words_is_a_read(sql, kind):
+    assert classify_sql([sql]) == kind
+
+
+def test_dynamic_sql_is_a_write():
+    assert classify_sql(None) == "write"
+
+
+def _mutate_function(rel: str, func: str, statement: str) -> dict[str, str]:
+    """``rel``의 함수 ``func`` 본문 끝에 문장을 더한 원문."""
+    tree = ast.parse((REPO / rel).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func:
+            node.body.append(ast.parse(statement).body[0])
+            return {rel: ast.unparse(tree)}
+    raise AssertionError(func)
+
+
+def _mutate_class(rel: str, cls: str, method: str) -> dict[str, str]:
+    tree = ast.parse((REPO / rel).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == cls:
+            node.body.append(ast.parse(method).body[0])
+            return {rel: ast.unparse(tree)}
+    raise AssertionError(cls)
+
+
+LOAD, MOVE, STORE = "opencrab/pack/load.py", "opencrab/pack/move.py", "opencrab/stores/sqlite_vec_store.py"
+
+# 이름: (바꾼 원문, 실패해야 하는 위치 키).
+MUTATIONS = {
+    # 이미 허용된 함수 안의 검사 없는 직접 벡터 갱신.
+    "unchecked_update_in_allowed_function": (_mutate_function(
+        LOAD, "_vec_meta_update",
+        "handle.execute(f'UPDATE {table} SET metadata = ? WHERE node_id = ?', (meta, chunk_id))"),
+        (LOAD, "_vec_meta_update", "vector_sql")),
+    # 새 모듈의 벡터 표 직접 SQL. 표지 주석 없이 기본 벡터 표 이름만 쓴다. pack과 scripts 밖 모듈이다.
+    "new_module_direct_sql": (
+        {"opencrab/ontology/vec_direct.py": "def purge(conn):\n    conn.execute('DELETE FROM vectors_kure')\n"},
+        ("opencrab/ontology/vec_direct.py", "purge", "vector_sql")),
+    # 같은 직접 SQL을 대문자 표 이름으로 쓴다. SQLite 표 이름은 대소문자를 구분하지 않는다.
+    "new_module_direct_sql_upper_case": (
+        {"opencrab/ontology/vec_upper.py": "def purge(conn):\n    conn.execute('DELETE FROM VECTORS_KURE')\n"},
+        ("opencrab/ontology/vec_upper.py", "purge", "vector_sql")),
+    # 도구 문맥 매핑의 벡터 저장소 연결을 별칭에 담고 동적 표 이름으로 임베딩을 UPDATE한다.
+    "context_mapping_alias_dynamic_update": (
+        {"opencrab/ontology/ctx_touch.py": (
+            "def touch(ctx, table, blob, node_id):\n"
+            "    c = ctx['chroma']._conn\n"
+            "    c.execute(f'UPDATE {table} SET embedding = ? WHERE node_id = ?', (blob, node_id))\n")},
+        ("opencrab/ontology/ctx_touch.py", "touch", "vector_handle_sql")),
+    # 새 모듈이 설정의 벡터 표 이름으로 f-string DELETE를 만든다.
+    "new_module_configured_table_delete": (
+        {"opencrab/ops/vec_purge.py": (
+            "def purge(conn, settings):\n"
+            "    conn.execute(f'DELETE FROM {settings.vector_collection} WHERE pack_id = ?', ('p',))\n")},
+        ("opencrab/ops/vec_purge.py", "purge", "vector_sql")),
+    # 벡터 연결을 다른 이름에 담은 뒤 그 이름으로 UPDATE한다.
+    "connection_alias_update": (
+        {"opencrab/ontology/vec_alias.py": (
+            "def touch(vec, blob, node_id):\n"
+            "    c = vec._conn\n"
+            "    cur = c.cursor()\n"
+            "    cur.execute('UPDATE t SET embedding = ? WHERE node_id = ?', (blob, node_id))\n")},
+        ("opencrab/ontology/vec_alias.py", "touch", "vector_handle_sql")),
+    # ``with`` 문으로 받은 벡터 연결 별칭의 DELETE.
+    "connection_with_alias_delete": (
+        {"opencrab/ontology/vec_with.py": (
+            "def drop(store):\n"
+            "    with store.vector_conn() as h:\n"
+            "        h.execute('DELETE FROM t')\n")},
+        ("opencrab/ontology/vec_with.py", "drop", "vector_handle_sql")),
+    # 벡터 저장소의 f-string 동적 표 이름 DELETE.
+    "dynamic_table_delete_in_store": (_mutate_class(
+        STORE, "SqliteVecStore", "def purge_all(self, conn):\n    conn.execute(f'DELETE FROM {self._table}')"),
+        (STORE, "purge_all", "vector_sql")),
+    # 다른 모듈에서 벡터 연결 핸들로 임베딩 열을 바꾸는 UPDATE.
+    "handle_embedding_update_elsewhere": ({
+        "opencrab/ontology/vec_touch.py": (
+            "def touch(vec, blob, node_id):\n"
+            "    vec._conn.execute('UPDATE vec_items SET embedding = ? WHERE node_id = ?', (blob, node_id))\n")},
+        ("opencrab/ontology/vec_touch.py", "touch", "vector_handle_sql")),
+    # 임베딩만 바꾸는 WITH ... UPDATE.
+    "with_update_embedding": (_mutate_function(
+        LOAD, "_live_vec_ids",
+        "conn.execute('WITH s AS (SELECT 1) UPDATE vec_items SET embedding = ? WHERE node_id = ?', (b, i))"),
+        (LOAD, "_live_vec_ids", "vector_sql")),
+    # WITH ... DELETE.
+    "with_delete": (_mutate_function(
+        MOVE, "_write", "conn.execute('WITH s AS (SELECT 1) DELETE FROM vec_items WHERE node_id IN (SELECT 1)')"),
+        (MOVE, "_write", "vector_sql")),
+    # getattr로 얻은 벡터 쓰기 메서드의 간접 호출.
+    "getattr_indirect_call": ({
+        "opencrab/ontology/vec_indirect.py": "def run(vec, ids):\n    getattr(vec, 'upsert_precomputed')(ids)\n"},
+        ("opencrab/ontology/vec_indirect.py", "run", "vector_getattr")),
+}
+
+
+@pytest.mark.parametrize("name", sorted(MUTATIONS))
+def test_each_mutation_fails_the_inventory(name):
+    extra, key = MUTATIONS[name]
+    problems = _problems(call_sites(extra))
+    # 실패는 바꾼 위치 하나에서만 난다. 원문을 다시 찍은 것만으로는 다른 위치의 지문이 바뀌지 않는다.
+    assert problems and all(repr(key) in problem for problem in problems), problems
+
+
+@pytest.mark.parametrize("rel", [LOAD, MOVE, STORE])
+def test_reprinting_a_module_keeps_its_fingerprints(rel):
+    tree = ast.parse((REPO / rel).read_text(encoding="utf-8"))
+    assert _problems(call_sites({rel: ast.unparse(tree)})) == []

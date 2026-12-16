@@ -27,9 +27,11 @@ from opencrab.pack.write_gate import (
     REJECT_FOREIGN_PACK,
     REJECT_GRAMMAR,
     REJECT_NODE_CONFLICT,
+    REJECT_RESERVED_ID,
     derived_conflict_message,
     edge_identity_conflict,
     identity_reject_message,
+    is_reserved_id,
     node_conflict_message,
     node_identity_conflict,
     source_identity_conflict,
@@ -38,6 +40,11 @@ from opencrab.pack.write_gate import (
 from ._registry import AccessTier, safe_tool_error, tool
 
 logger = logging.getLogger(__name__)
+
+
+def _reserved_message(kind: str, ident: str) -> str:
+    """#808 W-07: a general write cannot use a version-owned id prefix. A resend cannot fix it."""
+    return f"{ident}: {kind} id uses a reserved version prefix (reserved_id)"
 
 
 def _pack_error(ctx: dict[str, Any], slug: str, subject_id: str, message: str,
@@ -486,6 +493,10 @@ def _ingest_into_pack(
                 node_errors.append(f"{item_node_id}: {exc}")
                 final_rejections.append(REJECT_GRAMMAR)
                 continue
+            if is_reserved_id(item_node_id):
+                node_errors.append(_reserved_message("node", item_node_id))
+                final_rejections.append(REJECT_RESERVED_ID)
+                continue
             reason = _node_probe_conflict(
                 ctx, item_space, item_node_type, item_node_id, pack_id
             )
@@ -561,6 +572,11 @@ def _ingest_into_pack(
                 # supplied value.
                 edge_errors.append(f"{item_from_id}->{item_to_id}: {exc}")
                 final_rejections.append(REJECT_GRAMMAR)
+                continue
+            # #808 9.3: an edge FROM a reserved id is version-owned. An edge TO one is allowed.
+            if is_reserved_id(item_from_id):
+                edge_errors.append(_reserved_message("edge from", f"{item_from_id}->{item_to_id}"))
+                final_rejections.append(REJECT_RESERVED_ID)
                 continue
 
             # Endpoint types are resolved the same way builder.add_edge
@@ -651,6 +667,13 @@ def _ingest_into_pack(
             "this id in the same request was not written; resend the request"
         )
         stores["evidence_node"] = "deferred (node with this id not written)"
+    elif text and source_id and is_reserved_id(source_id):
+        # #808 W-07: the text would take a version-owned id. Final rejection, nothing written.
+        msg = _reserved_message("source", source_id)
+        node_errors.append(msg)
+        stores["evidence_node"] = msg
+        text_rejected = True
+        final_rejections.append(REJECT_RESERVED_ID)
     elif text and source_id:
         text = _clean_str(text)
         meta = _clean_meta(metadata or {})

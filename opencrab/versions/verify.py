@@ -1,0 +1,101 @@
+"""판본 저장의 검증 질의(#807 모델 16.2절, #808 계약 13.1절).
+
+결과는 항목별 위반 수다. 모두 0이어야 한다. 순번 구간은 이어짐을 요구하지 않는다(철회 뒤 복구의 빈 구간).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+
+_PACK = "json_extract({}, '$.pack_id')"
+
+
+def _count(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> int:
+    return int(conn.execute(sql, params).fetchone()[0])
+
+
+def verify(conn: sqlite3.Connection, vector_table: str | None = None) -> dict[str, int]:
+    """위반 수를 낸다. 판본 표가 없으면 빈 결과다."""
+    if conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='content_sources'").fetchone() is None:
+        return {}
+    out: dict[str, int] = {}
+    out["target_node_pack"] = _count(conn, (
+        "SELECT count(*) FROM logical_targets t LEFT JOIN graph_nodes n ON n.node_id = t.logical_id "
+        f"WHERE n.node_id IS NULL OR {_PACK.format('n.properties')} IS NOT t.pack_id"))
+    out["version_target_pack"] = _count(conn, (
+        "SELECT count(*) FROM versions v JOIN logical_targets t ON t.logical_id = v.logical_id "
+        "WHERE v.pack_id IS NOT t.pack_id"))
+    out["content_node_pack"] = _count(conn, (
+        "SELECT count(*) FROM content_revisions r JOIN versions v ON v.version_id = r.version_id "
+        "LEFT JOIN graph_nodes n ON n.node_id = r.content_id "
+        f"WHERE n.node_id IS NULL OR {_PACK.format('n.properties')} IS NOT v.pack_id"))
+    out["content_doc_node_pack"] = _count(conn, (
+        "SELECT count(*) FROM content_revisions r JOIN versions v ON v.version_id = r.version_id "
+        "LEFT JOIN doc_nodes d ON d.node_id = r.content_id "
+        f"WHERE d.node_id IS NULL OR {_PACK.format('d.properties')} IS NOT v.pack_id"))
+    out["content_source_pack"] = _count(conn, (
+        "SELECT count(*) FROM content_sources cs JOIN content_revisions r ON r.content_id = cs.content_id "
+        "JOIN versions v ON v.version_id = r.version_id LEFT JOIN doc_sources s ON s.source_id = cs.source_id "
+        f"WHERE s.source_id IS NULL OR {_PACK.format('s.metadata')} IS NOT v.pack_id"))
+    out["content_edge_pack"] = _count(conn, (
+        "SELECT count(*) FROM graph_edges e JOIN content_revisions r ON r.content_id = e.from_id "
+        "JOIN versions v ON v.version_id = r.version_id LEFT JOIN graph_nodes n ON n.node_id = e.to_id "
+        f"WHERE n.node_id IS NULL OR {_PACK.format('e.properties')} IS NOT v.pack_id "
+        f"OR {_PACK.format('n.properties')} IS NOT v.pack_id"))
+    out["current_state_count"] = _count(conn, (
+        "SELECT count(*) FROM (SELECT version_id FROM version_states WHERE recorded_to_seq IS NULL "
+        "GROUP BY version_id HAVING count(*) > 1)"))
+    out["state_interval_overlap"] = _count(conn, (
+        "SELECT count(*) FROM version_states a JOIN version_states b ON a.version_id = b.version_id "
+        "AND a.recorded_from_seq < b.recorded_from_seq "
+        "WHERE a.recorded_to_seq IS NULL OR a.recorded_to_seq > b.recorded_from_seq"))
+    out["evidence_pack"] = _count(conn, (
+        "SELECT count(*) FROM state_evidence e JOIN versions sv ON sv.version_id = e.version_id "
+        "JOIN content_sources cs ON cs.source_id = e.source_id "
+        "JOIN content_revisions r ON r.content_id = cs.content_id JOIN versions rv ON rv.version_id = r.version_id "
+        "WHERE sv.pack_id IS NOT rv.pack_id"))
+    out["revision_without_body"] = _count(conn, (
+        "SELECT count(*) FROM content_revisions r WHERE NOT EXISTS (SELECT 1 FROM content_sources cs "
+        "WHERE cs.content_id = r.content_id AND cs.ordinal = 0 AND cs.role = 'body' AND cs.source_id = r.content_id)"))
+    out["state_content_version"] = _count(conn, (
+        "SELECT count(*) FROM version_states s LEFT JOIN content_revisions r ON r.content_id = s.content_id "
+        "WHERE r.content_id IS NULL OR r.version_id IS NOT s.version_id"))
+    digest_bad = 0
+    for text_digest, text in conn.execute(
+        "SELECT cs.text_digest, s.text FROM content_sources cs JOIN doc_sources s ON s.source_id = cs.source_id"
+    ):
+        if hashlib.sha256(str(text).encode("utf-8")).hexdigest() != text_digest:
+            digest_bad += 1
+    out["source_text_digest"] = digest_bad
+    if vector_table is not None:
+        sources = {str(r[0]): (str(r[1]), str(r[2])) for r in conn.execute(
+            "SELECT cs.source_id, s.text, v.pack_id FROM content_sources cs "
+            "JOIN doc_sources s ON s.source_id = cs.source_id JOIN content_revisions r ON r.content_id = cs.content_id "
+            "JOIN versions v ON v.version_id = r.version_id")}
+        missing = mismatched = 0
+        for source_id, (text, pack) in sources.items():
+            row = conn.execute(f"SELECT document, pack_id FROM {vector_table} WHERE node_id = ?",  # noqa: S608
+                               (source_id,)).fetchone()
+            if row is None:
+                missing += 1
+            elif row[0] != text or row[1] != pack:
+                mismatched += 1
+        out["source_vector_missing"] = missing
+        out["source_vector_mismatch"] = mismatched
+    out["fts_missing"] = _count(conn, (
+        "SELECT count(*) FROM content_sources cs WHERE NOT EXISTS "
+        "(SELECT 1 FROM doc_sources_fts f WHERE f.source_id = cs.source_id)"))
+    pending = conn.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='doc_nodes_bm25_pending'").fetchone()
+    if pending is not None:
+        out["bm25_pending"] = _count(conn, (
+            "SELECT count(*) FROM doc_nodes_bm25_pending p JOIN content_revisions r ON r.content_id = p.node_id"))
+        out["bm25_missing"] = _count(conn, (
+            "SELECT count(*) FROM content_revisions r WHERE NOT EXISTS "
+            "(SELECT 1 FROM doc_nodes_bm25_docs d WHERE d.node_id = r.content_id)"))
+    return out
+
+
+def violations(conn: sqlite3.Connection, vector_table: str | None = None) -> dict[str, int]:
+    return {k: v for k, v in verify(conn, vector_table).items() if v}

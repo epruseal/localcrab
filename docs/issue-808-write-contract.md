@@ -126,7 +126,7 @@
 ### 7.2 논리 대상과 판본 키
 
 - 기존 노드를 논리 대상으로 쓸 때: `target.logical_id`에 기존 노드 id를 적는다. 그 노드가 같은 팩에 있어야 한다(S-14). `space`와 `node_type`을 함께 적고 저장된 값과 다르면 거부한다(`logical_target_mismatch`). 판본 쓰기는 논리 대상 노드의 속성을 바꾸지 않는다. 판본과 무관한 속성은 기존 `ontology_add_node`로 고친다.
-- 새 판본 대상: `target.logical_id`, `space`, `node_type`, `properties`를 적는다. 노드가 없으면 같은 트랜잭션에서 만든다. id는 예약 접두사(W-07)를 쓰지 못한다.
+- 새 판본 대상: `target.logical_id`, `space`, `node_type`, `properties`를 적는다. 노드가 없으면 같은 트랜잭션에서 만든다. id는 예약 접두사(W-07)를 쓰지 못한다. `properties`에는 팩 이름 태그 `source`와 정체 키(`id`, `node_id`, `pack_id`, `space`)를 적지 못한다(W-12, `invalid_request`). 같은 묶음의 여러 항목이 같은 새 대상을 선언하면 `space`, `node_type`과 `properties`의 정규 JSON 바이트가 모두 같아야 한다. 다르면 묶음 순서와 무관하게 거부한다(`logical_target_mismatch`).
 - 새 사건 대상(W-10): `target.event_key`를 적고 `logical_id`는 적지 않는다. 서버가 `"evt:"`와 `sha256(b"opencrab.issue808.event.v1\0" + canonical_json_bytes({"source_key": ..., "event_key": ...}))`의 앞 32자리로 id를 만든다. `pack_id`는 입력에 넣지 않는다. 그래서 이동이 id를 바꾸지 않는다. 다른 팩이 같은 출처 키와 사건 키를 쓰면 같은 id가 나오므로 기존 소유 검사가 거부한다(#807 모델 10.1절). 사건 키가 없으면 거부한다(`event_key_required`). 내용 digest나 도착 순번으로 사건 키를 대신하지 않는다. 같은 사건의 본문 정정이 새 사건이 되기 때문이다.
 - 축 종류: 첫 기록이 `target.axis_kind`(`valid` 또는 `event`)를 정한다. 뒤 항목의 값이 다르면 거부한다(`axis_kind_conflict`).
 - 사건 대상의 판본은 하나다. 사건 항목의 `jurisdiction`, `parallel_key`, `version_key`는 빈 문자열이어야 한다. 값을 적으면 거부한다(`event_version_fields_forbidden`). `source_key`는 사건 id의 입력과 같아야 한다. 그래서 같은 사건에 둘째 판본이 생기지 않는다. 사건의 정정은 그 하나의 판본의 새 상태다.
@@ -148,10 +148,10 @@
 | `YYYY-MM-DDTHH:MM:SS.f`(소수 1~6자리) + 오프셋 | `microsecond` |
 
 - 오프셋은 `Z` 또는 `+HH:MM`, `-HH:MM`이다. 오프셋 없는 일시는 그 항목 `source_key`의 `sources` 선언 시간대를 물려받는다. 둘 다 없으면 `time_zone_required`다(T-11).
-- 날짜와 그보다 낮은 정밀도 값은 결과 단위의 관할 시간대로 해석한다(T-12, #807 모델 9절). 결과 단위의 첫 판본 항목이 `version.jurisdiction_time_zone`으로 그 값을 정한다. 유효 축 대상에서 필수다. 뒤 항목의 값이 저장된 값과 다르면 거부한다(`result_unit_time_zone_conflict`). 바꾸는 절차는 이 설계의 범위 밖이다.
+- 날짜와 그보다 낮은 정밀도 값은 결과 단위의 관할 시간대로 해석한다(T-12, #807 모델 9절). 결과 단위의 첫 판본 항목이 `version.jurisdiction_time_zone`으로 그 값을 정한다. 유효 축 대상에서 필수다. 뒤 항목의 값이 저장된 값과 다르면 거부한다(`result_unit_time_zone_conflict`). 같은 묶음에서 새 결과 단위를 만들면 그 단위의 항목 가운데 시간대를 적은 항목의 값을 모든 항목에 쓴다. 한 항목에만 적어도 묶음 순서와 무관하게 같은 결과다. 묶음 안에서 값이 서로 다르면 거부한다. 바꾸는 절차는 이 설계의 범위 밖이다.
 - 시간대 이름은 서버의 IANA 시간대 자료로 확인한다. 모르는 이름은 `invalid_time_zone`이다. 쓸 때 쓴 tzdata 판을 상태의 `attrs`에 남긴다(#807 모델 4.1절).
 - 시만 있는 형식, 주 날짜, 서수 날짜, `24:00`, 초 `60`(T-16), 7자리 이상 소수는 `invalid_time_value`다.
-- 시간대를 물려받은 현지 일시는 순간이 정확히 하나일 때만 받는다. 판정은 역변환이다. `fold=0`과 `fold=1`로 각각 UTC로 바꾸고, 그 UTC를 같은 시간대의 현지 일시로 되돌린다. 두 결과 순간이 다르고 둘 다 원래 현지 일시로 돌아오면 겹친 시각이므로 `time_zone_ambiguous`다. 어느 쪽도 원래 현지 일시로 돌아오지 않으면 건너뛴 시각이므로 `time_nonexistent`다. 둘이 같은 순간이면 받는다. 날짜 이하 정밀도의 경계(관할 시간대의 그날 자정)도 같은 판정을 받는다. 그날 자정이 없는 시간대면 `time_nonexistent`로 거부한다. 오류 응답은 오프셋을 적으라고 알린다. 오프셋을 적은 값은 이 판정을 받지 않는다.
+- 시간대를 물려받은 현지 일시는 순간이 정확히 하나일 때만 받는다. 판정은 역변환이다. `fold=0`과 `fold=1`로 각각 UTC로 바꾸고, 그 UTC를 같은 시간대의 현지 일시로 되돌린다. 두 결과 순간이 다르고 둘 다 원래 현지 일시로 돌아오면 겹친 시각이므로 `time_zone_ambiguous`다. 어느 쪽도 원래 현지 일시로 돌아오지 않으면 건너뛴 시각이므로 `time_nonexistent`다. 둘이 같은 순간이면 받는다. 날짜 이하 정밀도의 경계(관할 시간대의 그날 자정)도 같은 판정을 받는다. 그날 자정이 없는 시간대면 `time_nonexistent`로 거부한다. 다음 단위의 시작(다음 날 자정 등)은 그 순간을 저장하는 곳에서만 같은 판정을 받는다. 포함 종료(7.4절)와 날짜 이하 정밀도 사건 시각의 끝(`event_end_us`)이다. 그래서 다음 자정이 없는 날짜도 시작 값과 배타 종료 값으로는 받고, 포함 종료와 사건 시각으로는 `time_nonexistent`로 거부한다. 달력 범위를 넘는 값(예: 연도 9999의 포함 종료)은 `invalid_time_value`다. 오류 응답은 오프셋을 적으라고 알린다. 오프셋을 적은 값은 이 판정을 받지 않는다.
 - `*_original` 열에는 입력 문자열을 그대로 둔다. 물려받은 시간대는 `attrs`의 `time_zone_source`에 출처 종류(`source_declaration` 또는 `result_unit`)와 IANA 이름(예: `Asia/Seoul`)을 함께 남긴다. 오프셋을 적은 값은 `value`이고 이름이 없다. 이름을 남기므로 tzdata 판(위 항목)과 함께 같은 순간을 다시 계산할 수 있다.
 
 ### 7.4 유효 기간, 사건 시각, 종료
@@ -170,7 +170,7 @@
 경계 객체는 아래 넷 가운데 하나다(T-21, #807 모델 4.2절).
 
 - `{"kind": "value", "value": V}`. 종료 쪽만 `"inclusive": true`를 받는다.
-- `{"kind": "uncertain", "lo": V1, "hi": V2}`. 가능한 범위 `[lo, hi)`다. `lo < hi`가 아니면 `invalid_time_value`다.
+- `{"kind": "uncertain", "lo": V1, "hi": V2}`. 가능한 범위 `[lo, hi)`다. `lo < hi`가 아니면 `invalid_time_value`다. `lo`와 `hi`는 같은 정밀도여야 한다. 상태의 정밀도 열이 값 하나이기 때문이다. 다르면 `invalid_time_value`다.
 - `{"kind": "unknown"}`.
 - `{"kind": "unbounded"}`. 시작 쪽은 입력자가 이 형태로 적을 때만 받는다.
 
@@ -211,7 +211,7 @@
 
 - `content`는 `node_type`, `properties`, `body`, `chunks`, `edges`다. `chunks`는 원자료 순서의 문자열 목록이다. 서버는 청크를 나누지 않는다. 청크 분할이 `content_digest`의 입력이므로 같은 입력은 같은 개정본이어야 한다(#807 모델 3.1절).
 - `chunks`가 비면 본문 행 하나만 만든다. 본문 행과 청크 행 모두 벡터를 가진다(#807 모델 16.2절의 검증 질의). 벡터 문서는 그 행의 본문이다.
-- `edges`는 `(relation, to_id, properties)` 목록이다. 도착은 같은 팩의 논리 대상 id나 개정본 id다(#807 모델 8절, 10.1절).
+- `edges`는 `(relation, to_id, properties)` 목록이다. 도착은 같은 팩의 논리 대상 id나 개정본 id다(#807 모델 8절, 10.1절). 같은 묶음이 등록할 논리 대상과 개정본도 도착이 된다. 판정은 계획 단계에서 하므로 항목 순서와 id 순서에 무관하다. 쓰기는 묶음의 모든 새 개정본 노드를 엣지보다 먼저 쓴다. 같은 팩의 일반 노드는 도착이 아니다(`version_edge_endpoint_mismatch`).
 - 판본 구성 행의 메타데이터는 `pack_id`, `content_id`, `role`, `ordinal`이다. 팩 이름 태그 `source`를 넣지 않는다(W-12). 그래서 `normalize.transform_chunk_meta`를 쓰지 않는다. 그 함수는 `source`에 팩 이름을 넣기 때문이다. 기존 원문 소유 판정 `_doc_owner_pred`는 `pack_id`를 먼저 보므로 `source`가 없어도 소유를 읽는다. 구현은 이 판정을 시험으로 고정한다(13.1절 W-T18).
 
 ## 8. 작업 구분과 멱등
@@ -278,7 +278,7 @@
 
 ### 8.3 dry_run
 
-`dry_run`은 쓰기 트랜잭션을 열지 않는 읽기다. 항목마다 계산한 `version_id`, `content_id`, 저장 상태(8.2절의 셋 가운데 하나와 그 값), 현재 상태의 `state_digest`, 그리고 8.2절 판정 순서와 두 표가 낼 예상 결과를 돌려준다. 판본 키가 중복된 묶음은 `dry_run`에서도 8.2절 1번대로 `version_duplicate_in_batch`로 거부한다.
+`dry_run`은 쓰기 트랜잭션을 열지 않는 읽기다. 항목마다 계산한 `version_id`, `content_id`, 저장 상태(8.2절의 셋 가운데 하나와 그 값), 현재 상태의 `state_digest`, 그리고 8.2절 판정 순서와 두 표가 낼 예상 결과를 돌려준다. 판본 키가 중복된 묶음은 `dry_run`에서도 8.2절 1번대로 `version_duplicate_in_batch`로 거부한다. 인가, 소유 조회와 상태 조회는 한 읽기 스냅숏에서 한다. 상태는 이 팩 소유로 확인된 판본과 미등록 판본에만 낸다. 그래서 조회 사이에 다른 팩이 같은 판본을 등록해도 그 판본의 상태를 내지 않는다.
 
 원자료를 권위로 삼는 전량 재적재 적재기(예: 새로 빌드한 법령 팩)는 실행을 시작할 때 한 번 `dry_run`으로 기대 상태를 읽어 묶음에 넣는다. 이것은 지금 증분 적재가 `live_pack_state` 스냅숏을 먼저 읽는 흐름과 같다. 그 실행 안의 재시도는 같은 묶음을 쓴다. `dry_run` 결과와 실제 쓰기 사이에 다른 작성자가 확정하면 8.2절의 표가 `version_state_conflict`로 거부하고, 적재기는 그 항목을 보고하고 멈춘다. 같은 원자료 빌드로 실행을 다시 시작하는 것은 운영자의 새 결정이며 그때 기대 상태를 다시 읽는다. 옛 빌드의 입력 파일을 다시 적재하면 뒤의 정정을 옛 값으로 되돌리는 정정이 된다. 그래서 적재기는 마지막으로 적재한 원자료 빌드 식별자를 자기 적재 기록에 두고 그보다 옛 빌드의 실행을 거부한다. 이 기록과 빌드 순서 규칙은 적재기의 것이다. 판본 상태와 `state_digest`에 넣지 않는다. 내용이 같은 새 빌드가 매번 정정을 만들지 않게 하기 위해서다.
 
@@ -301,7 +301,7 @@
 | 판본 쓰기 둘 | SQLite `BEGIN IMMEDIATE`. PostgreSQL `packs` 행 `FOR SHARE`, 그래프 advisory lock, 시계 행 | 뒤 쓰기는 앞 확정 뒤의 상태로 8.2절 판정을 받는다. 중첩 검사는 확정된 상태를 본다 |
 | 판본 쓰기와 일반 그래프 쓰기 | 같은 advisory lock(PostgreSQL), `BEGIN IMMEDIATE`(SQLite) | 논리 대상 노드의 등록과 일반 노드 쓰기가 섞이지 않는다 |
 | 판본 쓰기와 청크 적재, `write_source` | 예약 id(W-07) | 둘이 같은 새 id를 쓰지 않는다. 청크 적재가 예약 id를 쓰면 첫 행에서 기다리지 않고 거부된다 |
-| 판본 쓰기와 팩 삭제 | PostgreSQL `packs` 행 `FOR UPDATE`와 `FOR SHARE`(12절). 판본 쓰기를 켠 저장소는 판본 0건의 팩 삭제도 이 분기다. SQLite 팩 세대와 삭제 예약 확인(`validate_pack_writes`) | 삭제가 먼저면 판본 쓰기는 팩 없음으로 끝난다. 판본 쓰기가 먼저면 삭제는 확정을 기다린 뒤 판본 행까지 지운다 |
+| 판본 쓰기와 팩 삭제 | PostgreSQL `packs` 행 `FOR UPDATE`와 `FOR SHARE`(12절). 판본 쓰기를 켠 저장소는 판본 0건의 팩 삭제도 이 분기다. SQLite 팩 세대와 삭제 예약 확인(`validate_pack_writes`) | 삭제가 먼저면 판본 쓰기는 팩 없음으로 끝난다. 판본 쓰기가 먼저면 삭제는 확정을 기다린 뒤 판본 행까지 지운다. SQLite는 팩 세대를 인가 앞뒤에서 읽어 같을 때만 쓰고, 쓰기 트랜잭션 안에서 그 세대를 다시 확인한다. 그래서 인가 뒤의 삭제와 재생성은 소유자가 같아도 거부된다 |
 | 판본 쓰기와 증분 마감 | 마감의 현재 상태 재판정(10.2절)과 DB 보호 | 스냅숏 뒤에 등록된 논리 대상을 마감이 지우지 않는다 |
 | 판본 쓰기와 이동 | 이동 배치의 트랜잭션과 배치 검사(11.2절) | 배치 사이에 등록된 판본을 다음 배치가 반쪽만 옮기지 않는다 |
 
@@ -340,10 +340,11 @@
 
 ### 10.2 `live_pack_state`와 `incremental_finalize`
 
-- `live_pack_state`는 같은 읽기에서 판본 소유 id 집합을 따로 낸다. 노드, 청크, 엣지, 벡터 id, 노드 문서 공간의 라이브 집합에서 그 id를 뺀다. 그래서 삭제 후보, 안전핀 0(입력 0건 대 라이브 존재), 안전핀 30%의 분자와 분모에 판본 소유 행이 들지 않는다.
+- `live_pack_state`는 같은 읽기에서 판본 소유 id 집합을 따로 낸다. 노드, 청크, 엣지, 벡터 id, 노드 문서 공간의 라이브 집합에서 그 id를 뺀다. 그래서 삭제 후보, 안전핀 0(입력 0건 대 라이브 존재), 안전핀 30%의 분자와 분모에 판본 소유 행이 들지 않는다. 예외는 논리 대상 노드다. 입력에 있는 논리 대상의 같음 판정을 `load_nodes_incremental`이 지금처럼 하도록 `nodes`와 노드 문서 공간에 남긴다. `incremental_finalize`는 진입에서 반환의 `version_owned` 집합을 라이브 집합에서 모두 뺀다. 결과는 같다.
 - `incremental_finalize`의 현재 상태 재판정(`_finalize_protection`)에 사유 `version_owned`를 더한다. 재판정 시점에 판본 소유인 id는 doc 축, 두 벡터 삭제, 그래프 노드 삭제, 청크 원문 삭제에서 모두 빠진다. 스냅숏 뒤에 판본 쓰기가 기존 노드를 논리 대상으로 등록한 경우를 이 재판정이 잡는다.
 - 고아 벡터 정리, 공유 슬롯 회수(`_finalize_shared_vector_ids`), 노드 문서의 이종 공간 정리(`_cleanup_stale_doc_spaces`), 구 타입 행 정리도 판본 소유 id를 건너뛴다.
-- 마감 보고는 판본 소유로 건너뛴 수를 사유별로 센다. 이번 입력에 없는 판본의 목록은 보고만 하고 아무것도 하지 않는다.
+- 마감 보고는 판본 소유로 건너뛴 수를 사유별로 센다. 이번 입력에 없는 판본의 목록은 보고만 하고 아무것도 하지 않는다. 적재기가 이번 실행에서 판본 쓰기 함수에 넘긴 판본 id(`version_input`)를 주면 팩의 판본 가운데 그 밖의 판본을 보고한다. 주지 않으면 노드 입력에 없는 논리 대상의 판본을 보고한다.
+- 안전핀 0(입력 0건 대 라이브 존재)의 입력 쪽 집합도 판본 소유 id를 뺀 집합이다. 그래서 입력에 논리 대상만 남아도 일반 노드 입력 0건을 잡는다. 마감은 진입에서 스냅숏의 소유 집합에 지금 소유 집합을 더한다. 스냅숏 뒤 판본 쓰기가 등록한 논리 대상도 안전핀 입력과 라이브 집합에서 빠진다. 누락 보고도 보고 시점의 팩 전체 논리 대상과 판본으로 계산한다.
 
 ### 10.3 증분 적재
 
@@ -362,16 +363,16 @@
 - 벡터 저장소 자신도 표 이름을 f-string으로 만든다(`sqlite_vec_store.py`와 `pg_vector_store.py`의 `f"INSERT INTO {self._table} ..."`, `f"DELETE FROM {self._table} ..."` 형태). 그래서 표 이름 리터럴로 SQL을 고르면 이 위치를 놓친다.
 - 그래서 벡터 축 시험은 세 가지를 함께 모은다.
   - 벡터 저장소 클래스의 쓰기와 삭제 메서드 호출(속성, 이름, `getattr` 결과).
-  - 쓰기 SQL 실행 전부. 수집 범위는 벡터 모듈(`opencrab/stores/`의 벡터 저장소 파일과 벡터 표를 다루는 `pack`과 `scripts` 모듈) 안의 모든 `execute`와 `executemany` 호출, 그리고 어느 모듈이든 벡터 연결 핸들(벡터 저장소의 연결이나 `_conn` 속성에서 얻은 객체)에서 부르는 `execute`와 `executemany`다. 인자가 문자열 리터럴, f-string(`JoinedStr`), `text(...)` 감싸기, 이름 변수이면 그 문자열 조각을 모은다. 읽기로 보는 것은 주석을 뺀 첫 키워드가 `SELECT`이고 문장 어디에도 쓰기 키워드(`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `UPSERT`, `MERGE`, `DROP`, `CREATE`, `ALTER`, `TRUNCATE`)가 없는 문장뿐이다. 그 밖의 문장은 모두 쓰기로 보고 분류를 요구한다. `WITH ... UPDATE`, `WITH ... DELETE` 같은 `WITH` 문, `PRAGMA`, 문자열을 정적으로 풀 수 없는 호출도 쓰기다. 저장소에 이미 `WITH ... UPDATE` 형태의 벡터 표 갱신 스크립트가 있다. 표 이름 일치는 쓰지 않는다. 잘못 쓰기로 분류된 읽기는 "판본 행에 닿지 않음(이유)"으로 분류하면 된다.
+  - 쓰기 SQL 실행 전부. 수집 범위는 벡터 모듈(`opencrab/stores/`의 벡터 저장소 파일과, 수집하는 어느 모듈이든 벡터 표지를 가진 모듈) 안의 모든 `execute`와 `executemany` 호출, 그리고 어느 모듈이든 벡터 연결 핸들(벡터 저장소의 연결이나 `_conn` 속성에서 얻은 객체와, 그 객체를 대입이나 `with`로 받은 이름)에서 부르는 `execute`와 `executemany`다. 벡터 표 이름은 설정 값이므로 표지에는 `vec0` 같은 구현 표지와 함께 벡터 표 설정 키와 기본 이름을 넣는다. 표지는 모듈을 고르는 데만 쓴다. 인자가 문자열 리터럴, f-string(`JoinedStr`), `text(...)` 감싸기, 이름 변수이면 그 문자열 조각을 모은다. 읽기로 보는 것은 주석을 뺀 첫 키워드가 `SELECT`이고 문장 어디에도 쓰기 키워드(`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `UPSERT`, `MERGE`, `DROP`, `CREATE`, `ALTER`, `TRUNCATE`)가 없는 문장뿐이다. 그 밖의 문장은 모두 쓰기로 보고 분류를 요구한다. `WITH ... UPDATE`, `WITH ... DELETE` 같은 `WITH` 문, `PRAGMA`, 문자열을 정적으로 풀 수 없는 호출도 쓰기다. 저장소에 이미 `WITH ... UPDATE` 형태의 벡터 표 갱신 스크립트가 있다. 표 이름 일치는 쓰지 않는다. 잘못 쓰기로 분류된 읽기는 "판본 행에 닿지 않음(이유)"으로 분류하면 된다.
   - 벡터 메타데이터를 직접 바꾸는 함수.
 - 각 위치는 "판본 소유 id 검사를 거침" 또는 "판본 행에 닿지 않음(이유)"으로 분류한다. 가능한 직접 SQL 경로는 판본 소유 id 검사를 가진 벡터 저장소 함수로 모은다.
 - 이 시험은 여섯 변이에서 실패해야 한다. 이미 허용된 함수 안에 검사 없는 직접 벡터 갱신을 더한 변이, 새 모듈에 벡터 표 직접 SQL을 더한 변이, 벡터 저장소에 f-string 동적 표 이름의 `DELETE`를 더한 변이, 벡터 연결 핸들로 임베딩 열을 바꾸는 `UPDATE`를 다른 모듈에 더한 변이, 임베딩만 바꾸는 `WITH ... UPDATE`를 더한 변이, `WITH ... DELETE`를 더한 변이다. 임베딩만 바꾸는 갱신은 #807 모델 16.2절의 문서와 원문 불일치 질의가 세지 못하므로 이 시험이 유일한 보호다. 문서를 바꾸는 경로가 정적 수집을 빠져나가면 #807 모델 16.2절의 검증 질의(벡터 문서와 원문 본문의 불일치)가 사후에 센다.
-- 스키마 판정: 새 보호 트리거와 예약 id 트리거를 기대 목록에 넣는 곳은 `_require_unshadowed_storage`만이 아니다. `local_graph_store.py`와 `pg_graph_store.py`의 그래프 스키마 판정도 지금은 그래프 표의 트리거를 보면 배치를 `partial`로 분류한다. 두 판정에 같은 기대 목록을 넣는다. 회귀 시험은 새 트리거가 있는 정상 배치의 쓰기 재개와 목록에 없는 트리거의 거부를 함께 고정한다.
+- 스키마 판정: 새 보호 트리거와 예약 id 트리거를 기대 목록에 넣는 곳은 `_require_unshadowed_storage`만이 아니다. `local_graph_store.py`와 `pg_graph_store.py`의 그래프 스키마 판정도 지금은 그래프 표의 트리거를 보면 배치를 `partial`로 분류한다. 두 판정에 같은 기대 목록을 넣는다. U1은 SQLite 판정만 바꾼다. `pg_graph_store.py`의 기대 목록은 PostgreSQL 트리거를 설치하는 U5(S-13 해제)에서 넣는다. 회귀 시험은 새 트리거가 있는 정상 배치의 쓰기 재개와 목록에 없는 트리거의 거부를 함께 고정한다.
 - 같은 방식으로 원문, 그래프, 노드 문서의 삭제와 메타데이터 재작성 호출도 분류한다. 이 표들은 DB 트리거가 막으므로 이 분류는 거부 소음을 줄이는 용도다.
 - 백필과 메타데이터 재작성(`packs backfill-pack-id`, `scripts/backfill_*`, `migrate_pack_ownership`)은 판본 소유 id를 건너뛰고 수를 보고한다. 보호 행의 `pack_id` 밖 키 변경은 트리거가 거부하기 때문이다.
 - 정리와 복구 도구(`cleanup_*`, `repair_*`, `recover_*`, `source-fts-orphans`)는 판본 소유 행을 지우지 않는다. 사건 기록의 잡음을 치우려면 `retract`를 쓴다. 이력은 남는다.
 - 색인 재구축(`reindex-bm25`, `bm25-index backfill`, `drop`)은 파생 색인이므로 보호 원천에서 다시 만든다(#807 모델 8.1절).
-- 판본 표를 모르는 이관과 병합 도구(`merge_sqlite_stores`, `migrate_sqlite_to_pg`, `migrate_graph_identity`, `migrate_to_local`)는 판본 표가 있는 저장소에서 시작 전에 거부한다(`version_migration_unsupported`). 판본 표를 옮기는 방법은 #811이 정한다.
+- 판본 표를 모르는 이관과 병합 도구(`merge_sqlite_stores`, `migrate_sqlite_to_pg`, `migrate_graph_identity`, `migrate_to_local`)는 판본 표가 있는 저장소에서 시작 전에 거부한다(`version_migration_unsupported`). 판본 표를 옮기는 방법은 #811이 정한다. 지금 이 네 도구는 단일 SQLite 파일을 열기 전에 거부한다(`reject_single_root`, `reject_unmanaged_single_file`, 병합 원본의 단일 스키마 거부, 공유 연결 없는 그래프 저장소의 비가용). 판본 표는 단일 SQLite에만 생기므로(S-09) 판본 표가 있는 저장소에는 닿지 않는다. 단일 SQLite를 받는 이관 도구를 더할 때 `version_migration_unsupported` 검사를 함께 넣는다.
 
 ## 11. 팩 삭제, 이동, fork
 
@@ -435,7 +436,7 @@
 | W-T04 | E-02: 유효 시작이 기록 시각보다 이른 첫 기록 | 소급 기록은 `recorded`이고 정정 항목이 아니다. W-T03과 저장 동작이 다르다 |
 | W-T05 | 같은 digest의 재도착. `expected: "absent"`로 확정된 첫 기록의 응답을 잃고 재시도, `expected` 없는 같은 내용 재시도, 정정 뒤 정정 내용과 같은 옛 순번 요청 | 모두 `unchanged`. 쓰기가 없고 `record_tx`가 늘지 않는다 |
 | W-T05a | 다른 digest의 재도착. 정정 뒤 옛 첫 기록 요청(`expected` 없음과 `"absent"`), 옛 정정 요청 | `version_precondition_required`, `version_state_conflict`, `version_state_conflict`. 현재 상태가 바뀌지 않는다 |
-| W-T05b | 철회 확정 뒤 응답을 잃고 같은 `retract` 재시도, 철회 뒤 옛 첫 기록 요청, 철회 순번을 적은 명시적 복구, 옛 원자료 빌드의 전량 적재 재실행 | `unchanged`, `version_precondition_required`, `recorded`, 적재기의 빌드 거부. 복구 전에는 철회 상태가 유지된다 |
+| W-T05b | 철회 확정 뒤 응답을 잃고 같은 `retract` 재시도, 철회 뒤 옛 첫 기록 요청, 철회 순번을 적은 명시적 복구, 옛 원자료 빌드의 전량 적재 재실행 | `unchanged`, `version_precondition_required`, `recorded`, 적재기의 빌드 거부. 복구 전에는 철회 상태가 유지된다. 적재기의 빌드 거부 가지는 U2에서 시험한다(18절) |
 | W-T05e | 복원으로 `epoch`가 바뀐 뒤 옛 `epoch`의 `recorded_from_seq`와 `retracted_seq`에 현재와 같은 digest를 적은 `record`. 그 항목과 미등록 판본의 `record`를 함께 넣은 묶음 | 두 항목 모두 `version_state_conflict`. 혼합 묶음은 전체가 되돌아가 미등록 판본도 기록되지 않고 `record_tx`가 늘지 않는다 |
 | W-T05f | 같은 판본 키의 항목 둘을 넣은 묶음. 기록과 철회, 서로 다른 정정 둘, 같은 기록 둘. 각각 두 순서로, `dry_run`과 실제 쓰기 모두 | 모두 `version_duplicate_in_batch`. 순서와 무관하다. 순번과 저장 행이 바뀌지 않는다 |
 | W-T05d | `retract` 조합 전부(8.2절 둘째 표). 미등록 대상의 `retract`, 철회 상태에 `retracted_seq`나 `"absent"`를 적은 `retract`, 정정으로 닫힌 옛 순번의 `retract`, 다른 `epoch` | `version_precondition_required`나 `version_state_conflict`. 표의 각 칸과 같다. 쓰기가 없다 |
@@ -460,7 +461,7 @@
 | W-T19b | 단일 SQLite 공개 `delete_pack`에 `resume=True`를 보냄 | 지금처럼 거부한다. 판본 행이 있어도 같고 판본 행이 바뀌지 않는다. 저널 재개는 W-T19의 내부 경로만 맡는다 |
 | W-T20 | 쓰기 경로 목록 시험(10.4절) | 수집한 모든 위치가 분류되어 있다. 10.4절의 여섯 변이(허용 함수 안의 검사 없는 벡터 갱신, 새 모듈의 벡터 표 직접 SQL, 동적 표 이름 `DELETE`, 벡터 연결 핸들의 임베딩 `UPDATE`, 임베딩만 바꾸는 `WITH ... UPDATE`, `WITH ... DELETE`)에서 각각 실패한다. 쓰기 키워드가 없는 `SELECT`만 읽기로 분류된다 |
 | W-T21 | 운영 도구(백필, 정리, 재구축) | 판본 소유 행을 건너뛰고 수를 보고한다. 이관 도구는 판본 표가 있으면 시작 전에 거부한다 |
-| W-T22 | 법령 적재기 | 조문 판본마다 `basis_kind`가 있다. 법 전체 시행일을 쓴 판본은 `law_default_checked`나 `law_default_unchecked`다(T-51) |
+| W-T22 | 법령 적재기. U1은 쓰기 계약 수준으로 시험한다(`basis_kind` 저장, 상태 digest 포함, 허용 값 밖 거부). 적재기 사례는 U2에서 시험한다(18절) | 조문 판본마다 `basis_kind`가 있다. 법 전체 시행일을 쓴 판본은 `law_default_checked`나 `law_default_unchecked`다(T-51) |
 
 ### 13.2 이동과 fork 해제 시험
 
@@ -530,9 +531,11 @@
 |---|---|
 | `recorded_time_not_client_settable`, `time_zone_required`, `invalid_time_zone`, `time_zone_ambiguous`, `time_nonexistent`, `invalid_time_value`, `invalid_period_reversed`, `invalid_period_empty`, `time_boundary_required`, `inclusive_end_requires_date`, `end_kind_requires_end`, `end_evidence_required`, `time_evidence_required` | 입력 검증(7절) |
 | `event_key_required`, `event_version_fields_forbidden`, `version_key_required`, `axis_kind_conflict`, `logical_target_mismatch`, `result_unit_time_zone_conflict`, `version_identity_conflict` | 입력 검증과 등록(7.2절) |
+| `invalid_request`, `version_identifier_too_long` | 묶음과 항목의 모양, 문법 검증, 식별자 길이(7.1절, 7.2절) |
+| `version_reference_invalid` | 없는 선행 판본, 근거 원문이나 내용 참조, 원문 범위 밖 위치(7.6절, 7.7절) |
 | `version_duplicate_in_batch`, `version_precondition_required`, `version_state_conflict` | 묶음 검사와 기대 상태(8.2절) |
 | `version_period_overlap`, `version_digest_mismatch`, `version_content_immutable`, `version_history_immutable`, `version_owner_mismatch`, `version_edge_endpoint_mismatch` | 트랜잭션 안(#807 모델 11절) |
-| `reserved_id` | 예약 id 쓰기(9.3절) |
+| `reserved_id` | 예약 id 쓰기(9.3절). `pack_ingest`의 partial 결과에서는 재시도 불가 거부 코드다(`docs/mcp-protocol-compat.md`의 retryable 표) |
 | `version_write_unavailable` | 공유 작업 단위가 아님, 판본 쓰기가 꺼짐(S-10), PostgreSQL 해제 전(S-13) |
 | `version_move_unsupported`, `version_move_partial_selection`, `version_move_evidence_crossing`, `version_move_pack_mismatch` | 이동(11.2절) |
 | `version_fork_unsupported`, `version_fork_unresolved_reference`, `fork_copy_reingest_forbidden` | fork(11.3절) |
@@ -582,7 +585,7 @@ python3 scripts/probe_version_write_contract.py --sqlite-dir <존재하는 상�
 
 #809가 읽는 상태에 대해 이 쓰기 계약이 보증하는 성질이다.
 
-- 판본마다 현재 상태는 하나 이하다. 철회된 판본은 현재 상태가 없다. 그래서 `known_at` 뒤의 철회는 `not_recorded`를 낸다.
+- 판본마다 `B`에서 고른 상태는 하나 이하다. 철회는 현재 상태의 기록 기간을 철회 순번에서 닫는다. 그래서 철회 순번보다 작은 `B`(철회 전의 `known_at`)에서는 철회 전 상태가 열린 상태로 보이고, 철회 순번 이상의 `B`에서는 그 판본의 상태가 없다. 다른 판본도 없으면 결과 단위는 `not_recorded`다.
 - 같은 중첩 금지 단위의 현재 상태끼리 확정 중첩이 없다.
 - 기록 축 정렬 키인 `versions.first_recorded_seq`와 `logical_targets.first_recorded_seq`는 첫 기록 뒤 바뀌지 않는다. 정정은 이 값을 바꾸지 않는다(T-44).
 - 사건 시각(`event_us`)과 유효 경계(`valid_from_us`, `core_from_us`)는 상태의 값이다. 정정하면 새 상태가 새 값을 가진다(E-03). 그래서 사건 시각이나 유효 시작 순서의 시계열은 해석한 순번 경계에서 고른 상태의 값으로 정렬한다. 같은 순번 경계면 순서가 같다.
@@ -592,8 +595,8 @@ python3 scripts/probe_version_write_contract.py --sqlite-dir <존재하는 상�
 
 | 단위 | 내용 | 사용자 가치 | 받아들임 |
 |---|---|---|---|
-| U1 SQLite 판본 쓰기 기반 | #807 스키마와 트리거, W-07, W-08, 판본 쓰기 함수와 입력 검증, 기대 상태, `dry_run`, 색인 실패 전파, 증분 적재와 마감의 판본 소유 제외, 팩 삭제, 운영 도구 건너뛰기, 쓰기 경로 목록 시험, 그래프 스키마 판정의 기대 트리거 목록. 외부 입구는 열지 않는다(S-10) | 판본을 저장할 수 있고 기존 경로가 이력을 지우지 못한다 | W-T01~W-T22(가지 번호 포함), 기존 적재와 마감 회귀 0 |
-| U2 입구 | MCP 도구, REST, CLI, by-pack 판본 입력 적재. #809와 #810 뒤에 연다 | 사용자가 판본과 사건을 적재한다 | U1 사례를 각 입구로 다시 실행 |
+| U1 SQLite 판본 쓰기 기반 | #807 스키마와 트리거, W-07, W-08, 판본 쓰기 함수와 입력 검증, 기대 상태, `dry_run`, 색인 실패 전파, 증분 적재와 마감의 판본 소유 제외, 팩 삭제, 운영 도구 건너뛰기, 쓰기 경로 목록 시험, 그래프 스키마 판정의 기대 트리거 목록. 외부 입구는 열지 않는다(S-10) | 판본을 저장할 수 있고 기존 경로가 이력을 지우지 못한다 | W-T01~W-T22(가지 번호 포함), 기존 적재와 마감 회귀 0. W-T22는 쓰기 계약 수준(`basis_kind` 저장, 상태 digest 포함, 허용 값 밖 거부)으로 확인한다. W-T05b의 적재기 빌드 거부 가지는 U2에서 확인한다 |
+| U2 입구 | MCP 도구, REST, CLI, by-pack 판본 입력 적재. #809와 #810 뒤에 연다 | 사용자가 판본과 사건을 적재한다 | U1 사례를 각 입구로 다시 실행. W-T22의 법령 적재기 사례와 W-T05b의 옛 빌드 재실행 적재기 거부 |
 | U3 이동 해제 | 11.2절 | 판본 팩의 이동 | W-M01~W-M08 |
 | U4 fork 해제 | 11.3절. 단일 파일은 fork 지원 이슈 뒤 | 판본 팩의 fork | W-F01~W-F05 |
 | U5 PostgreSQL 해제 | 12절과 #807 모델 17절 S-13 | PostgreSQL 판본 쓰기 | 13.3절과 S-13 해제 시험 |
