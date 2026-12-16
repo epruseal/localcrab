@@ -20,6 +20,9 @@ from opencrab.versions.read_sql import SQLITE_READ_INDEX_DDL
 # 개정본 노드 id의 접두사. 기존 열거 읽기는 이 접두사로 개정본 노드와 그 엣지를 뺀다(#809 Q-09, 10.1절).
 CONTENT_PREFIX = "vrev:"
 RESERVED_PREFIXES = ("ver:", CONTENT_PREFIX, "evt:")
+# 팩 구성 세대(#809 계약 9.2절). 배치 대조(``require_write_layout``)가 이 열을 받는다.
+MEMBER_GEN_COLUMN = "member_gen INTEGER NOT NULL DEFAULT 0"
+MEMBER_GEN_DDL = f"ALTER TABLE packs ADD COLUMN {MEMBER_GEN_COLUMN}"
 MIN_US = -(2 ** 63)
 
 
@@ -437,19 +440,25 @@ def tables_present(conn: sqlite3.Connection) -> bool:
     return bool(names & set(TABLES))
 
 
+def has_member_gen(conn: sqlite3.Connection) -> bool:
+    return any(str(r[1]) == "member_gen" for r in conn.execute("PRAGMA main.table_info(packs)"))
+
+
 def install(conn: sqlite3.Connection) -> None:
     """판본 객체를 만든다(내부 함수). 호출자가 쓰기 트랜잭션을 연다.
 
-    예약 접두사 id 점검과 운영 잠금은 #811 V1의 설치 명령이 맡는다. ``packs.member_gen``은 넣지
-    않는다(#809 계약 17절).
+    예약 접두사 id 점검과 운영 잠금은 #811 V1의 설치 명령이 맡는다. ``packs.member_gen``이 없으면
+    더한다(#809 계약 9.2절, #811 6.2절 4번). 판본 팩 이동이 원천과 대상 팩의 값을 올린다(#808 U3).
     """
     if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
         raise RuntimeError("version schema requires PRAGMA foreign_keys=ON")
     state = schema_state(conn)
-    if state == VersionSchemaState.INSTALLED:
-        return
     if state == VersionSchemaState.PARTIAL:
         raise RuntimeError("version schema is partially installed")
+    if not has_member_gen(conn):
+        conn.execute(MEMBER_GEN_DDL)
+    if state == VersionSchemaState.INSTALLED:
+        return
     for ddl in TABLE_DDL:
         conn.execute(ddl)
     for ddl in INDEX_DDL:

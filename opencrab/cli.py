@@ -1342,7 +1342,7 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
 
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
-    from opencrab.pack.move import MoveNodes, validate_selection
+    from opencrab.pack.move import LOCATOR_NOTICE, MoveNodes, validate_selection
 
     replay = resume or reverse
     selection = (source is not None or target is not None or node_ids or node_ids_file is not None
@@ -1393,7 +1393,11 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
                               where=where, with_neighbors=with_neighbors, batch_rows=batch_rows)
             result = {"mode": "apply" if apply_changes else "dry_run", "from": source, "to": target,
                       "selected": plan["selected"], "expanded": plan["expanded"], "rows": len(plan["entries"]),
+                      "logical_targets": plan["logical_targets"],
+                      "locators_invalidated": plan["locators_invalidated"],
                       "blocked": [], "conflicts": [], "verified": False}
+            if plan["locators_invalidated"]:
+                result["locator_notice"] = LOCATOR_NOTICE
             if apply_changes:
                 result.update(mover.apply(plan, manifest=manifest, backup_to=backup_to,
                                          on_manifest=lambda receipt: click.echo(json.dumps(receipt), err=True)))

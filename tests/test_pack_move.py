@@ -395,6 +395,8 @@ def test_cli_real_root_backup_apply_and_reverse(tmp_path, monkeypatch):
         assert absent.exit_code == 1 and "invalid_node_selection" in absent.output
         dry = runner.invoke(main, args)
         assert dry.exit_code == 0, dry.output
+        dry_result = json.loads(dry.output)
+        assert dry_result["logical_targets"] == 0 and isinstance(dry_result["locators_invalidated"], bool)
         manifest = tmp_path / "manifest.json"
         (tmp_path / "backups").mkdir()
         (tmp_path / "reverse-backups").mkdir()
