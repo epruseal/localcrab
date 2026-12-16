@@ -91,11 +91,14 @@ def graph_nodes_axis(graph: Any, pack_id: str) -> dict[str, Any]:
     ``count_exported_nodes_scoped`` (issue #147's scope-safe predicate).
     NEVER ``count_exported_nodes(pack_id=...)`` -- that also matches
     ``source``/``source_id``, which would silently widen this axis past
-    the strict-ownership contract #407's design requires."""
+    the strict-ownership contract #407's design requires.
+
+    ``include_revisions=True`` (#841): the listing count leaves revision
+    nodes out (#809 10.1), but this axis is the exact row count of the pack."""
     if not hasattr(graph, "count_exported_nodes_scoped"):
         return _axis("not_applicable", None)
     try:
-        return _axis("known", int(graph.count_exported_nodes_scoped([pack_id])))
+        return _axis("known", int(graph.count_exported_nodes_scoped([pack_id], include_revisions=True)))
     except Exception as exc:  # noqa: BLE001 -- unavailable/connection failure -> unknown, never 0
         logger.debug("graph_nodes_axis(%s): count failed: %s", pack_id, exc)
         return _axis("unknown", None)
@@ -105,11 +108,12 @@ def graph_edges_axis(graph: Any, pack_id: str) -> dict[str, Any]:
     """Strict AND-rule exact count (both endpoints' pack_id in scope AND
     the edge's own pack_id, if any, in scope), via
     ``count_exported_edges_scoped`` (added for #407, mirrors
-    ``export_edges_scoped``'s predicate)."""
+    ``export_edges_scoped``'s predicate). ``include_revisions=True`` keeps
+    revision content edges in this exact count (#841)."""
     if not hasattr(graph, "count_exported_edges_scoped"):
         return _axis("not_applicable", None)
     try:
-        return _axis("known", int(graph.count_exported_edges_scoped([pack_id])))
+        return _axis("known", int(graph.count_exported_edges_scoped([pack_id], include_revisions=True)))
     except Exception as exc:  # noqa: BLE001 -- unavailable/connection failure -> unknown, never 0
         logger.debug("graph_edges_axis(%s): count failed: %s", pack_id, exc)
         return _axis("unknown", None)

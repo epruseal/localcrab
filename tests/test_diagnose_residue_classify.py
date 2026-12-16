@@ -76,7 +76,8 @@ class _RealShaped:
     the test that uses it fails -- found via mutation testing (#407)."""
 
     def __init__(self, method_name: str, value: int) -> None:
-        setattr(self, method_name, lambda pack_ids: value)
+        # ``**_kw``: the graph axes pass ``include_revisions=True`` (#841).
+        setattr(self, method_name, lambda pack_ids, **_kw: value)
 
 
 @pytest.mark.parametrize(
@@ -361,10 +362,10 @@ class _DistinctGraph:
     the ``"graph_nodes"`` key) produces a mismatched count instead of
     slipping through unnoticed."""
 
-    def count_exported_nodes_scoped(self, pack_ids):
+    def count_exported_nodes_scoped(self, pack_ids, *, include_revisions=False):
         return 10
 
-    def count_exported_edges_scoped(self, pack_ids):
+    def count_exported_edges_scoped(self, pack_ids, *, include_revisions=False):
         return 20
 
 

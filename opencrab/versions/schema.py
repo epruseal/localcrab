@@ -17,8 +17,30 @@ from functools import lru_cache
 
 from opencrab.versions.read_sql import SQLITE_READ_INDEX_DDL
 
-RESERVED_PREFIXES = ("ver:", "vrev:", "evt:")
+# 개정본 노드 id의 접두사. 기존 열거 읽기는 이 접두사로 개정본 노드와 그 엣지를 뺀다(#809 Q-09, 10.1절).
+CONTENT_PREFIX = "vrev:"
+RESERVED_PREFIXES = ("ver:", CONTENT_PREFIX, "evt:")
 MIN_US = -(2 ** 63)
+
+
+def is_content_id(value: object) -> bool:
+    """개정본 노드 id이면 참이다(#808 계약 W-07의 예약 접두사)."""
+    return isinstance(value, str) and value.startswith(CONTENT_PREFIX)
+
+
+def content_sql(col: str, *, negate: bool = False) -> str:
+    """``col``이 개정본 노드 id라는 SQL 조건. ``negate``면 아니라는 조건이다(#809 10.1절).
+
+    SQLite와 PostgreSQL에서 같은 바이트 비교다. ``LIKE``는 쓰지 않는다. SQLite의 ``LIKE``는 ASCII
+    대소문자를 무시하기 때문이다. ``col``은 NOT NULL 열이어야 한다.
+    """
+    op = "<>" if negate else "="
+    return f"substr({col}, 1, {len(CONTENT_PREFIX)}) {op} '{CONTENT_PREFIX}'"
+
+
+def not_content_sql(col: str) -> str:
+    """``col``이 개정본 노드 id가 아니라는 SQL 조건. 기존 열거 읽기의 제외 조건이다(#809 10.1절)."""
+    return content_sql(col, negate=True)
 
 # FK 삭제 순서(#807 모델 10.3절)와 같은 표 순서다.
 DELETE_ORDER = (

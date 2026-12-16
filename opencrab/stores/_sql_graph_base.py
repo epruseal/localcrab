@@ -176,8 +176,13 @@ from opencrab.stores._sql_dialect import (
     json_valid_expr,
     sqlite_json5_valid_supported,
 )
+from opencrab.versions.schema import CONTENT_PREFIX, is_content_id, not_content_sql
 
 logger = logging.getLogger(__name__)
+
+# Upper bound of the revision id range on a BINARY text key: every id that
+# starts with CONTENT_PREFIX is >= CONTENT_PREFIX and < this value (#809 10.1).
+_CONTENT_PREFIX_END = CONTENT_PREFIX[:-1] + chr(ord(CONTENT_PREFIX[-1]) + 1)
 
 # ---------------------------------------------------------------------------
 # One dialect-neutral schema spec for the two graph-store tables. Column-by-
@@ -2804,7 +2809,11 @@ class _SqlGraphStoreBase(abc.ABC):
         "other" endpoint — so ``LIMIT :cap`` applies AFTER filtering, not
         before (issue #62, and issue #52 for the space leg). Unlike
         ``pack_id`` (a JSON property), ``space_id`` is a real column, so no
-        JSON extraction helper is needed — a plain ``IN`` clause suffices."""
+        JSON extraction helper is needed — a plain ``IN`` clause suffices.
+
+        #809 10.1: an edge whose other endpoint is a revision node
+        (``vrev:``) is dropped in SQL, ahead of ``LIMIT``, on both branches.
+        ``find_neighbors`` refuses a revision anchor before this runs."""
         edges = self._table("graph_edges")
         anchor_col = "from_id" if out else "to_id"
         other_type_col = "to_type" if out else "from_type"
@@ -2813,7 +2822,7 @@ class _SqlGraphStoreBase(abc.ABC):
         if pack_set is None and space_set is None:
             sql = (
                 f"SELECT {other_type_col}, {other_id_col}, relation, properties"
-                f" FROM {edges} WHERE {anchor_col}=:nid LIMIT :cap"
+                f" FROM {edges} WHERE {anchor_col}=:nid AND {not_content_sql(other_id_col)} LIMIT :cap"
             )
             return self._fetch_all(sql, {"nid": node_id, "cap": cap})
 
@@ -2835,7 +2844,7 @@ class _SqlGraphStoreBase(abc.ABC):
             f"SELECT e.{other_type_col}, e.{other_id_col}, e.relation, e.properties"
             f" FROM {edges} e"
             f" JOIN {nodes} n ON n.node_type=e.{other_type_col} AND n.node_id=e.{other_id_col}"
-            f" WHERE e.{anchor_col}=:nid AND {extra_where}"
+            f" WHERE e.{anchor_col}=:nid AND {not_content_sql('e.' + other_id_col)} AND {extra_where}"
             f" LIMIT :cap"
         )
         return self._fetch_all(sql, params)
@@ -2996,6 +3005,11 @@ class _SqlGraphStoreBase(abc.ABC):
         JSON property. No "include unspaced" escape hatch, matching the
         BM25/vector legs' strict semantics."""
         self._require_available()
+        # #809 10.1: a revision node is not a neighbour and not an anchor.
+        # Its edges carry version content, which only the version read tool
+        # reads with a time condition.
+        if is_content_id(node_id):
+            return []
         # issue #147 §3.4(a): `pack_ids=[]` must NOT collapse into `pack_set
         # = None` ("no filter") the way `set(pack_ids) if pack_ids else
         # None` did -- that collapse is exactly what let a principal with
@@ -3096,8 +3110,13 @@ class _SqlGraphStoreBase(abc.ABC):
         start node has no path from it, a corrupted edge is never
         traversed, and a corrupted destination/intermediate node is never
         enqueued or matched.
+
+        #809 10.1: a path never starts at, passes through or ends at a
+        revision node (``vrev:``), same rule as ``find_neighbors``.
         """
         self._require_available()
+        if is_content_id(from_id):
+            return []
         nodes = self._table("graph_nodes")
         table = self._table("graph_edges")
         start_row = self._fetch_one(f"SELECT properties FROM {nodes} WHERE node_id=:nid", {"nid": from_id})
@@ -3113,7 +3132,10 @@ class _SqlGraphStoreBase(abc.ABC):
             if len(path) >= max_depth:
                 continue
 
-            sql = f"SELECT to_type, to_id, relation, properties FROM {table} WHERE from_id=:fid"
+            sql = (
+                f"SELECT to_type, to_id, relation, properties FROM {table}"
+                f" WHERE from_id=:fid AND {not_content_sql('to_id')}"
+            )
             rows = self._fetch_all(sql, {"fid": current_id})
             for to_type, nid, rel, raw_edge_props in rows:
                 _edge_props, edge_corrupted = decode_properties(raw_edge_props)
@@ -3422,7 +3444,8 @@ class _SqlGraphStoreBase(abc.ABC):
                 sample_description = anchor[1] if anchor else None
                 if sample_title is None:
                     found = self._fetch_one(
-                        f"SELECT MAX({src_title}) FROM {table} INDEXED BY {idx} WHERE {key} = :p",  # noqa: S608
+                        f"SELECT MAX({src_title}) FROM {table} INDEXED BY {idx}"  # noqa: S608
+                        f" WHERE {key} = :p AND {not_content_sql('node_id')}",
                         {"p": value},
                     )
                     sample_title = found[0] if found else None
@@ -3437,7 +3460,7 @@ class _SqlGraphStoreBase(abc.ABC):
                 f"""
                 SELECT {pid}, COUNT(*),
                     COALESCE(MAX(CASE WHEN node_id = 'dataset:' || ({pid}) THEN {title} END),
-                             MAX({src_title}), ''),
+                             MAX(CASE WHEN {not_content_sql('node_id')} THEN {src_title} END), ''),
                     COALESCE(MAX(CASE WHEN node_id = 'dataset:' || ({pid}) THEN {desc} END), '')
                 FROM {table} INDEXED BY {idx}
                 WHERE {key} = :p AND {pid} IS NOT NULL
@@ -3467,7 +3490,12 @@ class _SqlGraphStoreBase(abc.ABC):
         keys when ``_pack_index_reads_exact()`` allows it (see
         ``_list_packs_index_only``). A malformed JSON row makes that path
         raise; this method then runs the guarded SQL once (issue #415). All
-        statements of one call read one snapshot."""
+        statements of one call read one snapshot.
+
+        #809 10.1 (#841): ``node_count`` counts every row the pack owns,
+        revision nodes too, because it is the pack size. The
+        ``source_package_title`` fallback skips revision nodes, because
+        their properties are version content and not the pack's title."""
         self._require_available()
         if self._dialect.name != "sqlite":
             return self._list_packs_guarded(min_nodes)
@@ -3511,7 +3539,9 @@ class _SqlGraphStoreBase(abc.ABC):
                     -- throws on the raw jsonb concat. SQLite's json_extract(...)
                     -- is a function call, so the extra parens are a no-op there.
                     MAX(CASE WHEN node_id = 'dataset:' || ({pid}) THEN {title} END),
-                    MAX({src_title}),
+                    -- #809 10.1: a revision node's properties are version
+                    -- content; they never stand in as the pack title.
+                    MAX(CASE WHEN {not_content_sql('node_id')} THEN {src_title} END),
                     ''
                 ) AS sample_title,
                 COALESCE(
@@ -3712,6 +3742,10 @@ class _SqlGraphStoreBase(abc.ABC):
         read nothing is not a reason to touch the store), matching every
         other ``*_scoped`` method's contract in this file. ``limit <= 0``
         -> ``[]``, same rule ``export_nodes`` already applies (issue #120).
+
+        #809 10.1: revision nodes (``vrev:``) are not listed. The condition
+        sits next to the scope condition, ahead of ``LIMIT``, and
+        ``count_exported_nodes_scoped`` applies the same one.
         """
         self._require_available()
         if not pack_ids or limit <= 0:
@@ -3725,7 +3759,7 @@ class _SqlGraphStoreBase(abc.ABC):
         # reimplemented in Python.
         def build(safe: bool) -> tuple[str, dict[str, Any]]:
             where_sql, transform = self._scoped_node_where("properties", "sc_packs", safe=safe)
-            where_parts = [where_sql]
+            where_parts = [where_sql, not_content_sql("node_id")]
             params: dict[str, Any] = {"sc_packs": transform(packs_sorted)}
             if space:
                 where_parts.append("space_id = :space")
@@ -3752,7 +3786,7 @@ class _SqlGraphStoreBase(abc.ABC):
         return results
 
     def count_exported_nodes_scoped(
-        self, pack_ids: list[str], space: str | None = None
+        self, pack_ids: list[str], space: str | None = None, *, include_revisions: bool = False
     ) -> int:
         """Exact ``COUNT(*)`` counterpart to ``export_nodes_scoped``, same
         predicate, no LIMIT (issue #54's "total must not be capped by a
@@ -3768,12 +3802,19 @@ class _SqlGraphStoreBase(abc.ABC):
         empty string is the one scope value whose rows the clause rejects,
         so it is removed from the scope. The page query
         (``export_nodes_scoped``) keeps ``_scoped_node_where`` unchanged.
-        The retry after a malformed JSON error is the guarded SQL."""
+        The retry after a malformed JSON error is the guarded SQL.
+
+        #809 10.1: revision nodes (``vrev:``) are not counted, so ``total``
+        matches the ``export_nodes_scoped`` rows. ``include_revisions=True``
+        counts every row of the scope. Only the residue diagnosis (#407)
+        asks for that, because its axes are exact per-pack row counts."""
         self._require_available()
         if not pack_ids:
             return 0
         if self._dialect.name != "sqlite":
-            return self._count_exported_nodes_scoped(sorted(set(pack_ids)), space, index_only=False)
+            return self._count_exported_nodes_scoped(
+                sorted(set(pack_ids)), space, index_only=False, include_revisions=include_revisions
+            )
         # The gate and the count read one snapshot (see _sqlite_read_snapshot).
         with self._sqlite_read_snapshot():
             index_only = self._pack_index_reads_exact()
@@ -3782,10 +3823,12 @@ class _SqlGraphStoreBase(abc.ABC):
                 packs_sorted = [p for p in packs_sorted if p != ""]
                 if not packs_sorted:
                     return 0
-            return self._count_exported_nodes_scoped(packs_sorted, space, index_only=index_only)
+            return self._count_exported_nodes_scoped(
+                packs_sorted, space, index_only=index_only, include_revisions=include_revisions
+            )
 
     def _count_exported_nodes_scoped(
-        self, packs_sorted: list[str], space: str | None, *, index_only: bool
+        self, packs_sorted: list[str], space: str | None, *, index_only: bool, include_revisions: bool
     ) -> int:
         table = self._table("graph_nodes")
 
@@ -3802,9 +3845,26 @@ class _SqlGraphStoreBase(abc.ABC):
                     source = table
                     frag = f"{frag} AND space_id = :space"
                     params["space"] = space
-                return f"SELECT COUNT(*) FROM {source} WHERE {frag}", params  # noqa: S608
+                if include_revisions:
+                    return f"SELECT COUNT(*) FROM {source} WHERE {frag}", params  # noqa: S608
+                # #809 10.1: the index-only count reads no table row, so it
+                # cannot test node_id there. It subtracts the revision nodes
+                # (vrev:) of the same scope instead. Their rowids come from
+                # one range of the unique node_id index (BINARY order, so the
+                # range is exactly the prefix), and the scope test stays on
+                # the pack index. Both counts read indexes only, in one
+                # statement and so one snapshot. With no version rows the
+                # range is empty.
+                revisions = (
+                    f"SELECT COUNT(*) FROM {source} WHERE {frag} AND rowid IN"
+                    f" (SELECT rowid FROM {table} WHERE node_id >= :rev_lo AND node_id < :rev_hi)"
+                )
+                params["rev_lo"] = CONTENT_PREFIX
+                params["rev_hi"] = _CONTENT_PREFIX_END
+                sql = f"SELECT (SELECT COUNT(*) FROM {source} WHERE {frag}) - ({revisions})"  # noqa: S608
+                return sql, params
             where_sql, transform = self._scoped_node_where("properties", "sc_packs", safe=safe)
-            where_parts = [where_sql]
+            where_parts = [where_sql] if include_revisions else [where_sql, not_content_sql("node_id")]
             params: dict[str, Any] = {"sc_packs": transform(packs_sorted)}
             if space:
                 where_parts.append("space_id = :space")
@@ -3837,7 +3897,11 @@ class _SqlGraphStoreBase(abc.ABC):
         valid with named params, mirrors ``_pack_where``'s same trick).
 
         Empty ``pack_ids`` -> ``[]`` without querying. ``limit <= 0`` ->
-        ``[]``, matching ``export_edges``' contract."""
+        ``[]``, matching ``export_edges``' contract.
+
+        #809 10.1: an edge with a revision node (``vrev:``) at either end is
+        not listed, ahead of ``LIMIT``. ``count_exported_edges_scoped``
+        applies the same condition."""
         self._require_available()
         if not pack_ids or limit <= 0:
             return []
@@ -3866,6 +3930,7 @@ class _SqlGraphStoreBase(abc.ABC):
                 JOIN {nodes} a ON e.from_type=a.node_type AND e.from_id=a.node_id
                 JOIN {nodes} b ON e.to_type=b.node_type   AND e.to_id=b.node_id
                 WHERE {a_where} AND {b_where} AND {edge_cond}
+                  AND {not_content_sql("e.from_id")} AND {not_content_sql("e.to_id")}
                 LIMIT :lim
             """
             params = {"sc_packs": transform(packs_sorted), "lim": limit}
@@ -3887,19 +3952,27 @@ class _SqlGraphStoreBase(abc.ABC):
             results.append(entry)
         return results
 
-    def count_exported_edges_scoped(self, pack_ids: list[str]) -> int:
+    def count_exported_edges_scoped(self, pack_ids: list[str], *, include_revisions: bool = False) -> int:
         """Exact ``COUNT(*)`` counterpart to ``export_edges_scoped``, same
         AND predicate (both endpoints' pack_id in scope, AND the edge's own
         pack_id -- if any -- also in scope), no LIMIT. Empty ``pack_ids`` ->
         ``0`` without querying. Built from the same ``_scoped_node_where``
         predicate as ``export_edges_scoped`` -- only the SELECT list and the
-        LIMIT clause differ."""
+        LIMIT clause differ.
+
+        #809 10.1: an edge with a revision endpoint is not counted.
+        ``include_revisions=True`` counts it, for the residue diagnosis
+        (#407) only."""
         self._require_available()
         if not pack_ids:
             return 0
         nodes = self._table("graph_nodes")
         edges = self._table("graph_edges")
         packs_sorted = sorted(set(pack_ids))
+        revision_cond = (
+            "" if include_revisions
+            else f"AND {not_content_sql('e.from_id')} AND {not_content_sql('e.to_id')}"
+        )
 
         def build(safe: bool) -> tuple[str, dict[str, Any]]:
             a_where, transform = self._scoped_node_where("a.properties", "sc_packs", safe=safe)
@@ -3918,6 +3991,7 @@ class _SqlGraphStoreBase(abc.ABC):
                 JOIN {nodes} a ON e.from_type=a.node_type AND e.from_id=a.node_id
                 JOIN {nodes} b ON e.to_type=b.node_type   AND e.to_id=b.node_id
                 WHERE {a_where} AND {b_where} AND {edge_cond}
+                  {revision_cond}
             """  # noqa: S608
             params = {"sc_packs": transform(packs_sorted)}
             return sql, params
@@ -3987,9 +4061,12 @@ class _SqlGraphStoreBase(abc.ABC):
         Edge rule matches ``export_edges_scoped``: both endpoints in scope,
         and the edge's own pack_id either absent or in scope. Empty
         ``pack_ids`` or ``relations`` returns ``[]`` without querying.
+
+        #809 10.1: a revision node (``vrev:``) is neither an anchor nor a
+        result. The other-endpoint condition runs ahead of ``LIMIT``.
         """
         self._require_available()
-        if not relations or not pack_ids or limit <= 0:
+        if not relations or not pack_ids or limit <= 0 or is_content_id(node_id):
             return []
         edges = self._table("graph_edges")
         nodes = self._table("graph_nodes")
@@ -4019,6 +4096,7 @@ class _SqlGraphStoreBase(abc.ABC):
                     f" JOIN {nodes} anchor ON anchor.node_type=e.{anchor_type} AND anchor.node_id=e.{anchor_col}"
                     f" JOIN {nodes} other ON other.node_type=e.{other_type} AND other.node_id=e.{other_col}"
                     f" WHERE e.{anchor_col}=:nid AND e.relation IN ({placeholders})"
+                    f" AND {not_content_sql('e.' + other_col)}"
                     f" AND {anchor_where} AND {other_where} AND {edge_cond} LIMIT :lim"
                 )
                 params = {
@@ -4092,8 +4170,10 @@ class _SqlGraphStoreBase(abc.ABC):
         direction: str = "out",
         limit: int = 20,
     ) -> list[dict[str, Any]]:
+        """Unscoped relation lookup. #809 10.1: a revision node (``vrev:``)
+        is neither an anchor nor a result, same as the scoped form."""
         self._require_available()
-        if not relations or limit <= 0:
+        if not relations or limit <= 0 or is_content_id(node_id):
             return []
         table = self._table("graph_edges")
         nodes = self._table("graph_nodes")
@@ -4105,7 +4185,8 @@ class _SqlGraphStoreBase(abc.ABC):
                 f"SELECT e.to_type, e.to_id, e.relation, e.properties AS edge_props,"
                 f" anchor.properties AS anchor_props FROM {table} e"
                 f" LEFT JOIN {nodes} anchor ON anchor.node_type=e.from_type AND anchor.node_id=e.from_id"
-                f" WHERE e.from_id=:nid AND e.relation IN ({placeholders}) LIMIT :lim"
+                f" WHERE e.from_id=:nid AND e.relation IN ({placeholders})"
+                f" AND {not_content_sql('e.to_id')} LIMIT :lim"
             )
             rows = self._fetch_all(sql, {"nid": node_id, "lim": limit, **rel_params})
             for to_type, to_id, relation, edge_props_raw, anchor_props_raw in rows:
@@ -4160,7 +4241,8 @@ class _SqlGraphStoreBase(abc.ABC):
                     f"SELECT e.from_type, e.from_id, e.relation, e.properties AS edge_props,"
                     f" anchor.properties AS anchor_props FROM {table} e"
                     f" LEFT JOIN {nodes} anchor ON anchor.node_type=e.to_type AND anchor.node_id=e.to_id"
-                    f" WHERE e.to_id=:nid AND e.relation IN ({placeholders}) LIMIT :lim"
+                    f" WHERE e.to_id=:nid AND e.relation IN ({placeholders})"
+                    f" AND {not_content_sql('e.from_id')} LIMIT :lim"
                 )
                 rows = self._fetch_all(sql, {"nid": node_id, "lim": remaining, **rel_params})
                 for from_type, from_id, relation, edge_props_raw, anchor_props_raw in rows:

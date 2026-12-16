@@ -1135,3 +1135,36 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ```bash
 .venv/bin/pytest tests/test_query_result_caps.py -q
 ```
+
+## 12. 기존 읽기의 판본 행 제외 (#841)
+
+판본 쓰기(#839)는 개정본 노드(`vrev:`)와 개정본의 내용 엣지를 일반
+`graph_nodes`, `graph_edges` 행으로 쓴다. 시간 조건이 없는 기존 읽기는 이 행을
+내지 않는다(#809 설계 10.1절). 시간 조건으로 판본을 고르는 읽기는 판본 읽기
+도구(#840)의 몫이다.
+
+- 판정은 id 접두사 `vrev:` 하나다. SQL 조건은
+  `opencrab/versions/schema.py`의 `not_content_sql`이고, SQLite와 PostgreSQL에서
+  같은 바이트 비교다. 판본 표를 조인하지 않으므로 판본 행이 없는 저장소의 결과와
+  비용은 바뀌지 않는다.
+- 개정본을 빼는 읽기: 노드 목록과 개수(`export_nodes_scoped`,
+  `count_exported_nodes_scoped`), 엣지 목록과 개수(`export_edges_scoped`,
+  `count_exported_edges_scoped`), 이웃 확장(`find_neighbors`), 관계 조회
+  (`find_by_relations_scoped`, `find_by_relations`), 경로(`find_path`). 조건은 범위
+  조건과 같은 자리, 곧 `LIMIT`과 개수 세기 앞이다. 엣지는 끝점 하나라도 개정본이면
+  빠진다. 개정본 앵커는 빈 결과다. 범위 목록을 쓰는 팩 내보내기와 REST 그래프
+  보기도 개정본을 내지 않는다.
+- 논리 대상 노드와 사건 대상(`evt:`)은 지금처럼 나온다.
+- 잔여 진단(#407)의 그래프 축은 `include_revisions=True`로 팩의 모든 행을 센다.
+- `list_packs`의 `node_count`는 팩 크기이므로 모든 행을 센다. 대체 제목
+  (`source_package_title`)은 개정본 노드에서 가져오지 않는다.
+- 키워드 검색 `search_nodes`의 시간 조건은 #810이 정한다.
+- 그래프 저장소 함수의 분류 목록은 `tests/test_graph_read_inventory.py`가 소스에서
+  수집해 대조한다. 분류 없는 새 읽기 함수가 생기면 시험이 실패한다.
+
+### 재현 명령
+
+```bash
+.venv/bin/pytest tests/test_graph_read_inventory.py tests/test_versions_read_exclusion.py \
+  tests/test_versions_read_exclusion_dialects.py -q
+```

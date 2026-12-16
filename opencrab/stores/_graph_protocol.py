@@ -888,12 +888,16 @@ class GraphStoreExtended(Protocol):
         ...
 
     def count_exported_nodes_scoped(
-        self, pack_ids: list[str], space: str | None = None
+        self, pack_ids: list[str], space: str | None = None, *, include_revisions: bool = False
     ) -> int:
         """Exact ``COUNT`` counterpart to ``export_nodes_scoped``, same
         predicate, unbounded by any LIMIT (issue #54's reasoning, applied
         to the scoped predicate). Empty ``pack_ids`` -> ``0`` without
         querying.
+
+        #809 10.1: revision nodes (``vrev:``) are not counted, the same
+        as ``export_nodes_scoped``. ``include_revisions=True`` counts
+        them; only the residue diagnosis (#407) passes it.
         """
         ...
 
@@ -914,7 +918,7 @@ class GraphStoreExtended(Protocol):
         """
         ...
 
-    def count_exported_edges_scoped(self, pack_ids: list[str]) -> int:
+    def count_exported_edges_scoped(self, pack_ids: list[str], *, include_revisions: bool = False) -> int:
         """Exact ``COUNT`` counterpart to ``export_edges_scoped``, same AND
         predicate (both endpoints' ``pack_id`` in ``pack_ids``, AND the
         edge's own ``pack_id`` -- if any -- also in ``pack_ids``), unbounded
