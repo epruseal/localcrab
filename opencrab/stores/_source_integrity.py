@@ -322,3 +322,59 @@ def validate_source_row_payload(
     if not isinstance(state_kind, str) or state_kind not in {"complete", "legacy_absent"}:
         return None
     return source_id, pack_id, text, digest
+
+
+def source_range_from_record(
+    record: Any,
+    locator: Mapping[str, str],
+    scope: Any,
+    offset_bytes: int,
+    length_bytes: int,
+) -> dict[str, Any]:
+    """Judge one exact scoped source row and cut one UTF-8 byte range.
+
+    ``ontology_get_source_range`` and ``opencrab versions verify`` share this
+    judgment (#811 8.4). ``locator`` is already shape-checked, and the two
+    integers are already range-checked. The result is the range object
+    without the response size cap, or an error object whose ``error`` is
+    ``source_not_found``, ``full_text_unavailable``, ``stale_source_locator``
+    or ``invalid_source_range``.
+    """
+    if not isinstance(record, Mapping):
+        return {"error": "source_not_found"}
+    metadata = record.get("metadata")
+    if not isinstance(metadata, Mapping) or metadata.get("pack_id") != locator["pack_id"]:
+        return {"error": "source_not_found"}
+    validated = validate_source_row_payload(
+        record,
+        permitted_packs=set(scope) & {locator["pack_id"]},
+        expected_source_id=locator["source_id"],
+    )
+    if validated is None:
+        return {"error": "full_text_unavailable"}
+    source_id, _pack_id, text, digest = validated
+    if digest != locator["source_digest"]:
+        return {"error": "stale_source_locator"}
+    raw = text.encode("utf-8")
+    if offset_bytes >= len(raw):
+        return {"error": "invalid_source_range"}
+    end = min(len(raw), offset_bytes + length_bytes)
+    if raw[offset_bytes] & 0xC0 == 0x80 or (end < len(raw) and raw[end] & 0xC0 == 0x80):
+        return {"error": "invalid_source_range"}
+    try:
+        chunk = raw[offset_bytes:end].decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        return {"error": "invalid_source_range"}
+    if not chunk:
+        return {"error": "invalid_source_range"}
+    response: dict[str, Any] = {
+        "source_id": source_id,
+        "offset_bytes": offset_bytes,
+        "length_bytes": len(raw[offset_bytes:end]),
+        "total_bytes": len(raw),
+        "source_digest": digest,
+        "text": chunk,
+    }
+    if end < len(raw):
+        response["next_offset_bytes"] = end
+    return response

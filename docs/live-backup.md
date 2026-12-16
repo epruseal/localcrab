@@ -146,6 +146,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 - 이 변경 이전에 만든 세트에는 이 보장이 없다. 새 세트는 매니페스트의 `lock.billing_lock_wait_seconds`가 있어 구별된다. 이 값은 `billing.db.lock`을 얻는 데 쓴 시간이며 진단용이다. 세트 안 이벤트가 완전하다는 것도 쓰기 주체가 잠금을 지켰다는 것도 알려 주지 않는다.
 - 복원은 서비스를 멈춘 뒤에 한다. 서비스가 멈췄는지는 운영자가 확인한다. `single_restore --apply`가 독점 수명 잠금을 얻었다는 사실은 서비스가 멈췄다는 증거가 아니다. 복원은 롤백 지점 뒤에 받은 쓰기를 지운다.
 - 복원은 `python -m opencrab.stores.single_restore <세트 디렉터리> [--apply]`다. 기본은 dry-run이다. 순서와 보존 이름 규칙은 `docs/issue-671-single-db-conversion.md`의 7.4절에 있다. 위 일반 복원 절차는 단일 root에 쓰지 않는다.
+- 세트의 `single.db`에 판본 표가 있으면 복원은 게시 전에 임시 사본의 판본 기록선 `epoch`를 새 값으로 바꾼다(S2b, `docs/issue-811-time-migration.md` 8.1절). 그래서 게시된 파일은 세트와 바이트가 다르다. 복원 전에 받은 `(epoch, known_seq)` 경계는 `epoch_mismatch`, 커서는 `cursor_stale`로 거부된다. 같음 판정은 `opencrab versions verify --file <세트>/single.db`와 복원 뒤 `opencrab versions verify`의 `digest`를 비교한다. 판본 표가 없는 세트는 이 단계를 건너뛰고 예전과 같이 게시한다.
 
 ## 문제 해결
 

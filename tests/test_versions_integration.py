@@ -820,19 +820,30 @@ def test_wt21_index_rebuild_commands_do_not_touch_version_rows(env):
 
 
 def test_external_entry_is_not_opened():
-    """쓰기 입구(S-10)는 닫혀 있다. 외부 입구가 참조할 수 있는 판본 모듈은 읽기 쪽(#840 R1)뿐이다."""
+    """쓰기 입구(S-10)는 닫혀 있다. 외부 입구가 참조할 수 있는 판본 모듈은 읽기 쪽(#840 R1)뿐이다.
+
+    CLI만 운영 명령 모듈(``admin``: #811 V1의 install, verify, rotate-epoch)을 더 참조한다. 그 모듈은 판본
+    쓰기 함수를 부르지 않는다. 그래서 판본 쓰기 입구는 여전히 닫혀 있다.
+    """
     import re
 
     read_side = {"read", "read_args", "coords"}
+    operator = {"admin"}
     roots = [REPO / "opencrab" / "mcp", REPO / "opencrab" / "cli.py", REPO / "apps"]
     for root in roots:
         files = [root] if root.is_file() else sorted(root.rglob("*.py")) if root.exists() else []
         for path in files:
             text = path.read_text(encoding="utf-8")
             assert "record_versions" not in text, path
+            allowed = read_side | operator if path == REPO / "opencrab" / "cli.py" else read_side
             for m in re.finditer(r"opencrab\.versions(?:\.(\w+))?(?: import ([\w, ]+))?", text):
                 names = {m.group(1)} if m.group(1) else {n.strip() for n in (m.group(2) or "").split(",")}
-                assert names and names <= read_side, (path, m.group(0))
+                assert names and names <= allowed, (path, m.group(0))
+    admin_text = (REPO / "opencrab" / "versions" / "admin.py").read_text(encoding="utf-8")
+    assert "record_versions" not in admin_text
+    for m in re.finditer(r"opencrab\.versions(?:\.(\w+))?(?: import ([\w, ]+))?", admin_text):
+        names = {m.group(1)} if m.group(1) else {n.strip() for n in (m.group(2) or "").split(",")}
+        assert "write" not in names, m.group(0)
 
 
 # --- 판정과 시간 해석의 참조 대조 ------------------------------------------------------------

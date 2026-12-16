@@ -26,6 +26,8 @@ class Reader:
         self.tags: list[str] = []
         self.member_gen = False
         self.incarnation = False
+        # 낸 행의 정렬 키를 받는 목록. ``versions verify --as``만 채운다(#811 8.4절). 응답은 바뀌지 않는다.
+        self.key_sink: list[list[Any]] | None = None
 
     # -- 방언 -------------------------------------------------------------
     @property
