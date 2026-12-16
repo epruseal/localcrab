@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 
 import pytest
 
@@ -392,3 +393,127 @@ def test_it15_mcp_pack_fork_before_and_after_restart(env):
         assert len(resp["items"]) >= 2
         assert env.violations() == {}
         env.reopen()
+
+
+# --- 실패 주입: 원본 불변, 실패한 단위의 완전 되돌림, partial 대상의 회수 ------------------------------
+
+
+def source_state(env, pack):
+    """원본 팩의 구성 행 전체. 실패한 fork 전후로 같아야 한다."""
+    conn = env.conn
+    return {
+        "rows": pack_rows(env, pack),
+        "nodes": conn.execute("SELECT node_id, node_type, properties FROM graph_nodes WHERE "
+                              "json_extract(properties, '$.pack_id') = ? ORDER BY node_id", (pack,)).fetchall(),
+        "edges": conn.execute("SELECT from_id, relation, to_id, properties FROM graph_edges WHERE "
+                              "json_extract(properties, '$.pack_id') = ? ORDER BY from_id, relation, to_id",
+                              (pack,)).fetchall(),
+        "sources": conn.execute("SELECT source_id, text, metadata FROM doc_sources WHERE "
+                                "json_extract(metadata, '$.pack_id') = ? ORDER BY source_id", (pack,)).fetchall(),
+        "vectors": conn.execute(f"SELECT node_id, embedding FROM {env.vec._table} WHERE pack_id = ? "  # noqa: S608
+                                "ORDER BY node_id", (pack,)).fetchall(),
+        "states": conn.execute("SELECT s.version_id, s.recorded_from_seq, s.recorded_to_seq, s.state_digest "
+                               "FROM version_states s JOIN versions v ON v.version_id = s.version_id "
+                               "WHERE v.pack_id = ? ORDER BY 1, 2", (pack,)).fetchall(),
+    }
+
+
+def plain_pack_with_source(env, pack):
+    from opencrab.ontology.query import HybridQuery
+    from opencrab.pack.source_writer import write_source
+
+    builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
+    hybrid = HybridQuery(env.vec, env.graph, doc_store=env.docs)
+    with principal_scope(env.principal):
+        for i in range(2):
+            builder.add_node(space="resource", node_type="Document", node_id=f"{pack}-n{i}",
+                             properties={"title": f"doc {i}"}, pack_id=pack)
+        builder.add_edge("resource", f"{pack}-n0", "cites", "resource", f"{pack}-n1", pack_id=pack)
+        write_source(env.sql, hybrid, env.docs, env.vec, graph=env.graph, text="plain source text",
+                     source_id=f"{pack}-s0", pack_id=pack)
+    return hybrid
+
+
+def test_plain_fork_vector_import_failure_lands_no_vector(env):
+    hybrid = plain_pack_with_source(env, OTHER)
+    try:
+        before = source_state(env, OTHER)
+        real = env.vec.import_vectors
+        landed: list[list[str]] = []
+
+        def import_then_fail(records, *, pack_id):
+            landed.append(real(records, pack_id=pack_id))
+            raise RuntimeError("injected failure after the vector rows were inserted")
+
+        env.vec.import_vectors = import_then_fail
+        out = fork(env, OTHER)
+        dst = out["pack_id"]
+        # 주입은 행을 넣은 뒤에 실패했다. 쓰기 단위 하나가 그 행을 모두 되돌린다.
+        assert landed and landed[0]
+        assert out["status"] == "partial" and out["error"] == "vector import failed (RuntimeError)", out
+        table = env.vec._table
+        ids = landed[0]
+        marks = ",".join("?" * len(ids))
+        assert env.scalar(f"SELECT count(*) FROM {table} WHERE node_id IN ({marks})", tuple(ids)) == 0  # noqa: S608
+        # 대상 팩에 남은 벡터는 앵커 자신의 벡터뿐이다.
+        assert [r[0] for r in env.conn.execute(f"SELECT node_id FROM {table} WHERE pack_id = ?",  # noqa: S608
+                                                (dst,))] == [f"dataset:{dst}"]
+        assert env.scalar("SELECT status FROM packs WHERE pack_id = ?", (dst,)) == "partial"
+        assert source_state(env, OTHER) == before
+        delete(env, dst)
+        assert set(pack_rows(env, dst).values()) == {0}
+        assert env.scalar("SELECT count(*) FROM packs WHERE pack_id = ?", (dst,)) == 0
+        assert env.violations() == {}
+    finally:
+        hybrid.shutdown_bm25()
+
+
+def test_version_batch_rejected_by_the_reserved_id_trigger_leaves_no_row(env, monkeypatch):
+    env.record(batch(law_item("law:A", "rev1"), law_item("law:B", "rev1")))
+    monkeypatch.setattr(vfork, "BATCH_VERSIONS", 1)
+    before = source_state(env, PACK)
+    real = env.graph.upsert_node
+    seen = {"vrev": 0}
+
+    def close_marker_then_write(*args, **kw):
+        node_id = kw.get("node_id", args[1] if len(args) > 1 else "")
+        if node_id.startswith("vrev:"):
+            seen["vrev"] += 1
+            if seen["vrev"] == 2:
+                # 판본 쓰기 표식을 닫는다. 같은 단위의 예약 id 삽입을 W-07 트리거가 거부한다.
+                last = env.scalar("SELECT last_seq FROM record_clock")
+                last_us = env.scalar("SELECT max(recorded_us) FROM record_tx")
+                env.conn.execute("INSERT INTO record_tx (seq, recorded_us, recorded_by, channel) "
+                                 "VALUES (?, ?, NULL, NULL)", (last, max(last_us + 1, time.time_ns() // 1000)))
+        return real(*args, **kw)
+
+    env.graph.upsert_node = close_marker_then_write
+    out = fork(env, PACK)
+    dst = out["pack_id"]
+    assert out["status"] == "partial" and out["error"] == "version write failed (reserved_id)", out
+    assert out["copied"]["versions"] == 1
+    kept = [r[1] for r in current(env, dst)]
+    assert len(kept) == 1
+    # 거부된 묶음의 논리 대상, 개정본, 원문, 벡터, 상태 행이 하나도 없다.
+    rejected = "law:B" if kept[0].startswith("law:A" + REMAP_SEP) else "law:A"
+    like = rejected + REMAP_SEP + "%"
+    assert env.scalar("SELECT count(*) FROM logical_targets WHERE logical_id LIKE ?", (like,)) == 0
+    assert env.scalar("SELECT count(*) FROM graph_nodes WHERE node_id LIKE ?", (like,)) == 0
+    rows = pack_rows(env, dst)
+    assert rows["versions"] == rows["logical_targets"] == 1
+    assert rows["doc_sources"] == env.scalar(
+        "SELECT count(*) FROM content_sources cs JOIN content_revisions r ON r.content_id = cs.content_id "
+        "JOIN versions v ON v.version_id = r.version_id WHERE v.pack_id = ?", (dst,))
+    content_vectors = env.scalar(
+        f"SELECT count(*) FROM {env.vec._table} WHERE pack_id = ? AND node_id IN "  # noqa: S608
+        "(SELECT source_id FROM content_sources)", (dst,))
+    assert content_vectors == rows["doc_sources"]
+    assert rows["vectors"] == rows["doc_sources"] + 1  # 나머지 하나는 앵커 벡터다
+    assert env.scalar("SELECT status FROM packs WHERE pack_id = ?", (dst,)) == "partial"
+    resp = env.call(mode="history", logical_ids=kept)
+    assert "error" in resp or resp["items"] == [], resp
+    assert source_state(env, PACK) == before
+    env.graph.upsert_node = real
+    delete(env, dst)
+    assert set(pack_rows(env, dst).values()) == {0}
+    assert env.violations() == {}
