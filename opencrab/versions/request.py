@@ -30,6 +30,8 @@ VERSION_FIELDS = frozenset({"jurisdiction", "source_key", "parallel_key", "versi
                             "jurisdiction_time_zone", "version_id"})
 CONTENT_FIELDS = frozenset({"node_type", "properties", "body", "chunks", "edges", "content_id"})
 EDGE_FIELDS = frozenset({"relation", "to_id", "properties"})
+# 판본 쓰기가 만드는 노드 속성에 둘 수 없는 정체 키와 팩 이름 태그(W-12).
+RESERVED_PROPERTIES = frozenset({"id", "node_id", "pack_id", "space", "source"})
 SOURCE_DATE_NAMES = frozenset({"promulgated", "published", "written", "modified", "decided"})
 EVIDENCE_PURPOSES = ("valid_from", "valid_to", "end", "basis", "condition", "event")
 EVIDENCE_FIELDS = frozenset({"purpose", "source_id", "ordinal", "offset_bytes", "length_bytes"})
@@ -185,7 +187,7 @@ def _content(raw: Any, item: int, space: str, version_id: str) -> tuple[InlineCo
     if not isinstance(props, dict):
         raise _bad("content.properties must be an object", item)
     # ``source``는 팩 이름 태그다. 판본 구성 행에는 넣지 않는다(W-12).
-    reserved = {"id", "node_id", "pack_id", "space", "source"} & set(props)
+    reserved = RESERVED_PROPERTIES & set(props)
     if reserved:
         raise _bad("content.properties cannot set identity keys: " + ", ".join(sorted(reserved)), item)
     body = _string(obj.get("body"), "content.body", item)
@@ -309,6 +311,10 @@ def parse_item(raw: Any, index: int) -> Item:
     props = target.get("properties")
     if props is not None and not isinstance(props, dict):
         raise _bad("target.properties must be an object", index)
+    # 판본 쓰기가 만드는 논리 대상 노드에도 팩 이름 태그와 정체 키를 넣지 않는다(W-12).
+    reserved = RESERVED_PROPERTIES & set(props or {})
+    if reserved:
+        raise _bad("target.properties cannot set identity keys: " + ", ".join(sorted(reserved)), index)
     source_key = _string(version.get("source_key"), "version.source_key", index)
     vid.check_length("source_key", source_key, vid.KEY_LIMIT, item=index)
     event = "event_key" in target or axis_kind == "event"

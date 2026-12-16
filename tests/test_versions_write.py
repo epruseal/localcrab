@@ -11,6 +11,7 @@ import time
 
 import pytest
 
+from opencrab.stores._single_file import PackWriteRejectedError
 from opencrab.stores.sql_store import shared_write_unit
 from opencrab.versions import write as vwrite
 from opencrab.versions.errors import VersionWriteError
@@ -75,6 +76,11 @@ def test_record_writes_version_rows(env):
     # W-T18: 판본 구성 행에는 팩 이름 태그 source가 없다.
     for (meta,) in env.conn.execute("SELECT metadata FROM doc_sources WHERE source_id LIKE 'vrev:%'"):
         assert '"source"' not in meta and f'"pack_id": "{PACK}"' in meta.replace('":"', '": "')
+    # 판본 쓰기가 만든 논리 대상과 개정본의 그래프 노드와 노드 문서에도 source가 없다.
+    ids = ("law:L:art3", cid)
+    for table in ("graph_nodes", "doc_nodes"):
+        rows = env.conn.execute(f"SELECT properties FROM {table} WHERE node_id IN (?, ?)", ids).fetchall()  # noqa: S608
+        assert len(rows) == 2 and all('"source"' not in r[0] for r in rows), table
 
 
 def test_wt01_retry_of_two_versions_is_unchanged(env):
@@ -501,6 +507,8 @@ def test_wt13_event_date_end_needs_the_next_unit_start(env):
     (lambda i: i["version"].update(parallel_key=["region", "x"]), "invalid_request"),
     (lambda i: i["version"].update(parallel_key="region"), "invalid_request"),
     (lambda i: i["content"]["properties"].update(source="pack-name"), "invalid_request"),
+    (lambda i: i["target"]["properties"].update(source="pack-name"), "invalid_request"),
+    (lambda i: i["target"]["properties"].update(pack_id="p2"), "invalid_request"),
     (lambda i: i["content"].update(edges=[{"relation": "cites", "to_id": "law:L:art3",
                                            "properties": {"source": "x"}}]), "invalid_request"),
 ])
@@ -518,8 +526,15 @@ def test_dry_run_must_be_a_boolean(env, value):
     assert _err(env, b).error == "invalid_request"
 
 
-def test_year_9999_start_is_accepted(env):
-    assert _rec(env, law_item(valid_from="9999"))["items"][0]["result"] == "recorded"
+@pytest.mark.parametrize("start", ["9999", "9999-12-31T23:59Z", "9999-12-31T23:59:59.999999Z",
+                                   "9999-12-31T23:59:59"])
+def test_year_9999_start_is_accepted(env, start):
+    """시작 값은 다음 단위 시작을 풀지 않으므로 달력 끝의 일시도 받는다. 일시 사건 시각의 끝은 거부한다."""
+    sources = {"src-a": {"time_zone": "UTC"}}
+    assert _rec(env, law_item(valid_from=start), sources=sources)["items"][0]["result"] == "recorded"
+    if "T" in start:
+        assert _err(env, batch(event_item("e-end", event_at=start if start.endswith("Z") else start + "Z"))
+                    ).error == "invalid_time_value"
 
 
 def test_wt13_zones_and_dst(env):
@@ -735,6 +750,30 @@ def test_new_target_declarations_must_agree_in_a_batch(env, order):
     two["target"]["properties"] = {"title": "a"}
     two["target"]["node_type"] = "Project"
     assert _err(env, batch(one, two)).error == "logical_target_mismatch"
+    # JSON true와 1은 다른 값이다. 파이썬 비교로는 같아 보인다.
+    two["target"]["node_type"] = "Document"
+    one["target"]["properties"] = {"title": "a", "flag": True}
+    two["target"]["properties"] = {"title": "a", "flag": 1}
+    items = [one, two] if order == "ab" else [two, one]
+    assert _err(env, batch(*items)).error == "logical_target_mismatch"
+    assert env.scalar("SELECT count(*) FROM graph_nodes WHERE node_id = 'law:N:1'") == 0
+
+
+@pytest.mark.parametrize("order", ["zoned_first", "zoned_last"])
+def test_result_unit_time_zone_declared_on_one_item_does_not_depend_on_order(env, order):
+    """새 결과 단위의 시간대를 한 항목에만 적어도 묶음 순서와 무관하게 같은 결과다(7.3절)."""
+    zoned = law_item("law:Z:1", version_key="r1", valid_to="2027-01-01")
+    bare = law_item("law:Z:1", version_key="r2", valid_from="2027-01-01")
+    del bare["version"]["jurisdiction_time_zone"]
+    out = _rec(env, *([zoned, bare] if order == "zoned_first" else [bare, zoned]))
+    assert [i["result"] for i in out["items"]] == ["recorded", "recorded"]
+    assert env.scalar("SELECT time_zone FROM result_units WHERE logical_id = 'law:Z:1'") == "Asia/Seoul"
+    # 묶음 안에서 시간대가 서로 다르면 순서와 무관하게 거부한다.
+    other = law_item("law:Z:2", version_key="r1", valid_to="2027-01-01")
+    paris = law_item("law:Z:2", version_key="r2", valid_from="2027-01-01")
+    paris["version"]["jurisdiction_time_zone"] = "Europe/Paris"
+    items = [other, paris] if order == "zoned_first" else [paris, other]
+    assert _err(env, batch(*items)).error == "result_unit_time_zone_conflict"
 
 
 def test_target_rules(env):
@@ -784,6 +823,34 @@ def test_dry_run_hides_the_state_of_another_packs_version(env):
     entry = out["items"][0]
     assert entry["result"] == "version_owner_mismatch" and "state" not in entry
     assert "digest" not in repr(entry) and "recorded_from_seq" not in repr(entry)
+
+
+def test_dry_run_reads_owner_and_state_in_one_snapshot(env, monkeypatch):
+    """소유 조회와 상태 조회 사이에 다른 팩이 같은 판본을 등록해도 그 상태를 내지 않는다(8.3절)."""
+    control = env.record(batch(law_item(op="retract"), dry_run=True))["items"][0]
+    real = vwrite.read_state
+    errors: list[BaseException] = []
+
+    def register_elsewhere() -> None:
+        try:
+            env.record(batch(law_item(), pack=OTHER))
+        except BaseException as exc:  # noqa: BLE001 -- 주 스레드에서 확인한다.
+            errors.append(exc)
+
+    def race(conn, version_id, epoch):
+        monkeypatch.setattr(vwrite, "read_state", real)
+        worker = threading.Thread(target=register_elsewhere)
+        worker.start()
+        worker.join(timeout=60)
+        return real(conn, version_id, epoch)
+
+    monkeypatch.setattr(vwrite, "read_state", race)
+    entry = env.record(batch(law_item(op="retract"), dry_run=True))["items"][0]
+    assert errors == []
+    # 경쟁 쓰기는 실제로 확정됐다.
+    assert env.scalar("SELECT pack_id FROM versions WHERE version_id = ?", (control["version_id"],)) == OTHER
+    # 결과와 상태는 경쟁이 없던 대조군과 같다. 다른 팩 판본의 상태가 섞이지 않는다.
+    assert entry == control and entry["result"] != "version_state_conflict"
 
 
 def test_retract_validates_the_target_like_a_record(env):
@@ -840,19 +907,59 @@ def test_pack_recreated_during_embedding_is_refused(env, monkeypatch):
 
     real = env.vec.prepare_upsert_vectors
 
+    before = env.shared.pack_incarnation(PACK)
+    swapped: list[str] = []
+
     def swap(texts):
         monkeypatch.setattr(env.vec, "prepare_upsert_vectors", real)
         with principal_scope(env.principal):
             pack_load.delete_pack(PACK, env.graph, env.docs, env.vec, sql=env.sql)
-        other_user = create_user(env.sql, "intruder", is_local=True)
+        other_user = create_user(env.sql, "intruder")
         create_pack(env.sql, other_user, PACK)
+        swapped.append(other_user)
         return real(texts)
 
     monkeypatch.setattr(env.vec, "prepare_upsert_vectors", swap)
-    with pytest.raises(Exception):  # noqa: B017 -- 세대 거부나 소유 거부다.
+    with pytest.raises(PackWriteRejectedError, match="incarnation changed"):
         env.record(batch(law_item("law:I:1")))
+    # 재생성이 실제로 일어났다. 새 세대의 팩은 다른 소유자의 것이다.
+    assert swapped and env.shared.pack_incarnation(PACK) not in (None, before)
+    assert env.scalar("SELECT owner_id FROM packs WHERE pack_id = ?", (PACK,)) == swapped[0]
     assert env.scalar("SELECT count(*) FROM logical_targets") == 0
     assert env.scalar("SELECT count(*) FROM graph_nodes WHERE node_id = 'law:I:1'") == 0
+
+
+def test_pack_recreated_by_the_same_owner_after_authorization_is_refused(env, monkeypatch):
+    """인가 뒤 세대 조회 전에 같은 소유자가 팩을 다시 만들면 새 세대에 쓰지 않는다(9.2절)."""
+    from opencrab.auth import principal_scope
+    from opencrab.pack import load as pack_load
+    from opencrab.pack import write_gate
+    from opencrab.pack.ownership import create_pack
+
+    real = write_gate.authorize
+    before = env.shared.pack_incarnation(PACK)
+    calls: list[str] = []
+
+    def authorize_then_recreate(sql, principal, pack_id, **kw):
+        out = real(sql, principal, pack_id, **kw)
+        if not calls:
+            calls.append(pack_id)
+            with principal_scope(env.principal):
+                pack_load.delete_pack(PACK, env.graph, env.docs, env.vec, sql=env.sql)
+            create_pack(env.sql, env.user_id, PACK)
+        return out
+
+    monkeypatch.setattr(write_gate, "authorize", authorize_then_recreate)
+    with pytest.raises(PackWriteRejectedError, match="changed during authorization"):
+        env.record(batch(law_item("law:I:2")))
+    after = env.shared.pack_incarnation(PACK)
+    assert calls == [PACK] and after not in (None, before)
+    assert env.scalar("SELECT owner_id FROM packs WHERE pack_id = ?", (PACK,)) == env.user_id
+    assert env.scalar("SELECT count(*) FROM logical_targets") == 0
+    assert env.scalar("SELECT count(*) FROM graph_nodes WHERE node_id = 'law:I:2'") == 0
+    # 대조군: 재생성 뒤에 온 요청은 새 세대에 그대로 쓴다.
+    monkeypatch.setattr(write_gate, "authorize", real)
+    assert _rec(env, law_item("law:I:2"))["items"][0]["result"] == "recorded"
 
 
 def test_unavailable_without_install_or_shared_unit(tmp_path, monkeypatch):

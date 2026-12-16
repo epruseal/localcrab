@@ -11,7 +11,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -39,6 +40,25 @@ _before_commit_hook: Callable[[sqlite3.Connection], None] | None = None
 
 def _unavailable(detail: str) -> VersionWriteError:
     return VersionWriteError("version_write_unavailable", detail=detail)
+
+
+def _canonical(value: Any) -> str:
+    """정규 JSON 문자열. 묶음 안 선언 대조에 쓴다."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+@contextmanager
+def _read_snapshot(conn: sqlite3.Connection) -> Iterator[None]:
+    """현재 스레드 연결에서 읽기 트랜잭션 하나를 연다. 이미 트랜잭션 안이면 그것을 쓴다."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
 
 
 def _shared_file(graph: Any, docs: Any, vec: Any, sql: Any) -> Any:
@@ -215,7 +235,13 @@ class _Planner:
         self.unit_zones: dict[tuple[str, str], tuple[str | None, int]] = {}
         self.target_axes: dict[str, str] = {}
         # 새 논리 대상의 첫 선언(공간, 유형, 속성, 항목 번호). 묶음 순서가 결과를 바꾸지 않도록 뒤 항목과 대조한다.
-        self.target_decls: dict[str, tuple[str, str, dict[str, Any], int]] = {}
+        self.target_decls: dict[str, tuple[str, str, str, int]] = {}
+        # 결과 단위마다 묶음이 선언한 첫 시간대. 항목 계획 전에 모아 묶음 순서가 결과를 바꾸지 않게 한다.
+        # 서로 다른 선언의 충돌은 unit()이 항목마다 거부한다.
+        self.batch_zones: dict[tuple[str, str], str] = {}
+        for it in batch.items:
+            if it.op == "record" and it.unit_zone is not None:
+                self.batch_zones.setdefault((it.logical_id, it.jurisdiction), it.unit_zone)
         # 같은 묶음의 기록 항목이 등록할 논리 대상 id. 내용 엣지의 도착이 될 수 있다.
         self.batch_targets = {it.logical_id for it in batch.items if it.op == "record"}
 
@@ -328,7 +354,8 @@ class _Planner:
                                     detail="items give different axis kinds")
         self.target_axes[item.logical_id] = axis
         if node is None:
-            decl = (item.space, item.node_type, dict(item.target_properties or {}))
+            # 속성은 정규 JSON 바이트로 대조한다. 파이썬 비교는 true와 1을 같다고 본다.
+            decl = (item.space, item.node_type, _canonical(item.target_properties or {}))
             first = self.target_decls.get(item.logical_id)
             if first is None:
                 self.target_decls[item.logical_id] = (*decl, i)
@@ -366,11 +393,12 @@ class _Planner:
             if zone_ is None and item.unit_zone is not None:
                 self.unit_zones[key] = (item.unit_zone, first)
             return self.unit_zones[key][0], False
-        if axis == "valid" and item.unit_zone is None:
+        zone_ = item.unit_zone if item.unit_zone is not None else self.batch_zones.get(key)
+        if axis == "valid" and zone_ is None:
             raise VersionWriteError("time_zone_required", item=item.index, version_id=item.version_id,
                                     detail="the first version of a result unit needs jurisdiction_time_zone")
-        self.unit_zones[key] = (item.unit_zone, item.index)
-        return item.unit_zone, True
+        self.unit_zones[key] = (zone_, item.index)
+        return zone_, True
 
     # 항목 ------------------------------------------------------------------
 
@@ -674,19 +702,32 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
     shared = _shared_file(graph, docs, vec, sql)
     from opencrab.pack.write_gate import authorize
 
-    authorize(sql, principal, parsed.pack_id)
     conn = shared.connection()
     if parsed.dry_run:
         if shared.in_unit_of_work:
             raise _unavailable("dry_run reads outside a write transaction")
-        require_enabled(conn)
-        return _dry_run(conn, parsed, principal)
+        # 인가, 소유 조회와 상태 조회를 한 읽기 스냅숏에서 한다. 조회 사이에 다른 팩이 같은 판본을
+        # 등록해도 그 판본의 상태를 내지 않는다(8.3절).
+        with _read_snapshot(conn):
+            authorize(sql, principal, parsed.pack_id)
+            require_enabled(conn)
+            return _dry_run(conn, parsed, principal)
+    # 인가한 팩 세대를 임베딩 전에 고정한다. 세대를 인가 앞뒤에서 읽어 같을 때만 쓴다. 그래서 인가와
+    # 세대 조회 사이의 재생성도 거부한다. 임베딩 중에 팩이 지워지고 다시 생기면 쓰기 트랜잭션 안의
+    # 세대 확인이 거부한다. 소유권도 트랜잭션 안에서 다시 확인한다(9.2절).
+    try:
+        before = shared.pack_incarnation(parsed.pack_id)
+    except RuntimeError:
+        before = None  # 없는 팩과 스키마 결손은 인가와 아래 두 번째 조회가 정한 오류로 낸다.
+    authorize(sql, principal, parsed.pack_id)
     require_enabled(conn)
-    # 인가한 팩 세대를 임베딩 전에 고정한다. 임베딩 중에 팩이 지워지고 같은 이름으로 다시 생기면 쓰기
-    # 트랜잭션 안의 세대 확인이 거부한다. 소유권도 트랜잭션 안에서 다시 확인한다(9.2절).
     incarnation = shared.pack_incarnation(parsed.pack_id)
     if incarnation is None:
         raise _unavailable("the single SQLite store has no pack incarnation")
+    if before != incarnation:
+        from opencrab.stores._single_file import PackWriteRejectedError
+
+        raise PackWriteRejectedError("pack incarnation changed during authorization")
     vectors = _embed(parsed, vec)
     from opencrab.stores.sql_store import shared_write_unit
 

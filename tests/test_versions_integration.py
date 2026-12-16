@@ -159,20 +159,37 @@ def test_wt09_safety_pin_counts_only_general_rows(env, tmp_path):
         _round(env, tmp_path / "r2", nodes[:2], chunks)
 
 
-def test_wt10_target_registered_after_snapshot_is_protected(env, tmp_path, caplog):
+@pytest.mark.parametrize("when", ["before_finalize", "before_recheck"])
+def test_wt10_target_registered_after_snapshot_is_protected(env, tmp_path, caplog, monkeypatch, when):
+    """스냅숏 뒤 등록된 논리 대상을 마감이 지우지 않는다. 마감 진입 전 등록은 진입의 지금 소유 집합이,
+    진입 뒤 등록은 삭제 전 재판정이 막는다(10.2절)."""
     nodes = [_node(f"n{i}") for i in range(1, 6)]
     chunks = [_chunk(i) for i in range(1, 5)]
     _round(env, tmp_path / "r1", nodes, chunks)
+    done: list[bool] = []
 
     def register():
-        env.record(batch(law_item("n5", chunks=["late"])))
+        if not done:
+            done.append(True)
+            env.record(batch(law_item("n5", chunks=["late"])))
 
     caplog.set_level(logging.WARNING)
-    _, _, _, fin = _round(env, tmp_path / "r2", nodes[:4], chunks, before_finalize=register)
-    assert fin["node_del"] == 0 and fin["version_owned"]["rechecked"] == 1
+    hook = register
+    if when == "before_recheck":
+        real = pack_load._finalize_protection
+
+        def protect_after_register(*args, **kwargs):
+            register()
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(pack_load, "_finalize_protection", protect_after_register)
+        hook = None
+    _, _, _, fin = _round(env, tmp_path / "r2", nodes[:4], chunks, before_finalize=hook)
+    assert done and fin["node_del"] == 0 and fin["version_owned"]["targets"] == 1
+    assert fin["version_owned"]["rechecked"] == (1 if when == "before_recheck" else 0)
     assert _present(env, ["n5"]) == {"n5"}
     messages = [r.getMessage() for r in caplog.records]
-    assert any("n5 reason=version_owned" in m for m in messages)
+    assert any("n5 reason=version_owned" in m for m in messages) == (when == "before_recheck")
     assert not any("delete_failed" in m for m in messages)
 
 
@@ -279,6 +296,32 @@ def test_finalize_pin_counts_input_without_version_owned_ids(env, tmp_path):
     with pytest.raises(SystemExit, match="by-pack 노드 0건"):
         _round(env, tmp_path / "r2", [_node("law:L:art1")], chunks, force_delete=True)
     assert _present(env, ["n1", "n2"]) == {"n1", "n2"}
+
+
+def test_finalize_pin_sees_a_target_registered_after_the_snapshot(env, tmp_path):
+    """스냅숏 뒤 마감 전에 입력 노드가 논리 대상으로 등록돼도 일반 노드 입력 0건 안전핀이 걸린다(10.2절)."""
+    nodes, chunks = [_node("n1"), _node("n2")], [_chunk(1)]
+    _round(env, tmp_path / "r1", nodes, chunks)
+    with pytest.raises(SystemExit, match="by-pack 노드 0건"):
+        _round(env, tmp_path / "r2", [_node("n1")], chunks, force_delete=True,
+               before_finalize=lambda: env.record(batch(law_item("n1"))))
+    assert _present(env, ["n1", "n2"]) == {"n1", "n2"}
+    assert _owned(env)["targets"] == {"n1"}
+
+
+def test_versions_absent_counts_versions_registered_after_the_snapshot(env, tmp_path):
+    """누락 보고는 보고 시점의 팩 전체 판본과 이번 판본 입력을 대조한다(10.2절, 10.3절)."""
+    nodes, chunks = [_node(f"n{i}") for i in range(1, 5)], [_chunk(1)]
+    _round(env, tmp_path / "r1", nodes, chunks)
+    late: list[str] = []
+
+    def record_late() -> None:
+        late.append(env.record(batch(law_item("law:V:1")))["items"][0]["version_id"])
+
+    _, _, _, fin = _round(env, tmp_path / "r2", nodes, chunks, before_finalize=record_late, version_input=set())
+    assert fin["versions_absent"] == late
+    assert fin["version_owned"]["targets"] == 1 and fin["version_targets_absent"] == ["law:V:1"]
+    assert _present(env, ["law:V:1"]) == {"law:V:1"}
 
 
 def test_finalize_with_content_edge_to_absent_target_has_no_delete_failure(env, tmp_path, caplog):

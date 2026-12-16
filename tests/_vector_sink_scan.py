@@ -6,7 +6,8 @@
 - 쓰기 SQL 실행. 벡터 모듈 안의 모든 ``execute``와 ``executemany``, 그리고 어느 모듈이든 벡터 연결
   핸들에서 부르는 ``execute``와 ``executemany``다. 벡터 모듈은 벡터 저장소 파일과, 수집 범위의 어느
   모듈이든 벡터 표지(``vec0``, 벡터 표 설정 키와 기본 이름 등)를 가진 모듈이다. 핸들은 벡터 저장소의
-  연결 식과, 그 식을 대입이나 ``with``로 받은 이름이다. 주석을 뺀 첫 키워드가 ``SELECT``이고 쓰기
+  연결 식(문맥 매핑의 벡터 저장소 키 포함)과, 그 식을 대입이나 ``with``로 받은 이름이다. 표지는
+  대소문자와 무관하게 찾는다. 주석을 뺀 첫 키워드가 ``SELECT``이고 쓰기
   키워드가 없는 문장만 읽기다. 정적으로 풀 수 없는 문장은 쓰기다.
 - 벡터 메타데이터를 직접 바꾸는 함수의 호출.
 
@@ -40,15 +41,18 @@ _VECTOR_MARKERS = ("vec0", "embedding_bit", "vec_bit(", "vector_backend", "pgvec
                    "vector_collection", "embed_collection", "vectors_kure", "opencrab_vectors")
 _WRITE_WORDS = ("INSERT", "UPDATE", "DELETE", "REPLACE", "UPSERT", "MERGE", "DROP", "CREATE", "ALTER",
                 "TRUNCATE")
-# 벡터 연결 핸들로 보는 수신 식. 벡터 저장소 객체(이름에 vec나 vector가 든 식)의 연결과 `_conn`이다.
-_VEC_HANDLE = re.compile(r"(?i)(^|[^a-z0-9])(vec|vector)[a-z0-9_]*(\.|\(|$)")
+# 벡터 연결 핸들로 보는 수신 식. 벡터 저장소 객체(이름이나 매핑 키에 vec, vector, chroma가 든 식)의
+# 연결과 `_conn`이다. 매핑 키는 ``ctx["chroma"]``처럼 도구 문맥이 벡터 저장소를 담는 형태다.
+_VEC_HANDLE = re.compile(r"(?i)(^|[^a-z0-9])(vec|vector|chroma)[a-z0-9_]*(\.|\(|'|\"|\]|$)")
 
 
 def is_vector_module(rel: str, text: str) -> bool:
     """벡터 저장소 파일, 또는 수집 범위의 어느 모듈이든 벡터 표지를 가진 모듈."""
     if rel in _VECTOR_STORE_FILES:
         return True
-    return any(marker in text for marker in _VECTOR_MARKERS)
+    # SQLite 표 이름은 대소문자를 구분하지 않으므로 표지도 대소문자와 무관하게 찾는다.
+    lowered = text.lower()
+    return any(marker in lowered for marker in _VECTOR_MARKERS)
 
 
 def _strip_comments(sql: str) -> str:

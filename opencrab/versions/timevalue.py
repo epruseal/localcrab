@@ -127,7 +127,7 @@ def resolve_local(naive: datetime, tz: ZoneInfo, *, item: int | None = None) -> 
 @dataclass(frozen=True)
 class Instant:
     us: int
-    end_us: int | None  # 다음 정밀도 단위의 시작. ``need_end``가 거짓이면 날짜 정밀도에서 None이다
+    end_us: int | None  # 다음 정밀도 단위의 시작. ``need_end``가 거짓이면 None이다
     precision: str
     zone_source: dict[str, str]
 
@@ -150,8 +150,8 @@ def resolve(parsed: Parsed, *, source_zone: str | None, unit_zone: str | None,
             item: int | None = None, need_end: bool = False) -> Instant:
     """값 하나를 UTC 마이크로초 구간 ``[us, end_us)``로 바꾼다.
 
-    날짜 정밀도 값의 다음 단위 시작(관할 시간대의 다음 자정)은 ``need_end``가 참일 때만 푼다. 그 순간을
-    쓰는 곳은 포함 종료와 사건 시각의 끝뿐이다. 그래서 다음 자정이 없는 날짜의 시작 값을 거부하지 않는다.
+    다음 정밀도 단위의 시작(날짜 정밀도는 관할 시간대의 다음 자정)은 ``need_end``가 참일 때만 푼다. 그 순간을
+    쓰는 곳은 포함 종료와 사건 시각의 끝뿐이다. 그래서 다음 단위가 없거나 범위 밖인 시작 값을 거부하지 않는다.
     달력 범위를 벗어나는 값은 ``invalid_time_value``다.
     """
     try:
@@ -168,16 +168,19 @@ def resolve(parsed: Parsed, *, source_zone: str | None, unit_zone: str | None,
                            {"kind": "result_unit", "name": tz.key})
         if parsed.offset is not None:
             dt = parsed.naive.replace(tzinfo=UTC) - _offset_delta(parsed.offset)
-            end = dt + (_next_unit(parsed.naive, parsed.precision) - parsed.naive)
-            return Instant(_checked_us(dt, item), _checked_us(end, item), parsed.precision, {"kind": "value"})
-        if source_zone is None:
-            raise VersionWriteError("time_zone_required", item=item,
-                                    detail="a local date-time needs an offset or a source time zone")
-        tz = zone(source_zone, item=item)
-        dt = resolve_local(parsed.naive, tz, item=item)
-        end = dt + (_next_unit(parsed.naive, parsed.precision) - parsed.naive)
-        return Instant(_checked_us(dt, item), _checked_us(end, item), parsed.precision,
-                       {"kind": "source_declaration", "name": tz.key})
+            source: dict[str, str] = {"kind": "value"}
+        else:
+            if source_zone is None:
+                raise VersionWriteError("time_zone_required", item=item,
+                                        detail="a local date-time needs an offset or a source time zone")
+            tz = zone(source_zone, item=item)
+            dt = resolve_local(parsed.naive, tz, item=item)
+            source = {"kind": "source_declaration", "name": tz.key}
+        us = _checked_us(dt, item)
+        end_us = None
+        if need_end:
+            end_us = _checked_us(dt + (_next_unit(parsed.naive, parsed.precision) - parsed.naive), item)
+        return Instant(us, end_us, parsed.precision, source)
     except (OverflowError, ValueError) as exc:
         raise VersionWriteError("invalid_time_value", item=item, detail="time value is out of range") from exc
 

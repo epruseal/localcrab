@@ -291,6 +291,17 @@ MUTATIONS = {
     "new_module_direct_sql": (
         {"opencrab/ontology/vec_direct.py": "def purge(conn):\n    conn.execute('DELETE FROM vectors_kure')\n"},
         ("opencrab/ontology/vec_direct.py", "purge", "vector_sql")),
+    # 같은 직접 SQL을 대문자 표 이름으로 쓴다. SQLite 표 이름은 대소문자를 구분하지 않는다.
+    "new_module_direct_sql_upper_case": (
+        {"opencrab/ontology/vec_upper.py": "def purge(conn):\n    conn.execute('DELETE FROM VECTORS_KURE')\n"},
+        ("opencrab/ontology/vec_upper.py", "purge", "vector_sql")),
+    # 도구 문맥 매핑의 벡터 저장소 연결을 별칭에 담고 동적 표 이름으로 임베딩을 UPDATE한다.
+    "context_mapping_alias_dynamic_update": (
+        {"opencrab/ontology/ctx_touch.py": (
+            "def touch(ctx, table, blob, node_id):\n"
+            "    c = ctx['chroma']._conn\n"
+            "    c.execute(f'UPDATE {table} SET embedding = ? WHERE node_id = ?', (blob, node_id))\n")},
+        ("opencrab/ontology/ctx_touch.py", "touch", "vector_handle_sql")),
     # 새 모듈이 설정의 벡터 표 이름으로 f-string DELETE를 만든다.
     "new_module_configured_table_delete": (
         {"opencrab/ops/vec_purge.py": (

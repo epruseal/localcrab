@@ -2902,6 +2902,15 @@ def version_owned_ids(graph, pack_name: str) -> dict[str, set]:
     return pack_owned(shared.connection(), pack_name)
 
 
+def _merge_owned(*parts: dict[str, set] | None) -> dict[str, set]:
+    """판본 소유 id 집합 여럿을 축별로 합친다. ``None``은 건너뛴다."""
+    merged: dict[str, set] = {"targets": set(), "contents": set(), "sources": set(), "nodes": set()}
+    for part in parts:
+        for key, ids in (part or {}).items():
+            merged.setdefault(key, set()).update(ids)
+    return merged
+
+
 def _version_owned_now(graph, ids: set[str]) -> set[str]:
     """`ids` 가운데 지금 판본 소유인 id(논리 대상, 개정본, 원문). 판본 표가 없으면 빈 집합이다."""
     from opencrab.versions.owned import owned_node_ids, owned_source_ids
@@ -4940,8 +4949,9 @@ def incremental_finalize(
     live_vecids = live["vec_ids"]
     doc_node_spaces = live["doc_node_spaces"]  # F4-b: {node_id: {space, ...}}
     # 판본 소유 id는 삭제 후보와 두 안전핀의 분자와 분모에서 모두 뺀다(#808 계약 10.2절, W-05).
-    # 이 키가 없는 옛 형태의 스냅숏은 여기서 다시 읽는다.
-    owned_live = live.get("version_owned") or version_owned_ids(graph, pack_name)
+    # 스냅숏의 소유 집합에 지금 소유 집합을 더한다. 스냅숏 뒤 판본 쓰기가 등록한 논리 대상도
+    # 안전핀 입력과 라이브 집합에서 빠진다. 이 키가 없는 옛 형태의 스냅숏은 지금 집합만 쓴다.
+    owned_live = _merge_owned(live.get("version_owned"), version_owned_ids(graph, pack_name))
     owned_ids = set(owned_live["nodes"]) | set(owned_live["sources"])
     if owned_ids:
         live_nodes = {k: v for k, v in live_nodes.items() if k not in owned_ids}
@@ -5336,20 +5346,22 @@ def incremental_finalize(
         flush=True,
     )
     # 판본 소유로 건너뛴 수를 축별로 센다. 이번 입력에 없는 논리 대상은 보고만 한다(#808 계약 10.2절).
+    # 보고는 지금 팩의 전체 논리 대상과 판본으로 한다. 진입 뒤에 등록된 판본도 빠지지 않는다.
+    targets_now = set(owned_live["targets"]) | version_owned_ids(graph, pack_name)["targets"]
     version_owned = {
-        "targets": len(owned_live["targets"]),
+        "targets": len(targets_now),
         "contents": len(owned_live["contents"]),
         "sources": len(owned_live["sources"]),
         "rechecked": len(version_now),
     }
-    absent_targets = sorted(set(owned_live["targets"]) - bypack_node_ids)
+    absent_targets = sorted(targets_now - bypack_node_ids)
     absent_versions: list[str] = []
     shared_file = getattr(graph, "shared_file", None)
-    if shared_file is not None and owned_live["targets"]:
+    if shared_file is not None and targets_now:
         from opencrab.versions.owned import pack_versions_of_targets
 
         if version_input is not None:
-            every = pack_versions_of_targets(shared_file.connection(), pack_name, owned_live["targets"])
+            every = pack_versions_of_targets(shared_file.connection(), pack_name, targets_now)
             absent_versions = sorted(set(every) - set(version_input))
         elif absent_targets:
             absent_versions = pack_versions_of_targets(shared_file.connection(), pack_name, absent_targets)
