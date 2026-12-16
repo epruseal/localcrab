@@ -192,3 +192,54 @@ def test_ht18_json_window_shape():
     empty, none = judge.window_values_sql({})
     assert none == {} and "1 = 0" in empty
     assert json.dumps(params)
+
+
+# -- 레그용 리터럴 형태(#842, #810 HS1) ---------------------------------------------------
+# 검색 레그는 바인드 형식이 서로 다르다. 그래서 같은 판정을 바인드 없는 리터럴 조각으로 넣는다
+# (``search.inline_binds``, ``search.window_sql``). 그 조각도 파이썬 형태와 같은 집합을 내야 한다.
+
+
+def test_ht18_literal_forms_agree(tmp_path, monkeypatch):
+    from opencrab.versions import search
+
+    env = ReadEnv(tmp_path / "store", monkeypatch)
+    try:
+        _seed(env, lambda: None)
+        sources = [r[0] for r in env.conn.execute("SELECT source_id FROM doc_sources ORDER BY source_id")]
+        source_ids = sources + ["doc:not-a-revision", "vrev:missing", "vrev:it's quoted"]
+        nodes = [r[0] for r in env.conn.execute("SELECT node_id FROM graph_nodes ORDER BY node_id")] + ["vrev:none"]
+        h = env.scalar("SELECT max(seq) FROM record_tx")
+        scope = [r[0] for r in env.conn.execute(
+            "SELECT cs.source_id FROM content_sources cs JOIN content_revisions cr ON cr.content_id = cs.content_id "
+            "JOIN versions v ON v.version_id = cr.version_id WHERE v.pack_id = ?", (PACK,))]
+        checked = 0
+        for window in _windows() + _boundary_windows(env):
+            wsql = search.window_sql(window)
+            assert ":" not in wsql.replace("::", "")
+            for b in range(h + 1):
+                for kind, ids in (("source", source_ids), ("node", nodes)):
+                    cond = judge.acceptance_condition("j.value", kind, b_param=str(b), window_sql=wsql)
+                    got = {r[0] for r in env.conn.execute(f"SELECT j.value FROM json_each(?) j WHERE {cond}",
+                                                          (json.dumps(ids),))}
+                    assert got == _python(env, ids, b, window, node=kind == "node"), (kind, b, window)
+                    checked += 1
+                got = {r[0] for r in env.conn.execute(judge.accepted_ids_query(
+                    b_param=str(b), window_sql=wsql, pack_condition=f"cv.pack_id = '{PACK}'"))}
+                assert got == _python(env, scope, b, window, node=False), (b, window)
+        assert checked > 50
+    finally:
+        env.close()
+
+
+def test_inline_binds_quotes_values_and_keeps_unknown_names():
+    from opencrab.versions import search
+
+    assert search.inline_binds("a = :x AND b = :y AND c = :z", {"x": "it's", "y": 7}) == \
+        "a = 'it''s' AND b = 7 AND c = :z"
+    with pytest.raises(TypeError):
+        search.inline_binds(":x", {"x": True})
+    with pytest.raises(TypeError):
+        search.inline_binds(":x", {"x": 1.5})
+    sql, params = judge.window_values_sql({"b": (1, 2), "a": (3, 4)})
+    assert search.window_sql({"b": (1, 2), "a": (3, 4)}) == search.inline_binds(sql, params)
+    assert "1 = 0" in search.window_sql({})

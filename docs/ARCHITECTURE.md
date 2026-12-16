@@ -14,6 +14,7 @@
 10. [질의 결과의 동일 본문 접기 (#482)](#10-질의-결과의-동일-본문-접기-482)
 11. [질의 응답 크기 처리 (#511)](#11-질의-응답-크기-처리-511)
 12. [기존 읽기의 판본 행 제외 (#841)](#12-기존-읽기의-판본-행-제외-841)
+13. [혼합 검색의 시점 판본 (#842)](#13-혼합-검색의-시점-판본-842)
 
 ---
 
@@ -1160,7 +1161,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 - 잔여 진단(#407)의 그래프 축은 `include_revisions=True`로 팩의 모든 행을 센다.
 - `list_packs`의 `node_count`는 팩 크기이므로 모든 행을 센다. 대체 제목
   (`source_package_title`)은 개정본 노드에서 가져오지 않는다.
-- 키워드 검색 `search_nodes`의 시간 조건은 #810이 정한다.
+- 키워드 검색 `search_nodes`의 시간 조건은 13절이다.
 - 그래프 저장소 함수의 분류 목록은 `tests/test_graph_read_inventory.py`가 소스에서
   수집해 대조한다. 수집 대상은 `graph_nodes`나 `graph_edges`를 `SELECT`하는
   함수와 그 함수를 `self`, `cls`, `super()`로 부르는 함수다. 쓰기 함수도 수집되며
@@ -1200,4 +1201,48 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ```bash
 .venv/bin/pytest tests/test_graph_read_inventory.py tests/test_versions_read_exclusion.py \
   tests/test_versions_read_exclusion_dialects.py tests/test_versions_get_node_fields.py -q
+```
+
+## 13. 혼합 검색의 시점 판본 (#842)
+
+판본 쓰기(#839)가 쓴 개정본 행(`vrev:`)은 일반 검색 색인에도 들어간다. 혼합 검색
+(`ontology_query`, REST `/api/query`, CLI `query`)은 호출 하나의 시간 좌표에서 수용된
+개정본만 근거로 낸다. 계약은 `docs/issue-810-versioned-search.md`(HS1)다. 구현은
+`opencrab/versions/search.py`다.
+
+- 판본 저장소: 단일 SQLite 파일이고 판본 스키마 상태가 `installed`인 배치다. 그 밖의
+  배치는 레그에 조건을 주지 않는다. 응답은 지금과 같고, 시간 인자와 재현 인자는
+  `version_read_unavailable`이다. 판본 표가 없는 파일은 `sqlite_master` 한 건 조회로 끝난다.
+- 좌표 해석: 입구가 팩 선택과 레그 전에 읽기 트랜잭션 하나에서 한 번 해석한다
+  (`resolve`). 결과는 기록선 `epoch`, 순번 경계 `B`, 시간대별 유효 구간, 범위의 판본
+  존재 표식이다. 표식이 거짓이면 레그 조건은 접두사 조건(`vrev:` 행 제외)뿐이다.
+- 수용 조건: 판정 모듈(`judge`)의 SQL 형태를 바인드 없는 리터럴 조각으로 바꿔 각 레그의
+  `WHERE`, 곧 상위 `k` 앞에 넣는다. 그래서 만료와 미래 판본이 질의에 더 가까워도 현재
+  판본을 잃지 않는다. 점수 통계는 수용 여부와 무관하다.
+  - 벡터: 잘린 KNN의 행 판정, 정확 대체(#739)와 ANN 범위 후보의 수용 원문 집합. 판정은
+    레그 스냅숏 안에서 끝낸다. 재시도 경로도 같은 판정을 받는다.
+  - 노드 BM25(DB 색인): 전체 계산과 가지치기의 후보 조건. 메모리 경로는 개정본 적중을
+    자르기 전에 빼고, 범위에 판본이 있으면 레그 저하 경고를 하나 더한다.
+  - 원문 FTS, 노드 키워드 검색(REST 대체 검색), 자동 팩 선택 탐침도 같은 조건을 쓴다.
+- space: 개정본 행의 space는 개정본 노드의 `space_id`다. 원문 메타데이터의 `space`가 아니다.
+- 그래프: 개정본 앵커는 내용 엣지를 한 단계 확장한다. 고정 참조 도착은 수용 조건을
+  통과한 개정본만 결과다. 논리 대상 도착의 관할별 해석은 결합과 접기 뒤 결과의
+  `arrivals`에 붙는다. 일반 앵커의 확장은 지금처럼 개정본에 닿지 않는다.
+- 병합 키: 개정본 원문은 개정본 id다. 메타데이터 `node_id`가 `vrev:`나 `ver:`로 시작하는
+  일반 행은 행 id다. 서로 다른 판본의 본문은 한 결과로 합쳐지지 않는다.
+- 응답: 개정본 결과와 접힌 구성원마다 `version` 블록을 더한다. 응답 `as_of`는 인자를
+  주었거나 표식이 참이거나 `next_offset`이 있을 때 생기고, 응답 예산에서 결과보다 먼저
+  자리를 잡는다.
+- 다음 창: `as_of`의 `known_seq`, `epoch`, `valid_window`로 부르면 첫 창과 같은 판본
+  선택이다. 첫 창의 `valid_at`, `known_at`을 함께 남기면 `conflicting_coordinates`다.
+- 기록선: 레그 스냅숏의 `epoch`가 해석 값과 다르면 호출 전체가 `epoch_mismatch`다.
+- 캐시: 질의 경로의 프로세스 수명 상태는 `tests/test_versioned_search_compat.py`의 목록에
+  "시간과 무관"한 이유와 함께 분류한다. 분류 없는 새 상태가 생기면 시험이 실패한다.
+
+### 재현 명령
+
+```bash
+.venv/bin/pytest tests/test_versioned_search_legs.py tests/test_versioned_search_response.py \
+  tests/test_versioned_search_window.py tests/test_versioned_search_graph.py \
+  tests/test_versioned_search_compat.py tests/test_versions_read_judge_sql.py -q
 ```

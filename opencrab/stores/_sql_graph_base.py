@@ -4426,6 +4426,7 @@ class _SqlGraphStoreBase(abc.ABC):
         spaces: list[str] | None = None,
         limit: int = 10,
         fields: tuple[str, ...] = KEYWORD_SEARCH_FIELDS,
+        version: Any = None,
     ) -> list[dict[str, Any]]:
         """Case-insensitive substring search of ``keyword`` across ``fields``
         of every node's JSON ``properties``, optionally restricted to
@@ -4481,7 +4482,13 @@ class _SqlGraphStoreBase(abc.ABC):
         keyword search) is a read-path caller, so there is no "unfiltered"
         mode here the way ``export_nodes``' ``pack_id=None`` has one.
         Empty ``pack_ids`` -> ``[]`` without querying, same as every other
-        ``*_scoped`` contract in this file."""
+        ``*_scoped`` contract in this file.
+
+        ``version`` (#810 HS1, design 6.7) is the call's ``VersionScope`` or
+        None. Its node row condition joins the same WHERE clause ahead of
+        ``LIMIT``. The record line check and the search then share one read
+        snapshot. A revision node keeps its own ``space_id``, so the space
+        predicate does not change."""
         self._require_available()
         if limit <= 0:
             return []
@@ -4512,6 +4519,8 @@ class _SqlGraphStoreBase(abc.ABC):
                 placeholders = ", ".join(f":space{i}" for i in range(len(spaces)))
                 where_parts.append(f"space_id IN ({placeholders})")
                 params.update({f"space{i}": s for i, s in enumerate(spaces)})
+            if version is not None:
+                where_parts.append(version.row_sql("node_id", "node"))
             params["lim"] = limit
             sql = (
                 f"SELECT node_type, space_id, properties FROM {table} "
@@ -4519,7 +4528,13 @@ class _SqlGraphStoreBase(abc.ABC):
             )
             return sql, params
 
-        rows = self._fetch_all_json_safe(build)  # noqa: S608
+        if version is None:
+            rows = self._fetch_all_json_safe(build)  # noqa: S608
+        else:
+            from opencrab.versions.search import leg_snapshot
+
+            with leg_snapshot(self._conn, version):
+                rows = self._fetch_all_json_safe(build)  # noqa: S608
         results = []
         for node_type, space_id, properties in rows:
             node_props, corrupted = decode_properties(properties)

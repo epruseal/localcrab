@@ -136,6 +136,7 @@ def resolve_packs(
     hybrid: Any = None,
     spaces: list[str] | None = None,
     pack_family: str | None = None,
+    version: Any = None,
 ) -> PackSelection:
     """Resolve the effective pack filter shared by the MCP/REST/CLI query paths.
 
@@ -178,6 +179,12 @@ def resolve_packs(
     (search nothing), not the whole scope. An invalid value raises
     ``ValueError`` whatever ``raise_on_error`` is; callers validate first with
     ``validate_pack_family`` to answer with their own error shape.
+
+    ``version`` (#810 HS1, design 6.6) is the call's ``VersionScope`` or
+    None. The content probe gets it, so a pack that matches only through
+    versions outside the coordinates is not chosen. A record line change in
+    a probe snapshot (``VersionEpochMismatchError``) always propagates, whatever
+    ``raise_on_error`` is: the whole call ends with ``epoch_mismatch``.
     """
     from opencrab.ontology.pack_registry import (
         _choose_by_content_with_warnings,
@@ -187,6 +194,7 @@ def resolve_packs(
     )
     from opencrab.pack.ownership import list_packs_for
     from opencrab.pack.read_scope import narrow
+    from opencrab.versions.search import VersionEpochMismatchError
 
     # Whether the CALLER named packs, kept separate from what survived the
     # intersection. Gating auto_pack on the narrowed list instead would
@@ -265,7 +273,10 @@ def resolve_packs(
                     # match (#400's stated non-goal: no score comparison
                     # across the two mechanisms).
                     candidates, truncated_packs, probe_warnings = (
-                        _choose_by_content_with_warnings(question, registry, hybrid, spaces)
+                        _choose_by_content_with_warnings(
+                            question, registry, hybrid, spaces,
+                            **({"version": version} if version is not None else {}),
+                        )
                     )
                     if any(not w.startswith(PROBE_LATENCY_PREFIX) for w in probe_warnings):
                         warnings.append(PackWarning(AUTO_PACK_PROBE_COVERAGE))
@@ -277,6 +288,8 @@ def resolve_packs(
                             truncated_packs,
                         )
                 failed = False
+            except VersionEpochMismatchError:
+                raise
             except Exception as exc:  # noqa: BLE001 — degrade gracefully (MCP) or re-raise (CLI)
                 # build_candidate_registry/choose_packs is the candidate
                 # selection step itself. If it fails, auto_pack still

@@ -516,10 +516,11 @@ def _choose_by_content(
     hybrid: Any,
     spaces: list[str] | None,
     min_score: float | None = None,
+    version: Any = None,
 ) -> tuple[list[tuple[PackInfo, float, list[str]]], list[str]]:
     """``_choose_by_content_with_warnings`` without the probe warnings."""
     candidates, truncated, _warnings = _choose_by_content_with_warnings(
-        question, registry, hybrid, spaces, min_score
+        question, registry, hybrid, spaces, min_score, version=version
     )
     return candidates, truncated
 
@@ -531,6 +532,7 @@ def _choose_by_content_with_warnings(
     hybrid: Any,
     spaces: list[str] | None,
     min_score: float | None = None,
+    version: Any = None,
 ) -> tuple[list[tuple[PackInfo, float, list[str]]], list[str], list[str]]:
     """``choose_packs``가 빈 리스트를 낸 뒤에만 호출되는 콘텐츠 폴백.
 
@@ -547,6 +549,10 @@ def _choose_by_content_with_warnings(
     뜻이고(#541), ``BM25 latency over budget`` 접두 경고는 탐침이 예산을 넘었다는
     뜻이다(#569). 호출자는 두 종류를 가려 응답에 남긴다.
 
+    ``version``(#810 HS1, 6.6절)은 호출에서 한 번 해석한 좌표다. 모든 탐침과 팩별 대체 루프가
+    같은 좌표를 받는다. 그래서 만료 판본만 맞는 팩이 탐침 점수로 선택되지 않는다. ``None``이면 탐침
+    호출에 인자를 더하지 않는다.
+
     선택 기준은 (겹친 고유 토큰 수, 누적 BM25/FTS 점수, pack_id) 내림차순 --
     더 많은 서로 다른 질의어를 커버하는 팩을 우선하고, 동점이면 결정론적으로
     pack_id로 가른다(§7 항목11). 반환 점수는 실제 BM25 점수가 아니라 문턱값
@@ -556,6 +562,7 @@ def _choose_by_content_with_warnings(
     """
     if not registry or hybrid is None:
         return [], [], []
+    vkw: dict[str, Any] = {"version": version} if version is not None else {}
     threshold = _env_min_score() if min_score is None else float(min_score)
 
     pack_hits: dict[str, set[str]] = {}
@@ -571,6 +578,7 @@ def _choose_by_content_with_warnings(
             spaces,
             PER_PACK_PROBE_LIMIT,
             pack_ids=[p.pack_id for p in registry],
+            **vkw,
         )
         if isinstance(result, dict):
             fts_by_pack = result
@@ -587,6 +595,7 @@ def _choose_by_content_with_warnings(
             spaces,
             PER_PACK_PROBE_LIMIT,
             pack_ids=[p.pack_id for p in registry],
+            **vkw,
         )
         if isinstance(result_w, tuple) and len(result_w) == 2:
             if isinstance(result_w[0], dict):
@@ -599,6 +608,7 @@ def _choose_by_content_with_warnings(
             spaces,
             PER_PACK_PROBE_LIMIT,
             pack_ids=[p.pack_id for p in registry],
+            **vkw,
         )
         if isinstance(result, dict):
             bm25_by_pack = result
@@ -610,14 +620,14 @@ def _choose_by_content_with_warnings(
         else:
             with span("selection.fallback_bm25"):
                 bm25_hits = hybrid._bm25_search(  # noqa: SLF001 — 내부 프로브 전용 호출
-                    question, spaces, PER_PACK_PROBE_LIMIT, pack_ids=[pid]
+                    question, spaces, PER_PACK_PROBE_LIMIT, pack_ids=[pid], **vkw
                 )
         if fts_by_pack is not None:
             fts_hits = fts_by_pack.get(pid, [])
         else:
             with span("selection.fallback_fts"):
                 fts_hits = hybrid._fts_search(  # noqa: SLF001 (내부 프로브 전용 호출)
-                    question, spaces, PER_PACK_PROBE_LIMIT, pack_ids=[pid]
+                    question, spaces, PER_PACK_PROBE_LIMIT, pack_ids=[pid], **vkw
                 )
         if len(bm25_hits) >= PER_PACK_PROBE_LIMIT or len(fts_hits) >= PER_PACK_PROBE_LIMIT:
             truncated_packs.append(pid)

@@ -650,11 +650,15 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         spaces: list[str] | None = None,
         limit: int = 10,
         per_pack: bool = False,
+        version: Any = None,
     ) -> tuple[Any, list[str]] | None:
         """Search the node index. Returns ``None`` when it is not ready.
 
         Returns ``(hits, warnings)``; ``hits`` is a dict keyed by pack when
         ``per_pack``. The shape of each hit is the ``BM25Index.search`` shape.
+        ``version`` (#810 HS1) is the call's ``VersionScope``: its row condition
+        joins the pack and space conditions before the cut, and the search
+        checks the record line in its own snapshot.
         """
         if not self.supports_node_bm25:
             return None
@@ -674,7 +678,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             return _nbm.search(
                 conn, self._row_to_node, query,
                 pack_ids=pack_ids, spaces=spaces, limit=limit, per_pack=per_pack,
-                cache_scope=scope,
+                cache_scope=scope, version=version,
             )
         except _nbm.NotReadyError:
             return None
@@ -976,6 +980,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         include_unpackaged: bool = False,
         limit: int = 20,
         spaces: list[str] | None = None,
+        version: Any = None,
     ) -> list[dict[str, Any]]:
         """본문(doc_sources) FTS5 키워드 검색 — 하이브리드 키워드 레그.
 
@@ -1044,6 +1049,12 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         method skips such a row and returns the other hits. It logs one
         warning with the skip count. A skipped row still counts against the
         ``limit`` cut, so the method can return fewer than ``limit`` hits.
+
+        VERSIONS (#810 HS1): ``version`` is the call's ``VersionScope`` or
+        None. With it, the space condition of the rank becomes the source row
+        condition of the scope (acceptance and revision node space for a
+        revision source, metadata space for any other row). It filters the
+        candidates before the scores and the cut; the statistics stay the same.
         """
         if not self._available or not self._fts_ok:
             return []
@@ -1053,7 +1064,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             return []
         if not self._conn:
             return []
-        rows = self._keyword_ranked(query, pack_ids, spaces, lambda ranked: ranked.top(limit))
+        rows = self._keyword_ranked(query, pack_ids, spaces, lambda ranked: ranked.top(limit), version)
         out: list[dict[str, Any]] = []
         skipped = 0
         for hit, row in rows:
@@ -1065,8 +1076,15 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         _warn_skipped_hits(skipped)
         return out
 
-    def _keyword_scope(self, pack_ids: list[str], spaces: list[str] | None) -> _frank.Scope:
-        """Pack and space SQL of one FTS keyword call (#147 pack predicate, #52 spaces)."""
+    def _keyword_scope(
+        self, pack_ids: list[str], spaces: list[str] | None, version: Any = None
+    ) -> _frank.Scope:
+        """Pack and space SQL of one FTS keyword call (#147 pack predicate, #52 spaces).
+
+        #810 HS1: with ``version`` the space condition is the scope's source row
+        condition on ``s.source_id``, which carries the metadata space test for
+        rows that are not revisions.
+        """
         packs = tuple(sorted({p for p in pack_ids if p}))
         pack_expr = self._dialect.json_truthy_text("s.metadata", "pack_id")
         params: dict[str, Any] = {}
@@ -1078,6 +1096,8 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             names = [f"space{i}" for i in range(len(spaces))]
             space_cond = f"{space_expr} IN ({', '.join(':' + n for n in names)})"
             params.update(zip(names, spaces, strict=True))
+        if version is not None:
+            space_cond = version.source_sql("s.source_id", space_cond, spaces)
         return _frank.Scope(pack_expr, params, space_cond, packs)
 
     def _keyword_ranked(
@@ -1086,6 +1106,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         pack_ids: list[str],
         spaces: list[str] | None,
         pick: Callable[[_frank.Ranked], list[_frank.Hit]],
+        version: Any = None,
     ) -> list[tuple[_frank.Hit, Any]]:
         """Rank in one read snapshot, keep ``pick(ranked)`` and read their rows.
 
@@ -1097,7 +1118,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         the thread connection and gets no cache, because its snapshot may hold
         uncommitted writes.
         """
-        scope = self._keyword_scope(pack_ids, spaces)
+        scope = self._keyword_scope(pack_ids, spaces, version)
         conn = self._conn
         own = not conn.in_transaction
         if own:
@@ -1119,6 +1140,9 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             if own:
                 conn.execute("BEGIN")
             hits = pick(_frank.rank(conn, query, scope, committed=own, open_cache=open_cache))
+            if version is not None:
+                # #810 HS1 (design 13): the record line of this snapshot.
+                version.check_epoch(conn)
             found = self._keyword_rows(conn, scope, hits)
             if found is None:
                 # Lead ruling (#814): drop the cache and rank once more without it in
@@ -1201,6 +1225,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         pack_ids: list[str],
         per_pack_limit: int,
         spaces: list[str] | None = None,
+        version: Any = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """#437: top ``per_pack_limit`` FTS hits of EACH pack in one call.
 
@@ -1231,7 +1256,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         out: dict[str, list[dict[str, Any]]] = {}
         skipped = 0
         for hit, row in self._keyword_ranked(
-            query, pack_ids, spaces, lambda ranked: ranked.per_pack(per_pack_limit)
+            query, pack_ids, spaces, lambda ranked: ranked.per_pack(per_pack_limit), version
         ):
             meta = _hit_metadata(row["meta"])
             if meta is None:

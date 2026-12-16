@@ -946,6 +946,28 @@ def extract(
     default=False,
     help="Output an envelope JSON {question, selected_packs, pack_filter, results}.",
 )
+@click.option(
+    "--known-seq",
+    "known_seq",
+    type=int,
+    default=None,
+    help="as_of.known_seq of an earlier --json-envelope response. Give it with --epoch. (#810)",
+)
+@click.option(
+    "--epoch",
+    "epoch",
+    default=None,
+    help="as_of.epoch of an earlier --json-envelope response. Give it with --known-seq. (#810)",
+)
+@click.option(
+    "--valid-window",
+    "valid_window",
+    default=None,
+    help=(
+        "as_of.valid_window of an earlier --json-envelope response, as JSON. The legacy "
+        "--json-output list has no as_of block. (#810)"
+    ),
+)
 def query(
     question: str,
     spaces: str | None,
@@ -958,6 +980,9 @@ def query(
     include_unpackaged: bool,
     show_pack: bool,
     json_envelope: bool,
+    known_seq: int | None = None,
+    epoch: str | None = None,
+    valid_window: str | None = None,
 ) -> None:
     """Run a hybrid query and print results."""
     from opencrab.auth import require_local_principal
@@ -970,12 +995,35 @@ def query(
         resolve_packs,
         validate_pack_family,
     )
+    from opencrab.versions import search as vsearch
+    from opencrab.versions.coords import ReadError
 
     # #585: a bad family name is a usage error, before any store is opened.
     try:
         pack_family = validate_pack_family(pack_family)
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--pack-family") from exc
+
+    def version_error(exc: ReadError) -> None:
+        # #810 HS1 (design 13): the MCP error names, as JSON on stdout for the envelope.
+        if json_envelope or json_output:
+            click.echo(json.dumps(exc.payload(), ensure_ascii=False))
+        else:
+            console.print(f"[red]{exc.error}: {exc.detail}[/red]")
+        raise SystemExit(1)
+
+    window_arg: Any = None
+    if valid_window is not None:
+        try:
+            window_arg = json.loads(valid_window)
+        except ValueError:
+            version_error(ReadError("invalid_time_value", "valid_window must be a JSON object"))
+    try:
+        version_args = vsearch.normalize_args(
+            {"known_seq": known_seq, "epoch": epoch, "valid_window": window_arg}
+        )
+    except ReadError as exc:
+        version_error(exc)
 
     # #147: CLI query is a read entry point like the MCP/REST ones and must
     # derive its filter from the same readable-pack scope -- previously this
@@ -1009,20 +1057,28 @@ def query(
     space_filter = [s.strip() for s in spaces.split(",")] if spaces else None
 
     scope = read_scope(sql, principal)
-    selection = resolve_packs(
-        question,
-        list(pack_ids) if pack_ids else None,
-        auto_pack,
-        include_unpackaged,
-        cfg.local_data_dir,
-        scope=scope,
-        raise_on_error=True,
-        sql=sql,
-        principal=principal,
-        hybrid=hybrid,
-        spaces=space_filter,
-        pack_family=pack_family,
-    )
+    version = None
+    try:
+        version = vsearch.resolve(graph=neo4j, docs=docs if docs.available else None, vec=chroma, sql=sql,
+                                  full_scope=scope, args=version_args)
+        vkw: dict[str, Any] = {"version": version} if version is not None else {}
+        selection = resolve_packs(
+            question,
+            list(pack_ids) if pack_ids else None,
+            auto_pack,
+            include_unpackaged,
+            cfg.local_data_dir,
+            scope=scope,
+            raise_on_error=True,
+            sql=sql,
+            principal=principal,
+            hybrid=hybrid,
+            spaces=space_filter,
+            pack_family=pack_family,
+            **vkw,
+        )
+    except ReadError as exc:
+        version_error(exc)
     effective_pack_ids = selection.effective_pack_ids
     selected_packs = selection.selected_packs
     auto_pack = selection.auto_pack_active
@@ -1035,13 +1091,17 @@ def query(
             err=True,
         )
 
-    outcome = hybrid.query(
-        question=question,
-        spaces=space_filter,
-        limit=limit,
-        pack_ids=effective_pack_ids,
-        full_scope=scope,
-    )
+    try:
+        outcome = hybrid.query(
+            question=question,
+            spaces=space_filter,
+            limit=limit,
+            pack_ids=effective_pack_ids,
+            full_scope=scope,
+            **vkw,
+        )
+    except ReadError as exc:
+        version_error(exc)
     results = outcome.results[offset:limit]
     # #51: spaces 필터의 과도기 경고(백필 전 기존 벡터 제외)를 pack 경고와 동일하게 echo.
     # outcome.warnings 는 query() 의 반환값(지역 변수)이라 인스턴스 상태 경합이 없다.
@@ -1085,6 +1145,8 @@ def query(
             measure=lambda value: len(
                 (json.dumps(value, indent=2, ensure_ascii=False, default=str) + "\n").encode("utf-8")
             ),
+            # #810 HS1 (design 8.1): a version store reserves the as_of block first.
+            **({"reserve": ("as_of", version.as_of(), version.always_as_of())} if version is not None else {}),
         )
         click.echo(json.dumps(envelope, indent=2, ensure_ascii=False, default=str))
         return

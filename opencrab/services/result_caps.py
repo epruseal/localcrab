@@ -38,7 +38,10 @@ QUERY_RESPONSE_CHAR_BUDGET = 500_000
 _FULL_TEXT_TOOL = "ontology_get_source_range"
 _SOURCE_LOCATOR_VERSION = "1"
 _FOLD_KEY = "folded_duplicates"
-_GRAPH_CONTEXT_SKIP = ("anchor_id", "edge_endpoints", "edge")
+_GRAPH_CONTEXT_SKIP = ("anchor_id", "edge_endpoints", "edge", "version_ref")
+# #810 HS1 (design 8.2): identifier fields of a version block are not cut.
+_VERSION_SKIP = ("logical_id", "version_id", "content_id", "jurisdiction", "source_key",
+                 "parallel_key", "version_key", "time_zone")
 _PRIVATE_PROVENANCE = "_query_provenance"
 _PRIVATE_PROVENANCE_INVALIDATED = "_query_provenance_invalidated"
 _PRIVATE_TRANSFORMED = "_query_text_transformed"
@@ -230,6 +233,19 @@ def cap_query_item(
     if context_changed:
         updates["graph_context"] = new_context
 
+    # #810 HS1: the version block and the arrival list. Both are absent outside a
+    # version store, so an item there keeps its old shape.
+    if "version" in public_item:
+        new_version, version_changed = _cap(
+            public_item["version"], ["version"], limit, cuts, _VERSION_SKIP
+        )
+        if version_changed:
+            updates["version"] = new_version
+    if "arrivals" in public_item:
+        new_arrivals, arrivals_changed = _cap(public_item["arrivals"], ["arrivals"], limit, cuts)
+        if arrivals_changed:
+            updates["arrivals"] = new_arrivals
+
     members_changed = False
     if folded and isinstance(new_metadata, dict):
         block = new_metadata.get(_FOLD_KEY)
@@ -340,12 +356,33 @@ def apply_response_budget(
     budget: int = QUERY_RESPONSE_CHAR_BUDGET,
     offset: int = 0,
     measure: Callable[[Any], int] = _wire_length,
+    reserve: tuple[str, Any, bool] | None = None,
 ) -> dict[str, Any]:
     """Return the response to send. See the decision table in the design doc.
 
     Row A: within budget, the same object. Row B: over budget and at least one
     result fits, the largest tested prefix. Row C: the fixed error.
+
+    ``reserve`` (#810 HS1, design 8.1) is ``(key, value, always)``. Every
+    measure counts the response with ``key: value`` at its end, so the block
+    takes its budget before the results. The chosen response keeps the key
+    when ``always`` is true or it has ``next_offset``; else the key goes
+    away again, which only makes the response smaller. None keeps the old
+    behaviour exactly.
     """
+    if reserve is not None:
+        key, value, always = reserve
+        full = dict(response)
+        full[key] = value
+        out = apply_response_budget(full, budget=budget, offset=offset, measure=measure)
+        if "error" in out and "results" not in out:
+            return out
+        if always or "next_offset" in out:
+            return out
+        if out is full:
+            return response
+        return {k: v for k, v in out.items() if k != key}
+
     results = response["results"]
     n = len(results)
     length = measure(response)
