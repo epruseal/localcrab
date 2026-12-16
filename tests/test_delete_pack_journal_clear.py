@@ -43,7 +43,7 @@ def _all_done_journal(created_at: str) -> dict:
 
 
 class TestCompletedDeleteClearsJournal:
-    def test_delete_reload_delete_proceeds_without_resume(self, stores,tmp_path):
+    def test_delete_reload_delete_proceeds_without_resume(self, stores, tmp_path):
         """다섯 파일: 삭제, 재적재, `resume` 없는 재삭제가 진행하고 매번 저널이 없다."""
         graph, docs = stores
         _seed_pack(graph, docs, tmp_path, "p", ["a1", "a2"])
@@ -57,7 +57,7 @@ class TestCompletedDeleteClearsJournal:
         assert _live_node_ids(graph, ["a1", "a2"]) == set()
         assert delete_journal.load_journal(tmp_path, "p") is None
 
-    def test_call_that_leaves_an_axis_not_done_keeps_the_journal(self, stores,tmp_path):
+    def test_call_that_leaves_an_axis_not_done_keeps_the_journal(self, stores, tmp_path):
         """가용하지 않은 벡터 백엔드는 벡터 축을 끝내지 못한다. 저널은 남는다."""
         graph, docs = stores
         _seed_pack(graph, docs, tmp_path, "p", ["a1"])
@@ -69,7 +69,7 @@ class TestCompletedDeleteClearsJournal:
         with pytest.raises(delete_journal.DeletePackJournalPending):
             _delete("p", graph, docs, _NoVec(), sql=_registry(tmp_path))
 
-    def test_interrupted_journal_raises_then_resume_completes_and_clears(self, stores,tmp_path):
+    def test_interrupted_journal_raises_then_resume_completes_and_clears(self, stores, tmp_path):
         """중단 저널: 기본 호출은 무쓰기 Pending, `resume=True` 완주 뒤 저널이 없다."""
         graph, docs = stores
         _seed_pack(graph, docs, tmp_path, "p", ["a1"])
@@ -88,7 +88,7 @@ class TestCompletedDeleteClearsJournal:
         assert delete_journal.load_journal(tmp_path, "p") is None
 
     def test_complete_journal_left_by_a_crash_before_clear_needs_explicit_resume(
-        self, stores,tmp_path
+        self, stores, tmp_path
     ):
         """정리 직전 충돌로 남은 완료 저널도 기본 호출은 Pending이다. 재개가 정리한다."""
         graph, docs = stores
@@ -105,8 +105,26 @@ class TestCompletedDeleteClearsJournal:
         _delete("p", graph, docs, _NoVec(), sql=_registry(tmp_path))
         assert _live_node_ids(graph, ["a1"]) == set()
 
+    def test_all_done_entry_journal_resume_that_ends_not_done_keeps_the_journal(
+        self, stores, tmp_path
+    ):
+        """정리 판정은 진입 저널이 아니라 이번 호출이 끝낸 축으로 한다.
+
+        모든 축이 `done` 인 저널로 진입해도 `resume=True` 가 벡터 축을 끝내지 못하면 저널이 남는다.
+        """
+        graph, docs = stores
+        _seed_pack(graph, docs, tmp_path, "p", ["a1"])
+        row = get_pack(_registry(tmp_path), "p")
+        delete_journal.save_journal(tmp_path, "p", _all_done_journal(row["created_at"]))
+        _delete("p", graph, docs, _ChromaShapedButUnavailable(), sql=_registry(tmp_path), resume=True)
+        journal = delete_journal.load_journal(tmp_path, "p")
+        assert journal is not None
+        assert journal["axes"]["vectors"]["done"] is False
+        assert not delete_journal.is_complete(journal)
+        assert _live_node_ids(graph, ["a1"]) == {"a1"}
+
     def test_clear_failure_returns_the_result_and_keeps_the_journal(
-        self, stores,tmp_path, monkeypatch, caplog
+        self, stores, tmp_path, monkeypatch, caplog
     ):
         """정리 실패는 커밋된 삭제 결과를 바꾸지 않는다. 저널이 남고 경고를 남긴다."""
         graph, docs = stores
@@ -130,7 +148,8 @@ class TestCompletedDeleteClearsJournal:
         _delete("p", graph, docs, _NoVec(), sql=_registry(tmp_path), resume=True)
         assert delete_journal.load_journal(tmp_path, "p") is None
 
-    def test_clear_uses_the_requested_lock_timeout(self, stores,tmp_path, monkeypatch):
+    def test_clear_uses_the_requested_lock_timeout(self, stores, tmp_path, monkeypatch):
+        """`delete_pack` 의 `lock_timeout` 이 저널 정리의 잠금 대기 상한으로 간다."""
         graph, docs = stores
         _seed_pack(graph, docs, tmp_path, "p", ["a1"])
         seen = []
@@ -170,6 +189,13 @@ class TestIsComplete:
     def test_schema2_journal_is_not_judged(self):
         journal = {"schema": 2, "pack_id": "p", "operation_id": "a" * 32,
                    "incarnation": "b" * 32, "state": "committed", "result": [0, 0, 0]}
+        assert delete_journal.is_complete(journal) is False
+
+    @pytest.mark.parametrize("schema", [True, 1.0, 2, "1", None])
+    def test_schema_must_be_exactly_the_integer_one(self, schema):
+        """모든 축이 `done` 이어도 `schema` 가 정수 1이 아니면 미완료다."""
+        journal = _all_done_journal("t")
+        journal["schema"] = schema
         assert delete_journal.is_complete(journal) is False
 
 

@@ -186,10 +186,14 @@ def is_complete(journal: Any) -> bool:
     """schema 1 저널의 모든 축이 정확히 `done=True` 이면 참이다.
 
     축이 빠졌거나 `done` 이 `True` 가 아니거나 모양이 다르면 거짓이다(보수적 판정).
+    `schema` 도 정확히 정수 1이어야 한다. `True` 와 `1.0` 은 `== 1` 이지만 완료로 보지 않는다.
     진입한 저널을 끝난 삭제로 접는 데 쓰지 않는다. 재개 도중 죽은 저널도 모든 축이
     참일 수 있기 때문이다(#682). 한 호출이 정상 종료한 뒤의 정리 판정에만 쓴다.
     """
-    if not isinstance(journal, dict) or journal.get("schema") != JOURNAL_SCHEMA:
+    if not isinstance(journal, dict):
+        return False
+    schema = journal.get("schema")
+    if type(schema) is not int or schema != JOURNAL_SCHEMA:
         return False
     axes = journal.get("axes")
     if not isinstance(axes, dict):
