@@ -76,6 +76,7 @@ from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._graph_common import _merge_space, decode_properties
 from opencrab.stores._sql_dialect import POSTGRES
 from opencrab.stores._sql_graph_base import GRAPH_STORE_SCHEMA, GraphTx, _SqlGraphStoreBase
+from opencrab.versions.schema import not_content_sql
 
 logger = logging.getLogger(__name__)
 
@@ -415,6 +416,10 @@ class PGGraphStore(_SqlGraphStoreBase):
         `pack_id`) are joined into the LATERAL subquery itself, so
         `LIMIT :cap` applies AFTER filtering, not before (issue #62, and
         issue #52 for the space leg).
+
+        #809 10.1: both branches drop an edge whose other endpoint is a
+        revision node (``vrev:``) ahead of ``LIMIT``, same as the base's
+        ``_fetch_edges_for_node``.
         """
         if not frontier_ids:
             return {}
@@ -429,7 +434,7 @@ class PGGraphStore(_SqlGraphStoreBase):
                 CROSS JOIN LATERAL (
                     SELECT {type_col} AS c1, {id_col} AS c2, relation, properties
                     FROM {self._table('graph_edges')}
-                    WHERE {anchor_col} = f.frontier_id
+                    WHERE {anchor_col} = f.frontier_id AND {not_content_sql(id_col)}
                     LIMIT :cap
                 ) e
                 """
@@ -456,7 +461,8 @@ class PGGraphStore(_SqlGraphStoreBase):
                     FROM {self._table('graph_edges')} ge
                     JOIN {self._table('graph_nodes')} gn
                       ON gn.node_type = ge.{type_col} AND gn.node_id = ge.{id_col}
-                    WHERE ge.{anchor_col} = f.frontier_id AND {extra_where}
+                    WHERE ge.{anchor_col} = f.frontier_id AND {not_content_sql('ge.' + id_col)}
+                      AND {extra_where}
                     LIMIT :cap
                 ) e
                 """

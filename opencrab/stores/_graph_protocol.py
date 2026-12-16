@@ -888,12 +888,16 @@ class GraphStoreExtended(Protocol):
         ...
 
     def count_exported_nodes_scoped(
-        self, pack_ids: list[str], space: str | None = None
+        self, pack_ids: list[str], space: str | None = None, *, include_revisions: bool = False
     ) -> int:
         """Exact ``COUNT`` counterpart to ``export_nodes_scoped``, same
         predicate, unbounded by any LIMIT (issue #54's reasoning, applied
         to the scoped predicate). Empty ``pack_ids`` -> ``0`` without
         querying.
+
+        #809 10.1: revision nodes (``vrev:``) are not counted, the same
+        as ``export_nodes_scoped``. ``include_revisions=True`` counts
+        them; only the residue diagnosis (#407) passes it.
         """
         ...
 
@@ -914,7 +918,7 @@ class GraphStoreExtended(Protocol):
         """
         ...
 
-    def count_exported_edges_scoped(self, pack_ids: list[str]) -> int:
+    def count_exported_edges_scoped(self, pack_ids: list[str], *, include_revisions: bool = False) -> int:
         """Exact ``COUNT`` counterpart to ``export_edges_scoped``, same AND
         predicate (both endpoints' ``pack_id`` in ``pack_ids``, AND the
         edge's own ``pack_id`` -- if any -- also in ``pack_ids``), unbounded
@@ -924,7 +928,13 @@ class GraphStoreExtended(Protocol):
         without querying. Declared on Local/PG/Neo4j only, same as
         ``export_edges_scoped`` -- Kuzu has neither ``export_edges`` nor
         ``export_edges_scoped``, so there is no edge-export predicate here
-        to count."""
+        to count.
+
+        #809 10.1 (#841): an edge with a version revision (``vrev:``) at
+        either end is not counted, same as ``export_edges_scoped``.
+        ``include_revisions=True`` counts every stored edge; only the
+        residue diagnosis (#407) uses it. Neo4j has no version rows and
+        ignores the flag."""
         ...
 
     def get_node_by_id_scoped(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:

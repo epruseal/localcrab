@@ -1582,11 +1582,12 @@ class Neo4jStore:
             ]
 
     def count_exported_nodes_scoped(
-        self, pack_ids: list[str], space: str | None = None
+        self, pack_ids: list[str], space: str | None = None, *, include_revisions: bool = False
     ) -> int:
         """Exact ``count(n)`` counterpart to ``export_nodes_scoped``, same
         predicate, unbounded by any LIMIT. Empty ``pack_ids`` -> ``0``
-        without querying."""
+        without querying. ``include_revisions`` has no effect here: no
+        version write reaches Neo4j (#809 10.1, #841)."""
         self._require_available()
         if not pack_ids:
             return 0
@@ -1638,10 +1639,10 @@ class Neo4jStore:
                 for record in result
             ]
 
-    def count_exported_edges_scoped(self, pack_ids: list[str]) -> int:
+    def count_exported_edges_scoped(self, pack_ids: list[str], *, include_revisions: bool = False) -> int:
         """Exact ``count(r)`` counterpart to ``export_edges_scoped``, same
         AND predicate, unbounded by any LIMIT. Empty ``pack_ids`` -> ``0``
-        without querying."""
+        without querying. ``include_revisions`` has no effect here (#841)."""
         self._require_available()
         if not pack_ids:
             return 0

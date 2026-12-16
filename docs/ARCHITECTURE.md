@@ -13,6 +13,7 @@
 9. [그래프/문서 노드 키 집합 정합성 (#317)](#9-그래프문서-노드-키-집합-정합성-317)
 10. [질의 결과의 동일 본문 접기 (#482)](#10-질의-결과의-동일-본문-접기-482)
 11. [질의 응답 크기 처리 (#511)](#11-질의-응답-크기-처리-511)
+12. [기존 읽기의 판본 행 제외 (#841)](#12-기존-읽기의-판본-행-제외-841)
 
 ---
 
@@ -1134,4 +1135,69 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 ```bash
 .venv/bin/pytest tests/test_query_result_caps.py -q
+```
+
+## 12. 기존 읽기의 판본 행 제외 (#841)
+
+판본 쓰기(#839)는 개정본 노드(`vrev:`)와 개정본의 내용 엣지를 일반
+`graph_nodes`, `graph_edges` 행으로 쓴다. 시간 조건이 없는 기존 읽기는 이 행을
+내지 않는다(#809 설계 10.1절). 시간 조건으로 판본을 고르는 읽기는 판본 읽기
+도구(#840)의 몫이다.
+
+- 판정은 id 접두사 `vrev:` 하나다. SQL 조건은
+  `opencrab/versions/schema.py`의 `not_content_sql`이고, SQLite와 PostgreSQL에서
+  같은 바이트 비교다. 판본 표를 조인하지 않으므로 판본 행이 없는 저장소의 열거
+  결과는 바뀌지 않고, 열거 질의에 조인 비용이 더해지지 않는다. #821 색인 전용
+  개수는 개정본 행의 색인 범위를 빼므로 그 비용이 개정본 수에 비례한다.
+- 개정본을 빼는 읽기: 노드 목록과 개수(`export_nodes_scoped`,
+  `count_exported_nodes_scoped`), 엣지 목록과 개수(`export_edges_scoped`,
+  `count_exported_edges_scoped`), 이웃 확장(`find_neighbors`), 관계 조회
+  (`find_by_relations_scoped`, `find_by_relations`), 경로(`find_path`). 조건은 범위
+  조건과 같은 자리, 곧 `LIMIT`과 개수 세기 앞이다. 엣지는 끝점 하나라도 개정본이면
+  빠진다. 개정본 앵커는 빈 결과다. 범위 목록을 쓰는 팩 내보내기와 REST 그래프
+  보기도 개정본을 내지 않는다.
+- 논리 대상 노드와 사건 대상(`evt:`)은 지금처럼 나온다.
+- 잔여 진단(#407)의 그래프 축은 `include_revisions=True`로 팩의 모든 행을 센다.
+- `list_packs`의 `node_count`는 팩 크기이므로 모든 행을 센다. 대체 제목
+  (`source_package_title`)은 개정본 노드에서 가져오지 않는다.
+- 키워드 검색 `search_nodes`의 시간 조건은 #810이 정한다.
+- 그래프 저장소 함수의 분류 목록은 `tests/test_graph_read_inventory.py`가 소스에서
+  수집해 대조한다. 수집 대상은 `graph_nodes`나 `graph_edges`를 `SELECT`하는
+  함수와 그 함수를 `self`, `cls`, `super()`로 부르는 함수다. 쓰기 함수도 수집되며
+  이름으로 `write`에 분류한다. 분류 없는 새 함수가 생기면 시험이 실패한다. 다른
+  모듈의 함수를 거쳐 부르는 읽기는 수집하지 않는다.
+
+### 직접 읽기의 판본 필드
+
+`ontology_get_node`는 id를 직접 받으므로 개정본도 찾는다. 대신 판본 필드를 더해
+호출자가 그 행이 판본의 일부임을 알게 한다(#809 설계 10.2절).
+
+- 개정본 id는 `version_ref`를 더한다. 판본 식별 키(`version_id`, `logical_id`,
+  `jurisdiction`, `source_key`, `parallel_key`, `version_key`), `epoch`,
+  `known_seq`(지금 기록 경계 `B`), `state`, `current_use`, `closed_by`다.
+- `state`는 이 개정본을 가리킨 기록 상태 가운데 `recorded_from_seq <= B`인 가장
+  최근 상태 하나다. 모양은 `ontology_versions` 항목의 `state`와 같다. 그런 상태가
+  없으면 `null`이다. 나머지 상태는 `ontology_versions`의 `history`로 읽는다.
+- 그 상태가 `B`에 열려 있으면 `current_use`가 `true`다. 내용 정정이나 철회로
+  닫혔으면 `false`이고 `closed_by`가 `correction` 또는 `retraction`이다. 되돌린
+  내용이 같은 개정본을 다시 쓰면 최근 상태가 열려 있으므로 `true`다.
+- 논리 대상 id는 `version_axis`(`valid` 또는 `event`)를 더한다.
+- 두 필드는 판본 행이 있을 때만 생긴다. 판본 표가 없거나 판본 읽기를 할 수 없는
+  배치이면 응답은 지금과 같다. 범위 밖 id는 지금처럼 `found: false`다.
+- 판본 읽기를 할 수 있는 배치에서는 노드 본문, 범위 확인, 판본 필드를 판본 읽기
+  트랜잭션 하나에서 읽는다. 본문 질의와 해석은 `get_node_by_id_scoped`와 같다
+  (`scoped_node_query`, `scoped_node_props`). 그래서 호출 중에 팩 삭제가 끝나도
+  응답은 삭제 전 상태나 삭제 뒤 상태 하나다. 판본 읽기를 할 수 없는 배치는 기존
+  조회 하나만 한다.
+- 비용: 호출마다 읽기 전용 연결을 새로 열고 판본 스키마를 검사한다. 단일 SQLite에서
+  판본 표가 없으면 검사가 빨리 끝난다. 스키마 검사는 DDL 토큰화 결과를 기억한다.
+  재현은 아래 명령의 `node_snapshot` 반복 호출로 잰다.
+- 판본 읽기의 다른 오류(작업 단위 안 호출, 파일 교체 감지 등)는 `get_node` 오류로
+  올린다. 판본 필드 없이 본문만 내지 않는다.
+
+### 재현 명령
+
+```bash
+.venv/bin/pytest tests/test_graph_read_inventory.py tests/test_versions_read_exclusion.py \
+  tests/test_versions_read_exclusion_dialects.py tests/test_versions_get_node_fields.py -q
 ```

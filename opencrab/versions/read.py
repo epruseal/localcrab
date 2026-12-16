@@ -1055,3 +1055,102 @@ def read_versions(req: Request, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
         if mode == "history":
             return _history(ctx, first)
         return _timeline(ctx, first)
+
+
+# ---------------------------------------------------------------------------
+# 직접 읽기의 판본 필드(#809 계약 10.2절, #841)
+# ---------------------------------------------------------------------------
+
+_REF_KEYS = ("version_id", "logical_id", "jurisdiction", "source_key", "parallel_key", "version_key")
+
+
+def node_snapshot(node_id: str, packs: list[str], *, graph: Any, docs: Any, vec: Any,
+                  sql: Any) -> tuple[dict[str, Any] | None, dict[str, Any]] | None:
+    """``ontology_get_node``의 노드와 판본 필드를 읽기 트랜잭션 하나에서 읽는다.
+
+    돌려주는 값은 ``(노드, 판본 필드)``다. 노드는 ``get_node_by_id_scoped``와 같은 질의와 해석으로
+    읽고, 범위 밖이거나 없으면 ``None``이다. 개정본 id는 ``version_ref``, 논리 대상 id는
+    ``version_axis``를 판본 필드로 낸다. 판본 행이 없으면 판본 필드는 빈 dict다.
+
+    판본 표가 없거나 판본 읽기를 할 수 없는 배치이면 ``None``을 돌려준다. 호출자는 기존 조회를 쓴다.
+    그래서 판본 표가 없는 저장소의 응답은 지금과 같다. 그 밖의 읽기 오류는 그대로 올린다.
+    작업 단위 안에서는 읽기 트랜잭션을 열 수 없으므로 오류다(``read_transaction``).
+    """
+    if not packs:
+        return None
+    try:
+        with read_tx.open_reader(graph=graph, docs=docs, vec=vec, sql=sql) as r:
+            packs = sorted(set(packs))
+            row = _scoped_node_row(r, node_id, packs)
+            if row is None:
+                return None, {}
+            return r.graph.scoped_node_props(row), _node_fields(r, node_id, packs)
+    except ReadError as exc:
+        if exc.error == read_tx.UNAVAILABLE:
+            return None
+        raise
+
+
+def _scoped_node_row(r: read_tx.Reader, node_id: str, packs: list[str]) -> tuple | None:
+    """``get_node_by_id_scoped``의 질의를 이 트랜잭션에서 실행한다. 손상 JSON 재시도도 같다.
+
+    PostgreSQL은 ``properties``가 JSONB라 손상 JSON이 없다. 오류가 나면 트랜잭션이 깨지므로
+    재시도하지 않는다.
+    """
+    g = r.graph
+    query, params = g.scoped_node_query(node_id, packs, safe=False)
+    try:
+        return r.one("node:body", query, params)
+    except Exception as exc:
+        if r.dialect != "sqlite" or not g._is_malformed_json_error(exc):
+            raise
+    query, params = g.scoped_node_query(node_id, packs, safe=True)
+    return r.one("node:body_safe", query, params)
+
+
+def _node_fields(r: read_tx.Reader, node_id: str, packs: list[str]) -> dict[str, Any]:
+    """범위 안에서 찾은 노드의 판본 필드. 범위 확인은 호출자의 노드 질의가 했다."""
+    from opencrab.versions.schema import is_content_id
+
+    t = r.table
+    if is_content_id(node_id):
+        ref = _revision_ref(r, node_id, packs)
+        return {} if ref is None else {"version_ref": ref}
+    params = {"l": node_id}
+    cond = r.in_array("pack_id", "packs", packs, params)
+    row = r.one("node:axis", f"SELECT axis_kind FROM {t('logical_targets')} WHERE logical_id = :l AND {cond}",
+                params)
+    return {} if row is None else {"version_axis": str(row[0])}
+
+
+def _revision_ref(r: read_tx.Reader, content_id: str, packs: list[str]) -> dict[str, Any] | None:
+    """10.2절의 ``version_ref``. ``B``는 지금 기록 경계 ``H``다.
+
+    상태는 이 개정본을 가리킨 기록 상태 가운데 ``recorded_from_seq <= B``인 가장 최근 상태 하나다.
+    그 상태가 ``B``에 열려 있으면 ``current_use``가 참이다. 내용 정정이나 철회로 닫혔으면 거짓이고
+    ``closed_by``가 닫은 쓰기의 종류를 적는다. 그런 상태가 없으면 ``state``는 ``None``이다.
+    """
+    t = r.table
+    epoch, b, _b_us = _clock(r)
+    params: dict[str, Any] = {"cid": content_id}
+    cond = r.in_array("v.pack_id", "packs", packs, params)
+    row = r.one("node:revision",
+                "SELECT " + ", ".join(f"v.{k}" for k in _REF_KEYS) + f" FROM {t('content_revisions')} cr "
+                f"JOIN {t('versions')} v ON v.version_id = cr.version_id WHERE cr.content_id = :cid AND {cond}",
+                params)
+    if row is None:
+        return None
+    ref: dict[str, Any] = {k: str(v) for k, v in zip(_REF_KEYS, row, strict=True)}
+    ref.update({"epoch": epoch, "known_seq": b, "state": None, "current_use": None, "closed_by": None})
+    srow = r.rows("node:revision_state",
+                  version_select(r, "s") + "WHERE s.version_id = :vid AND s.content_id = :cid "
+                  "AND s.recorded_from_seq <= :b ORDER BY s.recorded_from_seq DESC LIMIT 1",
+                  {"vid": ref["version_id"], "cid": content_id, "b": b})
+    if not srow:
+        return ref
+    rec = as_record(srow[0])
+    ref["state"] = version_item(rec, b)["state"]
+    closed = closed_by(rec, b)
+    ref["current_use"] = closed is None
+    ref["closed_by"] = closed
+    return ref

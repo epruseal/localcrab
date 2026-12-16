@@ -362,7 +362,12 @@ def ontology_add_edge(
             "decode. Then found stays true and the response adds "
             "property_decode_error=true at the top level. Its properties are not "
             "trustworthy. For a row so broken that its ownership cannot be read, "
-            "the tool answers found=false, as for an absent node. (#428)"
+            "the tool answers found=false, as for an absent node. (#428) "
+            "For a version revision id the response adds version_ref: the version, its "
+            "logical target, epoch, known_seq, the latest recorded state that used this "
+            "revision, current_use and closed_by. For a logical target id it adds "
+            "version_axis (valid or event); read versions with ontology_versions. Both "
+            "fields appear only when version rows exist. (#841)"
         ),
         "inputSchema": {
             "type": "object",
@@ -383,15 +388,26 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
     scoped predicate must run in the store query before any result limit.
     All four backends implement the scoped form (see
     opencrab/stores/_graph_protocol.py).
+
+    #841 (#809 10.2): when the store can do version reads, the same scoped
+    query runs in one version read transaction with the version fields, so
+    the node and its ``version_ref``/``version_axis`` come from one snapshot.
+    Otherwise the plain lookup runs and the response is as before.
     """
     from opencrab.mcp.tools import _clean_str, _current_read_scope, _get_context
+    from opencrab.versions import read
 
     ctx = _get_context()
     graph = ctx["neo4j"]
     node_id = _clean_str(node_id)
     # #147: scope at the store, not after the lookup result has been chosen.
     scope = _current_read_scope(ctx)
-    result = graph.get_node_by_id_scoped(node_id, sorted(scope))
+    snapshot = read.node_snapshot(node_id, sorted(scope), graph=graph, docs=ctx.get("mongo"),
+                                  vec=ctx.get("chroma"), sql=ctx.get("sql"))
+    if snapshot is None:
+        result, version_fields = graph.get_node_by_id_scoped(node_id, sorted(scope)), {}
+    else:
+        result, version_fields = snapshot
 
     # A node outside the scope returns the response an absent node returns.
     # Identical apart from the node_id echoed back, which is the caller's own
@@ -423,6 +439,10 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
     # at the top level so a caller does not read {} as a real empty node.
     if result.get("property_decode_error"):
         response["property_decode_error"] = True
+    # #841 (#809 10.2): a revision id gets ``version_ref`` and a logical
+    # target id gets ``version_axis``. Both appear only when version rows
+    # exist, so other responses keep their keys and shape.
+    response.update(version_fields)
     return response
 
 
@@ -442,6 +462,9 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
             "withheld corrupt rows (see `property_decode_error_count`). A larger `limit` "
             "never returns those. COUNT and the page are separate queries, so concurrent "
             "writes can also make them differ. Row order is not guaranteed. Useful for inspecting a pack's contents after ingest. "
+            "Version revision nodes (ids starting with vrev:) are left out of the rows and of "
+            "total, so content_pack_list node_count can be larger; read versions with "
+            "ontology_versions or ontology_get_node (#841). "
         ) + _DECODE_ERROR_NOTE,
         "inputSchema": {
             "type": "object",
@@ -613,6 +636,7 @@ def ontology_list_nodes(
         "description": (
             "List edges, optionally filtered by pack_id. "
             "Useful for inspecting graph relationships after ingest. "
+            "An edge with a version revision (vrev:) at either end is left out (#841). "
         ) + _DECODE_ERROR_NOTE,
         "inputSchema": {
             "type": "object",
