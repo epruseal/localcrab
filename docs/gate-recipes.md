@@ -40,9 +40,10 @@ python3 -m venv .venv
 **tokenizers 상한(이슈 #854)**: `pyproject.toml`의 기본 의존성은
 `tokenizers`에 상한을 둔다. tokenizers는 chromadb의 전이 의존성이다.
 tokenizers 1.0은 `Tokenizer.enable_truncation`과 `enable_padding`을 없앴다.
-chromadb 기본 임베딩(ONNX MiniLM)은 둘을 부르므로 Chroma 노드 쓰기가
-`'tokenizers.Tokenizer' object has no attribute 'enable_truncation'`으로
-실패한다. CI는 `uv.lock` 없이 설치하므로 상한이 없으면 새 판을 그대로
+chromadb 기본 임베딩(ONNX MiniLM)은 둘을 부르므로 그 임베딩을 쓰는 Chroma
+노드 쓰기가 `'tokenizers.Tokenizer' object has no attribute 'enable_truncation'`으로
+실패한다. 이 임베딩은 `EMBEDDING_BACKEND=local`과 시험이 쓴다. 기본값
+`openai`는 다른 임베딩 함수를 쓰므로 이 경로를 거치지 않는다. CI는 `uv.lock` 없이 설치하므로 상한이 없으면 새 판을 그대로
 받는다. 상한 값은 `pyproject.toml`이 정본이다.
 
 상한을 푸는 절차:
@@ -51,8 +52,8 @@ chromadb 기본 임베딩(ONNX MiniLM)은 둘을 부르므로 Chroma 노드 쓰�
 2. 그 가상환경에서 기본 임베딩 한 건이 성공하는지 확인한다.
    `<임시>/venv/bin/python -c "from chromadb.utils.embedding_functions import DefaultEmbeddingFunction as F; print(len(F()(['x'])[0]))"`
 3. 성공하면 `pyproject.toml`의 chromadb 하한을 그 판으로 올리고 tokenizers
-   상한 줄을 지운다. 옛 chromadb가 tokenizers 1.x와 함께 설치되면 같은
-   실패가 다시 나기 때문이다.
+   상한 줄과 그 주석을 지운다. 옛 chromadb가 tokenizers 1.x와 함께
+   설치되면 같은 실패가 다시 나기 때문이다. 이 문단도 함께 지운다.
 4. `uv lock`으로 `uv.lock`을 다시 만들고 `uv lock --check`가 통과하는지
    확인한다.
 5. 새 설치 가상환경에서 `tests/test_pack_fork.py`,

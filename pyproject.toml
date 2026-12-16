@@ -31,7 +31,8 @@ dependencies = [
     "chromadb>=0.5",
     # tokenizers: chromadb 전이 의존성이지만 상한을 직접 둔다(이슈 #854).
     # tokenizers 1.0은 Tokenizer.enable_truncation/enable_padding을 없앴고
-    # chromadb 기본 임베딩(ONNX MiniLM)이 둘을 부르므로 Chroma 쓰기가 실패한다.
+    # chromadb 기본 임베딩(ONNX MiniLM)이 둘을 부르므로 그 임베딩을 쓰는
+    # Chroma 쓰기(EMBEDDING_BACKEND=local과 시험)가 실패한다.
     # 해제 조건: tokenizers 1.x에서 기본 임베딩에 성공하는 chromadb 판이 나오면
     # chromadb 하한을 그 판으로 올리고 이 줄을 지운다. 절차는
     # docs/gate-recipes.md 1절 "tokenizers 상한".
