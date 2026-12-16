@@ -12,6 +12,9 @@
   본문은 서로 비슷하다(혼잡). ``--accepted-only``는 지금 판본만 쓴다(시점 통계 대조 말뭉치).
   ``--no-install``은 판본 표 없는 파일에 일반 행만 쓴다(M1).
 - ``measure <dir> <out.json> [--runs N] [--queries Q] [--accepted DIR]``: M2~M6을 잰다.
+  ``--accepted``는 같은 ``--articles``, ``--versions``, ``--chunks``, ``--ann``으로 만든
+  ``--accepted-only`` 말뭉치다. 모양이 다르면 시점 말뭉치 대조를 건너뛴다. 판본 없는 호출에 자체
+  상한이 있어 오라클이 앞부분만 알면(``oracle_prefix_only``) 그 앞부분만 대조한다.
 - ``plain <dir> <out.json> [--runs N] [--queries Q]``: 판본 표 없는 파일에서 ``ontology_query``
   입구의 지연과 결과 요약을 잰다(M1). 변경 전 코드에도 있는 API만 쓰므로 변경 전후 코드로 같은
   명령을 돌려 ``compare``로 비교한다.
@@ -323,9 +326,15 @@ def cmd_measure(args) -> None:
                               "accepted_revisions": len(acc_nodes)}
     k = 10
 
+    from opencrab.ontology import query as query_mod
+
     def vector(version, limit=k):
         kw = {"version": version} if version is not None else {}
-        return [h.source_id for h in world.hybrid._vector_search(q, None, limit, pack_ids=[PACK], warnings=[], **kw)]
+        # The oracle call lifts the leg cap (_VECTOR_LIMIT_MAX) so that it sees the full ranking.
+        lift = patch.object(query_mod, "_VECTOR_LIMIT_MAX", limit) if limit > k else contextlib.nullcontext()
+        with lift:
+            hits = world.hybrid._vector_search(q, None, limit, pack_ids=[PACK], warnings=[], **kw)
+        return [h.source_id for h in hits]
 
     def bm25(version, limit=k):
         kw = {"version": version} if version is not None else {}
@@ -342,17 +351,35 @@ def cmd_measure(args) -> None:
     for name, (fn, ok) in legs.items():
         with_v, without = [], []
         mismatches = 0
+        short = 0
         for q in queries:
             got, t1 = _timed(lambda fn=fn: fn(scope), args.runs)
             full, t2 = _timed(lambda fn=fn: fn(None, 500), 1)
             with_v += t1
             without += t2
-            if got is not None and full is not None and got != _oracle(full, ok, k):
+            if got is None or full is None:
+                continue
+            expected = _oracle(full, ok, k)
+            if len(expected) < k and len(full) < 500:
+                # The call without a version has its own cap (the vector leg stops at
+                # _VECTOR_LIMIT_MAX). The oracle then only knows a prefix of the answer.
+                short += 1
+                if got[: len(expected)] != expected:
+                    mismatches += 1
+            elif got != expected:
                 mismatches += 1
         m2[name] = {"with_version": _dist(with_v), "oracle_call_limit_500": _dist(without),
-                    "oracle_mismatches": mismatches, "queries": len(queries)}
+                    "oracle_mismatches": mismatches, "oracle_prefix_only": short, "queries": len(queries)}
     report["M2"] = m2
+    other_meta = None
     if args.accepted:
+        other_meta = json.loads((Path(args.accepted) / "bench.json").read_text(encoding="utf-8"))
+        same_shape = all(other_meta[key] == meta[key] for key in ("articles", "versions", "chunks", "ann"))
+        if not (other_meta["accepted_only"] and same_shape):
+            # The current version index depends on --versions. Another shape compares other texts.
+            report["M2_point_in_time_corpus"] = {"skipped": "the accepted corpus has another shape"}
+            other_meta = None
+    if other_meta is not None:
         other = World(Path(args.accepted) / "single.db", ann=meta["ann"])
         try:
             o_scope = search.resolve(graph=other.graph, docs=other.docs, vec=other.vec, sql=other.sql,
@@ -392,8 +419,13 @@ def cmd_measure(args) -> None:
     m3: dict[str, Any] = {}
     real_fetch = vec_mod._version_fetch_k
     baseline = None
-    for label, fn in (("n", lambda n: max(int(n), 1)), ("current", real_fetch),
-                      ("k_max", lambda n: vec_mod._VEC0_K_MAX)):
+    def times(mult):
+        return lambda n: min(max(int(n), 1) * mult, vec_mod._VEC0_K_MAX)
+
+    candidates = [("n", lambda n: max(int(n), 1)), ("current", real_fetch)]
+    candidates += [(f"x{mult}", times(mult)) for mult in (2, 8, 16, 32)]
+    candidates.append(("k_max", lambda n: vec_mod._VEC0_K_MAX))
+    for label, fn in candidates:
         calls = {"fallback": 0}
         real_match = vec_mod.SqliteVecStore._knn_matching
 
