@@ -309,16 +309,29 @@ def test_finalize_pin_sees_a_target_registered_after_the_snapshot(env, tmp_path)
     assert _owned(env)["targets"] == {"n1"}
 
 
-def test_versions_absent_counts_versions_registered_after_the_snapshot(env, tmp_path):
-    """누락 보고는 보고 시점의 팩 전체 판본과 이번 판본 입력을 대조한다(10.2절, 10.3절)."""
+@pytest.mark.parametrize("when", ["before_finalize", "before_recheck"])
+def test_versions_absent_counts_versions_registered_after_the_snapshot(env, tmp_path, monkeypatch, when):
+    """누락 보고는 보고 시점의 팩 전체 판본과 이번 판본 입력을 대조한다(10.2절, 10.3절).
+    마감 진입 전 등록과 진입 뒤 재판정 전 등록을 모두 본다."""
     nodes, chunks = [_node(f"n{i}") for i in range(1, 5)], [_chunk(1)]
     _round(env, tmp_path / "r1", nodes, chunks)
     late: list[str] = []
 
     def record_late() -> None:
-        late.append(env.record(batch(law_item("law:V:1")))["items"][0]["version_id"])
+        if not late:
+            late.append(env.record(batch(law_item("law:V:1")))["items"][0]["version_id"])
 
-    _, _, _, fin = _round(env, tmp_path / "r2", nodes, chunks, before_finalize=record_late, version_input=set())
+    hook = record_late
+    if when == "before_recheck":
+        real = pack_load._finalize_protection
+
+        def protect_after_record(*args, **kwargs):
+            record_late()
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(pack_load, "_finalize_protection", protect_after_record)
+        hook = None
+    _, _, _, fin = _round(env, tmp_path / "r2", nodes, chunks, before_finalize=hook, version_input=set())
     assert fin["versions_absent"] == late
     assert fin["version_owned"]["targets"] == 1 and fin["version_targets_absent"] == ["law:V:1"]
     assert _present(env, ["law:V:1"]) == {"law:V:1"}
