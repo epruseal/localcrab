@@ -842,15 +842,19 @@ class TestKeywordSearchLimitContract:
         non-empty ``pack_ids`` and a positive ``limit`` on a fresh thread,
         the same spy DOES observe a ``_new_conn()`` call -- proving the spy
         actually intercepts, rather than being wired to something that never
-        fires either way."""
-        store.upsert_source("s0", "keyword text", {"pack_id": "packA"})
-        new_conn_calls = []
-        real_new_conn = store._new_conn
-        monkeypatch.setattr(store, "_new_conn", lambda: (new_conn_calls.append(1), real_new_conn())[1])
-        store._local.conn = None
+        fires either way.
 
-        store.keyword_search("keyword", pack_ids=["packA"], limit=20)
-        assert new_conn_calls == [1]
+        #814: a real call opens two connections on a fresh thread, the thread
+        connection and the FTS read connection of that thread."""
+        store.upsert_source("s0", "keyword text", {"pack_id": "packA"})
+        new_conns = []
+        real_new_conn = store._new_conn
+        monkeypatch.setattr(store, "_new_conn", lambda: (new_conns.append(real_new_conn()), new_conns[-1])[1])
+        store._local.conn = None  # simulate a fresh thread: no connection yet
+        store._fts_read.holder = None
+
+        assert store.keyword_search("keyword", pack_ids=["packA"], limit=20)
+        assert new_conns == [store._local.conn, store._fts_read.holder.conn]
 
 
 class _FTSFailProxy:

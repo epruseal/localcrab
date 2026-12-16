@@ -124,14 +124,19 @@ def test_guards_on_a_fresh_thread_never_create_a_connection(
 
 
 def test_valid_call_on_a_fresh_thread_does_create_a_connection(store, monkeypatch):
-    """Negative control: the spy does fire for a real query."""
+    """Negative control: the spy does fire for a real query.
+
+    #814: a real query opens two connections on a fresh thread, the thread
+    connection and the FTS read connection of that thread.
+    """
     _seed(store)
-    new_conn_calls = []
+    new_conns = []
     real_new_conn = store._new_conn
-    monkeypatch.setattr(store, "_new_conn", lambda: (new_conn_calls.append(1), real_new_conn())[1])
+    monkeypatch.setattr(store, "_new_conn", lambda: (new_conns.append(real_new_conn()), new_conns[-1])[1])
     store._local.conn = None
-    store.keyword_search_per_pack("common", pack_ids=["big"], per_pack_limit=3)
-    assert new_conn_calls == [1]
+    store._fts_read.holder = None
+    assert store.keyword_search_per_pack("common", pack_ids=["big"], per_pack_limit=3)
+    assert new_conns == [store._local.conn, store._fts_read.holder.conn]
 
 
 def test_malformed_metadata_row_does_not_crash(store, tmp_path):

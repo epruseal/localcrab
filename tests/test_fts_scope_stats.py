@@ -509,7 +509,9 @@ def test_the_read_connection_closes_with_the_store(tmp_path, env):  # noqa: F811
         with pytest.raises(sqlite3.ProgrammingError):
             conn.execute("SELECT 1")
 
-    env.docs.upsert_source("s", "alpha", {"pack_id": "alpha"})
+    with env.shared.unit_of_work():
+        env.shared.validate_pack_writes({"alpha": env.shared.pack_incarnation("alpha")})
+        env.docs.upsert_source("s", "alpha", {"pack_id": "alpha"})
     other = LocalSQLDocStore(env.shared.db_path, shared=env.shared)
     assert other.keyword_search("alpha", pack_ids=["alpha"])
     read_conns = list(other._fts_read_conns)
@@ -701,7 +703,8 @@ def test_interrupted_search_leaves_no_transaction(tmp_path):
     store = _store(tmp_path / "doc.db")
     _fill(store, _corpus(6, 30))
     want = _shape(store.keyword_search("alpha beta", pack_ids=["pa"], limit=50))
-    conn = store._conn
+    # The search reads on the per-thread read connection, so the interrupt goes there.
+    conn = store._fts_read.holder.conn
     interrupted = 0
     for steps in range(1, 400, 3):
         conn.set_progress_handler(lambda: 1, steps)
@@ -712,6 +715,8 @@ def test_interrupted_search_leaves_no_transaction(tmp_path):
         finally:
             conn.set_progress_handler(None, 0)
         assert not conn.in_transaction, steps
+        assert not store._conn.in_transaction, steps
+        assert store._fts_read.holder.conn is conn, steps
     assert interrupted > 0
     assert _shape(store.keyword_search("alpha beta", pack_ids=["pa"], limit=50)) == want
 
