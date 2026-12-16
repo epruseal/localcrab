@@ -797,7 +797,7 @@ def _verify_conn(conn: sqlite3.Connection, *, pack: str | None, as_user: str | N
         out["digest"] = digest(conn, vt, pack)
         out["tzdata"] = tzdata_report(conn, pack)
         if pack is not None:
-            out["pack"] = {"pack_id": pack, "version_rows": {
+            out["pack_scope"] = {"pack_id": pack, "version_rows": {
                 t: out["digest"]["tables"][t]["rows"] for t in vschema.TABLES
                 if t not in ("record_tx", "record_clock")}}
         if as_user is not None:

@@ -344,7 +344,7 @@ def test_it20_tzdata_report_lists_only_states_whose_value_changes(world, monkeyp
     assert report["stale_count"] == 1
     other = _verify(world, pack=OTHER)
     assert other["tzdata"]["checked"] == 0 and other["tzdata"]["stale"] == []
-    assert other["pack"]["version_rows"]["versions"] == 0
+    assert other["pack_scope"]["version_rows"]["versions"] == 0
 
 
 # ---------------------------------------------------------------------------
