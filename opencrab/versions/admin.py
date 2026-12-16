@@ -325,6 +325,7 @@ def install_plan(settings: Any) -> dict[str, Any]:
             state = vschema.schema_state(conn)
             counts = reserved_counts(conn, owned=state == vschema.VersionSchemaState.INSTALLED)
             expected, present = _object_counts(conn)
+            columns = _columns_to_add(conn)
             conn.execute("COMMIT")
         finally:
             conn.close()
@@ -336,7 +337,13 @@ def install_plan(settings: Any) -> dict[str, Any]:
     return {"mode": "plan", "layout": "single_sqlite", "schema_state": state, "objects_expected": expected,
             "objects_present": present,
             "objects_to_create": expected if state == vschema.VersionSchemaState.ABSENT else 0,
+            "columns_to_add": [] if state == vschema.VersionSchemaState.PARTIAL else columns,
             "reserved": counts, "blocked": blocked}
+
+
+def _columns_to_add(conn: sqlite3.Connection) -> list[str]:
+    """내부 설치 함수가 기존 표에 더할 열. 판본 표가 이미 있어도 더하므로 계획에 따로 보인다."""
+    return [] if vschema.has_member_gen(conn) else ["packs.member_gen"]
 
 
 def _install_refusal(conn: sqlite3.Connection) -> tuple[bool, dict[str, Any]]:
@@ -358,8 +365,9 @@ def install_apply(settings: Any) -> dict[str, Any]:
         conn.execute("BEGIN IMMEDIATE")
         try:
             installed, counts = _install_refusal(conn)
-            # 설치된 파일에서도 부른다. 지금은 바꾸는 것이 없고, 내부 설치 함수가 나중에 더할 배치 항목
-            # (예: #843의 ``packs.member_gen``)을 같은 명령의 재실행이 채운다.
+            columns = _columns_to_add(conn)
+            # 설치된 파일에서도 부른다. 판본 표보다 늦게 생긴 배치 항목(``packs.member_gen``, #843)을
+            # 같은 명령의 재실행이 채운다.
             vschema.install(conn)
             conn.execute("COMMIT")
         except BaseException:
@@ -370,7 +378,13 @@ def install_apply(settings: Any) -> dict[str, Any]:
         if final != vschema.VersionSchemaState.INSTALLED:
             raise AdminError("install_unverified", "the version schema is not complete after commit", RC_UNSUPPORTED)
         last_seq = int(conn.execute("SELECT last_seq FROM record_clock WHERE id = 1").fetchone()[0])
-    return {"mode": "apply", "result": "already_installed" if installed else "installed", "schema_state": final,
+    if not installed:
+        result = "installed"
+    elif columns:
+        result = "completed"  # 판본 표는 있었고 빠진 열을 더했다. 쓰기가 있었으므로 already_installed가 아니다.
+    else:
+        result = "already_installed"
+    return {"mode": "apply", "result": result, "schema_state": final, "columns_added": columns,
             "reserved": counts, "last_seq": last_seq}
 
 

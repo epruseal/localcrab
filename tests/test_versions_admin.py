@@ -105,9 +105,12 @@ def test_install_plan_writes_nothing_then_apply_installs(world):
     assert plan["blocked"] == []
     assert plan["objects_to_create"] == plan["objects_expected"] > 0
     assert plan["objects_present"] == 0
+    assert plan["columns_to_add"] == ["packs.member_gen"]
     assert _sha(world.db) == before
     out = admin.install_apply(world.settings)
     assert out["result"] == "installed"
+    assert out["columns_added"] == ["packs.member_gen"]
+    assert world.scalar("SELECT count(*) FROM pragma_table_info('packs') WHERE name = 'member_gen'") == 1
     assert out["last_seq"] == 0
     assert world.scalar("SELECT count(*) FROM record_tx WHERE seq = 0") == 1
     assert len(world.epoch()) == 32
@@ -169,10 +172,40 @@ def test_it16_second_apply_changes_nothing_and_ignores_owned_rows(world):
     before = _sha(world.db)
     plan = admin.install_plan(world.settings)
     assert plan["schema_state"] == "installed" and plan["blocked"] == [] and plan["objects_to_create"] == 0
+    assert plan["columns_to_add"] == []
     out = admin.install_apply(world.settings)
     assert out["result"] == "already_installed"
+    assert out["columns_added"] == []
     assert out["reserved"]["row_ids_total"] == 0  # 판본 소유 행(vrev:, 논리 대상)은 세지 않는다
     assert _sha(world.db) == before
+
+
+def test_installed_file_without_member_gen_is_planned_and_completed(world):
+    """판본 표가 #843 전에 생긴 파일. 계획은 더할 열을 보이고, apply는 그 열을 더하고 completed를 낸다."""
+    _installed(world)
+    conn = sqlite3.connect(str(world.db))
+    try:
+        conn.execute("ALTER TABLE packs DROP COLUMN member_gen")
+        conn.commit()
+    finally:
+        conn.close()
+    has_gen = "SELECT count(*) FROM pragma_table_info('packs') WHERE name = 'member_gen'"
+    assert world.scalar(has_gen) == 0
+    before = _sha(world.db)
+    plan = admin.install_plan(world.settings)
+    assert (plan["schema_state"], plan["blocked"], plan["objects_to_create"]) == ("installed", [], 0)
+    assert plan["columns_to_add"] == ["packs.member_gen"]
+    assert _sha(world.db) == before
+    out = admin.install_apply(world.settings)
+    assert (out["result"], out["columns_added"]) == ("completed", ["packs.member_gen"])
+    assert world.scalar(has_gen) == 1
+    assert world.scalar("SELECT count(*) FROM packs WHERE member_gen <> 0") == 0
+    # 열이 채워진 뒤의 재실행은 쓰지 않는다.
+    after = _sha(world.db)
+    assert admin.install_plan(world.settings)["columns_to_add"] == []
+    again = admin.install_apply(world.settings)
+    assert (again["result"], again["columns_added"]) == ("already_installed", [])
+    assert _sha(world.db) == after
 
 
 def test_it16_partial_schema_is_refused(world):
