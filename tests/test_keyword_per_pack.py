@@ -1,9 +1,10 @@
 """#437: one-MATCH per-pack FTS probe of the content fallback.
 
-The control group is the old loop: ``keyword_search`` called once per pack.
-``keyword_search_per_pack`` and the ``_choose_by_content`` wiring must return
-the same hits and the same selection, ties included, while the doc-store
-call count stays independent of the candidate pack count.
+The control group of the hits is one ``keyword_search`` over all the
+requested packs, cut per pack (#814: one statistic for the whole call).
+The ``_choose_by_content`` wiring must make the same selection as the old
+loop (``keyword_search`` once per pack) on this data, ties included, while
+the doc-store call count stays independent of the candidate pack count.
 """
 from __future__ import annotations
 
@@ -44,11 +45,18 @@ def _seed(store: LocalSQLDocStore) -> list[str]:
 
 
 def _loop(store, query, pack_ids, limit, spaces=None):
-    out = {}
-    for pid in pack_ids:
-        hits = store.keyword_search(query, pack_ids=[pid], limit=limit, spaces=spaces)
-        if hits:
-            out[pid] = hits
+    """#814: one search over every requested pack, cut per pack.
+
+    Every pack of a per-pack call is scored with the statistics of all the
+    requested packs, so the control group is the joint search, not a search
+    per pack.
+    """
+    joint = store.keyword_search(query, pack_ids=pack_ids, limit=100_000, spaces=spaces)
+    out: dict[str, list] = {}
+    for hit in joint:
+        bucket = out.setdefault(str(hit["metadata"]["pack_id"]), [])
+        if len(bucket) < limit:
+            bucket.append(hit)
     return out
 
 
@@ -116,14 +124,19 @@ def test_guards_on_a_fresh_thread_never_create_a_connection(
 
 
 def test_valid_call_on_a_fresh_thread_does_create_a_connection(store, monkeypatch):
-    """Negative control: the spy does fire for a real query."""
+    """Negative control: the spy does fire for a real query.
+
+    #814: a real query opens two connections on a fresh thread, the thread
+    connection and the FTS read connection of that thread.
+    """
     _seed(store)
-    new_conn_calls = []
+    new_conns = []
     real_new_conn = store._new_conn
-    monkeypatch.setattr(store, "_new_conn", lambda: (new_conn_calls.append(1), real_new_conn())[1])
+    monkeypatch.setattr(store, "_new_conn", lambda: (new_conns.append(real_new_conn()), new_conns[-1])[1])
     store._local.conn = None
-    store.keyword_search_per_pack("common", pack_ids=["big"], per_pack_limit=3)
-    assert new_conn_calls == [1]
+    store._fts_read.holder = None
+    assert store.keyword_search_per_pack("common", pack_ids=["big"], per_pack_limit=3)
+    assert new_conns == [store._local.conn, store._fts_read.holder.conn]
 
 
 def test_malformed_metadata_row_does_not_crash(store, tmp_path):

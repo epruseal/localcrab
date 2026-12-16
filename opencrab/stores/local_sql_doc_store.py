@@ -46,7 +46,9 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -54,6 +56,7 @@ from opencrab.locking import StoreBootstrapLockTimeoutError
 from opencrab.stores import _fts_rowid_guard
 from opencrab.stores import _node_bm25_cache as _ncache
 from opencrab.stores import _node_bm25_sqlite as _nbm
+from opencrab.stores import _source_fts_rank as _frank
 from opencrab.stores import _source_fts_sqlite as _sfts
 from opencrab.stores._graph_common import decode_properties
 from opencrab.stores._sql_dialect import SQLITE
@@ -88,6 +91,38 @@ def _warn_skipped_hits(skipped: int) -> None:
             "skipped=%d reason=metadata_unreadable", skipped)
 
 
+def _keyword_hit(hit: Any, row: Any, meta: dict[str, Any]) -> dict[str, Any]:
+    """Shape one FTS keyword hit. A higher ``score`` is better."""
+    return {
+        "source_id": row["sid"],
+        "node_id": meta.get("node_id") or row["sid"],
+        "text": row["text"],
+        "metadata": meta,
+        "score": hit.score,
+    }
+
+
+class _ReadConn:
+    """The thread-local holder of one FTS read connection (#814)."""
+
+    __slots__ = ("conn", "__weakref__")
+
+    def __init__(self, conn: Any) -> None:
+        self.conn = conn
+
+
+def _release_read_conn(store_ref: weakref.ReferenceType, conn: Any) -> None:
+    """Finalizer of a ``_ReadConn``: the thread that owned it ended."""
+    store = store_ref()
+    try:
+        if store is not None:
+            store._drop_read_conn(conn)
+        else:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 - a finalizer must not raise
+        logger.debug("FTS read connection release failed: %s", type(exc).__name__)
+
+
 class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
     """SQLite-backed document store with the same interface as MongoStore /
     LocalDocStore.
@@ -120,6 +155,13 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         # off or the node index is unsupported. The switch is read once, here.
         self._bm25_cache: _ncache.PostingCache | None = None
         self._bm25_token: _ncache.TokenSource | None = None
+        # #814: rows of the requested pack sets for the source FTS rank. It shares the
+        # version token of the node BM25 cache and stays None when that token is off.
+        self._fts_scope_cache: _frank.ScopeCache | None = None
+        # #814: per-thread read connections of the source FTS rank (_fts_read_conn).
+        self._fts_read = threading.local()
+        self._fts_read_lock = threading.Lock()
+        self._fts_read_conns: list[Any] = []
         self._init_conn_state(db_path, shared)
         try:
             self._init_db()
@@ -130,6 +172,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                     close=lambda conn: self._discard_conn(conn, strict=True),
                 )
                 self._bm25_cache = _ncache.PostingCache()
+                self._fts_scope_cache = _frank.ScopeCache()
         except BaseException as exc:
             # _init_db와 캐시 생성의 실패가 생성자 밖으로 나가면 등록한 공유 소유자를
             # 풀지 않아 수명 잠금이 남는다(#671). 잠금 시간 초과는 _init_db가 이미 닫고
@@ -144,6 +187,13 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         token = getattr(self, "_bm25_token", None)
         if token is not None:
             token.close()
+        # #814: the read connections belong to this store, also on a shared file.
+        lock = getattr(self, "_fts_read_lock", None)
+        if lock is not None:
+            with lock:
+                read_conns, self._fts_read_conns = self._fts_read_conns, []
+            for conn in read_conns:
+                self._discard_conn(conn)
         super().close()
 
     def _init_db(self) -> None:
@@ -892,16 +942,24 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
 
         백엔드-중립 인터페이스: 호출측은 ``supports_keyword`` 로 가용성 확인 후 사용.
         질의는 \\w+ 토큰만 추출해 각 토큰을 따옴표로 감싸 OR 결합 → FTS5 연산자
-        주입/구문오류 방지(따옴표·별표·연산자 입력도 안전). bm25 랭크 오름차순(=best first).
+        주입/구문오류 방지(따옴표·별표·연산자 입력도 안전).
         반환: [{source_id, node_id, text, metadata, score}] (score 높을수록 우수).
 
-        ``spaces`` (issue #52): strict space-membership filter pushed into
-        the SQL WHERE clause (``json_extract(s.metadata, '$.space')``, via
-        ``self._dialect.json_get`` — the same extractor the graph store's
-        pack filter uses), not a Python post-filter.
+        RANK (#814): ``score`` is the FTS5 bm25 formula with the statistics
+        of the FTS rows whose source is in ``pack_ids`` (``_source_fts_rank``,
+        docs/issue-814-fts-scope-stats.md). A source outside the requested
+        packs does not change the result, the order or the score. ``spaces``
+        filters the results but not the statistics. Equal scores keep FTS
+        rowid order.
 
-        PACK FILTER (issue #147 §3.6, rewritten from a Python post-filter to
-        SQL): the OLD implementation lazily imported
+        ``spaces`` (issue #52): strict space-membership filter. Since #814 it
+        is a SQL condition (``self._dialect.json_get_safe`` on
+        ``s.metadata``, '$.space') on the matched in-scope rows, before the
+        ``limit`` cut.
+
+        PACK FILTER (issue #147 §3.6; #814 moved it into the row map): a row
+        is in scope when ``json_truthy_text(s.metadata, 'pack_id')`` equals a
+        requested pack id, compared as bytes. History: the OLD implementation lazily imported
         ``opencrab.ontology.pack_provenance.matches_pack_filter`` inside this
         method, applied it AFTER an overfetch (``max(1, limit) * 5`` rows),
         and treated an import failure as "no filter" (``matches_pack_filter
@@ -909,12 +967,8 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         top of a filter (``matches_pack_filter``/``infer_pack_id``) that
         also inferred ``pack_id`` from ``source_path``/``source_id`` regex
         matches, which is spoofable by anything that can set its own
-        metadata. Both are gone: the predicate is now
-        ``json_truthy_text(s.metadata,'pack_id') IN <array bind>`` (via
-        ``self._dialect.in_string_array`` -- ``_sql_dialect.py``), pushed
-        into the SAME WHERE clause as ``spaces``, ahead of ``LIMIT`` -- so
-        the ``* 5`` overfetch is also gone: every row that reaches ``LIMIT``
-        already matched every filter, nothing needs a second Python pass.
+        metadata. Both are gone, and so is the ``* 5`` overfetch: every row
+        that reaches the ``limit`` cut already matched every filter.
 
         ``pack_ids`` has NO DEFAULT (every authorized caller must supply a
         concrete scope) -- empty ``pack_ids`` returns ``[]`` WITHOUT
@@ -946,77 +1000,160 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         results, unnoticed" swallow issue #147 §3.4(c) closes for the
         vector/graph legs.
 
-        UNREADABLE METADATA (#763): the WHERE clause can select a row whose
+        UNREADABLE METADATA (#763): the rank can select a row whose
         metadata ``json.loads`` cannot decode, for example JSON5 text. The
         method skips such a row and returns the other hits. It logs one
         warning with the skip count. A skipped row still counts against the
-        SQL ``LIMIT``, so the method can return fewer than ``limit`` hits.
+        ``limit`` cut, so the method can return fewer than ``limit`` hits.
         """
         if not self._available or not self._fts_ok:
             return []
         if not pack_ids or limit <= 0:
             return []
+        if not _frank.phrases(query):
+            return []
         if not self._conn:
             return []
-        built = self._keyword_where(query, pack_ids, spaces)
-        if built is None:
-            return []
-        where_sql, params, _pack_expr = built
-        params.append(limit)  # limit<=0 already guarded above; always positive here
-        # Equal ranks keep FTS scan order (SQLite leaves it unspecified, but it is
-        # stable; keyword_search_per_pack relies on the same order, see its tests).
-        rows = self._conn.execute(
-            "SELECT f.source_id AS sid, s.text AS text, s.metadata AS meta, "
-            "bm25(doc_sources_fts) AS rank "
-            "FROM doc_sources_fts f JOIN doc_sources s ON s.source_id = f.source_id "
-            f"{where_sql} ORDER BY rank LIMIT ?",
-            params,
-        ).fetchall()
+        rows = self._keyword_ranked(query, pack_ids, spaces, lambda ranked: ranked.top(limit))
         out: list[dict[str, Any]] = []
         skipped = 0
-        for r in rows:
-            meta = _hit_metadata(r["meta"])
+        for hit, row in rows:
+            meta = _hit_metadata(row["meta"])
             if meta is None:
                 skipped += 1
                 continue
-            out.append({
-                "source_id": r["sid"],
-                "node_id": meta.get("node_id") or r["sid"],
-                "text": r["text"],
-                "metadata": meta,
-                "score": -float(r["rank"] or 0.0),  # bm25: 작을수록 우수 → 부호반전
-            })
-            if len(out) >= limit:
-                break
+            out.append(_keyword_hit(hit, row, meta))
         _warn_skipped_hits(skipped)
         return out
 
-    def _keyword_where(
-        self, query: str, pack_ids: list[str], spaces: list[str] | None
-    ) -> tuple[str, list[Any], str] | None:
-        """Shared WHERE clause of the FTS keyword queries, or ``None`` when
-        the query has no ``\\w+`` token. Returns ``(where_sql, params,
-        pack_expr)``; the caller appends its own trailing params."""
-        import re
-
-        toks = re.findall(r"\w+", query or "", flags=re.UNICODE)
-        if not toks:
-            return None
-        match = " OR ".join(f'"{t}"' for t in toks)
-        where_sql = "WHERE doc_sources_fts MATCH ?"
-        params: list[Any] = [match]
+    def _keyword_scope(self, pack_ids: list[str], spaces: list[str] | None) -> _frank.Scope:
+        """Pack and space SQL of one FTS keyword call (#147 pack predicate, #52 spaces)."""
+        packs = tuple(sorted({p for p in pack_ids if p}))
+        pack_expr = self._dialect.json_truthy_text("s.metadata", "pack_id")
+        params: dict[str, Any] = {}
+        space_cond = None
         if spaces:
             # issue #415: json_get_safe -- one syntactically malformed
             # metadata row must not crash this whole keyword-search leg.
             space_expr = self._dialect.json_get_safe("s.metadata", "space")
-            placeholders = ",".join("?" for _ in spaces)
-            where_sql += f" AND {space_expr} IN ({placeholders})"
-            params.extend(spaces)
-        pack_expr = self._dialect.json_truthy_text("s.metadata", "pack_id")
-        pack_frag, transform = self._dialect.in_string_array(pack_expr, "?")
-        where_sql += f" AND {pack_frag}"
-        params.append(transform(sorted(set(pack_ids))))
-        return where_sql, params, pack_expr
+            names = [f"space{i}" for i in range(len(spaces))]
+            space_cond = f"{space_expr} IN ({', '.join(':' + n for n in names)})"
+            params.update(zip(names, spaces, strict=True))
+        return _frank.Scope(pack_expr, params, space_cond, packs)
+
+    def _keyword_ranked(
+        self,
+        query: str,
+        pack_ids: list[str],
+        spaces: list[str] | None,
+        pick: Callable[[_frank.Ranked], list[_frank.Hit]],
+    ) -> list[tuple[_frank.Hit, Any]]:
+        """Rank in one read snapshot, keep ``pick(ranked)`` and read their rows.
+
+        When the thread connection has no transaction, the store opens the
+        read transaction on its own read connection (``_fts_read_conn``). A
+        statement that the caller keeps open on the thread connection holds an
+        older snapshot, and the #667 token rule would then accept a row map of
+        that snapshot (#814 verdict 2). A caller transaction stays open, uses
+        the thread connection and gets no cache, because its snapshot may hold
+        uncommitted writes.
+        """
+        scope = self._keyword_scope(pack_ids, spaces)
+        conn = self._conn
+        own = not conn.in_transaction
+        if own:
+            conn = self._fts_read_conn()
+        open_cache = None
+        token_source, cache = self._bm25_token, self._fts_scope_cache
+        if own and token_source is not None and cache is not None:
+            # #667 rule: read the version token before BEGIN and confirm it after the
+            # first read pins the snapshot. Equal tokens mean no commit in between.
+            pre, stamp = token_source.read()
+
+            def open_cache() -> Any:
+                if pre is None or token_source() != pre:
+                    return None
+                return cache.bind(pre, stamp)
+        try:
+            # BEGIN is inside the try: an interrupted BEGIN can leave the transaction
+            # open, and the commit below then closes it.
+            if own:
+                conn.execute("BEGIN")
+            hits = pick(_frank.rank(conn, query, scope, committed=own, open_cache=open_cache))
+            found = self._keyword_rows(conn, scope, hits)
+            if found is None:
+                # Lead ruling (#814): drop the cache and rank once more without it in
+                # the same snapshot. A second mismatch is a defect.
+                logger.warning("source FTS rank does not match the snapshot; "
+                               "recompute without the scope cache")
+                if cache is not None:
+                    cache.clear()
+                hits = pick(_frank.rank(conn, query, scope, committed=own))
+                found = self._keyword_rows(conn, scope, hits)
+                if found is None:
+                    raise RuntimeError("source FTS rank does not match the snapshot")
+            return found
+        finally:
+            if own:
+                conn.commit()
+
+    def _fts_read_conn(self) -> Any:
+        """This thread's read connection for the source FTS rank (#814).
+
+        Only ``_keyword_ranked`` uses it, and every statement there is read to
+        the end. So no statement holds an old snapshot between searches, and the
+        first read of a search takes the latest snapshot. ``close`` closes it.
+        """
+        holder = getattr(self._fts_read, "holder", None)
+        if holder is None:
+            conn = self._new_conn()
+            # A read connection makes no protected write (same as the token source).
+            _fts_rowid_guard.unregister(conn)
+            with self._fts_read_lock:
+                self._fts_read_conns.append(conn)
+            holder = _ReadConn(conn)
+            # The thread-local value goes away when the thread ends. The connection
+            # then closes, so ended threads leave no open connection behind.
+            weakref.finalize(holder, _release_read_conn, weakref.ref(self), conn)
+            self._fts_read.holder = holder
+        return holder.conn
+
+    def _drop_read_conn(self, conn: Any) -> None:
+        """Close one read connection unless ``close`` already took it."""
+        with self._fts_read_lock:
+            if not any(c is conn for c in self._fts_read_conns):
+                return
+            self._fts_read_conns = [c for c in self._fts_read_conns if c is not conn]
+        self._discard_conn(conn)
+
+    @staticmethod
+    def _keyword_rows(
+        conn: Any, scope: _frank.Scope, hits: list[_frank.Hit]
+    ) -> list[tuple[_frank.Hit, Any]] | None:
+        """Read the text rows of ``hits``. ``None`` when a row is absent or has another pack.
+
+        The rank and this read see one snapshot, so each hit row is there with the
+        pack of the rank. A mismatch must not return the text of a source outside
+        the requested packs.
+        """
+        if not hits:
+            return []
+        rows = {
+            r["rid"]: r
+            for r in conn.execute(
+                f"SELECT c.id AS rid, c.c0 AS sid, s.text AS text, s.metadata AS meta, "
+                f"CAST(({scope.pack_expr}) AS BLOB) AS pack "
+                f"FROM {_sfts.CONTENT} c JOIN doc_sources s ON s.source_id = c.c0 "
+                "WHERE c.id IN (SELECT value FROM json_each(:ids))",
+                # One JSON array bind, whatever the hit count (SQL variable limit).
+                {"ids": "[" + ",".join(str(int(h.rowid)) for h in hits) + "]"},
+            )
+        }
+        for h in hits:
+            row = rows.get(h.rowid)
+            if row is None or row["pack"] != h.pack_id.encode("utf-8", "surrogatepass"):
+                return None
+        return [(h, rows[h.rowid]) for h in hits]
 
     def keyword_search_per_pack(
         self,
@@ -1026,15 +1163,15 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         per_pack_limit: int,
         spaces: list[str] | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
-        """#437: top ``per_pack_limit`` FTS hits of EACH pack in ONE MATCH.
+        """#437: top ``per_pack_limit`` FTS hits of EACH pack in one call.
 
-        Equivalent to calling ``keyword_search(query, pack_ids=[pid],
-        limit=per_pack_limit, spaces=spaces)`` once per pack. The WHERE
-        clause, the ``bm25`` rank and the order are the same. Equal ranks
-        keep FTS scan order, as the tie tests check.
-        The MATCH result set is ranked once and cut per pack with
-        ``ROW_NUMBER() OVER (PARTITION BY pack)``, so a small pack's hits
-        never compete with a large pack's hits. Packs without a hit are
+        #814: every pack is scored with ONE statistic, the statistics of all
+        requested packs (the #781 rule). So the hits of one pack equal the
+        hits of that pack in ``keyword_search(query, pack_ids=pack_ids,
+        spaces=spaces)``, cut at ``per_pack_limit``. They no longer equal a
+        search that requests that pack alone. Equal scores keep FTS rowid
+        order. A small pack's hits never compete with a large pack's hits.
+        The dict lists the packs in pack id order. Packs without a hit are
         absent from the returned dict. Empty ``pack_ids``, ``per_pack_limit
         <= 0`` or an unavailable index return ``{}`` without querying.
         A hit whose metadata does not decode is skipped as in
@@ -1045,44 +1182,22 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             return {}
         if not pack_ids or per_pack_limit <= 0:
             return {}
-        built = self._keyword_where(query, pack_ids, spaces)
-        if built is None:
+        if not _frank.phrases(query):
             return {}
         # Connection access comes last: on a fresh thread it opens a connection
         # and runs PRAGMAs, which the input guards above must not trigger.
         if not self._conn:
             return {}
-        where_sql, params, pack_expr = built
-        params.append(per_pack_limit)
-        rows = self._conn.execute(
-            # A MATCH query that projects bm25() and also uses it in a window
-            # ORDER BY fails ("unable to use function bm25 in the requested
-            # context"). The MATERIALIZED CTE computes rank in the MATCH query;
-            # the window then runs over the CTE's rank column.
-            "WITH m AS MATERIALIZED ("
-            "SELECT f.source_id AS sid, s.text AS text, s.metadata AS meta, "
-            f"bm25(doc_sources_fts) AS rank, {pack_expr} AS pid "
-            "FROM doc_sources_fts f JOIN doc_sources s ON s.source_id = f.source_id "
-            f"{where_sql}) "
-            "SELECT sid, text, meta, rank, pid FROM ("
-            "SELECT sid, text, meta, rank, pid, "
-            "ROW_NUMBER() OVER (PARTITION BY pid ORDER BY rank) AS rn FROM m"
-            ") WHERE rn <= ? ORDER BY pid, rn",
-            params,
-        ).fetchall()
+
         out: dict[str, list[dict[str, Any]]] = {}
         skipped = 0
-        for r in rows:
-            meta = _hit_metadata(r["meta"])
+        for hit, row in self._keyword_ranked(
+            query, pack_ids, spaces, lambda ranked: ranked.per_pack(per_pack_limit)
+        ):
+            meta = _hit_metadata(row["meta"])
             if meta is None:
                 skipped += 1
                 continue
-            out.setdefault(r["pid"], []).append({
-                "source_id": r["sid"],
-                "node_id": meta.get("node_id") or r["sid"],
-                "text": r["text"],
-                "metadata": meta,
-                "score": -float(r["rank"] or 0.0),  # bm25: lower is better, so flip the sign
-            })
+            out.setdefault(hit.pack_id, []).append(_keyword_hit(hit, row, meta))
         _warn_skipped_hits(skipped)
         return out

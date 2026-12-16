@@ -1,0 +1,436 @@
+"""Rank of the SQLite source FTS with the statistics of the requested packs (#814).
+
+FTS5 ``bm25()`` takes the row count, the average row length and the phrase row
+counts from the whole ``doc_sources_fts`` table. A pack filter in the WHERE
+clause does not change them, so a source that the caller cannot read could
+change the caller's scores. This module computes the same FTS5 formula with
+statistics from the FTS rows whose source is in the requested packs. The design
+is ``docs/issue-814-fts-scope-stats.md``.
+
+FTS5 still decides which rows match a phrase and how often. The count of one
+phrase in one row comes from the ``bm25()`` value of a query with that phrase
+only: that value depends only on the whole-table statistics, the count and the
+row length, so the formula solves for the count. The text column gets a small
+power-of-two weight, which keeps the formula far from saturation.
+
+All functions take an open ``sqlite3.Connection``. The caller owns the read
+transaction: every statement of one search must see one snapshot.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import sqlite3
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Hashable
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from opencrab.stores._fts_rowid_guard import size_total, varint
+from opencrab.stores._source_fts_sqlite import CONTENT, FTS
+
+# FTS5 bm25() constants (sqlite fts5_aux.c, fts5Bm25Function).
+K1 = 1.2
+B = 0.75
+# FTS5 multiplies each phrase hit by the column weight. 2**-30 is exact in
+# binary, so weight * count is exact, and the formula stays in its linear part
+# for every count that a row can hold.
+INVERT_WEIGHT = 2.0 ** -30
+# Largest distance from an integer that the inverted count may have. The
+# relative error of the inversion is a few ulp, so the absolute error stays far
+# below this value for counts up to about 10**9.
+_TOLERANCE = 1e-3
+# FTS5 uses this idf when the formula gives zero or less.
+_IDF_FLOOR = 1e-6
+
+DOCSIZE = f"{FTS}_docsize"
+DATA = f"{FTS}_data"
+# FTS5 keeps the row count and the token total of each column in this record.
+_AVERAGES_ID = 1
+
+
+@dataclass(frozen=True)
+class Scope:
+    """What the store gives the rank: the pack and space SQL of one call.
+
+    ``pack_expr`` is the SQL of the text pack id of ``s.metadata``. ``space_cond``
+    is a SQL condition on ``s.metadata`` with the parameters in ``params``
+    (``None`` keeps every row). ``key`` is the sorted requested pack set without
+    duplicates and empty values. A row is in scope when its pack id is in ``key``.
+    """
+
+    pack_expr: str
+    params: dict[str, Any]
+    space_cond: str | None
+    key: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Hit:
+    """One ranked FTS row. ``pack_id`` is the text pack id of its source."""
+
+    rowid: int
+    score: float
+    pack_id: str
+
+
+@dataclass(frozen=True)
+class ScopeRows:
+    """The FTS rows of one requested pack set, sorted by rowid.
+
+    ``pack_index`` points into ``packs``. ``tokens`` is the sum of ``lengths``.
+    """
+
+    rowids: np.ndarray
+    lengths: np.ndarray
+    pack_index: np.ndarray
+    packs: tuple[str, ...]
+    tokens: int
+
+
+@dataclass(frozen=True)
+class Ranked:
+    """The ranked rows of one call: score descending, then rowid ascending."""
+
+    rowids: np.ndarray
+    scores: np.ndarray
+    pack_index: np.ndarray
+    packs: tuple[str, ...]
+
+    def top(self, limit: int) -> list[Hit]:
+        """The first ``limit`` rows."""
+        return [self._hit(i) for i in range(min(limit, len(self.rowids)))]
+
+    def per_pack(self, limit: int) -> list[Hit]:
+        """The first ``limit`` rows of each pack, packs in pack id order."""
+        order = np.argsort(self.pack_index, kind="stable")
+        grouped = self.pack_index[order]
+        out: list[Hit] = []
+        present = (int(p) for p in np.unique(grouped))
+        for pack in sorted(present, key=lambda p: self.packs[p]):
+            lo = int(np.searchsorted(grouped, pack, side="left"))
+            hi = int(np.searchsorted(grouped, pack, side="right"))
+            out.extend(self._hit(int(i)) for i in order[lo:min(hi, lo + limit)])
+        return out
+
+    def _hit(self, i: int) -> Hit:
+        return Hit(int(self.rowids[i]), float(self.scores[i]),
+                   self.packs[int(self.pack_index[i])])
+
+
+_EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), ())
+
+
+class ScopeCache:
+    """In-process cache of ``ScopeRows`` for one database version.
+
+    Keys: ``("all", pack_expr)`` holds every row with a source, and
+    ``("rows", key)`` holds the rows of one requested pack set.
+
+    One cache per store. A value is valid only for the version token that the
+    store read before its snapshot and confirmed after the first read in it
+    (the #667 rule). The rule holds only when that first read takes the latest
+    snapshot, so the store ranks on a connection without other open
+    statements (``LocalSQLDocStore._fts_read_conn``). A snapshot older than
+    the current generation gets nothing, so a slow query cannot replace a newer
+    generation. The cache keeps the ``max_entries`` most recently used values
+    of the current generation.
+    """
+
+    def __init__(self, max_entries: int = 8) -> None:
+        self._lock = threading.Lock()
+        self._token: Hashable | None = None
+        self._stamp = 0
+        self._entries: OrderedDict[tuple, Any] = OrderedDict()
+        self._max = max_entries
+        # Totals over the life of the cache. Tests read them.
+        self.counts = {"hits": 0, "stores": 0}
+
+    def bind(self, token: Hashable | None, stamp: int) -> _Bound | None:
+        if token is None:
+            return None
+        with self._lock:
+            if token != self._token:
+                if self._token is not None and self._stamp > stamp:
+                    return None
+                self._token, self._stamp = token, stamp
+                self._entries.clear()
+        return _Bound(self, token)
+
+    def clear(self) -> None:
+        """Drop every value. The next query of the generation builds them again."""
+        with self._lock:
+            self._entries.clear()
+
+    def _get(self, token: Hashable, key: tuple) -> Any:
+        with self._lock:
+            if token != self._token or key not in self._entries:
+                return None
+            self._entries.move_to_end(key)
+            self.counts["hits"] += 1
+            return self._entries[key]
+
+    def _put(self, token: Hashable, key: tuple, value: Any) -> None:
+        with self._lock:
+            if token != self._token:
+                return
+            self._entries[key] = value
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max:
+                self._entries.popitem(last=False)
+            self.counts["stores"] += 1
+
+
+class _Bound:
+    """A cache bound to one confirmed version token."""
+
+    def __init__(self, cache: ScopeCache, token: Hashable) -> None:
+        self._cache = cache
+        self._token = token
+
+    def get(self, key: tuple) -> Any:
+        return self._cache._get(self._token, key)
+
+    def put(self, key: tuple, value: Any) -> None:
+        self._cache._put(self._token, key, value)
+
+
+def phrases(query: str) -> list[str]:
+    """Return the quoted FTS5 phrase of each ``\\w+`` token, in query order."""
+    return [f'"{token}"' for token in re.findall(r"\w+", query or "", flags=re.UNICODE)]
+
+
+def idf(n_rows: int, n_hits: int) -> float:
+    """FTS5 idf of a phrase that ``n_hits`` of ``n_rows`` rows match."""
+    value = math.log((n_rows - n_hits + 0.5) / (n_hits + 0.5))
+    return value if value > 0.0 else _IDF_FLOOR
+
+
+def invert_frequency(score: Any, phrase_idf: float, k: Any) -> Any:
+    """Return the phrase counts of rows from their one-phrase ``bm25()`` scores.
+
+    ``score`` is ``-bm25(fts, 0.0, INVERT_WEIGHT)``. ``k`` is
+    ``K1 * (1 - B + B * length / avgdl)`` with the whole-table average length.
+    Both may be numpy arrays of the same shape; a scalar gives an ``int``.
+    Every result must be a count of one or more; anything else raises, because
+    it means the FTS5 formula is not the one this module assumes.
+    """
+    s = np.asarray(score, dtype=np.float64)
+    denominator = phrase_idf * (K1 + 1.0) - s
+    with np.errstate(all="ignore"):
+        count = s * np.asarray(k, dtype=np.float64) / denominator / INVERT_WEIGHT
+    nearest = np.rint(count)
+    ok = (np.isfinite(count) & (denominator > 0.0) & (nearest >= 1.0)
+          & (np.abs(count - nearest) <= _TOLERANCE))
+    if not bool(np.all(ok)):
+        raise RuntimeError("source FTS frequency inversion failed")
+    if nearest.ndim == 0:
+        return int(nearest)
+    return nearest
+
+
+def _whole_totals(conn: sqlite3.Connection, *, committed: bool) -> tuple[int, int]:
+    """Row count and token total of the whole FTS table, as FTS5 sees them.
+
+    FTS5 writes its averages record at commit. Inside a transaction with
+    uncommitted FTS writes the record still holds the old values, so a
+    ``committed=False`` caller counts the docsize rows instead.
+    """
+    if committed:
+        row = conn.execute(f"SELECT block FROM {DATA} WHERE id = ?", (_AVERAGES_ID,)).fetchone()
+        blob = bytes(row[0]) if row is not None and row[0] is not None else b""
+        if not blob:
+            return 0, 0
+        n_rows, i = varint(blob, 0)
+        tokens = 0
+        while i < len(blob):
+            value, i = varint(blob, i)
+            tokens += value
+        return n_rows, tokens
+    n_rows = tokens = 0
+    for (sz,) in conn.execute(f"SELECT sz FROM {DOCSIZE}"):
+        n_rows += 1
+        tokens += size_total(sz)
+    return n_rows, tokens
+
+
+def _all_rows(conn: sqlite3.Connection, pack_expr: str) -> ScopeRows:
+    """Every FTS row that has a source, with its length and the pack of its source.
+
+    The rows are the rows of the join that the keyword search uses
+    (``doc_sources.source_id = content.c0``): a duplicate FTS row counts once
+    per row and an orphan FTS row does not count. The join runs in Python on
+    three plain scans, because a SQL join with one index lookup per row is
+    slower at a large row count. The result serves every pack set of one
+    snapshot.
+
+    Source ids and pack ids come back as bytes (``_key_bytes``). SQLite
+    compares text by bytes too, and a value that is not valid UTF-8, such as a
+    pack id outside the scope, then cannot stop the search. A NULL source id
+    matches nothing, as in the SQL join; see ``_key_bytes`` for other types.
+    """
+    packs: dict[Any, int] = {}
+    source_pack = {
+        sid: packs.setdefault(pack_id, len(packs))
+        for sid, pack_id in conn.execute(
+            f"SELECT {_key_bytes('s.source_id')}, CAST(({pack_expr}) AS BLOB) FROM doc_sources s")
+        if sid is not None
+    }
+    sizes = dict(conn.execute(f"SELECT id, sz FROM {DOCSIZE}"))
+    rowids: list[int] = []
+    lengths: list[int] = []
+    pack_index: list[int] = []
+    # The cursor closes on an error too, so no open statement keeps the snapshot.
+    content = conn.execute(f"SELECT id, {_key_bytes('c0')} FROM {CONTENT} ORDER BY id")
+    try:
+        for rowid, sid in content:
+            pack = source_pack.get(sid) if sid is not None else None
+            if pack is None:
+                continue
+            sz = sizes.get(rowid)
+            if sz is None:
+                raise RuntimeError("source FTS docsize row missing")
+            rowids.append(rowid)
+            lengths.append(size_total(sz))
+            pack_index.append(pack)
+    finally:
+        content.close()
+    return ScopeRows(
+        np.asarray(rowids, dtype=np.int64),
+        np.asarray(lengths, dtype=np.float64),
+        np.asarray(pack_index, dtype=np.int64),
+        tuple(packs),
+        sum(lengths),
+    )
+
+
+def _key_bytes(column: str) -> str:
+    """SQL that reads a text join key as bytes, and any other value as NULL.
+
+    Product writes bind source ids as text on both sides. Text equals text in
+    SQLite when the bytes are equal, so the text rows join as in SQL. A
+    non-text id (only a manual write makes one) matches nothing here.
+    """
+    return f"CASE WHEN typeof({column}) = 'text' THEN CAST({column} AS BLOB) END"
+
+
+def _select(rows: ScopeRows, key: tuple[str, ...]) -> ScopeRows:
+    """The rows of ``rows`` whose pack id is one of ``key``.
+
+    ``rows.packs`` holds pack ids as bytes. The result names each requested
+    pack by its ``key`` string and every other pack by ``None``.
+    """
+    wanted = {p.encode("utf-8", "surrogatepass"): p for p in key}
+    names = tuple(wanted.get(p) if p is not None else None for p in rows.packs)
+    chosen = np.asarray([i for i, p in enumerate(names) if p is not None], dtype=np.int64)
+    mask = np.isin(rows.pack_index, chosen)
+    lengths = rows.lengths[mask]
+    return ScopeRows(rows.rowids[mask], lengths, rows.pack_index[mask], names,
+                     int(lengths.sum()))
+
+
+def _space_filter(conn: sqlite3.Connection, scope: Scope, rowids: np.ndarray) -> np.ndarray:
+    """The mask of ``rowids`` whose source meets the space condition of ``scope``."""
+    if not len(rowids):
+        return np.zeros(0, dtype=bool)
+    kept = np.fromiter((r[0] for r in conn.execute(
+        f"SELECT c.id FROM {CONTENT} c JOIN doc_sources s ON s.source_id = c.c0 "
+        f"WHERE c.id IN (SELECT value FROM json_each(:fts_rowids)) AND {scope.space_cond}",
+        {**scope.params, "fts_rowids": "[" + ",".join(str(int(r)) for r in rowids) + "]"},
+    )), dtype=np.int64)
+    return np.isin(rowids, kept)
+
+
+def _cached(cache: _Bound | None, key: tuple, build: Callable[[], Any]) -> Any:
+    found = cache.get(key) if cache is not None else None
+    if found is None:
+        found = build()
+        if cache is not None:
+            cache.put(key, found)
+    return found
+
+
+def _locate(sorted_ids: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Positions of ``ids`` in ``sorted_ids`` and the mask of ids found there."""
+    pos = np.searchsorted(sorted_ids, ids)
+    inside = pos < len(sorted_ids)
+    found = np.zeros(len(ids), dtype=bool)
+    found[inside] = sorted_ids[pos[inside]] == ids[inside]
+    return pos, found
+
+
+def rank(
+    conn: sqlite3.Connection,
+    query: str,
+    scope: Scope,
+    *,
+    committed: bool,
+    open_cache: Callable[[], _Bound | None] | None = None,
+) -> Ranked:
+    """Rank every in-scope row that matches ``query`` and meets the space condition.
+
+    The order is score descending, then FTS rowid ascending: the order in
+    which FTS5 returns rows of equal rank. ``committed`` is true when the
+    caller opened the read transaction itself on a connection without other
+    open statements, so the first read takes the latest snapshot and the
+    connection holds no uncommitted write. ``open_cache`` returns a bound
+    ``ScopeCache`` or ``None``; it runs after the first read, which pins the
+    snapshot. It is used only when ``committed`` is true.
+    """
+    quoted = phrases(query)
+    if not quoted:
+        return _EMPTY
+    # The first read pins the snapshot; the cache opens only after it (#667 rule).
+    n_whole, tokens_whole = _whole_totals(conn, committed=committed)
+    cache = open_cache() if open_cache is not None and committed else None
+    # The row map comes before the empty-table exit, so a missing docsize row
+    # raises even when the docsize table is empty.
+    in_scope: ScopeRows = _cached(cache, ("rows", scope.key), lambda: _select(
+        _cached(cache, ("all", scope.pack_expr), lambda: _all_rows(conn, scope.pack_expr)),
+        scope.key))
+    n_scope = len(in_scope.rowids)
+    if n_whole <= 0 or tokens_whole <= 0 or n_scope <= 0 or in_scope.tokens <= 0:
+        return _EMPTY
+
+    avgdl_whole = float(tokens_whole) / float(n_whole)
+    # Per distinct phrase: positions in ``in_scope`` of the matching rows and their counts.
+    found: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for phrase in dict.fromkeys(quoted):
+        matched = conn.execute(
+            f"SELECT rowid, bm25({FTS}, 0.0, :weight) FROM {FTS} WHERE {FTS} MATCH :match",
+            {"weight": INVERT_WEIGHT, "match": phrase},
+        ).fetchall()
+        ids = np.fromiter((m[0] for m in matched), dtype=np.int64, count=len(matched))
+        values = np.fromiter((m[1] for m in matched), dtype=np.float64, count=len(matched))
+        pos, hit = _locate(in_scope.rowids, ids)
+        where = pos[hit]
+        k = K1 * (1 - B + B * in_scope.lengths[where] / avgdl_whole)
+        counts = invert_frequency(-values[hit], idf(n_whole, len(matched)), k) \
+            if len(where) else np.zeros(0)
+        found[phrase] = (where, counts)
+
+    candidates = np.unique(np.concatenate([w for w, _c in found.values()]))
+    if scope.space_cond is not None:
+        candidates = candidates[_space_filter(conn, scope, in_scope.rowids[candidates])]
+    if not len(candidates):
+        return _EMPTY
+
+    avgdl_scope = float(in_scope.tokens) / float(n_scope)
+    norm = 1 - B + B * in_scope.lengths[candidates] / avgdl_scope
+    scores = np.zeros(len(candidates))
+    for phrase in quoted:
+        where, counts = found[phrase]
+        freq = np.zeros(len(candidates))
+        slot, present = _locate(candidates, where)
+        freq[slot[present]] = counts[present]
+        phrase_idf = idf(n_scope, len(where))
+        # FTS5 operation order: score += idf * ((f * (k1 + 1)) / (f + k1 * norm)).
+        scores = scores + phrase_idf * ((freq * (K1 + 1.0)) / (freq + K1 * norm))
+    rowids = in_scope.rowids[candidates]
+    order = np.lexsort((rowids, -scores))
+    return Ranked(rowids[order], scores[order], in_scope.pack_index[candidates][order],
+                  in_scope.packs)
