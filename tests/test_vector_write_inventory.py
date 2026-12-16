@@ -42,7 +42,33 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/pack/move.py', '_snapshot', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/pack/move.py', '_validate_manifest', 'vector_sql'): ('73ae57b098d38d48', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/pack/move.py', '_write', 'vector_sql'): ('8e6533a5c8200091', 'checked: _check runs _require_version_free in the same batch transaction (S-12)'),
+    ('opencrab/stores/_single_file.py', '_require_unshadowed_storage', 'vector_sql'): ('398ccb7f2afac8bc', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', '_unit_of_work', 'vector_sql'): ('930a777039908789', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', 'joined_tx', 'vector_sql'): ('74f39223d23adba1', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', 'new_conn', 'vector_sql'): ('a12cbdaa0ad330c0', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', 'pack_incarnation', 'vector_sql'): ('513bdc3ba5724d44', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', 'read_snapshot', 'vector_sql'): ('7d3d420f9dde508f', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', 'require_write_layout', 'vector_sql'): ('5c79949f0703748a', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_sqlite_base.py', '_exec', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: graph and document store executor; vector rows use the vector store'),
+    ('opencrab/stores/_sqlite_base.py', '_new_conn', 'vector_sql'): ('a12cbdaa0ad330c0', 'untouched: graph and document store executor; vector rows use the vector store'),
+    ('opencrab/stores/_sqlite_base.py', '_tx', 'vector_sql'): ('b665f6e8b9d0de63', 'untouched: graph and document store executor; vector rows use the vector store'),
     ('opencrab/stores/chroma_store.py', '_rollback', 'vector_method'): ('8340041426e9bba5', 'untouched: chroma is never the single SQLite vector store'),
+    ('opencrab/stores/local_sql_doc_store.py', '_exec_node_write', 'vector_sql'): ('595c7ba7d4ec2b2a', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_exec_scoped_write_many', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_exec_write', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_fetch_all', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_fetch_one', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_init_db', 'vector_sql'): ('cff755013b7c1bbc', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_node_bm25_drain_tx', 'vector_sql'): ('930a777039908789', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_node_bm25_try_drain', 'vector_sql'): ('6dbd296942360d78', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_write_source_state', 'vector_sql'): ('2ee5c481c7993c22', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', 'delete_sources_with_state', 'vector_sql'): ('6f7fb2051a4638e9', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', 'keyword_search_per_pack', 'vector_sql'): ('f0b82732fd647b11', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', 'log_event', 'vector_sql'): ('a7cba4cb67bbef8b', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', 'node_bm25_search', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', 'node_bm25_verify', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', 'rewrite_source_metadata', 'vector_sql'): ('59d1f2299f278b9e', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', 'write_version_node_doc', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),
     ('opencrab/stores/pg_vector_store.py', '_ensure_schema', 'vector_sql'): ('1a715b324e238c2e', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
     ('opencrab/stores/pg_vector_store.py', '_upsert_vectors', 'vector_sql'): ('54b8340b6811a2a6', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
     ('opencrab/stores/pg_vector_store.py', 'add_texts', 'vector_sql'): ('ff556e037a1d5f1a', 'untouched: PostgreSQL holds no version rows until S-13 is lifted'),
@@ -64,6 +90,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/stores/sqlite_vec_store.py', 'import_vectors', 'vector_sql'): ('e1ec70d75bc358cd', 'checked: the sqlite-vec method runs _require_version_free before it writes'),
     ('opencrab/stores/sqlite_vec_store.py', 'reset_collection', 'vector_sql'): ('aa9737aa4399a424', 'untouched: refuses a single SQLite file'),
     ('opencrab/stores/sqlite_vec_store.py', 'upsert_precomputed', 'vector_sql'): ('f11491a23c9406eb', 'checked: the sqlite-vec method runs _require_version_free before it writes'),
+    ('opencrab/versions/owned.py', '_subset', 'vector_sql'): ('8a3836f8f2cd8c28', 'untouched: dynamic SELECT of version tables'),
+    ('opencrab/versions/owned.py', 'delete_pack_versions', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: deletes version tables, not vector rows, under the pending delete operation'),
     ('opencrab/versions/write.py', '_write_content', 'vector_method'): ('7c63ccc3856fc05e', 'checked: the version write itself, under the open record marker'),
     ('scripts/backfill_space.py', '_failure_report', 'vector_sql'): ('0f875dee9b5a7264', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
     ('scripts/backfill_space.py', '_inc', 'vector_sql'): ('fef4eb2a0f7d94e4', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
@@ -259,10 +287,31 @@ MUTATIONS = {
         LOAD, "_vec_meta_update",
         "handle.execute(f'UPDATE {table} SET metadata = ? WHERE node_id = ?', (meta, chunk_id))"),
         (LOAD, "_vec_meta_update", "vector_sql")),
-    # 새 모듈의 벡터 표 직접 SQL.
+    # 새 모듈의 벡터 표 직접 SQL. 표지 주석 없이 기본 벡터 표 이름만 쓴다. pack과 scripts 밖 모듈이다.
     "new_module_direct_sql": (
-        {"opencrab/pack/vec_direct.py": "# vec0\ndef purge(conn):\n    conn.execute('DELETE FROM vec_items')\n"},
-        ("opencrab/pack/vec_direct.py", "purge", "vector_sql")),
+        {"opencrab/ontology/vec_direct.py": "def purge(conn):\n    conn.execute('DELETE FROM vectors_kure')\n"},
+        ("opencrab/ontology/vec_direct.py", "purge", "vector_sql")),
+    # 새 모듈이 설정의 벡터 표 이름으로 f-string DELETE를 만든다.
+    "new_module_configured_table_delete": (
+        {"opencrab/ops/vec_purge.py": (
+            "def purge(conn, settings):\n"
+            "    conn.execute(f'DELETE FROM {settings.vector_collection} WHERE pack_id = ?', ('p',))\n")},
+        ("opencrab/ops/vec_purge.py", "purge", "vector_sql")),
+    # 벡터 연결을 다른 이름에 담은 뒤 그 이름으로 UPDATE한다.
+    "connection_alias_update": (
+        {"opencrab/ontology/vec_alias.py": (
+            "def touch(vec, blob, node_id):\n"
+            "    c = vec._conn\n"
+            "    cur = c.cursor()\n"
+            "    cur.execute('UPDATE t SET embedding = ? WHERE node_id = ?', (blob, node_id))\n")},
+        ("opencrab/ontology/vec_alias.py", "touch", "vector_handle_sql")),
+    # ``with`` 문으로 받은 벡터 연결 별칭의 DELETE.
+    "connection_with_alias_delete": (
+        {"opencrab/ontology/vec_with.py": (
+            "def drop(store):\n"
+            "    with store.vector_conn() as h:\n"
+            "        h.execute('DELETE FROM t')\n")},
+        ("opencrab/ontology/vec_with.py", "drop", "vector_handle_sql")),
     # 벡터 저장소의 f-string 동적 표 이름 DELETE.
     "dynamic_table_delete_in_store": (_mutate_class(
         STORE, "SqliteVecStore", "def purge_all(self, conn):\n    conn.execute(f'DELETE FROM {self._table}')"),

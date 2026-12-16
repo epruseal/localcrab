@@ -4865,12 +4865,15 @@ def incremental_finalize(
     chunks_total: int,
     *,
     sql,
+    version_input: set[str] | None = None,
 ) -> dict:
     """증분 삭제 + 3원 대사. live는 live_pack_state()의 반환 dict.
 
     반환: {"node_del":…, "chunk_del":…, "edge_del":…, "vec_orphan_del":…,
-           "doc_orphan_del":…}. 판본 소유 행이 있는 팩은 `version_owned`(축별 건너뛴 수)와
-           `version_targets_absent`(이번 입력에 없는 논리 대상 id, 보고만 함)를 더 받는다.
+           "doc_orphan_del":…}. 판본 소유 행이 있는 팩은 `version_owned`(축별 건너뛴 수),
+           `version_targets_absent`(이번 노드 입력에 없는 논리 대상 id)와 `versions_absent`(이번
+           입력에 없는 판본 id)를 더 받는다. 둘 다 보고만 한다. `version_input`은 이번 실행이 판본 쓰기
+           함수에 넘긴 판본 id다. 없으면 노드 입력에 없는 논리 대상의 판본을 입력에 없는 판본으로 본다.
 
     판본 소유 id(#808 계약 10.2절)는 진입에서 라이브 집합에서 빠지고, 재판정 시점에 판본 소유인
     id는 사유 `version_owned`로 doc 축, 두 벡터 삭제, 그래프 노드 삭제, 청크 원문 삭제에서 빠진다.
@@ -4953,12 +4956,15 @@ def incremental_finalize(
     node_del = chunk_del = edge_del = vec_orphan_del = doc_orphan_del = 0
 
     # ── 안전핀 0: by-pack 파일 누락 의심 (0-항목인데 라이브엔 데이터 존재) ──
-    if not bypack_node_ids and live_nodes:
+    # 입력 쪽도 판본 소유 id를 뺀 집합으로 센다. 입력에 논리 대상만 남아도 일반 노드 입력 0건을 잡는다.
+    pin_node_input = set(bypack_node_ids) - owned_ids
+    pin_chunk_input = set(bypack_chunk_ids) - owned_ids
+    if not pin_node_input and live_nodes:
         sys.exit(
             f"ERROR: [{pack_name}] by-pack 노드 0건 · 라이브 {len(live_nodes)}건 —"
             " by-pack 파일 누락 의심 — 삭제 폭주 방지 중단"
         )
-    if not bypack_chunk_ids and live_chunks:
+    if not pin_chunk_input and live_chunks:
         sys.exit(
             f"ERROR: [{pack_name}] by-pack 청크 0건 · 라이브 {len(live_chunks)}건 —"
             " by-pack 파일 누락 의심 — 삭제 폭주 방지 중단"
@@ -5337,15 +5343,27 @@ def incremental_finalize(
         "rechecked": len(version_now),
     }
     absent_targets = sorted(set(owned_live["targets"]) - bypack_node_ids)
+    absent_versions: list[str] = []
+    shared_file = getattr(graph, "shared_file", None)
+    if shared_file is not None and owned_live["targets"]:
+        from opencrab.versions.owned import pack_versions_of_targets
+
+        if version_input is not None:
+            every = pack_versions_of_targets(shared_file.connection(), pack_name, owned_live["targets"])
+            absent_versions = sorted(set(every) - set(version_input))
+        elif absent_targets:
+            absent_versions = pack_versions_of_targets(shared_file.connection(), pack_name, absent_targets)
     if any(version_owned.values()):
         print(
             f"  [{pack_name}] 판본 소유 건너뜀: 논리 대상 {version_owned['targets']} / "
             f"개정본 {version_owned['contents']} / 원문 {version_owned['sources']} / "
-            f"재판정 {version_owned['rechecked']} / 입력에 없는 논리 대상 {len(absent_targets)}",
+            f"재판정 {version_owned['rechecked']} / 입력에 없는 논리 대상 {len(absent_targets)} / "
+            f"입력에 없는 판본 {len(absent_versions)}",
             flush=True,
         )
-        for logical_id in absent_targets:
-            log.info("마감 보고(%s) 입력에 없는 논리 대상 %s reason=version_owned", pack_name, logical_id)
+        # 입력에 없는 판본은 보고만 한다. 철회나 삭제가 아니다(W-05).
+        for version_id in absent_versions:
+            log.info("마감 보고(%s) 입력에 없는 판본 %s reason=version_owned", pack_name, version_id)
 
     result = {
         "node_del": node_del,
@@ -5358,4 +5376,5 @@ def incremental_finalize(
     if any(version_owned.values()):
         result["version_owned"] = version_owned
         result["version_targets_absent"] = absent_targets
+        result["versions_absent"] = absent_versions
     return result

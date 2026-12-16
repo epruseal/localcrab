@@ -49,8 +49,8 @@ def _chunk(i: int) -> dict:
     return {"id": f"c{i}", "document_id": "n1", "text": f"chunk text {i}"}
 
 
-def _round(env, work: Path, nodes, chunks, *, force_delete=False, before_finalize=None):
-    """증분 한 회. 노드, 청크, 마감 순서다."""
+def _round(env, work: Path, nodes, chunks, *, force_delete=False, before_finalize=None, version_input=None):
+    """증분 한 회. 노드, 청크, (판본 입력), 마감 순서다."""
     work.mkdir(parents=True, exist_ok=True)
     nf = _jsonl(work / "nodes.jsonl", nodes)
     cf = _jsonl(work / "chunks.jsonl", chunks)
@@ -64,7 +64,7 @@ def _round(env, work: Path, nodes, chunks, *, force_delete=False, before_finaliz
             before_finalize()
         fin = pack_load.incremental_finalize(
             PACK, env.graph, env.docs, env.vec, state, set(n_res[5]), set(c_res[5]), set(), force_delete,
-            len(nodes), len(chunks), sql=env.sql)
+            len(nodes), len(chunks), sql=env.sql, version_input=version_input)
     return state, n_res, c_res, fin
 
 
@@ -97,20 +97,35 @@ def _vectors(env, ids) -> set:
 
 
 def test_wt08_partial_event_input_keeps_every_version_row(env, tmp_path):
-    env.record(batch(event_item("e1"), event_item("e2", event_at="2026-03-01T11:00:00Z"),
-                     law_item("law:L:art1", chunks=["one", "two"])))
+    """같은 세션의 사건 셋 가운데 e1만 담은 증분 실행. 판본 입력은 노드와 청크 적재 뒤, 마감 전에 쓴다(10.3절)."""
+    session = [event_item("e1"), event_item("e2", event_at="2026-03-01T11:00:00Z"),
+               event_item("e3", event_at="2026-03-01T12:00:00Z")]
     nodes, chunks = [_node(f"n{i}") for i in range(1, 5)], [_chunk(i) for i in range(1, 5)]
-    _round(env, tmp_path / "r1", nodes, chunks)
-    env.record(batch(event_item("e3", event_at="2026-03-01T12:00:00Z")))
+    first: dict = {}
+    _round(env, tmp_path / "r1", nodes, chunks,
+           before_finalize=lambda: first.update(env.record(batch(*session, law_item("law:L:art1",
+                                                                                    chunks=["one", "two"])))))
+    assert {i["result"] for i in first["items"]} == {"recorded"}
+    ids = {i["version_id"]: i for i in first["items"]}
     owned = _owned(env)
     rows = _version_rows(env)
-    _, _, _, fin = _round(env, tmp_path / "r2", nodes, chunks)
+    partial: dict = {}
+    e1 = next(v for v, i in ids.items() if i["content_id"] == env.record(
+        batch(session[0], dry_run=True))["items"][0]["content_id"])
+    _, _, _, fin = _round(env, tmp_path / "r2", nodes, chunks, version_input={e1},
+                          before_finalize=lambda: partial.update(env.record(batch(session[0]))))
+    # 이번 실행의 판본 입력은 e1 하나이고 그 결과는 unchanged다.
+    assert [(i["version_id"], i["result"]) for i in partial["items"]] == [(e1, "unchanged")]
+    # 입력에 없는 e2, e3와 조문 판본의 모든 행이 남는다.
     assert _version_rows(env) == rows
     assert _present(env, owned["nodes"] | owned["sources"]) == owned["nodes"] | owned["sources"]
     assert _vectors(env, sorted(owned["sources"])) == owned["sources"]
     assert len(owned["targets"]) == 4 and len(owned["contents"]) == 4 and owned["sources"]
+    assert env.scalar("SELECT count(*) FROM version_states WHERE recorded_to_seq IS NULL") == 4
     assert fin["version_owned"] == {"targets": 4, "contents": 4, "sources": len(owned["sources"]), "rechecked": 0}
+    # 입력에 없는 판본은 e2, e3와 조문 판본이다. 보고만 하고 지우지 않는다.
     assert len(fin["version_targets_absent"]) == 4
+    assert fin["versions_absent"] == sorted(set(ids) - {e1})
     assert (fin["node_del"], fin["chunk_del"], fin["vec_orphan_del"], fin["doc_orphan_del"]) == (0, 0, 0, 0)
 
 
@@ -221,6 +236,64 @@ def test_wt16_reserved_ids_are_skipped_by_loaders(env, tmp_path, caplog):
     assert sum("reason=reserved_id" in r.getMessage() for r in caplog.records) >= 3
 
 
+@pytest.mark.parametrize("text_as_node", [True, False])
+def test_wt16_pack_ingest_reports_reserved_ids_as_final_rejections(env, text_as_node):
+    """MCP ``pack_ingest`` 경로. 예약 id는 재시도 불가 거부이고 아무것도 쓰지 않는다(W-07, 14절)."""
+    from unittest.mock import MagicMock, patch
+
+    from opencrab.mcp.tools.pack import _ingest_into_pack
+
+    ctx = {"neo4j": env.graph, "chroma": env.vec, "mongo": env.docs, "sql": env.sql, "builder": env.builder,
+           "hybrid": MagicMock(), "billing": MagicMock(), "rebac": MagicMock(), "impact": MagicMock()}
+    env.seed_node("plain")
+    before = env.counts()
+    with principal_scope(env.principal), patch("opencrab.mcp.tools._get_context", return_value=ctx):
+        result = _ingest_into_pack(
+            PACK,
+            nodes=[{"space": "resource", "node_type": "Document", "node_id": "vrev:x"}],
+            edges=[{"from_space": "resource", "from_id": "evt:x", "relation": "cites",
+                    "to_space": "resource", "to_id": "plain"}],
+            text="reserved text", source_id="ver:t", text_as_node=text_as_node)
+    assert result["status"] == "partial"
+    assert result["retryable"] is False and result["reject_codes"] == ["reserved_id"]
+    assert result["text_ingested"] is False and result["added_nodes"] == 0 and result["added_edges"] == 0
+    assert len(result["node_errors"]) == 2 and len(result["edge_errors"]) == 1
+    assert env.counts() == before
+    assert _present(env, ["vrev:x", "evt:x", "ver:t"]) == set()
+
+
+def test_rewrite_source_metadata_skips_version_owned_sources(env):
+    """메타데이터 재작성은 판본 소유 원문을 건너뛴다(10.3절). 보호 거부가 나지 않고 행이 그대로다."""
+    _, source = _recorded_plain(env)
+    before = env.scalar("SELECT metadata FROM doc_sources WHERE source_id = ?", (source,))
+    state = env.docs.read_source_state_exact(source)
+    assert _in_unit(env, lambda c: env.docs.rewrite_source_metadata(source, {"pack_id": PACK, "x": 1}, state)) is None
+    assert env.scalar("SELECT metadata FROM doc_sources WHERE source_id = ?", (source,)) == before
+
+
+def test_finalize_pin_counts_input_without_version_owned_ids(env, tmp_path):
+    """입력에 논리 대상만 남아도 일반 노드 입력 0건 안전핀이 걸린다. 강제 삭제도 이 핀을 넘지 못한다(10.2절)."""
+    nodes, chunks = [_node("n1"), _node("n2")], [_chunk(1)]
+    _round(env, tmp_path / "r1", nodes, chunks)
+    env.record(batch(law_item("law:L:art1")))
+    with pytest.raises(SystemExit, match="by-pack 노드 0건"):
+        _round(env, tmp_path / "r2", [_node("law:L:art1")], chunks, force_delete=True)
+    assert _present(env, ["n1", "n2"]) == {"n1", "n2"}
+
+
+def test_finalize_with_content_edge_to_absent_target_has_no_delete_failure(env, tmp_path, caplog):
+    """개정본 엣지가 가리키는 논리 대상이 이번 입력에 없어도 마감이 그 노드를 지우려 하지 않는다."""
+    caplog.set_level(logging.WARNING)
+    nodes, chunks = [_node(f"n{i}") for i in range(1, 5)], [_chunk(1)]
+    _round(env, tmp_path / "r1", nodes, chunks)
+    _recorded_plain(env)
+    rows = _version_rows(env)
+    _, _, _, fin = _round(env, tmp_path / "r2", nodes, chunks)
+    assert fin["node_del"] == 0 and _version_rows(env) == rows
+    assert not [r for r in caplog.records if "delete_failed" in r.getMessage()]
+    assert _present(env, ["plain"]) == {"plain"}
+
+
 def test_wt16_direct_bypass_is_refused_by_trigger_and_vector_function(env):
     with pytest.raises(sqlite3.DatabaseError, match="reserved_id"), shared_write_unit(env.sql) as conn:
         conn.execute("INSERT INTO graph_nodes(node_type, node_id, space_id, properties) "
@@ -235,12 +308,21 @@ def test_wt16_direct_bypass_is_refused_by_trigger_and_vector_function(env):
 
 
 def _recorded(env):
-    env.record(batch(law_item("law:L:art1", chunks=["one", "two"],
+    """판본 하나와 그 개정본의 엣지. 엣지 도착은 같은 팩의 논리 대상이어야 하므로(7.7절) 기존 일반 노드
+    ``plain``을 같은 묶음에서 논리 대상으로 등록한다."""
+    env.record(batch(law_item("plain", version_key="base"),
+                     law_item("law:L:art1", chunks=["one", "two"],
                               edges=[{"relation": "cites", "to_id": "plain"}])))
-    content = env.scalar("SELECT content_id FROM content_revisions")
+    content = env.scalar("SELECT r.content_id FROM content_revisions r JOIN versions v "
+                         "ON v.version_id = r.version_id WHERE v.logical_id = 'law:L:art1'")
     source = env.scalar("SELECT source_id FROM content_sources WHERE source_id != content_id "
                         "ORDER BY source_id LIMIT 1")
     return content, source
+
+
+def _recorded_plain(env):
+    env.seed_node("plain")
+    return _recorded(env)
 
 
 def _in_unit(env, fn):
@@ -314,14 +396,15 @@ def test_endpoint_type_change_cascade_is_refused(env):
     before = env.counts()
     props = json.loads(env.scalar("SELECT properties FROM graph_nodes WHERE node_id = 'plain'"))
     digest = env.graph.get_node_digest("plain", node_type="Document")
-    # 그래프 저장소는 끝점 유형 변경과 끝점 삭제를 인접 엣지에 연쇄한다. 개정본 엣지의 연쇄는 트리거가 거부한다.
+    # 그래프 저장소는 끝점 유형 변경과 끝점 삭제를 인접 엣지에 연쇄한다. 개정본 엣지의 도착은 논리 대상이므로
+    # (7.7절) 끝점 자신의 보호(version_owner_mismatch)나 엣지 연쇄의 보호(version_content_immutable)가 거부한다.
     attempts = [
         lambda c: env.graph.reclassify_node("plain", expected_current_digest=digest, new_type="Concept",
                                             new_properties=props),
         lambda c: env.graph.delete_node("Document", "plain"),
     ]
     for attempt in attempts:
-        with pytest.raises(Exception, match="version_content_immutable"):
+        with pytest.raises(Exception, match="version_content_immutable|version_owner_mismatch"):
             _in_unit(env, attempt)
         assert env.counts() == before
 
@@ -586,6 +669,73 @@ def test_wt21_tools_refuse_a_single_root_with_version_tables(env):
 
     with pytest.raises(RuntimeError, match="single SQLite root"):
         LocalGraphStore(str(env.path))
+
+
+def _copy_single(env, dst: Path) -> None:
+    with sqlite3.connect(dst) as out:
+        env.conn.backup(out)
+
+
+def test_wt21_tool_entries_refuse_before_any_work(env, tmp_path, monkeypatch):
+    """실제 도구 진입: 백필과 정리, 병합, 이관이 판본 표가 있는 단일 SQLite를 시작 전에 거부한다(10.4절)."""
+    from opencrab.config import get_settings
+
+    env.record(batch(law_item("law:L:art1", chunks=["one"])))
+    before = env.counts()
+    # 백필과 정리: 단일 root를 데이터 디렉터리로 받으면 열기 전에 거부한다.
+    from scripts import backfill_space
+
+    monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
+    try:
+        assert backfill_space.main(["--data-dir", str(env.d), "--dry-run-scratch", str(tmp_path / "s")]) == 2
+    finally:
+        get_settings.cache_clear()
+    assert not (tmp_path / "s").exists()
+    # 병합: 판본 표가 있는 단일 파일을 원본으로 주면 출력 파일을 만들기 전에 거부한다.
+    from scripts import merge_sqlite_stores as merge_tool
+
+    src = tmp_path / "five"
+    src.mkdir()
+    for name in merge_tool.FILES:
+        _copy_single(env, src / name)
+    with pytest.raises(merge_tool.MergeError, match="single SQLite source"):
+        merge_tool.plan(src, list(merge_tool.FILES), immutable=True)
+    out = tmp_path / "merged.db"
+    with pytest.raises(merge_tool.MergeError, match="single SQLite source"):
+        merge_tool.merge(src, out, list(merge_tool.FILES), {}, immutable=True, cache_kib=1024, min_free_gib=0.0,
+                         log=lambda *_a, **_k: None)
+    assert not out.exists() and not out.with_name(out.name + ".partial").exists()
+    # 이관: 섞인 원본(다섯 파일 문서 원본 + 단일 root 벡터 원본)은 앞 저장소를 옮기기 전에 거부한다.
+    monkeypatch.syspath_prepend(str(REPO / "scripts"))
+    import migrate_sqlite_to_pg as to_pg
+
+    called: list[str] = []
+    monkeypatch.setattr(to_pg, "migrate_doc", lambda *a, **k: called.append("doc"))
+    monkeypatch.setattr(to_pg, "migrate_vector", lambda *a, **k: called.append("vector"))
+    five = tmp_path / "five-dir"
+    five.mkdir()
+    monkeypatch.setattr(sys, "argv", ["migrate_sqlite_to_pg", "--data-dir", str(five), "--vector-db",
+                                      str(env.path), "--only", "doc,vector", "--dry-run",
+                                      "--pg-url", "postgresql://unused@127.0.0.1:1/none"])
+    try:
+        with pytest.raises(RuntimeError, match="single SQLite root"):
+            to_pg.main()
+    finally:
+        get_settings.cache_clear()
+    assert called == []
+    assert env.counts() == before
+
+
+def test_wt21_index_rebuild_commands_do_not_touch_version_rows(env):
+    """노드 BM25 색인의 지우기와 다시 채우기 명령은 단일 SQLite에서 보호 단위 밖 쓰기로 거부된다(기존 동작).
+    판본 행, 색인 항목과 대기 키가 그대로다. 색인을 다시 만드는 경로는 보호 원천을 고치지 않는다."""
+    env.record(batch(law_item("law:L:art1", chunks=["one"])))
+    before = env.counts()
+    with pytest.raises(RuntimeError, match="guarded unit of work"):
+        env.docs.node_bm25_drop()
+    with pytest.raises(RuntimeError, match="guarded unit of work"):
+        env.docs.node_bm25_backfill_step()
+    assert env.counts() == before
 
 
 # --- 외부 입구(S-10) -------------------------------------------------------------------------

@@ -143,6 +143,18 @@ class Batch:
     dry_run: bool
 
 
+def _parallel(value: Any, name: str, item: int) -> str:
+    """적용 조건은 객체다(7.2절). 없거나 빈 값이면 빈 문자열이다."""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, dict):
+        raise _bad(f"{name} must be an object", item)
+    try:
+        return vid.parallel_key_text(value)
+    except (TypeError, ValueError) as exc:
+        raise _bad(f"{name} must hold JSON values", item) from exc
+
+
 def _expected(value: Any, item: int) -> Any:
     if value is None or value == "absent":
         return value
@@ -172,7 +184,8 @@ def _content(raw: Any, item: int, space: str, version_id: str) -> tuple[InlineCo
     props = obj.get("properties", {})
     if not isinstance(props, dict):
         raise _bad("content.properties must be an object", item)
-    reserved = {"id", "node_id", "pack_id", "space"} & set(props)
+    # ``source``는 팩 이름 태그다. 판본 구성 행에는 넣지 않는다(W-12).
+    reserved = {"id", "node_id", "pack_id", "space", "source"} & set(props)
     if reserved:
         raise _bad("content.properties cannot set identity keys: " + ", ".join(sorted(reserved)), item)
     body = _string(obj.get("body"), "content.body", item)
@@ -189,8 +202,8 @@ def _content(raw: Any, item: int, space: str, version_id: str) -> tuple[InlineCo
         relation = _string(e.get("relation"), "edge relation", item)
         to_id = _string(e.get("to_id"), "edge to_id", item)
         eprops = e.get("properties", {})
-        if not isinstance(eprops, dict) or {"pack_id", "from_id", "relation", "to_id"} & set(eprops):
-            raise _bad("edge properties must be an object without identity keys", item)
+        if not isinstance(eprops, dict) or {"pack_id", "from_id", "relation", "to_id", "source"} & set(eprops):
+            raise _bad("edge properties must be an object without identity keys or a source tag", item)
         if (relation, to_id) in seen:
             raise _bad("content.edges has a duplicate (relation, to_id)", item)
         seen.add((relation, to_id))
@@ -224,16 +237,16 @@ def _time(raw: Any, item: int, event: bool) -> dict[str, Any]:
         if name not in names:
             raise _bad(f"time.time_origin.{name} is not a boundary of this axis", item)
         o = _fields(value, frozenset({"kind", "field"}), f"time.time_origin.{name}", item)
-        if o.get("kind") not in ORIGIN_KINDS:
+        if not isinstance(o.get("kind"), str) or o["kind"] not in ORIGIN_KINDS:
             raise _bad(f"time.time_origin.{name}.kind must be source_text, source_field or operator", item)
         if o["kind"] == "source_field":
             _string(o.get("field"), f"time.time_origin.{name}.field", item)
         elif "field" in o:
             raise _bad(f"time.time_origin.{name}.field is only for source_field", item)
     if not event:
-        if "basis_kind" in obj and obj["basis_kind"] not in BASIS_KINDS:
+        if "basis_kind" in obj and (not isinstance(obj["basis_kind"], str) or obj["basis_kind"] not in BASIS_KINDS):
             raise VersionWriteError("invalid_time_value", item=item, detail="unsupported basis_kind")
-        if "end_kind" in obj and obj["end_kind"] not in END_KINDS:
+        if "end_kind" in obj and (not isinstance(obj["end_kind"], str) or obj["end_kind"] not in END_KINDS):
             raise VersionWriteError("invalid_time_value", item=item, detail="unsupported end_kind")
         if "never_effective" in obj and obj["never_effective"] is not True:
             raise VersionWriteError("invalid_time_value", item=item, detail="never_effective must be true")
@@ -322,10 +335,7 @@ def parse_item(raw: Any, index: int) -> Item:
         version_key = version.get("version_key")
         if not isinstance(version_key, str) or version_key == "":
             raise VersionWriteError("version_key_required", item=index, detail="version_key is required")
-        try:
-            parallel = vid.parallel_key_text(version.get("parallel_key"))
-        except (TypeError, ValueError) as exc:
-            raise _bad("parallel_key must be a JSON value", index) from exc
+        parallel = _parallel(version.get("parallel_key"), "version.parallel_key", index)
         vid.check_length("jurisdiction", jurisdiction, vid.JURISDICTION_LIMIT, item=index)
         vid.check_length("version_key", version_key, vid.KEY_LIMIT, item=index)
         vid.check_length("parallel_key", parallel, vid.PARALLEL_KEY_LIMIT, item=index)
@@ -356,10 +366,7 @@ def parse_item(raw: Any, index: int) -> Item:
             raise _bad("an event has no predecessor", index)
         pred = _fields(raw["predecessor"], frozenset({"jurisdiction", "source_key", "parallel_key", "version_key"}),
                        "predecessor", index)
-        try:
-            pkey = vid.parallel_key_text(pred.get("parallel_key"))
-        except (TypeError, ValueError) as exc:
-            raise _bad("predecessor parallel_key must be a JSON value", index) from exc
+        pkey = _parallel(pred.get("parallel_key"), "predecessor.parallel_key", index)
         pj = _string(pred.get("jurisdiction", ""), "predecessor.jurisdiction", index, allow_empty=True)
         ps = _string(pred.get("source_key"), "predecessor.source_key", index)
         pv = _string(pred.get("version_key"), "predecessor.version_key", index)
@@ -386,7 +393,7 @@ def parse_batch(raw: Any) -> Batch:
     if not isinstance(pack_id, str) or not pack_id:
         raise _bad("pack_id is required")
     dry_run = raw.get("dry_run", False)
-    if dry_run not in (True, False):
+    if not isinstance(dry_run, bool):
         raise _bad("dry_run must be a boolean")
     sources_raw = raw.get("sources", {})
     if not isinstance(sources_raw, dict):

@@ -896,6 +896,11 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         if not self._shared_guarded():
             return super().rewrite_source_metadata(source_id, metadata, source_state)
         with self._tx(immediate=True) as conn:
+            from opencrab.versions.owned import owned_source_ids
+
+            # 판본 소유 원문은 메타데이터 재작성을 건너뛴다(#808 계약 10.3절). 트리거가 거부하기 전에 뺀다.
+            if owned_source_ids(conn, [source_id]):
+                return None
             try:
                 self._source_guard(conn, source_id, metadata, writing=True)
                 row = conn.execute(

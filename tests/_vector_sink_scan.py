@@ -4,8 +4,10 @@
 
 - 벡터 저장소의 쓰기와 삭제 메서드 호출. 속성 호출, 이름 호출, ``getattr`` 결과를 모두 본다.
 - 쓰기 SQL 실행. 벡터 모듈 안의 모든 ``execute``와 ``executemany``, 그리고 어느 모듈이든 벡터 연결
-  핸들에서 부르는 ``execute``와 ``executemany``다. 주석을 뺀 첫 키워드가 ``SELECT``이고 쓰기 키워드가
-  없는 문장만 읽기다. 정적으로 풀 수 없는 문장은 쓰기다.
+  핸들에서 부르는 ``execute``와 ``executemany``다. 벡터 모듈은 벡터 저장소 파일과, 수집 범위의 어느
+  모듈이든 벡터 표지(``vec0``, 벡터 표 설정 키와 기본 이름 등)를 가진 모듈이다. 핸들은 벡터 저장소의
+  연결 식과, 그 식을 대입이나 ``with``로 받은 이름이다. 주석을 뺀 첫 키워드가 ``SELECT``이고 쓰기
+  키워드가 없는 문장만 읽기다. 정적으로 풀 수 없는 문장은 쓰기다.
 - 벡터 메타데이터를 직접 바꾸는 함수의 호출.
 
 위치 키는 (모듈, 둘러싼 함수, 종류)다. 값은 그 위치의 근거 목록(문장 원문이나 호출 식)이다. 지문은 그
@@ -32,8 +34,10 @@ _VECTOR_STORE_FILES = frozenset({
     "opencrab/stores/sqlite_vec_store.py", "opencrab/stores/pg_vector_store.py",
     "opencrab/stores/chroma_store.py", "opencrab/stores/_vector_base.py",
 })
-# 벡터 표를 다루는 pack과 scripts 모듈을 고르는 표지.
-_VECTOR_MARKERS = ("vec0", "embedding_bit", "vec_bit(", "vector_backend", "pgvector", "sqlite_vec")
+# 벡터 표를 다루는 모듈을 고르는 표지. 벡터 표 이름은 설정 값이라 설정 키와 기본 이름도 표지로 본다.
+# 이 표지는 모듈을 고르는 데만 쓴다. 고른 모듈 안의 SQL은 표 이름과 무관하게 모두 모은다.
+_VECTOR_MARKERS = ("vec0", "embedding_bit", "vec_bit(", "vector_backend", "pgvector", "sqlite_vec",
+                   "vector_collection", "embed_collection", "vectors_kure", "opencrab_vectors")
 _WRITE_WORDS = ("INSERT", "UPDATE", "DELETE", "REPLACE", "UPSERT", "MERGE", "DROP", "CREATE", "ALTER",
                 "TRUNCATE")
 # 벡터 연결 핸들로 보는 수신 식. 벡터 저장소 객체(이름에 vec나 vector가 든 식)의 연결과 `_conn`이다.
@@ -41,10 +45,9 @@ _VEC_HANDLE = re.compile(r"(?i)(^|[^a-z0-9])(vec|vector)[a-z0-9_]*(\.|\(|$)")
 
 
 def is_vector_module(rel: str, text: str) -> bool:
+    """벡터 저장소 파일, 또는 수집 범위의 어느 모듈이든 벡터 표지를 가진 모듈."""
     if rel in _VECTOR_STORE_FILES:
         return True
-    if not (rel.startswith("opencrab/pack/") or rel.startswith("scripts/")):
-        return False
     return any(marker in text for marker in _VECTOR_MARKERS)
 
 
@@ -107,16 +110,32 @@ def scan_source(rel: str, text: str) -> dict[tuple[str, str, str], list[str]]:
     sites: dict[tuple[str, str, str], list[str]] = {}
     enclosing: list[str] = []
     assigned: list[dict[str, ast.AST]] = [{}]
+    # 벡터 연결 핸들을 받은 이름(``c = vec._conn``, ``cur = c.cursor()``, ``with vec._conn as c``).
+    handles: list[set[str]] = [set()]
 
     def add(kind: str, detail: str) -> None:
         here = enclosing[-1] if enclosing else "<module>"
         sites.setdefault((rel, here, kind), []).append(detail)
 
+    def is_handle(expr: ast.AST) -> bool:
+        if _VEC_HANDLE.search(ast.unparse(expr)):
+            return True
+        root = expr
+        while isinstance(root, (ast.Attribute, ast.Call, ast.Subscript)):
+            root = root.func if isinstance(root, ast.Call) else root.value
+        return isinstance(root, ast.Name) and any(root.id in scope for scope in handles)
+
+    def bind(target: ast.AST, value: ast.AST) -> None:
+        if isinstance(target, ast.Name) and is_handle(value):
+            handles[-1].add(target.id)
+
     class Visitor(ast.NodeVisitor):
         def visit_FunctionDef(self, node):
             enclosing.append(node.name)
             assigned.append({})
+            handles.append(set())
             self.generic_visit(node)
+            handles.pop()
             assigned.pop()
             enclosing.pop()
 
@@ -126,7 +145,25 @@ def scan_source(rel: str, text: str) -> dict[tuple[str, str, str], list[str]]:
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     assigned[-1][target.id] = node.value
+                bind(target, node.value)
             self.generic_visit(node)
+
+        def visit_AnnAssign(self, node):
+            if node.value is not None:
+                bind(node.target, node.value)
+            self.generic_visit(node)
+
+        def visit_NamedExpr(self, node):
+            bind(node.target, node.value)
+            self.generic_visit(node)
+
+        def visit_With(self, node):
+            for entry in node.items:
+                if entry.optional_vars is not None:
+                    bind(entry.optional_vars, entry.context_expr)
+            self.generic_visit(node)
+
+        visit_AsyncWith = visit_With  # noqa: N815
 
         def visit_Call(self, node):
             func = node.func
@@ -143,7 +180,7 @@ def scan_source(rel: str, text: str) -> dict[tuple[str, str, str], list[str]]:
                     and node.args[1].value in VECTOR_METHODS | VECTOR_META_FUNCS):
                 add("vector_getattr", _norm(ast.unparse(node)))
             if isinstance(func, ast.Attribute) and func.attr in ("execute", "executemany"):
-                handle = bool(_VEC_HANDLE.search(ast.unparse(func.value)))
+                handle = is_handle(func.value)
                 if vector_module or handle:
                     merged: dict[str, ast.AST] = {}
                     for scope in assigned:

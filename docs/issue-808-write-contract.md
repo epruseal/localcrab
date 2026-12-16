@@ -151,7 +151,7 @@
 - 날짜와 그보다 낮은 정밀도 값은 결과 단위의 관할 시간대로 해석한다(T-12, #807 모델 9절). 결과 단위의 첫 판본 항목이 `version.jurisdiction_time_zone`으로 그 값을 정한다. 유효 축 대상에서 필수다. 뒤 항목의 값이 저장된 값과 다르면 거부한다(`result_unit_time_zone_conflict`). 바꾸는 절차는 이 설계의 범위 밖이다.
 - 시간대 이름은 서버의 IANA 시간대 자료로 확인한다. 모르는 이름은 `invalid_time_zone`이다. 쓸 때 쓴 tzdata 판을 상태의 `attrs`에 남긴다(#807 모델 4.1절).
 - 시만 있는 형식, 주 날짜, 서수 날짜, `24:00`, 초 `60`(T-16), 7자리 이상 소수는 `invalid_time_value`다.
-- 시간대를 물려받은 현지 일시는 순간이 정확히 하나일 때만 받는다. 판정은 역변환이다. `fold=0`과 `fold=1`로 각각 UTC로 바꾸고, 그 UTC를 같은 시간대의 현지 일시로 되돌린다. 두 결과 순간이 다르고 둘 다 원래 현지 일시로 돌아오면 겹친 시각이므로 `time_zone_ambiguous`다. 어느 쪽도 원래 현지 일시로 돌아오지 않으면 건너뛴 시각이므로 `time_nonexistent`다. 둘이 같은 순간이면 받는다. 날짜 이하 정밀도의 경계(관할 시간대의 그날 자정)도 같은 판정을 받는다. 그날 자정이 없는 시간대면 `time_nonexistent`로 거부한다. 오류 응답은 오프셋을 적으라고 알린다. 오프셋을 적은 값은 이 판정을 받지 않는다.
+- 시간대를 물려받은 현지 일시는 순간이 정확히 하나일 때만 받는다. 판정은 역변환이다. `fold=0`과 `fold=1`로 각각 UTC로 바꾸고, 그 UTC를 같은 시간대의 현지 일시로 되돌린다. 두 결과 순간이 다르고 둘 다 원래 현지 일시로 돌아오면 겹친 시각이므로 `time_zone_ambiguous`다. 어느 쪽도 원래 현지 일시로 돌아오지 않으면 건너뛴 시각이므로 `time_nonexistent`다. 둘이 같은 순간이면 받는다. 날짜 이하 정밀도의 경계(관할 시간대의 그날 자정)도 같은 판정을 받는다. 그날 자정이 없는 시간대면 `time_nonexistent`로 거부한다. 다음 단위의 시작(다음 날 자정 등)은 그 순간을 저장하는 곳에서만 같은 판정을 받는다. 포함 종료(7.4절)와 날짜 이하 정밀도 사건 시각의 끝(`event_end_us`)이다. 그래서 다음 자정이 없는 날짜도 시작 값과 배타 종료 값으로는 받고, 포함 종료와 사건 시각으로는 `time_nonexistent`로 거부한다. 달력 범위를 넘는 값(예: 연도 9999의 포함 종료)은 `invalid_time_value`다. 오류 응답은 오프셋을 적으라고 알린다. 오프셋을 적은 값은 이 판정을 받지 않는다.
 - `*_original` 열에는 입력 문자열을 그대로 둔다. 물려받은 시간대는 `attrs`의 `time_zone_source`에 출처 종류(`source_declaration` 또는 `result_unit`)와 IANA 이름(예: `Asia/Seoul`)을 함께 남긴다. 오프셋을 적은 값은 `value`이고 이름이 없다. 이름을 남기므로 tzdata 판(위 항목)과 함께 같은 순간을 다시 계산할 수 있다.
 
 ### 7.4 유효 기간, 사건 시각, 종료
@@ -170,7 +170,7 @@
 경계 객체는 아래 넷 가운데 하나다(T-21, #807 모델 4.2절).
 
 - `{"kind": "value", "value": V}`. 종료 쪽만 `"inclusive": true`를 받는다.
-- `{"kind": "uncertain", "lo": V1, "hi": V2}`. 가능한 범위 `[lo, hi)`다. `lo < hi`가 아니면 `invalid_time_value`다.
+- `{"kind": "uncertain", "lo": V1, "hi": V2}`. 가능한 범위 `[lo, hi)`다. `lo < hi`가 아니면 `invalid_time_value`다. `lo`와 `hi`는 같은 정밀도여야 한다. 상태의 정밀도 열이 값 하나이기 때문이다. 다르면 `invalid_time_value`다.
 - `{"kind": "unknown"}`.
 - `{"kind": "unbounded"}`. 시작 쪽은 입력자가 이 형태로 적을 때만 받는다.
 
@@ -211,7 +211,7 @@
 
 - `content`는 `node_type`, `properties`, `body`, `chunks`, `edges`다. `chunks`는 원자료 순서의 문자열 목록이다. 서버는 청크를 나누지 않는다. 청크 분할이 `content_digest`의 입력이므로 같은 입력은 같은 개정본이어야 한다(#807 모델 3.1절).
 - `chunks`가 비면 본문 행 하나만 만든다. 본문 행과 청크 행 모두 벡터를 가진다(#807 모델 16.2절의 검증 질의). 벡터 문서는 그 행의 본문이다.
-- `edges`는 `(relation, to_id, properties)` 목록이다. 도착은 같은 팩의 논리 대상 id나 개정본 id다(#807 모델 8절, 10.1절).
+- `edges`는 `(relation, to_id, properties)` 목록이다. 도착은 같은 팩의 논리 대상 id나 개정본 id다(#807 모델 8절, 10.1절). 같은 묶음이 등록할 논리 대상과 개정본도 도착이 된다. 판정은 계획 단계에서 하므로 항목 순서와 id 순서에 무관하다. 쓰기는 묶음의 모든 새 개정본 노드를 엣지보다 먼저 쓴다. 같은 팩의 일반 노드는 도착이 아니다(`version_edge_endpoint_mismatch`).
 - 판본 구성 행의 메타데이터는 `pack_id`, `content_id`, `role`, `ordinal`이다. 팩 이름 태그 `source`를 넣지 않는다(W-12). 그래서 `normalize.transform_chunk_meta`를 쓰지 않는다. 그 함수는 `source`에 팩 이름을 넣기 때문이다. 기존 원문 소유 판정 `_doc_owner_pred`는 `pack_id`를 먼저 보므로 `source`가 없어도 소유를 읽는다. 구현은 이 판정을 시험으로 고정한다(13.1절 W-T18).
 
 ## 8. 작업 구분과 멱등
@@ -343,7 +343,8 @@
 - `live_pack_state`는 같은 읽기에서 판본 소유 id 집합을 따로 낸다. 노드, 청크, 엣지, 벡터 id, 노드 문서 공간의 라이브 집합에서 그 id를 뺀다. 그래서 삭제 후보, 안전핀 0(입력 0건 대 라이브 존재), 안전핀 30%의 분자와 분모에 판본 소유 행이 들지 않는다. 예외는 논리 대상 노드다. 입력에 있는 논리 대상의 같음 판정을 `load_nodes_incremental`이 지금처럼 하도록 `nodes`와 노드 문서 공간에 남긴다. `incremental_finalize`는 진입에서 반환의 `version_owned` 집합을 라이브 집합에서 모두 뺀다. 결과는 같다.
 - `incremental_finalize`의 현재 상태 재판정(`_finalize_protection`)에 사유 `version_owned`를 더한다. 재판정 시점에 판본 소유인 id는 doc 축, 두 벡터 삭제, 그래프 노드 삭제, 청크 원문 삭제에서 모두 빠진다. 스냅숏 뒤에 판본 쓰기가 기존 노드를 논리 대상으로 등록한 경우를 이 재판정이 잡는다.
 - 고아 벡터 정리, 공유 슬롯 회수(`_finalize_shared_vector_ids`), 노드 문서의 이종 공간 정리(`_cleanup_stale_doc_spaces`), 구 타입 행 정리도 판본 소유 id를 건너뛴다.
-- 마감 보고는 판본 소유로 건너뛴 수를 사유별로 센다. 이번 입력에 없는 판본의 목록은 보고만 하고 아무것도 하지 않는다.
+- 마감 보고는 판본 소유로 건너뛴 수를 사유별로 센다. 이번 입력에 없는 판본의 목록은 보고만 하고 아무것도 하지 않는다. 적재기가 이번 실행에서 판본 쓰기 함수에 넘긴 판본 id(`version_input`)를 주면 팩의 판본 가운데 그 밖의 판본을 보고한다. 주지 않으면 노드 입력에 없는 논리 대상의 판본을 보고한다.
+- 안전핀 0(입력 0건 대 라이브 존재)의 입력 쪽 집합도 판본 소유 id를 뺀 집합이다. 그래서 입력에 논리 대상만 남아도 일반 노드 입력 0건을 잡는다.
 
 ### 10.3 증분 적재
 
@@ -362,11 +363,11 @@
 - 벡터 저장소 자신도 표 이름을 f-string으로 만든다(`sqlite_vec_store.py`와 `pg_vector_store.py`의 `f"INSERT INTO {self._table} ..."`, `f"DELETE FROM {self._table} ..."` 형태). 그래서 표 이름 리터럴로 SQL을 고르면 이 위치를 놓친다.
 - 그래서 벡터 축 시험은 세 가지를 함께 모은다.
   - 벡터 저장소 클래스의 쓰기와 삭제 메서드 호출(속성, 이름, `getattr` 결과).
-  - 쓰기 SQL 실행 전부. 수집 범위는 벡터 모듈(`opencrab/stores/`의 벡터 저장소 파일과 벡터 표를 다루는 `pack`과 `scripts` 모듈) 안의 모든 `execute`와 `executemany` 호출, 그리고 어느 모듈이든 벡터 연결 핸들(벡터 저장소의 연결이나 `_conn` 속성에서 얻은 객체)에서 부르는 `execute`와 `executemany`다. 인자가 문자열 리터럴, f-string(`JoinedStr`), `text(...)` 감싸기, 이름 변수이면 그 문자열 조각을 모은다. 읽기로 보는 것은 주석을 뺀 첫 키워드가 `SELECT`이고 문장 어디에도 쓰기 키워드(`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `UPSERT`, `MERGE`, `DROP`, `CREATE`, `ALTER`, `TRUNCATE`)가 없는 문장뿐이다. 그 밖의 문장은 모두 쓰기로 보고 분류를 요구한다. `WITH ... UPDATE`, `WITH ... DELETE` 같은 `WITH` 문, `PRAGMA`, 문자열을 정적으로 풀 수 없는 호출도 쓰기다. 저장소에 이미 `WITH ... UPDATE` 형태의 벡터 표 갱신 스크립트가 있다. 표 이름 일치는 쓰지 않는다. 잘못 쓰기로 분류된 읽기는 "판본 행에 닿지 않음(이유)"으로 분류하면 된다.
+  - 쓰기 SQL 실행 전부. 수집 범위는 벡터 모듈(`opencrab/stores/`의 벡터 저장소 파일과, 수집하는 어느 모듈이든 벡터 표지를 가진 모듈) 안의 모든 `execute`와 `executemany` 호출, 그리고 어느 모듈이든 벡터 연결 핸들(벡터 저장소의 연결이나 `_conn` 속성에서 얻은 객체와, 그 객체를 대입이나 `with`로 받은 이름)에서 부르는 `execute`와 `executemany`다. 벡터 표 이름은 설정 값이므로 표지에는 `vec0` 같은 구현 표지와 함께 벡터 표 설정 키와 기본 이름을 넣는다. 표지는 모듈을 고르는 데만 쓴다. 인자가 문자열 리터럴, f-string(`JoinedStr`), `text(...)` 감싸기, 이름 변수이면 그 문자열 조각을 모은다. 읽기로 보는 것은 주석을 뺀 첫 키워드가 `SELECT`이고 문장 어디에도 쓰기 키워드(`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `UPSERT`, `MERGE`, `DROP`, `CREATE`, `ALTER`, `TRUNCATE`)가 없는 문장뿐이다. 그 밖의 문장은 모두 쓰기로 보고 분류를 요구한다. `WITH ... UPDATE`, `WITH ... DELETE` 같은 `WITH` 문, `PRAGMA`, 문자열을 정적으로 풀 수 없는 호출도 쓰기다. 저장소에 이미 `WITH ... UPDATE` 형태의 벡터 표 갱신 스크립트가 있다. 표 이름 일치는 쓰지 않는다. 잘못 쓰기로 분류된 읽기는 "판본 행에 닿지 않음(이유)"으로 분류하면 된다.
   - 벡터 메타데이터를 직접 바꾸는 함수.
 - 각 위치는 "판본 소유 id 검사를 거침" 또는 "판본 행에 닿지 않음(이유)"으로 분류한다. 가능한 직접 SQL 경로는 판본 소유 id 검사를 가진 벡터 저장소 함수로 모은다.
 - 이 시험은 여섯 변이에서 실패해야 한다. 이미 허용된 함수 안에 검사 없는 직접 벡터 갱신을 더한 변이, 새 모듈에 벡터 표 직접 SQL을 더한 변이, 벡터 저장소에 f-string 동적 표 이름의 `DELETE`를 더한 변이, 벡터 연결 핸들로 임베딩 열을 바꾸는 `UPDATE`를 다른 모듈에 더한 변이, 임베딩만 바꾸는 `WITH ... UPDATE`를 더한 변이, `WITH ... DELETE`를 더한 변이다. 임베딩만 바꾸는 갱신은 #807 모델 16.2절의 문서와 원문 불일치 질의가 세지 못하므로 이 시험이 유일한 보호다. 문서를 바꾸는 경로가 정적 수집을 빠져나가면 #807 모델 16.2절의 검증 질의(벡터 문서와 원문 본문의 불일치)가 사후에 센다.
-- 스키마 판정: 새 보호 트리거와 예약 id 트리거를 기대 목록에 넣는 곳은 `_require_unshadowed_storage`만이 아니다. `local_graph_store.py`와 `pg_graph_store.py`의 그래프 스키마 판정도 지금은 그래프 표의 트리거를 보면 배치를 `partial`로 분류한다. 두 판정에 같은 기대 목록을 넣는다. 회귀 시험은 새 트리거가 있는 정상 배치의 쓰기 재개와 목록에 없는 트리거의 거부를 함께 고정한다.
+- 스키마 판정: 새 보호 트리거와 예약 id 트리거를 기대 목록에 넣는 곳은 `_require_unshadowed_storage`만이 아니다. `local_graph_store.py`와 `pg_graph_store.py`의 그래프 스키마 판정도 지금은 그래프 표의 트리거를 보면 배치를 `partial`로 분류한다. 두 판정에 같은 기대 목록을 넣는다. U1은 SQLite 판정만 바꾼다. `pg_graph_store.py`의 기대 목록은 PostgreSQL 트리거를 설치하는 U5(S-13 해제)에서 넣는다. 회귀 시험은 새 트리거가 있는 정상 배치의 쓰기 재개와 목록에 없는 트리거의 거부를 함께 고정한다.
 - 같은 방식으로 원문, 그래프, 노드 문서의 삭제와 메타데이터 재작성 호출도 분류한다. 이 표들은 DB 트리거가 막으므로 이 분류는 거부 소음을 줄이는 용도다.
 - 백필과 메타데이터 재작성(`packs backfill-pack-id`, `scripts/backfill_*`, `migrate_pack_ownership`)은 판본 소유 id를 건너뛰고 수를 보고한다. 보호 행의 `pack_id` 밖 키 변경은 트리거가 거부하기 때문이다.
 - 정리와 복구 도구(`cleanup_*`, `repair_*`, `recover_*`, `source-fts-orphans`)는 판본 소유 행을 지우지 않는다. 사건 기록의 잡음을 치우려면 `retract`를 쓴다. 이력은 남는다.
@@ -534,7 +535,7 @@
 | `version_reference_invalid` | 없는 선행 판본, 근거 원문이나 내용 참조, 원문 범위 밖 위치(7.6절, 7.7절) |
 | `version_duplicate_in_batch`, `version_precondition_required`, `version_state_conflict` | 묶음 검사와 기대 상태(8.2절) |
 | `version_period_overlap`, `version_digest_mismatch`, `version_content_immutable`, `version_history_immutable`, `version_owner_mismatch`, `version_edge_endpoint_mismatch` | 트랜잭션 안(#807 모델 11절) |
-| `reserved_id` | 예약 id 쓰기(9.3절) |
+| `reserved_id` | 예약 id 쓰기(9.3절). `pack_ingest`의 partial 결과에서는 재시도 불가 거부 코드다(`docs/mcp-protocol-compat.md`의 retryable 표) |
 | `version_write_unavailable` | 공유 작업 단위가 아님, 판본 쓰기가 꺼짐(S-10), PostgreSQL 해제 전(S-13) |
 | `version_move_unsupported`, `version_move_partial_selection`, `version_move_evidence_crossing`, `version_move_pack_mismatch` | 이동(11.2절) |
 | `version_fork_unsupported`, `version_fork_unresolved_reference`, `fork_copy_reingest_forbidden` | fork(11.3절) |

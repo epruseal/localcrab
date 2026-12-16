@@ -11,6 +11,7 @@ import time
 
 import pytest
 
+from opencrab.stores.sql_store import shared_write_unit
 from opencrab.versions import write as vwrite
 from opencrab.versions.errors import VersionWriteError
 from tests._version_env import OTHER, PACK, VersionEnv, batch, event_item, law_item
@@ -106,17 +107,54 @@ def test_wt02_lost_response_retry_and_rejected_item_rolls_back_batch(env):
     assert err.error == "version_period_overlap"
 
 
+def _us(text: str) -> int:
+    from opencrab.versions.timevalue import parse, resolve
+
+    return resolve(parse(text), source_zone=None, unit_zone="Asia/Seoul").us
+
+
+def _selected(env, b: int, point: str) -> list[str]:
+    """순번 경계 ``b``의 상태 가운데 확정 구간이 ``point``를 담는 판본(#806 E-03 시점 조회의 저장 행 대조)."""
+    p = _us(point)
+    return [r[0] for r in env.conn.execute(
+        "SELECT version_id FROM version_states WHERE recorded_from_seq <= ? "
+        "AND (recorded_to_seq IS NULL OR recorded_to_seq > ?) AND core_from_us <= ? AND ? < core_to_us",
+        (b, b, p, p))]
+
+
+def _history(env, b: int | None) -> list[tuple]:
+    """전체 이력. ``b``가 있으면 그 경계까지 확정된 상태이고 경계 뒤의 종료는 무한(None)으로 가린다."""
+    rows = env.conn.execute("SELECT version_id, recorded_from_seq, recorded_to_seq, core_from_us, core_to_us "
+                            "FROM version_states ORDER BY version_id, recorded_from_seq").fetchall()
+    out = []
+    for vid, start, end, cf, ct in rows:
+        if b is not None and start > b:
+            continue
+        out.append((vid, start, None if (b is not None and end is not None and end > b) else end, cf, ct))
+    return out
+
+
 def test_wt03_e03_correction_of_two_versions_in_one_batch(env):
-    a = _rec(env, law_item(**A))["items"][0]["version_id"]
-    b = _rec(env, law_item(**B))["items"][0]["version_id"]
+    # t1(순번 1): A [2026-01-01, 2026-07-01), B [2026-07-01, 무한). t2(순번 2): 경계를 2026-08-01로 함께 옮긴다.
+    first = _rec(env, law_item(**A), law_item(**B))
+    a, b = (i["version_id"] for i in first["items"])
+    assert first["seq"] == 1
     out = _rec(env,
                law_item(**{**A, "valid_to": "2026-08-01"}, expected=_expected(env, a)),
                law_item(**{**B, "valid_from": "2026-08-01"}, expected=_expected(env, b)))
-    assert out["seq"] == 3 and {i["result"] for i in out["items"]} == {"corrected"}
-    assert [s[1] for s in _states(env, a)] == [3, None]
-    assert [s[1] for s in _states(env, b)] == [3, None]
-    old_a, new_a = _at(env, a, 2)[0], _at(env, a, 3)[0]
-    assert old_a[1] < new_a[1] and old_a[0] == new_a[0]
+    assert out["seq"] == 2 and [i["result"] for i in out["items"]] == ["corrected", "corrected"]
+    # 시점 조회: t1 경계는 B, t2 경계와 생략(현재)은 A다.
+    assert _selected(env, 1, "2026-07-15") == [b]
+    assert _selected(env, 2, "2026-07-15") == [a]
+    # 전체 이력(생략): 네 항목. 정정 전 상태의 기록 기간은 [1, 2)다.
+    full = _history(env, None)
+    assert len(full) == 4
+    assert sorted((r[0], r[1], r[2]) for r in full) == sorted([(a, 1, 2), (a, 2, None), (b, 1, 2), (b, 2, None)])
+    assert {(r[0], r[3], r[4]) for r in full if r[1] == 2} == {
+        (a, _us("2026-01-01"), _us("2026-08-01")), (b, _us("2026-08-01"), 2 ** 63 - 1)}
+    # 전체 이력(t1 경계): 정정 전 상태 두 항목이고 종료는 무한으로 보인다.
+    assert sorted(_history(env, 1)) == sorted([
+        (a, 1, None, _us("2026-01-01"), _us("2026-07-01")), (b, 1, None, _us("2026-07-01"), 2 ** 63 - 1)])
     vrow = env.conn.execute("SELECT first_recorded_seq FROM versions WHERE version_id = ?", (a,)).fetchone()
     assert vrow[0] == 1
 
@@ -216,13 +254,23 @@ def test_wt05d_retract_table(env):
         "version_state_conflict")
     assert _err(env, batch(law_item(op="retract", expected={"epoch": "other", "recorded_from_seq": 1}))).error == (
         "version_state_conflict")
+    # 미등록 칸의 나머지 둘.
+    assert _err(env, batch(law_item("law:L:none", op="retract", expected="absent"))).error == "version_state_conflict"
+    assert _err(env, batch(law_item("law:L:none", op="retract",
+                                    expected={"epoch": epoch, "retracted_seq": 1}))).error == "version_state_conflict"
+    # 현재 칸에서 순번이 다른 기대.
+    assert _err(env, batch(law_item(op="retract", expected={"epoch": epoch, "recorded_from_seq": 9}))).error == (
+        "version_state_conflict")
     _rec(env, law_item(body="v2", expected=_expected(env, vid)))
     # 정정으로 닫힌 옛 순번의 철회.
     assert _err(env, batch(law_item(op="retract", expected={"epoch": epoch, "recorded_from_seq": 1}))).error == (
         "version_state_conflict")
     _rec(env, law_item(op="retract", expected=_expected(env, vid)))
-    for exp in ("absent", {"epoch": epoch, "retracted_seq": 3}, {"epoch": epoch, "recorded_from_seq": 1}):
+    for exp in ("absent", {"epoch": epoch, "retracted_seq": 3}, {"epoch": epoch, "recorded_from_seq": 1},
+                {"epoch": "other", "recorded_from_seq": 2}):
         assert _err(env, batch(law_item(op="retract", expected=exp))).error == "version_state_conflict"
+    # 철회 칸에서 기대 없음.
+    assert _err(env, batch(law_item(op="retract"))).error == "version_precondition_required"
     assert _rec(env, law_item(op="retract", expected={"epoch": epoch, "recorded_from_seq": 2}))["items"][0][
         "result"] == "unchanged"
 
@@ -358,12 +406,14 @@ def test_wt11b_index_failure_rolls_back_batch(env, monkeypatch, target):
         env.record(batch(law_item(body="findable zebra text")))
     assert env.counts() == before
     monkeypatch.undo()
-    out = _rec(env, law_item(body="findable zebra text"))
+    # 개정본 노드 문서의 속성(제목)에 검색어를 둔다. 노드 BM25는 노드 문서를 색인한다.
+    out = _rec(env, law_item("law:okapi", body="findable zebra text"))
     cid = out["items"][0]["content_id"]
     hits = env.docs.keyword_search("zebra", pack_ids=[PACK])
     assert cid in {h["source_id"] for h in hits}
-    node_hits = env.docs.node_bm25_search("Document", pack_ids=[PACK], limit=50)
+    node_hits = env.docs.node_bm25_search("okapi", pack_ids=[PACK], limit=50)
     assert node_hits is not None
+    assert cid in repr(node_hits[0])
     assert env.scalar("SELECT count(*) FROM doc_nodes_bm25_pending") == 0
     assert env.scalar("SELECT count(*) FROM doc_nodes_bm25_docs WHERE node_id = ?", (cid,)) == 1
 
@@ -401,6 +451,75 @@ def test_wt13_value_forms(env, value, precision):
 ])
 def test_wt13_value_errors(env, value, error):
     assert _err(env, batch(law_item(valid_from=value))).error == error
+
+
+def _santiago(**kw):
+    item = law_item(**kw)
+    item["version"]["jurisdiction_time_zone"] = "America/Santiago"
+    return item
+
+
+def test_wt13_date_whose_next_midnight_is_skipped(env):
+    """America/Santiago는 2026-09-06 자정을 건너뛴다. 그 앞 날짜의 시작 값은 그날 자정만 판정한다."""
+    out = _rec(env, _santiago(logical_id="law:S:1", valid_from="2026-09-05"))
+    assert out["items"][0]["result"] == "recorded"
+    # 시작 값 자체의 자정이 없는 날짜는 7.3절대로 거부한다.
+    assert _err(env, batch(_santiago(logical_id="law:S:2", valid_from="2026-09-06"))).error == "time_nonexistent"
+    # 포함 종료는 다음 자정을 저장하므로 그 자정이 없으면 거부한다.
+    inclusive = _santiago(logical_id="law:S:3", valid_from="2026-09-01",
+                          valid_to={"kind": "value", "value": "2026-09-05", "inclusive": True})
+    assert _err(env, batch(inclusive)).error == "time_nonexistent"
+    # 다음 자정이 없는 날짜를 배타 종료로 쓰면 그날 자정만 판정한다.
+    exclusive = _santiago(logical_id="law:S:4", valid_from="2026-09-01", valid_to="2026-09-05")
+    assert _rec(env, exclusive)["items"][0]["result"] == "recorded"
+    # 불확정 경계의 lo와 hi도 시작 순간만 판정한다.
+    uncertain = _santiago(logical_id="law:S:5",
+                          valid_from={"kind": "uncertain", "lo": "2026-09-04", "hi": "2026-09-05"})
+    assert _rec(env, uncertain)["items"][0]["result"] == "recorded"
+
+
+def test_wt13_event_date_end_needs_the_next_unit_start(env):
+    """사건 시각의 끝(다음 단위 시작)이 없는 날짜는 포함 종료와 같이 거부한다."""
+    ev = event_item("e-s", event_at="2026-09-05")
+    ev["version"]["jurisdiction_time_zone"] = "America/Santiago"
+    assert _err(env, batch(ev)).error == "time_nonexistent"
+    ok = event_item("e-s", event_at="2026-09-04")
+    ok["version"]["jurisdiction_time_zone"] = "America/Santiago"
+    assert _rec(env, ok)["items"][0]["result"] == "recorded"
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    (lambda i: i["time"].update(valid_to={"kind": "value", "value": "9999", "inclusive": True}),
+     "invalid_time_value"),
+    (lambda i: i["time"].update(basis_kind=["article_explicit"]), "invalid_time_value"),
+    (lambda i: i["time"].update(end_kind={"x": 1}), "invalid_time_value"),
+    (lambda i: i["time"]["time_origin"].update(valid_from={"kind": ["operator"]}), "invalid_request"),
+    (lambda i: i["time"].update(valid_to={"kind": "value", "value": "2027-01-01", "inclusive": 1}),
+     "invalid_time_value"),
+    (lambda i: i["time"].update(valid_from={"kind": "uncertain", "lo": "2026-03", "hi": "2026-04-15"}),
+     "invalid_time_value"),
+    (lambda i: i["version"].update(parallel_key=["region", "x"]), "invalid_request"),
+    (lambda i: i["version"].update(parallel_key="region"), "invalid_request"),
+    (lambda i: i["content"]["properties"].update(source="pack-name"), "invalid_request"),
+    (lambda i: i["content"].update(edges=[{"relation": "cites", "to_id": "law:L:art3",
+                                           "properties": {"source": "x"}}]), "invalid_request"),
+])
+def test_input_types_and_reserved_properties_are_contract_errors(env, change, error):
+    """자료형이 틀린 값과 예약 속성은 저장되거나 파이썬 예외로 새지 않고 계약 오류로 거부된다."""
+    item = law_item()
+    change(item)
+    assert _err(env, batch(item)).error == error
+
+
+@pytest.mark.parametrize("value", [0, 1, "true"])
+def test_dry_run_must_be_a_boolean(env, value):
+    b = batch(law_item())
+    b["dry_run"] = value
+    assert _err(env, b).error == "invalid_request"
+
+
+def test_year_9999_start_is_accepted(env):
+    assert _rec(env, law_item(valid_from="9999"))["items"][0]["result"] == "recorded"
 
 
 def test_wt13_zones_and_dst(env):
@@ -533,7 +652,8 @@ def test_reverting_content_reuses_revision(env):
 
 
 def test_edges_evidence_and_predecessor(env):
-    env.seed_node("law:L")
+    # 엣지 도착은 같은 팩의 논리 대상이다. "law:L"을 먼저 판본 대상으로 등록한다.
+    _rec(env, law_item("law:L", version_key="base"))
     a = law_item(**A, edges=[{"relation": "cites", "to_id": "law:L", "properties": {"n": 1}}])
     a_out = _rec(env, a)["items"][0]
     b = law_item(**B, predecessor={"jurisdiction": "KR", "source_key": "src-a", "version_key": "rev1"},
@@ -557,14 +677,64 @@ def test_edges_evidence_and_predecessor(env):
     assert _err(env, batch(cross)).error == "version_edge_endpoint_mismatch"
     missing = law_item("law:L:w", edges=[{"relation": "cites", "to_id": "nowhere"}])
     assert _err(env, batch(missing)).error == "version_edge_endpoint_mismatch"
+    # 같은 팩의 일반 노드(논리 대상이 아님)도 도착이 될 수 없다(#807 모델 8절, #808 계약 7.7절).
+    env.seed_node("plain")
+    general = law_item("law:L:w", edges=[{"relation": "cites", "to_id": "plain"}])
+    assert _err(env, batch(general)).error == "version_edge_endpoint_mismatch"
+    # 다른 팩의 개정본도 받지 않는다.
+    foreign_rev = env.record(batch(law_item("law:M:1"), pack=OTHER))["items"][0]["content_id"]
+    assert _err(env, batch(law_item("law:L:w", edges=[{"relation": "cites", "to_id": foreign_rev}]))).error == (
+        "version_edge_endpoint_mismatch")
+    # 기존 개정본은 도착이 된다.
+    out = _rec(env, law_item("law:L:v", edges=[{"relation": "cites", "to_id": a_out["content_id"]}]))
+    assert out["items"][0]["result"] == "recorded"
 
 
-def test_cross_item_evidence_in_one_batch(env):
+def _content_id(env, item) -> str:
+    return env.record(batch(item, dry_run=True))["items"][0]["content_id"]
+
+
+@pytest.mark.parametrize("order", ["forward", "reverse"])
+def test_same_batch_edge_endpoints_do_not_depend_on_order(env, order):
+    """같은 묶음이 만드는 논리 대상과 개정본을 가리키는 엣지는 항목 순서와 id 순서에 무관하게 받는다."""
+    target = law_item("law:T:new")
+    rev = law_item("law:R:new", body="referenced revision")
+    rev_cid = _content_id(env, rev)
+    pointer = law_item("law:P:0", edges=[{"relation": "cites", "to_id": "law:T:new"},
+                                         {"relation": "cites", "to_id": rev_cid}])
+    pid = _content_id(env, pointer)
+    items = [target, rev, pointer] if order == "forward" else [pointer, rev, target]
+    out = _rec(env, *items)
+    assert {i["result"] for i in out["items"]} == {"recorded"}
+    assert {r[0] for r in env.conn.execute("SELECT to_id FROM graph_edges WHERE from_id = ?", (pid,))} == {
+        "law:T:new", rev_cid}
+
+
+@pytest.mark.parametrize("order", ["forward", "reverse"])
+def test_cross_item_evidence_in_one_batch(env, order):
+    """한 묶음 안에서 다른 항목의 새 청크 원문을 근거로 쓴다(두 순서)."""
     first = law_item("law:L:1", chunks=["c"])
-    out = _rec(env, first)
-    second_cid = out["items"][0]["content_id"]
-    item = law_item("law:L:2", evidence=[{"purpose": "condition", "source_id": second_cid + "#1"}])
-    assert _rec(env, item)["items"][0]["result"] == "recorded"
+    first_cid = _content_id(env, first)
+    item = law_item("law:L:2", evidence=[{"purpose": "condition", "source_id": first_cid + "#1"}])
+    out = _rec(env, *([first, item] if order == "forward" else [item, first]))
+    assert {i["result"] for i in out["items"]} == {"recorded"}
+    second = next(i for i in out["items"] if i["content_id"] != first_cid)
+    assert [tuple(r) for r in env.conn.execute("SELECT purpose, source_id FROM state_evidence WHERE version_id = ?",
+                                               (second["version_id"],))] == [("condition", first_cid + "#1")]
+
+
+@pytest.mark.parametrize("order", ["ab", "ba"])
+def test_new_target_declarations_must_agree_in_a_batch(env, order):
+    """같은 새 논리 대상의 선언이 항목마다 다르면 순서와 무관하게 거부한다(7.1절)."""
+    one = law_item("law:N:1", version_key="r1")
+    two = law_item("law:N:1", version_key="r2", valid_from="2027-01-01")
+    one["target"]["properties"] = {"title": "a"}
+    two["target"]["properties"] = {"title": "b"}
+    items = [one, two] if order == "ab" else [two, one]
+    assert _err(env, batch(*items)).error == "logical_target_mismatch"
+    two["target"]["properties"] = {"title": "a"}
+    two["target"]["node_type"] = "Project"
+    assert _err(env, batch(one, two)).error == "logical_target_mismatch"
 
 
 def test_target_rules(env):
@@ -605,6 +775,84 @@ def test_dry_run_reports_without_writing(env):
     assert [i["result"] for i in out["items"]] == ["unchanged", "recorded", "version_precondition_required"]
     assert out["items"][0]["state"]["recorded_from_seq"] == 1 and out["items"][0]["version_id"] == vid
     assert out["items"][1]["state"] == {"kind": "absent"}
+
+
+def test_dry_run_hides_the_state_of_another_packs_version(env):
+    """다른 팩의 판본에는 상태를 내지 않는다. 소유 거부만 알린다(#807 모델 10.1절, #808 계약 14절)."""
+    _rec(env, law_item())
+    out = env.record(batch(law_item(), pack=OTHER, dry_run=True))
+    entry = out["items"][0]
+    assert entry["result"] == "version_owner_mismatch" and "state" not in entry
+    assert "digest" not in repr(entry) and "recorded_from_seq" not in repr(entry)
+
+
+def test_retract_validates_the_target_like_a_record(env):
+    """철회도 대상의 공간, 유형, 축과 결과 단위 시간대를 검증한다(7.1절~7.3절)."""
+    vid = _rec(env, law_item())["items"][0]["version_id"]
+    exp = _expected(env, vid)
+    wrong_type = law_item(op="retract", expected=exp)
+    wrong_type["target"]["node_type"] = "Project"
+    assert _err(env, batch(wrong_type)).error == "logical_target_mismatch"
+    wrong_space = law_item(op="retract", expected=exp)
+    wrong_space["target"]["space"] = "concept"
+    assert _err(env, batch(wrong_space)).error == "logical_target_mismatch"
+    wrong_zone = law_item(op="retract", expected=exp)
+    wrong_zone["version"]["jurisdiction_time_zone"] = "Europe/Paris"
+    assert _err(env, batch(wrong_zone)).error == "result_unit_time_zone_conflict"
+    assert _rec(env, law_item(op="retract", expected=exp))["items"][0]["result"] == "retracted"
+
+
+def test_new_target_does_not_take_a_foreign_vector_slot(env):
+    """새 논리 대상도 다른 팩이 같은 id로 쥔 벡터 슬롯을 받지 않는다."""
+    with shared_write_unit(env.sql):
+        env.shared.validate_pack_writes({OTHER: env.shared.pack_incarnation(OTHER)})
+        env.shared._uow.requested_pack = OTHER
+        env.vec.upsert_precomputed(["t"], [{"pack_id": OTHER}], ["law:V:1"], [[0.3] * 4])
+    assert _err(env, batch(law_item("law:V:1"))).error == "version_owner_mismatch"
+
+
+def test_target_bm25_failure_rolls_back_the_batch(env, monkeypatch):
+    """새 논리 대상의 노드 BM25 재색인 실패도 묶음 전체를 되돌린다(9.1절). 대기 키가 남지 않는다."""
+    from opencrab.stores import _node_bm25_sqlite as nbm
+
+    real = nbm.reindex_key
+
+    def fail_target(conn, row_to_node, space, node_id, **kw):
+        if node_id == "law:B:1":
+            raise RuntimeError("index write failed")
+        return real(conn, row_to_node, space, node_id, **kw)
+
+    monkeypatch.setattr(nbm, "reindex_key", fail_target)
+    with pytest.raises(Exception):  # noqa: B017 -- 색인 오류 형태는 저장소가 정한다.
+        env.record(batch(law_item("law:B:1")))
+    assert env.scalar("SELECT count(*) FROM graph_nodes WHERE node_id = 'law:B:1'") == 0
+    assert env.scalar("SELECT count(*) FROM doc_nodes_bm25_pending") == 0
+    monkeypatch.undo()
+    assert _rec(env, law_item("law:B:1"))["items"][0]["result"] == "recorded"
+    assert env.scalar("SELECT count(*) FROM doc_nodes_bm25_pending") == 0
+
+
+def test_pack_recreated_during_embedding_is_refused(env, monkeypatch):
+    """임베딩 중에 팩이 지워지고 같은 이름으로 다른 소유자에게 다시 생기면 쓰지 않는다(9.2절)."""
+    from opencrab.auth import create_user, principal_scope
+    from opencrab.pack import load as pack_load
+    from opencrab.pack.ownership import create_pack
+
+    real = env.vec.prepare_upsert_vectors
+
+    def swap(texts):
+        monkeypatch.setattr(env.vec, "prepare_upsert_vectors", real)
+        with principal_scope(env.principal):
+            pack_load.delete_pack(PACK, env.graph, env.docs, env.vec, sql=env.sql)
+        other_user = create_user(env.sql, "intruder", is_local=True)
+        create_pack(env.sql, other_user, PACK)
+        return real(texts)
+
+    monkeypatch.setattr(env.vec, "prepare_upsert_vectors", swap)
+    with pytest.raises(Exception):  # noqa: B017 -- 세대 거부나 소유 거부다.
+        env.record(batch(law_item("law:I:1")))
+    assert env.scalar("SELECT count(*) FROM logical_targets") == 0
+    assert env.scalar("SELECT count(*) FROM graph_nodes WHERE node_id = 'law:I:1'") == 0
 
 
 def test_unavailable_without_install_or_shared_unit(tmp_path, monkeypatch):

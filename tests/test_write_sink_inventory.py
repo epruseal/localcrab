@@ -74,6 +74,7 @@ ALLOWED: dict[tuple[str, str], str] = {
     # shared unit of work. These two helpers run only inside that call.
     ("opencrab/versions/write.py", "_write_target"): "writer 4 -- gate runs at record_versions entry",
     ("opencrab/versions/write.py", "_write_content"): "writer 4 -- gate runs at record_versions entry",
+    ("opencrab/versions/write.py", "_write_content_node"): "writer 4 -- gate runs at record_versions entry",
     # --- explicitly out of scope (issue #148 acceptance narrowed to pack
     #     content writes; these are operator tools run locally, not client
     #     surfaces) ---

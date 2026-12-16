@@ -95,6 +95,20 @@ def pack_owned(conn: sqlite3.Connection, pack_id: str) -> dict[str, set]:
     return {"targets": targets, "contents": contents, "sources": sources, "nodes": targets | contents}
 
 
+def pack_versions_of_targets(conn: sqlite3.Connection, pack_id: str, logical_ids: Iterable[Any]) -> list[str]:
+    """팩의 판본 가운데 논리 대상이 ``logical_ids``에 든 판본 id. 마감 보고에 쓴다(#808 계약 10.2절)."""
+    if not tables_present(conn):
+        return []
+    values = sorted({v for v in logical_ids if isinstance(v, str)})
+    found: set[str] = set()
+    for part in _chunks(values):
+        marks = ",".join("?" * len(part))
+        found.update(row[0] for row in conn.execute(
+            f"SELECT version_id FROM main.versions WHERE pack_id = ? AND logical_id IN ({marks})",  # noqa: S608
+            [pack_id, *part]))
+    return sorted(found)
+
+
 def pack_has_versions(conn: sqlite3.Connection, pack_id: str) -> bool:
     if not tables_present(conn):
         return False

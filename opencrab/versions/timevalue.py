@@ -127,7 +127,7 @@ def resolve_local(naive: datetime, tz: ZoneInfo, *, item: int | None = None) -> 
 @dataclass(frozen=True)
 class Instant:
     us: int
-    end_us: int  # 다음 정밀도 단위의 시작
+    end_us: int | None  # 다음 정밀도 단위의 시작. ``need_end``가 거짓이면 날짜 정밀도에서 None이다
     precision: str
     zone_source: dict[str, str]
 
@@ -139,27 +139,47 @@ def _offset_delta(off: str) -> timedelta:
     return sign * timedelta(hours=int(off[1:3]), minutes=int(off[4:6]))
 
 
+def _checked_us(dt: datetime, item: int | None) -> int:
+    us = _us(dt)
+    if not MIN_US <= us <= MAX_US:
+        raise VersionWriteError("invalid_time_value", item=item, detail="time value is out of range")
+    return us
+
+
 def resolve(parsed: Parsed, *, source_zone: str | None, unit_zone: str | None,
-            item: int | None = None) -> Instant:
-    """값 하나를 UTC 마이크로초 구간 ``[us, end_us)``로 바꾼다."""
-    if parsed.precision in DATE_PRECISIONS:
-        if unit_zone is None:
-            raise VersionWriteError("time_zone_required", item=item, detail="date values need the unit time zone")
-        tz = zone(unit_zone, item=item)
-        start = resolve_local(parsed.naive, tz, item=item)
-        end = resolve_local(_next_unit(parsed.naive, parsed.precision), tz, item=item)
-        return Instant(_us(start), _us(end), parsed.precision, {"kind": "result_unit", "name": tz.key})
-    if parsed.offset is not None:
-        dt = parsed.naive.replace(tzinfo=UTC) - _offset_delta(parsed.offset)
+            item: int | None = None, need_end: bool = False) -> Instant:
+    """값 하나를 UTC 마이크로초 구간 ``[us, end_us)``로 바꾼다.
+
+    날짜 정밀도 값의 다음 단위 시작(관할 시간대의 다음 자정)은 ``need_end``가 참일 때만 푼다. 그 순간을
+    쓰는 곳은 포함 종료와 사건 시각의 끝뿐이다. 그래서 다음 자정이 없는 날짜의 시작 값을 거부하지 않는다.
+    달력 범위를 벗어나는 값은 ``invalid_time_value``다.
+    """
+    try:
+        if parsed.precision in DATE_PRECISIONS:
+            if unit_zone is None:
+                raise VersionWriteError("time_zone_required", item=item,
+                                        detail="date values need the unit time zone")
+            tz = zone(unit_zone, item=item)
+            start = resolve_local(parsed.naive, tz, item=item)
+            end_us = None
+            if need_end:
+                end_us = _checked_us(resolve_local(_next_unit(parsed.naive, parsed.precision), tz, item=item), item)
+            return Instant(_checked_us(start, item), end_us, parsed.precision,
+                           {"kind": "result_unit", "name": tz.key})
+        if parsed.offset is not None:
+            dt = parsed.naive.replace(tzinfo=UTC) - _offset_delta(parsed.offset)
+            end = dt + (_next_unit(parsed.naive, parsed.precision) - parsed.naive)
+            return Instant(_checked_us(dt, item), _checked_us(end, item), parsed.precision, {"kind": "value"})
+        if source_zone is None:
+            raise VersionWriteError("time_zone_required", item=item,
+                                    detail="a local date-time needs an offset or a source time zone")
+        tz = zone(source_zone, item=item)
+        dt = resolve_local(parsed.naive, tz, item=item)
         end = dt + (_next_unit(parsed.naive, parsed.precision) - parsed.naive)
-        return Instant(_us(dt), _us(end), parsed.precision, {"kind": "value"})
-    if source_zone is None:
-        raise VersionWriteError("time_zone_required", item=item,
-                                detail="a local date-time needs an offset or a source time zone")
-    tz = zone(source_zone, item=item)
-    dt = resolve_local(parsed.naive, tz, item=item)
-    end = dt + (_next_unit(parsed.naive, parsed.precision) - parsed.naive)
-    return Instant(_us(dt), _us(end), parsed.precision, {"kind": "source_declaration", "name": tz.key})
+        return Instant(_checked_us(dt, item), _checked_us(end, item), parsed.precision,
+                       {"kind": "source_declaration", "name": tz.key})
+    except (OverflowError, ValueError) as exc:
+        raise VersionWriteError("invalid_time_value", item=item, detail="time value is out of range") from exc
 
 
 BOUNDARY_KINDS = ("value", "uncertain", "unknown", "unbounded")
@@ -191,7 +211,7 @@ def boundary(raw: Any, *, side: str, source_zone: str | None, unit_zone: str | N
     if set(raw) - allowed:
         raise VersionWriteError("invalid_time_value", item=item, detail="unsupported boundary field")
     inclusive = raw.get("inclusive", False)
-    if inclusive not in (True, False):
+    if not isinstance(inclusive, bool):
         raise VersionWriteError("invalid_time_value", item=item, detail="inclusive must be a boolean")
     if inclusive and (side != "end" or kind != "value"):
         raise VersionWriteError("inclusive_end_requires_date", item=item,
@@ -200,20 +220,24 @@ def boundary(raw: Any, *, side: str, source_zone: str | None, unit_zone: str | N
         return Boundary(kind, None, None, None, None, False, None)
     if kind == "value":
         parsed = parse(raw.get("value"), item=item)
-        inst = resolve(parsed, source_zone=source_zone, unit_zone=unit_zone, item=item)
+        if inclusive and parsed.precision not in DATE_PRECISIONS:
+            raise VersionWriteError("inclusive_end_requires_date", item=item,
+                                    detail="an inclusive end needs date precision or lower")
+        inst = resolve(parsed, source_zone=source_zone, unit_zone=unit_zone, item=item, need_end=inclusive)
         if inclusive:
-            if parsed.precision not in DATE_PRECISIONS:
-                raise VersionWriteError("inclusive_end_requires_date", item=item,
-                                        detail="an inclusive end needs date precision or lower")
             return Boundary("value", inst.end_us, None, parsed.precision, parsed.text, True, inst.zone_source)
         return Boundary("value", inst.us, None, parsed.precision, parsed.text, False, inst.zone_source)
     lo = parse(raw.get("lo"), item=item)
     hi = parse(raw.get("hi"), item=item)
+    # 정밀도 열은 값 하나의 정밀도다. lo와 hi의 정밀도가 다르면 한 열로 적을 수 없으므로 거부한다.
+    if lo.precision != hi.precision:
+        raise VersionWriteError("invalid_time_value", item=item,
+                                detail="uncertain boundary needs lo and hi of the same precision")
     lo_i = resolve(lo, source_zone=source_zone, unit_zone=unit_zone, item=item)
     hi_i = resolve(hi, source_zone=source_zone, unit_zone=unit_zone, item=item)
     if not lo_i.us < hi_i.us:
         raise VersionWriteError("invalid_time_value", item=item, detail="uncertain boundary needs lo < hi")
-    precision = lo.precision if lo.precision == hi.precision else f"{lo.precision}/{hi.precision}"
+    precision = lo.precision
     original = json.dumps({"lo": lo.text, "hi": hi.text}, ensure_ascii=False, sort_keys=True,
                           separators=(",", ":"))
     zone_source = lo_i.zone_source if lo_i.zone_source == hi_i.zone_source else {
