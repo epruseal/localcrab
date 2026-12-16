@@ -1393,6 +1393,8 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
                               where=where, with_neighbors=with_neighbors, batch_rows=batch_rows)
             result = {"mode": "apply" if apply_changes else "dry_run", "from": source, "to": target,
                       "selected": plan["selected"], "expanded": plan["expanded"], "rows": len(plan["entries"]),
+                      "logical_targets": plan["logical_targets"],
+                      "locators_invalidated": plan["locators_invalidated"],
                       "blocked": [], "conflicts": [], "verified": False}
             if apply_changes:
                 result.update(mover.apply(plan, manifest=manifest, backup_to=backup_to,

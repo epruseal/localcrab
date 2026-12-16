@@ -6,6 +6,7 @@ SQLite 쓰기 하나가 끝날 때마다 ``sync``가 그 순번의 결과를 Pos
 첫 페이지 뒤의 추가, 정정, 철회도 두 백엔드에서 같은 순번으로 생긴다.
 
 스키마는 두 형태다. ``incarnation=False``는 지금 배치(``packs``에 세대 열 없음), ``True``는 U5 형태다.
+U5 형태는 ``incarnation``과 함께 구성 세대 ``member_gen``(#809 계약 9.2절, #843)을 둔다.
 """
 
 from __future__ import annotations
@@ -58,7 +59,7 @@ class PgMirror:
             conn.execute(text(f'SET LOCAL search_path TO "{self.schema}"'))
             for ddl in vschema.TABLE_DDL:
                 conn.execute(text(pg_ddl(ddl)))
-            gen = ", incarnation TEXT NOT NULL" if incarnation else ""
+            gen = ", incarnation TEXT NOT NULL, member_gen BIGINT NOT NULL DEFAULT 0" if incarnation else ""
             conn.execute(text("CREATE TABLE packs (pack_id TEXT PRIMARY KEY, owner_id TEXT, visibility TEXT, "
                               f"status TEXT{gen})"))
             for ddl in read_sql.pg_index_ddl(self.schema):
@@ -81,10 +82,10 @@ class PgMirror:
             for table in _TABLES + _GRAPH + _DOCS:
                 conn.execute(text(f"DELETE FROM {q}{table}"))
             conn.execute(text(f"DELETE FROM {q}packs"))
-            inc = ", incarnation" if self.incarnation else ""
-            packs = self.src.conn.execute(f"SELECT pack_id, owner_id, visibility, status{inc} FROM packs").fetchall()
+            extra = ["incarnation", "member_gen"] if self.incarnation else []
+            names = ["pack_id", "owner_id", "visibility", "status", *extra]
+            packs = self.src.conn.execute(f"SELECT {', '.join(names)} FROM packs").fetchall()  # noqa: S608
             for row in packs:
-                names = ["pack_id", "owner_id", "visibility", "status"] + (["incarnation"] if self.incarnation else [])
                 conn.execute(text(f"INSERT INTO {q}packs ({', '.join(names)}) VALUES "
                                   f"({', '.join(':' + n for n in names)})"), dict(zip(names, row, strict=True)))
             for table in _TABLES + _GRAPH + _DOCS:

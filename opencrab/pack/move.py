@@ -15,9 +15,14 @@ from uuid import uuid4
 from opencrab.locking import write_lock
 from opencrab.stores import _node_bm25_sqlite as bm25
 from opencrab.stores.backup import backup_single_root
+from opencrab.versions import move as versions_move
 from opencrab.versions import owned as versions_owned
+from opencrab.versions import schema as versions_schema
 
 logger = logging.getLogger(__name__)
+
+# 원장 형식 판. 판 2는 판본 묶음(#808 계약 11.2절)을 담는다. 판 1 원장의 재개와 역방향은 거부한다(#811 10절).
+MANIFEST_VERSION = 2
 
 
 def _event(operation_id, start, phase, mode, **counts):
@@ -38,6 +43,15 @@ _KEYS = {
 
 class MoveConflictError(RuntimeError):
     """원장이나 팩 이동의 전제와 다른 상태다."""
+
+
+@contextlib.contextmanager
+def _version_errors():
+    """판본 쪽 거부를 이동 충돌로 바꾼다. 문장은 #808 계약 14절의 오류 이름 그대로다."""
+    try:
+        yield
+    except versions_move.MoveSelectionError as exc:
+        raise MoveConflictError(exc.error) from exc
 
 
 def _object(raw):
@@ -113,6 +127,12 @@ def _fingerprint(value):
                                      separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
+def _owners(plan):
+    """원장의 청크 원문 id와 소유 개정본 id(판 2)."""
+    return {item["before"].get("source_id", item["before"].get("node_id")): item["owner"]
+            for item in plan["entries"] if "owner" in item}
+
+
 def validate_selection(node_ids=(), node_type=None, space=None, where=()):
     """선택값의 명시 여부와 빈 문자열을 구분한다."""
     if node_type == "" or space == "":
@@ -161,17 +181,25 @@ class MoveNodes:
                 raise MoveConflictError("pack_not_writable")
             if conn.execute("SELECT 1 FROM main.pack_delete_operations WHERE pack_id=? AND state='pending'", (pack,)).fetchone():
                 raise MoveConflictError("pack_deletion_pending")
-            # S-12: 판본 행이 있는 팩의 이동은 #808 11.2절 해제 전까지 거부한다(#807 모델 10.2절).
-            if versions_owned.pack_has_versions(conn, pack):
-                raise MoveConflictError("version_move_unsupported")
             incarnations[pack] = row[2]
         return incarnations
 
     @staticmethod
-    def _require_version_free(conn, ids):
-        """배치 검사(#807 모델 10.2절 둘째 지점). 고른 id가 판본 소유 행이면 그 배치를 멈춘다."""
-        if versions_owned.owned_node_ids(conn, ids) or versions_owned.owned_source_ids(conn, ids):
-            raise MoveConflictError("version_move_unsupported")
+    def _version_closure(conn, ids):
+        """선택의 판본 묶음(#808 계약 11.2절). 판본 행을 옮기려면 ``packs.member_gen``이 있어야 한다."""
+        with _version_errors():
+            closure = versions_move.closure(conn, ids)
+        if closure.contents and not versions_schema.has_member_gen(conn):
+            raise MoveConflictError(versions_move.UNSUPPORTED)
+        return closure
+
+    @staticmethod
+    def _version_batch(conn, plan, pending):
+        """배치 검사(#807 모델 10.2절 둘째 지점). 이번 배치가 쓸 노드의 묶음과 근거 닫힘이 원장과 같은지 본다."""
+        if not pending:
+            return []
+        with _version_errors():
+            return versions_move.require_unchanged(conn, pending, plan["versions"], _owners(plan))
 
     def _index_config(self, conn):
         if not bm25.is_ready(conn):
@@ -190,10 +218,13 @@ class MoveNodes:
         if [name.lower() for name in tables] != [self.table.lower()]:
             raise MoveConflictError("extra_vector_collection")
 
-    def _rows(self, conn, ids):
+    def _rows(self, conn, ids, sources=()):
+        """``sources``는 노드 id가 아닌 청크 원문 id다. 그 원문과 같은 id의 벡터 행을 함께 모은다."""
         ids = set(ids)
+        source_ids = ids | set(sources)
         result = []
         encoded_ids = json.dumps(sorted(ids))
+        encoded_sources = json.dumps(sorted(source_ids))
         scope = "(SELECT value FROM json_each(?))"
         for table in self.keys:
             if table == bm25.DOCS:
@@ -204,7 +235,7 @@ class MoveNodes:
             else:
                 id_column = "source_id" if table == "doc_sources" else "node_id"
                 predicate = f"{id_column} IN {scope}"
-                params = (encoded_ids,)
+                params = (encoded_sources if table in ("doc_sources", self.table) else encoded_ids,)
                 if table != "doc_nodes":
                     column = "properties" if table == "graph_nodes" else "metadata"
                     display = "id" if table == "graph_nodes" else "node_id"
@@ -224,7 +255,7 @@ class MoveNodes:
                     column, display, physical = "properties", None, None
                 else:
                     physical = row["source_id"] if table == "doc_sources" else row["node_id"]
-                    selected = physical in ids
+                    selected = physical in (source_ids if table in ("doc_sources", self.table) else ids)
                     column = "metadata" if table in ("doc_sources", self.table) else "properties"
                     display = "id" if table == "graph_nodes" else "node_id" if column == "metadata" else None
                 if selected or display:
@@ -253,8 +284,8 @@ class MoveNodes:
                 "updated_at": str(row["updated_at"] or ""),
                 "tokens": [(index, term) for index, term in enumerate(terms)]}
 
-    def _collect(self, conn, ids, config):
-        result = self._rows(conn, ids)
+    def _collect(self, conn, ids, config, sources=()):
+        result = self._rows(conn, ids, sources)
         docs = {(row["space"], row["node_id"]): row for table, row in result if table == "doc_nodes"}
         mappings = {}
         for row in conn.execute(f"SELECT * FROM main.{bm25.DOCS} WHERE node_id IN (SELECT value FROM json_each(?))",
@@ -313,6 +344,10 @@ class MoveNodes:
                             and all(key in props and str(props[key]) == value for key, value in where)):
                         ids.add(key)
             selected = len(ids)
+            # 개정본 노드를 직접 고르거나 조건이 논리 대상 없이 개정본만 고르면 거부하고, 고른 묶음은 통째로 더한다.
+            with _version_errors():
+                versions_move.require_whole_selection(conn, ids, explicit=bool(node_ids))
+                ids = versions_move.expand(conn, ids)
             if with_neighbors:
                 edges = list(conn.execute("SELECT from_id,to_id FROM main.graph_edges"))
                 while True:
@@ -325,10 +360,12 @@ class MoveNodes:
                                 added.add(other)
                     if not added:
                         break
-                    ids.update(added)
+                    # 이웃 확장이 판본 묶음에 닿으면 그 묶음 전체를 더한다.
+                    ids = versions_move.expand(conn, ids | added)
             if not ids or not ids <= graph.keys() or any(key.startswith("dataset:") for key in ids):
                 raise MoveConflictError("invalid_node_selection")
-            rows = self._collect(conn, ids, config)
+            closure = self._version_closure(conn, ids)
+            rows = self._collect(conn, ids, config, closure.owners)
             entries = []
             transformed_docs = {}
             for table, before in rows:
@@ -337,7 +374,11 @@ class MoveNodes:
                 after = self._transform(table, before, source, target)
                 if table == "doc_nodes":
                     transformed_docs[(before["space"], before["node_id"])] = after
-                entries.append({"table": table, "before": before, "after": after})
+                entry = {"table": table, "before": before, "after": after}
+                physical = before.get("source_id", before.get("node_id"))
+                if table in ("doc_sources", self.table) and physical in closure.owners:
+                    entry["owner"] = closure.owners[physical]
+                entries.append(entry)
             for table, before in rows:
                 if table == bm25.DOCS:
                     after = self._derived(transformed_docs[(before["space"], before["node_id"])], config)
@@ -346,7 +387,7 @@ class MoveNodes:
             by_node = {node: [] for node in ids}
             for index, item in enumerate(entries):
                 by_node[self._entry_node(item)].append(index)
-            for component in self._components(ids, entries):
+            for component in self._components(ids, entries, versions_move.links(closure.manifest())):
                 owned = sorted(number for node in component for number in by_node[node])
                 if current and size + len(owned) > batch_rows:
                     batches.append(current)
@@ -355,19 +396,24 @@ class MoveNodes:
                 size += len(owned)
             if current:
                 batches.append(current)
-            return {"version": 1, "from": source, "to": target, "packs": packs,
+            return {"version": MANIFEST_VERSION, "from": source, "to": target, "packs": packs,
                     "collection": self.table, "ids": sorted(ids), "selected": selected,
                     "expanded": len(ids) - selected, "index": config, "entries": entries,
-                    "batches": batches, "batch_rows": batch_rows}
+                    "batches": batches, "batch_rows": batch_rows, "versions": closure.manifest(),
+                    "logical_targets": len(closure.contents),
+                    "locators_invalidated": any(item["table"] == "doc_sources" for item in entries)}
 
     @staticmethod
-    def _components(ids, entries):
+    def _components(ids, entries, links=()):
         neighbors = {node: set() for node in ids}
         for item in entries:
             if item["table"] == "graph_edges":
                 left, right = item["before"]["from_id"], item["before"]["to_id"]
                 neighbors[left].add(right)
                 neighbors[right].add(left)
+        for left, right in links:
+            neighbors[left].add(right)
+            neighbors[right].add(left)
         remaining = set(ids)
         components = []
         for first in sorted(ids):
@@ -389,7 +435,7 @@ class MoveNodes:
         owners = {self._entry_node(plan["entries"][number]): index
                   for index, batch in enumerate(plan["batches"]) for number in batch}
         reach = list(range(len(plan["batches"])))
-        for component in self._components(plan["ids"], plan["entries"]):
+        for component in self._components(plan["ids"], plan["entries"], versions_move.links(plan["versions"])):
             first, last = min(owners[node] for node in component), max(owners[node] for node in component)
             reach[first] = max(reach[first], last)
         groups, current, end = [], [], -1
@@ -403,6 +449,8 @@ class MoveNodes:
 
     @staticmethod
     def _entry_node(entry):
+        if "owner" in entry:
+            return entry["owner"]
         row = entry["before"]
         if entry["table"] == "graph_edges":
             return max(row["from_id"], row["to_id"])
@@ -410,8 +458,9 @@ class MoveNodes:
 
     def _validate_manifest(self, plan):
         collection = plan["collection"]
-        if plan["version"] != 1 or not isinstance(collection, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", collection):
+        if plan["version"] != MANIFEST_VERSION or not isinstance(collection, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", collection):
             raise MoveConflictError("manifest_format")
+        self._validate_versions(plan)
         with self._snapshot() as conn:
             if not conn.execute("SELECT ? = ? COLLATE NOCASE", (collection, self.table)).fetchone()[0]:
                 raise MoveConflictError("manifest_format")
@@ -462,14 +511,33 @@ class MoveNodes:
         if len({self._key(item["table"], item["before"]) for item in entries}) != len(entries):
             raise MoveConflictError("manifest_duplicate_key")
 
+    def _validate_versions(self, plan):
+        """원장 판 2의 판본 묶음 모양. 값은 배치마다 저장소와 다시 대조한다."""
+        versions = plan.get("versions")
+        if not isinstance(versions, dict) or set(versions) != {"contents", "evidence"}:
+            raise MoveConflictError("manifest_format")
+        contents, evidence = versions["contents"], versions["evidence"]
+        ids = set(plan["ids"]) if isinstance(plan["ids"], list) else set()
+        if not isinstance(contents, dict) or not isinstance(evidence, list) or any(
+                not isinstance(cs, list) or any(not isinstance(c, str) or c not in ids for c in cs)
+                for cs in contents.values()) or not set(contents) <= ids:
+            raise MoveConflictError("manifest_format")
+        if any(not isinstance(p, list) or len(p) != 2 or any(not isinstance(t, str) or t not in contents for t in p)
+               for p in evidence):
+            raise MoveConflictError("manifest_format")
+        revisions = {c for cs in contents.values() for c in cs}
+        for entry in plan["entries"]:
+            if "owner" in entry and (entry["table"] not in ("doc_sources", plan["collection"])
+                                     or entry["owner"] not in revisions):
+                raise MoveConflictError("manifest_format")
+
     def _check(self, conn, plan, ids, *, final=False, reverse=False, remaining_nodes=None):
         if self._packs(conn, plan["from"], plan["to"]) != plan["packs"]:
             raise MoveConflictError("pack_incarnation_changed")
         if self._index_config(conn) != plan["index"]:
             raise MoveConflictError("bm25_config_changed")
         self._global_checks(conn, plan["from"], plan["to"])
-        self._require_version_free(conn, set(plan["ids"]))
-        rows = self._collect(conn, set(plan["ids"]), plan["index"])
+        rows = self._collect(conn, set(plan["ids"]), plan["index"], _owners(plan))
         current = {self._key(table, row): row for table, row in rows}
         expected = [entry for entry in plan["entries"] if self._entry_node(entry) in ids]
         if set(current) != {self._key(item["table"], item["before"]) for item in plan["entries"]}:
@@ -503,7 +571,11 @@ class MoveNodes:
             return
         before, after = (item["after"], item["before"]) if reverse else (item["before"], item["after"])
         keys = self.keys[table]
-        if table == self.table:
+        if table == self.table and versions_owned.owned_source_ids(conn, [before["node_id"]]):
+            # 판본 소유 원문의 벡터는 전용 함수만 옮긴다(#808 계약 11.2절).
+            with _version_errors():
+                versions_move.move_protected_vector(conn, table, before, after)
+        elif table == self.table:
             cur = conn.execute(f'DELETE FROM main."{table}" WHERE node_id=? AND pack_id=?',
                                (before["node_id"], before["pack_id"]))
             if cur.rowcount != 1:
@@ -596,7 +668,9 @@ class MoveNodes:
             raise MoveConflictError("backup_failed")
         result = {"verified": False, "done": 0, "remaining": 0, "moved": 0,
                   "backup": str(outcome.set_dir), "rows": len(plan["entries"]),
-                  "batches": {"count": 0, "max_hold_seconds": 0.0}}
+                  "batches": {"count": 0, "max_hold_seconds": 0.0},
+                  "logical_targets": 0, "locators_invalidated": False}
+        source, target = (plan["to"], plan["from"]) if reverse else (plan["from"], plan["to"])
         for index, batch in enumerate(self._execution_batches(plan)):
             entries = [plan["entries"][number] for number in batch]
             ids = {self._entry_node(item) for item in entries}
@@ -606,15 +680,28 @@ class MoveNodes:
                 self.shared.validate_pack_writes(plan["packs"])
                 remaining = set()
                 self._check(conn, plan, ids, reverse=reverse, remaining_nodes=remaining)
+                targets = self._version_batch(conn, plan, remaining)
                 pending = [item for item in entries if self._entry_node(item) in remaining]
                 result["done"] += len(entries) - len(pending)
-                for item in pending:
-                    self._write(conn, item, reverse)
+                with _version_errors():
+                    # logical_targets를 먼저 옮긴다. ON UPDATE CASCADE가 versions.pack_id를 따라 바꾼다.
+                    if targets:
+                        versions_move.move_targets(conn, targets, source, target)
+                    for item in pending:
+                        self._write(conn, item, reverse)
+                    if targets:
+                        versions_move.bump_member_gen(conn, (source, target))
                 if self._check(conn, plan, ids, reverse=reverse) != {"done"}:
                     raise MoveConflictError("batch_not_complete")
+                if targets:
+                    # 확정 직전 검증(#807 N3). 트리거는 logical_targets만 바뀐 상태를 잡지 못한다.
+                    with _version_errors():
+                        versions_move.require_consistent(conn, targets, self.table)
                 if pending:
                     self.vec._invalidate_ann_after_write()
                 result["moved"] += len(pending)
+                result["logical_targets"] += len(targets)
+                result["locators_invalidated"] |= any(item["table"] == "doc_sources" for item in pending)
             result["batches"]["count"] += 1
             result["batches"]["max_hold_seconds"] = max(result["batches"]["max_hold_seconds"], time.monotonic() - start)
             _event(operation_id, started, "batch", mode, batch=index, rows=len(entries), moved=len(pending))
@@ -622,5 +709,9 @@ class MoveNodes:
                 after_batch(index)
         with self._snapshot() as conn:
             self._check(conn, plan, set(plan["ids"]), final=True, reverse=reverse)
+            with _version_errors():
+                versions_move.require_consistent(conn, sorted(plan["versions"]["contents"]), self.table)
+        if result["locators_invalidated"]:
+            result["locator_notice"] = versions_move.LOCATOR_NOTICE
         result["verified"] = True
         return result

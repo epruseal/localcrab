@@ -600,32 +600,9 @@ def _no_backup(monkeypatch, tmp_path):
                         lambda *a, **k: SimpleNamespace(counts=lambda: {}, set_dir=tmp_path / "backup"))
 
 
-def test_move_refuses_pack_with_versions_at_start(env):
-    from opencrab.pack.move import MoveConflictError
-
-    env.seed_node("n1")
-    env.record(batch(law_item("law:L:art1")))
-    with pytest.raises(MoveConflictError, match="version_move_unsupported"):
-        _mover(env).plan(PACK, OTHER, node_ids=["n1"])
-
-
-def test_move_batch_check_stops_after_versions_appear(env, tmp_path, monkeypatch):
-    from opencrab.pack.move import MoveConflictError
-
-    _no_backup(monkeypatch, tmp_path)
-    env.seed_node("n1")
-    mover = _mover(env)
-    plan = mover.plan(PACK, OTHER, node_ids=["n1"], batch_rows=1)
-    env.record(batch(law_item("n1")))
-    before = env.counts()
-    with pytest.raises(MoveConflictError, match="version_move_unsupported"):
-        mover.apply(plan, manifest=tmp_path / "move.json", backup_to=tmp_path / "backup")
-    assert env.counts() == before
-
-
 def test_move_db_trigger_is_the_last_line(env, tmp_path, monkeypatch):
+    """판본 팩 이동의 정상 경로와 거부는 ``tests/test_versions_move.py``(#843)가 본다."""
     from opencrab.pack import move
-    from opencrab.versions import owned
 
     _no_backup(monkeypatch, tmp_path)
     env.seed_node("n1")
@@ -633,9 +610,8 @@ def test_move_db_trigger_is_the_last_line(env, tmp_path, monkeypatch):
     plan = mover.plan(PACK, OTHER, node_ids=["n1"], batch_rows=1)
     env.record(batch(law_item("n1")))
     before = env.counts()
-    # 시작 검사와 배치 검사를 끈 변이에서도 S-15 트리거가 논리 대상 노드만 옮기는 쓰기를 거부한다.
-    monkeypatch.setattr(owned, "pack_has_versions", lambda *a: False)
-    monkeypatch.setattr(move.MoveNodes, "_require_version_free", staticmethod(lambda *a: None))
+    # 배치 검사를 끈 변이에서도 S-15 트리거가 논리 대상 노드만 옮기는 쓰기를 거부한다.
+    monkeypatch.setattr(move.MoveNodes, "_version_batch", staticmethod(lambda *a: []))
     with pytest.raises(Exception, match="version_owner_mismatch|version_history_immutable"):
         mover.apply(plan, manifest=tmp_path / "move2.json", backup_to=tmp_path / "backup")
     assert env.counts() == before

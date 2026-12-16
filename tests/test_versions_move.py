@@ -1,0 +1,637 @@
+"""판본 팩 이동 시험(#843, #808 계약 U3, 13.2절 W-M01~W-M08, #809 계약 Q-T10 이동, #811 I-T15, I-T18, I-T22).
+
+실제 저장소 클래스 위에서 판본 쓰기 함수로 합성 자료를 넣고 ``MoveNodes``로 옮긴다. 각 사례 뒤에
+검증 질의(``versions/verify.py``)가 모두 0인지 본다.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from opencrab.auth import principal_scope
+from opencrab.pack.move import MoveConflictError, MoveNodes, _encode
+from opencrab.pack.ownership import create_pack
+from opencrab.stores import _node_bm25_sqlite as bm25
+from opencrab.stores.sql_store import shared_write_unit
+from opencrab.versions import move as vmove
+from opencrab.versions import schema as vschema
+from tests._version_env import OTHER, PACK, batch, event_item, law_item
+from tests._version_read_env import ReadEnv
+
+THIRD = "p3"
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    e = ReadEnv(tmp_path / "store", monkeypatch)
+    e.tmp = tmp_path
+    yield e
+    assert e.violations() == {}
+    e.shutdown()
+
+
+@pytest.fixture
+def no_backup(monkeypatch, tmp_path):
+    monkeypatch.setattr("opencrab.pack.move.backup_single_root",
+                        lambda *a, **k: SimpleNamespace(counts=lambda: {}, set_dir=tmp_path / "backup"))
+
+
+def mover(env) -> MoveNodes:
+    with env.shared.unit_of_work():
+        while not bm25.is_ready(env.conn):
+            bm25.backfill_step(env.conn, env.docs._row_to_node, 100)
+        bm25.drain(env.conn, env.docs._row_to_node, 100)
+    return MoveNodes(env.shared, env.graph, env.docs, env.vec, env.principal)
+
+
+_RUN = {"n": 0}
+
+
+def apply(env, plan, **kw):
+    _RUN["n"] += 1
+    return mover(env).apply(plan, manifest=env.tmp / f"move-{_RUN['n']}.json", backup_to=env.tmp / "backup", **kw)
+
+
+def replay(env, result, *, reverse=False, **kw):
+    return mover(env).resume(result["manifest"], manifest_sha256=result["manifest_sha256"],
+                             backup_to=env.tmp / "backup", reverse=reverse, **kw)
+
+
+def failed_manifest(exc_info):
+    return {"manifest": exc_info.value.manifest_path, "manifest_sha256": exc_info.value.manifest_sha256}
+
+
+def expected(env, version_id):
+    state = env.conn.execute("SELECT recorded_from_seq FROM version_states WHERE version_id = ? "
+                             "AND recorded_to_seq IS NULL", (version_id,)).fetchone()
+    return {"epoch": env.scalar("SELECT epoch FROM record_clock"), "recorded_from_seq": state[0]}
+
+
+def gen(env, pack):
+    return env.scalar("SELECT member_gen FROM packs WHERE pack_id = ?", (pack,))
+
+
+def target_pack(env, logical_id):
+    return env.scalar("SELECT pack_id FROM logical_targets WHERE logical_id = ?", (logical_id,))
+
+
+def composition(env):
+    """판본 구성 행마다의 팩. 이동 전후와 되돌림을 비교한다."""
+    out = {}
+    conn = env.conn
+    for lid, pack in conn.execute("SELECT logical_id, pack_id FROM logical_targets"):
+        out[("target", lid)] = pack
+    for vid, pack in conn.execute("SELECT version_id, pack_id FROM versions"):
+        out[("version", vid)] = pack
+    nodes = [r[0] for r in conn.execute("SELECT logical_id FROM logical_targets UNION "
+                                        "SELECT content_id FROM content_revisions")]
+    for nid in nodes:
+        out[("node", nid)] = json.loads(env.scalar("SELECT properties FROM graph_nodes WHERE node_id = ?",
+                                                   (nid,)))["pack_id"]
+        for space, props in conn.execute("SELECT space, properties FROM doc_nodes WHERE node_id = ?", (nid,)):
+            out[("doc_node", space, nid)] = json.loads(props)["pack_id"]
+    for (sid,) in conn.execute("SELECT source_id FROM content_sources"):
+        out[("source", sid)] = json.loads(env.scalar("SELECT metadata FROM doc_sources WHERE source_id = ?",
+                                                     (sid,)))["pack_id"]
+        row = conn.execute(f"SELECT pack_id, metadata FROM {env.vec._table} WHERE node_id = ?", (sid,)).fetchone()
+        out[("vector", sid)] = (row[0], json.loads(row[1])["pack_id"])
+    for f, rel, t, props in conn.execute(
+            "SELECT from_id, relation, to_id, properties FROM graph_edges WHERE from_id IN "
+            "(SELECT content_id FROM content_revisions)"):
+        out[("edge", f, rel, t)] = json.loads(props)["pack_id"]
+    return out
+
+
+def vectors(env):
+    return {r[0]: (bytes(r[1]), r[2]) for r in env.conn.execute(
+        f"SELECT node_id, embedding, document FROM {env.vec._table} ORDER BY node_id")}
+
+
+def unit_ids(rows):
+    return [r["logical_id"] for r in rows if r["row"] == "unit"]
+
+
+# --- 자료 ----------------------------------------------------------------------------------------
+
+
+def law_with_history(env, lid="law:A", pack=PACK):
+    """판본 둘, 정정으로 생긴 과거 개정본, 청크를 가진 유효 축 논리 대상."""
+    first = env.record(batch(law_item(lid, "rev1", body=f"{lid} first", chunks=["c-one", "c-two"],
+                                      valid_from="2026-01-01", valid_to="2026-07-01"), pack=pack))
+    vid = first["items"][0]["version_id"]
+    env.record(batch(law_item(lid, "rev1", body=f"{lid} corrected", chunks=["c-one"], valid_from="2026-01-01",
+                              valid_to="2026-07-01", expected=expected(env, vid)), pack=pack))
+    env.record(batch(law_item(lid, "rev2", body=f"{lid} second", valid_from="2026-07-01"), pack=pack))
+    return vid
+
+
+def cite(env, lid, cited_lid, *, edge=False, pack=PACK, version_key="rev1"):
+    """``lid``의 상태가 ``cited_lid`` 현재 개정본의 본문을 근거로 가리킨다. ``edge``이면 내용 엣지도 단다."""
+    source = env.scalar("SELECT s.content_id FROM version_states s JOIN versions v ON v.version_id = s.version_id "
+                        "WHERE v.logical_id = ? AND s.recorded_to_seq IS NULL ORDER BY v.version_key LIMIT 1",
+                        (cited_lid,))
+    edges = [{"relation": "cites", "to_id": cited_lid}] if edge else []
+    return env.record(batch(law_item(lid, version_key, body=f"{lid} cites", edges=edges,
+                                     evidence=[{"purpose": "basis", "source_id": source, "offset_bytes": 0,
+                                                "length_bytes": 3}]), pack=pack))
+
+
+def event_target(env, key="e1", pack=PACK):
+    env.record(batch(event_item(key, body=f"event {key}"), pack=pack))
+    return env.scalar("SELECT logical_id FROM logical_targets WHERE axis_kind = 'event' ORDER BY "
+                      "first_recorded_seq DESC LIMIT 1")
+
+
+# --- W-M01 -------------------------------------------------------------------------------------
+
+
+def test_wm01_moves_every_composition_row(env, no_backup):
+    law_with_history(env, "law:A")
+    cite(env, "law:B", "law:A", edge=True)
+    evt = event_target(env)
+    before = composition(env)
+    vec_before = vectors(env)
+    gens = gen(env, PACK), gen(env, OTHER)
+    plan = mover(env).plan(PACK, OTHER, node_ids=["law:A", "law:B", evt])
+    assert plan["logical_targets"] == 3 and plan["locators_invalidated"]
+    assert plan["expanded"] > 0  # 개정본 노드가 묶음으로 더해졌다
+    result = apply(env, plan)
+    assert result["verified"] and result["logical_targets"] == 3
+    after = composition(env)
+    assert set(after) == set(before)
+    assert all(v == (OTHER, OTHER) if k[0] == "vector" else v == OTHER for k, v in after.items()), after
+    assert vectors(env) == vec_before
+    assert (gen(env, PACK), gen(env, OTHER)) == (gens[0] + 1, gens[1] + 1)
+    assert vmove.mismatches(env.conn, ["law:A", "law:B", evt], env.vec._table) == {}
+    assert env.violations() == {}
+
+
+def test_plain_move_in_version_store_keeps_member_gen(env, no_backup):
+    """판본 표만 있고 판본 행이 없는 이동은 구성 세대를 바꾸지 않는다."""
+    env.seed_node("n1")
+    plan = mover(env).plan(PACK, OTHER, node_ids=["n1"])
+    assert plan["logical_targets"] == 0 and not plan["locators_invalidated"]
+    result = apply(env, plan)
+    assert result["verified"] and result["logical_targets"] == 0
+    assert (gen(env, PACK), gen(env, OTHER)) == (0, 0)
+
+
+# --- W-M02 -------------------------------------------------------------------------------------
+
+
+def _tagged(lid):
+    item = law_item(lid, "rev1", body=f"{lid} body")
+    item["content"]["properties"] = {"title": lid, "kind": "revision"}
+    return item
+
+
+def test_wm02_partial_selection(env):
+    env.record(batch(_tagged("law:A")))
+    content = env.scalar("SELECT content_id FROM content_revisions")
+    before = composition(env)
+    for kwargs in ({"node_ids": [content]}, {"node_ids": ["law:A", content]}, {"where": [("kind", "revision")]}):
+        with pytest.raises(MoveConflictError, match="version_move_partial_selection"):
+            mover(env).plan(PACK, OTHER, **kwargs)
+    # 조건이 논리 대상과 개정본을 함께 고르면 받는다.
+    plan = mover(env).plan(PACK, OTHER, where=[("title", "law:A")])
+    assert set(plan["ids"]) == {"law:A", content}
+    assert composition(env) == before
+
+
+# --- W-M03 -------------------------------------------------------------------------------------
+
+
+def _past_citation(env):
+    """B의 과거 상태만 A의 원문을 근거로 가리킨다. B의 현재 상태는 근거가 없다."""
+    law_with_history(env, "law:A")
+    out = cite(env, "law:B", "law:A")
+    vid = out["items"][0]["version_id"]
+    env.record(batch(law_item("law:B", "rev1", body="law:B plain", expected=expected(env, vid))))
+    assert env.scalar("SELECT count(*) FROM state_evidence e JOIN version_states s ON s.version_id = e.version_id "
+                      "AND s.recorded_from_seq = e.recorded_from_seq WHERE s.recorded_to_seq IS NULL") == 0
+
+
+def test_wm03_evidence_crossing_both_directions(env, no_backup):
+    _past_citation(env)
+    before = composition(env)
+    for ids in (["law:A"], ["law:B"]):
+        with pytest.raises(MoveConflictError, match="version_move_evidence_crossing"):
+            mover(env).plan(PACK, OTHER, node_ids=ids)
+    assert composition(env) == before
+    result = apply(env, mover(env).plan(PACK, OTHER, node_ids=["law:A", "law:B"]))
+    assert result["verified"] and target_pack(env, "law:A") == target_pack(env, "law:B") == OTHER
+
+
+def test_wm03_new_crossing_after_plan_stops_the_batch(env, no_backup):
+    law_with_history(env, "law:A")
+    env.record(batch(law_item("law:B", "rev1", body="law:B body")))
+    plan = mover(env).plan(PACK, OTHER, node_ids=["law:A"])
+    # 계획 뒤 고르지 않은 B에 A의 원문을 근거로 가리키는 상태가 생긴다(같은 본문의 정정이라 개정본은 그대로다).
+    vid = env.scalar("SELECT version_id FROM versions WHERE logical_id = 'law:B'")
+    source = env.scalar("SELECT content_id FROM version_states s JOIN versions v ON v.version_id = s.version_id "
+                        "WHERE v.logical_id = 'law:A' AND s.recorded_to_seq IS NULL LIMIT 1")
+    revisions = env.scalar("SELECT count(*) FROM content_revisions")
+    env.record(batch(law_item("law:B", "rev1", body="law:B body", expected=expected(env, vid),
+                              evidence=[{"purpose": "basis", "source_id": source, "offset_bytes": 0,
+                                         "length_bytes": 3}])))
+    assert env.scalar("SELECT count(*) FROM content_revisions") == revisions
+    before = composition(env)
+    with pytest.raises(MoveConflictError, match="version_move_evidence_crossing"):
+        apply(env, plan)
+    assert composition(env) == before
+
+
+# --- W-M04 -------------------------------------------------------------------------------------
+
+
+def test_wm04_registration_on_plain_node_between_batches(env, no_backup):
+    env.seed_node("n1")
+    env.seed_node("n2")
+    plan = mover(env).plan(PACK, OTHER, node_ids=["n1", "n2"], batch_rows=1)
+    assert len(plan["batches"]) == 2
+
+    def register(index):
+        if index == 0:
+            env.record(batch(law_item("n2", "rev1", body="n2 now versioned")))
+
+    with pytest.raises(MoveConflictError, match="version_move_partial_selection"):
+        apply(env, plan, after_batch=register)
+    assert json.loads(env.scalar("SELECT properties FROM graph_nodes WHERE node_id='n1'"))["pack_id"] == OTHER
+    assert target_pack(env, "n2") == PACK
+    assert set(composition(env).values()) == {PACK, (PACK, PACK)}
+
+
+def test_wm04_new_version_on_planned_target_between_batches(env, no_backup):
+    law_with_history(env, "law:A")
+    law_with_history(env, "law:C")
+    plan = mover(env).plan(PACK, OTHER, node_ids=["law:A", "law:C"], batch_rows=1)
+    assert len(plan["batches"]) == 2
+    state = {}
+
+    def register(index):
+        if index == 0:
+            state["left"] = next(t for t in ("law:A", "law:C") if target_pack(env, t) == PACK)
+            env.record(batch(law_item(state["left"], "rev3", body="late version", source_key="src-late")))
+
+    with pytest.raises(MoveConflictError, match="version_move_partial_selection"):
+        apply(env, plan, after_batch=register)
+    moved = ({"law:A", "law:C"} - {state["left"]}).pop()
+    assert target_pack(env, moved) == OTHER and target_pack(env, state["left"]) == PACK
+    assert env.violations() == {}
+
+
+# --- W-M05 -------------------------------------------------------------------------------------
+
+
+def test_wm05_targets_only_change_is_not_caught_by_triggers(env):
+    """대조: 트리거는 logical_targets만 바뀐 상태를 막지 못한다. 그래서 확정 직전 검증이 필요하다."""
+    law_with_history(env, "law:A")
+    with shared_write_unit(env.sql) as conn:
+        conn.execute("UPDATE logical_targets SET pack_id = ? WHERE logical_id = 'law:A'", (OTHER,))
+    assert env.violations().get("target_node_pack") == 1
+    assert vmove.mismatches(env.conn, ["law:A"], env.vec._table)
+    with shared_write_unit(env.sql) as conn:
+        conn.execute("UPDATE logical_targets SET pack_id = ? WHERE logical_id = 'law:A'", (PACK,))
+
+
+def test_wm05_pre_commit_check_rolls_back_the_batch(env, no_backup, monkeypatch):
+    law_with_history(env, "law:A")
+    plan = mover(env).plan(PACK, OTHER, node_ids=["law:A"])
+    before, counts, gens = composition(env), env.counts(), (gen(env, PACK), gen(env, OTHER))
+    original = vmove.bump_member_gen
+
+    def revert_targets(conn, packs):
+        # 결함 주입: 구성 행은 원장대로 옮겨졌는데 logical_targets만 원래 팩으로 돌아간다.
+        conn.execute("UPDATE logical_targets SET pack_id = ? WHERE logical_id = 'law:A'", (PACK,))
+        original(conn, packs)
+
+    monkeypatch.setattr(vmove, "bump_member_gen", revert_targets)
+    with pytest.raises(MoveConflictError, match="version_move_pack_mismatch"):
+        apply(env, plan)
+    assert composition(env) == before and env.counts() == counts
+    assert (gen(env, PACK), gen(env, OTHER)) == gens
+
+
+# --- W-M06 -------------------------------------------------------------------------------------
+
+
+def _reads(env):
+    first_seq = 1
+    return (env.call(mode="history", limit=1000),
+            env.call(mode="as_of", limit=1000),
+            env.call(mode="as_of", limit=1000, known_seq=first_seq, epoch=env.scalar("SELECT epoch FROM record_clock")))
+
+
+def test_wm06_resume_and_reverse(env, no_backup):
+    law_with_history(env, "law:A")
+    law_with_history(env, "law:C")
+    env.seed_node("n1")
+    before, reads, vec_before = composition(env), _reads(env), vectors(env)
+    plan = mover(env).plan(PACK, OTHER, node_ids=["law:A", "law:C", "n1"], batch_rows=1)
+    assert len(plan["batches"]) == 3
+
+    def stop(index):
+        if index == 0:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt) as info:
+        apply(env, plan, after_batch=stop)
+    assert env.violations() == {}
+    gens = gen(env, PACK), gen(env, OTHER)
+    first_moved = sum(target_pack(env, t) == OTHER for t in ("law:A", "law:C"))
+    receipt = failed_manifest(info)
+    resumed = replay(env, receipt)
+    assert resumed["verified"] and resumed["done"] > 0
+    assert all(v == (OTHER, OTHER) if k[0] == "vector" else v == OTHER for k, v in composition(env).items())
+    # 재개는 끝난 배치와 일반 노드만 옮긴 배치에서 구성 세대를 바꾸지 않는다.
+    assert gen(env, PACK) - gens[0] == 2 - first_moved
+    reversed_result = replay(env, receipt, reverse=True)
+    assert reversed_result["verified"] and reversed_result["logical_targets"] == 2
+    assert composition(env) == before and vectors(env) == vec_before
+    assert _reads(env) == reads
+    assert env.violations() == {}
+
+
+# --- W-M07 -------------------------------------------------------------------------------------
+
+
+def _rewrite_versions_ddl(env, old, new):
+    env.close()
+    conn = sqlite3.connect(env.path)
+    try:
+        conn.execute("PRAGMA writable_schema = ON")
+        cur = conn.execute("UPDATE sqlite_master SET sql = replace(sql, ?, ?) WHERE type = 'table' "
+                           "AND name = 'versions'", (old, new))
+        assert cur.rowcount == 1
+        conn.commit()
+    finally:
+        conn.close()
+    env.open()
+
+
+@pytest.mark.parametrize("old,new", [
+    ("ON UPDATE CASCADE", "ON UPDATE CASCADE ON DELETE CASCADE"),
+    ("REFERENCES result_units(logical_id, jurisdiction)",
+     "REFERENCES result_units(logical_id, jurisdiction) ON UPDATE CASCADE"),
+])
+def test_wm07_other_cascade_on_versions_blocks_writes(env, old, new):
+    law_with_history(env, "law:A")
+    keys = [tuple(r) for r in env.conn.execute("PRAGMA foreign_key_list(versions)")]
+    allowed = [k for k in keys if k[2] == "logical_targets"]
+    assert vschema.is_allowed_cascade("versions", allowed)
+    _rewrite_versions_ddl(env, old, new)
+    try:
+        with pytest.raises(Exception, match="partially installed|foreign key action"):
+            env.seed_node("after-change")
+        with pytest.raises(Exception, match="partially installed|foreign key action"):
+            env.record(batch(law_item("law:Z", "rev1")))
+    finally:
+        _rewrite_versions_ddl(env, new, old)
+    env.seed_node("after-restore")
+
+
+# --- W-M08 -------------------------------------------------------------------------------------
+
+
+def _range(env, locator):
+    from opencrab.mcp import tools
+
+    env.monkeypatch.setattr(tools, "_get_context", env.context)
+    with principal_scope(env.principal):
+        return tools.dispatch_tool("ontology_get_source_range",
+                                   {"source_locator": locator, "offset_bytes": 0, "length_bytes": 3})
+
+
+def test_wm08_old_locator_is_not_found(env, no_backup):
+    law_with_history(env, "law:A")
+    rows = env.call(mode="as_of", limit=1000)["items"]
+    locator = next(r["body_locator"] for r in rows if r.get("body_locator"))
+    assert "error" not in _range(env, locator)
+    result = apply(env, mover(env).plan(PACK, OTHER, node_ids=["law:A"]))
+    assert result["locators_invalidated"] and "source_not_found" in result["locator_notice"]
+    assert _range(env, locator) == {"error": "source_not_found"}
+    fresh = next(r["body_locator"] for r in env.call(mode="as_of", limit=1000)["items"] if r.get("body_locator"))
+    assert fresh["pack_id"] == OTHER and "error" not in _range(env, fresh)
+
+
+# --- Q-T10 이동 사례(#840 인계), I-T22 ------------------------------------------------------------
+
+
+def _three(env):
+    for lid in ("law:C:1", "law:C:2", "law:C:3"):
+        env.record(batch(law_item(lid, "a")))
+    env.record(batch(law_item("law:O:1", "a"), pack=OTHER))
+    create_pack(env.sql, env.user_id, THIRD)
+    for lid in ("law:T:1", "law:T:2"):
+        env.record(batch(law_item(lid, "a"), pack=THIRD))
+
+
+def _stale(env, first):
+    return env.call(cursor=first["next_cursor"], limit=1)
+
+
+def _move(env, ids, source=PACK, target=OTHER):
+    return apply(env, mover(env).plan(source, target, node_ids=ids))
+
+
+@pytest.mark.parametrize("direction", ["out", "in", "revert"])
+def test_qt10_move_invalidates_the_cursor(env, no_backup, direction):
+    _three(env)
+    walked = [OTHER] if direction == "in" else [PACK]
+    first = env.call(mode="as_of", limit=1, pack_ids=walked)
+    gens = gen(env, PACK), gen(env, OTHER)
+    result = _move(env, ["law:C:3"])
+    if direction == "revert":
+        replay(env, result, reverse=True)
+    assert _stale(env, first) == {"error": "cursor_stale", "detail": "pack_changed"}
+    steps = 2 if direction == "revert" else 1
+    assert (gen(env, PACK), gen(env, OTHER)) == (gens[0] + steps, gens[1] + steps)
+    reference = unit_ids(env.call(mode="as_of", limit=1000, pack_ids=walked)["items"])
+    fresh, _ = env.walk(1, mode="as_of", pack_ids=walked)
+    assert unit_ids(fresh) == reference
+    expected_units = {"out": ["law:C:1", "law:C:2"], "in": ["law:C:3", "law:O:1"],
+                      "revert": ["law:C:1", "law:C:2", "law:C:3"]}[direction]
+    assert reference == expected_units
+
+
+def test_qt10_unrelated_pack_walk_continues(env, no_backup):
+    _three(env)
+    reference = env.call(mode="as_of", limit=1000, pack_ids=[THIRD])
+    first = env.call(mode="as_of", limit=1, pack_ids=[THIRD])
+    _move(env, ["law:C:3"])
+    pages = [first]
+    while pages[-1]["next_cursor"]:
+        pages.append(env.call(cursor=pages[-1]["next_cursor"], limit=1))
+        assert "error" not in pages[-1], pages[-1]
+    assert [r for p in pages for r in p["items"]] == reference["items"]
+
+
+# --- I-T18: 멈춘 이동 -----------------------------------------------------------------------------
+
+
+def _two_plain_then_register(env, register_on):
+    """일반 노드 n1, n2를 옮기다가 첫 배치 뒤 ``register_on``에 판본을 등록한다."""
+    env.seed_node("n1")
+    env.seed_node("n2")
+    before = composition(env)
+    plan = mover(env).plan(PACK, OTHER, node_ids=["n1", "n2"], batch_rows=1)
+
+    def register(index):
+        if index == 0:
+            env.record(batch(law_item(register_on, "rev1", body="registered mid-move"),
+                             pack=PACK if register_on == "n2" else OTHER))
+
+    with pytest.raises(MoveConflictError, match="version_move_partial_selection") as info:
+        apply(env, plan, after_batch=register)
+    return before, failed_manifest(info)
+
+
+def _node_pack(env, nid):
+    return json.loads(env.scalar("SELECT properties FROM graph_nodes WHERE node_id = ?", (nid,)))["pack_id"]
+
+
+def test_it18_remaining_node_registered_reverse_restores_done_batch(env, no_backup):
+    _before, receipt = _two_plain_then_register(env, "n2")
+    assert _node_pack(env, "n1") == OTHER
+    snapshot = env.counts()
+    with pytest.raises(MoveConflictError, match="version_move_partial_selection"):
+        replay(env, receipt)
+    assert env.counts() == snapshot and _node_pack(env, "n1") == OTHER
+    assert replay(env, receipt, reverse=True)["verified"]
+    assert _node_pack(env, "n1") == PACK and _node_pack(env, "n2") == PACK and target_pack(env, "n2") == PACK
+
+
+def test_it18_remaining_node_registered_new_plan(env, no_backup):
+    _two_plain_then_register(env, "n2")
+    result = apply(env, mover(env).plan(PACK, OTHER, node_ids=["n2"]))
+    assert result["verified"] and result["logical_targets"] == 1
+    assert _node_pack(env, "n1") == OTHER and target_pack(env, "n2") == OTHER
+
+
+def test_it18_done_node_registered_blocks_reverse_then_new_plan(env, no_backup):
+    # n1은 첫 배치에서 OTHER로 옮겨졌고, 그 뒤 OTHER에서 판본이 등록된다.
+    env.seed_node("n1")
+    env.seed_node("n2")
+    plan = mover(env).plan(PACK, OTHER, node_ids=["n1", "n2"], batch_rows=1)
+    first = plan["ids"][0]
+
+    def register(index):
+        if index == 0:
+            env.record(batch(law_item(first, "rev1", body="registered after its batch"), pack=OTHER))
+
+    result = apply(env, plan, after_batch=register)
+    assert result["verified"] and target_pack(env, first) == OTHER
+    snapshot = env.counts()
+    with pytest.raises(MoveConflictError, match="version_move_partial_selection"):
+        replay(env, result, reverse=True)
+    assert env.counts() == snapshot
+    back = apply(env, mover(env).plan(OTHER, PACK, node_ids=[first]))
+    assert back["verified"] and target_pack(env, first) == PACK
+
+
+def test_it18_interrupted_move_reverse(env, no_backup):
+    law_with_history(env, "law:A")
+    law_with_history(env, "law:C")
+    before = composition(env)
+    plan = mover(env).plan(PACK, OTHER, node_ids=["law:A", "law:C"], batch_rows=1)
+
+    def stop(index):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt) as info:
+        apply(env, plan, after_batch=stop)
+    assert composition(env) != before
+    assert replay(env, failed_manifest(info), reverse=True)["verified"]
+    assert composition(env) == before
+
+
+def _tables(conn):
+    return {t: [tuple(r) for r in conn.execute(f"SELECT * FROM {t} ORDER BY 1")] for t in vschema.TABLES}  # noqa: S608
+
+
+def test_it18_restoring_the_move_backup_returns_the_pre_move_state(env, monkeypatch, tmp_path):
+    """#811 10절 4번. 이동 실행은 첫 쓰기 전에 백업을 만든다. 그 백업으로 되돌리면 판본 표와 구성 행이 이동 전과 같다.
+
+    실제 세트 생성과 복원 도구는 ``tests/test_single_backup.py``와 ``tests/test_single_restore.py``가 본다. 여기서는
+    이동이 백업을 부른 시점의 파일을 SQLite 백업 API로 떠 두고, 멈춘 이동 뒤 그 사본으로 파일을 바꾼다.
+    복원 뒤 ``epoch`` 갱신은 #845(V1)의 몫이다.
+    """
+    law_with_history(env, "law:A")
+    law_with_history(env, "law:C")
+    before, tables = composition(env), _tables(env.conn)
+    copy = tmp_path / "taken.db"
+
+    def take(*_a, **_k):
+        target = sqlite3.connect(copy)
+        try:
+            env.conn.backup(target)
+        finally:
+            target.close()
+        return SimpleNamespace(counts=lambda: {}, set_dir=tmp_path / "backup")
+
+    monkeypatch.setattr("opencrab.pack.move.backup_single_root", take)
+    plan = mover(env).plan(PACK, OTHER, node_ids=["law:A", "law:C"], batch_rows=1)
+
+    def stop(index):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        apply(env, plan, after_batch=stop)
+    assert composition(env) != before
+    env.close()
+    for suffix in ("-wal", "-shm"):
+        Path(str(env.path) + suffix).unlink(missing_ok=True)
+    Path(env.path).write_bytes(copy.read_bytes())
+    env.open()
+    assert composition(env) == before and _tables(env.conn) == tables
+
+
+def test_it18_version_one_manifest_is_refused(env, no_backup, tmp_path):
+    env.seed_node("n1")
+    plan = mover(env).plan(PACK, OTHER, node_ids=["n1"])
+    plan["version"] = 1
+    del plan["versions"]
+    path = tmp_path / "old.json"
+    path.write_bytes(json.dumps(_encode(plan)).encode())
+    receipt = hashlib.sha256(path.read_bytes()).hexdigest()
+    for reverse in (False, True):
+        with pytest.raises(MoveConflictError, match="manifest_format"):
+            mover(env).resume(path, manifest_sha256=receipt, backup_to=tmp_path / "backup", reverse=reverse)
+    assert _node_pack(env, "n1") == PACK
+
+
+def test_it18_cli_refuses_resume_with_reverse(env, tmp_path):
+    from click.testing import CliRunner
+
+    from opencrab.cli import main
+
+    result = CliRunner().invoke(main, ["packs", "move-nodes", "--resume", "--reverse", "--manifest",
+                                       str(tmp_path / "m.json"), "--manifest-sha256", "0" * 64,
+                                       "--backup-to", str(tmp_path)])
+    assert result.exit_code == 2 and "재개와 역방향" in result.output
+
+
+# --- I-T15(회귀): 단일 SQLite fork ------------------------------------------------------------------
+
+
+def test_it15_single_sqlite_fork_is_still_refused(env):
+    from opencrab.ontology.builder import OntologyBuilder
+    from opencrab.pack.fork import fork_pack
+
+    law_with_history(env, "law:A")
+    env.seed_node("plain", pack=OTHER)
+    for _ in range(2):
+        builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
+        for pack in (PACK, OTHER):
+            before = env.counts()
+            out = fork_pack(env.sql, env.graph, env.docs, env.vec, None, builder, principal=env.principal,
+                            src_pack_id=pack)
+            assert out == {"error": "single SQLite fork is not yet supported"}
+            assert env.counts() == before
+        env.reopen()
