@@ -80,6 +80,13 @@ PURE = [
     ({"cursor": vcursor.encode({"mode": "as_of"})}, "invalid_cursor"),
     ({"cursor": "abc", "mode": "as_of"}, "cursor_with_arguments"),
     ({"mode": "history", "pack_ids": ["p" * 1000 + str(i) for i in range(200)]}, "request_too_large"),
+    # 상한은 UTF-8 바이트다. 문자 수로는 상한 아래인 비ASCII 요청도 거부한다.
+    ({"mode": "history", "logical_ids": ["\uac00" * 200 + f"{i:06d}" for i in range(300)]}, "request_too_large"),
+    ({"mode": "history", "logical_ids": []}, "invalid_argument"),
+    ({"mode": "as_of", "source_keys": []}, "invalid_argument"),
+    ({"mode": "history", "logical_ids": ["law:L:1\x00x"]}, "invalid_argument"),
+    ({"mode": "as_of", "valid_at": "0001-01-01T00:00:00+01:00"}, "invalid_time_value"),
+    ({"mode": "as_of", "valid_at": "9999-12-31T23:59:59.999999Z"}, "invalid_time_value"),
 ]
 
 
@@ -159,6 +166,58 @@ def test_dispatch_cursor_rules(env):
     assert env.call(mode="as_of", valid_at=None)["total"] == 2
     with pytest.raises(ToolArgumentError):
         env.call(mode="as_of", unknown_arg=1)
+
+
+def _forge(token: str, **changes):
+    body = vcursor.decode(token)
+    body.pop("format")
+    for key, value in changes.items():
+        if key.startswith("args."):
+            name = key[5:]
+            if value is _DROP:
+                body["args"].pop(name)
+            else:
+                body["args"][name] = value
+        else:
+            body[key] = value
+    return vcursor.encode(body)
+
+
+_DROP = object()
+
+
+def test_qt16_forged_cursor_is_invalid_and_reads_nothing(env, tags):
+    """9.1절. 형식이 깨진 커서는 저장소를 열기 전에 ``invalid_cursor``다."""
+    cases.rec(env, nosync, law_item("law:L:1", "a"), law_item("law:L:2", "a"),
+              law_item("law:L:3", "a"))
+    as_of = env.call(mode="as_of", limit=1)["next_cursor"]
+    hist = env.call(mode="history", limit=1)["next_cursor"]
+    tl = env.call(mode="timeline", axis="valid_from", limit=1)["next_cursor"]
+    assert as_of and hist and tl
+    forged = [
+        _forge(as_of, last=[1, 2, 3]),
+        _forge(as_of, **{"args.logical_ids": 5}),
+        _forge(as_of, **{"args.pack_family": 7}),
+        _forge(as_of, mode="timeline"),
+        _forge(as_of, valid_at={"original": None}),
+        _forge(as_of, query_started_us=10 ** 30),
+        _forge(hist, last=[1, "v"]),
+        _forge(hist, **{"args.direction": "sideways"}),
+        _forge(tl, **{"args.axis": _DROP}),
+        _forge(tl, last=["known"]),
+        _forge(tl, last=["other", 1, 2, "v"]),
+        "!!!!" + tl,
+        tl + "=",
+        tl[:-2],
+    ]
+    seen, opened = tags
+    seen.clear()
+    opened.clear()
+    for token in forged:
+        assert env.call(cursor=token) == {"error": "invalid_cursor", "detail": "the cursor is malformed"}, token
+    assert seen == [] and opened == []
+    # 고치지 않은 커서는 그대로 이어 읽는다.
+    assert "error" not in env.call(cursor=tl)
 
 
 def test_tool_schema_golden():

@@ -19,18 +19,19 @@ from opencrab.versions import read_args, read_tx
 from opencrab.versions.write import record_versions
 from tests import _version_read_cases as cases
 from tests._version_env import OTHER, PACK, event_item, law_item
-from tests._version_read_env import ReadEnv
+from tests._version_read_env import backend_params, open_env
 
 
 def nosync() -> None:
     return None
 
 
-@pytest.fixture
-def env(tmp_path, monkeypatch):
-    e = ReadEnv(tmp_path / "store", monkeypatch)
+@pytest.fixture(params=backend_params())
+def env(request, tmp_path, monkeypatch):
+    """두 백엔드(Q-T12). 쓰기는 SQLite에 하고 PostgreSQL 백엔드는 대역으로 옮겨 읽는다."""
+    e = open_env(tmp_path, monkeypatch, request.param)
     yield e
-    e.close()
+    e.shutdown()
 
 
 def keyed(rows):
@@ -51,6 +52,11 @@ def check_walks(env, *, sizes=None, **args):
         assert all(p["total"] == whole["total"] for p in pages)
         assert all(len(p["items"]) <= size for p in pages)
     return whole
+
+
+def _request_bytes(args):
+    """5.1절의 요청 크기(정규 JSON의 UTF-8 바이트). 제품 함수와 따로 계산해 상한의 단위를 고정한다."""
+    return len(vcursor.canonical(args).encode("utf-8"))
 
 
 def states(resp):
@@ -109,7 +115,7 @@ def _history_data(env):
     return va, vb
 
 
-def test_qt08_history_groups_kinds_and_evidence(env):
+def test_qt08_history_groups_kinds_and_evidence(env, monkeypatch):
     va, vb = _history_data(env)
     resp = env.call(mode="history")
     st = states(resp)
@@ -125,6 +131,9 @@ def test_qt08_history_groups_kinds_and_evidence(env):
     # 근거 행의 locator는 ontology_get_source_range가 읽는 원문과 같다.
     from opencrab.mcp import tools
 
+    if env.backend == "postgres":
+        # 대역의 sql 자리는 등록부 저장소가 아니다. 원문 도구의 읽기 범위만 시험 팩으로 고정한다.
+        monkeypatch.setattr(tools, "_current_read_scope", lambda ctx: frozenset({PACK}))
     loc = first_ev[1]["source_locator"]
     with principal_scope(env.principal):
         got = tools.ontology_get_source_range(loc, 0, 5)
@@ -375,6 +384,7 @@ def test_qt13_private_switch_injected_between_scope_and_page(env):
             conn.execute("UPDATE packs SET visibility = 'private' WHERE pack_id = 'shared-pack'")
             conn.commit()
             conn.close()
+            env.synced()
 
     read_tx.phase_hook = inject
     try:
@@ -396,15 +406,64 @@ def test_qt17_pack_delete_between_total_and_page(env):
             done.append(True)
             with principal_scope(env.principal):
                 pack_load.delete_pack(OTHER, env.graph, env.docs, env.vec, sql=env.sql)
+            env.synced()
 
     read_tx.phase_hook = inject
     try:
-        first = env.call(mode="history", limit=2)
+        whole = env.call(mode="history", limit=1000, pack_ids=[OTHER, PACK])
     finally:
         read_tx.phase_hook = None
-    assert done and first["total"] == 4 and len(first["items"]) == 2
+    # 같은 호출의 페이지 질의는 삭제 전 스냅숏을 읽는다. 지운 팩의 행도 페이지에 그대로 있다.
+    assert whole["total"] == 4 and len(whole["items"]) == 4
+    assert {r["pack_id"] for r in whole["items"]} == {OTHER, PACK}
     assert env.scalar("SELECT count(*) FROM versions WHERE pack_id = ?", (OTHER,)) == 0
+    after = env.call(mode="history", limit=1000, pack_ids=[OTHER, PACK])
+    assert after["total"] == 3 and {r["pack_id"] for r in after["items"]} == {PACK}
+
+
+def test_qt17_cursor_after_delete_is_stale(env):
+    _three(env)
+    first = env.call(mode="history", limit=2)
+    assert first["next_cursor"]
+    with principal_scope(env.principal):
+        pack_load.delete_pack(OTHER, env.graph, env.docs, env.vec, sql=env.sql)
     assert env.call(cursor=first["next_cursor"], limit=2) == {"error": "cursor_stale", "detail": "pack_changed"}
+
+
+def test_qt17_read_transaction_settings(env, monkeypatch):
+    """9.4절. SQLite는 읽기 전용 연결의 트랜잭션 안에서, PostgreSQL은 REPEATABLE READ READ ONLY로 읽는다."""
+    _three(env)
+    seen: list[tuple] = []
+    original = read_tx.Reader.rows
+
+    def rows(self, tag, sql, params=None):
+        if not seen:
+            if self.dialect == "postgres":
+                from sqlalchemy import text
+
+                seen.append((self.conn.execute(text("SHOW transaction_isolation")).scalar(),
+                             self.conn.execute(text("SHOW transaction_read_only")).scalar()))
+            else:
+                seen.append((self.conn.in_transaction, _readonly(self.conn)))
+        return original(self, tag, sql, params)
+
+    monkeypatch.setattr(read_tx.Reader, "rows", rows)
+    assert "error" not in env.call(mode="history")
+    if env.backend == "postgres":
+        assert seen == [("repeatable read", "on")]
+    else:
+        assert seen == [(True, True)]
+
+
+def _readonly(conn) -> bool:
+    import sqlite3
+
+    # 트랜잭션 안의 쓰기 시도다. 쓰기가 되면 읽기 끝의 ROLLBACK이 되돌린다.
+    try:
+        conn.execute("CREATE TABLE main._probe_ro (x)")
+    except sqlite3.OperationalError:
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -500,7 +559,9 @@ def test_qt23_long_strings_are_cut_with_truncation(env):
 
     row = vread._cap_row({"row": "state", "version_id": "v" * 5000, "state": {"source_dates": {"x": long_original}}})
     assert row["version_id"] == "v" * 5000
-    assert row["truncation"] == [{"path": ["state", "source_dates", "x"], "original_chars": len(long_original)}]
+    assert row["truncation"] == {"limit_chars": result_caps.QUERY_FIELD_CHAR_LIMIT,
+                                 "fields": [{"path": ["state", "source_dates", "x"],
+                                             "original_chars": len(long_original)}]}
     assert len(row["state"]["source_dates"]["x"]) == result_caps.QUERY_FIELD_CHAR_LIMIT
 
 
@@ -519,7 +580,7 @@ def test_qt23_request_limit_and_largest_parts_fit_budget(env):
     pad = "p" * 200
     n = 0
     ids: list[str] = []
-    while len(vcursor.canonical({"mode": "history", "pack_ids": sorted(ids + [f"{pad}{n:06d}"])})) <= (
+    while _request_bytes({"mode": "history", "pack_ids": sorted(ids + [f"{pad}{n:06d}"])}) <= (
             read_args.REQUEST_CHAR_LIMIT - 30):
         ids.append(f"{pad}{n:06d}")
         n += 1
@@ -533,10 +594,21 @@ def test_qt23_request_limit_and_largest_parts_fit_budget(env):
     window = {z: [0, 1] for z in zones}
     # 전체 IANA 시간대를 담은 valid_window 재질의는 상한 안에 든다.
     full_window = {"mode": "as_of", "valid_window": {z: {"from": "x" * 27, "to": "x" * 27} for z in zones}}
-    assert len(vcursor.canonical(full_window)) < read_args.REQUEST_CHAR_LIMIT
+    assert _request_bytes(full_window) < read_args.REQUEST_CHAR_LIMIT
+    # 가장 큰 요청: 4바이트 문자 id로 바이트 상한을 채우고 전체 시간대 valid_window를 함께 준다.
+    big_args = {"mode": "as_of", "known_at": "2026-01-01T00:00:00.000000+09:00",
+                "valid_window": full_window["valid_window"], "logical_ids": []}
+    n = 0
+    while _request_bytes({**big_args, "logical_ids": big_args["logical_ids"] + ["\U0010ffff" * 200 + f"{n:06d}"]}) \
+            <= read_args.REQUEST_CHAR_LIMIT:
+        big_args["logical_ids"].append("\U0010ffff" * 200 + f"{n:06d}")
+        n += 1
+    # 상한까지 채웠다: 지금 요청은 상한 안이고 id 하나를 더하면 상한 밖이다. 개수 하한은 계약에 없으므로 두지 않는다.
+    one_more = {**big_args, "logical_ids": big_args["logical_ids"] + ["\U0010ffff" * 200 + f"{n:06d}"]}
+    assert big_args["logical_ids"] and _request_bytes(big_args) <= read_args.REQUEST_CHAR_LIMIT < _request_bytes(one_more)
     last = ["\U0010ffff" * LOGICAL_ID_LIMIT, "\U0010ffff" * JURISDICTION_LIMIT, 2, "v" * 64, 2,
             "\U0010ffff" * 64, "\U0010ffff" * LOGICAL_ID_LIMIT, "\U0010ffff" * JURISDICTION_LIMIT]
-    payload = {"mode": "as_of", "args": {"mode": "as_of", "pack_ids": ids}, "epoch": "e" * 32, "known_seq": 2 ** 62,
+    payload = {"mode": "as_of", "args": big_args, "epoch": "e" * 32, "known_seq": 2 ** 62,
                "known_at": "x" * 27, "known_at_source": "given", "query_started_us": 2 ** 62,
                "valid_at": {"original": "x" * 40, "precision": "microsecond", "at": "x" * 27, "source": "given"},
                "window": window, "tzdata_version": "x" * 32, "range": [2 ** 62, 2 ** 62], "digest": "d" * 64,
@@ -554,12 +626,41 @@ def test_qt23_request_limit_and_largest_parts_fit_budget(env):
            "state": {"valid_from": {"original": big}, "valid_to": {"original": big}, "event_at": {"original": big},
                      "source_dates": {k: big for k in ("promulgated", "published", "written", "modified", "decided")},
                      "time_origin": {k: {"kind": "source_field", "field": big} for k in ("valid_from", "valid_to")}},
-           "truncation": [{"path": ["state", "x", "y"], "original_chars": 10 ** 9}] * 10}
+           "truncation": {"limit_chars": lim,
+                          "fields": [{"path": ["state", "x", "y"], "original_chars": 10 ** 9}] * 10}}
     common = {"mode": "as_of", "epoch": "e" * 32, "known_seq": 2 ** 62, "known_at": "x" * 27,
-              "known_at_source": "given", "known_at_original": big, "query_started_at": "x" * 27,
+              "known_at_source": "given", "known_at_original": big_args["known_at"], "query_started_at": "x" * 27,
               "valid_at": {"original": big, "precision": "microsecond", "at": "x" * 27},
               "valid_at_source": "given",
               "valid_window": {z: {"from": "x" * 27, "to": "x" * 27} for z in zones},
               "tzdata_version": "x" * 32, "total": 2 ** 62, "next_cursor": token, "page_truncated": True,
               "items": [row]}
     assert result_caps._wire_length(common) <= result_caps.QUERY_RESPONSE_CHAR_BUDGET
+
+
+def test_qt23_non_ascii_request_at_limit_returns_first_row(env):
+    """5.1절. 받은 요청은 늘 첫 행을 낸다. 요청 상한은 UTF-8 바이트라 비ASCII 요청도 같다."""
+    cases.rec(env, nosync, law_item("law:L:1", "a"))
+    for ch in ("\uac00", "\U0010ffff"):
+        ids: list[str] = []
+        n = 0
+        while _request_bytes({"mode": "as_of", "logical_ids": ids + [ch * 200 + f"{n:06d}"]}) <= (
+                read_args.REQUEST_CHAR_LIMIT):
+            ids.append(ch * 200 + f"{n:06d}")
+            n += 1
+        first = env.call(mode="as_of", logical_ids=ids, limit=1)
+        assert "error" not in first, (ch, first.get("error"))
+        assert len(first["items"]) == 1 and first["next_cursor"]
+        nxt = env.call(cursor=first["next_cursor"], limit=1)
+        assert "error" not in nxt and nxt["items"][0]["logical_id"] > first["items"][0]["logical_id"]
+        # 문자 수로만 상한 안인 요청(바이트로는 상한 밖)은 거부되거나 첫 행을 낸다. 응답 예산 초과는 없다.
+        wide = list(ids)
+        while len(vcursor.canonical({"mode": "as_of", "logical_ids": wide})) <= read_args.REQUEST_CHAR_LIMIT - 300:
+            wide.append(ch * 200 + f"{len(wide):06d}")
+        resp = env.call(mode="as_of", logical_ids=wide, limit=1)
+        assert resp.get("error") in (None, "request_too_large"), resp.get("error")
+
+
+def test_qt23_request_size_unit_is_utf8_bytes():
+    sample = {"mode": "history", "logical_ids": ["\uac00" * 10]}
+    assert read_args.request_bytes(sample) == _request_bytes(sample)

@@ -45,6 +45,18 @@ def _seed(env, sync) -> None:
     sync()
 
 
+def _boundary_windows(env) -> list[dict[str, tuple[int, int]]]:
+    """저장된 경계 값 x마다 창 셋: 끝이 x인 창, 시작이 x인 창, x를 가운데 둔 창. 판본 시작이 창 끝과 같은
+    위치처럼 등호 하나로 갈리는 위치를 모두 덮는다(설계 13절의 경계 위치 조합)."""
+    values: set[int] = set()
+    for col in ("valid_from_us", "valid_from_hi_us", "valid_to_us", "valid_to_hi_us"):
+        values.update(r[0] for r in env.conn.execute(f"SELECT {col} FROM version_states WHERE {col} IS NOT NULL"))
+    out = []
+    for x in sorted(values):
+        out += [{"*": (x - 1, x)}, {"*": (x, x + 1)}, {"*": (x - 1, x + 1)}]
+    return out
+
+
 def _windows() -> list[dict[str, tuple[int, int]]]:
     out: list[dict[str, tuple[int, int]]] = []
     for text in ("2026-02-01T00:00:00Z", "2026-03-15T00:00:00Z", "2026-06-30T15:00:00Z", "2026-09-15T00:00:00Z",
@@ -124,7 +136,9 @@ def test_ht18_python_row_and_set_forms_agree(tmp_path, monkeypatch, backend):
             "JOIN versions v ON v.version_id = cr.version_id WHERE v.pack_id = ?", (PACK,))]
         assert len(scope) > 5 and any(s.startswith("vrev:") for s in sources)
         checked = 0
-        for window in _windows():
+        windows = _windows() + _boundary_windows(env)
+        assert len(windows) > 30
+        for window in windows:
             wsql, wparams = judge.window_values_sql(window)
             for b in range(h + 1):
                 for kind, ids in (("source", source_ids), ("node", nodes)):
@@ -139,6 +153,33 @@ def test_ht18_python_row_and_set_forms_agree(tmp_path, monkeypatch, backend):
                                                        table=ex.table), {**wparams, "b": b, "pk": PACK})
                 assert got == _python(env, scope, b, window, node=False), (b, window)
         assert checked > 50
+    finally:
+        if mirror is not None:
+            mirror.close()
+        env.close()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_ht18_full_zone_dictionary(tmp_path, monkeypatch, backend):
+    """IANA 시간대 전부를 담은 사전도 SQL 형태가 처리하고 파이썬 형태와 같다(SQLite 복합 SELECT 상한)."""
+    import zoneinfo
+
+    env = ReadEnv(tmp_path / "store", monkeypatch)
+    mirror = PgMirror(env, incarnation=True) if backend == "postgres" else None
+    try:
+        _seed(env, mirror.sync if mirror else (lambda: None))
+        ex = _Exec(backend, env, mirror)
+        day = coords.date_window(coords.parse_value("2026-07-01"), "Asia/Seoul")
+        window = {z: day for z in sorted(zoneinfo.available_timezones())}
+        assert len(window) > 500
+        wsql, wparams = judge.window_values_sql(window)
+        scope = [r[0] for r in env.conn.execute(
+            "SELECT cs.source_id FROM content_sources cs JOIN content_revisions cr ON cr.content_id = cs.content_id "
+            "JOIN versions v ON v.version_id = cr.version_id WHERE v.pack_id = ?", (PACK,))]
+        b = env.scalar("SELECT max(seq) FROM record_tx")
+        got = ex.rows(judge.accepted_ids_query(b_param=":b", window_sql=wsql, pack_condition="cv.pack_id = :pk",
+                                               table=ex.table), {**wparams, "b": b, "pk": PACK})
+        assert got and got == _python(env, scope, b, window, node=False)
     finally:
         if mirror is not None:
             mirror.close()

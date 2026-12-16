@@ -52,13 +52,18 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
   - `as_of`: 결과 단위(논리 대상, 관할)마다 좌표에서 고른 판본과 후보를 낸다.
     `valid_at`(날짜 또는 UTC 시각)과 `valid_window`(관할 시간대별 구간)는 함께 줄 수
     없다. 둘 다 없으면 지금 시각이다.
-  - `history`: 기록 상태와 그 근거 행을 기록 순서로 낸다.
+  - `history`: 판본마다 묶어 기록 상태와 그 근거 행을 낸다. 판본은 첫 기록 순번과 판본 id 순서, 한 판본
+    안의 상태는 기록 순번 순서다(계약 8절). `direction`(`asc` 기본, `desc`)으로 뒤집는다.
   - `timeline`: `axis`(`event`, `valid_from`, `recorded`)의 시간 순서로 판본 상태를 낸다.
-    `range`는 반열린 구간 `[from, to)`이다.
-- 공통 인자: `known_at` 또는 `known_seq`(기록 시점), `pack_ids`, `pack_family`,
-  `source_keys`, `logical_ids`, `limit`(기본 100, 최대 1000), `cursor`. 커서가 있으면
-  `limit` 말고 다른 인자를 주지 않는다. 모드에 없는 인자는
-  `argument_not_allowed_for_mode`다.
+    `range`는 반열린 구간 `[from, to)`이다. 일부만 겹치는 항목은 `range_match: indeterminate`와
+    `range_match_reason`(`coarse_value` 또는 `uncertain_boundary`)을 낸다. `direction`을 받는다.
+- 공통 인자: `known_at` 또는 `known_seq`와 `epoch`(기록 시점, 앞 응답의 두 값을 함께 준다),
+  `pack_ids`, `pack_family`, `source_keys`, `logical_ids`, `limit`(기본 100, 최대 1000), `cursor`.
+  목록 인자는 집합이고 빈 목록과 NUL 문자는 `invalid_argument`다. 커서가 있으면 `limit` 말고 다른
+  인자를 주지 않는다(`mode`도 생략한다). 모드에 없는 인자는 `argument_not_allowed_for_mode`다.
+- `as_of`의 `expand`: `none`(기본) 또는 `content_edges`. 후보 판본의 내용 엣지를 엣지 행으로 더하고 도착
+  대상을 같은 좌표로 판정한다.
+- 요청 크기: 정규화한 요청의 UTF-8 바이트가 `REQUEST_CHAR_LIMIT`(131,072)를 넘으면 `request_too_large`다.
 - 응답 공통 필드: `mode`, `epoch`, `known_seq`, `known_at`, `known_at_source`,
   `query_started_at`, `total`, `items`, `next_cursor`, `page_truncated`. `as_of`와 날짜
   좌표의 `timeline`은 `tzdata_version`을 더한다.
@@ -70,11 +75,16 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
   생겨도 순회 결과는 바뀌지 않는다. 복원으로 epoch가 바뀌면
   `cursor_stale`(`epoch_changed`), 읽을 수 있는 팩 범위가 바뀌면
   `cursor_stale`(`pack_changed`)이다.
-- 오류: `invalid_argument`, `invalid_limit`, `invalid_mode`, `mode_required`,
-  `conflicting_coordinates`, `invalid_cursor`, `cursor_with_arguments`, `cursor_stale`,
-  `request_too_large`, `response_too_large`, `version_read_unavailable`,
-  `version_read_failed`.
-- 크기: 필드 하나는 #511의 필드 상한으로 자르고 잘린 경로를 `truncation`에 적는다.
+- 오류 모양은 `{"error": 이름, "detail": 설명}`이다. 이름:
+  - 인자: `invalid_argument`, `invalid_limit`, `mode_required`, `invalid_mode`,
+    `argument_not_allowed_for_mode`, `conflicting_coordinates`, `axis_required`, `invalid_axis`,
+    `invalid_range`, `request_too_large`.
+  - 시간 값: `invalid_time_value`(달력 범위 밖 포함), `invalid_time_zone`, `time_zone_required`,
+    `time_zone_ambiguous`, `time_nonexistent`, `valid_window_zone_missing`.
+  - 기록 좌표: `known_at_in_future`, `known_seq_in_future`, `invalid_known_seq`, `epoch_mismatch`.
+  - 커서: `invalid_cursor`(저장소를 열기 전에 거부), `cursor_with_arguments`, `cursor_stale`.
+  - 그 밖: `response_too_large`, `version_read_unavailable`, `version_read_failed`.
+- 크기: 필드 하나는 #511의 필드 상한으로 자르고 `truncation`(`{"limit_chars", "fields"}`, 기존 관례)에 적는다.
   페이지는 응답 예산에 맞게 줄이고 `page_truncated`로 알린다.
 
 재현 명령은 아래 "재현 명령" 절의 판본 읽기 항목이다.

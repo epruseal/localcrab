@@ -173,3 +173,18 @@ def test_qt10_recreate_detected_only_with_incarnation(pair):
     assert pair.pg_call(u5, cursor=firsts[id(u5)]["next_cursor"], limit=1) == {
         "error": "cursor_stale", "detail": "pack_changed"}
     assert "error" not in pair.pg_call(now, cursor=firsts[id(now)]["next_cursor"], limit=1)
+
+
+def test_postgres_without_version_tables_is_unavailable(pair):
+    """판본 표가 없는 PostgreSQL(운영 배치, S-13)은 세 모드 모두 ``version_read_unavailable``다."""
+    from sqlalchemy import text
+
+    from opencrab.versions import schema as vschema
+
+    m = pair.mirrors[1]
+    with m.engine.begin() as conn:
+        for table in vschema.TABLES:
+            conn.execute(text(f'DROP TABLE IF EXISTS "{m.schema}".{table} CASCADE'))
+    for args in ({"mode": "as_of"}, {"mode": "history"}, {"mode": "timeline", "axis": "recorded"}):
+        resp = pair.pg_call(m, **args)
+        assert resp["error"] == "version_read_unavailable", resp

@@ -266,17 +266,21 @@ def _window_rows(window: Mapping[str, tuple[int, int]]) -> list[tuple[str, int, 
 
 
 def window_values_sql(window: Mapping[str, tuple[int, int]], prefix: str = "w") -> tuple[str, dict[str, Any]]:
-    """유효 구간 사전을 ``(zone, q0, q1)`` 행의 VALUES 목록으로 바꾼다. 두 방언 공통 문법이다."""
+    """유효 구간 사전을 ``(zone, q0, q1)`` 행의 질의로 바꾼다. 두 방언 공통 문법이다.
+
+    여러 행 ``VALUES`` 하나로 쓴다. ``UNION ALL`` 묶음은 SQLite의 복합 SELECT 항 수 상한(500)에 걸려
+    IANA 시간대 전부를 담은 사전을 처리하지 못한다. 열 이름 ``column1``~``column3``은 두 방언이 같다.
+    """
     rows = _window_rows(window)
     if not rows:
         return ("SELECT CAST(NULL AS TEXT) AS zone, CAST(NULL AS BIGINT) AS q0, CAST(NULL AS BIGINT) AS q1 "
                 "WHERE 1 = 0"), {}
     parts, params = [], {}
     for n, (zone, q0, q1) in enumerate(rows):
-        parts.append(f"SELECT CAST(:{prefix}z{n} AS TEXT) AS zone, CAST(:{prefix}a{n} AS BIGINT) AS q0, "
-                     f"CAST(:{prefix}b{n} AS BIGINT) AS q1")
+        parts.append(f"(CAST(:{prefix}z{n} AS TEXT), CAST(:{prefix}a{n} AS BIGINT), CAST(:{prefix}b{n} AS BIGINT))")
         params.update({f"{prefix}z{n}": zone, f"{prefix}a{n}": q0, f"{prefix}b{n}": q1})
-    return " UNION ALL ".join(parts), params
+    return ("SELECT wv.column1 AS zone, wv.column2 AS q0, wv.column3 AS q1 FROM (VALUES "
+            + ", ".join(parts) + ") AS wv"), params
 
 
 def candidate_condition(s: str, q0: str, q1: str) -> str:

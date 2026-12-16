@@ -300,6 +300,8 @@ def _resolve_known(r: read_tx.Reader, args: dict[str, Any], epoch: str, h: int, 
 
 def _begin(r: read_tx.Reader, req: Request, principal: Any) -> Ctx:
     """첫 페이지와 뒤 페이지의 공통 선행 조회(5.3절, 9.2절)."""
+    # 5.3절 1번: 트랜잭션을 연 뒤 다른 조회보다 먼저 질의 시작 서버 시각을 정한다.
+    started_us = coords.now_us()
     epoch, h, h_us = _clock(r)
     readable = _pack_rows(r, principal)
     cur = req.cursor
@@ -320,7 +322,7 @@ def _begin(r: read_tx.Reader, req: Request, principal: Any) -> Ctx:
         ctx.tzdata_version = cur["tzdata_version"]
         ctx.rng = tuple(cur["range"]) if cur["range"] is not None else None  # type: ignore[assignment]
     else:
-        query_us = coords.now_us()
+        query_us = started_us
         now_r = max(query_us, h_us)
         b, known_at, source = _resolve_known(r, args, epoch, h, now_r)
         ctx = Ctx(r, req, args, epoch, b, known_at, source, query_us, packs, digest)
@@ -379,7 +381,7 @@ def _cap_row(row: dict[str, Any]) -> dict[str, Any]:
     capped, changed = result_caps._cap(row, [], result_caps.QUERY_FIELD_CHAR_LIMIT, cuts, skip_keys=_ID_KEYS)
     if changed:
         capped = dict(capped)
-        capped["truncation"] = cuts
+        capped["truncation"] = {"limit_chars": result_caps.QUERY_FIELD_CHAR_LIMIT, "fields": cuts}
     return capped
 
 
@@ -410,7 +412,8 @@ def _finish(ctx: Ctx, mode: str, page: list[tuple[list[Any], dict[str, Any]]], m
         else:
             hi = mid - 1
     if lo == 0:
-        return result_caps.response_too_large_error()
+        # 오류 모양은 이 도구의 다른 오류와 같다(13절).
+        return {"error": "response_too_large", "detail": "one row does not fit the response budget"}
     return build(lo, True)
 
 
@@ -458,8 +461,9 @@ def _as_of_coords(ctx: Ctx) -> None:
         ctx.window = coords.build_window(valid, zones)
         return
     if valid.given_window is not None and "*" not in valid.given_window:
-        expand = ctx.args.get("expand") == "content_edges"
-        zones = _zones_sql(ctx, source_keys=not expand, logical_ids=not expand)
+        # 직접 읽는 결과 단위의 시간대만 미리 본다. 확장 도착은 판정할 때 본다(_judge_unit). 읽지 않는 관할의
+        # 시간대를 요구하지 않는다(5.3절 3번).
+        zones = _zones_sql(ctx, source_keys=True, logical_ids=True)
         if "" in zones:
             raise ReadError("valid_window_zone_missing", "a result unit has no time zone")
         coords.build_window(valid, zones)
@@ -625,6 +629,8 @@ def _target(ctx: Ctx, logical_id: str) -> str | None:
 
 
 def _units_of(ctx: Ctx, logical_id: str, *, source_keys: bool) -> list[str]:
+    """직접 지정과 확장 도착의 결과 단위(6.4절). ``B``까지 기록된 판본의 관할이다. ``B``에 열린 상태가
+    없는(철회된) 판본만 가진 관할도 들고, 그 단위는 ``not_recorded``로 판정된다."""
     c = ctx.reader.collate
     t = ctx.reader.table
     params = ctx.p(l=logical_id)
@@ -633,8 +639,7 @@ def _units_of(ctx: Ctx, logical_id: str, *, source_keys: bool) -> list[str]:
         f"SELECT v.jurisdiction FROM {t('versions')} v WHERE v.logical_id = :l "
         "AND v.first_recorded_seq <= :b AND "
         + _scope_sql(ctx, source_keys=source_keys, logical_ids=False)
-        + f" AND EXISTS (SELECT 1 FROM {t('version_states')} us WHERE us.version_id = v.version_id AND "
-        + open_at("us") + f") GROUP BY v.jurisdiction ORDER BY v.jurisdiction{c}", params)
+        + f" GROUP BY v.jurisdiction ORDER BY v.jurisdiction{c}", params)
     return [str(x[0]) for x in rows]
 
 
@@ -1026,6 +1031,9 @@ def _timeline(ctx: Ctx, first: bool) -> dict[str, Any]:
             if ctx.rng is not None:
                 a0, a1 = _interval(ax, rec)
                 item["range_match"] = judge.range_match(a0, a1, ctx.rng[0], ctx.rng[1])
+                if item["range_match"] == judge.INDETERMINATE:
+                    # 7.3절. 한 순간 구간(값 시작, 기록 시각)은 부분 교차가 없다.
+                    item["range_match_reason"] = "coarse_value" if ax.name == "event" else "uncertain_boundary"
             page.append((key, _cap_row(item)))
         last = None
     return _finish(ctx, "timeline", page, False)

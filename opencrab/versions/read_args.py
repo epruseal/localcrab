@@ -16,7 +16,7 @@ MODES = ("as_of", "history", "timeline")
 AXES = ("event", "valid_from", "recorded")
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 1000
-# 정규화한 요청의 직렬화 길이 상한(5.1절). 전체 IANA 시간대를 담은 valid_window를 다시 보낼 수 있어야 하고,
+# 정규화한 요청의 UTF-8 바이트 상한(5.1절). 전체 IANA 시간대를 담은 valid_window를 다시 보낼 수 있어야 하고,
 # 응답 예산에서 가장 큰 공통 필드, 커서, 행 하나를 뺀 값보다 작아야 한다. 시험이 두 조건을 고정한다(Q-T23).
 REQUEST_CHAR_LIMIT = 131_072
 
@@ -47,11 +47,76 @@ def _limit(value: Any) -> int:
 
 
 def _strings(name: str, value: Any) -> list[str] | None:
+    """집합 인자. 빈 목록은 뜻이 갈리므로(전체 또는 없음) 받지 않는다. NUL 문자는 두 백엔드가 다르게
+    다루므로 받지 않는다."""
     if value is None:
         return None
-    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
-        raise ReadError("invalid_argument", f"{name} must be a list of non-empty strings")
+    if (not isinstance(value, list) or not value
+            or not all(isinstance(v, str) and v and "\x00" not in v for v in value)):
+        raise ReadError("invalid_argument", f"{name} must be a non-empty list of non-empty strings without NUL")
     return sorted(set(value), key=lambda v: v.encode("utf-8"))
+
+
+def request_bytes(args: dict[str, Any]) -> int:
+    """요청 크기(5.1절). 커서와 같은 정규 JSON의 UTF-8 바이트 수다. 응답 예산도 바이트로 잰다."""
+    return len(vcursor.canonical(args).encode("utf-8"))
+
+
+def _bad_cursor() -> ReadError:
+    return ReadError("invalid_cursor", "the cursor is malformed")
+
+
+def _str(v: Any) -> bool:
+    return isinstance(v, str)
+
+
+def _int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _last_ok(mode: str, args: dict[str, Any], last: list[Any]) -> bool:
+    """커서의 마지막 행 키가 그 모드의 행 키 모양인지 본다(6.3절, 7.2절, 8절)."""
+    if mode == "history":
+        return (len(last) in (3, 5) and _int(last[0]) and _str(last[1]) and _int(last[2])
+                and (len(last) == 3 or (_str(last[3]) and _int(last[4]))))
+    if mode == "timeline":
+        if last[0] == "unknown":
+            return args["axis"] != "recorded" and len(last) == 2 and _str(last[1])
+        nk = 1 if args["axis"] == "recorded" else 2
+        return (last[0] == "known" and len(last) == nk + 2 and all(_int(x) for x in last[1:-1])
+                and _str(last[-1]))
+    # as_of: [logical_id, jurisdiction, 꼬리]
+    if len(last) < 3 or not _str(last[0]) or not (last[1] is None or _str(last[1])):
+        return False
+    tail = last[2:]
+    if tail == [0]:
+        return True
+    if tail[0] == 1:
+        return len(tail) == 4 and _str(tail[1]) and _str(tail[2]) and _int(tail[3])
+    if tail[0] != 2 or len(tail) < 3 or not _str(tail[1]):
+        return False
+    rest = tail[2:]
+    if rest == [0]:
+        return True
+    if rest[0] == 1:
+        return len(rest) == 3 and _str(rest[1]) and _int(rest[2])
+    return (rest[0] == 2 and len(rest) == 4 and _str(rest[1]) and _str(rest[2])
+            and (rest[3] is None or _str(rest[3])))
+
+
+def _cursor_request(token: Any, limit: int) -> Request:
+    """커서를 읽고 저장소를 열기 전에 모양을 모두 검사한다(9.1절). 깨진 커서는 ``invalid_cursor``다."""
+    cur = vcursor.decode(token)
+    args = cur["args"]
+    if "cursor" in args or "limit" in args or args.get("mode") != cur["mode"]:
+        raise _bad_cursor()
+    try:
+        again = normalize(dict(args))
+    except ReadError as exc:
+        raise _bad_cursor() from exc
+    if again.args != args or not _last_ok(cur["mode"], args, cur["last"]):
+        raise _bad_cursor()
+    return Request(args={}, limit=limit, cursor=cur)
 
 
 def normalize(raw: dict[str, Any]) -> Request:
@@ -65,7 +130,7 @@ def normalize(raw: dict[str, Any]) -> Request:
         token = given.pop("cursor")
         if given:
             raise ReadError("cursor_with_arguments", "a cursor takes only limit")
-        return Request(args={}, limit=limit, cursor=vcursor.decode(token))
+        return _cursor_request(token, limit)
     mode = given.pop("mode", None)
     if mode is None:
         raise ReadError("mode_required", "mode is required")
@@ -127,6 +192,6 @@ def normalize(raw: dict[str, Any]) -> Request:
         if given["expand"] not in ("none", "content_edges"):
             raise ReadError("invalid_argument", "expand must be none or content_edges")
         args["expand"] = given["expand"]
-    if len(vcursor.canonical(args)) > REQUEST_CHAR_LIMIT:
+    if request_bytes(args) > REQUEST_CHAR_LIMIT:
         raise ReadError("request_too_large", "the request is too large")
     return Request(args=args, limit=limit)

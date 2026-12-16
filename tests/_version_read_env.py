@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from opencrab.auth import Principal, principal_scope
 from opencrab.versions import coords
 from tests._version_env import VersionEnv
@@ -21,13 +23,40 @@ def fix_clock(monkeypatch, us: int = FIXED_NOW_US) -> None:
 
 
 class ReadEnv(VersionEnv):
+    """쓰기는 늘 SQLite에 한다. ``mirror``가 있으면 읽기는 PostgreSQL 대역에서 한다.
+
+    PostgreSQL 백엔드는 호출마다 SQLite 상태를 대역으로 옮긴 뒤 읽는다(트랜잭션 하나로 옮기므로 읽는 쪽은
+    쓰기 전이나 뒤 하나만 본다). 읽기 도중 주입한 쓰기는 ``synced()``로 옮긴다.
+    """
+
+    mirror: Any = None
+
     def __init__(self, d, monkeypatch, **kw: Any) -> None:
         super().__init__(d, monkeypatch, **kw)
         self.monkeypatch = monkeypatch
         fix_clock(monkeypatch)
 
+    @property
+    def backend(self) -> str:
+        return "sqlite" if self.mirror is None else "postgres"
+
     def context(self) -> dict[str, Any]:
+        if self.mirror is not None:
+            self.mirror.sync()
+            return self.mirror.context()
         return {"neo4j": self.graph, "mongo": self.docs, "chroma": self.vec, "sql": self.sql}
+
+    def synced(self) -> None:
+        """읽기 도중 SQLite에 주입한 쓰기를 PostgreSQL 대역에 따로 커밋한다."""
+        if self.mirror is not None:
+            self.mirror.sync()
+
+    def shutdown(self) -> None:
+        """대역 스키마와 저장소를 닫는다. ``close()``는 ``reopen()``이 쓰므로 대역을 남긴다."""
+        if self.mirror is not None:
+            self.mirror.close()
+            self.mirror = None
+        self.close()
 
     def call(self, principal: Principal | None = None, **args: Any) -> dict[str, Any]:
         from opencrab.mcp import tools
@@ -43,6 +72,23 @@ class ReadEnv(VersionEnv):
             pages.append(self.call(principal, cursor=pages[-1]["next_cursor"], limit=limit))
         rows = [row for p in pages if "error" not in p for row in p["items"]]
         return rows, pages
+
+
+def backend_params() -> list[Any]:
+    """두 백엔드 매개변수. PostgreSQL은 ``OPENCRAB_PG_TEST_URL``이 있을 때만 돈다(Q-T12)."""
+    from tests._version_read_pg import PG_URL
+
+    return [pytest.param("sqlite"),
+            pytest.param("postgres", marks=pytest.mark.skipif(not PG_URL, reason="OPENCRAB_PG_TEST_URL not set"))]
+
+
+def open_env(tmp_path, monkeypatch, backend: str) -> ReadEnv:
+    env = ReadEnv(tmp_path / "store", monkeypatch)
+    if backend == "postgres":
+        from tests._version_read_pg import PgMirror
+
+        env.mirror = PgMirror(env, incarnation=True)
+    return env
 
 
 def ver(env: VersionEnv, out: dict[str, Any], i: int = 0) -> str:

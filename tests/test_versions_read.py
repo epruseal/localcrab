@@ -11,20 +11,21 @@ import pytest
 
 from opencrab.versions import coords
 from tests import _version_read_cases as cases
-from tests._version_env import law_item
-from tests._version_read_env import FIXED_NOW_US, ReadEnv
+from tests._version_env import OTHER, event_item, law_item
+from tests._version_read_env import FIXED_NOW_US, backend_params, open_env
 
 
 def nosync() -> None:
     return None
 
 
-@pytest.fixture
-def env(tmp_path, monkeypatch):
-    e = ReadEnv(tmp_path / "store", monkeypatch)
+@pytest.fixture(params=backend_params())
+def env(request, tmp_path, monkeypatch):
+    """두 백엔드(Q-T12). 쓰기는 SQLite에 하고 PostgreSQL 백엔드는 대역으로 옮겨 읽는다."""
+    e = open_env(tmp_path, monkeypatch, request.param)
     yield e
     assert e.violations() == {}
-    e.close()
+    e.shutdown()
 
 
 def run(env, case):
@@ -394,3 +395,96 @@ def test_qt22_nonexistent_and_ambiguous_midnight(env, zone, value, error):
     cases.rec(env, nosync, cases.zone_item("law:Z:9", zone, version_key="a", valid_from="2010-01-01T00:00:00Z"))
     assert env.call(mode="as_of", valid_at=value)["error"] == error
     assert env.call(mode="timeline", axis="valid_from", range={"from": value, "time_zone": zone})["error"] == error
+
+
+# ---------------------------------------------------------------------------
+# 구현 판정 지적의 재현 시험
+# ---------------------------------------------------------------------------
+
+
+def test_withdrawn_jurisdiction_is_not_recorded_on_direct_and_absent_from_list(env):
+    """6.4절. 철회된 판본만 가진 관할은 목록에서 빠지고 직접 지정이면 그 관할의 ``not_recorded``다."""
+    cases.rec(env, nosync, law_item("law:W:1", "a", jurisdiction="KR"), law_item("law:W:1", "a", jurisdiction="US"))
+    kr = env.scalar("SELECT version_id FROM versions WHERE logical_id = 'law:W:1' AND jurisdiction = 'KR'")
+    cases.rec(env, nosync, cases.retract(law_item("law:W:1", "a", jurisdiction="KR"), cases.expected(env, kr)))
+    direct = env.call(mode="as_of", logical_ids=["law:W:1"])
+    assert [(r["jurisdiction"], r["status"]) for r in direct["items"] if r["row"] == "unit"] == [
+        ("KR", "not_recorded"), ("US", "selected")]
+    assert direct["total"] == 2
+    listed = env.call(mode="as_of")
+    assert [(r["jurisdiction"], r["status"]) for r in listed["items"] if r["row"] == "unit"] == [("US", "selected")]
+    assert listed["total"] == 1
+
+
+def test_query_start_time_is_fixed_before_scope(env, monkeypatch):
+    """5.3절 1번. 질의 시작 시각은 트랜잭션을 연 뒤 다른 조회보다 먼저 정한다."""
+    from opencrab.versions import read_tx
+
+    cases.rec(env, nosync, law_item("law:T:1", "a", valid_from="2030-01-01T00:00:01Z"))
+    clock = [FIXED_NOW_US]
+    monkeypatch.setattr(coords, "now_us", lambda: clock[0])
+
+    def tick(name):
+        if name == "scope":
+            clock[0] += 2_000_000
+
+    read_tx.phase_hook = tick
+    try:
+        resp = env.call(mode="as_of")
+    finally:
+        read_tx.phase_hook = None
+    assert resp["query_started_at"] == "2030-01-01T00:00:00.000000Z"
+    assert status(resp, "law:T:1") == "not_yet_effective"
+
+
+def test_calendar_edges_round_trip(env):
+    """연도 네 자리 출력과 달력 범위. 응답의 valid_window를 다시 주면 같은 결과다."""
+    cases.rec(env, nosync, law_item("law:Y:1", "a", valid_from={"kind": "unbounded"}))
+    old = env.call(mode="as_of", valid_at="0999-12-31T10:00:00Z")
+    assert old["valid_at"]["at"] == "0999-12-31T10:00:00.000000Z"
+    assert old["valid_window"]["*"]["from"] == "0999-12-31T10:00:00.000000Z"
+    again = env.call(mode="as_of", valid_window=old["valid_window"])
+    assert "error" not in again and again["items"] == old["items"]
+
+
+def test_expand_needs_only_zones_it_reads(env):
+    """5.3절 3번. 읽지 않는 관할의 시간대는 valid_window에 없어도 된다."""
+    cases.rec(env, nosync, cases.zone_item("law:Z:1", "Asia/Seoul", version_key="a", valid_from="2026-03-01"),
+              cases.zone_item("law:Z:2", "America/New_York", version_key="a", valid_from="2026-03-01",
+                              jurisdiction="US-NY"))
+    seoul = {"Asia/Seoul": {"from": "2026-03-31T15:00:00.000000Z", "to": "2026-04-01T15:00:00.000000Z"}}
+    plain = env.call(mode="as_of", logical_ids=["law:Z:1"], valid_window=seoul)
+    expanded = env.call(mode="as_of", logical_ids=["law:Z:1"], valid_window=seoul, expand="content_edges")
+    assert "error" not in plain and "error" not in expanded, expanded
+    assert expanded["items"] == plain["items"]
+    # 목록은 두 관할을 모두 읽으므로 없는 시간대를 거부한다.
+    assert env.call(mode="as_of", valid_window=seoul)["error"] == "valid_window_zone_missing"
+
+
+def test_range_match_reasons_and_open_boundary(env):
+    """7.3절. 부분 교차의 사유와 반열린 구간의 끝."""
+    cases.rec(env, nosync, event_item("coarse", event_at="2026-03-01T09:59Z", body="c"),
+              law_item("law:U:1", "a", valid_from={"kind": "uncertain", "lo": "2026-03-01", "hi": "2026-04-01"}))
+    part = env.call(mode="timeline", axis="event", range={"from": "2026-03-01T09:59:30Z"})
+    assert [(r["range_match"], r.get("range_match_reason")) for r in part["items"]] == [
+        ("indeterminate", "coarse_value")]
+    edge = env.call(mode="timeline", axis="event", range={"from": "2026-03-01T10:00:00Z"})
+    assert edge["items"] == [] and edge["total"] == 0
+    inside = env.call(mode="timeline", axis="event", range={"from": "2026-03-01T09:59:00Z"})
+    assert [(r["range_match"], r.get("range_match_reason")) for r in inside["items"]] == [("definite", None)]
+    unc = env.call(mode="timeline", axis="valid_from", range={"from": "2026-03-15T00:00:00Z"})
+    assert [(r["range_match"], r.get("range_match_reason")) for r in unc["items"]] == [
+        ("indeterminate", "uncertain_boundary")]
+
+
+def test_pack_not_ready_is_out_of_scope(env):
+    """5.4절. 준비가 끝나지 않은 팩은 읽기 범위 밖이다."""
+    cases.rec(env, nosync, law_item("law:R:1", "a"))
+    env.record(cases.batch(law_item("law:R:2", "a"), pack=OTHER))
+    assert env.call(mode="as_of")["total"] == 2
+    with env.shared.unit_of_work() as conn:
+        conn.execute("UPDATE packs SET status = 'partial' WHERE pack_id = ?", (OTHER,))
+    resp = env.call(mode="as_of")
+    assert resp["total"] == 1 and {r["logical_id"] for r in resp["items"]} == {"law:R:1"}
+    direct = env.call(mode="as_of", logical_ids=["law:R:2"])
+    assert [r["status"] for r in direct["items"]] == ["not_found"]

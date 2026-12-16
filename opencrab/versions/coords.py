@@ -66,8 +66,22 @@ def _server_now_us() -> int:
 now_us: Callable[[], int] = _server_now_us
 
 
+# 응답이 낼 수 있는 UTC 순간의 범위(0001-01-01T00:00:00Z ~ 9999-12-31T23:59:59.999999Z).
+MIN_US = -62_135_596_800_000_000
+MAX_US = 253_402_300_799_999_999
+
+
 def iso(us: int) -> str:
-    return (_EPOCH + timedelta(microseconds=us)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    """UTC 마이크로초를 응답 형식으로 바꾼다. 연도는 늘 네 자리다(``strftime``은 플랫폼마다 다르다)."""
+    dt = _EPOCH + timedelta(microseconds=us)
+    return (f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}."
+            f"{dt.microsecond:06d}Z")
+
+
+def _bounded(*values: int) -> None:
+    """달력 범위 밖의 순간은 응답 형식으로 낼 수 없으므로 입력 오류다."""
+    if any(not MIN_US <= v <= MAX_US for v in values):
+        raise ReadError("invalid_time_value", "time value is out of the calendar range")
 
 
 def _wrap(exc: VersionWriteError) -> ReadError:
@@ -99,11 +113,14 @@ def instant_us(p: tv.Parsed) -> tuple[int, int]:
         raise ReadError("invalid_time_value", "a date value is not an instant")
     if p.offset is None:
         raise ReadError("time_zone_required", "a date-time needs an offset")
-    dt = p.naive.replace(tzinfo=UTC) - _offset(p.offset)
     try:
+        dt = p.naive.replace(tzinfo=UTC) - _offset(p.offset)
         us = tv._checked_us(dt, None)
     except VersionWriteError as exc:
         raise _wrap(exc) from exc
+    except (OverflowError, ValueError) as exc:
+        raise ReadError("invalid_time_value", "time value is out of the calendar range") from exc
+    _bounded(us, us + _UNIT[p.precision])
     return us, us + _UNIT[p.precision]
 
 
@@ -118,11 +135,13 @@ def local_start_us(naive: datetime, zone_name: str) -> int:
     """관할 시간대의 현지 일시 하나를 UTC로 바꾼다. 겹치거나 없는 시각은 거부한다(#808 계약 7.3절)."""
     tz = _zones.get(zone_name)
     try:
-        return tv._checked_us(tv.resolve_local(naive, tz), None)  # type: ignore[arg-type]
+        us = tv._checked_us(tv.resolve_local(naive, tz), None)  # type: ignore[arg-type]
     except VersionWriteError as exc:
         raise _wrap(exc) from exc
     except (OverflowError, ValueError) as exc:
         raise ReadError("invalid_time_value", "time value is out of range") from exc
+    _bounded(us)
+    return us
 
 
 def date_window(p: tv.Parsed, zone_name: str) -> tuple[int, int]:
