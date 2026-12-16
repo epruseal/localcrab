@@ -4149,8 +4149,12 @@ def _chunk_row(chunk_id, text, **metadata):
 
 def _write_jsonl_chunks_tmp(rows):
     """`load_chunks_incremental` 용 임시 chunks.jsonl — `_chunk_row` 로 지은 행들을 쓴다."""
+    import atexit
+    import shutil
     import tempfile
     d = pathlib.Path(tempfile.mkdtemp(prefix="vecmeta_"))
+    # 시험 프로세스가 끝날 때 지운다. 예전에는 실행마다 임시 폴더가 남았다.
+    atexit.register(shutil.rmtree, d, True)
     f = d / "chunks.jsonl"
     return _write_jsonl(f, rows)
 
