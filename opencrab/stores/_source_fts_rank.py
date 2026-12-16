@@ -135,9 +135,10 @@ class ScopeCache:
     store read before its snapshot and confirmed after the first read in it
     (the #667 rule). The rule holds only when that first read takes the latest
     snapshot, so the store ranks on a connection without other open
-    statements (``LocalSQLDocStore._fts_read_conn``). A snapshot older than the current generation gets
-    nothing, so a slow query cannot replace a newer generation. The cache keeps
-    the ``max_entries`` most recently used values of the current generation.
+    statements (``LocalSQLDocStore._fts_read_conn``). A snapshot older than
+    the current generation gets nothing, so a slow query cannot replace a newer
+    generation. The cache keeps the ``max_entries`` most recently used values
+    of the current generation.
     """
 
     def __init__(self, max_entries: int = 8) -> None:

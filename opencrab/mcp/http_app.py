@@ -287,7 +287,8 @@ def _batch_is_modern(request: Request, body: list[Any]) -> bool:
 # fixed so the number of threads is fixed. The SQLite stores keep one
 # connection per thread in `_all_conns` and do not close the connections of
 # threads that have ended, so a fixed set of threads caps the connection
-# count. One write thread runs the MCP write calls one after another. The auth
+# count. The SQLite document store also keeps one FTS read connection per
+# thread that searched (#814). That connection closes when its thread ends. One write thread runs the MCP write calls one after another. The auth
 # worker (below, #580) is one thread too and lives in the same table.
 #
 # The pools belong to the PROCESS, not to a router. The gateway builds one app

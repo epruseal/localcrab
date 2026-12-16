@@ -40,12 +40,16 @@ _STORE_LOGGER = "opencrab.stores.local_sql_doc_store"
 @pytest.fixture(autouse=True)
 def _no_recompute(request, caplog):
     """Lead ruling: the one recompute is for a defect. No normal path may reach it.
-    Only the two tests that force a pack mismatch may log it."""
+    Only the two tests that force a pack mismatch may log it.
+
+    ``caplog.records`` in the teardown holds the teardown records only, so the
+    check reads the records of the setup and the call phases."""
     caplog.set_level("WARNING", logger=_STORE_LOGGER)
     yield
     if "pack_mismatch" in request.node.name:
         return
-    assert not [r for r in caplog.records if "recompute" in r.getMessage()]
+    logged = caplog.get_records("setup") + caplog.get_records("call")
+    assert not [r for r in logged if "recompute" in r.getMessage()]
 
 
 def _store(path) -> LocalSQLDocStore:
@@ -553,6 +557,41 @@ def test_the_read_connection_of_an_ended_thread_closes(tmp_path):
     store.close()
 
 
+def test_a_commit_between_the_token_read_and_the_snapshot_opens_no_cache(tmp_path, monkeypatch):
+    """The #667 rule: the store reads the token before BEGIN and confirms it after the
+    first read. A commit in between gives a snapshot newer than the token. The search
+    must not store that row map under the old token, because another search that holds
+    the old snapshot could then read it."""
+    path = tmp_path / "doc.db"
+    store = _store(path)
+    _fill(store, [("a", "alpha beta", {"pack_id": "pa"})])
+    if store._fts_scope_cache is None:
+        pytest.skip("no data_version token source")
+    writer = _store(path)
+    token_source = store._bm25_token
+    real_read = token_source.read
+    calls = []
+
+    def read_then_commit():
+        got = real_read()
+        calls.append(got)
+        if len(calls) == 1:
+            writer.upsert_source("b", "alpha alpha", {"pack_id": "pa"})
+        return got
+
+    monkeypatch.setattr(token_source, "read", read_then_commit)
+    got = store.keyword_search("alpha", pack_ids=["pa"])
+    assert sorted(h["source_id"] for h in got) == ["a", "b"]
+    assert len(calls) >= 2 and calls[0][0] != calls[-1][0]
+    assert store._fts_scope_cache.counts["stores"] == 0
+    monkeypatch.undo()
+    assert sorted(h["source_id"] for h in store.keyword_search("alpha", pack_ids=["pa"])) == \
+        ["a", "b"]
+    assert store._fts_scope_cache.counts["stores"] > 0
+    writer.close()
+    store.close()
+
+
 def test_the_read_connection_holds_no_snapshot_or_lock_between_searches(tmp_path):
     """After a search, also one that raised, the read connection has no open read
     transaction: a TRUNCATE checkpoint and a writer from another connection go through."""
@@ -576,11 +615,15 @@ def test_the_read_connection_holds_no_snapshot_or_lock_between_searches(tmp_path
             other.close()
 
     assert_free()
+    # The first row fails, so the row map scan stops with rows left. The check
+    # holds the exception, whose frames keep the scan cursor alive unless the
+    # store closes it.
     with store._tx() as conn:
         conn.execute("DELETE FROM doc_sources_fts_docsize WHERE id = "
-                     "(SELECT max(id) FROM doc_sources_fts_docsize)")
-    with pytest.raises(RuntimeError, match="docsize"):
+                     "(SELECT min(id) FROM doc_sources_fts_docsize)")
+    with pytest.raises(RuntimeError, match="docsize") as excinfo:
         store.keyword_search("alpha", pack_ids=["pa"])
+    assert excinfo.value.__traceback__ is not None
     assert_free()
     store.close()
 
