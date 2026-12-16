@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+import time
 from datetime import timedelta, tzinfo
 from pathlib import Path
 
@@ -28,7 +29,7 @@ from tests.test_factory_single_file import _DIM, _write_ledger_state
 from tests.test_factory_single_file import (
     _fresh_single_registry as single_registry,  # noqa: F401  (autouse 고정물)
 )
-from tests.test_single_backup import _backup
+from tests.test_single_backup import _backup, _leave_wal_frames
 from tests.test_single_restore import _HOLD_CODE, _restore, _snapshot, _temps
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -196,6 +197,27 @@ def test_it16_partial_schema_is_refused(world):
     assert report["ok"] is False and "partial_schema" in report["problems"]
 
 
+@pytest.mark.parametrize("command", ["install", "rotate"])
+def test_refusal_with_wal_frames_left_keeps_file_bytes(world, command):
+    """거부 검사는 읽기 전용 연결에서 한다. 남은 WAL 프레임이 거부 실행에서 본 파일로 반영되지 않는다."""
+    world.create_packs(PACK)
+    if command == "install":
+        world.open()
+        try:
+            world.seed_node("ver:stray")
+        finally:
+            world.close()
+    _leave_wal_frames(world.root)
+    wal = Path(f"{world.db}-wal")
+    assert wal.stat().st_size > 0
+    before = (_sha(world.db), _sha(wal))
+    call = admin.install_apply if command == "install" else admin.rotate_apply
+    with pytest.raises(admin.AdminError) as caught:
+        call(world.settings)
+    assert caught.value.error == ("reserved_ids_present" if command == "install" else "not_installed")
+    assert (_sha(world.db), _sha(wal)) == before
+
+
 @pytest.mark.parametrize("variant", ["unauthorized", "hard_link"])
 def test_binding_refusal_writes_nothing(world, variant):
     if variant == "unauthorized":
@@ -232,9 +254,12 @@ def test_it25_open_store_refuses_install_and_rotate(world):
     try:
         assert child.stdout.readline().strip() == "READY"
         before = _snapshot(world.root)
+        started = time.monotonic()
         with pytest.raises(admin.AdminError) as caught:
             admin.install_apply(world.settings)
         assert caught.value.error == "store_in_use"
+        # 수명 잠금은 기다리지 않는다(대기 0). write.lock의 대기(5초)보다 훨씬 빨리 거부된다.
+        assert time.monotonic() - started < 2.0
         assert _snapshot(world.root) == before
         # 계획과 검증은 읽기 전용이라 서비스가 도는 동안에도 된다(6.2절 2번).
         assert admin.install_plan(world.settings)["schema_state"] == "absent"
@@ -371,6 +396,7 @@ def test_it14_restore_rotates_epoch_and_keeps_digest_and_results(world, tmp_path
     assert {"unit", "evidence", "candidate", "edge"} <= set(res["row_kinds"]), res
     assert {"KR", "FR"} <= set(res["jurisdictions"]), res
     assert res["locators"] > 0 and res["pages"] > res["queries"]
+    assert res["locator_errors"] == {}, res
     live = _verify(world, as_user=world.user_id)
     assert live["digest"] == at_set["digest"] and live["results"] == at_set["results"]
     # 백업 뒤 쓰기. 복원은 이것을 없앤다.
@@ -401,38 +427,49 @@ def test_it14_restore_rotates_epoch_and_keeps_digest_and_results(world, tmp_path
     assert "error" not in fresh, fresh
 
 
-def _tamper(path: Path, variant: str) -> None:
+def _with_triggers_off(path: Path, change) -> None:
+    """보호 트리거와 외래 키 검사를 잠시 끄고 바꾼 뒤 같은 정의로 되돌린다(설치 상태는 installed로 남는다)."""
     conn = admin._connect_write(path)
     try:
-        # 보호 트리거를 잠시 빼고 행 하나만 바꾼 뒤 같은 정의로 되돌린다(설치 상태는 installed로 남는다).
+        conn.execute("PRAGMA foreign_keys=OFF")
         triggers = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall()
+        conn.execute("BEGIN")
         for name, _sql in triggers:
             conn.execute(f'DROP TRIGGER "{name}"')
+        change(conn)
+        for _name, sql in triggers:
+            conn.execute(sql)
+        conn.execute("COMMIT")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+
+
+def _tamper(path: Path, variant: str) -> None:
+    def change(conn: sqlite3.Connection) -> None:
         closed = ("(version_id, recorded_from_seq) IN (SELECT version_id, recorded_from_seq FROM version_states "
                   "WHERE recorded_to_seq IS NOT NULL)")
         body = conn.execute(f"SELECT source_id FROM state_evidence WHERE {closed} AND ordinal = 0").fetchone()[0]
         if variant == "vector":
             vt = admin.vec_tables(conn)[0]
             cur = conn.execute(f"UPDATE {vt} SET embedding = ? WHERE node_id = ?", ("[0.5, 0.5, 0.5, 0.5]", body))  # noqa: S608
-            assert cur.rowcount == 1
         elif variant == "integrity":
             cur = conn.execute("UPDATE doc_source_integrity SET source_integrity = NULL WHERE source_id = ?", (body,))
-            assert cur.rowcount == 1
         elif variant == "visibility":
-            conn.execute("UPDATE packs SET visibility = 'public' WHERE pack_id = ?", (PACK,))
+            cur = conn.execute("UPDATE packs SET visibility = 'public' WHERE pack_id = ?", (PACK,))
+        elif variant == "orphan_unit":
+            # 어느 논리 대상에도 이어지지 않는 판본 행. 팩을 주지 않은 digest는 판본 표 전부를 담아야 한다.
+            cur = conn.execute("INSERT INTO result_units VALUES ('law:orphan', 'KR', 'Asia/Seoul')")
         else:
             cur = conn.execute(f"UPDATE state_evidence SET length_bytes = 1, offset_bytes = 0 WHERE {closed}")
-            assert cur.rowcount >= 1
-        for _name, sql in triggers:
-            conn.execute(sql)
-        conn.commit()
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    finally:
-        conn.close()
+        assert cur.rowcount >= 1
+
+    _with_triggers_off(path, change)
 
 
 @pytest.mark.parametrize("variant,table", [("vector", "vectors"), ("integrity", "doc_source_integrity"),
-                                           ("visibility", "packs"), ("closed_evidence", "state_evidence")])
+                                           ("visibility", "packs"), ("closed_evidence", "state_evidence"),
+                                           ("orphan_unit", "result_units")])
 def test_it14_one_changed_row_changes_the_digest(world, tmp_path, variant, table):
     _installed(world)
     _unit_data(world)
@@ -448,8 +485,11 @@ def test_it14_one_changed_row_changes_the_digest(world, tmp_path, variant, table
     assert got["digest"]["sha256"] != base["digest"]["sha256"]
     changed = sorted(t for t, v in got["digest"]["tables"].items() if v != base["digest"]["tables"][t])
     assert changed == [table]
+    assert base["results"]["locator_errors"] == {}
     if variant in ("integrity", "closed_evidence"):
         assert got["results"]["sha256"] != base["results"]["sha256"]
+    if variant == "integrity":
+        assert got["results"]["locator_errors"].get("full_text_unavailable", 0) > 0
 
 
 _KILL_AFTER_S6 = (
@@ -501,6 +541,96 @@ def test_s2b_failure_publishes_nothing(world, tmp_path, monkeypatch):
     assert "S2b" in out
     assert _snapshot(world.root) == before
     assert _temps(world.root) == []
+
+
+def test_s2b_interrupt_leaves_no_temp_copy(world, tmp_path, monkeypatch):
+    _installed(world)
+    _unit_data(world)
+    set_dir = _backup(world.built, tmp_path / "bk").set_dir
+
+    def interrupt(path):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(admin, "rotate_staged_copy", interrupt)
+    before = _snapshot(world.root)
+    with pytest.raises(KeyboardInterrupt):
+        _restore(set_dir, world.settings, apply=True)
+    assert _temps(world.root) == []
+    assert _snapshot(world.root) == before
+
+
+# ---------------------------------------------------------------------------
+# verify의 경계 사례(구현 판정 지적 반영)
+# ---------------------------------------------------------------------------
+
+
+def test_verify_reads_whole_body_locators_that_start_with_a_multibyte_char(world):
+    _installed(world)
+    out = world.record(batch(law_item("law:K:1", "k", body="가나다 본문", chunks=["라마 조각"],
+                                      evidence=[{"purpose": "basis", "ordinal": 0},
+                                                {"purpose": "basis", "ordinal": 1}])))
+    assert out["items"][0]["result"] == "recorded", out
+    res = _verify(world, as_user=world.user_id)["results"]
+    assert res["locators"] > 0
+    assert res["locator_errors"] == {}, res
+
+
+def test_edge_to_a_revision_brings_in_the_arrival_target(world):
+    _installed(world)
+    d = world.record(batch(law_item("law:D:1", "d", body="target one")))
+    cid = d["items"][0]["content_id"]
+    s = world.record(batch(law_item("law:S:1", "s", body="source", edges=[{"relation": "cites", "to_id": cid}])))
+    assert s["items"][0]["result"] == "recorded", s
+    conn = admin.connect_read(world.db, immutable=False)
+    try:
+        assert conn.execute(admin._EDGE_ARRIVALS, ("law:S:1",)).fetchall() == [("law:D:1",)]
+    finally:
+        conn.close()
+
+
+def test_valid_points_stay_inside_the_queryable_calendar(world):
+    hi = admin._CALENDAR[1]
+    assert admin._valid_points({hi - 1}) == [hi - 2, hi - 1]
+    _installed(world)
+    out = world.record(batch(law_item("law:C:1", "c", valid_from="9999-12-31T23:59:59.999998Z", body="late")))
+    assert out["items"][0]["result"] == "recorded", out
+    res = _verify(world, as_user=world.user_id)["results"]
+    assert res["rows"] > 0
+
+
+@pytest.mark.parametrize("variant,column", [("other_space", "ontology_nodes.node_id"),
+                                            ("orphan_node", "graph_nodes.node_id")])
+def test_reserved_rows_outside_version_ownership_count_after_install(world, variant, column):
+    _installed(world)
+    _unit_data(world)
+    assert _verify(world)["reserved"]["row_ids_total"] == 0
+    cid = world.scalar("SELECT content_id FROM content_revisions ORDER BY content_id LIMIT 1")
+
+    def change(conn: sqlite3.Connection) -> None:
+        if variant == "other_space":
+            # 등록부 키는 (공간, id)다. 판본 노드와 같은 id라도 다른 공간의 행은 판본 소유가 아니다.
+            conn.execute("INSERT INTO ontology_nodes (space, node_type, node_id) VALUES ('extra', 'Document', ?)",
+                         (cid,))
+        else:
+            conn.execute("INSERT INTO graph_nodes (node_type, node_id, space_id, properties) "
+                         "VALUES ('Document', 'ver:orphan', 'resource', ?)", (json.dumps({"pack_id": PACK}),))
+
+    _with_triggers_off(world.db, change)
+    report = admin.verify_store(world.settings)
+    assert report["ok"] is False and "reserved_ids_present" in report["problems"]
+    assert report["reserved"]["row_ids"][column] == 1
+    with pytest.raises(admin.AdminError) as caught:
+        admin.install_apply(world.settings)
+    assert caught.value.error == "reserved_ids_present"
+
+
+def test_verify_file_refuses_a_file_with_wal_frames(world, tmp_path):
+    copy = tmp_path / "copy.db"
+    shutil.copy2(world.db, copy)
+    Path(f"{copy}-wal").write_bytes(b"x" * 32)
+    with pytest.raises(admin.AdminError) as caught:
+        admin.verify_store(world.settings, file=str(copy))
+    assert caught.value.error == "file_has_wal"
 
 
 # ---------------------------------------------------------------------------

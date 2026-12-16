@@ -16,9 +16,10 @@ import json
 import os
 import secrets
 import sqlite3
+import sys
 import types
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,11 @@ _METADATA_COLUMNS = (("doc_sources", "source_id", "metadata", "source"),
                      ("doc_nodes", "node_id", "properties", "node"))
 _OWNED_NODE = ("({c} IN (SELECT content_id FROM content_revisions) "
                "OR {c} IN (SELECT logical_id FROM logical_targets))")
+# (space, node_id)가 키인 표. 판본 소유 행은 판본 노드와 같은 공간의 행 하나뿐이다. 다른 공간의 같은 id는 센다.
+# 상관 부분 질의라 바깥 표의 열은 표 이름으로 한정한다(안쪽의 같은 이름 열로 풀리지 않게).
+_OWNED_SPACED_NODE = ("(" + _OWNED_NODE + " AND {t}.space = "
+                      "(SELECT g.space_id FROM graph_nodes g WHERE g.node_id = {c}))")
+_SPACED_TABLES = ("doc_nodes", "ontology_nodes")
 _OWNED_SOURCE = "{c} IN (SELECT source_id FROM content_sources)"
 _DROPPED_RESPONSE_KEYS = ("epoch", "query_started_at", "next_cursor")
 
@@ -159,11 +165,25 @@ def maintenance_locks(path: Path, purpose: str) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def _maintenance(settings: Any, purpose: str) -> Iterator[sqlite3.Connection]:
-    """결속 검사, 독점 잠금, 같은 파일 재확인, 쓰기 연결의 순서다(6.2절 4번)."""
+def _maintenance(settings: Any, purpose: str,
+                 refusal: Callable[[sqlite3.Connection], Any]) -> Iterator[sqlite3.Connection]:
+    """결속 검사, 독점 잠금, 같은 파일 재확인, 거부 검사, 쓰기 연결의 순서다(6.2절 4번).
+
+    거부 검사는 먼저 읽기 전용 연결에서 한다. 쓰기 연결은 닫힐 때 남은 WAL을 본 파일에 반영하므로, 거부되는
+    실행은 쓰기 연결을 열지 않아 파일 바이트를 바꾸지 않는다. 독점 잠금을 쥐고 있어 검사 뒤 상태가 바뀌지
+    않는다. 쓰기 트랜잭션 안에서 같은 검사를 한 번 더 한다.
+    """
     path, ident = _bound_identity(settings)
     with maintenance_locks(path, purpose):
         _require_same_file(path, ident)
+        ro = connect_read(path, immutable=False)
+        try:
+            ro.execute("BEGIN")
+            refusal(ro)
+        finally:
+            if ro.in_transaction:
+                ro.execute("ROLLBACK")
+            ro.close()
         conn = _connect_write(path)
         try:
             yield conn
@@ -214,6 +234,11 @@ def _json_text(col: str, key: str) -> str:
     return f"(CASE WHEN json_valid({col}) THEN json_extract({col}, '$.{key}') END)"
 
 
+def _qualified(table: str, col: str) -> str:
+    """실제 표면 ``표.열``, 부분 질의(별칭 없는 FROM 절)면 열 이름만."""
+    return f"{table}.{col}" if table.isidentifier() else col
+
+
 def reserved_counts(conn: sqlite3.Connection, *, owned: bool) -> dict[str, Any]:
     """예약 접두사 두 범위를 센다. ``owned``면 판본 표가 소유한 행을 뺀 일반 행만 센다."""
     tables = _tables(conn)
@@ -223,7 +248,7 @@ def reserved_counts(conn: sqlite3.Connection, *, owned: bool) -> dict[str, Any]:
     def count(table: str, col: str, owner: str, pack_expr: str) -> None:
         where = vschema.reserved_sql(col)
         if owned:
-            where += " AND NOT " + owner.format(c=col)
+            where += " AND NOT " + owner.format(c=_qualified(table, col), t=table)
         total = 0
         for pack, n in conn.execute(f"SELECT {pack_expr}, count(*) FROM {table} WHERE {where} GROUP BY 1"):  # noqa: S608
             row_packs["unknown" if pack is None else str(pack)] += int(n)
@@ -231,10 +256,11 @@ def reserved_counts(conn: sqlite3.Connection, *, owned: bool) -> dict[str, Any]:
         row_ids[f"{table}.{col}"] = total
 
     vecs = vec_tables(conn)
+    unchecked: list[str] = []
     for table, col in _NODE_ID_COLUMNS:
         if table in tables:
             pack = "NULL" if table == "ontology_nodes" else _json_text("properties", "pack_id")
-            count(table, col, _OWNED_NODE, pack)
+            count(table, col, _OWNED_SPACED_NODE if table in _SPACED_TABLES else _OWNED_NODE, pack)
     for table, col in _SOURCE_ID_COLUMNS:
         if table in tables:
             pack = _json_text("metadata", "pack_id") if table == "doc_sources" else "NULL"
@@ -254,7 +280,7 @@ def reserved_counts(conn: sqlite3.Connection, *, owned: bool) -> dict[str, Any]:
         node = _json_text(js, "node_id")
         where = f"{vschema.reserved_sql(node)}"
         if owned:
-            where += " AND NOT " + owner.format(c=id_col)
+            where += " AND NOT " + owner.format(c=_qualified(table, id_col), t=table)
         for pack, n in conn.execute(
             f"SELECT {_json_text(js, 'pack_id')}, count(*) FROM {table} WHERE {where} GROUP BY 1"  # noqa: S608
         ):
@@ -262,14 +288,20 @@ def reserved_counts(conn: sqlite3.Connection, *, owned: bool) -> dict[str, Any]:
 
     for table, id_col, js, kind in _METADATA_COLUMNS:
         if table in tables:
-            meta(table, id_col, js, _OWNED_SOURCE if kind == "source" else _OWNED_NODE)
+            owner = _OWNED_SOURCE if kind == "source" else (
+                _OWNED_SPACED_NODE if table in _SPACED_TABLES else _OWNED_NODE)
+            meta(table, id_col, js, owner)
     for vt in vecs:
         col = _vec_metadata_column(conn, vt)
         if col is not None:
             aux = f"(SELECT r.id AS id, a.{col} AS m FROM {vt}_rowids r LEFT JOIN {vt}_auxiliary a ON a.rowid = r.rowid)"
             meta(aux, "id", "m", _OWNED_SOURCE)
+        else:
+            # 메타데이터 보조 열을 찾지 못한 배치는 그 범위를 세지 못한다. 0으로 보이지 않게 이름을 낸다.
+            unchecked.append(vt)
     return {"row_ids": row_ids, "row_ids_total": sum(row_ids.values()),
-            "row_ids_by_pack": dict(sorted(row_packs.items())), "metadata_by_pack": dict(sorted(metadata.items())), "metadata_total": sum(metadata.values())}
+            "row_ids_by_pack": dict(sorted(row_packs.items())), "metadata_by_pack": dict(sorted(metadata.items())),
+            "metadata_total": sum(metadata.values()), "metadata_unchecked": unchecked}
 
 
 # ---------------------------------------------------------------------------
@@ -307,19 +339,25 @@ def install_plan(settings: Any) -> dict[str, Any]:
             "reserved": counts, "blocked": blocked}
 
 
+def _install_refusal(conn: sqlite3.Connection) -> tuple[bool, dict[str, Any]]:
+    """설치 거부 검사. (이미 설치됨, 예약 접두사 계수)를 돌려준다."""
+    _require_layout(conn)
+    state = vschema.schema_state(conn)
+    if state == vschema.VersionSchemaState.PARTIAL:
+        raise AdminError("unexpected_object", "version objects exist but differ from the expected list")
+    installed = state == vschema.VersionSchemaState.INSTALLED
+    counts = reserved_counts(conn, owned=installed)
+    if counts["row_ids_total"]:
+        raise AdminError("reserved_ids_present", "rows with reserved id prefixes exist", reserved=counts)
+    return installed, counts
+
+
 def install_apply(settings: Any) -> dict[str, Any]:
     """설치(6.2절 4번). 예약 행 id가 0일 때만 같은 트랜잭션에서 판본 객체와 ``record_clock``을 만든다."""
-    with _maintenance(settings, "versions install") as conn:
-        _require_layout(conn)
+    with _maintenance(settings, "versions install", _install_refusal) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            state = vschema.schema_state(conn)
-            if state == vschema.VersionSchemaState.PARTIAL:
-                raise AdminError("unexpected_object", "version objects exist but differ from the expected list")
-            installed = state == vschema.VersionSchemaState.INSTALLED
-            counts = reserved_counts(conn, owned=installed)
-            if counts["row_ids_total"]:
-                raise AdminError("reserved_ids_present", "rows with reserved id prefixes exist", reserved=counts)
+            installed, counts = _install_refusal(conn)
             # 설치된 파일에서도 부른다. 지금은 바꾸는 것이 없고, 내부 설치 함수가 나중에 더할 배치 항목
             # (예: #843의 ``packs.member_gen``)을 같은 명령의 재실행이 채운다.
             vschema.install(conn)
@@ -367,16 +405,20 @@ def rotate_plan(settings: Any) -> dict[str, Any]:
     return {"mode": "plan", "schema_state": state, "would_rotate": state == vschema.VersionSchemaState.INSTALLED}
 
 
+def _rotate_refusal(conn: sqlite3.Connection) -> None:
+    state = vschema.schema_state(conn)
+    if state == vschema.VersionSchemaState.ABSENT:
+        raise AdminError("not_installed", "the store has no version tables")
+    if state == vschema.VersionSchemaState.PARTIAL:
+        raise AdminError("unexpected_object", "version objects exist but differ from the expected list")
+
+
 def rotate_apply(settings: Any) -> dict[str, Any]:
     """설치된 파일의 ``epoch``를 바꾼다. 쓰기 가능한 사본을 서비스에 붙이기 전에 쓴다(8.2절 끝 문단)."""
-    with _maintenance(settings, "versions rotate-epoch") as conn:
+    with _maintenance(settings, "versions rotate-epoch", _rotate_refusal) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            state = vschema.schema_state(conn)
-            if state == vschema.VersionSchemaState.ABSENT:
-                raise AdminError("not_installed", "the store has no version tables")
-            if state == vschema.VersionSchemaState.PARTIAL:
-                raise AdminError("unexpected_object", "version objects exist but differ from the expected list")
+            _rotate_refusal(conn)
             new = rotate_epoch(conn)
             conn.execute("COMMIT")
         except BaseException:
@@ -468,17 +510,27 @@ def digest(conn: sqlite3.Connection, vector_table: str | None, pack: str | None 
     pv, pt, rev, src, params = _scope(pack)
     tgt = f"SELECT t.logical_id FROM logical_targets t WHERE {pt}"
     vids = f"SELECT v.version_id FROM versions v WHERE {pv}"
+    # 팩을 주지 않으면 판본 표는 거르지 않고 전부 넣는다. 어느 팩에도 이어지지 않는 행도 digest에 든다.
+    whole = pack is None
+    if whole:
+        rev = "SELECT content_id FROM content_revisions"
+        src = "SELECT cs.source_id FROM content_sources cs"
+
+    def scoped(cond: str) -> str:
+        return "" if whole else f"WHERE {cond}"
+
     queries = {
         "record_tx": "SELECT * FROM record_tx ORDER BY seq",
         "record_clock": "SELECT last_seq, last_recorded_us FROM record_clock ORDER BY id",
-        "logical_targets": f"SELECT * FROM logical_targets t WHERE {pt} ORDER BY logical_id",
-        "result_units": f"SELECT * FROM result_units WHERE logical_id IN ({tgt}) ORDER BY logical_id, jurisdiction",
-        "versions": f"SELECT * FROM versions v WHERE {pv} ORDER BY version_id",
-        "content_revisions": f"SELECT * FROM content_revisions WHERE content_id IN ({rev}) ORDER BY content_id",
-        "content_sources": f"SELECT * FROM content_sources WHERE content_id IN ({rev}) ORDER BY content_id, ordinal",
-        "version_states": f"SELECT * FROM version_states WHERE version_id IN ({vids}) "
+        "logical_targets": f"SELECT * FROM logical_targets t {scoped(pt)} ORDER BY logical_id",
+        "result_units": f"SELECT * FROM result_units {scoped(f'logical_id IN ({tgt})')} ORDER BY logical_id, jurisdiction",
+        "versions": f"SELECT * FROM versions v {scoped(pv)} ORDER BY version_id",
+        "content_revisions": f"SELECT * FROM content_revisions {scoped(f'content_id IN ({rev})')} ORDER BY content_id",
+        "content_sources": f"SELECT * FROM content_sources {scoped(f'content_id IN ({rev})')} "
+                           "ORDER BY content_id, ordinal",
+        "version_states": f"SELECT * FROM version_states {scoped(f'version_id IN ({vids})')} "
                           "ORDER BY version_id, recorded_from_seq",
-        "state_evidence": f"SELECT * FROM state_evidence WHERE version_id IN ({vids}) "
+        "state_evidence": f"SELECT * FROM state_evidence {scoped(f'version_id IN ({vids})')} "
                           "ORDER BY version_id, recorded_from_seq, purpose, ordinal",
         "graph_nodes": f"SELECT * FROM graph_nodes WHERE node_id IN ({tgt}) OR node_id IN ({rev}) ORDER BY node_id",
         "graph_edges": f"SELECT * FROM graph_edges WHERE from_id IN ({rev}) ORDER BY from_id, relation, to_id",
@@ -598,16 +650,23 @@ class _GraphShim:
 _CALENDAR = (-62135596800000000, 253402300799999999)  # 0001-01-01 ~ 9999-12-31
 # 유효 경계가 없는 대상(예: never_effective)도 결과를 내도록 넓은 고정 구간 하나를 더 묻는다.
 _DEFAULT_WINDOW = {"*": {"from": "1000-01-01T00:00:00.000000Z", "to": "9000-01-01T00:00:00.000000Z"}}
+# 대상의 개정본에서 나가는 엣지가 닿는 논리 대상. 도착이 논리 대상이면 그 id, 개정본(고정 엣지)이면 그
+# 개정본의 논리 대상이다. 도착 쪽의 기록과 유효 경계에서도 엣지 행의 상태가 바뀐다.
 _EDGE_ARRIVALS = (
-    "SELECT DISTINCT e.to_id FROM graph_edges e JOIN content_revisions r ON r.content_id = e.from_id "
-    "JOIN versions v ON v.version_id = r.version_id WHERE v.logical_id = ? "
-    "AND e.to_id IN (SELECT logical_id FROM logical_targets)")
+    "SELECT DISTINCT COALESCE(t.logical_id, v2.logical_id) FROM graph_edges e "
+    "JOIN content_revisions r ON r.content_id = e.from_id JOIN versions v ON v.version_id = r.version_id "
+    "LEFT JOIN logical_targets t ON t.logical_id = e.to_id "
+    "LEFT JOIN content_revisions r2 ON r2.content_id = e.to_id LEFT JOIN versions v2 ON v2.version_id = r2.version_id "
+    "WHERE v.logical_id = ? AND COALESCE(t.logical_id, v2.logical_id) IS NOT NULL")
 
 
 def _valid_points(values: set[int]) -> list[int]:
-    """유한 유효 경계의 직전, 경계, 직후(#811 8.4절). 응답 시각 형식 밖의 값(무한 경계)은 뺀다."""
+    """유한 유효 경계의 직전, 경계, 직후(#811 8.4절). 조회할 수 없는 값(무한 경계, 달력 끝)은 뺀다.
+
+    ``valid_at``은 그 순간부터 1마이크로초 구간이므로 달력의 마지막 순간은 물을 수 없다.
+    """
     out = {p for v in values for p in (v - 1, v, v + 1)}
-    return sorted(p for p in out if _CALENDAR[0] <= p <= _CALENDAR[1])
+    return sorted(p for p in out if _CALENDAR[0] <= p < _CALENDAR[1])
 
 
 def _target_bounds(conn: sqlite3.Connection, lid: str) -> tuple[set[int], set[int]]:
@@ -681,10 +740,8 @@ def _range_result(docs: Any, scope: list[str], loc: dict[str, Any], offset: Any,
         return {"error": "invalid_source_locator"}
     record = docs.get_source_scoped_exact(locator["source_id"], scope) if scope else None
     if offset is None or length is None:
-        got = source_range_from_record(record, locator, scope, 0, 1)
-        if "error" in got:
-            return got
-        offset, length = 0, got["total_bytes"]
+        # 원문 전체. 끝은 원문 길이에서 잘리므로 시작 0과 아주 큰 길이 하나로 읽는다(첫 글자가 여러 바이트여도 된다).
+        offset, length = 0, sys.maxsize
     got = source_range_from_record(record, locator, scope, int(offset), int(length))
     if "error" in got:
         return got
@@ -718,6 +775,7 @@ def result_digest(conn: sqlite3.Connection, user_id: str, pack: str | None = Non
     queries = pages = rows = locators = 0
     kinds: Counter[str] = Counter()
     zones: set[str] = set()
+    loc_errors: Counter[str] = Counter()
     targets = [str(r[0]) for r in conn.execute(
         f"SELECT t.logical_id FROM logical_targets t WHERE {pt} ORDER BY t.logical_id", params)]  # noqa: S608
     for lid in targets:
@@ -756,12 +814,15 @@ def result_digest(conn: sqlite3.Connection, user_id: str, pack: str | None = Non
                             locators += 1
                             ranged = _range_result(docs, scope, loc, item.get("offset_bytes"), item.get("length_bytes"))
                             h.update(b"\nL" + _canonical(ranged))
+                            if "error" in ranged:
+                                loc_errors[str(ranged["error"])] += 1
                     token = resp.get("next_cursor")
                     if not token:
                         break
                     req = read_args.normalize({"cursor": token, "limit": 1})
     return {"principal": user_id, "targets": len(targets), "queries": queries, "pages": pages, "rows": rows,
-            "row_kinds": dict(sorted(kinds.items())), "jurisdictions": sorted(zones), "locators": locators, "sha256": h.hexdigest()}
+            "row_kinds": dict(sorted(kinds.items())), "jurisdictions": sorted(zones), "locators": locators,
+            "locator_errors": dict(sorted(loc_errors.items())), "sha256": h.hexdigest()}
 
 
 def _verify_conn(conn: sqlite3.Connection, *, pack: str | None, as_user: str | None,
@@ -815,6 +876,10 @@ def verify_store(settings: Any, *, file: str | None = None, pack: str | None = N
         path = Path(file)
         if not path.is_file():
             raise AdminError("store_not_found", "the file does not exist")
+        # 불변 읽기는 곁 WAL을 보지 않는다. 확정 프레임이 남은 파일은 본 파일만 보고 다른 digest를 낸다.
+        wal = Path(f"{path}-wal")
+        if wal.exists() and wal.stat().st_size > 0:
+            raise AdminError("file_has_wal", "the file has a non-empty -wal; verify a backup set file instead")
         out = _verify_path(path, immutable=True, pack=pack, as_user=as_user, preferred=preferred)
         out["source"] = "file"
         return out

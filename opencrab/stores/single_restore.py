@@ -290,8 +290,11 @@ def _replace_under_locks(plan: _Plan, say: Callable[[str], None]) -> int:
         return RC_REFUSED
     try:
         rotated = _rotate_staged_epoch(plan)  # S2b
-    except Exception as exc:
+    except BaseException as exc:
+        # S2와 같이 중단(KeyboardInterrupt 등)에서도 임시 사본을 남기지 않는다.
         _drop_staged(plan)
+        if not isinstance(exc, Exception):
+            raise
         say(f"거부: 판본 기록선의 epoch 갱신(S2b)에서 실패했다. 게시하지 않았다(root는 그대로다): {exc}")
         return RC_REFUSED
     if rotated:
@@ -377,7 +380,7 @@ def restore_single(
         say(f"거부: {exc}")
         return RC_REFUSED
     say(f"사전 점검 통과: root={plan.root.name}, 세트={plan.set_dir.name}, 적용 id={plan.restore_id}")
-    say("계획: 임시 복사 -> single.db 보존 링크 -> 곁파일 여섯 이동 -> billing.db 교체 -> single.db 교체 -> 점검 -> 결속 검증")
+    say("계획: 임시 복사 -> 판본 epoch 갱신(판본 표가 있을 때) -> single.db 보존 링크 -> 곁파일 여섯 이동 -> billing.db 교체 -> single.db 교체 -> 점검 -> 결속 검증")
     if not apply:
         say("dry-run이다. root를 바꾸지 않았다. 적용하려면 --apply를 붙인다.")
         return RC_OK
