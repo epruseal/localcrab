@@ -707,12 +707,20 @@ def test_neighbors_reaching_a_revision_take_the_whole_bundle(env, no_backup):
 
 
 def test_missing_member_gen_refuses_then_install_adds_it(env, no_backup):
-    """``member_gen``이 없는 판본 저장소는 판본 행 이동을 거부한다. 설치된 저장소의 재설치가 열을 더한다."""
+    """``member_gen``이 없는 옛 설치(#843 전 설치, #845의 설치 명령이 먼저 만든 파일).
+
+    판본 객체는 다 있으므로 ``schema_state``는 INSTALLED다. ``member_gen``은 판본 객체가 아니라 ``packs``의
+    열이다. 판본 쓰기와 읽기는 이 열 없이 동작한다. 판본 행 이동만 ``version_move_unsupported``로 거부한다.
+    설치를 다시 부르면 INSTALLED 조기 반환 앞에서 열을 더하고 기존 행을 바꾸지 않는다.
+    """
     law_with_history(env, "law:A")
     planned = mover(env).plan(PACK, OTHER, node_ids=["law:A"])
     with shared_write_unit(env.sql) as conn:
         conn.execute("ALTER TABLE packs DROP COLUMN member_gen")
     assert not vschema.has_member_gen(env.conn)
+    assert vschema.schema_state(env.conn) == vschema.VersionSchemaState.INSTALLED
+    env.record(batch(law_item("law:B", "rev1", body="written without member_gen")))
+    assert target_pack(env, "law:B") == PACK
     with pytest.raises(MoveConflictError, match="version_move_unsupported"):
         mover(env).plan(PACK, OTHER, node_ids=["law:A"])
     # 열이 있을 때 만든 원장도 배치 검사에서 같은 이름으로 멈춘다(원시 SQLite 오류가 아니다).
@@ -720,8 +728,11 @@ def test_missing_member_gen_refuses_then_install_adds_it(env, no_backup):
     with pytest.raises(MoveConflictError, match="version_move_unsupported"):
         apply(env, planned)
     assert composition(env) == before
+    counts = env.counts()
     env.install()
-    assert vschema.has_member_gen(env.conn)
+    assert vschema.has_member_gen(env.conn) and env.counts() == counts
+    assert vschema.schema_state(env.conn) == vschema.VersionSchemaState.INSTALLED
+    assert (gen(env, PACK), gen(env, OTHER)) == (0, 0)
     assert mover(env).plan(PACK, OTHER, node_ids=["law:A"])["logical_targets"] == 1
 
 
