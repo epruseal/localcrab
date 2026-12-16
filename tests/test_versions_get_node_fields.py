@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from opencrab.auth import Principal, create_user, principal_scope
+from opencrab.pack import load as pack_load
 from opencrab.versions import read as version_read
 from opencrab.versions.schema import CONTENT_PREFIX
 from tests._version_env import OTHER, PACK, VersionEnv, batch, event_item, law_item
@@ -177,20 +178,115 @@ def test_out_of_scope_ids_keep_the_absent_response(env):
     assert _get(env, ARTICLE)["version_axis"] == "valid"
 
 
-def test_version_fields_check_the_scope_in_their_own_snapshot(env):
+
+def _snap(env, node_id, packs):
+    return version_read.node_snapshot(node_id, packs, graph=env.graph, docs=env.docs, vec=env.vec, sql=env.sql)
+
+
+def test_node_snapshot_checks_the_scope_in_its_own_transaction(env):
     out = _item(env.record(batch(law_item(ARTICLE))))
-    kw = {"graph": env.graph, "docs": env.docs, "vec": env.vec, "sql": env.sql}
-    assert "version_ref" in version_read.node_version_fields(out["content_id"], [PACK], **kw)
-    assert version_read.node_version_fields(out["content_id"], [OTHER], **kw) == {}
-    assert version_read.node_version_fields(ARTICLE, [OTHER], **kw) == {}
-    assert version_read.node_version_fields(out["content_id"], [], **kw) == {}
-    assert version_read.node_version_fields("missing", [PACK], **kw) == {}
+    node, fields = _snap(env, out["content_id"], [PACK])
+    assert node == env.graph.get_node_by_id_scoped(out["content_id"], [PACK])
+    assert "version_ref" in fields
+    assert _snap(env, out["content_id"], [OTHER]) == (None, {})
+    assert _snap(env, ARTICLE, [OTHER]) == (None, {})
+    assert _snap(env, "missing", [PACK]) == (None, {})
+    assert _snap(env, out["content_id"], []) is None
 
 
-def test_mocked_stores_add_no_fields():
+def test_version_store_reads_the_node_in_the_version_transaction(env, monkeypatch):
+    """The plain lookup does not run when the version read can: the node and
+    its fields come from one snapshot."""
+    out = _item(env.record(batch(law_item(ARTICLE))))
+
+    def refuse(*_a, **_k):
+        raise AssertionError("plain lookup ran outside the version read transaction")
+
+    monkeypatch.setattr(env.graph, "get_node_by_id_scoped", refuse)
+    got = _get(env, out["content_id"])
+    assert got["found"] is True and "version_ref" in got
+
+
+def _delete_pack(env):
+    with principal_scope(env.principal):
+        pack_load.delete_pack(PACK, env.graph, env.docs, env.vec, sql=env.sql)
+
+
+def test_pack_delete_before_the_version_read_gives_the_absent_response(env, monkeypatch):
+    """A pack delete that commits after the call starts and before the
+    version read transaction opens. The answer is the state after the
+    delete, never found=true without version_ref (the old two-read split)."""
+    from opencrab.versions import read_tx
+
+    out = _item(env.record(batch(law_item(ARTICLE))))
+    cid = out["content_id"]
+    assert "version_ref" in _get(env, cid)  # control
+    original = read_tx.open_reader
+    deleted = []
+
+    def delete_then_open(**kw):
+        if not deleted:
+            _delete_pack(env)
+            deleted.append(True)
+        return original(**kw)
+
+    monkeypatch.setattr(read_tx, "open_reader", delete_then_open)
+    assert _get(env, cid) == {"found": False, "node_id": cid}
+    assert deleted == [True]
+
+
+def test_pack_delete_inside_the_version_read_keeps_the_snapshot(env, monkeypatch):
+    """A pack delete that commits while the version read transaction is
+    open. The node and its version_ref come from the snapshot before the
+    delete; the next call sees the delete."""
+    out = _item(env.record(batch(law_item(ARTICLE))))
+    cid = out["content_id"]
+    original = version_read._node_fields
+    deleted = []
+
+    def delete_then_read(r, node_id, packs):
+        if not deleted:
+            _delete_pack(env)
+            deleted.append(True)
+        return original(r, node_id, packs)
+
+    monkeypatch.setattr(version_read, "_node_fields", delete_then_read)
+    got = _get(env, cid)
+    assert deleted == [True]
+    assert got["found"] is True and got["version_ref"]["version_id"] == out["version_id"]
+    assert _get(env, cid) == {"found": False, "node_id": cid}
+
+
+@pytest.mark.parametrize("stored, found", [
+    # Duplicate keys: SQLite reads the pack_id, Python decode flags the row (#428).
+    ('{"pack_id": "p1", "name": "x", "name": "y"}', True),
+    # A JSON array: no ownership, so the row is absent (found=false).
+    ('[1, 2]', False),
+])
+def test_corrupt_properties_keep_the_decode_contract_in_a_version_store(env, stored, found):
+    """#428 on the version read path: a readable row whose properties fail
+    to decode stays found with property_decode_error, and a row whose
+    ownership cannot be read answers found=false. Same as the plain lookup."""
+    env.seed_node("plain-a")
+    env.record(batch(law_item(ARTICLE)))
+    with env.shared.unit_of_work() as conn:
+        conn.execute("UPDATE graph_nodes SET properties = ? WHERE node_id = 'plain-a'", (stored,))
+    want = env.graph.get_node_by_id_scoped("plain-a", [PACK])
+    assert (want is not None) is found
+    snapshot = _snap(env, "plain-a", [PACK])
+    assert snapshot is not None and snapshot[0] == want
+    got = _get(env, "plain-a")
+    if found:
+        assert got["found"] is True and got["property_decode_error"] is True
+        assert got["node"] == want
+    else:
+        assert got == {"found": False, "node_id": "plain-a"}
+
+
+def test_mocked_stores_use_the_plain_lookup():
     """A context without a version-capable store answers as before."""
     graph = MagicMock()
-    assert version_read.node_version_fields("x", ["p"], graph=graph, docs=None, vec=None, sql=MagicMock()) == {}
+    assert version_read.node_snapshot("x", ["p"], graph=graph, docs=None, vec=None, sql=MagicMock()) is None
 
 
 @pytest.mark.skipif(not PG_URL, reason="OPENCRAB_PG_TEST_URL not set")
@@ -204,14 +300,18 @@ def test_postgres_version_fields_match_sqlite(env, incarnation):
     lid = env.scalar("SELECT logical_id FROM versions WHERE version_id = ?", (ev["version_id"],))
     mirror = PgMirror(env, incarnation=incarnation)
     try:
-        lite = {"graph": env.graph, "docs": env.docs, "vec": env.vec, "sql": env.sql}
         pg = {"graph": mirror.graph, "docs": mirror.docs, "vec": None, "sql": mirror.sql}
-        ids = [one, two, ev["content_id"], ARTICLE, TARGET, lid, "missing"]
-        for node_id in ids:
-            want = version_read.node_version_fields(node_id, [PACK], **lite)
-            assert version_read.node_version_fields(node_id, [PACK], **pg) == want, node_id
-        assert version_read.node_version_fields(one, [PACK], **pg)["version_ref"]["closed_by"] == "correction"
-        assert version_read.node_version_fields(lid, [PACK], **pg) == {"version_axis": "event"}
-        assert version_read.node_version_fields(one, [OTHER], **pg) == {}
+
+        def pg_snap(node_id, packs):
+            return version_read.node_snapshot(node_id, packs, **pg)
+
+        for node_id in [one, two, ev["content_id"], ARTICLE, TARGET, lid, "missing"]:
+            lite_node, lite_fields = _snap(env, node_id, [PACK])
+            pg_node, pg_fields = pg_snap(node_id, [PACK])
+            assert (pg_node is None) == (lite_node is None), node_id
+            assert pg_fields == lite_fields, node_id
+        assert pg_snap(one, [PACK])[1]["version_ref"]["closed_by"] == "correction"
+        assert pg_snap(lid, [PACK])[1] == {"version_axis": "event"}
+        assert pg_snap(one, [OTHER]) == (None, {})
     finally:
         mirror.close()

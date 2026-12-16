@@ -89,5 +89,8 @@ def test_neighbours_and_relations(store, pack_ids):
     assert rels == []
     assert store.find_by_relations("a", ["cites"], "out", 10) == []
     assert store.find_by_relations_scoped(REV, ["cites"], [PACK], "out", 10) == []
+    # Reverse direction: the revision cites "b", so "in" on "b" must skip it.
+    assert store.find_by_relations_scoped("b", ["cites"], [PACK], "in", 10) == []
+    assert store.find_by_relations("b", ["cites"], "in", 10) == []
     assert store.find_path("a", "b")
     assert store.find_path(REV, "b") == []

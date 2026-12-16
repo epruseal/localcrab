@@ -89,6 +89,20 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 
 재현 명령은 아래 "재현 명령" 절의 판본 읽기 항목이다.
 
+## 기존 읽기 도구와 판본 행 (#841, #809 R2)
+
+판본 쓰기(#839)는 개정본 노드(`vrev:`)와 그 내용 엣지를 일반 그래프 행으로 쓴다.
+기존 읽기 도구의 동작은 아래와 같다. 상세와 재현 명령은 `docs/ARCHITECTURE.md` 12절이다.
+
+- `ontology_list_nodes`: 개정본 노드는 `nodes`와 `total`에서 빠진다. 그래서
+  `content_pack_list`의 `node_count`가 더 클 수 있다.
+- `ontology_list_edges`: 끝점 하나라도 개정본인 엣지는 빠진다.
+- 이웃 확장, 관계 조회(`ontology_lever_simulate` 등), `ontology_impact`의 그래프 읽기도
+  개정본을 내지 않는다.
+- `ontology_get_node`: 개정본 id는 `version_ref`(판본 식별 키, `epoch`, `known_seq`,
+  최근 기록 상태 `state`, `current_use`, `closed_by`)를 더한다. 논리 대상 id는
+  `version_axis`(`valid` 또는 `event`)를 더한다. 두 필드는 판본 행이 있을 때만 생긴다.
+
 ## 변경 통지에 관한 상태
 
 레지스트리가 import 시점 고정이므로 `listChanged` 미선언이 진실한 선언이라는 #243

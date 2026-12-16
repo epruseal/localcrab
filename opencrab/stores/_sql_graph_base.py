@@ -4014,19 +4014,27 @@ class _SqlGraphStoreBase(abc.ABC):
         if not pack_ids:
             return None
         packs_sorted = sorted(set(pack_ids))
+        row = self._fetch_one_json_safe(lambda safe: self.scoped_node_query(node_id, packs_sorted, safe=safe))
+        return self.scoped_node_props(row) if row else None
 
-        def build(safe: bool) -> tuple[str, dict[str, Any]]:
-            where_sql, transform = self._scoped_node_where("properties", "sc_packs", safe=safe)
-            sql = (
-                f"SELECT node_type, properties, space_id FROM {self._table('graph_nodes')}"
-                f" WHERE node_id=:nid AND {where_sql} LIMIT 1"
-            )
-            params = {"nid": node_id, "sc_packs": transform(packs_sorted)}
-            return sql, params
+    def scoped_node_query(self, node_id: str, pack_ids: list[str], *, safe: bool) -> tuple[str, dict[str, Any]]:
+        """The SQL and binds of ``get_node_by_id_scoped`` for one try.
 
-        row = self._fetch_one_json_safe(build)
-        if not row:
-            return None
+        ``safe`` has the ``_fetch_one_json_safe`` retry meaning. The version
+        read of ``ontology_get_node`` (#841, #809 10.2) runs the same query
+        in its own read transaction, so the node and its version fields come
+        from one snapshot."""
+        where_sql, transform = self._scoped_node_where("properties", "sc_packs", safe=safe)
+        sql = (
+            f"SELECT node_type, properties, space_id FROM {self._table('graph_nodes')}"
+            f" WHERE node_id=:nid AND {where_sql} LIMIT 1"
+        )
+        return sql, {"nid": node_id, "sc_packs": transform(list(pack_ids))}
+
+    @staticmethod
+    def scoped_node_props(row: Any) -> dict[str, Any]:
+        """Turn a ``scoped_node_query`` row into the node dict of
+        ``get_node_by_id_scoped``, with the #428 decode marker."""
         node_props, corrupted = decode_properties(row[1])
         props = dict(_merge_space(node_props, row[2]))
         props["node_type"] = row[0]

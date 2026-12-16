@@ -928,7 +928,13 @@ class GraphStoreExtended(Protocol):
         without querying. Declared on Local/PG/Neo4j only, same as
         ``export_edges_scoped`` -- Kuzu has neither ``export_edges`` nor
         ``export_edges_scoped``, so there is no edge-export predicate here
-        to count."""
+        to count.
+
+        #809 10.1 (#841): an edge with a version revision (``vrev:``) at
+        either end is not counted, same as ``export_edges_scoped``.
+        ``include_revisions=True`` counts every stored edge; only the
+        residue diagnosis (#407) uses it. Neo4j has no version rows and
+        ignores the flag."""
         ...
 
     def get_node_by_id_scoped(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:

@@ -210,8 +210,12 @@ def test_relation_lookups_and_lever_simulation_skip_revisions(env, world):
     for rev in world["revisions"]:
         assert env.graph.find_by_relations_scoped(rev, rels, [PACK], "both", 20) == []
         assert env.graph.find_by_relations(rev, rels, "both", 20) == []
+    # Control: three revisions cite the target, so an "in" lookup without the
+    # condition returns them.
+    assert sum(1 for f, r, t in _edge_rows(env) if t == TARGET and r == "cites" and _is_rev(f)) == 3
     target_in = env.graph.find_by_relations_scoped(TARGET, rels, [PACK], "in", 20)
     assert target_in == []
+    assert env.graph.find_by_relations(TARGET, rels, "in", 20) == []
     sim = _call(env, "ontology_lever_simulate", lever_id="plain-a", direction="raises", magnitude=0.5)
     assert [o["node_id"] for o in sim["predicted_outcome_changes"]] == ["plain-b"]
 

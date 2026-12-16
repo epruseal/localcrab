@@ -1064,33 +1064,55 @@ def read_versions(req: Request, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
 _REF_KEYS = ("version_id", "logical_id", "jurisdiction", "source_key", "parallel_key", "version_key")
 
 
-def node_version_fields(node_id: str, packs: list[str], *, graph: Any, docs: Any, vec: Any,
-                        sql: Any) -> dict[str, Any]:
-    """``ontology_get_node``에 더할 판본 필드. 판본 행이 없으면 빈 dict다.
+def node_snapshot(node_id: str, packs: list[str], *, graph: Any, docs: Any, vec: Any,
+                  sql: Any) -> tuple[dict[str, Any] | None, dict[str, Any]] | None:
+    """``ontology_get_node``의 노드와 판본 필드를 읽기 트랜잭션 하나에서 읽는다.
 
-    개정본 id는 ``version_ref``, 논리 대상 id는 ``version_axis``를 낸다. 노드 범위 확인과 판본 행을 같은
-    읽기 트랜잭션에서 읽는다. 판본 표가 없거나 판본 읽기를 할 수 없는 배치이면 빈 dict다. 그래서
-    판본 행이 없는 저장소의 응답은 지금과 같다.
+    돌려주는 값은 ``(노드, 판본 필드)``다. 노드는 ``get_node_by_id_scoped``와 같은 질의와 해석으로
+    읽고, 범위 밖이거나 없으면 ``None``이다. 개정본 id는 ``version_ref``, 논리 대상 id는
+    ``version_axis``를 판본 필드로 낸다. 판본 행이 없으면 판본 필드는 빈 dict다.
+
+    판본 표가 없거나 판본 읽기를 할 수 없는 배치이면 ``None``을 돌려준다. 호출자는 기존 조회를 쓴다.
+    그래서 판본 표가 없는 저장소의 응답은 지금과 같다. 그 밖의 읽기 오류는 그대로 올린다.
+    작업 단위 안에서는 읽기 트랜잭션을 열 수 없으므로 오류다(``read_transaction``).
     """
     if not packs:
-        return {}
+        return None
     try:
         with read_tx.open_reader(graph=graph, docs=docs, vec=vec, sql=sql) as r:
-            return _node_fields(r, node_id, packs)
+            packs = sorted(set(packs))
+            row = _scoped_node_row(r, node_id, packs)
+            if row is None:
+                return None, {}
+            return r.graph.scoped_node_props(row), _node_fields(r, node_id, packs)
     except ReadError as exc:
         if exc.error == read_tx.UNAVAILABLE:
-            return {}
+            return None
         raise
 
 
+def _scoped_node_row(r: read_tx.Reader, node_id: str, packs: list[str]) -> tuple | None:
+    """``get_node_by_id_scoped``의 질의를 이 트랜잭션에서 실행한다. 손상 JSON 재시도도 같다.
+
+    PostgreSQL은 ``properties``가 JSONB라 손상 JSON이 없다. 오류가 나면 트랜잭션이 깨지므로
+    재시도하지 않는다.
+    """
+    g = r.graph
+    query, params = g.scoped_node_query(node_id, packs, safe=False)
+    try:
+        return r.one("node:body", query, params)
+    except Exception as exc:
+        if r.dialect != "sqlite" or not g._is_malformed_json_error(exc):
+            raise
+    query, params = g.scoped_node_query(node_id, packs, safe=True)
+    return r.one("node:body_safe", query, params)
+
+
 def _node_fields(r: read_tx.Reader, node_id: str, packs: list[str]) -> dict[str, Any]:
+    """범위 안에서 찾은 노드의 판본 필드. 범위 확인은 호출자의 노드 질의가 했다."""
     from opencrab.versions.schema import is_content_id
 
     t = r.table
-    params: dict[str, Any] = {"nid": node_id}
-    scope = r.node_scope("properties", "nscope", packs, params)
-    if r.one("node:scope", f"SELECT 1 FROM {t('graph_nodes')} WHERE node_id = :nid AND {scope}", params) is None:
-        return {}  # 같은 스냅숏에서 범위 밖이거나 없다. 판본 필드를 더하지 않는다.
     if is_content_id(node_id):
         ref = _revision_ref(r, node_id, packs)
         return {} if ref is None else {"version_ref": ref}

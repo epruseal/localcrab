@@ -48,7 +48,6 @@ GRAPH_TABLES = frozenset({"graph_nodes", "graph_edges"})
 EXCLUDE_HELPERS = frozenset({"not_content_sql", "is_content_id"})
 
 _SELECT = re.compile(r"\bSELECT\b", re.I)
-_WRITE = re.compile(r"\b(INSERT\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM|CREATE\s|DROP\s|ALTER\s)", re.I)
 
 # (module, function) -> (class, reason)
 CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
@@ -75,7 +74,7 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
         "exclude", "ontology_lever_simulate and ontology_impact relation lookup",
     ),
     ("opencrab/stores/_sql_graph_base.py", "find_by_relations"): (
-        "exclude", "unscoped relation lookup used by ontology_impact",
+        "exclude", "unscoped relation lookup in the graph protocol; no product caller today",
     ),
     ("opencrab/stores/_sql_graph_base.py", "find_path"): (
         "exclude", "path traversal, same family as find_neighbors",
@@ -104,6 +103,9 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ),
     ("opencrab/stores/_sql_graph_base.py", "get_node_by_id_scoped"): (
         "direct", "ontology_get_node; #809 10.2 returns a revision with version_ref",
+    ),
+    ("opencrab/stores/_sql_graph_base.py", "scoped_node_query"): (
+        "direct", "the one-id query of get_node_by_id_scoped; the get_node version read runs it in its snapshot",
     ),
     ("opencrab/stores/_sql_graph_base.py", "get_node_by_id"): ("direct", "one node_id, unscoped"),
     ("opencrab/stores/_sql_graph_base.py", "get_nodes_by_id"): (
@@ -158,7 +160,7 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/pg_graph_store.py", "_init_db"): ("maintenance", "schema creation and check"),
     ("opencrab/stores/pg_graph_store.py", "_classify_schema"): ("maintenance", "schema state check"),
     ("opencrab/stores/_sql_graph_base.py", "count_nodes"): (
-        "maintenance", "whole-store node count used by registry startup checks",
+        "maintenance", "whole-store node count for operator scripts (seed and benchmark)",
     ),
     ("opencrab/stores/_sql_graph_base.py", "count_dangling_edges"): (
         "maintenance", "integrity count of edges without endpoint rows",
@@ -188,6 +190,7 @@ _WRITERS = {
         "upsert_node", "upsert_edge", "_upsert_nodes_batch_impl", "_upsert_edges_batch_impl",
         "update_node", "update_edge", "update_nodes_batch", "update_edges_batch",
         "backfill_pack_provenance", "migrate_graph_identity", "_apply_migration",
+        "delete_node", "delete_edge",
     ),
     "opencrab/stores/local_graph_store.py": (
         "upsert_node", "upsert_edge", "update_node", "_node_delete_owner_rows",
@@ -235,13 +238,20 @@ def _own_body(func: ast.FunctionDef) -> ast.Module:
     return ast.Module(body=func.body, type_ignores=[])
 
 
+def _is_super_call(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "super"
+
+
 def _called(func: ast.AST) -> set[str]:
-    """Names this function calls as ``self.X(...)``, ``cls.X(...)`` or ``X(...)``."""
+    """Names this function calls as ``self.X(...)``, ``cls.X(...)``,
+    ``super().X(...)`` or ``X(...)``."""
     out: set[str] = set()
     for sub in ast.walk(func):
         if isinstance(sub, ast.Call):
             f = sub.func
-            if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in ("self", "cls"):
+            if isinstance(f, ast.Attribute) and (
+                (isinstance(f.value, ast.Name) and f.value.id in ("self", "cls")) or _is_super_call(f.value)
+            ):
                 out.add(f.attr)
             elif isinstance(f, ast.Name):
                 out.add(f.id)
@@ -253,12 +263,13 @@ def collect_graph_reads(modules=MODULES, *, sources: dict[str, str] | None = Non
     graph table.
 
     A function reads a graph table when it holds a ``SELECT`` on
-    ``graph_nodes`` or ``graph_edges`` and no write statement, or when it
-    calls (as ``self.X``) another function that reads one. The second rule
-    catches a new method that only delegates, for example
+    ``graph_nodes`` or ``graph_edges``, or when it calls (as ``self.X``,
+    ``cls.X`` or ``super().X``) another function that reads one. The second
+    rule catches a new method that only delegates, for example
     ``return self.export_nodes(...)``. Nested functions are part of the
-    outermost function that contains them. Writers that call a read are
-    collected too and are classified as ``write``."""
+    outermost function that contains them. Writers are collected too and
+    are classified as ``write`` by name. A ``write`` entry does not pass
+    "reads" on to its callers."""
     funcs: dict[tuple[str, str], ast.AST] = {}
     direct: set[tuple[str, str]] = set()
     for rel in modules:
@@ -275,7 +286,10 @@ def collect_graph_reads(modules=MODULES, *, sources: dict[str, str] | None = Non
             key = (rel, func.name)
             funcs[key] = func
             joined = "\n".join(_strings(_own_body(func)))
-            if any(t in joined for t in GRAPH_TABLES) and _SELECT.search(joined) and not _WRITE.search(joined):
+            # A function that also writes is collected too. It must be
+            # classified 'write' by name: a write word in a log message
+            # must not hide a new read.
+            if any(t in joined for t in GRAPH_TABLES) and _SELECT.search(joined):
                 direct.add(key)
     found = set(direct)
 
@@ -373,7 +387,41 @@ def test_collector_detects_a_new_method_that_delegates_to_an_enumeration():
     assert (rel, "list_all_for_ui") in _unclassified(found)
 
 
-def test_collector_ignores_writers():
+def test_collector_detects_a_new_method_that_delegates_through_super():
+    """Q-T19 mutation, in memory: a subclass method that returns the base
+    enumeration through ``super()`` lists revisions too."""
+    rel = "opencrab/stores/local_graph_store.py"
+    text = (REPO / rel).read_text(encoding="utf-8")
+    added = (
+        "\n\nclass _Probe(LocalGraphStore):\n"
+        "    def probe_list_super(self):\n"
+        "        return super().export_nodes(limit=10)\n"
+    )
+    found = collect_graph_reads((rel, "opencrab/stores/_sql_graph_base.py"), sources={rel: text + added})
+    assert (rel, "probe_list_super") in _unclassified(found)
+
+
+def test_a_write_word_in_a_message_does_not_hide_a_new_read():
+    """Q-T19 mutation, in memory: a new enumeration whose log text says
+    "create" or "delete from" is still a read and must be classified."""
+    rel = "opencrab/stores/_sql_graph_base.py"
+    text = (REPO / rel).read_text(encoding="utf-8")
+    added = (
+        "\n\nclass _Probe:\n"
+        "    def list_nodes_or_warn(self, limit):\n"
+        "        t = self._table('graph_nodes')\n"
+        "        rows = self._fetch_all(f'SELECT node_id FROM {t} LIMIT :lim', {'lim': limit})\n"
+        "        if not rows:\n"
+        "            logger.warning('create a pack first; DELETE FROM the old one')\n"
+        "        return rows\n"
+    )
+    found = collect_graph_reads((rel,), sources={rel: text + added})
+    assert (rel, "list_nodes_or_warn") in _unclassified(found)
+
+
+def test_writers_are_collected_and_must_be_classified():
+    """A new writer that reads a graph table is reported until it is
+    classified 'write'. A classified writer does not make its callers reads."""
     rel = "opencrab/stores/_sql_graph_base.py"
     added = (
         "\n\nclass _Probe:\n"
@@ -381,7 +429,11 @@ def test_collector_ignores_writers():
         "        t = self._table('graph_nodes')\n"
         "        self._fetch_one(f'SELECT 1 FROM {t}', {})\n"
         "        self._execute(f'INSERT INTO {t} (node_id) VALUES (1)', {})\n"
+        "    def calls_upsert(self):\n"
+        "        return self.upsert_node('T', 'x', {}, 'resource')\n"
     )
     text = (REPO / rel).read_text(encoding="utf-8")
     found = collect_graph_reads((rel,), sources={rel: text + added})
-    assert (rel, "write_one") not in found
+    assert (rel, "write_one") in _unclassified(found)
+    assert CLASSIFIED[(rel, "upsert_node")][0] == "write"
+    assert (rel, "calls_upsert") not in found
