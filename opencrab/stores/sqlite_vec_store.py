@@ -2310,7 +2310,9 @@ class SqliteVecStore(_SqliteConnMixin):
 
 # #810 HS1: KNN rows per call when the filter is the version test alone (no space filter). The
 # value changes only the cost; the cut check and the exact fallback keep the answer exact.
-_VERSION_FETCH_MULT = 4
+# The #842 M3 measurement chose it: with up to 10 versions per article, 16 times n kept
+# every call off the exact fallback, and the fallback is the slow part.
+_VERSION_FETCH_MULT = 16
 
 
 def _version_fetch_k(n_results: int) -> int:
