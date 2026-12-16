@@ -283,16 +283,21 @@ def _all_rows(conn: sqlite3.Connection, pack_expr: str) -> ScopeRows:
     rowids: list[int] = []
     lengths: list[int] = []
     pack_index: list[int] = []
-    for rowid, sid in conn.execute(f"SELECT id, {_key_bytes('c0')} FROM {CONTENT} ORDER BY id"):
-        pack = source_pack.get(sid) if sid is not None else None
-        if pack is None:
-            continue
-        sz = sizes.get(rowid)
-        if sz is None:
-            raise RuntimeError("source FTS docsize row missing")
-        rowids.append(rowid)
-        lengths.append(size_total(sz))
-        pack_index.append(pack)
+    # The cursor closes on an error too, so no open statement keeps the snapshot.
+    content = conn.execute(f"SELECT id, {_key_bytes('c0')} FROM {CONTENT} ORDER BY id")
+    try:
+        for rowid, sid in content:
+            pack = source_pack.get(sid) if sid is not None else None
+            if pack is None:
+                continue
+            sz = sizes.get(rowid)
+            if sz is None:
+                raise RuntimeError("source FTS docsize row missing")
+            rowids.append(rowid)
+            lengths.append(size_total(sz))
+            pack_index.append(pack)
+    finally:
+        content.close()
     return ScopeRows(
         np.asarray(rowids, dtype=np.int64),
         np.asarray(lengths, dtype=np.float64),

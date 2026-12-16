@@ -34,6 +34,18 @@ _QUESTIONS = ["alpha beta", "steel beam beam", "foo_bar 건축", "gamma", "설�
               "Alpha BETA", "_ zzznone", "zzznone"]
 _SCOPES = [["pa"], ["pa", "pb"], ["pb"], ["pb", "pa", "pa", ""]]
 _SECRET = "secret"
+_STORE_LOGGER = "opencrab.stores.local_sql_doc_store"
+
+
+@pytest.fixture(autouse=True)
+def _no_recompute(request, caplog):
+    """Lead ruling: the one recompute is for a defect. No normal path may reach it.
+    Only the two tests that force a pack mismatch may log it."""
+    caplog.set_level("WARNING", logger=_STORE_LOGGER)
+    yield
+    if "pack_mismatch" in request.node.name:
+        return
+    assert not [r for r in caplog.records if "recompute" in r.getMessage()]
 
 
 def _store(path) -> LocalSQLDocStore:
@@ -508,6 +520,67 @@ def test_the_read_connection_closes_with_the_store(tmp_path, env):  # noqa: F811
             conn.execute("SELECT 1")
         assert conn not in env.shared.all_conns
     assert env.docs.keyword_search("alpha", pack_ids=["alpha"])
+
+
+def test_the_read_connection_of_an_ended_thread_closes(tmp_path):
+    """A thread that searched and ended leaves no open read connection."""
+    import gc
+    import threading
+
+    store = _store(tmp_path / "doc.db")
+    _fill(store, [("a", "alpha", {"pack_id": "pa"})])
+    seen = []
+
+    def search():
+        assert store.keyword_search("alpha", pack_ids=["pa"])
+        seen.append(store._fts_read.holder.conn)
+
+    for _ in range(3):
+        worker = threading.Thread(target=search)
+        worker.start()
+        worker.join()
+    gc.collect()
+    assert len(seen) == 3 and len({id(c) for c in seen}) == 3
+    assert store._fts_read_conns == []
+    for conn in seen:
+        assert conn not in store._all_conns
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+    assert store.keyword_search("alpha", pack_ids=["pa"])
+    assert len(store._fts_read_conns) == 1
+    store.close()
+
+
+def test_the_read_connection_holds_no_snapshot_or_lock_between_searches(tmp_path):
+    """After a search, also one that raised, the read connection has no open read
+    transaction: a TRUNCATE checkpoint and a writer from another connection go through."""
+    path = tmp_path / "doc.db"
+    store = _store(path)
+    _fill(store, _corpus(5, 40))
+    assert store.keyword_search("alpha", pack_ids=["pa"])
+    store.keyword_search_per_pack("alpha", pack_ids=["pa", "pb"], per_pack_limit=3)
+    read_conn = store._fts_read.holder.conn
+
+    def assert_free():
+        assert not read_conn.in_transaction
+        other = sqlite3.connect(str(path))
+        try:
+            busy, _log, _done = other.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            assert busy == 0
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("UPDATE doc_sources SET metadata = metadata WHERE source_id = 'src0000'")
+            other.commit()
+        finally:
+            other.close()
+
+    assert_free()
+    with store._tx() as conn:
+        conn.execute("DELETE FROM doc_sources_fts_docsize WHERE id = "
+                     "(SELECT max(id) FROM doc_sources_fts_docsize)")
+    with pytest.raises(RuntimeError, match="docsize"):
+        store.keyword_search("alpha", pack_ids=["pa"])
+    assert_free()
+    store.close()
 
 
 def _swap_cached_packs(cache) -> int:

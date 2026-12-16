@@ -48,6 +48,7 @@ import json
 import logging
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -99,6 +100,27 @@ def _keyword_hit(hit: Any, row: Any, meta: dict[str, Any]) -> dict[str, Any]:
         "metadata": meta,
         "score": hit.score,
     }
+
+
+class _ReadConn:
+    """The thread-local holder of one FTS read connection (#814)."""
+
+    __slots__ = ("conn", "__weakref__")
+
+    def __init__(self, conn: Any) -> None:
+        self.conn = conn
+
+
+def _release_read_conn(store_ref: weakref.ReferenceType, conn: Any) -> None:
+    """Finalizer of a ``_ReadConn``: the thread that owned it ended."""
+    store = store_ref()
+    try:
+        if store is not None:
+            store._drop_read_conn(conn)
+        else:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 - a finalizer must not raise
+        logger.debug("FTS read connection release failed: %s", type(exc).__name__)
 
 
 class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
@@ -1082,15 +1104,27 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         the end. So no statement holds an old snapshot between searches, and the
         first read of a search takes the latest snapshot. ``close`` closes it.
         """
-        conn = getattr(self._fts_read, "conn", None)
-        if conn is None:
+        holder = getattr(self._fts_read, "holder", None)
+        if holder is None:
             conn = self._new_conn()
             # A read connection makes no protected write (same as the token source).
             _fts_rowid_guard.unregister(conn)
             with self._fts_read_lock:
                 self._fts_read_conns.append(conn)
-            self._fts_read.conn = conn
-        return conn
+            holder = _ReadConn(conn)
+            # The thread-local value goes away when the thread ends. The connection
+            # then closes, so ended threads leave no open connection behind.
+            weakref.finalize(holder, _release_read_conn, weakref.ref(self), conn)
+            self._fts_read.holder = holder
+        return holder.conn
+
+    def _drop_read_conn(self, conn: Any) -> None:
+        """Close one read connection unless ``close`` already took it."""
+        with self._fts_read_lock:
+            if not any(c is conn for c in self._fts_read_conns):
+                return
+            self._fts_read_conns = [c for c in self._fts_read_conns if c is not conn]
+        self._discard_conn(conn)
 
     @staticmethod
     def _keyword_rows(
