@@ -844,13 +844,19 @@ def test_wt21_index_rebuild_commands_do_not_touch_version_rows(env):
 
 
 def test_external_entry_is_not_opened():
+    """쓰기 입구(S-10)는 닫혀 있다. 외부 입구가 참조할 수 있는 판본 모듈은 읽기 쪽(#840 R1)뿐이다."""
+    import re
+
+    read_side = {"read", "read_args", "coords"}
     roots = [REPO / "opencrab" / "mcp", REPO / "opencrab" / "cli.py", REPO / "apps"]
     for root in roots:
         files = [root] if root.is_file() else sorted(root.rglob("*.py")) if root.exists() else []
         for path in files:
             text = path.read_text(encoding="utf-8")
             assert "record_versions" not in text, path
-            assert "opencrab.versions" not in text, path
+            for m in re.finditer(r"opencrab\.versions(?:\.(\w+))?(?: import ([\w, ]+))?", text):
+                names = {m.group(1)} if m.group(1) else {n.strip() for n in (m.group(2) or "").split(",")}
+                assert names and names <= read_side, (path, m.group(0))
 
 
 # --- 판정과 시간 해석의 참조 대조 ------------------------------------------------------------

@@ -659,6 +659,39 @@ class SharedSqliteFile:
                 except Exception as exc:
                     logger.warning("single SQLite schema snapshot close failed: %s", type(exc).__name__)
 
+    @contextlib.contextmanager
+    def read_transaction(self) -> Iterator[sqlite3.Connection]:
+        """읽기 전용 연결 하나의 읽기 트랜잭션(#809 계약 9.4절).
+
+        ``read_snapshot``과 같이 ``mode=ro`` 연결을 새로 열고 설정 훅을 건다. 공유 연결 목록과 스레드 연결에
+        넣지 않는다. 지연 ``BEGIN`` 뒤 첫 읽기로 스냅숏을 고정한다. 판정용 ``read_snapshot``과 달리 예외를
+        삼키지 않는다. 현재 스레드가 작업 단위 안이면 열지 않는다. 연결은 어느 경로로 끝나도 닫는다.
+        """
+        if self._closed:
+            raise RuntimeError("shared SQLite file is closed")
+        if self.in_unit_of_work or sqlite_unit_active():
+            raise RuntimeError("a read transaction cannot open inside a unit of work")
+        if self._checked:
+            self._check_file_identity()
+        conn = sqlite3.connect(Path(self.db_path).as_uri() + "?mode=ro", uri=True, check_same_thread=False)
+        try:
+            if self._checked:
+                self._check_file_identity()
+            conn.row_factory = sqlite3.Row
+            with self.conns_lock:
+                hooks = list(self._hooks)
+            for hook in hooks:
+                hook(conn)
+            conn.execute("BEGIN")
+            conn.execute("SELECT count(*) FROM main.sqlite_master").fetchone()
+            yield conn
+        finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            finally:
+                conn.close()
+
     def reserve(self, owner: object) -> bool:
         """훅 없는 임시 소유자를 등록한다. 닫힌 객체에는 등록하지 않는다."""
         with self.conns_lock:

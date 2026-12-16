@@ -457,6 +457,7 @@ from .schema import (  # noqa: E402
     schema_pack_list,
     schema_pack_uninstall,
 )
+from .versions import ontology_versions  # noqa: E402
 
 __all__ = [
     "TOOLS",
@@ -491,6 +492,7 @@ __all__ = [
     "ontology_list_nodes",
     "ontology_manifest",
     "ontology_query",
+    "ontology_versions",
     "pack_create",
     "pack_diagnose_residue",
     "pack_ingest",

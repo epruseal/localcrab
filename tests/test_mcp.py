@@ -33,11 +33,12 @@ class TestToolDispatch:
     def test_tools_list_not_empty(self):
         from opencrab.mcp.tools import TOOLS
 
-        # 20 exposed tools: 18 as before, plus #135's tool_search, plus
-        # #407's pack_diagnose_residue.
+        # 22 exposed tools: 18 as before, plus #135's tool_search, plus
+        # #407's pack_diagnose_residue, #516's ontology_get_source_range and
+        # #840's ontology_versions.
         # 비노출(주석처리): query_bm25, rebac, workflow×2, approval, billing×2,
         #   identity×5, canonicalize×2, promotion×4, ontology_extract, ontology_ingest
-        assert len(TOOLS) == 21
+        assert len(TOOLS) == 22
         names = [t["name"] for t in TOOLS]
         # Core exposed
         assert "ontology_manifest" in names
@@ -1032,7 +1033,7 @@ class TestMCPServer:
         assert response["id"] == 2
         assert "tools" in response["result"]
         tools = response["result"]["tools"]
-        assert len(tools) == 21  # 위 18개 + #135 tool_search + #407 pack_diagnose_residue + #516 ontology_get_source_range
+        assert len(tools) == 22  # 위 18개 + #135 tool_search + #407 pack_diagnose_residue + #516 ontology_get_source_range + #840 ontology_versions
         range_tool = next(t for t in tools if t["name"] == "ontology_get_source_range")
         assert range_tool["inputSchema"]["required"] == [
             "source_locator", "offset_bytes", "length_bytes",
