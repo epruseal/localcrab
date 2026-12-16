@@ -51,8 +51,6 @@ DOCSIZE = f"{FTS}_docsize"
 DATA = f"{FTS}_data"
 # FTS5 keeps the row count and the token total of each column in this record.
 _AVERAGES_ID = 1
-# FTS5 keeps its segment structure, with a write counter, in this record.
-_STRUCTURE_ID = 10
 
 
 @dataclass(frozen=True)
@@ -130,13 +128,14 @@ _EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), ())
 class ScopeCache:
     """In-process cache of ``ScopeRows`` for one database version.
 
-    Keys: ``("all", pack_expr, mark)`` holds every row with a source, and
-    ``("rows", key, mark)`` holds the rows of one requested pack set. ``mark``
-    is the ``_snapshot_mark`` of the snapshot that built the value.
+    Keys: ``("all", pack_expr)`` holds every row with a source, and
+    ``("rows", key)`` holds the rows of one requested pack set.
 
     One cache per store. A value is valid only for the version token that the
     store read before its snapshot and confirmed after the first read in it
-    (the #667 rule). A snapshot older than the current generation gets
+    (the #667 rule). The rule holds only when that first read takes the latest
+    snapshot, so the store ranks on a connection without other open
+    statements (``LocalSQLDocStore._fts_read_conn``). A snapshot older than the current generation gets
     nothing, so a slow query cannot replace a newer generation. The cache keeps
     the ``max_entries`` most recently used values of the current generation.
     """
@@ -258,20 +257,6 @@ def _whole_totals(conn: sqlite3.Connection, *, committed: bool) -> tuple[int, in
     return n_rows, tokens
 
 
-def _snapshot_mark(conn: sqlite3.Connection) -> tuple:
-    """The FTS5 averages and structure records of the snapshot.
-
-    FTS5 rewrites the structure record at every commit that changes the FTS
-    table, also for a delete or an update of the unindexed column. Every
-    product write of ``doc_sources`` also writes the FTS row of the source. So
-    an equal mark means an equal row map.
-    """
-    return tuple(conn.execute(
-        f"SELECT id, block FROM {DATA} WHERE id IN (?, ?) ORDER BY id",
-        (_AVERAGES_ID, _STRUCTURE_ID),
-    ).fetchall())
-
-
 def _all_rows(conn: sqlite3.Connection, pack_expr: str) -> ScopeRows:
     """Every FTS row that has a source, with its length and the pack of its source.
 
@@ -384,24 +369,22 @@ def rank(
 
     The order is score descending, then FTS rowid ascending: the order in
     which FTS5 returns rows of equal rank. ``committed`` is true when the
-    caller opened the read transaction itself, so the connection holds no
-    uncommitted write. ``open_cache`` returns a bound ``ScopeCache`` or
-    ``None``; it runs after the first read, which pins the snapshot.
+    caller opened the read transaction itself on a connection without other
+    open statements, so the first read takes the latest snapshot and the
+    connection holds no uncommitted write. ``open_cache`` returns a bound
+    ``ScopeCache`` or ``None``; it runs after the first read, which pins the
+    snapshot. It is used only when ``committed`` is true.
     """
     quoted = phrases(query)
     if not quoted:
         return _EMPTY
-    # The first read pins the snapshot. Its mark is part of every cache key, so a
-    # cached value serves only the snapshot state that built it, even when the
-    # version token and this snapshot disagree (a statement that an open cursor
-    # keeps on the connection holds an older snapshot).
-    mark = _snapshot_mark(conn) if committed else None
+    # The first read pins the snapshot; the cache opens only after it (#667 rule).
     n_whole, tokens_whole = _whole_totals(conn, committed=committed)
-    cache = open_cache() if open_cache is not None and mark is not None else None
+    cache = open_cache() if open_cache is not None and committed else None
     # The row map comes before the empty-table exit, so a missing docsize row
     # raises even when the docsize table is empty.
-    in_scope: ScopeRows = _cached(cache, ("rows", scope.key, mark), lambda: _select(
-        _cached(cache, ("all", scope.pack_expr, mark), lambda: _all_rows(conn, scope.pack_expr)),
+    in_scope: ScopeRows = _cached(cache, ("rows", scope.key), lambda: _select(
+        _cached(cache, ("all", scope.pack_expr), lambda: _all_rows(conn, scope.pack_expr)),
         scope.key))
     n_scope = len(in_scope.rowids)
     if n_whole <= 0 or tokens_whole <= 0 or n_scope <= 0 or in_scope.tokens <= 0:

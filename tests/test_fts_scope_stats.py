@@ -24,6 +24,9 @@ import pytest
 from opencrab.ontology.pack_registry import PackInfo, _choose_by_content_with_warnings
 from opencrab.ontology.query import HybridQuery
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests.test_pack_move import _apply as _apply_move
+from tests.test_pack_move import _plan as _plan_move
+from tests.test_pack_move import env  # noqa: F401  (fixture)
 
 K1, B = 1.2, 0.75
 _WORDS = ["alpha", "beta", "gamma", "delta", "steel", "beam", "건축", "설계", "foo", "bar"]
@@ -384,10 +387,44 @@ def test_row_map_matches_the_sql_join():
     assert got.rowids.tolist() == want == [2, 3]
 
 
-def test_cache_follows_the_snapshot_under_an_open_cursor(tmp_path):
-    """An open cursor keeps an old snapshot on the connection while the version token
-    is new. A row map from that snapshot must not serve a later, newer snapshot:
-    the reused FTS rowid now belongs to a source of another pack."""
+def _ranked_ids(hits):
+    return [(h["source_id"], h["score"]) for h in hits]
+
+
+def _recomputes(caplog):
+    return [r for r in caplog.records if "recompute" in r.getMessage()]
+
+
+def _reuse_rowid(path, writer):
+    writer.delete_sources_with_state(["last"])
+    writer.upsert_source("other", "alpha alpha", {"pack_id": "pb"})
+
+
+def _insert(path, writer):
+    writer.upsert_source("new", "alpha alpha alpha", {"pack_id": "pa"})
+
+
+def _retag(path, writer):
+    """The write of ``MoveNodes._write``: one metadata UPDATE and no FTS write."""
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("UPDATE doc_sources SET metadata = ? WHERE source_id = 'last'",
+                     ('{"pack_id": "pb"}',))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("write, after", [
+    (_reuse_rowid, [("other", "alpha alpha", {"pack_id": "pb"})]),
+    (_insert, [("last", "alpha alpha", {"pack_id": "pa"}),
+               ("new", "alpha alpha alpha", {"pack_id": "pa"})]),
+    (_retag, [("last", "alpha alpha", {"pack_id": "pb"})]),
+], ids=["rowid-reuse", "insert", "metadata-only"])
+def test_an_open_cursor_does_not_pin_the_search_snapshot(tmp_path, caplog, write, after):
+    """An open cursor keeps an old snapshot on the store connection while another
+    connection commits. The search must see the committed state, during the cursor and
+    after it, with and without a warm cache, and without the recompute path."""
     rows = [("a", "alpha beta", {"pack_id": "pa"}), ("b", "beta", {"pack_id": "pa"}),
             ("c", "gamma", {"pack_id": "pa"})]
     path = tmp_path / "doc.db"
@@ -395,24 +432,82 @@ def test_cache_follows_the_snapshot_under_an_open_cursor(tmp_path):
     _fill(store, rows + [("last", "alpha alpha", {"pack_id": "pa"})])
     if store._fts_scope_cache is None:
         pytest.skip("no data_version token source")
-    conn = store._conn
-    cursor = conn.execute("SELECT source_id FROM doc_sources")
+    for scope in (["pa"], ["pb"], ["pa", "pb"]):
+        store.keyword_search("alpha", pack_ids=scope, limit=50)
+    cursor = store._conn.execute("SELECT name FROM main.sqlite_master")
     assert cursor.fetchone() is not None
     writer = _store(path)
-    writer.delete_sources_with_state(["last"])
-    writer.upsert_source("other", "alpha alpha", {"pack_id": "pb"})
-    store.keyword_search("alpha", pack_ids=["pa"], limit=50)
-    store.keyword_search_per_pack("alpha", pack_ids=["pa"], per_pack_limit=50)
-    cursor.close()
+    write(path, writer)
     fresh = _store(tmp_path / "fresh.db")
-    _fill(fresh, rows + [("other", "alpha alpha", {"pack_id": "pb"})])
-    got = store.keyword_search("alpha", pack_ids=["pa"], limit=50)
-    assert all(hit["source_id"] != "other" for hit in got)
-    assert _shape(got) == _shape(fresh.keyword_search("alpha", pack_ids=["pa"], limit=50))
-    per = store.keyword_search_per_pack("alpha", pack_ids=["pa"], per_pack_limit=50)
-    assert _per_shape(per) == _per_shape(
-        fresh.keyword_search_per_pack("alpha", pack_ids=["pa"], per_pack_limit=50))
+    _fill(fresh, rows + after)
+    with caplog.at_level("WARNING", logger="opencrab.stores.local_sql_doc_store"):
+        for _ in ("during the cursor", "after the cursor"):
+            for scope in (["pa"], ["pb"], ["pa", "pb"]):
+                got = store.keyword_search("alpha", pack_ids=scope, limit=50)
+                want = fresh.keyword_search("alpha", pack_ids=scope, limit=50)
+                assert _ranked_ids(got) == _ranked_ids(want), scope
+                per = store.keyword_search_per_pack("alpha", pack_ids=scope, per_pack_limit=50)
+                want_per = fresh.keyword_search_per_pack("alpha", pack_ids=scope,
+                                                         per_pack_limit=50)
+                assert {p: _ranked_ids(h) for p, h in per.items()} == \
+                    {p: _ranked_ids(h) for p, h in want_per.items()}, scope
+            cursor.close()
+    assert _recomputes(caplog) == []
     writer.close()
+
+
+def test_a_pack_move_under_an_open_cursor_moves_the_fts_hit(env, caplog):  # noqa: F811
+    """The real ``MoveNodes`` path. Another owner of the same file keeps an old snapshot
+    open on its store connection while the move commits."""
+    from opencrab.stores._single_file import SharedSqliteFile
+
+    with env.shared.unit_of_work():
+        env.shared.validate_pack_writes({"alpha": env.shared.pack_incarnation("alpha")})
+        env.docs.upsert_source("a", "searchable source", {"pack_id": "alpha", "node_id": "a"})
+    path = env.shared.db_path
+    reader = LocalSQLDocStore(str(path), shared=SharedSqliteFile(str(path)))
+    try:
+        assert reader.available and reader.supports_keyword
+        assert [h["source_id"] for h in reader.keyword_search(
+            "searchable", pack_ids=["alpha"])] == ["a"]
+        cursor = reader._conn.execute("SELECT name FROM main.sqlite_master")
+        assert cursor.fetchone() is not None
+        assert _apply_move(env, _plan_move(env))["verified"]
+        with caplog.at_level("WARNING", logger="opencrab.stores.local_sql_doc_store"):
+            for _ in ("during the cursor", "after the cursor"):
+                assert [h["source_id"] for h in reader.keyword_search(
+                    "searchable", pack_ids=["destination-long"])] == ["a"]
+                assert reader.keyword_search("searchable", pack_ids=["alpha"]) == []
+                cursor.close()
+        assert _recomputes(caplog) == []
+    finally:
+        reader.close()
+
+
+def test_the_read_connection_closes_with_the_store(tmp_path, env):  # noqa: F811
+    """The rank reads on a per-thread connection of the store. ``close`` closes it, also
+    when the store shares its file with other stores that stay open."""
+    store = _store(tmp_path / "doc.db")
+    _fill(store, [("a", "alpha", {"pack_id": "pa"})])
+    assert store.keyword_search("alpha", pack_ids=["pa"])
+    read_conns = list(store._fts_read_conns)
+    assert read_conns and all(c is not store._conn for c in read_conns)
+    store.close()
+    for conn in read_conns:
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+
+    env.docs.upsert_source("s", "alpha", {"pack_id": "alpha"})
+    other = LocalSQLDocStore(env.shared.db_path, shared=env.shared)
+    assert other.keyword_search("alpha", pack_ids=["alpha"])
+    read_conns = list(other._fts_read_conns)
+    assert read_conns
+    other.close()
+    for conn in read_conns:
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+        assert conn not in env.shared.all_conns
+    assert env.docs.keyword_search("alpha", pack_ids=["alpha"])
 
 
 def _swap_cached_packs(cache) -> int:

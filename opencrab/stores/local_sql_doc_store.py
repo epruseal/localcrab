@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -135,6 +136,10 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         # #814: rows of the requested pack sets for the source FTS rank. It shares the
         # version token of the node BM25 cache and stays None when that token is off.
         self._fts_scope_cache: _frank.ScopeCache | None = None
+        # #814: per-thread read connections of the source FTS rank (_fts_read_conn).
+        self._fts_read = threading.local()
+        self._fts_read_lock = threading.Lock()
+        self._fts_read_conns: list[Any] = []
         self._init_conn_state(db_path, shared)
         try:
             self._init_db()
@@ -160,6 +165,13 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         token = getattr(self, "_bm25_token", None)
         if token is not None:
             token.close()
+        # #814: the read connections belong to this store, also on a shared file.
+        lock = getattr(self, "_fts_read_lock", None)
+        if lock is not None:
+            with lock:
+                read_conns, self._fts_read_conns = self._fts_read_conns, []
+            for conn in read_conns:
+                self._discard_conn(conn)
         super().close()
 
     def _init_db(self) -> None:
@@ -1016,13 +1028,19 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
     ) -> list[tuple[_frank.Hit, Any]]:
         """Rank in one read snapshot, keep ``pick(ranked)`` and read their rows.
 
-        The store opens the read transaction when the connection has none,
-        like ``node_bm25_search``. A caller transaction stays open and gets
-        no cache, because its snapshot may hold uncommitted writes.
+        When the thread connection has no transaction, the store opens the
+        read transaction on its own read connection (``_fts_read_conn``). A
+        statement that the caller keeps open on the thread connection holds an
+        older snapshot, and the #667 token rule would then accept a row map of
+        that snapshot (#814 verdict 2). A caller transaction stays open, uses
+        the thread connection and gets no cache, because its snapshot may hold
+        uncommitted writes.
         """
         scope = self._keyword_scope(pack_ids, spaces)
         conn = self._conn
         own = not conn.in_transaction
+        if own:
+            conn = self._fts_read_conn()
         open_cache = None
         token_source, cache = self._bm25_token, self._fts_scope_cache
         if own and token_source is not None and cache is not None:
@@ -1056,6 +1074,23 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         finally:
             if own:
                 conn.commit()
+
+    def _fts_read_conn(self) -> Any:
+        """This thread's read connection for the source FTS rank (#814).
+
+        Only ``_keyword_ranked`` uses it, and every statement there is read to
+        the end. So no statement holds an old snapshot between searches, and the
+        first read of a search takes the latest snapshot. ``close`` closes it.
+        """
+        conn = getattr(self._fts_read, "conn", None)
+        if conn is None:
+            conn = self._new_conn()
+            # A read connection makes no protected write (same as the token source).
+            _fts_rowid_guard.unregister(conn)
+            with self._fts_read_lock:
+                self._fts_read_conns.append(conn)
+            self._fts_read.conn = conn
+        return conn
 
     @staticmethod
     def _keyword_rows(
