@@ -242,7 +242,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | | `ontology_add_node` | 문법 검증 후 노드 추가/업데이트 |
 | | `ontology_add_edge` | 문법 검증 후 방향 엣지 추가 |
 | **조회** | `ontology_query` | 벡터+BM25+그래프 하이브리드 검색 (RRF 재랭킹, pack 필터, ReBAC 필터). 결과 문자열 길이 상한과 응답 예산은 [ARCHITECTURE.md 11절](docs/ARCHITECTURE.md#11-질의-응답-크기-처리-511) |
-| | `ontology_get_node` | node_id로 단일 노드 조회 |
+| | `ontology_get_node` | node_id로 단일 노드 조회. 판본 개정본 id는 `version_ref`, 논리 대상 id는 `version_axis`를 더한다(#841) |
 | | `ontology_list_nodes` | 노드 목록 (space·pack_id 필터). 판본 개정본 노드(`vrev:`)는 행과 `total`에서 빠진다(#841) |
 | | `ontology_list_edges` | 엣지 목록 (pack_id 필터). 끝점 하나라도 개정본인 엣지는 빠진다(#841) |
 | | `ontology_get_source_range` | 정확한 소스 위치(locator)의 UTF-8 바이트 구간 읽기 |

@@ -362,7 +362,12 @@ def ontology_add_edge(
             "decode. Then found stays true and the response adds "
             "property_decode_error=true at the top level. Its properties are not "
             "trustworthy. For a row so broken that its ownership cannot be read, "
-            "the tool answers found=false, as for an absent node. (#428)"
+            "the tool answers found=false, as for an absent node. (#428) "
+            "For a version revision id the response adds version_ref: the version, its "
+            "logical target, epoch, known_seq, the latest recorded state that used this "
+            "revision, current_use and closed_by. For a logical target id it adds "
+            "version_axis (valid or event); read versions with ontology_versions. Both "
+            "fields appear only when version rows exist. (#841)"
         ),
         "inputSchema": {
             "type": "object",
@@ -423,6 +428,14 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
     # at the top level so a caller does not read {} as a real empty node.
     if result.get("property_decode_error"):
         response["property_decode_error"] = True
+    # #841 (#809 10.2): a revision id gets ``version_ref`` and a logical
+    # target id gets ``version_axis``. Both appear only when version rows
+    # exist, so other responses keep their keys and shape.
+    from opencrab.versions import read
+
+    response.update(read.node_version_fields(
+        node_id, sorted(scope), graph=graph, docs=ctx.get("mongo"), vec=ctx.get("chroma"), sql=ctx.get("sql"),
+    ))
     return response
 
 

@@ -1162,9 +1162,29 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 - 그래프 저장소 함수의 분류 목록은 `tests/test_graph_read_inventory.py`가 소스에서
   수집해 대조한다. 분류 없는 새 읽기 함수가 생기면 시험이 실패한다.
 
+### 직접 읽기의 판본 필드
+
+`ontology_get_node`는 id를 직접 받으므로 개정본도 찾는다. 대신 판본 필드를 더해
+호출자가 그 행이 판본의 일부임을 알게 한다(#809 설계 10.2절).
+
+- 개정본 id는 `version_ref`를 더한다. 판본 식별 키(`version_id`, `logical_id`,
+  `jurisdiction`, `source_key`, `parallel_key`, `version_key`), `epoch`,
+  `known_seq`(지금 기록 경계 `B`), `state`, `current_use`, `closed_by`다.
+- `state`는 이 개정본을 가리킨 기록 상태 가운데 `recorded_from_seq <= B`인 가장
+  최근 상태 하나다. 모양은 `ontology_versions` 항목의 `state`와 같다. 그런 상태가
+  없으면 `null`이다. 나머지 상태는 `ontology_versions`의 `history`로 읽는다.
+- 그 상태가 `B`에 열려 있으면 `current_use`가 `true`다. 내용 정정이나 철회로
+  닫혔으면 `false`이고 `closed_by`가 `correction` 또는 `retraction`이다. 되돌린
+  내용이 같은 개정본을 다시 쓰면 최근 상태가 열려 있으므로 `true`다.
+- 논리 대상 id는 `version_axis`(`valid` 또는 `event`)를 더한다.
+- 두 필드는 판본 행이 있을 때만 생긴다. 판본 표가 없거나 판본 읽기를 할 수 없는
+  배치이면 응답은 지금과 같다. 범위 밖 id는 지금처럼 `found: false`다.
+- 노드 범위 확인과 판본 행은 같은 읽기 트랜잭션에서 읽는다. 노드 본문은 기존
+  조회가 읽는다. 개정본 본문은 불변이므로 두 읽기 사이의 쓰기가 본문을 바꾸지 않는다.
+
 ### 재현 명령
 
 ```bash
 .venv/bin/pytest tests/test_graph_read_inventory.py tests/test_versions_read_exclusion.py \
-  tests/test_versions_read_exclusion_dialects.py -q
+  tests/test_versions_read_exclusion_dialects.py tests/test_versions_get_node_fields.py -q
 ```
