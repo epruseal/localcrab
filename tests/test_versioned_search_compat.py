@@ -249,7 +249,10 @@ def test_large_scope_version_call_keeps_the_candidate_width_of_a_call_without_a_
 
     e = SearchEnv(tmp_path / "s", monkeypatch, ann=path == "ann")
     try:
-        for i in range(6):
+        # 수용 행이 판본 배수의 크기보다 많아야 후보 포함 단언이 예산 차이를 본다. ANN 기본 예산은
+        # 1로 낮춰 1단계 예산이 KNN 크기로 정해지게 한다.
+        monkeypatch.setattr(e.vec, "_ann_coarse_k", 1)
+        for i in range(40):
             e.seed_source(f"doc:{i}", f"zz-far omega plain source {i}", node_id=f"plain:{i}")
         out = e.record(batch(
             law_item("law:W:1", "old", body="zz-near omega expired words", valid_from="2020-01-01",
@@ -281,7 +284,9 @@ def test_large_scope_version_call_keeps_the_candidate_width_of_a_call_without_a_
         # 판본 없는 호출의 후보 가운데 수용 행은 모두 판본 호출의 후보다.
         ok = e.keep({now})
         for plain_ids, got_ids in zip(plain_scoped, got_scoped):
-            assert {i for i in plain_ids if ok(i)} <= set(got_ids)
+            accepted = {i for i in plain_ids if ok(i)}
+            assert len(accepted) > vec_mod._version_fetch_k(2)
+            assert accepted <= set(got_ids)
         assert got and all(ok(i) for i in got)
     finally:
         e.close()

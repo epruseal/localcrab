@@ -469,6 +469,11 @@ def cmd_measure(args) -> None:
     candidates = [("n", lambda n: max(int(n), 1)), ("current", real_fetch)]
     candidates += [(f"x{mult}", times(mult)) for mult in (2, 8, 16, 32)]
     candidates.append(("k_max", lambda n: vec_mod._VEC0_K_MAX))
+    if len(packs) > vec_mod._PACK_KNN_MAX:
+        # The version fetch size serves the per-pack exact path only. Above the pack limit the
+        # call keeps the size of a call without a version, so the candidates would all be equal.
+        candidates = []
+        m3["skipped"] = "the scope is above the pack limit; the version fetch size does not apply"
     for label, fn in candidates:
         calls = {"fallback": 0}
         real_match = vec_mod.SqliteVecStore._knn_matching
