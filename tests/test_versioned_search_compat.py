@@ -237,6 +237,56 @@ def test_first_version_raced_into_the_vector_cut_is_dropped_and_the_cut_is_refil
         e.close()
 
 
+@pytest.mark.parametrize("path", ["global", "ann"])
+def test_large_scope_version_call_keeps_the_candidate_width_of_a_call_without_a_version(
+        tmp_path, monkeypatch, path):
+    """6.1절과 #705: 팩 수가 상한을 넘으면 판본 호출은 판본 없는 호출과 같은 KNN 크기와 ANN 후보 예산을 쓴다.
+
+    fetch 배수(M3)는 팩별 정확 경로의 비용 값이다. ANN 경로에서는 그 크기가 1단계 후보 예산이 된다. 예산이
+    줄면 판본 없는 호출이 후보로 보는 수용 행을 판본 호출이 놓친다.
+    """
+    from opencrab.stores import sqlite_vec_store as vec_mod
+
+    e = SearchEnv(tmp_path / "s", monkeypatch, ann=path == "ann")
+    try:
+        for i in range(6):
+            e.seed_source(f"doc:{i}", f"zz-far omega plain source {i}", node_id=f"plain:{i}")
+        out = e.record(batch(
+            law_item("law:W:1", "old", body="zz-near omega expired words", valid_from="2020-01-01",
+                     valid_to="2021-01-01"),
+            law_item("law:W:1", "now", body="zz-near omega current words", valid_from="2021-01-01"),
+        ))
+        now = out["items"][1]["content_id"]
+        packs = [PACK] + [f"zz{i:02d}" for i in range(40)]
+        scope = e.scope()
+        assert scope.present
+        budgets: list[int] = []
+        real_bit = vec_mod.SqliteVecStore._knn_bit_rerank
+
+        def bit(self, qvec, coarse_k, n_results, **kw):
+            budgets.append(coarse_k)
+            return real_bit(self, qvec, coarse_k, n_results, **kw)
+
+        monkeypatch.setattr(vec_mod.SqliteVecStore, "_knn_bit_rerank", bit)
+        plain_scoped: list[list[str]] = []
+        got_scoped: list[list[str]] = []
+        _, plain_sizes, _ = _vector_calls(e, None, packs, 2, plain_scoped)
+        plain_budgets = list(budgets)
+        budgets.clear()
+        got, got_sizes, _ = _vector_calls(e, scope, packs, 2, got_scoped)
+        assert got_sizes == plain_sizes
+        assert budgets == plain_budgets
+        # ann은 실제로 ANN 후보 단계를 지나야 이 비교가 그 경로를 본다.
+        assert bool(budgets) == bool(got_scoped) == bool(plain_scoped) == (path == "ann")
+        # 판본 없는 호출의 후보 가운데 수용 행은 모두 판본 호출의 후보다.
+        ok = e.keep({now})
+        for plain_ids, got_ids in zip(plain_scoped, got_scoped):
+            assert {i for i in plain_ids if ok(i)} <= set(got_ids)
+        assert got and all(ok(i) for i in got)
+    finally:
+        e.close()
+
+
 def test_result_unit_is_judged_once_per_call(tmp_path, monkeypatch):
     """8.2절: 같은 결과 단위의 개정본이 여럿 결과에 있어도 단위 판정은 호출 하나에서 한 번이다."""
     from opencrab.versions import read

@@ -968,9 +968,12 @@ class SqliteVecStore(_SqliteConnMixin):
         # request above `_VEC0_K_MAX` rows or a table without the standard layout.
         if predicate is None or pack_only or prefix_pack_only:
             fetch_k = min(max(int(n_results), 1), _VEC0_K_MAX)
-        elif row_predicate is not None and not row_predicate.spaces and not row_predicate.prefix_only:
-            # #810 HS1: the version test alone. The value only changes the cost: the cut check
-            # and the exact fallback keep the answer exact (design 6.1, M3).
+        elif (row_predicate is not None and not row_predicate.spaces and not row_predicate.prefix_only
+              and pack_values is not None):
+            # #810 HS1: the version test alone on the per-pack exact path. The value only changes
+            # the cost: the cut check and the exact fallback keep the answer exact (design 6.1,
+            # M3). The large-scope path keeps the size of a call without a version: there the
+            # size is also the ANN candidate budget, and a smaller budget loses accepted rows.
             fetch_k = _version_fetch_k(n_results)
         else:
             fetch_k = _VEC0_K_MAX
@@ -2322,8 +2325,9 @@ class SqliteVecStore(_SqliteConnMixin):
 # ---------------------------------------------------------------------------
 
 
-# #810 HS1: KNN rows per call when the filter is the version test alone (no space filter). The
-# value changes only the cost; the cut check and the exact fallback keep the answer exact.
+# #810 HS1: KNN rows per call of the per-pack exact path when the filter is the version test
+# alone (no space filter). The value changes only the cost; the cut check and the exact
+# fallback keep the answer exact. The large-scope path does not use it (see ``query``).
 # The #842 M3 measurement chose it: with up to 10 versions per article, 16 times n kept
 # every call off the exact fallback, and the fallback is the slow part.
 _VERSION_FETCH_MULT = 16
