@@ -316,7 +316,8 @@ def test_version_store_without_versions_checks_node_bm25_results_without_sql(tmp
         assert got == plain and plain
         assert not any("SELECT 1 WHERE" in s for s in statements)
         e.record(batch(law_item("law:Z:1", "z", body="omega raced words", valid_from="2025-01-01")))
-        e.docs.node_bm25_sync_pending()
+        # 단일 파일의 쓰기는 색인 항목을 같은 단위에서 고친다.
+        assert e.docs.node_bm25_ready() is True
         full = _node_bm25(e, None)
         assert any(i.startswith("vrev:") for i in full)
         assert _node_bm25(e, scope) == [i for i in full if not i.startswith("vrev:")]
