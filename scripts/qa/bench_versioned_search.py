@@ -11,10 +11,15 @@
   쓴다. 조문마다 판본 ``V``개가 이어지는 유효 구간을 갖고, 지금 시각을 담은 판본은 하나다. 판본
   본문은 서로 비슷하다(혼잡). ``--accepted-only``는 지금 판본만 쓴다(시점 통계 대조 말뭉치).
   ``--no-install``은 판본 표 없는 파일에 일반 행만 쓴다(M1).
-- ``measure <dir> <out.json> [--runs N] [--queries Q] [--accepted DIR]``: M2~M6을 잰다.
-  ``--accepted``는 같은 ``--articles``, ``--versions``, ``--chunks``, ``--ann``으로 만든
+- ``measure <dir> <out.json> [--runs N] [--queries Q] [--accepted DIR] [--scope-packs S]``: M2~M6을
+  잰다. ``--accepted``는 같은 ``--articles``, ``--versions``, ``--chunks``, ``--ann``으로 만든
   ``--accepted-only`` 말뭉치다. 모양이 다르면 시점 말뭉치 대조를 건너뛴다. 판본 없는 호출에 자체
   상한이 있어 오라클이 앞부분만 알면(``oracle_prefix_only``) 그 앞부분만 대조한다.
+  ``--scope-packs``는 행이 없는 팩 이름을 더해 레그의 팩 목록을 ``S``개로 늘린다. 팩 목록 하나는
+  정확한 팩 KNN을 쓴다. ``S``가 ``_PACK_KNN_MAX``를 넘으면 ``--ann`` 말뭉치의 벡터 레그는 ANN 범위
+  후보 경로를 쓴다. ``scoped_candidate_calls``는 판본 호출이 그 경로를 지난 횟수다. ANN 경로는
+  근사이므로 ``M2_ann_recall``이 실제 팩 하나의 정확 KNN을 정답으로 판본 호출과 판본 없는 호출의
+  재현율을 함께 낸다.
 - ``plain <dir> <out.json> [--runs N] [--queries Q]``: 판본 표 없는 파일에서 ``ontology_query``
   입구의 지연과 결과 요약을 잰다(M1). 변경 전 코드에도 있는 API만 쓰므로 변경 전후 코드로 같은
   명령을 돌려 ``compare``로 비교한다.
@@ -306,6 +311,22 @@ def _oracle(ids: list[str], ok, k: int) -> list[str]:
     return [i for i in ids if not str(i).startswith("vrev:") or ok(i)][:k]
 
 
+def _scope_packs(size: int) -> list[str]:
+    """The real pack, then pack names without rows (the scope size changes the vector path)."""
+    return [PACK] + [f"pad-{i}" for i in range(max(size, 1) - 1)]
+
+
+def _count_scoped(vec_mod, counter: dict[str, int]):
+    """Count the calls of the ANN scope candidate stage (#705)."""
+    real = vec_mod.SqliteVecStore._scoped_candidates
+
+    def spy(self, *a, **kw):
+        counter["n"] += 1
+        return real(self, *a, **kw)
+
+    return patch.object(vec_mod.SqliteVecStore, "_scoped_candidates", spy)
+
+
 def cmd_measure(args) -> None:
     import opencrab
     from opencrab.pack.read_scope import read_scope
@@ -325,25 +346,30 @@ def cmd_measure(args) -> None:
                               "present": scope.present, "accepted_sources": len(acc_sources),
                               "accepted_revisions": len(acc_nodes)}
     k = 10
+    packs = _scope_packs(args.scope_packs)
+    report["scope_packs"] = len(packs)
+    scoped = {"n": 0}
+    count_scoped = _count_scoped(vec_mod, scoped)
+    count_scoped.start()
 
     from opencrab.ontology import query as query_mod
 
-    def vector(version, limit=k):
+    def vector(version, limit=k, scope_packs=None):
         kw = {"version": version} if version is not None else {}
         # The oracle call lifts the leg cap (_VECTOR_LIMIT_MAX) so that it sees the full ranking.
         lift = patch.object(query_mod, "_VECTOR_LIMIT_MAX", limit) if limit > k else contextlib.nullcontext()
         with lift:
-            hits = world.hybrid._vector_search(q, None, limit, pack_ids=[PACK], warnings=[], **kw)
+            hits = world.hybrid._vector_search(q, None, limit, pack_ids=scope_packs or packs, warnings=[], **kw)
         return [h.source_id for h in hits]
 
     def bm25(version, limit=k):
         kw = {"version": version} if version is not None else {}
-        res = world.docs.node_bm25_search(q, pack_ids=[PACK], limit=limit, **kw)
+        res = world.docs.node_bm25_search(q, pack_ids=packs, limit=limit, **kw)
         return [h["node_id"] for h in res[0]] if res is not None else None
 
     def fts(version, limit=k):
         kw = {"version": version} if version is not None else {}
-        return [h["source_id"] for h in world.docs.keyword_search(q, pack_ids=[PACK], limit=limit, **kw)]
+        return [h["source_id"] for h in world.docs.keyword_search(q, pack_ids=packs, limit=limit, **kw)]
 
     legs = {"vector": (vector, lambda i: i in acc_sources), "bm25_db": (bm25, lambda i: i in acc_nodes),
             "fts": (fts, lambda i: i in acc_sources)}
@@ -352,8 +378,11 @@ def cmd_measure(args) -> None:
         with_v, without = [], []
         mismatches = 0
         short = 0
+        scoped_calls = 0
         for q in queries:
+            before = scoped["n"]
             got, t1 = _timed(lambda fn=fn: fn(scope), args.runs)
+            scoped_calls += scoped["n"] - before
             full, t2 = _timed(lambda fn=fn: fn(None, 500), 1)
             with_v += t1
             without += t2
@@ -369,8 +398,23 @@ def cmd_measure(args) -> None:
             elif got != expected:
                 mismatches += 1
         m2[name] = {"with_version": _dist(with_v), "oracle_call_limit_500": _dist(without),
-                    "oracle_mismatches": mismatches, "oracle_prefix_only": short, "queries": len(queries)}
+                    "oracle_mismatches": mismatches, "oracle_prefix_only": short, "queries": len(queries),
+                    "scoped_candidate_calls": scoped_calls}
     report["M2"] = m2
+    if meta["ann"] and len(packs) > vec_mod._PACK_KNN_MAX:
+        # The ANN path is approximate (#705). Its truth is the exact pack KNN of the one real
+        # pack. The call without a version gives the recall of the existing ANN contract.
+        recall: dict[str, Any] = {}
+        for label, version in (("with_version", scope), ("without_version", None)):
+            hit, same = 0, 0
+            for q in queries:
+                exact = vector(version, scope_packs=[PACK])
+                approx = vector(version)
+                hit += len(set(exact) & set(approx))
+                same += exact == approx
+            recall[label] = {"recall_at_k": round(hit / (k * len(queries)), 4), "same_order": same,
+                             "queries": len(queries)}
+        report["M2_ann_recall"] = recall
     other_meta = None
     if args.accepted:
         other_meta = json.loads((Path(args.accepted) / "bench.json").read_text(encoding="utf-8"))
@@ -398,12 +442,12 @@ def cmd_measure(args) -> None:
             overlap = []
             for q in queries:
                 a = key_of(world, [h.source_id for h in world.hybrid._vector_search(
-                    q, None, k, pack_ids=[PACK], warnings=[], version=scope)])
+                    q, None, k, pack_ids=packs, warnings=[], version=scope)])
                 b = key_of(other, [h.source_id for h in other.hybrid._vector_search(
-                    q, None, k, pack_ids=[PACK], warnings=[], version=o_scope)])
-                fa = key_of(world, [h["source_id"] for h in world.docs.keyword_search(q, pack_ids=[PACK], limit=k,
+                    q, None, k, pack_ids=packs, warnings=[], version=o_scope)])
+                fa = key_of(world, [h["source_id"] for h in world.docs.keyword_search(q, pack_ids=packs, limit=k,
                                                                                     version=scope)])
-                fb = key_of(other, [h["source_id"] for h in other.docs.keyword_search(q, pack_ids=[PACK], limit=k,
+                fb = key_of(other, [h["source_id"] for h in other.docs.keyword_search(q, pack_ids=packs, limit=k,
                                                                                     version=o_scope)])
                 overlap.append({"vector_same_order": a == b, "fts_same_order": fa == fb,
                                 "fts_overlap": len(set(fa) & set(fb)) / max(len(fa), 1)})
@@ -434,6 +478,7 @@ def cmd_measure(args) -> None:
             return real_match(self, *a, **kw)
 
         times, results = [], []
+        before = scoped["n"]
         with patch.object(vec_mod, "_version_fetch_k", fn), patch.object(vec_mod.SqliteVecStore, "_knn_matching",
                                                                          spy):
             for q in queries:
@@ -443,7 +488,8 @@ def cmd_measure(args) -> None:
         if baseline is None:
             baseline = results
         m3[label] = {"latency": _dist(times), "fallback_calls": calls["fallback"],
-                     "calls": len(queries) * (args.runs + 1), "same_results_as_n": results == baseline}
+                     "calls": len(queries) * (args.runs + 1), "same_results_as_n": results == baseline,
+                     "scoped_candidate_calls": scoped["n"] - before}
     m3["current_value"] = {"mult": vec_mod._VERSION_FETCH_MULT, "k_for_request": real_fetch(
         __import__("opencrab.ontology.query", fromlist=["_vector_request_size"])._vector_request_size(
             k, overfetch=False))}
@@ -483,6 +529,7 @@ def cmd_measure(args) -> None:
         m6[label] = {"latency": _dist(times), "warnings": sorted(warns)}
     os.environ.pop("OPENCRAB_BM25_DB_INDEX", None)
     report["M6"] = m6
+    count_scoped.stop()
     world.close()
     Path(args.out).write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False)[:4000])
@@ -539,6 +586,7 @@ def main() -> None:
     m.add_argument("--runs", type=int, default=5)
     m.add_argument("--queries", type=int, default=30)
     m.add_argument("--accepted")
+    m.add_argument("--scope-packs", type=int, default=1)
     p = sub.add_parser("plain")
     p.add_argument("dir")
     p.add_argument("out")
