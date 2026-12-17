@@ -331,12 +331,13 @@ def test_large_scope_version_call_keeps_the_candidate_width_of_a_call_without_a_
     e = SearchEnv(tmp_path / "s", monkeypatch, ann=path == "ann")
     try:
         # 수용 행이 판본 배수의 크기보다 많아야 후보 포함 단언이 예산 차이를 본다. ANN 기본 예산은
-        # 1로 낮춰 1단계 예산이 KNN 크기로 정해지게 한다.
+        # 1로 낮춰 1단계 예산이 KNN 크기로 정해지게 한다. 만료 판본은 표지어 없는 기본 벡터라 해밍
+        # 순서의 맨 뒤에 있다. 그래서 작은 예산의 걷기는 첫 블록의 수용 행만으로 멈춘다.
         monkeypatch.setattr(e.vec, "_ann_coarse_k", 1)
         for i in range(40):
             e.seed_source(f"doc:{i}", f"zz-far omega plain source {i}", node_id=f"plain:{i}")
         out = e.record(batch(
-            law_item("law:W:1", "old", body="zz-near omega expired words", valid_from="2020-01-01",
+            law_item("law:W:1", "old", body="omega expired words", valid_from="2020-01-01",
                      valid_to="2021-01-01"),
             law_item("law:W:1", "now", body="zz-near omega current words", valid_from="2021-01-01"),
         ))
