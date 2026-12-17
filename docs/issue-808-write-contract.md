@@ -282,7 +282,7 @@
 
 원자료를 권위로 삼는 전량 재적재 적재기(예: 새로 빌드한 법령 팩)는 실행을 시작할 때 한 번 `dry_run`으로 기대 상태를 읽어 묶음에 넣는다. 이것은 지금 증분 적재가 `live_pack_state` 스냅숏을 먼저 읽는 흐름과 같다. 그 실행 안의 재시도는 같은 묶음을 쓴다. `dry_run` 결과와 실제 쓰기 사이에 다른 작성자가 확정하면 8.2절의 표가 `version_state_conflict`로 거부하고, 적재기는 그 항목을 보고하고 멈춘다. 같은 원자료 빌드로 실행을 다시 시작하는 것은 운영자의 새 결정이며 그때 기대 상태를 다시 읽는다. 옛 빌드의 입력 파일을 다시 적재하면 뒤의 정정을 옛 값으로 되돌리는 정정이 된다. 그래서 적재기는 마지막으로 적재한 원자료 빌드 식별자를 자기 적재 기록에 두고 그보다 옛 빌드의 실행을 거부한다. 이 기록과 빌드 순서 규칙은 적재기의 것이다. 판본 상태와 `state_digest`에 넣지 않는다. 내용이 같은 새 빌드가 매번 정정을 만들지 않게 하기 위해서다.
 
-적재기 구현(#848): 입력 줄마다 `build`(`{id, built_at}`, `built_at`은 오프셋을 적은 일시)를 적고 모든 줄이 같아야 한다. 팩별 적재 기록은 선택 표 `version_loader_builds`에 둔다. 판정은 `built_at`의 순간이 기록보다 뒤이면 받고, 같은 순간이면 같은 `id`만 받는다(같은 빌드의 재시작). 그 밖은 `version_build_stale`이고 응답의 `state.recorded_build`가 기록된 빌드다. 대조와 기록 갱신은 각 줄의 판본 쓰기 트랜잭션 안에서 한다. 그래서 거부된 줄은 기록을 바꾸지 않고, 앞 실행과 겹친 옛 실행의 다음 줄은 새 빌드가 올린 기록을 보고 거부된다. `fill_expected`는 `expected`가 없는 `record` 항목만 채운다. 미등록은 `"absent"`, 현재 상태는 digest와 무관하게 그 `{epoch, recorded_from_seq}`다. 철회 상태와 `retract` 항목은 채우지 않는다(W-05). 팩 삭제는 그 팩의 적재 기록도 지운다(11.1절). 이 표는 판본 스키마 판정의 기대 목록 밖이다. 표가 없는 설치 파일은 설치됨이고 적재기만 `version_write_unavailable`이다. `versions install --apply`가 표를 더한다.
+적재기 구현(#848): 입력 줄마다 `build`(`{id, built_at}`, `built_at`은 오프셋을 적은 일시)를 적고 모든 줄이 같아야 한다. 팩별 적재 기록은 선택 표 `version_loader_builds`에 둔다. 판정은 `built_at`의 순간이 기록보다 뒤이면 받고, 같은 순간이면 같은 `id`만 받는다(같은 빌드의 재시작). 그 밖은 `version_build_stale`이고 응답의 `state.recorded_build`가 기록된 빌드다. 대조와 기록 갱신은 각 줄의 판본 쓰기 트랜잭션 안에서 한다. 그래서 거부된 줄은 기록을 바꾸지 않고, 앞 실행과 겹친 옛 실행의 다음 줄은 새 빌드가 올린 기록을 보고 거부된다. `fill_expected`는 `expected`가 없는 `record` 항목만 채운다. 미등록은 `"absent"`, 현재 상태는 digest와 무관하게 그 `{epoch, recorded_from_seq}`다. 철회 상태와 `retract` 항목은 채우지 않는다(W-05). `--fill-expected --dry-run`은 보충한 입력으로 예상 결과를 다시 판정한다. 팩 삭제는 그 팩의 적재 기록도 지운다(11.1절). 설치, 적재, 삭제가 같은 표 정의를 확인한다. 정의가 다르면 원자 삭제와 저널 재개 모두 변경을 거부한다. 이 표는 판본 스키마 판정의 기대 목록 밖이다. 표가 없는 설치 파일은 설치됨이고 적재기만 `version_write_unavailable`이다. `versions install --apply`가 표를 더한다.
 
 ## 9. 원자성, 실패, 동시 쓰기
 
@@ -526,7 +526,7 @@
 
 - MCP `ontology_record_versions`: 오류 객체를 응답으로 낸다. 묶음 안의 신원 키(`owner_id` 등)는 도구 디스패처가 먼저 `ForbiddenArgumentError`로 거부한다. 다른 입구에서는 `invalid_request`다.
 - REST `POST /api/versions`: 오류 객체를 `detail`에 싣는다. 입력 검증 400, 기대 상태와 트랜잭션 안 거부(`version_precondition_required`, `version_state_conflict`, 트랜잭션 안 이름들, `reserved_id`, `fork_copy_reingest_forbidden`, `version_build_stale`, `pack_write_rejected`) 409, `version_write_unavailable` 503, 예상 밖 실패 500이다. 팩 없음 404와 공개된 남의 팩 403의 `detail`은 `/api/nodes`와 같은 문장이다.
-- CLI `versions record`와 `versions load`: 결과를 JSON 한 줄로 내고 거부와 실패는 종료 코드 1이다. 적재기의 멈춤은 보고의 `stopped`(줄 번호, 분류, 오류 객체)다.
+- CLI `versions record`와 `versions load`: 결과를 JSON 한 줄로 내고 거부와 실패는 종료 코드 1이다. 적재 대상 디렉터리가 없으면 `version_write_unavailable`로 거부한다. 적재기의 멈춤은 보고의 `stopped`(줄 번호, 분류, 오류 객체)다.
 
 성공 응답은 아래 모양이다.
 

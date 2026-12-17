@@ -104,6 +104,7 @@ def _make_stores(
     vector: bool = False,
     doc: bool = False,
     sql: bool = False,
+    json_errors: bool = False,
 ) -> SimpleNamespace:
     """Construct only the store backends a command actually needs.
 
@@ -149,7 +150,7 @@ def _make_stores(
                     close()
                 except Exception:  # noqa: BLE001, S110 - the original error wins
                     pass
-        if isinstance(exc, ChromaLockTimeoutError):
+        if isinstance(exc, ChromaLockTimeoutError) and not json_errors:
             # Same operator-facing shape the rest of this module uses for a
             # deployment problem: an actionable message and exit 1, not a
             # traceback. The vector-store call sits outside every command's
@@ -2188,7 +2189,7 @@ def _versions_principal():
 def _versions_write_stores():
     from opencrab.config import get_settings
     # 한 번 실행하는 CLI에는 무효화할 검색 캐시가 없다.
-    return _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True)
+    return _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True, json_errors=True)
 
 
 @versions.command("record")
@@ -2212,8 +2213,8 @@ def versions_record(input_path: str, dry_run: bool) -> None:
         return
     if dry_run and isinstance(batch, dict):
         batch = {**batch, "dry_run": True}
-    principal = _versions_principal()
     try:
+        principal = _versions_principal()
         stores = _versions_write_stores()
         with principal_scope(principal), write_lock():
             result = entry.record(batch, graph=stores.graph, docs=stores.doc, vec=stores.vector, sql=stores.sql,
@@ -2239,19 +2240,23 @@ def versions_load(pack_id: str, input_path: str, fill_expected: bool, dry_run: b
     """
     from opencrab.auth import principal_scope
     from opencrab.locking import write_lock
+    from opencrab.pack.live_data import require_live_data
     from opencrab.pack.load_versions import load_versions
     from opencrab.versions import entry
 
-    principal = _versions_principal()
+    # 저장소 생성과 잠금이 디렉터리를 만들기 전에 확인한다. 함수 자체도 같은 가드를 지킨다.
     try:
+        require_live_data("load_versions")
+    except SystemExit:
+        _versions_emit({"error": "version_write_unavailable", "item": None, "version_id": None,
+                        "detail": "the loader requires an existing data directory"}, failed=True)
+        return
+    try:
+        principal = _versions_principal()
         stores = _versions_write_stores()
         with principal_scope(principal), write_lock():
             report = load_versions(pack_id, input_path, graph=stores.graph, docs=stores.doc, vec=stores.vector,
                                    sql=stores.sql, fill_expected=fill_expected, dry_run=dry_run)
-    except FileNotFoundError:
-        _versions_emit({"error": "invalid_request", "item": None, "version_id": None,
-                        "detail": "the versions input does not exist"}, failed=True)
-        return
     except Exception as exc:  # noqa: BLE001 -- 예외 원문을 출력과 기록에 싣지 않는다(관측 규칙)
         refused = entry.refusal(exc)
         _versions_emit(refused.payload if refused is not None else entry.failure("cli", exc), failed=True)

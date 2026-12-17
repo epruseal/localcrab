@@ -271,3 +271,131 @@ def test_cli_load_reports_and_exit_codes(env):
     code, report, _ = _cli(env, ["load", "--pack", PACK, "--input", str(fill), "--fill-expected"])
     assert code == 0 and report["filled"] == 1
     assert report["batches"][0]["items"][0]["result"] == "corrected"
+
+
+@pytest.fixture
+def busy_write_lock(rest, monkeypatch):
+    """별도 스레드가 실제 write.lock을 잡는다. 인증 토큰 발급은 그 전에 마친다."""
+    import threading
+
+    from opencrab import locking
+
+    ready, release = threading.Event(), threading.Event()
+
+    def hold():
+        with locking.write_lock(purpose=SECRET):
+            ready.set()
+            release.wait(timeout=30)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert ready.wait(timeout=10)
+        monkeypatch.setattr(locking, "default_lock_wait_timeout", lambda: 0.05)
+        yield
+    finally:
+        release.set()
+        holder.join(timeout=10)
+        assert not holder.is_alive()
+
+
+@pytest.mark.parametrize("modern", [False, True], ids=["legacy", "modern"])
+def test_mcp_transport_lock_timeout(env, busy_write_lock, caplog, modern):
+    from opencrab.mcp.server import MCPServer
+
+    params = {"name": "ontology_record_versions", "arguments": {"batch": batch(law_item())}}
+    if modern:
+        params["_meta"] = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                           "io.modelcontextprotocol/clientCapabilities": {}}
+    req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+    with principal_scope(env.principal):
+        result = MCPServer()._handle_raw(json.dumps(req))["result"]
+    if modern:
+        assert result["isError"] is True
+    out = json.loads(result["content"][0]["text"])
+    assert out == {"error": "version_write_failed", "item": None, "version_id": None,
+                   "detail": "version write failed (TimeoutError)"}
+    assert env.scalar("SELECT last_seq FROM record_clock") == 0
+    assert SECRET not in caplog.text and "Traceback" not in caplog.text and "write.lock" not in caplog.text
+
+
+def test_rest_transport_lock_timeout(env, rest, busy_write_lock, caplog):
+    from fastapi.testclient import TestClient
+
+    client = TestClient(rest.api.app, raise_server_exceptions=False)
+    response = client.post("/api/versions", json=batch(law_item()), headers=rest.headers)
+    assert response.status_code == 500
+    assert response.json()["detail"] == {"error": "version_write_failed", "item": None, "version_id": None,
+                                         "detail": "version write failed (TimeoutError)"}
+    assert env.scalar("SELECT last_seq FROM record_clock") == 0
+    assert SECRET not in caplog.text and "Traceback" not in caplog.text and "write.lock" not in caplog.text
+
+
+@pytest.mark.parametrize("cmd", ["record", "load"])
+def test_cli_principal_failure_json(env, cmd, caplog):
+    from click.testing import CliRunner
+
+    from opencrab import cli
+
+    args = ["versions", cmd, "--input", "-"]
+    if cmd == "load":
+        args += ["--pack", PACK]
+    with mock.patch("opencrab.auth.require_local_principal", side_effect=ValueError(SECRET)):
+        got = CliRunner().invoke(cli.main, args, input=json.dumps(batch(law_item())))
+    assert got.exit_code == 1 and isinstance(got.exception, SystemExit)
+    assert json.loads(got.stdout)["error"] == "version_write_failed"
+    assert SECRET not in got.output + caplog.text
+    assert env.scalar("SELECT last_seq FROM record_clock") == 0
+
+
+def test_cli_loader_guard_json(env, monkeypatch, caplog):
+    from click.testing import CliRunner
+
+    from opencrab import cli
+
+    monkeypatch.delenv("LOCAL_DATA_DIR")
+    monkeypatch.setattr("opencrab.locking.lock_data_dir", lambda: str(env.d))
+    stores = SimpleNamespace(graph=env.graph, vector=env.vec, doc=env.docs, sql=env.sql)
+    with mock.patch.object(cli, "_versions_write_stores", return_value=stores) as factory, \
+            mock.patch("opencrab.auth.require_local_principal", return_value=env.principal):
+        got = CliRunner().invoke(cli.main, ["versions", "load", "--input", "missing", "--pack", PACK])
+    assert got.exit_code == 1 and json.loads(got.stdout)["error"] == "version_write_unavailable"
+    assert "LOCAL_DATA_DIR" not in got.output + caplog.text
+    factory.assert_not_called()
+    assert env.scalar("SELECT last_seq FROM record_clock") == 0
+
+
+def test_cli_load_embedding_missing_file_is_not_missing_input(env, monkeypatch, caplog):
+    path = env.next_input_path("versions.jsonl")
+    path.write_text(json.dumps(loader_line(batch(law_item()), next_build(env))) + "\n", encoding="utf-8")
+
+    def fail(_texts):
+        raise FileNotFoundError(SECRET)
+
+    monkeypatch.setattr(env.vec, "prepare_upsert_vectors", fail)
+    code, out, raw = _cli(env, ["load", "--pack", PACK, "--input", str(path)])
+    assert code == 1 and out["error"] == "version_write_failed"
+    assert SECRET not in raw + caplog.text and "FileNotFoundError" in out["detail"]
+    assert env.loader_rows() == []
+
+
+@pytest.mark.parametrize("cmd", ["record", "load"])
+def test_cli_broken_user_table_returns_sanitized_json(env, cmd, caplog):
+    from click.testing import CliRunner
+    from sqlalchemy import create_engine
+
+    from opencrab import cli
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE users (user_id TEXT, is_local INTEGER)")
+    sql = SimpleNamespace(_engine=engine, available=True, close=engine.dispose)
+    args = ["versions", cmd, "--input", "-"]
+    if cmd == "load":
+        args += ["--pack", PACK]
+    with mock.patch("opencrab.stores.factory.make_auth_sql_store", return_value=sql):
+        got = CliRunner().invoke(cli.main, args, input=json.dumps(batch(law_item())))
+    assert got.exit_code == 1 and isinstance(got.exception, SystemExit)
+    payload = json.loads(got.stdout)
+    assert payload["error"] == "version_write_failed" and "OperationalError" in payload["detail"]
+    assert "SELECT" not in got.output + caplog.text and "no such column" not in got.output + caplog.text

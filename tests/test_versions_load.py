@@ -416,3 +416,181 @@ def test_new_build_during_embedding_refuses_old_batch_inside_transaction(env, mo
     assert old["stopped"]["error"]["error"] == "version_build_stale"
     assert _recorded(env)[0] == "build-3"
     assert env.scalar("SELECT count(*) FROM logical_targets WHERE logical_id = 'law:L:old'") == 0
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["atomic", "journal"])
+@pytest.mark.parametrize("layout", ["upper", "mismatch", "absent"])
+def test_delete_loader_layout(env, resume, layout):
+    """원자 삭제와 저널 재개가 설치 및 적재와 같은 표 판정을 사용한다."""
+    from opencrab.pack import load
+    from opencrab.pack.ownership import create_pack
+    from tests._version_env import OTHER
+
+    with shared_write_unit(env.sql) as conn:
+        conn.execute("DROP TABLE version_loader_builds")
+        if layout != "absent":
+            conn.execute(vschema.LOADER_TABLE_DDL.replace(vschema.LOADER_TABLE, vschema.LOADER_TABLE.upper()))
+    if layout == "absent":
+        env.direct(batch(law_item()))
+    else:
+        assert vschema.loader_table_state(env.conn) == vschema.LoaderTableState.OK
+        assert _load(env, _file(env, _line(law_item(), build=_build(5))))["stopped"] is None
+        assert _load(env, _file(env, _line(law_item("law:other"), build=_build(3))), pack=OTHER)["stopped"] is None
+        if layout == "mismatch":
+            with shared_write_unit(env.sql) as conn:
+                conn.execute("DROP TABLE version_loader_builds")
+                conn.execute("CREATE TABLE version_loader_builds(pack_id TEXT, build_id TEXT, built_at TEXT)")
+                conn.execute("INSERT INTO version_loader_builds VALUES (?, 'foreign', 'unrelated')", (PACK,))
+            assert vschema.loader_table_state(env.conn) == vschema.LoaderTableState.MISMATCH
+    if resume:
+        load._start_single_file_delete(env.shared, env.sql, env.principal, PACK, str(env.d))
+
+    def delete():
+        with principal_scope(env.principal):
+            if resume:
+                return load._single_file_delete(env.shared, env.sql, env.principal, PACK, env.graph, env.docs,
+                                                env.vec, True, 5)
+            return load.delete_pack(PACK, env.graph, env.docs, env.vec, sql=env.sql)
+
+    if layout == "mismatch":
+        before = env.counts()
+        with pytest.raises(RuntimeError, match="version_loader_builds"):
+            delete()
+        assert env.counts() == before
+        assert _recorded(env) == ("foreign", "unrelated")
+        assert env.scalar("SELECT count(*) FROM packs WHERE pack_id = ?", (PACK,)) == 1
+        state = env.scalar("SELECT state FROM pack_delete_operations WHERE pack_id = ?", (PACK,))
+        assert state == ("pending" if resume else None)
+        return
+    delete()
+    assert env.scalar("SELECT count(*) FROM versions WHERE pack_id = ?", (PACK,)) == 0
+    if layout == "upper":
+        assert _recorded(env) is None
+        assert _recorded(env, OTHER)[0] == "build-3"
+        if not resume:
+            create_pack(env.sql, env.user_id, PACK)
+            assert _load(env, _file(env, _line(law_item(), build=_build(1))))["stopped"] is None
+
+
+def test_filled_preview_matches_apply(env):
+    assert _load(env, _file(env, _line(law_item(), build=_build(1))))["stopped"] is None
+    path = _file(env, _line(law_item(body="changed"), law_item("law:L:new"), build=_build(2)))
+    before = env.counts(), _recorded(env)
+    preview = _load(env, path, fill_expected=True, dry_run=True)
+    assert (env.counts(), _recorded(env)) == before
+    applied = _load(env, path, fill_expected=True)
+    assert preview["filled"] == applied["filled"] == 2
+    for report in (preview, applied):
+        assert [row["result"] for row in report["batches"][0]["items"]] == ["corrected", "recorded"]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("day", [1, 9])
+def test_owner_swap_does_not_reveal_new_build_or_state(env, monkeypatch, dry_run, day):
+    """다른 연결이 인가 직후 팩을 교체해도 새 소유자의 빌드와 판본 상태를 노출하지 않는다."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from opencrab.auth import Principal, create_user
+    from opencrab.pack import load, write_gate
+    from opencrab.pack.ownership import create_pack
+
+    user = create_user(env.sql, "other-writer")
+    replacement = Principal(user_id=user, is_local=False, disabled=False)
+    path = _file(env, _line(law_item(), build=_build(day)))
+    foreign = _file(env, _line(law_item(body="new owner"), build=_build(5, "private-build")))
+    original = write_gate.authorize
+
+    def swap():
+        with principal_scope(env.principal):
+            load.delete_pack(PACK, env.graph, env.docs, env.vec, sql=env.sql)
+        create_pack(env.sql, user, PACK)
+        with principal_scope(replacement):
+            result = load_versions(PACK, foreign, graph=env.graph, docs=env.docs, vec=env.vec, sql=env.sql)
+            assert result["stopped"] is None
+
+    def replace_after_auth(*args, **kwargs):
+        result = original(*args, **kwargs)
+        monkeypatch.setattr(write_gate, "authorize", original)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(swap).result(timeout=30)
+        return result
+
+    monkeypatch.setattr(write_gate, "authorize", replace_after_auth)
+    report = _load(env, path, dry_run=dry_run)
+    assert _recorded(env)[0] == "private-build"
+    assert "private-build" not in repr(report) and "state_digest" not in repr(report)
+    if dry_run:
+        assert report["batches"][0]["items"][0]["state"] == {"kind": "absent"}
+    else:
+        assert report["stopped"]["error"]["error"] == "pack_write_rejected"
+    assert _load(env, path, dry_run=dry_run)["stopped"]["kind"] == "not_found"
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_loader_rejects_outer_transaction_before_writing(env, raw, monkeypatch):
+    from opencrab.versions.errors import VersionWriteError
+
+    path = _file(env, _line(law_item(), build=_build(1)), _line(law_item(body="changed"), build=_build(1)))
+    before = env.counts(), env.loader_rows()
+    monkeypatch.setattr(lv, "_read_lines", lambda p: pytest.fail("바깥 트랜잭션에서 입력을 읽었다"))
+
+    def check():
+        with pytest.raises(VersionWriteError, match="version_write_unavailable"):
+            _load(env, path)
+        assert env.conn.in_transaction
+
+    if raw:
+        env.conn.execute("BEGIN")
+        try:
+            check()
+        finally:
+            env.conn.rollback()
+    else:
+        with shared_write_unit(env.sql):
+            check()
+    assert (env.counts(), env.loader_rows()) == before
+
+
+def test_checkpoint_failure_log_is_sanitized(env, monkeypatch, caplog):
+    secret = "private-checkpoint-message"
+
+    def fail(_conn):
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(env.shared._checkpointer, "_checkpoint_if_wal_large", fail)
+    result = _load(env, _file(env, _line(law_item(), build=_build(1))))
+    assert result["batches"][0]["seq"] == 1 and env.scalar("SELECT last_seq FROM record_clock") == 1
+    assert secret not in caplog.text and "Traceback" not in caplog.text
+    assert "code=checkpoint_failed" in caplog.text
+
+
+@pytest.mark.parametrize("effect", ["trigger", "cascade"])
+@pytest.mark.parametrize("operation", ["load", "delete", "resume"])
+def test_loader_table_unexpected_side_effects_are_refused(env, effect, operation):
+    from opencrab.pack import load
+
+    assert _load(env, _file(env, _line(law_item(), build=_build(1))))["stopped"] is None
+    if operation == "resume":
+        load._start_single_file_delete(env.shared, env.sql, env.principal, PACK, str(env.d))
+    with shared_write_unit(env.sql) as conn:
+        if effect == "trigger":
+            conn.execute("CREATE TABLE witness(pack_id TEXT)")
+            event = "UPDATE" if operation == "load" else "DELETE"
+            conn.execute(f"CREATE TRIGGER unexpected AFTER {event} ON version_loader_builds "
+                         "BEGIN DELETE FROM witness; END")
+        else:
+            conn.execute("CREATE TABLE witness(pack_id TEXT REFERENCES version_loader_builds(pack_id) ON DELETE CASCADE)")
+        conn.execute("INSERT INTO witness VALUES (?)", (PACK,))
+    before = env.counts(), env.loader_rows()
+    if operation == "load":
+        result = _load(env, _file(env, _line(law_item(), build=_build(2))))
+        assert result["stopped"] is not None
+    else:
+        with principal_scope(env.principal), pytest.raises(RuntimeError):
+            if operation == "resume":
+                load._single_file_delete(env.shared, env.sql, env.principal, PACK, env.graph, env.docs,
+                                         env.vec, True, 5)
+            else:
+                load.delete_pack(PACK, env.graph, env.docs, env.vec, sql=env.sql)
+    assert env.scalar("SELECT count(*) FROM witness") == 1
+    assert (env.counts(), env.loader_rows()) == before

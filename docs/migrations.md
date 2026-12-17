@@ -14,6 +14,7 @@
 8. [docker 모드에서 local 모드로](#8-docker-모드에서-local-모드로)
 9. [그 밖의 일회성 스크립트](#9-그-밖의-일회성-스크립트)
 10. [배포 절차와 editable 설치](#10-배포-절차와-editable-설치)
+11. [판본 쓰기 켜기](#11-판본-쓰기-켜기)
 
 ## 1. 버전 규칙
 
@@ -51,6 +52,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 |---|---|---|
 | 0.1.0 | 다섯 파일 배치(`STORAGE_MODE=local`): `graph.db`, `doc_store.db`, `vectors.db`, `opencrab.db`, `billing.db`와 `write.lock`. 벡터가 Chroma이면 `chroma/` 디렉터리가 `vectors.db`를 대신한다. PostgreSQL 통합(`STORAGE_MODE=pg`)과 docker 혼합(`STORAGE_MODE=docker`)도 같은 버전의 배치다 | `VECTOR_BACKEND`, `STORAGE_MODE` |
 | 1.0.0 | 위 배치 전부와 단일 파일 배치. 단일 파일 배치는 root 디렉터리 하나에 `single.db`와 `billing.db`가 있다. 기본은 꺼짐이다 | `SINGLE_SQLITE_FILE`(root 안 `single.db`의 절대 경로) |
+| 판본 지원 MINOR 배포 | 단일 SQLite 파일에 선택 설치하는 판본 표와 보호 트리거. `opencrab versions install` 계획의 `schema_state`로 판정한다 | 기본은 꺼짐이다. [11절](#11-판본-쓰기-켜기) 참고 |
 
 0.1.0 표기 아래에는 여러 커밋이 있었다. 이 표는 배치의 종류만 가른다. 같은 0.1.0 안의 개별 변경(예: 등록부 복구, 백필)은 각 이슈 문서가 다룬다.
 
@@ -75,6 +77,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | Chroma에서 sqlite-vec | 벡터 저장소 | 6 |
 | SQLite에서 PostgreSQL | 문서, SQL, 벡터 저장소(그래프는 아직 아님) | 7 |
 | docker 모드에서 local 모드 | 외부 서비스의 데이터를 로컬 SQLite로 | 8 |
+| 판본 쓰기 켜기 | 단일 SQLite의 판본 표, 트리거, `packs.member_gen`과 적재 기록 표 | 11 |
 
 모든 절차는 이 틀을 따른다. 틀에 없는 항목은 각 절에서 따로 적는다.
 
@@ -207,3 +210,40 @@ python -m pip install -e <체크아웃 경로> --no-deps
 ```
 
 `--no-deps`는 의존성을 건드리지 않고 메타데이터만 새로 쓴다. 의존성이 바뀐 배포는 `--no-deps` 없이 설치한다. 재설치는 서비스를 멈춘 구간에 한다.
+
+## 11. 판본 쓰기 켜기
+
+이 절은 단일 SQLite 저장소에만 적용한다. PostgreSQL 판본 쓰기는 아직 지원하지 않는다. PostgreSQL 설치 순서는 [시간 이관 설계](issue-811-time-migration.md) 6.3절에서 따로 다룬다.
+
+1. 사전 조건: 판본을 지원하는 코드를 배포하고 인가된 단일 root를 지정한다. 먼저 읽기 전용 계획을 확인한다.
+
+   ```bash
+   opencrab versions install
+   ```
+
+   `schema_state`가 `absent`이면 새 설치다. `installed`이면 기존 설치다. `partial`이거나 `blocked`가 비어 있지 않으면 중단한다. `columns_to_add`와 `tables_to_add`를 확인한다. 적재 기록 표 `version_loader_builds`가 없어도 기존 설치는 `installed`다. 이때 by-pack 판본 적재기는 쓸 수 없다.
+
+2. 정지 범위: 운영자의 별도 승인 후 해당 저장소의 읽기와 쓰기 서비스, 작업자와 타이머를 서비스 관리자로 멈춘다. 독립 CLI가 끝났는지 확인한다. 기존 설치를 보완할 때는 기록선의 `epoch`와 `last_seq`를 `opencrab versions verify`로 먼저 확인한다.
+3. 명령: 설치 전 백업 세트를 만들고 검증한다. 백업 검증에 성공한 경우에만 적용한다.
+
+   ```bash
+   python -m opencrab.stores.backup --to <백업 디렉터리>
+   python -m opencrab.stores.backup --verify <만들어진 세트 경로>
+   opencrab versions install --apply
+   ```
+
+   수명 잠금이나 쓰기 잠금을 얻지 못하면 남은 연결을 확인한다. 새 설치는 `installed`를 낸다. 기존 설치에서 빠진 `packs.member_gen`이나 적재 기록 표를 더하면 `completed`를 낸다. `columns_added`와 `tables_added`로 추가 항목을 확인한다. 변경이 없으면 `already_installed`다. 같은 이름의 표 정의가 다르면 `unexpected_object`로 거부한다.
+
+4. 검증: 설치 계획에서 `schema_state`가 `installed`이고 `blocked`, `columns_to_add`, `tables_to_add`가 비었는지 확인한다. 검증 결과의 `ok`가 참이어야 한다. 새 설치의 `record_line.last_seq`는 0이다. 기존 설치에서는 기록선의 순번과 `epoch`가 바뀌지 않아야 한다. 검증 뒤에만 새 코드로 서비스를 시작한다.
+
+   ```bash
+   opencrab versions install
+   opencrab versions verify
+   ```
+
+5. 롤백: 검증에 실패하면 서비스를 계속 멈춰 둔다. 판본 객체를 임의로 삭제하지 않는다. 설치 전 백업으로 복원 계획을 확인하고 별도 승인 후 적용한다. 복원하면 백업 이후 쓰기가 사라진다. 기존 판본 저장소를 복원하면 `epoch`가 바뀐다. [시간 이관 설계](issue-811-time-migration.md) 8.1절과 11.2절에 따라 검증한 뒤 호환되는 코드로만 다시 시작한다.
+
+   ```bash
+   python -m opencrab.stores.single_restore <세트 경로>
+   python -m opencrab.stores.single_restore <세트 경로> --apply
+   ```

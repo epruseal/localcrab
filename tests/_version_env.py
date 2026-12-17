@@ -110,6 +110,11 @@ class VersionEnv:
         row = self.conn.execute(sql, params).fetchone()
         return None if row is None else row[0]
 
+    def loader_rows(self) -> list[tuple]:
+        """판본 순번이 그대로여도 바뀔 수 있는 적재 기록은 별도로 비교한다."""
+        return [tuple(row) for row in self.conn.execute(
+            "SELECT pack_id, build_id, built_at_us, built_at FROM version_loader_builds ORDER BY pack_id")]
+
     def counts(self) -> dict[str, int]:
         """판본 표와 시계의 행 수. 되돌림 시험이 전후를 비교한다."""
         out: dict[str, Any] = {}

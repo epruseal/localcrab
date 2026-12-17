@@ -11,7 +11,13 @@ from collections.abc import Iterable
 from typing import Any
 
 from opencrab.versions.errors import ReservedIdError, VersionOwnedRowError
-from opencrab.versions.schema import LOADER_TABLE, MARKER_OPEN, RESERVED_PREFIXES
+from opencrab.versions.schema import (
+    LOADER_TABLE,
+    MARKER_OPEN,
+    RESERVED_PREFIXES,
+    LoaderTableState,
+    loader_table_state,
+)
 
 _CHUNK = 500
 
@@ -145,8 +151,10 @@ def delete_pack_versions(conn: sqlite3.Connection, pack_id: str) -> dict[str, in
     다시 만든 팩이 옛 팩의 빌드 기록을 물려받지 않게 하기 위해서다.
     """
     out: dict[str, int] = {}
-    if conn.execute("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?",
-                    (LOADER_TABLE,)).fetchone() is not None:
+    layout = loader_table_state(conn)
+    if layout == LoaderTableState.MISMATCH:
+        raise RuntimeError("version_loader_builds differs from the expected definition")
+    if layout == LoaderTableState.OK:
         out[LOADER_TABLE] = conn.execute(f"DELETE FROM main.{LOADER_TABLE} WHERE pack_id = ?",  # noqa: S608
                                          (pack_id,)).rowcount
     if not tables_present(conn):

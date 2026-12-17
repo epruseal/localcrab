@@ -155,6 +155,7 @@ def authorize(
     pack_id: str,
     *,
     allowed_statuses: tuple[str, ...] = (PACK_STATUS_READY,),
+    snapshot: Any = None,
 ) -> dict[str, Any]:
     """Owner-only write authorization for ``pack_id``.
 
@@ -197,6 +198,8 @@ def authorize(
         )
     from opencrab.pack.ownership import assert_writable
 
+    if snapshot is not None:
+        return assert_writable(sql, principal, pack_id, allowed_statuses=allowed_statuses, snapshot=snapshot)
     return assert_writable(sql, principal, pack_id, allowed_statuses=allowed_statuses)
 
 

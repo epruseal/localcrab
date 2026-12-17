@@ -164,12 +164,19 @@ def load_versions(
     from opencrab.versions import entry
 
     principal = _require_bound_principal()
+    shared = getattr(sql, "shared_file", None)
+    if shared is not None and (shared.in_unit_of_work or shared.connection().in_transaction):
+        raise VersionWriteError("version_write_unavailable", detail="the loader needs a separate transaction per line")
     run_id = uuid.uuid4().hex[:12]
     started = monotonic()
     mode = "dry_run" if dry_run else "apply"
     try:
         lines = _read_lines(path)
         build = _common_build(lines)
+    except FileNotFoundError:
+        _event(logging.WARNING, "versions load refused run=%s line=0 error=invalid_request elapsed_ms=%d",
+               run_id, _elapsed_ms(started))
+        raise LoaderLineError(0, "invalid_request", detail="the versions input does not exist") from None
     except LoaderLineError as exc:
         _event(logging.WARNING, "versions load refused run=%s line=%d error=%s elapsed_ms=%d",
                        run_id, exc.line, exc.error, _elapsed_ms(started))
@@ -192,7 +199,12 @@ def load_versions(
                 preview = entry.record(_batch(pack_name, raw, dry_run=True), principal=principal,
                                        channel="loader", loader_build=build, **stores)
                 if fill_expected:
-                    report["filled"] += _fill(raw, preview)
+                    filled = _fill(raw, preview)
+                    report["filled"] += filled
+                    if dry_run and filled:
+                        # 실제 쓰기에 넘길 기대 상태로 다시 판정한다. 보충 전의 거부를 보고하지 않는다.
+                        preview = entry.record(_batch(pack_name, raw, dry_run=True), principal=principal,
+                                               channel="loader", loader_build=build, **stores)
                 if dry_run:
                     report["batches"].append({"line": number, **preview})
         if dry_run:

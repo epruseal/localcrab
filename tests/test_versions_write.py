@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import threading
-import time
 
 import pytest
 
@@ -301,16 +300,37 @@ def _race(env, first, second, monkeypatch):
     """첫 작성자가 확정 직전에 멈춘 동안 둘째 작성자가 쓰기를 시작한다(W-T06).
 
     첫 작성자는 직접 호출이고 둘째 작성자가 시험 대상 입구다. REST는 요청을 다른 스레드에서 처리하므로
-    멈춤 고리는 직접 호출의 스레드 이름으로 고른다.
+    멈춤 고리는 직접 호출의 스레드 객체로 고른다.
     """
-    started, results = threading.Event(), {}
+    from contextlib import contextmanager
+
+    from opencrab import locking
+
+    holding, contended = threading.Event(), threading.Event()
+    results = {}
+    path = str(env.path.parent.resolve() / "write.lock")
+    file_lock = locking.file_lock
 
     def hook(_conn):
-        if threading.current_thread().name == "w1":
-            started.wait(5)
-            time.sleep(0.3)
+        if threading.current_thread() is t1:
+            assert path in locking._held.locks
+            holding.set()
+            assert contended.wait(10)
+
+    @contextmanager
+    def observe(filename, data_dir=None, **kwargs):
+        # REST의 요청 스레드도 잡는다. 첫 확정 전에 같은 잠금의 대기 만료를 확인한다.
+        if filename == "write.lock" and holding.is_set() and not contended.is_set():
+            assert locking._lock_path(filename, data_dir) == path
+            with pytest.raises(TimeoutError, match="in-process file lock"):
+                with file_lock(filename, data_dir, timeout=0.05):
+                    pytest.fail("첫 작성자의 확정 전에 둘째 작성자가 잠금을 얻었다")
+            contended.set()
+        with file_lock(filename, data_dir, **kwargs):
+            yield
 
     monkeypatch.setattr(vwrite, "_before_commit_hook", hook)
+    monkeypatch.setattr(locking, "file_lock", observe)
 
     def run(name, b):
         try:
@@ -318,13 +338,14 @@ def _race(env, first, second, monkeypatch):
         except VersionWriteError as exc:
             results[name] = exc.error
 
-    t1 = threading.Thread(target=run, args=("w1", first), name="w1")
+    t1 = threading.Thread(target=run, args=("w1", first))
     t1.start()
-    time.sleep(0.2)
-    t2 = threading.Thread(target=lambda: (started.set(), run("w2", second)), name="w2")
-    t2.start()
-    t1.join(10)
-    t2.join(10)
+    try:
+        assert holding.wait(10)
+        run("w2", second)
+    finally:
+        t1.join(15)
+    assert not t1.is_alive() and contended.is_set()
     return results
 
 
@@ -382,6 +403,7 @@ def test_wt07b_event_time_correction_and_forbidden_fields(env):
 
 def test_wt11_failures_leave_no_rows(env, monkeypatch):
     _rec(env, law_item(**A))
+    builds = env.loader_rows()
     # 중첩 거부: 쓰기 뒤에 난다.
     assert _err(env, batch(law_item("law:L:x"), law_item(version_key="r3", valid_from="2026-02-01"))).error == (
         "version_period_overlap")
@@ -393,6 +415,7 @@ def test_wt11_failures_leave_no_rows(env, monkeypatch):
     monkeypatch.setattr(vwrite, "_before_commit_hook", protect)
     assert _err(env, batch(law_item("law:L:y"))).error == "version_history_immutable"
     monkeypatch.setattr(vwrite, "_before_commit_hook", None)
+    assert env.loader_rows() == builds
 
     def boom(_texts):
         raise RuntimeError("embedding service down")
@@ -402,7 +425,7 @@ def test_wt11_failures_leave_no_rows(env, monkeypatch):
     # 응답이 원문을 싣지 않는 입구는 형 이름만 낸다(관측 규칙).
     with pytest.raises(RuntimeError, match="RuntimeError" if env.entry in MASKING_ENTRIES else "embedding"):
         env.record(batch(law_item("law:L:z")))
-    assert env.counts() == before
+    assert env.counts() == before and env.loader_rows() == builds
 
 
 @pytest.mark.parametrize("target", ["source_fts", "node_bm25"])
@@ -417,10 +440,10 @@ def test_wt11b_index_failure_rolls_back_batch(env, monkeypatch, target):
         monkeypatch.setattr(sfts, "insert_protected", fail)
     else:
         monkeypatch.setattr(nbm, "reindex_key", fail)
-    before = env.counts()
+    before = env.counts(), env.loader_rows()
     with pytest.raises(Exception):  # noqa: B017 -- 색인 오류 형태는 저장소가 정한다.
         env.record(batch(law_item(body="findable zebra text")))
-    assert env.counts() == before
+    assert (env.counts(), env.loader_rows()) == before
     monkeypatch.undo()
     # 개정본 노드 문서의 속성(제목)에 검색어를 둔다. 노드 BM25는 노드 문서를 색인한다.
     out = _rec(env, law_item("law:okapi", body="findable zebra text"))

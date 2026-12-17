@@ -274,7 +274,7 @@ def test_load_nodes_incremental_keeps_same_judgement_for_targets(env, tmp_path):
 
 
 def test_wt11_process_kill_before_commit_leaves_nothing(env):
-    before = env.counts()
+    before = env.counts(), env.loader_rows()
     env.close()
     child = subprocess.run(
         [sys.executable, "-m", "tests._version_kill_child", str(env.path), env.user_id, env.entry],
@@ -282,7 +282,7 @@ def test_wt11_process_kill_before_commit_leaves_nothing(env):
         env={**os.environ, "LOCAL_DATA_DIR": str(env.d)})
     assert child.returncode == 9, child.stderr[-2000:]
     env.open()
-    assert env.counts() == before
+    assert (env.counts(), env.loader_rows()) == before
 
 
 # --- W-T16: 예약 id ----------------------------------------------------------------------

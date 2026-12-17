@@ -21,7 +21,7 @@
 
 ## 판본 쓰기 입구의 경계
 
-판본 쓰기 입구(#848: MCP `ontology_record_versions`, REST `POST /api/versions`, CLI `versions record`와 `versions load`)는 거부를 14절 오류 객체로 낸다. 예상 밖 실패는 응답과 기록에 예외 원문을 싣지 않는다. 응답은 `version_write_failed`와 예외 형 이름이고, 기록은 입구 채널과 형 이름 한 줄이다(`opencrab.versions.entry`).
+판본 쓰기 입구(#848: MCP `ontology_record_versions`, REST `POST /api/versions`, CLI `versions record`와 `versions load`)는 거부를 14절 오류 객체로 낸다. 도구 실행 잠금, REST 쓰기 잠금, CLI 사용자 조회와 저장소 초기화의 예상 밖 실패도 같은 경계에 포함한다. 응답과 기록에 예외 원문을 싣지 않는다. 응답은 `version_write_failed`와 예외 형 이름이고, 기록은 입구 채널과 형 이름 한 줄이다(`opencrab.versions.entry`).
 
 by-pack 적재기(`opencrab.pack.load_versions`)는 실행마다 새 식별자를 둔다. 시작, 확정한 줄, 멈춤, 실패, 취소, 완료를 같은 식별자와 단조 경과 시간으로 기록한다. 줄 이벤트는 줄당 하나이며 항목별 이벤트를 만들지 않는다. 이벤트는 고정 단계, 실행 모드, 줄 번호, 순번, 결과별 집계와 오류 이름만 담는다. 입력 원문, 예외 원문, 팩 이름과 내용은 기록하지 않는다. 실행 보고는 같은 식별자를 담는다. 줄 검사와 빌드 검사의 거부는 쓰기 전 거부 이벤트(줄 번호와 오류 이름)로 남긴다. 가드와 principal의 거부, 프로세스 강제 종료는 이 경계 밖이다.
 

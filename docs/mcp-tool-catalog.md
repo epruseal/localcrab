@@ -151,9 +151,11 @@ by-pack 적재기)는 모두 `opencrab.versions.entry`를 거쳐 하나의 쓰�
   첫 거부에서 멈추고 앞 줄의 확정은 남는다. 보고의 `version_ids`는 쓴 판본과 `unchanged` 판본의 id
   전부이고, 외부 오케스트레이터가 `incremental_finalize(version_input=...)`에 넘긴다.
   `--fill-expected`는 원자료를 권위로 삼는 전량 재적재용이다. `expected`가 없는 `record` 항목만 채우고
-  철회 상태와 `retract` 항목은 채우지 않는다. 적재 기록 표(`version_loader_builds`)는 판본 스키마
+  철회 상태와 `retract` 항목은 채우지 않는다. `--dry-run`과 함께 쓰면 보충한 기대 상태로 예상 결과를 다시 판정한다.
+  `LOCAL_DATA_DIR`가 없거나 디렉터리가 아니면 저장소를 열기 전에 `version_write_unavailable`로 거부한다.
+  적재 기록 표(`version_loader_builds`)는 판본 스키마
   판정의 기대 목록 밖이다. 이 표가 없는 설치 파일에서는 적재기만 쓰기 불가이고
-  `opencrab versions install --apply`가 표를 더한다.
+  [판본 쓰기 켜기](migrations.md#11-판본-쓰기-켜기) 절차의 `opencrab versions install --apply`가 표를 더한다.
 - 예상 밖 실패는 응답과 기록에 예외 원문을 싣지 않는다. 응답은 `version_write_failed`와 형 이름이다.
   적재기는 실행마다 식별자를 두고 시작, 줄 확정, 멈춤, 실패, 완료를 고정 단계와 집계로 기록한다
   (`docs/observability-rules.md`).

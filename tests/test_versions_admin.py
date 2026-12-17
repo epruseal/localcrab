@@ -231,6 +231,8 @@ def test_installed_file_without_loader_table_stays_installed_and_install_adds_it
     from opencrab.versions import schema as vschema
 
     _installed(world)
+    _unit_data(world)
+    baseline = _verify(world)
     conn = sqlite3.connect(str(world.db))
     try:
         conn.execute(f"DROP TABLE {vschema.LOADER_TABLE}")
@@ -245,6 +247,9 @@ def test_installed_file_without_loader_table_stays_installed_and_install_adds_it
     out = admin.install_apply(world.settings)
     assert (out["result"], out["tables_added"], out["columns_added"]) == ("completed", [vschema.LOADER_TABLE], [])
     assert world.scalar(f"SELECT count(*) FROM sqlite_master WHERE name = '{vschema.LOADER_TABLE}'") == 1
+    checked = _verify(world)
+    assert checked["record_line"] == baseline["record_line"]
+    assert checked["digest"] == baseline["digest"]
     after = _sha(world.db)
     assert admin.install_plan(world.settings)["tables_to_add"] == []
     again = admin.install_apply(world.settings)

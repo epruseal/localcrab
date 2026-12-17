@@ -142,7 +142,16 @@ WRITE_SCHEMA: dict[str, Any] = {
 }
 
 
-@tool("ontology_record_versions", WRITE_SCHEMA, order=22, access=AccessTier.WRITE, writes=True)
+def _record_error(exc: Exception) -> dict[str, Any]:
+    """잠금 획득과 컨텍스트 초기화도 도구의 오류 경계에 포함한다."""
+    from opencrab.versions import entry
+
+    refused = entry.refusal(exc)
+    return refused.payload if refused is not None else entry.failure("mcp", exc)
+
+
+@tool("ontology_record_versions", WRITE_SCHEMA, order=22, access=AccessTier.WRITE, writes=True,
+      execution_error=_record_error)
 def ontology_record_versions(batch: Any) -> dict[str, Any]:
     """판본 묶음 하나를 쓴다(#808 U2, #848). 성공 응답 또는 14절 오류 객체를 돌려준다.
 
@@ -153,12 +162,6 @@ def ontology_record_versions(batch: Any) -> dict[str, Any]:
     from opencrab.mcp.tools import _get_context
     from opencrab.versions import entry
 
-    try:
-        ctx = _get_context()
-        return entry.record(batch, graph=ctx["neo4j"], docs=ctx["mongo"], vec=ctx["chroma"], sql=ctx["sql"],
-                            principal=current_principal(), channel="mcp", hybrid=ctx.get("hybrid"))
-    except Exception as exc:  # noqa: BLE001 -- 저장소 오류의 원문을 응답과 기록에 싣지 않는다
-        refused = entry.refusal(exc)
-        if refused is not None:
-            return refused.payload
-        return entry.failure("mcp", exc)
+    ctx = _get_context()
+    return entry.record(batch, graph=ctx["neo4j"], docs=ctx["mongo"], vec=ctx["chroma"], sql=ctx["sql"],
+                        principal=current_principal(), channel="mcp", hybrid=ctx.get("hybrid"))

@@ -1056,20 +1056,20 @@ def record_versions_endpoint(
     from opencrab.auth import principal_scope
     from opencrab.versions import entry
 
-    with principal_scope(auth.principal), write_lock():
-        try:
+    try:
+        with principal_scope(auth.principal), write_lock():
             response = entry.record(payload, graph=ctx.graph, docs=ctx.docs, vec=ctx.vector, sql=ctx.sql,
                                     principal=auth.principal, channel="rest", hybrid=ctx.hybrid)
-        except Exception as exc:  # noqa: BLE001 -- 예외 원문을 응답과 기록에 싣지 않는다(관측 규칙)
-            refused = entry.refusal(exc)
-            if refused is None:
-                raise HTTPException(status_code=500, detail=entry.failure("rest", exc)) from None
-            code = _VERSION_STATUS[refused.kind]
-            detail: Any = refused.payload["error"] if code in (403, 404) else refused.payload
-            raise HTTPException(status_code=code, detail=detail) from None
-        # 계량은 확정 뒤의 별도 단계다. 계량 실패를 판본 쓰기 실패로 보고하지 않는다.
-        if response.get("seq") is not None:
-            _meter_call(ctx, auth, "/api/versions")
+    except Exception as exc:  # noqa: BLE001 -- 예외 원문을 응답과 기록에 싣지 않는다(관측 규칙)
+        refused = entry.refusal(exc)
+        if refused is None:
+            raise HTTPException(status_code=500, detail=entry.failure("rest", exc)) from None
+        code = _VERSION_STATUS[refused.kind]
+        detail: Any = refused.payload["error"] if code in (403, 404) else refused.payload
+        raise HTTPException(status_code=code, detail=detail) from None
+    # 계량은 확정 뒤의 별도 단계다. 계량 실패를 판본 쓰기 실패로 보고하지 않는다.
+    if response.get("seq") is not None:
+        _meter_call(ctx, auth, "/api/versions")
     return response
 
 
