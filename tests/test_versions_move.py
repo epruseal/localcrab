@@ -785,3 +785,214 @@ def test_packs_layout_accepts_only_the_member_gen_shapes(env, change):
     else:
         with pytest.raises(Exception, match="unsupported single SQLite object: packs"):
             layout()
+
+
+# --- W-M09 fork 계보(#870)와 검증 질의(#869) ---------------------------------------------------------
+
+
+LINEAGE = "version_move_fork_lineage_conflict"
+
+
+@pytest.fixture
+def raw_env(tmp_path, monkeypatch):
+    """위반 상태를 일부러 만드는 시험의 환경. 끝의 검증 질의 0 단언이 없다."""
+    e = ReadEnv(tmp_path / "store", monkeypatch)
+    e.tmp = tmp_path
+    yield e
+    e.shutdown()
+
+
+def fork_of(env, pack):
+    from opencrab.ontology.builder import OntologyBuilder
+    from opencrab.pack.fork import fork_pack
+
+    builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
+    with principal_scope(env.principal):
+        out = fork_pack(env.sql, env.graph, env.docs, env.vec, None, builder,
+                        principal=env.principal, src_pack_id=pack)
+    assert out["status"] == "ok", out
+    return out["pack_id"]
+
+
+def copy_of(env, origin, pack):
+    return env.scalar("SELECT logical_id FROM logical_targets WHERE pack_id = ? AND forked_from_id = ?",
+                      (pack, origin))
+
+
+def test_wm09_origin_into_its_copy_pack_is_refused(env, no_backup):
+    law_with_history(env, "law:A")
+    fork = fork_of(env, PACK)
+    assert copy_of(env, "law:A", fork) is not None
+    before = composition(env)
+    with pytest.raises(MoveConflictError, match=LINEAGE):
+        mover(env).plan(PACK, fork, node_ids=["law:A"])
+    # 조건 선택이 원본을 골라도 같다.
+    with pytest.raises(MoveConflictError, match=LINEAGE):
+        mover(env).plan(PACK, fork, where=[("title", "law:A")])
+    assert composition(env) == before
+    # 대조군: 사본이 없는 팩으로는 옮긴다.
+    result = apply(env, mover(env).plan(PACK, OTHER, node_ids=["law:A"]))
+    assert result["verified"] and target_pack(env, "law:A") == OTHER
+
+
+def test_wm09_neighbor_expansion_reaching_the_origin_is_refused(env, no_backup):
+    """이웃 확장이 원본을 끌어오면 확장이 끝난 묶음으로 판정한다."""
+    law_with_history(env, "law:A")
+    fork = fork_of(env, PACK)
+    env.record(batch(law_item("law:B", "rev1", body="law:B body", edges=[{"relation": "cites", "to_id": "law:A"}])))
+    before = composition(env)
+    with pytest.raises(MoveConflictError, match="crossing_edge"):
+        mover(env).plan(PACK, fork, node_ids=["law:B"])
+    with pytest.raises(MoveConflictError, match=LINEAGE):
+        mover(env).plan(PACK, fork, node_ids=["law:B"], with_neighbors=True)
+    assert composition(env) == before
+
+
+def test_wm09_copy_into_its_origin_pack_is_refused(env, no_backup):
+    law_with_history(env, "law:A")
+    fork = fork_of(env, PACK)
+    copy = copy_of(env, "law:A", fork)
+    before = composition(env)
+    with pytest.raises(MoveConflictError, match=LINEAGE):
+        mover(env).plan(fork, PACK, node_ids=[copy])
+    assert composition(env) == before and target_pack(env, copy) == fork
+
+
+def test_wm09_refork_lineage_refuses_the_origin_and_accepts_a_sibling_copy(env, no_backup):
+    """A에서 F, F에서 G로 fork한다. G 사본의 ``forked_from_id``도 원본 id다."""
+    law_with_history(env, "law:A")
+    first = fork_of(env, PACK)
+    second = fork_of(env, first)
+    with pytest.raises(MoveConflictError, match=LINEAGE):
+        mover(env).plan(PACK, second, node_ids=["law:A"])
+    copy = copy_of(env, "law:A", first)
+    # 같은 원자료의 사본 둘은 id가 달라 재입력 거부의 기준(원본 id)과 겹치지 않는다.
+    result = apply(env, mover(env).plan(first, second, node_ids=[copy]))
+    assert result["verified"] and target_pack(env, copy) == second
+    assert env.scalar("SELECT count(*) FROM logical_targets WHERE pack_id = ? AND forked_from_id = 'law:A'",
+                      (second,)) == 2
+
+
+def test_wm09_copy_arriving_after_the_plan_stops_the_batch(env, no_backup):
+    law_with_history(env, "law:A")
+    fork = fork_of(env, PACK)
+    plan = mover(env).plan(PACK, OTHER, node_ids=["law:A"])
+    # 계획 뒤 다른 이동이 사본을 도착 팩에 들인다. 그때 도착 팩에는 원본이 없으므로 받는다.
+    assert apply(env, mover(env).plan(fork, OTHER, node_ids=[copy_of(env, "law:A", fork)]))["verified"]
+    before = composition(env)
+    with pytest.raises(MoveConflictError, match=LINEAGE):
+        apply(env, plan)
+    assert composition(env) == before and target_pack(env, "law:A") == PACK
+
+
+def test_wm09_reverse_into_a_pack_that_received_the_copy_stops(env, no_backup):
+    law_with_history(env, "law:A")
+    fork = fork_of(env, PACK)
+    result = apply(env, mover(env).plan(PACK, OTHER, node_ids=["law:A"]))
+    # 원본이 떠난 팩에 사본을 들인다. 역방향은 그 팩으로 원본을 되돌리려 한다.
+    assert apply(env, mover(env).plan(fork, PACK, node_ids=[copy_of(env, "law:A", fork)]))["verified"]
+    before = composition(env)
+    with pytest.raises(MoveConflictError, match=LINEAGE):
+        replay(env, result, reverse=True)
+    assert composition(env) == before and target_pack(env, "law:A") == OTHER
+
+
+def test_wm09_resume_into_a_pack_that_received_the_copy_stops(env, no_backup):
+    law_with_history(env, "law:A")
+    law_with_history(env, "law:C")
+    fork = fork_of(env, PACK)
+    plan = mover(env).plan(PACK, OTHER, node_ids=["law:A", "law:C"], batch_rows=1)
+    assert len(plan["batches"]) == 2
+
+    def stop(index):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt) as info:
+        apply(env, plan, after_batch=stop)
+    remaining = [t for t in ("law:A", "law:C") if target_pack(env, t) == PACK]
+    assert len(remaining) == 1
+    assert apply(env, mover(env).plan(fork, OTHER, node_ids=[copy_of(env, remaining[0], fork)]))["verified"]
+    before = composition(env)
+    with pytest.raises(MoveConflictError, match=LINEAGE):
+        replay(env, failed_manifest(info))
+    assert composition(env) == before and target_pack(env, remaining[0]) == PACK
+
+
+def _origin_forced_into_copy_pack(env, monkeypatch):
+    """검사를 끈 이동으로 #870의 상태를 만든다. 원본과 그 사본이 fork 팩에 함께 있다."""
+    law_with_history(env, "law:A")
+    fork = fork_of(env, PACK)
+    with monkeypatch.context() as m:
+        # raising=False: 검사가 없는 코드에서도 같은 상태를 만들어 검증 질의 단언이 실패하게 한다.
+        m.setattr(vmove, "require_no_fork_lineage", lambda *a, **k: None, raising=False)
+        assert apply(env, mover(env).plan(PACK, fork, node_ids=["law:A"]))["verified"]
+    return fork, copy_of(env, "law:A", fork)
+
+
+def test_verify_counts_an_origin_and_its_copy_in_one_pack(raw_env, no_backup, monkeypatch):
+    from opencrab.versions.errors import VersionWriteError
+
+    fork, _copy = _origin_forced_into_copy_pack(raw_env, monkeypatch)
+    assert raw_env.violations() == {"fork_copy_with_origin": 1}
+    # 이 상태에서 원본 대상은 자기 팩에서 새 판본을 받지 못한다(#870 재현 5번).
+    with pytest.raises(VersionWriteError, match="fork_copy_reingest_forbidden"):
+        raw_env.record(batch(law_item("law:A", "rev3", body="law:A third", valid_from="2027-01-01"), pack=fork))
+
+
+def test_wm09_existing_violation_refuses_the_pair_and_accepts_other_moves(raw_env, no_backup, monkeypatch):
+    fork, copy = _origin_forced_into_copy_pack(raw_env, monkeypatch)
+    raw_env.record(batch(law_item("law:B", "rev1", body="law:B body")))
+    before = composition(raw_env)
+    # 원본과 사본을 함께 옮기면 도착 팩에 같은 쌍이 생기므로 거부한다.
+    with pytest.raises(MoveConflictError, match=LINEAGE):
+        mover(raw_env).plan(fork, OTHER, node_ids=["law:A", copy])
+    assert composition(raw_env) == before
+    # 기존 위반과 무관한 대상은 그 팩으로 옮긴다.
+    assert apply(raw_env, mover(raw_env).plan(PACK, fork, node_ids=["law:B"]))["verified"]
+    assert target_pack(raw_env, "law:B") == fork
+    # 사본을 꺼내는 복구 이동은 받는다. 그 뒤 위반이 없다.
+    assert apply(raw_env, mover(raw_env).plan(fork, OTHER, node_ids=[copy]))["verified"]
+    assert raw_env.violations() == {}
+
+
+def _wrong_predecessor(monkeypatch, version_id):
+    """쓰기 함수의 검사 뒤 상태 행의 선행 판본만 바꾼다. 검증 질의가 잡아야 할 결함 주입이다."""
+    from opencrab.versions import write as vwrite
+
+    original = vwrite._state_row
+
+    def state_row(item, *args, **kwargs):
+        row, attrs = original(item, *args, **kwargs)
+        row["predecessor_version_id"] = version_id
+        return row, attrs
+
+    monkeypatch.setattr(vwrite, "_state_row", state_row)
+
+
+def test_verify_counts_a_cross_pack_predecessor_in_a_past_state(raw_env, monkeypatch):
+    first = raw_env.record(batch(law_item("law:A", "rev1", body="law:A body")))
+    with monkeypatch.context() as m:
+        _wrong_predecessor(m, first["items"][0]["version_id"])
+        out = raw_env.record(batch(law_item("law:B", "rev1", body="law:B body"), pack=OTHER))
+    assert raw_env.violations() == {"predecessor_pack": 1, "predecessor_target": 1}
+    # 정정으로 그 상태를 닫아도 닫힌 기록 상태의 참조를 센다.
+    vid = out["items"][0]["version_id"]
+    raw_env.record(batch(law_item("law:B", "rev1", body="law:B corrected", expected=expected(raw_env, vid)),
+                         pack=OTHER))
+    assert raw_env.scalar("SELECT count(*) FROM version_states WHERE version_id = ? AND recorded_to_seq IS NULL "
+                          "AND predecessor_version_id IS NULL", (vid,)) == 1
+    assert raw_env.violations() == {"predecessor_pack": 1, "predecessor_target": 1}
+
+
+def test_verify_counts_a_same_pack_predecessor_of_another_target(raw_env, monkeypatch):
+    first = raw_env.record(batch(law_item("law:A", "rev1", body="law:A body", valid_to="2026-07-01")))
+    # 대조군: 같은 논리 대상의 정상 선행 판본은 위반이 아니다.
+    raw_env.record(batch(law_item("law:A", "rev2", body="law:A second", valid_from="2026-07-01",
+                                  predecessor={"jurisdiction": "KR", "source_key": "src-a", "version_key": "rev1"})))
+    assert raw_env.scalar("SELECT count(*) FROM version_states WHERE predecessor_version_id = ?",
+                          (first["items"][0]["version_id"],)) == 1
+    assert raw_env.violations() == {}
+    with monkeypatch.context() as m:
+        _wrong_predecessor(m, first["items"][0]["version_id"])
+        raw_env.record(batch(law_item("law:B", "rev1", body="law:B body")))
+    assert raw_env.violations() == {"predecessor_target": 1}

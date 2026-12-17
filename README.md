@@ -208,6 +208,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 
 - 개정본 노드(`vrev:`)를 `--node-id`나 `--node-ids-file`로 직접 고르면 논리 대상을 함께 주어도 `version_move_partial_selection`으로 거부한다. 조건 선택은 그 개정본의 논리 대상도 조건이 고를 때만 받는다.
 - 고른 논리 대상과 고르지 않은 논리 대상 사이에 근거 참조가 있으면(과거 상태 포함, 양방향) `version_move_evidence_crossing`으로 거부한다. 함께 고르면 받는다.
+- 이동 뒤 도착 팩에 원본 논리 대상과 그 fork 사본(`forked_from_id`가 원본 id)이 함께 있게 되면 `version_move_fork_lineage_conflict`로 거부한다. 그 팩에서는 원본 대상이 새 판본을 받지 못하기 때문이다. 같은 검사를 배치마다 하므로 재개와 역방향도 같다.
 - 계획 뒤 그 배치가 쓸 노드에 판본이 등록되거나 새 경계 근거가 생기면 그 배치에서 멈춘다. 끝난 배치는 대상 팩, 남은 배치는 원 팩에 그대로 있다. 확정 직전에 구성 행의 팩 불일치를 세고 0이 아니면 그 배치를 되돌린다(`version_move_pack_mismatch`).
 - 판본 행을 옮긴 배치는 두 팩의 `packs.member_gen`을 1 올린다. 그래서 순회 중인 판본 읽기 커서는 `cursor_stale`(`pack_changed`)로 끝난다.
 - 결과의 `logical_targets`는 옮긴 논리 대상 수다. 원문을 옮기면 `locators_invalidated`가 참이고, 이동 전에 받은 원문 locator는 `source_not_found`가 된다. 이때 dry-run과 적용 결과에 `locator_notice`가 함께 나온다.

@@ -187,21 +187,29 @@ class MoveNodes:
         return incarnations
 
     @staticmethod
-    def _version_closure(conn, ids):
-        """선택의 판본 묶음(#808 계약 11.2절). 판본 행을 옮기려면 ``packs.member_gen``이 있어야 한다."""
+    def _version_closure(conn, ids, destination):
+        """선택의 판본 묶음(#808 계약 11.2절). 판본 행을 옮기려면 ``packs.member_gen``이 있어야 한다.
+
+        도착 팩에 원본 논리 대상과 그 fork 사본이 함께 생기는 선택은 거부한다(#870).
+        """
         with _version_errors():
             closure = versions_move.closure(conn, ids)
+            versions_move.require_no_fork_lineage(conn, closure.contents, destination)
         if closure.contents and not versions_schema.has_member_gen(conn):
             raise MoveConflictError(versions_move.UNSUPPORTED)
         return closure
 
     @staticmethod
-    def _version_batch(conn, plan, pending):
-        """배치 검사(#807 모델 10.2절 둘째 지점). 이번 배치가 쓸 노드의 묶음과 근거 닫힘이 원장과 같은지 본다."""
+    def _version_batch(conn, plan, pending, destination):
+        """배치 검사(#807 모델 10.2절 둘째 지점). 이번 배치가 쓸 노드의 묶음과 근거 닫힘이 원장과 같은지 본다.
+
+        ``destination``은 역방향을 반영한 이번 실행의 도착 팩이다. fork 계보 검사(#870)를 같은 잠금 안에서 다시 한다.
+        """
         if not pending:
             return []
         with _version_errors():
             targets = versions_move.require_unchanged(conn, pending, plan["versions"], _owners(plan))
+            versions_move.require_no_fork_lineage(conn, targets, destination)
         if targets and not versions_schema.has_member_gen(conn):
             raise MoveConflictError(versions_move.UNSUPPORTED)
         return targets
@@ -369,7 +377,7 @@ class MoveNodes:
                     ids = versions_move.expand(conn, ids | added)
             if not ids or not ids <= graph.keys() or any(key.startswith("dataset:") for key in ids):
                 raise MoveConflictError("invalid_node_selection")
-            closure = self._version_closure(conn, ids)
+            closure = self._version_closure(conn, ids, target)
             rows = self._collect(conn, ids, config, closure.owners)
             entries = []
             transformed_docs = {}
@@ -689,7 +697,7 @@ class MoveNodes:
                 self.shared.validate_pack_writes(plan["packs"])
                 remaining = set()
                 self._check(conn, plan, ids, reverse=reverse, remaining_nodes=remaining)
-                targets = self._version_batch(conn, plan, remaining)
+                targets = self._version_batch(conn, plan, remaining, target)
                 pending = [item for item in entries if self._entry_node(item) in remaining]
                 result["done"] += len(entries) - len(pending)
                 with _version_errors():

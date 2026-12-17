@@ -55,6 +55,20 @@ def verify(conn: sqlite3.Connection, vector_table: str | None = None) -> dict[st
         "JOIN content_sources cs ON cs.source_id = e.source_id "
         "JOIN content_revisions r ON r.content_id = cs.content_id JOIN versions rv ON rv.version_id = r.version_id "
         "WHERE sv.pack_id IS NOT rv.pack_id"))
+    # 같은 팩에 원본 논리 대상과 그 fork 사본이 함께 있다(#808 계약 11.3절, #870).
+    out["fork_copy_with_origin"] = _count(conn, (
+        "SELECT count(*) FROM logical_targets c JOIN logical_targets o ON o.logical_id = c.forked_from_id "
+        "WHERE o.pack_id = c.pack_id"))
+    # 선행 판본은 같은 논리 대상의 판본이다(#807 모델 6절). 닫힌 기록 상태도 센다(#869).
+    # ``predecessor_pack``은 팩 사이 참조만, ``predecessor_target``은 없는 판본과 다른 논리 대상 참조를 센다.
+    out["predecessor_pack"] = _count(conn, (
+        "SELECT count(*) FROM version_states s JOIN versions sv ON sv.version_id = s.version_id "
+        "JOIN versions pv ON pv.version_id = s.predecessor_version_id WHERE pv.pack_id IS NOT sv.pack_id"))
+    out["predecessor_target"] = _count(conn, (
+        "SELECT count(*) FROM version_states s JOIN versions sv ON sv.version_id = s.version_id "
+        "LEFT JOIN versions pv ON pv.version_id = s.predecessor_version_id "
+        # 없는 판본이면 ``pv.logical_id``가 NULL이라 ``IS NOT``이 참이 되어 함께 센다.
+        "WHERE s.predecessor_version_id IS NOT NULL AND pv.logical_id IS NOT sv.logical_id"))
     out["revision_without_body"] = _count(conn, (
         "SELECT count(*) FROM content_revisions r WHERE NOT EXISTS (SELECT 1 FROM content_sources cs "
         "WHERE cs.content_id = r.content_id AND cs.ordinal = 0 AND cs.role = 'body' AND cs.source_id = r.content_id)"))

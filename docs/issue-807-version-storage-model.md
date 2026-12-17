@@ -464,6 +464,7 @@ PostgreSQL fork는 지금 동작한다. 원본의 그래프, 원문, 벡터를 �
 | 내용 엣지의 도착 노드가 없거나 다른 팩임 | 쓰기 함수 `resolved_endpoint_pack_conflict`, DB 등록 트리거 | 기존 소유 충돌 오류, `version_edge_endpoint_mismatch` |
 | 근거가 다른 팩의 원문을 가리킴 | DB `state_evidence` INSERT 트리거 | `version_owner_mismatch` |
 | 이동 선택의 경계를 넘는 근거 | 이동의 시작과 배치 검사 | `version_move_evidence_crossing` |
+| 이동이 한 팩에 원본 논리 대상과 그 fork 사본을 함께 둠 | 이동의 시작과 배치 검사(#808 계약 11.2절) | `version_move_fork_lineage_conflict` |
 | 개정본 노드, 원문, 엣지를 남의 팩 자리에 씀 | 쓰기 게이트 `node_identity_conflict`, `source_identity_conflict`, `edge_identity_conflict` | 기존 소유 충돌 오류 |
 | `recorded_to_seq`가 시작보다 이르거나 같음 | DB CHECK | 무결성 오류 |
 | `never_effective`와 유효 기간, 종료 사유의 불일치 | DB CHECK | 무결성 오류 |
@@ -591,7 +592,7 @@ python3 scripts/probe_version_storage_model.py --sqlite-dir <존재하는 상위
 - PostgreSQL에서 판본 쓰기와 기존 적재, 팩 삭제를 동시에 돌리는 잠금 대조 시험을 한다(7.2절).
 - 원문 바이트와 locator 재조회: 정정 뒤에도 앞 개정본의 locator로 같은 바이트를 읽는지 본다.
 - 보호 트리거의 추가 비용을 기존 적재 기준선과 대조한다.
-- 검증 질의: 논리 대상 노드, 개정본 노드, 원문, 벡터, 엣지의 `pack_id`가 판본 팩과 같은지, 판본마다 현재 상태가 하나 이하인지, 판본마다 기록 상태의 순번 구간이 서로 겹치지 않는지, 개정본 원문마다 벡터가 있고 벡터 문서가 원문 본문과 같은지, `content_sources.text_digest`가 원문 본문 digest와 같은지, 근거 원문의 판본 팩이 상태의 판본 팩과 같은지 센다. 결과는 모두 0이어야 한다. 순번 구간은 이어짐을 요구하지 않는다. 철회(7.1절) 뒤 같은 판본을 다시 기록하면 빈 구간이 생기기 때문이다.
+- 검증 질의: 논리 대상 노드, 개정본 노드, 원문, 벡터, 엣지의 `pack_id`가 판본 팩과 같은지, 판본마다 현재 상태가 하나 이하인지, 판본마다 기록 상태의 순번 구간이 서로 겹치지 않는지, 개정본 원문마다 벡터가 있고 벡터 문서가 원문 본문과 같은지, `content_sources.text_digest`가 원문 본문 digest와 같은지, 근거 원문의 판본 팩이 상태의 판본 팩과 같은지, 상태(닫힌 기록 상태 포함)의 선행 판본이 같은 팩(`predecessor_pack`)과 같은 논리 대상(`predecessor_target`, 없는 판본 포함)의 판본인지, 한 팩에 논리 대상과 그 fork 사본이 함께 있지 않은지(`fork_copy_with_origin`, #808 계약 11.3절) 센다. 결과는 모두 0이어야 한다. 순번 구간은 이어짐을 요구하지 않는다. 철회(7.1절) 뒤 같은 판본을 다시 기록하면 빈 구간이 생기기 때문이다.
 - PostgreSQL 판본 쓰기 해제 전: 판본 쓰기와 기존 청크 적재가 같은 새 id와 역순 복수 id를 동시에 쓰는 대조, 옛 코드의 보호 벡터 삭제와 같은 팩 재적재 거부, 옛 fork의 판본 팩 fork 거부(17절 S-13).
 - 실제 저장소 위의 시험으로 미룬 항목: 실제 노드 삭제와 끝점 유형 변경의 연쇄 갱신, 과거 상태의 근거를 포함한 이동 닫힘, 내용 엣지와 외부 근거를 포함한 구성 행 전체 이동, 실제 벡터 표의 임베딩과 `pack_id` 열, 정상 사건 기록. 탐침은 이 항목을 대역으로만 다룬다.
 
