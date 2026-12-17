@@ -114,10 +114,27 @@ class PgDb(admin.Db):
             "SELECT column_name FROM information_schema.columns WHERE table_schema = :s AND table_name = 'packs'",
             {"s": self.schema})}
 
+    def digest_columns(self, tables: list[str]) -> dict[str, str]:
+        # 드라이버가 JSONB 숫자를 float로 반올림하기 전에 서버에서 텍스트로 변환한다.
+        # SELECT *의 열 순서와 이름, 다른 열의 자료형은 유지한다.
+        rows = self.rows(
+            "SELECT c.relname, a.attname, a.atttypid = 'jsonb'::regtype "
+            "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = :s AND c.relname = ANY(:tables) AND a.attnum > 0 AND NOT a.attisdropped "
+            "ORDER BY c.relname, a.attnum",
+            {"s": self.schema, "tables": tables},
+        )
+        columns: dict[str, list[str]] = {}
+        for table, name, is_jsonb in rows:
+            col = pg_schema.quoted(name)
+            columns.setdefault(table, []).append(f"CAST({col} AS text) AS {col}" if is_jsonb else col)
+        return {table: ", ".join(cols) for table, cols in columns.items()}
+
     def vector_sql(self, table: str) -> str:
         # 임베딩은 pgvector의 이진 표현 바이트로 digest한다(#811 8.4절).
         send = f'"{self.vector_schema}".vector_send(embedding)' if self.vector_schema else "embedding::text"
-        return (f"SELECT node_id, pack_id, {send}, document, metadata FROM {table} "  # noqa: S608
+        return (f"SELECT node_id, pack_id, {send}, document, CAST(metadata AS text) FROM {table} "  # noqa: S608
                 "WHERE node_id = :sid")
 
 
@@ -134,14 +151,18 @@ def _table_exists(conn: Any, schema: str, table: str) -> bool:
 
 
 def _vector_columns_ok(conn: Any, schema: str, table: str) -> bool:
-    cols = {r[0]: r[1] for r in conn.execute(_text(
-        "SELECT a.attname, y.typname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+    cols = {r[0]: tuple(r[1:]) for r in conn.execute(_text(
+        "SELECT a.attname, y.typname, a.attnotnull, EXISTS (SELECT 1 FROM pg_constraint k "
+        "WHERE k.conrelid=c.oid AND k.contype='p' AND k.conkey=ARRAY[a.attnum]) "
+        "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
         "JOIN pg_type y ON y.oid = a.atttypid JOIN pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = :s AND c.relname = :t AND a.attnum > 0 AND NOT a.attisdropped "
         "AND (y.typnamespace = 'pg_catalog'::regnamespace OR y.typnamespace = "
         "(SELECT extnamespace FROM pg_extension WHERE extname = 'vector'))"), {"s": schema, "t": table})}
-    return (cols.get("node_id") == "text" and cols.get("pack_id") == "text" and cols.get("document") == "text"
-            and cols.get("metadata") == "jsonb" and cols.get("embedding") == "vector")
+    return cols == {
+        'node_id': ('text', True, True), 'pack_id': ('text', False, False), 'embedding': ('vector', True, False),
+        'document': ('text', False, False), 'metadata': ('jsonb', False, False),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -413,6 +434,8 @@ def uninstall_apply(t: PgTarget) -> dict[str, Any]:
         rows = _version_rows(conn)
         if loader == pg_schema.VersionSchemaState.INSTALLED:
             conn.execute(_text('LOCK TABLE version_loader_builds IN ACCESS EXCLUSIVE MODE'))
+            if pg_schema.loader_state(conn, t.schema) != pg_schema.VersionSchemaState.INSTALLED:
+                raise AdminError('unexpected_object', 'the loader build table changed before the lock')
             rows[pg_schema.LOADER_TABLE] = conn.execute(_text('SELECT count(*) FROM version_loader_builds')).scalar_one()
         if any(rows.values()):
             raise AdminError("version_rows_present", "version rows exist; restore the pre-install backup instead",

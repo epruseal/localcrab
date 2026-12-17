@@ -219,6 +219,8 @@ python -m pip install -e <체크아웃 경로> --no-deps
 4. `opencrab versions install --apply`를 실행한다. 세션이 남으면 접속 이름에 따라 `old_sessions_present` 또는 `sessions_present`로 거부한다. `retry`는 잠금 시간 초과 또는 교착으로 전체 작업을 되돌렸다는 뜻이다. 남은 작업을 찾아 멈춘 뒤 다시 실행한다.
 5. `opencrab versions verify`의 `ok`와 `schema_state`가 각각 `true`, `installed`인지 확인한다. 새 벡터 컬렉션에 `version_vector_table_unprotected`가 나면 정비 구간에 설치를 재실행한다. 설치만으로 PostgreSQL 판본 쓰기를 지원하지는 않는다.
 
-**해제**: 같은 정비 구간에 `opencrab versions uninstall`로 계획을 확인한다. 판본 행과 양의 순번 기록이 모두 없을 때만 `opencrab versions uninstall --apply`를 실행한다. 재설치를 위해 `packs.incarnation`, `packs.member_gen`, `pack_incarnation_seq`를 남긴다. 판본 행이나 기록이 있으면 설치 전 백업을 복원한다.
+**보호 범위**: 판본 이력이나 판본이 소유한 구성 행이 있는 표는 `TRUNCATE`로 비울 수 없다. 일반 이관 도구는 지정한 스키마뿐 아니라 검색 경로의 다른 스키마에 판본 표가 있어도 이관을 거부한다.
+
+**해제**: 같은 정비 구간에 `opencrab versions uninstall`로 계획을 확인한다. 판본 행과 양의 순번 기록, `version_loader_builds`의 적재 기록이 모두 없을 때만 `opencrab versions uninstall --apply`를 실행한다. 적재 기록 표에 행 보안 정책이나 별도 트리거, 추가 색인이 있으면 `unexpected_object`로 거부한다. 재설치를 위해 `packs.incarnation`, `packs.member_gen`, `pack_incarnation_seq`를 남긴다. 판본 행이나 기록이 있으면 설치 전 백업을 복원한다.
 
 **백업과 복원**: `opencrab versions verify --export-snapshot`의 첫 줄 JSON에서 `snapshot`과 검증 결과를 보관한다. 표준 입력을 연 상태로 다른 터미널에서 같은 DB에 `pg_dump -Fc --snapshot=<스냅숏 id> -f <백업 파일>`을 실행한다. 덤프가 끝나면 검증 명령의 표준 입력을 닫는다. 빈 DB에 `pg_restore`로 복원한다. 서비스를 연결하기 전에 복원 DB를 대상으로 `opencrab versions rotate-epoch --apply`를 실행한다. `opencrab versions verify`로 새 `epoch`와 백업 시점의 digest 일치를 확인한다. 쓰기 가능한 사본도 같은 순서를 따른다.

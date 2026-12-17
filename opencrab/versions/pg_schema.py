@@ -153,6 +153,18 @@ def _vector_rules() -> list[tuple[str, str, str, str]]:
     ]
 
 
+# TRUNCATE는 행 트리거를 호출하지 않는다. 보호하는 구성 행이 있을 때만 일반 표 비우기를 막는다.
+# 판본 이력 삭제는 팩별 DELETE만 허용한다. TRUNCATE에는 팩 범위가 없다.
+_TRUNCATE_WHERE = {
+    'graph_nodes': f"{vschema._is_target('r.node_id')} OR {vschema._is_content('r.node_id')}",
+    'graph_edges': vschema._is_content('r.from_id'),
+    'doc_nodes': vschema._is_content('r.node_id'),
+    'doc_sources': vschema._is_source('r.source_id'),
+    'doc_source_integrity': vschema._is_source('r.source_id'),
+    **dict.fromkeys(vschema.TABLES, 'TRUE'),
+}
+
+
 _TRUNCATE_BODY = (
     "\nDECLARE\n  protected boolean;\nBEGIN\n"
     "  EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I v JOIN content_sources cs "
@@ -169,6 +181,10 @@ def functions() -> dict[str, str]:
            for name, _table, event, cond, err in vschema._rules(PG_RULES)}
     for name, event, cond, err in _vector_rules():
         out[f"{VFN_PREFIX}{name}"] = _body(cond, err, _RETURNS[event])
+    for table, condition in _TRUNCATE_WHERE.items():
+        error = vschema._HIST if table in vschema.TABLES else vschema._IMM
+        out[f'{FN_PREFIX}truncate_{table}'] = _body(
+            f'EXISTS (SELECT 1 FROM {table} r WHERE {condition})', error, 'NULL')  # noqa: S608
     out[f"{VFN_PREFIX}truncate"] = _TRUNCATE_BODY
     return out
 
@@ -194,8 +210,11 @@ class TriggerSpec:
 
 def triggers() -> list[TriggerSpec]:
     """판본 표와 기존 표의 고정 트리거(벡터 표 제외)."""
-    return [TriggerSpec(f"{TRG_PREFIX}{name}", table, event, True, f"{FN_PREFIX}{name}")
-            for name, table, event, _cond, _err in vschema._rules(PG_RULES)]
+    specs = [TriggerSpec(f"{TRG_PREFIX}{name}", table, event, True, f"{FN_PREFIX}{name}")
+             for name, table, event, _cond, _err in vschema._rules(PG_RULES)]
+    specs.extend(TriggerSpec(f'{TRG_PREFIX}truncate_{table}', table, 'TRUNCATE', False,
+                             f'{FN_PREFIX}truncate_{table}') for table in _TRUNCATE_WHERE)
+    return specs
 
 
 def vector_triggers(table: str) -> list[TriggerSpec]:
@@ -213,11 +232,11 @@ def function_config(schema: str) -> list[str]:
     PostgreSQL은 필요할 때만 식별자를 따옴표로 저장한다. 판정은 따옴표를 뺀 문자열을 비교한다. 스키마 이름은
     ``require_ident``가 따옴표 없는 식별자로 제한한다.
     """
-    return [f"search_path=pg_catalog, {quoted(schema)}"]
+    return [f"search_path=pg_catalog, {quoted(schema)}, pg_temp"]
 
 
 def function_ddl(schema: str) -> tuple[str, ...]:
-    path = f"pg_catalog, {quoted(schema)}"
+    path = f"pg_catalog, {quoted(schema)}, pg_temp"
     return tuple(
         f"CREATE OR REPLACE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql "
         f"SET search_path = {path} AS $ver${body}$ver$"
@@ -246,7 +265,7 @@ def bind_path(conn: Any, schema: str) -> None:
     """이 트랜잭션의 검색 경로를 저장소 스키마로 둔다. 카탈로그 문장의 표 이름 표기가 이 경로를 따른다."""
     from sqlalchemy import text
 
-    conn.execute(text("SELECT set_config('search_path', :p, true)"), {"p": f"{quoted(schema)}, pg_catalog"})
+    conn.execute(text("SELECT set_config('search_path', :p, true)"), {"p": f"{quoted(schema)}, pg_catalog, pg_temp"})
 
 
 
@@ -292,7 +311,8 @@ def table_catalog(conn: Any, schema: str) -> dict[str, Any]:
 
 def trigger_catalog(conn: Any, schema: str, tables: list[str] | None = None) -> dict[tuple[str, str], dict[str, Any]]:
     """표와 이름을 키로 쓴다. 여러 벡터 표에서 트리거 이름을 공유한다. ``tables``가 있으면 그 표의 트리거만 본다."""
-    sql = ("SELECT t.tgname, c.relname, t.tgtype, t.tgenabled, t.tgqual IS NULL, fn.nspname, p.proname, "
+    sql = ("SELECT t.tgname, c.relname, t.tgtype, t.tgenabled, "
+           "t.tgqual IS NULL AND cardinality(t.tgattr) = 0 AND t.tgnargs = 0, fn.nspname, p.proname, "
            "p.prosrc, p.proconfig FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
            "JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_proc p ON p.oid = t.tgfoid "
            "JOIN pg_namespace fn ON fn.oid = p.pronamespace "
@@ -398,7 +418,7 @@ def tables_present(conn: Any, schema: str) -> bool:
 def reject_version_tables(engine: Any, schema: str | None = None) -> None:
     """판본 표가 있는 PostgreSQL 저장소에서 판본 표를 모르는 이관 도구를 시작 전에 거부한다(#808 계약 10.4절).
 
-    ``schema``와 연결의 현재 스키마를 본다. 판본 표가 하나라도 있으면 ``version_migration_unsupported``다.
+    지정 스키마와 검색 경로를 모두 검사한다. 첫 스키마가 비면 뒤 스키마의 등록부를 쓸 수 있다.
     """
     from sqlalchemy import text
 
@@ -411,11 +431,13 @@ def reject_version_tables(engine: Any, schema: str | None = None) -> None:
             raise VersionMigrationUnsupportedError("the source has version tables")
         return
     with engine.connect() as conn:
-        current = conn.execute(text("SELECT current_schema()")).scalar()
-        for name in {s for s in (schema, current) if s}:
-            if tables_present(conn, name):
-                raise VersionMigrationUnsupportedError(
-                    f"schema {name!r} has version tables; this tool does not copy them")
+        rows = conn.execute(text(
+            "SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE (n.nspname = :schema OR n.nspname = ANY(current_schemas(true))) "
+            "AND c.relkind IN ('r', 'p') AND c.relname = ANY(:tables) LIMIT 1"),
+            {"schema": schema, "tables": list(vschema.TABLES)}).fetchall()
+        if rows:
+            raise VersionMigrationUnsupportedError("the store has version tables; this tool does not copy them")
 
 
 # ---------------------------------------------------------------------------
@@ -431,12 +453,22 @@ LOADER_DDL = (f"CREATE TABLE {LOADER_TABLE} (pack_id TEXT PRIMARY KEY, build_id 
 
 def loader_state(conn: Any, schema: str) -> str:
     """기존 설치에 없는 적재 기록 표와 이름만 같은 다른 객체를 구분한다."""
-    obj = _rows(conn, "SELECT c.oid, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+    # 행 보안으로 보이지 않는 기록이나 다른 객체를 빈 표로 오해해 삭제하지 않는다.
+    obj = _rows(conn, "SELECT c.oid, c.relkind, c.relrowsecurity OR c.relforcerowsecurity OR c.relhasrules "
+                      "OR c.relpersistence <> 'p' OR c.relispartition "
+                      "OR EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=c.oid) "
+                      "OR EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=c.oid AND NOT tgisinternal) "
+                      "OR EXISTS (SELECT 1 FROM pg_index WHERE indrelid=c.oid AND NOT indisprimary) "
+                      "OR EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid) "
+                      "FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
                       "WHERE n.nspname=:s AND c.relname=:t", s=schema, t=LOADER_TABLE)
     if not obj:
         return VersionSchemaState.ABSENT
-    oid, kind = obj[0]
-    cols = _rows(conn, "SELECT attname, format_type(atttypid, atttypmod), attnotnull, atthasdef "
+    oid, kind, unexpected = obj[0]
+    if unexpected:
+        return VersionSchemaState.PARTIAL
+    cols = _rows(conn, "SELECT attname, format_type(atttypid, atttypmod), attnotnull, "
+                       "atthasdef OR attidentity <> '' OR attgenerated <> '' "
                        "FROM pg_attribute WHERE attrelid=:oid AND attnum>0 AND NOT attisdropped ORDER BY attnum",
                  oid=oid)
     keys = _rows(conn, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=:oid AND contype<>'n'",

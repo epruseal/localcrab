@@ -23,6 +23,7 @@ import sys
 import types
 from collections import Counter
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -561,6 +562,8 @@ def _canonical(value: Any) -> bytes:
 def _plain(value: Any) -> Any:
     if isinstance(value, bytes | bytearray | memoryview):
         return ["blob", bytes(value).hex()]
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        value = value.astimezone(UTC)
     if hasattr(value, "isoformat"):
         return ["time", value.isoformat()]
     return value
@@ -584,6 +587,10 @@ class Db:
 
     def packs_columns(self) -> set[str]:
         return vschema.packs_columns(self.conn)
+
+    def digest_columns(self, tables: list[str]) -> dict[str, str]:
+        # SQLite의 JSON은 이미 텍스트다. 별도 변환이 필요 없다.
+        return {}
 
     def vector_sql(self, table: str) -> str:
         return f"SELECT node_id, pack_id, embedding, document, metadata FROM {table} WHERE node_id = :sid"  # noqa: S608
@@ -645,7 +652,12 @@ def digest(conn: Any, vector_table: str | None, pack: str | None = None, *, db: 
         "doc_source_integrity": f"SELECT * FROM doc_source_integrity WHERE source_id IN ({src}) ORDER BY source_id",
         "doc_nodes": f"SELECT * FROM doc_nodes WHERE node_id IN ({rev}) ORDER BY node_id, space",
     }
-    tables = {name: _rows_digest(db.cursor(sql, params)) for name, sql in queries.items()}
+    columns = db.digest_columns(list(queries))
+    tables = {}
+    for name, sql in queries.items():
+        if name in columns:
+            sql = sql.replace("SELECT *", f"SELECT {columns[name]}", 1)
+        tables[name] = _rows_digest(db.cursor(sql, params))
     if vector_table is not None:
         h = hashlib.sha256(b"node_id,pack_id,embedding,document,metadata")
         n = 0

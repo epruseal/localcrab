@@ -977,6 +977,16 @@ def _sqlalchemy_meta_update_sql(table: str, dialect_name: str) -> str:
             "WHERE node_id = :id AND pack_id = :pid")  # noqa: S608
 
 
+def _vector_write_connection(vec, engine):
+    """직접 쓰기도 저장소의 보호 트리거 검사와 공유 작업 단위를 거친다."""
+    from opencrab.stores.pg_vector_store import PgVectorStore
+
+    if isinstance(vec, PgVectorStore):
+        return vec._pg_connection(write=True)
+    unit = getattr(vec, '_pg_uow', None)
+    return unit.connection(write=True) if unit is not None else engine.begin()
+
+
 def _vec_meta_update(vec, chunk_id: str, meta: dict, pack_id: str) -> bool:
     """벡터 레코드의 **메타데이터만** 갱신. 성공하면 True.
 
@@ -1130,9 +1140,7 @@ def _vec_meta_update(vec, chunk_id: str, meta: dict, pack_id: str) -> bool:
             return True
         if kind == "sqlalchemy":
             from sqlalchemy import text as _sa_text
-            pg_uow = getattr(vec, "_pg_uow", None)
-            cm = pg_uow.connection(write=True) if pg_uow is not None else handle.begin()
-            with cm as _c:
+            with _vector_write_connection(vec, handle) as _c:
                 cur = _c.execute(
                     _sa_text(_sqlalchemy_meta_update_sql(table, handle.dialect.name)),
                     {"meta": _json.dumps(meta), "id": chunk_id, "pid": pack_id},
@@ -1487,9 +1495,7 @@ def _delete_pack_vectors(
         elif kind == "sqlalchemy":
             from sqlalchemy import text as _sa_text
             chunk_vec_del = None                                   # R1
-            pg_uow = getattr(vec, "_pg_uow", None)
-            cm = pg_uow.connection(write=True) if pg_uow is not None else handle.begin()
-            with cm as _c:
+            with _vector_write_connection(vec, handle) as _c:
                 rc = _c.execute(_sa_text(f"DELETE FROM {table} WHERE pack_id = :p"),
                                 {"p": pack_name}).rowcount
             chunk_vec_del = _confirmed_rowcount(rc)   # R2 — commit(컨텍스트 종료) 뒤

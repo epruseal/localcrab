@@ -265,6 +265,10 @@ def migrate_doc(
         print(f"# [doc] source not found, skipping: {db_path}")
         return {}
 
+    if not dry_run:
+        from opencrab.versions.pg_schema import reject_version_tables
+
+        reject_version_tables(engine, schema)
     src = _sqlite_conn(db_path)
     counts = {
         "doc_nodes": _count(src, "doc_nodes"),
@@ -497,6 +501,10 @@ def migrate_sql(
         print(f"# [sql] source not found, skipping: {db_path}")
         return {}
 
+    if not dry_run:
+        from opencrab.versions.pg_schema import reject_version_tables
+
+        reject_version_tables(engine)
     src = _sqlite_conn(db_path)
     source_tables = _sqlite_table_names(db_path)
     # None means "absent from source", not zero rows — keeps it out of the
@@ -530,10 +538,8 @@ def migrate_sql(
         src.close()
         return counts
 
-    # NOTE: use the caller-supplied DSN, not str(engine.url) — SQLAlchemy masks
-    # the password as "***" when an Engine URL is stringified, which would make
-    # SQLStore fail authentication.
-    store = SQLStore(url=pg_url)  # idempotent ensure-schema (own engine; PG DDL)
+    # 검사한 대상에서만 등록부를 초기화한다. SQLStore가 URL과 엔진의 일치를 확인한다.
+    store = SQLStore(url=pg_url, engine=engine)
     if not store.available:
         raise mt.MigrationError("SQLStore is not available (connection failed).")
 
@@ -665,6 +671,10 @@ def migrate_vector(
         print(f"# [vector] source not found, skipping: {db_path}")
         return {}
 
+    if not dry_run:
+        from opencrab.versions.pg_schema import reject_version_tables
+
+        reject_version_tables(engine)
     _check_ident(src_table, "vector-src-table")
     _check_ident(dst_table, "vector-dst-table")
     src = _vec_sqlite_conn(db_path)

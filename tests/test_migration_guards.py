@@ -536,6 +536,10 @@ def _doc_source_db(
 
 
 class _RecordingResult:
+    def fetchall(self):
+        # 이 대역의 이관 대상에는 판본 표가 없다.
+        return []
+
     def fetchone(self):
         return (0,)
 
@@ -551,6 +555,13 @@ class _RecordingConn:
 
 class _RecordingEngine:
     """The PostgreSQL target is replaced by a recorder; the source is a real SQLite file."""
+
+    from sqlalchemy.dialects.postgresql import dialect as _dialect
+
+    dialect = _dialect()
+
+    def connect(self):
+        return self.begin()
 
     def __init__(self) -> None:
         self.log: list[tuple[str, object]] = []
