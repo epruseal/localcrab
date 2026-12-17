@@ -325,8 +325,9 @@ def install_plan(settings: Any) -> dict[str, Any]:
             state = vschema.schema_state(conn)
             counts = reserved_counts(conn, owned=state == vschema.VersionSchemaState.INSTALLED)
             expected, present = _object_counts(conn)
-            columns = _columns_to_add(conn)
-            unsupported = _packs_layout(conn) is None
+            layout = _packs_layout(conn)
+            columns = _columns_to_add(layout)
+            unsupported = layout is None
             conn.execute("COMMIT")
         finally:
             conn.close()
@@ -348,7 +349,8 @@ def _packs_layout(conn: sqlite3.Connection) -> str | None:
     """``packs``의 쓰기 배치 판정(#866). 쓰기 배치 대조(``require_write_layout``)와 같은 함수를 쓴다.
 
     설치는 열이 없는 배치에만 ``member_gen``을 더한다. 받지 않는 배치(None)는 설치 뒤에도 쓰기가 거부되므로
-    설치도 거부한다. 대소문자가 다른 열 이름과 정의가 다른 열, 생성 열, 그 밖의 추가 열이 여기에 든다.
+    설치도 거부한다. 정의가 다른 member_gen(이름 표기와 무관), 생성 열, 그 밖의 추가 열이 여기에 든다.
+    대소문자만 다른 MEMBER_GEN INTEGER NOT NULL DEFAULT 0은 받는다.
     """
     from opencrab.stores._single_file import packs_layout
 
@@ -357,11 +359,11 @@ def _packs_layout(conn: sqlite3.Connection) -> str | None:
     return packs_layout(None if row is None else row[0])
 
 
-def _columns_to_add(conn: sqlite3.Connection) -> list[str]:
+def _columns_to_add(layout: str | None) -> list[str]:
     """내부 설치 함수가 기존 표에 더할 열. 판본 표가 이미 있어도 더하므로 계획에 따로 보인다."""
     from opencrab.stores._single_file import PACKS_WITHOUT_MEMBER_GEN
 
-    return ["packs.member_gen"] if _packs_layout(conn) == PACKS_WITHOUT_MEMBER_GEN else []
+    return ["packs.member_gen"] if layout == PACKS_WITHOUT_MEMBER_GEN else []
 
 
 def _install_refusal(conn: sqlite3.Connection) -> tuple[bool, dict[str, Any]]:
@@ -385,7 +387,7 @@ def install_apply(settings: Any) -> dict[str, Any]:
         conn.execute("BEGIN IMMEDIATE")
         try:
             installed, counts = _install_refusal(conn)
-            columns = _columns_to_add(conn)
+            columns = _columns_to_add(_packs_layout(conn))
             # 설치된 파일에서도 부른다. 판본 표보다 늦게 생긴 배치 항목(``packs.member_gen``, #843)을
             # 같은 명령의 재실행이 채운다.
             vschema.install(conn)

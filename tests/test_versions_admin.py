@@ -278,6 +278,21 @@ def test_upper_case_member_gen_is_the_same_column(world):
         world.close()
 
 
+def test_reader_sees_a_generated_member_gen_column(world):
+    """판본 판독기도 ``has_member_gen``과 같은 열 판정을 쓴다. 생성 열은 ``table_info``에 나오지 않는다(#866)."""
+    from opencrab.versions import read_tx
+
+    _installed(world)
+    _replace_member_gen(world, "MEMBER_GEN INTEGER AS (0) VIRTUAL")
+    world.open()
+    try:
+        reader = read_tx.SqliteReader(world.graph, world.conn)
+        reader.available()
+        assert reader.member_gen is True
+    finally:
+        world.close()
+
+
 def test_upper_case_member_gen_keeps_the_packs_digest(world):
     """표 digest는 열 이름의 표기와 무관하다(#866). 대문자 열을 빼고 만들지 않는다."""
     _installed(world)
