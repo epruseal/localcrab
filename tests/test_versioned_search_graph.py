@@ -91,6 +91,21 @@ def test_pinned_arrivals_pass_the_acceptance_condition(env, world):
     assert pinned[world["fix_new"]]["edge_endpoints"] == {"from_id": world["anchor"], "to_id": world["fix_new"]}
 
 
+def test_pinned_never_effective_revision_is_not_a_result(env):
+    """H-T09 시행 전 폐지: 고정 참조가 시행 전 폐지 개정본을 가리키면 그 도착은 결과가 아니다."""
+    from tests._version_read_cases import never_item
+
+    pins = env.record(batch(never_item("law:N:1", "n", decided="2024-06-01", body="pinned never"),
+                            law_item("law:N:2", "m", valid_from="2025-01-01", body="pinned ok")))
+    cid_never, cid_ok = (i["content_id"] for i in pins["items"])
+    x = env.record(batch(law_item("law:X:8", "x", valid_from="2025-01-01", body="zz-near omega anchor",
+                                  edges=[{"relation": "cites", "to_id": cid_never},
+                                         {"relation": "cites", "to_id": cid_ok}])))
+    res, _ = expand(env, [x["items"][0]["content_id"]])
+    got = {r.node_id for r in res}
+    assert cid_ok in got and cid_never not in got
+
+
 def test_past_coordinates_change_the_pinned_arrivals(env, world):
     res, _ = expand(env, [world["anchor"]], valid_at="2020-06-01")
     got = {r.node_id for r in res}

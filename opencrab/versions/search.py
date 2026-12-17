@@ -225,14 +225,17 @@ class VersionScope:
         if not ids or not self.present:
             return {}
         out: dict[str, dict[str, Any]] = {}
+        # 결과 단위 판정은 호출 하나에서 단위마다 한 번이다(8.2절). 같은 단위의 결과는 판정을 나눠 쓴다.
+        units: dict[tuple[str, str], tuple[Any, Any, Any]] = {}
         with self._reader(self.full_scope) as ctx:
             for cid in ids:
                 rec = self._state_of(ctx, cid)
                 if rec is not None:
-                    out[cid] = self._block(ctx, rec)
+                    out[cid] = self._block(ctx, rec, units)
         return out
 
-    def _block(self, ctx: read.Ctx, rec: dict[str, Any]) -> dict[str, Any]:
+    def _block(self, ctx: read.Ctx, rec: dict[str, Any],
+               units: dict[tuple[str, str], tuple[Any, Any, Any]]) -> dict[str, Any]:
         item = read.version_item(rec, self.b)
         state = item["state"]
         block: dict[str, Any] = {k: rec[k] for k in ("logical_id", "version_id", "content_id", "jurisdiction",
@@ -244,9 +247,12 @@ class VersionScope:
             zone = None
             unit_status, count = "not_applicable", None
         else:
-            recs = read._unit_records(ctx, rec["logical_id"], rec["jurisdiction"], source_keys=False)
-            zone = read._zone_of(ctx, rec["logical_id"], rec["jurisdiction"])
-            st, judged = read._judge_unit(ctx, recs, zone)
+            key = (rec["logical_id"], rec["jurisdiction"])
+            if key not in units:
+                recs = read._unit_records(ctx, key[0], key[1], source_keys=False)
+                zone = read._zone_of(ctx, key[0], key[1])
+                units[key] = (zone, *read._judge_unit(ctx, recs, zone))
+            zone, st, judged = units[key]
             mine = judged[rec["version_id"]]
             block.update(inclusion=mine.cls.kind, indeterminate_reason=mine.cls.reason,
                          valid_from=state["valid_from"], valid_to=state["valid_to"])

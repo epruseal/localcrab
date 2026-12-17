@@ -151,6 +151,121 @@ def test_first_version_written_between_resolution_and_legs_is_not_returned(tmp_p
         e.close()
 
 
+def _vector_calls(e: SearchEnv, version, packs: list[str], k: int) -> tuple[list[str], list[int], int]:
+    """벡터 레그 결과와 그 호출이 낸 KNN 크기 목록, 메타데이터 블록 읽기 수."""
+    from opencrab.stores import sqlite_vec_store as vec_mod
+
+    sizes: list[int] = []
+    reads = {"n": 0}
+    real_knn, real_rows = vec_mod.SqliteVecStore._knn, vec_mod.SqliteVecStore._matching_rows
+
+    def knn(self, qvec, size, pack):
+        sizes.append(size)
+        return real_knn(self, qvec, size, pack)
+
+    def rows(self, *a, **kw):
+        reads["n"] += 1
+        return real_rows(self, *a, **kw)
+
+    with e.monkeypatch.context() as m:
+        m.setattr(vec_mod.SqliteVecStore, "_knn", knn)
+        m.setattr(vec_mod.SqliteVecStore, "_matching_rows", rows)
+        hits = e.hybrid._vector_search("zz-near omega", None, k, pack_ids=packs, warnings=[],
+                                       **({"version": version} if version is not None else {}))
+    return [h.source_id for h in hits], sizes, reads["n"]
+
+
+@pytest.mark.parametrize("path", ["pack", "global", "ann"])
+def test_version_store_without_versions_keeps_the_vector_cost(tmp_path, monkeypatch, path):
+    """5.4절 둘째 행(H-05): 범위의 판본이 0이면 벡터 레그는 판본 없는 호출과 같은 KNN과 같은 읽기를 한다.
+
+    ``pack``은 팩별 KNN, ``global``은 팩 수가 상한을 넘는 전역 정확 경로, ``ann``은 그 경로의 ANN 범위 후보다.
+    """
+    e = SearchEnv(tmp_path / "s", monkeypatch, ann=path == "ann")
+    try:
+        for i in range(6):
+            e.seed_source(f"doc:{i}", f"zz-far omega plain source {i}", node_id=f"plain:{i}")
+        packs = [PACK] + ([f"zz{i:02d}" for i in range(40)] if path != "pack" else [])
+        scope = e.scope()
+        assert not scope.present
+        plain_ids, plain_sizes, plain_reads = _vector_calls(e, None, packs, 2)
+        got_ids, got_sizes, got_reads = _vector_calls(e, scope, packs, 2)
+        assert got_ids == plain_ids
+        assert got_sizes == plain_sizes
+        assert got_reads == plain_reads
+    finally:
+        e.close()
+
+
+@pytest.mark.parametrize("path", ["pack", "global", "ann"])
+def test_first_version_raced_into_the_vector_cut_is_dropped_and_the_cut_is_refilled(tmp_path, monkeypatch, path):
+    """표식이 거짓으로 정해진 뒤 가장 가까운 개정본 행이 생겨도 벡터 레그는 일반 행으로 k개를 채운다."""
+    e = SearchEnv(tmp_path / "s", monkeypatch, ann=path == "ann")
+    try:
+        for i in range(6):
+            e.seed_source(f"doc:{i}", f"zz-far omega plain source {i}", node_id=f"plain:{i}")
+        packs = [PACK] + ([f"zz{i:02d}" for i in range(40)] if path != "pack" else [])
+        scope = e.scope()
+        assert not scope.present
+        e.record(batch(law_item("law:Z:1", "z", body="zz-near omega raced", valid_from="2025-01-01")))
+        full, _, _ = _vector_calls(e, None, packs, 50)
+        assert any(i.startswith("vrev:") for i in full[:2])
+        got, _, _ = _vector_calls(e, scope, packs, 2)
+        assert got == [i for i in full if not i.startswith("vrev:")][:2]
+    finally:
+        e.close()
+
+
+def test_result_unit_is_judged_once_per_call(tmp_path, monkeypatch):
+    """8.2절: 같은 결과 단위의 개정본이 여럿 결과에 있어도 단위 판정은 호출 하나에서 한 번이다."""
+    from opencrab.versions import read
+
+    e = SearchEnv(tmp_path / "s", monkeypatch)
+    try:
+        e.record(batch(*(law_item("law:U:1", f"v{i}", body=f"zz-near omega unit member {i}",
+                                  valid_from="2025-01-01", source_key=f"src-{i}") for i in range(4))))
+        e.record(batch(law_item("law:U:2", "a", body="zz-near omega other unit", valid_from="2025-01-01")))
+        calls: list[tuple] = []
+        real = read._judge_unit
+
+        def spy(ctx, recs, zone):
+            calls.append(tuple(sorted({(r["logical_id"], r["jurisdiction"]) for r in recs})))
+            return real(ctx, recs, zone)
+
+        monkeypatch.setattr(read, "_judge_unit", spy)
+        resp = e.query("omega", limit=20)
+        assert "error" not in resp, resp
+        units = {(i["version"]["logical_id"], i["version"]["jurisdiction"])
+                 for i in resp["results"] if "version" in i}
+        assert ("law:U:1", "KR") in units and ("law:U:2", "KR") in units
+        members = [i for i in resp["results"] if (i.get("version") or {}).get("logical_id") == "law:U:1"]
+        assert len(members) >= 2
+        assert sorted(calls) == sorted({c for c in calls})
+        assert len(calls) == len(units)
+    finally:
+        e.close()
+
+
+def test_cli_keeps_the_version_scope_when_the_doc_store_is_unavailable(tmp_path, monkeypatch):
+    """CLI 입구도 MCP, REST처럼 문서 저장소를 쓸 수 없을 때 판본 조건을 잃지 않는다."""
+    e = SearchEnv(tmp_path / "s", monkeypatch)
+    try:
+        out = e.record(batch(
+            law_item("law:Q:1", "old", body="zz-near omega expired words", valid_from="2020-01-01",
+                     valid_to="2021-01-01"),
+            law_item("law:Q:1", "now", body="zz-far omega current words", valid_from="2021-01-01"),
+        ))
+        old, now = (i["content_id"] for i in out["items"])
+        monkeypatch.setattr(e.docs, "_available", False)
+        res = e.cli("zz-near omega", "--limit", "10")
+        assert res.exit_code == 0, res.output
+        ids = {i["node_id"] for i in json.loads(res.stdout)["results"]}
+        assert now in ids
+        assert old not in ids
+    finally:
+        e.close()
+
+
 # -- H-T12 권한 ----------------------------------------------------------------
 
 def test_versions_outside_the_read_scope_never_appear(tmp_path, monkeypatch):

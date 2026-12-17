@@ -890,8 +890,13 @@ class SqliteVecStore(_SqliteConnMixin):
         # actually pushable (eq/$in). Otherwise a residual post-filter is needed.
         pack_only = _is_pack_only(where) and pack_values is not None
         row_predicate: _RowPredicate | None = None
+        # #810 HS1 design 5.4 (second row): with no version in the scope the condition is the
+        # prefix test alone. A pack-only filter then keeps the KNN size and reads of a call
+        # without a version; a raced revision row is dropped and the cut check refills.
+        prefix_pack_only = False
         if version is not None:
             row_predicate = _RowPredicate(predicate, version)
+            prefix_pack_only = pack_only and row_predicate.prefix_only
             predicate = row_predicate
             pack_only = False
 
@@ -936,9 +941,11 @@ class SqliteVecStore(_SqliteConnMixin):
             and len(pack_values) > _PACK_KNN_MAX
         ):
             pack_scope = frozenset(pack_values)
-            scope_pack_only = pack_only
+            scope_pack_only = pack_only or prefix_pack_only
             pack_values = None
             pack_only = False
+            # The same coupling as pack_only above: one global KNN must not keep the size n.
+            prefix_pack_only = False
 
         # No filter / fully pushed-down pack filter → k = n_results is exact.
         # Residual (non-pack) post-filter → each KNN call reads up to vec0's k cap and
@@ -959,9 +966,9 @@ class SqliteVecStore(_SqliteConnMixin):
         # the exact path: one global KNN of `_VEC0_K_MAX` rows, the post-filter, and the
         # #739 fallback when the cut can drop a match. The fallback does not serve a
         # request above `_VEC0_K_MAX` rows or a table without the standard layout.
-        if predicate is None or pack_only:
+        if predicate is None or pack_only or prefix_pack_only:
             fetch_k = min(max(int(n_results), 1), _VEC0_K_MAX)
-        elif row_predicate is not None and not row_predicate.spaces:
+        elif row_predicate is not None and not row_predicate.spaces and not row_predicate.prefix_only:
             # #810 HS1: the version test alone. The value only changes the cost: the cut check
             # and the exact fallback keep the answer exact (design 6.1, M3).
             fetch_k = _version_fetch_k(n_results)
@@ -2017,10 +2024,14 @@ class SqliteVecStore(_SqliteConnMixin):
         if cache.packs is None or cache.pack_names is None:
             raise RuntimeError("the ANN cache has no partition values")
         budget = max(int(budget), 1)
+        # #810 HS1: a prefix-only row predicate (no version in the scope) keeps the pack-only
+        # path. Its pack test is the base predicate, and revision ids leave the block below.
+        prefix_only = isinstance(predicate, _RowPredicate) and predicate.prefix_only
+        pack_test = predicate.base if isinstance(predicate, _RowPredicate) else predicate
         keep = np.fromiter(
             (
                 value in pack_scope
-                and (not pack_only or predicate is None or predicate({"pack_id": value}))
+                and (not pack_only or pack_test is None or pack_test({"pack_id": value}))
                 for value in cache.pack_names
             ),
             dtype=bool,
@@ -2032,6 +2043,9 @@ class SqliteVecStore(_SqliteConnMixin):
             block, rest = scoped[part[:budget]], scoped[part[budget:]]
         else:
             block, rest = scoped, scoped[:0]
+        if pack_only and prefix_only:
+            return np.array([i for i in block.tolist() if not str(cache.ids[i]).startswith("vrev:")],
+                            dtype=np.int64)
         if pack_only or predicate is None:
             return block
         if isinstance(predicate, _RowPredicate):
@@ -2335,6 +2349,10 @@ class _RowPredicate:
         self.judge = judge
         self.spaces = list(judge.spaces) if judge.spaces else None
         self._space = _build_predicate({"space": {"$in": self.spaces}}) if self.spaces else None
+        # No version in the scope and no space filter: the row test is the id prefix alone
+        # (design 5.4, second row).
+        scope = getattr(judge, "scope", None)
+        self.prefix_only = self.spaces is None and scope is not None and not scope.present
 
     def __call__(self, meta: dict[str, Any]) -> bool:
         raise TypeError("a row predicate needs the row id; use _matches")

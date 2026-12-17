@@ -949,7 +949,6 @@ def extract(
 @click.option(
     "--known-seq",
     "known_seq",
-    type=int,
     default=None,
     help="as_of.known_seq of an earlier --json-envelope response. Give it with --epoch. (#810)",
 )
@@ -980,7 +979,7 @@ def query(
     include_unpackaged: bool,
     show_pack: bool,
     json_envelope: bool,
-    known_seq: int | None = None,
+    known_seq: str | None = None,
     epoch: str | None = None,
     valid_window: str | None = None,
 ) -> None:
@@ -1018,9 +1017,14 @@ def query(
             window_arg = json.loads(valid_window)
         except ValueError:
             version_error(ReadError("invalid_time_value", "valid_window must be a JSON object"))
+    # The option is text, so a bad value reaches the common check (invalid_known_seq), like
+    # the MCP and REST entries, and not a click usage error. Decimal digits become an int.
+    seq_arg: Any = known_seq
+    if known_seq is not None and known_seq.isascii() and known_seq.isdigit():
+        seq_arg = int(known_seq)
     try:
         version_args = vsearch.normalize_args(
-            {"known_seq": known_seq, "epoch": epoch, "valid_window": window_arg}
+            {"known_seq": seq_arg, "epoch": epoch, "valid_window": window_arg}
         )
     except ReadError as exc:
         version_error(exc)
@@ -1059,7 +1063,9 @@ def query(
     scope = read_scope(sql, principal)
     version = None
     try:
-        version = vsearch.resolve(graph=neo4j, docs=docs if docs.available else None, vec=chroma, sql=sql,
+        # The store object goes in even when it is not available, as in the MCP and REST
+        # entries: the shared file test reads it, and a None would drop the version scope.
+        version = vsearch.resolve(graph=neo4j, docs=docs, vec=chroma, sql=sql,
                                   full_scope=scope, args=version_args)
         vkw: dict[str, Any] = {"version": version} if version is not None else {}
         selection = resolve_packs(

@@ -56,6 +56,26 @@ def replay(resp: dict) -> dict:
     return {"known_seq": resp["as_of"]["known_seq"], "epoch": resp["as_of"]["epoch"]}
 
 
+# 사건 근거: 본문의 6번째 바이트부터 5바이트("omega " 다음 낱말).
+EVIDENCE = [{"ordinal": 0, "purpose": "event", "offset_bytes": 6, "length_bytes": 5}]
+
+
+def evidence_bytes(env, resp: dict, item: dict) -> str:
+    """H-T03 절차: 응답 좌표의 ``history``에서 결과 상태의 근거 행을 찾아 그 범위의 원문을 읽는다."""
+    from opencrab.mcp import tools
+
+    b = item["version"]
+    hist = versions_tool(env, mode="history", logical_ids=[b["logical_id"]], **replay(resp))
+    rows = [r for r in hist["items"] if r["row"] == "evidence" and r["version_id"] == b["version_id"]
+            and r["recorded_from_seq"] == b["recorded_from_seq"]]
+    assert len(rows) == 1, hist
+    with principal_scope(env.principal):
+        got = tools.ontology_get_source_range(rows[0]["source_locator"], rows[0]["offset_bytes"],
+                                              rows[0]["length_bytes"])
+    assert "error" not in got, got
+    return got["text"]
+
+
 # -- H-T02 과거 질의 ----------------------------------------------------------
 
 @pytest.fixture
@@ -134,11 +154,12 @@ def test_valid_axis_results_agree_with_the_versions_tool(env, history_env):
 
 def test_event_results_agree_with_history(env):
     """H-T03 사건: ``history``에 같은 ``version_id``와 ``recorded_from_seq``의 상태 행이 하나 있다."""
-    env.record(batch(event_item("ev:1", body="omega event body")))
+    env.record(batch(event_item("ev:1", body="omega event body", evidence=EVIDENCE)))
     resp = env.query("omega", limit=10)
     revs = revisions(resp)
     assert len(revs) == 1
     block = next(iter(revs.values()))["version"]
+    assert evidence_bytes(env, resp, next(iter(revs.values()))) == "event"
     assert block["axis"] == "event" and block["inclusion"] == "not_applicable"
     assert block["unit_status"] == "not_applicable" and block["unit_candidate_count"] is None
     hist = versions_tool(env, mode="history", logical_ids=[block["logical_id"]], **replay(resp))
@@ -263,6 +284,20 @@ def test_source_locator_of_a_revision_reads_the_same_bytes_after_correction_and_
 
 
 # -- H-T16 사건 ----------------------------------------------------------------
+
+def test_event_evidence_bytes_follow_the_correction(env):
+    """H-T16: 정정 전과 뒤의 결과에서 H-T03 절차로 읽은 근거 바이트가 그 상태의 근거 원문 바이트다."""
+    first = env.record(batch(event_item("ev:7", body="omega first event", evidence=EVIDENCE)))
+    vid = first["items"][0]["version_id"]
+    seq1 = env.scalar("SELECT last_seq FROM record_clock")
+    epoch = env.scalar("SELECT epoch FROM record_clock")
+    env.record(batch(event_item("ev:7", body="omega fixed event", evidence=EVIDENCE, expected=expected(env, vid))))
+    for args, want in (({"known_seq": seq1, "epoch": epoch}, "first"), ({}, "fixed")):
+        resp = env.query("omega", limit=10, **args)
+        revs = revisions(resp)
+        assert len(revs) == 1, resp
+        assert evidence_bytes(env, resp, next(iter(revs.values()))) == want
+
 
 def test_event_correction_retraction_and_late_events(env):
     first = env.record(batch(event_item("ev:9", body="omega event first", event_at="2026-03-01T10:00:00Z")))

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 
 import pytest
@@ -150,7 +151,7 @@ def _bm25_ids(env, version, k, *, per_pack=False, packs=(PACK,)):
 
 
 @pytest.mark.parametrize("mode", ["full", "prune"])
-def test_node_bm25_db_leg_matches_oracle_under_crowding(env, monkeypatch, mode):
+def test_node_bm25_db_leg_matches_oracle_under_crowding(env, monkeypatch, caplog, mode):
     """H-T01 BM25: DB 전체 계산과 가지치기 모두 오라클과 같다."""
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
     monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
@@ -174,11 +175,15 @@ def test_node_bm25_db_leg_matches_oracle_under_crowding(env, monkeypatch, mode):
     scope = env.scope()
     full = _bm25_ids(env, None, 100)
     k = 2
-    got = _bm25_ids(env, scope, k)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=nbm.__name__):
+        got = _bm25_ids(env, scope, k)
     assert got == oracle(full, env.keep({ids["cur"]}), k)
     assert ids["cur"] in got
     if mode == "prune":
         assert selected["n"] >= 1
+        # 가지치기가 후보 조건을 자르기 전에 걸면 일관성 검사의 대체(전체 계산)가 없다.
+        assert not [r for r in caplog.records if "fell back to the full scan" in r.getMessage()]
 
 
 def test_node_bm25_score_does_not_depend_on_coordinates(env, monkeypatch):
@@ -415,6 +420,56 @@ def test_vector_retry_path_keeps_the_space_rule_of_revisions(env, monkeypatch):
     assert any("initial search failed" in w for w in warns)
     assert retry[:len(normal)] == normal
     assert s_ids["cur"] in {env.content_of().get(i) for i in retry}
+
+
+def test_graph_arrivals_follow_the_space_filter(env):
+    """H-T19 그래프 도착: ``spaces=[S]``이면 T의 고정 참조 개정본과 T의 논리 대상 도착이 결과와 해석에 없다."""
+    pins = env.record(batch(rev("law:P:s", "s", "2025-01-01", None, "pinned resource"),
+                            rev("law:P:t", "t", "2025-01-01", None, "pinned evidence", space="evidence")))
+    cid_s, cid_t = (i["content_id"] for i in pins["items"])
+    # 문법(manifest): resource에서 resource는 cites, resource에서 evidence는 contains다.
+    edges = [{"relation": "cites", "to_id": cid_s}, {"relation": "contains", "to_id": cid_t},
+             {"relation": "cites", "to_id": "law:P:s"}, {"relation": "contains", "to_id": "law:P:t"}]
+    anchor_item = rev("law:X:9", "x", "2025-01-01", None, "zz-near omega anchor")
+    anchor_item["content"]["edges"] = edges
+    anchor = env.record(batch(anchor_item))["items"][0]["content_id"]
+
+    def expand(spaces):
+        table: dict = {}
+        hits = env.hybrid._graph_expand([anchor], 1, 20, pack_ids=[PACK], spaces=spaces, version=env.scope(),
+                                        arrivals=table)
+        return {h.node_id for h in hits}, set(table)
+
+    got, arrived = expand(["resource"])
+    assert {cid_s, "law:P:s"} <= got
+    assert cid_t not in got and "law:P:t" not in got and "law:P:t" not in arrived
+    # 대조: space 조건이 없으면 T의 도착이 결과에 있다.
+    got_all, _ = expand(None)
+    assert {cid_t, "law:P:t"} <= got_all
+
+
+def test_auto_pack_selection_follows_the_space_filter(env, monkeypatch):
+    """H-T19 자동 선택: 팩 X에는 T의 맞는 개정본만, 팩 Y에는 S의 맞는 개정본만 있으면 ``spaces``가 고를 팩을 정한다."""
+    from opencrab.pack.read_scope import read_scope
+    from opencrab.services.pack_selection import resolve_packs
+
+    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
+    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
+    env.record(batch(rev("law:A:t", "t", "2025-01-01", None, "zz-near omega omega omega evidence",
+                         space="evidence"), pack=PACK))
+    env.record(batch(rev("law:A:s", "s", "2025-01-01", None, "zz-near omega resource"), pack=OTHER))
+    _ready(env)
+
+    def pick(spaces):
+        sel = resolve_packs("omega", None, True, False, str(env.d), scope=read_scope(env.sql, env.principal),
+                            raise_on_error=True, sql=env.sql, principal=env.principal, hybrid=env.hybrid,
+                            spaces=spaces, version=env.scope())
+        return [p["pack_id"] for p in sel.selected_packs]
+
+    resource = pick(["resource"])
+    assert OTHER in resource and PACK not in resource
+    evidence = pick(["evidence"])
+    assert PACK in evidence and OTHER not in evidence
 
 
 # -- REST 대체 검색(H-T20) ------------------------------------------------------

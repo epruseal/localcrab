@@ -119,8 +119,10 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 - 판본 저장소가 아니면 응답은 지금과 같고, 시간 인자나 재현 인자는
   `version_read_unavailable`이다. 인자 오류는 검색과 계량 기록 전에 돌려준다.
 - REST `/api/query`는 재현 인자 셋을, CLI `query`는 `--known-seq`, `--epoch`,
-  `--valid-window`를 받는다. 오류는 같은 이름이다(REST는 400 응답의 `detail`, CLI는 종료
-  코드 1과 표준 출력 JSON).
+  `--valid-window`를 받는다. 오류는 같은 이름이다. REST는 400 응답의 `detail`에 싣는다.
+  CLI는 종료 코드 1로 끝난다. `--json-envelope`나 `--json-output`을 주면 오류를 표준 출력
+  JSON으로 내고, 주지 않으면 오류 이름과 설명을 한 줄로 낸다. `--known-seq`가 정수가
+  아니어도 사용법 오류가 아니라 `invalid_known_seq`다.
 
 ## 변경 통지에 관한 상태
 

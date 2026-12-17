@@ -11,6 +11,7 @@ import sqlite3
 import pytest
 from fastapi import HTTPException
 
+from opencrab.ontology.query import HybridQuery
 from opencrab.services import result_caps
 from opencrab.stores.sql_store import shared_write_unit
 from opencrab.versions import admin
@@ -303,6 +304,87 @@ def test_time_arguments_on_a_store_without_version_writes(tmp_path, monkeypatch,
         assert res.exit_code == 1 and json.loads(res.stdout)["error"] == "version_read_unavailable"
     finally:
         e.close()
+
+
+W0, W1 = "2030-01-01T00:00:00.000000Z", "2030-01-01T00:00:00.000001Z"
+
+
+def seed_havana(env) -> None:
+    """서머타임 경계가 자정인 관할(쿠바)의 판본 하나. 그날 자정은 없거나 두 번이다."""
+    item = law_item("law:H:1", "h", body="zz-near omega havana", valid_from="2018-01-01", jurisdiction="CU")
+    item["version"]["jurisdiction_time_zone"] = "America/Havana"
+    env.record(batch(item))
+
+
+def state_errors(env) -> list[tuple[dict, str]]:
+    """13절 오류 가운데 저장소 상태나 시간대 자료가 정하는 것. 이름마다 입력 하나."""
+    epoch = env.scalar("SELECT epoch FROM record_clock")
+    return [
+        ({"valid_window": {"Mars/Base": {"from": W0, "to": W1}}}, "invalid_time_zone"),
+        ({"known_at": "2031-01-01T00:00:00Z"}, "known_at_in_future"),
+        ({"known_seq": 10 ** 9, "epoch": epoch}, "known_seq_in_future"),
+        ({"known_seq": 1, "epoch": "not-the-epoch"}, "epoch_mismatch"),
+        ({"valid_window": {"*": {"from": W1, "to": W0}}}, "invalid_range"),
+        ({"valid_window": {"America/New_York": {"from": W0, "to": W1}}}, "valid_window_zone_missing"),
+        ({"valid_at": "2019-11-03"}, "time_zone_ambiguous"),
+        ({"valid_at": "2019-03-10"}, "time_nonexistent"),
+    ]
+
+
+def test_mcp_state_and_zone_errors_skip_search_and_billing(env, monkeypatch):
+    """H-T14: 해석 단계의 오류 여덟. 검색과 계량 기록이 없다."""
+    seed(env)
+    seed_havana(env)
+    calls = {"n": 0}
+    real = HybridQuery.query
+
+    def spy(self, *a, **k):
+        calls["n"] += 1
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(HybridQuery, "query", spy)
+    for args, error in state_errors(env):
+        resp = env.query("omega", limit=5, **args)
+        assert resp.get("error") == error, (args, resp)
+    assert calls["n"] == 0 and env.billing.calls == []
+
+
+def test_rest_and_cli_replay_errors_use_the_mcp_names(env, monkeypatch):
+    """H-T14: REST와 CLI의 재현 인자 오류는 MCP와 같은 이름이다. CLI는 종료 코드 1과 JSON이다."""
+    seed(env)
+    calls = {"n": 0}
+    real = HybridQuery.query
+
+    def spy(self, *a, **k):
+        calls["n"] += 1
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(HybridQuery, "query", spy)
+    cases = [(args, error) for args, error in state_errors(env)
+             if set(args) <= {"known_seq", "epoch", "valid_window"}]
+    assert len(cases) == 5
+    for args, error in cases:
+        with pytest.raises(HTTPException) as exc:
+            env.rest("omega", limit=5, **args)
+        assert (exc.value.status_code, exc.value.detail["error"]) == (400, error)
+        argv: list[str] = []
+        if "known_seq" in args:
+            argv += ["--known-seq", str(args["known_seq"]), "--epoch", args["epoch"]]
+        if "valid_window" in args:
+            argv += ["--valid-window", json.dumps(args["valid_window"])]
+        res = env.cli("omega", "--limit", "5", *argv)
+        assert res.exit_code == 1 and json.loads(res.stdout)["error"] == error, (args, res.output)
+    assert calls["n"] == 0
+
+
+@pytest.mark.parametrize("value", ["1.5", "x", "-1"])
+def test_cli_known_seq_that_is_not_a_count_is_invalid_known_seq(env, value):
+    """H-T14: CLI의 ``--known-seq``가 정수가 아니면 MCP와 같은 ``invalid_known_seq``다(사용법 오류가 아니다)."""
+    seed(env)
+    res = env.cli("omega", "--known-seq", value, "--epoch", "x")
+    assert res.exit_code == 1, res.output
+    assert json.loads(res.stdout)["error"] == "invalid_known_seq"
+    assert env.query("omega", known_seq=-1, epoch="x")["error"] == "invalid_known_seq"
 
 
 def test_rest_and_cli_argument_errors(env):
