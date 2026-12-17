@@ -286,6 +286,44 @@ def test_version_store_without_versions_keeps_the_fts_cost(tmp_path, monkeypatch
         e.close()
 
 
+def _node_bm25(e: SearchEnv, version, statements: list[str] | None = None) -> list[str]:
+    conn = e.docs._conn
+    if statements is not None:
+        conn.set_trace_callback(statements.append)
+    try:
+        res = e.docs.node_bm25_search("omega", pack_ids=[PACK], limit=20,
+                                      **({"version": version} if version is not None else {}))
+    finally:
+        conn.set_trace_callback(None)
+    assert res is not None
+    return [h["node_id"] for h in res[0]]
+
+
+def test_version_store_without_versions_checks_node_bm25_results_without_sql(tmp_path, monkeypatch):
+    """5.4절 둘째 행(#842 M1): 범위의 판본이 0이면 노드 BM25의 결과 검사는 접두사 조건을 SQL 없이 본다.
+
+    결과는 판본 없는 호출과 같고, 해석 뒤 생긴 개정본 노드는 빠진다.
+    """
+    e = SearchEnv(tmp_path / "s", monkeypatch)
+    try:
+        for i in range(5):
+            e.seed_node(f"plain:{i}", props={"summary": f"omega plain words {i}"})
+        scope = e.scope()
+        assert not scope.present
+        plain = _node_bm25(e, None)
+        statements: list[str] = []
+        got = _node_bm25(e, scope, statements)
+        assert got == plain and plain
+        assert not any("SELECT 1 WHERE" in s for s in statements)
+        e.record(batch(law_item("law:Z:1", "z", body="omega raced words", valid_from="2025-01-01")))
+        e.docs.node_bm25_sync_pending()
+        full = _node_bm25(e, None)
+        assert any(i.startswith("vrev:") for i in full)
+        assert _node_bm25(e, scope) == [i for i in full if not i.startswith("vrev:")]
+    finally:
+        e.close()
+
+
 def test_resolution_uses_the_idle_thread_connection(tmp_path, monkeypatch):
     """#842 M1: 해석은 쉬는 스레드 연결에서 읽기 트랜잭션 하나로 끝내고 새 읽기 연결을 열지 않는다.
 

@@ -822,9 +822,10 @@ def _search(
                 if strict:
                     raise _prune.PruneFallbackError("space changed")
                 continue
-            if row_cond is not None and conn.execute(
-                f"SELECT 1 WHERE {row_check}", {"nid": node_id}
-            ).fetchone() is None:
+            if row_cond is not None and not (
+                version.keeps_without_versions(node_id) if not version.present
+                else conn.execute(f"SELECT 1 WHERE {row_check}", {"nid": node_id}).fetchone() is not None
+            ):
                 if strict:
                     raise _prune.PruneFallbackError("version changed")
                 continue

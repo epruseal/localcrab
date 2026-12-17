@@ -153,6 +153,13 @@ class VersionScope:
             return f"(substr({expr}, 1, {_PREFIX_LEN}) <> {_lit(PREFIX)})"
         return judge.acceptance_condition(expr, kind, b_param=_lit(int(self.b)), window_sql=self.wsql)
 
+    def keeps_without_versions(self, row_id: Any) -> bool:
+        """표식이 거짓일 때 ``row_sql``의 접두사 조건과 같은 판정을 SQL 없이 한다(#842 M1).
+
+        SQL의 ``substr``은 NULL에 NULL을 내어 행을 버리고, 문자열이 아닌 값은 글자로 바꿔 본다.
+        """
+        return row_id is not None and not str(row_id).startswith(PREFIX)
+
     def source_sql(self, expr: str, meta_space_sql: str | None, spaces: list[str] | None) -> str:
         """원문 행(벡터, FTS)의 조건. 개정본이 아닌 행은 메타데이터 space, 개정본은 수용과 노드 space다."""
         not_rev = f"substr({expr}, 1, {_PREFIX_LEN}) <> {_lit(PREFIX)}"
