@@ -472,6 +472,30 @@ def test_delete_loader_layout(env, resume, layout):
             assert _load(env, _file(env, _line(law_item(), build=_build(1))))["stopped"] is None
 
 
+@pytest.mark.parametrize(("dry_run", "expected", "calls"), [
+    (True, None, [True, True]),
+    (True, "absent", [True]),
+    (False, None, [True, False]),
+    (False, "absent", [True, False]),
+])
+def test_fill_only_repeats_preview_for_a_changed_dry_run(env, monkeypatch, dry_run, expected, calls):
+    from opencrab.versions import entry
+
+    record = entry.record
+    observed = []
+
+    def observe(request, **kwargs):
+        observed.append(request.get("dry_run", False))
+        return record(request, **kwargs)
+
+    monkeypatch.setattr(entry, "record", observe)
+    path = _file(env, _line(law_item(expected=expected), build=_build(1)))
+    report = _load(env, path, fill_expected=True, dry_run=dry_run)
+    assert report["stopped"] is None and report["filled"] == int(expected is None)
+    assert observed == calls
+    assert (_recorded(env) is None) == dry_run
+
+
 def test_filled_preview_matches_apply(env):
     assert _load(env, _file(env, _line(law_item(), build=_build(1))))["stopped"] is None
     path = _file(env, _line(law_item(body="changed"), law_item("law:L:new"), build=_build(2)))
@@ -488,6 +512,17 @@ def test_filled_preview_matches_apply(env):
 @pytest.mark.parametrize("day", [1, 9])
 def test_owner_swap_does_not_reveal_new_build_or_state(env, monkeypatch, dry_run, day):
     """다른 연결이 인가 직후 팩을 교체해도 새 소유자의 빌드와 판본 상태를 노출하지 않는다."""
+    _check_owner_swap(env, monkeypatch, dry_run, day, before_auth=False)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("day", [1, 9])
+def test_owner_swap_before_authorization_uses_the_pinned_snapshot(env, monkeypatch, dry_run, day):
+    """읽기 시점을 고정한 뒤 인가 직전에 교체해도 소유권과 판본을 같은 시점에서 읽는다."""
+    _check_owner_swap(env, monkeypatch, dry_run, day, before_auth=True)
+
+
+def _check_owner_swap(env, monkeypatch, dry_run, day, *, before_auth):
     from concurrent.futures import ThreadPoolExecutor
 
     from opencrab.auth import Principal, create_user
@@ -508,18 +543,22 @@ def test_owner_swap_does_not_reveal_new_build_or_state(env, monkeypatch, dry_run
             result = load_versions(PACK, foreign, graph=env.graph, docs=env.docs, vec=env.vec, sql=env.sql)
             assert result["stopped"] is None
 
-    def replace_after_auth(*args, **kwargs):
-        result = original(*args, **kwargs)
+    def replace_at_auth(*args, **kwargs):
         monkeypatch.setattr(write_gate, "authorize", original)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pool.submit(swap).result(timeout=30)
+            if before_auth:
+                pool.submit(swap).result(timeout=30)
+            result = original(*args, **kwargs)
+            if not before_auth:
+                pool.submit(swap).result(timeout=30)
         return result
 
-    monkeypatch.setattr(write_gate, "authorize", replace_after_auth)
+    monkeypatch.setattr(write_gate, "authorize", replace_at_auth)
     report = _load(env, path, dry_run=dry_run)
     assert _recorded(env)[0] == "private-build"
     assert "private-build" not in repr(report) and "state_digest" not in repr(report)
     if dry_run:
+        assert report["stopped"] is None and len(report["batches"]) == 1
         assert report["batches"][0]["items"][0]["state"] == {"kind": "absent"}
     else:
         assert report["stopped"]["error"]["error"] == "pack_write_rejected"
@@ -535,8 +574,11 @@ def test_loader_rejects_outer_transaction_before_writing(env, raw, monkeypatch):
     monkeypatch.setattr(lv, "_read_lines", lambda p: pytest.fail("바깥 트랜잭션에서 입력을 읽었다"))
 
     def check():
-        with pytest.raises(VersionWriteError, match="version_write_unavailable"):
+        with pytest.raises(VersionWriteError, match="version_write_unavailable") as refused:
             _load(env, path)
+        detail = refused.value.payload()["detail"]
+        assert "transaction" in detail and "line" in detail
+        assert str(env.d) not in detail and path.name not in detail and PACK not in detail
         assert env.conn.in_transaction
 
     if raw:
