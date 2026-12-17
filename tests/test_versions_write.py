@@ -837,35 +837,90 @@ def test_dry_run_hides_the_state_of_another_packs_version(env):
 
 def test_dry_run_reads_owner_and_state_in_one_snapshot(env, monkeypatch):
     """소유 조회와 상태 조회 사이에 다른 팩이 같은 판본을 등록해도 그 상태를 내지 않는다(8.3절)."""
+    from contextlib import ExitStack, contextmanager
+
+    from opencrab import locking
+
     control = env.record(batch(law_item(op="retract"), dry_run=True))["items"][0]
     real = vwrite.read_state
     errors: list[BaseException] = []
-    started = threading.Event()
+    attempted = threading.Event()
     serialized = env.entry in {"mcp", "rest", "cli"}
+    path = str(env.path.parent.resolve() / "write.lock")
+    events: list[str] = []
+    file_lock, release = locking.file_lock, locking._release
 
     def register_elsewhere() -> None:
         try:
-            started.set()
             env.direct(batch(law_item(), pack=OTHER))
+            events.append("committed")
         except BaseException as exc:  # noqa: BLE001 -- 주 스레드에서 확인한다.
             errors.append(exc)
 
     worker = threading.Thread(target=register_elsewhere)
 
+    @contextmanager
+    def observe(filename, data_dir=None, **kwargs):
+        if threading.current_thread() is not worker or filename != "write.lock":
+            with file_lock(filename, data_dir, **kwargs):
+                yield
+            return
+        assert locking._lock_path(filename, data_dir) == path
+        # 경쟁 쓰기의 실제 잠금을 먼저 대기 없이 시도한다. 실패한 경우에만 원래 기한으로 다시 잡는다.
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(file_lock(filename, data_dir, timeout=0))
+            except TimeoutError:
+                events.append("busy")
+                # 비차단 실패와 실제 대기 만료를 구분한다. 읽기는 두 시도가 끝나야 진행한다.
+                with pytest.raises(TimeoutError, match="in-process file lock"):
+                    with file_lock(filename, data_dir, timeout=0.05):
+                        pytest.fail("경쟁 쓰기가 읽기 도중 잠금을 얻었다")
+                events.append("wait_expired")
+                attempted.set()
+                stack.enter_context(file_lock(filename, data_dir, **kwargs))
+            events.append("acquired")
+            attempted.set()
+            yield
+
+    holder = None
+
+    def observe_release(fh):
+        release(fh)
+        # 운영체제 잠금 해제 뒤, 같은 경로의 프로세스 내부 RLock을 놓기 전이다.
+        if fh is holder:
+            events.append("released")
+
     def race(conn, version_id, epoch):
+        nonlocal holder
         monkeypatch.setattr(vwrite, "read_state", real)
+        held = getattr(locking._held, "locks", {})
+        assert (path in held) == serialized
+        if serialized:
+            holder = held[path][1]
         worker.start()
-        assert started.wait(timeout=10)
-        # 운영 쓰기 잠금을 잡은 입구는 읽기가 끝난 뒤 경합 쓰기가 확정된다.
-        if not serialized:
+        assert attempted.wait(timeout=10)
+        if serialized:
+            assert events == ["busy", "wait_expired"]
+        else:
             worker.join(timeout=60)
-            assert not worker.is_alive()
+            assert events == ["acquired", "committed"]
+        events.append("snapshot")
         return real(conn, version_id, epoch)
 
+    monkeypatch.setattr(locking, "file_lock", observe)
+    monkeypatch.setattr(locking, "_release", observe_release)
     monkeypatch.setattr(vwrite, "read_state", race)
-    entry = env.record(batch(law_item(op="retract"), dry_run=True))["items"][0]
-    worker.join(timeout=60)
+    try:
+        entry = env.record(batch(law_item(op="retract"), dry_run=True))["items"][0]
+    finally:
+        if worker.ident is not None:
+            worker.join(timeout=60)
     assert not worker.is_alive() and errors == []
+    if serialized:
+        assert events == ["busy", "wait_expired", "snapshot", "released", "acquired", "committed"]
+    else:
+        assert events == ["acquired", "committed", "snapshot"]
     # 경쟁 쓰기는 실제로 확정됐다.
     assert env.scalar("SELECT pack_id FROM versions WHERE version_id = ?", (control["version_id"],)) == OTHER
     # 결과와 상태는 경쟁이 없던 대조군과 같다. 다른 팩 판본의 상태가 섞이지 않는다.
