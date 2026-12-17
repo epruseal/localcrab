@@ -19,6 +19,7 @@ PARTIAL = "version_move_partial_selection"
 CROSSING = "version_move_evidence_crossing"
 MISMATCH = "version_move_pack_mismatch"
 UNSUPPORTED = "version_move_unsupported"
+LINEAGE = "version_move_fork_lineage_conflict"
 LOCATOR_NOTICE = "source locators issued before this move now return source_not_found"
 
 
@@ -161,6 +162,30 @@ def require_unchanged(conn: sqlite3.Connection, pending: set[str], plan_versions
     if any(a not in targets or b not in targets for a, b in evidence_pairs(conn, targets)):
         raise MoveSelectionError(CROSSING)
     return sorted(targets)
+
+
+_LINEAGE_SQL = (
+    # 옮길 논리 대상이 fork 사본이고, 그 원본이 도착 팩에 있거나 함께 옮겨진다.
+    "SELECT 1 FROM main.logical_targets c JOIN main.logical_targets o ON o.logical_id = c.forked_from_id "
+    "WHERE c.logical_id IN (SELECT value FROM json_each(:ids)) "
+    "AND (o.pack_id = :dest OR o.logical_id IN (SELECT value FROM json_each(:ids))) "
+    # 옮길 논리 대상이 원본이고, 그 fork 사본이 도착 팩에 있다.
+    "UNION ALL SELECT 1 FROM main.logical_targets c WHERE c.pack_id = :dest "
+    "AND c.forked_from_id IN (SELECT value FROM json_each(:ids)) LIMIT 1")
+
+
+def require_no_fork_lineage(conn: sqlite3.Connection, targets: Iterable[str], destination: str) -> None:
+    """이동 뒤 도착 팩에 원본 논리 대상 E와 ``forked_from_id = E``인 사본이 함께 있으면 거부한다(#870).
+
+    #808 계약 11.3절의 재입력 거부는 사본이 있는 팩에서 E의 기록을 막는다. 이동이 그 상태를 만들면 원본
+    대상이 자기 팩에서 새 판본을 받지 못한다. 옮길 대상이 낀 쌍만 본다. 도착 팩에 이미 있는 무관한 위반은
+    검증 질의가 센다. 같은 원자료의 사본 둘은 서로 다른 id이므로 거부하지 않는다.
+    """
+    ids = sorted(set(targets))
+    if not ids or not owned.tables_present(conn):
+        return
+    if conn.execute(_LINEAGE_SQL, {"ids": json.dumps(ids), "dest": destination}).fetchone() is not None:
+        raise MoveSelectionError(LINEAGE)
 
 
 def move_targets(conn: sqlite3.Connection, targets: list[str], source: str, target: str) -> None:

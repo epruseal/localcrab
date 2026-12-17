@@ -400,6 +400,7 @@
 - 이 검증이 필요한 이유는 S-15의 팩 일치 트리거가 구성 행이 바뀔 때만 돈다는 점이다. `logical_targets`만 바꾸고 확정하는 경로를 트리거가 잡지 못한다.
 - CASCADE 허용 목록: `_require_unshadowed_storage`는 보호 표를 가리키는 CASCADE 동작을 거부한다. 허용 목록에 정확히 하나를 넣는다. 자식 표 `versions`, 열 `(logical_id, pack_id)`, 부모 `logical_targets(logical_id, pack_id)`, `ON UPDATE CASCADE`, `ON DELETE NO ACTION`이다. 표, 열, 부모, 두 동작이 모두 같을 때만 통과한다. 다른 CASCADE는 지금처럼 거부한다.
 - 이동 보고는 옮긴 논리 대상 수와 함께, 이동 전에 받은 원문 locator가 `source_not_found`가 된다는 사실을 적는다(#807 모델 10.2절).
+- fork 계보(#870): 이동 뒤 도착 팩에 논리 대상 E와 `forked_from_id = E`인 논리 대상이 함께 있게 되면 거부한다(`version_move_fork_lineage_conflict`). 원본을 사본이 있는 팩으로, 사본을 원본이 있는 팩으로, 원본과 사본을 함께 옮기는 세 경우다. 이 상태에서는 11.3절의 재입력 거부가 원본 대상의 새 기록을 막는다. 판정은 옮길 논리 대상이 낀 쌍만 본다. 도착 팩에 이미 있는 무관한 위반은 검증 질의가 센다. 그래서 그 팩에서 사본을 꺼내는 복구 이동은 받는다. 같은 원자료의 사본 둘은 id가 서로 달라 재입력 거부와 겹치지 않으므로 받는다. 시작 전 검사와 배치 검사가 같은 판정을 한다. 배치 검사의 도착 팩은 역방향을 반영한 실제 도착 팩이다.
 
 ### 11.3 fork(S-12 fork 해제)
 
@@ -411,7 +412,7 @@
 - 새 기록의 순번, 기록 시각, 기록자는 fork 쓰기 트랜잭션의 것이고(T-02) 7절과 9절의 규칙을 그대로 받는다. 새 상태의 `attrs.forked_from`에 원본 `version_id`, `recorded_from_seq`, `epoch`, B를 남긴다.
 - 대응표: 논리 대상 id를 기존 `fork_remap` 규칙(같은 salt)으로 바꾸고, 판본 키와 판본 id, 개정본 id, 원문 id를 다시 계산한다. 위 참조들을 같은 표로 바꾼다.
 - 사건 논리 대상의 `evt:` id도 다른 논리 대상처럼 `fork_remap`의 접미사 규칙으로 바꾼다. 사건 키에서 다시 계산하지 않는다. fork는 복사한 모든 논리 대상의 `logical_targets.forked_from_id`에 최초 원자료 논리 대상 id를 적는다. 복사 원본의 `forked_from_id`가 있으면(원본도 fork 사본이면) 그 값을 물려받고, 없으면 복사 원본의 id를 적는다. 그래서 A의 E를 F로, F를 G로 거듭 fork해도 G 사본의 값은 E다. 직접 부모는 위 상태의 `attrs.forked_from`(직접 부모 판본의 `version_id`와 순번)에 따로 남는다. 이 열은 색인을 두고 쓴 뒤 바꾸지 않는다.
-- fork로 복사한 대상의 원자료 재입력은 원본의 존재와 무관하게 거부한다(`fork_copy_reingest_forbidden`). 사건이 주된 경우다. 판본 쓰기가 새 논리 대상을 만들 때 같은 검사를 하므로 클라이언트가 원본 `logical_id`를 다시 보낸 유효 축 대상도 같다. 사건이면 판본 쓰기는 `source_key`와 `event_key`로 `evt:` id E를 계산한 뒤, E를 소유한 논리 대상이 있는지와 별도로 쓰기 대상 팩 안에 `forked_from_id = E`인 논리 대상이 있는지 본다. 있으면 거부한다. 이 검사는 소유 검사보다 먼저 한다. 그래서 원본 팩과 중간 fork 팩이 살아 있든 지워졌든 같은 오류가 나온다. 원본 팩 자신의 재적재는 그 팩에 사본이 없으므로 이 검사에 걸리지 않는다. 그래서 fork 팩 안에 E와 E의 fork 사본이 함께 생기는 일이 없다. 이 검사는 같은 트랜잭션에서 E의 잠금(9.2절) 뒤에 한다. fork 사본의 사건은 fork 시점 B의 사본으로 남는다. 같은 원자료를 다시 받아야 하면 원본 팩이나 그 사본이 없는 다른 팩에 적재한다. 이 선택은 단순성을 위한 것이다. 사본 사건을 원자료와 다시 잇는 정정 경로는 필요가 생기면 후속 이슈로 정한다. 같은 원자료 사건을 두 팩이 각자 소유하는 일은 #807 모델 10.1절의 범위 밖(팩 사이 같은 실제 대상)이다.
+- fork로 복사한 대상의 원자료 재입력은 원본의 존재와 무관하게 거부한다(`fork_copy_reingest_forbidden`). 사건이 주된 경우다. 판본 쓰기가 새 논리 대상을 만들 때 같은 검사를 하므로 클라이언트가 원본 `logical_id`를 다시 보낸 유효 축 대상도 같다. 사건이면 판본 쓰기는 `source_key`와 `event_key`로 `evt:` id E를 계산한 뒤, E를 소유한 논리 대상이 있는지와 별도로 쓰기 대상 팩 안에 `forked_from_id = E`인 논리 대상이 있는지 본다. 있으면 거부한다. 이 검사는 소유 검사보다 먼저 한다. 그래서 원본 팩과 중간 fork 팩이 살아 있든 지워졌든 같은 오류가 나온다. 원본 팩 자신의 재적재는 그 팩에 사본이 없으므로 이 검사에 걸리지 않는다. 그래서 fork 팩 안에 E와 E의 fork 사본이 함께 생기는 일이 없다. 이동도 같은 상태를 만들지 않는다(11.2절의 fork 계보 거부). 이 검사는 같은 트랜잭션에서 E의 잠금(9.2절) 뒤에 한다. fork 사본의 사건은 fork 시점 B의 사본으로 남는다. 같은 원자료를 다시 받아야 하면 원본 팩이나 그 사본이 없는 다른 팩에 적재한다. 이 선택은 단순성을 위한 것이다. 사본 사건을 원자료와 다시 잇는 정정 경로는 필요가 생기면 후속 이슈로 정한다. 같은 원자료 사건을 두 팩이 각자 소유하는 일은 #807 모델 10.1절의 범위 밖(팩 사이 같은 실제 대상)이다.
 
 ## 12. PostgreSQL 팩 세대와 삭제 표식(S-13 해제)
 
@@ -475,6 +476,7 @@
 | W-M06 | 재개와 역방향 이동 | 원래 팩으로 돌아간 뒤 검증 질의 0, 과거 시점 조회 결과가 이동 전과 같다 |
 | W-M07 | CASCADE 허용 목록 | 정해진 외래 키는 통과. 같은 표에 다른 CASCADE를 더하거나 `ON DELETE`를 CASCADE로 바꾸면 쓰기 시작 거부 |
 | W-M08 | 이동 뒤 옛 locator | `source_not_found`. 이동 보고에 무효화가 적혀 있다 |
+| W-M09 | 원본을 사본 팩으로(명시 id, 조건 선택), 사본을 원본 팩으로, 재fork 계보, 계획 뒤 도착 팩에 들어온 사본(적용, 재개, 역방향), 기존 위반 팩의 쌍 이동과 무관 이동과 사본 꺼내기 | 쌍을 만드는 이동은 `version_move_fork_lineage_conflict`이고 구성 행이 그대로다. 사본이 없는 팩으로의 이동, 같은 원자료의 사본 둘, 무관 이동, 사본 꺼내기는 받는다 |
 | W-F01 | fork | 새 팩에 B의 현재 상태만 있다. 새 순번이다. `attrs.forked_from`이 원본을 가리킨다 |
 | W-F02 | fork 수집 스냅숏을 잡은 뒤 원본 팩에 판본 등록 | 새 팩에 그 판본이 없다. 원본 팩에는 있다 |
 | W-F03 | 대응표에 없는 참조 | `version_fork_unresolved_reference`. 대상 팩에 아무것도 쓰지 않는다 |
@@ -537,7 +539,7 @@
 | `version_period_overlap`, `version_digest_mismatch`, `version_content_immutable`, `version_history_immutable`, `version_owner_mismatch`, `version_edge_endpoint_mismatch` | 트랜잭션 안(#807 모델 11절) |
 | `reserved_id` | 예약 id 쓰기(9.3절). `pack_ingest`의 partial 결과에서는 재시도 불가 거부 코드다(`docs/mcp-protocol-compat.md`의 retryable 표) |
 | `version_write_unavailable` | 공유 작업 단위가 아님, 판본 쓰기가 꺼짐(S-10), PostgreSQL 해제 전(S-13) |
-| `version_move_unsupported`, `version_move_partial_selection`, `version_move_evidence_crossing`, `version_move_pack_mismatch` | 이동(11.2절) |
+| `version_move_unsupported`, `version_move_partial_selection`, `version_move_evidence_crossing`, `version_move_pack_mismatch`, `version_move_fork_lineage_conflict` | 이동(11.2절) |
 | `version_fork_unsupported`, `version_fork_unresolved_reference`, `fork_copy_reingest_forbidden` | fork(11.3절) |
 | `version_migration_unsupported` | 판본 표를 모르는 이관 도구(10.4절) |
 
