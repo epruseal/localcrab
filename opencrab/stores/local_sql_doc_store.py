@@ -1097,7 +1097,12 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             space_cond = f"{space_expr} IN ({', '.join(':' + n for n in names)})"
             params.update(zip(names, spaces, strict=True))
         if version is not None:
+            other_cond = space_cond
             space_cond = version.source_sql("s.source_id", space_cond, spaces)
+            if not version.present:
+                # #842: no version in the scope, so the condition is the prefix test plus the
+                # metadata space. The rank drops revision rows with its cached rowid set.
+                return _frank.Scope(pack_expr, params, space_cond, packs, other_cond, True)
         return _frank.Scope(pack_expr, params, space_cond, packs)
 
     def _keyword_ranked(

@@ -237,6 +237,87 @@ def test_first_version_raced_into_the_vector_cut_is_dropped_and_the_cut_is_refil
         e.close()
 
 
+def _fts_calls(e: SearchEnv, version, spaces=None) -> tuple[list[str], int]:
+    """원문 FTS 레그의 결과 원문 id와 그 호출의 SQL space 거르기 횟수."""
+    from opencrab.stores import _source_fts_rank as frank
+
+    filters = {"n": 0}
+    real = frank._space_filter
+
+    def spy(conn, scope, rowids):
+        filters["n"] += 1
+        return real(conn, scope, rowids)
+
+    with e.monkeypatch.context() as m:
+        m.setattr(frank, "_space_filter", spy)
+        hits = e.docs.keyword_search("omega", pack_ids=[PACK], limit=20, spaces=spaces,
+                                     **({"version": version} if version is not None else {}))
+    return [h["source_id"] for h in hits], filters["n"]
+
+
+def test_version_store_without_versions_keeps_the_fts_cost(tmp_path, monkeypatch):
+    """5.4절 둘째 행(#842 M1): 범위의 판본이 0이면 원문 FTS는 판본 없는 호출처럼 SQL 거르기를 하지 않는다.
+
+    개정본 행은 스냅숏 세대의 캐시 집합으로 뺀다. 해석 뒤 생긴 개정본 행도 새 세대에서 빠진다.
+    """
+    e = SearchEnv(tmp_path / "s", monkeypatch)
+    try:
+        for i in range(6):
+            e.seed_source(f"doc:{i}", f"zz-far omega plain source {i}", node_id=f"plain:{i}",
+                          space="resource" if i % 2 else "other")
+        scope = e.scope()
+        assert not scope.present
+        plain, _ = _fts_calls(e, None)
+        _fts_calls(e, scope)  # 캐시를 채운다.
+        got, filters = _fts_calls(e, scope)
+        assert got == plain
+        assert filters == 0
+        # space 조건이 있으면 그 조건만 SQL로 거르고 결과는 판본 없는 호출과 같다.
+        plain_s, plain_filters = _fts_calls(e, None, ["resource"])
+        got_s, got_filters = _fts_calls(e, scope, ["resource"])
+        assert got_s == plain_s and got_filters == plain_filters == 1
+        # 해석 뒤 생긴 첫 개정본 행은 결과에 없다.
+        e.record(batch(law_item("law:Z:1", "z", body="zz-near omega raced", valid_from="2025-01-01")))
+        full, _ = _fts_calls(e, None)
+        assert any(i.startswith("vrev:") for i in full)
+        raced, _ = _fts_calls(e, scope)
+        assert raced == [i for i in full if not i.startswith("vrev:")]
+    finally:
+        e.close()
+
+
+def test_resolution_uses_the_idle_thread_connection(tmp_path, monkeypatch):
+    """#842 M1: 해석은 쉬는 스레드 연결에서 읽기 트랜잭션 하나로 끝내고 새 읽기 연결을 열지 않는다.
+
+    호출자 트랜잭션이 열려 있으면 그 트랜잭션을 건드리지 않고 별도 읽기 트랜잭션을 쓴다.
+    """
+    e = SearchEnv(tmp_path / "s", monkeypatch)
+    try:
+        e.record(batch(law_item("law:R:1", "a", body="zz-near omega words", valid_from="2025-01-01")))
+        opened = {"n": 0}
+        real = type(e.shared).read_transaction
+
+        def spy(self):
+            opened["n"] += 1
+            return real(self)
+
+        monkeypatch.setattr(type(e.shared), "read_transaction", spy)
+        conn = e.shared.connection()
+        scope = e.scope()
+        assert scope.present and opened["n"] == 0
+        assert not conn.in_transaction
+        conn.execute("BEGIN")
+        try:
+            inner = e.scope()
+            assert conn.in_transaction
+        finally:
+            conn.execute("ROLLBACK")
+        assert opened["n"] == 1
+        assert (inner.epoch, inner.b, inner.present) == (scope.epoch, scope.b, scope.present)
+    finally:
+        e.close()
+
+
 @pytest.mark.parametrize("path", ["global", "ann"])
 def test_large_scope_version_call_keeps_the_candidate_width_of_a_call_without_a_version(
         tmp_path, monkeypatch, path):

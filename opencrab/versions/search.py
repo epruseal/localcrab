@@ -415,6 +415,29 @@ def _unavailable(args: Mapping[str, Any]) -> None:
         raise ReadError(read_tx.UNAVAILABLE, "time arguments need a store with version writes enabled")
 
 
+@contextlib.contextmanager
+def _resolve_snapshot(shared: Any) -> Iterator[Any]:
+    """The read transaction of the resolution (5.1).
+
+    #842 M1: a new read connection loads the whole schema on its first read, and the
+    version schema makes that the largest cost of one call. So an idle thread connection
+    holds the read transaction (deferred ``BEGIN``, ``ROLLBACK`` at the end), as the vector
+    leg does for its snapshot. Inside a unit of work or an open transaction the resolution
+    keeps ``read_transaction``, which refuses a unit of work as before.
+    """
+    conn = shared.connection()
+    if shared.in_unit_of_work or conn.in_transaction:
+        with shared.read_transaction() as ro:
+            yield ro
+        return
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
 def resolve(*, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterable[str],
             args: Mapping[str, Any]) -> VersionScope | None:
     """호출의 좌표를 한 번 해석한다(5.1절). 판본 저장소가 아니면 ``None``이다(5.4절).
@@ -432,7 +455,7 @@ def resolve(*, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterable[s
     if probe is None:
         _unavailable(args)
         return None
-    with shared.read_transaction() as conn:
+    with _resolve_snapshot(shared) as conn:
         if vschema.schema_state(conn) != vschema.VersionSchemaState.INSTALLED:
             _unavailable(args)
             return None
