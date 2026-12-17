@@ -25,6 +25,7 @@ import stat
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -55,6 +56,34 @@ def pg_store(tmp_path):
         pass
     if hasattr(s, "close"):
         s.close()
+
+
+def _schema_exists(engine, name: str) -> bool:
+    with engine.connect() as conn:
+        found = conn.execute(
+            text("SELECT 1 FROM pg_namespace WHERE nspname = :name"), {"name": name}
+        ).first()
+    return found is not None
+
+
+@pytest.fixture
+def empty_first_schema(pg_store):
+    """``search_path``의 앞에 둘 빈 스키마를 시험마다 새 이름으로 만들고 끝에 지운다.
+
+    이름이 고정이면 같은 PG 시험 DB를 쓰는 두 실행이 한 스키마를 함께 쓴다.
+    ``CREATE SCHEMA``는 ``IF NOT EXISTS`` 없이 실행한다. 이름이 겹치면 그 자리에서
+    실패한다(#867). 지운 뒤 스키마가 없는지 확인한다.
+    """
+    engine = pg_store._engine
+    name = f"zz_empty_first_{uuid.uuid4().hex[:12]}"
+    with engine.begin() as conn:
+        conn.execute(text(f'CREATE SCHEMA "{name}"'))
+    try:
+        yield name
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{name}" CASCADE'))
+        assert not _schema_exists(engine, name), f"시험 스키마 {name}가 남았다"
 
 
 def _seed_and_contaminate(store, node_id, *, document="레거시 원본", genuine_none_pack=False):
@@ -1124,7 +1153,7 @@ class TestBackupSignatureAndSnapshotIntegrity:
         assert _all_rows(pg_store) == before
 
     def test_recorded_schema_is_the_one_that_actually_owns_the_table(
-        self, pg_store, tmp_path
+        self, pg_store, empty_first_schema
     ):
         """새 컨텍스트 검증자가 실측 재현한 결함: ``current_schema()``는
         ``search_path``의 첫 스키마를 그대로 돌려줄 뿐이다. ``search_path``가
@@ -1134,22 +1163,16 @@ class TestBackupSignatureAndSnapshotIntegrity:
         대상과 달라지면 서명 검사 자체가 무의미해진다."""
         engine = pg_store._engine
         table = pg_store._table
-        with engine.begin() as conn:
-            conn.execute(text("CREATE SCHEMA IF NOT EXISTS zz_empty_first_306"))
-        try:
-            with engine.connect() as conn:
-                conn.execute(text("SET search_path TO zz_empty_first_306, public"))
-                resolved = repair._resolve_table_schema(conn, table)
-            assert resolved == "public", (
-                "search_path 의 빈 첫 스키마가 아니라, 테이블이 실제로 있는 "
-                "스키마를 돌려줘야 한다"
-            )
-        finally:
-            with engine.begin() as conn:
-                conn.execute(text("DROP SCHEMA IF EXISTS zz_empty_first_306 CASCADE"))
+        with engine.connect() as conn:
+            conn.execute(text(f'SET search_path TO "{empty_first_schema}", public'))
+            resolved = repair._resolve_table_schema(conn, table)
+        assert resolved == "public", (
+            "search_path 의 빈 첫 스키마가 아니라, 테이블이 실제로 있는 "
+            "스키마를 돌려줘야 한다"
+        )
 
     def test_repair_records_the_schema_that_actually_owns_the_table(
-        self, pg_store, tmp_path
+        self, pg_store, tmp_path, empty_first_schema
     ):
         """위 테스트가 헬퍼 자체를 직접 확인한다면, 이 테스트는 ``repair()``의
         실제 호출부가 그 헬퍼를 정말로 쓰는지 확인한다(호출부가 다시
@@ -1162,12 +1185,9 @@ class TestBackupSignatureAndSnapshotIntegrity:
         backup_path = tmp_path / "backup.json"
         _seed_and_contaminate(pg_store, "legacy")
 
-        with engine.begin() as conn:
-            conn.execute(text("CREATE SCHEMA IF NOT EXISTS zz_empty_first_306b"))
-
         def _set_search_path(dbapi_conn, _record):
             cursor = dbapi_conn.cursor()
-            cursor.execute("SET search_path TO zz_empty_first_306b, public")
+            cursor.execute(f'SET search_path TO "{empty_first_schema}", public')
             cursor.close()
 
         event.listen(engine, "connect", _set_search_path)
