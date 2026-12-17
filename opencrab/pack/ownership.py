@@ -221,6 +221,7 @@ def _insert_pack(
     *,
     conn: Any = None,
     status: str = PACK_STATUS_READY,
+    incarnation: str | None = None,
 ) -> bool:
     """Attempt one INSERT. True on success, False if pack_id is already
     taken (PK violation). A plain SELECT-then-INSERT would race two
@@ -245,6 +246,10 @@ def _insert_pack(
     every *production* INSERT must say what it means instead of leaning on
     that default -- see ``tests/test_packs_lifecycle_registry.py``'s INSERT
     contract test.
+
+    ``incarnation`` (#844) is the incarnation the new row gets in a single
+    SQLite store with pack incarnations. The caller then knows its own row
+    without a second read. Other stores ignore it.
     """
     from sqlalchemy import text
     from sqlalchemy.exc import IntegrityError
@@ -282,7 +287,15 @@ def _insert_pack(
                     ).fetchone()
                     if pending:
                         raise RuntimeError("pack deletion is pending")
-                    shared_conn.execute(str(stmt), params)
+                    if incarnation is None:
+                        shared_conn.execute(str(stmt), params)
+                    else:
+                        shared_conn.execute(
+                            "INSERT INTO packs (pack_id, owner_id, visibility, title, description, "
+                            "forked_from, status, incarnation) "
+                            "VALUES (:pid, :oid, 'private', :title, :desc, :forked, :status, :inc)",
+                            {**params, "inc": incarnation},
+                        )
                 return True
             except sqlite3.IntegrityError as exc:
                 if getattr(exc, "sqlite_errorname", None) in (
@@ -312,6 +325,7 @@ def _negotiate_pack_id(
     forked_from: str | None,
     *,
     status: str,
+    incarnation: str | None = None,
 ) -> str:
     """Shared slug-collision retry for ``create_pack``/``begin_pack_creation``
     (#170) -- both need EXACTLY the same negotiation (see ``create_pack``'s
@@ -326,7 +340,8 @@ def _negotiate_pack_id(
     """
     for candidate in _pack_id_candidates(pack_id):
         if _claim_pack_id(
-            sql, candidate, owner_id, title, description, forked_from, status=status
+            sql, candidate, owner_id, title, description, forked_from, status=status,
+            incarnation=incarnation,
         ):
             return candidate
     raise RuntimeError(f"could not allocate a unique pack_id for {pack_id!r}")
@@ -342,6 +357,7 @@ def _claim_pack_id(
     *,
     status: str,
     was_absent: bool | None = None,
+    incarnation: str | None = None,
 ) -> bool:
     """One INSERT attempt for ``candidate``, with the unknown-outcome
     reconciliation. True when the row landed as this owner's, False on a
@@ -374,7 +390,8 @@ def _claim_pack_id(
         was_absent = _row_absent(sql, candidate)
     try:
         landed = _insert_pack(
-            sql, candidate, owner_id, title, description, forked_from, status=status
+            sql, candidate, owner_id, title, description, forked_from, status=status,
+            incarnation=incarnation,
         )
     except Exception:
         # An INSERT that raises means the OUTCOME is unknown, not that no
@@ -513,6 +530,8 @@ def begin_pack_creation(
     title: str | None = None,
     description: str | None = None,
     forked_from: str | None = None,
+    *,
+    incarnation: str | None = None,
 ) -> str:
     """Reserve a pack_id in ``status='creating'`` -- the start of the
     two-phase creation lifecycle (#170, design v4 §3.2/§3.5): the slug is
@@ -532,9 +551,15 @@ def begin_pack_creation(
     Same slug negotiation as ``create_pack`` (see its docstring) -- this is
     the ``status='creating'`` sibling of that call, for a pack whose
     completeness isn't known yet.
+
+    ``incarnation`` (#844): in a single SQLite store with pack incarnations,
+    the row gets this value in the same transaction as the INSERT. A fork
+    names it on every later change, so it never acts on a row that another
+    actor made under the same pack_id.
     """
     return _negotiate_pack_id(
-        sql, owner_id, pack_id, title, description, forked_from, status=PACK_STATUS_CREATING
+        sql, owner_id, pack_id, title, description, forked_from, status=PACK_STATUS_CREATING,
+        incarnation=incarnation,
     )
 
 
@@ -739,7 +764,16 @@ def resolve_write_pack(
     return ensure_default_pack(sql, principal.user_id)
 
 
-def _guarded_pack_change(sql: Any, pack_id: str, statement: str, params: dict[str, Any]) -> bool | None:
+def _guarded_pack_change(
+    sql: Any, pack_id: str, statement: str, params: dict[str, Any], *, incarnation: str | None = None,
+) -> bool | None:
+    """Run one registry change in a single SQLite unit after the pack incarnation check.
+
+    Returns None outside the supported single SQLite schema; the caller then uses its own engine path.
+    With incarnation, a row of a different incarnation is not changed and the result is False. A
+    fork pins the incarnation of its reservation so it never changes a pack recreated under the same name
+    (#844).
+    """
     shared = getattr(sql, "shared_file", None)
     if shared is None:
         return None
@@ -757,6 +791,8 @@ def _guarded_pack_change(sql: Any, pack_id: str, statement: str, params: dict[st
             return False
         if not row[0]:
             raise RuntimeError("pack incarnation is missing")
+        if incarnation is not None and row[0] != incarnation:
+            return False
         shared.validate_pack_writes({pack_id: row[0]})
         return conn.execute(statement, params).rowcount > 0
 
@@ -767,6 +803,7 @@ def delete_pack_row(
     owner_id: str,
     *,
     only_status: tuple[str, ...] | None = None,
+    incarnation: str | None = None,
 ) -> bool:
     """Delete ONE row from the ``packs`` registry table -- ``pack_id`` AND
     ``owner_id`` must both match (an owner can only ever remove their own
@@ -805,7 +842,9 @@ def delete_pack_row(
         for i, st in enumerate(only_status):
             params[f"st{i}"] = st
 
-    guarded = _guarded_pack_change(sql, pack_id, f"DELETE FROM packs WHERE {where}", params)
+    guarded = _guarded_pack_change(
+        sql, pack_id, f"DELETE FROM packs WHERE {where}", params, incarnation=incarnation,
+    )
     if guarded is not None:
         return guarded
     with sql._engine.begin() as conn:
@@ -816,7 +855,7 @@ def delete_pack_row(
         return result.rowcount > 0
 
 
-def mark_pack_ready(sql: Any, pack_id: str, owner_id: str) -> bool:
+def mark_pack_ready(sql: Any, pack_id: str, owner_id: str, *, incarnation: str | None = None) -> bool:
     """``creating`` -> ``ready``. Returns True iff a row actually
     transitioned.
 
@@ -835,7 +874,9 @@ def mark_pack_ready(sql: Any, pack_id: str, owner_id: str) -> bool:
         f"UPDATE packs SET status = 'ready', updated_at = {now_expr(sql)} "
         "WHERE pack_id = :pid AND owner_id = :oid AND status = 'creating'"
     )
-    guarded = _guarded_pack_change(sql, pack_id, statement, {"pid": pack_id, "oid": owner_id})
+    guarded = _guarded_pack_change(
+        sql, pack_id, statement, {"pid": pack_id, "oid": owner_id}, incarnation=incarnation,
+    )
     if guarded is not None:
         return guarded
     with sql._engine.begin() as conn:
@@ -846,7 +887,7 @@ def mark_pack_ready(sql: Any, pack_id: str, owner_id: str) -> bool:
         return result.rowcount > 0
 
 
-def mark_pack_partial(sql: Any, pack_id: str, owner_id: str) -> bool:
+def mark_pack_partial(sql: Any, pack_id: str, owner_id: str, *, incarnation: str | None = None) -> bool:
     """``creating`` -> ``partial``. Returns True iff a row actually
     transitioned.
 
@@ -863,7 +904,9 @@ def mark_pack_partial(sql: Any, pack_id: str, owner_id: str) -> bool:
         f"UPDATE packs SET status = 'partial', updated_at = {now_expr(sql)} "
         "WHERE pack_id = :pid AND owner_id = :oid AND status = 'creating'"
     )
-    guarded = _guarded_pack_change(sql, pack_id, statement, {"pid": pack_id, "oid": owner_id})
+    guarded = _guarded_pack_change(
+        sql, pack_id, statement, {"pid": pack_id, "oid": owner_id}, incarnation=incarnation,
+    )
     if guarded is not None:
         return guarded
     with sql._engine.begin() as conn:

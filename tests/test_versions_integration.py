@@ -618,11 +618,18 @@ def test_move_db_trigger_is_the_last_line(env, tmp_path, monkeypatch):
     assert json.loads(env.scalar("SELECT properties FROM graph_nodes WHERE node_id = 'n1'"))["pack_id"] == PACK
 
 
-def test_single_fork_stays_refused(env):
-    from opencrab.pack import fork
+def test_single_fork_copies_a_versioned_pack(env):
+    """판본 팩 fork의 세부 사례는 ``tests/test_versions_fork.py``(#844)가 본다."""
+    from opencrab.pack.fork import fork_pack
 
-    src = Path(fork.__file__).read_text(encoding="utf-8")
-    assert "single SQLite fork is not yet supported" in src
+    env.record(batch(law_item("law:F:1")))
+    with principal_scope(env.principal):
+        out = fork_pack(env.sql, env.graph, env.docs, env.vec, None,
+                        OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec),
+                        principal=env.principal, src_pack_id=PACK)
+    assert out["status"] == "ok" and out["copied"]["versions"] == 1, out
+    assert env.scalar("SELECT count(*) FROM versions WHERE pack_id = ?", (out["pack_id"],)) == 1
+    assert env.violations() == {}
 
 
 # --- 스키마 판정 -------------------------------------------------------------------------------
