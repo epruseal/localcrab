@@ -2,6 +2,10 @@
 
 증분 적재와 마감, 예약 id, 보호 행, 팩 삭제, 이동, 스키마 판정, 운영 도구를 실제 저장소 클래스로
 확인한다. 합성 자료만 쓴다. 각 사례 뒤에 #807 모델 16.2절의 검증 질의가 모두 0인지 본다.
+
+#848(18절 U2): 판본 쓰기를 거치는 사례는 직접 호출과 네 입구로 다시 돈다(``tests/_version_entry.py``).
+기존 경로, 보호 행, 팩 삭제, 이동, 스키마 판정, 운영 도구 사례는 입구와 무관해 직접 호출만 돈다
+(``DIRECT_ONLY``).
 """
 
 from __future__ import annotations
@@ -22,14 +26,45 @@ from opencrab.pack import load as pack_load
 from opencrab.stores.sql_store import shared_write_unit
 from opencrab.versions import schema as vschema
 from opencrab.versions.errors import ReservedIdError, VersionOwnedRowError
+from tests._version_entry import generate_entry_tests
 from tests._version_env import DIM, OTHER, PACK, VersionEnv, batch, event_item, law_item
 
 REPO = Path(__file__).resolve().parent.parent
 
+pytest_generate_tests = generate_entry_tests
+
+# 입구와 무관한 사례. 판본 쓰기는 준비에만 쓰고 기존 경로와 보호, 스키마를 본다.
+DIRECT_ONLY = frozenset({
+    "test_wt08_loader_version_ids_are_the_finalize_version_input",
+    "test_wt16_reserved_ids_are_refused_on_existing_paths",
+    "test_wt16_reserved_ids_are_skipped_by_loaders",
+    "test_wt16_pack_ingest_reports_reserved_ids_as_final_rejections",
+    "test_wt16_direct_bypass_is_refused_by_trigger_and_vector_function",
+    "test_rewrite_source_metadata_skips_version_owned_sources",
+    "test_wt17_protected_rows_cannot_change",
+    "test_store_mutation_methods_on_version_rows_are_refused_by_db_triggers",
+    "test_old_revision_locator_reads_the_same_bytes_after_correction",
+    "test_endpoint_type_change_cascade_is_refused",
+    "test_wt19_atomic_pack_delete_removes_version_history",
+    "test_wt19_journal_delete_resumes_after_interruption",
+    "test_wt19b_public_resume_is_refused",
+    "test_version_tables_refuse_delete_without_pending_operation",
+    "test_move_db_trigger_is_the_last_line",
+    "test_single_fork_copies_a_versioned_pack",
+    "test_installed_schema_keeps_general_writes_and_graph_classification",
+    "test_unexpected_trigger_is_rejected",
+    "test_modified_version_trigger_is_rejected",
+    "test_partial_schema_rejects_general_writes",
+    "test_extra_cascade_into_version_table_is_rejected",
+    "test_wt21_tools_refuse_a_single_root_with_version_tables",
+    "test_wt21_tool_entries_refuse_before_any_work",
+    "test_wt21_index_rebuild_commands_do_not_touch_version_rows",
+})
+
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
-    e = VersionEnv(tmp_path / "store", monkeypatch)
+def env(tmp_path, monkeypatch, entry):
+    e = VersionEnv(tmp_path / "store", monkeypatch, entry=entry)
     e.builder = OntologyBuilder(e.graph, e.docs, e.sql, vec=e.vec)
     yield e
     assert e.violations() == {}
@@ -129,6 +164,38 @@ def test_wt08_partial_event_input_keeps_every_version_row(env, tmp_path):
     assert (fin["node_del"], fin["chunk_del"], fin["vec_orphan_del"], fin["doc_orphan_del"]) == (0, 0, 0, 0)
 
 
+def test_wt08_loader_version_ids_are_the_finalize_version_input(env, tmp_path):
+    """적재기 보고의 ``version_ids``를 마감의 판본 입력으로 넘긴다(#848, 10.3절). 적재기는 노드와 청크 적재 뒤,
+    마감 전에 돈다. 입력에 없는 판본은 누락 보고에만 들고 지워지지 않는다."""
+    from opencrab.pack.load_versions import load_versions
+
+    session = [event_item("e1"), event_item("e2", event_at="2026-03-01T11:00:00Z")]
+    nodes, chunks = [_node(f"n{i}") for i in range(1, 5)], [_chunk(i) for i in range(1, 5)]
+    reports: list[dict] = []
+    version_input: set[str] = set()
+
+    def load(n: int, *items) -> None:
+        path = _jsonl(tmp_path / f"versions-{n}.jsonl",
+                      [{"build": {"id": f"b{n}", "built_at": f"2026-12-0{n}T00:00:00Z"}, "items": list(items)}])
+        with principal_scope(env.principal):
+            report = load_versions(PACK, path, graph=env.graph, docs=env.docs, vec=env.vec, sql=env.sql)
+        assert report["stopped"] is None
+        reports.append(report)
+        version_input.update(report["version_ids"])
+
+    _round(env, tmp_path / "r1", nodes, chunks, before_finalize=lambda: load(1, *session))
+    rows = _version_rows(env)
+    version_input.clear()
+    _, _, _, fin = _round(env, tmp_path / "r2", nodes, chunks, before_finalize=lambda: load(2, session[0]),
+                          version_input=version_input)
+    e1, e2 = reports[0]["version_ids"]
+    assert reports[1]["version_ids"] == [e1] and version_input == {e1}
+    assert [i["result"] for i in reports[1]["batches"][0]["items"]] == ["unchanged"]
+    assert fin["versions_absent"] == [e2]
+    assert _version_rows(env) == rows
+    assert (fin["node_del"], fin["chunk_del"]) == (0, 0)
+
+
 @pytest.mark.parametrize("force_delete", [False, True])
 def test_wt09_full_reload_without_versioned_targets(env, tmp_path, force_delete):
     nodes = [_node(f"n{i}") for i in range(1, 5)] + [_node("law:L:art1"), _node("law:L:art2")]
@@ -210,7 +277,7 @@ def test_wt11_process_kill_before_commit_leaves_nothing(env):
     before = env.counts()
     env.close()
     child = subprocess.run(
-        [sys.executable, "-m", "tests._version_kill_child", str(env.path), env.user_id],
+        [sys.executable, "-m", "tests._version_kill_child", str(env.path), env.user_id, env.entry],
         cwd=REPO, capture_output=True, text=True, timeout=300,
         env={**os.environ, "LOCAL_DATA_DIR": str(env.d)})
     assert child.returncode == 9, child.stderr[-2000:]
@@ -826,32 +893,51 @@ def test_wt21_index_rebuild_commands_do_not_touch_version_rows(env):
 # --- 외부 입구(S-10) -------------------------------------------------------------------------
 
 
-def test_external_entry_is_not_opened():
-    """쓰기 입구(S-10)는 닫혀 있다. 외부 입구가 참조할 수 있는 판본 모듈은 읽기 쪽(#840 R1)뿐이다.
+# 판본 쓰기 입구 모듈과 그 채널(#848, #808 계약 18절 U2, W-01).
+ENTRY_MODULES = {
+    "opencrab/mcp/tools/versions.py": "mcp",
+    "apps/api/main.py": "rest",
+    "opencrab/cli.py": "cli",
+    "opencrab/pack/load_versions.py": "loader",
+}
 
-    CLI만 운영 명령 모듈(``admin``: #811 V1의 install, verify, rotate-epoch)을 더 참조한다. 그 모듈은 판본
-    쓰기 함수를 부르지 않는다. 그래서 판본 쓰기 입구는 여전히 닫혀 있다.
 
-    혼합 검색의 시점 판본(#842)은 읽기 쪽 모듈 ``search``를 쓴다. 그 모듈도 판본 쓰기 모듈을 참조하지 않는다.
+def test_write_entries_go_through_the_entry_module():
+    """판본 쓰기 입구는 네 모듈뿐이다(S-10을 연 #848). 각 입구는 ``opencrab.versions.entry``를 거치고 자기 채널
+    값만 넘긴다. 쓰기 함수 모듈(``write``)을 제품 코드에서 참조하는 곳은 판본 패키지 안뿐이다.
+
+    외부 입구가 참조할 수 있는 판본 모듈은 읽기 쪽(#840 R1, #842 ``search``)과 ``entry``다. CLI는 운영 명령
+    모듈(``admin``: #811 V1)을 더 참조한다. ``admin``과 ``search``는 쓰기 모듈을 참조하지 않는다.
     """
     import re
 
+    pattern = re.compile(r"opencrab\.versions(?:\.(\w+))?(?: import ([\w, ]+))?")
     read_side = {"read", "read_args", "coords", "search"}
-    operator = {"admin"}
-    roots = [REPO / "opencrab" / "mcp", REPO / "opencrab" / "cli.py", REPO / "apps"]
-    for root in roots:
-        files = [root] if root.is_file() else sorted(root.rglob("*.py")) if root.exists() else []
-        for path in files:
-            text = path.read_text(encoding="utf-8")
-            assert "record_versions" not in text, path
-            allowed = read_side | operator if path == REPO / "opencrab" / "cli.py" else read_side
-            for m in re.finditer(r"opencrab\.versions(?:\.(\w+))?(?: import ([\w, ]+))?", text):
-                names = {m.group(1)} if m.group(1) else _imported_names(m.group(2))
-                assert names and names <= allowed, (path, m.group(0))
+    channel_literal = re.compile(r'channel="(\w+)"')
+    entry_users: dict[str, set[str]] = {}
+    files = sorted((REPO / "opencrab").rglob("*.py")) + sorted((REPO / "apps").rglob("*.py"))
+    for path in files:
+        rel = path.relative_to(REPO).as_posix()
+        if rel.startswith("opencrab/versions/"):
+            continue
+        text = path.read_text(encoding="utf-8")
+        names: set[str] = set()
+        for m in pattern.finditer(text):
+            got = {m.group(1)} if m.group(1) else _imported_names(m.group(2))
+            assert got, (rel, m.group(0))
+            names |= got
+        assert "write" not in names and "import record_versions" not in text, rel
+        if "entry" in names:
+            entry_users[rel] = set(channel_literal.findall(text))
+        if rel.startswith(("opencrab/mcp/", "apps/")) or rel == "opencrab/cli.py":
+            allowed = read_side | {"entry"} | ({"admin"} if rel == "opencrab/cli.py" else set())
+            assert names <= allowed, (rel, names - allowed)
+    assert entry_users == {
+        rel: {channel} for rel, channel in ENTRY_MODULES.items()}
     for module in ("admin", "search"):
         module_text = (REPO / "opencrab" / "versions" / f"{module}.py").read_text(encoding="utf-8")
         assert "record_versions" not in module_text, module
-        for m in re.finditer(r"opencrab\.versions(?:\.(\w+))?(?: import ([\w, ]+))?", module_text):
+        for m in pattern.finditer(module_text):
             names = {m.group(1)} if m.group(1) else _imported_names(m.group(2))
             assert "write" not in names, (module, m.group(0))
 

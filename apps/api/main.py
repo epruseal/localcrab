@@ -13,7 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Body, Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, StrictInt, StrictStr, field_validator
@@ -1030,6 +1030,46 @@ def add_edge(
     except PackForbiddenError:
         raise HTTPException(status_code=403, detail="PACK_NOT_WRITABLE: not the pack owner") from None
 
+    return response
+
+
+_VERSION_STATUS = {
+    "input": 400,
+    "conflict": 409,
+    "unavailable": 503,
+    "not_found": 404,
+    "forbidden": 403,
+}
+
+
+@app.post("/api/versions")
+def record_versions_endpoint(
+    payload: Any = Body(...),
+    auth: AuthContext = Depends(require_auth),
+    ctx: ApiContext = Depends(get_context),
+) -> dict[str, Any]:
+    """판본 묶음 하나를 쓴다(#808 U2, #848). 본문은 묶음 객체다(#808 계약 7.1절).
+
+    거부의 ``detail``은 14절 오류 객체다. 상태 코드는 입력 400, 상태 충돌 409, 쓰기 불가 503, 예상 밖
+    실패 500이다. 팩 없음(404)과 남의 팩(403)은 ``/api/nodes``와 같은 문장이다.
+    """
+    from opencrab.auth import principal_scope
+    from opencrab.versions import entry
+
+    with principal_scope(auth.principal), write_lock():
+        try:
+            response = entry.record(payload, graph=ctx.graph, docs=ctx.docs, vec=ctx.vector, sql=ctx.sql,
+                                    principal=auth.principal, channel="rest", hybrid=ctx.hybrid)
+        except Exception as exc:  # noqa: BLE001 -- 예외 원문을 응답과 기록에 싣지 않는다(관측 규칙)
+            refused = entry.refusal(exc)
+            if refused is None:
+                raise HTTPException(status_code=500, detail=entry.failure("rest", exc)) from None
+            code = _VERSION_STATUS[refused.kind]
+            detail: Any = refused.payload["error"] if code in (403, 404) else refused.payload
+            raise HTTPException(status_code=code, detail=detail) from None
+        # 계량은 확정 뒤의 별도 단계다. 계량 실패를 판본 쓰기 실패로 보고하지 않는다.
+        if response.get("seq") is not None:
+            _meter_call(ctx, auth, "/api/versions")
     return response
 
 

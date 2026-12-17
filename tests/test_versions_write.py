@@ -2,6 +2,9 @@
 
 실제 저장소 클래스 위에서 ``record_versions``를 부른다. 합성 자료만 쓴다. 각 사례 뒤에 #807 모델
 16.2절의 검증 질의가 모두 0인지 본다(픽스처 정리 단계).
+
+#848(18절 U2): 각 사례를 직접 호출과 네 입구(MCP, REST, CLI, 적재기)로 다시 돌린다
+(``tests/_version_entry.py``). 경합 사례의 상대 작성자는 직접 호출이다.
 """
 
 from __future__ import annotations
@@ -15,12 +18,14 @@ from opencrab.stores._single_file import PackWriteRejectedError
 from opencrab.stores.sql_store import shared_write_unit
 from opencrab.versions import write as vwrite
 from opencrab.versions.errors import VersionWriteError
+from tests._version_entry import MASKING_ENTRIES, generate_entry_tests
 from tests._version_env import OTHER, PACK, VersionEnv, batch, event_item, law_item
 
+pytest_generate_tests = generate_entry_tests
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
-    e = VersionEnv(tmp_path / "store", monkeypatch)
+def env(tmp_path, monkeypatch, entry):
+    e = VersionEnv(tmp_path / "store", monkeypatch, entry=entry)
     yield e
     assert e.violations() == {}
     e.close()
@@ -72,7 +77,7 @@ def test_record_writes_version_rows(env):
     assert env.scalar("SELECT count(*) FROM content_sources WHERE content_id = ?", (cid,)) == 3
     assert env.scalar("SELECT pack_id FROM logical_targets") == PACK
     assert env.conn.execute("SELECT recorded_by, channel FROM record_tx WHERE seq = 1").fetchone()[:] == (
-        env.user_id, "loader")
+        env.user_id, env.channel)
     # W-T18: 판본 구성 행에는 팩 이름 태그 source가 없다.
     for (meta,) in env.conn.execute("SELECT metadata FROM doc_sources WHERE source_id LIKE 'vrev:%'"):
         assert '"source"' not in meta and f'"pack_id": "{PACK}"' in meta.replace('":"', '": "')
@@ -293,7 +298,11 @@ def test_wt05c_expected_fields(env):
 
 
 def _race(env, first, second, monkeypatch):
-    """첫 작성자가 확정 직전에 멈춘 동안 둘째 작성자가 쓰기를 시작한다(W-T06)."""
+    """첫 작성자가 확정 직전에 멈춘 동안 둘째 작성자가 쓰기를 시작한다(W-T06).
+
+    첫 작성자는 직접 호출이고 둘째 작성자가 시험 대상 입구다. REST는 요청을 다른 스레드에서 처리하므로
+    멈춤 고리는 직접 호출의 스레드 이름으로 고른다.
+    """
     started, results = threading.Event(), {}
 
     def hook(_conn):
@@ -305,7 +314,7 @@ def _race(env, first, second, monkeypatch):
 
     def run(name, b):
         try:
-            results[name] = env.record(b)["items"][0]["result"]
+            results[name] = (env.direct if name == "w1" else env.record)(b)["items"][0]["result"]
         except VersionWriteError as exc:
             results[name] = exc.error
 
@@ -390,7 +399,8 @@ def test_wt11_failures_leave_no_rows(env, monkeypatch):
 
     monkeypatch.setattr(env.vec, "prepare_upsert_vectors", boom)
     before = env.counts()
-    with pytest.raises(RuntimeError, match="embedding"):
+    # 응답이 원문을 싣지 않는 입구는 형 이름만 낸다(관측 규칙).
+    with pytest.raises(RuntimeError, match="RuntimeError" if env.entry in MASKING_ENTRIES else "embedding"):
         env.record(batch(law_item("law:L:z")))
     assert env.counts() == before
 
@@ -830,23 +840,32 @@ def test_dry_run_reads_owner_and_state_in_one_snapshot(env, monkeypatch):
     control = env.record(batch(law_item(op="retract"), dry_run=True))["items"][0]
     real = vwrite.read_state
     errors: list[BaseException] = []
+    started = threading.Event()
+    serialized = env.entry in {"mcp", "rest", "cli"}
 
     def register_elsewhere() -> None:
         try:
-            env.record(batch(law_item(), pack=OTHER))
+            started.set()
+            env.direct(batch(law_item(), pack=OTHER))
         except BaseException as exc:  # noqa: BLE001 -- 주 스레드에서 확인한다.
             errors.append(exc)
 
+    worker = threading.Thread(target=register_elsewhere)
+
     def race(conn, version_id, epoch):
         monkeypatch.setattr(vwrite, "read_state", real)
-        worker = threading.Thread(target=register_elsewhere)
         worker.start()
-        worker.join(timeout=60)
+        assert started.wait(timeout=10)
+        # 운영 쓰기 잠금을 잡은 입구는 읽기가 끝난 뒤 경합 쓰기가 확정된다.
+        if not serialized:
+            worker.join(timeout=60)
+            assert not worker.is_alive()
         return real(conn, version_id, epoch)
 
     monkeypatch.setattr(vwrite, "read_state", race)
     entry = env.record(batch(law_item(op="retract"), dry_run=True))["items"][0]
-    assert errors == []
+    worker.join(timeout=60)
+    assert not worker.is_alive() and errors == []
     # 경쟁 쓰기는 실제로 확정됐다.
     assert env.scalar("SELECT pack_id FROM versions WHERE version_id = ?", (control["version_id"],)) == OTHER
     # 결과와 상태는 경쟁이 없던 대조군과 같다. 다른 팩 판본의 상태가 섞이지 않는다.
@@ -920,7 +939,8 @@ def test_pack_recreated_during_embedding_is_refused(env, monkeypatch):
         return real(texts)
 
     monkeypatch.setattr(env.vec, "prepare_upsert_vectors", swap)
-    with pytest.raises(PackWriteRejectedError, match="incarnation changed"):
+    # 입구는 고정 문장을 낸다. 저장소의 원문은 직접 호출에서만 본다.
+    with pytest.raises(PackWriteRejectedError, match="incarnation changed" if env.entry == "direct" else None):
         env.record(batch(law_item("law:I:1")))
     # 재생성이 실제로 일어났다. 새 세대의 팩은 다른 소유자의 것이다.
     assert swapped and env.shared.pack_incarnation(PACK) not in (None, before)
@@ -950,7 +970,8 @@ def test_pack_recreated_by_the_same_owner_after_authorization_is_refused(env, mo
         return out
 
     monkeypatch.setattr(write_gate, "authorize", authorize_then_recreate)
-    with pytest.raises(PackWriteRejectedError, match="changed during authorization"):
+    with pytest.raises(PackWriteRejectedError,
+                       match="changed during authorization" if env.entry == "direct" else None):
         env.record(batch(law_item("law:I:2")))
     after = env.shared.pack_incarnation(PACK)
     assert calls == [PACK] and after not in (None, before)
@@ -962,15 +983,18 @@ def test_pack_recreated_by_the_same_owner_after_authorization_is_refused(env, mo
     assert _rec(env, law_item("law:I:2"))["items"][0]["result"] == "recorded"
 
 
-def test_unavailable_without_install_or_shared_unit(tmp_path, monkeypatch):
-    env = VersionEnv(tmp_path / "store", monkeypatch, install=False)
+def test_unavailable_without_install_or_shared_unit(tmp_path, monkeypatch, entry):
+    env = VersionEnv(tmp_path / "store", monkeypatch, install=False, entry=entry)
     try:
         assert _err(env, batch(law_item())).error == "version_write_unavailable"
     finally:
         env.close()
 
 
-def test_foreign_keys_off_is_unavailable(env):
+def test_foreign_keys_off_is_unavailable(env, monkeypatch):
+    # REST 요청 스레드는 별도의 SQLite 연결을 연다.
+    if env.entry == "rest":
+        monkeypatch.setattr(env.shared, "_hooks", [*env.shared._hooks, lambda c: c.execute("PRAGMA foreign_keys = OFF")])
     env.conn.execute("PRAGMA foreign_keys = OFF")
     try:
         assert _err(env, batch(law_item())).error == "version_write_unavailable"

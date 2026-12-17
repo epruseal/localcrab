@@ -1,9 +1,10 @@
 """판본 쓰기 함수 ``record_versions``(#808 계약 W-01, 7절~9절, #807 모델 7.2절).
 
-묶음 하나가 단일 SQLite 공유 작업 단위 하나다. 외부 입구(MCP, REST, CLI)는 이 함수를 아직 부르지
-않는다(S-10). 순서는 입력 검증, 임베딩, ``BEGIN IMMEDIATE``, 팩 세대 확인, 상태 읽기와 판정, 시계 행,
-논리 대상, 결과 단위, 판본, 개정본(그래프 노드, 노드 문서, 엣지, 벡터, 원문, 재검증, 등록), 상태와 근거,
-중첩 검사, ``record_tx``, COMMIT이다.
+묶음 하나가 단일 SQLite 공유 작업 단위 하나다. 외부 입구(MCP, REST, CLI, by-pack 적재기)는
+``opencrab.versions.entry``를 거쳐 이 함수를 부른다(#848, U2). 순서는 입력 검증, 임베딩,
+``BEGIN IMMEDIATE``, 팩 세대 확인, 적재 빌드 대조, 상태 읽기와 판정, 시계 행, 논리 대상, 결과 단위, 판본,
+개정본(그래프 노드, 노드 문서, 엣지, 벡터, 원문, 재검증, 등록), 상태와 근거, 중첩 검사, ``record_tx``,
+COMMIT이다.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from opencrab.versions import identity as vid
+from opencrab.versions import loader_build as loader_builds
 from opencrab.versions import schema as vschema
 from opencrab.versions.decide import CONFLICT, REFUSALS, decide, public_state
 from opencrab.versions.errors import VersionWriteError, trigger_error_name
@@ -708,10 +710,17 @@ def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any) -> dict[str
 
 
 def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any,
-                    channel: str, hybrid: Any = None) -> dict[str, Any]:
-    """판본 묶음 하나를 쓴다. 거부는 ``VersionWriteError``다(#808 계약 14절)."""
+                    channel: str, hybrid: Any = None, loader_build: Any = None) -> dict[str, Any]:
+    """판본 묶음 하나를 쓴다. 거부는 ``VersionWriteError``다(#808 계약 14절).
+
+    ``loader_build``는 by-pack 적재기(채널 ``loader``)만 넘긴다(#848). 검증된 빌드 식별
+    (``loader_build.LoaderBuild``)이다. 쓰기 트랜잭션 안에서 팩의 빌드 기록과 대조하고 이 빌드로 둔다.
+    모든 항목이 ``unchanged``이어도 기록 갱신은 확정한다. ``dry_run``은 대조만 한다.
+    """
     if channel not in CHANNELS:
         raise ValueError(f"unsupported channel: {channel!r}")
+    if loader_build is not None and channel != "loader":
+        raise ValueError("loader_build is only for the loader channel")
     parsed = parse_batch(batch)
     shared = _shared_file(graph, docs, vec, sql)
     from opencrab.pack.write_gate import authorize
@@ -725,6 +734,8 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
         with _read_snapshot(conn):
             authorize(sql, principal, parsed.pack_id)
             require_enabled(conn)
+            if loader_build is not None:
+                loader_builds.check(conn, parsed.pack_id, loader_build)
             return _dry_run(conn, parsed, principal)
     # 인가한 팩 세대를 임베딩 전에 고정한다. 세대를 인가 앞뒤에서 읽어 같을 때만 쓴다. 그래서 인가와
     # 세대 조회 사이의 재생성도 거부한다. 임베딩 중에 팩이 지워지고 다시 생기면 쓰기 트랜잭션 안의
@@ -735,6 +746,10 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
         before = None  # 없는 팩과 스키마 결손은 인가와 아래 두 번째 조회가 정한 오류로 낸다.
     authorize(sql, principal, parsed.pack_id)
     require_enabled(conn)
+    if loader_build is not None:
+        # 임베딩 전에 빨리 거부한다. 판정의 정본은 아래 쓰기 트랜잭션 안의 대조다.
+        with _read_snapshot(conn):
+            loader_builds.check(conn, parsed.pack_id, loader_build)
     incarnation = shared.pack_incarnation(parsed.pack_id)
     if incarnation is None:
         raise _unavailable("the single SQLite store has no pack incarnation")
@@ -754,6 +769,8 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
             authorize(sql, principal, parsed.pack_id)
             require_enabled(wconn)
             shared.require_write_layout(node_indexes=True, docs=docs, graph=graph, vec=vec)
+            if loader_build is not None:
+                loader_builds.claim(wconn, parsed.pack_id, loader_build)
             result = _write(wconn, parsed, stores, principal, channel, vectors, current)
     except VersionWriteError:
         raise

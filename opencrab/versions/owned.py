@@ -11,7 +11,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from opencrab.versions.errors import ReservedIdError, VersionOwnedRowError
-from opencrab.versions.schema import MARKER_OPEN, RESERVED_PREFIXES
+from opencrab.versions.schema import LOADER_TABLE, MARKER_OPEN, RESERVED_PREFIXES
 
 _CHUNK = 500
 
@@ -141,10 +141,16 @@ def delete_pack_versions(conn: sqlite3.Connection, pack_id: str) -> dict[str, in
     """팩 하나의 판본 이력을 지운다(#807 모델 10.3절, #808 계약 11.1절).
 
     호출자는 같은 트랜잭션에 그 팩의 ``pending`` 삭제 작업을 둔다. 트리거가 그 조건으로만 삭제를 받는다.
-    ``record_tx``와 ``record_clock``은 지우지 않는다.
+    ``record_tx``와 ``record_clock``은 지우지 않는다. 적재 기록 표의 그 팩 행도 지운다(#848). 같은 이름으로
+    다시 만든 팩이 옛 팩의 빌드 기록을 물려받지 않게 하기 위해서다.
     """
+    out: dict[str, int] = {}
+    if conn.execute("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?",
+                    (LOADER_TABLE,)).fetchone() is not None:
+        out[LOADER_TABLE] = conn.execute(f"DELETE FROM main.{LOADER_TABLE} WHERE pack_id = ?",  # noqa: S608
+                                         (pack_id,)).rowcount
     if not tables_present(conn):
-        return {}
+        return out
     versions = "(SELECT version_id FROM main.versions WHERE pack_id = :p)"
     statements = (
         ("state_evidence", f"DELETE FROM main.state_evidence WHERE version_id IN {versions}"),
@@ -157,4 +163,5 @@ def delete_pack_versions(conn: sqlite3.Connection, pack_id: str) -> dict[str, in
                          "(SELECT logical_id FROM main.logical_targets WHERE pack_id = :p)"),
         ("logical_targets", "DELETE FROM main.logical_targets WHERE pack_id = :p"),
     )
-    return {table: conn.execute(sql, {"p": pack_id}).rowcount for table, sql in statements}
+    out.update({table: conn.execute(sql, {"p": pack_id}).rowcount for table, sql in statements})
+    return out

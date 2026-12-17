@@ -106,10 +106,12 @@ def test_install_plan_writes_nothing_then_apply_installs(world):
     assert plan["objects_to_create"] == plan["objects_expected"] > 0
     assert plan["objects_present"] == 0
     assert plan["columns_to_add"] == ["packs.member_gen"]
+    assert plan["tables_to_add"] == ["version_loader_builds"]
     assert _sha(world.db) == before
     out = admin.install_apply(world.settings)
     assert out["result"] == "installed"
     assert out["columns_added"] == ["packs.member_gen"]
+    assert out["tables_added"] == ["version_loader_builds"]
     assert world.scalar("SELECT count(*) FROM pragma_table_info('packs') WHERE name = 'member_gen'") == 1
     assert out["last_seq"] == 0
     assert world.scalar("SELECT count(*) FROM record_tx WHERE seq = 0") == 1
@@ -206,6 +208,68 @@ def test_installed_file_without_member_gen_is_planned_and_completed(world):
     again = admin.install_apply(world.settings)
     assert (again["result"], again["columns_added"]) == ("already_installed", [])
     assert _sha(world.db) == after
+
+
+def test_cli_record_opens_authorized_stores_and_uses_local_principal(world, monkeypatch):
+    """시험 저장소를 직접 넘기지 않고 CLI가 인가 root에서 저장소와 사용자를 찾게 한다."""
+    from click.testing import CliRunner
+
+    from opencrab import cli, config
+
+    _installed(world)
+    monkeypatch.setattr(config, "get_settings", lambda: world.settings)
+    result = CliRunner().invoke(cli.main, ["versions", "record", "--input", "-"],
+                                input=json.dumps(batch(law_item())))
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["items"][0]["result"] == "recorded"
+    assert world.scalar("SELECT recorded_by FROM record_tx WHERE seq = 1 AND channel = 'cli'") == world.user_id
+
+
+def test_installed_file_without_loader_table_stays_installed_and_install_adds_it(world):
+    """적재 기록 표(#848)가 생기기 전의 설치 파일. 판정은 설치됨이고 계획은 더할 표를 보인다. apply가 표를
+    만들고 completed를 낸다. 재실행은 쓰지 않는다."""
+    from opencrab.versions import schema as vschema
+
+    _installed(world)
+    conn = sqlite3.connect(str(world.db))
+    try:
+        conn.execute(f"DROP TABLE {vschema.LOADER_TABLE}")
+        conn.commit()
+    finally:
+        conn.close()
+    before = _sha(world.db)
+    plan = admin.install_plan(world.settings)
+    assert (plan["schema_state"], plan["blocked"], plan["objects_to_create"]) == ("installed", [], 0)
+    assert plan["tables_to_add"] == [vschema.LOADER_TABLE] and plan["columns_to_add"] == []
+    assert _sha(world.db) == before
+    out = admin.install_apply(world.settings)
+    assert (out["result"], out["tables_added"], out["columns_added"]) == ("completed", [vschema.LOADER_TABLE], [])
+    assert world.scalar(f"SELECT count(*) FROM sqlite_master WHERE name = '{vschema.LOADER_TABLE}'") == 1
+    after = _sha(world.db)
+    assert admin.install_plan(world.settings)["tables_to_add"] == []
+    again = admin.install_apply(world.settings)
+    assert (again["result"], again["tables_added"]) == ("already_installed", [])
+    assert _sha(world.db) == after
+
+
+def test_loader_table_with_another_definition_is_refused(world):
+    from opencrab.versions import schema as vschema
+
+    _installed(world)
+    conn = sqlite3.connect(str(world.db))
+    try:
+        conn.execute(f"DROP TABLE {vschema.LOADER_TABLE}")
+        conn.execute(f"CREATE TABLE {vschema.LOADER_TABLE} (pack_id TEXT PRIMARY KEY, build_id TEXT)")
+        conn.commit()
+    finally:
+        conn.close()
+    plan = admin.install_plan(world.settings)
+    assert plan["blocked"] == ["unexpected_object"] and plan["tables_to_add"] == []
+    before = _sha(world.db)
+    with pytest.raises(admin.AdminError) as caught:
+        admin.install_apply(world.settings)
+    assert caught.value.error == "unexpected_object"
+    assert _sha(world.db) == before
 
 
 def _replace_member_gen(world: AdminWorld, column: str) -> None:

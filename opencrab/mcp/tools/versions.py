@@ -1,4 +1,4 @@
-"""판본 읽기 도구 ``ontology_versions``(#809 계약 5절, #840).
+"""판본 읽기 도구 ``ontology_versions``(#809 계약 5절, #840)와 쓰기 도구 ``ontology_record_versions``(#808 U2, #848).
 
 얇은 어댑터다. 인자 정규화는 ``opencrab.versions.read_args``, 읽기는 ``opencrab.versions.read``가 한다.
 최상위 ``required``는 비운다. 커서 단독 호출이 ``dispatch_tool``의 필수 인자 검사(#627)에 막히지 않게
@@ -104,3 +104,61 @@ def ontology_versions(
         return exc.payload()
     except Exception as exc:  # noqa: BLE001 -- 저장소 오류의 원문을 응답에 싣지 않는다
         return {"error": "version_read_failed", "detail": safe_tool_error("ontology_versions", exc)}
+
+
+WRITE_DESCRIPTION = (
+    "Record versions and events with their valid period or event time. The argument batch is one batch: "
+    "{pack_id, items, sources, dry_run}. One call is one transaction: every item is written or none is. Each "
+    "item declares the target state of one version (op=record) or closes its current state (op=retract). The "
+    "server computes version_id and content_id and reports the result of each item: recorded, unchanged, "
+    "corrected or retracted. To retry, send the same batch again; a committed item answers unchanged. A change "
+    "to a recorded version needs expected (from an earlier response or a dry_run), else "
+    "version_precondition_required. dry_run=true writes nothing and reports the stored state and the expected "
+    "result of each item. The caller cannot set recorded time, sequence or recorder. The item format is "
+    "docs/issue-808-write-contract.md section 7."
+)
+
+WRITE_SCHEMA: dict[str, Any] = {
+    "description": WRITE_DESCRIPTION,
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "batch": {
+                "type": "object",
+                "description": "One version batch. Keys: pack_id (your pack), items (one item per version key: "
+                               "op, target, version, content, time, source_dates, evidence, predecessor, "
+                               "expected), sources ({source_key: {time_zone}}), dry_run (boolean).",
+                "properties": {
+                    "pack_id": {"type": "string"},
+                    "items": {"type": "array", "items": {"type": "object"}},
+                    "sources": {"type": "object"},
+                    "dry_run": {"type": "boolean"},
+                },
+                "required": ["pack_id", "items"],
+            },
+        },
+        "required": ["batch"],
+    },
+}
+
+
+@tool("ontology_record_versions", WRITE_SCHEMA, order=22, access=AccessTier.WRITE, writes=True)
+def ontology_record_versions(batch: Any) -> dict[str, Any]:
+    """판본 묶음 하나를 쓴다(#808 U2, #848). 성공 응답 또는 14절 오류 객체를 돌려준다.
+
+    인자는 묶음 객체 하나다. 묶음의 모든 키(기록 축 키 포함)가 ``parse_batch``에 닿아 다른 입구와 같은
+    오류 이름을 받는다(7.5절). 예상 밖 실패는 예외 원문 없이 형 이름만 기록한다.
+    """
+    from opencrab.auth import current_principal
+    from opencrab.mcp.tools import _get_context
+    from opencrab.versions import entry
+
+    try:
+        ctx = _get_context()
+        return entry.record(batch, graph=ctx["neo4j"], docs=ctx["mongo"], vec=ctx["chroma"], sql=ctx["sql"],
+                            principal=current_principal(), channel="mcp", hybrid=ctx.get("hybrid"))
+    except Exception as exc:  # noqa: BLE001 -- 저장소 오류의 원문을 응답과 기록에 싣지 않는다
+        refused = entry.refusal(exc)
+        if refused is not None:
+            return refused.payload
+        return entry.failure("mcp", exc)

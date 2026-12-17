@@ -31,12 +31,15 @@ def embed(texts):
 
 
 class VersionEnv:
-    def __init__(self, d: Path, monkeypatch, *, install: bool = True) -> None:
+    def __init__(self, d: Path, monkeypatch, *, install: bool = True, entry: str = "direct") -> None:
         from scripts.probe_single_db_crash import _supported_single_fixture
 
         d.mkdir(parents=True, exist_ok=True)
         monkeypatch.setenv("LOCAL_DATA_DIR", str(d))
         self.d = d
+        # 쓰기 입구(#848). ``direct``는 쓰기 함수를 바로 부른다. 나머지는 ``tests/_version_entry.py``를 거친다.
+        self.entry = entry
+        self._inputs = 0
         self.path = _supported_single_fixture(d, dim=DIM)
         self.open()
         self.user_id = create_user(self.sql, "owner", is_local=True)
@@ -73,9 +76,32 @@ class VersionEnv:
     def conn(self):
         return self.shared.connection()
 
-    def record(self, batch: dict[str, Any], *, channel: str = "loader") -> dict[str, Any]:
+    @property
+    def channel(self) -> str:
+        """이 입구가 ``record_tx.channel``에 남기는 값."""
+        from tests._version_entry import CHANNELS
+
+        return CHANNELS[self.entry]
+
+    def next_input_path(self, name: str) -> Path:
+        """입구 어댑터가 묶음을 쓰는 새 파일 경로."""
+        self._inputs += 1
+        folder = self.d / "entry-inputs"
+        folder.mkdir(exist_ok=True)
+        return folder / f"{self._inputs:04d}-{name}"
+
+    def direct(self, batch: dict[str, Any], *, channel: str = "loader") -> dict[str, Any]:
+        """쓰기 함수를 바로 부른다. 경합 상대와 입구 무관 준비에 쓴다."""
         return record_versions(copy.deepcopy(batch), graph=self.graph, docs=self.docs, vec=self.vec, sql=self.sql,
                                principal=self.principal, channel=channel)
+
+    def record(self, batch: dict[str, Any]) -> dict[str, Any]:
+        """시험 대상 입구로 쓴다."""
+        if self.entry == "direct":
+            return self.direct(batch)
+        from tests._version_entry import record
+
+        return record(self, copy.deepcopy(batch))
 
     def violations(self) -> dict[str, int]:
         return violations(self.conn, self.vec._table)
