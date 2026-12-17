@@ -176,7 +176,29 @@ class PgVectorStore:
             self._engine.begin() if write else self._engine.connect()
         )
         with cm as conn:
+            if write:
+                self._require_version_protection(conn)
             yield conn
+
+    def _require_version_protection(self, conn: Any) -> None:
+        """판본 표가 있는 스키마에서 이 표에 보호 트리거가 없으면 쓰기를 거부한다(#881).
+
+        보호 트리거는 설정한 컬렉션 표에만 걸린다. 설치 뒤 새로 생긴 컬렉션 표는
+        ``opencrab versions install --apply`` 재실행이 보호한다.
+        """
+        from sqlalchemy import text
+
+        from opencrab.versions import pg_schema
+        from opencrab.versions.errors import VersionVectorUnprotectedError
+
+        # 검색 경로에서 실제로 선택한 표의 스키마를 본다. 첫 스키마에 표가 없을 수도 있다.
+        schema = conn.execute(text(
+            "SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.oid = to_regclass(:table)"), {"table": self._table}).scalar_one()
+        if not pg_schema.tables_present(conn, schema):
+            return
+        if not pg_schema.vector_protected(conn, schema, self._table.lower()):
+            raise VersionVectorUnprotectedError(self._table)
 
     def _init_engine(self, dsn_or_engine: Any) -> None:
         try:
@@ -186,13 +208,14 @@ class PgVectorStore:
             if isinstance(dsn_or_engine, str):
                 from sqlalchemy import create_engine
 
-                from opencrab.stores._pg_url import normalize_pg_url
+                from opencrab.stores._pg_url import normalize_pg_url, pg_connect_args
 
                 # pool_pre_ping: 풀에 있던 커넥션이 idle 중 끊겼을 때(장수 커넥션
                 # 풀의 흔한 실패 모드) 다음 체크아웃에서 조용히 재연결. 공유 엔진
                 # 주입 시에도 이 스토어가 만든 엔진에 한해 켠다.
                 self._engine = create_engine(
-                    normalize_pg_url(dsn_or_engine), pool_pre_ping=True
+                    normalize_pg_url(dsn_or_engine), pool_pre_ping=True,
+                    connect_args=pg_connect_args(dsn_or_engine),
                 )
                 self._owns_engine = True
             elif isinstance(dsn_or_engine, Engine):

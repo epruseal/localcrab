@@ -38,11 +38,9 @@ LocalCrab은 `STORAGE_MODE` 환경변수로 네 가지 백엔드를 선택한다
 `python3 -m tests.kuzu_qualification`으로 읽기 전용 검사한다.
 
 `pg` 모드는 `is_local=False`(별도 분기 — `local`/`kuzu`의 SQLite 변형이 아니다).
-graph/vector/doc 3스토어는 factory가 `POSTGRES_URL`당 1회 생성해 캐시하는 **공유
-SQLAlchemy 엔진**(`_get_pg_engine`, 단일 커넥션 풀)을 주입받는다. `SQLStore`만
-기존 시그니처(`url` 인자)를 유지하기 위해 자체 엔진을 연다(같은 DB를 향하지만
-별도 풀). 설치: `pip install ".[pg]"`. 설계와 실측:
-`docs/vector-backends.md` pgvector 절.
+네 저장소는 factory가 `POSTGRES_URL`별로 만든 SQLAlchemy 엔진과 연결 풀을 공유한다(`_get_pg_engine`). 설치는 `pip install ".[pg]"`로 한다. 벡터 구성은 [pgvector 절](./vector-backends.md)을 참조한다.
+
+판본 표는 저장소를 열 때 만들지 않는다. [판본 설치](./migrations.md#11-postgresql-판본-설치와-복원)가 `public` 스키마에 기록선, 판본 표, 삭제 표식, 보호 트리거를 만든다. `record_clock` 한 행과 `record_tx` 순번 0 행이 있어야 한다. `versions verify`는 실제 표와 색인, 함수, 트리거를 기대 정의와 대조한다. 설치만으로 PostgreSQL 판본 쓰기와 시점 혼합 검색을 열지는 않는다.
 
 **운영 권장 구성**: 기본은 `local` — 4스토어(graph/doc/sql/vector)를 SQLite 단일
 규율로 통일해 백업(디렉터리 1개 파일 복사)·정합성 관리 대상을 1개로 줄인다.

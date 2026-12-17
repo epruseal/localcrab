@@ -53,6 +53,26 @@ class VersionOwnedRowError(ValueError):
         self.ident = ident
 
 
+class VersionVectorUnprotectedError(RuntimeError):
+    """판본 표가 있는 PostgreSQL 스키마에서 벡터 표에 보호 트리거가 없다(#881)."""
+
+    error = "version_vector_table_unprotected"
+
+    def __init__(self, table: str) -> None:
+        super().__init__(f"version_vector_table_unprotected: run 'opencrab versions install --apply' ({table!r})")
+        self.table = table
+
+
+class VersionMigrationUnsupportedError(RuntimeError):
+    """판본 표를 모르는 이관 도구가 판본 표가 있는 저장소를 만났다(#808 계약 10.4절)."""
+
+    error = "version_migration_unsupported"
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(f"version_migration_unsupported: {detail}")
+        self.detail = detail
+
+
 def trigger_error_name(exc: BaseException) -> str | None:
     """sqlite3 오류 문장에서 판본 트리거의 오류 이름을 찾는다."""
     text = str(exc)

@@ -14,6 +14,7 @@
 8. [docker 모드에서 local 모드로](#8-docker-모드에서-local-모드로)
 9. [그 밖의 일회성 스크립트](#9-그-밖의-일회성-스크립트)
 10. [배포 절차와 editable 설치](#10-배포-절차와-editable-설치)
+11. [PostgreSQL 판본 설치와 복원](#11-postgresql-판본-설치와-복원)
 
 ## 1. 버전 규칙
 
@@ -207,3 +208,17 @@ python -m pip install -e <체크아웃 경로> --no-deps
 ```
 
 `--no-deps`는 의존성을 건드리지 않고 메타데이터만 새로 쓴다. 의존성이 바뀐 배포는 `--no-deps` 없이 설치한다. 재설치는 서비스를 멈춘 구간에 한다.
+
+## 11. PostgreSQL 판본 설치와 복원
+
+이 절차는 `STORAGE_MODE=pg`와 `pgvector`를 함께 쓰는 배치 전용이다. 네 저장소와 설정한 벡터 표가 같은 DB의 `public` 스키마에 있어야 한다. 일반 이관 도구는 판본 표를 복사하지 않는다. 판본 표가 있는 PostgreSQL에서 실행하면 `version_migration_unsupported`로 거부한다. 단일 SQLite 설치는 [#811 6.2절](./issue-811-time-migration.md)을 따른다.
+
+1. 새 코드를 배포한다. `opencrab versions install`로 계획과 예약 행 id, 벡터 표 상태를 확인한다. 메타데이터의 예약 값만으로는 설치를 막지 않는다.
+2. 서비스, 작업자, 독립 CLI를 모두 멈춘다. 진행 중인 팩 삭제까지 끝났는지 확인한다. 설치 전 DB를 백업한다.
+3. 계획을 다시 확인한다. `sessions`가 비어 있고 `blocked`에 항목이 없어야 한다. 세션 검사는 검사 뒤 새 접속을 막지 못한다.
+4. `opencrab versions install --apply`를 실행한다. 세션이 남으면 접속 이름에 따라 `old_sessions_present` 또는 `sessions_present`로 거부한다. `retry`는 잠금 시간 초과 또는 교착으로 전체 작업을 되돌렸다는 뜻이다. 남은 작업을 찾아 멈춘 뒤 다시 실행한다.
+5. `opencrab versions verify`의 `ok`와 `schema_state`가 각각 `true`, `installed`인지 확인한다. 새 벡터 컬렉션에 `version_vector_table_unprotected`가 나면 정비 구간에 설치를 재실행한다. 설치만으로 PostgreSQL 판본 쓰기를 지원하지는 않는다.
+
+**해제**: 같은 정비 구간에 `opencrab versions uninstall`로 계획을 확인한다. 판본 행과 양의 순번 기록이 모두 없을 때만 `opencrab versions uninstall --apply`를 실행한다. 재설치를 위해 `packs.incarnation`, `packs.member_gen`, `pack_incarnation_seq`를 남긴다. 판본 행이나 기록이 있으면 설치 전 백업을 복원한다.
+
+**백업과 복원**: `opencrab versions verify --export-snapshot`의 첫 줄 JSON에서 `snapshot`과 검증 결과를 보관한다. 표준 입력을 연 상태로 다른 터미널에서 같은 DB에 `pg_dump -Fc --snapshot=<스냅숏 id> -f <백업 파일>`을 실행한다. 덤프가 끝나면 검증 명령의 표준 입력을 닫는다. 빈 DB에 `pg_restore`로 복원한다. 서비스를 연결하기 전에 복원 DB를 대상으로 `opencrab versions rotate-epoch --apply`를 실행한다. `opencrab versions verify`로 새 `epoch`와 백업 시점의 digest 일치를 확인한다. 쓰기 가능한 사본도 같은 순서를 따른다.

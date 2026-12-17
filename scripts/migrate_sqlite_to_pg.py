@@ -813,9 +813,9 @@ def main() -> int:
     # earlier store of a mixed source set has already migrated.
     from opencrab.stores._single_file import reject_unmanaged_single_file
 
-    for kind, source_path in (("graph", graph_db), ("doc", doc_db), ("sql", sql_db), ("vector", vector_db)):
-        if kind in only:
-            reject_unmanaged_single_file(source_path)
+    sources = {"graph": graph_db, "doc": doc_db, "sql": sql_db, "vector": vector_db}
+    for kind in only & sources.keys():
+        reject_unmanaged_single_file(sources[kind])
     # Reject graph apply before target construction or credential probes.
     # Dry-run is read-only and uses ``inspect_graph_source`` below to report
     # whether an explicit identity mapping is needed.
@@ -824,7 +824,7 @@ def main() -> int:
     _check_ident(args.pg_schema, "pg-schema")
 
     print(f"# data-dir : {data_dir}")
-    print(f"# pg-url   : {pg_url}")
+    print("# pg-url   : [redacted]")
     print(f"# only     : {sorted(only)}")
     print(f"# dry-run  : {args.dry_run}")
     if args.dry_run:
@@ -849,13 +849,27 @@ def main() -> int:
 
     from sqlalchemy import create_engine
 
-    from opencrab.stores._pg_url import normalize_pg_url
+    from opencrab.stores._pg_url import normalize_pg_url, pg_connect_args
 
     engine = (
-        create_engine(normalize_pg_url(pg_url), pool_pre_ping=True, hide_parameters=True)
+        create_engine(normalize_pg_url(pg_url), pool_pre_ping=True, hide_parameters=True,
+                      connect_args=pg_connect_args(pg_url))
         if not args.dry_run
         else None
     )
+    if engine is not None and any(os.path.exists(sources[k]) for k in only & sources.keys()):
+        # 판본 표는 복사하지 않는다. 원본이 모두 없으면 대상에 접속할 필요가 없다.
+        from opencrab.versions.errors import VersionMigrationUnsupportedError
+        from opencrab.versions.pg_schema import reject_version_tables
+
+        try:
+            reject_version_tables(engine, args.pg_schema)
+        except VersionMigrationUnsupportedError as exc:
+            print(f"! {exc}")
+            return 2
+        except Exception as exc:
+            print(f"! version guard could not run: {mt.safe_error_text(exc)}")
+            return 1
 
     if engine is not None and "sql" in only and not args.allow_target_only_auth:
         try:

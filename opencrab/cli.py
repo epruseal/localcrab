@@ -2113,7 +2113,7 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
 
 @main.group()
 def versions() -> None:
-    """판본 쓰기 켜기와 검증(#811 V1). 단일 SQLite 배치만 받는다."""
+    """판본 쓰기 켜기, 해제, 검증(#811 V1, #881). 단일 SQLite와 PostgreSQL 배치를 받는다."""
 
 
 def _versions_run(action) -> None:
@@ -2134,10 +2134,19 @@ def _versions_run(action) -> None:
 @versions.command("install")
 @click.option("--apply", "apply_changes", is_flag=True, help="설치한다. 없으면 계획만 낸다.")
 def versions_install(apply_changes: bool) -> None:
-    """판본 표와 트리거를 설치한다(#811 6.2절). 기본은 읽기 전용 계획이다. 정비 구간에서만 --apply한다."""
+    """판본 표와 트리거를 설치한다(#811 6.2절, 6.3절). 기본은 읽기 전용 계획이다. 정비 구간에서만 --apply한다."""
     from opencrab.versions import admin
 
     _versions_run(admin.install_apply if apply_changes else admin.install_plan)
+
+
+@versions.command("uninstall")
+@click.option("--apply", "apply_changes", is_flag=True, help="해제한다. 없으면 계획만 낸다.")
+def versions_uninstall(apply_changes: bool) -> None:
+    """판본 객체를 지운다(#811 6.4절, PostgreSQL 전용). 판본 행과 기록 이력이 없을 때만 한다."""
+    from opencrab.versions import admin
+
+    _versions_run(admin.uninstall_apply if apply_changes else admin.uninstall_plan)
 
 
 @versions.command("rotate-epoch")
@@ -2154,17 +2163,36 @@ def versions_rotate_epoch(apply_changes: bool) -> None:
 @click.option("--file", "file_path", type=click.Path(dir_okay=False), default=None,
               help="백업 세트의 single.db를 불변 읽기로 검증한다.")
 @click.option("--as", "as_user", default=None, help="이 사용자의 읽기 범위로 결과 대조 digest를 낸다.")
-@click.option("--export-snapshot", is_flag=True, help="PostgreSQL 전용이다(#847).")
+@click.option("--export-snapshot", is_flag=True,
+              help="PostgreSQL 전용이다. 결과 한 줄을 낸 뒤 표준 입력이 닫힐 때까지 스냅숏을 연다(#811 8.2절).")
 def versions_verify(pack_id: str | None, file_path: str | None, as_user: str | None, export_snapshot: bool) -> None:
-    """판본 무결성, 예약 접두사, digest, 기록선, tzdata 재계산 대상을 읽기 전용으로 낸다(#811 8.4절)."""
+    """판본 무결성, 예약 접두사, digest, 기록선, tzdata 재계산 대상을 읽기 전용으로 낸다(#811 8.4절).
+
+    ``--export-snapshot``은 검증 결과와 스냅숏 id를 JSON 한 줄로 내고 기다린다. 운영자는 그동안
+    ``pg_dump --snapshot=<id>``로 같은 시점을 덤프하고, 끝나면 이 명령의 표준 입력을 닫는다.
+    """
     from opencrab.versions import admin
 
-    def action(settings):
-        if export_snapshot:
-            raise admin.AdminError("unsupported_backend", "--export-snapshot is for PostgreSQL", admin.RC_UNSUPPORTED)
-        return admin.verify_store(settings, file=file_path, pack=pack_id, as_user=as_user)
+    if not export_snapshot:
+        _versions_run(lambda settings: admin.verify_store(settings, file=file_path, pack=pack_id, as_user=as_user))
+        return
 
-    _versions_run(action)
+    def emit(result: dict) -> None:
+        click.echo(json.dumps(result, ensure_ascii=False, default=str, separators=(",", ":")))
+        sys.stdout.flush()
+        # 표준 입력이 닫힐 때까지 읽기 트랜잭션과 스냅숏을 연다.
+        for _line in sys.stdin:
+            pass
+
+    from opencrab.config import get_settings
+
+    try:
+        result = admin.verify_store(get_settings(), file=file_path, pack=pack_id, as_user=as_user, export=emit)
+    except admin.AdminError as exc:
+        click.echo(json.dumps(exc.payload(), ensure_ascii=False, default=str, separators=(",", ":")))
+        raise SystemExit(exc.rc) from exc
+    if result.get("ok") is False:
+        raise SystemExit(1)
 
 
 # ---------------------------------------------------------------------------

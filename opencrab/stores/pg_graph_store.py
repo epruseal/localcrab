@@ -127,9 +127,10 @@ class PGGraphStore(_SqlGraphStoreBase):
         else:
             from sqlalchemy import create_engine
 
-            from opencrab.stores._pg_url import normalize_pg_url
+            from opencrab.stores._pg_url import normalize_pg_url, pg_connect_args
 
-            self._engine = create_engine(normalize_pg_url(str(dsn_or_engine)))
+            self._engine = create_engine(normalize_pg_url(str(dsn_or_engine)),
+                                         connect_args=pg_connect_args(str(dsn_or_engine)))
             self._owns_engine = True
 
         if pg_uow is not None and pg_uow.engine is not self._engine:
@@ -338,7 +339,10 @@ class PGGraphStore(_SqlGraphStoreBase):
                     return "partial"
                 if not any("to_id" in definition for definition in secondary):
                     return "partial"
-                if conn.execute(self._text("SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=:schema AND c.relname IN ('graph_nodes','graph_edges') AND NOT t.tgisinternal LIMIT 1"), {"schema": self._schema}).fetchone():
+                # 판본 표가 남았는데 모든 그래프 보호 트리거가 사라진 경우도 거부한다.
+                from opencrab.versions import pg_schema
+
+                if not pg_schema.graph_triggers_ok(conn, self._schema):
                     return "partial"
                 if conn.execute(self._text("SELECT 1 FROM pg_constraint c JOIN pg_class r ON r.oid=c.conrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=:schema AND r.relname IN ('graph_nodes','graph_edges') AND c.contype NOT IN ('p','n') LIMIT 1"), {"schema": self._schema}).fetchone():
                     return "partial"

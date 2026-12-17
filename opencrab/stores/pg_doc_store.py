@@ -78,9 +78,10 @@ class PgDocStore(_SqlDocStoreBase):
         else:
             from sqlalchemy import create_engine
 
-            from opencrab.stores._pg_url import normalize_pg_url
+            from opencrab.stores._pg_url import normalize_pg_url, pg_connect_args
 
-            self._engine = create_engine(normalize_pg_url(str(dsn_or_engine)))
+            self._engine = create_engine(normalize_pg_url(str(dsn_or_engine)),
+                                         connect_args=pg_connect_args(str(dsn_or_engine)))
             self._owns_engine = True
 
         if pg_uow is not None and pg_uow.engine is not self._engine:

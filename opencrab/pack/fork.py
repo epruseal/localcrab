@@ -89,6 +89,8 @@ owner:
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import logging
 import secrets
 from collections.abc import Callable
@@ -320,7 +322,8 @@ def count_pack_vectors_bounded(vec: Any, pack_id: str, cap: int) -> tuple[str, i
     if kind == "sqlalchemy":
         import sqlalchemy
 
-        with handle.connect() as conn:
+        unit = getattr(vec, "_pg_uow", None)
+        with (unit.connection() if unit is not None else handle.connect()) as conn:
             row = conn.execute(
                 sqlalchemy.text(f"SELECT COUNT(*) FROM {table} WHERE pack_id = :p"),  # noqa: S608
                 {"p": pack_id},
@@ -684,7 +687,7 @@ def fork_pack(
 
 
 class _ReadSnapshot:
-    """One read transaction on the shared connection of a single SQLite store (#844).
+    """단일 SQLite 또는 판본 표를 설치한 PostgreSQL의 사전 수집 스냅숏(#844, #881).
 
     The preflight reads every source pack row in this transaction. A concurrent write that commits
     after the snapshot opens is not in the copy, and the copy has no half of such a write. The
@@ -696,6 +699,7 @@ class _ReadSnapshot:
         from opencrab.stores._single_file import is_single_file
 
         self.conn: Any = None
+        self.pg: Any = None
         self.incarnated = False
         if not is_single_file(sql, graph, docs, vector):
             return
@@ -717,8 +721,52 @@ class _ReadSnapshot:
             raise
         self.conn = conn
 
+    def pg_readers(self, stores: tuple[Any, ...], src: dict, pack_id: str) -> tuple[Any, ...]:
+        """공유 저장소를 바꾸지 않고 사전 수집용 사본만 같은 읽기 연결에 묶는다."""
+        sql, graph, docs, _vec = stores
+        if getattr(getattr(graph, "_dialect", None), "name", None) != "postgres":
+            return stores
+        from sqlalchemy import text
+
+        from opencrab.versions import pg_schema
+
+        self.pg = graph._engine.connect()
+        self.pg.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
+        schema = graph._schema
+        if not pg_schema.tables_present(self.pg, schema):
+            self.close()
+            return stores
+        if any(getattr(store, "_engine", None) is not graph._engine for store in stores) or docs._schema != schema:
+            raise _reject("version fork requires a single PostgreSQL store")
+        readers = tuple(copy.copy(store) for store in stores)
+        for store in readers:
+            store._pg_uow = self
+        current = get_pack(readers[0], pack_id)
+        if not current or any(current.get(k) != src.get(k) for k in ("status", "owner_id", "visibility")):
+            raise _RejectedError({"error": "pack not found", "pack_id": pack_id})
+        src.update(current)
+        row = self.pg.execute(text(
+            f"SELECT 1 FROM {pg_schema.quoted(schema)}.logical_targets WHERE pack_id = :p LIMIT 1"),  # noqa: S608
+            {"p": pack_id}).fetchone()
+        if row is not None:
+            raise vfork.VersionForkError("version_fork_unsupported", "the source pack has version rows")
+        if _after_snapshot_hook is not None:
+            _after_snapshot_hook()
+        return readers
+
+    @contextlib.contextmanager
+    def connection(self, *, write: bool = False):
+        if write or self.pg is None or not self.pg.in_transaction():
+            raise _reject("pack_fork needs an active read snapshot")
+        yield self.pg
+
     def close(self) -> bool:
         """End the snapshot. Returns False when the transaction ended before this call."""
+        if self.pg is not None:
+            conn, self.pg = self.pg, None
+            held = conn.in_transaction()
+            conn.close()
+            return held
         conn, self.conn = self.conn, None
         if conn is None:
             return True
@@ -777,6 +825,7 @@ def _fork_pack_inner(
 
     # #844: in a single SQLite store, every read below runs in one snapshot. The authorization above
     # read the registry through another connection, so the snapshot reads the source row again.
+    original_stores = sql, graph, docs, vector
     vcol: vfork.Collected | None = None
     if snapshot.conn is not None:
         row = snapshot.conn.execute(
@@ -793,6 +842,8 @@ def _fork_pack_inner(
         if vfork.current_count(snapshot.conn, src_pack_id) > FORK_MAX_VERSIONS:
             raise _reject(f"pack too large to fork: more than {FORK_MAX_VERSIONS} versions")
         vcol = vfork.collect(snapshot.conn, src_pack_id)
+    else:
+        sql, graph, docs, vector = snapshot.pg_readers(original_stores, src, src_pack_id)
 
     # ---------------- §5-1 step 4: CAP+1 reads, vector pre-count ----------------
     nodes = graph.export_nodes_scoped([src_pack_id], FORK_MAX_NODES + 1)
@@ -1500,6 +1551,7 @@ def _fork_pack_inner(
     # =====================================================================
     # §5-2 reservation (steps 9-12)
     # =====================================================================
+    sql, graph, docs, vector = original_stores
     owner_id = principal.user_id
     fork_title = title if title is not None else src.get("title")
     fork_description = description if description is not None else src.get("description")

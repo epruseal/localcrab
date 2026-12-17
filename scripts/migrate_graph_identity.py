@@ -214,12 +214,14 @@ def _store(args: argparse.Namespace) -> Any:
         raise ValueError("--pg-url or POSTGRES_URL is required for --backend pg")
     from sqlalchemy import create_engine
 
-    from opencrab.stores._pg_url import normalize_pg_url
+    from opencrab.stores._pg_url import normalize_pg_url, pg_connect_args
     from opencrab.stores.pg_graph_store import PGGraphStore
+    from opencrab.versions.pg_schema import reject_version_tables
 
-    return PGGraphStore(
-        create_engine(normalize_pg_url(args.pg_url)), schema=args.pg_schema
-    )
+    engine = create_engine(normalize_pg_url(args.pg_url), connect_args=pg_connect_args(args.pg_url))
+    # #808 10.4, #881: version rows own graph rows. This tool does not know them.
+    reject_version_tables(engine, args.pg_schema)
+    return PGGraphStore(engine, schema=args.pg_schema)
 
 
 def _json_value(value: Any) -> Any:
