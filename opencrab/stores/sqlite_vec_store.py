@@ -865,9 +865,20 @@ class SqliteVecStore(_SqliteConnMixin):
         query_text: str,
         n_results: int = 10,
         where: dict[str, Any] | None = None,
+        *,
+        version: Any = None,
     ) -> list[dict[str, Any]]:
         """Semantic KNN search. Returns dicts with keys id/document/metadata/
-        distance (cosine distance = 1 - cos), matching ChromaStore.query."""
+        distance (cosine distance = 1 - cos), matching ChromaStore.query.
+
+        ``version`` (#810 HS1) is an ``opencrab.versions.search.SourceJudge``
+        or None. With it, a revision row (id prefix ``vrev:``) must also pass
+        the acceptance condition and the space of its revision node, and any
+        other row must pass the metadata space test of ``version.spaces``.
+        ``where`` then carries the pack condition only. The extra test runs at
+        the place of the residual post-filter: the cut check and the exact
+        fallback (#739) see it, so an accepted row past the KNN cut is found.
+        """
         self._require_available()
         if n_results <= 0:
             return []
@@ -878,6 +889,16 @@ class SqliteVecStore(_SqliteConnMixin):
         # fully pushed down only if structurally pack-only AND the pack clause is
         # actually pushable (eq/$in). Otherwise a residual post-filter is needed.
         pack_only = _is_pack_only(where) and pack_values is not None
+        row_predicate: _RowPredicate | None = None
+        # #810 HS1 design 5.4 (second row): with no version in the scope the condition is the
+        # prefix test alone. A pack-only filter then keeps the KNN size and reads of a call
+        # without a version; a raced revision row is dropped and the cut check refills.
+        prefix_pack_only = False
+        if version is not None:
+            row_predicate = _RowPredicate(predicate, version)
+            prefix_pack_only = pack_only and row_predicate.prefix_only
+            predicate = row_predicate
+            pack_only = False
 
         # issue #147 §3.4(c): large-scope fallback. `pack_values` here can be
         # `readable_pack_ids(principal)` — every non-private pack in the
@@ -920,9 +941,11 @@ class SqliteVecStore(_SqliteConnMixin):
             and len(pack_values) > _PACK_KNN_MAX
         ):
             pack_scope = frozenset(pack_values)
-            scope_pack_only = pack_only
+            scope_pack_only = pack_only or prefix_pack_only
             pack_values = None
             pack_only = False
+            # The same coupling as pack_only above: one global KNN must not keep the size n.
+            prefix_pack_only = False
 
         # No filter / fully pushed-down pack filter → k = n_results is exact.
         # Residual (non-pack) post-filter → each KNN call reads up to vec0's k cap and
@@ -943,11 +966,20 @@ class SqliteVecStore(_SqliteConnMixin):
         # the exact path: one global KNN of `_VEC0_K_MAX` rows, the post-filter, and the
         # #739 fallback when the cut can drop a match. The fallback does not serve a
         # request above `_VEC0_K_MAX` rows or a table without the standard layout.
-        if predicate is None or pack_only:
+        if predicate is None or pack_only or prefix_pack_only:
             fetch_k = min(max(int(n_results), 1), _VEC0_K_MAX)
+        elif (row_predicate is not None and not row_predicate.spaces and not row_predicate.prefix_only
+              and pack_values is not None):
+            # #810 HS1: the version test alone on the per-pack exact path. The value only changes
+            # the cost: the cut check and the exact fallback keep the answer exact (design 6.1,
+            # M3). The large-scope path keeps the size of a call without a version: there the
+            # size is also the ANN candidate budget, and a smaller budget loses accepted rows.
+            fetch_k = _version_fetch_k(n_results)
         else:
             fetch_k = _VEC0_K_MAX
 
+        if row_predicate is not None:
+            row_predicate.judge.bind(self._conn)
         if snapshot_opened:
             conn = self._conn
             try:
@@ -957,18 +989,29 @@ class SqliteVecStore(_SqliteConnMixin):
                     qvec, pack_values, predicate, fetch_k, n_results,
                     pack_scope=pack_scope, scope_pack_only=scope_pack_only, allow_ann=True,
                 )
+                if row_predicate is not None:
+                    # #810 HS1: after the ANN cache reads and in the same snapshot (design 13).
+                    row_predicate.judge.finish(conn, rows)
             finally:
+                if row_predicate is not None:
+                    row_predicate.judge.seal()
                 conn.rollback()
         else:
             # This is five-file mode, or single-file mode inside an open transaction (no ANN there).
             # Five-file mode follows the same rule inside an open transaction (#705): a cache
             # built or stamped there could hold uncommitted rows, and a rollback does not lower
             # `total_changes`, so the fast freshness path would keep using that cache.
-            rows = self._select_query_mode(
-                qvec, pack_values, predicate, fetch_k, n_results,
-                pack_scope=pack_scope, scope_pack_only=scope_pack_only,
-                allow_ann=self._shared is None and not self._conn.in_transaction,
-            )
+            try:
+                rows = self._select_query_mode(
+                    qvec, pack_values, predicate, fetch_k, n_results,
+                    pack_scope=pack_scope, scope_pack_only=scope_pack_only,
+                    allow_ann=self._shared is None and not self._conn.in_transaction,
+                )
+                if row_predicate is not None:
+                    row_predicate.judge.finish(self._conn, rows)
+            finally:
+                if row_predicate is not None:
+                    row_predicate.judge.seal()
 
         return self._post_filter(rows, predicate, n_results)
 
@@ -981,7 +1024,7 @@ class SqliteVecStore(_SqliteConnMixin):
         """The first ``n_results`` rows that pass ``predicate``, in the order of ``rows``."""
         hits: list[dict[str, Any]] = []
         for row in rows:
-            if predicate is not None and not predicate(row["metadata"]):
+            if predicate is not None and not _matches(predicate, row["metadata"], row.get("id")):
                 continue
             hits.append(row)
             if len(hits) >= n_results:
@@ -1113,6 +1156,7 @@ class SqliteVecStore(_SqliteConnMixin):
         watch = predicate is not None and not self._conn.in_transaction
         before = self._data_version() if watch else None
         first, calls = self._exact_knn(qvec, fetch_k, packs)
+        _prefetch(predicate, first)
         missed = self._may_have_missed(first, calls, predicate, fetch_k, n_results)
         if not watch:
             return self._exact_fallback(qvec, predicate, n_results, first, packs) if missed else first
@@ -1122,6 +1166,7 @@ class SqliteVecStore(_SqliteConnMixin):
                 if attempt:
                     before = self._data_version()
                     rows, calls = self._exact_knn(qvec, fetch_k, packs)
+                    _prefetch(predicate, rows)
                     missed = self._may_have_missed(rows, calls, predicate, fetch_k, n_results)
                 answer = self._exact_fallback(qvec, predicate, n_results, rows, packs) if missed else rows
                 # A repeated attempt whose fallback gave no exact answer does not serve the
@@ -1202,7 +1247,7 @@ class SqliteVecStore(_SqliteConnMixin):
             return False
         hits = 0
         for row in rows:
-            if predicate(row["metadata"]):
+            if _matches(predicate, row["metadata"], row.get("id")):
                 hits += 1
                 if hits >= n_results:
                     return row["distance"] > min(cut)
@@ -1292,6 +1337,10 @@ class SqliteVecStore(_SqliteConnMixin):
             return None
         partition_column, metadata_column = layout
         scope = None if partitions is None else set(partitions)
+        if isinstance(predicate, _RowPredicate):
+            # #810 HS1: the walk below reads every row, so the revision decisions come from the
+            # set form once (design 5.3), not from one statement per block.
+            predicate.judge.load_all()
         ids: list[str] = []
         cursor = conn.execute(
             f"SELECT r.id, c.{partition_column}, a.{metadata_column}"  # noqa: S608
@@ -1305,7 +1354,7 @@ class SqliteVecStore(_SqliteConnMixin):
                 if scope is not None and partition not in scope:
                     continue
                 try:
-                    matches = predicate(json.loads(raw) if raw else {})
+                    matches = _matches(predicate, json.loads(raw) if raw else {}, node_id)
                 except Exception:
                     if distances is None:
                         try:
@@ -1978,10 +2027,14 @@ class SqliteVecStore(_SqliteConnMixin):
         if cache.packs is None or cache.pack_names is None:
             raise RuntimeError("the ANN cache has no partition values")
         budget = max(int(budget), 1)
+        # #810 HS1: a prefix-only row predicate (no version in the scope) keeps the pack-only
+        # path. Its pack test is the base predicate, and revision ids leave the block below.
+        prefix_only = isinstance(predicate, _RowPredicate) and predicate.prefix_only
+        pack_test = predicate.base if isinstance(predicate, _RowPredicate) else predicate
         keep = np.fromiter(
             (
                 value in pack_scope
-                and (not pack_only or predicate is None or predicate({"pack_id": value}))
+                and (not pack_only or pack_test is None or pack_test({"pack_id": value}))
                 for value in cache.pack_names
             ),
             dtype=bool,
@@ -1993,8 +2046,14 @@ class SqliteVecStore(_SqliteConnMixin):
             block, rest = scoped[part[:budget]], scoped[part[budget:]]
         else:
             block, rest = scoped, scoped[:0]
+        if pack_only and prefix_only:
+            return np.array([i for i in block.tolist() if not str(cache.ids[i]).startswith("vrev:")],
+                            dtype=np.int64)
         if pack_only or predicate is None:
             return block
+        if isinstance(predicate, _RowPredicate):
+            # #810 HS1: the set form of the scope's accepted revision rows (design 6.1).
+            predicate.judge.load_all()
         if cache.meta_column is None:
             raise RuntimeError("the ANN cache has no metadata column")
         matched: list[int] = []
@@ -2049,7 +2108,8 @@ class SqliteVecStore(_SqliteConnMixin):
         return [
             index
             for index, rowid in zip(block.tolist(), rowids)
-            if rowid in metadata and predicate(_decode_metadata(metadata[rowid]))
+            if rowid in metadata
+            and _matches(predicate, _decode_metadata(metadata[rowid]), cache.ids[index])
         ]
 
     def _ann_hamming(self, cache: _AnnCache, qvec: list[float]) -> Any:
@@ -2263,6 +2323,63 @@ class SqliteVecStore(_SqliteConnMixin):
 # where-clause parity helpers (replicate Chroma `where` semantics in Python;
 # pack_id reads an absent or None value as the empty owner, see _read_field)
 # ---------------------------------------------------------------------------
+
+
+# #810 HS1: KNN rows per call of the per-pack exact path when the filter is the version test
+# alone (no space filter). The value changes only the cost; the cut check and the exact
+# fallback keep the answer exact. The large-scope path does not use it (see ``query``).
+# The #842 M3 measurement chose it: with up to 10 versions per article, 16 times n kept
+# every call off the exact fallback, and the fallback is the slow part.
+_VERSION_FETCH_MULT = 16
+
+
+def _version_fetch_k(n_results: int) -> int:
+    n = max(int(n_results), 1)
+    return min(max(n * _VERSION_FETCH_MULT, n + 16), _VEC0_K_MAX)
+
+
+class _RowPredicate:
+    """A filter that reads the row id as well as the metadata (#810 HS1).
+
+    base is the metadata predicate of where (the pack condition) or None.
+    judge is an opencrab.versions.search.SourceJudge. A revision row (id
+    prefix vrev:) passes when it passes base and the judge accepts it. Any
+    other row passes when it passes base and, with judge.spaces, its
+    metadata space is one of them. Call sites use _matches.
+    """
+
+    def __init__(self, base: Callable[[dict[str, Any]], bool] | None, judge: Any) -> None:
+        self.base = base
+        self.judge = judge
+        self.spaces = list(judge.spaces) if judge.spaces else None
+        self._space = _build_predicate({"space": {"$in": self.spaces}}) if self.spaces else None
+        # No version in the scope and no space filter: the row test is the id prefix alone
+        # (design 5.4, second row).
+        scope = getattr(judge, "scope", None)
+        self.prefix_only = self.spaces is None and scope is not None and not scope.present
+
+    def __call__(self, meta: dict[str, Any]) -> bool:
+        raise TypeError("a row predicate needs the row id; use _matches")
+
+    def row(self, meta: dict[str, Any], row_id: Any) -> bool:
+        if self.base is not None and not self.base(meta):
+            return False
+        if isinstance(row_id, str) and row_id.startswith("vrev:"):
+            return bool(self.judge.accepts(row_id))
+        return self._space is None or self._space(meta)
+
+
+def _matches(predicate: Callable[[dict[str, Any]], bool], meta: dict[str, Any], row_id: Any) -> bool:
+    """Apply predicate to one row. A _RowPredicate also reads the row id."""
+    if isinstance(predicate, _RowPredicate):
+        return predicate.row(meta, row_id)
+    return predicate(meta)
+
+
+def _prefetch(predicate: Any, rows: list[dict[str, Any]]) -> None:
+    """Decide the revision rows of rows in one statement before a walk reads them."""
+    if isinstance(predicate, _RowPredicate):
+        predicate.judge.prefetch(row.get("id") for row in rows)
 
 
 def _extract_pack_values(where: dict[str, Any] | None) -> list[str] | None:

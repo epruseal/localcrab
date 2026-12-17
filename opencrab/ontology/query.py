@@ -35,6 +35,9 @@ from opencrab.stores._source_integrity import validate_source_row_payload
 from opencrab.stores.chroma_store import ChromaStore
 from opencrab.stores.neo4j_store import Neo4jStore
 from opencrab.stores.resilient_embedding import fallback_trace
+from opencrab.versions.search import DEGRADED_WARNING as _VERSION_DEGRADED_WARNING
+from opencrab.versions.search import PREFIX as _REVISION_PREFIX
+from opencrab.versions.search import VersionEpochMismatchError, is_revision
 
 logger = logging.getLogger(__name__)
 
@@ -152,9 +155,14 @@ class QueryResult:
     source_chars: int | None = field(default=None, repr=False)
     folded_members: list[QueryResult] = field(default_factory=list, repr=False)
     source_id: str | None = field(default=None, repr=False)
+    # #810 HS1: the version block of a revision result (design 8.2) and the arrival
+    # interpretations of a node that a revision anchor reached (design 6.5). Both stay
+    # None outside a version store, and to_dict() then has the same keys as before.
+    version: dict[str, Any] | None = None
+    arrivals: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "source": self.source,
             "node_id": self.node_id,
             "score": self.score,
@@ -163,6 +171,11 @@ class QueryResult:
             "graph_context": self.graph_context,
             "raw_score": self.raw_score,
         }
+        if self.version is not None:
+            out["version"] = self.version
+        if self.arrivals is not None:
+            out["arrivals"] = self.arrivals
+        return out
 
     def to_cap_item(self) -> dict[str, Any]:
         """Build the private item consumed by the result cap.
@@ -275,6 +288,30 @@ class Bm25CacheState:
 _VECTOR_LIMIT_MAX = 80
 _VECTOR_OVERFETCH = 4
 _VECTOR_FETCH_MAX = _VECTOR_LIMIT_MAX * _VECTOR_OVERFETCH
+
+
+def _memory_exclusion(version: Any) -> dict[str, Any]:
+    """#810 HS1: the memory BM25 index drops revision hits before the cut in a version store."""
+    return {"exclude_prefix": _REVISION_PREFIX} if version is not None else {}
+
+
+def _degraded(version: Any) -> list[str]:
+    """#810 HS1 (H-04a): the leg degraded warning when the scope has versions."""
+    return [_VERSION_DEGRADED_WARNING] if version is not None and version.present else []
+
+
+def _merge_keys(version: Any, hits: list[dict[str, Any]]) -> Any:
+    """#810 HS1 (design 7.1): the merge key function of one leg result.
+
+    Outside a version store the key is the hit's ``node_id`` as before. In a
+    version store a revision source row maps to its revision id through
+    ``content_sources``, and any other row whose metadata ``node_id`` has a
+    reserved prefix keeps its own row id.
+    """
+    if version is None:
+        return lambda h: h.get("node_id")
+    content = version.content_ids(h.get("source_id") for h in hits)
+    return lambda h: version.merge_key(h.get("source_id"), h.get("node_id"), content)
 
 
 def _vector_request_size(limit: int, *, overfetch: bool) -> int:
@@ -1011,12 +1048,17 @@ class HybridQuery:
         limit: int,
         pack_ids: list[str],
         per_pack: bool,
+        version: Any = None,
     ) -> tuple[Any, list[str]] | None:
         """Run one DB node index search; ``None`` means use the memory path."""
         try:
             result = ds.node_bm25_search(
-                question, pack_ids=pack_ids, spaces=spaces, limit=limit, per_pack=per_pack
+                question, pack_ids=pack_ids, spaces=spaces, limit=limit, per_pack=per_pack,
+                **({"version": version} if version is not None else {}),
             )
+        except VersionEpochMismatchError:
+            # #810 HS1 (design 13): the whole call ends with epoch_mismatch.
+            raise
         except Exception as exc:  # noqa: BLE001 -- reported as a coverage warning
             from opencrab.stores._node_bm25_sqlite import UNAVAILABLE_WARNING, IndexIntegrityError
 
@@ -1145,6 +1187,7 @@ class HybridQuery:
         use_bm25: bool = True,
         use_rerank: bool = True,
         use_fts: bool = True,
+        version: Any = None,
     ) -> QueryOutcome:
         """
         Execute a hybrid query: vector + BM25 + graph expansion, then rerank.
@@ -1195,8 +1238,18 @@ class HybridQuery:
         and FTS hits in the returned results. That step can also add a
         ``fusion:`` warning. The rules are in docs/ARCHITECTURE.md, "결합
         결과의 레그 상위".
+
+        ``version`` (#810 HS1) is the ``VersionScope`` that the entry resolved
+        once for this call, or None outside a version store. Every leg gets the
+        same coordinates. Revision results carry a ``version`` block, and nodes
+        that a revision anchor reached carry ``arrivals``. A leg snapshot with
+        another record line raises ``VersionEpochMismatchError`` for the whole call.
         """
         result_lists: list[list[dict[str, Any]]] = []
+        # #810 HS1: pass the scope to a leg only when it exists, so a leg that a
+        # test or a caller replaced keeps its old signature outside a version store.
+        vkw: dict[str, Any] = {"version": version} if version is not None else {}
+        arrivals_by_node: dict[str, list[dict[str, Any]]] = {}
         include_unpackaged = False
         profile = _profile_for_query(question, limit, graph_depth)
         # A locator is private proof of a source row inside the caller's full
@@ -1270,7 +1323,7 @@ class HybridQuery:
             vector_hits = self._vector_search(
                 question, spaces, profile.vector_limit,
                 pack_ids=pack_ids, include_unpackaged=include_unpackaged,
-                warnings=warnings,
+                warnings=warnings, **vkw,
             )
         if vector_hits and embed_trace.last_from_fallback:
             warnings.append(_EMBED_FALLBACK_WARNING)
@@ -1292,7 +1345,7 @@ class HybridQuery:
         if use_bm25 and self._doc_store is not None:
             bm25_hits, bm25_warnings = self._bm25_search_with_warnings(
                 question, spaces, profile.bm25_limit,
-                pack_ids=pack_ids, include_unpackaged=include_unpackaged,
+                pack_ids=pack_ids, include_unpackaged=include_unpackaged, **vkw,
             )
             warnings.extend(bm25_warnings)
             if bm25_hits:
@@ -1303,7 +1356,7 @@ class HybridQuery:
         if use_fts:
             fts_hits = self._fts_search(
                 question, spaces, profile.bm25_limit,
-                pack_ids=pack_ids, include_unpackaged=include_unpackaged,
+                pack_ids=pack_ids, include_unpackaged=include_unpackaged, **vkw,
             )
             if fts_hits:
                 fts_hits = [
@@ -1325,6 +1378,7 @@ class HybridQuery:
                 anchor_ids, profile.graph_depth, profile.graph_limit,
                 pack_ids=pack_ids, include_unpackaged=include_unpackaged,
                 spaces=spaces, max_anchors=profile.max_expand_anchors,
+                **({"version": version, "arrivals": arrivals_by_node} if version is not None else {}),
             )
             if graph_results:
                 result_lists.append([r.to_dict() for r in graph_results])
@@ -1422,6 +1476,15 @@ class HybridQuery:
         if rerank_cap is not None:
             merged = merged[:rerank_cap]
 
+        # #810 HS1 (design 8.2): one version block per revision result of the returned
+        # window, folded members included. The cost is bound by the returned results.
+        blocks: dict[str, dict[str, Any]] = {}
+        if version is not None and version.present:
+            shown = merged[:limit] if limit >= 0 else merged
+            ids = [item.get("node_id") for item in shown]
+            ids += [m.get("node_id") for item in shown for m in (item.get(_FOLDED_MEMBERS) or [])]
+            blocks = version.blocks(i for i in ids if is_revision(i))
+
         def to_result(item: dict[str, Any]) -> QueryResult:
             metadata = dict(item.get("metadata") or {})
             if "pack_id" not in metadata:
@@ -1461,6 +1524,8 @@ class HybridQuery:
                 source_chars=source_chars,
                 folded_members=member_results,
                 source_id=item.get("source_id"),
+                version=blocks.get(item.get("node_id")) if blocks else None,
+                arrivals=arrivals_by_node.get(item.get("node_id")) if arrivals_by_node else None,
             )
 
         # Convert back to QueryResult
@@ -1563,33 +1628,43 @@ class HybridQuery:
         *,
         pack_ids: list[str],
         include_unpackaged: bool = False,
+        version: Any = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
-        """Search and diagnose one captured immutable BM25 state."""
+        """Search and diagnose one captured immutable BM25 state.
+
+        #810 HS1 (design 6.3, H-04a): with a version scope the memory path drops
+        every revision hit before the cut, and with versions in the scope it adds
+        one leg degraded warning. The DB node index applies the acceptance
+        condition itself.
+        """
         if not pack_ids:
             return [], []
         ds = self._node_index_store()
         if ds is not None:
-            found = self._node_index_search(ds, question, spaces, limit, pack_ids, False)
+            found = self._node_index_search(ds, question, spaces, limit, pack_ids, False, version)
             if found is not None:
                 return found
         self._memory_path_entered()
+        exclude = _memory_exclusion(version)
+        degraded = _degraded(version)
         try:
             state = self._bm25_acquire_state()
             if state is None:
-                return [], []
+                return [], degraded
             hits = state.index.search(
                 question,
                 spaces=spaces,
                 limit=limit,
                 pack_ids=pack_ids,
                 include_unpackaged=include_unpackaged,
+                **exclude,
             )
             for hit in hits:
                 hit["source"] = "bm25"
-            return hits, self._coverage_warnings(state, pack_ids)
+            return hits, self._coverage_warnings(state, pack_ids) + degraded
         except Exception as exc:
             logger.warning("BM25 search error: %s", exc)
-            return [], []
+            return [], degraded
 
     def _bm25_search_per_pack(
         self,
@@ -1598,6 +1673,7 @@ class HybridQuery:
         limit: int,
         *,
         pack_ids: list[str],
+        version: Any = None,
     ) -> dict[str, list[dict[str, Any]]] | None:
         """#411: per-pack top-``limit`` BM25 hits on ONE pinned cache state.
 
@@ -1615,7 +1691,8 @@ class HybridQuery:
         no state exists, or a per-pack search raised.
         """
         return self._bm25_search_per_pack_with_warnings(
-            question, spaces, limit, pack_ids=pack_ids
+            question, spaces, limit, pack_ids=pack_ids,
+            **({"version": version} if version is not None else {}),
         )[0]
 
     @observed("selection.batch_bm25")
@@ -1626,6 +1703,7 @@ class HybridQuery:
         limit: int,
         *,
         pack_ids: list[str],
+        version: Any = None,
     ) -> tuple[dict[str, list[dict[str, Any]]] | None, list[str]]:
         """``_bm25_search_per_pack`` plus the coverage warnings of that probe.
 
@@ -1638,19 +1716,21 @@ class HybridQuery:
             return {}, []
         ds = self._node_index_store()
         if ds is not None:
-            found = self._node_index_search(ds, question, spaces, limit, pack_ids, True)
+            found = self._node_index_search(ds, question, spaces, limit, pack_ids, True, version)
             if found is not None:
                 hits, warnings = found
                 return {pid: hits.get(pid, []) for pid in pack_ids}, warnings
         self._memory_path_entered()
+        exclude = _memory_exclusion(version)
+        degraded = _degraded(version)
         try:
             state = self._bm25_acquire_state()
             if state is None:
-                return None, []
+                return None, degraded
             # #781: one call scores every pack with the statistics of all of them,
             # as the DB node index does in per-pack mode.
             found = state.index.search_per_pack(
-                question, spaces=spaces, limit=limit, pack_ids=pack_ids
+                question, spaces=spaces, limit=limit, pack_ids=pack_ids, **exclude
             )
             out: dict[str, list[dict[str, Any]]] = {}
             for pid in pack_ids:
@@ -1658,10 +1738,10 @@ class HybridQuery:
                 for hit in hits:
                     hit["source"] = "bm25"
                 out[pid] = hits
-            return out, self._coverage_warnings(state, pack_ids)
+            return out, self._coverage_warnings(state, pack_ids) + degraded
         except Exception as exc:
             logger.warning("BM25 per-pack search error: %s", exc)
-            return None, []
+            return None, degraded
 
     @observed("query.bm25")
     def _bm25_search_with_warnings(
@@ -1672,6 +1752,7 @@ class HybridQuery:
         *,
         pack_ids: list[str],
         include_unpackaged: bool = False,
+        version: Any = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """Return BM25 hits and coverage warnings for one cache generation."""
         override = self.__dict__.get("_bm25_search")
@@ -1689,6 +1770,7 @@ class HybridQuery:
             limit,
             pack_ids=pack_ids,
             include_unpackaged=include_unpackaged,
+            version=version,
         )
 
     def _bm25_search(
@@ -1699,6 +1781,7 @@ class HybridQuery:
         *,
         pack_ids: list[str],
         include_unpackaged: bool = False,
+        version: Any = None,
     ) -> list[dict[str, Any]]:
         """Return BM25 hits with the existing private hit-list contract."""
         hits, _warnings = self._bm25_search_state(
@@ -1707,6 +1790,7 @@ class HybridQuery:
             limit,
             pack_ids=pack_ids,
             include_unpackaged=include_unpackaged,
+            version=version,
         )
         return hits
 
@@ -1719,6 +1803,7 @@ class HybridQuery:
         *,
         pack_ids: list[str],
         include_unpackaged: bool = False,
+        version: Any = None,
     ) -> list[dict[str, Any]]:
         """FTS5 키워드 검색 레그(본문 다중어/약어/표준번호 정확매칭).
 
@@ -1742,16 +1827,20 @@ class HybridQuery:
                 include_unpackaged=include_unpackaged,
                 limit=limit,
                 spaces=spaces,
+                **({"version": version} if version is not None else {}),
             )
+        except VersionEpochMismatchError:
+            raise
         except Exception as exc:
             logger.warning("FTS keyword search error: %s", exc)
             return []
+        key = _merge_keys(version, hits)
         out: list[dict[str, Any]] = []
         for h in hits:
             out.append({
                 "source": "keyword",
                 "source_id": h.get("source_id"),
-                "node_id": h.get("node_id"),
+                "node_id": key(h),
                 "score": h.get("score", 0.0),
                 "text": h.get("text"),
                 "metadata": h.get("metadata") or {},
@@ -1766,6 +1855,7 @@ class HybridQuery:
         limit: int,
         *,
         pack_ids: list[str],
+        version: Any = None,
     ) -> dict[str, list[dict[str, Any]]] | None:
         """#437: per-pack top-``limit`` FTS hits in one doc-store call.
 
@@ -1783,19 +1873,23 @@ class HybridQuery:
             return {}
         try:
             raw = per_pack(
-                question, pack_ids=pack_ids, per_pack_limit=limit, spaces=spaces
+                question, pack_ids=pack_ids, per_pack_limit=limit, spaces=spaces,
+                **({"version": version} if version is not None else {}),
             )
+        except VersionEpochMismatchError:
+            raise
         except Exception as exc:
             logger.warning("FTS per-pack keyword search error: %s", exc)
             return None
         if not isinstance(raw, dict):
             return None
+        key = _merge_keys(version, [h for hits in raw.values() for h in hits])
         return {
             pid: [
                 {
                     "source": "keyword",
                     "source_id": h.get("source_id"),
-                    "node_id": h.get("node_id"),
+                    "node_id": key(h),
                     "score": h.get("score", 0.0),
                     "text": h.get("text"),
                     "metadata": h.get("metadata") or {},
@@ -1871,12 +1965,17 @@ class HybridQuery:
         pack_ids: list[str],
         include_unpackaged: bool = False,
         warnings: list[str] | None = None,
+        version: Any = None,
     ) -> list[QueryResult]:
         """벡터 검색을 실행하고 예외 재시도에서도 팩 조건을 유지한다.
 
         재시도는 팩 조건만 저장소에 전달하고 팩과 space를 사후 검사한다.
         첫 조회가 실패하면 요청별 warnings에 불완전 가능성을 남긴다.
         include_unpackaged의 기존 사후 필터 경로는 그대로 둔다.
+
+        #810 HS1: ``version``이 있으면 space 조건을 ``where``에서 빼고 판본 판정과 함께
+        저장소 인자로 넘긴다. 재시도 조회도 같은 좌표의 판정을 받는다. 재시도의 메타데이터
+        ``space`` 사후 필터는 개정본이 아닌 행에만 건다(6.1절).
         """
         if not self._chroma.available:
             logger.debug("ChromaDB unavailable, skipping vector search.")
@@ -1884,13 +1983,19 @@ class HybridQuery:
         if not pack_ids:
             return []
 
+        def store_kw() -> dict[str, Any]:
+            if version is None:
+                return {}
+            return {"version": version.source_judge(pack_ids, spaces)}
+
         try:
             use_post_filter = bool(pack_ids) and include_unpackaged
+            where_spaces = None if version is not None else spaces
             if use_post_filter:
-                where = _build_chroma_where(spaces=spaces, pack_ids=None)
+                where = _build_chroma_where(spaces=where_spaces, pack_ids=None)
                 effective_pack_filter: list[str] | None = list(pack_ids) if pack_ids else None
             else:
-                where = _build_chroma_where(spaces=spaces, pack_ids=pack_ids)
+                where = _build_chroma_where(spaces=where_spaces, pack_ids=pack_ids)
                 effective_pack_filter = None
 
             fallback_spaces: set[str] | None = None
@@ -1900,7 +2005,10 @@ class HybridQuery:
                     query_text=question,
                     n_results=n_results,
                     where=where,
+                    **store_kw(),
                 )
+            except VersionEpochMismatchError:
+                raise
             except Exception as exc:
                 # 제한 창 뒤의 사후 필터는 정답을 놓칠 수 있으므로 팩 조건은 유지한다.
                 logger.warning("Chroma where filter rejected (%s); using scoped fallback.", exc)
@@ -1916,13 +2024,15 @@ class HybridQuery:
                     # because the post filter request is already overfetched (#53).
                     n_results=_vector_request_size(limit, overfetch=True),
                     where=fallback_where,
+                    **store_kw(),
                 )
                 effective_pack_filter = list(pack_ids) if pack_ids else None
 
+            key = _merge_keys(version, [{"source_id": h.get("id")} for h in hits] if version is not None else [])
             results: list[QueryResult] = []
             for hit in hits:
                 meta = hit.get("metadata") or {}
-                if fallback_spaces is not None:
+                if fallback_spaces is not None and not (version is not None and is_revision(hit.get("id"))):
                     space = meta.get("space")
                     if not isinstance(space, str) or space not in fallback_spaces:
                         continue
@@ -1943,7 +2053,8 @@ class HybridQuery:
                 results.append(
                     QueryResult(
                         source="vector",
-                        node_id=meta.get("node_id") or hit.get("id"),
+                        node_id=(key({"source_id": hit.get("id"), "node_id": meta.get("node_id")})
+                                 if version is not None else meta.get("node_id") or hit.get("id")),
                         score=score,
                         text=hit.get("document"),
                         metadata=meta,
@@ -1951,7 +2062,7 @@ class HybridQuery:
                     )
                 )
             return results
-        except (MemoryError, RecursionError):
+        except (MemoryError, RecursionError, VersionEpochMismatchError):
             # #147 §3.4(c): a scope-sized blow-up must not be absorbed as
             # "no results". The vector leg receives the caller's whole
             # readable scope now, so an oversized query fails loudly rather
@@ -1973,8 +2084,16 @@ class HybridQuery:
         include_unpackaged: bool = False,
         spaces: list[str] | None = None,
         max_anchors: int | None = None,
+        version: Any = None,
+        arrivals: dict[str, list[dict[str, Any]]] | None = None,
     ) -> list[QueryResult]:
         """Expand graph neighbourhood from anchor node IDs.
+
+        #810 HS1 (design 6.5): with ``version``, a revision anchor expands one
+        step over its content edges with the call's coordinates. A pinned
+        revision arrival must pass the acceptance condition. The arrival
+        interpretations go to ``arrivals`` (keyed by node id) for every arrival,
+        separately from the ``seen`` rule.
 
         The method expands at most ``max_anchors`` anchors. The default is 3
         for depth > 1 (multi-hop) and 5 otherwise, which keeps result sets
@@ -2002,7 +2121,11 @@ class HybridQuery:
             max_anchors = 3 if depth > 1 else 5
         hop_decay = 0.85 ** (depth - 1)
 
+        revision_anchors: list[str] = []
         for anchor_id in anchor_ids[:max_anchors]:
+            if version is not None and is_revision(anchor_id):
+                revision_anchors.append(anchor_id)
+                continue
             try:
                 # pack_ids/include_unpackaged stay conditional (pre-existing
                 # pattern, out of #52's scope — see #54 for why conditional
@@ -2067,6 +2190,40 @@ class HybridQuery:
                         )
             except Exception as exc:
                 logger.debug("Graph expand error for anchor %s: %s", anchor_id, exc)
+
+        if revision_anchors:
+            found, table = version.expand(revision_anchors, packs=list(pack_ids), spaces=spaces, limit=limit)
+            if arrivals is not None:
+                for node_id, rows in table.items():
+                    arrivals.setdefault(node_id, []).extend(rows)
+            for entry in found:
+                edge = entry["edge"]
+                nid = edge["to_id"]
+                if nid in seen:
+                    continue
+                seen.add(nid)
+                rel_type = edge["relation"]
+                context = {
+                    "anchor_id": entry["anchor_id"],
+                    "labels": [entry["node_type"]],
+                    "relation_type": rel_type,
+                    "relationship_types": None,
+                    "depth": 1,
+                    "edge_endpoints": {"from_id": edge["content_id"], "to_id": nid},
+                }
+                if edge["arrival"] == "revision":
+                    context.update({k: edge[k] for k in ("pinned", "version_ref", "in_period",
+                                                          "in_period_reason", "content_current")})
+                expanded.append(
+                    QueryResult(
+                        source="graph",
+                        node_id=nid,
+                        score=_EDGE_WEIGHTS.get(str(rel_type).upper(), _DEFAULT_EDGE_SCORE),
+                        text=_property_text(entry["props"], rel_type),
+                        metadata=entry["props"],
+                        graph_context=context,
+                    )
+                )
 
         return expanded
 
@@ -2148,9 +2305,14 @@ class HybridQuery:
         pack_ids: list[str],
         spaces: list[str] | None = None,
         limit: int = 10,
+        version: Any = None,
     ) -> list[dict[str, Any]]:
         """
         Simple keyword search in the Neo4j graph using CONTAINS.
+
+        ``version`` (#810 HS1, design 6.7) applies the call's acceptance
+        condition to revision nodes before ``LIMIT``. Only SQL graph stores get
+        a version scope.
 
         Parameters
         ----------
@@ -2191,7 +2353,8 @@ class HybridQuery:
         from opencrab.stores.pg_graph_store import PGGraphStore  # noqa: PLC0415
         if isinstance(self._neo4j, (LocalGraphStore, KuzuGraphStore, PGGraphStore)):
             rows = self._neo4j.search_nodes(
-                keyword, pack_ids=pack_ids, spaces=spaces, limit=limit
+                keyword, pack_ids=pack_ids, spaces=spaces, limit=limit,
+                **({"version": version} if version is not None else {}),
             )
             return [
                 {

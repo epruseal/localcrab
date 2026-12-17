@@ -255,6 +255,7 @@ class BM25Index:
         *,
         pack_ids: list[str],
         include_unpackaged: bool = False,
+        exclude_prefix: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Return top-k nodes ranked by BM25 score.
@@ -284,8 +285,14 @@ class BM25Index:
             IGNORED (#147). Kept for signature compatibility. Data belonging
             to no pack is outside every read scope (#143 invariant 5), so
             passing True does not surface legacy rows.
+        exclude_prefix:
+            #810 HS1 (design 6.3): documents whose node id starts with this
+            prefix are not candidates. They still count in the statistics. The
+            cut comes after the exclusion, so an excluded document never takes
+            the place of another hit.
         """
-        return [self._hit(i, score) for i, score, _pid in self._scored(query, spaces, pack_ids)[:limit]]
+        scored = self._scored(query, spaces, pack_ids, exclude_prefix)
+        return [self._hit(i, score) for i, score, _pid in scored[:limit]]
 
     def search_per_pack(
         self,
@@ -294,6 +301,7 @@ class BM25Index:
         limit: int = 10,
         *,
         pack_ids: list[str],
+        exclude_prefix: str | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """Return the top ``limit`` hits of each requested pack (#781).
 
@@ -303,7 +311,7 @@ class BM25Index:
         pack's list as ``search`` slices its one list.
         """
         groups: dict[str, list[tuple[int, float]]] = {}
-        for i, score, pid in self._scored(query, spaces, pack_ids):
+        for i, score, pid in self._scored(query, spaces, pack_ids, exclude_prefix):
             groups.setdefault(pid, []).append((i, score))
         out: dict[str, list[dict[str, Any]]] = {}
         for pid, scored in groups.items():
@@ -313,7 +321,8 @@ class BM25Index:
         return out
 
     def _scored(
-        self, query: str, spaces: list[str] | None, pack_ids: list[str]
+        self, query: str, spaces: list[str] | None, pack_ids: list[str],
+        exclude_prefix: str | None = None,
     ) -> list[tuple[int, float, str]]:
         """``(position, score, pack)`` of each match, best first, ties by position."""
         q_tokens = _tokenize(query)
@@ -354,6 +363,8 @@ class BM25Index:
                 df.update(tf.keys())
                 # Space filter
                 if tf and not (spaces and doc.get("space") not in spaces):
+                    if exclude_prefix is not None and str(doc.get("node_id") or "").startswith(exclude_prefix):
+                        continue
                     candidates.append((i, pack_id, tf, len(toks)))
 
         if not n_docs:

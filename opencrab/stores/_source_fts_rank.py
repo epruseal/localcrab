@@ -32,6 +32,7 @@ import numpy as np
 
 from opencrab.stores._fts_rowid_guard import size_total, varint
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS
+from opencrab.versions.judge import RESERVED_REVISION_PREFIX as REVISION_PREFIX
 
 # FTS5 bm25() constants (sqlite fts5_aux.c, fts5Bm25Function).
 K1 = 1.2
@@ -61,12 +62,19 @@ class Scope:
     is a SQL condition on ``s.metadata`` with the parameters in ``params``
     (``None`` keeps every row). ``key`` is the sorted requested pack set without
     duplicates and empty values. A row is in scope when its pack id is in ``key``.
+
+    #842: ``exclude_revisions`` says that ``space_cond`` is ``other_cond`` plus the test
+    that the source id does not start with ``REVISION_PREFIX``. With a scope cache the
+    rank then applies ``other_cond`` in SQL and drops the revision rows with a cached
+    rowid set of the snapshot generation. Without a cache it runs ``space_cond`` as it is.
     """
 
     pack_expr: str
     params: dict[str, Any]
     space_cond: str | None
     key: tuple[str, ...]
+    other_cond: str | None = None
+    exclude_revisions: bool = False
 
 
 @dataclass(frozen=True)
@@ -128,8 +136,9 @@ _EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), ())
 class ScopeCache:
     """In-process cache of ``ScopeRows`` for one database version.
 
-    Keys: ``("all", pack_expr)`` holds every row with a source, and
-    ``("rows", key)`` holds the rows of one requested pack set.
+    Keys: ``("all", pack_expr)`` holds every row with a source,
+    ``("rows", key)`` holds the rows of one requested pack set, and
+    ``("revisions",)`` holds the sorted rowids of revision sources (#842).
 
     One cache per store. A value is valid only for the version token that the
     store read before its snapshot and confirmed after the first read in it
@@ -345,6 +354,19 @@ def _space_filter(conn: sqlite3.Connection, scope: Scope, rowids: np.ndarray) ->
     return np.isin(rowids, kept)
 
 
+def _revision_rows(conn: sqlite3.Connection) -> np.ndarray:
+    """The sorted FTS rowids whose source id starts with ``REVISION_PREFIX`` (#842).
+
+    The test is the SQL prefix test of the version scope (``substr`` on the text), so it
+    keeps the same rows as ``space_cond``. One scan per snapshot generation.
+    """
+    n = len(REVISION_PREFIX)
+    return np.fromiter((r[0] for r in conn.execute(
+        f"SELECT id FROM {CONTENT} WHERE substr(c0, 1, {n}) = :prefix ORDER BY id",
+        {"prefix": REVISION_PREFIX},
+    )), dtype=np.int64)
+
+
 def _cached(cache: _Bound | None, key: tuple, build: Callable[[], Any]) -> Any:
     found = cache.get(key) if cache is not None else None
     if found is None:
@@ -414,7 +436,16 @@ def rank(
         found[phrase] = (where, counts)
 
     candidates = np.unique(np.concatenate([w for w, _c in found.values()]))
-    if scope.space_cond is not None:
+    if scope.exclude_revisions and cache is not None:
+        # #842: the version scope has no version (prefix test only). The revision rows
+        # come from the cache of this snapshot generation instead of one SQL per call.
+        if scope.other_cond is not None:
+            other = Scope(scope.pack_expr, scope.params, scope.other_cond, scope.key)
+            candidates = candidates[_space_filter(conn, other, in_scope.rowids[candidates])]
+        revisions = _cached(cache, ("revisions",), lambda: _revision_rows(conn))
+        if len(revisions) and len(candidates):
+            candidates = candidates[~np.isin(in_scope.rowids[candidates], revisions)]
+    elif scope.space_cond is not None:
         candidates = candidates[_space_filter(conn, scope, in_scope.rowids[candidates])]
     if not len(candidates):
         return _EMPTY

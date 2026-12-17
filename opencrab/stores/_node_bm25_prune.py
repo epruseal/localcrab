@@ -189,6 +189,7 @@ def select(
     node_columns: str,
     stats: dict[str, Any] | None = None,
     cache: Any | None = None,
+    row_cond: str | None = None,
 ) -> list[tuple[float, str, str, str, str]]:
     """Return ``(score, updated_at, space, node_id, pack_id)`` in search order.
 
@@ -297,7 +298,8 @@ def select(
         term = pending.pop(0)
         open_packs = [p for p in pack_set if not closed[pack_index[p]]]
         a_keys, a_dl, a_grp = _match_docs(conn, fts, docs, term, open_packs, pack_index,
-                                          spaces, per_pack, df[term])
+                                          spaces, per_pack, df[term],
+                                          **({"row_cond": row_cond} if row_cond else {}))
         new = np.ones(a_keys.size, dtype=bool)
         if cand.keys.size:
             new &= ~np.isin(a_keys, cand.keys)
@@ -368,8 +370,15 @@ def _match_docs(
     spaces: list[str] | None,
     per_pack: bool,
     df_term: int,
+    *,
+    row_cond: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(doc keys, dl, group) of the term's documents in the open packs and spaces."""
+    """(doc keys, dl, group) of the term's documents in the open packs and spaces.
+
+    ``row_cond`` (#810 HS1) is a SQL condition on ``d.node_id`` without binds.
+    It is the only candidate entry, so the pruner never takes a document that
+    the condition rejects (design 6.3).
+    """
     match = '"' + term.replace('"', '""') + '"'
     # #781: numbered parameters bind the MATCH term once (?1) though it appears twice, so the
     # statement needs no more SQL variables than the full computation path.
@@ -381,6 +390,8 @@ def _match_docs(
         cond += " AND d.space IN (" + ",".join(
             f"?{i}" for i in range(first, first + len(spaces))) + ")"
         params += list(spaces)
+    if row_cond is not None:
+        cond += f" AND {row_cond}"
     pack_col = ", group_concat(d.pack_id, char(31))" if per_pack else ""
     row = conn.execute(
         f"SELECT (SELECT count(*) FROM {fts} WHERE {fts} MATCH ?1), count(*), "

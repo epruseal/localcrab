@@ -103,6 +103,27 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
   최근 기록 상태 `state`, `current_use`, `closed_by`)를 더한다. 논리 대상 id는
   `version_axis`(`valid` 또는 `event`)를 더한다. 두 필드는 판본 행이 있을 때만 생긴다.
 
+## ontology_query의 시점 좌표 (#842, #810 HS1)
+
+혼합 검색은 판본 저장소(판본 스키마가 설치된 단일 SQLite)에서 호출 하나의 좌표로 판본을
+고른다. 계약은 `docs/issue-810-versioned-search.md`이고, 동작 요약과 재현 명령은
+`docs/ARCHITECTURE.md` 13절이다.
+
+- 새 인자 다섯: `valid_at`, `known_at`(시간 인자), `known_seq`와 `epoch`, `valid_window`(재현
+  인자). 문법과 쌍 규칙은 `ontology_versions`의 `as_of`와 같다. 모두 생략하면 지금 시각이다.
+- 새 응답 키: 응답의 `as_of`(해석한 좌표), 개정본 결과와 접힌 구성원의 `version` 블록,
+  개정본 앵커가 닿은 노드의 `arrivals`. `as_of`는 인자를 주었거나, 범위에 판본이 있거나,
+  `next_offset`이 있을 때 생긴다.
+- 다음 창은 첫 응답 `as_of`의 `known_seq`, `epoch`, `valid_window`를 `valid_at`, `known_at`
+  대신 넣어 부른다. 두 종류를 함께 주면 `conflicting_coordinates`다.
+- 판본 저장소가 아니면 응답은 지금과 같고, 시간 인자나 재현 인자는
+  `version_read_unavailable`이다. 인자 오류는 검색과 계량 기록 전에 돌려준다.
+- REST `/api/query`는 재현 인자 셋을, CLI `query`는 `--known-seq`, `--epoch`,
+  `--valid-window`를 받는다. 오류는 같은 이름이다. REST는 400 응답의 `detail`에 싣는다.
+  CLI는 종료 코드 1로 끝난다. `--json-envelope`나 `--json-output`을 주면 오류를 표준 출력
+  JSON으로 내고, 주지 않으면 오류 이름과 설명을 한 줄로 낸다. `--known-seq`가 정수가
+  아니어도 사용법 오류가 아니라 `invalid_known_seq`다.
+
 ## 변경 통지에 관한 상태
 
 레지스트리가 import 시점 고정이므로 `listChanged` 미선언이 진실한 선언이라는 #243
@@ -123,4 +144,9 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 .venv/bin/pytest tests/test_versions_judge.py tests/test_versions_read.py tests/test_versions_read_pages.py \
   tests/test_versions_read_args.py tests/test_versions_read_judge_sql.py tests/test_versions_read_pg.py \
   tests/test_versions_read_plan.py -q
+
+# 혼합 검색의 시점 판본(ontology_query, REST, CLI)
+.venv/bin/pytest tests/test_versioned_search_legs.py tests/test_versioned_search_response.py \
+  tests/test_versioned_search_window.py tests/test_versioned_search_graph.py \
+  tests/test_versioned_search_compat.py -q
 ```

@@ -84,6 +84,11 @@ class QueryRequest(BaseModel):
     )
     auto_pack: bool = Field(default=False, description="Auto-select the best-matching pack for the question.")
     include_unpackaged: bool = Field(default=False, description=("IGNORED (#147). Reads are always scoped to the packs you can read; data belonging to no pack is outside every scope. Passing true returns a warning, not unpackaged rows."))
+    # #810 HS1 (design 9, 11): the replay coordinates of an earlier response's as_of block.
+    # The type is Any so that the version rules give the same error names as MCP (design 13).
+    known_seq: Any = Field(default=None, description="as_of.known_seq of an earlier response. Give it with epoch. (#810)")
+    epoch: Any = Field(default=None, description="as_of.epoch of an earlier response. Give it with known_seq. (#810)")
+    valid_window: Any = Field(default=None, description="as_of.valid_window of an earlier response. (#810)")
 
     @field_validator("pack_family")
     @classmethod
@@ -768,33 +773,53 @@ def query_ontology(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
+    from opencrab.versions import search as vsearch
+    from opencrab.versions.coords import ReadError
+
+    # #810 HS1 (design 11, 13): the replay coordinates follow the MCP rules and are
+    # checked before the selection, the search and the metering.
+    try:
+        version_args = vsearch.normalize_args(
+            {"known_seq": payload.known_seq, "epoch": payload.epoch, "valid_window": payload.valid_window}
+        )
+    except ReadError as exc:
+        raise HTTPException(status_code=400, detail=exc.payload()) from exc
+
     # Pack selection shares the MCP/CLI service so the three query surfaces agree
     # on the resolved filter and warning vocabulary (auto_pack failures degrade
     # gracefully rather than failing the search).
     scope = read_scope(ctx.sql, auth.principal)
-    selection = resolve_packs(
-        payload.question,
-        payload.pack_ids,
-        payload.auto_pack,
-        payload.include_unpackaged,
-        ctx.settings.local_data_dir,
-        scope=scope,
-        raise_on_error=False,
-        sql=ctx.sql,
-        principal=auth.principal,
-        hybrid=ctx.hybrid,
-        spaces=payload.spaces,
-        pack_family=payload.pack_family,
-    )
+    try:
+        version = vsearch.resolve(graph=ctx.graph, docs=ctx.docs, vec=ctx.vector, sql=ctx.sql,
+                                  full_scope=scope, args=version_args)
+        vkw: dict[str, Any] = {"version": version} if version is not None else {}
+        selection = resolve_packs(
+            payload.question,
+            payload.pack_ids,
+            payload.auto_pack,
+            payload.include_unpackaged,
+            ctx.settings.local_data_dir,
+            scope=scope,
+            raise_on_error=False,
+            sql=ctx.sql,
+            principal=auth.principal,
+            hybrid=ctx.hybrid,
+            spaces=payload.spaces,
+            pack_family=payload.pack_family,
+            **vkw,
+        )
 
-    outcome = ctx.hybrid.query(
-        question=payload.question,
-        spaces=payload.spaces,
-        limit=payload.limit,
-        graph_depth=payload.graph_depth,
-        pack_ids=selection.effective_pack_ids,
-        full_scope=scope,
-    )
+        outcome = ctx.hybrid.query(
+            question=payload.question,
+            spaces=payload.spaces,
+            limit=payload.limit,
+            graph_depth=payload.graph_depth,
+            pack_ids=selection.effective_pack_ids,
+            full_scope=scope,
+            **vkw,
+        )
+    except ReadError as exc:
+        raise HTTPException(status_code=400, detail=exc.payload()) from exc
     primary_results = outcome.results
     results = primary_results[payload.offset:payload.limit]
 
@@ -809,12 +834,25 @@ def query_ontology(
         # same effective_pack_ids the primary leg already tried would make it
         # search the identical space and always come up empty too. Widening
         # stops at the caller's own read scope, never past it.
-        keyword_fallback = ctx.hybrid.keyword_search(
-            keyword=payload.question,
-            spaces=payload.spaces,
-            limit=payload.limit,
-            pack_ids=sorted(scope),
-        )
+        try:
+            keyword_fallback = ctx.hybrid.keyword_search(
+                keyword=payload.question,
+                spaces=payload.spaces,
+                limit=payload.limit,
+                pack_ids=sorted(scope),
+                **vkw,
+            )
+            if version is not None:
+                # #810 HS1 (design 6.7): a revision node of the fallback gets its version block.
+                blocks = version.blocks(
+                    str((item.get("node") or {}).get("id")) for item in keyword_fallback
+                )
+                for item in keyword_fallback:
+                    block = blocks.get(str((item.get("node") or {}).get("id")))
+                    if block is not None:
+                        item["version"] = block
+        except ReadError as exc:
+            raise HTTPException(status_code=400, detail=exc.payload()) from exc
 
     pack_filter: dict[str, Any] = {
         "pack_ids": selection.effective_pack_ids,
@@ -855,6 +893,8 @@ def query_ontology(
         response,
         offset=payload.offset,
         measure=lambda value: len(_query_response_bytes(value)),
+        # #810 HS1 (design 8.1): a version store reserves the as_of block first.
+        **({"reserve": ("as_of", version.as_of(), version.always_as_of())} if version is not None else {}),
     )
     _log_event(
         ctx.docs,

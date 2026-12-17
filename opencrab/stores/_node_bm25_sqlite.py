@@ -630,6 +630,7 @@ def search(
     limit: int,
     per_pack: bool,
     cache_scope: Any | None = None,
+    version: Any = None,
 ) -> tuple[Any, list[str]]:
     """Search inside the caller's read snapshot.
 
@@ -641,7 +642,7 @@ def search(
     terms: dict[str, int] = {}
     hits, warnings = _search(
         conn, row_to_node, question, pack_ids=pack_ids, spaces=spaces, limit=limit,
-        per_pack=per_pack, terms=terms, cache_scope=cache_scope,
+        per_pack=per_pack, terms=terms, cache_scope=cache_scope, version=version,
     )
     elapsed_ms = (time.perf_counter() - started) * 1000
     budget = PROBE_BUDGET_MS if per_pack else LEG_BUDGET_MS
@@ -663,8 +664,17 @@ def _search(
     per_pack: bool,
     terms: dict[str, int],
     cache_scope: Any | None = None,
+    version: Any = None,
 ) -> tuple[Any, list[str]]:
-    """``search`` without the latency warning; ``terms`` receives the term counts."""
+    """``search`` without the latency warning; ``terms`` receives the term counts.
+
+    ``version`` (#810 HS1, design 6.3) is the call's ``VersionScope`` or None.
+    Its node row condition joins the pack and space conditions of the full
+    computation and of the pruner's candidate entry, so the cut sees accepted
+    documents only. The statistics stay the same (design 10.1). The result
+    check reads the condition again, and the search checks the record line of
+    its snapshot.
+    """
     from opencrab.ontology.bm25 import _node_text, bm25_idf, bm25_score
     from opencrab.ontology.pack_provenance import scope_pack_id
     from opencrab.ontology.text_cues import tokenize
@@ -681,6 +691,11 @@ def _search(
     # #667: the reads above pinned the snapshot. The scope compares the version token with
     # the one read before BEGIN and gives a cache session only when no commit came between.
     session = cache_scope.open() if cache_scope is not None else None
+    row_cond: str | None = None
+    if version is not None:
+        version.check_epoch(conn)
+        row_cond = version.row_sql("d.node_id", "node")
+        row_check = version.row_sql(":nid", "node")
     warnings: list[str] = []
     pack_set = sorted({p for p in pack_ids if p})
     # #781: the warning counts only the pending keys of the requested packs. The count of the
@@ -747,6 +762,8 @@ def _search(
         if spaces:
             space_sql = f" AND d.space IN ({_placeholders(len(spaces))})"
             space_params = list(spaces)
+        if row_cond is not None:
+            space_sql += f" AND {row_cond}"
         tf_by_doc: dict[int, dict[str, int]] = defaultdict(dict)
         info: dict[int, tuple[int, str, str, str, str]] = {}
         for term in idf:
@@ -805,6 +822,13 @@ def _search(
                 if strict:
                     raise _prune.PruneFallbackError("space changed")
                 continue
+            if row_cond is not None and not (
+                version.keeps_without_versions(node_id) if not version.present
+                else conn.execute(f"SELECT 1 WHERE {row_check}", {"nid": node_id}).fetchone() is not None
+            ):
+                if strict:
+                    raise _prune.PruneFallbackError("version changed")
+                continue
             out.append({
                 "node_id": node.get("node_id"),
                 "space": node.get("space"),
@@ -849,6 +873,7 @@ def _search(
                 pack_set=pack_set, spaces=spaces, limit=limit, per_pack=per_pack,
                 max_text_chars=_decode_chars(_meta(conn).get("max_text_chars")),
                 node_terms=node_terms, node_columns=_NODE_COLUMNS, cache=session,
+                row_cond=row_cond,
             )
             return render(pruned, strict=True), warnings
         except _prune.PruneFallbackError as exc:

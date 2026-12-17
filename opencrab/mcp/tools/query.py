@@ -47,7 +47,15 @@ logger = logging.getLogger(__name__)
             "whose id equals it or starts with it followed by '-', '.' or '_' "
             "(\"conv\" takes \"conv-a\", not \"convx\"). Packs you cannot read never join. "
             "It is joined with pack_ids. A family with no readable pack returns empty "
-            "results and a warning; it never widens to all your packs. (#585)"
+            "results and a warning; it never widens to all your packs. (#585) "
+            "In a store with version writes, every leg returns only the versions that are "
+            "valid in their period at valid_at (default: now) as the store knew them at "
+            "known_at (default: now). The response then has an as_of block, and a revision "
+            "result has a version block. To read the next window of the same versions, drop "
+            "valid_at and known_at and give as_of.known_seq, as_of.epoch and "
+            "as_of.valid_window with the new offset. An offset alone resolves new "
+            "coordinates and can see versions recorded since. A store without version writes "
+            "answers time arguments with version_read_unavailable. (#810)"
         ),
         "inputSchema": {
             "type": "object",
@@ -124,6 +132,38 @@ logger = logging.getLogger(__name__)
                     "description": "Resolve each result against the graph (exact lookup) and attach canonical pack_id/node_id/node_type/space/document_id, plus canonical source/relation/target for graph edges. Unresolvable ids are reported as unresolved, never substituted.",
                     "default": True,
                 },
+                "valid_at": {
+                    "type": "string",
+                    "description": (
+                        "Validity time (#810). A date-time needs an offset; a date uses the "
+                        "time zone of each result unit. Not with valid_window."
+                    ),
+                },
+                "known_at": {
+                    "type": "string",
+                    "description": (
+                        "Record time with an offset (#810): what the store knew then. Not with "
+                        "known_seq."
+                    ),
+                },
+                "known_seq": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "as_of.known_seq of an earlier response. Give it with epoch (#810).",
+                },
+                "epoch": {
+                    "type": "string",
+                    "description": "as_of.epoch of an earlier response. Give it with known_seq (#810).",
+                },
+                "valid_window": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "object",
+                        "properties": {"from": {"type": "string"}, "to": {"type": "string"}},
+                        "required": ["from", "to"],
+                    },
+                    "description": "as_of.valid_window of an earlier response. Not with valid_at (#810).",
+                },
             },
             "required": ["question"],
         },
@@ -151,6 +191,11 @@ def ontology_query(
     include_pack_provenance: bool = True,
     include_canonical_ids: bool = True,
     pack_family: str | None = None,
+    valid_at: Any = None,
+    known_at: Any = None,
+    known_seq: Any = None,
+    epoch: Any = None,
+    valid_window: Any = None,
 ) -> dict[str, Any]:
     """
     Run a hybrid vector + BM25 + graph query against the ontology.
@@ -228,6 +273,11 @@ def ontology_query(
         lookup and attach a ``canonical`` block (plus ``graph_context.edge``
         for graph hits). Costs at most one indexed single-row lookup per
         distinct node id in the returned page; set False to skip it entirely.
+    valid_at, known_at, known_seq, epoch, valid_window:
+        Version coordinates (#810, docs/issue-810-versioned-search.md). They
+        are checked before the selection, the search and the billing event.
+        The call resolves them once; every leg uses the same values. An
+        error returns ``{"error": name, "detail": ...}``.
     """
     from opencrab.auth import current_principal
     from opencrab.config import get_settings
@@ -238,6 +288,8 @@ def ontology_query(
         resolve_packs,
         validate_pack_family,
     )
+    from opencrab.versions import search as vsearch
+    from opencrab.versions.coords import ReadError
 
     if isinstance(limit, float) and limit.is_integer():
         limit = int(limit)
@@ -253,26 +305,49 @@ def ontology_query(
         pack_family = validate_pack_family(pack_family)
     except ValueError as exc:
         return {"error": str(exc)}
+    # #810 HS1 (design 13): the same place as the pack_family check.
+    try:
+        version_args = vsearch.normalize_args({
+            "valid_at": valid_at, "known_at": known_at, "known_seq": known_seq, "epoch": epoch,
+            "valid_window": valid_window,
+        })
+    except ReadError as exc:
+        return exc.payload()
 
     ctx = _get_context()
     cfg = get_settings()
     principal = current_principal()
     tenant_id = "default"
     scope = _current_read_scope(ctx)
-    selection = resolve_packs(
-        question,
-        list(pack_ids) if pack_ids else None,
-        auto_pack,
-        include_unpackaged,
-        cfg.local_data_dir,
-        scope=scope,
-        raise_on_error=False,
-        sql=ctx["sql"],
-        principal=principal,
-        hybrid=ctx["hybrid"],
-        spaces=spaces,
-        pack_family=pack_family,
-    )
+    # #810 HS1 (design 5.1): one resolution per call, before the selection and the legs.
+    try:
+        version = vsearch.resolve(
+            graph=ctx.get("neo4j"), docs=ctx.get("mongo"), vec=ctx.get("chroma"), sql=ctx.get("sql"),
+            full_scope=scope, args=version_args,
+        )
+    except ReadError as exc:
+        return exc.payload()
+    vkw: dict[str, Any] = {"version": version} if version is not None else {}
+    try:
+        selection = resolve_packs(
+            question,
+            list(pack_ids) if pack_ids else None,
+            auto_pack,
+            include_unpackaged,
+            cfg.local_data_dir,
+            scope=scope,
+            raise_on_error=False,
+            sql=ctx["sql"],
+            principal=principal,
+            hybrid=ctx["hybrid"],
+            spaces=spaces,
+            pack_family=pack_family,
+            **vkw,
+        )
+    except ReadError as exc:
+        # #810 HS1: a probe snapshot with another record line ends the call.
+        return exc.payload()
+
     effective_pack_ids = selection.effective_pack_ids
     selected_packs = selection.selected_packs
     auto_pack = selection.auto_pack_active
@@ -288,6 +363,7 @@ def ontology_query(
             use_fts=use_fts,
             pack_ids=effective_pack_ids,
             full_scope=scope,
+            **vkw,
         )
         results = outcome.results[offset:limit]
         # This is a store write (billing_events INSERT), but ontology_query stays
@@ -381,9 +457,13 @@ def ontology_query(
             if pack_filter_warnings:
                 response["pack_filter"]["warnings"] = pack_filter_warnings
         # #511: drop results from the tail when the response is over budget.
+        # #810 HS1 (design 8.1): a version store reserves the as_of block first.
         return result_caps.apply_response_budget(
-            response, budget=result_caps.QUERY_RESPONSE_CHAR_BUDGET, offset=offset
+            response, budget=result_caps.QUERY_RESPONSE_CHAR_BUDGET, offset=offset,
+            **({"reserve": ("as_of", version.as_of(), version.always_as_of())} if version is not None else {}),
         )
+    except ReadError as exc:
+        return exc.payload()
     except Exception as exc:
         logger.error("ontology_query failed: %s", exc)
         return {"error": safe_tool_error("ontology_query", exc)}
