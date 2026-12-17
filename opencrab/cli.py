@@ -2176,11 +2176,11 @@ def _versions_emit(payload: dict[str, Any], *, failed: bool) -> None:
 
 
 def _versions_principal():
-    from opencrab.auth import require_local_principal
+    from opencrab.auth import LocalPrincipalRequiredError, require_local_principal
 
     try:
         return require_local_principal()
-    except RuntimeError:
+    except LocalPrincipalRequiredError:
         _versions_emit({"error": "principal_required", "item": None, "version_id": None,
                         "detail": "an enabled local user is required"},
                        failed=True)

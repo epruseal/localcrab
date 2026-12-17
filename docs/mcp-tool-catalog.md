@@ -142,7 +142,8 @@ by-pack 적재기)는 모두 `opencrab.versions.entry`를 거쳐 하나의 쓰�
   실패 500이다. 팩 없음 404와 공개된 남의 팩 403의 `detail`은 `/api/nodes`와 같은 문장이다. 계량은 확정한
   묶음(`seq`가 있는 응답)만 남긴다.
 - CLI `opencrab versions record --input PATH|- [--dry-run]`: 결과를 JSON 한 줄로 낸다. 거부와 예상 밖
-  실패는 종료 코드 1이다. 로컬 사용자가 없으면 `principal_required`다.
+  실패는 종료 코드 1이다. `record`와 `load`는 로컬 사용자가 없거나 비활성이면 `principal_required`를 낸다.
+  인증 저장소를 열거나 사용자 조회에 실패하면 `version_write_failed`를 낸다.
 - CLI `opencrab versions load --pack PACK --input versions.jsonl [--fill-expected] [--dry-run]`: 팩 빌드가
   낸 판본 입력(샤드 포함)을 적재한다. 한 줄이 한 묶음이고 한 트랜잭션이다. 줄 키는 `build`(필수,
   `{id, built_at}`, `built_at`은 오프셋을 적은 일시), `sources`, `items`다. 모든 줄의 `build`가 같아야

@@ -223,20 +223,53 @@ def test_cli_record_exit_codes_and_stdin(env):
     assert env.counts() == before
 
 
-def test_cli_principal_is_required(env):
+@pytest.mark.parametrize("cmd", ["record", "load"])
+@pytest.mark.parametrize("state", ["missing_store", "missing_table", "no_user", "disabled", "unavailable", "open_error"])
+def test_cli_principal_is_required(env, cmd, state, caplog):
+    """인증 저장소 장애와 사용자가 없거나 비활성인 경우를 구분한다."""
     from click.testing import CliRunner
+    from sqlalchemy import create_engine
 
     from opencrab import cli
 
-    def no_principal():
-        raise RuntimeError("no local user")
-
-    path = env.next_input_path("batch.json")
-    path.write_text(json.dumps(batch(law_item())), encoding="utf-8")
-    with mock.patch("opencrab.auth.require_local_principal", no_principal):
-        got = CliRunner().invoke(cli.main, ["versions", "record", "--input", str(path)])
-    assert got.exit_code == 1 and json.loads(got.output.strip().splitlines()[-1])["error"] == "principal_required"
+    args = ["versions", cmd, "--input", "-"]
+    if cmd == "load":
+        args += ["--pack", PACK]
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        if state in ("no_user", "disabled"):
+            conn.exec_driver_sql("CREATE TABLE users (user_id TEXT, is_local INTEGER, disabled INTEGER)")
+        if state == "disabled":
+            conn.exec_driver_sql("INSERT INTO users VALUES (?, 1, 1)", (SECRET,))
+    sql = SimpleNamespace(_engine=engine, available=state != "unavailable", close=mock.Mock(wraps=engine.dispose))
+    try:
+        with mock.patch("opencrab.stores.factory.make_auth_sql_store") as auth_store, \
+                mock.patch.object(cli, "_versions_write_stores") as write_stores:
+            auth_store.return_value = None if state == "missing_store" else sql
+            if state == "open_error":
+                auth_store.side_effect = RuntimeError(SECRET)
+            got = CliRunner().invoke(cli.main, args, input=json.dumps(batch(law_item())))
+        auth_store.assert_called_once()
+        write_stores.assert_not_called()
+        if state not in ("missing_store", "open_error"):
+            sql.close.assert_called_once_with()
+    finally:
+        engine.dispose()
+    assert got.exit_code == 1 and isinstance(got.exception, SystemExit)
+    assert len(got.stdout.splitlines()) == 1
+    payload = json.loads(got.stdout)
+    assert set(payload) == ERROR_KEYS and payload["item"] is None and payload["version_id"] is None
+    if state in ("unavailable", "open_error"):
+        assert payload["error"] == "version_write_failed"
+        assert payload["detail"] == "version write failed (RuntimeError)"
+        assert "channel=cli error_type=RuntimeError" in caplog.text
+    else:
+        assert payload["error"] == "principal_required"
+        assert payload["detail"] == "an enabled local user is required"
+    for text in (SECRET, "Could not open the SQL store", "opencrab init", "Traceback", str(env.d)):
+        assert text not in got.output + caplog.text
     assert env.scalar("SELECT count(*) FROM record_tx WHERE seq > 0") == 0
+    assert env.loader_rows() == []
 
 
 def test_cli_unexpected_failure_hides_the_exception_text(env, monkeypatch, caplog):
