@@ -835,6 +835,19 @@ def test_wm09_origin_into_its_copy_pack_is_refused(env, no_backup):
     assert result["verified"] and target_pack(env, "law:A") == OTHER
 
 
+def test_wm09_neighbor_expansion_reaching_the_origin_is_refused(env, no_backup):
+    """이웃 확장이 원본을 끌어오면 확장이 끝난 묶음으로 판정한다."""
+    law_with_history(env, "law:A")
+    fork = fork_of(env, PACK)
+    env.record(batch(law_item("law:B", "rev1", body="law:B body", edges=[{"relation": "cites", "to_id": "law:A"}])))
+    before = composition(env)
+    with pytest.raises(MoveConflictError, match="crossing_edge"):
+        mover(env).plan(PACK, fork, node_ids=["law:B"])
+    with pytest.raises(MoveConflictError, match=LINEAGE):
+        mover(env).plan(PACK, fork, node_ids=["law:B"], with_neighbors=True)
+    assert composition(env) == before
+
+
 def test_wm09_copy_into_its_origin_pack_is_refused(env, no_backup):
     law_with_history(env, "law:A")
     fork = fork_of(env, PACK)
