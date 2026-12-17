@@ -151,13 +151,24 @@ def test_first_version_written_between_resolution_and_legs_is_not_returned(tmp_p
         e.close()
 
 
-def _vector_calls(e: SearchEnv, version, packs: list[str], k: int) -> tuple[list[str], list[int], int]:
-    """벡터 레그 결과와 그 호출이 낸 KNN 크기 목록, 메타데이터 블록 읽기 수."""
+def _vector_calls(e: SearchEnv, version, packs: list[str], k: int,
+                  scoped: list[list[str]] | None = None) -> tuple[list[str], list[int], int]:
+    """벡터 레그 결과와 그 호출이 낸 KNN 크기 목록, 메타데이터 블록 읽기 수.
+
+    ``scoped``를 주면 ANN 범위 후보 단계가 낸 후보 행 id 목록을 호출마다 더한다.
+    """
     from opencrab.stores import sqlite_vec_store as vec_mod
 
     sizes: list[int] = []
     reads = {"n": 0}
     real_knn, real_rows = vec_mod.SqliteVecStore._knn, vec_mod.SqliteVecStore._matching_rows
+    real_scoped = vec_mod.SqliteVecStore._scoped_candidates
+
+    def candidates(self, cache, *a, **kw):
+        out = real_scoped(self, cache, *a, **kw)
+        if scoped is not None:
+            scoped.append([str(cache.ids[i]) for i in out.tolist()])
+        return out
 
     def knn(self, qvec, size, pack):
         sizes.append(size)
@@ -170,6 +181,7 @@ def _vector_calls(e: SearchEnv, version, packs: list[str], k: int) -> tuple[list
     with e.monkeypatch.context() as m:
         m.setattr(vec_mod.SqliteVecStore, "_knn", knn)
         m.setattr(vec_mod.SqliteVecStore, "_matching_rows", rows)
+        m.setattr(vec_mod.SqliteVecStore, "_scoped_candidates", candidates)
         hits = e.hybrid._vector_search("zz-near omega", None, k, pack_ids=packs, warnings=[],
                                        **({"version": version} if version is not None else {}))
     return [h.source_id for h in hits], sizes, reads["n"]
@@ -188,11 +200,15 @@ def test_version_store_without_versions_keeps_the_vector_cost(tmp_path, monkeypa
         packs = [PACK] + ([f"zz{i:02d}" for i in range(40)] if path != "pack" else [])
         scope = e.scope()
         assert not scope.present
-        plain_ids, plain_sizes, plain_reads = _vector_calls(e, None, packs, 2)
-        got_ids, got_sizes, got_reads = _vector_calls(e, scope, packs, 2)
+        plain_scoped: list[list[str]] = []
+        got_scoped: list[list[str]] = []
+        plain_ids, plain_sizes, plain_reads = _vector_calls(e, None, packs, 2, plain_scoped)
+        got_ids, got_sizes, got_reads = _vector_calls(e, scope, packs, 2, got_scoped)
         assert got_ids == plain_ids
         assert got_sizes == plain_sizes
         assert got_reads == plain_reads
+        # ann은 실제로 범위 후보 단계를 지나야 이 비교가 그 경로를 본다.
+        assert bool(got_scoped) == bool(plain_scoped) == (path == "ann")
     finally:
         e.close()
 
@@ -210,8 +226,13 @@ def test_first_version_raced_into_the_vector_cut_is_dropped_and_the_cut_is_refil
         e.record(batch(law_item("law:Z:1", "z", body="zz-near omega raced", valid_from="2025-01-01")))
         full, _, _ = _vector_calls(e, None, packs, 50)
         assert any(i.startswith("vrev:") for i in full[:2])
-        got, _, _ = _vector_calls(e, scope, packs, 2)
+        scoped: list[list[str]] = []
+        got, _, _ = _vector_calls(e, scope, packs, 2, scoped)
         assert got == [i for i in full if not i.startswith("vrev:")][:2]
+        if path == "ann":
+            # 해석 뒤 생긴 개정본 행은 ANN 범위 후보에서 빠진다(뒤의 거르기에 맡기지 않는다).
+            assert scoped and all(scoped)
+            assert not any(i.startswith("vrev:") for ids in scoped for i in ids)
     finally:
         e.close()
 
