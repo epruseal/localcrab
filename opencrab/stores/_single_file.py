@@ -128,6 +128,31 @@ def _schema_matches(name: str, kind: str, found: str, expected: str, *, any_colu
     return any(_same_schema(found, ddl, any_column_order=any_column_order) for ddl in candidates)
 
 
+PACKS_WITH_MEMBER_GEN = "with_member_gen"
+PACKS_WITHOUT_MEMBER_GEN = "without_member_gen"
+
+
+def packs_layout(found: str | None) -> str | None:
+    """``packs``의 저장 DDL을 쓰기 배치로 분류한다. 받지 않는 배치이면 None이다.
+
+    보호 표 가운데 packs만 ALTER ADD COLUMN 이관 이력이 있다(#769). 그래서 열 순서는 보지 않는다. 판본 설치가
+    더하는 구성 세대 열(#809 계약 9.2절)은 있어도 없어도 받는다. 그 밖의 추가 열은 받지 않는다. 쓰기 배치
+    대조와 판본 설치(#866)가 이 판정을 함께 쓴다.
+    """
+    from opencrab.stores.sql_store import _TABLES_SQL_SQLITE
+    from opencrab.versions.schema import MEMBER_GEN_COLUMN
+
+    if found is None:
+        return None
+    ddl = next(d for d in _TABLES_SQL_SQLITE if d.split()[1:6] == ["TABLE", "IF", "NOT", "EXISTS", "packs"])
+    base = ddl.rstrip().removesuffix(")") + ", incarnation TEXT"
+    if _schema_matches("packs", "table", found, f"{base}, {MEMBER_GEN_COLUMN})", any_column_order=True):
+        return PACKS_WITH_MEMBER_GEN
+    if _schema_matches("packs", "table", found, base + ")", any_column_order=True):
+        return PACKS_WITHOUT_MEMBER_GEN
+    return None
+
+
 _PACK_WRITE_TRIGGERS = (
     'CREATE TRIGGER pack_incarnation_new AFTER INSERT ON packs\n            WHEN NEW.incarnation IS NULL\n            BEGIN\n                UPDATE packs SET incarnation = lower(hex(randomblob(16))) WHERE pack_id = NEW.pack_id;\n            END',
     "CREATE TRIGGER pack_incarnation_valid BEFORE INSERT ON packs\n            WHEN NEW.incarnation IS NOT NULL AND\n                 (length(NEW.incarnation) != 32 OR NEW.incarnation GLOB '*[^0-9a-f]*')\n            BEGIN\n                SELECT RAISE(ABORT, 'invalid pack incarnation');\n            END",
@@ -977,17 +1002,11 @@ class SharedSqliteFile:
                 if node_indexes and name in {"ontology_nodes", "ontology_edges"}:
                     require(name, ddl=ddl)
                 elif name == "packs":
-                    # 보호 표 가운데 packs만 ALTER ADD COLUMN 이관 이력이 있다(#769). 나머지 표의 열 순서는
-                    # 위치로 쓰는 코드(FTS5 그림자 표 등)가 있으므로 그대로 엄격하게 본다. 판본 설치가 더하는
-                    # 구성 세대 열(#809 계약 9.2절)은 있어도 없어도 받는다. 그 밖의 추가 열은 거부한다.
-                    from opencrab.versions.schema import MEMBER_GEN_COLUMN
-
-                    base = ddl.rstrip().removesuffix(")") + ", incarnation TEXT"
+                    # packs만 열 순서를 보지 않는다(``packs_layout``). 나머지 표의 열 순서는 위치로 쓰는
+                    # 코드(FTS5 그림자 표 등)가 있으므로 그대로 엄격하게 본다.
                     found = objects.get(ascii_identifier(name))
-                    with_gen = found is not None and found[0] == "table" and _schema_matches(
-                        name, "table", found[2], f"{base}, {MEMBER_GEN_COLUMN})", any_column_order=True)
-                    if not with_gen:
-                        require(name, ddl=base + ")", any_column_order=True)
+                    if found is None or found[0] != "table" or packs_layout(found[2]) is None:
+                        raise PackWriteRejectedError(f"unsupported single SQLite object: {name}")
         for ddl in _PACK_WRITE_TABLES:
             require(ddl.split()[2], ddl=ddl)
         journal_columns = {row[1] for row in conn.execute("PRAGMA main.table_info(pack_delete_operations)")}

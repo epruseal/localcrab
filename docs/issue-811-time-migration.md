@@ -169,6 +169,7 @@ python3 scripts/census_time_fields.py <단일 파일 배치의 single.db 경로>
 6. 이관을 함께 하면 같은 정비 구간에서 7.4절을 실행한다. 그 뒤 서비스를 새 코드로 시작한다.
 
 - 다시 실행: 설치된 파일에서 `--apply`를 다시 실행하면 바꾸는 것이 없다. 이미 있는 객체는 정의가 기대와 같은지 확인하고, 다르면 거부한다(`unexpected_object`). 탐침 P5가 확인했다. 결과는 `already_installed`다. 판본 표가 #843보다 먼저 생겨 `member_gen`이 없는 파일은 예외다. 계획이 그 열을 `columns_to_add`에 보이고, `--apply`가 그 열만 더하고 `completed`를 낸다. 그 다음 실행은 바꾸는 것이 없다.
+- `packs` 배치: 설치는 쓰기 배치 검사(`require_write_layout`)와 같은 `packs` 판정(`_single_file.py`의 `packs_layout`)을 쓴다. 열 이름은 SQLite 규칙대로 ASCII 대소문자를 무시한다. 그래서 `MEMBER_GEN`으로 선언한 열도 `member_gen`이다(#866). 그 판정이 받지 않는 `packs`(정의가 다른 `member_gen`, 생성 열, 그 밖의 추가 열)는 계획의 `blocked`에 `unsupported_layout`이 들고, `--apply`는 바꾸는 것 없이 `unsupported_layout`(종료 코드 2)으로 거부한다. 그런 파일은 설치 뒤에도 쓰기 배치 검사가 거부하기 때문이다.
 - 설치 뒤 옛 SQLite 코드의 일부 쓰기는 거부된다. 지금 제품 코드의 쓰기 배치 검사(`_single_file.py`의 `require_write_layout`)는 `packs`의 열 정의를 `incarnation` 밖의 추가 열 없이 대조한다. 그래서 `member_gen`이 생긴 파일에서 이 검사를 거치는 옛 쓰기(적재기 경로)는 거부된다(탐침 P6이 실제 비교 함수로 확인). 이 검사를 거치지 않는 옛 쓰기는 막지 못한다. 예를 들어 `ownership.py`의 `_insert_pack`은 공유 작업 단위에서 등록부에 직접 쓴다. 그래서 옛 SQLite 코드의 차단은 배치 검사가 아니라 새 코드 배포와 정비 구간(6.0절)이 맡는다. 배치 검사는 방어 깊이다.
 - 같은 성질 때문에 열을 남기는 해제로는 옛 코드에 돌아갈 수 없다(6.4절).
 

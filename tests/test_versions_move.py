@@ -440,9 +440,16 @@ def _move(env, ids, source=PACK, target=OTHER):
     return apply(env, mover(env).plan(source, target, node_ids=ids))
 
 
+@pytest.mark.parametrize("column", ["member_gen", "MEMBER_GEN"])
 @pytest.mark.parametrize("direction", ["out", "in", "revert"])
-def test_qt10_move_invalidates_the_cursor(env, no_backup, direction):
+def test_qt10_move_invalidates_the_cursor(env, no_backup, direction, column):
+    """대문자로 선언한 열(#866)도 같은 열이다. 이동 계획, 세대 증가, 커서 무효화가 같다."""
     _three(env)
+    if column != "member_gen":
+        gen_column = vschema.MEMBER_GEN_COLUMN
+        _rewrite_packs(env, gen_column, gen_column.replace("member_gen", column))
+        assert env.scalar("SELECT name FROM pragma_table_info('packs') WHERE name = 'member_gen' COLLATE NOCASE") \
+            == column
     walked = [OTHER] if direction == "in" else [PACK]
     first = env.call(mode="as_of", limit=1, pack_ids=walked)
     gens = gen(env, PACK), gen(env, OTHER)
@@ -761,7 +768,7 @@ def _rewrite_packs(env, old, new):
     env.open()
 
 
-@pytest.mark.parametrize("change", ["none", "dropped", "extra", "gen_type", "gen_default"])
+@pytest.mark.parametrize("change", ["none", "dropped", "extra", "gen_type", "gen_default", "gen_upper"])
 def test_packs_layout_accepts_only_the_member_gen_shapes(env, change):
     """쓰기 배치 대조는 ``member_gen``이 없거나 정의대로 있는 ``packs``만 받는다."""
     gen_column = vschema.MEMBER_GEN_COLUMN
@@ -775,12 +782,14 @@ def test_packs_layout_accepts_only_the_member_gen_shapes(env, change):
         _rewrite_packs(env, gen_column, gen_column.replace("INTEGER", "TEXT"))
     elif change == "gen_default":
         _rewrite_packs(env, gen_column, "member_gen INTEGER")
+    elif change == "gen_upper":
+        _rewrite_packs(env, gen_column, gen_column.replace("member_gen", "MEMBER_GEN"))
 
     def layout():
         with env.shared.unit_of_work():
             env.shared.require_write_layout(node_indexes=True, docs=env.docs, graph=env.graph, vec=env.vec)
 
-    if change in ("none", "dropped"):
+    if change in ("none", "dropped", "gen_upper"):
         layout()
     else:
         with pytest.raises(Exception, match="unsupported single SQLite object: packs"):

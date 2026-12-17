@@ -326,10 +326,13 @@ def install_plan(settings: Any) -> dict[str, Any]:
             counts = reserved_counts(conn, owned=state == vschema.VersionSchemaState.INSTALLED)
             expected, present = _object_counts(conn)
             columns = _columns_to_add(conn)
+            unsupported = _packs_layout(conn) is None
             conn.execute("COMMIT")
         finally:
             conn.close()
     blocked = []
+    if unsupported:
+        blocked.append("unsupported_layout")
     if state == vschema.VersionSchemaState.PARTIAL:
         blocked.append("unexpected_object")
     if counts["row_ids_total"]:
@@ -341,14 +344,31 @@ def install_plan(settings: Any) -> dict[str, Any]:
             "reserved": counts, "blocked": blocked}
 
 
+def _packs_layout(conn: sqlite3.Connection) -> str | None:
+    """``packs``의 쓰기 배치 판정(#866). 쓰기 배치 대조(``require_write_layout``)와 같은 함수를 쓴다.
+
+    설치는 열이 없는 배치에만 ``member_gen``을 더한다. 받지 않는 배치(None)는 설치 뒤에도 쓰기가 거부되므로
+    설치도 거부한다. 대소문자가 다른 열 이름과 정의가 다른 열, 생성 열, 그 밖의 추가 열이 여기에 든다.
+    """
+    from opencrab.stores._single_file import packs_layout
+
+    row = conn.execute(
+        "SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = 'packs' COLLATE NOCASE").fetchone()
+    return packs_layout(None if row is None else row[0])
+
+
 def _columns_to_add(conn: sqlite3.Connection) -> list[str]:
     """내부 설치 함수가 기존 표에 더할 열. 판본 표가 이미 있어도 더하므로 계획에 따로 보인다."""
-    return [] if vschema.has_member_gen(conn) else ["packs.member_gen"]
+    from opencrab.stores._single_file import PACKS_WITHOUT_MEMBER_GEN
+
+    return ["packs.member_gen"] if _packs_layout(conn) == PACKS_WITHOUT_MEMBER_GEN else []
 
 
 def _install_refusal(conn: sqlite3.Connection) -> tuple[bool, dict[str, Any]]:
     """설치 거부 검사. (이미 설치됨, 예약 접두사 계수)를 돌려준다."""
     _require_layout(conn)
+    if _packs_layout(conn) is None:
+        raise AdminError("unsupported_layout", "packs differs from the supported write layout", RC_UNSUPPORTED)
     state = vschema.schema_state(conn)
     if state == vschema.VersionSchemaState.PARTIAL:
         raise AdminError("unexpected_object", "version objects exist but differ from the expected list")
@@ -562,11 +582,12 @@ def digest(conn: sqlite3.Connection, vector_table: str | None, pack: str | None 
             h.update(b"\n" + _canonical([sid, None if row is None else [_plain(v) for v in row]]))
             n += 1
         tables["vectors"] = {"rows": n, "sha256": h.hexdigest()}
-    cols = {str(r[1]) for r in conn.execute("PRAGMA main.table_info(packs)")}
+    cols = vschema.packs_columns(conn)
     pick = ["pack_id", "owner_id", "visibility", "status"] + [c for c in ("incarnation", "member_gen") if c in cols]
     where = "WHERE pack_id = :pack" if pack is not None else ""
+    # 결과 열 이름은 선언 표기를 따르므로 소문자 별칭을 붙인다. digest는 열 이름도 담는다(#866).
     tables["packs"] = _rows_digest(conn.execute(
-        f"SELECT {', '.join(pick)} FROM packs {where} ORDER BY pack_id", params))  # noqa: S608
+        f"SELECT {', '.join(f'{c} AS {c}' for c in pick)} FROM packs {where} ORDER BY pack_id", params))  # noqa: S608
     total = hashlib.sha256(_canonical({k: v["sha256"] for k, v in tables.items()})).hexdigest()
     return {"tables": tables, "sha256": total}
 

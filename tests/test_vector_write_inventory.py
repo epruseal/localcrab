@@ -97,7 +97,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/versions/admin.py', '_maintenance', 'vector_sql'): ('399d1ca472e905e7', 'untouched: read-only connection and read transaction for the refusal checks before the write connection opens; no vector row write'),
     ('opencrab/versions/admin.py', '_rows', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: read-only source reader for verify --as; its write methods raise'),
     ('opencrab/versions/admin.py', '_verify_path', 'vector_sql'): ('399d1ca472e905e7', 'untouched: read-only connection and read transaction for verify; no vector row write'),
-    ('opencrab/versions/admin.py', 'digest', 'vector_sql'): ('82e2ff297874c0da', 'untouched: SELECT of version and constituent rows and PRAGMA reads for the verify digest; no vector row write'),
+    ('opencrab/versions/admin.py', 'digest', 'vector_sql'): ('36d681142f2cd823', 'untouched: SELECT of version and constituent rows and PRAGMA reads for the verify digest; no vector row write'),
     ('opencrab/versions/admin.py', 'install_apply', 'vector_sql'): ('23b168abda51663b', 'untouched: version schema DDL, the record_tx seq 0 row and the record clock row under the maintenance locks; no vector row write'),
     ('opencrab/versions/admin.py', 'install_plan', 'vector_sql'): ('cc6349556ddb9831', 'untouched: read-only connection and read transaction for the install plan'),
     ('opencrab/versions/admin.py', 'rotate_apply', 'vector_sql'): ('23b168abda51663b', 'untouched: record clock epoch update under the maintenance locks; no vector row write'),
