@@ -208,6 +208,153 @@ def test_installed_file_without_member_gen_is_planned_and_completed(world):
     assert _sha(world.db) == after
 
 
+def _replace_member_gen(world: AdminWorld, column: str) -> None:
+    """``packs.member_gen``을 지우고 ``column`` 정의로 다시 더한다. 저장소는 닫혀 있어야 한다."""
+    conn = sqlite3.connect(str(world.db))
+    try:
+        conn.execute("ALTER TABLE packs DROP COLUMN member_gen")
+        conn.execute(f"ALTER TABLE packs ADD COLUMN {column}")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _write_layout(world: AdminWorld) -> None:
+    """쓰기 배치 대조. 받지 않는 배치이면 ``PackWriteRejectedError``를 낸다."""
+    world.open()
+    try:
+        with world.shared.unit_of_work():
+            world.shared.require_write_layout(node_indexes=True, docs=world.docs, graph=world.graph, vec=world.vec)
+    finally:
+        world.close()
+
+
+@pytest.mark.parametrize(("column", "found"), [
+    ("member_gen INTEGER NOT NULL DEFAULT 0", True),
+    ("MEMBER_GEN INTEGER NOT NULL DEFAULT 0", True),
+    ("Member_Gen INTEGER", True),
+    ("MEMBER_GEN INTEGER AS (0) VIRTUAL", True),  # 생성 열은 table_info에 나오지 않는다
+    ("member_gen_x INTEGER", False),
+])
+def test_has_member_gen_follows_the_sqlite_identifier_rule(column, found):
+    """SQLite 열 이름은 ASCII 대소문자를 무시하고, 생성 열도 같은 이름을 차지한다(#866)."""
+    from opencrab.versions import schema as vschema
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute(f"CREATE TABLE packs (pack_id TEXT PRIMARY KEY, {column})")
+        assert vschema.has_member_gen(conn) is found
+        if found:
+            with pytest.raises(sqlite3.OperationalError, match="duplicate column name"):
+                conn.execute(vschema.MEMBER_GEN_DDL)
+    finally:
+        conn.close()
+
+
+def test_upper_case_member_gen_is_the_same_column(world):
+    """SQLite 열 이름은 ASCII 대소문자를 무시한다(#866). ``MEMBER_GEN``은 ``member_gen``과 같은 열이다."""
+    _installed(world)
+    _replace_member_gen(world, "MEMBER_GEN INTEGER NOT NULL DEFAULT 0")
+    assert world.scalar("SELECT name FROM pragma_table_info('packs') WHERE name = 'member_gen' COLLATE NOCASE") \
+        == "MEMBER_GEN"
+    before = _sha(world.db)
+    plan = admin.install_plan(world.settings)
+    assert (plan["schema_state"], plan["blocked"], plan["columns_to_add"]) == ("installed", [], [])
+    out = admin.install_apply(world.settings)
+    assert (out["result"], out["columns_added"]) == ("already_installed", [])
+    assert _sha(world.db) == before
+    _write_layout(world)
+    rec = world.record(batch(law_item()))
+    assert rec["items"][0]["result"] == "recorded", rec
+    # 판본 판독도 그 열을 구성 세대로 읽는다.
+    from opencrab.versions import read_tx
+
+    world.open()
+    try:
+        reader = read_tx.SqliteReader(world.graph, world.conn)
+        reader.available()
+        assert (reader.incarnation, reader.member_gen) == (True, True)
+    finally:
+        world.close()
+
+
+def test_reader_sees_a_generated_member_gen_column(world):
+    """판본 판독기도 ``has_member_gen``과 같은 열 판정을 쓴다. 생성 열은 ``table_info``에 나오지 않는다(#866)."""
+    from opencrab.versions import read_tx
+
+    _installed(world)
+    _replace_member_gen(world, "MEMBER_GEN INTEGER AS (0) VIRTUAL")
+    world.open()
+    try:
+        reader = read_tx.SqliteReader(world.graph, world.conn)
+        reader.available()
+        assert reader.member_gen is True
+    finally:
+        world.close()
+
+
+def test_upper_case_member_gen_keeps_the_packs_digest(world):
+    """표 digest는 열 이름의 표기와 무관하다(#866). 대문자 열을 빼고 만들지 않는다."""
+    _installed(world)
+
+    def packs_digest() -> dict:
+        conn = sqlite3.connect(str(world.db))
+        try:
+            return admin.digest(conn, None)["tables"]["packs"]
+        finally:
+            conn.close()
+
+    lower = packs_digest()
+    _replace_member_gen(world, "MEMBER_GEN INTEGER NOT NULL DEFAULT 0")
+    assert packs_digest() == lower
+    # 그 열의 값도 digest에 든다. 양쪽에서 열을 빼는 변이를 잡는다.
+    conn = sqlite3.connect(str(world.db))
+    try:
+        conn.execute("UPDATE packs SET member_gen = member_gen + 1 WHERE pack_id = ?", (PACK,))
+        conn.commit()
+    finally:
+        conn.close()
+    assert packs_digest() != lower
+
+
+_UNSUPPORTED_PACKS = {
+    # (더할 열, 설치된 파일에서 원래 member_gen을 지우는가)
+    "type": ("member_gen TEXT NOT NULL DEFAULT 0", True),
+    "nullable": ("MEMBER_GEN INTEGER", True),
+    "generated": ("MEMBER_GEN INTEGER AS (0) VIRTUAL", True),
+    "extra": ("extra TEXT", False),
+}
+
+
+@pytest.mark.parametrize("installed", [False, True], ids=["absent", "installed"])
+@pytest.mark.parametrize("case", sorted(_UNSUPPORTED_PACKS))
+def test_unsupported_packs_layout_is_refused(world, installed, case):
+    """쓰기 배치 대조가 받지 않는 ``packs``는 설치도 같은 판정으로 거부한다(#866). 파일을 바꾸지 않는다."""
+    column, drop_gen = _UNSUPPORTED_PACKS[case]
+    if installed and drop_gen:
+        _installed(world)
+        _replace_member_gen(world, column)
+    else:
+        if installed:
+            _installed(world)
+        conn = sqlite3.connect(str(world.db))
+        try:
+            conn.execute(f"ALTER TABLE packs ADD COLUMN {column}")
+            conn.commit()
+        finally:
+            conn.close()
+    with pytest.raises(Exception, match="unsupported single SQLite object: packs"):
+        _write_layout(world)
+    before = _sha(world.db)
+    plan = admin.install_plan(world.settings)
+    assert plan["blocked"] == ["unsupported_layout"]
+    assert plan["columns_to_add"] == []
+    with pytest.raises(admin.AdminError) as caught:
+        admin.install_apply(world.settings)
+    assert (caught.value.error, caught.value.rc) == ("unsupported_layout", admin.RC_UNSUPPORTED)
+    assert _sha(world.db) == before
+
+
 def test_it16_partial_schema_is_refused(world):
     _installed(world)
     conn = sqlite3.connect(str(world.db))
@@ -833,6 +980,26 @@ def test_cli_versions_commands(world, monkeypatch):
         conn.close()
     rc, out = run("verify")
     assert rc == 1 and out["problems"] == ["partial_schema"]
+
+
+def test_cli_install_refuses_an_unsupported_packs_layout(world, monkeypatch):
+    """받지 않는 ``packs`` 배치의 거부는 운영 거부 형식과 종료 코드 2로 끝난다(#866)."""
+    from click.testing import CliRunner
+
+    from opencrab import cli, config
+
+    monkeypatch.setattr(config, "get_settings", lambda: world.settings)
+    conn = sqlite3.connect(str(world.db))
+    try:
+        conn.execute("ALTER TABLE packs ADD COLUMN member_gen TEXT")
+        conn.commit()
+    finally:
+        conn.close()
+    runner = CliRunner()
+    plan = runner.invoke(cli.main, ["versions", "install"])
+    assert (plan.exit_code, json.loads(plan.output)["blocked"]) == (0, ["unsupported_layout"])
+    got = runner.invoke(cli.main, ["versions", "install", "--apply"])
+    assert (got.exit_code, json.loads(got.output)["error"]) == (2, "unsupported_layout")
 
 
 # ---------------------------------------------------------------------------

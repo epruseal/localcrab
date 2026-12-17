@@ -445,8 +445,20 @@ def tables_present(conn: sqlite3.Connection) -> bool:
     return bool(names & set(TABLES))
 
 
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def packs_columns(conn: sqlite3.Connection) -> set[str]:
+    """``main.packs``의 열 이름. SQLite 식별자 규칙과 같이 ASCII 대문자만 소문자로 접는다(#866).
+
+    ``PRAGMA table_xinfo``는 선언한 표기를 그대로 돌려준다. ``MEMBER_GEN``으로 선언한 열도 SQLite에서는
+    ``member_gen``과 같은 열이다. ``table_info``는 생성 열을 빼므로 ``table_xinfo``를 쓴다.
+    """
+    return {str(r[1]).translate(_ASCII_LOWER) for r in conn.execute("PRAGMA main.table_xinfo(packs)")}
+
+
 def has_member_gen(conn: sqlite3.Connection) -> bool:
-    return any(str(r[1]) == "member_gen" for r in conn.execute("PRAGMA main.table_info(packs)"))
+    return "member_gen" in packs_columns(conn)
 
 
 def install(conn: sqlite3.Connection) -> None:

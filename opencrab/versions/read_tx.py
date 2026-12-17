@@ -85,7 +85,7 @@ class SqliteReader(Reader):
         self.tags.append("availability")
         if vschema.schema_state(self.conn) != vschema.VersionSchemaState.INSTALLED:
             raise ReadError(UNAVAILABLE, "this store has no version tables")
-        cols = {str(r[1]) for r in self.conn.execute("PRAGMA main.table_info(packs)")}
+        cols = vschema.packs_columns(self.conn)
         self.incarnation = "incarnation" in cols
         self.member_gen = "member_gen" in cols
 
