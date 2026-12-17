@@ -136,8 +136,9 @@ _EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), ())
 class ScopeCache:
     """In-process cache of ``ScopeRows`` for one database version.
 
-    Keys: ``("all", pack_expr)`` holds every row with a source, and
-    ``("rows", key)`` holds the rows of one requested pack set.
+    Keys: ``("all", pack_expr)`` holds every row with a source,
+    ``("rows", key)`` holds the rows of one requested pack set, and
+    ``("revisions",)`` holds the sorted rowids of revision sources (#842).
 
     One cache per store. A value is valid only for the version token that the
     store read before its snapshot and confirmed after the first read in it

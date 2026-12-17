@@ -156,7 +156,8 @@ class VersionScope:
     def keeps_without_versions(self, row_id: Any) -> bool:
         """표식이 거짓일 때 ``row_sql``의 접두사 조건과 같은 판정을 SQL 없이 한다(#842 M1).
 
-        SQL의 ``substr``은 NULL에 NULL을 내어 행을 버리고, 문자열이 아닌 값은 글자로 바꿔 본다.
+        SQL의 ``substr``은 NULL에 NULL을 내어 행을 버린다. 숫자는 글자로 바꿔 본다. 노드 id는 문자열이라
+        다른 값(길이 0 BLOB 등)은 이 검사에 오기 전에 같은 스냅숏의 SQL 조건이 먼저 거른다.
         """
         return row_id is not None and not str(row_id).startswith(PREFIX)
 
@@ -429,16 +430,21 @@ def _resolve_snapshot(shared: Any) -> Iterator[Any]:
     #842 M1: a new read connection loads the whole schema on its first read, and the
     version schema makes that the largest cost of one call. So an idle thread connection
     holds the read transaction (deferred ``BEGIN``, ``ROLLBACK`` at the end), as the vector
-    leg does for its snapshot. Inside a unit of work or an open transaction the resolution
-    keeps ``read_transaction``, which refuses a unit of work as before.
+    leg does for its snapshot. Inside a unit of work (of this file or of another SQLite file
+    on this thread) or an open transaction the resolution keeps ``read_transaction``, which
+    refuses a unit of work as before.
     """
+    from opencrab.stores._single_file import sqlite_unit_active
+
     conn = shared.connection()
-    if shared.in_unit_of_work or conn.in_transaction:
+    if shared.in_unit_of_work or sqlite_unit_active() or conn.in_transaction:
         with shared.read_transaction() as ro:
             yield ro
         return
-    conn.execute("BEGIN")
     try:
+        # BEGIN is inside the try: an interrupted BEGIN can leave the transaction open,
+        # and the ROLLBACK below then closes it.
+        conn.execute("BEGIN")
         yield conn
     finally:
         if conn.in_transaction:

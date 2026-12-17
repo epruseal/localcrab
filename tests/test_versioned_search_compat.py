@@ -15,6 +15,7 @@ import pytest
 from opencrab.auth import Principal, create_user
 from opencrab.pack.ownership import create_pack
 from opencrab.stores.sql_store import shared_write_unit
+from opencrab.versions.coords import ReadError
 from opencrab.versions.write import record_versions
 from tests._version_env import OTHER, PACK, batch, law_item
 from tests._version_search_env import SearchEnv
@@ -315,7 +316,10 @@ def test_version_store_without_versions_checks_node_bm25_results_without_sql(tmp
         got = _node_bm25(e, scope, statements)
         assert got == plain and plain
         assert not any("SELECT 1 WHERE" in s for s in statements)
-        e.record(batch(law_item("law:Z:1", "z", body="omega raced words", valid_from="2025-01-01")))
+        # 노드 BM25는 개정본 노드의 속성을 색인한다. 본문은 원문 FTS와 벡터에만 들어간다.
+        item = law_item("law:Z:1", "z", body="omega raced words", valid_from="2025-01-01")
+        item["content"]["properties"]["summary"] = "omega raced words"
+        e.record(batch(item))
         # 단일 파일의 쓰기는 색인 항목을 같은 단위에서 고친다.
         assert e.docs.node_bm25_ready() is True
         full = _node_bm25(e, None)
@@ -353,6 +357,66 @@ def test_resolution_uses_the_idle_thread_connection(tmp_path, monkeypatch):
             conn.execute("ROLLBACK")
         assert opened["n"] == 1
         assert (inner.epoch, inner.b, inner.present) == (scope.epoch, scope.b, scope.present)
+    finally:
+        e.close()
+
+
+@pytest.mark.parametrize("fault", ["read_error", "schema_raises"])
+def test_resolution_leaves_no_open_transaction_after_an_error(tmp_path, monkeypatch, fault):
+    """#842: 해석이 스레드 연결에서 BEGIN 뒤 실패해도 연결은 트랜잭션에 남지 않고 같은 스레드가 바로 쓴다."""
+    from opencrab.versions import schema as vschema
+
+    e = SearchEnv(tmp_path / "s", monkeypatch)
+    try:
+        conn = e.shared.connection()
+        if fault == "read_error":
+            with pytest.raises(ReadError):
+                e.scope(known_at="2031-01-01T00:00:00Z")
+        else:
+            def boom(c):
+                raise RuntimeError("injected")
+
+            with monkeypatch.context() as m:
+                m.setattr(vschema, "schema_state", boom)
+                with pytest.raises(RuntimeError, match="injected"):
+                    e.scope()
+        assert not conn.in_transaction
+        e.record(batch(law_item("law:E:1", "a", body="zz-near omega words", valid_from="2025-01-01")))
+        assert e.scope().present
+    finally:
+        e.close()
+
+
+def test_resolution_reads_one_snapshot_while_another_thread_writes(tmp_path, monkeypatch):
+    """5.1절(#842): 해석의 읽기는 한 스냅숏이다. 기록선을 읽은 뒤 다른 스레드가 판본을 써도 해석 안의 읽기는
+    그 쓰기를 보지 않고, 다음 해석은 본다."""
+    import threading
+
+    from opencrab.versions import read
+
+    e = SearchEnv(tmp_path / "s", monkeypatch)
+    try:
+        real = read._clock
+        seen: dict = {}
+
+        def clock_then_write(r):
+            out = real(r)
+            if not seen:
+                t = threading.Thread(target=lambda: e.record(batch(law_item(
+                    "law:T:1", "a", body="zz-near omega words", valid_from="2025-01-01"))))
+                t.start()
+                t.join()
+                seen["h"] = out[1]
+                seen["max_seq"] = r.conn.execute("SELECT max(seq) FROM record_tx").fetchone()[0]
+                seen["versions"] = r.conn.execute("SELECT count(*) FROM versions").fetchone()[0]
+            return out
+
+        monkeypatch.setattr(read, "_clock", clock_then_write)
+        scope = e.scope()
+        assert seen["max_seq"] == seen["h"] == scope.b
+        assert seen["versions"] == 0 and not scope.present
+        after = e.scope()
+        assert after.b > scope.b and after.present
     finally:
         e.close()
 
@@ -570,7 +634,7 @@ CLASSIFIED: dict[tuple[str, str], str] = {
         "entry applies the acceptance condition in SQL"),
     ("opencrab/stores/local_sql_doc_store.py", "self:_bm25_token"): "generation token of the posting cache",
     ("opencrab/stores/local_sql_doc_store.py", "self:_fts_scope_cache"): (
-        "FTS5 scope statistics; statistics do not depend on acceptance (10.1)"),
+        "FTS5 scope statistics and the rowids of revision sources; neither depends on acceptance or time (10.1)"),
     ("opencrab/stores/local_sql_doc_store.py", "self:_node_bm25_ok"): "capability flag, no rows",
     ("opencrab/stores/_node_bm25_cache.py", "self:_cache"): "same as local_sql_doc_store self:_bm25_cache",
     ("opencrab/stores/_sql_graph_base.py", "self:_graph_tx_state"): "transaction state of this thread, no rows",
