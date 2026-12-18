@@ -132,9 +132,20 @@ class Legacy:
                 if k not in self.keep:
                     self.removed.append(v if isinstance(v, str) else canonical(v))
 
-    def copies(self):
-        return {text: list(struct.unpack(f'<{len(blob) // 8}f', bytes.fromhex(blob)))
-                for text, _, blob in self.vectors.values()}
+    def copies(self, conn, texts):
+        copies = {text: list(struct.unpack(f'<{len(blob) // 8}f', bytes.fromhex(blob)))
+                  for text, _, blob in self.vectors.values()}
+        missing = set(texts) - copies.keys()
+        if missing:
+            for text, blob, raw in conn.execute(
+                    f'SELECT document,embedding,metadata FROM {self.table} WHERE pack_id=? ORDER BY node_id',
+                    (self.pack,)):
+                if text in missing and metadata(raw).get('pack_id') == self.pack:
+                    copies[text] = list(struct.unpack(f'<{len(blob) // 4}f', blob))
+                    missing.remove(text)
+                    if not missing:
+                        break
+        return copies
 
     def finish(self, conn, stores):
         """판본 기록과 같은 작업 단위 안에서만 호출한다."""
@@ -157,8 +168,8 @@ class Legacy:
         if self.removed:
             space, kind, _ = self.nodes[0]
             stores.graph.update_node(self.key, stores.graph.get_node_digest(self.key), kind, self.keep, space)
-            for doc_space, _, _ in self.docs:
-                stores.docs.write_version_node_doc(doc_space, kind, self.key, self.keep)
+            for doc_space, doc_kind, _ in self.docs:
+                stores.docs.write_version_node_doc(doc_space, doc_kind, self.key, self.keep)
 
 
 def inspect(conn, table, pack, key, wanted, chunks):

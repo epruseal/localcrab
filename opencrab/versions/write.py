@@ -736,7 +736,10 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
             loader_builds.check(snapshot, parsed.pack_id, loader_build)
         if parsed.dry_run:
             return _dry_run(snapshot, parsed, principal)
-        copies = migration.check(snapshot, parsed, principal).copies() if migration else None
+        copies = None
+        if migration:
+            old = migration.check(snapshot, parsed, principal)
+            copies = old.copies(snapshot, (text for item in parsed.items for text in item.content.texts()))
     # 임베딩 전 교체는 여기서, 임베딩 중 교체는 쓰기 트랜잭션의 validate_pack_writes에서 막는다.
     if shared.pack_incarnation(parsed.pack_id) != incarnation:
         from opencrab.stores._single_file import PackWriteRejectedError
@@ -760,6 +763,8 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
             result = _write(wconn, parsed, stores, principal, channel, vectors, current)
             if old is not None:
                 old.finish(wconn, stores)
+                for source_id in old.sources:
+                    migration.sources.pop(source_id)
     except VersionWriteError:
         raise
     except Exception as exc:

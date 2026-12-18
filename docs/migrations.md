@@ -262,6 +262,10 @@ python -m pip install -e <체크아웃 경로> --no-deps
 4. `opencrab versions migrate --pack PACK --input DIR --plan PLAN.json --apply`를 실행한다. `ready` 팩의 소유자만 적용한다. 최초 설치로 생긴 빈 기록선 외에 계획이 달라지면 시작하지 않는다. `expected`는 자동으로 채우지 않는다. 전환은 옛 행의 소유, 지문과 본문 보존을 다시 확인한다. 모든 전환이 성공해야 마감한다. 이관의 마감 삭제 집합은 비어 있어야 한다.
 5. 중단된 실행은 같은 명령에 `--restart`를 더한다. 이미 확정한 대상만 건너뛴다. 입력이나 보존 행이 바뀌었으면 원인을 확인하고 다시 계획과 승인을 받는다. `versions verify`와 시점 조회를 확인한 뒤 서비스를 시작한다. 되돌림은 [설계 7.6절](issue-811-time-migration.md#76-실패와-재시작)을 따른다.
 
+**계획의 한계**: `dry_run`은 키별 판정이다. 같은 출처와 적용 조건에서 확정 유효 기간이 겹치면 적용 중 `version_period_overlap`으로 그 대상만 되돌린다. 앞 대상은 이미 확정됐을 수 있다. 설치 전 여러 팩을 계획한 경우 첫 적용이 전역 순번을 바꾼다. 다음 팩은 새 계획을 승인받는다. `store_in_use`이면 정비 구간의 다른 작성자를 확인한다.
+
+`nodes.jsonl`의 유지 속성에는 본문을 남기지 않는다. `text`, `body`, `content`에 값이 있으면 거부한다. 다른 속성에 본문이 남지 않는지도 직접 확인한다. `undecidable`은 시간 오류별 건수와 일반 입력의 미검증 날짜 키 수(`unverified_date`)다. 후자는 날짜를 추론하지 않고 검토용으로만 표시한다. `law_default_unchecked`는 해당 항목의 `basis_kind`에 표시한다.
+
 ## 12. PostgreSQL 판본 설치와 복원
 
 이 절차는 `STORAGE_MODE=pg`와 `pgvector`를 함께 쓰는 배치 전용이다. 네 저장소와 설정한 벡터 표가 같은 DB의 `public` 스키마에 있어야 한다. 일반 이관 도구는 판본 표를 복사하지 않는다. 판본 표가 있는 PostgreSQL에서 실행하면 `version_migration_unsupported`로 거부한다. 단일 SQLite 설치는 [11절](#11-판본-쓰기-켜기)을 따른다.

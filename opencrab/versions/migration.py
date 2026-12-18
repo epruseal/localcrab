@@ -16,7 +16,7 @@ from opencrab.pack.load_versions import _elapsed_ms, _event
 from opencrab.versions import admin, legacy, loader_build, schema, write
 from opencrab.versions.errors import VersionWriteError
 from opencrab.versions.legacy import canonical, digest
-from opencrab.versions.migration_build import Build
+from opencrab.versions.migration_build import Build, source_snapshot
 
 _ACCEPT = {'recorded', 'corrected', 'unchanged'}
 
@@ -42,7 +42,8 @@ def _prepare(conn, build):
 
 
 def _classification(item):
-    if any(item.time.get(k) == {'kind': 'unknown'} for k in ('event_at', 'valid_from', 'valid_to')):
+    if any(isinstance(value, dict) and value.get('kind') == 'unknown'
+           for value in (item.time.get(k) for k in ('event_at', 'valid_from', 'valid_to'))):
         return 'record_unknown'
     return 'record_with_evidence'
 
@@ -52,7 +53,16 @@ def _preview(conn, build, principal):
     result = write._dry_run(conn, build.parsed, principal)
     for entry, item in zip(result['items'], build.parsed.items, strict=True):
         entry.pop('detail', None)
-        entry['classification'] = _classification(item)
+        if item.index in build.time_errors:
+            entry['result'] = build.time_errors[item.index]
+        code = entry['result']
+        if code.startswith(('time_', 'invalid_time_', 'invalid_period_', 'end_', 'inclusive_end_')):
+            entry['classification'] = 'not_migrated'
+            entry['time_error'] = code
+        else:
+            entry['classification'] = _classification(item)
+        if item.time.get('basis_kind') == 'law_default_unchecked':
+            entry['basis_kind'] = 'law_default_unchecked'
         state = entry.get('state', {})
         if state.get('kind') == 'absent':
             entry['expected'] = 'absent'
@@ -71,7 +81,11 @@ def _inspect(conn, table, build, key):
     if not wanted and item.event:
         wanted = (item.space, item.node_type, {**(item.target_properties or {}), 'pack_id': build.pack})
     old = legacy.inspect(conn, table, build.pack, key, wanted, build.chunks)
+    if old.nodes and any(old.keep.get(k) for k in ('text', 'body', 'content')):
+        old.errors.add('legacy_text_retained')
     if not old.nodes:
+        if key in build.nodes:
+            old.errors.add('ordinary_addition')
         if not item.event:
             old.errors.add('logical_target_mismatch')
         else:
@@ -109,13 +123,21 @@ def _plan(conn, build, principal=None):
                         'retained': old.retained,
                         'not_preserved': lost, 'errors': reasons, 'target': digest(key)})
     preserved = build.check_preserved(conn, table, legacy_rows)
-    classes['not_migrated'] = preserved['not_migrated']
+    classes['not_migrated'] += preserved['not_migrated']
     errors.extend(preserved['errors'])
+    undecidable = Counter(e['time_error'] for e in preview['items'] if 'time_error' in e)
+    # 일반 행의 날짜는 시간 축으로 추정하지 않는다. 검토할 키 수만 보고한다.
+    dates = {'date', 'timestamp', 'started_at', 'ended_at', 'promulgated', 'effective_date'}
+    fields = [props for key, (_, _, props) in build.nodes.items() if key not in build.groups]
+    fields.extend(row.get('metadata') or {} for row in build.chunks.values())
+    count = sum(len(dates.intersection(props)) for props in fields)
+    if count:
+        undecidable['unverified_date'] = count
     return {'ok': not errors, 'input': build.fingerprint, 'store': store, 'epoch': preview['epoch'] or None,
             'clock': write._clock(conn)[1],
             'targets': targets, 'classes': dict(classes), 'preserved': preserved, 'finalize': preserved['missing'],
             'delete_sources': sum(len(r.sources) for r in legacy_rows), 'errors': sorted(set(errors)),
-            'undecidable': dict(Counter(e['result'] for e in preview['items'] if e['result'] not in _ACCEPT))}
+            'undecidable': dict(undecidable)}
 
 
 def plan_file(path, pack, folder):
@@ -180,6 +202,7 @@ class Transition:
     store: str
     epoch: str
     clock: int
+    sources: dict
 
     def check(self, conn, batch, principal):
         if (batch.pack_id != self.build.pack or _prepare(conn, self.build) != self.store
@@ -188,6 +211,8 @@ class Transition:
         old = _inspect(conn, self.table, self.build, self.key)
         if old.errors - {'preserved_row_changed', 'logical_target_mismatch'}:
             raise VersionWriteError(sorted(old.errors)[0])
+        if source_snapshot(conn, self.build.pack) != self.sources:
+            raise VersionWriteError('legacy_changed')
         if old.fingerprint != self.approved['legacy_digest'] or old.counts != self.approved['delete']:
             raise VersionWriteError('legacy_changed')
         if old.errors:
@@ -220,19 +245,23 @@ def apply_plan(pack, folder, approved, *, graph, docs, vec, sql, restart=False, 
             write.require_enabled(conn)
             actual = _plan(conn, build, principal)
             done = _compare(approved, actual, restart)
+            sources = source_snapshot(conn, pack)
+            claimed = loader_build.recorded(conn, pack)
+            current = claimed is not None and claimed['id'] == build.build.id and claimed['built_at_us'] == build.build.built_at_us
         clock = actual['clock']
         for index, key in enumerate(build.order):
             target = actual['targets'][index]
-            if index in done or (not any(target['delete'].values()) and
-                                 all(it['result'] == 'unchanged' for it in target['items'])):
+            noop = not any(target['delete'].values()) and all(it['result'] == 'unchanged' for it in target['items'])
+            if current and (index in done or noop):
                 continue
-            transition = Transition(build, key, target, vec._table, actual['store'], actual['epoch'], clock)
+            transition = Transition(build, key, target, vec._table, actual['store'], actual['epoch'], clock, sources)
             result = write.record_versions(build.batch(key), graph=graph, docs=docs, vec=vec, sql=sql,
                                            principal=principal, channel='loader', loader_build=build.build,
                                            hybrid=hybrid, migration=transition)
             if result['seq'] is not None:
                 clock = result['seq']
-            committed += 1
+            current = True
+            committed += int(not noop)
             _event(logging.INFO, 'versions migrate target run=%s index=%d seq=%s elapsed_ms=%d',
                    run, index, result['seq'], _elapsed_ms(start))
         with shared.read_transaction() as conn:

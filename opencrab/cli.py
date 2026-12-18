@@ -2228,6 +2228,8 @@ def _migration_failure(exc: Exception) -> None:
         error = exc.error
     elif refusal:
         error = refusal.payload["error"]
+    elif isinstance(exc, TimeoutError):
+        error = "store_in_use"
     elif isinstance(exc, (ValueError, KeyError, OSError, TypeError)):
         error = "invalid_request"
     else:
@@ -2275,10 +2277,14 @@ def versions_migrate(pack_id: str, folder: str, plan_path: str, apply_changes: b
         approved = json.loads(Path(plan_path).read_text(encoding="utf-8"))
         if not isinstance(approved, dict) or approved.get("ok") is not True:
             raise ValueError("invalid approval")
-        principal = _versions_principal()
-        stores = _versions_write_stores()
-        with principal_scope(principal), write_lock():
-            report = entry.migrate(pack_id, folder, approved, stores=stores, restart=restart)
+        from opencrab.config import get_settings
+        from opencrab.versions import admin
+
+        with admin.bound_store(get_settings()):
+            principal = _versions_principal()
+            stores = _versions_write_stores()
+            with principal_scope(principal), write_lock():
+                report = entry.migrate(pack_id, folder, approved, stores=stores, restart=restart)
     except Exception as exc:
         _migration_failure(exc)
         return

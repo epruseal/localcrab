@@ -10,11 +10,22 @@ from pathlib import Path
 from opencrab.pack import load_versions as loader
 from opencrab.pack import normalize
 from opencrab.pack.jsonl_io import iter_jsonl
-from opencrab.pack.load import _is_anchor_node
+from opencrab.pack.load import _doc_owner_pred, _is_anchor_node
+from opencrab.stores._sql_dialect import SQLITE
 from opencrab.versions import owned
 from opencrab.versions.errors import VersionWriteError
 from opencrab.versions.legacy import canonical, digest, metadata
 from opencrab.versions.request import parse_batch
+
+
+def ordinary_sources(conn, pack):
+    return conn.execute('SELECT source_id,text,metadata,ingested_at FROM doc_sources WHERE '
+                        + _doc_owner_pred(SQLITE) + ' AND source_id NOT IN (SELECT source_id FROM content_sources) '
+                        'ORDER BY source_id', {'pack': pack})
+
+
+def source_snapshot(conn, pack):
+    return {r[0]: digest(list(r)) for r in ordinary_sources(conn, pack)}
 
 
 def _unique(pairs):
@@ -70,7 +81,22 @@ class Build:
                 raise VersionWriteError('invalid_request')
             items.extend(line['items'])
         self.raw = {'pack_id': pack, 'items': items, 'sources': sources}
-        self.parsed = parse_batch(self.raw)
+        self.time_errors = {}
+        # 잘못된 시각도 해당 키의 거부로 보고한다. 대체 입력은 키와 본문 해석에만 쓴다.
+        preview = list(items)
+        while True:
+            try:
+                self.parsed = parse_batch({**self.raw, 'items': preview})
+                break
+            except VersionWriteError as exc:
+                if (exc.item is None or exc.item in self.time_errors or
+                        exc.error not in ('invalid_time_value', 'invalid_time_zone', 'time_boundary_required')):
+                    raise
+                self.time_errors[exc.item] = exc.error
+                item = items[exc.item]
+                version = dict(item['version'])
+                version.pop('jurisdiction_time_zone', None)
+                preview[exc.item] = {**item, 'version': version, 'time': {}, 'source_dates': {}}
         self.groups = defaultdict(list)
         providers = {}
         for it in self.parsed.items:
@@ -96,7 +122,7 @@ class Build:
         """보존 대상은 쓰지 않는다. 공간별 문서와 벡터를 포함한 전체 행을 승인에 묶는다."""
         pack = self.pack
         registered = owned.pack_owned(conn, pack)
-        exclude = set(self.groups) | registered['contents']
+        exclude = set(self.groups) | registered['nodes']
         old_src = {sid for target in old for sid in target.sources} | registered['sources']
         old_vec = {vid for target in old for vid in target.vectors} | registered['sources']
         errors, missing = [], []
@@ -121,7 +147,7 @@ class Build:
             props = metadata(raw)
             observe('node', row)
             nodes.add(key)
-            if _is_anchor_node(key, props):
+            if _is_anchor_node(key, props) and key not in self.nodes:
                 continue
             props.pop('owner_id', None)
             props.pop("id", None)
@@ -134,8 +160,7 @@ class Build:
                 observe('doc', row)
                 if key not in nodes and not _is_anchor_node(key, metadata(row['properties'])):
                     compare('row', key, None, None)
-        for row in conn.execute("SELECT source_id,text,metadata,ingested_at FROM doc_sources "
-                                "WHERE json_extract(metadata,'$.pack_id')=? ORDER BY source_id", (pack,)):
+        for row in ordinary_sources(conn, pack):
             key, text, raw, _ = row
             if key in old_src:
                 continue
@@ -146,6 +171,11 @@ class Build:
             meta = metadata(raw)
             if supplied:
                 normalized = normalize.transform_chunk_meta(pack, supplied)
+                if not meta.get('pack_id'):
+                    # 기존 source 폴백 행은 빌더가 덧붙일 소유 태그 없이 비교한다.
+                    normalized.pop('pack_id', None)
+                    if 'pack_id' in meta:
+                        normalized['pack_id'] = meta['pack_id']
                 if 'space' in meta or normalize.raw_chunk_space(supplied):
                     normalized = normalize.with_chunk_space(normalized, normalize.resolve_chunk_space(supplied, meta))
                 expected = (supplied['text'], normalized)
