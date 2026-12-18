@@ -124,6 +124,43 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
   JSON으로 내고, 주지 않으면 오류 이름과 설명을 한 줄로 낸다. `--known-seq`가 정수가
   아니어도 사용법 오류가 아니라 `invalid_known_seq`다.
 
+## ontology_record_versions와 판본 쓰기 입구 (#848, #808 U2)
+
+판본과 사건을 유효 기간이나 사건 시각과 함께 쓰는 WRITE 도구다. 계약은
+`docs/issue-808-write-contract.md`이고, 묶음 형식은 7절, 오류는 14절이다. 네 입구(MCP, REST, CLI,
+by-pack 적재기)는 모두 `opencrab.versions.entry`를 거쳐 하나의 쓰기 함수(`record_versions`, W-01)를
+부른다. 입구는 묶음 내용을 바꾸지 않고 자기 채널 값만 넘긴다. 그 값은 `record_tx.channel`에 남는다.
+판본 스키마가 설치된 단일 SQLite 저장소에서만 쓰고, 그 밖의 저장소는 `version_write_unavailable`이다.
+
+- MCP `ontology_record_versions`: 인자는 묶음 객체 하나(`batch`)다. 묶음의 모든 키가 묶음 검증에 닿으므로
+  기록 축 키(`recorded_at` 등)도 다른 입구와 같은 오류 이름을 받는다. 응답은 성공 응답 또는 14절 오류
+  객체다. 입구 차이가 하나 있다. 묶음 안의 신원 키(`owner_id` 등)는 도구 디스패처가 먼저
+  `ForbiddenArgumentError`로 거부한다. 다른 입구에서는 묶음 검증의 `invalid_request`다.
+- REST `POST /api/versions`: 본문은 묶음 객체다. bearer 인증이 필요하다. 거부의 `detail`은 14절 오류
+  객체다. 상태 코드는 입력 오류 400, 상태 충돌 409(`version_precondition_required`,
+  `version_state_conflict`, `pack_write_rejected` 등), 쓰기 불가 503, 예상 밖
+  실패 500이다. 팩 없음 404와 공개된 남의 팩 403의 `detail`은 `/api/nodes`와 같은 문장이다. 계량은 확정한
+  묶음(`seq`가 있는 응답)만 남긴다.
+- CLI `opencrab versions record --input PATH|- [--dry-run]`: 결과를 JSON 한 줄로 낸다. 거부와 예상 밖
+  실패는 종료 코드 1이다. `record`와 `load`는 로컬 사용자가 없거나 비활성이면 `principal_required`를 낸다.
+  인증 저장소를 열거나 사용자 조회에 실패하면 `version_write_failed`를 낸다.
+- CLI `opencrab versions load --pack PACK --input versions.jsonl [--fill-expected] [--dry-run]`: 팩 빌드가
+  낸 판본 입력(샤드 포함)을 적재한다. 한 줄이 한 묶음이고 한 트랜잭션이다. 줄 키는 `build`(필수,
+  `{id, built_at}`, `built_at`은 오프셋을 적은 일시), `sources`, `items`다. 모든 줄의 `build`가 같아야
+  한다. 팩마다 마지막 적재 빌드를 기록하고 그보다 옛 빌드(같은 시각의 다른 빌드 포함)는
+  `version_build_stale`로 거부한다(W-T05b). 기록 대조와 갱신은 각 줄의 쓰기 트랜잭션 안에서 한다.
+  첫 거부에서 멈추고 앞 줄의 확정은 남는다. 보고의 `version_ids`는 쓴 판본과 `unchanged` 판본의 id
+  전부이고, 외부 오케스트레이터가 `incremental_finalize(version_input=...)`에 넘긴다.
+  `--fill-expected`는 원자료를 권위로 삼는 전량 재적재용이다. `expected`가 없는 `record` 항목만 채우고
+  철회 상태와 `retract` 항목은 채우지 않는다. `--dry-run`과 함께 쓰면 보충한 기대 상태로 예상 결과를 다시 판정한다.
+  `LOCAL_DATA_DIR`가 없거나 디렉터리가 아니면 저장소를 열기 전에 `version_write_unavailable`로 거부한다.
+  적재 기록 표(`version_loader_builds`)는 판본 스키마
+  판정의 기대 목록 밖이다. 이 표가 없는 설치 파일에서는 적재기만 쓰기 불가이고
+  [판본 쓰기 켜기](migrations.md#11-판본-쓰기-켜기) 절차의 `opencrab versions install --apply`가 표를 더한다.
+- 예상 밖 실패는 응답과 기록에 예외 원문을 싣지 않는다. 응답은 `version_write_failed`와 형 이름이다.
+  적재기는 실행마다 식별자를 두고 시작, 줄 확정, 멈춤, 실패, 완료를 고정 단계와 집계로 기록한다
+  (`docs/observability-rules.md`).
+
 ## 변경 통지에 관한 상태
 
 레지스트리가 import 시점 고정이므로 `listChanged` 미선언이 진실한 선언이라는 #243
@@ -144,6 +181,10 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 .venv/bin/pytest tests/test_versions_judge.py tests/test_versions_read.py tests/test_versions_read_pages.py \
   tests/test_versions_read_args.py tests/test_versions_read_judge_sql.py tests/test_versions_read_pg.py \
   tests/test_versions_read_plan.py -q
+
+# 판본 쓰기 입구(ontology_record_versions, REST, CLI, 적재기). 공통 사례는 입구마다 다시 돈다
+.venv/bin/pytest tests/test_versions_write.py tests/test_versions_integration.py \
+  tests/test_versions_entries.py tests/test_versions_load.py -q
 
 # 혼합 검색의 시점 판본(ontology_query, REST, CLI)
 .venv/bin/pytest tests/test_versioned_search_legs.py tests/test_versioned_search_response.py \

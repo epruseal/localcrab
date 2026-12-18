@@ -584,6 +584,10 @@ _SINGLE_NOT_BOOTSTRAPPED = (
 )
 
 
+class LocalPrincipalRequiredError(RuntimeError):
+    """로컬 사용자가 없거나 비활성이다. 저장소를 열거나 조회하지 못한 경우와 구분한다."""
+
+
 def require_local_principal() -> Principal:
     """Return the enabled local-user Principal, or raise with what to do.
 
@@ -618,9 +622,9 @@ def require_local_principal() -> Principal:
     if settings.single_sqlite_file:
         # 단일 root의 사용자는 병합 입력에서 온다. init과 bootstrap-on-empty는 사용자를 만들지 않으므로
         # 그 안내를 따르면 막다른 길이다(#671).
-        not_bootstrapped = RuntimeError(_SINGLE_NOT_BOOTSTRAPPED)
+        not_bootstrapped = LocalPrincipalRequiredError(_SINGLE_NOT_BOOTSTRAPPED)
     else:
-        not_bootstrapped = RuntimeError(
+        not_bootstrapped = LocalPrincipalRequiredError(
             "No local user is bootstrapped. Run 'opencrab init' first -- it "
             "creates the local user and issues its first token. (Looked for a "
             f"local user under {settings.local_data_dir!r}. If this process is "
@@ -661,7 +665,7 @@ def require_local_principal() -> Principal:
         if principal is None:
             raise not_bootstrapped
         if principal.disabled:
-            raise RuntimeError(
+            raise LocalPrincipalRequiredError(
                 f"The local user ({principal.user_id}) is disabled. Re-enable it "
                 f"with 'opencrab user enable {principal.user_id}'."
             )

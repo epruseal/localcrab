@@ -172,6 +172,12 @@ PRINCIPAL_REFUSAL_EXPECTED = {
         "asserts the refusal",
     "tests/test_auth_boundary.py::TestPrincipalResolutionCreatesNothing::test_local_refusal_leaves_no_files":
         "asserts the refusal, and that it creates nothing on the way out",
+    **{
+        f"tests/test_versions_entries.py::test_cli_principal_is_required[{state}-{cmd}]":
+            "로컬 사용자 부재를 저장소 장애와 구분하는 CLI 거부 응답을 검사한다"
+        for state in ("missing_store", "missing_table", "no_user")
+        for cmd in ("record", "load")
+    },
 }
 
 

@@ -128,7 +128,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/versions/move.py', 'move_protected_vector', 'vector_sql'): ('5b2c8b194dced5c8', 'checked: the protected vector move itself; it requires the version pack to be the new partition and the same embedding and document (#843)'),
     ('opencrab/versions/move.py', 'move_targets', 'vector_sql'): ('8ee2c71fa984a06b', 'untouched: updates logical_targets, not vector rows; the CASCADE moves versions'),
     ('opencrab/versions/owned.py', '_subset', 'vector_sql'): ('8a3836f8f2cd8c28', 'untouched: dynamic SELECT of version tables'),
-    ('opencrab/versions/owned.py', 'delete_pack_versions', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: deletes version tables, not vector rows, under the pending delete operation'),
+    ('opencrab/versions/owned.py', 'delete_pack_versions', 'vector_sql'): ('a4eddddc04f7cacf', 'untouched: deletes version tables and the loader build row, not vector rows, under the pending delete operation'),
     ('opencrab/versions/pg_schema.py', '_rows', 'vector_sql'): ('5a85728cf8e77e74', 'untouched: 스키마 판정에 필요한 카탈로그와 기록 상태를 읽는다.'),
     ('opencrab/versions/pg_schema.py', 'install', 'vector_sql'): ('c274a1f28c854f77', 'untouched: 판본 객체를 만들고 기록 순번 0과 시계를 초기화한다.'),
     ('opencrab/versions/pg_schema.py', 'protect_vector_table', 'vector_sql'): ('ac68bf1a0b71c9a0', 'untouched: 벡터 행을 바꾸지 않고 보호 트리거만 만든다.'),

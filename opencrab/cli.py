@@ -104,6 +104,7 @@ def _make_stores(
     vector: bool = False,
     doc: bool = False,
     sql: bool = False,
+    json_errors: bool = False,
 ) -> SimpleNamespace:
     """Construct only the store backends a command actually needs.
 
@@ -149,7 +150,7 @@ def _make_stores(
                     close()
                 except Exception:  # noqa: BLE001, S110 - the original error wins
                     pass
-        if isinstance(exc, ChromaLockTimeoutError):
+        if isinstance(exc, ChromaLockTimeoutError) and not json_errors:
             # Same operator-facing shape the rest of this module uses for a
             # deployment problem: an actionable message and exit 1, not a
             # traceback. The vector-store call sits outside every command's
@@ -2193,6 +2194,102 @@ def versions_verify(pack_id: str | None, file_path: str | None, as_user: str | N
         raise SystemExit(exc.rc) from exc
     if result.get("ok") is False:
         raise SystemExit(1)
+
+
+def _versions_emit(payload: dict[str, Any], *, failed: bool) -> None:
+    """판본 쓰기 명령의 결과를 JSON 한 줄로 낸다. 거부와 실패는 종료 코드 1이다(#848)."""
+    click.echo(json.dumps(payload, ensure_ascii=False, default=str))
+    if failed:
+        raise SystemExit(1)
+
+
+def _versions_principal():
+    from opencrab.auth import LocalPrincipalRequiredError, require_local_principal
+
+    try:
+        return require_local_principal()
+    except LocalPrincipalRequiredError:
+        _versions_emit({"error": "principal_required", "item": None, "version_id": None,
+                        "detail": "an enabled local user is required"},
+                       failed=True)
+
+
+def _versions_write_stores():
+    from opencrab.config import get_settings
+    # 한 번 실행하는 CLI에는 무효화할 검색 캐시가 없다.
+    return _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True, json_errors=True)
+
+
+@versions.command("record")
+@click.option("--input", "input_path", required=True, help="판본 묶음 JSON 파일. -는 표준 입력이다.")
+@click.option("--dry-run", is_flag=True, help="쓰지 않고 항목마다 저장 상태와 예상 결과를 낸다.")
+def versions_record(input_path: str, dry_run: bool) -> None:
+    """판본 묶음 하나를 쓴다(#808 U2, #848). 묶음 형식은 docs/issue-808-write-contract.md 7절이다.
+
+    결과는 JSON 한 줄이다. 거부는 14절 오류 객체를 내고 종료 코드 1로 끝난다.
+    """
+    from opencrab.auth import principal_scope
+    from opencrab.locking import write_lock
+    from opencrab.versions import entry
+
+    try:
+        text = sys.stdin.read() if input_path == "-" else Path(input_path).read_text(encoding="utf-8")
+        batch: Any = json.loads(text)
+    except (OSError, ValueError, UnicodeDecodeError):
+        _versions_emit({"error": "invalid_request", "item": None, "version_id": None,
+                        "detail": "the input is not a readable JSON document"}, failed=True)
+        return
+    if dry_run and isinstance(batch, dict):
+        batch = {**batch, "dry_run": True}
+    try:
+        principal = _versions_principal()
+        stores = _versions_write_stores()
+        with principal_scope(principal), write_lock():
+            result = entry.record(batch, graph=stores.graph, docs=stores.doc, vec=stores.vector, sql=stores.sql,
+                                  principal=principal, channel="cli")
+    except Exception as exc:  # noqa: BLE001 -- 예외 원문을 출력과 기록에 싣지 않는다(관측 규칙)
+        refused = entry.refusal(exc)
+        _versions_emit(refused.payload if refused is not None else entry.failure("cli", exc), failed=True)
+        return
+    _versions_emit(result, failed=False)
+
+
+@versions.command("load")
+@click.option("--pack", "pack_id", required=True, help="판본을 적재할 팩.")
+@click.option("--input", "input_path", required=True, help="팩 빌드의 versions.jsonl(샤드 포함).")
+@click.option("--fill-expected", is_flag=True,
+              help="쓰기 전에 dry_run으로 빠진 expected를 채운다. 원자료를 권위로 삼는 전량 재적재용이다.")
+@click.option("--dry-run", is_flag=True, help="쓰지 않고 줄마다 저장 상태와 예상 결과를 낸다.")
+def versions_load(pack_id: str, input_path: str, fill_expected: bool, dry_run: bool) -> None:
+    """by-pack 판본 입력을 적재한다(#808 U2, #848). 한 줄이 한 묶음이다.
+
+    옛 빌드는 version_build_stale로 거부한다. 첫 거부에서 멈추고 앞 줄의 확정은 남는다. 결과는 실행 보고
+    JSON 한 줄이다. 멈춤과 거부는 종료 코드 1이다.
+    """
+    from opencrab.auth import principal_scope
+    from opencrab.locking import write_lock
+    from opencrab.pack.live_data import require_live_data
+    from opencrab.pack.load_versions import load_versions
+    from opencrab.versions import entry
+
+    # 저장소 생성과 잠금이 디렉터리를 만들기 전에 확인한다. 함수 자체도 같은 가드를 지킨다.
+    try:
+        require_live_data("load_versions")
+    except SystemExit:
+        _versions_emit({"error": "version_write_unavailable", "item": None, "version_id": None,
+                        "detail": "the loader requires an existing data directory"}, failed=True)
+        return
+    try:
+        principal = _versions_principal()
+        stores = _versions_write_stores()
+        with principal_scope(principal), write_lock():
+            report = load_versions(pack_id, input_path, graph=stores.graph, docs=stores.doc, vec=stores.vector,
+                                   sql=stores.sql, fill_expected=fill_expected, dry_run=dry_run)
+    except Exception as exc:  # noqa: BLE001 -- 예외 원문을 출력과 기록에 싣지 않는다(관측 규칙)
+        refused = entry.refusal(exc)
+        _versions_emit(refused.payload if refused is not None else entry.failure("cli", exc), failed=True)
+        return
+    _versions_emit(report, failed=report["stopped"] is not None)
 
 
 # ---------------------------------------------------------------------------

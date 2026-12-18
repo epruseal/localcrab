@@ -77,6 +77,8 @@ class ToolSpec:
     # issue #65's review; issue #105 corrected the idempotency rationale
     # originally recorded here — see `tool()`'s docstring below).
     writes: bool = False
+    # 도구 실행과 잠금 실패를 같은 응답으로 내는 도구만 지정한다. 인가와 인자 검사는 제외한다.
+    execution_error: Callable[[Exception], dict[str, Any]] | None = None
 
 
 def tool(
@@ -86,6 +88,7 @@ def tool(
     access: AccessTier,
     order: int | None = None,
     writes: bool = False,
+    execution_error: Callable[[Exception], dict[str, Any]] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register `fn` as the handler for MCP tool `name`, with its tools/list schema.
 
@@ -147,7 +150,8 @@ def tool(
         if collision is not None:
             raise ValueError(f"tool {name!r} order={resolved_order} collides with {collision!r}")
         _REGISTRY[name] = ToolSpec(
-            name=name, schema=schema, fn=fn, order=resolved_order, access=access, writes=writes
+            name=name, schema=schema, fn=fn, order=resolved_order, access=access, writes=writes,
+            execution_error=execution_error,
         )
         return fn
 
@@ -547,8 +551,13 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
         raise argument_error
 
     # Step 4: execute.
-    with principal_scope(principal):
-        if spec.writes:
-            with _write_lock(purpose=f"mcp tool: {name}"):
-                return spec.fn(**arguments)
-        return spec.fn(**arguments)
+    try:
+        with principal_scope(principal):
+            if spec.writes:
+                with _write_lock(purpose=f"mcp tool: {name}"):
+                    return spec.fn(**arguments)
+            return spec.fn(**arguments)
+    except Exception as exc:
+        if spec.execution_error is None:
+            raise
+        return spec.execution_error(exc)

@@ -42,6 +42,23 @@ WRITE_FUNCS = {
     "delete_pack", "load_nodes", "load_nodes_incremental",
     "load_edges", "load_chunks", "load_chunks_incremental", "incremental_finalize",
 }
+# 판본 입력 적재기(#848)도 같은 가드 계약을 진다. 정의 모듈이 다르다.
+LOADER_WRITE_FUNCS = {"load_versions"}
+ALL_WRITE_FUNCS = WRITE_FUNCS | LOADER_WRITE_FUNCS
+
+
+def _write_function_defs() -> dict:
+    """가드 계약 대상 모듈(``pack/load.py``, ``pack/load_versions.py``)의 최상위 함수 정의."""
+    from opencrab.pack import load_versions
+
+    defined = {}
+    for module in (pack_load, load_versions):
+        src = pathlib.Path(module.__file__).read_text(encoding="utf-8")
+        defined.update({
+            n.name: n for n in ast.parse(src).body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        })
+    return defined
 
 
 # ───────────────────────── 계약: 가드 커버리지 ─────────────────────────
@@ -59,13 +76,9 @@ class TestGuardCoverageContract:
     """
 
     def test_every_write_function_calls_the_guard(self):
-        src = pathlib.Path(pack_load.__file__).read_text(encoding="utf-8")
-        defined = {
-            n.name: n for n in ast.parse(src).body
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
+        defined = _write_function_defs()
         missing = []
-        for name in sorted(WRITE_FUNCS):
+        for name in sorted(ALL_WRITE_FUNCS):
             fn = defined.get(name)
             if fn is None:
                 missing.append(f"{name}: 정의 자체가 없다 — 이름이 바뀌었으면 이 목록도 고쳐라")
@@ -84,13 +97,9 @@ class TestGuardCoverageContract:
         중간에 있으면 그 앞의 스토어 접근이 무가드로 실행된다. 순서를 안 보면
         가드를 함수 끝으로 옮기는 변이가 위 테스트를 그대로 통과한다.
         """
-        src = pathlib.Path(pack_load.__file__).read_text(encoding="utf-8")
-        defined = {
-            n.name: n for n in ast.parse(src).body
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
+        defined = _write_function_defs()
         late = []
-        for name in sorted(WRITE_FUNCS):
+        for name in sorted(ALL_WRITE_FUNCS):
             body = defined[name].body
             first = body[1] if isinstance(body[0], ast.Expr) and isinstance(
                 getattr(body[0], "value", None), ast.Constant) else body[0]
@@ -104,13 +113,9 @@ class TestGuardCoverageContract:
 
     def test_guard_ctx_names_the_function(self):
         """가드에 넘기는 ctx 가 함수 이름과 같아야 진단이 쓸모 있다."""
-        src = pathlib.Path(pack_load.__file__).read_text(encoding="utf-8")
-        defined = {
-            n.name: n for n in ast.parse(src).body
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
+        defined = _write_function_defs()
         wrong = []
-        for name in sorted(WRITE_FUNCS):
+        for name in sorted(ALL_WRITE_FUNCS):
             for x in ast.walk(defined[name]):
                 if (isinstance(x, ast.Call) and isinstance(x.func, ast.Name)
                         and x.func.id == "require_live_data"):

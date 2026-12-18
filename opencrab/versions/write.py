@@ -1,9 +1,10 @@
 """판본 쓰기 함수 ``record_versions``(#808 계약 W-01, 7절~9절, #807 모델 7.2절).
 
-묶음 하나가 단일 SQLite 공유 작업 단위 하나다. 외부 입구(MCP, REST, CLI)는 이 함수를 아직 부르지
-않는다(S-10). 순서는 입력 검증, 임베딩, ``BEGIN IMMEDIATE``, 팩 세대 확인, 상태 읽기와 판정, 시계 행,
-논리 대상, 결과 단위, 판본, 개정본(그래프 노드, 노드 문서, 엣지, 벡터, 원문, 재검증, 등록), 상태와 근거,
-중첩 검사, ``record_tx``, COMMIT이다.
+묶음 하나가 단일 SQLite 공유 작업 단위 하나다. 외부 입구(MCP, REST, CLI, by-pack 적재기)는
+``opencrab.versions.entry``를 거쳐 이 함수를 부른다(#848, U2). 순서는 입력 검증, 임베딩,
+``BEGIN IMMEDIATE``, 팩 세대 확인, 적재 빌드 대조, 상태 읽기와 판정, 시계 행, 논리 대상, 결과 단위, 판본,
+개정본(그래프 노드, 노드 문서, 엣지, 벡터, 원문, 재검증, 등록), 상태와 근거, 중첩 검사, ``record_tx``,
+COMMIT이다.
 """
 
 from __future__ import annotations
@@ -11,13 +12,13 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from opencrab.versions import identity as vid
+from opencrab.versions import loader_build as loader_builds
 from opencrab.versions import schema as vschema
 from opencrab.versions.decide import CONFLICT, REFUSALS, decide, public_state
 from opencrab.versions.errors import VersionWriteError, trigger_error_name
@@ -45,20 +46,6 @@ def _unavailable(detail: str) -> VersionWriteError:
 def _canonical(value: Any) -> str:
     """정규 JSON 문자열. 묶음 안 선언 대조에 쓴다."""
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-@contextmanager
-def _read_snapshot(conn: sqlite3.Connection) -> Iterator[None]:
-    """현재 스레드 연결에서 읽기 트랜잭션 하나를 연다. 이미 트랜잭션 안이면 그것을 쓴다."""
-    if conn.in_transaction:
-        yield
-        return
-    conn.execute("BEGIN")
-    try:
-        yield
-    finally:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
 
 
 def _shared_file(graph: Any, docs: Any, vec: Any, sql: Any) -> Any:
@@ -708,37 +695,40 @@ def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any) -> dict[str
 
 
 def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any,
-                    channel: str, hybrid: Any = None) -> dict[str, Any]:
-    """판본 묶음 하나를 쓴다. 거부는 ``VersionWriteError``다(#808 계약 14절)."""
+                    channel: str, hybrid: Any = None, loader_build: Any = None) -> dict[str, Any]:
+    """판본 묶음 하나를 쓴다. 거부는 ``VersionWriteError``다(#808 계약 14절).
+
+    ``loader_build``는 by-pack 적재기(채널 ``loader``)만 넘긴다(#848). 검증된 빌드 식별
+    (``loader_build.LoaderBuild``)이다. 쓰기 트랜잭션 안에서 팩의 빌드 기록과 대조하고 이 빌드로 둔다.
+    모든 항목이 ``unchanged``이어도 기록 갱신은 확정한다. ``dry_run``은 대조만 한다.
+    """
     if channel not in CHANNELS:
         raise ValueError(f"unsupported channel: {channel!r}")
+    if loader_build is not None and channel != "loader":
+        raise ValueError("loader_build is only for the loader channel")
     parsed = parse_batch(batch)
     shared = _shared_file(graph, docs, vec, sql)
     from opencrab.pack.write_gate import authorize
 
     conn = shared.connection()
-    if parsed.dry_run:
-        if shared.in_unit_of_work:
-            raise _unavailable("dry_run reads outside a write transaction")
-        # 인가, 소유 조회와 상태 조회를 한 읽기 스냅숏에서 한다. 조회 사이에 다른 팩이 같은 판본을
-        # 등록해도 그 판본의 상태를 내지 않는다(8.3절).
-        with _read_snapshot(conn):
-            authorize(sql, principal, parsed.pack_id)
-            require_enabled(conn)
-            return _dry_run(conn, parsed, principal)
-    # 인가한 팩 세대를 임베딩 전에 고정한다. 세대를 인가 앞뒤에서 읽어 같을 때만 쓴다. 그래서 인가와
-    # 세대 조회 사이의 재생성도 거부한다. 임베딩 중에 팩이 지워지고 다시 생기면 쓰기 트랜잭션 안의
-    # 세대 확인이 거부한다. 소유권도 트랜잭션 안에서 다시 확인한다(9.2절).
-    try:
-        before = shared.pack_incarnation(parsed.pack_id)
-    except RuntimeError:
-        before = None  # 없는 팩과 스키마 결손은 인가와 아래 두 번째 조회가 정한 오류로 낸다.
-    authorize(sql, principal, parsed.pack_id)
-    require_enabled(conn)
-    incarnation = shared.pack_incarnation(parsed.pack_id)
-    if incarnation is None:
-        raise _unavailable("the single SQLite store has no pack incarnation")
-    if before != incarnation:
+    if parsed.dry_run and shared.in_unit_of_work:
+        raise _unavailable("dry_run reads outside a write transaction")
+    # 별도 엔진 연결에서 인가하면 소유자가 바뀐 뒤의 빌드와 판본 상태가 섞인다.
+    # 읽기와 쓰기 모두 인가, 세대, 빌드와 미리보기를 같은 시점에서 판정한다.
+    if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+        raise _unavailable("version writes need foreign key enforcement")
+    with shared.read_transaction() as snapshot:
+        authorize(sql, principal, parsed.pack_id, snapshot=snapshot)
+        require_enabled(snapshot)
+        incarnation = shared.pack_incarnation(parsed.pack_id, snapshot=snapshot)
+        if incarnation is None:
+            raise _unavailable("the single SQLite store has no pack incarnation")
+        if loader_build is not None:
+            loader_builds.check(snapshot, parsed.pack_id, loader_build)
+        if parsed.dry_run:
+            return _dry_run(snapshot, parsed, principal)
+    # 임베딩 전 교체는 여기서, 임베딩 중 교체는 쓰기 트랜잭션의 validate_pack_writes에서 막는다.
+    if shared.pack_incarnation(parsed.pack_id) != incarnation:
         from opencrab.stores._single_file import PackWriteRejectedError
 
         raise PackWriteRejectedError("pack incarnation changed during authorization")
@@ -748,12 +738,14 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
     stores = _Stores(graph, docs, vec, sql)
     current: list[Item | None] = [None]
     try:
-        with shared_write_unit(sql) as wconn:
+        with shared_write_unit(sql, safe_log=True) as wconn:
             shared.validate_pack_writes({parsed.pack_id: incarnation})
             shared._uow.requested_pack = parsed.pack_id
             authorize(sql, principal, parsed.pack_id)
             require_enabled(wconn)
             shared.require_write_layout(node_indexes=True, docs=docs, graph=graph, vec=vec)
+            if loader_build is not None:
+                loader_builds.claim(wconn, parsed.pack_id, loader_build)
             result = _write(wconn, parsed, stores, principal, channel, vectors, current)
     except VersionWriteError:
         raise

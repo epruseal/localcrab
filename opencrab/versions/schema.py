@@ -53,6 +53,15 @@ DELETE_ORDER = (
 TABLES = ("record_tx", "record_clock", "logical_targets", "result_units", "versions",
           "content_revisions", "content_sources", "version_states", "state_evidence")
 
+# by-pack 판본 입력 적재기의 팩별 빌드 기록(#808 계약 8.3절, #848). 판본 데이터가 아니므로 ``TABLES``와
+# ``schema_state``의 기대 객체에 넣지 않는다. 그래서 이 표가 없는 기존 설치본도 ``installed``다. 설치 함수가
+# 새 설치와 기존 설치 모두에서 없으면 만든다(``packs.member_gen``과 같은 방식). 적재기만 이 표를 요구한다.
+LOADER_TABLE = "version_loader_builds"
+LOADER_TABLE_DDL = (
+    "CREATE TABLE version_loader_builds (pack_id TEXT PRIMARY KEY, build_id TEXT NOT NULL, "
+    "built_at_us INTEGER NOT NULL, built_at TEXT NOT NULL)"
+)
+
 _RTX = "REFERENCES record_tx(seq) DEFERRABLE INITIALLY DEFERRED"
 _KINDS = "('value', 'uncertain', 'unknown', 'unbounded')"
 
@@ -476,19 +485,42 @@ def has_member_gen(conn: sqlite3.Connection) -> bool:
     return "member_gen" in packs_columns(conn)
 
 
+class LoaderTableState:
+    ABSENT = "absent"
+    OK = "ok"
+    MISMATCH = "mismatch"
+
+
+def loader_table_state(conn: sqlite3.Connection) -> str:
+    """적재 기록 표의 상태. 없으면 absent, 정의가 기대와 같으면 ok, 다르면 mismatch다."""
+    row = conn.execute(
+        "SELECT type, sql FROM main.sqlite_master WHERE name = ? COLLATE NOCASE", (LOADER_TABLE,)).fetchone()
+    if row is None:
+        return LoaderTableState.ABSENT
+    if row[0] != "table" or _tokens(row[1] or "") != _tokens(LOADER_TABLE_DDL):
+        return LoaderTableState.MISMATCH
+    return LoaderTableState.OK
+
+
 def install(conn: sqlite3.Connection) -> None:
     """판본 객체를 만든다(내부 함수). 호출자가 쓰기 트랜잭션을 연다.
 
     예약 접두사 id 점검과 운영 잠금은 #811 V1의 설치 명령이 맡는다. ``packs.member_gen``이 없으면
     더한다(#809 계약 9.2절, #811 6.2절 4번). 판본 팩 이동이 원천과 대상 팩의 값을 올린다(#808 U3).
+    적재 기록 표(``LOADER_TABLE``)가 없으면 만든다. 정의가 다른 표가 있으면 거부한다(#848).
     """
     if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
         raise RuntimeError("version schema requires PRAGMA foreign_keys=ON")
     state = schema_state(conn)
     if state == VersionSchemaState.PARTIAL:
         raise RuntimeError("version schema is partially installed")
+    loader = loader_table_state(conn)
+    if loader == LoaderTableState.MISMATCH:
+        raise RuntimeError("version_loader_builds differs from the expected definition")
     if not has_member_gen(conn):
         conn.execute(MEMBER_GEN_DDL)
+    if loader == LoaderTableState.ABSENT:
+        conn.execute(LOADER_TABLE_DDL)
     if state == VersionSchemaState.INSTALLED:
         return
     for ddl in TABLE_DDL:
