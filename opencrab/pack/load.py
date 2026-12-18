@@ -4881,6 +4881,7 @@ def incremental_finalize(
     *,
     sql,
     version_input: set[str] | None = None,
+    migration: bool = False,
 ) -> dict:
     """증분 삭제 + 3원 대사. live는 live_pack_state()의 반환 dict.
 
@@ -4975,6 +4976,17 @@ def incremental_finalize(
     # 입력 쪽도 판본 소유 id를 뺀 집합으로 센다. 입력에 논리 대상만 남아도 일반 노드 입력 0건을 잡는다.
     pin_node_input = set(bypack_node_ids) - owned_ids
     pin_chunk_input = set(bypack_chunk_ids) - owned_ids
+    if migration:
+        # I-16: 보존 대조를 통과한 이관의 승인 삭제 집합은 항상 비어 있다.
+        # 일반 마감의 삭제 경로와 경고에는 진입하지 않는다. 후보가 있으면 비율과 무관하게 거부한다.
+        from opencrab.versions.errors import VersionWriteError
+
+        ordinary = {key for key in live_nodes if not _is_anchor(key)}
+        if (ordinary - pin_node_input or set(live_chunks) - pin_chunk_input
+                or set(doc_node_spaces) - bypack_node_ids or live_edges - applied_edges
+                or live_vecids - bypack_node_ids - bypack_chunk_ids - set(live_nodes)):
+            raise VersionWriteError("legacy_changed")
+        return {"node_del": 0, "chunk_del": 0, "edge_del": 0, "vec_orphan_del": 0, "doc_orphan_del": 0}
     if not pin_node_input and live_nodes:
         sys.exit(
             f"ERROR: [{pack_name}] by-pack 노드 0건 · 라이브 {len(live_nodes)}건 —"

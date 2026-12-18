@@ -250,6 +250,18 @@ python -m pip install -e <체크아웃 경로> --no-deps
    python -m opencrab.stores.single_restore <세트 경로> --apply
    ```
 
+### 판본 이관
+
+단일 SQLite만 지원한다. 일반 `versions load`는 옛 원문을 전환하지 않는다. 이관 빌드의 `versions.jsonl`에는 같은 `build`의 `record` 항목과 개정본 본문, 청크를 넣는다. 같은 논리 대상의 여러 줄은 한 트랜잭션으로 묶는다. 근거 원문이나 내용 엣지가 다른 대상에 의존하면 그 대상을 먼저 기록한다. 순환 의존은 거부한다.
+
+`nodes.jsonl`에는 기존 대상의 id와 유지할 속성만 남긴다. `chunks.jsonl`에 옛 원문 id를 다시 넣지 않는다. 시각 근거가 없으면 판본 항목을 만들지 않는다. 경계가 미상이면 `unknown`으로 명시한다. 나머지 일반 노드, 원문과 구조 엣지는 기존 행과 같게 낸다. 이관은 보존 행을 다시 쓰지 않는다. 일반 행의 추가, 변경과 삭제는 별도 적재로 분리한다.
+
+1. `opencrab versions plan --pack PACK --input DIR > PLAN.json`으로 계획을 저장한다. 쓰기 잠금은 잡지 않는다. 설치 전에는 읽기 전용 연결의 임시 표로 미등록 상태를 판정한다.
+2. `ok`, `classes`, `targets`, `preserved`, `delete_sources`, `finalize`, `undecidable`을 검토한다. `targets`의 항목 번호와 판본별 `state`, `result`, `expected`를 입력과 대조한다. 정정이 필요하면 제안한 `expected`를 빌드에 명시하고 다시 계획한다. `not_preserved`는 대상 안의 미보존 행 번호다. 삭제한 일반 원문의 기존 locator는 더 이상 읽을 수 없다.
+3. 계획 전체와 입력을 별도로 승인받는다. 정비 구간을 열고 백업한다. 위 절차에 따라 판본 쓰기를 설치한다. 이미 설치된 저장소에서는 빌드 기록 표도 확인한다.
+4. `opencrab versions migrate --pack PACK --input DIR --plan PLAN.json --apply`를 실행한다. `ready` 팩의 소유자만 적용한다. 최초 설치로 생긴 빈 기록선 외에 계획이 달라지면 시작하지 않는다. `expected`는 자동으로 채우지 않는다. 전환은 옛 행의 소유, 지문과 본문 보존을 다시 확인한다. 모든 전환이 성공해야 마감한다. 이관의 마감 삭제 집합은 비어 있어야 한다.
+5. 중단된 실행은 같은 명령에 `--restart`를 더한다. 이미 확정한 대상만 건너뛴다. 입력이나 보존 행이 바뀌었으면 원인을 확인하고 다시 계획과 승인을 받는다. `versions verify`와 시점 조회를 확인한 뒤 서비스를 시작한다. 되돌림은 [설계 7.6절](issue-811-time-migration.md#76-실패와-재시작)을 따른다.
+
 ## 12. PostgreSQL 판본 설치와 복원
 
 이 절차는 `STORAGE_MODE=pg`와 `pgvector`를 함께 쓰는 배치 전용이다. 네 저장소와 설정한 벡터 표가 같은 DB의 `public` 스키마에 있어야 한다. 일반 이관 도구는 판본 표를 복사하지 않는다. 판본 표가 있는 PostgreSQL에서 실행하면 `version_migration_unsupported`로 거부한다. 단일 SQLite 설치는 [11절](#11-판본-쓰기-켜기)을 따른다.

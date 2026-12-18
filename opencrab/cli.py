@@ -2220,6 +2220,73 @@ def _versions_write_stores():
     return _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True, json_errors=True)
 
 
+def _migration_failure(exc: Exception) -> None:
+    from opencrab.versions import admin, entry
+
+    refusal = entry.refusal(exc)
+    if isinstance(exc, admin.AdminError):
+        error = exc.error
+    elif refusal:
+        error = refusal.payload["error"]
+    elif isinstance(exc, (ValueError, KeyError, OSError, TypeError)):
+        error = "invalid_request"
+    else:
+        error = entry.failure("cli", exc)["error"]
+    _versions_emit({"ok": False, "error": error}, failed=True)
+
+
+@versions.command("plan")
+@click.option("--pack", "pack_id", required=True)
+@click.option("--input", "folder", required=True, type=click.Path(file_okay=False))
+def versions_plan(pack_id: str, folder: str) -> None:
+    """단일 SQLite의 판본 이관 계획을 읽기 전용으로 계산한다."""
+    from opencrab.config import get_settings
+    from opencrab.versions import admin, migration
+
+    try:
+        with admin.bound_store(get_settings()) as (path, _):
+            report = migration.plan_file(path, pack_id, folder)
+    except Exception as exc:
+        _migration_failure(exc)
+        return
+    _versions_emit(report, failed=not report["ok"])
+
+
+@versions.command("migrate")
+@click.option("--pack", "pack_id", required=True)
+@click.option("--input", "folder", required=True, type=click.Path(file_okay=False))
+@click.option("--plan", "plan_path", required=True, type=click.Path(dir_okay=False))
+@click.option("--apply", "apply_changes", is_flag=True, required=True, help="승인한 계획을 정비 구간에서 적용한다.")
+@click.option("--restart", is_flag=True, help="같은 승인 계획으로 중단된 실행을 재개한다.")
+def versions_migrate(pack_id: str, folder: str, plan_path: str, apply_changes: bool, restart: bool) -> None:
+    """승인한 계획과 입력을 대조하고 논리 대상별로 이관한다."""
+    from opencrab.auth import principal_scope
+    from opencrab.locking import write_lock
+    from opencrab.pack.live_data import require_live_data
+    from opencrab.versions import migration
+
+    if not apply_changes:
+        raise click.UsageError("--apply가 필요합니다.")
+    try:
+        require_live_data("versions migrate")
+    except SystemExit:
+        _versions_emit({"ok": False, "error": "version_write_unavailable"}, failed=True)
+        return
+    try:
+        approved = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+        if not isinstance(approved, dict) or approved.get("ok") is not True:
+            raise ValueError("invalid approval")
+        principal = _versions_principal()
+        stores = _versions_write_stores()
+        with principal_scope(principal), write_lock():
+            report = migration.apply_plan(pack_id, folder, approved, graph=stores.graph, docs=stores.doc,
+                                          vec=stores.vector, sql=stores.sql, restart=restart)
+    except Exception as exc:
+        _migration_failure(exc)
+        return
+    _versions_emit(report, failed=False)
+
+
 @versions.command("record")
 @click.option("--input", "input_path", required=True, help="판본 묶음 JSON 파일. -는 표준 입력이다.")
 @click.option("--dry-run", is_flag=True, help="쓰지 않고 항목마다 저장 상태와 예상 결과를 낸다.")

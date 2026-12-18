@@ -198,6 +198,8 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs repair-anchors` | `ready` 팩이 잃어버린 graph 앵커를 다시 만듦 (`--pack-id`, `--apply`)[^anchors] |
 | `opencrab versions record --input PATH` | 단일 SQLite에 판본 묶음 하나를 기록한다. `-`는 표준 입력이다. `--dry-run`은 쓰지 않고 예상 결과를 낸다 |
 | `opencrab versions load --pack PACK --input PATH` | 빌드가 만든 판본 입력을 단일 SQLite에 줄마다 적재한다. [판본 쓰기 켜기](docs/migrations.md#11-판본-쓰기-켜기)에서 적재 기록 표를 확인한다 |
+| `opencrab versions plan --pack PACK --input DIR` | 단일 SQLite에서 기존 일반 행과 판본 빌드를 대조한다. 설치 전에도 읽기 전용으로 실행한다 |
+| `opencrab versions migrate --pack PACK --input DIR --plan FILE --apply` | 정비 구간에서 [승인한 계획](docs/migrations.md#판본-이관)과 같은 입력만 대상별로 전환한다. 중단 뒤에는 `--restart`를 더한다 |
 | `opencrab versions install` | 단일 SQLite 파일이나 PostgreSQL에 판본 표와 트리거를 설치한다. 기본은 읽기 전용 계획이다. 서비스를 멈춘 정비 구간에만 `--apply`를 쓴다([SQLite](./docs/migrations.md#11-판본-쓰기-켜기), [PostgreSQL](./docs/migrations.md#12-postgresql-판본-설치와-복원)) |
 | `opencrab versions uninstall` | PostgreSQL 전용이다. 판본 행, 양의 순번 기록과 적재 기록이 모두 없을 때만 `--apply`로 해제한다 |
 | `opencrab versions verify` | 판본 무결성, 예약 접두사, digest, 기록선, tzdata 재계산 대상을 읽기 전용으로 낸다 (`--pack`, `--file <세트>/single.db`, `--as <사용자>`, PostgreSQL 전용 `--export-snapshot`, [#811 8.4절](./docs/issue-811-time-migration.md)) |

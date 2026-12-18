@@ -666,11 +666,17 @@ def _trigger_name(exc: BaseException) -> str | None:
     return None
 
 
-def _embed(batch: Batch, vec: Any) -> dict[str, list[list[float]]]:
+def _embed(batch: Batch, vec: Any, copies: dict[str, list[float]] | None = None) -> dict[str, list[list[float]]]:
     out: dict[str, list[list[float]]] = {}
     for item in batch.items:
         if item.content is not None and item.content.content_id not in out:
-            out[item.content.content_id] = vec.prepare_upsert_vectors(item.content.texts())
+            texts = item.content.texts()
+            if not copies:
+                out[item.content.content_id] = vec.prepare_upsert_vectors(texts)
+                continue
+            missing = [text for text in texts if text not in copies]
+            fresh = iter(vec.prepare_upsert_vectors(missing) if missing else [])
+            out[item.content.content_id] = [copies[t] if t in copies else next(fresh) for t in texts]
     return out
 
 
@@ -695,7 +701,8 @@ def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any) -> dict[str
 
 
 def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any,
-                    channel: str, hybrid: Any = None, loader_build: Any = None) -> dict[str, Any]:
+                    channel: str, hybrid: Any = None, loader_build: Any = None,
+                    migration: Any = None) -> dict[str, Any]:
     """판본 묶음 하나를 쓴다. 거부는 ``VersionWriteError``다(#808 계약 14절).
 
     ``loader_build``는 by-pack 적재기(채널 ``loader``)만 넘긴다(#848). 검증된 빌드 식별
@@ -707,6 +714,8 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
     if loader_build is not None and channel != "loader":
         raise ValueError("loader_build is only for the loader channel")
     parsed = parse_batch(batch)
+    if migration is not None and (loader_build is None or parsed.dry_run):
+        raise _unavailable("migration requires an approved loader build")
     shared = _shared_file(graph, docs, vec, sql)
     from opencrab.pack.write_gate import authorize
 
@@ -727,12 +736,13 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
             loader_builds.check(snapshot, parsed.pack_id, loader_build)
         if parsed.dry_run:
             return _dry_run(snapshot, parsed, principal)
+        copies = migration.check(snapshot, parsed, principal).copies() if migration else None
     # 임베딩 전 교체는 여기서, 임베딩 중 교체는 쓰기 트랜잭션의 validate_pack_writes에서 막는다.
     if shared.pack_incarnation(parsed.pack_id) != incarnation:
         from opencrab.stores._single_file import PackWriteRejectedError
 
         raise PackWriteRejectedError("pack incarnation changed during authorization")
-    vectors = _embed(parsed, vec)
+    vectors = _embed(parsed, vec, copies) if migration else _embed(parsed, vec)
     from opencrab.stores.sql_store import shared_write_unit
 
     stores = _Stores(graph, docs, vec, sql)
@@ -744,9 +754,12 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
             authorize(sql, principal, parsed.pack_id)
             require_enabled(wconn)
             shared.require_write_layout(node_indexes=True, docs=docs, graph=graph, vec=vec)
+            old = migration.check(wconn, parsed, principal) if migration else None
             if loader_build is not None:
                 loader_builds.claim(wconn, parsed.pack_id, loader_build)
             result = _write(wconn, parsed, stores, principal, channel, vectors, current)
+            if old is not None:
+                old.finish(wconn, stores)
     except VersionWriteError:
         raise
     except Exception as exc:
