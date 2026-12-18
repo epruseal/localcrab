@@ -2241,11 +2241,10 @@ def _migration_failure(exc: Exception) -> None:
 def versions_plan(pack_id: str, folder: str) -> None:
     """단일 SQLite의 판본 이관 계획을 읽기 전용으로 계산한다."""
     from opencrab.config import get_settings
-    from opencrab.versions import admin, migration
+    from opencrab.versions import entry
 
     try:
-        with admin.bound_store(get_settings()) as (path, _):
-            report = migration.plan_file(path, pack_id, folder)
+        report = entry.migration_plan(get_settings(), pack_id, folder)
     except Exception as exc:
         _migration_failure(exc)
         return
@@ -2263,7 +2262,7 @@ def versions_migrate(pack_id: str, folder: str, plan_path: str, apply_changes: b
     from opencrab.auth import principal_scope
     from opencrab.locking import write_lock
     from opencrab.pack.live_data import require_live_data
-    from opencrab.versions import migration
+    from opencrab.versions import entry
 
     if not apply_changes:
         raise click.UsageError("--apply가 필요합니다.")
@@ -2279,8 +2278,7 @@ def versions_migrate(pack_id: str, folder: str, plan_path: str, apply_changes: b
         principal = _versions_principal()
         stores = _versions_write_stores()
         with principal_scope(principal), write_lock():
-            report = migration.apply_plan(pack_id, folder, approved, graph=stores.graph, docs=stores.doc,
-                                          vec=stores.vector, sql=stores.sql, restart=restart)
+            report = entry.migrate(pack_id, folder, approved, stores=stores, restart=restart)
     except Exception as exc:
         _migration_failure(exc)
         return
