@@ -162,13 +162,14 @@ python3 scripts/census_time_fields.py <단일 파일 배치의 single.db 경로>
 ### 6.2 SQLite 설치
 
 1. 새 코드를 배포한다. 새 코드는 판본 표가 없는 파일에서 판본 쓰기만 거부하고 기존 쓰기를 받는다(#807 모델 12.1절). 새 코드의 배치 대조는 새 트리거를 기대 목록에 둔다.
-2. `opencrab versions install`로 계획을 본다. 계획은 예약 접두사 수, 만들 객체 수, 기존 표에 더할 열(`columns_to_add`), 배치 종류(`layout`)를 낸다. 읽기 전용이므로 정비 구간 전에 볼 수 있다.
+2. `opencrab versions install`로 계획을 본다. 계획은 예약 접두사 수, 만들 객체 수, 기존 표에 더할 열(`columns_to_add`), 더할 선택 표(`tables_to_add`), 배치 종류(`layout`)를 낸다. 읽기 전용이므로 정비 구간 전에 볼 수 있다.
 3. 정비 구간을 시작한다(6.0절). 백업을 만든다(8.1절). 이 백업이 옛 코드로 돌아가는 유일한 경로다(6.4절).
-4. `opencrab versions install --apply`. 기존 복원 도구(S1)와 같은 독점 수명 잠금(`single.db.lifetime.lock`, 대기 0)과 `write.lock`을 잡는다. 잠금을 못 잡으면 다른 프로세스가 파일을 연 것이므로 아무것도 바꾸지 않고 끝난다. `BEGIN IMMEDIATE`로 열고 예약 행 id를 센다. 0이 아니면 되돌리고 끝난다. 0이면 판본 표, 보호 트리거, 예약 id 트리거를 만들고, `packs`에 `member_gen`(기본 0)이 없으면 더하고(#809 계약 9.2절), `record_clock`에 난수 `epoch`와 `last_seq = 0`을 넣고, `record_tx`에 순번 0 행(#808 계약 16절)을 넣고 확정한다.
-5. `opencrab versions verify`로 무결성 0건, 예약 수 0, 순번 0을 확인한다.
+4. `opencrab versions install --apply`. 기존 복원 도구(S1)와 같은 독점 수명 잠금(`single.db.lifetime.lock`, 대기 0)과 `write.lock`을 잡는다. 잠금을 못 잡으면 다른 프로세스가 파일을 연 것이므로 아무것도 바꾸지 않고 끝난다. `BEGIN IMMEDIATE`로 열고 예약 행 id를 센다. 0이 아니면 되돌리고 끝난다. 0이면 판본 표, 보호 트리거, 예약 id 트리거를 만들고, `packs`에 `member_gen`(기본 0)이 없으면 더한다(#809 계약 9.2절). 적재 기록 표 `version_loader_builds`가 없으면 만든다(#848). 새 설치에서만 `record_clock`에 난수 `epoch`와 `last_seq = 0`을 넣고, `record_tx`에 순번 0 행(#808 계약 16절)을 넣고 확정한다.
+5. `opencrab versions verify`로 무결성 위반과 예약 행 id가 없음을 확인한다. 새 설치는 순번 0이고 기존 설치는 순번과 `epoch`가 그대로여야 한다. 계획을 다시 보아 `blocked`, `columns_to_add`, `tables_to_add`가 모두 비었는지 확인한다.
 6. 이관을 함께 하면 같은 정비 구간에서 7.4절을 실행한다. 그 뒤 서비스를 새 코드로 시작한다.
 
-- 다시 실행: 설치된 파일에서 `--apply`를 다시 실행하면 바꾸는 것이 없다. 이미 있는 객체는 정의가 기대와 같은지 확인하고, 다르면 거부한다(`unexpected_object`). 탐침 P5가 확인했다. 결과는 `already_installed`다. 판본 표가 #843보다 먼저 생겨 `member_gen`이 없는 파일은 예외다. 계획이 그 열을 `columns_to_add`에 보이고, `--apply`가 그 열만 더하고 `completed`를 낸다. 그 다음 실행은 바꾸는 것이 없다.
+- 다시 실행: 설치된 파일에서 빠진 `packs.member_gen`과 `version_loader_builds`만 각각 `columns_to_add`와 `tables_to_add`에 표시한다. `--apply`는 빠진 항목을 더한 뒤 `completed`를 낸다. `columns_added`와 `tables_added`에서 실제 추가 항목을 확인한다. 빠진 항목이 없으면 `already_installed`이며 변경이 없다. 정의가 다르면 `unexpected_object`로 거부한다.
+- 선택 표: `version_loader_builds`는 판본 스키마 판정과 digest에 포함하지 않는다. 기존 설치에 이 표만 없으면 `installed`를 유지하고 by-pack 판본 적재기만 `version_write_unavailable`로 거부한다. 설치와 적재, 팩 삭제는 같은 표 정의를 확인한다. 이름의 ASCII 대소문자는 구분하지 않는다. 정의가 다른 동명 표가 있으면 팩 삭제도 거부한다.
 - `packs` 배치: 설치는 쓰기 배치 검사(`require_write_layout`)와 같은 `packs` 판정(`_single_file.py`의 `packs_layout`)을 쓴다. 열 이름은 SQLite 규칙대로 ASCII 대소문자를 무시한다. 그래서 `MEMBER_GEN`으로 선언한 열도 `member_gen`이다(#866). 그 판정이 받지 않는 `packs`(정의가 다른 `member_gen`, 생성 열, 그 밖의 추가 열)는 계획의 `blocked`에 `unsupported_layout`이 들고, `--apply`는 바꾸는 것 없이 `unsupported_layout`(종료 코드 2)으로 거부한다. 그런 파일은 설치 뒤에도 쓰기 배치 검사가 거부하기 때문이다.
 - 설치 뒤 옛 SQLite 코드의 일부 쓰기는 거부된다. 지금 제품 코드의 쓰기 배치 검사(`_single_file.py`의 `require_write_layout`)는 `packs`의 열 정의를 `incarnation` 밖의 추가 열 없이 대조한다. 그래서 `member_gen`이 생긴 파일에서 이 검사를 거치는 옛 쓰기(적재기 경로)는 거부된다(탐침 P6이 실제 비교 함수로 확인). 이 검사를 거치지 않는 옛 쓰기는 막지 못한다. 예를 들어 `ownership.py`의 `_insert_pack`은 공유 작업 단위에서 등록부에 직접 쓴다. 그래서 옛 SQLite 코드의 차단은 배치 검사가 아니라 새 코드 배포와 정비 구간(6.0절)이 맡는다. 배치 검사는 방어 깊이다.
 - 같은 성질 때문에 열을 남기는 해제로는 옛 코드에 돌아갈 수 없다(6.4절).

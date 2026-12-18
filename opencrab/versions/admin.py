@@ -327,6 +327,7 @@ def install_plan(settings: Any) -> dict[str, Any]:
             expected, present = _object_counts(conn)
             layout = _packs_layout(conn)
             columns = _columns_to_add(layout)
+            loader = vschema.loader_table_state(conn)
             unsupported = layout is None
             conn.execute("COMMIT")
         finally:
@@ -334,7 +335,7 @@ def install_plan(settings: Any) -> dict[str, Any]:
     blocked = []
     if unsupported:
         blocked.append("unsupported_layout")
-    if state == vschema.VersionSchemaState.PARTIAL:
+    if state == vschema.VersionSchemaState.PARTIAL or loader == vschema.LoaderTableState.MISMATCH:
         blocked.append("unexpected_object")
     if counts["row_ids_total"]:
         blocked.append("reserved_ids_present")
@@ -342,7 +343,19 @@ def install_plan(settings: Any) -> dict[str, Any]:
             "objects_present": present,
             "objects_to_create": expected if state == vschema.VersionSchemaState.ABSENT else 0,
             "columns_to_add": [] if state == vschema.VersionSchemaState.PARTIAL else columns,
+            "tables_to_add": _tables_to_add(state, loader),
             "reserved": counts, "blocked": blocked}
+
+
+def _tables_to_add(state: str, loader: str) -> list[str]:
+    """내부 설치 함수가 더할 선택 표(#848). 판본 표가 이미 있어도 더하므로 계획에 따로 보인다.
+
+    적재 기록 표는 판본 스키마 판정(``schema_state``)의 기대 목록 밖이다. 그래서 이 표가 없는 설치 파일도
+    설치됨이고, 판본 쓰기 가운데 적재기만 ``versions install --apply`` 전까지 쓰기 불가다.
+    """
+    if state == vschema.VersionSchemaState.PARTIAL or loader != vschema.LoaderTableState.ABSENT:
+        return []
+    return [vschema.LOADER_TABLE]
 
 
 def _packs_layout(conn: sqlite3.Connection) -> str | None:
@@ -374,6 +387,8 @@ def _install_refusal(conn: sqlite3.Connection) -> tuple[bool, dict[str, Any]]:
     state = vschema.schema_state(conn)
     if state == vschema.VersionSchemaState.PARTIAL:
         raise AdminError("unexpected_object", "version objects exist but differ from the expected list")
+    if vschema.loader_table_state(conn) == vschema.LoaderTableState.MISMATCH:
+        raise AdminError("unexpected_object", "the loader build table differs from the expected definition")
     installed = state == vschema.VersionSchemaState.INSTALLED
     counts = reserved_counts(conn, owned=installed)
     if counts["row_ids_total"]:
@@ -388,8 +403,9 @@ def install_apply(settings: Any) -> dict[str, Any]:
         try:
             installed, counts = _install_refusal(conn)
             columns = _columns_to_add(_packs_layout(conn))
-            # 설치된 파일에서도 부른다. 판본 표보다 늦게 생긴 배치 항목(``packs.member_gen``, #843)을
-            # 같은 명령의 재실행이 채운다.
+            tables = _tables_to_add(vschema.schema_state(conn), vschema.loader_table_state(conn))
+            # 설치된 파일에서도 부른다. 판본 표보다 늦게 생긴 배치 항목(``packs.member_gen``, #843)과
+            # 적재 기록 표(#848)를 같은 명령의 재실행이 채운다.
             vschema.install(conn)
             conn.execute("COMMIT")
         except BaseException:
@@ -402,12 +418,12 @@ def install_apply(settings: Any) -> dict[str, Any]:
         last_seq = int(conn.execute("SELECT last_seq FROM record_clock WHERE id = 1").fetchone()[0])
     if not installed:
         result = "installed"
-    elif columns:
-        result = "completed"  # 판본 표는 있었고 빠진 열을 더했다. 쓰기가 있었으므로 already_installed가 아니다.
+    elif columns or tables:
+        result = "completed"  # 판본 표는 있었고 빠진 열이나 표를 더했다. 쓰기가 있었으므로 already_installed가 아니다.
     else:
         result = "already_installed"
     return {"mode": "apply", "result": result, "schema_state": final, "columns_added": columns,
-            "reserved": counts, "last_seq": last_seq}
+            "tables_added": tables, "reserved": counts, "last_seq": last_seq}
 
 
 # ---------------------------------------------------------------------------

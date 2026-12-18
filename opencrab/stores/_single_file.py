@@ -879,9 +879,9 @@ class SharedSqliteFile:
             raise RuntimeError("no shared unit of work is active")
         self._uow.rollback_only = True
 
-    def pack_incarnation(self, pack_id: str) -> str | None:
-        """전환 스키마가 있으면 쓰기 전에 팩 세대를 읽는다."""
-        conn = self.connection()
+    def pack_incarnation(self, pack_id: str, *, snapshot: sqlite3.Connection | None = None) -> str | None:
+        """전환 스키마가 있으면 인가에 사용한 연결에서 팩 세대를 읽는다."""
+        conn = self.connection() if snapshot is None else snapshot
         marker = conn.execute(
             "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='pack_delete_operations'"
         ).fetchone()
@@ -916,13 +916,14 @@ class SharedSqliteFile:
 
     def _require_unshadowed_storage(self, conn) -> None:
         from opencrab.stores import _node_bm25_sqlite as nbm
+        from opencrab.versions.schema import LOADER_TABLE
         from opencrab.versions.schema import TABLES as VERSION_TABLES
 
         protected = {
             "packs", "pack_delete_operations", "pack_delete_active", "doc_nodes",
             "doc_sources", "doc_source_integrity", "audit_log", "ontology_nodes",
             "ontology_edges", "graph_nodes", "graph_edges", "idx_doc_sources_fts_source_id",
-            *VERSION_TABLES,
+            LOADER_TABLE, *VERSION_TABLES,
         }
         protected.update(
             ascii_identifier(row[0]) for row in conn.execute("SELECT name FROM main.sqlite_master")
@@ -1134,6 +1135,12 @@ class SharedSqliteFile:
             if self._uow.delete_operation not in (None, identity):
                 raise PackWriteRejectedError("delete operation identity changed")
             conn = self.connection()
+            # 적재 기록 표를 지우는 저널 재개에도 트리거와 연쇄 동작 검사를 적용한다.
+            # 선택 표가 없는 옛 저널의 삭제 계약은 바꾸지 않는다.
+            from opencrab.versions.schema import LoaderTableState, loader_table_state
+
+            if loader_table_state(conn) == LoaderTableState.OK:
+                self._require_unshadowed_storage(conn)
             row = conn.execute(
                 "SELECT p.incarnation, o.incarnation, o.state "
                 "FROM main.packs p JOIN main.pack_delete_operations o ON o.pack_id = p.pack_id "

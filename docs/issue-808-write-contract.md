@@ -282,6 +282,8 @@
 
 원자료를 권위로 삼는 전량 재적재 적재기(예: 새로 빌드한 법령 팩)는 실행을 시작할 때 한 번 `dry_run`으로 기대 상태를 읽어 묶음에 넣는다. 이것은 지금 증분 적재가 `live_pack_state` 스냅숏을 먼저 읽는 흐름과 같다. 그 실행 안의 재시도는 같은 묶음을 쓴다. `dry_run` 결과와 실제 쓰기 사이에 다른 작성자가 확정하면 8.2절의 표가 `version_state_conflict`로 거부하고, 적재기는 그 항목을 보고하고 멈춘다. 같은 원자료 빌드로 실행을 다시 시작하는 것은 운영자의 새 결정이며 그때 기대 상태를 다시 읽는다. 옛 빌드의 입력 파일을 다시 적재하면 뒤의 정정을 옛 값으로 되돌리는 정정이 된다. 그래서 적재기는 마지막으로 적재한 원자료 빌드 식별자를 자기 적재 기록에 두고 그보다 옛 빌드의 실행을 거부한다. 이 기록과 빌드 순서 규칙은 적재기의 것이다. 판본 상태와 `state_digest`에 넣지 않는다. 내용이 같은 새 빌드가 매번 정정을 만들지 않게 하기 위해서다.
 
+적재기 구현(#848): 입력 줄마다 `build`(`{id, built_at}`, `built_at`은 오프셋을 적은 일시)를 적고 모든 줄이 같아야 한다. 팩별 적재 기록은 선택 표 `version_loader_builds`에 둔다. 판정은 `built_at`의 순간이 기록보다 뒤이면 받고, 같은 순간이면 같은 `id`만 받는다(같은 빌드의 재시작). 그 밖은 `version_build_stale`이고 응답의 `state.recorded_build`가 기록된 빌드다. 대조와 기록 갱신은 각 줄의 판본 쓰기 트랜잭션 안에서 한다. 그래서 거부된 줄은 기록을 바꾸지 않고, 앞 실행과 겹친 옛 실행의 다음 줄은 새 빌드가 올린 기록을 보고 거부된다. `fill_expected`는 `expected`가 없는 `record` 항목만 채운다. 미등록은 `"absent"`, 현재 상태는 digest와 무관하게 그 `{epoch, recorded_from_seq}`다. 철회 상태와 `retract` 항목은 채우지 않는다(W-05). `--fill-expected --dry-run`은 보충한 입력으로 예상 결과를 다시 판정한다. 팩 삭제는 그 팩의 적재 기록도 지운다(11.1절). 설치, 적재, 삭제가 같은 표 정의를 확인한다. 정의가 다르면 원자 삭제와 저널 재개 모두 변경을 거부한다. 이 표는 판본 스키마 판정의 기대 목록 밖이다. 표가 없는 설치 파일은 설치됨이고 적재기만 `version_write_unavailable`이다. `versions install --apply`가 표를 더한다.
+
 ## 9. 원자성, 실패, 동시 쓰기
 
 ### 9.1 트랜잭션 단위
@@ -293,6 +295,7 @@
 - 파생 색인(SQLite): 지금 원문 FTS는 트리거가 아니라 저장 함수가 `_source_fts_sqlite.insert_protected`를 불러 쓴다. 노드 BM25 색인은 `doc_nodes` 트리거가 대기 키만 적고 저장 함수가 `_node_bm25_sqlite.reindex_key`로 재색인한다. 일반 노드 쓰기는 BM25 재색인 실패를 SAVEPOINT만 되돌리고 문서 쓰기를 유지한다(`local_sql_doc_store.py`의 노드 문서 쓰기). 판본 쓰기는 이 두 함수를 공유 트랜잭션 안에서 그대로 부르되, 색인 실패를 묶음 전체의 되돌림으로 전파한다. 그래서 확정된 개정본은 원문 FTS 항목과 노드 BM25 항목을 늘 함께 가지고, 대기 키가 남지 않는다. 일반 쓰기의 실패 처리는 바꾸지 않는다.
 - 파생 색인(PostgreSQL): GIN 색인은 DB가 같은 트랜잭션에서 갱신한다.
 - 확정 뒤에 기존 쓰기처럼 BM25 캐시를 무효화한다(`invalidate_bm25_cache`). 캐시 무효화 실패는 다음 질의의 재구축으로 회복된다.
+- 적재기 예외(#848): 적재기 묶음은 모든 항목이 `unchanged`여도 적재 기록 갱신(8.3절)을 확정한다. 판본 표와 `record_tx`는 쓰지 않고 순번도 쓰지 않는다. 같은 내용의 새 빌드도 옛 빌드의 재실행을 막아야 하기 때문이다.
 
 ### 9.2 동시 쓰기
 
@@ -517,6 +520,13 @@
 - `detail`은 기존 `safe_tool_error`처럼 저장소 내부 문장과 경로를 담지 않는다.
 - 소유 오류는 기존 `pack_ingest`와 같은 문장과 계약을 쓴다(팩 없음과 남의 비공개 팩을 구분하지 않음).
 - `version_state_conflict`는 지금 저장 상태(8.2절의 미등록, 현재, 철회와 그 값)를 함께 낸다.
+- `version_build_stale`은 적재 기록의 빌드(`state.recorded_build`)를 함께 낸다. 적재기의 줄 검사 거부는 줄 번호(`line`, 1부터)를 더한다.
+
+입구별 겉모양(#848). 오류 이름과 오류 객체는 입구와 무관하게 같다.
+
+- MCP `ontology_record_versions`: 오류 객체를 응답으로 낸다. 묶음 안의 신원 키(`owner_id` 등)는 도구 디스패처가 먼저 `ForbiddenArgumentError`로 거부한다. 다른 입구에서는 `invalid_request`다.
+- REST `POST /api/versions`: 오류 객체를 `detail`에 싣는다. 입력 검증 400, 기대 상태와 트랜잭션 안 거부(`version_precondition_required`, `version_state_conflict`, 트랜잭션 안 이름들, `reserved_id`, `fork_copy_reingest_forbidden`, `version_build_stale`, `pack_write_rejected`) 409, `version_write_unavailable` 503, 예상 밖 실패 500이다. 팩 없음 404와 공개된 남의 팩 403의 `detail`은 `/api/nodes`와 같은 문장이다.
+- CLI `versions record`와 `versions load`: 결과를 JSON 한 줄로 내고 거부와 실패는 종료 코드 1이다. 적재 대상 디렉터리가 없으면 `version_write_unavailable`로 거부한다. 적재기의 멈춤은 보고의 `stopped`(줄 번호, 분류, 오류 객체)다.
 
 성공 응답은 아래 모양이다.
 
@@ -538,7 +548,10 @@
 | `version_duplicate_in_batch`, `version_precondition_required`, `version_state_conflict` | 묶음 검사와 기대 상태(8.2절) |
 | `version_period_overlap`, `version_digest_mismatch`, `version_content_immutable`, `version_history_immutable`, `version_owner_mismatch`, `version_edge_endpoint_mismatch` | 트랜잭션 안(#807 모델 11절) |
 | `reserved_id` | 예약 id 쓰기(9.3절). `pack_ingest`의 partial 결과에서는 재시도 불가 거부 코드다(`docs/mcp-protocol-compat.md`의 retryable 표) |
-| `version_write_unavailable` | 공유 작업 단위가 아님, 판본 쓰기가 꺼짐(S-10), PostgreSQL 해제 전(S-13) |
+| `version_write_unavailable` | 공유 작업 단위가 아님, 판본 쓰기가 꺼짐(S-10), PostgreSQL 해제 전(S-13), 적재기의 적재 기록 표 없음(8.3절) |
+| `version_build_stale` | by-pack 적재기의 옛 빌드 실행(8.3절, W-T05b) |
+| `pack_write_rejected` | 쓰기 중 팩 세대가 바뀜(9.2절). 저장소 문장 대신 고정 문장을 낸다 |
+| `version_write_failed` | 입구의 예상 밖 실패. 예외 원문 대신 형 이름만 낸다(`docs/observability-rules.md`) |
 | `version_move_unsupported`, `version_move_partial_selection`, `version_move_evidence_crossing`, `version_move_pack_mismatch`, `version_move_fork_lineage_conflict` | 이동(11.2절) |
 | `version_fork_unsupported`, `version_fork_unresolved_reference`, `fork_copy_reingest_forbidden` | fork(11.3절) |
 | `version_migration_unsupported` | 판본 표를 모르는 이관 도구(10.4절) |
@@ -598,7 +611,7 @@ python3 scripts/probe_version_write_contract.py --sqlite-dir <존재하는 상�
 | 단위 | 내용 | 사용자 가치 | 받아들임 |
 |---|---|---|---|
 | U1 SQLite 판본 쓰기 기반 | #807 스키마와 트리거, W-07, W-08, 판본 쓰기 함수와 입력 검증, 기대 상태, `dry_run`, 색인 실패 전파, 증분 적재와 마감의 판본 소유 제외, 팩 삭제, 운영 도구 건너뛰기, 쓰기 경로 목록 시험, 그래프 스키마 판정의 기대 트리거 목록. 외부 입구는 열지 않는다(S-10) | 판본을 저장할 수 있고 기존 경로가 이력을 지우지 못한다 | W-T01~W-T22(가지 번호 포함), 기존 적재와 마감 회귀 0. W-T22는 쓰기 계약 수준(`basis_kind` 저장, 상태 digest 포함, 허용 값 밖 거부)으로 확인한다. W-T05b의 적재기 빌드 거부 가지는 U2에서 확인한다 |
-| U2 입구 | MCP 도구, REST, CLI, by-pack 판본 입력 적재. #809와 #810 뒤에 연다 | 사용자가 판본과 사건을 적재한다 | U1 사례를 각 입구로 다시 실행. W-T22의 법령 적재기 사례와 W-T05b의 옛 빌드 재실행 적재기 거부 |
+| U2 입구 | MCP 도구, REST, CLI, by-pack 판본 입력 적재. #809와 #810 뒤에 연다. #848이 열었다(`docs/mcp-tool-catalog.md`) | 사용자가 판본과 사건을 적재한다 | U1 사례를 각 입구로 다시 실행. W-T22의 법령 적재기 사례와 W-T05b의 옛 빌드 재실행 적재기 거부. 도구 스키마 골든 |
 | U3 이동 해제 | 11.2절 | 판본 팩의 이동 | W-M01~W-M08 |
 | U4 fork 해제 | 11.3절. 단일 파일 fork 지원과 함께 연다(#844) | 판본 팩의 fork | W-F01~W-F05 |
 | U5 PostgreSQL 해제 | 12절과 #807 모델 17절 S-13 | PostgreSQL 판본 쓰기 | 13.3절과 S-13 해제 시험 |

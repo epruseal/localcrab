@@ -110,7 +110,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/versions/move.py', 'move_protected_vector', 'vector_sql'): ('5b2c8b194dced5c8', 'checked: the protected vector move itself; it requires the version pack to be the new partition and the same embedding and document (#843)'),
     ('opencrab/versions/move.py', 'move_targets', 'vector_sql'): ('8ee2c71fa984a06b', 'untouched: updates logical_targets, not vector rows; the CASCADE moves versions'),
     ('opencrab/versions/owned.py', '_subset', 'vector_sql'): ('8a3836f8f2cd8c28', 'untouched: dynamic SELECT of version tables'),
-    ('opencrab/versions/owned.py', 'delete_pack_versions', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: deletes version tables, not vector rows, under the pending delete operation'),
+    ('opencrab/versions/owned.py', 'delete_pack_versions', 'vector_sql'): ('a4eddddc04f7cacf', 'untouched: deletes version tables and the loader build row, not vector rows, under the pending delete operation'),
     ('opencrab/versions/write.py', '_write_content', 'vector_method'): ('7c63ccc3856fc05e', 'checked: the version write itself, under the open record marker'),
     ('scripts/backfill_space.py', '_failure_report', 'vector_sql'): ('0f875dee9b5a7264', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
     ('scripts/backfill_space.py', '_inc', 'vector_sql'): ('fef4eb2a0f7d94e4', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),

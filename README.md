@@ -196,6 +196,8 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs source-fts-orphans` | `doc_sources` 행이 없는 소스 FTS 행을 보고하고 `--apply`로 지움([issue-642](./docs/issue-642-source-fts-lookup.md)) |
 | `opencrab packs repair-registry` | 생성이 끝나지 않은 팩 등록부 행을 판정·해소 (`--older-than`, `--promote`, `--apply`)[^repair] |
 | `opencrab packs repair-anchors` | `ready` 팩이 잃어버린 graph 앵커를 다시 만듦 (`--pack-id`, `--apply`)[^anchors] |
+| `opencrab versions record --input PATH` | 판본 묶음 하나를 기록한다. `-`는 표준 입력이다. `--dry-run`은 쓰지 않고 예상 결과를 낸다 |
+| `opencrab versions load --pack PACK --input PATH` | 빌드가 만든 판본 입력을 줄마다 적재한다. [판본 쓰기 켜기](docs/migrations.md#11-판본-쓰기-켜기)에서 적재 기록 표를 확인한다 |
 | `opencrab versions install` | 단일 SQLite 파일에 판본 표와 트리거를 설치한다. 기본은 읽기 전용 계획이고 `--apply`는 서비스를 멈춘 정비 구간에서만 된다([#811 6.2절](./docs/issue-811-time-migration.md)) |
 | `opencrab versions verify` | 판본 무결성, 예약 접두사, digest, 기록선, tzdata 재계산 대상을 읽기 전용으로 낸다 (`--pack`, `--file <세트>/single.db`, `--as <사용자>`, [#811 8.4절](./docs/issue-811-time-migration.md)) |
 | `opencrab versions rotate-epoch` | 판본 기록선의 `epoch`를 새 값으로 바꾼다. 기본은 계획이고 `--apply`로 적용한다. 단일 root 복원은 게시 전에 같은 갱신을 한다([#811 8.1절](./docs/issue-811-time-migration.md)) |
@@ -259,6 +261,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | | `ontology_list_nodes` | 노드 목록 (space·pack_id 필터). 판본 개정본 노드(`vrev:`)는 행과 `total`에서 빠진다(#841) |
 | | `ontology_list_edges` | 엣지 목록 (pack_id 필터). 끝점 하나라도 개정본인 엣지는 빠진다(#841) |
 | | `ontology_get_source_range` | 정확한 소스 위치(locator)의 UTF-8 바이트 구간 읽기 |
+| | `ontology_record_versions` | 판본과 사건을 묶음으로 기록하거나 철회한다. [입구와 적재기](docs/mcp-tool-catalog.md#ontology_record_versions와-판본-쓰기-입구-848-808-u2) |
 | | `ontology_versions` | 판본 읽기: 시점 조회(`as_of`), 전체 이력(`history`), 시계열(`timeline`). "그 기간에 유효함"만 판정하고 법적 적용 가능성은 판정하지 않는다. 판본 표가 있는 단일 SQLite 저장소 전용 ([도구 카탈로그](docs/mcp-tool-catalog.md#ontology_versions-840-809-r1), #840) |
 | **분석** | `ontology_impact` | I1–I7 임팩트 분석 |
 | | `ontology_lever_simulate` | 레버 조정 시 하위 outcome 변화 시뮬레이션 |

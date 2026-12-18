@@ -96,6 +96,7 @@ PACK_SUITES: dict[str, tuple[str, ...]] = {
     "opencrab/pack/cloud.py": ("tests/test_pack_cloud.py",),
     "opencrab/pack/live_data.py": ("tests/test_pack_live_data.py",),
     "opencrab/pack/load.py": ("tests/test_pack_load.py", "tests/test_delete_pack_journal.py"),
+    "opencrab/pack/load_versions.py": ("tests/test_versions_load.py",),
     "opencrab/pack/delete_journal.py": ("tests/test_delete_pack_journal.py",),
     "opencrab/pack/gates/score.py": ("tests/test_pack_gates_score.py",),
     "opencrab/pack/gates/dangling.py": ("tests/test_pack_gates_dangling.py",),

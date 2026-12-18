@@ -1074,6 +1074,7 @@ def assert_writable(
     pack_id: str,
     *,
     allowed_statuses: tuple[str, ...] = (PACK_STATUS_READY,),
+    snapshot: Any = None,
 ) -> dict[str, Any]:
     """Raise unless ``principal`` owns ``pack_id`` AND its ``status`` is one
     of ``allowed_statuses``. Returns the pack row on success (saves the
@@ -1115,7 +1116,13 @@ def assert_writable(
     - Owned by ``principal`` (any visibility) and status-eligible -> returns
       the row.
     """
-    pack = get_pack(sql, pack_id)
+    if snapshot is None:
+        pack = get_pack(sql, pack_id)
+    else:
+        # SQLite 판본 조회는 인가와 판본 상태를 같은 스냅숏에서 읽는다.
+        row = snapshot.execute(f"SELECT {_SELECT_COLS} FROM main.packs WHERE pack_id = ?",  # noqa: S608
+                               (pack_id,)).fetchone()
+        pack = _row_to_dict(row) if row else None
     if pack is None:
         raise PackNotFoundError(pack_id)
     if pack["status"] not in allowed_statuses:
