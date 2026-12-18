@@ -1,0 +1,203 @@
+"""이관 대상의 옛 일반 행을 같은 SQLite 시점에서 읽고 대조한다(#811 7.2절)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+from dataclasses import dataclass, field
+
+from opencrab.pack import write_gate
+from opencrab.stores import _source_fts_sqlite
+from opencrab.versions.errors import VersionWriteError
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), sort_keys=True, allow_nan=False)
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def metadata(raw):
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+class Slots:
+    """읽기 전용 연결에서도 쓰기 가드의 네 조회 축을 같은 스냅숏으로 제공한다."""
+
+    available = True
+
+    def __init__(self, conn, table, key):
+        self.nodes = [tuple(r) for r in conn.execute(
+            'SELECT space_id,node_type,properties FROM graph_nodes WHERE node_id=?', (key,))]
+        self.docs = [tuple(r) for r in conn.execute(
+            'SELECT space,node_type,properties FROM doc_nodes WHERE node_id=? ORDER BY space', (key,))]
+        self.source = conn.execute('SELECT text,metadata,ingested_at FROM doc_sources WHERE source_id=?',
+                                   (key,)).fetchone()
+        self.vector = conn.execute(f'SELECT document,metadata,pack_id,embedding FROM {table} WHERE node_id=?',
+                                   (key,)).fetchone()
+
+    def get_node(self, kind, key):
+        return next((metadata(raw) for _, t, raw in self.nodes if t == kind), None)
+
+    def get_nodes_by_id(self, key):
+        return [metadata(raw) for _, _, raw in self.nodes]
+
+    def get_node_doc(self, space, key):
+        return next(({'properties': metadata(raw)} for s, _, raw in self.docs if s == space), None)
+
+    def get_source(self, key):
+        return {'metadata': metadata(self.source[1])} if self.source else None
+
+    def get_by_id(self, key):
+        return {'metadata': metadata(self.vector[1])} if self.vector else None
+
+    def conflicts(self, key, pack):
+        reasons = [write_gate.source_identity_conflict(self, self, source_id=key, pack_id=pack)]
+        for space, kind, _ in self.nodes + self.docs or [('', '', '')]:
+            reasons.append(write_gate.node_identity_conflict(self, self, self, space=space, node_type=kind,
+                                                              node_id=key, pack_id=pack))
+        owners = [metadata(raw).get('pack_id') for _, _, raw in self.nodes + self.docs]
+        for row in (self.source, self.vector):
+            if row:
+                owners.append(metadata(row[1]).get('pack_id'))
+        if self.vector:
+            owners.append(self.vector[2])
+        if 'unverifiable' in reasons or any(not owner for owner in owners):
+            yield 'legacy_owner_unknown'
+        if 'foreign' in reasons or any(owner and owner != pack for owner in owners):
+            yield 'legacy_owner_mismatch'
+
+
+@dataclass
+class Legacy:
+    key: str
+    pack: str
+    table: str
+    sources: dict = field(default_factory=dict)
+    vectors: dict = field(default_factory=dict)
+    nodes: list = field(default_factory=list)
+    docs: list = field(default_factory=list)
+    errors: set = field(default_factory=set)
+    removed: list = field(default_factory=list)
+    keep: dict = field(default_factory=dict)
+    created: tuple | None = None
+
+    @property
+    def fingerprint(self):
+        return digest([self.sources, self.vectors, self.nodes, self.docs])
+
+    @property
+    def retained(self):
+        if self.created:
+            return digest([self.keep, [self.created], [self.created]])
+        return digest([self.keep, [r[:2] for r in self.nodes], [r[:2] for r in self.docs]])
+
+    @property
+    def counts(self):
+        return {'sources': len(self.sources), 'vectors': len(self.vectors), 'properties': len(self.removed)}
+
+    def lost(self, texts):
+        values = [row[0] for row in (*self.sources.values(), *self.vectors.values())] + self.removed
+        return [i for i, text in enumerate(values) if text not in texts]
+
+    def reduce(self, wanted):
+        if not self.nodes:
+            if self.docs:
+                self.errors.add('legacy_row_shared')
+            return
+        space, kind, raw = self.nodes[0]
+        props = metadata(raw)
+        if not wanted or wanted[:2] != (space, kind):
+            self.errors.add('logical_target_mismatch')
+            return
+        self.keep = dict(wanted[2])
+        for name in ('owner_id', 'created_by'):
+            if name in props:
+                self.keep[name] = props[name]
+        for index, (_, _, raw) in enumerate(self.nodes + self.docs):
+            current = metadata(raw)
+            if index == 0:
+                current.pop("id", None)
+                current.pop("space", None)
+            if any(k not in current or canonical(current[k]) != canonical(v) for k, v in self.keep.items()):
+                self.errors.add('preserved_row_changed')
+            for k, v in current.items():
+                if k not in self.keep:
+                    self.removed.append(v if isinstance(v, str) else canonical(v))
+
+    def copies(self, conn, texts):
+        copies = {text: list(struct.unpack(f'<{len(blob) // 8}f', bytes.fromhex(blob)))
+                  for text, _, blob in self.vectors.values()}
+        missing = set(texts) - copies.keys()
+        if missing:
+            for text, blob, raw in conn.execute(
+                    f'SELECT document,embedding,metadata FROM {self.table} WHERE pack_id=? ORDER BY node_id',
+                    (self.pack,)):
+                if text in missing and metadata(raw).get('pack_id') == self.pack:
+                    copies[text] = list(struct.unpack(f'<{len(blob) // 4}f', blob))
+                    missing.remove(text)
+                    if not missing:
+                        break
+        return copies
+
+    def finish(self, conn, stores):
+        """판본 기록과 같은 작업 단위 안에서만 호출한다."""
+        from opencrab.versions.owned import check_vector_write
+
+        check_vector_write(conn, self.vectors, inserting=False)
+        for key in self.vectors:
+            n = conn.execute(f'DELETE FROM {self.table} WHERE node_id=? AND pack_id=?', (key, self.pack)).rowcount
+            if n != 1:
+                raise VersionWriteError('legacy_changed')
+        if self.vectors:
+            stores.vec._invalidate_ann_after_write()
+        for key in self.sources:
+            _source_fts_sqlite.delete_protected(conn, key)
+            conn.execute('DELETE FROM doc_source_integrity WHERE source_id=?', (key,))
+            n = conn.execute("DELETE FROM doc_sources WHERE source_id=? AND json_extract(metadata,'$.pack_id')=?",
+                             (key, self.pack)).rowcount
+            if n != 1:
+                raise VersionWriteError('legacy_changed')
+        if self.removed:
+            space, kind, _ = self.nodes[0]
+            stores.graph.update_node(self.key, stores.graph.get_node_digest(self.key), kind, self.keep, space)
+            for doc_space, doc_kind, _ in self.docs:
+                stores.docs.write_version_node_doc(doc_space, doc_kind, self.key, self.keep)
+
+
+def inspect(conn, table, pack, key, wanted, chunks):
+    """원문 id가 연결하는 벡터와 메타데이터로만 연결된 벡터를 모두 확인한다."""
+    old = Legacy(key, pack, table)
+    sources = {r[0] for r in conn.execute(
+        "SELECT source_id FROM doc_sources WHERE CASE WHEN json_valid(metadata) THEN "
+        "json_extract(metadata,'$.pack_id')=? AND json_extract(metadata,'$.node_id')=? END "
+        "AND source_id NOT IN (SELECT source_id FROM content_sources)", (pack, key))}
+    vectors = {r[0] for r in conn.execute(
+        f"SELECT node_id FROM {table} WHERE pack_id=? AND CASE WHEN json_valid(metadata) THEN "
+        "json_extract(metadata,'$.node_id')=? END", (pack, key))}
+    for slot in sorted(sources | vectors | {key}):
+        rows = Slots(conn, table, slot)
+        old.errors.update(rows.conflicts(slot, pack))
+        if slot == key:
+            old.nodes, old.docs = rows.nodes, rows.docs
+        elif rows.nodes or rows.docs or (slot not in sources and rows.source):
+            old.errors.add('legacy_row_shared')
+        for row in (rows.source, rows.vector):
+            if row and metadata(row[1]).get('node_id') not in (None, key):
+                old.errors.add('legacy_row_shared')
+        if rows.source:
+            old.sources[slot] = tuple(rows.source)
+        if rows.vector:
+            text, raw, _, blob = rows.vector
+            old.vectors[slot] = (text, raw, bytes(blob).hex())
+        if slot in chunks:
+            old.errors.add('legacy_id_reused')
+    old.reduce(wanted)
+    return old
