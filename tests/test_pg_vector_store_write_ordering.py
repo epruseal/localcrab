@@ -60,6 +60,13 @@ def _make_store(dim: int = 4) -> tuple[PgVectorStore, MagicMock]:
     return store, conn
 
 
+def _data_queries(conn):
+    # 보호 카탈로그 조회와 데이터 쓰기를 구분한다. 검증 실패는 어느 조회도 허용하지 않는다.
+    queries = [str(call.args[0]) for call in conn.execute.call_args_list]
+    assert all('pg_class' in sql for sql in queries[:2])
+    return queries[2:]
+
+
 class TestAddTextsValidatesBeforeEmbedding:
     def test_non_finite_metadata_rejected_before_embed_call(self) -> None:
         store, conn = _make_store()
@@ -75,7 +82,7 @@ class TestAddTextsValidatesBeforeEmbedding:
         store, conn = _make_store()
         store.add_texts(["a"], metadatas=[{"score": 1.0}])
         assert store._ef.calls == 1
-        conn.execute.assert_called_once()
+        assert [s.split()[0] for s in _data_queries(conn)] == ['INSERT']
 
 
 class TestUpsertTextsValidatesBeforeEmbeddingOrOwnershipCheck:
@@ -116,7 +123,7 @@ def test_upsert_preserves_embedding_count_behavior(vectors) -> None:
     store, conn = _make_store()
     store._ef = lambda texts: vectors
     assert store.upsert_texts(["a"], [{"pack_id": "p"}], ["x"]) == ["x"]
-    assert conn.execute.call_count == 1 + min(len(vectors), 1)
+    assert [s.split()[0] for s in _data_queries(conn)] == ['SELECT'] + ['INSERT'] * min(len(vectors), 1)
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), True])
@@ -173,4 +180,4 @@ class TestImportVectorsValidatesBeforeAnyInsert:
             },
         ]
         store.import_vectors(records, pack_id="p1")
-        assert conn.execute.call_count == 2
+        assert [s.split()[0] for s in _data_queries(conn)] == ['INSERT', 'INSERT']

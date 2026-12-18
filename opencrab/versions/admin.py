@@ -1,6 +1,9 @@
-"""판본 운영 명령의 본체(#811 V1, #845): 설치, 검증, ``epoch`` 갱신.
+"""판본 운영 명령의 본체(#811 V1, #845, #881): 설치, 해제, 검증, ``epoch`` 갱신.
 
-단일 SQLite 배치만 받는다. PostgreSQL 부분은 #808 U5와 함께 한다(#847).
+단일 SQLite 배치와 PostgreSQL 배치(``storage_mode = pg``)를 받는다. 이 모듈은 단일 SQLite 본체이고,
+PostgreSQL 배치는 ``admin_pg``로 넘긴다. digest, tzdata 보고, 결과 대조는 두 방언이 함께 쓴다.
+
+아래는 단일 SQLite 경로다.
 
 세 명령은 저장소 factory를 거치지 않고 ``single.db``를 직접 연다. factory는 공유 수명 잠금을 잡으므로
 쓰기 명령의 독점 수명 잠금과 함께 쓸 수 없다. 쓰기 명령은 복원 도구(S1)와 같은 순서로 독점 수명 잠금(대기
@@ -20,6 +23,7 @@ import sys
 import types
 from collections import Counter
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -315,8 +319,20 @@ def _object_counts(conn: sqlite3.Connection) -> tuple[int, int]:
     return len(expected), len(present)
 
 
+def _pg(settings: Any) -> Any | None:
+    """PostgreSQL 배치면 ``admin_pg`` 모듈을 돌려준다(#881)."""
+    if getattr(settings, "storage_mode", None) != "pg":
+        return None
+    from opencrab.versions import admin_pg
+
+    return admin_pg
+
+
 def install_plan(settings: Any) -> dict[str, Any]:
     """설치 계획. 읽기 전용이다. 서비스가 도는 동안에도 볼 수 있다(6.2절 2번)."""
+    if (pg := _pg(settings)) is not None:
+        with pg.opened(settings) as t:
+            return pg.install_plan(t)
     with bound_store(settings) as (path, _ident):
         conn = connect_read(path, immutable=False)
         try:
@@ -398,6 +414,9 @@ def _install_refusal(conn: sqlite3.Connection) -> tuple[bool, dict[str, Any]]:
 
 def install_apply(settings: Any) -> dict[str, Any]:
     """설치(6.2절 4번). 예약 행 id가 0일 때만 같은 트랜잭션에서 판본 객체와 ``record_clock``을 만든다."""
+    if (pg := _pg(settings)) is not None:
+        with pg.opened(settings) as t:
+            return pg.install_apply(t)
     with _maintenance(settings, "versions install", _install_refusal) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -445,7 +464,27 @@ def _has_clock(conn: sqlite3.Connection) -> bool:
         "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='record_clock'").fetchone() is not None
 
 
+def uninstall_plan(settings: Any) -> dict[str, Any]:
+    """해제 계획(#811 6.4절). PostgreSQL만 받는다. 단일 SQLite는 설치 전 백업 세트를 복원한다."""
+    if (pg := _pg(settings)) is None:
+        raise AdminError("unsupported_backend", "uninstall supports PostgreSQL; restore the pre-install backup "
+                         "set for the single SQLite file", RC_UNSUPPORTED)
+    with pg.opened(settings) as t:
+        return pg.uninstall_plan(t)
+
+
+def uninstall_apply(settings: Any) -> dict[str, Any]:
+    if (pg := _pg(settings)) is None:
+        raise AdminError("unsupported_backend", "uninstall supports PostgreSQL; restore the pre-install backup "
+                         "set for the single SQLite file", RC_UNSUPPORTED)
+    with pg.opened(settings) as t:
+        return pg.uninstall_apply(t)
+
+
 def rotate_plan(settings: Any) -> dict[str, Any]:
+    if (pg := _pg(settings)) is not None:
+        with pg.opened(settings) as t:
+            return pg.rotate_plan(t)
     with bound_store(settings) as (path, _ident):
         conn = connect_read(path, immutable=False)
         try:
@@ -467,6 +506,9 @@ def _rotate_refusal(conn: sqlite3.Connection) -> None:
 
 def rotate_apply(settings: Any) -> dict[str, Any]:
     """설치된 파일의 ``epoch``를 바꾼다. 쓰기 가능한 사본을 서비스에 붙이기 전에 쓴다(8.2절 끝 문단)."""
+    if (pg := _pg(settings)) is not None:
+        with pg.opened(settings) as t:
+            return pg.rotate_apply(t)
     with _maintenance(settings, "versions rotate-epoch", _rotate_refusal) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -536,13 +578,48 @@ def _canonical(value: Any) -> bytes:
 def _plain(value: Any) -> Any:
     if isinstance(value, bytes | bytearray | memoryview):
         return ["blob", bytes(value).hex()]
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        value = value.astimezone(UTC)
+    if hasattr(value, "isoformat"):
+        return ["time", value.isoformat()]
     return value
 
 
-def _rows_digest(cur: sqlite3.Cursor) -> dict[str, Any]:
-    h = hashlib.sha256(_canonical([d[0] for d in cur.description or ()]))
+class Db:
+    """검증 질의의 실행기(단일 SQLite). 질의는 이름 있는 자리표시자(``:name``)다.
+
+    PostgreSQL은 ``admin_pg.PgDb``가 같은 모양을 낸다. digest, tzdata 보고, 결과 대조가 이 모양만 쓴다.
+    """
+
+    def __init__(self, conn: Any) -> None:
+        self.conn = conn
+
+    def cursor(self, sql: str, params: dict[str, Any] | None = None) -> tuple[list[str], Any]:
+        cur = self.conn.execute(sql, params or {})
+        return [d[0] for d in cur.description or ()], cur
+
+    def rows(self, sql: str, params: dict[str, Any] | None = None) -> list[tuple]:
+        return [tuple(r) for r in self.cursor(sql, params)[1].fetchall()]
+
+    def packs_columns(self) -> set[str]:
+        return vschema.packs_columns(self.conn)
+
+    def digest_columns(self, tables: list[str]) -> dict[str, str]:
+        # SQLite의 JSON은 이미 텍스트다. 별도 변환이 필요 없다.
+        return {}
+
+    def vector_sql(self, table: str) -> str:
+        return f"SELECT node_id, pack_id, embedding, document, metadata FROM {table} WHERE node_id = :sid"  # noqa: S608
+
+    def json(self, value: Any) -> Any:
+        return json.loads(value or "{}") if isinstance(value, str) or value is None else value
+
+
+def _rows_digest(cursor: tuple[list[str], Any]) -> dict[str, Any]:
+    cols, rows = cursor
+    h = hashlib.sha256(_canonical(cols))
     n = 0
-    for row in cur:
+    for row in rows:
         h.update(b"\n" + _canonical([_plain(v) for v in row]))
         n += 1
     return {"rows": n, "sha256": h.hexdigest()}
@@ -557,8 +634,9 @@ def _scope(pack: str | None) -> tuple[str, str, str, str, dict[str, Any]]:
     return pv, pt, rev, src, ({"pack": pack} if pack is not None else {})
 
 
-def digest(conn: sqlite3.Connection, vector_table: str | None, pack: str | None = None) -> dict[str, Any]:
+def digest(conn: Any, vector_table: str | None, pack: str | None = None, *, db: Db | None = None) -> dict[str, Any]:
     """판본 표, 판본 구성 행, 등록부 범위 열의 표별 digest(8.4절). ``epoch``는 넣지 않는다."""
+    db = db or Db(conn)
     pv, pt, rev, src, params = _scope(pack)
     tgt = f"SELECT t.logical_id FROM logical_targets t WHERE {pt}"
     vids = f"SELECT v.version_id FROM versions v WHERE {pv}"
@@ -590,21 +668,26 @@ def digest(conn: sqlite3.Connection, vector_table: str | None, pack: str | None 
         "doc_source_integrity": f"SELECT * FROM doc_source_integrity WHERE source_id IN ({src}) ORDER BY source_id",
         "doc_nodes": f"SELECT * FROM doc_nodes WHERE node_id IN ({rev}) ORDER BY node_id, space",
     }
-    tables = {name: _rows_digest(conn.execute(sql, params)) for name, sql in queries.items()}  # noqa: S608
+    columns = db.digest_columns(list(queries))
+    tables = {}
+    for name, sql in queries.items():
+        if name in columns:
+            sql = sql.replace("SELECT *", f"SELECT {columns[name]}", 1)
+        tables[name] = _rows_digest(db.cursor(sql, params))
     if vector_table is not None:
         h = hashlib.sha256(b"node_id,pack_id,embedding,document,metadata")
         n = 0
-        for (sid,) in conn.execute(f"{src} ORDER BY cs.source_id", params).fetchall():
-            row = conn.execute(f"SELECT node_id, pack_id, embedding, document, metadata FROM {vector_table} "  # noqa: S608
-                               "WHERE node_id = ?", (sid,)).fetchone()
+        for (sid,) in db.rows(f"{src} ORDER BY cs.source_id", params):
+            got = db.rows(db.vector_sql(vector_table), {"sid": sid})
+            row = got[0] if got else None
             h.update(b"\n" + _canonical([sid, None if row is None else [_plain(v) for v in row]]))
             n += 1
         tables["vectors"] = {"rows": n, "sha256": h.hexdigest()}
-    cols = vschema.packs_columns(conn)
+    cols = db.packs_columns()
     pick = ["pack_id", "owner_id", "visibility", "status"] + [c for c in ("incarnation", "member_gen") if c in cols]
     where = "WHERE pack_id = :pack" if pack is not None else ""
     # 결과 열 이름은 선언 표기를 따르므로 소문자 별칭을 붙인다. digest는 열 이름도 담는다(#866).
-    tables["packs"] = _rows_digest(conn.execute(
+    tables["packs"] = _rows_digest(db.cursor(
         f"SELECT {', '.join(f'{c} AS {c}' for c in pick)} FROM packs {where} ORDER BY pack_id", params))  # noqa: S608
     total = hashlib.sha256(_canonical({k: v["sha256"] for k, v in tables.items()})).hexdigest()
     return {"tables": tables, "sha256": total}
@@ -663,19 +746,20 @@ def _recompute(rec: dict[str, Any], attrs: dict[str, Any]) -> str | None:
         return exc.error
 
 
-def tzdata_report(conn: sqlite3.Connection, pack: str | None = None) -> dict[str, Any]:
+def tzdata_report(conn: Any, pack: str | None = None, *, db: Db | None = None) -> dict[str, Any]:
     """저장 판이 지금 판과 다르고 다시 계산한 값이 달라지는 상태 목록(8.4절). 고치는 것은 시간 정정이다."""
     from opencrab.versions import timevalue as tv
 
+    db = db or Db(conn)
     current = tv.tzdata_version()
     pv, _pt, _rev, _src, params = _scope(pack)
     stale: list[dict[str, Any]] = []
     checked = 0
     cols = ", ".join(f"s.{c}" for c in _STATE_COLS)
-    for row in conn.execute(f"SELECT {cols} FROM version_states s JOIN versions v ON v.version_id = s.version_id "  # noqa: S608
-                            f"WHERE {pv} ORDER BY s.version_id, s.recorded_from_seq", params).fetchall():
+    for row in db.rows(f"SELECT {cols} FROM version_states s JOIN versions v ON v.version_id = s.version_id "  # noqa: S608
+                       f"WHERE {pv} ORDER BY s.version_id, s.recorded_from_seq", params):
         rec = dict(zip(_STATE_COLS, row, strict=True))
-        attrs = json.loads(rec["attrs"] or "{}")
+        attrs = db.json(rec["attrs"])
         if attrs.get("tzdata_version") == current:
             continue
         checked += 1
@@ -710,7 +794,7 @@ _EDGE_ARRIVALS = (
     "JOIN content_revisions r ON r.content_id = e.from_id JOIN versions v ON v.version_id = r.version_id "
     "LEFT JOIN logical_targets t ON t.logical_id = e.to_id "
     "LEFT JOIN content_revisions r2 ON r2.content_id = e.to_id LEFT JOIN versions v2 ON v2.version_id = r2.version_id "
-    "WHERE v.logical_id = ? AND COALESCE(t.logical_id, v2.logical_id) IS NOT NULL")
+    "WHERE v.logical_id = :lid AND COALESCE(t.logical_id, v2.logical_id) IS NOT NULL")
 
 
 def _valid_points(values: set[int]) -> list[int]:
@@ -722,14 +806,14 @@ def _valid_points(values: set[int]) -> list[int]:
     return sorted(p for p in out if _CALENDAR[0] <= p < _CALENDAR[1])
 
 
-def _target_bounds(conn: sqlite3.Connection, lid: str) -> tuple[set[int], set[int]]:
+def _target_bounds(db: Db, lid: str) -> tuple[set[int], set[int]]:
     """대상 하나가 닿은 기록 순번과 유효 경계."""
     seqs: set[int] = set()
     valid: set[int] = set()
-    for row in conn.execute(
+    for row in db.rows(
         "SELECT s.recorded_from_seq, s.recorded_to_seq, v.first_recorded_seq, s.valid_from_us, s.valid_from_hi_us, "
         "s.valid_to_us, s.valid_to_hi_us, s.core_from_us, s.core_to_us, s.event_us, s.event_end_us "
-        "FROM version_states s JOIN versions v ON v.version_id = s.version_id WHERE v.logical_id = ?", (lid,)
+        "FROM version_states s JOIN versions v ON v.version_id = s.version_id WHERE v.logical_id = :lid", {"lid": lid}
     ):
         seqs.update(int(x) for x in row[:3] if x is not None)
         valid.update(int(x) for x in row[3:] if x is not None)
@@ -804,6 +888,13 @@ def _range_result(docs: Any, scope: list[str], loc: dict[str, Any], offset: Any,
 
 
 def result_digest(conn: sqlite3.Connection, user_id: str, pack: str | None = None) -> dict[str, Any]:
+    """단일 SQLite의 결과 대조 digest. 본체는 ``results_digest``다."""
+    from opencrab.versions import read_tx
+
+    return results_digest(Db(conn), read_tx.SqliteReader(_GraphShim(), conn), _doc_reader(conn), user_id, pack)
+
+
+def results_digest(db: Db, reader: Any, docs: Any, user_id: str, pack: str | None = None) -> dict[str, Any]:
     """같은 호출자로 시점 조회 결과 행 전체를 대조할 digest(8.4절 결과 대조, I-T14).
 
     논리 대상마다 그 대상과 그 개정본 엣지가 도착하는 대상의 기록 순번(앞, 그 순번, 순번 0)과 유한 유효
@@ -813,28 +904,26 @@ def result_digest(conn: sqlite3.Connection, user_id: str, pack: str | None = Non
     판정으로 범위를 읽은 결과를 넣는다. 기록 좌표는 그 파일의 ``epoch``로 묻고 digest에는 넣지 않는다.
     """
     from opencrab.auth import Principal
-    from opencrab.versions import read, read_args, read_tx
+    from opencrab.versions import read, read_args
     from opencrab.versions.coords import ReadError, iso
 
     principal = Principal(user_id=user_id, is_local=False, disabled=False)
-    reader = read_tx.SqliteReader(_GraphShim(), conn)
     reader.available()
     reader.key_sink = []
-    docs = _doc_reader(conn)
     scope = sorted(read._pack_rows(reader, principal))
-    epoch = str(conn.execute("SELECT epoch FROM record_clock WHERE id = 1").fetchone()[0])
+    epoch = str(db.rows("SELECT epoch FROM record_clock WHERE id = 1")[0][0])
     _pv, pt, _rev, _src, params = _scope(pack)
     h = hashlib.sha256()
     queries = pages = rows = locators = 0
     kinds: Counter[str] = Counter()
     zones: set[str] = set()
     loc_errors: Counter[str] = Counter()
-    targets = [str(r[0]) for r in conn.execute(
+    targets = [str(r[0]) for r in db.rows(
         f"SELECT t.logical_id FROM logical_targets t WHERE {pt} ORDER BY t.logical_id", params)]  # noqa: S608
     for lid in targets:
-        seqs, valid = _target_bounds(conn, lid)
-        for (arrival,) in conn.execute(_EDGE_ARRIVALS, (lid,)).fetchall():
-            more_seqs, more_valid = _target_bounds(conn, str(arrival))
+        seqs, valid = _target_bounds(db, lid)
+        for (arrival,) in db.rows(_EDGE_ARRIVALS, {"lid": lid}):
+            more_seqs, more_valid = _target_bounds(db, str(arrival))
             seqs |= more_seqs
             valid |= more_valid
         known = sorted({0} | {p for s in seqs for p in (s - 1, s) if p >= 0})
@@ -922,8 +1011,19 @@ def _verify_conn(conn: sqlite3.Connection, *, pack: str | None, as_user: str | N
 
 
 def verify_store(settings: Any, *, file: str | None = None, pack: str | None = None,
-                 as_user: str | None = None) -> dict[str, Any]:
-    """읽기 전용 검증(8.4절). ``file``은 백업 세트의 ``single.db``를 불변 읽기로 연다."""
+                 as_user: str | None = None,
+                 export: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
+    """읽기 전용 검증(8.4절). ``file``은 백업 세트의 ``single.db``를 불변 읽기로 연다.
+
+    ``export``는 PostgreSQL 스냅숏 내보내기(8.2절)다. 단일 SQLite는 받지 않는다.
+    """
+    if (pg := _pg(settings)) is not None:
+        if file is not None:
+            raise AdminError("unsupported_backend", "--file reads a single SQLite backup file", RC_UNSUPPORTED)
+        with pg.opened(settings) as t:
+            return pg.verify(t, pack=pack, as_user=as_user, export=export)
+    if export is not None:
+        raise AdminError("unsupported_backend", "--export-snapshot needs PostgreSQL", RC_UNSUPPORTED)
     preferred = getattr(settings, "vector_collection", None)
     if file is not None:
         path = Path(file)

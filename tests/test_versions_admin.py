@@ -843,6 +843,7 @@ def test_verify_reads_whole_body_locators_that_start_with_a_multibyte_char(world
     assert res["locator_errors"] == {}, res
 
 
+@pytest.mark.filterwarnings("error:Binding .*named parameter:DeprecationWarning")
 def test_edge_to_a_revision_brings_in_the_arrival_target(world):
     _installed(world)
     d = world.record(batch(law_item("law:D:1", "d", body="target one")))
@@ -851,7 +852,7 @@ def test_edge_to_a_revision_brings_in_the_arrival_target(world):
     assert s["items"][0]["result"] == "recorded", s
     conn = admin.connect_read(world.db, immutable=False)
     try:
-        assert conn.execute(admin._EDGE_ARRIVALS, ("law:S:1",)).fetchall() == [("law:D:1",)]
+        assert conn.execute(admin._EDGE_ARRIVALS, {"lid": "law:S:1"}).fetchall() == [("law:D:1",)]
     finally:
         conn.close()
 

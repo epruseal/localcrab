@@ -37,3 +37,20 @@ def normalize_pg_url(url: str) -> str:
     return parsed.set(drivername="postgresql+psycopg2").render_as_string(
         hide_password=False
     )
+
+
+def application_name() -> str:
+    """새 코드의 PostgreSQL 접속 이름(#811 6.3절). 판본 설치의 세션 검사가 이 이름으로 옛 코드를 가른다."""
+    from opencrab import __version__
+
+    return f"opencrab/{__version__}"
+
+
+def pg_connect_args(url: str) -> dict[str, str]:
+    """PostgreSQL URL이면 접속 이름을 담은 ``create_engine`` ``connect_args``. 그 밖은 빈 사전이다.
+
+    ``connect_args``는 URL 질의의 같은 키보다 우선한다. 그래서 DSN에 다른 이름을 적어도 이 이름이 된다.
+    """
+    if not make_url(url).drivername.startswith(("postgresql", "postgres")):
+        return {}
+    return {"application_name": application_name()}

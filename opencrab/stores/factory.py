@@ -42,9 +42,9 @@ def _get_pg_engine(url: str) -> Any:
     """
     from sqlalchemy import create_engine
 
-    from opencrab.stores._pg_url import normalize_pg_url
+    from opencrab.stores._pg_url import normalize_pg_url, pg_connect_args
 
-    return create_engine(normalize_pg_url(url), pool_pre_ping=True)
+    return create_engine(normalize_pg_url(url), pool_pre_ping=True, connect_args=pg_connect_args(url))
 
 
 # 단일 SQLite 모드(#671). 경로별 공유 파일 등록부이며 모듈 잠금이 지킨다. 닫힌 객체는 남겨 두고

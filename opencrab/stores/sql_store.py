@@ -560,6 +560,10 @@ class SQLStore:
                 # file in the first place -- see
                 # opencrab.stores.factory.make_billing_sql_store.
                 connect_args["timeout"] = 5.0
+            else:
+                from opencrab.stores._pg_url import pg_connect_args
+
+                connect_args.update(pg_connect_args(self._url))
 
             self._engine = self._provided_engine if self._provided_engine is not None else create_engine(
                 normalize_pg_url(self._url), connect_args=connect_args

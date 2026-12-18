@@ -29,7 +29,7 @@ LocalCrab은 `STORAGE_MODE` 환경변수로 네 가지 백엔드를 선택한다
 | 그래프 | `LocalGraphStore` (`graph.db`, SQLite) | `KuzuUnavailableGraphStore` (파일 미생성) | `PGGraphStore` (공유 SQLAlchemy 엔진) | `Neo4jStore` (`bolt://localhost:7687`) |
 | 문서 | `LocalSQLDocStore` (`doc_store.db`, SQLite) | `LocalSQLDocStore` (local과 동일) | `PgDocStore` (공유 엔진) | `MongoStore` (MongoDB) |
 | 벡터 | `SqliteVecStore` (`vectors.db`, 기본) / `ChromaStore` (PersistentClient, `chroma/`, 옵션) | local과 동일 | `PgVectorStore` (공유 엔진, HNSW) | `ChromaStore` (HttpClient) |
-| SQL | `SQLStore` (`opencrab.db`, SQLite) | `SQLStore` (local과 동일) | `SQLStore` (`POSTGRES_URL`, 자체 엔진) | `SQLStore` (PostgreSQL) |
+| SQL | `SQLStore` (`opencrab.db`, SQLite) | `SQLStore` (local과 동일) | `SQLStore` (`POSTGRES_URL`, 공유 엔진) | `SQLStore` (PostgreSQL) |
 
 `kuzu` 모드는 `is_local=True`이며 문서·벡터·SQL 스토어만 local과 동일하게 선택된다.
 그래프는 `KuzuUnavailableGraphStore`를 반환한다. Ladybug의 트랜잭션 소유권과
@@ -38,17 +38,15 @@ LocalCrab은 `STORAGE_MODE` 환경변수로 네 가지 백엔드를 선택한다
 `python3 -m tests.kuzu_qualification`으로 읽기 전용 검사한다.
 
 `pg` 모드는 `is_local=False`(별도 분기 — `local`/`kuzu`의 SQLite 변형이 아니다).
-graph/vector/doc 3스토어는 factory가 `POSTGRES_URL`당 1회 생성해 캐시하는 **공유
-SQLAlchemy 엔진**(`_get_pg_engine`, 단일 커넥션 풀)을 주입받는다. `SQLStore`만
-기존 시그니처(`url` 인자)를 유지하기 위해 자체 엔진을 연다(같은 DB를 향하지만
-별도 풀). 설치: `pip install ".[pg]"`. 설계와 실측:
-`docs/vector-backends.md` pgvector 절.
+네 저장소는 factory가 `POSTGRES_URL`별로 만든 SQLAlchemy 엔진과 연결 풀을 공유한다(`_get_pg_engine`). 설치는 `pip install ".[pg]"`로 한다. 벡터 구성은 [pgvector 절](./vector-backends.md)을 참조한다.
+
+판본 표는 저장소를 열 때 만들지 않는다. [판본 설치](./migrations.md#12-postgresql-판본-설치와-복원)가 `public` 스키마에 기록선, 판본 표, 삭제 표식, 보호 트리거를 만든다. `record_clock` 한 행과 `record_tx` 순번 0 행이 있어야 한다. `versions verify`는 실제 표와 색인, 함수, 트리거를 기대 정의와 대조한다. 설치만으로 PostgreSQL 판본 쓰기와 시점 혼합 검색을 열지는 않는다.
 
 **운영 권장 구성**: 기본은 `local` — 4스토어(graph/doc/sql/vector)를 SQLite 단일
 규율로 통일해 백업(디렉터리 1개 파일 복사)·정합성 관리 대상을 1개로 줄인다.
 실시간 동시 write(MCP 서빙 중 백그라운드 로더)가 확정 요구이거나 벡터가 수백만
 스케일이면 `docker` 4종 혼합이 아니라 **`pg` 모드(PostgreSQL 단일 통합)**로
-이행하는 편이 낫다 — MVCC로 리더가 라이터를 막지 않고, graph/vector/doc가 단일
+이행하는 편이 낫다. MVCC로 리더가 라이터를 막지 않고 그래프, 벡터, 문서, 등록부가 단일
 커넥션 풀을 공유한다. `docker` 모드는 Neo4j/MongoDB/PostgreSQL/Chroma 4종 외부
 서비스를 각각 백업·버전관리·정합성 관리해야 하는데, SaaS 규모(다중 테넌트,
 조직 단위 격리, 팀별 별도 인프라 요구)가 아니면 이 관리 비용이 Neo4j/Mongo
@@ -59,8 +57,7 @@ SQLAlchemy 엔진**(`_get_pg_engine`, 단일 커넥션 풀)을 주입받는다. 
 ### 팩토리 (`opencrab/stores/factory.py`)
 
 ```
-_get_pg_engine(url)   # lru_cache(maxsize=8) — 1 Engine per POSTGRES_URL, shared by
-                       # graph/vector/doc below (single connection pool)
+_get_pg_engine(url)   # pg 모드에서 그래프, 벡터, 문서, 등록부가 URL별 엔진과 연결 풀을 공유한다.
 
 make_graph_store(settings)
     STORAGE_MODE=pg   → PGGraphStore(_get_pg_engine(POSTGRES_URL))
@@ -82,8 +79,9 @@ make_vector_store(settings)
       "chroma"     → ChromaStore(local_mode=is_local, local_path="<LOCAL_DATA_DIR>/chroma")
 
 make_sql_store(settings)
-    STORAGE_MODE in (docker, pg) → SQLStore(url=POSTGRES_URL)   # own engine, same DB as pg's shared pool
-    else                         → SQLStore(url="sqlite:///<LOCAL_DATA_DIR>/opencrab.db")
+    STORAGE_MODE=pg      SQLStore(url=POSTGRES_URL, engine=_get_pg_engine(POSTGRES_URL))
+    STORAGE_MODE=docker  SQLStore(url=POSTGRES_URL)  # 자체 엔진
+    else                 SQLStore(url="sqlite:///<LOCAL_DATA_DIR>/opencrab.db")
 ```
 
 `LOCAL_DATA_DIR` 기본값: `~/.local/share/localcrab` (실행 사용자의 HOME 에서

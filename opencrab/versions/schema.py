@@ -138,7 +138,8 @@ TABLE_DDL = (
     "FOREIGN KEY (version_id, recorded_from_seq) REFERENCES version_states(version_id, recorded_from_seq))",
 )
 
-INDEX_DDL = (
+# 두 방언 공통 판본 색인. 방언별 읽기 색인은 ``read_sql``에 있다.
+COMMON_INDEX_DDL = (
     "CREATE UNIQUE INDEX uq_version_states_current ON version_states(version_id) WHERE recorded_to_seq IS NULL",
     "CREATE INDEX idx_version_states_content ON version_states(content_id)",
     "CREATE INDEX idx_versions_pack ON versions(pack_id)",
@@ -146,7 +147,8 @@ INDEX_DDL = (
     "CREATE INDEX idx_logical_targets_pack ON logical_targets(pack_id)",
     "CREATE INDEX idx_logical_targets_forked ON logical_targets(pack_id, forked_from_id) "
     "WHERE forked_from_id IS NOT NULL",
-) + SQLITE_READ_INDEX_DDL  # 판본 읽기 색인(#809 계약 12절)
+)
+INDEX_DDL = COMMON_INDEX_DDL + SQLITE_READ_INDEX_DDL  # 판본 읽기 색인(#809 계약 12절)
 
 # 판본 쓰기 트랜잭션만 연다. 시계 행을 올렸고 record_tx 행을 아직 넣지 않은 상태다(W-07, W-08).
 MARKER_OPEN = (
@@ -191,27 +193,40 @@ def _node_pack(ref: str) -> str:
             f"WHERE r.content_id = {ref}), (SELECT t.pack_id FROM logical_targets t WHERE t.logical_id = {ref}))")
 
 
-def _deleting(pack_expr: str) -> str:
-    """같은 팩의 진행 중 삭제 작업(#808 계약 11.1절)."""
-    return (f"EXISTS (SELECT 1 FROM pack_delete_operations o WHERE o.pack_id = {pack_expr} "
-            "AND o.state = 'pending')")
+class RuleDialect:
+    """규칙 조건의 방언 차이(#807 모델 8.1절). 판정 조건은 두 방언이 같다."""
+
+    name = "sqlite"
+    # NULL을 값으로 다루는 다름 비교.
+    distinct = "IS NOT"
+
+    def pack(self, c: str) -> str:
+        return f"json_extract({c}, '$.pack_id')"
+
+    def nopack(self, c: str) -> str:
+        return f"json_remove({c}, '$.pack_id')"
+
+    def jtext(self, c: str) -> str:
+        """JSON 열의 바이트 비교 형태. SQLite는 TEXT 열 그대로다."""
+        return c
+
+    def deleting(self, pack_expr: str) -> str:
+        """같은 팩의 진행 중 삭제 작업(#808 계약 11.1절)."""
+        return (f"EXISTS (SELECT 1 FROM pack_delete_operations o WHERE o.pack_id = {pack_expr} "
+                "AND o.state = 'pending')")
 
 
-def _pack(c: str) -> str:
-    return f"json_extract({c}, '$.pack_id')"
-
-
-def _nopack(c: str) -> str:
-    return f"json_remove({c}, '$.pack_id')"
+SQLITE_RULES = RuleDialect()
 
 
 _IMM, _HIST = "version_content_immutable", "version_history_immutable"
 _OWN, _ENDP, _RES = "version_owner_mismatch", "version_edge_endpoint_mismatch", "reserved_id"
 
 
-def _rules() -> list[tuple[str, str, str, str, str]]:
+def _rules(dialect: RuleDialect = SQLITE_RULES) -> list[tuple[str, str, str, str, str]]:
     """(이름, 표, 사건, 조건, 오류). #807 모델 8.1절 표와 #808 계약 9.3절의 예약 id 규칙이다."""
-    d = "IS NOT"
+    d = dialect.distinct
+    _pack, _nopack, _deleting = dialect.pack, dialect.nopack, dialect.deleting
     return [
         # 예약 id(W-07). INSERT ... ON CONFLICT DO UPDATE도 BEFORE INSERT를 먼저 거친다.
         ("node_reserved", "graph_nodes", "INSERT", f"{_reserved('NEW.node_id')} AND NOT {MARKER_OPEN}", _RES),
@@ -298,7 +313,7 @@ def _rules() -> list[tuple[str, str, str, str, str]]:
          f"OR NEW.event_original {d} OLD.event_original "
          f"OR NEW.predecessor_version_id {d} OLD.predecessor_version_id "
          f"OR NEW.core_from_us {d} OLD.core_from_us OR NEW.core_to_us {d} OLD.core_to_us "
-         f"OR NEW.attrs {d} OLD.attrs", _HIST),
+         f"OR {dialect.jtext('NEW.attrs')} {d} {dialect.jtext('OLD.attrs')}", _HIST),
         # 판본 표의 변경과 삭제. 삭제는 같은 팩의 진행 중 삭제 작업만 받는다.
         ("target_upd", "logical_targets", "UPDATE",
          f"NEW.logical_id {d} OLD.logical_id OR NEW.axis_kind {d} OLD.axis_kind "
@@ -329,7 +344,7 @@ def _rules() -> list[tuple[str, str, str, str, str]]:
         ("rtx_upd", "record_tx", "UPDATE", "1 = 1", _HIST),
         ("rtx_del", "record_tx", "DELETE", "1 = 1", _HIST),
         ("clock_upd", "record_clock", "UPDATE",
-         "NEW.id IS NOT OLD.id OR NEW.last_seq < OLD.last_seq OR NEW.last_recorded_us < OLD.last_recorded_us",
+         f"NEW.id {d} OLD.id OR NEW.last_seq < OLD.last_seq OR NEW.last_recorded_us < OLD.last_recorded_us",
          _HIST),
         ("clock_del", "record_clock", "DELETE", "1 = 1", _HIST),
     ]
