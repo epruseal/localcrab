@@ -645,6 +645,21 @@ def fork_pack(
     the transition landed; the recovery path is the same operator
     ``delete_pack`` / re-inspection design §6-1 already names.
     """
+    return _fork_with_snapshot(sql, graph, docs, vector, hybrid, builder, principal=principal,
+                               src_pack_id=src_pack_id, new_pack_id=new_pack_id, title=title,
+                               description=description, channel=channel, snapshot_type=_ReadSnapshot)
+
+
+def _fork_pg_versions(sql, graph, docs, vector, hybrid, builder, *, principal, src_pack_id,
+                      new_pack_id=None, title=None, description=None, channel='mcp'):
+    """#847 내부 경로다. 공개 요청은 판본 수집 스냅숏을 고를 수 없다."""
+    return _fork_with_snapshot(sql, graph, docs, vector, hybrid, builder, principal=principal,
+                               src_pack_id=src_pack_id, new_pack_id=new_pack_id, title=title,
+                               description=description, channel=channel, snapshot_type=_VersionSnapshot)
+
+
+def _fork_with_snapshot(sql, graph, docs, vector, hybrid, builder, *, principal, src_pack_id,
+                        new_pack_id, title, description, channel, snapshot_type):
     # ---------------- §5-1 step 2: source pack authorization ----------------
     # #143 invariant 7: nonexistent pack and someone else's private pack
     # return the SAME "pack not found" error. A public-read (not
@@ -669,7 +684,7 @@ def fork_pack(
         raise ValueError(f"unsupported channel: {channel!r}")
     snapshot: _ReadSnapshot | None = None
     try:
-        snapshot = _ReadSnapshot(sql, graph, docs, vector)
+        snapshot = snapshot_type(sql, graph, docs, vector)
         return _fork_pack_inner(
             sql, graph, docs, vector, hybrid, builder,
             principal=principal, src=src, src_pack_id=src_pack_id,
@@ -721,6 +736,11 @@ class _ReadSnapshot:
             raise
         self.conn = conn
 
+    collected: vfork.Collected | None = None
+
+    def collect_versions(self, stores, readers, pack_id):
+        raise vfork.VersionForkError('version_fork_unsupported', 'the source pack has version rows')
+
     def pg_readers(self, stores: tuple[Any, ...], src: dict, pack_id: str) -> tuple[Any, ...]:
         """공유 저장소를 바꾸지 않고 사전 수집용 사본만 같은 읽기 연결에 묶는다."""
         sql, graph, docs, _vec = stores
@@ -749,7 +769,7 @@ class _ReadSnapshot:
             f"SELECT 1 FROM {pg_schema.quoted(schema)}.logical_targets WHERE pack_id = :p LIMIT 1"),  # noqa: S608
             {"p": pack_id}).fetchone()
         if row is not None:
-            raise vfork.VersionForkError("version_fork_unsupported", "the source pack has version rows")
+            self.collect_versions(stores, readers, pack_id)
         if _after_snapshot_hook is not None:
             _after_snapshot_hook()
         return readers
@@ -774,6 +794,24 @@ class _ReadSnapshot:
         if held:
             conn.execute("ROLLBACK")
         return held
+
+
+class _VersionSnapshot(_ReadSnapshot):
+    """공개 fork와 같은 사전 수집 연결에서 판본과 일반 행을 함께 읽는다."""
+
+    def collect_versions(self, stores, readers, pack_id):
+        from opencrab.versions import pg_delete, pg_write
+
+        sql, graph, docs, vec = stores
+        pg_write.require_layout(self.pg, pg_write.stores_for_call(graph, docs, vec, sql))
+        db = pg_write.Statements(self.pg)
+        if db.execute('SELECT count(*) FROM logical_targets WHERE pack_id=?', (pack_id,)).scalar_one() > FORK_MAX_NODES:
+            raise _reject(f'pack too large to fork: more than {FORK_MAX_NODES} nodes')
+        count = db.execute('SELECT count(*) FROM versions v JOIN version_states s ON s.version_id=v.version_id '
+                           'WHERE v.pack_id=? AND s.recorded_to_seq IS NULL', (pack_id,)).scalar_one()
+        if count > FORK_MAX_VERSIONS:
+            raise _reject(f'pack too large to fork: more than {FORK_MAX_VERSIONS} versions')
+        self.collected = vfork.collect_owned(db, pack_id, pg_delete.pack_owned(readers[1], pack_id))
 
 
 def _verified_source_copy_state(
@@ -844,6 +882,7 @@ def _fork_pack_inner(
         vcol = vfork.collect(snapshot.conn, src_pack_id)
     else:
         sql, graph, docs, vector = snapshot.pg_readers(original_stores, src, src_pack_id)
+        vcol = snapshot.collected
 
     # ---------------- §5-1 step 4: CAP+1 reads, vector pre-count ----------------
     nodes = graph.export_nodes_scoped([src_pack_id], FORK_MAX_NODES + 1)
@@ -1560,12 +1599,23 @@ def _fork_pack_inner(
     # them acts on a row that another actor made under the same pack_id.
     shared = getattr(sql, "shared_file", None) if snapshot.incarnated else None
     incarnation: str | None = None if shared is None else secrets.token_hex(16)
+    reservation = None
     try:
-        dst = begin_pack_creation(
-            sql, owner_id, requested_slug,
-            title=fork_title, description=fork_description, forked_from=src_pack_id,
-            **({} if incarnation is None else {"incarnation": incarnation}),
-        )
+        if snapshot.collected is not None:
+            from opencrab.versions import pg_fork, pg_write
+
+            stores = pg_write.stores_for_call(graph, docs, vector, sql)
+            builder = copy.copy(builder)
+            builder._neo4j, builder._mongo, builder._vec, builder._sql = stores.graph, stores.docs, stores.vec, stores.sql
+            reservation = pg_fork.Reservation(stores, principal, requested_slug, src_pack_id, fork_title, fork_description)
+            dst = reservation.pack
+            sql, graph, docs, vector = stores.sql, stores.graph, stores.docs, stores.vec
+        else:
+            dst = begin_pack_creation(
+                sql, owner_id, requested_slug,
+                title=fork_title, description=fork_description, forked_from=src_pack_id,
+                **({} if incarnation is None else {"incarnation": incarnation}),
+            )
     except Exception as exc:
         # #168: this is the same "pack registration failed" leak pattern
         # pack.py's pack_create closes -- str(exc) here would put backend
@@ -1587,6 +1637,8 @@ def _fork_pack_inner(
         of another incarnation is the row of another actor, even with the same owner and the same
         ``forked_from``. The result then has no owner, so no caller reads it as this reservation.
         """
+        if reservation is not None:
+            return reservation.row()
         if incarnation is None:
             return get_pack(sql, dst)
         assert shared is not None
@@ -1607,7 +1659,8 @@ def _fork_pack_inner(
         promises a later, unguaranteed operator action ("will age-demote").
         """
         try:
-            deleted = delete_pack_row(sql, dst, owner_id, only_status=("creating",), **_registry_kw())
+            deleted = (reservation.finish(None) if reservation is not None else
+                       delete_pack_row(sql, dst, owner_id, only_status=("creating",), **_registry_kw()))
         except Exception:
             deleted = False
         if deleted:
@@ -1671,13 +1724,13 @@ def _fork_pack_inner(
         # step 10 (cont'd, #844): the row under `dst` must still be this reservation. A row that
         # another actor made under the same pack_id has another incarnation, and the compensation
         # below does not delete it.
-        if incarnation is not None:
+        if incarnation is not None or reservation is not None:
             reserved = _registry_row()
             if reserved is None or (reserved["owner_id"], reserved["status"], reserved["forked_from"]) != (
                 owner_id, "creating", src_pack_id,
             ):
                 raise _compensate_reservation("pack registry state inconsistent after reservation")
-        if vcol is not None and incarnation is None:
+        if vcol is not None and incarnation is None and reservation is None:
             raise _compensate_reservation("version fork needs the single SQLite pack incarnation")
 
         # step 10 (cont'd): the destination half of §14's namespace guard.
@@ -1832,7 +1885,8 @@ def _fork_pack_inner(
         no matter what the registry does underneath it.
         """
         try:
-            promoted = mark_pack_partial(sql, dst, owner_id, **_registry_kw())
+            promoted = (reservation.finish('partial') if reservation is not None else
+                        mark_pack_partial(sql, dst, owner_id, **_registry_kw()))
         except Exception as exc:
             promoted = False
             logger.warning("pack_fork: mark_pack_partial raised for pack_id=%s: %s", dst, exc)
@@ -1974,9 +2028,12 @@ def _fork_pack_inner(
         # step 13b (#844): versions, before the general nodes. A general edge can then point to a
         # copied logical target or revision. Each batch is one version transaction.
         if vcol is not None:
-            assert incarnation is not None
+            assert incarnation is not None or reservation is not None
             try:
                 for group in vcol.groups:
+                    if reservation is not None:
+                        written_versions += reservation.group(vcol, group, channel)
+                        continue
                     written_versions += vfork.write_group(
                         vcol, group, shared=sql.shared_file, graph=graph, docs=docs, vec=vector, sql=sql,
                         principal=principal, pack=dst, incarnation=incarnation, channel=channel,
@@ -2093,9 +2150,12 @@ def _fork_pack_inner(
                 new_rec["metadata"] = meta
                 records.append(new_rec)
             try:
-                landed_ids = _import_vectors(
-                    sql, vector, records, dst=dst, incarnation=incarnation, principal=principal,
-                )
+                with reservation.unit_of_work() if reservation is not None else contextlib.nullcontext():
+                    landed_ids = _import_vectors(
+                        sql, vector, records, dst=dst, incarnation=incarnation, principal=principal,
+                    )
+                    if reservation is not None and {r['id'] for r in records} - set(landed_ids or []):
+                        raise _ImportShortfallError(len(landed_ids or []), len(records))
             except _ImportShortfallError as exc:
                 # #844: the unit rolled back, so no record of the batch is left in the store.
                 tier2_failure = str(exc)
@@ -2191,7 +2251,8 @@ def _fork_pack_inner(
 
         # step 19: promote to ready.
         try:
-            finalized = mark_pack_ready(sql, dst, owner_id, **_registry_kw())
+            finalized = (reservation.finish('ready') if reservation is not None else
+                         mark_pack_ready(sql, dst, owner_id, **_registry_kw()))
         except Exception as exc:
             finalized = False
             logger.warning("pack_fork: mark_pack_ready raised for pack_id=%s: %s", dst, exc)
