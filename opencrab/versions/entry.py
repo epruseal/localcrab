@@ -82,6 +82,22 @@ def failure(channel: str, exc: BaseException) -> dict[str, Any]:
             "detail": f"version write failed ({name})"}
 
 
+def migration_plan(settings: Any, pack_id: str, folder: str) -> dict[str, Any]:
+    """인가된 단일 파일만 열어 설치 전후의 이관 계획을 계산한다."""
+    from opencrab.versions import admin, migration
+
+    with admin.bound_store(settings) as (path, _):
+        return migration.plan_file(path, pack_id, folder)
+
+
+def migrate(pack_id: str, folder: str, approved: dict[str, Any], *, stores: Any, restart: bool) -> dict[str, Any]:
+    """승인한 이관만 적재기 경로로 보낸다."""
+    from opencrab.versions import migration
+
+    return migration.apply_plan(pack_id, folder, approved, graph=stores.graph, docs=stores.doc,
+                                vec=stores.vector, sql=stores.sql, restart=restart)
+
+
 def record(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any, channel: str,
            hybrid: Any = None, loader_build: Any = None) -> dict[str, Any]:
     """묶음 하나를 쓴다. 거부는 예외 그대로 올린다. 입구가 ``refusal``로 바꾼다."""
