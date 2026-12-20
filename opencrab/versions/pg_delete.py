@@ -11,6 +11,31 @@ from opencrab.pack.write_gate import authorize_delete
 from opencrab.versions import pg_schema, pg_write
 
 
+def applies(graph: Any) -> bool:
+    """판본 표를 직접 읽을 수 있는 실제 PostgreSQL 그래프 저장소인가.
+
+    방언 이름만 같은 대역 저장소는 기존 경로를 그대로 탄다.
+    """
+    from opencrab.stores.pg_graph_store import PGGraphStore
+
+    return isinstance(graph, PGGraphStore) and graph.available
+
+
+def prepare(graph: Any, pack: str) -> tuple[str, int | None]:
+    """삭제 인가 전에 판본 설치 상태와 팩 세대를 읽는다.
+
+    호출자는 이 세대를 인가한 팩과 묶는다. 인가 뒤에 같은 이름으로 다시 만든 팩은 다른 세대다.
+    """
+    with graph._conn() as conn:
+        state = pg_schema.schema_state(conn, graph._schema)
+        if state != pg_schema.VersionSchemaState.INSTALLED:
+            return state, None
+        row = conn.execute(text(
+            f'SELECT incarnation FROM {pg_schema.quoted(graph._schema)}.packs WHERE pack_id=:p'),  # noqa: S608
+            {'p': pack}).first()
+    return state, None if row is None else int(row[0])
+
+
 def _present(graph: Any, conn: Any) -> bool:
     return pg_schema.tables_present(conn, graph._schema)
 
@@ -79,15 +104,23 @@ def _history(db: pg_write.Statements, schema: str, pack: str) -> None:
         db.execute(statement, (pack,))
 
 
+def _vector_tables(conn: Any, stores: Any) -> list[str]:
+    """호출자의 벡터 표와 판본 보호를 설치한 모든 벡터 표다. 컬렉션을 바꾼 뒤에도 옛 표를 비운다."""
+    schema = stores.graph._schema
+    names = {table for table, name in pg_schema.trigger_catalog(conn, schema) if name.startswith(pg_schema.VTRG_PREFIX)}
+    names.add(pg_schema.require_ident(stores.vec._table).lower())
+    return [pg_schema.quoted(name) for name in sorted(names)]
+
+
 def _components(db: pg_write.Statements, stores: Any, pack: str) -> tuple[int, int, int]:
     from opencrab.pack import load
 
     dialect = stores.graph._dialect
     owner = load._json_str_eq(dialect, 'properties', 'pack_id', 'pack')
     sources = load._doc_owner_pred(stores.docs._dialect)
-    table = pg_schema.quoted(stores.vec._table.lower())
     params = {'pack': pack}
     conn = db.conn
+    tables = _vector_tables(conn, stores)
     nodes = [(kind, ident, load._atomic_delete_space(props, space)) for kind, ident, props, space in
              conn.execute(text(f'SELECT node_type,node_id,properties,space_id FROM graph_nodes WHERE {owner} '  # noqa: S608
                                'FOR UPDATE'), params)]
@@ -96,7 +129,8 @@ def _components(db: pg_write.Statements, stores: Any, pack: str) -> tuple[int, i
         f'SELECT from_id,relation,to_id FROM graph_edges WHERE ({owner}) '  # noqa: S608
         'OR from_id=ANY(:ids) OR to_id=ANY(:ids) FOR UPDATE'), {**params, 'ids': node_ids})]
     registry = load._atomic_delete_registry_keys(db, {'nodes': nodes, 'edges': edges})
-    vector_count = db.execute(f'DELETE FROM {table} WHERE pack_id=?', (pack,)).rowcount  # noqa: S608
+    vector_count = sum(db.execute(f'DELETE FROM {table} WHERE pack_id=?', (pack,)).rowcount  # noqa: S608
+                       for table in tables)
     source_ids = list(conn.execute(text(
         f'SELECT source_id FROM doc_sources WHERE {sources} FOR UPDATE'), params).scalars())  # noqa: S608
     if stores.docs.delete_sources_with_state(source_ids) != len(source_ids):
@@ -110,24 +144,32 @@ def _components(db: pg_write.Statements, stores: Any, pack: str) -> tuple[int, i
     count = conn.execute(text(f'DELETE FROM graph_nodes WHERE {owner}'), params).rowcount  # noqa: S608
     if count != len(nodes):
         raise RuntimeError('graph delete count differs')
+    vectors = ''.join(f'OR EXISTS (SELECT 1 FROM {table} WHERE pack_id=:pack) ' for table in tables)
     remains = conn.execute(text(
         f'SELECT EXISTS (SELECT 1 FROM graph_nodes WHERE {owner}) '  # noqa: S608
         f'OR EXISTS (SELECT 1 FROM doc_nodes WHERE {owner}) '
+        'OR EXISTS (SELECT 1 FROM doc_nodes d JOIN unnest(CAST(:spaces AS text[]), CAST(:ids AS text[])) '
+        'AS k(space, node_id) ON d.space=k.space AND d.node_id=k.node_id) '
         f'OR EXISTS (SELECT 1 FROM doc_sources WHERE {sources}) '
-        f'OR EXISTS (SELECT 1 FROM {table} WHERE pack_id=:pack) '
+        'OR EXISTS (SELECT 1 FROM doc_source_integrity WHERE source_id=ANY(:sources)) '
+        f'{vectors}'
         f'OR EXISTS (SELECT 1 FROM graph_edges WHERE ({owner}) OR from_id=ANY(:ids) OR to_id=ANY(:ids))'),
-        {**params, 'ids': node_ids}).scalar_one()
+        {**params, 'ids': node_ids, 'spaces': [row[2] for row in nodes], 'sources': source_ids}).scalar_one()
     if remains:
         raise RuntimeError('pack deletion left owned records')
     return count + extras, len(source_ids), vector_count
 
 
-def delete(graph: Any, docs: Any, vec: Any, sql: Any, principal: Any, pack: str) -> tuple[int, int, int]:
-    """팩 행을 먼저 잠가 첫 판본 쓰기와도 직렬화한다. 호출자가 외부 저널 부재를 확인한다."""
+def delete(graph: Any, docs: Any, vec: Any, sql: Any, principal: Any, pack: str,
+           generation: int | None = None) -> tuple[int, int, int]:
+    """팩 행을 먼저 잠가 첫 판본 쓰기와도 직렬화한다. 호출자가 외부 저널 부재를 확인한다.
+
+    ``generation``은 호출자가 인가 전에 읽은 세대다. 잠근 행의 세대가 다르면 아무것도 지우지 않는다.
+    """
     stores = pg_write.stores_for_call(graph, docs, vec, sql)
     with pg_write.transaction(stores) as db:
         row = db.execute('SELECT incarnation FROM packs WHERE pack_id=? FOR UPDATE', (pack,)).fetchone()
-        if row is None:
+        if row is None or (generation is not None and int(row[0]) != generation):
             raise PackNotFoundError(pack)
         authorize_delete(stores.sql, principal, pack)
         pg_write.lock_graph(db.conn, stores.graph)

@@ -141,3 +141,37 @@ def test_reverse_control_without_triggers(db):  # noqa: F811
             with pytest.raises(DBAPIError) as caught:
                 vec.upsert_texts(['second'], [{'pack_id': PACK}], [ident])
             assert caught.value.orig.pgcode == '55P03'
+
+
+def test_reverse_control_deadlocks_concurrently(db):  # noqa: F811
+    """트리거 없는 대조 표에서 두 upsert가 동시에 상대 행을 기다리면 서버가 교착으로 하나를 끝낸다."""
+    from opencrab.stores.pg_vector_store import PgVectorStore
+    from tests._version_pg_env import DIM, embed
+
+    db.q('CREATE TABLE control_vecs (LIKE vecs INCLUDING ALL)')
+    ids = parse_batch(batch(law_item(chunks=['two']))).items[0].content.source_ids()
+    barrier = threading.Barrier(2, timeout=10)
+    # 저장소 생성의 DDL이 상대 트랜잭션을 기다리지 않게 두 사본을 미리 만든다.
+    units = [pg_write.stores_for_call(db.graph, db.docs, db.vec, db.sql).sql._pg_uow for _ in ids]
+    vectors = [PgVectorStore(db.engine, embed, dim=DIM, collection_name='control_vecs', pg_uow=u) for u in units]
+    for vec in vectors:
+        vec._require_version_protection = lambda conn: None
+
+    def race(unit, vec, first, second):
+        try:
+            with unit.unit_of_work() as conn:
+                conn.exec_driver_sql("SET LOCAL lock_timeout = '20s'")
+                vec.upsert_texts(['first'], [{'pack_id': PACK}], [first])
+                barrier.wait()
+                vec.upsert_texts(['second'], [{'pack_id': PACK}], [second])
+        except DBAPIError as exc:
+            return exc.orig.pgcode
+        return 'committed'
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(race, units[0], vectors[0], ids[0], ids[1]),
+                   pool.submit(race, units[1], vectors[1], ids[1], ids[0])]
+        outcomes = sorted(future.result(timeout=40) for future in futures)
+    assert outcomes == ['40P01', 'committed']
+    # 이긴 쪽의 두 행만 확정된다. 진 쪽은 자기 첫 행까지 되돌린다.
+    assert sorted(r[0] for r in db.q('SELECT node_id FROM control_vecs')) == sorted(ids)

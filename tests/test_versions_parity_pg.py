@@ -105,9 +105,9 @@ def test_actual_locator(written, monkeypatch):
     reference.test_qt12_locator_round_trip_on_both(written, monkeypatch)
 
 
-@pytest.mark.parametrize('mode', ['some', 'empty', 'omitted', 'plain'])
+@pytest.mark.parametrize('mode', ['some', 'list', 'empty', 'omitted', 'plain'])
 def test_finalize_reporting(written, mode):
-    """입력 집합의 유무와 범위를 구분하고 다른 팩의 판본은 보고하지 않는다."""
+    """입력 집합의 유무와 범위를 구분하고 다른 팩의 판본은 보고하지 않는다. 적재기는 목록을 넘긴다."""
     from opencrab.pack import load
 
     pg = written.mirrors[0]
@@ -116,7 +116,8 @@ def test_finalize_reporting(written, mode):
     if mode != 'plain':
         result = written.env.record(batch(law_item('first'), law_item('second')))
         ids = [item['version_id'] for item in result['items']]
-    sent = {'some': {ids[0], other} if ids else set(), 'empty': set(), 'omitted': None, 'plain': None}[mode]
+    sent = {'some': {ids[0], other} if ids else set(), 'list': [ids[0], other] if ids else [], 'empty': set(),
+            'omitted': None, 'plain': None}[mode]
     before = pg.snapshot()
     lite_before = written.env.counts()
     reports = []

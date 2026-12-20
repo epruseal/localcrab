@@ -80,6 +80,65 @@ def test_old_client_delete_and_same_pack_reload(db, old_tree, tmp_path):  # noqa
     assert db.snapshot() == before
 
 
+_OLD_FORK = """
+from pathlib import Path
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import opencrab
+assert Path(opencrab.__file__).is_relative_to(Path(sys.argv[1]))
+from opencrab.auth import Principal, principal_scope
+from opencrab.ontology.builder import OntologyBuilder
+from opencrab.pack.fork import fork_pack
+from opencrab.stores.pg_doc_store import PgDocStore
+from opencrab.stores.pg_graph_store import PGGraphStore
+from opencrab.stores.pg_vector_store import PgVectorStore
+from opencrab.stores.sql_store import SQLStore
+url, schema, owner, source, target = os.environ['TEST_SCOPED_URL'], *sys.argv[2:6]
+made = []
+try:
+    made.append(SQLStore(url))
+    made.append(PGGraphStore(url, schema=schema))
+    made.append(PgDocStore(url, schema=schema))
+    made.append(PgVectorStore(url, lambda texts: [[0.1, 0.2, 0.3] for _ in texts], dim=3, collection_name='vecs'))
+    sql, graph, docs, vec = made
+    principal = Principal(user_id=owner, is_local=True, disabled=False)
+    with principal_scope(principal):
+        try:
+            result = fork_pack(sql, graph, docs, vec, None, OntologyBuilder(graph, docs, sql, vec=vec),
+                               principal=principal, src_pack_id=source, new_pack_id=target)
+        except Exception as exc:
+            result = {'raised': type(exc).__name__}
+    print(json.dumps({key: result.get(key) for key in ('status', 'error', 'raised')}))
+finally:
+    for store in reversed(made):
+        store.close()
+"""
+
+
+def _old_fork(env, tree, tmp_path, target):
+    result = subprocess.run([sys.executable, '-I', '-c', _OLD_FORK, str(tree), env.schema, env.user_id, PACK, target],
+                            cwd=tmp_path, env={**os.environ, 'TEST_SCOPED_URL': env.url},
+                            capture_output=True, text=True, timeout=120, check=True)
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.parametrize('versioned', [True, False])
+def test_old_fork_after_install_writes_no_copy(db, old_tree, tmp_path, versioned):  # noqa: F811
+    """판본을 모르는 옛 fork는 설치 뒤 판본 사본과 그래프 사본을 쓰지 못한다(#811 9절, 탐침 G7).
+
+    일반 팩 fork의 수용은 새 코드가 맡는다(test_plain_public_fork_after_install).
+    """
+    if versioned:
+        db.record(batch(law_item()))
+    db.graph.upsert_node('Document', 'plain', {'pack_id': PACK, 'title': 'plain', 'owner_id': db.user_id}, 'resource')
+    before = {table: rows for table, rows in db.snapshot().items() if table != 'packs'}
+    outcome = _old_fork(db, old_tree, tmp_path, 'oldcopy')
+    assert outcome['status'] != 'ok', outcome
+    after = {table: rows for table, rows in db.snapshot().items() if table != 'packs'}
+    assert after == before
+    assert db.q("SELECT status FROM packs WHERE pack_id=:p", p=PACK) == [('ready',)]
+
+
 def test_plain_public_fork_after_install(db):  # noqa: F811
     db.graph.upsert_node('Document', 'plain', {'pack_id': PACK, 'title': 'plain', 'owner_id': db.user_id}, 'resource')
     result = run(db, fork.fork_pack)

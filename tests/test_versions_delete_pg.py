@@ -101,3 +101,179 @@ def test_incremental_finalize_and_public_delete(db):  # noqa: F811
     assert not db.q('SELECT 1 FROM packs WHERE pack_id=:p', p=PACK)
     assert not db.q('SELECT 1 FROM logical_targets')
     assert admin_pg.verify(db.target)['ok']
+
+
+def public_delete(env, **kwargs):
+    from opencrab.auth import principal_scope
+    from opencrab.pack import load
+
+    with principal_scope(env.principal):
+        return load.delete_pack(PACK, env.graph, env.docs, env.vec, sql=env.sql, **kwargs)
+
+
+@pytest.mark.parametrize('resume', [False, True])
+def test_existing_journal_refuses_installed_delete(db, resume):  # noqa: F811
+    from opencrab.pack import delete_journal
+
+    db.graph.upsert_node('Document', 'plain', {'pack_id': PACK}, 'resource')
+    journal = {'schema': delete_journal.JOURNAL_SCHEMA, 'pack_identity': None,
+               'axes': {name: {'done': False} for name in delete_journal.JOURNAL_AXES}}
+    delete_journal.save_journal(db.d, PACK, journal)
+    before = db.snapshot()
+    with pytest.raises(delete_journal.DeletePackJournalConflict):
+        public_delete(db, resume=resume)
+    assert db.snapshot() == before
+    assert delete_journal.load_journal(db.d, PACK) == journal
+
+
+def test_partial_schema_refuses_delete(db):  # noqa: F811
+    from opencrab.pack import delete_journal
+    from opencrab.versions import pg_schema
+
+    db.graph.upsert_node('Document', 'plain', {'pack_id': PACK}, 'resource')
+    db.q('DROP TRIGGER ver_trg_unit_upd ON result_units')
+    assert db.state() == pg_schema.VersionSchemaState.PARTIAL
+    before = db.snapshot()
+    with pytest.raises(RuntimeError, match='partially installed'):
+        public_delete(db)
+    assert db.snapshot() == before
+    assert delete_journal.load_journal(db.d, PACK) is None
+
+
+def test_recreated_pack_is_kept(db):  # noqa: F811
+    """재인가 뒤 잠금 전에 같은 소유자가 같은 이름으로 다시 만든 팩은 지우지 않는다."""
+    from sqlalchemy import event
+
+    from opencrab.pack.ownership import PackNotFoundError
+
+    original = db.q('SELECT incarnation FROM packs WHERE pack_id=:p', p=PACK)
+    replacement = []
+
+    def swap(conn, cursor, statement, params, context, many):
+        if statement.startswith('SELECT incarnation FROM packs') and statement.endswith('FOR UPDATE') \
+                and not replacement:
+            db.q('DELETE FROM packs WHERE pack_id=:p', p=PACK)
+            assert create_pack(db.sql, db.user_id, PACK) == PACK
+            replacement.extend(db.q('SELECT incarnation FROM packs WHERE pack_id=:p', p=PACK))
+            db.graph.upsert_node('Document', 'replacement', {'pack_id': PACK}, 'resource')
+
+    event.listen(db.engine, 'before_cursor_execute', swap)
+    try:
+        with pytest.raises(PackNotFoundError):
+            public_delete(db)
+    finally:
+        event.remove(db.engine, 'before_cursor_execute', swap)
+    assert replacement and replacement != original
+    assert db.q('SELECT incarnation FROM packs WHERE pack_id=:p', p=PACK) == replacement
+    assert db.q('SELECT node_id FROM graph_nodes') == [('replacement',)]
+
+
+def _late_source(env):
+    env.docs.upsert_source('late', 'late text', {'pack_id': PACK})
+
+
+def _skip_removal(table):
+    def install(env):
+        env.q('CREATE FUNCTION skip_removal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$')
+        env.q(f'CREATE TRIGGER skip_removal BEFORE DELETE ON {table} FOR EACH ROW EXECUTE FUNCTION skip_removal()')
+    return install
+
+
+@pytest.mark.parametrize('case', ['late_source', 'doc_nodes', 'doc_source_integrity'])
+def test_residue_rolls_back_everything(db, monkeypatch, case):  # noqa: F811
+    """다른 연결의 늦은 원문과 지워지지 않은 노드 문서 및 무결성 행은 전체를 되돌린다."""
+    from opencrab.pack import load
+
+    if case != 'doc_nodes':
+        db.record(batch(law_item()))
+    # 노드 문서에는 pack_id가 없다. 소유 조건이 아니라 지운 노드의 키로만 잔존을 찾는다.
+    db.graph.upsert_node('Document', 'twin', {'pack_id': PACK}, 'resource')
+    db.docs.upsert_node_doc('resource', 'Document', 'twin', {'title': 'twin'})
+    if case == 'late_source':
+        original = load._atomic_delete_registry
+
+        def inject(conn, registry):
+            _late_source(db)
+            return original(conn, registry)
+
+        monkeypatch.setattr(load, '_atomic_delete_registry', inject)
+    else:
+        _skip_removal(case)(db)
+    before = db.snapshot()
+    with pytest.raises(RuntimeError, match='left owned records'):
+        public_delete(db)
+    after = db.snapshot()
+    if case == 'late_source':
+        assert db.q("SELECT 1 FROM doc_sources WHERE source_id='late'") == [(1,)]
+        for table in ('doc_sources', 'doc_source_integrity'):
+            assert set(before[table]) <= set(after[table]), table
+            del before[table], after[table]
+    assert after == before
+
+
+def test_collection_switch_clears_every_protected_table(db):  # noqa: F811
+    from dataclasses import replace
+
+    from opencrab.auth import principal_scope
+    from opencrab.pack import load
+    from opencrab.stores.pg_vector_store import PgVectorStore
+    from tests._version_pg_env import DIM, embed, only_sessions
+
+    db.record(batch(law_item(chunks=['body'])))
+    db.graph.upsert_node('Document', 'plain', {'pack_id': PACK}, 'resource')
+    db.vec.upsert_texts(['plain text'], [{'pack_id': PACK}], ['plain'])
+    first = db.q('SELECT count(*) FROM vecs WHERE pack_id=:p', p=PACK)[0][0]
+    target = replace(db.target, vector_table='second_vectors')
+    second = PgVectorStore(db.engine, embed, dim=DIM, collection_name='second_vectors')
+    with only_sessions(set()):
+        assert admin_pg.install_apply(target)['result'] == 'completed'
+    second.upsert_texts(['plain text'], [{'pack_id': PACK}], ['plain'])
+    # 판본 벡터는 첫 컬렉션에만 있으므로 둘째 컬렉션의 무결성 검사는 삭제 뒤에만 통과한다.
+    assert admin_pg.verify(db.target)['ok']
+    with principal_scope(db.principal):
+        result = load.delete_pack(PACK, db.graph, db.docs, second, sql=db.sql)
+    assert result[2] == first + 1
+    assert db.q('SELECT count(*) FROM vecs WHERE pack_id=:p', p=PACK) == [(0,)]
+    assert db.q('SELECT count(*) FROM second_vectors WHERE pack_id=:p', p=PACK) == [(0,)]
+    assert not db.q('SELECT 1 FROM packs WHERE pack_id=:p', p=PACK)
+    assert admin_pg.verify(db.target)['ok'] and admin_pg.verify(target)['ok']
+
+
+def test_delete_waits_for_graph_lock(db):  # noqa: F811
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic
+
+    from sqlalchemy import event, text
+
+    from opencrab.versions import pg_delete
+
+    db.graph.upsert_node('Document', 'plain', {'pack_id': PACK}, 'resource')
+    pids = {}
+
+    def before(conn, cursor, statement, parameters, context, many):
+        if statement.startswith('SELECT incarnation FROM packs') and statement.endswith('FOR UPDATE'):
+            pids.setdefault('waiter', conn.connection.driver_connection.get_backend_pid())
+
+    blocked = False
+    with db.engine.connect() as holder:
+        holder.execute(text('SELECT pg_advisory_xact_lock(:n, :k)'),
+                       {'n': db.graph.GRAPH_WRITE_NAMESPACE, 'k': db.graph.GRAPH_WRITE_KEY})
+        holder_pid = holder.connection.driver_connection.get_backend_pid()
+        event.listen(db.engine, 'before_cursor_execute', before)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(pg_delete.delete, db.graph, db.docs, db.vec, db.sql, db.principal, PACK)
+                deadline = monotonic() + 10
+                while monotonic() < deadline and not future.done():
+                    if 'waiter' in pids and db.q('SELECT :h=ANY(pg_blocking_pids(:w))',
+                                                 h=holder_pid, w=pids['waiter']) == [(True,)]:
+                        blocked = True
+                        break
+                    threading.Event().wait(0.05)
+                holder.rollback()
+                future.result(timeout=15)
+        finally:
+            event.remove(db.engine, 'before_cursor_execute', before)
+    assert blocked, 'pack deletion did not wait for the graph write lock'
+    assert not db.q('SELECT 1 FROM packs WHERE pack_id=:p', p=PACK)

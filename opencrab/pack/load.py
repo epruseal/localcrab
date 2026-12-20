@@ -2384,6 +2384,11 @@ def delete_pack(
     _require_sql_hooks(docs, _DOC_SQL_HOOKS, "doc 스토어")
 
     with file_lock(delete_journal.lock_filename(pack_name), timeout=lock_timeout):
+        from opencrab.pack.ownership import PackNotFoundError
+        from opencrab.versions import pg_delete, pg_schema
+
+        # 판본을 설치한 PostgreSQL은 재인가 전에 세대를 읽는다. 원자 삭제는 이 세대의 팩만 지운다.
+        version_state = pg_delete.prepare(graph, pack_name) if pg_delete.applies(graph) else None
         # 잠금을 기다리는 동안 소유권이 바뀌었을 수 있다. 저널을 읽기 전에 다시 건다.
         # 동일성 스냅샷도 이 검사가 돌려준 행에서 만든다(별도 조회로 갈라지지 않게).
         row = authorize_delete(sql, principal, pack_name)
@@ -2391,17 +2396,16 @@ def delete_pack(
         journal = delete_journal.load_journal(data_dir, pack_name)
         existed_before = journal is not None
 
-        if getattr(getattr(graph, '_dialect', None), 'name', None) == 'postgres':
-            from opencrab.versions import pg_delete, pg_schema
-
-            with graph._conn() as conn:
-                state = pg_schema.schema_state(conn, graph._schema)
+        if version_state is not None:
+            state, generation = version_state
             if state == pg_schema.VersionSchemaState.PARTIAL:
                 raise RuntimeError('version schema is partially installed')
             if state == pg_schema.VersionSchemaState.INSTALLED:
                 if existed_before or resume:
                     raise delete_journal.DeletePackJournalConflict('versioned deletion cannot resume a journal')
-                return pg_delete.delete(graph, docs, vec, sql, principal, pack_name)
+                if generation is None:
+                    raise PackNotFoundError(pack_name)
+                return pg_delete.delete(graph, docs, vec, sql, principal, pack_name, generation)
 
         current_identity = {"created_at": row["created_at"]}
 
@@ -2913,11 +2917,10 @@ def live_pack_state(pack_name: str, graph, docs, vec) -> dict:
 
 def version_owned_ids(graph, pack_name: str) -> dict[str, set]:
     """팩 하나의 판본 소유 id(#808 계약 10.1절). 판본 표가 없는 저장소는 빈 집합이다."""
+    from opencrab.versions import pg_delete
     from opencrab.versions.owned import pack_owned
 
-    if getattr(getattr(graph, '_dialect', None), 'name', None) == 'postgres':
-        from opencrab.versions import pg_delete
-
+    if pg_delete.applies(graph):
         return pg_delete.pack_owned(graph, pack_name)
     shared = getattr(graph, "shared_file", None)
     if shared is None:
@@ -2936,11 +2939,10 @@ def _merge_owned(*parts: dict[str, set] | None) -> dict[str, set]:
 
 def _version_owned_now(graph, ids: set[str]) -> set[str]:
     """`ids` 가운데 지금 판본 소유인 id(논리 대상, 개정본, 원문). 판본 표가 없으면 빈 집합이다."""
+    from opencrab.versions import pg_delete
     from opencrab.versions.owned import owned_node_ids, owned_source_ids
 
-    if getattr(getattr(graph, '_dialect', None), 'name', None) == 'postgres':
-        from opencrab.versions import pg_delete
-
+    if pg_delete.applies(graph):
         return pg_delete.owned_now(graph, ids)
     shared = getattr(graph, "shared_file", None)
     if shared is None or not ids:
@@ -5404,11 +5406,13 @@ def incremental_finalize(
             absent_versions = sorted(set(every) - set(version_input))
         elif absent_targets:
             absent_versions = pack_versions_of_targets(shared_file.connection(), pack_name, absent_targets)
-    elif targets_now and getattr(getattr(graph, '_dialect', None), 'name', None) == 'postgres':
+    elif targets_now:
         from opencrab.versions import pg_delete
 
-        targets = targets_now if version_input is not None else set(absent_targets)
-        absent_versions = sorted(pg_delete.versions_of_targets(graph, pack_name, targets) - (version_input or set()))
+        if pg_delete.applies(graph):
+            targets = targets_now if version_input is not None else set(absent_targets)
+            every = pg_delete.versions_of_targets(graph, pack_name, targets)
+            absent_versions = sorted(every - set(version_input or ()))
     if any(version_owned.values()):
         print(
             f"  [{pack_name}] 판본 소유 건너뜀: 논리 대상 {version_owned['targets']} / "

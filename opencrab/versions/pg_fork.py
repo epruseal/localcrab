@@ -11,6 +11,7 @@ from opencrab.pack.ownership import PackNotFoundError, _pack_id_candidates
 from opencrab.pack.write_gate import authorize_fork_copy
 from opencrab.stores._pg_uow import PgUnitOfWork
 from opencrab.versions import fork, pg_write
+from opencrab.versions.errors import VersionWriteError
 
 
 class Reservation(PgUnitOfWork):
@@ -49,11 +50,20 @@ class Reservation(PgUnitOfWork):
             yield conn
 
     def group(self, col: fork.Collected, group: list[str], channel: str) -> int:
-        with self.unit_of_work() as conn:
-            pg_write.lock_graph(conn, self.stores.graph)
-            conn.exec_driver_sql('SELECT last_seq FROM record_clock WHERE id=1 FOR UPDATE').one()
-            return fork._write_group(pg_write.Statements(conn), col, group, self.stores, self.principal,
-                                     self.pack, channel)
+        """묶음 하나를 쓴다. DB 오류는 이름만 남긴다. 원래 예외는 매개변수에 본문을 담을 수 있다."""
+        try:
+            with self.unit_of_work() as conn:
+                pg_write.lock_graph(conn, self.stores.graph)
+                conn.exec_driver_sql('SELECT last_seq FROM record_clock WHERE id=1 FOR UPDATE').one()
+                return fork._write_group(pg_write.Statements(conn), col, group, self.stores, self.principal,
+                                         self.pack, channel)
+        except (VersionWriteError, PackNotFoundError):
+            raise
+        except Exception as exc:
+            name = pg_write.trigger_name(exc)
+            if name is not None:
+                raise VersionWriteError(name, detail='a protection rule rejected the fork write') from None
+            raise VersionWriteError('version_write_failed', detail=type(exc).__name__) from None
 
     def row(self) -> dict[str, Any] | None:
         with self.engine.connect() as conn:

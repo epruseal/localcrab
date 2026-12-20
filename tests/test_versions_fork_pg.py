@@ -81,3 +81,60 @@ def test_fork_group_failure_is_partial(db, monkeypatch):  # noqa: F811
     assert not db.q("SELECT 1 FROM versions WHERE pack_id='copy'")
     pg_delete.delete(db.graph, db.docs, db.vec, db.sql, db.principal, 'copy')
     assert admin_pg.verify(db.target)['ok']
+
+
+def test_group_stops_after_reservation_is_replaced(db, monkeypatch):  # noqa: F811
+    """묶음 쓰기 직전에 예약이 다른 세대로 바뀌면 새 행에 아무것도 쓰지 않는다."""
+    from opencrab.versions import pg_fork
+
+    db.record(batch(law_item()))
+    original = pg_fork.Reservation.group
+    replaced = []
+
+    def replace(self, col, group, channel):
+        if not replaced:
+            pg_delete.delete(db.graph, db.docs, db.vec, db.sql, db.principal, self.pack)
+            replaced.extend(db.q("INSERT INTO packs (pack_id,owner_id,status,forked_from,visibility) "
+                                 "VALUES (:d,:u,'creating',:p,'private') RETURNING incarnation, status",
+                                 d=self.pack, u=db.user_id, p=PACK))
+            assert replaced[0][0] != self.generation
+        return original(self, col, group, channel)
+
+    monkeypatch.setattr(pg_fork.Reservation, 'group', replace)
+    result = run(db, fork._fork_pg_versions)
+    assert result.get('status') != 'ok', result
+    assert db.q("SELECT incarnation, status FROM packs WHERE pack_id='copy'") == replaced
+    assert not db.q("SELECT 1 FROM logical_targets WHERE pack_id='copy'")
+    assert not db.q("SELECT 1 FROM graph_nodes WHERE properties->>'pack_id'='copy'")
+    assert not db.q("SELECT 1 FROM vecs WHERE pack_id='copy'")
+
+
+def test_failure_before_writes_removes_own_reservation(db, monkeypatch):  # noqa: F811
+    db.record(batch(law_item()))
+    original = fork._count_pack_vectors
+
+    def count(vec, pack_id, cap):
+        return 1 if pack_id == 'copy' else original(vec, pack_id, cap)
+
+    monkeypatch.setattr(fork, '_count_pack_vectors', count)
+    before = db.snapshot()
+    result = run(db, fork._fork_pg_versions)
+    assert 'error' in result and 'status' not in result, result
+    assert db.snapshot() == before
+
+
+@pytest.mark.parametrize('rule', ['plain', 'protection'])
+def test_group_failure_log_keeps_body_out(db, caplog, rule):  # noqa: F811
+    marker = 'synthetic-body-for-log-check'
+    db.record(batch(law_item(body=marker)))
+    message = 'synthetic-error-for-log-check' if rule == 'plain' else 'version_owner_mismatch'
+    db.q("CREATE FUNCTION reject_copy() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+         f"RAISE EXCEPTION '{message}'; END $$")
+    db.q('CREATE TRIGGER reject_copy BEFORE INSERT ON doc_sources FOR EACH ROW EXECUTE FUNCTION reject_copy()')
+    caplog.clear()
+    result = run(db, fork._fork_pg_versions)
+    expected = 'version_write_failed' if rule == 'plain' else 'version_owner_mismatch'
+    assert result['status'] == 'partial', result
+    assert expected in str(result) and marker not in str(result)
+    assert marker not in caplog.text and 'synthetic-error-for-log-check' not in caplog.text
+    assert not db.q("SELECT 1 FROM versions WHERE pack_id='copy'")
