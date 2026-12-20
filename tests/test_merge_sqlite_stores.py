@@ -233,6 +233,42 @@ def test_publication_evidence_binds_manifest_and_capture_times():
         merge_mod._publication_evidence(manifest, json.dumps(evidence).encode())
 
 
+@pytest.mark.parametrize("managed", [False, True], ids=["direct", "owner"])
+def test_publication_input_attach_uses_read_only_uri(source_dir, tmp_path, monkeypatch, managed):
+    """메모리 연결도 SQLite 빌드의 URI 기본값에 기대지 않는다."""
+    ctx = _ready_setup(source_dir, tmp_path)
+    manifest = json.loads((source_dir / "MANIFEST.json").read_bytes())
+    before = _source_tree(source_dir)
+    connect = sqlite3.connect
+    uri_flags = []
+    checked = []
+
+    class Probe(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            cursor = super().execute(sql, parameters)
+            if sql.startswith("ATTACH DATABASE"):
+                with pytest.raises(sqlite3.OperationalError) as exc:
+                    super().execute("CREATE TABLE source.must_stay_read_only (id INTEGER)")
+                assert exc.value.sqlite_errorcode == sqlite3.SQLITE_READONLY
+                checked.append(parameters[0])
+            return cursor
+
+    def observed(database, *args, **kwargs):
+        if database == ":memory:":
+            uri_flags.append(kwargs.get("uri"))
+            kwargs["factory"] = Probe
+        return connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", observed)
+    scope = merge_mod._publication_owner(ctx.root) if managed else contextlib.nullcontext((None, None))
+    with scope as (_, work):
+        with merge_mod._publication_inputs(source_dir, manifest, list(merge_mod.FILES), work=work) as (fds, check):
+            check()
+            assert set(checked) == {f"file:/proc/self/fd/{fd}?mode=ro&immutable=1" for fd in fds.values()}
+            assert uri_flags == [True] * len(fds)
+    assert before == _source_tree(source_dir)
+
+
 def test_publication_inputs_verify_all_required_files(source_dir):
     with sqlite3.connect(source_dir / "billing.db") as conn:
         conn.execute("CREATE TABLE billing_events (id INTEGER)")

@@ -1792,8 +1792,8 @@ def _publication_inputs(root: Path, manifest: dict[str, Any], files: list[str],
                 if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                     raise MergeError("source database integrity differs")
                 owner = getattr(_publication_current, "owner", None)
-                attach = (owner.connect(":memory:", work=work) if owner is not None
-                          else sqlite3.connect(":memory:"))
+                attach = (owner.connect(":memory:", uri=True, work=work) if owner is not None
+                          else sqlite3.connect(":memory:", uri=True))
                 try:
                     attach.execute("ATTACH DATABASE ? AS source", (_source_uri(root / name, opened, immutable=True),))
                     attach.execute("SELECT count(*) FROM source.sqlite_master").fetchone()
