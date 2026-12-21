@@ -56,6 +56,17 @@ services:
     # first use, so no init SQL script is needed for docker-compose bring-up.
     image: pgvector/pgvector:pg16
     container_name: opencrab-postgres
+    # #892: 서버 로그에 행 값과 문장이 남지 않게 한다. 결정과 진단 절차는
+    # docs/observability-rules.md 정보 보호 절에 있다. 이 세 값을 바꾸면 그 문서와
+    # tests/test_issue892_db_error_redaction.py도 함께 고친다.
+    command:
+      - postgres
+      - -c
+      - log_min_messages=log
+      - -c
+      - log_min_error_statement=panic
+      - -c
+      - log_error_verbosity=terse
     ports:
       - "5432:5432"
     environment:

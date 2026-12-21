@@ -85,6 +85,7 @@ from typing import Any
 
 from opencrab.common.timefmt import now_iso
 from opencrab.execution._sql import ensure_tables, is_sqlite
+from opencrab.observability import db_errors
 
 logger = logging.getLogger(__name__)
 
@@ -260,7 +261,9 @@ class BillingHooks:
                 "subject_id=%s at=%s error=%s",
                 event_id, event_type, tenant_id, subject_id, now_iso(), exc,
             )
-            return {"ok": False, "error": str(exc)}
+            # #892: 호출자가 이 문자열을 다시 기록하고 응답에 싣는다. PostgreSQL 오류 문장은 행 값을 담으므로
+            # 식별자 요약만 돌려준다.
+            return {"ok": False, "error": db_errors.log_safe_text(exc)}
 
         return {
             "ok": True,

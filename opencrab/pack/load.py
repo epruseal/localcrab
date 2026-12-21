@@ -65,6 +65,7 @@ from opencrab.common.graph_identity import (
 from opencrab.common.pack_tags import RETIRED_KEYS, apply_pack_tag, strip_retired_keys
 from opencrab.grammar.validator import GrammarValidationError
 from opencrab.locking import file_lock, lock_data_dir
+from opencrab.observability import db_errors
 from opencrab.ontology.builder import OntologyBuilder, store_write_failures
 from opencrab.pack import delete_journal
 from opencrab.pack.jsonl_io import iter_jsonl
@@ -687,7 +688,14 @@ def _safe_str(obj) -> str:
     통째로 버려 경고 자체가 사라진다(#165 이 다른 자리에서 고친 것과 같은
     클래스). 이 함수는 인자 **평가** 시점에 미리 안전한 문자열로 바꿔 그
     실패를 여기서 흡수한다.
+
+    연쇄에 PostgreSQL 오류가 있는 예외는 문장 대신 식별자 요약을 돌려준다(#892).
+    미리 만든 문자열은 기록 정제기가 알아보지 못하기 때문이다.
     """
+    if isinstance(obj, BaseException):
+        redacted = db_errors.redacted_text_or_none(obj)
+        if redacted is not None:
+            return redacted
     try:
         s = str(obj)
     except Exception:

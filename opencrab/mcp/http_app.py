@@ -93,6 +93,7 @@ from opencrab.mcp import protocol
 from opencrab.mcp import tools as tools_pkg
 from opencrab.mcp.server import MCPServer
 from opencrab.mcp.tools import tool_pool_kind
+from opencrab.observability import db_errors
 
 logger = logging.getLogger(__name__)
 
@@ -1007,9 +1008,11 @@ async def _startup_registry_check(app: FastAPI) -> Any:
     # already exists.
     startup_sql = startup_graph = None
     try:
-        startup_sql = make_sql_store(cfg)
-        startup_graph = make_graph_store(cfg)
-        assert_registry_covers_graph(startup_sql, startup_graph)
+        # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
+        with db_errors.reraise_redacted(logger, "MCP HTTP startup registry check failed"):
+            startup_sql = make_sql_store(cfg)
+            startup_graph = make_graph_store(cfg)
+            assert_registry_covers_graph(startup_sql, startup_graph)
     finally:
         for store in (startup_sql, startup_graph):
             close = getattr(store, "close", None)

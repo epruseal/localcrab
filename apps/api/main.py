@@ -27,6 +27,7 @@ from opencrab.common.graph_identity import NodeIdentityConflict
 from opencrab.config import get_settings
 from opencrab.grammar.validator import describe_grammar
 from opencrab.locking import close_quietly, write_lock
+from opencrab.observability import db_errors
 from opencrab.ontology.builder import OntologyBuilder
 from opencrab.ontology.impact import ImpactEngine
 from opencrab.ontology.query import HybridQuery
@@ -208,9 +209,11 @@ def _is_timeout_exc(exc: BaseException) -> bool:
 
 
 def _classify_count_exc(exc: BaseException) -> CountResult:
+    # #892: PostgreSQL 오류 문장은 행 값을 담는다. 응답의 detail에는 식별자 요약만 싣는다.
+    detail = db_errors.log_safe_text(exc)
     if _is_timeout_exc(exc):
-        return CountResult(value=0, status="timeout", detail=str(exc) or None)
-    return CountResult(value=0, status="error", detail=str(exc) or type(exc).__name__)
+        return CountResult(value=0, status="timeout", detail=detail or None)
+    return CountResult(value=0, status="error", detail=detail or type(exc).__name__)
 
 
 def _safe_count(fn: Any) -> CountResult:
@@ -485,12 +488,15 @@ async def lifespan(app: FastAPI) -> Any:
     # do the same. _close_context reads through getattr, so it copes with the
     # attribute never having been set.
     try:
-        app.state.context = _build_context()
-        # #147: the registry/graph reconciliation guard needs a live sql + graph
-        # store, so it cannot run before _build_context() the way
-        # refuse_stale_shared_secret_env() does -- there is nothing to check
-        # against yet at that point.
-        assert_registry_covers_graph(app.state.context.sql, app.state.context.graph)
+        # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
+        # 그래서 기동 단계만 감싼다. yield는 밖에 두어 종료 단계의 예외는 그대로 둔다.
+        with db_errors.reraise_redacted(logger, "API startup failed"):
+            app.state.context = _build_context()
+            # #147: the registry/graph reconciliation guard needs a live sql + graph
+            # store, so it cannot run before _build_context() the way
+            # refuse_stale_shared_secret_env() does -- there is nothing to check
+            # against yet at that point.
+            assert_registry_covers_graph(app.state.context.sql, app.state.context.graph)
         yield
     finally:
         _close_context(getattr(app.state, "context", None))
