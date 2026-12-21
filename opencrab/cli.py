@@ -42,6 +42,22 @@ console = Console()
 # other command keep using `console`.
 err_console = Console(stderr=True)
 
+
+def _console_error_text(exc: BaseException) -> str:
+    """Text for an exception that a broad ``except`` writes to the console (#897).
+
+    A PostgreSQL error carries row values, input values and ``LINE`` excerpts
+    in its text. Timer and pipeline runs keep the console output in the
+    operations log. ``log_safe_text`` (#892) gives the type names and the
+    SQLSTATE for such an error, and ``str(exc)`` for all other errors. The
+    escape stops rich from reading brackets in the text as markup.
+    """
+    from rich.markup import escape
+
+    from opencrab.observability.db_errors import log_safe_text
+
+    return escape(log_safe_text(exc))
+
 # #189: `extract`/`ingest` each process a batch of files and previously
 # reported per-file failures only in the summary line, never in the process
 # exit code -- a caller checking only the exit code saw success even when
@@ -710,14 +726,14 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                         # not vanish either -- silently swallowing it lets an
                         # actor-less ingest report success.
                         console.print(
-                            f"  [yellow]audit record failed for {source_id}: {exc}[/yellow]"
+                            f"  [yellow]audit record failed for {source_id}: {_console_error_text(exc)}[/yellow]"
                         )
 
             ok_count += 1
             console.print(f"  [green]OK[/green] {file.name} ({len(text)} chars) pack={target_pack_id}")
         except Exception as exc:
             fail_count += 1
-            console.print(f"  [red]FAIL[/red] {file.name}: {exc}")
+            console.print(f"  [red]FAIL[/red] {file.name}: {_console_error_text(exc)}")
 
     console.print(f"\n[bold green]Ingested {ok_count}/{len(files)} files.[/bold green]")
     # #189: an empty file is skipped above (neither ok_count nor fail_count),
@@ -839,7 +855,7 @@ def extract(
                                 console.print(f"    [red]node {node.node_id} not stored: {detail}[/red]")
                                 total_node_write_failures += 1
                         except Exception as exc:
-                            console.print(f"    [red]node {node.node_id}: {exc}[/red]")
+                            console.print(f"    [red]node {node.node_id}: {_console_error_text(exc)}[/red]")
                             total_node_write_failures += 1
 
                     for edge in result.edges:
@@ -861,13 +877,15 @@ def extract(
                                 console.print(f"    [red]edge {edge.from_id}→{edge.to_id} not stored: {detail}[/red]")
                                 total_edge_write_failures += 1
                         except Exception as exc:
-                            console.print(f"    [yellow]edge {edge.from_id}→{edge.to_id}: {exc}[/yellow]")
+                            console.print(
+                                f"    [yellow]edge {edge.from_id}→{edge.to_id}: {_console_error_text(exc)}[/yellow]"
+                            )
                             total_edge_write_failures += 1
 
             total_nodes += len(result.nodes)
             total_edges += len(result.edges)
         except Exception as exc:
-            console.print(f"  [red]FAIL: {exc}[/red]")
+            console.print(f"  [red]FAIL: {_console_error_text(exc)}[/red]")
             total_errors += 1
 
     mode_label = "[dim](dry-run)[/dim]" if dry_run else ""
@@ -1918,7 +1936,7 @@ def packs_repair_anchors(
         try:
             builder = OntologyBuilder(graph, doc, sql, vec=vector)
         except Exception as exc:  # noqa: BLE001
-            console.print(f"[yellow]Could not build builder: {exc}[/yellow]")
+            console.print(f"[yellow]Could not build builder: {_console_error_text(exc)}[/yellow]")
             builder = None
 
     summary = repair_missing_anchors(
@@ -2014,7 +2032,9 @@ def packs_bm25_index_backfill(batch: int, max_seconds: float | None) -> None:
             docs.node_bm25_sync_pending(max_seconds=remaining_budget)
             status = docs.node_bm25_status()
     except Exception as exc:  # noqa: BLE001 -- report and fail; the step rolled back
-        console.print_json(json.dumps({"error": str(exc), "processed": processed},
+        from opencrab.observability.db_errors import log_safe_text
+
+        console.print_json(json.dumps({"error": log_safe_text(exc), "processed": processed},
                                       ensure_ascii=False, default=str))
         raise SystemExit(1) from exc
     status["processed"] = processed
@@ -2422,7 +2442,7 @@ def user_add(display_name: str, is_local: bool) -> None:
     try:
         user_id = create_user(sql, display_name, is_local=is_local)
     except Exception as exc:
-        console.print(f"[red]Could not create user: {exc}[/red]")
+        console.print(f"[red]Could not create user: {_console_error_text(exc)}[/red]")
         raise SystemExit(1) from exc
     console.print_json(
         json.dumps(
@@ -2462,7 +2482,7 @@ def user_disable(user_id: str) -> None:
     try:
         disabled = disable_user(sql, user_id)
     except Exception as exc:
-        console.print(f"[red]Could not disable user: {exc}[/red]")
+        console.print(f"[red]Could not disable user: {_console_error_text(exc)}[/red]")
         raise SystemExit(1) from exc
     if not disabled:
         console.print(f"[red]No such user: {user_id}[/red]")

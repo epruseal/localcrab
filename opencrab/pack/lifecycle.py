@@ -1131,9 +1131,13 @@ def ensure_anchor(
                     _allow_ready_anchor=True,
                 )
         except Exception as exc:  # noqa: BLE001
+            # `packs repair-anchors` prints this reason. A PostgreSQL error
+            # text carries row values, so it gives identifiers only (#897).
+            from opencrab.observability.db_errors import log_safe_text
+
             return {
                 "action": "failed",
-                "reason": f"anchor write raised: {exc}",
+                "reason": f"anchor write raised: {log_safe_text(exc)}",
                 "pack_id": pack_id,
                 "probes": probes,
             }
