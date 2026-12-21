@@ -99,7 +99,7 @@ def _record_backend(from_fallback: bool) -> None:
 
 
 def _label(index: int) -> str:
-    """로그용 primary 식별 라벨(#593). 인덱스는 OPENAI_API_BASE 콤마 목록의 0부터 센
+    """로그용 primary 식별 라벨(#593). 인덱스는 OPENAI_API_BASE 콤마 목록(빈 항목 제외)의 0부터 센
     순서다. 엔드포인트 URL은 사용자 정보나 내부 호스트를 담을 수 있어 싣지 않는다."""
     return f"primary[{index}]"
 

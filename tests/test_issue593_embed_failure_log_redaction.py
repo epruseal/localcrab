@@ -86,15 +86,19 @@ def _status(code: int) -> Handler:
 
 
 def _all_messages(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [r.getMessage() for r in caplog.records]
+    # caplog.text 는 handler 가 포맷한 출력이라 exc_info 추적까지 담는다.
+    return [r.getMessage() for r in caplog.records] + [caplog.text]
 
 
 def _failure_messages(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [
-        r.getMessage()
+    records = [
+        r
         for r in caplog.records
         if r.name == LOGGER and r.levelno == logging.WARNING and r.getMessage().startswith("임베딩 primary 실패")
     ]
+    # 실패 경고는 추적을 싣지 않는다(추적의 마지막 줄이 예외 문장이다).
+    assert all(r.exc_info is None and r.exc_text is None for r in records)
+    return [r.getMessage() for r in records]
 
 
 def _httpx_messages(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -266,13 +270,19 @@ def test_odd_exceptions_keep_type_and_flow(
     assert len(failures) == 1
     assert f"(primary[0]): {expected}" in failures[0]
     assert "status=" not in failures[0]
-    _assert_no_leak([r.getMessage() for r in caplog.records if r.name == LOGGER])
+    _assert_no_leak(_all_messages(caplog))
 
 
 def test_httpx_filter_redacts_url_args_and_installs_once() -> None:
     httpx_logger = logging.getLogger("httpx")
+
+    def installed() -> list[logging.Filter]:
+        return [f for f in httpx_logger.filters if isinstance(f, openai_embedding._HttpxUrlRedactionFilter)]
+
+    # import 만으로 정확히 하나가 걸려 있어야 한다(설치 함수를 부르기 전에 확인한다).
+    assert len(installed()) == 1
     openai_embedding._install_httpx_url_redaction()
-    filters = [f for f in httpx_logger.filters if isinstance(f, openai_embedding._HttpxUrlRedactionFilter)]
+    filters = installed()
     assert len(filters) == 1
     record = logging.LogRecord(
         "httpx", logging.INFO, __file__, 1, "%s %s %s %d", (
