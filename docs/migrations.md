@@ -53,7 +53,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 |---|---|---|
 | 0.1.0 | 다섯 파일 배치(`STORAGE_MODE=local`): `graph.db`, `doc_store.db`, `vectors.db`, `opencrab.db`, `billing.db`와 `write.lock`. 벡터가 Chroma이면 `chroma/` 디렉터리가 `vectors.db`를 대신한다. PostgreSQL 통합(`STORAGE_MODE=pg`)과 docker 혼합(`STORAGE_MODE=docker`)도 같은 버전의 배치다 | `VECTOR_BACKEND`, `STORAGE_MODE` |
 | 1.0.0 | 위 배치 전부와 단일 파일 배치. 단일 파일 배치는 root 디렉터리 하나에 `single.db`와 `billing.db`가 있다. 기본은 꺼짐이다 | `SINGLE_SQLITE_FILE`(root 안 `single.db`의 절대 경로) |
-| 판본 지원 MINOR 배포 | 단일 SQLite 파일이나 PostgreSQL에 선택 설치하는 판본 표와 보호 트리거. `opencrab versions install` 계획의 `schema_state`로 판정한다 | 기본은 꺼짐이다. [11절](#11-판본-쓰기-켜기)과 [12절](#12-postgresql-판본-설치와-복원) 참고 |
+| 1.4.0 | 위 배치 전부와 판본 배치. 단일 SQLite 파일이나 PostgreSQL에 선택 설치하는 판본 표와 보호 트리거, 판본 읽기와 쓰기 도구, `opencrab versions` 명령, 시점 검색 인자(#839~#882). `opencrab versions install` 계획의 `schema_state`로 판정한다. 구조는 [ARCHITECTURE 14절](./ARCHITECTURE.md#14-판본-저장-구조와-켜짐-판정-839882) | 기본은 꺼짐이다. [11절](#11-판본-쓰기-켜기)과 [12절](#12-postgresql-판본-설치와-복원) 참고 |
 
 0.1.0 표기 아래에는 여러 커밋이 있었다. 이 표는 배치의 종류만 가른다. 같은 0.1.0 안의 개별 변경(예: 등록부 복구, 백필)은 각 이슈 문서가 다룬다.
 
@@ -229,6 +229,7 @@ python -m pip install -e <체크아웃 경로> --no-deps
 3. 명령: 설치 전 백업 세트를 만들고 검증한다. 백업 검증에 성공한 경우에만 적용한다.
 
    ```bash
+   mkdir -p <백업 디렉터리>
    python -m opencrab.stores.backup --to <백업 디렉터리>
    python -m opencrab.stores.backup --verify <만들어진 세트 경로>
    opencrab versions install --apply
@@ -243,7 +244,7 @@ python -m pip install -e <체크아웃 경로> --no-deps
    opencrab versions verify
    ```
 
-5. 롤백: 검증에 실패하면 서비스를 계속 멈춰 둔다. 판본 객체를 임의로 삭제하지 않는다. 설치 전 백업으로 복원 계획을 확인하고 별도 승인 후 적용한다. 복원하면 백업 이후 쓰기가 사라진다. 기존 판본 저장소를 복원하면 `epoch`가 바뀐다. [시간 이관 설계](issue-811-time-migration.md) 8.1절과 11.2절에 따라 검증한 뒤 호환되는 코드로만 다시 시작한다.
+5. 롤백: 검증에 실패하면 서비스를 계속 멈춰 둔다. 판본 객체를 임의로 삭제하지 않는다. 설치 전 백업으로 복원 계획을 확인하고 별도 승인 후 적용한다. 복원하면 백업 이후 쓰기가 사라진다. 기존 판본 저장소를 복원하면 `epoch`가 바뀐다. [시간 이관 설계](issue-811-time-migration.md) 8.1절과 11.2절에 따라 검증한 뒤 호환되는 코드로만 다시 시작한다. 앞선 복원이 남긴 보존 이름(`*.restore-saved-*`)이 root에 있으면 복원은 시작 전에 거부한다. 운영자가 내용을 확인한 뒤 root 밖으로 옮기고 다시 실행한다. 복원 뒤 설치 계획의 `schema_state`가 `absent`이면 설치 전 상태로 돌아간 것이다.
 
    ```bash
    python -m opencrab.stores.single_restore <세트 경로>
@@ -270,11 +271,40 @@ python -m pip install -e <체크아웃 경로> --no-deps
 
 이 절차는 `STORAGE_MODE=pg`와 `pgvector`를 함께 쓰는 배치 전용이다. 네 저장소와 설정한 벡터 표가 같은 DB의 `public` 스키마에 있어야 한다. 일반 이관 도구는 판본 표를 복사하지 않는다. 판본 표가 있는 PostgreSQL에서 실행하면 `version_migration_unsupported`로 거부한다. 단일 SQLite 설치는 [11절](#11-판본-쓰기-켜기)을 따른다.
 
-1. 새 코드를 배포한다. `opencrab versions install`로 계획과 예약 행 id, 벡터 표 상태를 확인한다. 메타데이터의 예약 값만으로는 설치를 막지 않는다.
-2. 서비스, 작업자, 독립 CLI를 모두 멈춘다. 진행 중인 팩 삭제까지 끝났는지 확인한다. 설치 전 DB를 백업한다.
-3. 계획을 다시 확인한다. `sessions`가 비어 있고 `blocked`에 항목이 없어야 한다. 세션 검사는 검사 뒤 새 접속을 막지 못한다.
-4. `opencrab versions install --apply`를 실행한다. 세션이 남으면 접속 이름에 따라 `old_sessions_present` 또는 `sessions_present`로 거부한다. `retry`는 잠금 시간 초과 또는 교착으로 전체 작업을 되돌렸다는 뜻이다. 남은 작업을 찾아 멈춘 뒤 다시 실행한다.
-5. `opencrab versions verify`의 `ok`와 `schema_state`가 각각 `true`, `installed`인지 확인한다. 새 벡터 컬렉션에 `version_vector_table_unprotected`가 나면 정비 구간에 설치를 재실행한다. 검증 뒤에만 새 코드로 서비스를 시작한다.
+1. 사전 조건: 판본을 지원하는 코드를 배포한다. 먼저 읽기 전용 계획으로 `schema_state`, 예약 행 id, 벡터 표 상태, `sessions`, `blocked`를 확인한다. 메타데이터의 예약 값만으로는 설치를 막지 않는다.
+
+   ```bash
+   opencrab versions install
+   ```
+
+   `schema_state`가 `absent`이면 새 설치다. `installed`이면 기존 설치다. `partial`이면 중단한다.
+
+2. 정지 범위: 운영자의 별도 승인 후 정비 구간을 연다. 해당 DB를 쓰는 서비스, 작업자, 타이머와 독립 CLI를 서비스 관리자로 모두 멈춘다. 진행 중인 팩 삭제까지 끝났는지 확인한다. 세션 검사는 같은 DB의 다른 클라이언트 세션을 센다. 검사 뒤 새 접속은 막지 못한다.
+3. 명령: 설치 전 DB를 덤프한다. 판본 표가 아직 없으므로 일반 덤프로 충분하다. 기존 설치를 보완할 때는 [docs/live-backup.md의 PostgreSQL 판본 저장소 절](./live-backup.md#postgresql-판본-저장소)대로 덤프한다. 계획을 다시 확인해 `sessions`가 비어 있고 `blocked`에 항목이 없을 때만 적용한다.
+
+   ```bash
+   pg_dump -Fc -f <설치 전 백업 파일> <DB 이름>
+   opencrab versions install
+   opencrab versions install --apply
+   ```
+
+   세션이 남으면 접속 이름에 따라 `old_sessions_present` 또는 `sessions_present`로 거부한다. `retry`는 잠금 시간 초과 또는 교착으로 전체 작업을 되돌렸다는 뜻이다. 남은 작업을 찾아 멈춘 뒤 다시 실행한다.
+
+4. 검증: 결과의 `ok`가 `true`이고 `schema_state`가 `installed`여야 한다. `problems`에 `vector_table_unprotected`가 있으면 설정한 벡터 컬렉션에 보호 트리거가 없다는 뜻이다. 정비 구간에 설치를 다시 실행한다. 이 상태의 벡터 쓰기는 `version_vector_table_unprotected` 오류로 거부된다. 검증 뒤에만 새 코드로 서비스를 시작한다.
+
+   ```bash
+   opencrab versions verify
+   ```
+
+5. 롤백: 검증에 실패하면 서비스를 계속 멈춰 둔다. 판본 객체를 직접 지우지 않는다. 판본 행과 기록이 없으면 아래 **해제**로 되돌린다. 있으면 별도 승인 후 설치 전 덤프를 복원한다. 복원하면 백업 이후 쓰기가 사라진다.
+
+   ```bash
+   opencrab versions uninstall
+   opencrab versions uninstall --apply
+   pg_restore -d <빈 DB 이름> <설치 전 백업 파일>
+   ```
+
+   앞의 두 줄은 해제, 마지막 줄은 덤프 복원이다. 둘 중 하나만 쓴다.
 
 **설치 뒤의 동작**: MCP, REST, CLI, by-pack 적재기의 판본 쓰기가 PostgreSQL 판본을 기록한다. 판본 이관(`versions migrate`)은 단일 SQLite만 지원한다. PostgreSQL 설정에서 이 명령은 `unsupported_backend`로 끝난다. 쓰기 함수에 이관 인자를 직접 주면 `version_write_unavailable`이다. 혼합 검색(`ontology_query`, `/api/query`, `opencrab query`)은 단일 SQLite와 같은 시점 판정으로 판본을 고른다. 벡터 레그는 수용 개정본 집합에서 정확 순위로 개정본 후보를 고르고, 일반 행은 HNSW 색인 후보를 쓴다. 일반 행 후보가 요청 수보다 적으면 정확 순위로 바꾼다. PostgreSQL 문서 저장소에는 노드 BM25 DB 색인이 없다. 그래서 판본 범위의 노드 BM25는 개정본 적중을 버리고 저하 경고 하나를 낸다. 판본 팩의 fork는 현재 판본을 복사한다. 검색과 fork는 판본 쓰기와 같은 배치 판정을 쓴다. 네 저장소가 한 스키마로 묶여야 하고, 등록부와 벡터 표가 그래프 스키마에서 보여야 하고, 설치와 벡터 보호 트리거가 완전해야 한다. 판정을 통과하지 못한 저장소에서 검색은 그 저장소들이 쓰는 스키마에 판본 행이 있으면 `version_read_unavailable`로 거부한다. 판본 행이 없으면 판본 없는 저장소와 같다. fork는 판본 표가 있는 저장소에서 판정을 통과하지 못하면 판본 표를 읽기 전, 대상 예약 전에 `version_fork_unsupported`로 거부한다. 판본 표를 설치하지 않은 저장소의 동작은 바뀌지 않는다. 그런 저장소에 판본을 쓰는 호출은 `version_write_unavailable`로 거부한다. 설치한 PostgreSQL의 팩 삭제는 예외다. 판본 표를 설치한 뒤에는 판본이 없는 팩도 삭제할 때 등록부와 구성 행을 한 트랜잭션에서 지운다. 설치 전과 달리 팩 등록부 행도 함께 지운다. 판본 보호를 설치한 모든 벡터 컬렉션에서 그 팩의 벡터를 지운다. 기존 삭제 저널이 있으면 새 삭제를 거부한다. 설치 전에 저널을 처리한다. 판본 표가 일부만 있거나 벡터 컬렉션에 보호 트리거가 없으면 삭제도 아무것도 지우지 않고 거부한다. 설치를 다시 실행한 뒤 삭제한다.
 
@@ -284,6 +314,6 @@ python -m pip install -e <체크아웃 경로> --no-deps
 
 **보호 범위**: 판본 이력이나 판본이 소유한 구성 행이 있는 표는 `TRUNCATE`로 비울 수 없다. 일반 이관 도구는 지정한 스키마뿐 아니라 검색 경로의 다른 스키마에 판본 표가 있어도 이관을 거부한다.
 
-**해제**: 같은 정비 구간에 `opencrab versions uninstall`로 계획을 확인한다. 판본 행과 양의 순번 기록, `version_loader_builds`의 적재 기록이 모두 없을 때만 `opencrab versions uninstall --apply`를 실행한다. 적재 기록 표에 행 보안 정책이나 별도 트리거, 추가 색인이 있으면 `unexpected_object`로 거부한다. 재설치를 위해 `packs.incarnation`, `packs.member_gen`, `pack_incarnation_seq`를 남긴다. 판본 행이나 기록이 있으면 설치 전 백업을 복원한다.
+**해제**: 같은 정비 구간에 `opencrab versions uninstall`로 계획을 확인한다. 계획은 읽기 전용이며 판본 행이 있어도 정상 종료하고 `blocked`에 `version_rows_present`나 `version_history_present`를 낸다. 판본 행과 양의 순번 기록, `version_loader_builds`의 적재 기록이 모두 없을 때만 `opencrab versions uninstall --apply`를 실행한다. 행이나 기록이 남아 있으면 적용이 같은 이름의 오류로 거부한다. 적재 기록 표에 행 보안 정책이나 별도 트리거, 추가 색인이 있으면 `unexpected_object`로 거부한다. 재설치를 위해 `packs.incarnation`, `packs.member_gen`, `pack_incarnation_seq`를 남긴다. 판본 행이나 기록이 있으면 설치 전 백업을 복원한다.
 
-**백업과 복원**: `opencrab versions verify --export-snapshot`의 첫 줄 JSON에서 `snapshot`과 검증 결과를 보관한다. 표준 입력을 연 상태로 다른 터미널에서 같은 DB에 `pg_dump -Fc --snapshot=<스냅숏 id> -f <백업 파일>`을 실행한다. 덤프가 끝나면 검증 명령의 표준 입력을 닫는다. 빈 DB에 `pg_restore`로 복원한다. 서비스를 연결하기 전에 복원 DB를 대상으로 `opencrab versions rotate-epoch --apply`를 실행한다. `opencrab versions verify`로 새 `epoch`와 백업 시점의 digest 일치를 확인한다. 쓰기 가능한 사본도 같은 순서를 따른다.
+**백업과 복원**: 판본 표가 있는 DB는 검증 명령이 내보낸 스냅숏으로 덤프하고, 복원한 DB는 서비스를 연결하기 전에 기록선 `epoch`를 바꾼다. 명령과 확인 순서는 [docs/live-backup.md의 PostgreSQL 판본 저장소 절](./live-backup.md#postgresql-판본-저장소)에 있다. 쓰기 가능한 사본도 같은 순서를 따른다.

@@ -15,6 +15,7 @@
 11. [질의 응답 크기 처리 (#511)](#11-질의-응답-크기-처리-511)
 12. [기존 읽기의 판본 행 제외 (#841)](#12-기존-읽기의-판본-행-제외-841)
 13. [혼합 검색의 시점 판본 (#842)](#13-혼합-검색의-시점-판본-842)
+14. [판본 저장 구조와 켜짐 판정 (#839~#882)](#14-판본-저장-구조와-켜짐-판정-839882)
 
 ---
 
@@ -40,7 +41,7 @@ LocalCrab은 `STORAGE_MODE` 환경변수로 네 가지 백엔드를 선택한다
 `pg` 모드는 `is_local=False`(별도 분기 — `local`/`kuzu`의 SQLite 변형이 아니다).
 네 저장소는 factory가 `POSTGRES_URL`별로 만든 SQLAlchemy 엔진과 연결 풀을 공유한다(`_get_pg_engine`). 설치는 `pip install ".[pg]"`로 한다. 벡터 구성은 [pgvector 절](./vector-backends.md)을 참조한다.
 
-판본 표는 저장소를 열 때 만들지 않는다. [판본 설치](./migrations.md#12-postgresql-판본-설치와-복원)가 `public` 스키마에 기록선, 판본 표, 삭제 표식, 보호 트리거를 만든다. `record_clock` 한 행과 `record_tx` 순번 0 행이 있어야 한다. `versions verify`는 실제 표와 색인, 함수, 트리거를 기대 정의와 대조한다. 설치한 저장소에서는 공개 입구의 판본 쓰기, 판본 팩 fork, 시점 혼합 검색이 열린다(#882). 네 저장소가 같은 엔진과 스키마일 때만 판본 저장소로 본다.
+판본 표는 저장소를 열 때 만들지 않는다. [판본 설치](./migrations.md#12-postgresql-판본-설치와-복원)가 `public` 스키마에 기록선, 판본 표, 삭제 표식, 보호 트리거를 만든다. `record_clock` 한 행과 `record_tx` 순번 0 행이 있어야 한다. `versions verify`는 실제 표와 색인, 함수, 트리거를 기대 정의와 대조한다. 설치한 저장소에서는 공개 입구의 판본 쓰기, 판본 팩 fork, 시점 혼합 검색이 열린다(#882). 네 저장소가 같은 엔진과 스키마일 때만 판본 저장소로 본다. 두 백엔드의 판본 표 구성과 켜짐 판정은 [14절](#14-판본-저장-구조와-켜짐-판정-839882)에 모았다.
 
 **운영 권장 구성**: 기본은 `local` — 4스토어(graph/doc/sql/vector)를 SQLite 단일
 규율로 통일해 백업(디렉터리 1개 파일 복사)·정합성 관리 대상을 1개로 줄인다.
@@ -1268,3 +1269,51 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 .venv/bin/pytest tests/test_versioned_search_pg.py tests/test_versions_write_pg.py \
   tests/test_versions_fork_pg.py -q
 ```
+
+## 14. 판본 저장 구조와 켜짐 판정 (#839~#882)
+
+판본은 기본이 꺼진 선택 배치다(패키지 1.4.0). 판본 표가 없는 저장소의 동작은 판본 계열 전과 같다. 설계는 [#807 모델](./issue-807-version-storage-model.md), [#808 쓰기 계약](./issue-808-write-contract.md), [#809 읽기](./issue-809-point-in-time-query.md), [#810 검색](./issue-810-versioned-search.md), [#811 이관](./issue-811-time-migration.md)이 정본이다. 운영 절차는 [마이그레이션 11절과 12절](./migrations.md#11-판본-쓰기-켜기), 백업과 복원은 [live-backup](./live-backup.md#postgresql-판본-저장소)에 있다.
+
+### 지원 배치
+
+| 배치 | 판본 | 설치 명령 |
+| --- | --- | --- |
+| 단일 SQLite(`SINGLE_SQLITE_FILE`, 인가 root) | 지원 | `opencrab versions install --apply` |
+| `STORAGE_MODE=pg` + pgvector, 네 저장소가 한 DB의 `public` 스키마 | 지원 | `opencrab versions install --apply` |
+| 다섯 파일 SQLite, `docker`, `kuzu`, 섞인 배치 | 미지원 | 설치는 `unsupported_backend`로 거부, 판본 쓰기는 `version_write_unavailable` |
+
+### 판본 표
+
+두 백엔드는 같은 논리 표를 쓴다. 표 정의의 정본은 `opencrab/versions/schema.py`(SQLite)와 `opencrab/versions/pg_schema.py`(PostgreSQL)다.
+
+- 기록선: `record_tx`(전역 기록 순번, 순번 0 행이 설치 표지)와 `record_clock`(한 행, `epoch`, `last_seq`).
+- 판본 데이터: `logical_targets`, `result_units`, `versions`, `content_revisions`, `content_sources`, `version_states`, `state_evidence`.
+- 적재 기록: `version_loader_builds`(by-pack 적재기의 팩별 빌드). 판본 데이터가 아니므로 없어도 `installed`다. 설치를 다시 실행하면 더한다.
+- 등록부 열: `packs.member_gen`(판본 행을 옮기거나 지우면 오르는 팩 세대). PostgreSQL은 `packs.incarnation`과 `pack_incarnation_seq`도 쓴다.
+- PostgreSQL 전용: 팩 삭제의 판본 표식 표 `pack_version_delete_marks`.
+- 보호 트리거: 판본 표와 판본이 소유한 구성 행이 있는 표(그래프, 문서)에 건다. PostgreSQL은 판본 보호를 설치한 벡터 컬렉션에도 건다. 트리거 목록의 정본은 위 두 파일이다.
+
+개정본 노드(`vrev:`)와 개정본 내용 엣지는 일반 `graph_nodes`, `graph_edges` 행이다. 시간 조건 없는 기존 읽기는 이 행을 내지 않는다([12절](#12-기존-읽기의-판본-행-제외-841)).
+
+### 켜짐 판정
+
+설치 상태는 `schema_state`가 정한다. 판본 객체가 하나도 없으면 `absent`, 전부 기대 정의와 같으면 `installed`, 그 밖은 `partial`이다. PostgreSQL은 `record_clock` 한 행과 `record_tx` 순번 0 행까지 있어야 `installed`다. `opencrab versions install`의 계획과 `opencrab versions verify`가 이 값을 낸다.
+
+경로마다 판정이 다르다.
+
+| 경로 | 단일 SQLite | PostgreSQL |
+| --- | --- | --- |
+| 판본 쓰기(MCP, REST, CLI, 적재기) | 인가 root 결속과 `installed` | 네 저장소가 한 엔진과 스키마이고 배치 검사(`pg_write.layout_error`: 가시성, 설치, 벡터 컬럼과 보호)를 통과 |
+| 혼합 검색(`ontology_query`, `/api/query`, `opencrab query`) | `installed`이면 시점 판정. 아니면 기존 검색 | 쓰기와 같은 배치 검사를 통과하면 시점 판정. 통과하지 못하고 저장소들이 쓰는 스키마에 판본 행이 있으면 `version_read_unavailable`. 판본 행이 없으면 기존 검색 |
+| 판본 읽기 도구(`ontology_versions`, `ontology_get_node`의 판본 필드) | `read_tx`의 가용성 검사: `installed` | `read_tx`의 가용성 검사: 판본 표, 등록부, `record_clock` 한 행, `record_tx` 순번 0 행 |
+| 판본 팩 fork | 판본 표가 있으면 판본마다 현재 상태를 복사 | 판본 표가 있으면 쓰기와 같은 배치 검사. 통과하지 못하면 `version_fork_unsupported` |
+
+혼합 검색은 시간 인자가 있는데 판본 저장소가 아니면 `version_read_unavailable`로 거부한다. 판본 행과 시간 인자가 모두 없으면 기존 검색과 같다.
+
+### 이관 스위치
+
+기존 일반 행을 판본으로 바꾸는 이관은 단일 SQLite 전용이다. `opencrab versions plan`이 읽기 전용 계획을 내고, 승인한 계획과 같은 입력에만 `opencrab versions migrate --apply`가 논리 대상별로 전환한다. 대상 하나의 전환은 한 트랜잭션이다. 중단 뒤에는 `--restart`로 확정한 대상만 건너뛴다. PostgreSQL에서 `versions migrate`는 `unsupported_backend`로 끝난다. 절차는 [마이그레이션 11절의 판본 이관](./migrations.md#판본-이관)에 있다.
+
+### 백업 경계
+
+복원한 판본 저장소는 기록선 `epoch`를 새 값으로 바꾼다. 그래서 복원 전에 받은 시점 경계와 커서는 `epoch_mismatch`, `cursor_stale`로 거부된다. 단일 SQLite는 `single_restore`가 게시 전에 바꾸고, PostgreSQL은 운영자가 `rotate-epoch --apply`를 실행한다. 판본 내용의 같음은 백업 시점과 복원 뒤 `versions verify`의 `digest`로 대조한다.

@@ -42,7 +42,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 
 | 옵션 | 의미 |
 |------|------|
-| `--to 경로` | 세트를 만들 디렉터리. 생략하면 데이터 디렉터리 안쪽에 만든다. 백업은 다른 볼륨에 두는 편이 낫다. 단일 SQLite 모드에서는 생략할 수 없고 root 밖 디렉터리여야 한다. |
+| `--to 경로` | 세트를 만들 디렉터리. 이미 있는 디렉터리여야 하며 도구가 만들지 않는다. 생략하면 데이터 디렉터리 안쪽에 만든다. 백업은 다른 볼륨에 두는 편이 낫다. 단일 SQLite 모드에서는 생략할 수 없고 root 밖 디렉터리여야 한다. |
 | `--data-dir 경로` | 백업할 데이터 디렉터리. 생략하면 설정을 따른다. |
 | `--list` | 백업 대상의 정본 목록만 출력하고 끝낸다. 아무것도 쓰지 않는다. |
 | `--exclude 라벨` | 인벤토리 대상 하나를 건너뛴다. 라벨은 `--list`에 나온 이름이다. 여러 번 줄 수 있다. 대상이 있으면 `excluded`로, 원래 없으면 `skipped`로 기록한다. 다른 대상의 복사에 들어 있는 내용은 빼지 않는다(예: `VECTOR_DB_FILE`이 `chroma/` 안을 가리키면 `chroma/`를 복사할 때 그 파일도 들어간다). 모르는 라벨은 아무것도 쓰기 전에 거부한다. 단일 SQLite 모드에서는 이 옵션 자체를 거부한다. |
@@ -147,6 +147,45 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 - 복원은 서비스를 멈춘 뒤에 한다. 서비스가 멈췄는지는 운영자가 확인한다. `single_restore --apply`가 독점 수명 잠금을 얻었다는 사실은 서비스가 멈췄다는 증거가 아니다. 복원은 롤백 지점 뒤에 받은 쓰기를 지운다.
 - 복원은 `python -m opencrab.stores.single_restore <세트 디렉터리> [--apply]`다. 기본은 dry-run이다. 순서와 보존 이름 규칙은 `docs/issue-671-single-db-conversion.md`의 7.4절에 있다. 위 일반 복원 절차는 단일 root에 쓰지 않는다.
 - 세트의 `single.db`에 판본 표가 있으면 복원은 게시 전에 임시 사본의 판본 기록선 `epoch`를 새 값으로 바꾼다(S2b, `docs/issue-811-time-migration.md` 8.1절). 그래서 게시된 파일은 세트와 바이트가 다르다. 복원 전에 받은 `(epoch, known_seq)` 경계는 `epoch_mismatch`, 커서는 `cursor_stale`로 거부된다. 같음 판정은 `opencrab versions verify --file <세트>/single.db`와 복원 뒤 `opencrab versions verify`의 `digest`를 비교한다. 판본 표가 없는 세트는 이 단계를 건너뛰고 예전과 같이 게시한다.
+
+  ```bash
+  opencrab versions verify --file <세트>/single.db
+  python -m opencrab.stores.single_restore <세트>
+  python -m opencrab.stores.single_restore <세트> --apply
+  opencrab versions verify
+  ```
+
+  두 검증 결과의 `digest`가 같고 `record_line.epoch`가 다르면 복원이 판본 내용을 보존했다.
+
+
+## PostgreSQL 판본 저장소
+
+이 백업 도구는 SQLite 전용이다. `STORAGE_MODE=pg` 배치는 PostgreSQL 도구로 백업한다. 판본 표를 설치한 DB([마이그레이션 12절](./migrations.md#12-postgresql-판본-설치와-복원))는 아래 순서를 지킨다. 판본 표가 없는 DB에는 이 절이 필요 없다.
+
+판본 표가 있는 DB는 판본 무결성 검증과 덤프가 같은 시점을 보아야 한다. 그래서 검증 명령이 스냅숏을 내보내고, `pg_dump`가 그 스냅숏으로 덤프한다. `pg_dump`와 `pg_restore`의 주 버전은 서버의 주 버전보다 낮으면 안 된다.
+
+1. 백업 시점을 고정한다. 아래 명령은 결과 JSON 한 줄을 내고 표준 입력이 닫힐 때까지 스냅숏을 연 채 기다린다. 첫 줄의 `ok`, `digest`, `record_line`, `snapshot`을 보관한다.
+
+   ```bash
+   opencrab versions verify --export-snapshot
+   ```
+
+2. 다른 터미널에서 같은 DB를 그 스냅숏으로 덤프한다. 덤프가 끝나면 1번 명령의 표준 입력을 닫는다(`Ctrl-D`).
+
+   ```bash
+   pg_dump -Fc --snapshot=<스냅숏 id> -f <백업 파일> <DB 이름>
+   ```
+
+3. 복원은 빈 DB에 한다. 서비스가 그 DB에 연결하기 전에 기록선 `epoch`를 바꾼다. 복원 전에 받은 `(epoch, known_seq)` 경계와 커서는 복원한 DB에서 `epoch_mismatch`, `cursor_stale`로 거부된다([#811 8.1절](./issue-811-time-migration.md)).
+
+   ```bash
+   pg_restore -d <빈 DB 이름> <백업 파일>
+   opencrab versions rotate-epoch
+   opencrab versions rotate-epoch --apply
+   opencrab versions verify
+   ```
+
+   `rotate-epoch`와 `verify`는 `POSTGRES_URL`이 복원한 DB를 가리키는 설정으로 실행한다. 마지막 결과의 `ok`가 `true`이고 `digest`가 1번의 값과 같고 `record_line.epoch`가 다르면 복원이 판본 내용을 보존했다. 그 뒤에만 서비스를 연결한다.
 
 ## 문제 해결
 

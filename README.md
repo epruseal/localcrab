@@ -18,7 +18,7 @@ LocalCrab은 **로컬에서 실행하는 온톨로지 지식 서비스**입니�
 - **팩 내보내기** (선택): 구축한 그래프를 OpenCrab Pack v1 ZIP으로 내보내기 가능.
 - **단일 파일 배치** (선택, 기본 꺼짐): 다섯 SQLite 파일을 root 디렉터리 하나의 `single.db`로 합쳐 운영한다(`SINGLE_SQLITE_FILE`). 전환 절차는 [마이그레이션](#마이그레이션)에 있다.
 
-버전 1.3.0. 버전 규칙은 [Semantic Versioning 2.0.0](https://semver.org/)이고, 공개 API 범위와 버전별 저장소 배치는 [docs/migrations.md](./docs/migrations.md)에 있다.
+버전 1.4.0. 버전 규칙은 [Semantic Versioning 2.0.0](https://semver.org/)이고, 공개 API 범위와 버전별 저장소 배치는 [docs/migrations.md](./docs/migrations.md)에 있다.
 
 ---
 
@@ -427,6 +427,8 @@ opencrab serve
 | Chroma에서 sqlite-vec로 | [6절](./docs/migrations.md#6-chroma에서-sqlite-vec로) |
 | SQLite에서 PostgreSQL로 | [7절](./docs/migrations.md#7-sqlite에서-postgresql로) |
 | docker 모드에서 local 모드로 | [8절](./docs/migrations.md#8-docker-모드에서-local-모드로) |
+| 판본 쓰기 켜기(단일 SQLite, 판본 이관 포함) | [11절](./docs/migrations.md#11-판본-쓰기-켜기) |
+| PostgreSQL 판본 설치와 복원 | [12절](./docs/migrations.md#12-postgresql-판본-설치와-복원), 백업은 [docs/live-backup.md](./docs/live-backup.md#postgresql-판본-저장소) |
 
 단일 파일 전환에 쓰는 보조 도구는 `scripts/`에 있다.
 
@@ -454,7 +456,7 @@ opencrab serve
 | `MCP_HTTP_HOST` | `127.0.0.1` | `serve --transport http`의 기본 바인드 주소(`--host`가 덮는다) |
 | `MCP_HTTP_PORT` | `8765` | `serve --transport http`의 기본 포트(`--port`가 덮는다) |
 | `MCP_SERVER_NAME` | `opencrab` | MCP `serverInfo`에 보이는 서버 이름 |
-| `MCP_SERVER_VERSION` | `1.3.0` | MCP `serverInfo`에 보이는 서버 버전 |
+| `MCP_SERVER_VERSION` | `1.4.0` | MCP `serverInfo`에 보이는 서버 버전 |
 | `NEO4J_USER`, `NEO4J_PASSWORD` | `neo4j`, `opencrab` | docker 모드 Neo4j 계정 |
 | `MONGODB_DB` | `opencrab` | docker 모드 MongoDB 데이터베이스 이름 |
 | `CHROMA_COLLECTION` | `opencrab_vectors` | `EMBEDDING_BACKEND=local`일 때 쓰는 Chroma 컬렉션 이름 |
