@@ -17,7 +17,7 @@ from opencrab.versions.write import record_versions
 from tests._version_env import OTHER, PACK, VersionEnv
 from tests._version_pg_env import DIM, PgVersionEnv
 from tests._version_read_env import fix_clock
-from tests._version_search_env import FakeBilling, mark_embedder
+from tests._version_search_env import FakeBilling, SearchEnv, mark_embedder
 
 SEARCH_VEC = "search_vecs"
 _MARK4 = mark_embedder(4)
@@ -117,6 +117,9 @@ class PgSearchEnv(PgVersionEnv):
         auth = api.AuthContext(user_id=who.user_id, tier="free", principal=who)
         kw.setdefault("pack_ids", [PACK])
         return api.query_ontology(api.QueryRequest(question=question, **kw), auth, ctx)
+
+    # CLI ``query``를 이 환경의 저장소로 부른다. 저장소만 바꾸므로 SQLite 환경의 메서드를 그대로 쓴다.
+    cli = SearchEnv.cli
 
     # -- 오라클 ------------------------------------------------------------
     def content_of(self) -> dict[str, str]:

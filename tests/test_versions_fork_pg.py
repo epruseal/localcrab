@@ -30,6 +30,33 @@ def test_public_fork_refuses_an_incomplete_install_before_reservation(db):  # no
     assert db.snapshot() == before
 
 
+def test_public_fork_refuses_a_vector_store_on_another_engine_before_reservation(db):  # noqa: F811
+    """#882: 벡터 저장소만 다른 엔진이면 계약 오류 ``version_fork_unsupported``로 예약 전에 거부한다."""
+    from sqlalchemy import create_engine
+
+    from opencrab.stores._pg_url import normalize_pg_url, pg_connect_args
+    from opencrab.stores.pg_vector_store import PgVectorStore
+
+    db.record(batch(law_item()))
+    before = db.snapshot()
+    other = create_engine(normalize_pg_url(db.url), connect_args=pg_connect_args(db.url))
+    try:
+        db.vec = PgVectorStore(other, db.vec._ef, dim=db.vec._dim, collection_name=db.vec._table)
+        assert run(db, fork.fork_pack)['error'] == 'version_fork_unsupported'
+    finally:
+        other.dispose()
+    assert db.snapshot() == before
+
+
+def test_public_fork_refuses_a_missing_version_table_before_reservation(db):  # noqa: F811
+    """#882: ``logical_targets`` 표가 없는 불완전 설치도 판본 표를 읽기 전에 ``version_fork_unsupported``로 거부한다."""
+    db.record(batch(law_item()))
+    db.q('DROP TABLE logical_targets CASCADE')
+    before = db.q('SELECT to_jsonb(r)::text FROM packs r ORDER BY 1')
+    assert run(db, fork.fork_pack)['error'] == 'version_fork_unsupported'
+    assert db.q('SELECT to_jsonb(r)::text FROM packs r ORDER BY 1') == before
+
+
 def test_fork_current_only_and_lineage(db, monkeypatch):  # noqa: F811
     original = db.record(batch(law_item('law:X', body='old')))
     expected = {'epoch': original['epoch'], 'recorded_from_seq': original['seq']}

@@ -77,22 +77,34 @@ def stores_for_call(graph: Any, docs: Any, vec: Any, sql: Any) -> write._Stores:
     return bound
 
 
-def require_layout(conn: Any, stores: write._Stores) -> None:
-    """원래 연결이 보는 등록부와 벡터 표가 그래프와 같은 스키마인지 확인한다."""
-    schema = stores.graph._schema
-    table = pg_schema.require_ident(stores.vec._table).lower()
+def layout_error(conn: Any, schema: str, vector_table: str) -> str | None:
+    """판본 배치가 쓰기와 읽기에 맞는지 판정한다. 맞으면 ``None``, 아니면 이유다(#882).
+
+    원래 연결이 보는 등록부와 벡터 표가 그래프와 같은 스키마여야 한다. 판본 설치가 완전하고 벡터 표의 열과
+    보호 트리거가 기대와 같아야 한다. 판정 뒤 이 트랜잭션의 검색 경로는 저장소 스키마다.
+    """
+    table = pg_schema.require_ident(vector_table).lower()
     names = ['packs', 'ontology_nodes', 'ontology_edges', table]
     visible = conn.execute(text(
         'SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace '
         'WHERE n.nspname=:schema AND c.relname=ANY(:names) AND pg_table_is_visible(c.oid)'),
         {'schema': schema, 'names': names}).scalar_one()
     if visible != len(names):
-        raise write._unavailable('PostgreSQL registry and vector tables must share the graph schema')
+        return 'PostgreSQL registry and vector tables must share the graph schema'
     pg_schema.bind_path(conn, schema)
     if not pg_schema.installed(conn, schema):
-        raise write._unavailable('version schema is absent or incomplete')
+        return 'version schema is absent or incomplete'
     if not (admin_pg._vector_columns_ok(conn, schema, table) and pg_schema.vector_protected(conn, schema, table)):
-        raise write._unavailable('version vector table is not protected')
+        return 'version vector table is not protected'
+    return None
+
+
+def require_layout(conn: Any, stores: write._Stores) -> None:
+    """원래 연결이 보는 등록부와 벡터 표가 그래프와 같은 스키마인지 확인한다."""
+    schema = stores.graph._schema
+    problem = layout_error(conn, schema, stores.vec._table)
+    if problem is not None:
+        raise write._unavailable(problem)
     # 별도 스키마에 설치한 pgvector의 vector 타입도 캐스트에서 해석되어야 한다.
     extension = admin_pg._vector_schema(conn)
     if extension and extension != schema:

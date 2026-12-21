@@ -41,6 +41,11 @@ def plain_edge(env, from_id: str, to_id: str) -> None:
 @pytest.fixture
 def world(env):
     """앵커 X가 논리 대상(관할 둘)과 고정 참조 개정본 여럿을 가리킨다."""
+    return build_world(env, plain_edge)
+
+
+def build_world(env, edge) -> dict[str, str]:
+    """``world`` 자료를 만든다. ``edge``는 일반 엣지 하나를 쓰는 저장소별 함수다(PostgreSQL 시험이 다시 쓴다)."""
     targets = [law_item("law:T:2", "k", jurisdiction="KR", valid_from="2025-01-01", body="target kr"),
                law_item("law:T:2", "u", jurisdiction="US", valid_from="2025-01-01", body="target us")]
     for t in targets:
@@ -70,7 +75,7 @@ def world(env):
                                   edges=edges)))
     cid["anchor"] = x["items"][0]["content_id"]
     env.seed_node("plain-a", props={"summary": "omega plain anchor"})
-    plain_edge(env, "plain-a", "law:T:2")
+    edge(env, "plain-a", "law:T:2")
     return cid
 
 

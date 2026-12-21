@@ -585,11 +585,13 @@ class PgVectorStore:
         - 개정본: 범위의 수용 개정본 원문 집합으로 제한한 정확 순위다. 색인 후보를 거치지 않으므로
           만료와 미래 판본이 현재 판본을 밀어내지 못한다. 표식이 거짓이면 이 후보는 없다.
 
-        스냅숏의 기록선이 해석한 값과 다르면 ``VersionEpochMismatchError``다.
+        스냅숏의 기록선이 해석한 값과 다르면 ``VersionEpochMismatchError``다. 벡터 표는 좌표 해석이 배치를
+        확인한 그래프 스키마로 한정한다. 검색 경로 앞의 같은 이름 표를 읽지 않는다.
         """
         from sqlalchemy import text
 
         scope = judge.scope
+        table = scope.table(self._table)
         spaces = judge.spaces
         meta_space = None
         params = dict(params, qvec=qlit, limit=n)
@@ -602,8 +604,8 @@ class PgVectorStore:
         base = f"({where_sql})" if where_sql is not None else "TRUE"
         cols = "v.node_id, v.document, v.metadata, v.embedding <=> (:qvec)::vector AS distance"
         general = f"{base} AND {judge.general_sql('v.node_id', meta_space)}"
-        indexed = f"SELECT {cols} FROM {self._table} v WHERE {general} ORDER BY distance LIMIT :limit"
-        exact = (f"WITH c AS MATERIALIZED (SELECT {cols} FROM {self._table} v WHERE {general}) "
+        indexed = f"SELECT {cols} FROM {table} v WHERE {general} ORDER BY distance LIMIT :limit"
+        exact = (f"WITH c AS MATERIALIZED (SELECT {cols} FROM {table} v WHERE {general}) "
                  "SELECT * FROM c ORDER BY distance LIMIT :limit")
         with scope.pg_snapshot() as conn:
             conn.execute(text(f"SET LOCAL hnsw.ef_search = {self._ef_search}"))
@@ -615,7 +617,7 @@ class PgVectorStore:
                 rows = list(conn.execute(text(exact), params).fetchall())
             if scope.present:
                 accepted = (f"WITH a AS MATERIALIZED ({judge.accepted_sql()}), "
-                            f"c AS MATERIALIZED (SELECT {cols} FROM {self._table} v "
+                            f"c AS MATERIALIZED (SELECT {cols} FROM {table} v "
                             f"JOIN a ON a.source_id = v.node_id WHERE {base}) "
                             "SELECT * FROM c ORDER BY distance LIMIT :limit")
                 rows.extend(conn.execute(text(accepted), params).fetchall())

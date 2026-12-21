@@ -196,8 +196,8 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs source-fts-orphans` | `doc_sources` 행이 없는 소스 FTS 행을 보고하고 `--apply`로 지움([issue-642](./docs/issue-642-source-fts-lookup.md)) |
 | `opencrab packs repair-registry` | 생성이 끝나지 않은 팩 등록부 행을 판정·해소 (`--older-than`, `--promote`, `--apply`)[^repair] |
 | `opencrab packs repair-anchors` | `ready` 팩이 잃어버린 graph 앵커를 다시 만듦 (`--pack-id`, `--apply`)[^anchors] |
-| `opencrab versions record --input PATH` | 단일 SQLite에 판본 묶음 하나를 기록한다. `-`는 표준 입력이다. `--dry-run`은 쓰지 않고 예상 결과를 낸다 |
-| `opencrab versions load --pack PACK --input PATH` | 빌드가 만든 판본 입력을 단일 SQLite에 줄마다 적재한다. [판본 쓰기 켜기](docs/migrations.md#11-판본-쓰기-켜기)에서 적재 기록 표를 확인한다 |
+| `opencrab versions record --input PATH` | 단일 SQLite 또는 판본을 설치한 PostgreSQL 저장소에 판본 묶음 하나를 기록한다(#882). `-`는 표준 입력이다. `--dry-run`은 쓰지 않고 예상 결과를 낸다 |
+| `opencrab versions load --pack PACK --input PATH` | 빌드가 만든 판본 입력을 단일 SQLite 또는 판본을 설치한 PostgreSQL 저장소에 줄마다 적재한다. [판본 쓰기 켜기](docs/migrations.md#11-판본-쓰기-켜기)에서 적재 기록 표를 확인한다 |
 | `opencrab versions plan --pack PACK --input DIR` | 단일 SQLite에서 기존 일반 행과 판본 빌드를 대조한다. 설치 전에도 읽기 전용으로 실행한다 |
 | `opencrab versions migrate --pack PACK --input DIR --plan FILE --apply` | 정비 구간에서 [승인한 계획](docs/migrations.md#판본-이관)과 같은 입력만 대상별로 전환한다. 중단 뒤에는 `--restart`를 더한다 |
 | `opencrab versions install` | 단일 SQLite 파일이나 PostgreSQL에 판본 표와 트리거를 설치한다. 기본은 읽기 전용 계획이다. 서비스를 멈춘 정비 구간에만 `--apply`를 쓴다([SQLite](./docs/migrations.md#11-판본-쓰기-켜기), [PostgreSQL](./docs/migrations.md#12-postgresql-판본-설치와-복원)) |
@@ -265,14 +265,14 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | | `ontology_list_edges` | 엣지 목록 (pack_id 필터). 끝점 하나라도 개정본인 엣지는 빠진다(#841) |
 | | `ontology_get_source_range` | 정확한 소스 위치(locator)의 UTF-8 바이트 구간 읽기 |
 | | `ontology_record_versions` | 판본과 사건을 묶음으로 기록하거나 철회한다. [입구와 적재기](docs/mcp-tool-catalog.md#ontology_record_versions와-판본-쓰기-입구-848-808-u2) |
-| | `ontology_versions` | 판본 읽기: 시점 조회(`as_of`), 전체 이력(`history`), 시계열(`timeline`). "그 기간에 유효함"만 판정하고 법적 적용 가능성은 판정하지 않는다. 판본 표가 있는 단일 SQLite 저장소 전용 ([도구 카탈로그](docs/mcp-tool-catalog.md#ontology_versions-840-809-r1), #840) |
+| | `ontology_versions` | 판본 읽기: 시점 조회(`as_of`), 전체 이력(`history`), 시계열(`timeline`). "그 기간에 유효함"만 판정하고 법적 적용 가능성은 판정하지 않는다. 판본 표가 있는 단일 SQLite 저장소와 판본 표와 등록부가 같은 PostgreSQL DB에서 읽는다 ([도구 카탈로그](docs/mcp-tool-catalog.md#ontology_versions-840-809-r1), #840) |
 | **분석** | `ontology_impact` | I1–I7 임팩트 분석 |
 | | `ontology_lever_simulate` | 레버 조정 시 하위 outcome 변화 시뮬레이션 |
 | **콘텐츠 팩** | `content_pack_list` | 적재된 팩 목록 (노드 수·타이틀) |
 | | `pack_create` | 팩 신규 생성 + 노드·엣지·텍스트 인제스트 |
 | | `pack_ingest` | 기존 팩에 노드, 엣지, 텍스트 추가. `create_if_missing=true`이면 없는 팩을 요청한 `pack_id` 그대로 비공개로 만들고 같은 호출에서 적재. 자기 ready 팩이 이미 있으면 그 팩에 적재하고, 내용 없이 부르면 `no content provided`. 다른 소유자의 팩(삭제 대기 포함), 미완성 팩, 잘못된 id, 유효한 내용 없이 없는 팩을 요청한 호출에는 팩을 만들지 않고 아무것도 쓰지 않으며 플래그 없는 호출과 같은 응답(not-found, 다른 소유자의 공개 ready 팩은 `PACK_NOT_WRITABLE`) |
 | | `pack_publish` | 팩 가시성 설정 (소유자 전용: private / public-read / public-fork) |
-| | `pack_fork` | 공개-fork 팩의 노드·엣지·소스·벡터를 재임베딩 없이 새 팩으로 복사. 단일 SQLite의 판본 팩은 판본마다 현재 상태와 그 개정본·원문·벡터를 새 순번으로 복사하고 `copied.versions`로 센다. 과거 상태와 과거 개정본은 복사하지 않는다. 풀리지 않는 판본 참조는 쓰기 전에 `version_fork_unresolved_reference`로 거부한다 (#844) |
+| | `pack_fork` | 공개-fork 팩의 노드·엣지·소스·벡터를 재임베딩 없이 새 팩으로 복사. 단일 SQLite와 판본을 설치한 PostgreSQL(#882)의 판본 팩은 판본마다 현재 상태와 그 개정본·원문·벡터를 새 순번으로 복사하고 `copied.versions`로 센다. 과거 상태와 과거 개정본은 복사하지 않는다. 풀리지 않는 판본 참조는 쓰기 전에 `version_fork_unresolved_reference`로 거부한다 (#844) |
 | | `pack_diagnose_residue` | 읽기 전용 진단: `content_pack_list`의 `node_count=0`이 데이터 유실 잔재인지 무해한 등록부 흔적인지 그래프·문서·벡터 5축을 세어 4분류로 판정 (#407) |
 | **스키마 팩** | `schema_pack_list` | 사용 가능한 스키마 팩 목록 (설치 여부) |
 | | `schema_pack_install` | 도메인 스키마 팩 설치 |

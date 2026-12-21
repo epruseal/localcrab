@@ -44,8 +44,9 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 ## ontology_versions (#840, #809 R1)
 
 판본 행을 시간 좌표로 읽는 READ 도구다. 계약은 `docs/issue-809-point-in-time-query.md`
-5~13절이다. 계량 기록을 남기지 않는다. 판본 표가 있는 단일 SQLite 저장소에서만 읽고,
-그 밖의 저장소는 `version_read_unavailable`을 돌려준다. 판본 표가 없는 저장소에서 다른
+5~13절이다. 계량 기록을 남기지 않는다. 판본 표가 있는 단일 SQLite 저장소와, 판본 표와
+등록부가 같은 PostgreSQL DB에 있는 저장소에서 읽는다(#840). 그 밖의 저장소는
+`version_read_unavailable`을 돌려준다. 판본 표가 없는 저장소에서 다른
 도구의 동작은 바뀌지 않는다.
 
 - 모드(`mode`, 필수):
@@ -105,8 +106,8 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 
 ## ontology_query의 시점 좌표 (#842, #810 HS1)
 
-혼합 검색은 판본 저장소(판본 스키마가 설치된 단일 SQLite)에서 호출 하나의 좌표로 판본을
-고른다. 계약은 `docs/issue-810-versioned-search.md`이고, 동작 요약과 재현 명령은
+혼합 검색은 판본 저장소(판본 스키마가 설치된 단일 SQLite, 또는 판본을 설치했고 네 저장소가
+한 PostgreSQL 스키마인 배치, #882)에서 호출 하나의 좌표로 판본을 고른다. 계약은 `docs/issue-810-versioned-search.md`이고, 동작 요약과 재현 명령은
 `docs/ARCHITECTURE.md` 13절이다.
 
 - 새 인자 다섯: `valid_at`, `known_at`(시간 인자), `known_seq`와 `epoch`, `valid_window`(재현
@@ -118,6 +119,8 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
   대신 넣어 부른다. 두 종류를 함께 주면 `conflicting_coordinates`다.
 - 판본 저장소가 아니면 응답은 지금과 같고, 시간 인자나 재현 인자는
   `version_read_unavailable`이다. 인자 오류는 검색과 계량 기록 전에 돌려준다.
+- PostgreSQL 저장소가 쓰는 스키마에 판본 행이 있는데 설치나 벡터 보호가 불완전하거나 네
+  저장소가 한 스키마로 묶이지 않으면, 시간 인자가 없어도 `version_read_unavailable`이다.
 - REST `/api/query`는 같은 인자 다섯을 요청 본문의 선택 필드로, CLI `query`는 `--valid-at`,
   `--known-at`, `--known-seq`, `--epoch`, `--valid-window`로 받는다(시간 인자는 #868). 세 입구는
   같은 해석 함수를 불러 같은 좌표에서 같은 판본을 고른다. 오류는 같은 이름이다. REST는 400 응답의 `detail`에 싣는다.
@@ -192,4 +195,8 @@ by-pack 적재기)는 모두 `opencrab.versions.entry`를 거쳐 하나의 쓰�
 .venv/bin/pytest tests/test_versioned_search_legs.py tests/test_versioned_search_response.py \
   tests/test_versioned_search_window.py tests/test_versioned_search_graph.py \
   tests/test_versioned_search_compat.py -q
+
+# PostgreSQL 판본 검색, 쓰기와 fork. OPENCRAB_PG_TEST_URL이 있을 때 돈다
+.venv/bin/pytest tests/test_versioned_search_pg.py tests/test_versions_write_pg.py \
+  tests/test_versions_fork_pg.py -q
 ```

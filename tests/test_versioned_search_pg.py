@@ -8,13 +8,20 @@ SQLite 시험 본문(``test_versioned_search_response``, ``test_versioned_search
 
 from __future__ import annotations
 
+import json
+import math
+import re
+from contextlib import contextmanager
+
 import pytest
 
 from opencrab.versions import search
 from opencrab.versions.coords import ReadError
 from opencrab.versions.search import DEGRADED_WARNING, VersionEpochMismatchError
+from tests import test_versioned_search_graph as graph_tests
 from tests import test_versioned_search_legs as legs
 from tests import test_versioned_search_response as response
+from tests import test_versioned_search_window as window
 from tests._version_env import OTHER, PACK, batch, law_item
 from tests._version_pg_env import PG_URL
 from tests._version_search_env import SearchEnv, oracle
@@ -52,6 +59,59 @@ test_plain_chunk_with_revision_node_id_metadata_stays_a_separate_result = (
 test_source_locator_of_a_revision_reads_the_same_bytes_after_correction_and_retraction = (
     response.test_source_locator_of_a_revision_reads_the_same_bytes_after_correction_and_retraction)
 test_event_evidence_bytes_follow_the_correction = response.test_event_evidence_bytes_follow_the_correction
+
+
+
+def _pg_edge(env, from_id: str, to_id: str) -> None:
+    env.graph.upsert_edge("Document", from_id, "mentions", "Document", to_id, {"pack_id": PACK})
+
+
+@pytest.fixture
+def world(env):
+    return graph_tests.build_world(env, _pg_edge)
+
+
+# H-T02 그래프 결과의 엣지와 H-T09 도착: SQLite 시험 본문을 그대로 쓴다.
+test_pinned_arrivals_pass_the_acceptance_condition = graph_tests.test_pinned_arrivals_pass_the_acceptance_condition
+test_pinned_never_effective_revision_is_not_a_result = graph_tests.test_pinned_never_effective_revision_is_not_a_result
+test_past_coordinates_change_the_pinned_arrivals = graph_tests.test_past_coordinates_change_the_pinned_arrivals
+test_logical_target_with_two_jurisdictions_is_one_result_with_two_arrivals = (
+    graph_tests.test_logical_target_with_two_jurisdictions_is_one_result_with_two_arrivals)
+test_mixed_anchors_give_the_same_arrivals_in_both_orders = (
+    graph_tests.test_mixed_anchors_give_the_same_arrivals_in_both_orders)
+test_plain_anchor_does_not_reach_revisions = graph_tests.test_plain_anchor_does_not_reach_revisions
+test_revision_anchor_expands_one_step_only = graph_tests.test_revision_anchor_expands_one_step_only
+test_query_attaches_arrivals_after_the_merge = graph_tests.test_query_attaches_arrivals_after_the_merge
+
+
+def _read_range(env, locator: str) -> dict:
+    from opencrab.auth import principal_scope
+    from opencrab.mcp import tools
+
+    env.monkeypatch.setattr(tools, "_get_context", env.context)
+    with principal_scope(env.principal):
+        return tools.dispatch_tool("ontology_get_source_range", {"source_locator": locator, "offset_bytes": 0,
+                                                                 "length_bytes": 8000})
+
+
+def test_past_coordinates_give_the_locator_bytes_of_the_revision_chosen_then(env):
+    """H-T02: 과거 기록 시점 결과의 locator로 읽은 바이트가 그 좌표에서 고른 개정본의 원문이다."""
+    words = " ".join(f"word{i}" for i in range(900))
+    first = env.record(batch(law_item("law:R:2", "a", body=f"zz-near omega draft {words}", valid_from="2025-01-01")))
+    vid = first["items"][0]["version_id"]
+    seq1 = env.scalar("SELECT last_seq FROM record_clock")
+    epoch = env.scalar("SELECT epoch FROM record_clock")
+    env.record(batch(law_item("law:R:2", "a", body=f"zz-near omega fixed {words}", valid_from="2025-01-01",
+                              expected=response.expected(env, vid))))
+    for args, want, other in (({"known_seq": seq1, "epoch": epoch}, "draft", "fixed"), ({}, "fixed", "draft")):
+        revs = response.revisions(env.query("omega", limit=5, **args))
+        assert len(revs) == 1, revs
+        locator = (next(iter(revs.values())).get("truncation") or {}).get("source_locator")
+        assert locator, revs
+        got = _read_range(env, locator)
+        assert "error" not in got, got
+        assert f"omega {want}" in got["text"] and f"omega {other}" not in got["text"]
+
 
 test_fts_leg_matches_oracle_under_crowding = legs.test_fts_leg_matches_oracle_under_crowding
 test_vector_leg_without_versions_in_scope_only_drops_revision_prefix = (
@@ -94,16 +154,20 @@ def test_same_data_gives_the_same_revisions_as_sqlite(tmp_path, monkeypatch, env
 
 @pytest.mark.parametrize("entry", ["mcp", "rest", "cli", "loader"])
 def test_versions_written_through_each_public_entry_are_searchable(env, entry):
-    """#882 공개 개방: 각 공개 입구로 쓴 판본을 같은 저장소의 검색이 현재 판본으로 낸다."""
+    """#882 공개 개방: 각 공개 입구로 쓴 판본을 같은 저장소의 MCP, REST, CLI 검색이 모두 현재 판본으로 낸다."""
     from tests._version_entry import ADAPTERS
 
     old = ADAPTERS[entry](env, batch(law_item("law:E:1", "old", body="zz-near omega old entry",
                                               valid_from="2020-01-01", valid_to="2021-01-01")))
     cur = ADAPTERS[entry](env, batch(law_item("law:E:1", "cur", body="zz-mid omega current entry",
                                               valid_from="2021-01-01")))
-    revs = response.revisions(env.query("omega", limit=5))
-    assert set(revs) == {cur["items"][0]["content_id"]}
-    assert old["items"][0]["content_id"] not in revs
+    want = {cur["items"][0]["content_id"]}
+    res = env.cli("omega", "--limit", "5")
+    assert res.exit_code == 0, res.output
+    for via, resp in (("mcp", env.query("omega", limit=5)), ("rest", env.rest("omega", limit=5)),
+                      ("cli", json.loads(res.stdout))):
+        assert window.rev_ids(resp) == want, via
+    assert old["items"][0]["content_id"] not in window.rev_ids(env.query("omega", limit=5))
 
 
 # -- H-T01 벡터: HNSW 후보와 정확 순위 ----------------------------------------
@@ -127,18 +191,132 @@ def _judge_calls(env, monkeypatch) -> list[dict]:
     return seen
 
 
-@pytest.mark.parametrize("ef_search", [1, 40])
-def test_vector_crowding_beyond_the_index_candidates_matches_the_oracle(env, monkeypatch, ef_search):
-    """만료와 미래 판본이 색인 후보 수보다 많고 질의에 더 가까워도 현재 판본이 오라클 위치에 있다."""
-    specs = [(f"e{i:02d}", f"{1990 + i}-01-01", f"{1991 + i}-01-01", f"{legs.CROWD} {i}") for i in range(30)]
-    specs.append(("cur", "2023-01-01", "2031-01-01", legs.CURRENT))
+def _angle_embed(texts: list[str]) -> list[list[float]]:
+    """표지어 ``zz-a<각도>``의 단위 벡터. 각도가 다르면 질의(각도 0)와의 코사인 거리가 모두 다르다."""
+    out = []
+    for text_ in texts:
+        m = re.search(r"zz-a(\d+)", text_)
+        r = math.radians(int(m.group(1)) if m else 89)
+        out.append([math.cos(r), math.sin(r), 0.0])
+    return out
+
+
+def _exact_rank(env, question: str) -> list[str]:
+    """색인을 쓰지 않는 정확 순위. 팩의 모든 벡터 행을 거리와 id 순으로 낸다."""
+    from sqlalchemy import text
+
+    from opencrab.stores.pg_vector_store import _to_pgvector_literal
+
+    q = _to_pgvector_literal(env.vec._embed([question])[0])
+    with env.engine.connect() as conn:
+        conn.exec_driver_sql("SET LOCAL enable_indexscan = off")
+        conn.exec_driver_sql("SET LOCAL enable_bitmapscan = off")
+        plan = "\n".join(r[0] for r in conn.execute(text(
+            f'EXPLAIN SELECT node_id FROM "{env.schema}".search_vecs WHERE pack_id = :p '
+            "ORDER BY embedding <=> (:q)::vector, node_id"), {"p": PACK, "q": q}))
+        assert "hnsw" not in plan, plan
+        return [r[0] for r in conn.execute(text(
+            f'SELECT node_id FROM "{env.schema}".search_vecs WHERE pack_id = :p '
+            "ORDER BY embedding <=> (:q)::vector, node_id"), {"p": PACK, "q": q})]
+
+
+@contextmanager
+def _forced_index(env, **gucs: str):
+    """이 엔진의 연결이 순차 탐색, 비트맵 탐색과 정렬 대신 색인을 쓰게 한다. 끝나면 설정을 되돌린다."""
+    from sqlalchemy import event
+
+    settings = {"enable_seqscan": "off", "enable_bitmapscan": "off", "enable_sort": "off", **gucs}
+
+    def on(dbapi, record, proxy):
+        with dbapi.cursor() as cur:
+            for name, value in settings.items():
+                cur.execute(f"SET {name} = {value}")
+        dbapi.commit()
+
+    def off(dbapi, record):
+        if dbapi is None:
+            return
+        with dbapi.cursor() as cur:
+            for name in settings:
+                cur.execute(f"RESET {name}")
+        dbapi.commit()
+
+    env.engine.dispose()
+    event.listen(env.engine.pool, "checkout", on)
+    event.listen(env.engine.pool, "checkin", off)
+    try:
+        yield
+    finally:
+        event.remove(env.engine.pool, "checkout", on)
+        event.remove(env.engine.pool, "checkin", off)
+        env.engine.dispose()
+
+
+@pytest.mark.parametrize("case", ["iterative", "scan_limit", "no_iterative"])
+def test_vector_crowding_beyond_the_index_candidates_matches_an_exact_oracle(env, monkeypatch, case):
+    """H-T15 HNSW 혼잡: 질의에 더 가까운 만료 판본 30개와 다른 space의 일반 행 200개가 색인 후보를 채운다.
+
+    실제 질의가 HNSW 색인을 쓰도록 강제하고 계획에서 확인한다. 오라클은 색인을 쓰지 않는 정확 순위다.
+    ``spaces=["resource"]``의 일반 행 다섯은 걸러지는 행 230개보다 멀다. 반복 탐색은 그 다섯을 색인에서 얻는다.
+    탐색 상한(``hnsw.max_scan_tuples`` 1)은 걸러지는 행을 다 지나기 전에 탐색을 멈추고, 반복 탐색이 없으면
+    ``ef_search`` 1의 후보 하나뿐이다. 그래서 두 경우에는 정확 대체가 돈다. 모든 경우에 결과가 오라클과 같다.
+    """
+    from sqlalchemy import event
+
+    with env.engine.connect() as conn:
+        iterative = env.vec._iterative_scan(conn)
+    if case != "no_iterative" and not iterative:
+        pytest.skip("pgvector before 0.8 has no iterative index scan")
+    monkeypatch.setattr(env.vec, "_ef", _angle_embed)
+    specs = [(f"e{i:02d}", f"{1990 + i}-01-01", f"{1991 + i}-01-01", f"zz-a{i + 1} alpha crowd {i}")
+             for i in range(30)]
+    specs.append(("cur", "2023-01-01", "2031-01-01", "zz-a35 alpha current"))
     ids = crowded(env, specs=specs)
-    plain(env, 1)
-    monkeypatch.setattr(env.vec, "_ef_search", ef_search)
+    for i in range(200):
+        env.seed_source(f"doc:ev:{i:03d}", f"zz-a{36 + i % 4} alpha evidence {i}", space="evidence")
+    for i in range(5):
+        env.seed_source(f"doc:g:{i}", f"zz-a{40 + i} alpha general {i}")
+    monkeypatch.setattr(env.vec, "_ef_search", 1)
+    if case == "no_iterative":
+        monkeypatch.setattr(type(env.vec), "_iterative_scan", lambda self, conn: False)
+    full = _exact_rank(env, "zz-a0 alpha")
+    assert all(i.startswith("vrev:") for i in full[:30]), full
+    accepted = env.keep({ids["cur"]})
+
+    def keep(row_id: str) -> bool:
+        return not row_id.startswith("doc:ev:") and accepted(row_id)
+
+    calls = _judge_calls(env, monkeypatch)
     scope = env.scope()
-    full = _vector_ids(env, None, 100)
-    for k in (1, 2, 3):
-        assert _vector_ids(env, scope, k) == oracle(full, env.keep({ids["cur"]}), k)
+    indexed: list[tuple[str, dict, int]] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if "<=>" in statement and "MATERIALIZED" not in statement and not statement.startswith("EXPLAIN"):
+            indexed.append((statement, parameters, cursor.rowcount))
+
+    gucs = {"hnsw.max_scan_tuples": "1"} if case == "scan_limit" else {}
+    ks = (1, 3, 5)
+    with _forced_index(env, **gucs):
+        event.listen(env.engine, "after_cursor_execute", capture)
+        try:
+            for k in ks:
+                got = [h.source_id for h in env.hybrid._vector_search("zz-a0 alpha", ["resource"], k,
+                                                                       pack_ids=[PACK], warnings=[], version=scope)]
+                assert got == oracle(full, keep, k), (k, got)
+        finally:
+            event.remove(env.engine, "after_cursor_execute", capture)
+        assert len(indexed) == len(ks), [r[2] for r in indexed]
+        with env.engine.connect() as conn:
+            plan = "\n".join(r[0] for r in conn.exec_driver_sql("EXPLAIN " + indexed[-1][0], indexed[-1][1]))
+        assert "search_vecs_hnsw_idx" in plan, plan
+    # 대체는 색인 질의가 n개보다 적은 행을 낸 호출에서만 돈다.
+    counts = [r[2] for r in indexed]
+    exact = [c["exact"] for c in calls]
+    assert exact == [int(n < k) for n, k in zip(counts, ks)], (counts, exact)
+    if case == "iterative":
+        assert counts == list(ks), counts
+    else:
+        assert all(n < k for n, k in zip(counts, ks)), counts
 
 
 def test_current_revision_closer_than_n_general_rows_is_kept(env):
@@ -297,6 +475,91 @@ def test_node_bm25_degrades_and_drops_revisions_only_with_versions(env, tmp_path
         empty.close()
 
 
+def test_node_bm25_window_overflow_drops_revisions_and_keeps_plain_hits(env, monkeypatch):
+    """H-T01b 창 초과: 현재 판본을 먼저 쓰고 만료와 미래 판본이 메모리 창(#506)을 채워 현재 판본을 창 밖으로 민다.
+
+    판본 범위의 결과에는 개정본 적중이 없고 저하 경고가 하나다. 개정본이 아닌 적중은 판본 조건 없는 메모리 순위에서
+    개정본을 뺀 오라클과 같다.
+    """
+    from opencrab.ontology import query as query_mod
+
+    first = crowded(env, specs=[SPECS[3]])
+    later = crowded(env, specs=[x for x in SPECS if x[0] != "cur"])
+    plain(env, 2)
+    rows = env.q(f'SELECT node_id, COALESCE(LENGTH(CAST(properties AS TEXT)), 0) FROM "{env.schema}".doc_nodes '
+                 "ORDER BY updated_at DESC, space, node_id")
+    order = [r[0] for r in rows]
+    budget = sum(r[1] for r in rows[:order.index(first["cur"])])
+    win = {n["node_id"] for n in env.docs.list_nodes_within_budget(limit=1000, max_chars=budget)}
+    assert first["cur"] not in win and later["e1"] in win and f"plain:{PACK}:0" in win
+    monkeypatch.setattr(query_mod, "_bm25_window_limits", lambda: (budget, None))
+    hits, warns = env.hybrid._bm25_search_with_warnings("alpha", None, 3, pack_ids=[PACK], version=env.scope())
+    base, base_warns = env.hybrid._bm25_search_with_warnings("alpha", None, 100, pack_ids=[PACK])
+    ranked = [h["node_id"] for h in base]
+    assert all(i.startswith("vrev:") for i in ranked[:3]), ranked
+    assert first["cur"] not in ranked
+    assert not any(h["node_id"].startswith("vrev:") for h in hits)
+    assert warns.count(DEGRADED_WARNING) == 1 and DEGRADED_WARNING not in base_warns
+    assert hits and [h["node_id"] for h in hits] == oracle(ranked, lambda i: not i.startswith("vrev:"), 3)
+
+
+# -- 리터럴 조각과 같은 스냅숏 -------------------------------------------------
+
+def test_space_value_with_a_colon_is_a_literal_in_every_leg(env):
+    """space 값의 콜론은 바인드 자리가 아니다. 없는 space ``a :b``를 더해도 세 레그의 결과가 같다."""
+    crowded(env)
+    plain(env, 1)
+    scope = env.scope()
+
+    def legs_(spaces):
+        return {
+            "vector": [h.source_id for h in env.hybrid._vector_search("zz-near alpha", spaces, 3, pack_ids=[PACK],
+                                                                      warnings=[], version=scope)],
+            "fts": _fts(env, "alpha", scope, 3, spaces=spaces),
+            "keyword": [r["props"].get("id") for r in
+                        env.graph.search_nodes("alpha", pack_ids=[PACK], spaces=spaces, limit=5, version=scope)],
+        }
+
+    want = legs_(["resource"])
+    assert any(str(i).startswith("vrev:") for got in want.values() for i in got), want
+    assert legs_(["resource", "a :b"]) == want
+
+
+@pytest.mark.parametrize("leg", ["vector", "fts", "keyword"])
+def test_each_leg_reads_the_snapshot_of_its_record_line_check(env, monkeypatch, leg):
+    """레그의 기록선 확인과 검색은 한 연결의 한 스냅숏이다. 확인 직후 다른 연결이 커밋한 행은 그 레그에 없다."""
+    crowded(env)
+    scope = env.scope()
+    real = search.VersionScope.check_epoch
+    done: list[bool] = []
+
+    def check_then_write(self, conn):
+        real(self, conn)
+        if not done:
+            done.append(True)
+            env.seed_node("plain:late", props={"summary": "zz-near alpha alpha alpha late"})
+            env.seed_source("doc:late", "zz-near alpha alpha alpha late", node_id="plain:late")
+
+    monkeypatch.setattr(search.VersionScope, "check_epoch", check_then_write)
+    if leg == "vector":
+        got = [h["id"] for h in env.vec.query("zz-near alpha", 10, {"pack_id": {"$in": [PACK]}},
+                                               version=scope.source_judge([PACK], None))]
+    elif leg == "fts":
+        got = _fts(env, "alpha", scope, 10)
+    else:
+        got = [r["props"].get("id") for r in
+               env.graph.search_nodes("alpha", pack_ids=[PACK], limit=10, version=scope)]
+    assert done
+    assert "plain:late" not in got and "doc:late" not in got, got
+    monkeypatch.setattr(search.VersionScope, "check_epoch", real)
+    late = {"vector": [h["id"] for h in env.vec.query("zz-near alpha", 10, {"pack_id": {"$in": [PACK]}},
+                                                       version=env.scope().source_judge([PACK], None))],
+            "fts": _fts(env, "alpha", env.scope(), 10),
+            "keyword": [r["props"].get("id") for r in
+                        env.graph.search_nodes("alpha", pack_ids=[PACK], limit=10, version=env.scope())]}[leg]
+    assert {"plain:late", "doc:late"} & set(late), late
+
+
 # -- H-T11 판본 없는 범위와 설치 판정 ------------------------------------------
 
 def _seed_legacy(e: PgSearchEnv) -> None:
@@ -365,6 +628,105 @@ def test_unbound_stores_with_version_rows_refuse_search(env):
             env.scope()
     finally:
         other.dispose()
+
+
+def _admin(env, sql: str) -> None:
+    from sqlalchemy import text
+
+    with env._admin.begin() as conn:
+        conn.execute(text(sql))
+
+
+@contextmanager
+def _extra_schema(env, prefix: str):
+    """시험 DB에 고유 이름 스키마 하나를 만들고 끝나면 지운다."""
+    import uuid
+
+    schema = f"{prefix}_{uuid.uuid4().hex[:10]}"
+    _admin(env, f'CREATE SCHEMA "{schema}"')
+    try:
+        yield schema
+    finally:
+        _admin(env, f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+@pytest.mark.parametrize("swap", ["graph", "docs"])
+def test_store_swapped_to_another_schema_refuses_search(env, swap):
+    """판본을 기록한 저장소의 한 저장소만 미설치 스키마로 바꾸면 만료와 미래 판본을 내지 않고 검색을 거부한다."""
+    from opencrab.ontology.query import HybridQuery
+    from opencrab.stores.pg_doc_store import PgDocStore
+    from opencrab.stores.pg_graph_store import PGGraphStore
+
+    crowded(env)
+    with _extra_schema(env, "t882x") as schema:
+        store = {"graph": PGGraphStore, "docs": PgDocStore}[swap](env.engine, schema=schema)
+        assert store.available
+        setattr(env, swap, store)
+        env.hybrid = HybridQuery(env.vec, env.graph, doc_store=env.docs)
+        with pytest.raises(ReadError, match="version_read_unavailable"):
+            env.scope()
+        resp = env.query("alpha", limit=10)
+        assert resp.get("error") == "version_read_unavailable", resp
+
+
+def test_shadow_vector_table_earlier_in_the_search_path_refuses_search(env):
+    """검색 경로 앞 스키마의 같은 이름 벡터 표는 판본 배치가 아니다. 그 표를 읽지 않고 검색을 거부한다."""
+    from sqlalchemy import create_engine, event
+
+    from opencrab.ontology.query import HybridQuery
+    from opencrab.stores._pg_url import normalize_pg_url, pg_connect_args
+    from opencrab.stores.pg_doc_store import PgDocStore
+    from opencrab.stores.pg_graph_store import PGGraphStore
+    from opencrab.stores.pg_vector_store import PgVectorStore
+    from opencrab.stores.sql_store import SQLStore
+
+    crowded(env)
+    with _extra_schema(env, "t882s") as shadow:
+        _admin(env, f'CREATE TABLE "{shadow}".search_vecs (LIKE "{env.schema}".search_vecs INCLUDING ALL)')
+        engine = create_engine(normalize_pg_url(env.url), connect_args=pg_connect_args(env.url))
+
+        def path(dbapi, record):
+            with dbapi.cursor() as cur:
+                cur.execute(f'SET search_path = "{shadow}", "{env.schema}", public')
+            dbapi.commit()
+
+        event.listen(engine, "connect", path)
+        try:
+            env.vec = PgVectorStore(engine, env.vec._ef, dim=env.vec._dim, collection_name="search_vecs")
+            env.vec.upsert_texts(["zz-near alpha shadow"], [{"pack_id": PACK, "space": "resource"}], ["doc:shadow"])
+            env.graph = PGGraphStore(engine, schema=env.schema)
+            env.docs = PgDocStore(engine, schema=env.schema)
+            env.sql = SQLStore(env.url, engine=engine)
+            env.hybrid = HybridQuery(env.vec, env.graph, doc_store=env.docs)
+            assert all(s.available for s in (env.vec, env.graph, env.docs, env.sql))
+            with pytest.raises(ReadError, match="version_read_unavailable"):
+                env.scope()
+            resp = env.query("alpha", limit=10)
+            assert resp.get("error") == "version_read_unavailable", resp
+        finally:
+            engine.dispose()
+
+
+def test_missing_vector_protection_trigger_refuses_search(env):
+    """벡터 보호 트리거 하나가 없으면 판본 배치가 아니다. 판본 행이 있으므로 검색을 거부한다."""
+    crowded(env)
+    name = env.q("SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n "
+                 "ON n.oid = c.relnamespace WHERE n.nspname = :s AND c.relname = 'search_vecs' "
+                 "AND NOT t.tgisinternal ORDER BY t.tgname LIMIT 1", s=env.schema)[0][0]
+    env.q(f'DROP TRIGGER "{name}" ON search_vecs')
+    with pytest.raises(ReadError, match="version_read_unavailable"):
+        env.scope()
+
+
+def test_dropped_versions_table_with_other_version_rows_refuses_search(env):
+    """``versions`` 표만 없어진 불완전 설치에도 다른 판본 표의 행이 있으면 검색을 거부한다(판정 P4 재현)."""
+    crowded(env)
+    env.q("DROP TABLE versions CASCADE")
+    assert env.state() == "partial"
+    with pytest.raises(ReadError, match="version_read_unavailable"):
+        env.scope()
+    resp = env.query("alpha", limit=10)
+    assert resp.get("error") == "version_read_unavailable", resp
 
 
 def test_installed_store_without_versions_answers_like_a_plain_store(tmp_path, monkeypatch):

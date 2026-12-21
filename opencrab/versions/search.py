@@ -574,11 +574,7 @@ def resolve(*, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterable[s
     args = dict(args)
     shared = read_tx._single_shared(graph, docs, vec, sql)
     if shared is None:
-        pg = _pg_store(graph)
-        if pg is None:
-            _unavailable(args)
-            return None
-        return _resolve_pg(pg, graph=graph, docs=docs, vec=vec, sql=sql, full_scope=full_scope, args=args)
+        return _resolve_pg(graph=graph, docs=docs, vec=vec, sql=sql, full_scope=full_scope, args=args)
     probe = shared.connection().execute(
         "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'record_clock'").fetchone()
     if probe is None:
@@ -592,41 +588,85 @@ def resolve(*, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterable[s
     return _scope(shared, graph, args, coords_, None)
 
 
-def _resolve_pg(pg: PgStore, *, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterable[str],
+def _resolve_pg(*, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterable[str],
                 args: dict[str, Any]) -> VersionScope | None:
-    """PostgreSQL 저장소의 좌표 해석(#882).
+    """단일 SQLite가 아닌 배치의 좌표 해석(#882).
 
-    판본 저장소는 판본을 설치했고 네 저장소가 판본 쓰기와 같은 판정으로 한 저장소인 배치다. 그 밖의 배치는
-    판본 행이 없으면 판본 저장소가 아니다(H-T11, 기존 ``vrev:`` 일반 행 호환). 판본 행이 있는데 설치가
-    불완전하거나 저장소가 묶이지 않으면 조건 없는 검색으로 돌아가지 않고 ``version_read_unavailable``로
-    거부한다.
+    판본 저장소는 판본을 설치했고, 네 저장소가 한 PostgreSQL 저장소이며, 판본 쓰기와 같은 배치 판정
+    (``pg_write.layout_error``)을 통과한 배치다. 그 밖의 배치는 PostgreSQL 저장소들이 쓰는 스키마에 판본 행이
+    없으면 판본 저장소가 아니다(H-T11, 기존 ``vrev:`` 일반 행 호환). 판본 행이 있으면 조건 없는 검색으로
+    돌아가지 않고 ``version_read_unavailable``로 거부한다.
     """
     from opencrab.versions import pg_schema, pg_write
 
-    with pg.snapshot() as conn:
-        if not pg_schema.tables_present(conn, pg.schema):
-            _unavailable(args)
-            return None
-        bound = pg_write.same_store(graph, docs, vec, sql)
-        if not (bound and pg_schema.schema_state(conn, pg.schema) == pg_schema.VersionSchemaState.INSTALLED):
-            if _pg_has_versions(conn, pg):
-                raise ReadError(read_tx.UNAVAILABLE,
-                                "this store has version rows, but its version schema is incomplete or its "
-                                "stores are not one PostgreSQL schema")
-            _unavailable(args)
-            return None
-        coords_ = _coordinates(read_tx.PgReader(graph, conn), args, full_scope)
-    return _scope(None, graph, args, coords_, pg)
+    pg = _pg_store(graph)
+    if pg is not None and pg_write.same_store(graph, docs, vec, sql):
+        with pg.snapshot() as conn:
+            if (pg_schema.tables_present(conn, pg.schema)
+                    and pg_write.layout_error(conn, pg.schema, vec._table) is None):
+                coords_ = _coordinates(read_tx.PgReader(graph, conn), args, full_scope)
+                return _scope(None, graph, args, coords_, pg)
+    if _pg_version_data(graph, docs, vec, sql):
+        raise ReadError(read_tx.UNAVAILABLE,
+                        "this store has version rows, but its version schema, layout or vector protection is "
+                        "incomplete, or its stores are not one PostgreSQL schema")
+    _unavailable(args)
+    return None
 
 
-def _pg_has_versions(conn: Any, pg: PgStore) -> bool:
-    """판본 표에 판본 행이 하나라도 있는가. 표가 없으면 거짓이다."""
+# 판본 데이터를 담는 표. 기록 시계와 순번 0 행은 설치만으로 생기므로 뺀다.
+_VERSION_DATA = tuple(t for t in vschema.TABLES if t not in ("record_tx", "record_clock"))
+
+
+def _pg_version_data(graph: Any, docs: Any, vec: Any, sql: Any) -> bool:
+    """PostgreSQL 저장소들이 실제로 쓰는 스키마에 판본 행이 하나라도 있는가(#882).
+
+    그래프와 문서 저장소는 설정한 스키마를, 벡터와 등록부 저장소는 자기 연결의 검색 경로가 고르는 표의 스키마를
+    본다. 엔진마다 한 연결로 조사한다. 연결할 수 없는 엔진은 행을 내지 못하므로 건너뛴다.
+    """
     from sqlalchemy import text
+    from sqlalchemy.exc import OperationalError
 
-    table = pg.table("versions")
-    if conn.execute(text("SELECT to_regclass(:t)"), {"t": table}).scalar() is None:
-        return False
-    return conn.execute(text(f"SELECT 1 FROM {table} LIMIT 1")).first() is not None  # noqa: S608
+    from opencrab.stores.pg_doc_store import PgDocStore
+    from opencrab.stores.pg_graph_store import PGGraphStore
+
+    probes: dict[int, tuple[Any, set[str], list[str]]] = {}
+
+    def add(engine: Any, schema: str | None = None, table: str | None = None) -> None:
+        if getattr(getattr(engine, "dialect", None), "name", None) != "postgresql":
+            return
+        _engine, schemas, tables = probes.setdefault(id(engine), (engine, set(), []))
+        if schema is not None:
+            schemas.add(schema)
+        if table is not None:
+            tables.append(table)
+
+    for store in (graph, docs):
+        if isinstance(store, (PGGraphStore, PgDocStore)):
+            add(getattr(store, "_engine", None), schema=store._schema)
+    # 벡터 저장소는 SQLAlchemy PostgreSQL 엔진과 표 이름을 가진 저장소만 본다.
+    add(getattr(vec, "_engine", None), table=getattr(vec, "_table", None))
+    add(getattr(sql, "_engine", None), table="packs")
+    for engine, schemas, tables in probes.values():
+        try:
+            with engine.connect() as conn:
+                for table in tables:
+                    found = conn.execute(text(
+                        "SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE c.oid = to_regclass(:t)"), {"t": table}).scalar()
+                    if found is not None:
+                        schemas.add(found)
+                rels = conn.execute(text(
+                    "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ANY(:s) "
+                    "AND c.relkind IN ('r', 'p') AND c.relname = ANY(:t)"),
+                    {"s": sorted(schemas), "t": list(_VERSION_DATA)}).scalars().all()
+                if rels and conn.execute(text(" UNION ALL ".join(
+                        f"(SELECT 1 FROM {rel} LIMIT 1)" for rel in rels))).first() is not None:  # noqa: S608
+                    return True
+        except OperationalError:
+            continue
+    return False
 
 
 def _coordinates(r: read_tx.Reader, args: dict[str, Any], full_scope: Iterable[str]) -> tuple[Any, ...]:
