@@ -273,9 +273,9 @@ class TestMigrateSqliteToPgOutput:
             assert "! --pg-url could not be used: UnparseableDatabaseURLError" in proc.stdout
             assert "Traceback" not in proc.stderr
         else:
-            # The credential guard connects to the target, fails, and reports identifiers only.
+            # The version guard connects to the target, fails, and reports identifiers only.
             assert proc.returncode == 1
-            assert "! credential guard could not run: " in proc.stdout
+            assert "! version guard could not run: OperationalError" in proc.stdout
 
 
 # ---------------------------------------------------------------------------

@@ -53,6 +53,7 @@ import _migration_tables as mt
 
 # rich 는 pyproject.toml 의존성에 포함돼 있음
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
@@ -229,7 +230,7 @@ def preflight(args: argparse.Namespace) -> dict[str, Any]:
         result["neo4j_driver"] = driver
         console.print(f"[green]OK[/green] (nodes={node_count:,}, edges={edge_count:,})")
     except Exception as exc:
-        detail = f"{redacted_url(args.neo4j_uri)}: {safe_error_text(exc)}"
+        detail = escape(f"{redacted_url(args.neo4j_uri)}: {safe_error_text(exc)}")
         console.print(f"[red]FAIL[/red]: {detail}")
         errors.append(f"Neo4j: {detail}")
 
@@ -249,7 +250,7 @@ def preflight(args: argparse.Namespace) -> dict[str, Any]:
             f"sources={counts['mongo_sources']:,}, audit={counts['mongo_audit']:,})"
         )
     except Exception as exc:
-        detail = f"{redacted_url(args.mongo_uri)}: {safe_error_text(exc)}"
+        detail = escape(f"{redacted_url(args.mongo_uri)}: {safe_error_text(exc)}")
         console.print(f"[red]FAIL[/red]: {detail}")
         errors.append(f"MongoDB: {detail}")
 
@@ -319,7 +320,7 @@ def preflight(args: argparse.Namespace) -> dict[str, Any]:
         # 연결 진단은 행 값을 담지 않으므로 default-deny 대상이 아니다 (#151 7절 예외).
         # 다만 드라이버 문장은 DSN의 일부(비밀번호 포함)를 옮길 수 있으므로 싣지 않는다. 대상은 가린 URL로,
         # 원인은 형 이름과 SQLSTATE로 보인다 (#713).
-        detail = f"{redacted_url(args.pg_url)}: {safe_error_text(exc)}"
+        detail = escape(f"{redacted_url(args.pg_url)}: {safe_error_text(exc)}")
         console.print(f"[red]FAIL[/red]: {detail}")
         errors.append(f"PostgreSQL: {detail}")
 
