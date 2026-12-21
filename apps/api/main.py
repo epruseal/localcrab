@@ -84,8 +84,20 @@ class QueryRequest(BaseModel):
     )
     auto_pack: bool = Field(default=False, description="Auto-select the best-matching pack for the question.")
     include_unpackaged: bool = Field(default=False, description=("IGNORED (#147). Reads are always scoped to the packs you can read; data belonging to no pack is outside every scope. Passing true returns a warning, not unpackaged rows."))
-    # #810 HS1 (design 9, 11): the replay coordinates of an earlier response's as_of block.
-    # The type is Any so that the version rules give the same error names as MCP (design 13).
+    # #810 HS1 (design 9, 11) and #868: the time coordinates and the replay coordinates of an
+    # earlier response's as_of block. The type is Any so that the version rules give the same
+    # error names as MCP (design 13).
+    valid_at: Any = Field(
+        default=None,
+        description=(
+            "Validity time. A date-time needs an offset; a date uses the time zone of each "
+            "result unit. Not with valid_window. (#810, #868)"
+        ),
+    )
+    known_at: Any = Field(
+        default=None,
+        description="Record time with an offset: what the store knew then. Not with known_seq. (#810, #868)",
+    )
     known_seq: Any = Field(default=None, description="as_of.known_seq of an earlier response. Give it with epoch. (#810)")
     epoch: Any = Field(default=None, description="as_of.epoch of an earlier response. Give it with known_seq. (#810)")
     valid_window: Any = Field(default=None, description="as_of.valid_window of an earlier response. (#810)")
@@ -776,12 +788,13 @@ def query_ontology(
     from opencrab.versions import search as vsearch
     from opencrab.versions.coords import ReadError
 
-    # #810 HS1 (design 11, 13): the replay coordinates follow the MCP rules and are
+    # #810 HS1 (design 11, 13) and #868: the coordinates follow the MCP rules and are
     # checked before the selection, the search and the metering.
     try:
-        version_args = vsearch.normalize_args(
-            {"known_seq": payload.known_seq, "epoch": payload.epoch, "valid_window": payload.valid_window}
-        )
+        version_args = vsearch.normalize_args({
+            "valid_at": payload.valid_at, "known_at": payload.known_at, "known_seq": payload.known_seq,
+            "epoch": payload.epoch, "valid_window": payload.valid_window,
+        })
     except ReadError as exc:
         raise HTTPException(status_code=400, detail=exc.payload()) from exc
 

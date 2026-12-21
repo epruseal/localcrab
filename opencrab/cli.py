@@ -948,6 +948,21 @@ def extract(
     help="Output an envelope JSON {question, selected_packs, pack_filter, results}.",
 )
 @click.option(
+    "--valid-at",
+    "valid_at",
+    default=None,
+    help=(
+        "Validity time. A date-time needs an offset; a date uses the time zone of each "
+        "result unit. Not with --valid-window. (#810, #868)"
+    ),
+)
+@click.option(
+    "--known-at",
+    "known_at",
+    default=None,
+    help="Record time with an offset: what the store knew then. Not with --known-seq. (#810, #868)",
+)
+@click.option(
     "--known-seq",
     "known_seq",
     default=None,
@@ -980,6 +995,8 @@ def query(
     include_unpackaged: bool,
     show_pack: bool,
     json_envelope: bool,
+    valid_at: str | None = None,
+    known_at: str | None = None,
     known_seq: str | None = None,
     epoch: str | None = None,
     valid_window: str | None = None,
@@ -1024,9 +1041,10 @@ def query(
     if known_seq is not None and known_seq.isascii() and known_seq.isdigit():
         seq_arg = int(known_seq)
     try:
-        version_args = vsearch.normalize_args(
-            {"known_seq": seq_arg, "epoch": epoch, "valid_window": window_arg}
-        )
+        version_args = vsearch.normalize_args({
+            "valid_at": valid_at, "known_at": known_at, "known_seq": seq_arg, "epoch": epoch,
+            "valid_window": window_arg,
+        })
     except ReadError as exc:
         version_error(exc)
 

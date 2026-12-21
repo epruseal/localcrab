@@ -488,6 +488,20 @@ def test_rest_keyword_fallback_returns_only_the_current_revision_node(env):
     assert block["version_key"] == "now" and block["inclusion"] == "definite"
 
 
+@pytest.mark.parametrize("valid_at,picked", [("2022-01-01", "old"), ("2032-01-01", "next")])
+def test_rest_keyword_fallback_uses_the_given_valid_at(env, valid_at, picked):
+    """H-T20(#868): REST의 ``valid_at``이 대체 검색까지 간다. 대체 결과의 개정본 노드는 그 시점 판본 것뿐이다."""
+    ids = crowded(env, specs=[("old", "2020-01-01", "2025-01-01", "omega old words"),
+                              ("now", "2025-01-01", "2031-01-01", "omega now words"),
+                              ("next", "2031-01-01", None, "omega next words")])
+    resp = env.rest("omega", pack_ids=[OTHER], valid_at=valid_at)
+    assert resp["results"] == []
+    revs = [n for n in (str((i.get("node") or {}).get("id")) for i in resp["keyword_fallback"])
+            if n.startswith("vrev:")]
+    assert revs == [ids[picked]]
+    assert resp["as_of"]["valid_at_source"] == "given"
+
+
 def test_rest_keyword_fallback_without_versions_is_unchanged(tmp_path, monkeypatch):
     """H-T20 대조군: 판본 표가 없는 저장소의 대체 검색은 판본 조건 없이 지금과 같다."""
     e = SearchEnv(tmp_path / "nv", monkeypatch, install=False)
