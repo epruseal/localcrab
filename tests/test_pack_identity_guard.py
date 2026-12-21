@@ -267,7 +267,9 @@ def test_endpoint_lookup_unavailable_is_reported_not_silently_dropped(graph):
     assert result["status"] == "partial"
     assert result["added_edges"] == 0
     assert len(result["edge_errors"]) == 1
-    assert "simulated read fault" in result["edge_errors"][0]
+    # #895: the fault is raised outside the opencrab package (this test), so
+    # the item error names the type only, not the store's message.
+    assert result["edge_errors"][0] == "a->b: GraphReadCapabilityUnavailable"
     ctx["builder"].add_edge.assert_not_called()
     assert graph.get_edge("Entity", "a", "related_to", "Entity", "b") is None
 
