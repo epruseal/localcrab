@@ -1212,7 +1212,6 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   `valid_window`)을 받아 같은 `normalize_args`와 `resolve`를 부른다. REST는 요청 본문 필드,
   CLI는 `--valid-at`, `--known-at`, `--known-seq`, `--epoch`, `--valid-window`다(시간 인자는
   #868). 그래서 같은 좌표에서 같은 판본을 고르고 오류 이름도 같다.
-
 - 판본 저장소: 단일 SQLite 파일이고 판본 스키마 상태가 `installed`인 배치다. 그 밖의
   배치는 레그에 조건을 주지 않는다. 응답은 지금과 같고, 시간 인자와 재현 인자는
   `version_read_unavailable`이다. 판본 표가 없는 파일은 `sqlite_master` 한 건 조회로 끝난다.

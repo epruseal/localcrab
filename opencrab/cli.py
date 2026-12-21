@@ -1029,12 +1029,15 @@ def query(
             console.print(f"[red]{exc.error}: {exc.detail}[/red]")
         raise SystemExit(1)
 
-    window_arg: Any = None
+    # Text that is not JSON goes to the common check as the raw string. So the pair check
+    # (conflicting_coordinates) comes first, as in MCP, and a lone bad value is still
+    # invalid_time_value (#868).
+    window_arg: Any = valid_window
     if valid_window is not None:
         try:
             window_arg = json.loads(valid_window)
         except ValueError:
-            version_error(ReadError("invalid_time_value", "valid_window must be a JSON object"))
+            pass
     # The option is text, so a bad value reaches the common check (invalid_known_seq), like
     # the MCP and REST entries, and not a click usage error. Decimal digits become an int.
     seq_arg: Any = known_seq

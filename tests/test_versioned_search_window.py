@@ -1,4 +1,4 @@
-"""다음 창, 좌표 오류, 기록선 변경(#842, #810 계약 HS1 H-T07, H-T13, H-T14).
+"""다음 창, 좌표 오류, 기록선 변경(#842, #810 계약 HS1 H-T07, H-T13, H-T14). 세 입구의 시간 인자(#868).
 
 세 입구(MCP ``ontology_query``, REST ``/api/query``, CLI ``query``)를 실제 처리기로 부른다. 합성 자료만 쓴다.
 """
@@ -523,36 +523,59 @@ def test_cli_known_seq_that_is_not_a_count_is_invalid_known_seq(env, value):
 
 
 def test_rest_and_cli_time_argument_errors_use_the_mcp_names(env, monkeypatch):
-    """H-T14(#868): REST와 CLI의 시간 인자 오류는 MCP와 같은 이름이다. 검색과 REST 계량 기록이 없다."""
+    """H-T14(#868): REST와 CLI의 시간 인자 오류는 MCP와 같은 이름이다. 자동 선택을 켠 호출에서도 팩 선택, 검색,
+    REST 계량 기록이 없다."""
     import apps.api.main as api
+    from opencrab.services import pack_selection
 
     seed(env)
     seed_havana(env)
-    calls = {"search": 0, "meter": 0}
+    calls = {"select": 0, "search": 0, "meter": 0}
     real = HybridQuery.query
+    real_select = pack_selection.resolve_packs
 
     def spy(self, *a, **k):
         calls["search"] += 1
         return real(self, *a, **k)
 
+    def select(*a, **k):
+        calls["select"] += 1
+        return real_select(*a, **k)
+
     def meter(*a, **k):
         calls["meter"] += 1
 
     monkeypatch.setattr(HybridQuery, "query", spy)
+    monkeypatch.setattr(pack_selection, "resolve_packs", select)
+    monkeypatch.setattr(api, "resolve_packs", select)
     monkeypatch.setattr(api, "_meter_call", meter)
     cases = [(args, error) for args, error in BAD + state_errors(env) if set(args) & {"valid_at", "known_at"}]
     assert {error for _, error in cases} == {"conflicting_coordinates", "invalid_time_value", "time_zone_required",
                                              "known_at_in_future", "time_zone_ambiguous", "time_nonexistent"}
     for args, error in cases:
-        assert env.query("omega", limit=5, **args)["error"] == error, args
+        assert env.query("omega", limit=5, pack_ids=None, auto_pack=True, **args)["error"] == error, args
         with pytest.raises(HTTPException) as exc:
-            env.rest("omega", limit=5, **args)
+            env.rest("omega", limit=5, pack_ids=None, auto_pack=True, **args)
         assert (exc.value.status_code, exc.value.detail["error"]) == (400, error), args
-        res = env.cli("omega", "--limit", "5", *cli_argv(args))
+        res = env.cli("omega", "--limit", "5", "--auto-pack", *cli_argv(args))
         assert res.exit_code == 1 and json.loads(res.stdout)["error"] == error, (args, res.output)
-    assert calls == {"search": 0, "meter": 0}
+    # REST 필드 타입은 Any다. 문자열이 아닌 값도 422가 아니라 MCP 규칙의 같은 이름이다.
+    for value in (20250301, True, ["2025-03-01"]):
+        with pytest.raises(HTTPException) as exc:
+            env.rest("omega", limit=5, valid_at=value)
+        assert (exc.value.status_code, exc.value.detail["error"]) == (400, "invalid_time_value"), value
+        with pytest.raises(HTTPException) as exc:
+            env.rest("omega", limit=5, known_at=value)
+        assert (exc.value.status_code, exc.value.detail["error"]) == (400, "invalid_time_value"), value
+    assert calls == {"select": 0, "search": 0, "meter": 0}
     res = env.cli("omega", "--valid-at", "not a time", envelope=False)
     assert res.exit_code == 1 and "invalid_time_value" in res.output
+    res = env.cli("omega", "--json-output", "--valid-at", "not a time", envelope=False)
+    assert res.exit_code == 1 and json.loads(res.stdout)["error"] == "invalid_time_value"
+    # CLI가 JSON이 아닌 --valid-window를 해석하기 전에 쌍 검사가 먼저다(MCP와 같은 순서).
+    res = env.cli("omega", "--valid-at", "2025-03-01", "--valid-window", "not json")
+    assert res.exit_code == 1 and json.loads(res.stdout)["error"] == "conflicting_coordinates"
+    assert env.query("omega", valid_at="2025-03-01", valid_window="not json")["error"] == "conflicting_coordinates"
 
 
 def test_rest_and_cli_argument_errors(env):
