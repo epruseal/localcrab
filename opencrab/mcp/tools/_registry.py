@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from opencrab.observability.error_origin import authored_text
 from opencrab.pack.write_gate import boundary_identity_violations
 
 if TYPE_CHECKING:
@@ -408,6 +409,30 @@ def safe_tool_error(source: str, exc: Exception) -> str:
         except Exception:  # noqa: BLE001
             pass
     return safe_message
+
+
+def client_error_text(source: str, exc: Exception) -> str:
+    """Caller-facing text for an exception a NARROW catch took as a client error (#895).
+
+    The narrow catches (``ValueError`` family, ``NodeIdentityConflict``) keep
+    the message this codebase wrote for the caller -- grammar guidance, an
+    identity conflict on the caller's own id. The exception type cannot tell
+    that guidance from a ``ValueError`` a driver or library raised while it
+    read stored data (a value out of range, a parse failure): both are
+    ``ValueError``. So the origin decides: when the last traceback frame is
+    in the ``opencrab`` package, this codebase raised it and its message is
+    returned. Otherwise the text is ``safe_tool_error``'s fixed phrase and
+    type name, and the detail goes to the operator log. An exception with no
+    traceback, a pseudo file name, or a ``__str__`` that fails, also gets
+    the safe text. The rule lives in ``opencrab.observability.error_origin``.
+
+    Limit: a message this codebase raised is trusted as written. Code that
+    raises must not put stored values into the message, and a builtin such
+    as ``int()`` called by this codebase on a stored value is attributed to
+    this codebase.
+    """
+    text = authored_text(exc)
+    return text if text is not None else safe_tool_error(source, exc)
 
 
 def _envelope(fn: Callable[..., Any]) -> Callable[..., Any]:

@@ -78,6 +78,7 @@ from ._registry import AccessTier as AccessTier
 from ._registry import ForbiddenArgumentError as ForbiddenArgumentError
 from ._registry import ToolArgumentError as ToolArgumentError
 from ._registry import UnknownToolError as UnknownToolError
+from ._registry import client_error_text as client_error_text
 from ._registry import dispatch_tool as _registry_dispatch_tool
 from ._registry import safe_tool_error as safe_tool_error
 from ._registry import tool_pool_kind as tool_pool_kind

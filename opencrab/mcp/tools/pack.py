@@ -20,6 +20,7 @@ from typing import Any
 from opencrab.common.graph_identity import GraphReadCapabilityUnavailable, NodeIdentityConflict
 from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.common.text import slugify
+from opencrab.observability.error_origin import receipt_text
 from opencrab.pack.fork_remap import derive_text_id
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
@@ -37,7 +38,7 @@ from opencrab.pack.write_gate import (
     source_identity_conflict,
 )
 
-from ._registry import AccessTier, safe_tool_error, tool
+from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
 logger = logging.getLogger(__name__)
 
@@ -299,7 +300,7 @@ def _store_text_under_derived_id(
         logger.warning("_ingest_into_pack: derived id conflict for %s", source_id)
         return "conflict", False
     except ValueError as exc:
-        node_errors.append(f"{source_id} (evidence/TextUnit): {exc}")
+        node_errors.append(f"{source_id} (evidence/TextUnit): {client_error_text('_ingest_into_pack', exc)}")
         stores["evidence_node"] = f"error: {type(exc).__name__}"
         return "rejected", False
     except Exception as exc:  # noqa: BLE001 -- per-item report, as the text branch does
@@ -602,7 +603,7 @@ def _ingest_into_pack(
                 from_type = lookup(item_from_id) if lookup is not None else None
                 to_type = lookup(item_to_id) if lookup is not None else None
             except GraphReadCapabilityUnavailable as exc:
-                edge_errors.append(f"{item_from_id}->{item_to_id}: {exc}")
+                edge_errors.append(f"{item_from_id}->{item_to_id}: {receipt_text(exc)}")
                 continue
             if from_type is None or to_type is None:
                 edge_errors.append(
@@ -845,7 +846,7 @@ def _ingest_into_pack(
                     GraphSchemaMigrationRequired,
                     GraphWriteUnavailable,
                 ) as exc:
-                    node_errors.append(f"{source_id} (evidence/TextUnit): {exc}")
+                    node_errors.append(f"{source_id} (evidence/TextUnit): {client_error_text('_ingest_into_pack', exc)}")
                 else:
                     stores.update(write_result.get("stores", {}))
 
@@ -2360,7 +2361,7 @@ def pack_publish(pack_id: str, visibility: str) -> dict[str, Any]:
     try:
         pack = _set_visibility(ctx["sql"], principal, pack_id, visibility)
     except ValueError as exc:
-        return {"error": str(exc)}
+        return {"error": client_error_text("pack_publish", exc)}
     except PackNotFoundError:
         return {"error": "pack not found", "pack_id": pack_id}
     except PackForbiddenError:

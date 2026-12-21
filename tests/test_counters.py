@@ -3,7 +3,7 @@
 Covers:
   - unavailable store -> CountResult(status="unavailable")
   - Mongo timeout (ExecutionTimeout-shaped exc) -> status="timeout"
-  - Generic exception -> status="error" with detail
+  - Generic exception -> status="error" with the type name as detail (#895)
   - top-level owner_id only -> matched
   - nested properties.owner_id only -> matched (backward compatible)
   - documents iter (non-Mongo) fallback path
@@ -109,7 +109,8 @@ def test_count_user_nodes_timeout():
     result = _count_user_nodes(docs, "u1")
     assert result.status == "timeout"
     assert result.value == 0
-    assert result.detail == "too slow"
+    # #895: detail carries the exception type name only, never its message.
+    assert result.detail == "ExecutionTimeout"
 
 
 def test_count_user_nodes_generic_error():
@@ -118,7 +119,7 @@ def test_count_user_nodes_generic_error():
     )
     result = _count_user_nodes(docs, "u1")
     assert result.status == "error"
-    assert result.detail == "boom"
+    assert result.detail == "RuntimeError"
 
 
 def test_count_user_nodes_ok_via_mongo():
@@ -211,7 +212,7 @@ def test_safe_count_exception_classified_as_error():
 
     result = _safe_count(boom)
     assert result.status == "error"
-    assert result.detail == "nope"
+    assert result.detail == "RuntimeError"
 
 
 def test_safe_count_timeout_classified():

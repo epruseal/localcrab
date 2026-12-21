@@ -17,7 +17,7 @@ from opencrab.services import result_caps
 from opencrab.services.result_caps import _SOURCE_LOCATOR_VERSION
 from opencrab.stores._source_integrity import source_range_from_record
 
-from ._registry import AccessTier, safe_tool_error, tool
+from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
 logger = logging.getLogger(__name__)
 
@@ -583,7 +583,7 @@ def ontology_lever_simulate(
             pack_ids=sorted(_current_read_scope(ctx)),
         )
     except ValueError as exc:
-        return {"error": str(exc)}
+        return {"error": client_error_text("ontology_lever_simulate", exc)}
     except Exception as exc:
         logger.error("ontology_lever_simulate failed: %s", exc)
         return {"error": safe_tool_error("ontology_lever_simulate", exc)}

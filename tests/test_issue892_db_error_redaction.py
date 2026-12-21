@@ -603,16 +603,18 @@ def test_pg_server_log_probe():
 
 
 def test_log_safe_text_and_count_detail_redact_postgres_errors():
-    """미리 문자열로 만드는 자리. REST 사용량 집계의 ``detail``은 응답에 실린다."""
+    """미리 문자열로 만드는 자리. REST 사용량 집계의 ``detail``은 응답에 실린다.
+
+    #895: 그 ``detail``은 이제 예외 형 이름만 싣는다(``tests/test_issue895_rest_error_redaction.py``).
+    """
     import apps.api.main as api
 
     secret = _secret()
     exc = _pg_error(secret)
     assert secret not in db_errors.log_safe_text(exc)
     assert db_errors.log_safe_text(RuntimeError(secret)) == secret
-    detail = api._classify_count_exc(exc).to_dict()["detail"]
-    assert secret not in detail and "InvalidTextRepresentation" in detail
-    assert api._classify_count_exc(RuntimeError("plain")).to_dict()["detail"] == "plain"
+    assert api._classify_count_exc(exc).to_dict()["detail"] == "DataError"
+    assert api._classify_count_exc(RuntimeError("plain")).to_dict()["detail"] == "RuntimeError"
 
 
 def test_billing_failure_result_has_no_postgres_text(tmp_path, monkeypatch, records):

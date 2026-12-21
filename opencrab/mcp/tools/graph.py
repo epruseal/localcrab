@@ -19,7 +19,7 @@ from typing import Any
 
 from opencrab.common.graph_identity import NodeIdentityConflict
 
-from ._registry import AccessTier, safe_tool_error, tool
+from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
 logger = logging.getLogger(__name__)
 
@@ -185,7 +185,7 @@ def ontology_add_node(
         ctx["hybrid"].invalidate_bm25_cache()
         return result
     except (ValueError, NodeIdentityConflict) as exc:
-        return {"error": str(exc), "valid": False}
+        return {"error": client_error_text("ontology_add_node", exc), "valid": False}
     except PackNotFoundError:
         # #148: same wording/contract as pack_ingest (opencrab/mcp/tools/pack.py)
         # -- #143 invariant 7 folds "doesn't exist" and "someone else's
@@ -323,7 +323,7 @@ def ontology_add_edge(
         ctx["hybrid"].invalidate_bm25_cache()
         return result
     except ValueError as exc:
-        return {"error": str(exc), "valid": False}
+        return {"error": client_error_text("ontology_add_edge", exc), "valid": False}
     except PackNotFoundError:
         # #148: same wording/contract as pack_ingest (opencrab/mcp/tools/pack.py)
         # -- #143 invariant 7 folds "doesn't exist" and "someone else's

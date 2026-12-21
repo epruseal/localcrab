@@ -683,9 +683,11 @@ class Neo4jStore:
                     return None
                 label = record["lbl"]
                 if not is_valid_node_type_label(label):
+                    # #895: the stored value is not the caller's input. Callers copy
+                    # this text into responses, so it names the value's type only.
                     raise GraphReadCapabilityUnavailable(
                         f"lookup_node_type: matched node {node_id!r} has an invalid "
-                        f"node_type: {label!r}"
+                        f"node_type ({type(label).__name__})"
                     )
                 return label
         except (KeyError, TypeError, AttributeError, IndexError, ValueError, AssertionError):

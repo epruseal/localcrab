@@ -752,9 +752,11 @@ class _SqlGraphStoreBase(abc.ABC):
                 return None
             node_type = row[0]
             if not is_valid_node_type_label(node_type):
+                # #895: the stored value is not the caller's input. Callers copy this
+                # text into responses, so it names the value's type, not the value.
                 raise GraphReadCapabilityUnavailable(
                     f"lookup_node_type: matched node {node_id!r} has an invalid "
-                    f"node_type: {node_type!r}"
+                    f"node_type ({type(node_type).__name__})"
                 )
             return node_type
         except (KeyError, TypeError, AttributeError, IndexError, ValueError, AssertionError):
