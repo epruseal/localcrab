@@ -716,6 +716,16 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
     parsed = parse_batch(batch)
     if migration is not None and (loader_build is None or parsed.dry_run):
         raise _unavailable("migration requires an approved loader build")
+    from opencrab.versions import pg_delete
+
+    if pg_delete.applies(graph):
+        # #882: PostgreSQL은 판본을 설치한 저장소에서만 쓴다. 설치 판정과 저장소 결속은 ``pg_write``가 한다.
+        if migration is not None:
+            raise _unavailable("version migration needs the single SQLite store")
+        from opencrab.versions import pg_write
+
+        return pg_write.record(batch, graph=graph, docs=docs, vec=vec, sql=sql, principal=principal,
+                               channel=channel, hybrid=hybrid, loader_build=loader_build)
     shared = _shared_file(graph, docs, vec, sql)
     from opencrab.pack.write_gate import authorize
 

@@ -26,21 +26,27 @@ pytestmark = pytest.mark.skipif(not PG_URL, reason='OPENCRAB_PG_TEST_URL not set
 
 
 @pytest.mark.parametrize('options', [[], ['--fill-expected'], ['--dry-run']])
-def test_cli_load_refuses_before_claim(db, monkeypatch, tmp_path, options):  # noqa: F811
+def test_cli_load_writes_on_installed_store(db, monkeypatch, tmp_path, options):  # noqa: F811
+    """#882: by-pack 적재기 CLI가 판본을 설치한 PostgreSQL에 쓴다. 미리보기는 쓰지 않는다."""
     from opencrab import cli
 
     path = tmp_path / 'versions.jsonl'
-    line = loader_line(batch(law_item()), next_build(db))
+    build = next_build(db)
+    line = loader_line(batch(law_item()), build)
     path.write_text(json.dumps(line) + '\n', encoding='utf-8')
     stores = SimpleNamespace(graph=db.graph, vector=db.vec, doc=db.docs, sql=db.sql)
     monkeypatch.setattr(cli, '_versions_write_stores', lambda: stores)
     monkeypatch.setattr(cli, '_versions_principal', lambda: db.principal)
     before = db.snapshot()
     result = CliRunner().invoke(cli.main, ['versions', 'load', '--pack', PACK, '--input', str(path), *options])
-    assert result.exit_code == 1, result.output
+    assert result.exit_code == 0, result.output
     report = json.loads(result.stdout.strip().splitlines()[-1])
-    assert report['stopped']['error']['error'] == 'version_write_unavailable'
-    assert db.snapshot() == before
+    assert report['stopped'] is None, report
+    if '--dry-run' in options:
+        assert db.snapshot() == before
+    else:
+        assert db.q('SELECT count(*) FROM versions') == [(1,)]
+        assert db.q('SELECT build_id FROM version_loader_builds WHERE pack_id = :p', p=PACK) == [(build['id'],)]
 
 
 _OLD_VECTOR = '''
@@ -159,10 +165,10 @@ def test_revision_links_and_evidence(db, past):  # noqa: F811
         db.record(batch(law_item('law:A', body='corrected', expected={
             'epoch': a['epoch'], 'recorded_from_seq': a['seq']})))
         before = db.snapshot()
-        assert run(db, fork._fork_pg_versions)['error'] == 'version_fork_unresolved_reference'
+        assert run(db, fork.fork_pack)['error'] == 'version_fork_unresolved_reference'
         assert db.snapshot() == before
         return
-    result = run(db, fork._fork_pg_versions)
+    result = run(db, fork.fork_pack)
     assert result['status'] == 'ok', result
     pg_delete.delete(db.graph, db.docs, db.vec, db.sql, db.principal, PACK)
     assert db.q('SELECT e.to_id=s.source_id, e.to_id<>:old FROM graph_edges e '

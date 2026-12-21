@@ -6,6 +6,9 @@
 쓰는 모양으로 묶는다.
 
 판본 저장소가 아니면(5.4절) ``resolve``가 ``None``을 돌려주고 레그는 아무 조건도 받지 않는다.
+
+판본 저장소는 단일 SQLite 파일과 판본을 설치한 PostgreSQL 저장소다(#882). PostgreSQL에서는 판본 행이
+있는데 설치가 불완전하거나 네 저장소가 한 저장소로 묶이지 않으면 조건 없는 검색으로 돌아가지 않고 거부한다.
 """
 
 from __future__ import annotations
@@ -91,15 +94,42 @@ def _names(values: Iterable[str]) -> str:
     return ", ".join(_lit(v) for v in values)
 
 
-def revision_space_sql(expr: str, kind: str, spaces: Iterable[str]) -> str:
-    """5.5절. 개정본 행의 space는 개정본 노드의 ``space_id``다."""
+def _plain(name: str) -> str:
+    return name
+
+
+def revision_space_sql(expr: str, kind: str, spaces: Iterable[str], *, table: Any = _plain) -> str:
+    """5.5절. 개정본 행의 space는 개정본 노드의 ``space_id``다.
+
+    ``expr``는 바깥 질의의 표 별칭으로 한정한 열이다. 한정하지 않으면 하위 질의의 같은 이름 열을 가리킨다.
+    """
     names = _names(spaces)
     if kind == "source":
-        return (f"EXISTS (SELECT 1 FROM content_sources xs JOIN graph_nodes xn ON xn.node_id = xs.content_id "
-                f"WHERE xs.source_id = {expr} AND xn.space_id IN ({names}))")
+        return (f"EXISTS (SELECT 1 FROM {table('content_sources')} xs JOIN {table('graph_nodes')} xn "
+                f"ON xn.node_id = xs.content_id WHERE xs.source_id = {expr} AND xn.space_id IN ({names}))")
     if kind == "node":
-        return f"EXISTS (SELECT 1 FROM graph_nodes xn WHERE xn.node_id = {expr} AND xn.space_id IN ({names}))"
+        return (f"EXISTS (SELECT 1 FROM {table('graph_nodes')} xn WHERE xn.node_id = {expr} "
+                f"AND xn.space_id IN ({names}))")
     raise ValueError(f"unsupported row kind: {kind!r}")
+
+
+class PgStore:
+    """판본을 설치한 PostgreSQL 저장소 하나(#882). 판본 표는 그래프 스키마에 있다."""
+
+    def __init__(self, engine: Any, schema: str) -> None:
+        self.engine = engine
+        self.schema = schema
+
+    def table(self, name: str) -> str:
+        return f'"{self.schema}".{name}'
+
+    @contextlib.contextmanager
+    def snapshot(self) -> Iterator[Any]:
+        """읽기 전용 반복 읽기 트랜잭션 하나(판본 읽기와 같은 격리)."""
+        with self.engine.connect() as conn:
+            conn = conn.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
+            with conn.begin():
+                yield conn
 
 
 @dataclass(frozen=True)
@@ -120,6 +150,20 @@ class VersionScope:
     present: bool
     full_scope: tuple[str, ...]
     wsql: str = field(repr=False, default="")
+    pg: PgStore | None = field(repr=False, default=None)
+
+    # -- 방언 -------------------------------------------------------------
+    def table(self, name: str) -> str:
+        """판본 표와 그래프 표의 이름. PostgreSQL은 그래프 스키마로 한정한다."""
+        return self.pg.table(name) if self.pg is not None else name
+
+    def _sql(self, frag: str) -> str:
+        """바인드가 없는 리터럴 조각을 연결의 문장에 넣을 수 있게 한다.
+
+        PostgreSQL 문장은 SQLAlchemy ``text``로 실행한다. ``text``는 문자열 리터럴 안의 콜론도 바인드로 읽으므로
+        콜론을 이스케이프한다. SQLite 문장은 드라이버가 리터럴을 구분하므로 그대로 둔다.
+        """
+        return frag.replace(":", "\\:") if self.pg is not None else frag
 
     # -- 응답(8.1절) ------------------------------------------------------
     @property
@@ -150,8 +194,13 @@ class VersionScope:
         표식이 거짓이면 접두사 조건뿐이다. 참이면 5.2절 수용 조건 전체다.
         """
         if not self.present:
-            return f"(substr({expr}, 1, {_PREFIX_LEN}) <> {_lit(PREFIX)})"
-        return judge.acceptance_condition(expr, kind, b_param=_lit(int(self.b)), window_sql=self.wsql)
+            return self._sql(f"(substr({expr}, 1, {_PREFIX_LEN}) <> {_lit(PREFIX)})")
+        return self._sql(judge.acceptance_condition(expr, kind, b_param=_lit(int(self.b)), window_sql=self.wsql,
+                                                    table=self.table))
+
+    def space_sql(self, expr: str, kind: str, spaces: Iterable[str]) -> str:
+        """``revision_space_sql``의 이 저장소 형태."""
+        return self._sql(revision_space_sql(expr, kind, spaces, table=self.table))
 
     def keeps_without_versions(self, row_id: Any) -> bool:
         """표식이 거짓일 때 ``row_sql``의 접두사 조건과 같은 판정을 SQL 없이 한다(#842 M1).
@@ -161,23 +210,46 @@ class VersionScope:
         """
         return row_id is not None and not str(row_id).startswith(PREFIX)
 
-    def source_sql(self, expr: str, meta_space_sql: str | None, spaces: list[str] | None) -> str:
-        """원문 행(벡터, FTS)의 조건. 개정본이 아닌 행은 메타데이터 space, 개정본은 수용과 노드 space다."""
-        not_rev = f"substr({expr}, 1, {_PREFIX_LEN}) <> {_lit(PREFIX)}"
+    def general_sql(self, expr: str, meta_space_sql: str | None) -> str:
+        """개정본이 아닌 원문 행만 받는 조건. 메타데이터 space 조건(바인드 가능)은 그대로 붙인다."""
+        not_rev = self._sql(f"substr({expr}, 1, {_PREFIX_LEN}) <> {_lit(PREFIX)}")
         meta = f" AND ({meta_space_sql})" if meta_space_sql else ""
+        return f"({not_rev}{meta})"
+
+    def source_sql(self, expr: str, meta_space_sql: str | None, spaces: list[str] | None) -> str:
+        """원문 행(벡터, FTS)의 조건. 개정본이 아닌 행은 메타데이터 space, 개정본은 수용과 노드 space다.
+
+        ``expr``는 바깥 질의의 표 별칭으로 한정한 행 id 열이다(예: ``d.source_id``).
+        """
+        general = self.general_sql(expr, meta_space_sql)
         if not self.present:
-            return f"({not_rev}{meta})"
-        rev_space = f" AND {revision_space_sql(expr, 'source', spaces)}" if spaces else ""
-        return (f"(({not_rev}{meta}) OR (substr({expr}, 1, {_PREFIX_LEN}) = {_lit(PREFIX)} AND "
-                f"{self.row_sql(expr, 'source')}{rev_space}))")
+            return general
+        rev_space = f" AND {self.space_sql(expr, 'source', spaces)}" if spaces else ""
+        is_rev = self._sql(f"substr({expr}, 1, {_PREFIX_LEN}) = {_lit(PREFIX)}")
+        return f"({general} OR ({is_rev} AND {self.row_sql(expr, 'source')}{rev_space}))"
 
     def check_epoch(self, conn: Any) -> None:
         """레그 스냅숏의 기록선을 해석한 값과 비교한다(13절). 표식이 거짓이면 읽지 않는다."""
         if not self.present:
             return
-        row = conn.execute("SELECT epoch FROM record_clock WHERE id = 1").fetchone()
+        sql = f"SELECT epoch FROM {self.table('record_clock')} WHERE id = 1"
+        if self.pg is not None:
+            from sqlalchemy import text
+
+            row = conn.execute(text(sql)).fetchone()
+        else:
+            row = conn.execute(sql).fetchone()
         if row is None or str(row[0]) != self.epoch:
             raise VersionEpochMismatchError()
+
+    @contextlib.contextmanager
+    def pg_snapshot(self) -> Iterator[Any]:
+        """PostgreSQL 레그의 읽기 스냅숏(13절). 기록선을 확인한 연결을 낸다. 레그 질의는 이 연결에서 돈다."""
+        if self.pg is None:
+            raise RuntimeError("pg_snapshot needs a PostgreSQL version store")
+        with self.pg.snapshot() as conn:
+            self.check_epoch(conn)
+            yield conn
 
     def source_judge(self, packs: Iterable[str], spaces: list[str] | None) -> SourceJudge:
         return SourceJudge(self, sorted(set(packs)), list(spaces) if spaces else None)
@@ -188,6 +260,13 @@ class VersionScope:
         ids = sorted({s for s in source_ids if is_revision(s)})
         if not ids:
             return {}
+        if self.pg is not None:
+            from sqlalchemy import text
+
+            with self.pg.snapshot() as pconn:
+                rows = pconn.execute(text(f"SELECT source_id, content_id FROM {self.table('content_sources')} "
+                                          "WHERE source_id = ANY(:ids)"), {"ids": ids}).fetchall()
+            return {str(s): str(c) for s, c in rows}
         conn = self.shared.connection()
         rows = conn.execute("SELECT source_id, content_id FROM content_sources "
                             "WHERE source_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)).fetchall()
@@ -203,10 +282,18 @@ class VersionScope:
 
     # -- 읽기 문맥 -------------------------------------------------------
     @contextlib.contextmanager
-    def _reader(self, packs: Iterable[str]) -> Iterator[read.Ctx]:
+    def _snapshot_reader(self) -> Iterator[read_tx.Reader]:
+        if self.pg is not None:
+            with self.pg_snapshot() as conn:
+                yield read_tx.PgReader(self.graph, conn)
+            return
         with self.shared.read_transaction() as conn:
             self.check_epoch(conn)
-            r = read_tx.SqliteReader(self.graph, conn)
+            yield read_tx.SqliteReader(self.graph, conn)
+
+    @contextlib.contextmanager
+    def _reader(self, packs: Iterable[str]) -> Iterator[read.Ctx]:
+        with self._snapshot_reader() as r:
             ctx = read.Ctx(r, Request(args={}, limit=1), {}, self.epoch, self.b, self.known_at,
                            self.known_at_source, self.query_us, sorted(set(packs), key=judge.utf8), "")
             ctx.window = dict(self.window)
@@ -284,7 +371,6 @@ class VersionScope:
         if not anchors or not self.present or not packs:
             return results, arrivals
         with self._reader(packs) as ctx:
-            conn = ctx.reader.conn  # type: ignore[attr-defined]
             for anchor in anchors:
                 rec = self._state_of(ctx, anchor)
                 if rec is None:
@@ -293,9 +379,9 @@ class VersionScope:
                 emitted: set[str] = set()
                 for _key, edge in read._edge_rows(ctx, rec):
                     to_id = edge["to_id"]
-                    if edge["arrival"] == "revision" and not self._accepts_node(conn, to_id):
+                    if edge["arrival"] == "revision" and not self._accepts_node(ctx.reader, to_id):
                         continue
-                    node = self._node(conn, to_id, packs, spaces)
+                    node = self._node(ctx.reader, to_id, packs, spaces)
                     if node is None:
                         continue
                     if edge["arrival"] == "logical_target":
@@ -310,12 +396,13 @@ class VersionScope:
                                      judge.utf8(a["arrival_jurisdiction"] or "")))
         return results, arrivals
 
-    def _accepts_node(self, conn: Any, node_id: str) -> bool:
-        return conn.execute(f"SELECT 1 WHERE {self.row_sql(':nid', 'node')}", {"nid": node_id}).fetchone() is not None
+    def _accepts_node(self, reader: read_tx.Reader, node_id: str) -> bool:
+        return reader.one("search:accept", f"SELECT 1 WHERE {self.row_sql(_lit(node_id), 'node')}") is not None
 
-    def _node(self, conn: Any, node_id: str, packs: list[str], spaces: list[str] | None) -> tuple[str, dict] | None:
-        sql, params = self.graph.scoped_node_query(node_id, sorted(set(packs)), safe=True)
-        row = conn.execute(sql, params).fetchone()
+    def _node(self, reader: read_tx.Reader, node_id: str, packs: list[str],
+              spaces: list[str] | None) -> tuple[str, dict] | None:
+        sql, params = self.graph.scoped_node_query(node_id, sorted(set(packs)), safe=self.pg is None)
+        row = reader.one("search:node", sql, params)
         if row is None:
             return None
         if spaces and row[2] not in spaces:
@@ -345,7 +432,7 @@ class SourceJudge:
         self.decided: dict[str, bool] = {}
         self.complete = False
         self._conn: Any = None
-        self.calls = {"rows": 0, "set": 0}
+        self.calls = {"rows": 0, "set": 0, "exact": 0}
 
     def bind(self, conn: Any) -> None:
         self._conn = conn
@@ -356,8 +443,25 @@ class SourceJudge:
     def _cond(self, expr: str) -> str:
         cond = self.scope.row_sql(expr, "source")
         if self.spaces:
-            cond += " AND " + revision_space_sql(expr, "source", self.spaces)
+            cond += " AND " + self.scope.space_sql(expr, "source", self.spaces)
         return cond
+
+    def general_sql(self, expr: str, meta_space_sql: str | None) -> str:
+        """개정본이 아닌 행의 조건(PostgreSQL 벡터 레그의 색인 후보)."""
+        return self.scope.general_sql(expr, meta_space_sql)
+
+    def accepted_sql(self) -> str:
+        """범위의 수용 개정본 원문 id 질의(5.3절 집합 형태). space가 있으면 개정본 노드 space로 거른다.
+
+        PostgreSQL 벡터 레그가 개정본 후보를 이 집합으로 제한한 정확 순위로 고른다(#882).
+        """
+        pack_cond = f"cv.pack_id IN ({_names(self.packs)})" if self.packs else "1 = 0"
+        sql = judge.accepted_ids_query(b_param=_lit(int(self.scope.b)), window_sql=self.scope.wsql,
+                                       pack_condition=pack_cond, table=self.scope.table)
+        if self.spaces:
+            sql = (f"SELECT a.source_id FROM ({sql}) a WHERE "
+                   + revision_space_sql("a.source_id", "source", self.spaces, table=self.scope.table))
+        return self.scope._sql(sql)
 
     def prefetch(self, ids: Iterable[Any]) -> None:
         """개정본 원문 id 묶음의 판정을 행 조건으로 한 번에 구한다."""
@@ -451,6 +555,15 @@ def _resolve_snapshot(shared: Any) -> Iterator[Any]:
             conn.execute("ROLLBACK")
 
 
+def _pg_store(graph: Any) -> PgStore | None:
+    """그래프가 실제 PostgreSQL 그래프 저장소면 그 엔진과 스키마다. 판본 표는 그래프 스키마에 있다."""
+    from opencrab.stores.pg_graph_store import PGGraphStore
+
+    if not isinstance(graph, PGGraphStore) or getattr(graph, "_engine", None) is None:
+        return None
+    return PgStore(graph._engine, graph._schema)
+
+
 def resolve(*, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterable[str],
             args: Mapping[str, Any]) -> VersionScope | None:
     """호출의 좌표를 한 번 해석한다(5.1절). 판본 저장소가 아니면 ``None``이다(5.4절).
@@ -461,8 +574,7 @@ def resolve(*, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterable[s
     args = dict(args)
     shared = read_tx._single_shared(graph, docs, vec, sql)
     if shared is None:
-        _unavailable(args)
-        return None
+        return _resolve_pg(graph=graph, docs=docs, vec=vec, sql=sql, full_scope=full_scope, args=args)
     probe = shared.connection().execute(
         "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'record_clock'").fetchone()
     if probe is None:
@@ -472,21 +584,111 @@ def resolve(*, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterable[s
         if vschema.schema_state(conn) != vschema.VersionSchemaState.INSTALLED:
             _unavailable(args)
             return None
-        r = read_tx.SqliteReader(graph, conn)
-        started = coords.now_us()
-        epoch, h, h_us = read._clock(r)
-        b, known_at, source = read._resolve_known(r, args, epoch, h, max(started, h_us))
-        packs = sorted(set(full_scope), key=judge.utf8)
-        ctx = read.Ctx(r, Request(args={}, limit=1), args, epoch, b, known_at, source, started, packs, "")
-        ctx.params = {"b": b}
-        if packs:
-            read._scope_sql(ctx)
-        read._as_of_coords(ctx)
-        present = False
-        if packs:
-            row = r.one("search:present", "SELECT 1 FROM versions v WHERE v.first_recorded_seq <= :b AND "
-                        + read._scope_sql(ctx, source_keys=False, logical_ids=False) + " LIMIT 1", ctx.p())
-            present = row is not None
-    window = dict(ctx.window or {})
-    return VersionScope(shared, graph, args, epoch, b, known_at, source, started, ctx.valid_at, window,
-                        ctx.tzdata_version, present, tuple(packs), wsql=window_sql(window))
+        coords_ = _coordinates(read_tx.SqliteReader(graph, conn), args, full_scope)
+    return _scope(shared, graph, args, coords_, None)
+
+
+def _resolve_pg(*, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterable[str],
+                args: dict[str, Any]) -> VersionScope | None:
+    """단일 SQLite가 아닌 배치의 좌표 해석(#882).
+
+    판본 저장소는 판본을 설치했고, 네 저장소가 한 PostgreSQL 저장소이며, 판본 쓰기와 같은 배치 판정
+    (``pg_write.layout_error``)을 통과한 배치다. 그 밖의 배치는 PostgreSQL 저장소들이 쓰는 스키마에 판본 행이
+    없으면 판본 저장소가 아니다(H-T11, 기존 ``vrev:`` 일반 행 호환). 판본 행이 있으면 조건 없는 검색으로
+    돌아가지 않고 ``version_read_unavailable``로 거부한다.
+    """
+    from opencrab.versions import pg_schema, pg_write
+
+    pg = _pg_store(graph)
+    if pg is not None and pg_write.same_store(graph, docs, vec, sql):
+        with pg.snapshot() as conn:
+            if (pg_schema.tables_present(conn, pg.schema)
+                    and pg_write.layout_error(conn, pg.schema, vec._table) is None):
+                coords_ = _coordinates(read_tx.PgReader(graph, conn), args, full_scope)
+                return _scope(None, graph, args, coords_, pg)
+    if _pg_version_data(graph, docs, vec, sql):
+        raise ReadError(read_tx.UNAVAILABLE,
+                        "this store has version rows, but its version schema, layout or vector protection is "
+                        "incomplete, or its stores are not one PostgreSQL schema")
+    _unavailable(args)
+    return None
+
+
+# 판본 데이터를 담는 표. 기록 시계와 순번 0 행은 설치만으로 생기므로 뺀다.
+_VERSION_DATA = tuple(t for t in vschema.TABLES if t not in ("record_tx", "record_clock"))
+
+
+def _pg_version_data(graph: Any, docs: Any, vec: Any, sql: Any) -> bool:
+    """PostgreSQL 저장소들이 실제로 쓰는 스키마에 판본 행이 하나라도 있는가(#882).
+
+    그래프와 문서 저장소는 설정한 스키마를, 벡터와 등록부 저장소는 자기 연결의 검색 경로가 고르는 표의 스키마를
+    본다. 엔진마다 한 연결로 조사한다. 연결할 수 없는 엔진은 행을 내지 못하므로 건너뛴다.
+    """
+    from sqlalchemy import text
+    from sqlalchemy.exc import OperationalError
+
+    from opencrab.stores.pg_doc_store import PgDocStore
+    from opencrab.stores.pg_graph_store import PGGraphStore
+
+    probes: dict[int, tuple[Any, set[str], list[str]]] = {}
+
+    def add(engine: Any, schema: str | None = None, table: str | None = None) -> None:
+        if getattr(getattr(engine, "dialect", None), "name", None) != "postgresql":
+            return
+        _engine, schemas, tables = probes.setdefault(id(engine), (engine, set(), []))
+        if schema is not None:
+            schemas.add(schema)
+        if table is not None:
+            tables.append(table)
+
+    for store in (graph, docs):
+        if isinstance(store, (PGGraphStore, PgDocStore)):
+            add(getattr(store, "_engine", None), schema=store._schema)
+    # 벡터 저장소는 SQLAlchemy PostgreSQL 엔진과 표 이름을 가진 저장소만 본다.
+    add(getattr(vec, "_engine", None), table=getattr(vec, "_table", None))
+    add(getattr(sql, "_engine", None), table="packs")
+    for engine, schemas, tables in probes.values():
+        try:
+            with engine.connect() as conn:
+                for table in tables:
+                    found = conn.execute(text(
+                        "SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE c.oid = to_regclass(:t)"), {"t": table}).scalar()
+                    if found is not None:
+                        schemas.add(found)
+                rels = conn.execute(text(
+                    "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ANY(:s) "
+                    "AND c.relkind IN ('r', 'p') AND c.relname = ANY(:t)"),
+                    {"s": sorted(schemas), "t": list(_VERSION_DATA)}).scalars().all()
+                if rels and conn.execute(text(" UNION ALL ".join(
+                        f"(SELECT 1 FROM {rel} LIMIT 1)" for rel in rels))).first() is not None:  # noqa: S608
+                    return True
+        except OperationalError:
+            continue
+    return False
+
+
+def _coordinates(r: read_tx.Reader, args: dict[str, Any], full_scope: Iterable[str]) -> tuple[Any, ...]:
+    started = coords.now_us()
+    epoch, h, h_us = read._clock(r)
+    b, known_at, source = read._resolve_known(r, args, epoch, h, max(started, h_us))
+    packs = sorted(set(full_scope), key=judge.utf8)
+    ctx = read.Ctx(r, Request(args={}, limit=1), args, epoch, b, known_at, source, started, packs, "")
+    ctx.params = {"b": b}
+    if packs:
+        read._scope_sql(ctx)
+    read._as_of_coords(ctx)
+    present = False
+    if packs:
+        row = r.one("search:present", f"SELECT 1 FROM {r.table('versions')} v WHERE v.first_recorded_seq <= :b AND "
+                    + read._scope_sql(ctx, source_keys=False, logical_ids=False) + " LIMIT 1", ctx.p())
+        present = row is not None
+    return epoch, b, known_at, source, started, ctx.valid_at, dict(ctx.window or {}), ctx.tzdata_version, \
+        present, tuple(packs)
+
+
+def _scope(shared: Any, graph: Any, args: dict[str, Any], c: tuple[Any, ...], pg: PgStore | None) -> VersionScope:
+    epoch, b, known_at, source, started, valid_at, window, tzdata, present, packs = c
+    return VersionScope(shared, graph, args, epoch, b, known_at, source, started, valid_at, window,
+                        tzdata, present, packs, wsql=window_sql(window), pg=pg)

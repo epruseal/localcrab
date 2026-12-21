@@ -40,7 +40,7 @@ LocalCrab은 `STORAGE_MODE` 환경변수로 네 가지 백엔드를 선택한다
 `pg` 모드는 `is_local=False`(별도 분기 — `local`/`kuzu`의 SQLite 변형이 아니다).
 네 저장소는 factory가 `POSTGRES_URL`별로 만든 SQLAlchemy 엔진과 연결 풀을 공유한다(`_get_pg_engine`). 설치는 `pip install ".[pg]"`로 한다. 벡터 구성은 [pgvector 절](./vector-backends.md)을 참조한다.
 
-판본 표는 저장소를 열 때 만들지 않는다. [판본 설치](./migrations.md#12-postgresql-판본-설치와-복원)가 `public` 스키마에 기록선, 판본 표, 삭제 표식, 보호 트리거를 만든다. `record_clock` 한 행과 `record_tx` 순번 0 행이 있어야 한다. `versions verify`는 실제 표와 색인, 함수, 트리거를 기대 정의와 대조한다. 설치만으로 PostgreSQL 판본 쓰기와 시점 혼합 검색을 열지는 않는다.
+판본 표는 저장소를 열 때 만들지 않는다. [판본 설치](./migrations.md#12-postgresql-판본-설치와-복원)가 `public` 스키마에 기록선, 판본 표, 삭제 표식, 보호 트리거를 만든다. `record_clock` 한 행과 `record_tx` 순번 0 행이 있어야 한다. `versions verify`는 실제 표와 색인, 함수, 트리거를 기대 정의와 대조한다. 설치한 저장소에서는 공개 입구의 판본 쓰기, 판본 팩 fork, 시점 혼합 검색이 열린다(#882). 네 저장소가 같은 엔진과 스키마일 때만 판본 저장소로 본다.
 
 **운영 권장 구성**: 기본은 `local` — 4스토어(graph/doc/sql/vector)를 SQLite 단일
 규율로 통일해 백업(디렉터리 1개 파일 복사)·정합성 관리 대상을 1개로 줄인다.
@@ -1212,9 +1212,15 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   `valid_window`)을 받아 같은 `normalize_args`와 `resolve`를 부른다. REST는 요청 본문 필드,
   CLI는 `--valid-at`, `--known-at`, `--known-seq`, `--epoch`, `--valid-window`다(시간 인자는
   #868). 그래서 같은 좌표에서 같은 판본을 고르고 오류 이름도 같다.
-- 판본 저장소: 단일 SQLite 파일이고 판본 스키마 상태가 `installed`인 배치다. 그 밖의
-  배치는 레그에 조건을 주지 않는다. 응답은 지금과 같고, 시간 인자와 재현 인자는
+- 판본 저장소: 판본 스키마 상태가 `installed`인 단일 SQLite 파일, 또는 판본을 설치했고
+  네 저장소가 한 PostgreSQL 스키마인 배치다(#882). PostgreSQL 배치는 판본 쓰기와 같은
+  배치 판정(`pg_write.layout_error`)을 통과해야 한다. 등록부와 벡터 표가 그래프 스키마에서
+  보이고, 설치가 완전하고, 벡터 표의 보호 트리거가 기대와 같아야 한다. 그 밖의 배치는
+  레그에 조건을 주지 않는다. 응답은 지금과 같고, 시간 인자와 재현 인자는
   `version_read_unavailable`이다. 판본 표가 없는 파일은 `sqlite_master` 한 건 조회로 끝난다.
+- PostgreSQL 거부: 판본 저장소가 아닌데 PostgreSQL 저장소들이 쓰는 스키마에 판본 행이
+  있으면 시간 인자가 없어도 `version_read_unavailable`이다. 조건 없는 검색으로 돌아가면
+  만료와 미래 판본이 나오기 때문이다. 판본 행이 없으면 판본 저장소가 아니다(H-T11).
 - 좌표 해석: 입구가 팩 선택과 레그 전에 읽기 트랜잭션 하나에서 한 번 해석한다
   (`resolve`). 결과는 기록선 `epoch`, 순번 경계 `B`, 시간대별 유효 구간, 범위의 판본
   존재 표식이다. 표식이 거짓이면 레그 조건은 접두사 조건(`vrev:` 행 제외)뿐이다. 벡터
@@ -1223,12 +1229,18 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 - 수용 조건: 판정 모듈(`judge`)의 SQL 형태를 바인드 없는 리터럴 조각으로 바꿔 각 레그의
   `WHERE`, 곧 상위 `k` 앞에 넣는다. 그래서 만료와 미래 판본이 질의에 더 가까워도 현재
   판본을 잃지 않는다. 점수 통계는 수용 여부와 무관하다.
-  - 벡터: 잘린 KNN의 행 판정, 정확 대체(#739)와 ANN 범위 후보의 수용 원문 집합. 판정은
-    레그 스냅숏 안에서 끝낸다. 재시도 경로도 같은 판정을 받는다. 판본 KNN 크기 배수(M3)는
-    팩별 정확 경로에만 쓴다. 팩 수가 상한을 넘는 경로는 판본 없는 호출과 같은 KNN 크기와
-    ANN 후보 예산을 쓴다. ANN 1단계가 놓친 행은 되찾지 못하는 근사(#705)는 그대로다.
+  - 벡터(SQLite): 잘린 KNN의 행 판정, 정확 대체(#739)와 ANN 범위 후보의 수용 원문 집합.
+    판정은 레그 스냅숏 안에서 끝낸다. 재시도 경로도 같은 판정을 받는다. 판본 KNN 크기
+    배수(M3)는 팩별 정확 경로에만 쓴다. 팩 수가 상한을 넘는 경로는 판본 없는 호출과 같은
+    KNN 크기와 ANN 후보 예산을 쓴다. ANN 1단계가 놓친 행은 되찾지 못하는 근사(#705)는
+    그대로다.
+  - 벡터(PostgreSQL, #882): 두 후보를 한 읽기 스냅숏에서 만들어 거리로 합친다. 일반 행은
+    HNSW 질의이고 pgvector 0.8 이상이면 반복 색인 탐색을 켠다. 결과가 `n`개보다 적으면 같은
+    조건의 정확 순위로 바꾼다. 개정본은 수용 원문 집합으로 제한한 정확 순위다. 벡터 표는
+    그래프 스키마로 한정한다.
   - 노드 BM25(DB 색인): 전체 계산과 가지치기의 후보 조건. 메모리 경로는 개정본 적중을
-    자르기 전에 빼고, 범위에 판본이 있으면 레그 저하 경고를 하나 더한다.
+    자르기 전에 빼고, 범위에 판본이 있으면 레그 저하 경고를 하나 더한다. PostgreSQL 문서
+    저장소에는 DB 노드 색인이 없으므로 늘 메모리 경로다.
   - 원문 FTS, 노드 키워드 검색(REST 대체 검색), 자동 팩 선택 탐침도 같은 조건을 쓴다.
 - space: 개정본 행의 space는 개정본 노드의 `space_id`다. 원문 메타데이터의 `space`가 아니다.
 - 그래프: 개정본 앵커는 내용 엣지를 한 단계 확장한다. 고정 참조 도착은 수용 조건을
@@ -1251,4 +1263,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 .venv/bin/pytest tests/test_versioned_search_legs.py tests/test_versioned_search_response.py \
   tests/test_versioned_search_window.py tests/test_versioned_search_graph.py \
   tests/test_versioned_search_compat.py tests/test_versions_read_judge_sql.py -q
+
+# PostgreSQL 배치(H-T15). OPENCRAB_PG_TEST_URL이 있을 때 돈다
+.venv/bin/pytest tests/test_versioned_search_pg.py tests/test_versions_write_pg.py \
+  tests/test_versions_fork_pg.py -q
 ```

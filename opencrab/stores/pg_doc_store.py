@@ -297,9 +297,16 @@ class PgDocStore(_SqlDocStoreBase):
         include_unpackaged: bool = False,
         limit: int = 20,
         spaces: list[str] | None = None,
+        version: Any = None,
     ) -> list[dict[str, Any]]:
         """``spaces`` (issue #52): strict space-membership filter pushed into
         the WHERE clause (``metadata->>'space' IN (...)``) ahead of LIMIT.
+
+        VERSIONS (#882, #810 6.4): ``version`` is the call's ``VersionScope``
+        or None. With it the space condition is the scope's source row
+        condition on the outer row id ``d.source_id``, in BOTH query branches
+        ahead of ``LIMIT``. The query then runs in the scope's read snapshot,
+        after the record line check.
 
         PACK FILTER (issue #147 §3.6, rewritten from a Python post-filter to
         SQL -- mirrors ``LocalSQLDocStore.keyword_search``'s identical
@@ -364,18 +371,23 @@ class PgDocStore(_SqlDocStoreBase):
 
         space_where = ""
         space_params: dict[str, Any] = {}
+        meta_space = None
         if spaces:
             placeholders = ", ".join(f":sp{i}" for i in range(len(spaces)))
-            space_where = f" AND metadata->>'space' IN ({placeholders})"
+            meta_space = f"d.metadata->>'space' IN ({placeholders})"
+            space_where = f" AND {meta_space}"
             space_params = {f"sp{i}": s for i, s in enumerate(spaces)}
+        if version is not None:
+            space_where = f" AND {version.source_sql('d.source_id', meta_space, spaces)}"
 
-        pack_expr = self._dialect.json_truthy_text("metadata", "pack_id")
+        pack_expr = self._dialect.json_truthy_text("d.metadata", "pack_id")
         pack_frag, transform = self._dialect.in_string_array(pack_expr, ":packs")
         pack_params = {"packs": transform(sorted(set(pack_ids)))}
 
-        with self._conn() as conn:
+        snapshot = version.pg_snapshot() if version is not None else self._conn()
+        with snapshot as conn:
             if short_token:
-                conditions = " OR ".join(f"text ILIKE :t{i}" for i in range(len(toks)))
+                conditions = " OR ".join(f"d.text ILIKE :t{i}" for i in range(len(toks)))
                 params: dict[str, Any] = {
                     f"t{i}": f"%{t}%" for i, t in enumerate(toks)
                 }
@@ -383,8 +395,8 @@ class PgDocStore(_SqlDocStoreBase):
                 rows = conn.execute(
                     self._text(
                         f"""
-                        SELECT source_id, text, metadata, similarity(text, :qraw) AS rank
-                        FROM {table}
+                        SELECT d.source_id, d.text, d.metadata, similarity(d.text, :qraw) AS rank
+                        FROM {table} d
                         WHERE ({conditions}){space_where} AND {pack_frag}
                         ORDER BY rank DESC
                         LIMIT :lim
@@ -396,10 +408,10 @@ class PgDocStore(_SqlDocStoreBase):
                 rows = conn.execute(
                     self._text(
                         f"""
-                        SELECT source_id, text, metadata,
-                               ts_rank(to_tsvector('simple', text), plainto_tsquery('simple', :q)) AS rank
-                        FROM {table}
-                        WHERE to_tsvector('simple', text) @@ plainto_tsquery('simple', :q){space_where} AND {pack_frag}
+                        SELECT d.source_id, d.text, d.metadata,
+                               ts_rank(to_tsvector('simple', d.text), plainto_tsquery('simple', :q)) AS rank
+                        FROM {table} d
+                        WHERE to_tsvector('simple', d.text) @@ plainto_tsquery('simple', :q){space_where} AND {pack_frag}
                         ORDER BY rank DESC
                         LIMIT :lim
                         """

@@ -1,6 +1,6 @@
-"""PostgreSQL 판본 기록의 내부 작업 단위(#847).
+"""PostgreSQL 판본 기록의 작업 단위(#847, #882).
 
-공개 입구는 검색의 시점 판정이 준비될 때까지 이 모듈을 호출하지 않는다.
+공개 입구(``write.record_versions``)는 판본을 설치한 PostgreSQL 저장소에서 이 모듈의 ``record``를 부른다.
 공유 저장소를 바꾸지 않고 호출마다 네 사본을 같은 연결에 묶는다.
 """
 
@@ -39,7 +39,11 @@ class Statements:
             self.conn.exec_driver_sql(sql.replace('?', '%s'), rows)
 
 
-def stores_for_call(graph: Any, docs: Any, vec: Any, sql: Any) -> write._Stores:
+def same_store(graph: Any, docs: Any, vec: Any, sql: Any) -> bool:
+    """네 저장소가 한 PostgreSQL 저장소인가. 같은 엔진이고 그래프와 문서가 같은 스키마다.
+
+    판본 쓰기와 판본 검색이 같은 판정을 쓴다(#882). 사용 가능 여부는 보지 않는다.
+    """
     from opencrab.stores.pg_doc_store import PgDocStore
     from opencrab.stores.pg_graph_store import PGGraphStore
     from opencrab.stores.pg_vector_store import PgVectorStore
@@ -47,8 +51,16 @@ def stores_for_call(graph: Any, docs: Any, vec: Any, sql: Any) -> write._Stores:
 
     stores = graph, docs, vec, sql
     types = PGGraphStore, PgDocStore, PgVectorStore, SQLStore
-    if (not all(isinstance(s, t) and s.available for s, t in zip(stores, types, strict=True))
-            or any(s._engine is not graph._engine for s in stores) or graph._schema != docs._schema):
+    if not all(isinstance(s, t) for s, t in zip(stores, types, strict=True)):
+        return False
+    engine = getattr(graph, '_engine', None)
+    return (engine is not None and all(getattr(s, '_engine', None) is engine for s in stores)
+            and graph._schema == docs._schema)
+
+
+def stores_for_call(graph: Any, docs: Any, vec: Any, sql: Any) -> write._Stores:
+    stores = graph, docs, vec, sql
+    if not same_store(*stores) or not all(s.available for s in stores):
         raise write._unavailable('version writes need one PostgreSQL store')
     try:
         unit = common_pg_uow(*stores)
@@ -65,22 +77,34 @@ def stores_for_call(graph: Any, docs: Any, vec: Any, sql: Any) -> write._Stores:
     return bound
 
 
-def require_layout(conn: Any, stores: write._Stores) -> None:
-    """원래 연결이 보는 등록부와 벡터 표가 그래프와 같은 스키마인지 확인한다."""
-    schema = stores.graph._schema
-    table = pg_schema.require_ident(stores.vec._table).lower()
+def layout_error(conn: Any, schema: str, vector_table: str) -> str | None:
+    """판본 배치가 쓰기와 읽기에 맞는지 판정한다. 맞으면 ``None``, 아니면 이유다(#882).
+
+    원래 연결이 보는 등록부와 벡터 표가 그래프와 같은 스키마여야 한다. 판본 설치가 완전하고 벡터 표의 열과
+    보호 트리거가 기대와 같아야 한다. 판정 뒤 이 트랜잭션의 검색 경로는 저장소 스키마다.
+    """
+    table = pg_schema.require_ident(vector_table).lower()
     names = ['packs', 'ontology_nodes', 'ontology_edges', table]
     visible = conn.execute(text(
         'SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace '
         'WHERE n.nspname=:schema AND c.relname=ANY(:names) AND pg_table_is_visible(c.oid)'),
         {'schema': schema, 'names': names}).scalar_one()
     if visible != len(names):
-        raise write._unavailable('PostgreSQL registry and vector tables must share the graph schema')
+        return 'PostgreSQL registry and vector tables must share the graph schema'
     pg_schema.bind_path(conn, schema)
     if not pg_schema.installed(conn, schema):
-        raise write._unavailable('version schema is absent or incomplete')
+        return 'version schema is absent or incomplete'
     if not (admin_pg._vector_columns_ok(conn, schema, table) and pg_schema.vector_protected(conn, schema, table)):
-        raise write._unavailable('version vector table is not protected')
+        return 'version vector table is not protected'
+    return None
+
+
+def require_layout(conn: Any, stores: write._Stores) -> None:
+    """원래 연결이 보는 등록부와 벡터 표가 그래프와 같은 스키마인지 확인한다."""
+    schema = stores.graph._schema
+    problem = layout_error(conn, schema, stores.vec._table)
+    if problem is not None:
+        raise write._unavailable(problem)
     # 별도 스키마에 설치한 pgvector의 vector 타입도 캐스트에서 해석되어야 한다.
     extension = admin_pg._vector_schema(conn)
     if extension and extension != schema:
@@ -157,7 +181,7 @@ def trigger_name(exc: BaseException) -> str | None:
 
 def record(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any,
            channel: str, hybrid: Any = None, loader_build: LoaderBuild | None = None) -> dict[str, Any]:
-    """내부에서만 판본 한 묶음을 기록한다. 요청자가 고르는 공개 분기가 아니다."""
+    """판본 한 묶음을 기록한다. 공개 입구는 ``write.record_versions``를 거쳐 여기 온다."""
     if channel not in write.CHANNELS or (loader_build is not None and channel != 'loader'):
         raise ValueError('invalid version write channel')
     parsed = parse_batch(batch)

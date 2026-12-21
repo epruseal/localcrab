@@ -193,10 +193,12 @@ def run_fork(db):
                               principal=principal, src_pack_id=PACK, new_pack_id='copy')
 
 
-def test_fork_rejects_before_reservation(populated):
+def test_fork_copies_versions_after_install(populated):
+    """#882: 판본을 설치한 PostgreSQL의 공개 fork는 현재 판본을 복사한다."""
     db = populated
-    assert run_fork(db)['error'] == 'version_fork_unsupported'
-    assert not db.q("SELECT 1 FROM packs WHERE pack_id='copy'")
+    result = run_fork(db)
+    assert result.get('status') == 'ok', result
+    assert db.q("SELECT count(*) FROM logical_targets WHERE pack_id='copy'") == [(1,)]
 
 
 def test_fork_snapshot(env, tmp_path, monkeypatch):

@@ -78,6 +78,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/stores/pg_vector_store.py', 'delete', 'vector_sql'): ('89bb7d23e4439e6c', 'checked: _pg_connection이 삭제 전에 판본 보호 트리거를 확인한다.'),
     ('opencrab/stores/pg_vector_store.py', 'import_vectors', 'vector_sql'): ('ff556e037a1d5f1a', 'checked: _pg_connection이 반입 전에 판본 보호 트리거를 확인한다.'),
     ('opencrab/stores/pg_vector_store.py', 'query', 'vector_sql'): ('1d3ecb63f6349e4e', 'untouched: 검색 설정을 바꾸고 벡터를 읽는다.'),
+    ('opencrab/stores/pg_vector_store.py', '_version_query', 'vector_sql'): ('6ec27af6fbba43ad', 'untouched: 판본 검색의 읽기 전용 스냅숏에서 검색 설정을 바꾸고 벡터를 읽는다(#882).'),
     ('opencrab/stores/pg_vector_store.py', 'reset_collection', 'vector_sql'): ('e364d98c2276eef8', 'checked: _pg_connection이 전체 삭제 전에 판본 보호 트리거를 확인한다.'),
     ('opencrab/stores/sqlite_vec_store.py', '_ann_cache_fresh', 'vector_sql'): ('8415d69bd6c6d1c0', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/sqlite_vec_store.py', '_ann_layout', 'vector_sql'): ('27eb5aba40928415', 'untouched: connection setup, schema read or read snapshot statement'),

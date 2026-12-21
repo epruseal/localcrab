@@ -601,7 +601,8 @@ def fork_pack(
 ) -> dict[str, Any]:
     """Fork ``src_pack_id`` into a brand-new pack owned by ``principal``.
 
-    A versioned pack in a single SQLite store also gets its current versions (#844). The copy keeps
+    A versioned pack in a single SQLite store, or in a PostgreSQL store with the version schema
+    installed, also gets its current versions (#844, #882). The copy keeps
     the version identity keys and the state, and records ``channel`` on each version transaction.
 
     Not idempotent (design §7): every call mints a fresh salt and, on
@@ -648,14 +649,6 @@ def fork_pack(
     return _fork_with_snapshot(sql, graph, docs, vector, hybrid, builder, principal=principal,
                                src_pack_id=src_pack_id, new_pack_id=new_pack_id, title=title,
                                description=description, channel=channel, snapshot_type=_ReadSnapshot)
-
-
-def _fork_pg_versions(sql, graph, docs, vector, hybrid, builder, *, principal, src_pack_id,
-                      new_pack_id=None, title=None, description=None, channel='mcp'):
-    """#847 내부 경로다. 공개 요청은 판본 수집 스냅숏을 고를 수 없다."""
-    return _fork_with_snapshot(sql, graph, docs, vector, hybrid, builder, principal=principal,
-                               src_pack_id=src_pack_id, new_pack_id=new_pack_id, title=title,
-                               description=description, channel=channel, snapshot_type=_VersionSnapshot)
 
 
 def _fork_with_snapshot(sql, graph, docs, vector, hybrid, builder, *, principal, src_pack_id,
@@ -739,16 +732,30 @@ class _ReadSnapshot:
     collected: vfork.Collected | None = None
 
     def collect_versions(self, stores, readers, pack_id):
-        raise vfork.VersionForkError('version_fork_unsupported', 'the source pack has version rows')
+        """판본을 설치한 PostgreSQL에서 사전 수집 연결로 판본과 일반 행을 함께 읽는다(#847, #882).
+
+        ``pg_readers``가 판본 쓰기와 같은 설치와 결속 판정을 먼저 통과시킨다.
+        """
+        from opencrab.versions import pg_delete, pg_write
+
+        db = pg_write.Statements(self.pg)
+        if db.execute('SELECT count(*) FROM logical_targets WHERE pack_id=?', (pack_id,)).scalar_one() > FORK_MAX_NODES:
+            raise _reject(f'pack too large to fork: more than {FORK_MAX_NODES} nodes')
+        count = db.execute('SELECT count(*) FROM versions v JOIN version_states s ON s.version_id=v.version_id '
+                           'WHERE v.pack_id=? AND s.recorded_to_seq IS NULL', (pack_id,)).scalar_one()
+        if count > FORK_MAX_VERSIONS:
+            raise _reject(f'pack too large to fork: more than {FORK_MAX_VERSIONS} versions')
+        self.collected = vfork.collect_owned(db, pack_id, pg_delete.pack_owned(readers[1], pack_id))
 
     def pg_readers(self, stores: tuple[Any, ...], src: dict, pack_id: str) -> tuple[Any, ...]:
         """공유 저장소를 바꾸지 않고 사전 수집용 사본만 같은 읽기 연결에 묶는다."""
-        sql, graph, docs, _vec = stores
+        sql, graph, docs, vec = stores
         if getattr(getattr(graph, "_dialect", None), "name", None) != "postgres":
             return stores
         from sqlalchemy import text
 
-        from opencrab.versions import pg_schema
+        from opencrab.versions import pg_schema, pg_write
+        from opencrab.versions.errors import VersionWriteError
 
         self.pg = graph._engine.connect()
         self.pg.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
@@ -756,8 +763,11 @@ class _ReadSnapshot:
         if not pg_schema.tables_present(self.pg, schema):
             self.close()
             return stores
-        if any(getattr(store, "_engine", None) is not graph._engine for store in stores) or docs._schema != schema:
-            raise _reject("version fork requires a single PostgreSQL store")
+        # 판본 표를 읽기 전에 판본 쓰기와 같은 결속과 배치를 확인한다. 실패는 예약 전의 계약 오류다.
+        try:
+            pg_write.require_layout(self.pg, pg_write.stores_for_call(graph, docs, vec, sql))
+        except VersionWriteError as exc:
+            raise vfork.VersionForkError('version_fork_unsupported', exc.detail) from None
         readers = tuple(copy.copy(store) for store in stores)
         for store in readers:
             store._pg_uow = self
@@ -794,24 +804,6 @@ class _ReadSnapshot:
         if held:
             conn.execute("ROLLBACK")
         return held
-
-
-class _VersionSnapshot(_ReadSnapshot):
-    """공개 fork와 같은 사전 수집 연결에서 판본과 일반 행을 함께 읽는다."""
-
-    def collect_versions(self, stores, readers, pack_id):
-        from opencrab.versions import pg_delete, pg_write
-
-        sql, graph, docs, vec = stores
-        pg_write.require_layout(self.pg, pg_write.stores_for_call(graph, docs, vec, sql))
-        db = pg_write.Statements(self.pg)
-        if db.execute('SELECT count(*) FROM logical_targets WHERE pack_id=?', (pack_id,)).scalar_one() > FORK_MAX_NODES:
-            raise _reject(f'pack too large to fork: more than {FORK_MAX_NODES} nodes')
-        count = db.execute('SELECT count(*) FROM versions v JOIN version_states s ON s.version_id=v.version_id '
-                           'WHERE v.pack_id=? AND s.recorded_to_seq IS NULL', (pack_id,)).scalar_one()
-        if count > FORK_MAX_VERSIONS:
-            raise _reject(f'pack too large to fork: more than {FORK_MAX_VERSIONS} versions')
-        self.collected = vfork.collect_owned(db, pack_id, pg_delete.pack_owned(readers[1], pack_id))
 
 
 def _verified_source_copy_state(
