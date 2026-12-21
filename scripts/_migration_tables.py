@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from opencrab.observability import db_errors
+
 
 class MigrationError(Exception):
     """An error raised by the migration scripts themselves (not by a driver).
@@ -402,18 +404,10 @@ def safe_error_text(exc: BaseException, *, table: str | None = None, key: str | 
         # from identifiers, so it is the one thing that passes through intact.
         return str(exc)
 
-    orig = getattr(exc, "orig", None) or exc
-    parts = [type(orig).__name__]
-    diag = getattr(orig, "diag", None)
+    # 식별자 규칙은 제품 공통 도우미가 정본이다(#892). 여기서는 조치 안내와 호출자 문맥만 더한다.
+    parts = [db_errors.safe_error_text(exc)]
+    diag = db_errors.pg_diag(exc)
     if diag is not None:
-        for label, value in (
-            ("", getattr(diag, "sqlstate", None)),
-            ("constraint=", getattr(diag, "constraint_name", None)),
-            ("pg_table=", getattr(diag, "table_name", None)),
-            ("pg_column=", getattr(diag, "column_name", None)),
-        ):
-            if value:
-                parts.append(f"[{value}]" if not label else f"{label}{value}")
         remedy = CONSTRAINT_REMEDIES.get(getattr(diag, "constraint_name", None) or "")
         if remedy:
             parts.append(f"-- {remedy}")

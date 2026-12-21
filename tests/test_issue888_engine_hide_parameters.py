@@ -162,17 +162,24 @@ def test_pg_fork_source_failure_keeps_content_out_of_log(caplog):
     assert out.get("status") == "partial", out
     assert "write failed" in out.get("error", ""), out
     assert secrets.found_in(repr(out)) == []
-    # 처리기는 트리거의 고정 문구를 담은 DB 예외를 실제로 기록했다. 매개변수 자리만 숨겨졌다.
-    assert "upsert_source failed" in warned and "blocked" in warned
-    assert HIDDEN in warned
+    # 처리기는 DB 예외를 실제로 기록했다. #892 정제기가 서버 문장을 빼고 형 이름과 SQLSTATE만 남긴다.
+    assert "upsert_source failed" in warned and "RaiseException [P0001]" in warned
+    assert "blocked" not in warned
     # 엔진 문장 기록(INFO)도 실제로 남았고 매개변수 자리는 숨겨졌다.
-    assert "INFO sqlalchemy.engine" in log and log.count(HIDDEN) > warned.count(HIDDEN)
+    assert "INFO sqlalchemy.engine" in log and HIDDEN in log
     assert secrets.found_in(log) == []
 
 
 @pg_only
-def test_pg_fork_unhidden_engine_control_shows_content(caplog):
-    """검출력 대조군: 같은 조건에서 매개변수를 숨기지 않는 엔진이면 원문이 로그에 실린다."""
+def test_pg_fork_unhidden_engine_control_shows_content(caplog, monkeypatch):
+    """검출력 대조군: 같은 조건에서 매개변수를 숨기지 않는 엔진이면 원문이 로그에 실린다.
+
+    #892 정제기는 예외 문장을 통째로 빼므로 이 대조군은 정제기를 끄고 엔진 설정만 본다. 정제기 자체의 대조군은
+    ``tests/test_issue892_db_error_redaction.py``에 있다.
+    """
+    from opencrab.observability import db_errors
+
+    monkeypatch.setattr(db_errors, "redact_record", lambda record: None)
     secrets = Secrets()
     with _pg_stack(hide=False) as stack:
         pack = _seed(stack["sql"], stack["graph"], stack["docs"], stack["vec"], None, stack["user"], secrets)
@@ -196,8 +203,9 @@ def test_pg_fork_reservation_failure_keeps_description_out_of_log(caplog):
         out, log, warned = _fork(stack, pack, secrets, caplog)
     assert out.get("status") is None and out.get("error", "").startswith("pack registration failed ("), out
     assert secrets.found_in(repr(out)) == []
-    assert "INSERT INTO packs" in warned and "blocked" in warned
-    assert HIDDEN in warned
+    # #892: 서버 문장과 SQL은 빠지고 형 이름과 SQLSTATE가 남는다.
+    assert "InternalError" in warned and "RaiseException [P0001]" in warned
+    assert "blocked" not in warned
     assert secrets.found_in(log) == []
 
 
