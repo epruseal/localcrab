@@ -89,6 +89,12 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 - 검증: 이관이 끝났다는 증거를 얻는 방법. 모든 절차의 읽기 검증은 `scripts/check_read_endpoints.py`를 같이 쓴다.
 - 롤백: 되돌리는 방법과 되돌릴 수 없는 시점.
 
+명령은 설정을 환경변수와 env 파일에서 읽는다. env 파일은 `LOCALCRAB_ENV_FILE`(기본 `~/.openclaw/localcrab-kure.env`)과 현재 디렉터리의 `.env`다. 환경변수가 env 파일보다 우선한다. 복원 사본, 시험 root, 복원한 PostgreSQL DB처럼 운영과 다른 대상에 명령을 쓸 때는 운영 env 파일을 막고 대상 설정을 모두 환경변수로 준다. 막지 않으면 빠뜨린 설정(`SINGLE_SQLITE_FILE`, `POSTGRES_URL` 등)에 운영 값이 들어간다.
+
+```bash
+export LOCALCRAB_ENV_FILE=/dev/null
+```
+
 읽기 검증 도구의 사용법은 다음과 같다. 토큰은 환경변수나 클라이언트 설정 파일에서만 읽고 출력하지 않는다. 쓰기 호출은 보내지 않는다(`ontology_query`는 billing 행을 쓴다).
 
 ```bash
