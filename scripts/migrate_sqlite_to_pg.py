@@ -834,7 +834,10 @@ def main() -> int:
     _check_ident(args.pg_schema, "pg-schema")
 
     print(f"# data-dir : {data_dir}")
-    print("# pg-url   : [redacted]")
+    # #713: scheme, user, host, port and database only. The password and the query string are not printed.
+    from opencrab.observability.url_text import redacted_url
+
+    print(f"# pg-url   : {redacted_url(pg_url)}")
     print(f"# only     : {sorted(only)}")
     print(f"# dry-run  : {args.dry_run}")
     if args.dry_run:
@@ -861,12 +864,17 @@ def main() -> int:
 
     from opencrab.stores._pg_url import normalize_pg_url, pg_connect_args
 
-    engine = (
-        create_engine(normalize_pg_url(pg_url), pool_pre_ping=True, hide_parameters=True,
-                      connect_args=pg_connect_args(pg_url))
-        if not args.dry_run
-        else None
-    )
+    try:
+        engine = (
+            create_engine(normalize_pg_url(pg_url), pool_pre_ping=True, hide_parameters=True,
+                          connect_args=pg_connect_args(pg_url))
+            if not args.dry_run
+            else None
+        )
+    except Exception as exc:
+        # #713: the class name only. A parse error can quote the URL, and with it the password.
+        print(f"! --pg-url could not be used: {type(exc).__name__}")
+        return 2
     if engine is not None and any(os.path.exists(sources[k]) for k in only & sources.keys()):
         # 판본 표는 복사하지 않는다. 원본이 모두 없으면 대상에 접속할 필요가 없다.
         from opencrab.versions.errors import VersionMigrationUnsupportedError

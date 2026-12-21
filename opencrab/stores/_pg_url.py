@@ -13,7 +13,32 @@ in this project (see ``docs/gate-recipes.md`` for the full call-site list).
 
 from __future__ import annotations
 
+from typing import Any
+
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
+
+
+class UnparseableDatabaseURLError(ArgumentError, ValueError):
+    """The database URL could not be parsed. The message never contains the URL (#713).
+
+    ``make_url`` puts parts of its input into its error message. A URL without a
+    host reads the password as the port, and ``int()`` then quotes the password.
+    This class keeps both old catch types: ``ArgumentError`` and ``ValueError``.
+    """
+
+
+def _parse(url: str) -> Any:
+    """Parse ``url`` with ``make_url``. A failure raises an error without the input text.
+
+    The new error is raised outside the ``except`` block, so it has no
+    ``__context__`` that a traceback could print.
+    """
+    try:
+        return make_url(url)
+    except Exception:  # noqa: BLE001 -- every parse failure can quote the input
+        pass
+    raise UnparseableDatabaseURLError("database URL could not be parsed (value withheld)")
 
 
 def normalize_pg_url(url: str) -> str:
@@ -31,7 +56,7 @@ def normalize_pg_url(url: str) -> str:
     ``sqlalchemy.engine.URL.render_as_string()`` may reorder query keys
     and re-encode values during that rewrite.
     """
-    parsed = make_url(url)
+    parsed = _parse(url)
     if parsed.drivername not in ("postgresql", "postgres"):
         return url
     return parsed.set(drivername="postgresql+psycopg2").render_as_string(
@@ -51,6 +76,27 @@ def pg_connect_args(url: str) -> dict[str, str]:
 
     ``connect_args``는 URL 질의의 같은 키보다 우선한다. 그래서 DSN에 다른 이름을 적어도 이 이름이 된다.
     """
-    if not make_url(url).drivername.startswith(("postgresql", "postgres")):
+    if not _parse(url).drivername.startswith(("postgresql", "postgres")):
         return {}
     return {"application_name": application_name()}
+
+
+class DatabaseConnectError(RuntimeError):
+    """A direct psycopg2 connection failed. The message never contains the DSN (#713)."""
+
+
+def connect_psycopg2(url: str, **kwargs: Any) -> Any:
+    """``psycopg2.connect(url)`` whose failure names the error class and SQLSTATE only.
+
+    libpq quotes parts of the DSN in its errors. A bad percent-encoding in a
+    ``?dsn=`` value, for example, puts the text after it, password included,
+    into the message. The new error is raised outside the ``except`` block,
+    so the original error is not kept as ``__context__``.
+    """
+    import psycopg2
+
+    try:
+        return psycopg2.connect(url, **kwargs)
+    except psycopg2.Error as exc:
+        failure = " ".join(part for part in (type(exc).__name__, exc.pgcode) if part)
+    raise DatabaseConnectError(f"PostgreSQL connection failed: {failure} (message withheld)")

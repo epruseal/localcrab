@@ -53,6 +53,13 @@ by-pack 적재기(`opencrab.pack.load_versions`)는 실행마다 새 식별자�
   - 작성된 문장의 규칙: 이 저장소의 예외 문장에는 호출자가 보낸 값과 고정 문구만 넣는다. 저장된 값은 넣지 않는다. 예: `lookup_node_type`은 잘못된 저장 `node_type`의 값 대신 그 형 이름을 싣는다. 이 문장은 엣지 쓰기 영수증으로 응답에 실린다.
   - 한계: 이 저장소 코드가 저장된 값에 내장 함수(`int()` 등)를 직접 불러 난 예외는 마지막 프레임이 이 저장소라 문장이 나간다. 다른 경로에서 컴파일한 `.pyc`만 배포하면 모든 프레임이 밖으로 판정되어 안내 문장 대신 형 이름이 나간다. 이 경우 누출은 없다.
   - 시험: `tests/test_issue895_rest_error_redaction.py`.
+- 연결 문자열과 연결 오류(#713): 데이터베이스 URL을 출력이나 기록에 실을 때는 `opencrab/observability/url_text.py`의 `redacted_url`을 쓴다. 방식, 사용자, 호스트, 포트, DB 이름만 남는다. 비밀번호는 `***`이고 질의 문자열은 값과 키를 싣지 않는다. 해석하지 못하거나 해석기가 비밀번호 일부를 다른 칸으로 읽을 수 있는 입력(인코딩하지 않은 `@`가 둘 이상, `@` 앞의 `?`, 해석되지 않은 사용자 칸)은 전체를 가린 고정 문구다.
+  - 해석 실패: SQLAlchemy `make_url`의 오류 문장은 입력 일부를 싣는다(호스트를 빠뜨린 URL은 비밀번호를 포트로 읽어 `int()` 오류에 싣는다). `opencrab/stores/_pg_url.py`의 `normalize_pg_url`과 `pg_connect_args`는 해석 실패를 값 없는 `UnparseableDatabaseURLError`(`ArgumentError`와 `ValueError`의 하위 형)로 바꾼다. 새 예외는 `except` 블록 밖에서 올려 원래 예외를 `__context__`에 남기지 않는다.
+  - 연결 오류: 드라이버 문장은 DSN의 일부를 옮긴다(libpq의 잘못된 퍼센트 인코딩 오류, Neo4j 드라이버의 URI 인용, pymongo의 URI 해석 오류). 그래서 연결 실패의 문장은 싣지 않고 `db_errors.safe_error_text`(형 이름과 SQLSTATE 같은 식별자)와 `redacted_url`을 함께 싣는다. 비밀번호만 골라 지우는 방식은 쓰지 않는다. 드라이버가 값을 바꿔 적는 형식(repr 이스케이프, 부분 인용)을 다 알 수 없기 때문이다.
+  - 직접 연결: psycopg2를 직접 부르는 스크립트는 `_pg_url.connect_psycopg2`를 쓴다. 실패는 형 이름과 SQLSTATE만 담은 `DatabaseConnectError`다. Neo4j 드라이버는 `opencrab/common/neo4j_driver.py`의 `make_driver`로만 만든다. 사용자 정보, 경로, fragment가 든 URI는 드라이버에 넘기기 전에 거부하고, 드라이버 생성 오류는 형 이름만 담은 `Neo4jDriverConfigError`로 바꾼다. 드라이버는 이런 URI를 오류와 경고에 그대로 인용한다.
+  - 적용 자리: `scripts/migrate_sqlite_to_pg.py`의 머리 줄과 엔진 생성 실패, `scripts/repair_pgvector_legacy_none_owner.py`의 머리 줄과 연결 실패, `scripts/migrate_to_local.py`의 연결 확인, `scripts/bench_graph_backends.py`, `SQLStore`, `Neo4jStore`, `MongoStore`의 연결 기록, `probe_*` 스크립트의 직접 연결.
+  - 범위 밖: `opencrab token issue`와 `opencrab init`이 새 토큰을 한 번 보여 주는 출력은 의도한 기능이다. 명령줄 인자로 준 비밀번호는 셸 기록과 프로세스 목록에 남는다. 접속 문자열은 환경 변수나 환경 파일로 준다.
+  - 시험: `tests/test_issue713_url_redaction.py`. 합성 표식으로 비밀번호 있는 URL, 없는 URL, 키-값 DSN, 해석 실패 입력과 해석기 반례를 넣고 출력에 표식이 0번인지 본다. 같은 파일의 대조군이 옛 경로의 누출을 보인다.
 - 이벤트와 표본의 용량을 제한한다. 초과나 누락이 발생하면 incomplete로 표시한다. 일부만 남은 기록을 완전한 기록으로 게시하거나 재생하지 않는다.
 - 기록 게시, 정리 또는 무결성 검증에 실패하면 관측 결과를 성공으로 보고하지 않는다. 원래 제품 작업의 실패와 관측 게시 실패를 구분한다.
 - 회전과 보존은 별도 승인된 정책을 따른다. 현재 합성 검색 trace 묶음에 logrotate 적용이 완료됐다고 가정하지 않는다.
