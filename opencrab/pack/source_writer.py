@@ -49,6 +49,7 @@ from opencrab.common.graph_identity import (
     prepare_node,
 )
 from opencrab.common.pack_tags import canonicalize_pack_alias
+from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text
 from opencrab.ontology.builder import SKIPPED_GRAPH_WRITE_FAILED, validate_node_input
 from opencrab.pack.fork_remap import SOURCE_NODE_ID_BUDGET
@@ -400,7 +401,9 @@ def write_source(
             try:
                 prepared = vector.prepare_upsert_vectors([text])
             except Exception as exc:
-                logger.warning("Source embedding preparation failed: %s", exc, exc_info=True)
+                # #906: the embedding backend's text can carry paths, hosts or URLs. Log the
+                # exception type chain only, with no traceback.
+                logger.warning("Source embedding preparation failed: %s", redacted_chain_text(exc))
                 return {"source_id": source_id, "metadata": meta, "stores": {
                     "graph": "error: rolled back", "docs": "error: rolled back",
                     "sql": "error: rolled back", "documents": "error: rolled back",
@@ -517,10 +520,11 @@ def write_source(
         else:
             vector_result = hybrid.ingest(text=text, source_id=source_id, metadata=meta)
     except Exception as exc:  # noqa: BLE001 -- store failure, reported (#158)
-        # #168: same rationale as the doc-store catch above.
+        # #168: same rationale as the doc-store catch above. #906: this call embeds the text, so
+        # the log carries the exception type chain only, with no traceback.
         logger.warning(
             "vector store ingest failed for source_id=%s: %s",
-            source_id, exc, exc_info=True,
+            source_id, redacted_chain_text(exc),
         )
         receipt["stores"]["chromadb"] = f"error: {type(exc).__name__}"
         return receipt

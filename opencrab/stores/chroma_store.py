@@ -255,7 +255,8 @@ class ChromaStore:
             self._available = True
         except Exception as exc:
             if self._local_mode:
-                logger.warning("ChromaDB local init failed: %s", exc)
+                # #906: the message can carry the persist path. Log identifiers only (#713 shape).
+                logger.warning("ChromaDB local init failed: %s", safe_error_text(exc))
             else:
                 # #713: the host setting can be a URL with userinfo, and the client quotes it.
                 logger.warning(

@@ -36,6 +36,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.stores._embedding_utils import EMBEDDING_FUNCTION_NAME, l2_normalize
 
 logger = logging.getLogger(__name__)
@@ -277,8 +278,9 @@ class LlamaCppEmbeddingFunction:
     def _on_timer(self, gen: int) -> None:
         try:
             self.release_if_idle(from_timer=True)
-        except Exception:
-            logger.warning("로컬 GGUF 유휴 해제 타이머 실패", exc_info=True)
+        except Exception as exc:
+            # #906: 예외 형 연쇄만 싣는다. 예외 문장과 추적은 싣지 않는다.
+            logger.warning("로컬 GGUF 유휴 해제 타이머 실패: %s", redacted_chain_text(exc))
         finally:
             with self._state_lock:
                 if self._timer_gen == gen:
@@ -315,9 +317,10 @@ class LlamaCppEmbeddingFunction:
                     close = getattr(llm, "close", None)
                     if close is not None:
                         close()
-                except Exception:
+                except Exception as exc:
                     self.release_error_count += 1
-                    logger.warning("로컬 GGUF 해제 중 close() 실패", exc_info=True)
+                    # #906: 예외 형 연쇄만 싣는다. 예외 문장과 추적은 싣지 않는다.
+                    logger.warning("로컬 GGUF 해제 중 close() 실패: %s", redacted_chain_text(exc))
                     llm = None
                     _trim_heap()
                     return True
@@ -426,8 +429,10 @@ def _ensure_local_gguf(requested_path: str) -> str:
         logger.info("KURE GGUF 다운로드 완료: %s", final)
         return final
     except Exception as exc:
+        # #906: 하위 예외의 문장은 URL이나 경로를 담을 수 있다. 문장에는 형 이름만 두고 원인은
+        # ``from exc`` 연쇄로 남긴다.
         raise RuntimeError(
-            f"KURE GGUF 자동 다운로드 실패: {exc}\n"
+            f"KURE GGUF 자동 다운로드 실패: {type(exc).__name__}\n"
             f"  수동 다운로드:\n"
             f"    huggingface-cli download {_HF_REPO} {_HF_FILENAME} "
             f"--local-dir {gguf_dir}\n"

@@ -61,6 +61,13 @@ by-pack 적재기(`opencrab.pack.load_versions`)는 실행마다 새 식별자�
   - 적용 자리: `scripts/migrate_sqlite_to_pg.py`의 머리 줄과 엔진 생성 실패, `scripts/repair_pgvector_legacy_none_owner.py`의 머리 줄과 연결 실패, `scripts/migrate_to_local.py`의 연결 확인, `scripts/bench_graph_backends.py`, `scripts/migrate_graph_identity.py`의 진단 줄, `SQLStore`, `Neo4jStore`, `MongoStore`, `ChromaStore`(HTTP)의 연결 기록, `probe_*` 스크립트의 직접 연결.
   - 범위 밖: `opencrab token issue`와 `opencrab init`이 새 토큰을 한 번 보여 주는 출력은 의도한 기능이다. 명령줄 인자로 준 비밀번호는 셸 기록과 프로세스 목록에 남는다. 접속 문자열은 환경 변수나 환경 파일로 준다.
   - 시험: `tests/test_issue713_url_redaction.py`. 합성 표식으로 비밀번호 있는 URL, 없는 URL, 키-값 DSN, 해석 실패 입력과 해석기 반례를 넣고 출력에 표식이 0번인지 본다. 같은 파일의 대조군이 옛 경로의 누출을 보인다. 잘못된 퍼센트 인코딩(질의의 `dsn=`에 넣은 중첩 DSN 포함)은 이관 도구 두 개의 실제 진입점(dry-run 포함), pg 모드 저장소 생성, `opencrab status`, 잡히지 않은 traceback까지 하위 프로세스로 돌려 stdout, stderr와 DEBUG 기록을 함께 검사한다.
+- 임베딩 준비와 저장소 초기화 실패 경고(#906): 임베딩 백엔드와 저장소 클라이언트의 문장은 경로, 호스트, 요청 URL을 담을 수 있다. 그래서 이 경고는 예외 문장과 추적을 싣지 않는다.
+  - 임베딩 실패: 노드와 원문 쓰기의 임베딩 준비 실패, 공유 단위를 쓰지 않는 경로의 벡터 쓰기 실패(`opencrab/ontology/builder.py`, `opencrab/pack/source_writer.py`, `HybridQuery.ingest`), 로컬 GGUF의 유휴 해제 타이머와 `close()` 실패는 `db_errors.redacted_chain_text`(바깥부터 원인까지 예외 형 이름)를 싣는다. 감싼 예외가 많아 형 연쇄가 진단에 필요하다.
+  - 초기화 실패: `SqliteVecStore`, Chroma 로컬 모드, 단일 SQLite 인증 저장소 열기의 경고는 #713과 같이 `db_errors.safe_error_text`를 싣는다.
+  - GGUF 자동 다운로드 실패의 `RuntimeError`는 하위 예외의 형 이름과 수동 안내만 문장에 담는다. 원인은 `from exc` 연쇄로 남는다. 이 예외는 이 패키지가 올리므로 #895 판정이 문장을 응답에 실을 수 있다.
+  - 진단: 고정 메시지가 실패 자리를, 형 연쇄가 원인 종류를 보인다. 프레임이 더 필요하면 같은 입력으로 재현한다.
+  - 범위 밖: 다른 저장소 쓰기 실패 경고, 청크 적재와 검색의 경고는 #909에서 정한다.
+  - 시험: `tests/test_issue906_prepare_warning_redaction.py`.
 - 이벤트와 표본의 용량을 제한한다. 초과나 누락이 발생하면 incomplete로 표시한다. 일부만 남은 기록을 완전한 기록으로 게시하거나 재생하지 않는다.
 - 기록 게시, 정리 또는 무결성 검증에 실패하면 관측 결과를 성공으로 보고하지 않는다. 원래 제품 작업의 실패와 관측 게시 실패를 구분한다.
 - 회전과 보존은 별도 승인된 정책을 따른다. 현재 합성 검색 trace 묶음에 logrotate 적용이 완료됐다고 가정하지 않는다.

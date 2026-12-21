@@ -105,6 +105,7 @@ from collections.abc import Callable
 from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
+from opencrab.observability.db_errors import safe_error_text
 from opencrab.stores._graph_common import IDENT_RE as _IDENT_RE
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.stores._sqlite_base import _SqliteConnMixin
@@ -554,7 +555,8 @@ class SqliteVecStore(_SqliteConnMixin):
             self.close()
             raise
         except Exception as exc:  # pragma: no cover - init failure path
-            logger.warning("SqliteVecStore init failed: %s", exc)
+            # #906: the message can carry file paths. Log identifiers only (#713 shape).
+            logger.warning("SqliteVecStore init failed: %s", safe_error_text(exc))
             self._available = False
 
     @property
