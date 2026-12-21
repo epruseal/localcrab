@@ -92,7 +92,11 @@ def recorded(conn: sqlite3.Connection, pack_id: str) -> dict[str, Any] | None:
 def check(conn: sqlite3.Connection, pack_id: str, build: LoaderBuild) -> None:
     """기록보다 옛 빌드와, 같은 시각의 다른 빌드를 거부한다. 같은 빌드의 재시작은 받는다."""
     require_table(conn)
-    last = recorded(conn, pack_id)
+    check_order(recorded(conn, pack_id), build)
+
+
+def check_order(last: dict[str, Any] | None, build: LoaderBuild) -> None:
+    """두 저장소의 빌드 기록에 같은 재시작 규칙을 적용한다."""
     if last is None:
         return
     if build.built_at_us > last["built_at_us"]:

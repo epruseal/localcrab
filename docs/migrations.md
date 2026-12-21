@@ -276,6 +276,8 @@ python -m pip install -e <체크아웃 경로> --no-deps
 4. `opencrab versions install --apply`를 실행한다. 세션이 남으면 접속 이름에 따라 `old_sessions_present` 또는 `sessions_present`로 거부한다. `retry`는 잠금 시간 초과 또는 교착으로 전체 작업을 되돌렸다는 뜻이다. 남은 작업을 찾아 멈춘 뒤 다시 실행한다.
 5. `opencrab versions verify`의 `ok`와 `schema_state`가 각각 `true`, `installed`인지 확인한다. 새 벡터 컬렉션에 `version_vector_table_unprotected`가 나면 정비 구간에 설치를 재실행한다. PostgreSQL 판본 쓰기는 아직 지원하지 않는다.
 
+**설치 뒤의 동작**: 검색에서 판본을 시점별로 구분할 수 있을 때까지 공개 입구는 PostgreSQL 판본 기록을 `version_write_unavailable`로 거부한다. 판본 팩의 fork는 대상 예약 전에 `version_fork_unsupported`로 거부한다. 판본이 없는 팩의 fork는 그대로 쓸 수 있다. 판본 표를 설치하지 않은 저장소의 동작은 바뀌지 않는다. 설치한 PostgreSQL의 팩 삭제는 예외다. 판본 표를 설치한 뒤에는 판본이 없는 팩도 삭제할 때 등록부와 구성 행을 한 트랜잭션에서 지운다. 설치 전과 달리 팩 등록부 행도 함께 지운다. 판본 보호를 설치한 모든 벡터 컬렉션에서 그 팩의 벡터를 지운다. 기존 삭제 저널이 있으면 새 삭제를 거부한다. 설치 전에 저널을 처리한다. 판본 표가 일부만 있거나 벡터 컬렉션에 보호 트리거가 없으면 삭제도 아무것도 지우지 않고 거부한다. 설치를 다시 실행한 뒤 삭제한다.
+
 **적재 기록 표**: `version_loader_builds`가 없어도 기존 설치는 `installed`다. 계획의 `tables_to_add`에 이 표가 있으면 정비 구간에 설치를 다시 실행해 추가한다.
 
 **보호 범위**: 판본 이력이나 판본이 소유한 구성 행이 있는 표는 `TRUNCATE`로 비울 수 없다. 일반 이관 도구는 지정한 스키마뿐 아니라 검색 경로의 다른 스키마에 판본 표가 있어도 이관을 거부한다.

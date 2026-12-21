@@ -149,12 +149,16 @@ def collect(conn: sqlite3.Connection, pack_id: str) -> Collected | None:
     """원본 팩의 판본 구성 행을 읽는다. 호출자의 읽기 스냅숏 안에서 부른다."""
     if not owned.tables_present(conn):
         return None
+    return collect_owned(conn, pack_id, owned.pack_owned(conn, pack_id))
+
+
+def collect_owned(conn: Any, pack_id: str, pack_rows: dict[str, set]) -> Collected | None:
+    """사전 수집 스냅숏에서 소유 범위와 판본 행을 함께 읽는다."""
     rows = conn.execute("SELECT logical_id, axis_kind, forked_from_id FROM logical_targets WHERE pack_id = ?",
                         (pack_id,)).fetchall()
     if not rows:
         return None
     epoch, boundary, _us = vwrite._clock(conn)
-    pack_rows = owned.pack_owned(conn, pack_id)
     targets: dict[str, Target] = {}
     for logical_id, axis_kind, forked_from_id in rows:
         node = conn.execute("SELECT node_type, space_id, properties FROM graph_nodes WHERE node_id = ?",
@@ -176,7 +180,7 @@ def collect(conn: sqlite3.Connection, pack_id: str) -> Collected | None:
             "ON s.version_id = v.version_id AND s.recorded_to_seq IS NULL WHERE v.pack_id = ?", (pack_id,)):
         copies[r[0]] = Copy(
             old=r[0], target_old=r[1], jurisdiction=r[2], source_key=r[3], parallel_key=r[4], version_key=r[5],
-            seq=int(r[6]), attrs=json.loads(r[7]) if r[7] else {},
+            seq=int(r[6]), attrs=dict(r[7]) if isinstance(r[7], dict) else json.loads(r[7] or '{}'),
             row=dict(zip(vid.STATE_COLUMNS, r[8:], strict=True)), evidence=[], content_old=str(r[8]))
     for copy in copies.values():
         copy.evidence = [

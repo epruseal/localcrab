@@ -2294,7 +2294,8 @@ def delete_pack(
 
     지원 단일 SQLite에서는 콘텐츠와 등록부, 팩 세대 및 완료 이력을 함께 커밋한다.
     외부 저널은 만들지 않는다. ``resume=True``는 새 삭제를 시작하지 않고 거부한다.
-    기존 외부 저널과 미해결 예약은 보존한 채 거부한다. 아래 축별 재개 설명은 다섯 파일과 PG 경로에 적용한다.
+    기존 외부 저널과 미해결 예약은 보존한 채 거부한다. 판본을 설치한 PostgreSQL은 판본 유무와 무관하게
+    팩 등록부와 콘텐츠를 함께 지운다. 아래 축별 재개 설명은 다섯 파일과 판본 미설치 PG에 적용한다.
 
     **`chunk_vec_del` 은 `int | None` 이다.** `0` 은 "0건 지웠다"(대상이 없었거나 삭제를
     시도하지 않았다), `None` 은 **"몇 개가 지워졌는지 확인할 수 없다"** 다 — 같은 모듈의
@@ -2383,12 +2384,28 @@ def delete_pack(
     _require_sql_hooks(docs, _DOC_SQL_HOOKS, "doc 스토어")
 
     with file_lock(delete_journal.lock_filename(pack_name), timeout=lock_timeout):
+        from opencrab.pack.ownership import PackNotFoundError
+        from opencrab.versions import pg_delete, pg_schema
+
+        # 판본을 설치한 PostgreSQL은 재인가 전에 세대를 읽는다. 원자 삭제는 이 세대의 팩만 지운다.
+        version_state = pg_delete.prepare(graph, pack_name) if pg_delete.applies(graph) else None
         # 잠금을 기다리는 동안 소유권이 바뀌었을 수 있다. 저널을 읽기 전에 다시 건다.
         # 동일성 스냅샷도 이 검사가 돌려준 행에서 만든다(별도 조회로 갈라지지 않게).
         row = authorize_delete(sql, principal, pack_name)
         data_dir = lock_data_dir()
         journal = delete_journal.load_journal(data_dir, pack_name)
         existed_before = journal is not None
+
+        if version_state is not None:
+            state, generation = version_state
+            if state == pg_schema.VersionSchemaState.PARTIAL:
+                raise RuntimeError('version schema is partially installed')
+            if state == pg_schema.VersionSchemaState.INSTALLED:
+                if existed_before or resume:
+                    raise delete_journal.DeletePackJournalConflict('versioned deletion cannot resume a journal')
+                if generation is None:
+                    raise PackNotFoundError(pack_name)
+                return pg_delete.delete(graph, docs, vec, sql, principal, pack_name, generation)
 
         current_identity = {"created_at": row["created_at"]}
 
@@ -2900,8 +2917,11 @@ def live_pack_state(pack_name: str, graph, docs, vec) -> dict:
 
 def version_owned_ids(graph, pack_name: str) -> dict[str, set]:
     """팩 하나의 판본 소유 id(#808 계약 10.1절). 판본 표가 없는 저장소는 빈 집합이다."""
+    from opencrab.versions import pg_delete
     from opencrab.versions.owned import pack_owned
 
+    if pg_delete.applies(graph):
+        return pg_delete.pack_owned(graph, pack_name)
     shared = getattr(graph, "shared_file", None)
     if shared is None:
         return {"targets": set(), "contents": set(), "sources": set(), "nodes": set()}
@@ -2919,8 +2939,11 @@ def _merge_owned(*parts: dict[str, set] | None) -> dict[str, set]:
 
 def _version_owned_now(graph, ids: set[str]) -> set[str]:
     """`ids` 가운데 지금 판본 소유인 id(논리 대상, 개정본, 원문). 판본 표가 없으면 빈 집합이다."""
+    from opencrab.versions import pg_delete
     from opencrab.versions.owned import owned_node_ids, owned_source_ids
 
+    if pg_delete.applies(graph):
+        return pg_delete.owned_now(graph, ids)
     shared = getattr(graph, "shared_file", None)
     if shared is None or not ids:
         return set()
@@ -5383,6 +5406,13 @@ def incremental_finalize(
             absent_versions = sorted(set(every) - set(version_input))
         elif absent_targets:
             absent_versions = pack_versions_of_targets(shared_file.connection(), pack_name, absent_targets)
+    elif targets_now:
+        from opencrab.versions import pg_delete
+
+        if pg_delete.applies(graph):
+            targets = targets_now if version_input is not None else set(absent_targets)
+            every = pg_delete.versions_of_targets(graph, pack_name, targets)
+            absent_versions = sorted(every - set(version_input or ()))
     if any(version_owned.values()):
         print(
             f"  [{pack_name}] 판본 소유 건너뜀: 논리 대상 {version_owned['targets']} / "
