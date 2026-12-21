@@ -1411,10 +1411,10 @@ def main() -> int:
 
 
 def pg_cases(url: str) -> int:
-    import psycopg2
+    from opencrab.stores._pg_url import connect_psycopg2  # #713: no DSN in errors
 
     schema = f"probe807_{os.getpid()}_{os.urandom(4).hex()}"
-    conn = psycopg2.connect(url)
+    conn = connect_psycopg2(url)
     created = False
     bad = 0
     try:
@@ -1458,11 +1458,13 @@ def pg_lock_order(url: str) -> int:
     """
     import psycopg2
 
+    from opencrab.stores._pg_url import connect_psycopg2  # #713: no DSN in errors
+
     schema = f"probe807lock_{os.getpid()}_{os.urandom(4).hex()}"
-    admin = psycopg2.connect(url)
-    a = psycopg2.connect(url)
-    b = psycopg2.connect(url)
-    r = psycopg2.connect(url)
+    admin = connect_psycopg2(url)
+    a = connect_psycopg2(url)
+    b = connect_psycopg2(url)
+    r = connect_psycopg2(url)
     created = False
     rows = []
 

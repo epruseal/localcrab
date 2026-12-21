@@ -41,7 +41,9 @@ from typing import Any
 _REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO))
 
+from opencrab.common.neo4j_driver import display_uri
 from opencrab.config import Settings
+from opencrab.observability.db_errors import safe_error_text
 from opencrab.stores.local_graph_store import LocalGraphStore
 from opencrab.stores.neo4j_store import Neo4jStore
 
@@ -91,7 +93,7 @@ def make_neo4j_store(uri: str, user: str = "neo4j", password: str = "benchpass")
             return None
         return store
     except Exception as e:
-        print(f"  [경고] Neo4j 연결 실패: {e}")
+        print(f"  [경고] Neo4j 연결 실패: {safe_error_text(e)}")
         return None
 
 
@@ -532,9 +534,9 @@ def run_bench(
     neo4j_store_global = make_neo4j_store(neo4j_uri, neo4j_user, neo4j_pass)
     if neo4j_store_global:
         neo4j_available = True
-        print(f"Neo4j 연결 성공: {neo4j_uri}  노드 수={_safe_count(neo4j_store_global)}")
+        print(f"Neo4j 연결 성공: {display_uri(neo4j_uri)}  노드 수={_safe_count(neo4j_store_global)}")
     else:
-        print(f"[경고] Neo4j 연결 실패 ({neo4j_uri}) — SQLite 단독 측정")
+        print(f"[경고] Neo4j 연결 실패 ({display_uri(neo4j_uri)}) — SQLite 단독 측정")
 
     for scale in scales:
         hline("═")

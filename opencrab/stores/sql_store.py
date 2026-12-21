@@ -13,6 +13,8 @@ import logging
 import os
 from typing import Any
 
+from opencrab.observability.url_text import redacted_url
+
 logger = logging.getLogger(__name__)
 
 
@@ -592,7 +594,7 @@ class SQLStore:
                     ).first() is not None
 
             self._available = True
-            logger.info("SQL store connected (%s)", self._url.split("@")[-1])
+            logger.info("SQL store connected (%s)", redacted_url(self._url))  # #713: no password
             # #691: 결속을 검증한 단일 파일의 스키마가 최신이면 write.lock과 _create_tables()를 건너뛴다.
             if self._create_tables_on_connect and (
                 self._shared is None

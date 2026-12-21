@@ -189,8 +189,8 @@ def _report_dangling_edges(store: Any) -> None:
 
     stderr, not stdout: stdout carries the receipt JSON that callers parse.
     Non-fatal: a diagnostic must not abort a migration dry-run, and reporting
-    the failure text rather than a substitute number keeps it from inventing
-    an answer.
+    the failure rather than a substitute number keeps it from inventing
+    an answer. The failure is the class name and SQLSTATE only (#713).
     """
     counter = getattr(store, "count_dangling_edges", None)
     if counter is None:
@@ -198,7 +198,10 @@ def _report_dangling_edges(store: Any) -> None:
     try:
         print(f"# dangling_edges={counter()}", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001 - diagnostic only, never fatal
-        print(f"# dangling_edges=unavailable ({type(exc).__name__}: {exc})", file=sys.stderr)
+        # #713: a connection error can quote the DSN. Identifiers only.
+        from opencrab.observability.db_errors import safe_error_text
+
+        print(f"# dangling_edges=unavailable ({safe_error_text(exc)})", file=sys.stderr)
 
 
 def _store(args: argparse.Namespace) -> Any:

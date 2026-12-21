@@ -15,6 +15,8 @@ import threading
 from typing import Any
 
 from opencrab.locking import close_quietly
+from opencrab.observability.db_errors import safe_error_text
+from opencrab.observability.url_text import redacted_host
 from opencrab.stores._vector_base import (
     generate_add_ids,
     generate_upsert_ids,
@@ -241,7 +243,7 @@ class ChromaStore:
             else:
                 self._client = chromadb.HttpClient(host=self._host, port=self._port)
                 self._client.heartbeat()
-                logger.info("ChromaDB connected at %s:%s", self._host, self._port)
+                logger.info("ChromaDB connected at %s:%s", redacted_host(self._host), self._port)
 
             self._collection = self._client.get_or_create_collection(
                 name=self._collection_name,
@@ -255,8 +257,10 @@ class ChromaStore:
             if self._local_mode:
                 logger.warning("ChromaDB local init failed: %s", exc)
             else:
+                # #713: the host setting can be a URL with userinfo, and the client quotes it.
                 logger.warning(
-                    "ChromaDB unavailable (%s:%s): %s", self._host, self._port, exc
+                    "ChromaDB unavailable (%s:%s): %s", redacted_host(self._host), self._port,
+                    safe_error_text(exc),
                 )
             self._available = False
             # A PersistentClient built before the failing step is still live and

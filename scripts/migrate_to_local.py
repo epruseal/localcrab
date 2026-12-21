@@ -53,11 +53,15 @@ import _migration_tables as mt
 
 # rich 는 pyproject.toml 의존성에 포함돼 있음
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
 from opencrab.common.graph_identity import GraphMigrationFixtureOnlyError
+from opencrab.common.neo4j_driver import display_uri
 from opencrab.locking import file_lock
+from opencrab.observability.db_errors import safe_error_text
+from opencrab.observability.url_text import redacted_host, redacted_url
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -227,8 +231,9 @@ def preflight(args: argparse.Namespace) -> dict[str, Any]:
         result["neo4j_driver"] = driver
         console.print(f"[green]OK[/green] (nodes={node_count:,}, edges={edge_count:,})")
     except Exception as exc:
-        console.print(f"[red]FAIL[/red]: {exc}")
-        errors.append(f"Neo4j: {exc}")
+        detail = escape(f"{display_uri(args.neo4j_uri)}: {safe_error_text(exc)}")
+        console.print(f"[red]FAIL[/red]: {detail}")
+        errors.append(f"Neo4j: {detail}")
 
     # MongoDB
     console.print("  MongoDB 연결 중...", end=" ")
@@ -246,8 +251,9 @@ def preflight(args: argparse.Namespace) -> dict[str, Any]:
             f"sources={counts['mongo_sources']:,}, audit={counts['mongo_audit']:,})"
         )
     except Exception as exc:
-        console.print(f"[red]FAIL[/red]: {exc}")
-        errors.append(f"MongoDB: {exc}")
+        detail = escape(f"{redacted_url(args.mongo_uri)}: {safe_error_text(exc)}")
+        console.print(f"[red]FAIL[/red]: {detail}")
+        errors.append(f"MongoDB: {detail}")
 
     # HTTP Chroma
     console.print("  Chroma (HTTP) 연결 중...", end=" ")
@@ -263,8 +269,9 @@ def preflight(args: argparse.Namespace) -> dict[str, Any]:
         result["chroma_http"] = http_client
         console.print(f"[green]OK[/green] (vectors={counts['chroma_vectors']:,})")
     except Exception as exc:
-        console.print(f"[red]FAIL[/red]: {exc}")
-        errors.append(f"Chroma HTTP: {exc}")
+        detail = escape(f"{redacted_host(args.chroma_host)}:{args.chroma_port}: {safe_error_text(exc)}")
+        console.print(f"[red]FAIL[/red]: {detail}")
+        errors.append(f"Chroma HTTP: {detail}")
 
     # PostgreSQL
     console.print("  PostgreSQL 연결 중...", end=" ")
@@ -313,8 +320,11 @@ def preflight(args: argparse.Namespace) -> dict[str, Any]:
                 )
     except Exception as exc:
         # 연결 진단은 행 값을 담지 않으므로 default-deny 대상이 아니다 (#151 7절 예외).
-        console.print(f"[red]FAIL[/red]: {exc}")
-        errors.append(f"PostgreSQL: {exc}")
+        # 다만 드라이버 문장은 DSN의 일부(비밀번호 포함)를 옮길 수 있으므로 싣지 않는다. 대상은 가린 URL로,
+        # 원인은 형 이름과 SQLSTATE로 보인다 (#713).
+        detail = escape(f"{redacted_url(args.pg_url)}: {safe_error_text(exc)}")
+        console.print(f"[red]FAIL[/red]: {detail}")
+        errors.append(f"PostgreSQL: {detail}")
 
     if errors:
         console.print(f"\n[bold red]연결 실패 ({len(errors)}건):[/bold red]")

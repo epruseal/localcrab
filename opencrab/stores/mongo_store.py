@@ -12,6 +12,8 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+from opencrab.observability.db_errors import safe_error_text
+from opencrab.observability.url_text import redacted_url
 from opencrab.stores._source_integrity import (
     SourceCopyState,
     classify_integrity,
@@ -169,7 +171,8 @@ class MongoStore:
             logger.info("MongoDB connected (db=%s)", self._db_name)
             self._ensure_indexes()
         except Exception as exc:
-            logger.warning("MongoDB unavailable: %s", exc)
+            # #713: a driver message can quote the URI. Log the redacted URI and identifiers only.
+            logger.warning("MongoDB unavailable (%s): %s", redacted_url(self._uri), safe_error_text(exc))
             self._available = False
 
     def _ensure_indexes(self) -> None:

@@ -95,9 +95,9 @@ class PgBackend:
     name = "pg"
 
     def __init__(self, url: str) -> None:
-        import psycopg2
+        from opencrab.stores._pg_url import connect_psycopg2  # #713: no DSN in errors
 
-        self.conn = psycopg2.connect(url)
+        self.conn = connect_psycopg2(url)
         self.tag = f"{os.getpid()}_{os.urandom(4).hex()}"
         self.schemas: list[str] = []
 
@@ -1294,14 +1294,16 @@ def pg_objects(conn, schema: str) -> int:
 def pg_cases(url: str) -> list[tuple[str, str, str]]:
     import psycopg2
 
+    from opencrab.stores._pg_url import connect_psycopg2  # #713: no DSN in errors
+
     sys.path.insert(0, os.path.dirname(_HERE))
     from opencrab.pack.fork_remap import new_salt, remap_id
 
     out: list[tuple[str, str, str]] = []
     tag = f"{os.getpid()}_{os.urandom(4).hex()}"
     schema, gschema = f"probe811_{tag}", f"probe811g_{tag}"
-    a = psycopg2.connect(url)
-    b = psycopg2.connect(url)
+    a = connect_psycopg2(url)
+    b = connect_psycopg2(url)
     made: list[str] = []
     stores = []
     try:

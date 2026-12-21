@@ -423,10 +423,10 @@ def time_cases() -> list[tuple[str, str, str]]:
 
 
 def pg_fork_cases(url: str) -> int:
-    import psycopg2
+    from opencrab.stores._pg_url import connect_psycopg2  # #713: no DSN in errors
 
     schema = f"probe808f_{os.getpid()}_{os.urandom(4).hex()}"
-    conn = psycopg2.connect(url)
+    conn = connect_psycopg2(url)
     try:
         with conn.cursor() as cur:
             cur.execute(f"CREATE SCHEMA {schema}")
@@ -450,10 +450,12 @@ def pg_cases(url: str) -> int:
     """
     import psycopg2
 
+    from opencrab.stores._pg_url import connect_psycopg2  # #713: no DSN in errors
+
     schema = f"probe808_{os.getpid()}_{os.urandom(4).hex()}"
-    admin = psycopg2.connect(url)
-    v = psycopg2.connect(url)
-    loader = psycopg2.connect(url)
+    admin = connect_psycopg2(url)
+    v = connect_psycopg2(url)
+    loader = connect_psycopg2(url)
     created = False
     rows = []
 

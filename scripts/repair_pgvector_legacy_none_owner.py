@@ -41,14 +41,9 @@ SAFETY (Autonomy Contract 매핑):
     재실행해도 안전하게 0건 처리된다.
   - 라이브 데이터에는 실행하지 않는다. 검증은 격리된 개발/테스트 인스턴스에서만
     한다.
-  - ``--pg-url``(또는 ``POSTGRES_URL``)을 출력할 때 authority 구역의 비밀번호는
-    ``***``로 가린다(``sqlalchemy.engine.url.make_url(...).render_as_string(
-    hide_password=True)``). **알려진 한계**: 이 마스킹은 DSN의 query 문자열
-    파라미터(예: ``?sslpassword=...``)까지는 가리지 않는다. 이 저장소의 실제
-    DSN 관례(``opencrab/config.py``의 ``postgres_url`` 기본값과 그 값을 그대로
-    넘기는 호출자들)는 query에 비밀을 담지 않지만, ``--pg-url``로 임의 DSN을
-    주는 것 자체는 코드로 막혀 있지 않다. query에 비밀을 담은 DSN을 쓰는
-    운영자는 이 출력이 그 비밀까지 가려주지 않는다는 점을 알아야 한다.
+  - ``--pg-url``(또는 ``POSTGRES_URL``)은 ``opencrab.observability.url_text.redacted_url``로
+    출력한다(#713). 비밀번호는 ``***``이고 query 문자열은 값과 키를 싣지 않는다. 해석하지
+    못하는 DSN은 고정 문구다. 연결 실패는 드라이버 문장 대신 형 이름과 SQLSTATE만 출력한다.
   - 스냅샷은 ``table``/``database``/``host``/``port``/``schema`` 다섯 값 전부가
     현재 대상과 일치할 때만 유효하다(``validate_snapshot_signature``). 대상
     서버를 하나로
@@ -329,6 +324,11 @@ _SAFE_TARGET_QUERY_KEYS = frozenset(
 )
 
 
+def _display_host(host: str) -> str:
+    """Host text for a message. A host with ``@`` can hold part of an unencoded password (#713)."""
+    return "[redacted]" if "@" in host else repr(host)
+
+
 def target_identity_reason(engine: Any) -> str | None:
     """스냅샷을 특정 서버 하나에 안전하게 결속할 수 없으면 그 사유 문자열을,
     결속할 수 있으면 ``None``을 반환한다.
@@ -385,7 +385,7 @@ def target_identity_reason(engine: Any) -> str | None:
         )
     if "," in engine.url.host:
         return (
-            f"--pg-url authority names multiple hosts ({engine.url.host!r}); "
+            f"--pg-url authority names multiple hosts ({_display_host(engine.url.host)}); "
             "libpq may connect to any one of them, so a rollback-safe "
             "snapshot cannot be bound to a single server for this target"
         )
@@ -1048,13 +1048,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"! {exc}")
         return EXIT_USAGE
 
-    try:
-        from sqlalchemy.engine import make_url
+    from opencrab.observability.db_errors import safe_error_text
+    from opencrab.observability.url_text import redacted_url
 
-        display_url = make_url(pg_url).render_as_string(hide_password=True)
-    except Exception:
-        display_url = "<unparseable --pg-url>"
-    print(f"# pg-url : {display_url}")
+    print(f"# pg-url : {redacted_url(pg_url)}")
     print(f"# table  : {table}")
 
     try:
@@ -1062,7 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
         with engine.connect():
             pass
     except Exception as exc:
-        print(f"! could not connect: {exc}")
+        print(f"! could not connect: {safe_error_text(exc)}")
         return EXIT_PRECONDITION
 
     identity_reason = target_identity_reason(engine)
