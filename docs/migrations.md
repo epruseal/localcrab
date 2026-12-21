@@ -95,6 +95,8 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 export LOCALCRAB_ENV_FILE=/dev/null
 ```
 
+쓰기 명령은 쓰기 잠금 `write.lock`을 환경변수 `LOCAL_DATA_DIR`의 디렉터리에 둔다. 이 환경변수가 없으면 설정(env 파일 포함)의 `LOCAL_DATA_DIR`을 쓰고, 그것도 없으면 기본 경로(`~/.local/share/localcrab`)를 쓴다. 판본 적재와 이관(`versions load`, `versions migrate`)은 이 환경변수가 실재하는 디렉터리를 가리킬 때만 실행한다. env 파일의 값은 이 검사에 쓰이지 않는다. PostgreSQL 배치도 같다. 같은 저장소에 쓰는 서비스와 같은 디렉터리를 주어야 쓰기가 서로 직렬화된다.
+
 읽기 검증 도구의 사용법은 다음과 같다. 토큰은 환경변수나 클라이언트 설정 파일에서만 읽고 출력하지 않는다. 쓰기 호출은 보내지 않는다(`ontology_query`는 billing 행을 쓴다).
 
 ```bash
