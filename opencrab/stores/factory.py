@@ -499,8 +499,8 @@ def make_auth_sql_store(settings: Settings) -> Any:
             raise
         except sqlite3.Error as exc:
             reason = "store-busy" if sqlite_busy_or_locked(exc) else "store-unavailable"
-            # #906: the warning carries identifiers only (#713 shape). The raised message keeps the
-            # text because the CLI shows the single-mode guidance from it; HTTP uses `reason` only.
+            # #906: 경고는 #713과 같이 식별자만 싣는다. 올리는 예외의 문장은 그대로 둔다. CLI가 이
+            # 문장으로 단일 모드 안내를 보이고, HTTP는 `reason`만 쓴다.
             logger.warning("single SQLite auth store open failed (%s): %s", reason, safe_error_text(exc))
             raise SingleFileUnavailableError(str(exc), reason=reason) from exc
         except (RuntimeError, ValueError, OSError) as exc:

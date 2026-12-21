@@ -65,8 +65,8 @@ by-pack 적재기(`opencrab.pack.load_versions`)는 실행마다 새 식별자�
   - 임베딩 실패: 노드와 원문 쓰기의 임베딩 준비 실패, 공유 단위를 쓰지 않는 경로의 벡터 쓰기 실패(`opencrab/ontology/builder.py`, `opencrab/pack/source_writer.py`, `HybridQuery.ingest`), 로컬 GGUF의 유휴 해제 타이머와 `close()` 실패는 `db_errors.redacted_chain_text`(바깥부터 원인까지 예외 형 이름)를 싣는다. 감싼 예외가 많아 형 연쇄가 진단에 필요하다.
   - 초기화 실패: `SqliteVecStore`, Chroma 로컬 모드, 단일 SQLite 인증 저장소 열기의 경고는 #713과 같이 `db_errors.safe_error_text`를 싣는다.
   - GGUF 자동 다운로드 실패의 `RuntimeError`는 하위 예외의 형 이름과 수동 안내만 문장에 담는다. 원인은 `from exc` 연쇄로 남는다. 이 예외는 이 패키지가 올리므로 #895 판정이 문장을 응답에 실을 수 있다.
-  - 진단: 고정 메시지가 실패 자리를, 형 연쇄가 원인 종류를 보인다. 프레임이 더 필요하면 같은 입력으로 재현한다.
-  - 범위 밖: 다른 저장소 쓰기 실패 경고, 청크 적재와 검색의 경고는 #909에서 정한다.
+  - 진단: 고정 메시지가 실패 자리를, 형 연쇄가 원인 종류를 보인다. 프레임이 더 필요하면 같은 입력으로 재현한다. 단일 SQLite 인증 저장소 열기 실패는 HTTP 기록에 형 이름과 `reason`만 남는다. 작성된 안내(미승인, 결속 불일치)는 같은 설정으로 CLI를 실행해 본다. 올리는 `SingleFileUnavailableError`의 문장이 그 안내를 담는다.
+  - 범위 밖: 다른 저장소 쓰기 실패 경고, 위 세 자리 밖의 저장소 초기화 경고(로컬 그래프와 문서 저장소, PostgreSQL 저장소), 청크 적재와 검색의 경고는 #909에서 정한다.
   - 시험: `tests/test_issue906_prepare_warning_redaction.py`.
 - 이벤트와 표본의 용량을 제한한다. 초과나 누락이 발생하면 incomplete로 표시한다. 일부만 남은 기록을 완전한 기록으로 게시하거나 재생하지 않는다.
 - 기록 게시, 정리 또는 무결성 검증에 실패하면 관측 결과를 성공으로 보고하지 않는다. 원래 제품 작업의 실패와 관측 게시 실패를 구분한다.

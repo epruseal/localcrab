@@ -407,8 +407,8 @@ class OntologyBuilder:
                         if _loader_write:
                             logger.warning("노드 쓰기 %s/%s/%s reason=embedding_preparation_failed", space, node_type, node_id)
                         else:
-                            # #906: the embedding backend's text can carry paths, hosts or URLs. Log the
-                            # exception type chain only, with no traceback.
+                            # #906: 임베딩 백엔드의 문장은 경로, 호스트, URL을 담을 수 있다. 예외 형 연쇄만
+                            # 싣고 추적은 싣지 않는다.
                             logger.warning("Node embedding preparation failed: %s", redacted_chain_text(exc))
                         return {
                             "node_id": node_id, "space": space, "node_type": node_type,
@@ -651,7 +651,7 @@ class OntologyBuilder:
                 if _loader_write:
                     logger.warning("노드 쓰기 %s/%s/%s reason=vector_write_failed", space, node_type, node_id)
                 else:
-                    # #906: this write embeds the text, so an embedding failure lands here too.
+                    # #906: 이 쓰기가 임베딩을 하므로 임베딩 실패도 여기로 온다. 예외 형 연쇄만 싣는다.
                     logger.warning("Chroma node write failed for %s: %s", node_id, redacted_chain_text(exc))
                 output["stores"]["vector"] = _safe_store_status(exc)
         else:

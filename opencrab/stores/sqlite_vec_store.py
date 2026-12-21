@@ -555,7 +555,7 @@ class SqliteVecStore(_SqliteConnMixin):
             self.close()
             raise
         except Exception as exc:  # pragma: no cover - init failure path
-            # #906: the message can carry file paths. Log identifiers only (#713 shape).
+            # #906: 문장은 파일 경로를 담을 수 있다. #713과 같이 식별자만 싣는다.
             logger.warning("SqliteVecStore init failed: %s", safe_error_text(exc))
             self._available = False
 

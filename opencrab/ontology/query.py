@@ -2287,9 +2287,9 @@ class HybridQuery:
             # #168: this receipt's stores map flows straight into an MCP
             # response (pack.py's legacy ingest path, via write_source) --
             # str(exc) here would put a ChromaDB backend's own error text
-            # there. The caller gets only the exception's type name. #906:
-            # this write embeds the text, so the operator log also gets only
-            # the exception type chain, with no traceback.
+            # there. The caller gets only the exception's type name.
+            # #906: 이 쓰기가 임베딩을 하므로 운영 기록에도 예외 형 연쇄만
+            # 싣고 추적은 싣지 않는다.
             logger.warning("Ingest to ChromaDB failed: %s", redacted_chain_text(exc))
             result["stores"]["chromadb"] = f"error: {type(exc).__name__}"
 
