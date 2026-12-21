@@ -288,6 +288,37 @@ def test_uncaught_exception_hooks(imported):
         assert proc.stderr.count(secret) >= 2
 
 
+_CHAIN = (
+    "import sys, threading\n"
+    "import psycopg2.errors\n"
+    "from sqlalchemy import exc\n"
+    "calls = []\n"
+    "sys.excepthook = lambda t, v, tb: calls.append(('sys', str(v)))\n"
+    "threading.excepthook = lambda a: calls.append(('thread', str(a.exc_value)))\n"
+    "import opencrab\n"
+    "s = sys.argv[1]\n"
+    "def pg():\n"
+    "    orig = psycopg2.errors.CheckViolation('DETAIL:  Failing row contains (' + s + ').')\n"
+    "    return exc.IntegrityError('INSERT', None, orig)\n"
+    "for target in (lambda: (_ for _ in ()).throw(RuntimeError('plain')), lambda: (_ for _ in ()).throw(pg())):\n"
+    "    t = threading.Thread(target=target); t.start(); t.join()\n"
+    "for value in (RuntimeError('plain'), pg()):\n"
+    "    sys.excepthook(type(value), value, None)\n"
+    "print(calls)\n"
+)
+
+
+def test_hooks_chain_to_previous_hooks():
+    """설치 전의 hook을 보존한다. 정제 대상이 아니면 그 hook을 그대로 부르고, 대상이면 부르지 않는다."""
+    secret = _secret()
+    proc = subprocess.run([sys.executable, "-c", _CHAIN, secret], capture_output=True, text=True, timeout=120,
+                          cwd=ROOT)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "[('thread', 'plain'), ('sys', 'plain')]"
+    assert secret not in proc.stdout + proc.stderr
+    assert proc.stderr.count("Redacted exception chain: IntegrityError <- CheckViolation") == 2
+
+
 # ---------------------------------------------------------------------------
 # 경로 1: ASGI lifespan 기동 경계(Uvicorn이 문자열로 기록한다)
 # ---------------------------------------------------------------------------
