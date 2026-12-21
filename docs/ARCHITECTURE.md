@@ -814,7 +814,13 @@ make_vector_store(settings)
   `health_ttl` 15초). 연속 실패하면 간격이 두 배씩 늘어 `max_backoff`(120초)에서 멈춘다. 성공하면
   연속 실패 횟수가 0으로 돌아간다. 죽어 있는 엔드포인트 하나가 다음 엔드포인트 시도까지 지연시키지
   않는다. 모든 primary가 실패/건너뜀이면 로컬 GGUF 폴백. 복구된 primary는 건너뜀이 끝난 뒤 다시
-  쓰인다(`force_check()`로 즉시 해제 가능).
+  쓰인다(`force_check()`로 즉시 해제 가능). 실패, 건너뜀, 헬스체크 로그는 엔드포인트를
+  `primary[i]`(`OPENAI_API_BASE` 콤마 목록에서 빈 항목을 뺀 0부터 센 순서)로 가리킨다. 실패 로그는 예외 형
+  이름과 HTTP 상태 코드(응답이 있을 때)만 싣는다. 엔드포인트 URL과 예외 문장은 싣지 않는다(#593).
+  httpx가 요청마다 남기는 INFO 기록(`HTTP Request: ...`)은 `openai_embedding` import 때 거는
+  filter가 URL 자리를 `<url redacted>`로 바꾼다. 이 filter는 프로세스 안의 다른 httpx 요청 기록에도
+  적용된다. httpcore의 DEBUG 기록(호스트와 포트)과 서버가 정한 응답 사유 문구(reason phrase)는 대상이 아니다. 재현:
+  `.venv/bin/pytest tests/test_issue593_embed_failure_log_redaction.py -q`.
 - **폴백 질의 경고(#709)**: 로컬 GGUF 폴백의 벡터는 원격 서버의 벡터와 약간 다를 수 있다. 그래서
   폴백이 질의 문장을 임베딩하면 같은 데이터에서도 벡터 점수와 가까운 순위가 달라질 수 있다. 폴백은
   한 호출에서 성공한 primary가 없을 때 쓰인다. 이때 각 primary는 시도했다가 실패했거나, 건너뜀 기간
