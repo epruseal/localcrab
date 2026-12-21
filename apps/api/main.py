@@ -504,7 +504,7 @@ async def lifespan(app: FastAPI) -> Any:
 
 app = FastAPI(
     title="OpenCrab SaaS API",
-    version="1.3.0",
+    version="1.4.0",
     lifespan=lifespan,
 )
 
