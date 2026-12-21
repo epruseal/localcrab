@@ -119,8 +119,10 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
   대신 넣어 부른다. 두 종류를 함께 주면 `conflicting_coordinates`다.
 - 판본 저장소가 아니면 응답은 지금과 같고, 시간 인자나 재현 인자는
   `version_read_unavailable`이다. 인자 오류는 검색과 계량 기록 전에 돌려준다.
-- PostgreSQL 저장소가 쓰는 스키마에 판본 행이 있는데 설치나 벡터 보호가 불완전하거나 네
-  저장소가 한 스키마로 묶이지 않으면, 시간 인자가 없어도 `version_read_unavailable`이다.
+- 판본 저장소가 아닌데 저장소들이 쓰는 곳에 판본 행이 있으면, 시간 인자가 없어도
+  `version_read_unavailable`이다. PostgreSQL은 설치나 벡터 보호가 불완전하거나 네 저장소가 한
+  스키마로 묶이지 않은 경우다(#882). SQLite는 설치가 불완전하거나 네 저장소가 한 공유 파일로
+  묶이지 않은 경우다(#893).
 - REST `/api/query`는 같은 인자 다섯을 요청 본문의 선택 필드로, CLI `query`는 `--valid-at`,
   `--known-at`, `--known-seq`, `--epoch`, `--valid-window`로 받는다(시간 인자는 #868). 세 입구는
   같은 해석 함수를 불러 같은 좌표에서 같은 판본을 고른다. 오류는 같은 이름이다. REST는 400 응답의 `detail`에 싣는다.

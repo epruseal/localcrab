@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import sqlite3
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -625,18 +626,19 @@ def _resolve_pg(*, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterab
 _VERSION_DATA = tuple(t for t in vschema.TABLES if t not in ("record_tx", "record_clock"))
 
 
-# 판본 표 이름의 목록. SQLite 이름은 대소문자를 가리지 않으므로 ``schema_state``처럼 소문자로 비교한다.
+# 판본 표 이름의 목록. SQLite 이름은 대소문자를 가리지 않으므로 ``schema_state``처럼 대소문자 없이 비교한다.
+# 이름은 모두 ASCII다. 그래서 연결에 등록한 ``lower`` 함수 대신 ``COLLATE NOCASE``를 쓴다.
 _TABLE_LIST = ", ".join(f"'{t}'" for t in vschema.TABLES)
 
 
 def _sqlite_version_tables(conn: Any) -> set[str]:
     """파일에 있는 판본 표(소문자 이름). ``sqlite_master`` 한 건 조회다."""
     return {str(r[0]).lower() for r in conn.execute(
-        f"SELECT name FROM main.sqlite_master WHERE type = 'table' AND lower(name) IN ({_TABLE_LIST})")}  # noqa: S608
+        f"SELECT name FROM main.sqlite_master WHERE type = 'table' AND name COLLATE NOCASE IN ({_TABLE_LIST})")}  # noqa: S608
 
 
 def _sqlite_version_data(conn: Any) -> bool:
-    """파일의 판본 데이터 표에 행이 하나라도 있는가(#893). 호출자의 연결과 트랜잭션에서 읽는다."""
+    """파일의 판본 데이터 표에 행이 하나라도 있는가(#893). 호출자의 연결에서 읽는다."""
     present = _sqlite_version_tables(conn)
     return any(conn.execute(f'SELECT 1 FROM main."{t}" LIMIT 1').fetchone() is not None  # noqa: S608
                for t in _VERSION_DATA if t in present)
@@ -646,6 +648,7 @@ def _sqlite_mixed_version_data(graph: Any, docs: Any, vec: Any, sql: Any) -> boo
     """한 공유 파일로 묶이지 않은 배치에서 저장소들이 쓰는 공유 파일에 판본 행이 있는가(#893).
 
     판본 표는 공유 파일에만 설치되므로 공유 파일이 없는 저장소는 보지 않는다. 같은 공유 파일은 한 번만 본다.
+    닫혔거나 읽을 수 없는 공유 파일은 판본 행이 없다고 입증할 수 없으므로 ``version_read_unavailable``로 거부한다.
     """
     from opencrab.stores._single_file import SharedSqliteFile
 
@@ -655,7 +658,12 @@ def _sqlite_mixed_version_data(graph: Any, docs: Any, vec: Any, sql: Any) -> boo
         if not isinstance(shared, SharedSqliteFile) or id(shared) in seen:
             continue
         seen.add(id(shared))
-        if _sqlite_version_data(shared.connection()):
+        try:
+            found = _sqlite_version_data(shared.connection())
+        except (RuntimeError, ValueError, sqlite3.Error) as exc:
+            raise ReadError(read_tx.UNAVAILABLE,
+                            "a shared SQLite file of these stores cannot be checked for version rows") from exc
+        if found:
             return True
     return False
 

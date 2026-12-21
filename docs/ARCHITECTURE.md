@@ -1265,7 +1265,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ```bash
 .venv/bin/pytest tests/test_versioned_search_legs.py tests/test_versioned_search_response.py \
   tests/test_versioned_search_window.py tests/test_versioned_search_graph.py \
-  tests/test_versioned_search_compat.py tests/test_versions_read_judge_sql.py -q
+  tests/test_versioned_search_compat.py tests/test_versioned_search_sqlite_incomplete.py \
+  tests/test_versions_read_judge_sql.py -q
 
 # PostgreSQL 배치(H-T15). OPENCRAB_PG_TEST_URL이 있을 때 돈다
 .venv/bin/pytest tests/test_versioned_search_pg.py tests/test_versions_write_pg.py \
@@ -1306,7 +1307,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | 경로 | 단일 SQLite | PostgreSQL |
 | --- | --- | --- |
 | 판본 쓰기(MCP, REST, CLI, 적재기) | 인가 root 결속과 `installed`. 적재기는 `version_loader_builds`도 요구 | 네 저장소가 한 엔진과 스키마이고 배치 검사(`pg_write.layout_error`: 가시성, 설치, 벡터 컬럼과 보호)를 통과 |
-| 혼합 검색(`ontology_query`, `/api/query`, `opencrab query`) | `installed`이면 시점 판정. 아니면, 또는 네 저장소가 한 공유 파일이 아니면, 저장소들이 쓰는 공유 파일에 판본 행이 있을 때 `version_read_unavailable`. 판본 행이 없으면 기존 검색(#893) | 쓰기와 같은 배치 검사를 통과하면 시점 판정. 통과하지 못하고 저장소들이 쓰는 스키마에 판본 행이 있으면 `version_read_unavailable`. 판본 행이 없으면 기존 검색 |
+| 혼합 검색(`ontology_query`, `/api/query`, `opencrab query`) | 네 저장소가 한 공유 파일이고 `installed`이면 시점 판정. 그 밖에는 저장소들이 쓰는 공유 파일에 판본 행이 있으면 `version_read_unavailable`, 없으면 기존 검색(#893) | 쓰기와 같은 배치 검사를 통과하면 시점 판정. 통과하지 못하고 저장소들이 쓰는 스키마에 판본 행이 있으면 `version_read_unavailable`. 판본 행이 없으면 기존 검색 |
 | 판본 읽기 도구(`ontology_versions`, `ontology_get_node`의 판본 필드) | `read_tx`의 가용성 검사: `installed` | `read_tx`의 가용성 검사: 판본 표, 등록부, `record_clock` 한 행, `record_tx` 순번 0 행 |
 | 판본 팩 fork | 판본 표가 있으면 판본마다 현재 상태를 복사 | 판본 표가 있으면 쓰기와 같은 배치 검사. 통과하지 못하면 `version_fork_unsupported` |
 | 판본 행을 옮기는 팩 이동 | `installed`와 `packs.member_gen`. 열이 없으면 `version_move_unsupported` | 해당 없음(팩 이동은 단일 SQLite 전용, 그 밖은 `single_sqlite_required`) |

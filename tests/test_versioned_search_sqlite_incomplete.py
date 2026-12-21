@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 
 import pytest
@@ -83,6 +84,8 @@ def test_incomplete_install_with_version_rows_refuses_without_time_arguments(tmp
         with pytest.raises(HTTPException) as exc:
             e.rest("omega")
         assert exc.value.detail["error"] == "version_read_unavailable"
+        res = e.cli("omega")
+        assert res.exit_code == 1 and json.loads(res.stdout)["error"] == "version_read_unavailable", res.stdout
     finally:
         e.close()
 
@@ -137,6 +140,28 @@ def test_layout_of_two_shared_files_refuses_when_only_the_second_has_version_row
     finally:
         a.close()
         b.close()
+
+
+def test_mixed_layout_refuses_when_only_the_graph_file_has_version_rows(tmp_path, monkeypatch):
+    """판본 행이 등록부가 아닌 저장소들의 공유 파일에만 있어도 거부한다. 등록부 파일만 보는 구현을 막는다."""
+    a = plain(tmp_path, monkeypatch, "a", install=True)
+    b = recorded(tmp_path, monkeypatch, "b")
+    try:
+        assert_refused(lambda: resolve(b.graph, b.docs, b.vec, a.sql))
+    finally:
+        a.close()
+        b.close()
+
+
+def test_mixed_layout_with_a_closed_shared_file_refuses(tmp_path, monkeypatch):
+    """결합이 어긋난 배치에서 닫힌 공유 파일은 판본 행이 없다고 입증할 수 없으므로 거부한다."""
+    a = plain(tmp_path, monkeypatch, "a")
+    b = plain(tmp_path, monkeypatch, "b")
+    try:
+        b.close()
+        assert_refused(lambda: resolve(b.graph, a.docs, a.vec, a.sql))
+    finally:
+        a.close()
 
 
 def test_mixed_layout_without_version_rows_is_not_a_version_store(tmp_path, monkeypatch):
