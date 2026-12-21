@@ -2047,15 +2047,31 @@ def test_468_derived_write_store_failure_is_reported_like_the_normal_branch(stac
     assert derived_billing.on_ingest.call_count == normal_billing.on_ingest.call_count == 1
 
 
-@pytest.mark.parametrize("exc", [RuntimeError("registry down"), ValueError("bad grammar")])
-def test_468_exception_in_the_derivation_stage_is_an_item_error(stack, exc):
+_GRAMMAR_TEXT = "Node type 'NoSuchType' is not valid in space 'evidence'. Allowed types: Evidence, LogEntry, TextUnit."
+
+
+@pytest.mark.parametrize("kind", ["registry", "grammar", "foreign"])
+def test_468_exception_in_the_derivation_stage_is_an_item_error(stack, kind):
+    """#895: the item error keeps a message only when this codebase raised it.
+
+    ``grammar`` raises from the real validator, so its guidance stays.
+    ``foreign`` is a ``ValueError`` raised outside the ``opencrab`` package
+    (here, this test module), as a driver would raise it while it reads stored
+    data. It gets only the type name, like ``registry``'s ``RuntimeError``.
+    """
+    from opencrab.grammar.validator import validate_node
+
     _seed_logentry(stack, "codex/s/468-e")
     builder = stack["builder"]
     real_add_node = builder.add_node
+    exc_type = RuntimeError if kind == "registry" else ValueError
+    stored_name = "GrammarValidationError" if kind == "grammar" else exc_type.__name__
 
     def add_node(*args, **kw):
         if str(kw.get("node_id", "")).endswith(_DERIVED):
-            raise exc
+            if kind == "grammar":
+                validate_node("evidence", "NoSuchType").raise_node_grammar_error()
+            raise exc_type("registry down" if kind == "registry" else "stored value 468")
         return real_add_node(*args, **kw)
 
     with patch.object(builder, "add_node", side_effect=add_node):
@@ -2066,10 +2082,12 @@ def test_468_exception_in_the_derivation_stage_is_an_item_error(stack, exc):
         )
     assert result["status"] == "partial", result
     assert result["evidence_node"] is None and result["text_ingested"] is False, result
-    assert result["stores"]["evidence_node"] == f"error: {type(exc).__name__}", result
+    assert result["stores"]["evidence_node"] == f"error: {stored_name}", result
     assert len(result["node_errors"]) == 1, result
-    if isinstance(exc, ValueError):
-        assert result["node_errors"][0] == "codex/s/468-e (evidence/TextUnit): bad grammar"
+    if kind == "grammar":
+        assert result["node_errors"][0] == f"codex/s/468-e (evidence/TextUnit): {_GRAMMAR_TEXT}"
+    elif kind == "foreign":
+        assert result["node_errors"][0] == "codex/s/468-e (evidence/TextUnit): _ingest_into_pack failed (ValueError)"
     else:
         assert "registry down" not in result["node_errors"][0]
     # The node of the same request that came first stays written.
