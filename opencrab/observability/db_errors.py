@@ -133,8 +133,15 @@ def _link_name(exc: BaseException) -> str:
     return name if module in ("builtins", "__main__") else f"{module}.{name}"
 
 
+def _own_diag_parts(exc: BaseException) -> list[str]:
+    """psycopg2 오류 자신의 ``diag`` 식별자. 다른 예외의 ``diag`` 속성은 내용을 알 수 없으므로 읽지 않는다."""
+    if not isinstance(exc, _PG_ERRORS):
+        return []
+    return _diag_parts(getattr(exc, "diag", None))
+
+
 def _link_line(exc: BaseException) -> str:
-    return " ".join([_link_name(exc), *_diag_parts(getattr(exc, "diag", None))])
+    return " ".join([_link_name(exc), *_own_diag_parts(exc)])
 
 
 def redacted_chain_text(exc: BaseException) -> str:
@@ -143,7 +150,7 @@ def redacted_chain_text(exc: BaseException) -> str:
     예: ``VersionWriteError <- IntegrityError <- CheckViolation [23514] constraint=c pg_table=t``.
     """
     links, truncated = _links(exc)
-    names = [" ".join([type(link).__name__, *_diag_parts(getattr(link, "diag", None))]) for link in links]
+    names = [" ".join([type(link).__name__, *_own_diag_parts(link)]) for link in links]
     if truncated:
         names.append("...")
     return " <- ".join(names)
