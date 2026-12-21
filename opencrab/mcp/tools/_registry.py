@@ -20,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from opencrab.pack.write_gate import boundary_identity_violations
@@ -408,6 +409,52 @@ def safe_tool_error(source: str, exc: Exception) -> str:
         except Exception:  # noqa: BLE001
             pass
     return safe_message
+
+
+# 이 패키지(``opencrab``)의 폴더. ``client_error_text``가 예외를 올린 코드의 출처를 가르는 기준이다.
+_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _raised_in_package(exc: BaseException) -> bool:
+    """추적의 마지막 프레임이 이 패키지 안이면 참이다. 추적이 없거나 판정이 실패하면 거짓이다."""
+    try:
+        tb = exc.__traceback__
+        if tb is None:
+            return False
+        while tb.tb_next is not None:
+            tb = tb.tb_next
+        return Path(tb.tb_frame.f_code.co_filename).resolve().is_relative_to(_PACKAGE_ROOT)
+    except Exception:  # noqa: BLE001 - fail closed
+        return False
+
+
+def client_error_text(source: str, exc: Exception) -> str:
+    """Caller-facing text for an exception a NARROW catch took as a client error (#895).
+
+    The narrow catches (``ValueError`` family, ``NodeIdentityConflict``) keep
+    the message this codebase wrote for the caller -- grammar guidance, an
+    identity conflict on the caller's own id. The exception type cannot tell
+    that guidance from a ``ValueError`` a driver or library raised while it
+    read stored data (a value out of range, a parse failure): both are
+    ``ValueError``. So the origin decides: when the last traceback frame is
+    in the ``opencrab`` package, this codebase raised it and its message is
+    returned. Otherwise the text is ``safe_tool_error``'s fixed phrase and
+    type name, and the detail goes to the operator log. An exception with no
+    traceback, or one whose ``__str__`` fails, also gets the safe text.
+
+    Limit: a message this codebase raised is trusted as written. Code that
+    raises must not put stored values into the message, and a builtin such
+    as ``int()`` called by this codebase on a stored value is attributed to
+    this codebase.
+    """
+    if _raised_in_package(exc):
+        try:
+            text = str(exc)
+        except Exception:  # noqa: BLE001 - a broken __str__ must not break the response
+            text = None
+        if type(text) is str:
+            return text
+    return safe_tool_error(source, exc)
 
 
 def _envelope(fn: Callable[..., Any]) -> Callable[..., Any]:

@@ -27,6 +27,7 @@ from opencrab.common.graph_identity import NodeIdentityConflict
 from opencrab.config import get_settings
 from opencrab.grammar.validator import describe_grammar
 from opencrab.locking import close_quietly, write_lock
+from opencrab.mcp.tools import client_error_text, safe_tool_error
 from opencrab.observability import db_errors
 from opencrab.ontology.builder import OntologyBuilder
 from opencrab.ontology.impact import ImpactEngine
@@ -209,11 +210,15 @@ def _is_timeout_exc(exc: BaseException) -> bool:
 
 
 def _classify_count_exc(exc: BaseException) -> CountResult:
-    # #892: PostgreSQL 오류 문장은 행 값을 담는다. 응답의 detail에는 식별자 요약만 싣는다.
-    detail = db_errors.log_safe_text(exc)
-    if _is_timeout_exc(exc):
-        return CountResult(value=0, status="timeout", detail=detail or None)
-    return CountResult(value=0, status="error", detail=detail or type(exc).__name__)
+    # #895: 응답의 detail에는 예외 형 이름만 싣는다(#168). 저장소 예외 문장은 행 값이나 SQL 문장을 담는다.
+    # 원인은 운영 기록으로 간다. 예외를 객체로 넘기므로 PostgreSQL 문장은 #892 정제기가 뺀다.
+    name = type(exc).__name__
+    status = "timeout" if _is_timeout_exc(exc) else "error"
+    try:
+        logger.warning("usage count failed: status=%s error_type=%s: %s", status, name, exc)
+    except Exception:  # noqa: BLE001 -- 기록 실패가 집계 결과를 바꾸지 않는다
+        pass
+    return CountResult(value=0, status=status, detail=name)
 
 
 def _safe_count(fn: Any) -> CountResult:
@@ -686,7 +691,7 @@ def ingest_text(
         reject_boundary_identity({"metadata": payload.metadata})
     except ValueError as exc:
         # Client error, not a 500 -- same shape the grammar failures below use.
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=client_error_text("ingest", exc)) from exc
     from opencrab.auth import principal_scope
     from opencrab.pack.ownership import resolve_write_pack
     from opencrab.pack.source_writer import preflight_source_write, write_source
@@ -729,7 +734,7 @@ def ingest_text(
             # rejection /api/nodes has always mapped to 422 is reachable here
             # too. It is a RuntimeError subclass, so without this it would be a
             # 500 for what is squarely a client error.
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=client_error_text("ingest", exc)) from exc
 
         # Adapter: keep the pre-#148 envelope (source_id/stores/vector_id at
         # the top level, no receipt "metadata") rather than handing the
@@ -971,7 +976,7 @@ def add_node(
         reject_boundary_identity({"properties": payload.properties})
     except ValueError as exc:
         # Client error, not a 500 -- same shape the grammar failures below use.
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=client_error_text("add_node", exc)) from exc
     # Route through the shared OntologyBuilder so HTTP and MCP writes converge:
     # deep grammar + required-field validation, receipt stamping, role-based
     # store keys and audit are all produced once. owner_id/pack_id are now
@@ -993,7 +998,7 @@ def add_node(
             _meter_call(ctx, auth, "/api/nodes")
     except (ValueError, NodeIdentityConflict) as exc:
         # Grammar / required-field validation failure — a client error, not a 500.
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=client_error_text("add_node", exc)) from exc
     except PackNotFoundError:
         # #143 invariant 7: identical response for "doesn't exist at all" and
         # "exists but it's someone else's private pack" -- the response body
@@ -1021,7 +1026,7 @@ def add_edge(
         reject_boundary_identity({"properties": payload.properties})
     except ValueError as exc:
         # Client error, not a 500 -- same shape the grammar failures below use.
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=client_error_text("add_edge", exc)) from exc
     # Shared OntologyBuilder path (see add_node). The builder resolves real node
     # types via the graph store's lookup_node_type, validates the relation, and
     # produces a receipt + role-based store keys + audit in one place.
@@ -1043,7 +1048,7 @@ def add_edge(
             )
             _meter_call(ctx, auth, "/api/edges")
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=client_error_text("add_edge", exc)) from exc
     except PackNotFoundError:
         raise HTTPException(status_code=404, detail="pack not found; use pack_create first") from None
     except PackForbiddenError:
@@ -1160,8 +1165,10 @@ def list_nodes(
     # export/fork, which would let a node outside the caller's scope through via
     # source/source_id inference (design #147 §3.4b). Every backend implements
     # the _scoped pair.
-    scope_list = sorted(read_scope(ctx.sql, auth.principal))
     try:
+        # #895: the scope read is a store read too, so its failure gets the
+        # same safe 500 body as the graph reads below (as in list_edges).
+        scope_list = sorted(read_scope(ctx.sql, auth.principal))
         raw = ctx.graph.export_nodes_scoped(scope_list, limit=NODE_VIZ_LIMIT)
 
         # Computed from the same edge set the graph view renders, so the two
@@ -1190,8 +1197,8 @@ def list_nodes(
             })
         return {"nodes": nodes, "total": len(nodes)}
     except Exception as exc:
-        logger.exception("list_nodes failed")
-        raise HTTPException(status_code=500, detail=str(exc))
+        # #895: 응답에는 고정 문구와 형 이름만 싣는다(#168). 원인과 추적은 safe_tool_error가 운영 기록에 남긴다.
+        raise HTTPException(status_code=500, detail=safe_tool_error("list_nodes", exc)) from None
 
 
 @app.get("/api/edges")
@@ -1219,8 +1226,8 @@ def list_edges(
             })
         return {"edges": edges, "total": len(edges)}
     except Exception as exc:
-        logger.exception("list_edges failed")
-        raise HTTPException(status_code=500, detail=str(exc))
+        # #895: list_nodes와 같은 응답 규칙이다.
+        raise HTTPException(status_code=500, detail=safe_tool_error("list_edges", exc)) from None
 
 
 def _pack_view(row: dict[str, Any], user_id: str) -> dict[str, Any]:
@@ -1267,7 +1274,7 @@ def set_pack_visibility(
     try:
         row = set_visibility(ctx.sql, auth.principal, pack_id, payload.visibility)
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=client_error_text("set_pack_visibility", exc)) from exc
     except PackNotFoundError:
         # #143 invariant 7: identical response for "doesn't exist at all" and
         # "exists but it's someone else's private pack" -- the response body
