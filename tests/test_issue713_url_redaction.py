@@ -89,6 +89,11 @@ SAME_AS_USER = f"postgresql://{SECRET}:{SECRET}@{REFUSED}/{SECRET}"
 ENCODED_PASSWORD = f"postgresql://alice:{quote(LEFT + '@/' + RIGHT, safe='')}@{REFUSED}/nodb"
 BAD_PERCENT = f"postgresql://alice:{LEFT}%zz{RIGHT}@{REFUSED}/nodb"  # libpq quotes the bad token
 NON_UTF8 = f"postgresql://alice:{SECRET}\udcff@{REFUSED}/nodb"  # surrogate escape of a non-UTF-8 byte
+# A nested libpq DSN in the query. SQLAlchemy passes it to psycopg2 as ``dsn=``, libpq refuses the bad
+# percent-encoding, and the error quotes the token, password included.
+NESTED_BAD_PERCENT = f"postgresql://alice@{REFUSED}/nodb?dsn=" + quote(
+    f"postgresql://alice:{LEFT}%zz{RIGHT}@{REFUSED}/nodb", safe=""
+)
 
 ALL_INPUTS = {
     "with_password": WITH_PASSWORD,
@@ -105,6 +110,7 @@ ALL_INPUTS = {
     "encoded_password": ENCODED_PASSWORD,
     "bad_percent": BAD_PERCENT,
     "non_utf8": NON_UTF8,
+    "nested_bad_percent": NESTED_BAD_PERCENT,
 }
 NAMES = sorted(ALL_INPUTS)
 
@@ -542,3 +548,164 @@ class TestProductLogs:
         assert not store.available
         assert_no_secret(caplog.text)
         assert "ChromaDB unavailable (http://u:***@127.0.0.1:1): _EchoError" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# A bad percent-encoding through the real entry points (lead ruling on finding 4)
+#
+# The SQLAlchemy exception object still holds the driver text. These tests show
+# that no output channel carries it: stdout, stderr, log records at DEBUG and
+# an uncaught traceback. The #892 hooks and safe_error_text do the work.
+# ---------------------------------------------------------------------------
+
+BAD_PERCENT_NAMES = ["bad_percent", "nested_bad_percent"]
+_ENV_DROP = (
+    "POSTGRES_URL", "OPENCRAB_PG_TEST_URL", "SINGLE_SQLITE_FILE", "STORAGE_MODE", "VECTOR_BACKEND",
+    "EMBEDDING_BACKEND", "NEO4J_URI", "NEO4J_PASSWORD", "MONGODB_URI", "LOCAL_DATA_DIR",
+)
+# Root logging at DEBUG to stderr, then the script as ``__main__``.
+_RUN_SCRIPT = (
+    "import logging, runpy, sys; logging.basicConfig(level=logging.DEBUG, stream=sys.stderr); "
+    "path = sys.argv[1]; sys.argv = sys.argv[1:]; runpy.run_path(path, run_name='__main__')"
+)
+
+
+def _entry_env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _ENV_DROP}
+    env["LOCALCRAB_ENV_FILE"] = os.devnull
+    env["LOCAL_DATA_DIR"] = str(tmp_path / "data")
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(SCRIPTS_DIR), env.get("PYTHONPATH", "")) if p)
+    env["COLUMNS"] = "100000"  # rich must not wrap a marker across two lines
+    env["PGCONNECT_TIMEOUT"] = "5"
+    env["ANONYMIZED_TELEMETRY"] = "False"  # chromadb: no outbound telemetry from a test
+    env.update(extra)
+    return env
+
+
+def _run_entry(tmp_path: Path, argv: list[str], **extra: str) -> subprocess.CompletedProcess[str]:
+    work = tmp_path / "cwd"
+    work.mkdir(exist_ok=True)
+    return subprocess.run(
+        [sys.executable, *argv], cwd=work, env=_entry_env(tmp_path, **extra),
+        capture_output=True, text=True, timeout=300, check=False,
+    )
+
+
+def test_control_sqlalchemy_error_quotes_the_nested_password() -> None:
+    """Without the output guards the exception text and traceback carry the password."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.exc import DBAPIError
+
+    engine = create_engine(normalize_pg_url(NESTED_BAD_PERCENT), connect_args=pg_connect_args(NESTED_BAD_PERCENT))
+    with pytest.raises(DBAPIError) as caught:
+        engine.connect()
+    text = "".join(traceback.format_exception(caught.value))
+    assert LEFT in str(caught.value) and RIGHT in text
+
+
+class TestBadPercentThroughEntryPoints:
+    @pytest.mark.parametrize("mode", [(), ("--dry-run",)], ids=["apply", "dry-run"])
+    @pytest.mark.parametrize("name", BAD_PERCENT_NAMES)
+    def test_migrate_sqlite_to_pg(self, tmp_path: Path, name: str, mode: tuple[str, ...]) -> None:
+        sql_db = tmp_path / "opencrab.db"
+        sqlite3.connect(sql_db).close()
+        proc = _run_entry(tmp_path, [
+            "-c", _RUN_SCRIPT, str(SCRIPTS_DIR / "migrate_sqlite_to_pg.py"), "--sql-db", str(sql_db),
+            "--only", "sql", "--pg-url", ALL_INPUTS[name], *mode,
+        ])
+        assert_no_secret(proc.stdout + proc.stderr)
+        assert f"# pg-url   : {redacted_url(ALL_INPUTS[name])}" in proc.stdout
+        if mode:
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+        else:
+            assert proc.returncode == 1, proc.stdout + proc.stderr
+            assert "! version guard could not run: " in proc.stdout
+
+    @pytest.mark.parametrize("mode", [("--skip-graph",), ("--dry-run",)], ids=["apply", "dry-run"])
+    @pytest.mark.parametrize("name", BAD_PERCENT_NAMES)
+    def test_migrate_to_local(self, tmp_path: Path, name: str, mode: tuple[str, ...]) -> None:
+        proc = _run_entry(tmp_path, [
+            "-c", _RUN_SCRIPT, str(SCRIPTS_DIR / "migrate_to_local.py"), *mode,
+            "--local-data-dir", str(tmp_path / "data"), "--pg-url", ALL_INPUTS[name],
+            "--neo4j-uri", f"bolt://{REFUSED}", "--mongo-uri", f"mongodb://{REFUSED}",
+            "--chroma-host", "127.0.0.1", "--chroma-port", "1",
+        ])
+        assert_no_secret(proc.stdout + proc.stderr)
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert f"PostgreSQL: {redacted_url(ALL_INPUTS[name])}: " in proc.stdout
+
+    @pytest.mark.parametrize("name", BAD_PERCENT_NAMES)
+    def test_migrate_to_local_sql_step(
+        self, tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The apply path past the preflight: migrate_sql fails and main() reports it."""
+        from rich.console import Console
+
+        buf = io.StringIO()
+        monkeypatch.setattr(mig, "console", Console(file=buf, width=100000, color_system=None))
+        monkeypatch.setattr(mig, "preflight", lambda args: {"counts": {}, "pg_engine": None})
+        monkeypatch.setattr(mig, "check_reverse_preflight", lambda *a, **k: None)
+        monkeypatch.setattr(mig, "backup_local_data", lambda *a, **k: None)
+        monkeypatch.setattr(sys, "argv", [
+            "migrate_to_local.py", "--skip-graph", "--skip-docs", "--skip-vectors",
+            "--local-data-dir", str(tmp_path / "data"), "--pg-url", ALL_INPUTS[name],
+        ])
+        monkeypatch.setenv("PGCONNECT_TIMEOUT", "5")
+        caplog.set_level(logging.DEBUG)
+        assert mig.main() == 1
+        captured = capsys.readouterr()
+        out = buf.getvalue()
+        assert_no_secret(out + captured.out + captured.err + caplog.text)
+        assert "! 마이그레이션 실패" in out
+
+    @pytest.mark.parametrize("name", BAD_PERCENT_NAMES)
+    def test_product_store_construction_and_uncaught_traceback(self, tmp_path: Path, name: str) -> None:
+        """The pg factories log their connect failure, then an uncaught error reaches the #892 hook."""
+        code = (
+            "import logging, sys; logging.basicConfig(level=logging.DEBUG, stream=sys.stderr)\n"
+            "from opencrab.config import get_settings\n"
+            "from opencrab.stores import factory\n"
+            "from opencrab.stores.pg_vector_store import PgVectorStore\n"
+            "cfg = get_settings()\n"
+            "for make in (factory.make_sql_store, factory.make_graph_store, factory.make_doc_store):\n"
+            "    print(make.__name__, 'available', make(cfg).available)\n"
+            "vec = PgVectorStore(factory._get_pg_engine(cfg.postgres_url),\n"
+            "                    embedding_function=lambda texts: [[0.0] * 4 for _ in texts], dim=4)\n"
+            "print('PgVectorStore available', vec.available)\n"
+            "# The CLI sites that print str(exc) without the #892 guard (#897): what would they print?\n"
+            "from opencrab.pack.read_scope import assert_registry_covers_graph\n"
+            "sql, graph = factory.make_sql_store(cfg), factory.make_graph_store(cfg)\n"
+            "calls = [('registry', lambda: assert_registry_covers_graph(sql, graph)),\n"
+            "         ('sql_ping', sql.ping), ('graph_ping', graph.ping), ('vec_count', vec.count),\n"
+            "         ('sql_require', sql._require_available), ('graph_require', graph._require_available)]\n"
+            "for site, call in calls:\n"
+            "    try:\n"
+            "        print('site', site, 'returned', call())\n"
+            "    except Exception as exc:\n"
+            "        print('site', site, 'printed', type(exc).__name__, f'{exc}')\n"
+            "factory._get_pg_engine(cfg.postgres_url).connect()\n"
+        )
+        proc = _run_entry(tmp_path, ["-c", code], STORAGE_MODE="pg", POSTGRES_URL=ALL_INPUTS[name])
+        assert_no_secret(proc.stdout + proc.stderr)
+        assert proc.returncode == 1
+        for line in ("make_sql_store available False", "make_graph_store available False",
+                     "make_doc_store available False", "PgVectorStore available False"):
+            assert line in proc.stdout, proc.stdout + proc.stderr
+        assert proc.stdout.count("site ") == 6, proc.stdout + proc.stderr
+        assert "Traceback" in proc.stderr
+
+    @pytest.mark.parametrize("name", BAD_PERCENT_NAMES)
+    def test_opencrab_status_cli(self, tmp_path: Path, name: str) -> None:
+        code = (
+            "import logging, sys; logging.basicConfig(level=logging.DEBUG, stream=sys.stderr)\n"
+            "from opencrab.cli import main\n"
+            "sys.argv = ['opencrab', 'status']\n"
+            "main()\n"
+        )
+        proc = _run_entry(
+            tmp_path, ["-c", code], STORAGE_MODE="pg", POSTGRES_URL=ALL_INPUTS[name],
+            VECTOR_BACKEND="pgvector", EMBEDDING_BACKEND="minilm",
+        )
+        assert_no_secret(proc.stdout + proc.stderr)
+        assert "UNAVAILABLE" in proc.stdout, proc.stdout + proc.stderr
