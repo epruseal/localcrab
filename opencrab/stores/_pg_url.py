@@ -9,6 +9,10 @@ PostgreSQL server is even reachable.
 
 ``normalize_pg_url`` closes this gap at every ``create_engine()`` call site
 in this project (see ``docs/gate-recipes.md`` for the full call-site list).
+
+#713: parse failures raise ``UnparseableDatabaseURLError`` without the URL text,
+and ``connect_psycopg2`` raises ``DatabaseConnectError`` without the DSN text.
+Both keep passwords out of messages, tracebacks and exception chains.
 """
 
 from __future__ import annotations
@@ -31,10 +35,15 @@ class UnparseableDatabaseURLError(ArgumentError, ValueError):
 def _parse(url: str) -> Any:
     """Parse ``url`` with ``make_url``. A failure raises an error without the input text.
 
+    A string that cannot be encoded as UTF-8 (a surrogate escape from bytes
+    that are not UTF-8) is refused too: the driver would fail later with a
+    ``UnicodeEncodeError`` whose repr quotes the string.
+
     The new error is raised outside the ``except`` block, so it has no
     ``__context__`` that a traceback could print.
     """
     try:
+        url.encode("utf-8")
         return make_url(url)
     except Exception:  # noqa: BLE001 -- every parse failure can quote the input
         pass
@@ -59,9 +68,13 @@ def normalize_pg_url(url: str) -> str:
     parsed = _parse(url)
     if parsed.drivername not in ("postgresql", "postgres"):
         return url
-    return parsed.set(drivername="postgresql+psycopg2").render_as_string(
-        hide_password=False
-    )
+    try:
+        return parsed.set(drivername="postgresql+psycopg2").render_as_string(
+            hide_password=False
+        )
+    except Exception:  # noqa: BLE001 -- the error text can quote the password
+        pass
+    raise UnparseableDatabaseURLError("database URL could not be rewritten (value withheld)")
 
 
 def application_name() -> str:
@@ -97,6 +110,6 @@ def connect_psycopg2(url: str, **kwargs: Any) -> Any:
 
     try:
         return psycopg2.connect(url, **kwargs)
-    except psycopg2.Error as exc:
-        failure = " ".join(part for part in (type(exc).__name__, exc.pgcode) if part)
+    except Exception as exc:  # noqa: BLE001 -- UnicodeEncodeError and others can quote the DSN too
+        failure = " ".join(part for part in (type(exc).__name__, getattr(exc, "pgcode", None)) if part)
     raise DatabaseConnectError(f"PostgreSQL connection failed: {failure} (message withheld)")

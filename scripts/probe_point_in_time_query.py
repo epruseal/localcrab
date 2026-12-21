@@ -1179,7 +1179,6 @@ def make_sqlite(path: str) -> DB:
 
 
 def make_pg(url: str):
-
     from opencrab.stores._pg_url import connect_psycopg2  # #713: no DSN in errors
 
     schema = f"probe809_{os.getpid()}_{os.urandom(4).hex()}"

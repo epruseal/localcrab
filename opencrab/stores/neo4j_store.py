@@ -40,8 +40,8 @@ from opencrab.common.graph_identity import (
     prepare_node,
     validate_digest,
 )
+from opencrab.common.neo4j_driver import display_uri
 from opencrab.observability.db_errors import safe_error_text
-from opencrab.observability.url_text import redacted_url
 
 logger = logging.getLogger(__name__)
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -82,12 +82,12 @@ class Neo4jStore:
             self._available = True
             self._initialise_schema_state()
             if self._database:
-                logger.info("Neo4j connected at %s (database=%s)", redacted_url(self._uri), self._database)
+                logger.info("Neo4j connected at %s (database=%s)", display_uri(self._uri), self._database)
             else:
-                logger.info("Neo4j connected at %s", redacted_url(self._uri))
+                logger.info("Neo4j connected at %s", display_uri(self._uri))
         except Exception as exc:
             # #713: a driver message can quote the URI. Log the redacted URI and identifiers only.
-            logger.warning("Neo4j unavailable (%s): %s", redacted_url(self._uri), safe_error_text(exc))
+            logger.warning("Neo4j unavailable (%s): %s", display_uri(self._uri), safe_error_text(exc))
             self._available = False
 
     @property

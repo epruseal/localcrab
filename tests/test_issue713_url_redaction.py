@@ -8,6 +8,12 @@ every marker and its percent-encoded forms in the whole output.
 Control tests show that the same inputs leak through the old code paths
 (``make_url`` errors, ``render_as_string``, ``split("@")``, raw driver
 messages), so a pass here is not an empty check.
+
+Test ids are fixed names (``ids=``): the markers change on every run.
+Inputs that a connection attempt resolves point at ``127.0.0.1`` port 1 (``PGPORT=1``
+for an input without a port), so
+no test depends on DNS, except ``unencoded_at`` whose host is
+``<marker>@127.0.0.1`` (not a valid DNS name; the resolver fails at once).
 """
 
 from __future__ import annotations
@@ -15,6 +21,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -30,8 +37,13 @@ import pytest
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
-from opencrab.common.neo4j_driver import Neo4jDriverConfigError, make_driver
-from opencrab.observability.url_text import HIDDEN_URL, redacted_url
+from opencrab.common.neo4j_driver import (
+    Neo4jDriverConfigError,
+    display_uri,
+    driver_uri,
+    make_driver,
+)
+from opencrab.observability.url_text import HIDDEN_URL, redacted_host, redacted_url
 from opencrab.stores._pg_url import (
     DatabaseConnectError,
     UnparseableDatabaseURLError,
@@ -45,6 +57,7 @@ SCRIPTS_DIR = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import bench_graph_backends as bench  # noqa: E402
+import migrate_graph_identity as graph_identity  # noqa: E402
 import migrate_to_local as mig  # noqa: E402
 import repair_pgvector_legacy_none_owner as repair  # noqa: E402
 
@@ -61,7 +74,7 @@ def assert_no_secret(text: str, markers: tuple[str, ...] = MARKERS) -> None:
             assert form not in text
 
 
-# The four input kinds of the issue, plus parser quirks found in the design review.
+# The four input kinds of the issue, plus parser quirks found in the reviews.
 WITH_PASSWORD = f"postgresql://alice:{SECRET}@{REFUSED}/nodb"
 NO_PASSWORD = f"postgresql://alice@{REFUSED}/nodb"
 KEY_VALUE_DSN = f"host=127.0.0.1 port=1 user=alice password={SECRET} dbname=nodb"
@@ -69,10 +82,13 @@ PASSWORD_AS_PORT = f"postgresql://alice:{SECRET}/nodb"  # host left out: make_ur
 NOT_A_URL = f"not a url {SECRET}"
 QUERY_PASSWORD = f"postgresql://alice@{REFUSED}/nodb?sslmode=disable&password={SECRET}"
 UNENCODED_AT = f"postgresql://alice:{LEFT}@{RIGHT}@{REFUSED}/nodb"  # host becomes "<RIGHT>@127.0.0.1"
-SLASH_IN_USER = f"postgresql://al/ice:{SECRET}@{REFUSED}/nodb"  # database becomes "ice:<secret>@..."
-QUERY_BEFORE_AT = f"postgresql://127.0.0.1?password={LEFT}@{RIGHT}"  # user "127.0.0.1?password=<LEFT>"
+SLASH_IN_USER = f"postgresql://127.0.0.1/x:{SECRET}@{REFUSED}/nodb"  # database becomes "x:<secret>@..."; port from PGPORT
+QUERY_BEFORE_AT = f"postgresql://h?password={SECRET}@{REFUSED}/nodb"  # user becomes "h?password=<secret>"
+FRAGMENT = f"postgresql://alice@127.0.0.1#{SECRET}/nodb"  # host becomes "127.0.0.1#<secret>"
+SAME_AS_USER = f"postgresql://{SECRET}:{SECRET}@{REFUSED}/{SECRET}"
 ENCODED_PASSWORD = f"postgresql://alice:{quote(LEFT + '@/' + RIGHT, safe='')}@{REFUSED}/nodb"
 BAD_PERCENT = f"postgresql://alice:{LEFT}%zz{RIGHT}@{REFUSED}/nodb"  # libpq quotes the bad token
+NON_UTF8 = f"postgresql://alice:{SECRET}\udcff@{REFUSED}/nodb"  # surrogate escape of a non-UTF-8 byte
 
 ALL_INPUTS = {
     "with_password": WITH_PASSWORD,
@@ -84,9 +100,13 @@ ALL_INPUTS = {
     "unencoded_at": UNENCODED_AT,
     "slash_in_user": SLASH_IN_USER,
     "query_before_at": QUERY_BEFORE_AT,
+    "fragment": FRAGMENT,
+    "same_as_user": SAME_AS_USER,
     "encoded_password": ENCODED_PASSWORD,
     "bad_percent": BAD_PERCENT,
+    "non_utf8": NON_UTF8,
 }
+NAMES = sorted(ALL_INPUTS)
 
 
 # ---------------------------------------------------------------------------
@@ -95,10 +115,12 @@ ALL_INPUTS = {
 
 
 class TestControlsLeakWithoutTheFix:
-    @pytest.mark.parametrize("url", [QUERY_PASSWORD, UNENCODED_AT, SLASH_IN_USER, QUERY_BEFORE_AT])
-    def test_hide_password_rendering_leaks(self, url: str) -> None:
+    @pytest.mark.parametrize(
+        "name", ["query_password", "unencoded_at", "slash_in_user", "query_before_at", "fragment", "same_as_user"]
+    )
+    def test_hide_password_rendering_leaks(self, name: str) -> None:
         """The old display in repair_pgvector_legacy_none_owner.py."""
-        rendered = make_url(url).render_as_string(hide_password=True)
+        rendered = make_url(ALL_INPUTS[name]).render_as_string(hide_password=True)
         assert any(marker in rendered for marker in MARKERS)
 
     def test_make_url_error_quotes_the_password(self) -> None:
@@ -117,6 +139,13 @@ class TestControlsLeakWithoutTheFix:
             psycopg2.connect(BAD_PERCENT)
         assert LEFT in str(caught.value) and RIGHT in str(caught.value)
 
+    def test_psycopg2_non_utf8_error_quotes_the_password(self) -> None:
+        import psycopg2
+
+        with pytest.raises(UnicodeEncodeError) as caught:
+            psycopg2.connect(NON_UTF8)
+        assert SECRET in repr(caught.value)
+
     def test_neo4j_driver_error_quotes_the_uri(self) -> None:
         from neo4j import GraphDatabase
 
@@ -124,14 +153,21 @@ class TestControlsLeakWithoutTheFix:
             GraphDatabase.driver(f"bolt://neo4j:{SECRET}@{REFUSED}", auth=("neo4j", "x"))
         assert SECRET in str(caught.value)
 
+    def test_neo4j_driver_path_warning_quotes_the_uri(self) -> None:
+        from neo4j import GraphDatabase
+
+        with pytest.warns(DeprecationWarning) as record:
+            GraphDatabase.driver(f"bolt://{REFUSED}/{SECRET}", auth=("neo4j", "x")).close()
+        assert any(SECRET in str(w.message) for w in record)
+
 
 # ---------------------------------------------------------------------------
-# redacted_url
+# redacted_url and redacted_host
 # ---------------------------------------------------------------------------
 
 
 class TestRedactedUrl:
-    @pytest.mark.parametrize("name", sorted(ALL_INPUTS))
+    @pytest.mark.parametrize("name", NAMES)
     def test_no_input_shows_the_password(self, name: str) -> None:
         assert_no_secret(redacted_url(ALL_INPUTS[name]))
 
@@ -145,11 +181,19 @@ class TestRedactedUrl:
         assert redacted_url(QUERY_PASSWORD) == f"postgresql://alice@{REFUSED}/nodb?[query hidden]"
 
     @pytest.mark.parametrize(
-        "url",
-        [KEY_VALUE_DSN, PASSWORD_AS_PORT, NOT_A_URL, UNENCODED_AT, SLASH_IN_USER, QUERY_BEFORE_AT, "", None, 42],
+        "name",
+        ["key_value_dsn", "password_as_port", "not_a_url", "unencoded_at", "slash_in_user", "query_before_at",
+         "fragment", "same_as_user", "non_utf8"],
     )
-    def test_unsafe_or_unparseable_input_is_fully_hidden(self, url: Any) -> None:
-        assert redacted_url(url) == HIDDEN_URL
+    def test_unsafe_or_unparseable_input_is_fully_hidden(self, name: str) -> None:
+        assert redacted_url(ALL_INPUTS[name]) == HIDDEN_URL
+
+    @pytest.mark.parametrize("value", ["", None, 42], ids=["empty", "none", "int"])
+    def test_non_url_values_are_fully_hidden(self, value: Any) -> None:
+        assert redacted_url(value) == HIDDEN_URL
+
+    def test_default_config_url_is_hidden_because_user_equals_password(self) -> None:
+        assert redacted_url("postgresql://opencrab:opencrab@localhost:5432/opencrab") == HIDDEN_URL
 
     def test_ipv6_host_and_port(self) -> None:
         assert redacted_url(f"postgresql://alice:{SECRET}@[::1]:5433/db") == "postgresql://alice:***@[::1]:5433/db"
@@ -157,11 +201,15 @@ class TestRedactedUrl:
     def test_encoded_separators_in_password_are_not_separators(self) -> None:
         assert redacted_url(ENCODED_PASSWORD) == f"postgresql://alice:***@{REFUSED}/nodb"
 
-    @pytest.mark.parametrize(
-        "url", ["sqlite:////abs/opencrab.db", "sqlite:///:memory:", "bolt://localhost:7687"]
-    )
+    @pytest.mark.parametrize("url", ["sqlite:////abs/opencrab.db", "sqlite:///:memory:", "bolt://localhost:7687"])
     def test_urls_without_secrets_render_unchanged(self, url: str) -> None:
         assert redacted_url(url) == url
+
+    def test_redacted_host(self) -> None:
+        assert redacted_host("chroma.local") == "chroma.local"
+        assert redacted_host(f"http://u:{SECRET}@127.0.0.1") == "http://u:***@127.0.0.1"
+        assert redacted_host(f"u:{SECRET}@127.0.0.1") == HIDDEN_URL
+        assert redacted_host(None) == HIDDEN_URL
 
 
 # ---------------------------------------------------------------------------
@@ -174,11 +222,11 @@ def _all_text(exc: BaseException) -> str:
 
 
 class TestPgUrlErrors:
-    @pytest.mark.parametrize("func", [normalize_pg_url, pg_connect_args])
-    @pytest.mark.parametrize("url", [PASSWORD_AS_PORT, KEY_VALUE_DSN, NOT_A_URL])
-    def test_parse_error_has_no_password_in_text_or_chain(self, func: Any, url: str) -> None:
+    @pytest.mark.parametrize("func", [normalize_pg_url, pg_connect_args], ids=["normalize", "connect_args"])
+    @pytest.mark.parametrize("name", ["password_as_port", "key_value_dsn", "not_a_url", "non_utf8"])
+    def test_parse_error_has_no_password_in_text_or_chain(self, func: Any, name: str) -> None:
         with pytest.raises(UnparseableDatabaseURLError) as caught:
-            func(url)
+            func(ALL_INPUTS[name])
         exc = caught.value
         assert isinstance(exc, ArgumentError) and isinstance(exc, ValueError)
         assert exc.__cause__ is None and exc.__context__ is None
@@ -191,8 +239,9 @@ class TestPgUrlErrors:
             create_engine(normalize_pg_url(PASSWORD_AS_PORT), hide_parameters=True)
         assert_no_secret(_all_text(caught.value))
 
-    @pytest.mark.parametrize("url", [BAD_PERCENT, KEY_VALUE_DSN.replace("password=", "password=%zz"), WITH_PASSWORD])
-    def test_connect_psycopg2_error_has_no_password(self, url: str) -> None:
+    @pytest.mark.parametrize("name", ["bad_percent", "key_value_bad_percent", "with_password", "non_utf8"])
+    def test_connect_psycopg2_error_has_no_password(self, name: str) -> None:
+        url = KEY_VALUE_DSN.replace("password=", "password=%zz") if name == "key_value_bad_percent" else ALL_INPUTS[name]
         with pytest.raises(DatabaseConnectError) as caught:
             connect_psycopg2(url)
         exc = caught.value
@@ -201,23 +250,28 @@ class TestPgUrlErrors:
         assert_no_secret(_all_text(exc))
 
 
+def test_probe_scripts_connect_through_the_helper() -> None:
+    """Every direct psycopg2 connection in scripts/ goes through connect_psycopg2."""
+    offenders = [
+        str(path.relative_to(ROOT))
+        for path in SCRIPTS_DIR.rglob("*.py")
+        if re.search(r"\bpsycopg2\.connect\(", path.read_text(encoding="utf-8"))
+    ]
+    assert offenders == []
+
+
 # ---------------------------------------------------------------------------
-# opencrab.common.neo4j_driver.make_driver (all Neo4j call sites use it)
+# opencrab.common.neo4j_driver (all Neo4j call sites use it)
 # ---------------------------------------------------------------------------
 
 
-class TestNeo4jMakeDriver:
+class TestNeo4jDriver:
     @pytest.mark.parametrize(
         "uri",
-        [
-            f"bolt://neo4j:{SECRET}@{REFUSED}",
-            f"neo4j://{REFUSED}/{SECRET}",
-            f"bolt://{REFUSED}#{SECRET}",
-            f"bolt://{REFUSED}?password={SECRET}",  # the driver refuses this and quotes it
-            f"nosuchscheme://{SECRET}",
-        ],
+        [f"bolt://neo4j:{SECRET}@{REFUSED}", f"bolt://{REFUSED}?password={SECRET}", f"nosuchscheme://{SECRET}", 42],
+        ids=["userinfo", "bolt-query", "bad-scheme", "not-str"],
     )
-    def test_refused_uri_never_reaches_the_output(self, uri: str, recwarn: pytest.WarningsRecorder) -> None:
+    def test_refused_uri_never_reaches_the_output(self, uri: Any, recwarn: pytest.WarningsRecorder) -> None:
         from neo4j import GraphDatabase
 
         with pytest.raises(Neo4jDriverConfigError) as caught:
@@ -226,11 +280,27 @@ class TestNeo4jMakeDriver:
         assert exc.__context__ is None
         assert_no_secret(_all_text(exc) + "".join(str(w.message) for w in recwarn))
 
-    def test_plain_uri_still_builds_a_driver(self) -> None:
+    @pytest.mark.parametrize(
+        "suffix", [f"/{SECRET}", f"#{SECRET}", f"/{LEFT}#{RIGHT}", "", "/"], ids=["path", "fragment", "both", "bare", "root"]
+    )
+    def test_path_and_fragment_are_dropped_without_a_warning(
+        self, suffix: str, recwarn: pytest.WarningsRecorder
+    ) -> None:
         from neo4j import GraphDatabase
 
-        driver = make_driver(GraphDatabase, f"bolt://{REFUSED}", "neo4j", SECRET)
-        driver.close()
+        uri = f"bolt://{REFUSED}{suffix}"
+        assert driver_uri(uri) == f"bolt://{REFUSED}"
+        assert display_uri(uri) == f"bolt://{REFUSED}"
+        make_driver(GraphDatabase, uri, "neo4j", SECRET).close()
+        assert_no_secret("".join(str(w.message) for w in recwarn))
+
+    def test_routing_context_query_is_kept_but_hidden_in_output(self) -> None:
+        uri = f"neo4j://{REFUSED}?policy={SECRET}"
+        assert driver_uri(uri) == uri
+        assert display_uri(uri) == f"neo4j://{REFUSED}?[query hidden]"
+
+    def test_display_of_userinfo_uri_is_fixed_text(self) -> None:
+        assert display_uri(f"bolt://neo4j:{SECRET}@{REFUSED}") == HIDDEN_URL
 
 
 # ---------------------------------------------------------------------------
@@ -284,11 +354,13 @@ class TestMigrateSqliteToPgOutput:
 
 
 class TestRepairPgvectorOutput:
-    @pytest.mark.parametrize("name", sorted(ALL_INPUTS))
+    @pytest.mark.parametrize("name", NAMES)
     def test_output_never_contains_the_password(
         self, name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         monkeypatch.setenv("LOCALCRAB_ENV_FILE", os.devnull)
+        monkeypatch.setenv("PGCONNECT_TIMEOUT", "5")
+        monkeypatch.setenv("PGPORT", "1")
         code = repair.main(["--pg-url", ALL_INPUTS[name], "--table", "vectors"])
         captured = capsys.readouterr()
         assert_no_secret(captured.out + captured.err)
@@ -326,46 +398,89 @@ def _fake_mongo_and_chroma(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "pymongo", mongo)
     chroma = types.ModuleType("chromadb")
 
-    def http_client(**_: Any) -> Any:
-        raise _EchoError("chroma down")
+    def http_client(host: str = "", **_: Any) -> Any:
+        raise _EchoError(f"bad host {host}")
 
     chroma.HttpClient = http_client  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "chromadb", chroma)
 
 
 class TestMigrateToLocalPreflight:
-    @pytest.mark.parametrize("pg_name", ["with_password", "password_as_port", "key_value_dsn", "bad_percent"])
+    @pytest.mark.parametrize(
+        "pg_name", ["with_password", "password_as_port", "key_value_dsn", "bad_percent", "unencoded_at"]
+    )
     def test_preflight_errors_never_contain_a_password(
         self, pg_name: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _fake_mongo_and_chroma(monkeypatch)
+        monkeypatch.setenv("PGCONNECT_TIMEOUT", "5")
+        monkeypatch.setenv("PGPORT", "1")
         buf = io.StringIO()
         from rich.console import Console
 
         monkeypatch.setattr(mig, "console", Console(file=buf, width=100000, color_system=None))
         args = Namespace(
-            neo4j_uri=f"bolt://neo4j:{LEFT}@{REFUSED}", neo4j_user="neo4j", neo4j_pass=RIGHT,
+            neo4j_uri=f"bolt://{REFUSED}/{LEFT}", neo4j_user="neo4j", neo4j_pass=RIGHT,
             mongo_uri=f"mongodb://root:{SECRET}@{REFUSED}", mongo_db="opencrab",
-            chroma_host="127.0.0.1", chroma_port=1, chroma_collection="c",
+            chroma_host=f"http://u:{SECRET}@127.0.0.1", chroma_port=1, chroma_collection="c",
             pg_url=ALL_INPUTS[pg_name], skip_sql=True, allow_unmigrated=False,
         )
         with pytest.raises(SystemExit):
             mig.preflight(args)
         out = buf.getvalue()
         assert_no_secret(out)
-        assert f"Neo4j: bolt://neo4j:***@{REFUSED}: Neo4jDriverConfigError" in out
+        assert f"Neo4j: bolt://{REFUSED}: " in out
         assert f"MongoDB: mongodb://root:***@{REFUSED}: _EchoError" in out
+        assert "Chroma HTTP: http://u:***@127.0.0.1:1: _EchoError" in out
         assert f"PostgreSQL: {redacted_url(ALL_INPUTS[pg_name])}: " in out
 
 
 # ---------------------------------------------------------------------------
-# scripts/bench_graph_backends.py
+# scripts/bench_graph_backends.py and scripts/migrate_graph_identity.py
 # ---------------------------------------------------------------------------
 
 
-def test_bench_neo4j_failure_output_has_no_password(capsys: pytest.CaptureFixture[str]) -> None:
-    assert bench.make_neo4j_store(f"bolt://neo4j:{LEFT}@{REFUSED}", "neo4j", RIGHT) is None
+class TestBenchOutput:
+    def test_store_construction_error_has_no_password(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def store(uri: str, user: str, password: str, database: Any = None) -> Any:
+            raise _EchoError(f"cannot open {uri} as {user}/{password}")
+
+        monkeypatch.setattr(bench, "Neo4jStore", store)
+        assert bench.make_neo4j_store(f"bolt://{REFUSED}/{LEFT}", "neo4j", RIGHT) is None
+        captured = capsys.readouterr()
+        assert "[경고] Neo4j 연결 실패: _EchoError" in captured.out
+        assert_no_secret(captured.out + captured.err)
+
+    @pytest.mark.parametrize("available", [False, True], ids=["unavailable", "available"])
+    def test_connection_lines_show_the_display_uri(
+        self, available: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        class FakeStore:
+            def count_nodes(self) -> int:
+                return 0
+
+        monkeypatch.setattr(bench, "make_neo4j_store", lambda *_a: FakeStore() if available else None)
+        monkeypatch.setattr(bench, "_safe_count", lambda _store: 0)
+        monkeypatch.setattr(bench, "OUTPUT_DIR", tmp_path)
+        bench.run_bench(
+            scales=[], neo4j_uri=f"bolt://{REFUSED}/{SECRET}#{LEFT}", neo4j_user="neo4j", neo4j_pass=RIGHT,
+            consistency_only=False, speed_only=False, dump_dir=tmp_path,
+        )
+        captured = capsys.readouterr()
+        assert f"bolt://{REFUSED}" in captured.out
+        assert_no_secret(captured.out + captured.err)
+
+
+def test_graph_identity_dangling_report_has_no_password(capsys: pytest.CaptureFixture[str]) -> None:
+    class Store:
+        def count_dangling_edges(self) -> int:
+            raise _EchoError(f"invalid dsn: invalid percent-encoded token: {SECRET}")
+
+    graph_identity._report_dangling_edges(Store())
     captured = capsys.readouterr()
+    assert "# dangling_edges=unavailable (_EchoError)" in captured.err
     assert_no_secret(captured.out + captured.err)
 
 
@@ -388,14 +503,21 @@ class TestProductLogs:
         finally:
             store.close()
 
-    def test_neo4j_unavailable_warning_has_no_password(self, caplog: pytest.LogCaptureFixture) -> None:
+    @pytest.mark.parametrize(
+        "uri,shown",
+        [(f"bolt://neo4j:{LEFT}@{REFUSED}", HIDDEN_URL), (f"bolt://{REFUSED}/{SECRET}#{RIGHT}", f"bolt://{REFUSED}")],
+        ids=["userinfo", "path-fragment"],
+    )
+    def test_neo4j_unavailable_warning_has_no_password(
+        self, uri: str, shown: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
         from opencrab.stores import neo4j_store
 
         caplog.set_level(logging.WARNING, logger=neo4j_store.__name__)
-        store = neo4j_store.Neo4jStore(f"bolt://neo4j:{LEFT}@{REFUSED}", "neo4j", RIGHT)
+        store = neo4j_store.Neo4jStore(uri, "neo4j", SECRET)
         assert not store.available
         assert_no_secret(caplog.text)
-        assert f"Neo4j unavailable (bolt://neo4j:***@{REFUSED}): Neo4jDriverConfigError" in caplog.text
+        assert f"Neo4j unavailable ({shown}): " in caplog.text
 
     def test_mongo_unavailable_warning_has_no_password(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -408,3 +530,15 @@ class TestProductLogs:
         assert not store.available
         assert_no_secret(caplog.text)
         assert f"MongoDB unavailable (mongodb://root:***@{REFUSED}): _EchoError" in caplog.text
+
+    def test_chroma_unavailable_warning_has_no_password(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from opencrab.stores import chroma_store
+
+        _fake_mongo_and_chroma(monkeypatch)
+        caplog.set_level(logging.WARNING, logger=chroma_store.__name__)
+        store = chroma_store.ChromaStore(host=f"http://u:{SECRET}@127.0.0.1", port=1, collection_name="c")
+        assert not store.available
+        assert_no_secret(caplog.text)
+        assert "ChromaDB unavailable (http://u:***@127.0.0.1:1): _EchoError" in caplog.text

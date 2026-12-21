@@ -58,9 +58,10 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeEl
 from rich.table import Table
 
 from opencrab.common.graph_identity import GraphMigrationFixtureOnlyError
+from opencrab.common.neo4j_driver import display_uri
 from opencrab.locking import file_lock
 from opencrab.observability.db_errors import safe_error_text
-from opencrab.observability.url_text import redacted_url
+from opencrab.observability.url_text import redacted_host, redacted_url
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -230,7 +231,7 @@ def preflight(args: argparse.Namespace) -> dict[str, Any]:
         result["neo4j_driver"] = driver
         console.print(f"[green]OK[/green] (nodes={node_count:,}, edges={edge_count:,})")
     except Exception as exc:
-        detail = escape(f"{redacted_url(args.neo4j_uri)}: {safe_error_text(exc)}")
+        detail = escape(f"{display_uri(args.neo4j_uri)}: {safe_error_text(exc)}")
         console.print(f"[red]FAIL[/red]: {detail}")
         errors.append(f"Neo4j: {detail}")
 
@@ -268,8 +269,9 @@ def preflight(args: argparse.Namespace) -> dict[str, Any]:
         result["chroma_http"] = http_client
         console.print(f"[green]OK[/green] (vectors={counts['chroma_vectors']:,})")
     except Exception as exc:
-        console.print(f"[red]FAIL[/red]: {exc}")
-        errors.append(f"Chroma HTTP: {exc}")
+        detail = escape(f"{redacted_host(args.chroma_host)}:{args.chroma_port}: {safe_error_text(exc)}")
+        console.print(f"[red]FAIL[/red]: {detail}")
+        errors.append(f"Chroma HTTP: {detail}")
 
     # PostgreSQL
     console.print("  PostgreSQL 연결 중...", end=" ")
