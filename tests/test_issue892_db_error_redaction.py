@@ -481,39 +481,41 @@ def test_compose_postgres_server_log_settings():
     assert _settings(_compose_pg_command()) == EXPECTED_SERVER_ARGS
 
 
-IMAGE = "pgvector/pgvector:pg16"
+# 서버 로그 시험은 공유 시험 서버의 설정을 바꾸지 않는다. 세 값은 시험 세션에서만 SET으로 바꾼다(초사용자 권한이
+# 필요하다). 서버 로그는 그 서버 컨테이너의 ``docker logs``로 읽고, 이 세션의 backend pid가 든 줄만 본다.
+# 다른 세션의 기록이 섞이지 않게 하기 위해서다. docker와 컨테이너 이름이 필요하므로 선택 시험이다.
+LOG_CONTAINER = os.environ.get("OPENCRAB_PG_SERVER_LOG_CONTAINER")
 probe_only = pytest.mark.skipif(
-    os.environ.get("OPENCRAB_PG_SERVER_LOG_PROBE") != "1" or shutil.which("docker") is None,
-    reason="server log probe needs docker and OPENCRAB_PG_SERVER_LOG_PROBE=1",
+    not PG_URL or not LOG_CONTAINER or shutil.which("docker") is None,
+    reason="server log probe needs OPENCRAB_PG_TEST_URL, docker and OPENCRAB_PG_SERVER_LOG_CONTAINER",
 )
+DEFAULT_SERVER_ARGS = {
+    "log_min_messages": "warning",
+    "log_min_error_statement": "error",
+    "log_error_verbosity": "default",
+}
 
 
-def _docker(*args: str, timeout: float = 120) -> str:
-    proc = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, check=True)
-    return proc.stdout + proc.stderr
+def _session_server_log(settings: dict[str, str], secrets: dict[str, str]) -> str:
+    """한 세션에서 세 값을 SET하고 실패 문장 셋을 실행한 뒤 그 세션의 서버 로그 줄을 돌려준다."""
+    from sqlalchemy.engine import make_url
 
-
-def _server_log(command: list[str], secrets: dict[str, str]) -> str:
-    """일회용 컨테이너를 띄워 실패 문장 셋을 실행하고 서버 로그를 돌려준다. 컨테이너는 지운다."""
-    name = f"t892-{uuid.uuid4().hex[:10]}"
-    password = uuid.uuid4().hex
-    _docker("run", "-d", "--rm", "--name", name, "-e", f"POSTGRES_PASSWORD={password}",
-            "-p", "127.0.0.1::5432", IMAGE, *command)
+    url = make_url(PG_URL)
+    since = str(int(time.time()) - 1)
+    conn = psycopg2.connect(host=url.host, port=url.port or 5432, user=url.username, password=url.password,
+                            dbname=url.database, connect_timeout=10)
     try:
-        port = _docker("port", name, "5432/tcp").strip().splitlines()[0].rsplit(":", 1)[1]
-        deadline = time.monotonic() + 90
-        while True:
-            try:
-                conn = psycopg2.connect(host="127.0.0.1", port=port, user="postgres", password=password,
-                                        dbname="postgres", connect_timeout=3)
-                break
-            except psycopg2.OperationalError:
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(1)
         conn.autocommit = True
         with conn.cursor() as cur:
-            cur.execute("CREATE TABLE t892 (id int, body text CONSTRAINT t892_chk CHECK (body IS NULL))")
+            cur.execute("SHOW log_line_prefix")
+            prefix = cur.fetchone()[0]
+            if "%p" not in prefix:
+                pytest.skip("server log_line_prefix has no %p; this session's lines cannot be told apart")
+            cur.execute("SELECT pg_backend_pid()")
+            pid = cur.fetchone()[0]
+            for name, value in settings.items():
+                cur.execute(f"SET {name} = '{value}'")
+            cur.execute("CREATE TEMP TABLE t892 (id int, body text CONSTRAINT t892_chk CHECK (body IS NULL))")
             for sql, params in (
                 ("INSERT INTO t892 VALUES (1, %s)", (secrets["row"],)),
                 ("SELECT CAST(%s AS integer)", (secrets["cast"],)),
@@ -522,25 +524,30 @@ def _server_log(command: list[str], secrets: dict[str, str]) -> str:
                     cur.execute(sql, params)
             detail = secrets["detail"]
             cur.execute(f"DO $$BEGIN RAISE LOG 't892 fixed line' USING DETAIL = '{detail}'; END$$")
-        conn.close()
-        time.sleep(1)
-        return _docker("logs", name)
     finally:
-        with contextlib.suppress(Exception):
-            _docker("rm", "-f", name)
+        conn.close()
+    time.sleep(1)
+    proc = subprocess.run(["docker", "logs", "--since", since, LOG_CONTAINER], capture_output=True, text=True,
+                          timeout=60, check=True)
+    marker = f"[{pid}]"
+    return "\n".join(line for line in (proc.stdout + proc.stderr).splitlines() if marker in line)
 
 
 @probe_only
 def test_pg_server_log_probe():
-    """compose 설정, ``log_min_messages``만 기본값, 세 값 모두 기본값을 차례로 대조한다."""
-    compose = _compose_pg_command()
-    assert _settings(compose) == EXPECTED_SERVER_ARGS
-    without_min_messages = ["postgres", "-c", "log_min_error_statement=panic", "-c", "log_error_verbosity=terse"]
+    """compose의 세 값, ``log_min_messages``만 기본값, 세 값 모두 기본값을 차례로 대조한다.
+
+    ``RAISE LOG``의 고정 첫 줄은 LOG 수준이므로 세 조건 모두에서 남는다. 그 DETAIL과 STATEMENT가 남는지로
+    ``log_error_verbosity``와 ``log_min_error_statement``의 역할을 가른다.
+    """
+    compose = _settings(_compose_pg_command())
+    assert compose == EXPECTED_SERVER_ARGS
+    errors_logged = {**compose, "log_min_messages": DEFAULT_SERVER_ARGS["log_min_messages"]}
     results = {}
-    for label, command in (("compose", compose), ("errors_logged", without_min_messages),
-                           ("defaults", ["postgres"])):
+    for label, settings in (("compose", compose), ("errors_logged", errors_logged),
+                            ("defaults", DEFAULT_SERVER_ARGS)):
         secrets = {k: _secret(k) for k in ("row", "cast", "detail")}
-        results[label] = (_server_log(command, secrets), secrets)
+        results[label] = (_session_server_log(settings, secrets), secrets)
 
     log, s = results["compose"]
     assert "t892 fixed line" in log
@@ -549,10 +556,230 @@ def test_pg_server_log_probe():
 
     # ERROR를 쓰면 형 변환 오류의 첫 줄은 값을 담는다. terse와 panic이 DETAIL과 STATEMENT를 막는다.
     log, s = results["errors_logged"]
+    assert "t892 fixed line" in log
     assert s["cast"] in log and s["row"] not in log and s["detail"] not in log
     assert "STATEMENT:" not in log and "DETAIL:" not in log
 
-    # 대조군: 기본값에서는 세 값이 모두 서버 로그에 남는다.
+    # 대조군: 기본값에서는 세 값이 모두 서버 로그에 남는다. LOG 기록에도 STATEMENT가 붙는다.
     log, s = results["defaults"]
     assert all(v in log for v in s.values())
     assert "STATEMENT:" in log and "Failing row contains" in log
+
+
+# ---------------------------------------------------------------------------
+# 구현 판정 지적의 시험: 결과 문자열, fail closed, 연쇄 상한, unraisable, 실제 서버 오류의 SQLSTATE
+# ---------------------------------------------------------------------------
+
+
+def test_log_safe_text_and_count_detail_redact_postgres_errors():
+    """미리 문자열로 만드는 자리. REST 사용량 집계의 ``detail``은 응답에 실린다."""
+    import apps.api.main as api
+
+    secret = _secret()
+    exc = _pg_error(secret)
+    assert secret not in db_errors.log_safe_text(exc)
+    assert db_errors.log_safe_text(RuntimeError(secret)) == secret
+    detail = api._classify_count_exc(exc).to_dict()["detail"]
+    assert secret not in detail and "InvalidTextRepresentation" in detail
+    assert api._classify_count_exc(RuntimeError("plain")).to_dict()["detail"] == "plain"
+
+
+def test_billing_failure_result_has_no_postgres_text(tmp_path, monkeypatch, records):
+    """과금 쓰기 실패의 결과 문자열은 호출자가 다시 기록하고 응답에 싣는다."""
+    from opencrab.billing.hooks import BillingHooks
+    from opencrab.stores.sql_store import SQLStore
+
+    secret = _secret()
+    store = SQLStore(f"sqlite:///{tmp_path / 'billing.db'}")
+    try:
+        hooks = BillingHooks(store)
+
+        def failing_begin(*args: Any, **kwargs: Any) -> Any:
+            raise _pg_error(secret)
+
+        monkeypatch.setattr(store._engine, "begin", failing_begin)
+        result = hooks.on_query("tenant", "subject", secret)
+        logging.getLogger("opencrab.t892").warning("caller re-logs: %s", result.get("error"))
+    finally:
+        store._engine.dispose()
+    assert result["ok"] is False
+    assert secret not in result["error"] and "InvalidTextRepresentation" in result["error"]
+    assert secret not in _text(records)
+
+
+def test_reraise_redacted_fails_closed(monkeypatch):
+    """요약이 실패해도 원래 예외를 다시 올리지 않는다. 표준 추적에도 원래 연쇄가 없다."""
+    import traceback
+
+    def broken(exc: BaseException) -> str:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(db_errors, "redacted_chain_text", broken)
+    secret = _secret()
+    with pytest.raises(db_errors.RedactedDatabaseError) as info:
+        with db_errors.reraise_redacted(logging.getLogger("opencrab.t892"), "startup failed"):
+            raise _pg_error(secret)
+    assert str(info.value) == db_errors.REDACTION_FAILED
+    assert secret not in "".join(traceback.format_exception(info.value))
+
+
+def _chain(length: int) -> BaseException:
+    exc: BaseException | None = None
+    for i in range(length):
+        try:
+            if exc is None:
+                raise RuntimeError(f"link{i}")
+            raise RuntimeError(f"link{i}") from exc
+        except RuntimeError as caught:
+            exc = caught
+    assert exc is not None
+    return exc
+
+
+def test_chain_cap_fails_closed_only_beyond_limit(records):
+    """상한 안의 일반 연쇄와 큰 예외 묶음은 바뀌지 않는다. 상한을 넘는 연쇄는 정제한다(fail closed)."""
+    long_chain = _chain(db_errors._MAX_CHAIN + 5)
+    assert db_errors.needs_redaction(long_chain)
+    assert not db_errors.needs_redaction(_chain(40))
+    assert not db_errors.needs_redaction(ExceptionGroup("g", [RuntimeError(str(i)) for i in range(40)]))
+    logging.getLogger("opencrab.t892").error("long: %s", long_chain)
+    out = _text(records)
+    outer = f"link{db_errors._MAX_CHAIN + 4}"
+    assert str(long_chain) == outer
+    assert outer not in out and out.endswith("...")
+
+
+def test_cyclic_chain_terminates(records):
+    secret = _secret()
+    first = _pg_error(secret)
+    second = RuntimeError(secret)
+    first.__context__ = second
+    second.__context__ = first
+    logging.getLogger("opencrab.t892").error("cycle: %s", second, exc_info=(RuntimeError, second, None))
+    assert secret not in _text(records)
+
+
+_UNRAISABLE = (
+    "import gc, sys, threading\n"
+    "import psycopg2.errors\n"
+    "from sqlalchemy import exc\n"
+    "{imp}"
+    "s = sys.argv[1]\n"
+    "def pg():\n"
+    "    orig = psycopg2.errors.CheckViolation('violates check constraint\\nDETAIL:  Failing row contains (' + s + ').')\n"
+    "    return exc.IntegrityError('INSERT INTO t VALUES (%(v)s)', None, orig)\n"
+    "class Leaky:\n"
+    "    def __del__(self):\n"
+    "        raise pg()\n"
+    "Leaky()\n"
+    "gc.collect()\n"
+    "def quiet_exit():\n"
+    "    try:\n"
+    "        raise pg()\n"
+    "    except exc.IntegrityError:\n"
+    "        sys.exit(3)\n"
+    "t = threading.Thread(target=quiet_exit, name='t892exit')\n"
+    "t.start(); t.join()\n"
+    "print('done')\n"
+)
+
+
+@pytest.mark.parametrize("imported", [True, False], ids=["redacted", "control"])
+def test_unraisable_and_thread_system_exit(imported):
+    """``__del__``의 예외(unraisable hook)는 정제된다. 스레드의 SystemExit는 기본 동작대로 조용하다."""
+    secret = _secret()
+    code = _UNRAISABLE.format(imp="import opencrab\n" if imported else "")
+    proc = subprocess.run([sys.executable, "-c", code, secret], capture_output=True, text=True, timeout=120,
+                          cwd=ROOT)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "done"
+    assert "t892exit" not in proc.stderr and "SystemExit" not in proc.stderr
+    if imported:
+        assert secret not in proc.stderr
+        assert "Exception ignored:" in proc.stderr and "IntegrityError <- CheckViolation" in proc.stderr
+    else:
+        assert secret in proc.stderr
+
+
+def _real_pg_error(engine: Any, secret: str) -> sa_exc.DBAPIError:
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("SELECT CAST(:v AS integer)"), {"v": secret})
+    except sa_exc.DBAPIError as caught:
+        return caught
+    raise AssertionError("statement did not fail")
+
+
+@pg_only
+def test_pg_suppressed_context_keeps_sqlstate_in_traceback(records):
+    """``from None``으로 감싸 ``exc_info``만 기록해도 숨긴 고리의 SQLSTATE가 추적 마지막 줄에 남는다."""
+    secret = _secret()
+    with _pg_schema() as engine:
+        real = _real_pg_error(engine, secret)
+    try:
+        try:
+            raise real
+        except sa_exc.DBAPIError:
+            raise ValueError("write failed") from None
+    except ValueError:
+        logging.getLogger("opencrab.t892").exception("wrapped")
+    out = _text(records)
+    assert secret not in out
+    assert "Redacted exception chain: ValueError <- DataError <- InvalidTextRepresentation [22P02]" in out
+
+
+@pg_only
+def test_pg_exception_group_keeps_sqlstate(records):
+    """설계 판정 B2: 실제 서버 오류를 담은 중첩 묶음. 원문이 없고 SQLSTATE가 남는다."""
+    from opencrab.mcp.tools._registry import safe_tool_error
+
+    secret = _secret()
+    with _pg_schema() as engine:
+        real = _real_pg_error(engine, secret)
+    try:
+        raise ExceptionGroup("outer", [ExceptionGroup("inner", [real, RuntimeError("x")])])
+    except ExceptionGroup as group:
+        safe_tool_error("ontology_query", group)
+    out = _text(records)
+    assert secret not in out
+    assert "InvalidTextRepresentation [22P02]" in out
+
+
+class _ClosableStub:
+    def close(self) -> None:
+        return None
+
+
+@pg_only
+@pytest.mark.parametrize("app_kind", ["mcp_http", "rest_api"])
+def test_pg_lifespan_reconciliation_query_failure(records, monkeypatch, app_kind):
+    """설계 판정 B1: 기동 대사 조회가 실제 형 변환 오류로 실패한다. Uvicorn 최종 기록에 값이 없고 SQLSTATE가 있다."""
+    from fastapi import FastAPI
+
+    secret = _secret()
+    with _pg_schema() as engine:
+
+        def failing_check(sql: Any, graph: Any) -> None:
+            with engine.begin() as conn:
+                conn.execute(text("SELECT CAST(:v AS integer)"), {"v": secret})
+
+        if app_kind == "mcp_http":
+            from opencrab.mcp import http_app
+            from opencrab.pack import read_scope
+            from opencrab.stores import factory
+
+            monkeypatch.setattr(factory, "make_sql_store", lambda cfg: _ClosableStub())
+            monkeypatch.setattr(factory, "make_graph_store", lambda cfg: _ClosableStub())
+            monkeypatch.setattr(read_scope, "assert_registry_covers_graph", failing_check)
+            app = FastAPI(lifespan=http_app._startup_registry_check)
+        else:
+            import apps.api.main as api
+
+            monkeypatch.setattr(api, "_build_context", lambda: type("Ctx", (), {"sql": None, "graph": None})())
+            monkeypatch.setattr(api, "_close_context", lambda ctx: None)
+            monkeypatch.setattr(api, "assert_registry_covers_graph", failing_check)
+            app = FastAPI(lifespan=api.lifespan)
+        failed, out = _uvicorn_startup(app, records)
+    assert failed
+    assert secret not in out and "LINE 1" not in out
+    assert "RedactedDatabaseError: DataError <- InvalidTextRepresentation [22P02]" in out

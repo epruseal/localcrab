@@ -692,8 +692,10 @@ def _safe_str(obj) -> str:
     연쇄에 PostgreSQL 오류가 있는 예외는 문장 대신 식별자 요약을 돌려준다(#892).
     미리 만든 문자열은 기록 정제기가 알아보지 못하기 때문이다.
     """
-    if isinstance(obj, BaseException) and db_errors.needs_redaction(obj):
-        return db_errors.redacted_chain_text(obj)
+    if isinstance(obj, BaseException):
+        redacted = db_errors.redacted_text_or_none(obj)
+        if redacted is not None:
+            return redacted
     try:
         s = str(obj)
     except Exception:

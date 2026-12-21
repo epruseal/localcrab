@@ -209,9 +209,11 @@ def _is_timeout_exc(exc: BaseException) -> bool:
 
 
 def _classify_count_exc(exc: BaseException) -> CountResult:
+    # #892: PostgreSQL 오류 문장은 행 값을 담는다. 응답의 detail에는 식별자 요약만 싣는다.
+    detail = db_errors.log_safe_text(exc)
     if _is_timeout_exc(exc):
-        return CountResult(value=0, status="timeout", detail=str(exc) or None)
-    return CountResult(value=0, status="error", detail=str(exc) or type(exc).__name__)
+        return CountResult(value=0, status="timeout", detail=detail or None)
+    return CountResult(value=0, status="error", detail=detail or type(exc).__name__)
 
 
 def _safe_count(fn: Any) -> CountResult:

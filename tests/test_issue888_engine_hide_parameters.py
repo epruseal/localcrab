@@ -191,6 +191,10 @@ def test_pg_fork_unhidden_engine_control_shows_content(caplog, monkeypatch):
     assert "upsert_source failed" in warned and "blocked" in warned
     assert "text" in secrets.found_in(warned)
     assert HIDDEN not in log
+    # 엔진 문장 기록(INFO) 자체에도 매개변수로 원문이 실린다. 정제기와 무관한 엔진 설정의 대조다.
+    engine_info = [line for line in log.splitlines() if line.startswith("INFO sqlalchemy.engine")]
+    engine_info = "\n".join(engine_info)
+    assert "text" in secrets.found_in(engine_info)
 
 
 @pg_only

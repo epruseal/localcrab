@@ -54,8 +54,9 @@ __all__ = [
     "safe_error_text",
 ]
 
-# 연쇄를 따라가는 상한. 넘으면 정제 대상으로 본다(fail closed).
-_MAX_CHAIN = 32
+# 연쇄를 따라가는 고리 수의 상한. 넘으면 PostgreSQL 오류가 없어도 정제 대상으로 본다(fail closed). 큰 예외
+# 묶음(하위 예외가 수십 개)은 정제 대상이 되지 않도록 넉넉히 둔다.
+_MAX_CHAIN = 256
 # 정제 중 내부 오류가 나면 기록의 메시지를 이 고정 문구로 바꾼다.
 REDACTION_FAILED = "log record redacted: database error redaction failed"
 _MARK = "_opencrab_db_error_redaction"
@@ -188,16 +189,30 @@ def redacted_traceback(exc: BaseException) -> str:
             walk(sub)
 
     walk(exc)
+    # 표준 추적은 ``orig``와 ``from None``으로 숨긴 고리를 적지 않는다. 그 고리의 SQLSTATE와 제약 이름도
+    # 진단에 필요하므로 연쇄 요약을 마지막 줄로 더한다.
+    out.append(f"Redacted exception chain: {redacted_chain_text(exc)}\n")
     return "".join(out).rstrip("\n")
 
 
+def redacted_text_or_none(exc: BaseException) -> str | None:
+    """정제 대상이면 연쇄 요약을, 아니면 ``None``을 돌려준다. 판정이나 요약이 실패하면 고정 문구다."""
+    try:
+        if not needs_redaction(exc):
+            return None
+        return redacted_chain_text(exc)
+    except Exception:  # noqa: BLE001 - fail closed
+        return REDACTION_FAILED
+
+
 def log_safe_text(exc: BaseException) -> str:
-    """기록에 넣을 예외 문자열을 미리 만드는 자리용. 정제 대상이면 연쇄 요약, 아니면 ``str(exc)``다.
+    """기록이나 결과에 넣을 예외 문자열을 미리 만드는 자리용. 정제 대상이면 연쇄 요약, 아니면 ``str(exc)``다.
 
     ``str(exc)``가 실패하면 형 이름을 쓴다. 기록 단계에서 ``__str__``이 실패해 기록이 버려지는 일을 막는다.
     """
-    if needs_redaction(exc):
-        return redacted_chain_text(exc)
+    redacted = redacted_text_or_none(exc)
+    if redacted is not None:
+        return redacted
     try:
         text = str(exc)
     except Exception:  # noqa: BLE001 - a log argument must not raise
@@ -249,9 +264,8 @@ def redacted_error(exc: BaseException) -> RedactedDatabaseError | None:
 
     호출자는 ``raise safe from None``으로 올린다. 그래야 표준 추적이 원래 연쇄를 출력하지 않는다.
     """
-    if not needs_redaction(exc):
-        return None
-    return RedactedDatabaseError(redacted_chain_text(exc))
+    redacted = redacted_text_or_none(exc)
+    return None if redacted is None else RedactedDatabaseError(redacted)
 
 
 @contextlib.contextmanager
@@ -261,15 +275,18 @@ def reraise_redacted(logger: logging.Logger, message: str) -> Iterator[None]:
     프레임워크가 예외를 문자열로 바꿔 기록하는 경계에 쓴다. 예: Starlette는 lifespan 기동 예외를
     ``traceback.format_exc()``로 만들어 넘기고 Uvicorn은 그 문자열을 기록한다. 정제 대상이 아닌 예외는 그대로
     올린다.
+
+    정제 판정이나 기록이 실패해도 원래 예외를 다시 올리지 않는다. 고정 문구의 예외를 올린다(fail closed).
     """
     try:
         yield
     except Exception as exc:
-        safe = redacted_error(exc)
-        if safe is None:
+        redacted = redacted_text_or_none(exc)
+        if redacted is None:
             raise
-        logger.error(message, exc_info=exc)
-        raise safe from None
+        with contextlib.suppress(Exception):
+            logger.error(message, exc_info=exc)
+        raise RedactedDatabaseError(redacted) from None
 
 
 def _write_stderr(text: str) -> None:
@@ -297,7 +314,12 @@ def _wrap_threading_excepthook(previous: Any) -> Any:
     def hook(args: Any) -> None:
         try:
             exc_value = args.exc_value
-            redact = isinstance(exc_value, BaseException) and needs_redaction(exc_value)
+            # 기본 hook은 스레드의 SystemExit를 조용히 무시한다. 그 동작을 그대로 둔다.
+            redact = (
+                isinstance(exc_value, BaseException)
+                and not isinstance(exc_value, SystemExit)
+                and needs_redaction(exc_value)
+            )
             if redact:
                 name = getattr(args.thread, "name", None) or "unknown"
                 _write_stderr(f"Exception in thread {name}:\n{redacted_traceback(exc_value)}")
