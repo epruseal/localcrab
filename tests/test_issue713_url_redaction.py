@@ -245,6 +245,29 @@ class TestPgUrlErrors:
             create_engine(normalize_pg_url(PASSWORD_AS_PORT), hide_parameters=True)
         assert_no_secret(_all_text(caught.value))
 
+    @pytest.mark.parametrize("driver", ["postgresql", "postgres", "postgresql+psycopg2"])
+    def test_nested_dsn_libpq_cannot_parse_is_refused_before_an_engine(self, driver: str) -> None:
+        url = NESTED_BAD_PERCENT.replace("postgresql://", f"{driver}://", 1)
+        with pytest.raises(UnparseableDatabaseURLError) as caught:
+            normalize_pg_url(url)
+        exc = caught.value
+        assert exc.__cause__ is None and exc.__context__ is None
+        assert_no_secret(_all_text(exc))
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            WITH_PASSWORD,
+            f"postgresql://alice:{SECRET}@{REFUSED}/nodb?sslmode=disable&connect_timeout=5",
+            "postgresql://u:p@host-a,host-b/db",
+            "postgresql:///db?host=/run/postgresql",
+            "postgresql://u@h/db?dsn=" + quote("host=h port=5432", safe=""),
+        ],
+        ids=["password", "libpq-options", "multi-host", "unix-socket", "valid-nested-dsn"],
+    )
+    def test_urls_libpq_can_parse_still_normalize(self, url: str) -> None:
+        assert normalize_pg_url(url).startswith("postgresql+psycopg2://")
+
     @pytest.mark.parametrize("name", ["bad_percent", "key_value_bad_percent", "with_password", "non_utf8"])
     def test_connect_psycopg2_error_has_no_password(self, name: str) -> None:
         url = KEY_VALUE_DSN.replace("password=", "password=%zz") if name == "key_value_bad_percent" else ALL_INPUTS[name]
@@ -592,11 +615,11 @@ def _run_entry(tmp_path: Path, argv: list[str], **extra: str) -> subprocess.Comp
 
 
 def test_control_sqlalchemy_error_quotes_the_nested_password() -> None:
-    """Without the output guards the exception text and traceback carry the password."""
+    """Without the URL check the first connection raises an error that carries the password."""
     from sqlalchemy import create_engine
     from sqlalchemy.exc import DBAPIError
 
-    engine = create_engine(normalize_pg_url(NESTED_BAD_PERCENT), connect_args=pg_connect_args(NESTED_BAD_PERCENT))
+    engine = create_engine(make_url(NESTED_BAD_PERCENT).set(drivername="postgresql+psycopg2"))
     with pytest.raises(DBAPIError) as caught:
         engine.connect()
     text = "".join(traceback.format_exception(caught.value))
@@ -617,9 +640,12 @@ class TestBadPercentThroughEntryPoints:
         assert f"# pg-url   : {redacted_url(ALL_INPUTS[name])}" in proc.stdout
         if mode:
             assert proc.returncode == 0, proc.stdout + proc.stderr
-        else:
+        elif name == "bad_percent":
             assert proc.returncode == 1, proc.stdout + proc.stderr
-            assert "! version guard could not run: " in proc.stdout
+            assert "! version guard could not run: OperationalError" in proc.stdout
+        else:
+            assert proc.returncode == 2, proc.stdout + proc.stderr
+            assert "! --pg-url could not be used: UnparseableDatabaseURLError" in proc.stdout
 
     @pytest.mark.parametrize("mode", [("--skip-graph",), ("--dry-run",)], ids=["apply", "dry-run"])
     @pytest.mark.parametrize("name", BAD_PERCENT_NAMES)
@@ -661,39 +687,54 @@ class TestBadPercentThroughEntryPoints:
 
     @pytest.mark.parametrize("name", BAD_PERCENT_NAMES)
     def test_product_store_construction_and_uncaught_traceback(self, tmp_path: Path, name: str) -> None:
-        """The pg factories log their connect failure, then an uncaught error reaches the #892 hook."""
+        """Every pg store step, the CLI print sites, then an uncaught error through the #892 hook.
+
+        Each step prints its result or ``type(exc).__name__`` and ``str(exc)``, as the CLI sites
+        that print ``{exc}`` without the #892 guard do (#897). The last call is not caught.
+        """
         code = (
             "import logging, sys; logging.basicConfig(level=logging.DEBUG, stream=sys.stderr)\n"
             "from opencrab.config import get_settings\n"
+            "from opencrab.pack.read_scope import assert_registry_covers_graph\n"
             "from opencrab.stores import factory\n"
             "from opencrab.stores.pg_vector_store import PgVectorStore\n"
             "cfg = get_settings()\n"
-            "for make in (factory.make_sql_store, factory.make_graph_store, factory.make_doc_store):\n"
-            "    print(make.__name__, 'available', make(cfg).available)\n"
-            "vec = PgVectorStore(factory._get_pg_engine(cfg.postgres_url),\n"
-            "                    embedding_function=lambda texts: [[0.0] * 4 for _ in texts], dim=4)\n"
-            "print('PgVectorStore available', vec.available)\n"
-            "# The CLI sites that print str(exc) without the #892 guard (#897): what would they print?\n"
-            "from opencrab.pack.read_scope import assert_registry_covers_graph\n"
-            "sql, graph = factory.make_sql_store(cfg), factory.make_graph_store(cfg)\n"
-            "calls = [('registry', lambda: assert_registry_covers_graph(sql, graph)),\n"
-            "         ('sql_ping', sql.ping), ('graph_ping', graph.ping), ('vec_count', vec.count),\n"
-            "         ('sql_require', sql._require_available), ('graph_require', graph._require_available)]\n"
-            "for site, call in calls:\n"
+            "def site(name, call):\n"
             "    try:\n"
-            "        print('site', site, 'returned', call())\n"
+            "        result = call()\n"
             "    except Exception as exc:\n"
-            "        print('site', site, 'printed', type(exc).__name__, f'{exc}')\n"
+            "        print('site', name, 'printed', type(exc).__name__, f'{exc}')\n"
+            "        return None\n"
+            "    print('site', name, 'returned', getattr(result, 'available', result))\n"
+            "    return result\n"
+            "sql = site('make_sql_store', lambda: factory.make_sql_store(cfg))\n"
+            "graph = site('make_graph_store', lambda: factory.make_graph_store(cfg))\n"
+            "site('make_doc_store', lambda: factory.make_doc_store(cfg))\n"
+            "vec = site('pg_vector_store', lambda: PgVectorStore(factory._get_pg_engine(cfg.postgres_url),\n"
+            "    embedding_function=lambda texts: [[0.0] * 4 for _ in texts], dim=4))\n"
+            "site('registry', lambda: assert_registry_covers_graph(sql, graph))\n"
+            "site('sql_ping', lambda: sql.ping())\n"
+            "site('graph_ping', lambda: graph.ping())\n"
+            "site('vec_count', lambda: vec.count())\n"
             "factory._get_pg_engine(cfg.postgres_url).connect()\n"
         )
         proc = _run_entry(tmp_path, ["-c", code], STORAGE_MODE="pg", POSTGRES_URL=ALL_INPUTS[name])
         assert_no_secret(proc.stdout + proc.stderr)
         assert proc.returncode == 1
-        for line in ("make_sql_store available False", "make_graph_store available False",
-                     "make_doc_store available False", "PgVectorStore available False"):
-            assert line in proc.stdout, proc.stdout + proc.stderr
-        assert proc.stdout.count("site ") == 6, proc.stdout + proc.stderr
+        assert proc.stdout.count("site ") == 8, proc.stdout + proc.stderr
         assert "Traceback" in proc.stderr
+        if name == "bad_percent":
+            # The URL parses. The connection fails, and a print site shows the driver text.
+            assert "site make_sql_store returned False" in proc.stdout
+            assert "site registry printed OperationalError" in proc.stdout
+            assert "connection to server" in proc.stdout
+        else:
+            # The nested DSN is refused before an engine exists, with no value in the text.
+            refused = "printed UnparseableDatabaseURLError database URL could not be parsed (value withheld)"
+            for step in ("make_sql_store", "make_graph_store", "make_doc_store"):
+                assert f"site {step} {refused}" in proc.stdout
+            assert f"site pg_vector_store {refused}" in proc.stdout
+            assert proc.stderr.rstrip().endswith("(value withheld)"), proc.stderr
 
     @pytest.mark.parametrize("name", BAD_PERCENT_NAMES)
     def test_opencrab_status_cli(self, tmp_path: Path, name: str) -> None:
@@ -708,4 +749,9 @@ class TestBadPercentThroughEntryPoints:
             VECTOR_BACKEND="pgvector", EMBEDDING_BACKEND="minilm",
         )
         assert_no_secret(proc.stdout + proc.stderr)
-        assert "UNAVAILABLE" in proc.stdout, proc.stdout + proc.stderr
+        if name == "bad_percent":
+            assert "UNAVAILABLE" in proc.stdout, proc.stdout + proc.stderr
+        else:
+            # The pg factory refuses the URL, as for any unparseable POSTGRES_URL. The traceback has no value.
+            assert proc.returncode != 0
+            assert proc.stderr.rstrip().endswith("(value withheld)"), proc.stderr

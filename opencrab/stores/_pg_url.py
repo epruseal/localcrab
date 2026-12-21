@@ -12,6 +12,8 @@ in this project (see ``docs/gate-recipes.md`` for the full call-site list).
 
 #713: parse failures raise ``UnparseableDatabaseURLError`` without the URL text,
 and ``connect_psycopg2`` raises ``DatabaseConnectError`` without the DSN text.
+``normalize_pg_url`` also refuses a psycopg2 URL whose connection parameters
+libpq cannot parse, before an engine exists (see ``_check_libpq_conninfo``).
 Both keep passwords out of messages, tracebacks and exception chains.
 """
 
@@ -50,6 +52,31 @@ def _parse(url: str) -> Any:
     raise UnparseableDatabaseURLError("database URL could not be parsed (value withheld)")
 
 
+def _check_libpq_conninfo(parsed: Any) -> None:
+    """Refuse a psycopg2 URL whose connection parameters libpq cannot parse.
+
+    The psycopg2 dialect passes the URL query to ``psycopg2.connect``. A nested
+    ``dsn=`` value with a bad percent-encoding makes libpq quote the bad token,
+    password included, in its error. SQLAlchemy keeps that text in the
+    exception it raises at the first connection. Any site that prints
+    ``str(exc)`` then shows the password.
+
+    This check builds the same parameters and lets psycopg2 parse them before
+    an engine exists. A failure raises an error without the input text.
+    """
+    try:
+        import psycopg2.extensions
+    except ImportError:  # pragma: no cover - psycopg2 is a base dependency
+        return
+    try:
+        _, params = parsed.get_dialect()().create_connect_args(parsed)
+        psycopg2.extensions.make_dsn(**params)
+        return
+    except Exception:  # noqa: BLE001 -- libpq quotes the token it cannot parse
+        pass
+    raise UnparseableDatabaseURLError("database URL could not be parsed (value withheld)")
+
+
 def normalize_pg_url(url: str) -> str:
     """Return ``url`` with an explicit psycopg2 driver for bare PostgreSQL URLs.
 
@@ -66,8 +93,11 @@ def normalize_pg_url(url: str) -> str:
     and re-encode values during that rewrite.
     """
     parsed = _parse(url)
+    if parsed.drivername == "postgresql+psycopg2":
+        _check_libpq_conninfo(parsed)
     if parsed.drivername not in ("postgresql", "postgres"):
         return url
+    _check_libpq_conninfo(parsed.set(drivername="postgresql+psycopg2"))
     try:
         return parsed.set(drivername="postgresql+psycopg2").render_as_string(
             hide_password=False
