@@ -39,12 +39,16 @@ def _get_pg_engine(url: str) -> Any:
     쓰는 경우에도 안전). 프로세스 수명 동안 유지되며, 각 스토어는
     dsn_or_engine 이 Engine 인스턴스이면 close() 에서 dispose 하지 않는다
     (owns_engine=False — 다른 스토어가 계속 쓰는 풀을 끊지 않기 위함).
+
+    ``hide_parameters=True``(#888): 예외 문장과 INFO 로그에 바인드 매개변수를 싣지 않는다. 포괄 처리기가
+    예외를 로그에 남겨도 입력 원문과 팩 내용이 매개변수로 남지 않는다.
     """
     from sqlalchemy import create_engine
 
     from opencrab.stores._pg_url import normalize_pg_url, pg_connect_args
 
-    return create_engine(normalize_pg_url(url), pool_pre_ping=True, connect_args=pg_connect_args(url))
+    return create_engine(normalize_pg_url(url), pool_pre_ping=True, hide_parameters=True,
+                         connect_args=pg_connect_args(url))
 
 
 # 단일 SQLite 모드(#671). 경로별 공유 파일 등록부이며 모듈 잠금이 지킨다. 닫힌 객체는 남겨 두고

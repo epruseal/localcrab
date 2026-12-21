@@ -218,7 +218,8 @@ def _store(args: argparse.Namespace) -> Any:
     from opencrab.stores.pg_graph_store import PGGraphStore
     from opencrab.versions.pg_schema import reject_version_tables
 
-    engine = create_engine(normalize_pg_url(args.pg_url), connect_args=pg_connect_args(args.pg_url))
+    engine = create_engine(normalize_pg_url(args.pg_url), hide_parameters=True,
+                           connect_args=pg_connect_args(args.pg_url))
     # #808 10.4, #881: version rows own graph rows. This tool does not know them.
     reject_version_tables(engine, args.pg_schema)
     return PGGraphStore(engine, schema=args.pg_schema)

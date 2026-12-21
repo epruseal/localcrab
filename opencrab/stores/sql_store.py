@@ -565,8 +565,9 @@ class SQLStore:
 
                 connect_args.update(pg_connect_args(self._url))
 
+            # hide_parameters(#888): PostgreSQL과 SQLite 모두 예외 문장과 로그에 바인드 매개변수를 싣지 않는다.
             self._engine = self._provided_engine if self._provided_engine is not None else create_engine(
-                normalize_pg_url(self._url), connect_args=connect_args
+                normalize_pg_url(self._url), connect_args=connect_args, hide_parameters=True
             )
             self._text = text
 

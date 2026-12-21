@@ -80,7 +80,8 @@ class PgDocStore(_SqlDocStoreBase):
 
             from opencrab.stores._pg_url import normalize_pg_url, pg_connect_args
 
-            self._engine = create_engine(normalize_pg_url(str(dsn_or_engine)),
+            # hide_parameters(#888): 예외 문장과 로그에 바인드 매개변수를 싣지 않는다.
+            self._engine = create_engine(normalize_pg_url(str(dsn_or_engine)), hide_parameters=True,
                                          connect_args=pg_connect_args(str(dsn_or_engine)))
             self._owns_engine = True
 
