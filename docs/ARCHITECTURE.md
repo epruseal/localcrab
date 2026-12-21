@@ -1219,9 +1219,11 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   보이고, 설치가 완전하고, 벡터 표의 보호 트리거가 기대와 같아야 한다. 그 밖의 배치는
   레그에 조건을 주지 않는다. 응답은 지금과 같고, 시간 인자와 재현 인자는
   `version_read_unavailable`이다. 판본 표가 없는 파일은 `sqlite_master` 한 건 조회로 끝난다.
-- PostgreSQL 거부: 판본 저장소가 아닌데 PostgreSQL 저장소들이 쓰는 스키마에 판본 행이
-  있으면 시간 인자가 없어도 `version_read_unavailable`이다. 조건 없는 검색으로 돌아가면
-  만료와 미래 판본이 나오기 때문이다. 판본 행이 없으면 판본 저장소가 아니다(H-T11).
+- 판본 행 거부: 판본 저장소가 아닌데 저장소들이 쓰는 곳에 판본 행이 있으면 시간 인자가
+  없어도 `version_read_unavailable`이다. 조건 없는 검색으로 돌아가면 만료와 미래 판본이
+  나오기 때문이다. PostgreSQL은 저장소들이 쓰는 스키마를 본다(#882). SQLite는 단일 파일의
+  설치가 `installed`가 아닐 때 그 파일을, 네 저장소가 한 공유 파일로 묶이지 않을 때 저장소들이
+  쓰는 공유 파일을 본다(#893). 판본 행이 없으면 판본 저장소가 아니다(H-T11).
 - 좌표 해석: 입구가 팩 선택과 레그 전에 읽기 트랜잭션 하나에서 한 번 해석한다
   (`resolve`). 결과는 기록선 `epoch`, 순번 경계 `B`, 시간대별 유효 구간, 범위의 판본
   존재 표식이다. 표식이 거짓이면 레그 조건은 접두사 조건(`vrev:` 행 제외)뿐이다. 벡터
@@ -1304,7 +1306,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | 경로 | 단일 SQLite | PostgreSQL |
 | --- | --- | --- |
 | 판본 쓰기(MCP, REST, CLI, 적재기) | 인가 root 결속과 `installed`. 적재기는 `version_loader_builds`도 요구 | 네 저장소가 한 엔진과 스키마이고 배치 검사(`pg_write.layout_error`: 가시성, 설치, 벡터 컬럼과 보호)를 통과 |
-| 혼합 검색(`ontology_query`, `/api/query`, `opencrab query`) | `installed`이면 시점 판정. 아니면 기존 검색 | 쓰기와 같은 배치 검사를 통과하면 시점 판정. 통과하지 못하고 저장소들이 쓰는 스키마에 판본 행이 있으면 `version_read_unavailable`. 판본 행이 없으면 기존 검색 |
+| 혼합 검색(`ontology_query`, `/api/query`, `opencrab query`) | `installed`이면 시점 판정. 아니면, 또는 네 저장소가 한 공유 파일이 아니면, 저장소들이 쓰는 공유 파일에 판본 행이 있을 때 `version_read_unavailable`. 판본 행이 없으면 기존 검색(#893) | 쓰기와 같은 배치 검사를 통과하면 시점 판정. 통과하지 못하고 저장소들이 쓰는 스키마에 판본 행이 있으면 `version_read_unavailable`. 판본 행이 없으면 기존 검색 |
 | 판본 읽기 도구(`ontology_versions`, `ontology_get_node`의 판본 필드) | `read_tx`의 가용성 검사: `installed` | `read_tx`의 가용성 검사: 판본 표, 등록부, `record_clock` 한 행, `record_tx` 순번 0 행 |
 | 판본 팩 fork | 판본 표가 있으면 판본마다 현재 상태를 복사 | 판본 표가 있으면 쓰기와 같은 배치 검사. 통과하지 못하면 `version_fork_unsupported` |
 | 판본 행을 옮기는 팩 이동 | `installed`와 `packs.member_gen`. 열이 없으면 `version_move_unsupported` | 해당 없음(팩 이동은 단일 SQLite 전용, 그 밖은 `single_sqlite_required`) |

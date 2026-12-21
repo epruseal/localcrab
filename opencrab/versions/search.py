@@ -570,18 +570,25 @@ def resolve(*, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterable[s
 
     판본 저장소가 아닌데 시간 인자나 재현 인자를 받으면 ``version_read_unavailable``이다. 판본 표가 없는
     파일은 스레드 연결의 ``sqlite_master`` 한 건 조회로 끝낸다. 읽기 트랜잭션을 열지 않는다.
+
+    #893: 판본 행이 있는데 설치가 완료 상태가 아니거나 저장소들이 한 공유 파일이 아니면 조건 없는 검색으로
+    돌아가지 않고 시간 인자와 무관하게 ``version_read_unavailable``로 거부한다. PostgreSQL(#882)과 같은 기준이다.
     """
     args = dict(args)
     shared = read_tx._single_shared(graph, docs, vec, sql)
     if shared is None:
+        if _sqlite_mixed_version_data(graph, docs, vec, sql):
+            raise ReadError(read_tx.UNAVAILABLE,
+                            "this store has version rows, but its stores are not one shared SQLite file")
         return _resolve_pg(graph=graph, docs=docs, vec=vec, sql=sql, full_scope=full_scope, args=args)
-    probe = shared.connection().execute(
-        "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'record_clock'").fetchone()
-    if probe is None:
+    if not _sqlite_version_tables(shared.connection()):
         _unavailable(args)
         return None
     with _resolve_snapshot(shared) as conn:
         if vschema.schema_state(conn) != vschema.VersionSchemaState.INSTALLED:
+            if _sqlite_version_data(conn):
+                raise ReadError(read_tx.UNAVAILABLE,
+                                "this store has version rows, but its version schema is incomplete")
             _unavailable(args)
             return None
         coords_ = _coordinates(read_tx.SqliteReader(graph, conn), args, full_scope)
@@ -616,6 +623,41 @@ def _resolve_pg(*, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterab
 
 # 판본 데이터를 담는 표. 기록 시계와 순번 0 행은 설치만으로 생기므로 뺀다.
 _VERSION_DATA = tuple(t for t in vschema.TABLES if t not in ("record_tx", "record_clock"))
+
+
+# 판본 표 이름의 목록. SQLite 이름은 대소문자를 가리지 않으므로 ``schema_state``처럼 소문자로 비교한다.
+_TABLE_LIST = ", ".join(f"'{t}'" for t in vschema.TABLES)
+
+
+def _sqlite_version_tables(conn: Any) -> set[str]:
+    """파일에 있는 판본 표(소문자 이름). ``sqlite_master`` 한 건 조회다."""
+    return {str(r[0]).lower() for r in conn.execute(
+        f"SELECT name FROM main.sqlite_master WHERE type = 'table' AND lower(name) IN ({_TABLE_LIST})")}  # noqa: S608
+
+
+def _sqlite_version_data(conn: Any) -> bool:
+    """파일의 판본 데이터 표에 행이 하나라도 있는가(#893). 호출자의 연결과 트랜잭션에서 읽는다."""
+    present = _sqlite_version_tables(conn)
+    return any(conn.execute(f'SELECT 1 FROM main."{t}" LIMIT 1').fetchone() is not None  # noqa: S608
+               for t in _VERSION_DATA if t in present)
+
+
+def _sqlite_mixed_version_data(graph: Any, docs: Any, vec: Any, sql: Any) -> bool:
+    """한 공유 파일로 묶이지 않은 배치에서 저장소들이 쓰는 공유 파일에 판본 행이 있는가(#893).
+
+    판본 표는 공유 파일에만 설치되므로 공유 파일이 없는 저장소는 보지 않는다. 같은 공유 파일은 한 번만 본다.
+    """
+    from opencrab.stores._single_file import SharedSqliteFile
+
+    seen: set[int] = set()
+    for store in (graph, docs, vec, sql):
+        shared = getattr(store, "shared_file", None)
+        if not isinstance(shared, SharedSqliteFile) or id(shared) in seen:
+            continue
+        seen.add(id(shared))
+        if _sqlite_version_data(shared.connection()):
+            return True
+    return False
 
 
 def _pg_version_data(graph: Any, docs: Any, vec: Any, sql: Any) -> bool:
