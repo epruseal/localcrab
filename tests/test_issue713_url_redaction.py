@@ -262,10 +262,11 @@ class TestPgUrlErrors:
             "postgresql://u:p@host-a,host-b/db",
             "postgresql:///db?host=/run/postgresql",
             "postgresql://u@h/db?dsn=" + quote("host=h port=5432", safe=""),
+            "postgresql://u:p@h/db?some_future_driver_option=x",
         ],
-        ids=["password", "libpq-options", "multi-host", "unix-socket", "valid-nested-dsn"],
+        ids=["password", "libpq-options", "multi-host", "unix-socket", "valid-nested-dsn", "unknown-key"],
     )
-    def test_urls_libpq_can_parse_still_normalize(self, url: str) -> None:
+    def test_urls_without_a_bad_nested_dsn_still_normalize(self, url: str) -> None:
         assert normalize_pg_url(url).startswith("postgresql+psycopg2://")
 
     @pytest.mark.parametrize("name", ["bad_percent", "key_value_bad_percent", "with_password", "non_utf8"])
