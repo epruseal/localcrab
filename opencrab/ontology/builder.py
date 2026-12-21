@@ -30,6 +30,7 @@ from opencrab.common.graph_identity import (
 from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.common.timefmt import now_iso
 from opencrab.grammar.validator import validate_edge, validate_node, validate_node_properties
+from opencrab.observability.error_origin import receipt_text
 from opencrab.pack.write_gate import (
     EDGE_STAMPED,
     NODE_STAMPED,
@@ -901,7 +902,7 @@ class OntologyBuilder:
             to_type = lookup(to_id)
         except GraphReadCapabilityUnavailable as exc:
             output["stores"] = {
-                "graph": f"unavailable (endpoint type lookup failed: {exc})",
+                "graph": f"unavailable (endpoint type lookup failed: {receipt_text(exc)})",
                 "docs": "skipped (graph unavailable)",
                 "sql": "skipped (graph unavailable)",
             }

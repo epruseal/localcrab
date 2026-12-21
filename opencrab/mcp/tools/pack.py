@@ -20,6 +20,7 @@ from typing import Any
 from opencrab.common.graph_identity import GraphReadCapabilityUnavailable, NodeIdentityConflict
 from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.common.text import slugify
+from opencrab.observability.error_origin import receipt_text
 from opencrab.pack.fork_remap import derive_text_id
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
@@ -602,7 +603,7 @@ def _ingest_into_pack(
                 from_type = lookup(item_from_id) if lookup is not None else None
                 to_type = lookup(item_to_id) if lookup is not None else None
             except GraphReadCapabilityUnavailable as exc:
-                edge_errors.append(f"{item_from_id}->{item_to_id}: {exc}")
+                edge_errors.append(f"{item_from_id}->{item_to_id}: {receipt_text(exc)}")
                 continue
             if from_type is None or to_type is None:
                 edge_errors.append(

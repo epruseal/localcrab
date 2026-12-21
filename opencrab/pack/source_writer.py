@@ -49,6 +49,7 @@ from opencrab.common.graph_identity import (
     prepare_node,
 )
 from opencrab.common.pack_tags import canonicalize_pack_alias
+from opencrab.observability.error_origin import receipt_text
 from opencrab.ontology.builder import SKIPPED_GRAPH_WRITE_FAILED, validate_node_input
 from opencrab.pack.fork_remap import SOURCE_NODE_ID_BUDGET
 from opencrab.pack.write_gate import (
@@ -728,7 +729,7 @@ def _graph_leg(
         # so the #158 "callers read the receipt" contract keeps holding. A
         # store that is merely legacy/partial or has lost its write capability
         # is a deployment state, not a client error.
-        receipt["stores"]["graph"] = f"error: {exc}"
+        receipt["stores"]["graph"] = f"error: {receipt_text(exc)}"
         return False
 
     node_stores = node_receipt.get("stores") or {}

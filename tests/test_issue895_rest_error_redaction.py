@@ -360,14 +360,14 @@ def test_client_error_text_origin_rule():
 
 
 def test_client_error_text_survives_broken_str(monkeypatch):
-    import opencrab.mcp.tools._registry as registry
+    import opencrab.observability.error_origin as error_origin
     from opencrab.mcp.tools import client_error_text
 
     class BrokenStrError(ValueError):
         def __str__(self) -> str:
             raise RuntimeError("str failed")
 
-    monkeypatch.setattr(registry, "_raised_in_package", lambda _exc: True)
+    monkeypatch.setattr(error_origin, "raised_in_package", lambda _exc: True)
     assert client_error_text("t", BrokenStrError()) == "t failed (BrokenStrError)"
 
 
@@ -410,3 +410,165 @@ def test_neo4j_lookup_node_type_hides_stored_value():
         Neo4jStore.lookup_node_type(fake, "n1")
     assert secret not in str(caught.value)
     assert str(caught.value) == "lookup_node_type: matched node 'n1' has an invalid node_type (str)"
+
+
+# ---------------------------------------------------------------------------
+# 구현 판정 처리: 출처 판정의 경계, 영수증 복사 자리, 시험이 닿지 않던 MCP 자리
+# ---------------------------------------------------------------------------
+
+
+def _raise_in(filename: str, body: str, arg: Any) -> BaseException:
+    """``filename``을 파일 이름으로 단 프레임에서 예외를 올린다. 출처 판정의 경계를 시험한다."""
+    namespace: dict[str, Any] = {}
+    exec(compile(f"def f(e):\n    {body}\n", filename, "exec"), namespace)  # noqa: S102 - test-only code object
+    try:
+        namespace["f"](arg)
+    except BaseException as caught:  # noqa: BLE001
+        return caught
+    raise AssertionError("no exception")
+
+
+def test_origin_rule_file_name_boundaries(monkeypatch):
+    from opencrab.mcp.tools import client_error_text
+    from opencrab.observability.error_origin import _PACKAGE_ROOT
+
+    inside = str(_PACKAGE_ROOT / "pack" / "t895_inside.py")
+    assert client_error_text("t", _raise_in(inside, "raise e", ValueError("guidance"))) == "guidance"
+    outside_names = [
+        str(_PACKAGE_ROOT) + "_sibling/t895.py",
+        str(_PACKAGE_ROOT.parent / "apps" / "t895.py"),
+        str(_PACKAGE_ROOT / ".." / "apps" / "t895.py"),
+        "<string>",
+        "pack/t895_relative.py",
+    ]
+    # 의사 이름과 상대 경로는 작업 폴더로 풀지 않는다. 작업 폴더가 패키지 안이어도 밖으로 본다.
+    monkeypatch.chdir(_PACKAGE_ROOT)
+    for name in outside_names:
+        exc = _raise_in(name, "raise e", ValueError(f"secret {_secret()}"))
+        assert client_error_text("t", exc) == "t failed (ValueError)", name
+    # 밖에서 올린 예외를 안에서 다시 올려도 출처는 밖이다.
+    foreign = _raise_in(outside_names[1], "raise e", ValueError(f"secret {_secret()}"))
+    assert client_error_text("t", _raise_in(inside, "raise e", foreign)) == "t failed (ValueError)"
+
+
+from tests.test_issue74_ingest_graph_parity import ALICE, mcp_ctx_from, stack  # noqa: E402, F401 - fixture
+
+
+class _ForeignStoreError:
+    """이 시험 파일(패키지 밖)에서 저장소 예외를 올리는 대역. 패키지 밖 저장소 구현과 같은 출처다."""
+
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+    def __call__(self, *_a: Any, **_k: Any) -> Any:
+        raise self.exc
+
+
+_RECEIPT_EDGE = {"from_space": "resource", "from_id": "doc1", "relation": "contains",
+                 "to_space": "evidence", "to_id": "tu1", "pack_id": "pack-a"}
+
+
+@pytest.fixture
+def stack_client(stack, client, monkeypatch):  # noqa: F811 - the imported fixture
+    import opencrab.mcp.tools as tools_pkg
+
+    test_client, holder = client
+    ctx = mcp_ctx_from(stack)
+    monkeypatch.setattr(tools_pkg, "_get_context", lambda: ctx)
+    holder["ctx"] = SimpleNamespace(**stack)
+    auth = api.AuthContext(user_id=ALICE.user_id, tier="pro", principal=ALICE)
+    api.app.dependency_overrides[api.require_auth] = lambda: auth
+    from opencrab.auth import principal_scope
+
+    with principal_scope(ALICE):
+        yield test_client, stack
+
+
+def test_edge_receipt_has_no_stored_node_type(stack_client):
+    """실제 SQLite 그래프 행에 잘못된 node_type을 기록한다. REST와 MCP 엣지 영수증에 그 값이 없다."""
+    from opencrab.mcp.tools import graph as graph_tools
+    from opencrab.mcp.tools import pack as pack_tools
+
+    test_client, stores = stack_client
+    secret = f"Bad Label {_secret()}"
+    stores["graph"].upsert_node("Document", "doc1", {"title": "Doc"})
+    with stores["graph"]._conn as conn:  # noqa: SLF001 - write the corrupt stored state directly
+        conn.execute("UPDATE graph_nodes SET node_type = ? WHERE node_id = ?", (secret, "doc1"))
+    response = test_client.post("/api/edges", json=_RECEIPT_EDGE)
+    assert response.status_code == 200, response.text
+    assert secret not in response.text
+    assert response.json()["stores"]["graph"] == (
+        "unavailable (endpoint type lookup failed: lookup_node_type: matched node 'doc1' "
+        "has an invalid node_type (str))"
+    )
+    assert secret not in str(graph_tools.ontology_add_edge(**_RECEIPT_EDGE))
+    assert secret not in str(pack_tools.pack_ingest("pack-a", edges=[_RECEIPT_EDGE]))
+
+
+@pytest.mark.parametrize("route", ["rest", "mcp", "pack_ingest"])
+def test_foreign_lookup_failure_receipt_carries_type_name(stack_client, monkeypatch, route):
+    from opencrab.common.graph_identity import GraphReadCapabilityUnavailable
+    from opencrab.mcp.tools import graph as graph_tools
+    from opencrab.mcp.tools import pack as pack_tools
+
+    test_client, stores = stack_client
+    secret = _secret()
+    monkeypatch.setattr(stores["graph"], "lookup_node_type",
+                        _ForeignStoreError(GraphReadCapabilityUnavailable(f"stored {secret}")))
+    if route == "rest":
+        response = test_client.post("/api/edges", json=_RECEIPT_EDGE)
+        assert response.status_code == 200
+        text = response.json()["stores"]["graph"]
+    elif route == "mcp":
+        text = graph_tools.ontology_add_edge(**_RECEIPT_EDGE)["stores"]["graph"]
+    else:
+        text = pack_tools.pack_ingest("pack-a", edges=[_RECEIPT_EDGE])["edge_errors"][0]
+    assert secret not in text and "GraphReadCapabilityUnavailable" in text
+
+
+@pytest.mark.parametrize("route", ["rest", "pack_ingest"])
+def test_foreign_graph_write_failure_receipt_carries_type_name(stack_client, monkeypatch, route):
+    from opencrab.common.graph_identity import GraphWriteUnavailable
+    from opencrab.mcp.tools import pack as pack_tools
+
+    test_client, stores = stack_client
+    secret = _secret()
+    monkeypatch.setattr(stores["graph"], "upsert_node", _ForeignStoreError(GraphWriteUnavailable(f"stored {secret}")))
+    if route == "rest":
+        response = test_client.post("/api/ingest", json={"text": "body", "source_id": "src895"})
+        assert response.status_code == 200, response.text
+        text = response.json()["stores"]["graph"]
+    else:
+        result = pack_tools.pack_ingest("pack-a", text="body", source_id="src895", text_as_node=False)
+        text = result["stores"]["graph"]
+    assert text == "error: GraphWriteUnavailable"
+    assert secret not in text
+
+
+def test_mcp_legacy_write_source_foreign_value_error(stack_client, monkeypatch):
+    from opencrab.mcp.tools import pack as pack_tools
+
+    _test_client, _stack = stack_client
+    secret = _secret()
+    monkeypatch.setattr("opencrab.pack.source_writer.write_source", _ForeignStoreError(ValueError(f"stored {secret}")))
+    result = pack_tools.pack_ingest("pack-a", text="body", source_id="src895", text_as_node=False)
+    assert secret not in str(result)
+    assert "src895 (evidence/TextUnit): _ingest_into_pack failed (ValueError)" in result["node_errors"]
+
+
+def test_mcp_lever_simulate_foreign_and_authored(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import opencrab.mcp.tools as tools_pkg
+    from opencrab.mcp.tools import query as query_tools
+    from opencrab.ontology.impact import ImpactEngine
+
+    secret = _secret()
+    impact = SimpleNamespace(lever_simulate=_ForeignStoreError(ValueError(f"stored {secret}")))
+    monkeypatch.setattr(tools_pkg, "_current_read_scope", lambda _ctx: frozenset({"pack-a"}))
+    monkeypatch.setattr(tools_pkg, "_get_context", lambda: {"impact": impact})
+    assert query_tools.ontology_lever_simulate("lev-1", "raises", 0.5) == {
+        "error": "ontology_lever_simulate failed (ValueError)"}
+    # 대조군: 이 저장소가 쓴 방향 안내는 그대로다.
+    monkeypatch.setattr(tools_pkg, "_get_context", lambda: {"impact": ImpactEngine(MagicMock(), MagicMock())})
+    assert "Invalid direction 'sideways'" in query_tools.ontology_lever_simulate("lev-1", "sideways", 0.5)["error"]
