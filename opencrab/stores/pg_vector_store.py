@@ -212,9 +212,10 @@ class PgVectorStore:
 
                 # pool_pre_ping: 풀에 있던 커넥션이 idle 중 끊겼을 때(장수 커넥션
                 # 풀의 흔한 실패 모드) 다음 체크아웃에서 조용히 재연결. 공유 엔진
-                # 주입 시에도 이 스토어가 만든 엔진에 한해 켠다.
+                # 주입 시에도 이 스토어가 만든 엔진에 한해 켠다. hide_parameters(#888): 예외 문장과
+                # 로그에 바인드 매개변수(문서 본문, 메타데이터)를 싣지 않는다.
                 self._engine = create_engine(
-                    normalize_pg_url(dsn_or_engine), pool_pre_ping=True,
+                    normalize_pg_url(dsn_or_engine), pool_pre_ping=True, hide_parameters=True,
                     connect_args=pg_connect_args(dsn_or_engine),
                 )
                 self._owns_engine = True

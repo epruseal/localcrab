@@ -303,7 +303,7 @@ def bench_pg(args: argparse.Namespace) -> int:
     dim = len(bytes(rows[0][2])) // 4
     print(f"# dim inferred: {dim}")
 
-    engine = create_engine(normalize_pg_url(args.pg_url))
+    engine = create_engine(normalize_pg_url(args.pg_url), hide_parameters=True)
     try:
         with engine.begin() as c:
             c.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
