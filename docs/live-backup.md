@@ -176,16 +176,17 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
    pg_dump -Fc --snapshot=<스냅숏 id> -f <백업 파일> <DB 이름>
    ```
 
-3. 복원은 빈 DB에 한다. 서비스가 그 DB에 연결하기 전에 기록선 `epoch`를 바꾼다. 복원 전에 받은 `(epoch, known_seq)` 경계와 커서는 복원한 DB에서 `epoch_mismatch`, `cursor_stale`로 거부된다([#811 8.1절](./issue-811-time-migration.md)).
+3. 복원은 서비스 설정이 아직 가리키지 않는 새 이름의 빈 DB에 한다. 서비스가 그 DB에 연결하기 전에 기록선 `epoch`를 바꾼다. 복원 전에 받은 `(epoch, known_seq)` 경계와 커서는 복원한 DB에서 `epoch_mismatch`, `cursor_stale`로 거부된다([#811 8.2절과 8.3절](./issue-811-time-migration.md)).
 
    ```bash
+   createdb <빈 DB 이름>
    pg_restore -d <빈 DB 이름> <백업 파일>
    opencrab versions rotate-epoch
    opencrab versions rotate-epoch --apply
    opencrab versions verify
    ```
 
-   `rotate-epoch`와 `verify`는 `POSTGRES_URL`이 복원한 DB를 가리키는 설정으로 실행한다. 운영 env 파일이 운영 DB를 가리키면 `LOCALCRAB_ENV_FILE=/dev/null`로 막고 필요한 설정을 환경변수로 준다([마이그레이션 3절](./migrations.md#3-이관-절차-색인)). 막지 않고 `POSTGRES_URL`을 빠뜨리면 운영 DB의 `epoch`를 바꾼다. 마지막 결과의 `ok`가 `true`이고 `digest`가 1번의 값과 같고 `record_line.epoch`가 다르면 복원이 판본 내용을 보존했다. 그 뒤에만 서비스를 연결한다.
+   `rotate-epoch`와 `verify`는 `POSTGRES_URL`이 복원한 DB를 가리키는 설정으로 실행한다. 운영 env 파일이나 현재 디렉터리의 `.env`가 운영 DB를 가리키면, `.env`가 없는 빈 디렉터리에서 `LOCALCRAB_ENV_FILE=/dev/null`로 막고 필요한 설정을 환경변수로 준다([마이그레이션 3절](./migrations.md#3-이관-절차-색인)). 막지 않고 `POSTGRES_URL`을 빠뜨리면 운영 DB의 `epoch`를 바꾼다. 적용 전에 `POSTGRES_URL`의 DB 이름이 복원한 DB인지 확인한다. 복원한 DB에는 아직 다른 접속이 없으므로 계획의 `sessions`가 비어 있어야 한다. 마지막 결과의 `ok`가 `true`이고 `digest`가 1번의 값과 같고 `record_line.epoch`가 다르면 복원이 판본 내용을 보존했다. 그 뒤에만 서비스 설정의 `POSTGRES_URL`을 복원한 DB로 바꾸고 서비스를 시작한다.
 
 ## 문제 해결
 
