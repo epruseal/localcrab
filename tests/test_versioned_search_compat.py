@@ -68,6 +68,12 @@ def shape(resp: dict) -> list:
     return clean(resp["results"])
 
 
+def whole(resp: dict) -> str:
+    """응답 전체의 직렬화. 환경마다 다른 호출자 id와 결과의 소유자 id만 가린다."""
+    rest = {k: v for k, v in resp.items() if k != "subject_id"}
+    return json.dumps({**rest, "results": shape(resp)}, sort_keys=True, ensure_ascii=False)
+
+
 # -- H-T11 판본 없는 범위 ------------------------------------------------------
 
 @pytest.mark.parametrize("state", ["absent", "partial"])
@@ -103,6 +109,8 @@ def test_non_version_stores_answer_the_same(tmp_path, monkeypatch):
         ra, rb = a.query("omega", limit=10), b.query("omega", limit=10)
         assert shape(ra) == shape(rb)
         assert set(ra) == set(rb)
+        # #893: 응답 전체의 직렬화도 같다. 환경마다 다른 사용자 id만 가린다.
+        assert whole(ra) == whole(rb)
         direct = a.hybrid.query("omega", pack_ids=[PACK], limit=10)
         assert [r.node_id for r in direct.results] == [i["node_id"] for i in ra["results"]]
     finally:
