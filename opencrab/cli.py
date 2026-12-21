@@ -25,6 +25,7 @@ import click
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 if TYPE_CHECKING:
     from opencrab.config import Settings
@@ -43,20 +44,22 @@ console = Console()
 err_console = Console(stderr=True)
 
 
-def _console_error_text(exc: BaseException) -> str:
+def _console_error_text(exc: BaseException, style: str = "") -> Text:
     """Text for an exception that a broad ``except`` writes to the console (#897).
 
     A PostgreSQL error carries row values, input values and ``LINE`` excerpts
     in its text. Timer and pipeline runs keep the console output in the
     operations log. ``log_safe_text`` (#892) gives the type names and the
-    SQLSTATE for such an error, and ``str(exc)`` for all other errors. The
-    escape stops rich from reading brackets in the text as markup.
-    """
-    from rich.markup import escape
+    SQLSTATE for such an error, and ``str(exc)`` for all other errors.
 
+    The result is a rich ``Text``, so rich does not read markup or emoji
+    codes in the exception text. Give it to ``console.print`` as a separate
+    argument, not inside an f-string.
+    """
     from opencrab.observability.db_errors import log_safe_text
 
-    return escape(log_safe_text(exc))
+    return Text(log_safe_text(exc), style=style)
+
 
 # #189: `extract`/`ingest` each process a batch of files and previously
 # reported per-file failures only in the summary line, never in the process
@@ -726,14 +729,15 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                         # not vanish either -- silently swallowing it lets an
                         # actor-less ingest report success.
                         console.print(
-                            f"  [yellow]audit record failed for {source_id}: {_console_error_text(exc)}[/yellow]"
+                            f"  [yellow]audit record failed for {source_id}:[/yellow]",
+                            _console_error_text(exc, "yellow"),
                         )
 
             ok_count += 1
             console.print(f"  [green]OK[/green] {file.name} ({len(text)} chars) pack={target_pack_id}")
         except Exception as exc:
             fail_count += 1
-            console.print(f"  [red]FAIL[/red] {file.name}: {_console_error_text(exc)}")
+            console.print(f"  [red]FAIL[/red] {file.name}:", _console_error_text(exc))
 
     console.print(f"\n[bold green]Ingested {ok_count}/{len(files)} files.[/bold green]")
     # #189: an empty file is skipped above (neither ok_count nor fail_count),
@@ -855,7 +859,7 @@ def extract(
                                 console.print(f"    [red]node {node.node_id} not stored: {detail}[/red]")
                                 total_node_write_failures += 1
                         except Exception as exc:
-                            console.print(f"    [red]node {node.node_id}: {_console_error_text(exc)}[/red]")
+                            console.print(f"    [red]node {node.node_id}:[/red]", _console_error_text(exc, "red"))
                             total_node_write_failures += 1
 
                     for edge in result.edges:
@@ -878,14 +882,15 @@ def extract(
                                 total_edge_write_failures += 1
                         except Exception as exc:
                             console.print(
-                                f"    [yellow]edge {edge.from_id}→{edge.to_id}: {_console_error_text(exc)}[/yellow]"
+                                f"    [yellow]edge {edge.from_id}→{edge.to_id}:[/yellow]",
+                                _console_error_text(exc, "yellow"),
                             )
                             total_edge_write_failures += 1
 
             total_nodes += len(result.nodes)
             total_edges += len(result.edges)
         except Exception as exc:
-            console.print(f"  [red]FAIL: {_console_error_text(exc)}[/red]")
+            console.print("  [red]FAIL:[/red]", _console_error_text(exc, "red"))
             total_errors += 1
 
     mode_label = "[dim](dry-run)[/dim]" if dry_run else ""
@@ -1936,7 +1941,7 @@ def packs_repair_anchors(
         try:
             builder = OntologyBuilder(graph, doc, sql, vec=vector)
         except Exception as exc:  # noqa: BLE001
-            console.print(f"[yellow]Could not build builder: {_console_error_text(exc)}[/yellow]")
+            console.print("[yellow]Could not build builder:[/yellow]", _console_error_text(exc, "yellow"))
             builder = None
 
     summary = repair_missing_anchors(
@@ -2442,7 +2447,7 @@ def user_add(display_name: str, is_local: bool) -> None:
     try:
         user_id = create_user(sql, display_name, is_local=is_local)
     except Exception as exc:
-        console.print(f"[red]Could not create user: {_console_error_text(exc)}[/red]")
+        console.print("[red]Could not create user:[/red]", _console_error_text(exc, "red"))
         raise SystemExit(1) from exc
     console.print_json(
         json.dumps(
@@ -2482,7 +2487,7 @@ def user_disable(user_id: str) -> None:
     try:
         disabled = disable_user(sql, user_id)
     except Exception as exc:
-        console.print(f"[red]Could not disable user: {_console_error_text(exc)}[/red]")
+        console.print("[red]Could not disable user:[/red]", _console_error_text(exc, "red"))
         raise SystemExit(1) from exc
     if not disabled:
         console.print(f"[red]No such user: {user_id}[/red]")

@@ -12,6 +12,7 @@ value, so the test walks the path that leaks. The real PostgreSQL cases need ``O
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -293,12 +294,24 @@ def test_control_without_redaction_shows_value(env, site):
     assert injected.secret in _flat(result.output), result.output
 
 
+JSON_SITES = {"repair-anchors-write", "bm25-backfill"}
+
+
 @site_param
 def test_non_postgres_error_text_is_unchanged(env, site):
-    """An error without a PostgreSQL link keeps its text. Brackets print as text, not as rich markup."""
-    message = f"guidance {_secret()} [x] [/y]"
+    """An error without a PostgreSQL link keeps its text exactly.
+
+    Rich does not read the brackets as markup or ``:fire:`` as an emoji code. A trailing backslash stays
+    one backslash (``rich.markup.escape`` doubles it when no tag follows). The JSON sites show the text
+    with JSON escapes.
+    """
+    message = f"guidance {_secret()} [x] [/y] :fire: tail\\"
     result = SITES[site](env, RuntimeError(message))
-    assert _flat(message) in _flat(result.output), result.output
+    expected = json.dumps(message)[1:-1] if site in JSON_SITES else message
+    flat = _flat(result.output)
+    assert _flat(expected) in flat, result.output
+    if site not in JSON_SITES:
+        assert "tail\\\\" not in flat, result.output
 
 
 @pg_only
@@ -310,10 +323,12 @@ def test_real_postgres_error_is_redacted(env, real_errors, site, kind):
     _assert_redacted(SITES[site](env, injected.exc), injected)
 
 
-def test_console_error_text_escapes_markup():
-    assert cli._console_error_text(RuntimeError("[bold]x[/bold]")) == r"\[bold]x\[/bold]"
+def test_console_error_text_is_plain_text():
+    text = cli._console_error_text(RuntimeError("[bold]x[/bold] :fire: \\"), "red")
+    assert text.plain == "[bold]x[/bold] :fire: \\"
+    assert text.style == "red" and not text.spans
 
 
 def test_console_error_text_uses_identifiers_for_postgres_errors():
     injected = _synthetic()
-    assert cli._console_error_text(injected.exc) == "DataError <- InvalidTextRepresentation"
+    assert cli._console_error_text(injected.exc).plain == "DataError <- InvalidTextRepresentation"
