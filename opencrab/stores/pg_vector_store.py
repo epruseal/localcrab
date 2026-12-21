@@ -523,12 +523,16 @@ class PgVectorStore:
         query_text: str,
         n_results: int = 10,
         where: dict[str, Any] | None = None,
+        version: Any = None,
     ) -> list[dict[str, Any]]:
         """시맨틱 KNN 검색. id/document/metadata/distance(cosine distance = 1-cos)
         키를 가진 dict 리스트를 distance 오름차순으로 반환 — ChromaStore/
         SqliteVecStore와 동일 계약. where 필터는 SQL WHERE 절로 완전히
         푸시다운되므로(모듈 docstring 참고) sqlite-vec류 "필터 후 n개 미만" 엣지
-        케이스가 구조적으로 없다."""
+        케이스가 구조적으로 없다.
+
+        ``version``(#882, #810 6.2절)은 호출 좌표의 ``SourceJudge``다. 있으면
+        ``_version_query``가 판본 수용 조건으로 고른다."""
         self._require_available()
         if n_results <= 0:
             return []
@@ -536,6 +540,8 @@ class PgVectorStore:
         qlit = _to_pgvector_literal(qvec)
 
         where_sql, params = _build_where_sql(where)
+        if version is not None:
+            return self._version_query(qlit, int(n_results), where_sql, params, version)
         sql = (
             f"SELECT node_id, document, metadata, "
             f"embedding <=> (:qvec)::vector AS distance FROM {self._table} "
@@ -569,6 +575,71 @@ class PgVectorStore:
                 }
             )
         return hits
+
+    def _version_query(self, qlit: str, n: int, where_sql: str | None, params: dict[str, Any],
+                       judge: Any) -> list[dict[str, Any]]:
+        """판본 범위의 KNN(#882, #810 6.2절). 두 후보를 한 읽기 스냅숏에서 만들어 거리로 합친다.
+
+        - 일반 행: 개정본이 아닌 행과 메타데이터 space 조건을 건 HNSW 질의다. 반복 색인 탐색을
+          켠다. 결과가 ``n``개보다 적으면 탐색이 멈춘 까닭과 무관하게 같은 조건의 정확 순위로 바꾼다.
+        - 개정본: 범위의 수용 개정본 원문 집합으로 제한한 정확 순위다. 색인 후보를 거치지 않으므로
+          만료와 미래 판본이 현재 판본을 밀어내지 못한다. 표식이 거짓이면 이 후보는 없다.
+
+        스냅숏의 기록선이 해석한 값과 다르면 ``VersionEpochMismatchError``다.
+        """
+        from sqlalchemy import text
+
+        scope = judge.scope
+        spaces = judge.spaces
+        meta_space = None
+        params = dict(params, qvec=qlit, limit=n)
+        if spaces:
+            names = []
+            for i, space in enumerate(spaces):
+                params[f"vsp{i}"] = space
+                names.append(f":vsp{i}")
+            meta_space = f"(v.metadata ->> 'space') IN ({', '.join(names)})"
+        base = f"({where_sql})" if where_sql is not None else "TRUE"
+        cols = "v.node_id, v.document, v.metadata, v.embedding <=> (:qvec)::vector AS distance"
+        general = f"{base} AND {judge.general_sql('v.node_id', meta_space)}"
+        indexed = f"SELECT {cols} FROM {self._table} v WHERE {general} ORDER BY distance LIMIT :limit"
+        exact = (f"WITH c AS MATERIALIZED (SELECT {cols} FROM {self._table} v WHERE {general}) "
+                 "SELECT * FROM c ORDER BY distance LIMIT :limit")
+        with scope.pg_snapshot() as conn:
+            conn.execute(text(f"SET LOCAL hnsw.ef_search = {self._ef_search}"))
+            if self._iterative_scan(conn):
+                conn.execute(text("SET LOCAL hnsw.iterative_scan = strict_order"))
+            rows = list(conn.execute(text(indexed), params).fetchall())
+            if len(rows) < n:
+                judge.calls["exact"] += 1
+                rows = list(conn.execute(text(exact), params).fetchall())
+            if scope.present:
+                accepted = (f"WITH a AS MATERIALIZED ({judge.accepted_sql()}), "
+                            f"c AS MATERIALIZED (SELECT {cols} FROM {self._table} v "
+                            f"JOIN a ON a.source_id = v.node_id WHERE {base}) "
+                            "SELECT * FROM c ORDER BY distance LIMIT :limit")
+                rows.extend(conn.execute(text(accepted), params).fetchall())
+        rows.sort(key=lambda r: float(r.distance))
+        return [self._hit(row) for row in rows[:n]]
+
+    def _iterative_scan(self, conn: Any) -> bool:
+        """pgvector 0.8 이상이면 반복 색인 탐색을 쓴다. 확장 판은 한 번만 읽는다."""
+        cached = getattr(self, "_iterative", None)
+        if cached is None:
+            from sqlalchemy import text
+
+            row = conn.execute(text("SELECT extversion FROM pg_extension WHERE extname = 'vector'")).fetchone()
+            parts = [int(x) for x in str(row[0]).split(".")[:2] if x.isdigit()] if row else []
+            cached = len(parts) == 2 and tuple(parts) >= (0, 8)
+            self._iterative = cached
+        return cached
+
+    @staticmethod
+    def _hit(row: Any) -> dict[str, Any]:
+        meta = row.metadata
+        if not isinstance(meta, dict):
+            meta = json.loads(meta) if meta else {}
+        return {"id": row.node_id, "document": row.document, "metadata": meta, "distance": float(row.distance)}
 
     def get_by_id(self, doc_id: str) -> dict[str, Any] | None:
         self._require_available()

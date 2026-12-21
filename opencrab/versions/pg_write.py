@@ -1,6 +1,6 @@
-"""PostgreSQL 판본 기록의 내부 작업 단위(#847).
+"""PostgreSQL 판본 기록의 작업 단위(#847, #882).
 
-공개 입구는 검색의 시점 판정이 준비될 때까지 이 모듈을 호출하지 않는다.
+공개 입구(``write.record_versions``)는 판본을 설치한 PostgreSQL 저장소에서 이 모듈의 ``record``를 부른다.
 공유 저장소를 바꾸지 않고 호출마다 네 사본을 같은 연결에 묶는다.
 """
 
@@ -39,7 +39,11 @@ class Statements:
             self.conn.exec_driver_sql(sql.replace('?', '%s'), rows)
 
 
-def stores_for_call(graph: Any, docs: Any, vec: Any, sql: Any) -> write._Stores:
+def same_store(graph: Any, docs: Any, vec: Any, sql: Any) -> bool:
+    """네 저장소가 한 PostgreSQL 저장소인가. 같은 엔진이고 그래프와 문서가 같은 스키마다.
+
+    판본 쓰기와 판본 검색이 같은 판정을 쓴다(#882). 사용 가능 여부는 보지 않는다.
+    """
     from opencrab.stores.pg_doc_store import PgDocStore
     from opencrab.stores.pg_graph_store import PGGraphStore
     from opencrab.stores.pg_vector_store import PgVectorStore
@@ -47,8 +51,16 @@ def stores_for_call(graph: Any, docs: Any, vec: Any, sql: Any) -> write._Stores:
 
     stores = graph, docs, vec, sql
     types = PGGraphStore, PgDocStore, PgVectorStore, SQLStore
-    if (not all(isinstance(s, t) and s.available for s, t in zip(stores, types, strict=True))
-            or any(s._engine is not graph._engine for s in stores) or graph._schema != docs._schema):
+    if not all(isinstance(s, t) for s, t in zip(stores, types, strict=True)):
+        return False
+    engine = getattr(graph, '_engine', None)
+    return (engine is not None and all(getattr(s, '_engine', None) is engine for s in stores)
+            and graph._schema == docs._schema)
+
+
+def stores_for_call(graph: Any, docs: Any, vec: Any, sql: Any) -> write._Stores:
+    stores = graph, docs, vec, sql
+    if not same_store(*stores) or not all(s.available for s in stores):
         raise write._unavailable('version writes need one PostgreSQL store')
     try:
         unit = common_pg_uow(*stores)
@@ -157,7 +169,7 @@ def trigger_name(exc: BaseException) -> str | None:
 
 def record(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any,
            channel: str, hybrid: Any = None, loader_build: LoaderBuild | None = None) -> dict[str, Any]:
-    """내부에서만 판본 한 묶음을 기록한다. 요청자가 고르는 공개 분기가 아니다."""
+    """판본 한 묶음을 기록한다. 공개 입구는 ``write.record_versions``를 거쳐 여기 온다."""
     if channel not in write.CHANNELS or (loader_build is not None and channel != 'loader'):
         raise ValueError('invalid version write channel')
     parsed = parse_batch(batch)

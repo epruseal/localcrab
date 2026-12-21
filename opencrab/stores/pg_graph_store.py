@@ -167,6 +167,13 @@ class PGGraphStore(_SqlGraphStoreBase):
         with self._conn() as conn:
             return conn.execute(self._text(sql), params).fetchone()
 
+    def _version_rows(self, build: Any, version: Any) -> list[Any]:
+        """#882: the record line check and the search share one connection and
+        one read snapshot. jsonb rejects malformed JSON, so one try is enough."""
+        sql, params = build(False)
+        with version.pg_snapshot() as conn:
+            return conn.execute(self._text(sql), params).fetchall()
+
     def _is_malformed_json_error(self, exc: Exception) -> bool:
         # issue #415 section 5: jsonb rejects syntactically malformed JSON at
         # write time, so this error class is structurally unreachable on the

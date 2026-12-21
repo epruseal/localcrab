@@ -4519,11 +4519,14 @@ class _SqlGraphStoreBase(abc.ABC):
                 placeholders = ", ".join(f":space{i}" for i in range(len(spaces)))
                 where_parts.append(f"space_id IN ({placeholders})")
                 params.update({f"space{i}": s for i, s in enumerate(spaces)})
+            source = table
             if version is not None:
-                where_parts.append(version.row_sql("node_id", "node"))
+                # The row condition has subqueries, so it names the outer row by alias.
+                source = f"{table} gn"
+                where_parts.append(version.row_sql("gn.node_id", "node"))
             params["lim"] = limit
             sql = (
-                f"SELECT node_type, space_id, properties FROM {table} "
+                f"SELECT node_type, space_id, properties FROM {source} "
                 f"WHERE {' AND '.join(where_parts)} LIMIT :lim"
             )
             return sql, params
@@ -4531,10 +4534,7 @@ class _SqlGraphStoreBase(abc.ABC):
         if version is None:
             rows = self._fetch_all_json_safe(build)  # noqa: S608
         else:
-            from opencrab.versions.search import leg_snapshot
-
-            with leg_snapshot(self._conn, version):
-                rows = self._fetch_all_json_safe(build)  # noqa: S608
+            rows = self._version_rows(build, version)
         results = []
         for node_type, space_id, properties in rows:
             node_props, corrupted = decode_properties(properties)
@@ -4547,6 +4547,14 @@ class _SqlGraphStoreBase(abc.ABC):
                 entry["property_decode_error"] = True
             results.append(entry)
         return results
+
+    def _version_rows(self, build: Any, version: Any) -> list[tuple]:
+        """Run a ``search_nodes`` query in one read snapshot after the record
+        line check (#810 13). A PostgreSQL store overrides this hook."""
+        from opencrab.versions.search import leg_snapshot
+
+        with leg_snapshot(self._conn, version):
+            return self._fetch_all_json_safe(build)  # noqa: S608
 
     def export_edges(
         self,

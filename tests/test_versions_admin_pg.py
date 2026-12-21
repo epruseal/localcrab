@@ -168,7 +168,7 @@ def test_late_writer_timeout_retry(db, monkeypatch, table):
 
 def test_optional_loader_upgrade_and_refusal(db):
     from opencrab.auth import Principal
-    from opencrab.versions.errors import VersionWriteError
+    from opencrab.pack.ownership import PackNotFoundError
     from opencrab.versions.write import record_versions
     from tests._version_env import batch, law_item
 
@@ -181,7 +181,8 @@ def test_optional_loader_upgrade_and_refusal(db):
     db.graph.upsert_node('Agent', 'plain', {})
     assert db.install()['result'] == 'completed'
     assert not pg.install_plan(db.target)['tables_to_add']
-    with pytest.raises(VersionWriteError, match='version_write_unavailable'):
+    # #882: 설치한 저장소의 공개 쓰기는 열려 있다. 팩이 없으므로 인가에서 쓰기 없이 거부된다.
+    with pytest.raises(PackNotFoundError):
         record_versions(batch(law_item()), graph=db.graph, docs=db.docs, vec=db.vec, sql=db.sql,
                         principal=Principal(user_id='test', is_local=False, disabled=False), channel='loader')
     db.q("INSERT INTO version_loader_builds VALUES ('p','build',1,'timestamp')")

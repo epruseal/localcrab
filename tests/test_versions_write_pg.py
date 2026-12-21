@@ -1,4 +1,4 @@
-"""#847 B: 실제 PostgreSQL 기록과 공개 입구의 거부를 따로 검사한다."""
+"""#847 B, #882: 실제 PostgreSQL 기록과 공개 입구의 기록과 거부를 검사한다."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ from opencrab.pack.ownership import PackNotFoundError, create_pack
 from opencrab.versions import admin_pg, write
 from opencrab.versions.errors import VersionWriteError
 from opencrab.versions.loader_build import parse_build
-from tests._version_entry import ADAPTERS
+from tests._version_entry import ADAPTERS, CHANNELS
 from tests._version_env import PACK, VersionEnv, batch, law_item
-from tests._version_pg_env import PG_URL, PgVersionEnv
+from tests._version_pg_env import PG_URL, PgVersionEnv, only_sessions
 
 pytestmark = pytest.mark.skipif(not PG_URL, reason="OPENCRAB_PG_TEST_URL not set")
 
@@ -29,10 +29,9 @@ class PgWrites(PgVersionEnv):
         self.install()
 
     def record(self, data, **kwargs):
-        from opencrab.versions import pg_write
-
-        return pg_write.record(copy.deepcopy(data), graph=self.graph, docs=self.docs, vec=self.vec,
-                               sql=self.sql, principal=self.principal, channel='loader', **kwargs)
+        """#882: 공개 쓰기 함수로 쓴다. 판본을 설치한 PostgreSQL에서는 ``pg_write.record``로 간다."""
+        return write.record_versions(copy.deepcopy(data), graph=self.graph, docs=self.docs, vec=self.vec,
+                                     sql=self.sql, principal=self.principal, channel='loader', **kwargs)
 
     def snapshot(self):
         tables = ['packs', 'record_clock', 'record_tx', 'logical_targets', 'versions', 'content_revisions',
@@ -53,15 +52,47 @@ def db(tmp_path, monkeypatch):
         env.close()
 
 
+def _public(db, entry, data):
+    if entry == 'direct':
+        return write.record_versions(data, graph=db.graph, docs=db.docs, vec=db.vec, sql=db.sql,
+                                     principal=db.principal, channel='loader')
+    return ADAPTERS[entry](db, data)
+
+
 @pytest.mark.parametrize('entry', ['direct', *ADAPTERS])
-def test_public_write_stays_closed(db, entry):
+def test_public_write_records_on_installed_store(db, entry):
+    """#882: 판본을 설치한 PostgreSQL에서는 모든 공개 입구가 판본을 기록한다."""
+    out = _public(db, entry, batch(law_item()))
+    assert out['seq'] is not None and out['items'][0]['result'] == 'recorded'
+    assert db.q('SELECT count(*) FROM versions') == [(1,)]
+    assert db.q('SELECT channel FROM record_tx WHERE seq = :s', s=out['seq'])[0][0] == CHANNELS[entry]
+
+
+@pytest.mark.parametrize('entry', ['direct', *ADAPTERS])
+def test_public_write_refuses_without_install(db, entry):
+    """판본을 설치하지 않은 PostgreSQL은 공개 입구가 쓰기 없이 거부한다."""
+    with only_sessions(set()):
+        assert admin_pg.uninstall_apply(db.target)['schema_state'] == 'absent'
+    plain = ['packs', 'graph_nodes', 'graph_edges', 'doc_nodes', 'doc_sources', 'doc_source_integrity', 'vecs',
+             'ontology_nodes', 'ontology_edges']
+
+    def rows():
+        return {t: db.q(f'SELECT to_jsonb(r)::text FROM {t} r ORDER BY 1') for t in plain}  # noqa: S608
+
+    before = rows()
+    with pytest.raises(VersionWriteError, match='version_write_unavailable'):
+        _public(db, entry, batch(law_item()))
+    assert rows() == before
+    assert db.state() == 'absent'
+
+
+def test_public_write_refuses_migration_on_postgresql(db):
+    """이관 인자는 단일 SQLite 전용이다(#850 범위)."""
     before = db.snapshot()
     with pytest.raises(VersionWriteError, match='version_write_unavailable'):
-        if entry == 'direct':
-            write.record_versions(batch(law_item()), graph=db.graph, docs=db.docs, vec=db.vec, sql=db.sql,
-                                  principal=db.principal, channel='loader')
-        else:
-            ADAPTERS[entry](db, batch(law_item()))
+        write.record_versions(batch(law_item()), graph=db.graph, docs=db.docs, vec=db.vec, sql=db.sql,
+                              principal=db.principal, channel='loader', loader_build=parse_build({'id': 'b', 'built_at': '2026-01-01T00:00:00Z'}),
+                              migration=object())
     assert db.snapshot() == before
 
 

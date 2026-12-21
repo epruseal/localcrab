@@ -1,4 +1,4 @@
-"""PostgreSQL 판본 fork의 내부 경로와 공개 거부(#847)."""
+"""PostgreSQL 판본 fork의 공개 경로(#847, #882)."""
 
 import pytest
 
@@ -21,8 +21,10 @@ def run(env, action):
                       src_pack_id=PACK, new_pack_id='copy')
 
 
-def test_public_fork_refuses_without_reservation(db):  # noqa: F811
+def test_public_fork_refuses_an_incomplete_install_before_reservation(db):  # noqa: F811
+    """#882: 판본 행이 있는데 보호가 빠진 저장소의 공개 fork는 예약 전에 거부하고 아무것도 쓰지 않는다."""
     db.record(batch(law_item()))
+    db.q('DROP TRIGGER ver_trg_unit_upd ON result_units')
     before = db.snapshot()
     assert run(db, fork.fork_pack)['error'] == 'version_fork_unsupported'
     assert db.snapshot() == before
@@ -33,7 +35,7 @@ def test_fork_current_only_and_lineage(db, monkeypatch):  # noqa: F811
     expected = {'epoch': original['epoch'], 'recorded_from_seq': original['seq']}
     db.record(batch(law_item('law:X', body='new', expected=expected, evidence=[{'purpose': 'basis', 'ordinal': 0}])))
     monkeypatch.setattr(fork, '_after_snapshot_hook', lambda: db.record(batch(law_item('law:late'))))
-    result = run(db, fork._fork_pg_versions)
+    result = run(db, fork.fork_pack)
     assert result.get('status') == 'ok', result
     assert db.q("SELECT forked_from_id FROM logical_targets WHERE pack_id='copy'") == [('law:X',)]
     assert db.q("SELECT text FROM doc_sources WHERE metadata->>'pack_id'='copy' AND metadata ? 'content_id'") == [('new',)]
@@ -61,7 +63,7 @@ def test_replaced_reservation_is_untouched(db, monkeypatch):  # noqa: F811
         return original(reservation)
 
     monkeypatch.setattr(pg_fork.Reservation, 'row', replace)
-    assert 'error' in run(db, fork._fork_pg_versions)
+    assert 'error' in run(db, fork.fork_pack)
     assert db.q("SELECT incarnation FROM packs WHERE pack_id='copy' AND status='creating'") == replacements
     assert not db.q("SELECT 1 FROM graph_nodes WHERE properties->>'pack_id'='copy'")
 
@@ -75,7 +77,7 @@ def test_fork_group_failure_is_partial(db, monkeypatch):  # noqa: F811
         raise VersionWriteError('version_digest_mismatch')
 
     monkeypatch.setattr(versions, '_write_group', fail)
-    result = run(db, fork._fork_pg_versions)
+    result = run(db, fork.fork_pack)
     assert result['status'] == 'partial', result
     assert db.q("SELECT status FROM packs WHERE pack_id='copy'") == [('partial',)]
     assert not db.q("SELECT 1 FROM versions WHERE pack_id='copy'")
@@ -101,7 +103,7 @@ def test_group_stops_after_reservation_is_replaced(db, monkeypatch):  # noqa: F8
         return original(self, col, group, channel)
 
     monkeypatch.setattr(pg_fork.Reservation, 'group', replace)
-    result = run(db, fork._fork_pg_versions)
+    result = run(db, fork.fork_pack)
     assert result.get('status') != 'ok', result
     assert db.q("SELECT incarnation, status FROM packs WHERE pack_id='copy'") == replaced
     assert not db.q("SELECT 1 FROM logical_targets WHERE pack_id='copy'")
@@ -118,7 +120,7 @@ def test_failure_before_writes_removes_own_reservation(db, monkeypatch):  # noqa
 
     monkeypatch.setattr(fork, '_count_pack_vectors', count)
     before = db.snapshot()
-    result = run(db, fork._fork_pg_versions)
+    result = run(db, fork.fork_pack)
     assert 'error' in result and 'status' not in result, result
     assert db.snapshot() == before
 
@@ -132,7 +134,7 @@ def test_group_failure_log_keeps_body_out(db, caplog, rule):  # noqa: F811
          f"RAISE EXCEPTION '{message}'; END $$")
     db.q('CREATE TRIGGER reject_copy BEFORE INSERT ON doc_sources FOR EACH ROW EXECUTE FUNCTION reject_copy()')
     caplog.clear()
-    result = run(db, fork._fork_pg_versions)
+    result = run(db, fork.fork_pack)
     expected = 'version_write_failed' if rule == 'plain' else 'version_owner_mismatch'
     assert result['status'] == 'partial', result
     assert expected in str(result) and marker not in str(result)

@@ -131,7 +131,8 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 `docs/issue-808-write-contract.md`이고, 묶음 형식은 7절, 오류는 14절이다. 네 입구(MCP, REST, CLI,
 by-pack 적재기)는 모두 `opencrab.versions.entry`를 거쳐 하나의 쓰기 함수(`record_versions`, W-01)를
 부른다. 입구는 묶음 내용을 바꾸지 않고 자기 채널 값만 넘긴다. 그 값은 `record_tx.channel`에 남는다.
-판본 스키마가 설치된 단일 SQLite 저장소에서만 쓰고, 그 밖의 저장소는 `version_write_unavailable`이다.
+판본 스키마가 설치된 단일 SQLite 저장소와 PostgreSQL 저장소(#882)에서만 쓰고, 그 밖의 저장소는
+`version_write_unavailable`이다.
 
 - MCP `ontology_record_versions`: 인자는 묶음 객체 하나(`batch`)다. 묶음의 모든 키가 묶음 검증에 닿으므로
   기록 축 키(`recorded_at` 등)도 다른 입구와 같은 오류 이름을 받는다. 응답은 성공 응답 또는 14절 오류

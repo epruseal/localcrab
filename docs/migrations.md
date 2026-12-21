@@ -215,7 +215,7 @@ python -m pip install -e <체크아웃 경로> --no-deps
 
 ## 11. 판본 쓰기 켜기
 
-이 절은 단일 SQLite 저장소에만 적용한다. PostgreSQL 판본 쓰기는 아직 지원하지 않는다. PostgreSQL 설치 순서는 [12절](#12-postgresql-판본-설치와-복원)을 따른다.
+이 절은 단일 SQLite 저장소에만 적용한다. PostgreSQL 저장소는 [12절](#12-postgresql-판본-설치와-복원)의 설치가 판본 쓰기를 켠다.
 
 1. 사전 조건: 판본을 지원하는 코드를 배포하고 인가된 단일 root를 지정한다. 먼저 읽기 전용 계획을 확인한다.
 
@@ -274,9 +274,9 @@ python -m pip install -e <체크아웃 경로> --no-deps
 2. 서비스, 작업자, 독립 CLI를 모두 멈춘다. 진행 중인 팩 삭제까지 끝났는지 확인한다. 설치 전 DB를 백업한다.
 3. 계획을 다시 확인한다. `sessions`가 비어 있고 `blocked`에 항목이 없어야 한다. 세션 검사는 검사 뒤 새 접속을 막지 못한다.
 4. `opencrab versions install --apply`를 실행한다. 세션이 남으면 접속 이름에 따라 `old_sessions_present` 또는 `sessions_present`로 거부한다. `retry`는 잠금 시간 초과 또는 교착으로 전체 작업을 되돌렸다는 뜻이다. 남은 작업을 찾아 멈춘 뒤 다시 실행한다.
-5. `opencrab versions verify`의 `ok`와 `schema_state`가 각각 `true`, `installed`인지 확인한다. 새 벡터 컬렉션에 `version_vector_table_unprotected`가 나면 정비 구간에 설치를 재실행한다. PostgreSQL 판본 쓰기는 아직 지원하지 않는다.
+5. `opencrab versions verify`의 `ok`와 `schema_state`가 각각 `true`, `installed`인지 확인한다. 새 벡터 컬렉션에 `version_vector_table_unprotected`가 나면 정비 구간에 설치를 재실행한다. 검증 뒤에만 새 코드로 서비스를 시작한다.
 
-**설치 뒤의 동작**: 검색에서 판본을 시점별로 구분할 수 있을 때까지 공개 입구는 PostgreSQL 판본 기록을 `version_write_unavailable`로 거부한다. 판본 팩의 fork는 대상 예약 전에 `version_fork_unsupported`로 거부한다. 판본이 없는 팩의 fork는 그대로 쓸 수 있다. 판본 표를 설치하지 않은 저장소의 동작은 바뀌지 않는다. 설치한 PostgreSQL의 팩 삭제는 예외다. 판본 표를 설치한 뒤에는 판본이 없는 팩도 삭제할 때 등록부와 구성 행을 한 트랜잭션에서 지운다. 설치 전과 달리 팩 등록부 행도 함께 지운다. 판본 보호를 설치한 모든 벡터 컬렉션에서 그 팩의 벡터를 지운다. 기존 삭제 저널이 있으면 새 삭제를 거부한다. 설치 전에 저널을 처리한다. 판본 표가 일부만 있거나 벡터 컬렉션에 보호 트리거가 없으면 삭제도 아무것도 지우지 않고 거부한다. 설치를 다시 실행한 뒤 삭제한다.
+**설치 뒤의 동작**: MCP, REST, CLI, by-pack 적재기의 판본 쓰기가 PostgreSQL 판본을 기록한다. 판본 이관(`versions migrate`)은 단일 SQLite만 지원하므로 `version_write_unavailable`로 거부한다. 혼합 검색(`ontology_query`, `/api/query`, `opencrab query`)은 단일 SQLite와 같은 시점 판정으로 판본을 고른다. 벡터 레그는 수용 개정본 집합에서 정확 순위로 개정본 후보를 고르고, 일반 행은 HNSW 색인 후보를 쓴다. 일반 행 후보가 요청 수보다 적으면 정확 순위로 바꾼다. PostgreSQL 문서 저장소에는 노드 BM25 DB 색인이 없다. 그래서 판본 범위의 노드 BM25는 개정본 적중을 버리고 저하 경고 하나를 낸다. 판본 팩의 fork는 현재 판본을 복사한다. 판본 행이 있는데 판본 표가 일부만 있거나 네 저장소가 한 스키마로 묶이지 않으면 검색은 `version_read_unavailable`, fork는 대상 예약 전에 `version_fork_unsupported`로 거부한다. 판본 행이 없으면 검색은 판본 없는 저장소와 같다. 판본 표를 설치하지 않은 저장소의 동작은 바뀌지 않는다. 판본 쓰기는 `version_write_unavailable`로 거부한다. 설치한 PostgreSQL의 팩 삭제는 예외다. 판본 표를 설치한 뒤에는 판본이 없는 팩도 삭제할 때 등록부와 구성 행을 한 트랜잭션에서 지운다. 설치 전과 달리 팩 등록부 행도 함께 지운다. 판본 보호를 설치한 모든 벡터 컬렉션에서 그 팩의 벡터를 지운다. 기존 삭제 저널이 있으면 새 삭제를 거부한다. 설치 전에 저널을 처리한다. 판본 표가 일부만 있거나 벡터 컬렉션에 보호 트리거가 없으면 삭제도 아무것도 지우지 않고 거부한다. 설치를 다시 실행한 뒤 삭제한다.
 
 **적재 기록 표**: `version_loader_builds`가 없어도 기존 설치는 `installed`다. 계획의 `tables_to_add`에 이 표가 있으면 정비 구간에 설치를 다시 실행해 추가한다.
 

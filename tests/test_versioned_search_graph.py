@@ -116,9 +116,12 @@ def test_past_coordinates_change_the_pinned_arrivals(env, world):
 def test_old_revision_after_correction_is_not_a_result_even_in_period(env, world):
     """정정 뒤 옛 개정본은 ``in_period``가 ``definite``여도 결과가 아니다."""
     scope = env.scope()
+    from opencrab.versions.read_tx import SqliteReader
+
     with env.shared.read_transaction() as conn:
-        assert scope._accepts_node(conn, world["fix_old"]) is False
-        assert scope._accepts_node(conn, world["fix_new"]) is True
+        reader = SqliteReader(env.graph, conn)
+        assert scope._accepts_node(reader, world["fix_old"]) is False
+        assert scope._accepts_node(reader, world["fix_new"]) is True
     res, _ = expand(env, [world["anchor"]])
     assert world["fix_old"] not in {r.node_id for r in res}
 
