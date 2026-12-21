@@ -17,8 +17,9 @@ ResilientEmbeddingFunction — 다중 원격(LM Studio 등) ↔ 로컬 GGUF 자�
   - primary 는 단일 EF 또는 EF 리스트 모두 허용(단일이면 길이 1 리스트로
     정규화 — 기존 호출부/테스트 100% 하위호환).
   - healthy 한 primary 를 리스트 순서대로 시도. 첫 성공 즉시 반환.
-  - 각 primary 에서 예외 발생 → 경고 로그(어느 엔드포인트인지 포함) 후
-    해당 primary 만 unhealthy 마킹, 다음 primary 로 계속.
+  - 각 primary 에서 예외 발생 → 경고 로그 후 해당 primary 만 unhealthy 마킹,
+    다음 primary 로 계속. 로그는 인덱스 라벨(primary[i]), 예외 형 이름과 HTTP
+    상태 코드만 싣는다. 엔드포인트 URL과 예외 문장은 싣지 않는다(#593).
   - 모든 primary 가 unhealthy 이거나 전부 실패 → fallback 호출.
   - health_ttl(기본 15s) 동안 해당 primary 장애 캐시 → 불필요한 재시도 방지.
     연속 실패하면 건너뜀 간격을 두 배씩 늘려 max_backoff(기본 120s)까지 키운다
@@ -97,13 +98,24 @@ def _record_backend(from_fallback: bool) -> None:
         trace.last_from_fallback = from_fallback
 
 
-def _label(ef: Any, index: int) -> str:
-    """로그용 primary 식별 라벨. api_base 속성이 있으면 그것을, 없으면
-    인덱스 기반 이름을 사용."""
-    api_base = getattr(ef, "api_base", None)
-    if api_base:
-        return str(api_base)
+def _label(index: int) -> str:
+    """로그용 primary 식별 라벨(#593). 인덱스는 OPENAI_API_BASE 콤마 목록의 0부터 센
+    순서다. 엔드포인트 URL은 사용자 정보나 내부 호스트를 담을 수 있어 싣지 않는다."""
     return f"primary[{index}]"
+
+
+def _failure_summary(exc: BaseException) -> str:
+    """primary 실패 로그에 싣는 예외 요약(#593). 예외 형 이름과, 예외가 HTTP 응답을
+    가지면 그 상태 코드만 담는다. 예외 문장은 요청 URL 등을 담으므로 싣지 않는다.
+    상태 코드 읽기가 실패하면 형 이름만 낸다(관측이 폴백 흐름을 바꾸지 않게 한다)."""
+    name = type(exc).__name__
+    try:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    except Exception:
+        status = None
+    if isinstance(status, int) and not isinstance(status, bool):
+        return f"{name} status={status}"
+    return name
 
 
 # ── 장문 윈도우 분할 (KURE n_ctx 8192 초과 방지, 2026-07-22) ─────────────
@@ -234,8 +246,8 @@ class ResilientEmbeddingFunction:
             except Exception as exc:
                 logger.warning(
                     "임베딩 primary 실패 (%s): %s → 다음 엔드포인트 시도",
-                    _label(ef, i),
-                    exc,
+                    _label(i),
+                    _failure_summary(exc),
                 )
                 self._mark_unhealthy(i)
                 continue
@@ -338,7 +350,7 @@ class ResilientEmbeddingFunction:
             self._unhealthy_until[index] = self._clock() + interval
         logger.info(
             "primary(%s) 를 %.0fs 동안 건너뜀 (연속 실패 %d회)",
-            _label(self._primaries[index], index),
+            _label(index),
             interval,
             failures,
         )
@@ -353,5 +365,5 @@ class ResilientEmbeddingFunction:
                     self._unhealthy_until[i] = 0.0
                     self._failures[i] = 0
                 any_healthy = True
-                logger.info("primary(%s) 헬스체크 성공 → 폴백 해제", _label(ef, i))
+                logger.info("primary(%s) 헬스체크 성공 → 폴백 해제", _label(i))
         return any_healthy

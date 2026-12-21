@@ -32,6 +32,37 @@ from opencrab.stores._embedding_utils import EMBEDDING_FUNCTION_NAME, l2_normali
 
 logger = logging.getLogger(__name__)
 
+# httpx 는 응답을 받을 때마다 "httpx" logger 에 요청 URL 을 INFO 로 기록한다
+# ('HTTP Request: POST <URL> "HTTP/1.1 200 OK"'). 운영 기본 수준(INFO)에서 임베딩 호출마다
+# 엔드포인트 URL(사용자 정보 포함)이 남는다(#593). 이 logger 에 URL 인자를 고정 문구로 바꾸는
+# filter 를 건다. 메서드와 상태 코드는 남는다. filter 는 이 logger 에 직접 기록된 레코드에만
+# 적용되고 프로세스 안의 다른 httpx 호출에도 같이 적용된다. httpcore 의 DEBUG 기록(호스트와
+# 포트를 담는다)은 대상이 아니다.
+REDACTED_URL = "<url redacted>"
+
+
+class _HttpxUrlRedactionFilter(logging.Filter):
+    """"httpx" logger 레코드의 URL 인자를 :data:`REDACTED_URL` 로 바꾼다(#593)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and any(_is_url(a) for a in args):
+            record.args = tuple(REDACTED_URL if _is_url(a) else a for a in args)
+        return True
+
+
+def _is_url(value: object) -> bool:
+    return isinstance(value, httpx.URL) or (isinstance(value, str) and "://" in value)
+
+
+def _install_httpx_url_redaction() -> None:
+    httpx_logger = logging.getLogger("httpx")
+    if not any(isinstance(f, _HttpxUrlRedactionFilter) for f in httpx_logger.filters):
+        httpx_logger.addFilter(_HttpxUrlRedactionFilter())
+
+
+_install_httpx_url_redaction()
+
 # ChromaDB 1.5+ 는 get_or_create_collection 시 EF name 으로 컬렉션을
 # 재식별한다. 동일 name 을 반환해야 재시작 후에도 컬렉션을 재사용할 수 있다.
 
@@ -74,8 +105,8 @@ class OpenAIEmbeddingFunction:
 
     @property
     def api_base(self) -> str:
-        """호출 대상 엔드포인트. ResilientEmbeddingFunction 이 다중 primary
-        로그 메시지에서 어느 엔드포인트인지 식별하는 데 사용."""
+        """호출 대상 엔드포인트. 로그에는 싣지 않는다(#593). 로그는 인덱스
+        라벨(primary[i])로 엔드포인트를 구분한다."""
         return self._api_base
 
     # ------------------------------------------------------------------
