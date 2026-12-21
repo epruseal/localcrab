@@ -326,3 +326,87 @@ def test_auth_store_open_warning_has_no_text(error, reason, name, caplog, monkey
                   f"single SQLite auth store open failed ({reason}): {name}")
     assert info.value.reason == reason
     assert info.value.__cause__ is error
+
+
+# ---------------------------------------------------------------------------
+# 요약 함수가 예외 속성을 읽다 실패해도 실패 처리는 그대로다 (구현 판정 지적)
+# ---------------------------------------------------------------------------
+
+
+class _BrokenOrigError(RuntimeError):
+    """``orig`` 속성 읽기가 예외를 올린다. 요약 함수가 이 속성을 읽는다."""
+
+    @property
+    def orig(self):
+        raise ValueError(f"{MARK} broken orig")
+
+
+def _raise_broken(*_args, **_kwargs):
+    raise _BrokenOrigError(f"{MARK} backend failure")
+
+
+def test_summaries_do_not_raise_on_broken_attributes():
+    from opencrab.observability.db_errors import redacted_chain_text, safe_error_text
+
+    exc = _BrokenOrigError(f"{MARK} backend failure")
+    assert safe_error_text(exc) == "_BrokenOrigError"
+    assert redacted_chain_text(exc) == "_BrokenOrigError"
+
+
+def test_builder_receipt_survives_broken_exception(shared_stores, caplog):
+    from opencrab.ontology.builder import OntologyBuilder
+
+    path, sql, graph, docs, vec = shared_stores
+    vec._ef = _raise_broken
+    with _owner_scope(sql), caplog.at_level(logging.DEBUG):
+        receipt = OntologyBuilder(graph, docs, sql, vec=vec).add_node(
+            "resource", "Document", "n1", {"title": "t"}, pack_id="p")
+    _assert_clean(caplog, "opencrab.ontology.builder", "Node embedding preparation failed: _BrokenOrigError")
+    assert receipt["stores"]["vector"] == "error: _BrokenOrigError"
+    assert receipt["stores"]["graph"] == "error: rolled back"
+    assert _count(path, "SELECT count(*) FROM graph_nodes WHERE node_id='n1'") == 0
+
+
+def test_source_receipt_survives_broken_exception(shared_stores, caplog):
+    from opencrab.ontology.query import HybridQuery
+    from opencrab.pack.source_writer import write_source
+
+    path, sql, graph, docs, vec = shared_stores
+    vec._ef = _raise_broken
+    hybrid = HybridQuery(vec, graph, doc_store=docs)
+    try:
+        with _owner_scope(sql), caplog.at_level(logging.DEBUG):
+            receipt = write_source(sql, hybrid, docs, vec, graph=graph, text="text",
+                                   source_id="s1", metadata={}, pack_id="p")
+    finally:
+        hybrid.shutdown_bm25()
+    _assert_clean(caplog, "opencrab.pack.source_writer", "Source embedding preparation failed: _BrokenOrigError")
+    assert receipt["stores"]["chromadb"] == "error: _BrokenOrigError"
+    assert receipt["stores"]["graph"] == "error: rolled back"
+    assert _count(path, "SELECT count(*) FROM doc_sources WHERE source_id='s1'") == 0
+
+
+def test_auth_store_conversion_survives_broken_exception(caplog, monkeypatch):
+    from opencrab.stores import factory
+    from opencrab.stores._single_file import SingleFileUnavailableError
+
+    monkeypatch.setattr(factory, "_single_mode_checks", _raise_broken)
+    with caplog.at_level(logging.DEBUG), pytest.raises(SingleFileUnavailableError) as info:
+        factory.make_auth_sql_store(types.SimpleNamespace(single_sqlite_file="single.db"))
+    _assert_clean(caplog, "opencrab.stores.factory",
+                  "single SQLite auth store open failed (store-unavailable): _BrokenOrigError")
+    assert info.value.reason == "store-unavailable"
+    assert isinstance(info.value.__cause__, _BrokenOrigError)
+
+
+def test_gguf_close_survives_broken_exception(gguf_function, caplog):
+    class _Model:
+        def close(self):
+            _raise_broken()
+
+    gguf_function._llm = _Model()
+    gguf_function._last_used = 0.0
+    with caplog.at_level(logging.DEBUG):
+        assert gguf_function.release_if_idle() is True
+    _assert_clean(caplog, "opencrab.stores.llamacpp_embedding", "close() 실패: _BrokenOrigError")
+    assert gguf_function.release_error_count == 1
