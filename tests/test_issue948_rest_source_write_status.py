@@ -530,8 +530,10 @@ def test_the_free_tier_updates_its_source_and_refuses_a_second_one(either):
 
 @pytest.mark.parametrize("fault", ["raises", "damaged"])
 def test_the_free_tier_limit_does_not_hide_an_unreadable_source(either, monkeypatch, fault):
+    # The second source keeps the user at the limit when the damaged row has no owner.
+    for source_id in ("s948", "other"):
+        assert either.ingest(source_id=source_id).status_code == 200
     either.set_tier("free")
-    assert either.ingest().status_code == 200
     if fault == "raises":
         monkeypatch.setattr(either.docs, "get_source", _raise)
     else:
