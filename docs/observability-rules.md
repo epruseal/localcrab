@@ -35,7 +35,7 @@ MCP 서버의 종료(#932)는 기존 Python logger를 사용한다. 정리 완�
 
 ## REST 감사와 사용량 기록의 경계
 
-REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`를 거친다(#945). 기록하지 못하면 WARNING을 기록 하나에 한 줄 남기고, 응답은 바꾸지 않는다. 줄에는 이벤트 종류, 사용량 기록의 고정 경로와 오류 형 이름만 적는다. 문서 저장소가 사용 불가이면 오류 자리에 `unavailable`을 적는다. 질문, 사용자 id, 토큰과 예외 원문은 적지 않는다. 노드와 엣지 쓰기의 `node_upsert`, `edge_upsert` 감사는 빌더가 남긴다. 그 실패는 영수증의 `audit`나 `docs` 상태가 알리므로 이 경계 밖이다. 프로세스 강제 종료로 빠진 기록도 이 경계 밖이다. 시험: `tests/test_issue945_rest_record_loss.py`.
+REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`를 거친다(#945). 기록하지 못하면 WARNING을 기록 하나에 한 줄 남기고, 응답은 바꾸지 않는다. 줄에는 이벤트 종류, 사용량 기록의 고정 경로와 오류 식별자(`safe_error_text`)만 적는다. 식별자는 오류 형 이름이고, PostgreSQL 오류에는 SQLSTATE와 제약, 표, 열 이름이 붙는다. 문서 저장소가 사용 불가이면 오류 자리에 `unavailable`을 적는다. 질문, 사용자 id, 토큰과 예외 원문은 적지 않는다. 노드와 엣지 쓰기의 `node_upsert`, `edge_upsert` 감사는 빌더가 남긴다. 그 실패는 영수증의 `audit`나 `docs` 상태가 알리므로 이 경계 밖이다. 프로세스 강제 종료로 빠진 기록도 이 경계 밖이다. 시험: `tests/test_issue945_rest_record_loss.py`.
 
 ## 정보 보호와 용량
 

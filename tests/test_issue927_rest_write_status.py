@@ -201,6 +201,27 @@ def test_a_rolled_back_unit_is_a_500(single, monkeypatch, path, body, store, met
     assert not single.has_node() and not single.has_edge()
 
 
+@pytest.mark.parametrize(("path", "body", "event"), [
+    ("/api/nodes", NODE_ARGS, "node_upsert"), ("/api/edges", EDGE_ARGS, "edge_upsert"),
+])
+def test_an_audit_failure_that_ends_the_transaction_is_a_500(single, path, body, event):
+    """SQLite can roll back the whole transaction by itself, for example on a full disk.
+
+    The audit row is optional, so the builder keeps the status of the graph. The unit
+    must still report the loss (#822). The trigger makes SQLite do the same rollback.
+    """
+    single.env.seed_endpoints()
+    conn = single.sql.shared_file.connection()
+    conn.execute(
+        f"CREATE TRIGGER t927 BEFORE INSERT ON audit_log WHEN NEW.event_type = '{event}' "
+        "BEGIN SELECT RAISE(ROLLBACK, 'secret-925'); END"
+    )
+    conn.commit()
+    stores = _assert_refused(single, single.post(path, body), 500)
+    assert stores["graph"] == "error: rolled back"
+    assert not single.has_node() and not single.has_edge()
+
+
 def test_a_commit_then_raise_is_a_500(rest, monkeypatch):
     """The graph can hold the row (#495). The response does not claim a success."""
     real = rest.graph.upsert_node
@@ -272,6 +293,14 @@ def test_an_exception_outside_the_builder_is_a_500(rest, monkeypatch, caplog):
         stores = _assert_refused(rest, rest.post(path, body), 500)
         assert stores == {"graph": "error: RuntimeError"}
         assert f"{source} failed: RuntimeError" in caplog.text
+
+
+@pytest.mark.parametrize(("path", "body"), [write[:2] for write in WRITES])
+def test_a_failed_default_pack_lookup_has_the_same_body(rest, monkeypatch, path, body):
+    """A request without a pack_id reads or creates the default pack before the write."""
+    monkeypatch.setattr("opencrab.pack.ownership.ensure_default_pack", _raise)
+    stores = _assert_refused(rest, rest.client.post(path, json=body), 500)
+    assert stores == {"graph": "error: RuntimeError"}
 
 
 def test_an_edge_identity_conflict_is_a_422(either):

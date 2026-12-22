@@ -127,6 +127,26 @@ def test_a_busy_write_lock_leaves_a_warning_and_the_same_answer(start, ending, e
     assert "timed out waiting" not in log
 
 
+def test_a_write_that_cannot_get_the_lock_is_refused_with_the_fixed_body(start):
+    """#927: a request without a pack_id waits for the lock before the builder runs."""
+    rest = start(WRITE_LOCK_TIMEOUT="1")
+    node = {"space": "resource", "node_type": "Document", "node_id": "doc-927", "properties": {"title": "t"}}
+    edge = {"from_space": "resource", "from_id": "doc-945", "relation": "cites",
+            "to_space": "resource", "to_id": "doc-945"}
+    before = rest.rows()
+    with (rest.db.parent / "write.lock").open("rb") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        for path, body in (("/api/nodes", node), ("/api/edges", edge)):
+            for pack in ({}, {"pack_id": rest.pack_id}):
+                status, answer = rest.post(path, {**body, **pack})
+                assert status == 500, answer
+                assert answer == {"detail": {
+                    "error": "the graph store did not confirm this write; see stores.graph for its status",
+                    "stores": {"graph": "error: TimeoutError"},
+                }}
+    assert rest.rows() == before
+
+
 # ---------------------------------------------------------------------------
 # The log line
 # ---------------------------------------------------------------------------

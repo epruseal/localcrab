@@ -1040,9 +1040,10 @@ def add_node(
     from opencrab.auth import principal_scope
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, resolve_write_pack
 
-    target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
     builder = OntologyBuilder(ctx.graph, ctx.docs, ctx.sql, vec=ctx.vector)
     try:
+        # Without a pack_id this waits for write.lock too, so it is inside the try (#927).
+        target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
         with principal_scope(auth.principal), write_lock():
             response = builder.add_node(
                 payload.space,
@@ -1097,9 +1098,10 @@ def add_edge(
     from opencrab.auth import principal_scope
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, resolve_write_pack
 
-    target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
     builder = OntologyBuilder(ctx.graph, ctx.docs, ctx.sql, vec=ctx.vector)
     try:
+        # Without a pack_id this waits for write.lock too, so it is inside the try (#927).
+        target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
         with principal_scope(auth.principal), write_lock():
             response = builder.add_edge(
                 payload.from_space,

@@ -1340,21 +1340,22 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 `POST /api/nodes`와 `POST /api/edges`는 그래프가 확인한 쓰기만 200으로 알리고 사용량으로
 기록한다. 필수 저장소는 그래프 하나다(#163). 선택 저장소만 실패하고 그래프에 남은 쓰기는 200이며
-`stores`가 그 상태를 알린다. 단일 SQLite 파일과 PostgreSQL 작업 단위에서는 노드의 docs, sql,
-vector 실패와 엣지의 sql 실패가 그래프 쓰기까지 되돌리므로 실패다. MCP 도구의 판정과
+`stores`가 그 상태를 알린다. 단일 SQLite 파일에서는 노드의 docs, sql, vector 실패와 엣지의 sql
+실패가 그래프 쓰기까지 되돌리므로 실패다. SQLite가 트랜잭션 전체를 되돌린 감사 실패도 같다(#822).
+다섯 파일 배치와 PostgreSQL의 REST는 저장소마다 커밋하므로 이 되돌림이 없다. MCP 도구의 판정과
 같다(`docs/mcp-protocol-compat.md`, #925).
 
 | `stores.graph` | 상태 코드 | 호출자가 할 일 |
 |---|---|---|
 | `ok`, `ok (...)` | 200 | 없음 |
-| `no match`, `no match (missing node: ...)` | 409 | 끝점 노드를 먼저 쓰고 다시 보낸다 |
+| `no match`, `no match (missing node: ...)` | 409 | 끝점 노드가 있는지, 형이 저장 상태와 맞는지 보고 고친 뒤 다시 보낸다 |
 | `unavailable`, `unavailable (...)` | 503 | 그래프 상태를 확인한 뒤 다시 보낸다 |
 | `error: ...`와 그 밖의 값 | 500 | 저장 여부를 확인하거나 같은 요청을 다시 보낸다 |
 
 - 실패 본문은 `{"detail": {"error": <고정 문구>, "stores": <저장소 상태>}}`다. 예외 문장은 싣지 않는다.
 - 빌더가 영수증 없이 예외로 끝나도 본문 모양은 같다. 그래프가 쓰기를 거부한 예외
-  (`GraphSchemaMigrationRequired`, `GraphWriteUnavailable`)는 503, 그 밖은 500이다. 원인은 운영
-  기록에 있다.
+  (`GraphSchemaMigrationRequired`, `GraphWriteUnavailable`)는 503, 그 밖은 500이다. `write.lock`
+  대기가 끝나 시작하지 못한 쓰기도 500이며 `error: <오류 형>`이다. 원인은 운영 기록에 있다.
 - 500은 저장되지 않았다는 뜻이 아니라 확인되지 않았다는 뜻이다. 커밋 뒤에 예외가 나면 행이 남을 수
   있다(#495). 같은 내용으로 다시 보내면 같은 결과가 된다.
 - 문법과 속성 오류, 이미 쓰인 id나 엣지에 다른 내용을 보낸 신원 충돌은 422다. 팩이 없으면 404, 남의
