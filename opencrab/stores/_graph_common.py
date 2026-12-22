@@ -148,6 +148,33 @@ def pack_tag_value(pack_id: str) -> int | float | None:
     return number if number and math.isfinite(number) else None
 
 
+def pack_tag_where(dialect: Any, col: str, pack_id: str, *, safe: bool = False) -> tuple[str, dict[str, Any]]:
+    """WHERE fragment and binds for "the ``pack_id`` tag in ``col`` reads as
+    ``pack_id``" (#776, #920). The graph and the document stores share it.
+
+    The text comparison uses the bare extraction, so the pack index of the
+    table serves it. Malformed JSON then raises. ``safe`` skips such a row and
+    does not use the index (see ``SqlDialect.json_get_safe``).
+    """
+    raw = (dialect.json_get_safe if safe else dialect.json_get)(col, "pack_id")
+    as_text = dialect.json_truthy_text(col, "pack_id")
+    params: dict[str, Any] = {"pack_tag": pack_id}
+    match = f"{raw} = :pack_tag"
+    value = pack_tag_value(pack_id)
+    if value is not None and dialect.name == "postgres":
+        # ``->>`` gives text and drops the type, so the value needs a jsonb comparison.
+        match += f" OR {col}->'pack_id' = CAST(:pack_tag_value AS jsonb)"
+        params["pack_tag_value"] = json.dumps(value)
+    elif value is not None:
+        match += f" OR {raw} = :pack_tag_value"
+        params["pack_tag_value"] = value
+        if isinstance(value, float):
+            # SQLite writes a number with 15 digits, so a search reads the longer stored
+            # number under another text than its value gives. No index serves this part.
+            match += f" OR {as_text} = :pack_tag"
+    return f"({match}) AND {as_text} IS NOT NULL", params
+
+
 def _node_passes(
     props: dict[str, Any],
     pack_set: set[str] | None,

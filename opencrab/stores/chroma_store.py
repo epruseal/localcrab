@@ -898,6 +898,13 @@ class ChromaStore:
         with self._lock:
             self._collection.delete(ids=ids)
 
+    def has_pack_rows(self, pack_id: str) -> bool:
+        """True when a vector of this collection belongs to ``pack_id`` (#920)."""
+        self._require_available()
+        return bool(pack_id) and bool(
+            self._collection_handle().get(where={"pack_id": pack_id}, limit=1, include=[])["ids"]
+        )
+
     def count(self) -> int:
         """Return the number of documents in the collection."""
         if not self._available:

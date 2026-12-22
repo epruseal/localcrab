@@ -132,17 +132,14 @@ def _force_step11_reject(monkeypatch, stack, src: str):
     """T63/T63b/T63c share one precondition: a step-11 ("dst must be
     genuinely empty") rejection, needed so ``_compensate_reservation`` (the
     design §12-4 helper under test) actually gets called at all. Forced
-    deterministically by making ``docs.list_sources_scoped([dst], 1)``
-    report non-empty -- real for the ``[src]`` preflight read, real for
-    everything else, so this cannot also mask an unrelated failure."""
-    real = type(stack["docs"]).list_sources_scoped
+    deterministically by making ``docs.has_pack_rows(dst)`` answer True. Only
+    step 11 asks it (#920), so this cannot also mask an unrelated failure."""
 
-    def _fake(self, pack_ids, limit):
-        if pack_ids == [src]:
-            return real(self, pack_ids, limit)
-        return [{"source_id": "bogus-nonempty-marker", "metadata": {}, "text": ""}]
+    def _fake(self, pack_id):
+        assert pack_id != src
+        return True
 
-    monkeypatch.setattr(type(stack["docs"]), "list_sources_scoped", _fake, raising=True)
+    monkeypatch.setattr(type(stack["docs"]), "has_pack_rows", _fake, raising=True)
 
 
 # ---------------------------------------------------------------------------

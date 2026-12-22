@@ -165,7 +165,7 @@ from opencrab.stores._graph_common import (
     _space_passes,
     _validate_search_fields,
     decode_properties,
-    pack_tag_value,
+    pack_tag_where,
 )
 from opencrab.stores._json import dump_props
 from opencrab.stores._sql_dialect import (
@@ -3321,20 +3321,10 @@ class _SqlGraphStoreBase(abc.ABC):
         self._require_available()
         if not pack_id:
             return False
-        value = pack_tag_value(pack_id)
-        postgres = self._dialect.name == "postgres"
-        keys: list[Any] = [pack_id] if value is None or postgres else [pack_id, value]
 
         def probe(table: str) -> bool:
             def build(safe: bool) -> tuple[str, dict[str, Any]]:
-                where_sql, transform = self._scoped_node_where("properties", "pack_tags", safe=safe)
-                params: dict[str, Any] = {"pack_tags": transform(keys)}
-                if postgres and value is not None:
-                    # SQLite compares native values. ``->>`` gives text and
-                    # drops the type, so the value needs a jsonb comparison. It cannot
-                    # use the pack index, but few ids read as a value.
-                    where_sql = f"({where_sql} OR properties->'pack_id' = CAST(:pack_tag_value AS jsonb))"
-                    params["pack_tag_value"] = json.dumps(value)
+                where_sql, params = pack_tag_where(self._dialect, "properties", pack_id, safe=safe)
                 return f"SELECT 1 FROM {self._table(table)} WHERE {where_sql} LIMIT 1", params  # noqa: S608
 
             return self._fetch_one_json_safe(build) is not None

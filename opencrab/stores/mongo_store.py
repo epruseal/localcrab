@@ -797,6 +797,10 @@ class MongoStore:
             rows.append(row)
         return rows
 
+    def has_pack_rows(self, pack_id: str) -> bool:
+        """True when a node document or a source belongs to ``pack_id`` (#920)."""
+        return bool(self.list_nodes_scoped([pack_id], limit=1) or self.list_sources_scoped([pack_id], limit=1))
+
     def count_sources_scoped(self, pack_ids: list[str]) -> int:
         """Exact ``count_documents`` counterpart to ``list_sources_scoped``,
         same pack_id-priority/source-fallback query, unbounded by any
