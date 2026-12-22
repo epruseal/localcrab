@@ -1189,10 +1189,9 @@ def _delete_pack_vectors(
          상태이므로 `vec_confirmed=False` 로 남긴다 — 즉시 done 을 확정하면 재시도
          기회가 영구히 사라진다.
       3. `available=True` → 기존 kind 기반 삭제를 그대로 실행한다. 삭제 도중
-         "확인 불가"(rowcount 미확인, 예외) 신호가 하나라도
-         뜨면 `vec_confirmed=False`. 그래서 `vec_confirmed` 가 참이면 이번
-         시도에서 모르는 것이 없었다(열거를 못 하는 가용
-         백엔드는 지우지 않고 참을 돌려준다. 계약 문서 6-2절 1번).
+         "확인 불가"(rowcount 미확인, 예외, `_vec_shape` 가 모르는 모양) 신호가
+         하나라도 뜨면 `vec_confirmed=False`. 그래서 `vec_confirmed` 가 참이면
+         이번 시도에서 모르는 것이 없었다.
          `delete_pack` 은 이 값을 doc_sources 삭제와 graph_nodes 축의 문으로 쓴다.
 
     갈래 0, 1, 2 와 3 의 진입 판정은 `_vec_mode()` 하나로 한다(#640,
@@ -1274,16 +1273,14 @@ def _delete_pack_vectors(
                 log.warning("벡터 삭제 수 미확인(%s, 팩 %s): 드라이버 rowcount %s",
                             kind, pack_name, _rowcount_reason(rc))
         else:
-            # **조용히 0 을 내지 않는다.** `available=True` 인데도 인식 가능한 모양이
-            # 없는 백엔드 — 벡터가 그대로 남는데 삭제가 "성공"으로 보고되면 다음
-            # 적재가 고아 임베딩 위에 쌓인다. (여기서 카운트가 `0` 인 것은 맞다 —
-            # 삭제를 **시도하지 않았으므로** 0건 삭제가 확인된 사실이다. `None`
-            # (모른다)과 섞지 않는다.) `vec_confirmed` 는 그대로 `True` 로 둔다 —
-            # 연결은 됐는데 모양이 없는 것은 재시도로 나아질 여지가 없는 구조적
-            # 제약이라 갈래 1 과 같은 부류다.
+            # 가용한데 `_vec_shape` 가 모르는 백엔드다. 벡터가 남아 있는지 알 수
+            # 없으므로 축을 완료로 올리지 않는다(#361). 카운트 `0` 은 맞다. 삭제를
+            # 시도하지 않았으므로 0건 삭제가 확인된 사실이다.
+            vec_confirmed = False
             log.warning(
-                "벡터 삭제 미지원 백엔드(%s) — 팩 %s 의 벡터가 남는다. "
-                "수동 정리가 필요하다", _safe_type_name(vec), pack_name)
+                "벡터 삭제 미지원 백엔드(%s): 팩 %s 의 벡터 축을 미확인으로 남긴다. "
+                "_vec_shape 가 이 백엔드를 알아보게 고친 뒤 다시 실행한다",
+                _safe_type_name(vec), pack_name)
     except Exception as e:
         shared = getattr(vec, "shared_file", None)
         if shared is not None and shared.in_unit_of_work:

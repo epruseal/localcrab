@@ -65,6 +65,9 @@ opencrab serve
 `PgVectorStore`(pgvector HNSW), SQLAlchemy 공유 엔진·MVCC 다중 라이터. 설치:
 `pip install ".[pg]"`. 상세: [벡터 스토어 백엔드 섹션](#벡터-스토어-백엔드-vector_backend).
 
+`docker compose up`으로 PostgreSQL과 REST 앱을 함께 띄울 때는 먼저 `.env`에 `COMPOSE_STORAGE_MODE=pg`를 적습니다.
+정하지 않으면 REST 앱이 시작을 거부합니다. 옛 docker 모드의 데이터가 있으면 [마이그레이션 8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로)을 먼저 따릅니다.
+
 > **운영 권장**: 기본은 `STORAGE_MODE=sqlite` — graph/doc/sql/vector(sqlite-vec)를
 > 전부 SQLite 한 규율로 통일해 백업 디렉터리 1개·정합성 관리 대상 1개로 운영합니다.
 > 실시간 동시 write(MCP 서빙 중 백그라운드 로더)가 확정 요구이거나 벡터가 수백만

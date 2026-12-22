@@ -257,9 +257,8 @@ def reject_batch_pack_conflicts(
 
     A duplicate id whose records name the SAME state is NOT rejected here --
     two claims of pack A, or two claims of no pack. That is not a cross-pack
-    conflict, and each backend's existing behaviour for it is left exactly as
-    it was; see ``docs/vector-backends.md`` for that divergence and the
-    follow-up that may unify it.
+    conflict. The last record in the batch wins on every backend (#308); see
+    ``docs/vector-backends.md``.
     """
     owners: dict[str, str] = {}
     for doc_id, metadata in zip(ids, metadatas):

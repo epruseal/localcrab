@@ -970,6 +970,24 @@ class TestVectorUnconfirmedNeverBecomesDone:
         journal = completed["novec-pack"]
         assert journal["axes"]["vectors"] == {"done": True, "clean": True, "count": 0}
 
+    def test_available_backend_of_unknown_shape_stays_not_done(self, live, tmp_path, completed):
+        """#361: 가용한데 코드가 모르는 백엔드는 벡터가 남았는지 알 수 없으므로 완료가 아니다."""
+        class _UnknownShape:
+            available = True
+
+        graph, docs = live
+        _seed_pack(graph, docs, tmp_path, "unknown-pack", ["u1"])
+        _delete("unknown-pack", graph, docs, _UnknownShape(), sql=_registry(tmp_path))
+        axes = delete_journal.load_journal(tmp_path, "unknown-pack")["axes"]
+        assert axes["vectors"] == {"done": False, "clean": False, "count": 0}
+        assert axes["graph_nodes"]["done"] is False
+        assert graph.count_nodes() == 1, "벡터를 확인하지 못했는데 소유 행을 지웠다"
+
+        # 백엔드를 알아보게 된 뒤의 재개는 끝까지 간다.
+        _delete("unknown-pack", graph, docs, _FakeSqlVec({"u1": "unknown-pack"}), resume=True, sql=_registry(tmp_path))
+        assert completed["unknown-pack"]["axes"]["vectors"]["done"] is True
+        assert graph.count_nodes() == 0
+
     def test_connection_failure_shaped_backend_stays_not_done(self, live, tmp_path, completed):
         """[로컬 지적 4] 벡터 백엔드 모양이 있지만
         `available=False` 인 경우는 "구조적 미지원" 이 아니라 "연결·초기화 실패"

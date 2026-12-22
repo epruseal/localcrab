@@ -3455,7 +3455,7 @@ class TestVectorExportLengthRecheck:
 
 
 # ---------------------------------------------------------------------------
-# T100-T108 -- review round 6: Neo4j label order (P1) and the lone retired
+# T100-T108 -- review round 6: the exported node type and the lone retired
 # `pack` alias (P2). Design §18.
 #
 # Fixture scale rule (design §18-6): a test that watches a row get dropped
@@ -3466,9 +3466,6 @@ class TestVectorExportLengthRecheck:
 # dominates it. A 2-node fixture makes one dropped source's orphan 1/5 and
 # rejects a correct implementation.
 # ---------------------------------------------------------------------------
-
-MARKER = "OpenCrabNode"
-
 
 def _patch_labels(monkeypatch, stack, src, fn):
     """Rewrite `labels` on the SOURCE pack's node export only.
@@ -3501,14 +3498,6 @@ def _seed_mixed_types(stack, tag):
     `_seed_pack` only ever writes `Document`, so an implementation that
     hardcodes that one type would pass a single-type fixture (T100's
     reverse-mutation needs the second type to kill it).
-
-    `with_source=False`: #74 made `_seed_pack`'s default legacy source
-    ("s0") materialise its own evidence/TextUnit graph node, whose id
-    does not match this fixture's `{tag}-n{i}` shape -- T100's own
-    `shape()` helper parses every non-anchor id as `...n<i>` and raises
-    `IndexError` on anything else. This fixture tests label-shape
-    handling, not sources, so the source leg is dropped rather than
-    special-cased in `shape()`.
     """
     src = _seed_pack(stack, ALICE, tag, node_count=0, with_edge=False, with_source=False)
     kinds: dict[str, str] = {}
@@ -3524,41 +3513,17 @@ def _seed_mixed_types(stack, tag):
     return src, kinds
 
 
-class TestLabelShapeAndRetiredAlias:
-    @pytest.mark.parametrize("anchor_pos", ["front", "back"])
-    def test_t100_domain_label_read_once_and_reused(self, stack, monkeypatch, anchor_pos):
-        """T100: the marker may sit at ANY position (Neo4j's `labels(n)` order
-        is undeclared) and the domain type must still be read correctly, once,
-        with both downstream consumers reusing that one interpretation.
+class TestNodeTypeAndRetiredAlias:
+    def test_t100_node_type_read_once_and_reused(self, stack, monkeypatch):
+        """T100: each row's own type reaches both the copy and the step-12
+        identity probe.
 
-        Three label shapes are exercised per run -- marker first, marker last,
-        and marker absent (the SQL/Kuzu shape, which really does return a bare
-        `[node_type]`). The anchor row's marker position is parameterized
-        because an implementation that reads `labels[-1]` only in the anchor
-        branch survives a front-only fixture and then rejects real anchors.
-
-        Reverse-mutation: `labels[0]` dies on a marker-first row; `labels[1:]`
-        or `labels[-1]` dies on a marker-last row; "no marker means no domain
-        label" dies on the marker-absent row; hardcoding `Document` dies on a
-        `File` row; leaving the step-12 identity probe on `labels[...]` dies on
-        the probe-argument assertion (nothing else observes it -- the
-        destination ids never collide, so the probe always returns None).
+        Reverse-mutation: hardcoding `Document` dies on a `File` row; passing
+        another value to the probe dies on the probe-argument assertion
+        (nothing else observes it -- the destination ids never collide, so the
+        probe always returns None).
         """
-        tag = f"t100{anchor_pos}"
-        src, kinds = _seed_mixed_types(stack, tag)
-        anchor = f"dataset:{src}"
-
-        def shape(nid, labels):
-            if nid == anchor:
-                return [MARKER, *labels] if anchor_pos == "front" else [*labels, MARKER]
-            i = int(nid.rsplit("n", 1)[1])
-            if i % 3 == 0:
-                return [MARKER, *labels]
-            if i % 3 == 1:
-                return [*labels, MARKER]
-            return list(labels)
-
-        _patch_labels(monkeypatch, stack, src, shape)
+        src, kinds = _seed_mixed_types(stack, "t100")
 
         probe_args: list[tuple[Any, Any]] = []
         real_probe = fork_mod.node_identity_conflict
@@ -3569,126 +3534,42 @@ class TestLabelShapeAndRetiredAlias:
 
         monkeypatch.setattr(fork_mod, "node_identity_conflict", _probe, raising=True)
 
-        out = _fork(stack, principal=ALICE, src_pack_id=src, new_pack_id=f"{tag}-dst")
+        out = _fork(stack, principal=ALICE, src_pack_id=src, new_pack_id="t100-dst")
         assert out["status"] == "ok", out
-        dst = out["pack_id"]
-
-        # Re-read the destination WITHOUT the patch: the copy must carry the
-        # domain label alone, with no marker smuggled in.
-        monkeypatch.undo()
         got = {
             (r["props"] or {}).get("id"): list(r.get("labels") or [])
-            for r in stack["graph"].export_nodes_scoped([dst], 200)
+            for r in stack["graph"].export_nodes_scoped([out["pack_id"]], 200)
         }
-        for nid, node_type in kinds.items():
-            copied = [v for k, v in got.items() if k.startswith(nid + "~")]
-            assert copied and copied[0] == [node_type], (nid, node_type, copied)
-
-        # Step 12's identity probe saw the resolved type for EVERY surviving
-        # row, not just the one whose marker position happens to make a
-        # positional read look right. Ids arrive remapped (`{old}~{salt}`).
+        # Ids arrive remapped (`{old}~{salt}`).
         seen = {
             pid.rsplit("~", 1)[0]: node_type
             for pid, node_type in probe_args
             if pid and "~" in pid
         }
         for nid, node_type in kinds.items():
+            copied = [v for k, v in got.items() if k.startswith(nid + "~")]
+            assert copied and copied[0] == [node_type], (nid, node_type, copied)
             assert seen.get(nid) == node_type, (nid, node_type, seen.get(nid))
 
-    _AMBIGUOUS = [
-        ([MARKER, "Document", "File"], "front"),
-        (["Document", "File", MARKER], "back"),
-        (["Document", "File"], "nomarker"),
-        (["Document", "File", "API"], "three"),
-        (["Document", "Weird"], "weird"),
-    ]
+    def test_t102_node_without_a_type_is_missing_type_not_bad_grammar(self, stack, monkeypatch):
+        """T102: a node with no type takes the "missing space/type" Tier 1 skip
+        rather than reaching grammar validation. The target is the last node so
+        the single seeded edge (n0->n1) does not fall with it.
 
-    @pytest.mark.parametrize(
-        "labels,ident", _AMBIGUOUS, ids=[i for _, i in _AMBIGUOUS]
-    )
-    def test_t101_two_domain_labels_reject_whole_pack(self, stack, monkeypatch, labels, ident):
-        """T101: a node with two or more domain labels rejects the whole fork,
-        before any registry row exists, with its own wording (NOT the #197
-        declared-limit message, whose remedy -- rename the colliding id -- is
-        wrong here) naming every offending label.
-
-        Reverse-mutation: picking the first domain label completes as "ok";
-        reusing `_declared_limit_reject` reintroduces `#197`; gating the check
-        on the marker's presence survives only until the marker-absent
-        parameter; writing it as `len(domain) == 2` survives only until the
-        three-label parameter; implementing `domain_labels` as "keep the labels
-        the grammar knows" survives only until `Weird`, which it would silently
-        filter down to a single type and copy.
-        """
-        tag = f"t101{ident}"
-        src = _seed_pack(stack, ALICE, tag, node_count=12)
-        target = f"{tag}-n5"
-        _patch_labels(
-            monkeypatch, stack, src,
-            lambda nid, cur: list(labels) if nid == target else cur,
-        )
-        out = _fork(stack, principal=ALICE, src_pack_id=src, new_pack_id=f"{tag}-dst")
-        err = str(out.get("error"))
-        assert out.get("status") is None, out
-        assert "more than one domain label" in err, err
-        assert "#197" not in err, err
-        for name in labels:
-            if name != MARKER:
-                assert name in err, (name, err)
-        assert get_pack(stack["sql"], f"{tag}-dst") is None
-
-    def test_t102_marker_only_node_is_missing_type_not_bad_grammar(self, stack, monkeypatch):
-        """T102: a node whose only label is the marker has NO domain type, so
-        it takes the "missing space/type" Tier 1 skip rather than reaching
-        grammar validation with the marker as its type. The target is the last
-        node so the single seeded edge (n0->n1) does not fall with it.
-
-        Reverse-mutation: dropping the marker filter makes the message
+        Reverse-mutation: dropping the missing-type check makes the message
         `failed grammar validation` instead.
         """
         src = _seed_pack(stack, ALICE, "t102", node_count=12)
         target = "t102-n11"
         _patch_labels(
             monkeypatch, stack, src,
-            lambda nid, cur: [MARKER] if nid == target else cur,
+            lambda nid, cur: [] if nid == target else cur,
         )
         out = _fork(stack, principal=ALICE, src_pack_id=src, new_pack_id="t102-dst")
         assert out["status"] == "ok", out
         node_errors = (out.get("errors") or {}).get("nodes") or []
         assert any("missing space/type" in e and target in e for e in node_errors), node_errors
         assert not any("failed grammar validation" in e for e in node_errors), node_errors
-
-    _ANCHOR_AMBIGUOUS = [
-        ([MARKER, "Dataset", "File"], "front"),
-        (["Dataset", "File", MARKER], "back"),
-        (["Dataset", "File"], "nomarker"),
-    ]
-
-    @pytest.mark.parametrize(
-        "labels,ident", _ANCHOR_AMBIGUOUS, ids=[i for _, i in _ANCHOR_AMBIGUOUS]
-    )
-    def test_t103_ambiguous_anchor_is_ambiguity_not_bad_anchor(self, stack, monkeypatch, labels, ident):
-        """T103: ambiguity is decided BEFORE the anchor branch -- a row whose
-        type cannot be determined cannot be judged to be the anchor either, so
-        the message is T101's, not "wrong shape for an anchor".
-
-        Reverse-mutation: moving the ambiguity check after the anchor branch
-        produces the anchor-shape wording; gating it on the marker's presence
-        dies on the marker-absent parameter; reading the anchor positionally
-        dies on the marker-last parameter.
-        """
-        tag = f"t103{ident}"
-        src = _seed_pack(stack, ALICE, tag, node_count=12)
-        anchor = f"dataset:{src}"
-        _patch_labels(
-            monkeypatch, stack, src,
-            lambda nid, cur: list(labels) if nid == anchor else cur,
-        )
-        out = _fork(stack, principal=ALICE, src_pack_id=src, new_pack_id=f"{tag}-dst")
-        err = str(out.get("error"))
-        assert "more than one domain label" in err, err
-        assert "#197" not in err, err
-        assert "anchor" not in err.lower(), err
 
     # -- T104 family: retired `pack` alias strip + the aggregate signal ------
     #

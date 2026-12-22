@@ -456,15 +456,15 @@ Python 술어와 SQL 조각을 같은 정의에서 낸다. 두 벌로 두면 갈
 벡터 축은 세 갈래로 갈린다 — `_delete_pack_vectors()` docstring 참고: 백엔드 모양
 자체가 없으면(구조적 미지원) 즉시 `done=True`, 모양은 있는데 `available=False`면
 (연결·초기화 실패) 재시도 대상으로 `done=False`, `available=True`면 기존 kind 기반
-삭제를 실행하고 확인 결과로 `done` 을 정한다.
+삭제를 실행하고 확인 결과로 `done` 을 정한다. 가용한데 코드가 모르는 모양이면 지우지 않고
+미확인(`done=False`)으로 남긴다(#361).
 
 축 실행 순서는 `node_twin_loop`, `vectors`, `doc_node_extra_and_sources`, `graph_nodes` 다(#640).
 벡터를 그 소유 행(노드 벡터는 그래프 노드, 청크 벡터는 doc_sources 행)보다 먼저 지운다.
 `vectors` 가 done 이 아니면 `doc_node_extra_and_sources` 축은 doc_nodes 만 지우고 doc_sources 는
 남기며 done 이 되지 않는다. `graph_nodes` 축은 `node_twin_loop` 과 `vectors` 가 모두 done 일 때만
 진입한다. 그래서 `vectors` done 은 이번 시도에서 확인하지 못한 것이 없고 확인된 생존 벡터도
-없다는 뜻이다(열거를 못 하는 가용 백엔드는 지우지 않고 done 이 된다. 6-2절 1번). 세부와 불가피
-조건은 아래 6-2절에 있다.
+없다는 뜻이다. 세부와 불가피 조건은 아래 6-2절에 있다.
 
 **삭제 진입점의 소유권 게이트(#434).** `delete_pack` 과 `incremental_finalize` 는 키워드
 전용 필수 `sql`(등록부 `SQLStore`)을 받고, 진입에서 `require_live_data`, 바인딩된
@@ -734,8 +734,9 @@ doc_sources 가 남아 있으면 경고 한 줄을 남긴다. 저널 스키마, 
 1. 열거를 지원하지 않는 가용 백엔드(`available` 참, 모양 없음). 실 백엔드 두 종(sqlite-vec,
    pgvector)은 해당하지 않는다. 증분 마감은 노드 벡터를 찾지 못하고 그래프 노드를 지운다. 벡터
    저장소의 `delete(ids)` 는 팩 술어가 없어 다른 팩 슬롯을 지울 수 있으므로(#307) 노드 벡터를 id 로
-   지우지 않는다. 팩 삭제는 종전대로 벡터 축을 done 으로 확정하고 수동 정리 경고를 남긴다. 회수:
-   운영자가 그 백엔드의 수단으로 지운다.
+   지우지 않는다. 회수: 운영자가 그 백엔드의 수단으로 지운다. 팩 삭제는 벡터 축을 미확인으로 남기고
+   경고한다(#361). 그래프 노드와 doc_sources 도 남는다. 회수: `_vec_shape` 가 그 백엔드를 알아보게
+   고친 뒤 `resume=True` 로 재실행한다.
 2. 벡터 삭제를 계속 확인하지 못하는 백엔드. 팩 삭제는 벡터 축이 done 이 되지 못하면(rowcount
    미보고 드라이버, 벡터 삭제 호출의 계속되는 예외, 계속되는 미가용이나 판별 실패)
    `resume=True` 를 반복해도 그래프 노드와 doc_sources 를 남긴다. 증분 마감은 rowcount 를 보지 않고
