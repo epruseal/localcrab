@@ -34,7 +34,7 @@ def trust_pytest_basetemp(basetemp: Path) -> None:
     """Accept fixture roots below the base temporary directory of this pytest session.
 
     ``--basetemp`` can point outside ``TMPDIR`` (#548). Pytest owns that directory
-    and empties it at the start of a session, so it never holds production data.
+    and empties it on first use in a session, so it never holds production data.
     """
     global _pytest_basetemp
     _pytest_basetemp = basetemp.resolve()

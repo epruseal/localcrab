@@ -14,29 +14,46 @@ from pathlib import Path
 import pytest
 
 import opencrab.config as config
+from tests import conftest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("turn", ["first", "second"])
-def test_settings_and_environment_do_not_reach_the_next_test(turn, tmp_path, monkeypatch):
-    """앞 시험이 바꾼 환경 변수와 설정 캐시를 뒤 시험이 읽지 않는다(#838, #890, #683).
+@pytest.fixture(scope="module", params=["first", "second"])
+def turn(request):
+    """차례마다 시험 단위 픽스처보다 먼저 설정을 읽는다.
 
-    두 차례가 같은 일을 한다. 먼저 깨끗한 상태를 확인하고, 그다음 제품 코드처럼 환경 변수를 직접 바꾸고
-    캐시를 가짜 설정으로 채운 채 끝낸다. 첫 차례의 값이 남으면 둘째 차례의 확인이 실패한다.
+    앞 차례가 남긴 캐시가 여기서 보이면 안 된다. 여기서 채운 캐시는 시험에 보이면 안 된다. 시험을 모을 때
+    import한 모듈이 캐시를 채운 상태와 같다.
     """
-    assert "OPENCRAB_LEFT_BY_A_TEST" not in os.environ
-    settings = config.get_settings()
-    assert type(settings) is config.Settings
-    assert settings.local_data_dir == os.environ["LOCAL_DATA_DIR"]
-    assert not settings.single_sqlite_file
+    assert type(config.get_settings()) is config.Settings
+    return request.param
 
-    class _FakeSettings:
-        local_data_dir = str(tmp_path)
-        single_sqlite_file = str(tmp_path / "single.db")
+
+def test_settings_and_environment_do_not_reach_the_next_test(turn, tmp_path, monkeypatch):
+    """앞에서 바꾼 환경 변수와 설정 캐시를 뒤 시험이 읽지 않는다(#838, #890, #683).
+
+    두 차례가 같은 일을 한다. 먼저 깨끗한 상태를 확인하고, 그다음 제품 코드처럼 환경 변수를 직접 더하고,
+    바꾸고, 지운다. 캐시는 가짜 설정으로 채운 채 끝낸다. 첫 차례의 값이 남으면 둘째 차례의 확인이 실패한다.
+    """
+    # os.environ을 단언에 직접 쓰면 실패할 때 pytest가 다른 환경 변수의 값까지 출력한다.
+    added, kept = "OPENCRAB_LEFT_BY_A_TEST" in os.environ, "LOCALCRAB_ENV_FILE" in os.environ
+    data_dir = os.environ["LOCAL_DATA_DIR"]
+    assert not added
+    assert kept
+    assert data_dir == conftest._TEST_DATA_DIR
 
     os.environ["OPENCRAB_LEFT_BY_A_TEST"] = turn
-    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    # monkeypatch는 직접 바꾼 값으로 되돌린다. 그 뒤에 원래 값으로 되돌려야 한다.
+    os.environ["LOCAL_DATA_DIR"] = str(tmp_path / "left")
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path / "own"))
+    # 캐시를 비우지 않은 시험도 방금 바꾼 환경 변수를 읽는다.
+    assert config.get_settings().local_data_dir == str(tmp_path / "own")
+    del os.environ["LOCALCRAB_ENV_FILE"]
+
+    class _FakeSettings:
+        pass
+
     monkeypatch.setattr(config, "Settings", _FakeSettings)
     config.get_settings.cache_clear()
     assert type(config.get_settings()) is _FakeSettings

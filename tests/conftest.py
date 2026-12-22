@@ -150,10 +150,13 @@ def _fresh_process_settings():
     뒤 시험이 이미 지워진 디렉터리나 가짜 설정을 읽는다. 환경 변수는 제품 코드도 바꾼다
     (``merge_sqlite_stores.main``의 ``SQLITE_TMPDIR``). ``monkeypatch``가 되돌린 뒤에
     정리해야 하므로 이 픽스처를 먼저 준비한다(``_cli_write_needs_principal``의 인자 순서).
-    시험이 ``get_settings``를 바꿔 끼울 수 있어 원래 함수를 미리 잡아 둔다.
+    시험이 ``get_settings``를 바꿔 끼울 수 있어 원래 함수를 미리 잡아 둔다. 캐시는 두 번
+    비운다. 시험을 모을 때 import한 모듈(``apps.api.main``)이 채운 값은 시작할 때, 이 시험이
+    채운 값은 다음 파일의 모듈 범위 픽스처가 읽기 전에 끝에서 지운다.
     """
     from opencrab.config import get_settings
 
+    get_settings.cache_clear()
     environ = dict(os.environ)
     yield
     # 바뀐 이름만 고친다. 전부 비웠다 채우면 그사이 남은 스레드가 LOCAL_DATA_DIR 없이 읽는다.
