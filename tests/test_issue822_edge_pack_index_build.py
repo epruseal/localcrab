@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -625,6 +626,82 @@ def test_swallowed_refusal_after_a_raw_loss_still_fails_the_unit(tmp_path, monke
         docs.close()
 
 
+def _doc_ids(shared) -> set[str]:
+    """다른 연결이 보는 문서 노드. 커밋된 행만 나온다."""
+    with contextlib.closing(sqlite3.connect(shared.db_path)) as other:
+        return {row[0] for row in other.execute("SELECT node_id FROM doc_nodes")}
+
+
+def _lose_transaction(conn) -> None:
+    """저장점 밖의 문장 하나가 중단되어 트랜잭션 전체가 되돌아가고, 호출자가 그 예외를 삼킨다."""
+    _interrupt_build(conn)
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        conn.execute("CREATE INDEX t822_raw ON doc_nodes(node_type)")
+    assert not conn.in_transaction
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_unit_that_ends_right_after_a_raw_loss_does_not_report_a_commit(tmp_path, monkeypatch, nested):
+    """트랜잭션을 잃은 뒤 쓰기가 더 없어도 단위는 실패하고 커밋 후 콜백을 실행하지 않는다."""
+    from opencrab.stores._single_file import RollbackOnlyError, SharedSqliteFile
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    shared = SharedSqliteFile(str(tmp_path / "single.db"))
+    docs = LocalSQLDocStore(shared.db_path, shared=shared)
+    calls: list[str] = []
+    outcome: dict = {}
+    try:
+        with pytest.raises(RollbackOnlyError, match="lost its transaction"):
+            with shared.unit_of_work(outcome=outcome) as conn:
+                docs.upsert_node_doc("resource", "Document", "before", {"pack_id": "p"})
+                shared.after_commit(lambda: calls.append("outer"))
+                if nested:
+                    with shared.unit_of_work():
+                        docs.upsert_node_doc("resource", "Document", "inner", {"pack_id": "p"})
+                        shared.after_commit(lambda: calls.append("inner"))
+                        _lose_transaction(conn)
+                else:
+                    _lose_transaction(conn)
+        assert calls == [] and _doc_ids(shared) == set()
+        assert outcome == {"rollback_only": True, "state": "rolled_back"}
+        # 앞 단위의 표시와 콜백이 다음 단위로 넘어가지 않는다.
+        with shared.unit_of_work():
+            docs.upsert_node_doc("resource", "Document", "next", {"pack_id": "p"})
+            shared.after_commit(lambda: calls.append("next"))
+        assert calls == ["next"] and _doc_ids(shared) == {"next"}
+    finally:
+        docs.close()
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+@pytest.mark.parametrize("ending", ["release", "recovery"])
+def test_unit_that_swallows_a_lost_savepoint_does_not_report_a_commit(tmp_path, monkeypatch, ending, reopened):
+    """저장점을 닫거나 되돌리지 못한 예외를 삼켜도 단위는 실패한다. 뒤 문장이 새 트랜잭션을 열었을 때도 같다."""
+    from opencrab.stores._single_file import RollbackOnlyError, SharedSqliteFile
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    shared = SharedSqliteFile(str(tmp_path / "single.db"))
+    docs = LocalSQLDocStore(shared.db_path, shared=shared)
+    calls: list[str] = []
+    try:
+        with pytest.raises(RollbackOnlyError):
+            with shared.unit_of_work() as conn:
+                docs.upsert_node_doc("resource", "Document", "before", {"pack_id": "p"})
+                shared.after_commit(lambda: calls.append("outer"))
+                with pytest.raises((sqlite3.OperationalError, ValueError), match="no such savepoint|caller failure"):
+                    with shared.joined_tx() as joined:
+                        _lose_transaction(joined)
+                        if reopened:
+                            joined.execute("INSERT INTO doc_nodes (space, node_type, node_id, properties, updated_at) "
+                                           "VALUES ('resource', 'Document', 'after', '{}', '')")
+                        if ending == "recovery":
+                            raise ValueError("caller failure")
+                assert conn.in_transaction == reopened
+        assert calls == [] and not conn.in_transaction and _doc_ids(shared) == set()
+    finally:
+        docs.close()
+
+
 def test_normal_and_nested_units_commit_when_only_a_savepoint_fails(tmp_path, monkeypatch):
     """저장점만 되돌린 실패(색인 생성, 제약 위반)와 중첩 단위는 전처럼 커밋한다."""
     from opencrab.stores._single_file import SharedSqliteFile
@@ -634,12 +711,16 @@ def test_normal_and_nested_units_commit_when_only_a_savepoint_fails(tmp_path, mo
     docs = LocalSQLDocStore(shared.db_path, shared=shared)
     graph = LocalGraphStore(shared.db_path, shared=shared)
     conn = shared.connection()
+    calls: list[str] = []
+    outcome: dict = {}
     try:
         _raw_edge(conn, "x", "y", "{broken", relation="corrupt")
         conn.commit()
-        with shared.unit_of_work():
+        with shared.unit_of_work(outcome=outcome):
             docs.upsert_node_doc("resource", "Document", "outer", {"pack_id": "p"})
+            shared.after_commit(lambda: calls.append("outer"))
             with shared.unit_of_work():
+                shared.after_commit(lambda: calls.append("inner"))
                 graph.upsert_node("Document", "inner", {"pack_id": "p"})
                 with pytest.raises(sqlite3.IntegrityError):
                     with shared.joined_tx() as joined:
@@ -649,7 +730,8 @@ def test_normal_and_nested_units_commit_when_only_a_savepoint_fails(tmp_path, mo
             graph.upsert_node("Document", "last", {"pack_id": "p"})
         assert not _has_index(conn)
         assert {row[0] for row in conn.execute("SELECT node_id FROM graph_nodes")} == {"inner", "last"}
-        assert {row[0] for row in conn.execute("SELECT node_id FROM doc_nodes")} == {"outer", "inner"}
+        assert _doc_ids(shared) == {"outer", "inner"}
+        assert calls == ["outer", "inner"] and outcome == {"state": "committed"}
     finally:
         graph.close()
         docs.close()
