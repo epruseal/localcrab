@@ -54,8 +54,8 @@ def _pack_error(ctx: dict[str, Any], slug: str, subject_id: str, message: str,
     """A ``pack_create`` failure response that still names the pack (#170).
 
     Several failure branches deliberately KEEP the registry row (past
-    the first content write, a pack that cannot be finalised is
-    demoted, never deleted). The caller needs the id of what was kept, and it
+    the first content write, the row stays ``creating`` or is
+    demoted to ``partial``, never deleted). The caller needs the id of what was kept, and it
     cannot derive it: ``create_pack``'s slug negotiation may have appended a
     random suffix, so the assigned id can differ from the one requested. That
     is why the success path already returns ``pack_id`` -- a failure that
@@ -353,8 +353,9 @@ def _ingest_into_pack(
 ) -> dict[str, Any]:
     """Store caller-supplied nodes/edges and/or embed text, all tagged with pack_id. No server LLM.
 
-    Bills one ``ingest`` billing event for a call that saved something, and
-    none for a call that saved nothing (issue #66). It is shared by
+    Bills at most one ``ingest`` billing event per call, and none for a call
+    that saved nothing (issue #66). With ``text_as_node=False``, the text
+    counts only when its documents or vector write landed. It is shared by
     pack_create/pack_ingest so both go through a single instrumentation
     point rather than each needing its own billing call. Uses ``source_id``
     when text was ingested, else falls back to ``pack_id`` (on_ingest's
@@ -1913,7 +1914,7 @@ def pack_create(
     conflict caught BEFORE ``builder.add_node`` is ever called, where "no
     content exists for this pack" is proven by control flow rather than by
     probing a store a slow remote commit could still be about to fill. See
-    that branch's own comment for why every later failure demotes instead.
+    that branch's own comment for why no later failure deletes the row.
 
     A process that ends before that promotion leaves a ``creating`` row, which
     no read path shows. In SQLite, the same request from the same owner then

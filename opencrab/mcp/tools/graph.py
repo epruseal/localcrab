@@ -663,7 +663,7 @@ def ontology_list_edges(
     row carries both endpoints' full properties, so one unreadable endpoint
     would disclose that node. ``export_edges`` matches an edge when any ONE
     of the endpoints' ``pack_id``/``source`` or the edge's own ``pack_id``
-    matches. A caller can write those values, so that match is not an access
+    matches. A caller can write ``source``, so that match is not an access
     decision.
     """
     from opencrab.mcp.tools import _clean_str, _current_read_scope, _get_context

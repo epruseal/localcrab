@@ -79,7 +79,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 0.1.0에서 1.0.0 | 코드와 설치 메타데이터. 배치는 그대로 | 4 |
 | 다섯 파일에서 단일 파일 | 데이터 디렉터리를 단일 root로 | 5 |
 | Chroma에서 sqlite-vec | 벡터 저장소 | 6 |
-| SQLite에서 PostgreSQL | 문서, SQL, 벡터 저장소(그래프는 아직 아님) | 7 |
+| SQLite에서 PostgreSQL | 문서, SQL, 벡터 저장소(그래프는 팩을 다시 적재한다) | 7 |
 | 지운 백엔드에서 SQLite | Neo4j, MongoDB, Chroma HTTP, Kuzu의 데이터를 로컬 SQLite로 | 8 |
 | 판본 쓰기 켜기 | 단일 SQLite의 판본 표, 트리거, `packs.member_gen`과 적재 기록 표 | 11 |
 | PostgreSQL 판본 설치와 복원 | 판본 표와 보호 트리거, 등록부 세대 열과 적재 기록 표 | 12 |
@@ -166,7 +166,7 @@ python scripts/migrate_chroma_to_sqlite_vec.py
 
 `STORAGE_MODE=pg`로 가기 위해 로컬 SQLite의 데이터를 PostgreSQL로 복사한다. 스크립트는 원본 SQLite에 쓰는 문을 보내지 않는다. 연결을 읽기 전용으로 열지는 않으므로 WAL 모드 파일에는 곁파일(`-wal`, `-shm`)이 생길 수 있다.
 
-- 한계: 그래프 저장소(`graph.db`)는 이 스크립트로 옮기지 못한다. 그래프 적용은 자격 검증 전까지 거부되고(`graph apply is fixture-only`) `--dry-run`만 된다. 지원하는 범위는 `--only doc,sql,vector`다. 그래프가 필요한 운영은 [팩을 다시 적재한다](#그래프는-옮기지-않고-팩을-다시-적재한다).
+- 한계: 그래프 저장소(`graph.db`)는 이 스크립트로 옮기지 못한다. 그래프 적용은 거부되고(`graph apply is fixture-only`) `--dry-run`만 된다. 지원하는 범위는 `--only doc,sql,vector`다. 그래프가 필요한 운영은 [팩을 다시 적재한다](#그래프는-옮기지-않고-팩을-다시-적재한다).
 - 사전 조건: 새 PostgreSQL 데이터베이스(pgvector 확장을 쓸 수 있다)와 그 접속 문자열을 담은 `POSTGRES_URL` 설정. `pip install ".[pg]"`. 백업이 있다. 대상에 소스가 모르는 `users`와 `api_tokens` 행이 있으면 거부된다(`--allow-target-only-auth`로 허용). 소스에 이 이관이 복사하지 않는 SQLStore 표가 있으면 거부된다(`--allow-unmigrated`로 허용하고 요약에 제외 목록이 나온다).
 - 정지 범위: 이관 중 원본 SQLite에 쓰는 프로세스를 멈춘다. 복사 도중 원본이 바뀌면 사본이 일관되지 않으므로 쓰기 주체를 멈추는 것이 전제다.
 
@@ -186,7 +186,7 @@ SQLite의 그래프를 PostgreSQL로 옮기는 기능은 만들지 않는다(#71
 
 - 옮겨지는 것: 사용자, 토큰, 팩 등록부는 `--only sql`이 복사한다. 노드, 엣지, 청크, 노드 문서와 벡터는 팩 원본에서 새로 만든다.
 - 옮겨지지 않는 것: 원본 파일이 없는 데이터(MCP `pack_ingest`로만 넣은 노드와 원문 등)는 새 저장소에 없다. 그런 팩이 있으면 SQLite 파일을 지우지 않는다.
-- 사전 조건: 팩마다 `nodes.jsonl`, `edges.jsonl`, `chunks.jsonl`(또는 그 분할 파일)이 든 폴더가 있다. 임베딩 서버가 응답한다. 벡터를 다시 계산하므로 팩 크기에 비례해 시간이 든다. 판본을 쓰는 팩의 판본 이력은 이 절차가 다루지 않는다.
+- 사전 조건: 팩마다 `nodes.jsonl`, `edges.jsonl`, `chunks.jsonl`(또는 그 분할 파일)이 든 폴더가 있다. `OPENAI_API_BASE`의 임베딩 서버가 응답한다. 응답하지 않으면 로컬 모델을 내려받아 CPU로 대신 계산하므로 시작 전에 확인한다. 벡터를 다시 계산하므로 팩 크기에 비례해 시간이 든다. 판본을 쓰는 팩의 판본 이력은 이 절차가 다루지 않는다.
 - 소유자: 적재는 로컬 사용자로 쓴다. 로컬 사용자가 소유하지 않은 팩은 거부된다.
 - 정지 범위: SQLite에 쓰는 프로세스를 멈춘다. 새 PostgreSQL을 쓰는 서비스는 적재와 검증이 끝난 뒤에 시작한다. 복사한 등록부의 팩은 이미 `ready`이므로, 먼저 시작하면 일부만 적재된 팩이 보인다.
 
@@ -228,7 +228,7 @@ SQLite의 그래프를 PostgreSQL로 옮기는 기능은 만들지 않는다(#71
    sys.exit(1 if nodes[2] or edges[2] or chunks[1] else 0)
    ```
 
-3. 팩마다 적재하고, 앵커 노드가 없는 팩을 채운다. 적재 함수는 환경변수 `LOCAL_DATA_DIR`이 있는 디렉터리를 가리켜야 실행된다. 앵커 보수는 먼저 계획을 읽고 `--apply`로 실행한다.
+3. 팩마다 적재하고, 앵커 노드가 없는 팩을 채운다. 적재 함수는 환경변수 `LOCAL_DATA_DIR`이 있는 디렉터리를 가리켜야 실행된다. 설정에 `VECTOR_BACKEND`가 있으면 지우거나 `pgvector`로 바꾼다. 이 값이 `STORAGE_MODE`보다 우선하므로 `sqlite-vec`이 남아 있으면 벡터를 PostgreSQL이 아니라 원본 `vectors.db`에 쓴다. 앵커 보수는 먼저 계획을 읽고 `--apply`로 실행한다.
 
    ```bash
    STORAGE_MODE=pg python reload_pack.py <pack_id> <팩 폴더>
@@ -236,13 +236,13 @@ SQLite의 그래프를 PostgreSQL로 옮기는 기능은 만들지 않는다(#71
    STORAGE_MODE=pg opencrab packs repair-anchors --apply
    ```
 
-4. 검증한다. 적재 명령의 종료 코드가 0이고 `skip`이 0이거나 그 사유가 이미 아는 것이다. `저장된 수`가 원본의 수와 맞는다. 앵커 보수가 만든 노드는 이 수에 따로 더해진다. 질의가 팩의 내용을 돌려준다. 실패하면 원인을 고치고 같은 명령을 다시 실행한다. 같은 원본을 다시 적재해도 수가 늘지 않는다.
+4. 검증한다. 적재 명령의 종료 코드가 0이고 `skip`이 0이거나 그 사유가 이미 아는 것이다. `저장된 수`의 노드와 엣지가 원본의 수와 맞는다. `vectors`는 노드 벡터와 청크 벡터를 함께 세며, 노드와 id가 같은 청크는 하나로 센다. 앵커 보수가 만든 노드는 이 수에 따로 더해진다. 질의가 팩의 내용을 돌려준다. 실패하면 원인을 고치고 같은 명령을 다시 실행한다. 같은 원본을 다시 적재해도 수가 늘지 않는다.
 
    ```bash
    STORAGE_MODE=pg opencrab query "<팩에 있는 문장>"
    ```
 
-5. 서비스를 `STORAGE_MODE=pg`로 시작한다. 롤백은 위 절차와 같다.
+5. 서비스를 `STORAGE_MODE=pg`로 시작한다. `VECTOR_BACKEND`는 3단계와 같게 둔다. 롤백은 위 절차와 같다.
 
 ## 8. 지운 백엔드에서 SQLite로
 

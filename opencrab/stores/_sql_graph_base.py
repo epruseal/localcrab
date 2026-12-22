@@ -3753,7 +3753,7 @@ class _SqlGraphStoreBase(abc.ABC):
     ) -> list[dict[str, Any]]:
         """Authorization-scoped node export (issue #147 §3.4(b)) -- the
         ``export_nodes``/``count_exported_nodes`` counterpart. The MCP and
-        REST reads, pack export and pack fork all call this scoped method.
+        REST node lists, pack export and pack fork all call this scoped method.
         Nothing under ``opencrab/`` or ``apps/`` calls ``export_nodes``. Differs from
         ``export_nodes`` in exactly the ways that matter for authorization:
         pack_id ONLY (never ``source``/``source_id`` -- ``export_nodes``'s

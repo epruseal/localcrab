@@ -109,8 +109,8 @@ def export_neo4j_opencrab_ingest(
     ``export_nodes``/``export_edges``: the plain node export matches a node by
     ``pack_id``, ``source`` OR ``source_id``, and the plain edge export matches
     an edge by either endpoint's ``pack_id``/``source`` OR its own ``pack_id``.
-    A caller can write those properties, so the plain pair cannot decide what a
-    caller is allowed to export (#147).
+    A caller can write ``source`` and ``source_id``, so the plain pair cannot
+    decide what a caller is allowed to export (#147).
     """
     if not getattr(graph, "available", False):
         raise RuntimeError("Graph store is not available.")
