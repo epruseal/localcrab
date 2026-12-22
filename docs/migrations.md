@@ -227,7 +227,7 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 ### 시작할 때 거부되는 경우
 
 - `STORAGE_MODE=docker`와 `STORAGE_MODE=kuzu`는 설정 오류다. `docker compose`는 `COMPOSE_STORAGE_MODE`를 정하지 않으면 `docker`를 넘기므로 같은 오류로 멈춘다. 새 배포는 `.env`에 `COMPOSE_STORAGE_MODE=pg`를 적는다.
-- `LOCAL_DATA_DIR`에 `graph.kuzu`가 있고 그래프 저장소가 비어 있으면 거부한다. 빈 저장소로 시작하는 것이 의도이면 `graph.kuzu`의 이름을 먼저 바꾼다. 그래프에 노드가 하나라도 있으면 거부하지 않는다.
+- `LOCAL_DATA_DIR`에 `graph.kuzu`가 있고 그래프 저장소가 비어 있으면 거부한다. 빈 저장소로 시작하는 것이 의도이면 `graph.kuzu`의 이름을 먼저 바꾼다. 그래프에 노드가 하나라도 있으면 거부하지 않는다. `opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 자동 생성도 사용자나 파일을 만들기 전에 같은 이유로 거부한다.
 - `LOCAL_DATA_DIR/docs/`에 옛 JSON 문서가 있고 문서 저장소가 비어 있으면 경고만 남긴다. 서비스는 이 파일을 전에도 읽지 않았다.
 
 ## 9. 그 밖의 일회성 스크립트

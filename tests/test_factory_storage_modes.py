@@ -97,6 +97,7 @@ def test_kuzu_data_with_an_empty_graph_refuses_to_start(tmp_path, shape) -> None
         old.mkdir()
     with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 8"):
         make_graph_store(_local_settings(tmp_path))
+    assert list(tmp_path.iterdir()) == [old]  # 거부가 빈 저장소를 남기지 않는다.
     # 안내대로 옛 이름을 바꾸면 빈 저장소로 시작한다. 거부가 연 연결을 닫았다는 확인도 겸한다.
     old.rename(tmp_path / "graph.kuzu.old")
     store = make_graph_store(_local_settings(tmp_path))
@@ -104,6 +105,17 @@ def test_kuzu_data_with_an_empty_graph_refuses_to_start(tmp_path, shape) -> None
         assert store.count_nodes() == 0
     finally:
         store.close()
+
+
+def test_kuzu_data_next_to_an_empty_graph_file_refuses_to_start(tmp_path) -> None:
+    """빈 graph.db가 이미 있어도 거부한다. 앞서 빈 저장소로 한 번 시작한 폴더가 이 모양이다."""
+    from opencrab.stores._legacy_data import UnmigratedDataError
+    from opencrab.stores.factory import make_graph_store
+
+    make_graph_store(_local_settings(tmp_path)).close()
+    (tmp_path / "graph.kuzu").write_bytes(b"kuzu")
+    with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 8"):
+        make_graph_store(_local_settings(tmp_path))
 
 
 def test_kuzu_data_next_to_a_filled_graph_starts(tmp_path) -> None:
@@ -121,17 +133,16 @@ def test_kuzu_data_next_to_a_filled_graph_starts(tmp_path) -> None:
 
 
 def test_kuzu_data_with_an_unreachable_postgres_is_not_judged_empty(tmp_path) -> None:
-    """연결하지 못한 저장소는 빈 저장소가 아니다. 거부 대신 연결 실패로 다룬다."""
+    """연결하지 못한 저장소는 빈 저장소가 아니다. 이관 안내가 아니라 연결 실패로 멈춘다."""
+    from sqlalchemy.exc import OperationalError
+
     from opencrab.config import Settings
     from opencrab.stores.factory import make_graph_store
 
     (tmp_path / "graph.kuzu").write_bytes(b"kuzu")
     settings = Settings(STORAGE_MODE="pg", LOCAL_DATA_DIR=str(tmp_path), POSTGRES_URL=_UNREACHABLE_PG_URL)
-    store = make_graph_store(settings)
-    try:
-        assert store.available is False
-    finally:
-        store.close()
+    with pytest.raises(OperationalError):
+        make_graph_store(settings)
 
 
 @pytest.mark.parametrize(

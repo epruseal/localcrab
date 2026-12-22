@@ -30,15 +30,27 @@ def _refusal(what: str, store: str) -> UnmigratedDataError:
     )
 
 
+def legacy_data_present(settings: Settings) -> bool:
+    """데이터 폴더에 지운 백엔드의 데이터가 있는지 파일만 보고 답한다."""
+    # Kuzu 데이터는 드라이버 없이 읽을 수 없으므로 존재만 본다. 판에 따라 파일이거나 폴더다.
+    return os.path.lexists(os.path.join(settings.local_data_dir, "graph.kuzu"))
+
+
+def refuse_missing_store_files(settings: Settings) -> None:
+    """옛 데이터의 자리를 이을 SQLite 파일이 아직 없으면 거부한다. 빈 파일을 만들기 전에 부른다."""
+    if legacy_data_present(settings) and settings.is_local:
+        if not os.path.lexists(os.path.join(settings.local_data_dir, "graph.db")):
+            raise _refusal("a Kuzu graph (graph.kuzu)", "graph")
+
+
 def refuse_unmigrated_data(settings: Settings, graph: Any) -> None:
     """옛 데이터가 있고 새 저장소가 비었으면 ``UnmigratedDataError``를 올린다.
 
-    연결하지 못한 저장소는 0건이 아니라 모르는 상태이므로 판정하지 않는다.
+    연결하지 못한 저장소는 0건이 아니라 모르는 상태이므로 비었다고 판정하지 않는다. 건수를 읽다가 난
+    연결 오류는 그대로 올린다. 옛 데이터가 있는 폴더에서는 확인하지 못한 채 시작하지 않는다.
     """
-    # Kuzu 데이터는 드라이버 없이 읽을 수 없으므로 존재만 본다. 판에 따라 파일이거나 폴더다.
-    if os.path.lexists(os.path.join(settings.local_data_dir, "graph.kuzu")):
-        if graph.available and graph.count_nodes() == 0:
-            raise _refusal("a Kuzu graph (graph.kuzu)", "graph")
+    if legacy_data_present(settings) and graph.available and graph.count_nodes() == 0:
+        raise _refusal("a Kuzu graph (graph.kuzu)", "graph")
 
 
 def warn_unread_json_documents(settings: Settings, docs: Any) -> None:

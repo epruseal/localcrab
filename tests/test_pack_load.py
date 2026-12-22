@@ -599,9 +599,7 @@ class TestLoadNodesIncremental:
         읽는 사람이 눈으로 보기 때문이지, 새로 잡아내는 변이가 있어서가 아니다.
 
         이 검사가 거는 축은 **그래프 노드 properties** 하나다. doc 행 유실 회수는
-        `test_pack_load_r12_selfheal_gates.py` 가 따로 걸고, neo4j 의 CAS 두 출처
-        (사전 검사는 재계산, 쓰기는 저장 `node_digest` 속성)는 이 픽스처로 재현되지
-        않아 #298 이 따로 추적한다.
+        `test_pack_load_r12_selfheal_gates.py` 가 따로 건다.
         """
         builder, graph, docs = live
         rows = [_node(id=f"n{i}", 발행연도="2026") for i in range(1, 4)]

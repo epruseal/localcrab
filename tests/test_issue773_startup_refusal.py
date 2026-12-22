@@ -14,12 +14,14 @@ import pytest
 
 _CLI = [sys.executable, "-c", "from opencrab.cli import main; main()"]
 _ENTRIES = {
+    "init": [*_CLI, "init"],
     "stdio": [*_CLI, "serve"],
     "module": [sys.executable, "-m", "opencrab.mcp.server"],
     # 포트 0은 운영체제가 빈 포트를 고르게 한다. 거부가 사라져도 다른 서비스와 부딪치지 않는다.
     "http": [*_CLI, "serve", "--transport", "http", "--host", "127.0.0.1"],
     "rest": [sys.executable, "-m", "uvicorn", "apps.api.main:app", "--host", "127.0.0.1", "--port", "0"],
 }
+_SERVERS = ["http", "module", "rest", "stdio"]
 
 
 def _start(entry: str, tmp_path, **extra: str) -> subprocess.CompletedProcess[str]:
@@ -41,7 +43,7 @@ def _start(entry: str, tmp_path, **extra: str) -> subprocess.CompletedProcess[st
     )
 
 
-@pytest.mark.parametrize("entry", sorted(_ENTRIES))
+@pytest.mark.parametrize("entry", _SERVERS)
 def test_removed_storage_mode_stops_every_server(tmp_path, entry) -> None:
     done = _start(entry, tmp_path, STORAGE_MODE="docker", POSTGRES_URL="postgresql://u:hidden-pw@127.0.0.1:1/x")
     assert done.returncode != 0
@@ -51,7 +53,7 @@ def test_removed_storage_mode_stops_every_server(tmp_path, entry) -> None:
     assert list((tmp_path / "data").iterdir()) == []
 
 
-@pytest.mark.parametrize("entry", sorted(_ENTRIES))
+@pytest.mark.parametrize("entry", _SERVERS)
 def test_unmigrated_kuzu_data_stops_every_server(tmp_path, entry) -> None:
     (tmp_path / "data").mkdir()
     old = tmp_path / "data" / "graph.kuzu"
@@ -61,3 +63,17 @@ def test_unmigrated_kuzu_data_stops_every_server(tmp_path, entry) -> None:
     # rich 콘솔은 긴 줄을 접으므로 공백을 하나로 줄여 비교한다.
     assert "docs/migrations.md section 8" in " ".join(done.stderr.split())
     assert old.read_bytes() == b"kuzu"
+
+
+@pytest.mark.parametrize("entry", ["init", "stdio", "module"])
+def test_unmigrated_kuzu_data_is_reported_before_the_user_setup(tmp_path, entry) -> None:
+    """사용자가 없다는 안내를 먼저 하면, 안내대로 init을 실행한 사람이 옛 데이터 옆에 빈 저장소를 만든다."""
+    (tmp_path / "data").mkdir()
+    old = tmp_path / "data" / "graph.kuzu"
+    old.write_bytes(b"kuzu")
+    done = _start(entry, tmp_path, OPENCRAB_BOOTSTRAP_ON_EMPTY="1")
+    assert done.returncode != 0
+    assert "docs/migrations.md section 8" in " ".join(done.stderr.split())
+    assert "opencrab init" not in " ".join(done.stderr.split())
+    assert list((tmp_path / "data").iterdir()) == [old]
+    assert not (tmp_path / ".env").exists()

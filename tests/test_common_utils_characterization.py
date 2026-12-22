@@ -178,7 +178,7 @@ def test_dedupe_mark_seen_writes_aware_timestamps(tmp_path):
 
 
 # ===========================================================================
-# 2. file_sha256 family (5 implementations)
+# 2. file_sha256 family (4 implementations)
 # ===========================================================================
 
 # Golden digests for known content (verified against hashlib directly).
@@ -190,10 +190,10 @@ _SHA256_BIG = "87fdbc9d8a44bce194d4cc22e90e6c21dd71179b6ecd0ac1c2af0b34b85e2e18"
 
 
 def _file_sha256_impls():
-    """Return {label: callable(Path) -> str} for all 5 implementations.
+    """Return {label: callable(Path) -> str} for all 4 implementations.
 
-    Three live in importable packages; two live in scripts/ which is not a
-    package, so they are loaded by file path (with a stubbed pyarrow for the
+    Three live in importable packages; one lives in scripts/ which is not a
+    package, so it is loaded by file path (with a stubbed pyarrow for the
     nemotron builder which imports pyarrow.parquet at module load).
     """
     # media/pack now delegate to the shared ``file_sha256`` (re-exported into
@@ -236,12 +236,11 @@ def sha256_impls():
     return _file_sha256_impls()
 
 
-def test_file_sha256_has_five_implementations(sha256_impls):
+def test_file_sha256_has_four_implementations(sha256_impls):
     assert set(sha256_impls) == {
         "image_context._sha256",
         "ocr._sha256",
         "assembler._sha256",
-        "export_pack_graph.sha256_file",
         "build_nemotron.sha256_file",
     }
 
@@ -275,7 +274,7 @@ def test_file_sha256_binary_all_bytes(tmp_path, sha256_impls):
 
 
 def test_file_sha256_all_impls_agree(tmp_path, sha256_impls):
-    """The five implementations are byte-for-byte equivalent on arbitrary data."""
+    """The four implementations are byte-for-byte equivalent on arbitrary data."""
     p = tmp_path / "mixed.dat"
     p.write_bytes(b"\x00\x01mixed \xed\x95\x9c\xea\xb8\x80 content" * 1000)
     results = {label: fn(p) for label, fn in sha256_impls.items()}
