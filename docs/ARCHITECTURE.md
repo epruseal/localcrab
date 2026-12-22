@@ -538,6 +538,7 @@ export LOCAL_DATA_DIR=/your/data/dir   # 기본: ~/.openclaw/workspace/data/loca
   graph.db-shm      # 공유 메모리 파일 (재구축 가능한 임시 파일이라 마찬가지로 복사하지 않는다)
   doc_store.db      # LocalSQLDocStore (SQLite)
   vectors.db        # SqliteVecStore 기본 벡터 스토어 (SQLite)
+  *.anncache        # 벡터 DB에서 만든 ANN 행 파일 (#956. 지우면 다시 만든다. 백업 대상에서 제외)
   chroma/           # ChromaStore PersistentClient 디렉터리 (옵션 벡터 백엔드)
   docs/             # LocalDocStore JSON 폴백 디렉터리
   opencrab.db       # SQLStore (SQLite) — ontology_nodes/edges, impact_records,

@@ -10,8 +10,8 @@
 - ``build <db> <행 수> [--packs N]``: 팩마다 벡터 덩이가 따로 생기는 DB를 만든다. 기본 팩 수와 행 수의
   비율에서 덩이의 절반쯤이 빈 자리다.
 - ``first <db> <out.json> [--cold] [--hold 초] [--evict]``: 저장소를 열고 첫 질의와 둘째 질의를 잰 뒤 메모리를 적는다.
-  ``--cold``이면 먼저 DB, WAL과 행 파일을 페이지 캐시에서 내린다. ``--hold``이면 메모리를 적기 전에 그만큼
-  기다린다. 두 프로세스를 함께 띄워 나눈 몫(PSS)을 볼 때 쓴다. ``crc_s``는 첫 질의 가운데 행 파일의 CRC를
+  ``--cold``이면 먼저 DB, WAL과 행 파일을 페이지 캐시에서 내린다. ``--hold``이면 메모리를 적기 전과 뒤에
+  그만큼 기다린다. 두 프로세스를 함께 띄워 나눈 몫(PSS)을 볼 때 쓴다. ``crc_s``는 첫 질의 가운데 행 파일의 CRC를
   확인한 시간이다. ``--evict``이면 메모리를 적은 뒤 커널에 캐시 배열의 회수를 요청하고(``MADV_PAGEOUT``)
   다음 질의를 잰다. ``first_query_cpu_s``는 첫 질의의 CPU 시간이다. 수정 전 코드의 배열은 swap으로 가고, 행 파일의 배열은 버려진다. Linux 전용이다.
 - ``writes <db> <out.json>``: 삽입, 덮어쓰기, 삭제 뒤의 첫 질의를 되풀이해 잰다. 끝으로 팩의 3분의 1에 한
@@ -38,7 +38,7 @@ import numpy as np
 
 DIM = 1024
 N_RESULTS = 24
-MEMORY_KEYS = ("Rss", "Pss", "Anonymous", "Shared_Clean", "Private_Clean", "Private_Dirty", "Swap")
+MEMORY_KEYS = ("Rss", "Pss", "Pss_Anon", "Pss_File", "Anonymous", "Shared_Clean", "Private_Clean", "Private_Dirty", "Swap")
 
 
 def _vectors(rng, count):
@@ -188,6 +188,7 @@ def cmd_first(args):
     more = [_query_seconds(store, "x" * (20 + i), scope) for i in range(10)]
     time.sleep(args.hold)
     memory = _memory()
+    time.sleep(args.hold)  # the other process of a pair still reads its memory
     evicted = {}
     if args.evict:
         evicted["evicted_mb"] = _evict(store._ann_cache)
@@ -207,6 +208,8 @@ def cmd_writes(args):
     _query_seconds(store, "first question", scope)
     rng = np.random.default_rng(5)
     base = store._conn.execute(f"SELECT max(rowid) FROM {store._table}_rowids").fetchone()[0] + 2_000_000
+    old = [row[0] for row in store._conn.execute(
+        f"SELECT id FROM {store._table}_rowids ORDER BY rowid LIMIT ?", (args.repeat,))]
     times = {"none": [], "insert": [], "upsert": [], "delete": []}
     for i in range(args.repeat):
         node, meta = f"id-{base + i:07d}", {"pack_id": names[i % 3], "space": "sp1"}
@@ -214,14 +217,16 @@ def cmd_writes(args):
             if kind in ("insert", "upsert"):
                 store.upsert_precomputed(["text"], [meta], [node], [_vectors(rng, 1)[0].tolist()])
             elif kind == "delete":
-                store.delete([f"id-{i:07d}"])
+                store.delete([old[i]])
             times[kind].append(_query_seconds(store, "first question", scope)[0])
     memory = _memory()
     wide = names[: len(names) // 3]
     _insert(store, base + 1_000_000, _vectors(rng, len(wide)), wide)
+    buffer = store._ann_cache.buffer
     seconds, _ = _query_seconds(store, "first question", scope)
     _report(
         args, store, memory=memory, wide_s=round(seconds, 3), wide_chunks=len(wide),
+        wide_moved_rows=store._ann_cache.buffer is not buffer,
         median_s={kind: round(statistics.median(values), 3) for kind, values in times.items()},
         max_s={kind: round(max(values), 3) for kind, values in times.items()},
     )

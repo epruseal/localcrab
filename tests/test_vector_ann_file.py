@@ -46,10 +46,10 @@ def opened(tmp_path, monkeypatch):
     monkeypatch.setattr(SqliteVecStore, "_ANN_FILE_MIN_ROWS", 1)
     stores = []
 
-    def make(mode="five", *, name="vec.db", ann="binary", dim=DIM):
+    def make(mode="five", *, name="vec.db", ann="binary", dim=DIM, **options):
         path = str(tmp_path / name)
         shared = SharedSqliteFile(path) if mode == "single" else None
-        store = SqliteVecStore(path, embedding_function=MockEF(dim), dim=dim, ann=ann, shared=shared)
+        store = SqliteVecStore(path, embedding_function=MockEF(dim), dim=dim, ann=ann, shared=shared, **options)
         stores.append(store)
         return store
 
@@ -176,6 +176,7 @@ def test_catching_up_reads_only_the_chunks_of_the_new_rows(opened, monkeypatch):
     _upsert(first, ["x"], ["B"])
     second = opened()
     assert _float_chunk_reads(second, lambda: _loaded(monkeypatch, second)) == 2  # load twice, one chunk each
+    assert len(second._ann_cache.unsaved) == 1  # the next start reads this chunk again
 
 
 # ---------------------------------------------------------------------------
@@ -325,6 +326,103 @@ def test_an_older_snapshot_does_not_remove_a_newer_file(opened, mode):
     assert reader._load_ann_cache() is not None
 
 
+def _refill(put):
+    for i in range(30):
+        put(f"rival{i}", _same_signs(1, 1))
+    put("target", _same_signs(127, 1))
+
+
+@pytest.mark.parametrize("history", ["restored", "recreated"])
+def test_a_file_that_cannot_be_removed_is_never_used_again(opened, tmp_path, monkeypatch, history):
+    """폴더가 삭제를 거부해도, 순번이 파일을 따라잡은 뒤에 연 저장소가 옛 행을 쓰지 않는다."""
+    path, backup = _history(opened, tmp_path)
+    if history == "restored":
+        with open(backup, "rb") as src, open(path, "r+b") as dst:
+            dst.truncate()
+            shutil.copyfileobj(src, dst)
+    else:
+        with sqlite3.connect(path) as conn:
+            _load_vec(conn)
+            conn.execute(f"DROP TABLE {opened(name='names.db')._table}")
+        conn.close()
+    with monkeypatch.context() as patch:
+        patch.setattr(_ann_rows.os, "unlink", _fail(errno.EACCES))
+        writer = opened()
+    assert os.path.exists(_file(writer))
+    if history == "restored":
+        _put(writer, "target", _same_signs(127, 1))
+    else:
+        _refill(lambda node, vector: _put(writer, node, vector))
+    writer.close()
+    _check_target(opened())
+
+
+def test_a_file_that_stays_usable_is_reported(opened, tmp_path, monkeypatch, caplog):
+    path, backup = _history(opened, tmp_path)
+    os.replace(backup, path)
+    with monkeypatch.context() as patch, caplog.at_level(logging.ERROR, logger=STORE):
+        patch.setattr(_ann_rows.os, "unlink", _fail(errno.EACCES))
+        patch.setattr(_ann_rows.os, "pwrite", _fail(errno.EACCES))
+        opened()
+    assert "code=ann_file_discard_failed reason=lineage" in caplog.text and "injected" not in caplog.text
+
+
+def _load_vec(conn):
+    import sqlite_vec
+
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+
+
+def test_a_table_recreated_and_filled_before_the_open_discards_the_file(opened, tmp_path, caplog):
+    """저장소를 거치지 않고 표를 다시 만들어 채우면 순번으로는 가리지 못한다. 스키마 번호가 가린다."""
+    import sqlite_vec
+
+    path, _ = _history(opened, tmp_path)
+    table = opened(name="names.db")._table
+    conn = sqlite3.connect(path)
+    _load_vec(conn)
+    ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()[0]
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(ddl)
+    _refill(lambda node, vector: conn.execute(
+        f"INSERT INTO {table}(node_id, pack_id, embedding, embedding_bit, document, metadata)"
+        " VALUES (?, 'A', ?, vec_bit(?), 'text', '{\"pack_id\": \"A\"}')",
+        (node, sqlite_vec.serialize_float32(vector), _sign_bits(vector)),
+    ))
+    conn.commit()
+    conn.close()
+    with caplog.at_level(logging.WARNING, logger=STORE):
+        reopened = opened()
+    assert "code=ann_file_discarded reason=lineage" in caplog.text
+    _check_target(reopened)
+
+
+def test_the_file_name_ignores_the_case_of_the_table_name(opened, tmp_path):
+    """SQLite는 표 이름의 대소문자를 가리지 않는다. 다른 표기로 연 저장소도 같은 파일을 확인한다."""
+    path, backup = _history(opened, tmp_path)
+    with open(backup, "rb") as src, open(path, "r+b") as dst:
+        dst.truncate()
+        shutil.copyfileobj(src, dst)
+    table = opened(name="names.db")._table
+    writer = opened(collection_name=table.upper())
+    assert _file(writer) == f"{path}.{table}.anncache" and not os.path.exists(_file(writer))
+    _put(writer, "target", _same_signs(127, 1))
+    writer.close()
+    _check_target(opened())
+
+
+def test_a_store_of_a_replaced_db_file_neither_reads_nor_writes_the_file(opened, tmp_path):
+    """DB 파일을 바꿔 놓은 뒤에도 도는 옛 저장소가 새 DB의 이름으로 자기 행을 남기지 않는다."""
+    vec = opened()
+    _refill(lambda node, vector: _put(vec, node, vector))
+    with sqlite3.connect(tmp_path / "copy.db") as out:
+        vec._conn.backup(out)
+    os.replace(tmp_path / "copy.db", vec._db_path)
+    cache = _query(vec)
+    assert not cache.buffer.on_file and not os.path.exists(_file(vec))
+
+
 def test_reused_rowids_keep_the_file_out_of_use(opened):
     """rowid가 AUTOINCREMENT가 아니면 지운 rowid가 다시 쓰이고 순번이 없다. 이력을 가릴 수 없는 표다."""
     vec = opened()
@@ -355,8 +453,7 @@ def test_another_bit_column_is_not_compared_with_the_file(opened, tmp_path, capl
 
     path = tmp_path / "vec.db"
     conn = sqlite3.connect(path)
-    conn.enable_load_extension(True)
-    sqlite_vec.load(conn)
+    _load_vec(conn)
     table = opened(name="names.db")._table
     conn.execute(
         f"CREATE VIRTUAL TABLE {table} USING vec0(node_id TEXT PRIMARY KEY, pack_id text partition key, "
@@ -532,10 +629,40 @@ def test_a_failed_file_write_keeps_the_rows_in_memory(opened, monkeypatch, caplo
     assert not cache.buffer.on_file
     assert not os.path.exists(_file(vec)) and _tmp_files(vec) == []
     _assert_same(cache, _full(vec))
+    # 파일에 없는 덩이가 많아도 메모리의 행을 새 버퍼로 옮기지 않는다.
+    with monkeypatch.context() as patch:
+        patch.setattr(STORE + "._ANN_STALE_MIN", 0)
+        _upsert(vec, ["one"], ["A"])
+        assert _query(vec).buffer is cache.buffer
     # 같은 저장소 객체는 다시 시도하지 않는다.
     _upsert(vec, [f"g{i}" for i in range(400)], ["G"] * 400)
     assert not _query(vec).buffer.on_file and not os.path.exists(_file(vec))
     _assert_same(vec._ann_cache, _full(vec))
+
+
+def test_an_error_at_close_does_not_fail_the_build(opened, monkeypatch):
+    vec = opened()
+    _seed(vec)
+    real = os.close
+
+    def close(fd):
+        real(fd)
+        raise OSError(errno.EIO, "injected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_ann_rows.os, "close", close)
+        cache = vec._build_ann_cache()
+    assert cache.buffer.on_file and _tmp_files(vec) == []
+    _assert_same(cache, _full(vec))
+
+
+def test_a_platform_without_positional_writes_keeps_the_rows_in_memory(opened, monkeypatch):
+    monkeypatch.delattr(os, "pwrite")
+    vec = opened()
+    _seed(vec)
+    cache = _query(vec)
+    assert _file(vec) is None and not cache.buffer.on_file
+    _assert_same(cache, _full(vec))
 
 
 def test_short_writes_are_completed(opened, monkeypatch):

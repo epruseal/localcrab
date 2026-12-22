@@ -116,6 +116,7 @@ from opencrab.stores._ann_rows import (
     AnnFileWriter,
     AnnLineage,
     ann_file_lineage,
+    discard_ann_file,
     open_ann_file,
 )
 from opencrab.stores._graph_common import IDENT_RE as _IDENT_RE
@@ -399,6 +400,8 @@ class SqliteVecStore(_SqliteConnMixin):
         # Set after a failed write of the ANN row file (#956). This store object then keeps its
         # rows in memory and does not try again.
         self._ann_file_failed = False
+        # Inode of the DB file when this store opened it (#956).
+        self._ann_db_inode: int | None = None
         self._available = False
         self._init_conn_state(db_path, shared)
         try:
@@ -1587,40 +1590,51 @@ class SqliteVecStore(_SqliteConnMixin):
     # ------------------------------------------------------------------
 
     def _ann_file_path(self) -> str | None:
-        """Path of the ANN row file, or None for a DB that no other connection can open."""
-        return None if self._private_db else f"{self._db_path}.{self._table}.anncache"
+        """Path of the ANN row file, or None for a DB that no other connection can open and on a
+        platform without ``os.pwrite``. SQLite ignores the case of a table name, so the path does too."""
+        if self._private_db or not hasattr(os, "pwrite"):
+            return None
+        return f"{self._db_path}.{self._table.lower()}.anncache"
 
     def _ann_lineage(self, conn: Any) -> AnnLineage:
         """The current DB state as the row file records it.
 
         The sequence is that of the AUTOINCREMENT rowid of ``{table}_rowids``. It never decreases
         within one history, and a rowid below it is never given to another row. So the rows of a
-        file are current when the DB continues the state that the file names.
+        file are current when the DB continues the state that the file names. Raises ``OSError``
+        when the name now leads to another file than the one that this store opened.
         """
+        inode = os.stat(self._db_path).st_ino
+        if inode != self._ann_db_inode:
+            raise OSError("the DB file was replaced")
         row = conn.execute(
             "SELECT seq FROM sqlite_sequence WHERE name = ? COLLATE NOCASE", (f"{self._table}_rowids",)
         ).fetchone()
-        return AnnLineage(os.stat(self._db_path).st_ino, int(row[0]) if row is not None else 0)
+        schema = conn.execute("PRAGMA schema_version").fetchone()[0]
+        return AnnLineage(inode, int(row[0]) if row is not None else 0, int(schema))
 
     def _drop_ann_file(self, path: str, reason: str) -> None:
         """Remove a row file that must not be used. Fixed reason codes only."""
-        logger.warning("SqliteVecStore: ANN row file discarded: code=ann_file_discarded reason=%s", reason)
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        if discard_ann_file(path):
+            logger.warning("SqliteVecStore: ANN row file discarded: code=ann_file_discarded reason=%s", reason)
+        else:
+            logger.error(
+                "SqliteVecStore: ANN row file must be deleted by hand: code=ann_file_discard_failed reason=%s",
+                reason,
+            )
 
     def _discard_foreign_ann_file(self) -> None:
         """At open, remove a row file that this DB does not continue.
 
-        After a restore the sequence of the DB is below that of the file, until new writes pass it
-        and the difference is gone. Product code opens the store before it writes vectors, so the
-        check runs in time. It runs for every ``ann`` setting, because each of them can write.
+        After a restore into the same file the sequence of the DB is below that of the file, until
+        new writes pass it and the difference is gone. Product code opens the store before it writes
+        vectors, so the check runs in time. It runs for every ``ann`` setting, because each of them can write.
         """
         path = self._ann_file_path()
         if path is None:
             return
         try:
+            self._ann_db_inode = os.stat(self._db_path).st_ino
             saved = ann_file_lineage(path)  # before the DB read: the DB is never older than its file
             if saved is None:
                 return
@@ -1635,7 +1649,10 @@ class SqliteVecStore(_SqliteConnMixin):
 
     @staticmethod
     def _continues(saved: AnnLineage, current: AnnLineage) -> bool:
-        return saved.inode == current.inode and saved.sequence <= current.sequence
+        return (
+            saved.inode == current.inode and saved.schema == current.schema
+            and saved.sequence <= current.sequence
+        )
 
     def _load_ann_cache(self) -> _AnnCache | None:
         """The cache of the current rows, made from the row file and the rows it lacks (#956).

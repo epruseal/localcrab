@@ -36,9 +36,10 @@ from typing import Any, NamedTuple
 
 _MAGIC = b"OCANNROW"
 _VERSION = 1
-# magic, version, dimension, rows, capacity, lineage (inode, sequence), one CRC per region. The CRC
-# of these bytes follows. Native byte order: a file of the other byte order fails the version check.
-_HEADER = struct.Struct("=8sIIQQQQ4I")
+# magic, version, dimension, rows, capacity, lineage (inode, sequence, schema), one CRC per region.
+# The CRC of these bytes follows. Native byte order: a file of the other byte order fails the version
+# check.
+_HEADER = struct.Struct("=8sIIQQQQQ4I")
 _HEADER_CRC = struct.Struct("=I")
 _REGIONS = ("rowids", "scale", "bits", "q8")
 _READ_BYTES = 1024 * 1024
@@ -58,11 +59,14 @@ def _capacity(rows: int) -> int:
 
 
 class AnnLineage(NamedTuple):
-    """The DB state behind a row file: the inode of the DB file, and the AUTOINCREMENT sequence of
-    ``{table}_rowids``. The sequence never decreases within one history of the table."""
+    """The DB state behind a row file: the inode of the DB file, the AUTOINCREMENT sequence of
+    ``{table}_rowids``, and ``PRAGMA schema_version``. The sequence never decreases within one
+    history of the table. SQLite changes the schema version at each CREATE and DROP, so an equal
+    value shows that the table is not a new one."""
 
     inode: int
     sequence: int
+    schema: int
 
 
 def _widths(dim: int) -> dict[str, int]:
@@ -197,12 +201,37 @@ class AnnFileWriter:
 
     def close(self) -> None:
         if self._fd >= 0:
-            os.close(self._fd)
+            # Some file systems report a lost write here. The CRC finds it at the next start.
+            with contextlib.suppress(OSError):
+                os.close(self._fd)
             self._fd = -1
         if self._tmp:
             with contextlib.suppress(OSError):
                 os.unlink(self._tmp)
             self._tmp = ""
+
+
+def discard_ann_file(path: str) -> bool:
+    """Make sure that no process reads ``path`` again. Returns False when that fails.
+
+    When the folder refuses the removal, the magic number is cleared in place. Processes that map
+    the file do not read the header, so their rows stay as they are.
+    """
+    try:
+        os.unlink(path)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    try:
+        fd = os.open(path, os.O_WRONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
+        try:
+            return os.pwrite(fd, bytes(len(_MAGIC)), 0) == len(_MAGIC)
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
 
 
 def _remove_stale_tmp(path: str) -> None:
@@ -251,12 +280,12 @@ def _read_header(fd: int) -> tuple[int, int, int, AnnLineage, dict[str, int]]:
     head = os.pread(fd, _HEADER.size + _HEADER_CRC.size, 0)
     if len(head) < _HEADER.size + _HEADER_CRC.size:
         raise ValueError("short_header")
-    magic, version, dim, rows, capacity, inode, sequence, *crc = _HEADER.unpack_from(head)
+    magic, version, dim, rows, capacity, inode, sequence, schema, *crc = _HEADER.unpack_from(head)
     if magic != _MAGIC or version != _VERSION:
         raise ValueError("format")
     if _HEADER_CRC.unpack_from(head, _HEADER.size)[0] != zlib.crc32(head[: _HEADER.size]):
         raise ValueError("header_crc")
-    return dim, rows, capacity, AnnLineage(inode, sequence), dict(zip(_REGIONS, crc, strict=True))
+    return dim, rows, capacity, AnnLineage(inode, sequence, schema), dict(zip(_REGIONS, crc, strict=True))
 
 
 def _region_crc(fd: int, offset: int, length: int) -> int:
