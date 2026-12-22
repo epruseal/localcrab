@@ -523,10 +523,10 @@ def _deletion_pending(sql: Any, pack_id: str) -> bool:
 def _delete_journal_exists(pack_id: str) -> bool:
     """Did ``delete_pack`` start on this pack and not end (#434)?
 
-    The five-file stores and PostgreSQL without version tables keep this
-    record in a file, and ``delete_pack(resume=True)`` later deletes all rows
-    of the pack. A single SQLite store uses ``_deletion_pending``. Any read
-    error except "no such file" propagates.
+    The five-file stores keep this record in a file, and
+    ``delete_pack(resume=True)`` later deletes all rows of the pack. A single
+    SQLite store uses ``_deletion_pending``. Any read error except "no such
+    file" propagates.
     """
     from opencrab.locking import lock_data_dir
     from opencrab.pack.delete_journal import journal_path
@@ -650,6 +650,18 @@ def begin_pack_creation(
     )
 
 
+def continues_creations(sql: Any) -> bool:
+    """Can a new request continue an unfinished creation in this registry (#939)?
+
+    True only for SQLite. Its registry is in the data directory of the write
+    lock, so under that lock no other creation is running. Processes with
+    different data directories can share a PostgreSQL registry, and the lock
+    does not cover them (#947). To continue there could publish a pack that
+    another live creation still fills.
+    """
+    return bool(getattr(sql, "_is_sqlite", False))
+
+
 def find_interrupted_creation(
     sql: Any,
     owner_id: str,
@@ -684,11 +696,11 @@ def find_interrupted_creation(
 
     The caller must hold the deployment write lock. Under that lock, a
     ``creating`` row belongs to an attempt that ended: every creation runs in
-    one ``dispatch_tool`` call that holds the same lock. The lock does not
-    span hosts (see ``_claim_pack_id``). When another host still loads the
-    pack, this call can make it ``ready`` first. The later writes of that host
-    are then refused and are in its response.
+    one ``dispatch_tool`` call that holds the same lock. Where that does not
+    hold, the result is always None (``continues_creations``).
     """
+    if not continues_creations(sql):
+        return None
     suffixed = re.compile(re.escape(pack_id) + r"-[0-9a-f]{8}")
     try:
         rows = [

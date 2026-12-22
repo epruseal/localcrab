@@ -49,8 +49,8 @@ MCP의 정상 종료 경로에는 저장소와 BM25 워커의 정리도 없었�
 | `ontology_record_versions` | 묶음 전체 | 온전히 되돌려진다. | 저장된 항목은 `unchanged`다. |
 | `pack_publish` | 등록부 갱신 하나 | 되돌려진다. | 같은 결과가 된다. |
 | `ontology_impact`, `ontology_lever_simulate` | 분석 기록 행 하나 | 되돌려진다. | 새로 분석한다. |
-| `pack_create` | 예약 행, 앵커, 내용 항목(`pack_ingest`와 같다), `ready` 전환 각각 | 팩이 `creating`으로 남는다. 앞 항목만 있어도 읽기에 보이지 않는다(#939). | 같은 요청이면 그 팩을 이어서 끝낸다. 내용이 다른 요청이면 다른 id의 새 팩이 만들어진다. |
-| `pack_ingest`의 `create_if_missing` | `pack_create`와 같다 | `pack_create`와 같다. | 같은 요청이면 그 팩을 이어서 끝낸다. 내용이 다르거나 회수가 `partial`로 낮춘 뒤면 없는 팩으로 거부된다. |
+| `pack_create` | 예약 행, 앵커, 내용 항목(`pack_ingest`와 같다), `ready` 전환 각각 | 팩이 `creating`으로 남는다. 앞 항목만 있어도 읽기에 보이지 않는다(#939). | 같은 요청이면 그 팩을 이어서 끝낸다. 내용이 다른 요청이거나 PostgreSQL이면 다른 id의 새 팩이 만들어진다. |
+| `pack_ingest`의 `create_if_missing` | `pack_create`와 같다 | `pack_create`와 같다. | 같은 요청이면 그 팩을 이어서 끝낸다. 내용이 다르거나, 회수가 `partial`로 낮춘 뒤거나, PostgreSQL이면 없는 팩으로 거부된다. |
 | `pack_fork` | 예약 행 뒤에 노드, 엣지, 원문, 벡터 단계별 | 복사하던 `creating` 팩이 남는다. 읽기에 보이지 않는다. | 이어지지 않고 새 팩을 만든다. 남은 행은 회수 경로가 `partial`로 낮춘다. |
 | `schema_pack_install`, `schema_pack_uninstall` | 파일 하나씩, 원자적이지 않다 | 일부 파일만 처리되거나 쓰던 파일이 잘릴 수 있다. | 나머지가 처리된다. 잘린 파일은 지운 뒤 다시 설치한다. |
 | 검색 시 BM25 대기 키 소진 | 묶음 하나 | 되돌려지고 키는 대기 상태로 남는다. | 다음 검색이나 쓰기가 처리한다. |
@@ -59,7 +59,7 @@ MCP의 정상 종료 경로에는 저장소와 BM25 워커의 정리도 없었�
 
 `pack_create`의 응답을 받지 못했으면 다음과 같이 처리한다.
 
-1. 확인: 첫 호출이 끝난 뒤(서버가 다시 떴거나 호출이 더 돌 수 없을 때) `content_pack_list`에서 보낸 제목의 팩을 찾는다. 적재 중인 팩은 목록에 없다. 없으면 같은 요청을 그대로 다시 보낸다. 서버가 끊긴 팩을 이어서 끝내고 `resumed: true`로 답한다. 조건은 `docs/mcp-protocol-compat.md`의 "pack_create의 일부 저장과 끊긴 생성"에 있다.
+1. 확인: 첫 호출이 끝난 뒤(서버가 다시 떴거나 호출이 더 돌 수 없을 때) `content_pack_list`에서 보낸 제목의 팩을 찾는다. 적재 중인 팩은 목록에 없다. 없으면 같은 요청을 그대로 다시 보낸다. 서버가 끊긴 팩을 이어서 끝내고 `resumed: true`로 답한다. PostgreSQL은 잇지 않는다. 운영자가 끊긴 팩을 지운 뒤에 다시 보낸다. 조건은 `docs/mcp-protocol-compat.md`의 "pack_create의 일부 저장과 끊긴 생성"에 있다.
 2. 팩이 있으면 적재는 끝났고 응답만 잃은 것이다. 저장되지 않은 항목이 있었는지 확인한다. `ontology_list_nodes`와 `ontology_list_edges`에 그 `pack_id`를 주고 보낸 노드, 엣지와 비교한다. 저장 순서는 노드, 엣지, 원문이다. 원문은 노드 목록에서 공간이 `evidence`이고 id가 `<pack_id>:doc:`으로 시작하는 노드로 확인한다.
 3. 빠진 노드, 엣지, 원문이 있으면 그 `pack_id`로 `pack_ingest`에 보낸다. 이미 저장된 노드와 엣지는 내용이 같으면 그대로 남으므로 전부 다시 보내도 된다. 속성이 다르면 식별 충돌로 거부된다. 원문은 없을 때만 보낸다.
 4. 팩이 있을 때는 `pack_create`를 다시 부르지 않는다. 같은 제목의 새 팩이 만들어진다.

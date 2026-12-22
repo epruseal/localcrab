@@ -170,6 +170,16 @@ def _assert_not_continued(tool: str, result: dict) -> None:
         assert result["status"] == "ok", result
 
 
+def _assert_new_pack_beside_the_unfinished_one(tool: str, result: dict) -> None:
+    """The retry where no request continues a pack. ``p939`` keeps e939-0 and e939-1."""
+    if tool == "pack_ingest":
+        assert result == {"error": "pack not found; use pack_create first", "pack_id": "p939"}
+    else:
+        assert result["pack_id"].startswith("p939-") and "resumed" not in result, result
+        assert "error" in result, result
+        assert sorted(e[:6] for e in result["node_errors"]) == ["e939-0", "e939-1"], result
+
+
 def _assert_not_readable(env: Env, pack_id: str) -> None:
     assert pack_id not in readable_pack_ids(env.sql, ALICE)
     listed = env.call("content_pack_list", {})
@@ -593,6 +603,58 @@ class TestWhichPackARetryContinues:
         assert env.rows() == [("p939", "creating")]
 
 
+@pytest.mark.parametrize(("tool", "arguments"), TOOLS)
+class TestARegistryThatOtherDataDirectoriesCanShare:
+    """PostgreSQL. The write lock does not prove that the first creation ended (#947).
+
+    These tests only imitate the registry kind. The tests at the end of this file
+    use a real PostgreSQL.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _shared_registry(self, env):
+        # Only ``continues_creations`` sees this. SQLStore itself keeps its SQLite SQL.
+        class Shared:
+            _is_sqlite = False
+
+        from opencrab.pack import ownership
+
+        real = ownership.continues_creations
+        assert real(env.sql) is True and real(Shared) is False
+        with patch.object(ownership, "continues_creations", lambda _sql: real(Shared)):
+            yield
+
+    def test_an_unfinished_pack_is_not_continued(self, env, tool, arguments):
+        env.die_during(tool, arguments, "e939-2")
+        result = env.call(tool, {**arguments, "edges": []})
+        _assert_new_pack_beside_the_unfinished_one(tool, result)
+        assert dict(env.rows())["p939"] == "creating"
+        _assert_not_readable(env, "p939")
+
+    @pytest.mark.parametrize("stopped", ["load", "ready"])
+    def test_the_error_tells_the_way_out(self, env, tool, arguments, stopped):
+        target = {"load": "opencrab.mcp.tools.pack._ingest_into_pack",
+                  "ready": "opencrab.pack.ownership.mark_pack_ready"}[stopped]
+        with patch(target, side_effect=RuntimeError("secret-939")):
+            result = env.call(tool, arguments)
+        assert (result["pack_id"], result["registry_status"]) == ("p939", "creating")
+        assert "delete_pack" in result["error"] and "same request" not in result["error"], result
+
+    @pytest.mark.parametrize("env", ["five"], indirect=True)
+    def test_after_the_delete_pack_create_stores_all_content(self, env, tool, arguments):
+        from opencrab.pack import load as pack_load
+        from tests._vec_helpers import build_vector_store
+
+        env.die_during(tool, arguments, "e939-2")
+        vec = build_vector_store("sqlite-vec", env.root, dim=32)
+        with principal_scope(ALICE):
+            pack_load.delete_pack("p939", env.graph, env.docs, vec, sql=env.sql)
+        vec.close()
+        # The row stays, so the new pack gets another id.
+        result = env.call("pack_create", {**CREATE, "edges": []})
+        assert result["status"] == "ok" and result["pack_id"].startswith("p939-"), result
+
+
 def _while_loading(env: Env, tool: str, arguments: dict, other) -> tuple[dict, object]:
     """Run ``other`` in a second thread while the first call loads its content.
 
@@ -965,7 +1027,7 @@ def postgres(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("tool", "arguments"), TOOLS)
-def test_postgresql_keeps_and_continues_an_interrupted_pack(postgres, tool, arguments):
+def test_postgresql_keeps_an_interrupted_pack_unread_and_does_not_continue_it(postgres, tool, arguments):
     env = postgres
     with pytest.raises(ProcessDied):
         _dispatch(env, tool, arguments, die_at="e939-2")
@@ -973,17 +1035,32 @@ def test_postgresql_keeps_and_continues_an_interrupted_pack(postgres, tool, argu
     assert "p939" not in readable_pack_ids(env.sql, env.principal)
     assert env.graph.count_exported_nodes_scoped(["p939"]) == 3
 
-    other = _dispatch(env, tool, {**arguments, "nodes": NODES[1:], "edges": []})
-    assert "resumed" not in other
+    result = _dispatch(env, tool, {**arguments, "edges": []})
+    _assert_new_pack_beside_the_unfinished_one(tool, result)
     assert get_pack(env.sql, "p939")["status"] == "creating"
+    assert "p939" not in readable_pack_ids(env.sql, env.principal)
+    assert env.graph.count_exported_nodes_scoped(["p939"]) == 3
 
-    if tool == "pack_ingest":
+
+def test_postgresql_creates_the_content_again_after_the_delete(postgres):
+    """The way that the documents and the tool text give for PostgreSQL."""
+    from opencrab.pack import load as pack_load
+
+    env = postgres
+    with pytest.raises(ProcessDied):
+        _dispatch(env, "pack_create", CREATE, die_at="e939-2")
+    with principal_scope(env.principal):
+        pack_load.delete_pack("p939", env.graph, env.docs, env.vec, sql=env.sql)
+    assert env.graph.count_exported_nodes_scoped(["p939"]) == 0
+    result = _dispatch(env, "pack_create", {**CREATE, "edges": []})
+    assert result["status"] == "ok" and "resumed" not in result, result
+    assert get_pack(env.sql, result["pack_id"])["status"] == "ready"
+
+
+@pytest.mark.parametrize(("tool", "arguments"), TOOLS)
+def test_postgresql_reports_a_failed_ready_update_with_the_way_out(postgres, tool, arguments):
+    env = postgres
+    with patch("opencrab.pack.ownership.mark_pack_ready", side_effect=RuntimeError("locked")):
         result = _dispatch(env, tool, arguments)
-        assert (result["status"], result["resumed"]) == ("ok", True), result
-        assert env.graph.count_exported_nodes_scoped(["p939"]) == len(NODES) + 2
-    else:
-        # The other creation now owns the later node ids, so this pack reports them.
-        result = _dispatch(env, tool, arguments)
-        assert (result["pack_id"], result["resumed"]) == ("p939", True), result
-        assert "error" in result and result["node_errors"]
-    assert get_pack(env.sql, "p939")["status"] == "ready"
+    assert (result["pack_id"], result["registry_status"]) == ("p939", "creating"), result
+    assert "delete_pack" in result["error"] and "same request" not in result["error"], result

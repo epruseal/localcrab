@@ -450,8 +450,8 @@ def repair_incomplete_packs(
     creation writes its graph anchor first and its content after it, so the
     anchor does not prove that the content is complete. Only the creating call
     promotes its own row. A ``creating`` row of ``pack_create`` or
-    ``pack_ingest(create_if_missing=True)`` continues when its owner sends the
-    same request again (``ownership.find_interrupted_creation``). This pass
+    ``pack_ingest(create_if_missing=True)`` in SQLite continues when its owner
+    sends the same request again (``ownership.find_interrupted_creation``). This pass
     ends that possibility: a ``partial`` row does not continue.
 
     **The per-row lock window is a function, not a block (#231).** What
@@ -611,6 +611,7 @@ def repair_incomplete_packs(
         PACK_STATUS_CREATING,
         PACK_STATUS_PARTIAL,
         PACK_STATUS_READY,
+        continues_creations,
         get_pack,
         list_incomplete_packs,
         mark_pack_partial,
@@ -766,15 +767,16 @@ def repair_incomplete_packs(
                 # advertise something that could never happen -- and in apply mode
                 # the operator would get `applied: false` after being told the
                 # opposite. A `creating` target is not a near-miss to nudge along
-                # either: its owner can still continue it with the same request
-                # (#939), and `--promote` is for rows that nobody continues.
+                # either: in SQLite its owner can still continue it with the same
+                # request (#939), and `--promote` is for rows that nobody continues.
                 promote_result["action"] = "rejected (not a partial pack)"
                 promote_result["reason"] = (
                     f"--promote only promotes a {PACK_STATUS_PARTIAL!r} row; this "
                     f"one is {target['status']!r}"
                     + (
-                        " -- its owner can continue it with the same creation "
-                        "request, or this pass can demote it first"
+                        (" -- its owner can continue it with the same creation "
+                         "request, or this pass can demote it first"
+                         if continues_creations(sql) else " -- this pass can demote it first")
                         if target["status"] == PACK_STATUS_CREATING
                         else ""
                     )

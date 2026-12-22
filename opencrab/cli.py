@@ -1834,8 +1834,8 @@ def packs_repair_registry(
     Never deletes a registry row (#170, design v4 §3.0). A stale
     ``creating`` row is demoted to ``partial``, or left alone when the graph
     store cannot be asked (a fork's row is demoted without that check). It is never promoted: its graph anchor does not
-    prove that its content is complete (#939). Until then its owner can
-    continue it with the same ``pack_create`` or ``pack_ingest`` request.
+    prove that its content is complete (#939). Until then, in SQLite, its owner
+    can continue it with the same ``pack_create`` or ``pack_ingest`` request.
     ``partial`` rows get no automatic action -- only ``--promote PACK_ID``
     can move one, exactly one at a time, and only when its graph anchor is
     confirmed present. See ``opencrab.pack.lifecycle.repair_incomplete_packs`` for the

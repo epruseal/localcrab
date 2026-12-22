@@ -1416,7 +1416,7 @@ def _write_reserved_anchor(
             if resumed:
                 return _pack_error(
                     ctx, slug, subject_id,
-                    f"{write_detail}. {probe_detail}. {_CONTINUE_HINT}",
+                    f"{write_detail}. {probe_detail}. {_unfinished_hint(ctx)}",
                 ), []
             try:
                 mark_pack_partial(ctx["sql"], slug, subject_id)
@@ -1453,8 +1453,8 @@ def _promote_loaded_pack(
 
     This is the last step of ``_load_reserved_pack``. The function returns
     None when the row is ``ready``, and else the error response. It leaves the
-    row ``creating`` when the promotion outcome is unknown. The same request
-    then continues the pack.
+    row ``creating`` when the promotion outcome is unknown. In SQLite, the same
+    request then continues the pack.
     """
     from opencrab.mcp.tools import _clean_str
     from opencrab.pack.lifecycle import PROBE_PRESENT, probe_anchor
@@ -1507,7 +1507,7 @@ def _promote_loaded_pack(
                 f"could not read the registry row of pack '{slug}' after its content "
                 f"load ({type(exc).__name__}), so it is unknown if the pack is ready. "
                 "Call content_pack_list first. If it lists the pack, do not send this request "
-                "again. If it does not, send the same request again to continue the pack.",
+                f"again. If it does not: {_unfinished_hint(ctx)}",
             )
 
         if row is None:
@@ -1563,7 +1563,7 @@ def _promote_loaded_pack(
                     f"pack '{slug}'s registry row was missing after its content load "
                     f"(not caused by this call -- see #170 design v4 §3.5); "
                     + (
-                        f"re-registered as unfinished. {_CONTINUE_HINT}"
+                        f"re-registered as unfinished. {_unfinished_hint(ctx)}"
                         if reregistered
                         # "not confirmed to land" rather than "did not
                         # land": one of the two causes is a raised insert,
@@ -1604,8 +1604,8 @@ def _promote_loaded_pack(
             #
             # 'creating' and ours is the state mark_pack_ready's own WHERE
             # matches, so it cannot be a rejection: the attempt above raised
-            # before landing. The content is loaded, and the same request
-            # continues the row (#939). Demoting it here would close that way:
+            # before landing. The content is loaded, and in SQLite the same
+            # request continues the row (#939). Demoting it here would close that way:
             # a 'partial' row waits for an operator.
             #
             # 'partial' means some other actor -- a repair-pass demotion, an
@@ -1615,7 +1615,7 @@ def _promote_loaded_pack(
             if row["status"] == PACK_STATUS_CREATING:
                 detail = (
                     "could not be marked ready (the registry write did not go through). "
-                    + _CONTINUE_HINT
+                    + _unfinished_hint(ctx)
                 )
             else:
                 detail = (
@@ -1630,10 +1630,17 @@ def _promote_loaded_pack(
     return None
 
 
-#: What the owner of an unfinished pack can do (#939).
-_CONTINUE_HINT = (
-    "The pack is unfinished and no read shows it. Send the same request again to continue it."
-)
+def _unfinished_hint(ctx: dict[str, Any]) -> str:
+    """What the owner of an unfinished (``creating``) pack can do (#939)."""
+    from opencrab.pack.ownership import continues_creations
+
+    if continues_creations(ctx["sql"]):
+        return "The pack is unfinished and no read shows it. Send the same request again to continue it."
+    return (
+        "The pack is unfinished, no read shows it, and this server cannot continue it. Its stored items "
+        "keep their ids. First an operator must remove it with delete_pack. Then send the content again "
+        "with pack_create, which can assign another pack_id."
+    )
 
 
 #: What the owner can do when the anchor write failed, before any content write (#939).
@@ -1751,7 +1758,7 @@ def _load_reserved_pack(
     Items that failed do not keep the pack from ``ready``: the response names
     them, and the owner sends them again with ``pack_ingest``, which needs a
     ``ready`` pack. An exception out of ``load`` gives no such list, so the
-    row stays ``creating`` and the same request continues it.
+    row stays ``creating``, and in SQLite the same request continues it.
 
     Returns ``(error, ingest_result, anchor_optional_failures)``. When
     ``error`` is not None, it is the response to return unchanged.
@@ -1776,7 +1783,7 @@ def _load_reserved_pack(
         )
         # Another actor can have moved the row. Then the same request does not continue it.
         if error["registry_status"] == PACK_STATUS_CREATING:
-            error["error"] += f" {_CONTINUE_HINT}"
+            error["error"] += f" {_unfinished_hint(ctx)}"
         return error, {}, []
     error = _promote_loaded_pack(
         ctx, slug, subject_id, title, description, tool_name=tool_name,
@@ -1806,6 +1813,8 @@ def _load_reserved_pack(
             "send the same request again: the server continues your unfinished pack and returns resumed=true. "
             "It continues a pack only when the title, description and pack_id are the same and the request "
             "contains all items already stored. Otherwise it creates another pack. "
+            "A server on PostgreSQL never continues an unfinished pack. Its stored items keep their ids, so an "
+            "operator must remove it before you send the request again. "
             "An operator can remove an unfinished pack with delete_pack. "
             "If the response has an error and registry_status ready, the pack exists but some content was not "
             "stored: send only the failed items to pack_ingest.\n\n"
@@ -1912,9 +1921,10 @@ def pack_create(
     failure demotes instead.
 
     A process that ends before that promotion leaves a ``creating`` row, which
-    no read path shows. The same request from the same owner then continues
-    that pack and adds ``resumed: True`` to the response
-    (``ownership.find_interrupted_creation``).
+    no read path shows. In SQLite, the same request from the same owner then
+    continues that pack and adds ``resumed: True`` to the response
+    (``ownership.find_interrupted_creation``). In PostgreSQL, the row stays
+    until an operator deletes it (``ownership.continues_creations``).
 
     An optional store (docs or vector) that rejected the anchor, or individual
     nodes/edges that fail during the ingest below, do not keep the row from
@@ -2093,9 +2103,12 @@ def pack_create(
             "If a creation of your pack with that id ended before it finished, send the same request again. "
             "The server continues the pack when the request contains all items already stored. "
             "It keeps the title of the pack and returns created=true and resumed=true. "
+            "A server on PostgreSQL never continues an unfinished pack: an operator must remove it with "
+            "delete_pack, and then you create the content again with pack_create. "
             "In the other cases the server creates no pack, writes nothing, and gives the same response "
             "as a call without the flag. These cases are a pack of another owner, "
-            "a pack of yours in registry status partial, an unfinished pack of yours with other items, "
+            "a pack of yours in registry status partial, an unfinished pack of yours that the server does "
+            "not continue, "
             "an unfinished fork, "
             "a pack of another owner under deletion, an id that leftover graph content still uses, "
             "an invalid pack_id, and a missing pack with no valid content. "
@@ -2125,7 +2138,7 @@ def pack_create(
                         "the call reaches the ingest. "
                         "The server creates nothing and gives the same response as without the flag for: "
                         "a pack of another owner, a pack of yours in registry status partial, an unfinished "
-                        "pack of yours with items that are not in the request, an unfinished "
+                        "pack of yours with items that are not in the request or on PostgreSQL, an unfinished "
                         "fork, a pack of another owner "
                         "under deletion, an id that leftover graph content still uses, an invalid pack_id, "
                         "and a missing pack with no valid content. "
@@ -2140,8 +2153,9 @@ def pack_create(
                         "When the row is the one this call wrote, the call continues and can succeed. "
                         "Otherwise the response is 'pack registration failed'. "
                         "If creation stops after the reservation, the error response names pack_id and "
-                        "registry_status. No read shows such a pack. In registry_status creating, send the same "
-                        "request again to continue it. In registry_status partial, an operator must remove it "
+                        "registry_status. No read shows such a pack. In registry_status creating, the error tells "
+                        "if the same request continues it or an operator must remove it with delete_pack. "
+                        "In registry_status partial, an operator must remove it "
                         "with delete_pack or promote it with 'packs repair-registry --promote'."
                     ),
                 },
@@ -2452,7 +2466,7 @@ def _create_and_ingest(
     - the content fails ``_creatable_content``;
     - the id fails the ``pack_create`` explicit-id format check;
     - the registry has a row under the id, or the registry read fails. The one
-      exception is the caller's own ``creating`` row that no fork reserved and
+      exception is, in SQLite, the caller's own ``creating`` row that no fork reserved and
       that holds only content of this request: an earlier creation ended
       before it finished, and this call continues it with the title and
       description of the row (#939);
