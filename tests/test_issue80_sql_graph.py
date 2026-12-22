@@ -503,21 +503,32 @@ def test_neo4j_runtime_identity_and_provenance() -> None:
 def test_neo4j_runtime_has_pack_rows() -> None:
     """#776: a node tag, an edge tag and a number tag, against a real server."""
     run = uuid.uuid4().hex
+    number = uuid.uuid4().int % 10**14 + 1
+    a, b = f"issue776-{run}-a", f"issue776-{run}-b"
     with _neo4j_runtime() as store:
-        a, b = f"issue776-{run}-a", f"issue776-{run}-b"
-        store.upsert_node("Person", a, {"name": "a", "pack_id": f"n{run}"}, "subject")
-        store.upsert_node("Person", b, {"name": "b"}, "subject")
-        store.upsert_edge("Person", a, "knows", "Person", b, {"pack_id": f"e{run}"})
-        assert store.has_pack_rows(f"n{run}") is True
-        assert store.has_pack_rows(f"e{run}") is True
-        assert store.has_pack_rows(f"x{run}") is False
+        try:
+            store.upsert_node("Person", a, {"name": "a", "pack_id": f"{number}.1"}, "subject")
+            store.upsert_node("Person", b, {"name": "b"}, "subject")
+            store.upsert_edge("Person", a, "knows", "Person", b, {"pack_id": f"e{run}"})
+            assert store.has_pack_rows(f"{number}.1") is True
+            assert store.has_pack_rows(f"{number}.10") is False  # a text tag is not a number
+            assert store.has_pack_rows(f"e{run}") is True
+            assert store.has_pack_rows(f"x{run}") is False
 
-        number = uuid.uuid4().int % 10**15 + 1
-        assert store.has_pack_rows(str(number)) is False
-        with store._session() as session:
-            session.run("MATCH (n:OpenCrabNode {id: $id}) SET n.pack_id = $tag", id=b, tag=number).consume()
-        assert store.has_pack_rows(str(number)) is True
-        assert store.has_pack_rows(f"0{number}") is True  # compared by value
+            assert store.has_pack_rows(str(number)) is False
+            with store._session() as session:
+                session.run("MATCH (n:OpenCrabNode {id: $id}) SET n.pack_id = $tag", id=b, tag=number).consume()
+            assert store.has_pack_rows(str(number)) is True
+            # A number tag compares by value. This also reports a free id as in use.
+            assert store.has_pack_rows(f"0{number}") is True
+        finally:
+            # The direct write makes the stored digest wrong. A store that opens
+            # with such a node refuses each write, so remove both nodes here.
+            with store._session() as session:
+                session.run("MATCH (n:OpenCrabNode) WHERE n.node_id IN $ids DETACH DELETE n", ids=[a, b]).consume()
+    with _neo4j_runtime() as store:
+        assert store.schema_state == "target"
+        assert store.get_node_by_id(a) is None and store.get_node_by_id(b) is None
 
 
 def test_neo4j_runtime_concurrent_cas_uses_capability_factory() -> None:
