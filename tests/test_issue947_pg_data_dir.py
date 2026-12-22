@@ -138,7 +138,7 @@ DIRECT = {
     "partial": lambda e: ownership.mark_pack_partial(e.sql, PACK, owner(e)),
     "promote": lambda e: ownership.promote_partial_pack(e.sql, PACK, owner(e)),
     "delete row": lambda e: ownership.delete_pack_row(e.sql, PACK, owner(e)),
-    "visibility": lambda e: ownership.set_visibility(e.sql, e.principal, PACK, "public"),
+    "visibility": lambda e: ownership.set_visibility(e.sql, e.principal, PACK, "public-read"),
     "load_nodes": in_scope(lambda e: load.load_nodes(PACK, jsonl(e.b / "n.jsonl", ROW), builder(e), {})),
     "load_edges": in_scope(lambda e: load.load_edges(PACK, jsonl(e.b / "e.jsonl"), builder(e), {})),
     "load_chunks": in_scope(lambda e: load.load_chunks(
@@ -198,7 +198,7 @@ def test_reads_and_audit_rows_need_no_directory(env):
     first_pack(env)
     use(env, env.b)
     assert [p["pack_id"] for p in call(env, "content_pack_list")["packs"] if p["pack_id"] == PACK] == [PACK]
-    assert env.graph.get_node("e-1") is not None
+    assert env.graph.get_node("Entity", "e-1") is not None
     env.docs.log_event("query", None, {"q": "y"})
     assert env.q("SELECT count(*) FROM audit_log WHERE event_type = 'query'") == [(2,)]
     assert not (env.b / ID_FILE).exists()
