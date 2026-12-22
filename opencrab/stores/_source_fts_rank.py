@@ -354,6 +354,7 @@ class _RowBuilder:
         self.packs = packs
         # Typed arrays keep the peak of a full build low: 33 bytes per row, no objects.
         self._columns = tuple(array(code) for code in "qdqbq")
+        self._append = tuple(column.append for column in self._columns)
 
     def add(self, rowid: int, sid: bytes | None, pack: int | None, sz: bytes | None) -> None:
         """Add one content row. ``pack`` is ``None`` when the row has no source."""
@@ -361,10 +362,13 @@ class _RowBuilder:
             if pack is None:
                 return  # The averages record does not count this row either.
             raise RuntimeError("source FTS docsize row missing")
-        for column, value in zip(self._columns, (
-                rowid, size_total(sz), -1 if pack is None else pack,
-                sid is not None and sid.startswith(_REVISION_BYTES), _source_hash(sid)), strict=True):
-            column.append(value)
+        # One call per column. A loop over the columns makes a full build a fifth slower.
+        rowids, lengths, index, revision, source = self._append
+        rowids(rowid)
+        lengths(size_total(sz))
+        index(-1 if pack is None else pack)
+        revision(sid is not None and sid.startswith(_REVISION_BYTES))
+        source(_source_hash(sid))
 
     def columns(self) -> tuple[np.ndarray, ...]:
         return tuple(np.array(column, dtype=dtype) for column, dtype in
