@@ -13,6 +13,7 @@ Commands:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import shutil
@@ -1976,20 +1977,62 @@ def packs_bm25_index() -> None:
     """Manage the persisted node BM25 index (#541, docs/issue-541-db-bm25.md)."""
 
 
-def _node_index_doc_store():
+_SINGLE_INDEX_HINT = (
+    "Stop the services, then run `opencrab packs bm25-index rebuild --yes` with the environment of the services."
+)
+
+
+@contextlib.contextmanager
+def _node_index_errors():
+    """색인 명령의 예외를 JSON 오류와 종료 코드 1로 바꾼다(#942)."""
+    from opencrab.observability.db_errors import log_safe_text
+
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 -- report and fail
+        console.print_json(json.dumps({"error": log_safe_text(exc)}, ensure_ascii=False))
+        raise SystemExit(1) from exc
+
+
+def _single_index_mode() -> bool:
     from opencrab.config import get_settings
 
-    docs = _make_stores(get_settings(), doc=True).doc
+    return bool(get_settings().single_sqlite_file)
+
+
+def _refuse_on_single_index(command: str) -> None:
+    """단일 DB는 작업 단위 밖의 쓰기를 거부하고, 이 명령들은 색인이 없는 중간 상태를 만든다."""
+    if _single_index_mode():
+        console.print_json(json.dumps({
+            "error": f"`bm25-index {command}` does not support the single SQLite file.",
+            "hint": _SINGLE_INDEX_HINT,
+        }))
+        raise SystemExit(1)
+
+
+def _node_index_doc_store():
+    from opencrab.config import get_settings
+    from opencrab.stores.factory import make_doc_store
+
+    if _single_index_mode():
+        # 보통의 열기는 없어진 ``doc_nodes``를 빈 표로 만들어 원본 유실을 가린다.
+        docs = make_doc_store(get_settings(), create=False)
+    else:
+        docs = _make_stores(get_settings(), doc=True).doc
     if not getattr(docs, "available", False):
         console.print("[red]Doc store unavailable.[/red]")
         raise SystemExit(1)
     if getattr(docs, "supports_node_bm25", False) is not True:
-        console.print_json(json.dumps({"state": "unsupported"}))
+        report = {"state": "unsupported"}
+        if _single_index_mode():
+            report["hint"] = _SINGLE_INDEX_HINT
+        console.print_json(json.dumps(report))
         raise SystemExit(1)
     return docs
 
 
 @packs_bm25_index.command("status")
+@_node_index_errors()
 def packs_bm25_index_status() -> None:
     """Print the index state, pending count, document count and cursor."""
     docs = _node_index_doc_store()
@@ -2002,10 +2045,12 @@ def packs_bm25_index_status() -> None:
     "--max-seconds", type=float, default=None,
     help="Stop after this many seconds; run again to resume.",
 )
+@_node_index_errors()
 def packs_bm25_index_backfill(batch: int, max_seconds: float | None) -> None:
     """Index existing rows step by step; resumable. Ends in state ready."""
     import time as _time
 
+    _refuse_on_single_index("backfill")
     docs = _node_index_doc_store()
     started = _time.monotonic()
     processed = 0
@@ -2035,6 +2080,7 @@ def packs_bm25_index_backfill(batch: int, max_seconds: float | None) -> None:
 
 
 @packs_bm25_index.command("verify")
+@_node_index_errors()
 def packs_bm25_index_verify() -> None:
     """Compare the index with doc_nodes in one snapshot; non-zero exit on mismatch."""
     docs = _node_index_doc_store()
@@ -2044,13 +2090,45 @@ def packs_bm25_index_verify() -> None:
         raise SystemExit(1)
 
 
+@packs_bm25_index.command("rebuild")
+@click.option("--yes", is_flag=True, help="Confirm the rebuild.")
+@_node_index_errors()
+def packs_bm25_index_rebuild(yes: bool) -> None:
+    """Drop and refill the index of the single SQLite file in one transaction.
+
+    Stop the services first. An interruption before the commit keeps the old index.
+    """
+    from opencrab.config import get_settings
+    from opencrab.stores.factory import make_doc_store
+
+    if not yes:
+        console.print("[red]Refusing to rebuild without --yes.[/red]")
+        raise SystemExit(1)
+    settings = get_settings()
+    if not settings.single_sqlite_file:
+        # 다른 배치의 저장소는 여는 것만으로 색인을 비울 수 있으므로 열지 않는다.
+        console.print_json(json.dumps({
+            "state": "unsupported",
+            "hint": "With local SQLite files, run `bm25-index drop --yes` and then `bm25-index backfill`.",
+        }))
+        raise SystemExit(1)
+    docs = make_doc_store(settings, create=False)
+    try:
+        status = docs.node_bm25_rebuild()
+    finally:
+        docs.close()
+    console.print_json(json.dumps(status, ensure_ascii=False, default=str))
+
+
 @packs_bm25_index.command("drop")
 @click.option("--yes", is_flag=True, help="Confirm the removal.")
+@_node_index_errors()
 def packs_bm25_index_drop(yes: bool) -> None:
     """Remove the index triggers and objects. Stop the services first."""
     if not yes:
         console.print("[red]Refusing to drop without --yes.[/red]")
         raise SystemExit(1)
+    _refuse_on_single_index("drop")
     docs = _node_index_doc_store()
     docs.node_bm25_drop()
     console.print_json(json.dumps({"dropped": True}))
