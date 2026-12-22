@@ -32,7 +32,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 ## legacy 경로 계약 (호환 계층)
 
-`initialize`/`notifications/initialized` handshake, `ping`, modern 표식이 없는 `tools/list`, `tools/call`, JSON-RPC 배치 전부 종전 그대로 동작한다. 응답 봉투도 바이트 호환이다(modern 필드를 섞지 않는다). 예외는 `pack_ingest`가 최상위 `status: "partial"`을 반환할 때다. 이 결과에는 outbox 재시도를 위해 `isError: true`를 추가한다. 기존 content receipt 필드는 그대로 두고 새 필드만 더한다. 이 결과의 `retryable`과 `reject_codes` 규칙은 아래 "pack_ingest partial 결과의 retryable 표"가 정한다. #136 의 변경은 정확히 하나였다: **initialize 가 미지 버전을 무검증 echo 하지 않는다.** 지원 legacy 버전은 그대로 echo, 버전 부재는 종전 fallback `2024-11-05`, 미지 및 modern 전용 버전은 서버가 서빙하는 최신 legacy(`2025-11-25`)를 제시하고 클라이언트가 진행 여부를 판단한다(legacy 협상 규칙).
+`initialize`/`notifications/initialized` handshake, `ping`, modern 표식이 없는 `tools/list`, `tools/call`, JSON-RPC 배치 전부 종전 그대로 동작한다. 응답 봉투도 바이트 호환이다(modern 필드를 섞지 않는다). 예외는 `tools/call`의 실패 결과다. 도구가 예외를 던지거나 최상위 `{"error": ...}`를 반환하면, 또는 `pack_ingest`가 최상위 `status: "partial"`을 반환하면 legacy 결과에도 `isError: true`를 더한다(#694, partial은 #446). 판정은 modern과 같은 함수 하나(`opencrab/mcp/server.py`의 `_tool_result_is_error`)가 한다. content는 그대로 두고 이 필드 하나만 더한다. 성공 결과에는 `isError` 키를 넣지 않는다. 활성 legacy 네 버전(2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25)의 공식 스키마는 모두 `CallToolResult`에 선택 필드 `isError`를 두고, 키가 없으면 false로 읽는다. 재현: `pytest tests/test_issue694_tools_call_is_error.py`. partial 결과의 `retryable`과 `reject_codes` 규칙은 아래 "pack_ingest partial 결과의 retryable 표"가 정한다. #136 의 변경은 정확히 하나였다: **initialize 가 미지 버전을 무검증 echo 하지 않는다.** 지원 legacy 버전은 그대로 echo, 버전 부재는 종전 fallback `2024-11-05`, 미지 및 modern 전용 버전은 서버가 서빙하는 최신 legacy(`2025-11-25`)를 제시하고 클라이언트가 진행 여부를 판단한다(legacy 협상 규칙).
 
 **`tools/call` 형상 검증(#251)**: legacy 도 modern 과 **같은** 공유 검증기(`validate_tools_call_params`)를 dispatch 이전에 통과한다 — 비문자열 `name`, truthy 비객체 `arguments`, 비객체 `params` 는 -32602 다. 전에는 이 형상들이 dispatch 안에서 터져 내부 TypeError 가 JSON-RPC **성공 봉투**에 실려 나가거나(-32601 로 갈리거나) -32603 이 됐다. 도구를 실행시키던 입력은 하나도 바뀌지 않았다. 남은 era 차이는 정확히 하나: legacy 는 present + **falsy** 비객체 `arguments`(`null`/`[]`/`0`/`0.0`/`false`/`""`)를 종전대로 `{}` 로 정규화해 **도구를 실행한다**(modern 은 -32602). 그 형상은 오늘 성공하는 호출이므로 D절 제거 시점까지 유지한다 — `docs/mcp-legacy-transition.md` §3.
 
@@ -40,7 +40,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 두 세대 모두 `dispatch_tool`이 도구 함수를 부르기 전에 인자 이름을 그 도구의 `inputSchema`와 대조한다. 이 대조는 권한 확인과 `tenant_id`/`subject_id` 거부 뒤, write.lock 획득 앞에서 한다. `properties`에 없는 이름이나 `required`에 있는데 빠진 이름이 있으면 도구 함수를 부르지 않는다.
 
-`id`가 있는 요청의 응답은 거부된 이름을 담은 최상위 `{"error": ...}` 도구 결과다. 스키마 밖 이름이 있으면 그 도구가 받는 이름도 함께 담는다. JSON-RPC 오류가 아니며, modern에서는 위 규칙대로 `isError`가 true다. 거부 기록은 WARNING 수준이고 호출자가 보낸 키 이름을 싣지 않으며 ERROR와 Traceback을 남기지 않는다.
+`id`가 있는 요청의 응답은 거부된 이름을 담은 최상위 `{"error": ...}` 도구 결과다. 스키마 밖 이름이 있으면 그 도구가 받는 이름도 함께 담는다. JSON-RPC 오류가 아니며, 두 세대 모두 위 규칙대로 `isError`가 true다. 거부 기록은 WARNING 수준이고 호출자가 보낸 키 이름을 싣지 않으며 ERROR와 Traceback을 남기지 않는다.
 
 값의 타입과 중첩 객체 안의 키는 대조하지 않는다. 도구 본문이 던진 예외는 종전대로 ERROR와 Traceback으로 기록한다. 대조의 전제인 스키마와 함수 시그니처의 일치는 레지스트리 계약 시험이 고정한다.
 

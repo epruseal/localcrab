@@ -13,8 +13,8 @@
 `--allow-remote` 없이 거부한다(토큰이 평문으로 나가지 않게 한다).
 
 mcp 형태는 `_meta` 없는 단순 `tools/call` 요청(레거시 경로)을 보낸다. 이 경로는 도구 오류를 HTTP 200에
-`{"error": ...}` 본문으로 돌려주고 `isError` 키를 넣지 않는다. 그래서 JSON-RPC `error` 봉투, 본문의 최상위
-`error` 키, `isError` 참을 모두 실패로 읽는다.
+`{"error": ...}` 본문과 `isError: true`로 돌려준다(#694). #694 이전 서버는 `isError` 키를 넣지 않았다. 그래서
+JSON-RPC `error` 봉투, 본문의 최상위 `error` 키, `isError` 참을 모두 실패로 읽는다.
 `ontology_query`는 billing 행을 더하고 `POST /api/query`는 질의 이벤트를 쓴다. 이 도구는 팩 데이터를 바꾸는
 호출을 보내지 않는다.
 mcp 형태는 `POST /mcp`로 `ontology_query`(토큰 있음, 없음)와 `content_pack_list`를 부른다.

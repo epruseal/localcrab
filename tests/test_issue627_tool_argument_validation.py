@@ -163,8 +163,7 @@ class TestNormal:
             )
         payload, is_error = _payload(response)
         assert payload == {"error": f"ontology_get_node failed ({exc_type.__name__})"}
-        if modern:
-            assert is_error is True
+        assert is_error is True
         logged = [
             r
             for r in caplog.records
@@ -188,8 +187,7 @@ class TestError:
         )
         payload, is_error = _payload(response)
         assert "from_type" in payload["error"]
-        if modern:
-            assert is_error is True
+        assert is_error is True
         assert _error_or_traceback_records(caplog) == []
         warnings = _registry_warnings(caplog)
         assert len(warnings) == 1
@@ -222,8 +220,7 @@ class TestError:
         response = server.handle_request(_call("ontology_get_node", {}, modern=modern))
         payload, is_error = _payload(response)
         assert "node_id" in payload["error"]
-        if modern:
-            assert is_error is True
+        assert is_error is True
         assert _error_or_traceback_records(caplog) == []
         assert len(_registry_warnings(caplog)) == 1
 
@@ -325,8 +322,7 @@ class TestEdge:
             )
         payload, is_error = _payload(response)
         assert "from_type" in payload["error"]
-        if modern:
-            assert is_error is True
+        assert is_error is True
         assert _error_or_traceback_records(caplog) == []
 
     def test_hidden_admin_tool_with_unexpected_argument_stays_unknown(self):
