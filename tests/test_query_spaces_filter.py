@@ -336,16 +336,16 @@ def test_fts_leg_pre_backfill_legacy_row_excluded_until_backfill(doc_store):
     # because no writer populated one yet at that point in time.
     doc_store.upsert_source(
         "src-untagged", "JASO M345 apple oil standard classification",
-        {"pack_id": "oil-standards-auto-moto", "node_id": "n-untagged"},
+        {"pack_id": "fluid-specs-demo-pack", "node_id": "n-untagged"},
     )
 
     unfiltered = doc_store.keyword_search(
-        "JASO M345", pack_ids=["oil-standards-auto-moto"], limit=10
+        "JASO M345", pack_ids=["fluid-specs-demo-pack"], limit=10
     )
     assert unfiltered, "unfiltered search must still find real, untagged legacy data"
 
     filtered = doc_store.keyword_search(
-        "JASO M345", pack_ids=["oil-standards-auto-moto"], spaces=["A"], limit=10
+        "JASO M345", pack_ids=["fluid-specs-demo-pack"], spaces=["A"], limit=10
     )
     assert filtered == [], (
         "documents the pre-backfill gap: untagged doc_sources rows are "
@@ -460,12 +460,12 @@ def test_hybrid_query_warns_about_fts_space_gap(hybrid):
 
     doc.upsert_source(
         "src-untagged", "JASO M345 apple oil standard classification",
-        {"pack_id": "oil-standards-auto-moto", "node_id": "n-untagged"},
+        {"pack_id": "fluid-specs-demo-pack", "node_id": "n-untagged"},
     )
 
     outcome = hq.query(
         "JASO M345 apple oil standard classification",
-        pack_ids=["oil-standards-auto-moto"], spaces=["A"], limit=10,
+        pack_ids=["fluid-specs-demo-pack"], spaces=["A"], limit=10,
     )
 
     assert "n-untagged" not in {r.node_id for r in outcome}

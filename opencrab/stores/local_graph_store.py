@@ -1,11 +1,11 @@
 """
 Local graph store — SQLite-backed graph for local-only mode.
 
-Adopter of ``_SqlGraphStoreBase`` (Stage 6b F3): the 17 shared graph-store
+Adopter of ``_SqlGraphStoreBase`` (Stage 6b F3): the 15 shared graph-store
 methods (upsert_node, get_node, lookup_node_type, delete_node, upsert_edge,
-run_cypher, find_neighbors, find_path, count_nodes, list_packs,
+find_neighbors, find_path, count_nodes, list_packs,
 find_by_relations, get_node_by_id, export_nodes, export_edges,
-upsert_nodes_batch, upsert_edges_batch, ensure_constraints) now live in
+upsert_nodes_batch, upsert_edges_batch) now live in
 ``_sql_graph_base.py``, parameterised by ``SQLITE``. This module supplies the
 SQLite-specific plumbing the base's adoption contract requires: connection
 hooks (via ``_SqliteConnMixin``) and lifecycle (``__init__``/``_init_db``/
@@ -68,7 +68,7 @@ _EDGE_PACK_INDEX_SQL = SQLITE.render_index(EDGE_PACK_INDEX).replace("IF NOT EXIS
 
 
 class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
-    """SQLite-backed graph store with the same interface as Neo4jStore."""
+    """SQLite-backed graph store."""
 
     _dialect = SQLITE
 
@@ -310,8 +310,7 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
         ``str.lower`` makes both sides of the comparison use the same
         Unicode-aware lowering -- matching what the OLD Python-only
         `keyword_search` did on both sides, and matching PG's already
-        locale-aware ``LOWER()`` / Kuzu's Python-side ``.lower()`` (search_nodes
-        never leaves Python there), so all three backends agree again.
+        locale-aware ``LOWER()``, so both backends agree again.
 
         ``str(s).lower()``, not bare ``s.lower()`` (issue #86 2nd verifier
         finding): a non-string property value (e.g. ``{"name": 12345}``) hit
@@ -320,9 +319,8 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
         ``search_nodes()`` for every node, not just the offending one. The
         builtin ``LOWER()`` it replaces silently coerces
         (``LOWER(123) = '123'``), and so do the OLD Python-only
-        `keyword_search` (``str(val).lower()``) and Kuzu's ``search_nodes``
-        (``str(props[f]).lower()``) -- ``str(s).lower()`` here matches all
-        three instead of introducing a 4th, stricter behaviour."""
+        `keyword_search` (``str(val).lower()``) -- ``str(s).lower()`` here
+        matches both instead of introducing a stricter behaviour."""
         conn.create_function("lower", 1, lambda s: None if s is None else str(s).lower())
 
     def _current_schema_state(self, conn: sqlite3.Connection) -> dict[str, Any] | None:

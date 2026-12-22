@@ -150,71 +150,43 @@ def _legacy_text(length: int) -> str:
 
 
 def _seed_row(stack, source_id: str, text: str, raw: Any = "absent") -> None:
-    """Store one row through the raw layer of its backend. ``raw`` is the helper state."""
+    """Store one row through the raw SQL layer. ``raw`` is the helper state."""
     meta = {"pack_id": _LP, "space": "evidence", "node_id": source_id}
-    backend = stack["backend"]
     docs = stack["docs"]
-    if backend == "local":
-        row = {"source_id": source_id, "text": text, "metadata": meta}
-        if raw != "absent":
-            row["source_integrity"] = raw
-        docs._save("sources", {source_id: row})
-    elif backend == "sql":
-        if raw == "absent":
-            docs._exec_write(
-                "INSERT INTO doc_sources VALUES (:sid, :text, :meta, '2026-01-01')",
-                {"sid": source_id, "text": text, "meta": json.dumps(meta)},
-            )
-        else:
-            docs.upsert_source(source_id, text, meta)
-            value = raw if isinstance(raw, str) or raw is None else json.dumps(raw)
-            docs._exec_write(
-                "UPDATE doc_source_integrity SET source_integrity=:value WHERE source_id=:sid",
-                {"value": value, "sid": source_id},
-            )
+    if raw == "absent":
+        docs._exec_write(
+            "INSERT INTO doc_sources VALUES (:sid, :text, :meta, '2026-01-01')",
+            {"sid": source_id, "text": text, "meta": json.dumps(meta)},
+        )
     else:
-        doc = {"source_id": source_id, "text": text, "metadata": meta}
-        if raw != "absent":
-            doc["source_integrity"] = raw
-        stack["harness"].doc = doc
+        docs.upsert_source(source_id, text, meta)
+        value = raw if isinstance(raw, str) or raw is None else json.dumps(raw)
+        docs._exec_write(
+            "UPDATE doc_source_integrity SET source_integrity=:value WHERE source_id=:sid",
+            {"value": value, "sid": source_id},
+        )
 
 
-LEGACY_CELLS = [
-    pytest.param("local", 4095, True, id="local-4095"),
-    pytest.param("local", 4096, False, id="local-4096"),
-    pytest.param("local", 4097, False, id="local-4097"),
-    pytest.param("sql", 4097, True, id="sql-4097"),
-    pytest.param("mongo", 4096, True, id="mongo-4096"),
-    pytest.param("mongo", 4097, True, id="mongo-4097"),
-]
-
-
-@pytest.mark.parametrize(("backend", "length", "allowed"), LEGACY_CELLS)
-def test_legacy_boundary_query_range(tmp_path, monkeypatch, backend, length, allowed):
-    """A helper-free legacy row follows the backend policy through direct read, state,
-    scoped read, the real query and the range handler. Mongo cells use a mocked collection."""
+@pytest.mark.parametrize("length", [4096, 4097])
+def test_legacy_boundary_query_range(tmp_path, monkeypatch, length):
+    """A helper-free legacy row reads as complete through direct read, state, scoped read, the real
+    query and the range handler, on both sides of the old 4096 character cut."""
     source_id, text = "legacy-row", _legacy_text(length)
-    stack = flow.build_stack(tmp_path, _LP, backend, document={"source_id": "placeholder", "text": "x"})
+    stack = flow.build_stack(tmp_path, _LP)
     try:
         _seed_row(stack, source_id, text)
         docs = stack["docs"]
         state = docs.read_source_state_exact(source_id)
-        assert state is not None and state.complete is allowed
+        assert state is not None and state.complete is True
         scoped = docs.get_source_scoped_exact(source_id, [_LP])
         assert scoped is not None and scoped["text"] == text
-        assert scoped["_source_classification"]["complete"] is allowed
+        assert scoped["_source_classification"]["complete"] is True
         assert docs.get_source_scoped_exact(source_id, ["other"]) is None
         item = flow.query_rows(stack, monkeypatch, _LP, {source_id: text})[source_id]
-        truncation = item["truncation"]
-        if allowed:
-            locator = truncation["source_locator"]
-            assert locator["source_id"] == source_id
-            chunk = flow.range_call(stack, locator, 64)
-            assert chunk["text"] == text[:64] and chunk["total_bytes"] == len(text.encode("utf-8"))
-        else:
-            assert truncation["full_text_unavailable"] is True
-            assert "source_locator" not in truncation and "full_text_tool" not in truncation
-            assert flow.range_call(stack, flow.hand_locator(_LP, source_id, text)) == {"error": "full_text_unavailable"}
+        locator = item["truncation"]["source_locator"]
+        assert locator["source_id"] == source_id
+        chunk = flow.range_call(stack, locator, 64)
+        assert chunk["text"] == text[:64] and chunk["total_bytes"] == len(text.encode("utf-8"))
     finally:
         flow.close_stack(stack)
 
@@ -223,26 +195,24 @@ def _complete_state(text: str) -> dict[str, Any]:
     return {"version": 1, "state": "complete", "text_digest": hashlib.sha256(text.encode("utf-8")).hexdigest()}
 
 
-BACKEND_CELLS = [
-    pytest.param("sql", None, "present_null", id="sql-present-null"),
-    pytest.param("sql", "{not json", "malformed", id="sql-malformed"),
-    pytest.param("sql", "UNSUPPORTED", "unsupported_version", id="sql-unsupported"),
-    pytest.param("mongo", None, "present_null", id="mongo-present-null"),
-    pytest.param("mongo", "EXTRA", "malformed", id="mongo-malformed"),
-    pytest.param("mongo", "UNSUPPORTED", "unsupported_version", id="mongo-unsupported"),
+RAW_STATE_CELLS = [
+    pytest.param(None, "present_null", id="present-null"),
+    pytest.param("{not json", "malformed", id="malformed"),
+    pytest.param("EXTRA", "malformed", id="extra-key"),
+    pytest.param("UNSUPPORTED", "unsupported_version", id="unsupported"),
 ]
 
 
-@pytest.mark.parametrize(("backend", "raw", "kind"), BACKEND_CELLS)
-def test_backend_reader_raw_state_query_range(tmp_path, monkeypatch, backend, raw, kind):
-    """Raw helper states must never read as complete. Each state goes through a real SQL reader or a mocked
-    Mongo reader, then through the real query and the range handler."""
+@pytest.mark.parametrize(("raw", "kind"), RAW_STATE_CELLS)
+def test_reader_raw_state_query_range(tmp_path, monkeypatch, raw, kind):
+    """Raw helper states must never read as complete. Each state goes through the real SQL reader, then
+    through the real query and the range handler."""
     source_id, text = "state-row", "state text " * 500
     if raw == "UNSUPPORTED":
         raw = {**_complete_state(text), "version": 2}
     elif raw == "EXTRA":
         raw = {**_complete_state(text), "extra": 1}
-    stack = flow.build_stack(tmp_path, _LP, backend, document={"source_id": "placeholder", "text": "x"})
+    stack = flow.build_stack(tmp_path, _LP)
     try:
         _seed_row(stack, source_id, text, raw=raw)
         docs = stack["docs"]

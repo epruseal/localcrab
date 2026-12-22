@@ -5,12 +5,12 @@
 1. [스토어 구조](#1-스토어-구조)
 2. [LocalSQLDocStore 선택 근거](#2-localsqldocstore-선택-근거)
 3. [DuckDB 검토 결과 — 기각](#3-duckdb-검토-결과--기각)
-4. [Kuzu(ladybug) 그래프 스토어 — 현황](#4-kuzuladybug-그래프-스토어--현황)
+4. [그래프 저장소](#4-그래프-저장소)
 5. [마이그레이션 절차](#5-마이그레이션-절차)
 6. [BM25 커버리지 경고](#6-bm25-커버리지-경고)
 7. [SQLite 버전 요구사항](#7-sqlite-버전-요구사항)
 8. [임베딩 백엔드 (EMBEDDING_BACKEND)](#8-임베딩-백엔드-embedding_backend)
-9. [그래프/문서 노드 키 집합 정합성 (#317)](#9-그래프문서-노드-키-집합-정합성-317)
+9. [그래프/문서 노드 키 집합 정합성 (#317, #404)](#9-그래프문서-노드-키-집합-정합성-317-404)
 10. [질의 결과의 동일 본문 접기 (#482)](#10-질의-결과의-동일-본문-접기-482)
 11. [질의 응답 크기 처리 (#511)](#11-질의-응답-크기-처리-511)
 12. [기존 읽기의 판본 행 제외 (#841)](#12-기존-읽기의-판본-행-제외-841)
@@ -22,24 +22,24 @@
 
 ## 1. 스토어 구조
 
-LocalCrab은 `STORAGE_MODE` 환경변수로 네 가지 백엔드를 선택한다: `local`(기본),
-`kuzu`(그래프 capability-negative, 나머지는 local과 동일), `docker`, `pg`(4스토어
-전부 PostgreSQL 통합).
+LocalCrab은 `STORAGE_MODE` 환경변수로 저장소 백엔드 둘 중 하나를 선택한다:
+`local`(기본, SQLite)과 `pg`(4스토어 전부 PostgreSQL 통합).
 
-| 스토어 역할 | local 모드 | kuzu 모드 | pg 모드 | docker 모드 |
-| --- | --- | --- | --- | --- |
-| 그래프 | `LocalGraphStore` (`graph.db`, SQLite) | `KuzuUnavailableGraphStore` (파일 미생성) | `PGGraphStore` (공유 SQLAlchemy 엔진) | `Neo4jStore` (`bolt://localhost:7687`) |
-| 문서 | `LocalSQLDocStore` (`doc_store.db`, SQLite) | `LocalSQLDocStore` (local과 동일) | `PgDocStore` (공유 엔진) | `MongoStore` (MongoDB) |
-| 벡터 | `SqliteVecStore` (`vectors.db`, 기본) / `ChromaStore` (PersistentClient, `chroma/`, 옵션) | local과 동일 | `PgVectorStore` (공유 엔진, HNSW) | `ChromaStore` (HttpClient) |
-| SQL | `SQLStore` (`opencrab.db`, SQLite) | `SQLStore` (local과 동일) | `SQLStore` (`POSTGRES_URL`, 공유 엔진) | `SQLStore` (PostgreSQL) |
+| 스토어 역할 | local 모드 | pg 모드 |
+| --- | --- | --- |
+| 그래프 | `LocalGraphStore` (`graph.db`, SQLite) | `PGGraphStore` (공유 SQLAlchemy 엔진) |
+| 문서 | `LocalSQLDocStore` (`doc_store.db`, SQLite) | `PgDocStore` (공유 엔진) |
+| 벡터 | `SqliteVecStore` (`vectors.db`, 기본) / `ChromaStore` (PersistentClient, `chroma/`, 옵션) | `PgVectorStore` (공유 엔진, HNSW) |
+| SQL | `SQLStore` (`opencrab.db`, SQLite) | `SQLStore` (`POSTGRES_URL`, 공유 엔진) |
 
-`kuzu` 모드는 `is_local=True`이며 문서·벡터·SQL 스토어만 local과 동일하게 선택된다.
-그래프는 `KuzuUnavailableGraphStore`를 반환한다. Ladybug의 트랜잭션 소유권과
-원자적 CAS를 검증하기 전까지 production constructor는 optional 패키지를 import
-하거나 경로를 만들지 않고 capability 예외를 낸다. qualification bundle은
-`python3 -m tests.kuzu_qualification`으로 읽기 전용 검사한다.
+2.0.0에서 `docker`(Neo4j, MongoDB, Chroma HTTP)와 `kuzu` 모드를 지웠다(#773). 두 값은
+설정 검증에서 이유와 대안을 담은 오류로 거부한다(`opencrab/config.py`의
+`_REMOVED_VALUES`). 값만 바꾼 배포가 빈 저장소로 뜨지 않도록 `make_graph_store`는
+`LOCAL_DATA_DIR`에 `graph.kuzu`가 있고 그래프가 비어 있으면 `UnmigratedDataError`로
+시작을 막는다(`opencrab/stores/_legacy_data.py`). 이관은
+[이관 문서 8절](./migrations.md#8-지운-백엔드에서-sqlite로)에 있다.
 
-`pg` 모드는 `is_local=False`(별도 분기 — `local`/`kuzu`의 SQLite 변형이 아니다).
+`pg` 모드는 `is_local=False`다.
 네 저장소는 factory가 `POSTGRES_URL`별로 만든 SQLAlchemy 엔진과 연결 풀을 공유한다(`_get_pg_engine`). 설치는 `pip install ".[pg]"`로 한다. 벡터 구성은 [pgvector 절](./vector-backends.md)을 참조한다.
 
 판본 표는 저장소를 열 때 만들지 않는다. [판본 설치](./migrations.md#12-postgresql-판본-설치와-복원)가 `public` 스키마에 기록선, 판본 표, 삭제 표식, 보호 트리거를 만든다. `record_clock` 한 행과 `record_tx` 순번 0 행이 있어야 한다. `versions verify`는 실제 표와 색인, 함수, 트리거를 기대 정의와 대조한다. 설치한 저장소에서는 공개 입구의 판본 쓰기, 판본 팩 fork, 시점 혼합 검색이 열린다(#882). 네 저장소가 같은 엔진과 스키마일 때만 판본 저장소로 본다. 두 백엔드의 판본 표 구성과 켜짐 판정은 [14절](#14-판본-저장-구조와-켜짐-판정-839882)에 모았다.
@@ -47,12 +47,8 @@ LocalCrab은 `STORAGE_MODE` 환경변수로 네 가지 백엔드를 선택한다
 **운영 권장 구성**: 기본은 `local` — 4스토어(graph/doc/sql/vector)를 SQLite 단일
 규율로 통일해 백업(디렉터리 1개 파일 복사)·정합성 관리 대상을 1개로 줄인다.
 실시간 동시 write(MCP 서빙 중 백그라운드 로더)가 확정 요구이거나 벡터가 수백만
-스케일이면 `docker` 4종 혼합이 아니라 **`pg` 모드(PostgreSQL 단일 통합)**로
-이행하는 편이 낫다. MVCC로 리더가 라이터를 막지 않고 그래프, 벡터, 문서, 등록부가 단일
-커넥션 풀을 공유한다. `docker` 모드는 Neo4j/MongoDB/PostgreSQL/Chroma 4종 외부
-서비스를 각각 백업·버전관리·정합성 관리해야 하는데, SaaS 규모(다중 테넌트,
-조직 단위 격리, 팀별 별도 인프라 요구)가 아니면 이 관리 비용이 Neo4j/Mongo
-개별 이점을 상회한다.
+스케일이면 **`pg` 모드(PostgreSQL 단일 통합)**로 이행한다. MVCC로 리더가 라이터를
+막지 않고 그래프, 벡터, 문서, 등록부가 단일 커넥션 풀을 공유한다.
 
 벡터 백엔드는 `VECTOR_BACKEND`(미설정 시 `STORAGE_MODE`·`EMBEDDING_BACKEND` 조건부 결정)로 선택한다. 상세 규칙·매트릭스는 §8과 `docs/vector-backends.md` 참고.
 
@@ -63,14 +59,12 @@ _get_pg_engine(url)   # pg 모드에서 그래프, 벡터, 문서, 등록부가 
 
 make_graph_store(settings)
     STORAGE_MODE=pg   → PGGraphStore(_get_pg_engine(POSTGRES_URL))
-    STORAGE_MODE=kuzu → KuzuUnavailableGraphStore()  # graph capability-negative
-    is_local          → LocalGraphStore(db_path="<LOCAL_DATA_DIR>/graph.db")
-    else              → Neo4jStore(uri=NEO4J_URI, ...)
+    else              → LocalGraphStore(db_path="<LOCAL_DATA_DIR>/graph.db")
+    # 지운 백엔드의 데이터만 남은 폴더이면 UnmigratedDataError
 
 make_doc_store(settings)
     is_local            → LocalSQLDocStore(db_path="<LOCAL_DATA_DIR>/doc_store.db")
-    STORAGE_MODE=pg     → PgDocStore(_get_pg_engine(POSTGRES_URL))
-    else                → MongoStore(uri=MONGODB_URI, db_name=MONGODB_DB)
+    else                → PgDocStore(_get_pg_engine(POSTGRES_URL))
 
 make_vector_store(settings)
     VECTOR_BACKEND(명시 또는 조건부 기본, STORAGE_MODE=pg → "pgvector") 로 분기:
@@ -82,7 +76,6 @@ make_vector_store(settings)
 
 make_sql_store(settings)
     STORAGE_MODE=pg      SQLStore(url=POSTGRES_URL, engine=_get_pg_engine(POSTGRES_URL))
-    STORAGE_MODE=docker  SQLStore(url=POSTGRES_URL)  # 자체 엔진
     else                 SQLStore(url="sqlite:///<LOCAL_DATA_DIR>/opencrab.db")
 ```
 
@@ -133,7 +126,7 @@ stdio 분기, `opencrab.mcp.server.main`, HTTP lifespan)는 이 예외로 기동
 SQLite 문서 저장소는 첫 원문 저장이 원문 변경 기록 `doc_source_changes`와 트리거 셋을 만든다(#955).
 키워드 검색은 이 기록으로 원문 FTS 행 지도의 바뀐 행만 고친다. 단일 SQLite의 쓰기 검사는 정의가
 정확히 같은 트리거만 받는다. 동작은 [원문 FTS 문서](issue-814-fts-scope-stats.md), 되돌리는 절차는
-[이관 문서 14절](migrations.md#14-원문-변경-기록과-옛-코드로-되돌리기)에 있다. 재현 명령:
+[이관 문서 15절](migrations.md#15-원문-변경-기록과-옛-코드로-되돌리기)에 있다. 재현 명령:
 `pytest tests/test_issue955_source_change_log.py tests/test_issue955_fts_row_map.py`.
 
 MCP 쓰기 도구는 컨텍스트 초기화 잠금을 `write.lock`보다 먼저 얻는다(#684).
@@ -148,7 +141,7 @@ handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽�
 
 ### 문제: JSON 파일의 O(N) 전체 로드
 
-`LocalDocStore`는 모든 읽기·쓰기에서 JSON 파일 전체를 메모리에 올린다.
+옛 JSON 문서 저장소(`LocalDocStore`, 2.0.0에서 제거)는 모든 읽기·쓰기에서 JSON 파일 전체를 메모리에 올렸다.
 
 - `_load()`: 전체 파일 역직렬화 — O(N)
 - `_save()`: 전체 dict 직렬화 후 atomic rename — O(N)
@@ -235,7 +228,7 @@ ctx["hybrid"].invalidate_bm25_cache()  # → epoch를 올려 재빌드 후 atomi
 > `opencrab packs source-fts-orphans`가 보고하고 `--apply`가 지운다(#642,
 > `docs/issue-642-source-fts-lookup.md`). 순위는 FTS5 bm25 식을 요청 팩 범위의 통계로
 > 계산하므로 범위 밖 원문이 점수와 순서를 바꾸지 않는다(#814,
-> `docs/issue-814-fts-scope-stats.md`). 다른 백엔드(Mongo/pgvector)는 동일 capability로 구현.
+> `docs/issue-814-fts-scope-stats.md`). PostgreSQL 문서 저장소도 같은 capability로 구현했다.
 > 구현은 `opencrab/stores/local_sql_doc_store.py`와 `opencrab/stores/pg_doc_store.py`를 참고한다.
 
 이 경로에서 JSON 파일 백엔드는 매 쿼리마다 `nodes.json` 전체를 파싱한다. 데이터가
@@ -253,7 +246,7 @@ SQLite B-tree는 `SELECT ... LIMIT k`로 앞에서 k행만 읽으므로, 테이�
 
 ### upsert 복잡도 비교
 
-| 연산 | JSON (`LocalDocStore`) | SQLite (`LocalSQLDocStore`) |
+| 연산 | 옛 JSON 저장소 | SQLite (`LocalSQLDocStore`) |
 | --- | --- | --- |
 | `upsert_node_doc` | O(N): 전체 재직렬화 | O(log N): `INSERT ... ON CONFLICT DO UPDATE` |
 | `get_node_doc` | O(N): 전체 파싱 + dict.get | O(log N): PK lookup |
@@ -304,7 +297,7 @@ CREATE INDEX idx_audit_ts ON audit_log(timestamp DESC);
 
 ### 검토 배경
 
-`LocalDocStore`의 JSON O(N) 문제를 해결할 대안으로 DuckDB를 검토했다.
+옛 JSON 저장소의 O(N) 문제를 해결할 대안으로 DuckDB를 검토했다.
 
 ### 기각 근거
 
@@ -322,18 +315,12 @@ doc 스토어의 핵심 연산(`upsert_node_doc`, `get_node_doc`, `list_nodes LI
 
 ---
 
-## 4. Kuzu(ladybug) 그래프 스토어 - capability 상태
+## 4. 그래프 저장소
 
-현재 `STORAGE_MODE=kuzu`는 operational backend가 아니다. `factory.py`는
-`KuzuUnavailableGraphStore`를 반환하며 그래프 DB 경로, optional driver import,
-DDL, DML을 건드리지 않는다. 그래프 mutation과 read query는 capability 예외를
-낸다. Ladybug transaction owner와 node/edge 원자적 CAS를 검증한 qualification
-증거를 추가하기 전까지 production constructor를 활성화하지 않는다.
-
-qualification bundle은 `tests/fixtures/issue80/qualification/`에 있으며
-`python3 -m tests.kuzu_qualification` 명령으로 패키지를 import하지 않고 무결성을
-검사한다. raw graph fixture setup은 전용 marker가 있는 OS 임시 디렉터리에서만
-`tests/helpers/issue80_graph_mutation.py`가 수행한다.
+그래프 저장소는 `LocalGraphStore`(SQLite)와 `PGGraphStore`(PostgreSQL) 둘이고 공통 구현은
+`opencrab/stores/_sql_graph_base.py`에 있다. 호출부는 저장소 종류를 가르지 않고
+`GraphStoreExtended`(`opencrab/stores/_graph_protocol.py`)의 메서드만 부른다. 질의 언어(Cypher)
+통로는 없다.
 
 ### 4.1 전역 노드 ID 이관
 
@@ -358,76 +345,8 @@ dry-run은 graph와 migration ledger를 변경하지 않는다. apply는 성공�
 ledger에 한 번만 기록하며 같은 request ID의 재실행은 저장된 receipt를 그대로
 반환한다. 이미 target 스키마인 graph가 plan과 canonical digest까지 일치하면
 table 교체 없이 receipt만 기록하고, 다른 상태는 target conflict로 중단한다.
-Neo4j와 Kuzu에는 이 SQL migration apply capability를 노출하지 않는다.
 
-아래의 기존 Phase 2 기록은 현재 동작을 설명하지 않는 보존 문서다. 현재 지원하는
-production 그래프 경로는 `local`, `pg`, `docker`이며 모두 global `node_id`,
-canonical digest, edge key, writer transaction 규율을 따른다. Neo4j는 기동할 때
-OpenCrabNode 관계의 endpoint/type, edge key, digest를 재검증하며 중복이나 불일치가
-있으면 `partial_or_unknown` 상태로 쓰기를 차단한다.
-
-> 다음 내용은 capability-negative 전환 전의 보존된 historical 기록이다. 현재
-> `STORAGE_MODE=kuzu`는 그래프를 초기화하지 않으며 production 경로가 아니다.
-> 아래의 구현 완료, 실행 가능, 동작한다는 표현은 당시 코드의 기록일 뿐 현재
-> 지원 상태를 나타내지 않는다.
-
-### Phase 전략 (현황 반영)
-
-```
-Phase 1 (완료): Neo4j → LocalGraphStore (SQLite BFS)
-    목표: Docker 없이 로컬 실행 가능, 안정성 최우선
-    결과: MCP 도구 전체 로컬 동작 확보
-
-Phase 2 (보류, capability qualification 전): LocalGraphStore → KuzuGraphStore
-    (런타임 패키지 ladybug>=0.18, STORAGE_MODE=kuzu)
-    historical 결과: run_cypher()는 KuzuGraphStore에서 실동작(ladybug Database/
-    Connection API 사용)하지만, 상위 코드(query.py/impact.py/neo4j_export.py/
-    mcp/tools.py)는 여전히 `isinstance(x, (LocalGraphStore, KuzuGraphStore))`로
-    두 스토어를 묶어 동일한 우회 메서드 경로(find_by_relations/list_packs/
-    export_nodes·edges/get_node_by_id, Python BFS)를 탄다 — Cypher 가변 관계
-    패턴(`-[*1..N]-`)으로의 전환이나 isinstance 분기 제거는 아직 이뤄지지
-    않았다. KuzuGraphStore는 이 우회 메서드들을 자체적으로(내부적으로 Cypher를
-    쓰기도 하지만) 재구현했을 뿐, 호출부는 LocalGraphStore와 동일하게 취급한다.
-```
-
-과거 RPi5 16KB 페이지 커널에서 구버전 kuzu(0.11.3)의 buffer manager가 4KB 단위
-`madvise` 호출로 EINVAL이 발생해 죽던 문제(`LD_PRELOAD=madv_noop.so` 우회 필요,
-`LadybugDB/ladybug#526`)는 `#527`("Handle larger OS page sizes in VM eviction")로
-수정되어 **ladybug v0.18.0(2026-07-01)부터 우회 없이 동작**한다. 이 브랜치에서
-`madv_noop.so`/`LD_PRELOAD` 워크어라운드는 factory.py/kuzu_graph_store.py/
-migrate_graph_to_ladybug.py의 히스토리 주석으로만 남아 있고, 현재 빌드/실행
-경로 어디에서도 요구되지 않는다. `scripts/madv_noop.c` 파일 자체는 저장소에
-남아 있으나 Makefile 등 어떤 빌드 설정에서도 더 이상 참조되지 않는 죽은
-코드다. 설치: `pip install ".[kuzu]"` (`ladybug>=0.18`). 기존 `graph.db`
-(SQLite) → `.kuzu` 마이그레이션은 `scripts/migrate_graph_to_ladybug.py`.
-
-### 보존 기록: 당시 LocalGraphStore의 한계
-
-`LocalGraphStore.run_cypher()`는 영구 no-op이었다 (`local_graph_store.py:298`). 다음
-내용은 capability-negative 전환 전의 우회 경로 기록이다:
-
-```python
-def run_cypher(self, cypher: str, params=None) -> list[dict]:
-    """Not supported in local mode — returns empty list with a warning."""
-    logger.warning("run_cypher() is not supported in local mode; returning [].")
-    return []
-```
-
-이로 인해 다음 우회코드가 필요하다.
-
-| 기능 | 우회 방법 |
-| --- | --- |
-| `content_pack_list` | `LocalGraphStore.list_packs()` — SQLite GROUP BY `json_extract` |
-| `ontology_lever_simulate` | `LocalGraphStore.find_by_relations()` — 1-홉 relation 필터 |
-| `export` | `LocalGraphStore.export_nodes()` / `export_edges()` |
-| `analyse` | `LocalGraphStore.get_node_by_id()` |
-| `ReBACEngine.check()` | `find_neighbors(depth=1,2)` — Python BFS direct/transitive |
-| `keyword_search` | `export_nodes() + Python str.lower() 포함 검사` |
-| 엣지 저장 시 노드 타입 조회 | `get_node_by_id()` |
-
-(구 `ontology_rebac_check` MCP 툴은 실사용 이력 0으로 삭제됨(Stage 7) — 위 행은
-`query.py`의 policy-aware 필터링이 여전히 호출하는 내부 엔진 `ReBACEngine.check()`
-기준으로 갱신했다.)
+### 4.2 이웃 탐색과 실패 계약
 
 `ReBACEngine.check()` 의 실패 계약(#78): SQL 스토어가 unavailable 을 보고하거나(시작 시
 연결 실패), 정책 조회가 예외를 내거나, `bool | None` 밖 값을 돌려주면 그래프 탐색 없이
@@ -436,106 +355,23 @@ deny 를 돌려주고 예외를 전파하지 않는다. 조회가 성공하고 �
 식별자만 담고 원문은 DEBUG 에만 남긴다. 그래프 경로는 종전대로 예외를 삼키고 DEBUG 로
 남긴다. 재현: `pytest tests/test_rebac_local.py -k TestSQLStoreFailure`.
 
-당시 코드베이스 전반에는 `isinstance(graph, (LocalGraphStore, KuzuGraphStore))` 분기가
-존재한다(`ontology/query.py`, `ontology/impact.py`, `pack/neo4j_export.py`,
-`mcp/tools.py`) — `kuzu` 모드 도입 시 이 분기에서 `LocalGraphStore`를
-`KuzuGraphStore`로 **교체**한 것이 아니라 **튜플에 추가**했다. 즉 `KuzuGraphStore`도
-Neo4j 취급이 아니라 이 우회 경로를 그대로 탄다(위 표의 우회 메서드들을
-`KuzuGraphStore`가 자체 구현). 또한
-`find_neighbors()`는 Cypher 가변 관계 패턴(`*1..N`) 대신 Python BFS로 구현되어 있어,
-허브 노드(차수 수백 이상)에서 성능 열화가 발생한다 (`bench_graph_backends.py`
-실측, `LocalGraphStore` 기준: 43k 노드 / 최고 차수 615에서 d1 p50 = 11.86ms, 20k
-대비 32× 급등). `KuzuGraphStore.find_neighbors()`도 depth=1은 전용 1-hop 쿼리,
-depth>1은 동일한 Python BFS 큐 방식이라(`kuzu_graph_store.py`) Cypher 가변 길이
-패턴으로의 교체는 `kuzu` 모드에서도 아직 이뤄지지 않았다.
+`find_neighbors()`는 Python BFS다. 허브 노드(차수 수백 이상)에서 응답이 느려진다.
+양방향 관계 쌍이 같은 이웃에 닿으면 나가는 엣지를 먼저 보고한다(#92,
+`tests/test_find_neighbors_contract.py`).
 
 > **BFS SQL LIMIT 최적화**: `find_neighbors()`는 각 탐색 스텝에서 `remaining = limit - len(results)`를
 > SQL LIMIT에 전달해 fetchall I/O 자체를 줄이고, 내부 루프에서도 limit 도달 시
 > 즉시 break한다. SQL LIMIT만으로는 pack 필터 통과율이 낮을 때 보완이 안 되므로
 > 두 guard를 병용한다.
 
-### 보존 기록: ladybug(kuzu 모드) 도입 당시의 주장
-
-다음 목록은 capability-negative 전환 전에 작성된 기록이다. 현재 production
-경로에서 달성된 기능으로 해석하면 안 된다.
-
-- `pip install ".[kuzu]"`로 설치 가능한 임베디드 컬럼형 그래프 DB(KùzuDB 리브랜딩,
-  https://github.com/LadybugDB/ladybug). `Database`/`Connection` API는 kuzu와 동일.
-- 당시 `KuzuGraphStore.run_cypher()`가 **실제로 Cypher를 실행**했다는 기록이 있다 —
-  `local` 모드의 `LocalGraphStore.run_cypher()`는 여전히 영구 no-op.
-- RPi5 16KB 페이지 커널 madvise 크래시가 업스트림에서 해결되어(`#527`)
-  `LD_PRELOAD=madv_noop.so` 우회가 더 이상 필요 없다.
-- 당시 `scripts/migrate_graph_to_ladybug.py`로 기존 `graph.db`(SQLite) →
-  `graph.kuzu` 마이그레이션을 시도할 수 있었다는 기록이 있다. 현재 apply는
-  fixture-only이다.
-
-아직 실현되지 않은 것 (당초 "기대 효과"로 적혀 있었으나 현재도 유효한 갭):
-
-- `list_packs`, `find_by_relations`, `export_nodes/edges`, `get_node_by_id`가
-  Cypher로 통합 대체되지 않았다 — `KuzuGraphStore`가 동일한 이름의 메서드를
-  자체적으로 다시 구현했을 뿐, 호출부(ontology/query.py 등)는 `run_cypher()`를
-  직접 쓰지 않는다.
-- `isinstance(graph, (LocalGraphStore, KuzuGraphStore))` 분기는 제거되지 않고
-  오히려 튜플로 확장되었다.
-- `find_neighbors()`의 Python BFS → Cypher 가변 관계 패턴(`-[*1..N]-`) 교체는
-  `kuzu` 모드에서도 이뤄지지 않았다.
-- `STORAGE_MODE` 기본값은 여전히 `local`이다 — `kuzu`는 opt-in이며 default
-  승격 계획은 코드/설정 어디에도 명시돼 있지 않다.
-
-### 검증 상태
-
-- [x] ladybug의 `Database`/`Connection` API가 kuzu와 동일함을 확인(모듈
-      docstring, `kuzu_graph_store.py` 헤더 주석) — 클래스명·`STORAGE_MODE="kuzu"`
-      값은 하위호환을 위해 그대로 유지.
-- [x] RPi5 16KB 페이지 커널 madvise 크래시 수정 확인(`LadybugDB/ladybug#526`→`#527`,
-      v0.18.0에 포함) — 우회 불필요.
-- [x] 당시 `graph.db`(SQLite) → ladybug 마이그레이션 스크립트가 작성됐다는 기록
-      (`scripts/migrate_graph_to_ladybug.py`). 현재 apply는 fixture-only이다.
-- [ ] `find_neighbors()` 결과 집합이 Neo4j 모드와 동등한지 검증 (Jaccard 유사도 기준) — 미확인.
-- [ ] MCP 서버 멀티스레드 환경에서 임베디드 DB의 동시 접근 안전성 검증 — 미확인.
-- [ ] 대규모 그래프(430k+ 노드)에서 ladybug 인덱스 빌드 시간 측정 — 미확인.
-- [ ] `list_packs`, `export_nodes/edges`, `find_by_relations`를 Cypher 로직으로
-      통합해 우회 메서드 중복을 제거할지 여부 — 설계 미착수.
-
 ---
 
 ## 5. 마이그레이션 절차
 
-### Docker → local 전환 (자동)
+이관 절차의 정본은 [이관 문서](./migrations.md)다. 지운 백엔드의 데이터는
+[8절](./migrations.md#8-지운-백엔드에서-sqlite로)을 따른다.
 
-`scripts/migrate_to_local.py`를 사용하면 Neo4j + MongoDB + HTTP Chroma + PostgreSQL의
-데이터를 로컬 SQLite/Chroma로 원클릭 전환할 수 있다.
-
-```bash
-# Dry-run: 소스 서비스 연결 확인 + 데이터 규모 보고 (쓰기 없음)
-uv run python scripts/migrate_to_local.py --dry-run
-
-# 전체 마이그레이션 (기존 로컬 파일 자동 백업 후 진행)
-uv run python scripts/migrate_to_local.py
-
-# 특정 단계만 실행
-uv run python scripts/migrate_to_local.py --skip-vectors --skip-sql
-```
-
-6단계 파이프라인:
-1. Pre-flight: 소스 서비스 연결 + 데이터 규모 확인 (READ ONLY)
-2. Backup: 기존 로컬 스토어를 `opencrab/stores/backup.py`의 백업 세트로 보존
-   (`backup.{timestamp}.{hex}/`, 원본 파일명 그대로 담김, 단일 원자적 rename으로 발행)
-3. Graph: Neo4j → LocalGraphStore (SKIP/LIMIT 페이징, `upsert_nodes_batch`)
-4. Docs: MongoDB → LocalSQLDocStore (nodes / sources / audit_log)
-5. Vectors: HTTP Chroma → PersistentClient (임베딩 재계산 없이 원본 복사)
-6. SQL: PostgreSQL → SQLite (INSERT OR IGNORE, `result.rowcount` 기반 정확 카운트)
-
-### 수동 전환
-
-**1. 환경변수 전환**
-
-```bash
-export STORAGE_MODE=local
-export LOCAL_DATA_DIR=/your/data/dir   # 기본: ~/.openclaw/workspace/data/localcrab
-```
-
-**2. 데이터 디렉토리 구조**
+### 데이터 디렉터리 구조
 
 ```
 <LOCAL_DATA_DIR>/
@@ -545,7 +381,7 @@ export LOCAL_DATA_DIR=/your/data/dir   # 기본: ~/.openclaw/workspace/data/loca
   doc_store.db      # LocalSQLDocStore (SQLite)
   vectors.db        # SqliteVecStore 기본 벡터 스토어 (SQLite)
   chroma/           # ChromaStore PersistentClient 디렉터리 (옵션 벡터 백엔드)
-  docs/             # LocalDocStore JSON 폴백 디렉터리
+  docs/             # 2.0.0 전의 JSON 문서 파일(있으면). 서비스는 읽지 않는다
   opencrab.db       # SQLStore (SQLite) — ontology_nodes/edges, impact_records,
                      # lever_simulations, rebac_policies
   billing.db        # billing_events 전용 (issue #105부터 opencrab.db 분리 —
@@ -565,7 +401,7 @@ export LOCAL_DATA_DIR=/your/data/dir   # 기본: ~/.openclaw/workspace/data/loca
 > `billing.db`에 `INSERT OR IGNORE`하면 된다 — 사람이 직접 실행하는 단발성
 > 작업이므로 기동 경로의 크래시 복구·동시성 설계가 필요 없다.
 
-**3. 스토어 백업**
+### 저장소 백업
 
 살아 있는 SQLite 파일을 `shutil.copy2`로 그대로 복사하면 트랜잭션 중간의
 상태가 찍혀 나올 수 있어 일관된 스냅샷이 아니다(issue #128). 대상 파일
@@ -673,7 +509,7 @@ opencrab query "test"
 
 ## 6. BM25 커버리지 경고
 
-> **#541 이후:** SQLite 문서 저장소(local, kuzu)의 노드 BM25는 `doc_store.db` 안의 전량 색인을 쓴다. 아래 창과 경고는 PostgreSQL, MongoDB, 색인 `backfill` 상태, 킬 스위치(`OPENCRAB_BM25_DB_INDEX=0`)에서 쓰는 기존 메모리 경로의 설명이다. DB 색인 경로의 경고(`BM25 coverage pending changes`, `BM25 coverage unavailable`)와 운영 절차는 [issue-541-db-bm25.md](./issue-541-db-bm25.md)에 있다. #781 이후 두 경로 모두 점수 통계(N, avgdl, df)를 검색 호출이 요청한 팩 범위로 계산하고, pending 경고도 그 범위의 키만 센다. 남는 차이(SQLite FTS 레그, 메모리 창)는 [issue-781-bm25-scope-stats.md](./issue-781-bm25-scope-stats.md) 4절에 있다.
+> **#541 이후:** SQLite 문서 저장소의 노드 BM25는 `doc_store.db` 안의 전량 색인을 쓴다. 아래 창과 경고는 PostgreSQL, 색인 `backfill` 상태, 킬 스위치(`OPENCRAB_BM25_DB_INDEX=0`)에서 쓰는 기존 메모리 경로의 설명이다. DB 색인 경로의 경고(`BM25 coverage pending changes`, `BM25 coverage unavailable`)와 운영 절차는 [issue-541-db-bm25.md](./issue-541-db-bm25.md)에 있다. #781 이후 두 경로 모두 점수 통계(N, avgdl, df)를 검색 호출이 요청한 팩 범위로 계산하고, pending 경고도 그 범위의 키만 센다. 남는 차이(SQLite FTS 레그, 메모리 창)는 [issue-781-bm25-scope-stats.md](./issue-781-bm25-scope-stats.md) 4절에 있다.
 
 ### 현재 설정
 
@@ -855,8 +691,8 @@ make_vector_store(settings)
 **벡터 스토어 백엔드 (`VECTOR_BACKEND`) — 임베딩과 독립 축**:
 `make_vector_store` 는 먼저 `VECTOR_BACKEND` 로 분기한다(`EMBEDDING_BACKEND` 분기는 `chroma` 내부).
 `VECTOR_BACKEND` 미설정 시 조건부 기본(`vector_backend_resolved`, 체크 순서 고정): ①
-`STORAGE_MODE=pg` → `pgvector`; ② (아니고) `STORAGE_MODE=local/kuzu` + `EMBEDDING_BACKEND=openai`(기본) →
-`sqlite-vec`; ③ 그 외(`STORAGE_MODE=docker` 이거나 `EMBEDDING_BACKEND=local`) → `chroma`. 명시 설정은 항상 우선.
+`STORAGE_MODE=pg` → `pgvector`; ② (아니고) `STORAGE_MODE=local` + `EMBEDDING_BACKEND=openai`(기본) →
+`sqlite-vec`; ③ 그 외(`EMBEDDING_BACKEND=local`) → `chroma`. 명시 설정은 항상 우선.
 - `sqlite-vec`(로컬 모드 기본): `SqliteVecStore`(vec0, `LOCAL_DATA_DIR/vectors.db`). 벡터를 graph/doc/sql 과 같은
   SQLite WAL 규율에 편입 → Chroma 다중프로세스 쓰기 제약/flock 층 제거. 임베딩은 KURE 공유 헬퍼
   `_make_kure_embedding_function` 로 앱측 계산 후 INSERT. `EMBEDDING_BACKEND=local`과 조합 시 ValueError.
@@ -866,7 +702,7 @@ make_vector_store(settings)
   `scripts/migrate_add_binary_quantization.py` 로 bit 컬럼 backfill).
   전환: `scripts/migrate_chroma_to_sqlite_vec.py`, 설계·성능(전역 브루트포스·binary 2단계):
   `docs/vector-backends.md` §4.1.
-- `chroma`(docker 모드 기본 / local+minilm 조합 기본): `ChromaStore` (위 그림 그대로).
+- `chroma`(local+minilm 조합 기본): `ChromaStore` (위 그림 그대로).
 - `pgvector`(`STORAGE_MODE=pg` 기본): `PgVectorStore`(HNSW `m=16,ef_construction=64`,
   쿼리 세션 `hnsw.ef_search=PG_EF_SEARCH` 기본 500. `docs/vector-backends.md` §4.2 Phase 2 게이트 재측정으로
   150→500 상향). `EMBEDDING_BACKEND=local`과 조합 시 ValueError(sqlite-vec와 동일 가드).
@@ -975,10 +811,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 그리고 진단과 apply 직전 재확인 둘 다가 전량 인벤토리 경로(`inspect_graph_identity()`)를
 쓰지 않고 스트리밍 경로만 쓴다는 것을 검증한다(#404). `tests/test_sql_graph_base.py`가
 `iter_graph_node_identities()`의 배치 경계 스트리밍, `node_id=""` 노드 누락
-방지, 실제 페이지 단위 fetch 수행(단일 무제한 fetch로의 회귀 방지)을,
-`tests/test_kuzu_graph_store.py`/`tests/test_neo4j_helpers.py`가 새 읽기
-메서드 3종의 백엔드별 거부 동작을 `inspect_graph_identity()`와 동일하게
-검증한다.
+방지, 실제 페이지 단위 fetch 수행(단일 무제한 fetch로의 회귀 방지)을 검증한다.
 
 **유형 불일치와 문서 전용 행의 일회성 정리(#499)**: 그래프와 노드 문서 저장소의
 유형이 어긋난 id와 그래프 노드 없는 문서 행의 기존분은
@@ -1303,7 +1136,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | --- | --- | --- |
 | 단일 SQLite(`SINGLE_SQLITE_FILE`, 인가 root) | 지원 | `opencrab versions install --apply` |
 | `STORAGE_MODE=pg` + pgvector, 네 저장소가 한 DB의 `public` 스키마 | 지원 | `opencrab versions install --apply` |
-| 다섯 파일 SQLite, `docker`, `kuzu`, 섞인 배치 | 미지원 | 설치는 `unsupported_backend`로 거부, 판본 쓰기는 `version_write_unavailable` |
+| 다섯 파일 SQLite, 섞인 배치 | 미지원 | 설치는 `unsupported_backend`로 거부, 판본 쓰기는 `version_write_unavailable` |
 
 ### 판본 표
 
@@ -1372,4 +1205,31 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 ```bash
 .venv/bin/pytest tests/test_issue927_rest_write_status.py -q
+```
+
+## 16. REST 요청 본문의 입력 오류 (#644, #678)
+
+`/api/*`의 요청 모델은 모두 `apps/api/main.py`의 `ApiRequest`를 상속한다. 이 기반이 아래 규칙을 한
+자리에서 정한다. 거부한 요청은 422이고 어느 저장소의 행도 바꾸지 않는다.
+
+- 모델에 없는 필드가 있으면 거부한다. 오류 항목은 `type: extra_forbidden`이고 `loc`이 필드 이름을
+  담는다. 예전에는 조용히 버렸으므로, 여분의 필드를 보내며 성공하던 호출은 그 필드를 빼야 한다.
+- 해석한 본문의 키나 값에 고립 서러게이트(짝이 없는 UTF-16 서러게이트)가 있으면 거부한다. UTF-8로 쓸
+  수 없는 값이고, 저장되면 그 행이 든 응답이 모두 실패한다. `metadata`와 `properties`의 중첩 값도 본다.
+  짝이 맞는 서러게이트는 한 글자이므로 받는다. 같은 키가 두 번 오면 JSON 해석기가 마지막 값만
+  남기므로, 버린 값은 보지 않는다.
+- 필드 규칙을 먼저 적용한다. 필드 규칙의 오류는 `loc`이 그 필드를 가리킨다. 이름 자체에 고립
+  서러게이트가 있는 필드는 그 글자를 `?`로 적는다. 필드 규칙이 보지 않는 자리의 서러게이트는 `loc`이
+  `["body"]`이고 문장이 이유를 적는다.
+- `POST /api/versions`의 본문은 모델이 아니라 묶음 객체다. 고립 서러게이트 검사만 같은 함수로 하고,
+  모르는 키는 묶음 검증이 거부한다.
+- 모델 검증 오류의 응답 `detail`은 오류 목록이다. 항목에 `input`이 없다. FastAPI의 기본 응답은 보낸
+  값을 `input`에 되돌려 쓰는데, 그 값에 인증 정보가 있을 수 있고, 고립 서러게이트나 유한하지 않은 수가
+  있으면 응답을 만들지 못해 500이 된다.
+- 토큰 검사가 이 규칙보다 먼저다. JSON으로 해석하지 못한 본문만 토큰 검사 전에 거부된다. 문법 오류는
+  422와 오류 목록이고, UTF-8이 아닌 본문은 400이며 `detail`이 문자열이다.
+- GET 경로는 질의 매개변수를 받지 않는다. 모르는 매개변수는 무시한다.
+
+```bash
+.venv/bin/pytest tests/test_issue644_rest_request_input.py -q
 ```

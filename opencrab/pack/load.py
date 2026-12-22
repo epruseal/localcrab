@@ -310,9 +310,7 @@ class NodeIncrementalResult(tuple):
 # 이 키의 존재를 별칭 검증·정리 목적으로 읽지만, 그 경로는 증분 same/chg
 # 비교와 무관하다 — 이 비교가 값을 다르게 봐서 재기록해야 할 소비자는
 # 없다. 빼지 않으면 그 키를 가진 라이브 행이 매 증분 전량 chg 로 잡힌다.
-# 재기록으로 지워지지도 않는다 — neo4j 의 upsert 는 전달된 키만 SET 하므로
-# `pack` 없는 dict 를 써도 기존 속성이 남고, 그래서 그 재기록이 영구히
-# 반복된다. 라이브 쪽에서만 뺀다.
+# 라이브 쪽에서만 뺀다.
 #
 # 새 키를 추가할 때는 위 두 질문부터 답하고, Q1=Yes 면 space 처럼 양쪽에서
 # 같이 빼라.
@@ -1178,7 +1176,7 @@ _DOC_SQL_HOOKS = ("_table", "_fetch_all", "_fetch_one", "_exec_write", "_row_get
 
 
 def _require_sql_hooks(store, hooks: tuple[str, ...], label: str) -> None:
-    """비SQL 스토어(예: Kuzu — `_conn` 은 있으나 이 훅 세트가 없다)는 이 모듈의
+    """SQL 훅 세트가 없는 스토어(시험 대역이나 저장소 밖 구현)는 이 모듈의
     적재/회수 진입점을 쓸 수 없다. 예전엔 그런 스토어로 부르면 `_conn` 없는
     속성 접근이 `AttributeError` 로 죽었다 — 원인이 모호했다. 여기서 명시적으로
     거부해 무엇이 왜 안 되는지 말한다."""
@@ -3568,7 +3566,7 @@ def load_nodes_incremental(
                 # | docs.properties.owner_id          | **그렇다, 이 PR 은 안 잡는다(범위 좁힘, 위 상수 주석 참고)** | 없음. owner_id 는 스키마 정의가 없는 순수 시스템 스탬프 필드라 실 데이터에 파일 쪽 owner_id 가 실리지 않는다(2026-09-14 실측: grammar/schema 전역에 owner_id 필드 정의 0건). 안 실리면 재스탬프가 영영 안 되고, 실리면 매 런 전량 재기록이 된다. 양방향으로 어긋난 계약이라 #378 로 이관 |
                 # | docs.node_type                    | 그렇다                   | doc_row_stale(#374, `_doc_node_fingerprints` 의 node_type 비교). 비교는 행을 읽고 지문으로 만들 수 있고 팩의 지문 조회가 성공했을 때만 한다. 아니면 기존 same 경로를 따르고 비교 생략 집계 경고를 남긴다 |
                 # | docs.properties.<그 외 필드>      | 그렇다                   | doc_row_stale(#374, 무시 키를 뺀 properties 지문 비교). 부분 기록 잔존(그래프 성공, upsert_node_doc 실패)을 다음 런이 고친다. #358 이 없앤 우연한 자가 치유의 대체물이다. node_type 행과 같은 비교 가능 조건이 붙는다 |
-                # | docs(audit_log, 별도 테이블)      | **그렇다, 이 PR 은 안 잡는다(2라운드 신규 확인)** | 없음. MongoDB.log_event 가 문서 upsert 와 같은 try 블록이라 그 실패만으로 stores.docs 상태가 에러로 찍힐 수 있다. #375 로 이관 |
+                # | docs(audit_log, 별도 테이블)      | **그렇다, 이 PR 은 안 잡는다(2라운드 신규 확인)** | 없음. log_event 가 문서 upsert 와 같은 try 블록이라 그 실패만으로 stores.docs 상태가 에러로 찍힐 수 있다. #375 로 이관 |
                 # | sql registry ((space,node_id): node_type) | Yes (a stale type can persist) | Current readers count rows, copy values, or select by id. They do not use node_type for semantic decisions. The same path needs no convergence check. Reconsider this row if an active reader uses node_type for semantic decisions (#376). |
                 # | vector(노드 임베딩)               | 그렇다(부분 복원·백엔드 삭제) | vec_row_missing(R1/opt-in, #377 로 해소 — load_chunks_incremental 의 R1/recover_vectors(#332) 와 같은 패턴을 아래 is_same 블록에 이식) |
                 #

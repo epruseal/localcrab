@@ -381,12 +381,6 @@ def test_written_target_resumes_without_second_upsert(tmp_path, auth):
         ("local", "sqlite-vec", True),
         ("local", "chroma", False),
         ("local", "pgvector", False),
-        ("docker", "sqlite-vec", False),
-        ("docker", "chroma", False),
-        ("docker", "pgvector", False),
-        ("kuzu", "sqlite-vec", False),
-        ("kuzu", "chroma", False),
-        ("kuzu", "pgvector", False),
         ("pg", "sqlite-vec", False),
         ("pg", "chroma", False),
         ("pg", "pgvector", False),
@@ -400,7 +394,7 @@ def test_supported_settings_matrix(mode, backend, want):
 def test_unsupported_settings_refuse_before_dependencies(tmp_path, monkeypatch):
     import opencrab.config
 
-    settings = type("Settings", (), {"storage_mode": "kuzu", "vector_backend_resolved": "sqlite-vec"})()
+    settings = type("Settings", (), {"storage_mode": "pg", "vector_backend_resolved": "sqlite-vec"})()
     monkeypatch.setattr(opencrab.config, "get_settings", lambda: settings)
     calls = []
     monkeypatch.setattr(recovery, "require_local_principal", lambda: calls.append("principal"))
@@ -434,8 +428,6 @@ def test_source_reader_encodes_special_path_and_is_read_only(tmp_path, name):
     ("mode", "backend"),
     [
         ("local", "chroma"), ("local", "pgvector"),
-        ("docker", "sqlite-vec"), ("docker", "chroma"), ("docker", "pgvector"),
-        ("kuzu", "sqlite-vec"), ("kuzu", "chroma"), ("kuzu", "pgvector"),
         ("pg", "sqlite-vec"), ("pg", "chroma"), ("pg", "pgvector"),
     ],
 )

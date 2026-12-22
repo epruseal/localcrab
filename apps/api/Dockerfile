@@ -9,7 +9,7 @@ WORKDIR /app
 COPY . /app
 
 RUN pip install --upgrade pip \
-    && pip install -e /app \
+    && pip install -e "/app[pg]" \
     && pip install -r /app/apps/api/requirements.txt
 
 EXPOSE 8080

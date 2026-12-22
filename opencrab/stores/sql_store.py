@@ -27,15 +27,7 @@ def enable_sqlite_fk(engine: Any) -> None:
     ``_TABLES_SQL_SQLITE`` below: ``api_tokens.user_id``, ``packs.owner_id``)
     does nothing on its own unless something sets this pragma on every
     connection the pool hands out. ``SQLStore._connect()`` calls this on its
-    own engine, but it is exported here (rather than kept private) because
-    at least one caller opens a SECOND, independent SQLite engine that does
-    not go through ``SQLStore`` at all:
-    ``scripts/migrate_to_local.py::migrate_sql()`` builds a ``SQLStore`` only
-    to bootstrap the schema, then writes through its own ``sq_engine``
-    (#151 7-4 deliberately cut that function's access to
-    ``SQLStore._engine``, so it cannot simply reuse this class's connect
-    event) -- that caller must call this function on its own engine too, or
-    its writes stay unenforced.
+    own engine.
     """
     from sqlalchemy import event
 
@@ -557,7 +549,7 @@ class SQLStore:
                 # (not just billing), so a bigger value would make ANY
                 # contended statement here block longer. Billing doesn't
                 # need a bigger value anyway: billing_events lives in its
-                # own SQLite file (billing.db, local/kuzu mode) so it never
+                # own SQLite file (billing.db, local mode) so it never
                 # contends with a long writer transaction on THIS engine's
                 # file in the first place -- see
                 # opencrab.stores.factory.make_billing_sql_store.

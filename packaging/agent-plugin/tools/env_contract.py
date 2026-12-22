@@ -32,12 +32,6 @@ ENV_CONTRACT: dict[str, str] = {
     # --- opencrab/config.py Settings alias ---
     "STORAGE_MODE": "설정 소스 선택",
     "LOCAL_DATA_DIR": "상태 위치",
-    "NEO4J_URI": "외부 전송 결정",
-    "NEO4J_USER": "외부 전송 결정",
-    "NEO4J_PASSWORD": "외부 전송 결정",
-    "NEO4J_DATABASE": "외부 전송 결정",
-    "MONGODB_URI": "외부 전송 결정",
-    "MONGODB_DB": "외부 전송 결정",
     "POSTGRES_URL": "외부 전송 결정",
     "CHROMA_HOST": "외부 전송 결정",
     "CHROMA_PORT": "외부 전송 결정",

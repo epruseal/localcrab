@@ -445,6 +445,72 @@ def _renumber(conn):
     conn.execute(REBUILD)
 
 
+@pytest.mark.parametrize("text", ["alpha word3", "!!!"], ids=["words", "no-token"])
+def test_product_writes_of_the_index_alone_are_seen(store, path, text):
+    """원문을 쓰지 않고 FTS 표만 고치는 제품 경로는 고아 행 정리와 빈 색인 채우기 둘이다. 둘 다 행 수를 바꾼다."""
+    _fill(store, 10)
+    for i in range(3):
+        store.upsert_source(f"q{i}", text, {"pack_id": "q"})
+    with _raw(path) as conn:
+        conn.execute("DELETE FROM doc_sources WHERE source_id IN ('q0', 'q1')")
+    _agree(store, path)
+    other = _store(path)
+    try:
+        assert other.prune_orphan_source_fts()["deleted"] == 2
+        assert other._fts_scope_cache is not None
+    finally:
+        other.close()
+    _agree(store, path)
+    assert _counts(store) == (2, 0)
+    with _raw(path) as conn:
+        conn.execute("DELETE FROM doc_sources_fts")
+    # ``_agree``는 저장소를 새로 열어 색인을 채우므로 빈 색인의 지도는 먼저 만든다.
+    assert store.keyword_search("alpha", pack_ids=["p"]) == []
+    assert _counts(store) == (3, 0)
+    _agree(store, path)
+    assert _counts(store) == (4, 0)
+    assert len(store.keyword_search("alpha", pack_ids=["p"])) == 10
+
+
+def test_both_marks_in_the_index_table_live_and_go_together(env):  # noqa: F811
+    """#918의 인증과 #955의 표지는 ``%_data``의 다른 id에 있다. ``optimize``와 ``integrity-check``는 둘을 남기고
+    ``rebuild``는 둘을 지운다. 다음 원문 저장이 둘을 다시 만든다."""
+    docs, conn = env.docs, env.shared.connection()
+    ids = {rowid_guard._MARK_ID, rowid_guard._DIRTY_ID, changes._MARK_ID}
+    assert len(ids) == 3
+
+    def write(source_id):
+        with env.shared.unit_of_work():
+            env.shared.validate_pack_writes({"alpha": env.shared.pack_incarnation("alpha")})
+            docs.upsert_source(source_id, "searchable", {"pack_id": "alpha"})
+
+    def state() -> tuple[set[int], bool, bool]:
+        # FTS5의 세그먼트 id는 1 << 37 이상이다.
+        held = {r[0] for r in conn.execute("SELECT id FROM doc_sources_fts_data WHERE id > 10 AND id < 1 << 37")}
+        with env.shared.unit_of_work():
+            return held, changes.installed(conn), rowid_guard.load(conn, "doc_sources_fts") is not None
+
+    def command(name):
+        conn.execute(f"INSERT INTO doc_sources_fts(doc_sources_fts) VALUES ('{name}')")
+        conn.commit()
+
+    write("s1")
+    assert state() == (ids, True, True)
+    command("integrity-check")
+    assert state() == (ids, True, True)
+    write("s2")
+    command("optimize")
+    # 구조 레코드가 바뀌므로 인증은 무효지만 두 행은 남는다.
+    assert state() == (ids, True, False)
+    command("rebuild")
+    assert state() == (set(), False, False)
+    write("s3")
+    assert state() == (ids, True, True)
+    command("integrity-check")
+    assert sorted(h["source_id"] for h in docs.keyword_search("searchable", pack_ids=["alpha"])) == ["s1", "s2", "s3"]
+    assert _rows(docs._fts_scope_cache._map.rows) == _rows(_built(env.shared.db_path))
+
+
 @pytest.mark.parametrize("change", [_refill, _renumber])
 def test_a_rebuild_of_the_index_is_never_missed(store, path, change):
     """``rebuild``는 FTS5의 레코드를 처음 값으로 되돌린다. 그래서 그 값이 앞선 ``rebuild`` 뒤와 같을 수 있다."""

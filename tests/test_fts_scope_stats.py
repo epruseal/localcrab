@@ -40,13 +40,13 @@ _STORE_LOGGER = "opencrab.stores.local_sql_doc_store"
 @pytest.fixture(autouse=True)
 def _no_recompute(request, caplog):
     """Lead ruling: the one recompute is for a defect. No normal path may reach it.
-    Only the two tests that force a pack mismatch may log it.
+    Only the tests that force a mismatch may log it.
 
     ``caplog.records`` in the teardown holds the teardown records only, so the
     check reads the records of the setup and the call phases."""
     caplog.set_level("WARNING", logger=_STORE_LOGGER)
     yield
-    if "pack_mismatch" in request.node.name:
+    if "_mismatch" in request.node.name:
         return
     logged = caplog.get_records("setup") + caplog.get_records("call")
     assert not [r for r in logged if "recompute" in r.getMessage()]
@@ -703,6 +703,31 @@ def test_pack_mismatch_after_the_recompute_is_an_error(tmp_path, monkeypatch):
         assert calls == [False, False]
     finally:
         conn.rollback()
+
+
+def test_length_mismatch_recomputes_once_without_the_cache(tmp_path, caplog, monkeypatch):
+    """#955: lengths of a stale row map make the inversion fail. The store then heals in
+    that search. An error that the recompute does not remove stays an error."""
+    from opencrab.stores import _source_fts_rank as frank
+
+    store = _store(tmp_path / "doc.db")
+    _fill(store, _corpus(3, 60))
+    cache = store._fts_scope_cache
+    if cache is None:
+        pytest.skip("no data_version token source")
+    want = _shape(store.keyword_search("alpha beta", pack_ids=["pa"], limit=20))
+    stale = dataclasses.replace(cache._map.rows, lengths=cache._map.rows.lengths + 7)
+    cache._entries.clear()
+    cache._map = dataclasses.replace(cache._map, rows=stale)
+    assert _shape(store.keyword_search("alpha beta", pack_ids=["pa"], limit=20)) == want
+    assert len(_recomputes(caplog)) == 1
+    assert _shape(store.keyword_search("alpha beta", pack_ids=["pa"], limit=20)) == want
+    assert len(_recomputes(caplog)) == 1
+    monkeypatch.setattr(frank, "_all_rows", lambda *args: stale)
+    cache.clear()
+    with pytest.raises(RuntimeError, match="inversion"):
+        store.keyword_search("alpha beta", pack_ids=["pa"], limit=20)
+    assert len(_recomputes(caplog)) == 2
 
 
 def test_search_inside_a_caller_transaction_sees_uncommitted_rows(tmp_path):

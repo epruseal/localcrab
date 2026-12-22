@@ -78,21 +78,6 @@ class TestMakeBillingSqlStoreRouting:
             {"ontology_nodes", "ontology_edges", "impact_records", "lever_simulations", "rebac_policies"}
         )
 
-    def test_kuzu_mode_also_gets_a_separate_billing_db_file(self, tmp_path):
-        """kuzu is a local-mode variant (only the graph store differs) --
-        billing must be separated there too, not just under storage_mode
-        literally equal to "local"."""
-        from opencrab.config import Settings
-        from opencrab.stores.factory import make_billing_sql_store, make_sql_store
-
-        settings = Settings(STORAGE_MODE="kuzu", LOCAL_DATA_DIR=str(tmp_path))
-        sql = make_sql_store(settings)
-
-        billing_store = make_billing_sql_store(settings, sql)
-
-        assert billing_store is not sql
-        assert billing_store._url == f"sqlite:///{tmp_path / 'billing.db'}"
-
     def test_pg_mode_reuses_the_same_store(self, tmp_path):
         """PG uses row-level locking, not a whole-file lock -- there is no
         contention to separate billing away from, so no second connection
@@ -106,18 +91,6 @@ class TestMakeBillingSqlStoreRouting:
         billing_store = make_billing_sql_store(settings, fake_sql)
 
         assert billing_store is fake_sql
-
-    def test_docker_mode_reuses_the_same_store(self, tmp_path):
-        from opencrab.config import Settings
-        from opencrab.stores.factory import make_billing_sql_store
-
-        settings = Settings(STORAGE_MODE="docker", POSTGRES_URL="postgresql://unused/db")
-        fake_sql = object()
-
-        billing_store = make_billing_sql_store(settings, fake_sql)
-
-        assert billing_store is fake_sql
-
 
 class TestNoAutomaticMigration:
     def test_billing_db_starts_empty_even_when_old_table_has_rows(self, tmp_path):

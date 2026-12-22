@@ -286,6 +286,10 @@ def idf(n_rows: int, n_hits: int) -> float:
     return value if value > 0.0 else _IDF_FLOOR
 
 
+class FrequencyInversionError(RuntimeError):
+    """The lengths of the row map do not explain the FTS5 scores."""
+
+
 def invert_frequency(score: Any, phrase_idf: float, k: Any) -> Any:
     """Return the phrase counts of rows from their one-phrase ``bm25()`` scores.
 
@@ -303,7 +307,7 @@ def invert_frequency(score: Any, phrase_idf: float, k: Any) -> Any:
     ok = (np.isfinite(count) & (denominator > 0.0) & (nearest >= 1.0)
           & (np.abs(count - nearest) <= _TOLERANCE))
     if not bool(np.all(ok)):
-        raise RuntimeError("source FTS frequency inversion failed")
+        raise FrequencyInversionError("source FTS frequency inversion failed")
     if nearest.ndim == 0:
         return int(nearest)
     return nearest

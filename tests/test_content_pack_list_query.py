@@ -128,10 +128,10 @@ def test_no_query_known_sorts_by_node_count_desc_then_pack_id_asc():
 
 
 def test_query_keeps_only_matching_packs():
-    registry = [_reg("coffee-roastery"), _reg("astronomy")]
+    registry = [_reg("coffee-roastery"), _reg("gardening")]
     agg = [
         _agg("coffee-roastery", 30, "커피 로스터리", "로스팅 원두 카페"),
-        _agg("astronomy", 900, "천문학", "별자리와 우주론"),
+        _agg("gardening", 900, "정원일", "모종과 퇴비"),
     ]
     result = _call(registry, agg, query="커피 로스터리")
     assert [p["pack_id"] for p in result["packs"]] == ["coffee-roastery"]
@@ -145,25 +145,25 @@ def test_query_keeps_only_matching_packs():
 def test_query_scores_description_from_graph_anchor():
     """registry 행에 title/description이 비어 있으면 graph anchor로
     fallback한다."""
-    registry = [_reg("claude")]
-    agg = [_agg("claude", 9709, "Claude 세션 기록", "Claude Code 작업 세션 히스토리")]
+    registry = [_reg("diary")]
+    agg = [_agg("diary", 12, "Diary 세션 기록", "Diary App 작업 세션 히스토리")]
     result = _call(registry, agg, query="세션 히스토리")
-    assert [p["pack_id"] for p in result["packs"]] == ["claude"]
+    assert [p["pack_id"] for p in result["packs"]] == ["diary"]
 
 
 def test_query_registry_title_wins_over_graph_anchor():
     """등록부에 title/description이 있으면 graph anchor보다 우선한다."""
-    registry = [_reg("claude", title="에스프레소 노트", description="원두 로스팅 기록")]
-    agg = [_agg("claude", 1, "Claude 세션 기록", "Claude Code 작업 세션 히스토리")]
+    registry = [_reg("diary", title="에스프레소 노트", description="원두 로스팅 기록")]
+    agg = [_agg("diary", 1, "Diary 세션 기록", "Diary App 작업 세션 히스토리")]
     result = _call(registry, agg, query="에스프레소")
-    assert [p["pack_id"] for p in result["packs"]] == ["claude"]
+    assert [p["pack_id"] for p in result["packs"]] == ["diary"]
     miss = _call(registry, agg, query="세션 히스토리")
     assert miss["packs"] == []
 
 
 def test_query_drops_zero_score_packs_without_falling_back():
-    registry = [_reg("astronomy")]
-    agg = [_agg("astronomy", 900, "천문학", "별자리")]
+    registry = [_reg("gardening")]
+    agg = [_agg("gardening", 900, "정원일", "모종")]
     result = _call(registry, agg, query="오토바이 정비")
     assert result["packs"] == []
     assert result["total"] == 0

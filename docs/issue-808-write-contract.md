@@ -375,7 +375,7 @@
 - 백필과 메타데이터 재작성(`packs backfill-pack-id`, `scripts/backfill_*`, `migrate_pack_ownership`)은 판본 소유 id를 건너뛰고 수를 보고한다. 보호 행의 `pack_id` 밖 키 변경은 트리거가 거부하기 때문이다.
 - 정리와 복구 도구(`cleanup_*`, `repair_*`, `recover_*`, `source-fts-orphans`)는 판본 소유 행을 지우지 않는다. 사건 기록의 잡음을 치우려면 `retract`를 쓴다. 이력은 남는다.
 - 색인 재구축(`reindex-bm25`, `bm25-index backfill`, `drop`, `rebuild`)은 파생 색인이므로 보호 원천에서 다시 만든다(#807 모델 8.1절).
-- 판본 표를 모르는 이관과 병합 도구(`merge_sqlite_stores`, `migrate_sqlite_to_pg`, `migrate_graph_identity`, `migrate_to_local`)는 판본 표가 있는 저장소에서 시작 전에 거부한다(`version_migration_unsupported`). 판본 표를 옮기는 방법은 #811이 정한다. 지금 이 네 도구는 단일 SQLite 파일을 열기 전에 거부한다(`reject_single_root`, `reject_unmanaged_single_file`, 병합 원본의 단일 스키마 거부, 공유 연결 없는 그래프 저장소의 비가용). 판본 표는 단일 SQLite에만 생기므로(S-09) 판본 표가 있는 저장소에는 닿지 않는다. 단일 SQLite를 받는 이관 도구를 더할 때 `version_migration_unsupported` 검사를 함께 넣는다.
+- 판본 표를 모르는 이관과 병합 도구(`merge_sqlite_stores`, `migrate_sqlite_to_pg`, `migrate_graph_identity`)는 판본 표가 있는 저장소에서 시작 전에 거부한다(`version_migration_unsupported`). 판본 표를 옮기는 방법은 #811이 정한다. 지금 이 세 도구는 단일 SQLite 파일을 열기 전에 거부한다(`reject_single_root`, `reject_unmanaged_single_file`, 병합 원본의 단일 스키마 거부, 공유 연결 없는 그래프 저장소의 비가용). 판본 표는 단일 SQLite에만 생기므로(S-09) 판본 표가 있는 저장소에는 닿지 않는다. 단일 SQLite를 받는 이관 도구를 더할 때 `version_migration_unsupported` 검사를 함께 넣는다.
 
 ## 11. 팩 삭제, 이동, fork
 
@@ -525,7 +525,7 @@
 입구별 겉모양(#848). 오류 이름과 오류 객체는 입구와 무관하게 같다.
 
 - MCP `ontology_record_versions`: 오류 객체를 응답으로 낸다. 묶음 안의 신원 키(`owner_id` 등)는 도구 디스패처가 먼저 `ForbiddenArgumentError`로 거부한다. 다른 입구에서는 `invalid_request`다.
-- REST `POST /api/versions`: 오류 객체를 `detail`에 싣는다. 입력 검증 400, 기대 상태와 트랜잭션 안 거부(`version_precondition_required`, `version_state_conflict`, 트랜잭션 안 이름들, `reserved_id`, `fork_copy_reingest_forbidden`, `version_build_stale`, `pack_write_rejected`) 409, `version_write_unavailable` 503, 예상 밖 실패 500이다. 팩 없음 404와 공개된 남의 팩 403의 `detail`은 `/api/nodes`와 같은 문장이다.
+- REST `POST /api/versions`: 오류 객체를 `detail`에 싣는다. 입력 검증 400, 기대 상태와 트랜잭션 안 거부(`version_precondition_required`, `version_state_conflict`, 트랜잭션 안 이름들, `reserved_id`, `fork_copy_reingest_forbidden`, `version_build_stale`, `pack_write_rejected`) 409, `version_write_unavailable` 503, 예상 밖 실패 500이다. 팩 없음 404와 공개된 남의 팩 403의 `detail`은 `/api/nodes`와 같은 문장이다. JSON 문법 오류와 고립 서러게이트가 든 본문은 묶음 검증 전에 422로 끝난다(#678).
 - CLI `versions record`와 `versions load`: 결과를 JSON 한 줄로 내고 거부와 실패는 종료 코드 1이다. 적재 대상 디렉터리가 없으면 `version_write_unavailable`로 거부한다. 적재기의 멈춤은 보고의 `stopped`(줄 번호, 분류, 오류 객체)다.
 
 성공 응답은 아래 모양이다.

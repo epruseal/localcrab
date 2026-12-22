@@ -296,35 +296,35 @@ class TestPackSelectionMCP:
     def test_auto_pack_selects_single_pack(self, local_env):
         _write_pack_manifest(
             local_env,
-            "nemotron-pack",
-            title="Nemotron Pack",
-            description="about nemotron",
-            keywords=["nemotron"],
+            "lantern-pack",
+            title="Lantern Pack",
+            description="about lantern",
+            keywords=["lantern"],
         )
         from opencrab.mcp import tools
 
-        # #147: nemotron-pack must be owned by the bound principal ("test-user")
+        # #147: lantern-pack must be owned by the bound principal ("test-user")
         # or auto_pack's candidate list is filtered to empty BEFORE scoring
         # (resolve_packs filters the disk registry to `p.pack_id in scope`
         # before choose_packs runs) regardless of how well the query matches.
         ctx = _mock_query_ctx(
-            [_make_query_result(pack_id="nemotron-pack")], sql=_owned_sql("nemotron-pack")
+            [_make_query_result(pack_id="lantern-pack")], sql=_owned_sql("lantern-pack")
         )
         with patch.object(tools, "_get_context", return_value=ctx):
-            resp = tools.ontology_query("tell me about nemotron", auto_pack=True)
+            resp = tools.ontology_query("tell me about lantern", auto_pack=True)
 
         # 정확히 1개 선택, pack_id 박제. score 값은 키워드/alias 가중 합이라 구조만 검증.
         assert len(resp["selected_packs"]) == 1
-        assert resp["selected_packs"][0]["pack_id"] == "nemotron-pack"
+        assert resp["selected_packs"][0]["pack_id"] == "lantern-pack"
         assert isinstance(resp["selected_packs"][0]["score"], float)
         assert isinstance(resp["selected_packs"][0]["matched"], list)
-        assert resp["pack_filter"]["pack_ids"] == ["nemotron-pack"]
+        assert resp["pack_filter"]["pack_ids"] == ["lantern-pack"]
         assert resp["pack_filter"]["auto_pack"] is True
         assert resp["pack_filter"]["include_unpackaged"] is False
         # 정상 선택 시 warnings 키는 없다.
         assert "warnings" not in resp["pack_filter"]
         # auto_pack이 effective_pack_ids를 hybrid.query에 전달했는지.
-        assert ctx["hybrid"].query.call_args.kwargs["pack_ids"] == ["nemotron-pack"]
+        assert ctx["hybrid"].query.call_args.kwargs["pack_ids"] == ["lantern-pack"]
 
     def test_pack_ids_take_priority_over_auto_pack(self, local_env):
         from opencrab.mcp import tools
@@ -345,17 +345,17 @@ class TestPackSelectionMCP:
     def test_auto_pack_below_threshold_falls_back(self, local_env):
         _write_pack_manifest(
             local_env,
-            "nemotron-pack",
-            title="Nemotron Pack",
-            description="about nemotron",
-            keywords=["nemotron"],
+            "lantern-pack",
+            title="Lantern Pack",
+            description="about lantern",
+            keywords=["lantern"],
         )
         from opencrab.mcp import tools
 
-        # #147: own nemotron-pack so it survives resolve_packs's scope filter
+        # #147: own lantern-pack so it survives resolve_packs's scope filter
         # and reaches choose_packs -- this test's whole point is that the
         # KEYWORD MATCH is what falls short, not the scope filter.
-        ctx = _mock_query_ctx([], sql=_owned_sql("nemotron-pack"))
+        ctx = _mock_query_ctx([], sql=_owned_sql("lantern-pack"))
         with patch.object(tools, "_get_context", return_value=ctx):
             resp = tools.ontology_query("totally unrelated random words", auto_pack=True)
 
@@ -365,7 +365,7 @@ class TestPackSelectionMCP:
         # exactly the one owned pack (auto_pack couldn't select FROM it, but
         # the fallback filter is still "everything you may read", not "no
         # filter").
-        assert resp["pack_filter"]["pack_ids"] == ["nemotron-pack"]
+        assert resp["pack_filter"]["pack_ids"] == ["lantern-pack"]
         assert resp["pack_filter"]["auto_pack"] is True
         # #147: wording changed -- there is no more "full-store search" state
         # to fall back to; the fallback is the caller's own readable scope.
@@ -514,23 +514,23 @@ class TestPackSelectionCLI:
         }
 
     def test_cli_auto_pack_selects_and_emits_info(self, local_env):
-        self._bootstrap_cli_user("nemotron-pack")
+        self._bootstrap_cli_user("lantern-pack")
         _write_pack_manifest(
             local_env,
-            "nemotron-pack",
-            title="Nemotron Pack",
-            description="about nemotron",
-            keywords=["nemotron"],
+            "lantern-pack",
+            title="Lantern Pack",
+            description="about lantern",
+            keywords=["lantern"],
         )
         result, env = self._run_envelope(
-            ["query", "tell me about nemotron", "--auto-pack", "--json-envelope"]
+            ["query", "tell me about lantern", "--auto-pack", "--json-envelope"]
         )
         assert result.exit_code == 0
-        assert "auto-pack selected 'nemotron-pack'" in result.output
-        assert env["pack_filter"]["pack_ids"] == ["nemotron-pack"]
+        assert "auto-pack selected 'lantern-pack'" in result.output
+        assert env["pack_filter"]["pack_ids"] == ["lantern-pack"]
         assert env["pack_filter"]["auto_pack"] is True
         assert len(env["selected_packs"]) == 1
-        assert env["selected_packs"][0]["pack_id"] == "nemotron-pack"
+        assert env["selected_packs"][0]["pack_id"] == "lantern-pack"
 
     def test_cli_pack_id_priority_warns_to_stderr(self, local_env):
         self._bootstrap_cli_user("pack-a")
