@@ -490,22 +490,6 @@ def test_t11_e15_migrate_chroma_script_rejects_before_chroma_paths(tmp_path, mon
     assert not (root / "chroma").exists()
 
 
-@pytest.mark.parametrize("variant", ["skip_graph", "dry_run"])
-def test_t11_e16_migrate_to_local_rejects_before_preflight(tmp_path, monkeypatch, variant):
-    """T11-E16: migrate_to_local._run()이 preflight와 백업과 makedirs 앞에서 거부한다."""
-    module = _script("migrate_to_local")
-    root = _synthetic_root(tmp_path)
-
-    def _preflight_must_not_run(args):
-        raise AssertionError("preflight ran before the single root guard")
-
-    monkeypatch.setattr(module, "preflight", _preflight_must_not_run)
-    args = SimpleNamespace(
-        local_data_dir=str(root), skip_graph=(variant == "skip_graph"), dry_run=(variant == "dry_run")
-    )
-    _expect_rejected_and_unchanged(root, lambda: module._run(args))
-
-
 def test_t11_e17_import_obsidian_vault_rejects_before_lock_and_docs(tmp_path, monkeypatch):
     """T11-E17: import_vault()가 write.lock과 docs 디렉터리를 만들기 전에 거부한다."""
     import contextlib
@@ -520,7 +504,7 @@ def test_t11_e17_import_obsidian_vault_rejects_before_lock_and_docs(tmp_path, mo
     monkeypatch.setattr(auth, "principal_scope", lambda principal: contextlib.nullcontext())
 
     def run():
-        module.import_vault(vault, "bolt://127.0.0.1:1", "u", "p", "db", root)
+        module.import_vault(vault, root)
 
     _expect_rejected_and_unchanged(root, run)
     assert not (root / "write.lock").exists() and not (root / "docs").exists()
@@ -581,45 +565,6 @@ def test_t11_e19_cleanup_heartbeat_rejects_before_load_and_write_lock(tmp_path, 
     }
     _expect_rejected_and_unchanged(root, calls[entry])
     assert not (root / "write.lock").exists()
-
-
-class _ReachedNeo4jError(Exception):
-    """거부 지점을 지나 Neo4j 연결 단계에 닿았다는 표지."""
-
-
-def _reach_neo4j(*args, **kwargs):
-    raise _ReachedNeo4jError
-
-
-@pytest.mark.parametrize("variant", ["a_default_output", "b_explicit_under_root"])
-def test_t11_e20_export_pack_graph_rejects_before_output_mkdir(tmp_path, monkeypatch, variant):
-    """T11-E20: export_pack_graph_from_neo4j가 출력 디렉터리를 만들기 전에 거부한다. 기본 출력과 root 아래 명시 출력이다."""
-    pytest.importorskip("neo4j")
-    module = _script("export_pack_graph_from_neo4j")
-    root = _synthetic_root(tmp_path)
-    _env(monkeypatch, root)
-    argv = ["export_pack_graph_from_neo4j.py"]
-    if variant == "b_explicit_under_root":
-        argv += ["--output", str(root / "deep" / "stage" / "out.jsonl")]
-    monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setattr(module, "make_driver", _reach_neo4j)
-    _expect_rejected_and_unchanged(root, module.main)
-    assert not (root / "packs").exists() and not (root / "deep").exists()
-
-
-@pytest.mark.parametrize("variant", ["a_default_stage", "b_explicit_stage_under_root"])
-def test_t11_e22_import_pack_graph_rejects_before_connecting_or_writing_status(tmp_path, monkeypatch, variant):
-    """T11-E22: import_pack_graph_to_neo4j가 Neo4j에 닿기 전에 거부한다. 상태 파일은 stage의 부모에 쓰인다."""
-    module = _script("import_pack_graph_to_neo4j")
-    root = _synthetic_root(tmp_path)
-    _env(monkeypatch, root)
-    argv = ["import_pack_graph_to_neo4j.py"]
-    if variant == "b_explicit_stage_under_root":
-        argv += ["--stage", str(root / "deep" / "stage")]
-    monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setattr(module, "Neo4jStore", _reach_neo4j)
-    _expect_rejected_and_unchanged(root, module.main)
-    assert not (root / "packs").exists() and not (root / "deep").exists()
 
 
 @pytest.mark.parametrize("command", ["backfill-pack-id", "source-fts-orphans"])
@@ -779,31 +724,20 @@ def test_t11_e21_build_nemotron_rejects_before_stage_mkdir(tmp_path, monkeypatch
 def test_t11_g9_script_targets_outside_the_root_pass_the_guard(tmp_path, monkeypatch):
     """T11-G9: LOCAL_DATA_DIR이 단일 root여도 root 밖으로 쓰는 스크립트 출력은 거부되지 않는다(거짓 거부 0).
 
-    export는 root 밖 명시 출력에서 Neo4j 연결 단계에, build는 root 밖 출력과 root 밖 local-data-dir에서
-    parquet 검사 단계에 닿는다. 닿았는지는 각 단계의 고유한 예외로 가린다.
+    build는 root 밖 출력과 root 밖 local-data-dir에서 parquet 검사 단계에 닿는다. 닿았는지는 그 단계의
+    고유한 예외로 가린다.
     """
-    pytest.importorskip("neo4j")
     pytest.importorskip("pyarrow")
-    export = _script("export_pack_graph_from_neo4j")
     build = _script("build_nemotron_personas_korea_pack")
     root = _synthetic_root(tmp_path)
     _env(monkeypatch, root)
     before = _snapshot(root)
-    monkeypatch.setattr(sys, "argv", ["export_pack_graph_from_neo4j.py", "--output", str(tmp_path / "o" / "x.jsonl")])
-    monkeypatch.setattr(export, "make_driver", _reach_neo4j)
-    with pytest.raises(_ReachedNeo4jError):
-        export.main()
     args = SimpleNamespace(
         dataset_root=str(tmp_path / "dataset"), output_root=str(tmp_path / "p"), local_data_dir=str(tmp_path / "ld"),
         reset=False, reset_ingest=False, no_zip=True, progress_every=1, sqlite_batch_nodes=1,
     )  # fmt: skip
     with pytest.raises(RuntimeError, match="expected 9 parquet shards"):
         build.build(args)
-    imp = _script("import_pack_graph_to_neo4j")
-    monkeypatch.setattr(sys, "argv", ["import_pack_graph_to_neo4j.py", "--stage", str(tmp_path / "s" / "stage")])
-    monkeypatch.setattr(imp, "Neo4jStore", _reach_neo4j)
-    with pytest.raises(_ReachedNeo4jError):
-        imp.main()
     assert _snapshot(root) == before
 
 

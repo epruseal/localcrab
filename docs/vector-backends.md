@@ -11,11 +11,11 @@
 
 | 축 | 값 | 의미 |
 |----|----|------|
-| `STORAGE_MODE` | `local`(기본) / `kuzu` / `docker` / `pg` | 그래프·문서·SQL 스토어 위치. `local`은 SQLite 그래프를 쓰고 `kuzu`는 문서·SQL·벡터만 local로 선택하며 그래프는 capability-negative facade를 반환한다. `docker`는 Neo4j/MongoDB/PostgreSQL 외부 서비스, `pg`는 4스토어 전부 PostgreSQL(별도 분기, `is_local=False`)이다. |
+| `STORAGE_MODE` | `local`(기본) / `pg` | 그래프·문서·SQL 스토어 위치. `local`은 SQLite, `pg`는 4스토어 전부 PostgreSQL(별도 분기, `is_local=False`)이다. |
 | `VECTOR_BACKEND` | 미설정(조건부) / `chroma` / `sqlite-vec` / `pgvector` | 벡터를 저장·검색하는 백엔드. 임베딩 축과 독립 |
 | `EMBEDDING_BACKEND` | `openai`(기본) / `local` | 텍스트를 벡터로 바꾸는 방식. 벡터 백엔드 축과 독립 |
 
-> **운영 권장**: `local`(SQLite 단일 규율)이 기본 권장이며, `docker`(Neo4j+MongoDB+PostgreSQL+Chroma 4종 혼합)는 다중 테넌트 등 SaaS 규모 전제가 아니면 4종 스토어 관리 비용이 개별 이점을 상회해 비권장이다. 실시간 동시 write(MCP 서빙 중 백그라운드 로더) 또는 벡터 수백만 스케일이 확정 요구이면 `pg`(PostgreSQL 단일 통합, MVCC 다중 라이터)로 이행한다. 다중 라이터 운영 기준을 따른다.
+> **운영 권장**: `local`(SQLite 단일 규율)이 기본 권장이다. 실시간 동시 write(MCP 서빙 중 백그라운드 로더) 또는 벡터 수백만 스케일이 확정 요구이면 `pg`(PostgreSQL 단일 통합, MVCC 다중 라이터)로 이행한다. 다중 라이터 운영 기준을 따른다.
 
 ---
 
@@ -30,9 +30,9 @@ VECTOR_BACKEND 명시됨?
   → 아니오:
       STORAGE_MODE == "pg"
         → "pgvector"
-      is_local(STORAGE_MODE in {local, kuzu}) AND EMBEDDING_BACKEND == "openai"
+      STORAGE_MODE == "local" AND EMBEDDING_BACKEND == "openai"
         → "sqlite-vec"
-      그 외 (STORAGE_MODE == "docker" 이거나 EMBEDDING_BACKEND == "local")
+      그 외 (EMBEDDING_BACKEND == "local")
         → "chroma"
 ```
 
@@ -51,22 +51,18 @@ sqlite-vec 표준 차원(KURE 1024d)과 맞지 않기 때문이다. sqlite-vec�
 
 | STORAGE_MODE | EMBEDDING_BACKEND | VECTOR_BACKEND(명시 안 함) | 해석 결과 | 비고 |
 |---|---|---|---|---|
-| `local`/`kuzu` | `openai`(기본) | _(미설정)_ | **`sqlite-vec`** | 아무 설정 없이 local 축을 실행할 때 기본 경로이며 `kuzu`의 그래프 capability를 활성화하지 않는다. |
-| `local`/`kuzu` | `local` | _(미설정)_ | `chroma` | minilm 384d, ChromaDB PersistentClient |
-| `docker` | `openai` | _(미설정)_ | `chroma` | docker 모드는 항상 Chroma(HttpClient) — VECTOR_BACKEND 조건에 `is_local` 필요 |
-| `docker` | `local` | _(미설정)_ | `chroma` | 동일 |
+| `local` | `openai`(기본) | _(미설정)_ | **`sqlite-vec`** | 아무 설정 없이 실행할 때의 기본 경로 |
+| `local` | `local` | _(미설정)_ | `chroma` | minilm 384d, ChromaDB PersistentClient |
 
 | STORAGE_MODE | EMBEDDING_BACKEND | VECTOR_BACKEND(명시) | 결과 | 가능 여부 |
 |---|---|---|---|---|
-| `local`/`kuzu` | `openai` | `sqlite-vec` | 사용 | 가능(기본과 동일, 명시해도 무방) |
-| `local`/`kuzu` | `openai` | `chroma` | 사용 | 가능(명시 롤백) |
-| `local`/`kuzu` | `local` | `sqlite-vec` | **기동 실패** | **불가** — `ValueError`(minilm 384d는 sqlite-vec 미지원) |
-| `local`/`kuzu` | `local` | `chroma` | 사용 | 가능(minilm 기본 조합) |
-| `docker` | 무관 | `chroma` | 사용 | 가능(docker 모드 표준) |
-| `docker` | 무관 | `sqlite-vec` | 사용(단, 로컬 파일 경로) | 코드상 `is_local` 체크 없이 backend 자체는 동작하나, docker 모드에서 vector만 SQLite로 로컬화하는 조합은 설계 의도 밖 — 권장하지 않음 |
+| `local` | `openai` | `sqlite-vec` | 사용 | 가능(기본과 동일, 명시해도 무방) |
+| `local` | `openai` | `chroma` | 사용 | 가능(명시 롤백) |
+| `local` | `local` | `sqlite-vec` | **기동 실패** | **불가** — `ValueError`(minilm 384d는 sqlite-vec 미지원) |
+| `local` | `local` | `chroma` | 사용 | 가능(minilm 기본 조합) |
 | `pg` | `openai` | _(미설정)_ | **`pgvector`** | `STORAGE_MODE=pg`이면 자동 선택(4스토어 전부 PG) |
 | `pg` | `local` | 무관 | **기동 실패** | **불가** — `ValueError`(minilm 384d는 pgvector 미지원, sqlite-vec와 동일 가드) |
-| `local`/`kuzu`/`docker` | `openai` | `pgvector` | 사용(벡터만 PG) | 가능: `STORAGE_MODE!=pg`여도 명시하면 벡터만 PG로 보낼 수 있음 |
+| `local` | `openai` | `pgvector` | 사용(벡터만 PG) | 가능: `STORAGE_MODE!=pg`여도 명시하면 벡터만 PG로 보낼 수 있음 |
 
 ---
 
@@ -118,6 +114,11 @@ MATCH 스캔은 ~336ms(행당 vtab 오버헤드), 임의 point 접근은 ~0.76ms
 다른 저장소 객체가 써도 다음 쿼리가 캐시를 새로 만든다. 비벡터 commit은 stamp를 바꾸지 않으므로
 새로 만들지 않는다(#707).
 
+전체 빌드는 양자화한 행을 DB 옆의 파일 `<DB 파일>.<표 이름>.anncache`에 남긴다(#956). 새 프로세스의 첫
+질의는 float 청크를 모두 읽지 않고 이 파일을 되살린 뒤 파일에 없는 행만 읽는다. 파일은 CRC, DB의 이력,
+`embedding_bit` 열로 확인한 뒤에만 쓴다. 유도 데이터이므로 지워도 된다. 설정은 없다.
+설계: `docs/issue-956-ann-cold-start.md`.
+
 캐시를 새로 만들 때는 마지막으로 설치한 캐시를 기준으로 바뀐 행만 반영한다(#820). 기준의 최대
 rowid보다 큰 행만 읽고, 행 수로 삭제를 알아챈 경우에만 rowid 목록을 읽어 사라진 행을 뺀다. 새 행이 든
 벡터 청크만 읽어 전체 빌드와 같은 코드로 양자화하고, 팩 코드는 전체 빌드와 같은 규칙(rowid 순 첫
@@ -129,15 +130,16 @@ rowid보다 큰 행만 읽고, 행 수로 삭제를 알아챈 경우에만 rowid
 
 증분의 전제는 기존 rowid의 벡터와 팩 값이 바뀌지 않는다는 것이다. 이 저장소와 팩 이동은 벡터를 바꿀 때
 `DELETE` 뒤 `INSERT`를 쓴다. vec0는 파티션 키 `UPDATE`를 거부한다. 저장소 밖에서 `embedding`을 제자리
-`UPDATE`하면 그 행의 캐시 값은 다음 전체 빌드까지 낡은 채 남는다. 그런 쓰기는 지원하지 않는다.
+`UPDATE`하면 그 행의 캐시 값은 다음 전체 빌드까지 낡은 채 남는다. 행 파일이 그 값을 다음 프로세스로
+넘기므로 재시작으로는 풀리지 않는다(#956). 그런 쓰기는 지원하지 않는다. 이미 했으면 서비스를 멈추고
+`*.anncache`를 지운다.
 
-행 배열(bit, int8, scale)은 여유 용량을 둔 버퍼에 있다. 여유분은 행 수의 1/16(최소 256행)이다.
-캐시는 앞쪽 행만 뷰로 쥔다. 삽입만 있는 갱신은 기준이 버퍼의 사용 길이와 같을 때만 뒤쪽 빈칸에 새
-행을 쓴다. 그래서 질의가 읽는 배열은 바뀌지 않는다. 삭제가 있는 갱신과 용량을 넘는 갱신은 새 버퍼로
-옮긴다. 이때 기준과 새 버퍼가 함께 있어 int8 행렬 크기만큼 일시 메모리가 더 든다. 증분이 전체 빌드로
-넘어가면 빌드 전에 기준을 놓는다. 무효화 뒤에도 기준 캐시는 다음 갱신까지 메모리에 남는다. 그 크기는
-무효화 전에 쓰던 캐시와 같다. 블록 목록은 모든 소비 지점과 필드 동일성 계약을 바꿔야 해서 택하지
-않았다.
+행 배열(bit, int8, scale)은 여유 용량을 둔 버퍼의 칸에 있다. 여유분은 행 수의 1/16(최소 256행)이다.
+캐시의 `slots`가 행마다 칸 번호를 갖는다(#956). 갱신은 새 행을 빈칸에 쓰고, 지운 행은 칸 번호만 뺀다.
+한 번 쓴 칸은 다시 쓰지 않으므로 질의가 읽는 값은 바뀌지 않는다. 빈칸이 모자라거나, 버린 칸이 산 칸보다
+많거나, 행 파일에 없는 행이 든 청크가 많아지면 산 행을 새 버퍼로 옮긴다. 파일을 쓸 수 있으면 새 버퍼는 새
+파일의 메모리 맵이다. 증분이 전체 빌드로 넘어가면 빌드 전에 기준을 놓는다. 무효화 뒤에도 기준 캐시는 다음
+갱신까지 메모리에 남는다. 그 크기는 무효화 전에 쓰던 캐시와 같다.
 연결에 트랜잭션이 열려 있으면 그 쿼리는 두 모드 모두 캐시를 쓰지 않는다. 미커밋 상태로 빌드한
 캐시가 롤백 뒤에 남지 않게 하려는 규칙이다. 그때 팩 값을 partition key로 밀어 넣을 수 있는
 쿼리(`pack_id`가 값 하나이거나 `$in` 목록)는 팩별 exact KNN을 쓴다. 다만 다섯 파일 모드에서
@@ -209,7 +211,9 @@ C(`VECTOR_ANN_COARSE_K`)로 튜닝한다. 게이트: 2단계 top-10 vs exact top
 ≥0.95. 실측 수치는 아래 게이트 표 참고. C는 코퍼스 크기로 클램프된다.
 
 **메모리 비용.** 캐시는 프로세스당 약 1.15MB/1k벡터(int8 1KB + bit 128B +
-scale/ids) — 179k 기준 ~210MB. serve 다중 인스턴스는 각자 캐시를 가진다.
+scale/ids) — 179k 기준 ~210MB. 행 파일을 쓰면 bit, int8, scale은 파일의 메모리 맵이다. 같은 파일을 연
+serve 인스턴스들이 페이지를 나누어 쓰고, 메모리가 모자라면 swap 없이 회수된다(#956). ids, rowid와 파일을
+쓴 뒤의 새 행은 인스턴스마다 따로 가진다. 파일을 쓰지 못하면 전량을 각자 가진다. 디스크에는 같은 크기의 파일이 생긴다.
 
 **게이트 실측 (179,784 KURE 1024d 실데이터 사본, `scripts/qa/bench_vector_backend.py --mode binary`):**
 
@@ -251,11 +255,11 @@ opencrab serve
 `VECTOR_ANN=binary`를 다시 켜도 마이그레이션 재실행이 필요 없다. bit 컬럼 자체를
 제거하려면 마이그레이션 전 백업(`--backup-to`)으로 파일을 되돌린다(스키마 원복).
 
-### `chroma` (docker 모드 기본 / local+minilm 조합 기본)
+### `chroma` (local+minilm 조합 기본)
 
 - **장점**
   - **HNSW ANN**이라 전역(pack 미지정) 검색이 대규모에서도 빠르다.
-  - **docker 모드 HTTP 서버 지원**(`CHROMA_HOST`/`CHROMA_PORT`) — 별도 서비스로 분리 운영 가능.
+  - `STORAGE_MODE=pg`에서 명시하면 HTTP 서버(`CHROMA_HOST`/`CHROMA_PORT`)를 쓴다.
   - **minilm 기본 임베딩 함수 내장** — 별도 서버·GGUF 없이 설정 0으로 바로 동작.
   - 성숙도가 sqlite-vec보다 높음(오래된 프로덕션 사용 이력).
 - **단점**
@@ -495,7 +499,7 @@ opencrab serve
 - 스크립트는 **재임베딩하지 않는다** — KURE 벡터를 그대로 복사한다. `--dry-run`,
   `--force`, `--batch` 옵션 지원. Chroma 원본은 삭제하지 않는(비파괴) 동작.
 
-### SQLite(local/kuzu) → PG-unified (`STORAGE_MODE=pg`) 전환
+### SQLite(local) → PG-unified (`STORAGE_MODE=pg`) 전환
 
 전체 절차는 [마이그레이션 문서의 7절](./migrations.md#7-sqlite에서-postgresql로)이 정본이다.
 그래프 저장소는 이 스크립트로 옮기지 못한다(그래프 적용은 자격 검증 전까지 거부된다).
@@ -553,7 +557,7 @@ opencrab serve
 | `EMBED_DIM` | `1024` | 임베딩 차원(모델에 맞게 설정) |
 | `LOCAL_GGUF_PATH` | _(자동 다운로드)_ | 로컬 GGUF 폴백 경로 |
 | `EMBED_COLLECTION` | `opencrab_vectors_kure` | openai 백엔드 전용 Chroma 컬렉션명(`VECTOR_BACKEND=chroma`일 때) |
-| `CHROMA_HOST` / `CHROMA_PORT` | `localhost` / `8000` | docker 모드 Chroma HTTP 서버 주소 |
+| `CHROMA_HOST` / `CHROMA_PORT` | `localhost` / `8000` | `STORAGE_MODE=pg`에서 `VECTOR_BACKEND=chroma`를 고를 때의 Chroma HTTP 서버 주소 |
 | `CHROMA_COLLECTION` | `opencrab_vectors` | minilm(local) 임베딩 전용 Chroma 컬렉션명 |
 
 ---

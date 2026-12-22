@@ -66,10 +66,7 @@ class FakeGraphStore:
         `find_by_relations` never returns edge properties. This double
         applies the endpoint half to its canned rows so that a fixture with
         out-of-scope rows still exercises the scoped path. The edge half is
-        each store's own; it is pinned per backend (SQL by the isolation
-        suite, Kuzu by tests/test_kuzu_graph_store.py, Neo4j by the
-        mock-session tests in tests/test_neo4j_helpers.py) rather than
-        here.
+        each store's own; the isolation suite pins it rather than this file.
         """
         if self._raise_on_find_by_relations:
             raise RuntimeError("relation query boom")

@@ -1,53 +1,21 @@
-"""
-#168 (Fix G) regression: the installed Neo4j Python driver can raise a bare
-``ValueError`` from its own PackStream wire-protocol decoder (confirmed by
-direct read of the installed driver's
-``neo4j/_codec/packstream/v1/__init__.py``) -- unrelated to any of this
-codebase's own ``ValueError`` raises (mutual-exclusion, anchor-shape
-mismatch, grammar validation), all of which happen BEFORE the Neo4j-write
-try block in ``OntologyBuilder.add_node``/``add_edge`` is ever entered.
+"""#168 (Fix G) regression: which ``ValueError`` from a graph write reaches the caller.
 
-Before this fix, that try block's except-tuple included ``ValueError``
-alongside ``NodeIdentityConflict``/``EdgeIdentityConflict``/
-``GraphSchemaMigrationRequired``/``GraphWriteUnavailable`` and re-raised it
-unconverted -- letting the driver's own decode-error text (which can carry
-wire-protocol/marker detail) escape all the way to
-``opencrab/mcp/tools/graph.py``'s handler-level
+A bare ``ValueError`` raised DURING the graph write is not this codebase's
+own rejection. Its text can carry low-level driver detail, so
+``OntologyBuilder.add_node``/``add_edge`` record it through
+``_safe_store_status(exc)`` (the exception's type name only) and do not
+re-raise it to ``opencrab/mcp/tools/graph.py``'s handler-level
 ``except ValueError as exc: return {"error": str(exc), ...}``.
 
-The fix removes ``ValueError`` from that tuple, so an unanticipated
-``ValueError`` raised DURING the write call now falls through to the
-existing ``except Exception as exc:`` branch and is recorded via
-``_safe_store_status(exc)`` (the exception's type name only) instead of
-being blindly re-raised.
+``GraphPropertyValidationError(ValueError)`` is the marker that this
+codebase's own property and identity validation raises
+(``opencrab/common/graph_identity.py``). It stays in the re-raise tuple, so a
+caller-data-shape rejection keeps its own safe message instead of an opaque
+``"error: ValueError"`` per-store failure.
 
-This is the reverse-mutation check Fix G's "lossless" claim requires: revert
-the tuple change (put ``ValueError`` back) and these two tests must go RED,
-because the stub's ``ValueError`` would then propagate straight out of
-``add_node``/``add_edge`` instead of landing in the returned receipt.
-
-Follow-up (same issue, dual adversarial verification round 1): removing
-``ValueError`` wholesale from the tuple above also silently swallowed this
-codebase's OWN input/property validation failures
-(``opencrab/common/graph_identity.py``'s ``prepare_node``/
-``normalize_node_properties``/``normalize_edge_properties``, and
-``opencrab/stores/neo4j_store.py``'s ``_label``/``_clean_node_properties``),
-because some of those validation calls happen INSIDE the Neo4j write
-transaction closure (``update_node``'s incident-edge refresh loop,
-``upsert_edge``'s stored-property re-validation), not only before it. That
-silently reclassified a caller-data-shape rejection (previously surfaced
-with its own safe message via ``opencrab/mcp/tools/graph.py``'s
-``except ValueError as exc: return {"error": str(exc), "valid": False}``
-and ``opencrab/pack/load.py``'s three ``except ValueError as ve: skip += 1``
-sites) as an opaque ``"error: ValueError"`` per-store failure instead.
-
-The fix adds ``GraphPropertyValidationError(ValueError)`` -- a marker
-subclass every raise site in ``graph_identity.py`` (plus the two targeted
-sites in ``neo4j_store.py`` reachable from this try block) now uses -- back
-into the re-raise tuple. A driver-native bare ``ValueError`` (not an
-instance of this subclass) still falls through to the generic path proven
-by the two tests above; a ``GraphPropertyValidationError`` now re-raises
-with its own safe, fixed message intact instead of being absorbed.
+Reverse mutation: put bare ``ValueError`` back into the re-raise tuple and the
+first two tests go RED; remove ``GraphPropertyValidationError`` and the last
+two go RED.
 """
 
 from __future__ import annotations
@@ -65,18 +33,13 @@ from opencrab.stores.sql_store import SQLStore
 from tests._pack_fixtures import ensure_test_user
 
 
-class _DriverPackStreamErrorGraphStub:
-    """Graph store stub whose write calls raise the SAME exception shape
-    the installed Neo4j driver's PackStream decoder raises on a malformed
-    or unrecognized wire marker: a bare ``ValueError``, not a
-    ``neo4j.exceptions`` type. See this module's docstring for where that
-    was confirmed in the installed driver's own source.
+class _BareValueErrorGraphStub:
+    """Graph store stub whose write calls raise a bare ``ValueError``.
 
     The identity-guard probe methods (``get_node``/``get_nodes_by_id``/
     ``get_edge``/``lookup_node_type``) answer "this id is free" / "resolves
-    to a fixed type", same as ``test_mongo_unit.py``'s ``_AvailableGraphStub``
-    -- so the write call below is actually reached instead of being refused
-    earlier by the identity guard.
+    to a fixed type", so the write call below is actually reached instead of
+    being refused earlier by the identity guard.
     """
 
     available = True
@@ -94,10 +57,10 @@ class _DriverPackStreamErrorGraphStub:
         return "StubType"
 
     def upsert_node(self, **kwargs):  # noqa: ARG002
-        raise ValueError("Unknown PackStream marker 7F")
+        raise ValueError("low-level driver detail")
 
     def upsert_edge(self, *args, **kwargs):  # noqa: ARG002
-        raise ValueError("Unknown PackStream marker 7F")
+        raise ValueError("low-level driver detail")
 
 
 def _make_builder() -> tuple[OntologyBuilder, str]:
@@ -107,19 +70,19 @@ def _make_builder() -> tuple[OntologyBuilder, str]:
     ensure_test_user(sql, "test-user")
     pack_id = create_pack(sql, "test-user", "issue168-valueerror-test-pack")
     mongo = MagicMock(available=False)
-    builder = OntologyBuilder(neo4j=_DriverPackStreamErrorGraphStub(), mongo=mongo, sql=sql)
+    builder = OntologyBuilder(neo4j=_BareValueErrorGraphStub(), mongo=mongo, sql=sql)
     return builder, pack_id
 
 
 @pytest.mark.usefixtures("bind_test_principal")
-class TestNeo4jDriverBareValueErrorIsNotReraisedOrLeaked:
-    def test_add_node_neo4j_bare_valueerror_is_caught_not_reraised(self):
+class TestBareValueErrorIsNotReraisedOrLeaked:
+    def test_add_node_bare_valueerror_is_caught_not_reraised(self):
         builder, pack_id = _make_builder()
 
         # Must NOT raise -- add_node/add_edge never propagate a per-store
         # write failure to the caller (see builder.py's module docstring).
         # Before Fix G, ValueError sat in the re-raise tuple and this call
-        # would raise ValueError("Unknown PackStream marker 7F") instead of
+        # would raise ValueError("low-level driver detail") instead of
         # returning a dict.
         result = builder.add_node(
             "subject", "User", "u-issue168",
@@ -132,7 +95,7 @@ class TestNeo4jDriverBareValueErrorIsNotReraisedOrLeaked:
         # per-store failure in this module (_safe_store_status).
         assert result["stores"]["graph"] == "error: ValueError"
 
-    def test_add_edge_neo4j_bare_valueerror_is_caught_not_reraised(self):
+    def test_add_edge_bare_valueerror_is_caught_not_reraised(self):
         builder, pack_id = _make_builder()
         builder.add_node(
             "subject", "User", "u-issue168-from",
@@ -154,15 +117,9 @@ class TestNeo4jDriverBareValueErrorIsNotReraisedOrLeaked:
 
 
 class _GraphPropertyValidationGraphStub:
-    """Graph store stub whose write calls raise
-    ``GraphPropertyValidationError`` with the SAME message the real
-    validation helpers use (``opencrab/common/graph_identity.py``'s
-    ``normalize_node_properties``/``normalize_edge_properties``, or
-    ``opencrab/stores/neo4j_store.py``'s ``_clean_node_properties``) --
-    simulating the incident-edge-refresh / stored-property re-validation
-    call that happens INSIDE the Neo4j write transaction closure, which is
-    what this issue's dual adversarial verification round 1 found is
-    reachable from ``add_node``/``add_edge``'s try block.
+    """Graph store stub whose write calls raise ``GraphPropertyValidationError``
+    with the message the real validation helpers use
+    (``normalize_node_properties``/``normalize_edge_properties``).
     """
 
     available = True
@@ -223,7 +180,7 @@ def _make_property_validation_edge_builder() -> tuple[OntologyBuilder, str]:
 class TestGraphPropertyValidationErrorIsReraisedNotAbsorbed:
     """Counterexample this issue's dual adversarial verification round 1
     raised against the first version of this fix: a ``ValueError`` this
-    codebase's own property/identity validation raises INSIDE the Neo4j
+    codebase's own property/identity validation raises INSIDE the graph
     write try block (not the driver's own bare ``ValueError``) must keep
     stopping the whole write and keep its own safe message -- not get
     silently absorbed into ``_safe_store_status(exc) == "error: ValueError"``

@@ -28,7 +28,7 @@ A 6th event type, fired by a since-DELETED ``on_promotion`` hook, is gone
 for good (issue #66: zero callers, and no code shape matches its
 per-node_id signature — see git history / the PR discussion for why).
 
-STORAGE (issue #105): in local/kuzu (SQLite) mode this table lives in its
+STORAGE (issue #105): in local (SQLite) mode this table lives in its
 OWN file, ``billing.db`` — NOT ``opencrab.db``, which ontology_nodes /
 impact_records / lever_simulations / rebac_policies share. Those tables are
 written under the cross-process ``write.lock``; ``opencrab.db``'s SQLAlchemy
@@ -49,7 +49,7 @@ still serialise even under WAL. The only structural fix is not sharing the
 file: no query anywhere in this codebase JOINs ``billing_events`` with
 another table (confirmed by grep), so there was never a reason for it to be
 there. See ``opencrab.stores.factory.make_billing_sql_store`` for the store
-construction. PG/docker mode is unaffected (PostgreSQL uses row-level
+construction. PG mode is unaffected (PostgreSQL uses row-level
 locking, not a whole-file lock) and keeps billing_events on the same
 database as everything else.
 

@@ -1,20 +1,13 @@
 """Tests for `list_sources_scoped` (issue #201 §4-B).
 
-Two backends, two fixture styles -- matching the precedents already in this
-suite:
-  - `_SqlDocStoreBase`'s shared implementation, exercised through the real
-    SQLite subclass (`LocalSQLDocStore`), same `tmp_path` fixture pattern as
-    `test_local_sql_doc_store.py`.
-  - `MongoStore`, via a mocked `find().limit()` collection double -- there is
-    no Mongo server in this environment, matching
-    `test_read_scope_isolation.py::TestMongoDocStoreScoping`'s approach for
-    `list_nodes_scoped`.
+`_SqlDocStoreBase`'s shared implementation, exercised through the real
+SQLite subclass (`LocalSQLDocStore`), same `tmp_path` fixture pattern as
+`test_local_sql_doc_store.py`.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -199,86 +192,6 @@ class TestListSourcesScopedSurvivesMalformedMetadata:
         assert store.count_sources_scoped([PACK_A]) == 1
 
 
-class TestListSourcesScopedMongo:
-    """No Mongo server in this environment -- a collection double is enough
-    to pin that the ownership filter reaches the query at all, matching
-    `test_read_scope_isolation.py::TestMongoDocStoreScoping`'s approach for
-    `list_nodes_scoped`."""
-
-    def _store(self, rows):
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore.__new__(MongoStore)
-        store._available = True
-        cursor = MagicMock()
-        cursor.limit.return_value = rows
-        collection = MagicMock()
-        collection.find.return_value = cursor
-        store._db = {"sources": collection}
-        return store, collection
-
-    def test_query_carries_the_pack_filter(self):
-        store, collection = self._store([])
-        store.list_sources_scoped([PACK_A, PACK_B], limit=10)
-
-        query = collection.find.call_args[0][0]
-        pack_clause = query["$or"][0]["metadata.pack_id"]
-        assert pack_clause["$in"] == [PACK_A, PACK_B]
-        assert pack_clause["$type"] == "string"
-        fallback = query["$or"][1]["$and"][1]["metadata.source"]
-        assert fallback["$in"] == [PACK_A, PACK_B]
-        # Issue #222: `$type` on the fallback leg too. All three membership
-        # legs go through one helper, so they move together -- but if anyone
-        # inlines one, this is the assertion that notices.
-        assert fallback["$type"] == "string"
-        # Array exclusions on every leg and on the container. Without them
-        # `$in`/`$type` match array ELEMENTS and the dotted path traverses an
-        # array-valued `metadata`, so rows outside the pack entered fork's
-        # copy range. `tests/test_mongo_owner_equivalence.py` pins the
-        # verdicts these produce against a real SQL store.
-        not_array = {"$type": "array"}
-        assert query["metadata"] == {"$not": not_array}
-        assert pack_clause["$not"] == not_array
-        assert fallback["$not"] == not_array
-        assert query["$or"][1]["$and"][0]["metadata.pack_id"]["$not"] == not_array
-
-    def test_t94_projection_carries_text_matching_the_sql_sibling(self):
-        """T94 (design §15-3): the scoped query's projection must match the
-        SQL sibling's row shape, which includes `text` -- fork's step-16
-        copy loop reads it straight off each row. Reverse-mutation: a
-        `"text": 0` exclusion restored in the projection would leave the
-        `"text" not in projection` assertion failing."""
-        store, collection = self._store([])
-        store.list_sources_scoped([PACK_A, PACK_B], limit=10)
-
-        projection = collection.find.call_args[0][1]
-        assert projection == {"_id": 0}
-        assert "text" not in projection
-
-    def test_empty_scope_never_queries(self):
-        store, collection = self._store([])
-        assert store.list_sources_scoped([], limit=10) == []
-        collection.find.assert_not_called()
-
-    def test_limit_zero_never_queries(self):
-        store, collection = self._store([])
-        assert store.list_sources_scoped([PACK_A], limit=0) == []
-        collection.find.assert_not_called()
-
-    def test_negative_limit_never_queries(self):
-        store, collection = self._store([])
-        assert store.list_sources_scoped([PACK_A], limit=-1) == []
-        collection.find.assert_not_called()
-
-    def test_unavailable_store_raises(self):
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore.__new__(MongoStore)
-        store._available = False
-        with pytest.raises(RuntimeError, match="not available"):
-            store.list_sources_scoped([PACK_A], limit=10)
-
-
 # ---------------------------------------------------------------------------
 # list_nodes_scoped (issue #139 round: pre-existing gap-fill, not a new
 # guard -- `_sql_doc_base.py`'s `list_nodes_scoped` has carried its
@@ -338,46 +251,3 @@ class TestListNodesScopedSql:
         s._available = False
         with pytest.raises(RuntimeError, match="not available"):
             s.list_nodes_scoped([PACK_A], limit=100)
-
-
-class TestListNodesScopedMongo:
-    """Same collection-double approach as `TestListSourcesScopedMongo` above
-    and as `test_read_scope_isolation.py::TestMongoDocStoreScoping` (that
-    class already pins the pack-filter query shape for `list_nodes_scoped`;
-    this class only adds the `limit <= 0` no-query coverage that neither
-    file had before now)."""
-
-    def _store(self, rows):
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore.__new__(MongoStore)
-        store._available = True
-        cursor = MagicMock()
-        cursor.limit.return_value = rows
-        collection = MagicMock()
-        collection.find.return_value = cursor
-        store._db = {"nodes": collection}
-        return store, collection
-
-    def test_empty_scope_never_queries(self):
-        store, collection = self._store([])
-        assert store.list_nodes_scoped([], limit=10) == []
-        collection.find.assert_not_called()
-
-    def test_limit_zero_never_queries(self):
-        store, collection = self._store([])
-        assert store.list_nodes_scoped([PACK_A], limit=0) == []
-        collection.find.assert_not_called()
-
-    def test_negative_limit_never_queries(self):
-        store, collection = self._store([])
-        assert store.list_nodes_scoped([PACK_A], limit=-1) == []
-        collection.find.assert_not_called()
-
-    def test_unavailable_store_raises(self):
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore.__new__(MongoStore)
-        store._available = False
-        with pytest.raises(RuntimeError, match="not available"):
-            store.list_nodes_scoped([PACK_A], limit=10)

@@ -69,6 +69,9 @@ class _Model:
         self.index = index
         self.closed = False
 
+    def tokenize(self, text: bytes) -> list[int]:
+        return list(text)
+
     def create_embedding(self, text: str):
         with self.world.guard:
             if self.closed:

@@ -249,7 +249,7 @@ def assemble_pack_v1(
 ) -> dict[str, Any]:
     """Build an OpenCrab Pack v1 ZIP from a pack staging directory.
 
-    **소비자: 로컬 그래프 스토어 재적재 · neo4j 임포트 경로.** manifest 키는
+    **소비자: 로컬 그래프 스토어 재적재, 팩을 Neo4j로 가져가는 외부 경로.** manifest 키는
     `format_version`, 값은 `"opencrab-pack-v1"`(`-cloud-` 없음). 입력은
     `neo4j/opencrab_ingest.jsonl`(또는 `graph/`+`evidence/` 분리 파일)을 갖춘
     스테이징 디렉터리이고, 산출물에는 neo4j 아티팩트·해시·품질 리포트가 포함된다.

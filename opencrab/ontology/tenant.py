@@ -7,7 +7,7 @@ Approach (safe for early stage):
   - The SQL billing_events table tracks usage per tenant
   - The doc-store audit_log (OntologyBuilder.add_node/add_edge's audit
     event, written via each doc store's log_event()) has NO tenant_id
-    field in any backend (Mongo/local-JSON/SQL) — it only ever captures
+    field in any backend — it only ever captures
     subject_id. A tenant-aware write's own audit trail cannot say which
     tenant it belonged to. This is a distinct defect from issue #119
     (subject_id reaching billing but not audit): here there is no

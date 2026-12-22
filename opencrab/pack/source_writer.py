@@ -592,22 +592,15 @@ def preflight_source_write(
     has, so their digest never equals the digest of a stored row. When a node
     row exists and ``_node_digest`` returns no CAS token, the write takes the
     plain insert path. The store then raises ``NodeIdentityConflict`` with the
-    text that this function uses. The Neo4j case in the list below is the
-    exception. A user with a pack gets the same answer for a row that the
+    text that this function uses. A user with a pack gets the same answer for a row that the
     caller does not own. The plain insert accepts a row of the caller with
     equal content.
 
     Known differences from the write:
 
-    - The Neo4j store compares a cached ``node_digest`` property on the CAS
-      path. The property can be stale or absent. This function does not read
-      it, so the write can still refuse after the pack row exists.
     - On the CAS path, a damaged incident edge fails the write. The SQL store
       raises ``GraphMigrationConflict``, and ``add_node`` records it in the
-      receipt (REST status 200). The Neo4j store raises
-      ``GraphPropertyValidationError`` (REST status 422). This function does not
-      read incident edges. On Neo4j, the write can therefore refuse after the
-      pack row exists.
+      receipt (REST status 200). This function does not read incident edges.
     - Some outcomes are not deterministic. This function and the write read
       the stores in separate reads, so a transient read failure in the write
       can refuse after the pack row exists. The CLI uses two separate lock
@@ -620,12 +613,6 @@ def preflight_source_write(
       and before it compares a node row. In that degraded state a user with a
       pack gets an error receipt. This function raises for an invalid body or
       an existing node row.
-    - On Neo4j, a stored node whose properties cannot give a digest (including
-      a node with no ``node_type`` value) makes the write raise
-      ``GraphPropertyValidationError``. This function raises
-      ``NodeIdentityConflict``. Both map to status 422.
-    - The message of the ``pack`` alias rule names ``pack_id``. This function
-      names the throwaway id.
     """
     reason = source_identity_conflict(docs, vector, source_id=source_id, pack_id=pack_id)
     if reason:

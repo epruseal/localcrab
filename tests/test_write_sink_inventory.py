@@ -48,9 +48,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("opencrab/ontology/builder.py", "add_node"): "writer 1 -- gate runs here",
     ("opencrab/ontology/builder.py", "add_edge"): "writer 1 -- gate runs here",
     ("scripts/migrate_graph_identity.py", "main"): "operator migration tool; explicit apply request",
-    ("opencrab/stores/neo4j_store.py", "write"): (
-        "store-owned transaction callback; the public batch writer already holds the graph gate"
-    ),
     # --- writer 2: the source writer, and the vector leg it drives ---
     ("opencrab/pack/source_writer.py", "write_source"): "writer 2 -- gate runs here",
     ("opencrab/ontology/query.py", "ingest"): (
@@ -81,15 +78,8 @@ ALLOWED: dict[tuple[str, str], str] = {
     # --- explicitly out of scope (issue #148 acceptance narrowed to pack
     #     content writes; these are operator tools run locally, not client
     #     surfaces) ---
-    ("scripts/migrate_to_local.py", "migrate_docs"): "migration tool, --apply gated",
     ("scripts/build_nemotron_personas_korea_pack.py", "insert_many"): (
         "operator pack builder; the target graph writer enforces its schema contract"
-    ),
-    ("scripts/import_pack_graph_to_neo4j.py", "import_edges"): (
-        "operator import tool; Neo4jStore owns the graph write capability"
-    ),
-    ("scripts/import_pack_graph_to_neo4j.py", "import_nodes"): (
-        "operator import tool; Neo4jStore owns the graph write capability"
     ),
     ("scripts/migrate_pack_ownership.py", "_backfill_vector"): (
         "migration tool, --apply gated"
@@ -100,8 +90,8 @@ ALLOWED: dict[tuple[str, str], str] = {
     ),
     ("scripts/reconcile_doc_graph_nodes.py", "_backfill_one"): (
         "reconciliation tool (#317); --apply gated, and the call is an "
-        "additive insert-if-absent (SQL: ON CONFLICT DO NOTHING; Mongo: "
-        "unique-index insert) that never overwrites an existing doc row"
+        "additive insert-if-absent (ON CONFLICT DO NOTHING) that "
+        "never overwrites an existing doc row"
     ),
     ("scripts/repair_store_mismatch_499.py", "execute_leg"): (
         "one-off repair tool (#499) run offline: --apply gated, the guard holds "
@@ -114,7 +104,6 @@ ALLOWED: dict[tuple[str, str], str] = {
         "principal and ready-pack authorize, manifest-bound approved IDs, "
         "write.lock rechecks, and source-vector readback verification"
     ),
-    ("scripts/bench_graph_backends.py", "ingest_to_store"): "developer benchmark",
     ("scripts/bench_single_db.py", "writer_loop"): (
         "#671 benchmark; writes synthetic rows (id prefix bench-w-) into its own test copy only"
     ),

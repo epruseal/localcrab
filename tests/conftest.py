@@ -8,9 +8,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import warnings
 
 import pytest
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# crabharness는 opencrab과 따로 배포하는 패키지라 dev 설치에 들어 있지 않다. 이 경로를
+# 시험 파일 몇 개가 import할 때 넣어 주던 동안에는 그 파일과 함께 모은 시험만 통과했다
+# (이슈 #971). 어느 파일을 골라 돌려도 이 체크아웃의 crabharness를 찾게 여기서 넣는다.
+sys.path.insert(0, os.path.join(_REPO_ROOT, "crabharness"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 # 테스트 스위트가 사용자의 실제 데이터 디렉터리(LOCAL_DATA_DIR 미설정 시
@@ -96,6 +103,71 @@ def _pg_test_db_tripwire():
         )
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _pg_extensions_in_public(_pg_test_db_tripwire):
+    """PostgreSQL 확장을 첫 시험 전에 public 스키마에 설치한다.
+
+    확장은 데이터베이스에 하나뿐이고, 저장소의 ``CREATE EXTENSION IF NOT EXISTS``는
+    search_path의 첫 스키마에 설치한다. 빈 데이터베이스에서 시험용 스키마가 먼저 확장을
+    가져가면 다른 스키마를 쓰는 시험은 ``vector`` 타입을 찾지 못한다. 설치하지 못하면
+    경고만 남기고 PostgreSQL을 쓰는 시험이 실패나 건너뜀으로 알리게 한다.
+    """
+    pg_url = os.environ.get("OPENCRAB_PG_TEST_URL")
+    if not pg_url:
+        return
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.exc import SQLAlchemyError
+
+    engine = create_engine(pg_url)
+    for extension in ("vector", "pg_trgm"):
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(f"CREATE EXTENSION IF NOT EXISTS {extension} WITH SCHEMA public"))
+        except SQLAlchemyError as exc:
+            warnings.warn(f"PostgreSQL 확장 {extension}을 설치하지 못했다: {type(exc).__name__}", stacklevel=2)
+    engine.dispose()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _run_from_repo_root():
+    """시험을 저장소 루트에서 돌린다(이슈 #701).
+
+    ``python -c``와 ``python -m``은 작업 디렉터리를 import 경로 맨 앞에 둔다. 다른
+    체크아웃에서 pytest를 부르면 하위 프로세스가 시험 대상이 아닌 그 체크아웃의
+    ``opencrab``을 import한다. 하위 프로세스는 이 디렉터리를 물려받는다.
+    """
+    started_in = os.getcwd()
+    os.chdir(_REPO_ROOT)
+    yield
+    os.chdir(started_in)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process_settings():
+    """시험이 끝나면 환경 변수를 되돌리고 ``get_settings`` 캐시를 비운다(이슈 #838, #890, #683).
+
+    둘 다 프로세스 전역이다. 시험이 환경 변수나 ``Settings``를 바꾼 채 채운 캐시를 남기면
+    뒤 시험이 이미 지워진 디렉터리나 가짜 설정을 읽는다. 환경 변수는 제품 코드도 바꾼다
+    (``merge_sqlite_stores.main``의 ``SQLITE_TMPDIR``). ``monkeypatch``가 되돌린 뒤에
+    정리해야 하므로 이 픽스처를 먼저 준비한다(``_cli_write_needs_principal``의 인자 순서).
+    시험이 ``get_settings``를 바꿔 끼울 수 있어 원래 함수를 미리 잡아 둔다. 캐시는 두 번
+    비운다. 시험을 모을 때 import한 모듈(``apps.api.main``)이 채운 값은 시작할 때, 이 시험이
+    채운 값은 다음 파일의 모듈 범위 픽스처가 읽기 전에 끝에서 지운다.
+    """
+    from opencrab.config import get_settings
+
+    get_settings.cache_clear()
+    environ = dict(os.environ)
+    yield
+    # 바뀐 이름만 고친다. 전부 비웠다 채우면 그사이 남은 스레드가 LOCAL_DATA_DIR 없이 읽는다.
+    for name in os.environ.keys() - environ.keys():
+        del os.environ[name]
+    for name, value in environ.items():
+        if os.environ.get(name) != value:
+            os.environ[name] = value
+    get_settings.cache_clear()
+
+
 @pytest.fixture
 def src_dir(tmp_path):
     """Source files for ``ingest``/``extract`` live outside the data directory.
@@ -111,25 +183,25 @@ def src_dir(tmp_path):
 
 
 @pytest.fixture
-def fast_mongo_timeout(monkeypatch):
-    """``pymongo.MongoClient``를 패치해 도달 불가능한 호스트에 대한
-    서버 선택 타임아웃을 짧게(100ms) 강제한다.
+def unavailable_graph(tmp_path):
+    """A graph store that answers ``available=False``, as after a failed open."""
+    from opencrab.stores.local_graph_store import LocalGraphStore
 
-    프로덕션 코드(mongo_store.py)는 그대로 ``serverSelectionTimeoutMS=5000``
-    으로 호출하지만, 테스트에서는 이 값을 덮어써서 "연결 불가" 동작 자체
-    (store.available=False 등)는 동일하게 재현하면서 실제 대기 시간만
-    줄인다. invalid-host 테스트가 매번 5초씩 실제로 기다리는 것이 스위트
-    성능의 지배적 병목이었다.
-    """
-    import pymongo
+    store = LocalGraphStore(str(tmp_path / "unavailable-graph.db"))
+    store._available = False
+    yield store
+    store.close()
 
-    real_client = pymongo.MongoClient
 
-    def _fast_client(uri, **kwargs):
-        kwargs["serverSelectionTimeoutMS"] = 100
-        return real_client(uri, **kwargs)
+@pytest.fixture
+def unavailable_docs(tmp_path):
+    """A document store that answers ``available=False``, as after a failed open."""
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
-    monkeypatch.setattr(pymongo, "MongoClient", _fast_client)
+    store = LocalSQLDocStore(str(tmp_path / "unavailable-docs.db"))
+    store._available = False
+    yield store
+    store.close()
 
 
 @pytest.fixture
@@ -182,7 +254,7 @@ PRINCIPAL_REFUSAL_EXPECTED = {
 
 
 @pytest.fixture(autouse=True)
-def _cli_write_needs_principal(request, monkeypatch):
+def _cli_write_needs_principal(request, _fresh_process_settings, monkeypatch):
     """Fail any test that trips the CLI write gate without declaring it.
 
     Written as a hook on the product function rather than a scan of the test
