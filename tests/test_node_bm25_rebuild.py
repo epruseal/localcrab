@@ -501,7 +501,7 @@ def test_index_commands_close_their_store(path, tmp_path, monkeypatch, single, a
 def test_index_commands_close_after_a_failed_step(tmp_path, monkeypatch, args, method, close_fails):
     """저장소를 연 뒤 실패해도 닫는다. 닫기가 실패해도 JSON 오류와 종료 코드는 그대로다(#978)."""
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
     get_settings.cache_clear()
     closed, original = [], LocalSQLDocStore.close
