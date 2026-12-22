@@ -370,6 +370,9 @@ class _OverlapLlm:
         # caller only runs afterwards.
         self.first_wait_reached: bool | None = None
 
+    def tokenize(self, text: bytes) -> list[int]:
+        return list(text)
+
     def create_embedding(self, text):  # noqa: ARG002
         with self._guard:
             n = self.entries
