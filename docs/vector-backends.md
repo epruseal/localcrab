@@ -506,7 +506,7 @@ opencrab serve
 ### SQLite(local) → PG-unified (`STORAGE_MODE=pg`) 전환
 
 전체 절차는 [마이그레이션 문서의 7절](./migrations.md#7-sqlite에서-postgresql로)이 정본이다.
-그래프 저장소는 이 스크립트로 옮기지 못한다(그래프 적용은 자격 검증 전까지 거부된다).
+그래프 저장소는 이 스크립트로 옮기지 못한다. 그래프가 필요하면 팩을 다시 적재한다(같은 절).
 
 ```bash
 pip install ".[pg]"
