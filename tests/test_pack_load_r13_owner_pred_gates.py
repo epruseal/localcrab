@@ -17,7 +17,7 @@
 - ⓕ PG형 fake 위반 0(신규 술어).
 - ⓖ 변형(무조건 OR 복원) → ⓐ red(사본에서 회귀 검출력 증명).
 
-ⓔ(전체 스위트 보존·r11/r12 green·128팩 diff)는 이 파일 밖 — 리드 보고 참고.
+ⓔ(전체 스위트 보존·r11/r12 green·전체 팩 diff)는 이 파일 밖 — 리드 보고 참고.
 """
 from __future__ import annotations
 
@@ -277,8 +277,7 @@ class TestDerivedExportInvariants:
 
 class TestLegacyQmarkConsumerCompat:
     """레거시 `COUNT_SQL`/`COUNT_SQL_ARGC` export — qmark+tuple 호출 관례를
-    쓰는 외부 소비자(rename_pack_ids.py·run_ingest_workflow, dump 트리 소유·
-    이번 범위 밖)가 계속 동작하는지 이 리포 안에서 확인 가능한 만큼 확인한다:
+    쓰는 저장소 밖 소비자(이번 범위 밖)가 계속 동작하는지 이 리포 안에서 확인 가능한 만큼 확인한다:
     named 산출물과 legacy qmark 산출물이 실행 결과까지 일치해야 그 소비자들이
     안전하다."""
 

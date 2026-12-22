@@ -5,7 +5,7 @@
     ssh 로 적재 CLI 를 직접 실행한 경로는 그 파일을 읽지 않아 코드 기본값
     "http://localhost:1234/v1" 로 떨어졌고, 그 호스트에는 LM Studio 가 없어
     전 배치가 로컬 GGUF(CPU) 폴백으로 갔다. 도달 가능한 원격 GPU 두 대를 두고
-    1,218건에 43분을 썼다.
+    적재 전량을 CPU로 오래 임베딩했다.
 
     같은 클래스가 두 번째였다. 2026-07-07 에는 반대 방향으로 터졌다 — 서비스가
     repo .env 를 읽지 않아(WorkingDirectory=~) LOCAL_DATA_DIR 을 env 파일 쪽에

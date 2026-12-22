@@ -5,7 +5,7 @@ cloud-pack 조립기)가 공유하는 교환 포맷이다. 이 모듈이 그 포
 이전에는 정의가 어디에도 없고 생산자와 소비자가 서로 다른 리포에서 같은 규칙을
 각자 재선언했으며, 그 결과 두 번의 실사고가 났다.
 
-1. 노드 커스텀 필드 91만 건이 라이브에 도달하지 못했다. 생산자는 props 를 노드
+1. 노드 커스텀 필드가 대량으로 라이브에 도달하지 못했다. 생산자는 props 를 노드
    최상위에 펼쳤고 소비자는 중첩 ``properties`` 만 읽었다. 어느 게이트도 잡지
    못했다(2026-08-03 발각).
 2. 엣지 방향 정규화 규칙이 생산 쪽에 없어, 파일과 라이브의 엣지 수 차이가 유실인지
@@ -156,11 +156,11 @@ NODE_TYPE_OVERRIDE: Mapping[str, tuple[str, str]] = MappingProxyType({
     # codex 구형 (evidence -> concept 수정)
     "TextUnit":             ("concept",    "Topic"),
     # graphrag/구형 Entity(필수 prop name·entity_type 미보유) -> Concept 통합
-    # (aprilia-mana-850 등 concept/Entity 노드 skip 방지; original_type 보존)
+    # (concept/Entity 노드 skip 방지; original_type 보존)
     "Entity":               ("concept",    "Concept"),
     # 9-space 구조: axis 노드 -> concept/Concept 통합 (구조적 메타 노드)
     "OntologyAxis":         ("concept",    "Concept"),
-    # krds 커스텀 타입
+    # 디자인 시스템 팩 커스텀 타입
     "DesignSystem":         ("subject",    "Org"),
     "ComponentCategory":    ("subject",    "Team"),
     "Designer":             ("community",  "Community"),
@@ -187,7 +187,7 @@ NODE_TYPE_OVERRIDE: Mapping[str, tuple[str, str]] = MappingProxyType({
     "DesignPrinciple":      ("policy",     "Policy"),
     "UsageGuideline":       ("claim",      "Claim"),
     "AccessibilityGuideline": ("claim",    "Claim"),
-    # 공공데이터품질관리 커스텀 타입 + 이미지 evidence
+    # 법령과 지침 팩 커스텀 타입 + 이미지 evidence
     "TextEvidence":         ("evidence",   "Evidence"),
     "VisualEvidence":       ("evidence",   "Evidence"),
     "Guideline":            ("resource",   "Document"),  # 지침서=문서, policy->resource:classifies 경로 활용
@@ -208,7 +208,7 @@ NODE_TYPE_OVERRIDE: Mapping[str, tuple[str, str]] = MappingProxyType({
     "Center":               ("subject",   "Org"),
     "Agency":               ("subject",    "Org"),
     "Governance":           ("policy",     "Policy"),
-    # 전자정부사업관리
+    # 행정 문서 팩
     "AdminRule":            ("resource",   "Document"),   # 행정규칙=공식문서, resource->resource:cites 경로 활용
     "Program":              ("subject",    "Org"),
     "RoleCategory":         ("subject",    "Team"),
@@ -227,7 +227,7 @@ NODE_TYPE_OVERRIDE: Mapping[str, tuple[str, str]] = MappingProxyType({
     "Risk":                 ("outcome",    "Risk"),          # grammar: outcome/Risk
     "CommunityReport":      ("community",  "CommunityReport"),  # grammar: community/CommunityReport
     "KPI":                  ("outcome",    "KPI"),           # grammar: outcome/KPI
-    # 명문장1007
+    # 인용문 팩
     "Quote":                ("evidence",   "Evidence"),
     "Work":                 ("resource",   "Document"),
     "Author":               ("subject",    "Org"),      # 행위자: owns/has_category 엣지 필요
@@ -264,7 +264,7 @@ def absorb_legacy_top_level(row: dict[str, Any]) -> dict[str, Any]:
     """노드 행에서 "실질 properties" 를 만든다 — 최상위 커스텀 필드 흡수 포함.
 
     2026-08-03 이전 생산자는 커스텀 필드를 노드 최상위에 펼쳤다. 그 팩들은 재빌드
-    없이 살아 있어야 하므로(디스크에 91만 건이 그대로 있다) 소비자는 최상위 잔여
+    없이 살아 있어야 하므로(그 형태의 파일이 디스크에 그대로 있다) 소비자는 최상위 잔여
     키도 properties 로 흡수한다.
 
     **중첩이 우선한다.** 정본 위치가 중첩이기 때문이다. 두 위치에 같은 키가 서로
