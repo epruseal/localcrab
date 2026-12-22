@@ -1739,8 +1739,8 @@ class TestHarnessPromotionApply:
             "to_space": "resource", "to_id": "ds2",
         }])
         builder = MagicMock()
-        builder.add_node.return_value = {"receipt_id": "r1", "receipt_ts": "t1", "stores": {"sql": "ok"}}
-        builder.add_edge.return_value = {"receipt_id": "r2", "receipt_ts": "t2", "stores": {"sql": "ok"}}
+        builder.add_node.return_value = {"receipt_id": "r1", "receipt_ts": "t1", "stores": {"graph": "ok"}}
+        builder.add_edge.return_value = {"receipt_id": "r2", "receipt_ts": "t2", "stores": {"graph": "ok"}}
         from tests._pack_fixtures import ensure_test_user
 
         sql = SQLStore("sqlite:///:memory:")
@@ -1761,7 +1761,7 @@ class TestHarnessPromotionApply:
         assert result["node_receipts"][0]["node_id"] == "ds1"
         assert result["edge_receipts"][0] == {
             "from_id": "ds1", "relation": "related_to", "to_id": "ds2",
-            "receipt_id": "r2", "receipt_ts": "t2", "stores": {"sql": "ok"},
+            "receipt_id": "r2", "receipt_ts": "t2", "stores": {"graph": "ok"},
         }
 
     def test_normal_bills_harness_apply_event(self):
@@ -1991,8 +1991,9 @@ class TestHarnessPromotionApply:
         # only, never str(exc) ("node write failed"/"edge write failed",
         # the backend messages, must not reach the response).
         assert result["errors"] == [
-            {"node_id": "ds1", "error": "harness_promotion_apply failed (RuntimeError)"},
-            {"edge": "ds1-[related_to]->ds2", "error": "harness_promotion_apply failed (RuntimeError)"},
+            {"node_id": "ds1", "index": 0, "error": "harness_promotion_apply failed (RuntimeError)"},
+            {"edge": "ds1-[related_to]->ds2", "index": 0,
+             "error": "harness_promotion_apply failed (RuntimeError)"},
         ]
         assert result["summary"] == {"nodes_written": 0, "edges_written": 0, "errors": 2}
 
