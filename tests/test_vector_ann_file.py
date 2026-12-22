@@ -33,7 +33,7 @@ from test_vector_ann_incremental import (
 
 from opencrab.stores import _ann_rows
 from opencrab.stores._single_file import SharedSqliteFile
-from opencrab.stores.sqlite_vec_store import _PACK_KNN_MAX, SqliteVecStore
+from opencrab.stores.sqlite_vec_store import _PACK_KNN_MAX, SqliteVecStore, _sign_bits
 
 STORE = "opencrab.stores.sqlite_vec_store"
 DIM = 64
@@ -323,6 +323,100 @@ def test_an_older_snapshot_does_not_remove_a_newer_file(opened, mode):
         reader._conn.rollback()
     assert os.path.exists(_file(reader))
     assert reader._load_ann_cache() is not None
+
+
+def test_reused_rowids_keep_the_file_out_of_use(opened):
+    """rowid가 AUTOINCREMENT가 아니면 지운 rowid가 다시 쓰이고 순번이 없다. 이력을 가릴 수 없는 표다."""
+    vec = opened()
+    vec._conn.execute("PRAGMA writable_schema = ON")
+    vec._conn.execute(
+        "UPDATE sqlite_master SET sql = replace(sql, 'AUTOINCREMENT', '') WHERE name = ?", (f"{vec._table}_rowids",)
+    )
+    vec._conn.commit()
+    vec.close()
+    vec = opened()
+    assert not vec._rowids_autoincrement(vec._conn)
+    for i in range(30):
+        _put(vec, f"rival{i}", _same_signs(1, 1))
+    _put(vec, "target", _same_signs(1, 127))
+    old = _query(vec).rowids[-1]
+    vec.delete(["target"])
+    _put(vec, "target", _same_signs(127, 1))  # the same rowid, the same signs
+    vec.close()
+    reopened = opened()
+    assert os.path.exists(_file(reopened))  # the check at open cannot see the difference
+    _check_target(reopened)
+    assert reopened._ann_cache.rowids[-1] == old
+
+
+def test_another_bit_column_is_not_compared_with_the_file(opened, tmp_path, caplog):
+    """`embedding_bit`가 둘째 벡터 열이 아니면 `_vector_chunks01`은 다른 열이다. 그 열로 파일을 판정하지 않는다."""
+    import sqlite_vec
+
+    path = tmp_path / "vec.db"
+    conn = sqlite3.connect(path)
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    table = opened(name="names.db")._table
+    conn.execute(
+        f"CREATE VIRTUAL TABLE {table} USING vec0(node_id TEXT PRIMARY KEY, pack_id text partition key, "
+        f"embedding float[{DIM}] distance_metric=cosine, other bit[{DIM}], embedding_bit bit[{DIM}], "
+        "+document TEXT, +metadata TEXT)"
+    )
+    for i in range(20):
+        vector = _same_signs(1, i + 1)
+        conn.execute(
+            f"INSERT INTO {table}(node_id, pack_id, embedding, other, embedding_bit, document, metadata)"
+            " VALUES (?, 'A', ?, vec_bit(?), vec_bit(?), 'text', '{\"pack_id\": \"A\"}')",
+            (f"n{i}", sqlite_vec.serialize_float32(vector), bytes(DIM // 8), _sign_bits(vector)),
+        )
+    conn.commit()
+    conn.close()
+    first = opened()
+    assert not first._ann_bit_layout_ok(first._conn)
+    _query(first)
+    second = opened()
+    with caplog.at_level(logging.WARNING, logger=STORE):
+        assert second._load_ann_cache() is None
+    assert "ann_file" not in caplog.text and os.path.exists(_file(second))
+    _assert_same(_query(second), _full(second))
+
+
+# ---------------------------------------------------------------------------
+# 칸과 캐시 행의 순서가 다른 캐시의 후보 선정
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["update", "load"])
+@pytest.mark.parametrize("scope", [None, {"pack_id": {"$in": ["A"] + [f"x{i}" for i in range(_PACK_KNN_MAX)]}}],
+                         ids=["global", "large_scope"])
+def test_dead_slots_do_not_shift_the_coarse_distances(opened, monkeypatch, path, scope):
+    """앞쪽 행을 지우면 행 번호와 칸 번호가 어긋난다. 후보 수를 줄여 거리가 틀리면 정답이 후보에서 빠지게 한다."""
+    want = [1.0] * DIM
+    first = opened()
+    for i in range(40):
+        _put(first, f"early{i}", [-1.0] * DIM)
+    _put(first, "target", want)
+    for i in range(400):
+        _put(first, f"late{i}", [-1.0] * DIM)
+    _query(first)
+    first.delete([f"early{i}" for i in range(40)])
+    store = first if path == "update" else opened()
+    cache = _query(store) if path == "update" else _loaded(monkeypatch, store)
+    assert cache.slots[0] == 40 and cache.ids[0] == "target"
+
+    stored = dict(store._conn.execute(
+        f"SELECT node_id, vec_distance_hamming(embedding_bit, vec_bit(?)) FROM {store._table}", (_sign_bits(want),)
+    ))
+    ham = store._ann_hamming(cache, want)
+    assert ham.tolist() == [stored[node] for node in cache.ids]
+
+    store._ef = lambda texts: [want] * len(texts)
+    store._ann_coarse_k = 1
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_exact_filtered", _fail(errno.EIO))  # the ANN path must answer
+        hits = store.query("q", n_results=1, where=scope)
+    assert [hit["id"] for hit in hits] == ["target"]
 
 
 # ---------------------------------------------------------------------------
