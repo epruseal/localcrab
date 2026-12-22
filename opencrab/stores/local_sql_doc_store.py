@@ -876,9 +876,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         읽기만 하는 프로세스는 만들지 않는다. 실패는 저장점까지만 되돌리고 호출자의 쓰기를 잇는다. 기록이
         없어도 검색 결과는 같고, 커밋마다 행 지도를 전부 다시 만든다. SQLite가 트랜잭션 전체를 되돌린
         실패는 호출자의 쓰기 실패로 올린다.
-
-        단일 SQLite에서는 ``schema_version``이 바뀌어 FTS rowid 보호의 인증이 무효가 된다(#918). 다음 FTS
-        쓰기가 색인마다 한 번 전체를 읽어 인증을 다시 만든다.
         """
         if self._source_change_log_failed or not self._fts_ok or _changes.installed(conn):
             return
@@ -888,7 +885,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             if _changes.installed(conn):
                 return
         try:
-            _changes.install(conn)
+            _changes.install(conn, (_sfts.FTS, _nbm.FTS))
         except Exception as exc:
             self._source_change_log_failed = True
             logger.warning("source change log not built (exception=%s); every commit rebuilds the source FTS row map",

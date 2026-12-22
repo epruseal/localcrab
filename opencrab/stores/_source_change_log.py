@@ -23,6 +23,7 @@ from __future__ import annotations
 import sqlite3
 from typing import NamedTuple
 
+from opencrab.stores import _fts_rowid_guard as _rowid_guard
 from opencrab.stores._source_fts_sqlite import FTS
 
 TABLE = "doc_source_changes"
@@ -108,13 +109,19 @@ def covers(conn: sqlite3.Connection, old: Position, now: Position) -> bool:
     return count == now.seq - old.seq + 1 and tag == old.tag
 
 
-def install(conn: sqlite3.Connection) -> None:
+def install(conn: sqlite3.Connection, certified: tuple[str, ...] = ()) -> None:
     """열린 쓰기 트랜잭션에서 표와 트리거를 새로 만든다. 옛 행을 채우지 않으므로 저장소 크기와 무관하다.
 
     첫 행은 위치의 바탕이다. 실패하면 저장점까지 되돌리고 예외를 올린다.
+
+    ``certified``는 rowid 보호의 인증(#918)을 둘 수 있는 FTS 색인이다. 이 DDL은 ``schema_version``만
+    바꾸고 색인을 건드리지 않는다. 그래서 바로 앞에서 유효했던 인증을 새 값으로 이어 적는다. 유효하지
+    않은 인증은 그대로 두며 다음 보호 쓰기가 색인을 읽어 다시 만든다.
     """
     conn.execute("SAVEPOINT source_change_log")
     try:
+        held = [_rowid_guard.load(conn, fts) for fts in certified if conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?", (f"{fts}_data",)).fetchone()]
         for name in TRIGGERS:
             conn.execute(f"DROP TRIGGER IF EXISTS main.{name}")
         conn.execute(f"DROP TABLE IF EXISTS main.{TABLE}")
@@ -122,6 +129,9 @@ def install(conn: sqlite3.Connection) -> None:
         for sql in TRIGGERS.values():
             conn.execute(sql)
         conn.execute(f"INSERT INTO main.{TABLE}(tag) VALUES (random())")
+        for certificate in held:
+            if certificate is not None:
+                _rowid_guard.save(conn, certificate)
     except BaseException:
         # SQLite가 트랜잭션 전체를 이미 되돌렸으면 저장점도 없다.
         if conn.in_transaction:

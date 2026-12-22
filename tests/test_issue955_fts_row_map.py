@@ -14,6 +14,8 @@ import sqlite3
 import pytest
 
 from opencrab.pack.load import delete_pack
+from opencrab.stores import _fts_rowid_guard as rowid_guard
+from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores import _source_change_log as changes
 from opencrab.stores import _source_fts_rank as frank
 from opencrab.stores._single_file import PackWriteRejectedError
@@ -482,8 +484,26 @@ def test_a_failed_creation_keeps_the_write(store, path, monkeypatch, caplog):
     _agree(store, path)
 
 
+@pytest.mark.skipif(not hasattr(sqlite3.Connection, "setconfig"), reason="needs Python 3.12")
+def test_a_defensive_connection_keeps_the_write_and_uses_an_existing_log(store, path):
+    """방어 모드는 그림자 표에 트리거를 만들지 못하게 한다. 이미 있는 트리거는 돈다."""
+    store._conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
+    store.upsert_source("a", "alpha", {"pack_id": "p"})
+    assert not changes.installed(store._conn)
+    assert store._conn.execute(f"SELECT count(*) FROM sqlite_master WHERE name = '{changes.TABLE}'").fetchone()[0] == 0
+    _agree(store, path)
+    other = _store(path)
+    other.upsert_source("b", "alpha", {"pack_id": "p"})
+    other.close()
+    _agree(store, path)
+    before = _counts(store)
+    store.upsert_source("c", "alpha ghost", {"pack_id": "q"})
+    _agree(store, path)
+    assert _counts(store) == (before[0], before[1] + 1)
+
+
 def test_a_creation_that_ends_the_transaction_fails_the_write(store, monkeypatch):
-    def lost(conn):
+    def lost(conn, certified):
         conn.rollback()
         raise sqlite3.OperationalError("disk I/O error")
 
@@ -543,3 +563,63 @@ def test_guarded_write_creates_the_log_and_a_rollback_removes_it(single, monkeyp
         assert len(docs.keyword_search("needle", pack_ids=[built.pack_id])) == 2
     finally:
         _close_all(stores)
+
+
+def _without_the_log(monkeypatch, docs, write) -> None:
+    """기록을 지우고, 기록을 만들지 않는 코드로 ``write``를 돌린다."""
+    conn = docs.shared_file.connection()
+    for name in changes.TRIGGERS:
+        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+    conn.execute(f"DROP TABLE IF EXISTS {changes.TABLE}")
+    conn.commit()
+    with monkeypatch.context() as patched:
+        patched.setattr(LocalSQLDocStore, "_ensure_source_change_log", lambda self, conn: None)
+        write()
+    assert not changes.installed(conn)
+
+
+def test_the_creation_carries_only_valid_rowid_certificates(env, monkeypatch):  # noqa: F811
+    """#918 인증이 유효하면 기록을 만든 뒤에도 색인 전체를 다시 읽지 않는다. 무효인 인증은 되살리지 않는다."""
+    docs, conn = env.docs, env.shared.connection()
+    scans = []
+    real = rowid_guard.scan_rowids
+    monkeypatch.setattr(rowid_guard, "scan_rowids", lambda *args: scans.append(args[1]) or real(*args))
+    indexes = ("doc_sources_fts", nbm.FTS)
+
+    def write(source_id):
+        with env.shared.unit_of_work():
+            env.shared.validate_pack_writes({"alpha": env.shared.pack_incarnation("alpha")})
+            docs.upsert_node_doc("resource", "Document", "a", {"pack_id": "alpha", "title": f"title {source_id}"})
+            nbm.drain(conn, docs._row_to_node, 100)
+            docs.upsert_source(source_id, "searchable", {"pack_id": "alpha"})
+
+    def certificates():
+        with env.shared.unit_of_work():
+            return [rowid_guard.load(conn, fts) for fts in indexes]
+
+    _without_the_log(monkeypatch, docs, lambda: write("s1"))
+    before = certificates()
+    assert None not in before
+    scans.clear()
+    with env.shared.unit_of_work():
+        docs._ensure_source_change_log(conn)
+    assert changes.installed(conn)
+    assert certificates() == before
+    write("s2")
+    assert scans == []
+    for fts, held in zip(indexes, certificates(), strict=True):
+        content = "main.doc_sources_fts_content" if fts == "doc_sources_fts" else None
+        vocab = ("temp.source_fts_protection_vinst" if content else f"main.{nbm.VINST}")
+        assert (held.dirty, held.high) == real(conn, vocab, f"main.{fts}_docsize", content)
+
+    # 보호를 거치지 않은 FTS 쓰기는 원문 색인의 인증만 무효로 만든다.
+    _without_the_log(monkeypatch, docs, lambda: write("s3"))
+    conn.execute("INSERT INTO doc_sources_fts(source_id, text) VALUES ('direct', 'searchable')")
+    conn.commit()
+    assert [c is None for c in certificates()] == [True, False]
+    with env.shared.unit_of_work():
+        docs._ensure_source_change_log(conn)
+    assert [c is None for c in certificates()] == [True, False]
+    scans.clear()
+    write("s4")
+    assert len(scans) == 1
