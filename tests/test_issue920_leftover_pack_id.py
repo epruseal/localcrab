@@ -511,8 +511,8 @@ def test_an_unknown_layout_without_the_extension_does_not_answer(vec, tmp_path, 
 
 @pytest.mark.skipif(not PG_URL, reason="OPENCRAB_PG_TEST_URL not set")
 @pytest.mark.parametrize("engine_up", [True, False])
-def test_a_postgres_database_without_a_vector_table(engine_up, monkeypatch):
-    """Without the extension no table can hold the id. A lost connection is not an answer."""
+def test_a_postgres_database_without_the_configured_vector_table(engine_up, monkeypatch):
+    """An old collection in the schema still holds its ids. A lost connection is not an answer."""
     from sqlalchemy import create_engine, text
 
     from opencrab.stores.pg_vector_store import PgVectorStore
@@ -529,6 +529,11 @@ def test_a_postgres_database_without_a_vector_table(engine_up, monkeypatch):
         assert store.available is False
         if engine_up:
             assert store.has_pack_rows("p") is False
+            with engine.begin() as conn:
+                conn.execute(text("CREATE TABLE old_vectors (node_id text, pack_id text, embedding text, "
+                                  "document text, metadata jsonb)"))
+                conn.execute(text("INSERT INTO old_vectors (node_id, pack_id) VALUES ('a', 'p')"))
+            assert [pid for pid in ("p", "absent") if store.has_pack_rows(pid)] == ["p"]
         else:
             store._engine = create_engine("postgresql+psycopg2://u:p@127.0.0.1:1/none")
             with pytest.raises(Exception, match="refused|connect"):
