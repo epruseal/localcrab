@@ -233,7 +233,10 @@ class TestToolDispatch:
             result = dispatch_tool("ontology_add_node", {
                 "space": "subject", "node_type": "User", "node_id": "u1",
             })
-            assert result["node_id"] == "u1"  # handler returns the result unchanged
+            # #925: the receipt fields stay and a top-level error marks the failure.
+            assert result["node_id"] == "u1"
+            assert result["stores"] == {"graph": "error: disk down"}
+            assert "did not confirm" in result["error"]
             billing.on_node_write.assert_not_called()
 
     def test_ontology_add_node_malformed_receipt_does_not_bill(self):
@@ -486,7 +489,10 @@ class TestToolDispatch:
                 "relation": "owns",
                 "to_space": "resource", "to_id": "doc1",
             })
-            assert result["relation"] == "owns"  # handler returns the result unchanged
+            # #925: the receipt fields stay and a top-level error marks the failure.
+            assert result["relation"] == "owns"
+            assert result["stores"] == {"graph": "no match (missing node: resource/doc1)"}
+            assert "did not confirm" in result["error"]
             billing.on_edge_write.assert_not_called()
 
     def test_ontology_add_edge_optional_store_failure_still_bills(self):

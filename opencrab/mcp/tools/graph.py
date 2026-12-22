@@ -31,6 +31,16 @@ _DECODE_ERROR_NOTE = (
 )
 
 
+# #925: OntologyBuilder reports a failed store as a status string and does not
+# raise. tools/call marks a result as a failure only for a top-level "error"
+# key. Thus a receipt without a graph confirmation gets this fixed text. The
+# text says "did not confirm": after a commit-then-raise (#495) the row can
+# exist. It never quotes a store status or an exception.
+_GRAPH_WRITE_NOT_CONFIRMED = (
+    "the graph store did not confirm this write; see stores.graph for its status"
+)
+
+
 def _drop_decode_errors(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
     """The single rule for marker-bearing store rows in MCP list responses
     (#428): rows the store marked ``property_decode_error`` are removed, and
@@ -169,7 +179,8 @@ def ontology_add_node(
         # docstring), so a bare "no exception -> bill" call here charged for
         # nodes that never landed in the graph. Same graph-only,
         # fail-closed gate as ontology_add_edge/harness_promotion_apply.
-        if not graph_write_failed(result.get("stores") or {}):
+        landed = not graph_write_failed(result.get("stores") or {})
+        if landed:
             billing_result = ctx["billing"].on_node_write(tenant_id, subject_id, space, node_type)
             if not billing_result.get("ok"):
                 # #105: emit() is fire-and-forget by design and never raises,
@@ -183,7 +194,7 @@ def ontology_add_node(
                     tenant_id, space, node_type, billing_result.get("error"),
                 )
         ctx["hybrid"].invalidate_bm25_cache()
-        return result
+        return result if landed else {"error": _GRAPH_WRITE_NOT_CONFIRMED, **result}
     except (ValueError, NodeIdentityConflict) as exc:
         return {"error": client_error_text("ontology_add_node", exc), "valid": False}
     except PackNotFoundError:
@@ -307,7 +318,8 @@ def ontology_add_edge(
         # write ("no match (missing node: ...)" / "error: ..." / graph
         # "unavailable") is never billed. Optional-store-only failures
         # (docs) still bill — the edge exists in the graph either way.
-        if not graph_write_failed(result.get("stores") or {}):
+        landed = not graph_write_failed(result.get("stores") or {})
+        if landed:
             billing_result = ctx["billing"].on_edge_write(tenant_id, subject_id, relation)
             if not billing_result.get("ok"):
                 # #105: emit() is fire-and-forget by design and never raises,
@@ -321,7 +333,7 @@ def ontology_add_edge(
                     tenant_id, relation, billing_result.get("error"),
                 )
         ctx["hybrid"].invalidate_bm25_cache()
-        return result
+        return result if landed else {"error": _GRAPH_WRITE_NOT_CONFIRMED, **result}
     except ValueError as exc:
         return {"error": client_error_text("ontology_add_edge", exc), "valid": False}
     except PackNotFoundError:
