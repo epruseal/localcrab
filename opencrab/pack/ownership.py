@@ -351,11 +351,9 @@ def _negotiate_pack_id(
     be read as "no row".
     """
     for candidate in _pack_id_candidates(pack_id):
-        # Old content cannot carry a new random suffix, so only the requested
-        # id pays for the graph read.
         if _claim_pack_id(
             sql, candidate, owner_id, title, description, forked_from, status=status,
-            incarnation=incarnation, graph=graph if candidate == pack_id else None,
+            incarnation=incarnation, graph=graph,
         ):
             return candidate
     raise RuntimeError(f"could not allocate a unique pack_id for {pack_id!r}")
@@ -385,8 +383,8 @@ def _claim_pack_id(
     A taken id is not only an id with a registry row (#776). A pending delete
     record holds an id. Graph rows with the id as their tag hold it too, when
     the caller gives ``graph``: without a registry row, nobody knows their
-    owner, so a new owner must not get them. A graph read that fails raises
-    before the INSERT, because an unread graph does not prove a free id.
+    owner, so a new owner must not get them. A read that fails raises before
+    the INSERT, because it does not prove a free id.
     """
     if was_absent is None:
         # Evidence gathered BEFORE the attempt, because afterwards it cannot
@@ -408,12 +406,15 @@ def _claim_pack_id(
         # against one registry can still interleave here. Closing THAT would
         # need per-attempt evidence the row itself carries (a creation token
         # column), which is a schema change, not a tightening of this check.
-        was_absent = _row_absent(sql, candidate)
+        #
+        # With ``graph``, a registry read that fails raises. The rules below
+        # need to know if the row is there.
+        was_absent = _row_absent(sql, candidate) if graph is None else get_pack(sql, candidate) is None
     # The graph read comes last. For a free id it reads the whole edge table,
     # so an id that a row or a delete record holds must not reach it: the
     # longer answer would tell the two apart (#776).
     if graph is not None and not was_absent:
-        return False  # a row, or a registry that did not answer
+        return False
     if _deletion_pending(sql, candidate):
         if was_absent:
             logger.warning(
@@ -620,8 +621,8 @@ def begin_pack_creation(
     names it on every later change, so it never acts on a row that another
     actor made under the same pack_id.
 
-    ``graph`` (#776): the negotiation also skips a requested id that graph
-    rows still carry as their tag. Without it, only the registry decides, and the caller
+    ``graph`` (#776): the negotiation also skips an id that graph rows still
+    carry as their tag. Without it, only the registry decides, and the caller
     must check the content itself. ``pack.fork`` does that in its step 11.
     """
     return _negotiate_pack_id(

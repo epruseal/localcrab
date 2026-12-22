@@ -23,6 +23,7 @@ import pytest
 from opencrab.auth import Principal, create_user, principal_scope
 from opencrab.ontology.builder import OntologyBuilder
 from opencrab.pack import load as pack_load
+from opencrab.pack import ownership
 from opencrab.pack.ownership import anchor_node_id, get_pack
 from opencrab.stores.local_graph_store import LocalGraphStore
 from tests._version_env import OTHER, VersionEnv
@@ -116,12 +117,53 @@ def test_a_taken_id_and_a_marked_id_cost_the_same_reads(env, monkeypatch):
     monkeypatch.setattr(env.graph, "has_pack_rows", lambda pack_id: asked.append(pack_id) or False)
 
     for pack_id in ("taken", "marked"):
+        asked.clear()
         ensure(env, pack_id, env.bob)
-        call(env, "pack_create", env.bob, title="t", pack_id=pack_id)
-    assert asked == []
+        assert asked == []
+        # Only the new suffixed id needs the read, once for each of the two.
+        assigned = call(env, "pack_create", env.bob, title="t", pack_id=pack_id)["pack_id"]
+        assert asked == [assigned] and assigned != pack_id
 
+    asked.clear()
     assert call(env, "pack_create", env.bob, title="t", pack_id="free")["pack_id"] == "free"
     assert asked == ["free"]
+
+
+def test_a_suffixed_id_with_leftover_content_is_not_given_out(env, orphan, monkeypatch):
+    """The suffix is random, but an id is free only when the stores say so."""
+    assert call(env, "pack_create", title="t", pack_id="taken")["pack_id"] == "taken"
+    monkeypatch.setattr(ownership, "_pack_id_candidates", lambda _pack_id: iter(["taken", "left", "taken-new"]))
+
+    assert call(env, "pack_create", env.bob, title="t", pack_id="taken")["pack_id"] == "taken-new"
+    assert get_pack(env.sql, "left") is None
+
+
+def test_a_record_that_comes_after_the_check_still_makes_the_id_taken(env, monkeypatch):
+    """``_insert_pack`` looks again in its own transaction."""
+    pending(env, "marked")
+    with pytest.raises(ownership.PackDeletionPendingError):
+        ownership._insert_pack(env.sql, "marked", env.bob.user_id, "t", None, None)
+    assert get_pack(env.sql, "marked") is None
+
+    monkeypatch.setattr(ownership, "_deletion_pending", lambda _sql, pack_id: False)
+    assert ensure(env, "marked", env.bob) == not_found("marked")
+    assert_suffixed(call(env, "pack_create", env.bob, title="t", pack_id="marked"), "marked")
+
+
+def test_unreadable_registry_stops_the_creation(env, monkeypatch):
+    real, calls = ownership.get_pack, []
+
+    def once_broken(sql, pack_id):
+        calls.append(pack_id)
+        if len(calls) == 1:
+            raise RuntimeError("registry read failed: secret detail")
+        return real(sql, pack_id)
+
+    monkeypatch.setattr(ownership, "get_pack", once_broken)
+    assert call(env, "pack_create", title="t", pack_id="fresh") == {
+        "error": "pack registration failed (RuntimeError)"}
+    assert calls == ["fresh"]
+    assert real(env.sql, "fresh") is None
 
 
 def test_the_other_tools_do_not_show_a_pending_record(env):
@@ -304,8 +346,7 @@ def graph_store(request, tmp_path):
         engine.dispose()
 
 
-def set_edge_properties(store, properties: dict[str, Any]) -> None:
-    raw = json.dumps(properties)
+def set_edge_properties(store, raw: str) -> None:
     if isinstance(store, LocalGraphStore):
         store._conn.execute("UPDATE graph_edges SET properties = ?", (raw,))
         store._conn.commit()
@@ -325,7 +366,7 @@ def test_has_pack_rows_agrees_with_the_read_paths(graph_store, where, tag, reads
         # The current write path refuses a tag that is not a text. Only older
         # rows have one, so the test writes the stored value itself.
         graph_store.upsert_edge("Item", "a", "touches", "Item", "b", {})
-        set_edge_properties(graph_store, {"pack_id": tag})
+        set_edge_properties(graph_store, json.dumps({"pack_id": tag}))
 
     assert graph_store.list_pack_ids() == ({reads_as} if reads_as else set())
     found = {pid for pid in ("p", "5", "1.5", "True", "0", "0.0", "False", "None", "")
@@ -333,8 +374,34 @@ def test_has_pack_rows_agrees_with_the_read_paths(graph_store, where, tag, reads
     assert found == ({reads_as} if reads_as else set())
 
 
-def test_has_pack_rows_accepts_every_valid_id(graph_store):
-    for pack_id in ("9" * 40, "1e999", "nan", "1_000", "a.b-c"):
+@pytest.mark.parametrize(("used", "free"), [
+    ("1.1", "1.10"), ("1.10", "1.1"), ("2026.1", "2026.10"), ("7", "007"), ("true", "True"), ("True", "true"),
+    ("1", "True"), ("True", "1"), ("1000", "1e3"),
+])
+def test_two_text_ids_with_one_value_are_two_packs(graph_store, used, free):
+    graph_store.upsert_node("Item", "a", {"pack_id": used})
+    graph_store.upsert_node("Item", "b", {})
+    graph_store.upsert_edge("Item", "a", "touches", "Item", "b", {"pack_id": used})
+
+    assert graph_store.has_pack_rows(used) is True
+    assert graph_store.has_pack_rows(free) is False
+
+
+@pytest.mark.parametrize("raw", ["1.50", "0.000010", "1.5e1", "123456789012345678"])
+def test_a_number_tag_is_found_in_each_spelling(graph_store, raw):
+    """PostgreSQL keeps the spelling of a number. A traversal shows ``str()``
+    of the decoded number."""
+    graph_store.upsert_node("Item", "a", {})
+    graph_store.upsert_node("Item", "b", {})
+    graph_store.upsert_edge("Item", "a", "touches", "Item", "b", {})
+    set_edge_properties(graph_store, '{"pack_id": ' + raw + "}")
+
+    assert graph_store.has_pack_rows(str(json.loads(raw))) is True
+    assert graph_store.has_pack_rows("77") is False
+
+
+def test_has_pack_rows_accepts_every_id(graph_store):
+    for pack_id in ("9" * 40, "9" * 400, "9" * 5000, "1e999", "nan", "1_000", "a.b-c"):
         assert graph_store.has_pack_rows(pack_id) is False
 
 

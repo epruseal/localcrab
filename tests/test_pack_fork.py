@@ -2004,9 +2004,8 @@ class TestWriteOrdering:
 # T8 / T32 -- H4 (design §5-4 step 18) is a genuine RE-READ check: it must
 # catch a corrupted export_nodes_scoped/export_edges_scoped RETURN VALUE at
 # verify time even though the underlying write itself is completely healthy.
-# Both are gated on `pack_ids != [src]` so step 11's earlier "dst must be
-# empty" call (also scoped to `[dst]`, but on a still-empty pack) is an
-# unaffected no-op.
+# Both are gated on `pack_ids != [src]`. Step 11's earlier "dst must be
+# empty" check asks `has_pack_rows` and does not use these two (#776).
 # ---------------------------------------------------------------------------
 
 

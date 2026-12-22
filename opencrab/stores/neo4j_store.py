@@ -42,7 +42,7 @@ from opencrab.common.graph_identity import (
 )
 from opencrab.common.neo4j_driver import display_uri
 from opencrab.observability.db_errors import safe_error_text
-from opencrab.stores._graph_common import pack_tag_values
+from opencrab.stores._graph_common import pack_tag_value
 
 logger = logging.getLogger(__name__)
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1369,7 +1369,8 @@ class Neo4jStore:
         self._require_available()
         if not pack_id:
             return False
-        tags = pack_tag_values(pack_id)
+        value = pack_tag_value(pack_id)
+        tags = [pack_id] if value is None else [pack_id, value]
         with self._session() as session:
             for cypher in (
                 "MATCH (n:OpenCrabNode) WHERE n.pack_id IN $tags RETURN n.pack_id AS pid LIMIT 1",

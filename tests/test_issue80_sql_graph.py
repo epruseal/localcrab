@@ -500,6 +500,26 @@ def test_neo4j_runtime_identity_and_provenance() -> None:
         assert store.get_node("Agent", a.node_id) is not None
 
 
+def test_neo4j_runtime_has_pack_rows() -> None:
+    """#776: a node tag, an edge tag and a number tag, against a real server."""
+    run = uuid.uuid4().hex
+    with _neo4j_runtime() as store:
+        a, b = f"issue776-{run}-a", f"issue776-{run}-b"
+        store.upsert_node("Person", a, {"name": "a", "pack_id": f"n{run}"}, "subject")
+        store.upsert_node("Person", b, {"name": "b"}, "subject")
+        store.upsert_edge("Person", a, "knows", "Person", b, {"pack_id": f"e{run}"})
+        assert store.has_pack_rows(f"n{run}") is True
+        assert store.has_pack_rows(f"e{run}") is True
+        assert store.has_pack_rows(f"x{run}") is False
+
+        number = uuid.uuid4().int % 10**15 + 1
+        assert store.has_pack_rows(str(number)) is False
+        with store._session() as session:
+            session.run("MATCH (n:OpenCrabNode {id: $id}) SET n.pack_id = $tag", id=b, tag=number).consume()
+        assert store.has_pack_rows(str(number)) is True
+        assert store.has_pack_rows(f"0{number}") is True  # compared by value
+
+
 def test_neo4j_runtime_concurrent_cas_uses_capability_factory() -> None:
     from concurrent.futures import ThreadPoolExecutor
     with _neo4j_runtime() as store:
