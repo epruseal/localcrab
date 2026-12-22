@@ -197,7 +197,9 @@ def _simulate(cache, truth, where, budget):
     scope = set(_extract_pack_values(where) or PACKS)
     qbits = np.frombuffer(_sign_bits(truth.qvec), dtype=np.uint8)
     bits = cache.bits.view(np.uint8) if cache.bits.dtype != np.uint8 else cache.bits
-    ham = np.bitwise_count(bits ^ qbits).sum(axis=1, dtype=np.uint32)
+    slots = getattr(cache, "slots", None)  # None: code before #956, a row is its own slot
+    slots = np.arange(len(cache.ids)) if slots is None else slots
+    ham = np.bitwise_count(bits ^ qbits).sum(axis=1, dtype=np.uint32)[slots]
     scoped = np.array([i for i, nid in enumerate(cache.ids) if truth.metadata[nid].get("pack_id") in scope])
     order = scoped[np.argsort(ham[scoped], kind="stable")]
     matched, offset, size = [], 0, budget
@@ -212,7 +214,7 @@ def _simulate(cache, truth, where, budget):
         return []
     cand = np.array(matched)
     q = np.asarray(truth.qvec, dtype=np.float32)
-    sub = cache.q8[cand].astype(np.float32) * cache.scale[cand, None]
+    sub = cache.q8[slots[cand]].astype(np.float32) * cache.scale[slots[cand], None]
     den = np.linalg.norm(sub, axis=1) * (np.linalg.norm(q) or 1.0)
     den[den == 0] = 1.0
     sims = (sub @ q) / den

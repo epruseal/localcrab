@@ -139,6 +139,20 @@ def _conn(path: Path) -> sqlite3.Connection:
     return conn
 
 
+_REQUIRED_BY_FILE = {
+    "graph.db": ("graph_edges",),
+    "doc_store.db": ("doc_nodes", "audit_log"),
+    "opencrab.db": ("ontology_nodes", "ontology_edges", "impact_records", "lever_simulations",
+                    "rebac_policies", "users", "api_tokens"),
+}
+
+
+def _add_required_tables(conn, name):
+    """게시가 요구하는 원본 표 가운데 이 모듈의 시험이 내용을 보지 않는 것을 빈 표로 만든다(#963)."""
+    for table in _REQUIRED_BY_FILE[name]:
+        conn.execute(f"CREATE TABLE {table} (id TEXT)")
+
+
 @pytest.fixture
 def source_dir(tmp_path):
     d = tmp_path / "src"
@@ -147,6 +161,7 @@ def source_dir(tmp_path):
     g.execute("CREATE TABLE graph_nodes (node_id TEXT PRIMARY KEY, props TEXT)")
     g.execute("CREATE INDEX idx_nodes_props ON graph_nodes(props)")
     g.executemany("INSERT INTO graph_nodes VALUES (?, ?)", [(f"n{i}", f"p{i % 3}") for i in range(30)])
+    _add_required_tables(g, "graph.db")
     g.commit()
     g.execute("ANALYZE")  # 실제 스냅숏에 sqlite_stat1이 있었다: 예약 이름이라 DDL로 만들 수 없다
     g.close()
@@ -163,6 +178,7 @@ def source_dir(tmp_path):
         s.execute("INSERT INTO doc_sources_fts(source_id, text) VALUES (?, ?)",
                   (f"s{i}", f"alpha beta 문서 {i}"))
     s.execute("DELETE FROM seq_t WHERE id > 35")  # sqlite_sequence가 최댓값보다 크게 남는다
+    _add_required_tables(s, "doc_store.db")
     s.commit()
     s.close()
 
@@ -178,6 +194,7 @@ def source_dir(tmp_path):
     r = _conn(d / "opencrab.db")
     r.execute("CREATE TABLE packs (pack_id TEXT PRIMARY KEY)")
     r.execute("INSERT INTO packs VALUES ('p1')")
+    _add_required_tables(r, "opencrab.db")
     r.commit()
     r.close()
     return d
@@ -4606,6 +4623,52 @@ def _ready_setup(source_dir, tmp_path):
         args=args, root=root, src=source_dir, staging=tmp_path / "published.staging",
         intent=tmp_path / "published.intent.json", intent_tmp=tmp_path / "published.intent.json.tmp",
         lock_src=tmp_path / "src.source.lifetime.lock", lock_root=tmp_path / "published.lifetime.lock")
+
+
+_REQUIRED_CASES = [(name, table) for name, tables in _REQUIRED_BY_FILE.items() for table in tables] + [
+    ("graph.db", "graph_nodes"), ("doc_store.db", "doc_sources"), ("opencrab.db", "packs")]
+
+
+def test_required_cases_cover_the_list():
+    from opencrab.stores._source_tables import REQUIRED_SOURCE_TABLES
+
+    assert sorted(table for _, table in _REQUIRED_CASES) == sorted(REQUIRED_SOURCE_TABLES)
+
+
+@pytest.mark.parametrize("apply", [True, False], ids=["apply", "plan"])
+@pytest.mark.parametrize("name,table", _REQUIRED_CASES)
+def test_publication_refuses_a_source_without_a_required_table(source_dir, tmp_path, capsys, name, table, apply):
+    with contextlib.closing(sqlite3.connect(source_dir / name)) as conn, conn:
+        conn.execute(f"DROP TABLE {table}")
+    ctx = _ready_setup(source_dir, tmp_path)
+    args = ctx.args if apply else [arg for arg in ctx.args if arg != "--apply"]
+    before = _source_tree(ctx.src)
+    assert merge_mod.main(args) == 2
+    err = capsys.readouterr().err
+    assert f"source files lost required tables: {table};" in err
+    assert not any(os.path.lexists(path) for path in (ctx.root, ctx.staging, ctx.intent, ctx.intent_tmp,
+                                                      ctx.lock_root))
+    assert _source_tree(ctx.src) == before
+
+
+def test_publication_names_every_missing_table_of_an_empty_file(source_dir, tmp_path, capsys):
+    (source_dir / "graph.db").unlink()
+    with contextlib.closing(sqlite3.connect(source_dir / "graph.db")) as conn, conn:
+        # 같은 이름의 뷰는 표가 아니다. 새 파일의 페이지 크기는 다른 원본과 같다.
+        conn.execute("CREATE VIEW graph_nodes AS SELECT 1 AS node_id")
+    ctx = _ready_setup(source_dir, tmp_path)
+    assert merge_mod.main(ctx.args) == 2
+    assert "source files lost required tables: graph_nodes, graph_edges;" in capsys.readouterr().err
+    assert not ctx.root.exists() and not ctx.staging.exists()
+
+
+def test_prototype_merge_still_accepts_a_partial_source(source_dir, tmp_path):
+    with contextlib.closing(sqlite3.connect(source_dir / "doc_store.db")) as conn, conn:
+        conn.execute("DROP TABLE doc_nodes")
+    out = tmp_path / "merged.db"
+    assert merge_mod.main(["--source-dir", str(source_dir), "--out", str(out), "--apply", "--verify",
+                           "--min-free-gib", "0"]) == 0
+    assert out.is_file()
 
 
 def _source_tree(path):
