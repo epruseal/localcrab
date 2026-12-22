@@ -225,6 +225,26 @@ def test_triggers_keep_the_caller_counts(plain):
     conn.commit()
 
 
+def test_a_large_rowid_of_another_table_does_not_trim_the_log(plain):
+    """변경 트리거의 첫 INSERT는 id가 그대로이면 한 행도 넣지 않는다. 그때 ``last_insert_rowid()``는
+    바깥 표의 rowid다. 그 값으로 오래된 행을 지우면 남길 기록까지 사라진다."""
+    conn = plain._conn
+    conn.execute("CREATE TABLE other(id INTEGER PRIMARY KEY)")
+    plain.upsert_source("a", "one", {"pack_id": "p"})
+    writes = (
+        lambda: conn.execute("UPDATE doc_sources SET metadata = '{\"pack_id\": \"q\"}'"),
+        lambda: conn.execute("UPDATE doc_sources_fts_docsize SET sz = sz"),
+        lambda: plain.upsert_source("a", "one", {"pack_id": "r"}),
+    )
+    for i, write in enumerate(writes):
+        before = _last(conn)
+        conn.execute("INSERT INTO other VALUES (?)", (changes.KEPT * 100 + i,))
+        write()
+        conn.commit()
+        first, last, count = conn.execute(f"SELECT min(seq), max(seq), count(*) FROM {changes.TABLE}").fetchone()
+        assert last > before and (first, count) == (1, last), i
+
+
 def test_the_log_keeps_only_the_newest_rows(plain):
     conn = plain._conn
     conn.execute(f"INSERT INTO {changes.TABLE}(seq, tag) VALUES (?, 0)", (_last(conn) + changes.KEPT + 5,))
