@@ -2032,7 +2032,7 @@ def _node_index_doc_store():
     from opencrab.stores.factory import make_doc_store
 
     if _single_index_mode():
-        # 보통의 열기는 없어진 ``doc_nodes``를 빈 표로 만들어 원본 유실을 가린다.
+        # 보통의 열기는 빠진 색인 객체를 만든다. 진단 명령은 DB를 바꾸지 않는다.
         docs = make_doc_store(get_settings(), create=False)
     else:
         docs = _make_stores(get_settings(), doc=True).doc

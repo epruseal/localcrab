@@ -9,7 +9,6 @@ import asyncio
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 from pathlib import Path
 
@@ -31,7 +30,6 @@ from tests.test_factory_single_file import (
     _close_all,
     _make_four,
     _open_entries,
-    _point_at,
     _single_env,
     _single_settings,
 )
@@ -364,102 +362,6 @@ def test_backup_refuses_by_default(tmp_path, monkeypatch):
     assert _set_dirs(dest) == [] and _staging_dirs(dest) == []
 
 
-def test_damaged_copy_is_made_on_request_and_never_restored(tmp_path, monkeypatch):
-    """원본 표를 하나씩 지운 DB의 손상 사본을 만든다. 복원 명령은 그 사본을 받지 않는다."""
-    from opencrab.stores import single_restore as sr
-    from opencrab.stores.backup import verify_backup_set
-
-    built = _authorized_and_pointed(tmp_path, monkeypatch)
-    settings = _single_settings(built.root)
-    rewind = _Rewind(built.root)
-    dest = tmp_path / "bk"
-    for table in (*_ISSUE_TABLES, *_DELETE_TABLES):
-        rewind()
-        _drop(built.root, table)
-        before = _schema(built.root)
-        outcome = _backup(built, dest, allow_missing_tables=True)
-        assert outcome.manifest["single_db_damaged"] == {"missing_tables": [table]}
-        assert "single_db_recovery" not in outcome.manifest
-        assert verify_backup_set(outcome.set_dir)["missing_source_tables"] == [table]
-        assert _schema(outcome.set_dir) == before
-        lines: list[str] = []
-        assert sr.restore_single(outcome.set_dir, settings, apply=True, on_event=lines.append) == sr.RC_REFUSED, lines
-        assert _schema(built.root) == before
-        shutil.rmtree(outcome.set_dir)
-    _assert_lock_free(built.root)
-
-
-def test_allow_missing_tables_keeps_a_healthy_backup_normal(tmp_path, monkeypatch):
-    from opencrab.stores.backup import verify_backup_set
-
-    built = _authorized_and_pointed(tmp_path, monkeypatch)
-    outcome = _backup(built, tmp_path / "bk", allow_missing_tables=True)
-    assert "single_db_recovery" in outcome.manifest and "single_db_damaged" not in outcome.manifest
-    assert verify_backup_set(outcome.set_dir)["missing_source_tables"] == []
-
-
-@pytest.mark.parametrize("block", [{}, {"missing_tables": []}, {"missing_tables": "doc_nodes"}, None])
-def test_malformed_damaged_manifest_is_refused(tmp_path, monkeypatch, block):
-    from opencrab.stores.backup import BackupError, verify_backup_set
-
-    built = _authorized_and_pointed(tmp_path, monkeypatch)
-    _drop(built.root, "doc_nodes")
-    set_dir = _backup(built, tmp_path / "bk", allow_missing_tables=True).set_dir
-    path = set_dir / "MANIFEST.json"
-    path.write_text(json.dumps({**json.loads(path.read_text()), "single_db_damaged": block}))
-    with pytest.raises(BackupError, match="malformed"):
-        verify_backup_set(set_dir)
-
-
-def test_backup_cli_option(tmp_path, monkeypatch, capsys):
-    from opencrab.stores import backup as bk
-
-    built = _authorized_root(tmp_path, monkeypatch)
-    _single_env(monkeypatch, built.root)
-    _drop(built.root, "doc_nodes")
-    dest = tmp_path / "bk"
-    dest.mkdir()
-    assert bk._main(["--to", str(dest)]) == 1
-    assert "doc_nodes" in capsys.readouterr().err
-    assert bk._main(["--to", str(dest), "--allow-missing-tables"]) == 0
-    capsys.readouterr()
-    [set_dir] = _set_dirs(dest)
-    assert bk._main(["--verify", str(set_dir)]) == 0
-    assert "not for restore; missing source tables: doc_nodes" in capsys.readouterr().out
-
-
-def test_backup_cli_option_needs_single_mode(tmp_path, monkeypatch, capsys):
-    from opencrab.stores import backup as bk
-
-    data = tmp_path / "data"
-    data.mkdir()
-    _point_at(monkeypatch, data)
-    monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
-    assert bk._main(["--data-dir", str(data), "--allow-missing-tables"]) == 1
-    assert "--allow-missing-tables" in capsys.readouterr().err
-    assert list(tmp_path.glob("**/backup.*")) == []
-
-
-def test_open_damaged_copy_does_not_let_a_store_in(tmp_path, monkeypatch, single_registry):  # noqa: F811
-    """손상 사본 백업이 연 공유 객체를 같은 프로세스의 factory가 재사용하지 못하고, 끝나면 잠금이 풀린다."""
-    from opencrab.stores import factory
-
-    built = _authorized_and_pointed(tmp_path, monkeypatch)
-    settings = _single_settings(built.root)
-    _drop(built.root, "doc_nodes")
-    before = _schema(built.root)
-    with factory.hold_single_file(settings, allow_missing_tables=True) as missing:
-        assert missing == ("doc_nodes",)
-        [shared] = _open_entries(single_registry)
-        owners = list(shared._users)
-        with pytest.raises(SourceTablesMissingError):
-            factory.make_doc_store(settings)
-        assert shared._users == owners and not shared._closed
-    assert _open_entries(single_registry) == []
-    assert _schema(built.root) == before
-    _assert_lock_free(built.root)
-
-
 def test_restore_recovers_a_damaged_root(tmp_path, monkeypatch):
     """손상된 root를 표가 모두 있는 세트로 되돌리면 네 저장소가 다시 열린다."""
     from opencrab.stores import single_restore as sr
@@ -470,6 +372,11 @@ def test_restore_recovers_a_damaged_root(tmp_path, monkeypatch):
     _drop(built.root, "doc_nodes", "users")
     lines: list[str] = []
     assert sr.restore_single(good, settings, apply=True, on_event=lines.append) == sr.RC_OK, lines
+    [saved] = built.root.glob("single.db.restore-saved-*")
+    conn = sqlite3.connect(saved.as_uri() + "?mode=ro&immutable=1", uri=True)
+    kept = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    conn.close()
+    assert "packs" in kept and not {"doc_nodes", "users"} & kept  # 손상본은 보존 이름으로 남는다
     stores = _make_four(settings)
     try:
         assert stores[1].get_node_doc("space1", "n1") is not None

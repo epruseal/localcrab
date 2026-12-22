@@ -106,21 +106,18 @@ def _single_mode_checks(settings: Settings) -> str:
     return path
 
 
-def _open_single_file(path: str, owner: object | None = None, *, allow_missing_tables: bool = False) -> Any:
+def _open_single_file(path: str, owner: object | None = None) -> Any:
     """열린 공유 객체를 돌려준다. owner가 있으면 반환 전에 임시 소유자로 등록한다.
 
-    원본 표가 없어진 DB는 소유자를 등록하기 전에 거부한다(#954). 저장소를 만들면 빈 표가 유실을 가린다.
-    ``allow_missing_tables``는 저장소를 만들지 않는 손상 사본 백업만 참으로 넘긴다. 그 호출이 남긴 열린
-    객체도 다른 호출에는 거부한다.
+    원본 표가 없어진 DB는 등록하기 전에 거부한다(#954). 저장소를 만들면 빈 표가 유실을 가린다.
     """
     from opencrab.stores._single_file import SharedSqliteFile
+    from opencrab.stores._source_tables import SourceTablesMissingError
 
     _refuse_inside_unit()
     with _SINGLE_FILES_LOCK:
         shared = _SINGLE_FILES.get(path)
         if shared is not None:
-            if not allow_missing_tables and not shared._closed:
-                shared.require_source_tables()
             if shared.reserve(owner) if owner is not None else not shared._closed:
                 return shared
         shared = SharedSqliteFile(path, checked=True)
@@ -128,11 +125,11 @@ def _open_single_file(path: str, owner: object | None = None, *, allow_missing_t
             root = os.path.dirname(path)
             root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                shared.validate_binding(root, root_fd, root_fd, "ledger.json", "manifest.json", "marker.json")
+                missing = shared.validate_binding(root, root_fd, root_fd, "ledger.json", "manifest.json", "marker.json")
             finally:
                 os.close(root_fd)
-            if not allow_missing_tables:
-                shared.require_source_tables()
+            if missing:
+                raise SourceTablesMissingError(missing)
         except BaseException:
             shared.close()
             raise
@@ -143,10 +140,10 @@ def _open_single_file(path: str, owner: object | None = None, *, allow_missing_t
 
 
 @contextlib.contextmanager
-def _reserved_single_file(path: str, *, allow_missing_tables: bool = False) -> Iterator[Any]:
+def _reserved_single_file(path: str) -> Iterator[Any]:
     """객체 선택부터 호출 종료까지 임시 소유자로 공유 파일 수명을 지킨다."""
     owner = object()
-    shared = _open_single_file(path, owner, allow_missing_tables=allow_missing_tables)
+    shared = _open_single_file(path, owner)
     try:
         yield shared
     finally:
@@ -451,7 +448,7 @@ def make_sql_store(settings: Settings) -> Any:
 
 
 @contextlib.contextmanager
-def hold_single_file(settings: Settings, *, allow_missing_tables: bool = False) -> Iterator[tuple[str, ...]]:
+def hold_single_file(settings: Settings) -> Iterator[None]:
     """write.lock을 잡기 전에 단일 파일의 결속 결정을 끝내고 블록 동안 공유 객체를 연 채 둔다.
 
     write.lock을 쥔 스레드의 첫 공유 파일 열기는 수명 잠금 순서 위반으로 거부된다(assert_lifetime_lock_order).
@@ -461,19 +458,16 @@ def hold_single_file(settings: Settings, *, allow_missing_tables: bool = False) 
 
     임시 소유자가 객체 선택부터 실제 acquire까지 수명을 지킨다. acquire는 레지스트리 잠금 밖에서
     실행한다. 블록이 끝나면 소유자를 풀고 마지막 소유자이면 공유 객체가 닫힌다.
-
-    없어진 원본 표의 이름을 블록에 준다(#954). 기본값에서는 그런 DB를 거부하므로 늘 비어 있다.
-    ``allow_missing_tables``는 손상 사본 백업만 쓴다.
     """
     if not getattr(settings, "single_sqlite_file", ""):
-        yield ()
+        yield
         return
     path = _single_mode_checks(settings)
-    with _reserved_single_file(path, allow_missing_tables=allow_missing_tables) as shared:
+    with _reserved_single_file(path) as shared:
         owner = object()
         shared.acquire(owner, None)
     try:
-        yield shared.missing_source_tables
+        yield
     finally:
         shared.release(owner)
 
