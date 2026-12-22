@@ -12,7 +12,7 @@ MCP의 정상 종료 경로에는 저장소와 BM25 워커의 정리도 없었�
 
 `/mcp` 라우터를 싣는 두 앱(`create_app`, `apps/api`)의 lifespan이 `mcp_shutdown_scope`(`opencrab/mcp/http_app.py`)를 쓴다. 이 범위는 기동 단계까지 감싼다. 저장소 부트스트랩도 `write.lock`을 기다릴 수 있기 때문이다.
 
-1. SIGTERM이나 SIGINT가 오면 `_begin_shutdown`이 표시 두 개를 세우고 uvicorn의 처리기를 부른다. 신호 처리기 안에서는 잠금을 쓰지 않는다. 그래서 표시는 `threading.Event`가 아니라 속성이다. uvicorn은 요청이 끝난 뒤에야 lifespan 종료를 보낸다. 그래서 lifespan 종료에서 표시를 세우면 늦다.
+1. SIGTERM이나 SIGINT가 오면 `_begin_shutdown`이 표시 두 개를 세우고 uvicorn의 처리기를 부른다. 신호 처리기 안에서는 잠금을 쓰지 않는다. 그래서 표시는 `threading.Event`가 아니라 속성이다. uvicorn은 요청이 끝난 뒤에야 lifespan 종료를 보낸다. 그래서 lifespan 종료에서 표시를 세우면 늦다. 범위에 들어가기 전에 온 신호는 uvicorn 서버의 `should_exit`로 알아내 표시를 세운다.
 2. 다른 프로세스가 쥔 `write.lock`을 기다리던 쓰기는 다음 확인에서 `WriteLockWaitCancelledError`로 끝난다. 아무것도 쓰기 전이다. 도구 응답은 `isError: true`다. 기동 단계의 대기도 같은 방식으로 끝나고 기동은 실패한다.
 3. 풀의 대기열에 있던 단일 도구 호출은 실행하지 않는다. 503과 `Retry-After`로 답한다.
 4. 일괄 요청은 항목 사이에서 멈춘다. 남은 항목은 실행하지 않았다는 JSON-RPC 오류를 받는다. `id`가 없는 항목은 응답 없이 버린다.
@@ -27,10 +27,11 @@ MCP의 정상 종료 경로에는 저장소와 BM25 워커의 정리도 없었�
 | 도구 저장소를 모두 닫았다 | INFO `MCP shutdown: BM25 worker stopped and stores closed in ...` |
 | 5번의 시한을 넘긴 호출이 있다 | WARNING `MCP shutdown: N call(s) still running after the graceful timeout: <풀>:<도구 이름> (<경과>)` |
 | BM25 워커가 끝나지 않는다 | WARNING `MCP context cleanup: the BM25 rebuild worker still runs; stores stay open` |
-| 저장소 닫기가 실패했다 | WARNING `Failed to close <저장소 형> during context cleanup: <오류 형>` |
+| 컨텍스트 초기화가 끝나지 않는다 | WARNING `MCP context cleanup: the initialisation lock is busy; stores stay open` |
+| 저장소 닫기가 실패했다 | WARNING `Failed to close <저장소 형> during context cleanup: <오류 형과 식별자>` |
 | 정리가 상한을 넘겼다 | WARNING `MCP shutdown: store cleanup still running after ...` |
 
-정리 완료 로그는 모든 닫기가 성공했을 때만 남는다. 일괄 요청은 실행 중인 항목의 도구 이름을 남긴다. 호출자가 쓸 수 없는 도구 이름은 외부 입력이므로 `unknown`으로 적는다. 도구를 한 번도 부르지 않은 서버는 닫을 도구 저장소가 없으므로 정리 완료 로그를 남기지 않는다.
+정리 완료 로그는 모든 저장소의 `close()`가 오류 없이 돌아왔을 때만 남는다. 저장소가 안에서 처리한 닫기 오류는 여기에 나타나지 않는다. 단일 SQLite 파일 배치에서는 토큰 저장소가 같은 파일을 함께 쓰므로 연결은 프로세스가 끝날 때 닫힌다. 닫기 실패의 오류는 `db_errors.safe_error_text`로 적는다. 이 값은 형 이름과, 드라이버가 주는 경우 SQLSTATE, 제약, 표, 열 이름이다. 일괄 요청은 실행 중인 항목의 도구 이름을 남긴다. 호출자가 쓸 수 없는 도구 이름은 외부 입력이므로 `unknown`으로 적는다. 도구를 한 번도 부르지 않은 서버는 닫을 도구 저장소가 없으므로 정리 완료 로그를 남기지 않는다.
 
 ## 3. 저장소를 닫지 않는 경우와 끊긴 쓰기
 
@@ -47,12 +48,17 @@ MCP의 정상 종료 경로에는 저장소와 BM25 워커의 정리도 없었�
 | `harness_promotion_apply` | 노드나 엣지 하나 | `pack_ingest`와 같다. | 나머지가 저장된다. |
 | `ontology_record_versions` | 묶음 전체 | 온전히 되돌려진다. | 저장된 항목은 `unchanged`다. |
 | `pack_publish` | 등록부 갱신 하나 | 되돌려진다. | 같은 결과가 된다. |
-| `pack_create` | 예약 행, 앵커, 상태 갱신 각각 | `creating` 행이 남을 수 있다. 읽기에 보이지 않는다. | 새 팩이 만들어질 수 있다. 남은 행은 회수 경로(#223)가 처리한다. |
+| `ontology_impact`, `ontology_lever_simulate` | 분석 기록 행 하나 | 되돌려진다. | 새로 분석한다. |
+| `pack_create`의 팩 생성 | 예약 행, 앵커, `ready` 전환 각각 | `ready` 전이면 `creating` 행이 남는다. 읽기에 보이지 않는다. | 다른 id의 새 팩이 만들어질 수 있다. 남은 행은 회수 경로(#223)가 처리한다. |
+| `pack_create`의 내용 적재 | `pack_ingest`와 같다 | **`ready` 팩에 앞 항목만 남는다.** 소유자는 그 팩을 읽을 수 있다. | 이어지지 않고 다른 id의 새 팩이 만들어질 수 있다. 남은 팩 id에 `pack_ingest`로 보내면 이어진다. |
+| `pack_ingest`의 `create_if_missing` | 팩 생성, 그 뒤 내용 적재 | 위 두 행과 같다. | `ready` 뒤에 끊겼으면 나머지가 저장된다. `ready` 전에 끊겼으면 회수 전까지 없는 팩으로 거부된다. |
 | `pack_fork` | 예약 행 뒤에 노드, 엣지, 원문, 벡터 단계별 | 복사하던 `creating` 팩이 남는다. 읽기에 보이지 않는다. | 이어지지 않고 새 팩을 만든다. 남은 행은 회수 경로가 `partial`로 낮춘다. |
 | `schema_pack_install`, `schema_pack_uninstall` | 파일 하나씩, 원자적이지 않다 | 일부 파일만 처리되거나 쓰던 파일이 잘릴 수 있다. | 나머지가 처리된다. 잘린 파일은 지운 뒤 다시 설치한다. |
 | 검색 시 BM25 대기 키 소진 | 묶음 하나 | 되돌려지고 키는 대기 상태로 남는다. | 다음 검색이나 쓰기가 처리한다. |
 
-사용량 기록(`billing.db`)은 쓰기 뒤에 남긴다. 쓰기와 기록 사이에 끊기면 그 호출의 사용량이 빠진다. 팩 이동과 판본 적재는 이 서버의 도구가 아니라 CLI 명령이므로 이 종료 경로와 관계없다. PostgreSQL의 노드, 엣지, 원문도 항목 하나가 한 트랜잭션이다.
+항목이 여럿인 호출은 전체가 한 트랜잭션이 아니다. 그런 호출에서는 #932의 "부분 상태가 남지 않는다"가 항목 단위로만 성립한다. 이 성질은 이 변경 전의 SIGKILL에서도 같았다(#939).
+
+사용량 기록(`billing.db`)은 쓰기나 검색 뒤에 남긴다. 그 사이에 끊기면 그 호출의 사용량이 빠진다. 정지 중에는 바쁜 `write.lock`의 대기가 취소되므로, 응답은 성공인데 사용량 기록만 빠지는 REST 요청이 있을 수 있다. 팩 이동과 판본 적재는 이 서버의 도구가 아니라 CLI 명령이므로 이 종료 경로와 관계없다. PostgreSQL의 노드, 엣지, 원문도 항목 하나가 한 트랜잭션이다.
 
 다섯 파일 배치는 노드와 엣지도 저장소마다 커밋한다. 임베딩과 벡터 쓰기는 그래프, 문서, SQL 커밋 뒤에 온다. 그래서 임베딩이 5번의 시한을 넘기면 앞 저장소에만 남는다. "부분 상태가 남지 않는다"는 기준은 이 배치에서 충족되지 않는다. 이 한계는 이 변경 전에도 있었고, 경계가 서비스 관리자의 정지 시한에서 그보다 짧은 5번의 시한으로 바뀌었다. 같은 id로 다시 보내면 맞춰진다. 저장소 사이의 원자성은 단일 SQLite 파일 배치가 해결한다(#671).
 
@@ -77,9 +83,12 @@ MCP의 정상 종료 경로에는 저장소와 BM25 워커의 정리도 없었�
 ## 6. 한계
 
 - REST 자체 요청에는 정지 시한이 없다. `python -m apps.api.main`은 실행 중인 REST 요청이 끝날 때까지 기다린다.
-- 두 번째 SIGINT는 uvicorn의 강제 종료다. 정리를 건너뛴다.
+- 두 번째 SIGINT는 uvicorn의 강제 종료다. 요청을 기다리지 않으며 정리의 실행을 보장하지 않는다.
 - 시한을 넘긴 호출이 있는 상태에서 SIGINT로 멈추면 인터프리터가 풀 스레드의 종료를 기다린다. SIGTERM에서는 신호가 프로세스를 바로 끝낸다.
-- 신호 처리기는 메인 스레드에서만 연결할 수 있다. 다른 스레드에서 도는 서버에는 2번이 없다. 정리(6번)는 그대로 실행한다.
+- 신호 처리기는 메인 스레드에서만 연결할 수 있다. 다른 스레드에서 도는 서버에는 2번부터 4번까지가 없다. 정리(6번)는 그대로 실행한다.
+- `write.lock`이 아닌 잠금의 대기는 취소하지 않는다. 기동 중의 `single.db.lifetime.lock`(복원 명령이 쥔다)은 `WRITE_LOCK_TIMEOUT`까지, 실행 중인 호출의 `billing.db.lock`은 5번의 시한까지 기다린다.
+- 본문을 다 보내지 않은 요청은 5번의 시한까지 기다린다. 도구 호출이 아니므로 로그에는 uvicorn의 취소 줄만 남는다.
+- uvicorn 0.28은 받은 신호를 다시 올리지 않는다. 그 판에서는 시한을 넘긴 호출이 있으면 인터프리터가 풀 스레드를 기다린다. 저장소의 잠금 파일은 더 새로운 판을 쓴다.
 
 ## 7. 재현
 

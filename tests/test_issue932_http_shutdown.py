@@ -146,6 +146,18 @@ class _Served:
                 pytest.fail(f"no {what}: {self.text()[-3000:]}")
             time.sleep(0.02)
 
+    def polls_write_lock(self) -> bool:
+        """True while the process has write.lock open: it holds it or waits for it."""
+        fds = Path(f"/proc/{self.proc.pid}/fd")
+        if not fds.exists():  # no procfs: give the server time instead
+            time.sleep(3.0)
+            return True
+        for fd in fds.iterdir():
+            with contextlib.suppress(OSError):
+                if os.readlink(fd).endswith("write.lock"):
+                    return True
+        return False
+
     def post(self, body: Any, conn: http.client.HTTPConnection | None = None):
         conn = conn or http.client.HTTPConnection("127.0.0.1", self.port, timeout=_WAIT * 4)
         conn.request("POST", "/mcp", json.dumps(body), {
@@ -237,9 +249,10 @@ def test_sigterm_ends_the_server_while_writes_wait_for_a_busy_write_lock(serve, 
             answers = [server.post_later([_node(1), _node(2)])]
         else:
             answers = [server.post_later(_node(1)), server.post_later(_node(2))]
-        # The requests passed the token check. One write polls the lock and the
-        # other one waits behind it, in whatever order they came.
-        time.sleep(2.0)
+        # One write polls the lock. The other one waits behind it, in whatever
+        # order they came. Give it time to pass the token check.
+        server.until(server.polls_write_lock, "write.lock wait")
+        time.sleep(1.0)
         assert not any(answers), answers
         server.stop()  # the lock is still held here
 
@@ -350,7 +363,7 @@ def test_sigterm_ends_a_server_whose_startup_waits_for_write_lock(serve, tmp_pat
     with (data / "write.lock").open("rb") as holder:
         fcntl.flock(holder, fcntl.LOCK_EX)
         server = serve(data, secret, ready="Waiting for application startup")
-        time.sleep(2.0)
+        server.until(server.polls_write_lock, "write.lock wait")
         assert "Application startup complete" not in server.text()
         server.stop()
     assert "Application startup complete" not in server.text()
@@ -500,6 +513,25 @@ def test_a_stop_signal_during_startup_reaches_the_flags(surface, monkeypatch, se
 
     asyncio.run(run())
     assert server_handler.seen == [(signal.SIGTERM, True, True)]
+
+
+def test_a_stop_signal_before_the_scope_is_not_lost(server_handler, monkeypatch):
+    """uvicorn catches signals before it starts the lifespan. It then only sets a flag."""
+    class Server:
+        should_exit = True
+
+        def handle_exit(self, sig, frame):  # noqa: ARG002
+            pass
+
+    monkeypatch.setattr(tools_mod, "_context", {})
+    signal.signal(signal.SIGTERM, Server().handle_exit)
+
+    async def run() -> None:
+        async with http_mod.mcp_shutdown_scope():
+            assert http_mod._stopping and locking._write_lock_waits_cancelled
+
+    asyncio.run(run())
+    signal.signal(signal.SIGTERM, server_handler.handler)
 
 
 @pytest.mark.parametrize("surface", ["mcp_http", "rest"])

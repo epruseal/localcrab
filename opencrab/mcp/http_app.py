@@ -366,6 +366,9 @@ def _run_call(label: str, fn: Callable[..., Any], *args: Any) -> Any:
 def _close_mcp_stores() -> None:
     """Stop the BM25 worker and close the tool stores.
 
+    The log line means that every ``close()`` returned without an error. A store
+    that handles its own close error does not show it here.
+
     The token stores of the auth worker stay open: that worker only reads, and a
     lookup can still run on it.
     """
@@ -405,6 +408,10 @@ async def mcp_shutdown_scope() -> AsyncIterator[None]:
 
         for sig in previous:
             signal.signal(sig, on_stop)
+        # A signal that came before this point reached only the uvicorn server
+        # (its ``handle_exit`` is the previous handler). No other signal follows.
+        if any(getattr(getattr(h, "__self__", None), "should_exit", False) for h in previous.values()):
+            _begin_shutdown()
     try:
         yield
     finally:

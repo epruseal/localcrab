@@ -259,8 +259,8 @@ def _close_all(stores: list[Any]) -> bool:
     Used on the initialisation failure path and by ``close_context``. On the
     failure path the caller is already unwinding an exception that describes
     what actually went wrong, so a secondary failure while tidying up must not
-    replace it. Returns False when a close failed. The log gets the type of the
-    error only: driver text can carry a path or a value.
+    replace it. Returns False when a ``close()`` raised. The log gets
+    ``safe_error_text`` only: driver text can carry a path or a value.
     """
     clean = True
     for store in reversed(stores):
