@@ -557,10 +557,11 @@ def _pack_id_candidates(pack_id: str) -> Iterator[str]:
 
 
 def _deletion_pending(sql: Any, pack_id: str) -> bool:
-    """Does a pending delete record of a single SQLite store hold this id?"""
+    """Does a pending delete record hold this id? A single SQLite store keeps
+    the record in a table, the other layouts in a journal file."""
     shared = getattr(sql, "shared_file", None)
     if shared is None:
-        return False
+        return _delete_journal_exists(pack_id)
     conn = shared.connection()
     if conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pack_delete_operations'"

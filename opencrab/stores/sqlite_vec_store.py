@@ -92,6 +92,7 @@ BINARY 2-STAGE ANN (VECTOR_ANN=binary, docs/vector-backends.md section 4.1):
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import logging
@@ -102,6 +103,7 @@ import struct
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
@@ -153,11 +155,15 @@ class VectorTableMismatchError(RuntimeError):
         )
 
 
+# SQLite keeps the declaration as it was written, so the module name can have quotes.
+_VEC0_USING = r"""\bUSING\s*["'`\[]?vec0["'`\]]?\s*\("""
+
+
 def _is_vec0(sql: str | None) -> bool:
     """sqlite_master의 sql 문장이 vec0 가상 표 정의인지 판정한다. sql이 없는 행(자동 인덱스 등)은 아니다."""
     if not sql:
         return False
-    pattern = r"^\s*CREATE\s+VIRTUAL\s+TABLE\b.*?\bUSING\s+vec0\s*\("
+    pattern = r"^\s*CREATE\s+VIRTUAL\s+TABLE\b.*?" + _VEC0_USING
     return re.match(pattern, sql, re.IGNORECASE | re.DOTALL) is not None
 
 
@@ -865,11 +871,23 @@ class SqliteVecStore(_SqliteConnMixin):
         ``vec0`` tables with a ``pack_id`` column, not only the configured one: a later change
         of ``VECTOR_COLLECTION`` would show the rows of another table to the new owner, and
         the pack deletion of a single SQLite store refuses such rows.
+
+        An unavailable store answers too. The vector store is optional, so an installation
+        that cannot load the extension must still create packs, and rows that an earlier
+        installation left must still hold their id. The chunk tables are ordinary tables: a
+        connection without the extension reads them.
         """
-        self._require_available()
         if not pack_id:
             return False
-        conn = self._conn
+        if self._available:
+            return self._any_table_has_pack(self._conn, pack_id)
+        path = Path(self._db_path)
+        if self._private_db or not path.exists():
+            return False
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+            return self._any_table_has_pack(conn, pack_id)
+
+    def _any_table_has_pack(self, conn: Any, pack_id: str) -> bool:
         tables = conn.execute("SELECT name, sql FROM main.sqlite_master WHERE type = 'table'").fetchall()
         return any(self._table_has_pack(conn, row[0], pack_id) for row in tables if _is_vec0(row[1]))
 
@@ -878,13 +896,13 @@ class SqliteVecStore(_SqliteConnMixin):
         table: a chunk has one partition value and one validity bit for each row slot. A table
         with another layout is read directly."""
         name = table.replace('"', '""')
-        if "pack_id" not in {r[1].lower() for r in conn.execute(f'PRAGMA main.table_xinfo("{name}")')}:
-            return False
         layout = self._ann_layout(conn, table)
         chunk_columns = {r[1] for r in conn.execute(f'PRAGMA main.table_info("{name}_chunks")')}
         if layout is not None and "validity" in chunk_columns:
             sql = (f'SELECT 1 FROM main."{name}_chunks" WHERE {layout[0]} = ?'  # noqa: S608
                    " AND validity <> zeroblob(length(validity)) LIMIT 1")
+        elif "pack_id" not in {r[1].lower() for r in conn.execute(f'PRAGMA main.table_xinfo("{name}")')}:
+            return False
         else:
             sql = f'SELECT 1 FROM main."{name}" WHERE pack_id = ? LIMIT 1'  # noqa: S608
         return conn.execute(sql, (pack_id,)).fetchone() is not None
@@ -1501,7 +1519,7 @@ class SqliteVecStore(_SqliteConnMixin):
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
             (table,),
         ).fetchone()
-        match = re.search(r"\bUSING\s+vec0\s*\((.*)\)\s*$", (row[0] if row else "") or "",
+        match = re.search(_VEC0_USING + r"(.*)\)\s*$", (row[0] if row else "") or "",
                           re.IGNORECASE | re.DOTALL)
         if match is None:
             return None
@@ -1662,7 +1680,7 @@ class SqliteVecStore(_SqliteConnMixin):
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
             (self._table,),
         ).fetchone()
-        match = re.search(r"\bUSING\s+vec0\s*\((.*)\)\s*$", (row[0] if row else "") or "",
+        match = re.search(_VEC0_USING + r"(.*)\)\s*$", (row[0] if row else "") or "",
                           re.IGNORECASE | re.DOTALL)
         if match is None:
             return False

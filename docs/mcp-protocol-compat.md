@@ -60,9 +60,11 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 조건을 만족하지 않으면 `pack_create`는 다른 id로 새 팩을 만들고, `pack_ingest`는 팩이 없을 때와 같은 응답을 준다. 확인하지 못한 경우도 같다. 이어 가는 요청은 내용을 처음부터 다시 쓰므로 과금 이벤트(`on_ingest`)가 한 번 더 기록될 수 있다. 지우는 방법과 운영 제약은 `docs/pack-contract-layer.md`의 "끊긴 팩 생성" 절에 있다.
 
-**앵커를 쓰지 못한 생성.** 내용을 쓰기 전에 실패한다. 응답은 `error`, `pack_id`, `registry_status`만 싣고 `status`는 없다. 등록부는 `partial`로 남고, 이 팩은 읽히지도 이어지지도 않는다. 저장된 내용이 없으므로 `pack_create`로 다시 보내면 다른 id의 새 팩이 된다. 단일 SQLite 파일은 노드 하나의 모든 저장소 쓰기를 한 트랜잭션으로 묶는다. 그래서 문서 저장소를 쓸 수 없는 경우도 여기에 해당하고, `anchor_errors`만 있는 결과는 나오지 않는다.
+**앵커를 쓰지 못한 생성.** 내용을 쓰기 전에 실패한다. 응답은 `error`, `pack_id`, `registry_status`만 싣고 `status`는 없다. 등록부는 `partial`로 남고, 이 팩은 읽히지도 이어지지도 않는다. 저장된 내용이 없으므로 `pack_create`로 다시 보내면 다른 id의 새 팩이 된다. 단일 SQLite 파일은 노드 하나의 모든 저장소 쓰기를 한 트랜잭션으로 묶는다. 그래서 앵커를 쓸 때 문서 저장소가 실패한 경우도 여기에 해당하고, `anchor_errors`만 있는 결과는 나오지 않는다.
 
-재현: `pytest tests/test_issue939_pack_create_incomplete.py`.
+**등록하지 못한 생성.** 서버는 id를 예약하기 전에 그 id의 내용이 남아 있는지 모든 저장소에서 확인한다(#920). 저장소를 읽지 못하면 등록부에 행을 만들지 않고 `pack registration failed (<형 이름>)`만 담은 오류로 끝난다. 같은 요청을 그대로 다시 보내면 된다.
+
+재현: `pytest tests/test_issue939_pack_create_incomplete.py tests/test_issue920_leftover_pack_id.py`.
 
 ## pack_ingest partial 결과의 retryable 표
 

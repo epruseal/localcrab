@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import uuid
 from pathlib import Path
 from typing import Any
@@ -239,6 +240,32 @@ def test_an_unreadable_store_stops_the_creation_before_the_row(env, monkeypatch,
     assert get_pack(env.sql, "fresh") is None
 
 
+def test_a_delete_journal_file_holds_the_id(tmp_path, monkeypatch):
+    """The other layouts keep the pending record in a file. A resumed deletion would
+    delete the content of the next owner (#434)."""
+    from opencrab.pack import ownership
+    from opencrab.pack.delete_journal import journal_path
+    from opencrab.stores.sql_store import SQLStore
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    sql = SQLStore(f"sqlite:///{tmp_path / 'opencrab.db'}")
+    try:
+        bob = create_user(sql, "bob")
+        path = journal_path(tmp_path, "marked")
+        path.parent.mkdir()
+        path.write_text("{}", encoding="utf-8")
+        reads: list[str] = []
+        monkeypatch.setattr(ownership, "leftover_content", lambda sql, stores, pack_id: reads.append(pack_id))
+        stores = ownership.ContentStores(None, None, None)
+        assert ownership.reserve_exact_pack_id(sql, bob, "marked", stores=stores) is False
+        assert get_pack(sql, "marked") is None and reads == []
+        assigned = ownership.begin_pack_creation(sql, bob, "marked", "t", stores=stores)
+        assert re.fullmatch(r"marked-[0-9a-f]{8}", assigned) and reads == [assigned]
+        assert ownership.reserve_exact_pack_id(sql, bob, "free", stores=stores) is True
+    finally:
+        sql.close()
+
+
 def test_a_cleanly_deleted_pack_leaves_its_id_free(env):
     made = call(env, "pack_create", title="t", pack_id="again", nodes=[NODE], text=SECRET, text_as_node=False)
     assert (made["status"], made["pack_id"]) == ("ok", "again"), made
@@ -306,6 +333,18 @@ def test_a_long_number_tag_is_found_under_the_id_that_a_search_uses(docs, where)
     assert docs.has_pack_rows(shown) is True
     assert docs.has_pack_rows("1.2345678901234567") is True
     assert docs.has_pack_rows("1.23") is False
+
+
+@pytest.mark.parametrize("where", ["node", "source"])
+def test_a_number_too_large_for_a_double_is_found_under_the_id_that_a_search_uses(tmp_path, where):
+    store = LocalSQLDocStore(str(tmp_path / "docs.db"))
+    try:
+        put(store, where, {"pack_id": -(10**309)})
+        if where == "source":
+            assert store.keyword_search("zebra", limit=5, pack_ids=["-Inf"])
+        assert [pid for pid in ("Inf", "-Inf", "inf") if store.has_pack_rows(pid)] == ["-Inf"]
+    finally:
+        store.close()
 
 
 def test_the_graph_finds_a_long_number_tag_too(tmp_path):
@@ -409,10 +448,96 @@ def test_a_vector_table_without_a_pack_column_holds_no_id(vec):
     assert vec.has_pack_rows("p") is False
 
 
-def test_an_unavailable_vector_store_does_not_answer(vec, monkeypatch):
-    monkeypatch.setattr(vec, "_available", False)
-    with pytest.raises(RuntimeError):
-        vec.has_pack_rows("p")
+@pytest.mark.parametrize("module", ['"vec0"', ' [vec0]', "\n`vec0`", " 'vec0' ", " VEC0"])
+def test_the_spelling_of_the_module_name_does_not_hide_a_table(vec, module):
+    from tests._version_env import DIM, embed
+
+    vec._conn.execute(
+        f"CREATE VIRTUAL TABLE old_vectors USING{module}(node_id TEXT PRIMARY KEY, pack_id TEXT partition key, "
+        f"embedding float[{DIM}] distance_metric=cosine, +document TEXT, +metadata TEXT)")
+    from sqlite_vec import serialize_float32
+
+    vec._conn.execute("INSERT INTO old_vectors VALUES ('a', 'p', ?, 'a', '{}')", (serialize_float32(embed(["a"])[0]),))
+    vec._conn.commit()
+    assert [pid for pid in ("p", "absent") if vec.has_pack_rows(pid)] == ["p"]
+
+
+def without_extension(tmp_path, monkeypatch):
+    """A store object as in an installation that cannot load sqlite-vec."""
+    import sqlite_vec
+
+    from tests._version_env import DIM, embed
+
+    def refuse(conn):
+        raise RuntimeError("no extension")
+
+    monkeypatch.setattr(sqlite_vec, "load", refuse)
+    store = SqliteVecStore(str(tmp_path / "v.db"), embedding_function=embed, dim=DIM)
+    assert store.available is False
+    return store
+
+
+def test_a_store_without_the_extension_still_answers(vec, tmp_path, monkeypatch):
+    """The vector store is optional. A new pack needs an answer, not a working search."""
+    vec.upsert_texts(["a", "b"], [{"pack_id": "p"}, {"pack_id": "q"}], ["a", "b"])
+    vec.delete(["b"])
+    store = without_extension(tmp_path, monkeypatch)
+    try:
+        assert [pid for pid in ("p", "q", "absent") if store.has_pack_rows(pid)] == ["p"]
+    finally:
+        store.close()
+
+
+def test_a_store_without_the_extension_and_without_a_file_holds_no_id(tmp_path, monkeypatch):
+    store = without_extension(tmp_path, monkeypatch)
+    try:
+        for path in tmp_path.glob("v.db*"):
+            path.unlink()
+        assert store.has_pack_rows("p") is False
+    finally:
+        store.close()
+
+
+def test_an_unknown_layout_without_the_extension_does_not_answer(vec, tmp_path, monkeypatch):
+    vec._conn.execute("CREATE VIRTUAL TABLE plain USING vec0(id TEXT PRIMARY KEY, embedding float[4])")
+    vec._conn.commit()
+    store = without_extension(tmp_path, monkeypatch)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            store.has_pack_rows("p")
+    finally:
+        store.close()
+
+
+@pytest.mark.skipif(not PG_URL, reason="OPENCRAB_PG_TEST_URL not set")
+@pytest.mark.parametrize("engine_up", [True, False])
+def test_a_postgres_database_without_a_vector_table(engine_up, monkeypatch):
+    """Without the extension no table can hold the id. A lost connection is not an answer."""
+    from sqlalchemy import create_engine, text
+
+    from opencrab.stores.pg_vector_store import PgVectorStore
+    from tests._version_env import DIM, embed
+
+    schema = f"t{uuid.uuid4().hex[:12]}_920v"
+    admin = create_engine(PG_URL)
+    engine = create_engine(PG_URL, connect_args={"options": f"-csearch_path={schema}"})
+    try:
+        with admin.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+        monkeypatch.setattr(PgVectorStore, "_ensure_schema", lambda self: setattr(self, "_available", False))
+        store = PgVectorStore(engine, embed, dim=DIM, collection_name="absent_vectors")
+        assert store.available is False
+        if engine_up:
+            assert store.has_pack_rows("p") is False
+        else:
+            store._engine = create_engine("postgresql+psycopg2://u:p@127.0.0.1:1/none")
+            with pytest.raises(Exception, match="refused|connect"):
+                store.has_pack_rows("p")
+    finally:
+        engine.dispose()
+        with admin.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        admin.dispose()
 
 
 @pytest.mark.parametrize("packs", [2, 40])

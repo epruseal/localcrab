@@ -1829,7 +1829,10 @@ def _load_reserved_pack(
                 },
                 "pack_id": {
                     "type": "string",
-                    "description": "Optional explicit pack_id slug. Auto-slugged from title if omitted.",
+                    "description": (
+                        "Optional explicit pack_id slug. Auto-slugged from title if omitted. If the id is not "
+                        "free, the pack gets the id with a random suffix. The response has the id."
+                    ),
                 },
                 "description": {
                     "type": "string",
