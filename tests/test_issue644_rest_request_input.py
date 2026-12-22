@@ -203,9 +203,19 @@ def test_an_unknown_field_keeps_its_name_when_a_surrogate_is_also_present(api):
     errors = api.refused("/api/ingest", _with(INGEST, "packs", f'"{LONE}"'))
     assert [(e["type"], e["loc"]) for e in errors] == [("extra_forbidden", ["body", "packs"])]
 
-    # 이름 자체가 고립 서러게이트면 응답에 쓸 수 없으므로 본문을 가리킨다.
-    [error] = api.refused("/api/ingest", _with(INGEST, LONE, "1"))
-    assert error["loc"] == ["body"]
+    # 이름 자체에 고립 서러게이트가 있으면 그 글자만 ?로 적고, 함께 온 다른 필드의 이름도 남는다.
+    raw = _with({**INGEST, "packs": 1}, f"x{LONE}", "1")
+    errors = api.refused("/api/ingest", raw)
+    assert sorted((e["type"], e["loc"][-1]) for e in errors) == [
+        ("extra_forbidden", "packs"), ("extra_forbidden", "x?"),
+    ]
+
+
+def test_a_known_name_with_a_surrogate_is_not_the_known_field(api):
+    errors = api.refused("/api/ingest", f'{{"text{LONE}": "a", "source_id": "src-644"}}')
+    assert sorted((e["type"], e["loc"][-1]) for e in errors) == [
+        ("extra_forbidden", "text?"), ("missing", "text"),
+    ]
 
 
 def test_a_missing_field_is_named_when_a_surrogate_is_elsewhere(api):

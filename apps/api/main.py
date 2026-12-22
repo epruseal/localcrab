@@ -24,12 +24,12 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    ModelWrapValidatorHandler,
     StrictInt,
     StrictStr,
     field_validator,
     model_validator,
 )
+from pydantic.functional_validators import ModelWrapValidatorHandler
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(REPO_ROOT / "apps" / ".env", override=False)
@@ -106,8 +106,13 @@ class ApiRequest(BaseModel):
     @model_validator(mode="wrap")
     @classmethod
     def _check_text(cls, data: Any, handler: ModelWrapValidatorHandler[Any]) -> Any:
-        # The field rules run first: their errors name the field.
-        model = handler(data)
+        # The field rules run first: their errors name the field. pydantic stops at a key
+        # with a lone surrogate and names no field, so such a key goes in as "?". It stays
+        # unknown, because no field name has that character.
+        fields = data
+        if isinstance(data, dict):
+            fields = {key.encode("utf-8", "replace").decode("utf-8"): value for key, value in data.items()}
+        model = handler(fields)
         # `dict[str, Any]` and `Any` fields accept every string, so check the whole body.
         _reject_lone_surrogates(data)
         return model
@@ -1205,7 +1210,7 @@ def record_versions_endpoint(
     """판본 묶음 하나를 쓴다(#808 U2, #848). 본문은 묶음 객체다(#808 계약 7.1절).
 
     거부의 ``detail``은 14절 오류 객체다. 상태 코드는 입력 400, 상태 충돌 409, 쓰기 불가 503, 예상 밖
-    실패 500이다. 팩 없음(404)과 남의 팩(403)은 ``/api/nodes``와 같은 문장이다. JSON 해석 실패와 고립
+    실패 500이다. 팩 없음(404)과 남의 팩(403)은 ``/api/nodes``와 같은 문장이다. JSON 문법 오류와 고립
     서러게이트가 든 본문은 묶음 검증 전에 422로 끝난다(#678).
     """
     from opencrab.auth import principal_scope
