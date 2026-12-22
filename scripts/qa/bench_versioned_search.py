@@ -110,12 +110,13 @@ def _fixture(directory: Path, *, ann: bool) -> Path:
 class World:
     def __init__(self, path: Path, *, ann: bool) -> None:
         from opencrab.ontology.query import HybridQuery
-        from opencrab.stores._single_file import SharedSqliteFile
+        from opencrab.stores._single_file import SharedSqliteFile, reject_published_root
         from opencrab.stores.local_graph_store import LocalGraphStore
         from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
         from opencrab.stores.sql_store import SQLStore
         from opencrab.stores.sqlite_vec_store import SqliteVecStore
 
+        reject_published_root(path)
         self.path = path
         self.shared = SharedSqliteFile(str(path))
         kw: dict[str, Any] = {"shared": self.shared}

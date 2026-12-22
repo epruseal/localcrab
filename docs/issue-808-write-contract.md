@@ -525,7 +525,7 @@
 입구별 겉모양(#848). 오류 이름과 오류 객체는 입구와 무관하게 같다.
 
 - MCP `ontology_record_versions`: 오류 객체를 응답으로 낸다. 묶음 안의 신원 키(`owner_id` 등)는 도구 디스패처가 먼저 `ForbiddenArgumentError`로 거부한다. 다른 입구에서는 `invalid_request`다.
-- REST `POST /api/versions`: 오류 객체를 `detail`에 싣는다. 입력 검증 400, 기대 상태와 트랜잭션 안 거부(`version_precondition_required`, `version_state_conflict`, 트랜잭션 안 이름들, `reserved_id`, `fork_copy_reingest_forbidden`, `version_build_stale`, `pack_write_rejected`) 409, `version_write_unavailable` 503, 예상 밖 실패 500이다. 팩 없음 404와 공개된 남의 팩 403의 `detail`은 `/api/nodes`와 같은 문장이다.
+- REST `POST /api/versions`: 오류 객체를 `detail`에 싣는다. 입력 검증 400, 기대 상태와 트랜잭션 안 거부(`version_precondition_required`, `version_state_conflict`, 트랜잭션 안 이름들, `reserved_id`, `fork_copy_reingest_forbidden`, `version_build_stale`, `pack_write_rejected`) 409, `version_write_unavailable` 503, 예상 밖 실패 500이다. 팩 없음 404와 공개된 남의 팩 403의 `detail`은 `/api/nodes`와 같은 문장이다. JSON 문법 오류와 고립 서러게이트가 든 본문은 묶음 검증 전에 422로 끝난다(#678).
 - CLI `versions record`와 `versions load`: 결과를 JSON 한 줄로 내고 거부와 실패는 종료 코드 1이다. 적재 대상 디렉터리가 없으면 `version_write_unavailable`로 거부한다. 적재기의 멈춤은 보고의 `stopped`(줄 번호, 분류, 오류 객체)다.
 
 성공 응답은 아래 모양이다.
