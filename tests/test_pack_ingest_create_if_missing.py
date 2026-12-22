@@ -371,9 +371,12 @@ class TestErrorsAndEdges:
         assert result == {"error": "graph store unavailable"}
         assert _pack_rows(stack["sql"], "down-584") == []
 
-    @pytest.mark.parametrize("status", [PACK_STATUS_PARTIAL, PACK_STATUS_CREATING])
-    def test_own_incomplete_pack_is_not_found_and_not_recreated(self, stack, status):
-        assert _insert_pack(stack["sql"], "half-584", ALICE.user_id, "t", "", None,
+    @pytest.mark.parametrize(("status", "forked_from"), [
+        (PACK_STATUS_PARTIAL, None), (PACK_STATUS_CREATING, "src-584"),
+    ])
+    def test_own_incomplete_pack_is_not_found_and_not_recreated(self, stack, status, forked_from):
+        """An own ``creating`` row that no fork reserved is continued instead (#939)."""
+        assert _insert_pack(stack["sql"], "half-584", ALICE.user_id, "t", "", forked_from,
                             status=status)
 
         result = _ingest(stack, pack_id="half-584", nodes=[NODE], create_if_missing=True)
