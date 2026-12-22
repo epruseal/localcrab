@@ -293,8 +293,8 @@ def decode_binding_json(raw: bytes) -> dict:
 
 def load_single_file_binding(root: str, db_path: str, ledger_dir_fd: int, target_dir_fd: int,
                              ledger_name: str, manifest_name: str, marker_name: str, metadata: dict,
-                             *, state: str = "authorized") -> None:
-    """고정 디렉터리의 대장, manifest와 표식을 읽어 결속을 검사한다."""
+                             *, state: str = "authorized") -> dict:
+    """고정 디렉터리의 대장, manifest와 표식을 읽어 결속을 검사하고 검증한 manifest를 돌려준다."""
     import hashlib
 
     ledger = decode_binding_json(read_binding_file(ledger_dir_fd, ledger_name))
@@ -303,6 +303,7 @@ def load_single_file_binding(root: str, db_path: str, ledger_dir_fd: int, target
     marker = decode_binding_json(read_binding_file(target_dir_fd, marker_name))
     validate_single_file_binding(root, db_path, ledger, manifest, marker, metadata,
                                  hashlib.sha256(manifest_raw).hexdigest(), state=state)
+    return manifest
 
 
 def failed_shared_file(db_path: str) -> SharedSqliteFile | None:
@@ -386,6 +387,12 @@ def reject_single_root(directory: str) -> None:
         except OSError as exc:
             raise RuntimeError(f"{_SINGLE_ROOT_MESSAGE}: cannot inspect {directory}: {exc.strerror or exc}") from exc
         raise RuntimeError(f"{_SINGLE_ROOT_MESSAGE}: {directory}")
+
+
+def reject_published_root(db_path: str | os.PathLike[str]) -> None:
+    """DB 옆에 게시 대장이 있으면 거부한다. 결속과 원본 표를 검사하지 않는 측정 도구가 부른다(#954)."""
+    if os.path.lexists(os.path.join(os.path.dirname(os.path.realpath(db_path)), "ledger.json")):
+        raise RuntimeError("this tool opens test copies only; the directory is a published single SQLite root")
 
 
 def reject_single_root_under(path: str | os.PathLike[str]) -> None:
@@ -496,6 +503,7 @@ class SharedSqliteFile:
         self._checked = checked
         # #691: validate_binding이 끝까지 성공했을 때만 참이다. read_snapshot의 자격이다.
         self._binding_verified = False
+        self._manifest: dict[str, Any] = {}
         self._file_handle: int | None = None
         self._lifetime_lock: Any = None
         if checked:
@@ -592,7 +600,7 @@ class SharedSqliteFile:
 
     def validate_binding(self, root: str, ledger_dir_fd: int, target_dir_fd: int,
                          ledger_name: str, manifest_name: str, marker_name: str) -> None:
-        """checked 파일의 수명 잠금 안에서 세대 결속을 검사한다."""
+        """checked 파일의 수명 잠금 안에서 세대 결속을 검사한다. 원본 표는 ``require_source_tables``가 본다."""
         self._binding_verified = False
         if not self._checked:
             raise RuntimeError("single SQLite binding requires a checked file")
@@ -621,8 +629,8 @@ class SharedSqliteFile:
             if len(rows) != 1:
                 raise RuntimeError("single SQLite metadata row is invalid")
             metadata = dict(zip(("root", "database", "db_uuid", "generation"), rows[0]))
-            load_single_file_binding(root, self.db_path, ledger_dir_fd, target_dir_fd,
-                                     ledger_name, manifest_name, marker_name, metadata)
+            manifest = load_single_file_binding(root, self.db_path, ledger_dir_fd, target_dir_fd,
+                                                ledger_name, manifest_name, marker_name, metadata)
         finally:
             conn.close()
         root_after = os.stat(root, follow_symlinks=False)
@@ -632,7 +640,31 @@ class SharedSqliteFile:
         if (parent_after.st_dev, parent_after.st_ino) != (ledger_stat.st_dev, ledger_stat.st_ino):
             raise RuntimeError("single SQLite ledger directory changed")
         self._check_file_identity()
+        self._manifest = manifest
         self._binding_verified = True
+
+    def require_source_tables(self, conn: sqlite3.Connection | None = None) -> None:
+        """원본 표가 없어졌으면 ``SourceTablesMissingError``를 올린다(#954). 객체와 소유자는 바꾸지 않는다.
+
+        결속을 검증한 객체에서만 부른다. ``conn``이 없으면 새 읽기 전용 연결로 지금의 파일을 본다. 백업은 포착한
+        사본의 연결을 넘긴다.
+        """
+        from opencrab.stores._source_tables import (
+            SCHEMA_QUERY,
+            SourceTablesMissingError,
+            missing_source_tables,
+        )
+
+        if conn is None:
+            self._check_file_identity()
+            uri = Path(self.db_path).as_uri() + "?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as current:
+                self._check_file_identity()
+                self.require_source_tables(current)
+            return
+        missing = missing_source_tables(conn.execute(SCHEMA_QUERY), self._manifest)
+        if missing:
+            raise SourceTablesMissingError(missing)
 
     def read_snapshot(self, probe: Callable[[sqlite3.Connection], Any]) -> Any:
         """판정 전용 읽기 연결의 한 읽기 트랜잭션에서 ``probe(conn)``을 부르고 그 값을 돌려준다(#691).
@@ -912,6 +944,7 @@ class SharedSqliteFile:
 
     def _require_unshadowed_storage(self, conn) -> None:
         from opencrab.stores import _node_bm25_sqlite as nbm
+        from opencrab.stores import _source_change_log as changes
         from opencrab.versions.schema import LOADER_TABLE
         from opencrab.versions.schema import TABLES as VERSION_TABLES
 
@@ -919,7 +952,7 @@ class SharedSqliteFile:
             "packs", "pack_delete_operations", "pack_delete_active", "doc_nodes",
             "doc_sources", "doc_source_integrity", "audit_log", "ontology_nodes",
             "ontology_edges", "graph_nodes", "graph_edges", "idx_doc_sources_fts_source_id",
-            LOADER_TABLE, *VERSION_TABLES, *nbm.OBJECT_NAMES,
+            LOADER_TABLE, *VERSION_TABLES, *nbm.OBJECT_NAMES, changes.TABLE,
         }
         protected.update(
             ascii_identifier(row[0]) for row in conn.execute("SELECT name FROM main.sqlite_master")
@@ -948,6 +981,8 @@ class SharedSqliteFile:
         expected = {ascii_identifier(ddl.split()[5]): ddl for ddl in nbm.ddl_statements() if ddl.startswith("CREATE TRIGGER")}
         expected.update({ascii_identifier(ddl.split()[2]): ddl for ddl in _PACK_WRITE_TRIGGERS})
         expected.update(vschema.expected_triggers())
+        # #955: 원문 변경 기록의 트리거는 있어도 되고 없어도 된다.
+        expected.update(changes.TRIGGERS)
         for name, table, ddl in conn.execute(
             "SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type='trigger'"
         ):
