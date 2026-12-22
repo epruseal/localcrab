@@ -217,8 +217,8 @@ class _Table:
 class _Vectors:
     """``vec0`` 표의 소유 팩. 그림자 표만 읽고 벡터 본문은 읽지 않는다.
 
-    소유 팩은 파티션 키 ``pack_id``이고 청크마다 하나다. ``_chunks``의 ``rowids``와 ``validity``가 그 청크의
-    산 행을 말한다.
+    소유 팩은 파티션 키 ``pack_id``이고 청크마다 하나다. ``_chunks``의 ``rowids``는 그 청크의 자리에 있던 행
+    번호다. 지운 행의 번호도 남을 수 있으므로 행 표의 ``chunk_id``가 같은 것만 읽는다.
     """
 
     def __init__(self, conn: sqlite3.Connection, table: str, partition: str) -> None:
@@ -234,13 +234,12 @@ class _Vectors:
             for node_id, chunk in self.conn.execute(f"SELECT id, chunk_id FROM {self.rowids}"):
                 yield node_id, self.owners.get(chunk)
             return
-        for validity, rowids in self.conn.execute(
-                f"SELECT validity, rowids FROM {self.chunks} WHERE {self.partition} = ?", (pack,)):
-            live = [rowid for i, rowid in enumerate(struct.unpack(f"<{len(rowids) // 8}q", rowids))
-                    if validity[i // 8] >> (i % 8) & 1]
-            for batch in _batches(live):
+        for chunk, rowids in self.conn.execute(
+                f"SELECT chunk_id, rowids FROM {self.chunks} WHERE {self.partition} = ?", (pack,)):
+            for batch in _batches(struct.unpack(f"<{len(rowids) // 8}q", rowids)):
                 for (node_id,) in self.conn.execute(
-                        f"SELECT id FROM {self.rowids} WHERE {_in('rowid')}", (json.dumps(batch),)):
+                        f"SELECT id FROM {self.rowids} WHERE {_in('rowid')} AND chunk_id = ?",
+                        (json.dumps(batch), chunk)):
                     yield node_id, pack
 
     def lookup(self, ids: str) -> Iterator[tuple[str, Owner]]:
