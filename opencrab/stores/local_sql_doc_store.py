@@ -770,24 +770,33 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         return self.node_bm25_status()
 
     def _prepare_node_bm25_rebuild(self, conn: Any) -> None:
-        """원본 표가 온전하고 색인 표를 지워도 다른 행이 바뀌지 않는지 확인한다. 아니면 예외를 낸다.
+        """원본 표가 온전하고, 지울 표가 이 색인의 것이고, 지워도 다른 행이 바뀌지 않는지 확인한다. 아니면 예외를 낸다.
 
         색인 트리거는 옛 정의일 수 있으므로 먼저 지운다. 거부하면 작업 단위가 되돌린다.
         """
-        from opencrab.stores._single_file import PackWriteRejectedError, _schema_matches
+        from opencrab.stores._single_file import (
+            PackWriteRejectedError,
+            _schema_matches,
+            ascii_identifier,
+        )
 
         source = next(ddl for ddl in SQLITE.render_ddl(DOC_STORE_SCHEMA) if ddl.split()[5].strip('"') == "doc_nodes")
-        found = conn.execute(
-            "SELECT sql FROM main.sqlite_master WHERE type='table' AND name='doc_nodes'"
-        ).fetchone()
-        if found is None or not _schema_matches("doc_nodes", "table", found[0], source):
-            raise PackWriteRejectedError("doc_nodes is missing or has an unsupported definition")
+        objects = {ascii_identifier(row[1]): row for row in conn.execute(
+            "SELECT type, name, tbl_name, sql FROM main.sqlite_master")}
+
+        def matches(name: str, ddl: str) -> bool:
+            return objects[name][0] == "table" and _schema_matches(name, "table", objects[name][3], ddl)
+
+        if "doc_nodes" not in objects or not matches("doc_nodes", source):
+            raise PackWriteRejectedError(
+                "doc_nodes is missing or has an unsupported definition; restore the database from a backup")
+        for name, ddl in _nbm.table_definitions().items():
+            if name in objects and not matches(name, ddl):
+                raise PackWriteRejectedError(f"the object is not a node BM25 index table: {name}")
         for name in _nbm.TRIGGERS:
-            owner = conn.execute(
-                "SELECT tbl_name FROM main.sqlite_master WHERE type='trigger' AND name=? COLLATE NOCASE", (name,)
-            ).fetchone()
-            if owner is not None and owner[0].lower() != "doc_nodes":
-                raise PackWriteRejectedError(f"index trigger name is used on another table: {name}")
+            found = objects.get(name)
+            if found is not None and (found[0] != "trigger" or ascii_identifier(found[2]) != "doc_nodes"):
+                raise PackWriteRejectedError(f"index trigger name is used elsewhere: {name}")
             conn.execute(f"DROP TRIGGER IF EXISTS main.{name}")
         # 임시 객체의 가림, 예상 밖의 트리거, 연쇄 외래 키를 거부한다.
         self._shared._require_unshadowed_storage(conn)

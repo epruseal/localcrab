@@ -413,6 +413,57 @@ def test_drop_removes_an_index_with_a_broken_fts_structure(tmp_path):
     assert store.node_bm25_verify()["ok"]
 
 
+def _raw(tmp_path, *statements):
+    conn = sqlite3.connect(tmp_path / "doc.db")
+    try:
+        for sql in statements:
+            conn.execute(sql)
+        conn.commit()
+        return conn.execute("SELECT type,name,sql FROM sqlite_master ORDER BY name").fetchall(), \
+            conn.execute("SELECT * FROM doc_nodes").fetchall()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_drop_never_fires_a_trigger_on_the_shadow_tables(tmp_path, broken):
+    """정상 색인은 그림자 표에 쓰지 않고 지운다. 깨진 색인은 그 쓰기가 다른 행을 바꿀 수 있으면 거부한다(#942)."""
+    store = _store(tmp_path)
+    store.upsert_node_doc("evidence", "Note", "k", {"text": "alpha", "pack_id": "a"})
+    store.close()
+    before = _raw(
+        tmp_path,
+        *(f"CREATE TRIGGER other_{event} AFTER {event} ON {nbm.FTS}_{name} "
+          "BEGIN UPDATE doc_nodes SET updated_at='changed'; END"
+          for name in ("config",) for event in ("INSERT", "UPDATE", "DELETE")),
+        *([f"UPDATE {nbm.FTS}_data SET block=x'00000000FFFFFFFFFFFFFFFFFF' WHERE id=10"] if broken else []))
+    store = LocalSQLDocStore(str(tmp_path / "doc.db"))
+    if broken:
+        with pytest.raises(RuntimeError, match="trigger on the FTS5 shadow tables"):
+            store.node_bm25_drop()
+    else:
+        store.node_bm25_drop()
+    store.close()
+    after = _raw(tmp_path)
+    assert after[1] == before[1]
+    assert after[0] == before[0] if broken else not [row for row in after[0] if row[1].startswith(nbm.PREFIX)]
+
+
+@pytest.mark.skipif(not hasattr(sqlite3.Connection, "setconfig"), reason="Python 3.12부터 방어 모드를 켤 수 있다")
+def test_drop_works_in_the_defensive_mode(tmp_path):
+    """방어 모드는 그림자 표의 쓰기를 막는다. 정상 색인의 제거는 그 쓰기가 필요 없다(#942)."""
+    store = _store(tmp_path)
+    store._conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
+    assert _drop_and_reopen(tmp_path, store).supports_node_bm25
+
+
+def test_drop_of_an_ordinary_table_with_the_fts_name_leaves_nothing(tmp_path):
+    store = _store(tmp_path)
+    store.close()
+    _raw(tmp_path, f"DROP TABLE {nbm.FTS}", f"CREATE TABLE {nbm.FTS}(value)")
+    assert _drop_and_reopen(tmp_path, LocalSQLDocStore(str(tmp_path / "doc.db"))).supports_node_bm25
+
+
 def test_existing_rows_start_at_backfill_and_resume_after_failure(tmp_path, monkeypatch):
     store = _store(tmp_path)
     for i in range(12):

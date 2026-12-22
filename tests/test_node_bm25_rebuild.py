@@ -148,6 +148,14 @@ def test_cli_rebuild_repairs_the_index(path, damage):
                                f"CREATE TRIGGER {nbm.TRIGGERS[0]} AFTER INSERT ON other BEGIN SELECT 1; END"],
     "cascade": [f"CREATE TABLE other(value REFERENCES {nbm.DOCS}(doc_key) ON DELETE CASCADE)",
                 "INSERT INTO other VALUES (5)"],
+    "other_table_with_an_index_name": [f"DROP TABLE {nbm.VROW}", f"CREATE TABLE {nbm.VROW}(business)",
+                                       f"INSERT INTO {nbm.VROW} VALUES ('keep')"],
+    "extended_shadow_table": [f"DROP TABLE {nbm.FTS}_data",
+                              f"CREATE TABLE {nbm.FTS}_data(id INTEGER PRIMARY KEY, block BLOB, business)",
+                              f"INSERT INTO {nbm.FTS}_data VALUES (99,NULL,'keep')"],
+    "view_with_an_index_name": [f"DROP TABLE {nbm.STATS}", f"CREATE VIEW {nbm.STATS} AS SELECT 1 AS id"],
+    "trigger_on_a_shadow_table": [f"CREATE TRIGGER other AFTER INSERT ON {nbm.FTS}_config "
+                                  "BEGIN UPDATE doc_nodes SET updated_at='changed'; END"],
 }.items(), ids=lambda item: item[0])
 def test_cli_rebuild_refuses_before_any_change(path, refused):
     """저장소를 열기 전과 비교한다. 여는 것만으로 빠진 표를 만들지도 않는다."""
@@ -176,6 +184,53 @@ def test_rebuild_refuses_dangers_of_its_own_connection(path, danger):
     finally:
         docs.close()
     assert _dump(path) == before
+
+
+@pytest.mark.parametrize("kind", ["temporary_table", "temporary_trigger", "attached_table"])
+def test_rebuild_never_drops_an_object_outside_the_main_database(path, kind):
+    """이름만 같은 임시 객체와 연결된 DB의 표는 지우지 않는다. 임시 객체는 새 색인을 가리므로 거부한다."""
+    _raw(path, f"DROP TABLE {nbm.VROW}")
+    before = _dump(path)
+    docs = make_doc_store(get_settings(), create=False)
+    try:
+        conn = docs.shared_file.connection()
+        for sql in {
+            "temporary_table": [f"CREATE TEMP TABLE {nbm.VROW}(business)"],
+            "temporary_trigger": ["CREATE TEMP TABLE other(business)",
+                                  f"CREATE TEMP TRIGGER {nbm.TRIGGERS[0]} AFTER INSERT ON other BEGIN SELECT 1; END"],
+            "attached_table": ["ATTACH ':memory:' AS aux", f"CREATE TABLE aux.{nbm.VROW}(business)"],
+        }[kind]:
+            conn.execute(sql)
+        schema = "aux" if kind == "attached_table" else "temp"
+        objects = conn.execute(f"SELECT name FROM {schema}.sqlite_master ORDER BY name").fetchall()
+        if kind == "attached_table":
+            assert docs.node_bm25_rebuild()["state"] == "ready" and docs.node_bm25_verify()["ok"]
+        else:
+            with pytest.raises(RuntimeError, match="temporary object"):
+                docs.node_bm25_rebuild()
+        assert conn.execute(f"SELECT name FROM {schema}.sqlite_master ORDER BY name").fetchall() == objects
+    finally:
+        docs.close()
+    assert (_dump(path) == before) is (kind != "attached_table")
+
+
+def test_reports_do_not_hide_a_lost_source_table(path):
+    """원본 표가 없으면 진단 명령이 빈 표를 만들지 않고, 재구성은 그 뒤에도 거부한다."""
+    _raw(path, "DROP TABLE doc_nodes")
+    before = _dump(path)
+    for command in (["status"], ["verify"], ["rebuild", "--yes"]):
+        result = _run("packs", "bm25-index", *command)
+        assert result.exit_code == 1, (command, result.output)
+        assert _dump(path) == before, command
+    assert "backup" in json.loads(result.stdout)["error"]
+
+
+def test_rebuild_uses_the_text_limit_of_its_environment(path, monkeypatch):
+    monkeypatch.setenv("OPENCRAB_BM25_MAX_NODE_CHARS", "40")
+    assert _run("packs", "bm25-index", "verify").exit_code == 1
+    assert _run(*REBUILD).exit_code == 0
+    assert dict(_dump(path)[nbm.META])["max_text_chars"] == "40"
+    assert _run("packs", "bm25-index", "verify").exit_code == 0
 
 
 def test_failed_rebuild_keeps_everything(path, monkeypatch):

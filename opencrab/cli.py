@@ -1992,7 +1992,9 @@ def packs_bm25_index() -> None:
     """Manage the persisted node BM25 index (#541, docs/issue-541-db-bm25.md)."""
 
 
-_SINGLE_INDEX_HINT = "Stop the services, then run `opencrab packs bm25-index rebuild --yes`."
+_SINGLE_INDEX_HINT = (
+    "Stop the services, then run `opencrab packs bm25-index rebuild --yes` with the environment of the services."
+)
 
 
 @contextlib.contextmanager
@@ -2025,8 +2027,13 @@ def _refuse_on_single_index(command: str) -> None:
 
 def _node_index_doc_store():
     from opencrab.config import get_settings
+    from opencrab.stores.factory import make_doc_store
 
-    docs = _make_stores(get_settings(), doc=True).doc
+    if _single_index_mode():
+        # 보통의 열기는 없어진 ``doc_nodes``를 빈 표로 만들어 원본 유실을 가린다.
+        docs = make_doc_store(get_settings(), create=False)
+    else:
+        docs = _make_stores(get_settings(), doc=True).doc
     if not getattr(docs, "available", False):
         console.print("[red]Doc store unavailable.[/red]")
         raise SystemExit(1)
