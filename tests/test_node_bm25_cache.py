@@ -911,6 +911,8 @@ def test_an_open_cursor_does_not_put_old_values_in_the_new_generation(
     want = _shape(_oracle(plain, q, ["pa"], limit=100))
     want_per = {p: _shape(h) for p, h in _oracle_per_pack(plain, q, ["pa"], limit=100).items()}
     assert _shape(_search(plain, q, ["pa"], limit=100)[0]) == want
+    plain_per, _ = _search(plain, q, ["pa"], limit=100, per_pack=True)
+    assert {p: _shape(h) for p, h in plain_per.items()} == want_per
     caplog.set_level(logging.WARNING)
     before = dict(counts)
     for step in ("during the cursor", "after the cursor", "again"):
@@ -918,10 +920,11 @@ def test_an_open_cursor_does_not_put_old_values_in_the_new_generation(
         assert _shape(hits) == want and warnings == [], step
         per, warnings = _search(store, q, ["pa"], limit=100, per_pack=True)
         assert {p: _shape(h) for p, h in per.items()} == want_per and warnings == [], step
+        # The first search of the new generation already fills it, while the cursor is open.
+        assert counts["scope_stores"] > before["scope_stores"], step
         cursor.close()
     assert FALLBACK not in caplog.text
     # The scope statistics are cached at every bound, the term values only above it.
-    assert counts["scope_stores"] > before["scope_stores"]
     assert counts["scope_hits"] > before["scope_hits"]
     if cf_max == "low":
         for name in ("stores", "stats_hits", "postings_hits"):
@@ -1053,4 +1056,27 @@ def test_a_relative_path_keeps_its_file_after_a_directory_change(tmp_path, monke
     for _ in range(2):
         hits, _ = _search(store, "qxterm", ["pa"])
         assert [h["properties"]["text"] for h in hits] == ["qxterm right"]
+    store.close()
+
+
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
+def test_a_path_through_a_link_opens_the_file_that_sqlite_opens(tmp_path, monkeypatch, absolute):
+    """SQLite resolves the link before ``..``. A path that is folded as text names another file.
+    The store, its read connection and the version token must all use the file of SQLite."""
+    (tmp_path / "real" / "child").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "real" / "child")
+    for folder, text in ((tmp_path, "qxterm folded"), (tmp_path / "real", "qxterm linked")):
+        other = LocalSQLDocStore(str(folder / "doc.db"))
+        other.upsert_node_doc("evidence", "Note", "n", {"text": text, "pack_id": "pa"})
+        other.close()
+    monkeypatch.chdir(tmp_path)
+    path = os.path.join("link", "..", "doc.db")
+    store = LocalSQLDocStore(os.path.join(str(tmp_path), path) if absolute else path)
+    monkeypatch.chdir(tmp_path / "real")
+    for _ in range(2):
+        hits, warnings = _search(store, "qxterm", ["pa"])
+        assert [h["properties"]["text"] for h in hits] == ["qxterm linked"] and warnings == []
+    assert store._bm25_cache.counts["scope_hits"] > 0
+    linked = os.stat(tmp_path / "real" / "doc.db")
+    assert store._bm25_token._ident == (linked.st_dev, linked.st_ino)
     store.close()
