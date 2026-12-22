@@ -601,9 +601,10 @@ class TestNeighborSelection:
                 )
                 assert full == only, (depth, limit)
 
-    def test_space_filter_binds_nothing_and_reads_no_space_index(self, backend, monkeypatch):
+    def test_space_filter_reads_only_neighbours_in_the_space(self, backend, monkeypatch):
         """One space must not make the planner read all nodes of that space, and
-        many spaces must stay below the 999 variables of an old SQLite build."""
+        a neighbour outside the space must not leave the database. Many spaces
+        must stay below the 999 variables of an old SQLite build."""
         name, store = backend
         store.upsert_nodes_batch([
             {"node_type": "Item", "node_id": f"n{i:03d}", "properties": {"pack_id": "A"}, "space_id": "s"}
@@ -616,14 +617,26 @@ class TestNeighborSelection:
         ran = []
         fetch_all = store._fetch_all
 
+        _node(store, "rare", space="r")
+        _node(store, "rare-peer", space="r")
+        for i in range(1, 250):
+            _edge(store, "rare", "contains", f"n{i:03d}")
+        _edge(store, "rare-peer", "supports", "rare")
+
         def spy(sql, params):
-            ran.append((sql, params))
-            return fetch_all(sql, params)
+            rows = fetch_all(sql, params)
+            ran.append((sql, params, len(rows)))
+            return rows
 
         monkeypatch.setattr(store, "_fetch_all", spy)
         for spaces in (["s"], ["s", *(f"t{i}" for i in range(1000))]):
             assert len(store.find_neighbors("n000", limit=240, pack_ids=["A"], spaces=spaces)) == 240
+        before = len(ran)
+        assert _ids(store.find_neighbors("rare", spaces=["r"])) == {"rare-peer"}
         monkeypatch.undo()
+
+        assert sum(count for sql, _params, count in ran[before:] if "JOIN" in sql) == 1
+        ran = [(sql, params) for sql, params, _count in ran]
 
         assert max(len(params) for _sql, params in ran) <= 999
         if name == "local":

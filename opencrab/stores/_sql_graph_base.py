@@ -2850,9 +2850,9 @@ class _SqlGraphStoreBase(abc.ABC):
         """Read the next ``size`` candidates of ``groups`` in equal shares, and move the
         readable ones to ``ready``. Returns (candidates read, readable ones).
 
-        The pack filter runs here in SQL and again in Python (#62). The space
-        filter runs in Python alone. With one space, SQLite without statistics
-        would start from ``idx_nodes_space`` and read every node of the space."""
+        The space and pack filters run here in SQL and again in Python (#62, #52).
+        SQL drops a row before its properties are read and decoded, so a hub with
+        few neighbours in the requested scope stays cheap."""
         share = max(1, size // len(groups))
         read = readable = 0
         for out in (True, False):
@@ -2871,6 +2871,12 @@ class _SqlGraphStoreBase(abc.ABC):
                 f"{name}{i}": part for i, key in enumerate(keys) for name, part in zip("frt", key, strict=True)
             }
             where = f"(e.from_id, e.relation, e.to_id) IN (VALUES {values})"
+            if space_set is not None:
+                # COALESCE keeps idx_nodes_space out of the plan. With one space and no
+                # statistics, SQLite would start there and read every node of the space.
+                member, transform = self._dialect.in_string_array("COALESCE(n.space_id, '')", ":spaces")
+                where += f" AND {member}"
+                params["spaces"] = transform(sorted(space_set))
             if pack_set is not None:
                 pack_where, pack_params = self._pack_where(
                     "n.properties", "e.properties", pack_set, include_unpackaged, "fn"
@@ -2907,15 +2913,12 @@ class _SqlGraphStoreBase(abc.ABC):
                             *key,
                         )
                         continue
-                    # An explicit props["space"] wins over the column in _merge_space,
-                    # so the two can differ. Both must be in the requested spaces.
-                    if space_set is not None and space_id not in space_set:
-                        continue
                     props = _merge_space(props, space_id)
-                    # The pack checks repeat the SQL filter, and they are not dead code.
-                    # A composite pack_id (JSON object or array) reads differently in
-                    # SQL and in Python (see json_truthy_text). The side the traversal
-                    # came from already passed the filter.
+                    # These checks repeat the SQL filters, and they are not dead code.
+                    # An explicit props["space"] wins over the column in _merge_space,
+                    # so the two can differ. A composite pack_id (JSON object or array)
+                    # reads differently in SQL and in Python (see json_truthy_text).
+                    # The side the traversal came from already passed the filter.
                     passes = _node_passes(props, pack_set, include_unpackaged) and _space_passes(props, space_set)
                     if props and passes and _edge_passes(edge_props, True, passes, pack_set):
                         group.ready.append((other_id, node_type, props))
