@@ -606,6 +606,123 @@ def test_unit_that_swallows_a_lost_transaction_does_not_report_a_commit(tmp_path
         docs.close()
 
 
+def test_swallowed_refusal_after_a_raw_loss_still_fails_the_unit(tmp_path, monkeypatch):
+    """저장점 밖의 문장이 트랜잭션을 잃어도, 뒤따른 쓰기의 거부를 삼킨 단위는 커밋을 보고하지 않는다."""
+    from opencrab.stores._single_file import RollbackOnlyError, SharedSqliteFile
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    shared = SharedSqliteFile(str(tmp_path / "single.db"))
+    docs = LocalSQLDocStore(shared.db_path, shared=shared)
+    try:
+        with pytest.raises(RollbackOnlyError, match="is rollback-only"):
+            with shared.unit_of_work() as conn:
+                docs.upsert_node_doc("resource", "Document", "before", {"pack_id": "p"})
+                conn.execute("ROLLBACK")
+                with pytest.raises(RollbackOnlyError, match="lost its transaction"):
+                    docs.upsert_node_doc("resource", "Document", "after", {"pack_id": "p"})
+        assert shared.connection().execute("SELECT count(*) FROM doc_nodes").fetchone()[0] == 0
+    finally:
+        docs.close()
+
+
+def test_normal_and_nested_units_commit_when_only_a_savepoint_fails(tmp_path, monkeypatch):
+    """저장점만 되돌린 실패(색인 생성, 제약 위반)와 중첩 단위는 전처럼 커밋한다."""
+    from opencrab.stores._single_file import SharedSqliteFile
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    shared = SharedSqliteFile(str(tmp_path / "single.db"))
+    docs = LocalSQLDocStore(shared.db_path, shared=shared)
+    graph = LocalGraphStore(shared.db_path, shared=shared)
+    conn = shared.connection()
+    try:
+        _raw_edge(conn, "x", "y", "{broken", relation="corrupt")
+        conn.commit()
+        with shared.unit_of_work():
+            docs.upsert_node_doc("resource", "Document", "outer", {"pack_id": "p"})
+            with shared.unit_of_work():
+                graph.upsert_node("Document", "inner", {"pack_id": "p"})
+                with pytest.raises(sqlite3.IntegrityError):
+                    with shared.joined_tx() as joined:
+                        joined.execute("INSERT INTO graph_nodes (node_type, node_id, properties) "
+                                       "SELECT node_type, node_id, properties FROM graph_nodes")
+                docs.upsert_node_doc("resource", "Document", "inner", {"pack_id": "p"})
+            graph.upsert_node("Document", "last", {"pack_id": "p"})
+        assert not _has_index(conn)
+        assert {row[0] for row in conn.execute("SELECT node_id FROM graph_nodes")} == {"inner", "last"}
+        assert {row[0] for row in conn.execute("SELECT node_id FROM doc_nodes")} == {"outer", "inner"}
+    finally:
+        graph.close()
+        docs.close()
+
+
+@pytest.mark.parametrize("kind", ["node", "same_node", "edge", "source", "loader"])
+def test_product_writer_reports_a_lost_build_and_a_resend_is_stored(tmp_path, monkeypatch, kind):
+    """색인 생성이 트랜잭션을 되돌린 쓰기는 성공으로 보이지 않고 아무 행도 남기지 않는다. 다시 보내면 저장된다."""
+    from opencrab.auth import Principal, principal_scope
+    from opencrab.ontology.builder import OntologyBuilder, store_write_succeeded
+    from opencrab.ontology.query import HybridQuery
+    from opencrab.pack.source_writer import write_source
+    from tests.test_load_chunks_single_file import PACK, _Env, _node_loader
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    env = _Env("single", tmp_path)
+    graph = LocalGraphStore(str(env.doc_path), shared=env.sql.shared_file)
+    builder = OntologyBuilder(graph, env.docs, env.sql, env.vec)
+    hybrid = HybridQuery(env.vec, graph, doc_store=env.docs)
+    conn = env.sql.shared_file.connection()
+
+    def node(ident):
+        return builder.add_node("resource", "Document", ident, {"title": ident}, pack_id=PACK)
+
+    def write():
+        if kind == "node":
+            return node("n1")["stores"]
+        if kind == "same_node":
+            return node("a")["stores"]
+        if kind == "edge":
+            return builder.add_edge("resource", "a", "cites", "resource", "b", pack_id=PACK)["stores"]
+        if kind == "source":
+            return write_source(env.sql, hybrid, env.docs, env.vec, graph=graph, text="text", source_id="s1",
+                                metadata={}, pack_id=PACK)["stores"]
+        return _node_loader(env, graph, builder)
+
+    def rows():
+        tables = ("graph_nodes", "graph_edges", "doc_nodes", "doc_sources", "vectors_kure", "ontology_nodes",
+                  "ontology_edges", "audit_log")
+        return {table: conn.execute(f"SELECT count(*) FROM main.{table}").fetchone()[0] for table in tables}
+
+    try:
+        with principal_scope(Principal(user_id=env.user_id, is_local=True, disabled=False)):
+            for ident in ("a", "b"):
+                assert node(ident)["stores"]["graph"] == "ok"
+            conn.execute(DROP)
+            conn.commit()
+            before = rows()
+            _interrupt_build(conn)
+            lost = write()
+            assert graph._edge_pack_index_failed and not _has_index(conn)
+            if kind == "loader":
+                assert lost.ingest_err == 1
+            else:
+                assert not any(store_write_succeeded(lost, key) for key in lost), lost
+            assert rows() == before and not conn.in_transaction
+            sent = write()
+            if kind == "loader":
+                assert sent.ingest_err == 0
+            else:
+                assert store_write_succeeded(sent, "graph"), sent
+            after = rows()
+        # audit_log는 성공한 쓰기마다 늘고, 같은 노드의 재전송은 새 행을 만들지 않는다.
+        assert after["audit_log"] > before["audit_log"]
+        grown = {"node": "graph_nodes", "edge": "graph_edges", "source": "doc_sources", "loader": "graph_nodes"}
+        if kind in grown:
+            assert after[grown[kind]] == before[grown[kind]] + 1
+    finally:
+        hybrid.shutdown_bm25()
+        graph.close()
+        env.close()
+
+
 # ---------------------------------------------------------------------------
 # PostgreSQL
 # ---------------------------------------------------------------------------

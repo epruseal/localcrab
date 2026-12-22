@@ -1283,7 +1283,8 @@ class SharedSqliteFile:
         conn = self.connection()
         if self.in_unit_of_work and not conn.in_transaction:
             # #822: SQLite가 단위의 트랜잭션을 이미 되돌렸다. 여기서 저장점을 열면 그것이 새 트랜잭션이 되어
-            # RELEASE가 이 쓰기만 따로 커밋한다.
+            # RELEASE가 이 쓰기만 따로 커밋한다. 호출자가 이 예외를 삼켜도 단위는 실패해야 한다.
+            self.mark_rollback_only()
             raise RollbackOnlyError("shared unit of work lost its transaction")
         conn.execute("SAVEPOINT tx_join")
         try:
