@@ -543,11 +543,11 @@ def test_drain_does_not_overlap_an_unmapped_indexed_rowid(store):
     )
     conn.commit()
     _drain(docs, shared)
-    _assert_certificates_hold(conn)
-    with _unit(shared):
-        _node(docs, "late", "late update")
-    assert conn.execute(f"SELECT count(*) FROM {nbm.VINST} WHERE term='alpha' AND doc={key}").fetchone()[0] == 1
-    assert conn.execute(f"SELECT 1 FROM {nbm.DOCS} WHERE doc_key={key}").fetchone() is None
+    assert nbm.FTS in _assert_certificates_hold(conn)
+    assert guard.load(conn, nbm.FTS).dirty == frozenset()
+    placed = conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id='late'").fetchone()[0]
+    assert placed != key
+    assert [row[0] for row in conn.execute(f"SELECT doc FROM {nbm.VINST} WHERE term='gamma'")] == [placed]
 
 
 def test_drain_onto_a_dirty_rowid_keeps_it_dirty(store):

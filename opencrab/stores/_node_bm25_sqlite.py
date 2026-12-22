@@ -363,15 +363,13 @@ def reindex_key(
             raise DerivedRowProtectionError(f"BM25 document owner differs: ({space!r}, {node_id!r})")
         terms = node_terms(node, max_text_chars)
         updated = row["updated_at"]
-        # 방금 비운 자리가 있으면 그대로 쓴다. 없으면(NULL) SQLite가 새 자리를 고른다.
         cur = conn.execute(
-            f"INSERT INTO {DOCS}(doc_key, space, node_id, pack_id, dl, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (freed, space, node_id, scope_pack_id(node) or "", len(terms),
+            f"INSERT INTO {DOCS}(space, node_id, pack_id, dl, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (space, node_id, scope_pack_id(node) or "", len(terms),
              "" if updated is None else str(updated)),
         )
         new_rowid = cur.lastrowid
-        empty = freed is not None
+        empty = new_rowid == freed
         if certificate is not None and not empty:
             new_rowid = _place_rowid(conn, certificate, new_rowid, protected=protected)
             empty = certificate.never_used(new_rowid)
