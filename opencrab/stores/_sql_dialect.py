@@ -246,9 +246,9 @@ class SqlDialect:
 
         SCALAR VALUES ONLY. This is exact for string/number/boolean/null —
         every shape ``pack_id`` has ever actually held (measured live,
-        2026-08-05: 252,579/252,585 graph_nodes and 614,986/614,988
-        graph_edges rows are JSON text, the rest missing; zero object,
-        array, or number/boolean rows). For a JSON object or array,
+        2026-08-05: every graph_nodes and graph_edges row holds JSON
+        text or has no ``pack_id``; no object, array, number or
+        boolean row). For a JSON object or array,
         behavior is UNDEFINED relative to Python: this falls through to
         ``ELSE`` (SQLite: the raw JSON text, e.g. ``'{"a":1}'``; PG: same
         via ``->>``), while Python's ``str(pid)`` on a dict/list produces

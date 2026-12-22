@@ -95,8 +95,7 @@ Stop every other writer first. The scheduled conversation reingest and its
 graph import scripts, and these manual scripts, must not run in the window:
 reconcile_doc_graph_nodes, repair_pgvector_legacy_none_owner,
 migrate_sqlite_to_pg, migrate_add_binary_quantization,
-migrate_chroma_to_sqlite_vec,
-build_nemotron_personas_korea_pack. A writer that skips
+migrate_chroma_to_sqlite_vec. A writer that skips
 write.lock shows up only as a reconcile mismatch.
 
 Restore:

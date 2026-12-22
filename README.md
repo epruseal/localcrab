@@ -352,7 +352,7 @@ export OPENAI_API_BASE="http://embed-host-1:1234/v1,http://embed-host-2:1234/v1"
 export EMBEDDING_BACKEND=openai
 ```
 
-> `backfill_kure.py`는 이 레포에 **포함되어 있지 않은 외부 운영 스크립트**입니다(`~/opencrab-dump` 쪽에서 관리, vector/doc upsert 전용). 위 환경변수를 설정한 뒤 해당 운영 스크립트를 실행해 재임베딩하세요. 상세: [docs/ingestion-via-mcp-plan.md](./docs/ingestion-via-mcp-plan.md).
+> `backfill_kure.py`는 이 레포에 **포함되어 있지 않은 외부 운영 스크립트**입니다(외부 운영 환경에서 관리, vector/doc upsert 전용). 위 환경변수를 설정한 뒤 해당 운영 스크립트를 실행해 재임베딩하세요. 상세: [docs/ingestion-via-mcp-plan.md](./docs/ingestion-via-mcp-plan.md).
 
 ## 벡터 스토어 백엔드 (`VECTOR_BACKEND`)
 
@@ -612,7 +612,7 @@ opencrab/
 apps/             REST 앱(`apps/api`)과 웹(`apps/web`)
 scripts/          운영, 이관, 진단 스크립트(마이그레이션 도구 포함)
 packaging/        Agent Plugin 패키징
-requirements/     선택 기능 의존성(`localcrab-media.txt`, `localcrab-pack-build.txt`)
+requirements/     선택 기능 의존성(`localcrab-media.txt`)
 server/           배포 진입점 어댑터(`server.api:app`이 `apps.api.main`의 `app`을 노출)
 tests/            시험
 crabharness/

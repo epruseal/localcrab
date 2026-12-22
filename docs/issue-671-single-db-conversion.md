@@ -180,9 +180,9 @@ Settings와 factory 연결은 시제품에 넣지 않았다. 3단계에서 넣�
 2. 대장, manifest, marker, metadata 행이 서로 맞아야 한다. 어긋나면 거부된다(T-E2).
 3. `STORAGE_MODE=local`이고 sqlite-vec 벡터 백엔드이며 `SINGLE_SQLITE_FILE`이 root 안 `single.db`의 절대 경로여야 한다(T-E3 `test_single_rejects_bad_settings`).
 4. 설정의 `LOCAL_DATA_DIR`과 환경변수 `LOCAL_DATA_DIR`이 모두 root와 같아야 한다. `write.lock`과 `billing.db.lock`과 삭제 저널 디렉터리가 root 아래에 놓이기 때문이다(T-E3).
-5. 이전 데이터 디렉터리의 `packs/`, `openclaw-conversations/`, `datasets/` 세 항목을 root로 옮기는 절차는 8.6에 있다. 삭제 저널은 옮기지 않고 옛 디렉터리에 둔다.
+5. 이전 데이터 디렉터리의 `packs/`, 대화 재인입 폴더(`<CONV>/`), `datasets/` 세 항목을 root로 옮기는 절차는 8.6에 있다. 삭제 저널은 옮기지 않고 옛 디렉터리에 둔다.
 6. 단일 모드에서 `write.lock`을 쥔 스레드가 factory를 직접 처음 부르면 수명 잠금 순서 위반으로 거부된다(T-E9 `test_single_first_call_under_write_lock_is_rejected`). `write.lock`을 factory보다 먼저 잡는 진입인 MCP 쓰기 도구와 `crabharness` 적용은 `hold_single_file`이 `write.lock` 앞에서 공유 파일을 열고 결속을 판정한다. 그래서 첫 쓰기 호출이 서고 미승인 root는 `write.lock`이 생기기 전에 거부된다(`tests/test_single_mode_auth_lock_order.py`의 T12-N6, N7, E1, G1).
-7. `SINGLE_SQLITE_FILE` 없이 단일 root(`ledger.json`이나 `single.db`가 있는 디렉터리)를 `LOCAL_DATA_DIR`로 받은 프로세스는, root에 파일을 만들거나 DB를 열기 전에 거부된다. 거부 지점은 다섯 파일 factory와 직접 생성자, chroma 분기, bootstrap-on-empty, 백업(데이터 디렉터리와 목적지 둘 다), `migrate_chroma_to_sqlite_vec.py`, `migrate_to_local.py`, `import_obsidian_vault.py`, 그리고 `LOCAL_DATA_DIR`을 필수 인자나 기본값으로 받아 root 아래에 쓰거나 `write.lock`을 잡는 스크립트 여섯(`repair_store_mismatch_499.py`, `cleanup_openclaw_heartbeat_493.py`, `export_pack_graph_from_neo4j.py`, `import_pack_graph_to_neo4j.py`, `build_nemotron_personas_korea_pack.py`, `backfill_space.py`)과 CLI 명령 둘(`packs backfill-pack-id --apply`, `packs source-fts-orphans --apply`), `crabharness`의 승격 적용(`apply_promotion_package`)이다. `crabharness` 적용은 `SINGLE_SQLITE_FILE`이 없을 때만 이 거부를 지난다. 단일 모드에서는 root의 `write.lock`이 정상 구성원이다. `hold_single_file`이 `write.lock` 앞에서 결속을 판정한다. 두 CLI 명령은 단일 모드에서 `SINGLE_SQLITE_FILE is set` 문구로 `write.lock` 앞에서 거부한다. root에 옛 `graph.db`나 `doc_store.db`가 없으면 두 명령은 그 거부보다 먼저 `graph.db not found`나 `doc_store.db not found`로 끝난다. 이때도 root는 바뀌지 않는다. 두 명령은 root 안의 옛 `graph.db`와 `doc_store.db`로 계획을 만든다. 단일 모드의 factory는 단일 파일 위의 저장소를 돌려준다. 그 계획을 실행하면 계획을 단일 그래프에 쓰게 된다. `SINGLE_SQLITE_FILE is set` 거부는 그 오사용을 막는다(T12-E5). query, ingest, serve stdio는 단일 모드에서 인증을 단일 DB로 통과한다. `crabharness` CLI의 `promotion-apply`는 `SINGLE_SQLITE_FILE`이 없는 단일 root에서 인증 단계(`require_local_principal`)가 먼저 `No local user is bootstrapped` 오류로 끝나고 root는 바뀌지 않는다. 쓰기 거부는 라이브러리 호출자(`apply_promotion_package`)를 막는다. 거부된 경우 root는 바뀌지 않는다. 출력 경로를 명시해야 쓰는 스크립트와 읽기 전용 스크립트는 root 아래에 쓰지 않으므로 이 거부와 무관하다(인자 처리는 각 스크립트가 정하고 `tests/test_five_file_single_root_guard.py`가 거부 지점을 고정한다). 그래서 롤백은 root를 치운 뒤에 환경 설정을 고친다(7.4). 팩토리와 생성자 경로의 검사는 열려는 DB 파일의 바로 위 디렉터리만 본다. 출력 경로를 기본값으로 받는 세 스크립트(`export_pack_graph_from_neo4j.py`, `import_pack_graph_to_neo4j.py`, `build_nemotron_personas_korea_pack.py`)는 그 경로의 모든 상위 디렉터리를 본다. 거부 사유는 `single SQLite root requires SINGLE_SQLITE_FILE`이다(`tests/test_five_file_single_root_guard.py`). 이 거부와 root 불변은 옛 DB 파일(`graph.db`, `doc_store.db` 등)이 없는 root에 대한 약속이다. 옛 DB 파일이 섞인 혼합 root에서는 읽기 전용 경로가 거부 없이 `-wal`과 `-shm`을 만들 수 있다. 대상은 `packs backfill-pack-id`와 `packs source-fts-orphans`의 dry-run, 그리고 `mode=ro`로 여는 스크립트다. 그 보호는 이 단위의 범위 밖이다(같은 시험 파일의 `test_t11_e10_mixed_directory_with_wal_graph_db_gets_no_sidecars`는 표식 검사 경로 하나가 곁파일을 만들지 않음만 고정한다. 나머지 읽기 전용 경로의 곁파일 생성은 시험으로 고정되지 않았다). 운영 런북(8.6)은 옛 데이터 디렉터리를 root 밖의 `.pre671` 이름 디렉터리로 두고 root에는 세 항목만 옮기므로 운영 root에는 옛 DB 파일이 없다. 이 상태는 재인입 서비스가 옛 `graph.db`에 직접 연결하지 않을 때만 유지되며 그 대응은 별도 변경이다.
+7. `SINGLE_SQLITE_FILE` 없이 단일 root(`ledger.json`이나 `single.db`가 있는 디렉터리)를 `LOCAL_DATA_DIR`로 받은 프로세스는, root에 파일을 만들거나 DB를 열기 전에 거부된다. 거부 지점은 다섯 파일 factory와 직접 생성자, chroma 분기, bootstrap-on-empty, 백업(데이터 디렉터리와 목적지 둘 다), `migrate_chroma_to_sqlite_vec.py`, `migrate_to_local.py`, `import_obsidian_vault.py`, 그리고 `LOCAL_DATA_DIR`을 필수 인자나 기본값으로 받아 root 아래에 쓰거나 `write.lock`을 잡는 스크립트 셋(`repair_store_mismatch_499.py`, `cleanup_openclaw_heartbeat_493.py`, `backfill_space.py`)과 CLI 명령 둘(`packs backfill-pack-id --apply`, `packs source-fts-orphans --apply`), `crabharness`의 승격 적용(`apply_promotion_package`)이다. `crabharness` 적용은 `SINGLE_SQLITE_FILE`이 없을 때만 이 거부를 지난다. 단일 모드에서는 root의 `write.lock`이 정상 구성원이다. `hold_single_file`이 `write.lock` 앞에서 결속을 판정한다. 두 CLI 명령은 단일 모드에서 `SINGLE_SQLITE_FILE is set` 문구로 `write.lock` 앞에서 거부한다. root에 옛 `graph.db`나 `doc_store.db`가 없으면 두 명령은 그 거부보다 먼저 `graph.db not found`나 `doc_store.db not found`로 끝난다. 이때도 root는 바뀌지 않는다. 두 명령은 root 안의 옛 `graph.db`와 `doc_store.db`로 계획을 만든다. 단일 모드의 factory는 단일 파일 위의 저장소를 돌려준다. 그 계획을 실행하면 계획을 단일 그래프에 쓰게 된다. `SINGLE_SQLITE_FILE is set` 거부는 그 오사용을 막는다(T12-E5). query, ingest, serve stdio는 단일 모드에서 인증을 단일 DB로 통과한다. `crabharness` CLI의 `promotion-apply`는 `SINGLE_SQLITE_FILE`이 없는 단일 root에서 인증 단계(`require_local_principal`)가 먼저 `No local user is bootstrapped` 오류로 끝나고 root는 바뀌지 않는다. 쓰기 거부는 라이브러리 호출자(`apply_promotion_package`)를 막는다. 거부된 경우 root는 바뀌지 않는다. 출력 경로를 명시해야 쓰는 스크립트와 읽기 전용 스크립트는 root 아래에 쓰지 않으므로 이 거부와 무관하다(인자 처리는 각 스크립트가 정하고 `tests/test_five_file_single_root_guard.py`가 거부 지점을 고정한다). 그래서 롤백은 root를 치운 뒤에 환경 설정을 고친다(7.4). 팩토리와 생성자 경로의 검사는 열려는 DB 파일의 바로 위 디렉터리만 본다. 백업 명령의 목적지 검사는 그 경로의 모든 상위 디렉터리를 본다. 거부 사유는 `single SQLite root requires SINGLE_SQLITE_FILE`이다(`tests/test_five_file_single_root_guard.py`). 이 거부와 root 불변은 옛 DB 파일(`graph.db`, `doc_store.db` 등)이 없는 root에 대한 약속이다. 옛 DB 파일이 섞인 혼합 root에서는 읽기 전용 경로가 거부 없이 `-wal`과 `-shm`을 만들 수 있다. 대상은 `packs backfill-pack-id`와 `packs source-fts-orphans`의 dry-run, 그리고 `mode=ro`로 여는 스크립트다. 그 보호는 이 단위의 범위 밖이다(같은 시험 파일의 `test_t11_e10_mixed_directory_with_wal_graph_db_gets_no_sidecars`는 표식 검사 경로 하나가 곁파일을 만들지 않음만 고정한다. 나머지 읽기 전용 경로의 곁파일 생성은 시험으로 고정되지 않았다). 운영 런북(8.6)은 옛 데이터 디렉터리를 root 밖의 `.pre671` 이름 디렉터리로 두고 root에는 세 항목만 옮기므로 운영 root에는 옛 DB 파일이 없다. 이 상태는 재인입 서비스가 옛 `graph.db`에 직접 연결하지 않을 때만 유지되며 그 대응은 별도 변경이다.
 
 ### 7.3 지원하지 않는 기능
 
@@ -223,7 +223,7 @@ python -m opencrab.stores.single_restore <세트 디렉터리> --apply    # root
 - 교체 순서는 `single.db` 보존 링크를 가장 먼저 걸고 `single.db` rename을 가장 나중에 한다. 그 사이 중단되면 live `single.db`의 링크 수가 2라 factory 경유 열기가 `file must be regular and have one link`로 거부된다. 이 거부는 의도한 닫힌 실패다.
 - 세트의 `single.db`에 7.1절의 원본 표가 없으면 사전 점검에서 거부한다(rc 1, #954). 지금 root의 `single.db`는 이 점검에서 열지 않으므로, 원본 표를 잃은 root도 온전한 세트로 되돌릴 수 있다.
 - 점검(`integrity_check`와 표별 행 수)은 독점 수명 잠금 아래에서 하고 결속 검증은 잠금을 푼 뒤에 한다. 계획 문서의 `quick_check` 순서와 다르다.
-- 복원 도구는 `openclaw-conversations/automation`과 `cursor_state.json`을 건드리지 않는다. 8.6 P7의 롤백 지점 사본의 되돌림은 운영 절차가 맡는다.
+- 복원 도구는 `<CONV>/automation`과 `cursor_state.json`을 건드리지 않는다. 8.6 P7의 롤백 지점 사본의 되돌림은 운영 절차가 맡는다.
 
 ### 7.5 재현 명령
 
@@ -322,21 +322,17 @@ factory를 거치지 않고 `single.db`를 여는 경로가 있다(`opencrab/sto
 
 ### 8.6 옛 데이터 이동과 롤백
 
-이 소절은 서비스를 멈춘 구간에서 옛 데이터 디렉터리의 세 항목을 게시 root로 옮기고 되돌리는 절차다. 옛 데이터 디렉터리를 root 밖에서 `<이름>.pre671`이라는 이름으로 두는 것이 이 운영 절차의 약속이다. 저장소 코드는 이 이름을 쓰지 않는다. 이동 대상은 `packs/`, `openclaw-conversations/`, `datasets/` 셋이다. 삭제 저널은 옛 디렉터리에 둔다. 아래 항목에 팩 이름, 건수, 머신 경로는 적지 않는다.
+이 소절은 서비스를 멈춘 구간에서 옛 데이터 디렉터리의 세 항목을 게시 root로 옮기고 되돌리는 절차다. 옛 데이터 디렉터리를 root 밖에서 `<이름>.pre671`이라는 이름으로 두는 것이 이 운영 절차의 약속이다. 저장소 코드는 이 이름을 쓰지 않는다. 이동 대상은 `packs/`, `<CONV>/`, `datasets/` 셋이다. 삭제 저널은 옛 디렉터리에 둔다. 아래 항목에 팩 이름, 건수, 머신 경로는 적지 않는다.
 
-- P1 이동 순서. 병합 게시(ready), authorize, 항목 이동, `SINGLE_SQLITE_FILE` 설정, 읽기 검증, 롤백 지점 기록, 쓰기 개방 순이다. 롤백 지점 기록은 7.4의 롤백 지점 세트와 P7의 `openclaw-conversations/automation` 사본을 같은 시점에 만드는 일이다. 이동이 authorize 앞이면 `root file set differs`로 거부된다. 롤백 지점 기록 전에 P5의 임시 인스턴스를 멈춘다. 같은 시점에 `packs/` 파일 목록과 sha256 목록을 남긴다. 사본은 `<root 부모>` 아래 새 디렉터리에 `cp -a`로 뜨고 rc 0과 두 트리의 sha256 목록이 같음을 확인한다. 사본 경로는 롤백 지점 기록에 함께 적는다.
+- P1 이동 순서. 병합 게시(ready), authorize, 항목 이동, `SINGLE_SQLITE_FILE` 설정, 읽기 검증, 롤백 지점 기록, 쓰기 개방 순이다. 롤백 지점 기록은 7.4의 롤백 지점 세트와 P7의 `<CONV>/automation` 사본을 같은 시점에 만드는 일이다. 이동이 authorize 앞이면 `root file set differs`로 거부된다. 롤백 지점 기록 전에 P5의 임시 인스턴스를 멈춘다. 같은 시점에 `packs/` 파일 목록과 sha256 목록을 남긴다. 사본은 `<root 부모>` 아래 새 디렉터리에 `cp -a`로 뜨고 rc 0과 두 트리의 sha256 목록이 같음을 확인한다. 사본 경로는 롤백 지점 기록에 함께 적는다.
 - P2 같은 파일시스템 확인과 이동 방법. 이동 직전에 옛 디렉터리와 root의 장치 번호를 `stat -c %d`로 비교한다. 같으면 `mv -T`로 옮긴다. 같은 장치의 `mv`는 rename 하나이므로 원자적이다. 다르면 중단한다. 다른 장치의 `mv`는 복사 뒤 삭제로 바뀌어 원자성과 정지 시간 계산이 깨진다. 이동 대상 이름이 root에 이미 있으면 `ls -d`로 확인해 덮어쓰지 않고 중단한다. `mv -T`는 같은 이름의 빈 디렉터리 위로 조용히 덮어쓰므로 이 확인이 필요하다.
 - P3 이동 전 서비스 정지 확인. 재인입 서비스와 타이머가 inactive인지 `systemctl --user is-active`로 확인한다. 활성이면 이동하지 않는다. 한 항목씩 옮기고 항목마다 이동 뒤 목록을 기록한다.
 - P4 이동 전후 기록. 이동 전에 각 이동 항목의 파일 목록(상대 경로와 크기)과 `packs/` 파일의 sha256 목록을 남긴다. 이동 뒤 같은 명령을 root에서 돌려 두 기록이 같음을 확인한다. rename은 내용을 바꾸지 않으므로 어긋나면 다른 프로세스가 건드린 것이고 중단한다.
 - P5 읽기 검증. 루프백 임시 인스턴스에서 `content_pack_list`와 `packs list`가 이동 전 `packs/` manifest의 팩 목록을 포함하는지 본다. 기준은 SQL `packs` 행이 있고 읽기 범위 안인 manifest 팩이다. 기준 집합의 누락이 0인지를 보고 건수를 기준으로 삼지 않는다. `content_pack_list`의 query로 manifest 키워드에만 있는 단어를 검색해 그 팩이 돌아오는지도 본다.
-- P6 서비스 시작 전 디렉터리 확인. 재인입 단위의 표준 출력 경로의 부모(`root/openclaw-conversations/automation`)가 있는지 확인한다. 없으면 단위가 시작하지 못할 수 있다. 시작 명령 앞에서 늘 확인한다.
-- P7 롤백 순서. 서비스 정지 상태를 확인한다. 세 항목을 root에서 옛 디렉터리로 되돌린다(P2와 같은 확인). 디렉터리 이름을 맞바꾼다. `<root>.intent.json`과 `<root>.lifetime.lock`을 같은 접미사의 보존 이름으로 옮긴다. 모든 rename은 대상 이름이 이미 있으면 중단한다. root 잠금 파일(`<root>.lifetime.lock`)이 없으면 중단한다. 설정 출처에서 `SINGLE_SQLITE_FILE` 줄을 지우고 서비스 프로세스 환경에 그 값이 없음을 확인한다. 롤백 접미사는 `.saved-<UTC 시각>` 하나이며 root, intent, 잠금 파일 셋과 쓰기 개방 뒤에 옮기는 `openclaw-conversations/automation`에 같은 값을 쓴다. 쓰기 개방 직전에 7.4의 롤백 지점 세트를 만들 때 같은 시점에 `openclaw-conversations/automation`(`cursor_state.json`이 그 안에 있다)의 사본을 root 밖에 떠 둔다. 쓰기 개방 뒤 다섯 파일로 돌아갈 때는 위 순서에 더해 옛 디렉터리로 되돌린 `openclaw-conversations/automation`을 그 사본으로 바꾼다. 이 단계를 빼면 커서가 앞서 있어 재인입이 롤백 지점 뒤의 메시지를 건너뛴다. 쓰기 개방 뒤의 MCP 쓰기는 다섯 파일에 없으므로 사라진다. 단일 모드에 남아 롤백 지점으로 되돌릴 때는 7.4의 복원 명령을 쓰고 같은 사본을 함께 되돌린다. 사본으로 바꿀 때는 먼저 지금의 `openclaw-conversations/automation`을 같은 롤백 접미사의 보존 이름으로 옮기고 그다음 사본을 그 자리로 옮긴다. 이 두 이동도 P2와 같은 확인을 하고 대상 이름이 이미 있으면 중단한다. 다섯 파일로 돌아갈 때는 이 교체를 디렉터리 이름을 맞바꾸기 전에 한다. 사본은 root와 같은 파일시스템에 둔다. 지금의 `openclaw-conversations/automation`이 옮겨 가는 보존 이름은 root 밖 `<root 부모>/automation.saved-<UTC 시각>`이고 시각은 롤백 접미사와 같은 값이다. 항목 이동(P1의 항목 이동 단계) 전에 롤백하면 세 항목을 옛 디렉터리로 되돌리는 단계를 건너뛴다. 이동을 시작했으면 root에 있는 이동 항목만 되돌린다. root가 없거나 8.4 복구로 보존 이름으로 옮겨졌으면 root 쪽 이름 바꾸기를 건너뛰고 `.pre671` 디렉터리만 기본 경로로 옮긴다. 재실행하지 않고 다섯 파일로 돌아가기로 정하면 8.4의 1~4단계로 남은 산출물을 보존 이름으로 옮긴 뒤 이 순서를 한다. 게시를 시작하지 않아 잠금 파일이 없으면 위의 '잠금 파일이 없으면 중단'을 적용하지 않는다.
+- P6 서비스 시작 전 디렉터리 확인. 재인입 단위의 표준 출력 경로의 부모(`root/<CONV>/automation`)가 있는지 확인한다. 없으면 단위가 시작하지 못할 수 있다. 시작 명령 앞에서 늘 확인한다.
+- P7 롤백 순서. 서비스 정지 상태를 확인한다. 세 항목을 root에서 옛 디렉터리로 되돌린다(P2와 같은 확인). 디렉터리 이름을 맞바꾼다. `<root>.intent.json`과 `<root>.lifetime.lock`을 같은 접미사의 보존 이름으로 옮긴다. 모든 rename은 대상 이름이 이미 있으면 중단한다. root 잠금 파일(`<root>.lifetime.lock`)이 없으면 중단한다. 설정 출처에서 `SINGLE_SQLITE_FILE` 줄을 지우고 서비스 프로세스 환경에 그 값이 없음을 확인한다. 롤백 접미사는 `.saved-<UTC 시각>` 하나이며 root, intent, 잠금 파일 셋과 쓰기 개방 뒤에 옮기는 `<CONV>/automation`에 같은 값을 쓴다. 쓰기 개방 직전에 7.4의 롤백 지점 세트를 만들 때 같은 시점에 `<CONV>/automation`(`cursor_state.json`이 그 안에 있다)의 사본을 root 밖에 떠 둔다. 쓰기 개방 뒤 다섯 파일로 돌아갈 때는 위 순서에 더해 옛 디렉터리로 되돌린 `<CONV>/automation`을 그 사본으로 바꾼다. 이 단계를 빼면 커서가 앞서 있어 재인입이 롤백 지점 뒤의 메시지를 건너뛴다. 쓰기 개방 뒤의 MCP 쓰기는 다섯 파일에 없으므로 사라진다. 단일 모드에 남아 롤백 지점으로 되돌릴 때는 7.4의 복원 명령을 쓰고 같은 사본을 함께 되돌린다. 사본으로 바꿀 때는 먼저 지금의 `<CONV>/automation`을 같은 롤백 접미사의 보존 이름으로 옮기고 그다음 사본을 그 자리로 옮긴다. 이 두 이동도 P2와 같은 확인을 하고 대상 이름이 이미 있으면 중단한다. 다섯 파일로 돌아갈 때는 이 교체를 디렉터리 이름을 맞바꾸기 전에 한다. 사본은 root와 같은 파일시스템에 둔다. 지금의 `<CONV>/automation`이 옮겨 가는 보존 이름은 root 밖 `<root 부모>/automation.saved-<UTC 시각>`이고 시각은 롤백 접미사와 같은 값이다. 항목 이동(P1의 항목 이동 단계) 전에 롤백하면 세 항목을 옛 디렉터리로 되돌리는 단계를 건너뛴다. 이동을 시작했으면 root에 있는 이동 항목만 되돌린다. root가 없거나 8.4 복구로 보존 이름으로 옮겨졌으면 root 쪽 이름 바꾸기를 건너뛰고 `.pre671` 디렉터리만 기본 경로로 옮긴다. 재실행하지 않고 다섯 파일로 돌아가기로 정하면 8.4의 1~4단계로 남은 산출물을 보존 이름으로 옮긴 뒤 이 순서를 한다. 게시를 시작하지 않아 잠금 파일이 없으면 위의 '잠금 파일이 없으면 중단'을 적용하지 않는다.
 - P8 외부 경로 확인. `grep -rn 'data/localcrab' <외부 스크립트 디렉터리>`를 다시 실행해 이동 항목 셋 밖의 기본 경로를 고정 문자열로 쓰는 외부 스크립트가 있는지 확인한다. 새로 나온 경로가 있으면 이동 대상에 넣을지 정한 뒤에 이동한다.
 - P9 경로 조건 확인. 기본 경로와 그 부모의 `realpath`가 자기 자신과 같은지, 기본 경로가 마운트 지점이 아닌지 확인한다(`findmnt -n <경로>`가 출력을 내지 않아야 한다). 마운트 지점이면 그 디렉터리를 rename할 수 없다. 사본 시험 전에 한 번, 전환 당일에 한 번 더 한다. 다르면 게시가 거부되므로 시작하지 않는다.
-- P10 `build_nemotron_personas_korea_pack.py`의 기능 제한. 이 스크립트는 단일 모드에서 쓸 수 없다. 단일 root를 가리키면 거부되고 root 밖 데이터 디렉터리로 돌리면 다섯 파일 구조의 별도 작업이라 운영 root에 반영되지 않는다. 이 스크립트가 만든 stage 산출물만 P3의 방법으로 `root/packs/`에 옮길 수 있다.
-
-기본 출력 경로가 `packs/` 아래인 오프라인 스크립트 `build_nemotron_personas_korea_pack.py`는 단일 root 안에서 거부가 유지된다(당시의 Neo4j 내보내기와 가져오기 스크립트 둘은 #773에서 지웠다). 이 스크립트를 스위치 뒤에 다시 쓰려면 root 밖 경로로 실행하고 완성된 산출물만 옮긴다.
-
 ### 8.7 설정 순서
 
 환경 설정은 root를 치운 뒤에 고친다. api와 gateway 서비스 유닛의 `EnvironmentFile` 줄을 주석 처리하고 재시작하는 롤백은 금지한다. root를 둔 채 그렇게 하면 다섯 파일 factory가 root를 거부해 서비스가 뜨지 않는다(7.2의 7번). 단일 모드에서는 사용자를 만들지 않으며 사용자와 토큰은 병합 입력에서 온다(7.3의 첫 항목).
@@ -372,6 +368,7 @@ factory를 거치지 않고 `single.db`를 여는 경로가 있다(`opencrab/sto
 |---|---|
 | `<DATA_PARENT>` | 데이터 디렉터리의 부모. root와 같은 파일시스템이어야 한다 |
 | `<ROOT>` | 게시 root. 전환 전 데이터 디렉터리와 같은 경로다(`<DATA_PARENT>/<ROOT 이름>`) |
+| `<CONV>` | 대화 재인입이 쓰는 데이터 디렉터리의 하위 폴더 이름 |
 | `<OLD>` | 전환 전 데이터 디렉터리의 보존 이름(`<ROOT>.pre671`). 저장소 코드는 이 이름을 쓰지 않는다 |
 | `<REPO>` | localcrab 체크아웃 경로 |
 | `<PY>` | 운영 가상환경의 python |
@@ -586,7 +583,7 @@ cat <DATA_PARENT>/<ROOT 이름>.intent.json
 systemctl --user is-active <UNIT_REINGEST>
 systemctl --user is-active <TIMER_REINGEST>
 find <OLD>/packs -printf '%P %s\n' > <RUN>/5-before-packs.txt
-find <OLD>/openclaw-conversations -printf '%P %s\n' > <RUN>/5-before-conversations.txt
+find <OLD>/<CONV> -printf '%P %s\n' > <RUN>/5-before-conversations.txt
 find <OLD>/datasets -printf '%P %s\n' > <RUN>/5-before-datasets.txt
 env -C <OLD>/packs find . -type f -exec sha256sum {} + > <RUN>/5-packs-sha-before.txt
 stat -c %d <OLD> <ROOT>
@@ -594,9 +591,9 @@ ls -d <ROOT>/packs
 mv -T <OLD>/packs <ROOT>/packs
 find <ROOT>/packs -printf '%P %s\n' > <RUN>/5-after-packs.txt
 diff <RUN>/5-before-packs.txt <RUN>/5-after-packs.txt
-ls -d <ROOT>/openclaw-conversations
-mv -T <OLD>/openclaw-conversations <ROOT>/openclaw-conversations
-find <ROOT>/openclaw-conversations -printf '%P %s\n' > <RUN>/5-after-conversations.txt
+ls -d <ROOT>/<CONV>
+mv -T <OLD>/<CONV> <ROOT>/<CONV>
+find <ROOT>/<CONV> -printf '%P %s\n' > <RUN>/5-after-conversations.txt
 diff <RUN>/5-before-conversations.txt <RUN>/5-after-conversations.txt
 ls -d <ROOT>/datasets
 mv -T <OLD>/datasets <ROOT>/datasets
@@ -613,7 +610,7 @@ diff <RUN>/5-packs-sha-before.txt <RUN>/5-packs-sha-after.txt
 tail -c 1 <ENVFILE>
 printf 'SINGLE_SQLITE_FILE=<ROOT>/single.db\n' >> <ENVFILE>
 grep -c '^SINGLE_SQLITE_FILE=' <ENVFILE>
-ls -ld <ROOT>/openclaw-conversations/automation
+ls -ld <ROOT>/<CONV>/automation
 ```
 
 - 합격: 첫 명령이 줄바꿈을 낸다(아니면 다음 줄 앞에 줄바꿈을 먼저 넣는다). 둘째 `grep`이 1이다. 재인입 단위의 로그 경로 부모가 있다(8.6 P6).
@@ -667,8 +664,8 @@ mkdir -p <DATA_PARENT>/backups/rollback-point
 stat -c %d <ROOT> <DATA_PARENT>/backups
 <HEAVY> env SINGLE_SQLITE_FILE=<ROOT>/single.db LOCAL_DATA_DIR=<ROOT> <PY> -m opencrab.stores.backup --to <DATA_PARENT>/backups/rollback-point
 env SINGLE_SQLITE_FILE=<ROOT>/single.db LOCAL_DATA_DIR=<ROOT> <PY> -m opencrab.stores.backup --verify <DATA_PARENT>/backups/rollback-point/<롤백 세트 이름>
-cp -a <ROOT>/openclaw-conversations/automation <DATA_PARENT>/automation.rollback-copy
-env -C <ROOT>/openclaw-conversations/automation find . -type f -exec sha256sum {} +
+cp -a <ROOT>/<CONV>/automation <DATA_PARENT>/automation.rollback-copy
+env -C <ROOT>/<CONV>/automation find . -type f -exec sha256sum {} +
 env -C <DATA_PARENT>/automation.rollback-copy find . -type f -exec sha256sum {} +
 env -C <ROOT>/packs find . -type f -exec sha256sum {} + > <RUN>/7-packs-sha.txt
 ```
@@ -702,7 +699,7 @@ grep -z -c '^SINGLE_SQLITE_FILE=' /proc/<게이트웨이 MainPID>/environ
 #### 9단계 개방 직후 확인
 
 ```bash
-ls -ld <ROOT>/openclaw-conversations/automation
+ls -ld <ROOT>/<CONV>/automation
 <PY> <REPO>/scripts/check_read_endpoints.py <GW_PORT_운영> mcp --token-env <토큰 변수> --expected <기준 팩 목록 파일>
 systemctl --user start <UNIT_REINGEST>
 systemctl --user is-active <UNIT_REINGEST>
@@ -751,8 +748,8 @@ systemctl --user is-enabled <TIMER_REINGEST>
     env SINGLE_SQLITE_FILE=<ROOT>/single.db LOCAL_DATA_DIR=<ROOT> <PY> -m opencrab.stores.single_restore <DATA_PARENT>/backups/rollback-point/<롤백 세트 이름> --apply
     ```
 
-    그다음 `automation` 사본을 교체한다. 교체는 이동 두 번이다. 각 이동 앞에서 두 경로의 장치 번호가 같고 대상 이름이 없음을 확인한다(8.6 P2). 먼저 `<ROOT>/openclaw-conversations/automation`을 `<DATA_PARENT>/automation.saved-<UTC 시각>`으로 `mv -T`하고, 이어서 `<DATA_PARENT>/automation.rollback-copy`를 원래 자리로 `mv -T`한다(8.6 P7의 "사본을 그 자리로 옮긴다"). 사본은 이 이동으로 소비되며, 7단계의 sha256 대조가 사본이 롤백 지점 때의 `automation`과 같음을 이미 확인했다. 마지막으로 시작 차단 파일 제거와 `daemon-reload`, 8단계 순서의 단위 시작, 9단계의 읽기 검증, 타이머 enable을 한다. 합격: `--apply`가 rc 0과 `결속 검증을 통과했다`를 내고, 복원한 `automation`의 `cursor_state.json`이 사본과 같으며, 읽기 검증이 `RESULT: PASS`이고, 각 `MainPID`의 환경에 `SINGLE_SQLITE_FILE`이 1건 있다.
-  - D2 다섯 파일로 돌아간다: 갈래 B의 순서(이동 항목을 `<OLD>`로 되돌리기, 이름 맞바꾸기, intent와 잠금 파일 보존, 설정 줄 지우기)를 따르되 `automation` 교체를 이름 맞바꾸기 앞에 한다(8.6 P7). 항목을 `<OLD>`로 되돌린 직후 `<OLD>/openclaw-conversations/automation`을 D1과 같은 이동 두 번으로 사본으로 바꾼다. 갈래 B가 끝나는 단위 시작과 타이머 enable은 이 교체 뒤에 한다. 합격: 읽기 검증이 `RESULT: PASS`이고 각 `MainPID`의 환경에 `SINGLE_SQLITE_FILE`이 없다.
+    그다음 `automation` 사본을 교체한다. 교체는 이동 두 번이다. 각 이동 앞에서 두 경로의 장치 번호가 같고 대상 이름이 없음을 확인한다(8.6 P2). 먼저 `<ROOT>/<CONV>/automation`을 `<DATA_PARENT>/automation.saved-<UTC 시각>`으로 `mv -T`하고, 이어서 `<DATA_PARENT>/automation.rollback-copy`를 원래 자리로 `mv -T`한다(8.6 P7의 "사본을 그 자리로 옮긴다"). 사본은 이 이동으로 소비되며, 7단계의 sha256 대조가 사본이 롤백 지점 때의 `automation`과 같음을 이미 확인했다. 마지막으로 시작 차단 파일 제거와 `daemon-reload`, 8단계 순서의 단위 시작, 9단계의 읽기 검증, 타이머 enable을 한다. 합격: `--apply`가 rc 0과 `결속 검증을 통과했다`를 내고, 복원한 `automation`의 `cursor_state.json`이 사본과 같으며, 읽기 검증이 `RESULT: PASS`이고, 각 `MainPID`의 환경에 `SINGLE_SQLITE_FILE`이 1건 있다.
+  - D2 다섯 파일로 돌아간다: 갈래 B의 순서(이동 항목을 `<OLD>`로 되돌리기, 이름 맞바꾸기, intent와 잠금 파일 보존, 설정 줄 지우기)를 따르되 `automation` 교체를 이름 맞바꾸기 앞에 한다(8.6 P7). 항목을 `<OLD>`로 되돌린 직후 `<OLD>/<CONV>/automation`을 D1과 같은 이동 두 번으로 사본으로 바꾼다. 갈래 B가 끝나는 단위 시작과 타이머 enable은 이 교체 뒤에 한다. 합격: 읽기 검증이 `RESULT: PASS`이고 각 `MainPID`의 환경에 `SINGLE_SQLITE_FILE`이 없다.
 - 갈래 E, 단계 중단 공통: 다음 단계로 가지 않는다. 원인을 고쳐 그 단계를 다시 할지 갈래 A나 B로 갈지 정해 결정과 다시 판정할 시각을 기록한다.
 
 #### 합성 데이터 전 과정 확인

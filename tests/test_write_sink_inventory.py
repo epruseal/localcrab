@@ -75,9 +75,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     # --- explicitly out of scope (issue #148 acceptance narrowed to pack
     #     content writes; these are operator tools run locally, not client
     #     surfaces) ---
-    ("scripts/build_nemotron_personas_korea_pack.py", "insert_many"): (
-        "operator pack builder; the target graph writer enforces its schema contract"
-    ),
     ("scripts/migrate_pack_ownership.py", "_backfill_vector"): (
         "migration tool, --apply gated"
     ),

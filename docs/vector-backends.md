@@ -314,9 +314,9 @@ opencrab serve
 | 지표 | 목표 | 실측 | 판정 |
 |------|------|------|------|
 | global top-10 p50/p95 | (참고) | 8.24 / 22.60 ms | — |
-| pack-scoped p95 — 대(10,887건) | ≤100ms | 2.93 / **4.36** ms | ✅ |
-| pack-scoped p95 — 중(316건) | ≤100ms | 3.93 / **6.73** ms | ✅ |
-| pack-scoped p95 — 소(10건) | ≤100ms | 1.83 / **3.36** ms | ✅ |
+| pack-scoped p95 — 큰 팩 | ≤100ms | 2.93 / **4.36** ms | ✅ |
+| pack-scoped p95 — 중간 팩 | ≤100ms | 3.93 / **6.73** ms | ✅ |
+| pack-scoped p95 — 작은 팩 | ≤100ms | 1.83 / **3.36** ms | ✅ |
 | 필터 조합(pack_id+metadata) p95 | ≤200ms | 7.09 / **7.90** ms | ✅ |
 | recall@10 (HNSW vs exact, ef_search=500) | ≥0.95 | **0.9600** | ✅ |
 | pack isolation leak | 0 | **0** | ✅ |
@@ -371,14 +371,13 @@ FIFO 특성상 항상 레벨(홉) 단위로 진행되므로, 한 홉의 프론�
 | 약어 | `MRR` | 7.07ms | 2건, 내용 타당 |
 | 모델번호 | `KURE-v1` | **2873.17ms** | 10건, 내용 타당하나 지연 큼 — 짧은 토큰(`v1` 등) trigram ILIKE 폴백 경로가 인덱스를 충분히 활용하지 못한 것으로 추정(§ pg_doc_store.py KEYWORD SEARCH 주석 참고, 후속 조사 필요) |
 
-**pack delete 정합성** (`PgVectorStore.delete`, 소형 팩 `shiftone-dutch-coffee-assets`
-4건 삭제):
+**pack delete 정합성** (`PgVectorStore.delete`, 소형 팩 하나 삭제):
 
 | 지표 | 목표 | 실측 | 판정 |
 |---|---|---|---|
 | 잔존 행(해당 pack_id) | 0 | 0 | ✅ |
 | 고아 행(삭제된 id) | 0 | 0 | ✅ |
-| 전체 행수 델타 | -4 | -4(179,784→179,780) | ✅ |
+| 전체 행수 델타 | 지운 팩의 벡터 수와 같음 | 같음 | ✅ |
 
 **백업/복구 게이트** (`pg_dump -Fc` → DB drop/recreate → `pg_restore`, 4스토어 행수
 재대조):

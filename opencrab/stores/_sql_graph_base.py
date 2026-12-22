@@ -4460,7 +4460,7 @@ class _SqlGraphStoreBase(abc.ABC):
         filters after" class ``_export_nodes_where`` fixed for #54:
         ``HybridQuery.keyword_search`` used to fetch only the first
         50,000 rows via ``export_nodes`` and search only those in Python,
-        silently missing ~80% of a 252k-row corpus with no error). Unlike
+        silently missing most of a corpus over that size with no error). Unlike
         ``export_nodes``, this ``LIMIT`` is the caller's actual desired
         result count, not an internal cap -- applying it here is correct
         once the keyword/space predicate is already in the WHERE clause,
