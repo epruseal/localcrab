@@ -624,8 +624,6 @@ def preflight_source_write(
       a node with no ``node_type`` value) makes the write raise
       ``GraphPropertyValidationError``. This function raises
       ``NodeIdentityConflict``. Both map to status 422.
-    - The message of the ``pack`` alias rule names ``pack_id``. This function
-      names the throwaway id.
     """
     reason = source_identity_conflict(docs, vector, source_id=source_id, pack_id=pack_id)
     if reason:
