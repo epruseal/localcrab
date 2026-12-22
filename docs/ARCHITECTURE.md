@@ -381,6 +381,7 @@ deny 를 돌려주고 예외를 전파하지 않는다. 조회가 성공하고 �
   billing.db        # billing_events 전용 (issue #105부터 opencrab.db 분리 —
                      # write.lock 쓰기와 SQLite 파일 잠금이 경합하지 않도록)
   packs/            # 외부에서 채워 넣는 팩 스테이징 콘텐츠 (백업 대상에서 제외)
+  data-dir-id       # PostgreSQL에 팩을 쓰는 배치에만 있다. 그 DB에 쓰는 디렉터리의 식별자(#947)
 ```
 
 > **issue #105 이전 설치라면 `opencrab.db`에도 `billing_events` 테이블이 남아

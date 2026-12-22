@@ -74,6 +74,7 @@ from typing import Any
 from opencrab.common.graph_identity import GraphSchemaMigrationRequired
 from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._graph_common import _merge_space, decode_properties
+from opencrab.stores._pg_data_dir import pack_write
 from opencrab.stores._sql_dialect import POSTGRES
 from opencrab.stores._sql_graph_base import (
     EDGE_PACK_INDEX,
@@ -163,9 +164,13 @@ class PGGraphStore(_SqlGraphStoreBase):
     @contextmanager
     def _conn(self, write: bool = False):
         uow = getattr(self, "_pg_uow", None)
-        cm = uow.connection(write=write) if uow is not None else (
-            self._engine.begin() if write else self._engine.connect()
-        )
+        if write and getattr(self, "_schema_state", None) == "unconfigured":
+            # The constructor creates the tables. That binds no data directory (#947).
+            cm = self._engine.begin()
+        elif uow is not None:
+            cm = uow.connection(write=write)
+        else:
+            cm = pack_write(self._engine) if write else self._engine.connect()
         with cm as conn:
             yield conn
 

@@ -11,6 +11,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from opencrab.observability.error_origin import type_or_action
 from opencrab.versions.errors import VersionWriteError
 
 logger = logging.getLogger(__name__)
@@ -72,8 +73,11 @@ def refusal(exc: BaseException) -> Refusal | None:
 
 
 def failure(channel: str, exc: BaseException) -> dict[str, Any]:
-    """예상 밖 실패의 응답. 예외 원문과 입력은 응답과 기록에 싣지 않고 형 이름만 쓴다(관측 규칙)."""
-    name = type(exc).__name__
+    """예상 밖 실패의 응답. 예외 원문과 입력은 응답과 기록에 싣지 않고 형 이름만 쓴다(관측 규칙).
+
+    ``OperatorActionError``의 고정 문장만 예외다(#947).
+    """
+    name = type_or_action(exc)
     try:
         logger.warning("version write failed: channel=%s error_type=%s", channel, name)
     except Exception:  # 관측 실패가 원래 오류를 바꾸지 않는다.

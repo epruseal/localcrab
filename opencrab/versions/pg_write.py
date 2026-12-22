@@ -122,11 +122,8 @@ def transaction(stores: write._Stores, *, preview: bool = False) -> Iterator[Sta
     unit = stores.sql._pg_uow
     if unit.active:
         raise write._unavailable('version writes need a separate transaction')
-    with unit.unit_of_work() as conn:
-        if preview:
-            conn.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-        else:
-            conn.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+    with unit.unit_of_work(isolation='REPEATABLE READ' if preview else 'READ COMMITTED',
+                           read_only=preview) as conn:
         require_layout(conn, stores)
         yield Statements(conn)
 

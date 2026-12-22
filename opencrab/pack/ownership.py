@@ -34,6 +34,7 @@ from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from opencrab.pack.fork_remap import NODE_ID_COLUMN_LIMIT
+from opencrab.stores._pg_data_dir import pack_write
 
 if TYPE_CHECKING:
     from opencrab.auth import Principal
@@ -318,7 +319,7 @@ def _insert_pack(
         if conn is not None:
             conn.execute(stmt, params)
         else:
-            with sql._engine.begin() as owned_conn:
+            with pack_write(sql._engine) as owned_conn:
                 owned_conn.execute(stmt, params)
         return True
     except IntegrityError as exc:
@@ -654,10 +655,10 @@ def continues_creations(sql: Any) -> bool:
     """Can a new request continue an unfinished creation in this registry (#939)?
 
     True only for SQLite. Its registry is in the data directory of the write
-    lock, so under that lock no other creation is running. Processes with
-    different data directories can share a PostgreSQL registry, and the lock
-    does not cover them (#947). To continue there could publish a pack that
-    another live creation still fills.
+    lock, so under that lock no other creation is running. A PostgreSQL
+    registry accepts writes from one data directory (#947), but a copy of that
+    directory has the same identifier and its own lock. To continue there
+    could publish a pack that another live creation still fills.
     """
     return bool(getattr(sql, "_is_sqlite", False))
 
@@ -1018,7 +1019,7 @@ def delete_pack_row(
     )
     if guarded is not None:
         return guarded
-    with sql._engine.begin() as conn:
+    with pack_write(sql._engine) as conn:
         result = conn.execute(
             text(f"DELETE FROM packs WHERE {where}"),  # noqa: S608 -- where is a fixed shape, values are bound
             params,
@@ -1050,7 +1051,7 @@ def mark_pack_ready(sql: Any, pack_id: str, owner_id: str, *, incarnation: str |
     )
     if guarded is not None:
         return guarded
-    with sql._engine.begin() as conn:
+    with pack_write(sql._engine) as conn:
         result = conn.execute(
             text(statement),
             {"pid": pack_id, "oid": owner_id},
@@ -1080,7 +1081,7 @@ def mark_pack_partial(sql: Any, pack_id: str, owner_id: str, *, incarnation: str
     )
     if guarded is not None:
         return guarded
-    with sql._engine.begin() as conn:
+    with pack_write(sql._engine) as conn:
         result = conn.execute(
             text(statement),
             {"pid": pack_id, "oid": owner_id},
@@ -1169,7 +1170,7 @@ def promote_partial_pack(sql: Any, pack_id: str, owner_id: str) -> bool:
     guarded = _guarded_pack_change(sql, pack_id, statement, {"pid": pack_id, "oid": owner_id})
     if guarded is not None:
         return guarded
-    with sql._engine.begin() as conn:
+    with pack_write(sql._engine) as conn:
         result = conn.execute(
             text(statement),
             {"pid": pack_id, "oid": owner_id},
@@ -1347,7 +1348,7 @@ def set_visibility(sql: Any, principal: Principal, pack_id: str, visibility: str
 
     from opencrab.execution._sql import now_expr
 
-    with sql._engine.begin() as conn:
+    with pack_write(sql._engine) as conn:
         conn.execute(
             text(
                 f"UPDATE packs SET visibility = :vis, updated_at = {now_expr(sql)} "

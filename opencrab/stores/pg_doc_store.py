@@ -46,6 +46,7 @@ from typing import Any
 
 from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._graph_common import decode_properties
+from opencrab.stores._pg_data_dir import pack_write
 from opencrab.stores._source_integrity import complete_integrity, unknown_integrity
 from opencrab.stores._sql_dialect import POSTGRES
 from opencrab.stores._sql_doc_base import DOC_STORE_SCHEMA, _SqlDocStoreBase
@@ -98,7 +99,7 @@ class PgDocStore(_SqlDocStoreBase):
     def _conn(self, write: bool = False):
         uow = getattr(self, "_pg_uow", None)
         cm = uow.connection(write=write) if uow is not None else (
-            self._engine.begin() if write else self._engine.connect()
+            pack_write(self._engine) if write else self._engine.connect()
         )
         with cm as conn:
             conn.execute(self._text("SET TIME ZONE 'UTC'"))
@@ -121,6 +122,14 @@ class PgDocStore(_SqlDocStoreBase):
 
     def _exec_write(self, sql: str, params: dict[str, Any]) -> int:
         with self._conn(write=True) as conn:
+            return conn.execute(self._text(sql), params).rowcount
+
+    def _exec_audit_write(self, sql: str, params: dict[str, Any]) -> int:
+        uow = getattr(self, "_pg_uow", None)
+        if uow is not None and uow.active:
+            return self._exec_write(sql, params)
+        with self._engine.begin() as conn:
+            conn.execute(self._text("SET TIME ZONE 'UTC'"))
             return conn.execute(self._text(sql), params).rowcount
 
     def _exec_write_many(self, statements: list[tuple[str, dict[str, Any]]]) -> list[int]:

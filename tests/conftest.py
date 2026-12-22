@@ -96,6 +96,22 @@ def _pg_test_db_tripwire():
         )
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _pg_data_dir_check_off():
+    """Many tests use one PostgreSQL database with a new data directory each.
+
+    The product refuses that (#947). ``tests/test_issue947_pg_data_dir.py`` turns the
+    check on again for its own tests. The scope is the session, because fixtures with
+    a wider scope than one test also write.
+    """
+    from opencrab.stores import _pg_data_dir
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_pg_data_dir, "_prepare", lambda engine: None)
+        patch.setattr(_pg_data_dir, "_compare", lambda conn: None)
+        yield
+
+
 @pytest.fixture
 def src_dir(tmp_path):
     """Source files for ``ingest``/``extract`` live outside the data directory.

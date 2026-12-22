@@ -78,6 +78,7 @@ from opencrab.pack.normalize import (
     with_chunk_space,
 )
 from opencrab.pack.write_gate import IdentityWriteRejectedError, authorize, authorize_delete
+from opencrab.stores._pg_data_dir import check_data_dir
 from opencrab.stores._pg_uow import common_pg_uow
 from opencrab.stores._single_file import is_single_file
 from opencrab.stores._sql_dialect import SQLITE, SqlDialect, json_valid_expr
@@ -2381,7 +2382,9 @@ def delete_pack(
             return _atomic_single_file_delete(
                 sql.shared_file, sql, principal, pack_name, graph, docs, vec, resume, lock_timeout,
             )
-    # 비소유자는 스토어와 잠금 파일 및 저널에 닿기 전에 거부된다.
+    # 비소유자는 스토어와 잠금 파일 및 저널에 닿기 전에 거부된다. 다른 데이터 디렉터리의 삭제도 여기서
+    # 거부한다. 저널을 먼저 쓰면 이 디렉터리에 끝낼 수 없는 저널이 남는다(#947).
+    check_data_dir(sql, vec)
     pg_uow = getattr(sql, "_pg_uow", None)
     if pg_uow is not None and pg_uow.active:
         raise RuntimeError("delete_pack cannot run inside a PostgreSQL unit of work")
@@ -3061,6 +3064,7 @@ def load_nodes(
     grammar_reasons: Counter = Counter()
 
     _require_bound_principal()
+    check_data_dir(builder._sql, builder._vec)
     for row in iter_jsonl(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
         space, node_type, node_id, props = transform_node(pack_name, row)
         id_map[node_id] = (space, node_type)
@@ -3424,6 +3428,7 @@ def load_nodes_incremental(
         raise ValueError(
             "load_nodes_incremental: sql은 필수다(팩 소유권 인가, #424)")
     authorize(sql, principal, pack_name)
+    check_data_dir(sql, vec)
     required = [graph, docs, sql]
     if vec is not None:
         required.append(vec)
@@ -3964,6 +3969,7 @@ def load_edges(
 
     shared_edges = getattr(builder._neo4j, "shared_file", None) is not None
     _require_bound_principal()
+    check_data_dir(builder._sql)
     for row in iter_jsonl(edges_file):  # shard-aware 논리 스트림
         raw_label = row.get("label") or row.get("relation") or ""
         src_id    = row.get("source_id") or row.get("from_id") or ""
@@ -4130,6 +4136,7 @@ def load_chunks(
     # 배포에서 비소유자 호출이 거부 대신 "0건 성공" 으로 보인다 — 거부 여부가
     # 배포 형태에 좌우돼선 안 된다.
     authorize(sql, principal, pack_name)
+    check_data_dir(sql, vec)
     ok = err = 0
     # #671: 벡터와 doc 저장소가 같은 SharedSqliteFile을 나눠 쓰면 한 트랜잭션으로 쓴다.
     # 아니면(기본) 아래 기존 경로가 한 줄도 달라지지 않는다.
@@ -4342,6 +4349,7 @@ def load_chunks_incremental(
     require_live_data("load_chunks_incremental")
     principal = _require_bound_principal()
     authorize(sql, principal, pack_name)
+    check_data_dir(sql, vec)
     c_new = c_txt = c_meta = c_same = err = 0
     reserved_skips = 0  # #808 계약 10.3절: 예약 id 청크는 쓰지 않고 센다
     vec_unrecovered = 0  # #332: 열거 불가 백엔드에서 존재를 확인 못 한 c_same 후보 수
@@ -4969,6 +4977,7 @@ def incremental_finalize(
     require_live_data("incremental_finalize")
     principal = _require_bound_principal()
     authorize(sql, principal, pack_name)
+    check_data_dir(sql, vec)
     shared, incarnation = _loader_shared_entry(
         sql, principal, pack_name, docs=docs, graph=graph, vec=vec, node_indexes=True)
 

@@ -68,6 +68,7 @@ from typing import Any
 
 from opencrab.stores._graph_common import IDENT_RE as _IDENT_RE
 from opencrab.stores._json import dump_props
+from opencrab.stores._pg_data_dir import pack_write
 from opencrab.stores._sql_dialect import POSTGRES
 from opencrab.stores._vector_base import (
     default_metadatas,
@@ -173,7 +174,7 @@ class PgVectorStore:
     def _pg_connection(self, *, write: bool = False):
         uow = getattr(self, "_pg_uow", None)
         cm = uow.connection(write=write) if uow is not None else (
-            self._engine.begin() if write else self._engine.connect()
+            pack_write(self._engine) if write else self._engine.connect()
         )
         with cm as conn:
             if write:

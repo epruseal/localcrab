@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from opencrab.observability.error_origin import authored_text
+from opencrab.observability.error_origin import authored_text, type_or_action
 from opencrab.pack.write_gate import boundary_identity_violations
 
 if TYPE_CHECKING:
@@ -383,7 +383,8 @@ def safe_tool_error(source: str, exc: Exception) -> str:
     ``source`` (a tool name or dispatch method name, already known to the
     caller who made the request) and ``type(exc).__name__`` (a static
     Python identifier this codebase defines or imports, never user data) --
-    never ``str(exc)`` or ``repr(exc)``.
+    never ``str(exc)`` or ``repr(exc)``. The one exception is
+    ``OperatorActionError``: its text is a constant of this codebase (#947).
 
     Full detail (`str(exc)`, traceback) goes to the operator-only log
     channel, not the response. This is a log-sink trust boundary: whatever
@@ -400,7 +401,7 @@ def safe_tool_error(source: str, exc: Exception) -> str:
     degrades this call to "no operator log line" but never to "no
     response" or "unsafe response".
     """
-    safe_message = f"{source} failed ({type(exc).__name__})"
+    safe_message = f"{source} failed ({type_or_action(exc)})"
     try:
         logger.error("%s failed: %s: %s", source, type(exc).__name__, exc, exc_info=True)
     except Exception:  # noqa: BLE001
