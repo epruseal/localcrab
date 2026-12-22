@@ -86,13 +86,15 @@ from opencrab.versions.schema import not_content_sql
 logger = logging.getLogger(__name__)
 
 
-def _is_edge_pack_index(name: str, definition: str | None) -> bool:
-    """#822: whether a ``pg_indexes`` row is exactly the optional edge pack index."""
-    compact = "".join((definition or "").split())
-    return (
-        name == EDGE_PACK_INDEX.name
-        and compact.startswith(f"CREATEINDEX{EDGE_PACK_INDEX.name}ON")
-        and compact.endswith(f".{EDGE_PACK_INDEX.table}USINGbtree(((properties->>'pack_id'::text)))")
+def _is_edge_pack_definition(definition: str | None) -> bool:
+    """#822: whether a ``pg_indexes.indexdef`` is exactly the optional edge pack index.
+
+    The JSON key is case and whitespace sensitive, so the text is not normalized.
+    Only the schema name between the two parts varies.
+    """
+    text = definition or ""
+    return text.startswith(f"CREATE INDEX {EDGE_PACK_INDEX.name} ON ") and text.endswith(
+        f".{EDGE_PACK_INDEX.table} USING btree (((properties ->> 'pack_id'::text)))"
     )
 
 
@@ -344,8 +346,11 @@ class PGGraphStore(_SqlGraphStoreBase):
                 secondary = []
                 primary = 0
                 for name, definition in indexes:
-                    # #822: the edge pack index may be present or absent.
-                    if _is_edge_pack_index(name, definition):
+                    # #822: the edge pack index may be present or absent. Another
+                    # definition under its name is refused.
+                    if name == EDGE_PACK_INDEX.name:
+                        if not _is_edge_pack_definition(definition):
+                            return "partial"
                         continue
                     normalized = "".join((definition or "").lower().split())
                     if "_pkey" in str(name).lower() or "primarykey" in normalized:

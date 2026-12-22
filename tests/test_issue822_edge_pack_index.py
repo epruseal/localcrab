@@ -14,7 +14,7 @@ import uuid
 import pytest
 
 from opencrab.pack import load as pack_load
-from opencrab.stores._sql_dialect import SQLITE
+from opencrab.stores._sql_dialect import POSTGRES, SQLITE
 from opencrab.stores._sql_graph_base import EDGE_PACK_INDEX, GRAPH_STORE_SCHEMA
 from opencrab.stores.local_graph_store import LocalGraphStore
 from tests.test_factory_single_file import (
@@ -31,7 +31,8 @@ from tests.test_store_bootstrap_lock_timeout_578 import _Holder
 
 NAME = EDGE_PACK_INDEX.name
 CREATE = SQLITE.render_index(EDGE_PACK_INDEX)
-PG_CREATE = f"CREATE INDEX {NAME} ON {{s}}.graph_edges ((properties->>'pack_id'))"
+# ``{s}``는 ``pg`` 고정물이 따옴표를 붙인 스키마 이름으로 바꾼다.
+PG_CREATE = POSTGRES.render_index(EDGE_PACK_INDEX, schema_name="{s}").replace('"{s}"', "{s}")
 PG_URL = os.environ.get("OPENCRAB_PG_TEST_URL")
 needs_pg = pytest.mark.skipif(not PG_URL, reason="OPENCRAB_PG_TEST_URL not set")
 _EXPR = "json_extract(properties, '$.pack_id')"
@@ -73,6 +74,8 @@ def _guarded_single_write(stores, pack_id: str) -> None:
     ((), "target"),
     ((CREATE,), "target"),
     ((f"CREATE INDEX {NAME} ON graph_edges(json_extract(properties, '$.PACK_ID'))",), "partial"),
+    ((f"CREATE INDEX {NAME} ON graph_edges(json_extract(properties, '$.pack _id'))",), "partial"),
+    ((f"CREATE INDEX {NAME} ON graph_edges(json_extract(properties, '$.pack_id '))",), "partial"),
     ((f"CREATE INDEX {NAME} ON graph_edges(relation)",), "partial"),
     ((f"CREATE INDEX {NAME} ON graph_nodes({_EXPR})",), "partial"),
     ((f"CREATE UNIQUE INDEX {NAME} ON graph_edges({_EXPR})",), "partial"),
@@ -81,6 +84,8 @@ def _guarded_single_write(stores, pack_id: str) -> None:
     ((CREATE, "CREATE INDEX extra ON graph_edges(relation)"), "partial"),
     ((CREATE, "DROP INDEX idx_nodes_pack"), "partial"),
     ((CREATE, "DROP INDEX idx_edges_from"), "partial"),
+    # 이름만 같은 색인이 빠진 필수 색인의 자리를 채우지 못한다.
+    ((f"CREATE INDEX {NAME} ON graph_edges(from_id)", "DROP INDEX idx_edges_from"), "partial"),
 ])
 def test_sqlite_schema_classification(tmp_path, statements, expected):
     graph = LocalGraphStore(str(tmp_path / "graph.db"))
@@ -201,12 +206,16 @@ def pg():
     ((), "target"),
     ((PG_CREATE,), "target"),
     ((f"CREATE INDEX {NAME} ON {{s}}.graph_edges ((properties->>'PACK_ID'))",), "partial"),
+    ((f"CREATE INDEX {NAME} ON {{s}}.graph_edges ((properties->>'pack _id'))",), "partial"),
+    ((f"CREATE INDEX {NAME} ON {{s}}.graph_edges ((properties->>'pack_id '))",), "partial"),
     ((f"CREATE INDEX {NAME} ON {{s}}.graph_edges (relation)",), "partial"),
     ((f"CREATE INDEX {NAME} ON {{s}}.graph_nodes ((properties->>'pack_id'))",), "partial"),
     ((f"CREATE UNIQUE INDEX {NAME} ON {{s}}.graph_edges ((properties->>'pack_id'))",), "partial"),
     ((f"CREATE INDEX {NAME} ON {{s}}.graph_edges ((properties->>'pack_id')) WHERE relation='r'",), "partial"),
     (("CREATE INDEX another_name ON {s}.graph_edges ((properties->>'pack_id'))",), "partial"),
     ((PG_CREATE, "DROP INDEX {s}.idx_nodes_pack"), "partial"),
+    ((f"CREATE INDEX {NAME} ON {{s}}.graph_edges ((properties->>'PACK_ID'))",
+      "DROP INDEX {s}.idx_nodes_pack"), "partial"),
 ])
 def test_pg_schema_classification_and_write(pg, statements, expected):
     from opencrab.stores.pg_graph_store import PGGraphStore

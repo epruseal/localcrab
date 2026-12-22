@@ -53,13 +53,9 @@ from opencrab.stores._sqlite_base import _SqliteConnMixin
 
 logger = logging.getLogger(__name__)
 
-# SQLite가 ``sqlite_master``에 두는 이 색인의 원문에서 공백을 뺀 형태(#822).
-_EDGE_PACK_INDEX_SQL = "".join(SQLITE.render_index(EDGE_PACK_INDEX).replace("IF NOT EXISTS ", "").split())
-
-
-def _is_edge_pack_index(name: str, sql: str) -> bool:
-    """#822: 선택 색인과 이름과 정의가 정확히 같은가. JSON 경로는 대소문자를 구분하므로 바꾸지 않는다."""
-    return name == EDGE_PACK_INDEX.name and "".join(sql.split()) == _EDGE_PACK_INDEX_SQL
+# #822: SQLite가 ``sqlite_master``에 두는 엣지 팩 색인의 원문. JSON 경로는 대소문자와 공백을
+# 구분하므로 다듬지 않고 그대로 비교한다.
+_EDGE_PACK_INDEX_SQL = SQLITE.render_index(EDGE_PACK_INDEX).replace("IF NOT EXISTS ", "")
 
 
 class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
@@ -447,8 +443,11 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
                     actual.append((name, table, unique, partial, 0 if origin == "c" else 1, columns, (sql_row[0] or "") if sql_row else ""))
             if any(a[2] != 0 or a[3] != 0 or a[4] != 0 for a in actual):
                 return False
-            # #822: 엣지 팩 색인은 있어도 되고 없어도 된다. 빼고 나서 필수 네 개를 따로 본다.
-            actual = [a for a in actual if not _is_edge_pack_index(a[0], a[6])]
+            # #822: 엣지 팩 색인은 있어도 되고 없어도 된다. 그 이름의 정의가 다르면 거부한다.
+            # 빼고 나서 필수 네 개를 따로 본다.
+            if any(a[0] == EDGE_PACK_INDEX.name and a[6] != _EDGE_PACK_INDEX_SQL for a in actual):
+                return False
+            actual = [a for a in actual if a[0] != EDGE_PACK_INDEX.name]
             if len(actual) != 4:
                 return False
             matched: set[str] = set()
