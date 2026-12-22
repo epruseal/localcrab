@@ -192,7 +192,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs backfill-pack-id` | 노드와 엣지에 `pack_id` 역보충 (기본 dry-run, `--dry-run/--no-dry-run`, `--apply`로 적용, `--assume-pack-id`) |
 | `opencrab packs move-nodes` | 단일 SQLite 모드에서 노드 id와 임베딩을 유지해 팩 소속을 이동한다. 기본 동작은 dry run이다. |
 | `opencrab packs reindex-bm25` | BM25 캐시 강제 재구성 |
-| `opencrab packs bm25-index status\|backfill\|verify\|rebuild\|drop` | 영속 노드 BM25 색인 관리([issue-541](./docs/issue-541-db-bm25.md)) |
+| `opencrab packs bm25-index status\|backfill\|verify\|rebuild\|drop` | 영속 노드 BM25 색인 관리. 단일 SQLite는 `rebuild`로, 다섯 파일은 `drop`과 `backfill`로 다시 만든다([issue-541](./docs/issue-541-db-bm25.md)) |
 | `opencrab packs source-fts-orphans` | `doc_sources` 행이 없는 소스 FTS 행을 보고하고 `--apply`로 지움([issue-642](./docs/issue-642-source-fts-lookup.md)) |
 | `opencrab packs repair-registry` | 생성이 끝나지 않은 팩 등록부 행을 판정·해소 (`--older-than`, `--promote`, `--apply`)[^repair] |
 | `opencrab packs repair-anchors` | `ready` 팩이 잃어버린 graph 앵커를 다시 만듦 (`--pack-id`, `--apply`)[^anchors] |

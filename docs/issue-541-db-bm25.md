@@ -241,8 +241,15 @@ pending 행이 남은 동안 N, df, avgdl에는 아직 반영되지 않은 변�
 ### 5.5 rollback
 
 - 검색만 되돌리기: `OPENCRAB_BM25_DB_INDEX=0`으로 서비스를 다시 시작한다. DB는 바뀌지 않는다.
-- 색인 재구성: 서비스를 멈추고 `opencrab packs bm25-index rebuild --yes`를 실행한다. `write.lock`과 쓰기 트랜잭션 하나를 끝까지 쥐고 색인을 지운 뒤 `doc_nodes`에서 다시 채운다. 도중에 끊기면 옛 색인이 남는다. 단일 DB에서는 `drop`과 `backfill`이 보호된 작업 단위 밖의 쓰기로 거부되므로 이 명령을 쓴다(#942).
-- 색인 제거: 서비스를 멈추고 `opencrab packs bm25-index drop --yes`를 실행한다. `--yes`가 없으면 거부한다. 트리거와 색인 객체를 한 트랜잭션에서 지운다. `doc_nodes`와 다른 표는 건드리지 않는다. 이 코드가 다시 열면 객체를 새로 만들고 `backfill`로 시작하므로, 이전 코드로 되돌릴 때 이 명령을 쓴다.
+- 색인 재구성(단일 SQLite 전용, #942): 손상되거나 꺼진 색인을 `opencrab packs bm25-index rebuild --yes`로 고친다.
+  1. 서비스를 멈추고 백업한다. 명령은 백업을 만들지 않는다. 서비스가 켜져 있으면 쓰기가 `WRITE_LOCK_TIMEOUT` 뒤 실패할 수 있고, 색인이 꺼진 채 열린 서비스나 글자 상한이 다른 서비스는 새 색인을 제대로 쓰지 못한다.
+  2. 서비스와 같은 환경에서 실행한다. 새 색인은 실행한 프로세스의 `OPENCRAB_BM25_MAX_NODE_CHARS`로 만든다.
+  3. `status`의 `state`가 `ready`이고 `pending`이 0인지, `verify`가 성공하는지 확인한다. `verify`는 대기 키를 비교에서 빼므로 둘을 함께 본다.
+  4. 서비스를 시작한다.
+- 재구성은 `write.lock`과 쓰기 트랜잭션 하나를 끝까지 쥔다. 지우기 전에 `doc_nodes`의 정의와 보호 표의 안전성(임시 객체의 가림, 예상 밖 트리거, 연쇄 외래 키)을 확인하고, 어긋나면 아무것도 바꾸지 않는다. 커밋 전에 끊기거나 디스크가 모자라면 앞 색인이 남고, 커밋 뒤에는 새 색인이 남는다. 성공을 출력하지 못하고 끝났으면 3번으로 어느 쪽인지 가린다.
+- 재구성의 비용은 색인의 토큰 합(`status`의 `total_len`)에 비례한다. 합성 저장소에서 토큰 100만 개당 재구성 약 3초, `verify` 약 5초, WAL 약 5MB, 임시 파일 약 4MB였다. 실제 문서는 용어가 더 많아 더 클 수 있다. DB가 있는 파일시스템과 임시 디렉터리에 그만큼의 여유를 둔다. 앞 색인이 없었으면 DB 파일도 새 색인만큼 는다. `verify`의 메모리는 문서 수를 따라 는다.
+- 재구성 뒤 첫 보호 쓰기는 노드 색인과 원본 FTS의 인증(4.2.1절)을 한 번씩 다시 만든다. 그 쓰기만 색인 크기에 비례해 느리다.
+- 색인 제거(다섯 파일): 서비스를 멈추고 `opencrab packs bm25-index drop --yes`를 실행한다. `--yes`가 없으면 거부한다. 트리거와 색인 객체를 한 트랜잭션에서 지운다. `doc_nodes`와 다른 표는 건드리지 않는다. 이 코드가 다시 열면 객체를 새로 만들고 `backfill`로 시작하므로, 이전 코드로 되돌릴 때 이 명령을 쓴다. 단일 SQLite는 `drop`과 `backfill`을 거부하고 `rebuild`를 안내한다.
 - 이전 코드로 되돌리고 drop을 하지 않으면 트리거가 남는다. 이전 코드는 색인 표를 읽지 않는다. pending은 이전 코드가 바꾼 서로 다른 키마다 한 행씩 늘어난다. 지운 키도 남으므로 현재 `doc_nodes` 행 수와 무관하게 커질 수 있다. 상한은 그 기간에 바뀐 서로 다른 키의 수다. 그래서 이전 코드로 오래 운영할 계획이면 되돌리기 전에 drop을 한다. drop 없이 다시 이 코드로 올리면 pending 소진이 그 사이 변경을 반영한다. pending이 많으면 그동안 검색은 pending 경고를 내므로, 올린 직후 `backfill` 명령(상태가 `ready`면 pending 소진만 한다)으로 비운다.
 - 원본 유실: 모든 단계가 색인 객체만 쓴다. `doc_nodes`, `doc_sources`, vector, 그래프는 읽기만 한다.
 
@@ -374,7 +381,7 @@ opencrab packs bm25-index status     # 상태, pending 수, 문서 수, 커서
 opencrab packs bm25-index backfill   # 재개 가능한 backfill, 끝나면 ready
 opencrab packs bm25-index verify     # 읽기 전용 정합 확인, 불일치면 0이 아닌 코드
 opencrab packs bm25-index drop --yes # 트리거와 색인 객체 제거(서비스 정지 뒤)
-opencrab packs bm25-index rebuild --yes # 한 트랜잭션에서 지우고 다시 채움(서비스 정지 뒤, 단일 DB도 가능)
+opencrab packs bm25-index rebuild --yes # 한 트랜잭션에서 지우고 다시 채움(서비스 정지 뒤, 단일 SQLite 전용)
 ```
 
 `OPENCRAB_BM25_DB_INDEX=0`은 검색 경로만 기존 메모리 창으로 돌린다.

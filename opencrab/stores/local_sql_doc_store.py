@@ -136,7 +136,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
 
     _dialect = SQLITE
 
-    def __init__(self, db_path: str, *, shared: Any = None) -> None:
+    def __init__(self, db_path: str, *, shared: Any = None, create: bool = True) -> None:
         """
         Replaces: LocalDocStore.__init__(data_dir) / MongoStore.__init__(uri, db_name)
         WHY: receive a file path rather than a directory so the caller controls
@@ -146,7 +146,11 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
              corrupts even reads. A threading.Lock serialises writers so only one
              per-thread connection writes the WAL file at a time (avoids
              SQLITE_BUSY); reads take no lock and run concurrently under WAL.
+        ``create=False`` (#942): 공유 단일 파일을 열기만 한다. 빠진 표와 색인을 만들거나 채우지 않는다.
         """
+        if not create and shared is None:
+            raise ValueError("create=False needs a shared single SQLite file")
+        self._create = create
         self._available = False
         self._fts_ok = False  # SQLite FTS5 키워드 색인 가용 여부(capability)
         self._node_bm25_ok = False  # #541 node BM25 index objects exist
@@ -205,6 +209,12 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
              same three tables/indexes, same statement order, dialect-shared
              with pg_doc_store.py — created in a single transaction for atomicity.
         """
+        if not self._create:
+            conn = self._conn
+            self._fts_ok = self._read_only_fts_ok(conn)
+            self._node_bm25_ok = self._read_only_node_bm25_ok(conn)
+            self._available = True
+            return
         # #691: 결속을 검증한 단일 파일의 스키마가 최신이면 write.lock 없이 끝낸다.
         if self._lock_free_bootstrap():
             logger.info("LocalSQLDocStore initialised at %s", self._db_path)
@@ -739,15 +749,17 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         self._node_bm25_ok = False
 
     def node_bm25_rebuild(self) -> dict[str, Any]:
-        """색인 객체를 지우고 ``doc_nodes``에서 다시 만든다(#942).
+        """단일 DB의 색인 객체를 지우고 ``doc_nodes``에서 다시 만든다(#942).
 
-        한 트랜잭션이므로 도중에 끊기면 옛 색인이 그대로 남는다. 단일 DB에서는 팩 하나의 쓰기가 아니므로
-        ``_tx()`` 대신 작업 단위를 직접 연다. 원본은 읽기만 한다.
+        한 트랜잭션이므로 커밋 전에 끊기면 앞 색인이 그대로 남는다. 팩 하나의 쓰기가 아니므로 ``_tx()``
+        대신 작업 단위를 직접 연다. 원본은 읽기만 한다. 다섯 파일은 ``node_bm25_drop`` 뒤 다시 열어 채운다.
         """
         from opencrab.ontology.bm25 import max_text_chars_setting
 
-        unit = self._tx(immediate=True) if self._shared is None else self._shared.unit_of_work()
-        with self._bootstrap_lock(), unit as conn:
+        if self._shared is None:
+            raise RuntimeError("the node BM25 rebuild needs a single SQLite file")
+        with self._bootstrap_lock(), self._shared.unit_of_work() as conn:
+            self._prepare_node_bm25_rebuild(conn)
             _nbm.drop(conn)
             _nbm.ensure_schema(conn, max_text_chars_setting())
             while _nbm.backfill_step(
@@ -756,6 +768,29 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 pass
         self._node_bm25_ok = True
         return self.node_bm25_status()
+
+    def _prepare_node_bm25_rebuild(self, conn: Any) -> None:
+        """원본 표가 온전하고 색인 표를 지워도 다른 행이 바뀌지 않는지 확인한다. 아니면 예외를 낸다.
+
+        색인 트리거는 옛 정의일 수 있으므로 먼저 지운다. 거부하면 작업 단위가 되돌린다.
+        """
+        from opencrab.stores._single_file import PackWriteRejectedError, _schema_matches
+
+        source = next(ddl for ddl in SQLITE.render_ddl(DOC_STORE_SCHEMA) if ddl.split()[5].strip('"') == "doc_nodes")
+        found = conn.execute(
+            "SELECT sql FROM main.sqlite_master WHERE type='table' AND name='doc_nodes'"
+        ).fetchone()
+        if found is None or not _schema_matches("doc_nodes", "table", found[0], source):
+            raise PackWriteRejectedError("doc_nodes is missing or has an unsupported definition")
+        for name in _nbm.TRIGGERS:
+            owner = conn.execute(
+                "SELECT tbl_name FROM main.sqlite_master WHERE type='trigger' AND name=? COLLATE NOCASE", (name,)
+            ).fetchone()
+            if owner is not None and owner[0].lower() != "doc_nodes":
+                raise PackWriteRejectedError(f"index trigger name is used on another table: {name}")
+            conn.execute(f"DROP TRIGGER IF EXISTS main.{name}")
+        # 임시 객체의 가림, 예상 밖의 트리거, 연쇄 외래 키를 거부한다.
+        self._shared._require_unshadowed_storage(conn)
 
     # ------------------------------------------------------------------
     # Source ingestion — override to keep the FTS5 shadow table in sync
