@@ -67,7 +67,6 @@ _NEVER_CHECKED = (
     {"name": "source_coverage", "reason": "no_manifest"},
     {"name": "vector_presence", "reason": "not_implemented"},
     {"name": "property_values", "reason": "not_implemented"},
-    {"name": "vector_metadata_owner", "reason": "not_implemented"},
     # 증분 적재는 지운 노드와 옛 공간의 등록부 행을 남긴다. 읽기 결과를 바꾸지 않으므로 결함이 아니다.
     {"name": "registry_leftovers", "reason": "normal_after_incremental_load"},
     {"name": "edge_registry", "reason": "not_implemented"},
@@ -92,7 +91,8 @@ class NodeState:
     docs: list[tuple[Owner, str, str]] = field(default_factory=list)
     registry: list[tuple[str, str]] = field(default_factory=list)  # 형, 공간
     has_vector: bool = False
-    vector: Owner = None
+    vector: Owner = None  # 파티션
+    vector_meta: Owner = None  # 메타데이터의 pack_id. 파티션과 다른 벡터는 팩으로 한정한 검색에 나오지 않는다.
     has_source: bool = False
     source: Owner = None
     title_anchor: bool = False  # 제목 백필이 만든 앵커. 문서와 등록부 행을 만들지 않는다.
@@ -115,7 +115,7 @@ def judge(state: NodeState) -> dict[str, set[Owner]]:
             owners = {state.source}
         if state.has_vector and not owners:
             found["vector_orphan"].add(state.vector)
-        elif state.has_vector and state.vector not in owners:
+        elif state.has_vector and (state.vector not in owners or state.vector_meta != state.vector):
             found["vector_owner_differs"].update((*owners, state.vector))
         return dict(found)
 
@@ -136,7 +136,7 @@ def judge(state: NodeState) -> dict[str, set[Owner]]:
         found["registry_type_differs"].add(owner)
     if state.has_source and state.source != owner:
         found["source_owner_differs"].update((owner, state.source))
-    if state.has_vector and state.vector != owner:
+    if state.has_vector and (state.vector != owner or state.vector_meta != owner):
         found["vector_owner_differs"].update((owner, state.vector))
     return dict(found)
 
@@ -177,9 +177,9 @@ def _owner(value: Any) -> Owner:
     return value if isinstance(value, str) and value and value[0] not in "{[" else None
 
 
-def _batches(items: Iterable[Any], size: int = _BATCH) -> Iterator[list[Any]]:
+def _batches(items: Iterable[Any]) -> Iterator[list[Any]]:
     it = iter(items)
-    while batch := list(islice(it, size)):
+    while batch := list(islice(it, _BATCH)):
         yield batch
 
 
@@ -242,10 +242,11 @@ class _Vectors:
     번호다. 지운 행의 번호도 남을 수 있으므로 행 표의 ``chunk_id``가 같은 것만 읽는다.
     """
 
-    def __init__(self, conn: sqlite3.Connection, table: str, partition: str) -> None:
+    def __init__(self, conn: sqlite3.Connection, table: str, partition: str, metadata: str) -> None:
         self.conn = conn
         quoted = table.replace('"', '""')
         self.chunks, self.rowids = f'"{quoted}_chunks"', f'"{quoted}_rowids"'
+        self.auxiliary, self.meta_owner = f'"{quoted}_auxiliary"', SQLITE.json_get_safe(f"a.{metadata}", "pack_id")
         self.partition = partition
         self.owners = {chunk: _owner(owner) for chunk, owner in conn.execute(
             f"SELECT chunk_id, {partition} FROM {self.chunks}")}
@@ -263,10 +264,12 @@ class _Vectors:
                         (json.dumps(batch), chunk)):
                     yield node_id, pack
 
-    def lookup(self, ids: str) -> Iterator[tuple[str, Owner]]:
-        for node_id, chunk in self.conn.execute(
-                f"SELECT id, chunk_id FROM {self.rowids} WHERE {_in('id')}", (ids,)):
-            yield node_id, self.owners.get(chunk)
+    def lookup(self, ids: str) -> Iterator[tuple[str, Owner, Owner]]:
+        """id마다 파티션의 소유 팩과 메타데이터의 소유 팩."""
+        for node_id, chunk, raw in self.conn.execute(
+                f"SELECT r.id, r.chunk_id, {self.meta_owner} FROM {self.rowids} r "
+                f"LEFT JOIN {self.auxiliary} a ON a.rowid = r.rowid WHERE {_in('r.id')}", (ids,)):
+            yield node_id, self.owners.get(chunk), _owner(raw)
 
 
 def _spaces(conn: sqlite3.Connection, table: str) -> str:
@@ -346,8 +349,9 @@ class _Store:
         for source_id, tag, raw in self.sources.lookup(self._source_tag, wanted):
             out[source_id].has_source, out[source_id].source = True, self._source_owner(raw, tag)
         if self.vectors is not None:
-            for node_id, owner in self.vectors.lookup(wanted):
-                out[node_id].has_vector, out[node_id].vector = True, owner
+            for node_id, owner, meta_owner in self.vectors.lookup(wanted):
+                state = out[node_id]
+                state.has_vector, state.vector, state.vector_meta = True, owner, meta_owner
         bare = [node_id for node_id, state in out.items() if state.graph is not None and not state.docs]
         if bare:
             for (node_id,) in self.nodes.conn.execute(
@@ -472,7 +476,7 @@ class _Audit:
         for pack in sorted(used - registered.keys()):
             self.found.add("pack_unregistered", {pack}, pack)
         for pack, status in sorted(registered.items()):
-            if status in ("partial", "creating") and self.pack in (None, pack):
+            if status in ("partial", "creating"):
                 self.found.add(f"pack_{status}", {pack}, pack)
 
     def rows_without_pack(self) -> dict[str, dict[str, int]]:
@@ -565,7 +569,7 @@ def _vectors(conn: sqlite3.Connection, table: str | None) -> tuple[_Vectors | No
     layout = SqliteVecStore._ann_layout(types.SimpleNamespace(_table=table), conn)  # type: ignore[arg-type]
     if layout is None:
         return None, "vector_layout_unknown"
-    return _Vectors(conn, table, layout[0]), None
+    return _Vectors(conn, table, *layout), None
 
 
 @contextlib.contextmanager
