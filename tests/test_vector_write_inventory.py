@@ -228,6 +228,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('scripts/probe_versioned_search.py', 'run', 'vector_sql'): ('0f397de3e1cd973a', 'untouched: writes only its own temporary or synthetic database'),
     ('scripts/probe_versioned_search.py', 'timed', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: writes only its own temporary or synthetic database'),
     ('scripts/probe_versioned_search.py', 'vec_leg', 'vector_sql'): ('9f4ad6eb4fc7dfb8', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/qa/bench_ann_cold_start.py', '_insert', 'vector_method'): ('ef61cbd8e770cd5c', 'untouched: writes only its own temporary or synthetic database'),
+    ('scripts/qa/bench_ann_cold_start.py', 'cmd_writes', 'vector_method'): ('a61677861f50b068', 'untouched: writes only its own temporary or synthetic database'),
     ('scripts/qa/bench_ann_scope.py', 'cmd_build', 'vector_sql'): ('e1ec70d75bc358cd', 'untouched: writes only its own temporary or synthetic database'),
     ('scripts/qa/bench_ann_scope.py', 'cmd_measure', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: writes only its own temporary or synthetic database'),
     ('scripts/qa/bench_ann_scope.py', 'cmd_schema', 'vector_sql'): ('1f89f735ac9c04e0', 'untouched: writes only its own temporary or synthetic database'),

@@ -10,10 +10,10 @@
 - ``build <db> <행 수> [--packs N]``: 팩마다 벡터 덩이가 따로 생기는 DB를 만든다. 기본 팩 수와 행 수의
   비율에서 덩이의 절반쯤이 빈 자리다.
 - ``first <db> <out.json> [--cold] [--hold 초] [--evict]``: 저장소를 열고 첫 질의와 둘째 질의를 잰 뒤 메모리를 적는다.
-  ``--cold``이면 먼저 DB와 행 파일을 페이지 캐시에서 내린다. ``--hold``이면 메모리를 적기 전에 그만큼
+  ``--cold``이면 먼저 DB, WAL과 행 파일을 페이지 캐시에서 내린다. ``--hold``이면 메모리를 적기 전에 그만큼
   기다린다. 두 프로세스를 함께 띄워 나눈 몫(PSS)을 볼 때 쓴다. ``crc_s``는 첫 질의 가운데 행 파일의 CRC를
   확인한 시간이다. ``--evict``이면 메모리를 적은 뒤 커널에 캐시 배열의 회수를 요청하고(``MADV_PAGEOUT``)
-  다음 질의를 잰다. 수정 전 코드의 배열은 swap으로 가고, 행 파일의 배열은 버려진다. Linux 전용이다.
+  다음 질의를 잰다. ``first_query_cpu_s``는 첫 질의의 CPU 시간이다. 수정 전 코드의 배열은 swap으로 가고, 행 파일의 배열은 버려진다. Linux 전용이다.
 - ``writes <db> <out.json>``: 삽입, 덮어쓰기, 삭제 뒤의 첫 질의를 되풀이해 잰다. 끝으로 팩의 3분의 1에 한
   행씩 더한 뒤의 첫 질의를 잰다(``wide_s``). 이 질의가 행 파일을 다시 쓴다. DB를 바꾼다.
 - ``change <db> <행 수> <팩 수>``: 질의 없이 행을 더해, 행 파일이 모르는 쓰기를 남긴다.
@@ -61,11 +61,15 @@ def _packs(store):
 
 
 def _insert(store, first, vectors, packs):
-    sql = store._insert_sql()
-    with store._tx() as conn:
-        for i, (vector, pack) in enumerate(zip(vectors, packs, strict=True), first):
-            meta = {"pack_id": pack, "space": f"sp{i % 6}", "node_id": f"node-{i:07d}", "title": f"title {i}"}
-            conn.execute(sql, store._insert_params(f"id-{i:07d}", f"document text {i}", meta, vector.tolist()))
+    for start in range(0, len(packs), 500):
+        numbered = list(enumerate(packs[start:start + 500], first + start))
+        store.upsert_precomputed(
+            [f"document text {i}" for i, _ in numbered],
+            [{"pack_id": pack, "space": f"sp{i % 6}", "node_id": f"node-{i:07d}", "title": f"title {i}"}
+             for i, pack in numbered],
+            [f"id-{i:07d}" for i, _ in numbered],
+            vectors[start:start + 500].tolist(),
+        )
 
 
 def cmd_build(args):
@@ -78,7 +82,6 @@ def cmd_build(args):
         _insert(store, first, _vectors(rng, size), names[rng.integers(0, args.packs, size)].tolist())
         print(f"inserted {first + size} in {time.perf_counter() - started:.0f}s", flush=True)
     chunks = store._conn.execute(f"SELECT count(*) FROM {store._table}_chunks").fetchone()[0]
-    store._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     store.close()
     print(json.dumps({"rows": args.rows, "packs": args.packs, "chunks": chunks}))
 
@@ -93,7 +96,7 @@ def cmd_change(args):
 
 
 def _drop_page_cache(db):
-    for path in [db, *glob.glob(glob.escape(db) + ".*")]:
+    for path in glob.glob(glob.escape(db) + "*"):
         fd = os.open(path, os.O_RDONLY)
         try:
             os.fsync(fd)
@@ -178,7 +181,9 @@ def cmd_first(args):
     before = _memory()
     crc = _time_crc()
     scope = {"pack_id": {"$in": _packs(store)}}
+    cpu = time.process_time()
     first, answer = _query_seconds(store, "first question", scope)
+    cpu = time.process_time() - cpu
     second, _ = _query_seconds(store, "first question", scope)
     more = [_query_seconds(store, "x" * (20 + i), scope) for i in range(10)]
     time.sleep(args.hold)
@@ -188,7 +193,7 @@ def cmd_first(args):
         evicted["evicted_mb"] = _evict(store._ann_cache)
         evicted["after_evict_s"] = round(_query_seconds(store, "first question", scope)[0], 3)
     _report(
-        args, store, first_query_s=round(first, 3), second_query_s=round(second, 3),
+        args, store, first_query_s=round(first, 3), first_query_cpu_s=round(cpu, 3), load=os.getloadavg()[0], second_query_s=round(second, 3),
         warm_median_s=round(statistics.median(s for s, _ in more), 3), memory_before=before,
         memory=memory, crc_s=round(sum(crc), 3), **evicted, answers=[answer, *(a for _, a in more)],
     )
