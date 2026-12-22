@@ -232,6 +232,25 @@ def _loader_write_unit(shared, sql, principal, pack_name, incarnation, *,
         raise
 
 
+def _start_incarnation(builder, principal, pack_name) -> dict[str, str]:
+    """적재 호출이 시작할 때의 팩 세대. 행마다 부르는 빌더에 그대로 넘길 인자로 준다(#732).
+
+    빌더는 인자가 없으면 행마다 세대를 새로 읽는다. 그러면 도중에 지워지고 같은 이름으로 다시 만들어진 팩에
+    남은 행이 들어간다. 인가와 세대는 한 스냅숏에서 읽는다. 등록되지 않은 팩과 남의 비공개 팩은 같은
+    ``PackNotFoundError``로 끝난다. 단일 SQLite가 아니면 세대가 없으므로 빈 인자를 준다.
+    """
+    stores = [builder._neo4j, builder._mongo, builder._sql]
+    if not is_single_file(*stores):
+        return {}
+    shared = builder._sql.shared_file
+    with shared.read_transaction() as snapshot:
+        authorize(builder._sql, principal, pack_name, snapshot=snapshot)
+        incarnation = shared.pack_incarnation(pack_name, snapshot=snapshot)
+    if incarnation is None:
+        raise RuntimeError("single SQLite loader requires the supported deletion journal schema")
+    return {"_expected_pack_incarnation": incarnation}
+
+
 class NodeIncrementalResult(tuple):
     """Keep the seven-value node loader contract and expose error classes."""
 
@@ -3057,19 +3076,21 @@ def load_nodes(
     builder: OntologyBuilder,
     id_map: dict[str, tuple[str, str]],
 ) -> tuple[int, int, int]:
-    """노드 적재. id_map에 추가. 반환: (ok, skip, err)"""
+    """노드 적재. id_map에 추가. 반환: (ok, skip, err)
+
+    단일 SQLite에서 도중에 팩이 다시 만들어지면 남은 행은 저장되지 않고 err로 센다(#732)."""
     require_live_data("load_nodes")
     ok = skip = err = 0
     grammar_reasons: Counter = Counter()
 
-    _require_bound_principal()
+    started = _start_incarnation(builder, _require_bound_principal(), pack_name)
     for row in iter_jsonl(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
         space, node_type, node_id, props = transform_node(pack_name, row)
         id_map[node_id] = (space, node_type)
 
         try:
             res = builder.add_node(space, node_type, node_id, properties=props,
-                                     pack_id=pack_name, origin="server")
+                                     pack_id=pack_name, origin="server", **started)
             # **영수증을 본다.** `add_node`는 스토어 실패를 예외로 올리지 않고 반환
             # dict에 적는다 — `builder.store_write_failures()`의 docstring이
             # "호출자가 이것을 불러야 실제 성공 여부를 안다"고 명시한다.
@@ -3947,6 +3968,9 @@ def load_edges(
     한 관계로 접는다) 첫 행만 교체 후보다. 뒤 행은 `replace_own=False` 로 보내 종전과 같이
     충돌을 err 로 드러낸다. 이렇게 하지 않으면 두 행이 실행마다 서로를 교체한다.
 
+    단일 SQLite에서 도중에 팩이 지워지고 다시 만들어지면 남은 행은 저장되지 않고 err 로 센다(#732).
+    그 행의 키도 `applied` 에 들어간다.
+
     `counters`는 출력 인자다(`applied`, `reasons`와 같은 관용). 교체한 행 수를
     `counters["replaced"]`에 더한다. 교체 행은 ok 에도 센다(replaced 는 ok 의 부분집합).
     교체가 있으면 요약 한 줄을 출력한다.
@@ -3965,7 +3989,7 @@ def load_edges(
     handled_keys: set[tuple[str, str, str]] = set()
 
     shared_edges = getattr(builder._neo4j, "shared_file", None) is not None
-    _require_bound_principal()
+    started = _start_incarnation(builder, _require_bound_principal(), pack_name)
     for row in iter_jsonl(edges_file):  # shard-aware 논리 스트림
         raw_label = row.get("label") or row.get("relation") or ""
         src_id    = row.get("source_id") or row.get("from_id") or ""
@@ -4023,7 +4047,7 @@ def load_edges(
         try:
             res = builder.add_edge(from_space, src_id, relation, to_space, tgt_id,
                                      properties=props, pack_id=pack_name, origin="server",
-                                     replace_own=replace_own,
+                                     replace_own=replace_own, **started,
                                      **({"_loader_write": True} if shared_edges else {}))
             # **영수증을 본다.** `add_edge`도 `add_node`와 같은 계약이다 — 스토어
             # 실패를 예외로 올리지 않고 반환 dict에 적으므로, 호출자가 이것을 불러야
