@@ -21,7 +21,8 @@ from typing import TYPE_CHECKING, Any
 from opencrab.stores._legacy_data import (
     legacy_data_present,
     refuse_empty_store_files,
-    refuse_unmigrated_data,
+    refuse_empty_vector_table,
+    refuse_unmigrated_graph,
     warn_unread_json_documents,
 )
 
@@ -195,6 +196,7 @@ def make_graph_store(settings: Settings) -> Any:
         with _reserved_single_file(path) as shared:
             return _build_on_single_file(shared, lambda: LocalGraphStore(db_path=path, shared=shared))
     refuse_empty_store_files(settings)
+    refuse_empty_vector_table(settings, make_vector_store)
     if settings.storage_mode == "pg":
         from opencrab.stores.pg_graph_store import PGGraphStore
 
@@ -204,7 +206,7 @@ def make_graph_store(settings: Settings) -> Any:
 
         graph = LocalGraphStore(db_path=os.path.join(settings.local_data_dir, "graph.db"))
     try:
-        refuse_unmigrated_data(settings, graph, make_vector_store)
+        refuse_unmigrated_graph(settings, graph)
     except BaseException:
         graph.close()
         raise

@@ -187,8 +187,8 @@ def test_all_primaries_unhealthy_skips_to_fallback_without_calling() -> None:
 def test_fallback_calls_counted() -> None:
     """폴백 사용을 집계한다.
 
-    2026-08-04 적재에서 primary 가 통째로 오배선돼 1,218건 전량이 CPU 폴백으로
-    갔는데, 신호가 WARNING 로그뿐이라 43분이 지나서야 발견됐다. 호출부가 종료
+    2026-08-04 적재에서 primary 가 통째로 오배선돼 전량이 CPU 폴백으로
+    갔는데, 신호가 WARNING 로그뿐이라 한참 지나서야 발견됐다. 호출부가 종료
     요약에 "몇 배치가 폴백이었나"를 찍을 수 있어야 한다.
     """
     p1 = _MockEF("p1", fail=True)

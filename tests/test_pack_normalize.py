@@ -181,7 +181,7 @@ def test_nested_properties_beat_legacy_top_level():
 
 
 def test_legacy_top_level_custom_fields_are_absorbed():
-    """91만 필드가 라이브에 도달하지 못한 사고의 회귀 검사.
+    """커스텀 필드가 라이브에 도달하지 못한 사고의 회귀 검사.
 
     2026-08-03 이전 생산자는 커스텀 필드를 노드 최상위에 펼쳤고 이 함수는
     중첩 properties 만 읽었다.
@@ -195,7 +195,7 @@ def test_no_struct_key_leaks_into_props(key):
     """구조 키는 흡수 대상이 아니다 — 전 항목을 돈다.
 
     한두 개만 보면 집합에서 다른 하나를 빼도 통과한다. 실제로 그렇게 썼다가
-    `workspace_id` 제거 변이를 생존시켰다(실데이터 238,987건 전건 보유,
+    `workspace_id` 제거 변이를 생존시켰다(실데이터는 전건 보유,
     2026-08-04 적대 검증). degree/label 은 아래 별도 계약으로 props 에 들어가고,
     id/properties 는 흡수 로직의 입력 자체라 이 목록에서 뺀다.
     """
@@ -277,8 +277,8 @@ def test_missing_label_does_not_invent_a_name():
 def test_degree_defaults_from_top_level_then_zero():
     """degree 는 구조 키라 흡수 대상이 아니다 — setdefault 가 유일한 유입 경로다.
 
-    실측(2026-08-04, 128팩 238,987노드): 중첩 보유 35,250 · 최상위만 60,097 ·
-    둘 다 없음 143,640. 즉 20만 노드가 이 한 줄에 의존한다.
+    실측(2026-08-04, 전체 팩): 중첩에 있는 노드는 일부이고 나머지는 최상위에만 있거나
+    둘 다 없다. 즉 대부분의 노드가 이 한 줄에 의존한다.
     """
     _s, _t, _i, props = N.transform_node("p", _node(degree=7))
     assert props["degree"] == 7
@@ -399,7 +399,7 @@ def test_policy_gets_name_and_rule_type():
 
 
 def test_document_format_enum_violation_is_corrected():
-    """실측 19건(n2sf 15 · krmf 3 · aiready 1, 예 'pdf(pdftotext)')."""
+    """실데이터에 enum 밖의 값이 있다(예 'pdf(pdftotext)')."""
     _s, _t, _i, props = N.transform_node(
         "p", _node(space="resource", node_type="Document",
                    properties={"format": "pdf(pdftotext)"}))
@@ -521,8 +521,8 @@ def test_transform_chunk_meta_is_deterministic():
 #
 # 아래는 전부 "이 계층은 값을 **있는 그대로** 옮긴다"는 계약이다. 조용한 정규화(공백 제거,
 # 길이 절단, 유니코드 NFC, 키 정렬, 대소문자 무시)는 하나같이 "개선처럼 보이는 변경"이라
-# 리뷰를 통과하기 쉬운데, 실데이터에는 NFD 라벨 149,286건 · 공백 민감 라벨 2,616건 ·
-# 255자 초과 라벨 86건이 있어 전부 라이브 표시·조회를 바꾼다(2026-08-04 적대 검증 실측).
+# 리뷰를 통과하기 쉬운데, 실데이터에는 NFD 라벨 · 공백 민감 라벨 ·
+# 255자 초과 라벨이 있어 전부 라이브 표시·조회를 바꾼다(2026-08-04 적대 검증 실측).
 # node_id 와 label 은 조회 키라 한 글자만 달라져도 참조가 끊긴다.
 
 def test_label_is_passed_through_without_trimming():
@@ -539,7 +539,7 @@ def test_label_is_not_truncated():
 
 
 def test_label_unicode_form_is_preserved():
-    """NFD(자모 분리) 라벨을 NFC 로 합치면 조회 키가 바뀐다 — 실데이터 149,286건."""
+    """NFD(자모 분리) 라벨을 NFC 로 합치면 조회 키가 바뀐다. 실데이터에 그런 라벨이 있다."""
     nfd = "가".encode().decode()  # 기준
     import unicodedata
     decomposed = unicodedata.normalize("NFD", "가")
@@ -943,8 +943,8 @@ def test_table_content_is_pinned(name):
 # 통과하므로 변경 감지이지 의미 보존 증명이 아니다.
 #
 # 그 틈을 여기서 좁힌다. 다만 **과장하지 않는다** — 판단표의 의미가 옳다는 것을 단위
-# 테스트가 독립적으로 증명할 수는 없다. 그 역할은 호스트 쪽 128 팩 characterization
-# (엣지 779,636 건 재계산)이 한다. 여기서 얻는 것은 세 가지다:
+# 테스트가 독립적으로 증명할 수는 없다. 그 역할은 저장소 밖의 전체 팩 characterization
+# (엣지 전량 재계산)이 한다. 여기서 얻는 것은 세 가지다:
 #   ① 표를 읽지 않고 `resolve_edge` **동작**으로 확인한다 — 표가 그대로여도 조회 논리가
 #      바뀌면 걸린다.
 #   ② 항등(대문자→소문자 정규화) 34 건과 판단 21 건으로 **전수 분할**한다. 키가 새로
@@ -953,9 +953,9 @@ def test_table_content_is_pinned(name):
 #      본다.
 
 # raw 라벨을 소문자로 내린 것과 결과가 **다른** 매핑 = 사람이 내린 판단.
-# 코퍼스 실측(2026-08-05, 팩 128개): CONSTRAINS 1,360건/9팩, HAS_SESSION 659건/5팩,
-# ACHIEVES 495건/44팩, AFFECTS 461건/34팩. Honda GraphRAG 계열 7키(HAS_ASSEMBLY 등)는
-# 현재 코퍼스에 출현 0 이며 graphrag 임포트 경로 전용이다.
+# 코퍼스 실측(2026-08-05): CONSTRAINS, HAS_SESSION, ACHIEVES, AFFECTS 는 여러 팩에 나온다.
+# 외부 GraphRAG 내보내기 계열 7키(HAS_ASSEMBLY 등)는 현재 코퍼스에 출현 0 이며
+# graphrag 임포트 경로 전용이다.
 JUDGMENT_MAPPINGS = {
     "ACHIEVES": "contributes_to",
     "AFFECTS": "optimizes",

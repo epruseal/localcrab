@@ -3,7 +3,7 @@
 설정 검사는 지운 백엔드를 고르는 값을 거부한다. 그 안내를 보고 값만 바꾸면 데이터 폴더의 옛 파일을
 아무도 읽지 않고, 서비스는 0건인 정상 저장소로 보인다. 여기서는 옛 파일이 있고 새 저장소가 비어
 있는 상태만 가린다. 새 저장소에 행이 하나라도 있으면 통과하므로 일부만 옮긴 상태는 가리지 못한다.
-건수 대조는 ``docs/migrations.md`` 8절의 절차가 맡는다.
+건수 대조는 ``docs/migrations.md`` 6절과 8절의 절차가 맡는다.
 """
 
 from __future__ import annotations
@@ -41,6 +41,27 @@ def _chroma_refusal() -> UnmigratedDataError:
     return _refusal("Chroma vectors (chroma/)", "vector", 6)
 
 
+def _present(path: str | Path) -> bool:
+    """``path``가 있으면 참이다. 권한 등으로 확인하지 못한 경로도 있다고 본다."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _connect_read_only(path: str | Path) -> sqlite3.Connection:
+    """SQLite 파일을 만들거나 고치지 않고 연다.
+
+    쓰는 프로세스가 없으면 -wal과 -journal이 없다. 그때 immutable로 열어야 WAL 모드 파일을 읽기만 해도
+    생기는 -shm과 -wal이 남지 않는다.
+    """
+    in_use = any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-journal"))
+    return sqlite3.connect(f"{Path(path).absolute().as_uri()}?{'mode=ro' if in_use else 'immutable=1'}", uri=True)
+
+
 def _chroma_holds_vectors(directory: str) -> bool:
     """로컬 Chroma 폴더에 벡터가 있는지 본다. 읽을 수 없으면 있다고 본다.
 
@@ -48,10 +69,11 @@ def _chroma_holds_vectors(directory: str) -> bool:
     컬렉션마다의 레코드 표이고 추가와 삭제가 바로 반영된다(chromadb 1.5.9 실측).
     """
     catalog = Path(directory, "chroma.sqlite3")
-    if not os.path.lexists(catalog):
-        return False
+    if not _present(catalog):
+        # 끊어진 링크는 아직 붙이지 않은 디스크일 수 있다. 폴더가 빈 것과 다르다.
+        return os.path.islink(directory) and not os.path.exists(directory)
     try:
-        conn = sqlite3.connect(f"{catalog.absolute().as_uri()}?mode=ro", uri=True)
+        conn = _connect_read_only(catalog)
         try:
             return conn.execute("SELECT 1 FROM embeddings LIMIT 1").fetchone() is not None
         finally:
@@ -81,12 +103,12 @@ def _known_empty(path: str, table: str) -> bool:
     """
     if not os.path.lexists(path):
         return True
-    # 쓰는 프로세스가 없으면 -wal이 없다. 그때 immutable로 열어야 읽기만 해도 생기는 -shm이 남지 않는다.
-    mode = "mode=ro" if os.path.lexists(path + "-wal") else "immutable=1"
     try:
-        conn = sqlite3.connect(f"{Path(path).absolute().as_uri()}?{mode}", uri=True)
+        conn = _connect_read_only(path)
         try:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone() is None:
+            # SQLite는 표 이름의 대소문자를 가리지 않는다. 설정과 철자만 다른 표를 없다고 하지 않는다.
+            known = conn.execute("SELECT 1 FROM sqlite_master WHERE name = ? COLLATE NOCASE", (table,))
+            if known.fetchone() is None:
                 return True
             return conn.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone() is None
         finally:
@@ -111,23 +133,31 @@ def refuse_empty_store_files(settings: Settings) -> None:
             raise _chroma_refusal()
 
 
-def refuse_unmigrated_data(settings: Settings, graph: Any, open_vectors: Callable[[Settings], Any]) -> None:
-    """옛 데이터가 있고 새 저장소가 비었으면 ``UnmigratedDataError``를 올린다.
+def refuse_empty_vector_table(settings: Settings, open_vectors: Callable[[Settings], Any]) -> None:
+    """옛 Chroma 벡터가 있고 pgvector 표가 비었으면 거부한다. 로컬 저장소를 열기 전에 부른다.
+
+    ``refuse_unmigrated_graph``와 같이 연결하지 못한 저장소는 비었다고 하지 않는다. sqlite-vec은
+    ``refuse_empty_store_files``가 파일만 읽어 가린다.
+    """
+    if settings.vector_backend_resolved == "sqlite-vec" or not _has_chroma_vectors(settings):
+        return
+    vectors = open_vectors(settings)
+    try:
+        empty = vectors.available and vectors.count() == 0
+    finally:
+        vectors.close()
+    if empty:
+        raise _chroma_refusal()
+
+
+def refuse_unmigrated_graph(settings: Settings, graph: Any) -> None:
+    """옛 Kuzu 그래프가 있고 새 그래프 저장소가 비었으면 거부한다.
 
     연결하지 못한 저장소는 0건이 아니라 모르는 상태이므로 비었다고 판정하지 않는다. 건수를 읽다가 난
-    연결 오류는 그대로 올린다. 옛 데이터가 있는 폴더에서는 확인하지 못한 채 시작하지 않는다. 벡터
-    저장소는 옛 Chroma 벡터가 있을 때만 ``open_vectors``로 잠깐 열어 센다.
+    연결 오류는 그대로 올린다. 옛 데이터가 있는 폴더에서는 확인하지 못한 채 시작하지 않는다.
     """
     if _has_kuzu_graph(settings) and graph.available and graph.count_nodes() == 0:
         raise _kuzu_refusal()
-    if _has_chroma_vectors(settings):
-        vectors = open_vectors(settings)
-        try:
-            empty = vectors.available and vectors.count() == 0
-        finally:
-            vectors.close()
-        if empty:
-            raise _chroma_refusal()
 
 
 def warn_unread_json_documents(settings: Settings, docs: Any) -> None:

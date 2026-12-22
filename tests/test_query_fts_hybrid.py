@@ -22,24 +22,24 @@ def store(tmp_path):
 
 
 def _seed(store):
-    # 다중어(전부 포함) 문서 — oil 팩
+    # 다중어(전부 포함) 문서, fluid-specs-demo-pack
     store.upsert_source(
         "src-oil-m345",
         "JASO M345 two-stroke 2T motorcycle engine oil standard. "
         "Classification FB FC FD detergency smoke lubricity exhaust torque.",
-        {"pack_id": "oil-standards-auto-moto", "node_id": "n-oil-m345"},
+        {"pack_id": "fluid-specs-demo-pack", "node_id": "n-oil-m345"},
     )
-    # 단일어(FC만) 충돌 문서 — moto 팩
+    # 단일어(FC만) 충돌 문서, bike-catalog-democorp
     store.upsert_source(
-        "src-husq-fc",
-        "Husqvarna FC 350 motocross bike specifications.",
-        {"pack_id": "moto-catalog-husqvarna", "node_id": "n-husq-fc"},
+        "src-demo-fc",
+        "Democorp FC 350 motocross bike specifications.",
+        {"pack_id": "bike-catalog-democorp", "node_id": "n-demo-fc"},
     )
     # 한국어 문서
     store.upsert_source(
         "src-ko",
         "JASO MA2 습식클러치 마찰 규격 모터사이클 오일.",
-        {"pack_id": "oil-standards-auto-moto", "node_id": "n-ko"},
+        {"pack_id": "fluid-specs-demo-pack", "node_id": "n-ko"},
     )
 
 
@@ -56,13 +56,13 @@ def test_keyword_multiterm_outranks_single(store):
     _seed(store)
     hits = store.keyword_search(
         "JASO M345 detergency smoke lubricity FB FC",
-        pack_ids=["oil-standards-auto-moto", "moto-catalog-husqvarna"],
+        pack_ids=["fluid-specs-demo-pack", "bike-catalog-democorp"],
         limit=10,
     )
     ids = [h["source_id"] for h in hits]
     assert "src-oil-m345" in ids, "다중어 문서가 검색돼야 함"
-    if "src-husq-fc" in ids:
-        assert ids.index("src-oil-m345") < ids.index("src-husq-fc"), \
+    if "src-demo-fc" in ids:
+        assert ids.index("src-oil-m345") < ids.index("src-demo-fc"), \
             "다중어 문서가 단일어 충돌 문서보다 상위여야 함"
     # 반환 구조
     h0 = hits[0]
@@ -75,7 +75,7 @@ def test_keyword_standard_number(store):
     if not store.supports_keyword:
         pytest.skip("FTS5 unavailable")
     _seed(store)
-    hits = store.keyword_search("M345", pack_ids=["oil-standards-auto-moto"], limit=5)
+    hits = store.keyword_search("M345", pack_ids=["fluid-specs-demo-pack"], limit=5)
     assert any(h["source_id"] == "src-oil-m345" for h in hits)
 
 
@@ -84,11 +84,11 @@ def test_keyword_pack_filter(store):
     if not store.supports_keyword:
         pytest.skip("FTS5 unavailable")
     _seed(store)
-    hits = store.keyword_search("FC", pack_ids=["oil-standards-auto-moto"], limit=10)
+    hits = store.keyword_search("FC", pack_ids=["fluid-specs-demo-pack"], limit=10)
     for h in hits:
-        assert h["metadata"].get("pack_id") == "oil-standards-auto-moto"
-    # moto 팩 문서는 제외
-    assert all(h["source_id"] != "src-husq-fc" for h in hits)
+        assert h["metadata"].get("pack_id") == "fluid-specs-demo-pack"
+    # bike-catalog-democorp 문서는 제외
+    assert all(h["source_id"] != "src-demo-fc" for h in hits)
 
 
 # ── 오류: FTS 특수문자/구문 → 예외 없이 처리 ──
@@ -98,7 +98,7 @@ def test_keyword_special_chars_no_crash(store, q):
         pytest.skip("FTS5 unavailable")
     _seed(store)
     out = store.keyword_search(
-        q, pack_ids=["oil-standards-auto-moto", "moto-catalog-husqvarna"], limit=5
+        q, pack_ids=["fluid-specs-demo-pack", "bike-catalog-democorp"], limit=5
     )  # 예외 발생하면 실패
     assert isinstance(out, list)
 
@@ -108,7 +108,7 @@ def test_keyword_empty_and_nomatch(store):
     if not store.supports_keyword:
         pytest.skip("FTS5 unavailable")
     _seed(store)
-    pack_ids = ["oil-standards-auto-moto", "moto-catalog-husqvarna"]
+    pack_ids = ["fluid-specs-demo-pack", "bike-catalog-democorp"]
     assert store.keyword_search("", pack_ids=pack_ids, limit=5) == []
     assert store.keyword_search("   ", pack_ids=pack_ids, limit=5) == []
     assert store.keyword_search("zzzznonexistenttoken", pack_ids=pack_ids, limit=5) == []
@@ -153,7 +153,7 @@ class _FakeStoreOK:
     supports_keyword = True
     def keyword_search(self, query, pack_ids=None, include_unpackaged=False, limit=20, spaces=None):
         return [{"source_id": "x", "node_id": "x", "text": "JASO M345 ...",
-                 "metadata": {"pack_id": "oil-standards-auto-moto", "node_id": "x"},
+                 "metadata": {"pack_id": "fluid-specs-demo-pack", "node_id": "x"},
                  "score": 1.0}]
 
 
@@ -180,9 +180,9 @@ def test_fts_leg_backend_error_graceful():
 def test_fts_leg_ok_returns_keyword_source():
     hq = _hybrid()
     hq._doc_store = _FakeStoreOK()
-    out = hq._fts_search("JASO M345", None, 10, pack_ids=["oil-standards-auto-moto"])
+    out = hq._fts_search("JASO M345", None, 10, pack_ids=["fluid-specs-demo-pack"])
     assert out and out[0].get("source") == "keyword"
-    assert out[0]["metadata"]["pack_id"] == "oil-standards-auto-moto"
+    assert out[0]["metadata"]["pack_id"] == "fluid-specs-demo-pack"
 
 
 def test_fts_leg_no_doc_store():

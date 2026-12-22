@@ -98,6 +98,27 @@ def test_unmigrated_data_stops_every_server(tmp_path, entry, make, section) -> N
 
 
 @_LEGACY
+@pytest.mark.parametrize("entry", ["stdio", "module"])
+def test_refusal_leaves_no_file_next_to_an_existing_user(tmp_path, entry, make, section) -> None:
+    """사용자가 있으면 사용자 안내를 지나 저장소를 연다. SQL 저장소를 먼저 열면 거부하면서 잠금 파일을 남긴다."""
+    from opencrab.auth import bootstrap_local_user
+    from opencrab.stores.sql_store import SQLStore
+
+    data = tmp_path / "data"
+    data.mkdir()
+    sql = SQLStore(f"sqlite:///{data / 'opencrab.db'}")
+    bootstrap_local_user(sql, issue_token=False)
+    sql.close()
+    (data / "write.lock").unlink(missing_ok=True)
+    make(data)
+    before = _files(data)
+    done = _start(entry, tmp_path)
+    assert done.returncode != 0
+    assert f"docs/migrations.md section {section}" in " ".join(done.stderr.split())
+    assert _files(data) == before
+
+
+@_LEGACY
 @pytest.mark.parametrize("entry", ["init", "stdio", "module"])
 def test_unmigrated_data_is_reported_before_the_user_setup(tmp_path, entry, make, section) -> None:
     """사용자가 없다는 안내를 먼저 하면, 안내대로 init을 실행한 사람이 옛 데이터 옆에 빈 저장소를 만든다."""
