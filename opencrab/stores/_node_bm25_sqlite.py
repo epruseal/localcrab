@@ -377,19 +377,20 @@ def drain(
     _require_format(meta)
     if skip:
         keys: list[tuple[str, str]] = []
-        cur = conn.execute(f"SELECT space, node_id FROM {PENDING}")
+        cur = conn.execute(f"SELECT space, node_id FROM {PENDING} ORDER BY space, node_id")
         try:
             for space, node_id in cur:
-                if (space, node_id) in skip:
-                    continue
-                keys.append((space, node_id))
                 if len(keys) >= max_rows:
                     break
+                if (space, node_id) not in skip:
+                    keys.append((space, node_id))
         finally:
             # Close the read before the reindex writes to the same table.
             cur.close()
     else:
-        keys = conn.execute(f"SELECT space, node_id FROM {PENDING} LIMIT ?", (max_rows,)).fetchall()
+        keys = conn.execute(
+            f"SELECT space, node_id FROM {PENDING} ORDER BY space, node_id LIMIT ?", (max_rows,)
+        ).fetchall()
     for space, node_id in keys:
         _reindex_or_raise(conn, row_to_node, space, node_id, meta)
     return len(keys)

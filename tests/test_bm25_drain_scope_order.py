@@ -149,6 +149,20 @@ def test_the_first_scope_batch_runs_and_the_rest_waits_for_the_next_search(
     assert warnings == []
 
 
+@pytest.mark.parametrize("max_rows", [0, 1, 2, 10])
+def test_drain_takes_keys_in_key_order_outside_the_skip_set(tmp_path, max_rows):
+    store = LocalSQLDocStore(str(tmp_path / "skip.db"))
+    _insert(store, [_row(name, "steel", "pa") for name in ("k-a", "k-b", "k-c", "k-d")])
+    skip = frozenset({("evidence", "k-a"), ("evidence", "k-c")})
+    with store._tx(immediate=True) as conn:
+        done = nbm.drain(conn, store._row_to_node, max_rows, skip=skip)
+    with store._tx() as conn:
+        left = {k for (k,) in conn.execute(f"SELECT node_id FROM {nbm.PENDING}")}
+    taken = ["k-b", "k-d"][: min(max_rows, 2)]
+    assert done == len(taken)
+    assert left == {"k-a", "k-b", "k-c", "k-d"} - set(taken)
+
+
 def test_pending_keys_outside_the_scope_still_drain_through_searches(tmp_path, monkeypatch):
     """Keys of other packs, of no pack and of deleted rows drain while one scope is searched.
 
