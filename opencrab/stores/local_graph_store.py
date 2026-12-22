@@ -355,6 +355,52 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
             self._schema_state = "partial_or_unknown"
             logger.warning("LocalGraphStore init failed: %s", exc)
 
+    # 변경을 시작할 때 엣지 팩 색인을 이미 보았거나 생성에 실패했으면 참이다(#822). 새 객체는 다시 시도한다.
+    _edge_pack_index_settled = False
+
+    def _run_mutation_tx(self, callback: Callable[[GraphTx], Any]) -> Any:
+        """그래프 변경 하나를 실행한다. 엣지 팩 색인이 없으면 같은 쓰기 트랜잭션에서 먼저 만든다(#822).
+
+        이 트랜잭션은 이미 쓰기 잠금을 쥐므로 생성에 따로 잠금이 필요 없다. 읽기만 하는 프로세스는 이
+        DDL을 실행하지 않는다.
+        """
+        def body(tx: GraphTx) -> Any:
+            if not self._edge_pack_index_settled:
+                self._ensure_edge_pack_index(self._conn)
+            return callback(tx)
+
+        return super()._run_mutation_tx(body)
+
+    def _ensure_edge_pack_index(self, conn: sqlite3.Connection) -> None:
+        """열린 쓰기 트랜잭션에서 엣지 팩 색인이 없으면 만든다. 표 크기에 비례하는 시간이 한 번 든다.
+
+        실패는 저장점까지만 되돌리고 호출자의 쓰기를 잇는다. 색인이 없어도 조회 결과는 같다. 손상 JSON
+        행이 있으면 SQLite가 표현식 색인을 만들지 못한다. 디스크 오류처럼 SQLite가 트랜잭션 전체를 이미
+        되돌렸으면 저장점 복구가 예외를 내고, 그 예외는 호출자의 쓰기 실패로 전파된다.
+
+        단일 SQLite에서는 ``schema_version``이 바뀌어 FTS rowid 보호의 인증이 무효가 된다(#918). 다음 FTS
+        쓰기가 색인마다 한 번 전체를 읽어 인증을 다시 만든다.
+        """
+        if self._schema_state != "target":
+            return
+        if conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type='index' AND name=?", (EDGE_PACK_INDEX.name,)
+        ).fetchone() is not None:
+            self._edge_pack_index_settled = True
+            return
+        conn.execute("SAVEPOINT edge_pack_index")
+        try:
+            conn.execute(SQLITE.render_index(EDGE_PACK_INDEX))
+        except Exception as exc:
+            conn.execute("ROLLBACK TO SAVEPOINT edge_pack_index")
+            conn.execute("RELEASE SAVEPOINT edge_pack_index")
+            self._edge_pack_index_settled = True
+            logger.warning(
+                "edge pack index not built (exception=%s); pack edge reads scan the table", type(exc).__name__
+            )
+            return
+        conn.execute("RELEASE SAVEPOINT edge_pack_index")
+
     def _classify_schema(self, conn: sqlite3.Connection) -> str:
         all_objects = conn.execute(
             "SELECT type, name, tbl_name, sql FROM sqlite_master "

@@ -1399,10 +1399,9 @@ def _corrupt_node_properties(store, node_id: str, raw: str = "[1, 2, 3]") -> Non
 
 def _corrupt_edge_properties(store, from_id: str, to_id: str, raw: str = "[1, 2, 3]") -> None:
     """Edge counterpart of ``_corrupt_node_properties`` (see its docstring
-    for why the default is a JSON array, not malformed text). No expression
-    index exists over ``graph_edges.properties`` (only ``idx_edges_from``/
-    ``idx_edges_to``, both plain column indexes), so no DROP INDEX is
-    needed here."""
+    for why the default is a JSON array, not malformed text). The issue #822
+    expression index ``idx_edges_pack`` refuses malformed text, so drop it."""
+    store._conn.execute("DROP INDEX IF EXISTS idx_edges_pack")
     store._conn.execute(
         "UPDATE graph_edges SET properties = :raw WHERE from_id = :fid AND to_id = :tid",
         {"raw": raw, "fid": from_id, "tid": to_id},

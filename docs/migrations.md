@@ -16,6 +16,7 @@
 10. [배포 절차와 editable 설치](#10-배포-절차와-editable-설치)
 11. [판본 쓰기 켜기](#11-판본-쓰기-켜기)
 12. [PostgreSQL 판본 설치와 복원](#12-postgresql-판본-설치와-복원)
+13. [엣지 팩 색인과 옛 코드로 되돌리기](#13-엣지-팩-색인과-옛-코드로-되돌리기)
 
 ## 1. 버전 규칙
 
@@ -80,6 +81,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | docker 모드에서 local 모드 | 외부 서비스의 데이터를 로컬 SQLite로 | 8 |
 | 판본 쓰기 켜기 | 단일 SQLite의 판본 표, 트리거, `packs.member_gen`과 적재 기록 표 | 11 |
 | PostgreSQL 판본 설치와 복원 | 판본 표와 보호 트리거, 등록부 세대 열과 적재 기록 표 | 12 |
+| 엣지 팩 색인과 옛 코드로 되돌리기 | SQLite 그래프 저장소의 선택 색인 하나. 명령 없이 첫 그래프 쓰기가 만든다 | 13 |
 
 모든 절차는 이 틀을 따른다. 틀에 없는 항목은 각 절에서 따로 적는다.
 
@@ -338,3 +340,44 @@ python -m pip install -e <체크아웃 경로> --no-deps
 **해제**: 같은 정비 구간에 `opencrab versions uninstall`로 계획을 확인한다. 계획은 읽기 전용이며 판본 행이 있어도 정상 종료하고 `blocked`에 `version_rows_present`나 `version_history_present`를 낸다. 판본 행과 양의 순번 기록, `version_loader_builds`의 적재 기록이 모두 없을 때만 `opencrab versions uninstall --apply`를 실행한다. 행이나 기록이 남아 있으면 적용이 같은 이름의 오류로 거부한다. 적재 기록 표에 행 보안 정책이나 별도 트리거, 추가 색인이 있으면 `unexpected_object`로 거부한다. 재설치를 위해 `packs.incarnation`, `packs.member_gen`, `pack_incarnation_seq`를 남긴다. 판본 행이나 기록이 있으면 설치 전 백업을 복원한다.
 
 **백업과 복원**: 판본 표가 있는 DB는 검증 명령이 내보낸 스냅숏으로 덤프하고, 복원한 DB는 서비스를 연결하기 전에 기록선 `epoch`를 바꾼다. 명령과 확인 순서는 [docs/live-backup.md의 PostgreSQL 판본 저장소 절](./live-backup.md#postgresql-판본-저장소)에 있다. 쓰기 가능한 사본도 같은 순서를 따른다.
+
+## 13. 엣지 팩 색인과 옛 코드로 되돌리기
+
+그래프 저장소의 색인 `idx_edges_pack`은 팩 하나의 엣지 조회가 표 전체를 훑지 않게 한다(#822). 이관 명령은 없다. 색인이 없는 SQLite 저장소에 처음으로 그래프를 쓰는 호출이 그 쓰기 트랜잭션 안에서 한 번 만든다. 그 호출은 엣지 수에 비례하는 시간만큼 늦어지고, 그동안 다른 쓰기는 기다린다. 저장소를 열거나 읽기만 하는 명령은 만들지 않는다. 색인이 없어도 조회 결과와 쓰기는 같다. 만들지 못하면 `edge pack index not built` 경고를 남기고 원래 쓰기를 잇는다. PostgreSQL 저장소는 이 색인을 받아들이지만 만들지 않는다. PostgreSQL에서는 이 색인이 있으면 엣지 속성을 갱신할 때 정렬 없는 이웃 조회의 순서가 바뀐다.
+
+큰 단일 SQLite 저장소에서는 배포 뒤 첫 적재가 쓰기 잠금을 오래 쥔다. 색인 생성에 더해 FTS rowid 보호의 인증(#918)도 한 번 다시 만들기 때문이다. 색인을 만들면 `schema_version`이 바뀌어 인증이 무효가 된다. 다음 노드 쓰기는 노드 FTS 색인 전체를, 다음 원문 쓰기는 원문 FTS 색인 전체를 읽는다. 한 적재가 노드와 원문을 함께 쓰면 셋이 이어진다. 그 뒤의 적재에는 이 비용이 없다.
+
+- 시점: 쓰기가 한가한 때 배포한다. 따로 할 일은 없다. 뒤이은 적재가 색인과 인증을 만든다. 그동안 다른 쓰기는 `WRITE_LOCK_TIMEOUT`까지 기다린다.
+- 규모 재기: 저장소 사본에서 잰다. 운영 저장소에서 재면 그 쓰기가 비용을 치른다. [백업](./live-backup.md)을 새 폴더에 복원하고 새 코드로 작은 팩을 두 번 적재한다. 첫 적재와 둘째 적재의 시간 차이가 이 비용이다.
+
+색인을 받아들이는 판정이 색인을 만드는 코드보다 먼저 들어갔다. 코드에 색인 이름이 있는지로 가른다.
+
+| 코드 | 확인 | 색인이 있는 저장소 |
+|---|---|---|
+| 만드는 코드 | `_ensure_edge_pack_index`가 있다 | 쓴다. SQLite에 없으면 첫 그래프 쓰기가 만든다 |
+| 받아들이는 코드 | `EDGE_PACK_INDEX`만 있다 | 쓴다. 만들지 않는다 |
+| 옛 코드 | 둘 다 없다 | 새로 열면 읽기만 하고 그래프 쓰기를 거부한다 |
+
+```bash
+grep -rln "_ensure_edge_pack_index\|EDGE_PACK_INDEX" <체크아웃 경로>/opencrab/stores
+```
+
+- 사전 조건: 만드는 코드를 배포하기 전에 저장소를 여는 서비스, 작업자, 타이머와 CLI가 모두 받아들이는 코드 이상이어야 한다.
+- 받아들이는 코드로 되돌리기: 할 일이 없다. 색인을 지우지 않고 프로세스도 한꺼번에 멈출 필요가 없다.
+- 옛 코드로 되돌리기: 저장소를 여는 프로세스를 모두 멈추고, 옛 코드를 시작하기 전에 이 색인만 지운다. 만드는 코드가 하나라도 남아 있으면 다음 그래프 쓰기가 색인을 다시 만든다. 색인이 든 백업을 복원해 옛 코드로 여는 경우도 같다. 먼저 표와 정의를 확인한다. 표가 `graph_edges`이고 식이 `pack_id`인 색인만 지운다.
+
+단일 SQLite는 `SINGLE_SQLITE_FILE`, 다섯 파일 배치는 데이터 디렉터리의 `graph.db`에서 실행한다.
+
+```sql
+SELECT tbl_name, sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_edges_pack';
+DROP INDEX IF EXISTS idx_edges_pack;
+```
+
+PostgreSQL에 이 색인을 직접 만들었다면 그래프 저장소의 스키마 이름(기본 `public`)을 붙여 지운다.
+
+```sql
+SELECT schemaname, tablename, indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_edges_pack';
+DROP INDEX IF EXISTS public.idx_edges_pack;
+```
+
+검증: 옛 코드로 서비스를 시작한 뒤 그래프 쓰기가 성공하는지 확인한다. 재현 명령: `pytest tests/test_issue822_edge_pack_index_build.py tests/test_versions_admin.py -k "822 or old_code"`.

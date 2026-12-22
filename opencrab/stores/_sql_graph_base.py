@@ -296,12 +296,18 @@ GRAPH_STORE_SCHEMA = SchemaSpec(
     ),
 )
 
-# issue #822: pack lookup index on graph_edges. The schema checks accept a
-# database with or without it. This code does not create it.
+# issue #822: pack lookup index on graph_edges. Without it, a read of one
+# pack's edges scans the whole table. The index is optional: every read gives
+# the same rows without it, and the schema checks accept a database with or
+# without it.
 #
-# Code before this check accepts exactly the four indexes above and refuses
-# graph writes to a database that has a fifth one. So the check ships before
-# any code that creates the index.
+# The first graph mutation of ``LocalGraphStore`` builds it. ``PGGraphStore``
+# accepts it but does not build it. There, an index on ``properties`` stops
+# HOT updates, so an edge update would move the edge in an unordered read.
+#
+# Code before the check accepts exactly the four indexes above and refuses
+# graph writes to a database that has a fifth one. Drop the index before such
+# code starts (docs/migrations.md).
 #
 # The index stays out of ``GRAPH_STORE_SCHEMA``: the issue #80 schema
 # fingerprint hashes that spec, and a new entry would invalidate existing

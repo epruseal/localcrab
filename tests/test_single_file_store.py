@@ -3315,6 +3315,8 @@ def test_delete_rejects_invalid_reference_atomically(stores, target, raw):
     docs.upsert_node_doc("concept", "Thing", "n", {})
     conn = shared.connection()
     if target == "edge":
+        # #822: 표현식 색인은 손상 JSON을 거부한다. 색인 없는 DB의 손상 행을 만든다.
+        conn.execute("DROP INDEX IF EXISTS idx_edges_pack")
         conn.execute("UPDATE graph_edges SET properties=?", (raw,))
     else:
         conn.execute("UPDATE doc_nodes SET properties=?", (raw,))
