@@ -1,0 +1,58 @@
+"""SQLite 원문 변경 기록 ``doc_source_changes``의 정의(#955).
+
+원문 FTS의 행 지도는 FTS 행마다 길이와 원문의 팩을 담는다. 지도를 전부 다시 만들지 않으려면 앞 지도 뒤로
+바뀐 행을 빠짐없이 알아야 한다. 트리거가 바뀐 행을 이 표에 적는다. 그래서 다른 프로세스, 옛 코드와 직접
+SQL의 쓰기도 남고, 기록은 원문과 같은 트랜잭션에서 커밋되거나 되돌려진다.
+
+- ``doc_sources``: 행이 생기거나 지워지거나 ``source_id``나 ``metadata``가 달라지면 원문 id를 적는다.
+- ``doc_sources_fts_docsize``: FTS 행이 생기거나 지워지면 FTS rowid를 적는다. FTS5는 행을 쓸 때마다 이 표를
+  함께 쓴다.
+
+표는 최근 ``KEPT``행만 남긴다. 트리거가 한 행을 넣을 때마다 그보다 오래된 행을 지운다. ``tag``는 행마다
+다른 난수다. 같은 ``seq``가 다른 이력에서 다시 쓰였는지 가른다.
+
+이 모듈은 정의만 담는다. 단일 SQLite의 쓰기 검사(``_single_file``)는 정의가 같은 트리거를 받아들인다.
+정의를 바꾸면 앞서 배포한 코드가 새 트리거를 거부하므로, 받아들이는 코드를 먼저 배포한다.
+"""
+
+from __future__ import annotations
+
+from opencrab.stores._source_fts_sqlite import FTS
+
+TABLE = "doc_source_changes"
+KEPT = 16384
+
+TABLE_DDL = (
+    f"CREATE TABLE {TABLE} "
+    "(seq INTEGER PRIMARY KEY, tag INTEGER NOT NULL, fts_rowid INTEGER, source_id TEXT)"
+)
+
+
+def _trigger(name: str, event: str, column: str, *values: str) -> str:
+    """``values``마다 한 행을 적고 오래된 행을 지우는 트리거. 트리거 안의 ``last_insert_rowid()``는
+    방금 넣은 행의 ``seq``이며, 트리거가 끝나면 바깥 값으로 돌아간다."""
+    body = " ".join(
+        f"INSERT INTO {TABLE}(tag, {column}) SELECT random(), {value}; "
+        f"DELETE FROM {TABLE} WHERE seq <= last_insert_rowid() - {KEPT};"
+        for value in values
+    )
+    return f"CREATE TRIGGER {name} AFTER {event} BEGIN {body} END"
+
+
+_SOURCES = "doc_sources"
+_DOCSIZE = f"{FTS}_docsize"
+TRIGGERS: dict[str, str] = {
+    name: _trigger(name, event, column, *values)
+    for name, event, column, *values in (
+        (f"{TABLE}_ai", f"INSERT ON {_SOURCES}", "source_id", "NEW.source_id"),
+        (f"{TABLE}_au",
+         f"UPDATE OF source_id, metadata ON {_SOURCES} "
+         "WHEN NEW.source_id IS NOT OLD.source_id OR NEW.metadata IS NOT OLD.metadata",
+         "source_id", "OLD.source_id WHERE OLD.source_id IS NOT NEW.source_id", "NEW.source_id"),
+        (f"{TABLE}_ad", f"DELETE ON {_SOURCES}", "source_id", "OLD.source_id"),
+        (f"{TABLE}_fts_ai", f"INSERT ON {_DOCSIZE}", "fts_rowid", "NEW.id"),
+        (f"{TABLE}_fts_au", f"UPDATE ON {_DOCSIZE}", "fts_rowid",
+         "OLD.id WHERE OLD.id IS NOT NEW.id", "NEW.id"),
+        (f"{TABLE}_fts_ad", f"DELETE ON {_DOCSIZE}", "fts_rowid", "OLD.id"),
+    )
+}
