@@ -409,9 +409,13 @@ def test_a_disabled_index_points_to_the_rebuild(path, command):
 
 
 def test_verify_of_a_broken_structure_and_a_missing_file_report_errors(path, monkeypatch):
+    # 단일 DB를 만드는 도우미도 노드 하나를 넣는다. 색인이 비면 용어가 있는 문서가 모두 어긋난다.
+    with_terms = sum(bool(nbm.node_terms({"node_id": row[1], "node_type": row[2], "properties": json.loads(row[3])}, None))
+                     for row in _dump(path)["doc_nodes"])
+    assert with_terms > NODES
     _raw(path, *_DAMAGE["emptied_structure"])
     emptied = _run("packs", "bm25-index", "verify")
-    assert emptied.exit_code == 1 and json.loads(emptied.stdout)["mismatched_terms"] == NODES
+    assert emptied.exit_code == 1 and json.loads(emptied.stdout)["mismatched_terms"] == with_terms
     _raw(path, *_DAMAGE["broken_structure"])
     broken = _run("packs", "bm25-index", "verify")
     assert broken.exit_code == 1 and json.loads(broken.stdout)["error"]
