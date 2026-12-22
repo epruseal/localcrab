@@ -6,7 +6,7 @@ legacy rows therefore use this module, never a production data directory or
 an external graph service.
 
 Every mutating helper requires a root below the operating system temporary
-directory and the exact ``.issue80-fixture`` marker.  A
+directory or the pytest base temporary directory, and the exact ``.issue80-fixture`` marker.  A
 ``FixtureMutationCapability`` is a one-use lease; callers can issue another
 lease from the same marker after a completed operation.
 """
@@ -27,8 +27,23 @@ MARKER_CONTENT = "opencrab.issue80.fixture.v1\n"
 GRAPH_DB_NAME = "graph.db"
 
 
+_pytest_basetemp: Path | None = None
+
+
+def trust_pytest_basetemp(basetemp: Path) -> None:
+    """Accept fixture roots below the base temporary directory of this pytest session.
+
+    ``--basetemp`` can point outside ``TMPDIR`` (#548). Pytest owns that directory
+    and empties it on first use in a session, so it never holds production data.
+    """
+    global _pytest_basetemp
+    _pytest_basetemp = basetemp.resolve()
+
+
 def _trusted_temp_roots() -> tuple[Path, ...]:
     roots = {Path(tempfile.gettempdir()).resolve()}
+    if _pytest_basetemp is not None:
+        roots.add(_pytest_basetemp)
     # macOS commonly exposes /var/folders as tempfile.gettempdir() while the
     # workspace runner uses /private/tmp.  Both are OS temporary roots; this
     # explicit second root does not broaden the check to an arbitrary path.

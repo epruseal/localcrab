@@ -590,9 +590,8 @@ def ontology_list_nodes(
     )
     # export_nodes returns [{"props": dict, "labels": [str]}, ...]
     # normalise to a stable shape. The space check below is now redundant
-    # with the backend's own filter (kept as cheap defense-in-depth, same
-    # spirit as _expand()'s redundant pack_set check in
-    # _sql_graph_base.py) rather than load-bearing.
+    # with the backend's own filter (kept as cheap defense-in-depth) rather
+    # than load-bearing.
     nodes: list[dict[str, Any]] = []
     for item in raw:
         props = item.get("props") or {}

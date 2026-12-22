@@ -1252,24 +1252,17 @@ class TestPackCreate:
         billing.on_ingest.assert_called_once_with("default", "test-user", "node-pack")
 
     def test_normal_empty_pack_create_does_not_bill_ingest(self):
-        """#66/#105 review: a pack_create with no nodes/edges/text creates
-        only the anchor node (a separate write, outside _ingest_into_pack) —
-        there is nothing for _ingest_into_pack itself to have ingested, so it
-        must not fire a phantom on_ingest event for zero content.
+        """#114: the graph anchor that pack_create writes for the pack itself
+        is not billable. A pack_create with no nodes, edges or text writes
+        only that anchor, so it must succeed and make no ingest event.
 
-        #170: a real SQLStore is used here too now (previously this test
-        happened to still pass with the default MagicMock sql only because
-        the unconfigured `builder` mock's add_node returns a bare MagicMock,
-        which is not a dict, so the anchor write is treated as unconfirmed,
-        triggers a re-probe, finds nothing, and tries to demote via
-        mark_pack_partial -- which raised TypeError on the mock sql and was
-        silently swallowed by pack_create's own try/except around that call.
-        The billing assertion below never depended on that swallowed
-        exception, but leaving it on a MagicMock sql made this test pass by
-        accident rather than by exercising real registry semantics)."""
+        The anchor write must be confirmed here (``graph: ok``). Without it
+        pack_create returns an error before the ingest, and the billing
+        assertion would pass without reaching the rule."""
         from opencrab.stores.sql_store import SQLStore
 
         builder = MagicMock()
+        builder.add_node.return_value = {"stores": {"graph": "ok"}}
         billing = MagicMock()
         sql = SQLStore("sqlite:///:memory:")
         from tests._pack_fixtures import ensure_test_user
@@ -1280,7 +1273,11 @@ class TestPackCreate:
         ):
             mock_ctx.return_value = _base_ctx(builder=builder, billing=billing, sql=sql)
             mock_list.return_value = {"packs": []}
-            pack_create(title="Empty Pack", pack_id="empty-pack")
+            result = pack_create(title="Empty Pack", pack_id="empty-pack")
+        assert result["status"] == "ok", result
+        assert "error" not in result, result
+        builder.add_node.assert_called_once()
+        assert builder.add_node.call_args.kwargs["pack_anchor"] is True
         billing.on_ingest.assert_not_called()
 
     def test_error_all_writes_failed_does_not_bill_ingest(self):
@@ -1742,8 +1739,8 @@ class TestHarnessPromotionApply:
             "to_space": "resource", "to_id": "ds2",
         }])
         builder = MagicMock()
-        builder.add_node.return_value = {"receipt_id": "r1", "receipt_ts": "t1", "stores": {"sql": "ok"}}
-        builder.add_edge.return_value = {"receipt_id": "r2", "receipt_ts": "t2", "stores": {"sql": "ok"}}
+        builder.add_node.return_value = {"receipt_id": "r1", "receipt_ts": "t1", "stores": {"graph": "ok"}}
+        builder.add_edge.return_value = {"receipt_id": "r2", "receipt_ts": "t2", "stores": {"graph": "ok"}}
         from tests._pack_fixtures import ensure_test_user
 
         sql = SQLStore("sqlite:///:memory:")
@@ -1764,7 +1761,7 @@ class TestHarnessPromotionApply:
         assert result["node_receipts"][0]["node_id"] == "ds1"
         assert result["edge_receipts"][0] == {
             "from_id": "ds1", "relation": "related_to", "to_id": "ds2",
-            "receipt_id": "r2", "receipt_ts": "t2", "stores": {"sql": "ok"},
+            "receipt_id": "r2", "receipt_ts": "t2", "stores": {"graph": "ok"},
         }
 
     def test_normal_bills_harness_apply_event(self):
@@ -1994,8 +1991,9 @@ class TestHarnessPromotionApply:
         # only, never str(exc) ("node write failed"/"edge write failed",
         # the backend messages, must not reach the response).
         assert result["errors"] == [
-            {"node_id": "ds1", "error": "harness_promotion_apply failed (RuntimeError)"},
-            {"edge": "ds1-[related_to]->ds2", "error": "harness_promotion_apply failed (RuntimeError)"},
+            {"node_id": "ds1", "index": 0, "error": "harness_promotion_apply failed (RuntimeError)"},
+            {"edge": "ds1-[related_to]->ds2", "index": 0,
+             "error": "harness_promotion_apply failed (RuntimeError)"},
         ]
         assert result["summary"] == {"nodes_written": 0, "edges_written": 0, "errors": 2}
 
