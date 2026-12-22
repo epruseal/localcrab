@@ -413,7 +413,7 @@ def test_drop_removes_an_index_with_a_broken_fts_structure(tmp_path):
     assert store.node_bm25_verify()["ok"]
 
 
-def _raw(tmp_path, *statements):
+def _alter(tmp_path, *statements):
     conn = sqlite3.connect(tmp_path / "doc.db")
     try:
         for sql in statements:
@@ -431,7 +431,7 @@ def test_drop_never_fires_a_trigger_on_the_shadow_tables(tmp_path, broken):
     store = _store(tmp_path)
     store.upsert_node_doc("evidence", "Note", "k", {"text": "alpha", "pack_id": "a"})
     store.close()
-    before = _raw(
+    before = _alter(
         tmp_path,
         *(f"CREATE TRIGGER other_{event} AFTER {event} ON {nbm.FTS}_{name} "
           "BEGIN UPDATE doc_nodes SET updated_at='changed'; END"
@@ -444,7 +444,7 @@ def test_drop_never_fires_a_trigger_on_the_shadow_tables(tmp_path, broken):
     else:
         store.node_bm25_drop()
     store.close()
-    after = _raw(tmp_path)
+    after = _alter(tmp_path)
     assert after[1] == before[1]
     assert after[0] == before[0] if broken else not [row for row in after[0] if row[1].startswith(nbm.PREFIX)]
 
@@ -460,7 +460,7 @@ def test_drop_works_in_the_defensive_mode(tmp_path):
 def test_drop_of_an_ordinary_table_with_the_fts_name_leaves_nothing(tmp_path):
     store = _store(tmp_path)
     store.close()
-    _raw(tmp_path, f"DROP TABLE {nbm.FTS}", f"CREATE TABLE {nbm.FTS}(value)")
+    _alter(tmp_path, f"DROP TABLE {nbm.FTS}", f"CREATE TABLE {nbm.FTS}(value)")
     assert _drop_and_reopen(tmp_path, LocalSQLDocStore(str(tmp_path / "doc.db"))).supports_node_bm25
 
 

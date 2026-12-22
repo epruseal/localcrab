@@ -305,7 +305,7 @@ def test_control_without_redaction_shows_value(env, site):
     assert injected.secret in _flat(result.output), result.output
 
 
-JSON_SITES = {"repair-anchors-write", "bm25-backfill"}
+JSON_SITES = {"repair-anchors-write", "bm25-backfill", "bm25-verify"}
 
 
 @site_param
