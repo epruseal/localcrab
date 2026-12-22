@@ -329,6 +329,7 @@ def _evidence(rows: _Rows) -> dict[str, Any]:
             "source": state.source, "vector": state.vector, "edges": dict(sorted(rows.edges.items()))}
 
 
+@audit.readable_store()
 def plan(settings: Any, principal: Any, pack: str | None, *, accept: frozenset[str] = frozenset()) -> Plan:
     """고칠 행의 계획을 만든다. 읽기만 한다."""
     # 단일 SQLite 배치가 아니면 bound_store가 unsupported_backend로 거부한다.
