@@ -8,7 +8,7 @@
   2. 문법 정합 게이트의 재구현
   3. 엣지 skip 리포트가 표만 가져다 자체 해석
 게이트가 정본을 재구현하면 게이트 통과가 적재 성공을 뜻하지 않게 된다. 실제로
-`transform_node` 가 커스텀 필드를 못 읽어 91만 필드가 라이브에 도달하지 못한 사고와
+`transform_node` 가 커스텀 필드를 못 읽어 그 필드가 라이브에 도달하지 못한 사고와
 같은 계층 문제다. 해석은 `resolve_node_space_type()` / `resolve_edge()` 하나뿐이다.
 """
 
@@ -38,7 +38,7 @@ _GRAMMAR_NODE_TYPES: frozenset[str] = frozenset(
 #
 # 원본 graphrag/dump 관계 → 9-space 정규화 관계
 REL_MAP: Mapping[str, str] = MappingProxyType({
-    # Honda GraphRAG
+    # 외부 GraphRAG 내보내기 (부품 목록)
     "HAS_ASSEMBLY":        "part_of",       # 반전: Vehicle→Assembly → Assembly part_of Vehicle
     "HAS_PART":            "part_of",       # 반전: Assembly→Part → Part part_of Assembly
     "HAS_PART_NUMBER":     "related_to",    # concept→concept
@@ -46,10 +46,10 @@ REL_MAP: Mapping[str, str] = MappingProxyType({
     "USED_IN_MODEL":       "part_of",
     "INSTANCE_OF":         "subclass_of",
     "USES_CANONICAL_PART": "related_to",
-    # claude/codex 대화팩
+    # 대화 기록 팩
     "HAS_SESSION":         "contains",      # resource/Project → evidence/LogEntry
     "CONTAINS_TURN":       "describes",     # evidence/LogEntry → concept/Topic
-    # krds / krds-enhanced
+    # 디자인 시스템 팩
     "ACHIEVES":            "contributes_to",  # concept→outcome
     "ENABLES":             "contributes_to",  # concept→outcome
     "AFFECTS":             "optimizes",       # lever→outcome
@@ -73,7 +73,7 @@ REL_MAP: Mapping[str, str] = MappingProxyType({
     # claim→evidence 는 반전해서 evidence→claim:supports
     # 나머지(claim→outcome 등)는 아래 기본값 사용
     "SUPPORTS":            "supports",
-    # 공공데이터품질관리
+    # 법령과 지침 팩
     "EVIDENCES":           "contains",        # resource→evidence
     "CITES":               "cites",           # policy→evidence
     "GOVERNS":             "governs",         # subject→claim, subject→policy
@@ -100,7 +100,7 @@ REL_MAP: Mapping[str, str] = MappingProxyType({
     "RAISES":              "raises",
     "LOWERS":              "lowers",
     "RELATED_TO":          "related_to",
-    # 명문장1007
+    # 인용문 팩
     "EXEMPLIFIES":         "exemplifies",     # evidence→concept: exemplifies (supports 아님)
 })
 
@@ -118,68 +118,68 @@ LABEL_SPACE_OVERRIDE: Mapping[tuple[str, str, str], tuple[str, bool]] = MappingP
     ("CONSTRAINS", "policy", "lever"): ("constrains", False),
     # ── SUPPORTS ─────────────────────────────────────────────────────────────
     ("SUPPORTS", "claim",     "evidence"): ("supports",      True),   # 반전 → evidence→claim:supports
-    ("SUPPORTS", "claim",     "outcome"):  ("supports",      False),  # claim→outcome:supports (krds 18건)
+    ("SUPPORTS", "claim",     "outcome"):  ("supports",      False),  # claim→outcome:supports
     ("SUPPORTS", "lever",     "evidence"): ("evidenced_by",  False),
     ("SUPPORTS", "policy",    "evidence"): ("cites",         False),
     ("SUPPORTS", "outcome",   "evidence"): ("evidenced_by",  False),
     ("SUPPORTS", "concept",   "evidence"): ("evidenced_by",  False),
     ("SUPPORTS", "community", "evidence"): ("evidenced_by",  False),
-    ("SUPPORTS", "subject",   "evidence"): ("evidenced_by",  False),  # 공공 18건
-    ("SUPPORTS", "resource",  "evidence"): ("derived_from",  False),  # 공공 6건
+    ("SUPPORTS", "subject",   "evidence"): ("evidenced_by",  False),
+    ("SUPPORTS", "resource",  "evidence"): ("derived_from",  False),
     # ── CITES ─────────────────────────────────────────────────────────────────
-    ("CITES",    "resource",  "evidence"): ("derived_from",  False),  # 공공 33건 (article→evidence)
+    ("CITES",    "resource",  "evidence"): ("derived_from",  False),  # article→evidence
     # ── DEFINES ───────────────────────────────────────────────────────────────
-    ("DEFINES",  "concept",   "concept"):  ("related_to",    False),  # 공공 25건 흡수
+    ("DEFINES",  "concept",   "concept"):  ("related_to",    False),  # 표준 관계로 흡수
     # ── MEASURED_BY ───────────────────────────────────────────────────────────
-    ("MEASURED_BY", "concept", "concept"):  ("related_to",    False),  # 공공 17건 흡수
-    ("MEASURED_BY", "concept", "claim"):    ("measured_by",   False),  # 공공 12건 (grammar 보강)
-    ("MEASURED_BY", "concept", "lever"):    ("measured_by",   False),  # 공공 3건 (grammar 보강)
-    ("MEASURED_BY", "concept", "resource"): ("measured_by",   False),  # 공공 3건 (grammar 보강)
+    ("MEASURED_BY", "concept", "concept"):  ("related_to",    False),  # 표준 관계로 흡수
+    ("MEASURED_BY", "concept", "claim"):    ("measured_by",   False),  # grammar 보강
+    ("MEASURED_BY", "concept", "lever"):    ("measured_by",   False),  # grammar 보강
+    ("MEASURED_BY", "concept", "resource"): ("measured_by",   False),  # grammar 보강
     # ── TARGETS ───────────────────────────────────────────────────────────────
-    ("TARGETS",  "concept",   "outcome"):  ("contributes_to", False),  # 공공 6건 흡수
+    ("TARGETS",  "concept",   "outcome"):  ("contributes_to", False),  # 표준 관계로 흡수
     # ── GOVERNS ───────────────────────────────────────────────────────────────
-    ("GOVERNS",  "concept",   "policy"):   ("governs",       False),  # 공공 33건 (grammar 신규)
-    ("GOVERNS",  "concept",   "resource"): ("governs",       False),  # 공공 8건 (grammar 보강)
+    ("GOVERNS",  "concept",   "policy"):   ("governs",       False),  # grammar 신규
+    ("GOVERNS",  "concept",   "resource"): ("governs",       False),  # grammar 보강
     # ── HAS_DOMAIN ────────────────────────────────────────────────────────────
-    ("HAS_DOMAIN", "policy",  "concept"):  ("scopes",        False),  # 공공 4건 (grammar 신규)
+    ("HAS_DOMAIN", "policy",  "concept"):  ("scopes",        False),  # grammar 신규
     # ── CITES ─────────────────────────────────────────────────────────────────
-    ("CITES",      "resource", "resource"): ("cites",        False),  # 공공 5건 Law→LawText
+    ("CITES",      "resource", "resource"): ("cites",        False),  # Law→LawText
     # ── EVIDENCED_BY ──────────────────────────────────────────────────────────
     ("EVIDENCED_BY", "resource", "evidence"): ("contains",   False),  # resource→evidence: contains
-    ("EVIDENCED_BY", "claim",    "evidence"): ("supports",   True),   # 반전 → evidence→claim:supports (24건)
+    ("EVIDENCED_BY", "claim",    "evidence"): ("supports",   True),   # 반전 → evidence→claim:supports
     # ── SCOPES ────────────────────────────────────────────────────────────────
     ("SCOPES",       "policy",   "resource"): ("classifies", False),  # policy→resource: classifies (scopes 없음)
-    # ── openclaw 대화 아카이브 팩 (2026-07-05, 54k 전체팩 적재용) ────────────────
-    # supported_by(claim→evidence)는 evidence_for의 역방향 중복이라 의도적 미매핑(skip) — 53,834건 중복 방지
-    ("ORGANIZES",    "concept",  "evidence"): ("evidenced_by", False),  # 세션조직 concept→turn evidence (53,834건)
+    # ── 대화 아카이브 팩 (2026-07-05) ────────────────
+    # supported_by(claim→evidence)는 evidence_for의 역방향 중복이라 의도적 미매핑(skip). 같은 근거의 중복 적재를 막는다
+    ("ORGANIZES",    "concept",  "evidence"): ("evidenced_by", False),  # 세션조직 concept→turn evidence
     ("ORGANIZES",    "resource", "resource"): ("cites",        False),  # 세션→세션 조직
-    ("PRODUCED",     "subject",  "evidence"): ("evidenced_by", False),  # 발화 주체→evidence (53,834건)
-    ("HAS_EVIDENCE", "resource", "evidence"): ("contains",     False),  # 세션문서→turn (53,834건)
-    ("EVIDENCE_FOR", "evidence", "claim"):    ("supports",     False),  # turn→claim (53,834건)
+    ("PRODUCED",     "subject",  "evidence"): ("evidenced_by", False),  # 발화 주체→evidence
+    ("HAS_EVIDENCE", "resource", "evidence"): ("contains",     False),  # 세션문서→turn
+    ("EVIDENCE_FOR", "evidence", "claim"):    ("supports",     False),  # turn→claim
     ("HAS_CLAIM",    "resource", "claim"):    ("states",       False),  # 세션문서→claim
-    ("CONSTRAINS",   "policy",   "resource"): ("restricts",    False),  # 정책→세션 제약 (366건)
-    ("ORGANIZES",    "concept",  "resource"): ("governs",      False),  # 세션조직 concept→세션문서 (275건)
-    ("ABOUT",        "resource", "concept"):  ("mentions",     False),  # 세션문서→주제 concept (275건)
-    ("SUPPORTS_OUTCOME", "claim", "outcome"): ("supports",     False),  # claim→성과 (275건, 07-06 회수)
-    ("MENTIONS_MODEL", "resource", "concept"): ("mentions",    False),  # 세션→모델 concept (236건, 07-06 회수)
-    # (미매핑 의도적 skip: claim→evidence supported_by 53,834=evidence_for 중복,
-    #  concept→claim organizes 275·community→resource has_session 275=grammar 쌍 부재)
-    # ── 전자정부사업관리 ────────────────────────────────────────────────────────
-    ("CONTAINS",     "policy",   "evidence"): ("cites",      False),  # policy→evidence: cites (379건)
-    ("MENTIONS",     "resource", "resource"): ("cites",      False),  # resource→resource: cites (75건)
-    ("CONTAINS",     "resource", "resource"): ("cites",      False),  # resource→resource: cites (15건)
-    ("DESCRIBES",    "resource", "concept"):  ("mentions",   False),  # resource→concept: mentions (15건)
-    ("EVIDENCED_BY", "concept",  "resource"): ("measured_by",False),  # concept→resource: measured_by (6건)
-    ("CITES",        "policy",   "resource"): ("classifies", False),  # policy→resource: classifies (5건)
-    ("REQUIRES_APPROVAL","policy","subject"): ("requires_approval", False),  # policy→subject: requires_approval (6건)
-    ("PREDICTS",     "concept",  "outcome"):  ("predicts",   False),  # concept→outcome: predicts (3건)
-    ("AFFECTS",      "lever",    "concept"):  ("affects",    False),  # lever→concept: affects (3건)
-    ("CONSTRAINS",   "concept",  "outcome"):  ("constrains", False),  # concept→outcome: constrains (1건)
-    ("PART_OF",      "resource", "concept"):  ("mentions",   False),  # resource→concept: mentions (1건)
+    ("CONSTRAINS",   "policy",   "resource"): ("restricts",    False),  # 정책→세션 제약
+    ("ORGANIZES",    "concept",  "resource"): ("governs",      False),  # 세션조직 concept→세션문서
+    ("ABOUT",        "resource", "concept"):  ("mentions",     False),  # 세션문서→주제 concept
+    ("SUPPORTS_OUTCOME", "claim", "outcome"): ("supports",     False),  # claim→성과 (2026-07-06 회수)
+    ("MENTIONS_MODEL", "resource", "concept"): ("mentions",    False),  # 세션→모델 concept (2026-07-06 회수)
+    # (미매핑 의도적 skip: claim→evidence supported_by=evidence_for 중복,
+    #  concept→claim organizes·community→resource has_session=grammar 쌍 부재)
+    # ── 행정 문서 팩 ────────────────────────────────────────────────────────
+    ("CONTAINS",     "policy",   "evidence"): ("cites",      False),  # policy→evidence: cites
+    ("MENTIONS",     "resource", "resource"): ("cites",      False),  # resource→resource: cites
+    ("CONTAINS",     "resource", "resource"): ("cites",      False),  # resource→resource: cites
+    ("DESCRIBES",    "resource", "concept"):  ("mentions",   False),  # resource→concept: mentions
+    ("EVIDENCED_BY", "concept",  "resource"): ("measured_by",False),  # concept→resource: measured_by
+    ("CITES",        "policy",   "resource"): ("classifies", False),  # policy→resource: classifies
+    ("REQUIRES_APPROVAL","policy","subject"): ("requires_approval", False),  # policy→subject: requires_approval
+    ("PREDICTS",     "concept",  "outcome"):  ("predicts",   False),  # concept→outcome: predicts
+    ("AFFECTS",      "lever",    "concept"):  ("affects",    False),  # lever→concept: affects
+    ("CONSTRAINS",   "concept",  "outcome"):  ("constrains", False),  # concept→outcome: constrains
+    ("PART_OF",      "resource", "concept"):  ("mentions",   False),  # resource→concept: mentions
     # AdminRule/Guideline → resource/Document 전환 후 처리
-    ("DEFINES",      "resource", "resource"): ("cites",      False),  # resource→resource: cites (AdminRule→Guideline 5건)
-    ("COMPLIES_WITH","claim",    "resource"): ("states",     True),   # 반전 → resource→claim:states (8건)
-    ("SCOPES",       "resource", "concept"):  ("mentions",   False),  # resource→concept: mentions (6건)
+    ("DEFINES",      "resource", "resource"): ("cites",      False),  # resource→resource: cites (AdminRule→Guideline)
+    ("COMPLIES_WITH","claim",    "resource"): ("states",     True),   # 반전 → resource→claim:states
+    ("SCOPES",       "resource", "concept"):  ("mentions",   False),  # resource→concept: mentions
 })
 
 def flatten_props(d: dict) -> dict:
@@ -290,7 +290,7 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
 
     # 레거시 호환: 2026-08-03 이전 생산자는 커스텀 필드를 노드 최상위에 펼쳤고
     # 이 함수가 중첩 "properties"만 읽어 그 필드들이 라이브에 하나도 실리지 않았다
-    # (약 120개 팩, 실측 확인). 재빌드 없이 회수하려면 최상위도 흡수해야 한다.
+    # (실측 확인). 재빌드 없이 회수하려면 최상위도 흡수해야 한다.
     # 중첩 값이 우선한다 — 정본 위치가 중첩이기 때문이다(schema.absorb_legacy_top_level 정본,
     # cloud.py 도 같은 함수를 쓴다 — 22c82c6). flatten_props 는 값 단위 변환(nested
     # dict/list/None → 스칼라)이라 흡수 전/후 어느 시점에 적용해도 최종 승자 값은 같다.
@@ -318,9 +318,9 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
     # (현재 데이터에는 최상위 statement 0건이라 미발현, 2026-08-04 검증 지적).
     if node_type in ("Claim", "CollectionCompleteness", "Covariate") and not _nested_only.get("statement"):
         # 폴백 소스는 _nested_only(정본 위치)만 본다. 레거시 최상위 흡수분을 여기 끌어들이면
-        # 이미 적재된 Claim 2,039건(59팩)의 statement가 조용히 바뀐다. 실측 확인 결과 그 변화가
-        # 개선이 아니었다: label "명확하고 구체적인 지시가 출력 품질을 높인다"가
-        # description "모호성 제거."로 대체되는 식으로 완결 문장이 단편으로 퇴화한다.
+        # 이미 적재된 Claim의 statement가 여러 팩에서 조용히 바뀐다. 실측 확인 결과 그 변화가
+        # 개선이 아니었다: 완결 문장인 label이 짧은 명사구인 description으로 대체되는
+        # 식으로 완결 문장이 단편으로 퇴화한다.
         # 흡수는 없던 필드를 회수하는 것이지 기존 라이브 값을 바꾸는 것이 아니다.
         props["statement"] = (_nested_only.get("text") or _nested_only.get("description")
                               or label)
@@ -339,7 +339,7 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
         # User 스키마는 name/email/role 을 모두 required 로 잡는데 팩 소스의
         # 저자 노드에는 이메일이 없다. 채우지 않으면 add_node 가 ValueError 를
         # 던지고 load_nodes 가 skip 으로 삼켜, 그 저자에게 달린 엣지만 남아
-        # 영구 dangling 이 된다(2026-07-29 실측: 저자 4명 누락 -> 엣지 11,833건).
+        # 영구 dangling 이 된다(2026-07-29 실측: 저자 몇 명의 누락이 많은 dangling 엣지로 번졌다).
         # .invalid 는 RFC 2606 이 "절대 resolve 되지 않는다"고 예약한 TLD 라
         # 합성값임이 자명하고 실제 주소와 충돌하지 않는다.
         if not props.get("email"):
@@ -349,14 +349,9 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
     # enum 도 검사한다. 위반값이 들어가면 add_node 가 ValueError → load_nodes 가
     # skip 으로 삼켜버린다(log.debug 라 사유가 보이지 않음).
     #
-    # 실측 범위 주의 — 이 함수는 550행에서 row["properties"] 하위만 읽는다:
-    #   · User.role   4건: naeil-blog 등 properties 에 실재 → **이 경로에서 교정됨**
-    #   · Document.format 19건(n2sf 15 · krmf 3 · aiready 1, 예 'pdf(pdftotext)'):
-    #     해당 팩들은 properties 키 자체가 없고 format 이 top-level 이라
-    #     여기까지 도달하지 않는다. 즉 아래 Document 분기는 이 파일에서는
-    #     **현재 사문(방어용)** 이며, top-level 을 props 로 승격하는 로더
-    #     (VM106 cnontograph 의 import_pack_zip.py)에서 실제로 발동한다.
-    #     2026-07-29 VM 적재 로그 실측: krmf 3 · n2sf 15 · aiready 1.
+    # 교정 범위. 정본 위치인 중첩 properties 에 위반값이 있으면 이 경로가 교정한다.
+    # 레거시 팩의 최상위 값도 위의 흡수를 거쳐 props 에 들어오므로 같이 교정된다
+    # (Document.format 의 예: 'pdf(pdftotext)').
     #
     # 원값은 <field>_original 로 보존한다. 대체값은 스키마 default(plain) 및
     # 최소권한 원칙(viewer)을 따른다. CollectionCompleteness.status 는 위에서 처리.
@@ -373,7 +368,7 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
         props["role"] = "viewer"
     # label→name 일반화(2026-07-22): 팩 소스의 label은 top-level 필드라 여기서
     # props에 보존하지 않으면 라이브에서 표시이름이 완전 유실된다
-    # (실측: Concept 6,142/6,196·Topic 545 전건 name 부재). UUID 오염 방지를
+    # (실측: Concept 대부분과 Topic 전건에 name 이 없었다). UUID 오염 방지를
     # 위해 실제 label 보유 행에만 주입. Concept 등은 타입 스키마가 없어
     # unknown 필드 제약도 없음(validate_node_properties는 required·enum만 검사).
     if row.get("label"):

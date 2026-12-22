@@ -100,7 +100,7 @@ class TestOutRoot:
 
 class TestNode:
     def test_props_go_into_nested_properties(self, pack):
-        """91만 필드 사고의 회귀 검사 — 최상위로 펼치면 적재기가 통째로 못 읽었다."""
+        """커스텀 필드 유실 사고의 회귀 검사 — 최상위로 펼치면 적재기가 통째로 못 읽었다."""
         pack.node("n1", "L", "Concept", "concept", {"mst": "268103"})
         rec = pack.nodes[0]
         assert rec["properties"] == {"mst": "268103"}
@@ -549,7 +549,7 @@ class TestValidateRemapHazard:
 
 
 class TestStrayTopLevelAlwaysBlocks:
-    """**91만 필드 사고의 재발 방지 불변식.** 적대 검증에서 이 축이 무보호였다.
+    """**커스텀 필드 유실 사고의 재발 방지 불변식.** 적대 검증에서 이 축이 무보호였다.
 
     `build.py` 의 stray 검사는 `errors.append(msg)` 를 **strict 와 무관하게** 한다.
     그것을 `if strict:` 로 되돌려도 기존 테스트 96건이 전부 통과했다(변이 V7 생존).
@@ -603,9 +603,8 @@ class TestTraceabilityRetarget:
 
         적대 검증에서 `self._ev_of[tgt][0]` 을 `[-1]` 로 바꿔도 116건이 전부 통과했다.
         위 테스트가 evidence 1건짜리라 첫/끝을 구분하지 못했기 때문이다. 실팩에서
-        resource 하나에 evidence 가 여러 건 달리는 것은 정상이고(egov-audit 최대 43,
-        n2sf 최대 52, msk-imaging 최대 26), "리타겟된 근거가 어느 것인가"는 팩 의미에
-        직결된다.
+        resource 하나에 evidence 가 여러 건 달리는 것은 정상이고, "리타겟된 근거가
+        어느 것인가"는 팩 의미에 직결된다.
         """
         doc = pack.resource("d", "문서")
         # **등록순과 사전순을 일부러 어긋나게** 둔다. `ev-a/b/c` 순으로 넣으면
@@ -758,7 +757,7 @@ class TestRecordStructureMatchesTheSchema:
     노드는 `validate()` 의 stray 검사가 지키지만 **엣지·청크에는 같은 검사가 없다.**
     전면 스윕에서 `'source_id'`·`'document_id'`·`'char_start'` 같은 키 이름을 빈
     문자열로 바꾼 변이가 전부 생존했다(2026-08-05). 키 하나가 바뀌면 적재기가 그
-    필드를 통째로 못 읽는데, 그게 정확히 91만 필드 사고의 형태다.
+    필드를 통째로 못 읽는데, 그게 정확히 커스텀 필드 유실 사고의 형태다.
 
     schema 의 집합을 그대로 기대값으로 쓴다 — 여기 값을 따로 적으면 계약이 또 이중화된다.
     """
@@ -1264,8 +1263,8 @@ class TestDefaults:
 
     적대 검증이 `source_type='reference-public'` 를 `'reference-private'` 로 바꿨는데
     57 건이 전부 통과했다(2026-08-05). 기존 검사가 override 경로만 봤기 때문이다.
-    실측: 호스트 리포의 `Pack()` 대입 60 건 중 `source_type` 을 명시하는 것은 22 건
-    뿐이고 **38 건이 이 기본값에 의존**한다. 이 값은 노드·청크의 최상위 필드로 그대로
+    실측: 저장소 밖 빌더의 `Pack()` 대입 가운데 `source_type` 을 명시하는 것은 일부
+    뿐이고 **나머지는 이 기본값에 의존**한다. 이 값은 노드·청크의 최상위 필드로 그대로
     라이브에 실린다.
     """
 

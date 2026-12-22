@@ -190,7 +190,7 @@ class ShardedAppender:
     마지막 물리 파일에 이어 쓰고, 상한 초과 시 롤오버한다:
     현재 파일이 base형이면 base → {stem}.00{suffix} rename(기존 바이트 무변경) 후
     다음 번호 shard를 새로 연다. 기존 내용을 재분할하지 않으므로
-    poolpcon-talk '전량 재빌드 금지' 제약과 정합.
+    외부 증분 데이터의 '전량 재빌드 금지' 제약과 정합.
     """
 
     def __init__(self, path: Path | str, limit: int = None):
