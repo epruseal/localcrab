@@ -4,19 +4,20 @@ Covers:
   - unavailable store -> CountResult(status="unavailable")
   - timeout exception (by type name) -> status="timeout"
   - Generic exception -> status="error" with the type name as detail (#895)
-  - top-level owner_id only -> matched
-  - nested properties.owner_id only -> matched (backward compatible)
+
+The counted rows are in tests/test_issue960_usage_counts.py.
 """
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+import pytest  # noqa: E402
 
 from apps.api.main import (  # noqa: E402
     CountResult,
@@ -32,39 +33,18 @@ from apps.api.main import (  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
-class _FakeListDocs:
-    """Doc store double: exposes list_nodes / list_sources / get_audit_log."""
+class _RaisingDocs:
+    """Document store double: every count fails with the given exception."""
 
     available = True
 
-    def __init__(
-        self,
-        *,
-        nodes: list[dict[str, Any]] | None = None,
-        sources: list[dict[str, Any]] | None = None,
-        audit: list[dict[str, Any]] | None = None,
-        raises: BaseException | None = None,
-    ) -> None:
-        self._raises = raises
-        self._nodes = nodes or []
-        self._sources = sources or []
-        self._audit = audit or []
+    def __init__(self, exc: BaseException) -> None:
+        self._exc = exc
 
-    def list_nodes(self) -> list[dict[str, Any]]:
-        self._maybe_raise()
-        return self._nodes
+    def _raise(self, *_args: str) -> int:
+        raise self._exc
 
-    def list_sources(self) -> list[dict[str, Any]]:
-        self._maybe_raise()
-        return self._sources
-
-    def get_audit_log(self, limit: int = 500) -> list[dict[str, Any]]:
-        self._maybe_raise()
-        return self._audit[:limit]
-
-    def _maybe_raise(self) -> None:
-        if self._raises is not None:
-            raise self._raises
+    count_nodes_by_owner = count_sources_by_user = count_audit_events = _raise
 
 
 class _UnavailableDocs:
@@ -72,83 +52,24 @@ class _UnavailableDocs:
 
 
 # ---------------------------------------------------------------------------
-# _count_user_nodes
+# _count_user_nodes, _count_user_sources, _count_user_queries
 # ---------------------------------------------------------------------------
 
-
-def test_count_user_nodes_unavailable():
-    result = _count_user_nodes(_UnavailableDocs(), "u1")
-    assert result == CountResult(value=0, status="unavailable")
+_COUNTS = pytest.mark.parametrize("count", [_count_user_nodes, _count_user_sources, _count_user_queries])
 
 
-def test_count_user_nodes_timeout():
-    docs = _FakeListDocs(raises=TimeoutError("too slow"))
-    result = _count_user_nodes(docs, "u1")
-    assert result.status == "timeout"
-    assert result.value == 0
+@_COUNTS
+def test_a_count_without_a_store_is_unavailable(count):
+    assert count(_UnavailableDocs(), "u1") == CountResult(value=0, status="unavailable")
+
+
+@_COUNTS
+@pytest.mark.parametrize(("exc", "status"), [
+    (TimeoutError("too slow"), "timeout"), (RuntimeError("boom"), "error"), (TypeError("boom"), "error"),
+])
+def test_a_failed_count_has_the_type_name_only(count, exc, status):
     # #895: detail carries the exception type name only, never its message.
-    assert result.detail == "TimeoutError"
-
-
-def test_count_user_nodes_generic_error():
-    docs = _FakeListDocs(raises=RuntimeError("boom"))
-    result = _count_user_nodes(docs, "u1")
-    assert result.status == "error"
-    assert result.detail == "RuntimeError"
-
-
-def test_count_user_nodes_top_level_only_iter():
-    docs = _FakeListDocs(
-        nodes=[
-            {"owner_id": "u1", "properties": {}},
-            {"owner_id": "u2", "properties": {}},
-            {"properties": {}},
-        ]
-    )
-    result = _count_user_nodes(docs, "u1")
-    assert result == CountResult(value=1, status="ok")
-
-
-def test_count_user_nodes_nested_only_iter():
-    docs = _FakeListDocs(
-        nodes=[
-            {"properties": {"owner_id": "u1"}},
-            {"properties": {"owner_id": "u2"}},
-            {"properties": {"owner_id": "u1"}},
-        ]
-    )
-    result = _count_user_nodes(docs, "u1")
-    assert result == CountResult(value=2, status="ok")
-
-
-# ---------------------------------------------------------------------------
-# _count_user_sources
-# ---------------------------------------------------------------------------
-
-
-def test_count_user_sources_top_level_or_nested_iter():
-    docs = _FakeListDocs(
-        sources=[
-            {"user_id": "u1"},                       # top-level only
-            {"metadata": {"user_id": "u1"}},          # nested only
-            {"user_id": "u2"},
-            {"metadata": {"user_id": "u3"}},
-            {"user_id": "u1", "metadata": {"user_id": "u1"}},  # both
-        ]
-    )
-    result = _count_user_sources(docs, "u1")
-    assert result == CountResult(value=3, status="ok")
-
-
-def test_count_user_sources_timeout():
-    docs = _FakeListDocs(raises=TimeoutError("slow"))
-    result = _count_user_sources(docs, "u1")
-    assert result.status == "timeout"
-
-
-# ---------------------------------------------------------------------------
-# _count_user_queries
-# ---------------------------------------------------------------------------
+    assert count(_RaisingDocs(exc), "u1") == CountResult(value=0, status=status, detail=type(exc).__name__)
 
 
 def test_count_user_queries_and_recent_activity_read_real_audit_rows(tmp_path):

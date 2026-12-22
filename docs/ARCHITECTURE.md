@@ -18,6 +18,7 @@
 14. [판본 저장 구조와 켜짐 판정 (#839~#882)](#14-판본-저장-구조와-켜짐-판정-839882)
 15. [REST 쓰기의 상태 코드 (#927, #948, #952)](#15-rest-쓰기의-상태-코드-927-948-952)
 16. [REST 요청 본문의 입력 오류 (#644, #678)](#16-rest-요청-본문의-입력-오류-644-678)
+17. [REST 사용량 집계 (#960)](#17-rest-사용량-집계-960)
 
 ---
 
@@ -1269,4 +1270,29 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 ```bash
 .venv/bin/pytest tests/test_issue644_rest_request_input.py -q
+```
+
+## 17. REST 사용량 집계 (#960)
+
+`GET /api/usage`, `POST /api/ingest` 응답의 `usage`와 무료 등급의 원문 수 제한은 문서 저장소의 모든 행에서
+사용자의 행을 센다. SQL이 사용자 조건으로 세므로 다른 사용자의 행 수와 무관하다.
+
+| 값 | 세는 행 |
+|---|---|
+| `nodes` | `doc_nodes`에서 `properties.owner_id`가 사용자인 행 |
+| `sources`, `vectors` | `doc_sources`에서 `metadata.user_id`가 사용자인 행 |
+| `queries` | `audit_log`에서 `subject_id`가 사용자이고 `event_type`이 `query`인 행 |
+| `recent_activity` | 같은 사용자의 감사 기록 가운데 최신 여덟 건 |
+
+- 소유자 값이 JSON 문자열로 저장된 행만 센다. 소유자가 없는 행(판본의 개정본 등)은 어느 사용자에게도
+  속하지 않는다. 팩의 소유자로 추정하지 않는다.
+- 저장소를 쓸 수 없거나 세지 못하면 값은 0이고 `status`가 이유를 알린다. 이때 무료 등급의 제한은 걸리지
+  않는다.
+- 노드와 원문은 소유자 색인이 없어 표 전체를 읽는다. SQLite의 원문 행은 본문까지 지나가므로 시간이 전체
+  본문 크기에 비례한다. 색인을 두면 저장소 배치가 바뀐다. REST 집계를 남길지는 #116이 정한다.
+- SQLite의 SQL은 저장소가 쓰지 않는 두 형태(같은 키가 두 번 있는 객체, 3.45 이상에서 JSON5)도 읽는다. 파일을
+  밖에서 고친 행에만 생기고, 이 행도 센다. 팩 범위의 집계와 같다.
+
+```bash
+.venv/bin/pytest tests/test_issue960_usage_counts.py tests/test_counters.py -q
 ```
