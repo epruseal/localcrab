@@ -204,20 +204,33 @@ def test_a_rolled_back_unit_is_a_500(single, monkeypatch, path, body, store, met
 @pytest.mark.parametrize(("path", "body", "event"), [
     ("/api/nodes", NODE_ARGS, "node_upsert"), ("/api/edges", EDGE_ARGS, "edge_upsert"),
 ])
-def test_an_audit_failure_that_ends_the_transaction_is_a_500(single, path, body, event):
-    """SQLite can roll back the whole transaction by itself, for example on a full disk.
+def test_an_audit_failure_that_ends_the_transaction_is_a_500(single, monkeypatch, path, body, event):
+    """On SQLITE_FULL, SQLite itself rolls back the whole transaction.
 
     The audit row is optional, so the builder keeps the status of the graph. The unit
-    must still report the loss (#822). The trigger makes SQLite do the same rollback.
+    must still report the loss (#822). Only the audit row meets the page limit, so a
+    metering row can still be written.
     """
     single.env.seed_endpoints()
-    conn = single.sql.shared_file.connection()
-    conn.execute(
-        f"CREATE TRIGGER t927 BEFORE INSERT ON audit_log WHEN NEW.event_type = '{event}' "
-        "BEGIN SELECT RAISE(ROLLBACK, 'secret-925'); END"
-    )
-    conn.commit()
+    real, lost = single.docs.log_event, []
+
+    def full(event_type, subject_id, details):
+        if event_type != event:
+            return real(event_type, subject_id, details)
+        conn = single.sql.shared_file.connection()  # of the request thread
+        limit = conn.execute("PRAGMA max_page_count").fetchone()[0]
+        conn.execute(f"PRAGMA max_page_count={conn.execute('PRAGMA page_count').fetchone()[0]}")
+        try:
+            return real(event_type, subject_id, {**details, "pad": "x" * 2_000_000})
+        except sqlite3.OperationalError as exc:
+            lost.append((exc.sqlite_errorname, conn.in_transaction))
+            raise
+        finally:
+            conn.execute(f"PRAGMA max_page_count={limit}")
+
+    monkeypatch.setattr(single.docs, "log_event", full)
     stores = _assert_refused(single, single.post(path, body), 500)
+    assert lost == [("SQLITE_FULL", False)]  # the fault is the intended one
     assert stores["graph"] == "error: rolled back"
     assert not single.has_node() and not single.has_edge()
 
@@ -260,13 +273,13 @@ def test_an_unknown_receipt_is_a_500(rest, monkeypatch, path, body, method, stor
 # ---------------------------------------------------------------------------
 
 
-# The operator log has the cause. The REST handler logs the type of an exception that
-# reaches it. The builder logs the text of one that it puts in the receipt.
+# The operator log has one line for the failure. The REST handler logs the type of an
+# exception that reaches it. The builder logs one that it puts in the receipt.
 @pytest.mark.parametrize(("error", "code", "graph_status", "logged"), [
     (GraphSchemaMigrationRequired, 503, "unavailable (GraphSchemaMigrationRequired)",
      "GraphSchemaMigrationRequired"),
     (GraphWriteUnavailable, 503, "unavailable (GraphWriteUnavailable)", "GraphWriteUnavailable"),
-    (TimeoutError, 500, "error: TimeoutError", SECRET),
+    (TimeoutError, 500, "error: TimeoutError", "write failed"),
 ])
 @pytest.mark.parametrize(("path", "body", "method"), [
     ("/api/nodes", NODE_ARGS, "upsert_node"), ("/api/edges", EDGE_ARGS, "upsert_edge"),
