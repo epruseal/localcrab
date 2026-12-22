@@ -530,16 +530,20 @@ def test_an_interrupted_drain_or_search_leaves_no_transaction(tmp_path):
     # No pending key: the drain returns after its check, so the early opcodes include the
     # BEGIN of the search.
     assert store.node_bm25_status()["pending"] == 0
+    # #851: the search reads on the read connection of the thread.
+    read_conn = store._fts_read_conn()
+    interrupted = 0
     for k in range(1, 40):
         handler = _InterruptAt(k)
-        conn.set_progress_handler(handler, 1)
+        read_conn.set_progress_handler(handler, 1)
         try:
             store.node_bm25_search("steel", pack_ids=["pa"], limit=5)
         except sqlite3.OperationalError:
-            pass
+            interrupted += 1
         finally:
-            conn.set_progress_handler(None, 0)
-        assert not conn.in_transaction, k
+            read_conn.set_progress_handler(None, 0)
+        assert not read_conn.in_transaction and not conn.in_transaction, k
+    assert interrupted > 0
 
 
 def test_an_interrupted_busy_timeout_restore_gives_the_same_hits_on_a_new_connection(
@@ -567,7 +571,7 @@ def test_an_interrupted_busy_timeout_restore_gives_the_same_hits_on_a_new_connec
     assert new is not old
     with pytest.raises(sqlite3.ProgrammingError):
         old.total_changes  # noqa: B018 -- the store closed the old connection
-    assert not new.in_transaction
+    assert not new.in_transaction and not store._fts_read_conn().in_transaction
     assert new.execute("PRAGMA busy_timeout").fetchone()[0] == normal
     # The drain committed before the restore, so the search saw no pending key.
     assert warnings == []
@@ -588,7 +592,13 @@ def test_a_search_inside_a_caller_transaction_keeps_it_and_its_writes(tmp_path):
             "VALUES ('evidence', 'k-uncommitted', 'Note', ?, '2026-05-01T00:00:00+00:00')",
             (json.dumps({"text": "qxalpha", "pack_id": "pa"}),))
         assert nbm.has_pending(conn)
-        _db(store, "steel", ["pa"], limit=5)
+        # #851: the search reads in the caller's transaction, so it sees the uncommitted row.
+        _, warnings = _db(store, "steel", ["pa"], limit=5)
+        assert warnings == [nbm.PENDING_WARNING.format(n=1)]
+        # A row that the transaction indexes is a hit before the commit.
+        assert nbm.drain(conn, store._row_to_node, 10) == 1
+        hits, warnings = _db(store, "qxalpha", ["pa"], limit=50)
+        assert "k-uncommitted" in [h["node_id"] for h in hits] and warnings == []
         assert conn.in_transaction
         row = conn.execute("SELECT 1 FROM doc_nodes WHERE node_id = 'k-uncommitted'").fetchone()
         assert row is not None
@@ -601,8 +611,10 @@ _VAR_LIMIT = 40
 
 
 def _limit_variables(*stores):
+    """Lower the limit where the drain writes and where the search reads (#851)."""
     for store in stores:
-        store._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, _VAR_LIMIT)
+        for conn in (store._conn, store._fts_read_conn()):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, _VAR_LIMIT)
 
 
 def _many_packs(n):

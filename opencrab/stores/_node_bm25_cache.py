@@ -18,6 +18,8 @@ from collections.abc import Callable, Hashable
 
 import numpy as np
 
+from opencrab.stores._sqlite_base import fixed_path
+
 MAX_BYTES = 64 * 1024 * 1024
 MAX_STATS = 4096
 SWITCH = "OPENCRAB_BM25_CACHE"
@@ -190,7 +192,7 @@ class TokenSource:
         """Open the connection now, not at the first query. A connection opened after a file
         replacement would adopt the new file and hide the replacement. A failed open turns the
         source off for good."""
-        self._path = os.path.abspath(path)
+        self._path = fixed_path(path)
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._ident: tuple[int, int] | None = None

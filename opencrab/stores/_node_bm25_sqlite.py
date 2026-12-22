@@ -774,8 +774,8 @@ def _search(
     if not q_terms or not pack_set:
         return empty, warnings
     # #554: the state row alone does not prove that the index tables agree. Every search
-    # checks its own snapshot. A pass is not reused: the #667 version token can be newer
-    # than the snapshot that an open cursor on this connection keeps.
+    # checks its own snapshot and reuses no earlier pass, so the check does not depend on the
+    # #667 version token.
     fault = serving_fault(conn, pending=n_pending > 0)
     if fault is not None:
         raise IndexIntegrityError(f"node BM25 index fails a serving check: {fault}")

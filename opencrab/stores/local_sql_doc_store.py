@@ -157,14 +157,16 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         # #814: rows of the requested pack sets for the source FTS rank. It shares the
         # version token of the node BM25 cache and stays None when that token is off.
         self._fts_scope_cache: _frank.ScopeCache | None = None
-        # #814: per-thread read connections of the source FTS rank (_fts_read_conn).
+        # #814, #851: per-thread read connections of the source FTS rank and the node BM25
+        # search (_fts_read_conn).
         self._fts_read = threading.local()
         self._fts_read_lock = threading.Lock()
         self._fts_read_conns: list[Any] = []
         self._init_conn_state(db_path, shared)
         try:
             self._init_db()
-            if self.supports_node_bm25 and _ncache.enabled():
+            # #851: no second connection sees a private database, so its version is unknown.
+            if self.supports_node_bm25 and _ncache.enabled() and not self._private_db:
                 # Opened now, not at the first query, so that a replaced database file is seen.
                 self._bm25_token = _ncache.TokenSource(
                     self._db_path, self._new_conn,
@@ -664,12 +666,21 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         ``version`` (#810 HS1) is the call's ``VersionScope``: its row condition
         joins the pack and space conditions before the cut, and the search
         checks the record line in its own snapshot.
+
+        When the thread connection has no transaction, the search reads on the
+        read connection of the thread (``_fts_read_conn``, #851). A statement
+        that the caller keeps open on the thread connection holds an older
+        snapshot, and the #667 token rule would then store the values of that
+        snapshot in the newer generation. A caller transaction stays on the
+        thread connection, because its snapshot may hold uncommitted writes.
         """
         if not self.supports_node_bm25:
             return None
         self._node_bm25_try_drain(pack_ids)
         conn = self._conn
         own = not conn.in_transaction
+        if own:
+            conn = self._fts_read_conn()
         # #667: read the version token before BEGIN. A caller that already holds a
         # transaction has a snapshot of unknown age, so it gets no cache.
         scope = None
@@ -1168,12 +1179,18 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 conn.commit()
 
     def _fts_read_conn(self) -> Any:
-        """This thread's read connection for the source FTS rank (#814).
+        """This thread's read connection for the two FTS5 searches (#814, #851).
 
-        Only ``_keyword_ranked`` uses it, and every statement there is read to
-        the end. So no statement holds an old snapshot between searches, and the
-        first read of a search takes the latest snapshot. ``close`` closes it.
+        Only ``_keyword_ranked`` and ``node_bm25_search`` use it, one after the
+        other, and every statement there is read to the end. So no statement
+        holds an old snapshot between searches, and the first read of a search
+        takes the latest snapshot. ``close`` closes it.
+
+        A private database exists only on the thread connection, so the searches
+        use that connection. Such a store has no cache.
         """
+        if self._private_db:
+            return self._conn
         holder = getattr(self._fts_read, "holder", None)
         if holder is None:
             conn = self._new_conn()

@@ -53,6 +53,15 @@ _BOOTSTRAP_HEAD = re.compile(
 )
 
 
+def fixed_path(path: str) -> str:
+    """작업 디렉터리가 바뀌어도 같은 파일을 가리키는 경로(#851).
+
+    ``os.path.abspath``는 ``..``를 글자로 접는다. SQLite는 심볼릭 링크를 먼저 풀므로, 접은 경로는 다른
+    파일을 가리킬 수 있다. 그래서 작업 디렉터리만 앞에 붙인다.
+    """
+    return path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+
+
 def ddl_is_noop(conn: sqlite3.Connection, statements: Iterable[str]) -> bool:
     """모든 ``CREATE ... IF NOT EXISTS`` 문장이 ``conn``의 main 스키마에서 아무것도 하지 않는지 판정한다(#691).
 
@@ -96,6 +105,7 @@ class _SqliteConnMixin:
     """
 
     _db_path: str
+    _private_db: bool = False
     _local: threading.local
     _conns_lock: threading.Lock
     _all_conns: list[Any]
@@ -135,7 +145,10 @@ class _SqliteConnMixin:
 
             # 단일 파일로 확정한 거부는 올린다. 판정 불가는 기록만 하고 `_init_db`의 비가용 경로가 받게 한다.
             self._open_refusal = unmanaged_open_refusal(db_path)
-        self._db_path = db_path
+        # #851: 이름 없는 DB는 연결마다 따로 생긴다. 이런 DB는 두 번째 연결로 읽을 수 없다.
+        self._private_db = shared is None and db_path in ("", ":memory:")
+        # #851: 연결은 필요할 때 연다. 작업 디렉터리가 바뀐 뒤의 연결도 같은 파일을 열도록 경로를 고정한다.
+        self._db_path = db_path if self._private_db else fixed_path(db_path)
         self._shared = shared
         # 쓰기 직렬화 락: 스레드별 커넥션이 같은 WAL 파일에 동시에 쓰면 SQLITE_BUSY가
         # 나므로, 프로세스 내에서는 한 번에 한 writer만 쓰도록 직렬화한다.

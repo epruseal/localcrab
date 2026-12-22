@@ -1222,7 +1222,10 @@ _OPCODES = 100
 
 
 class _CancelSlot:
-    """Puts a cancel handler on the store connection for one call (design 4.2).
+    """Puts a cancel handler on the store connections for one call (design 4.2).
+
+    A call uses two connections: the drain writes on the thread connection, and the search
+    reads on the read connection of the thread (#851). The handler goes on both.
 
     The store can replace its connection during the call. For example, an interrupted
     ``busy_timeout`` restore closes the connection, and the next access opens a new one
@@ -1238,10 +1241,13 @@ class _CancelSlot:
 
     def call(self, handler: Any, fn: Callable[[], Any]) -> Any:
         conn = self.store._conn
+        read_conn = self.store._fts_read_conn()
         conn.set_progress_handler(handler, _OPCODES)
+        read_conn.set_progress_handler(handler, _OPCODES)
         try:
             return fn()
         finally:
+            read_conn.set_progress_handler(None, 0)
             if self.store._conn is conn:
                 conn.set_progress_handler(None, 0)
             else:
@@ -1251,12 +1257,14 @@ class _CancelSlot:
     def state(self) -> dict[str, Any] | None:
         """Problems of the store connection after a call, or ``None``.
 
-        The connection must have no open transaction. A connection that the store
+        The two connections must have no open transaction. A connection that the store
         replaced must be closed, so that its handler cannot fire again.
         """
         problems = {}
         if self.store._conn.in_transaction:
             problems["in_tx"] = True
+        if self.store._fts_read_conn().in_transaction:
+            problems["read_in_tx"] = True
         if not self._closed_ok:
             problems["replaced_connection_open"] = True
         self._closed_ok = True
