@@ -43,10 +43,23 @@ from opencrab.common.graph_identity import GraphSchemaMigrationRequired
 from opencrab.locking import StoreBootstrapLockTimeoutError
 from opencrab.stores._json import parse_props  # noqa: F401 — re-exported for tests/callers
 from opencrab.stores._sql_dialect import SQLITE
-from opencrab.stores._sql_graph_base import GRAPH_STORE_SCHEMA, GraphTx, _SqlGraphStoreBase
+from opencrab.stores._sql_graph_base import (
+    EDGE_PACK_INDEX,
+    GRAPH_STORE_SCHEMA,
+    GraphTx,
+    _SqlGraphStoreBase,
+)
 from opencrab.stores._sqlite_base import _SqliteConnMixin
 
 logger = logging.getLogger(__name__)
+
+# SQLite가 ``sqlite_master``에 두는 이 색인의 원문에서 공백을 뺀 형태(#822).
+_EDGE_PACK_INDEX_SQL = "".join(SQLITE.render_index(EDGE_PACK_INDEX).replace("IF NOT EXISTS ", "").split())
+
+
+def _is_edge_pack_index(name: str, sql: str) -> bool:
+    """#822: 선택 색인과 이름과 정의가 정확히 같은가. JSON 경로는 대소문자를 구분하므로 바꾸지 않는다."""
+    return name == EDGE_PACK_INDEX.name and "".join(sql.split()) == _EDGE_PACK_INDEX_SQL
 
 
 class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
@@ -432,7 +445,11 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
                     columns = tuple(x[2] for x in sorted((x for x in xinfo if int(x[0]) >= 0 and x[2] is not None), key=lambda x: x[0]))
                     sql_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=:name", {"name": name}).fetchone()
                     actual.append((name, table, unique, partial, 0 if origin == "c" else 1, columns, (sql_row[0] or "") if sql_row else ""))
-            if len(actual) != 4 or any(a[2] != 0 or a[3] != 0 or a[4] != 0 for a in actual):
+            if any(a[2] != 0 or a[3] != 0 or a[4] != 0 for a in actual):
+                return False
+            # #822: 엣지 팩 색인은 있어도 되고 없어도 된다. 빼고 나서 필수 네 개를 따로 본다.
+            actual = [a for a in actual if not _is_edge_pack_index(a[0], a[6])]
+            if len(actual) != 4:
                 return False
             matched: set[str] = set()
             for _name, table, _unique, _partial, _origin, columns, sql in actual:

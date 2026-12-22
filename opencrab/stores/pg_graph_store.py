@@ -75,10 +75,25 @@ from opencrab.common.graph_identity import GraphSchemaMigrationRequired
 from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._graph_common import _merge_space, decode_properties
 from opencrab.stores._sql_dialect import POSTGRES
-from opencrab.stores._sql_graph_base import GRAPH_STORE_SCHEMA, GraphTx, _SqlGraphStoreBase
+from opencrab.stores._sql_graph_base import (
+    EDGE_PACK_INDEX,
+    GRAPH_STORE_SCHEMA,
+    GraphTx,
+    _SqlGraphStoreBase,
+)
 from opencrab.versions.schema import not_content_sql
 
 logger = logging.getLogger(__name__)
+
+
+def _is_edge_pack_index(name: str, definition: str | None) -> bool:
+    """#822: whether a ``pg_indexes`` row is exactly the optional edge pack index."""
+    compact = "".join((definition or "").split())
+    return (
+        name == EDGE_PACK_INDEX.name
+        and compact.startswith(f"CREATEINDEX{EDGE_PACK_INDEX.name}ON")
+        and compact.endswith(f".{EDGE_PACK_INDEX.table}USINGbtree(((properties->>'pack_id'::text)))")
+    )
 
 
 class _CatalogTxAdapter:
@@ -329,6 +344,9 @@ class PGGraphStore(_SqlGraphStoreBase):
                 secondary = []
                 primary = 0
                 for name, definition in indexes:
+                    # #822: the edge pack index may be present or absent.
+                    if _is_edge_pack_index(name, definition):
+                        continue
                     normalized = "".join((definition or "").lower().split())
                     if "_pkey" in str(name).lower() or "primarykey" in normalized:
                         primary += 1

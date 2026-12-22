@@ -296,6 +296,18 @@ GRAPH_STORE_SCHEMA = SchemaSpec(
     ),
 )
 
+# issue #822: pack lookup index on graph_edges. The schema checks accept a
+# database with or without it. This code does not create it.
+#
+# Code before this check accepts exactly the four indexes above and refuses
+# graph writes to a database that has a fifth one. So the check ships before
+# any code that creates the index.
+#
+# The index stays out of ``GRAPH_STORE_SCHEMA``: the issue #80 schema
+# fingerprint hashes that spec, and a new entry would invalidate existing
+# migration plans.
+EDGE_PACK_INDEX = IndexSpec("idx_edges_pack", "graph_edges", json_key=("properties", "pack_id"))
+
 
 _GRAPH_SQL_CONTROLS = frozenset({
     "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "ABORT",
