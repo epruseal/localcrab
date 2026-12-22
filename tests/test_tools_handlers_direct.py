@@ -1253,24 +1253,17 @@ class TestPackCreate:
         billing.on_ingest.assert_called_once_with("default", "test-user", "node-pack")
 
     def test_normal_empty_pack_create_does_not_bill_ingest(self):
-        """#66/#105 review: a pack_create with no nodes/edges/text creates
-        only the anchor node (a separate write, outside _ingest_into_pack) —
-        there is nothing for _ingest_into_pack itself to have ingested, so it
-        must not fire a phantom on_ingest event for zero content.
+        """#114: the graph anchor that pack_create writes for the pack itself
+        is not billable. A pack_create with no nodes, edges or text writes
+        only that anchor, so it must succeed and make no ingest event.
 
-        #170: a real SQLStore is used here too now (previously this test
-        happened to still pass with the default MagicMock sql only because
-        the unconfigured `builder` mock's add_node returns a bare MagicMock,
-        which is not a dict, so the anchor write is treated as unconfirmed,
-        triggers a re-probe, finds nothing, and tries to demote via
-        mark_pack_partial -- which raised TypeError on the mock sql and was
-        silently swallowed by pack_create's own try/except around that call.
-        The billing assertion below never depended on that swallowed
-        exception, but leaving it on a MagicMock sql made this test pass by
-        accident rather than by exercising real registry semantics)."""
+        The anchor write must be confirmed here (``graph: ok``). Without it
+        pack_create returns an error before the ingest, and the billing
+        assertion would pass without reaching the rule."""
         from opencrab.stores.sql_store import SQLStore
 
         builder = MagicMock()
+        builder.add_node.return_value = {"stores": {"graph": "ok"}}
         billing = MagicMock()
         sql = SQLStore("sqlite:///:memory:")
         from tests._pack_fixtures import ensure_test_user
@@ -1281,7 +1274,11 @@ class TestPackCreate:
         ):
             mock_ctx.return_value = _base_ctx(builder=builder, billing=billing, sql=sql)
             mock_list.return_value = {"packs": []}
-            pack_create(title="Empty Pack", pack_id="empty-pack")
+            result = pack_create(title="Empty Pack", pack_id="empty-pack")
+        assert result["status"] == "ok", result
+        assert "error" not in result, result
+        builder.add_node.assert_called_once()
+        assert builder.add_node.call_args.kwargs["pack_anchor"] is True
         billing.on_ingest.assert_not_called()
 
     def test_error_all_writes_failed_does_not_bill_ingest(self):

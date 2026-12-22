@@ -143,7 +143,7 @@ opencrab --version
 - 정지 범위: 데이터 디렉터리를 여는 모든 서비스와 재인입 타이머. 정지부터 쓰기 개방까지다. 읽기 질의도 이 구간에는 받지 못한다.
 - 명령: 8.9절의 0단계부터 9단계. 보조 도구는 `scripts/unpack_backup_set.py`(백업 세트에서 DB 다섯만 푼다), `scripts/make_publication_evidence.py`(게시 증거 파일), `scripts/check_read_endpoints.py`(읽기 검증)다. 병합과 게시는 `scripts/merge_sqlite_stores.py`, 쓰기 개방 전 승인은 같은 도구의 `authorize` 하위 명령이다.
 - 검증: 3단계 `--verify` 출력의 행 수 일치와 FTS, 벡터 조회 일치, 4단계 `authorize applied` 줄의 해시가 PASS 해시와 같음, 6단계 임시 인스턴스의 `RESULT: PASS`, 9단계 개방 직후 `RESULT: PASS`.
-- 원본 표: 옮길 DB에 원본 표가 없으면 단일 파일을 여는 코드가 표 이름을 알리고 거부한다(#954, `docs/issue-671-single-db-conversion.md` 7.1절). 게시 도구는 `packs`만 미리 확인한다(#963). 원본을 고친 뒤 다시 게시한다.
+- 원본 표: 옮길 DB에 원본 표가 없으면 단일 파일을 여는 코드가 표 이름을 알리고 거부한다(#954, `docs/issue-671-single-db-conversion.md` 7.1절). 게시 도구도 계획과 `--apply`에서 늘 있어야 하는 표를 확인하고, 빠졌으면 산출물을 만들기 전에 표 이름을 알리고 rc 2로 끝난다(#963). 원본을 고친 뒤 다시 게시한다.
 - 롤백: 쓰기 개방 전에는 8.9절의 갈래 B로 이름을 되돌린다. 쓰기 개방 뒤에는 갈래 D로 롤백 지점 세트(`python -m opencrab.stores.single_restore`)나 다섯 파일 복귀를 고른다. 개방 뒤의 쓰기는 다섯 파일 복귀에서 사라진다.
 
 ## 6. Chroma에서 sqlite-vec로
