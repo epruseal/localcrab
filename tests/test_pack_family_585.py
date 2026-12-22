@@ -279,6 +279,11 @@ class TestMcpFamilyQuery:
         # The selection (pack_filter), the results with their order and scores, and
         # the warnings do not depend on someone else's private pack. #781: the BM25
         # statistics come from the searched packs, not from the whole index.
+        # #827: the latency warning follows the wall clock only; keep it out.
+        from opencrab.stores import _node_bm25_sqlite as nbm
+
+        monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
+        monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
         with_ctx = _mcp_ctx(world, monkeypatch)
         without_ctx = _mcp_ctx(world_without_foreign, monkeypatch)
         for kwargs in (

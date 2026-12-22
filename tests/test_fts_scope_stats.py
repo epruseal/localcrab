@@ -919,10 +919,20 @@ def _capture_scores(monkeypatch):
     return captured
 
 
+def _no_latency_warning(monkeypatch):
+    """#827: the node BM25 latency warning follows the wall clock only, so a stalled
+    search on one side would differ. The comparisons below keep the clock out."""
+    from opencrab.stores import _node_bm25_sqlite as nbm
+
+    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
+    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
+
+
 @pytest.mark.parametrize("batch", [True, False])
 def test_content_probe_ignores_an_out_of_scope_pack(tmp_path, monkeypatch, batch):
     """The selected pack and the accumulated probe scores do not depend on the
     secret pack. ``batch=False`` forces the per-pack fallback loop."""
+    _no_latency_warning(monkeypatch)
     with_secret = _probe_world(tmp_path, "with.db", secret=True)
     without = _probe_world(tmp_path, "without.db", secret=False)
     results = []
@@ -949,6 +959,7 @@ def test_mcp_auto_pack_ignores_a_foreign_private_pack(tmp_path, monkeypatch):
     and the warnings do not depend on another user's private sources, with the
     FTS leg on and off."""
     pytest.importorskip("fastapi")
+    _no_latency_warning(monkeypatch)
     from unittest.mock import patch
 
     from opencrab.auth import Principal, create_user, principal_scope

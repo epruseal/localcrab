@@ -33,7 +33,8 @@ BM25 latency over budget: the search took longer than {budget} ms
 ## 4. 흐름
 
 - `_node_bm25_sqlite.search`가 본문(`_search`) 시간을 잰다. 시간이 예산(`LEG_BUDGET_MS`, 팩별 탐침은 `PROBE_BUDGET_MS`)을 넘으면 경고를 더하고 서버 로그에 경과 시간과 예산을 INFO로 남긴다. 로그는 시간, 예산, 팩별 여부만 담는다.
-- 접두 `BM25 latency over budget`은 그대로다. `pack_selection.PROBE_LATENCY_PREFIX`와 하네스(`scripts/search_baseline.py`, `scripts/search_faults.py`)가 접두로 가른다.
+- 접두 `BM25 latency over budget`은 그대로다. `pack_selection.PROBE_LATENCY_PREFIX`가 이 접두로 탐침 경고를 가른다. 하네스(`scripts/search_baseline.py`, `scripts/search_faults.py`)는 `BM25 coverage` 접두만 coverage 경고로 세므로 지연 경고를 coverage로 세지 않는다.
+- 두 저장소의 경고를 대조하는 기존 시험은 예산을 고정한다(#569 5.1절 규칙). 새 조건에서는 노드 색인이 비었거나 흔한 용어가 없는 검색도 한쪽만 멈추면 경고가 붙기 때문이다.
 - 자동 선택은 일괄 탐침(`HybridQuery._bm25_search_per_pack_with_warnings`)이 낸 지연 경고를 선택 경고 코드 `auto_pack_probe_slow`로 낸다. 코드의 MCP와 CLI 문구는 원인(흔한 용어)을 말하지 않는다. 팩마다 부르는 대체 경로는 #781 4절대로 경고를 버리므로 이 코드를 내지 않는다.
 
 ## 5. 다른 경고의 점검

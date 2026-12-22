@@ -75,7 +75,7 @@ def test_the_warning_does_not_follow_the_common_term_rule(tmp_path, monkeypatch)
     for bound in (200, 150, 149):
         monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", bound)
         for per_pack in (False, True):
-            hits, warnings = _search(store, "qxrare", ["pa"], limit=10, per_pack=per_pack)
+            _hits, warnings = _search(store, "qxrare", ["pa"], limit=10, per_pack=per_pack)
             assert len(warnings) == 1
             seen.add(warnings[0])
     assert seen == {"BM25 latency over budget: the search took longer than -1 ms"}
