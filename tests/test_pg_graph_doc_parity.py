@@ -801,7 +801,8 @@ class TestUpsertRowidStability:
     silently reshuffle that order.
 
     find_neighbors() orders its result by edge key since #937, so this test
-    reads the table without ORDER BY. test_find_neighbors_contract.py covers
+    reads the rowid order itself. A read without ORDER BY can use the primary
+    key index and hide the change. test_find_neighbors_contract.py covers
     find_neighbors(). PostgreSQL gives no such order: an update can move the row.
 
     Was RED against the SQLite-adopted _sql_graph_base.py before the fix
@@ -812,7 +813,7 @@ class TestUpsertRowidStability:
 
     def test_edge_update_does_not_reshuffle_sqlite_scan_order(self, tmp_path):
         def scan() -> list[str]:
-            return [r[0] for r in local._fetch_all("SELECT to_id FROM graph_edges WHERE from_id=:f", {"f": "anchor1"})]
+            return [r[0] for r in local._fetch_all("SELECT to_id FROM graph_edges ORDER BY rowid", {})]
 
         local = LocalGraphStore(str(tmp_path / "rowid.db"))
         try:

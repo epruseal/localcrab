@@ -44,9 +44,10 @@ ALL 20 METHODS AND WHERE THEY LIVE:
 NEIGHBOUR TRAVERSAL (find_neighbors, #937):
     One BFS level runs two kinds of query, and both backends share the SQL.
     ``_edge_groups`` reads the edge keys of the whole frontier, once per
-    direction. ``_confirm_neighbors`` reads the properties of the edges and
-    endpoints that the limit needs, in chunks. The number of round trips does
-    not grow with the frontier.
+    direction. ``_confirm_neighbors`` reads the properties of candidate edges
+    and endpoints in chunks, about as many as the limit still needs. More
+    chunks follow only when checks reject candidates. So the number of round
+    trips follows the rejected candidates, not the size of the frontier.
 
     A hub costs one key read of all its edges. The outgoing side reads the
     primary key index only. The incoming side also reads the table rows,
@@ -78,6 +79,7 @@ import zlib
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
+from itertools import islice, zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -410,6 +412,12 @@ class _EdgeGroup:
         self.unread = sorted(other_ids, reverse=True)
         # Neighbours that passed every check: (neighbour id, node type, properties).
         self.ready: deque[tuple[str, str, dict[str, Any]]] = deque()
+
+    def skip_unread(self, visited: set[str]) -> bool:
+        """Drop the next ids that are already in the result. Return whether an id is left."""
+        while self.unread and self.unread[-1] in visited:
+            self.unread.pop()
+        return bool(self.unread)
 
     def edge_key(self, other_id: str) -> tuple[str, str, str]:
         """``(from_id, relation, to_id)`` in true edge direction."""
@@ -2798,45 +2806,37 @@ class _SqlGraphStoreBase(abc.ABC):
             return None, True
         return _merge_space(props, row[1]), False
 
-    def _edge_groups(self, frontier: list[str], direction: str, visited: set[str]) -> list[_EdgeGroup]:
-        """Read the edge keys of ``frontier`` and return its groups in the order of their turns.
-
-        The groups of one node alternate between the two directions, by relation
-        name in each direction. Then the first group of every node comes before
-        the second group of any node. So even a limit below the number of groups
-        reaches every frontier node first, then both directions (#937).
+    def _edge_groups(
+        self, frontier: list[str], direction: str, visited: set[str]
+    ) -> list[list[deque[_EdgeGroup]]]:
+        """Read the edge keys of ``frontier``. Each node gets one queue of groups for
+        each direction that has edges: outgoing first, by relation name in a queue.
 
         The read has no ``LIMIT``, because the traversal must know every group
-        before it shares the limit. It reads keys only.
+        before it shares the limit. It reads keys only, so nothing here knows
+        which groups have a readable neighbour (#937).
 
         #809 10.1: an edge whose other endpoint is a revision node (``vrev:``) is
         dropped here. ``find_neighbors`` refuses a revision anchor before this runs."""
-        found: dict[str, dict[bool, dict[str, list[str]]]] = {nid: {True: {}, False: {}} for nid in frontier}
+        nodes: dict[str, list[deque[_EdgeGroup]]] = {node_id: [] for node_id in frontier}
         for out in (True, False):
             if direction not in ("both", "out" if out else "in"):
                 continue
             own, other = ("from_id", "to_id") if out else ("to_id", "from_id")
             member, transform = self._dialect.in_string_array(own, ":frontier")
+            found: dict[str, dict[str, list[str]]] = {}
             for node_id, relation, other_id in self._fetch_all(
                 f"SELECT {own}, relation, {other} FROM {self._table('graph_edges')}"
                 f" WHERE {member} AND {not_content_sql(other)}",
                 {"frontier": transform(frontier)},
             ):
                 if other_id not in visited:
-                    found[node_id][out].setdefault(relation, []).append(other_id)
-
-        ordered: list[tuple[int, int, _EdgeGroup]] = []
-        for position, node_id in enumerate(frontier):
-            own_groups = sorted(
-                (rank, not out, relation, out)
-                for out, relations in found[node_id].items()
-                for rank, relation in enumerate(sorted(relations))
-            )
-            for turn, (_rank, _incoming, relation, out) in enumerate(own_groups):
-                group = _EdgeGroup(node_id, out, relation, found[node_id][out][relation])
-                ordered.append((turn, position, group))
-        ordered.sort(key=lambda item: item[:2])
-        return [group for _turn, _position, group in ordered]
+                    found.setdefault(node_id, {}).setdefault(relation, []).append(other_id)
+            for node_id, relations in found.items():
+                nodes[node_id].append(deque(
+                    _EdgeGroup(node_id, out, relation, relations[relation]) for relation in sorted(relations)
+                ))
+        return [queues for queues in nodes.values() if queues]
 
     def _confirm_neighbors(
         self,
@@ -2846,26 +2846,23 @@ class _SqlGraphStoreBase(abc.ABC):
         pack_set: set[str] | None,
         include_unpackaged: bool,
         space_set: set[str] | None,
-    ) -> int:
-        """Read the next candidates of ``groups`` and move the readable ones to ``ready``.
+    ) -> tuple[int, int]:
+        """Read the next ``size`` candidates of ``groups`` in equal shares, and move the
+        readable ones to ``ready``. Returns (candidates read, readable ones).
 
-        All groups share one read of at most ``size`` edges, so the number of
-        queries follows the number of candidates, not the number of groups. The
-        pack and space filters run here in SQL and again in Python, before the
-        limit (#62, #52). Returns how many candidates a check rejected."""
-        groups = groups[:size]
-        share = size // len(groups)
-        rejected = 0
+        The pack filter runs here in SQL and again in Python (#62). The space
+        filter runs in Python alone. With one space, SQLite without statistics
+        would start from ``idx_nodes_space`` and read every node of the space."""
+        share = max(1, size // len(groups))
+        read = readable = 0
         for out in (True, False):
             batch: list[tuple[_EdgeGroup, str]] = []
             for group in groups:
                 if group.out is out:
-                    taken = 0
-                    while group.unread and taken < share:
-                        other_id = group.unread.pop()
-                        if other_id not in visited:
-                            batch.append((group, other_id))
-                            taken += 1
+                    for _ in range(share):
+                        if not group.skip_unread(visited):
+                            break
+                        batch.append((group, group.unread.pop()))
             if not batch:
                 continue
             keys = [group.edge_key(other_id) for group, other_id in batch]
@@ -2880,51 +2877,51 @@ class _SqlGraphStoreBase(abc.ABC):
                 )
                 where += f" AND {pack_where}"
                 params.update(pack_params)
-            if space_set is not None:
-                placeholders, space_params = self._in_placeholders(sorted(space_set), "fnsp")
-                where += f" AND n.space_id IN ({placeholders})"
-                params.update(space_params)
             end = "to" if out else "from"
-            rows = {
-                (row[0], row[1], row[2]): row[3:]
-                for row in self._fetch_all(
-                    "SELECT e.from_id, e.relation, e.to_id, e.properties, n.node_type, n.properties, n.space_id"
-                    f" FROM {self._table('graph_edges')} e JOIN {self._table('graph_nodes')} n"
-                    f" ON n.node_type=e.{end}_type AND n.node_id=e.{end}_id WHERE {where}",
-                    params,
-                )
-            }
-            rejected += len(batch)
+            # A table with the old composite key can hold two node types for one id,
+            # so one edge key can have several rows. The first readable type wins.
+            rows: dict[tuple[str, str, str], list[Any]] = {}
+            for row in self._fetch_all(
+                "SELECT e.from_id, e.relation, e.to_id, n.node_type, e.properties, n.properties, n.space_id"
+                f" FROM {self._table('graph_edges')} e JOIN {self._table('graph_nodes')} n"
+                f" ON n.node_type=e.{end}_type AND n.node_id=e.{end}_id WHERE {where}",
+                params,
+            ):
+                rows.setdefault((row[0], row[1], row[2]), []).append(row[3:])
+            read += len(batch)
             for (group, other_id), key in zip(batch, keys, strict=True):
-                if key not in rows:
-                    continue
-                raw_edge, node_type, raw_node, space_id = rows[key]
-                # #402: a corrupted node or edge is skipped with or without a
-                # filter. It must not look like an unpackaged one.
-                props, corrupted = decode_properties(raw_node)
-                if corrupted:
-                    logger.warning(
-                        "skipping corrupted graph node during BFS expansion: node_type=%s node_id=%s",
-                        node_type, other_id,
-                    )
-                    continue
-                edge_props, corrupted = decode_properties(raw_edge)
-                if corrupted:
-                    logger.warning(
-                        "skipping corrupted graph edge during BFS expansion: from_id=%s relation=%s to_id=%s", *key,
-                    )
-                    continue
-                props = _merge_space(props, space_id)
-                # These checks repeat the SQL filters, and they are not dead code.
-                # An explicit props["space"] wins over the column in _merge_space,
-                # so the two can differ. A composite pack_id (JSON object or array)
-                # reads differently in SQL and in Python (see json_truthy_text).
-                # The side the traversal came from already passed the filter.
-                passes = _node_passes(props, pack_set, include_unpackaged) and _space_passes(props, space_set)
-                if props and passes and _edge_passes(edge_props, True, passes, pack_set):
-                    group.ready.append((other_id, node_type, props))
-                    rejected -= 1
-        return rejected
+                for node_type, raw_edge, raw_node, space_id in sorted(rows.get(key, ()), key=lambda row: row[0]):
+                    # #402: a corrupted node or edge is skipped with or without a
+                    # filter. It must not look like an unpackaged one.
+                    props, corrupted = decode_properties(raw_node)
+                    if corrupted:
+                        logger.warning(
+                            "skipping corrupted graph node during BFS expansion: node_type=%s node_id=%s",
+                            node_type, other_id,
+                        )
+                        continue
+                    edge_props, corrupted = decode_properties(raw_edge)
+                    if corrupted:
+                        logger.warning(
+                            "skipping corrupted graph edge during BFS expansion: from_id=%s relation=%s to_id=%s",
+                            *key,
+                        )
+                        continue
+                    # An explicit props["space"] wins over the column in _merge_space,
+                    # so the two can differ. Both must be in the requested spaces.
+                    if space_set is not None and space_id not in space_set:
+                        continue
+                    props = _merge_space(props, space_id)
+                    # The pack checks repeat the SQL filter, and they are not dead code.
+                    # A composite pack_id (JSON object or array) reads differently in
+                    # SQL and in Python (see json_truthy_text). The side the traversal
+                    # came from already passed the filter.
+                    passes = _node_passes(props, pack_set, include_unpackaged) and _space_passes(props, space_set)
+                    if props and passes and _edge_passes(edge_props, True, passes, pack_set):
+                        group.ready.append((other_id, node_type, props))
+                        readable += 1
+                        break
+        return read, readable
 
     def find_neighbors(
         self,
@@ -2940,9 +2937,10 @@ class _SqlGraphStoreBase(abc.ABC):
         ``GraphStore.find_neighbors`` for the contract.
 
         Each level groups its candidate edges by (frontier node, direction,
-        relation), and every group gives one neighbour in turn (#937). A group
-        keeps its turn until it gives a neighbour or has none left, so a
-        candidate that a check rejects costs the group nothing."""
+        relation), and every group with a readable neighbour gives one in turn
+        (#937). ``take`` finds the next readable neighbour of one group.
+        ``turns`` gives the turns. A group without a readable neighbour takes no
+        turn, so rows outside the filters change neither the order nor the set."""
         self._require_available()
         # #347: no query for a call that can return nothing.
         # #809 10.1: a revision node is not a neighbour and not an anchor.
@@ -2972,49 +2970,85 @@ class _SqlGraphStoreBase(abc.ABC):
 
         visited: set[str] = {node_id}
         results: list[dict[str, Any]] = []
+        pending = 0  # neighbours in the ``ready`` queues
+        missed = 0  # candidates read since the last result that gave none
+
+        def take(group: _EdgeGroup, level: list[_EdgeGroup]) -> tuple[str, str, dict[str, Any]] | None:
+            nonlocal pending, missed
+            while True:
+                while group.ready:
+                    entry = group.ready.popleft()
+                    pending -= 1
+                    if entry[0] not in visited:
+                        missed = 0
+                        return entry
+                    missed += 1
+                if not group.skip_unread(visited):
+                    return None
+                # Properties can be large, so read about as many as the limit still
+                # needs, for this group and the next ones. When checks reject many
+                # candidates, the reads grow.
+                size = min(_NEIGHBOR_CHUNK, max(limit - len(results) - pending, missed, 1))
+                others = (g for g in level if g is not group and g.unread and not g.ready)
+                groups = [group, *islice(others, max(0, size - 1 - pending))]
+                read, readable = self._confirm_neighbors(
+                    groups, size, visited, pack_set, include_unpackaged, space_set
+                )
+                pending += readable
+                missed += read - readable
+
+        def turns(nodes: list[list[deque[_EdgeGroup]]]) -> Iterator[tuple[_EdgeGroup, tuple[str, str, dict[str, Any]]]]:
+            columns = zip_longest(*(queue for queues in nodes for queue in queues))
+            level = [group for column in columns for group in column if group is not None]
+            opened: list[_EdgeGroup] = []
+            # First every node opens one group, then every node opens a second one.
+            # A node changes its direction after each group that gave a neighbour.
+            while nodes:
+                for queues in nodes:
+                    while queues:
+                        group = queues[0].popleft()
+                        entry = take(group, level)
+                        if entry is not None:
+                            queues.append(queues.pop(0))
+                        queues[:] = filter(None, queues)
+                        if entry is not None:
+                            opened.append(group)
+                            yield group, entry
+                            break
+                nodes = [queues for queues in nodes if queues]
+            while opened:
+                still_open = []
+                for group in opened:
+                    entry = take(group, opened)
+                    if entry is not None:
+                        still_open.append(group)
+                        yield group, entry
+                opened = still_open
+
         frontier = [node_id]
         for hop in range(1, depth + 1):
-            groups = self._edge_groups(frontier, direction, visited)
+            nodes = self._edge_groups(frontier, direction, visited)
             frontier = []
-            rejected = 0
-            while groups:
-                still_open: list[_EdgeGroup] = []
-                for turn, group in enumerate(groups):
-                    while True:
-                        while group.ready and group.ready[0][0] in visited:
-                            group.ready.popleft()
-                        if group.ready or not group.unread:
-                            break
-                        waiting = [g for g in groups[turn:] + still_open if g.unread and not g.ready]
-                        # Properties can be large, so read no more than the limit still
-                        # needs. When checks reject many candidates, the reads grow.
-                        size = min(_NEIGHBOR_CHUNK, max(limit - len(results), rejected))
-                        rejected += self._confirm_neighbors(
-                            waiting, size, visited, pack_set, include_unpackaged, space_set
-                        )
-                    if not group.ready:
-                        continue
-                    other_id, node_type, props = group.ready.popleft()
-                    from_id, relation, to_id = group.edge_key(other_id)
-                    visited.add(other_id)
-                    frontier.append(other_id)
-                    results.append({
-                        "properties": props,
-                        "labels": [node_type],
-                        "relation_type": relation,
-                        "relationship_types": [relation],
-                        "depth": hop,
-                        # Canonical endpoints of the edge just traversed. They are the
-                        # only place the *direction* survives: find_neighbors is usually
-                        # called with direction="both", and the caller's anchor is not
-                        # the edge source once depth > 1.
-                        "from_id": from_id,
-                        "to_id": to_id,
-                    })
-                    if len(results) >= limit:
-                        return results
-                    still_open.append(group)
-                groups = still_open
+            pending = missed = 0
+            for group, (other_id, node_type, props) in turns(nodes):
+                from_id, relation, to_id = group.edge_key(other_id)
+                visited.add(other_id)
+                frontier.append(other_id)
+                results.append({
+                    "properties": props,
+                    "labels": [node_type],
+                    "relation_type": relation,
+                    "relationship_types": [relation],
+                    "depth": hop,
+                    # Canonical endpoints of the edge just traversed. They are the
+                    # only place the *direction* survives: find_neighbors is usually
+                    # called with direction="both", and the caller's anchor is not
+                    # the edge source once depth > 1.
+                    "from_id": from_id,
+                    "to_id": to_id,
+                })
+                if len(results) >= limit:
+                    return results
             if not frontier:
                 break
         return results

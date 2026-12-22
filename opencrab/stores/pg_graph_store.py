@@ -14,9 +14,9 @@ contract.
 
 TRAVERSAL: ``find_neighbors`` and ``find_path`` are the shared Python BFS of
     ``_SqlGraphStoreBase``, not a recursive CTE. ``find_neighbors`` reads each
-    BFS level in a few round trips, whatever the frontier size (#937). A round
-    trip per row once took the 3-hop hub query over its 100 ms gate
-    (docs/vector-backends.md).
+    BFS level in batches, not with a round trip per frontier node or row
+    (#937). A round trip per row once took the 3-hop hub query over its 100 ms
+    gate (docs/vector-backends.md).
 
 LIFECYCLE NOTE: close() disposes the engine only when this store created it
     from a DSN string. When an external SQLAlchemy Engine is injected, the

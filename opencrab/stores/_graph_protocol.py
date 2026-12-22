@@ -427,13 +427,13 @@ class GraphStore(Protocol):
         Selection and order (SQL backends, #937): nearer neighbours come
         first. Within one depth, the candidate edges form groups by (frontier
         node, direction, relation). Every group gives one neighbour in turn,
-        until ``limit``. A group keeps its turn until it gives a neighbour or
-        has none left, so an excluded candidate costs it nothing. The first
-        group of every frontier node comes before the second group of any node.
-        The groups of one node alternate between outgoing and incoming,
-        outgoing first, by relation name in each direction. Edges in a group go
-        in the order of the neighbour id. Names and ids
-        compare by code point. So a hub with more neighbours than ``limit``
+        until ``limit``. The first group of every frontier node comes before
+        the second group of any node. The groups of one node alternate between
+        outgoing and incoming, outgoing first, by relation name in each
+        direction. Edges in a group go in the order of the neighbour id. Names
+        and ids compare by code point. Only a group that gives a neighbour
+        takes a turn, and an excluded candidate costs its group nothing. So
+        rows outside ``pack_ids`` or ``spaces`` never change the result. So a hub with more neighbours than ``limit``
         still returns both directions and its rare relations, and the result
         does not depend on the storage order, on edge properties or on the
         backend. A neighbour that several edges reach appears once, with the

@@ -841,6 +841,21 @@ def test_find_by_relations_legacy_homonym_anchor_checked_by_the_edges_own_type()
     assert [r["properties"]["id"] for r in res] == ["b"]
 
 
+@pytest.mark.parametrize("corrupted", ["TypeB", "TypeC"])
+def test_find_neighbors_legacy_homonym_neighbour_uses_the_readable_row(corrupted):
+    """Two edges with one (from_id, relation, to_id), one for each type of the
+    neighbour. A corrupted row must not hide the healthy one (#937)."""
+    store = _legacy_double()
+    _legacy_insert_node(store, "TypeA", "a", '{"id": "a"}')
+    for node_type in ("TypeB", "TypeC"):
+        _legacy_insert_node(store, node_type, "b", "[1]" if node_type == corrupted else '{"id": "b"}')
+        _legacy_insert_edge(store, "TypeA", "a", "next", node_type, "b")
+
+    rows = store.find_neighbors("a")
+
+    assert [(r["properties"]["id"], r["labels"]) for r in rows] == [("b", ["TypeC" if corrupted == "TypeB" else "TypeB"])]
+
+
 def test_find_by_relations_scoped_legacy_homonym_out_leg_anchor_corrupted():
     """Scoped 'both': the out leg's anchor (TypeA/a) is corrupted while the
     in leg's anchor (TypeB/a) stays healthy -- only reachable under the

@@ -1,8 +1,8 @@
 """
 R6 characterization contract: pins ``find_neighbors()`` behavior across
 LocalGraphStore and PGGraphStore (env-gated).
-BEFORE the planned ``_expand`` extraction, so that refactor can be verified
-by re-running this suite unchanged and getting the same green result.
+A refactor of the traversal must keep this suite green without changes.
+``TestNeighborSelection`` pins the selection and order contract (#937).
 
 This is NOT a cross-backend equivalence suite (test_pg_graph_doc_parity.py /
 test_graph_pack_filter*.py already cover pack-filter parity in depth) — it
@@ -55,10 +55,9 @@ def _make_pg():
 def backend(request, tmp_path):
     """Yields (backend_name, store) for each of local/pg.
 
-    D1/D2 adopting this suite for the _expand extraction only need to keep
-    this fixture (or their own equivalent) producing a fresh store per test
-    — the seeding + assertions below are shared and backend-agnostic except
-    where a backend name is checked explicitly (self-loop case).
+    The fixture gives a fresh store per test. The seeding and the assertions
+    below are the same for every backend, except where a test checks the
+    backend name (self-loop case).
     """
     name = request.param
     if name == "local":
@@ -517,6 +516,120 @@ class TestNeighborSelection:
 
         assert [r["properties"]["id"] for r in rows] == ["a", "x"]
 
+    @pytest.mark.parametrize("spoiler", ["pack", "space", "edge_pack", "bad_edge", "no_node", "already_found"])
+    @pytest.mark.parametrize("hub", ["anchor", "frontier"])
+    def test_group_without_a_readable_neighbour_takes_no_turn(self, backend, spoiler, hub):
+        """An unreadable row must not decide which readable neighbours the limit keeps."""
+        _name, store = backend
+        for name in ("start", "a", "b", "c", "x", "y", "hub"):
+            _node(store, name)
+        # Outgoing: cites has a and c, contains has b. Incoming: supports has x, then y.
+        for relation, to_id in (("cites", "a"), ("cites", "c"), ("contains", "b")):
+            _edge(store, "hub", relation, to_id)
+        for from_id in "xy":
+            _edge(store, from_id, "supports", "hub")
+        _edge(store, "start", "contains", "hub")
+        call = {"node_id": "hub", "depth": 1} if hub == "anchor" else {"node_id": "start", "depth": 2}
+        first = 2 if hub == "anchor" else 3
+
+        def results():
+            return [
+                _picked(store.find_neighbors(**call, limit=limit, pack_ids=["A"], spaces=["s"]))
+                for limit in range(first, first + 4)
+            ]
+
+        before = results()
+        assert before[0][-2:] == [
+            ("hub", "cites", "a", call["depth"]),
+            ("start", "contains", "hub", 1) if hub == "anchor" else ("x", "supports", "hub", 2),
+        ]
+        # Every new group sorts before the readable ones of its direction.
+        for relation in ("about", "blocks"):
+            if spoiler == "already_found":
+                _edge(store, "a", relation, "hub")
+                continue
+            bad = f"bad-{relation}"
+            _node(store, bad, pack="B" if spoiler == "pack" else "A", space="t" if spoiler == "space" else "s")
+            _edge(store, "hub", relation, bad)
+            _edge(store, bad, relation, "hub")
+            edges, nodes = store._table("graph_edges"), store._table("graph_nodes")
+            if spoiler in ("edge_pack", "bad_edge"):
+                raw = '{"pack_id": "B"}' if spoiler == "edge_pack" else "[1]"
+                _raw(store, f"UPDATE {edges} SET properties=:raw WHERE relation=:r", {"raw": raw, "r": relation})
+            if spoiler == "no_node":
+                _raw(store, f"DELETE FROM {nodes} WHERE node_id=:i", {"i": bad})
+
+        assert results() == before
+
+    def test_rows_outside_the_filters_do_not_change_a_random_graph(self, backend):
+        """The same graph twice, once with unreadable rows. The answers must be equal."""
+        import random
+
+        _name, store = backend
+        rng = random.Random(937)
+        nodes, edges = {}, {}
+        for i in range(18):
+            nodes[f"n{i:02d}"] = (rng.choice("AAAB"), rng.choice("ssst")) if i else ("A", "s")
+        while len(edges) < 90:
+            a, b = rng.sample(sorted(nodes), 2)
+            if rng.random() < 0.4:
+                a, b = rng.sample(["n00", b], 2) if b != "n00" else (a, b)
+            edges[(a, rng.choice(["about", "cites", "contains", "supports"]), b)] = rng.choice("AAAAAB")
+        for prefix, clean in (("full-", False), ("only-", True)):
+            kept = {n for n, scope in nodes.items() if not clean or scope == ("A", "s")}
+            store.upsert_nodes_batch([
+                {"node_type": "Item", "node_id": prefix + n, "properties": {"pack_id": nodes[n][0]},
+                 "space_id": nodes[n][1]} for n in sorted(kept)
+            ])
+            store.upsert_edges_batch([
+                {"from_type": "Item", "from_id": prefix + a, "relation": r, "to_type": "Item", "to_id": prefix + b,
+                 "properties": {"pack_id": p}}
+                for (a, r, b), p in edges.items() if {a, b} <= kept and not (clean and p == "B")
+            ])
+
+        for depth in (1, 2, 3):
+            for limit in (*range(1, 9), 100):
+                full, only = (
+                    [
+                        (a[5:], r, b[5:], hop) for a, r, b, hop in _picked(store.find_neighbors(
+                            prefix + "n00", depth=depth, limit=limit, pack_ids=["A"], spaces=["s"],
+                        ))
+                    ]
+                    for prefix in ("full-", "only-")
+                )
+                assert full == only, (depth, limit)
+
+    def test_space_filter_binds_nothing_and_reads_no_space_index(self, backend, monkeypatch):
+        """One space must not make the planner read all nodes of that space, and
+        many spaces must stay below the 999 variables of an old SQLite build."""
+        name, store = backend
+        store.upsert_nodes_batch([
+            {"node_type": "Item", "node_id": f"n{i:03d}", "properties": {"pack_id": "A"}, "space_id": "s"}
+            for i in range(250)
+        ])
+        store.upsert_edges_batch([
+            {"from_type": "Item", "from_id": "n000", "relation": "contains", "to_type": "Item", "to_id": f"n{i:03d}",
+             "properties": {"pack_id": "A"}} for i in range(1, 250)
+        ])
+        ran = []
+        fetch_all = store._fetch_all
+
+        def spy(sql, params):
+            ran.append((sql, params))
+            return fetch_all(sql, params)
+
+        monkeypatch.setattr(store, "_fetch_all", spy)
+        for spaces in (["s"], ["s", *(f"t{i}" for i in range(1000))]):
+            assert len(store.find_neighbors("n000", limit=240, pack_ids=["A"], spaces=spaces)) == 240
+        monkeypatch.undo()
+
+        assert max(len(params) for _sql, params in ran) <= 999
+        if name == "local":
+            for sql, params in ran:
+                plan = " ".join(row[3] for row in _raw(store, "EXPLAIN QUERY PLAN " + sql, params))
+                assert "idx_nodes_space" not in plan
+                assert "SCAN e" not in plan and "SCAN n" not in plan and "SCAN graph_" not in plan
+
     def test_more_groups_than_one_confirmation_chunk(self, backend):
         from opencrab.stores._sql_graph_base import _NEIGHBOR_CHUNK
 
@@ -556,10 +669,11 @@ class TestNeighborSelection:
         assert _ids(rows) == {"ok"}
 
     def test_rows_that_pass_only_the_sql_filter_are_excluded(self, backend):
-        """The SQL filter compares the JSON text of a composite pack_id, and the
-        space column. The Python policy decides on the value and the merged space."""
+        """The SQL filter compares the JSON text of a composite pack_id. The Python
+        policy decides on the value. A space must match in the column and in the
+        merged properties."""
         _name, store = backend
-        for name in ("hub", "ok", "composite", "moved"):
+        for name in ("hub", "ok", "composite", "moved", "column"):
             _node(store, name)
             if name != "hub":
                 _edge(store, "hub", "contains", name)
@@ -569,6 +683,8 @@ class TestNeighborSelection:
         ):
             _raw(store, f"UPDATE {store._table('graph_nodes')} SET properties=:raw WHERE node_id=:i",
                  {"raw": raw, "i": target})
+        _raw(store, f"UPDATE {store._table('graph_nodes')} SET space_id='t', properties=:raw WHERE node_id=:i",
+             {"raw": '{"id": "column", "pack_id": "A", "space": "s"}', "i": "column"})
 
         assert _ids(store.find_neighbors("hub", pack_ids=["A", '["A"]'], spaces=["s"])) == {"ok"}
 
@@ -576,12 +692,21 @@ class TestNeighborSelection:
     def test_edge_update_that_moves_the_row_keeps_the_result(self, backend, scope):
         name, store = backend
         _node(store, "hub")
+        _node(store, "before")
+        _edge(store, "before", "contains", "hub")
         for i in range(60):
             _node(store, f"n{i:03d}")
             _edge(store, "hub", "contains", f"n{i:03d}", note="x" * 400)
             _node(store, f"i{i:03d}")
             _edge(store, f"i{i:03d}", "supports", "hub", note="x" * 400)
-        before = [_picked(store.find_neighbors("hub", depth=d, limit=5, **_SCOPES[scope])) for d in (1, 2)]
+
+        def results():
+            return [
+                _picked(store.find_neighbors(anchor, depth=depth, limit=5, **_SCOPES[scope]))
+                for anchor, depth in (("hub", 1), ("before", 2))
+            ]
+
+        before = results()
         table = store._table("graph_edges")
         page = f"SELECT (ctid::text::point)[0] FROM {table} WHERE to_id=:t"
         old_page = _raw(store, page, {"t": "n001"}) if name == "pg" else None
@@ -593,9 +718,10 @@ class TestNeighborSelection:
 
         if name == "pg":
             assert _raw(store, page, {"t": "n001"}) != old_page, "the update must move the row to another page"
-        after = [_picked(store.find_neighbors("hub", depth=d, limit=5, **_SCOPES[scope])) for d in (1, 2)]
+        after = results()
         assert after == before
         assert ("hub", "contains", "n001", 1) in after[0]
+        assert ("hub", "contains", "n001", 2) in after[1]
 
     def test_insertion_order_and_collation_do_not_change_the_result(self, backend):
         """The expected list is written out, so SQLite and PostgreSQL agree with
