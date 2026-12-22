@@ -132,6 +132,15 @@ class TestFailure:
         assert _body(result) == payload
 
     @pytest.mark.parametrize("era", ERAS)
+    @pytest.mark.parametrize("value", ["", None])
+    def test_empty_error_value_is_still_a_failure(self, server, era, value):
+        """The judgment reads the presence of the key, not the truth of its value."""
+        with patch("opencrab.mcp.server.dispatch_tool", return_value={"error": value}):
+            result = _call(server, era)
+        _assert_failure(result, era)
+        assert _body(result) == {"error": value}
+
+    @pytest.mark.parametrize("era", ERAS)
     @pytest.mark.parametrize("exc_type", [ToolArgumentError, ForbiddenArgumentError])
     def test_curated_argument_error_sets_is_error(self, server, era, exc_type):
         with patch("opencrab.mcp.server.dispatch_tool", side_effect=exc_type("bad argument x694")):

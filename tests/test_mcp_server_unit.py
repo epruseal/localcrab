@@ -79,8 +79,9 @@ class TestHandleRequestNormal:
 class TestHandleRequestError:
     def test_tools_call_tool_exception_is_caught_and_returned_as_error_content(self, server):
         """A tool raising a plain Exception must NOT surface as a JSON-RPC
-        error response — server.py:202-204 catches it and returns a normal
-        success envelope whose content encodes {"error": safe_tool_error(...)}.
+        error response — server.py:202-204 catches it and returns a tool
+        result with ``isError: true`` (#694) whose content encodes
+        {"error": safe_tool_error(...)}.
 
         #168: the caller-facing text is built from the tool name and the
         exception's type name only, never `str(exc)` -- a backend error

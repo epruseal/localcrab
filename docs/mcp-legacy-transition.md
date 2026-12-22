@@ -56,7 +56,7 @@ grep -rln '"method": "initialize"\|"method": "ping"' tests/
 ### 재현
 
 ```bash
-.venv/bin/pytest tests/test_mcp_legacy_call_shape.py tests/test_mcp_protocol_2026.py -q
+.venv/bin/pytest tests/test_mcp_legacy_call_shape.py tests/test_mcp_protocol_2026.py tests/test_issue694_tools_call_is_error.py -q
 ```
 
 ## 4. 제거를 승인할 수 있는 조건
