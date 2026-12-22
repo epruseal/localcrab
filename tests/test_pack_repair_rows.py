@@ -689,6 +689,35 @@ def test_backup_failure_writes_nothing(world, caplog):
     assert [event["phase"] for event in _events(caplog)] == ["start", "failed"]
 
 
+def test_rows_left_after_the_apply_are_not_a_success(world, monkeypatch):
+    """적용한 뒤 다시 계획해 고칠 행이 남았거나 계획하지 못하면 성공으로 끝나지 않는다."""
+    _registry_type(world)
+    from opencrab.stores.sql_store import shared_write_unit
+
+    late, plan = f"{A}-e0", _plan(world)
+    real = repair._apply_all
+
+    def then_break(settings, principal, stores, approved, out):
+        real(settings, principal, stores, approved, out)
+        with shared_write_unit(stores.sql) as conn:
+            conn.execute("UPDATE ontology_nodes SET node_type = 'Topic' WHERE node_id = ?", (late,))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(repair, "_apply_all", then_break)
+        out = _apply(world, plan)
+    assert (out["ok"], out["repaired"], out["failed"], out["remaining"]) == (False, [NODE], [], [late])
+
+    def refuse(*args, **kwargs):
+        raise admin.AdminError("store_unreadable", "x")
+
+    plan = _plan(world)
+    with monkeypatch.context() as patched:
+        patched.setattr(repair, "plan", refuse)
+        out = _apply(world, plan)
+    assert (out["ok"], out["repaired"], out["remaining"]) == (False, [late], None) and out["backup"]
+    assert _plan(world).actions == []
+
+
 def test_events_share_one_run_id(world, monkeypatch, caplog):
     """시작과 끝은 응답과 같은 식별자를 쓴다. 중단은 취소로 남고 끝난 id는 온전하다."""
     _registry_type(world)
@@ -741,6 +770,7 @@ def test_cli_plans_then_applies_the_approved_plan(world):
     done = _cli(world, "--all", "--apply", "--plan-sha256", plan["plan_sha256"], "--backup-to", str(world.backups))
     assert done.exit_code == 0, done.output
     assert json.loads(done.stdout)["repaired"] == [NODE] and SECRET not in done.output
+    assert json.loads(done.stdout)["remaining"] == []
     assert _hits(world.audit()) == {}
 
 

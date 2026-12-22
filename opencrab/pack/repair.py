@@ -494,18 +494,27 @@ def apply(settings: Any, principal: Any, stores: Any, approved: Plan, *, plan_sh
     started = time.monotonic()
     run_id = uuid.uuid4().hex
     out: dict[str, Any] = approved.public() | {"mode": "apply", "run_id": run_id, "backup": None, "repaired": [],
-                                               "failed": []}
+                                               "failed": [], "remaining": []}
     if not approved.actions:
         return out | {"ok": True}
     _event(run_id, "start", started, out)
     try:
         out["backup"] = _backup(settings, backup_to)
         _apply_all(settings, principal, stores, approved, out)
+        out["remaining"] = _remaining(settings, principal, approved.pack)
     except BaseException as exc:
         _event(run_id, "failed" if isinstance(exc, Exception) else "cancelled", started, out)
         raise
     _event(run_id, "completed", started, out)
-    return out | {"ok": not out["failed"]}
+    return out | {"ok": not out["failed"] and out["remaining"] == []}
+
+
+def _remaining(settings: Any, principal: Any, pack: str | None) -> list[str] | None:
+    """적용 뒤 같은 범위를 다시 계획해 남은 id를 돌려준다. 계획하지 못하면 ``None``이고 성공이 아니다."""
+    try:
+        return [action.rows.node_id for action in plan(settings, principal, pack).actions]
+    except AdminError:  # 이미 쓴 결과와 백업 위치를 잃지 않게 거부로 끝내지 않는다.
+        return None
 
 
 def _backup(settings: Any, backup_to: str) -> str:
