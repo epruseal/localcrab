@@ -58,6 +58,11 @@ longer than ``_AUTH_DEADLINE_SECONDS`` and a full auth queue
 header, a blank token) stay 401 and never enter the queue. See
 ``docs/issue-580-auth-unavailable.md``.
 
+SHUTDOWN (#932, #590). A stop signal ends every wait for a busy write.lock and
+refuses tool calls that have not started. A running call gets until
+``MCP_HTTP_SHUTDOWN_TIMEOUT``. Then ``mcp_shutdown_scope`` stops the BM25 worker
+and closes the stores. See ``docs/issue-932-http-shutdown.md``.
+
 Run with a single uvicorn worker — the underlying chroma PersistentClient is
 single-process only.
 """
@@ -68,9 +73,10 @@ import asyncio
 import contextvars
 import logging
 import queue
+import signal
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Any
@@ -89,9 +95,10 @@ from opencrab.auth import (
     verify_token,
 )
 from opencrab.common.json_transport import serialize_jsonrpc_response
+from opencrab.locking import cancel_write_lock_waits
 from opencrab.mcp import protocol
 from opencrab.mcp import tools as tools_pkg
-from opencrab.mcp.server import MCPServer
+from opencrab.mcp.server import INTERNAL_ERROR, MCPServer
 from opencrab.mcp.tools import tool_pool_kind
 from opencrab.observability import db_errors
 
@@ -109,6 +116,7 @@ __all__ = [
     "install_mcp_no_store",
     "install_mcp_origin_guard",
     "mcp_router",
+    "mcp_shutdown_scope",
     "refuse_stale_shared_secret_env",
 ]
 
@@ -315,6 +323,131 @@ def _pool(name: str) -> ThreadPoolExecutor:
         return pool
 
 
+# #932: shutdown state of this process. A signal handler sets `_stopping`, so
+# it is a plain attribute (an Event takes a lock in `set()`). `_running` maps
+# each tool call that a pool thread runs to its label and its start time.
+_stopping = False
+_running: dict[object, tuple[str, float]] = {}
+_RUNNING_LOCK = threading.Lock()
+# How long the server waits for the cleanup after the last request. It covers
+# the BM25 worker wait (2 seconds plus tools.CONTEXT_CLOSE_SECONDS) and the
+# store closes.
+_CLEANUP_SECONDS = 10.0
+
+
+class _ServerStoppingError(Exception):
+    """The server stops, so this call was not run."""
+
+
+def _begin_shutdown() -> None:
+    """Refuse calls that have not started and end write.lock waits.
+
+    A signal handler calls this. It only sets two flags.
+    """
+    global _stopping
+    _stopping = True
+    cancel_write_lock_waits()
+
+
+def _run_call(label: str, fn: Callable[..., Any], *args: Any) -> Any:
+    """Run one call on a pool thread and keep it in ``_running`` meanwhile."""
+    key = object()
+    with _RUNNING_LOCK:
+        if _stopping:
+            raise _ServerStoppingError
+        _running[key] = (label, time.monotonic())
+    try:
+        return fn(*args)
+    finally:
+        with _RUNNING_LOCK:
+            del _running[key]
+
+
+def _close_mcp_stores() -> None:
+    """Stop the BM25 worker and close the tool stores.
+
+    The log line means that every ``close()`` returned without an error. A store
+    that handles its own close error does not show it here.
+
+    The token stores of the auth worker stay open: that worker only reads, and a
+    lookup can still run on it.
+    """
+    started = time.monotonic()
+    if tools_pkg.close_context(tools_pkg.CONTEXT_CLOSE_SECONDS):
+        logger.info(
+            "MCP shutdown: BM25 worker stopped and stores closed in %.1fs",
+            time.monotonic() - started,
+        )
+
+
+@asynccontextmanager
+async def mcp_shutdown_scope() -> AsyncIterator[None]:
+    """Lifespan part that stops the MCP side of an app in order (#932, #590).
+
+    Both apps that mount ``mcp_router`` use it, whatever starts them. On entry
+    it puts ``_begin_shutdown`` in front of the stop signal handlers of the
+    server. uvicorn sends the lifespan shutdown only after the last request ends
+    or its graceful timeout passes, so the lifespan alone is too late to end a
+    write.lock wait. The startup steps of an app can wait for write.lock too, so
+    the scope goes around them. On exit it closes the stores, unless a call
+    still runs.
+    """
+    global _stopping
+    _stopping = False
+    cancel_write_lock_waits(False)
+    previous: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            handler = signal.getsignal(sig)
+            if callable(handler):
+                previous[sig] = handler
+
+        def on_stop(sig: int, frame: Any) -> None:
+            _begin_shutdown()
+            previous[sig](sig, frame)
+
+        for sig in previous:
+            signal.signal(sig, on_stop)
+        # A signal that came before this point reached only the uvicorn server
+        # (its ``handle_exit`` is the previous handler). No other signal follows.
+        if any(getattr(getattr(h, "__self__", None), "should_exit", False) for h in previous.values()):
+            _begin_shutdown()
+    try:
+        yield
+    finally:
+        signalled = _stopping
+        # A server can stop without a signal. No call may start under the cleanup.
+        _begin_shutdown()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        await _close_after_last_call()
+        if not signalled:  # the host process goes on
+            _stopping = False
+            cancel_write_lock_waits(False)
+
+
+async def _close_after_last_call() -> None:
+    now = time.monotonic()
+    with _RUNNING_LOCK:
+        running = [f"{label} ({now - since:.1f}s)" for label, since in _running.values()]
+    if running:
+        # A thread cannot be stopped. Closing a store under it is not safe. The
+        # end of the process releases the stores, and SQLite rolls an open
+        # transaction back.
+        logger.warning(
+            "MCP shutdown: %d call(s) still running after the graceful timeout: %s; "
+            "stores stay open", len(running), ", ".join(running),
+        )
+        return
+    # A close can block, so it runs on a daemon thread with a limit.
+    closer = threading.Thread(target=_close_mcp_stores, name="mcp-close", daemon=True)
+    closer.start()
+    while closer.is_alive() and time.monotonic() - now < _CLEANUP_SECONDS:
+        await asyncio.sleep(0.02)
+    if closer.is_alive():
+        logger.warning("MCP shutdown: store cleanup still running after %.0fs", _CLEANUP_SECONDS)
+
+
 # #580: the token lookup runs on its own worker instead of a pool, so that the
 # bound on waiting work is the queue itself. `ThreadPoolExecutor.submit` puts the
 # item on its queue and then starts a thread, and a failure between the two
@@ -481,6 +614,13 @@ def _call_kind(item: Any, principal: Principal) -> str | None:
     params = item.get("params")
     name = params.get("name") if isinstance(params, dict) else None
     return tool_pool_kind(name, principal) or "unknown"
+
+
+def _call_label(pool: str, item: Any, principal: Principal) -> str:
+    """The pool and the tool name for a log line. A name the caller cannot use
+    is "unknown": it is client text."""
+    known = _call_kind(item, principal) in ("read", "write")
+    return f"{pool}:{item['params']['name'] if known else 'unknown'}"
 
 
 def _choose_pool(items: list[Any], principal: Principal) -> str | None:
@@ -655,12 +795,20 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
         awaiting task is cancelled, the cancellation is passed on to the
         executor future. A job the worker has not started by then does not run.
         A job that has started finishes on its thread and its result is
-        dropped.
+        dropped. A single call that starts after a stop signal does not run and
+        answers 503 (#932).
         """
         ctx = contextvars.copy_context()
-        return await asyncio.get_running_loop().run_in_executor(
-            _pool(pool_name), ctx.run, fn, *args
-        )
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                _pool(pool_name), ctx.run, fn, *args
+            )
+        except _ServerStoppingError:
+            raise HTTPException(
+                status_code=503,
+                detail="Server is stopping; this call was not run",
+                headers={"Retry-After": TOKEN_STORE_RETRY_AFTER, **_NO_STORE},
+            ) from None
 
     async def _check_off_loop(
         request: Request, creds: HTTPAuthorizationCredentials | None
@@ -703,6 +851,23 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
 
     def _handle_batch(items: list[Any]) -> list[Any]:
         return [r for r in (server.handle_request(item) for item in items) if r is not None]
+
+    def _run_batch(pool: str, items: list[Any], principal: Principal) -> list[Any]:
+        """A batch with a tools/call. It is one pool job, and each item is one
+        call (#932): a stop ends the batch between two items, never inside one."""
+        out = []
+        for item in items:
+            try:
+                resp = _run_call(_call_label(pool, item, principal), server.handle_request, item)
+            except _ServerStoppingError:
+                if not isinstance(item, dict) or "id" not in item:
+                    continue
+                resp = server._error_response(
+                    item["id"], INTERNAL_ERROR, "Server is stopping; this request was not run"
+                )
+            if resp is not None:
+                out.append(resp)
+        return out
 
     @router.post("/mcp")
     @router.post("/mcp/", include_in_schema=False)
@@ -751,7 +916,7 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
                 if pool is None:
                     out = _handle_batch(body)
                 else:
-                    out = await _offload(pool, _handle_batch, body)
+                    out = await _offload(pool, _run_batch, pool, body, principal)
                 if not out:
                     return Response(status_code=202, headers=_NO_STORE)
                 return _jsonrpc_response(out, headers=_NO_STORE)
@@ -846,7 +1011,9 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
             if pool is None:
                 resp = server.handle_request(body)
             else:
-                resp = await _offload(pool, server.handle_request, body)
+                resp = await _offload(
+                    pool, _run_call, _call_label(pool, body, principal), server.handle_request, body
+                )
             # Notifications (no id) get no body → 202 Accepted
             if resp is None:
                 return Response(status_code=202, headers=_NO_STORE)
@@ -1003,25 +1170,26 @@ async def _startup_registry_check(app: FastAPI) -> Any:
     from opencrab.stores.factory import make_graph_store, make_sql_store
 
     cfg = get_settings()
-    # Build both stores inside the try (#578). A constructor raises when
-    # write.lock stays busy. The finally block then closes the store that
-    # already exists.
-    startup_sql = startup_graph = None
-    try:
-        # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
-        with db_errors.reraise_redacted(logger, "MCP HTTP startup registry check failed"):
-            startup_sql = make_sql_store(cfg)
-            startup_graph = make_graph_store(cfg)
-            assert_registry_covers_graph(startup_sql, startup_graph)
-    finally:
-        for store in (startup_sql, startup_graph):
-            close = getattr(store, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:
-                    pass
-    yield
+    async with mcp_shutdown_scope():
+        # Build both stores inside the try (#578). A constructor raises when
+        # write.lock stays busy. The finally block then closes the store that
+        # already exists.
+        startup_sql = startup_graph = None
+        try:
+            # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
+            with db_errors.reraise_redacted(logger, "MCP HTTP startup registry check failed"):
+                startup_sql = make_sql_store(cfg)
+                startup_graph = make_graph_store(cfg)
+                assert_registry_covers_graph(startup_sql, startup_graph)
+        finally:
+            for store in (startup_sql, startup_graph):
+                close = getattr(store, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+        yield
 
 
 def create_app(*, allow_query_token: bool = False) -> FastAPI:

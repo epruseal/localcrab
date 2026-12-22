@@ -27,9 +27,11 @@ from opencrab.config import get_settings
 from opencrab.mcp import protocol
 from opencrab.mcp.protocol import ProtocolValidationError
 from opencrab.mcp.tools import (
+    CONTEXT_CLOSE_SECONDS,
     ForbiddenArgumentError,
     ToolArgumentError,
     UnknownToolError,
+    close_context,
     dispatch_tool,
     safe_tool_error,
     tools_for_principal,
@@ -109,10 +111,16 @@ class MCPServer:
     def run(self) -> None:
         """
         Main event loop: read JSON-RPC requests from stdin, write responses
-        to stdout. Runs until EOF or interrupt.
+        to stdout. Runs until EOF or interrupt. Then it closes the tool
+        context (#590).
         """
         logger.info("OpenCrab MCP server starting (name=%s, version=%s)", self._name, self._version)
+        try:
+            self._read_loop()
+        finally:
+            close_context(CONTEXT_CLOSE_SECONDS)
 
+    def _read_loop(self) -> None:
         for raw_line in sys.stdin:
             raw_line = raw_line.strip()
             if not raw_line:
