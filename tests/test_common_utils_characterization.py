@@ -249,7 +249,7 @@ def test_file_sha256_binary_all_bytes(tmp_path, sha256_impls):
 
 
 def test_file_sha256_all_impls_agree(tmp_path, sha256_impls):
-    """The four implementations are byte-for-byte equivalent on arbitrary data."""
+    """The three names give the same digest for arbitrary data."""
     p = tmp_path / "mixed.dat"
     p.write_bytes(b"\x00\x01mixed \xed\x95\x9c\xea\xb8\x80 content" * 1000)
     results = {label: fn(p) for label, fn in sha256_impls.items()}

@@ -377,7 +377,7 @@ FIFO 특성상 항상 레벨(홉) 단위로 진행되므로, 한 홉의 프론�
 |---|---|---|---|
 | 잔존 행(해당 pack_id) | 0 | 0 | ✅ |
 | 고아 행(삭제된 id) | 0 | 0 | ✅ |
-| 전체 행수 델타 | 지운 팩의 벡터 수와 같음 | 같음 | ✅ |
+| 전체 행수 감소량 | 지운 팩의 벡터 수와 같음 | 같음 | ✅ |
 
 **백업/복구 게이트** (`pg_dump -Fc` → DB drop/recreate → `pg_restore`, 4스토어 행수
 재대조):
@@ -386,7 +386,7 @@ FIFO 특성상 항상 레벨(홉) 단위로 진행되므로, 한 홉의 프론�
 |---|---|
 | `pg_dump` 소요 / 덤프 크기 | 2m22.6s / 730MB |
 | `pg_restore` 소요(HNSW 재빌드 포함, 병렬 3워커 자동 채택) | 6m41.0s |
-| 복구 후 행수 | graph_nodes 154,561 / graph_edges 431,377 / doc_nodes 156,744 / doc_sources 64,801 / audit_log 1,711,237 / opencrab_vectors_kure 179,780 — **사전 수치와 전부 일치** |
+| 복구 후 행수 | graph_nodes 154,561 / graph_edges 431,377 / doc_nodes 156,744 / doc_sources 64,801 / audit_log 1,711,237 / opencrab_vectors_kure 179,780(위 삭제 시험 뒤의 수) — **사전 수치와 전부 일치** |
 | 게이트(1커맨드 왕복 완전 복구) | ✅ **PASS** |
 
 **라이브 무간섭** (적재/HNSW 빌드/restore 전 구간, `POST /mcp initialize` 프로브):

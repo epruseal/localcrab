@@ -324,15 +324,12 @@ def _normalize_space(props: dict[str, Any], space_id: str | None) -> tuple[dict[
     ``upsert_node``/``upsert_nodes_batch``
     from here on. It does NOT retroactively fix rows already divergent
     before this shipped (measured 0 live, so nothing to backfill), and it
-    does NOT cover writers that bypass these methods entirely --
-    ``scripts/migrate_sqlite_to_pg.py`` INSERTs into ``graph_nodes``
-    directly (codex review [4]/[7]); left as-is per that review (a
-    follow-up, not this fix's scope), noted here so this docstring does not
-    overstate the invariant's reach.
+    does NOT cover writers that bypass these methods entirely, such as a
+    direct edit of the ``graph_nodes`` table.
     # ponytail: SQL predicates (find_neighbors, export_nodes,
     # count_exported_nodes, _scan_space_matching) still filter on the raw
     # space_id column, not an effective-space expression -- a row written
-    # out-of-band (the script above, a direct DB edit, a restored
+    # out-of-band (a direct DB edit, a restored
     # backup) could still be divergent and still starve a LIMIT-bound query
     # the way issue #118 describes. Upgrade path if that ever measures
     # nonzero again: either re-run the backfill query above, or push

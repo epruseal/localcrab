@@ -897,7 +897,7 @@ evidence 노드는 같은 id의 청크를 가져야 하고, 같은 id의 evidenc
 resource id와 같으면 같은 원소로 뭉쳐 dedup이 **과소** 방향으로만 틀어진다(과다
 계수는 없다).
 
-측정(2026-08-12, `by-pack`의 모든 팩을 다시 채점): 청크의 `source`가 결측이고 `document_id`가
+측정(2026-08-12, `by-pack`에서 채점할 수 있는 모든 팩을 다시 채점): 청크의 `source`가 결측이고 `document_id`가
 resource를 가리키는 대화 기록 팩만 점수가 올랐다. 나머지 팩은 diff 0이다.
 
 재현(이 커밋의 `score.py`와 임의 이전 커밋을 대조):
@@ -918,7 +918,7 @@ pytest 대상: `tests/test_pack_gates_score.py`의 `TestSourceCoverageResourceFa
 
 ### 채점하지 못하는 팩
 
-팩 디렉터리에 `nodes.jsonl`이 없으면 `grade_pack`은 `None`을 돌려준다
+팩 디렉터리에 `nodes.jsonl`도 그 분할 파일도 없거나 읽을 노드가 하나도 없으면 `grade_pack`은 `None`을 돌려준다
 (`None`은 "검사 불가"이지 "0점"이 아니다, `TestMissingNodesFileIsNotAVerdict` 참고).
 전수 채점의 팩 수를 셀 때는 이런 디렉터리를 빼고 센다.
 
