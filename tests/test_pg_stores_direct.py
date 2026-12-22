@@ -485,6 +485,25 @@ class TestPgVectorStoreDirect:
             with pg_engine.begin() as conn:
                 conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
 
+    @pytest.mark.parametrize("stored", ["[]", "0", "false", "[1]"])
+    def test_metadata_that_is_not_an_object_has_no_readable_owner(self, pg_engine, stored) -> None:
+        from opencrab.pack.write_gate import CONFLICT_UNVERIFIABLE, source_identity_conflict
+
+        table = f"t{uuid.uuid4().hex[:8]}_damaged"
+        store = PgVectorStore(
+            pg_engine, embedding_function=_fake_embed(4), dim=4, collection_name=table
+        )
+        try:
+            store.upsert_texts(["doc"], [{"pack_id": "packA"}], ["v1"])
+            assert source_identity_conflict(None, store, source_id="v1", pack_id="packA") is None
+            with pg_engine.begin() as conn:
+                conn.execute(text(f"UPDATE {table} SET metadata = CAST(:value AS jsonb)"), {"value": stored})
+            verdict = source_identity_conflict(None, store, source_id="v1", pack_id="packB")
+            assert verdict == CONFLICT_UNVERIFIABLE
+        finally:
+            with pg_engine.begin() as conn:
+                conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
+
     def test_where_filter_matches_and_excludes(self, pg_engine) -> None:
         table = f"t{uuid.uuid4().hex[:8]}_wheretest"
         store = PgVectorStore(

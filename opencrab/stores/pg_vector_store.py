@@ -658,9 +658,10 @@ class PgVectorStore:
         if row is None:
             return None
         meta = row.metadata
-        if not isinstance(meta, dict):
-            meta = json.loads(meta) if meta else {}
-        return {"id": row.node_id, "document": row.document, "metadata": meta}
+        if meta and not isinstance(meta, dict):
+            meta = json.loads(meta)
+        # An empty list stays a list. The ownership check refuses it (#952).
+        return {"id": row.node_id, "document": row.document, "metadata": {} if meta is None else meta}
 
     # ------------------------------------------------------------------
     # 팩 단위 raw export/import (#200)

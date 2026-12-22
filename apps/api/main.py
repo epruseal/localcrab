@@ -55,7 +55,12 @@ from opencrab.ontology.builder import (
 from opencrab.ontology.impact import ImpactEngine
 from opencrab.ontology.query import HybridQuery
 from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
-from opencrab.pack.write_gate import IdentityUnverifiableError, reject_boundary_identity
+from opencrab.pack.write_gate import (
+    CONFLICT_UNVERIFIABLE,
+    IdentityUnverifiableError,
+    identity_rejection,
+    reject_boundary_identity,
+)
 from opencrab.services.pack_selection import (
     mcp_warning_text,
     resolve_packs,
@@ -296,16 +301,23 @@ def _docs_available(docs: Any) -> bool:
 
 
 def _source_owner(docs: Any, source_id: str) -> str | None:
+    """The user of a stored source, or None when no such source exists.
+
+    A row that cannot be read is not a missing row (#952). As a missing row it became
+    a new source, and the limit of the free tier answered 429 for an update.
+    """
     if not _docs_available(docs):
         return None
 
     try:
         source = docs.get_source(source_id)
-    except Exception:
-        return None
+    except Exception as exc:  # noqa: BLE001 -- the handler logs the chained cause
+        raise identity_rejection("source", source_id, CONFLICT_UNVERIFIABLE) from exc
 
     if not source:
         return None
+    if source.get("property_decode_error"):
+        raise identity_rejection("source", source_id, CONFLICT_UNVERIFIABLE)
     metadata = source.get("metadata") or {}
     return metadata.get("user_id")
 
@@ -1080,9 +1092,8 @@ def _write_raised(source: str, exc: Exception) -> HTTPException:
     if isinstance(exc, PackStateChangedError):
         return _refused_write(status.HTTP_409_CONFLICT, _PACK_CHANGED, {})
     if isinstance(exc, IdentityUnverifiableError):
-        return _refused_write(
-            status.HTTP_503_SERVICE_UNAVAILABLE, client_error_text(source, exc), {}
-        )
+        # `identity_reject_message` writes this text. It has the id of the caller and a fixed phrase.
+        return _refused_write(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc), {})
     refused = isinstance(exc, (GraphSchemaMigrationRequired, GraphWriteUnavailable))
     name = type(exc).__name__
     state = f"unavailable ({name})" if refused else f"error: {name}"

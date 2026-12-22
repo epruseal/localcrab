@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import sqlite_vec
 from fastapi.testclient import TestClient
 
 from apps.api import main as api
@@ -104,11 +105,20 @@ class Rest:
                     out[path.name, name] = sorted(map(repr, rows))
         return out
 
-    def execute(self, sql, *params):
+    def execute(self, sql, *params, name="graph.db"):
         """Change a row outside the app, as another process does."""
-        name = "single.db" if self.single else "graph.db"
+        name = "single.db" if self.single else name
         with contextlib.closing(sqlite3.connect(self.tmp_path / name)) as conn, conn:
+            if name == "vec.db" or self.single:
+                conn.enable_load_extension(True)
+                sqlite_vec.load(conn)
+                conn.enable_load_extension(False)
             assert conn.execute(sql, params).rowcount != 0
+
+    def set_tier(self, tier):
+        auth = api.app.dependency_overrides[api.require_auth]()
+        changed = api.AuthContext(user_id=auth.user_id, tier=tier, principal=auth.principal)
+        api.app.dependency_overrides[api.require_auth] = lambda: changed
 
     def start_deletion(self, pack_id):
         incarnation = self.sql.shared_file.pack_incarnation(pack_id)
@@ -471,10 +481,7 @@ def test_a_damaged_row_is_a_503(either, path, body, damaged, named):
     before = either.tables()
     stores = _assert_refused(either, either.post(path, body), 503, f"{named}: {UNVERIFIABLE}")
     assert stores == {}
-    after = either.tables()
-    changed = {key[1] for key in before if before[key] != after[key]}
-    # A source write creates the default pack of this user before it reads the row.
-    assert changed <= ({"packs"} if path == "/api/ingest" else set()), changed
+    assert either.tables() == before
     _assert_no_record(either)
 
 
@@ -490,6 +497,48 @@ def test_a_failed_ownership_read_is_a_503(either, monkeypatch, path, body, store
     ident = {"/api/nodes": "n925", "/api/edges": "from925", "/api/ingest": "s948"}[path]
     assert _assert_refused(either, either.post(path, body), 503, f"{ident}: {UNVERIFIABLE}") == {}
     _assert_no_record(either)
+
+
+@pytest.mark.parametrize("metadata", ["[]", "[1]", '"text"', "0"])
+@pytest.mark.parametrize(("path", "body", "ident"), [
+    ("/api/nodes", NODE_ARGS, "n925"), ("/api/ingest", SOURCE, "s948"),
+])
+def test_a_damaged_vector_row_is_a_503(either, path, body, ident, metadata):
+    """Only the vector store has a row, and its metadata is not an object.
+
+    The row belongs to another pack. The vector store found that only after the graph
+    and the document store had saved the write.
+    """
+    vector = sqlite_vec.serialize_float32([1.0, 1.0, 0.0, 0.5])
+    either.execute(either.vec._insert_sql(), ident, "pack952", vector, "text", metadata, name="vec.db")
+    before = either.tables()
+    assert _assert_refused(either, either.post(path, body), 503, f"{ident}: {UNVERIFIABLE}") == {}
+    assert either.tables() == before
+    assert either.vec.get_by_id(ident)["document"] == "text"
+    _assert_no_record(either)
+
+
+def test_the_free_tier_updates_its_source_and_refuses_a_second_one(either):
+    either.set_tier("free")
+    assert either.ingest().status_code == 200
+    assert either.ingest(text="new body").status_code == 200
+    response = either.ingest(source_id="second")
+    assert response.status_code == 429, response.text
+    assert either.where("second") == set()
+    assert len(either.events("ingest")) == 2
+
+
+@pytest.mark.parametrize("fault", ["raises", "damaged"])
+def test_the_free_tier_limit_does_not_hide_an_unreadable_source(either, monkeypatch, fault):
+    either.set_tier("free")
+    assert either.ingest().status_code == 200
+    if fault == "raises":
+        monkeypatch.setattr(either.docs, "get_source", _raise)
+    else:
+        either.execute("UPDATE doc_sources SET metadata = '[]' WHERE source_id = 's948'", name="doc_store.db")
+    before = either.tables()
+    assert _assert_refused(either, either.ingest(text="new"), 503, f"s948: {UNVERIFIABLE}") == {}
+    assert either.tables() == before
 
 
 @pytest.mark.parametrize("path", ["/api/nodes", "/api/edges", "/api/ingest"])
