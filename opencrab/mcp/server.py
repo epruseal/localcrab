@@ -512,8 +512,8 @@ class MCPServer:
         # The carve-out: a present but FALSY non-object ``arguments``
         # (null/[]/0/0.0/false/"") is normalised to {} and the tool runs
         # today, so a client serialising an absent optional as JSON null
-        # keeps working. Aligning that would break a call that works, and
-        # is deferred to the D-clause removal (#251). Normalising here (on
+        # keeps working. Aligning that would break a call that works, so
+        # legacy keeps it (#251: the legacy path stays). Normalising here (on
         # a copy -- the caller's dict is never mutated) rather than
         # flagging the shared validator keeps opencrab/mcp/protocol.py the
         # single strict source for the modern era.
