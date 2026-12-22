@@ -399,6 +399,56 @@ def test_rows_without_pack_are_counted_per_table(world):
     assert _hits(out) == {"rows_without_pack": 1, "document_owner_differs": 1, "vector_owner_differs": 1}
 
 
+def test_edge_to_a_node_without_pack_is_not_an_owner_finding(world):
+    """소유 팩이 없는 옛 노드로 가는 엣지는 저장소가 허용한다. 그 노드는 ``rows_without_pack``이 센다."""
+    world.run("graph", "UPDATE graph_nodes SET properties = json_remove(properties, '$.pack_id') WHERE node_id = ?",
+              (f"{A}-e2",))
+    out = world.audit()
+    assert out["checks"]["edge_endpoint_owner_differs"]["count"] == 0
+    assert out["checks"]["rows_without_pack"]["count"] == 1
+
+
+@pytest.mark.parametrize("value", ["0", "false", "''", "null"])
+def test_empty_pack_values_are_rows_without_pack(world, value):
+    """저장된 ``pack_id``가 빈 값, 0, false, null이면 소유 팩이 없다."""
+    world.run("docs", "UPDATE doc_sources SET metadata = json_set(metadata, '$.pack_id', "
+                      + (f"json('{value}')" if value != "''" else "''") + ") WHERE source_id = ?", (f"{A}-src",))
+    tables = world.audit()["checks"]["rows_without_pack"]["tables"]
+    assert tables["doc_sources"]["count"] == 1
+
+
+@pytest.mark.parametrize("column", ["created_by", "node_id"])
+def test_dataset_node_that_is_not_a_title_anchor_needs_its_document(world, column):
+    """예외는 만든 이와 id 규약이 모두 맞는 제목 백필 앵커뿐이다."""
+    _title_anchor(world, A)
+    if column == "created_by":
+        world.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.created_by', 'other') "
+                           "WHERE node_id = ?", (anchor_node_id(A),))
+    else:
+        world.run("graph", "INSERT INTO graph_nodes(node_type, node_id, space_id, properties) SELECT node_type, "
+                           "'other', space_id, properties FROM graph_nodes WHERE node_id = ?", (anchor_node_id(A),))
+    assert _hits(world.audit()) == {"document_missing": 1, "registry_missing": 1} == _hits(world.audit(A))
+
+
+def test_pack_result_holds_only_findings_of_that_pack(world):
+    """두 팩에 걸친 id에서, 한 팩만의 어긋남과 상태는 다른 팩의 결과에 나오지 않는다."""
+    _vector_owner(world)
+    _registry_missing(world)
+    _status("partial")(world)
+    _nan(world)
+    assert _hits(world.audit(B, json_values=True)) == {"vector_owner_differs": 1}
+    assert _hits(world.audit(A, json_values=True)) == {
+        "vector_owner_differs": 1, "registry_missing": 1, "pack_partial": 1, "json_not_standard": 1}
+
+
+def test_deleted_vectors_are_not_read(world):
+    """지운 벡터는 그 팩의 행으로 세지 않는다."""
+    before = world.audit(A)["counts"]["vectors"]
+    world.run("vec", f"DELETE FROM {VEC} WHERE node_id = ?", (f"{A}-e3",))
+    out = world.audit(A)
+    assert (out["counts"]["vectors"], _hits(out)) == (before - 1, {})
+
+
 def test_whole_store_result_equals_each_pack_result(world):
     """결함을 섞은 저장소에서 전체 진단의 팩별 건수와 팩 하나의 진단이 같다."""
     moves = iter([(f"{B}-e0", A), (f"{B}-e1", A)])
@@ -617,6 +667,10 @@ def test_backup_file_is_audited_without_the_live_store(single, tmp_path):
     out = single.audit(file=str(copy))
     assert (out["source"], _hits(out)) == ("file", {"document_missing": 1})
     assert os.listdir(copy.parent) == ["single.db"]
+    renamed = single.settings.model_copy(update={"vector_collection": "vectors_other"})
+    out = audit.audit_packs(renamed, None, file=str(copy))
+    assert "vectors" in out["counts"], "백업의 벡터 표 이름은 지금 설정과 다를 수 있다"
+    assert {"name": "vectors", "reason": "vector_table_not_found"} in audit.audit_packs(renamed, None)["not_checked"]
     Path(f"{copy}-wal").write_bytes(b"x")
     with pytest.raises(admin.AdminError, match="file_has_wal"):
         single.audit(file=str(copy))
