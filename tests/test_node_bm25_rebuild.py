@@ -70,8 +70,9 @@ def _dump(path):
 
 
 def _outside(state):
-    """색인 밖의 상태. 색인 객체의 표와 스키마 행만 뺀다."""
-    return {name: [row for row in rows if not row[1].startswith(nbm.PREFIX)] if name == "schema" else rows
+    """색인 밖의 상태. 색인 객체의 표와 스키마 행만 뺀다. 자동 색인은 자기 이름이 아니라 표 이름으로 가린다."""
+    return {name: [row for row in rows if not row[1].startswith(nbm.PREFIX) and not row[2].startswith(nbm.PREFIX)]
+            if name == "schema" else rows
             for name, rows in state.items() if not name.startswith(nbm.PREFIX)}
 
 
@@ -101,7 +102,9 @@ _DAMAGE = {
     "overlaid_posting": [f"INSERT INTO {nbm.FTS}(rowid,tokens) VALUES (5,'stray')"],
     "missing_posting": [f"DELETE FROM {nbm.FTS} WHERE rowid=5"],
     "missing_mapping": [f"DELETE FROM {nbm.DOCS} WHERE doc_key=5"],
-    "broken_structure": [f"UPDATE {nbm.FTS}_data SET block=x'00' WHERE id=10"],
+    # FTS5는 앞의 것을 빈 색인으로 읽고, 뒤의 것은 읽지 못해 오류를 낸다.
+    "emptied_structure": [f"UPDATE {nbm.FTS}_data SET block=x'00' WHERE id=10"],
+    "broken_structure": [f"UPDATE {nbm.FTS}_data SET block=x'00000000FFFFFFFFFFFFFFFFFF' WHERE id=10"],
     "objects_missing": [*(f"DROP TRIGGER {name}" for name in nbm.TRIGGERS),
                         *(f"DROP TABLE {name}" for name in
                           (nbm.VINST, nbm.VROW, nbm.FTS, nbm.DOCS, nbm.STATS, nbm.PENDING, nbm.META))],
@@ -403,6 +406,9 @@ def test_a_disabled_index_points_to_the_rebuild(path, command):
 
 
 def test_verify_of_a_broken_structure_and_a_missing_file_report_errors(path, monkeypatch):
+    _raw(path, *_DAMAGE["emptied_structure"])
+    emptied = _run("packs", "bm25-index", "verify")
+    assert emptied.exit_code == 1 and json.loads(emptied.stdout)["mismatched_terms"] == NODES
     _raw(path, *_DAMAGE["broken_structure"])
     broken = _run("packs", "bm25-index", "verify")
     assert broken.exit_code == 1 and json.loads(broken.stdout)["error"]
