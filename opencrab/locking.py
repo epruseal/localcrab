@@ -599,7 +599,40 @@ def _record_holder(fh: BinaryIO) -> None:
             pass
 
 
-def _acquire(fh: BinaryIO, *, shared: bool, timeout: float | None) -> None:
+class WriteLockWaitCancelledError(TimeoutError):
+    """The server is stopping, so a write gave up its wait for write.lock (#932).
+
+    The write has not started. The caller can send it again. The class is a
+    ``TimeoutError`` so that every handler of a busy lock still catches it.
+    """
+
+
+# #932: a server that stops sets this flag. It is a plain attribute because a
+# signal handler sets it, and a ``threading.Event`` takes a lock in ``set()``.
+_write_lock_waits_cancelled = False
+_WAIT_CANCELLED = (
+    "the server is stopping: this write gave up its wait for write.lock before it "
+    "started. Send it again when the server is back."
+)
+
+
+def cancel_write_lock_waits(cancelled: bool = True) -> None:
+    """Make every wait for write.lock in this process end at once (#932).
+
+    A holder of write.lock can wait for this process to end, for example a
+    deployment script. A write that waits for the lock then keeps the server
+    alive until the service manager kills it. The flag stops only a wait for a
+    BUSY write.lock, and only on a thread that holds no other named lock. Such a
+    thread has written nothing. A free lock is still acquired. ``False`` clears
+    the flag for the next server in the same process.
+    """
+    global _write_lock_waits_cancelled
+    _write_lock_waits_cancelled = cancelled
+
+
+def _acquire(
+    fh: BinaryIO, *, shared: bool, timeout: float | None, cancellable: bool = False
+) -> None:
     # Only exclusive acquisitions write a holder record. chroma.lock is held
     # SHARED by several readers at once (#140); recording on a shared
     # acquisition would let the last reader to enter overwrite an earlier
@@ -623,6 +656,8 @@ def _acquire(fh: BinaryIO, *, shared: bool, timeout: float | None) -> None:
             except OSError as exc:
                 if exc.errno not in (errno.EACCES, errno.EAGAIN):
                     raise
+                if cancellable and _write_lock_waits_cancelled:
+                    raise WriteLockWaitCancelledError(_WAIT_CANCELLED) from exc
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise TimeoutError("timed out waiting for file lock") from exc
@@ -644,6 +679,8 @@ def _acquire(fh: BinaryIO, *, shared: bool, timeout: float | None) -> None:
                 _record_holder(fh)
             return
         except OSError as exc:
+            if cancellable and _write_lock_waits_cancelled:
+                raise WriteLockWaitCancelledError(_WAIT_CANCELLED) from exc
             if deadline is None:
                 sleep(0.1)
                 continue
@@ -713,7 +750,10 @@ def file_lock(
         # of them still releases ``process_lock`` via the outer finally.
         fh = _open_lock(path)
         try:
-            _acquire(fh, shared=shared, timeout=max(0, deadline - monotonic()))
+            _acquire(
+                fh, shared=shared, timeout=max(0, deadline - monotonic()),
+                cancellable=filename == "write.lock" and not held,
+            )
         except BaseException:
             fh.close()
             raise
@@ -832,6 +872,8 @@ def write_lock(
         _held.pending_purpose = purpose
         try:
             stack.enter_context(file_lock("write.lock", data_dir, timeout=timeout))
+        except WriteLockWaitCancelledError:
+            raise  # not a timeout: keep its own message
         except TimeoutError as exc:
             resolved = timeout if timeout is not None else default_lock_wait_timeout()
             raise TimeoutError(write_lock_busy_message(path, resolved)) from exc

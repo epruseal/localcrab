@@ -1,0 +1,88 @@
+# #932 MCP HTTP 서버의 종료 순서 (#590 포함)
+
+이 문서는 살아 있는 문서이므로 관측 수치를 적지 않는다. 라이브 기록과 재현 결과는 이슈 #932에 있다.
+
+## 1. 문제
+
+`write.lock`을 쥔 프로세스가 서버의 종료를 기다리면 교착한다. 예는 잠금을 쥔 채 서비스를 정지하는 배포 스크립트다. MCP 쓰기 도구는 `write.lock`을 `WRITE_LOCK_TIMEOUT`까지 기다린다. uvicorn은 처리 중인 요청을 시한 없이 기다렸다. 서비스 관리자의 정지 시한이 먼저 끝나 서버가 SIGKILL로 끊겼다.
+
+MCP의 정상 종료 경로에는 저장소와 BM25 워커의 정리도 없었다(#590).
+
+## 2. 종료 순서
+
+`/mcp` 라우터를 싣는 두 앱(`create_app`, `apps/api`)의 lifespan이 `mcp_shutdown_scope`(`opencrab/mcp/http_app.py`)를 쓴다. 이 범위는 기동 단계까지 감싼다. 저장소 부트스트랩도 `write.lock`을 기다릴 수 있기 때문이다.
+
+1. SIGTERM이나 SIGINT가 오면 `_begin_shutdown`이 표시 두 개를 세우고 uvicorn의 처리기를 부른다. 신호 처리기 안에서는 잠금을 쓰지 않는다. 그래서 표시는 `threading.Event`가 아니라 속성이다. uvicorn은 요청이 끝난 뒤에야 lifespan 종료를 보낸다. 그래서 lifespan 종료에서 표시를 세우면 늦다.
+2. 다른 프로세스가 쥔 `write.lock`을 기다리던 쓰기는 다음 확인에서 `WriteLockWaitCancelledError`로 끝난다. 아무것도 쓰기 전이다. 도구 응답은 `isError: true`다. 기동 단계의 대기도 같은 방식으로 끝나고 기동은 실패한다.
+3. 풀의 대기열에 있던 단일 도구 호출은 실행하지 않는다. 503과 `Retry-After`로 답한다.
+4. 일괄 요청은 항목 사이에서 멈춘다. 남은 항목은 실행하지 않았다는 JSON-RPC 오류를 받는다. `id`가 없는 항목은 응답 없이 버린다.
+5. 실행 중인 호출은 `MCP_HTTP_SHUTDOWN_TIMEOUT`까지 기다린다. 이 값은 uvicorn의 `timeout_graceful_shutdown`이다.
+6. 실행 중인 호출이 없으면 BM25 워커를 멈추고, 워커가 끝난 뒤에 도구 저장소를 닫는다. 토큰 저장소는 닫지 않는다. 인증 워커(`mcp-auth`)가 읽기만 하고, 요청이 끝난 뒤에도 조회가 남을 수 있기 때문이다(#580). 서버가 정리를 기다리는 시간의 상한은 `_CLEANUP_SECONDS`다.
+7. uvicorn이 받은 신호를 다시 올려 프로세스가 끝난다.
+
+5번의 시한과 `_CLEANUP_SECONDS`의 합을 서비스 관리자의 정지 시한(systemd `TimeoutStopSec`)보다 작게 둔다. 기본값의 합은 systemd 기본 시한보다 작다. 시한을 더 줄이면 끊기는 쓰기가 늘어난다(3절). 그래서 기본값을 정지 시한이 허용하는 만큼 길게 둔다.
+
+| 상황 | 로그 |
+|---|---|
+| 도구 저장소를 모두 닫았다 | INFO `MCP shutdown: BM25 worker stopped and stores closed in ...` |
+| 5번의 시한을 넘긴 호출이 있다 | WARNING `MCP shutdown: N call(s) still running after the graceful timeout: <풀>:<도구 이름> (<경과>)` |
+| BM25 워커가 끝나지 않는다 | WARNING `MCP context cleanup: the BM25 rebuild worker still runs; stores stay open` |
+| 저장소 닫기가 실패했다 | WARNING `Failed to close <저장소 형> during context cleanup: <오류 형>` |
+| 정리가 상한을 넘겼다 | WARNING `MCP shutdown: store cleanup still running after ...` |
+
+정리 완료 로그는 모든 닫기가 성공했을 때만 남는다. 일괄 요청은 실행 중인 항목의 도구 이름을 남긴다. 호출자가 쓸 수 없는 도구 이름은 외부 입력이므로 `unknown`으로 적는다. 도구를 한 번도 부르지 않은 서버는 닫을 도구 저장소가 없으므로 정리 완료 로그를 남기지 않는다.
+
+## 3. 저장소를 닫지 않는 경우와 끊긴 쓰기
+
+실행 중인 호출이나 워커가 남으면 저장소를 닫지 않는다. 스레드는 밖에서 멈출 수 없고, 그 아래에서 저장소를 닫는 것은 안전하지 않다. 프로세스가 끝나면 운영체제가 잠금과 연결을 놓는다. SQLite는 커밋하지 않은 트랜잭션을 되돌린다.
+
+시한을 넘기면 클라이언트는 응답 없이 연결이 끊긴다. 성공 응답은 가지 않는다. 처리됐는지는 알 수 없으므로 클라이언트는 같은 요청을 다시 보낸다. 끊긴 쓰기에 남는 것은 서비스 관리자가 SIGKILL로 끊을 때와 같고 배치마다 다르다.
+
+단일 SQLite 파일 배치:
+
+| 쓰기 | 한 트랜잭션의 단위 | 끊겼을 때 | 다시 보내면 |
+|---|---|---|---|
+| 노드, 엣지 | 항목 하나. 임베딩은 그 앞에서 준비한다. | 그 항목은 온전히 되돌려진다. | 같은 결과가 된다. |
+| `pack_ingest` | 노드, 엣지, 원문(문서, 그래프, 벡터) 각각 하나 | 끊긴 항목은 되돌려진다. 앞 항목은 온전히 남고 뒤 항목은 없다. | 나머지가 저장된다. |
+| `harness_promotion_apply` | 노드나 엣지 하나 | `pack_ingest`와 같다. | 나머지가 저장된다. |
+| `ontology_record_versions` | 묶음 전체 | 온전히 되돌려진다. | 저장된 항목은 `unchanged`다. |
+| `pack_publish` | 등록부 갱신 하나 | 되돌려진다. | 같은 결과가 된다. |
+| `pack_create` | 예약 행, 앵커, 상태 갱신 각각 | `creating` 행이 남을 수 있다. 읽기에 보이지 않는다. | 새 팩이 만들어질 수 있다. 남은 행은 회수 경로(#223)가 처리한다. |
+| `pack_fork` | 예약 행 뒤에 노드, 엣지, 원문, 벡터 단계별 | 복사하던 `creating` 팩이 남는다. 읽기에 보이지 않는다. | 이어지지 않고 새 팩을 만든다. 남은 행은 회수 경로가 `partial`로 낮춘다. |
+| `schema_pack_install`, `schema_pack_uninstall` | 파일 하나씩, 원자적이지 않다 | 일부 파일만 처리되거나 쓰던 파일이 잘릴 수 있다. | 나머지가 처리된다. 잘린 파일은 지운 뒤 다시 설치한다. |
+| 검색 시 BM25 대기 키 소진 | 묶음 하나 | 되돌려지고 키는 대기 상태로 남는다. | 다음 검색이나 쓰기가 처리한다. |
+
+사용량 기록(`billing.db`)은 쓰기 뒤에 남긴다. 쓰기와 기록 사이에 끊기면 그 호출의 사용량이 빠진다. 팩 이동과 판본 적재는 이 서버의 도구가 아니라 CLI 명령이므로 이 종료 경로와 관계없다. PostgreSQL의 노드, 엣지, 원문도 항목 하나가 한 트랜잭션이다.
+
+다섯 파일 배치는 노드와 엣지도 저장소마다 커밋한다. 임베딩과 벡터 쓰기는 그래프, 문서, SQL 커밋 뒤에 온다. 그래서 임베딩이 5번의 시한을 넘기면 앞 저장소에만 남는다. "부분 상태가 남지 않는다"는 기준은 이 배치에서 충족되지 않는다. 이 한계는 이 변경 전에도 있었고, 경계가 서비스 관리자의 정지 시한에서 그보다 짧은 5번의 시한으로 바뀌었다. 같은 id로 다시 보내면 맞춰진다. 저장소 사이의 원자성은 단일 SQLite 파일 배치가 해결한다(#671).
+
+## 4. `write.lock` 대기 취소의 범위
+
+`cancel_write_lock_waits`(`opencrab/locking.py`)는 두 조건이 모두 참인 대기만 끝낸다.
+
+- 기다리는 잠금이 `write.lock`이고 다른 프로세스가 쥐고 있다. 같은 프로세스의 다른 스레드가 쥔 경우에는 그 스레드가 끝나기를 전과 같이 기다린다.
+- 기다리는 스레드가 다른 이름 있는 잠금을 쥐지 않았다. 다른 잠금을 쥔 작업은 중간 단계일 수 있다.
+
+비어 있는 `write.lock`은 정지 중에도 얻는다. 표시는 프로세스 전체에 걸린다. 그래서 REST 쓰기 요청의 대기도 함께 끝난다. `WriteLockWaitCancelledError`는 `TimeoutError`의 하위 형이다. 저장소 부트스트랩은 이 예외도 `StoreBootstrapLockTimeoutError`로 바꿔 올린다(#578).
+
+## 5. BM25 워커 정지의 공유 계약 (#590)
+
+계약의 자리는 `HybridQuery.stop_bm25_worker(timeout)`다. 정지 신호를 보내고 워커가 끝나길 기다린다. 워커가 남으면 `False`를 돌려준다.
+
+- REST(`_stop_bm25_worker`)는 시한 없이 기다린다. `docs/issue-568-rest-doc-store.md` 3.3절의 계약 그대로다.
+- MCP(`close_context`, `opencrab/mcp/tools/__init__.py`)는 `CONTEXT_CLOSE_SECONDS`까지 기다린다. `False`이면 저장소를 닫지 않는다.
+
+`close_context`는 HTTP 서버, REST 앱의 `/mcp` 컨텍스트, stdio 서버의 종료(EOF)가 함께 쓴다.
+
+## 6. 한계
+
+- REST 자체 요청에는 정지 시한이 없다. `python -m apps.api.main`은 실행 중인 REST 요청이 끝날 때까지 기다린다.
+- 두 번째 SIGINT는 uvicorn의 강제 종료다. 정리를 건너뛴다.
+- 시한을 넘긴 호출이 있는 상태에서 SIGINT로 멈추면 인터프리터가 풀 스레드의 종료를 기다린다. SIGTERM에서는 신호가 프로세스를 바로 끝낸다.
+- 신호 처리기는 메인 스레드에서만 연결할 수 있다. 다른 스레드에서 도는 서버에는 2번이 없다. 정리(6번)는 그대로 실행한다.
+
+## 7. 재현
+
+`"<워크트리>/.venv/bin/python" -m pytest tests/test_issue932_http_shutdown.py -q`
+
+파일의 앞부분은 실제 `opencrab serve`를 띄우고 SIGTERM을 보낸다.
