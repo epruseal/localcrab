@@ -645,6 +645,27 @@ class TestNeighborSelection:
                 assert "idx_nodes_space" not in plan
                 assert "SCAN e" not in plan and "SCAN n" not in plan and "SCAN graph_" not in plan
 
+    def test_a_hub_with_every_neighbour_on_both_sides_needs_few_queries(self, backend, monkeypatch):
+        """Each neighbour is a candidate of two groups, so half of the rows read ahead
+        are already in the result. The groups must not go on with one row per query."""
+        _name, store = backend
+        ids = [f"n{i:03d}" for i in range(400)]
+        store.upsert_nodes_batch([
+            {"node_type": "Item", "node_id": n, "properties": {"pack_id": "A"}, "space_id": "s"} for n in ["hub", *ids]
+        ])
+        store.upsert_edges_batch([
+            {"from_type": "Item", "from_id": a, "relation": f"r{i % 7}", "to_type": "Item", "to_id": b,
+             "properties": {"pack_id": "A"}}
+            for i, n in enumerate(ids) for a, b in (("hub", n), (n, "hub"))
+        ])
+        ran = []
+        fetch_all = store._fetch_all
+        monkeypatch.setattr(store, "_fetch_all", lambda sql, params: ran.append(sql) or fetch_all(sql, params))
+
+        assert len(store.find_neighbors("hub", limit=220, pack_ids=["A"])) == 220
+
+        assert len(ran) <= 40
+
     def test_more_groups_than_one_confirmation_chunk(self, backend):
         from opencrab.stores._sql_graph_base import _NEIGHBOR_CHUNK
 

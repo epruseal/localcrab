@@ -396,7 +396,7 @@ def validate_graph_sql(sql: str) -> None:
 
 # One confirmation query of ``find_neighbors`` reads at most this many edges.
 # Each one binds three variables, and old SQLite builds allow 999.
-_NEIGHBOR_CHUNK = 200
+_NEIGHBOR_CHUNK = 300
 
 
 class _EdgeGroup:
@@ -2989,10 +2989,13 @@ class _SqlGraphStoreBase(abc.ABC):
                 if not group.skip_unread(visited):
                     return None
                 # Properties can be large, so read about as many as the limit still
-                # needs, for this group and the next ones. When checks reject many
-                # candidates, the reads grow.
-                size = min(_NEIGHBOR_CHUNK, max(limit - len(results) - pending, missed, 1))
-                others = (g for g in level if g is not group and g.unread and not g.ready)
+                # needs, for this group and for the others that hold less than their
+                # share of the open places. When checks reject many candidates, the
+                # reads grow.
+                places = limit - len(results)
+                fair = max(1, places // len(level))
+                size = min(_NEIGHBOR_CHUNK, max(places - pending, fair, missed))
+                others = (g for g in level if g is not group and g.unread and len(g.ready) < fair)
                 groups = [group, *islice(others, max(0, size - 1 - pending))]
                 read, readable = self._confirm_neighbors(
                     groups, size, visited, pack_set, include_unpackaged, space_set
