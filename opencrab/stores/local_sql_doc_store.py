@@ -575,6 +575,10 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         starts after that pass. The first scope batch and the first whole-table batch always
         run; more batches run while the budget lasts. The pass time grows with the whole
         pending table, so a large backlog adds that time to the search.
+
+        #913: the whole-table batches skip the scope keys that the pass found. So the scope
+        keys that a search takes depend on the scope keys and the time only, not on the
+        pending keys of other packs.
         """
         if self._shared is not None and self._shared.in_unit_of_work:
             # #671: inside a unit of work this thread already holds the writer lock and an open
@@ -609,10 +613,14 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                         break
                 # The whole-table drain always takes at least one batch, as before #781, so
                 # pending keys of other packs (or of no pack) still drain when the scope step
-                # used the budget.
+                # used the budget. #913: it skips the scope keys found above. Only the scope
+                # batches take them, so out-of-scope keys earlier in key order cannot change
+                # how many scope keys a search takes, and a growing scope backlog cannot fill
+                # the whole-table batch.
+                skip = frozenset(keys)
                 while True:
                     done = self._node_bm25_drain_tx(
-                        conn, lambda c: _nbm.drain(c, self._row_to_node, batch)
+                        conn, lambda c: _nbm.drain(c, self._row_to_node, batch, skip=skip)
                     )
                     if done < batch or time.monotonic() >= deadline:
                         break
