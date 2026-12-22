@@ -27,6 +27,10 @@ logger = logging.getLogger(__name__)
 MANIFEST_VERSION = 2
 # 원문을 옮긴 이동의 결과 안내(#808 계약 11.2절). CLI는 판본 쓰기 모듈을 직접 참조하지 않으므로 여기서 낸다.
 LOCATOR_NOTICE = versions_move.LOCATOR_NOTICE
+# 모든 배치를 커밋한 뒤 색인 손상으로 거부할 때의 안내(#924).
+INDEX_NOTICE = ("이동 내용은 모두 커밋됐지만 BM25 색인이 문서와 다르다. 서비스를 멈추고 "
+                "`opencrab packs bm25-index drop --yes`와 `opencrab packs bm25-index backfill`로 색인을 다시 만든 뒤 "
+                "같은 원장으로 같은 방향의 이동(`--resume` 또는 `--reverse`)을 다시 실행하면 끝난다.")
 
 
 def _event(operation_id, start, phase, mode, **counts):
@@ -746,10 +750,15 @@ class MoveNodes:
             if after_batch:
                 after_batch(index)
         with self._snapshot() as conn:
-            self._check(conn, plan, set(plan["ids"]), final=True, reverse=reverse, vacated=vacated)
-            # 앞선 실행이 비운 자리는 원장에 없다. 그 자리의 손상을 성공으로 끝내지 않게 색인 전체를 본다(#924).
-            if mode != "apply" and not bm25.verify(conn, self.docs._row_to_node)["ok"]:
-                raise MoveConflictError("bm25_index_damaged")
+            try:
+                self._check(conn, plan, set(plan["ids"]), final=True, reverse=reverse, vacated=vacated)
+                # 앞선 실행이 비운 자리는 원장에 없다. 그 자리의 손상을 성공으로 끝내지 않게 색인 전체를 본다(#924).
+                if mode != "apply" and not bm25.verify(conn, self.docs._row_to_node)["ok"]:
+                    raise MoveConflictError("bm25_index_damaged")
+            except MoveConflictError as exc:
+                if str(exc) in ("bm25_mapping_content", "bm25_index_damaged"):
+                    exc.index_notice = INDEX_NOTICE
+                raise
             with _version_errors():
                 versions_move.require_consistent(
                     conn, sorted(versions_move.manifest_contents(plan["versions"])), self.table)

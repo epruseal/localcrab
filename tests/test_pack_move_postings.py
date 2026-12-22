@@ -272,6 +272,7 @@ def test_cli_reports_damage_that_appears_between_batches_and_recovers(tmp_path, 
     assert len(order) == 2 and failed.exit_code == 1, failed.output
     report = json.loads(failed.stdout[failed.stdout.index("{\n"):])
     assert report["verified"] is False and report["conflicts"] == ["bm25_mapping_content"]
+    assert "커밋" in report["index_notice"] and "--resume" in report["index_notice"]
 
     index = ["packs", "bm25-index"]
     assert runner.invoke(main, [*index, "verify"]).exit_code == 1
@@ -280,6 +281,8 @@ def test_cli_reports_damage_that_appears_between_batches_and_recovers(tmp_path, 
     again = runner.invoke(main, replay)
     assert again.exit_code == 1 and json.loads(again.stdout)["verified"] is False, again.output
     assert ("bm25_mapping_content" if moved == "first" else "bm25_index_damaged") in again.output
+    # first는 재개의 첫 쓰기 전에 거부하므로 커밋 안내가 없다.
+    assert ("index_notice" in json.loads(again.stdout)) is (moved == "second")
     for args in ([*index, "drop", "--yes"], [*index, "backfill"], [*index, "verify"], replay, [*index, "verify"]):
         done = runner.invoke(main, args)
         assert done.exit_code == 0, (args, done.output)
