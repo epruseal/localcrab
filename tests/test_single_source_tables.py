@@ -590,21 +590,24 @@ def _maintenance(directory, op, monkeypatch, name="single.db"):
     from scripts import bench_single_db
 
     monkeypatch.setattr(bench_single_db, "check_dirs", lambda *paths: None)
+    monkeypatch.setattr(bench_single_db, "machine_state", dict)  # /proc가 없는 플랫폼에서도 DB 동작을 본다.
     return bench_single_db.main(["maintenance", "--op", op, "--layout", "single", "--dir", str(directory),
                                  "--single-name", name, "--min-free-gib", "0"])
 
 
-@pytest.mark.parametrize("through_link", [False, True])
-def test_bench_vacuum_refuses_a_published_root(tmp_path, monkeypatch, through_link):
+@pytest.mark.parametrize("linked", [None, "single.db", "billing.db"])
+def test_bench_vacuum_refuses_a_published_root(tmp_path, monkeypatch, linked):
     """#979: 측정 도구의 VACUUM은 DB를 열기 전에 게시 root를 거부한다."""
     from tests.test_single_restore import _snapshot
 
     built = _authorized_and_pointed(tmp_path, monkeypatch)
     directory = built.root
-    if through_link:
+    if linked:  # 파일 하나만 게시 root로 이어져도 어느 파일도 열지 않는다.
         directory = tmp_path / "copy"
         directory.mkdir()
-        (directory / "single.db").symlink_to(built.root / "single.db")
+        sqlite3.connect(directory / "single.db").close()
+        (directory / linked).unlink(missing_ok=True)
+        (directory / linked).symlink_to(built.root / linked)
     before = _snapshot(built.root)
     with monkeypatch.context() as patch:
         patch.setattr("scripts.bench_single_db.sqlite3.connect",
