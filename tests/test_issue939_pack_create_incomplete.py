@@ -527,6 +527,24 @@ class TestWhichPackARetryContinues:
         assert env.rows() == [("p939", "creating")]
         assert env.graph.count_exported_nodes_scoped(["p939"]) == 2
 
+    @pytest.mark.parametrize("place", ["source id", "derived id"])
+    @pytest.mark.parametrize("text_as_node", [True, False])
+    def test_an_entity_with_the_same_text_is_not_the_text_of_the_request(self, env, text_as_node, place):
+        """Only the node type tells the stored item from the text that this request writes."""
+        log = [{"space": "evidence", "node_type": "LogEntry", "node_id": "s939",
+                "properties": {"session_id": "x"}}] if place == "derived id" else []
+        entity = {**_node(0), "node_id": "s939#text" if log else "s939"}
+        entity["properties"] = {**entity["properties"], "text": "body 939"}
+        first = {"pack_id": "p939", "create_if_missing": True, "source_id": "s939"}
+        env.die_during("pack_ingest", {**first, "nodes": [*log, entity, _node(1)]}, "e939-1")
+        stored = env.graph.count_exported_nodes_scoped(["p939"])
+        assert stored == len(log) + 2
+        result = env.call("pack_ingest", {**first, "nodes": log, "text": "body 939",
+                                          "text_as_node": text_as_node})
+        assert result == {"error": "pack not found; use pack_create first", "pack_id": "p939"}
+        assert env.rows() == [("p939", "creating")]
+        assert env.graph.count_exported_nodes_scoped(["p939"]) == stored
+
     @pytest.mark.parametrize("slot", [1, 2])
     def test_the_derived_text_of_the_same_request_continues(self, env, slot):
         nodes = [{"space": "evidence", "node_type": "LogEntry", "node_id": "s939",
