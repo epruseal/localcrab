@@ -97,9 +97,10 @@ class Tokenizer:
 
 
 def may_exceed(text: str) -> bool:
-    """토큰을 세지 않고 거르는 검사. 조각 하나는 정규화한 글자 하나보다 짧지 않다. 앞에 붙는 빈칸, 시작과
-    끝 토큰까지 더해도 한도 안이면 넘을 수 없다."""
-    return len(unicodedata.normalize("NFKC", text)) + 3 > LIMIT
+    """토큰을 세지 않고 거르는 검사. 조각 하나는 글자 하나보다 짧지 않다. 토크나이저가 정규화를 어디까지
+    하는지에 기대지 않게 정규화 앞뒤의 글자 수 가운데 큰 쪽을 쓴다. 앞에 붙는 빈칸, 시작과 끝 토큰까지 더해도
+    한도 안이면 넘을 수 없다."""
+    return max(len(text), len(unicodedata.normalize("NFKC", text))) + 3 > LIMIT
 
 
 def head(tokenizer: Any, text: str, most: int = LIMIT + 1) -> str:
@@ -179,12 +180,13 @@ def classify(same: float, cut: float | None, unsplit: float | None = None) -> tu
     원격에 한 번에 넣은 벡터와의 유사도다."""
     if same >= SAME:
         return NORMAL, "same"
-    if cut is not None and unsplit is not None and unsplit >= NEAR and unsplit - max(same, cut) >= MARGIN:
-        return HOLD, "unsplit"
-    if cut is None or not max(same, cut) >= NEAR:
+    if cut is None or not max(same, cut, same if unsplit is None else unsplit) >= NEAR:
         return HOLD, "far"
-    if cut - same >= MARGIN:
+    # 잘렸다고 하려면 뒷부분까지 읽은 어느 벡터보다도 앞부분에 가까워야 한다.
+    if cut - (same if unsplit is None else max(same, unsplit)) >= MARGIN:
         return CUT, "head"
+    if unsplit is not None and unsplit - same >= MARGIN:
+        return HOLD, "unsplit"
     if same - cut >= MARGIN:
         return NORMAL, "whole"
     return HOLD, "close"
@@ -212,11 +214,12 @@ class Source:
             raise StopRunError("DB 파일이 없다")
         # -wal은 링크가 아니라 원본 옆에 생긴다.
         path = path.resolve()
-        if any(Path(f"{path}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
+        self.path = path
+        if self._in_use():
             raise StopRunError("DB 옆에 -wal, -shm이나 -journal이 있다. 백업 세트의 사본을 준다")
         if not IDENT_RE.match(table):
             raise StopRunError("벡터 표 이름이 올바르지 않다")
-        self.path, self.table, self.dim = path, table, dim
+        self.table, self.dim = table, dim
         self.identity = {**self._stat(), "table": table, "dim": dim}
         self.conn = connect_read(path, immutable=True)
         self.conn.execute("PRAGMA query_only=ON")
@@ -225,12 +228,15 @@ class Source:
             raise StopRunError("설정한 이름과 차원의 벡터 표가 없다")
         self.incarnations = self._incarnations()
 
+    def _in_use(self) -> bool:
+        return any(Path(f"{self.path}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal"))
+
     def _stat(self) -> dict[str, int]:
         stat = self.path.stat()
         return {"bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
     def require_unchanged(self) -> None:
-        if not self._stat().items() <= self.identity.items():
+        if self._in_use() or not self._stat().items() <= self.identity.items():
             raise StopRunError("진단하는 동안 DB 파일이 바뀌었다. 백업 세트의 사본으로 새 폴더에서 다시 한다")
 
     def _incarnations(self) -> dict[str, str]:
@@ -285,25 +291,39 @@ class Run:
         self.folder = folder
         self.manifest_path = folder / "manifest.json"
         self.rows_path = folder / "rows.jsonl"
-        if self.manifest_path.exists():
-            self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-            if self.manifest.get("binding") != binding:
-                raise StopRunError("실행 폴더가 다른 DB, 원격, 모델이나 기준으로 만든 것이다. 새 폴더를 준다")
-        else:
-            if folder.exists() and any(folder.iterdir()):
+        # 잠그기 전에는 아무것도 적지 않는다. 처음 만드는 중에 죽었으면 빈 rows.jsonl과 manifest.tmp가 남는다.
+        if not self.manifest_path.exists():
+            if folder.exists() and {item.name for item in folder.iterdir()} - {"rows.jsonl", "manifest.tmp"}:
                 raise StopRunError("실행 폴더가 비어 있지 않다")
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self.manifest = {"binding": binding, "scan": None, "control": None, "complete": False}
-            self.save()
         self._handle = self.rows_path.open("a", encoding="utf-8")
+        try:
+            self._open(binding)
+        except BaseException:
+            self._handle.close()
+            raise
+
+    def _open(self, binding: dict[str, Any]) -> None:
         try:
             fcntl.flock(self._handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            self._handle.close()
             raise StopRunError("같은 실행 폴더를 다른 실행이 쓰고 있다") from None
-        # 잠근 뒤에 다시 읽는다. 기다리는 사이 다른 실행이 끝냈을 수 있다.
-        self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        if self.manifest_path.exists():
+            self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        elif self.rows_path.stat().st_size:
+            raise StopRunError("실행 폴더에 manifest.json 없이 행 기록만 있다. 새 폴더를 준다")
+        else:
+            self.manifest = {"binding": binding, "scan": None, "control": None, "complete": False}
+            self.save()
+        if self.manifest.get("binding") != binding:
+            raise StopRunError("실행 폴더가 다른 DB, 원격, 모델이나 기준으로 만든 것이다. 새 폴더를 준다")
+        if self.manifest["complete"] and self.manifest["rows_sha256"] != self._digest():
+            raise StopRunError("끝난 진단의 행 기록이 바뀌었다. 새 폴더에서 다시 한다")
         self.done = self._load_rows()
+
+    def _digest(self) -> str:
+        with self.rows_path.open("rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
 
     def save(self) -> None:
         _write_json(self.manifest_path, self.manifest)
@@ -328,9 +348,7 @@ class Run:
 
     def finish(self) -> None:
         os.fsync(self._handle.fileno())
-        with self.rows_path.open("rb") as handle:
-            digest = hashlib.file_digest(handle, "sha256").hexdigest()
-        self.manifest.update(complete=True, rows=len(self.done), rows_sha256=digest)
+        self.manifest.update(complete=True, rows=len(self.done), rows_sha256=self._digest())
         self.save()
 
     def close(self) -> None:
@@ -345,11 +363,9 @@ class Run:
 def scan(source: Source, tokenizer: Any) -> dict[str, Any]:
     """견줄 행과 대조군을 고른다. 순서를 id의 해시로 정해, 일부만 끝나도 치우치지 않은 표본이 된다."""
     counts: Counter[str] = Counter()
-    long_rows: list[tuple[str, str]] = []
-    longest: tuple[int, str] | None = None
+    long_rows: list[tuple[str, str, int]] = []
 
     def short_rows() -> Iterator[tuple[str, str]]:
-        nonlocal longest
         for node_id, pack, text in source.texts():
             counts["rows"] += 1
             if not isinstance(text, str) or not text.strip():
@@ -372,17 +388,17 @@ def scan(source: Source, tokenizer: Any) -> dict[str, Any]:
                     elif max(tokens) > REMOTE_LIMIT:
                         counts["long_over_remote_limit"] += 1
                     else:
-                        long_rows.append((key, node_id))
-                        longest = max(longest or (0, ""), (max(tokens), node_id))
+                        long_rows.append((key, node_id, max(tokens)))
                     continue
             yield key, node_id
 
     control = heapq.nsmallest(CONTROL_ROWS, short_rows())
-    protected = source.protected([node_id for _, node_id in long_rows])
+    protected = source.protected([node_id for _, node_id, _ in long_rows])
     counts["long_protected"] = len(protected)
+    chosen = sorted(row for row in long_rows if row[1] not in protected)
     return {"counts": dict(counts), "control": [node_id for _, node_id in control],
-            "longest": longest and longest[1],
-            "candidates": [node_id for _, node_id in sorted(long_rows) if node_id not in protected]}
+            "longest": max(chosen, key=lambda row: row[2])[1] if chosen else None,
+            "candidates": [node_id for _, node_id, _ in chosen]}
 
 
 def check_control(source: Source, remote: Remote, ids: list[str]) -> dict[str, Any]:

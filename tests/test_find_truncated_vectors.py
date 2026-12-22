@@ -232,7 +232,7 @@ def test_rows_that_cannot_be_judged_or_changed_are_only_counted(tmp_path, monkey
     vector = old_fallback(text)
     rows = short_rows()
     rows.update({
-        "unowned": (text, vector, ""), "owned": (text, vector, "p"), "good": (text, vector, "p"),
+        "unowned": (text, vector, ""), "owned": (f"{text} {document('y', 90)} {SECRET}", vector, "p"), "good": (text, vector, "p"),
         "huge": (" ".join(["a"] * 4400), _embed_words(["a"]), "p"), "odd": (text + " 세지못함", vector, "p"),
         "blank": (" ", vector, "p"),
     })
@@ -241,6 +241,7 @@ def test_rows_that_cannot_be_judged_or_changed_are_only_counted(tmp_path, monkey
     session = Session(path, tmp_path / "run")
     session.go()
 
+    assert not any(SECRET in text for request in session.embed.requests for text in request)
     assert list(read_rows(tmp_path / "run")) == ["good"]
     counts = manifest(tmp_path / "run")["scan"]["counts"]
     assert counts["rows"] == len(rows)
@@ -262,6 +263,8 @@ def test_the_length_filter_never_drops_a_text_over_the_limit() -> None:
     assert not tool.may_exceed("가" * (tool.LIMIT - 3))
     assert tool.may_exceed("가" * (tool.LIMIT - 2))
     assert tool.may_exceed("\ufdfa" * 40)
+    # 토크나이저가 합치지 않을 수도 있는, 정규화하면 짧아지는 글자.
+    assert tool.may_exceed("\u1100\u1161" * 300)
 
 
 def test_head_is_the_longest_part_that_the_old_fallback_read() -> None:
@@ -287,6 +290,22 @@ def test_head_is_the_longest_part_that_the_old_fallback_read() -> None:
 )
 def test_classification_compares_the_two_sides(same, cut, expected) -> None:
     assert tool.classify(same, cut) == expected
+
+
+@pytest.mark.parametrize(
+    ("same", "cut", "unsplit", "expected"),
+    [
+        (0.90, 0.999, 0.90, ("cut", "head")),
+        # 앞부분과 글 전체를 한 번에 넣은 벡터가 서로 비슷하면 어느 쪽이 만들었는지 모른다.
+        (0.70, 0.9999, 1.0, ("hold", "unsplit")),
+        (0.70, 1.0, 0.9999, ("hold", "unsplit")),
+        (0.93, 0.80, 0.999, ("hold", "unsplit")),
+        (0.985, 0.90, 0.99, ("normal", "whole")),
+        (0.93, 0.80, 0.94, ("hold", "far")),
+    ],
+)
+def test_a_vector_that_may_be_an_unsplit_remote_one_is_not_cut(same, cut, unsplit, expected) -> None:
+    assert tool.classify(same, cut, unsplit) == expected
 
 
 def test_another_remote_model_stops_before_any_comparison(tmp_path) -> None:
@@ -359,6 +378,47 @@ def test_a_database_changed_during_the_run_is_not_complete(tmp_path) -> None:
     with pytest.raises(tool.StopRunError, match="바뀌었다"):
         session.go()
     assert not manifest(tmp_path / "run")["complete"]
+
+    # WAL에만 쓴 변경은 본체의 크기와 시각을 바꾸지 않는다.
+    session = Session(path, tmp_path / "run2")
+    writer = sqlite3.connect(path)
+    writer.execute("UPDATE packs SET incarnation = 'inc-new'")
+    writer.commit()
+    with pytest.raises(tool.StopRunError, match="바뀌었다"):
+        session.go()
+    writer.close()
+    assert not manifest(tmp_path / "run2")["complete"]
+
+
+def test_a_finished_run_whose_rows_changed_is_not_reported_as_complete(tmp_path) -> None:
+    path = build(tmp_path / "set", {**short_rows(5), **cut_rows(2)})
+    Session(path, tmp_path / "run").go()
+    rows_path = tmp_path / "run" / "rows.jsonl"
+    rows_path.write_bytes(rows_path.read_bytes().splitlines(keepends=True)[0])
+    with pytest.raises(tool.StopRunError, match="행 기록이 바뀌었다"):
+        Session(path, tmp_path / "run")
+
+
+def test_a_start_that_was_killed_or_raced_leaves_a_usable_folder(tmp_path, monkeypatch) -> None:
+    path = build(tmp_path / "set", {**short_rows(5), **cut_rows(1)})
+    folder = tmp_path / "run"
+    folder.mkdir()
+    (folder / "rows.jsonl").write_bytes(b"")
+    (folder / "manifest.tmp").write_text("{", "utf-8")
+    # 늦게 온 실행이 manifest.json이 없다고 본 뒤에도, 잠그지 못하면 아무것도 적지 않는다.
+    exists = tool.Path.exists
+    first = Session(path, folder)
+    written = (folder / "manifest.json").read_bytes()
+    with monkeypatch.context() as patch, pytest.raises(tool.StopRunError, match="다른 실행"):
+        patch.setattr(tool.Path, "exists", lambda item: item.name != "manifest.json" and exists(item))
+        patch.setattr(tool.Path, "iterdir", lambda _item: iter(()))
+        Session(path, folder, model="other")
+    assert (folder / "manifest.json").read_bytes() == written
+    assert first.go() is True
+
+    (folder / "manifest.json").unlink()
+    with pytest.raises(tool.StopRunError, match="행 기록만"):
+        Session(path, folder)
 
 
 def test_a_time_limit_leaves_an_unfinished_run_that_resumes(tmp_path) -> None:
