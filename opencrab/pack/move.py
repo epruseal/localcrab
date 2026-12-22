@@ -303,6 +303,10 @@ class MoveNodes:
 
         ``vacated``는 이 실행이 비운 색인 자리다. 다른 문서가 받지 않았으면 게시물이 없어야 한다.
         """
+        # 색인이 아직 따라가지 못한 문서 변경은 손상이 아니다. 대조보다 먼저 가려 재구성을 안내하지 않는다.
+        for row in conn.execute(f"SELECT space,node_id FROM main.{bm25.PENDING}"):
+            if row[1] in ids:
+                raise MoveConflictError("bm25_pending")
         result = self._rows(conn, ids, sources)
         docs = {(row["space"], row["node_id"]): row for table, row in result if table == "doc_nodes"}
         mappings = {}
@@ -323,9 +327,6 @@ class MoveNodes:
             result.append((bm25.DOCS, mapping))
         if not (scan_matches(conn, postings) if certificate is None else postings_match(conn, certificate, postings)):
             raise MoveConflictError("bm25_mapping_content")
-        for row in conn.execute(f"SELECT space,node_id FROM main.{bm25.PENDING}"):
-            if row[1] in ids:
-                raise MoveConflictError("bm25_pending")
         return result
 
     def _key(self, table, row):

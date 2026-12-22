@@ -98,6 +98,19 @@ def test_change_between_batches_stops_the_next_batch(env, path, node_id, kind):
     assert "2개 중 1개" in stopped.value.index_notice
 
 
+@pytest.mark.parametrize("change", ["UPDATE doc_nodes SET updated_at='2099-01-01' WHERE node_id='z'",
+                                    "DELETE FROM doc_nodes WHERE node_id='z'"], ids=["changed", "deleted"])
+def test_a_document_change_the_index_has_not_followed_is_not_reported_as_damage(env, change):
+    """재구성으로 풀리지 않는 거부에 재구성을 안내하지 않는다."""
+    def after(index):
+        with env.shared.unit_of_work() as conn:
+            conn.execute(change)
+
+    with pytest.raises(MoveConflictError, match="bm25_pending") as stopped:
+        _apply(env, _plan(env), after_batch=after)
+    assert not hasattr(stopped.value, "index_notice")
+
+
 def test_missing_mapping_between_batches_reports_the_committed_batch(env):
     """매핑 행이 없어진 손상도 앞 배치가 커밋된 것을 알린다."""
     def change(index):
@@ -258,6 +271,7 @@ def test_cli_damage_between_batches_is_reported_and_recovered(tmp_path, monkeypa
 
     from opencrab.cli import main
     from opencrab.pack.move import MoveNodes
+    from opencrab.stores import factory
     from tests.test_factory_single_file import _authorized_and_pointed, _make_four, _single_settings
 
     built = _authorized_and_pointed(tmp_path, monkeypatch)
@@ -331,8 +345,16 @@ def test_cli_damage_between_batches_is_reported_and_recovered(tmp_path, monkeypa
     before = state()
     packs = sorted([("move-target",), ("move-target" if path == "checked" else source,)])
     assert [sorted(rows) for rows in before[-3:]] == [packs] * 3
-    index = ["packs", "bm25-index"]
-    checked = runner.invoke(main, [*index, "verify"])
+
+    def index(*args):
+        """명령 하나를 별도 프로세스처럼 끝낸다. ``verify``는 저장소를 닫지 않아 열린 파일이 남는다(#978)."""
+        result = runner.invoke(main, ["packs", "bm25-index", *args])
+        for shared in list(factory._SINGLE_FILES.values()):
+            for store in list(shared._users):
+                store.close()
+        return result
+
+    checked = index("verify")
     assert checked.exit_code == 1 and json.loads(checked.stdout)["ok"] is False
     replay = ["packs", "move-nodes", mode, "--manifest", str(manifest), "--manifest-sha256", report["manifest_sha256"],
               "--backup-to", str(backups)]
@@ -346,14 +368,14 @@ def test_cli_damage_between_batches_is_reported_and_recovered(tmp_path, monkeypa
     if mode == "--resume" or not late:
         assert state() == before
     contents = manifest.read_bytes()
-    rebuilt = runner.invoke(main, [*index, "rebuild", "--yes"])
+    rebuilt = index("rebuild", "--yes")
     assert rebuilt.exit_code == 0, rebuilt.output
     finished = runner.invoke(main, replay)
     assert finished.exit_code == 0, finished.output
     assert json.loads(finished.stdout[finished.stdout.index("{\n"):])["verified"] is True
     holder = "move-target" if mode == "--resume" else source
     assert [sorted(rows) for rows in state()[-3:]] == [[(holder,), (holder,)]] * 3
-    checked = runner.invoke(main, [*index, "verify"])
+    checked = index("verify")
     assert checked.exit_code == 0 and json.loads(checked.stdout)["ok"] is True
     assert manifest.read_bytes() == contents
 
