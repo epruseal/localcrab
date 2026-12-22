@@ -17,7 +17,7 @@ import types
 
 import pytest
 
-from opencrab.stores.llamacpp_embedding import LlamaCppEmbeddingFunction
+from opencrab.stores.llamacpp_embedding import LlamaCppEmbeddingFunction, _middle_cut
 from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction, fallback_trace
 
 _WAIT = 30.0
@@ -144,6 +144,14 @@ def test_a_cut_prefers_a_newline_then_a_space(make) -> None:
     first, second, third, fourth = emb._llm.texts
     assert first.endswith("\n") and first + second == lines
     assert third.endswith(" ") and not fourth.startswith(" ")
+
+
+@pytest.mark.parametrize("separator", ["\n", " "])
+def test_a_cut_takes_the_separator_nearest_to_the_middle(separator) -> None:
+    # 80 characters: the middle is 40 and separators from 30 to 49 are in reach.
+    for near, far in ((38, 45), (42, 31)):
+        text = "".join(separator if i in (near, far) else "a" for i in range(80))
+        assert _middle_cut(text) == near + 1
 
 
 def test_every_part_of_a_long_text_reaches_the_vector(make) -> None:
@@ -291,7 +299,8 @@ def test_a_tokenizer_failure_does_not_carry_the_text(make) -> None:
     with pytest.raises(RuntimeError) as caught:
         emb(["secret"])
     assert "secret" not in str(caught.value)
-    assert caught.value.__suppress_context__
+    # Neither link of the chain may bring the text into a traceback.
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
     assert emb._inflight == 0
 
 

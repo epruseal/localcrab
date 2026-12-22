@@ -598,11 +598,25 @@ def test_old_failures_add_at_most_one_attempt_per_memory_period() -> None:
 
 def test_an_old_failure_still_counts_for_the_next_backoff() -> None:
     """#594: 오래된 기록은 예산 검사에서만 빠진다. 다시 실패하면 간격은 이어서 늘어난다."""
-    ef, clk, led, (p,), _ = _build(1)
-    _call(ef, clk, led, gap=3600.0)
-    _call(ef, clk, led, gap=16.0)  # 두 번째 연속 실패: 30초
+    ef, clk, led, (a, b), _ = _build(2)
+    _call(ef, clk, led, gap=15.0)  # 둘 다 한 번 실패한다
+    a.alive = True
+    _call(ef, clk, led, gap=3600.0)  # A 가 처리하고 B 의 기록은 오래된다
+    a.alive, a.cost = False, 20.0
+    _call(ef, clk, led, gap=16.0)  # B 도 다시 실패한다: 두 번째 연속 실패, 30초
+    assert len(b.attempts) == 2
+    a.cost = 0.0
     _call(ef, clk, led, gap=1.0)
-    assert len(p.attempts) == 2
+    assert (len(a.attempts), len(b.attempts)) == (4, 2)
+
+
+def test_a_primary_without_a_failure_is_not_a_retry_target_right_after_boot() -> None:
+    """time.monotonic 은 부팅 직후 작은 값이다. 실패 기록이 없는 원격의 기한 0 을 최근 기록으로
+    읽으면 정상 원격을 건너뛴다."""
+    ef, clk, led, (a, b), fb = _build(2, cost=20.0, alive=(1,))
+    clk.t = 0.0
+    _call(ef, clk, led, gap=1.0)
+    assert (len(a.attempts), b.successes, fb.calls) == (1, 1, 0)
 
 
 def test_recovered_primary_is_reused_after_backoff_expires() -> None:
