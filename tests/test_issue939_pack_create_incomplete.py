@@ -624,9 +624,15 @@ class TestPartialContentIsAToolFailure:
         result = self._rpc(env, era, arguments)
         body = json.loads(result["content"][0]["text"])
         assert result["isError"] is True, body
+        if lost == "no store has the text" and env.layout == "single":
+            # The anchor needs the document store too, so the creation fails before the content.
+            assert set(body) == {"error", "pack_id", "registry_status"}
+            assert body["registry_status"] == "partial"
+            assert "None of the content was stored" in body["error"]
+            assert env.rows() == [(body["pack_id"], "partial")]
+            return
         assert body["status"] == "partial" and "pack_ingest" in body["error"]
-        if lost == "no store has the text" and env.layout == "five":
-            # In a single file, the document store cannot be down alone.
+        if lost == "no store has the text":
             assert body["node_errors"] and body["text_ingested"] is False
         assert env.rows() == [(body["pack_id"], "ready")]
 
@@ -650,6 +656,10 @@ class TestPartialContentIsAToolFailure:
         assert (body["pack_id"], body["registry_status"]) == ("p939", "partial"), body
         assert env.graph.count_exported_nodes_scoped(["p939"]) == 0
         _assert_not_readable(env, "p939")
+        # The error says what works: another pack_create gets another id.
+        assert "pack_create" in body["error"]
+        again = env.call("pack_create", {**CREATE, "edges": []})
+        assert again["status"] == "ok" and again["pack_id"].startswith("p939-"), again
 
     @pytest.mark.parametrize("env", ["five"], indirect=True)
     def test_content_and_an_optional_anchor_store_failed(self, env):

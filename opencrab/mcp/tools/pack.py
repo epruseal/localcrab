@@ -1428,7 +1428,7 @@ def _write_reserved_anchor(
             return _pack_error(
                 ctx, slug, subject_id,
                 f"{write_detail}. {probe_detail}. Pack '{slug}' marked "
-                f"partial, not deleted -- see #170 design v4 §3.0.",
+                f"partial, not deleted -- see #170 design v4 §3.0. {_PARTIAL_HINT}",
             ), []
 
     # graph_landed is True here, either from the direct check above or from
@@ -1633,6 +1633,13 @@ def _promote_loaded_pack(
 #: What the owner of an unfinished pack can do (#939).
 _CONTINUE_HINT = (
     "The pack is unfinished and no read shows it. Send the same request again to continue it."
+)
+
+
+#: What the owner can do when the anchor write failed, before any content write (#939).
+_PARTIAL_HINT = (
+    "None of the content was stored, and no read shows this pack. Send the content again with "
+    "pack_create, which assigns another pack_id. An operator can remove this pack with delete_pack."
 )
 
 
