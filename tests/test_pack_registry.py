@@ -30,11 +30,11 @@ def _write_manifest(root: Path, pack_id: str, manifest: dict) -> Path:
 def test_t1_load_pack_registry_two_manifests(tmp_path: Path) -> None:
     _write_manifest(tmp_path, "nemo-personas-v2", {
         "pack_id": "nemo-personas-v2",
-        "title": "NVIDIA Nemotron Personas Korea",
+        "title": "NVIDIA Demo Personas Atlantis",
         "version": "2.1.0",
-        "description": "한국어 페르소나 9축 온톨로지",
-        "source": {"label": "nvidia/Nemotron-Personas-Korea", "url": "https://example"},
-        "counts": {"nodes": 5414, "edges": 12715},
+        "description": "가상 페르소나 3축 온톨로지",
+        "source": {"label": "example/Demo-Personas-Atlantis", "url": "https://example"},
+        "counts": {"nodes": 120, "edges": 340},
     })
     _write_manifest(tmp_path, "unrelated-corpus", {
         "pack_id": "unrelated-corpus",
@@ -51,7 +51,7 @@ def test_t1_load_pack_registry_two_manifests(tmp_path: Path) -> None:
     nemo = get_pack(tmp_path, "nemo-personas-v2")
     assert nemo is not None
     assert nemo.title.startswith("NVIDIA")
-    assert nemo.counts["nodes"] == 5414
+    assert nemo.counts["nodes"] == 120
 
 
 def test_t1_load_pack_registry_empty(tmp_path: Path) -> None:
@@ -69,14 +69,14 @@ def test_t1_load_pack_registry_skips_missing_fields(tmp_path: Path) -> None:
 
 
 def test_t2_choose_packs_top1_with_korean_alias(tmp_path: Path) -> None:
-    _write_manifest(tmp_path, "nvidia-nemotron-personas-korea-ontology-v2-1", {
-        "pack_id": "nvidia-nemotron-personas-korea-ontology-v2-1",
-        "title": "NVIDIA Nemotron Personas Korea — 9-axis stratified ontology pack",
+    _write_manifest(tmp_path, "demo-nemotron-persona-ontology-v2-1", {
+        "pack_id": "demo-nemotron-persona-ontology-v2-1",
+        "title": "Nemotron Demo Personas — 3-axis sample ontology pack",
         "description": (
-            "한국어 합성 페르소나의 다양성, 분포 한계, 정책 제약, 샘플링 레버를 "
-            "질의하면서도 운영 가능한 크기의 그래프를 유지하는 데 유용합니다."
+            "가상 페르소나의 다양성과 분포를 질의하는 "
+            "시험용 그래프입니다."
         ),
-        "source": {"label": "nvidia/Nemotron-Personas-Korea"},
+        "source": {"label": "example/Nemotron-Demo-Personas"},
     })
     _write_manifest(tmp_path, "ko-construction-spec", {
         "pack_id": "ko-construction-spec",
@@ -87,7 +87,7 @@ def test_t2_choose_packs_top1_with_korean_alias(tmp_path: Path) -> None:
     candidates = choose_packs("네모트론 페르소나 직업 다양성", registry, limit=1)
     assert candidates, "auto-pack should pick at least one pack"
     pack, score, matched = candidates[0]
-    assert pack.pack_id == "nvidia-nemotron-personas-korea-ontology-v2-1"
+    assert pack.pack_id == "demo-nemotron-persona-ontology-v2-1"
     assert score > 0
     assert matched
 
@@ -210,12 +210,12 @@ def test_t400_hyphenated_pack_id_bonus_via_whole_token_subset() -> None:
     """설계 §7 테스트13. pack_id의 whole 토큰이 질의의 whole 토큰 부분집합이면
     구분자(하이픈 vs 공백)가 달라도 +100 보너스가 붙는다(개선, 기존은 원문
     그대로 일치해야 붙었음). 부분 단어만 쓴 질의는 보너스가 안 붙는다."""
-    pack = PackInfo(pack_id="acupoint-medical", title="Acupoint Medical Atlas")
-    score, matched = score_pack("acupoint medical", pack)
+    pack = PackInfo(pack_id="harbor-logistics", title="Harbor Logistics Atlas")
+    score, matched = score_pack("harbor logistics", pack)
     assert score == 110.0
-    assert "pack_id:acupoint-medical" in matched
+    assert "pack_id:harbor-logistics" in matched
 
-    score2, matched2 = score_pack("acupoint", pack)
+    score2, matched2 = score_pack("harbor", pack)
     assert score2 == 5.0
     assert not any(m.startswith("pack_id:") for m in matched2)
 
@@ -331,21 +331,21 @@ def test_t406_single_char_identity_bonus_is_preserved() -> None:
 
 
 def test_t406_normal_whole_tokens_keep_overlap_bonus() -> None:
-    """리드가 라이브에서 확인한 "족태음비경 혈자리" 경로를 합성 팩으로
+    """한글 두 낱말인 질의("가을밤하늘 별자리") 경로를 합성 팩으로
     고정한다. 두 낱말은 _tokens()와 _whole_tokens() 모두에 있으므로
     keyword/tag 가점 18점이 유지되고 기본 임계값을 넘는다."""
     pack = PackInfo(
-        pack_id="acupoint-medical",
-        keywords=["족태음비경", "혈자리"],
-        tags=["족태음비경", "혈자리"],
+        pack_id="harbor-logistics",
+        keywords=["가을밤하늘", "별자리"],
+        tags=["가을밤하늘", "별자리"],
     )
-    assert score_pack("족태음비경 혈자리", pack) == (
+    assert score_pack("가을밤하늘 별자리", pack) == (
         18.0,
-        ["족태음비경", "혈자리"],
+        ["가을밤하늘", "별자리"],
     )
     assert [candidate.pack_id for candidate, _score, _matched in choose_packs(
-        "족태음비경 혈자리", [pack]
-    )] == ["acupoint-medical"]
+        "가을밤하늘 별자리", [pack]
+    )] == ["harbor-logistics"]
 
 
 def test_t400_pack_id_bonus_is_order_sensitive() -> None:
@@ -604,36 +604,36 @@ def _old_whole_tokens(text: str) -> set[str]:
     return {t for t in tokens if t not in _STOPWORDS}
 
 
-def test_t400_live_pack_mixed_script_titles_unaffected_by_whole_token_merge(monkeypatch) -> None:
-    """설계 §7 항목14 (특성화만, 결함 검출용이 아님). 라이브 팩 4건 가운데
-    혼합 문자(한글/숫자/영문, 괄호)가 섞인 실제 제목/설명 3건에 대해, 수정A가
+def test_t400_mixed_script_titles_unaffected_by_whole_token_merge(monkeypatch) -> None:
+    """설계 §7 항목14 (특성화만, 결함 검출용이 아님). 실제 제목과 같은 모양으로
+    혼합 문자(한글/숫자/영문, 괄호)를 섞은 합성 제목/설명 3건에 대해, 수정A가
     도입한 whole-token 경계 방식과 그 이전 방식(스크립트별 분리 findall)의
-    score_pack 결과가 같은지 확인한다. 다르면 수정A가 이 라이브 팩들의 점수를
+    score_pack 결과가 같은지 확인한다. 다르면 수정A가 이런 제목의 점수를
     바꿨다는 뜻이므로 회귀다."""
     packs = [
         PackInfo(
-            pack_id="brain-science",
-            title="뇌과학 9도메인 근거기반 팩",
+            pack_id="ocean-science",
+            title="해양학 7도메인 자료모음 팩",
             description=(
-                "신경과학 9대 도메인 PubMed/PMC 원문 + MMP 권위 공공보고서"
-                "(WHO·NIH) + Apple Vision OCR — score≥90"
+                "해양과학 7대 도메인 Alpha/Beta 원문 + ABC 표준 관측보고서"
+                "(AAA·BBB) + Demo Vision OCR — score≥80"
             ),
         ),
         PackInfo(
-            pack_id="acupoint-medical",
-            title="경혈 의학 팩 (임상·생태·근골 3렌즈)",
+            pack_id="harbor-logistics",
+            title="항만 물류 팩 (하역·보관·운송 2렌즈)",
             description=(
-                "WHO 표준 361 정경혈+8맥교회+경외기혈 408혈. "
-                "경락-장부-오행·근육/신경/자침/주치/특정혈/금기"
+                "ABC 표준 120 신항만+4환적항로+보조부두 150선. "
+                "항로-부두-창고·선박/화물/검수/하역/특수화물/금지"
             ),
         ),
         PackInfo(
-            pack_id="명문장1007",
-            title="명문장 1007선",
-            description="세계·한국 명문장 전건(이형 포함 1007)",
+            pack_id="속담집2003",
+            title="속담집 2003선",
+            description="가상·시험 속담집 전건(이형 포함 2003)",
         ),
     ]
-    queries = ("뇌과학", "도메인", "명문장", "경혈", "렌즈")
+    queries = ("해양학", "도메인", "속담집", "항만", "렌즈")
     from opencrab.ontology import pack_registry as pr
 
     baseline = {(p.pack_id, q): score_pack(q, p) for p in packs for q in queries}
@@ -666,7 +666,7 @@ def test_build_candidate_registry_excludes_manifest_only_packs(tmp_path: Path) -
 def test_build_candidate_registry_sql_row_with_no_manifest_still_becomes_a_candidate(
     tmp_path: Path,
 ) -> None:
-    """The 185-of-186 case: a SQL-registered pack with no manifest at all
+    """The common case: a SQL-registered pack with no manifest at all
     must still be scoreable -- this is the #397 root-cause fix itself."""
     sql_rows = [{"pack_id": "sql-only", "title": "quantum widget research", "description": ""}]
     registry = build_candidate_registry(sql_rows, [])

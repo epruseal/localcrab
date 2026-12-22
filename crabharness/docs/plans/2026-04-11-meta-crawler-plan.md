@@ -12,7 +12,7 @@
 - **self-evolving-analysis**: https://hugh-kim.space/self-evolving-analysis.html (철학 소스, 후속 세션에서 확인)
 - **loopy-era-trend-harvester**: `/loopy-era-trend-harvester.zip` → 수확 파이프라인 blueprint (SKILL.md 전체 분석 완료)
 - **기존 워커**: `soeak-detail-crawler.ts` (940줄, Playwright 기반 G2B 상세 크롤러)
-- **OpenCrab**: `C:\Users\daewooenc\workspace\OpenCrab` (온톨로지/정책 기반, 참조 전용)
+- **OpenCrab**: 로컬 OpenCrab checkout (온톨로지/정책 기반, 참조 전용)
 
 ---
 

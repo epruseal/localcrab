@@ -145,7 +145,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     # ── 4. 근거 추적성 (20) — claim/lever/outcome/policy → evidence 연결 ──
     # 2026-07-16 전수감사: 황금률(추적 타깃=evidence, resource 금지 — generation-rules §③)을
     # 코드로 강제. 종전엔 res_ids도 인정해 claim→resource 팩이 만점을 받았으나 적재 시 해당
-    # 엣지는 grammar skip되어 추적성이 실제로는 깨져 있었다(실물: 공공데이터품질관리 CITES→resource).
+    # 엣지는 grammar skip되어 추적성이 실제로는 깨져 있었다(실물: 한 팩의 CITES→resource).
     trace_spaces = {"claim","lever","outcome","policy"}
     trace_targets = ev_ids
     linked_from = defaultdict(set)
@@ -221,7 +221,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
             details.append(f'evidence_index 불연속 @{src}')
     # 노드 커스텀 필드 위치 — 최상위에 펼쳐져 있으면 소비자가 못 읽어 라이브에서 소실된다.
     # 로더(load_local_packs.transform_node)·MCP pack_ingest·build_pack_zip·split_by_pack이
-    # 모두 중첩 "properties"만 읽는다. 2026-08-03 실측에서 111개 팩 913,163개 필드가
+    # 모두 중첩 "properties"만 읽는다. 2026-08-03 실측에서 많은 팩의 필드가
     # 이 형태로 죽어 있었고 어떤 게이트도 잡지 못했다. 팩당 1건으로 집계한다.
     struct_keys = {"id", "workspace_id", "label", "node_type", "space",
                     "source_type", "created_at", "properties", "degree"}
@@ -232,9 +232,9 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
                 stray_keys[k] += 1
     s5 = max(0, 15 - viol * 3)
     # 감점하지 않고 경고만 한다. 감점하면 -3이 pack_gate의 SCORE_THRESHOLD(90)를 넘겨
-    # brain-science 등 5팩을 신규 FAIL로 만들고, gate_check_packs가 그 팩들을 적재 대상에서
-    # 뺀다. 로더가 레거시 최상위를 흡수하게 만든 목적과 정면으로 상쇄된다(2026-08-03 실측:
-    # HEAD PASS 109 -> 104). 형태 이탈 차단은 생산자 계층(pack_lib.validate)이 맡는다.
+    # 통과하던 팩 일부를 신규 FAIL로 만들고, gate_check_packs가 그 팩들을 적재 대상에서
+    # 뺀다. 로더가 레거시 최상위를 흡수하게 만든 목적과 정면으로 상쇄된다(2026-08-03 실측
+    # 확인). 형태 이탈 차단은 생산자 계층(pack_lib.validate)이 맡는다.
     if stray_keys:
         gaps.append(f"[shape] 노드 최상위 비구조 키 {len(stray_keys)}종 {sum(stray_keys.values())}건 "
                     f"{sorted(stray_keys)[:5]} — 로더가 흡수하므로 라이브 도달은 되나 "
