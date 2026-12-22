@@ -880,7 +880,7 @@ def test_wt21_tool_entries_refuse_before_any_work(env, tmp_path, monkeypatch):
 
 def test_wt21_index_rebuild_commands_do_not_touch_version_rows(env):
     """노드 BM25 색인의 지우기와 다시 채우기 명령은 단일 SQLite에서 보호 단위 밖 쓰기로 거부된다(기존 동작).
-    판본 행, 색인 항목과 대기 키가 그대로다. 색인을 다시 만드는 경로는 보호 원천을 고치지 않는다."""
+    재구성은 작업 단위 안에서 돈다(#942). 어느 쪽이든 판본 행, 색인 항목과 대기 키가 그대로다. 색인을 다시 만드는 경로는 보호 원천을 고치지 않는다."""
     env.record(batch(law_item("law:L:art1", chunks=["one"])))
     before = env.counts()
     with pytest.raises(RuntimeError, match="guarded unit of work"):
@@ -888,6 +888,9 @@ def test_wt21_index_rebuild_commands_do_not_touch_version_rows(env):
     with pytest.raises(RuntimeError, match="guarded unit of work"):
         env.docs.node_bm25_backfill_step()
     assert env.counts() == before
+    # 재구성은 작업 단위 안에서 돌고 원본과 판본 행을 바꾸지 않는다(#942).
+    assert env.docs.node_bm25_rebuild()["state"] == "ready"
+    assert env.docs.node_bm25_verify()["ok"] and env.counts() == before
 
 
 # --- 외부 입구(S-10) -------------------------------------------------------------------------

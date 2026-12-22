@@ -39,6 +39,15 @@ STATS = f"{PREFIX}_stats"
 PENDING = f"{PREFIX}_pending"
 META = f"{PREFIX}_meta"
 TRIGGERS = (f"{PREFIX}_ai", f"{PREFIX}_au", f"{PREFIX}_ad")
+# FTS5가 만드는 그림자 표의 정의.
+FTS_SHADOWS = {
+    f"{FTS}_data": "(id INTEGER PRIMARY KEY, block BLOB)",
+    f"{FTS}_idx": "(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+    f"{FTS}_docsize": "(id INTEGER PRIMARY KEY, sz BLOB, origin INTEGER)",
+    f"{FTS}_config": "(k PRIMARY KEY, v) WITHOUT ROWID",
+}
+# 색인이 쓰는 모든 이름. 지금 없는 객체의 이름도 든다.
+OBJECT_NAMES = (VINST, VROW, FTS, DOCS, STATS, PENDING, META, *FTS_SHADOWS, *TRIGGERS)
 
 STATE_BACKFILL = "backfill"
 STATE_READY = "ready"
@@ -124,6 +133,13 @@ def ddl_statements() -> list[str]:
         f"CREATE TRIGGER IF NOT EXISTS {TRIGGERS[2]} AFTER DELETE ON doc_nodes BEGIN "
         + pend_ins.format(p=PENDING, r="OLD") + " END",
     ]
+
+
+def table_definitions() -> dict[str, str]:
+    """색인 표와 그림자 표의 이름별 정의. 처음부터 한 가지뿐이라 다른 정의의 표는 이 색인의 것이 아니다."""
+    own = [ddl for ddl in ddl_statements() if not ddl.startswith("CREATE TRIGGER")]
+    named = {ddl.split()[6 if ddl.startswith("CREATE VIRTUAL") else 5]: ddl for ddl in own}
+    return named | {name: f"CREATE TABLE '{name}'{columns}" for name, columns in FTS_SHADOWS.items()}
 
 
 def fts_term(token: str) -> str:
@@ -547,12 +563,40 @@ def backfill_step(conn: sqlite3.Connection, row_to_node: RowToNode, batch: int) 
     return {"state": STATE_READY, "processed": 0, "pending_drained": drained}
 
 
+def _make_fts_droppable(conn: sqlite3.Connection) -> None:
+    """FTS5가 열지 못하는 표를 열리게 한다. 구조 행과 설정 행을 빈 값으로 바꾸고 없는 그림자 표를 만든다(#942).
+
+    바꾼 행은 바로 뒤의 ``DROP TABLE``이 표와 함께 지운다. 두 표에 트리거가 있으면 그 쓰기가 다른 행을
+    바꿀 수 있으므로 거부한다.
+    """
+    data, config = f"{FTS}_data", f"{FTS}_config"
+    if conn.execute(
+        "SELECT 1 FROM (SELECT type,tbl_name FROM main.sqlite_master UNION ALL "
+        "SELECT type,tbl_name FROM temp.sqlite_master) WHERE type='trigger' AND lower(tbl_name) IN (?,?)",
+        (data, config),
+    ).fetchone() is not None:
+        raise DerivedRowProtectionError("a trigger on the FTS5 shadow tables blocks the index removal")
+    for name in (data, config):
+        conn.execute(f"CREATE TABLE IF NOT EXISTS main.{name}{FTS_SHADOWS[name]}")
+    conn.execute(f"INSERT INTO main.{data}(id,block) VALUES (10,x'00000000000000') "
+                 "ON CONFLICT(id) DO UPDATE SET block=excluded.block")
+    conn.execute(f"INSERT INTO main.{config}(k,v) VALUES ('version',4) ON CONFLICT(k) DO UPDATE SET v=excluded.v")
+
+
 def drop(conn: sqlite3.Connection) -> None:
-    """Remove the triggers and every index object (design 5.5)."""
+    """Remove the triggers and every index object (design 5.5). The caller holds an open transaction."""
     for trig in TRIGGERS:
-        conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
-    for table in (VINST, VROW, FTS, DOCS, STATS, PENDING, META):
-        conn.execute(f"DROP TABLE IF EXISTS {table}")
+        conn.execute(f"DROP TRIGGER IF EXISTS main.{trig}")
+    try:
+        conn.execute(f"DROP TABLE IF EXISTS main.{FTS}")
+    except sqlite3.DatabaseError:
+        # ``DROP TABLE``은 FTS5 표를 먼저 연다. 열지 못할 때만 손상을 되돌리고 다시 지운다.
+        if not conn.in_transaction:
+            raise
+        _make_fts_droppable(conn)
+        conn.execute(f"DROP TABLE main.{FTS}")
+    for table in (VINST, VROW, DOCS, STATS, PENDING, META):
+        conn.execute(f"DROP TABLE IF EXISTS main.{table}")
 
 
 # ---------------------------------------------------------------------------

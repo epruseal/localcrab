@@ -844,6 +844,7 @@ class Scenario:
             cmd = [*wrap, *cmd]
         full_env = dict(os.environ, LOCAL_DATA_DIR=str(self.dir), LOCALCRAB_ENV_FILE=str(self.ctx.empty_env),
                         PYTHONDONTWRITEBYTECODE="1")
+        full_env.pop("SINGLE_SQLITE_FILE", None)  # 하네스의 저장소는 다섯 파일이다.
         full_env.update(env or {})
         popen = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
