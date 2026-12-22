@@ -158,6 +158,32 @@ def test_backup_and_restore_keep_the_log_and_writes(single, tmp_path):
         _close_all(stores)
 
 
+def test_rebuilding_the_node_index_keeps_the_log(single):
+    """#942의 색인 재구성은 이 표와 트리거가 있어도 돌고, 기록을 바꾸지 않는다."""
+    from click.testing import CliRunner
+
+    from opencrab.cli import main
+
+    built, settings = single
+    stores = _make_four(settings)
+    _install(stores[1].shared_file.connection())
+    _guarded_source_write(stores, built.pack_id)
+    saved = _log(stores[1].shared_file.connection())
+    _close_all(stores)
+    result = CliRunner().invoke(main, ["packs", "bm25-index", "rebuild", "--yes"])
+    assert result.exit_code == 0, result.output
+    stores = _make_four(settings)
+    try:
+        conn = stores[1].shared_file.connection()
+        kept = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE name LIKE ?", (changes.TABLE + "%",)))
+        assert kept == {changes.TABLE: changes.TABLE_DDL, **changes.TRIGGERS}
+        assert _log(conn) == saved
+        _guarded_source_write(stores, built.pack_id, "s956")
+        assert len(_log(conn)) > len(saved)
+    finally:
+        _close_all(stores)
+
+
 # ---------------------------------------------------------------------------
 # 트리거가 적는 것
 # ---------------------------------------------------------------------------

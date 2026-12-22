@@ -577,6 +577,13 @@ def test_guarded_write_creates_the_log_and_a_rollback_removes_it(single, monkeyp
         _guarded_source_write(stores, built.pack_id, "s956")
         assert _schema(conn) == created
         assert _counts(docs) == (1, 1)
+        # 노드 색인을 다시 만들면(#942) 스키마 번호가 바뀌므로 지도를 한 번 새로 만들고, 그 뒤는 다시 고친다.
+        docs.node_bm25_rebuild()
+        assert changes.installed(conn)
+        assert len(docs.keyword_search("needle", pack_ids=[built.pack_id])) == 2
+        assert _counts(docs) == (2, 1)
+        _guarded_source_write(stores, built.pack_id)
+        assert _counts(docs) == (2, 2)
         # 이 트리거를 모르는 옛 코드는 쓰기를 거부하고 읽기는 잇는다.
         monkeypatch.setattr(changes, "TRIGGERS", {})
         with pytest.raises(PackWriteRejectedError, match="unexpected trigger"):
