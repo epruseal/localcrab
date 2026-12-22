@@ -1009,8 +1009,8 @@ class TestExportCarriesSpace:
 # ---------------------------------------------------------------------------
 # The same fold must apply to the single-node reads, not just the bulk exports
 #
-# get_node is the funnel for _batch_node_props (and therefore find_neighbors'
-# BFS) and for find_path; get_node_by_id backs lookup_node_type and
+# get_node is the funnel for find_path; find_neighbors folds the same way in
+# _confirm_neighbors. get_node_by_id backs lookup_node_type and
 # ontology/impact.py. Leaving them unfolded kept the defect alive on those
 # paths after export_nodes was fixed -- impact.py:126/:170 read props["space"]
 # and fell back to a node-type label guess.

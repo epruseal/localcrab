@@ -307,8 +307,7 @@ class TestFindNeighborsEdge:
         applies ``LIMIT 10`` before the pack filter sees only foreign-pack
         rows and returns nothing; one that filters first finds all 5.
 
-        Local/PG were fixed (pack filter pushed into the SQL WHERE clause,
-        see ``_sql_graph_base.py``'s ``_pack_where``). Kuzu was deliberately
+        Local/PG apply the filter before the limit. Kuzu was deliberately
         left unfixed — its ``props``/``properties`` columns are opaque
         serialized-JSON STRING blobs, not per-field columns, so there is no
         safe way to push this into Cypher WHERE without a schema change
@@ -384,3 +383,353 @@ class TestFindNeighborsSpaceMismatch:
         assert len(rows) == 10  # limit boundary reached -- not starved down to 0 or 5
         assert _ids(rows) <= {f"m{i}" for i in range(10)} | {f"v{i}" for i in range(5)}
         assert all(r["properties"].get("space") == "target" for r in rows)
+
+
+# ---------------------------------------------------------------------------
+# Issue #937: a hub shares the limit between directions, relations and frontier nodes
+# ---------------------------------------------------------------------------
+
+_SCOPES = {"plain": {}, "packs": {"pack_ids": ["A"]}, "spaces": {"spaces": ["s"]}}
+
+
+def _node(store, node_id: str, pack: str = "A", space: str = "s", **props) -> None:
+    store.upsert_node("Item", node_id, {"pack_id": pack, **props}, space_id=space)
+
+
+def _edge(store, from_id: str, relation: str, to_id: str, **props) -> None:
+    store.upsert_edge("Item", from_id, relation, "Item", to_id, {"pack_id": "A", **props})
+
+
+def _picked(rows: list[dict]) -> list[tuple[str, str, str, int]]:
+    return [(r["from_id"], r["relation_type"], r["to_id"], r["depth"]) for r in rows]
+
+
+def _raw(store, sql: str, params: dict) -> list:
+    """Run one write or read on the store's own tables, below its write API."""
+    if store._dialect.name == "sqlite":
+        cursor = store._conn.execute(sql, params)
+        rows = cursor.fetchall()
+        store._conn.commit()
+        return rows
+    with store._engine.begin() as conn:
+        result = conn.execute(store._text(sql), params)
+        return result.fetchall() if result.returns_rows else []
+
+
+class TestNeighborSelection:
+    @pytest.mark.parametrize("scope", _SCOPES)
+    def test_order_takes_one_edge_per_direction_and_relation_in_turn(self, backend, scope):
+        _name, store = backend
+        _node(store, "hub")
+        for i in range(12):
+            _node(store, f"c{i:02d}")
+            _edge(store, "hub", "contains", f"c{i:02d}")
+        for name, relation in (("s1", "supports"), ("s0", "supports"), ("m0", "mentions")):
+            _node(store, name)
+            _edge(store, name, relation, "hub")
+        _node(store, "x0")
+        _edge(store, "hub", "cites", "x0")
+
+        rows = store.find_neighbors("hub", limit=8, **_SCOPES[scope])
+
+        assert _picked(rows) == [
+            ("hub", "cites", "x0", 1),
+            ("m0", "mentions", "hub", 1),
+            ("hub", "contains", "c00", 1),
+            ("s0", "supports", "hub", 1),
+            ("hub", "contains", "c01", 1),
+            ("s1", "supports", "hub", 1),
+            ("hub", "contains", "c02", 1),
+            ("hub", "contains", "c03", 1),
+        ]
+
+    @pytest.mark.parametrize("scope", _SCOPES)
+    def test_hub_in_the_frontier_leaves_a_share_to_other_nodes(self, backend, scope):
+        _name, store = backend
+        for name in ("start", "a-hub", "b-quiet", "leaf", "origin"):
+            _node(store, name)
+        _edge(store, "start", "contains", "a-hub")
+        _edge(store, "start", "contains", "b-quiet")
+        for i in range(12):
+            _node(store, f"h{i:02d}")
+            _edge(store, "a-hub", "contains", f"h{i:02d}")
+        _edge(store, "origin", "supports", "a-hub")
+        _edge(store, "b-quiet", "contains", "leaf")
+
+        rows = store.find_neighbors("start", depth=2, limit=6, **_SCOPES[scope])
+
+        assert _picked(rows) == [
+            ("start", "contains", "a-hub", 1),
+            ("start", "contains", "b-quiet", 1),
+            ("a-hub", "contains", "h00", 2),
+            ("b-quiet", "contains", "leaf", 2),
+            ("origin", "supports", "a-hub", 2),
+            ("a-hub", "contains", "h01", 2),
+        ]
+
+    def test_limit_below_the_number_of_groups_reaches_both_directions(self, backend):
+        _name, store = backend
+        for name in ("hub", "a", "b", "c", "x"):
+            _node(store, name)
+        for name in "abc":
+            _edge(store, "hub", "cites", name)
+        _edge(store, "hub", "contains", "b")
+        _edge(store, "x", "supports", "hub")
+
+        assert [r["properties"]["id"] for r in store.find_neighbors("hub", limit=2)] == ["a", "x"]
+
+    def test_limit_below_the_number_of_groups_reaches_every_frontier_node(self, backend):
+        _name, store = backend
+        for name in ("start", "a", "b", "a1", "a2", "a3", "b1"):
+            _node(store, name)
+        for from_id, relation, to_id in (
+            ("start", "contains", "a"), ("start", "contains", "b"),
+            ("a", "cites", "a1"), ("a", "contains", "a2"), ("a3", "supports", "a"), ("b1", "supports", "b"),
+        ):
+            _edge(store, from_id, relation, to_id)
+
+        assert [r["properties"]["id"] for r in store.find_neighbors("start", depth=2, limit=4)] == [
+            "a", "b", "a1", "b1",
+        ]
+
+    @pytest.mark.parametrize("spoiler", ["pack", "space", "bad_edge", "no_node", "already_found"])
+    def test_group_keeps_its_turn_when_its_first_candidate_fails(self, backend, spoiler):
+        """The incoming group's first id fails a check, so its next id takes the same turn."""
+        _name, store = backend
+        for name in ("hub", "a", "b", "c", "x"):
+            _node(store, name)
+        for name in "abc":
+            _edge(store, "hub", "contains", name)
+        _edge(store, "x", "supports", "hub")
+        if spoiler == "already_found":
+            _edge(store, "a", "supports", "hub")
+        else:
+            _node(store, "0", pack="B" if spoiler == "pack" else "A", space="t" if spoiler == "space" else "s")
+            _edge(store, "0", "supports", "hub")
+        if spoiler == "bad_edge":
+            _raw(store, f"UPDATE {store._table('graph_edges')} SET properties='[1]' WHERE from_id=:i", {"i": "0"})
+        if spoiler == "no_node":
+            _raw(store, f"DELETE FROM {store._table('graph_nodes')} WHERE node_id=:i", {"i": "0"})
+
+        rows = store.find_neighbors("hub", limit=2, pack_ids=["A"], spaces=["s"])
+
+        assert [r["properties"]["id"] for r in rows] == ["a", "x"]
+
+    def test_more_groups_than_one_confirmation_chunk(self, backend):
+        from opencrab.stores._sql_graph_base import _NEIGHBOR_CHUNK
+
+        _name, store = backend
+        count = _NEIGHBOR_CHUNK + 30
+        ids = [f"m{i:04d}" for i in range(count)]
+        store.upsert_nodes_batch([
+            {"node_type": "Item", "node_id": n, "properties": {"pack_id": "A"}, "space_id": "s"}
+            for n in ["start", *ids, *(f"leaf-{m}" for m in ids)]
+        ])
+        store.upsert_edges_batch([
+            {"from_type": "Item", "from_id": a, "relation": "contains", "to_type": "Item", "to_id": b,
+             "properties": {"pack_id": "A"}}
+            for m in ids for a, b in (("start", m), (m, f"leaf-{m}"))
+        ])
+
+        rows = store.find_neighbors("start", depth=2, limit=2 * count - 1, pack_ids=["A"])
+
+        assert [r["to_id"] for r in rows] == ids + [f"leaf-{m}" for m in ids][:-1]
+
+    def test_composite_pack_id_is_not_treated_as_no_pack(self, backend):
+        """An empty JSON array or object is falsy in Python. It is a data error, not an unpackaged row."""
+        _name, store = backend
+        for name in ("hub", "ok", "edge-list", "edge-map", "node-list"):
+            _node(store, name)
+            if name != "hub":
+                _edge(store, "hub", "contains", name)
+        edges, nodes = store._table("graph_edges"), store._table("graph_nodes")
+        for target, raw in (("edge-list", '{"pack_id": []}'), ("edge-map", '{"pack_id": {}}')):
+            _raw(store, f"UPDATE {edges} SET properties=:raw WHERE to_id=:i", {"raw": raw, "i": target})
+        _raw(store, f"UPDATE {nodes} SET properties=:raw WHERE node_id=:i", {
+            "raw": '{"id": "node-list", "pack_id": []}', "i": "node-list",
+        })
+
+        rows = store.find_neighbors("hub", pack_ids=["A"], include_unpackaged=True)
+
+        assert _ids(rows) == {"ok"}
+
+    @pytest.mark.parametrize("scope", _SCOPES)
+    def test_edge_update_that_moves_the_row_keeps_the_result(self, backend, scope):
+        name, store = backend
+        _node(store, "hub")
+        for i in range(60):
+            _node(store, f"n{i:03d}")
+            _edge(store, "hub", "contains", f"n{i:03d}", note="x" * 400)
+            _node(store, f"i{i:03d}")
+            _edge(store, f"i{i:03d}", "supports", "hub", note="x" * 400)
+        before = [_picked(store.find_neighbors("hub", depth=d, limit=5, **_SCOPES[scope])) for d in (1, 2)]
+        table = store._table("graph_edges")
+        page = f"SELECT (ctid::text::point)[0] FROM {table} WHERE to_id=:t"
+        old_page = _raw(store, page, {"t": "n001"}) if name == "pg" else None
+
+        store.update_edge(
+            "Item", "hub", "contains", "Item", "n001", {"pack_id": "A", "note": "y" * 1500},
+            expected_current_digest=store.get_edge_digest("hub", "contains", "n001"), owner_pack_id="A",
+        )
+
+        if name == "pg":
+            assert _raw(store, page, {"t": "n001"}) != old_page, "the update must move the row to another page"
+        after = [_picked(store.find_neighbors("hub", depth=d, limit=5, **_SCOPES[scope])) for d in (1, 2)]
+        assert after == before
+        assert ("hub", "contains", "n001", 1) in after[0]
+
+    def test_insertion_order_and_collation_do_not_change_the_result(self, backend):
+        """The expected list is written out, so SQLite and PostgreSQL agree with
+        each other as well. The ids sort differently under a locale collation."""
+        _name, store = backend
+        ids = ["b", "B", "a", "_x", "가", "나", "é", "-1", "Z"]
+        _node(store, "hub")
+        for node_id in ids:
+            _node(store, node_id)
+        for node_id in ids:
+            _edge(store, "hub", "contains", node_id)
+
+        rows = store.find_neighbors("hub", limit=7)
+
+        assert [r["to_id"] for r in rows] == ["-1", "B", "Z", "_x", "a", "b", "é"]
+
+    @pytest.mark.parametrize("spoiler", ["foreign_node", "foreign_edge", "bad_node", "bad_edge", "no_node", "space"])
+    def test_skipped_candidates_do_not_use_the_limit(self, backend, spoiler):
+        """The skipped rows sort first and fill more than one confirmation chunk."""
+        from opencrab.stores._sql_graph_base import _NEIGHBOR_CHUNK
+
+        _name, store = backend
+        nodes = [{"node_type": "Item", "node_id": "hub", "properties": {"pack_id": "A"}, "space_id": "s"}]
+        edges = []
+        for i in range(_NEIGHBOR_CHUNK + 20):
+            nodes.append({
+                "node_type": "Item", "node_id": f"a{i:04d}",
+                "properties": {"pack_id": "OTHER" if spoiler == "foreign_node" else "A"},
+                "space_id": "t" if spoiler == "space" else "s",
+            })
+            edges.append({
+                "from_type": "Item", "from_id": "hub", "relation": "contains", "to_type": "Item",
+                "to_id": f"a{i:04d}", "properties": {"pack_id": "OTHER" if spoiler == "foreign_edge" else "A"},
+            })
+        store.upsert_nodes_batch(nodes)
+        store.upsert_edges_batch(edges)
+        for i in range(3):
+            _node(store, f"z{i}")
+            _edge(store, "hub", "contains", f"z{i}")
+        edges_t, nodes_t = store._table("graph_edges"), store._table("graph_nodes")
+        damage = {
+            "bad_node": f"UPDATE {nodes_t} SET properties='[1]' WHERE node_id LIKE :p",
+            "bad_edge": f"UPDATE {edges_t} SET properties='[1]' WHERE to_id LIKE :p",
+            "no_node": f"DELETE FROM {nodes_t} WHERE node_id LIKE :p",
+        }
+        if spoiler in damage:
+            _raw(store, damage[spoiler], {"p": "a%"})
+
+        rows = store.find_neighbors("hub", limit=2, pack_ids=["A"], spaces=["s"])
+
+        assert [r["to_id"] for r in rows] == ["z0", "z1"]
+
+    def test_neighbours_already_found_do_not_use_the_limit(self, backend):
+        """Both directions reach the same nodes, and the second hop points back at them."""
+        _name, store = backend
+        _node(store, "hub")
+        for i in range(4):
+            _node(store, f"n{i}")
+            _node(store, f"z{i}")
+            _edge(store, "hub", "contains", f"n{i}")
+            _edge(store, f"n{i}", "part_of", "hub")
+        for i in range(4):
+            for j in range(4):
+                if i != j:
+                    _edge(store, f"n{i}", "contains", f"n{j}")
+            _edge(store, f"n{i}", "contains", f"z{i}")
+
+        assert _ids(store.find_neighbors("hub", limit=4)) == {"n0", "n1", "n2", "n3"}
+        assert _ids(store.find_neighbors("hub", depth=2, limit=8)) == {f"{c}{i}" for c in "nz" for i in range(4)}
+
+    def test_result_set_below_the_limit_matches_a_plain_traversal(self, backend):
+        import random
+
+        _name, store = backend
+        rng = random.Random(937)
+        node = {f"n{i}": (rng.choice("AAB"), rng.choice("sst")) for i in range(24)}
+        edge = {}
+        for _ in range(60):
+            a, b = rng.sample(sorted(node), 2)
+            edge[(a, rng.choice(["contains", "supports", "cites"]), b)] = rng.choice("AAAB")
+        store.upsert_nodes_batch([
+            {"node_type": "Item", "node_id": n, "properties": {"pack_id": p}, "space_id": s}
+            for n, (p, s) in node.items()
+        ])
+        store.upsert_edges_batch([
+            {"from_type": "Item", "from_id": a, "relation": r, "to_type": "Item", "to_id": b,
+             "properties": {"pack_id": p}}
+            for (a, r, b), p in edge.items()
+        ])
+
+        def expected(start, direction, depth, packs, spaces):
+            def ok(n):
+                return (packs is None or node[n][0] in packs) and (spaces is None or node[n][1] in spaces)
+
+            if not ok(start):
+                return {}
+            found, level = {start: 0}, [start]
+            for hop in range(1, depth + 1):
+                nxt = []
+                for (a, _r, b), p in edge.items():
+                    if packs is not None and p not in packs:
+                        continue
+                    for here, there, way in ((a, b, "out"), (b, a, "in")):
+                        if direction in ("both", way) and here in level and there not in found and ok(there):
+                            found[there] = hop
+                            nxt.append(there)
+                level = nxt
+            del found[start]
+            return found
+
+        for start in ("n0", "n1", "n2", "n3"):
+            for direction in ("out", "in", "both"):
+                for depth in (1, 2, 3):
+                    for packs in (None, ["A"]):
+                        for spaces in (None, ["s"]):
+                            rows = store.find_neighbors(
+                                start, direction, depth, limit=100, pack_ids=packs, spaces=spaces,
+                            )
+                            got = {r["properties"]["id"]: r["depth"] for r in rows}
+                            assert len(got) == len(rows)
+                            case = (start, direction, depth, packs, spaces)
+                            assert got == expected(*case), case
+
+    @pytest.mark.parametrize("scope", _SCOPES)
+    @pytest.mark.parametrize("bounds", [{"limit": 0}, {"limit": -1}, {"depth": 0}, {"depth": -1}])
+    def test_empty_bounds_return_nothing_without_a_query(self, backend, monkeypatch, bounds, scope):
+        """Issue #347: the guard runs before the anchor lookup of a scoped call."""
+        _name, store = backend
+        _node(store, "hub")
+        _node(store, "n")
+        _edge(store, "hub", "contains", "n")
+
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("a query ran")
+
+        monkeypatch.setattr(store, "_fetch_all", refuse)
+        monkeypatch.setattr(store, "_fetch_one", refuse)
+        assert store.find_neighbors("hub", **bounds, **_SCOPES[scope]) == []
+
+    def test_graph_leg_of_a_query_sees_the_incoming_side_of_a_hub(self, backend):
+        from unittest.mock import MagicMock
+
+        from opencrab.ontology.query import HybridQuery
+
+        _name, store = backend
+        _node(store, "hub")
+        for i in range(12):
+            _node(store, f"c{i:02d}")
+            _edge(store, "hub", "contains", f"c{i:02d}")
+        _node(store, "zz-evidence")
+        _edge(store, "zz-evidence", "supports", "hub")
+
+        found = HybridQuery(MagicMock(available=False), store)._graph_expand(["hub"], 1, 10, pack_ids=["A"])
+
+        assert len(found) == 10
+        assert "zz-evidence" in {r.node_id for r in found}

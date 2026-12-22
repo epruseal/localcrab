@@ -443,10 +443,12 @@ Neo4j 취급이 아니라 이 우회 경로를 그대로 탄다(위 표의 우�
 depth>1은 동일한 Python BFS 큐 방식이라(`kuzu_graph_store.py`) Cypher 가변 길이
 패턴으로의 교체는 `kuzu` 모드에서도 아직 이뤄지지 않았다.
 
-> **BFS SQL LIMIT 최적화**: `find_neighbors()`는 각 탐색 스텝에서 `remaining = limit - len(results)`를
-> SQL LIMIT에 전달해 fetchall I/O 자체를 줄이고, 내부 루프에서도 limit 도달 시
-> 즉시 break한다. SQL LIMIT만으로는 pack 필터 통과율이 낮을 때 보완이 안 되므로
-> 두 guard를 병용한다.
+> **SQL 백엔드의 이웃 선택(#937)**: `LocalGraphStore`와 `PGGraphStore`의 `find_neighbors()`는
+> 깊이마다 앞선 노드 전체의 엣지 키만 방향별로 한 번에 읽는다. 키를 (앞선 노드, 방향, 관계)
+> 묶음으로 나누고 묶음마다 이웃을 하나씩 돌아가며 고른다. 속성은 상한을 채우는 데 필요한
+> 만큼만 읽는다. 그래서 이웃이 상한보다 많은 허브도 두 방향과 드문 관계를 돌려주고, 결과가
+> 저장 순서와 백엔드에 기대지 않는다. 대신 허브 하나의 비용에 그 허브의 엣지 키 전체를 읽는
+> 시간이 들어간다. 순서 계약은 `opencrab/stores/_graph_protocol.py`의 `find_neighbors`에 있다.
 
 ### 보존 기록: ladybug(kuzu 모드) 도입 당시의 주장
 

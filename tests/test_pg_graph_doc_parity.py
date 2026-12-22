@@ -5,15 +5,10 @@ default test run). Loads an identical synthetic dataset (hundreds of
 nodes/edges, one high-degree hub, three packs) into both backends and asserts
 their query methods return equivalent results.
 
-ORDERING NOTE: neither SQLite nor PostgreSQL guarantee row order for
-"WHERE from_id=? LIMIT n" without an ORDER BY — this is a pre-existing,
-documented divergence in LocalGraphStore itself (see its find_neighbors()
-docstring: Neo4j vs SQLite Jaccard ~96.5% when a LIMIT truncates a hub's
-edge list). So: queries that return *complete* (untruncated) result sets are
-compared as sorted sets/lists (exact equality); the one query that
-deliberately exercises the hub fan-out cap (find_neighbors on the hub with
-the default limit) is compared structurally (bounded size, valid members, no
-duplicates) rather than as an exact identical subset.
+ORDERING NOTE: neither SQLite nor PostgreSQL guarantee row order for a read
+without an ORDER BY. So queries that return *complete* (untruncated) result
+sets are compared as sorted sets/lists (exact equality). ``find_neighbors``
+defines its own order (#937), so its capped result is compared as an exact list.
 
 Each test gets its own PG schema pair (dropped in teardown) for parallel-safe
 isolation; LocalGraphStore/LocalSQLDocStore each get a fresh tmp_path sqlite
@@ -240,14 +235,13 @@ class TestGraphParity:
 
     def test_find_neighbors_hub_fanout_cap(self, graph_pair):
         """Hub out-degree (90) > default limit(50): both backends must cap at
-        the limit, return valid distinct 1-hop neighbours, but are NOT
-        required to pick the identical subset (pre-existing, documented
-        cross-backend divergence — see module docstring)."""
+        the limit, return valid distinct 1-hop neighbours, and pick the same
+        neighbours in the same order (#937)."""
         local, pg = graph_pair
         local_res = local.find_neighbors("hub1", direction="out", depth=1, limit=50)
         pg_res = pg.find_neighbors("hub1", direction="out", depth=1, limit=50)
         assert len(local_res) == 50
-        assert len(pg_res) == 50
+        assert local_res == pg_res
         for res in (local_res, pg_res):
             ids = [r["properties"]["id"] for r in res]
             assert len(ids) == len(set(ids)), "duplicate neighbour in capped result"
@@ -802,11 +796,13 @@ class TestUpsertRowidStability:
     """Regression pin for the "ROWID STABILITY" fix in _sql_dialect.py:
     SqlDialect.upsert() must use ``ON CONFLICT (...) DO UPDATE SET ...`` on
     BOTH backends, never SQLite's ``INSERT OR REPLACE`` (a delete+reinsert
-    that allocates a new rowid). find_neighbors()/export_*() have no
-    ORDER BY, so their scan order tracks physical row order; updating an
-    already-seen edge must not silently reshuffle that order. A LIMIT-capped
-    hub fan-out must return a stable subset after a mutable CAS update, not
-    just an unordered-equivalent one from run to run.
+    that allocates a new rowid). export_*() have no ORDER BY, so their scan
+    order tracks physical row order; updating an already-seen edge must not
+    silently reshuffle that order.
+
+    find_neighbors() orders its result by edge key since #937, so this test
+    reads the table without ORDER BY. test_find_neighbors_contract.py covers
+    find_neighbors(). PostgreSQL gives no such order: an update can move the row.
 
     Was RED against the SQLite-adopted _sql_graph_base.py before the fix
     (INSERT OR REPLACE moved the rewritten edge to the end of the physical
@@ -814,52 +810,35 @@ class TestUpsertRowidStability:
     UPDATE and routing mutable rewrites through the CAS update path.
     """
 
-    def _neighbor_ids(self, store, anchor: str) -> list[str]:
-        return [
-            n["properties"]["id"]
-            for n in store.find_neighbors(anchor, direction="out", depth=1, limit=100)
-        ]
+    def test_edge_update_does_not_reshuffle_sqlite_scan_order(self, tmp_path):
+        def scan() -> list[str]:
+            return [r[0] for r in local._fetch_all("SELECT to_id FROM graph_edges WHERE from_id=:f", {"f": "anchor1"})]
 
-    def test_reupsert_edge_does_not_reshuffle_scan_order(self, tmp_path, pg_engine):
-        schema = f"t{uuid.uuid4().hex[:12]}_rowid"
         local = LocalGraphStore(str(tmp_path / "rowid.db"))
-        pg = PGGraphStore(pg_engine, schema=schema)
         try:
-            for store in (local, pg):
-                store.upsert_node("Anchor", "anchor1", {})
-                for i in range(10):
-                    store.upsert_node("Leaf", f"leaf{i}", {})
-                    store.upsert_edge(
-                        "Anchor", "anchor1", "touches", "Leaf", f"leaf{i}",
-                        {"v": 1, "pack_id": "rowid-pack"},
-                    )
-
-            local_before = self._neighbor_ids(local, "anchor1")
-            pg_before = self._neighbor_ids(pg, "anchor1")
-            assert len(local_before) == 10
-            assert len(pg_before) == 10
+            local.upsert_node("Anchor", "anchor1", {})
+            for i in (3, 1, 4, 0, 5, 9, 2, 6, 8, 7):
+                local.upsert_node("Leaf", f"leaf{i}", {})
+                local.upsert_edge(
+                    "Anchor", "anchor1", "touches", "Leaf", f"leaf{i}",
+                    {"v": 1, "pack_id": "rowid-pack"},
+                )
+            before = scan()
+            assert len(before) == 10
 
             # CAS-update a MIDDLE edge (same conflict key: from/relation/to)
             # with changed properties. UPDATE must happen in place, not as a
             # delete+reinsert that changes scan order.
-            for store in (local, pg):
-                digest = store.get_edge_digest("anchor1", "touches", "leaf5")
-                store.update_edge(
-                    "Anchor", "anchor1", "touches", "Leaf", "leaf5",
-                    {"v": 2, "pack_id": "rowid-pack"},
-                    expected_current_digest=digest,
-                    owner_pack_id="rowid-pack",
-                )
+            local.update_edge(
+                "Anchor", "anchor1", "touches", "Leaf", "leaf5",
+                {"v": 2, "pack_id": "rowid-pack"},
+                expected_current_digest=local.get_edge_digest("anchor1", "touches", "leaf5"),
+                owner_pack_id="rowid-pack",
+            )
 
-            local_after = self._neighbor_ids(local, "anchor1")
-            pg_after = self._neighbor_ids(pg, "anchor1")
-
-            assert local_after == local_before, (
+            assert scan() == before, (
                 "SQLite scan order changed after a same-key edge update — "
                 "rowid was not preserved (INSERT OR REPLACE regression)"
             )
-            assert pg_after == pg_before
         finally:
             local.close()
-            with pg_engine.begin() as conn:
-                conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))

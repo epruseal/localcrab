@@ -395,10 +395,8 @@ class GraphStore(Protocol):
         ----------
         direction: "out", "in", or "both".
         depth: max hop count (0 returns no neighbours).
-        limit: max results returned; also caps per-node/per-direction
-            fan-out during traversal (a "remaining slot" budget — see
-            local_graph_store.find_neighbors's docstring for the hub
-            fan-out performance rationale).
+        limit: max results returned. ``limit <= 0`` or ``depth <= 0`` returns
+            ``[]`` without a query on the SQL backends (#347).
         pack_ids / include_unpackaged: the shared 3-rule pack filter policy
             (see opencrab/stores/_graph_common.py's ``_node_passes`` /
             ``_edge_passes``): nodes outside ``pack_ids`` (or unpackaged,
@@ -408,12 +406,13 @@ class GraphStore(Protocol):
             endpoints pass the node filter. The anchor itself must also
             pass, or the whole call returns ``[]``.
         spaces: optional space allow-list (issue #52). Strict membership —
-            unlike ``pack_ids`` there is no "include unspaced" mode. Every
-            node visited (anchor included) must have its space in this
-            list, or the whole call returns ``[]``. Pushed into the
-            store's native query ahead of any LIMIT on every backend
-            (``space``/``space_id`` is a real column/property everywhere,
-            unlike ``pack_id`` which is JSON-blob-only on Kuzu).
+            unlike ``pack_ids`` there is no "include unspaced" mode. A node
+            whose space is not in this list is dropped and does not expand
+            traversal. The anchor must also have its space in this list, or
+            the whole call returns ``[]``.
+
+        Every backend applies both filters before ``limit``, so an excluded
+        neighbour never takes the place of a readable one (#62, #52).
 
         Returns a list of dicts, each shaped:
             {"properties": dict, "labels": [str], "relation_type": str,
@@ -425,9 +424,20 @@ class GraphStore(Protocol):
         neither endpoint is the anchor). Optional: Neo4jStore does not emit
         them yet, so consumers must treat their absence as "unknown", never as
         "the anchor is the source".
-        Ordering is backend-native (SQLite/PG: edge-table insertion/scan
-        order; Neo4j: engine-internal index order) — not guaranteed
-        identical across backends when a LIMIT truncates a high-degree hub.
+        Selection and order (SQL backends, #937): nearer neighbours come
+        first. Within one depth, the candidate edges form groups by (frontier
+        node, direction, relation). Every group gives one neighbour in turn,
+        until ``limit``. A group keeps its turn until it gives a neighbour or
+        has none left, so an excluded candidate costs it nothing. The first
+        group of every frontier node comes before the second group of any node.
+        The groups of one node alternate between outgoing and incoming,
+        outgoing first, by relation name in each direction. Edges in a group go
+        in the order of the neighbour id. Names and ids
+        compare by code point. So a hub with more neighbours than ``limit``
+        still returns both directions and its rare relations, and the result
+        does not depend on the storage order, on edge properties or on the
+        backend. A neighbour that several edges reach appears once, with the
+        edge selected first. Neo4j returns its engine order.
         Unknown ``node_id``: returns ``[]`` (there is nothing to expand from;
         this is NOT an error condition on any backend).
         """
@@ -654,10 +664,8 @@ class GraphStoreExtended(Protocol):
             ``limit`` (``_find_neighbors_1hop`` executes one bounded query
             per directed pass; ``_build_neighbors_cypher`` executes nothing
             and returns Cypher containing ``LIMIT $limit`` plus params
-            binding ``limit``, for ``find_neighbors`` to run; ``_expand``
-            runs no query at all and slices an already-fetched batch with
-            ``[:remaining]``).
-            They are excluded because production reaches all three ONLY
+            binding ``limit``, for ``find_neighbors`` to run).
+            They are excluded because production reaches both ONLY
             through ``find_neighbors``, which is itself classified below,
             so their status is decided there. A guard on a helper would be the
             wrong placement, not a missing one. If any of them ever gains
@@ -697,6 +705,11 @@ class GraphStoreExtended(Protocol):
             neither method is defined on either Kuzu class, so the
             unavailable facade's ``__getattr__`` intercepts before any
             guard could run.
+          - ``find_neighbors`` (issue #347) on ``_sql_graph_base.py``
+            (LocalGraphStore + PGGraphStore, shared). The guard also covers
+            ``depth <= 0``, and it runs before the anchor lookup, so a call
+            with ``pack_ids`` or ``spaces`` runs no query either.
+            ``Neo4jStore`` is not covered, see below.
           - ``keyword_search`` (issue #139) on the 2 doc stores that
             implement it, separately (NOT shared via ``_sql_doc_base.py``):
             ``local_sql_doc_store.py`` and ``pg_doc_store.py``.
@@ -719,24 +732,10 @@ class GraphStoreExtended(Protocol):
             change accompanies this bullet.
         Explicitly NOT covered, left as pre-existing/tracked-separately
         gaps rather than silently absorbed into this contract:
-          - ``find_neighbors`` on both graph backends. Neither backend
-            satisfies both halves of the contract (result AND
-            no-query-when-guarded): Neo4j's ``find_neighbors`` has no BFS
-            loop at all -- it always issues one Cypher query regardless of
-            ``limit`` (``limit=0`` still queries, just returns 0 rows
-            because Cypher's own ``LIMIT 0`` is valid; ``limit=-1`` is a
-            negative ``LIMIT`` parameter, which Neo4j rejects with a
-            runtime error, not a wrong result). The SQL backends' BFS loop
-            boundary (``while level and len(results) < limit``) does yield
-            ``[]`` for ``limit <= 0`` when neither ``pack_ids`` nor
-            ``spaces`` is passed, but when a non-empty ``pack_ids`` or
-            ``spaces`` argument IS passed, ``_fetch_node_props_by_id`` is
-            already called once before the loop starts -- so the
-            no-query half of the contract still fails whenever a scope
-            argument is non-empty. Tracked as a separate issue (#347)
-            rather than folded into #131/#139's narrower scope; no
-            production code or regression test for ``find_neighbors``
-            changes in this PR.
+          - ``Neo4jStore.find_neighbors``. It has no BFS loop and always
+            issues one Cypher query. ``limit=0`` still queries and returns 0
+            rows. ``limit=-1`` is a negative ``LIMIT`` parameter, which Neo4j
+            rejects with a runtime error. #773 removes this store.
           - ``bm25_fingerprint`` on ``_sql_doc_base.py`` (no graph store
             implements it), which accepts a ``limit`` but never applies
             it: it is a whole-table ``COUNT(*)`` staleness probe and a
