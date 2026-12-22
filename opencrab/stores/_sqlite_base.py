@@ -387,8 +387,6 @@ class _SqliteConnMixin:
         연결을 바꾸지 않는다. 닫기와 ``_all_conns`` 변경은 ``_new_conn()``과 ``close()``가
         쓰는 ``_conns_lock``으로 보호한다.
         """
-        from opencrab.stores import _fts_rowid_guard
-
         with self._conns_lock:
             if getattr(self._local, "conn", None) is conn:
                 self._local.conn = None
@@ -403,7 +401,6 @@ class _SqliteConnMixin:
                 )
                 if self._shared is not None:
                     return
-            _fts_rowid_guard.unregister(conn)
             if conn in self._all_conns:
                 self._all_conns.remove(conn)
 

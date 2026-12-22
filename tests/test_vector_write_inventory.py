@@ -22,7 +22,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/pack/fork.py', '__init__', 'vector_sql'): ('399d1ca472e905e7', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/pack/fork.py', '_import_vectors', 'vector_method'): ('3c31869b7455c87c', 'checked: calls a vector store method that runs _require_version_free; version vectors are written by the version path (#844)'),
     ('opencrab/pack/fork.py', 'close', 'vector_sql'): ('587fa628a9fe4642', 'untouched: connection setup, schema read or read snapshot statement'),
-    ('opencrab/pack/load.py', '_apply_single_file_delete', 'vector_sql'): ('ea10872a5d034fb0', 'checked: delete_pack_versions removes the pack version rows first in the same transaction'),
+    ('opencrab/pack/load.py', '_apply_single_file_delete', 'vector_sql'): ('4b3c880355246163', 'checked: delete_pack_versions removes the pack version rows first in the same transaction'),
     ('opencrab/pack/load.py', '_atomic_delete_registry', 'vector_sql'): ('a6706f29599690c0', 'untouched: registry, journal or non-vector table statement'),
     ('opencrab/pack/load.py', '_delete_pack_vectors', 'vector_method'): ('ecfee8539bbb8427', 'untouched: runs only after the single SQLite branch of delete_pack returns; other layouts hold no version rows (S-09)'),
     ('opencrab/pack/load.py', '_delete_pack_vectors', 'vector_sql'): ('cae140c82665bfb1', 'checked: 단일 SQLite는 별도 경로를 쓴다. PostgreSQL은 _vector_write_connection에서 보호 트리거를 확인한다.'),

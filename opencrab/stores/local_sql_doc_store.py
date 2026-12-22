@@ -53,7 +53,6 @@ from collections.abc import Callable
 from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
-from opencrab.stores import _fts_rowid_guard
 from opencrab.stores import _node_bm25_cache as _ncache
 from opencrab.stores import _node_bm25_sqlite as _nbm
 from opencrab.stores import _source_fts_rank as _frank
@@ -275,7 +274,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                                 "INSERT INTO doc_sources_fts(source_id, text) "
                                 "SELECT source_id, text FROM doc_sources"
                             )
-                            _fts_rowid_guard.touch(tx_conn)
                             logger.info("doc_sources_fts migrated %d rows", n_src)
                     self._fts_ok = True
                 except Exception as exc:
@@ -515,7 +513,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 except _sfts.DerivedRowProtectionError as exc:
                     self._reject_derived((space, node_id), exc)
                 except Exception as exc:  # noqa: BLE001 -- 일반 색인 실패는 문서를 보존한다.
-                    _fts_rowid_guard.touch(conn)
                     conn.execute("ROLLBACK TO SAVEPOINT node_bm25")
                     if self._shared is not None and self._shared.safe_log_active:
                         logger.warning("node BM25 index sync failed for key (%r, %r): bm25_sync_failed", space, node_id)
@@ -851,8 +848,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                     ),
                 ]
             )
-            # #777: 판정 없는 FTS 쓰기다. 이 스레드에서 판정이 끼어들 수 없으므로 쓰기 직전에 알린다.
-            _fts_rowid_guard.touch(self._conn)
         self._exec_scoped_write_many(statements)
         return source_id
 
@@ -959,7 +954,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         ]
         if self._fts_ok:
             statements.append((_sfts.delete_sql(f"IN ({placeholders})"), params))
-            _fts_rowid_guard.touch(self._conn)
         return self._exec_scoped_write_many(statements)[0]
 
     def source_fts_report(self) -> dict[str, Any]:
@@ -1183,8 +1177,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         holder = getattr(self._fts_read, "holder", None)
         if holder is None:
             conn = self._new_conn()
-            # A read connection makes no protected write (same as the token source).
-            _fts_rowid_guard.unregister(conn)
             with self._fts_read_lock:
                 self._fts_read_conns.append(conn)
             holder = _ReadConn(conn)

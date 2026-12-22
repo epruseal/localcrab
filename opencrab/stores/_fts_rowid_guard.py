@@ -1,42 +1,54 @@
-"""단일 모드 FTS 보호 판정의 연결별 정결 인증(#777).
+"""단일 모드 FTS 보호 판정의 저장 정결 인증(#777, #918).
 
 보호 쓰기는 rowid X가 비어 있는지 묻는다. 덮개 행(docsize, 원본은 content도)은 호출자가
-점 조회로 먼저 확인한다. 이 모듈은 덮개 행이 없을 때 "X에 게시물이 있는가"를 답한다.
-fts5vocab instance의 ``WHERE doc=?`` 조회는 doc으로 찾아갈 길이 없어 빈 rowid마다 색인
-전체를 읽는다. 그래서 색인마다 더러운 rowid 집합 D를 한 번 계산해 둔다.
+점 조회로 확인한다. 게시물은 fts5vocab instance의 ``WHERE doc=?``로만 정확히 볼 수 있고,
+이 조회는 doc으로 찾아갈 길이 없어 색인 전체를 읽는다. 그래서 색인마다 인증 한 건을 만들어
+색인 안에 두고 다음 쓰기가 이어 쓴다. 인증은 세 값이다.
 
-- count(X)는 어휘 instance에서 doc = X인 행 수다.
-- size(X)는 docsize ``sz``의 SQLite varint 합이다. docsize가 없으면 0이다.
-- count(X)와 size(X)가 다르면 X는 D에 든다. content를 주면 content 행과 docsize 행 가운데
-  하나만 있는 X도 D에 든다.
+- mark: 그 색인의 FTS5 평균 레코드와 구조 레코드, main ``schema_version``의 해시. FTS5는
+  게시물을 넣는 flush마다 구조 레코드의 쓰기 계수를 올린다.
+- high: 게시물이나 덮개 행이 있었던 가장 큰 rowid.
+- dirty: 어긋난 rowid 집합 D. count(X)는 어휘 instance에서 doc = X인 행 수, size(X)는 docsize
+  ``sz``의 varint 합이다. 두 값이 다른 X가 D에 든다. content가 있는 색인은 content 행과 docsize 행
+  가운데 하나만 있는 X도 D에 든다.
 
-X가 D에 없으면 게시물이 없다고 답한다. X가 D에 있으면 종전 정확 조회를 한다. 판정은
-FTS5가 쓴 그림자 행 값에 기댄다. 그림자 표를 직접 고친 값은 비교 밖이다.
+mark가 지금 값과 같으면 다음 두 답은 색인을 읽지 않고도 옳다.
 
-인증은 만들 때 읽은 증거 세 값이 지금 값과 같고 연결이 작업 단위 안의 트랜잭션에 있을
-때만 쓴다. 세 값은 ``PRAGMA data_version``(다른 연결의 커밋), main의 ``PRAGMA
-schema_version``(DDL)과 연결의 쓰기 세대다. 쓰기 세대는 아래 사건마다 오른다.
+- high보다 큰 rowid에는 게시물이 없다.
+- 지우기 전에 덮개 행이 있었고 D에 없는 rowid는 FTS 삭제 직후의 정확 조회가 비었다고 답한다.
 
-- 바깥 작업 단위가 시작할 때 ``total_changes``가 직전 단위가 끝날 때 값과 다르다.
-- 바깥 작업 단위가 커밋하지 못하고 끝난다.
-- 제품 코드의 저장점 롤백과 보호 판정을 거치지 않는 제품 FTS 쓰기가 ``touch``를 부른다.
+둘째 답은 삭제 직후의 답일 뿐이다. 한 rowid에 게시물이 겹쳐 있으면 어휘 표는 새 세그먼트의 것만
+보이고, 지운 뒤 FTS5가 세그먼트를 병합할 때 옛 게시물이 다시 드러날 수 있다. 정확 조회도 병합 전에는
+이것을 보지 못한다. 그래서 새 문서는 비운 자리가 아니라 high보다 큰 자리에 넣는다.
 
-상태는 연결마다 하나인 파이썬 객체에 둔다. ``SharedSqliteFile``이 연결을 만들 때 등록하고
-닫을 때 뺀다. 등록되지 않은 연결은 늘 정확 조회를 한다. 설계는 #777 이슈에 있다.
+그 밖의 rowid는 정확 조회를 한다. 덮개 행만 지우는 직접 SQL은 mark를 바꾸지 않지만 두 답은
+그래도 옳다. 첫째는 덮개 행에 기대지 않고, 둘째는 지우는 순간에 덮개 행을 확인한다.
+
+인증은 그 색인의 ``%_data`` 표에 FTS5가 쓰지 않는 id의 행으로 둔다. FTS5가 구조 레코드를
+처음 값으로 되돌리는 명령(``delete-all``, ``rebuild``)은 이 표를 통째로 비우므로 인증도 함께
+사라진다. 그래서 초기화 뒤 우연히 같은 mark가 나와도 옛 인증을 쓰지 않는다. 표를 지우고 다시
+만드는 일도 같다. FTS5는 이 표를 자기 id로만 읽고 지운다(SQLite 3.53.1 ``fts5_index.c``의
+rowid 정의와 ``fts5_storage.c``의 ``sqlite3Fts5StorageDeleteAll``).
+
+인증과 색인은 같은 트랜잭션에서 바뀐다. 그래서 커밋, 롤백, 저장점 롤백, 비정상 종료 뒤에도
+함께 움직인다. 이 모듈을 거치지 않은 FTS 쓰기(옛 코드, 직접 SQL)는 mark를 바꾸므로 인증이
+저절로 무효가 된다. 판정은 FTS5가 쓴 그림자 행 값에 기댄다. 그림자 표의 값을 직접 고치는 일은
+지원 범위 밖이다. 설계는 #918 이슈에 있다.
 """
 
 from __future__ import annotations
 
+import hashlib
 import heapq
+import json
 import sqlite3
-import threading
-import time
-from collections.abc import Callable
+from dataclasses import dataclass
 
-# 한 증거 기간에 정확 조회가 이만큼 쌓여야 인증을 만든다. 운영 값이다.
-OPEN_AFTER = 8
-# 참이면 그 기간의 정확 조회 시간이 직전 인증 계산 시간 이상일 때만 인증을 만든다.
-MATCH_BUILD_TIME = True
+MAX_ROWID = 9223372036854775807
+
+# FTS5가 쓰는 %_data id는 1(평균), 10(구조)과 1 << 37 이상(세그먼트)이다.
+_MARK_ID = 1 << 20
+_DIRTY_ID = _MARK_ID + 1
 
 
 def varint(blob: bytes, i: int) -> tuple[int, int]:
@@ -61,9 +73,9 @@ def size_total(blob: bytes | None) -> int:
     return total
 
 
-def dirty_rowids(conn: sqlite3.Connection, vocab: str, docsize: str,
-                 content: str | None = None) -> frozenset[int]:
-    """더러운 rowid 집합 D를 계산한다. 세 정렬 흐름을 합쳐 한 번에 읽는다."""
+def scan_rowids(conn: sqlite3.Connection, vocab: str, docsize: str,
+                content: str | None = None) -> tuple[frozenset[int], int]:
+    """색인 전체를 한 번 읽어 ``(D, 가장 큰 rowid)``를 낸다. 세 정렬 흐름을 합쳐 읽는다."""
     counts = ((row[0], 0, row[1]) for row in conn.execute(
         f"SELECT doc, count(*) FROM {vocab} GROUP BY doc ORDER BY doc"))
     sizes = ((row[0], 1, size_total(row[1])) for row in conn.execute(
@@ -90,122 +102,77 @@ def dirty_rowids(conn: sqlite3.Connection, vocab: str, docsize: str,
         seen[tag] = value
     if current is not None:
         close()
-    return frozenset(dirty)
+    return frozenset(dirty), max(0, current or 0)
 
 
-class _Period:
-    """한 색인의 증거 기간 상태."""
+@dataclass
+class Certificate:
+    """한 FTS 색인의 인증. 값은 이 트랜잭션 안에서만 옳다."""
 
-    __slots__ = ("evidence", "dirty", "probes", "probe_seconds")
+    fts: str
+    high: int
+    dirty: frozenset[int]
+    dirty_changed: bool = False
 
-    def __init__(self, evidence: tuple[int, int, int]) -> None:
-        self.evidence = evidence
-        self.dirty: frozenset[int] | None = None
-        self.probes = 0
-        self.probe_seconds = 0.0
+    def clean_after_delete(self, rowid: int, covered: bool) -> bool:
+        """``covered``는 삭제 직전에 덮개 행이 모두 있었는지다."""
+        return covered and rowid not in self.dirty
 
+    def never_used(self, rowid: int) -> bool:
+        return rowid > self.high
 
-class Guard:
-    """연결 하나의 쓰기 세대와 색인별 인증."""
-
-    def __init__(self, conn: sqlite3.Connection) -> None:
-        self.generation = 0
-        self.in_unit = False
-        self.unit_end_changes = conn.total_changes
-        self.last_build_seconds = 0.0
-        self.periods: dict[str, _Period] = {}
-
-    def touch(self) -> None:
-        self.generation += 1
-
-    def unit_begin(self, conn: sqlite3.Connection) -> None:
-        if conn.total_changes != self.unit_end_changes:
-            self.generation += 1
-        self.in_unit = True
-
-    def unit_end(self, conn: sqlite3.Connection, committed: bool) -> None:
-        if not committed:
-            self.generation += 1
-        self.unit_end_changes = conn.total_changes
-        self.in_unit = False
-
-    def has_postings(self, conn: sqlite3.Connection, table: str, rowid: int,
-                     certificate: Callable[[], frozenset[int]],
-                     exact: Callable[[], bool]) -> bool:
-        evidence = (
-            int(conn.execute("PRAGMA data_version").fetchone()[0]),
-            int(conn.execute("PRAGMA main.schema_version").fetchone()[0]),
-            self.generation,
-        )
-        period = self.periods.get(table)
-        if period is None or period.evidence != evidence:
-            period = _Period(evidence)
-            self.periods[table] = period
-        if self.in_unit and conn.in_transaction:
-            if period.dirty is None and period.probes >= OPEN_AFTER and (
-                not MATCH_BUILD_TIME or period.probe_seconds >= self.last_build_seconds
-            ):
-                started = time.monotonic()
-                period.dirty = certificate()
-                self.last_build_seconds = time.monotonic() - started
-            if period.dirty is not None:
-                return rowid in period.dirty and exact()
-        started = time.monotonic()
-        found = exact()
-        period.probes += 1
-        period.probe_seconds += time.monotonic() - started
-        return found
+    def wrote(self, rowid: int, *, was_empty: bool) -> None:
+        """``rowid``에 문서를 넣었다. 비었음을 모르는 자리였으면 D에 넣는다."""
+        self.high = max(self.high, rowid)
+        if was_empty == (rowid in self.dirty):
+            self.dirty = self.dirty - {rowid} if was_empty else self.dirty | {rowid}
+            self.dirty_changed = True
 
 
-# sqlite3.Connection은 약한 참조를 받지 않으므로 id를 열쇠로 연결과 함께 둔다.
-_registry: dict[int, tuple[sqlite3.Connection, Guard]] = {}
-_registry_lock = threading.Lock()
+def _mark(conn: sqlite3.Connection, fts: str) -> str:
+    # 저장점을 열면 FTS5가 이 트랜잭션의 미반영 쓰기를 %_data로 보낸다. 먼저 보내지 않으면
+    # 아래 레코드가 그 쓰기 앞의 값이다.
+    conn.execute("SAVEPOINT fts_rowid_guard")
+    conn.execute("RELEASE SAVEPOINT fts_rowid_guard")
+    digest = hashlib.sha256(str(conn.execute("PRAGMA main.schema_version").fetchone()[0]).encode())
+    for rowid, block in conn.execute(
+        f"SELECT id, block FROM main.{fts}_data WHERE id IN (1, 10) ORDER BY id"
+    ):
+        digest.update(b"|%d:%d|" % (rowid, len(block)))
+        digest.update(block)
+    return digest.hexdigest()
 
 
-def register(conn: sqlite3.Connection) -> None:
-    with _registry_lock:
-        _registry[id(conn)] = (conn, Guard(conn))
-
-
-def unregister(conn: sqlite3.Connection) -> None:
-    with _registry_lock:
-        entry = _registry.get(id(conn))
-        if entry is not None and entry[0] is conn:
-            del _registry[id(conn)]
-
-
-def lookup(conn: object) -> Guard | None:
-    with _registry_lock:
-        entry = _registry.get(id(conn))
-    if entry is None or entry[0] is not conn:
+def load(conn: sqlite3.Connection, fts: str) -> Certificate | None:
+    """저장된 인증이 지금 색인에 맞으면 돌려준다. 없거나, 맞지 않거나, 읽을 수 없으면 ``None``이다."""
+    rows = {row[0]: row[1] for row in conn.execute(
+        f"SELECT id, block FROM main.{fts}_data WHERE id IN (?, ?)", (_MARK_ID, _DIRTY_ID)
+    )}
+    if len(rows) != 2:
         return None
-    return entry[1]
+    try:
+        mark, high = json.loads(rows[_MARK_ID])
+        dirty = frozenset(json.loads(rows[_DIRTY_ID]))
+    except (TypeError, ValueError):
+        return None
+    return Certificate(fts, high, dirty) if mark == _mark(conn, fts) else None
 
 
-def touch(conn: object) -> None:
-    """보호 판정을 거치지 않는 FTS 쓰기나 저장점 롤백 뒤에 그 연결의 인증을 버린다."""
-    guard = lookup(conn)
-    if guard is not None:
-        guard.touch()
+def acquire(conn: sqlite3.Connection, fts: str, vocab: str, content: str | None = None) -> Certificate:
+    """유효한 인증을 돌려준다. 없으면 색인을 한 번 읽어 만든다."""
+    certificate = load(conn, fts)
+    if certificate is None:
+        dirty, high = scan_rowids(conn, vocab, f"main.{fts}_docsize", content)
+        certificate = Certificate(fts, high, dirty, dirty_changed=True)
+        save(conn, certificate)
+    return certificate
 
 
-def unit_begin(conn: object) -> None:
-    guard = lookup(conn)
-    if guard is not None:
-        guard.unit_begin(conn)  # type: ignore[arg-type]
-
-
-def unit_end(conn: object, committed: bool) -> None:
-    guard = lookup(conn)
-    if guard is not None:
-        guard.unit_end(conn, committed)  # type: ignore[arg-type]
-
-
-def has_postings(conn: object, table: str, rowid: int,
-                 certificate: Callable[[], frozenset[int]],
-                 exact: Callable[[], bool]) -> bool:
-    """덮개 행이 없는 rowid에 게시물이 있는지 답한다. 등록되지 않은 연결은 정확 조회만 한다."""
-    guard = lookup(conn)
-    if guard is None:
-        return exact()
-    return guard.has_postings(conn, table, rowid, certificate, exact)  # type: ignore[arg-type]
+def save(conn: sqlite3.Connection, certificate: Certificate) -> None:
+    """이 모듈의 규칙을 지킨 FTS 쓰기 뒤에 인증을 지금 색인에 맞춘다."""
+    sql = f"REPLACE INTO main.{certificate.fts}_data(id, block) VALUES (?, ?)"
+    if certificate.dirty_changed:
+        conn.execute(sql, (_DIRTY_ID, json.dumps(sorted(certificate.dirty)).encode()))
+        certificate.dirty_changed = False
+    mark = _mark(conn, certificate.fts)
+    conn.execute(sql, (_MARK_ID, json.dumps([mark, certificate.high]).encode()))

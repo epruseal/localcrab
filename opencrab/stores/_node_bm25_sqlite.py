@@ -172,7 +172,6 @@ def _reset(conn: sqlite3.Connection, max_text_chars: int | None) -> None:
     """Clear every index row and restart at backfill (design 5.2)."""
     conn.execute(f"DELETE FROM {DOCS}")
     conn.execute(f"INSERT INTO {FTS}({FTS}) VALUES ('delete-all')")
-    _rowid_guard.touch(conn)
     conn.execute(f"DELETE FROM {PENDING}")
     conn.execute(f"INSERT OR REPLACE INTO {STATS}(id, doc_count, total_len) VALUES (1, 0, 0)")
     _set_meta(
@@ -259,18 +258,47 @@ def require_mapping_owner(conn, space: str, node_id: str, requested_pack: str) -
         raise DerivedRowProtectionError(f"BM25 mapping owner differs: ({space!r}, {node_id!r})")
 
 
-def _require_empty_rowid(conn, rowid: int) -> None:
+def _covered(conn, rowid: int) -> bool:
+    return conn.execute(
+        f"SELECT 1 FROM main.{FTS}_docsize WHERE id=?", (rowid,)
+    ).fetchone() is not None
+
+
+def _certificate(conn, protected: bool) -> _rowid_guard.Certificate | None:
+    """보호 쓰기는 인증이 없으면 만든다. 판정 없는 쓰기는 유효한 인증만 이어 쓴다(#918)."""
+    if not protected:
+        return _rowid_guard.load(conn, FTS)
     try:
-        # #777: 덮개 행은 늘 점 조회한다. 게시물 유무는 유효한 정결 인증이 있으면 그것으로 답한다.
-        occupied = conn.execute(
-            f"SELECT 1 FROM main.{FTS}_docsize WHERE id=?", (rowid,)
-        ).fetchone() is not None or _rowid_guard.has_postings(
-            conn, FTS, rowid,
-            lambda: _rowid_guard.dirty_rowids(conn, f"main.{VINST}", f"main.{FTS}_docsize"),
-            lambda: conn.execute(
-                f"SELECT 1 FROM main.{VINST} WHERE doc=? LIMIT 1", (rowid,)
-            ).fetchone() is not None,
-        )
+        return _rowid_guard.acquire(conn, FTS, f"main.{VINST}")
+    except Exception as exc:
+        raise DerivedRowProtectionError("BM25 FTS certificate failed") from exc
+
+
+def _place_rowid(
+    conn, certificate: _rowid_guard.Certificate, rowid: int, *, protected: bool
+) -> int:
+    """매핑이 받은 자리에 게시물이 있었을 수 있으면 있었던 적 없는 자리로 옮긴다.
+
+    방금 비운 자기 자리도 다시 쓰지 않는다. 겹친 게시물은 FTS5가 세그먼트를 병합할 때까지
+    보이지 않을 수 있다. 보호 쓰기는 받은 자리에 잔여가 드러나 있으면 종전처럼 거부한다.
+    """
+    if certificate.never_used(rowid):
+        return rowid
+    if protected:
+        _require_empty_rowid(conn, rowid, proven=rowid not in certificate.dirty)
+    fresh = certificate.high + 1
+    if fresh > _rowid_guard.MAX_ROWID:
+        return rowid
+    conn.execute(f"UPDATE {DOCS} SET doc_key=? WHERE doc_key=?", (fresh, rowid))
+    return fresh
+
+
+def _require_empty_rowid(conn, rowid: int, *, proven: bool) -> None:
+    """``proven``이면 인증이 게시물 없음을 이미 답했다. 덮개 행은 늘 점 조회한다."""
+    try:
+        occupied = _covered(conn, rowid) or (not proven and conn.execute(
+            f"SELECT 1 FROM main.{VINST} WHERE doc=? LIMIT 1", (rowid,)
+        ).fetchone() is not None)
     except Exception as exc:
         raise DerivedRowProtectionError(f"BM25 FTS rowid check failed: {rowid}") from exc
     if occupied:
@@ -292,9 +320,6 @@ def reindex_key(
     _require_format(meta)
     max_text_chars = _decode_chars(meta.get("max_text_chars"))
     protected = requested_pack is not None
-    if not protected:
-        # #777: 판정 없는 재색인은 덮개 행이 남은 rowid에 다시 넣을 수 있으므로 인증을 버린다.
-        _rowid_guard.touch(conn)
     if protected:
         try:
             require_mapping_owner(conn, space, node_id, requested_pack)
@@ -310,11 +335,15 @@ def reindex_key(
     old = conn.execute(
         f"SELECT doc_key, dl FROM {DOCS} WHERE space=? AND node_id=?", (space, node_id)
     ).fetchone()
+    certificate = _certificate(conn, protected)
     if old is not None:
         try:
+            covered = _covered(conn, old[0])
             conn.execute(f"DELETE FROM {FTS} WHERE rowid=?", (old[0],))
             if protected:
-                _require_empty_rowid(conn, old[0])
+                _require_empty_rowid(
+                    conn, old[0], proven=certificate.clean_after_delete(old[0], covered)
+                )
         except Exception as exc:
             if protected:
                 raise DerivedRowProtectionError(
@@ -340,14 +369,22 @@ def reindex_key(
              "" if updated is None else str(updated)),
         )
         new_rowid = cur.lastrowid
+        empty = False
+        if certificate is not None:
+            new_rowid = _place_rowid(conn, certificate, new_rowid, protected=protected)
+            empty = certificate.never_used(new_rowid)
         if protected:
-            _require_empty_rowid(conn, new_rowid)
+            _require_empty_rowid(conn, new_rowid, proven=empty)
         conn.execute(f"INSERT INTO {FTS}(rowid, tokens) VALUES (?, ?)",
                      (new_rowid, " ".join(terms)))
+        if certificate is not None:
+            certificate.wrote(new_rowid, was_empty=protected or empty)
         conn.execute(
             f"UPDATE {STATS} SET doc_count=doc_count+1, total_len=total_len+? WHERE id=1",
             (len(terms),),
         )
+    if certificate is not None:
+        _rowid_guard.save(conn, certificate)
     conn.execute(f"DELETE FROM {PENDING} WHERE space=? AND node_id=?", (space, node_id))
 
 

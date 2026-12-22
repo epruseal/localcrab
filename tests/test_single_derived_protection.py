@@ -137,14 +137,17 @@ def test_bm25_new_allocated_rowid_rejects_residue(guarded_docs, kind):
     assert _snapshot(conn) == before
 
 
-def test_bm25_clean_old_rowid_reuse_and_unrelated_orphan(guarded_docs):
+def test_bm25_clean_old_rowid_update_and_unrelated_orphan(guarded_docs):
     docs, shared, conn = guarded_docs
     with _unit(shared):
         docs.upsert_node_doc("s", "Document", "target", {"pack_id": "p", "text": "old"})
     old = conn.execute(f"SELECT doc_key FROM {nbm.DOCS}").fetchone()[0]
     with _unit(shared):
         docs.upsert_node_doc("s", "Document", "target", {"pack_id": "p", "text": "new"})
-    assert conn.execute(f"SELECT doc_key FROM {nbm.DOCS}").fetchone()[0] == old
+    # #918: 갱신은 비운 자리를 다시 쓰지 않는다. 겹친 옛 게시물이 병합 뒤에 드러날 수 있다.
+    placed = conn.execute(f"SELECT doc_key FROM {nbm.DOCS}").fetchone()[0]
+    assert placed > old
+    assert {row[0] for row in conn.execute(f"SELECT doc FROM {nbm.VINST}")} == {placed}
     conn.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES (99, 'orphan')")
     conn.commit()
     with _unit(shared):
@@ -161,9 +164,9 @@ def test_bm25_old_fts_residue_rolls_back_whole_unit(guarded_docs, operation, mon
     before = _snapshot(conn)
     original = nbm._require_empty_rowid
 
-    def leave_residue(connection, rowid):
+    def leave_residue(connection, rowid, **proof):
         connection.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES (?, 'residue')", (rowid,))
-        original(connection, rowid)
+        original(connection, rowid, **proof)
 
     monkeypatch.setattr(nbm, "_require_empty_rowid", leave_residue)
     with pytest.raises(sfts.DerivedRowProtectionError):
@@ -263,11 +266,11 @@ def test_source_duplicate_content_rowids_are_all_checked(guarded_docs, operation
     original = sfts._rowid_occupied
     checked = []
 
-    def check(connection, vocab, rowid):
+    def check(connection, vocab, rowid, **proof):
         checked.append(rowid)
         if rowid == 2:
             connection.execute(f"INSERT INTO {sfts.FTS}_docsize(id, sz) VALUES (2, X'01')")
-        return original(connection, vocab, rowid)
+        return original(connection, vocab, rowid, **proof)
 
     monkeypatch.setattr(sfts, "_rowid_occupied", check)
     with pytest.raises(sfts.DerivedRowProtectionError):

@@ -133,25 +133,23 @@ def _protected_vocab(conn: sqlite3.Connection) -> str:
     return require_protection_vocab(conn, create=True)
 
 
-def _certificate(conn: sqlite3.Connection, vocab: str) -> frozenset[int]:
+def _certificate(conn: sqlite3.Connection, vocab: str) -> _rowid_guard.Certificate:
     try:
-        return _rowid_guard.dirty_rowids(conn, vocab, f"main.{FTS}_docsize", f"main.{CONTENT}")
+        return _rowid_guard.acquire(conn, FTS, vocab, f"main.{CONTENT}")
     except Exception as exc:
         raise DerivedRowProtectionError("source FTS certificate failed") from exc
 
 
-def _rowid_occupied(conn: sqlite3.Connection, vocab: str, rowid: int) -> bool:
+def _rowid_occupied(conn: sqlite3.Connection, vocab: str, rowid: int, *, proven: bool) -> bool:
+    """``proven``이면 인증이 게시물 없음을 이미 답했다. 덮개 행은 늘 점 조회한다."""
     if any(conn.execute(sql, (rowid,)).fetchone() is not None for sql in (
         f"SELECT 1 FROM main.{CONTENT} WHERE id=?",
         f"SELECT 1 FROM main.{FTS}_docsize WHERE id=?",
     )):
         return True
-    # #777: 덮개 행이 없을 때만 게시물을 묻는다. 유효한 정결 인증이 있으면 어휘를 읽지 않는다.
-    return _rowid_guard.has_postings(
-        conn, FTS, rowid,
-        lambda: _certificate(conn, vocab),
-        lambda: conn.execute(f"SELECT 1 FROM {vocab} WHERE doc=? LIMIT 1", (rowid,)).fetchone() is not None,
-    )
+    return not proven and conn.execute(
+        f"SELECT 1 FROM {vocab} WHERE doc=? LIMIT 1", (rowid,)
+    ).fetchone() is not None
 
 
 def delete_protected(conn: sqlite3.Connection, source_id: str) -> None:
@@ -160,29 +158,51 @@ def delete_protected(conn: sqlite3.Connection, source_id: str) -> None:
     rowids = [row[0] for row in conn.execute(
         f"SELECT id FROM main.{CONTENT} WHERE c0=?", (source_id,)
     )]
+    if not rowids:
+        return
+    certificate = _certificate(conn, vocab)
     for rowid in rowids:
+        covered = conn.execute(
+            f"SELECT 1 FROM main.{FTS}_docsize WHERE id=?", (rowid,)
+        ).fetchone() is not None
         conn.execute(f"DELETE FROM main.{FTS} WHERE rowid=?", (rowid,))
-        if _rowid_occupied(conn, vocab, rowid):
+        if _rowid_occupied(
+            conn, vocab, rowid, proven=certificate.clean_after_delete(rowid, covered)
+        ):
             raise DerivedRowProtectionError(f"source FTS residue after delete: {source_id!r}")
+    _rowid_guard.save(conn, certificate)
+
+
+def delete_tracked(conn: sqlite3.Connection, source_id: str) -> None:
+    """판정 없이 대상의 FTS 행을 지운다. 유효한 인증이 있으면 이어 쓰게 맞춘다."""
+    certificate = _rowid_guard.load(conn, FTS)
+    conn.execute(delete_sql("= ?"), (source_id,))
+    if certificate is not None:
+        _rowid_guard.save(conn, certificate)
 
 
 def insert_protected(conn: sqlite3.Connection, source_id: str, text: str) -> None:
     """실제 세 FTS 저장 영역에서 비어 있는 양의 rowid만 쓴다."""
     vocab = _protected_vocab(conn)
-    highest = max(0, *(conn.execute(sql).fetchone()[0] or 0 for sql in (
-        f"SELECT max(id) FROM main.{CONTENT}",
-        f"SELECT max(id) FROM main.{FTS}_docsize",
-    )))
-    rowid = highest + 1 if highest < 9223372036854775807 else 1
-    # vocab만 남은 구간은 순서대로 검사한다. 큰 손상 구간은 별도 정비가 필요하다.
-    while _rowid_occupied(conn, vocab, rowid):
-        rowid = rowid + 1 if rowid < 9223372036854775807 else 1
-        if rowid == (highest + 1 if highest < 9223372036854775807 else 1):
+    certificate = _certificate(conn, vocab)
+    highest = max(certificate.high, *(
+        conn.execute(sql).fetchone()[0] or 0 for sql in (
+            f"SELECT max(id) FROM main.{CONTENT}",
+            f"SELECT max(id) FROM main.{FTS}_docsize",
+        )
+    ))
+    first = rowid = highest + 1 if highest < _rowid_guard.MAX_ROWID else 1
+    # high보다 큰 첫 자리는 조회 없이 비어 있다. 자리가 끝에 닿았을 때만 1부터 정확 조회로 찾는다.
+    while _rowid_occupied(conn, vocab, rowid, proven=certificate.never_used(rowid)):
+        rowid = rowid + 1 if rowid < _rowid_guard.MAX_ROWID else 1
+        if rowid == first:
             raise DerivedRowProtectionError(f"source FTS rowid exhausted: {source_id!r}")
     conn.execute(
         f"INSERT INTO main.{FTS}(rowid, source_id, text) VALUES (?, ?, ?)",
         (rowid, source_id, text),
     )
+    certificate.wrote(rowid, was_empty=True)
+    _rowid_guard.save(conn, certificate)
 
 
 def report(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -267,11 +287,13 @@ def prune_orphans(conn: sqlite3.Connection) -> dict[str, Any]:
     count, low, high = conn.execute(
         f"SELECT count(*), min(c.id), max(c.id) FROM {CONTENT} AS c WHERE {ORPHAN_CONDITION}"
     ).fetchone()
+    certificate = _rowid_guard.load(conn, FTS)
     deleted = conn.execute(
         f"DELETE FROM {FTS} WHERE rowid IN "
         f"(SELECT c.id FROM {CONTENT} AS c WHERE {ORPHAN_CONDITION})"
     ).rowcount
-    _rowid_guard.touch(conn)
+    if certificate is not None:
+        _rowid_guard.save(conn, certificate)
     if deleted != count:
         # The write transaction holds the database, so the two counts agree.
         # Raise, and so roll back, if they do not.
