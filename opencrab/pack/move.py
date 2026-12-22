@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 MANIFEST_VERSION = 2
 # 원문을 옮긴 이동의 결과 안내(#808 계약 11.2절). CLI는 판본 쓰기 모듈을 직접 참조하지 않으므로 여기서 낸다.
 LOCATOR_NOTICE = versions_move.LOCATOR_NOTICE
+INDEX_NOTICE = ("이 실행은 앞선 실행이 비운 BM25 색인 자리를 확인하지 않는다. "
+                "`opencrab packs bm25-index verify`로 확인한다.")
 
 
 def _event(operation_id, start, phase, mode, **counts):
@@ -752,5 +754,8 @@ class MoveNodes:
                     conn, sorted(versions_move.manifest_contents(plan["versions"])), self.table)
         if result["locators_invalidated"]:
             result["locator_notice"] = LOCATOR_NOTICE
+        if mode != "apply":
+            # 원장에는 색인 자리가 없다. 앞선 실행이 비운 자리의 손상은 verified가 말하지 않는다(#924).
+            result["index_notice"] = INDEX_NOTICE
         result["verified"] = True
         return result

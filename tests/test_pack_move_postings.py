@@ -156,6 +156,26 @@ def test_damage_unknown_to_the_certificate_is_refused_before_any_write(env, node
     assert _packs(env) == before
 
 
+def test_resume_points_to_the_index_check_it_cannot_do(env):
+    """끝에서 거부된 이동을 색인 재구성 없이 재개하면 앞선 실행이 비운 자리의 손상을 보지 못한다."""
+    def damage(index):
+        if index == 0:
+            with env.shared.unit_of_work() as conn:
+                _corrupt_behind_certificate(conn, "z")
+
+    with pytest.raises(MoveConflictError, match="bm25_mapping_content") as refused:
+        _apply(env, _plan(env), after_batch=damage)
+    result = env.mover.resume(env.manifest, backup_to=env.backup, manifest_sha256=refused.value.manifest_sha256)
+    assert result["verified"] and "bm25-index verify" in result["index_notice"]
+    assert not env.docs.node_bm25_verify()["ok"]
+
+
+def test_apply_checks_its_own_places_and_needs_no_notice(env):
+    result = _apply(env, _plan(env))
+    assert result["verified"] and "index_notice" not in result
+    assert env.docs.node_bm25_verify()["ok"]
+
+
 @pytest.mark.parametrize("moved", ["first", "second"])
 def test_cli_reports_damage_that_appears_between_batches_and_recovers(tmp_path, monkeypatch, moved):
     """배치 사이에 드러난 손상은 끝에서 실패로 보고된다. 색인을 다시 만들고 재개하면 끝난다.
