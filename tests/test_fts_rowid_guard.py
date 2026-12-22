@@ -1,10 +1,11 @@
-"""#777: 보호 rowid 판정의 정결 인증이 종전 판정과 같은 결과를 내고 어휘 전체 읽기를 줄인다."""
+"""#777, #918: 저장된 정결 인증이 정확 조회와 같은 결과를 내고 쓰기마다 어휘 전체를 읽지 않는다."""
 
 from __future__ import annotations
 
 import contextlib
 import re
 import sqlite3
+import threading
 
 import pytest
 
@@ -37,12 +38,6 @@ def store(tmp_path, monkeypatch):
     docs.close()
 
 
-@pytest.fixture
-def immediate(monkeypatch):
-    monkeypatch.setattr(guard, "OPEN_AFTER", 0)
-    monkeypatch.setattr(guard, "MATCH_BUILD_TIME", False)
-
-
 @contextlib.contextmanager
 def _unit(shared):
     with shared.unit_of_work() as conn:
@@ -69,6 +64,34 @@ def _node(docs, node_id, text):
     docs.upsert_node_doc("s", "Document", node_id, {"pack_id": "p", "text": text})
 
 
+def _drain(docs, shared):
+    """판정 없는 경로로 대기 키를 모두 색인한다."""
+    with _unit(shared) as conn:
+        while nbm.drain(conn, docs._row_to_node, 100):
+            pass
+        assert nbm.pending_count(conn) == 0
+
+
+def _scan(conn, fts):
+    if fts == nbm.FTS:
+        return guard.scan_rowids(conn, f"main.{nbm.VINST}", f"main.{nbm.FTS}_docsize")
+    vocab = sfts.require_protection_vocab(conn, create=True)
+    return guard.scan_rowids(conn, vocab, f"main.{sfts.FTS}_docsize", f"main.{sfts.CONTENT}")
+
+
+def _assert_certificates_hold(conn):
+    """유효한 인증은 색인을 다시 읽은 결과를 덮는다. 유효한 인증의 색인 이름을 돌려준다."""
+    valid = []
+    for fts in (nbm.FTS, sfts.FTS):
+        certificate = guard.load(conn, fts)
+        if certificate is None:
+            continue
+        dirty, high = _scan(conn, fts)
+        assert dirty <= certificate.dirty and high <= certificate.high, fts
+        valid.append(fts)
+    return valid
+
+
 def _fts_state(conn):
     vocab = sfts.require_protection_vocab(conn, create=True)
     queries = {
@@ -91,18 +114,172 @@ def _warm(docs, shared):
         docs.upsert_source("warm-source", "warm source", {"pack_id": "p"})
 
 
-def test_valid_certificate_skips_vocab_scan(store, immediate):
+def _write_all(docs, shared, tag):
+    """새 노드와 청크, 기존 노드와 청크 갱신을 한 단위씩 쓴다."""
+    with _unit(shared):
+        _node(docs, f"created-{tag}", "fresh node")
+        docs.upsert_source(f"created-source-{tag}", "fresh source", {"pack_id": "p"})
+    with _unit(shared):
+        _node(docs, "warm", f"updated node {tag}")
+        docs.upsert_source("warm-source", f"updated source {tag}", {"pack_id": "p"})
+
+
+def _other_thread(work):
+    errors = []
+
+    def run():
+        try:
+            work()
+        except BaseException as exc:  # noqa: BLE001 -- 스레드 오류를 본문에서 올린다.
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+    if errors:
+        raise errors[0]
+
+
+@pytest.mark.parametrize("before", [
+    "same_connection", "other_thread", "unrelated_commit", "unit_rollback", "index_savepoint_rollback",
+    "joined_rollback", "drain", "tracked_source_delete",
+])
+def test_certificate_is_reused_without_a_vocab_scan(store, monkeypatch, before):
+    docs, shared, conn = store
+    _warm(docs, shared)
+    if before == "unrelated_commit":
+        other = sqlite3.connect(shared.db_path)
+        other.execute("UPDATE packs SET incarnation='first'")
+        other.commit()
+        other.close()
+    elif before == "unit_rollback":
+        with pytest.raises(ValueError):
+            with _unit(shared):
+                _node(docs, "lost", "rolled back")
+                docs.upsert_source("lost-source", "rolled back", {"pack_id": "p"})
+                raise ValueError("body failure")
+    elif before == "index_savepoint_rollback":
+        with _unit(shared):
+            _fail_once(monkeypatch, nbm, "node_terms")
+            _node(docs, "indexless", "savepoint rolls back")
+    elif before == "joined_rollback":
+        with _unit(shared):
+            with pytest.raises(ValueError):
+                with shared.joined_tx():
+                    _node(docs, "lost", "rolled back")
+                    raise ValueError("joined failure")
+    elif before == "drain":
+        conn.execute(
+            "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
+            "VALUES ('s', 'late', 'Document', '{\"pack_id\": \"p\", \"text\": \"gamma\"}', 'now')"
+        )
+        conn.commit()
+        _drain(docs, shared)
+    elif before == "tracked_source_delete":
+        sfts.delete_tracked(conn, "warm-source")
+        conn.execute("DELETE FROM doc_sources WHERE source_id='warm-source'")
+        conn.execute("DELETE FROM doc_source_integrity WHERE source_id='warm-source'")
+        conn.commit()
+
+    seen = []
+
+    def work():
+        current = shared.connection()
+        with _trace(current) as statements:
+            _write_all(docs, shared, "x")
+        seen.extend(_vocab_reads(statements))
+
+    if before == "other_thread":
+        _other_thread(work)
+    else:
+        work()
+    assert seen == []
+    assert _assert_certificates_hold(conn) == [nbm.FTS, sfts.FTS]
+    assert conn.execute(f"SELECT count(*) FROM {sfts.CONTENT} WHERE c0 LIKE '%source%'").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("copied", [False, True], ids=["reopen", "backup_copy"])
+def test_certificate_after_reopen_or_backup_copy(store, tmp_path, copied):
+    docs, shared, conn = store
+    _warm(docs, shared)
+    path = shared.db_path
+    if copied:
+        path = str(tmp_path / "copy.db")
+        with contextlib.closing(sqlite3.connect(path)) as target:
+            conn.backup(target)
+    docs.close()
+    again = SharedSqliteFile(path)
+    reopened = LocalSQLDocStore(path, shared=again)
+    try:
+        with _trace(again.connection()) as statements:
+            _write_all(reopened, again, "x")
+        if not copied:
+            assert _vocab_reads(statements) == []
+        assert _assert_certificates_hold(again.connection()) == [nbm.FTS, sfts.FTS]
+    finally:
+        reopened.close()
+
+
+def test_many_writes_keep_the_certificate_through_automerge(store):
     docs, shared, conn = store
     _warm(docs, shared)
     with _trace(conn) as statements:
+        for index in range(120):
+            with _unit(shared):
+                _node(docs, f"n{index % 40}", f"{_LONG_TEXT} v{index}")
+                docs.upsert_source(f"src{index % 40}", f"{_LONG_TEXT} v{index}", {"pack_id": "p"})
+    assert _vocab_reads(statements) == []
+    assert _assert_certificates_hold(conn) == [nbm.FTS, sfts.FTS]
+    # 인증 행이 있어도 FTS5 자신의 검사와 병합 명령이 그대로 동작한다.
+    for command in ("integrity-check", "optimize", "integrity-check"):
+        for fts in (nbm.FTS, sfts.FTS):
+            conn.execute(f"INSERT INTO {fts}({fts}) VALUES (?)", (command,))
+    conn.commit()
+    with _unit(shared):
+        _node(docs, "after", "after optimize")
+        docs.upsert_source("after", "after optimize", {"pack_id": "p"})
+    assert _assert_certificates_hold(conn) == [nbm.FTS, sfts.FTS]
+
+
+def test_deleted_place_is_not_given_to_a_new_document(store):
+    """덮개 행만 지운 고아는 표식을 바꾸지 않는다. 새 문서는 그 자리를 받지 않는다."""
+    docs, shared, conn = store
+    _warm(docs, shared)
+    with _unit(shared):
+        _node(docs, "top", "topword")
+        docs.upsert_source("top-source", "topword", {"pack_id": "p"})
+    node_key = conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id='top'").fetchone()[0]
+    source_id = conn.execute(f"SELECT id FROM {sfts.CONTENT} WHERE c0='top-source'").fetchone()[0]
+    other = sqlite3.connect(shared.db_path)
+    other.execute(f"DELETE FROM {nbm.DOCS} WHERE doc_key=?", (node_key,))
+    other.execute(f"DELETE FROM {nbm.FTS}_docsize WHERE id=?", (node_key,))
+    other.execute(f"DELETE FROM {sfts.CONTENT} WHERE id=?", (source_id,))
+    other.execute(f"DELETE FROM {sfts.FTS}_docsize WHERE id=?", (source_id,))
+    other.commit()
+    other.close()
+    with _trace(conn) as statements:
         with _unit(shared):
             _node(docs, "created", "fresh node")
-            _node(docs, "warm", "updated node")
             docs.upsert_source("created-source", "fresh source", {"pack_id": "p"})
-            docs.upsert_source("warm-source", "updated source", {"pack_id": "p"})
     assert _vocab_reads(statements) == []
-    assert conn.execute("SELECT count(*) FROM doc_nodes").fetchone()[0] == 2
-    assert conn.execute(f"SELECT count(*) FROM {sfts.CONTENT}").fetchone()[0] == 2
+    assert conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id='created'").fetchone()[0] != node_key
+    assert conn.execute(f"SELECT id FROM {sfts.CONTENT} WHERE c0='created-source'").fetchone()[0] != source_id
+    vocab = sfts.require_protection_vocab(conn, create=True)
+    for table, rowid in ((nbm.VINST, node_key), (vocab, source_id)):
+        assert [row[0] for row in conn.execute(f"SELECT doc FROM {table} WHERE term='topword'")] == [rowid]
+
+
+def test_node_write_at_the_integer_bound(store):
+    """가장 큰 rowid가 이미 쓰였으면 옮길 자리가 없다. 받은 자리를 정확 조회로 확인한다."""
+    docs, shared, conn = store
+    conn.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES ({guard.MAX_ROWID}, 'boundary')")
+    conn.commit()
+    with _unit(shared):
+        _node(docs, "created", "fresh node")
+        _node(docs, "created", "fresh node again")
+    assert conn.execute(f"SELECT doc_key FROM {nbm.DOCS}").fetchone()[0] == 1
+    assert guard.load(conn, nbm.FTS) is not None
+    _assert_certificates_hold(conn)
 
 
 def _sequence(docs, shared, conn):
@@ -205,11 +382,20 @@ def _sequence(docs, shared, conn):
     return results
 
 
+def _force_exact(monkeypatch):
+    """인증의 답을 버리고 모든 확인을 정확 조회로 돌린다."""
+    node_check, source_check = nbm._require_empty_rowid, sfts._rowid_occupied
+    monkeypatch.setattr(nbm, "_require_empty_rowid",
+                        lambda conn, rowid, *, proven: node_check(conn, rowid, proven=False))
+    monkeypatch.setattr(sfts, "_rowid_occupied",
+                        lambda conn, vocab, rowid, *, proven: source_check(conn, vocab, rowid, proven=False))
+
+
 def test_certificate_matches_exact_check(tmp_path, monkeypatch):
-    runs = {}
-    for name, open_after in (("certificate", 0), ("exact", 10**9)):
-        monkeypatch.setattr(guard, "OPEN_AFTER", open_after)
-        monkeypatch.setattr(guard, "MATCH_BUILD_TIME", False)
+    runs, reads = {}, {}
+    for name in ("certificate", "exact"):
+        if name == "exact":
+            _force_exact(monkeypatch)
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path / name))
         shared = SharedSqliteFile(str(tmp_path / f"{name}.db"))
         docs = LocalSQLDocStore(shared.db_path, shared=shared)
@@ -222,44 +408,21 @@ def test_certificate_matches_exact_check(tmp_path, monkeypatch):
         conn.commit()
         with _trace(conn) as statements:
             runs[name] = _sequence(docs, shared, conn)
-        runs[f"{name}_builds"] = [sql for sql in statements if "GROUP BY doc" in sql]
+        reads[name] = len([sql for sql in statements if "WHERE doc=" in sql])
+        _assert_certificates_hold(conn)
         docs.close()
     assert runs["certificate"] == runs["exact"]
     outcomes = {step: outcome for step, outcome, _ in runs["exact"]}
     assert outcomes["unit_create_many"] == outcomes["unit_rowid_reuse"] == "ok"
     assert outcomes["unit_source_create"] == outcomes["unit_source_update"] == "ok"
     assert outcomes["unit_update_b"] == outcomes["unit_node_create"] == "DerivedRowProtectionError"
-    assert runs["certificate_builds"] and not runs["exact_builds"]
+    assert reads["certificate"] < reads["exact"]
 
 
-def _unguarded_overlap(docs, shared, conn):
-    """판정 없는 제품 재색인이 docsize가 남은 rowid에 다른 단어를 다시 넣는다."""
-    key = conn.execute(f"SELECT max(doc_key) + 1 FROM {nbm.DOCS}").fetchone()[0]
-    conn.execute(
-        "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
-        "VALUES ('s', 'late', 'Document', '{\"pack_id\": \"p\", \"text\": \"gamma\"}', 'now')"
-    )
-    nbm.reindex_key(conn, docs._row_to_node, "s", "late")
-    assert conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id='late'").fetchone()[0] == key
-
-
-@pytest.mark.parametrize(
-    "event", ["same_connection", "other_connection", "unguarded_write", "node_vocab_drop", "source_vocab_drop"]
-)
-def test_certificate_invalidation_events(store, immediate, event):
+@pytest.mark.parametrize("event", ["same_connection", "other_connection", "node_vocab_drop", "source_vocab_drop"])
+def test_certificate_invalidation_events(store, event):
     docs, shared, conn = store
     _warm(docs, shared)
-    if event == "unguarded_write":
-        # docsize와 게시물이 맞는 rowid를 미리 만들어 인증이 그 rowid를 깨끗하다고 보게 한다.
-        key = conn.execute(f"SELECT max(doc_key) + 2 FROM {nbm.DOCS}").fetchone()[0]
-        conn.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES ({key}, 'alpha beta')")
-        conn.commit()
-        with pytest.raises(sfts.DerivedRowProtectionError):
-            with _unit(shared):
-                _node(docs, "second", "builds the certificate")
-                _unguarded_overlap(docs, shared, conn)
-                _node(docs, "late", "late update")
-        return
     if event in ("same_connection", "other_connection"):
         key = conn.execute(f"SELECT max(doc_key) + 1 FROM {nbm.DOCS}").fetchone()[0]
         writer = conn if event == "same_connection" else sqlite3.connect(shared.db_path)
@@ -268,6 +431,8 @@ def test_certificate_invalidation_events(store, immediate, event):
         writer.commit()
         if writer is not conn:
             writer.close()
+        assert guard.load(conn, nbm.FTS) is None
+        conn.rollback()
         with pytest.raises(sfts.DerivedRowProtectionError):
             with _unit(shared):
                 _node(docs, "created", "fresh node")
@@ -284,6 +449,128 @@ def test_certificate_invalidation_events(store, immediate, event):
     assert conn.execute(f"SELECT count(*) FROM {sfts.CONTENT}").fetchone()[0] == 2
 
 
+def test_pending_fts_write_in_the_same_transaction_invalidates(store):
+    """flush 전의 직접 FTS 쓰기도 다음 판정 전에 표식에 드러난다."""
+    docs, shared, conn = store
+    _warm(docs, shared)
+    key = conn.execute(f"SELECT max(doc_key) + 1 FROM {nbm.DOCS}").fetchone()[0]
+    with pytest.raises(sfts.DerivedRowProtectionError):
+        with _unit(shared):
+            conn.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES ({key}, 'orphanword')")
+            conn.execute(f"DELETE FROM {nbm.FTS}_docsize WHERE id={key}")
+            _node(docs, "created", "fresh node")
+
+
+def _marks(conn, fts):
+    return conn.execute(f"SELECT id, block FROM {fts}_data WHERE id IN (1, 10) ORDER BY id").fetchall()
+
+
+def test_external_delete_all_with_equal_records_drops_the_node_certificate(store):
+    """초기화 뒤 같은 구조와 평균 레코드가 나와도 옛 인증을 쓰지 않는다."""
+    docs, shared, conn = store
+    with _unit(shared):
+        _node(docs, "one", "alpha")
+    with _unit(shared):
+        _node(docs, "two", "alpha")
+    assert guard.load(conn, nbm.FTS) is not None
+    before = [tuple(row) for row in _marks(conn, nbm.FTS)]
+    texts = dict(conn.execute(f"SELECT doc, group_concat(term, ' ') FROM {nbm.VINST} GROUP BY doc"))
+    other = sqlite3.connect(shared.db_path)
+    other.execute(f"INSERT INTO {nbm.FTS}({nbm.FTS}) VALUES ('delete-all')")
+    other.commit()
+    # 두 문서를 모두 2번 자리에 넣는다. 1번 문서의 단어가 2번에 겹쳐 남는다.
+    for text in (texts[1].replace("one", "0ne"), texts[2]):
+        other.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES (2, ?)", (text,))
+        other.commit()
+    other.close()
+    assert [tuple(row) for row in _marks(conn, nbm.FTS)] == before
+    assert guard.load(conn, nbm.FTS) is None
+    conn.rollback()
+    with pytest.raises(sfts.DerivedRowProtectionError):
+        with _unit(shared):
+            _node(docs, "two", "beta")
+
+
+def test_external_rebuild_with_equal_records_drops_the_source_certificate(store):
+    docs, shared, conn = store
+    with _unit(shared):
+        docs.upsert_source("s1", "aaa", {"pack_id": "p"})
+    assert guard.load(conn, sfts.FTS) is not None
+    before = [tuple(row) for row in _marks(conn, sfts.FTS)]
+    other = sqlite3.connect(shared.db_path)
+    other.execute(f"UPDATE {sfts.CONTENT} SET id=2, c1='bbb' WHERE id=1")
+    other.execute(f"INSERT INTO {sfts.FTS}({sfts.FTS}) VALUES ('rebuild')")
+    other.commit()
+    other.execute(f"DELETE FROM {sfts.CONTENT} WHERE id=2")
+    other.execute(f"DELETE FROM {sfts.FTS}_docsize WHERE id=2")
+    other.commit()
+    other.close()
+    assert [tuple(row) for row in _marks(conn, sfts.FTS)] == before
+    assert guard.load(conn, sfts.FTS) is None
+    conn.rollback()
+    with _unit(shared):
+        docs.upsert_source("s2", "ccc", {"pack_id": "p"})
+    placed = conn.execute(f"SELECT id FROM {sfts.CONTENT} WHERE c0='s2'").fetchone()[0]
+    vocab = sfts.require_protection_vocab(conn, create=True)
+    assert [row[0] for row in conn.execute(f"SELECT doc FROM {vocab} WHERE term='bbb'")] == [2] != [placed]
+
+
+@pytest.mark.parametrize("row_id", [guard._MARK_ID, guard._DIRTY_ID])
+def test_unreadable_certificate_is_made_again(store, row_id):
+    docs, shared, conn = store
+    _warm(docs, shared)
+    for fts in (nbm.FTS, sfts.FTS):
+        conn.execute(f"UPDATE {fts}_data SET block=x'00ff' WHERE id=?", (row_id,))
+    conn.commit()
+    assert guard.load(conn, nbm.FTS) is None and guard.load(conn, sfts.FTS) is None
+    conn.rollback()
+    _write_all(docs, shared, "x")
+    assert _assert_certificates_hold(conn) == [nbm.FTS, sfts.FTS]
+
+
+def test_drain_does_not_overlap_an_unmapped_indexed_rowid(store):
+    """매핑 없이 색인에만 있는 정상 행의 자리에 판정 없는 재색인이 문서를 겹쳐 넣지 않는다."""
+    docs, shared, conn = store
+    _warm(docs, shared)
+    key = conn.execute(f"SELECT max(doc_key) + 1 FROM {nbm.DOCS}").fetchone()[0]
+    conn.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES ({key}, 'alpha')")
+    conn.commit()
+    with _unit(shared):
+        _node(docs, "warm", "makes the certificate again")
+    conn.execute(
+        "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
+        "VALUES ('s', 'late', 'Document', '{\"pack_id\": \"p\", \"text\": \"gamma\"}', 'now')"
+    )
+    conn.commit()
+    _drain(docs, shared)
+    _assert_certificates_hold(conn)
+    with _unit(shared):
+        _node(docs, "late", "late update")
+    assert conn.execute(f"SELECT count(*) FROM {nbm.VINST} WHERE term='alpha' AND doc={key}").fetchone()[0] == 1
+    assert conn.execute(f"SELECT 1 FROM {nbm.DOCS} WHERE doc_key={key}").fetchone() is None
+
+
+def test_drain_onto_a_dirty_rowid_keeps_it_dirty(store):
+    docs, shared, conn = store
+    _warm(docs, shared)
+    key = conn.execute(f"SELECT max(doc_key) + 1 FROM {nbm.DOCS}").fetchone()[0]
+    conn.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES ({key}, 'orphanword')")
+    conn.execute(f"DELETE FROM {nbm.FTS}_docsize WHERE id={key}")
+    conn.commit()
+    guard.acquire(conn, nbm.FTS, f"main.{nbm.VINST}")
+    conn.execute(
+        "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
+        "VALUES ('s', 'late', 'Document', '{\"pack_id\": \"p\", \"text\": \"gamma\"}', 'now')"
+    )
+    conn.commit()
+    _drain(docs, shared)
+    assert guard.load(conn, nbm.FTS).dirty == {key}
+    conn.rollback()
+    with pytest.raises(sfts.DerivedRowProtectionError):
+        with _unit(shared):
+            _node(docs, "late", "late update")
+
+
 def _fail_once(monkeypatch, target, name):
     original = getattr(target, name)
     state = {"left": 1}
@@ -295,114 +582,6 @@ def _fail_once(monkeypatch, target, name):
         return original(*args, **kwargs)
 
     monkeypatch.setattr(target, name, failing)
-
-
-@pytest.mark.parametrize("rollback", ["unit", "node_bm25_savepoint", "tx_join"])
-def test_rollback_drops_certificate(store, immediate, monkeypatch, rollback):
-    docs, shared, conn = store
-    _warm(docs, shared)
-    if rollback == "unit":
-        with pytest.raises(ValueError):
-            with _unit(shared):
-                _node(docs, "lost", "rolled back")
-                raise ValueError("body failure")
-        with _trace(conn) as statements:
-            with _unit(shared):
-                _node(docs, "created", "fresh node")
-    else:
-        with _trace(conn) as statements:
-            with _unit(shared):
-                _node(docs, "created", "builds the certificate")
-                before = len(_vocab_reads(statements))
-                if rollback == "node_bm25_savepoint":
-                    _fail_once(monkeypatch, nbm, "node_terms")
-                    _node(docs, "indexless", "savepoint rolls back")
-                else:
-                    with pytest.raises(ValueError):
-                        with shared.joined_tx():
-                            raise ValueError("joined failure")
-                del statements[:before]
-                _node(docs, "after", "after the rollback")
-    assert _vocab_reads(statements), "the next check must not use the old certificate"
-
-
-@pytest.mark.parametrize("where", ["outside_unit", "transaction_gone"])
-def test_certificate_unused_without_unit_transaction(store, immediate, where):
-    docs, shared, conn = store
-    _warm(docs, shared)
-    key = conn.execute(f"SELECT max(doc_key) + 1 FROM {nbm.DOCS}").fetchone()[0]
-    if where == "outside_unit":
-        conn.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES ({key}, 'orphanword')")
-        conn.execute(f"DELETE FROM {nbm.FTS}_docsize WHERE id={key}")
-        assert conn.in_transaction
-        with pytest.raises(sfts.DerivedRowProtectionError):
-            nbm._require_empty_rowid(conn, key)
-        conn.rollback()
-        return
-    with _unit(shared):
-        _node(docs, "builds", "the certificate")
-        key += 1
-        conn.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES ({key}, 'orphanword')")
-        conn.execute(f"DELETE FROM {nbm.FTS}_docsize WHERE id={key}")
-        # 단위 안에서 트랜잭션이 사라진 상태(자동 롤백과 같은 꼴)를 만든다.
-        conn.commit()
-        assert not conn.in_transaction
-        with pytest.raises(sfts.DerivedRowProtectionError):
-            nbm._require_empty_rowid(conn, key)
-
-
-def test_token_source_unregisters_closed_connection(store):
-    from opencrab.stores._node_bm25_cache import TokenSource
-
-    _, shared, _ = store
-    token = TokenSource(shared.db_path, shared.new_conn)
-    conn = token._conn
-    assert conn is not None and guard.lookup(conn) is None
-    token.close()
-    assert guard.lookup(conn) is None
-
-
-def test_unregister_is_idempotent_and_forces_exact_fallback(store, immediate):
-    docs, shared, conn = store
-    _warm(docs, shared)
-    guard.unregister(conn)
-    guard.unregister(conn)
-    assert guard.lookup(conn) is None
-    with _unit(shared):
-        with _trace(conn) as statements:
-            nbm._require_empty_rowid(conn, 999)
-        assert _vocab_reads(statements)
-        assert not any("GROUP BY doc" in sql for sql in statements)
-
-
-def test_shared_close_unregisters_connections(tmp_path):
-    shared = SharedSqliteFile(str(tmp_path / "closed.db"))
-    conn = shared.connection()
-    assert guard.lookup(conn) is not None
-    shared.close()
-    assert guard.lookup(conn) is None
-    with pytest.raises(sqlite3.ProgrammingError):
-        conn.execute("SELECT 1")
-    guard.unregister(conn)
-
-
-def test_certificate_waits_for_open_after(store):
-    docs, shared, conn = store
-    with _trace(conn) as statements:
-        for index in range(guard.OPEN_AFTER + 2):
-            with _unit(shared):
-                _node(docs, f"n{index}", "node text")
-            conn.execute("UPDATE packs SET incarnation='first' WHERE pack_id='p'")
-            conn.commit()
-    assert not [sql for sql in statements if "GROUP BY doc" in sql]
-    with _trace(conn) as statements:
-        with _unit(shared):
-            for index in range(guard.OPEN_AFTER + 2):
-                _node(docs, f"m{index}", "node text")
-    builds = [index for index, sql in enumerate(statements) if "GROUP BY doc" in sql]
-    probes = [index for index, sql in enumerate(statements) if "WHERE doc=" in sql]
-    assert len(builds) == 1
-    assert len(probes) == guard.OPEN_AFTER and max(probes) < builds[0]
 
 
 @pytest.mark.parametrize("blob, total", [
