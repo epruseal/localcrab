@@ -134,6 +134,7 @@ def _make_stores(
     ``export-neo4j-pack`` that never touches vectors. Callers request only
     the stores they use; unrequested attributes are ``None``.
     """
+    from opencrab.stores._source_tables import SourceTablesMissingError
     from opencrab.stores.chroma_store import ChromaLockTimeoutError
     from opencrab.stores.factory import (
         make_doc_store,
@@ -170,7 +171,7 @@ def _make_stores(
                     close()
                 except Exception:  # noqa: BLE001, S110 - the original error wins
                     pass
-        if isinstance(exc, ChromaLockTimeoutError) and not json_errors:
+        if isinstance(exc, (ChromaLockTimeoutError, SourceTablesMissingError)) and not json_errors:
             # Same operator-facing shape the rest of this module uses for a
             # deployment problem: an actionable message and exit 1, not a
             # traceback. The vector-store call sits outside every command's
@@ -2031,7 +2032,7 @@ def _node_index_doc_store():
     from opencrab.stores.factory import make_doc_store
 
     if _single_index_mode():
-        # 보통의 열기는 없어진 ``doc_nodes``를 빈 표로 만들어 원본 유실을 가린다.
+        # 보통의 열기는 빠진 색인 객체를 만든다. 진단 명령은 DB를 바꾸지 않는다.
         docs = make_doc_store(get_settings(), create=False)
     else:
         docs = _make_stores(get_settings(), doc=True).doc

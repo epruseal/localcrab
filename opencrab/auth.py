@@ -613,7 +613,9 @@ def require_local_principal() -> Principal:
 
     A missing ``users`` table is treated as "not bootstrapped", the same as a
     missing file. A *connection* failure is not: swallowing it as "run init"
-    would send an operator chasing the wrong problem.
+    would send an operator chasing the wrong problem. A single SQLite file
+    does not get that far: ``make_auth_sql_store`` refuses a published file
+    that lost the table and names it (#954).
     """
     from opencrab.config import get_settings
     from opencrab.stores.factory import make_auth_sql_store
