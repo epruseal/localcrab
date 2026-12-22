@@ -112,6 +112,7 @@ def _cmd_promotion_apply(args: argparse.Namespace) -> int:
     if result.get("dry_run"):
         print(
             f"\ndry-run: {len(result['node_receipts'])} nodes valid, "
+            f"{len(result['edge_receipts'])} edges valid, "
             f"{len(result['errors'])} errors",
             flush=True,
         )

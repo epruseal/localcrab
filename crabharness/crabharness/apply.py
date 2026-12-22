@@ -14,9 +14,13 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from .models import PromotionPackage
+from .models import PromotionEdge, PromotionPackage
 
 logger = logging.getLogger(__name__)
+
+
+def _edge_label(edge: PromotionEdge) -> str:
+    return f"{edge.from_id} -[{edge.relation}]-> {edge.to_id}"
 
 
 def apply_promotion_package(
@@ -51,6 +55,13 @@ def apply_promotion_package(
     dict with keys:
         package_id, node_receipts, edge_receipts, errors, dry_run
 
+        A live apply adds ``summary`` and ``billing``. A receipt records the
+        builder call, not a stored item (#613): a write that the graph did not
+        confirm keeps its receipt, is not counted in ``summary``, and has an
+        entry in ``errors``. ``index`` in that entry is the position in the
+        ``nodes`` or ``edges`` list: one id can occur more than once. Treat a
+        non-empty ``errors`` as a failed apply.
+
     Notes
     -----
     Issue #66: this CLI/library path applies a whole PromotionPackage (many
@@ -73,7 +84,11 @@ def apply_promotion_package(
         from opencrab.auth import current_principal
         from opencrab.config import Settings
         from opencrab.locking import write_lock
-        from opencrab.ontology.builder import OntologyBuilder, graph_write_failed
+        from opencrab.ontology.builder import (
+            GRAPH_WRITE_NOT_CONFIRMED,
+            OntologyBuilder,
+            graph_write_failed,
+        )
         from opencrab.pack.ownership import resolve_write_pack
         from opencrab.pack.write_gate import reject_boundary_identity
         from opencrab.stores._single_file import reject_single_root
@@ -98,7 +113,11 @@ def apply_promotion_package(
 
     if dry_run:
         # Validate grammar + schema without writing
-        from opencrab.grammar.validator import validate_node, validate_node_properties
+        from opencrab.grammar.validator import (
+            validate_edge,
+            validate_node,
+            validate_node_properties,
+        )
         for node in package.nodes:
             r = validate_node(node.space, node.node_type)
             if not r.valid:
@@ -114,6 +133,19 @@ def apply_promotion_package(
                         "node_type": node.node_type,
                         "status": "dry_run_valid",
                     })
+        # #612: grammar only, as in the MCP twin (#40). This reads no store, so it
+        # does not check endpoint existence, property rules or pack permission.
+        for edge in package.edges:
+            er = validate_edge(edge.from_space, edge.to_space, edge.relation)
+            if not er.valid:
+                errors.append({"edge": _edge_label(edge), "error": er.error})
+            else:
+                edge_receipts.append({
+                    "from_id": edge.from_id,
+                    "relation": edge.relation,
+                    "to_id": edge.to_id,
+                    "status": "dry_run_valid",
+                })
         return {
             "package_id": package.package_id,
             "node_receipts": node_receipts,
@@ -151,7 +183,13 @@ def apply_promotion_package(
         principal = current_principal()
         target_pack_id = resolve_write_pack(sql, principal, pack_id)
 
-        for node in package.nodes:
+        # #613: the builder reports a failed store in the receipt and does not raise.
+        # Count and bill only what the graph confirmed (#66), and report the rest.
+        nodes_written = 0
+        edges_written = 0
+
+        for index, node in enumerate(package.nodes):
+            item = {"node_id": node.node_id, "index": index}
             try:
                 result = builder.add_node(
                     space=node.space,
@@ -160,18 +198,24 @@ def apply_promotion_package(
                     properties=node.properties or {},
                     pack_id=target_pack_id,
                 )
+                stores = result.get("stores")
                 node_receipts.append({
                     "node_id": node.node_id,
                     "space": node.space,
                     "node_type": node.node_type,
                     "receipt_id": result.get("receipt_id"),
                     "receipt_ts": result.get("receipt_ts"),
-                    "stores": result.get("stores"),
+                    "stores": stores,
                 })
+                if graph_write_failed(stores or {}):
+                    errors.append({**item, "error": GRAPH_WRITE_NOT_CONFIRMED, "stores": stores})
+                else:
+                    nodes_written += 1
             except Exception as exc:
-                errors.append({"node_id": node.node_id, "error": str(exc)})
+                errors.append({**item, "error": str(exc)})
 
-        for edge in package.edges:
+        for index, edge in enumerate(package.edges):
+            item = {"edge": _edge_label(edge), "index": index}
             try:
                 # #39: edge properties are stored now, so apply the same
                 # reserved identity key check the MCP dispatch applies to
@@ -186,28 +230,28 @@ def apply_promotion_package(
                     properties=edge.properties or {},
                     pack_id=target_pack_id,
                 )
+                stores = result.get("stores")
                 edge_receipts.append({
                     "from_id": edge.from_id,
                     "relation": edge.relation,
                     "to_id": edge.to_id,
                     "receipt_id": result.get("receipt_id"),
                     "receipt_ts": result.get("receipt_ts"),
-                    "stores": result.get("stores"),
+                    "stores": stores,
                 })
+                if graph_write_failed(stores or {}):
+                    errors.append({**item, "error": GRAPH_WRITE_NOT_CONFIRMED, "stores": stores})
+                else:
+                    edges_written += 1
             except Exception as exc:
-                errors.append({
-                    "edge": f"{edge.from_id} -[{edge.relation}]-> {edge.to_id}",
-                    "error": str(exc),
-                })
+                errors.append({**item, "error": str(exc)})
 
         # #718: the event write stays inside the write.lock hold of the data writes. A backup that
         # takes write.lock then cannot capture a state between the data and its event.
         # #66: this path had zero billing callers (see opencrab/billing/hooks.py's
         # module docstring) — bill it the same way harness_promotion_apply (the
         # MCP twin of this function) does, counting only nodes that actually
-        # landed in the graph. builder.add_node() doesn't raise for a per-store
-        # failure (see builder.py's module docstring), so len(node_receipts)
-        # alone would overcount — graph_write_failed() filters those out.
+        # landed in the graph (nodes_written above).
         #
         # #66 codex re-review, finding [4]: on_harness_apply() itself never
         # raises (emit() is fire-and-forget by contract — see hooks.py), it
@@ -224,16 +268,13 @@ def apply_promotion_package(
         try:
             from opencrab.billing.hooks import BillingHooks
 
-            billed_node_count = sum(
-                1 for r in node_receipts if not graph_write_failed(r.get("stores") or {})
-            )
-            billing_status["billed_node_count"] = billed_node_count
-            if billed_node_count > 0:
+            billing_status["billed_node_count"] = nodes_written
+            if nodes_written > 0:
                 # issue #105: billing gets its own SQLite file in sqlite mode
                 # (no-op passthrough to `sql` in pg) -- see
                 # make_billing_sql_store's docstring.
                 billing_result = BillingHooks(make_billing_sql_store(settings, sql)).on_harness_apply(
-                    tenant_id, subject_id, package.package_id, billed_node_count
+                    tenant_id, subject_id, package.package_id, nodes_written
                 )
                 if not billing_result.get("ok"):
                     billing_status["ok"] = False
@@ -256,8 +297,8 @@ def apply_promotion_package(
         "errors": errors,
         "dry_run": False,
         "summary": {
-            "nodes_written": len(node_receipts),
-            "edges_written": len(edge_receipts),
+            "nodes_written": nodes_written,
+            "edges_written": edges_written,
             "errors": len(errors),
         },
         "billing": billing_status,
