@@ -243,13 +243,14 @@ def test_replay_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, monke
     assert counts == [3, 3]
 
 
+@pytest.mark.parametrize("mode", ["--resume", "--reverse"])
 @pytest.mark.parametrize("moved", ["first", "second"])
-def test_cli_reports_damage_that_appears_between_batches(tmp_path, monkeypatch, path, moved):
+def test_cli_damage_between_batches_is_reported_and_recovered(tmp_path, monkeypatch, path, moved, mode):
     """배치 사이에 드러난 손상은 실패로 보고되고, 커밋된 배치는 그대로 남으며 그 수를 알린다.
 
     checked는 두 배치를 커밋한 뒤 끝에서, scanned는 첫 배치만 커밋하고 다음 배치에서 거부한다.
 
-    단일 DB에는 색인을 다시 만드는 명령이 없다(#942). 거부된 명령은 데이터를 바꾸지 않는다.
+    색인을 고치기 전의 재개와 역방향은 거부된다. 안내한 명령으로 색인을 재구성하면 같은 원장으로 끝난다(#942).
 
     first는 이미 옮긴 노드의 새 자리, second는 다음 배치가 비우는 옛 자리의 손상이다.
     """
@@ -308,7 +309,8 @@ def test_cli_reports_damage_that_appears_between_batches(tmp_path, monkeypatch, 
     report = json.loads(failed.stdout[failed.stdout.index("{\n"):])
     assert report["verified"] is False and report["conflicts"] == ["bm25_mapping_content"]
     committed = 2 if path == "checked" else 1
-    assert f"2개 중 {committed}개" in report["index_notice"] and "#942" in report["index_notice"]
+    assert f"2개 중 {committed}개" in report["index_notice"]
+    assert "packs bm25-index rebuild --yes" in report["index_notice"]
 
     def state():
         graph, docs, vec, sql = stores = _make_four(settings)
@@ -332,19 +334,28 @@ def test_cli_reports_damage_that_appears_between_batches(tmp_path, monkeypatch, 
     index = ["packs", "bm25-index"]
     checked = runner.invoke(main, [*index, "verify"])
     assert checked.exit_code == 1 and json.loads(checked.stdout)["ok"] is False
-    again = runner.invoke(main, ["packs", "move-nodes", "--resume", "--manifest", str(manifest),
-                                 "--manifest-sha256", report["manifest_sha256"], "--backup-to", str(backups)])
+    replay = ["packs", "move-nodes", mode, "--manifest", str(manifest), "--manifest-sha256", report["manifest_sha256"],
+              "--backup-to", str(backups)]
+    again = runner.invoke(main, replay)
     refused = json.loads(again.stdout)
     assert again.exit_code == 1 and refused["verified"] is False
     # 비운 자리의 손상만 재개의 첫 쓰기 전에 보이지 않는다.
     late = path == "checked" and moved == "second"
     assert refused["conflicts"] == ["bm25_index_damaged" if late else "bm25_mapping_content"]
     assert f"2개 중 {2 if late else 0}개" in refused["index_notice"]
-    dropped = runner.invoke(main, [*index, "drop", "--yes"])
-    assert dropped.exit_code == 1 and "guarded unit of work" in str(dropped.exception)
-    filled = runner.invoke(main, [*index, "backfill"])
-    assert filled.exit_code == 1 and "error" in json.loads(filled.stdout)
-    assert state() == before
+    if mode == "--resume" or not late:
+        assert state() == before
+    contents = manifest.read_bytes()
+    rebuilt = runner.invoke(main, [*index, "rebuild", "--yes"])
+    assert rebuilt.exit_code == 0, rebuilt.output
+    finished = runner.invoke(main, replay)
+    assert finished.exit_code == 0, finished.output
+    assert json.loads(finished.stdout[finished.stdout.index("{\n"):])["verified"] is True
+    holder = "move-target" if mode == "--resume" else source
+    assert [sorted(rows) for rows in state()[-3:]] == [[(holder,), (holder,)]] * 3
+    checked = runner.invoke(main, [*index, "verify"])
+    assert checked.exit_code == 0 and json.loads(checked.stdout)["ok"] is True
+    assert manifest.read_bytes() == contents
 
 
 def _vocab_reads(env, tmp_path, tag, ids, *, certified, batches):

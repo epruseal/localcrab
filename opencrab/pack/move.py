@@ -30,8 +30,9 @@ LOCATOR_NOTICE = versions_move.LOCATOR_NOTICE
 # 색인 손상으로 거부할 때의 안내(#924). 배치 도중에 거부해도 앞선 배치는 커밋되어 있다.
 INDEX_DAMAGE = {"bm25_mapping_content", "bm25_mapping_keys", "bm25_index_damaged"}
 INDEX_NOTICE = ("이 실행이 커밋한 배치는 {total}개 중 {committed}개이고 커밋된 변경은 되돌아가지 않는다. "
-                "BM25 색인과 문서의 대조가 실패했다. 단일 DB에는 이 색인을 다시 만드는 명령이 아직 없다(#942). "
-                "색인을 고치기 전에는 재개와 역방향도 성공으로 끝나지 않는다.")
+                "BM25 색인과 문서의 대조가 실패했다. 색인을 고치기 전에는 재개와 역방향도 성공으로 끝나지 않는다. "
+                "서비스를 멈추고 서비스와 같은 환경에서 `opencrab packs bm25-index rebuild --yes`로 색인을 고친 뒤 "
+                "재개하거나 역방향으로 되돌린다.")
 
 
 def _event(operation_id, start, phase, mode, **counts):
