@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import shutil
 import sys
 import tempfile
@@ -25,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -535,7 +537,7 @@ def status() -> None:
     cfg = get_settings()
     pg_url = redacted_url(cfg.postgres_url)
     console.print(f"\n[bold cyan]STORAGE_MODE={cfg.storage_mode}[/bold cyan] - "
-                  f"storage at: {cfg.local_data_dir if cfg.is_local else pg_url}\n")
+                  f"storage at: {escape(cfg.local_data_dir if cfg.is_local else pg_url)}\n")
 
     # Use _optional_store for vector/docs so a single optional-store
     # construction failure (e.g., embedding backend mismatch) does not hide
@@ -548,9 +550,11 @@ def status() -> None:
     engine = "SQLite" if cfg.is_local else "PostgreSQL"
 
     def location(file_name: str, sqlite: bool = cfg.is_local) -> str:
+        # 경로와 URL의 대괄호는 서식이 아니다. 감싸지 않으면 "[redacted URL]"이 빈칸이 된다.
         if not sqlite:
-            return pg_url
-        return cfg.single_sqlite_file or f"{cfg.local_data_dir}/{file_name}"
+            return escape(pg_url)
+        # VECTOR_DB_FILE은 절대 경로일 수 있으므로 저장소 팩토리와 같은 규칙으로 잇는다.
+        return escape(cfg.single_sqlite_file or os.path.join(cfg.local_data_dir, file_name))
 
     vector_backend = cfg.vector_backend_resolved
     store_rows: list[tuple[str, str, Any]] = [
@@ -603,7 +607,7 @@ def status() -> None:
                 billing_status = "[green]OK[/green]" if ok else "[yellow]CONNECTED (ping failed)[/yellow]"
             except Exception:
                 billing_status = "[yellow]CONNECTED[/yellow]"
-        table.add_row("Billing (SQLite)", cfg.local_data_dir + "/billing.db", billing_status)
+        table.add_row("Billing (SQLite)", escape(os.path.join(cfg.local_data_dir, "billing.db")), billing_status)
 
     console.print(table)
 

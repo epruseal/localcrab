@@ -61,14 +61,4 @@ def test_old_mode_name_changes_nothing_on_stdout(run, args, stdin, warns) -> Non
     assert (_WARNING in old.stderr) is warns
     assert _WARNING not in new.stderr
     assert old.stdout.strip()
-    if args == ["status"]:
-        assert old.stdout == new.stdout
-    else:
-        # 응답에는 시각이 들어갈 수 있어 줄마다 JSON 객체의 키를 비교한다. 다른 글이 섞이면 읽기부터 실패한다.
-        shape = [[sorted(json.loads(text)) for text in _documents(done.stdout)] for done in (old, new)]
-        assert shape[0] == shape[1]
-
-
-def _documents(stdout: str) -> list[str]:
-    """MCP는 한 줄이 문서 하나이고, 질의 응답은 출력 전체가 문서 하나다."""
-    return stdout.splitlines() if '"jsonrpc"' in stdout else [stdout]
+    assert old.stdout == new.stdout

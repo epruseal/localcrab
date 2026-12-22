@@ -605,8 +605,8 @@ def _assert_status(output: str) -> None:
         matches = [cells for cells in rows if len(cells) == 5 and cells[1] == label]
         assert len(matches) == 1, (label, matches, output)
         assert matches[0][3] == "OK", (label, matches)
-        if "/" in matches[0][2]:  # #773: 단일 파일 배치에서는 네 저장소가 single.db 하나를 가리킨다.
-            assert matches[0][2].endswith("/billing.db" if label.startswith("Billing") else "/single.db"), (label, matches)
+        # #773: 단일 파일 배치에서는 네 저장소가 single.db 하나를 가리킨다.
+        assert matches[0][2].endswith("/billing.db" if label.startswith("Billing") else "/single.db"), (label, matches)
 
 
 def test_lookup_and_status_reject_failure_controls():
@@ -617,10 +617,12 @@ def test_lookup_and_status_reject_failure_controls():
     with pytest.raises(AssertionError):
         _assert_lookup(good, "other-pack")
     labels = ("Graph (SQLite)", "Vector (sqlite-vec)", "Docs (SQLite)", "SQL (SQLite)", "Billing (SQLite)")
-    output = "\n".join(f"│ {label} │ path │ OK │" for label in labels)
+    output = "\n".join(f"│ {label} │ /d/{'billing' if 'Billing' in label else 'single'}.db │ OK │" for label in labels)
     _assert_status(output)
     with pytest.raises(AssertionError):
         _assert_status(output.replace("OK │", "UNAVAILABLE │", 1))
+    with pytest.raises(AssertionError):
+        _assert_status(output.replace("/d/single.db", "", 1))
     with pytest.raises(AssertionError):
         _assert_status(output + "\n" + output.splitlines()[0])
     with pytest.raises(AssertionError):

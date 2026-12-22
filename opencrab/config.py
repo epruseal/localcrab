@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -102,10 +103,14 @@ _REMOVED_VALUE_HELP: dict[str, str] = {
 }
 
 
-@lru_cache(maxsize=1)
+# 처음 잡은 호출만 경고하고 놓지 않는다. 여러 스레드가 함께 첫 설정을 만들어도 경고는 하나다.
+_old_mode_name_noted = threading.Lock()
+
+
 def _warn_old_mode_name() -> None:
     """옛 이름을 쓴 설정을 프로세스마다 한 번 알린다."""
-    logger.warning("STORAGE_MODE=local is the old name of STORAGE_MODE=sqlite. The old name still works.")
+    if _old_mode_name_noted.acquire(blocking=False):
+        logger.warning("STORAGE_MODE=local is the old name of STORAGE_MODE=sqlite. The old name still works.")
 
 
 def canonical_storage_mode(value: str) -> str:

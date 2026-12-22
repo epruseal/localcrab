@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import threading
+import time
 
 import pytest
 
@@ -40,7 +42,7 @@ def test_old_mode_name_local_still_starts_as_sqlite(tmp_path, monkeypatch, caplo
     """#773: 옛 이름을 적은 배포는 설정을 고치지 않고 같은 저장소로 뜨고, 경고는 프로세스마다 한 번이다."""
     from opencrab import config
 
-    config._warn_old_mode_name.cache_clear()
+    monkeypatch.setattr(config, "_old_mode_name_noted", threading.Lock())
     kwargs: dict[str, str] = {"LOCAL_DATA_DIR": str(tmp_path)}
     if source == "argument":
         kwargs["STORAGE_MODE"] = "local"
@@ -52,17 +54,41 @@ def test_old_mode_name_local_still_starts_as_sqlite(tmp_path, monkeypatch, caplo
         env_file.write_text("STORAGE_MODE=local\n", encoding="utf-8")
         kwargs["_env_file"] = str(env_file)
     first, second = config.Settings(**kwargs), config.Settings(**kwargs)
-    config._warn_old_mode_name.cache_clear()
     for s in (first, second):
         assert (s.storage_mode, s.is_local, s.vector_backend_resolved) == ("sqlite", True, "sqlite-vec")
     warnings = [r.getMessage() for r in caplog.records if "STORAGE_MODE=local" in r.getMessage()]
     assert len(warnings) == 1 and "STORAGE_MODE=sqlite" in warnings[0]
 
 
-def test_new_mode_name_does_not_warn(caplog) -> None:
+def test_old_mode_name_warns_once_when_threads_start_together(monkeypatch) -> None:
+    """느린 로그 처리기 때문에 첫 호출들이 겹쳐도 경고는 하나다."""
     from opencrab import config
 
-    config._warn_old_mode_name.cache_clear()
+    monkeypatch.setattr(config, "_old_mode_name_noted", threading.Lock())
+    together, warned = threading.Barrier(4), []
+
+    def slow_warning(message: str) -> None:
+        warned.append(message)
+        time.sleep(0.05)
+
+    monkeypatch.setattr(config.logger, "warning", slow_warning)
+
+    def first_call() -> None:
+        together.wait(timeout=10)
+        config.canonical_storage_mode("local")
+
+    threads = [threading.Thread(target=first_call) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert len(warned) == 1
+
+
+def test_new_mode_name_does_not_warn(caplog, monkeypatch) -> None:
+    from opencrab import config
+
+    monkeypatch.setattr(config, "_old_mode_name_noted", threading.Lock())
     config.Settings(STORAGE_MODE="sqlite")
     assert not [r for r in caplog.records if "STORAGE_MODE" in r.getMessage()]
 

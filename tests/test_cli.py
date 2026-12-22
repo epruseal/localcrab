@@ -18,6 +18,7 @@ banner, per the test-plan policy (contract-verifying only, no padding).
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -361,6 +362,12 @@ class TestUserTokenCLI:
 # ---------------------------------------------------------------------------
 
 
+def _status_locations(output: str) -> dict[str, str]:
+    """상태 표의 저장소 이름과 위치를 읽는다."""
+    rows = [[cell.strip() for cell in line.split("│")] for line in output.splitlines()]
+    return {cells[1]: cells[2] for cells in rows if len(cells) == 5}
+
+
 class TestStatus:
     # --- Normal ---
     def test_fresh_local_dir_reports_ok_for_all_stores(self, cli_env, runner):
@@ -375,6 +382,30 @@ class TestStatus:
         assert "Billing" in result.output
         assert result.output.count("OK") == 5
 
+    @pytest.mark.parametrize("outside", [False, True], ids=["default", "absolute_vector_file"])
+    def test_each_row_shows_the_file_that_the_store_uses(self, cli_env, runner, monkeypatch, tmp_path, outside):
+        """#773: VECTOR_DB_FILE이 절대 경로이면 데이터 폴더 밖의 그 파일을 쓴다. 표도 같은 자리를 보인다."""
+        from opencrab.config import get_settings
+
+        data = get_settings().local_data_dir
+        vectors = f"{data}/vectors.db"
+        if outside:
+            vectors = str(tmp_path / "[elsewhere].db")
+            monkeypatch.setenv("VECTOR_DB_FILE", vectors)
+        monkeypatch.setenv("COLUMNS", "400")
+        get_settings.cache_clear()
+        result = runner.invoke(main, ["status"])
+        get_settings.cache_clear()
+        assert result.exit_code == 0, result.output
+        assert _status_locations(result.output) == {
+            "Graph (SQLite)": f"{data}/graph.db",
+            "Vector (sqlite-vec)": vectors,
+            "Docs (SQLite)": f"{data}/doc_store.db",
+            "SQL (SQLite)": f"{data}/opencrab.db",
+            "Billing (SQLite)": f"{data}/billing.db",
+        }
+        assert os.path.exists(vectors)
+
     def test_old_mode_name_local_starts_without_a_setting_change(self, cli_env, runner, monkeypatch):
         """#773: 옛 이름 local을 적은 배포가 설정을 고치지 않고 같은 저장소를 연다."""
         from opencrab.config import get_settings
@@ -386,12 +417,20 @@ class TestStatus:
         assert "STORAGE_MODE=sqlite" in result.output
         assert "UNAVAILABLE" not in result.output
 
-    def test_pg_mode_names_postgresql_and_hides_the_password(self, runner, monkeypatch):
+    @pytest.mark.parametrize(
+        ("url", "shown"),
+        [
+            ("postgresql://someone:hush@db.invalid:5432/crab", "postgresql://someone:***@db.invalid:5432/crab"),
+            ("postgresql://someone:hu#sh@db.invalid:5432/crab", "[redacted URL]"),
+        ],
+        ids=["plain", "hidden_whole"],
+    )
+    def test_pg_mode_names_postgresql_and_hides_the_password(self, runner, monkeypatch, url, shown):
         """#773: 표가 실제 백엔드와 위치를 보인다. 전에는 pg 모드도 SQLite 파일 경로로 표시했다."""
         from opencrab.config import get_settings
 
         monkeypatch.setenv("STORAGE_MODE", "pg")
-        monkeypatch.setenv("POSTGRES_URL", "postgresql://someone:hush@db.invalid:5432/crab")
+        monkeypatch.setenv("POSTGRES_URL", url)
         monkeypatch.setenv("COLUMNS", "300")
         get_settings.cache_clear()
         up = MagicMock(available=True)
@@ -403,9 +442,10 @@ class TestStatus:
             result = runner.invoke(main, ["status"])
         get_settings.cache_clear()
         assert result.exit_code == 0, result.output
-        for label in ("Graph (PostgreSQL)", "Vector (pgvector)", "Docs (PostgreSQL)", "SQL (PostgreSQL)"):
-            assert label in result.output
-        assert "hush" not in result.output and ".db" not in result.output
+        labels = ("Graph (PostgreSQL)", "Vector (pgvector)", "Docs (PostgreSQL)", "SQL (PostgreSQL)")
+        assert _status_locations(result.output) == dict.fromkeys(labels, shown)
+        assert f"storage at: {shown}" in result.output
+        assert "hush" not in result.output and "hu#sh" not in result.output
 
     # --- Error ---
     def test_billing_store_unavailable_is_reported_not_swallowed(self, cli_env, runner):

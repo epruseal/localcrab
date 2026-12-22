@@ -457,6 +457,8 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 | 스크립트 인자 | `scripts/qa/bench_vector_backend.py`의 `--mode chroma-parity` | 없음. `--mode`가 필수가 되었다 |
 | compose | `neo4j`, `mongodb`, `chromadb` 서비스 | `postgres` 하나와 `COMPOSE_STORAGE_MODE=pg` |
 | 응답 키 | 원문 적재 응답(`pack_create`와 `pack_ingest`의 `text_as_node=false`, `POST /api/ingest`)의 `stores.chromadb` | `stores.vector`. 값의 뜻은 같다. 이 키를 읽는 호출자는 함께 고친다 |
+| 응답 값 | `GET /api/status`의 `storage_mode`가 내던 `local` | `sqlite`. 설정에 옛 이름을 적어도 `sqlite`를 낸다. 이 값을 비교하는 호출자는 함께 고친다 |
+| 파이썬 설정 값 | `get_settings().storage_mode`의 `local` | `sqlite`. `settings.is_local`은 그대로다 |
 | 파이썬 인자 | `OntologyBuilder(neo4j=, mongo=)`, `HybridQuery(chroma=, neo4j=)`, `ImpactEngine(neo4j=)`, `ReBACEngine(neo4j=)` | `graph=`, `docs=`, `vector=`. 위치 인자의 순서는 같다 |
 
 - 사전 조건: 데이터 백업이 있다. `STORAGE_MODE`가 `docker`나 `kuzu`이면 8절을, 벡터가 Chroma이면 6절을 먼저 끝낸다.

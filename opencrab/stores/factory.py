@@ -183,7 +183,7 @@ def _build_on_single_file(shared: Any, build: Any) -> Any:
 
 
 def make_graph_store(settings: Settings) -> Any:
-    """Return PGGraphStore (pg) or LocalGraphStore (local).
+    """Return PGGraphStore (pg) or LocalGraphStore (sqlite).
 
     서버의 시작 경로는 모두 이 함수를 지난다. 그래서 지운 백엔드의 데이터만 남은 폴더를
     여기서 거부한다(#773).
@@ -343,7 +343,7 @@ def make_vector_store(settings: Settings) -> Any:
 
 
 def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
-    """Return LocalSQLDocStore (local) or PgDocStore (pg).
+    """Return LocalSQLDocStore (sqlite) or PgDocStore (pg).
 
     WHY db_path = LOCAL_DATA_DIR / "doc_store.db":
         Keeps the SQLite file in the same directory as graph.db and
@@ -374,7 +374,7 @@ def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
 
 
 def make_sql_store(settings: Settings) -> Any:
-    """local은 SQLite를 쓰고 pg는 공유 PostgreSQL 엔진을 쓴다."""
+    """sqlite는 SQLite를 쓰고 pg는 공유 PostgreSQL 엔진을 쓴다."""
     from opencrab.stores.sql_store import SQLStore
 
     if getattr(settings, "single_sqlite_file", ""):

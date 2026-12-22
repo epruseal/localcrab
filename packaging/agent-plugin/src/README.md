@@ -23,6 +23,10 @@ resolvable on the `PATH` that the client uses to launch stdio subprocesses:
 pip install opencrab   # or: pip install -e ".[dev]" from a LocalCrab checkout
 ```
 
+`opencrab` must be version 2.0.0 or later. An older version does not know
+`STORAGE_MODE=sqlite` and stops with a settings error. `opencrab --version` shows
+the installed version.
+
 If `opencrab` is not on that `PATH` (for example, it's only installed inside a
 virtualenv the client doesn't activate), the server will fail to launch —
 that's an installation problem, not a bug in this package.

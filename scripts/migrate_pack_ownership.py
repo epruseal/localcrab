@@ -810,7 +810,7 @@ def _backfill_doc_table(
 def _graph_missing_node_ids(graph: Any) -> list[str]:
     """node_ids currently missing pack_id in graph_nodes -- captured BEFORE
     the backfill runs, so the vector best-effort step (below) knows which
-    ids to re-check. Local-mode-only (see ``_backfill_graph``)."""
+    ids to re-check. SQLite-mode-only (see ``_backfill_graph``)."""
     if not hasattr(graph, "_dialect"):
         return []
     is_pg = _is_pg_dialect(graph)
