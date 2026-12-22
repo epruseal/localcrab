@@ -251,6 +251,20 @@ class TestDamagedAndOldRows:
 
         assert [i for _r, i in _related(got)] == ids[first:first + 3]
 
+    def test_a_later_relation_does_not_fill_the_place_of_a_damaged_row(self, store):
+        """The first relation is cut at the limit, and one of its rows is damaged. Its
+        next row comes before every row of the second relation."""
+        ids = ["n0", "n1", "n2"]
+        _seed(store, [("hub", "p", "s"), *((i, "p", "s") for i in ids)],
+              [*(("hub", "affects", i, "p") for i in ids), *(("hub", "raises", i, "p") for i in ids)])
+        damaged = '["p"]' if store._dialect.name == "postgres" else '{"pack_id": "p", "pack_id": "p"}'
+        _raw(store, f"UPDATE {store._table('graph_edges')} SET properties='{damaged}'"
+                    " WHERE relation='affects' AND to_id='n0'")
+
+        got = store.find_by_relations("hub", ["raises", "affects"], "out", 2)
+
+        assert _related(got) == [("affects", "n1"), ("affects", "n2")]
+
     def test_old_table_with_one_id_in_two_types_lists_each_row_once(self):
         """The old key is (node_type, node_id), so one id can fall on both sides of a page."""
         from tests.test_sql_graph_base import _legacy_double

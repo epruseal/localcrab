@@ -4235,8 +4235,8 @@ class _SqlGraphStoreBase(abc.ABC):
         The far node, the edge and the anchor are each skipped when their stored
         properties do not decode (#402). The JOIN matches the anchor by type as well,
         so it is the row that the edge names, also in a table with the old composite
-        key. A skipped row does not use up a place: when rows are missing and a branch
-        was cut, the read runs again with a higher limit. So a caller that asks for
+        key. A skipped row does not use up a place: when rows are missing before the end
+        of a cut branch, the read runs again with a higher limit. So a caller that asks for
         one row more than it shows learns whether more exist."""
         nodes, edges = self._table("graph_nodes"), self._table("graph_edges")
         ends = [("from", "to")] * (direction in ("out", "both")) + [("to", "from")] * (direction in ("in", "both"))
@@ -4274,6 +4274,13 @@ class _SqlGraphStoreBase(abc.ABC):
         most = limit
         while True:
             rows = sorted(self._fetch_all_json_safe(build), key=lambda row: tuple(row[:4]))
+            taken = [0] * len(branches)
+            for row in rows:
+                taken[row[0]] += 1
+            # The rest of a cut branch comes before the rows of the later branches.
+            cut = next((i for i, count in enumerate(taken) if count == most), None)
+            if cut is not None:
+                rows = [row for row in rows if row[0] <= cut]
             results: list[dict[str, Any]] = []
             for branch, other_id, other_type, _own_type, space_id, other_raw, edge_raw, anchor_raw in rows:
                 props, other_corrupted = decode_properties(other_raw)
@@ -4291,10 +4298,7 @@ class _SqlGraphStoreBase(abc.ABC):
                     results.append({
                         "properties": props, "labels": [other_type], "node_type": other_type, "relation_type": relation,
                     })
-            taken = [0] * len(branches)
-            for row in rows:
-                taken[row[0]] += 1
-            if len(results) >= limit or max(taken) < most:
+            if len(results) >= limit or cut is None:
                 return results[:limit]
             most *= 4
 
