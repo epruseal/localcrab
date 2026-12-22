@@ -868,6 +868,10 @@ class _FTSFailProxy:
         self._real = real
         self._fail_marker = fail_marker
 
+    @property
+    def in_transaction(self) -> bool:
+        return self._real.in_transaction
+
     def _check(self, sql: str) -> None:
         if self._fail_marker in sql:
             raise sqlite3.OperationalError("forced failure: " + self._fail_marker)

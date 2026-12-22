@@ -13,6 +13,7 @@ import sqlite3
 
 import pytest
 
+from opencrab.auth import Principal, principal_scope
 from opencrab.pack.load import delete_pack
 from opencrab.stores import _fts_rowid_guard as rowid_guard
 from opencrab.stores import _node_bm25_sqlite as nbm
@@ -261,7 +262,8 @@ def test_a_real_pack_delete_repairs_the_map(single):  # noqa: F811
     try:
         _guarded_source_write(stores, built.pack_id)
         before = _counts(docs)
-        delete_pack(built.pack_id, graph, docs, vec, sql=sql)
+        with principal_scope(Principal(user_id=built.owner, is_local=True, disabled=False)):
+            delete_pack(built.pack_id, graph, docs, vec, sql=sql)
         assert docs.keyword_search("needle", pack_ids=[built.pack_id]) == []
         assert _counts(docs) == (before[0], before[1] + 1)
         assert _rows(docs._fts_scope_cache._map.rows) == _rows(_built(built.root / "single.db"))
@@ -275,7 +277,13 @@ def test_a_real_pack_delete_repairs_the_map(single):  # noqa: F811
 
 
 def _steps(store, query: str = "zzznone") -> int:
-    """검색 한 번이 돈 SQLite 가상 기계 명령 수. 읽은 행 수에 비례한다."""
+    """검색 한 번이 돈 SQLite 가상 기계 명령 수. 읽은 행 수에 비례한다.
+
+    먼저 FTS5 세그먼트를 하나로 합친다. 구절 조회는 세그먼트마다 문장을 돌므로 쓰기 이력에 따라 달라진다.
+    합치기는 행을 바꾸지 않아 변경 기록에 남지 않는다.
+    """
+    store._conn.execute("INSERT INTO doc_sources_fts(doc_sources_fts) VALUES ('optimize')")
+    store._conn.commit()
     conn, count = store._fts_read.holder.conn, [0]
 
     def tick() -> int:
@@ -465,6 +473,13 @@ def test_an_old_snapshot_gets_its_own_rows(store, path):
 # ---------------------------------------------------------------------------
 
 
+def _drop_log(conn) -> None:
+    for name in changes.TRIGGERS:
+        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+    conn.execute(f"DROP TABLE IF EXISTS {changes.TABLE}")
+    conn.commit()
+
+
 def _schema(conn) -> tuple[bool, int]:
     return changes.installed(conn), conn.execute("PRAGMA main.schema_version").fetchone()[0]
 
@@ -564,6 +579,9 @@ def test_guarded_write_creates_the_log_and_a_rollback_removes_it(single, monkeyp
     try:
         shared = docs.shared_file
         conn = shared.connection()
+        # 병합 도구가 기록 표와 트리거를 단일 파일로 옮겼다. 기록이 없던 저장소로 되돌린다.
+        assert changes.installed(conn)
+        _drop_log(conn)
         assert not changes.installed(conn)
         with pytest.raises(LookupError), shared.unit_of_work():
             shared.validate_pack_writes({built.pack_id: shared.pack_incarnation(built.pack_id)})
@@ -596,10 +614,7 @@ def test_guarded_write_creates_the_log_and_a_rollback_removes_it(single, monkeyp
 def _without_the_log(monkeypatch, docs, write) -> None:
     """기록을 지우고, 기록을 만들지 않는 코드로 ``write``를 돌린다."""
     conn = docs.shared_file.connection()
-    for name in changes.TRIGGERS:
-        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
-    conn.execute(f"DROP TABLE IF EXISTS {changes.TABLE}")
-    conn.commit()
+    _drop_log(conn)
     with monkeypatch.context() as patched:
         patched.setattr(LocalSQLDocStore, "_ensure_source_change_log", lambda self, conn: None)
         write()
