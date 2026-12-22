@@ -521,16 +521,18 @@ class TestNeighborSelection:
     def test_group_without_a_readable_neighbour_takes_no_turn(self, backend, spoiler, hub):
         """An unreadable row must not decide which readable neighbours the limit keeps."""
         _name, store = backend
-        for name in ("start", "a", "b", "c", "x", "y", "hub"):
+        for name in ("start", "a", "b", "c", "x", "y", "hub", "peer", "p1", "p2"):
             _node(store, name)
         # Outgoing: cites has a and c, contains has b. Incoming: supports has x, then y.
         for relation, to_id in (("cites", "a"), ("cites", "c"), ("contains", "b")):
             _edge(store, "hub", relation, to_id)
         for from_id in "xy":
             _edge(store, from_id, "supports", "hub")
-        _edge(store, "start", "contains", "hub")
+        # A second node in the frontier waits for the turns of the hub.
+        for from_id, to_id in (("start", "hub"), ("start", "peer"), ("peer", "p1"), ("peer", "p2")):
+            _edge(store, from_id, "contains", to_id)
         call = {"node_id": "hub", "depth": 1} if hub == "anchor" else {"node_id": "start", "depth": 2}
-        first = 2 if hub == "anchor" else 3
+        first = 2 if hub == "anchor" else 4
 
         def results():
             return [
@@ -541,7 +543,7 @@ class TestNeighborSelection:
         before = results()
         assert before[0][-2:] == [
             ("hub", "cites", "a", call["depth"]),
-            ("start", "contains", "hub", 1) if hub == "anchor" else ("x", "supports", "hub", 2),
+            ("start", "contains", "hub", 1) if hub == "anchor" else ("peer", "contains", "p1", 2),
         ]
         # Every new group sorts before the readable ones of its direction.
         for relation in ("about", "blocks"):
@@ -588,7 +590,7 @@ class TestNeighborSelection:
             ])
 
         for depth in (1, 2, 3):
-            for limit in (*range(1, 9), 100):
+            for limit in (*range(1, 16), 100):
                 full, only = (
                     [
                         (a[5:], r, b[5:], hop) for a, r, b, hop in _picked(store.find_neighbors(
