@@ -592,7 +592,13 @@ def test_a_search_inside_a_caller_transaction_keeps_it_and_its_writes(tmp_path):
             "VALUES ('evidence', 'k-uncommitted', 'Note', ?, '2026-05-01T00:00:00+00:00')",
             (json.dumps({"text": "qxalpha", "pack_id": "pa"}),))
         assert nbm.has_pending(conn)
-        _db(store, "steel", ["pa"], limit=5)
+        # #851: the search reads in the caller's transaction, so it sees the uncommitted row.
+        _, warnings = _db(store, "steel", ["pa"], limit=5)
+        assert warnings == [nbm.PENDING_WARNING.format(n=1)]
+        # A row that the transaction indexes is a hit before the commit.
+        assert nbm.drain(conn, store._row_to_node, 10) == 1
+        hits, warnings = _db(store, "qxalpha", ["pa"], limit=50)
+        assert "k-uncommitted" in [h["node_id"] for h in hits] and warnings == []
         assert conn.in_transaction
         row = conn.execute("SELECT 1 FROM doc_nodes WHERE node_id = 'k-uncommitted'").fetchone()
         assert row is not None
