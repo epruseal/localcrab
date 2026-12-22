@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import shutil
 import sys
 import tempfile
@@ -313,6 +314,19 @@ def _bootstrap_local_user() -> None:
     from opencrab.config import get_settings
 
     cfg = get_settings()
+    if cfg.is_local:
+        # SQL 저장소는 읽기 명령도 열므로 폴더를 만들지 않는다(#990). 처음 쓰는 상태를 준비하는 init이 만든다.
+        try:
+            os.makedirs(cfg.local_data_dir, exist_ok=True)
+        except OSError as exc:
+            err_console.print(
+                f"Cannot create the data folder {cfg.local_data_dir}: {exc.strerror or exc}. "
+                "Set LOCAL_DATA_DIR to a folder that you can write, then run 'opencrab init' again.",
+                style="red",
+                markup=False,
+                soft_wrap=True,
+            )
+            raise SystemExit(1) from exc
     sql = _make_stores(cfg, sql=True).sql
     if not sql.available:
         console.print("[red]SQL store unavailable -- skipping user bootstrap.[/red]")
@@ -818,7 +832,6 @@ def extract(
     from opencrab.pack.ownership import resolve_write_pack
 
     if not api_key:
-        import os
         api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         console.print("[red]ANTHROPIC_API_KEY not set. Pass --api-key or set the env var.[/red]")
