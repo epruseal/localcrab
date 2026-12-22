@@ -488,6 +488,17 @@ def test_a_store_without_the_extension_still_answers(vec, tmp_path, monkeypatch)
         store.close()
 
 
+def test_a_store_without_the_extension_reads_a_relative_path(vec, tmp_path, monkeypatch):
+    """LOCAL_DATA_DIR can be relative, and a file URI needs an absolute path."""
+    vec.upsert_texts(["a"], [{"pack_id": "p"}], ["a"])
+    monkeypatch.chdir(tmp_path)
+    store = without_extension(Path(), monkeypatch)
+    try:
+        assert [pid for pid in ("p", "absent") if store.has_pack_rows(pid)] == ["p"]
+    finally:
+        store.close()
+
+
 def test_a_store_without_the_extension_and_without_a_file_holds_no_id(tmp_path, monkeypatch):
     store = without_extension(tmp_path, monkeypatch)
     try:

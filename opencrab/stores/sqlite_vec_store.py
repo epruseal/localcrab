@@ -884,7 +884,7 @@ class SqliteVecStore(_SqliteConnMixin):
         path = Path(self._db_path)
         if self._private_db or not path.exists():
             return False
-        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
             return self._any_table_has_pack(conn, pack_id)
 
     def _any_table_has_pack(self, conn: Any, pack_id: str) -> bool:
