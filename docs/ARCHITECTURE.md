@@ -122,6 +122,11 @@ stdio 분기, `opencrab.mcp.server.main`, HTTP lifespan)는 이 예외로 기동
 다섯 파일 모드는 유지보수 스크립트가 `write.lock`을 파일 교체 장벽으로 쓰므로 기존 동작을
 유지한다. 재현 명령: `pytest tests/test_store_lock_free_bootstrap_691.py`.
 
+그래프 스키마 판정은 필수 보조 색인 네 개에 엣지 팩 색인 `idx_edges_pack`이 더 있어도 최신으로
+본다(#822). 이름과 정의가 정확히 같은 색인만 받고, 그 이름의 다른 정의나 모르는 색인이 있으면
+쓰기를 거부한다. 이 코드는 그 색인을 만들지 않는다. 색인을 만드는 코드로 올리기 전에 저장소를 여는 모든 프로세스가
+이 판정을 갖춰야 한다. 재현 명령: `pytest tests/test_issue822_edge_pack_index.py`.
+
 MCP 쓰기 도구는 컨텍스트 초기화 잠금을 `write.lock`보다 먼저 얻는다(#684).
 handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽기는 이 잠금을 거치지 않는다.
 초기화 잠금 대기와 `write.lock` 대기는 `WRITE_LOCK_TIMEOUT`의 상한을 나눠 쓴다.

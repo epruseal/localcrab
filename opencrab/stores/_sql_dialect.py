@@ -469,11 +469,14 @@ class SqlDialect:
             stmts.append(f"CREATE TABLE IF NOT EXISTS {prefix}{table.name} (\n        {body}\n    )")
             for idx in schema.indexes:
                 if idx.table == table.name:
-                    expr = self.json_index_expr(*idx.json_key) if idx.json_key else idx.expr
-                    stmts.append(
-                        f"CREATE INDEX IF NOT EXISTS {idx.name} ON {prefix}{idx.table}({expr})"
-                    )
+                    stmts.append(self.render_index(idx, schema_name=schema_name))
         return stmts
+
+    def render_index(self, idx: IndexSpec, *, schema_name: str | None = None) -> str:
+        """One index spec -> this dialect's ``CREATE INDEX IF NOT EXISTS``."""
+        prefix = f'"{schema_name}".' if (self.name == "postgres" and schema_name) else ""
+        expr = self.json_index_expr(*idx.json_key) if idx.json_key else idx.expr
+        return f"CREATE INDEX IF NOT EXISTS {idx.name} ON {prefix}{idx.table}({expr})"
 
 
 SQLITE = SqlDialect(name="sqlite", placeholder_style="qmark")
