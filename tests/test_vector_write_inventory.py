@@ -52,6 +52,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/stores/_single_file.py', 'read_snapshot', 'vector_sql'): ('7d3d420f9dde508f', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
     ('opencrab/stores/_single_file.py', 'read_transaction', 'vector_sql'): ('399d1ca472e905e7', 'untouched: read-only connection and read transaction for version reads; no vector row write'),
     ('opencrab/stores/_single_file.py', 'require_write_layout', 'vector_sql'): ('5c79949f0703748a', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', 'validate_binding', 'vector_sql'): ('af1d8623bb3d4fdf', 'untouched: read-only connection and schema read for the binding check; no vector row write'),
     ('opencrab/stores/_sqlite_base.py', '_exec', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: graph and document store executor; vector rows use the vector store'),
     ('opencrab/stores/_sqlite_base.py', '_new_conn', 'vector_sql'): ('a12cbdaa0ad330c0', 'untouched: graph and document store executor; vector rows use the vector store'),
     ('opencrab/stores/_sqlite_base.py', '_tx', 'vector_sql'): ('b665f6e8b9d0de63', 'untouched: graph and document store executor; vector rows use the vector store'),
