@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import heapq
 import json
@@ -52,6 +53,8 @@ NEAR = 0.95
 CONTROL_ROWS = 50
 CONTROL_SAME = 0.99
 CONTROL_SHARE = 0.95
+# 원격이 긴 입력을 스스로 자르는지 볼 때 가장 긴 창의 끝에 덧붙이는 글자 수.
+TAIL_CHARS = 1000
 
 CUT, NORMAL, HOLD = "cut", "normal", "hold"
 REPORT_SECONDS = 60.0
@@ -59,6 +62,10 @@ REPORT_SECONDS = 60.0
 
 class StopRunError(RuntimeError):
     """비교를 이어갈 수 없다. 문장에 글, 주소와 경로를 넣지 않는다."""
+
+
+class RemoteError(StopRunError):
+    """원격이 답하지 않았거나 답을 쓸 수 없다."""
 
 
 # ---------------------------------------------------------------------------
@@ -74,7 +81,11 @@ class Tokenizer:
 
         if not model_path or not os.path.isfile(model_path):
             raise StopRunError("폴백 모델 파일이 없다(LOCAL_GGUF_PATH 또는 --model)")
-        self._llm = Llama(model_path=model_path, vocab_only=True, n_ctx=64, n_batch=64, verbose=False)
+        try:
+            self._llm = Llama(model_path=model_path, vocab_only=True, n_ctx=64, n_batch=64, verbose=False)
+        except Exception:
+            # 라이브러리의 예외 문장은 경로를 담는다.
+            raise StopRunError("폴백 모델의 어휘를 읽지 못했다") from None
 
     def count(self, text: str) -> int:
         """시작과 끝 토큰을 넣은 토큰 수. 옛 폴백이 센 방법과 같다."""
@@ -91,18 +102,17 @@ def may_exceed(text: str) -> bool:
     return len(unicodedata.normalize("NFKC", text)) + 3 > LIMIT
 
 
-def head(tokenizer: Any, window: str) -> str:
-    """옛 폴백이 읽은 부분에 해당하는 가장 긴 앞부분."""
-    if tokenizer.count(window) <= LIMIT:
-        return window
-    low, high = 0, len(window)
+def head(tokenizer: Any, text: str, most: int = LIMIT + 1) -> str:
+    """``most`` 토큰(시작과 끝 토큰을 넣어 센 수) 안에 드는 가장 긴 앞부분. 옛 폴백은 끝 토큰 없이 512개를
+    읽었으므로 기본값이 하나 크다."""
+    low, high = 0, len(text)
     while low < high:
         middle = (low + high + 1) // 2
-        if tokenizer.count(window[:middle]) - 1 <= LIMIT:
+        if tokenizer.count(text[:middle]) <= most:
             low = middle
         else:
             high = middle - 1
-    return window[:low]
+    return text[:low]
 
 
 # ---------------------------------------------------------------------------
@@ -132,8 +142,11 @@ class _Checked:
         return EMBEDDING_FUNCTION_NAME
 
 
+REMOTE_FAILED = "원격 임베딩이 실패했다. 폴백을 쓰지 않고 멈춘다. 같은 명령으로 이어서 할 수 있다"
+
+
 def _no_fallback(_input: list[str]) -> list[list[float]]:
-    raise StopRunError("원격 임베딩이 실패했다. 폴백을 쓰지 않고 멈춘다. 같은 명령으로 이어서 할 수 있다")
+    raise RemoteError(REMOTE_FAILED)
 
 
 class Remote:
@@ -141,18 +154,18 @@ class Remote:
 
     def __init__(self, embed: Callable[[list[str]], list[list[float]]], dim: int) -> None:
         self._one = _Checked(embed, dim)
-        self._chain = ResilientEmbeddingFunction(primary=self._one, fallback=_no_fallback)
+        # 실패한 뒤의 확인 요청이 건너뜀 없이 나가게 한다.
+        self._chain = ResilientEmbeddingFunction(primary=self._one, fallback=_no_fallback, health_ttl=0, max_backoff=0)
 
     def whole(self, text: str) -> np.ndarray:
         return np.asarray(self._chain([text])[0], dtype=np.float32)
 
-    def heads(self, texts: list[str]) -> list[np.ndarray]:
-        """옛 폴백이 만들 수 있던 벡터. 창마다의 앞부분 평균과, 9000자 분할이 없던 때의 첫 앞부분."""
+    def parts(self, texts: list[str]) -> list[np.ndarray]:
+        """글마다 나누지 않고 한 번에 임베딩한다."""
         try:
-            vectors = [np.asarray(vector, dtype=np.float64) for vector in self._one(texts)]
+            return [np.asarray(vector, dtype=np.float64) for vector in self._one(texts)]
         except Exception:
-            _no_fallback(texts)
-        return vectors[:1] if len(vectors) == 1 else [np.mean(vectors, axis=0), vectors[0]]
+            raise RemoteError(REMOTE_FAILED) from None
 
 
 def cosine(a: np.ndarray, b: np.ndarray) -> float:
@@ -161,10 +174,13 @@ def cosine(a: np.ndarray, b: np.ndarray) -> float:
     return float(a @ b) / norm if norm > 0 else float("nan")
 
 
-def classify(same: float, cut: float | None) -> tuple[str, str]:
-    """(분류, 사유). ``same``은 글 전체의 벡터, ``cut``은 앞부분의 벡터와의 유사도다."""
+def classify(same: float, cut: float | None, unsplit: float | None = None) -> tuple[str, str]:
+    """(분류, 사유). ``same``은 글 전체의 벡터, ``cut``은 앞부분의 벡터, ``unsplit``은 9000자로 나누지 않고
+    원격에 한 번에 넣은 벡터와의 유사도다."""
     if same >= SAME:
         return NORMAL, "same"
+    if cut is not None and unsplit is not None and unsplit >= NEAR and unsplit - max(same, cut) >= MARGIN:
+        return HOLD, "unsplit"
     if cut is None or not max(same, cut) >= NEAR:
         return HOLD, "far"
     if cut - same >= MARGIN:
@@ -194,19 +210,28 @@ class Source:
 
         if not path.is_file():
             raise StopRunError("DB 파일이 없다")
+        # -wal은 링크가 아니라 원본 옆에 생긴다.
+        path = path.resolve()
         if any(Path(f"{path}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
             raise StopRunError("DB 옆에 -wal, -shm이나 -journal이 있다. 백업 세트의 사본을 준다")
         if not IDENT_RE.match(table):
             raise StopRunError("벡터 표 이름이 올바르지 않다")
-        stat = path.stat()
-        self.table, self.dim = table, dim
-        self.identity = {"bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns, "table": table, "dim": dim}
+        self.path, self.table, self.dim = path, table, dim
+        self.identity = {**self._stat(), "table": table, "dim": dim}
         self.conn = connect_read(path, immutable=True)
         self.conn.execute("PRAGMA query_only=ON")
         row = self.conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()
         if row is None or not _is_vec0(row[0]) or _declared_dim(row[0]) != dim:
             raise StopRunError("설정한 이름과 차원의 벡터 표가 없다")
         self.incarnations = self._incarnations()
+
+    def _stat(self) -> dict[str, int]:
+        stat = self.path.stat()
+        return {"bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+    def require_unchanged(self) -> None:
+        if not self._stat().items() <= self.identity.items():
+            raise StopRunError("진단하는 동안 DB 파일이 바뀌었다. 백업 세트의 사본으로 새 폴더에서 다시 한다")
 
     def _incarnations(self) -> dict[str, str]:
         if "incarnation" not in {row[1] for row in self.conn.execute("PRAGMA table_info(packs)")}:
@@ -270,25 +295,30 @@ class Run:
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.manifest = {"binding": binding, "scan": None, "control": None, "complete": False}
             self.save()
-        self.done = self._load_rows()
         self._handle = self.rows_path.open("a", encoding="utf-8")
+        try:
+            fcntl.flock(self._handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self._handle.close()
+            raise StopRunError("같은 실행 폴더를 다른 실행이 쓰고 있다") from None
+        # 잠근 뒤에 다시 읽는다. 기다리는 사이 다른 실행이 끝냈을 수 있다.
+        self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        self.done = self._load_rows()
 
     def save(self) -> None:
         _write_json(self.manifest_path, self.manifest)
 
     def _load_rows(self) -> dict[str, str]:
         """끝낸 행의 분류. 강제 종료로 잘린 마지막 줄은 지우고 그 행을 다시 한다."""
-        if not self.rows_path.exists():
-            return {}
-        body = self.rows_path.read_bytes()
-        whole = body[: body.rfind(b"\n") + 1]
-        if whole != body:
-            with self.rows_path.open("r+b") as handle:
-                handle.truncate(len(whole))
-        out = {}
-        for line in whole.splitlines():
-            record = json.loads(line)
-            out[record["id"]] = f"{record['class']}:{record['reason']}"
+        out, end = {}, 0
+        with self.rows_path.open("r+b") as handle:
+            for line in handle:
+                if not line.endswith(b"\n"):
+                    break
+                end += len(line)
+                record = json.loads(line)
+                out[record["id"]] = f"{record['class']}:{record['reason']}"
+            handle.truncate(end)
         return out
 
     def add(self, record: dict[str, Any]) -> None:
@@ -298,8 +328,9 @@ class Run:
 
     def finish(self) -> None:
         os.fsync(self._handle.fileno())
-        body = self.rows_path.read_bytes()
-        self.manifest.update(complete=True, rows=len(self.done), rows_sha256=hashlib.sha256(body).hexdigest())
+        with self.rows_path.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        self.manifest.update(complete=True, rows=len(self.done), rows_sha256=digest)
         self.save()
 
     def close(self) -> None:
@@ -315,8 +346,10 @@ def scan(source: Source, tokenizer: Any) -> dict[str, Any]:
     """견줄 행과 대조군을 고른다. 순서를 id의 해시로 정해, 일부만 끝나도 치우치지 않은 표본이 된다."""
     counts: Counter[str] = Counter()
     long_rows: list[tuple[str, str]] = []
+    longest: tuple[int, str] | None = None
 
     def short_rows() -> Iterator[tuple[str, str]]:
+        nonlocal longest
         for node_id, pack, text in source.texts():
             counts["rows"] += 1
             if not isinstance(text, str) or not text.strip():
@@ -327,10 +360,12 @@ def scan(source: Source, tokenizer: Any) -> dict[str, Any]:
                 counts["tokenized"] += 1
                 try:
                     tokens = [tokenizer.count(window) for window in resilient_embedding._split_windows(text)]
+                    # 9000자 분할이 없던 때의 폴백은 글 전체를 512토큰에서 잘랐다.
+                    cuttable = max(tokens) > LIMIT or len(tokens) > 1 and tokenizer.count(text) > LIMIT
                 except ValueError:
                     counts["tokenize_failed"] += 1
                     continue
-                if max(tokens) > LIMIT:
+                if cuttable:
                     counts["long"] += 1
                     if not pack:
                         counts["long_unowned"] += 1
@@ -338,6 +373,7 @@ def scan(source: Source, tokenizer: Any) -> dict[str, Any]:
                         counts["long_over_remote_limit"] += 1
                     else:
                         long_rows.append((key, node_id))
+                        longest = max(longest or (0, ""), (max(tokens), node_id))
                     continue
             yield key, node_id
 
@@ -345,6 +381,7 @@ def scan(source: Source, tokenizer: Any) -> dict[str, Any]:
     protected = source.protected([node_id for _, node_id in long_rows])
     counts["long_protected"] = len(protected)
     return {"counts": dict(counts), "control": [node_id for _, node_id in control],
+            "longest": longest and longest[1],
             "candidates": [node_id for _, node_id in sorted(long_rows) if node_id not in protected]}
 
 
@@ -363,22 +400,47 @@ def check_control(source: Source, remote: Remote, ids: list[str]) -> dict[str, A
     return result
 
 
+def reads_to_the_end(source: Source, tokenizer: Any, remote: Remote, node_id: str) -> bool:
+    """원격이 가장 긴 창을 끝까지 읽는지 본다. 끝에 다른 글자를 덧붙여도 벡터가 그대로면 그 앞에서 자른 것이다.
+    그런 원격과 견주면 잘린 벡터가 정상으로 나온다."""
+    window = max(resilient_embedding._split_windows(source.row(node_id)["text"]), key=tokenizer.count)
+    # 덧붙인 뒤에도 원격 모델의 한도 안에 들게 한다.
+    base = head(tokenizer, window, REMOTE_LIMIT - TAIL_CHARS - 1)
+    alone, longer = remote.parts([base, f"{base} {base[:TAIL_CHARS][::-1]}"])
+    return cosine(alone, longer) < SAME
+
+
 def examine(source: Source, tokenizer: Any, remote: Remote, node_id: str) -> dict[str, Any]:
     row = source.row(node_id)
     text, stored = row["text"], row["vector"]
     windows = resilient_embedding._split_windows(text)
     whole = remote.whole(text)
-    same, cut = cosine(stored, whole), None
+    same, cut, unsplit = cosine(stored, whole), None, None
     if not same >= SAME:
-        cut = max(cosine(stored, vector) for vector in remote.heads([head(tokenizer, window) for window in windows]))
-    kind, reason = classify(same, cut)
-    record = {**row["record"], "class": kind, "reason": reason, "windows": len(windows),
-              "same": round(same, 6), "cut": None if cut is None else round(cut, 6)}
+        vectors = remote.parts([head(tokenizer, window) for window in windows])
+        cut = cosine(stored, np.mean(vectors, axis=0))
+        if len(windows) > 1:
+            # 9000자 분할이 없던 때의 폴백과 원격. 둘 다 글 전체를 한 번에 받아 자기 한도에서 잘랐다.
+            first, once = remote.parts([head(tokenizer, text), head(tokenizer, text, REMOTE_LIMIT)])
+            cut, unsplit = max(cut, cosine(stored, first)), cosine(stored, once)
+    kind, reason = classify(same, cut, unsplit)
+    record = {**row["record"], "class": kind, "reason": reason, "windows": len(windows), "same": round(same, 6),
+              "cut": None if cut is None else round(cut, 6), "unsplit": None if unsplit is None else round(unsplit, 6)}
     if kind == CUT:
         # 고치기가 원격을 다시 부르지 않게 새 벡터를 함께 둔다.
         blob = whole.astype("<f4").tobytes()
         record.update(new_vector=base64.b64encode(blob).decode("ascii"), new_vector_sha=_sha(blob))
     return record
+
+
+def examine_or_hold(source: Source, tokenizer: Any, remote: Remote, node_id: str, probe: str) -> dict[str, Any]:
+    """원격이 이 글에서만 두 번 실패하면 보류로 적고 넘어간다. 짧은 글도 실패하면 원격이 죽은 것이므로 멈춘다."""
+    for _ in range(2):
+        try:
+            return examine(source, tokenizer, remote, node_id)
+        except RemoteError:
+            remote.whole(source.row(probe)["text"])
+    return {**source.row(node_id)["record"], "class": HOLD, "reason": "remote_failed"}
 
 
 def summary(run: Run, total: int) -> dict[str, Any]:
@@ -410,11 +472,13 @@ def diagnose(
     say(json.dumps({"control": run.manifest["control"]}, ensure_ascii=False))
     if not run.manifest["control"]["passed"]:
         raise StopRunError("짧은 글의 벡터가 원격과 다르다. 원격 모델이 저장 때와 다르므로 비교하지 않는다")
+    if found["longest"] and not reads_to_the_end(source, tokenizer, remote, found["longest"]):
+        raise StopRunError("원격이 긴 글의 뒷부분을 읽지 않는다. 비교하면 잘린 벡터가 정상으로 나오므로 멈춘다")
 
     todo = [node_id for node_id in found["candidates"] if node_id not in run.done]
     started = said = clock()
     for index, node_id in enumerate(todo, 1):
-        run.add(examine(source, tokenizer, remote, node_id))
+        run.add(examine_or_hold(source, tokenizer, remote, node_id, found["control"][0]))
         now = clock()
         if now - said >= REPORT_SECONDS and index < len(todo):
             said = now
@@ -426,6 +490,7 @@ def diagnose(
                             "minutes_left": round((now - started) / index * (len(todo) - index) / 60, 1)},
                            ensure_ascii=False))
             return False
+    source.require_unchanged()
     run.finish()
     say(json.dumps({"complete": True, **summary(run, len(found["candidates"]))}, ensure_ascii=False))
     return True
@@ -438,7 +503,7 @@ def binding(source: Source, model: str, endpoint: str, model_path: str) -> dict[
         "tokenizer_bytes": os.path.getsize(model_path),
         "window": [resilient_embedding.EMBED_WINDOW_CHARS, resilient_embedding._WINDOW_MIN_TAIL],
         "criteria": {"limit": LIMIT, "remote_limit": REMOTE_LIMIT, "same": SAME, "margin": MARGIN, "near": NEAR,
-                     "control": [CONTROL_ROWS, CONTROL_SAME, CONTROL_SHARE]},
+                     "control": [CONTROL_ROWS, CONTROL_SAME, CONTROL_SHARE, TAIL_CHARS]},
     }
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import random
 import sqlite3
 import types
@@ -57,14 +58,18 @@ class FakeTokenizer:
 
 
 class FakeRemote:
-    def __init__(self, model="kure"):
-        self.model, self.requests, self.fail_after = model, [], None
+    def __init__(self, model="kure", limit=None):
+        self.model, self.requests, self.fail_after, self.limit = model, [], None, limit
+        self.refuse, self.refusals = None, 0
 
     def __call__(self, texts):
         if self.fail_after is not None and len(self.requests) >= self.fail_after:
             raise TimeoutError(f"no answer for {texts[0]}")
+        if self.refuse and self.refusals and any(self.refuse in text for text in texts):
+            self.refusals -= 1
+            raise TimeoutError(f"no answer for {texts[0]}")
         self.requests.append(list(texts))
-        return [_embed_words(text.split(), self.model).tolist() for text in texts]
+        return [_embed_words(text.split()[: self.limit], self.model).tolist() for text in texts]
 
 
 def old_fallback(text, *, split=True):
@@ -161,6 +166,8 @@ def test_rows_are_split_into_cut_normal_and_hold(tmp_path) -> None:
     long_text = {name: document(name, words) for name, words in {
         "remote": 900, "cut": 900, "cutwin": MANY, "cutfirst": MANY, "cuttail": 810, "pooled": 900,
         "pooledwin": MANY, "other": 900}.items()}
+    # 앞 창은 낱말이 길어 적고 뒤 창은 짧아 많다. 창 평균과 글 전체의 평균이 크게 다르다.
+    long_text["unsplit"] = " ".join([word + "x" * 25 for word in document("a", 280).split()] + [document("b", 1300)])
     assert len(_split_windows(long_text["cutwin"])) > 1
     assert len(long_text["cuttail"]) > 9000 and len(_split_windows(long_text["cuttail"])) == 1
     rows = short_rows()
@@ -174,7 +181,14 @@ def test_rows_are_split_into_cut_normal_and_hold(tmp_path) -> None:
         "pooled": (long_text["pooled"], new_fallback(long_text["pooled"]), "p"),
         "pooledwin": (long_text["pooledwin"], new_fallback(long_text["pooledwin"]), "p"),
         "other": (long_text["other"], _embed_words(long_text["other"].split(), "another"), "p"),
+        # 9000자 분할이 들어오기 전의 원격은 글 전체를 한 번에 읽었다.
+        "unsplit": (long_text["unsplit"], _embed_words(long_text["unsplit"].split()), "p"),
     })
+    # 창마다 512토큰 안이지만 글 전체는 넘는다. 분할 전의 폴백만 이런 글을 잘랐다.
+    sparse = " ".join(word + "x" * 20 for word in document("sparse", 600).split())
+    assert len(_split_windows(sparse)) > 1
+    assert all(FakeTokenizer().count(window) <= tool.LIMIT for window in _split_windows(sparse))
+    rows["cutsparse"] = (sparse, old_fallback(sparse, split=False), "p")
     path = build(tmp_path / "set", rows)
     before = (path.read_bytes(), path.stat().st_mtime_ns)
     names = sorted(item.name for item in path.parent.iterdir())
@@ -187,12 +201,17 @@ def test_rows_are_split_into_cut_normal_and_hold(tmp_path) -> None:
     found = read_rows(tmp_path / "run")
     assert {name: row["class"] for name, row in found.items()} == {
         "remote": "normal", "cut": "cut", "cutwin": "cut", "cutfirst": "cut", "cuttail": "cut",
-        "pooled": "normal", "pooledwin": "normal", "other": "hold"}
-    assert found["other"]["reason"] == "far"
+        "pooled": "normal", "pooledwin": "normal", "other": "hold", "unsplit": "hold", "cutsparse": "cut"}
+    assert (found["other"]["reason"], found["unsplit"]["reason"]) == ("far", "unsplit")
+    source = tool.Source(path, TABLE, DIM)
+    metas = dict(source.conn.execute(f"SELECT node_id, metadata FROM {TABLE}"))
+    source.close()
+    assert list(found) == sorted(found, key=lambda name: hashlib.sha256(name.encode()).hexdigest())
     for name, row in found.items():
         text, vector, _ = rows[name]
         assert (row["pack"], row["incarnation"]) == ("p", "inc-p")
         assert row["text_sha"] == hashlib.sha256(text.encode()).hexdigest()
+        assert row["meta_sha"] == hashlib.sha256(metas[name].encode()).hexdigest()
         assert row["vector_sha"] == hashlib.sha256(np.asarray(vector, dtype="<f4").tobytes()).hexdigest()
         assert ("new_vector" in row) == (row["class"] == "cut")
         if row["class"] == "cut":
@@ -200,9 +219,10 @@ def test_rows_are_split_into_cut_normal_and_hold(tmp_path) -> None:
             assert row["new_vector_sha"] == hashlib.sha256(blob).hexdigest()
             assert np.frombuffer(blob, dtype="<f4") == pytest.approx(remote_vector(text), abs=1e-6)
     last = json.loads(session.lines[-1])
-    assert last == {"complete": True, "candidates": 8, "done": 8, "cut": 4, "normal": 3, "hold": {"far": 1}}
+    assert last == {"complete": True, "candidates": 10, "done": 10, "cut": 5, "normal": 3,
+                    "hold": {"far": 1, "unsplit": 1}}
     done = manifest(tmp_path / "run")
-    assert done["complete"] and done["rows"] == 8
+    assert done["complete"] and done["rows"] == 10
     assert done["rows_sha256"] == hashlib.sha256((tmp_path / "run" / "rows.jsonl").read_bytes()).hexdigest()
 
 
@@ -279,6 +299,14 @@ def test_another_remote_model_stops_before_any_comparison(tmp_path) -> None:
     assert not manifest(tmp_path / "run")["complete"]
 
 
+@pytest.mark.parametrize("limit", [tool.LIMIT - 1, 700, 880])
+def test_a_remote_that_cuts_long_input_stops_before_any_comparison(tmp_path, limit) -> None:
+    path = build(tmp_path / "set", {**short_rows(), **cut_rows(2)})
+    with pytest.raises(tool.StopRunError, match="뒷부분"):
+        Session(path, tmp_path / "run", FakeRemote(limit=limit)).go()
+    assert read_rows(tmp_path / "run") == {}
+
+
 def test_no_short_text_stops_because_the_remote_cannot_be_checked(tmp_path) -> None:
     path = build(tmp_path / "set", cut_rows(1))
     with pytest.raises(tool.StopRunError, match="짧은 글"):
@@ -288,7 +316,7 @@ def test_no_short_text_stops_because_the_remote_cannot_be_checked(tmp_path) -> N
 def test_a_remote_failure_stops_and_the_same_command_resumes(tmp_path) -> None:
     path = build(tmp_path / "set", {**short_rows(5), **cut_rows(4)})
     embed = FakeRemote()
-    embed.fail_after = 5 + 2 * 2 + 1  # 대조군 다섯, 두 행을 끝내고 셋째 행의 앞부분에서 실패
+    embed.fail_after = 5 + 1 + 2 * 2 + 1  # 대조군 다섯, 긴 글 확인 하나, 두 행을 끝내고 셋째 행의 앞부분에서 실패
     with pytest.raises(tool.StopRunError, match="폴백을 쓰지 않고"):
         Session(path, tmp_path / "run", embed).go()
     first = read_rows(tmp_path / "run")
@@ -296,10 +324,41 @@ def test_a_remote_failure_stops_and_the_same_command_resumes(tmp_path) -> None:
 
     again = Session(path, tmp_path / "run")
     assert again.go() is True
-    assert len(again.embed.requests) == 5 + 2 * 2
+    assert len(again.embed.requests) == 5 + 1 + 2 * 2
     rows = read_rows(tmp_path / "run")
     assert len(rows) == 4 and {name: rows[name] for name in first} == first
     assert {row["class"] for row in rows.values()} == {"cut"}
+
+
+@pytest.mark.parametrize(("refusals", "expected"), [(1, "cut"), (100, "hold")])
+def test_a_text_that_the_remote_refuses_does_not_block_the_rest(tmp_path, refusals, expected) -> None:
+    rows = {**short_rows(5), **cut_rows(3)}
+    # 가장 긴 글은 원격 확인에 쓰인다. 거절당하는 글과 겹치지 않게 따로 둔다.
+    longest = document("top", 950)
+    path = build(tmp_path / "set", {**rows, "top": (longest, old_fallback(longest), "p")})
+    embed = FakeRemote()
+    embed.refuse, embed.refusals = "c1", refusals
+    assert Session(path, tmp_path / "run", embed).go() is True
+    found = read_rows(tmp_path / "run")
+    assert found.pop("cut1")["class"] == expected
+    assert {row["class"] for row in found.values()} == {"cut"} and len(found) == 3
+
+
+def test_two_runs_cannot_share_a_folder(tmp_path) -> None:
+    path = build(tmp_path / "set", {**short_rows(5), **cut_rows(1)})
+    first = Session(path, tmp_path / "run")
+    with pytest.raises(tool.StopRunError, match="다른 실행"):
+        Session(path, tmp_path / "run")
+    assert first.go() is True
+
+
+def test_a_database_changed_during_the_run_is_not_complete(tmp_path) -> None:
+    path = build(tmp_path / "set", {**short_rows(5), **cut_rows(1)})
+    session = Session(path, tmp_path / "run")
+    os.utime(path, ns=(1, 1))
+    with pytest.raises(tool.StopRunError, match="바뀌었다"):
+        session.go()
+    assert not manifest(tmp_path / "run")["complete"]
 
 
 def test_a_time_limit_leaves_an_unfinished_run_that_resumes(tmp_path) -> None:
@@ -331,7 +390,7 @@ def test_a_line_cut_by_a_kill_is_done_again(tmp_path) -> None:
     assert rows_path.read_bytes() == whole
 
 
-def test_a_run_folder_is_bound_to_its_database_and_remote(tmp_path) -> None:
+def test_a_run_folder_is_bound_to_its_database_and_remote(tmp_path, monkeypatch) -> None:
     path = build(tmp_path / "set", {**short_rows(5), **cut_rows(1)})
     Session(path, tmp_path / "run").go()
     with pytest.raises(tool.StopRunError, match="새 폴더"):
@@ -339,6 +398,14 @@ def test_a_run_folder_is_bound_to_its_database_and_remote(tmp_path) -> None:
     other = build(tmp_path / "set2", {**short_rows(6), **cut_rows(1)})
     with pytest.raises(tool.StopRunError, match="새 폴더"):
         Session(other, tmp_path / "run")
+    for owner, name, value in [
+        (tool, "LIMIT", 500), (tool, "REMOTE_LIMIT", 4096), (tool, "SAME", 0.9), (tool, "MARGIN", 0.1),
+        (tool, "NEAR", 0.1), (tool, "CONTROL_ROWS", 2), (tool.resilient_embedding, "EMBED_WINDOW_CHARS", 8000),
+        (tool.os.path, "getsize", lambda _path: 1),
+    ]:
+        with monkeypatch.context() as patch, pytest.raises(tool.StopRunError, match="새 폴더"):
+            patch.setattr(owner, name, value)
+            Session(path, tmp_path / "run")
     (tmp_path / "used").mkdir()
     (tmp_path / "used" / "note").write_text("x")
     with pytest.raises(tool.StopRunError, match="비어 있지"):
@@ -349,8 +416,11 @@ def test_a_run_folder_is_bound_to_its_database_and_remote(tmp_path) -> None:
 def test_a_database_in_use_is_refused(tmp_path, suffix) -> None:
     path = build(tmp_path / "set", short_rows(2))
     (path.parent / f"{path.name}{suffix}").write_bytes(b"")
-    with pytest.raises(tool.StopRunError, match="백업"):
-        tool.Source(path, TABLE, DIM)
+    link = tmp_path / "link.db"
+    link.symlink_to(path)
+    for given in (path, link):
+        with pytest.raises(tool.StopRunError, match="백업"):
+            tool.Source(given, TABLE, DIM)
 
 
 def test_a_missing_or_different_vector_table_is_refused(tmp_path) -> None:
@@ -372,7 +442,7 @@ def test_a_bad_answer_stops_the_run(answer) -> None:
     with pytest.raises(tool.StopRunError):
         remote.whole("a")
     with pytest.raises(tool.StopRunError):
-        remote.heads(["a"])
+        remote.parts(["a"])
 
 
 def test_no_text_or_address_reaches_the_output_or_the_run_folder(tmp_path, capfd, caplog) -> None:
@@ -382,7 +452,7 @@ def test_no_text_or_address_reaches_the_output_or_the_run_folder(tmp_path, capfd
     rows["short0"] = (SECRET, remote_vector(SECRET), "p")
     path = build(tmp_path / "set", rows)
     embed = FakeRemote()
-    embed.fail_after = 3
+    embed.fail_after = 4
     session = Session(path, tmp_path / "run", embed)
     with pytest.raises(tool.StopRunError) as caught:
         session.go()
@@ -399,6 +469,8 @@ def test_the_tokenizer_error_does_not_carry_the_text(tmp_path, monkeypatch) -> N
     class Llama:
         def __init__(self, **kwargs):
             assert kwargs["vocab_only"] is True
+            if "broken" in kwargs["model_path"]:
+                raise ValueError(f"Failed to load model from file: {kwargs['model_path']}")
 
         def tokenize(self, text):
             raise RuntimeError(f'Failed to tokenize: text="{text!r}"')
@@ -414,6 +486,11 @@ def test_the_tokenizer_error_does_not_carry_the_text(tmp_path, monkeypatch) -> N
     assert caught.value.__cause__ is None and caught.value.__suppress_context__
     with pytest.raises(tool.StopRunError):
         tool.Tokenizer(str(tmp_path / "none.gguf"))
+    broken = tmp_path / "broken.gguf"
+    broken.write_bytes(b"x")
+    with pytest.raises(tool.StopRunError) as caught:
+        tool.Tokenizer(str(broken))
+    assert "broken" not in str(caught.value) and caught.value.__suppress_context__
 
 
 def _command(tmp_path, monkeypatch, embeds):
@@ -436,7 +513,7 @@ def test_the_command_uses_one_remote_and_never_the_next(tmp_path, monkeypatch, c
     build(tmp_path / "set", {**short_rows(3), **cut_rows(1)})
     first, second = FakeRemote(), FakeRemote()
     argv = _command(tmp_path, monkeypatch, {"http://one/v1": first, "http://two/v1": second})
-    first.fail_after = 4
+    first.fail_after = 5
     assert tool.main(argv) == 1
     assert "폴백을 쓰지 않고" in capsys.readouterr().err
     assert second.requests == []
@@ -448,6 +525,10 @@ def test_the_command_uses_one_remote_and_never_the_next(tmp_path, monkeypatch, c
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["cut"] == 1
     assert second.requests == []
     assert tool.main([*argv, "--remote-index", "2"]) == 1
+
+    asked = len(first.requests)
+    assert tool.main([*argv[:-1], str(tmp_path / "run2"), "--remote-index", "1"]) == 0
+    assert second.requests and len(first.requests) == asked
 
 
 def test_the_command_reports_an_unfinished_run(tmp_path, monkeypatch) -> None:
