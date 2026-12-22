@@ -237,18 +237,18 @@ def _start_incarnation(builder, principal, pack_name) -> dict[str, str]:
 
     빌더는 인자가 없으면 행마다 세대를 새로 읽는다. 그러면 도중에 지워지고 같은 이름으로 다시 만들어진 팩에
     남은 행이 들어간다. 인가와 세대는 한 스냅숏에서 읽는다. 등록되지 않은 팩과 남의 비공개 팩은 같은
-    ``PackNotFoundError``로 끝난다. 단일 SQLite가 아니면 세대가 없으므로 빈 인자를 준다.
+    ``PackNotFoundError``로 끝난다. 호출자가 연 쓰기 단위 안이면 그 연결로 읽는다. 단일 SQLite가 아니거나
+    삭제 저널 표가 없는 파일이면 세대가 없으므로 빈 인자를 준다.
     """
     stores = [builder._neo4j, builder._mongo, builder._sql]
     if not is_single_file(*stores):
         return {}
     shared = builder._sql.shared_file
-    with shared.read_transaction() as snapshot:
+    view = contextlib.nullcontext() if shared.in_unit_of_work else shared.read_transaction()
+    with view as snapshot:
         authorize(builder._sql, principal, pack_name, snapshot=snapshot)
         incarnation = shared.pack_incarnation(pack_name, snapshot=snapshot)
-    if incarnation is None:
-        raise RuntimeError("single SQLite loader requires the supported deletion journal schema")
-    return {"_expected_pack_incarnation": incarnation}
+    return {} if incarnation is None else {"_expected_pack_incarnation": incarnation}
 
 
 class NodeIncrementalResult(tuple):
@@ -3029,8 +3029,8 @@ def _require_bound_principal():
     스크립트)의 책임이다.
 
     반환값은 청크 로더가 `write_gate.authorize` 에 넘길 principal 이다(#205).
-    엣지 로더는 종전대로 문장으로만 부른다. 그쪽 인가는 builder 안에서
-    일어난다. 노드 로더 가운데 `load_nodes_incremental`은 다르다(#377
+    `load_edges`와 `load_nodes`는 단일 SQLite에서 진입할 때 인가하고(#732),
+    그 밖에서는 builder 안에서 행마다 인가한다. 노드 로더 가운데 `load_nodes_incremental`은 다르다(#377
     2라운드, #424): "same" 판정 행이 builder를 거치지 않고 벡터 백엔드와 doc
     삭제에 직접 닿을 수 있어서, 이 반환값을 받아 진입부에서 별도로
     `write_gate.authorize`를 부른다(아래 해당 함수 본문 참고).
@@ -3078,7 +3078,9 @@ def load_nodes(
 ) -> tuple[int, int, int]:
     """노드 적재. id_map에 추가. 반환: (ok, skip, err)
 
-    단일 SQLite에서 도중에 팩이 다시 만들어지면 남은 행은 저장되지 않고 err로 센다(#732)."""
+    단일 SQLite에서 도중에 팩이 다시 만들어지면 남은 행은 저장되지 않고 err로 센다(#732). 문법이나 식별 검증에
+    걸린 행은 그때도 skip이다. 쓸 수 없는 팩이면 첫 행 전에 ``PackNotFoundError``나 ``PackForbiddenError``로
+    끝난다."""
     require_live_data("load_nodes")
     ok = skip = err = 0
     grammar_reasons: Counter = Counter()
@@ -3969,7 +3971,8 @@ def load_edges(
     충돌을 err 로 드러낸다. 이렇게 하지 않으면 두 행이 실행마다 서로를 교체한다.
 
     단일 SQLite에서 도중에 팩이 지워지고 다시 만들어지면 남은 행은 저장되지 않고 err 로 센다(#732).
-    그 행의 키도 `applied` 에 들어간다.
+    그 행의 키도 `applied` 에 들어간다. 쓸 수 없는 팩이면 첫 행 전에 `PackNotFoundError` 나
+    `PackForbiddenError` 로 끝난다.
 
     `counters`는 출력 인자다(`applied`, `reasons`와 같은 관용). 교체한 행 수를
     `counters["replaced"]`에 더한다. 교체 행은 ok 에도 센다(replaced 는 ok 의 부분집합).

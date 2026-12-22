@@ -17,6 +17,7 @@ import pytest
 from opencrab.auth import Principal, create_user, principal_scope
 from opencrab.pack import load as pack_load
 from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, create_pack
+from opencrab.stores.sql_store import shared_write_unit
 from tests.test_single_incremental_load import OTHER, PACK, _Env, _write_jsonl
 
 ENDS = {f"n{i}": ("resource", "Document") for i in range(1, 5)}
@@ -160,9 +161,27 @@ def test_a_missing_pack_and_a_private_pack_of_another_owner_answer_the_same(env,
             getattr(pack_load, loader)(OTHER, path, env.builder, dict(ENDS))
 
 
+def test_an_edge_load_in_an_open_write_unit_uses_that_unit(env):
+    """The caller holds the transaction. No other connection can see its rows."""
+    path = _write_jsonl(env.d / "edges.jsonl", [edge_row(*pair) for pair in EDGES])
+    with principal_scope(env.principal):
+        add_ends(env)
+        with shared_write_unit(env.sql):
+            assert load_edges(env, path) == (3, 0, 0)
+        assert edges(env) == set(EDGES)
+        with pytest.raises(PackNotFoundError), shared_write_unit(env.sql):
+            pack_load.load_edges("absent", path, env.builder, dict(ENDS))
+
+
+def test_a_single_file_without_incarnations_loads_as_before(env, monkeypatch):
+    monkeypatch.setattr(type(env.shared), "pack_incarnation", lambda self, pack_id, *, snapshot=None: None)
+    with principal_scope(env.principal):
+        assert pack_load._start_incarnation(env.builder, env.principal, PACK) == {}
+
+
 @pytest.mark.parametrize("loader", ["load_edges", "load_nodes"])
 def test_a_store_without_incarnations_gets_no_expected_value(tmp_path, monkeypatch, loader):
-    """Five files and PostgreSQL have none. The builder call stays as it was."""
+    """The builder call stays as it was. PostgreSQL takes the same path as five files."""
     env = _Env("five", tmp_path / "five", monkeypatch)
     try:
         with principal_scope(env.principal):
