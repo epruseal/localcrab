@@ -474,6 +474,16 @@ class GraphStore(Protocol):
         """
         ...
 
+    def has_pack_rows(self, pack_id: str) -> bool:
+        """True when a node or an edge carries ``pack_id`` as its own tag.
+
+        The single-id form of ``list_pack_ids``. A creation asks this before
+        it takes an id that has no registry row (#776). It reads the edge tag
+        without a condition on the endpoints, and it finds each tag that a
+        read shows as ``pack_id``.
+        """
+        ...
+
     def count_nodes(self, node_type: str | None = None) -> int:
         """Count nodes, optionally filtered by exact node_type; 0 if empty."""
         ...

@@ -973,7 +973,7 @@ def test_pack_creation_in_single_db_preserves_collision_negotiation(stores):
         sql.close()
 
 
-def test_pack_creation_rejects_pending_deleted_name(stores):
+def test_pack_creation_does_not_use_pending_deleted_name(stores):
     from opencrab.auth import create_user
     from opencrab.pack.ownership import create_pack
 
@@ -986,8 +986,8 @@ def test_pack_creation_rejects_pending_deleted_name(stores):
     conn.execute("INSERT INTO pack_delete_operations VALUES ('op', 'p', 'old', 'pending')")
     conn.commit()
     try:
-        with pytest.raises(RuntimeError, match="pending"):
-            create_pack(sql, owner, "p")
+        # #776: a pending record makes the id taken, like a row of another owner.
+        assert create_pack(sql, owner, "p").startswith("p-")
         assert conn.execute("SELECT count(*) FROM packs WHERE pack_id='p'").fetchone()[0] == 0
     finally:
         sql.close()

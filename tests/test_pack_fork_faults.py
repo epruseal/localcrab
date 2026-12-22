@@ -358,14 +358,10 @@ def test_t56_step11_store_exception_compensates_with_delete(stack, monkeypatch):
     """
     src = _seed_pack(stack, ALICE, "src-t56", node_count=1, with_edge=False, with_source=False)
 
-    real = type(stack["graph"]).export_nodes_scoped
-
-    def _patched(self, pack_ids, limit):
-        if pack_ids == [src]:
-            return real(self, pack_ids, limit)
+    def _broken(self, pack_id):
         raise RuntimeError("injected T56 step11 failure")
 
-    monkeypatch.setattr(type(stack["graph"]), "export_nodes_scoped", _patched, raising=True)
+    monkeypatch.setattr(type(stack["graph"]), "has_pack_rows", _broken, raising=True)
 
     out = _fork(stack, principal=ALICE, src_pack_id=src)
     assert "error" in out, out

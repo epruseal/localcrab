@@ -97,7 +97,9 @@ def _ingest(ctx, principal=ALICE, **kwargs) -> dict[str, Any]:
 def _reserve(*args) -> bool:
     from opencrab.pack.ownership import reserve_exact_pack_id
 
-    return reserve_exact_pack_id(*args)
+    graph = MagicMock()
+    graph.has_pack_rows.return_value = False
+    return reserve_exact_pack_id(*args, graph=graph)
 
 
 def _pack_rows(sql, prefix: str) -> list[tuple[str, str, str]]:
@@ -405,6 +407,7 @@ def _mock_ctx(sql, **overrides):
         "hybrid": MagicMock(), "billing": MagicMock(),
     }
     ctx["neo4j"].available = True
+    ctx["neo4j"].has_pack_rows.return_value = False
     ctx["neo4j"].get_node.return_value = None
     ctx["neo4j"].get_node_by_id.return_value = None
     ctx["neo4j"].get_nodes_by_id.return_value = []

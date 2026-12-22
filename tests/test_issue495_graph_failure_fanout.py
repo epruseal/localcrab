@@ -99,6 +99,9 @@ class _Graph:
         self.edge_result = edge_result
         self.digest_calls = 0
 
+    def has_pack_rows(self, pack_id):
+        return any(row["props"].get("pack_id") == pack_id for row in self.nodes.values())
+
     def get_node(self, node_type, node_id):
         row = self.nodes.get(node_id)
         if row is None or row["node_type"] != node_type:
@@ -440,6 +443,9 @@ def test_t12_pack_create_existing_anchor_other_digest_is_ok_and_untouched(alice_
     existing = {anchor: {"node_type": "Dataset",
                          "props": {"pack_id": slug, "name": "older", "space": "resource"}}}
     graph = _Graph(raise_exc=sqlite3.OperationalError("locked"), existing=existing)
+    # The anchor lands after the reservation. If it is there before, the
+    # creation does not take the slug (#776).
+    graph.has_pack_rows = lambda _pack_id: False
     graph.get_node_digest = _anchor_digest({"graph": graph})
     docs, vec = _Docs(fail_audit=True), _Vec()
     docs.rows[("resource", anchor)] = {"node_type": "Dataset", "properties": {"pack_id": slug, "name": "older"}}
