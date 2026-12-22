@@ -574,20 +574,19 @@ def test_drain_onto_a_dirty_rowid_keeps_it_dirty(store):
 
 
 def test_external_replacement_with_equal_token_count_invalidates(store):
-    """토큰 수가 같으면 평균 레코드가 그대로다. 구조 레코드가 다른 연결의 교체를 드러낸다."""
+    """토큰 수가 같으면 원본 색인의 평균 레코드가 그대로다. 구조 레코드가 교체를 드러낸다."""
     docs, shared, conn = store
     _warm(docs, shared)
-    key = conn.execute(f"SELECT doc_key FROM {nbm.DOCS}").fetchone()[0]
-    count = conn.execute(f"SELECT count(*) FROM {nbm.VINST} WHERE doc={key}").fetchone()[0]
-    before = [tuple(row) for row in _marks(conn, nbm.FTS)]
+    before = [tuple(row) for row in _marks(conn, sfts.FTS)]
     other = sqlite3.connect(shared.db_path)
-    other.execute(f"DELETE FROM {nbm.FTS} WHERE rowid={key}")
-    other.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES ({key}, ?)", (" ".join(["z"] * count),))
+    rowid = other.execute(f"SELECT id FROM {sfts.CONTENT} WHERE c0='warm-source'").fetchone()[0]
+    other.execute(f"DELETE FROM {sfts.FTS} WHERE rowid=?", (rowid,))
+    other.execute(f"INSERT INTO {sfts.FTS}(rowid, source_id, text) VALUES (?, 'warm-source', 'other words')", (rowid,))
     other.commit()
     other.close()
-    after = [tuple(row) for row in _marks(conn, nbm.FTS)]
+    after = [tuple(row) for row in _marks(conn, sfts.FTS)]
     assert after[0] == before[0] and after[1] != before[1]
-    assert guard.load(conn, nbm.FTS) is None
+    assert guard.load(conn, sfts.FTS) is None
 
 
 def test_hidden_orphan_does_not_join_a_later_document(store):
