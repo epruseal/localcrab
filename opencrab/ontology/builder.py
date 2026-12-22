@@ -1276,7 +1276,8 @@ def graph_write_failed(stores: dict[str, Any]) -> bool:
 # equivalent "graph" policy via graph_write_failed()/store_write_succeeded(...,
 # "graph") and are deliberately NOT routed through here (see #163: "전역 기본
 # 의미는 바꾸지 않는다 — 다른 소비자(과금 등)에 영향이 있다"). The two policies
-# are pinned as equivalent by tests/test_store_receipt_callers.py; edit this
+# are pinned as equivalent by tests/test_store_receipt_callers.py. graph.py also
+# marks the tool result as a failure with the same gate (#925). Edit this
 # table only together with a decision about those four call sites.
 REQUIRED_STORES: dict[str, frozenset[str]] = {
     "node": frozenset({"graph"}),

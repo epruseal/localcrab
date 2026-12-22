@@ -28,6 +28,7 @@ from opencrab.stores._single_file import SharedSqliteFile
 from opencrab.stores.local_graph_store import LocalGraphStore
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from opencrab.stores.sql_store import SQLStore
+from opencrab.stores.sqlite_vec_store import SqliteVecStore
 from tests._pack_fixtures import ensure_test_user
 
 pytestmark = pytest.mark.usefixtures("bind_test_principal")
@@ -156,6 +157,18 @@ def _raise(*_args, **_kwargs):
     raise RuntimeError(SECRET)
 
 
+class _Vec:
+    """Vector store double of a separate-file deployment."""
+
+    available = True
+
+    def get_by_id(self, node_id):  # noqa: ARG002
+        return None
+
+    def upsert_texts(self, texts, ids, metadatas):  # noqa: ARG002
+        return ids
+
+
 NODE_KEYS = {"node_id", "space", "node_type", "properties", "receipt_id", "receipt_ts", "stores"}
 EDGE_KEYS = {"from", "relation", "to", "receipt_id", "receipt_ts", "stores"}
 
@@ -227,11 +240,10 @@ class TestGraphFailureIsAnError:
         graph = MagicMock(wraps=env.graph)
         graph.available = False
         env.builder._neo4j = graph
-        # The identity guard refuses before the receipt when it cannot read
-        # the graph. Here the guard passes and the write finds the graph down.
-        with patch("opencrab.ontology.builder.node_identity_conflict", return_value=None):
-            body = _assert_failure(env.call(era, tool, arguments))
+        body = _assert_failure(env.call(era, tool, arguments))
         assert body["stores"]["graph"] == "unavailable"
+        # The cache is invalidated on a failure too: a commit can have landed.
+        env.ctx["hybrid"].invalidate_bm25_cache.assert_called_once_with()
 
     def test_single_file_rollback_of_a_node(self, single_env, era, monkeypatch):
         """In one shared transaction a docs failure rolls the graph back."""
@@ -239,6 +251,19 @@ class TestGraphFailureIsAnError:
         body = _assert_failure(single_env.call(era, "ontology_add_node", NODE_ARGS))
         assert body["stores"]["graph"] == "error: rolled back"
         assert single_env.graph.get_node("Document", "n925") is None
+
+    def test_single_file_embedding_failure_of_a_node(self, single_env, era):
+        """The embedding runs before the shared transaction. Nothing is saved."""
+        shared = single_env.ctx["sql"].shared_file
+        vec = SqliteVecStore(shared.db_path, embedding_function=_raise, dim=4, shared=shared)
+        single_env.builder._vec = vec
+        try:
+            body = _assert_failure(single_env.call(era, "ontology_add_node", NODE_ARGS))
+            assert body["stores"]["graph"] == "error: rolled back"
+            assert body["stores"]["vector"].startswith("error:")
+            assert single_env.graph.get_node("Document", "n925") is None
+        finally:
+            vec.close()
 
     def test_single_file_rollback_of_an_edge(self, single_env, era, monkeypatch):
         single_env.seed_endpoints()
@@ -256,21 +281,38 @@ class TestGraphFailureIsAnError:
 
 @pytest.mark.parametrize("era", ERAS)
 class TestBoundary:
-    def test_optional_store_failure_alone_of_a_node_is_not_an_error(self, env, era, monkeypatch):
+    @pytest.mark.parametrize("leg", ["docs", "audit", "sql", "vector"])
+    def test_optional_store_failure_alone_of_a_node_is_not_an_error(
+        self, env, era, monkeypatch, leg
+    ):
         """Separate files: the node is in the graph, so the write landed. The
-        receipt still reports the docs failure."""
-        monkeypatch.setattr(env.docs, "upsert_node_doc", _raise)
+        receipt still reports the failed store."""
+        env.builder._vec = _Vec()
+        owner, method = {
+            "docs": (env.docs, "upsert_node_doc"),
+            "audit": (env.docs, "log_event"),
+            "sql": (env.ctx["sql"], "register_node"),
+            "vector": (env.builder._vec, "upsert_texts"),
+        }[leg]
+        monkeypatch.setattr(owner, method, _raise)
         body = _assert_success(env.call(era, "ontology_add_node", NODE_ARGS), era)
         assert body["stores"]["graph"] == "ok"
-        assert body["stores"]["docs"] == "error: RuntimeError"
+        assert body["stores"][leg] == "error: RuntimeError"
         assert env.graph.get_node("Document", "n925") is not None
 
-    def test_optional_store_failure_alone_of_an_edge_is_not_an_error(self, env, era, monkeypatch):
+    @pytest.mark.parametrize("leg", ["docs", "sql"])
+    def test_optional_store_failure_alone_of_an_edge_is_not_an_error(
+        self, env, era, monkeypatch, leg
+    ):
         env.seed_endpoints()
-        monkeypatch.setattr(env.ctx["sql"], "register_edge", _raise)
+        owner, method = {
+            "docs": (env.docs, "log_event"),
+            "sql": (env.ctx["sql"], "register_edge"),
+        }[leg]
+        monkeypatch.setattr(owner, method, _raise)
         body = _assert_success(env.call(era, "ontology_add_edge", EDGE_ARGS), era)
         assert body["stores"]["graph"] == "ok"
-        assert body["stores"]["sql"] == "error: RuntimeError"
+        assert body["stores"][leg] == "error: RuntimeError"
         assert env.graph.get_edge("Document", "from925", "cites", "Document", "to925") is not None
 
     def test_node_commit_then_raise_is_not_confirmed(self, env, era, monkeypatch):

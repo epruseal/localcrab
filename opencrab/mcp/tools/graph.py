@@ -32,8 +32,8 @@ _DECODE_ERROR_NOTE = (
 
 
 # #925: OntologyBuilder reports a failed store as a status string and does not
-# raise. tools/call marks a result as a failure only for a top-level "error"
-# key. Thus a receipt without a graph confirmation gets this fixed text. The
+# raise. For these two tools, tools/call reads only a top-level "error" key as
+# a failure. Thus a receipt without a graph confirmation gets this fixed text. The
 # text says "did not confirm": after a commit-then-raise (#495) the row can
 # exist. It never quotes a store status or an exception.
 _GRAPH_WRITE_NOT_CONFIRMED = (
