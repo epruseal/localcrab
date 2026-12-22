@@ -172,8 +172,8 @@ def _save_journal(data_dir: str | os.PathLike[str], pack_name: str, payload: dic
         # "교체됐다"는 디렉터리 메타데이터 자체의 durability(크래시 시 되돌아가지
         # 않는다는 보장)는 POSIX 전용 계약이라 Windows 에서는 이 단계를
         # 건너뛴다 — 그만큼 durability 보장은 약해진다(#327 재리뷰 P1,
-        # id 3948310372). Windows 지원 여부 자체는 #322 에서 미정이며,
-        # 지원이 결정되면 이 자리도 종단 검증 대상이다.
+        # id 3948310372). Windows 는 지원 대상이 아니다(#322). CI 도 Windows 에서
+        # 돌지 않으므로 이 분기는 종단 검증된 적이 없다.
         return
     dir_fd = os.open(str(path.parent), os.O_RDONLY)
     try:

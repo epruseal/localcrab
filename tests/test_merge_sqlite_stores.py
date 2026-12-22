@@ -183,7 +183,7 @@ def source_dir(tmp_path):
     return d
 
 
-def test_plan_only_writes_nothing(source_dir, tmp_path, capsys):
+def test_plan_only_creates_no_output_file(source_dir, tmp_path, capsys):
     out = tmp_path / "merged.db"
     assert merge_mod.main(["--source-dir", str(source_dir), "--out", str(out)]) == 0
     assert not out.exists()

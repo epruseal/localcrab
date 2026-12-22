@@ -170,10 +170,10 @@ by-pack 적재기)는 모두 `opencrab.versions.entry`를 거쳐 하나의 쓰�
 
 ## 변경 통지에 관한 상태
 
-레지스트리가 import 시점 고정이므로 `listChanged` 미선언이 진실한 선언이라는 #243
-결정은 유지된다(docs/mcp-protocol-compat.md 의 범위 밖 절). 목록이 런타임에 변하게
-되면 그때 principal 별 통지 문제와 함께 subscriptions/listen 을 설계하고, 그 전까지
-클라이언트의 신선도 수단은 `tools/list` 의 ttlMs 재조회와 `catalog_version` 비교다.
+도구 목록은 프로세스를 시작할 때 정해지고 실행 중에 바뀌지 않는다. 그래서 목록이 바뀌었다는
+통지(`listChanged`, `subscriptions/listen`)를 만들지 않는다(#255). modern 응답은 `listChanged`를
+싣지 않고 legacy `initialize` 응답은 `false`로 싣는다. 서버를 새로 배포한 뒤 목록이 바뀌었는지는
+클라이언트가 `tools/list`를 ttlMs에 따라 다시 읽거나 `catalog_version`을 비교해 안다.
 
 ## 재현 명령
 

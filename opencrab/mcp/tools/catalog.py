@@ -32,8 +32,7 @@ _NOTE = (
     {
         # Deliberately does NOT contain the substring "pack": the
         # query="pack" ordering snapshot in tests/test_tool_catalog_search.py
-        # pins the match list, and this tool must stay out of it (#135
-        # design v4 [R3-2]).
+        # pins the match list, and this tool must stay out of it (#135).
         "description": (
             "Search the MCP tool catalog by case-insensitive substring over tool names "
             "and descriptions. Returns the current catalog fingerprint and matching "

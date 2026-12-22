@@ -125,7 +125,7 @@ def parse_enabled_versions(raw: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
 
 
 def is_modern_request(method: Any, params: Any) -> bool:
-    """Era rule (#136 design v4 §4.1, spec basic/versioning).
+    """Era rule (#136, spec basic/versioning).
 
     ``server/discover`` is always modern (it only exists in 2026-07-28, and
     stdio probes rely on it reaching the modern path). Otherwise: a dict
