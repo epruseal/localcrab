@@ -391,13 +391,15 @@ def _outrun(path):
 
 
 def _triggers_off_and_on(path):
-    """트리거를 지운 사이의 쓰기는 기록되지 않는다. 같은 정의로 되살려도 옛 지도를 쓰지 않는다."""
+    """트리거를 지운 사이의 쓰기는 기록되지 않는다. 같은 정의로 되살리고 새 기록이 이어져도 옛 지도를 고쳐 쓰지
+    않는다."""
     with _raw(path) as conn:
         for name in changes.TRIGGERS:
             conn.execute(f"DROP TRIGGER {name}")
         conn.execute("UPDATE doc_sources SET metadata = '{\"pack_id\": \"q\"}' WHERE source_id = 'p3'")
         for sql in changes.TRIGGERS.values():
             conn.execute(sql)
+        conn.execute("UPDATE doc_sources SET metadata = '{\"pack_id\": \"q\"}' WHERE source_id = 'p5'")
 
 
 def _fts_only_write(path):
