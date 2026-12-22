@@ -297,7 +297,7 @@ class MoveNodes:
                 "tokens": [(index, term) for index, term in enumerate(terms)]}
 
     def _collect(self, conn, ids, config, sources=(), certificate=None, vacated=()):
-        """색인의 게시물은 ``certificate``가 있으면 문서마다, 없으면 색인을 한 번 훑어 대조한다(#924).
+        """색인의 게시물은 ``certificate``가 없으면 색인을 한 번 훑고, 있으면 싼 쪽으로 대조한다(#924).
 
         ``vacated``는 이 실행이 비운 색인 자리다. 다른 문서가 받지 않았으면 게시물이 없어야 한다.
         """

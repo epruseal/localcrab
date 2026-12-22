@@ -4,8 +4,8 @@
 그래서 두 방법을 둔다.
 
 - `scan_matches`: 고른 문서 전체를 색인을 한 번 훑어 대조한다.
-- `postings_match`: 유효한 인증(`_fts_rowid_guard`)으로 문서마다 대조한다. 색인을 훑지 않으므로
-  쓰기 잠금 안에서 쓴다.
+- `postings_match`: 유효한 인증(`_fts_rowid_guard`)으로 문서마다 대조한다. 쓰기 잠금 안에서 쓴다.
+  대조할 토큰이 색인 크기에 견주어 많으면 한 번 훑는 쪽이 싸므로 그때는 `scan_matches`를 쓴다.
 
 문서마다 대조하는 근거는 다음과 같다. 인증이 유효하고 rowid가 어긋난 집합에 없으면 그 문서의 게시물
 수는 docsize의 토큰 수와 같다. 그 수가 기대 토큰 수 n과 다르면 여분 용어나 빠진 용어가 있다. 같으면
@@ -15,7 +15,7 @@
 두 방법의 답이 다른 상태가 하나 있다. 보호 쓰기를 거치지 않은 쓰기가 한 자리에 게시물을 겹쳐 넣고
 위의 문서만 지워지면, 옛 게시물은 FTS5가 세그먼트를 병합할 때까지 어휘 표에도 보이지 않을 수 있다.
 그동안 만든 인증은 그 자리를 어긋난 집합에 넣지 못한다. 병합 뒤 드러난 여분 용어를 `scan_matches`는
-찾고 `postings_match`는 찾지 못한다. 그래서 이동의 계획, 첫 쓰기 전 확인, 마지막 확인은
+찾고 문서마다 하는 대조는 찾지 못한다. 그래서 이동의 계획, 첫 쓰기 전 확인, 마지막 확인은
 `scan_matches`를 쓴다.
 """
 from __future__ import annotations
@@ -28,11 +28,16 @@ from itertools import groupby
 from operator import itemgetter
 
 from opencrab.stores._fts_rowid_guard import Certificate, size_total
-from opencrab.stores._node_bm25_sqlite import FTS, VINST
+from opencrab.stores._node_bm25_sqlite import FTS, STATS, VINST
 
 # 구문 조회는 용어마다 세그먼트별 읽기 상태를 연다. 메모리는 토큰당 20KB에서 43KB였고, 다시 쓴
 # 문서가 많은 색인에서 컸다(#924 측정).
 PHRASE_MAX_TERMS = 4096
+
+# 문서마다 대조하는 토큰 하나의 시간은 훑는 토큰 몇 개의 시간과 같은가. 훑기는 색인의 토큰 100만 개당
+# 약 0.18초였다. 문서마다 하는 대조는 토큰당 62에서 137마이크로초였고 비율로는 340에서 750이다. 큰
+# 색인에서 비율이 크다(#924 측정). 가운데 값을 쓴다. 이 값은 속도만 바꾸고 답을 바꾸지 않는다.
+SCANNED_PER_CHECKED = 500
 
 
 def scan_matches(conn: sqlite3.Connection, expected: Mapping[int, Sequence[str]]) -> bool:
@@ -52,20 +57,26 @@ def scan_matches(conn: sqlite3.Connection, expected: Mapping[int, Sequence[str]]
 
 def postings_match(conn: sqlite3.Connection, certificate: Certificate,
                    expected: Mapping[int, Sequence[str]]) -> bool:
-    """`scan_matches`와 같은 답을 문서마다 낸다. ``certificate``는 지금 색인에 유효해야 한다.
+    """`scan_matches`와 같은 답을 싼 쪽으로 낸다. ``certificate``는 지금 색인에 유효해야 한다.
 
-    인증이 보증하지 않는 손상된 문서만 모아 한 번 훑는다.
+    인증이 보증하지 않는 손상된 문서가 있으면 어차피 훑어야 하므로 모두 한 번에 훑는다.
     """
-    scan = {}
+    certain = True
     for doc_key, terms in expected.items():
         size = conn.execute(f"SELECT sz FROM main.{FTS}_docsize WHERE id=?", (doc_key,)).fetchone()
         if size is None or doc_key in certificate.dirty:
-            scan[doc_key] = terms
+            certain = False
         elif size_total(size[0]) != len(terms):
             return False
-        elif not _placed(conn, doc_key, terms):
-            return False
-    return scan_matches(conn, scan)
+    if not certain or _scan_is_cheaper(conn, sum(map(len, expected.values()))):
+        return scan_matches(conn, expected)
+    return all(_placed(conn, doc_key, terms) for doc_key, terms in expected.items())
+
+
+def _scan_is_cheaper(conn: sqlite3.Connection, tokens: int) -> bool:
+    """``tokens``개를 문서마다 대조하는 것보다 색인 전체를 훑는 것이 싼지 답한다. 통계 행 하나만 읽는다."""
+    row = conn.execute(f"SELECT total_len FROM main.{STATS} WHERE id=1").fetchone()
+    return row is not None and tokens * SCANNED_PER_CHECKED > row[0]
 
 
 def _placed(conn: sqlite3.Connection, doc_key: int, terms: Sequence[str]) -> bool:

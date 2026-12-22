@@ -19,8 +19,10 @@ _TERMS = ["a", "b", "c", "b", "d", "한글", "한글자", bm25.fts_term("가" * 
 def conn():
     value = sqlite3.connect(":memory:", isolation_level=None)
     for ddl in bm25.ddl_statements():
-        if ddl.startswith("CREATE VIRTUAL TABLE"):
+        if ddl.startswith("CREATE VIRTUAL TABLE") or f" {bm25.STATS} " in ddl:
             value.execute(ddl)
+    # 큰 색인으로 보이게 해 문서마다 대조하게 한다. 싼 쪽을 고르는 시험만 이 값을 바꾼다.
+    value.execute(f"INSERT INTO {bm25.STATS}(id,doc_count,total_len) VALUES (1,0,?)", (1 << 60,))
     yield value
     value.close()
 
@@ -221,3 +223,28 @@ def test_uncertified_rows_are_read_exactly(conn, damage):
         _put(conn, 4, expected)
         conn.execute(f"DELETE FROM {bm25.FTS}_docsize WHERE id=4")
         assert _both(conn, {4: expected}) == (True, 1)
+
+
+@pytest.mark.parametrize("damage", ["none", "extra", "order", "missing"])
+@pytest.mark.parametrize(("beyond", "scans"), [(0, 0), (-1, 1)], ids=["checked", "scanned"])
+def test_the_cheaper_check_is_used_on_each_side_of_the_boundary(conn, damage, beyond, scans):
+    """대조할 토큰의 비용이 색인 크기를 넘을 때만 훑는다. 어느 쪽이든 답은 같다."""
+    texts = {1: ["a", "b", "c"], 2: ["c", "d"], 3: []}
+    for doc_key, terms in texts.items():
+        _put(conn, doc_key, terms)
+    changed = {"none": ["c", "d"], "extra": ["c", "d", "x"], "order": ["d", "c"], "missing": ["c"]}[damage]
+    _put(conn, 2, changed)
+    conn.execute(f"UPDATE {bm25.STATS} SET total_len=?", (5 * postings.SCANNED_PER_CHECKED + beyond,))
+    # 토큰 수가 다르면 어느 쪽도 읽기 전에 답이 난다.
+    assert _both(conn, texts) == (damage == "none", scans if damage in ("none", "order") else 0)
+
+
+@pytest.mark.parametrize("total", [None, 0, 1 << 60])
+def test_a_wrong_index_size_does_not_change_the_answer(conn, total):
+    _put(conn, 1, ["a", "b"])
+    if total is None:
+        conn.execute(f"DELETE FROM {bm25.STATS}")
+    else:
+        conn.execute(f"UPDATE {bm25.STATS} SET total_len=?", (total,))
+    assert _both(conn, {1: ["a", "b"]})[0] is True
+    assert _both(conn, {1: ["b", "a"]})[0] is False

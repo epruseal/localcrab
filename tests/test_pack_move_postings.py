@@ -11,12 +11,20 @@ from opencrab.ontology.builder import OntologyBuilder
 from opencrab.pack.move import MoveConflictError
 from opencrab.pack.ownership import create_pack
 from opencrab.stores import _fts_rowid_guard as guard
+from opencrab.stores import _node_bm25_postings as postings
 from opencrab.stores import _node_bm25_sqlite as bm25
 from tests.test_pack_move import _apply, _plan
 from tests.test_pack_move import env as env  # noqa: F401
 
 _VOCAB_READ = re.compile(rf"FROM\s+(?:main\.)?{bm25.VINST}\s+(?!WHERE term=)", re.IGNORECASE)
 _KINDS = ["extra", "missing", "order", "overlaid"]
+
+
+@pytest.fixture(params=["checked", "scanned"])
+def path(request, monkeypatch):
+    """잠금 안의 대조를 문서마다 하는 쪽과 한 번 훑는 쪽으로 고정한다. 시험 저장소는 작아 그냥 두면 늘 훑는다."""
+    monkeypatch.setattr(postings, "SCANNED_PER_CHECKED", 0 if request.param == "checked" else 1 << 40)
+    return request.param
 
 
 def _terms(conn, doc_key):
@@ -62,7 +70,7 @@ def test_plan_refuses_a_different_index(env, kind):
 
 
 @pytest.mark.parametrize("kind", _KINDS)
-def test_first_batch_refuses_a_later_node_before_any_write(env, kind):
+def test_first_batch_refuses_a_later_node_before_any_write(env, path, kind):
     """앞 배치를 쓰기 전에 뒤 배치 노드의 불일치를 거부한다."""
     plan = _plan(env)
     assert len(plan["batches"]) == 2
@@ -75,7 +83,7 @@ def test_first_batch_refuses_a_later_node_before_any_write(env, kind):
 
 @pytest.mark.parametrize("kind", ["order", "overlaid"])
 @pytest.mark.parametrize("node_id", ["a", "z"])
-def test_change_between_batches_stops_the_next_batch(env, node_id, kind):
+def test_change_between_batches_stops_the_next_batch(env, path, node_id, kind):
     """끝난 노드와 남은 노드 모두 다음 배치가 쓰기 전에 거부한다."""
     plan = _plan(env)
 
@@ -91,7 +99,7 @@ def test_change_between_batches_stops_the_next_batch(env, node_id, kind):
 
 @pytest.mark.parametrize(("kind", "certified"), [
     *((kind, False) for kind in _KINDS), *((kind, True) for kind in _KINDS if kind != "overlaid")])
-def test_wrong_reindex_rolls_back_its_batch(env, monkeypatch, kind, certified):
+def test_wrong_reindex_rolls_back_its_batch(env, path, monkeypatch, kind, certified):
     """길이 열을 그대로 두고 색인만 틀리게 써도 그 배치를 되돌린다. 인증이 유효하게 남아도 같다."""
     original = bm25.reindex_key
 
@@ -183,8 +191,9 @@ def test_apply_leaves_a_sound_index(env):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_replay_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, reverse):
-    """첫 쓰기 전, 마지막 snapshot, 색인 전체 검사가 한 번씩 읽는다."""
+def test_replay_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, monkeypatch, reverse):
+    """첫 쓰기 전, 마지막 snapshot, 색인 전체 검사가 한 번씩 읽는다. 배치의 대조는 문서마다 한다."""
+    monkeypatch.setattr(postings, "SCANNED_PER_CHECKED", 0)
     any_read = re.compile(rf"FROM\s+(?:main\.)?{bm25.VINST}\b(?!\s+WHERE term=)", re.IGNORECASE)
     builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
     with principal_scope(env.principal):
@@ -311,8 +320,8 @@ def test_cli_reports_damage_that_appears_between_batches(tmp_path, monkeypatch, 
     assert state() == before
 
 
-def _vocab_reads(env, tmp_path, tag, ids, *, certified):
-    """노드마다 한 배치로 옮기고 (계획, 적용)의 어휘 전체 읽기 수를 센다."""
+def _vocab_reads(env, tmp_path, tag, ids, *, certified, batches):
+    """``batches``개의 배치로 옮기고 (계획, 적용)의 어휘 전체 읽기 수를 센다."""
     with env.shared.unit_of_work() as conn:
         guard.acquire(conn, bm25.FTS, f"main.{bm25.VINST}")
         if not certified:
@@ -320,22 +329,25 @@ def _vocab_reads(env, tmp_path, tag, ids, *, certified):
     seen, counts = [], []
     env.conn.set_trace_callback(seen.append)
     try:
-        plan = env.mover.plan("alpha", "destination-long", node_ids=ids, batch_rows=1)
+        plan = env.mover.plan("alpha", "destination-long", node_ids=ids, batch_rows=1 if batches > 1 else 1000)
         counts.append(sum(1 for sql in seen if _VOCAB_READ.search(sql)))
         seen.clear()
         result = env.mover.apply(plan, manifest=tmp_path / f"{tag}.json", backup_to=env.backup)
         counts.append(sum(1 for sql in seen if _VOCAB_READ.search(sql)))
     finally:
         env.conn.set_trace_callback(None)
-    assert result["verified"] and result["batches"]["count"] == len(ids)
+    assert result["verified"] and result["batches"]["count"] == batches
     return counts
 
 
 @pytest.mark.parametrize(("words", "distinct"), [(5, 5), (9000, 9000), (9000, 3000)],
                          ids=["short", "long", "long_without_a_unique_term"])
 @pytest.mark.parametrize("certified", [True, False])
-def test_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, words, distinct, certified):
-    """계획, 첫 쓰기 전, 마지막 snapshot이 한 번씩 읽는다. 인증이 없으면 첫 배치가 한 번 더 읽어 만든다."""
+def test_vocabulary_reads_do_not_grow_with_the_nodes(env, path, tmp_path, words, distinct, certified):
+    """계획, 첫 쓰기 전, 마지막 snapshot이 한 번씩 읽는다. 인증이 없으면 첫 배치가 한 번 더 읽어 만든다.
+
+    한 번 훑는 쪽이 싼 색인에서는 배치마다 쓰기 앞뒤로 두 번 더 읽는다. 노드 수에는 따르지 않는다.
+    """
     builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
     few, many = ["n0"], ["n1", "n2", "n3", "n4"]
     with principal_scope(env.principal):
@@ -344,6 +356,11 @@ def test_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, words, disti
             builder.add_node("resource", "Document", node, {"title": text}, pack_id="alpha")
     lengths = [row[0] for row in env.conn.execute(f"SELECT dl FROM {bm25.DOCS} WHERE node_id LIKE 'n_'")]
     assert len(lengths) == 5 and all((length > 4096) is (words > 4096) for length in lengths)
-    want = [1, 2 if certified else 3]
-    assert _vocab_reads(env, tmp_path, "few", few, certified=certified) == want
-    assert _vocab_reads(env, tmp_path, "many", many, certified=certified) == want
+    fixed = 2 if certified else 3
+    if path == "checked":
+        # 배치도 노드만큼 늘린다. 배치의 대조는 색인을 훑지 않는다.
+        want, few_batches, many_batches = [1, fixed], len(few), len(many)
+    else:
+        want, few_batches, many_batches = [1, fixed + 2], 1, 1
+    assert _vocab_reads(env, tmp_path, "few", few, certified=certified, batches=few_batches) == want
+    assert _vocab_reads(env, tmp_path, "many", many, certified=certified, batches=many_batches) == want
