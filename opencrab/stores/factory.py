@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from opencrab.stores._legacy_data import (
     legacy_data_present,
-    refuse_missing_store_files,
+    refuse_empty_store_files,
     refuse_unmigrated_data,
     warn_unread_json_documents,
 )
@@ -185,15 +185,16 @@ def make_graph_store(settings: Settings) -> Any:
     """Return PGGraphStore (pg) or LocalGraphStore (local).
 
     서버의 시작 경로는 모두 이 함수를 지난다. 그래서 지운 백엔드의 데이터만 남은 폴더를
-    여기서 거부한다(#773). 단일 파일 root는 병합기가 옛 폴더를 이미 거부하므로 검사하지 않는다.
+    여기서 거부한다(#773).
     """
     if getattr(settings, "single_sqlite_file", ""):
         from opencrab.stores.local_graph_store import LocalGraphStore
 
         path = _single_mode_checks(settings)
+        refuse_empty_store_files(settings)
         with _reserved_single_file(path) as shared:
             return _build_on_single_file(shared, lambda: LocalGraphStore(db_path=path, shared=shared))
-    refuse_missing_store_files(settings)
+    refuse_empty_store_files(settings)
     if settings.storage_mode == "pg":
         from opencrab.stores.pg_graph_store import PGGraphStore
 

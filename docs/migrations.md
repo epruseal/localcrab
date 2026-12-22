@@ -192,11 +192,13 @@ python scripts/migrate_sqlite_to_pg.py --only doc,sql,vector --verify
 | Chroma HTTP의 1024차원 벡터 | 가능 | 옛 `migrate_to_local.py`로 로컬 Chroma에 옮긴 뒤 [6절](#6-chroma에서-sqlite-vec로) |
 | Chroma의 384차원 벡터(`EMBEDDING_BACKEND=local`) | 불가 | 원본 자료를 다시 적재해 새로 임베딩한다 |
 | Neo4j 그래프 | 불가 | 옛 도구도 그래프 적용을 `graph apply is fixture-only`로 거부한다. 원본 자료를 다시 적재한다 |
-| Kuzu 그래프(`graph.kuzu`) | 불가 | 원본 자료를 다시 적재한다. `kuzu` 모드의 문서, SQL, 벡터는 이미 로컬 SQLite에 있다 |
+| Kuzu 그래프(`graph.kuzu`) | 불가 | 원본 자료를 다시 적재한다. `kuzu` 모드의 문서와 SQL 표는 이미 로컬 SQLite에 있다. 벡터는 `VECTOR_BACKEND=chroma`나 `EMBEDDING_BACKEND=local`을 쓰지 않았으면 로컬 `vectors.db`에 있고, 썼으면 로컬 `chroma/`에 있다. 1024차원이면 [6절](#6-chroma에서-sqlite-vec로)로 옮기고 384차원이면 다시 임베딩한다 |
 
 그래프를 원본 자료로 다시 만들 수 없는 배포는 2.0.0으로 올리지 않는다. 옛 버전에 머문다.
 
 ### 절차
+
+이 절차는 `docker` 모드에서 옮기는 것이다. `kuzu` 모드는 위 표대로 벡터만 확인하고 그래프를 다시 적재한다.
 
 이 절차는 외부 서비스를 모두 띄운 합성 데이터로 끝까지 돌리지 못했다. 명령과 인자는 옛 코드의 `--help`와 소스로 대조했다. 운영에 적용하기 전에 사본으로 한 번 돌린다.
 
@@ -212,7 +214,7 @@ python3 -m venv <옛 venv>
 cd <옛 코드 경로>
 export LOCALCRAB_ENV_FILE=/dev/null
 export LOCAL_DATA_DIR=<새 데이터 디렉터리>
-<옛 venv>/bin/python scripts/migrate_to_local.py --dry-run
+<옛 venv>/bin/python scripts/migrate_to_local.py --dry-run --chroma-collection opencrab_vectors_kure
 <옛 venv>/bin/python scripts/migrate_to_local.py --skip-graph --chroma-collection opencrab_vectors_kure
 <옛 venv>/bin/python scripts/migrate_chroma_to_sqlite_vec.py --dry-run
 <옛 venv>/bin/python scripts/migrate_chroma_to_sqlite_vec.py
@@ -221,9 +223,9 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
   - `<옛 코드 경로>`에 `.env`가 없는지 확인한다. 접속 인자는 `--mongo-uri`, `--mongo-db`, `--chroma-host`, `--chroma-port`, `--pg-url`, `--neo4j-uri`, `--neo4j-user`, `--neo4j-pass`다. 이 도구는 접속 정보를 설정에서 읽지 않으므로 비밀번호가 실행하는 동안 프로세스 목록에 보인다. 다른 사용자가 없는 장치에서만 돌린다.
   - `--chroma-collection`은 1024차원 컬렉션 이름이다. `EMBED_COLLECTION`을 바꿔 썼으면 그 이름을 주고 두 스크립트에 같은 `EMBED_COLLECTION`을 설정한다. 벡터가 384차원이면 `--skip-vectors`를 주고 벡터 스크립트는 돌리지 않는다.
   - 그래프는 2.0.0 코드로 새 데이터 디렉터리에 원본 자료를 다시 적재해 만든다. 같은 적재가 문서와 벡터도 쓴다. 모든 자료를 다시 적재할 수 있으면 옛 도구를 쓰지 않고 적재만 해도 된다. 그때는 사용자와 토큰, 팩 등록부를 새로 만든다.
-- 검증: `migrate_to_local.py`가 끝에 저장소별 원본과 대상 건수를 보인다. 문서, SQL, 벡터의 두 건수가 같아야 한다. 그래프는 다시 적재한 뒤 `opencrab status`와 읽기 검증 도구로 팩 목록을 옛 목록과 대조한다. **새 버전의 시작 검사는 새 저장소가 완전히 빈 경우만 잡는다. 일부만 옮긴 상태는 이 대조로만 찾는다.**
+- 검증: `migrate_to_local.py`가 끝에 저장소별 원본과 대상 건수를 보인다. 문서, SQL, 벡터의 두 건수가 같아야 한다. 그래프는 다시 적재한 도구가 보고한 팩별 노드와 엣지 건수를 옛 저장소의 건수나 원본 자료의 건수와 대조한다. 읽기 검증 도구(`scripts/check_read_endpoints.py`)는 팩 id만 비교하고 그 목록은 등록부에서 나오므로, 팩 안의 노드나 엣지가 빠진 것은 찾지 못한다. **새 버전의 시작 검사는 새 저장소가 완전히 빈 경우만 잡는다. 일부만 옮긴 상태는 이 대조로만 찾는다.**
 - 롤백: 원본 서비스의 데이터는 바뀌지 않는다. 옛 코드와 옛 설정으로 돌아간다.
-- PostgreSQL로 가려면 이 절차로 SQLite 저장소를 만든 뒤 [7절](#7-sqlite에서-postgresql로)의 문서와 벡터 이관(`--only doc,vector`)을 돌리고 그래프는 `STORAGE_MODE=pg`에서 다시 적재한다. SQL 표는 옛 docker 모드가 이미 같은 PostgreSQL에 두었다.
+- PostgreSQL로 가려면 이 절차로 SQLite 저장소를 만든 뒤 [7절](#7-sqlite에서-postgresql로)의 문서와 벡터 이관(`--only doc,vector`)을 돌리고 그래프는 `STORAGE_MODE=pg`에서 다시 적재한다. SQL 표는 옛 `docker` 모드가 이미 같은 PostgreSQL에 두었다. `kuzu` 모드의 SQL 표는 로컬 SQLite에 있으므로 7절에서 함께 옮긴다.
 
 ### 시작할 때 거부되는 경우
 

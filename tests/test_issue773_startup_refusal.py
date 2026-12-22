@@ -63,6 +63,7 @@ def test_unmigrated_kuzu_data_stops_every_server(tmp_path, entry) -> None:
     # rich 콘솔은 긴 줄을 접으므로 공백을 하나로 줄여 비교한다.
     assert "docs/migrations.md section 8" in " ".join(done.stderr.split())
     assert old.read_bytes() == b"kuzu"
+    assert list((tmp_path / "data").iterdir()) == [old]
 
 
 @pytest.mark.parametrize("entry", ["init", "stdio", "module"])
@@ -77,3 +78,26 @@ def test_unmigrated_kuzu_data_is_reported_before_the_user_setup(tmp_path, entry)
     assert "opencrab init" not in " ".join(done.stderr.split())
     assert list((tmp_path / "data").iterdir()) == [old]
     assert not (tmp_path / ".env").exists()
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["new_env", "forced_env"])
+def test_init_checks_the_folder_that_the_new_env_file_names(tmp_path, force) -> None:
+    """init은 새 .env가 가리키는 폴더에 사용자를 만든다. 지금 설정의 폴더만 보면 그 폴더의 옛 데이터를 놓친다."""
+    planned, current = tmp_path / "planned", tmp_path / "data"
+    planned.mkdir()
+    current.mkdir()
+    (planned / "graph.kuzu").write_bytes(b"kuzu")
+    (tmp_path / ".env.example").write_text(f"LOCAL_DATA_DIR={planned}\n", encoding="utf-8")
+    if force:
+        (tmp_path / ".env").write_text(f"LOCAL_DATA_DIR={current}\n", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "PYTHONPATH": os.path.dirname(os.path.dirname(os.path.abspath(__file__)))}
+    done = subprocess.run(
+        [*_CLI, "init", *(["--force"] if force else [])], cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
+    )
+    assert done.returncode == 1
+    assert "docs/migrations.md section 8" in " ".join(done.stderr.split())
+    assert [p.name for p in planned.iterdir()] == ["graph.kuzu"]
+    assert list(current.iterdir()) == []
+    assert (tmp_path / ".env").exists() is force
+    if force:
+        assert (tmp_path / ".env").read_text(encoding="utf-8") == f"LOCAL_DATA_DIR={current}\n"

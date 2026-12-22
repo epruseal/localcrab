@@ -253,12 +253,14 @@ def test_upsert_throughput_1k(tmp_path):
 
 
 def test_list_nodes_performance_1k(scaled_stores):
-    """1k 노드 환경에서 list_nodes(50000) 벽시계 최솟값이 200ms 이내."""
+    """1k 노드 환경에서 list_nodes(50000)의 CPU 와 벽시계 최솟값이 각각 200ms 이내."""
     store = scaled_stores[SMALL_N]
 
     result, wall = _min_of(lambda: store.list_nodes(limit=50000), time.perf_counter)
+    _, cpu = _min_of(lambda: store.list_nodes(limit=50000), time.process_time)
 
     assert len(result) == SMALL_N
+    assert cpu < LIST_1K_CPU_BUDGET_S, f"list_nodes(1k) used {cpu:.3f}s CPU, budget {LIST_1K_CPU_BUDGET_S}s"
     assert wall < LIST_1K_WALL_MAX_S, (
         f"list_nodes(1k) took {wall:.3f}s, expected < {LIST_1K_WALL_MAX_S}s"
     )

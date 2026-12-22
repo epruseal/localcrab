@@ -1167,7 +1167,7 @@ async def _startup_registry_check(app: FastAPI) -> Any:
     """
     from opencrab.config import get_settings
     from opencrab.pack.read_scope import assert_registry_covers_graph
-    from opencrab.stores.factory import make_graph_store, make_sql_store
+    from opencrab.stores.factory import make_graph_store, make_sql_store, refuse_unmigrated_setup
 
     cfg = get_settings()
     async with mcp_shutdown_scope():
@@ -1178,6 +1178,7 @@ async def _startup_registry_check(app: FastAPI) -> Any:
         try:
             # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
             with db_errors.reraise_redacted(logger, "MCP HTTP startup registry check failed"):
+                refuse_unmigrated_setup(cfg)  # 거부할 폴더에 SQL 파일을 만들지 않는다(#773).
                 startup_sql = make_sql_store(cfg)
                 startup_graph = make_graph_store(cfg)
                 assert_registry_covers_graph(startup_sql, startup_graph)

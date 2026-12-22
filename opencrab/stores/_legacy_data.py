@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -36,10 +38,35 @@ def legacy_data_present(settings: Settings) -> bool:
     return os.path.lexists(os.path.join(settings.local_data_dir, "graph.kuzu"))
 
 
-def refuse_missing_store_files(settings: Settings) -> None:
-    """옛 데이터의 자리를 이을 SQLite 파일이 아직 없으면 거부한다. 빈 파일을 만들기 전에 부른다."""
+def _known_empty(path: str, table: str) -> bool:
+    """SQLite 파일이 없거나 ``table``에 행이 없으면 참이다. 파일을 만들거나 고치지 않는다.
+
+    읽지 못한 파일은 비었다고 하지 않는다. 저장소를 여는 쪽이 그 오류를 낸다.
+    """
+    if not os.path.lexists(path):
+        return True
+    # 쓰는 프로세스가 없으면 -wal이 없다. 그때 immutable로 열어야 읽기만 해도 생기는 -shm이 남지 않는다.
+    mode = "mode=ro" if os.path.lexists(path + "-wal") else "immutable=1"
+    try:
+        conn = sqlite3.connect(f"{Path(path).absolute().as_uri()}?{mode}", uri=True)
+        try:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone() is None:
+                return True
+            return conn.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone() is None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def refuse_empty_store_files(settings: Settings) -> None:
+    """옛 데이터의 자리를 이을 SQLite 파일이 없거나 비었으면 거부한다. 저장소를 열기 전에 부른다.
+
+    저장소를 여는 것만으로 쓰기 잠금 파일과 빈 표가 생기므로 파일을 읽기만 해서 먼저 가린다.
+    """
     if legacy_data_present(settings) and settings.is_local:
-        if not os.path.lexists(os.path.join(settings.local_data_dir, "graph.db")):
+        path = settings.single_sqlite_file or os.path.join(settings.local_data_dir, "graph.db")
+        if _known_empty(path, "graph_nodes"):
             raise _refusal("a Kuzu graph (graph.kuzu)", "graph")
 
 

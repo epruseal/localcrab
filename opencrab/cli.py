@@ -18,6 +18,7 @@ import json
 import logging
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -227,15 +228,6 @@ def init(force: bool) -> None:
             "input.[/red]"
         )
         raise SystemExit(1)
-    # 캐시된 설정을 .env가 생기기 전에 굳히지 않으려고 새로 읽는다(_single_mode_requested와 같은 이유).
-    from opencrab.config import Settings
-    from opencrab.stores.factory import refuse_unmigrated_setup
-
-    try:
-        refuse_unmigrated_setup(Settings())
-    except RuntimeError as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        raise SystemExit(1) from exc
     here = Path.cwd()
     src = here / ".env.example"
     dst = here / ".env"
@@ -244,6 +236,14 @@ def init(force: bool) -> None:
     if not src.exists():
         pkg_dir = Path(__file__).parent.parent
         src = pkg_dir / ".env.example"
+
+    from opencrab.stores.factory import refuse_unmigrated_setup
+
+    try:
+        refuse_unmigrated_setup(_settings_after_init(dst, src, force))
+    except RuntimeError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise SystemExit(1) from exc
 
     if dst.exists() and not force:
         console.print(
@@ -271,6 +271,25 @@ def init(force: bool) -> None:
     )
 
     _bootstrap_local_user()
+
+
+def _settings_after_init(dst: Path, src: Path, force: bool) -> Any:
+    """init이 끝난 뒤의 설정을 .env를 쓰지 않고 구한다.
+
+    init은 새 .env가 가리키는 폴더에 사용자를 만든다. 지금 설정으로 검사하면 그 폴더의 옛 데이터를 놓친다.
+    캐시된 설정을 굳히지 않으려고 새로 읽는다(_single_mode_requested와 같은 이유).
+    """
+    from opencrab.config import Settings, _default_env_files
+
+    if dst.exists() and not force:
+        return Settings()
+    with tempfile.TemporaryDirectory() as folder:
+        planned = Path(folder, ".env")
+        if src.exists():
+            shutil.copy(src, planned)
+        else:
+            _write_default_env(planned)
+        return Settings(_env_file=(*_default_env_files()[:-1], str(planned)))
 
 
 def _bootstrap_local_user() -> None:

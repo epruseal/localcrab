@@ -2598,3 +2598,24 @@ def test_readonly_error_is_propagated_without_retry_unless_rollback(tmp_path, mo
         _single_file.reject_unmanaged_single_file(str(path))
     assert info.value.sqlite_errorcode == sqlite3.SQLITE_READONLY_ROLLBACK
     assert len(shim.calls) == 1, shim.calls
+
+
+def test_kuzu_data_added_to_an_empty_single_root_refuses_to_start(tmp_path, monkeypatch):
+    """병합기는 게시할 때의 폴더만 본다. 게시한 뒤 옛 데이터를 가져다 놓은 빈 root도 거부한다(#773)."""
+    from opencrab.config import Settings
+    from opencrab.stores import factory
+    from opencrab.stores._legacy_data import UnmigratedDataError
+
+    root = _authorized_root(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
+    settings = Settings(
+        STORAGE_MODE="local", LOCAL_DATA_DIR=str(root), SINGLE_SQLITE_FILE=str(root / "single.db"), EMBED_DIM=_DIM,
+    )
+    (root / "graph.kuzu").write_bytes(b"kuzu")
+    factory.make_graph_store(settings).close()  # 노드가 있으면 옛 데이터가 남아 있어도 시작한다.
+    conn = sqlite3.connect(root / "single.db")
+    conn.execute("DELETE FROM graph_nodes")
+    conn.commit()
+    conn.close()
+    with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 8"):
+        factory.make_graph_store(settings)
