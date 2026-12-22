@@ -50,6 +50,8 @@ def _corrupt_node(graph, node_id):
 def _corrupt_edge(graph, from_id):
     # Malformed JSON: an edge with no pack_id of its own still passes the
     # edge predicate (NULL pack_id is admitted), so it reaches the tool.
+    # The issue #822 expression index refuses malformed JSON.
+    graph._conn.execute("DROP INDEX IF EXISTS idx_edges_pack")
     graph._conn.execute(
         "UPDATE graph_edges SET properties = '{' WHERE from_id = ?", (from_id,)
     )

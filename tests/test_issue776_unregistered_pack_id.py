@@ -413,6 +413,8 @@ def test_has_pack_rows_skips_a_malformed_row(tmp_path):
         store.upsert_node("Item", "b", {})
         store.upsert_edge("Item", "a", "touches", "Item", "b", {})
         store.upsert_edge("Item", "b", "touches", "Item", "a", {"pack_id": "p"})
+        # #822: the edge pack index rejects malformed JSON. Such a row exists only in a DB without it.
+        store._conn.execute("DROP INDEX idx_edges_pack")
         store._conn.execute("UPDATE graph_edges SET properties = '{bad' WHERE from_id = 'a'")
         store._conn.commit()
         assert store.has_pack_rows("p") is True

@@ -121,6 +121,11 @@ ENV_CONTRACT: dict[str, str] = {
     # `grep -rln "stores[.]backup" opencrab/mcp opencrab/services opencrab/ontology`
     # 무매치).
     "OPENCRAB_BACKUP_LOCK_TIMEOUT": "튜너블, serve 비도달",
+    # #822: SQLite가 정렬 파일을 둘 폴더로 읽는 표준 이름이다. local_graph_store.py는 그 폴더에
+    # 쓸 수 있는지만 보고, 어디에도 쓸 수 없으면 엣지 팩 색인을 만들지 않는다. 저장 위치와 조회
+    # 결과는 바뀌지 않는다. 그래프 쓰기 도구가 이 경로를 타므로 serve 도달 경로다.
+    "SQLITE_TMPDIR": "튜너블",
+    "TMPDIR": "튜너블",
     # --- 간접 접근(auth.py 튜플 순회, AST 정적 해석 불가 -- INDIRECT_ENV_ACCESS 참조) ---
     "OPENCRAB_API_KEY": "기동 거부",
     "LOCALCRAB_MCP_TOKEN": "기동 거부",

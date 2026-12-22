@@ -53,6 +53,15 @@ from opencrab.stores._sqlite_base import _SqliteConnMixin
 
 logger = logging.getLogger(__name__)
 
+
+def _sort_file_dir_writable() -> bool:
+    """SQLite가 색인 정렬 파일을 둘 폴더가 있는가(#822). 순서는 ``os_unix.c``의 ``unixTempFileDir``다."""
+    if os.name != "posix":
+        return True
+    candidates = (os.environ.get("SQLITE_TMPDIR"), os.environ.get("TMPDIR"), "/var/tmp", "/usr/tmp", "/tmp", ".")
+    return any(path and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK) for path in candidates)
+
+
 # #822: SQLite가 ``sqlite_master``에 두는 엣지 팩 색인의 원문. JSON 경로는 대소문자와 공백을
 # 구분하므로 다듬지 않고 그대로 비교한다.
 _EDGE_PACK_INDEX_SQL = SQLITE.render_index(EDGE_PACK_INDEX).replace("IF NOT EXISTS ", "")
@@ -354,6 +363,59 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
         except Exception as exc:
             self._schema_state = "partial_or_unknown"
             logger.warning("LocalGraphStore init failed: %s", exc)
+
+    # 엣지 팩 색인을 만들지 못했으면 참이다(#822). 새 객체는 다시 시도한다. 색인을 보았다는 사실은
+    # 기억하지 않는다. 같은 작업 단위에서 만든 색인은 그 단위와 함께 되돌려질 수 있다.
+    _edge_pack_index_failed = False
+
+    def _run_mutation_tx(self, callback: Callable[[GraphTx], Any]) -> Any:
+        """그래프 변경 하나를 실행한다. 엣지 팩 색인이 없으면 같은 쓰기 트랜잭션에서 먼저 만든다(#822).
+
+        이 트랜잭션은 이미 쓰기 잠금을 쥐므로 생성에 따로 잠금이 필요 없다. 읽기만 하는 프로세스는 이
+        DDL을 실행하지 않는다.
+        """
+        def body(tx: GraphTx) -> Any:
+            if not self._edge_pack_index_failed:
+                self._ensure_edge_pack_index(self._conn)
+            return callback(tx)
+
+        return super()._run_mutation_tx(body)
+
+    def _ensure_edge_pack_index(self, conn: sqlite3.Connection) -> None:
+        """열린 쓰기 트랜잭션에서 엣지 팩 색인이 없으면 만든다. 표 크기에 비례하는 시간이 한 번 든다.
+
+        실패는 저장점까지만 되돌리고 호출자의 쓰기를 잇는다. 색인이 없어도 조회 결과는 같다. 손상 JSON
+        행이 있으면 SQLite가 표현식 색인을 만들지 못한다. 입출력 오류나 중단처럼 SQLite가 트랜잭션 전체를
+        되돌린 실패는 호출자의 쓰기 실패로 올린다. 어느 쪽이든 이 객체의 다음 쓰기는 다시 시도하지 않는다.
+        정렬 파일을 둘 폴더가 없으면 큰 표에서 그런 실패가 나므로 아예 시도하지 않는다.
+
+        단일 SQLite에서는 ``schema_version``이 바뀌어 FTS rowid 보호의 인증이 무효가 된다(#918). 다음 FTS
+        쓰기가 색인마다 한 번 전체를 읽어 인증을 다시 만든다.
+        """
+        if self._schema_state != "target":
+            return
+        if conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type='index' AND name=?", (EDGE_PACK_INDEX.name,)
+        ).fetchone() is not None:
+            return
+        if not _sort_file_dir_writable():
+            self._edge_pack_index_failed = True
+            logger.warning("edge pack index not built (no writable temporary directory); pack edge reads scan the table")
+            return
+        conn.execute("SAVEPOINT edge_pack_index")
+        try:
+            conn.execute(SQLITE.render_index(EDGE_PACK_INDEX))
+        except Exception as exc:
+            self._edge_pack_index_failed = True
+            logger.warning(
+                "edge pack index not built (exception=%s); pack edge reads scan the table", type(exc).__name__
+            )
+            if not conn.in_transaction:
+                raise
+            conn.execute("ROLLBACK TO SAVEPOINT edge_pack_index")
+            conn.execute("RELEASE SAVEPOINT edge_pack_index")
+            return
+        conn.execute("RELEASE SAVEPOINT edge_pack_index")
 
     def _classify_schema(self, conn: sqlite3.Connection) -> str:
         all_objects = conn.execute(

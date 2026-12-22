@@ -1,7 +1,7 @@
-"""#822 1단계: 스키마 판정이 엣지 팩 색인 ``idx_edges_pack``을 받아들인다.
+"""#822: 스키마 판정이 엣지 팩 색인 ``idx_edges_pack``을 받아들인다.
 
-이 코드는 색인을 만들지 않는다. 색인이 있는 DB와 없는 DB를 모두 쓸 수 있고, 모르는 다섯째 색인은
-전처럼 거부하는지 본다.
+색인이 있는 DB와 없는 DB를 모두 쓸 수 있고, 모르는 다섯째 색인은 거부하는지 본다. 색인을 만드는
+동작은 ``test_issue822_edge_pack_index_build.py``가 본다.
 """
 
 from __future__ import annotations
@@ -98,7 +98,7 @@ def test_sqlite_schema_classification(tmp_path, statements, expected):
 
 
 @pytest.mark.parametrize("indexed", [False, True])
-def test_sqlite_reopened_store_writes_and_leaves_the_indexes_alone(tmp_path, indexed):
+def test_sqlite_reopened_store_writes_with_and_without_the_index(tmp_path, indexed):
     path = str(tmp_path / "graph.db")
     LocalGraphStore(path).close()
     if indexed:
@@ -108,9 +108,9 @@ def test_sqlite_reopened_store_writes_and_leaves_the_indexes_alone(tmp_path, ind
     store = LocalGraphStore(path)
     try:
         assert store.schema_state == "target"
+        assert _has_index(store._conn) == indexed
         _write_two_nodes_and_an_edge(store)
         assert store.count_exported_edges_scoped(["p"]) == 1
-        assert _has_index(store._conn) == indexed
     finally:
         store.close()
 

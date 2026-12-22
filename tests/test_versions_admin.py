@@ -6,6 +6,7 @@ PostgreSQL 항목(I-T17 전부, I-T16과 I-T19와 I-T25의 PostgreSQL 부분)은
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -1002,6 +1003,14 @@ def test_it16_it19_old_code_after_install_and_after_restore(world, tmp_path, old
     assert rc == 0, out
     assert "S2b" not in out
     assert world.scalar("SELECT count(*) FROM sqlite_master WHERE name = 'record_clock'") == 0
+    # #822: 백업에 든 엣지 팩 색인도 옛 코드를 막는다. 문서의 되돌리기 문장을 실행하면 쓴다.
+    indexed = _old(old_tree, world, tmp_path, "load", pack, "old-with-index")
+    assert not _old_ok(indexed), (indexed.stdout, indexed.stderr)
+    assert "single SQLite graph schema is unavailable" in indexed.stdout + indexed.stderr
+    drop = "DROP INDEX IF EXISTS idx_edges_pack;"
+    assert drop in (_REPO / "docs" / "migrations.md").read_text(encoding="utf-8").splitlines()
+    with contextlib.closing(sqlite3.connect(world.db)) as conn:
+        conn.execute(drop)
     accepted = _old(old_tree, world, tmp_path, "load", pack, "old-after-restore")
     assert _old_ok(accepted), (accepted.stdout, accepted.stderr)
     assert world.scalar("SELECT count(*) FROM graph_nodes WHERE node_id = 'old-after-restore'") == 1

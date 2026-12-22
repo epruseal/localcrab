@@ -125,8 +125,10 @@ stdio 분기, `opencrab.mcp.server.main`, HTTP lifespan)는 이 예외로 기동
 
 그래프 스키마 판정은 필수 보조 색인 네 개에 엣지 팩 색인 `idx_edges_pack`이 더 있어도 최신으로
 본다(#822). 이름과 정의가 정확히 같은 색인만 받고, 그 이름의 다른 정의나 모르는 색인이 있으면
-쓰기를 거부한다. 이 코드는 그 색인을 만들지 않는다. 색인을 만드는 코드로 올리기 전에 저장소를 여는 모든 프로세스가
-이 판정을 갖춰야 한다. 재현 명령: `pytest tests/test_issue822_edge_pack_index.py`.
+쓰기를 거부한다. SQLite 저장소는 첫 그래프 변경이 자기 쓰기 트랜잭션 안에서 이 색인을 만든다.
+생성자와 읽기는 만들지 않는다. PostgreSQL 저장소는 색인을 받기만 하고 만들지 않는다. 되돌리는
+절차는 [이관 문서 13절](migrations.md#13-엣지-팩-색인과-옛-코드로-되돌리기)에 있다. 재현 명령:
+`pytest tests/test_issue822_edge_pack_index.py tests/test_issue822_edge_pack_index_build.py`.
 
 MCP 쓰기 도구는 컨텍스트 초기화 잠금을 `write.lock`보다 먼저 얻는다(#684).
 handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽기는 이 잠금을 거치지 않는다.
