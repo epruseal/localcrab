@@ -76,7 +76,7 @@ sqlite-vec 표준 차원(KURE 1024d)과 맞지 않기 때문이다. sqlite-vec�
   - **무중단 ingest**: 벡터가 SQLite WAL이라 로더 쓰기와 serve 읽기가 동시 진행되고,
     라이터는 `write.lock`/SQLite `busy_timeout(5s)`로 직렬화된다. `chroma.lock(LOCK_EX)`
     선점을 위한 "적재 시 MCP 중지" 운영 절차가 불필요.
-  - **pack-scoped 검색이 매우 빠르다** — 실측(179,622 KURE 벡터) p95 약 8.3ms.
+  - **pack-scoped 검색이 매우 빠르다** — 실측(약 18만 KURE 벡터) p95 약 8.3ms.
   - **정확 검색(exact)**: 브루트포스 KNN이라 Chroma HNSW(근사)보다 recall이 높다.
 - **단점**
   - **전역(pack 미지정) 브루트포스 검색이 느리다** — 실측 p95 약 868ms(179k×1024d,
@@ -215,7 +215,7 @@ scale/ids) — 179k 기준 ~210MB. 행 파일을 쓰면 bit, int8, scale은 파�
 serve 인스턴스들이 페이지를 나누어 쓰고, 메모리가 모자라면 swap 없이 회수된다(#956). ids, rowid와 파일을
 쓴 뒤의 새 행은 인스턴스마다 따로 가진다. 파일을 쓰지 못하면 전량을 각자 가진다. 디스크에는 같은 크기의 파일이 생긴다.
 
-**게이트 실측 (179,784 KURE 1024d 실데이터 사본, `scripts/qa/bench_vector_backend.py --mode binary`):**
+**게이트 실측 (약 18만 KURE 1024d 실데이터 사본, `scripts/qa/bench_vector_backend.py --mode binary`):**
 
 | 지표 | 결과 | 게이트 |
 |------|------|--------|
@@ -280,7 +280,7 @@ opencrab serve
     (MCP 서버 + 백그라운드 로더)가 락 없이 동시에 읽고 쓸 수 있다.
   - **HNSW 인덱스**(`vector_cosine_ops`, `m=16, ef_construction=64`, 쿼리 세션
     `hnsw.ef_search`=`PG_EF_SEARCH` 기본 500 — §4.2 Phase 2 게이트 재측정으로 150→500
-    상향)가 **전역(pack 미지정) 검색도** 서브선형으로 처리 — 179,784건 전량 실측 global
+    상향)가 **전역(pack 미지정) 검색도** 서브선형으로 처리 — 약 18만 벡터 전량 실측 global
     p95 **24.61ms**(ef=500). sqlite-vec가 전역 브루트포스(868ms)를 완화하려고 도입한
     binary 2단계 양자화(§4.1) 같은 별도 가속이 애초에 불필요하다.
   - `pg_dump`/`pg_restore`/PITR로 vectors·doc·sql·graph를 한 번에 정합성 있게 백업·복구.
@@ -305,8 +305,8 @@ opencrab serve
 #### 4.2 Phase 2 통합 벤치: sqlite-vec(A) vs pgvector(B) 벤치마크 성공 기준 실측
 
 실코드 경로(`PgVectorStore`/`PGGraphStore`/`PgDocStore`, factory가 만드는 것과 동일한
-클래스)로 **179,784건 실데이터 KURE 1024d 벡터 전량 + graph 154,561 노드/431,377
-엣지 전량 + doc 156,744/64,801/1,711,237(node/source/audit) 전량**을 임시 PG 16
+클래스)로 **실데이터 KURE 1024d 벡터 약 18만 개 전량 + graph 약 15만 노드/약 43만
+엣지 전량 + doc(node/source/audit) 전량**을 임시 PG 16
 컨테이너(`pgvector/pgvector:pg16`, `--shm-size=1g`)로 1:1 이관(`scripts/migrate_sqlite_to_pg.py
 --verify`, 행수 전부 일치 확인)한 뒤 측정했다. 벤치 조건: RPi5, ef_search=150(별도
 표기 없는 한 — 측정 당시 `PG_EF_SEARCH` 기본값. recall 게이트 미달로 이후 기본값을
@@ -331,7 +331,7 @@ opencrab serve
 
 **recall 게이트 — 수정 및 재측정:** 최초 실측(`ef_search=150`)은 recall@10 0.9440으로
 게이트 미달이었다. `PG_EF_SEARCH` 기본값을 500으로 상향(`opencrab/config.py`)하고
-179,784건 전량·200쿼리·동일 시드(1234)로 ef별 recall/global p95 곡선을 재실측했다:
+약 18만 벡터 전량·200쿼리·동일 시드(1234)로 ef별 recall/global p95 곡선을 재실측했다:
 
 | ef_search | recall@10 | global p50/p95 |
 |---|---|---|
@@ -346,7 +346,7 @@ opencrab serve
 30~60배 급격히 나빠지므로 그 구간은 피해야 한다.
 
 **graph 게이트** (`PGGraphStore.find_neighbors` vs `LocalGraphStore.find_neighbors`,
-동일 노드 20개 — 차수 상위 허브 5개(최대 차수 6,586) + 무작위 15개, `direction=both,
+동일 노드 20개 — 차수 상위 허브 5개(최대 차수 수천) + 무작위 15개, `direction=both,
 depth=3, limit=50`):
 
 | 지표 | 목표 | 실측(수정 후) | 판정 |
@@ -358,7 +358,7 @@ depth=3, limit=50`):
 
 **graph 게이트 — 원인 및 수정 내역:** 최초 실측(102.27/164.82ms)의 원인은
 `find_neighbors`가 홉의 각 프론티어 노드마다 엣지를 조회한 뒤 **반환된 각 행마다
-목적지/출발지 노드 속성을 개별 SELECT로 재조회**하는 N+1 패턴이었다 — 차수 6,586 허브는
+목적지/출발지 노드 속성을 개별 SELECT로 재조회**하는 N+1 패턴이었다 — 차수가 수천인 허브는
 1홉만으로도 최대 ~50회의 개별 SQL 왕복(소켓 비용)이 발생했다. `PGGraphStore.find_neighbors`
 (`opencrab/stores/pg_graph_store.py`)를 홉 단위 배치 조회로 재작성해 해소했다: BFS 큐는
 FIFO 특성상 항상 레벨(홉) 단위로 진행되므로, 한 홉의 프론티어 노드 전체를
@@ -398,7 +398,7 @@ FIFO 특성상 항상 레벨(홉) 단위로 진행되므로, 한 홉의 프론�
 |---|---|
 | `pg_dump` 소요 / 덤프 크기 | 2m22.6s / 730MB |
 | `pg_restore` 소요(HNSW 재빌드 포함, 병렬 3워커 자동 채택) | 6m41.0s |
-| 복구 후 행수 | graph_nodes 154,561 / graph_edges 431,377 / doc_nodes 156,744 / doc_sources 64,801 / audit_log 1,711,237 / opencrab_vectors_kure 179,780(위 삭제 시험 뒤의 수) — **사전 수치와 전부 일치** |
+| 복구 후 행수 | 그래프, 문서, 감사, 벡터의 모든 표의 행수가 **사전 수치와 일치** |
 | 게이트(1커맨드 왕복 완전 복구) | ✅ **PASS** |
 
 **라이브 무간섭** (적재/HNSW 빌드/restore 전 구간, `POST /mcp initialize` 프로브):
@@ -420,7 +420,7 @@ FIFO 특성상 항상 레벨(홉) 단위로 진행되므로, 한 홉의 프론�
 | 디스크 사용량 | 2,474 MB(graph 299 + doc 970 + vector 1,205) | **3,584 MB**(graph 260 + doc 806 + vector 2,518) | **PG가 약 45% 큼** — HNSW 인덱스(벡터 테이블 2,518MB 중 상당 비중) + JSONB/TOAST + PG 튜플 오버헤드가 원인. VACUUM 미실행 상태 수치 |
 | 콜드 커넥션(최초 1회) | 0.4ms(파일 open) | 73.1ms(TCP 커넥션+ping) | 상시 서버 프로세스 특성상 1회성 비용, 커넥션 풀 재사용 후 steady-state 영향 없음 |
 
-**벤치마크 성공 기준 종합 판정** (pgvector, 179,784×1024d 전량, ef_search=500, find_neighbors
+**벤치마크 성공 기준 종합 판정** (pgvector, 약 18만×1024d 전량, ef_search=500, find_neighbors
 홉 단위 배치화 적용 기준 — 수정 후 재측정):
 
 | 게이트 | 목표 | 실측 | 판정 |

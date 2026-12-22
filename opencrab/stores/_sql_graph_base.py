@@ -2035,7 +2035,7 @@ class _SqlGraphStoreBase(abc.ABC):
         """Compress the canonical receipt bytes for the ledger row.
 
         The receipt embeds the full mapping result, so its size scales with
-        the graph. A 918,518-mapping plan makes ~1.4 GB of canonical JSON,
+        the graph. A plan of ~900k mappings makes ~1.4 GB of canonical JSON,
         which passes SQLITE_MAX_LENGTH (a 1e9 compile-time hard cap that
         ``setlimit`` cannot raise) and fails the ledger INSERT after the
         cutover work is already done. The canonical JSON is repetitive, so
@@ -2045,7 +2045,7 @@ class _SqlGraphStoreBase(abc.ABC):
         return b"zlib\0" + zlib.compress(bytes(canonical), 6)
 
     # Upper bound for one decompressed ledger receipt. A receipt scales
-    # with the graph (a 918,518-mapping plan makes ~1.4 GB), so the bound
+    # with the graph (a plan of ~900k mappings makes ~1.4 GB), so the bound
     # must stay far above legitimate sizes while it stops a crafted
     # high-ratio stream from exhausting memory before validation runs.
     _LEDGER_RECEIPT_MAX_BYTES = 8 * 1024**3

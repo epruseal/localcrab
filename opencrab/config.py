@@ -320,9 +320,9 @@ class Settings(BaseSettings):
     # pgvector HNSW 런타임 노브 (VECTOR_BACKEND=pgvector 전용, PG_EF_SEARCH 환경변수)
     #
     # 쿼리 세션 파라미터 hnsw.ef_search 값(recall/속도 트레이드오프). 프리플라이트
-    # (소규모)에서 정한 기본값 150은 Phase 2 통합 게이트(179,784행 KURE 1024d 전량,
+    # (소규모)에서 정한 기본값 150은 Phase 2 통합 게이트(약 18만 행 KURE 1024d 전량,
     # docs/vector-backends.md §4.2)에서 recall@10 0.9440으로 게이트(≥0.95) 미달
-    # 확인됨 — 500으로 상향. ef별 recall/global p95 실측 곡선(179,784행 전량,
+    # 확인됨 — 500으로 상향. ef별 recall/global p95 실측 곡선(약 18만 행 전량,
     # 200쿼리, seed=1234, RPi5):
     #   ef=150: recall=0.9370  p50/p95=5.11/10.48ms
     #   ef=300: recall=0.9490  p50/p95=7.99/15.52ms
