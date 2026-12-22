@@ -415,6 +415,8 @@ def test_the_schema_number_comes_from_the_snapshot_of_the_rows(opened):
 
 def test_a_restart_of_all_stores_keeps_the_schema_number(tmp_path, monkeypatch):
     """평소의 기동과 쓰기가 DDL로 이 값을 바꾸면 재시작마다 전체를 구축하게 된다."""
+    from opencrab.auth import create_user
+    from opencrab.pack.ownership import create_pack
     from opencrab.stores.local_graph_store import LocalGraphStore
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
     from opencrab.stores.sql_store import SQLStore
@@ -431,10 +433,14 @@ def test_a_restart_of_all_stores_keeps_the_schema_number(tmp_path, monkeypatch):
             stores.append(LocalSQLDocStore(path, shared=shared))
             stores.append(SqliteVecStore(path, embedding_function=MockEF(DIM), dim=DIM, ann="binary", shared=shared))
             stores.append(SQLStore(url=f"sqlite:///{path}", shared=shared))
-            graph, docs, vec, _ = stores
-            graph.upsert_node("Document", f"n{number}", {"pack_id": "p"})
-            docs.upsert_source(f"s{number}", "text", {"pack_id": "p"})
-            vec.upsert_texts(texts=["text"], ids=[f"s{number}"], metadatas=[{"pack_id": "p"}])
+            graph, docs, vec, sql = stores
+            if number == 1:
+                create_pack(sql, create_user(sql, "owner", is_local=True), "p")
+            with shared.unit_of_work():
+                shared.validate_pack_writes({"p": shared.pack_incarnation("p")})
+                graph.upsert_node("Document", f"n{number}", {"pack_id": "p"}, "evidence")
+                docs.upsert_source(f"s{number}", "text", {"pack_id": "p"})
+                vec.upsert_texts(texts=["text"], ids=[f"s{number}"], metadatas=[{"pack_id": "p"}])
             assert vec.query("text", n_results=1)
             return vec._ann_lineage(vec._conn)
         finally:
