@@ -15,6 +15,7 @@ from click.testing import CliRunner
 from opencrab.auth import principal_scope
 from opencrab.cli import main
 from opencrab.config import get_settings
+from opencrab.locking import write_lock
 from opencrab.ontology.builder import OntologyBuilder
 from opencrab.pack.move import MoveConflictError
 from opencrab.stores import _fts_rowid_guard as guard
@@ -305,6 +306,81 @@ def test_open_searches_see_the_old_index_and_then_the_new_one(path, monkeypatch)
         assert any(old_keys[node] != key for node, key in keys().items())
     finally:
         docs.close()
+
+
+_SERVICE = """
+import sys
+from opencrab.config import get_settings
+from opencrab.stores.factory import make_doc_store
+
+docs = make_doc_store(get_settings())
+print("READY", flush=True)
+for command in sys.stdin:
+    if command.strip() == "write":
+        try:
+            with docs._bootstrap_lock(), docs.shared_file.unit_of_work() as conn:
+                conn.execute("UPDATE doc_nodes SET updated_at='later' WHERE node_id='n010'")
+            print("WROTE", flush=True)
+        except TimeoutError:
+            print("TIMEOUT", flush=True)
+    else:
+        hits, _ = docs.node_bm25_search("common", pack_ids=["p"], limit=1000)
+        print("HITS", len(hits), flush=True)
+docs.close()
+"""
+
+
+def test_a_running_service_reads_on_and_its_writes_wait(path, monkeypatch):
+    """서비스가 떠 있어도 거부하지 않는다. 서비스의 읽기는 이어지고 쓰기는 잠금을 기다리다 시한에 실패한다."""
+    monkeypatch.setenv("WRITE_LOCK_TIMEOUT", "0.5")
+    get_settings.cache_clear()
+    service = subprocess.Popen([sys.executable, "-c", _SERVICE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def ask(command):
+        service.stdin.write(command + "\n")
+        service.stdin.flush()
+        return service.stdout.readline().strip()
+
+    try:
+        assert service.stdout.readline().strip() == "READY"
+        assert ask("search") == f"HITS {NODES}"
+        step, during = nbm.backfill_step, []
+
+        def watched(*args):
+            result = step(*args)
+            if not during:
+                during.extend((ask("search"), ask("write")))
+            return result
+
+        monkeypatch.setattr(nbm, "backfill_step", watched)
+        assert _run(*REBUILD).exit_code == 0
+        assert during == [f"HITS {NODES}", "TIMEOUT"]
+        assert ask("search") == f"HITS {NODES}" and ask("write") == "WROTE"
+    finally:
+        service.stdin.close()
+        assert service.wait(timeout=30) == 0
+
+
+@pytest.mark.parametrize("holder", ["write_lock", "sqlite"])
+def test_rebuild_waits_for_a_writer_and_then_fails_without_a_change(path, monkeypatch, holder):
+    """서비스가 쓰는 동안이면 시한까지 기다리고, 넘으면 아무것도 바꾸지 않고 실패한다."""
+    before = _dump(path)
+    child = [sys.executable, "-c", "from opencrab.cli import main; main()", *REBUILD]
+    environment = {**os.environ, "WRITE_LOCK_TIMEOUT": "0.5"}
+    if holder == "write_lock":
+        with write_lock(os.path.dirname(path)):
+            done = subprocess.run(child, capture_output=True, text=True, timeout=120, env=environment)
+    else:
+        writer = sqlite3.connect(path, isolation_level=None)
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            done = subprocess.run(child, capture_output=True, text=True, timeout=120, env=environment)
+        finally:
+            writer.execute("ROLLBACK")
+            writer.close()
+    assert done.returncode == 1, (done.stdout, done.stderr[-2000:])
+    assert ("write.lock" if holder == "write_lock" else "locked") in json.loads(done.stdout)["error"]
+    assert _dump(path) == before
 
 
 @pytest.mark.parametrize("command", ["drop", "backfill"])
