@@ -938,7 +938,7 @@ class SharedSqliteFile:
             "packs", "pack_delete_operations", "pack_delete_active", "doc_nodes",
             "doc_sources", "doc_source_integrity", "audit_log", "ontology_nodes",
             "ontology_edges", "graph_nodes", "graph_edges", "idx_doc_sources_fts_source_id",
-            LOADER_TABLE, *VERSION_TABLES,
+            LOADER_TABLE, *VERSION_TABLES, *nbm.OBJECT_NAMES,
         }
         protected.update(
             ascii_identifier(row[0]) for row in conn.execute("SELECT name FROM main.sqlite_master")
