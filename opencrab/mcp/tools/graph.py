@@ -682,7 +682,7 @@ def ontology_list_edges(
     # is a wiring defect and must surface as one, so AttributeError is
     # re-raised rather than folded into the operational-error branch below.
     try:
-        rows = graph.export_edges_scoped(effective, limit=limit + 1) if limit > 0 else []
+        rows = graph.export_edges_scoped(effective, limit=limit + 1)
         edges, decode_errors = _drop_decode_errors(rows[:limit])
         response: dict[str, Any] = {
             "edges": edges, "total": len(edges), "pack_id_filter": pack_id,

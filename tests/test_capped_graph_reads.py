@@ -339,6 +339,22 @@ class TestCost:
                 assert any("USING COVERING INDEX" in step for step in plan)
             assert len(params) <= 999
 
+    def test_a_large_scope_is_not_read_whole(self, local, monkeypatch):
+        """The early pack fills its first page from the walk, so nothing else is read. The
+        late pack is not on the walk, and the walk must stop at its bound."""
+        monkeypatch.setattr(base, "_SMALL_SCOPE", 500)
+        self._wide(local)
+        page = base._LEAST_ID_PAGE
+        ran = _spy(local, monkeypatch)
+
+        assert _node_ids(local.export_nodes_scoped(["early"], 5)) == [f"a{i:04d}" for i in range(5)]
+        assert sum(len(rows) for _sql, _params, rows in ran) < 3 * page
+
+        del ran[:]
+        local.export_nodes_scoped(["late"], 5)
+        bounds = [params["after"] for sql, params, _rows in ran if "LIMIT :size" in sql]
+        assert bounds == [f"a{10 * page - 1:04d}"]
+
     def test_a_small_scope_does_not_walk_the_table(self, local, monkeypatch):
         self._wide(local)
         _seed(local, [("zz1", "tiny", "s"), ("zz2", "tiny", "s")], [("zz1", "r", "zz2", "tiny")])
@@ -568,6 +584,11 @@ class TestListTools:
         self._seed(local, readable=4, hidden=2)
         monkeypatch.setattr(api, "read_scope", lambda _sql, _principal: {"p"})
         ctx = MagicMock(graph=local)
+        assert "truncated" not in api.list_edges(auth=MagicMock(), ctx=ctx)
+        assert "truncated" not in api.list_nodes(auth=MagicMock(), ctx=ctx)
+        # A scope that is as large as the cap is complete.
+        monkeypatch.setattr(api, "EDGE_VIZ_LIMIT", 4)
+        monkeypatch.setattr(api, "NODE_VIZ_LIMIT", 7)
         assert "truncated" not in api.list_edges(auth=MagicMock(), ctx=ctx)
         assert "truncated" not in api.list_nodes(auth=MagicMock(), ctx=ctx)
         monkeypatch.setattr(api, "EDGE_VIZ_LIMIT", 3)
