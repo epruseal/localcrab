@@ -543,9 +543,8 @@ def ontology_list_nodes(
     LIMIT so ``total`` is the true match count. This is now also true
     without ``pack_id`` -- before #55, that branch's ``total`` was
     ``len(nodes)`` (doc-store page size, capped at ``limit``), a narrower
-    version of the same #54 bug in a different subsystem. Row order is not
-    guaranteed by either code path: ``export_nodes_scoped`` makes no
-    ordering promise on any backend.
+    version of the same #54 bug in a different subsystem. The rows come in
+    ``node_id`` code point order (#995).
 
     ``limit <= 0`` (issue #120): ``export_nodes_scoped`` returns ``[]`` for
     the page, but ``total`` is UNAFFECTED -- ``count_exported_nodes_scoped``
@@ -625,6 +624,8 @@ def ontology_list_nodes(
         "description": (
             "List edges, optionally filtered by pack_id. "
             "Useful for inspecting graph relationships after ingest. "
+            "Edges are ordered by source id, relation and target id. total is the number of "
+            "returned edges; truncated is true when more edges exist. "
             "An edge with a version revision (vrev:) at either end is left out (#841). "
         ) + _DECODE_ERROR_NOTE,
         "inputSchema": {
@@ -634,12 +635,8 @@ def ontology_list_nodes(
                 "limit": {
                     "type": "integer",
                     "description": (
-                        "Maximum results (default 200). Unlike ontology_list_nodes, 0 or "
-                        "negative values here are NOT yet defined to return an empty page -- "
-                        "export_edges' store-side guard for issue #120 is a separate, not-yet-"
-                        "landed fix (tracked in a follow-up issue); a negative value's behavior "
-                        "is backend-dependent today and may return the entire edge set. Do not "
-                        "rely on 0/negative here until that follow-up lands."
+                        "Maximum results (default 200). 0 or a negative value returns an "
+                        "empty page without truncated."
                     ),
                     "default": 200,
                 },
@@ -663,6 +660,10 @@ def ontology_list_edges(
     would disclose that node. ``export_edges``'s OR-any-endpoint matching,
     which also accepted caller-written ``source``/``source_id``, remains for
     pack export and is not an access decision.
+
+    #995: one edge more than ``limit`` is read, so ``truncated`` needs no count of
+    all edges. It is decided before the rows that do not decode are removed, so it
+    is also true when fewer than ``limit`` edges remain.
     """
     from opencrab.mcp.tools import _clean_str, _current_read_scope, _get_context
     from opencrab.pack.read_scope import narrow
@@ -681,12 +682,13 @@ def ontology_list_edges(
     # is a wiring defect and must surface as one, so AttributeError is
     # re-raised rather than folded into the operational-error branch below.
     try:
-        edges, decode_errors = _drop_decode_errors(
-            graph.export_edges_scoped(effective, limit=limit)
-        )
+        rows = graph.export_edges_scoped(effective, limit=limit + 1) if limit > 0 else []
+        edges, decode_errors = _drop_decode_errors(rows[:limit])
         response: dict[str, Any] = {
             "edges": edges, "total": len(edges), "pack_id_filter": pack_id,
         }
+        if len(rows) > limit > 0:
+            response["truncated"] = True
         if decode_errors:
             response["property_decode_error_count"] = decode_errors
         return response
