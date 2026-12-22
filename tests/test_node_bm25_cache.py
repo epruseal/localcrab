@@ -24,6 +24,7 @@ from tests.test_node_bm25_prune import (
     FALLBACK,
     _full,
     _oracle,
+    _oracle_per_pack,
     _search,
     _shape,
     _skewed,
@@ -619,7 +620,8 @@ def test_a_warm_query_reads_no_vocabulary_table(tmp_path, lowered):
     _skewed(store)
     q = "qxrare alpha beta gamma"
     seen: list[str] = []
-    store._conn.set_trace_callback(seen.append)
+    # #851: the search reads on the read connection of the thread.
+    store._fts_read_conn().set_trace_callback(seen.append)
     probe = f"SELECT 1 FROM {nbm.VINST} LIMIT 1"
 
     def vocab_reads():
@@ -838,3 +840,243 @@ def test_cached_arrays_cannot_be_changed_by_the_search(tmp_path, lowered):
     assert gen.postings
     for keys, tf in gen.postings.values():
         assert not keys.flags.writeable and not tf.flags.writeable
+
+
+# -- #851, #755: an open cursor on the store connection -------------------------------------
+
+
+def _cursor_corpus(store, other_pack: bool) -> None:
+    for i in range(40):
+        store.upsert_node_doc("evidence", "Note", f"a{i:03d}",
+                              {"text": "qxterm beta " * (1 + i % 3) + "gamma", "pack_id": "pa"})
+    if other_pack:
+        for i in range(30):
+            store.upsert_node_doc("evidence", "Note", f"b{i:03d}",
+                                  {"text": "qxterm delta", "pack_id": "pb"})
+    assert store.node_bm25_sync_pending() == 0
+
+
+def _add_node(store):
+    store.upsert_node_doc("evidence", "Note", "new", {"text": "qxterm " * 5, "pack_id": "pa"})
+
+
+def _change_count(store):
+    store.upsert_node_doc("evidence", "Note", "a000",
+                          {"text": "qxterm " * 9 + "gamma", "pack_id": "pa"})
+
+
+def _drop_term(store):
+    store.upsert_node_doc("evidence", "Note", "a000", {"text": "gamma " * 7, "pack_id": "pa"})
+
+
+def _swap_nodes(store):
+    """The number of matching nodes and of all nodes stays the same."""
+    assert store.delete_node_doc("evidence", "a001")
+    store.upsert_node_doc("evidence", "Note", "new", {"text": "qxterm " * 8, "pack_id": "pa"})
+
+
+def _open_cursor(store):
+    """A SELECT with rows left. It keeps the snapshot and leaves no open transaction."""
+    cursor = store._conn.execute("SELECT node_id FROM doc_nodes")
+    assert cursor.fetchone() is not None
+    assert not store._conn.in_transaction
+    return cursor
+
+
+@pytest.mark.parametrize("cf_max", ["low", "default"])
+@pytest.mark.parametrize("other_pack", [False, True], ids=["whole-index", "part-of-index"])
+@pytest.mark.parametrize("write", [_add_node, _change_count, _drop_term, _swap_nodes])
+def test_an_open_cursor_does_not_put_old_values_in_the_new_generation(
+        tmp_path, monkeypatch, caplog, write, other_pack, cf_max):
+    """An open cursor keeps an old snapshot on the store connection while another connection
+    commits. The version token is already new. The search must not store values of the old
+    snapshot under it: every search equals the oracle, with no fallback to the full scan, and
+    the new generation still fills and answers."""
+    if cf_max == "low":
+        monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
+    store = _store(tmp_path)
+    _cursor_corpus(store, other_pack)
+    q = "qxterm beta"
+    for _ in range(3):
+        _search(store, q, ["pa"], limit=100)
+        _search(store, q, ["pa"], limit=100, per_pack=True)
+    counts = store._bm25_cache.counts
+    cursor = _open_cursor(store)
+    writer = LocalSQLDocStore(str(tmp_path / "doc.db"))
+    write(writer)
+    assert writer.node_bm25_status()["pending"] == 0
+    monkeypatch.setenv(cmod.SWITCH, "0")
+    plain = LocalSQLDocStore(str(tmp_path / "doc.db"))
+    assert plain._bm25_cache is None
+    want = _shape(_oracle(plain, q, ["pa"], limit=100))
+    want_per = {p: _shape(h) for p, h in _oracle_per_pack(plain, q, ["pa"], limit=100).items()}
+    assert _shape(_search(plain, q, ["pa"], limit=100)[0]) == want
+    plain_per, _ = _search(plain, q, ["pa"], limit=100, per_pack=True)
+    assert {p: _shape(h) for p, h in plain_per.items()} == want_per
+    caplog.set_level(logging.WARNING)
+    before = dict(counts)
+    for step in ("during the cursor", "after the cursor", "again"):
+        hits, warnings = _search(store, q, ["pa"], limit=100)
+        assert _shape(hits) == want and warnings == [], step
+        per, warnings = _search(store, q, ["pa"], limit=100, per_pack=True)
+        assert {p: _shape(h) for p, h in per.items()} == want_per and warnings == [], step
+        # The first search of the new generation already fills it, while the cursor is open.
+        assert counts["scope_stores"] > before["scope_stores"], step
+        cursor.close()
+    assert FALLBACK not in caplog.text
+    # The scope statistics are cached at every bound, the term values only above it.
+    assert counts["scope_hits"] > before["scope_hits"]
+    if cf_max == "low":
+        for name in ("stores", "stats_hits", "postings_hits"):
+            assert counts[name] > before[name], name
+    writer.close()
+    plain.close()
+    store.close()
+
+
+def test_a_pending_row_under_an_open_cursor_gives_the_pending_warning(tmp_path):
+    """The drain writes on the store connection, so an old snapshot there stops it. The search
+    reads the new snapshot and reports the row that is not indexed yet."""
+    store = _store(tmp_path)
+    _cursor_corpus(store, False)
+    _search(store, "qxterm", ["pa"])
+    cursor = _open_cursor(store)
+    with sqlite3.connect(tmp_path / "doc.db") as raw:
+        raw.execute("INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
+                    "VALUES ('evidence', 'late', 'Note', "
+                    "'{\"text\": \"qxterm qxlate\", \"pack_id\": \"pa\"}', '2026-01-01')")
+    raw.close()
+    hits, warnings = _search(store, "qxlate", ["pa"])
+    assert hits == [] and warnings == [nbm.PENDING_WARNING.format(n=1)]
+    cursor.close()
+    hits, warnings = _search(store, "qxlate", ["pa"])
+    assert [h["node_id"] for h in hits] == ["late"] and warnings == []
+    store.close()
+
+
+def test_the_read_connection_holds_no_snapshot_after_a_node_search(tmp_path, monkeypatch):
+    """The token rule holds only when the read connection starts every search with no open
+    statement. A TRUNCATE checkpoint of another connection is busy while a snapshot is held.
+    The test keeps each exception, because its frames keep the cursors of the search alive."""
+    store = _store(tmp_path)
+    _cursor_corpus(store, True)
+    path = str(tmp_path / "doc.db")
+    read_conn = store._fts_read_conn()
+
+    def assert_free(step):
+        assert store._fts_read_conn() is read_conn
+        assert not read_conn.in_transaction, step
+        other = sqlite3.connect(path)
+        try:
+            other.execute("UPDATE doc_nodes SET updated_at = updated_at WHERE node_id = 'a000'")
+            other.commit()
+            assert other.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0, step
+        finally:
+            other.close()
+        store.node_bm25_sync_pending()
+
+    for cf_max in (prune.FULL_SCAN_CF_MAX, -1):
+        monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", cf_max)
+        for per_pack in (False, True):
+            hits, _ = _search(store, "qxterm beta", ["pa"], per_pack=per_pack)
+            assert hits
+            assert_free((cf_max, per_pack))
+    kept = []
+    for steps in range(1, 400, 7):
+        read_conn.set_progress_handler(lambda: 1, steps)
+        try:
+            _search(store, "qxterm beta", ["pa"])
+        except sqlite3.OperationalError as exc:
+            kept.append(exc)
+        finally:
+            read_conn.set_progress_handler(None, 0)
+        assert_free(steps)
+    assert kept
+    with store._tx() as conn:
+        conn.execute(f"DELETE FROM {nbm.STATS}")
+    with pytest.raises(nbm.IndexIntegrityError) as excinfo:
+        store.node_bm25_search("qxterm", pack_ids=["pa"])
+    assert excinfo.value.__traceback__ is not None
+    assert not read_conn.in_transaction
+    other = sqlite3.connect(path)
+    try:
+        assert other.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    finally:
+        other.close()
+    store.close()
+
+
+def test_the_node_search_and_the_source_search_share_one_read_connection(tmp_path):
+    store = _store(tmp_path)
+    _cursor_corpus(store, False)
+    store.upsert_source("s", "alpha", {"pack_id": "pa"})
+    assert _search(store, "qxterm", ["pa"])[0]
+    assert store.keyword_search("alpha", pack_ids=["pa"])
+    assert len(store._fts_read_conns) == 1
+    conn = store._fts_read_conns[0]
+    assert conn is not store._conn
+    store.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("path", [":memory:", ""], ids=["memory", "temporary"])
+def test_a_private_database_searches_on_its_only_connection_without_a_cache(
+        tmp_path, monkeypatch, path):
+    """A second connection to such a path opens another, empty database."""
+    # The store puts its write.lock next to the absolute form of the path.
+    (tmp_path / "cwd").mkdir()
+    monkeypatch.chdir(tmp_path / "cwd")
+    store = LocalSQLDocStore(path)
+    assert store.supports_node_bm25 and store._bm25_cache is None
+    for text in ("qxterm beta", "qxterm qxterm qxterm"):
+        store.upsert_node_doc("evidence", "Note", "n", {"text": text, "pack_id": "pa"})
+        store.upsert_source("s", text, {"pack_id": "pa"})
+        for _ in range(2):
+            hits, warnings = _search(store, "qxterm", ["pa"])
+            assert _shape(hits) == _shape(_oracle(store, "qxterm", ["pa"])) and hits
+            assert warnings == []
+            per, _ = _search(store, "qxterm", ["pa"], per_pack=True)
+            assert _shape(per["pa"]) == _shape(hits)
+            assert [h["text"] for h in store.keyword_search("qxterm", pack_ids=["pa"])] == [text]
+    assert not store._conn.in_transaction
+    store.close()
+
+
+def test_a_relative_path_keeps_its_file_after_a_directory_change(tmp_path, monkeypatch):
+    """The read connection opens at the first search. A directory change before it must not
+    lead it to another file of the same name."""
+    here, there = tmp_path / "here", tmp_path / "there"
+    for folder, text in ((there, "qxterm wrong"), (here, "qxterm right")):
+        folder.mkdir()
+        monkeypatch.chdir(folder)
+        store = LocalSQLDocStore("doc.db")
+        store.upsert_node_doc("evidence", "Note", "n", {"text": text, "pack_id": "pa"})
+    monkeypatch.chdir(there)
+    for _ in range(2):
+        hits, _ = _search(store, "qxterm", ["pa"])
+        assert [h["properties"]["text"] for h in hits] == ["qxterm right"]
+    store.close()
+
+
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
+def test_a_path_through_a_link_opens_the_file_that_sqlite_opens(tmp_path, monkeypatch, absolute):
+    """SQLite resolves the link before ``..``. A path that is folded as text names another file.
+    The store, its read connection and the version token must all use the file of SQLite."""
+    (tmp_path / "real" / "child").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "real" / "child")
+    for folder, text in ((tmp_path, "qxterm folded"), (tmp_path / "real", "qxterm linked")):
+        other = LocalSQLDocStore(str(folder / "doc.db"))
+        other.upsert_node_doc("evidence", "Note", "n", {"text": text, "pack_id": "pa"})
+        other.close()
+    monkeypatch.chdir(tmp_path)
+    path = os.path.join("link", "..", "doc.db")
+    store = LocalSQLDocStore(os.path.join(str(tmp_path), path) if absolute else path)
+    monkeypatch.chdir(tmp_path / "real")
+    for _ in range(2):
+        hits, warnings = _search(store, "qxterm", ["pa"])
+        assert [h["properties"]["text"] for h in hits] == ["qxterm linked"] and warnings == []
+    assert store._bm25_cache.counts["scope_hits"] > 0
+    linked = os.stat(tmp_path / "real" / "doc.db")
+    assert store._bm25_token._ident == (linked.st_dev, linked.st_ino)
+    store.close()

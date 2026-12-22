@@ -43,10 +43,19 @@ from opencrab.common.graph_identity import GraphSchemaMigrationRequired
 from opencrab.locking import StoreBootstrapLockTimeoutError
 from opencrab.stores._json import parse_props  # noqa: F401 — re-exported for tests/callers
 from opencrab.stores._sql_dialect import SQLITE
-from opencrab.stores._sql_graph_base import GRAPH_STORE_SCHEMA, GraphTx, _SqlGraphStoreBase
+from opencrab.stores._sql_graph_base import (
+    EDGE_PACK_INDEX,
+    GRAPH_STORE_SCHEMA,
+    GraphTx,
+    _SqlGraphStoreBase,
+)
 from opencrab.stores._sqlite_base import _SqliteConnMixin
 
 logger = logging.getLogger(__name__)
+
+# #822: SQLite가 ``sqlite_master``에 두는 엣지 팩 색인의 원문. JSON 경로는 대소문자와 공백을
+# 구분하므로 다듬지 않고 그대로 비교한다.
+_EDGE_PACK_INDEX_SQL = SQLITE.render_index(EDGE_PACK_INDEX).replace("IF NOT EXISTS ", "")
 
 
 class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
@@ -432,7 +441,14 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
                     columns = tuple(x[2] for x in sorted((x for x in xinfo if int(x[0]) >= 0 and x[2] is not None), key=lambda x: x[0]))
                     sql_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=:name", {"name": name}).fetchone()
                     actual.append((name, table, unique, partial, 0 if origin == "c" else 1, columns, (sql_row[0] or "") if sql_row else ""))
-            if len(actual) != 4 or any(a[2] != 0 or a[3] != 0 or a[4] != 0 for a in actual):
+            if any(a[2] != 0 or a[3] != 0 or a[4] != 0 for a in actual):
+                return False
+            # #822: 엣지 팩 색인은 있어도 되고 없어도 된다. 그 이름의 정의가 다르면 거부한다.
+            # 빼고 나서 필수 네 개를 따로 본다.
+            if any(a[0] == EDGE_PACK_INDEX.name and a[6] != _EDGE_PACK_INDEX_SQL for a in actual):
+                return False
+            actual = [a for a in actual if a[0] != EDGE_PACK_INDEX.name]
+            if len(actual) != 4:
                 return False
             matched: set[str] = set()
             for _name, table, _unique, _partial, _origin, columns, sql in actual:

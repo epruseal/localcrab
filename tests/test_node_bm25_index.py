@@ -961,20 +961,23 @@ def test_an_open_cursor_does_not_hide_a_damaged_version(tmp_path, cache_switch):
     assert cursor.fetchone() is not None
     assert not store._conn.in_transaction
     _remove_gold_entry(path)
-    # The cursor keeps the old snapshot, so a clean answer from it is consistent.
-    hits, warnings = hq._bm25_search_with_warnings("alpha omega", None, 10, pack_ids=["a"])
-    assert warnings in ([], [nbm.UNAVAILABLE_WARNING])
+    # #851: the search does not read the snapshot of the cursor.
+    _assert_unavailable(hq)
     cursor.close()
     _assert_unavailable(hq)
     hq.shutdown_bm25()
 
 
-def test_a_damage_committed_by_the_search_connection_is_reported(tmp_path, cache_switch):
-    """PRAGMA data_version does not change for the connection's own commits."""
+@pytest.mark.parametrize("which", ["thread", "read"])
+def test_a_damage_committed_by_a_connection_of_the_store_is_reported(tmp_path, cache_switch, which):
+    """PRAGMA data_version does not change for the connection's own commits.
+
+    #851: the store writes on the thread connection and searches on the read connection.
+    """
     store = _gold_store(tmp_path)
     hq = _hybrid(store)
     _warm(hq)
-    conn = store._conn
+    conn = store._conn if which == "thread" else store._fts_read_conn()
     key = conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id='gold'").fetchone()[0]
     conn.execute(f"DELETE FROM {nbm.FTS} WHERE rowid=?", (key,))
     conn.execute(f"DELETE FROM {nbm.DOCS} WHERE doc_key=?", (key,))

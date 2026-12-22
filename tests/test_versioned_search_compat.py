@@ -296,7 +296,7 @@ def test_version_store_without_versions_keeps_the_fts_cost(tmp_path, monkeypatch
 
 
 def _node_bm25(e: SearchEnv, version, statements: list[str] | None = None) -> list[str]:
-    conn = e.docs._conn
+    conn = e.docs._fts_read_conn()  # #851: 노드 검색은 스레드의 읽기 연결에서 읽는다.
     if statements is not None:
         conn.set_trace_callback(statements.append)
     try:
@@ -323,6 +323,7 @@ def test_version_store_without_versions_checks_node_bm25_results_without_sql(tmp
         statements: list[str] = []
         got = _node_bm25(e, scope, statements)
         assert got == plain and plain
+        assert any("doc_nodes_bm25" in s for s in statements)  # 추적이 검색 문장을 본다.
         assert not any("SELECT 1 WHERE" in s for s in statements)
         # 노드 BM25는 개정본 노드의 속성을 색인한다. 본문은 원문 FTS와 벡터에만 들어간다.
         item = law_item("law:Z:1", "z", body="omega raced words", valid_from="2025-01-01")
