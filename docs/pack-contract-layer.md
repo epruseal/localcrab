@@ -262,8 +262,9 @@ SELECT COUNT(*) FROM graph_nodes
 노드가 어느 팩에도 안 걸린 경우다. `load.fallback_tag_without_pack_id_counts()` 가 그
 잔여의 존재를 전역(팩 비한정)으로 탐지한다(localcrab #164) — 실제로 그런 행이 나오면
 어떻게 닫을지(생산자 `pack_id` 필수화 vs 주기적 sweep), 그리고 이 함수를 실제 진단
-표면에 연결할지는 localcrab #325 가 다룬다(이 함수를 호출하는 프로덕션 코드는 현재
-저장소에 없다 — `pack_live_counts`/`incremental_finalize` 계열 전부 테스트 전용).
+표면에 연결할지는 localcrab #325 가 다룬다(`fallback_tag_without_pack_id_counts()`를
+호출하는 프로덕션 코드는 현재 저장소에 없다. `live_pack_state`와 `incremental_finalize`는
+`opencrab/versions/migration.py`가 부른다).
 
 ### 2. `pack_live_counts()` 는 `int | None` 을 돌려준다
 

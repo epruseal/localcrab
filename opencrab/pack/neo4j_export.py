@@ -106,11 +106,11 @@ def export_neo4j_opencrab_ingest(
     ``pack_id`` the export covers the caller's whole scope.
 
     Uses ``export_nodes_scoped``/``export_edges_scoped``, never
-    ``export_nodes``/``export_edges``: the plain pair matches on a 3/5-way OR
-    across ``pack_id``/``source``/``source_id`` that exists for bulk pack
-    export/fork, not authorization -- it is exactly as forgeable as the
-    predicate #147 closed off everywhere else, so it cannot be used to decide
-    what a caller is allowed to export (design #147 §3.4b).
+    ``export_nodes``/``export_edges``: the plain node export matches a node by
+    ``pack_id``, ``source`` OR ``source_id``, and the plain edge export matches
+    an edge by either endpoint's ``pack_id``/``source`` OR its own ``pack_id``.
+    A caller can write those properties, so the plain pair cannot decide what a
+    caller is allowed to export (#147).
     """
     if not getattr(graph, "available", False):
         raise RuntimeError("Graph store is not available.")

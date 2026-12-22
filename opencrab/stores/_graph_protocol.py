@@ -619,10 +619,11 @@ class GraphStoreExtended(Protocol):
     #
     # These 4 methods exist because the 4 above (``get_node_by_id``,
     # ``export_nodes``, ``count_exported_nodes``, ``export_edges``) are
-    # deliberately broad bulk-export surfaces rather than authorization
-    # predicates. The scoped methods keep their existing pack-export use case
-    # separate from permission checks (see issue #147 §3.4(b)/§8). This is a
-    # new surface, not a signature change to the 4 existing methods above.
+    # deliberately broad surfaces rather than authorization predicates
+    # (issue #147). Every read a caller asks for goes through the scoped
+    # methods: the MCP and REST reads, pack export and pack fork. Nothing
+    # under ``opencrab/`` or ``apps/`` calls the plain ``export_nodes``, ``export_edges`` and
+    # ``count_exported_nodes``.
     # ------------------------------------------------------------------
 
     def export_nodes_scoped(
