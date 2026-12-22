@@ -19,6 +19,7 @@ import sys
 from typing import Any
 
 import pytest
+import sqlite_vec
 from click.testing import CliRunner
 from sqlalchemy import text as _sql_text
 
@@ -41,6 +42,10 @@ def _all_rows(data_dir: pathlib.Path) -> dict[str, dict[str, list[str]]]:
             continue
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
+            # vectors.db의 vec0 가상 표는 확장이 있어야 읽는다.
+            con.enable_load_extension(True)
+            sqlite_vec.load(con)
+            con.enable_load_extension(False)
             tables = [r[0] for r in con.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
             out[str(path.relative_to(data_dir))] = {
