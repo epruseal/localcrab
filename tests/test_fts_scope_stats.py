@@ -382,7 +382,8 @@ def test_pack_id_that_is_not_utf8_outside_the_scope(tmp_path):
 def test_row_map_matches_the_sql_join():
     """The row map has the text rows of the SQL join: NULL does not match NULL and
     duplicate FTS rows count per row. A non-text id matches nothing (product writes
-    bind text). An older schema allows a NULL source id, so the table has no NOT NULL."""
+    bind text). An older schema allows a NULL source id, so the table has no NOT NULL.
+    The other FTS rows are orphans with pack index -1 (#955)."""
     from opencrab.stores import _source_fts_rank as frank
     from opencrab.stores._source_fts_sqlite import FTS_DDL
     from opencrab.stores._sql_dialect import SQLITE
@@ -400,7 +401,8 @@ def test_row_map_matches_the_sql_join():
         "SELECT c.id FROM doc_sources_fts_content c JOIN doc_sources s ON s.source_id = c.c0 "
         "WHERE typeof(c.c0) = 'text' AND typeof(s.source_id) = 'text' ORDER BY c.id")]
     got = frank._all_rows(conn, pack_expr)
-    assert got.rowids.tolist() == want == [2, 3]
+    assert got.rowids.tolist() == list(range(1, 8))
+    assert got.rowids[got.pack_index >= 0].tolist() == want == [2, 3]
 
 
 def _ranked_ids(hits):
@@ -557,11 +559,15 @@ def test_the_read_connection_of_an_ended_thread_closes(tmp_path):
     store.close()
 
 
-def test_a_commit_between_the_token_read_and_the_snapshot_opens_no_cache(tmp_path, monkeypatch):
+@pytest.mark.parametrize("logged", [False, True], ids=["token", "change-log"])
+def test_a_commit_between_the_token_read_and_the_snapshot(tmp_path, monkeypatch, logged):
     """The #667 rule: the store reads the token before BEGIN and confirms it after the
     first read. A commit in between gives a snapshot newer than the token. The search
     must not store that row map under the old token, because another search that holds
-    the old snapshot could then read it."""
+    the old snapshot could then read it. With the source change log (#955) the key is
+    the position of the snapshot itself, so the search stores the map."""
+    if not logged:
+        monkeypatch.setattr(LocalSQLDocStore, "_ensure_source_change_log", lambda self, conn: None)
     path = tmp_path / "doc.db"
     store = _store(path)
     _fill(store, [("a", "alpha beta", {"pack_id": "pa"})])
@@ -579,12 +585,13 @@ def test_a_commit_between_the_token_read_and_the_snapshot_opens_no_cache(tmp_pat
             writer.upsert_source("b", "alpha alpha", {"pack_id": "pa"})
         return got
 
-    monkeypatch.setattr(token_source, "read", read_then_commit)
-    got = store.keyword_search("alpha", pack_ids=["pa"])
+    with monkeypatch.context() as patched:
+        patched.setattr(token_source, "read", read_then_commit)
+        got = store.keyword_search("alpha", pack_ids=["pa"])
     assert sorted(h["source_id"] for h in got) == ["a", "b"]
-    assert len(calls) >= 2 and calls[0][0] != calls[-1][0]
-    assert store._fts_scope_cache.counts["stores"] == 0
-    monkeypatch.undo()
+    if not logged:
+        assert len(calls) >= 2 and calls[0][0] != calls[-1][0]
+    assert store._fts_scope_cache.counts["stores"] == store._fts_scope_cache.counts["builds"] == int(logged)
     assert sorted(h["source_id"] for h in store.keyword_search("alpha", pack_ids=["pa"])) == \
         ["a", "b"]
     assert store._fts_scope_cache.counts["stores"] > 0
@@ -657,6 +664,7 @@ def test_pack_mismatch_recomputes_once_without_the_cache(tmp_path, caplog):
     assert got == want
     assert any("recompute" in r.getMessage() for r in caplog.records)
     assert _swap_cached_packs(store._fts_scope_cache) == 0
+    assert store._fts_scope_cache._map is None
     store.keyword_search("alpha beta", pack_ids=scope, limit=20)
     assert _swap_cached_packs(store._fts_scope_cache) > 0
     got_per = _per_shape(store.keyword_search_per_pack("alpha beta", pack_ids=scope,
@@ -782,10 +790,14 @@ def test_cache_follows_writes(tmp_path):
             _shape(fresh.keyword_search(q, pack_ids=["pa", "pb"], limit=500)), q
 
 
-def test_row_map_built_once_per_generation(tmp_path, monkeypatch):
-    """Pack sets of one generation share one row map; a write builds a new one."""
+@pytest.mark.parametrize("logged", [False, True], ids=["token", "change-log"])
+def test_row_map_built_once_per_generation(tmp_path, monkeypatch, logged):
+    """Pack sets of one generation share one row map. A write builds a new one when the
+    database has no source change log, and repairs the old one otherwise (#955)."""
     from opencrab.stores import _source_fts_rank as frank
 
+    if not logged:
+        monkeypatch.setattr(LocalSQLDocStore, "_ensure_source_change_log", lambda self, conn: None)
     store = _store(tmp_path / "doc.db")
     _fill(store, _corpus(4, 30))
     if store._fts_scope_cache is None:
@@ -803,7 +815,7 @@ def test_row_map_built_once_per_generation(tmp_path, monkeypatch):
     assert len(builds) == 1
     store.upsert_source("new", "alpha gamma", {"pack_id": "pa"})
     store.keyword_search("alpha", pack_ids=["pa"])
-    assert len(builds) == 2
+    assert len(builds) == (1 if logged else 2)
 
 
 def test_large_frequency_round_trips():

@@ -11,11 +11,17 @@ SQL의 쓰기도 남고, 기록은 원문과 같은 트랜잭션에서 커밋되
 표는 최근 ``KEPT``행만 남긴다. 트리거가 한 행을 넣을 때마다 그보다 오래된 행을 지운다. ``tag``는 행마다
 다른 난수다. 같은 ``seq``가 다른 이력에서 다시 쓰였는지 가른다.
 
-이 모듈은 정의만 담는다. 단일 SQLite의 쓰기 검사(``_single_file``)는 정의가 같은 트리거를 받아들인다.
-정의를 바꾸면 앞서 배포한 코드가 새 트리거를 거부하므로, 받아들이는 코드를 먼저 배포한다.
+단일 SQLite의 쓰기 검사(``_single_file``)는 정의가 같은 트리거를 받아들인다. 정의를 바꾸면 앞서 배포한
+코드가 새 트리거를 거부하므로, 받아들이는 코드를 먼저 배포한다.
+
+기록되지 않는 쓰기는 트리거를 끈 연결의 쓰기, FTS5 내용 표를 직접 고치는 쓰기, REPLACE가 다른 원문의 rowid를
+차지해 그 행을 밀어내는 쓰기다. 제품은 이런 쓰기를 하지 않는다.
 """
 
 from __future__ import annotations
+
+import sqlite3
+from typing import NamedTuple
 
 from opencrab.stores._source_fts_sqlite import FTS
 
@@ -56,3 +62,70 @@ TRIGGERS: dict[str, str] = {
         (f"{TABLE}_fts_ad", f"DELETE ON {_DOCSIZE}", "fts_rowid", "OLD.id"),
     )
 }
+
+_DEFINITIONS = {("table", TABLE, TABLE_DDL), *(("trigger", name, sql) for name, sql in TRIGGERS.items())}
+_NAMES = ", ".join(f"'{name}'" for name in (TABLE, *TRIGGERS))
+
+
+class Position(NamedTuple):
+    """한 스냅숏에서 읽은 기록의 끝. 같은 값이면 원문과 FTS 행이 같다.
+
+    트리거를 지웠다 되살리는 동안의 쓰기는 기록되지 않는다. 그 일은 ``schema_version``을 올리므로 이 값을
+    함께 둔다.
+    """
+
+    schema_version: int
+    seq: int
+    tag: int
+
+
+def installed(conn: sqlite3.Connection) -> bool:
+    """표와 트리거의 정의가 정확히 같고 표에 다른 트리거가 없는지."""
+    return {tuple(row) for row in conn.execute(
+        f"SELECT type, name, sql FROM main.sqlite_master WHERE name IN ({_NAMES}) "
+        f"OR (type = 'trigger' AND tbl_name = '{TABLE}' COLLATE NOCASE)"
+    )} == _DEFINITIONS
+
+
+def position(conn: sqlite3.Connection) -> Position | None:
+    """열린 읽기 스냅숏의 위치. 기록을 믿을 수 없으면 ``None``이다."""
+    if not installed(conn):
+        return None
+    row = conn.execute(f"SELECT seq, tag FROM main.{TABLE} ORDER BY seq DESC LIMIT 1").fetchone()
+    if row is None:
+        return None
+    return Position(conn.execute("PRAGMA main.schema_version").fetchone()[0], row[0], row[1])
+
+
+def covers(conn: sqlite3.Connection, old: Position, now: Position) -> bool:
+    """``now``의 스냅숏에 ``old`` 뒤의 기록이 빠짐없이 있는지. 아니면 바뀐 행을 가려낼 수 없다."""
+    if old.schema_version != now.schema_version or old.seq > now.seq:
+        return False
+    count, tag = conn.execute(
+        f"SELECT count(*), max(CASE WHEN seq = :seq THEN tag END) FROM main.{TABLE} WHERE seq >= :seq",
+        {"seq": old.seq},
+    ).fetchone()
+    return count == now.seq - old.seq + 1 and tag == old.tag
+
+
+def install(conn: sqlite3.Connection) -> None:
+    """열린 쓰기 트랜잭션에서 표와 트리거를 새로 만든다. 옛 행을 채우지 않으므로 저장소 크기와 무관하다.
+
+    첫 행은 위치의 바탕이다. 실패하면 저장점까지 되돌리고 예외를 올린다.
+    """
+    conn.execute("SAVEPOINT source_change_log")
+    try:
+        for name in TRIGGERS:
+            conn.execute(f"DROP TRIGGER IF EXISTS main.{name}")
+        conn.execute(f"DROP TABLE IF EXISTS main.{TABLE}")
+        conn.execute(TABLE_DDL)
+        for sql in TRIGGERS.values():
+            conn.execute(sql)
+        conn.execute(f"INSERT INTO main.{TABLE}(tag) VALUES (random())")
+    except BaseException:
+        # SQLite가 트랜잭션 전체를 이미 되돌렸으면 저장점도 없다.
+        if conn.in_transaction:
+            conn.execute("ROLLBACK TO SAVEPOINT source_change_log")
+            conn.execute("RELEASE SAVEPOINT source_change_log")
+        raise
+    conn.execute("RELEASE SAVEPOINT source_change_log")

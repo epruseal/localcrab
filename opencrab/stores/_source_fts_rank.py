@@ -30,6 +30,7 @@ from typing import Any
 
 import numpy as np
 
+from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS
 from opencrab.versions.judge import RESERVED_REVISION_PREFIX as REVISION_PREFIX
@@ -64,9 +65,8 @@ class Scope:
     duplicates and empty values. A row is in scope when its pack id is in ``key``.
 
     #842: ``exclude_revisions`` says that ``space_cond`` is ``other_cond`` plus the test
-    that the source id does not start with ``REVISION_PREFIX``. With a scope cache the
-    rank then applies ``other_cond`` in SQL and drops the revision rows with a cached
-    rowid set of the snapshot generation. Without a cache it runs ``space_cond`` as it is.
+    that the source id does not start with ``REVISION_PREFIX``. The rank then applies
+    ``other_cond`` in SQL and drops the revision rows with the flag of the row map.
     """
 
     pack_expr: str
@@ -88,16 +88,34 @@ class Hit:
 
 @dataclass(frozen=True)
 class ScopeRows:
-    """The FTS rows of one requested pack set, sorted by rowid.
+    """FTS rows sorted by rowid: the row map, or the rows of one requested pack set.
 
-    ``pack_index`` points into ``packs``. ``tokens`` is the sum of ``lengths``.
+    ``pack_index`` points into ``packs``. It is -1 for an orphan row, which only the
+    row map holds. ``revision`` is true when the source id starts with
+    ``REVISION_PREFIX``. ``tokens`` is the sum of ``lengths``.
     """
 
     rowids: np.ndarray
     lengths: np.ndarray
     pack_index: np.ndarray
-    packs: tuple[str, ...]
+    revision: np.ndarray
+    packs: tuple[Any, ...]
     tokens: int
+
+
+@dataclass(frozen=True)
+class RowMap:
+    """The row map and the snapshot that it describes (#955).
+
+    ``token`` is the change log position or the ``data_version`` token of that
+    snapshot. ``drift`` is the row count and the token total of the FTS5 averages
+    record minus those of ``rows``. It is (0, 0) unless the index is damaged.
+    """
+
+    pack_expr: str
+    token: Hashable
+    rows: ScopeRows
+    drift: tuple[int, int]
 
 
 @dataclass(frozen=True)
@@ -134,46 +152,72 @@ _EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), ())
 
 
 class ScopeCache:
-    """In-process cache of ``ScopeRows`` for one database version.
+    """In-process cache of the row map and the ``ScopeRows`` of requested pack sets.
 
-    Keys: ``("all", pack_expr)`` holds every row with a source,
-    ``("rows", key)`` holds the rows of one requested pack set, and
-    ``("revisions",)`` holds the sorted rowids of revision sources (#842).
+    One cache per store. A value is valid only for its token. There are two kinds.
 
-    One cache per store. A value is valid only for the version token that the
-    store read before its snapshot and confirmed after the first read in it
-    (the #667 rule). The rule holds only when that first read takes the latest
-    snapshot, so the store ranks on a connection without other open
-    statements (``LocalSQLDocStore._fts_read_conn``). A snapshot older than
-    the current generation gets nothing, so a slow query cannot replace a newer
-    generation. The cache keeps the ``max_entries`` most recently used values
-    of the current generation.
+    - A ``_changes.Position`` (#955) comes from the search snapshot itself, so the
+      value and the token always describe one snapshot. The row map of an earlier
+      position stays, and the next search repairs it (``_repaired``).
+    - The ``data_version`` token of a database without the change log. The store reads
+      it before its snapshot and confirms it after the first read in it (the #667
+      rule). The rule holds only when that first read takes the latest snapshot, so
+      the store ranks on a connection without other open statements
+      (``LocalSQLDocStore._fts_read_conn``). A snapshot older than the current
+      generation gets nothing, so a slow query cannot replace a newer generation.
+
+    The cache keeps one row map and the ``max_entries`` most recently used pack sets
+    of the current token. Every array is immutable by convention: a repair makes new
+    arrays, so a search that still reads the old ones is not disturbed.
     """
 
     def __init__(self, max_entries: int = 8) -> None:
         self._lock = threading.Lock()
         self._token: Hashable | None = None
         self._stamp = 0
+        self._map: RowMap | None = None
         self._entries: OrderedDict[tuple, Any] = OrderedDict()
         self._max = max_entries
         # Totals over the life of the cache. Tests read them.
-        self.counts = {"hits": 0, "stores": 0}
+        self.counts = {"hits": 0, "stores": 0, "builds": 0, "repairs": 0}
 
     def bind(self, token: Hashable | None, stamp: int) -> _Bound | None:
         if token is None:
             return None
         with self._lock:
             if token != self._token:
-                if self._token is not None and self._stamp > stamp:
+                if (self._token is not None and self._stamp > stamp
+                        and not isinstance(token, _changes.Position)):
                     return None
                 self._token, self._stamp = token, stamp
                 self._entries.clear()
         return _Bound(self, token)
 
     def clear(self) -> None:
-        """Drop every value. The next query of the generation builds them again."""
+        """Drop every value. The next query builds them again."""
         with self._lock:
+            self._map = None
             self._entries.clear()
+
+    def _get_map(self, pack_expr: str) -> RowMap | None:
+        with self._lock:
+            found = self._map
+            return found if found is not None and found.pack_expr == pack_expr else None
+
+    def _put_map(self, new: RowMap, *, repaired: bool) -> None:
+        with self._lock:
+            old = self._map
+            if isinstance(new.token, _changes.Position):
+                # A map carries its own position, so an older one is not wrong. It only
+                # costs the next search a longer repair.
+                if (old is not None and isinstance(old.token, _changes.Position)
+                        and old.token.schema_version == new.token.schema_version
+                        and old.token.seq > new.token.seq):
+                    return
+            elif new.token != self._token:
+                return
+            self._map = new
+            self.counts["repairs" if repaired else "builds"] += 1
 
     def _get(self, token: Hashable, key: tuple) -> Any:
         with self._lock:
@@ -206,6 +250,23 @@ class _Bound:
 
     def put(self, key: tuple, value: Any) -> None:
         self._cache._put(self._token, key, value)
+
+    def row_map(self, conn: sqlite3.Connection, pack_expr: str, whole: tuple[int, int]) -> ScopeRows:
+        """The row map of the snapshot: the cached one, a repaired one, or a full build.
+
+        ``whole`` is the row count and the token total of the FTS5 averages record. A
+        repair that does not agree with it is not used.
+        """
+        known = self._cache._get_map(pack_expr)
+        if known is not None and known.token == self._token:
+            return known.rows
+        rows = _repaired(conn, known, self._token) if known is not None else None
+        repaired = rows is not None and _drift(whole, rows) == known.drift
+        if not repaired:
+            rows = _all_rows(conn, pack_expr)
+        self._cache._put_map(RowMap(pack_expr, self._token, rows, _drift(whole, rows)),
+                             repaired=repaired)
+        return rows
 
 
 def phrases(query: str) -> list[str]:
@@ -267,15 +328,49 @@ def _whole_totals(conn: sqlite3.Connection, *, committed: bool) -> tuple[int, in
     return n_rows, tokens
 
 
-def _all_rows(conn: sqlite3.Connection, pack_expr: str) -> ScopeRows:
-    """Every FTS row that has a source, with its length and the pack of its source.
+_REVISION_BYTES = REVISION_PREFIX.encode()
 
-    The rows are the rows of the join that the keyword search uses
+
+class _RowBuilder:
+    """Collect FTS rows one by one. ``_all_rows`` and ``_repaired`` share its rules."""
+
+    def __init__(self, packs: dict[Any, int]) -> None:
+        self.packs = packs
+        self._rows: list[tuple[int, int, int, bool]] = []
+
+    def add(self, rowid: int, sid: bytes | None, pack: int | None, sz: bytes | None) -> None:
+        """Add one content row. ``pack`` is ``None`` when the row has no source."""
+        if sz is None:
+            if pack is None:
+                return  # The averages record does not count this row either.
+            raise RuntimeError("source FTS docsize row missing")
+        self._rows.append((rowid, size_total(sz), -1 if pack is None else pack,
+                           sid is not None and sid.startswith(_REVISION_BYTES)))
+
+    def columns(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        rows = self._rows
+        return tuple(np.fromiter((r[i] for r in rows), dtype=dtype, count=len(rows))
+                     for i, dtype in enumerate((np.int64, np.float64, np.int64, bool)))
+
+
+def _row_map_rows(columns: tuple[np.ndarray, ...], packs: dict[Any, int]) -> ScopeRows:
+    return ScopeRows(*columns, tuple(packs), int(columns[1].sum()))
+
+
+def _drift(whole: tuple[int, int], rows: ScopeRows) -> tuple[int, int]:
+    return whole[0] - len(rows.rowids), whole[1] - rows.tokens
+
+
+def _all_rows(conn: sqlite3.Connection, pack_expr: str) -> ScopeRows:
+    """The row map: every FTS row, with its length and the pack of its source.
+
+    A row has the pack of the source that the keyword search joins to it
     (``doc_sources.source_id = content.c0``): a duplicate FTS row counts once
-    per row and an orphan FTS row does not count. The join runs in Python on
-    three plain scans, because a SQL join with one index lookup per row is
-    slower at a large row count. The result serves every pack set of one
-    snapshot.
+    per row, and an orphan FTS row has pack index -1, so no pack set selects it.
+    The orphan rows make the totals comparable with the FTS5 averages record.
+    The join runs in Python on three plain scans, because a SQL join with one
+    index lookup per row is slower at a large row count. The result serves every
+    pack set of one snapshot.
 
     Source ids and pack ids come back as bytes (``_key_bytes``). SQLite
     compares text by bytes too, and a value that is not valid UTF-8, such as a
@@ -290,31 +385,67 @@ def _all_rows(conn: sqlite3.Connection, pack_expr: str) -> ScopeRows:
         if sid is not None
     }
     sizes = dict(conn.execute(f"SELECT id, sz FROM {DOCSIZE}"))
-    rowids: list[int] = []
-    lengths: list[int] = []
-    pack_index: list[int] = []
+    built = _RowBuilder(packs)
     # The cursor closes on an error too, so no open statement keeps the snapshot.
     content = conn.execute(f"SELECT id, {_key_bytes('c0')} FROM {CONTENT} ORDER BY id")
     try:
         for rowid, sid in content:
-            pack = source_pack.get(sid) if sid is not None else None
-            if pack is None:
-                continue
-            sz = sizes.get(rowid)
-            if sz is None:
-                raise RuntimeError("source FTS docsize row missing")
-            rowids.append(rowid)
-            lengths.append(size_total(sz))
-            pack_index.append(pack)
+            built.add(rowid, sid, source_pack.get(sid) if sid is not None else None,
+                      sizes.get(rowid))
     finally:
         content.close()
-    return ScopeRows(
-        np.asarray(rowids, dtype=np.int64),
-        np.asarray(lengths, dtype=np.float64),
-        np.asarray(pack_index, dtype=np.int64),
-        tuple(packs),
-        sum(lengths),
+    return _row_map_rows(built.columns(), packs)
+
+
+def _touched_sql(pack_expr: str) -> str:
+    """SQL of the FTS rows that the change log names after ``:seq`` (#955).
+
+    These are the logged FTS rowids and the rows whose text source id is logged. Every
+    step is a lookup by key: ``CROSS JOIN`` keeps the log as the outer loop. The four
+    values after the id decide the row as ``_all_rows`` does. ``held`` is 0 when the
+    row is gone.
+    """
+    return (
+        f"WITH log AS (SELECT fts_rowid, source_id FROM main.{_changes.TABLE} WHERE seq > :seq), "
+        "touched(id) AS (SELECT fts_rowid FROM log WHERE fts_rowid IS NOT NULL UNION "
+        f"SELECT c.id FROM log CROSS JOIN {CONTENT} c ON c.c0 = log.source_id) "
+        f"SELECT t.id, c.id IS NOT NULL AS held, {_key_bytes('c.c0')}, d.sz, "
+        f"s.source_id IS NOT NULL, CAST(({pack_expr}) AS BLOB) "
+        f"FROM touched t LEFT JOIN {CONTENT} c ON c.id = t.id "
+        f"LEFT JOIN {DOCSIZE} d ON d.id = t.id "
+        "LEFT JOIN doc_sources s ON s.source_id = c.c0 AND typeof(c.c0) = 'text'"
     )
+
+
+def _repaired(conn: sqlite3.Connection, known: RowMap, now: Hashable) -> ScopeRows | None:
+    """The row map of the snapshot at ``now``, made from ``known`` and the change log.
+
+    ``None`` when the log cannot name every changed row. An entry of the map depends on
+    the content row, the docsize row and the source row of that content row. A change
+    of the first two logs the FTS rowid and a change of the last one logs the source
+    id. So the rows of ``_touched_sql`` hold every entry that can differ. SQLite reads
+    only those rows. The new arrays cost one copy of the map in memory.
+    """
+    if not (isinstance(now, _changes.Position) and isinstance(known.token, _changes.Position)
+            and _changes.covers(conn, known.token, now)):
+        return None
+    old = known.rows
+    built = _RowBuilder({pack: i for i, pack in enumerate(old.packs)})
+    touched: list[int] = []
+    for rowid, held, sid, sz, sourced, pack_id in conn.execute(
+            _touched_sql(known.pack_expr), {"seq": known.token.seq}).fetchall():
+        touched.append(rowid)
+        if held:
+            pack = built.packs.setdefault(pack_id, len(built.packs)) if sourced else None
+            built.add(rowid, sid, pack, sz)
+    if not touched:
+        return old
+    keep = ~np.isin(old.rowids, np.asarray(touched, dtype=np.int64))
+    columns = tuple(
+        np.concatenate([was[keep], new]) for was, new in
+        zip((old.rowids, old.lengths, old.pack_index, old.revision), built.columns(), strict=True))
+    order = np.argsort(columns[0], kind="stable")
+    return _row_map_rows(tuple(c[order] for c in columns), built.packs)
 
 
 def _key_bytes(column: str) -> str:
@@ -338,8 +469,8 @@ def _select(rows: ScopeRows, key: tuple[str, ...]) -> ScopeRows:
     chosen = np.asarray([i for i, p in enumerate(names) if p is not None], dtype=np.int64)
     mask = np.isin(rows.pack_index, chosen)
     lengths = rows.lengths[mask]
-    return ScopeRows(rows.rowids[mask], lengths, rows.pack_index[mask], names,
-                     int(lengths.sum()))
+    return ScopeRows(rows.rowids[mask], lengths, rows.pack_index[mask], rows.revision[mask],
+                     names, int(lengths.sum()))
 
 
 def _space_filter(conn: sqlite3.Connection, scope: Scope, rowids: np.ndarray) -> np.ndarray:
@@ -352,28 +483,6 @@ def _space_filter(conn: sqlite3.Connection, scope: Scope, rowids: np.ndarray) ->
         {**scope.params, "fts_rowids": "[" + ",".join(str(int(r)) for r in rowids) + "]"},
     )), dtype=np.int64)
     return np.isin(rowids, kept)
-
-
-def _revision_rows(conn: sqlite3.Connection) -> np.ndarray:
-    """The sorted FTS rowids whose source id starts with ``REVISION_PREFIX`` (#842).
-
-    The test is the SQL prefix test of the version scope (``substr`` on the text), so it
-    keeps the same rows as ``space_cond``. One scan per snapshot generation.
-    """
-    n = len(REVISION_PREFIX)
-    return np.fromiter((r[0] for r in conn.execute(
-        f"SELECT id FROM {CONTENT} WHERE substr(c0, 1, {n}) = :prefix ORDER BY id",
-        {"prefix": REVISION_PREFIX},
-    )), dtype=np.int64)
-
-
-def _cached(cache: _Bound | None, key: tuple, build: Callable[[], Any]) -> Any:
-    found = cache.get(key) if cache is not None else None
-    if found is None:
-        found = build()
-        if cache is not None:
-            cache.put(key, found)
-    return found
 
 
 def _locate(sorted_ids: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -411,9 +520,13 @@ def rank(
     cache = open_cache() if open_cache is not None and committed else None
     # The row map comes before the empty-table exit, so a missing docsize row
     # raises even when the docsize table is empty.
-    in_scope: ScopeRows = _cached(cache, ("rows", scope.key), lambda: _select(
-        _cached(cache, ("all", scope.pack_expr), lambda: _all_rows(conn, scope.pack_expr)),
-        scope.key))
+    in_scope: ScopeRows | None = cache.get(("rows", scope.key)) if cache is not None else None
+    if in_scope is None:
+        in_scope = _select(
+            _all_rows(conn, scope.pack_expr) if cache is None
+            else cache.row_map(conn, scope.pack_expr, (n_whole, tokens_whole)), scope.key)
+        if cache is not None:
+            cache.put(("rows", scope.key), in_scope)
     n_scope = len(in_scope.rowids)
     if n_whole <= 0 or tokens_whole <= 0 or n_scope <= 0 or in_scope.tokens <= 0:
         return _EMPTY
@@ -436,15 +549,13 @@ def rank(
         found[phrase] = (where, counts)
 
     candidates = np.unique(np.concatenate([w for w, _c in found.values()]))
-    if scope.exclude_revisions and cache is not None:
-        # #842: the version scope has no version (prefix test only). The revision rows
-        # come from the cache of this snapshot generation instead of one SQL per call.
+    if scope.exclude_revisions:
+        # #842: the version scope has no version (prefix test only). The row map flags
+        # the revision rows, so no SQL per call tests the prefix.
         if scope.other_cond is not None:
             other = Scope(scope.pack_expr, scope.params, scope.other_cond, scope.key)
             candidates = candidates[_space_filter(conn, other, in_scope.rowids[candidates])]
-        revisions = _cached(cache, ("revisions",), lambda: _revision_rows(conn))
-        if len(revisions) and len(candidates):
-            candidates = candidates[~np.isin(in_scope.rowids[candidates], revisions)]
+        candidates = candidates[~in_scope.revision[candidates]]
     elif scope.space_cond is not None:
         candidates = candidates[_space_filter(conn, scope, in_scope.rowids[candidates])]
     if not len(candidates):
