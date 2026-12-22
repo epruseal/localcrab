@@ -15,12 +15,14 @@ import pytest
 
 _CLI = [sys.executable, "-c", "from opencrab.cli import main; main()"]
 _ENTRIES = {
+    "init": [*_CLI, "init"],
     "stdio": [*_CLI, "serve"],
     "module": [sys.executable, "-m", "opencrab.mcp.server"],
     # 포트 0은 운영체제가 빈 포트를 고르게 한다. 거부가 사라져도 다른 서비스와 부딪치지 않는다.
     "http": [*_CLI, "serve", "--transport", "http", "--host", "127.0.0.1"],
     "rest": [sys.executable, "-m", "uvicorn", "apps.api.main:app", "--host", "127.0.0.1", "--port", "0"],
 }
+_SERVERS = ["http", "module", "rest", "stdio"]
 
 
 def _start(entry: str, tmp_path, **extra: str) -> subprocess.CompletedProcess[str]:
@@ -41,7 +43,7 @@ def _start(entry: str, tmp_path, **extra: str) -> subprocess.CompletedProcess[st
     )
 
 
-@pytest.mark.parametrize("entry", sorted(_ENTRIES))
+@pytest.mark.parametrize("entry", _SERVERS)
 def test_removed_storage_mode_stops_every_server(tmp_path, entry) -> None:
     done = _start(entry, tmp_path, STORAGE_MODE="docker", POSTGRES_URL="postgresql://u:hidden-pw@127.0.0.1:1/x")
     assert done.returncode != 0
@@ -61,29 +63,52 @@ def test_removed_vector_setting_stops_the_server(tmp_path, name, value) -> None:
     assert list((tmp_path / "data").iterdir()) == []
 
 
-def test_unmigrated_chroma_vectors_stop_the_server(tmp_path) -> None:
-    (tmp_path / "data" / "chroma").mkdir(parents=True)
-    old = tmp_path / "data" / "chroma" / "chroma.sqlite3"
-    conn = sqlite3.connect(old)
+def _kuzu(data) -> None:
+    (data / "graph.kuzu").write_bytes(b"kuzu")
+
+
+def _chroma(data) -> None:
+    (data / "chroma").mkdir()
+    conn = sqlite3.connect(data / "chroma" / "chroma.sqlite3")
     conn.execute("CREATE TABLE embeddings (id INTEGER PRIMARY KEY)")
     conn.execute("INSERT INTO embeddings VALUES (1)")
     conn.commit()
     conn.close()
-    before = old.read_bytes()
-    done = _start("stdio", tmp_path)
-    assert done.returncode != 0
-    assert "docs/migrations.md section 6" in " ".join(done.stderr.split())
-    assert old.read_bytes() == before
-    assert [p.name for p in old.parent.iterdir()] == ["chroma.sqlite3"]
 
 
-@pytest.mark.parametrize("entry", sorted(_ENTRIES))
-def test_unmigrated_kuzu_data_stops_every_server(tmp_path, entry) -> None:
-    (tmp_path / "data").mkdir()
-    old = tmp_path / "data" / "graph.kuzu"
-    old.write_bytes(b"kuzu")
+def _files(data) -> dict[str, bytes]:
+    return {str(p.relative_to(data)): p.read_bytes() for p in data.rglob("*") if p.is_file()}
+
+
+_LEGACY = pytest.mark.parametrize(("make", "section"), [(_kuzu, 8), (_chroma, 6)], ids=["kuzu", "chroma"])
+
+
+@_LEGACY
+@pytest.mark.parametrize("entry", _SERVERS)
+def test_unmigrated_data_stops_every_server(tmp_path, entry, make, section) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    make(data)
+    before = _files(data)
     done = _start(entry, tmp_path)
     assert done.returncode != 0
     # rich 콘솔은 긴 줄을 접으므로 공백을 하나로 줄여 비교한다.
-    assert "docs/migrations.md section 8" in " ".join(done.stderr.split())
-    assert old.read_bytes() == b"kuzu"
+    assert f"docs/migrations.md section {section}" in " ".join(done.stderr.split())
+    after = _files(data)
+    assert {name: after.get(name) for name in before} == before
+
+
+@_LEGACY
+@pytest.mark.parametrize("entry", ["init", "stdio", "module"])
+def test_unmigrated_data_is_reported_before_the_user_setup(tmp_path, entry, make, section) -> None:
+    """사용자가 없다는 안내를 먼저 하면, 안내대로 init을 실행한 사람이 옛 데이터 옆에 빈 저장소를 만든다."""
+    data = tmp_path / "data"
+    data.mkdir()
+    make(data)
+    before = _files(data)
+    done = _start(entry, tmp_path, OPENCRAB_BOOTSTRAP_ON_EMPTY="1")
+    assert done.returncode != 0
+    assert f"docs/migrations.md section {section}" in " ".join(done.stderr.split())
+    assert "opencrab init" not in " ".join(done.stderr.split())
+    assert _files(data) == before
+    assert not (tmp_path / ".env").exists()

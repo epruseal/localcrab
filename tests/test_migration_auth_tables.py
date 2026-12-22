@@ -20,6 +20,7 @@ import os
 import sqlite3
 import sys
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -597,6 +598,14 @@ class TestForwardAbsentTables:
 # ---------------------------------------------------------------------------
 
 
+def _sqlite_timestamp(value: Any) -> Any:
+    """Spell a PostgreSQL datetime the way SQLite's ``datetime('now')`` does, in UTC."""
+    if not isinstance(value, datetime):
+        return value
+    value = value.astimezone(UTC) if value.tzinfo is not None else value
+    return value.strftime("%Y-%m-%d %H:%M:%S.%f" if value.microsecond else "%Y-%m-%d %H:%M:%S")
+
+
 class TestForwardAgainstPostgres:
     def test_auth_rows_are_copied_verbatim(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pg_schema_dsn: str
@@ -613,7 +622,7 @@ class TestForwardAgainstPostgres:
             cols = _cols(mt.SPEC_BY_NAME[table])
             source = _dump(db, table, cols)
             target = {
-                tuple(mt.to_sqlite_timestamp(v) for v in row)
+                tuple(_sqlite_timestamp(v) for v in row)
                 for row in _pg_rows(pg_schema_dsn, table, cols)
             }
             # is_local/disabled/granted come back as bool from PostgreSQL.

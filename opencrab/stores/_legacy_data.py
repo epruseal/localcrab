@@ -33,6 +33,14 @@ def _refusal(what: str, store: str, section: int) -> UnmigratedDataError:
     )
 
 
+def _kuzu_refusal() -> UnmigratedDataError:
+    return _refusal("a Kuzu graph (graph.kuzu)", "graph", 8)
+
+
+def _chroma_refusal() -> UnmigratedDataError:
+    return _refusal("Chroma vectors (chroma/)", "vector", 6)
+
+
 def _chroma_holds_vectors(directory: str) -> bool:
     """로컬 Chroma 폴더에 벡터가 있는지 본다. 읽을 수 없으면 있다고 본다.
 
@@ -52,24 +60,48 @@ def _chroma_holds_vectors(directory: str) -> bool:
         return True
 
 
+def _has_kuzu_graph(settings: Settings) -> bool:
+    # Kuzu 데이터는 드라이버 없이 읽을 수 없으므로 존재만 본다. 판에 따라 파일이거나 폴더다.
+    return os.path.lexists(os.path.join(settings.local_data_dir, "graph.kuzu"))
+
+
+def _has_chroma_vectors(settings: Settings) -> bool:
+    return _chroma_holds_vectors(os.path.join(settings.local_data_dir, "chroma"))
+
+
+def legacy_data_present(settings: Settings) -> bool:
+    """데이터 폴더에 지운 백엔드의 데이터가 있는지 옛 파일만 보고 답한다."""
+    return _has_kuzu_graph(settings) or _has_chroma_vectors(settings)
+
+
+def refuse_missing_store_files(settings: Settings) -> None:
+    """옛 데이터의 자리를 이을 SQLite 파일이 아직 없으면 거부한다. 빈 파일을 만들기 전에 부른다."""
+    def missing(name: str) -> bool:
+        return not os.path.lexists(os.path.join(settings.local_data_dir, name))
+
+    if _has_kuzu_graph(settings) and settings.is_local and missing("graph.db"):
+        raise _kuzu_refusal()
+    if _has_chroma_vectors(settings) and settings.vector_backend_resolved == "sqlite-vec" and missing(settings.vector_db_file):
+        raise _chroma_refusal()
+
+
 def refuse_unmigrated_data(settings: Settings, graph: Any, open_vectors: Callable[[Settings], Any]) -> None:
     """옛 데이터가 있고 새 저장소가 비었으면 ``UnmigratedDataError``를 올린다.
 
-    연결하지 못한 저장소는 0건이 아니라 모르는 상태이므로 판정하지 않는다. 벡터 저장소는 옛 Chroma
-    벡터가 있을 때만 ``open_vectors``로 잠깐 열어 센다.
+    연결하지 못한 저장소는 0건이 아니라 모르는 상태이므로 비었다고 판정하지 않는다. 건수를 읽다가 난
+    연결 오류는 그대로 올린다. 옛 데이터가 있는 폴더에서는 확인하지 못한 채 시작하지 않는다. 벡터
+    저장소는 옛 Chroma 벡터가 있을 때만 ``open_vectors``로 잠깐 열어 센다.
     """
-    # Kuzu 데이터는 드라이버 없이 읽을 수 없으므로 존재만 본다. 판에 따라 파일이거나 폴더다.
-    if os.path.lexists(os.path.join(settings.local_data_dir, "graph.kuzu")):
-        if graph.available and graph.count_nodes() == 0:
-            raise _refusal("a Kuzu graph (graph.kuzu)", "graph", 8)
-    if _chroma_holds_vectors(os.path.join(settings.local_data_dir, "chroma")):
+    if _has_kuzu_graph(settings) and graph.available and graph.count_nodes() == 0:
+        raise _kuzu_refusal()
+    if _has_chroma_vectors(settings):
         vectors = open_vectors(settings)
         try:
             empty = vectors.available and vectors.count() == 0
         finally:
             vectors.close()
         if empty:
-            raise _refusal("Chroma vectors (chroma/)", "vector", 6)
+            raise _chroma_refusal()
 
 
 def warn_unread_json_documents(settings: Settings, docs: Any) -> None:

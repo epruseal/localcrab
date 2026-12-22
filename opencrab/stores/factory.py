@@ -18,7 +18,12 @@ import threading
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
-from opencrab.stores._legacy_data import refuse_unmigrated_data, warn_unread_json_documents
+from opencrab.stores._legacy_data import (
+    legacy_data_present,
+    refuse_missing_store_files,
+    refuse_unmigrated_data,
+    warn_unread_json_documents,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -174,6 +179,7 @@ def make_graph_store(settings: Settings) -> Any:
         path = _single_mode_checks(settings)
         with _reserved_single_file(path) as shared:
             return _build_on_single_file(shared, lambda: LocalGraphStore(db_path=path, shared=shared))
+    refuse_missing_store_files(settings)
     if settings.storage_mode == "pg":
         from opencrab.stores.pg_graph_store import PGGraphStore
 
@@ -188,6 +194,16 @@ def make_graph_store(settings: Settings) -> Any:
         graph.close()
         raise
     return graph
+
+
+def refuse_unmigrated_setup(settings: Settings) -> None:
+    """로컬 사용자를 만들거나 만들라고 안내하기 전에 시작 검사를 먼저 한다(#773).
+
+    안내대로 ``opencrab init``을 실행하면 옮기지 않은 옛 데이터 옆에 빈 저장소가 생긴다. 옛 데이터가
+    없으면 저장소를 열지 않는다. 단일 파일 배치는 사용자를 만들지 않으므로 대상이 아니다.
+    """
+    if not settings.single_sqlite_file and legacy_data_present(settings):
+        make_graph_store(settings).close()
 
 
 def _make_kure_embedding_function(settings: Settings) -> Any:

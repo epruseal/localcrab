@@ -215,6 +215,15 @@ def init(force: bool) -> None:
             "input.[/red]"
         )
         raise SystemExit(1)
+    # 캐시된 설정을 .env가 생기기 전에 굳히지 않으려고 새로 읽는다(_single_mode_requested와 같은 이유).
+    from opencrab.config import Settings
+    from opencrab.stores.factory import refuse_unmigrated_setup
+
+    try:
+        refuse_unmigrated_setup(Settings())
+    except RuntimeError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise SystemExit(1) from exc
     here = Path.cwd()
     src = here / ".env.example"
     dst = here / ".env"
