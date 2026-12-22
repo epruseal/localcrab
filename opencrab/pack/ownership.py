@@ -982,18 +982,20 @@ def delete_pack_row(
     actually removed.
 
     Registry row only -- does NOT touch any graph/doc/sql/vector content
-    tagged with this pack_id. Used only as ``pack_create``'s compensating
-    delete for the ONE branch of the pack lifecycle that deletes at all
-    (#170): an anchor identity conflict caught BEFORE
-    ``builder.add_node`` is ever called, where "no content exists" is
-    proven by control flow, not by a probe. After that first writer call,
+    tagged with this pack_id. It is the compensating delete of a
+    ``creating`` row that the same call reserved, BEFORE that call writes
+    any content (#170). ``pack_create`` and
+    ``pack_ingest(create_if_missing=True)`` use it for an anchor identity
+    conflict. ``pack_fork`` uses it when a check before its first write
+    rejects the fork. There, "no content exists" is
+    proven by control flow, not by a probe. After the first writer call,
     a pack whose anchor cannot be confirmed is demoted with
     ``mark_pack_partial`` instead -- never deleted. (Failures past a
     CONFIRMED anchor -- an optional store rejecting it, or per-item ingest
     errors -- do not keep the row from ``ready`` and are reported only in the
     tool response; see ``pack_create``'s docstring for that distinction.)
-    A full ``pack_delete`` (removing content too) is a separate,
-    not-yet-built tool.
+    ``opencrab.pack.load.delete_pack`` is the separate operator function
+    that removes the content too.
 
     ``only_status`` (#170): when given, the DELETE only matches rows whose
     ``status`` is in this set -- ``AND status IN (...)``. Callers that

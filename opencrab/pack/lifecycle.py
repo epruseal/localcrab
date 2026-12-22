@@ -19,11 +19,13 @@ This module owns the two things built on top of it:
   reached ``ready``.
 
 ONE RULE GOVERNS THIS MODULE, and it is why none of the above has to prove a
-completeness lemma: **nothing here deletes a registry row.** The only deletion
-in the whole lifecycle is ``pack_create``'s branch that fails BEFORE the
+completeness lemma: **nothing here deletes a registry row.** A creating call
+(``pack_create``, ``pack_ingest(create_if_missing=True)``, ``pack_fork``)
+deletes only the row that it reserved itself, and only when it fails BEFORE the
 content writer is ever called, where "no content exists" follows from control
 flow rather than from a probe. Once the writer has run, a pack that cannot be
-finalised is demoted to ``partial`` instead.
+finalised is demoted to ``partial`` instead. The operator function
+``opencrab.pack.load.delete_pack`` removes a whole pack and is separate.
 
 "Finalised" is narrower than "everything went well", and the two ``status``
 fields in play make that easy to misread. A pack becomes ``ready`` when its
@@ -437,9 +439,9 @@ def repair_incomplete_packs(
     repair-registry``.
 
     **This function never deletes a registry row, in any branch, under any
-    argument combination.** It does not import ``delete_pack_row``. The only
-    deletion in this design is ``pack_create``'s anchor-identity-conflict
-    branch, which runs BEFORE the content writer is ever called (see this
+    argument combination.** It does not import ``delete_pack_row``. A
+    creating call deletes its own reserved row only BEFORE the content
+    writer is ever called (see this
     module's docstring) -- a control-flow guarantee this
     function has no access to, since every row it looks at is, by
     definition, one where SOME attempt already ran. The only outcomes here

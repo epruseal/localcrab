@@ -235,9 +235,10 @@ def ontology_query(
 
     Response budget (#546): ``result_caps.apply_response_budget`` gives one of
     three responses. A response within ``QUERY_RESPONSE_CHAR_BUDGET`` is not
-    changed. When the response is over the budget and at least one of two or
-    more results fits, results are dropped from the tail: ``total`` is the
-    number of results returned, and the response carries
+    changed. In a version store the ``as_of`` block counts toward the budget.
+    When the response is over the budget and at least one of two or more
+    results fits, results are dropped from the tail: ``total`` is the number
+    of results returned, and the response carries
     ``results_truncated``, ``omitted_results`` and ``next_offset``. When no
     result fits, the response is only ``{"error": "response_too_large",
     "message": ...}``. That is the case when the first result alone is over the
