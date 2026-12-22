@@ -424,7 +424,7 @@ class TestNeighborSelection:
         for i in range(12):
             _node(store, f"c{i:02d}")
             _edge(store, "hub", "contains", f"c{i:02d}")
-        for name, relation in (("s1", "supports"), ("s0", "supports"), ("m0", "mentions")):
+        for name, relation in (("s1", "supports"), ("s0", "supports"), ("m0", "about")):
             _node(store, name)
             _edge(store, name, relation, "hub")
         _node(store, "x0")
@@ -434,7 +434,7 @@ class TestNeighborSelection:
 
         assert _picked(rows) == [
             ("hub", "cites", "x0", 1),
-            ("m0", "mentions", "hub", 1),
+            ("m0", "about", "hub", 1),
             ("hub", "contains", "c00", 1),
             ("s0", "supports", "hub", 1),
             ("hub", "contains", "c01", 1),
@@ -493,8 +493,10 @@ class TestNeighborSelection:
         ]
 
     @pytest.mark.parametrize("spoiler", ["pack", "space", "bad_edge", "no_node", "already_found"])
-    def test_group_keeps_its_turn_when_its_first_candidate_fails(self, backend, spoiler):
-        """The incoming group's first id fails a check, so its next id takes the same turn."""
+    def test_group_keeps_its_turn_when_its_first_candidates_fail(self, backend, spoiler):
+        """The incoming group's first ids fail a check, so its next id takes the same turn.
+
+        There are more failing ids than one confirmation read covers at this limit."""
         _name, store = backend
         for name in ("hub", "a", "b", "c", "x"):
             _node(store, name)
@@ -503,13 +505,13 @@ class TestNeighborSelection:
         _edge(store, "x", "supports", "hub")
         if spoiler == "already_found":
             _edge(store, "a", "supports", "hub")
-        else:
-            _node(store, "0", pack="B" if spoiler == "pack" else "A", space="t" if spoiler == "space" else "s")
-            _edge(store, "0", "supports", "hub")
-        if spoiler == "bad_edge":
-            _raw(store, f"UPDATE {store._table('graph_edges')} SET properties='[1]' WHERE from_id=:i", {"i": "0"})
-        if spoiler == "no_node":
-            _raw(store, f"DELETE FROM {store._table('graph_nodes')} WHERE node_id=:i", {"i": "0"})
+        for bad in () if spoiler == "already_found" else [f"0{i}" for i in range(9)]:
+            _node(store, bad, pack="B" if spoiler == "pack" else "A", space="t" if spoiler == "space" else "s")
+            _edge(store, bad, "supports", "hub")
+            if spoiler == "bad_edge":
+                _raw(store, f"UPDATE {store._table('graph_edges')} SET properties='[1]' WHERE from_id=:i", {"i": bad})
+            if spoiler == "no_node":
+                _raw(store, f"DELETE FROM {store._table('graph_nodes')} WHERE node_id=:i", {"i": bad})
 
         rows = store.find_neighbors("hub", limit=2, pack_ids=["A"], spaces=["s"])
 
@@ -552,6 +554,23 @@ class TestNeighborSelection:
         rows = store.find_neighbors("hub", pack_ids=["A"], include_unpackaged=True)
 
         assert _ids(rows) == {"ok"}
+
+    def test_rows_that_pass_only_the_sql_filter_are_excluded(self, backend):
+        """The SQL filter compares the JSON text of a composite pack_id, and the
+        space column. The Python policy decides on the value and the merged space."""
+        _name, store = backend
+        for name in ("hub", "ok", "composite", "moved"):
+            _node(store, name)
+            if name != "hub":
+                _edge(store, "hub", "contains", name)
+        for target, raw in (
+            ("composite", '{"id": "composite", "pack_id": ["A"]}'),
+            ("moved", '{"id": "moved", "pack_id": "A", "space": "t"}'),
+        ):
+            _raw(store, f"UPDATE {store._table('graph_nodes')} SET properties=:raw WHERE node_id=:i",
+                 {"raw": raw, "i": target})
+
+        assert _ids(store.find_neighbors("hub", pack_ids=["A", '["A"]'], spaces=["s"])) == {"ok"}
 
     @pytest.mark.parametrize("scope", _SCOPES)
     def test_edge_update_that_moves_the_row_keeps_the_result(self, backend, scope):
