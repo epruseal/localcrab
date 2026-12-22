@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opencrab"
-version = "1.4.0"
+version = "2.0.0"
 description = "MCP server plugin exposing MetaOntology OS grammar to OpenClaw-type agent environments"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -27,7 +27,6 @@ dependencies = [
     "pydantic>=2.0",
     "pydantic-settings>=2.0",
     "python-dotenv>=1.0",
-    "neo4j>=5.0",
     "chromadb>=0.5",
     # tokenizers: chromadb 전이 의존성이지만 상한을 직접 둔다(이슈 #854).
     # tokenizers 1.0은 Tokenizer.enable_truncation/enable_padding을 없앴고
@@ -42,7 +41,6 @@ dependencies = [
     # hamming coarse(np.bitwise_count는 numpy 2.0+)/int8 rerank. chromadb 전이
     # 의존성이지만 opencrab가 직접 import 하므로 명시.
     "numpy>=2.0",
-    "pymongo>=4.0",
     "sqlalchemy>=2.0",
     "psycopg2-binary>=2.9",
     "fastapi>=0.110",
@@ -100,14 +98,6 @@ dev = [
 gguf = [
     "llama-cpp-python>=0.3",
 ]
-# STORAGE_MODE=kuzu의 선택적 qualification fixture에 필요. production graph
-# facade는 qualification이 끝날 때까지 ladybug를 import하지 않는다. ladybug는
-# KùzuDB의 리브랜딩(https://github.com/LadybugDB/ladybug)이며 0.18 이상은
-# 16KB 페이지 커널(RPi5 등)의 madvise 크래시(LadybugDB/ladybug#526/#527)가
-# 수정돼 있다.
-kuzu = [
-    "ladybug>=0.18",
-]
 # STORAGE_MODE=pg (PGGraphStore/PgDocStore/PgVectorStore, 4스토어 PostgreSQL
 # 통합) 에 필요. sqlalchemy/psycopg2-binary 는 이미 기본 dependencies 에 있음
 # (SQLStore 의 기존 PG 지원 경로) — pgvector 는 Postgres 확장(CREATE EXTENSION
@@ -147,7 +137,6 @@ ignore = ["E501"]
 [tool.ruff.lint.per-file-ignores]
 # Imports after load_dotenv()/sys.path.insert() — intentional load-order dependency.
 "apps/api/main.py" = ["E402"]
-"scripts/bench_graph_backends.py" = ["E402"]
 # Math/QA-notation matrix-style variable names (N, M, C, K) — deliberate, not identifiers to rename.
 "tests/test_store_concurrency.py" = ["N806"]
 # pytest fixture re-export (`live` imported from tests/test_pack_load, then injected as a

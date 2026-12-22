@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import replace
 
 import pytest
-from sqlalchemy import create_engine
 from sqlalchemy.exc import DBAPIError
 
 from opencrab.pack.load import _delete_pack_vectors, _vec_meta_update
-from opencrab.stores._pg_url import normalize_pg_url
 from opencrab.stores.pg_graph_store import PGGraphStore
 from opencrab.stores.pg_vector_store import PgVectorStore
 from opencrab.versions import admin_pg as pg
@@ -106,33 +103,6 @@ def test_direct_migration_refuses_before_source_read(env, migration_scripts, tmp
     with pytest.raises(VersionMigrationUnsupportedError):
         getattr(migration, 'migrate_' + kind)(str(source), env.engine, *args[kind], batch=10, limit=None, dry_run=False)
     assert env.q('SELECT count(*) FROM record_tx') == [(1,)]
-
-
-def test_migration_checks_visible_registry(env, migration_scripts, tmp_path):  # noqa: F811
-    from scripts import migrate_to_local
-
-    first = env.schema + '_empty'
-    env.q(f'CREATE SCHEMA {first}')
-    try:
-        url = env.url.replace('search_path%3D', f'search_path%3D{first}%2C')
-        engine = create_engine(normalize_pg_url(url))
-        try:
-            with engine.connect() as conn:
-                assert conn.execute(env.text('SELECT current_schema()')).scalar_one() == first
-                for table in ('packs', 'record_tx'):
-                    resolved = conn.execute(env.text('SELECT to_regclass(:t) = to_regclass(:expected)'),
-                                            {'t': table, 'expected': f'{env.schema}.{table}'})
-                    assert resolved.scalar_one() is True
-            with pytest.raises(VersionMigrationUnsupportedError):
-                schema.reject_version_tables(engine)
-            dest = tmp_path / 'dest.db'
-            with pytest.raises(VersionMigrationUnsupportedError):
-                migrate_to_local.migrate_sql(url, str(dest), logging.getLogger(__name__))
-            assert not dest.exists()
-        finally:
-            engine.dispose()
-    finally:
-        env.q(f'DROP SCHEMA {first}')
 
 
 @pytest.mark.parametrize('change', ['DROP CONSTRAINT vecs_pkey', 'ALTER COLUMN embedding DROP NOT NULL'])

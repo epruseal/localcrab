@@ -607,9 +607,8 @@ def require_local_principal() -> Principal:
       exist creates the file. Hence the ``is_file()`` precheck, which is only
       meaningful where the store is a local file.
 
-    ``settings.is_local`` is ``local`` and ``kuzu``. The other two modes,
-    ``docker`` and ``pg``, both point ``make_sql_store`` at PostgreSQL, where
-    there is no file to check -- they connect (without DDL) and read.
+    ``pg`` mode points ``make_sql_store`` at PostgreSQL, where there is no
+    file to check -- it connects (without DDL) and reads.
 
     A missing ``users`` table is treated as "not bootstrapped", the same as a
     missing file. A *connection* failure is not: swallowing it as "run init"
@@ -822,9 +821,8 @@ def maybe_bootstrap_on_empty() -> Principal | None:
     require_local_principal()``.
 
     G1-G4 (§3.1) gate every side effect: opt-in must be exactly "1"
-    (``bootstrap_on_empty_requested``), storage mode must be exactly
-    "local" (narrower than ``settings.is_local``, which also allows
-    "kuzu" -- the plugin contract only ever pins a local sqlite store),
+    (``bootstrap_on_empty_requested``), storage mode must be "local" (the
+    plugin contract only ever pins a local sqlite store),
     ``LOCAL_DATA_DIR`` must be explicitly set and non-blank, must not
     contain "?" (sqlalchemy's sqlite URL parsing truncates there, splitting
     the checked/locked path from the connected one), and must already
@@ -867,8 +865,7 @@ def maybe_bootstrap_on_empty() -> Principal | None:
             _close_store(sql)
         return None if outcome is _NOT_FOUND else outcome
 
-    # G2: exactly "local" -- narrower than settings.is_local (also true for
-    # "kuzu"), since the plugin contract pins a local sqlite store only.
+    # G2: the plugin contract pins a local sqlite store only.
     if settings.storage_mode != "local":
         raise RuntimeError(
             "OPENCRAB_BOOTSTRAP_ON_EMPTY requires STORAGE_MODE=local -- got "

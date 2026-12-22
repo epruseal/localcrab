@@ -380,17 +380,12 @@ def migration_scripts(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 
-def test_migrations_refuse_before_creating_targets(db, tmp_path, migration_scripts):
-    import logging
+def test_graph_migration_refuses_installed_target(db, migration_scripts):
     from types import SimpleNamespace
 
-    from scripts import migrate_graph_identity, migrate_to_local
+    from scripts import migrate_graph_identity
 
     db.install()
-    target = tmp_path / 'empty.db'
-    with pytest.raises(VersionMigrationUnsupportedError):
-        migrate_to_local.migrate_sql(db.url, str(target), logging.getLogger(__name__))
-    assert not target.exists()
     with pytest.raises(VersionMigrationUnsupportedError):
         migrate_graph_identity._store(SimpleNamespace(backend='pg', pg_url=db.url, pg_schema=db.schema))
     assert db.q('SELECT count(*) FROM graph_nodes') == [(0,)]

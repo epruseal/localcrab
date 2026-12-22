@@ -1056,11 +1056,7 @@ def test_single_rejects_bad_settings(tmp_path, monkeypatch, _fresh_single_regist
     os.symlink(root, link)
     data_dir_message = "single SQLite requires LOCAL_DATA_DIR to be the database directory"
     rows = [
-        ("docker", {"STORAGE_MODE": "docker"}, None, _FACTORY_NAMES, RuntimeError,
-         "single SQLite requires STORAGE_MODE=local"),
         ("pg", {"STORAGE_MODE": "pg"}, None, _FACTORY_NAMES, RuntimeError,
-         "single SQLite requires STORAGE_MODE=local"),
-        ("kuzu", {"STORAGE_MODE": "kuzu"}, None, _FACTORY_NAMES, RuntimeError,
          "single SQLite requires STORAGE_MODE=local"),
         ("chroma", {"VECTOR_BACKEND": "chroma"}, None, _FACTORY_NAMES, RuntimeError,
          "single SQLite requires the sqlite-vec vector backend"),

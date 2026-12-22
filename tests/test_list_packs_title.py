@@ -7,9 +7,6 @@ from __future__ import annotations
 
 import pytest
 
-from opencrab.common.graph_identity import GraphWriteCapabilityUnavailable
-from opencrab.stores.kuzu_graph_store import KuzuUnavailableGraphStore
-
 # ---------------------------------------------------------------------------
 # LocalGraphStore
 # ---------------------------------------------------------------------------
@@ -65,30 +62,3 @@ def test_local_list_packs_empty_when_no_anchor_no_pkg_title(local_store):
     assert row["sample_title"] == ""
 
 
-# ---------------------------------------------------------------------------
-# Kuzu capability-negative facade
-# ---------------------------------------------------------------------------
-
-@pytest.fixture
-def kuzu_store(tmp_path):
-    yield KuzuUnavailableGraphStore()
-
-
-def test_kuzu_list_packs_uses_anchor_title(kuzu_store):
-    with pytest.raises(GraphWriteCapabilityUnavailable):
-        kuzu_store.upsert_node("Dataset", "dataset:mypkg", {"pack_id": "mypkg"})
-
-
-def test_kuzu_list_packs_anchor_beats_other_titles(kuzu_store):
-    with pytest.raises(GraphWriteCapabilityUnavailable):
-        kuzu_store.upsert_node("Dataset", "dataset:pkg", {"pack_id": "pkg"})
-
-
-def test_kuzu_list_packs_falls_back_to_source_package_title(kuzu_store):
-    with pytest.raises(GraphWriteCapabilityUnavailable):
-        kuzu_store.upsert_node("Thing", "t1", {"pack_id": "extpkg"})
-
-
-def test_kuzu_list_packs_empty_when_no_anchor_no_pkg_title(kuzu_store):
-    with pytest.raises(GraphWriteCapabilityUnavailable):
-        kuzu_store.upsert_node("Thing", "t1", {"pack_id": "bare"})

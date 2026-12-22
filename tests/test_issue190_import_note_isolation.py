@@ -11,7 +11,7 @@ vault 임포트를 중단시켰다. 이 파일은 이슈 #190 설계(3라운드 
   "unverifiable"을 반환해 생긴 ``ValueError``(고정 문구
   "cannot verify existing ownership on this backend" 포함)는 치명(전파).
 - ``OSError``: ``_collect_notes``에서 파일 1건을 못 읽는 것은 항목 국소
-  (격리)이지만, 쓰기 루프 안에서(``LocalDocStore.upsert_source`` 등) 나는
+  (격리)이지만, 쓰기 루프 안에서(``upsert_source`` 등) 나는
   것은 스토어 전체의 쓰기 불가를 뜻하므로 치명(전파).
 
 ``tests/test_store_receipt_callers.py``의 ``_load_module_from_path``/
@@ -71,9 +71,9 @@ def _write_note(tmp_path: Path, rel_path: str, text: str = "content") -> Path:
 
 def _wire_stores(import_mod, monkeypatch, fake_builder):
     monkeypatch.setattr(import_mod, "OntologyBuilder", MagicMock(return_value=fake_builder))
-    monkeypatch.setattr(import_mod, "Neo4jStore", MagicMock())
-    monkeypatch.setattr(import_mod, "LocalDocStore", MagicMock())
-    monkeypatch.setattr(import_mod, "SQLStore", MagicMock())
+    monkeypatch.setattr(import_mod, "make_graph_store", MagicMock())
+    monkeypatch.setattr(import_mod, "make_doc_store", MagicMock())
+    monkeypatch.setattr(import_mod, "make_sql_store", MagicMock())
 
 
 def _run_unlocked(import_mod, tmp_path, notes):
@@ -82,10 +82,6 @@ def _run_unlocked(import_mod, tmp_path, notes):
     with principal_scope(Principal(user_id="test-user", is_local=True, disabled=False)):
         return import_mod._import_vault_unlocked(
             vault_root=tmp_path,
-            neo4j_uri="bolt://x",
-            neo4j_user="u",
-            neo4j_password="p",
-            neo4j_database="d",
             local_data_dir=tmp_path,
             notes=notes,
         )
@@ -202,7 +198,6 @@ def test_pack_registry_unavailable_runtime_error_aborts(import_mod, tmp_path, mo
         with pytest.raises(RuntimeError, match="pack registry unavailable"):
             import_mod._import_vault_unlocked(
                 vault_root=tmp_path,
-                neo4j_uri="bolt://x", neo4j_user="u", neo4j_password="p", neo4j_database="d",
                 local_data_dir=tmp_path,
                 notes=notes,
             )
@@ -235,7 +230,6 @@ def test_pack_ownership_errors_abort_entire_run(import_mod, tmp_path, monkeypatc
         with pytest.raises(exc_cls):
             import_mod._import_vault_unlocked(
                 vault_root=tmp_path,
-                neo4j_uri="bolt://x", neo4j_user="u", neo4j_password="p", neo4j_database="d",
                 local_data_dir=tmp_path,
                 notes=notes,
             )
@@ -310,12 +304,12 @@ def test_write_phase_os_error_aborts_entire_run(import_mod, tmp_path, monkeypatc
     fake_builder.add_node.return_value = OK_RECEIPT
     fake_builder.add_edge.return_value = OK_RECEIPT
     monkeypatch.setattr(import_mod, "OntologyBuilder", MagicMock(return_value=fake_builder))
-    monkeypatch.setattr(import_mod, "Neo4jStore", MagicMock())
-    monkeypatch.setattr(import_mod, "SQLStore", MagicMock())
+    monkeypatch.setattr(import_mod, "make_graph_store", MagicMock())
+    monkeypatch.setattr(import_mod, "make_sql_store", MagicMock())
 
     fake_docs = MagicMock()
     fake_docs.upsert_source.side_effect = OSError("No space left on device")
-    monkeypatch.setattr(import_mod, "LocalDocStore", MagicMock(return_value=fake_docs))
+    monkeypatch.setattr(import_mod, "make_doc_store", MagicMock(return_value=fake_docs))
 
     with pytest.raises(OSError, match="No space left"):
         _run_unlocked(import_mod, tmp_path, notes)
@@ -496,7 +490,6 @@ def test_import_vault_collects_before_acquiring_lock(import_mod, tmp_path, monke
     with pytest.raises(RuntimeError, match="collect failed before any lock"):
         import_mod.import_vault(
             vault_root=tmp_path,
-            neo4j_uri="bolt://x", neo4j_user="u", neo4j_password="p", neo4j_database="d",
             local_data_dir=tmp_path,
         )
 
@@ -536,7 +529,6 @@ def test_import_vault_merges_collection_failures(import_mod, tmp_path, monkeypat
 
     result = import_mod.import_vault(
         vault_root=tmp_path,
-        neo4j_uri="bolt://x", neo4j_user="u", neo4j_password="p", neo4j_database="d",
         local_data_dir=tmp_path,
     )
 

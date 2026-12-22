@@ -85,8 +85,7 @@ cat packaging/agent-plugin/tools/env_contract.py
 
 `ENV_CONTRACT` 분류 중 특히 주의할 것:
 
-- **외부 전송 결정**: `POSTGRES_URL`, `NEO4J_URI`/`NEO4J_USER`/`NEO4J_PASSWORD`,
-  `MONGODB_URI`, `CHROMA_HOST`/`CHROMA_PORT`, `OPENAI_API_BASE`,
+- **외부 전송 결정**: `POSTGRES_URL`, `CHROMA_HOST`/`CHROMA_PORT`, `OPENAI_API_BASE`,
   `OPENAI_API_KEY`, `EMBEDDING_BACKEND` — 값에 따라 서버가 어디로 나가는지가
   바뀐다.
 - **상태 위치**: `LOCAL_DATA_DIR`, `VECTOR_DB_FILE`(절대경로 지정 시

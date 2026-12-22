@@ -169,7 +169,7 @@ class CountResult:
     `status` distinguishes a real 0 from a degraded count:
       - "ok": value is accurate
       - "unavailable": underlying store is not connected
-      - "timeout": query exceeded a deadline (mongo timeout, etc.)
+      - "timeout": query exceeded a deadline (statement timeout, etc.)
       - "error": unexpected exception; see `detail`
     """
 
@@ -207,15 +207,8 @@ def _limits_for_tier(tier: str) -> dict[str, int | None]:
 
 
 def _is_timeout_exc(exc: BaseException) -> bool:
-    """Detect Mongo / generic timeout-shaped exceptions without hard pymongo dep."""
-    name = type(exc).__name__
-    return name in {
-        "ExecutionTimeout",
-        "NetworkTimeout",
-        "ServerSelectionTimeoutError",
-        "WTimeoutError",
-        "TimeoutError",
-    }
+    """Detect timeout exceptions by name: the builtin and the SQLAlchemy pool share it."""
+    return type(exc).__name__ == "TimeoutError"
 
 
 def _classify_count_exc(exc: BaseException) -> CountResult:
@@ -295,15 +288,6 @@ def _count_user_nodes(docs: Any, user_id: str) -> CountResult:
     if not _docs_available(docs):
         return CountResult(value=0, status="unavailable")
 
-    if hasattr(docs, "_db"):
-        # OR across top-level (preferred) and legacy nested `properties.owner_id`.
-        query = {"$or": [{"owner_id": user_id}, {"properties.owner_id": user_id}]}
-        try:
-            value = int(docs._db["nodes"].count_documents(query))
-            return CountResult(value=value, status="ok")
-        except Exception as exc:
-            return _classify_count_exc(exc)
-
     try:
         rows = docs.list_nodes()
     except Exception as exc:
@@ -321,14 +305,6 @@ def _count_user_nodes(docs: Any, user_id: str) -> CountResult:
 def _count_user_sources(docs: Any, user_id: str) -> CountResult:
     if not _docs_available(docs):
         return CountResult(value=0, status="unavailable")
-
-    if hasattr(docs, "_db"):
-        query = {"$or": [{"user_id": user_id}, {"metadata.user_id": user_id}]}
-        try:
-            value = int(docs._db["sources"].count_documents(query))
-            return CountResult(value=value, status="ok")
-        except Exception as exc:
-            return _classify_count_exc(exc)
 
     try:
         rows = docs.list_sources()
@@ -348,17 +324,6 @@ def _count_user_queries(docs: Any, user_id: str) -> CountResult:
     if not _docs_available(docs):
         return CountResult(value=0, status="unavailable")
 
-    if hasattr(docs, "_db"):
-        try:
-            value = int(
-                docs._db["audit_log"].count_documents(
-                    {"subject_id": user_id, "event_type": {"$in": list(QUERY_EVENTS)}}
-                )
-            )
-            return CountResult(value=value, status="ok")
-        except Exception as exc:
-            return _classify_count_exc(exc)
-
     try:
         rows = docs.get_audit_log(limit=500)
     except TypeError:
@@ -369,7 +334,7 @@ def _count_user_queries(docs: Any, user_id: str) -> CountResult:
     matched = sum(
         1
         for row in rows
-        if row.get("actor") == user_id and row.get("event_type") in QUERY_EVENTS
+        if row.get("subject_id") == user_id and row.get("event_type") in QUERY_EVENTS
     )
     return CountResult(value=matched, status="ok")
 
@@ -378,22 +343,6 @@ def _recent_activity(docs: Any, user_id: str, limit: int = 8) -> list[dict[str, 
     if not _docs_available(docs):
         return []
 
-    if hasattr(docs, "_db"):
-        cursor = (
-            docs._db["audit_log"]
-            .find({"subject_id": user_id}, {"_id": 0})
-            .sort("timestamp", -1)
-            .limit(limit)
-        )
-        return [
-            {
-                "event_type": row.get("event_type"),
-                "timestamp": row.get("timestamp"),
-                "details": row.get("details") or {},
-            }
-            for row in cursor
-        ]
-
     try:
         rows = docs.get_audit_log(limit=100)
     except TypeError:
@@ -401,12 +350,12 @@ def _recent_activity(docs: Any, user_id: str, limit: int = 8) -> list[dict[str, 
     except Exception:
         return []
 
-    filtered = [row for row in rows if row.get("actor") == user_id][:limit]
+    filtered = [row for row in rows if row.get("subject_id") == user_id][:limit]
     return [
         {
             "event_type": row.get("event_type"),
             "timestamp": row.get("timestamp"),
-            "details": row.get("payload") or {},
+            "details": row.get("details") or {},
         }
         for row in filtered
     ]
@@ -448,11 +397,6 @@ def _build_context() -> ApiContext:
         # parsed inside HybridQuery, say -- and stopping the boundary earlier
         # left four open stores, the vector one holding chroma.lock, for the
         # traceback to carry off.
-        try:
-            graph.ensure_constraints()
-        except Exception as exc:
-            logger.debug("Skipping graph constraint bootstrap: %s", exc)
-
         return ApiContext(
             settings=settings,
             graph=graph,
@@ -533,7 +477,7 @@ async def lifespan(app: FastAPI) -> Any:
 
 app = FastAPI(
     title="OpenCrab SaaS API",
-    version="1.4.0",
+    version="2.0.0",
     lifespan=lifespan,
 )
 

@@ -119,7 +119,7 @@ def tool(
     query throughput — protecting billing IS a correctness goal, which is
     the entire reason issue #105 exists. `writes=False` is safe here because
     the contention this lock would otherwise be needed for DOESN'T HAPPEN:
-    billing_events lives in its own SQLite file (`billing.db`, local/kuzu
+    billing_events lives in its own SQLite file (`billing.db`, local
     mode — see `opencrab.stores.factory.make_billing_sql_store`), separate
     from the write.lock'd tables' file (`opencrab.db`). SQLite's write lock
     is per-file, so a billing insert never contends with an unrelated write

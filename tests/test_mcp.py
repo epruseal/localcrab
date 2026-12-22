@@ -1129,17 +1129,10 @@ class TestOntologyBuilder:
         return SQLStore("sqlite:///:memory:")
 
     @pytest.fixture
-    def builder(self, fast_mongo_timeout, sql):
-        # fast_mongo_timeout (tests/conftest.py) 는 이 fixture 재구성 시마다
-        # MongoStore가 실제로 5s씩 기다리던 연결 실패를 ~100ms로 단축한다
-        # (Neo4jStore는 DNS 실패로 이미 빠름, 병목이 아니었음).
+    def builder(self, unavailable_graph, unavailable_docs, sql):
         from opencrab.ontology.builder import OntologyBuilder
-        from opencrab.stores.mongo_store import MongoStore
-        from opencrab.stores.neo4j_store import Neo4jStore
 
-        neo4j = Neo4jStore("bolt://invalid:7687", "neo4j", "pw")
-        mongo = MongoStore("mongodb://invalid:27017", "db")
-        return OntologyBuilder(neo4j, mongo, sql)
+        return OntologyBuilder(unavailable_graph, unavailable_docs, sql)
 
     @pytest.fixture
     def pack_id(self, sql):
@@ -1162,7 +1155,7 @@ class TestOntologyBuilder:
         assert result["space"] == "subject"
         assert result["node_type"] == "User"
         assert "stores" in result
-        # #148 point 6: neo4j (the graph store, system of record) is
+        # #148 point 6: the graph store (system of record) is
         # unavailable, so the builder now refuses the whole fan-out instead
         # of still writing the SQL registry -- a doc/sql row with no graph
         # node would be invisible to every pack-scoped read.
@@ -1214,16 +1207,14 @@ class TestOntologyBuilder:
 
 class TestReBACEngine:
     @pytest.fixture
-    def engine(self):
+    def engine(self, unavailable_graph):
         from opencrab.ontology.rebac import ReBACEngine
-        from opencrab.stores.neo4j_store import Neo4jStore
         from opencrab.stores.sql_store import SQLStore
 
-        neo4j = Neo4jStore("bolt://invalid:7687", "neo4j", "pw")
         sql = SQLStore("sqlite:///:memory:")
         from tests._pack_fixtures import ensure_test_user
         ensure_test_user(sql, "test-user")
-        return ReBACEngine(neo4j, sql)
+        return ReBACEngine(unavailable_graph, sql)
 
     def test_check_denied_when_no_policy_no_graph(self, engine):
         decision = engine.check("u1", "view", "doc1")
@@ -1265,26 +1256,24 @@ class TestReBACEngine:
 
 
 # ---------------------------------------------------------------------------
-# ImpactEngine unit tests (with SQLite, no Neo4j)
+# ImpactEngine unit tests (with SQLite, no graph)
 # ---------------------------------------------------------------------------
 
 
 class TestImpactEngine:
     @pytest.fixture
-    def engine(self):
+    def engine(self, unavailable_graph):
         from opencrab.ontology.impact import ImpactEngine
-        from opencrab.stores.neo4j_store import Neo4jStore
         from opencrab.stores.sql_store import SQLStore
 
-        neo4j = Neo4jStore("bolt://invalid:7687", "neo4j", "pw")
         sql = SQLStore("sqlite:///:memory:")
         from tests._pack_fixtures import ensure_test_user
         ensure_test_user(sql, "test-user")
-        return ImpactEngine(neo4j, sql)
+        return ImpactEngine(unavailable_graph, sql)
 
     # #147: pack_ids is now a required keyword-only argument on both
     # analyse() and lever_simulate(). Every test in this class builds its
-    # ImpactEngine on a Neo4jStore pointed at "bolt://invalid:7687"
+    # ImpactEngine on an unavailable graph store
     # (self._neo4j.available is False), so the pack-scoped branches inside
     # analyse()/lever_simulate() (anchor lookup, neighbour traversal) never
     # execute -- pack_ids=[] is passed for call-shape only and does not

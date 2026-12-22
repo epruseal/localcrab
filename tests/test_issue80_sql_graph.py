@@ -1,27 +1,21 @@
 """Behavioral issue #80 graph-store qualification tests.
 
-SQLite tests use real temporary databases.  PostgreSQL and Neo4j tests are
-enabled only by the disposable service environment prepared by CI.  Kùzu is
-tested as a capability-negative facade and never imports its optional driver.
+SQLite tests use real temporary databases.  PostgreSQL tests are enabled only
+by the disposable service environment prepared by CI.
 """
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import ipaddress
-import json
 import os
-import stat
 import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import pytest
 
@@ -29,15 +23,10 @@ from opencrab.common.graph_identity import (
     DryRunMigrationRequest,
     EdgeIdentityConflict,
     GraphMigrationFixtureOnlyError,
-    GraphQueryWriteRejected,
-    GraphReadCapabilityUnavailable,
     GraphSchemaMigrationRequired,
-    GraphWriteCapabilityUnavailable,
     NodeIdentityConflict,
     canonical_edge_digest,
-    canonical_node_digest,
 )
-from opencrab.stores.kuzu_graph_store import KuzuGraphStore, KuzuUnavailableGraphStore
 from opencrab.stores.local_graph_store import LocalGraphStore
 from tests.issue80_migration import FixtureHandle
 
@@ -170,44 +159,8 @@ def test_sqlite_writer_and_protocol_behavior_actual() -> None:
             _expect(EdgeIdentityConflict, lambda: store.upsert_edge(
                 "Person", "a", "knows", "Person", "b", {"weight": 2}
             ))
-            assert store.run_cypher("SELECT 1") == []
         finally:
             store.close()
-
-
-def test_kuzu_capability_negative_actual() -> None:
-    path = "/private/tmp/issue80-kuzu-never-created/graph.kuzu"
-    facade = KuzuUnavailableGraphStore(path)
-    assert facade.available is False
-    assert facade.schema_state == "disabled"
-    _expect(GraphWriteCapabilityUnavailable, lambda: facade.upsert_node("Person", "n", {}))
-    _expect(GraphWriteCapabilityUnavailable, lambda: facade.upsert_nodes_batch([]))
-    _expect(GraphWriteCapabilityUnavailable, lambda: facade.delete_node("Person", "n"))
-    _expect(GraphReadCapabilityUnavailable, lambda: facade.inspect_graph_identity())
-    _expect(GraphReadCapabilityUnavailable, lambda: facade.run_cypher("MATCH (n) RETURN n"))
-    _expect(GraphQueryWriteRejected, lambda: facade.run_cypher("CREATE (n)"))
-    _expect(GraphWriteCapabilityUnavailable, lambda: KuzuGraphStore(path))
-
-
-def test_kuzu_capability_and_writer_ast_inventory_actual() -> None:
-    source_path = Path(__file__).resolve().parents[1] / "opencrab/stores/kuzu_graph_store.py"
-    tree = ast.parse(source_path.read_text(encoding="utf-8"))
-    classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
-    assert classes == {"KuzuGraphStore", "KuzuUnavailableGraphStore"}
-    optional_imports = {
-        alias.name.split(".")[0]
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.Import, ast.ImportFrom))
-        for alias in node.names
-    }
-    assert not optional_imports.intersection({"ladybug", "kuzu"})
-    sinks = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-        and node.func.attr in {"execute", "executemany", "commit", "rollback"}
-    ]
-    assert sinks == []
-    assert canonical_node_digest("Person", None, {"id": "n"})
 
 
 def _required_service_env(*names: str) -> dict[str, str]:
@@ -398,207 +351,3 @@ def test_pg_runtime_jsonb_string_scalar_property_is_rejected_not_reparsed() -> N
         classified = report.graph_only[0]
         assert classified.healable is False
         assert classified.reason == recon.REASON_PROPERTY_ERROR
-
-
-@dataclass(frozen=True)
-class _Neo4jEndpointCapability:
-    uri: str
-    user: str
-    password: str
-    database: str
-    port: int
-    run_nonce: str
-    container_name: str
-
-    def preflight_database(self, driver_factory: Callable[..., Any] | None = None) -> None:
-        if driver_factory is None:
-            from neo4j import GraphDatabase
-            driver_factory = GraphDatabase.driver
-        driver = driver_factory(self.uri, auth=(self.user, self.password))
-        try:
-            with driver.session(database=self.database) as session:
-                record = session.run(
-                    "CALL db.info() YIELD name RETURN name AS database"
-                ).single()
-                if record is None or record["database"] != "neo4j":
-                    raise RuntimeError("Neo4j preflight database mismatch")
-        finally:
-            driver.close()
-
-    def open(
-        self,
-        store_factory: Callable[..., Any] | None = None,
-        driver_factory: Callable[..., Any] | None = None,
-    ) -> Any:
-        self.preflight_database(driver_factory=driver_factory)
-        if store_factory is None:
-            from opencrab.stores.neo4j_store import Neo4jStore
-            store_factory = Neo4jStore
-        return store_factory(self.uri, self.user, self.password, self.database)
-
-
-def _capability_from_environment() -> _Neo4jEndpointCapability:
-    env = _required_service_env(
-        "OPENCRAB_ISSUE80_NEO4J_CAPABILITY_FILE", "OPENCRAB_NEO4J_TEST_URI",
-        "OPENCRAB_NEO4J_TEST_USER", "OPENCRAB_NEO4J_TEST_PASSWORD",
-        "OPENCRAB_NEO4J_TEST_DATABASE", "OPENCRAB_ISSUE80_NEO4J_DISPOSABLE",
-        "OPENCRAB_ISSUE80_SERVICE_APPLY",
-    )
-    if env["OPENCRAB_ISSUE80_NEO4J_DISPOSABLE"] != "1" or env["OPENCRAB_ISSUE80_SERVICE_APPLY"] != "1":
-        pytest.fail("issue80 disposable Neo4j capability is required")
-    path = Path(env["OPENCRAB_ISSUE80_NEO4J_CAPABILITY_FILE"])
-    if not path.is_absolute() or path.is_symlink() or not path.is_file():
-        pytest.fail("Neo4j capability must be an absolute regular file")
-    if stat.S_IMODE(path.stat().st_mode) != 0o600:
-        pytest.fail("Neo4j capability must be mode 0600")
-    value = json.loads(path.read_text(encoding="utf-8"))
-    if set(value) != {"schema", "uri", "port", "user", "password", "database", "run_nonce", "container_name"}:
-        pytest.fail("Neo4j capability key set is invalid")
-    if value["schema"] != "issue80-neo4j-capability-v1":
-        pytest.fail("Neo4j capability schema is invalid")
-    split = urlsplit(env["OPENCRAB_NEO4J_TEST_URI"])
-    if split.scheme not in {"bolt", "neo4j"} or split.hostname != "127.0.0.1" or split.port is None:
-        pytest.fail("Neo4j URI must use literal loopback and a port")
-    if value["uri"] != env["OPENCRAB_NEO4J_TEST_URI"] or int(value["port"]) != split.port:
-        pytest.fail("Neo4j capability endpoint does not match environment")
-    if value["user"] != env["OPENCRAB_NEO4J_TEST_USER"] or value["password"] != env["OPENCRAB_NEO4J_TEST_PASSWORD"]:
-        pytest.fail("Neo4j capability credentials do not match environment")
-    if value["database"] != "neo4j" or env["OPENCRAB_NEO4J_TEST_DATABASE"] != "neo4j":
-        pytest.fail("Neo4j capability database is not neo4j")
-    return _Neo4jEndpointCapability(
-        env["OPENCRAB_NEO4J_TEST_URI"], value["user"], value["password"],
-        value["database"], split.port, value["run_nonce"], value["container_name"],
-    )
-
-
-@contextmanager
-def _neo4j_runtime() -> Iterator[Any]:
-    capability = _capability_from_environment()
-    store = capability.open()
-    try:
-        assert store.available
-        assert store.ping()
-        yield store
-    finally:
-        store.close()
-
-
-def test_neo4j_runtime_identity_and_provenance() -> None:
-    with _neo4j_runtime() as store:
-        a, b = (
-            store.upsert_node("Person", f"issue80-neo-{uuid.uuid4().hex}-a", {"name": "a"}, "subject", return_receipt=True),
-            store.upsert_node("Person", f"issue80-neo-{uuid.uuid4().hex}-b", {"name": "b"}, "subject", return_receipt=True),
-        )
-        store.upsert_edge("Person", a.node_id, "knows", "Person", b.node_id, {"weight": 1})
-        digest = store.get_node_digest(a.node_id, node_type="Person")
-        assert digest
-        changed = store.reclassify_node(
-            a.node_id, expected_current_digest=digest, new_type="Agent",
-            new_space_id="subject", new_properties={"name": "updated"}, return_receipt=True,
-        )
-        assert changed.node_type == "Agent"
-        assert store.get_node("Agent", a.node_id) is not None
-
-
-def test_neo4j_runtime_has_pack_rows() -> None:
-    """#776: a node tag, an edge tag and a number tag, against a real server."""
-    run = uuid.uuid4().hex
-    number = uuid.uuid4().int % 10**14 + 1
-    a, b = f"issue776-{run}-a", f"issue776-{run}-b"
-    with _neo4j_runtime() as store:
-        try:
-            store.upsert_node("Person", a, {"name": "a", "pack_id": f"{number}.1"}, "subject")
-            store.upsert_node("Person", b, {"name": "b"}, "subject")
-            store.upsert_edge("Person", a, "knows", "Person", b, {"pack_id": f"e{run}"})
-            assert store.has_pack_rows(f"{number}.1") is True
-            assert store.has_pack_rows(f"{number}.10") is False  # a text tag is not a number
-            assert store.has_pack_rows(f"e{run}") is True
-            assert store.has_pack_rows(f"x{run}") is False
-
-            assert store.has_pack_rows(str(number)) is False
-            with store._session() as session:
-                session.run("MATCH (n:OpenCrabNode {id: $id}) SET n.pack_id = $tag", id=b, tag=number).consume()
-            assert store.has_pack_rows(str(number)) is True
-            # A number tag compares by value. This also reports a free id as in use.
-            assert store.has_pack_rows(f"0{number}") is True
-        finally:
-            # The direct write makes the stored digest wrong. A store that opens
-            # with such a node refuses each write, so remove both nodes here.
-            with store._session() as session:
-                session.run("MATCH (n:OpenCrabNode) WHERE n.node_id IN $ids DETACH DELETE n", ids=[a, b]).consume()
-    with _neo4j_runtime() as store:
-        assert store.schema_state == "target"
-        assert store.get_node_by_id(a) is None and store.get_node_by_id(b) is None
-
-
-def test_neo4j_runtime_concurrent_cas_uses_capability_factory() -> None:
-    from concurrent.futures import ThreadPoolExecutor
-    with _neo4j_runtime() as store:
-        capability = _capability_from_environment()
-        a, _b = (
-            store.upsert_node("Person", f"issue80-neo-cas-{uuid.uuid4().hex}-a", {"name": "a"}, "subject", return_receipt=True),
-            store.upsert_node("Person", f"issue80-neo-cas-{uuid.uuid4().hex}-b", {"name": "b"}, "subject", return_receipt=True),
-        )
-        stores = [capability.open() for _ in range(2)]
-        try:
-            digest = store.get_node_digest(a.node_id, node_type="Person")
-            def attempt(worker: Any) -> Any:
-                try:
-                    return worker.reclassify_node(
-                        a.node_id, expected_current_digest=digest, new_type="Agent",
-                        new_space_id="subject", new_properties={"name": "winner"},
-                    )
-                except NodeIdentityConflict:
-                    return None
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                results = list(pool.map(attempt, stores))
-            assert sum(result is not None for result in results) == 1
-        finally:
-            for worker in stores:
-                worker.close()
-
-
-def test_neo4j_preflight_mismatch_closes_driver_before_constructor() -> None:
-    class FakeResult:
-        def single(self) -> dict[str, str]:
-            return {"database": "wrong"}
-    class FakeSession:
-        def __init__(self) -> None:
-            self.closed = False
-        def __enter__(self) -> FakeSession:
-            return self
-        def __exit__(self, *_args: Any) -> None:
-            self.closed = True
-        def run(self, statement: str) -> FakeResult:
-            assert statement == "CALL db.info() YIELD name RETURN name AS database"
-            return FakeResult()
-    class FakeDriver:
-        def __init__(self) -> None:
-            self.session_obj = FakeSession()
-            self.closed = False
-        def session(self, **_kwargs: Any) -> FakeSession:
-            return self.session_obj
-        def close(self) -> None:
-            self.closed = True
-    driver = FakeDriver()
-    capability = _Neo4jEndpointCapability(
-        "bolt://127.0.0.1:17687", "neo4j", "pw", "neo4j", 17687, "nonce", "container"
-    )
-    with pytest.raises(RuntimeError, match="database mismatch"):
-        capability.open(
-            store_factory=lambda *_args: pytest.fail("constructor must not run"),
-            driver_factory=lambda *_args, **_kwargs: driver,
-        )
-    assert driver.closed is True
-    assert driver.session_obj.closed is True
-
-
-def test_neo4j_migration_capability_negative_unit() -> None:
-    from unittest.mock import patch
-
-    from opencrab.stores.neo4j_store import Neo4jStore
-    store = object.__new__(Neo4jStore)
-    request = DryRunMigrationRequest("0" * 64, mappings=())
-    with patch("neo4j.GraphDatabase.driver") as driver:
-        _expect(GraphWriteCapabilityUnavailable, lambda: store.migrate_graph_identity(request))
-        driver.assert_not_called()

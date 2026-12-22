@@ -18,7 +18,6 @@ no test depends on DNS, except ``unencoded_at`` whose host is
 
 from __future__ import annotations
 
-import io
 import logging
 import os
 import re
@@ -28,7 +27,6 @@ import sys
 import traceback
 import types
 import uuid
-from argparse import Namespace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, quote_plus
@@ -37,12 +35,6 @@ import pytest
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
-from opencrab.common.neo4j_driver import (
-    Neo4jDriverConfigError,
-    display_uri,
-    driver_uri,
-    make_driver,
-)
 from opencrab.observability.url_text import HIDDEN_URL, redacted_host, redacted_url
 from opencrab.stores._pg_url import (
     DatabaseConnectError,
@@ -56,9 +48,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-import bench_graph_backends as bench  # noqa: E402
 import migrate_graph_identity as graph_identity  # noqa: E402
-import migrate_to_local as mig  # noqa: E402
 import repair_pgvector_legacy_none_owner as repair  # noqa: E402
 
 SECRET = "pw" + uuid.uuid4().hex  # synthetic, unique per run
@@ -152,21 +142,6 @@ class TestControlsLeakWithoutTheFix:
             psycopg2.connect(NON_UTF8)
         assert SECRET in repr(caught.value)
 
-    def test_neo4j_driver_error_quotes_the_uri(self) -> None:
-        from neo4j import GraphDatabase
-
-        with pytest.raises(Exception) as caught:
-            GraphDatabase.driver(f"bolt://neo4j:{SECRET}@{REFUSED}", auth=("neo4j", "x"))
-        assert SECRET in str(caught.value)
-
-    def test_neo4j_driver_path_warning_quotes_the_uri(self) -> None:
-        from neo4j import GraphDatabase
-
-        with pytest.warns(DeprecationWarning) as record:
-            GraphDatabase.driver(f"bolt://{REFUSED}/{SECRET}", auth=("neo4j", "x")).close()
-        assert any(SECRET in str(w.message) for w in record)
-
-
 # ---------------------------------------------------------------------------
 # redacted_url and redacted_host
 # ---------------------------------------------------------------------------
@@ -207,7 +182,7 @@ class TestRedactedUrl:
     def test_encoded_separators_in_password_are_not_separators(self) -> None:
         assert redacted_url(ENCODED_PASSWORD) == f"postgresql://alice:***@{REFUSED}/nodb"
 
-    @pytest.mark.parametrize("url", ["sqlite:////abs/opencrab.db", "sqlite:///:memory:", "bolt://localhost:7687"])
+    @pytest.mark.parametrize("url", ["sqlite:////abs/opencrab.db", "sqlite:///:memory:", "http://localhost:8000"])
     def test_urls_without_secrets_render_unchanged(self, url: str) -> None:
         assert redacted_url(url) == url
 
@@ -291,49 +266,6 @@ def test_probe_scripts_connect_through_the_helper() -> None:
 
 
 # ---------------------------------------------------------------------------
-# opencrab.common.neo4j_driver (all Neo4j call sites use it)
-# ---------------------------------------------------------------------------
-
-
-class TestNeo4jDriver:
-    @pytest.mark.parametrize(
-        "uri",
-        [f"bolt://neo4j:{SECRET}@{REFUSED}", f"bolt://{REFUSED}?password={SECRET}", f"nosuchscheme://{SECRET}", 42],
-        ids=["userinfo", "bolt-query", "bad-scheme", "not-str"],
-    )
-    def test_refused_uri_never_reaches_the_output(self, uri: Any, recwarn: pytest.WarningsRecorder) -> None:
-        from neo4j import GraphDatabase
-
-        with pytest.raises(Neo4jDriverConfigError) as caught:
-            make_driver(GraphDatabase, uri, "neo4j", SECRET)
-        exc = caught.value
-        assert exc.__context__ is None
-        assert_no_secret(_all_text(exc) + "".join(str(w.message) for w in recwarn))
-
-    @pytest.mark.parametrize(
-        "suffix", [f"/{SECRET}", f"#{SECRET}", f"/{LEFT}#{RIGHT}", "", "/"], ids=["path", "fragment", "both", "bare", "root"]
-    )
-    def test_path_and_fragment_are_dropped_without_a_warning(
-        self, suffix: str, recwarn: pytest.WarningsRecorder
-    ) -> None:
-        from neo4j import GraphDatabase
-
-        uri = f"bolt://{REFUSED}{suffix}"
-        assert driver_uri(uri) == f"bolt://{REFUSED}"
-        assert display_uri(uri) == f"bolt://{REFUSED}"
-        make_driver(GraphDatabase, uri, "neo4j", SECRET).close()
-        assert_no_secret("".join(str(w.message) for w in recwarn))
-
-    def test_routing_context_query_is_kept_but_hidden_in_output(self) -> None:
-        uri = f"neo4j://{REFUSED}?policy={SECRET}"
-        assert driver_uri(uri) == uri
-        assert display_uri(uri) == f"neo4j://{REFUSED}?[query hidden]"
-
-    def test_display_of_userinfo_uri_is_fixed_text(self) -> None:
-        assert display_uri(f"bolt://neo4j:{SECRET}@{REFUSED}") == HIDDEN_URL
-
-
-# ---------------------------------------------------------------------------
 # scripts/migrate_sqlite_to_pg.py, run as an operator would run it
 # ---------------------------------------------------------------------------
 
@@ -410,7 +342,7 @@ class TestRepairPgvectorOutput:
 
 
 # ---------------------------------------------------------------------------
-# scripts/migrate_to_local.py preflight
+# scripts/migrate_graph_identity.py
 # ---------------------------------------------------------------------------
 
 
@@ -418,14 +350,7 @@ class _EchoError(Exception):
     """A driver error that quotes its input, as some parse errors do."""
 
 
-def _fake_mongo_and_chroma(monkeypatch: pytest.MonkeyPatch) -> None:
-    mongo = types.ModuleType("pymongo")
-
-    def client(uri: str, **_: Any) -> Any:
-        raise _EchoError(f"bad uri {uri}")
-
-    mongo.MongoClient = client  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "pymongo", mongo)
+def _fake_chroma(monkeypatch: pytest.MonkeyPatch) -> None:
     chroma = types.ModuleType("chromadb")
 
     def http_client(host: str = "", **_: Any) -> Any:
@@ -433,74 +358,6 @@ def _fake_mongo_and_chroma(monkeypatch: pytest.MonkeyPatch) -> None:
 
     chroma.HttpClient = http_client  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "chromadb", chroma)
-
-
-class TestMigrateToLocalPreflight:
-    @pytest.mark.parametrize(
-        "pg_name", ["with_password", "password_as_port", "key_value_dsn", "bad_percent", "unencoded_at"]
-    )
-    def test_preflight_errors_never_contain_a_password(
-        self, pg_name: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _fake_mongo_and_chroma(monkeypatch)
-        monkeypatch.setenv("PGCONNECT_TIMEOUT", "5")
-        monkeypatch.setenv("PGPORT", "1")
-        buf = io.StringIO()
-        from rich.console import Console
-
-        monkeypatch.setattr(mig, "console", Console(file=buf, width=100000, color_system=None))
-        args = Namespace(
-            neo4j_uri=f"bolt://{REFUSED}/{LEFT}", neo4j_user="neo4j", neo4j_pass=RIGHT,
-            mongo_uri=f"mongodb://root:{SECRET}@{REFUSED}", mongo_db="opencrab",
-            chroma_host=f"http://u:{SECRET}@127.0.0.1", chroma_port=1, chroma_collection="c",
-            pg_url=ALL_INPUTS[pg_name], skip_sql=True, allow_unmigrated=False,
-        )
-        with pytest.raises(SystemExit):
-            mig.preflight(args)
-        out = buf.getvalue()
-        assert_no_secret(out)
-        assert f"Neo4j: bolt://{REFUSED}: " in out
-        assert f"MongoDB: mongodb://root:***@{REFUSED}: _EchoError" in out
-        assert "Chroma HTTP: http://u:***@127.0.0.1:1: _EchoError" in out
-        assert f"PostgreSQL: {redacted_url(ALL_INPUTS[pg_name])}: " in out
-
-
-# ---------------------------------------------------------------------------
-# scripts/bench_graph_backends.py and scripts/migrate_graph_identity.py
-# ---------------------------------------------------------------------------
-
-
-class TestBenchOutput:
-    def test_store_construction_error_has_no_password(
-        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        def store(uri: str, user: str, password: str, database: Any = None) -> Any:
-            raise _EchoError(f"cannot open {uri} as {user}/{password}")
-
-        monkeypatch.setattr(bench, "Neo4jStore", store)
-        assert bench.make_neo4j_store(f"bolt://{REFUSED}/{LEFT}", "neo4j", RIGHT) is None
-        captured = capsys.readouterr()
-        assert "[경고] Neo4j 연결 실패: _EchoError" in captured.out
-        assert_no_secret(captured.out + captured.err)
-
-    @pytest.mark.parametrize("available", [False, True], ids=["unavailable", "available"])
-    def test_connection_lines_show_the_display_uri(
-        self, available: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        class FakeStore:
-            def count_nodes(self) -> int:
-                return 0
-
-        monkeypatch.setattr(bench, "make_neo4j_store", lambda *_a: FakeStore() if available else None)
-        monkeypatch.setattr(bench, "_safe_count", lambda _store: 0)
-        monkeypatch.setattr(bench, "OUTPUT_DIR", tmp_path)
-        bench.run_bench(
-            scales=[], neo4j_uri=f"bolt://{REFUSED}/{SECRET}#{LEFT}", neo4j_user="neo4j", neo4j_pass=RIGHT,
-            consistency_only=False, speed_only=False, dump_dir=tmp_path,
-        )
-        captured = capsys.readouterr()
-        assert f"bolt://{REFUSED}" in captured.out
-        assert_no_secret(captured.out + captured.err)
 
 
 def test_graph_identity_dangling_report_has_no_password(capsys: pytest.CaptureFixture[str]) -> None:
@@ -533,40 +390,12 @@ class TestProductLogs:
         finally:
             store.close()
 
-    @pytest.mark.parametrize(
-        "uri,shown",
-        [(f"bolt://neo4j:{LEFT}@{REFUSED}", HIDDEN_URL), (f"bolt://{REFUSED}/{SECRET}#{RIGHT}", f"bolt://{REFUSED}")],
-        ids=["userinfo", "path-fragment"],
-    )
-    def test_neo4j_unavailable_warning_has_no_password(
-        self, uri: str, shown: str, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        from opencrab.stores import neo4j_store
-
-        caplog.set_level(logging.WARNING, logger=neo4j_store.__name__)
-        store = neo4j_store.Neo4jStore(uri, "neo4j", SECRET)
-        assert not store.available
-        assert_no_secret(caplog.text)
-        assert f"Neo4j unavailable ({shown}): " in caplog.text
-
-    def test_mongo_unavailable_warning_has_no_password(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        from opencrab.stores import mongo_store
-
-        _fake_mongo_and_chroma(monkeypatch)
-        caplog.set_level(logging.WARNING, logger=mongo_store.__name__)
-        store = mongo_store.MongoStore(uri=f"mongodb://root:{SECRET}@{REFUSED}", db_name="opencrab")
-        assert not store.available
-        assert_no_secret(caplog.text)
-        assert f"MongoDB unavailable (mongodb://root:***@{REFUSED}): _EchoError" in caplog.text
-
     def test_chroma_unavailable_warning_has_no_password(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         from opencrab.stores import chroma_store
 
-        _fake_mongo_and_chroma(monkeypatch)
+        _fake_chroma(monkeypatch)
         caplog.set_level(logging.WARNING, logger=chroma_store.__name__)
         store = chroma_store.ChromaStore(host=f"http://u:{SECRET}@127.0.0.1", port=1, collection_name="c")
         assert not store.available
@@ -585,7 +414,7 @@ class TestProductLogs:
 BAD_PERCENT_NAMES = ["bad_percent", "nested_bad_percent"]
 _ENV_DROP = (
     "POSTGRES_URL", "OPENCRAB_PG_TEST_URL", "SINGLE_SQLITE_FILE", "STORAGE_MODE", "VECTOR_BACKEND",
-    "EMBEDDING_BACKEND", "NEO4J_URI", "NEO4J_PASSWORD", "MONGODB_URI", "LOCAL_DATA_DIR",
+    "EMBEDDING_BACKEND", "LOCAL_DATA_DIR",
 )
 # Root logging at DEBUG to stderr, then the script as ``__main__``.
 _RUN_SCRIPT = (
@@ -647,44 +476,6 @@ class TestBadPercentThroughEntryPoints:
         else:
             assert proc.returncode == 2, proc.stdout + proc.stderr
             assert "! --pg-url could not be used: UnparseableDatabaseURLError" in proc.stdout
-
-    @pytest.mark.parametrize("mode", [("--skip-graph",), ("--dry-run",)], ids=["apply", "dry-run"])
-    @pytest.mark.parametrize("name", BAD_PERCENT_NAMES)
-    def test_migrate_to_local(self, tmp_path: Path, name: str, mode: tuple[str, ...]) -> None:
-        proc = _run_entry(tmp_path, [
-            "-c", _RUN_SCRIPT, str(SCRIPTS_DIR / "migrate_to_local.py"), *mode,
-            "--local-data-dir", str(tmp_path / "data"), "--pg-url", ALL_INPUTS[name],
-            "--neo4j-uri", f"bolt://{REFUSED}", "--mongo-uri", f"mongodb://{REFUSED}",
-            "--chroma-host", "127.0.0.1", "--chroma-port", "1",
-        ])
-        assert_no_secret(proc.stdout + proc.stderr)
-        assert proc.returncode == 1, proc.stdout + proc.stderr
-        assert f"PostgreSQL: {redacted_url(ALL_INPUTS[name])}: " in proc.stdout
-
-    @pytest.mark.parametrize("name", BAD_PERCENT_NAMES)
-    def test_migrate_to_local_sql_step(
-        self, tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """The apply path past the preflight: migrate_sql fails and main() reports it."""
-        from rich.console import Console
-
-        buf = io.StringIO()
-        monkeypatch.setattr(mig, "console", Console(file=buf, width=100000, color_system=None))
-        monkeypatch.setattr(mig, "preflight", lambda args: {"counts": {}, "pg_engine": None})
-        monkeypatch.setattr(mig, "check_reverse_preflight", lambda *a, **k: None)
-        monkeypatch.setattr(mig, "backup_local_data", lambda *a, **k: None)
-        monkeypatch.setattr(sys, "argv", [
-            "migrate_to_local.py", "--skip-graph", "--skip-docs", "--skip-vectors",
-            "--local-data-dir", str(tmp_path / "data"), "--pg-url", ALL_INPUTS[name],
-        ])
-        monkeypatch.setenv("PGCONNECT_TIMEOUT", "5")
-        caplog.set_level(logging.DEBUG)
-        assert mig.main() == 1
-        captured = capsys.readouterr()
-        out = buf.getvalue()
-        assert_no_secret(out + captured.out + captured.err + caplog.text)
-        assert "! 마이그레이션 실패" in out
 
     @pytest.mark.parametrize("name", BAD_PERCENT_NAMES)
     def test_product_store_construction_and_uncaught_traceback(self, tmp_path: Path, name: str) -> None:

@@ -1,13 +1,12 @@
 """
 Local SQL document store — SQLite-backed doc store for local-only mode.
 
-Replaces LocalDocStore (JSON-file) and provides the same interface as
-MongoStore so consumers are agnostic of the backend.
+Provides the same interface as PgDocStore so consumers are agnostic of the
+backend.
 
 WHY SQLite INSTEAD OF JSON:
-    LocalDocStore._load() deserializes the entire JSON file on every read and
-    _save() re-serializes the entire dataset on every write — O(N) per
-    operation.  With list_nodes(limit=50000) called on every BM25 cache
+    A JSON-file store deserializes the entire file on every read and
+    re-serializes the entire dataset on every write — O(N) per operation.  With list_nodes(limit=50000) called on every BM25 cache
     rebuild (every query), a 10× data growth would make each rebuild 10×
     slower with no way to offset it.
 
@@ -16,8 +15,7 @@ WHY SQLite INSTEAD OF JSON:
     proceed concurrently, which is critical for MCP servers.
 
 SCHEMA DESIGN:
-    Three tables mirror the three logical collections in LocalDocStore /
-    MongoStore:
+    Three tables hold the three logical collections:
         doc_nodes   — upserted node docs (space × node_id PK)
         doc_sources — ingested source records (source_id PK)
         audit_log   — append-only event log (uuid4 PK, indexed by timestamp)
@@ -123,8 +121,7 @@ def _release_read_conn(store_ref: weakref.ReferenceType, conn: Any) -> None:
 
 
 class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
-    """SQLite-backed document store with the same interface as MongoStore /
-    LocalDocStore.
+    """SQLite-backed document store with the same interface as PgDocStore.
 
     All writes use INSERT ... ON CONFLICT DO UPDATE (UPSERT) so callers can call upsert_*
     methods unconditionally without managing existence checks.
@@ -138,7 +135,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
 
     def __init__(self, db_path: str, *, shared: Any = None) -> None:
         """
-        Replaces: LocalDocStore.__init__(data_dir) / MongoStore.__init__(uri, db_name)
         WHY: receive a file path rather than a directory so the caller controls
              exactly where the DB lives (simpler than data_dir + filename logic).
         THREAD SAFETY: each thread gets its own sqlite3 connection
@@ -199,7 +195,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
 
     def _init_db(self) -> None:
         """
-        Replaces: LocalDocStore's implicit dir creation + LocalGraphStore._init_db()
         WHY: WAL + synchronous=NORMAL is the same pattern as local_graph_store.py.
              DDL text now comes from DOC_STORE_SCHEMA via SQLITE.render_ddl() —
              same three tables/indexes, same statement order, dialect-shared
@@ -400,18 +395,16 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
 
     @property
     def available(self) -> bool:
-        """Replaces: LocalDocStore.available / MongoStore.available"""
         return self._available
 
     @property
     def supports_keyword(self) -> bool:
         """키워드 전문검색(FTS5) 지원 여부 — 하이브리드 키워드 레그 capability.
-        다른 백엔드(Mongo/pgvector)는 각자 이 capability를 구현/노출한다."""
+        PgDocStore는 이 capability를 따로 구현한다."""
         return self._available and self._fts_ok
 
     def ping(self) -> bool:
         """
-        Replaces: LocalDocStore.ping() (os.path.isdir) / MongoStore.ping()
         WHY: a real DB round-trip is more accurate than a filesystem stat —
              detects corrupted connections that the path check would miss.
         """

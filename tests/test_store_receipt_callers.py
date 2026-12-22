@@ -401,16 +401,15 @@ def _run_import(tmp_path, monkeypatch, *, add_node_receipt, add_edge_receipt):
     fake_builder.add_edge.return_value = add_edge_receipt
 
     monkeypatch.setattr(import_mod, "OntologyBuilder", MagicMock(return_value=fake_builder))
-    monkeypatch.setattr(import_mod, "Neo4jStore", MagicMock())
-    monkeypatch.setattr(import_mod, "LocalDocStore", MagicMock())
-    monkeypatch.setattr(import_mod, "SQLStore", MagicMock())
+    monkeypatch.setattr(import_mod, "make_graph_store", MagicMock())
+    monkeypatch.setattr(import_mod, "make_doc_store", MagicMock())
+    monkeypatch.setattr(import_mod, "make_sql_store", MagicMock())
 
     from opencrab.auth import Principal, principal_scope
 
     with principal_scope(Principal(user_id="test-user", is_local=True, disabled=False)):
         return import_mod._import_vault_unlocked(
             vault_root=tmp_path,
-            neo4j_uri="bolt://x", neo4j_user="u", neo4j_password="p", neo4j_database="d",
             local_data_dir=tmp_path,
             notes=[note],
         )

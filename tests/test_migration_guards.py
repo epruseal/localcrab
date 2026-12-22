@@ -1,7 +1,6 @@
 """
-#144/#151 fail-closed guard tests for scripts/migrate_sqlite_to_pg.py (forward,
-SQLite -> PostgreSQL) and scripts/migrate_to_local.py (reverse, PostgreSQL ->
-SQLite).
+#144/#151 fail-closed guard tests for scripts/migrate_sqlite_to_pg.py
+(SQLite -> PostgreSQL).
 
 Background: a previous implementer added users/api_tokens/packs to the
 forward script's copy logic, but that broke migrate_sql for any pre-#144
@@ -17,9 +16,8 @@ migration does not cover before any work happens and require an explicit
 --allow-unmigrated opt-in.
 
 #151 replaced the original guard's implementation. The hard-coded
-``_AUTH_TABLES`` tuple (duplicated in both scripts) and the helpers that read
-it (``fwd._auth_tables_present``, ``rev._filter_auth_tables``) are gone.
-The guard is now a single derived function shared by both scripts,
+``_AUTH_TABLES`` tuple and the helper that read it
+(``fwd._auth_tables_present``) are gone. The guard is now a derived function,
 ``_migration_tables.unmigrated_tables(source_tables)`` = (tables SQLStore
 actually creates) ∩ (tables present in the source) − (tables the migration
 copies). #151 also migrates users/api_tokens/packs, so for the *current*
@@ -29,9 +27,7 @@ TestUnmigratedTablesGuard exercise that derived function directly by
 injecting both sides of the set arithmetic (via monkeypatching
 ``sqlstore_owned_tables`` and passing a source table list), which is why
 they no longer need a live SQLite fixture file for the decision logic
-itself; they replace the old TestForwardTableEnumeration/
-TestReverseAuthTableFilter classes, which tested the two hard-coded
-duplicates of the same idea separately.
+itself.
 
 No live PostgreSQL is available in this environment. Tests that would need
 one either stay inside code paths that don't require a live connection
@@ -64,20 +60,6 @@ def test_forward_reader_refuses_unmanaged_single_database(tmp_path, opener):
         conn.execute("CREATE TABLE pack_delete_operations (operation_id TEXT PRIMARY KEY)")
     with pytest.raises(RuntimeError, match="shared"):
         opener(str(path))
-
-
-def test_reverse_writer_refuses_unmanaged_single_database(tmp_path):
-    import logging
-
-    import migrate_to_local as rev
-
-    path = tmp_path / "unified.db"
-    with sqlite3.connect(path) as conn:
-        conn.execute("CREATE TABLE pack_delete_operations (operation_id TEXT PRIMARY KEY)")
-    with pytest.raises(RuntimeError, match="shared"):
-        rev.migrate_sql("postgresql://invalid/db", str(path), logging.getLogger(__name__))
-    with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [("pack_delete_operations",)]
 
 
 # ---------------------------------------------------------------------------
@@ -217,11 +199,7 @@ class TestSqliteTableNames:
 
 
 # ---------------------------------------------------------------------------
-# #151: the derived fail-closed guard, tested as a pure function. Replaces
-# TestForwardTableEnumeration (which tested fwd._auth_tables_present) and
-# TestReverseAuthTableFilter (which tested rev._filter_auth_tables) -- both
-# hard-coded duplicates of the same set arithmetic that unmigrated_tables now
-# does once, for both scripts.
+# #151: the derived fail-closed guard, tested as a pure function.
 # ---------------------------------------------------------------------------
 
 

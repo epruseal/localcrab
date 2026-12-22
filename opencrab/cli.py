@@ -330,7 +330,7 @@ def _write_default_env(path: Path) -> None:
 LOCAL_DATA_DIR={default_data_dir}
 CHROMA_COLLECTION=opencrab_vectors
 MCP_SERVER_NAME=localcrab
-MCP_SERVER_VERSION=1.4.0-localcrab
+MCP_SERVER_VERSION=2.0.0-localcrab
 LOG_LEVEL=INFO
 """
     path.write_text(content)
@@ -547,14 +547,14 @@ def status() -> None:
         table.add_row(name, url, status_text)
 
     # issue #105 codex follow-up: billing_events now lives in its own file
-    # in local/kuzu mode (make_billing_sql_store) and can fail independently
+    # in local mode (make_billing_sql_store) and can fail independently
     # of `sql` -- a corrupt billing.db or a permission problem specific to
     # that one file. BillingHooks swallows a failed table-creation into a
     # WARNING log only (see its `tables_ready` attribute), so without this
     # row `status` could report every configured store OK while every
     # billing event is silently being dropped -- the same "failure is
     # swallowed and nobody notices" shape issue #105 itself was about, one
-    # layer up from emit()'s own return value. pg/docker mode shares `sql`
+    # layer up from emit()'s own return value. pg mode shares `sql`
     # (make_billing_sql_store returns it unchanged there), so its health is
     # already covered by the "SQL" row above -- no separate row needed.
     from opencrab.billing.hooks import BillingHooks
@@ -1366,7 +1366,8 @@ def export_neo4j_pack(
 ) -> None:
     """Export graph store snapshot to OpenCrab Pack v1 JSONL.
 
-    Works with all storage modes (local/kuzu/docker/pg) via STORAGE_MODE env var.
+    Reads the SQLite or PostgreSQL graph that STORAGE_MODE selects. The
+    ``neo4j`` in the command and path names is part of the Pack v1 format.
     """
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings

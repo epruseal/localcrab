@@ -212,8 +212,7 @@ def _normalize_props(props_raw: Any) -> dict[str, Any] | None:
     Accepts either a JSON **string** (what every SQLite-backed column --
     ``graph_nodes``/``graph_edges``/``doc_nodes``/``doc_sources`` -- always
     stores) or an **already-parsed ``dict``** (what PostgreSQL's JSONB
-    columns hand back via psycopg2, and what every Mongo document field
-    already is natively). Malformed JSON is treated the same as "empty" --
+    columns hand back via psycopg2). Malformed JSON is treated the same as "empty" --
     ``{}`` -- matching this module's long-standing tolerance for corrupt
     rows; only a value that parses/normalizes to something that is not a
     ``dict`` at all (a bare JSON string, number, or array) returns ``None``.
@@ -249,9 +248,7 @@ def resolve_row_pack_id(
     assignment becomes structurally impossible.
 
     ``props_raw`` may be a JSON **string** (SQLite storage -- always) OR an
-    already-parsed **dict** (PostgreSQL JSONB via psycopg2, or a Mongo
-    document's field, both handed to this same helper by #146 P1(b)'s doc
-    backfill) -- see ``_normalize_props`` above for the exact contract.
+    already-parsed **dict** (PostgreSQL JSONB via psycopg2) -- see ``_normalize_props`` above for the exact contract.
     Both dry-run prediction and --apply's own writes go through this one
     normalization, so a divergence between the two modes over a dict vs.
     string input is structurally impossible.

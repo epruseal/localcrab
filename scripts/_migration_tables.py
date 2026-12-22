@@ -1,12 +1,10 @@
-"""Single source of truth for the SQL-store tables the two migration scripts copy.
+"""Single source of truth for the SQL-store tables ``migrate_sqlite_to_pg.py`` copies.
 
-Before this module the table list was hard-coded in three places
-(``migrate_sqlite_to_pg.py::migrate_sql``, ``migrate_to_local.py::preflight`` and
-``migrate_to_local.py::migrate_sql``) and drifted silently -- #144 added
-``users``/``api_tokens``/``packs`` to :class:`~opencrab.stores.sql_store.SQLStore`
-and none of the three lists learned about them, so a migration would have dropped
-every user and every issued token while reporting success. #151 collapses the
-three lists into :data:`SQL_TABLE_SPECS` and adds a test that pins it against the
+Before this module the table list was hard-coded in the scripts and drifted
+silently -- #144 added ``users``/``api_tokens``/``packs`` to
+:class:`~opencrab.stores.sql_store.SQLStore` and no list learned about them, so a
+migration would have dropped every user and every issued token while reporting
+success. #151 collapsed the lists into :data:`SQL_TABLE_SPECS` and added a test that pins it against the
 tables ``SQLStore`` actually creates (:func:`sqlstore_owned_tables`), so the next
 table added there breaks CI instead of losing data.
 
@@ -22,7 +20,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 from opencrab.observability import db_errors
@@ -73,7 +71,7 @@ class SqlTableSpec:
     ``exclude_columns`` holds surrogate keys the target generates itself.
     Copying an explicit ``id`` into a PostgreSQL ``SERIAL`` does not advance its
     sequence, so the first application write after the migration collides on the
-    primary key. Both scripts already excluded ``id``; this preserves that.
+    primary key.
     """
 
     name: str
@@ -83,9 +81,8 @@ class SqlTableSpec:
 
 
 # Ordered: `users` first because api_tokens.user_id and packs.owner_id reference
-# it. Both PostgreSQL and SQLite enforce these FKs now (#181: migrate_to_local.py
-# turns PRAGMA foreign_keys=ON on its SQLite write engine too), so an orphan
-# owner_id row here is rejected on insert, not silently accepted.
+# it. PostgreSQL enforces these FKs, so an orphan owner_id row here is rejected
+# on insert, not silently accepted.
 SQL_TABLE_SPECS: tuple[SqlTableSpec, ...] = (
     SqlTableSpec(
         "users",
@@ -305,20 +302,6 @@ def to_pg_bool(value: Any, *, table: str, column: str, key: str) -> Any:
     )
 
 
-def to_sqlite_bool(value: Any, *, table: str, column: str, key: str) -> Any:
-    """PostgreSQL BOOLEAN -> SQLite INTEGER 0/1."""
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        return int(value)
-    if isinstance(value, int) and value in _TRUTHY:
-        return int(bool(value))
-    raise MigrationError(
-        f"{table}.{column} (key={key}): boolean column holds a non-boolean value "
-        f"-- {describe_bad_value(value)}"
-    )
-
-
 _TS_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f")
 
 
@@ -354,23 +337,6 @@ def check_sqlite_timestamp(value: Any, *, table: str, column: str, key: str) -> 
     raise MigrationError(
         f"{table}.{column} (key={key}): timestamp column holds text PostgreSQL cannot parse"
     )
-
-
-def to_sqlite_timestamp(value: Any) -> Any:
-    """PostgreSQL datetime -> SQLite's own timestamp text, in UTC.
-
-    Binding the tz-aware datetime psycopg2 returns straight into a TEXT column
-    yields ``'2026-08-18 12:34:56+00:00'``, which is not what ``datetime('now')``
-    and the DDL defaults write, so a round trip did not come back byte-identical.
-    Serialising to SQLite's own spelling makes SQLite -> PG -> SQLite exact for
-    canonical values; legacy ``+00:00`` text is normalised to it (same instant).
-    """
-    if not isinstance(value, datetime):
-        return value
-    dt = value.astimezone(UTC) if value.tzinfo is not None else value
-    if dt.microsecond:
-        return dt.strftime("%Y-%m-%d %H:%M:%S.%f")
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
 # ---------------------------------------------------------------------------
@@ -416,41 +382,6 @@ def safe_error_text(exc: BaseException, *, table: str | None = None, key: str | 
     if key:
         parts.append(f"key={key}")
     return " ".join(parts)
-
-
-def local_identity(sqlite_conn: Any, existing_tables: Any) -> tuple[str | None, set[str]]:
-    """The local user id and its token ids in a local-mode database.
-
-    Local mode needs exactly one ``is_local`` user to bind stdio/CLI to, so that
-    row is this installation's own identity rather than a credential the source
-    failed to account for. ``opencrab init`` creates it together with a token,
-    which is why both are recognised here.
-
-    Compared with ``= 1``, not truthiness: a database created before the CHECK
-    constraint can hold ``is_local = 2``, and ``verify_token`` compares against
-    1 exactly, so such a row is not the local identity and must not be treated
-    as one.
-    """
-    if "users" not in existing_tables:
-        # A database predating those tables has no local identity to recognise.
-        return None, set()
-    rows = sqlite_conn.execute("SELECT user_id FROM users WHERE is_local = 1").fetchall()
-    if len(rows) > 1:
-        # Unreachable through SQLStore, whose DDL creates idx_users_single_local
-        # alongside the table -- kept for a database built without that index.
-        raise TargetOnlyAuthError(
-            f"target has {len(rows)} is_local users; expected at most one -- "
-            "resolve which one is this installation before migrating"
-        )
-    if not rows:
-        return None, set()
-    user_id = rows[0][0]
-    if "api_tokens" not in existing_tables:
-        return user_id, set()
-    tokens = sqlite_conn.execute(
-        "SELECT token_id FROM api_tokens WHERE user_id = ?", (user_id,)
-    ).fetchall()
-    return user_id, {r[0] for r in tokens}
 
 
 def target_only_report(target_only: dict[str, list[str]]) -> str:
