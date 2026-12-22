@@ -19,7 +19,7 @@ _TERMS = ["a", "b", "c", "b", "d", "한글", "한글자", bm25.fts_term("가" * 
 def conn():
     value = sqlite3.connect(":memory:", isolation_level=None)
     for ddl in bm25.ddl_statements():
-        if ddl.startswith("CREATE VIRTUAL TABLE") or f" {bm25.STATS} " in ddl:
+        if ddl.startswith("CREATE VIRTUAL TABLE") or f" {bm25.STATS} (" in ddl or f" {bm25.DOCS} (" in ddl:
             value.execute(ddl)
     # 큰 색인으로 보이게 해 문서마다 대조하게 한다. 싼 쪽을 고르는 시험만 이 값을 바꾼다.
     value.execute(f"INSERT INTO {bm25.STATS}(id,doc_count,total_len) VALUES (1,0,?)", (1 << 60,))
@@ -33,8 +33,9 @@ def _put(conn, rowid, terms):
 
 
 def _exact(conn, expected):
-    """수정 전의 비교. 문서마다 어휘 전체를 읽는다."""
+    """수정 전의 비교. 문서마다 어휘 전체를 읽는다. docsize 행이 없는 문서는 늘 다르다(#980)."""
     return all(
+        conn.execute(f"SELECT 1 FROM {bm25.FTS}_docsize WHERE id=?", (doc_key,)).fetchone() is not None and
         [tuple(row) for row in conn.execute(
             f"SELECT offset,term FROM {bm25.VINST} WHERE doc=? ORDER BY offset,term", (doc_key,))]
         == list(enumerate(terms)) for doc_key, terms in expected.items())
@@ -52,6 +53,26 @@ def _both(conn, expected):
     finally:
         conn.set_trace_callback(None)
     return answer, sum(1 for sql in seen if _VOCAB_READ.search(sql))
+
+
+def test_the_scan_also_finds_postings_without_a_document(conn):
+    """고른 문서만 보는 훑기는 문서가 없는 자리를 지나치고, ``orphans``는 같은 훑기 한 번으로 찾는다."""
+    expected = {1: ["a", "b"]}
+    conn.execute(f"INSERT INTO {bm25.DOCS} VALUES (1,'s','n','p',2,''), (3,'s','other','p',1,'')")
+    _put(conn, 1, ["a", "b"])
+    _put(conn, 3, ["another"])
+    assert postings.scan_matches(conn, expected, orphans=True)
+    _put(conn, 2, ["stray"])
+    assert postings.scan_matches(conn, expected)
+    seen = []
+    conn.set_trace_callback(seen.append)
+    try:
+        assert not postings.scan_matches(conn, expected, orphans=True)
+    finally:
+        conn.set_trace_callback(None)
+    assert sum(1 for sql in seen if _VOCAB_READ.search(sql)) == 1
+    # 고른 문서가 없으면 색인을 읽지 않는다.
+    assert postings.scan_matches(conn, {}, orphans=True)
 
 
 @pytest.mark.parametrize("limit", [postings.PHRASE_MAX_TERMS, 4])
@@ -86,9 +107,9 @@ def test_empty_and_unindexed_documents(conn):
     assert _both(conn, {}) == (True, 0)
     assert _both(conn, {1: []}) == (True, 0)
     assert _both(conn, {2: []}) == (False, 0)
-    # 색인에 없는 문서는 docsize 행이 없어 훑어서 답한다.
-    assert _both(conn, {3: ["a"]}) == (False, 1)
-    assert _both(conn, {3: [], 1: [], 2: ["a"]}) == (True, 1)
+    # 색인에 없는 문서는 docsize 행이 없다. 토큰이 없는 문서도 색인에 있으면 행이 있다.
+    assert _both(conn, {3: ["a"]}) == (False, 0)
+    assert _both(conn, {3: [], 1: [], 2: ["a"]}) == (False, 0)
 
 
 @pytest.mark.parametrize(("changed", "same"), [
@@ -222,7 +243,7 @@ def test_uncertified_rows_are_read_exactly(conn, damage):
     else:
         _put(conn, 4, expected)
         conn.execute(f"DELETE FROM {bm25.FTS}_docsize WHERE id=4")
-        assert _both(conn, {4: expected}) == (True, 1)
+        assert _both(conn, {4: expected}) == (False, 0)
 
 
 @pytest.mark.parametrize("damage", ["none", "extra", "order", "missing"])

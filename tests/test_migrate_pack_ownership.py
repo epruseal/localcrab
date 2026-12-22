@@ -49,10 +49,13 @@ def _seed_legacy_graph(env: Path, *, nodes=(), edges=()) -> Path:
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(tmp_path, tmp_path_factory, monkeypatch):
     """LOCAL_DATA_DIR/STORAGE_MODE fixed to an isolated tmp dir; settings
     cache cleared before/after (same pattern as tests/test_cli.py's
     cli_env fixture)."""
+    from tests.helpers.issue80_graph_mutation import trust_pytest_basetemp
+
+    trust_pytest_basetemp(tmp_path_factory.getbasetemp())
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("STORAGE_MODE", "local")
     from opencrab.config import get_settings

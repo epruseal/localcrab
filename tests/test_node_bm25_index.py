@@ -744,9 +744,11 @@ def test_cli_status_backfill_verify_drop(tmp_path, monkeypatch):
 
     store = _store(tmp_path)
     store.upsert_node_doc("evidence", "Note", "k", {"text": "alpha", "pack_id": "a"})
+    store.close()
 
     class _Stores:
-        doc = store
+        def __init__(self):
+            self.doc = _store(tmp_path)
 
     monkeypatch.setattr(cli_mod, "_make_stores", lambda *a, **k: _Stores())
     runner = CliRunner()
@@ -756,7 +758,11 @@ def test_cli_status_backfill_verify_drop(tmp_path, monkeypatch):
     assert runner.invoke(cli_mod.main, ["packs", "bm25-index", "drop"]).exit_code == 1
     result = runner.invoke(cli_mod.main, ["packs", "bm25-index", "drop", "--yes"])
     assert result.exit_code == 0, result.output
-    assert not store.supports_node_bm25
+    conn = sqlite3.connect(tmp_path / "doc.db")
+    try:
+        assert not conn.execute("SELECT name FROM sqlite_master WHERE name LIKE ?", (f"{nbm.PREFIX}%",)).fetchall()
+    finally:
+        conn.close()
 
 
 def test_final_backfill_step_drains_pending_before_ready(tmp_path, monkeypatch):

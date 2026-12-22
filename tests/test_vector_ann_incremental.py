@@ -22,6 +22,13 @@ from opencrab.stores.sqlite_vec_store import _PACK_KNN_MAX, SqliteVecStore
 MODES = ["five", "single"]
 VEC_MODULE = "opencrab.stores.sqlite_vec_store"
 FIELDS = ("ids", "rowids", "bits", "q8", "scale", "packs", "pack_names", "meta_column", "stamp")
+SLOT_FIELDS = ("bits", "q8", "scale")
+
+
+def _field(cache, name):
+    """캐시 행 순서의 필드 값. 행 배열은 버퍼의 칸에 있으므로 `slots`로 뽑는다(#956)."""
+    value = getattr(cache, name)
+    return value[cache.slots] if name in SLOT_FIELDS and value is not None else value
 
 
 @pytest.fixture
@@ -87,9 +94,9 @@ class _Paths:
 def _snapshot(cache):
     """캐시 배열의 내용 사본. 갱신 뒤에도 기존 캐시가 그대로인지 비교한다."""
     return {
-        name: (getattr(cache, name).copy() if isinstance(getattr(cache, name), np.ndarray)
-               else list(getattr(cache, name)) if isinstance(getattr(cache, name), list)
-               else getattr(cache, name))
+        name: (_field(cache, name).copy() if isinstance(_field(cache, name), np.ndarray)
+               else list(_field(cache, name)) if isinstance(_field(cache, name), list)
+               else _field(cache, name))
         for name in FIELDS
     }
 
@@ -97,7 +104,7 @@ def _snapshot(cache):
 def _assert_same(cache, full):
     """두 캐시가 필드 단위로 같다: 값, dtype, shape, 파이썬 형식까지."""
     for name in FIELDS:
-        got, want = getattr(cache, name), getattr(full, name)
+        got, want = _field(cache, name), _field(full, name)
         if isinstance(want, np.ndarray):
             assert isinstance(got, np.ndarray), name
             assert got.dtype == want.dtype, name
@@ -112,7 +119,7 @@ def _assert_same(cache, full):
 
 def _assert_unchanged(cache, before):
     for name in FIELDS:
-        value = getattr(cache, name)
+        value = _field(cache, name)
         if isinstance(value, np.ndarray):
             assert np.array_equal(value, before[name]), name
         else:
@@ -332,7 +339,7 @@ def test_growth_past_the_capacity_moves_to_a_new_buffer(opened, monkeypatch, mod
 
 @pytest.mark.parametrize("mode", MODES)
 def test_refused_update_does_not_let_a_later_update_overwrite_its_rows(opened, monkeypatch, mode):
-    """설치되지 않은 갱신이 버퍼 뒤쪽을 썼으면, 같은 기준의 다음 갱신은 새 버퍼를 쓴다."""
+    """설치되지 않은 갱신이 쓴 칸을, 같은 기준의 다음 갱신이 덮어쓰지 않는다."""
     path, vec = opened(mode)
     _seed(vec)
     base = _refresh(vec)
@@ -342,7 +349,8 @@ def test_refused_update_does_not_let_a_later_update_overwrite_its_rows(opened, m
     kept = _snapshot(unused)
     _upsert(vec, ["second"], ["B"])
     later = vec._update_ann_cache(base)
-    assert later is not None and later.buffer is not base.buffer
+    assert later is not None and later.buffer is base.buffer
+    assert set(later.slots.tolist()) & set(unused.slots.tolist()) == set(base.slots.tolist())
     _assert_unchanged(unused, kept)
     _assert_same(later, vec._build_ann_cache())
 
@@ -355,7 +363,22 @@ def test_delete_update_leaves_the_old_cache_intact(opened, monkeypatch, mode):
     before = _snapshot(base)
     vec.delete(["n001", "n030"])
     cache = _check_against_full(vec)
-    assert cache.buffer is not base.buffer
+    # 칸 번호만 뺀다. 행 배열을 옮기지 않는다(#956).
+    assert cache.buffer is base.buffer and cache.buffer.used == len(base.ids)
+    _assert_unchanged(base, before)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_dead_slots_are_compacted(opened, monkeypatch, mode):
+    """버린 칸이 산 칸보다 많아지면 산 행만 새 버퍼로 옮긴다."""
+    monkeypatch.setattr(VEC_MODULE + "._ANN_SPARE_FLOOR", 8)
+    path, vec = opened(mode)
+    ids = _seed(vec)
+    base = _refresh(vec)
+    before = _snapshot(base)
+    vec.delete(ids[:-20])
+    cache = _check_against_full(vec)
+    assert cache.buffer is not base.buffer and cache.buffer.used == 20
     _assert_unchanged(base, before)
 
 
@@ -404,6 +427,7 @@ def test_rowid_missing_from_the_base_falls_back(opened, monkeypatch, caplog, mod
     base.ids = [base.ids[i] for i in keep]
     base.rowids = base.rowids[keep]
     base.packs = base.packs[keep]
+    base.slots = base.slots[keep]
     base.stamp = (base.stamp[0], base.stamp[1] - 1)
     # 58 rows remain against a base of 59, so the update lists the current rowids.
     vec.delete(["n030", "n031"])
@@ -495,7 +519,7 @@ def test_sqlite_error_on_a_chunk_read_falls_back_to_a_full_build(opened, monkeyp
 
 
 def test_chunk_offset_outside_the_chunk_raises(opened):
-    from opencrab.stores.sqlite_vec_store import _AnnBuffer
+    from opencrab.stores._ann_rows import AnnBuffer
 
     path, vec = opened("five")
     _seed(vec)
@@ -503,7 +527,7 @@ def test_chunk_offset_outside_the_chunk_raises(opened):
         f"SELECT rowid, id, chunk_id, chunk_offset FROM {vec._table}_rowids LIMIT 1"
     ).fetchone()
     with pytest.raises(RuntimeError, match="offset"):
-        vec._read_ann_rows(vec._conn, [(rowid, node, chunk, 10**6)], _AnnBuffer(1, vec._dim), 0)
+        vec._read_ann_rows(vec._conn, [(rowid, node, chunk, 10**6)], AnnBuffer.in_memory(1, vec._dim))
 
 
 @pytest.mark.parametrize("mode", MODES)
