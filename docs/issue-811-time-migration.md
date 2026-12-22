@@ -316,7 +316,7 @@ opencrab versions plan --pack <팩 id> --input <새 빌드 디렉터리>
 리드 재정은 새 팩 상태를 만들지 말고 기존 상태 값으로 격리할 수 있는지 확인하라고 했다. 코드로 확인한 결과 기존 값으로는 안 된다.
 
 - `packs.status`는 `creating`, `partial`, `ready` 셋이다(`sql_store.py`의 CHECK).
-- 쓰기 인가는 기본이 `ready`만 받는다(`write_gate.authorize`). 넓히는 곳은 팩 앵커와 fork 복사(`creating`, `forked_from` 필요)뿐이다. 그래서 팩을 `ready` 밖에 두면 이관 적재기가 그 팩에 쓰지 못한다.
+- 쓰기 인가는 기본이 `ready`만 받는다(`write_gate.authorize`). 넓히는 곳은 팩 앵커, fork 복사(`creating`, `forked_from` 필요), 생성 호출의 첫 내용 적재(`creating`, `forked_from` 없음, #939)뿐이다. 그래서 팩을 `ready` 밖에 두면 이관 적재기가 그 팩에 쓰지 못한다.
 - `ready`에서 내려가는 경로가 없다. `mark_pack_partial`은 `WHERE status='creating'`이다.
 
 그래서 이 설계는 격리 대신 7.4절의 대상별 원자 전환을 쓴다. 중간 상태가 없으므로 격리가 필요 없다. 전환 실패(주입 실패 포함)는 대상을 전과 바이트로 같은 상태로 둔다(탐침 M3). 마감의 부분 삭제 실패(`load.py`의 삭제 경고 뒤 계속)는 이관 대상의 옛 행에 닿지 않는다. 옛 행은 전환이 이미 지웠기 때문이다.

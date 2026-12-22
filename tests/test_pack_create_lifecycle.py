@@ -32,6 +32,7 @@ import pytest
 
 from opencrab.auth import Principal, principal_scope
 from opencrab.pack.ownership import (
+    PACK_STATUS_CREATING,
     PACK_STATUS_PARTIAL,
     PACK_STATUS_READY,
     begin_pack_creation,
@@ -345,7 +346,10 @@ class TestStartupNonConflict:
 
 
 class TestMarkReadyFalseReconciliation:
-    def test_row_vanished_and_anchor_confirmed_reregisters_but_does_not_ingest(self, sql):
+    """The content load comes before the finalize step (#939), so each case here
+    is about the row that the step finds, not about a skipped load."""
+
+    def test_row_vanished_and_anchor_confirmed_reregisters_as_unfinished(self, sql):
         ctx = _base_ctx(sql)
         # matches -- pre-write probe sees no conflict, post-vanish reprobe
         # confirms the graph anchor is really there
@@ -353,16 +357,16 @@ class TestMarkReadyFalseReconciliation:
 
         with (
             patch("opencrab.pack.ownership.mark_pack_ready", side_effect=_vanish_row),
-            patch("opencrab.mcp.tools.pack._ingest_into_pack") as ingest_mock,
+            patch("opencrab.mcp.tools.pack._ingest_into_pack", return_value={"status": "ok"}),
         ):
             result = _create(ctx, title="P", pack_id="vanished-confirmed")
 
-        ingest_mock.assert_not_called()
         assert "error" in result
-        assert "re-registered as ready" in result["error"]
+        assert "re-registered as unfinished" in result["error"]
         row = get_pack(sql, "vanished-confirmed")
         assert row is not None
-        assert row["status"] == PACK_STATUS_READY
+        # Writes after the row vanished were refused, so the pack can be incomplete.
+        assert row["status"] == PACK_STATUS_CREATING
         assert row["owner_id"] == "alice"
 
     def test_row_vanished_and_anchor_not_confirmed_does_not_reregister(self, sql):
@@ -371,11 +375,10 @@ class TestMarkReadyFalseReconciliation:
 
         with (
             patch("opencrab.pack.ownership.mark_pack_ready", side_effect=_vanish_row),
-            patch("opencrab.mcp.tools.pack._ingest_into_pack") as ingest_mock,
+            patch("opencrab.mcp.tools.pack._ingest_into_pack", return_value={"status": "ok"}),
         ):
             result = _create(ctx, title="P", pack_id="vanished-unconfirmed")
 
-        ingest_mock.assert_not_called()
         assert "error" in result
         assert "NOT re-registered" in result["error"]
         assert get_pack(sql, "vanished-unconfirmed") is None
@@ -385,30 +388,28 @@ class TestMarkReadyFalseReconciliation:
 
         with (
             patch("opencrab.pack.ownership.mark_pack_ready", side_effect=_steal_owner),
-            patch("opencrab.mcp.tools.pack._ingest_into_pack") as ingest_mock,
+            patch("opencrab.mcp.tools.pack._ingest_into_pack", return_value={"status": "ok"}),
         ):
             result = _create(ctx, title="P", pack_id="owner-changed")
 
-        ingest_mock.assert_not_called()
         assert "error" in result
         row = get_pack(sql, "owner-changed")
         assert row["owner_id"] == "mallory", "pack_create must not reassign or demote it"
 
-    def test_concurrent_demotion_confirms_partial_and_skips_ingest(self, sql):
+    def test_concurrent_demotion_confirms_partial(self, sql):
         ctx = _base_ctx(sql)
 
         with (
             patch("opencrab.pack.ownership.mark_pack_ready", side_effect=_demote_underneath),
-            patch("opencrab.mcp.tools.pack._ingest_into_pack") as ingest_mock,
+            patch("opencrab.mcp.tools.pack._ingest_into_pack", return_value={"status": "ok"}),
         ):
             result = _create(ctx, title="P", pack_id="raced-partial")
 
-        ingest_mock.assert_not_called()
         assert "error" in result
         row = get_pack(sql, "raced-partial")
         assert row["status"] == PACK_STATUS_PARTIAL
 
-    def test_concurrent_promotion_joins_success_path_and_ingests(self, sql):
+    def test_concurrent_promotion_joins_success_path(self, sql):
         ctx = _base_ctx(sql)
 
         with (
@@ -661,21 +662,19 @@ class TestFailureResponseNamesTheRetainedPack:
         # The operator still gets the real cause, server-side.
         assert any("already " in r.message or "already" in str(r.args) for r in caplog.records)
 
-    def test_a_raising_finalize_still_answers_and_leaves_the_row_promotable(self, sql):
+    def test_a_raising_finalize_still_answers_and_leaves_the_row_continuable(self, sql):
         """A registry blip while finalizing must not abandon the response.
 
-        The graph anchor is already committed when ``mark_pack_ready`` runs,
-        so a locked or briefly unreachable registry raises with the pack half
+        The content is already committed when ``mark_pack_ready`` runs, so a
+        locked or briefly unreachable registry raises with the pack half
         made. Letting that propagate would hand the caller an exception
         instead of the assigned id -- which after slug suffixing they cannot
         reconstruct -- and leave the row in ``creating`` with nothing said
         about it.
 
         The row is deliberately NOT demoted here. It is still ``creating``
-        and still ours, its anchor is confirmed, and that is exactly what the
-        repair pass promotes on its own; demoting would swap a self-healing
-        row for a ``partial`` one that repair never touches, so a transient
-        blip would become work waiting on a human."""
+        and still ours, so the same request continues it (#939). A
+        ``partial`` row waits for a human."""
         ctx = _base_ctx(sql)
 
         import opencrab.pack.ownership as ownership_mod
@@ -688,10 +687,9 @@ class TestFailureResponseNamesTheRetainedPack:
         # Answered, not raised -- and the id is in the answer.
         assert result["pack_id"] == "blip-pack"
         assert result["registry_status"] == "creating"
-        assert "repair-registry" in result["error"]
-        assert "ingest skipped" in result["error"]
+        assert "same request again" in result["error"]
 
-        # Left promotable rather than demoted.
+        # Left continuable rather than demoted.
         assert get_pack(sql, "blip-pack")["status"] == "creating"
 
     def test_a_finalize_that_raised_after_landing_is_reconciled_as_success(self, sql):

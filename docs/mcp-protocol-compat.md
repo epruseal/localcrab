@@ -17,7 +17,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 - `server/discover`: resultType/supportedVersions/capabilities/instructions/ttlMs/`cacheScope: "public"` + `_meta.serverInfo`.
 - `tools/list`: resultType, ttlMs, **`cacheScope: "private"`** (#150 — 목록이 principal 별로 달라 공유 캐시 금지), 결정적 순서(레지스트리 `order=` 고정), 단일 페이지(`nextCursor` 없음, 임의 cursor 제시는 -32602).
-- `tools/call`: resultType, `isError` (도구가 예외를 던진 경우와 예외 없이 최상위 `{"error": ...}` 를 반환한 경우, 또는 `pack_ingest`가 `status: "partial"`을 반환한 경우 true). `ontology_add_node`와 `ontology_add_edge`는 그래프 저장소가 쓰기를 확인하지 않으면(`stores.graph`가 `ok`나 `ok (...)`가 아니면) 영수증에 고정 문구의 최상위 `error`를 더해 돌려준다(#925). 그래서 이 규칙으로 실패가 된다. 영수증의 다른 필드는 그대로다. 필수 저장소는 그래프 하나다. 선택 저장소(docs, sql, vector)만 실패하고 그래프에 남은 쓰기는 성공이며 `stores`가 그 상태를 알린다. 단일 SQLite 파일과 PostgreSQL 작업 단위에서는 노드의 docs, sql, vector 실패와 엣지의 sql 실패가 그래프 쓰기까지 되돌리므로 실패다. 재현: `pytest tests/test_issue925_graph_write_is_error.py`. 미지 도구는 **-32602** (legacy 는 종전대로 -32601).
+- `tools/call`: resultType, `isError` (도구가 예외를 던진 경우와 예외 없이 최상위 `{"error": ...}` 를 반환한 경우, 또는 `pack_ingest`가 `status: "partial"`을 반환한 경우 true). `ontology_add_node`와 `ontology_add_edge`는 그래프 저장소가 쓰기를 확인하지 않으면(`stores.graph`가 `ok`나 `ok (...)`가 아니면) 영수증에 고정 문구의 최상위 `error`를 더해 돌려준다(#925). 그래서 이 규칙으로 실패가 된다. 영수증의 다른 필드는 그대로다. 필수 저장소는 그래프 하나다. 선택 저장소(docs, sql, vector)만 실패하고 그래프에 남은 쓰기는 성공이며 `stores`가 그 상태를 알린다. 단일 SQLite 파일과 PostgreSQL 작업 단위에서는 노드의 docs, sql, vector 실패와 엣지의 sql 실패가 그래프 쓰기까지 되돌리므로 실패다. 재현: `pytest tests/test_issue925_graph_write_is_error.py`. `pack_create`는 요청한 노드, 엣지, 원문 중 저장되지 않은 것이 있으면 최상위 `error`와 `registry_status: "ready"`를 더해 돌려주므로 두 세대 모두 실패가 된다(#928). 자세한 규칙은 아래 "pack_create의 일부 저장과 끊긴 생성"에 있다. 미지 도구는 **-32602** (legacy 는 종전대로 -32601).
 - `ping`·`initialize` 는 modern 에서 제거된 메서드 → -32601.
 - 오류: 미지원 버전 → **-32022** + `data.supported/requested`, `_meta` 필수 필드 누락·malformed → -32602.
 - 모든 modern result 에 `_meta.io.modelcontextprotocol/serverInfo` 를 싣는다(오류 응답에는 싣지 않음).
@@ -32,7 +32,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 ## legacy 경로 계약 (호환 계층)
 
-`initialize`/`notifications/initialized` handshake, `ping`, modern 표식이 없는 `tools/list`, `tools/call`, JSON-RPC 배치 전부 종전 그대로 동작한다. 응답 봉투도 바이트 호환이다(modern 필드를 섞지 않는다). 예외는 `tools/call`의 실패 결과다. 도구가 예외를 던지거나 최상위 `{"error": ...}`를 반환하면, 또는 `pack_ingest`가 최상위 `status: "partial"`을 반환하면 legacy 결과에도 `isError: true`를 더한다(#694, partial은 #446). 판정은 modern과 같은 함수 하나(`opencrab/mcp/server.py`의 `_tool_result_is_error`)가 한다. 서버는 도구가 돌려준 content를 그대로 두고 이 필드 하나만 더한다. 성공 결과에는 `isError` 키를 넣지 않는다. 활성 legacy 네 버전(2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25)의 공식 스키마는 모두 `CallToolResult`에 선택 필드 `isError`를 두고, 키가 없으면 false로 읽는다. 재현: `pytest tests/test_issue694_tools_call_is_error.py`. partial 결과의 `retryable`과 `reject_codes` 규칙은 아래 "pack_ingest partial 결과의 retryable 표"가 정한다. #136 의 변경은 정확히 하나였다: **initialize 가 미지 버전을 무검증 echo 하지 않는다.** 지원 legacy 버전은 그대로 echo, 버전 부재는 종전 fallback `2024-11-05`, 미지 및 modern 전용 버전은 서버가 서빙하는 최신 legacy(`2025-11-25`)를 제시하고 클라이언트가 진행 여부를 판단한다(legacy 협상 규칙).
+`initialize`/`notifications/initialized` handshake, `ping`, modern 표식이 없는 `tools/list`, `tools/call`, JSON-RPC 배치 전부 종전 그대로 동작한다. 응답 봉투도 바이트 호환이다(modern 필드를 섞지 않는다). 예외는 `tools/call`의 실패 결과다. 도구가 예외를 던지거나 최상위 `{"error": ...}`를 반환하면, 또는 `pack_ingest`가 최상위 `status: "partial"`을 반환하면 legacy 결과에도 `isError: true`를 더한다(#694, partial은 #446). 일부만 저장한 `pack_create`는 최상위 `error`를 싣는다(#928). 판정은 modern과 같은 함수 하나(`opencrab/mcp/server.py`의 `_tool_result_is_error`)가 한다. 서버는 도구가 돌려준 content를 그대로 두고 이 필드 하나만 더한다. 성공 결과에는 `isError` 키를 넣지 않는다. 활성 legacy 네 버전(2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25)의 공식 스키마는 모두 `CallToolResult`에 선택 필드 `isError`를 두고, 키가 없으면 false로 읽는다. 재현: `pytest tests/test_issue694_tools_call_is_error.py`. partial 결과의 `retryable`과 `reject_codes` 규칙은 아래 "pack_ingest partial 결과의 retryable 표"가 정한다. #136 의 변경은 정확히 하나였다: **initialize 가 미지 버전을 무검증 echo 하지 않는다.** 지원 legacy 버전은 그대로 echo, 버전 부재는 종전 fallback `2024-11-05`, 미지 및 modern 전용 버전은 서버가 서빙하는 최신 legacy(`2025-11-25`)를 제시하고 클라이언트가 진행 여부를 판단한다(legacy 협상 규칙).
 
 **`tools/call` 형상 검증(#251)**: legacy 도 modern 과 **같은** 공유 검증기(`validate_tools_call_params`)를 dispatch 이전에 통과한다 — 비문자열 `name`, truthy 비객체 `arguments`, 비객체 `params` 는 -32602 다. 전에는 이 형상들이 dispatch 안에서 터져 내부 TypeError 가 JSON-RPC **성공 봉투**에 실려 나가거나(-32601 로 갈리거나) -32603 이 됐다. 도구를 실행시키던 입력은 하나도 바뀌지 않았다. 남은 era 차이는 정확히 하나: legacy 는 present + **falsy** 비객체 `arguments`(`null`/`[]`/`0`/`0.0`/`false`/`""`)를 종전대로 `{}` 로 정규화해 **도구를 실행한다**(modern 은 -32602). 그 형상은 오늘 성공하는 호출이므로 D절 제거 시점까지 유지한다 — `docs/mcp-legacy-transition.md` §3.
 
@@ -45,6 +45,21 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 값의 타입과 중첩 객체 안의 키는 대조하지 않는다. 도구 본문이 던진 예외는 종전대로 ERROR와 Traceback으로 기록한다. 대조의 전제인 스키마와 함수 시그니처의 일치는 레지스트리 계약 시험이 고정한다.
 
 재현: `pytest tests/test_issue627_tool_argument_validation.py tests/test_tool_registry_contract.py::TestInputSchemaMatchesHandlerSignature`.
+
+## pack_create의 일부 저장과 끊긴 생성 (#928, #939)
+
+**일부 저장.** 초기 적재에서 노드, 엣지, 원문 중 하나라도 저장되지 않으면 `status`가 `partial`이고 최상위 `error`가 있다. 종전 필드(`pack_id`, `node_errors`, `edge_errors`, `anchor_errors`, `stores`)는 그대로다. 팩은 `ready`이므로 `pack_create`를 다시 부르지 않는다. 실패한 항목만 고쳐 `pack_ingest`로 보낸다. 앵커의 선택 저장소만 실패한 결과(`anchor_errors`만 있는 `partial`)에는 `error`가 없고 `isError`도 붙지 않는다. 요청한 내용이 모두 저장됐기 때문이다(#584).
+
+**끊긴 생성.** 팩은 내용 적재가 끝난 뒤에 `ready`가 된다. 그 전에 프로세스가 끝나면 팩은 등록부에 `creating`으로 남고 어떤 읽기에도 나오지 않는다. 응답을 받지 못한 클라이언트는 먼저 `content_pack_list`를 부른다. 팩이 목록에 있으면 적재가 끝난 것이다. 없으면 같은 요청을 다시 보낸다. 서버는 아래를 모두 만족하는 팩을 이어서 끝내고 응답에 `resumed: true`를 더한다.
+
+- 호출자가 소유한 `creating` 팩이고 `pack_fork`가 만든 것이 아니다.
+- `pack_create`이면 제목과 설명이 같고, `pack_id`가 요청한 값이거나 그 값에 충돌 접미사가 붙은 것이다. `pack_ingest(create_if_missing=true)`이면 `pack_id`가 같다. 제목과 설명은 기존 팩의 값을 유지한다.
+- 이미 저장된 노드, 엣지, 원문의 id가 모두 새 요청에 있다. 하나라도 없으면 다른 생성으로 본다.
+- 그 팩의 삭제가 시작되지 않았다.
+
+조건을 만족하지 않으면 `pack_create`는 다른 id로 새 팩을 만들고, `pack_ingest`는 팩이 없을 때와 같은 응답을 준다. 확인하지 못한 경우도 같다. 이어 가는 요청은 내용을 처음부터 다시 쓰므로 과금 이벤트(`on_ingest`)가 한 번 더 기록될 수 있다. 지우는 방법과 운영 제약은 `docs/pack-contract-layer.md`의 "끊긴 팩 생성" 절에 있다.
+
+재현: `pytest tests/test_issue939_pack_create_incomplete.py`.
 
 ## pack_ingest partial 결과의 retryable 표
 
@@ -73,6 +88,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 | 파생 TextUnit | 파생 id의 소유권 probe가 타 팩 귀속을 확인, 또는 마지막으로 시도한 파생 id가 식별 충돌. `#text`가 소유권 probe를 통과한 다른 노드나 다른 본문을 담고 있으면 마지막 파생 id는 본문 digest id다. 단, digest id가 id 길이 예산을 넘으면 digest id는 시도하지 않고 `#text` 충돌을 이 코드로 보고한다(아래 "이어진 세션의 본문" 절) | 최종 | `derived_id_conflict` |
 | 파생 TextUnit | probe 확인 불능, 문법 거부, 저장 실패, 그 밖의 예외 | 재시도 | |
 | legacy 텍스트(`text_as_node` false) | 소스 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
+| legacy 텍스트 | 어느 저장소에도 원문이 저장되지 않음(#928. `source_id`가 길어 노드를 만들지 않고 문서와 벡터 저장소도 없음) | 재시도 | |
 | legacy 텍스트 | source writer가 올린 노드 식별 충돌(compare-and-swap 경쟁일 수 있음), `ValueError`, 그래프 쓰기 불가, 스키마 이전 필요, probe 확인 불능, 저장 실패 | 재시도 | |
 | 텍스트(두 분기) | 같은 요청의 `source_id`와 같은 id 노드가 노드 루프의 재시도 오류로 그래프에 쓰이지 않아 본문을 보류(#484, 규칙의 정본은 `_ingest_into_pack` docstring) | 재시도 | |
 

@@ -520,6 +520,24 @@ def _deletion_pending(sql: Any, pack_id: str) -> bool:
     ).fetchone() is not None
 
 
+def _delete_journal_exists(pack_id: str) -> bool:
+    """Did ``delete_pack`` start on this pack and not end (#434)?
+
+    The five-file stores and PostgreSQL without version tables keep this
+    record in a file, and ``delete_pack(resume=True)`` later deletes all rows
+    of the pack. A single SQLite store uses ``_deletion_pending``. Any read
+    error except "no such file" propagates.
+    """
+    from opencrab.locking import lock_data_dir
+    from opencrab.pack.delete_journal import journal_path
+
+    try:
+        journal_path(lock_data_dir(), pack_id).lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _row_absent(sql: Any, pack_id: str) -> bool:
     """Was this id free just now? ``False`` when a row is there OR when the
     lookup itself failed -- an unreadable registry is not evidence of absence,
@@ -599,18 +617,19 @@ def begin_pack_creation(
 ) -> str:
     """Reserve a pack_id in ``status='creating'`` -- the start of the
     two-phase creation lifecycle (#170, design v4 §3.2/§3.5): the slug is
-    claimed here, before the caller has written the pack's graph anchor.
-    Until the anchor lands and the row is promoted (``mark_pack_ready``) or
+    claimed here, before the caller has written the pack's graph anchor and
+    its first content (#939).
+    Until that load ends and the row is promoted (``mark_pack_ready``) or
     the attempt is given up on (``mark_pack_partial``), the row is invisible
     to every read path (``readable_pack_ids``/``list_packs_for`` filter on
     ``status = 'ready'``). It is also unwritable by default --
     ``write_gate.authorize``'s default ``allowed_statuses`` excludes
-    ``creating`` -- with two opt-in exceptions: the pack's own anchor
-    write, and, for a row this function reserved ON BEHALF OF A FORK
+    ``creating`` -- with three opt-in exceptions: the pack's own anchor
+    write; for a row this function reserved ON BEHALF OF A FORK
     (``forked_from`` set, see ``pack.fork``), that fork's bulk content
-    copy through ``write_gate.authorize_fork_copy``. A row reserved by
-    ``pack_create`` carries no ``forked_from`` and so never qualifies for
-    the second one.
+    copy through ``write_gate.authorize_fork_copy``; and for every other
+    row, the creation's first content load through
+    ``write_gate.authorize_create_load`` (#939).
 
     Same slug negotiation as ``create_pack`` (see its docstring) -- this is
     the ``status='creating'`` sibling of that call, for a pack whose
@@ -629,6 +648,78 @@ def begin_pack_creation(
         sql, owner_id, pack_id, title, description, forked_from, status=PACK_STATUS_CREATING,
         incarnation=incarnation, graph=graph,
     )
+
+
+def find_interrupted_creation(
+    sql: Any,
+    owner_id: str,
+    pack_id: str,
+    *,
+    same_load: Callable[[str], bool],
+    title: str | None = None,
+    description: str | None = None,
+) -> dict[str, Any] | None:
+    """``owner_id``'s ``creating`` row that a new creation request continues, or None (#939).
+
+    A process that ends during the content load leaves such a row. No read
+    path shows it, and its nodes keep their global ids. Without this function,
+    a retry would make a second pack and get an identity conflict for each
+    node that the first attempt stored.
+
+    Without ``title``, only the row under exactly ``pack_id`` matches
+    (``pack_ingest`` with ``create_if_missing``). With ``title``, the row must
+    also have this title and ``description``, and its id can be ``pack_id``
+    with the collision suffix of ``_pack_id_candidates`` (``pack_create``).
+    The row under exactly ``pack_id`` comes first, then the oldest one.
+
+    ``same_load(pack_id)`` tells if all content that the pack holds is also in
+    the new request. The registry does not record what the first request sent,
+    so the title and the id alone cannot tell a retry from a different
+    creation. A pack with other content is never continued: the new request
+    would publish an incomplete pack.
+
+    A row of a fork, a ``partial`` row, and a row whose deletion started and
+    did not end never match. A check that fails gives None: the caller then
+    reserves an id, and that step reports the failure.
+
+    The caller must hold the deployment write lock. Under that lock, a
+    ``creating`` row belongs to an attempt that ended: every creation runs in
+    one ``dispatch_tool`` call that holds the same lock. The lock does not
+    span hosts (see ``_claim_pack_id``). When another host still loads the
+    pack, this call can make it ``ready`` first. The later writes of that host
+    are then refused and are in its response.
+    """
+    suffixed = re.compile(re.escape(pack_id) + r"-[0-9a-f]{8}")
+    try:
+        rows = [
+            row for row in list_incomplete_packs(sql)
+            if row["status"] == PACK_STATUS_CREATING
+            and row["owner_id"] == owner_id
+            and not row.get("forked_from")
+            and (
+                row["pack_id"] == pack_id
+                if title is None
+                else (row["title"] or "", row["description"] or "") == (title, description or "")
+                and (row["pack_id"] == pack_id or suffixed.fullmatch(row["pack_id"]))
+            )
+        ]
+        rows.sort(key=lambda r: (r["pack_id"] != pack_id, str(r["created_at"]), r["pack_id"]))
+        for row in rows:
+            if (
+                not _deletion_pending(sql, row["pack_id"])
+                and not _delete_journal_exists(row["pack_id"])
+                and same_load(row["pack_id"])
+            ):
+                return row
+    except Exception:  # noqa: BLE001 -- see docstring
+        logger.warning("could not check the unfinished packs of a creation request", exc_info=True)
+        return None
+    if rows:
+        logger.warning(
+            "%d unfinished pack(s) have the requested id, but this request does not continue them: "
+            "their deletion started, or they hold other content", len(rows),
+        )
+    return None
 
 
 def _ensure_default_pack_shared(sql: Any, owner_id: str, conn: Any) -> str:
@@ -887,8 +978,8 @@ def delete_pack_row(
     a pack whose anchor cannot be confirmed is demoted with
     ``mark_pack_partial`` instead -- never deleted. (Failures past a
     CONFIRMED anchor -- an optional store rejecting it, or per-item ingest
-    errors -- leave the row ``ready`` and are reported only in the tool
-    response; see ``pack_create``'s docstring for that distinction.)
+    errors -- do not keep the row from ``ready`` and are reported only in the
+    tool response; see ``pack_create``'s docstring for that distinction.)
     A full ``pack_delete`` (removing content too) is a separate,
     not-yet-built tool.
 
@@ -1004,6 +1095,10 @@ def promote_partial_pack(sql: Any, pack_id: str, owner_id: str) -> bool:
     CLI path) -- the CALLER must confirm the graph anchor positively exists
     for this pack before calling this. This function only performs the
     status flip; it does not (and cannot, from here) verify the anchor.
+    The anchor does not prove that the content is complete: ``pack_create``
+    writes it before the content (#939). The operator accepts that when they
+    name the pack, and the owner can then send the missing items again with
+    ``pack_ingest``. A fork has no such second step, so it is refused below.
 
     Same WHERE-pins-the-FROM-state reasoning as the other two transitions:
     ``status = 'partial'`` means a ``creating`` row can never be
@@ -1159,14 +1254,15 @@ def assert_writable(
     row" into one exception below).
 
     ``allowed_statuses`` is a set, not a boolean flag, because the paths
-    that need anything other than the default are narrow and few. Two use
+    that need anything other than the default are narrow and few. Three use
     ``('creating',)``: the pack's own anchor write (see
-    ``OntologyBuilder.add_node``'s ``pack_anchor`` parameter) and a fork's
+    ``OntologyBuilder.add_node``'s ``pack_anchor`` parameter), a fork's
     bulk content copy (see ``write_gate.authorize_fork_copy``, which
     additionally requires the row to carry ``forked_from``, so it reaches
-    only rows a fork reserved). Keep that list in step with
-    ``write_gate.authorize``'s own docstring; they describe the same two
-    openings and must not drift apart. A boolean
+    only rows a fork reserved), and the first content load of a creation
+    (see ``write_gate.authorize_create_load``, for every other row). Keep
+    that list in step with ``write_gate.authorize``'s own docstring; they
+    describe the same openings and must not drift apart. A boolean
     "allow incomplete too" would also open the door for ``partial``, which
     must stay closed to every writer including the owner. The one exception
     is deletion: ``write_gate.authorize_delete`` admits the OWNER of a

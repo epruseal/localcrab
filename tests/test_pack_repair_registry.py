@@ -180,33 +180,35 @@ class TestParseUpdatedAt:
 
 
 # ---------------------------------------------------------------------------
-# 9(a). stale creating + graph anchor present -> promote.
+# 9(a). stale creating + graph anchor present -> demote (#939: the anchor is
+# the first write of a creation, so it does not prove complete content).
 # ---------------------------------------------------------------------------
 
 
-class TestPromoteStaleCreating:
-    def test_dry_run_reports_promote_without_changing_status(self, sql, alice):
-        pid = begin_pack_creation(sql, alice, "promote-a")
+class TestStaleCreatingWithAnchor:
+    def test_dry_run_reports_demote_without_changing_status(self, sql, alice):
+        pid = begin_pack_creation(sql, alice, "anchored-a")
         _stale(sql, pid)
         graph = FakeGraph(present_ids={anchor_node_id(pid)})
 
         result = repair_incomplete_packs(sql, graph, FakeDocs(), FakeVector(), apply=False)
 
         row = _row_for(result, pid)
-        assert row["action"] == "promote"
+        assert row["action"] == "demote"
+        assert row["probes"]["graph"] == "present"
         assert get_pack(sql, pid)["status"] == PACK_STATUS_CREATING
 
-    def test_apply_promotes_to_ready(self, sql, alice):
-        pid = begin_pack_creation(sql, alice, "promote-b")
+    def test_apply_demotes_to_partial(self, sql, alice):
+        pid = begin_pack_creation(sql, alice, "anchored-b")
         _stale(sql, pid)
         graph = FakeGraph(present_ids={anchor_node_id(pid)})
 
         result = repair_incomplete_packs(sql, graph, FakeDocs(), FakeVector(), apply=True)
 
         row = _row_for(result, pid)
-        assert row["action"] == "promote"
+        assert row["action"] == "demote"
         assert row["applied"] is True
-        assert get_pack(sql, pid)["status"] == PACK_STATUS_READY
+        assert get_pack(sql, pid)["status"] == PACK_STATUS_PARTIAL
 
 
 # ---------------------------------------------------------------------------
@@ -327,8 +329,8 @@ class TestTimestampShapesEndToEnd:
 
         result = repair_incomplete_packs(sql, graph, FakeDocs(), FakeVector(), apply=True)
 
-        assert _row_for(result, pid)["action"] == "promote"
-        assert get_pack(sql, pid)["status"] == PACK_STATUS_READY
+        assert _row_for(result, pid)["action"] == "demote"
+        assert get_pack(sql, pid)["status"] == PACK_STATUS_PARTIAL
 
     def test_pg_offset_shape_is_acted_on(self, sql, alice):
         pid = begin_pack_creation(sql, alice, "shape-b")
@@ -337,8 +339,8 @@ class TestTimestampShapesEndToEnd:
 
         result = repair_incomplete_packs(sql, graph, FakeDocs(), FakeVector(), apply=True)
 
-        assert _row_for(result, pid)["action"] == "promote"
-        assert get_pack(sql, pid)["status"] == PACK_STATUS_READY
+        assert _row_for(result, pid)["action"] == "demote"
+        assert get_pack(sql, pid)["status"] == PACK_STATUS_PARTIAL
 
 
 # ---------------------------------------------------------------------------
@@ -458,14 +460,14 @@ def test_apply_false_changes_nothing_across_the_whole_pass(sql, alice):
     _stale(sql, pid_a)
     pid_b = begin_pack_creation(sql, alice, "noapply-b")
     _stale(sql, pid_b)
-    graph = FakeGraph(present_ids={anchor_node_id(pid_a)})  # a: promote, b: demote
+    graph = FakeGraph(present_ids={anchor_node_id(pid_a)})  # with and without an anchor
 
     result = repair_incomplete_packs(sql, graph, FakeDocs(), FakeVector(), apply=False)
 
     assert get_pack(sql, pid_a)["status"] == PACK_STATUS_CREATING
     assert get_pack(sql, pid_b)["status"] == PACK_STATUS_CREATING
     actions = {r["pack_id"]: r["action"] for r in result["rows"]}
-    assert actions[pid_a] == "promote"
+    assert actions[pid_a] == "demote"
     assert actions[pid_b] == "demote"
 
 
@@ -678,8 +680,8 @@ def test_probe_methods_exist_on_every_real_store_backend():
 
 
 def test_no_scenario_ever_deletes_a_registry_row(sql, alice):
-    pid_promote = begin_pack_creation(sql, alice, "inv-promote")
-    _stale(sql, pid_promote)
+    pid_anchored = begin_pack_creation(sql, alice, "inv-anchored")
+    _stale(sql, pid_anchored)
     pid_demote = begin_pack_creation(sql, alice, "inv-demote")
     _stale(sql, pid_demote)
     pid_unverif = begin_pack_creation(sql, alice, "inv-unverif")
@@ -696,7 +698,7 @@ def test_no_scenario_ever_deletes_a_registry_row(sql, alice):
     assert mark_pack_partial(sql, pid_reject_flag, alice) is True
 
     all_pack_ids = [
-        pid_promote,
+        pid_anchored,
         pid_demote,
         pid_unverif,
         pid_recent,
@@ -708,7 +710,7 @@ def test_no_scenario_ever_deletes_a_registry_row(sql, alice):
     before = _row_count(sql)
 
     graph = FakeGraph(
-        present_ids={anchor_node_id(pid_promote), anchor_node_id(pid_promote_flag)},
+        present_ids={anchor_node_id(pid_anchored), anchor_node_id(pid_promote_flag)},
         raise_ids={anchor_node_id(pid_unverif)},
     )
     result = repair_incomplete_packs(
@@ -722,7 +724,7 @@ def test_no_scenario_ever_deletes_a_registry_row(sql, alice):
 
     # Spot-check a few outcomes landed the way this scenario set them up to,
     # so the row-count equality above isn't hiding "nothing happened at all".
-    assert get_pack(sql, pid_promote)["status"] == PACK_STATUS_READY
+    assert get_pack(sql, pid_anchored)["status"] == PACK_STATUS_PARTIAL
     assert get_pack(sql, pid_demote)["status"] == PACK_STATUS_PARTIAL
     assert get_pack(sql, pid_unverif)["status"] == PACK_STATUS_CREATING
     assert get_pack(sql, pid_recent)["status"] == PACK_STATUS_CREATING

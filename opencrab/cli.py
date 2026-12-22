@@ -1828,13 +1828,14 @@ def packs_repair_registry(
 ) -> None:
     """Repair stale ``creating``/``partial`` registry rows (default dry-run).
 
-    Never deletes a registry row (#170, design v4 §3.0): a stale
-    ``creating`` row is promoted to ``ready`` when its graph anchor probes
-    present, demoted to ``partial`` when the anchor probes positively
-    absent, or left alone when the graph store cannot be asked. ``partial``
-    rows get no automatic action -- only ``--promote PACK_ID`` can move one,
-    exactly one at a time, and only when its graph anchor is confirmed
-    present. See ``opencrab.pack.lifecycle.repair_incomplete_packs`` for the
+    Never deletes a registry row (#170, design v4 §3.0). A stale
+    ``creating`` row is demoted to ``partial``, or left alone when the graph
+    store cannot be asked. It is never promoted: its graph anchor does not
+    prove that its content is complete (#939). Until then its owner can
+    continue it with the same ``pack_create`` or ``pack_ingest`` request.
+    ``partial`` rows get no automatic action -- only ``--promote PACK_ID``
+    can move one, exactly one at a time, and only when its graph anchor is
+    confirmed present. See ``opencrab.pack.lifecycle.repair_incomplete_packs`` for the
     full policy and its rationale.
     """
     from opencrab.config import get_settings

@@ -26,13 +26,13 @@ flow rather than from a probe. Once the writer has run, a pack that cannot be
 finalised is demoted to ``partial`` instead.
 
 "Finalised" is narrower than "everything went well", and the two ``status``
-fields in play make that easy to misread. A pack becomes ``ready`` the moment
-its graph anchor is confirmed; failures AFTER that point -- an optional store
-(docs/vector) rejecting the anchor, or individual nodes and edges failing
-during ingest -- leave the registry at ``ready`` and are reported in the
-*response*'s own ``status`` field as ``"partial"``. That response field and
-this module's registry status are different things that happen to share a
-word. Only a failure to confirm the anchor itself demotes the row.
+fields in play make that easy to misread. A pack becomes ``ready`` when its
+graph anchor is confirmed and its first content load ended (#939). Failures of
+single items -- an optional store (docs/vector) that rejects the anchor, or
+nodes and edges that fail in that load -- do not keep it from ``ready``. The
+*response*'s own ``status`` field reports them as ``"partial"``. That response
+field and this module's registry status are different things that happen to
+share a word. A process that ends during the load leaves the row ``creating``.
 
 That rule is not fastidiousness. It was reached by trying the alternative:
 an earlier draft deleted on probe evidence and justified it with "the write
@@ -246,45 +246,16 @@ def _creating_row_verdict(
     found["probes"] = probes
     graph_probe = probes.get("graph")
     if row.get("forked_from"):
-        # #201 §4-F fix 1. This row was reserved by `pack_fork`, not
-        # `pack_create` -- and the two have OPPOSITE relationships
-        # between "anchor present" and "attempt complete".
-        # `pack_create` writes its anchor LAST (after everything
-        # else it needs has been validated), so a landed anchor IS
-        # its completion criterion -- that is what the
-        # PROBE_PRESENT branch below promotes on. `pack_fork`
-        # writes its anchor FIRST and only then copies content, so
-        # for a fork the anchor is merely evidence of the FIRST
-        # write, never of completion. Falling through to the same
-        # PROBE_PRESENT/PROBE_ABSENT branching below would auto-
-        # promote a fork whose copy is still running or died
-        # mid-copy -- and dying right after the anchor lands is
-        # fork's ordinary failure mode, not a corner case, so this
-        # is not a rare mistake to tolerate.
-        #
-        # A guard that only closed the PROBE_PRESENT promote branch
-        # (leaving the PROBE_ABSENT demote branch as the sole
-        # fallback) would still be wrong: a dead fork's anchor is
-        # PRESENT (it was the first thing written), so that row
-        # would never reach the demote branch either and would sit
-        # in `creating` forever -- invisible to every read path,
-        # unrecoverable by any promotion, since nothing but this
-        # pass and `pack_fork` itself ever calls
-        # `mark_pack_ready`/`mark_pack_partial`. So a forked
-        # `creating` row demotes on age ALONE, independent of the
-        # probe outcome, and never auto-promotes here -- promotion
-        # of a fork is owned exclusively by the `pack_fork` call
-        # that is copying it.
-        #
-        # This branch still runs the same demote CALL as the
-        # PROBE_ABSENT branch below (not a `continue`): skipping the
-        # row would drop it from `results` entirely, which makes a
-        # dead fork LESS observable to the operator reading this
-        # pass's report -- the opposite of what finding it is for.
+        # #201 §4-F fix 1. This row was reserved by `pack_fork`. It
+        # demotes on age ALONE, independent of the probe outcome.
         action = "demote"
-    elif graph_probe == PROBE_PRESENT:
-        action = "promote"
-    elif graph_probe == PROBE_ABSENT:
+    elif graph_probe in (PROBE_PRESENT, PROBE_ABSENT):
+        # #939: this row was reserved by `pack_create`, or by `pack_ingest`
+        # with `create_if_missing`. Like a fork, both write the anchor FIRST
+        # and the content after it. So a present anchor is evidence of the
+        # first write, never of a complete pack, and this pass never
+        # promotes. Only the call that loads the content promotes its row.
+        # The probe stays in the report for the operator.
         action = "demote"
     else:
         action = _UNVERIFIABLE
@@ -307,11 +278,9 @@ def _repair_creating_row_under_lock(
     snapshot: Mapping[str, Any] | None,
     now: datetime,
     older_than_seconds: int,
-    mark_pack_ready: Callable[..., bool],
     mark_pack_partial: Callable[..., bool],
     status_creating: str,
     status_partial: str,
-    status_ready: str,
 ) -> dict[str, Any]:
     """Judge one `creating` row on what the lock re-read, and nothing else.
 
@@ -359,7 +328,7 @@ def _repair_creating_row_under_lock(
 
     # Still `creating` is not the same as still the same row. Re-run the age
     # gate on what was actually read: acting on a re-reserved slug with the
-    # previous row's timestamp would demote or promote a pack seconds old.
+    # previous row's timestamp would demote a pack seconds old.
     dt = _parse_updated_at(snapshot.get("updated_at"))
     if dt is None or dt > now:
         found["action"] = "skipped (unknown age)"
@@ -384,13 +353,7 @@ def _repair_creating_row_under_lock(
         graph, docs, vector,
         pack_id=pack_id, row=snapshot, found=found,
     )
-    if action == "promote":
-        applied = mark_pack_ready(sql, pack_id, owner_id)
-        found["applied"] = applied
-        if applied:
-            found["final_status"] = status_ready
-            found["bucket"] = "promoted"
-    elif action == "demote":
+    if action == "demote":
         applied = mark_pack_partial(sql, pack_id, owner_id)
         found["applied"] = applied
         if applied:
@@ -480,7 +443,16 @@ def repair_incomplete_packs(
     module's docstring and design v4 §3.0) -- a control-flow guarantee this
     function has no access to, since every row it looks at is, by
     definition, one where SOME attempt already ran. The only outcomes here
-    are promotion (``ready``), demotion (``partial``), and reporting.
+    are demotion (``partial``), an operator-named promotion (``ready``), and
+    reporting.
+
+    **This pass never makes a ``creating`` row ``ready`` (#939).** Each
+    creation writes its graph anchor first and its content after it, so the
+    anchor does not prove that the content is complete. Only the creating call
+    promotes its own row. A ``creating`` row of ``pack_create`` or
+    ``pack_ingest(create_if_missing=True)`` continues when its owner sends the
+    same request again (``ownership.find_interrupted_creation``). This pass
+    ends that possibility: a ``partial`` row does not continue.
 
     **The per-row lock window is a function, not a block (#231).** What
     happens under the lock lives in ``_repair_creating_row_under_lock``,
@@ -520,9 +492,8 @@ def repair_incomplete_packs(
     implies. That is tolerable here specifically because every action this
     function can take is non-destructive: the worst outcome of an early
     judgment is a ``creating`` row demoted to ``partial`` a bit sooner than
-    it "should" have been, which a later run (or the anchor actually
-    landing) can still promote to ``ready``. There is no action a bad clock
-    can trigger that loses data.
+    it "should" have been, which an operator can still promote with
+    ``--promote``. There is no action a bad clock can trigger that loses data.
 
     **``partial`` rows get no automatic remediation.** Reaching ``partial``
     already means something (the anchor-landed check, a prior repair pass,
@@ -538,17 +509,10 @@ def repair_incomplete_packs(
     ``pack_delete`` (a separate, not-yet-built tool; see this module's and
     ``delete_pack_row``'s docstrings).
 
-    **A ``creating`` row with ``forked_from`` set follows a different rule
-    (#201 §4-F).** It was reserved by ``pack_fork``, which lands its graph
-    anchor FIRST and copies content after -- the opposite order from
-    ``pack_create``, whose anchor write is its last step and therefore its
-    completion proof. So a stale forked ``creating`` row is demoted to
-    ``partial`` on age ALONE, independent of what the anchor probe says (an
-    incomplete fork copy's anchor probes exactly as PRESENT as a complete
-    one's), and it is never auto-promoted by this pass -- only ``pack_fork``
-    itself ever promotes a fork it is running. The row still appears in
-    ``rows`` either way; this pass never drops a row from the report just
-    because its fate was decided differently.
+    **A ``creating`` row with ``forked_from`` set is demoted on age ALONE
+    (#201 §4-F)**, also when the graph store cannot be asked. Other
+    ``creating`` rows are left alone in that case. The row appears in ``rows``
+    either way.
 
     **Recovery for a failed fork is NOT promotion.** A ``partial`` row with
     ``forked_from`` set is refused by ``--promote`` -- and by
@@ -573,7 +537,10 @@ def repair_incomplete_packs(
       negotiation to land on a suffixed id instead, exactly as any other
       slug collision would.
     - ``older_than_seconds`` must be set larger than the longest fork this
-      deployment expects to run. A healthy, still-copying fork whose row
+      deployment expects to run. The same holds for the longest
+      ``pack_create`` of another host on a shared PostgreSQL registry: on one
+      data directory this pass waits for the write lock that a creation holds.
+      A healthy, still-copying fork whose row
       crosses that age threshold gets demoted mid-flight by this very pass
       (the rule two paragraphs up does not distinguish "still running" from
       "died") -- and if the retry takes just as long, it crosses the same
@@ -590,9 +557,8 @@ def repair_incomplete_packs(
       them, read inside the window. Prefer the row's when reconciling a
       single decision, since a lock wait can put it well after this one.
     - ``counts`` -- ``rows_examined``, ``creating``, ``partial``,
-      ``promoted``, ``demoted``, ``skipped`` (all over the age-filtered
-      pass; ``promote``'s single-pack action is counted separately in
-      ``promote_result``).
+      ``demoted``, ``skipped`` (all over the age-filtered pass;
+      ``promote``'s single-pack action is reported in ``promote_result``).
     - ``rows`` -- one entry per incomplete row:
       ``{pack_id, owner_id, status, action, reason?, probes?, applied?,
       checked_at?}``. ``status`` reflects the row's status AFTER this call
@@ -648,7 +614,6 @@ def repair_incomplete_packs(
         get_pack,
         list_incomplete_packs,
         mark_pack_partial,
-        mark_pack_ready,
         promote_partial_pack,
     )
 
@@ -664,7 +629,6 @@ def repair_incomplete_packs(
         "rows_examined": len(rows),
         "creating": 0,
         "partial": 0,
-        "promoted": 0,
         "demoted": 0,
         "skipped": 0,
     }
@@ -728,11 +692,9 @@ def repair_incomplete_packs(
                         snapshot=get_pack(sql, pack_id),
                         now=datetime.now(UTC),
                         older_than_seconds=older_than_seconds,
-                        mark_pack_ready=mark_pack_ready,
                         mark_pack_partial=mark_pack_partial,
                         status_creating=PACK_STATUS_CREATING,
                         status_partial=PACK_STATUS_PARTIAL,
-                        status_ready=PACK_STATUS_READY,
                     )
 
                     _merge_window_findings(
@@ -784,6 +746,18 @@ def repair_incomplete_packs(
                 promote_result["reason"] = (
                     f"no registry row for {promote!r} when read under the lock"
                 )
+            elif any(
+                r["pack_id"] == promote and r["action"] == "demote" and r.get("applied")
+                for r in results
+            ):
+                # #939: the dry run rejects this target, because it reads the
+                # row as `creating`. Without this branch, `--apply` would
+                # demote the row above and publish it here in one command.
+                promote_result["action"] = "rejected (demoted by this run)"
+                promote_result["reason"] = (
+                    "this run found the pack as an unfinished creation and demoted it; "
+                    "examine its content, then run --promote again"
+                )
             elif target["status"] != PACK_STATUS_PARTIAL:
                 # Checked BEFORE planning, in both modes, because the plan a
                 # dry-run prints has to be the operation an --apply would perform.
@@ -792,16 +766,15 @@ def repair_incomplete_packs(
                 # advertise something that could never happen -- and in apply mode
                 # the operator would get `applied: false` after being told the
                 # opposite. A `creating` target is not a near-miss to nudge along
-                # either: the unattended pass promotes those on its own when their
-                # anchor is confirmed, and `--promote` exists for `partial` rows
-                # precisely because those are the ones it refuses to touch.
+                # either: its owner can still continue it with the same request
+                # (#939), and `--promote` is for rows that nobody continues.
                 promote_result["action"] = "rejected (not a partial pack)"
                 promote_result["reason"] = (
                     f"--promote only promotes a {PACK_STATUS_PARTIAL!r} row; this "
                     f"one is {target['status']!r}"
                     + (
-                        " -- the unattended pass promotes a confirmed 'creating' "
-                        "row without being asked"
+                        " -- its owner can continue it with the same creation "
+                        "request, or this pass can demote it first"
                         if target["status"] == PACK_STATUS_CREATING
                         else ""
                     )
@@ -839,6 +812,10 @@ def repair_incomplete_packs(
                 )
             else:
                 promote_result["action"] = "promote"
+                promote_result["note"] = (
+                    "the anchor does not prove that the content is complete; the owner "
+                    "must send the content again with pack_ingest after this promotion"
+                )
                 promote_result["owner_id"] = target["owner_id"]
                 if apply:
                     applied = promote_partial_pack(sql, promote, target["owner_id"])

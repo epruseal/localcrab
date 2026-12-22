@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from opencrab.common.graph_identity import GraphReadCapabilityUnavailable, NodeIdentityConflict
@@ -255,6 +256,7 @@ def _store_text_under_derived_id(
     ctx: dict[str, Any], pack_id: str, source_id: str, derived_id: str,
     node_props: dict[str, Any], node_errors: list[str], stores: dict[str, Any],
     *, defer_conflict: bool = False,
+    create_load: bool = False,
 ) -> tuple[str, bool]:
     """Write ``node_props`` as a new evidence/TextUnit at ``derived_id`` (#470).
 
@@ -291,6 +293,7 @@ def _store_text_under_derived_id(
         result = ctx["builder"].add_node(
             space="evidence", node_type="TextUnit", node_id=derived_id,
             properties=props, pack_id=pack_id,
+            create_load=create_load,
         )
     except NodeIdentityConflict:
         if defer_conflict:
@@ -346,6 +349,7 @@ def _ingest_into_pack(
     text_as_node: bool = True,
     tenant_id: str = "default",
     subject_id: str | None = None,
+    create_load: bool = False,
 ) -> dict[str, Any]:
     """Store caller-supplied nodes/edges and/or embed text, all tagged with pack_id. No server LLM.
 
@@ -425,6 +429,11 @@ def _ingest_into_pack(
         Collapsing the two into one path would change ``added_nodes`` /
         ``evidence_node`` and the vector shape for existing callers, so it is
         deliberately left alone.
+    create_load:
+        True for the first content load of a pack that is still ``creating``
+        (#939). Each write then goes through
+        ``write_gate.authorize_create_load``. ``pack_ingest`` into a ``ready``
+        pack keeps False.
     """
     from opencrab.common.graph_identity import (
         GraphSchemaMigrationRequired,
@@ -518,6 +527,7 @@ def _ingest_into_pack(
                 node_id=item_node_id,
                 properties=props,
                 pack_id=pack_id,
+                create_load=create_load,
             )
             # add_node never raises for a per-store failure (see builder.py's
             # module docstring) — it reports "error: ..." inside the returned
@@ -635,6 +645,7 @@ def _ingest_into_pack(
                 to_id=item_to_id,
                 properties=props,
                 pack_id=pack_id,
+                create_load=create_load,
             )
             # Same as above: a missing edge endpoint is reported as
             # stores["graph"] = "no match (missing node: ...)" without
@@ -726,6 +737,7 @@ def _ingest_into_pack(
                         node_id=source_id,
                         properties=node_props,
                         pack_id=pack_id,
+                        create_load=create_load,
                     )
                     # Same store-map inspection as the node/edge loops above —
                     # a per-store failure here would otherwise still count as a
@@ -774,7 +786,7 @@ def _ingest_into_pack(
                     # a final refusal.
                     outcome, billed = _store_text_under_derived_id(
                         ctx, pack_id, source_id, derived_id, node_props,
-                        node_errors, stores, defer_conflict=True,
+                        node_errors, stores, defer_conflict=True, create_load=create_load,
                     )
                     if outcome == "occupied":
                         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
@@ -790,7 +802,7 @@ def _ingest_into_pack(
                             derived_id = slot2_id
                             outcome, billed = _store_text_under_derived_id(
                                 ctx, pack_id, source_id, derived_id, node_props,
-                                node_errors, stores,
+                                node_errors, stores, create_load=create_load,
                             )
                     text_rejected = outcome in ("rejected", "conflict")
                     if outcome == "conflict":
@@ -838,7 +850,7 @@ def _ingest_into_pack(
                         ctx["sql"], ctx["hybrid"], ctx["mongo"], ctx["chroma"],
                         graph=ctx["neo4j"],
                         text=text, source_id=source_id,
-                        metadata=meta, pack_id=pack_id,
+                        metadata=meta, pack_id=pack_id, create_load=create_load,
                     )
                 except (
                     ValueError,
@@ -868,6 +880,15 @@ def _ingest_into_pack(
                         added_nodes += 1
 
                     text_ingested = True
+                    if not store_write_failures(write_stores) and not any(
+                        store_write_succeeded(write_stores, key)
+                        for key in ("graph", "documents", "chromadb")
+                    ):
+                        # #928: a source id too long for a graph node, with no
+                        # document store and no vector store. "skipped" and
+                        # "unavailable" are not failures, but no store has the text.
+                        text_ingested = False
+                        node_errors.append(f"{source_id}: no store saved the text")
 
     # #66 codex re-review, findings [4]/[6]: the billing gate must be
     # provably driven by store_write_succeeded() ALONE, not by
@@ -1199,7 +1220,7 @@ def _rank_packs(query: str, enriched: list[dict[str, Any]]) -> list[dict[str, An
     return [t[2] for t in scored]
 
 
-def _finalize_reserved_pack(
+def _write_reserved_anchor(
     ctx: dict[str, Any],
     slug: str,
     subject_id: str,
@@ -1207,22 +1228,23 @@ def _finalize_reserved_pack(
     description: str | None,
     *,
     tool_name: str,
+    resumed: bool,
 ) -> tuple[dict[str, Any] | None, list[str]]:
-    """Write the anchor of a pack reserved in ``creating`` and finalize its row.
+    """Write the graph anchor of a pack reserved in ``creating``.
 
-    ``pack_create`` and ``pack_ingest(create_if_missing=True)`` share this
-    lifecycle (#170, #584). The function returns ``(error, [])`` when the
-    caller must stop without ingest. The error is the response to return
-    unchanged. The function returns ``(None, anchor_optional_failures)`` when
-    the row is ``ready``.
+    This is the first step of ``_load_reserved_pack``. The function returns
+    ``(error, [])`` when the caller must stop without a content load. The
+    error is the response to return unchanged. The function returns
+    ``(None, anchor_optional_failures)`` when the graph holds the anchor. The
+    row is still ``creating`` then.
 
     The registry rules are the ones in ``pack_create``'s docstring. The
     function deletes the row only on an anchor identity conflict before the
     anchor write. A later failure never deletes the row. It demotes the row
-    to ``partial``, or it leaves the row ``creating`` when the promotion
-    outcome is unknown and the anchor is confirmed. ``packs repair-registry``
-    handles that row. ``tool_name`` only sets the prefix of the operator
-    log lines.
+    to ``partial``. A ``resumed`` row can already have content of an earlier
+    attempt (#939), so the function neither deletes nor demotes it, and the
+    owner can continue it again. ``tool_name`` only sets the prefix of the
+    operator log lines.
     """
     from opencrab.mcp.tools import _clean_str
     from opencrab.ontology.builder import store_write_failures, store_write_succeeded
@@ -1230,19 +1252,14 @@ def _finalize_reserved_pack(
         ANCHOR_ABSENT,
         ANCHOR_GRAPH,
         ANCHOR_OPTIONAL_ONLY,
-        PROBE_PRESENT,
         anchor_verdict,
         probe_anchor,
     )
     from opencrab.pack.ownership import (
         PACK_STATUS_CREATING,
-        PACK_STATUS_READY,
-        _insert_pack,
         anchor_node_id,
         delete_pack_row,
-        get_pack,
         mark_pack_partial,
-        mark_pack_ready,
     )
 
     graph = ctx["neo4j"]
@@ -1257,6 +1274,9 @@ def _finalize_reserved_pack(
     # written to when the anchor identity is already someone else's.
     anchor_probe_reason = _node_probe_conflict(ctx, "resource", "Dataset", anchor_id, slug)
     if anchor_probe_reason is not None:
+        error_msg = _identity_reject_message("node", anchor_id, anchor_probe_reason)
+        if resumed:
+            return _pack_error(ctx, slug, subject_id, error_msg), []
         # THE ONLY DELETE IN THIS FUNCTION (#170, design v4 §3.0):
         # builder.add_node has not been called yet -- not here, not on any
         # earlier iteration, because this is the first and only anchor
@@ -1266,8 +1286,8 @@ def _finalize_reserved_pack(
         # in THIS call, so no other request can have written under it
         # either. Both of those stop holding the instant builder.add_node
         # is actually called below, which is why no later branch in this
-        # function deletes anything.
-        error_msg = _identity_reject_message("node", anchor_id, anchor_probe_reason)
+        # function deletes anything. A resumed row returned above: an earlier
+        # call can have written under it.
         try:
             deleted = delete_pack_row(
                 ctx["sql"], slug, subject_id, only_status=(PACK_STATUS_CREATING,)
@@ -1393,6 +1413,11 @@ def _finalize_reserved_pack(
                     "the anchor's landing status could not be verified (graph "
                     "unavailable, or the re-probe itself failed)"
                 )
+            if resumed:
+                return _pack_error(
+                    ctx, slug, subject_id,
+                    f"{write_detail}. {probe_detail}. {_CONTINUE_HINT}",
+                ), []
             try:
                 mark_pack_partial(ctx["sql"], slug, subject_id)
             except Exception:
@@ -1407,12 +1432,45 @@ def _finalize_reserved_pack(
             ), []
 
     # graph_landed is True here, either from the direct check above or from
-    # the re-probe's ANCHOR_GRAPH verdict.
+    # the re-probe's ANCHOR_GRAPH verdict. Anything left in anchor_stores is
+    # optional-store-only -- filtered to exclude any stale "graph:" entry from
+    # an ambiguous attempt that the re-probe above has since confirmed.
+    return None, [
+        f for f in store_write_failures(anchor_stores or {}) if not f.startswith("graph:")
+    ]
+
+
+def _promote_loaded_pack(
+    ctx: dict[str, Any],
+    slug: str,
+    subject_id: str,
+    title: str,
+    description: str | None,
+    *,
+    tool_name: str,
+) -> dict[str, Any] | None:
+    """Make a pack ``ready`` after its content load ended (#939).
+
+    This is the last step of ``_load_reserved_pack``. The function returns
+    None when the row is ``ready``, and else the error response. It leaves the
+    row ``creating`` when the promotion outcome is unknown. The same request
+    then continues the pack.
+    """
+    from opencrab.mcp.tools import _clean_str
+    from opencrab.pack.lifecycle import PROBE_PRESENT, probe_anchor
+    from opencrab.pack.ownership import (
+        PACK_STATUS_CREATING,
+        PACK_STATUS_READY,
+        _insert_pack,
+        get_pack,
+        mark_pack_ready,
+    )
+
     try:
         finalized = mark_pack_ready(ctx["sql"], slug, subject_id)
     except Exception:
         # The registry can be briefly unreachable (locked SQLite, a dropped
-        # connection) with the graph anchor already committed. Letting that
+        # connection) with the content already committed. Letting that
         # propagate would abandon the call OUTSIDE this function's response
         # contract: the caller would get an exception instead of the
         # assigned pack_id -- which after slug suffixing they cannot
@@ -1446,21 +1504,26 @@ def _finalize_reserved_pack(
             )
             return _pack_error(
                 ctx, slug, subject_id,
-                f"could not reconcile pack '{slug}' after anchor write "
-                f"({type(exc).__name__})",
-            ), []
+                f"could not read the registry row of pack '{slug}' after its content "
+                f"load ({type(exc).__name__}), so it is unknown if the pack is ready. "
+                "Call content_pack_list first. If it lists the pack, do not send this request "
+                "again. If it does not, send the same request again to continue the pack.",
+            )
 
         if row is None:
             # No delete branch in this design reaches this point (see the
             # comment block above) -- only a manual `DELETE FROM packs` can
-            # produce it. The anchor write above may still have landed in
-            # graph, so re-register (status='ready') to avoid leaving a
+            # produce it. The anchor may still be in
+            # graph, so re-register to avoid leaving a
             # graph ORPHAN with no registry row -- but ONLY when the graph
             # anchor is POSITIVELY confirmed for THIS slug; an unconfirmed
-            # anchor must not be re-registered on a guess.
+            # anchor must not be re-registered on a guess. The status is
+            # 'creating', not 'ready' (#939): content writes after the row
+            # vanished were refused, so the pack can be incomplete.
             try:
                 anchor_confirmed = (
-                    probe_anchor(graph, docs, vector, slug).get("graph") == PROBE_PRESENT
+                    probe_anchor(ctx["neo4j"], ctx["mongo"], ctx["chroma"], slug).get("graph")
+                    == PROBE_PRESENT
                 )
             except Exception:
                 anchor_confirmed = False
@@ -1475,7 +1538,7 @@ def _finalize_reserved_pack(
                     # message below makes one of them.
                     reregistered = _insert_pack(
                         ctx["sql"], slug, subject_id, _clean_str(title),
-                        _clean_str(description or ""), None, status=PACK_STATUS_READY,
+                        _clean_str(description or ""), None, status=PACK_STATUS_CREATING,
                     )
                     if not reregistered:
                         # PK conflict: some other row already holds this slug.
@@ -1492,18 +1555,15 @@ def _finalize_reserved_pack(
                         tool_name + ": re-registration of orphaned anchor "
                         "pack_id=%s raised", slug, exc_info=True,
                     )
-            # Either way: no ingest. This call cannot safely attribute the
-            # missing row to its own control flow, so it never proceeds as
-            # if it had succeeded.
+            # This call cannot attribute the missing row to its own control
+            # flow, so it never reports a success.
             return _pack_error(
                 ctx, slug, subject_id,
                 (
-                    f"pack '{slug}'s registry row was missing when finalizing "
-                    f"the anchor write (not caused by this call -- see #170 "
-                    f"design v4 §3.5); "
+                    f"pack '{slug}'s registry row was missing after its content load "
+                    f"(not caused by this call -- see #170 design v4 §3.5); "
                     + (
-                        "re-registered as ready since its graph anchor is "
-                        "confirmed present, but "
+                        f"re-registered as unfinished. {_CONTINUE_HINT}"
                         if reregistered
                         # "not confirmed to land" rather than "did not
                         # land": one of the two causes is a raised insert,
@@ -1521,77 +1581,187 @@ def _finalize_reserved_pack(
                         # checked. Both are distinguished in the server log.
                         else "re-registration was attempted (its graph anchor "
                         "is confirmed present) but was not confirmed to land "
-                        "-- see the server log; "
+                        "-- see the server log."
                         if anchor_confirmed
                         else "NOT re-registered because its graph anchor could "
-                        "not be confirmed present, and "
+                        "not be confirmed present."
                     )
-                    + "this call did not ingest -- retry pack_ingest separately."
                 ),
-            ), []
+            )
 
         if row["owner_id"] != subject_id:
             # Someone else now owns this pack_id row -- never write into
-            # it, never demote it (it may be their perfectly healthy pack),
-            # never ingest.
+            # it, never demote it (it may be their perfectly healthy pack).
             return _pack_error(
                 ctx, slug, subject_id,
                 f"pack '{slug}' is no longer owned by this caller after "
-                f"the anchor write; refusing to finalize or ingest.",
+                f"its content load; refusing to finalize.",
                 disclose_status=False,
-            ), []
+            )
 
         if row["status"] != PACK_STATUS_READY:
-            # Still ours but not 'ready', and WHICH not-ready decides the
-            # action -- the two get here for opposite reasons.
+            # Still ours but not 'ready'.
             #
             # 'creating' and ours is the state mark_pack_ready's own WHERE
             # matches, so it cannot be a rejection: the attempt above raised
-            # before landing. Nobody else has said anything about this pack,
-            # and the anchor is confirmed in graph, so the repair pass will
-            # promote it on its next run. Demoting it here would trade that
-            # self-healing row for a 'partial' one, which repair deliberately
-            # never touches -- turning a transient registry blip into work
-            # that waits for a human. Leave it and say so.
+            # before landing. The content is loaded, and the same request
+            # continues the row (#939). Demoting it here would close that way:
+            # a 'partial' row waits for an operator.
             #
             # 'partial' means some other actor -- a repair-pass demotion, an
             # operator -- reached a conclusion with information this call
             # does not have. Design v4 §9 rejected self-promotion here on
             # purpose, so that conclusion is confirmed rather than overruled.
-            if row["status"] != PACK_STATUS_CREATING:
-                try:
-                    mark_pack_partial(ctx["sql"], slug, subject_id)
-                except Exception:
-                    pass
+            if row["status"] == PACK_STATUS_CREATING:
+                detail = (
+                    "could not be marked ready (the registry write did not go through). "
+                    + _CONTINUE_HINT
+                )
+            else:
                 detail = (
                     f"was moved to status={row['status']!r} by another "
                     f"process before this call could finalize it"
                 )
-            else:
-                detail = (
-                    "could not be marked ready (the registry write did not "
-                    "go through); its graph anchor is confirmed, so "
-                    "'packs repair-registry' will promote it"
-                )
-            return _pack_error(
-                ctx, slug, subject_id,
-                f"pack '{slug}' {detail}; ingest skipped.",
-            ), []
+            return _pack_error(ctx, slug, subject_id, f"pack '{slug}' {detail}")
 
-        # row["status"] == "ready" and it is ours: a repair pass (or an
-        # operator's --promote) already promoted it between our anchor
-        # write and this check. Join the success path exactly as if
+        # row["status"] == "ready" and it is ours: an operator's --promote
+        # already promoted it. Join the success path exactly as if
         # mark_pack_ready had returned True itself.
+    return None
 
-    # The pack is 'ready' here, either because mark_pack_ready just
-    # transitioned it or because the reconciliation above found it already
-    # there. Anything left in anchor_stores is optional-store-only --
-    # filtered to exclude any stale "graph:" entry from an earlier ambiguous
-    # attempt the re-probe above has since confirmed actually landed.
-    anchor_optional_failures = [
-        f for f in store_write_failures(anchor_stores or {}) if not f.startswith("graph:")
-    ]
-    return None, anchor_optional_failures
+
+#: What the owner of an unfinished pack can do (#939).
+_CONTINUE_HINT = (
+    "The pack is unfinished and no read shows it. Send the same request again to continue it."
+)
+
+
+#: The fixed text of a ``pack_create`` whose content was only partly stored (#928).
+_CREATE_PARTIAL_ERROR = (
+    "the pack was created, but some of its content was not stored; see node_errors, edge_errors "
+    "and stores. Do not call pack_create again: correct the failed items and send only them to "
+    "pack_ingest with this pack_id"
+)
+
+
+def _text_source_id(pack_id: str, title: str | None, text: str | None) -> str | None:
+    """The source id of a request text that names none. A retry gets the same id."""
+    from opencrab.mcp.tools import _clean_str
+
+    if not text:
+        return None
+    digest = hashlib.sha1(
+        (_clean_str(title or "") + _clean_str(text)).encode("utf-8", errors="replace")
+    ).hexdigest()[:12]
+    return f"{pack_id}:doc:{digest}"
+
+
+def _holds_only_request_content(
+    ctx: dict[str, Any],
+    pack_id: str,
+    *,
+    nodes: list[dict[str, Any]] | None,
+    edges: list[dict[str, Any]] | None,
+    text: str | None,
+    source_id: str | None,
+) -> bool:
+    """Is all content of the unfinished ``pack_id`` also in this request (#939)?
+
+    The check compares ids: nodes, edges, and the document of the text. The
+    pack's anchor does not count. A pack that holds anything else comes from a
+    different request, and the caller must not continue it. A store that is
+    not available raises.
+    """
+    from opencrab.mcp.tools import _clean_str
+    from opencrab.pack.ownership import anchor_node_id
+
+    def keys(items: Any, *names: str) -> set[tuple[str, ...]]:
+        return {
+            tuple(_clean_str(item.get(name, "")) for name in names)
+            for item in items or [] if isinstance(item, dict)
+        }
+
+    node_ids = {node_id for (node_id,) in keys(nodes, "node_id")}
+    source_ids: set[str] = set()
+    if text and source_id:
+        source_ids.add(source_id)
+        digest = hashlib.sha256(_clean_str(text).encode("utf-8")).hexdigest()[:16]
+        node_ids |= {
+            source_id, derive_text_id(source_id) or source_id,
+            derive_text_id(source_id, digest) or source_id,
+        }
+    node_ids.add(anchor_node_id(pack_id))
+    edge_keys = keys(edges, "from_id", "relation", "to_id")
+
+    graph = ctx["neo4j"]
+    # One row more than the request can explain is enough for a "no".
+    stored_nodes = graph.export_nodes_scoped([pack_id], len(node_ids) + 1)
+    stored_edges = graph.export_edges_scoped([pack_id], len(edge_keys) + 1)
+    stored_sources = ctx["mongo"].list_sources_scoped([pack_id], len(source_ids) + 1)
+    return (
+        all(row["props"].get("id") in node_ids for row in stored_nodes)
+        and all(
+            (row["source_props"].get("id"), row["relation"], row["target_props"].get("id"))
+            in edge_keys
+            for row in stored_edges
+        )
+        and all(row["source_id"] in source_ids for row in stored_sources)
+    )
+
+
+def _load_reserved_pack(
+    ctx: dict[str, Any],
+    slug: str,
+    subject_id: str,
+    title: str,
+    description: str | None,
+    load: Callable[[], dict[str, Any]],
+    *,
+    tool_name: str,
+    resumed: bool,
+) -> tuple[dict[str, Any] | None, dict[str, Any], list[str]]:
+    """Fill a pack reserved in ``creating`` and make it ``ready`` (#170, #584, #939).
+
+    ``pack_create`` and ``pack_ingest(create_if_missing=True)`` share this
+    order: anchor, content, ``ready``. No read path shows a ``creating`` pack,
+    so a process that ends in between leaves no pack that looks complete. The
+    anchor comes first because an edge of the content can name it.
+
+    ``load`` writes the content and returns the ``_ingest_into_pack`` result.
+    Items that failed do not keep the pack from ``ready``: the response names
+    them, and the owner sends them again with ``pack_ingest``, which needs a
+    ``ready`` pack. An exception out of ``load`` gives no such list, so the
+    row stays ``creating`` and the same request continues it.
+
+    Returns ``(error, ingest_result, anchor_optional_failures)``. When
+    ``error`` is not None, it is the response to return unchanged.
+    """
+    error, anchor_failures = _write_reserved_anchor(
+        ctx, slug, subject_id, title, description, tool_name=tool_name, resumed=resumed,
+    )
+    if error is not None:
+        return error, {}, []
+    try:
+        ingest_result = load()
+    except Exception as exc:
+        # #168: the response carries the type name only; the log has the rest.
+        logger.error(
+            tool_name + ": content load raised for pack_id=%s: %s", slug, exc, exc_info=True,
+        )
+        return _pack_error(
+            ctx, slug, subject_id,
+            f"the content load of pack '{slug}' stopped ({type(exc).__name__}). {_CONTINUE_HINT}",
+        ), {}, []
+    error = _promote_loaded_pack(
+        ctx, slug, subject_id, title, description, tool_name=tool_name,
+    )
+    if error is not None:
+        # The caller must also see the items of its request that failed.
+        error.update({
+            key: ingest_result[key]
+            for key in ("node_errors", "edge_errors") if ingest_result.get(key)
+        })
+    return error, ingest_result, anchor_failures
 
 
 @tool(
@@ -1601,7 +1771,15 @@ def _finalize_reserved_pack(
             "Create a new localcrab ontology pack and ingest content into it. "
             "Caller supplies pre-extracted nodes/edges (same shape as ontology_add_node/ontology_add_edge); "
             "the server does NOT call any LLM. pack_id is auto-slugged from title unless provided. "
-            "Optional `text` is embedded locally into the vector/doc store (no external API).\n\n"
+            "Optional `text` is embedded locally into the vector/doc store (no external API). "
+            "The pack becomes readable only after its content is loaded. "
+            "If the call ends without a response, call content_pack_list first. If it does not list the pack, "
+            "send the same request again: the server continues your unfinished pack and returns resumed=true. "
+            "It continues a pack only when the title, description and pack_id are the same and the request "
+            "contains all items already stored. Otherwise it creates another pack. "
+            "An operator can remove an unfinished pack with delete_pack. "
+            "If the response has an error and registry_status ready, the pack exists but some content was not "
+            "stored: send only the failed items to pack_ingest.\n\n"
             + _NINE_SPACE_HINT
         ),
         "inputSchema": {
@@ -1692,9 +1870,9 @@ def pack_create(
     ``current_principal()`` (#145) -- never a client argument; tenant_id
     stays fixed at 'default'.
 
-    Registry lifecycle (#170, design v4 §3.5): the pack_id is reserved
+    Registry lifecycle (#170, design v4 §3.5; #939): the pack_id is reserved
     ``creating`` before any content is written and promoted to ``ready``
-    once its graph anchor is confirmed. If the anchor cannot be confirmed
+    when the content load ended. If the anchor cannot be confirmed
     after ``builder.add_node`` has run, the row is demoted to ``partial``
     -- never deleted. The ONE exception -- the ONLY branch anywhere in this
     function that deletes the registry row -- is an anchor identity
@@ -1704,16 +1882,27 @@ def pack_create(
     that branch's own comment, and design v4 §3.0, for why every later
     failure demotes instead.
 
-    Only the ANCHOR's fate moves the registry. Once the anchor is
-    confirmed the row stays ``ready`` even if an optional store (docs or
-    vector) rejected the anchor, or if individual nodes/edges fail during
-    the ingest below; those are reported in the RESPONSE's ``status``
+    A process that ends before that promotion leaves a ``creating`` row, which
+    no read path shows. The same request from the same owner then continues
+    that pack and adds ``resumed: True`` to the response
+    (``ownership.find_interrupted_creation``).
+
+    An optional store (docs or vector) that rejected the anchor, or individual
+    nodes/edges that fail during the ingest below, do not keep the row from
+    ``ready``. Those are reported in the RESPONSE's ``status``
     field as ``"partial"``, which is a different thing from the registry
-    status of the same name.
+    status of the same name. When requested content was not stored, the
+    response also has a top-level ``error``, so ``tools/call`` marks it as a
+    failure (#928). A failure of only the anchor's optional stores has none.
     """
     from opencrab.auth import current_principal
     from opencrab.mcp.tools import _clean_str, _get_context
-    from opencrab.pack.ownership import anchor_node_id, begin_pack_creation
+    from opencrab.pack.ownership import (
+        PACK_STATUS_READY,
+        anchor_node_id,
+        begin_pack_creation,
+        find_interrupted_creation,
+    )
 
     principal = current_principal()
     tenant_id = "default"
@@ -1762,19 +1951,25 @@ def pack_create(
 
     # #170: two-phase creation. The slug is reserved status='creating' --
     # NOT immediately ready -- so every read path (readable_pack_ids/
-    # list_packs_for filter on status='ready') and every write path but the
-    # anchor write itself (write_gate's default allowed_statuses excludes
-    # 'creating') treats this pack as if it does not exist yet, until it is
-    # promoted or demoted below. #201 added a second way into a 'creating'
-    # pack (a fork's bulk copy, via write_gate.authorize_fork_copy), but it
-    # cannot reach THIS row: that path requires forked_from, and the
-    # reservation below leaves it unset. Same slug-collision negotiation as
+    # list_packs_for filter on status='ready') and every write path but this
+    # call's own anchor and content writes (write_gate's default
+    # allowed_statuses excludes 'creating') treats this pack as if it does not
+    # exist yet, until it is
+    # promoted or demoted below. Same slug-collision negotiation as
     # create_pack (see begin_pack_creation's docstring): a collision is
     # NEVER reported as an error (#143 invariant 7), so `slug` below may
     # differ from the caller's requested pack_id. The actually-assigned
     # pack_id is always in the response.
+    interrupted = find_interrupted_creation(
+        ctx["sql"], subject_id, slug,
+        title=_clean_str(title), description=_clean_str(description or ""),
+        same_load=lambda candidate: _holds_only_request_content(
+            ctx, candidate, nodes=nodes, edges=edges, text=text,
+            source_id=_text_source_id(candidate, title, text),
+        ),
+    )
     try:
-        slug = begin_pack_creation(
+        slug = interrupted["pack_id"] if interrupted else begin_pack_creation(
             ctx["sql"],
             owner_id=subject_id,
             pack_id=slug,
@@ -1792,31 +1987,25 @@ def pack_create(
         )
         return {"error": f"pack registration failed ({type(exc).__name__})"}
 
-    anchor_id = anchor_node_id(slug)
-    error, anchor_optional_failures = _finalize_reserved_pack(
-        ctx, slug, subject_id, title, description, tool_name="pack_create"
+    error, ingest_result, anchor_optional_failures = _load_reserved_pack(
+        ctx, slug, subject_id, title, description,
+        lambda: _ingest_into_pack(
+            slug,
+            nodes=nodes,
+            edges=edges,
+            text=text,
+            source_id=_text_source_id(slug, title, text),
+            metadata={"title": _clean_str(title), "source": "pack_create"},
+            text_as_node=text_as_node,
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            create_load=True,
+        ),
+        tool_name="pack_create",
+        resumed=interrupted is not None,
     )
     if error is not None:
         return error
-
-    source_id: str | None = None
-    if text:
-        digest = hashlib.sha1(
-            (_clean_str(title) + _clean_str(text)).encode("utf-8", errors="replace")
-        ).hexdigest()[:12]
-        source_id = f"{slug}:doc:{digest}"
-
-    ingest_result = _ingest_into_pack(
-        slug,
-        nodes=nodes,
-        edges=edges,
-        text=text,
-        source_id=source_id,
-        metadata={"title": _clean_str(title), "source": "pack_create"},
-        text_as_node=text_as_node,
-        tenant_id=tenant_id,
-        subject_id=subject_id,
-    )
 
     # #480: retryable and reject_codes belong to the pack_ingest contract. The
     # anchor errors below are not part of them, so pack_create does not repeat
@@ -1828,14 +2017,22 @@ def pack_create(
         "status": "ok",
         "pack_id": slug,
         "title": _clean_str(title),
-        "anchor_node": anchor_id,
+        "anchor_node": anchor_node_id(slug),
         **ingest_result,
     }
+    if interrupted:
+        result["resumed"] = True
+    if result["status"] == "partial":
+        # #928: the caller asked for content that is not stored. The top-level
+        # ``error`` makes both protocol eras send ``isError: true`` (#694).
+        result["error"] = _CREATE_PARTIAL_ERROR
+        result["registry_status"] = PACK_STATUS_READY
     if anchor_optional_failures:
         # ingest_result's own "status" (spread above) may already be "ok" —
         # force "partial" and surface the anchor's optional-store failures
         # the same way node_errors/edge_errors do, so callers see the pack
-        # was created but not every store has the anchor.
+        # was created but not every store has the anchor. This alone adds no
+        # ``error``: all requested content is stored (#584).
         result["status"] = "partial"
         result["anchor_errors"] = anchor_optional_failures
     return result
@@ -1856,8 +2053,13 @@ def pack_create(
             "If you already own a ready pack with that id, the server does not create a pack. "
             "It ingests into the existing pack and returns created=false. "
             "A call without content on that pack gets the usual 'no content provided' error. "
+            "If a creation of your pack with that id ended before it finished, send the same request again. "
+            "The server continues the pack when the request contains all items already stored. "
+            "It keeps the title of the pack and returns created=true and resumed=true. "
             "In the other cases the server creates no pack, writes nothing, and gives the same response "
-            "as a call without the flag. These cases are a pack of another owner, an unfinished pack, "
+            "as a call without the flag. These cases are a pack of another owner, "
+            "a pack of yours in registry status partial, an unfinished pack of yours with other items, "
+            "an unfinished fork, "
             "a pack of another owner under deletion, an id that leftover graph content still uses, "
             "an invalid pack_id, and a missing pack with no valid content. "
             "That response is the not-found error, except for a public ready pack of another owner, "
@@ -1885,7 +2087,9 @@ def pack_create(
                         "created=false. The created key appears only when this flag is the boolean true and "
                         "the call reaches the ingest. "
                         "The server creates nothing and gives the same response as without the flag for: "
-                        "a pack of another owner, an unfinished pack (yours included), a pack of another owner "
+                        "a pack of another owner, a pack of yours in registry status partial, an unfinished "
+                        "pack of yours with items that are not in the request, an unfinished "
+                        "fork, a pack of another owner "
                         "under deletion, an id that leftover graph content still uses, an invalid pack_id, "
                         "and a missing pack with no valid content. "
                         "A call without content on your ready pack gets the usual 'no content provided' error. "
@@ -1899,8 +2103,9 @@ def pack_create(
                         "When the row is the one this call wrote, the call continues and can succeed. "
                         "Otherwise the response is 'pack registration failed'. "
                         "If creation stops after the reservation, the error response names pack_id and "
-                        "registry_status. A pack left in registry_status creating or partial needs the "
-                        "operator command 'packs repair-registry'."
+                        "registry_status. No read shows such a pack. In registry_status creating, send the same "
+                        "request again to continue it. In registry_status partial, an operator must remove it "
+                        "with delete_pack or promote it with 'packs repair-registry --promote'."
                     ),
                 },
                 "create_title": {
@@ -2137,31 +2342,24 @@ def _pack_ingest_content(
     title: str | None,
     source_id: str | None,
     text_as_node: bool,
+    create_load: bool = False,
 ) -> dict[str, Any]:
     """The ``pack_ingest`` write step, shared by its existing-pack path and its
     ``create_if_missing`` path (#584) so that both derive the same source id
     and record the same metadata."""
     from opencrab.mcp.tools import _clean_str
 
-    sid = source_id
-    if text and not sid:
-        digest = hashlib.sha1(
-            (_clean_str(title or "") + _clean_str(text)).encode(
-                "utf-8", errors="replace"
-            )
-        ).hexdigest()[:12]
-        sid = f"{pack_id}:doc:{digest}"
-
     return _ingest_into_pack(
         pack_id,
         nodes=nodes,
         edges=edges,
         text=text,
-        source_id=sid,
+        source_id=source_id or _text_source_id(pack_id, title, text),
         metadata={"title": _clean_str(title or ""), "source": "pack_ingest"},
         text_as_node=text_as_node,
         tenant_id="default",
         subject_id=subject_id,
+        create_load=create_load,
     )
 
 
@@ -2215,16 +2413,19 @@ def _create_and_ingest(
 
     - the content fails ``_creatable_content``;
     - the id fails the ``pack_create`` explicit-id format check;
-    - the registry has a row under the id, or the registry read fails;
+    - the registry has a row under the id, or the registry read fails. The one
+      exception is the caller's own ``creating`` row that no fork reserved and
+      that holds only content of this request: an earlier creation ended
+      before it finished, and this call continues it with the title and
+      description of the row (#939);
     - the graph still has rows with the id as their tag (#776);
     - the INSERT finds the id taken, by a row or by a pending delete record.
 
     So the flag never tells a caller more than the plain call does about
-    another owner's pack, an unfinished pack, or a pending deletion (#143
-    invariant 7).
+    another owner's pack or a pending deletion (#143 invariant 7).
 
-    After the reservation, the anchor lifecycle is the one ``pack_create``
-    runs (``_finalize_reserved_pack``). Its error response goes back
+    After the reservation, the lifecycle is the one ``pack_create``
+    runs (``_load_reserved_pack``). Its error response goes back
     unchanged. A new pack is private, and its description is empty. The
     ingest bills once through ``_ingest_into_pack``; the creation adds no
     billing event. Optional-store anchor failures go to ``anchor_errors``
@@ -2238,6 +2439,7 @@ def _create_and_ingest(
     from opencrab.mcp.tools import _clean_str
     from opencrab.pack.ownership import (
         PACK_ID_BUDGET,
+        find_interrupted_creation,
         reserve_exact_pack_id,
         validate_pack_id_format,
     )
@@ -2251,8 +2453,19 @@ def _create_and_ingest(
     new_title = (
         _clean_str(create_title) if isinstance(create_title, str) else ""
     ) or pack_id
+    new_description = ""
+    interrupted = find_interrupted_creation(
+        ctx["sql"], subject_id, pack_id,
+        same_load=lambda candidate: _holds_only_request_content(
+            ctx, candidate, nodes=nodes, edges=edges, text=text,
+            source_id=source_id or _text_source_id(candidate, title, text),
+        ),
+    )
+    if interrupted:
+        new_title = interrupted["title"] or pack_id
+        new_description = interrupted["description"] or ""
     try:
-        reserved = reserve_exact_pack_id(
+        reserved = interrupted is not None or reserve_exact_pack_id(
             ctx["sql"], subject_id, pack_id, title=new_title, description="",
             graph=ctx["neo4j"],
         )
@@ -2265,28 +2478,32 @@ def _create_and_ingest(
     if not reserved:
         return not_found
 
-    error, anchor_optional_failures = _finalize_reserved_pack(
-        ctx, pack_id, subject_id, new_title, "", tool_name="pack_ingest"
+    error, ingest_result, anchor_optional_failures = _load_reserved_pack(
+        ctx, pack_id, subject_id, new_title, new_description,
+        lambda: _pack_ingest_content(
+            pack_id,
+            subject_id,
+            nodes=nodes,
+            edges=edges,
+            text=text,
+            title=title,
+            source_id=source_id,
+            text_as_node=text_as_node,
+            create_load=True,
+        ),
+        tool_name="pack_ingest",
+        resumed=interrupted is not None,
     )
     if error is not None:
         return error
-
-    ingest_result = _pack_ingest_content(
-        pack_id,
-        subject_id,
-        nodes=nodes,
-        edges=edges,
-        text=text,
-        title=title,
-        source_id=source_id,
-        text_as_node=text_as_node,
-    )
     result = {
         "status": "ok",
         "pack_id": pack_id,
         **ingest_result,
         "created": True,
     }
+    if interrupted:
+        result["resumed"] = True
     if anchor_optional_failures:
         result["anchor_errors"] = anchor_optional_failures
     return result

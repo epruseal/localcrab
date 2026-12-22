@@ -175,8 +175,8 @@ def authorize(
     Putting the default here means every writer that goes through
     ``authorize`` is ready-only unless it explicitly widens the set,
     instead of depending on every future call site remembering to check
-    status itself. Exactly two places widen it for writers today, and both
-    narrow the opening back down some other way (the delete entries have
+    status itself. Exactly three places widen it for writers today, and each
+    narrows the opening back down some other way (the delete entries have
     their own gate, :func:`authorize_delete`):
 
     - ``OntologyBuilder.add_node``'s ``pack_anchor`` path, to
@@ -184,8 +184,10 @@ def authorize(
       shape check that runs before this call.
     - :func:`authorize_fork_copy`, also to ``('creating',)`` -- restricted
       to rows a fork reserved, by requiring ``forked_from``.
+    - :func:`authorize_create_load`, also to ``('creating',)`` -- restricted
+      to rows that no fork reserved (#939).
 
-    ``add_node``'s ``_allow_ready_anchor`` is NOT a third: it passes the
+    ``add_node``'s ``_allow_ready_anchor`` is NOT a fourth: it passes the
     ready-only default back explicitly rather than widening anything.
 
     Fails closed when the registry is unreachable: without it there is no
@@ -244,8 +246,7 @@ def authorize_delete(sql: Any, principal: Principal, pack_id: str) -> dict[str, 
 
 
 def authorize_fork_copy(sql: Any, principal: Principal, pack_id: str) -> dict[str, Any]:
-    """``pack_fork``'s bulk copy into a ``creating`` pack -- the ONE widening
-    of the write gate this design makes (design v7 §4-C-2).
+    """``pack_fork``'s bulk copy into a ``creating`` pack (design v7 §4-C-2).
 
     Same owner-only rule as :func:`authorize`, with ``allowed_statuses``
     widened to ``('creating',)`` alone: content must land inside the
@@ -259,7 +260,8 @@ def authorize_fork_copy(sql: Any, principal: Principal, pack_id: str) -> dict[st
     Requiring ``forked_from`` closes that: ``pack_create``'s ``creating``
     rows never carry it, only rows ``begin_pack_creation(..., forked_from=src)``
     reserved by a fork do. This is what stops the widening from becoming a
-    general "write into any creating pack" door.
+    general "write into any creating pack" door. ``pack_create`` has its own
+    opening for its own rows, :func:`authorize_create_load`.
 
     Raises ``ValueError``, NOT ``PackNotFoundError``: everyone who reaches
     this line has already passed ``authorize``'s owner check, so there is
@@ -271,6 +273,26 @@ def authorize_fork_copy(sql: Any, principal: Principal, pack_id: str) -> dict[st
     if not row.get("forked_from"):
         raise ValueError(
             "fork_copy is permitted only on a pack reserved by pack_fork"
+        )
+    return row
+
+
+def authorize_create_load(sql: Any, principal: Principal, pack_id: str) -> dict[str, Any]:
+    """The first content load of ``pack_create`` and
+    ``pack_ingest(create_if_missing=True)`` into a ``creating`` pack (#939).
+
+    The row becomes ``ready`` only after this load. A process that ends during
+    the load leaves a ``creating`` row, which no read path shows.
+
+    This function is the counterpart of :func:`authorize_fork_copy`. It has
+    the same owner-only rule and the same ``('creating',)`` status, and it
+    refuses the rows that a fork reserved. It raises ``ValueError`` for those
+    rows, for the reason that :func:`authorize_fork_copy` gives.
+    """
+    row = authorize(sql, principal, pack_id, allowed_statuses=(PACK_STATUS_CREATING,))
+    if row.get("forked_from"):
+        raise ValueError(
+            "create_load is permitted only on a pack reserved by pack_create"
         )
     return row
 

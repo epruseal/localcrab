@@ -36,7 +36,7 @@ ALLOWED = {
     ("opencrab/ontology/builder.py", "OntologyBuilder.add_edge"): 1,
 }
 GATED = ("opencrab/ontology/builder.py", "OntologyBuilder.add_edge")
-AUTHORIZERS = frozenset({"authorize", "authorize_fork_copy"})
+AUTHORIZERS = frozenset({"authorize", "authorize_create_load", "authorize_fork_copy"})
 
 
 class _Collector(ast.NodeVisitor):

@@ -56,6 +56,7 @@ from opencrab.pack.fork_remap import SOURCE_NODE_ID_BUDGET
 from opencrab.pack.write_gate import (
     SOURCE_STAMPED,
     authorize,
+    authorize_create_load,
     authorize_fork_copy,
     identity_reject_message,
     node_identity_conflict,
@@ -269,6 +270,7 @@ def write_source(
     pack_id: str,
     origin: Literal["client", "server"] = "client",
     fork_copy: bool = False,
+    create_load: bool = False,
     write_vector: bool = True,
     write_graph: bool = True,
     source_copy_state: SourceCopyState | None = None,
@@ -316,6 +318,10 @@ def write_source(
     that function's docstring. Everything else, including the identity guard
     and the stamp, is unchanged.
 
+    ``create_load`` (#939) routes authorization through
+    ``write_gate.authorize_create_load``, for the first content load of a pack
+    that ``pack_create`` or ``pack_ingest(create_if_missing=True)`` reserved.
+
     ``write_vector`` (design v7 §4-C-3), default True, skips the vector leg
     entirely when False and records ``"skipped (raw copy)"`` under
     ``stores["chromadb"]`` -- NOT ``stores["vector"]``; that key differs from
@@ -355,6 +361,9 @@ def write_source(
             "graph node"
         )
 
+    if create_load and fork_copy:
+        raise ValueError("create_load and fork_copy are mutually exclusive")
+
     principal = _principal()
 
     # Owner-only (#143 invariant 4). `sql` is a REQUIRED positional, not an
@@ -363,6 +372,8 @@ def write_source(
     # back once (see pack/load.py's _require_bound_principal).
     if fork_copy:
         authorize_fork_copy(sql, principal, pack_id)
+    elif create_load:
+        authorize_create_load(sql, principal, pack_id)
     else:
         authorize(sql, principal, pack_id)
 
@@ -419,6 +430,7 @@ def write_source(
                 output = write_source(
                     sql, hybrid, docs, vector, graph=graph, text=text, source_id=source_id,
                     metadata=metadata, pack_id=pack_id, origin=origin, fork_copy=fork_copy,
+                    create_load=create_load,
                     write_vector=write_vector, write_graph=write_graph,
                     source_copy_state=source_copy_state, _atomic_inner=True,
                     _precomputed_vectors=prepared, _expected_pack_incarnation=incarnation,
@@ -465,7 +477,7 @@ def write_source(
     if not _graph_leg(
         receipt, graph, docs, sql, vector,
         text=text, source_id=source_id, meta=meta, pack_id=pack_id,
-        origin=origin, fork_copy=fork_copy, write_graph=write_graph,
+        origin=origin, fork_copy=fork_copy, create_load=create_load, write_graph=write_graph,
         expected_pack_incarnation=_expected_pack_incarnation,
     ):
         receipt["stores"]["documents"] = _SKIPPED_GRAPH_FAILED
@@ -654,6 +666,7 @@ def _graph_leg(
     pack_id: str,
     origin: str,
     fork_copy: bool,
+    create_load: bool,
     write_graph: bool,
     expected_pack_incarnation: str | None = None,
 ) -> bool:
@@ -717,6 +730,7 @@ def _graph_leg(
             pack_id=pack_id,
             origin=origin,
             fork_copy=fork_copy,
+            create_load=create_load,
             # The vector for this id is written once, by `hybrid.ingest` below,
             # with the SOURCE's metadata (user_id/source_id/space). The
             # builder's own vector leg would overwrite that same id with the
