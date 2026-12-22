@@ -20,6 +20,7 @@
 | `normalize.py` | 순수 정규화 함수 — 라벨·공간 해석(`resolve_node_space_type`, `resolve_edge`), grammar 판정(`fits`류) | 부작용 없음(스토어 쓰기·env·파일 I/O 없음). 적재 경로·grammar 게이트·리포트가 **같은 함수**를 호출해야 판정이 갈라지지 않는다 |
 | `build.py` | 생산자 헬퍼 — `Pack(slug, title)` 클래스. uid 네임스페이싱, evidence/청크 생성, 빌드타임 검증 | `schema.py`/`jsonl_io.py` 계약대로 쓰는 쪽이며 집합·표를 재선언하지 않는다 |
 | `load.py` | 적재기 — 3-jsonl을 그래프/문서/SQL/벡터 4스토어에 반영 | 쓰기 함수는 각자 `live_data.require_live_data()`를 호출한다(진입점 한 곳에서만 부르면 진입점을 우회하는 직접 호출 경로에서 가드가 빠진다) |
+| `audit.py` | 팩 정합성 진단(#237). 그래프, 노드 문서, 원문, 등록부, 벡터를 읽기 전용으로 대조한다 | 저장소 객체를 만들지 않고 SQLite 파일을 직접 연다. [팩 정합성 진단](#팩-정합성-진단-237) 절 참고 |
 | `delete_journal.py` | `delete_pack`의 크로스 스토어 부분 삭제 재개 저널(#327) — 저널 원자적 읽기/쓰기·예외 타입·축 이름(`JOURNAL_AXES`)·완료 판정(`is_complete`) 정본 | 정리 시점은 정하지 않는다. `delete_pack`이 정상 종료하며 모든 축을 `done`으로 둔 호출에서만 `clear_journal`을 부른다(#682) |
 | `live_data.py` | 쓰기 경로 공통 가드 — 대상 데이터 디렉터리가 실재하는지 확인 | 값을 어떤 방식으로도 정규화(expanduser 등)하지 않는다 — 정규화는 항상 수용 집합을 넓히고, 넓어진 만큼이 엉뚱한 저장소로 잘못 쓸 위험이다 |
 | `gates/` | 구조 품질 게이트 3종 — `dangling.py`(참조 무결성 + evidence/chunk 대사), `grammar_fit.py`(적재 시 grammar로 튕길 엣지 사전 예측), `score.py`(100점 루브릭 채점 `grade_pack`) | **판정만 하고 출력하지 않는다** — 형식·argv·종료코드는 호출자 CLI 몫. 팩 종류별 도메인 지식(어느 팩이 어떤 출처를 가져야 하는가 등)은 여기 두지 않는다 — 그러면 패키지가 특정 팩 컬렉션을 알게 되어 단방향 의존이 깨진다 |
@@ -838,6 +839,71 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 3. `SELECT count(*) FROM packs WHERE status = 'creating'`이 0인지 확인한다. 0이 아니면 되돌리지 않는다. 회수 결과의 `reason`이 남은 이유를 알린다(그래프 조회 불가, 해석할 수 없거나 미래인 시각).
 
 재현: `pytest tests/test_issue939_pack_create_incomplete.py -q`.
+
+## 팩 정합성 진단 (#237)
+
+`opencrab packs audit`은 저장소 사이가 어긋난 행을 찾는다. 읽기만 한다. 표나 색인을 만들지 않고 `write.lock`을 잡지 않는다.
+
+```bash
+opencrab packs audit PACK_ID              # 팩 하나
+opencrab packs audit --all                # 전체. 팩별 결함 수와 소유 팩이 없는 행도 낸다
+opencrab packs audit --all --json-values  # 저장된 JSON이 표준 JSON인지도 본다. 속성 본문을 모두 읽는다
+opencrab packs audit --all --file <백업 세트>/single.db
+```
+
+종료 코드 0은 통과나 경고, 1은 실패 판정, 2는 진단하지 못함이다. 잠기거나 깨진 파일과 옛 열 구성은 `store_unreadable`(종료 코드 2)이다. 결과는 JSON이다(`schema`는 `localcrab.pack-audit/v1`). `checks`의 건수는 전량이고 행이 아니라 id를 센다(엣지 검사는 엣지를 센다). 예시 id는 `--limit`개까지다. 본문과 속성 값은 싣지 않는다.
+
+### 검사
+
+실패는 읽는 사람이 틀리거나 빠진 결과를 보는 상태다. 경고는 읽기 결과를 바꾸지 않거나 계약이 남겨 두기로 한 상태다.
+
+| 검사 | 뜻 | 판정 |
+|---|---|---|
+| `edge_endpoint_missing` | 엣지의 끝점이 그래프에 없다 | 실패 |
+| `edge_endpoint_type_differs` | 엣지에 적힌 끝점의 형이 노드의 형과 다르다 | 실패 |
+| `edge_endpoint_owner_differs` | 끝점의 소유 팩이 엣지의 팩과 다르다 | 경고 |
+| `graph_missing` | 노드 문서만 있고 그래프 노드가 없다 | 실패 |
+| `document_missing` | 그래프 노드의 문서가 없다 | 실패 |
+| `document_type_differs` | 같은 공간의 문서와 그래프 노드의 형이 다르다 | 실패 |
+| `document_space_differs` | 문서가 그래프 노드와 다른 공간에 있다 | 실패 |
+| `document_owner_differs` | 문서와 그래프 노드의 소유 팩이 다르다 | 실패 |
+| `source_owner_differs` | 원문의 소유 팩이 그래프 노드(없으면 노드 문서)와 다르다 | 실패 |
+| `vector_owner_differs` | 벡터의 소유 팩이 그래프 노드와 다르다. 그래프 노드가 없으면 노드 문서, 문서도 없으면 원문과 비교한다. 파티션과 메타데이터의 `pack_id`가 다른 벡터도 여기에 든다. 팩으로 한정한 검색에 나오지 않기 때문이다 | 실패 |
+| `vector_orphan` | 벡터의 id가 그래프, 노드 문서, 원문에 없다 | 실패 |
+| `registry_missing` | 그래프 노드와 같은 공간의 등록부 행이 없다 | 경고 |
+| `registry_type_differs` | 같은 공간의 등록부 행과 형이 다르다 | 경고 |
+| `pack_unregistered` | 행의 소유 팩이 팩 등록부에 없다 | 실패 |
+| `pack_partial`, `pack_creating` | 팩의 상태가 `partial`, `creating`이다 | 실패, 경고 |
+| `rows_without_pack` | 소유 팩이 없는 행이다. `source`나 `source_id` 태그만 있는 행은 `fallback_tagged`로 따로 센다(#325). `--all`에서만 본다 | 경고 |
+| `json_not_standard` | 저장된 값이 표준 JSON이 아니다(`NaN`, `Infinity`, 깨진 값). `--json-values`에서만 본다 | 실패 |
+
+`edge_endpoint_owner_differs`는 #148 이전의 엣지다. 새 쓰기는 거부하고 있는 엣지는 지우지 않는다(#696). 이 엣지는 두 팩을 함께 읽을 때만 나온다. 한 팩으로 한정한 조회에서는 빠진다.
+
+어긋남 하나가 두 팩에 걸치면 두 팩의 진단에 모두 나온다. 전체 진단의 총 건수는 한 번만 센다. `packs_with_findings`의 팩별 건수는 그 팩만 진단한 결과와 같다.
+
+### 결함으로 세지 않는 것
+
+- 원문과 벡터만 있고 그래프 노드가 없는 id. fork의 원문 복사, 청크 적재, 노드 id로 쓸 수 없게 긴 원문 id가 이런 행을 만든다. 행 수는 `counts.sources_only`에 있다.
+- 제목 백필이 만든 앵커(`dataset:<팩 id>`이고 `created_by`가 `title-backfill`인 `Dataset`)의 없는 문서와 등록부 행. 행 수는 `counts.title_anchors`에 있다.
+- 증분 적재가 남긴 등록부 행. 지운 노드와 옛 공간의 행이다.
+- 벡터가 없는 노드와 엣지가 없는 노드.
+- 소유 팩이 없는 옛 노드로 가는 엣지. 그 노드는 `rows_without_pack`이 센다.
+
+보지 않은 것은 `not_checked`에 이유와 대신 쓸 명령을 적는다. 원문이 빠짐없이 적재됐는지는 알 수 없으므로 `coverage_mode`는 `best_effort`다.
+
+### 소유 팩
+
+행의 소유 팩은 문자열 `pack_id`다. 빈 값, `0`, `false`는 없는 것이다. 다른 숫자, 객체와 배열은 어느 팩의 조회에도 걸리지 않으므로 소유 팩이 없는 행(`rows_without_pack`)으로 센다. 원문에 `pack_id`가 없으면 `source`를 본다. `source`에는 파일 이름 같은 출처도 들어가므로 등록된 팩의 이름일 때만 소유 팩으로 읽는다. 벡터의 소유 팩은 `vec0` 표의 파티션 값이고, 메타데이터의 `pack_id`가 그것과 같아야 한다.
+
+### 스냅숏과 비용
+
+- 단일 SQLite 파일은 읽기 트랜잭션 하나에서 모든 표를 본다(`snapshot`이 `single`). 진단하는 동안 확정된 쓰기는 결과에 섞이지 않는다. 진단하는 동안 WAL 체크포인트는 그 스냅숏 뒤의 프레임을 되돌려 쓰지 못한다.
+- 다섯 파일 배치는 파일 사이에 공통 스냅숏이 없다(`snapshot`이 `per_file`). 읽기 트랜잭션을 열지 않으므로 서비스의 쓰기를 막지 않는다. 진단하는 동안 어느 파일이든 커밋이 있으면 `store_changed`(종료 코드 2)로 끝난다. 쓰는 프로세스가 없을 때 다시 실행한다. 쓰는 프로세스가 파일 하나를 확정하고 다음 파일을 아직 확정하지 않은 사이에 진단이 시작하고 끝나면 이 검사로도 알 수 없다. 결함이 나오면 쓰기가 끝난 뒤 다시 확인한다.
+- 팩 하나의 진단은 그 팩의 행과, 그 팩의 노드에 닿은 엣지만 읽는다. 벡터는 청크마다 파티션 값 하나를 더 읽는다. 팩 색인이 없는 표는 한 번 전체를 훑고 `full_scans`에 이름을 적는다. 메모리는 id 수가 아니라 묶음, 벡터 청크와 팩의 수를 따른다. 판정은 같다. 노드 문서와 원문의 팩 색인은 제품이 만들지 않는다.
+- 전체 진단은 모든 행을 읽는다. 서비스가 도는 저장소 대신 백업 세트를 `--file`로 볼 수 있다.
+- PostgreSQL 배치는 지원하지 않는다(종료 코드 2). Chroma나 pgvector를 쓰는 로컬 배치는 벡터 검사만 빠진다.
+
+시험: `pytest tests/test_pack_audit.py -q`. 검사마다 양성 대조군이 있다.
 
 ## 호출자가 반드시 아는 계약 — `gates/score.py`
 
