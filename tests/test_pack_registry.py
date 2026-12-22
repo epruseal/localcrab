@@ -623,7 +623,7 @@ def test_t400_mixed_script_titles_unaffected_by_whole_token_merge(monkeypatch) -
             pack_id="harbor-logistics",
             title="항만 물류 팩 (하역·보관·운송 2렌즈)",
             description=(
-                "ABC 표준 120 정규항+4환적항로+보조부두 150선. "
+                "ABC 표준 120 신항만+4환적항로+보조부두 150선. "
                 "항로-부두-창고·선박/화물/검수/하역/특수화물/금지"
             ),
         ),

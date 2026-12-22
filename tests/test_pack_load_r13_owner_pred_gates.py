@@ -277,8 +277,7 @@ class TestDerivedExportInvariants:
 
 class TestLegacyQmarkConsumerCompat:
     """레거시 `COUNT_SQL`/`COUNT_SQL_ARGC` export — qmark+tuple 호출 관례를
-    쓰는 외부 소비자(rename_pack_ids.py·run_ingest_workflow, dump 트리 소유·
-    이번 범위 밖)가 계속 동작하는지 이 리포 안에서 확인 가능한 만큼 확인한다:
+    쓰는 저장소 밖 소비자(이번 범위 밖)가 계속 동작하는지 이 리포 안에서 확인 가능한 만큼 확인한다:
     named 산출물과 legacy qmark 산출물이 실행 결과까지 일치해야 그 소비자들이
     안전하다."""
 

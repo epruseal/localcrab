@@ -100,7 +100,7 @@ class TestOutRoot:
 
 class TestNode:
     def test_props_go_into_nested_properties(self, pack):
-        """91만 필드 사고의 회귀 검사 — 최상위로 펼치면 적재기가 통째로 못 읽었다."""
+        """커스텀 필드 유실 사고의 회귀 검사 — 최상위로 펼치면 적재기가 통째로 못 읽었다."""
         pack.node("n1", "L", "Concept", "concept", {"mst": "268103"})
         rec = pack.nodes[0]
         assert rec["properties"] == {"mst": "268103"}
@@ -549,7 +549,7 @@ class TestValidateRemapHazard:
 
 
 class TestStrayTopLevelAlwaysBlocks:
-    """**91만 필드 사고의 재발 방지 불변식.** 적대 검증에서 이 축이 무보호였다.
+    """**커스텀 필드 유실 사고의 재발 방지 불변식.** 적대 검증에서 이 축이 무보호였다.
 
     `build.py` 의 stray 검사는 `errors.append(msg)` 를 **strict 와 무관하게** 한다.
     그것을 `if strict:` 로 되돌려도 기존 테스트 96건이 전부 통과했다(변이 V7 생존).
@@ -757,7 +757,7 @@ class TestRecordStructureMatchesTheSchema:
     노드는 `validate()` 의 stray 검사가 지키지만 **엣지·청크에는 같은 검사가 없다.**
     전면 스윕에서 `'source_id'`·`'document_id'`·`'char_start'` 같은 키 이름을 빈
     문자열로 바꾼 변이가 전부 생존했다(2026-08-05). 키 하나가 바뀌면 적재기가 그
-    필드를 통째로 못 읽는데, 그게 정확히 91만 필드 사고의 형태다.
+    필드를 통째로 못 읽는데, 그게 정확히 커스텀 필드 유실 사고의 형태다.
 
     schema 의 집합을 그대로 기대값으로 쓴다 — 여기 값을 따로 적으면 계약이 또 이중화된다.
     """

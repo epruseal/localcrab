@@ -213,7 +213,7 @@ def _node(**kw):
 
 
 class TestCustomPropertiesSurvive:
-    """**91만 필드 사고의 회귀 테스트.**
+    """**커스텀 필드 유실 사고의 회귀 테스트.**
 
     생산자가 커스텀 필드를 노드 최상위에 펼쳤고 소비자는 중첩 `properties` 만 읽었다.
     파일에는 있고 라이브에는 없는 상태가 게이트 전부를 통과한 채 방치됐다. 두 리포로
@@ -232,7 +232,7 @@ class TestCustomPropertiesSurvive:
         assert node is not None, "노드가 그래프에 없다"
         props = node.get("properties", node)
         assert props.get("발행연도") == "2026", (
-            "최상위 커스텀 필드가 라이브에 도달하지 못했다 — 91만 필드 사고와 같은 형태다")
+            "최상위 커스텀 필드가 라이브에 도달하지 못했다 — 커스텀 필드 유실 사고와 같은 형태다")
         assert props.get("중첩") == "값", "중첩 properties 가 유실됐다"
 
     def test_every_row_kind_carries_pack_id_into_the_store(self, live, tmp_path, pack_sql):
@@ -252,7 +252,7 @@ class TestCustomPropertiesSurvive:
             청크  metadata.pack_id    -> live_pack_state / delete_pack
 
         하나라도 유실되면 그 팩은 증분에 안 보이고 삭제도 안 된다 — 파일에는 있는데
-        라이브에서 사라지는 91만 필드 사고와 같은 기전이다. 그래서 스토어를 직접 들여다보지
+        라이브에서 사라지는 커스텀 필드 유실 사고와 같은 기전이다. 그래서 스토어를 직접 들여다보지
         않고 **`live_pack_state` 왕복**으로 건다. 그것이 실제 소비 경로다.
         """
         builder, graph, docs = live

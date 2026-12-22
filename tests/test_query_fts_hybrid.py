@@ -22,14 +22,14 @@ def store(tmp_path):
 
 
 def _seed(store):
-    # 다중어(전부 포함) 문서 — oil 팩
+    # 다중어(전부 포함) 문서, fluid-specs-demo-pack
     store.upsert_source(
         "src-oil-m345",
         "JASO M345 two-stroke 2T motorcycle engine oil standard. "
         "Classification FB FC FD detergency smoke lubricity exhaust torque.",
         {"pack_id": "fluid-specs-demo-pack", "node_id": "n-oil-m345"},
     )
-    # 단일어(FC만) 충돌 문서 — moto 팩
+    # 단일어(FC만) 충돌 문서, bike-catalog-democorp
     store.upsert_source(
         "src-demo-fc",
         "Democorp FC 350 motocross bike specifications.",
@@ -87,7 +87,7 @@ def test_keyword_pack_filter(store):
     hits = store.keyword_search("FC", pack_ids=["fluid-specs-demo-pack"], limit=10)
     for h in hits:
         assert h["metadata"].get("pack_id") == "fluid-specs-demo-pack"
-    # moto 팩 문서는 제외
+    # bike-catalog-democorp 문서는 제외
     assert all(h["source_id"] != "src-demo-fc" for h in hits)
 
 

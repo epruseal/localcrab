@@ -117,7 +117,7 @@ Claude 훅이 이어진 세션을 보내면 세션 Document와 Claim의 속성�
 
 격리되었다고 해서 본문을 잃은 것은 아니다. 같은 본문에 `ended_at`만 늦은 재전송도 격리된다. 이 변경 전에는 새 본문을 담은 재전송이 그 본문을 잃었다. `.reason` 파일에는 일반 영구 거부 표지만 있으므로 재전송이 필요한지는 서버 상태로 판정한다. 라이브 재적재는 리드가 수행한다.
 
-1. 전제: 이 변경을 담은 서버를 배포했다. 훅은 #274를 머지한 판이다.
+1. 전제: 이 변경을 담은 서버를 배포했다. 훅은 `retryable: false` 영수증을 `localcrab-outbox/quarantine/`에 격리하는 판이다.
 2. 대상: 세션 payload만 다룬다. `pack_ingest` 인자에 비어 있지 않은 `text`와 `source_id`가 있고 엣지가 없다. Codex 세션 payload는 노드가 하나다. 그 노드는 `node_id`가 `source_id`와 같은 evidence/LogEntry다. Claude 세션 payload는 `source_id`가 `claude/`로 시작한다. 그 노드는 resource/Document, claim/Claim, evidence/Evidence뿐이다. 그 밖의 격리 파일은 모두 그대로 둔다. 이 절차는 본문 저장만 판정하고 다른 거부 항목(예: 낡은 훅 형식의 문법 거부)은 판정하지 않는다.
 3. 저장 확인(재전송 전후에 쓴다): 두 슬롯 id를 서버 함수 `derive_text_id(source_id)`와 `derive_text_id(source_id, digest)`로 계산한다. `digest`는 서버가 적용하는 `_clean_str`을 거친 본문의 UTF-8 바이트 sha256 앞 16 hex다. fork salt가 id 끝에 남으므로 문자열 연결로 id를 만들지 않는다. 후보 id는 이 두 슬롯 id와 `source_id` 자체다. 후보 가운데 하나가 일치하는 노드를 담으면 본문은 저장된 것이다. 일치하는 노드는 evidence/TextUnit이다. 그 `pack_id`는 payload의 팩과 같다. 그 `text`는 정제한 payload 본문과 같다. 슬롯 id의 노드는 `source_id` 속성이 payload의 `source_id`와 같아야 한다. `source_id` 자체의 노드는 id 일치로 출처를 확인한다.
 4. 절차(운영자, 대상 하나씩, 클라이언트 훅 운영 절차를 따른다):

@@ -181,7 +181,7 @@ def test_nested_properties_beat_legacy_top_level():
 
 
 def test_legacy_top_level_custom_fields_are_absorbed():
-    """91만 필드가 라이브에 도달하지 못한 사고의 회귀 검사.
+    """커스텀 필드가 라이브에 도달하지 못한 사고의 회귀 검사.
 
     2026-08-03 이전 생산자는 커스텀 필드를 노드 최상위에 펼쳤고 이 함수는
     중첩 properties 만 읽었다.

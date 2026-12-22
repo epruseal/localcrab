@@ -154,7 +154,7 @@ class TestGrammarTableGuard:
 
 
 # ---------------------------------------------------------------------------
-# 노드 props 규약 — 91만 필드 사고의 회귀 검사
+# 노드 props 규약 — 커스텀 필드 유실 사고의 회귀 검사
 # ---------------------------------------------------------------------------
 
 class TestValidateNodeProps:
@@ -433,7 +433,7 @@ class TestOnlyPackSchemaErrorEscapes:
     #   Z4  stray 키가 빈 문자열 — `if stray:` -> `if any(stray)` 가 통과
     #   Z6  stray **값**이 None — null 하나가 옆의 커스텀 필드까지 함께 통과시킨다
     #   Z7  노드 space 가 concept 하나뿐 — resource 에서 strict 를 건너뛰면
-    #       **91만 필드 사고가 그대로 재현**되는데 corpus 가 그 분기를 못 본다
+    #       **커스텀 필드 유실 사고가 그대로 재현**되는데 corpus 가 그 분기를 못 본다
     #
     # 축을 또 하나 붙이면 여섯 번째가 남는다. 축을 **선언하고 곱집합으로** 돈다.
     _STRAY_VARIANTS = (
@@ -513,7 +513,7 @@ class TestOnlyPackSchemaErrorEscapes:
         for row in self._rows(base, keys, bad, spaces):
             # **입력 불변성.** 검사가 호출자의 행을 변형하면, 적재기는 검사 뒤 그 행을
             # 그대로 쓰므로 **파일에는 있고 라이브에는 없는** 상태가 된다 — 이 모듈이
-            # 존재하는 이유인 91만 필드 사고와 같은 모양이다. 계약이 어디에도 없어서
+            # 존재하는 이유인 커스텀 필드 유실 사고와 같은 모양이다. 계약이 어디에도 없어서
             # `row.pop('workspace_id', None)` 한 줄이 142 passed 를 유지했다
             # (적대 검증 실증, 2026-08-10: Y9). `absorb_legacy_top_level` 에는 이미
             # 같은 계약이 있었고 형제 함수에 미적용이었을 뿐이다.
@@ -564,7 +564,7 @@ class TestOnlyPackSchemaErrorEscapes:
             Z6  값이 None 인 stray 를 봐줌          {"brand": None, "year": 2019} 가
                                                    통째로 통과 — year 까지 조용히 사라진다
             Z7  strict 를 space="resource" 에서 건너뜀
-                                                   -> **91만 필드 사고 그대로 재현**
+                                                   -> **커스텀 필드 유실 사고 그대로 재현**
 
         Z7 이 특히 무겁다. `resource`/Document 는 팩에서 가장 흔한 노드 타입이고, 그
         분기가 열리면 새 팩을 strict 로 검사해도 최상위 커스텀 필드가 전량 통과한 뒤

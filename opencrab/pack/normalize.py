@@ -8,7 +8,7 @@
   2. 문법 정합 게이트의 재구현
   3. 엣지 skip 리포트가 표만 가져다 자체 해석
 게이트가 정본을 재구현하면 게이트 통과가 적재 성공을 뜻하지 않게 된다. 실제로
-`transform_node` 가 커스텀 필드를 못 읽어 91만 필드가 라이브에 도달하지 못한 사고와
+`transform_node` 가 커스텀 필드를 못 읽어 그 필드가 라이브에 도달하지 못한 사고와
 같은 계층 문제다. 해석은 `resolve_node_space_type()` / `resolve_edge()` 하나뿐이다.
 """
 
@@ -349,7 +349,7 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
     # enum 도 검사한다. 위반값이 들어가면 add_node 가 ValueError → load_nodes 가
     # skip 으로 삼켜버린다(log.debug 라 사유가 보이지 않음).
     #
-    # 실측 범위 주의. 정본 위치인 중첩 properties 에 위반값이 있으면 이 경로가 교정한다.
+    # 교정 범위. 정본 위치인 중첩 properties 에 위반값이 있으면 이 경로가 교정한다.
     # 레거시 팩의 최상위 값도 위의 흡수를 거쳐 props 에 들어오므로 같이 교정된다
     # (Document.format 의 예: 'pdf(pdftotext)').
     #
