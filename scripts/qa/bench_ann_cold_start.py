@@ -9,9 +9,11 @@
 
 - ``build <db> <행 수> [--packs N]``: 팩마다 벡터 덩이가 따로 생기는 DB를 만든다. 기본 팩 수와 행 수의
   비율에서 덩이의 절반쯤이 빈 자리다.
-- ``first <db> <out.json> [--cold] [--hold 초]``: 저장소를 열고 첫 질의와 둘째 질의를 잰 뒤 메모리를 적는다.
+- ``first <db> <out.json> [--cold] [--hold 초] [--evict]``: 저장소를 열고 첫 질의와 둘째 질의를 잰 뒤 메모리를 적는다.
   ``--cold``이면 먼저 DB와 행 파일을 페이지 캐시에서 내린다. ``--hold``이면 메모리를 적기 전에 그만큼
-  기다린다. 두 프로세스를 함께 띄워 나눈 몫(PSS)을 볼 때 쓴다.
+  기다린다. 두 프로세스를 함께 띄워 나눈 몫(PSS)을 볼 때 쓴다. ``crc_s``는 첫 질의 가운데 행 파일의 CRC를
+  확인한 시간이다. ``--evict``이면 메모리를 적은 뒤 커널에 캐시 배열의 회수를 요청하고(``MADV_PAGEOUT``)
+  다음 질의를 잰다. 수정 전 코드의 배열은 swap으로 가고, 행 파일의 배열은 버려진다. Linux 전용이다.
 - ``writes <db> <out.json>``: 삽입, 덮어쓰기, 삭제 뒤의 첫 질의를 되풀이해 잰다. 끝으로 팩의 3분의 1에 한
   행씩 더한 뒤의 첫 질의를 잰다(``wide_s``). 이 질의가 행 파일을 다시 쓴다. DB를 바꾼다.
 - ``change <db> <행 수> <팩 수>``: 질의 없이 행을 더해, 행 파일이 모르는 쓰기를 남긴다.
@@ -24,8 +26,10 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import glob
 import json
+import mmap
 import os
 import statistics
 import time
@@ -112,6 +116,40 @@ def _memory():
     return out
 
 
+def _evict(cache):
+    """캐시 배열의 페이지를 메모리에서 내린다. 커널은 요청을 덜 따를 수 있으므로 RSS의 변화를 함께 적는다."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    pageout = 21  # MADV_PAGEOUT, not in the mmap module
+    before = _memory()["Rss_mb"]
+    for array in (cache.bits, cache.q8, cache.scale):
+        start = -(-array.ctypes.data // mmap.PAGESIZE) * mmap.PAGESIZE
+        length = (array.ctypes.data + array.nbytes - start) // mmap.PAGESIZE * mmap.PAGESIZE
+        if length > 0 and libc.madvise(start, length, pageout):
+            raise OSError(ctypes.get_errno(), "madvise")
+    return round(before - _memory()["Rss_mb"], 1)
+
+
+def _time_crc():
+    """행 파일의 CRC 확인에 든 시간을 모으는 목록. #956 이전 코드에서는 빈 목록이다."""
+    spent = []
+    try:
+        from opencrab.stores import _ann_rows
+    except ImportError:
+        return spent
+    check = _ann_rows._region_crc
+
+    def timed(*args):
+        started = time.perf_counter()
+        try:
+            return check(*args)
+        finally:
+            spent.append(time.perf_counter() - started)
+
+    _ann_rows._region_crc = timed
+    return spent
+
+
 def _query_seconds(store, text, scope):
     started = time.perf_counter()
     hits = store.query(text, n_results=N_RESULTS, where=scope)
@@ -138,15 +176,21 @@ def cmd_first(args):
         _drop_page_cache(args.db)
     store = _open(args.db)
     before = _memory()
+    crc = _time_crc()
     scope = {"pack_id": {"$in": _packs(store)}}
     first, answer = _query_seconds(store, "first question", scope)
     second, _ = _query_seconds(store, "first question", scope)
     more = [_query_seconds(store, "x" * (20 + i), scope) for i in range(10)]
     time.sleep(args.hold)
+    memory = _memory()
+    evicted = {}
+    if args.evict:
+        evicted["evicted_mb"] = _evict(store._ann_cache)
+        evicted["after_evict_s"] = round(_query_seconds(store, "first question", scope)[0], 3)
     _report(
         args, store, first_query_s=round(first, 3), second_query_s=round(second, 3),
         warm_median_s=round(statistics.median(s for s, _ in more), 3), memory_before=before,
-        memory=_memory(), answers=[answer, *(a for _, a in more)],
+        memory=memory, crc_s=round(sum(crc), 3), **evicted, answers=[answer, *(a for _, a in more)],
     )
     store.close()
 
@@ -197,6 +241,7 @@ def main():
     first.add_argument("out")
     first.add_argument("--cold", action="store_true")
     first.add_argument("--hold", type=float, default=0.0)
+    first.add_argument("--evict", action="store_true")
     first.set_defaults(run=cmd_first)
     writes = sub.add_parser("writes")
     writes.add_argument("db")

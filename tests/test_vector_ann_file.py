@@ -147,9 +147,14 @@ def test_rows_written_after_the_file_are_caught_up(opened, monkeypatch, mode, di
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_results_of_a_large_scope_equal_a_full_build(opened, monkeypatch, mode):
+def test_results_of_every_scope_equal_a_full_build(opened, monkeypatch, mode):
     packs = [f"p{i:02d}" for i in range(_PACK_KNN_MAX + 8)]
-    scope = {"pack_id": {"$in": packs + ["A", "B", "C", "NEW", "Z", "G"]}}
+    scopes = {
+        "none": None,
+        "large": {"pack_id": {"$in": packs + ["A", "B", "C", "NEW", "Z", "G"]}},
+        "small": {"pack_id": {"$in": packs[:3] + ["NEW"]}},
+        "one": {"pack_id": packs[0]},
+    }
     first = opened(mode)
     _seed(first, n=200, packs=packs)
     _query(first)
@@ -157,10 +162,11 @@ def test_results_of_a_large_scope_equal_a_full_build(opened, monkeypatch, mode):
         WRITES[kind](first, first._db_path)
     second = opened(mode)
     _loaded(monkeypatch, second)
-    got = _results(second), _results(second, scope)
+    got = {name: _results(second, scope) for name, scope in scopes.items()}
     third = opened(mode)
     third._ann_cache = third._ann_base = _full(third)
-    assert got == (_results(third), _results(third, scope))
+    assert got == {name: _results(third, scope) for name, scope in scopes.items()}
+    assert all(any(hits) for hits in got.values())
 
 
 def test_catching_up_reads_only_the_chunks_of_the_new_rows(opened, monkeypatch):
