@@ -12,7 +12,8 @@
 - ``first <db> <out.json> [--cold] [--hold 초]``: 저장소를 열고 첫 질의와 둘째 질의를 잰 뒤 메모리를 적는다.
   ``--cold``이면 먼저 DB와 행 파일을 페이지 캐시에서 내린다. ``--hold``이면 메모리를 적기 전에 그만큼
   기다린다. 두 프로세스를 함께 띄워 나눈 몫(PSS)을 볼 때 쓴다.
-- ``writes <db> <out.json>``: 삽입, 덮어쓰기, 삭제 뒤의 첫 질의를 되풀이해 잰다. DB를 바꾼다.
+- ``writes <db> <out.json>``: 삽입, 덮어쓰기, 삭제 뒤의 첫 질의를 되풀이해 잰다. 끝으로 팩의 3분의 1에 한
+  행씩 더한 뒤의 첫 질의를 잰다(``wide_s``). 이 질의가 행 파일을 다시 쓴다. DB를 바꾼다.
 - ``change <db> <행 수> <팩 수>``: 질의 없이 행을 더해, 행 파일이 모르는 쓰기를 남긴다.
 
 실행 예:
@@ -166,8 +167,12 @@ def cmd_writes(args):
             elif kind == "delete":
                 store.delete([f"id-{i:07d}"])
             times[kind].append(_query_seconds(store, "first question", scope)[0])
+    memory = _memory()
+    wide = names[: len(names) // 3]
+    _insert(store, base + 1_000_000, _vectors(rng, len(wide)), wide)
+    seconds, _ = _query_seconds(store, "first question", scope)
     _report(
-        args, store, memory=_memory(),
+        args, store, memory=memory, wide_s=round(seconds, 3), wide_chunks=len(wide),
         median_s={kind: round(statistics.median(values), 3) for kind, values in times.items()},
         max_s={kind: round(max(values), 3) for kind, values in times.items()},
     )
