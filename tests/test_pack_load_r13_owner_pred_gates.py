@@ -242,9 +242,8 @@ class TestDerivedExportInvariants:
     def test_nodes_sql_still_uses_the_pack_id_index_after_the_json_safety_guard(self, live):
         """#415의 CASE 가드가 `idx_nodes_pack` 인덱스 탐색을 깨지 않았는지
         진짜 스토어(운영 스키마 그대로, 손으로 베낀 DDL 아님)로
-        `EXPLAIN QUERY PLAN` 실측 고정. `graph_edges`에는 애초에 `pack_id`
-        인덱스가 없어(전수 확인, `GRAPH_STORE_SCHEMA`) edges 쪽은 대응하는
-        고정 시험이 없다 — 늘 `SCAN`이라 고정할 성질 자체가 없다."""
+        `EXPLAIN QUERY PLAN` 실측 고정. edges 쪽의 같은 성질은
+        `tests/test_issue822_edge_pack_index_build.py`가 고정한다."""
         _builder, graph, _docs = live
         sqls = pack_load.build_count_sql(SQLITE)
         plan = graph._conn.execute(
