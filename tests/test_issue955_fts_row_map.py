@@ -221,6 +221,25 @@ def test_unrelated_commits_reuse_the_map_and_the_scope_rows(store, path):
     assert _counts(store) == (1, 0)
 
 
+def test_a_large_rowid_of_another_table_does_not_force_a_build(store, path):
+    """메타데이터만 바꾸는 저장은 같은 연결이 다른 표에 큰 rowid를 넣은 뒤에도 기록을 끊지 않는다."""
+    conn = store._conn
+    conn.execute("CREATE TABLE other(id INTEGER PRIMARY KEY)")
+    _fill(store, 20)
+    _agree(store, path)
+    known = store._fts_scope_cache._map.token
+    for i, write in enumerate((
+        lambda: conn.execute("UPDATE doc_sources SET metadata = '{\"pack_id\": \"q\"}' WHERE source_id = 'p3'"),
+        lambda: store.upsert_source("p4", "alpha ghost", {"pack_id": "q"}),
+    )):
+        conn.execute("INSERT INTO other VALUES (?)", (changes.KEPT * 100 + i,))
+        write()
+        conn.commit()
+        assert changes.covers(conn, known, changes.position(conn))
+        _agree(store, path)
+        assert _counts(store) == (1, i + 1)
+
+
 def test_a_real_pack_move_repairs_the_map(env):  # noqa: F811
     with env.shared.unit_of_work():
         env.shared.validate_pack_writes({"alpha": env.shared.pack_incarnation("alpha")})
@@ -417,8 +436,9 @@ def test_a_missing_docsize_row_is_an_error_after_the_map_is_cached(store, path):
             store.keyword_search("alpha", pack_ids=["p"])
 
 
-def test_an_old_snapshot_gets_its_own_rows_and_keeps_the_newer_map(store, path):
-    """느린 검색이 옛 스냅숏을 쥔 동안 다른 검색이 새 지도를 둔 경우."""
+def test_an_old_snapshot_gets_its_own_rows(store, path):
+    """느린 검색이 옛 스냅숏을 쥔 동안 다른 검색이 새 지도를 둔 경우. 느린 검색이 만든 옛 지도는 다음
+    검색이 고쳐 쓴다."""
     _fill(store, 20)
     store.keyword_search("alpha", pack_ids=["p"])
     cache = store._fts_scope_cache
@@ -429,14 +449,15 @@ def test_an_old_snapshot_gets_its_own_rows_and_keeps_the_newer_map(store, path):
         want = _rows(frank._all_rows(slow, PACK_EXPR))
         store.upsert_source("p3", "alpha ghost", {"pack_id": "q"})
         store.keyword_search("alpha", pack_ids=["p"])
-        newer = cache._map
-        assert newer.token.seq > old.seq
+        assert cache._map.token.seq > old.seq
         for _ in range(2):
             ranked = frank.rank(slow, "alpha", scope, committed=True, open_cache=lambda: cache.bind(old, 0))
             assert ranked.rowids.tolist() == frank.rank(slow, "alpha", scope, committed=True).rowids.tolist()
         assert _rows(cache.bind(old, 0).row_map(slow, PACK_EXPR, frank._whole_totals(slow, committed=True))) == want
-        assert cache._map is newer
+        assert cache._map.token == old
+    builds, repairs = _counts(store)
     _agree(store, path)
+    assert _counts(store) == (builds, repairs + 1)
 
 
 # ---------------------------------------------------------------------------

@@ -209,8 +209,10 @@ class ScopeCache:
             old = self._map
             if isinstance(new.token, _changes.Position):
                 # A map carries its own position, so an older one is not wrong. It only
-                # costs the next search a longer repair.
-                if (old is not None and isinstance(old.token, _changes.Position)
+                # costs the next search a longer repair. A full build always stays: when
+                # the log starts again at a small seq, a comparison would refuse every
+                # new map.
+                if (repaired and old is not None and isinstance(old.token, _changes.Position)
                         and old.token.schema_version == new.token.schema_version
                         and old.token.seq > new.token.seq):
                     return
