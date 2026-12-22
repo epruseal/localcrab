@@ -186,8 +186,7 @@ class TestBatchBehaviour:
     def test_two_unowned_claims_on_one_id_are_not_a_conflict(self, store):
         """엣지: 미소유끼리의 중복은 같은 값이라 충돌이 아니다.
 
-        새 규칙은 서로 다른 소유 상태만 막는다. 같은 상태의 중복은 이 이슈와
-        무관하므로 백엔드별 현행 동작을 그대로 둔다(같은 팩 중복과 같은 판단).
+        서로 다른 소유 상태만 막는다. 같은 상태의 중복은 마지막 값이 남는다(#308).
         """
         store.upsert_texts(
             texts=["첫", "둘"],
@@ -197,10 +196,7 @@ class TestBatchBehaviour:
         assert store.get_by_id("dup2")["document"] == "둘"
 
     def test_same_pack_duplicate_id_keeps_the_last_value(self, store):
-        """엣지: 같은 팩의 중복 id 에는 새 규칙을 걸지 않는다.
-
-        마지막 값이 남는다.
-        """
+        """엣지: 같은 팩의 중복 id 는 배치를 나눠 쓴 것처럼 마지막 값이 남는다(#308)."""
         store.upsert_texts(
             texts=["첫 값", "둘째 값"],
             metadatas=[{"pack_id": "A"}, {"pack_id": "A"}],
