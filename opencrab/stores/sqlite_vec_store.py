@@ -118,6 +118,7 @@ from opencrab.stores._ann_rows import (
     ann_file_lineage,
     discard_ann_file,
     open_ann_file,
+    remove_stale_tmp,
 )
 from opencrab.stores._graph_common import IDENT_RE as _IDENT_RE
 from opencrab.stores._sql_dialect import SQLITE
@@ -1610,7 +1611,7 @@ class SqliteVecStore(_SqliteConnMixin):
         row = conn.execute(
             "SELECT seq FROM sqlite_sequence WHERE name = ? COLLATE NOCASE", (f"{self._table}_rowids",)
         ).fetchone()
-        schema = conn.execute("PRAGMA schema_version").fetchone()[0]
+        schema = conn.execute("PRAGMA main.schema_version").fetchone()[0]
         return AnnLineage(inode, int(row[0]) if row is not None else 0, int(schema))
 
     def _drop_ann_file(self, path: str, reason: str) -> None:
@@ -1635,6 +1636,7 @@ class SqliteVecStore(_SqliteConnMixin):
             return
         try:
             self._ann_db_inode = os.stat(self._db_path).st_ino
+            remove_stale_tmp(path)
             saved = ann_file_lineage(path)  # before the DB read: the DB is never older than its file
             if saved is None:
                 return

@@ -398,6 +398,53 @@ def test_a_table_recreated_and_filled_before_the_open_discards_the_file(opened, 
     _check_target(reopened)
 
 
+def test_the_schema_number_comes_from_the_snapshot_of_the_rows(opened):
+    """스냅숏을 잡은 뒤 다른 연결이 표를 바꿔도, 파일에 적는 값은 읽은 행의 상태다."""
+    vec = opened()
+    _seed(vec)
+    before = vec._ann_lineage(vec._conn)
+    vec._conn.execute("BEGIN")
+    vec._conn.execute(f"SELECT count(*) FROM {vec._table}_rowids").fetchone()
+    with sqlite3.connect(vec._db_path) as other:
+        other.execute("CREATE TABLE unrelated(v)")
+    other.close()
+    assert vec._ann_lineage(vec._conn) == before
+    vec._conn.rollback()
+    assert vec._ann_lineage(vec._conn).schema > before.schema
+
+
+def test_a_restart_of_all_stores_keeps_the_schema_number(tmp_path, monkeypatch):
+    """평소의 기동과 쓰기가 DDL로 이 값을 바꾸면 재시작마다 전체를 구축하게 된다."""
+    from opencrab.stores.local_graph_store import LocalGraphStore
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+    from opencrab.stores.sql_store import SQLStore
+    from scripts.probe_single_db_crash import _supported_single_fixture
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    path = str(_supported_single_fixture(tmp_path, dim=DIM))
+
+    def run(number):
+        shared = SharedSqliteFile(path)
+        stores = []
+        try:
+            stores.append(LocalGraphStore(path, shared=shared))
+            stores.append(LocalSQLDocStore(path, shared=shared))
+            stores.append(SqliteVecStore(path, embedding_function=MockEF(DIM), dim=DIM, ann="binary", shared=shared))
+            stores.append(SQLStore(url=f"sqlite:///{path}", shared=shared))
+            graph, docs, vec, _ = stores
+            graph.upsert_node("Document", f"n{number}", {"pack_id": "p"})
+            docs.upsert_source(f"s{number}", "text", {"pack_id": "p"})
+            vec.upsert_texts(texts=["text"], ids=[f"s{number}"], metadatas=[{"pack_id": "p"}])
+            assert vec.query("text", n_results=1)
+            return vec._ann_lineage(vec._conn)
+        finally:
+            for store in reversed(stores):
+                store.close()
+
+    first, second = run(1), run(2)
+    assert second.schema == first.schema and second.sequence > first.sequence
+
+
 def test_the_file_name_ignores_the_case_of_the_table_name(opened, tmp_path):
     """SQLite는 표 이름의 대소문자를 가리지 않는다. 다른 표기로 연 저장소도 같은 파일을 확인한다."""
     path, backup = _history(opened, tmp_path)
@@ -687,6 +734,10 @@ def test_temporary_files_of_dead_writers_are_removed(opened):
     os.utime(dead, (old, old))
     _query(vec)
     assert not os.path.exists(dead) and os.path.exists(live)
+    # 파일을 쓰지 않고 되살리기만 하는 기동도 치운다.
+    os.utime(live, (old, old))
+    opened()
+    assert not os.path.exists(live) and os.path.exists(_file(vec))
 
 
 # ---------------------------------------------------------------------------

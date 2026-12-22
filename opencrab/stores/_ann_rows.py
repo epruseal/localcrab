@@ -60,7 +60,7 @@ def _capacity(rows: int) -> int:
 
 class AnnLineage(NamedTuple):
     """The DB state behind a row file: the inode of the DB file, the AUTOINCREMENT sequence of
-    ``{table}_rowids``, and ``PRAGMA schema_version``. The sequence never decreases within one
+    ``{table}_rowids``, and ``PRAGMA main.schema_version``. The sequence never decreases within one
     history of the table. SQLite changes the schema version at each CREATE and DROP, so an equal
     value shows that the table is not a new one."""
 
@@ -151,7 +151,7 @@ class AnnFileWriter:
         self._rows = 0
         self._fd = -1
         self._tmp = f"{path}{_TMP_MARK}{os.getpid()}-{secrets.token_hex(4)}"
-        _remove_stale_tmp(path)
+        remove_stale_tmp(path)
         free = shutil.disk_usage(os.path.dirname(path)).free
         if free < self._size + _MIN_FREE_BYTES:
             raise OSError("not enough free space for the ANN row file")
@@ -234,8 +234,9 @@ def discard_ann_file(path: str) -> bool:
         return False
 
 
-def _remove_stale_tmp(path: str) -> None:
-    """Remove temporary files of writers that died. A live writer changes its file all the time."""
+def remove_stale_tmp(path: str) -> None:
+    """Remove temporary files of writers that died. A live writer changes its file all the time.
+    Raises ``OSError`` when the folder cannot be listed."""
     prefix = os.path.basename(path) + _TMP_MARK
     limit = time.time() - _STALE_TMP_SECONDS
     with os.scandir(os.path.dirname(path)) as entries:

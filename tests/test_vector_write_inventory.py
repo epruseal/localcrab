@@ -82,7 +82,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/stores/pg_vector_store.py', 'reset_collection', 'vector_sql'): ('e364d98c2276eef8', 'checked: _pg_connection이 전체 삭제 전에 판본 보호 트리거를 확인한다.'),
     ('opencrab/stores/sqlite_vec_store.py', '_ann_cache_fresh', 'vector_sql'): ('8415d69bd6c6d1c0', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/sqlite_vec_store.py', '_ann_layout', 'vector_sql'): ('27eb5aba40928415', 'untouched: connection setup, schema read or read snapshot statement'),
-    ('opencrab/stores/sqlite_vec_store.py', '_ann_lineage', 'vector_sql'): ('62474d48bd0fac3e', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/stores/sqlite_vec_store.py', '_ann_lineage', 'vector_sql'): ('4806ff831cbb51c6', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/sqlite_vec_store.py', '_configure_connection', 'vector_sql'): ('3fb0d11e1ded7901', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/sqlite_vec_store.py', '_data_version', 'vector_sql'): ('8415d69bd6c6d1c0', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/sqlite_vec_store.py', '_detect_bit_column', 'vector_sql'): ('2f7a0e8def5a81c1', 'untouched: connection setup, schema read or read snapshot statement'),
