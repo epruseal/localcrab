@@ -6,6 +6,7 @@ root를 복사하지 않고, 표마다 원래 바이트를 되돌려 같은 root
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -583,3 +584,48 @@ def test_bench_tools_refuse_a_published_root(tmp_path, monkeypatch, tool):
 
             World(built.root / "single.db", ann=False)
     assert _schema(built.root) == before
+
+
+def _maintenance(directory, op, monkeypatch, name="single.db"):
+    from scripts import bench_single_db
+
+    monkeypatch.setattr(bench_single_db, "check_dirs", lambda *paths: None)
+    return bench_single_db.main(["maintenance", "--op", op, "--layout", "single", "--dir", str(directory),
+                                 "--single-name", name, "--min-free-gib", "0"])
+
+
+@pytest.mark.parametrize("through_link", [False, True])
+def test_bench_vacuum_refuses_a_published_root(tmp_path, monkeypatch, through_link):
+    """#979: 측정 도구의 VACUUM은 DB를 열기 전에 게시 root를 거부한다."""
+    from tests.test_single_restore import _snapshot
+
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    directory = built.root
+    if through_link:
+        directory = tmp_path / "copy"
+        directory.mkdir()
+        (directory / "single.db").symlink_to(built.root / "single.db")
+    before = _snapshot(built.root)
+    with monkeypatch.context() as patch:
+        patch.setattr("scripts.bench_single_db.sqlite3.connect",
+                      lambda *args, **kwargs: pytest.fail("the published database was opened"))
+        with pytest.raises(RuntimeError, match="test copies only"):
+            _maintenance(directory, "vacuum", patch)
+    assert _snapshot(built.root) == before
+
+
+def test_bench_maintenance_runs_on_a_test_copy(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "merged.db"
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE t (x)")
+        conn.executemany("INSERT INTO t VALUES (?)", [("x" * 1000,)] * 500)
+        conn.execute("DELETE FROM t")
+    size = path.stat().st_size
+    assert _maintenance(tmp_path, "vacuum", monkeypatch, "merged.db") == 0
+    assert '"op": "vacuum"' in capsys.readouterr().out
+    assert path.stat().st_size < size
+
+
+def test_bench_check_still_reads_a_published_root(tmp_path, monkeypatch):
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    assert _maintenance(built.root, "check", monkeypatch) == 0

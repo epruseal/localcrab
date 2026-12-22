@@ -554,7 +554,7 @@ mkdir <TMP>
 <HEAVY> <PY> <REPO>/scripts/merge_sqlite_stores.py --source-dir <DATA_PARENT>/<SETC> --publication-root <ROOT> --evidence-file <DATA_PARENT>/evidence.json
 ```
 
-- 합격: `publication mode is not ready`와 rc 2다. 계획 모드의 정상 출력이다. 원본 세트 경로와 게시 root가 위 값과 같은지 읽는다.
+- 합격: `publication mode is not ready`와 rc 2다. 계획 모드의 정상 출력이다. `source files lost required tables`가 나오면 원본에 7.1절의 늘 있어야 하는 표가 없다(#963). 종료 코드는 같으므로 문장으로 가른다. 게시하지 않고 갈래 E로 간다. 원본 세트 경로와 게시 root가 위 값과 같은지 읽는다.
 
 ```bash
 env SQLITE_TMPDIR=<TMP> <HEAVY> <PY> <REPO>/scripts/merge_sqlite_stores.py --source-dir <DATA_PARENT>/<SETC> --publication-root <ROOT> --evidence-file <DATA_PARENT>/evidence.json --apply --verify --immutable-source > <RUN>/3-merge.out 2>&1
