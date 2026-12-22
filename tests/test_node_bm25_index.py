@@ -692,6 +692,55 @@ def test_cli_status_backfill_verify_drop(tmp_path, monkeypatch):
     assert not store.supports_node_bm25
 
 
+@pytest.mark.parametrize("damage", ["extra_posting", "objects_missing"])
+def test_cli_rebuild_repairs_the_index(tmp_path, monkeypatch, damage):
+    from click.testing import CliRunner
+
+    from opencrab import cli as cli_mod
+
+    store = _store(tmp_path)
+    for i in range(3):
+        store.upsert_node_doc("evidence", "Note", f"n{i}", {"text": f"alpha w{i}", "pack_id": "a"})
+    if damage == "extra_posting":
+        store._conn.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES (99, 'stray')")
+        store._conn.commit()
+        assert not store.node_bm25_verify()["ok"]
+    else:
+        store.node_bm25_drop()
+        assert not store.supports_node_bm25
+
+    class _Stores:
+        doc = store
+
+    monkeypatch.setattr(cli_mod, "_make_stores", lambda *a, **k: _Stores())
+    runner = CliRunner()
+    assert runner.invoke(cli_mod.main, ["packs", "bm25-index", "rebuild"]).exit_code == 1
+    result = runner.invoke(cli_mod.main, ["packs", "bm25-index", "rebuild", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert store.supports_node_bm25 and store.node_bm25_verify()["ok"]
+    assert store.node_bm25_status()["doc_count"] == 3
+
+
+def test_failed_rebuild_keeps_the_old_index(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    for i in range(3):
+        store.upsert_node_doc("evidence", "Note", f"n{i}", {"text": f"alpha w{i}", "pack_id": "a"})
+    before = store.node_bm25_status()
+    real = nbm.reindex_key
+
+    def fail_last(conn, row_to_node, space, node_id, meta=None):
+        if node_id == "n2":
+            raise RuntimeError("injected failure")
+        return real(conn, row_to_node, space, node_id, meta)
+
+    monkeypatch.setattr(nbm, "reindex_key", fail_last)
+    with pytest.raises(nbm.ReindexError):
+        store.node_bm25_rebuild()
+    monkeypatch.undo()
+    assert store.node_bm25_status() == before
+    assert store.node_bm25_verify()["ok"] and store.supports_node_bm25
+
+
 def test_final_backfill_step_drains_pending_before_ready(tmp_path, monkeypatch):
     """Design 5.3: a failing pending key keeps the index in backfill."""
     store = _store(tmp_path)
