@@ -99,9 +99,11 @@ def migrate(pack_id: str, folder: str, approved: dict[str, Any], *, stores: Any,
 
 
 def record(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any, channel: str,
-           hybrid: Any = None, loader_build: Any = None) -> dict[str, Any]:
+           hybrid: Any = None, loader_build: Any = None,
+           expected_incarnation: str | int | None = None) -> dict[str, Any]:
     """묶음 하나를 쓴다. 거부는 예외 그대로 올린다. 입구가 ``refusal``로 바꾼다."""
     from opencrab.versions.write import record_versions
 
     return record_versions(batch, graph=graph, docs=docs, vec=vec, sql=sql, principal=principal,
-                           channel=channel, hybrid=hybrid, loader_build=loader_build)
+                           channel=channel, hybrid=hybrid, loader_build=loader_build,
+                           expected_incarnation=expected_incarnation)

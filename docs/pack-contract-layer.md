@@ -381,6 +381,9 @@ row-at-a-time 기록은 되돌리지 않는다. 단일 SQLite 모드는 일반 g
   `EdgeIdentityConflict` 로 남아 err 에 센다.
 - **도중에 다시 만들어진 팩**: 단일 SQLite 에서 `load_edges` 와 `load_nodes` 는 시작할 때의 팩 세대에만
   쓴다(#732). 행 사이에 팩이 지워지고 같은 이름으로 다시 만들어지면 남은 행은 저장되지 않고 err 에 센다.
+  `load_versions` 도 같다(#1001). 단일 SQLite 와 PostgreSQL 모두 그 줄에서 `pack_write_rejected` 로 멈춘다.
+  파일마다 `write.lock` 을 놓는 CLI `ingest` 와 `extract` 는 단일 SQLite 에서 팩을 처음 읽은 뒤에 다시
+  만들어진 팩이면 남은 파일을 실패로 센다. PostgreSQL 의 일반 쓰기에는 이 대조가 없다.
 - **속성 전체 교체**: 교체는 저장된 속성을 파일 행의 속성으로 통째로 덮어쓴다. 파일 행에 없는
   라이브 전용 속성은 사라진다. 노드 교체와 같다.
 - **같은 호출 안의 중복 키**: `normalize.REL_MAP` 이 여러 원라벨을 한 관계로 접으므로 한 파일에
