@@ -231,15 +231,9 @@ def _fork_leg_ok(receipt: Any, kind: str) -> bool:
 # ---------------------------------------------------------------------------
 # Constant-memory, pack-scoped vector pre-count (design §5-1 step 4, H9)
 # ---------------------------------------------------------------------------
-# Structurally mirrors opencrab.pack.load._vec_backend's own three-backend
-# dispatch (kind literals "sql"/"chroma"/"sqlalchemy", fail-closed None for
-# unavailable/unrecognized stores) -- kept local per design's explicit
-# instruction ("이 건수 재기는 세 백엔드 공통 헬퍼로 fork 안에 둔다") rather
-# than added to load.py, since load.py's own helper answers a different
-# question (live id enumeration, unbounded) that this call must NOT reuse:
-# a malicious or merely huge public-fork-enabled pack must never make this
-# preflight step materialize an unbounded id list or run a whole-collection
-# count() (which isn't even pack-scoped).
+# Kept apart from load.py's enumeration helper, which lists live ids without a
+# bound. This preflight step must never materialize an id list or run a
+# whole-collection count(), which is not pack-scoped.
 
 
 def _vec_backend(vec: Any) -> tuple[str | None, Any, str | None]:
@@ -248,61 +242,26 @@ def _vec_backend(vec: Any) -> tuple[str | None, Any, str | None]:
     conn = getattr(vec, "_conn", None) or getattr(vec, "conn", None)
     if conn is not None:
         return ("sql", conn, getattr(vec, "_table", None) or getattr(vec, "table_name", "vectors_kure"))
-    collection_handle = getattr(vec, "_collection_handle", None)
-    if callable(collection_handle):
-        # design §12-5: chroma_store's own snapshot accessor -- taken under
-        # its lock so a concurrent reset_collection() swap is never
-        # observed half-applied. Prefer it over the raw `_collection`
-        # attribute below, which that lock does not protect.
-        return ("chroma", collection_handle(), None)
-    if hasattr(vec, "_collection"):
-        return ("chroma", vec._collection, None)
     engine = getattr(vec, "_engine", None)
     if engine is not None:
         return ("sqlalchemy", engine, getattr(vec, "_table", None) or "vectors")
     return (None, None, None)
 
 
-def count_pack_vectors_bounded(vec: Any, pack_id: str, cap: int) -> tuple[str, int | None]:
-    """Public state+count counterpart of ``_count_pack_vectors``, added for
-    #407's read-only diagnostic tool (which needs to tell an EXACT count
-    apart from a CAPPED lower bound, not just a bare int).
+def count_pack_vectors(vec: Any, pack_id: str) -> int | None:
+    """``COUNT(*) WHERE pack_id = ...`` without materializing the rows.
 
-    Same backend dispatch and same ``COUNT(*)``/bounded-``get(...)`` queries
-    as ``_count_pack_vectors`` below -- this function owns the query, and
-    ``_count_pack_vectors`` is now a thin wrapper over it, so the two never
-    drift into two copies of the same SQL (the exact failure mode
-    ``pack_live_counts``'s docstring warns about elsewhere in this package).
-
-    Returns:
-    - ``("unknown", None)`` when the backend is unavailable or of an
-      unrecognized shape -- fail-closed: a caller that cannot count must
-      not treat that as "zero vectors" (the same distinction ``load.py``'s
-      ``_live_vec_ids`` draws for the same reason).
-    - ``("known", n)`` for an exact count: always for sql/sqlalchemy
-      (``COUNT(*)`` never materializes the matched rows, so it is never
-      capped), and for chroma when the match count is at most ``cap``.
-    - ``("known_at_least", cap + 1)`` when chroma's bounded ``.get(limit=cap
-      + 1)`` returned exactly ``cap + 1`` ids -- the true count is
-      ">= cap + 1" but unknown beyond that, so reporting it as an exact
-      ``cap + 1`` would be a false precision claim.
+    ``None`` means the backend is unavailable or of an unrecognized shape --
+    fail-closed: a caller that cannot count must not treat that as "zero
+    vectors" (the same distinction ``load.py``'s ``_live_vec_ids`` draws). A
+    live backend that raises mid-query propagates the exception.
     """
     kind, handle, table = _vec_backend(vec)
-    if kind is None:
-        return ("unknown", None)
     if kind == "sql":
         row = handle.execute(
             f"SELECT COUNT(*) FROM {table} WHERE pack_id = ?", (pack_id,)  # noqa: S608
         ).fetchone()
-        return ("known", int(row[0]) if row else 0)
-    if kind == "chroma":
-        result = handle.get(where={"pack_id": pack_id}, limit=cap + 1, include=[])
-        ids = result.get("ids") if isinstance(result, dict) else None
-        if not isinstance(ids, list):
-            return ("unknown", None)
-        if len(ids) > cap:
-            return ("known_at_least", cap + 1)
-        return ("known", len(ids))
+        return int(row[0]) if row else 0
     if kind == "sqlalchemy":
         import sqlalchemy
 
@@ -312,25 +271,8 @@ def count_pack_vectors_bounded(vec: Any, pack_id: str, cap: int) -> tuple[str, i
                 sqlalchemy.text(f"SELECT COUNT(*) FROM {table} WHERE pack_id = :p"),  # noqa: S608
                 {"p": pack_id},
             ).fetchone()
-        return ("known", int(row[0]) if row else 0)
-    return ("unknown", None)
-
-
-def _count_pack_vectors(vec: Any, pack_id: str, cap: int) -> int | None:
-    """``COUNT(*) WHERE pack_id = ...``, capped, in constant memory.
-
-    Returns the count on success. Returns ``None`` when the backend is
-    unavailable or of an unrecognized shape -- fail-closed: a caller that
-    cannot count must not treat that as "zero vectors" (the same distinction
-    ``load.py``'s ``_live_vec_ids`` draws for the same reason).
-
-    Delegates to ``count_pack_vectors_bounded`` (added for #407) for the
-    actual query -- this wrapper only exists so the two ``fork_pack`` call
-    sites below keep their original bare-``int | None`` contract (a plain
-    ``> FORK_MAX_VECTORS`` / ``!= 0`` check has no use for the state label).
-    """
-    _state, count = count_pack_vectors_bounded(vec, pack_id, cap)
-    return count
+        return int(row[0]) if row else 0
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -612,7 +554,7 @@ def fork_pack(
 
     ``copied`` counts LOGICAL units this call itself confirmed every
     required leg of, not physical rows (design §12-5) -- a writer that left
-    a leg behind mid-failure, or a chroma batch that partly landed, can
+    a leg behind mid-failure can
     leave more actual rows in a store than ``copied`` reports; that residue
     is not tracked here and its recovery path is the operator ``delete_pack``
     (design §6-1), not this response.
@@ -882,7 +824,7 @@ def _fork_pack_inner(
         edges = [r for r in edges if _node_id({"props": r.get("source_props") or {}}) not in revision_ids]
         sources = [r for r in sources if _source_id(r) not in vcol.owned_sources]
 
-    vector_count = _count_pack_vectors(vector, src_pack_id, FORK_MAX_VECTORS)
+    vector_count = count_pack_vectors(vector, src_pack_id)
     if vector_count is None:
         raise _reject("vector store does not support pack-scoped counting")
     if vector_count > FORK_MAX_VECTORS:
@@ -1255,12 +1197,6 @@ def _fork_pack_inner(
     skipped_vector_mistagged = 0
     skipped_vector_invalid = 0
     import_batch: list[dict[str, Any]] = []
-    # design §12-2: matches what step 17's real `import_vectors` call will
-    # actually pass for THIS backend -- chroma's own `import_vectors` calls
-    # `allow_uris=True`; fixing this to False would reject any record
-    # carrying a non-None `uris` value that a real fork of a chroma-backed
-    # pack must accept.
-    allow_uris = _vec_backend(vector)[0] == "chroma"
     for rec in exported_vectors:
         # design §12-2: shape check BEFORE any field access -- pgvector's
         # export can hand back non-dict metadata (see the mistagged check
@@ -1289,7 +1225,7 @@ def _fork_pack_inner(
         if isinstance(meta, dict) and "pack_id" in meta and meta["pack_id"] != src_pack_id:
             skipped_vector_mistagged += 1
             continue
-        problem = _vector_record_invalid(rec, pack_id=src_pack_id, allow_uris=allow_uris)
+        problem = _vector_record_invalid(rec, pack_id=src_pack_id)
         if problem:
             skipped_vector_invalid += 1
             vector_errors.append(f"vector {rec_id!r} invalid, skipped (Tier 1): {problem}")
@@ -1384,9 +1320,7 @@ def _fork_pack_inner(
     # Intended limit (design §5-1-6b "의도된 한계 (증폭)"): the reference
     # dimension above is always "whatever the first surviving record's
     # embedding length is" -- there is no independently-known correct
-    # dimension to check against instead. The app declares no dimension to
-    # chroma (`dim=None` below, always) -- chroma itself pins a collection's
-    # dimension at its first insert, but this module never learns it. So if
+    # dimension to check against instead. So if
     # the FIRST record happens to be the one bad-dimension record, every
     # OTHER, perfectly good record in the batch is dropped here as "the
     # mismatch" against that bad reference -- which can push the vector axis
@@ -1405,8 +1339,7 @@ def _fork_pack_inner(
     #     uniformity check (the two are cumulative, not exclusive), so for
     #     sqlite-vec/pgvector `_dim` is in fact closer to what pass 2
     #     enforces. It is rejected here for a different reason: it is a
-    #     behaviour change #221 never asked for, it does nothing for chroma
-    #     (no `_dim` attribute), and the drift it would paper over belongs
+    #     behaviour change #221 never asked for, and the drift it would paper over belongs
     #     to issue #232 (neither store reconciles a PRE-EXISTING object's
     #     schema against its own declaration), where it can be fixed at the
     #     source instead of compensated for here.
@@ -1417,20 +1350,15 @@ def _fork_pack_inner(
     # surviving record's metadata `pack_id` is still absent-or-`src_pack_id`
     # here -- anything else was already dropped as `vector_mistagged`
     # above; the rewrite to `dst` happens for real at step 17 via
-    # `remap_vector_metadata`. `dim`/`allow_uris` mirror exactly what this
-    # backend's own `import_vectors` passes internally (sqlite-vec/pgvector:
-    # their fixed `self._dim`; chroma: no such attribute, so `getattr(...,
-    # None)` naturally yields `None`, matching chroma's own call site,
-    # which never passes `dim` at all) -- so pass 2 checks exactly what
-    # step 17 will.
+    # `remap_vector_metadata`. `dim` mirrors what the store's own
+    # `import_vectors` passes internally (its fixed `self._dim`), so pass 2
+    # checks exactly what step 17 will.
     if import_batch:
-        vec_kind, _, _ = _vec_backend(vector)
         try:
             validate_import_records(
                 import_batch,
                 pack_id=src_pack_id,
                 dim=getattr(vector, "_dim", None),
-                allow_uris=(vec_kind == "chroma"),
             )
         except Exception as exc:
             # Design §5-1-6b: a pass-2 failure means the DECOMPOSITION
@@ -1708,12 +1636,12 @@ def _fork_pack_inner(
         # freshly negotiated unique slug should never already have
         # content). Design §5-2 step 11 names all FOUR axes explicitly
         # ("노드·엣지·소스·벡터가 전부 비어 있을 것") -- the vector check
-        # uses the same pack-scoped counter as §5-1 step 4 (cap=1 is
-        # enough: any count other than exactly 0, or an inability to count
-        # at all, is disqualifying here). ``has_pack_rows`` covers nodes and
+        # uses the same pack-scoped counter as §5-1 step 4 (any count other
+        # than exactly 0, or an inability to count at all, is disqualifying
+        # here). ``has_pack_rows`` covers nodes and
         # edges. The scoped edge export would miss an edge that carries the
         # dst tag between two nodes of other packs (#776).
-        dst_vector_count = _count_pack_vectors(vector, dst, 1)
+        dst_vector_count = count_pack_vectors(vector, dst)
         if (
             graph.has_pack_rows(dst)
             or docs.list_sources_scoped([dst], 1)
@@ -2277,7 +2205,7 @@ def _fork_pack_inner(
         return _demote(f"verdict phase raised ({type(exc).__name__})")
 
 
-def _vector_record_invalid(record: dict[str, Any], *, pack_id: str, allow_uris: bool) -> str | None:
+def _vector_record_invalid(record: dict[str, Any], *, pack_id: str) -> str | None:
     """Per-record validity pre-check, run BEFORE any record is ever handed
     to ``import_vectors`` -- design §5-1 step 6b's 2-pass batch-decomposition
     algorithm exists so a single already-broken exported record (Tier 1: it
@@ -2296,9 +2224,6 @@ def _vector_record_invalid(record: dict[str, Any], *, pack_id: str, allow_uris: 
     passes ``src_pack_id``, since at this point in preflight every surviving
     record's metadata ``pack_id`` is still absent-or-source (anything else
     was already dropped as ``vector_mistagged`` upstream of this call).
-    ``allow_uris`` mirrors what THIS backend's own ``import_vectors`` will
-    actually pass at step 17 (chroma: True; everything else: False) -- see
-    the caller.
 
     The four exceptions caught below are exactly the ones a single record's
     OWN shape can trigger in the real validator: a shape violation is
@@ -2338,7 +2263,7 @@ def _vector_record_invalid(record: dict[str, Any], *, pack_id: str, allow_uris: 
     was never our own write failing.
     """
     try:
-        validate_import_records([record], pack_id=pack_id, allow_uris=allow_uris)
+        validate_import_records([record], pack_id=pack_id)
     except (ValueError, TypeError, OverflowError, RecursionError) as exc:
         # Narrow catch of four already-reviewed, per-record-data-shape
         # exception types (see docstring above) -- str(exc) here is the

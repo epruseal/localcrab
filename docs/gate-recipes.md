@@ -29,36 +29,13 @@
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev,pg]"
-.venv/bin/python -c "import opencrab, sqlite_vec, chromadb, pytest"
+.venv/bin/python -c "import opencrab, sqlite_vec, pytest"
 ```
 
-`opencrab`은 이 저장소 자신이고, `sqlite_vec`와 `chromadb`는 `pyproject.toml`의
+`opencrab`은 이 저장소 자신이고, `sqlite_vec`는 `pyproject.toml`의
 기본 `dependencies`다. `pytest`는 `[project.optional-dependencies].dev`
-소속이라 `[dev,pg]` 설치 없이는 애초에 없다. 넷 중 하나라도 import가
+소속이라 `[dev,pg]` 설치 없이는 애초에 없다. 셋 중 하나라도 import가
 실패하면 위 설치 명령이 온전히 끝나지 않은 것이다.
-
-**tokenizers 상한(이슈 #854)**: `pyproject.toml`의 기본 의존성은
-`tokenizers`에 상한을 둔다. tokenizers는 chromadb의 전이 의존성이다.
-tokenizers 1.0은 `Tokenizer.enable_truncation`과 `enable_padding`을 없앴다.
-chromadb 기본 임베딩(ONNX MiniLM)은 둘을 부르므로 그 임베딩을 쓰는 Chroma
-노드 쓰기가 `'tokenizers.Tokenizer' object has no attribute 'enable_truncation'`으로
-실패한다. 이 임베딩은 `EMBEDDING_BACKEND=local`과 시험이 쓴다. 기본값
-`openai`는 다른 임베딩 함수를 쓰므로 이 경로를 거치지 않는다. CI는 `uv.lock` 없이 설치하므로 상한이 없으면 새 판을 그대로
-받는다. 상한 값은 `pyproject.toml`이 정본이다.
-
-상한을 푸는 절차:
-
-1. 격리 가상환경에 새 chromadb 판과 tokenizers 1.x를 설치한다.
-2. 그 가상환경에서 기본 임베딩 한 건이 성공하는지 확인한다.
-   `<임시>/venv/bin/python -c "from chromadb.utils.embedding_functions import DefaultEmbeddingFunction as F; print(len(F()(['x'])[0]))"`
-3. 성공하면 `pyproject.toml`의 chromadb 하한을 그 판으로 올리고 tokenizers
-   상한 줄과 그 주석을 지운다. 옛 chromadb가 tokenizers 1.x와 함께
-   설치되면 같은 실패가 다시 나기 때문이다. 이 문단도 함께 지운다.
-4. `uv lock`으로 `uv.lock`을 다시 만들고 `uv lock --check`가 통과하는지
-   확인한다.
-5. 새 설치 가상환경에서 `tests/test_pack_fork.py`,
-   `tests/test_pack_fork_faults.py`, `tests/test_pack_ingest_create_if_missing.py`,
-   `tests/test_issue74_ingest_graph_parity.py`가 통과하는지 확인한다.
 
 **PostgreSQL 드라이버 계약(이슈 #414)**: 이 저장소는 PG 드라이버로
 `psycopg2-binary`만 설치하고 `psycopg`(v3)는 설치하지 않는다. SQLAlchemy
@@ -250,9 +227,10 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
   - 사실: 멈춘 프로세스는 가상 메모리 정점(`VmPeak`)이 상한과 같았고
     실행 중인 스레드가 없었다. 주소공간의 대부분은 64MiB 경계에 정렬된
     64MiB 익명 영역이 차지했다. 같은 시험을 변수와 함께 돌리면 스레드 수는
-    비슷한데 가상 메모리는 상한보다 한참 아래에 머문다. 스레드는 주로
-    opencrab이 아니라 onnxruntime, OpenBLAS, chromadb의 rust 런타임,
-    tokenizers가 만든다.
+    비슷한데 가상 메모리는 상한보다 한참 아래에 머문다. 이 관측은 chromadb가
+    의존이던 때의 것이다. 그때 스레드는 주로 onnxruntime, OpenBLAS, chromadb의
+    rust 런타임, tokenizers가 만들었다. 이 가운데 지금 남은 의존은 OpenBLAS(numpy)뿐이다.
+    변수가 아직 필요한지는 다시 재지 않았으므로 그대로 둔다.
   - 추정: 그 64MiB 영역은 glibc malloc이 스레드가 늘 때 만드는 arena의
     heap이다. arena 수의 기본 상한은 `mallopt(3)`이 "implementation-defined
     and is usually calculated as a multiple of the number of available

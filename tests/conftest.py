@@ -111,6 +111,19 @@ def src_dir(tmp_path):
 
 
 @pytest.fixture
+def mock_embedding(monkeypatch):
+    """`make_vector_store()`가 만드는 저장소에 결정적 임베딩을 넣는다.
+
+    기본 임베딩은 서버나 내려받은 모델 파일이 있어야 한다. 시험은 둘 다 쓰지 않는다.
+    """
+    from _vec_helpers import MockEF
+
+    from opencrab.stores import factory
+
+    monkeypatch.setattr(factory, "_make_kure_embedding_function", lambda settings: MockEF(settings.embed_dim))
+
+
+@pytest.fixture
 def unavailable_graph(tmp_path):
     """A graph store that answers ``available=False``, as after a failed open."""
     from opencrab.stores.local_graph_store import LocalGraphStore

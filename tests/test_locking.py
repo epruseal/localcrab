@@ -349,7 +349,7 @@ def test_acquire_immediate_blocking_branch_shared_does_not_record(tmp_path):
     폴링 분기를 보는 테스트 3과는 별개로 이 분기 전용 검출 경로가 필요하다."""
     from opencrab.locking import _acquire, _lock_path, _open_lock, _release
 
-    lock_path = _lock_path("chroma.lock", str(tmp_path))
+    lock_path = _lock_path("reader.lock", str(tmp_path))
     sentinel = b"untouched-bytes"
     with open(lock_path, "wb") as f:
         f.write(sentinel)
@@ -365,11 +365,11 @@ def test_acquire_immediate_blocking_branch_shared_does_not_record(tmp_path):
 def test_shared_acquisition_never_records_holder(tmp_path):
     """정상(3): shared=True 획득은 레코드를 남기지 않는다 -- 여러 리더가 동시에
     쥘 수 있어 "단일 보유자"라는 전제 자체가 성립하지 않는다(#140)."""
-    lock_path = tmp_path / "chroma.lock"
+    lock_path = tmp_path / "reader.lock"
     sentinel = b"untouched-bytes"
     lock_path.write_bytes(sentinel)
     for _ in range(3):
-        with file_lock("chroma.lock", str(tmp_path), shared=True, timeout=1.0):
+        with file_lock("reader.lock", str(tmp_path), shared=True, timeout=1.0):
             pass
     assert lock_path.read_bytes() == sentinel
 
@@ -786,9 +786,8 @@ def test_write_lock_busy_message_does_not_block_on_a_fifo_lock_path(tmp_path):
 
 
 def _hold_write_lock_report_pid(data_dir: str, ready, stop, pid_queue) -> None:
-    """회귀(8)용 자식 프로세스 본체. 모듈 스코프인 이유는
-    tests/test_chroma_lock_ownership.py의 `_hold_chroma_lock`과 같다: fork가
-    아닌 시작 방식에서 로컬 함수는 피클링에 실패한다."""
+    """회귀(8)용 자식 프로세스 본체. 모듈 스코프인 이유: fork가 아닌 시작
+    방식에서 로컬 함수는 피클링에 실패한다."""
     from opencrab.locking import write_lock
 
     with write_lock(data_dir):

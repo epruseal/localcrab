@@ -445,12 +445,12 @@ def test_transform_node_does_not_mutate_input():
     assert row == before
 
 
-# ── flatten_props / chroma_safe_meta ─────────────────────────────────────────
+# ── flatten_props / scalar_meta ──────────────────────────────────────────────
 
-def test_flatten_keeps_scalar_lists_but_chroma_serializes_them():
+def test_flatten_keeps_scalar_lists_but_scalar_meta_serializes_them():
     d = {"xs": [1, 2, 3]}
     assert N.flatten_props(d)["xs"] == [1, 2, 3]
-    assert N.chroma_safe_meta(d)["xs"] == "[1, 2, 3]"
+    assert N.scalar_meta(d)["xs"] == "[1, 2, 3]"
 
 
 def test_nested_dict_is_stringified_by_flatten():
@@ -460,26 +460,31 @@ def test_nested_dict_is_stringified_by_flatten():
 
 
 def test_none_handling_differs_between_the_two():
-    """flatten 은 빈 문자열, chroma 는 키 제거(Chroma 가 None 을 거부한다)."""
+    """flatten 은 빈 문자열, scalar_meta 는 키 제거."""
     assert N.flatten_props({"a": None})["a"] == ""
-    assert "a" not in N.chroma_safe_meta({"a": None})
+    assert "a" not in N.scalar_meta({"a": None})
 
 
 @pytest.mark.parametrize("value", [True, False])
 def test_bool_survives_both_as_bool(value):
-    """bool 은 스칼라다 — 문자열화하면 Chroma 필터 `where={"k": True}` 가 안 맞는다."""
+    """bool 은 스칼라다 — 문자열화하면 벡터 필터 `where={"k": True}` 가 안 맞는다."""
     assert N.flatten_props({"k": value})["k"] is value
-    assert N.chroma_safe_meta({"k": value})["k"] is value
+    assert N.scalar_meta({"k": value})["k"] is value
 
 
 def test_mixed_lists_are_stringified_by_both():
     d = {"xs": [1, {"k": "v"}]}
     assert isinstance(N.flatten_props(d)["xs"], str)
-    assert isinstance(N.chroma_safe_meta(d)["xs"], str)
+    assert isinstance(N.scalar_meta(d)["xs"], str)
 
 
-def test_chroma_safe_meta_tolerates_none_input():
-    assert N.chroma_safe_meta(None) == {}
+def test_scalar_meta_tolerates_none_input():
+    assert N.scalar_meta(None) == {}
+
+
+def test_the_old_name_still_reaches_the_same_function():
+    """저장소 밖의 적재 스크립트가 옛 이름을 import한다(#773)."""
+    assert N.chroma_safe_meta is N.scalar_meta
 
 
 # ── transform_chunk_meta ─────────────────────────────────────────────────────
@@ -577,8 +582,8 @@ def test_flatten_preserves_key_order():
     assert list(N.flatten_props({"z": 1, "a": 2})) == ["z", "a"]
 
 
-def test_chroma_preserves_key_order():
-    assert list(N.chroma_safe_meta({"z": 1, "a": 2})) == ["z", "a"]
+def test_scalar_meta_preserves_key_order():
+    assert list(N.scalar_meta({"z": 1, "a": 2})) == ["z", "a"]
 
 
 def test_flatten_empty_dict_becomes_its_repr():
@@ -622,13 +627,13 @@ def test_duplicate_keys_from_a_mapping_take_the_last_value():
     현재 계약은 last-wins 이며 그것이 dict 의미론과 일치한다.
     """
     scalars = _dup_mapping([("k", "첫값"), ("k", "끝값")])
-    assert N.chroma_safe_meta(scalars)["k"] == "끝값"
+    assert N.scalar_meta(scalars)["k"] == "끝값"
     # 비스칼라 분기도 같은 규칙이어야 한다 — 한쪽만 보면 다른 분기의 first-wins 변이가 산다
     nonscalars = _dup_mapping([("k", {"a": 1}), ("k", {"b": 2})])
-    assert N.chroma_safe_meta(nonscalars)["k"] == "{'b': 2}"
+    assert N.scalar_meta(nonscalars)["k"] == "{'b': 2}"
     # 스칼라 -> 비스칼라, 비스칼라 -> 스칼라 로 넘어가는 경우도 마지막이 이긴다
     mixed = _dup_mapping([("k", "첫값"), ("k", {"b": 2})])
-    assert N.chroma_safe_meta(mixed)["k"] == "{'b': 2}"
+    assert N.scalar_meta(mixed)["k"] == "{'b': 2}"
 
 
 # ── 타입·조건 경계 계약 ───────────────────────────────────────────────────────
@@ -1129,12 +1134,12 @@ def test_every_type_table_target_is_valid_in_its_space(name):
 
 # ── 호출 대상 계약 ────────────────────────────────────────────────────────────
 
-def test_legacy_absorption_uses_flatten_not_chroma_semantics():
+def test_legacy_absorption_uses_flatten_not_scalar_meta():
     """흡수 경로도 flatten_props 여야 한다.
 
-    chroma_safe_meta 로 바꿔도 대부분 같은 결과라 안 보인다 — 두 함수가 갈리는 것은
-    **스칼라 리스트**(flatten 은 유지, chroma 는 문자열화)와 **None**(flatten 은 "",
-    chroma 는 키 제거)뿐이다. 그 두 값으로만 구분된다(2026-08-05 적대 검증 실증).
+    scalar_meta 로 바꿔도 대부분 같은 결과라 안 보인다 — 두 함수가 갈리는 것은
+    **스칼라 리스트**(flatten 은 유지, scalar_meta 는 문자열화)와 **None**(flatten 은 "",
+    scalar_meta 는 키 제거)뿐이다. 그 두 값으로만 구분된다(2026-08-05 적대 검증 실증).
     """
     _s, _t, _i, props = N.transform_node(
         "p", _node(legacy_list=[1, 2], legacy_none=None, properties={}))
@@ -1142,8 +1147,8 @@ def test_legacy_absorption_uses_flatten_not_chroma_semantics():
     assert props["legacy_none"] == ""
 
 
-def test_chunk_meta_uses_chroma_not_flatten_semantics():
-    """반대 방향 — 청크 메타는 chroma 의미론이라 None 키가 사라지고 리스트가 문자열이 된다."""
+def test_chunk_meta_uses_scalar_meta_not_flatten():
+    """반대 방향 — 청크 메타는 scalar_meta 를 거쳐 None 키가 사라지고 리스트가 문자열이 된다."""
     meta = N.transform_chunk_meta("p", {"metadata": {"xs": [1, 2], "n": None}})
     assert meta["xs"] == "[1, 2]"
     assert "n" not in meta

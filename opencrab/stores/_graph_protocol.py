@@ -529,7 +529,7 @@ class GraphStoreExtended(Protocol):
             (#63) -- so a ``limit <= 0 -> []`` guard there would be a
             regression, not a fix. See its own docstring.
         NOT in the domain at all, so not an exclusion: the vector stores.
-        ``ChromaStore``, ``PgVectorStore`` and ``SqliteVecStore`` have no
+        ``PgVectorStore`` and ``SqliteVecStore`` have no
         ``limit`` parameter anywhere -- they bound top-k with ``n_results``.
         That is a different parameter, so this contract says nothing about
         it either way; it is not an exclusion, it is out of scope.

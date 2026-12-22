@@ -123,7 +123,6 @@ def _make_stores(
     vector: bool = False,
     doc: bool = False,
     sql: bool = False,
-    json_errors: bool = False,
 ) -> SimpleNamespace:
     """Construct only the store backends a command actually needs.
 
@@ -133,7 +132,6 @@ def _make_stores(
     ``export-neo4j-pack`` that never touches vectors. Callers request only
     the stores they use; unrequested attributes are ``None``.
     """
-    from opencrab.stores.chroma_store import ChromaLockTimeoutError
     from opencrab.stores.factory import (
         make_doc_store,
         make_graph_store,
@@ -141,8 +139,7 @@ def _make_stores(
         make_vector_store,
     )
 
-    # #140: construction is failure-atomic. A local ChromaStore holds an
-    # OS-level chroma.lock for its lifetime, so a partly built namespace that
+    # #140: construction is failure-atomic. A partly built namespace that
     # is abandoned mid-construction must not leave stores open. Build in order,
     # and close what exists if a later factory raises.
     built: list[Any] = []
@@ -161,7 +158,7 @@ def _make_stores(
             store = factory(cfg)
             built.append(store)
             made.append(store)
-    except BaseException as exc:
+    except BaseException:
         for store in reversed(built):
             close = getattr(store, "close", None)
             if callable(close):
@@ -169,14 +166,6 @@ def _make_stores(
                     close()
                 except Exception:  # noqa: BLE001, S110 - the original error wins
                     pass
-        if isinstance(exc, ChromaLockTimeoutError) and not json_errors:
-            # Same operator-facing shape the rest of this module uses for a
-            # deployment problem: an actionable message and exit 1, not a
-            # traceback. The vector-store call sits outside every command's
-            # `except RuntimeError` block, so the translation belongs here --
-            # one place that all vector-using commands pass through.
-            err_console.print(f"[red]{exc}[/red]")
-            raise SystemExit(1) from exc
         raise
 
     return SimpleNamespace(graph=made[0], vector=made[1], doc=made[2], sql=made[3])
@@ -328,7 +317,6 @@ def _write_default_env(path: Path) -> None:
     default_data_dir = Path.home() / ".local" / "share" / "localcrab"
     content = f"""\
 LOCAL_DATA_DIR={default_data_dir}
-CHROMA_COLLECTION=opencrab_vectors
 MCP_SERVER_NAME=localcrab
 MCP_SERVER_VERSION=2.0.0-localcrab
 LOG_LEVEL=INFO
@@ -471,11 +459,9 @@ def serve(
 
     import uvicorn
 
-    # Single worker: historically required because the chroma PersistentClient is
-    # single-process only. Under VECTOR_BACKEND=sqlite-vec (SQLite WAL) multiple
-    # workers are technically possible, but 1 is retained — each worker would hold
-    # its own in-memory BM25 index + embedding function, and write.lock already
-    # serialises cross-process writes. Not a hard constraint under sqlite-vec.
+    # Single worker: each worker would hold its own in-memory BM25 index and
+    # embedding function, and write.lock already serialises cross-process
+    # writes. Not a hard constraint.
     uvicorn.run(
         create_app(allow_query_token=allow_query_token),
         host=bind_host,
@@ -500,6 +486,7 @@ def serve(
 def status() -> None:
     """Check connectivity to all configured data stores."""
     from opencrab.config import get_settings
+    from opencrab.observability.url_text import redacted_url
 
     cfg = get_settings()
     mode_label = "[bold cyan]LOCAL MODE[/bold cyan]"
@@ -514,14 +501,10 @@ def status() -> None:
     vector = _optional_store(cfg, "vector")
     docs = _optional_store(cfg, "doc")
 
-    # VECTOR_BACKEND 가 조건부 기본값(vector_backend_resolved)을 가지므로 라벨/경로도
-    # 하드코딩 대신 실제 선택된 백엔드를 반영한다.
     if cfg.vector_backend_resolved == "sqlite-vec":
-        vector_label = "Vector (sqlite-vec)"
-        vector_path = cfg.local_data_dir + "/" + cfg.vector_db_file
+        vector_label, vector_path = "Vector (sqlite-vec)", cfg.local_data_dir + "/" + cfg.vector_db_file
     else:
-        vector_label = "Vector (ChromaDB)"
-        vector_path = cfg.local_data_dir + "/chroma"
+        vector_label, vector_path = "Vector (pgvector)", redacted_url(cfg.postgres_url)
 
     store_rows: list[tuple[str, str, Any]] = [
         ("Graph (SQLite)",    cfg.local_data_dir + "/graph.db",    graph),
@@ -2268,7 +2251,7 @@ def _versions_principal():
 def _versions_write_stores():
     from opencrab.config import get_settings
     # 한 번 실행하는 CLI에는 무효화할 검색 캐시가 없다.
-    return _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True, json_errors=True)
+    return _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True)
 
 
 def _migration_failure(exc: Exception) -> None:

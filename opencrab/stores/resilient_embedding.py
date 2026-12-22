@@ -29,8 +29,7 @@ ResilientEmbeddingFunction — 다중 원격(LM Studio 등) ↔ 로컬 GGUF 자�
     시도 시간 상한). 한 번도 실패하지 않은 primary 는 예산과 무관하게 시도한다.
     예산에 걸려 건너뛴 첫 재시도 대상은 다음 호출의 첫 후보가 된다(굶김 방지).
     설계: docs/issue-581-embed-backoff.md
-  - 이름(name())은 첫 primary 와 동일 반환 → 컬렉션 재사용 보장(모든
-    엔드포인트가 동일 모델 KURE-v1 이라는 전제, name()="kure_v1").
+  - 모든 엔드포인트와 fallback 이 같은 모델(KURE-v1)을 낸다고 전제한다.
 
 대안:
   - Circuit breaker 패턴: health_ttl 대신 실패 횟수 기반.
@@ -202,10 +201,6 @@ class ResilientEmbeddingFunction:
         self._fallback_calls = 0
         self._primary_calls = 0
 
-    # ------------------------------------------------------------------
-    # ChromaDB EmbeddingFunction 프로토콜
-    # ------------------------------------------------------------------
-
     def _embed_chain(self, input: list[str]) -> tuple[list[list[float]], bool]:
         """시도 대상 primary 를 순서대로 시도 → 전부 실패/건너뜀 시 fallback.
 
@@ -312,17 +307,6 @@ class ResilientEmbeddingFunction:
         # #709: 풀링이 예외로 끝나면 이 줄에 닿지 않아 기록이 바뀌지 않는다.
         _record_backend(from_fallback)
         return out
-
-    def name(self) -> str:
-        """ChromaDB persistence 식별 이름. 첫 primary 와 동일("kure_v1") 반환.
-        모든 primary 엔드포인트가 동일 모델(KURE-v1)이라는 전제이므로 어느
-        엔드포인트를 쓰든 컬렉션 재사용이 보장된다."""
-        return self._primaries[0].name()
-
-    def embed_query(self, input: list[str]) -> list[list[float]]:
-        """ChromaDB 1.5+ 가 query 경로에서 호출하는 메서드.
-        KURE 는 쿼리/패시지 임베딩이 대칭이므로 __call__ 과 동일 처리."""
-        return self.__call__(input)
 
     # ------------------------------------------------------------------
     # 헬스 TTL 관리 (primary 별 독립)

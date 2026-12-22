@@ -107,7 +107,6 @@ def test_single_primary_backward_compat_success() -> None:
     assert result == [[1.0, 0.0]]
     assert len(primary.calls) == 1
     assert len(fallback.calls) == 0
-    assert ef.name() == "kure_v1"
 
 
 def test_single_primary_backward_compat_failure_falls_back() -> None:
@@ -221,21 +220,6 @@ def test_primary_calls_counted_and_no_fallback_on_success() -> None:
     assert ef.primary_calls == 2
     assert ef.fallback_calls == 0
     assert len(fallback.calls) == 0
-
-
-def test_name_returns_first_primary_name() -> None:
-    p1 = _MockEF("p1")
-    p2 = _MockEF("p2")
-    fallback = _MockFallback()
-    ef = ResilientEmbeddingFunction(primary=[p1, p2], fallback=fallback)
-    assert ef.name() == "kure_v1"
-
-
-def test_embed_query_delegates_to_call() -> None:
-    p1 = _MockEF("p1")
-    fallback = _MockFallback()
-    ef = ResilientEmbeddingFunction(primary=[p1], fallback=fallback)
-    assert ef.embed_query(["q"]) == [[1.0, 0.0]]
 
 
 def test_empty_input_returns_empty_without_calling_anything() -> None:

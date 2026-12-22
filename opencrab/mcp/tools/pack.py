@@ -2825,7 +2825,7 @@ def pack_diagnose_residue(pack_id: str) -> dict[str, Any]:
     documented as not-access-control) for this check.
 
     See ``opencrab.pack.diagnostics`` for the full per-axis state contract
-    (``known``/``known_at_least``/``unknown``/``not_applicable``) and the
+    (``known``/``unknown``/``not_applicable``) and the
     four-classification evidence rule.
     """
     from opencrab.auth import current_principal

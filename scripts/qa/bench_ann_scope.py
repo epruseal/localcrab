@@ -66,21 +66,21 @@ def embed(texts):
 
 
 def _where(kind, cluster):
-    from opencrab.ontology.query import _build_chroma_where
+    from opencrab.ontology.query import _build_where
 
     common = [f"sp{cluster % 6}"]
     return {
         "global": None,
-        "scope": _build_chroma_where(spaces=None, pack_ids=PACKS),
-        "scope_common": _build_chroma_where(spaces=common, pack_ids=PACKS),
-        "scope_offcluster": _build_chroma_where(spaces=[f"sp{(cluster + 1) % 6}"], pack_ids=PACKS),
-        "scope_rare": _build_chroma_where(spaces=["rare"], pack_ids=PACKS),
-        "scope_absent": _build_chroma_where(spaces=["nosuch"], pack_ids=PACKS),
-        "scope33": _build_chroma_where(spaces=common, pack_ids=PACKS[:33]),
-        "scope33_pack": _build_chroma_where(spaces=None, pack_ids=PACKS[:33]),
-        "residual_only": _build_chroma_where(spaces=common, pack_ids=None),
-        "residual_offcluster": _build_chroma_where(spaces=[f"sp{(cluster + 1) % 6}"], pack_ids=None),
-        "residual_rare": _build_chroma_where(spaces=["rare"], pack_ids=None),
+        "scope": _build_where(spaces=None, pack_ids=PACKS),
+        "scope_common": _build_where(spaces=common, pack_ids=PACKS),
+        "scope_offcluster": _build_where(spaces=[f"sp{(cluster + 1) % 6}"], pack_ids=PACKS),
+        "scope_rare": _build_where(spaces=["rare"], pack_ids=PACKS),
+        "scope_absent": _build_where(spaces=["nosuch"], pack_ids=PACKS),
+        "scope33": _build_where(spaces=common, pack_ids=PACKS[:33]),
+        "scope33_pack": _build_where(spaces=None, pack_ids=PACKS[:33]),
+        "residual_only": _build_where(spaces=common, pack_ids=None),
+        "residual_offcluster": _build_where(spaces=[f"sp{(cluster + 1) % 6}"], pack_ids=None),
+        "residual_rare": _build_where(spaces=["rare"], pack_ids=None),
     }[kind]
 
 

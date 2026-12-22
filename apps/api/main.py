@@ -377,9 +377,7 @@ def _build_context() -> ApiContext:
     settings = get_settings()
 
     # #140: build into a list so a factory raising part-way through can close
-    # what already exists. A local ChromaStore now owns an OS-level chroma.lock
-    # handle for its lifetime, so a half-built context that is simply dropped
-    # would be leaving that release to refcounting.
+    # what already exists.
     built: list[Any] = []
 
     def _make(factory: Any, *args: Any) -> Any:
@@ -395,8 +393,7 @@ def _build_context() -> ApiContext:
         # The boundary runs to the ApiContext return, not just to the last
         # factory (#140). Engine construction can raise -- an invalid tunable
         # parsed inside HybridQuery, say -- and stopping the boundary earlier
-        # left four open stores, the vector one holding chroma.lock, for the
-        # traceback to carry off.
+        # left four open stores for the traceback to carry off.
         return ApiContext(
             settings=settings,
             graph=graph,
@@ -450,8 +447,7 @@ async def lifespan(app: FastAPI) -> Any:
     refuse_stale_shared_secret_env()
     # The assignment itself is INSIDE the try, not before it. Two hazards, one
     # boundary (#140). The guard below can refuse startup, and a refusal
-    # outside the try left a fully built context -- a ChromaStore holding
-    # chroma.lock among it -- open for the life of the process. And an
+    # outside the try left a fully built context open for the life of the process. And an
     # asynchronous interrupt landing between the assignment and the try would
     # do the same. _close_context reads through getattr, so it copes with the
     # attribute never having been set.

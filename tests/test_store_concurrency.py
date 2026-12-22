@@ -7,7 +7,7 @@
 대상:
   - LocalGraphStore : 단일 sqlite3.Connection 공유 + threading.Lock(쓰기 직렬화)
   - LocalSQLDocStore: 기존 lock+WAL — 동시 읽기/쓰기 혼합 회귀
-  - ChromaStore     : Chroma 자체 스레드 안전 + reset_collection 핸들 보호
+  - SqliteVecStore  : 스레드-로컬 커넥션 + write 락 + WAL
   - 다중 스토어 fan-out : graph+doc 동시 쓰기 데드락 부재(로더/builder 패턴 대리)
 """
 
@@ -71,28 +71,6 @@ def sql_doc_store(tmp_path):
     assert s.available
     yield s
     s.close()
-
-
-@pytest.fixture
-def chroma_store(tmp_path):
-    pytest.importorskip("chromadb")
-    from _vec_helpers import MockEF
-
-    from opencrab.stores.chroma_store import ChromaStore
-
-    # EF 미주입 시 Chroma 기본 ONNX EF가 cold cache에서 79MB 모델을 다운로드해
-    # CI에서 스레드 경합/네트워크 실패를 유발하므로 MockEF를 명시 주입한다.
-    s = ChromaStore(
-        host="localhost",
-        port=8000,
-        collection_name="test_concurrency",
-        local_mode=True,
-        local_path=str(tmp_path / "chroma"),
-        embedding_function=MockEF(16),
-    )
-    if not s.available:
-        pytest.skip("ChromaDB가 이 환경에서 초기화되지 않음(임베딩 모델 미가용 등)")
-    return s
 
 
 @pytest.fixture
@@ -340,54 +318,6 @@ class TestLocalSQLDocStoreConcurrency:
 
 
 # ---------------------------------------------------------------------------
-# ChromaStore — Chroma 자체 스레드 안전 + reset_collection 핸들 보호
-# ---------------------------------------------------------------------------
-
-
-class TestChromaStoreConcurrency:
-    def test_concurrent_add(self, chroma_store):
-        """정상: 4스레드 × 10 add_texts → 에러 0, count 일치 (Chroma 스레드 안전 회귀)."""
-        N, M = 4, 10
-
-        def worker(tid: int) -> None:
-            for i in range(M):
-                chroma_store.add_texts(
-                    texts=[f"doc {tid} {i}"],
-                    metadatas=[{"tid": tid, "i": i}],
-                    ids=[f"t{tid}_{i}"],
-                )
-
-        errors = run_threads(worker, N)
-        assert errors == [], f"동시 add 에러: {errors}"
-        assert chroma_store.count() == N * M
-
-    def test_concurrent_resets_keep_store_valid(self, chroma_store):
-        """엣지(정정된 락 검증): 여러 스레드가 reset_collection 동시 호출 →
-        self._collection 핸들 교체가 직렬화되어 에러 없이 유효 상태 유지.
-
-        락이 없으면 두 스레드가 동시에 delete_collection 하여 '이미 삭제됨' 에러나
-        삭제된 컬렉션을 가리키는 손상 핸들이 남을 수 있다."""
-        chroma_store.add_texts(texts=["seed"], metadatas=[{"k": "v"}], ids=["seed"])
-
-        def worker(tid: int) -> None:
-            for _ in range(5):
-                chroma_store.reset_collection()
-
-        errors = run_threads(worker, 4)
-        assert errors == [], f"동시 reset 에러: {errors}"
-        # 리셋 후에도 스토어가 정상 동작해야 한다.
-        assert chroma_store.count() == 0
-        chroma_store.add_texts(texts=["after"], metadatas=[{"k": "v"}], ids=["after"])
-        assert chroma_store.count() == 1
-
-    def test_unavailable_raises(self, chroma_store):
-        """에러: unavailable 시 RuntimeError."""
-        chroma_store._available = False
-        with pytest.raises(RuntimeError):
-            chroma_store.add_texts(texts=["x"], metadatas=[{"k": "v"}], ids=["x"])
-
-
-# ---------------------------------------------------------------------------
 # SqliteVecStore — 스레드-로컬 커넥션 + write 락 + WAL (LocalSQLDocStore 패턴)
 # ---------------------------------------------------------------------------
 
@@ -412,7 +342,6 @@ class TestSqliteVecConcurrency:
     def test_reads_during_writes(self, sqlite_vec_store):
         """핵심(WAL): 쓰기 중에도 읽기(query/count)가 차단·손상 없이 진행된다.
 
-        Chroma 의 다중프로세스 쓰기 제약을 대체하는 SqliteVecStore 의 목표 속성 —
         라이터가 도는 중 리더는 마지막 커밋 스냅샷을 비차단으로 읽는다."""
         for i in range(10):
             sqlite_vec_store.upsert_texts(

@@ -63,8 +63,8 @@ refuses tool calls that have not started. A running call gets until
 ``MCP_HTTP_SHUTDOWN_TIMEOUT``. Then ``mcp_shutdown_scope`` stops the BM25 worker
 and closes the stores. See ``docs/issue-932-http-shutdown.md``.
 
-Run with a single uvicorn worker — the underlying chroma PersistentClient is
-single-process only.
+Run with a single uvicorn worker. Each worker would hold its own in-memory BM25
+index and embedding function.
 """
 
 from __future__ import annotations

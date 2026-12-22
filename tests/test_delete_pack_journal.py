@@ -96,6 +96,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -117,8 +118,6 @@ from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from opencrab.stores.sql_store import SQLStore
 from tests._pack_fixtures import ensure_test_user
 from tests.test_pack_load import (  # noqa: F401 -- 기존 픽스처·더블 재사용
-    _FakeChromaCollection,
-    _FakeChromaVec,
     _node,
     _NoVec,
     _write_jsonl,
@@ -262,37 +261,65 @@ def _reopen(tmp_path, pack_name: str, snapshot: dict, axis: str) -> None:
     delete_journal.save_journal(tmp_path, pack_name, journal)
 
 
-class _ChromaShapedButUnavailable:
-    """`_collection` 을 가진(chroma 모양) 벡터 스토어지만 `available=False` —
-    로컬 지적 4가 겨냥한 "연결·초기화 실패" 를 흉내낸다. `_NoVec`(그런 속성이
-    애초에 없다, 구조적 미지원)과는 다른 부류다 — 이쪽은 재시도하면 나을 수
-    있는 상태라 즉시 done으로 확정하면 안 된다."""
+class _FakeSqlVec:
+    """`sql` 모양의 벡터 저장소 대역. 메모리 SQLite 표에 `{node_id: pack_id}` 행을 담는다.
+
+    `_conn` 이 이 객체 자신이다. 벡터 표의 조회와 삭제를 차례로 기록하고,
+    `fail_selects` 에 든 순번(1부터)의 조회와 `fail_deletes` 인 동안의 삭제를 실패시킨다."""
+
+    available = True
+    _table = "vectors_kure"
+
+    def __init__(self, rows):
+        self._conn = self
+        self._db = sqlite3.connect(":memory:")
+        self._db.execute(f"CREATE TABLE {self._table} (node_id TEXT PRIMARY KEY, pack_id TEXT)")
+        self._db.executemany(f"INSERT INTO {self._table} VALUES (?, ?)", list(rows.items()))
+        self.selects: list[tuple] = []
+        self.deletes: list[tuple] = []
+        self.fail_selects: set[int] = set()
+        self.fail_deletes = False
+
+    def execute(self, sql, params=()):
+        if sql.startswith("DELETE"):
+            self.deletes.append(params)
+            if self.fail_deletes:
+                raise sqlite3.OperationalError("injected delete failure")
+        else:
+            self.selects.append(params)
+            if len(self.selects) in self.fail_selects:
+                raise sqlite3.OperationalError("injected select failure")
+        return self._db.execute(sql, params)
+
+    def commit(self):
+        self._db.commit()
+
+    def rows(self):
+        return dict(self._db.execute(f"SELECT node_id, pack_id FROM {self._table}"))
+
+
+class _ShapedButUnavailable(_FakeSqlVec):
+    """벡터 백엔드 모양은 있지만 `available=False` 인 저장소. 로컬 지적 4가 겨냥한
+    "연결·초기화 실패" 를 흉내낸다. `_NoVec`(그런 속성이 애초에 없다, 구조적
+    미지원)과는 다른 부류다 — 이쪽은 재시도하면 나을 수 있는 상태라 즉시 done으로
+    확정하면 안 된다."""
 
     available = False
 
     def __init__(self):
-        self._collection = _FakeChromaCollection({})
-
-    def delete(self, ids):  # pragma: no cover -- available=False라 호출 안 됨
-        pass
+        super().__init__({})
 
 
-class _AvailableRaisesOnSecondRead:
-    """`available` 이 두 번째 접근에서 예외를 던지는 shaped(chroma 모양)
-    벡터스토어 더블 — [리뷰 P2] `delete_pack` 이 드리프트 탐침에서 한 번,
-    `_delete_pack_vectors` 내부에서 다시 한 번 `available` 을 읽던 이중 읽기를
-    고정한다. `_collection` 속성을 둬 `_vec_shape()` 가 `"chroma"` 를 반환하게
-    한다 — 이것이 없으면 드리프트 탐침의 `and` 단락평가로 첫 읽기 자체가
-    스킵돼 구 코드에서도 헬퍼 내부가 첫 접근이 되어 이 RED가 성립하지 않는다
-    (설계검증 1라운드 DISAGREE 로 확인된 함정 — 반드시 shaped 로 잡혀야 한다).
-    수정된 코드에서는 두 번째 읽기 자체가 사라져 실제 chroma 삭제 경로까지
-    진행하므로, `_collection` 은 진짜 조회·삭제를 흉내내는 `_FakeChromaCollection`
-    이어야 한다(빈 `object()` 로는 `col.get`/`col.delete` 가 `AttributeError` 로
-    막혀 결과를 오염시킨다)."""
+class _AvailableRaisesOnSecondRead(_FakeSqlVec):
+    """`available` 이 두 번째 접근에서 예외를 던지는 더블 — [리뷰 P2] `delete_pack` 이
+    드리프트 탐침에서 한 번, `_delete_pack_vectors` 내부에서 다시 한 번 `available` 을
+    읽던 이중 읽기를 고정한다. 백엔드 모양이 있어야 한다 — 없으면 드리프트 탐침의
+    `and` 단락평가로 첫 읽기 자체가 스킵돼 구 코드에서도 헬퍼 내부가 첫 접근이 되어
+    이 RED가 성립하지 않는다(설계검증 1라운드 DISAGREE 로 확인된 함정)."""
 
     def __init__(self):
+        super().__init__({})
         self._reads = 0
-        self._collection = _FakeChromaCollection({})
 
     @property
     def available(self):
@@ -301,8 +328,25 @@ class _AvailableRaisesOnSecondRead:
             raise RuntimeError("second read of available exploded")
         return True
 
-    def delete(self, ids):  # pragma: no cover -- vec 자신이 아니라 `_collection` 이 지운다
-        pass
+
+class _AvailableCountingVec(_FakeSqlVec):
+    """`available` 을 읽을 때마다 세되 예외는 던지지 않는 더블 — [검증 라운드 M4]
+    `test_available_vectors_axis_requeries_and_reopens_on_live_drift` 는 peek 이 실제로
+    라이브 벡터를 지우는지만 보고, peek 이 `_live_vec_ids` 에 캐시한 `backend=` 를 넘겨
+    `available` 재읽기를 실제로 피하는지는 안 본다 — `_FakeSqlVec.available` 이 예외 없는
+    상수라 두 번 읽어도 관측되지 않기 때문이다. 이 더블은 그 재읽기 자체를 직접 센다
+    (예외로 터뜨리는 `_AvailableRaisesOnSecondRead` 와 달리, 두 번째 읽기가 있어도
+    `delete_pack` 자체는 끝까지 정상 진행시켜 "저널 상태는 정상인데 사실은 두 번
+    읽었다"는 조용한 회귀까지 잡는다)."""
+
+    def __init__(self, rows):
+        super().__init__(rows)
+        self.reads = 0
+
+    @property
+    def available(self):
+        self.reads += 1
+        return True
 
 
 class _ShapeProbeHostile:
@@ -321,30 +365,6 @@ class _ShapeProbeHostile:
         raise RuntimeError("shape probe hostile: _conn access failed")
 
     def delete(self, ids):  # pragma: no cover -- 갈래 판정에서 걸려 호출 안 됨
-        pass
-
-
-class _AvailableCountingChromaVec:
-    """`available` 을 읽을 때마다 세되 예외는 던지지 않는 chroma 모양 더블 —
-    [검증 라운드 M4] `test_available_vectors_axis_requeries_and_reopens_
-    on_live_drift` 는 peek 이 실제로 라이브 벡터를 지우는지만 보고, peek 이
-    `_live_vec_ids` 에 캐시한 `backend=` 를 넘겨 `available` 재읽기를
-    실제로 피하는지는 안 본다 — `_FakeChromaVec.available` 이 예외 없는
-    상수라 두 번 읽어도 관측되지 않기 때문이다. 이 더블은 그 재읽기 자체를
-    직접 센다(예외로 터뜨리는 `_AvailableRaisesOnSecondRead` 와 달리, 두
-    번째 읽기가 있어도 `delete_pack` 자체는 끝까지 정상 진행시켜 "저널
-    상태는 정상인데 사실은 두 번 읽었다"는 조용한 회귀까지 잡는다)."""
-
-    def __init__(self, rows):
-        self.reads = 0
-        self._collection = _FakeChromaCollection(rows)
-
-    @property
-    def available(self):
-        self.reads += 1
-        return True
-
-    def delete(self, ids):  # pragma: no cover -- `_collection` 이 지운다
         pass
 
 
@@ -908,39 +928,33 @@ class TestDoneFlagAloneGatesReexecution:
 # ---------------------------------------------------------------------------
 
 class TestVectorUnconfirmedNeverBecomesDone:
-    def test_pre_delete_query_unreadable_leaves_vector_axis_not_done(self, live, tmp_path, completed):
-        """G22(`test_pack_load.py`)와 같은 판독 불가 응답을 삭제 **전** 조회에
-        주입한다. 기존 계약(0건 삭제·delete 미호출)은 그대로 성립해야 하고,
-        **추가로** 저널의 vectors 축이 `done=False` 로 남아야 한다 — "카운트
-        구조적 미지원" 이 아니라 "이번 조회 실패" 이기 때문이다.
-
-        역변이: `chroma_unreadable` 신호를 무시하고 `count==0` 이면 곧바로
-        `done=True` 를 찍으면, 이 테스트의 `done is False` 단언이 잡는다(그 뒤
-        실제로 존재하는 벡터가 영원히 재시도 안 되는 것을 이 테스트가 막는다).
-        """
+    def test_failed_delete_leaves_vector_axis_not_done(self, live, tmp_path, completed):
+        """벡터 삭제문이 실패하면 저널의 vectors 축이 `done=False` 로 남고, 재개가 그
+        벡터를 실제로 지운다. 실패를 `done=True` 로 적으면 남은 벡터를 다시 시도하지
+        않는다."""
         graph, docs = live
-        vec = _FakeChromaVec({"a1": "vecpack", "a2": "vecpack"})
-        vec._collection.malformed_get_wheres = {1: {"no_ids_key": []}}
+        vec = _FakeSqlVec({"a1": "vecpack", "a2": "vecpack"})
+        vec.fail_deletes = True
 
         _register(tmp_path, "vecpack")
         _n, _c, chunk_vec_del = _delete("vecpack", graph, docs, vec, sql=_registry(tmp_path))
-        assert chunk_vec_del == 0
-        assert not vec._collection.delete_calls
+        assert chunk_vec_del is None
+        assert set(vec.rows()) == {"a1", "a2"}
 
         journal = delete_journal.load_journal(tmp_path, "vecpack")
         vaxis = journal["axes"]["vectors"]
         assert vaxis["clean"] is False
         assert vaxis["done"] is False, (
-            f"조회 실패(count=0)가 done=True로 잘못 승격됐다: {vaxis!r}"
+            f"삭제 실패가 done=True로 잘못 승격됐다: {vaxis!r}"
         )
 
-        # 복구된 뒤(malformed 없이) resume=True로 재실행하면 실제로 지워지고 done=True로 수렴한다.
-        vec2 = _FakeChromaVec({"a1": "vecpack", "a2": "vecpack"})
+        # 복구된 뒤 resume=True로 재실행하면 실제로 지워지고 done=True로 수렴한다.
+        vec2 = _FakeSqlVec({"a1": "vecpack", "a2": "vecpack"})
         _register(tmp_path, "vecpack")
         _delete("vecpack", graph, docs, vec2, resume=True, sql=_registry(tmp_path))
         assert completed["vecpack"]["axes"]["vectors"]["done"] is True
         assert delete_journal.load_journal(tmp_path, "vecpack") is None
-        assert vec2._collection.delete_calls, "복구 후 재실행에서 실제 삭제가 안 일어났다"
+        assert vec2.rows() == {}, "복구 후 재실행에서 실제 삭제가 안 일어났다"
 
     def test_structurally_unsupported_backend_is_done_immediately(self, live, tmp_path, completed):
         """대조군 — `_NoVec` 은 백엔드 모양 자체가 없다(구조적 미지원). 대기할
@@ -957,26 +971,26 @@ class TestVectorUnconfirmedNeverBecomesDone:
         assert journal["axes"]["vectors"] == {"done": True, "clean": True, "count": 0}
 
     def test_connection_failure_shaped_backend_stays_not_done(self, live, tmp_path, completed):
-        """[로컬 지적 4] `_collection` 을 가진 chroma 모양 객체지만
+        """[로컬 지적 4] 벡터 백엔드 모양이 있지만
         `available=False` 인 경우는 "구조적 미지원" 이 아니라 "연결·초기화 실패"
         다 — 재시도하면 나을 수 있으므로 즉시 done 을 확정하면 안 된다. `_NoVec`
         (백엔드 모양 자체가 없음)과 이 경우를 코드가 구분해야 한다.
 
         역변이: `available` 하나만 보고 축을 즉시 done=True 로 확정하면(백엔드
-        모양을 보지 않으면), 이 테스트가 잡는다 — chroma 모양이 있는데도
+        모양을 보지 않으면), 이 테스트가 잡는다 — 모양이 있는데도
         미지원과 똑같이 취급해 재시도 기회를 영구히 없앤 것이다.
         """
         graph, docs = live
         _seed_pack(graph, docs, tmp_path, "vecfail-pack", ["w1"])
-        vec = _ChromaShapedButUnavailable()
+        vec = _ShapedButUnavailable()
         _delete("vecfail-pack", graph, docs, vec, sql=_registry(tmp_path))
         journal = delete_journal.load_journal(tmp_path, "vecfail-pack")
         assert journal["axes"]["vectors"]["done"] is False, (
-            f"연결 실패(모양은 chroma)인데 done=True로 잘못 확정됐다: {journal['axes']['vectors']!r}"
+            f"연결 실패(모양은 있음)인데 done=True로 잘못 확정됐다: {journal['axes']['vectors']!r}"
         )
 
         # 연결이 복구된 뒤 resume=True로 재실행하면 실제로 확인되고 done=True로 수렴한다.
-        vec2 = _FakeChromaVec({"w1": "vecfail-pack"})
+        vec2 = _FakeSqlVec({"w1": "vecfail-pack"})
         _delete("vecfail-pack", graph, docs, vec2, resume=True, sql=_registry(tmp_path))
         assert completed["vecfail-pack"]["axes"]["vectors"]["done"] is True
         assert delete_journal.load_journal(tmp_path, "vecfail-pack") is None
@@ -1041,7 +1055,7 @@ class _SqlShapedButConnNone:
 
 class _AvailableRaisesAlways:
     """`available` 이 매 접근마다 예외를 던지고 모양도 없는(`_conn`/
-    `_collection`/`_engine` 어느 것도 없어 `_vec_shape` 가 `None` 을 반환하는)
+    `_engine` 어느 것도 없어 `_vec_shape` 가 `None` 을 반환하는)
     벡터스토어 더블 — [리뷰 P2-2] `available` 읽기 자체가 실패하는데 모양
     판별도 함께 실패하면(반쯤 초기화된 상태), 이를 "정상적으로 available=False
     라고 확인했다"와 뭉개 "구조적 미지원"(갈래 1, done=True 영구 확정)으로
@@ -1190,7 +1204,7 @@ class TestDoneJournalDriftRecheck:
         self, live, tmp_path, completed
     ):
         """[리뷰 지적 1+2] vectors 축이 `available=True` 백엔드로 이미
-        done=True 완료된 뒤, 같은 팩을 (모양은 chroma 지만) `available=False`
+        done=True 완료된 뒤, 같은 팩을 (모양은 있지만) `available=False`
         백엔드로 재개하면 done=True 저널을 그대로 스킵하지 않고 축을 다시
         시도해 `done=False` 로 되돌려야 한다 — "확인 불가" 상태를 "확인 완료"
         로 영원히 보고하면 안 된다.
@@ -1200,13 +1214,13 @@ class TestDoneJournalDriftRecheck:
         """
         graph, docs = live
         _seed_pack(graph, docs, tmp_path, "vecdrift-pack", ["f1"])
-        vec1 = _FakeChromaVec({"f1": "vecdrift-pack"})
+        vec1 = _FakeSqlVec({"f1": "vecdrift-pack"})
         _delete("vecdrift-pack", graph, docs, vec1, sql=_registry(tmp_path))
         journal = completed["vecdrift-pack"]
         assert journal["axes"]["vectors"]["done"] is True
         _reopen(tmp_path, "vecdrift-pack", journal, "doc_node_extra_and_sources")
 
-        vec2 = _ChromaShapedButUnavailable()
+        vec2 = _ShapedButUnavailable()
         _delete("vecdrift-pack", graph, docs, vec2, resume=True, sql=_registry(tmp_path))
         journal2 = delete_journal.load_journal(tmp_path, "vecdrift-pack")
         assert journal2["axes"]["vectors"]["done"] is False, (
@@ -1228,73 +1242,61 @@ class TestDoneJournalDriftRecheck:
         완료된 축이 재조회하지 않으면 크래시와 재개 사이에 재유입된 벡터가
         삭제를 피한다. 계약을 우선해 기대를 뒤집는다.
 
-        역변이: peek 블록 전체를 지우면(v3 로 회귀) `get_where_calls` 가
+        역변이: peek 블록 전체를 지우면(v3 로 회귀) `selects` 가
         비어 실패한다.
         """
         graph, docs = live
         _seed_pack(graph, docs, tmp_path, "vecnodrift-pack", ["g1"])
-        vec1 = _FakeChromaVec({"g1": "vecnodrift-pack"})
+        vec1 = _FakeSqlVec({"g1": "vecnodrift-pack"})
         _delete("vecnodrift-pack", graph, docs, vec1, sql=_registry(tmp_path))
         _reopen(tmp_path, "vecnodrift-pack", completed["vecnodrift-pack"], "doc_node_extra_and_sources")
 
         # 완료 이후 재유입을 흉내낸다 — 새 핸들에 같은 pack_id 로 라이브
         # 벡터가 다시 존재하는 상태를 만든다(동시 writer 나 부분 복원 등).
-        vec2 = _FakeChromaVec({"g1": "vecnodrift-pack"})  # available=True, 재유입된 내용
+        vec2 = _FakeSqlVec({"g1": "vecnodrift-pack"})  # available=True, 재유입된 내용
         _delete("vecnodrift-pack", graph, docs, vec2, resume=True, sql=_registry(tmp_path))
-        assert vec2._collection.get_where_calls, (
+        assert vec2.selects, (
             "이미 done 이고 available 인 vectors 축인데 재유입 벡터를 peek 하지 않았다"
         )
-        assert vec2._collection.delete_calls and "g1" in vec2._collection.delete_calls[0], (
-            f"재유입된 라이브 벡터 g1 을 실제로 삭제하지 않았다: {vec2._collection.delete_calls!r}"
-        )
-        # `delete_calls` 는 삭제를 시도했다는 기록일 뿐 실제 부재의 증거가
-        # 아니다(더블에는 `lossy_delete_ids` 처럼 호출은 기록되지만 상태가
-        # 안 바뀌는 결함 주입 축도 있다) — `_live_vec_ids` 로 독립 재조회해
-        # 실제로 사라졌음을 직접 확인한다(설계검증 v5 DISAGREE 반영).
+        # `_live_vec_ids` 로 독립 재조회해 실제로 사라졌음을 직접 확인한다
+        # (설계검증 v5 DISAGREE 반영).
         post = pack_load._live_vec_ids(vec2, "vecnodrift-pack")
         assert "g1" not in post, f"재유입된 벡터 g1 이 재개 뒤에도 실제로 남아 있다: {post!r}"
         assert completed["vecnodrift-pack"]["axes"]["vectors"]["done"] is True
         assert delete_journal.load_journal(tmp_path, "vecnodrift-pack") is None
 
-    def test_malformed_chroma_peek_response_is_treated_as_unconfirmed_not_empty(
+    def test_failed_peek_is_treated_as_unconfirmed_not_empty(
         self, live, tmp_path, completed
     ):
-        """[codex PR 리뷰 P1, 2026-09-07] peek 이 chroma 조회 응답을 판독할
-        수 없으면(malformed, 예: `"ids"` 키 없는 dict) 이를 "확인된 0건"과
-        뭉개면 안 된다 — #165 `_id_set()` 이 이미 세운 "판독 불가 vs 확인된
-        빈 결과" 구분을 이 새 peek 경로도 지켜야 한다.
+        """[codex PR 리뷰 P1, 2026-09-07] peek 의 조회가 실패하면 이를 "확인된
+        0건"과 뭉개면 안 된다.
 
         이미 done=True·available=True 로 완료된 vectors 축을 재개할 때,
         완료 이후 재유입된 벡터(q1)가 실제로 있는데도 peek 의 첫 조회가
-        malformed 응답을 받으면, 그것을 "재유입 없음"(확인됨)으로 오인해
-        q1 을 영원히 안 지우면 안 된다 — 확인 불가로 보고 재시도해야
-        결국 지워진다.
+        실패하면, 그것을 "재유입 없음"(확인됨)으로 오인해 q1 을 영원히 안
+        지우면 안 된다 — 확인 불가로 보고 재시도해야 결국 지워진다.
 
-        역변이: `_live_vec_ids` 의 chroma 분기에서 `strict=True` 를
-        무시하고 `got.get("ids", [])` 로 되돌리면(malformed 응답을 여전히
-        빈 리스트로 접으면) peek 이 예외 없이 `vectors_drift=False` 로
-        스킵해, 재유입된 q1 이 재개 뒤에도 실제로 살아남는다 — 이 테스트가
-        그것을 잡는다.
+        역변이: peek 의 예외 처리가 `vectors_drift=False` 로 접으면 재유입된
+        q1 이 재개 뒤에도 실제로 살아남는다 — 이 테스트가 그것을 잡는다.
         """
         graph, docs = live
         _seed_pack(graph, docs, tmp_path, "vecmalformedpeek-pack", ["q1"])
-        vec1 = _FakeChromaVec({"q1": "vecmalformedpeek-pack"})
+        vec1 = _FakeSqlVec({"q1": "vecmalformedpeek-pack"})
         _delete("vecmalformedpeek-pack", graph, docs, vec1, sql=_registry(tmp_path))
         journal = completed["vecmalformedpeek-pack"]
         assert journal["axes"]["vectors"]["done"] is True
         _reopen(tmp_path, "vecmalformedpeek-pack", journal, "doc_node_extra_and_sources")
 
         # 재유입 — 완료 이후 같은 pack_id 로 q1 이 다시 존재.
-        vec2 = _FakeChromaVec({"q1": "vecmalformedpeek-pack"})
-        # peek 의 첫 where= 조회(순번 1)만 malformed 응답("ids" 키 없음)으로
-        # 오염시킨다 — 재시도 안의 두 번째 조회(순번 2)는 정상 응답이다.
-        vec2._collection.malformed_get_wheres = {1: {}}
+        vec2 = _FakeSqlVec({"q1": "vecmalformedpeek-pack"})
+        # peek 의 첫 조회(순번 1)만 실패시킨다.
+        vec2.fail_selects = {1}
         _delete(
             "vecmalformedpeek-pack", graph, docs, vec2, resume=True, sql=_registry(tmp_path))
 
         post = pack_load._live_vec_ids(vec2, "vecmalformedpeek-pack")
         assert "q1" not in post, (
-            "peek 의 malformed 응답을 '재유입 없음'으로 오인해 재유입된 q1 "
+            "peek 의 조회 실패를 '재유입 없음'으로 오인해 재유입된 q1 "
             f"이 재개 뒤에도 실제로 남아 있다: {post!r}"
         )
         assert completed["vecmalformedpeek-pack"]["axes"]["vectors"]["done"] is True
@@ -1311,7 +1313,7 @@ class TestDoneJournalDriftRecheck:
         위 `test_available_vectors_axis_requeries_and_reopens_on_live_drift`
         는 peek 이 실제로 라이브 벡터를 지우는지만 확인하고, peek 이
         `_live_vec_ids` 를 부를 때 캐시한 `backend=` 를 실제로 쓰는지는
-        확인하지 않는다 — `_FakeChromaVec.available` 이 그냥 상수라 두 번
+        확인하지 않는다 — `_FakeSqlVec.available` 이 그냥 상수라 두 번
         읽어도 예외가 안 나 관측되지 않기 때문이다. 여기서는 `available`
         을 읽을 때마다 세는 더블로 그 재읽기 자체를 직접 잰다.
 
@@ -1322,14 +1324,14 @@ class TestDoneJournalDriftRecheck:
         """
         graph, docs = live
         _seed_pack(graph, docs, tmp_path, "vecpeekreread-pack", ["p1"])
-        vec1 = _AvailableCountingChromaVec({"p1": "vecpeekreread-pack"})
+        vec1 = _AvailableCountingVec({"p1": "vecpeekreread-pack"})
         _delete("vecpeekreread-pack", graph, docs, vec1, sql=_registry(tmp_path))
         journal = completed["vecpeekreread-pack"]
         assert journal["axes"]["vectors"]["done"] is True
         _reopen(tmp_path, "vecpeekreread-pack", journal, "doc_node_extra_and_sources")
 
         # 재유입 없음 — 완료된 팩에 남은 라이브 벡터가 없는 정상 상태.
-        vec2 = _AvailableCountingChromaVec({})
+        vec2 = _AvailableCountingVec({})
         _delete(
             "vecpeekreread-pack", graph, docs, vec2, resume=True, sql=_registry(tmp_path))
         assert vec2.reads == 1, (
@@ -1413,7 +1415,7 @@ class TestDoneJournalDriftRecheck:
         """
         graph, docs = live
         _seed_pack(graph, docs, tmp_path, "vecreadfailresume-pack", ["n1"])
-        vec1 = _FakeChromaVec({"n1": "vecreadfailresume-pack"})
+        vec1 = _FakeSqlVec({"n1": "vecreadfailresume-pack"})
         _delete("vecreadfailresume-pack", graph, docs, vec1, sql=_registry(tmp_path))
         journal = completed["vecreadfailresume-pack"]
         assert journal["axes"]["vectors"]["done"] is True
@@ -1454,7 +1456,7 @@ class TestDoneJournalDriftRecheck:
         """
         graph, docs = live
         _seed_pack(graph, docs, tmp_path, "shapehostileresume-pack", ["o1"])
-        vec1 = _FakeChromaVec({"o1": "shapehostileresume-pack"})
+        vec1 = _FakeSqlVec({"o1": "shapehostileresume-pack"})
         _delete("shapehostileresume-pack", graph, docs, vec1, sql=_registry(tmp_path))
         journal = completed["shapehostileresume-pack"]
         assert journal["axes"]["vectors"]["done"] is True
@@ -1888,13 +1890,13 @@ class TestResumeSkipDoesNotReuseCountInReturnValue:
     def test_vectors_skip_branch_does_not_reuse_prior_count_or_backend_label(
         self, live, tmp_path, capsys, completed
     ):
-        """1회차가 chroma 모양 벡터스토어로 2건을 확인·삭제해 `vectors` 축에
+        """1회차가 벡터스토어에서 2건을 확인·삭제해 `vectors` 축에
         `done=True, count=2`가 기록된다. 완료한 호출은 저널을 지우므로(#682)
         그 사본을 다른 축 하나만 미완료로 되살린다. 2회차 `resume=True`는 라이브 벡터
         재유입 여부를 peek 으로 한 번 확인하지만(#327 재리뷰 P1), 이 팩에는
         재유입이 없으므로(빈 백엔드) peek 이 드리프트를 확정하지 않고 그대로
         스킵 분기(`else: chunk_vec_del = ...`)를 탄다. peek 은 조회일 뿐
-        파괴적 호출이 아니므로 `delete_calls` 는 비어 있어야 하고, 반환값은
+        파괴적 호출이 아니므로 `deletes` 는 비어 있어야 하고, 반환값은
         `0`이어야 하며(§ docstring `int | None` 계약: `0`="이번 호출은 시도
         안 함"), 표시는 과거 백엔드를 추측하지 않는 중립 라벨("이전 완료")
         이어야 한다.
@@ -1906,11 +1908,10 @@ class TestResumeSkipDoesNotReuseCountInReturnValue:
         역변이 3(peek 의 `bool()` vs `is not None`): peek 을
         `vectors_drift = live_ids is not None` 으로 바꾸면 `set() is not
         None = True` 가 강제 드리프트를 만들어 `_delete_pack_vectors` 가
-        재진입해 `get_where_calls` 가 2회로 늘어 아래 "정확히 1회" 단언이
-        깨진다.
+        재진입해 `deletes` 단언이 깨진다.
         """
         graph, docs = live
-        vec = _FakeChromaVec({"v1": "vectorskip-pack", "v2": "vectorskip-pack"})
+        vec = _FakeSqlVec({"v1": "vectorskip-pack", "v2": "vectorskip-pack"})
 
         _register(tmp_path, "vectorskip-pack")
         _delete("vectorskip-pack", graph, docs, vec, sql=_registry(tmp_path))
@@ -1919,20 +1920,16 @@ class TestResumeSkipDoesNotReuseCountInReturnValue:
         assert journal["axes"]["vectors"] == {"done": True, "clean": True, "count": 2}
         _reopen(tmp_path, "vectorskip-pack", journal, "doc_node_extra_and_sources")
 
-        vec2 = _FakeChromaVec({})  # available=True, 열거는 되지만 결과 0건(재유입 없음)
+        vec2 = _FakeSqlVec({})  # available=True, 열거는 되지만 결과 0건(재유입 없음)
         _node_del, _chunk_sql_del, chunk_vec_del = _delete(
             "vectorskip-pack", graph, docs, vec2, resume=True, sql=_registry(tmp_path)
         )
         out = capsys.readouterr().out
 
-        assert vec2._collection.get_where_calls == [({"pack_id": "vectorskip-pack"}, None)], (
-            "재유입 존재 확인(peek)이 정확히 1회 실행되지 않았다: "
-            f"{vec2._collection.get_where_calls!r}"
+        assert vec2.selects == [("vectorskip-pack",)], (
+            f"재유입 존재 확인(peek)이 정확히 1회 실행되지 않았다: {vec2.selects!r}"
         )
-        assert not vec2._collection.delete_calls, (
-            "재유입이 없는데(빈 백엔드) 삭제를 시도했다: "
-            f"{vec2._collection.delete_calls!r}"
-        )
+        assert not vec2.deletes, f"재유입이 없는데(빈 백엔드) 삭제를 시도했다: {vec2.deletes!r}"
         assert chunk_vec_del == 0, (
             f"과거 vectors count(2)가 재개 반환값에 섞였다: chunk_vec_del={chunk_vec_del!r}"
         )

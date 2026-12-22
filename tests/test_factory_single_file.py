@@ -1058,12 +1058,8 @@ def test_single_rejects_bad_settings(tmp_path, monkeypatch, _fresh_single_regist
     rows = [
         ("pg", {"STORAGE_MODE": "pg"}, None, _FACTORY_NAMES, RuntimeError,
          "single SQLite requires STORAGE_MODE=local"),
-        ("chroma", {"VECTOR_BACKEND": "chroma"}, None, _FACTORY_NAMES, RuntimeError,
-         "single SQLite requires the sqlite-vec vector backend"),
         ("pgvector", {"VECTOR_BACKEND": "pgvector"}, None, _FACTORY_NAMES, RuntimeError,
          "single SQLite requires the sqlite-vec vector backend"),
-        ("embedding-not-openai", {"VECTOR_BACKEND": "sqlite-vec", "EMBEDDING_BACKEND": "local"}, None,
-         ("make_vector_store",), ValueError, "EMBEDDING_BACKEND=openai"),
         ("bad-vector-ann", {"VECTOR_ANN": "bogus"}, None, ("make_vector_store",), ValueError,
          "Unknown VECTOR_ANN"),
         ("relative-path", {"SINGLE_SQLITE_FILE": "single.db"}, None, _FACTORY_NAMES, RuntimeError,

@@ -2763,17 +2763,16 @@ class TestBackupIncludesVectorFile:
             migrate._backup_sqlite_files(str(env), str(backup_dir), settings)
         assert exc_info.value.code == 2
 
-    def test_non_sqlite_vec_local_backend_warns_with_path_and_still_backs_up_three_files(
+    def test_non_sqlite_vec_local_backend_warns_and_still_backs_up_three_files(
         self, env, tmp_path, monkeypatch, capsys
     ):
-        """Test 6: local chroma (VECTOR_BACKEND=chroma, is_local) is a
-        DIRECTORY (<local_data_dir>/chroma, PersistentClient), not a single
-        SQLite file -- warn with that exact path, do not abort, and the
-        three SQLite files still back up normally."""
+        """Test 6: a local deployment with VECTOR_BACKEND=pgvector keeps its
+        vectors outside the data dir -- warn, do not abort, and the three
+        SQLite files still back up normally."""
         import sqlite3
 
-        settings = self._settings(monkeypatch, VECTOR_BACKEND="chroma")
-        assert settings.vector_backend_resolved == "chroma"
+        settings = self._settings(monkeypatch, VECTOR_BACKEND="pgvector")
+        assert settings.vector_backend_resolved == "pgvector"
         assert settings.is_local
 
         conn = sqlite3.connect(str(env / "opencrab.db"))
@@ -2785,8 +2784,7 @@ class TestBackupIncludesVectorFile:
         backed_up = migrate._backup_sqlite_files(str(env), str(backup_dir), settings)
         out = capsys.readouterr().out
 
-        expected_chroma_path = str(env / "chroma")
-        assert expected_chroma_path in out
+        assert "NOT included in this backup" in out and "pgvector" in out
         assert (backup_dir / "opencrab.db").is_file()
         assert str(backup_dir / "opencrab.db") in backed_up
 

@@ -10,7 +10,7 @@ LocalCrab은 **로컬에서 실행하는 온톨로지 지식 서비스**입니�
 
 ## 핵심 기능
 
-- **로컬 우선**: Docker 불필요 — SQLite 그래프·문서·벡터(sqlite-vec) 스토어. 벡터 백엔드는 Chroma로도 전환 가능([벡터 스토어 백엔드](#벡터-스토어-백엔드-vector_backend) 참고).
+- **로컬 우선**: Docker 불필요 — SQLite 그래프·문서·벡터(sqlite-vec) 스토어를 쓴다.
 - **9-space MetaOntology 그래프**: 문법 검증 기반 노드·엣지 적재.
 - **하이브리드 검색**: 벡터(semantic) + BM25(키워드) + 그래프 이웃 탐색을 RRF로 통합.
 - **한국어 검색 품질**: OpenAI 호환 임베딩 서버(LM Studio 등) + 로컬 GGUF 폴백으로 KURE-v1 등 한국어 특화 모델 지원.
@@ -53,12 +53,12 @@ opencrab serve
 |------|--------|------------------------------|
 | 그래프 | `LocalGraphStore` (SQLite BFS) | `graph.db` |
 | 문서 | `LocalSQLDocStore` (SQLite) | `doc_store.db` |
-| 벡터 | `SqliteVecStore` (기본) / `ChromaStore` (옵션) | `vectors.db` / `chroma/` |
+| 벡터 | `SqliteVecStore` | `vectors.db` |
 | SQL | SQLStore (SQLite) | `opencrab.db` |
 
 **단일 파일 배치(선택, 기본 꺼짐):** `SINGLE_SQLITE_FILE`에 root 안 `single.db`의 절대 경로를 주면 graph, doc, vector, sql 저장소가 한 SQLite 파일을 나눠 쓴다. root에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`이 있고 `STORAGE_MODE=local`, sqlite-vec 벡터 백엔드, `LOCAL_DATA_DIR`=root가 전제다. 다섯 파일 디렉터리를 root로 바꾸는 절차와 도구는 [마이그레이션](#마이그레이션)을 본다. 지원 스키마의 단일 모드는 팩 증분 노드, 청크와 마감 삭제를 처리한다. 운영자 `delete_pack`은 콘텐츠와 등록부 및 팩 세대를 한 트랜잭션으로 삭제하며 외부 저널을 만들지 않는다. 새 사용자 삭제 도구는 추가하지 않는다. 로더는 진입과 실제 쓰기 단위에서 필요한 구성을 확인한다. 노드 빌더는 임베딩 뒤 실제 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 직접 청크는 미사용 노드 등록부와 BM25를 요구하지 않는다. 행별 소유 충돌은 해당 행을 보존하고 전체 요청 키와 고정 사유 코드로 경고한다. 설계와 지원하지 않는 기능은 [docs/issue-671-single-db-conversion.md](./docs/issue-671-single-db-conversion.md)에 있다.
 
-> 벡터 백엔드 기본값은 조건부입니다(`EMBEDDING_BACKEND`·`STORAGE_MODE`에 따라 결정). 상세: [벡터 스토어 백엔드 섹션](#벡터-스토어-백엔드-vector_backend), [벡터 백엔드 매트릭스](./docs/vector-backends.md).
+> 벡터 백엔드는 정하지 않으면 `STORAGE_MODE`를 따릅니다. 상세: [벡터 스토어 백엔드 섹션](#벡터-스토어-백엔드-vector_backend), [벡터 백엔드 매트릭스](./docs/vector-backends.md).
 
 `STORAGE_MODE=pg`로 실행하면 4스토어(graph/doc/sql/vector) 전부가 PostgreSQL 한
 서버(`POSTGRES_URL`)로 통합됩니다 — `PGGraphStore`/`PgDocStore`/`SQLStore(PG)`/
@@ -72,7 +72,7 @@ opencrab serve
 > 라이터, `pip install ".[pg]"`, [벡터 백엔드 매트릭스](./docs/vector-backends.md)의
 > pgvector 절)로 이행하세요. 기존 SQLite에서 PG로 옮기는 데이터 이관(문서, SQL, 벡터는 1:1 복사이며 재임베딩이 없다.
 > 그래프는 아직 이 스크립트로 옮기지 못한다)은 [마이그레이션](#마이그레이션)을 보세요.
-> 저장소 모드는 이 둘뿐입니다. 2.0.0에서 `docker`(Neo4j, MongoDB, Chroma HTTP)와 `kuzu` 모드를 지웠습니다.
+> 저장소 모드는 이 둘뿐입니다. 2.0.0에서 `docker`(Neo4j, MongoDB, Chroma HTTP)와 `kuzu` 모드, Chroma 벡터 백엔드(`VECTOR_BACKEND=chroma`), minilm 임베딩(`EMBEDDING_BACKEND=local`)을 지웠습니다.
 > 옛 모드의 데이터가 있으면 올리기 전에 [마이그레이션 8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로)을 보세요.
 
 아키텍처 상세는 [ARCHITECTURE.md](./docs/ARCHITECTURE.md) 참고.
@@ -157,7 +157,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 >
 > `/mcp`는 `Origin` 헤더가 있는 요청을 loopback 출처이거나 `MCP_ALLOWED_ORIGINS`에 적힌 출처일 때만 받는다. 브라우저에 직접 노출하는 배포는 `MCP_ALLOWED_ORIGINS`에 `http(s)://host[:port]` 형태 항목을 쉼표로 이어 **허용 목록을 명시**한다(경로, 쿼리, `null`, 빈 항목은 기동을 거부한다). 설정하지 않으면 loopback 출처만 통과한다. REST 앱(`apps/api`)의 CORS는 별개이며 `OPENCRAB_CORS_ORIGINS`로 정한다([기타 환경변수](#기타-환경변수)).
 
-> **uvicorn 단일 워커**로 실행된다(serve가 강제). 원래 chroma PersistentClient 단일 프로세스 제약 때문이었고, `VECTOR_BACKEND=sqlite-vec`(SQLite WAL)에서는 하드 제약이 아니나 프로세스별 in-memory BM25/임베딩 유지를 위해 1로 둔다. `/mcp` 의 POST·GET·DELETE 모두 인증을 요구한다(`/healthz` 는 예외).
+> **uvicorn 단일 워커**로 실행된다(serve가 강제). 저장소의 제약은 아니다. 프로세스마다 메모리에 두는 BM25 색인과 임베딩 모델을 하나로 유지하려고 1로 둔다. `/mcp` 의 POST·GET·DELETE 모두 인증을 요구한다(`/healthz` 는 예외).
 
 ---
 
@@ -280,15 +280,10 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 
 ## 임베딩 백엔드
 
-두 가지 임베딩 백엔드를 지원합니다.
-
-**`openai` (기본)**: OpenAI 호환 임베딩 서버(LM Studio, Ollama 등)를 primary로, 로컬 GGUF를 fallback으로 쓰는 `ResilientEmbeddingFunction` 구조입니다. KURE-v1(한국어 특화, 1024d)이 기본 모델입니다. GGUF 폴백은 KURE-v1-Q8_0(약 635MB, 품질 우선)을 자동 다운로드하며, 외부 서버 없이도 완전 로컬로 동작할 수 있습니다(`pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요). 저사양 환경은 `LOCAL_GGUF_PATH`로 Q4_K_M(438MB) 등 다른 양자화를 지정할 수 있습니다. 폴백이 적재한 모델은 마지막 사용 뒤 일정 시간(생성자 인자 `idle_unload_seconds`, 기본 120초)이 지나면 내려놓습니다(`Llama.close()` 뒤에 glibc에서는 `malloc_trim`으로 힙 반환을 시도합니다). 다음 폴백 호출이 모델을 다시 올립니다(설계: `docs/issue-508-gguf-fallback-release.md`).
-
-**`local` (롤백 옵션)**: ChromaDB 기본 EF, all-MiniLM-L6-v2 ONNX, 384d. 설정 없이 바로 동작하지만 한국어 검색 품질이 낮습니다.
+**`openai`**(유일한 값): OpenAI 호환 임베딩 서버(LM Studio, Ollama 등)를 primary로, 로컬 GGUF를 fallback으로 쓰는 `ResilientEmbeddingFunction` 구조입니다. KURE-v1(한국어 특화, 1024d)이 기본 모델입니다. GGUF 폴백은 KURE-v1-Q8_0(약 635MB, 품질 우선)을 자동 다운로드하며, 외부 서버 없이도 완전 로컬로 동작할 수 있습니다(`pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요). 저사양 환경은 `LOCAL_GGUF_PATH`로 Q4_K_M(438MB) 등 다른 양자화를 지정할 수 있습니다. 폴백이 적재한 모델은 마지막 사용 뒤 일정 시간(생성자 인자 `idle_unload_seconds`, 기본 120초)이 지나면 내려놓습니다(`Llama.close()` 뒤에 glibc에서는 `malloc_trim`으로 힙 반환을 시도합니다). 다음 폴백 호출이 모델을 다시 올립니다(설계: `docs/issue-508-gguf-fallback-release.md`).
 
 | 모델 | top-1 (5건) | MRR | 정답−무관 마진 | 건당 속도 |
 |------|-------------|-----|----------------|-----------|
-| minilm (롤백용, 384d ONNX) | 0/5 | 0.285 | −0.086 (무관 문서가 더 가까움) | ~0.25s 로컬 |
 | KURE-v1 LM Studio (기본, 1024d) | **5/5** | **1.000** | **+0.447** | ~0.06s GPU |
 | KURE-v1 로컬 GGUF (폴백, 1024d) | **5/5** | **1.000** | **+0.446** | ~1.07s CPU |
 
@@ -313,13 +308,13 @@ CPU 자원이 부족하면 한국어 경량 임베딩 [`BM-K/KoSimCSE-roberta`](
 
 | 환경변수 | 기본값 | 설명 |
 |----------|--------|------|
-| `EMBEDDING_BACKEND` | `openai` | `openai` = OpenAI 호환 서버(+GGUF 폴백), `local` = minilm(롤백) |
+| `EMBEDDING_BACKEND` | `openai` | OpenAI 호환 서버(+GGUF 폴백). 다른 값은 없다 |
 | `OPENAI_API_BASE` | `http://localhost:1234/v1` | OpenAI 호환 서버 주소. 콤마 구분으로 여러 URL 지정 시 순서대로 시도하는 체인(첫 서버 장애 → 다음 서버 → 전부 장애 시 GGUF 폴백) |
 | `OPENAI_EMBED_MODEL` | `text-embedding-kure-v1` | 서버에 로드된 모델 id |
 | `OPENAI_API_KEY` | _(없음)_ | 임베딩 서버가 인증을 요구할 때의 Bearer 토큰 (아웃바운드 자격증명) |
 | `EMBED_DIM` | `1024` | 임베딩 차원 (모델에 맞게 설정) |
 | `LOCAL_GGUF_PATH` | _(자동 다운로드)_ | 로컬 폴백 GGUF 경로 |
-| `EMBED_COLLECTION` | `opencrab_vectors_kure` | openai 백엔드 전용 Chroma 컬렉션명 |
+| `EMBED_COLLECTION` | `opencrab_vectors_kure` | pgvector 벡터 표 이름. sqlite-vec은 `VECTOR_COLLECTION`을 쓴다 |
 | `OPENAI_TIMEOUT` | `8.0` | 서버 응답 타임아웃(초) |
 
 ```bash
@@ -339,41 +334,23 @@ opencrab serve
 export OPENAI_API_BASE="http://embed-host-1:1234/v1,http://embed-host-2:1234/v1"
 ```
 
-**롤백**: `EMBEDDING_BACKEND=local` → minilm 컬렉션으로 즉시 복귀(단, `VECTOR_BACKEND=sqlite-vec`와는 조합 불가 — 아래 [벡터 스토어 백엔드](#벡터-스토어-백엔드-vector_backend) 참고).
-
-### 초기 적재 (backfill)
-
-기존에 `local`(minilm) 컬렉션으로 적재해둔 노드가 있고 `openai`(KURE)로 전환하는 경우, 기존 노드를 새 컬렉션으로 재임베딩해야 합니다.
-
-```bash
-export EMBEDDING_BACKEND=openai
-```
-
-> `backfill_kure.py`는 이 레포에 **포함되어 있지 않은 외부 운영 스크립트**입니다(`~/opencrab-dump` 쪽에서 관리, vector/doc upsert 전용). 위 환경변수를 설정한 뒤 해당 운영 스크립트를 실행해 재임베딩하세요. 상세: [docs/ingestion-via-mcp-plan.md](./docs/ingestion-via-mcp-plan.md).
-
 ## 벡터 스토어 백엔드 (`VECTOR_BACKEND`)
 
-임베딩 백엔드(`EMBEDDING_BACKEND`)와 **독립된 축**으로, 벡터를 어디에 저장·검색할지 고릅니다.
-`VECTOR_BACKEND`를 명시하지 않으면 아래 규칙으로 조건부 결정됩니다.
+벡터를 어디에 저장하고 검색할지 고릅니다. 명시하지 않으면 저장소 모드를 따릅니다.
 
-- `STORAGE_MODE=local` + `EMBEDDING_BACKEND=openai`(기본) → **`sqlite-vec`**
+- `STORAGE_MODE=local` → **`sqlite-vec`**
 - `STORAGE_MODE=pg` → **`pgvector`** (4스토어 PG 통합의 벡터 축)
-- `STORAGE_MODE=local` + `EMBEDDING_BACKEND=local`(minilm) → **`chroma`**
 - `VECTOR_BACKEND`를 명시하면 항상 그 값이 우선합니다.
-- 예외: `VECTOR_BACKEND=sqlite-vec`를 명시했는데 `EMBEDDING_BACKEND=local`이면 기동 시 `ValueError`(minilm 384d는 sqlite-vec에서 미지원).
 
 모드×옵션 조합 전체 매트릭스와 백엔드별 장단점 상세는 [벡터 스토어 백엔드 매트릭스](./docs/vector-backends.md) 참고.
 
-**`sqlite-vec` (로컬 모드 기본)**: sqlite-vec(vec0) — 벡터를 graph/doc/sql 과 **같은 SQLite WAL 규율**에 편입해
-Chroma의 "다중 프로세스 동시 쓰기 불가"(자작 flock 층)를 제거합니다. 앱이 KURE EF로 직접 임베딩 후
-`vec0` 테이블에 INSERT하므로 `EMBEDDING_BACKEND=openai`(KURE 1024d)와 함께 씁니다. 벡터 DB는
-`LOCAL_DATA_DIR/vectors.db`. 설계와 트레이드오프: `docs/vector-backends.md` sqlite-vec 절.
+**`sqlite-vec` (로컬 모드 기본)**: sqlite-vec(vec0). 벡터를 graph/doc/sql 과 **같은 SQLite WAL 규율**로
+저장합니다. 앱이 직접 임베딩한 뒤 `vec0` 테이블에 INSERT합니다. 벡터 DB는 `LOCAL_DATA_DIR/vectors.db`.
+설계와 트레이드오프: `docs/vector-backends.md` sqlite-vec 절.
 
 > 특성: pack-scoped 검색은 매우 빠르나(수 ms), 전역(pack 미지정) 검색은 기본 브루트포스라 대규모에서 느립니다.
 > 전역 고속화는 `VECTOR_ANN=binary`(binary 2단계 양자화, 기본 off) 옵트인으로 제공 —
-> 상세·마이그레이션·롤백은 [벡터 백엔드 매트릭스 §4.1](./docs/vector-backends.md) 참고. 정확도는 exact라 Chroma HNSW보다 높습니다.
-
-**`chroma` (local+minilm 조합 기본)**: ChromaDB. 로컬 모드는 PersistentClient, `STORAGE_MODE=pg`에서 명시하면 HttpClient(`CHROMA_HOST`, `CHROMA_PORT`)를 쓴다.
+> 상세·마이그레이션·롤백은 [벡터 백엔드 매트릭스 §4.1](./docs/vector-backends.md) 참고. 기본 경로는 정확 검색(exact)입니다.
 
 **`pgvector`** (`STORAGE_MODE=pg`에서 자동 선택): PostgreSQL 확장. HNSW 인덱스
 (`m=16, ef_construction=64`, 쿼리 시 `hnsw.ef_search=PG_EF_SEARCH` 기본 500)로
@@ -383,18 +360,16 @@ Chroma의 "다중 프로세스 동시 쓰기 불가"(자작 flock 층)를 제거
 
 | 환경변수 | 기본값 | 설명 |
 |----------|--------|------|
-| `VECTOR_BACKEND` | _(미설정 — 위 조건부 규칙으로 결정)_ | `chroma` \| `sqlite-vec` \| `pgvector` |
+| `VECTOR_BACKEND` | _(미설정 = 저장소 모드를 따름)_ | `sqlite-vec` \| `pgvector` |
 | `VECTOR_DB_FILE` | `vectors.db` | sqlite-vec 벡터 DB 파일명(`LOCAL_DATA_DIR` 하위) |
 | `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. 단일 모드(`SINGLE_SQLITE_FILE`)에서는 게시 DB의 vec0 표 이름이나 `EMBED_DIM`이 다르면 벡터 저장소 생성을 거부한다(`docs/vector-backends.md`) |
 | `VECTOR_ANN` | _(미설정 = off)_ | `binary` = 전역 검색과 큰 팩 범위(팩 32개 초과) 검색의 2단계 양자화 가속(sqlite-vec 전용) |
 | `VECTOR_ANN_COARSE_K` | `512` | binary 2단계 coarse 후보 수(recall 튜닝). 큰 팩 범위 검색은 범위 안에서 조건에 맞는 행 `max(이 값, 4096)`개를 후보 예산으로 쓴다 |
 | `PG_EF_SEARCH` | `500` | pgvector HNSW 쿼리 세션 파라미터(recall/속도 트레이드오프, pgvector 전용) |
 
-기존 Chroma 컬렉션을 sqlite-vec로 옮기는 절차(KURE 벡터 1:1 이관, 재임베딩 없음)는 [마이그레이션 6절](./docs/migrations.md#6-chroma에서-sqlite-vec로)에 있다.
+Chroma 컬렉션을 쓰던 배포는 올리기 전에 옛 버전의 도구로 벡터를 옮긴다. 절차는 [마이그레이션 6절](./docs/migrations.md#6-chroma에서-sqlite-vec로)에 있다.
 
-> **무중단 적재(sqlite-vec)**: chroma의 `chroma.lock(LOCK_EX)` 제약이 사라져 **적재 시 게이트웨이/서비스를 중단할 필요가 없다.** 벡터를 포함한 4스토어가 모두 SQLite WAL이라 로더/reingest 쓰기와 serve 읽기가 동시 진행되고, 라이터는 `write.lock`/SQLite `busy_timeout(5s)`로 직렬화된다. (chroma 백엔드에서는 기존대로 오프라인 `--fresh` 적재 시 중단 필요. #140 이후 로컬 chroma 를 연 프로세스를 모두 멈춰야 한다 — MCP 서버, REST 앱, 벡터를 쓰는 CLI 명령.)
-
-**롤백**: `VECTOR_BACKEND=chroma` 명시 → Chroma 스택으로 즉시 복귀(비파괴, Chroma 보존).
+> **무중단 적재(sqlite-vec)**: **적재 시 게이트웨이/서비스를 중단할 필요가 없다.** 벡터를 포함한 4스토어가 모두 SQLite WAL이라 로더/reingest 쓰기와 serve 읽기가 동시 진행되고, 라이터는 `write.lock`/SQLite `busy_timeout(5s)`로 직렬화된다.
 
 ```bash
 # STORAGE_MODE=pg — 4스토어(graph/doc/sql/vector) 전부 PostgreSQL 한 서버로 통합
@@ -418,7 +393,7 @@ opencrab serve
 | 다섯 파일에서 단일 파일로 | [5절](./docs/migrations.md#5-다섯-파일에서-단일-파일로), 실행표는 [docs/issue-671-single-db-conversion.md 8.9절](./docs/issue-671-single-db-conversion.md#89-일반화-실행표) |
 | Chroma에서 sqlite-vec로 | [6절](./docs/migrations.md#6-chroma에서-sqlite-vec로) |
 | SQLite에서 PostgreSQL로 | [7절](./docs/migrations.md#7-sqlite에서-postgresql로) |
-| 지운 백엔드(`docker`, `kuzu` 모드)에서 SQLite로 | [8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로) |
+| 지운 저장소 모드(`docker`, `kuzu`)에서 SQLite로 | [8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로) |
 | 1.4.0에서 2.0.0으로 올리기 | [14절](./docs/migrations.md#14-140에서-200으로-올리기) |
 | 판본 쓰기 켜기(단일 SQLite, 판본 이관 포함) | [11절](./docs/migrations.md#11-판본-쓰기-켜기) |
 | PostgreSQL 판본 설치와 복원 | [12절](./docs/migrations.md#12-postgresql-판본-설치와-복원), 백업은 [docs/live-backup.md](./docs/live-backup.md#postgresql-판본-저장소) |
@@ -445,15 +420,12 @@ opencrab serve
 | `POSTGRES_URL` | `postgresql://opencrab:opencrab@localhost:5432/opencrab` | PostgreSQL 접속 문자열(`STORAGE_MODE=pg`) |
 | `LOCALCRAB_ENV_FILE` | `~/.openclaw/localcrab-kure.env` | 표준 환경 파일 경로. 현재 디렉터리 `.env`가 이 파일을 덮는다 |
 | `WRITE_LOCK_TIMEOUT` | `120.0` | 이름 있는 파일 잠금(`write.lock` 포함)을 얻으려고 기다리는 상한(초). 호출자가 대기 시간을 정하지 않을 때의 기본값이다 |
-| `CHROMA_LOCK_TIMEOUT` | `30.0` | 로컬 Chroma 클라이언트를 여는 `chroma.lock` 공유 잠금의 대기 상한(초). 넘으면 거부한다 |
 | `LOG_LEVEL` | `INFO` | `opencrab serve --transport http`와 REST 앱의 로그 수준 |
 | `MCP_HTTP_HOST` | `127.0.0.1` | `serve --transport http`의 기본 바인드 주소(`--host`가 덮는다) |
 | `MCP_HTTP_PORT` | `8765` | `serve --transport http`의 기본 포트(`--port`가 덮는다) |
 | `MCP_HTTP_SHUTDOWN_TIMEOUT` | `70.0` | `serve --transport http`가 정지 신호 뒤 실행 중인 요청을 기다리는 상한(초). 그 뒤의 정리(최대 10초)와 더한 값을 서비스 관리자의 정지 시한보다 작게 둔다. [종료 순서](docs/issue-932-http-shutdown.md) |
 | `MCP_SERVER_NAME` | `opencrab` | MCP `serverInfo`에 보이는 서버 이름 |
 | `MCP_SERVER_VERSION` | `2.0.0` | MCP `serverInfo`에 보이는 서버 버전 |
-| `CHROMA_COLLECTION` | `opencrab_vectors` | `EMBEDDING_BACKEND=local`일 때 쓰는 Chroma 컬렉션 이름 |
-| `CHROMA_HOST`, `CHROMA_PORT` | `localhost`, `8000` | `STORAGE_MODE=pg`에서 `VECTOR_BACKEND=chroma`를 고를 때의 Chroma HTTP 서버 |
 | `MCP_PROTOCOL_VERSIONS` | _(비어 있음 = 내장 버전 전부)_ | `/mcp`(stdio 서버도 같다)가 받을 프로토콜 버전을 내장 집합의 부분집합으로 제한한다(쉼표 구분). 모르는 버전은 기동을 거부한다. [docs/mcp-protocol-compat.md](docs/mcp-protocol-compat.md) |
 | `MCP_ALLOWED_ORIGINS` | _(비어 있음 = loopback 출처만)_ | `/mcp` Origin 검사의 허용 목록(`http(s)://host[:port]`, 쉼표 구분). 형식이 틀리면 기동을 거부한다 |
 | `OPENCRAB_CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | REST 앱(`apps/api`)의 CORS 허용 출처(쉼표 구분). 빈 값으로 두면 교차 출처 접근을 모두 막는다(wildcard로 열리지 않는다) |
@@ -598,7 +570,7 @@ opencrab/
   schemas/        YAML 타입 스키마, 스키마 팩, 액션 스키마
   ontology/       빌더, 쿼리, identity, 정규화, 승인, ReBAC
   execution/      워크플로·승인 런타임
-  stores/         SQLite와 PostgreSQL(pgvector) 스토어, Chroma 벡터 스토어 + 임베딩 EF, 백업과 복원
+  stores/         SQLite와 PostgreSQL(pgvector) 스토어 + 임베딩 EF, 백업과 복원
   mcp/            MCP 서버 및 툴 레지스트리
   pack/           팩 빌드, 검증, 적재, 내보내기 공용 라이브러리
   billing/        과금 훅과 billing_events

@@ -557,10 +557,8 @@ def test_migrate_pack_ownership_creates_vector_store_before_write_lock(
 ) -> None:
     """항목 4 회귀 확인: 독립 검증(codex + fable verifier, 2026-09-05)이
     이전 버전에서 ``make_vector_store(settings)`` 가 ``write_lock`` 블록
-    "안"에서 호출됨을 잡았다. 로컬 chroma 백엔드에서 그 생성자는 자기
-    수명 동안 chroma.lock 을 쥐므로, 그 순서는 write.lock(바깥)/
-    chroma.lock(안쪽) 이 되어 #140/#320 이 정한 반대 순서(chroma.lock 바깥/
-    write.lock 안쪽)를 뒤집는다. 이 테스트는 두 호출을 실제 순서 그대로
+    "안"에서 호출됨을 잡았다. 저장소를 여는 시간 동안 다른 쓰기를 막지 않게
+    저장소를 먼저 만든다. 이 테스트는 두 호출을 실제 순서 그대로
     관찰해, make_vector_store 가 write_lock 진입보다 먼저 일어남을 직접
     확인한다(이전 테스트는 vector 생성 자체를 가짜로 뭉뚱그려 이 순서를
     검출하지 못했다 -- 그 공백이 이번 회귀를 놓친 근본 원인이었다)."""
@@ -611,8 +609,7 @@ def test_migrate_pack_ownership_creates_vector_store_before_write_lock(
 
     assert rc == 0
     assert order == ["make_vector_store", "write_lock_enter"], (
-        "chroma.lock(벡터 스토어 생성)이 write.lock 보다 먼저 걸려야 하는데 "
-        f"실제 호출 순서는 {order} 였다 (#140/#320 잠금 순서 위반)"
+        f"벡터 스토어 생성이 write.lock 보다 먼저여야 하는데 실제 호출 순서는 {order} 였다"
     )
 
 

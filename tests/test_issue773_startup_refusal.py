@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import subprocess
 import sys
 
@@ -30,7 +31,6 @@ def _start(entry: str, tmp_path, **extra: str) -> subprocess.CompletedProcess[st
         "PYTHONPATH": root,
         "LOCAL_DATA_DIR": str(tmp_path / "data"),
         "MCP_HTTP_PORT": "0",
-        "EMBEDDING_BACKEND": "openai",
         **extra,
     }
     (tmp_path / "home").mkdir()
@@ -49,6 +49,32 @@ def test_removed_storage_mode_stops_every_server(tmp_path, entry) -> None:
     assert "docs/migrations.md section 8" in done.stderr
     assert "hidden-pw" not in done.stdout + done.stderr
     assert list((tmp_path / "data").iterdir()) == []
+
+
+@pytest.mark.parametrize(("name", "value"), [("VECTOR_BACKEND", "chroma"), ("EMBEDDING_BACKEND", "local")])
+def test_removed_vector_setting_stops_the_server(tmp_path, name, value) -> None:
+    """네 시작 명령은 같은 Settings를 만든다. 명령마다의 전달은 위 시험이 보므로 하나만 띄운다."""
+    done = _start("stdio", tmp_path, **{name: value})
+    assert done.returncode != 0
+    assert f"{name}={value} was removed" in done.stderr
+    assert "docs/migrations.md section 6" in done.stderr
+    assert list((tmp_path / "data").iterdir()) == []
+
+
+def test_unmigrated_chroma_vectors_stop_the_server(tmp_path) -> None:
+    (tmp_path / "data" / "chroma").mkdir(parents=True)
+    old = tmp_path / "data" / "chroma" / "chroma.sqlite3"
+    conn = sqlite3.connect(old)
+    conn.execute("CREATE TABLE embeddings (id INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO embeddings VALUES (1)")
+    conn.commit()
+    conn.close()
+    before = old.read_bytes()
+    done = _start("stdio", tmp_path)
+    assert done.returncode != 0
+    assert "docs/migrations.md section 6" in " ".join(done.stderr.split())
+    assert old.read_bytes() == before
+    assert [p.name for p in old.parent.iterdir()] == ["chroma.sqlite3"]
 
 
 @pytest.mark.parametrize("entry", sorted(_ENTRIES))

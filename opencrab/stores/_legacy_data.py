@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
+from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -22,23 +25,51 @@ class UnmigratedDataError(RuntimeError):
     """데이터 폴더에 지운 백엔드의 데이터가 있고 그 자리를 이은 저장소는 비어 있다."""
 
 
-def _refusal(what: str, store: str) -> UnmigratedDataError:
+def _refusal(what: str, store: str, section: int) -> UnmigratedDataError:
     return UnmigratedDataError(
         f"LOCAL_DATA_DIR holds {what}, which this version cannot read, and the {store} store is empty. "
-        "Read docs/migrations.md section 8 before you start the service. "
+        f"Read docs/migrations.md section {section} before you start the service. "
         "To start with an empty store, rename the old file or directory first."
     )
 
 
-def refuse_unmigrated_data(settings: Settings, graph: Any) -> None:
+def _chroma_holds_vectors(directory: str) -> bool:
+    """로컬 Chroma 폴더에 벡터가 있는지 본다. 읽을 수 없으면 있다고 본다.
+
+    Chroma는 폴더를 여는 것만으로 빈 카탈로그를 만들므로 폴더의 존재로는 가릴 수 없다. ``embeddings``는
+    컬렉션마다의 레코드 표이고 추가와 삭제가 바로 반영된다(chromadb 1.5.9 실측).
+    """
+    catalog = Path(directory, "chroma.sqlite3")
+    if not os.path.lexists(catalog):
+        return False
+    try:
+        conn = sqlite3.connect(f"{catalog.absolute().as_uri()}?mode=ro", uri=True)
+        try:
+            return conn.execute("SELECT 1 FROM embeddings LIMIT 1").fetchone() is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return True
+
+
+def refuse_unmigrated_data(settings: Settings, graph: Any, open_vectors: Callable[[Settings], Any]) -> None:
     """옛 데이터가 있고 새 저장소가 비었으면 ``UnmigratedDataError``를 올린다.
 
-    연결하지 못한 저장소는 0건이 아니라 모르는 상태이므로 판정하지 않는다.
+    연결하지 못한 저장소는 0건이 아니라 모르는 상태이므로 판정하지 않는다. 벡터 저장소는 옛 Chroma
+    벡터가 있을 때만 ``open_vectors``로 잠깐 열어 센다.
     """
     # Kuzu 데이터는 드라이버 없이 읽을 수 없으므로 존재만 본다. 판에 따라 파일이거나 폴더다.
     if os.path.lexists(os.path.join(settings.local_data_dir, "graph.kuzu")):
         if graph.available and graph.count_nodes() == 0:
-            raise _refusal("a Kuzu graph (graph.kuzu)", "graph")
+            raise _refusal("a Kuzu graph (graph.kuzu)", "graph", 8)
+    if _chroma_holds_vectors(os.path.join(settings.local_data_dir, "chroma")):
+        vectors = open_vectors(settings)
+        try:
+            empty = vectors.available and vectors.count() == 0
+        finally:
+            vectors.close()
+        if empty:
+            raise _refusal("Chroma vectors (chroma/)", "vector", 6)
 
 
 def warn_unread_json_documents(settings: Settings, docs: Any) -> None:
