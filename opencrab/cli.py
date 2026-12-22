@@ -533,8 +533,18 @@ def status() -> None:
     """Check connectivity to all configured data stores."""
     from opencrab.config import get_settings
     from opencrab.observability.url_text import redacted_url
+    from opencrab.stores._legacy_data import UnmigratedDataError
+    from opencrab.stores.factory import refuse_unmigrated_setup
 
     cfg = get_settings()
+    try:
+        # 저장소를 열면 빈 파일이 생긴다. 옮기지 않은 옛 데이터가 있으면 열기 전에 이유를 보이고 끝낸다(#773).
+        refuse_unmigrated_setup(cfg)
+    except UnmigratedDataError as exc:
+        err_console.print(f"[red]{escape(str(exc))}[/red]")
+        raise SystemExit(1) from exc
+    except Exception:  # noqa: BLE001, S110 - 연결 실패는 아래 표가 UNAVAILABLE로 보인다.
+        pass
     pg_url = redacted_url(cfg.postgres_url)
     console.print(f"\n[bold cyan]STORAGE_MODE={cfg.storage_mode}[/bold cyan] - "
                   f"storage at: {escape(cfg.local_data_dir if cfg.is_local else pg_url)}\n")
