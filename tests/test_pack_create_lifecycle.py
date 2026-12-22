@@ -74,6 +74,7 @@ def _base_ctx(sql, **overrides):
         "hybrid": MagicMock(),
         "billing": MagicMock(),
     }
+    ctx["neo4j"].has_pack_rows.return_value = False
     ctx["neo4j"].get_node.return_value = None
     ctx["neo4j"].get_node_by_id.return_value = None
     ctx["neo4j"].get_nodes_by_id.return_value = []

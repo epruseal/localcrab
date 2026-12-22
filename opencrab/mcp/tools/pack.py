@@ -1780,6 +1780,7 @@ def pack_create(
             pack_id=slug,
             title=_clean_str(title),
             description=_clean_str(description or ""),
+            graph=graph,
         )
     except Exception as exc:
         # #168: str(exc) here would put backend registry text straight into
@@ -1857,8 +1858,8 @@ def pack_create(
             "A call without content on that pack gets the usual 'no content provided' error. "
             "In the other cases the server creates no pack, writes nothing, and gives the same response "
             "as a call without the flag. These cases are a pack of another owner, an unfinished pack, "
-            "a pack of another owner under deletion, an invalid pack_id, and a missing pack "
-            "with no valid content. "
+            "a pack of another owner under deletion, an id that leftover graph content still uses, "
+            "an invalid pack_id, and a missing pack with no valid content. "
             "That response is the not-found error, except for a public ready pack of another owner, "
             "which gets PACK_NOT_WRITABLE. "
             "The tool lists a node or text whose id already names a different node in node_errors. "
@@ -1885,7 +1886,8 @@ def pack_create(
                         "the call reaches the ingest. "
                         "The server creates nothing and gives the same response as without the flag for: "
                         "a pack of another owner, an unfinished pack (yours included), a pack of another owner "
-                        "under deletion, an invalid pack_id, and a missing pack with no valid content. "
+                        "under deletion, an id that leftover graph content still uses, an invalid pack_id, "
+                        "and a missing pack with no valid content. "
                         "A call without content on your ready pack gets the usual 'no content provided' error. "
                         "Valid content is a string text, or nodes or edges as lists of objects, "
                         "with at least one of them non-empty. "
@@ -2214,7 +2216,8 @@ def _create_and_ingest(
     - the content fails ``_creatable_content``;
     - the id fails the ``pack_create`` explicit-id format check;
     - the registry has a row under the id, or the registry read fails;
-    - the INSERT finds the id taken.
+    - the graph still has rows with the id as their tag (#776);
+    - the INSERT finds the id taken, by a row or by a pending delete record.
 
     So the flag never tells a caller more than the plain call does about
     another owner's pack, an unfinished pack, or a pending deletion (#143
@@ -2250,7 +2253,8 @@ def _create_and_ingest(
     ) or pack_id
     try:
         reserved = reserve_exact_pack_id(
-            ctx["sql"], subject_id, pack_id, title=new_title, description=""
+            ctx["sql"], subject_id, pack_id, title=new_title, description="",
+            graph=ctx["neo4j"],
         )
     except Exception as exc:
         # #168: the response carries the type name only; the log has the rest.

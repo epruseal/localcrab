@@ -168,6 +168,9 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/_sql_graph_base.py", "list_pack_ids"): (
         "maintenance", "set of pack ids in the graph; lists no node rows",
     ),
+    ("opencrab/stores/_sql_graph_base.py", "has_pack_rows"): (
+        "maintenance", "existence of rows with one pack tag, asked before a creation (#776); lists none",
+    ),
     ("opencrab/stores/_sql_graph_base.py", "list_packs"): (
         "maintenance", "pack sizes for content_pack_list; counts all rows the pack owns, lists none",
     ),

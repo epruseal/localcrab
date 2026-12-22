@@ -770,6 +770,22 @@ class TestScopedRelationLookup:
         assert any("MATCH (n:OpenCrabNode)" in q and "n.pack_id" in q for q in queries)
         assert any("-[r]->" in q and "r.pack_id" in q for q in queries)
 
+    @pytest.mark.parametrize(("where", "expected"), [("node", True), ("edge", True), ("none", False)])
+    def test_has_pack_rows_asks_nodes_and_edges(self, where, expected) -> None:
+        """#776: an edge tag alone makes the id taken. A number tag reads as
+        its text, so the query gets both forms."""
+        store, _driver, session = _make_connected_store()
+        session.run.side_effect = lambda cypher, **_kw: (
+            [{"pid": 5}] if where == ("edge" if "-[r]->" in cypher else "node") else [])
+
+        assert store.has_pack_rows("5") is expected
+        assert {tuple(c[1]["tags"]) for c in session.run.call_args_list} == {("5", 5)}
+
+    def test_has_pack_rows_does_not_query_for_an_empty_id(self) -> None:
+        store, _driver, session = _make_connected_store()
+        assert store.has_pack_rows("") is False
+        session.run.assert_not_called()
+
 
 class TestGraphIdentityInventoryUnavailable:
     """graph_schema_state()/iter_graph_node_identities()/

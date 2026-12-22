@@ -165,6 +165,7 @@ from opencrab.stores._graph_common import (
     _space_passes,
     _validate_search_fields,
     decode_properties,
+    pack_tag_value,
 )
 from opencrab.stores._json import dump_props
 from opencrab.stores._sql_dialect import (
@@ -3295,6 +3296,32 @@ class _SqlGraphStoreBase(abc.ABC):
                         rows.append((value,))
             out |= {str(r[0]) for r in rows if r[0]}
         return out
+
+    def has_pack_rows(self, pack_id: str) -> bool:
+        """See GraphStore.has_pack_rows. The nodes come first, because they
+        have the pack index."""
+        self._require_available()
+        if not pack_id:
+            return False
+        value = pack_tag_value(pack_id)
+        postgres = self._dialect.name == "postgres"
+        keys: list[Any] = [pack_id] if value is None or postgres else [pack_id, value]
+
+        def probe(table: str) -> bool:
+            def build(safe: bool) -> tuple[str, dict[str, Any]]:
+                where_sql, transform = self._scoped_node_where("properties", "pack_tags", safe=safe)
+                params: dict[str, Any] = {"pack_tags": transform(keys)}
+                if postgres and value is not None:
+                    # SQLite compares native values. ``->>`` gives text and
+                    # drops the type, so the value needs a jsonb comparison. It cannot
+                    # use the pack index, but few ids read as a value.
+                    where_sql = f"({where_sql} OR properties->'pack_id' = CAST(:pack_tag_value AS jsonb))"
+                    params["pack_tag_value"] = json.dumps(value)
+                return f"SELECT 1 FROM {self._table(table)} WHERE {where_sql} LIMIT 1", params  # noqa: S608
+
+            return self._fetch_one_json_safe(build) is not None
+
+        return probe("graph_nodes") or probe("graph_edges")
 
     # issue #821: the pack index that the index-only reads below rely on.
     _PACK_INDEX_NAME = "idx_nodes_pack"

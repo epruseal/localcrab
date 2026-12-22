@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from typing import Any
 
@@ -118,6 +119,33 @@ def _node_pack_id(props: dict[str, Any]) -> str | None:
     if pid:
         return str(pid)
     return None
+
+
+def pack_tag_value(pack_id: str) -> int | float | None:
+    """The stored value other than text that a read shows as ``pack_id``.
+
+    ``_node_pack_id`` returns ``str(value)``, so the number ``5`` reads as the
+    pack ``"5"``, and ``true`` reads as ``"True"``. The number ``0`` reads as
+    no pack. An existence check must find the same tags (#776).
+
+    A store must compare the value with its type. The text tag ``"1.1"`` is a
+    different pack from ``"1.10"``. Numbers compare by value, so ``5`` also
+    finds ``5.0``. The check then answers "in use" for a free id, which is the
+    safe direction, and only for a tag that is not text.
+    """
+    if pack_id == "True":
+        return True
+    try:
+        number: int | float = int(pack_id)
+        if number.bit_length() <= 63:  # no store has a wider integer type
+            return number or None
+    except ValueError:
+        pass
+    try:
+        number = float(pack_id)
+    except ValueError:
+        return None
+    return number if number and math.isfinite(number) else None
 
 
 def _node_passes(

@@ -1756,11 +1756,12 @@ def _fork_pack_inner(
         # ("노드·엣지·소스·벡터가 전부 비어 있을 것") -- the vector check
         # uses the same pack-scoped counter as §5-1 step 4 (cap=1 is
         # enough: any count other than exactly 0, or an inability to count
-        # at all, is disqualifying here).
+        # at all, is disqualifying here). ``has_pack_rows`` covers nodes and
+        # edges. The scoped edge export would miss an edge that carries the
+        # dst tag between two nodes of other packs (#776).
         dst_vector_count = _count_pack_vectors(vector, dst, 1)
         if (
-            graph.export_nodes_scoped([dst], 1)
-            or graph.export_edges_scoped([dst], 1)
+            graph.has_pack_rows(dst)
             or docs.list_sources_scoped([dst], 1)
             or dst_vector_count != 0
         ):

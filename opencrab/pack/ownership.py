@@ -27,6 +27,7 @@ pack's anchor node is in the graph".
 
 from __future__ import annotations
 
+import logging
 import re
 import secrets
 from collections.abc import Callable, Iterator
@@ -36,6 +37,8 @@ from opencrab.pack.fork_remap import NODE_ID_COLUMN_LIMIT
 
 if TYPE_CHECKING:
     from opencrab.auth import Principal
+
+logger = logging.getLogger(__name__)
 
 VISIBILITIES = ("private", "public-read", "public-fork")
 
@@ -120,6 +123,14 @@ _SELECT_DEFAULT_PACK = (
 # On a pack_id collision, create_pack retries this many random-suffixed
 # candidates before giving up (see create_pack).
 _MAX_RANDOM_ATTEMPTS = 8
+
+
+class PackDeletionPendingError(RuntimeError):
+    """A pending delete record holds this pack_id. ``_insert_pack`` raises it.
+
+    ``_claim_pack_id`` changes it into "the id is taken", so a creation call
+    does not show that a deletion exists (#776, #143 invariant 7).
+    """
 
 
 class PackNotFoundError(LookupError):
@@ -286,7 +297,7 @@ def _insert_pack(
                         (pack_id,),
                     ).fetchone()
                     if pending:
-                        raise RuntimeError("pack deletion is pending")
+                        raise PackDeletionPendingError("pack deletion is pending")
                     if incarnation is None:
                         shared_conn.execute(str(stmt), params)
                     else:
@@ -326,6 +337,7 @@ def _negotiate_pack_id(
     *,
     status: str,
     incarnation: str | None = None,
+    graph: Any = None,
 ) -> str:
     """Shared slug-collision retry for ``create_pack``/``begin_pack_creation``
     (#170) -- both need EXACTLY the same negotiation (see ``create_pack``'s
@@ -341,7 +353,7 @@ def _negotiate_pack_id(
     for candidate in _pack_id_candidates(pack_id):
         if _claim_pack_id(
             sql, candidate, owner_id, title, description, forked_from, status=status,
-            incarnation=incarnation,
+            incarnation=incarnation, graph=graph,
         ):
             return candidate
     raise RuntimeError(f"could not allocate a unique pack_id for {pack_id!r}")
@@ -358,14 +370,21 @@ def _claim_pack_id(
     status: str,
     was_absent: bool | None = None,
     incarnation: str | None = None,
+    graph: Any = None,
 ) -> bool:
     """One INSERT attempt for ``candidate``, with the unknown-outcome
-    reconciliation. True when the row landed as this owner's, False on a
-    pack_id conflict. Shared by ``_negotiate_pack_id`` (one call per
+    reconciliation. True when the row landed as this owner's, False when the
+    id is taken. Shared by ``_negotiate_pack_id`` (one call per
     candidate) and ``reserve_exact_pack_id`` (one call, no suffix).
 
     ``was_absent`` lets a caller that already read the registry pass that
     reading in. ``None`` reads it here.
+
+    A taken id is not only an id with a registry row (#776). A pending delete
+    record holds an id. Graph rows with the id as their tag hold it too, when
+    the caller gives ``graph``: without a registry row, nobody knows their
+    owner, so a new owner must not get them. A read that fails raises before
+    the INSERT, because it does not prove a free id.
     """
     if was_absent is None:
         # Evidence gathered BEFORE the attempt, because afterwards it cannot
@@ -387,12 +406,37 @@ def _claim_pack_id(
         # against one registry can still interleave here. Closing THAT would
         # need per-attempt evidence the row itself carries (a creation token
         # column), which is a schema change, not a tightening of this check.
-        was_absent = _row_absent(sql, candidate)
+        #
+        # With ``graph``, a registry read that fails raises. The rules below
+        # need to know if the row is there.
+        was_absent = _row_absent(sql, candidate) if graph is None else get_pack(sql, candidate) is None
+    # The graph read comes last. For a free id it reads the whole edge table,
+    # so an id that a row or a delete record holds must not reach it: the
+    # longer answer would tell the two apart (#776).
+    if graph is not None and not was_absent:
+        return False
+    if _deletion_pending(sql, candidate):
+        if was_absent:
+            logger.warning(
+                "pack_id %r has no registry row but a pending delete record holds it; the "
+                "creation treats it as taken.", candidate,
+            )
+        return False
+    if graph is not None and graph.has_pack_rows(candidate):
+        logger.warning(
+            "pack_id %r has no registry row but the graph has rows with this tag; the creation "
+            "treats it as taken. scripts/migrate_pack_ownership.py can register it.", candidate,
+        )
+        return False
     try:
         landed = _insert_pack(
             sql, candidate, owner_id, title, description, forked_from, status=status,
             incarnation=incarnation,
         )
+    except PackDeletionPendingError:
+        # A delete record came after the read above. The check is before the
+        # INSERT, so no row can have landed.
+        return False
     except Exception:
         # An INSERT that raises means the OUTCOME is unknown, not that no
         # row exists: a commit can succeed and its acknowledgement still
@@ -422,17 +466,20 @@ def reserve_exact_pack_id(
     pack_id: str,
     title: str | None = None,
     description: str | None = None,
+    *,
+    graph: Any,
 ) -> bool:
     """Reserve exactly ``pack_id`` for ``owner_id`` in status ``creating``.
 
     This function never negotiates a suffix. It returns True when the row
-    landed as this owner's. It returns False when the id is occupied.
+    landed as this owner's. It returns False when the id is occupied: by a
+    registry row, by a pending delete record, or by rows in ``graph`` that
+    carry the id as their tag (#776).
 
     The function reads the registry before the INSERT. If a row is present,
     or if the read fails, the function returns False and does not try the
     INSERT. Thus a caller can give the same response for an occupied id and
-    for an id of another owner, and a pending deletion that keeps its row
-    does not reach ``_insert_pack``. The same ``_write_lock()`` that guards
+    for an id of another owner. The same ``_write_lock()`` that guards
     ``_claim_pack_id`` keeps this read and the INSERT together.
     """
     if not _row_absent(sql, pack_id):
@@ -446,6 +493,7 @@ def reserve_exact_pack_id(
         None,
         status=PACK_STATUS_CREATING,
         was_absent=True,
+        graph=graph,
     )
 
 
@@ -455,6 +503,21 @@ def _pack_id_candidates(pack_id: str) -> Iterator[str]:
     yield pack_id
     for _ in range(_MAX_RANDOM_ATTEMPTS):
         yield f"{pack_id}-{secrets.token_hex(4)}"
+
+
+def _deletion_pending(sql: Any, pack_id: str) -> bool:
+    """Does a pending delete record of a single SQLite store hold this id?"""
+    shared = getattr(sql, "shared_file", None)
+    if shared is None:
+        return False
+    conn = shared.connection()
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pack_delete_operations'"
+    ).fetchone() is None:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM pack_delete_operations WHERE pack_id=? AND state='pending'", (pack_id,)
+    ).fetchone() is not None
 
 
 def _row_absent(sql: Any, pack_id: str) -> bool:
@@ -532,6 +595,7 @@ def begin_pack_creation(
     forked_from: str | None = None,
     *,
     incarnation: str | None = None,
+    graph: Any = None,
 ) -> str:
     """Reserve a pack_id in ``status='creating'`` -- the start of the
     two-phase creation lifecycle (#170, design v4 §3.2/§3.5): the slug is
@@ -556,10 +620,14 @@ def begin_pack_creation(
     the row gets this value in the same transaction as the INSERT. A fork
     names it on every later change, so it never acts on a row that another
     actor made under the same pack_id.
+
+    ``graph`` (#776): the negotiation also skips an id that graph rows still
+    carry as their tag. Without it, only the registry decides, and the caller
+    must check the content itself. ``pack.fork`` does that in its step 11.
     """
     return _negotiate_pack_id(
         sql, owner_id, pack_id, title, description, forked_from, status=PACK_STATUS_CREATING,
-        incarnation=incarnation,
+        incarnation=incarnation, graph=graph,
     )
 
 
