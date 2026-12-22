@@ -377,7 +377,7 @@ def make_vector_store(settings: Settings) -> Any:
     )
 
 
-def make_doc_store(settings: Settings) -> Any:
+def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
     """Return LocalSQLDocStore (local/kuzu), PgDocStore (pg), or MongoStore (docker).
 
     WHY LocalSQLDocStore INSTEAD OF LocalDocStore (JSON):
@@ -399,13 +399,15 @@ def make_doc_store(settings: Settings) -> Any:
         opencrab.db, so a single LOCAL_DATA_DIR backup captures all local
         state.  A fixed filename ("doc_store.db") makes the path predictable
         for operators and migration tooling.
+
+    ``create=False``는 단일 모드에서만 쓴다. 빠진 표와 색인을 만들지 않고 연다(#942).
     """
     if getattr(settings, "single_sqlite_file", ""):
         from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
         path = _single_mode_checks(settings)
         with _reserved_single_file(path) as shared:
-            return _build_on_single_file(shared, lambda: LocalSQLDocStore(path, shared=shared))
+            return _build_on_single_file(shared, lambda: LocalSQLDocStore(path, shared=shared, create=create))
     if settings.is_local:
         # LocalDocStore (JSON) → LocalSQLDocStore (SQLite).
         # See module docstring in local_sql_doc_store.py for full rationale.

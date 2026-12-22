@@ -234,6 +234,16 @@ def _bm25_backfill(env: Any, exc: BaseException) -> Result:
     return result
 
 
+def _bm25_verify(env: Any, exc: BaseException) -> Result:
+    """``bm25-index``의 다섯 명령이 함께 쓰는 오류 출력(#942)."""
+    docs = MagicMock()
+    docs.node_bm25_verify.side_effect = exc
+    env.monkeypatch.setattr(cli, "_node_index_doc_store", lambda: docs)
+    result = CliRunner().invoke(main, ["packs", "bm25-index", "verify"])
+    assert result.exit_code == 1 and '"error"' in result.output, result.output
+    return result
+
+
 def _user_add(env: Any, exc: BaseException) -> Result:
     env.monkeypatch.setattr(cli, "_require_sql", lambda: MagicMock(available=True))
     with patch("opencrab.auth.create_user", side_effect=exc):
@@ -259,6 +269,7 @@ SITES: dict[str, Callable[[Any, BaseException], Result]] = {
     "repair-anchors-builder": _repair_anchors_builder,
     "repair-anchors-write": _repair_anchors_write,
     "bm25-backfill": _bm25_backfill,
+    "bm25-verify": _bm25_verify,
     "user-add": _user_add,
     "user-disable": _user_disable,
 }
@@ -294,7 +305,7 @@ def test_control_without_redaction_shows_value(env, site):
     assert injected.secret in _flat(result.output), result.output
 
 
-JSON_SITES = {"repair-anchors-write", "bm25-backfill"}
+JSON_SITES = {"repair-anchors-write", "bm25-backfill", "bm25-verify"}
 
 
 @site_param
