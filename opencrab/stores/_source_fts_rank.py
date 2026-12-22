@@ -366,7 +366,7 @@ class _RowBuilder:
             if pack is None:
                 return  # The averages record does not count this row either.
             raise RuntimeError("source FTS docsize row missing")
-        # One call per column. A loop over the columns makes a full build a fifth slower.
+        # A full build runs this once per row. One call per column is faster than a loop.
         rowids, lengths, index, revision, source = self._append
         rowids(rowid)
         lengths(size_total(sz))
