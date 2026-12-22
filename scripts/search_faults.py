@@ -2451,8 +2451,11 @@ def _actor_search(directory: Path, args: argparse.Namespace) -> int:
                     time.sleep(args.timeout + 60)
             return done
 
-        def hold_drain(conn: Any, row_to_node: Any, max_rows: int) -> int:
-            return hold_if_due(original_drain(conn, row_to_node, max_rows))
+        def hold_drain(conn: Any, row_to_node: Any, max_rows: int, **kwargs: Any) -> int:
+            # #913: the search-time drain passes the scope keys to skip as a keyword. A
+            # wrapper that rejects it would raise inside the drain, which swallows the error
+            # and stops draining without a sign.
+            return hold_if_due(original_drain(conn, row_to_node, max_rows, **kwargs))
 
         def hold_drain_keys(conn: Any, row_to_node: Any, keys: list[tuple[str, str]]) -> int:
             # #781: the search-time drain takes the keys of the search scope first, so a

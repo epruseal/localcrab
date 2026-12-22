@@ -360,11 +360,36 @@ def _reindex_or_raise(conn, row_to_node, space, node_id, meta) -> None:
         raise ReindexError(f"reindex failed for key ({space!r}, {node_id!r}): {exc}") from exc
 
 
-def drain(conn: sqlite3.Connection, row_to_node: RowToNode, max_rows: int) -> int:
-    """Reindex up to ``max_rows`` pending keys. Returns how many were processed."""
+def drain(
+    conn: sqlite3.Connection,
+    row_to_node: RowToNode,
+    max_rows: int,
+    skip: frozenset[tuple[str, str]] = frozenset(),
+) -> int:
+    """Reindex up to ``max_rows`` pending keys in key order. Returns how many were processed.
+
+    #913: the keys in ``skip`` stay pending and do not count. The search-time drain gives
+    the scope keys that it found, so this batch takes only keys outside that set, and the
+    out-of-scope keys before them in key order cannot change how many scope keys it takes.
+    The check is a Python set lookup and binds no SQL variable.
+    """
     meta = _meta(conn)
     _require_format(meta)
-    keys = conn.execute(f"SELECT space, node_id FROM {PENDING} LIMIT ?", (max_rows,)).fetchall()
+    if skip:
+        keys: list[tuple[str, str]] = []
+        cur = conn.execute(f"SELECT space, node_id FROM {PENDING}")
+        try:
+            for space, node_id in cur:
+                if (space, node_id) in skip:
+                    continue
+                keys.append((space, node_id))
+                if len(keys) >= max_rows:
+                    break
+        finally:
+            # Close the read before the reindex writes to the same table.
+            cur.close()
+    else:
+        keys = conn.execute(f"SELECT space, node_id FROM {PENDING} LIMIT ?", (max_rows,)).fetchall()
     for space, node_id in keys:
         _reindex_or_raise(conn, row_to_node, space, node_id, meta)
     return len(keys)
