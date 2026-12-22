@@ -10,6 +10,8 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -154,13 +156,16 @@ def test_missing_source_tables_rules():
 
 def test_missing_source_tables_vector_rule():
     required = _rows(*REQUIRED_SOURCE_TABLES)
-    published = {"tables": {"vectors_kure_vector_chunks00": 1}}
+    shadows = dict.fromkeys(("vectors_kure_chunks", "vectors_kure_rowids", "vectors_kure_vector_chunks00"), 1)
+    published = {"tables": shadows}
     assert missing_source_tables(required, published) == (VECTOR_TABLE_LABEL,)
     # 이름이 다른 vec0 표가 있으면 벡터 저장소의 기존 보호가 맡는다.
     assert missing_source_tables([*required, ("other", _VEC_DDL.replace("vectors_kure", "other"))], published) == ()
     # 이름만 같은 일반 표는 벡터 표가 아니다.
     assert missing_source_tables([*required, *_rows("vectors_kure")], published) == (VECTOR_TABLE_LABEL,)
     assert missing_source_tables(required, {"tables": {}}) == ()
+    # 그림자 표 이름과 끝만 같은 일반 표가 게시 때 있었어도 벡터 유실이 아니다.
+    assert missing_source_tables(required, {"tables": {"notes_vector_chunks00": 1}}) == ()
 
 
 def test_required_tables_are_what_opening_the_stores_creates(tmp_path):
@@ -217,6 +222,69 @@ def test_every_opener_refuses_and_keeps_the_schema(tmp_path, monkeypatch, single
 
     rewind()
     _close_all(_make_four(settings))
+
+
+def test_reused_shared_file_is_checked_again(tmp_path, monkeypatch, single_registry):  # noqa: F811
+    """열린 공유 객체를 다시 쓸 때도 거부한다. 먼저 연 소유자는 그대로 쓰고, 닫으면 잠금이 풀린다."""
+    from opencrab.stores import factory
+    from opencrab.stores._single_file import SingleFileUnavailableError
+
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    settings = _single_settings(built.root)
+    rewind = _Rewind(built.root)
+    vector = _vector_table(built.root)
+    for table in (*REQUIRED_SOURCE_TABLES, "doc_source_integrity", *_DELETE_TABLES, vector):
+        rewind()
+        holder = factory.make_auth_sql_store(settings)
+        try:
+            shared = holder.shared_file
+            for open_store in _openers(settings).values():  # 정상 DB에서는 같은 객체를 다시 쓴다
+                store = open_store()
+                assert _open_entries(single_registry) == [shared]
+                if store is not None:
+                    store.close()
+            users = list(shared._users)
+            _drop(built.root, table)
+            before = _schema(built.root)
+            label = VECTOR_TABLE_LABEL if table == vector else table
+            for opener, open_store in _openers(settings).items():
+                with pytest.raises((SourceTablesMissingError, SingleFileUnavailableError)) as info:
+                    open_store()
+                assert f"lost source tables: {label}." in str(info.value), (table, opener)
+                assert shared._users == users and not shared._closed, (table, opener)
+            assert _schema(built.root) == before, table
+            assert shared.connection().execute("SELECT 1").fetchone()[0] == 1
+        finally:
+            holder.close()
+        assert _open_entries(single_registry) == [], table
+        with pytest.raises(SourceTablesMissingError):
+            factory.make_doc_store(settings)
+        assert _schema(built.root) == before, table
+    _assert_lock_free(built.root)
+
+
+def test_refused_reuse_releases_the_last_owner(tmp_path, monkeypatch, single_registry):  # noqa: F811
+    """확인하는 동안 먼저 연 소유자가 닫히면 거부하는 쪽이 공유 객체를 닫는다."""
+    from opencrab.stores import factory
+    from opencrab.stores._single_file import SharedSqliteFile
+
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    settings = _single_settings(built.root)
+    holder = factory.make_auth_sql_store(settings)
+    shared = holder.shared_file
+    _drop(built.root, "packs")
+    real = SharedSqliteFile.require_source_tables
+
+    def close_holder_first(self, conn=None):
+        holder.close()
+        assert not self._closed
+        return real(self, conn)
+
+    monkeypatch.setattr(SharedSqliteFile, "require_source_tables", close_holder_first)
+    with pytest.raises(SourceTablesMissingError, match="packs"):
+        factory.make_doc_store(settings)
+    assert shared._closed and shared._users == []
+    _assert_lock_free(built.root)
 
 
 def test_message_names_every_missing_table(tmp_path, monkeypatch):
@@ -346,6 +414,72 @@ def test_http_startup_stops(tmp_path, monkeypatch, surface):
     assert _schema(built.root) == before
 
 
+def test_http_first_tool_call_refuses_after_authentication(tmp_path, monkeypatch, single_registry):  # noqa: F811
+    """인증이 공유 객체를 연 뒤 표가 없어지면, 저장소를 처음 만드는 도구 호출이 빈 표를 만들지 않는다."""
+    from fastapi.testclient import TestClient
+
+    from opencrab.auth import issue_token
+    from opencrab.mcp import tools as tools_pkg
+    from opencrab.mcp.http_app import create_app
+    from opencrab.stores import factory
+
+    built = _authorized_root(tmp_path, monkeypatch)
+    _single_env(monkeypatch, built.root)
+    sql = factory.make_sql_store(_single_settings(built.root))
+    _, secret = issue_token(sql, built.owner, "probe")
+    sql.close()
+    monkeypatch.setattr(tools_pkg, "_context", {})
+
+    def rpc(client, method, params):
+        return client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                           headers={"Authorization": f"Bearer {secret}"})
+
+    with TestClient(create_app()) as client:
+        assert rpc(client, "tools/list", {}).status_code == 200
+        assert len(_open_entries(single_registry)) == 1  # 인증이 연 객체를 서버가 쥔다
+        _drop(built.root, "doc_nodes")
+        before = _schema(built.root)
+        body = rpc(client, "tools/call", {"name": "content_pack_list", "arguments": {}}).json()
+        assert "error" in body or body["result"].get("isError"), body
+        assert _schema(built.root) == before
+
+
+def test_first_write_refuses_a_table_lost_while_waiting(tmp_path, monkeypatch, single_registry):  # noqa: F811
+    """첫 쓰기 도구가 공유 파일을 연 채 write.lock을 기다리는 동안 표가 없어지면 만들지 않고 실패한다."""
+    from opencrab.auth import Principal, principal_scope
+    from opencrab.locking import write_lock
+    from opencrab.mcp import tools as tools_pkg
+
+    built = _authorized_root(tmp_path, monkeypatch)
+    _single_env(monkeypatch, built.root)
+    monkeypatch.setattr(tools_pkg, "_context", {})
+    outcome: list = []
+
+    def write():
+        try:
+            with principal_scope(Principal(user_id=built.owner, is_local=True, disabled=False)):
+                outcome.append(tools_pkg.dispatch_tool("ontology_add_node", {
+                    "space": "resource", "node_type": "Dataset", "node_id": "after-loss", "properties": {}}))
+        except BaseException as exc:  # noqa: BLE001
+            outcome.append(exc)
+
+    writer = threading.Thread(target=write)
+    with write_lock(str(built.root)):
+        writer.start()
+        deadline = time.monotonic() + 60
+        while not _open_entries(single_registry) and writer.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert _open_entries(single_registry), outcome
+        time.sleep(0.2)  # 첫 확인을 지나 write.lock을 기다리게 한다
+        assert writer.is_alive(), outcome
+        _drop(built.root, "doc_nodes")
+        before = _schema(built.root)
+    writer.join(90)
+    assert not writer.is_alive()
+    assert "lost source tables: doc_nodes" in str(outcome[0]), outcome
+    assert _schema(built.root) == before
+
+
 # ---------------------------------------------------------------------------
 # 백업과 복원
 # ---------------------------------------------------------------------------
@@ -359,6 +493,29 @@ def test_backup_refuses_by_default(tmp_path, monkeypatch):
     dest = tmp_path / "bk"
     with pytest.raises(BackupError, match="lost source tables: doc_nodes"):
         _backup(built, dest)
+    assert _set_dirs(dest) == [] and _staging_dirs(dest) == []
+
+
+def test_backup_refuses_a_table_lost_while_waiting(tmp_path, monkeypatch):
+    """백업이 첫 확인을 지나 write.lock을 기다리는 동안 표가 없어지면 세트를 게시하지 않는다."""
+    from opencrab import locking
+    from opencrab.stores.backup import BackupError
+
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    real = locking.write_lock
+    dropped = []
+
+    def lose_a_table_then_lock(*args, **kwargs):
+        if not dropped:
+            dropped.append(True)
+            _drop(built.root, "doc_nodes")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(locking, "write_lock", lose_a_table_then_lock)
+    dest = tmp_path / "bk"
+    with pytest.raises(BackupError, match="lost source tables: doc_nodes"):
+        _backup(built, dest)
+    assert dropped == [True]
     assert _set_dirs(dest) == [] and _staging_dirs(dest) == []
 
 

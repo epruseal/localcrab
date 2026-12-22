@@ -503,6 +503,7 @@ class SharedSqliteFile:
         self._checked = checked
         # #691: validate_binding이 끝까지 성공했을 때만 참이다. read_snapshot의 자격이다.
         self._binding_verified = False
+        self._manifest: dict[str, Any] = {}
         self._file_handle: int | None = None
         self._lifetime_lock: Any = None
         if checked:
@@ -598,10 +599,8 @@ class SharedSqliteFile:
     # ------------------------------------------------------------------
 
     def validate_binding(self, root: str, ledger_dir_fd: int, target_dir_fd: int,
-                         ledger_name: str, manifest_name: str, marker_name: str) -> tuple[str, ...]:
-        """checked 파일의 수명 잠금 안에서 세대 결속을 검사하고 없어진 원본 표의 이름을 돌려준다(#954)."""
-        from opencrab.stores._source_tables import SCHEMA_QUERY, missing_source_tables
-
+                         ledger_name: str, manifest_name: str, marker_name: str) -> None:
+        """checked 파일의 수명 잠금 안에서 세대 결속을 검사한다. 원본 표는 ``require_source_tables``가 본다."""
         self._binding_verified = False
         if not self._checked:
             raise RuntimeError("single SQLite binding requires a checked file")
@@ -632,7 +631,6 @@ class SharedSqliteFile:
             metadata = dict(zip(("root", "database", "db_uuid", "generation"), rows[0]))
             manifest = load_single_file_binding(root, self.db_path, ledger_dir_fd, target_dir_fd,
                                                 ledger_name, manifest_name, marker_name, metadata)
-            missing = missing_source_tables(conn.execute(SCHEMA_QUERY), manifest)
         finally:
             conn.close()
         root_after = os.stat(root, follow_symlinks=False)
@@ -642,8 +640,31 @@ class SharedSqliteFile:
         if (parent_after.st_dev, parent_after.st_ino) != (ledger_stat.st_dev, ledger_stat.st_ino):
             raise RuntimeError("single SQLite ledger directory changed")
         self._check_file_identity()
+        self._manifest = manifest
         self._binding_verified = True
-        return missing
+
+    def require_source_tables(self, conn: sqlite3.Connection | None = None) -> None:
+        """원본 표가 없어졌으면 ``SourceTablesMissingError``를 올린다(#954). 객체와 소유자는 바꾸지 않는다.
+
+        결속을 검증한 객체에서만 부른다. ``conn``이 없으면 새 읽기 전용 연결로 지금의 파일을 본다. 백업은 포착한
+        사본의 연결을 넘긴다.
+        """
+        from opencrab.stores._source_tables import (
+            SCHEMA_QUERY,
+            SourceTablesMissingError,
+            missing_source_tables,
+        )
+
+        if conn is None:
+            self._check_file_identity()
+            uri = Path(self.db_path).as_uri() + "?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as current:
+                self._check_file_identity()
+                self.require_source_tables(current)
+            return
+        missing = missing_source_tables(conn.execute(SCHEMA_QUERY), self._manifest)
+        if missing:
+            raise SourceTablesMissingError(missing)
 
     def read_snapshot(self, probe: Callable[[sqlite3.Connection], Any]) -> Any:
         """판정 전용 읽기 연결의 한 읽기 트랜잭션에서 ``probe(conn)``을 부르고 그 값을 돌려준다(#691).

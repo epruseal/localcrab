@@ -32,7 +32,8 @@ PUBLISHED_SOURCE_TABLES = (
 )
 
 # vec0 가상 표의 이름은 설정이 정한다. manifest에는 가상 표가 없고 그림자 표만 있으므로 이 접미사로 찾는다.
-_VEC0_SHADOW_SUFFIX = "_vector_chunks00"
+# 셋이 모두 있어야 vec0 표로 본다. 하나만 보면 이름이 비슷한 일반 표를 유실로 잘못 읽는다.
+_VEC0_SHADOW_SUFFIXES = ("_vector_chunks00", "_chunks", "_rowids")
 VECTOR_TABLE_LABEL = "vec0 vector table"
 
 SCHEMA_QUERY = "SELECT name, sql FROM main.sqlite_master WHERE type='table'"
@@ -66,6 +67,9 @@ def missing_source_tables(schema: Iterable[tuple[str, str | None]], manifest: di
     published = {ascii_identifier(name) for name in tables} if isinstance(tables, dict) else set()
     expected = (*REQUIRED_SOURCE_TABLES, *(name for name in PUBLISHED_SOURCE_TABLES if name in published))
     missing = [name for name in expected if name not in present]
-    if any(name.endswith(_VEC0_SHADOW_SUFFIX) for name in published) and not any(_is_vec0(sql) for _, sql in rows):
+    first = _VEC0_SHADOW_SUFFIXES[0]
+    bases = [name.removesuffix(first) for name in published if name.endswith(first)]
+    had_vector = any(all(base + suffix in published for suffix in _VEC0_SHADOW_SUFFIXES) for base in bases)
+    if had_vector and not any(_is_vec0(sql) for _, sql in rows):
         missing.append(VECTOR_TABLE_LABEL)
     return tuple(missing)
