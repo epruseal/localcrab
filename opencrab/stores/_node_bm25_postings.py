@@ -3,7 +3,7 @@
 ``fts5vocab instance``에는 문서로 찾아갈 길이 없다. 문서마다 읽으면 매번 색인 전체를 읽는다.
 그래서 두 방법을 둔다.
 
-- `scan_matches`: 고른 문서 전체를 색인을 한 번 훑어 대조한다.
+- `scan_matches`: 고른 문서 전체를 색인을 한 번 훑어 대조한다. 같은 훑기로 문서가 없는 자리도 볼 수 있다.
 - `postings_match`: 유효한 인증(`_fts_rowid_guard`)으로 문서마다 대조한다. 쓰기 잠금 안에서 쓴다.
   대조할 토큰이 색인 크기에 견주어 많으면 한 번 훑는 쪽이 싸므로 그때는 `scan_matches`를 쓴다.
 
@@ -28,7 +28,7 @@ from itertools import groupby
 from operator import itemgetter
 
 from opencrab.stores._fts_rowid_guard import Certificate, size_total
-from opencrab.stores._node_bm25_sqlite import FTS, STATS, VINST
+from opencrab.stores._node_bm25_sqlite import DOCS, FTS, STATS, VINST
 
 # 구문 조회는 용어마다 세그먼트별 읽기 상태를 연다. 메모리는 토큰당 20KB에서 43KB였고, 다시 쓴
 # 문서가 많은 색인에서 컸다(#924 측정).
@@ -41,16 +41,26 @@ PHRASE_MAX_TERMS = 4096
 SCANNED_PER_CHECKED = 500
 
 
-def scan_matches(conn: sqlite3.Connection, expected: Mapping[int, Sequence[str]]) -> bool:
-    """``expected``(doc_key별 토큰 열)가 색인과 모두 같은지 답한다. 색인 전체를 한 번 읽는다."""
+def scan_matches(conn: sqlite3.Connection, expected: Mapping[int, Sequence[str]], *, orphans: bool = False) -> bool:
+    """``expected``(doc_key별 토큰 열)가 색인과 모두 같은지 답한다. 색인 전체를 한 번 읽는다.
+
+    docsize 행이 없는 문서도 불일치다. 토큰 열이 같아도 다음 보호 쓰기가 거부한다. ``orphans``이면 문서가 없는
+    자리의 게시물도 불일치로 본다. 읽는 횟수는 같다(#980).
+    """
     if not expected:
         return True
+    chosen = json.dumps(sorted(expected))
+    if conn.execute(f"SELECT count(*) FROM main.{FTS}_docsize WHERE id IN (SELECT value FROM json_each(?))",
+                    (chosen,)).fetchone()[0] != len(expected):
+        return False
+    unowned = f"OR doc NOT IN (SELECT doc_key FROM main.{DOCS}) " if orphans else ""
     rows = conn.execute(
-        f"SELECT doc,offset,term FROM main.{VINST} WHERE doc IN (SELECT value FROM json_each(?)) "
-        "ORDER BY doc,offset,term", (json.dumps(sorted(expected)),))
+        f"SELECT doc,offset,term FROM main.{VINST} WHERE doc IN (SELECT value FROM json_each(?)) {unowned}"
+        "ORDER BY doc,offset,term", (chosen,))
     absent = {doc_key for doc_key, terms in expected.items() if terms}
     for doc_key, postings in groupby(rows, key=itemgetter(0)):
-        if [(offset, term) for _, offset, term in postings] != list(enumerate(expected[doc_key])):
+        if doc_key not in expected or [
+                (offset, term) for _, offset, term in postings] != list(enumerate(expected[doc_key])):
             return False
         absent.discard(doc_key)
     return not absent
@@ -64,14 +74,11 @@ def postings_match(conn: sqlite3.Connection, certificate: Certificate,
 
     인증이 보증하지 않는 손상된 문서가 있으면 어차피 훑어야 하므로 모두 한 번에 훑는다.
     """
-    certain = True
     for doc_key, terms in expected.items():
         size = conn.execute(f"SELECT sz FROM main.{FTS}_docsize WHERE id=?", (doc_key,)).fetchone()
-        if size is None or doc_key in certificate.dirty:
-            certain = False
-        elif size_total(size[0]) != len(terms):
+        if size is None or (doc_key not in certificate.dirty and size_total(size[0]) != len(terms)):
             return False
-    if not certain or _scan_is_cheaper(conn, sum(map(len, expected.values()))):
+    if not certificate.dirty.isdisjoint(expected) or _scan_is_cheaper(conn, sum(map(len, expected.values()))):
         return scan_matches(conn, expected)
     return all(_placed(conn, doc_key, terms) for doc_key, terms in expected.items())
 
