@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from opencrab.stores.local_graph_store import LocalGraphStore
+
 _CLI = [sys.executable, "-c", "from opencrab.cli import main; main()"]
 _REQUESTS = [
     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
@@ -67,12 +69,13 @@ def test_init_then_serve_works_without_a_data_folder(tmp_path, nested) -> None:
 
 
 def test_init_names_the_folder_when_a_file_takes_its_place(tmp_path) -> None:
-    taken = tmp_path / "taken"
+    # rich가 ":key:"를 이모지로 바꾸면 안내한 경로가 틀린다.
+    taken = tmp_path / "taken:key:"
     taken.write_text("keep", encoding="utf-8")
     for folder in (taken, taken / "data"):
         done = _run(tmp_path, "init", LOCAL_DATA_DIR=str(folder))
         assert done.returncode == 1
-        assert f"Cannot create the data folder {folder}: " in done.stderr
+        assert f"Cannot create the data folder {os.path.realpath(folder)}: " in done.stderr
         assert "LOCAL_DATA_DIR" in done.stderr
         assert "Traceback" not in done.stderr
         assert "Bootstrap token" not in done.stdout
@@ -89,7 +92,7 @@ def test_init_names_the_folder_when_the_parent_is_read_only(tmp_path) -> None:
     finally:
         parent.chmod(0o700)
     assert done.returncode == 1
-    assert f"Cannot create the data folder {folder}: Permission denied" in done.stderr
+    assert f"Cannot create the data folder {os.path.realpath(folder)}: Permission denied" in done.stderr
     assert not folder.exists()
 
 
@@ -101,6 +104,68 @@ def test_refused_setup_does_not_leave_a_new_folder(tmp_path, single) -> None:
     assert done.returncode != 0
     assert not folder.exists()
     assert not (tmp_path / "work" / ".env").exists()
+
+
+@pytest.mark.parametrize("with_folder", [False, True])
+def test_single_file_in_the_template_is_refused_before_the_folder(tmp_path, with_folder) -> None:
+    """init이 쓸 .env가 단일 파일을 켜면, 지금 설정에 없더라도 첫 쓰기 전에 거부한다."""
+    root = tmp_path / "root"
+    template = f"SINGLE_SQLITE_FILE={root / 'single.db'}\n"
+    if with_folder:
+        template += f"LOCAL_DATA_DIR={root}\n"
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / ".env.example").write_text(template, encoding="utf-8")
+    done = _run(tmp_path, "init")
+    assert done.returncode == 1
+    assert "init does not support SINGLE_SQLITE_FILE" in " ".join(done.stderr.split())
+    assert not root.exists()
+    assert list((tmp_path / "home").iterdir()) == []
+    assert [p.name for p in (tmp_path / "work").iterdir()] == [".env.example"]
+
+
+def test_old_data_behind_a_missing_folder_is_refused(tmp_path) -> None:
+    """"없는폴더/.."를 지나는 경로는 폴더를 만든 뒤에야 옛 데이터에 닿는다. 만들기 전에 알아낸다."""
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "graph.kuzu").write_bytes(b"kuzu")
+    done = _run(tmp_path, "init", LOCAL_DATA_DIR=str(tmp_path / "missing" / ".." / "old"))
+    assert done.returncode == 1
+    assert "docs/migrations.md section 8" in " ".join(done.stderr.split())
+    assert [p.name for p in old.iterdir()] == ["graph.kuzu"]
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.parametrize("value", ["", "  ", "a/b?c/d"], ids=["empty", "blank", "question_mark"])
+def test_a_folder_that_sqlite_would_not_use_is_refused(tmp_path, value) -> None:
+    done = _run(tmp_path, "init", LOCAL_DATA_DIR=value)
+    assert done.returncode == 1
+    assert "LOCAL_DATA_DIR must be a folder path" in " ".join(done.stderr.split())
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+def test_init_uses_the_folder_of_the_new_env_file_after_the_old_data_check(tmp_path) -> None:
+    """옮기기를 마친 폴더의 검사는 그래프를 연다. 그때 굳은 설정으로 다른 폴더에 사용자를 만들지 않는다."""
+    folder = tmp_path / "moved"
+    folder.mkdir()
+    (folder / "graph.kuzu").write_bytes(b"kuzu")
+    graph = LocalGraphStore(str(folder / "graph.db"))
+    graph.upsert_node("Entity", "n1", {"name": "n1"})
+    graph.close()
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / ".env.example").write_text(f"LOCAL_DATA_DIR={folder}\n", encoding="utf-8")
+    done = _run(tmp_path, "init")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _rows(folder, "users") == 1
+    assert list((tmp_path / "home").iterdir()) == []
+
+
+def test_postgres_mode_does_not_create_the_data_folder(tmp_path) -> None:
+    folder = tmp_path / "data"
+    done = _run(
+        tmp_path, "init", STORAGE_MODE="pg", POSTGRES_URL="postgresql://u:p@127.0.0.1:1/x", LOCAL_DATA_DIR=str(folder)
+    )
+    assert done.returncode != 0
+    assert not folder.exists()
 
 
 def test_a_read_command_does_not_create_the_data_folder(tmp_path) -> None:
