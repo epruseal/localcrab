@@ -563,18 +563,22 @@ def test_note_text_is_stored_under_the_target_pack(import_mod, tmp_path, monkeyp
     first, second = create_pack(sql, "test-user", "first"), create_pack(sql, "test-user", "second")
     sql.close()
 
-    def run(pack_id):
-        notes = [import_mod.build_note_record(vault, note)]
-        with principal_scope(Principal(user_id="test-user", is_local=True, disabled=False)):
-            return import_mod._import_vault_unlocked(vault, data, notes, pack_id=pack_id)
+    # 노드는 없고 원문 id만 다른 팩이 이미 쓴다. 노드 검사는 이 경우를 막지 못한다.
+    taken = _write_note(vault, "b.md")
+    docs = make_doc_store(settings)
+    docs.upsert_source(str(taken.resolve()), "other text", {"pack_id": second})
+    docs.close()
 
-    result = run(first)
-    assert (result["failed_notes"], result["node_write_failures"], result["edge_write_failures"]) == ([], 0, 0)
-    # 다른 팩으로 다시 가져오면 원문의 소유가 옮겨 가지 않고 그 노트가 실패로 남는다.
-    assert run(second)["notes_failed"] == 1
+    notes = [import_mod.build_note_record(vault, path) for path in (note, taken)]
+    with principal_scope(Principal(user_id="test-user", is_local=True, disabled=False)):
+        result = import_mod._import_vault_unlocked(vault, data, notes, pack_id=first)
+
+    assert [item["item"] for item in result["failed_notes"]] == ["note:b.md"]
+    assert (result["node_write_failures"], result["edge_write_failures"]) == (0, 0)
     docs = make_doc_store(settings)
     try:
         assert docs.count_sources_scoped([first]) == 1
-        assert docs.count_sources_scoped([second]) == 0
+        assert docs.get_source(str(taken.resolve()))["text"] == "other text"
+        assert docs.count_sources_scoped([second]) == 1
     finally:
         docs.close()
