@@ -228,21 +228,17 @@ def write_lock_busy_message(lock_path: str, timeout: float) -> str:
     return base + " Holder: " + ", ".join(parts) + "."
 
 
-def close_quietly(obj: object, what: str, *, log: object = None, reraise: bool = False) -> None:
+def close_quietly(obj: object, what: str, *, log: object = None) -> None:
     """Close ``obj`` if it has a ``close``, without pinning it in this frame.
 
     Exists so callers never write ``close = getattr(obj, "close", None)``
     themselves (#140). A bound method keeps its object alive, so that local
     holds the object for as long as its frame does -- and on an exception the
     traceback holds the frame. A resource meant to die before a lock is
-    released then outlives it. Here the reference dies with this frame instead,
-    and the ``finally`` clears both names even when the exception is re-raised,
-    so this helper's own frame never becomes the new anchor.
+    released then outlives it. Here the reference dies with this frame instead.
 
-    ``reraise`` selects the caller's error contract, which is not uniform:
-    the migration scripts swallow a failing close and carry on, while a caller
-    that asked for the close is entitled to learn it failed. ``log`` takes a logger; without one the
-    message goes to this module's logger.
+    A failing close is logged and swallowed. ``log`` takes a logger; without one
+    the message goes to this module's logger.
     """
     if obj is None:
         return
@@ -251,9 +247,7 @@ def close_quietly(obj: object, what: str, *, log: object = None, reraise: bool =
         return
     try:
         close()
-    except Exception as exc:  # noqa: BLE001 - the policy is the caller's
-        if reraise:
-            raise
+    except Exception as exc:  # noqa: BLE001
         (log or logger).warning("%s close failed: %s", what, exc)
     finally:
         close = None

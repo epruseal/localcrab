@@ -6,6 +6,8 @@ STORAGE_MODE value, and that Settings.is_local behaves correctly.
 
 from __future__ import annotations
 
+import os
+import shutil
 import sqlite3
 
 import pytest
@@ -225,16 +227,34 @@ def _chroma_catalog(tmp_path, rows: int):
     return folder
 
 
-@pytest.mark.parametrize("readable", [True, False])
-def test_chroma_vectors_with_an_empty_vector_store_refuse_to_start(tmp_path, readable) -> None:
+@pytest.mark.parametrize("shape", ["rows", "garbage", "closed_folder", "dangling_link", "wal_mode"])
+def test_chroma_vectors_with_an_empty_vector_store_refuse_to_start(tmp_path, shape) -> None:
+    """읽을 수 없는 폴더는 벡터가 없는 폴더가 아니다. 거부는 옛 폴더에도 새 파일을 남기지 않는다."""
     from opencrab.stores._legacy_data import UnmigratedDataError
     from opencrab.stores.factory import make_graph_store
 
     old = _chroma_catalog(tmp_path, rows=1)
-    if not readable:
+    if shape == "garbage":
         (old / "chroma.sqlite3").write_bytes(b"not a database, so its rows are unknown")
-    with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 6"):
-        make_graph_store(_local_settings(tmp_path))
+    elif shape == "closed_folder":
+        if os.geteuid() == 0:
+            pytest.skip("root ignores directory permissions")
+        old.chmod(0)
+    elif shape == "dangling_link":
+        shutil.rmtree(old)
+        old.symlink_to(tmp_path / "not-mounted")
+    elif shape == "wal_mode":
+        conn = sqlite3.connect(old / "chroma.sqlite3")
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        conn.close()
+    before = sorted(tmp_path.rglob("*"))
+    try:
+        with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 6"):
+            make_graph_store(_local_settings(tmp_path))
+        assert sorted(tmp_path.rglob("*")) == before
+    finally:
+        if shape == "closed_folder":
+            old.chmod(0o700)
     old.rename(tmp_path / "chroma.old")
     store = make_graph_store(_local_settings(tmp_path))
     try:
@@ -281,6 +301,7 @@ def test_chroma_vectors_with_an_empty_pgvector_table_refuse_to_start(tmp_path, m
     settings = Settings(LOCAL_DATA_DIR=str(tmp_path), VECTOR_BACKEND="pgvector", POSTGRES_URL=_UNREACHABLE_PG_URL)
     with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 6"):
         factory.make_graph_store(settings)
+    assert [p.name for p in tmp_path.iterdir()] == ["chroma"]
     vectors.rows = 1
     factory.make_graph_store(settings).close()
     assert vectors.closed == 2
@@ -302,14 +323,19 @@ def test_chroma_folder_without_vectors_starts(tmp_path, shape) -> None:
         store.close()
 
 
-def test_chroma_vectors_next_to_a_filled_vector_store_start(tmp_path, mock_embedding) -> None:
+@pytest.mark.parametrize("renamed", [False, True], ids=["same_name", "other_case"])
+def test_chroma_vectors_next_to_a_filled_vector_store_start(tmp_path, mock_embedding, renamed) -> None:
+    """SQLite는 표 이름의 대소문자를 가리지 않으므로 철자만 바꾼 설정도 같은 벡터를 읽는다."""
     from opencrab.stores.factory import make_graph_store, make_vector_store
 
     vectors = make_vector_store(_local_settings(tmp_path))
     vectors.upsert_texts(texts=["moved"], metadatas=[{"pack_id": "p"}], ids=["v0"])
     vectors.close()
     _chroma_catalog(tmp_path, rows=1)
-    store = make_graph_store(_local_settings(tmp_path))
+    settings = _local_settings(tmp_path)
+    if renamed:
+        settings.vector_collection = settings.vector_collection.upper()
+    store = make_graph_store(settings)
     try:
         assert store.available
     finally:

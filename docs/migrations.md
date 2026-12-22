@@ -148,7 +148,7 @@ opencrab --version
 
 2.0.0부터 Chroma 벡터 백엔드는 없다. `VECTOR_BACKEND=chroma`나 `EMBEDDING_BACKEND=local`로 시작하면 설정 오류로 거부된다. **설정값만 바꾸면 옛 벡터는 옮겨지지 않는다.** 이관 도구도 저장소에서 빠졌으므로 2.0.0으로 올리기 전의 코드로 옮긴다. 도구는 재임베딩하지 않고 저장된 벡터를 그대로 복사한다. Chroma 쪽은 읽기만 하고 `vectors.db`만 쓴다.
 
-`EMBEDDING_BACKEND=local`로 만든 벡터는 384차원(minilm)이라 이 절차로 옮기지 못한다. 2.0.0으로 올린 뒤 원본 자료를 다시 적재해 새로 임베딩한다.
+`EMBEDDING_BACKEND=local`로 만든 벡터는 384차원(minilm)이라 이 절차로 옮기지 못한다. 2.0.0으로 올린 뒤 원본 자료를 다시 적재해 새로 임베딩한다. 벡터 저장소가 비어 있는 동안 시작 검사가 거부하므로 `chroma`의 이름을 먼저 바꾼다.
 
 - 사전 조건: 로컬 Chroma(`<LOCAL_DATA_DIR>/chroma`)가 있다. 백업이 있다. 대상 `vectors.db`가 없거나 비어 있다(비어 있지 않으면 `--force` 없이는 거부한다). 임베딩 차원이 `EMBED_DIM`과 같다.
 - 정지 범위: 로컬 Chroma를 연 프로세스를 모두 멈춘다(MCP 서버, REST 앱, 벡터를 쓰는 CLI 명령). 스크립트는 `chroma.lock`을 쥔다.
