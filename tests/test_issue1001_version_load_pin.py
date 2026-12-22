@@ -227,14 +227,15 @@ def test_ingest_keeps_the_rest_of_the_files_out_of_the_new_pack(single, monkeypa
         assert len(stored) == 3
 
 
-@pytest.mark.parametrize("change", [False, True])
-def test_extract_keeps_the_rest_of_the_files_out_of_the_new_pack(single, monkeypatch, tmp_path, change):
+@pytest.mark.parametrize("during", [None, 0, 1])
+def test_extract_keeps_the_rest_of_the_files_out_of_the_new_pack(single, monkeypatch, tmp_path, during):
+    """The pack is made again while the extraction of file number ``during`` runs."""
     from opencrab.ontology.extractor import ExtractedEdge, ExtractedNode, ExtractionResult
 
     seen: list[str] = []
 
     def extract(path):
-        if change and len(seen) == 1:
+        if len(seen) == during:
             remake(single)
         seen.append(path.stem)
         ends = [f"{path.stem}{i}" for i in (1, 2)]
@@ -252,8 +253,8 @@ def test_extract_keeps_the_rest_of_the_files_out_of_the_new_pack(single, monkeyp
     got = command(single, monkeypatch, tmp_path / "in", "extract", "--api-key", "test-key")
     stored = single.names("SELECT node_id FROM graph_nodes WHERE node_type = 'Document'")
     links = single.names("SELECT from_id FROM graph_edges")
-    if change:
-        assert got.exit_code != 0 and got.output.count("was deleted and made again") == 2, got.output
+    if during is not None:
+        assert got.exit_code != 0 and got.output.count("was deleted and made again") == 3 - during, got.output
         assert (stored, links) == (set(), set()), got.output
     else:
         assert got.exit_code == 0, got.output
