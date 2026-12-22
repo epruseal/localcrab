@@ -22,6 +22,7 @@ from opencrab.stores import _fts_rowid_guard as guard
 from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.factory import make_doc_store
+from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests.test_factory_single_file import _authorized_root, _single_env
 from tests.test_factory_single_file import _fresh_single_registry as _fresh_single_registry  # noqa: F401
 from tests.test_pack_move import _apply, _plan
@@ -492,6 +493,36 @@ def test_index_commands_close_their_store(path, tmp_path, monkeypatch, single, a
     for _ in range(2):
         assert _run("packs", "bm25-index", *args).exit_code == code
     assert opened() == before
+
+
+@pytest.mark.parametrize(("args", "method"), [(["backfill"], "node_bm25_backfill_step"), (["drop", "--yes"], "node_bm25_drop"),
+                                              (["verify"], "node_bm25_verify")])
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_index_commands_close_after_a_failed_step(tmp_path, monkeypatch, args, method, close_fails):
+    """저장소를 연 뒤 실패해도 닫는다. 닫기가 실패해도 JSON 오류와 종료 코드는 그대로다(#978)."""
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
+    get_settings.cache_clear()
+    closed, original = [], LocalSQLDocStore.close
+
+    def fail(self, *_, **__):
+        raise RuntimeError("step failed")
+
+    def close(self):
+        original(self)
+        closed.append(self)
+        if close_fails:
+            raise RuntimeError("close failed")
+
+    monkeypatch.setattr(LocalSQLDocStore, method, fail)
+    monkeypatch.setattr(LocalSQLDocStore, "close", close)
+    try:
+        result = _run("packs", "bm25-index", *args)
+    finally:
+        get_settings.cache_clear()
+    assert result.exit_code == 1 and "step failed" in json.loads(result.stdout)["error"]
+    assert len(closed) == 1 and "close failed" not in result.stdout
 
 
 @pytest.mark.parametrize("command", ["status", "verify"])

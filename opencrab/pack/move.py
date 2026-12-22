@@ -597,10 +597,15 @@ class MoveNodes:
             raise MoveConflictError("mixed_batch")
         return states
 
-    def _check_locked(self, conn, *args, **kwargs):
-        """쓰기 잠금 안의 `_check`. 인증은 부를 때마다 지금 색인에서 얻는다. 없으면 색인을 한 번 읽어 만든다."""
-        certificate = _fts_rowid_guard.acquire(conn, bm25.FTS, f"main.{bm25.VINST}")
-        return self._check(conn, *args, certificate=certificate, **kwargs)
+    def _check_locked(self, conn, plan, *args, **kwargs):
+        """쓰기 잠금 안의 `_check`. 인증은 부를 때마다 지금 색인에서 얻는다. 없으면 색인을 한 번 읽어 만든다.
+
+        원장에 문서가 없으면 색인을 건드리지 않으므로 인증도 만들지 않는다(#980).
+        """
+        certificate = None
+        if any(entry["table"] == "doc_nodes" for entry in plan["entries"]):
+            certificate = _fts_rowid_guard.acquire(conn, bm25.FTS, f"main.{bm25.VINST}")
+        return self._check(conn, plan, *args, certificate=certificate, **kwargs)
 
     def _write(self, conn, item, reverse):
         table = item["table"]

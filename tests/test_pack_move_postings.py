@@ -280,23 +280,31 @@ def test_a_lost_docsize_row_is_refused_before_any_write(env, path, mode):
     assert run()["verified"] and env.docs.node_bm25_verify()["ok"]
 
 
+@pytest.mark.parametrize("certified", [True, False])
 @pytest.mark.parametrize("mode", ["apply", "resume", "reverse"])
-def test_a_move_without_documents_does_not_read_the_vocabulary(env, tmp_path, mode):
+def test_a_move_without_documents_does_not_read_the_vocabulary(env, mode, certified):
     """그래프에만 있는 노드의 이동은 색인을 건드리지 않으므로 색인의 손상과 무관하게 끝난다."""
     with env.shared.unit_of_work() as conn:
         conn.execute("INSERT INTO graph_nodes(node_id,node_type,space_id,properties) VALUES "
                      "('g','Document','resource','{\"id\":\"g\",\"pack_id\":\"alpha\"}')")
         conn.execute(f"INSERT INTO {bm25.FTS}(rowid,tokens) VALUES (999,'stray')")
-        guard.acquire(conn, bm25.FTS, f"main.{bm25.VINST}")
+
+    def prepare():
+        with env.shared.unit_of_work() as conn:
+            guard.acquire(conn, bm25.FTS, f"main.{bm25.VINST}")
+            if not certified:
+                conn.execute(f"DELETE FROM {bm25.FTS}_data WHERE id=?", (guard._MARK_ID,))
+            assert (guard.load(conn, bm25.FTS) is not None) is certified
+
     any_read = re.compile(rf"FROM\s+(?:main\.)?{bm25.VINST}\b(?!\s+WHERE term=)", re.IGNORECASE)
     plan = env.mover.plan("alpha", "destination-long", node_ids=["g"], batch_rows=1)
+    applied = _apply(env, plan) if mode != "apply" else None
+    prepare()
     seen = []
     env.conn.set_trace_callback(seen.append)
     try:
-        result = _apply(env, plan)
-        if mode != "apply":
-            result = env.mover.resume(env.manifest, backup_to=env.backup, manifest_sha256=result["manifest_sha256"],
-                                      reverse=mode == "reverse")
+        result = _apply(env, plan) if applied is None else env.mover.resume(
+            env.manifest, backup_to=env.backup, manifest_sha256=applied["manifest_sha256"], reverse=mode == "reverse")
     finally:
         env.conn.set_trace_callback(None)
     assert result["verified"] and not [sql for sql in seen if any_read.search(sql)]
