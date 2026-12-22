@@ -2267,6 +2267,36 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
         raise SystemExit(3)
 
 
+@packs.command("audit")
+@click.argument("pack_id", required=False)
+@click.option("--all", "whole", is_flag=True, help="모든 팩과 소유 팩이 없는 행을 진단한다.")
+@click.option("--limit", type=click.IntRange(min=0), default=20, show_default=True,
+              help="검사마다 싣는 예시 id의 수. 건수는 언제나 전량이다.")
+@click.option("--json-values", is_flag=True, help="저장된 JSON이 표준 JSON인지도 본다. 속성 본문을 모두 읽는다.")
+@click.option("--file", "file_path", type=click.Path(dir_okay=False), default=None,
+              help="백업 세트의 single.db를 불변 읽기로 진단한다.")
+def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool, file_path: str | None) -> None:
+    """팩의 그래프, 노드 문서, 원문, 등록부, 벡터가 서로 맞는지 읽기 전용으로 진단한다(#237).
+
+    결과는 JSON이다. 종료 코드 0은 통과나 경고, 1은 실패 판정, 2는 진단하지 못함이다. 검사 표는
+    docs/pack-contract-layer.md의 "팩 정합성 진단" 절에 있다.
+    """
+    if whole == (pack_id is not None):
+        raise click.UsageError("PACK_ID와 --all 가운데 하나만 준다.")
+    from opencrab.config import get_settings
+    from opencrab.pack import audit
+    from opencrab.versions.admin import AdminError
+
+    try:
+        result = audit.audit_packs(get_settings(), pack_id, file=file_path, limit=limit, json_values=json_values)
+    except AdminError as exc:
+        click.echo(json.dumps(exc.payload(), ensure_ascii=False, default=str))
+        raise SystemExit(2) from exc
+    click.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    if result["gate"] == audit.FAIL:
+        raise SystemExit(1)
+
+
 # ---------------------------------------------------------------------------
 # versions group (#845, docs/issue-811-time-migration.md 6절, 8절)
 # ---------------------------------------------------------------------------

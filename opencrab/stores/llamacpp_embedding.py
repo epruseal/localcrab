@@ -23,6 +23,10 @@
   - 적재한 모델은 마지막 사용 뒤 idle_unload_seconds 가 지나면 내려놓는다
     (Llama.close() 다음 malloc_trim). 다음 호출이 모델을 다시 올린다.
     알고리즘과 상태 전이: docs/issue-508-gguf-fallback-release.md
+
+긴 입력(#657):
+  - n_ctx 토큰을 넘는 입력은 창으로 나눠 임베딩하고 토큰 수로 가중 평균해 벡터
+    하나로 합친다. 자르지 않는다. 설계: docs/issue-657-fallback-long-input.md
 """
 
 import ctypes
@@ -53,8 +57,9 @@ class LlamaCppEmbeddingFunction:
         CPU 스레드 수. RPi5 4코어 → 기본 4.
         n_threads=4 가 2, 3 보다 약간 빠름 (실측 필요).
     n_ctx : int
-        최대 컨텍스트 길이. 512 는 localcrab 청크 크기 대비 충분.
-        KURE 원본 max 8192 지만 폴백 검색은 짧은 쿼리가 대부분이라 절약.
+        한 번에 임베딩하는 토큰 수의 한도. 넘는 입력은 창으로 나눈다(#657).
+        KURE 원본 max 는 8192 지만 계산 버퍼가 컨텍스트와 함께 커지므로
+        메모리가 작은 장비에서는 512 를 쓴다.
     idle_unload_seconds : float
         마지막 사용 뒤 이 시간(초)이 지나면 모델을 내려놓는다(``Llama.close()``
         뒤 ``malloc_trim`` 으로 힙 반환을 시도한다, #508). 다음 호출이 모델을 다시 올린다. 0 이하이면 해제하지
@@ -91,7 +96,7 @@ class LlamaCppEmbeddingFunction:
 
         # #577: 한 Llama 객체의 create_embedding 호출끼리 겹치지 않게 한다. MCP
         # HTTP 서버는 읽기 도구(질의 임베딩)와 쓰기 도구(노드 임베딩)를 서로 다른
-        # 워커 스레드에서 실행하므로 같은 모델에 동시에 닿을 수 있다. 텍스트 하나
+        # 워커 스레드에서 실행하므로 같은 모델에 동시에 닿을 수 있다. 창 하나(#657)
         # 단위로 잡아서, 한 호출의 배치 중간에 다른 호출이 들어갈 틈이 생긴다.
         # 대기 시간의 상한은 보장하지 않는다(threading.Lock 은 공정성이 없다).
         # 임대(_acquire/_return_lease) 안쪽, _llm_lock/_state_lock 바깥에서 잡고,
@@ -113,22 +118,66 @@ class LlamaCppEmbeddingFunction:
         self.release_error_count = 0
 
     def __call__(self, input: list[str]) -> list[list[float]]:
-        """텍스트 리스트 → L2 정규화된 임베딩 리스트."""
+        """텍스트 리스트 → L2 정규화된 임베딩 리스트. n_ctx 토큰을 넘는 텍스트는
+        창으로 나눠 임베딩하고 벡터 하나로 합친다(#657)."""
         if not input:
             return []
         llm = self._acquire(True)
         try:
-            result = []
-            for text in input:
-                # create_embedding 은 단건씩 호출 (llama-cpp 내부 배치 없음).
-                # KURE 는 쿼리/패시지 프리픽스 불필요 (bge-m3 계열, 대칭 임베딩).
-                with self._infer_lock:
-                    resp = llm.create_embedding(text)
-                vec = resp["data"][0]["embedding"]
-                result.append(l2_normalize(vec))
+            started = time.monotonic()
+            plans = [self._windows(llm, text) for text in input]
+            split = sum(len(plan) > 1 for plan in plans)
+            total = sum(len(plan) for plan in plans)
+            if split:
+                logger.info(
+                    "로컬 GGUF 긴 입력 분할 시작: 입력 %d건 중 %d건이 %d토큰 초과, 창 %d개",
+                    len(plans), split, self._n_ctx, total,
+                )
+            result = [self._embed_windows(llm, plan) for plan in plans]
+            if split:
+                logger.info(
+                    "로컬 GGUF 긴 입력 분할 완료: 창 %d개, %.1f초",
+                    total, time.monotonic() - started,
+                )
             return result
         finally:
             self._return_lease()
+
+    def _windows(self, llm: Any, text: str) -> list[tuple[str, int]]:
+        """``text`` 를 n_ctx 토큰 이하의 (창, 토큰 수) 목록으로 나눈다.
+
+        create_embedding 은 한도를 넘는 토큰을 알리지 않고 버리므로 같은 토큰화로
+        먼저 센다. 토큰 수에는 문장 시작과 끝 토큰이 들어 있다. 창을 이으면 ``text`` 와
+        같다. llama.h 가 토큰화를 스레드에 안전하다고 적으므로 추론 락을 잡지 않는다.
+        """
+        try:
+            count = len(llm.tokenize(text.encode("utf-8")))
+        except RuntimeError:
+            # 라이브러리의 예외 문장은 입력 원문을 담는다. 호출자가 기록할 수 있어 버린다.
+            raise RuntimeError("로컬 GGUF 토큰화 실패") from None
+        if count <= self._n_ctx:
+            return [(text, count)]
+        if len(text) < 2:
+            raise ValueError(f"글자 하나가 임베딩 한도 {self._n_ctx}토큰을 넘어 나눌 수 없습니다")
+        cut = _middle_cut(text)
+        return self._windows(llm, text[:cut]) + self._windows(llm, text[cut:])
+
+    def _embed_windows(self, llm: Any, windows: list[tuple[str, int]]) -> list[float]:
+        """창마다 임베딩하고, 창이 여럿이면 토큰 수로 가중 평균해 다시 정규화한다.
+        창 벡터를 모아 두지 않고 가중합 하나에 더한다."""
+        pooled: list[float] = []
+        for text, count in windows:
+            # create_embedding 은 단건씩 호출 (llama-cpp 내부 배치 없음).
+            # KURE 는 쿼리/패시지 프리픽스 불필요 (bge-m3 계열, 대칭 임베딩).
+            with self._infer_lock:
+                resp = llm.create_embedding(text)
+            vector = l2_normalize(resp["data"][0]["embedding"])
+            if len(windows) == 1:
+                return vector
+            if not pooled:
+                pooled = [0.0] * len(vector)
+            pooled = [total + count * value for total, value in zip(pooled, vector, strict=True)]
+        return l2_normalize(pooled)
 
     @property
     def loaded(self) -> bool:
@@ -227,7 +276,11 @@ class LlamaCppEmbeddingFunction:
         llm = Llama(
             model_path=self._gguf_path,
             embedding=True,
+            # 입력을 자르는 값은 n_ctx 가 아니라 n_batch 다. 셋을 같게 둬야
+            # _windows 의 한도가 실제 한도와 같다(#657).
             n_ctx=self._n_ctx,
+            n_batch=self._n_ctx,
+            n_ubatch=self._n_ctx,
             n_threads=self._n_threads,
             verbose=False,
         )
@@ -311,6 +364,22 @@ class LlamaCppEmbeddingFunction:
                 return True
             finally:
                 self._llm_init_owner = None
+
+
+def _middle_cut(text: str) -> int:
+    """``text`` 를 둘로 나눌 위치. 가운데에서 길이의 8분의 1 안에 있는 가장 가까운
+    줄바꿈 뒤, 없으면 공백 뒤, 둘 다 없으면 가운데다."""
+    middle = len(text) // 2
+    reach = len(text) // 8
+    for separator in ("\n", " "):
+        near = [
+            text.rfind(separator, middle - reach, middle),
+            text.find(separator, middle, middle + reach),
+        ]
+        found = [index for index in near if index >= 0]
+        if found:
+            return min(found, key=lambda index: abs(index - middle)) + 1
+    return middle
 
 
 def _daemon_timer(delay: float, fn: Callable[[], None]) -> threading.Timer:

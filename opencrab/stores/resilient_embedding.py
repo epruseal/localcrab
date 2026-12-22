@@ -27,6 +27,7 @@ ResilientEmbeddingFunction — 다중 원격(LM Studio 등) ↔ 로컬 GGUF 자�
   - attempt_budget 이 있으면 한 호출에서 첫 시도 이후 경과 시간이 예산 이상일 때
     이미 실패한 적이 있는 primary(재시도 대상)를 더 시도하지 않는다(호출당 실패
     시도 시간 상한). 한 번도 실패하지 않은 primary 는 예산과 무관하게 시도한다.
+    건너뜀 기한이 지난 뒤 오래 시도하지 않은 primary 도 같다(#594).
     예산에 걸려 건너뛴 첫 재시도 대상은 다음 호출의 첫 후보가 된다(굶김 방지).
     설계: docs/issue-581-embed-backoff.md
   - 모든 엔드포인트와 fallback 이 같은 모델(KURE-v1)을 낸다고 전제한다.
@@ -118,6 +119,8 @@ def _failure_summary(exc: BaseException) -> str:
 
 
 # ── 장문 윈도우 분할 (KURE n_ctx 8192 초과 방지, 2026-07-22) ─────────────
+# 이 창은 원격 primary 의 한도에 맞춘 것이다. 로컬 GGUF 폴백은 한도가 더 작아
+# 받은 창을 토큰 수로 다시 나눈다(#657).
 # 서버(llama.cpp)는 초과 입력을 head 절단해 임베딩하므로 후반부 신호가 유실된다.
 # 한도 초과 텍스트는 윈도우로 나눠 각각 임베딩한 뒤 mean pooling + L2 정규화로
 # 벡터 1개를 복원한다. 문자 기준 근사(한국어 XLM-R ~2자/토큰, 보수 마진).
@@ -132,6 +135,12 @@ def _split_windows(text: str) -> list[str]:
         ws[-2] += ws[-1]
         ws.pop()
     return ws
+
+
+# 건너뜀 기한이 지난 뒤 이 시간(초) 동안 시도되지 않은 primary 는 상태를 모르므로
+# 재시도 대상으로 세지 않는다(#594). 앞쪽 primary 가 계속 성공하면 뒤쪽 primary 의
+# 실패 기록은 복구 뒤에도 지워지지 않는다. 근거: docs/issue-657-fallback-long-input.md
+_FAILURE_MEMORY_SECONDS = 600.0
 
 
 class ResilientEmbeddingFunction:
@@ -158,8 +167,8 @@ class ResilientEmbeddingFunction:
         적이 있는 primary(재시도 대상)를 더 시도하지 않는다. 한 번도 실패하지
         않은 primary 는 예산과 무관하게 시도한다. None 이면 상한 없음. 양수여야
         한다. 시도 직전에 읽은 경과 시간(clock() - t0)이 예산 이상이면 재시도
-        대상을 새로 시작하지 않고, 그 뒤에는 실패 이력이 없다고 읽은 primary 만
-        시도한다. 호출의 첫 시도는 이 검사를 받지 않는다.
+        대상을 새로 시작하지 않고, 그 뒤에는 실패 이력이 없거나 오래됐다고(#594)
+        읽은 primary 만 시도한다. 호출의 첫 시도는 이 검사를 받지 않는다.
     clock : Callable[[], float]
         시계. 기본 time.monotonic. 시험이 가상 시계를 넣는다.
     """
@@ -206,7 +215,7 @@ class ResilientEmbeddingFunction:
 
         시도 대상: 한 번도 실패하지 않았거나 건너뜀 기한이 지난 primary.
         스캔은 _resume 위치부터 시작해 한 바퀴 돈다. 예산은 이미 실패한 적이
-        있는 primary(재시도 대상)에만 걸리고, 호출의 첫 시도는 예산 검사를
+        있는 primary(재시도 대상, _is_retry_target)에만 걸리고, 호출의 첫 시도는 예산 검사를
         받지 않는다. 예산에 걸린 재시도 대상은 건너뛰고 스캔을 계속한다(뒤에
         한 번도 실패하지 않은 primary 가 있을 수 있다).
 
@@ -230,7 +239,7 @@ class ResilientEmbeddingFunction:
                 attempted
                 and self._attempt_budget is not None
                 and self._clock() - t0 >= self._attempt_budget
-                and self._has_failed(i)
+                and self._is_retry_target(i)
             ):
                 if first_skipped is None:
                     first_skipped = i
@@ -317,10 +326,13 @@ class ResilientEmbeddingFunction:
         with self._state_lock:
             return self._clock() >= self._unhealthy_until[index]
 
-    def _has_failed(self, index: int) -> bool:
-        """연속 실패 횟수가 양수이면(재시도 대상) True."""
+    def _is_retry_target(self, index: int) -> bool:
+        """연속 실패 횟수가 양수이고 그 실패 기록이 오래되지 않았으면 True(#594)."""
         with self._state_lock:
-            return self._failures[index] > 0
+            return (
+                self._failures[index] > 0
+                and self._clock() < self._unhealthy_until[index] + _FAILURE_MEMORY_SECONDS
+            )
 
     def _mark_unhealthy(self, index: int) -> None:
         """연속 실패 횟수를 올리고 건너뜀 기한을 정한다. 간격은 health_ttl 에서
