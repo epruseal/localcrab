@@ -16,7 +16,8 @@
 12. [기존 읽기의 판본 행 제외 (#841)](#12-기존-읽기의-판본-행-제외-841)
 13. [혼합 검색의 시점 판본 (#842)](#13-혼합-검색의-시점-판본-842)
 14. [판본 저장 구조와 켜짐 판정 (#839~#882)](#14-판본-저장-구조와-켜짐-판정-839882)
-15. [REST 노드와 엣지 쓰기의 상태 코드 (#927)](#15-rest-노드와-엣지-쓰기의-상태-코드-927)
+15. [REST 쓰기의 상태 코드 (#927, #948, #952)](#15-rest-쓰기의-상태-코드-927-948-952)
+16. [REST 요청 본문의 입력 오류 (#644, #678)](#16-rest-요청-본문의-입력-오류-644-678)
 
 ---
 
@@ -1169,7 +1170,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 복원한 판본 저장소는 기록선 `epoch`를 새 값으로 바꾼다. 그래서 복원 전에 받은 시점 경계와 커서는 `epoch_mismatch`, `cursor_stale`로 거부된다. 단일 SQLite는 `single_restore`가 게시 전에 바꾸고, PostgreSQL은 운영자가 `rotate-epoch --apply`를 실행한다. 판본 내용의 같음은 백업 시점과 복원 뒤 `versions verify`의 `digest`로 대조한다.
 
-## 15. REST 노드와 엣지 쓰기의 상태 코드 (#927)
+## 15. REST 쓰기의 상태 코드 (#927, #948, #952)
 
 `POST /api/nodes`와 `POST /api/edges`는 그래프가 확인한 쓰기만 200으로 알리고 사용량으로
 기록한다. 필수 저장소는 그래프 하나다(#163). 선택 저장소만 실패하고 그래프에 남은 쓰기는 200이며
@@ -1178,6 +1179,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 다섯 파일 배치와 PostgreSQL의 REST는 저장소마다 커밋하므로 이 되돌림이 없다. MCP 도구의 판정과
 같다(`docs/mcp-protocol-compat.md`, #925).
 
+### 노드와 엣지
+
 | `stores.graph` | 상태 코드 | 호출자가 할 일 |
 |---|---|---|
 | `ok`, `ok (...)` | 200 | 없음 |
@@ -1185,6 +1188,37 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | `unavailable`, `unavailable (...)` | 503 | 그래프 상태를 확인한 뒤 다시 보낸다 |
 | `error: ...`와 그 밖의 값 | 500 | 저장 여부를 확인하거나 같은 요청을 다시 보낸다 |
 
+### 원문
+
+`POST /api/ingest`는 원문을 가진 저장소가 있을 때만 200으로 알리고 감사 기록과 사용량을 남긴다.
+문서 저장소가 원문을 확인했거나(`stores.documents`가 `ok`), 문서 저장소가 없는 배치에서 벡터
+저장소가 확인했으면(`stores.chromadb`가 `ok`) 저장된 것이다. CLI `opencrab ingest`도 같은 함수
+(`source_write_confirmed`)로 판정한다.
+
+| 결과 | 상태 코드 | 호출자가 할 일 |
+|---|---|---|
+| 원문이 저장됨. 긴 id의 그래프 건너뜀과 벡터만의 실패(다섯 파일 배치) 포함 | 200 | `stores`에서 빠진 단계를 확인한다 |
+| 그래프가 모든 쓰기를 거부함, 또는 `graph`나 `documents`가 `unavailable`이고 다른 저장소 오류가 없음 | 503 | 저장소 상태를 확인한 뒤 다시 보낸다 |
+| 그 밖의 실패. 임베딩 실패로 되돌린 쓰기 포함 | 500 | 원인을 확인하고 같은 `source_id`로 다시 보낸다 |
+
+- 다섯 파일 배치와 PostgreSQL의 REST에서는 실패한 원문의 그래프 노드가 남을 수 있다. `stores`가 남은
+  자리를 알린다. 같은 `source_id`로 다시 보내면 나머지가 채워진다. `source_id`를 생략하면 요청마다 새
+  id가 생기므로 채워지지 않는다.
+- `metadata`에 JSON으로 저장할 수 없는 값(`NaN`, `Infinity`)이 있으면 422다. 첫 저장 전에 거부하므로 어느
+  저장소의 행도 바뀌지 않는다.
+
+### 노드, 엣지, 원문에 공통인 거부
+
+| 원인 | 상태 코드 | 호출자가 할 일 |
+|---|---|---|
+| 팩이 삭제 대기이거나 쓰는 동안 새 세대로 바뀜(단일 SQLite) | 409 | 팩을 다시 읽는다. 삭제가 끝나기 전에는 다시 보내도 실패한다 |
+| 이미 있는 행의 소유자를 읽을 수 없음(손상된 행, 읽기 실패) | 503 | 저장소를 확인한다. 요청은 고칠 것이 없다 |
+| 다른 팩이 소유한 id | 422 | 다른 id를 쓴다 |
+
+### 공통 규칙
+
+- 거부 원인은 영수증의 `refused`(`pack_changed`, `graph_unavailable`)와 예외 형(`PackStateChangedError`,
+  `IdentityUnverifiableError`)으로 가른다. 영수증이 나오기 전의 거부는 `stores`가 빈 객체다.
 - 실패 본문은 `{"detail": {"error": <고정 문구>, "stores": <저장소 상태>}}`다. 예외 문장은 싣지 않는다.
 - 빌더가 영수증 없이 예외로 끝나도 본문 모양은 같다. 그래프가 쓰기를 거부한 예외
   (`GraphSchemaMigrationRequired`, `GraphWriteUnavailable`)는 503, 그 밖은 500이다. `write.lock`
@@ -1193,12 +1227,11 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   있다(#495). 같은 내용으로 다시 보내면 같은 결과가 된다.
 - 문법과 속성 오류, 이미 쓰인 id나 엣지에 다른 내용을 보낸 신원 충돌은 422다. 팩이 없으면 404, 남의
   팩이면 403이다. 이 응답의 `detail`은 문자열이다.
-- `POST /api/ingest`는 아직 이 표를 따르지 않는다(#948).
 
 ### 재현 명령
 
 ```bash
-.venv/bin/pytest tests/test_issue927_rest_write_status.py -q
+.venv/bin/pytest tests/test_issue927_rest_write_status.py tests/test_issue948_rest_source_write_status.py -q
 ```
 
 ## 16. REST 요청 본문의 입력 오류 (#644, #678)

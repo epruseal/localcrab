@@ -401,38 +401,31 @@ def test_a_failing_digest_read_is_judged_like_the_write_does(rest, data_dir, mon
     assert _changed(before, _all_rows(data_dir)) == []
 
 
-def test_the_preflight_does_not_reject_when_no_graph_can_be_read():
-    """그래프가 없거나 available이 거짓이면 쓰기는 속성 정규화 없이 영수증으로 답한다. 사전 검사는 이 요청을 거부하지 않는다. `available`이 없는 객체 사례는 사전 검사의 동작만 고정한다."""
+@pytest.mark.parametrize("graph", ["none", "unavailable", "no-attribute"])
+def test_the_preflight_without_a_graph_that_can_be_read(graph):
+    """그래프를 읽을 수 없으면 쓰기는 영수증으로 답하므로 사전 검사도 거부하지 않는다.
+
+    저장할 수 없는 metadata는 그래프와 무관하게 쓰기가 첫 저장 전에 거부하므로(#948) 사전 검사도 거부한다.
+    `available`이 없는 객체도 사용할 수 없는 저장소로 본다.
+    """
     from types import SimpleNamespace
 
     from opencrab.auth import Principal
     from opencrab.pack.source_writer import preflight_source_write
 
-    principal = Principal(user_id="user_x_661", is_local=False, disabled=False)
+    store = {"none": None, "unavailable": SimpleNamespace(available=False),
+             "no-attribute": SimpleNamespace()}[graph]
 
-    assert preflight_source_write(
-        None, None, None, text="본문", source_id="src-661", metadata=None,
-        principal=principal, pack_id="default-new-661",
-    ) is None
-    # 본문이 무효여도 그래프가 없으면 add_node는 그래프 저장소의 속성 정규화(prepare_node)를
-    # 거치지 않고 영수증을 돌려준다.
-    assert preflight_source_write(
-        None, None, None, text="본문", source_id="src-661",
-        metadata={"title": float("nan")},
-        principal=principal, pack_id="default-new-661",
-    ) is None
-    # 저장소 객체가 있어도 사용할 수 없으면(available=False) 같은 답이다.
-    assert preflight_source_write(
-        None, None, SimpleNamespace(available=False), text="본문", source_id="src-661",
-        metadata={"title": float("nan")},
-        principal=principal, pack_id="default-new-661",
-    ) is None
-    # available 속성이 없는 객체도 사용할 수 없는 저장소로 본다.
-    assert preflight_source_write(
-        None, None, SimpleNamespace(), text="본문", source_id="src-661",
-        metadata={"title": float("nan")},
-        principal=principal, pack_id="default-new-661",
-    ) is None
+    def check(metadata):
+        return preflight_source_write(
+            None, None, store, text="본문", source_id="src-661", metadata=metadata,
+            principal=Principal(user_id="user_x_661", is_local=False, disabled=False),
+            pack_id="default-new-661",
+        )
+
+    assert check(None) is None
+    with pytest.raises(ValueError, match="only values that JSON can represent"):
+        check({"title": float("nan")})
 
 
 def test_an_id_past_the_node_budget_whose_rows_cannot_be_read_is_rejected():
@@ -482,7 +475,7 @@ def test_a_foreign_vector_row_alone_rejects_an_id_past_the_node_budget():
 def test_an_unverifiable_ownership_probe_rejects_without_creating_a_default_pack(
     rest, data_dir, monkeypatch, probe,
 ):
-    """소유를 확인할 수 없으면(탐침 예외) 쓰기는 422로 거부한다. 사전 검사도 같은 답을 내고 행을 남기지 않는다."""
+    """소유를 확인할 수 없으면(탐침 예외) 쓰기는 503으로 거부한다(#952). 사전 검사도 같은 답을 내고 행을 남기지 않는다."""
     client, ctx = rest
 
     def _raiser(self, *args, **kwargs):  # noqa: ARG001
@@ -496,9 +489,9 @@ def test_an_unverifiable_ownership_probe_rejects_without_creating_a_default_pack
 
     resp = _ingest(client, headers)
 
-    assert expected.status_code == 422, expected.text
-    assert "cannot verify existing ownership" in expected.json()["detail"]
-    assert resp.status_code == 422, resp.text
+    assert expected.status_code == 503, expected.text
+    assert "cannot verify existing ownership" in expected.json()["detail"]["error"]
+    assert resp.status_code == 503, resp.text
     assert resp.json() == expected.json()
     assert _packs_of(ctx.sql, legacy_id) == []
     assert _changed(before, _all_rows(data_dir)) == []

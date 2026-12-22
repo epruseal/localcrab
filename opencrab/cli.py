@@ -628,11 +628,14 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
     from opencrab.auth import principal_scope, require_local_principal
     from opencrab.config import get_settings
     from opencrab.locking import write_lock
-    from opencrab.ontology.builder import store_write_succeeded
     from opencrab.ontology.pack_provenance import infer_pack_id_from_path
     from opencrab.ontology.query import HybridQuery
     from opencrab.pack.ownership import resolve_write_pack
-    from opencrab.pack.source_writer import preflight_source_write, write_source
+    from opencrab.pack.source_writer import (
+        preflight_source_write,
+        source_write_confirmed,
+        write_source,
+    )
 
     # #145: a CLI write is attributed to the local user, and resolving the
     # principal happens BEFORE any store is opened or written -- a missing
@@ -724,7 +727,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                 # bridge: it refuses the doc row and the vector outright when
                 # the graph node does not land, so a graph failure already
                 # surfaces here as doc_status == "skipped (graph write
-                # failed)" and is caught by doc_ok below. Of the two legs
+                # failed)" and is caught by the check below. Of the two legs
                 # write_source still attempts, only the doc row is fatal at
                 # this CLI layer; the vector leg is optional and fails on its
                 # own in any deployment without an embedding backend. Treating
@@ -732,14 +735,12 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                 # row below -- the ingest looked successful and left no actor
                 # trail.
                 doc_status = receipt["stores"].get("documents")
-                doc_ok = store_write_succeeded(receipt["stores"], "documents")
-                vector_ok = store_write_succeeded(receipt["stores"], "chromadb")
                 # A doc-less deployment is a supported shape: `write_source`
                 # deliberately keeps going and the vector leg carries the
                 # ingest. Requiring the doc row there would report a file as
                 # failed AFTER its vector was persisted, and skip the audit
                 # row on the way out. Fatal only when nothing landed.
-                if not doc_ok and not (doc_status == "unavailable" and vector_ok):
+                if not source_write_confirmed(receipt["stores"]):
                     raise RuntimeError(f"source record failed: {doc_status}")
                 vector_status = receipt["stores"].get("chromadb")
                 if vector_status and str(vector_status).startswith("error"):

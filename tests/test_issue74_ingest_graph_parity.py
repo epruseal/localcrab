@@ -1370,10 +1370,7 @@ def test_mcp_legacy_ingest_materialises_graph_node(mcp_ctx):
 def test_rest_ingest_reports_failure_receipt_when_graph_write_is_rejected(
     rest_client, rest_module, rest_auth,
 ):
-    """그래프 다리가 거절돼도 REST 는 200 을 유지하되 실패 영수증을 낸다.
-
-    500 으로 새거나 성공으로 둔갑하면 클라이언트가 실패를 알 방법이 없다.
-    """
+    """그래프가 쓰기를 거부하면 REST 는 503 과 저장소 상태를 낸다(#948)."""
     ctx = rest_module.app.state.context
     ctx.graph = _GraphThatRejectsTheWrite(GraphWriteUnavailable("down for maintenance"))
 
@@ -1382,9 +1379,10 @@ def test_rest_ingest_reports_failure_receipt_when_graph_write_is_rejected(
         json={"text": "본문", "source_id": "src-rest-fail"},
         headers=rest_auth,
     )
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["stores"]["graph"].startswith("error:"), body["stores"]
+    assert resp.status_code == 503, resp.text
+    body = resp.json()["detail"]
+    assert body["stores"]["graph"].startswith("unavailable ("), body["stores"]
+    assert "down for maintenance" not in resp.text
     assert body["stores"]["documents"] == "skipped (graph write failed)", body["stores"]
     assert body["stores"]["chromadb"] == "skipped (graph write failed)", body["stores"]
     # 설계 §9-2/§9-4: 리셉트만이 아니라 doc_sources·벡터에 실제로 아무것도

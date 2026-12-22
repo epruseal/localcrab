@@ -67,6 +67,10 @@ class IdentityWriteRejectedError(ValueError):
     """기존 저장소의 신원을 확인하지 못했거나 소유자가 다르다."""
 
 
+class IdentityUnverifiableError(IdentityWriteRejectedError):
+    """The owner of the stored row cannot be read (#952). The request can be correct."""
+
+
 class ClientIdentityFieldError(ValueError):
     """A request carried server-owned identity, or contradicted it."""
 
@@ -558,6 +562,12 @@ def identity_reject_message(kind: str, ident: str, reason: str) -> str:
     if kind == "source":
         return f"{ident}: source identity is already attributed to a different pack"
     return f"{ident}: identity is already attributed to a different pack"
+
+
+def identity_rejection(kind: str, ident: str, reason: str) -> IdentityWriteRejectedError:
+    """The exception for the reason that an identity probe returned."""
+    error = IdentityUnverifiableError if reason == CONFLICT_UNVERIFIABLE else IdentityWriteRejectedError
+    return error(identity_reject_message(kind, ident, reason))
 
 
 def resolved_endpoint_pack_conflict(
