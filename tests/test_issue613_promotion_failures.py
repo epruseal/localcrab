@@ -435,6 +435,7 @@ class TestCliPartlyStored:
         assert [e["index"] for e in result["errors"]] == [1, 1]
 
     def test_a_partly_stored_package_bills_the_stored_nodes(self, cli, monkeypatch):
+        from opencrab.billing.hooks import BillingHooks
         from opencrab.stores.local_graph_store import LocalGraphStore
 
         upsert = LocalGraphStore.upsert_node
@@ -444,12 +445,20 @@ class TestCliPartlyStored:
                 raise RuntimeError(SECRET)
             return upsert(self, node_type, node_id, *args, **kwargs)
 
+        billed = []
+
+        def record(self, tenant_id, subject_id, package_id, node_count):
+            billed.append(node_count)
+            return {"ok": True}
+
         monkeypatch.setattr(LocalGraphStore, "upsert_node", fail_b613)
+        monkeypatch.setattr(BillingHooks, "on_harness_apply", record)
         code, result, _line = cli(_package([_node("a613"), _node("b613")]))
         assert code == 1
         assert result["summary"] == {"nodes_written": 1, "edges_written": 0, "errors": 1}
         assert len(result["node_receipts"]) == 2
         assert result["billing"] == {"billed_node_count": 1, "ok": True}
+        assert billed == [1]
 
     def test_a_refused_item_states_the_rule(self, cli):
         code, result, _line = cli(_package(
