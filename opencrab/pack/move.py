@@ -13,7 +13,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from opencrab.locking import write_lock
+from opencrab.stores import _fts_rowid_guard
 from opencrab.stores import _node_bm25_sqlite as bm25
+from opencrab.stores._node_bm25_postings import postings_match, scan_matches
 from opencrab.stores.backup import backup_single_root
 from opencrab.versions import move as versions_move
 from opencrab.versions import owned as versions_owned
@@ -25,6 +27,12 @@ logger = logging.getLogger(__name__)
 MANIFEST_VERSION = 2
 # 원문을 옮긴 이동의 결과 안내(#808 계약 11.2절). CLI는 판본 쓰기 모듈을 직접 참조하지 않으므로 여기서 낸다.
 LOCATOR_NOTICE = versions_move.LOCATOR_NOTICE
+# 색인 손상으로 거부할 때의 안내(#924). 배치 도중에 거부해도 앞선 배치는 커밋되어 있다.
+INDEX_DAMAGE = {"bm25_mapping_content", "bm25_mapping_keys", "bm25_index_damaged"}
+INDEX_NOTICE = ("이 실행이 커밋한 배치는 {total}개 중 {committed}개이고 커밋된 변경은 되돌아가지 않는다. "
+                "BM25 색인과 문서의 대조가 실패했다. 색인을 고치기 전에는 재개와 역방향도 성공으로 끝나지 않는다. "
+                "서비스를 멈추고 서비스와 같은 환경에서 `opencrab packs bm25-index rebuild --yes`로 색인을 고친 뒤 "
+                "재개하거나 역방향으로 되돌린다.")
 
 
 def _event(operation_id, start, phase, mode, **counts):
@@ -281,13 +289,6 @@ class MoveNodes:
                     result.append((table, row))
         return result
 
-    def _logical_mapping(self, conn, row):
-        mapping = dict(row)
-        doc_key = mapping.pop("doc_key")
-        mapping["tokens"] = [tuple(item) for item in conn.execute(
-            f"SELECT offset,term FROM main.{bm25.VINST} WHERE doc=? ORDER BY offset,term", (doc_key,))]
-        return mapping
-
     def _derived(self, row, config):
         node = self.docs._row_to_node(row)
         limit = int(config["max_text_chars"] or "0")
@@ -297,22 +298,35 @@ class MoveNodes:
                 "updated_at": str(row["updated_at"] or ""),
                 "tokens": [(index, term) for index, term in enumerate(terms)]}
 
-    def _collect(self, conn, ids, config, sources=()):
+    def _collect(self, conn, ids, config, sources=(), certificate=None, vacated=()):
+        """색인의 게시물은 ``certificate``가 없으면 색인을 한 번 훑고, 있으면 싼 쪽으로 대조한다(#924).
+
+        ``vacated``는 이 실행이 비운 색인 자리다. 다른 문서가 받지 않았으면 게시물이 없어야 한다.
+        """
+        # 색인이 아직 따라가지 못한 문서 변경은 손상이 아니다. 대조보다 먼저 가려 재구성을 안내하지 않는다.
+        for row in conn.execute(f"SELECT space,node_id FROM main.{bm25.PENDING}"):
+            if row[1] in ids:
+                raise MoveConflictError("bm25_pending")
         result = self._rows(conn, ids, sources)
         docs = {(row["space"], row["node_id"]): row for table, row in result if table == "doc_nodes"}
         mappings = {}
         for row in conn.execute(f"SELECT * FROM main.{bm25.DOCS} WHERE node_id IN (SELECT value FROM json_each(?))",
                                 (json.dumps(sorted(ids)),)):
-            mappings[(row["space"], row["node_id"])] = self._logical_mapping(conn, row)
+            mappings[(row["space"], row["node_id"])] = dict(row)
         if set(docs) != set(mappings):
             raise MoveConflictError("bm25_mapping_keys")
+        postings = {doc_key: [] for doc_key in vacated if not conn.execute(
+            f"SELECT 1 FROM main.{bm25.DOCS} WHERE doc_key=?", (doc_key,)).fetchone()}
         for key, doc in docs.items():
-            if _fingerprint(mappings[key]) != _fingerprint(self._derived(doc, config)):
+            mapping, derived = mappings[key], self._derived(doc, config)
+            doc_key, tokens = mapping.pop("doc_key"), derived.pop("tokens")
+            if _fingerprint(mapping) != _fingerprint(derived):
                 raise MoveConflictError("bm25_mapping_content")
-            result.append((bm25.DOCS, mappings[key]))
-        for row in conn.execute(f"SELECT space,node_id FROM main.{bm25.PENDING}"):
-            if row[1] in ids:
-                raise MoveConflictError("bm25_pending")
+            postings[doc_key] = [term for _, term in tokens]
+            mapping["tokens"] = tokens
+            result.append((bm25.DOCS, mapping))
+        if not (scan_matches(conn, postings) if certificate is None else postings_match(conn, certificate, postings)):
+            raise MoveConflictError("bm25_mapping_content")
         return result
 
     def _key(self, table, row):
@@ -548,13 +562,14 @@ class MoveNodes:
                                      or entry["owner"] not in revisions):
                 raise MoveConflictError("manifest_format")
 
-    def _check(self, conn, plan, ids, *, final=False, reverse=False, remaining_nodes=None):
+    def _check(self, conn, plan, ids, *, final=False, reverse=False, remaining_nodes=None, certificate=None,
+               vacated=()):
         if self._packs(conn, plan["from"], plan["to"]) != plan["packs"]:
             raise MoveConflictError("pack_incarnation_changed")
         if self._index_config(conn) != plan["index"]:
             raise MoveConflictError("bm25_config_changed")
         self._global_checks(conn, plan["from"], plan["to"])
-        rows = self._collect(conn, set(plan["ids"]), plan["index"], _owners(plan))
+        rows = self._collect(conn, set(plan["ids"]), plan["index"], _owners(plan), certificate, vacated)
         current = {self._key(table, row): row for table, row in rows}
         expected = [entry for entry in plan["entries"] if self._entry_node(entry) in ids]
         if set(current) != {self._key(item["table"], item["before"]) for item in plan["entries"]}:
@@ -581,6 +596,11 @@ class MoveNodes:
         elif not final and len(states) != 1:
             raise MoveConflictError("mixed_batch")
         return states
+
+    def _check_locked(self, conn, *args, **kwargs):
+        """쓰기 잠금 안의 `_check`. 인증은 부를 때마다 지금 색인에서 얻는다. 없으면 색인을 한 번 읽어 만든다."""
+        certificate = _fts_rowid_guard.acquire(conn, bm25.FTS, f"main.{bm25.VINST}")
+        return self._check(conn, *args, certificate=certificate, **kwargs)
 
     def _write(self, conn, item, reverse):
         table = item["table"]
@@ -665,19 +685,22 @@ class MoveNodes:
     def _execute(self, plan, *, backup_to, reverse=False, after_batch=None, mode="apply"):
         operation_id, started = uuid4().hex, time.monotonic()
         _event(operation_id, started, "start", mode)
+        progress = {}
         try:
             result = self._run(plan, backup_to=backup_to, reverse=reverse, after_batch=after_batch,
-                               operation_id=operation_id, started=started, mode=mode)
+                               operation_id=operation_id, started=started, mode=mode, progress=progress)
         except BaseException as exc:
             phase = "cancelled" if isinstance(exc, (KeyboardInterrupt, SystemExit)) else "failed"
             _event(operation_id, started, phase, mode)
             exc.operation_id = operation_id
+            if isinstance(exc, MoveConflictError) and str(exc) in INDEX_DAMAGE:
+                exc.index_notice = INDEX_NOTICE.format(**progress)
             raise
         _event(operation_id, started, "completed", mode, moved=result["moved"], done=result["done"])
         result["operation_id"] = operation_id
         return result
 
-    def _run(self, plan, *, backup_to, reverse, after_batch, operation_id, started, mode):
+    def _run(self, plan, *, backup_to, reverse, after_batch, operation_id, started, mode, progress):
         if not backup_to:
             raise ValueError("backup_to required")
         outcome = backup_single_root(Path(self.shared.db_path).parent, backup_to, settings=self.settings)
@@ -688,7 +711,13 @@ class MoveNodes:
                   "batches": {"count": 0, "max_hold_seconds": 0.0},
                   "logical_targets": 0, "locators_invalidated": False}
         source, target = (plan["to"], plan["from"]) if reverse else (plan["from"], plan["to"])
-        for index, batch in enumerate(self._execution_batches(plan)):
+        batches, vacated = self._execution_batches(plan), set()
+        progress.update(total=len(batches), committed=0)
+        # 인증은 만든 뒤 드러난 게시물을 모른다. 첫 쓰기 전에 잠금 밖에서 색인을 한 번 훑어 확인한다(#924).
+        with self._snapshot() as conn:
+            self._check(conn, plan, {self._entry_node(plan["entries"][number]) for number in batches[0]},
+                        reverse=reverse, remaining_nodes=set())
+        for index, batch in enumerate(batches):
             entries = [plan["entries"][number] for number in batch]
             ids = {self._entry_node(item) for item in entries}
             with write_lock(str(Path(self.shared.db_path).parent), purpose="pack-move"), self.shared.unit_of_work() as conn:
@@ -696,10 +725,13 @@ class MoveNodes:
                 self.shared.require_write_layout(node_indexes=True, docs=self.docs, graph=self.graph, vec=self.vec)
                 self.shared.validate_pack_writes(plan["packs"])
                 remaining = set()
-                self._check(conn, plan, ids, reverse=reverse, remaining_nodes=remaining)
+                self._check_locked(conn, plan, ids, reverse=reverse, remaining_nodes=remaining)
                 targets = self._version_batch(conn, plan, remaining, target)
                 pending = [item for item in entries if self._entry_node(item) in remaining]
                 result["done"] += len(entries) - len(pending)
+                vacated.update(row[0] for row in conn.execute(
+                    f"SELECT doc_key FROM main.{bm25.DOCS} WHERE node_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(sorted(remaining)),)))
                 with _version_errors():
                     # logical_targets를 먼저 옮긴다. ON UPDATE CASCADE가 versions.pack_id를 따라 바꾼다.
                     if targets:
@@ -708,7 +740,7 @@ class MoveNodes:
                         self._write(conn, item, reverse)
                     if targets:
                         versions_move.bump_member_gen(conn, (source, target))
-                if self._check(conn, plan, ids, reverse=reverse) != {"done"}:
+                if self._check_locked(conn, plan, ids, reverse=reverse) != {"done"}:
                     raise MoveConflictError("batch_not_complete")
                 if targets:
                     # 확정 직전 검증(#807 N3). 트리거는 logical_targets만 바뀐 상태를 잡지 못한다.
@@ -720,12 +752,16 @@ class MoveNodes:
                 result["logical_targets"] += len(targets)
                 result["locators_invalidated"] |= any(item["table"] == "doc_sources" for item in pending)
             result["batches"]["count"] += 1
+            progress["committed"] += 1
             result["batches"]["max_hold_seconds"] = max(result["batches"]["max_hold_seconds"], time.monotonic() - start)
             _event(operation_id, started, "batch", mode, batch=index, rows=len(entries), moved=len(pending))
             if after_batch:
                 after_batch(index)
         with self._snapshot() as conn:
-            self._check(conn, plan, set(plan["ids"]), final=True, reverse=reverse)
+            self._check(conn, plan, set(plan["ids"]), final=True, reverse=reverse, vacated=vacated)
+            # 앞선 실행이 비운 자리는 원장에 없다. 그 자리의 손상을 성공으로 끝내지 않게 색인 전체를 본다(#924).
+            if mode != "apply" and not bm25.verify(conn, self.docs._row_to_node)["ok"]:
+                raise MoveConflictError("bm25_index_damaged")
             with _version_errors():
                 versions_move.require_consistent(
                     conn, sorted(versions_move.manifest_contents(plan["versions"])), self.table)

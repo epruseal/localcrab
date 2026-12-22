@@ -226,6 +226,38 @@ def test_forked_and_versioned_packs_pass(single):
     assert single.run("sql", "SELECT count(*) FROM packs WHERE forked_from = ?", (B,)) == [(1,)]
 
 
+def test_incremental_loads_leave_no_findings(world, tmp_path):
+    """제품의 증분 적재로 노드를 바꾸고, 공간을 옮기고, 지운 뒤에도 0이다."""
+    from opencrab.pack import load
+
+    def row(name: str, space: str = "resource", node_type: str = "Document", **extra: Any) -> dict[str, Any]:
+        return {"id": f"inc-{name}", "label": name, "node_type": node_type, "space": space, **extra}
+
+    rounds = [([row("n1"), row("n2"), row("n3"), row("n4")], ["c1", "c2"]),
+              ([row("n1", note="new"), row("n2", "concept", "Entity"), row("n4")], ["c1", "c3"])]
+    world.open()
+    world.call("pack_create", title="inc", pack_id="inc", nodes=[], edges=[])
+    graph, docs, vec, sql = world.stores
+    for number, (nodes, chunks) in enumerate(rounds):
+        nodes_file, chunks_file = tmp_path / f"n{number}.jsonl", tmp_path / f"c{number}.jsonl"
+        nodes_file.write_text("".join(json.dumps(node) + "\n" for node in nodes), encoding="utf-8")
+        chunks_file.write_text("".join(
+            json.dumps({"id": f"inc-{name}", "document_id": "inc-n1", "text": f"text {name}"}) + "\n"
+            for name in chunks), encoding="utf-8")
+        with principal_scope(world.principal):
+            state = load.live_pack_state("inc", graph, docs, vec)
+            loaded = load.load_nodes_incremental("inc", nodes_file, world.ctx["builder"], {}, state["nodes"], graph,
+                                                 docs, state["doc_node_spaces"], vec=vec, sql=sql)
+            done = load.load_chunks_incremental("inc", chunks_file, vec, docs, state["chunks"], sql=sql)
+            load.incremental_finalize("inc", graph, docs, vec, state, set(loaded[5]), set(done[5]), set(), True,
+                                      len(nodes), len(chunks), sql=sql)
+    world.close()
+    assert world.run("sql", "SELECT count(*) FROM ontology_nodes WHERE node_id = 'inc-n3'") == [(1,)]
+    assert world.run("graph", "SELECT count(*) FROM graph_nodes WHERE node_id = 'inc-n3'") == [(0,)]
+    for scope in (None, "inc"):
+        assert _hits(world.audit(scope, json_values=True)) == {}
+
+
 def test_incremental_registry_leftovers_are_not_findings(world):
     """증분 적재가 남기는 옛 공간의 등록부 행과 지운 노드의 등록부 행은 결함이 아니다."""
     world.run("sql", "INSERT INTO ontology_nodes(space, node_type, node_id) VALUES ('resource', 'Document', ?)",
@@ -370,6 +402,32 @@ def test_leftover_document_of_another_pack_is_an_owner_finding(world):
         assert _hits(world.audit(scope)) == {"document_owner_differs": 1, "document_space_differs": 1}
 
 
+@pytest.mark.parametrize("axis", ["vector", "source"])
+def test_missing_graph_node_does_not_hide_an_owner_conflict(world, axis):
+    """그래프 노드가 없는 id에서 벡터나 원문의 팩이 문서와 다르면 두 팩에 모두 나온다."""
+    if axis == "vector":
+        _vector_owner(world)
+    else:
+        world.run("docs", "INSERT INTO doc_sources(source_id, text, metadata, ingested_at) VALUES (?, 'x', ?, '')",
+                  (f"{A}-e3", json.dumps({"pack_id": B})))
+    _graph_missing(world)
+    assert _hits(world.audit()) == {"graph_missing": 1, f"{axis}_owner_differs": 1} == _hits(world.audit(A))
+    assert _hits(world.audit(B)) == {f"{axis}_owner_differs": 1}
+
+
+def test_id_with_documents_in_two_spaces_is_counted_once(world):
+    _document_space(world)
+    _graph_missing(world)
+    assert _hits(world.audit()) == {"graph_missing": 1} == _hits(world.audit(A))
+
+
+def test_foreign_edge_inside_one_pack_is_counted_once(world):
+    """두 끝점이 모두 A의 노드인 B의 엣지는 A의 진단에서 한 번만 센다."""
+    _set_owner(world, "graph", "graph_edges", "properties", "from_id", B, f"{A}-e0")
+    for scope in (None, A, B):
+        assert _hits(world.audit(scope)) == {"edge_endpoint_owner_differs": 1}
+
+
 def test_vector_owner_is_checked_against_a_source_without_graph_node(world):
     _vector_owner_of_source(world)
     for scope in (None, A, B):
@@ -415,6 +473,31 @@ def test_empty_pack_values_are_rows_without_pack(world, value):
                       + (f"json('{value}')" if value != "''" else "''") + ") WHERE source_id = ?", (f"{A}-src",))
     tables = world.audit()["checks"]["rows_without_pack"]["tables"]
     assert tables["doc_sources"]["count"] == 1
+
+
+@pytest.mark.parametrize("value", ["5", "true", json.dumps({"note": SECRET}), json.dumps([SECRET])])
+def test_pack_values_that_are_not_strings_name_no_pack(world, value):
+    """문자열이 아닌 ``pack_id``는 어느 팩의 조회에도 걸리지 않는다. 값은 팩 이름으로 출력하지 않는다."""
+    for role, table, column, key, row_id in (("docs", "doc_sources", "metadata", "source_id", f"{A}-src"),
+                                             ("graph", "graph_nodes", "properties", "node_id", f"{A}-e3")):
+        world.run(role, f"UPDATE {table} SET {column} = json_set({column}, '$.pack_id', json(?)) WHERE {key} = ?",
+                  (value, row_id))
+    whole = world.audit(json_values=True)
+    assert SECRET not in json.dumps(whole)
+    assert set(whole["packs_with_findings"]) == {A}
+    tables = whole["checks"]["rows_without_pack"]["tables"]
+    assert tables["doc_sources"] == {"count": 1, "fallback_tagged": 0}
+    assert tables["graph_nodes"]["count"] == 1
+    assert _hits(world.audit(A)) == whole["packs_with_findings"][A]
+
+
+def test_json_check_follows_the_source_tag(world):
+    """``source``로 소유를 정한 원문의 깨진 값도 그 팩의 결함이다."""
+    world.run("docs", "UPDATE doc_sources SET metadata = ? WHERE source_id = ?",
+              (json.dumps({"source": A, "score": float("nan")}), f"{A}-src"))
+    whole = world.audit(json_values=True)
+    assert whole["packs_with_findings"][A]["json_not_standard"] == 1
+    assert _hits(world.audit(A, json_values=True))["json_not_standard"] == 1
 
 
 @pytest.mark.parametrize("column", ["created_by", "node_id"])
@@ -540,6 +623,28 @@ def test_five_file_audit_refuses_a_store_that_changes(tmp_path, monkeypatch):
     assert _hits(world.audit()) == {"graph_missing": 1}
 
 
+@pytest.mark.parametrize("role", ["graph", "docs", "sql", "vec"])
+def test_five_file_audit_does_not_block_writers(tmp_path, monkeypatch, role):
+    """진단하는 동안 다른 연결이 기다리지 않고 확정한다. WAL이 아닌 ``opencrab.db``도 같다."""
+    world = _build("five", tmp_path, monkeypatch)
+    written = []
+
+    def write(self) -> None:
+        conn = admin._connect_write(world.path(role))
+        try:
+            conn.execute("PRAGMA busy_timeout = 0")
+            conn.execute("CREATE TABLE probe(x)")
+            written.append(role)
+        finally:
+            conn.close()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(audit._Audit, "edges", write)
+        with pytest.raises(admin.AdminError, match="store_changed"):
+            world.audit()
+    assert written == [role]
+
+
 def _grow(world: World, count: int) -> None:
     """B 팩의 행을 모든 표에서 늘린다."""
     props = "json_object('pack_id', 'beta', 'pad', 'x' || i)"
@@ -604,6 +709,52 @@ def test_one_pack_does_not_read_the_rows_of_other_packs(world, monkeypatch):
     assert grown > before + 3000, "양성 대조군: 커진 팩의 진단은 그만큼 읽는다"
 
 
+@pytest.mark.parametrize("json_values", [False, True])
+def test_tables_without_a_pack_index_are_scanned_once(world, monkeypatch, json_values):
+    """실행한 문장마다 실행 계획을 보고 표를 통째로 훑은 횟수를 센다."""
+    statements: list[str] = []
+    real = admin.connect_read
+
+    def connect_read(path: Path, *, immutable: bool):
+        conn = real(path, immutable=immutable)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    with monkeypatch.context() as patched:
+        patched.setattr(admin, "connect_read", connect_read)
+        out = world.audit(A, json_values=json_values)
+    scans = dict.fromkeys(("doc_nodes", "doc_sources"), 0)
+    conn = real(world.path("docs"), immutable=False)
+    for sql in statements:
+        for table in scans:
+            if f"FROM {table}" in sql and "min(space)" not in sql:
+                scans[table] += sum(str(row[3]).startswith(f"SCAN {table}")
+                                    for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}"))
+    conn.close()
+    assert out["full_scans"][-2:] == ["doc_nodes", "doc_sources"]
+    assert scans == {"doc_nodes": 1, "doc_sources": 1}
+
+
+def test_memory_does_not_follow_the_number_of_ids(world):
+    """원문만 있는 id를 크게 늘려도 진단이 쥐는 메모리는 묶음의 크기에 머문다."""
+    import tracemalloc
+
+    def peak(scope: str | None) -> int:
+        tracemalloc.start()
+        try:
+            assert _hits(world.audit(scope)) == {}
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    before = {scope: peak(scope) for scope in (None, B)}
+    world.run("docs", "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000) "
+                      "INSERT INTO doc_sources(source_id, text, metadata, ingested_at) "
+                      "SELECT 'many-' || i, 'x', json_object('pack_id', 'beta'), '' FROM n")
+    for scope, small in before.items():
+        assert peak(scope) < small + 2_000_000, scope  # id 하나에 약 130바이트를 쥐면 4 MB 가까이 는다
+
+
 def test_missing_pack_index_scans_once_and_says_so(world):
     """팩 색인이 없어도 판정은 같다. 훑은 표를 결과에 적는다."""
     for name in ("idx_doc_nodes_pack", "idx_doc_sources_pack", "idx_edges_pack"):
@@ -640,6 +791,35 @@ def test_cli_exit_codes_and_output(world):
     unknown = _cli(world, "no-such-pack")
     assert unknown.exit_code == 2 and json.loads(unknown.stdout)["error"] == "pack_not_found"
     assert _cli(world).exit_code == 2 and _cli(world, A, "--all").exit_code == 2
+    empty = _cli(world, "")
+    assert empty.exit_code == 2 and json.loads(empty.stdout)["error"] == "pack_not_found"
+
+
+@pytest.mark.parametrize("content", ["text", "truncated"])
+def test_unreadable_file_is_not_a_failed_verdict(single, tmp_path, content):
+    """읽지 못한 파일은 실패 판정(1)이 아니라 진단하지 못함(2)이다."""
+    broken = tmp_path / "set" / "single.db"
+    broken.parent.mkdir()
+    whole = single.path("graph").read_bytes()
+    broken.write_bytes(b"not a database " * 500 if content == "text" else whole[:len(whole) // 3])
+    result = _cli(single, "--all", "--file", str(broken))
+    assert result.exit_code == 2, result.output
+    out = json.loads(result.stdout)
+    assert out["error"] == "store_unreadable" and str(tmp_path) not in out["detail"]
+
+
+def test_store_with_old_columns_is_not_a_failed_verdict(tmp_path, monkeypatch):
+    world = World("five", tmp_path, monkeypatch)
+    world.run("sql", "ALTER TABLE packs RENAME COLUMN status TO old_status")
+    result = _cli(world, "--all")
+    assert result.exit_code == 2 and json.loads(result.stdout)["error"] == "store_unreadable"
+
+
+def test_vector_table_name_ignores_case(world):
+    """벡터 저장소는 대소문자만 다른 컬렉션 이름으로도 같은 표를 연다."""
+    _vector_owner(world)
+    settings = world.settings.model_copy(update={"vector_collection": VEC.upper()})
+    assert _hits(audit.audit_packs(settings, None)) == {"vector_owner_differs": 1}
 
 
 def test_output_holds_no_body_and_no_property_value(world):
