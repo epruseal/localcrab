@@ -291,7 +291,7 @@ def test_a_real_pack_delete_repairs_the_map(single):  # noqa: F811
 
 
 def _steps(store) -> int:
-    """검색 한 번이 돈 SQLite 가상 기계 명령 수. 읽은 행 수에 비례한다."""
+    """검색 한 번이 돈 SQLite 가상 기계 명령 수."""
     conn, count = store._fts_read.holder.conn, [0]
 
     def tick() -> int:
@@ -310,7 +310,6 @@ def _steps(store) -> int:
 def test_sql_work_after_a_write_follows_the_changed_rows(tmp_path, analyzed):
     def measure(size: int) -> dict[str, int]:
         store = _store(tmp_path / f"{size}.db")
-        fts = "INSERT INTO doc_sources_fts(doc_sources_fts"
         writes = {
             "same": (lambda: None, (0, 0)),
             "changed 1": (lambda: _fill(store, 1), (0, 1)),
@@ -321,18 +320,16 @@ def test_sql_work_after_a_write_follows_the_changed_rows(tmp_path, analyzed):
         got = {}
         try:
             _fill(store, size)
-            # 구절 조회는 FTS5 세그먼트마다 문장을 돈다. 두 크기의 세그먼트 수를 같게 둔다.
-            store._conn.execute(f"{fts}, rank) VALUES ('automerge', 0)")
             if analyzed:
                 store._conn.execute("ANALYZE")
             store._conn.commit()
             for key, (write, expected) in writes.items():
-                store._conn.execute(f"{fts}) VALUES ('optimize')")
-                store._conn.commit()
                 store.keyword_search("zzznone", pack_ids=["p"])
                 before = _counts(store)
                 write()
-                got[key] = _steps(store)
+                first = _steps(store)
+                # 같은 검색을 다시 돈 값은 지도 밖의 일(FTS5 세그먼트마다 도는 구절 조회)이다.
+                got[key] = first - _steps(store)
                 after = _counts(store)
                 assert (after[0] - before[0], after[1] - before[1]) == expected, key
             return got
@@ -343,9 +340,10 @@ def test_sql_work_after_a_write_follows_the_changed_rows(tmp_path, analyzed):
     # 원문이 열 배여도 전체 구축만 늘어난다. 여유 20은 색인 페이지를 넘는 차이다.
     assert large["build"] > 5 * small["build"]
     for key in ("same", "changed 1", "changed 30", "unrelated"):
-        assert large[key] <= small[key] + 20, key
-        assert large[key] < large["build"] / 2, key
-    assert small["unrelated"] <= small["same"] + 20
+        assert large[key] <= small[key] + 20, (key, small, large)
+        assert large[key] < large["build"] / 2, (key, small, large)
+    for got in (small, large):
+        assert max(got["same"], got["unrelated"]) <= 20 < got["changed 1"] < got["changed 30"], (small, large)
 
 
 def test_many_changes_build_the_map_again(store, path, monkeypatch):
