@@ -2606,7 +2606,7 @@ def test_kuzu_data_added_to_an_empty_single_root_refuses_to_start(tmp_path, monk
     from opencrab.stores import factory
     from opencrab.stores._legacy_data import UnmigratedDataError
 
-    root = _authorized_root(tmp_path, monkeypatch)
+    root = _authorized_root(tmp_path, monkeypatch).root
     monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
     settings = Settings(
         STORAGE_MODE="local", LOCAL_DATA_DIR=str(root), SINGLE_SQLITE_FILE=str(root / "single.db"), EMBED_DIM=_DIM,

@@ -141,23 +141,29 @@ def test_kuzu_data_next_to_a_graph_that_another_process_holds_open(tmp_path) -> 
         first.close()
 
 
-def test_kuzu_data_with_an_empty_postgres_graph_refuses_to_start(tmp_path) -> None:
+def test_kuzu_data_with_an_empty_postgres_graph_refuses_to_start(tmp_path, monkeypatch) -> None:
+    from functools import partial
+
     from opencrab.config import Settings
+    from opencrab.stores import pg_graph_store
     from opencrab.stores._legacy_data import UnmigratedDataError
-    from opencrab.stores.factory import make_graph_store
+    from opencrab.stores.factory import _get_pg_engine, make_graph_store
     from tests._version_pg_env import PG_URL, PgVersionEnv
 
     if not PG_URL:
         pytest.skip("OPENCRAB_PG_TEST_URL not set")
     env = PgVersionEnv(prefix="t773")
+    # 팩토리는 public 스키마를 쓴다. 다른 시험의 행이 섞이지 않게 이 시험의 스키마로 돌린다.
+    monkeypatch.setattr(pg_graph_store, "PGGraphStore", partial(pg_graph_store.PGGraphStore, schema=env.schema))
+    settings = Settings(STORAGE_MODE="pg", LOCAL_DATA_DIR=str(tmp_path), POSTGRES_URL=env.url)
     try:
-        settings = Settings(STORAGE_MODE="pg", LOCAL_DATA_DIR=str(tmp_path), POSTGRES_URL=env.url)
         (tmp_path / "graph.kuzu").write_bytes(b"kuzu")
         with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 8"):
             make_graph_store(settings)
         env.graph.upsert_node("Person", "n1", {"name": "one"})
         assert make_graph_store(settings).count_nodes() == 1
     finally:
+        _get_pg_engine(settings.postgres_url).dispose()
         env.close()
 
 
