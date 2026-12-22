@@ -13,6 +13,7 @@ import uuid
 
 import pytest
 
+from opencrab.pack import load as pack_load
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.stores._sql_graph_base import EDGE_PACK_INDEX, GRAPH_STORE_SCHEMA
 from opencrab.stores.local_graph_store import LocalGraphStore
@@ -44,6 +45,23 @@ def _write_two_nodes_and_an_edge(store) -> None:
     store.upsert_node("Document", "a", {"pack_id": "p"}, "resource")
     store.upsert_node("Document", "b", {"pack_id": "p"}, "resource")
     store.upsert_edge("Document", "a", "rel", "Document", "b", {"pack_id": "p"})
+
+
+def _guarded_single_write(stores, pack_id: str) -> None:
+    """단일 SQLite의 쓰기 단위 검사를 거쳐 새 노드 둘과 엣지 하나를 쓰고, 커밋 뒤 읽는다."""
+    graph, docs, vec, _sql = stores
+    shared = graph.shared_file
+    count_sql = pack_load.build_count_sql(SQLITE)["edges"]
+    before = graph._fetch_one(count_sql, {"pack": pack_id})[0]
+    incarnation = shared.pack_incarnation(pack_id)
+    with shared.unit_of_work():
+        shared.require_write_layout(node_indexes=True, docs=docs, graph=graph, vec=vec)
+        shared.validate_pack_writes({pack_id: incarnation})
+        for node_id in ("e822-a", "e822-b"):
+            graph.upsert_node("Entity", node_id, {"pack_id": pack_id, "name": node_id})
+        assert graph.upsert_edge("Entity", "e822-a", "rel", "Entity", "e822-b", {"pack_id": pack_id})
+    assert graph.get_node("Entity", "e822-a")["name"] == "e822-a"
+    assert graph._fetch_one(count_sql, {"pack": pack_id})[0] == before + 1
 
 
 # ---------------------------------------------------------------------------
@@ -112,26 +130,13 @@ def test_single_file_write_layout(tmp_path, monkeypatch, statement, accepted):
     # 여는 동안의 판정이 아니라 쓰기 단위의 재판정을 보려고, 연 뒤에 색인을 만든다.
     stores = _make_four(settings)
     try:
-        graph, docs, vec, _sql = stores
-        shared = graph.shared_file
-        conn = sqlite3.connect(built.root / "single.db")
-        conn.execute(statement)
-        conn.close()
-        incarnation = shared.pack_incarnation(built.pack_id)
-
-        def write():
-            with shared.unit_of_work():
-                shared.require_write_layout(node_indexes=True, docs=docs, graph=graph, vec=vec)
-                shared.validate_pack_writes({built.pack_id: incarnation})
-                graph.upsert_node("Entity", "n1", {"pack_id": built.pack_id, "name": "changed"})
-
-        if accepted:
-            write()
-            assert graph.get_node("Entity", "n1")["name"] == "changed"
-        else:
+        with contextlib.closing(sqlite3.connect(built.root / "single.db")) as conn:
+            conn.execute(statement)
+        if not accepted:
             with pytest.raises(PackWriteRejectedError, match="graph schema is unavailable"):
-                write()
+                _guarded_single_write(stores, built.pack_id)
             return
+        _guarded_single_write(stores, built.pack_id)
     finally:
         _close_all(stores)
     with _Holder(str(built.root)) as holder:
@@ -144,7 +149,7 @@ def test_single_file_write_layout(tmp_path, monkeypatch, statement, accepted):
 
 
 def test_backup_and_restore_keep_an_indexed_store_writable(tmp_path, monkeypatch):
-    """백업, 검증, 복원은 색인을 옮긴다. 복원한 root를 열면 쓰기 판정을 통과한다."""
+    """백업, 검증, 복원은 색인을 옮긴다. 복원한 root를 열면 노드와 엣지를 쓴다."""
     from tests.test_single_backup import _backup
     from tests.test_single_restore import _restore
 
@@ -162,11 +167,8 @@ def test_backup_and_restore_keep_an_indexed_store_writable(tmp_path, monkeypatch
     assert rc == 0, out
     stores = _make_four(settings)
     try:
-        graph, docs, vec, _sql = stores
-        shared = graph.shared_file
-        assert _has_index(graph._conn) and graph.schema_state == "target"
-        with shared.unit_of_work():
-            shared.require_write_layout(node_indexes=True, docs=docs, graph=graph, vec=vec)
+        assert _has_index(stores[0]._conn) and stores[0].schema_state == "target"
+        _guarded_single_write(stores, built.pack_id)
     finally:
         _close_all(stores)
 
