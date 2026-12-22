@@ -185,6 +185,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab claim-data-dir` | PostgreSQL에 팩을 쓰는 데이터 디렉터리를 지금 `LOCAL_DATA_DIR`로 바꾼다. 기본은 읽기 전용이고 `--apply`로 적용한다([절차](./docs/pack-contract-layer.md#8-한-postgresql의-팩에-쓰는-데이터-디렉터리는-하나다-947)) |
 | `opencrab packs list` | `<LOCAL_DATA_DIR>/packs/` 아래에서 찾은 팩 목록 |
 | `opencrab packs show <pack_id>` | 팩 매니페스트 상세 |
+| `opencrab packs audit PACK_ID\|--all` | 팩의 그래프, 노드 문서, 원문, 등록부, 벡터가 서로 맞는지 읽기 전용으로 진단한다(`--limit`, `--json-values`, `--file <세트>/single.db`, [검사 표](./docs/pack-contract-layer.md#팩-정합성-진단-237)) |
 | `opencrab packs backfill-pack-id` | 노드와 엣지에 `pack_id` 역보충 (기본 dry-run, `--dry-run/--no-dry-run`, `--apply`로 적용, `--assume-pack-id`) |
 | `opencrab packs move-nodes` | 단일 SQLite 모드에서 노드 id와 임베딩을 유지해 팩 소속을 이동한다. 기본 동작은 dry run이다. |
 | `opencrab packs reindex-bm25` | BM25 캐시 강제 재구성 |
@@ -219,7 +220,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 
 배치마다 잠금 안에서 이동 집합 전체의 행과 BM25 색인 내용, 외부 표시 참조를 다시 대조하므로 이 옵션은 읽기량이나 잠금 시간을 제한하지 않는다. 색인 대조는 옮길 문서를 하나씩 보는 쪽과 배치마다 색인 전체를 두 번 읽는 쪽 가운데 싼 쪽으로 한다([대조 방법과 예외](./docs/issue-541-db-bm25.md#421-단일-모드의-보호-rowid-판정777-729-918-924)). 첫 쓰기 전에 표준 오류로 출력한 원장 경로와 `manifest_sha256`을 원장과 분리해 보관한다. 정상 결과에도 같은 해시를 출력한다.
 
-중단 뒤에는 `--resume --manifest <원장> --manifest-sha256 <저장한-해시> --backup-to <기존-백업-디렉터리>`로 남은 배치를 처리한다. `--reverse`에도 같은 해시가 필요하며 누락이나 불일치면 백업과 쓰기 전에 거부한다. `--reverse`는 같은 원장으로 이동 전 상태를 복원한다. 재개와 역방향에는 선택 옵션을 지정하지 않는다. BM25 색인 손상으로 거부되면 재개해도 끝나지 않는다. 서비스를 멈추고 `opencrab packs bm25-index rebuild --yes`로 색인을 고친 뒤 재개하거나 역방향으로 되돌린다([거부 뒤의 상태](./docs/issue-541-db-bm25.md#421-단일-모드의-보호-rowid-판정777-729-918-924)). 재개와 역방향은 마지막에 색인 전체를 `opencrab packs bm25-index verify`와 같은 기준으로 확인하고, 손상이 있으면 `bm25_index_damaged`로 거부한다. 이때 이동 내용은 이미 커밋되어 있고 되돌아가지 않는다. 실패 결과의 `index_notice`가 이 상태를 알린다.
+중단 뒤에는 `--resume --manifest <원장> --manifest-sha256 <저장한-해시> --backup-to <기존-백업-디렉터리>`로 남은 배치를 처리한다. `--reverse`에도 같은 해시가 필요하며 누락이나 불일치면 백업과 쓰기 전에 거부한다. `--reverse`는 같은 원장으로 이동 전 상태를 복원한다. 재개와 역방향에는 선택 옵션을 지정하지 않는다. BM25 색인 손상으로 거부되면 재개해도 끝나지 않는다. 서비스를 멈추고 `opencrab packs bm25-index rebuild --yes`로 색인을 고친 뒤 재개하거나 역방향으로 되돌린다([거부 뒤의 상태](./docs/issue-541-db-bm25.md#421-단일-모드의-보호-rowid-판정777-729-918-924)). 적용, 재개, 역방향은 마지막에 옮긴 문서의 색인과 문서가 없는 자리에 남은 게시물을 확인하고, 손상이 있으면 `bm25_mapping_content`로 거부한다. 이때 이동 내용은 이미 커밋되어 있고 되돌아가지 않는다. 실패 결과의 `index_notice`가 이 상태를 알린다.
 
 재개와 역방향은 이미 완료한 노드를 다시 쓰지 않으며 원장과 해시를 바꾸지 않는다. 원장의 배치가 연결성분이나 판본 묶음을 나누면 그 구간을 한 트랜잭션으로 처리한다. 지금 판의 계획은 연결성분과 판본 묶음을 나누지 않는다.
 
@@ -286,7 +287,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 
 두 가지 임베딩 백엔드를 지원합니다.
 
-**`openai` (기본)**: OpenAI 호환 임베딩 서버(LM Studio, Ollama 등)를 primary로, 로컬 GGUF를 fallback으로 쓰는 `ResilientEmbeddingFunction` 구조입니다. KURE-v1(한국어 특화, 1024d)이 기본 모델입니다. GGUF 폴백은 KURE-v1-Q8_0(약 635MB, 품질 우선)을 자동 다운로드하며, 외부 서버 없이도 완전 로컬로 동작할 수 있습니다(`pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요). 저사양 환경은 `LOCAL_GGUF_PATH`로 Q4_K_M(438MB) 등 다른 양자화를 지정할 수 있습니다. 폴백이 적재한 모델은 마지막 사용 뒤 일정 시간(생성자 인자 `idle_unload_seconds`, 기본 120초)이 지나면 내려놓습니다(`Llama.close()` 뒤에 glibc에서는 `malloc_trim`으로 힙 반환을 시도합니다). 다음 폴백 호출이 모델을 다시 올립니다(설계: `docs/issue-508-gguf-fallback-release.md`).
+**`openai` (기본)**: OpenAI 호환 임베딩 서버(LM Studio, Ollama 등)를 primary로, 로컬 GGUF를 fallback으로 쓰는 `ResilientEmbeddingFunction` 구조입니다. KURE-v1(한국어 특화, 1024d)이 기본 모델입니다. GGUF 폴백은 KURE-v1-Q8_0(약 635MB, 품질 우선)을 자동 다운로드하며, 외부 서버 없이도 완전 로컬로 동작할 수 있습니다(`pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요). 저사양 환경은 `LOCAL_GGUF_PATH`로 Q4_K_M(438MB) 등 다른 양자화를 지정할 수 있습니다. 폴백이 적재한 모델은 마지막 사용 뒤 일정 시간(생성자 인자 `idle_unload_seconds`, 기본 120초)이 지나면 내려놓습니다(`Llama.close()` 뒤에 glibc에서는 `malloc_trim`으로 힙 반환을 시도합니다). 다음 폴백 호출이 모델을 다시 올립니다(설계: `docs/issue-508-gguf-fallback-release.md`). 폴백은 512토큰을 넘는 입력을 창으로 나눠 임베딩하고 벡터 하나로 합치므로 긴 문서는 길이에 비례해 오래 걸립니다(설계: `docs/issue-657-fallback-long-input.md`).
 
 **`local` (롤백 옵션)**: ChromaDB 기본 EF, all-MiniLM-L6-v2 ONNX, 384d. 설정 없이 바로 동작하지만 한국어 검색 품질이 낮습니다.
 

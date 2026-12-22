@@ -13,8 +13,8 @@ Function signatures mirror ``opencrab/auth.py``'s: every function takes
 short-lived connection/transaction -- no ORM session to thread through
 call sites, same as every other ``opencrab.auth`` function.
 
-**``status == 'ready'`` is NOT proof an anchor exists (#170, design v4
-§3.2).** ``ready`` has two different producers with two different meanings:
+**``status == 'ready'`` is NOT proof an anchor exists (#170).**
+``ready`` has two different producers with two different meanings:
 a pack that went through the ``creating`` -> ``ready`` (or ``partial`` ->
 ``ready``) lifecycle really does have a graph anchor node, but a pack
 registered by ``ensure_default_pack`` (the default pack) or by the
@@ -45,7 +45,7 @@ VISIBILITIES = ("private", "public-read", "public-fork")
 
 PACK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-# Registry lifecycle states (#170, design v4 §3.2). ``ready`` is the
+# Registry lifecycle states (#170). ``ready`` is the
 # absorbing state: nothing transitions out of it, and nothing transitions
 # back into ``creating``. See ``begin_pack_creation``/``mark_pack_ready``/
 # ``mark_pack_partial``/``promote_partial_pack`` for the three transitions
@@ -108,8 +108,8 @@ def validate_pack_id_format(
     return None
 
 
-# #148: default-pack id prefix + random suffix, mirroring create_pack's
-# collision-suffix shape -- never `default-{user_id}` (that string-convention
+# #148: default-pack id prefix; ``new_default_pack_id`` adds 16 random hex
+# digits -- never `default-{user_id}` (that string-convention
 # design was rejected: it exposes user_id, couples the pack_id format to the
 # user_id format, and can't stop a second process from racing to the same id).
 _DEFAULT_PACK_ID_PREFIX = "default-"
@@ -617,7 +617,7 @@ def begin_pack_creation(
     graph: Any = None,
 ) -> str:
     """Reserve a pack_id in ``status='creating'`` -- the start of the
-    two-phase creation lifecycle (#170, design v4 §3.2/§3.5): the slug is
+    two-phase creation lifecycle (#170): the slug is
     claimed here, before the caller has written the pack's graph anchor and
     its first content (#939).
     Until that load ends and the row is promoted (``mark_pack_ready``) or
@@ -776,8 +776,8 @@ def ensure_default_pack(sql: Any, owner_id: str, *, conn: Any = None) -> str:
     a string convention like ``default-{user_id}`` (rejected design: leaks
     user_id, couples the pack_id format to the user_id format, and can't
     stop two processes from racing to the same id). Instead the id is a
-    random ``default-{8 hex}`` slug, same shape as ``create_pack``'s
-    collision suffix, and uniqueness-per-owner is enforced by
+    random ``default-{16 hex}`` slug (see ``new_default_pack_id``), and
+    uniqueness-per-owner is enforced by
     ``idx_packs_one_default`` (the partial unique index migrated in
     ``sql_store.py``), not by anything in this function.
 
@@ -983,18 +983,20 @@ def delete_pack_row(
     actually removed.
 
     Registry row only -- does NOT touch any graph/doc/sql/vector content
-    tagged with this pack_id. Used only as ``pack_create``'s compensating
-    delete for the ONE branch in this design that deletes at all (#170,
-    design v4 §3.0): an anchor identity conflict caught BEFORE
-    ``builder.add_node`` is ever called, where "no content exists" is
-    proven by control flow, not by a probe. After that first writer call,
+    tagged with this pack_id. It is the compensating delete of a
+    ``creating`` row that the same call reserved, BEFORE that call writes
+    any content (#170). ``pack_create`` and
+    ``pack_ingest(create_if_missing=True)`` use it for an anchor identity
+    conflict. ``pack_fork`` uses it when a check before its first write
+    rejects the fork. There, "no content exists" is
+    proven by control flow, not by a probe. After the first writer call,
     a pack whose anchor cannot be confirmed is demoted with
     ``mark_pack_partial`` instead -- never deleted. (Failures past a
     CONFIRMED anchor -- an optional store rejecting it, or per-item ingest
     errors -- do not keep the row from ``ready`` and are reported only in the
     tool response; see ``pack_create``'s docstring for that distinction.)
-    A full ``pack_delete`` (removing content too) is a separate,
-    not-yet-built tool.
+    ``opencrab.pack.load.delete_pack`` is the separate operator function
+    that removes the content too.
 
     ``only_status`` (#170): when given, the DELETE only matches rows whose
     ``status`` is in this set -- ``AND status IN (...)``. Callers that
@@ -1258,7 +1260,7 @@ def assert_writable(
 
     The status check runs FIRST -- immediately after the ``pack is None``
     check, before the owner/visibility branches -- and on failure raises
-    ``PackNotFoundError`` regardless of ownership (#170, design v4 §3.3). An
+    ``PackNotFoundError`` regardless of ownership (#170). An
     incomplete pack (``creating``/``partial``) must be unobservable, full
     stop: if it instead raised ``PackForbiddenError`` for a non-owner it
     would confirm the pack's existence to someone who has no business
