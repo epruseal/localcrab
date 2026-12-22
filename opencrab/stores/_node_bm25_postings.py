@@ -16,7 +16,7 @@
 위의 문서만 지워지면, 옛 게시물은 FTS5가 세그먼트를 병합할 때까지 어휘 표에도 보이지 않을 수 있다.
 그동안 만든 인증은 그 자리를 어긋난 집합에 넣지 못한다. 병합 뒤 드러난 여분 용어를 `scan_matches`는
 찾고 문서마다 하는 대조는 찾지 못한다. 그래서 이동의 계획, 첫 쓰기 전 확인, 마지막 확인은
-`scan_matches`를 쓴다.
+`scan_matches`를 쓴다. 배치 안에서는 고른 방법에 따라 이 손상을 그 배치에서 거부하거나 마지막 확인에서 거부한다.
 """
 from __future__ import annotations
 
@@ -36,7 +36,8 @@ PHRASE_MAX_TERMS = 4096
 
 # 문서마다 대조하는 토큰 하나의 시간은 훑는 토큰 몇 개의 시간과 같은가. 훑기는 색인의 토큰 100만 개당
 # 약 0.18초였다. 문서마다 하는 대조는 토큰당 62에서 137마이크로초였고 비율로는 340에서 750이다. 큰
-# 색인에서 비율이 크다(#924 측정). 가운데 값을 쓴다. 이 값은 속도만 바꾸고 답을 바꾸지 않는다.
+# 색인에서 비율이 크다(#924 측정). 가운데 값을 쓴다. 이 값은 속도와
+# 위에 적은 숨은 손상을 찾는 시점을 바꾼다. 손상을 성공으로 바꾸지는 않는다.
 SCANNED_PER_CHECKED = 500
 
 
@@ -57,7 +58,9 @@ def scan_matches(conn: sqlite3.Connection, expected: Mapping[int, Sequence[str]]
 
 def postings_match(conn: sqlite3.Connection, certificate: Certificate,
                    expected: Mapping[int, Sequence[str]]) -> bool:
-    """`scan_matches`와 같은 답을 싼 쪽으로 낸다. ``certificate``는 지금 색인에 유효해야 한다.
+    """싼 쪽으로 대조한다. ``certificate``는 지금 색인에 유효해야 한다.
+
+    인증을 만든 뒤 드러난 게시물만 고른 방법에 따라 답이 다르다(위 설명).
 
     인증이 보증하지 않는 손상된 문서가 있으면 어차피 훑어야 하므로 모두 한 번에 훑는다.
     """

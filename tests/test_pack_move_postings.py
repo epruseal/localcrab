@@ -92,9 +92,22 @@ def test_change_between_batches_stops_the_next_batch(env, path, node_id, kind):
             with env.shared.unit_of_work() as conn:
                 _corrupt(conn, node_id, kind)
 
-    with pytest.raises(MoveConflictError, match="bm25_mapping_content"):
+    with pytest.raises(MoveConflictError, match="bm25_mapping_content") as stopped:
         _apply(env, plan, after_batch=change)
     assert sorted(_packs(env).values()) == ["alpha", "destination-long"]
+    assert "2개 중 1개" in stopped.value.index_notice
+
+
+def test_missing_mapping_between_batches_reports_the_committed_batch(env):
+    """매핑 행이 없어진 손상도 앞 배치가 커밋된 것을 알린다."""
+    def change(index):
+        with env.shared.unit_of_work() as conn:
+            conn.execute(f"DELETE FROM {bm25.DOCS} WHERE node_id='z'")
+
+    with pytest.raises(MoveConflictError, match="bm25_mapping_keys") as stopped:
+        _apply(env, _plan(env), after_batch=change)
+    assert _packs(env) == {"a": "destination-long"}
+    assert "2개 중 1개" in stopped.value.index_notice
 
 
 @pytest.mark.parametrize(("kind", "certified"), [
@@ -166,8 +179,11 @@ def test_damage_unknown_to_the_certificate_is_refused_before_any_write(env, node
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("ended", ["refused", "interrupted"])
-def test_replay_does_not_turn_damage_of_an_earlier_run_into_success(env, reverse, ended):
-    """앞선 실행이 비운 자리에 게시물이 남아 있으면 재개와 역방향도 끝에서 거부한다."""
+def test_replay_does_not_turn_damage_of_an_earlier_run_into_success(env, path, reverse, ended):
+    """배치 사이에 드러난 숨은 손상은 어느 대조로도 성공이 되지 않고, 재개와 역방향도 거부한다.
+
+    checked는 손상을 모르고 z를 옮겨 비운 자리에 게시물을 남긴다. scanned는 z를 옮기기 전에 멈춘다.
+    """
     def damage(index):
         if index == 0:
             with env.shared.unit_of_work() as conn:
@@ -177,12 +193,18 @@ def test_replay_does_not_turn_damage_of_an_earlier_run_into_success(env, reverse
 
     with pytest.raises((MoveConflictError, RuntimeError), match="bm25_mapping_content|interrupted") as stopped:
         _apply(env, _plan(env), after_batch=damage)
-    assert isinstance(stopped.value, MoveConflictError) is (ended == "refused")
-    assert _packs(env) == {"a": "destination-long", "z": "destination-long"}
+    moved = {"a": "destination-long", "z": "destination-long" if path == "checked" else "alpha"}
+    assert isinstance(stopped.value, MoveConflictError) is (path == "scanned" or ended == "refused")
+    assert _packs(env) == moved
     for _ in range(2):
-        with pytest.raises(MoveConflictError, match="bm25_index_damaged"):
+        with pytest.raises(MoveConflictError) as again:
             env.mover.resume(env.manifest, backup_to=env.backup, manifest_sha256=stopped.value.manifest_sha256,
                              reverse=reverse)
+        # scanned의 손상은 문서가 있는 자리에 있어 첫 쓰기 전에 거부한다.
+        assert (str(again.value), "2개 중 2개" in again.value.index_notice) == (
+            ("bm25_index_damaged", True) if path == "checked" else ("bm25_mapping_content", False))
+        if path == "scanned":
+            assert "2개 중 0개" in again.value.index_notice and _packs(env) == moved
 
 
 def test_apply_leaves_a_sound_index(env):
@@ -222,8 +244,10 @@ def test_replay_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, monke
 
 
 @pytest.mark.parametrize("moved", ["first", "second"])
-def test_cli_reports_damage_that_appears_between_batches(tmp_path, monkeypatch, moved):
-    """배치 사이에 드러난 손상은 끝에서 실패로 보고되고, 이동은 커밋된 채로 남는다.
+def test_cli_reports_damage_that_appears_between_batches(tmp_path, monkeypatch, path, moved):
+    """배치 사이에 드러난 손상은 실패로 보고되고, 커밋된 배치는 그대로 남으며 그 수를 알린다.
+
+    checked는 두 배치를 커밋한 뒤 끝에서, scanned는 첫 배치만 커밋하고 다음 배치에서 거부한다.
 
     단일 DB에는 색인을 다시 만드는 명령이 없다(#942). 거부된 명령은 데이터를 바꾸지 않는다.
 
@@ -283,7 +307,8 @@ def test_cli_reports_damage_that_appears_between_batches(tmp_path, monkeypatch, 
     assert len(order) == 2 and failed.exit_code == 1, failed.output
     report = json.loads(failed.stdout[failed.stdout.index("{\n"):])
     assert report["verified"] is False and report["conflicts"] == ["bm25_mapping_content"]
-    assert "커밋" in report["index_notice"] and "#942" in report["index_notice"]
+    committed = 2 if path == "checked" else 1
+    assert f"2개 중 {committed}개" in report["index_notice"] and "#942" in report["index_notice"]
 
     def state():
         graph, docs, vec, sql = stores = _make_four(settings)
@@ -302,7 +327,8 @@ def test_cli_reports_damage_that_appears_between_batches(tmp_path, monkeypatch, 
                 store.close()
 
     before = state()
-    assert before[-3:] == [[("move-target",), ("move-target",)]] * 3
+    packs = sorted([("move-target",), ("move-target" if path == "checked" else source,)])
+    assert [sorted(rows) for rows in before[-3:]] == [packs] * 3
     index = ["packs", "bm25-index"]
     checked = runner.invoke(main, [*index, "verify"])
     assert checked.exit_code == 1 and json.loads(checked.stdout)["ok"] is False
@@ -310,9 +336,10 @@ def test_cli_reports_damage_that_appears_between_batches(tmp_path, monkeypatch, 
                                  "--manifest-sha256", report["manifest_sha256"], "--backup-to", str(backups)])
     refused = json.loads(again.stdout)
     assert again.exit_code == 1 and refused["verified"] is False
-    assert refused["conflicts"] == ["bm25_mapping_content" if moved == "first" else "bm25_index_damaged"]
-    # first는 재개의 첫 쓰기 전에 거부하므로 커밋 안내가 없다.
-    assert ("index_notice" in refused) is (moved == "second")
+    # 비운 자리의 손상만 재개의 첫 쓰기 전에 보이지 않는다.
+    late = path == "checked" and moved == "second"
+    assert refused["conflicts"] == ["bm25_index_damaged" if late else "bm25_mapping_content"]
+    assert f"2개 중 {2 if late else 0}개" in refused["index_notice"]
     dropped = runner.invoke(main, [*index, "drop", "--yes"])
     assert dropped.exit_code == 1 and "guarded unit of work" in str(dropped.exception)
     filled = runner.invoke(main, [*index, "backfill"])
