@@ -1,0 +1,151 @@
+"""#924: 문서마다 하는 게시물 대조가 어휘 전체를 읽는 토큰 열 비교와 같은 답을 낸다."""
+from __future__ import annotations
+
+import random
+import re
+import sqlite3
+
+import pytest
+
+from opencrab.stores import _fts_rowid_guard as guard
+from opencrab.stores import _node_bm25_postings as postings
+from opencrab.stores import _node_bm25_sqlite as bm25
+
+_VOCAB_READ = re.compile(rf"FROM\s+(?:main\.)?{bm25.VINST}\s+(?!WHERE term=)", re.IGNORECASE)
+_TERMS = ["a", "b", "c", "b", "d", "한글", "한글자", bm25.fts_term("가" * 2000), "e_1"]
+
+
+@pytest.fixture
+def conn():
+    value = sqlite3.connect(":memory:", isolation_level=None)
+    for ddl in bm25.ddl_statements():
+        if ddl.startswith("CREATE VIRTUAL TABLE"):
+            value.execute(ddl)
+    yield value
+    value.close()
+
+
+def _put(conn, rowid, terms):
+    conn.execute(f"DELETE FROM {bm25.FTS} WHERE rowid=?", (rowid,))
+    conn.execute(f"INSERT INTO {bm25.FTS}(rowid,tokens) VALUES (?,?)", (rowid, " ".join(terms)))
+
+
+def _exact(conn, expected):
+    """수정 전의 비교. 문서마다 어휘 전체를 읽는다."""
+    return all(
+        [tuple(row) for row in conn.execute(
+            f"SELECT offset,term FROM {bm25.VINST} WHERE doc=? ORDER BY offset,term", (doc_key,))]
+        == list(enumerate(terms)) for doc_key, terms in expected.items())
+
+
+def _both(conn, expected):
+    """두 대조의 답이 수정 전 비교와 같은지 보고 (답, 문서별 대조의 어휘 전체 읽기 수)를 낸다."""
+    answer = _exact(conn, expected)
+    assert postings.scan_matches(conn, expected) is answer
+    certificate = guard.acquire(conn, bm25.FTS, f"main.{bm25.VINST}")
+    seen = []
+    conn.set_trace_callback(seen.append)
+    try:
+        assert postings.postings_match(conn, certificate, expected) is answer
+    finally:
+        conn.set_trace_callback(None)
+    return answer, sum(1 for sql in seen if _VOCAB_READ.search(sql))
+
+
+@pytest.mark.parametrize("limit", [postings.PHRASE_MAX_TERMS, 4])
+@pytest.mark.parametrize(("indexed", "same"), [
+    (_TERMS, True),
+    (["x", *_TERMS], False),
+    ([*_TERMS[:4], "x", *_TERMS[4:]], False),
+    ([*_TERMS, "x"], False),
+    (_TERMS[1:], False),
+    (_TERMS[:3] + _TERMS[4:], False),
+    (_TERMS[:-1], False),
+    (["b", "a", *_TERMS[2:]], False),
+    ([*_TERMS[:-2], _TERMS[-1], _TERMS[-2]], False),
+    (_TERMS[::-1], False),
+    (_TERMS[4:] + _TERMS[:4], False),
+    ([*_TERMS[:3], "c", *_TERMS[4:]], False),
+    ([], False),
+], ids=["same", "extra_first", "extra_middle", "extra_last", "missing_first", "missing_middle", "missing_last",
+        "swap_first", "swap_last", "reversed", "rotated", "repeat_count", "empty_index"])
+def test_document_check_answers_like_the_vocabulary_scan(conn, monkeypatch, limit, indexed, same):
+    monkeypatch.setattr(postings, "PHRASE_MAX_TERMS", limit)
+    _put(conn, 1, _TERMS)
+    _put(conn, 7, indexed)
+    _put(conn, 9, ["other"])
+    assert _both(conn, {7: _TERMS}) == (same, 0)
+    assert _both(conn, {1: _TERMS, 7: _TERMS, 9: ["other"]}) == (same, 0)
+
+
+def test_empty_and_unindexed_documents(conn):
+    _put(conn, 1, [])
+    _put(conn, 2, ["a"])
+    assert _both(conn, {}) == (True, 0)
+    assert _both(conn, {1: []}) == (True, 0)
+    assert _both(conn, {2: []}) == (False, 0)
+    # 색인에 없는 문서는 docsize 행이 없어 훑어서 답한다.
+    assert _both(conn, {3: ["a"]}) == (False, 1)
+    assert _both(conn, {3: [], 1: [], 2: ["a"]}) == (True, 1)
+
+
+def test_long_document_without_a_unique_term_falls_back_to_one_scan(conn, monkeypatch):
+    monkeypatch.setattr(postings, "PHRASE_MAX_TERMS", 3)
+    text = ["a", "b", "c"] * 3
+    _put(conn, 1, text)
+    _put(conn, 2, text)
+    assert _both(conn, {1: text, 2: text}) == (True, 1)
+    _put(conn, 2, ["a", "b", "c", "a", "c", "b", "a", "b", "c"])
+    assert _both(conn, {1: text, 2: text}) == (False, 1)
+
+
+def test_anchor_must_stand_once_at_its_own_place(conn, monkeypatch):
+    """조각의 구문이 다른 자리에서 맞는 것만으로는 받지 않는다."""
+    monkeypatch.setattr(postings, "PHRASE_MAX_TERMS", 2)
+    expected = ["p", "q", "r", "s", "t", "u"]
+    _put(conn, 1, ["p", "q", "t", "u", "r", "s"])
+    assert _both(conn, {1: expected}) == (False, 0)
+    _put(conn, 1, expected)
+    assert _both(conn, {1: expected}) == (True, 0)
+
+
+@pytest.mark.parametrize("limit", [2, 3, 5, 64])
+def test_random_sequences_answer_like_the_vocabulary_scan(conn, monkeypatch, limit):
+    monkeypatch.setattr(postings, "PHRASE_MAX_TERMS", limit)
+    rng = random.Random(limit)
+    answers = {True: 0, False: 0}
+    for _ in range(300):
+        expected = rng.choices("abc", k=rng.randint(0, 9)) + rng.sample("uvwxyz", rng.randint(0, 4))
+        rng.shuffle(expected)
+        indexed = list(expected)
+        change = rng.randrange(5)
+        if change == 1 and len(indexed) > 1:
+            left, right = rng.sample(range(len(indexed)), 2)
+            indexed[left], indexed[right] = indexed[right], indexed[left]
+        elif change == 2 and indexed:
+            cut = rng.randrange(len(indexed))
+            indexed = indexed[cut:] + indexed[:cut]
+        elif change == 3 and indexed:
+            indexed[rng.randrange(len(indexed))] = rng.choice("abcuvwxyz")
+        elif change == 4:
+            indexed.insert(rng.randint(0, len(indexed)), rng.choice("abcuvwxyz"))
+        _put(conn, 5, indexed)
+        answer, _ = _both(conn, {5: expected})
+        assert answer is (indexed == expected)
+        answers[answer] += 1
+    assert min(answers.values()) > 50
+
+
+@pytest.mark.parametrize("damage", ["overlaid", "docsize_missing"])
+def test_uncertified_rows_are_read_exactly(conn, damage):
+    expected = ["a", "b"]
+    if damage == "overlaid":
+        # docsize 행을 잃은 게시물 위에 문서가 겹쳐 있다. 토큰 수와 구문은 맞지만 여분 용어가 있다.
+        _put(conn, 4, ["ghost", "z"])
+        conn.execute(f"DELETE FROM {bm25.FTS}_docsize WHERE id=4")
+        conn.execute(f"INSERT INTO {bm25.FTS}(rowid,tokens) VALUES (4,'a b')")
+        assert _both(conn, {4: expected}) == (False, 1)
+    else:
+        _put(conn, 4, expected)
+        conn.execute(f"DELETE FROM {bm25.FTS}_docsize WHERE id=4")
+        assert _both(conn, {4: expected}) == (True, 1)

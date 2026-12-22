@@ -13,7 +13,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from opencrab.locking import write_lock
+from opencrab.stores import _fts_rowid_guard
 from opencrab.stores import _node_bm25_sqlite as bm25
+from opencrab.stores._node_bm25_postings import postings_match, scan_matches
 from opencrab.stores.backup import backup_single_root
 from opencrab.versions import move as versions_move
 from opencrab.versions import owned as versions_owned
@@ -281,13 +283,6 @@ class MoveNodes:
                     result.append((table, row))
         return result
 
-    def _logical_mapping(self, conn, row):
-        mapping = dict(row)
-        doc_key = mapping.pop("doc_key")
-        mapping["tokens"] = [tuple(item) for item in conn.execute(
-            f"SELECT offset,term FROM main.{bm25.VINST} WHERE doc=? ORDER BY offset,term", (doc_key,))]
-        return mapping
-
     def _derived(self, row, config):
         node = self.docs._row_to_node(row)
         limit = int(config["max_text_chars"] or "0")
@@ -297,19 +292,27 @@ class MoveNodes:
                 "updated_at": str(row["updated_at"] or ""),
                 "tokens": [(index, term) for index, term in enumerate(terms)]}
 
-    def _collect(self, conn, ids, config, sources=()):
+    def _collect(self, conn, ids, config, sources=(), certificate=None):
+        """색인의 게시물은 ``certificate``가 있으면 문서마다, 없으면 색인을 한 번 훑어 대조한다(#924)."""
         result = self._rows(conn, ids, sources)
         docs = {(row["space"], row["node_id"]): row for table, row in result if table == "doc_nodes"}
         mappings = {}
         for row in conn.execute(f"SELECT * FROM main.{bm25.DOCS} WHERE node_id IN (SELECT value FROM json_each(?))",
                                 (json.dumps(sorted(ids)),)):
-            mappings[(row["space"], row["node_id"])] = self._logical_mapping(conn, row)
+            mappings[(row["space"], row["node_id"])] = dict(row)
         if set(docs) != set(mappings):
             raise MoveConflictError("bm25_mapping_keys")
+        postings = {}
         for key, doc in docs.items():
-            if _fingerprint(mappings[key]) != _fingerprint(self._derived(doc, config)):
+            mapping, derived = mappings[key], self._derived(doc, config)
+            doc_key = mapping.pop("doc_key")
+            postings[doc_key] = [term for _, term in derived["tokens"]]
+            mapping["tokens"] = derived["tokens"]
+            if _fingerprint(mapping) != _fingerprint(derived):
                 raise MoveConflictError("bm25_mapping_content")
-            result.append((bm25.DOCS, mappings[key]))
+            result.append((bm25.DOCS, mapping))
+        if not (scan_matches(conn, postings) if certificate is None else postings_match(conn, certificate, postings)):
+            raise MoveConflictError("bm25_mapping_content")
         for row in conn.execute(f"SELECT space,node_id FROM main.{bm25.PENDING}"):
             if row[1] in ids:
                 raise MoveConflictError("bm25_pending")
@@ -548,13 +551,13 @@ class MoveNodes:
                                      or entry["owner"] not in revisions):
                 raise MoveConflictError("manifest_format")
 
-    def _check(self, conn, plan, ids, *, final=False, reverse=False, remaining_nodes=None):
+    def _check(self, conn, plan, ids, *, final=False, reverse=False, remaining_nodes=None, certificate=None):
         if self._packs(conn, plan["from"], plan["to"]) != plan["packs"]:
             raise MoveConflictError("pack_incarnation_changed")
         if self._index_config(conn) != plan["index"]:
             raise MoveConflictError("bm25_config_changed")
         self._global_checks(conn, plan["from"], plan["to"])
-        rows = self._collect(conn, set(plan["ids"]), plan["index"], _owners(plan))
+        rows = self._collect(conn, set(plan["ids"]), plan["index"], _owners(plan), certificate)
         current = {self._key(table, row): row for table, row in rows}
         expected = [entry for entry in plan["entries"] if self._entry_node(entry) in ids]
         if set(current) != {self._key(item["table"], item["before"]) for item in plan["entries"]}:
@@ -581,6 +584,11 @@ class MoveNodes:
         elif not final and len(states) != 1:
             raise MoveConflictError("mixed_batch")
         return states
+
+    def _check_locked(self, conn, *args, **kwargs):
+        """쓰기 잠금 안의 `_check`. 인증은 부를 때마다 지금 색인에서 얻는다. 없으면 색인을 한 번 읽어 만든다."""
+        certificate = _fts_rowid_guard.acquire(conn, bm25.FTS, f"main.{bm25.VINST}")
+        return self._check(conn, *args, certificate=certificate, **kwargs)
 
     def _write(self, conn, item, reverse):
         table = item["table"]
@@ -696,7 +704,7 @@ class MoveNodes:
                 self.shared.require_write_layout(node_indexes=True, docs=self.docs, graph=self.graph, vec=self.vec)
                 self.shared.validate_pack_writes(plan["packs"])
                 remaining = set()
-                self._check(conn, plan, ids, reverse=reverse, remaining_nodes=remaining)
+                self._check_locked(conn, plan, ids, reverse=reverse, remaining_nodes=remaining)
                 targets = self._version_batch(conn, plan, remaining, target)
                 pending = [item for item in entries if self._entry_node(item) in remaining]
                 result["done"] += len(entries) - len(pending)
@@ -708,7 +716,7 @@ class MoveNodes:
                         self._write(conn, item, reverse)
                     if targets:
                         versions_move.bump_member_gen(conn, (source, target))
-                if self._check(conn, plan, ids, reverse=reverse) != {"done"}:
+                if self._check_locked(conn, plan, ids, reverse=reverse) != {"done"}:
                     raise MoveConflictError("batch_not_complete")
                 if targets:
                     # 확정 직전 검증(#807 N3). 트리거는 logical_targets만 바뀐 상태를 잡지 못한다.
