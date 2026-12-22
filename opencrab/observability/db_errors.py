@@ -92,9 +92,15 @@ def safe_error_text(exc: BaseException) -> str:
 
     SQLAlchemy가 감싼 예외는 ``orig``(드라이버 예외)의 형 이름을 쓴다. psycopg2 ``diag``가 있으면 SQLSTATE,
     제약, 표, 열 이름을 더한다. 예: ``CheckViolation [23514] constraint=c pg_table=t``.
+
+    예외를 올리지 않는다. 속성 읽기가 실패하면 ``exc``의 형 이름만 돌려준다. 실패 처리 경로의 기록 인자를
+    만드는 함수이므로, 이 함수의 오류가 원래 실패 처리(영수증 반환, 예외 변환)를 바꾸면 안 된다(#906).
     """
-    orig = getattr(exc, "orig", None) or exc
-    return " ".join([type(orig).__name__, *_diag_parts(getattr(orig, "diag", None))])
+    try:
+        orig = getattr(exc, "orig", None) or exc
+        return " ".join([type(orig).__name__, *_diag_parts(getattr(orig, "diag", None))])
+    except Exception:  # noqa: BLE001 - a log argument must not change the failure path
+        return type(exc).__name__
 
 
 def _links(exc: BaseException) -> tuple[list[BaseException], bool]:
@@ -149,9 +155,15 @@ def redacted_chain_text(exc: BaseException) -> str:
     """연쇄 요약 한 줄. 바깥 예외부터 원인 순서로 형 이름과 식별자를 ``<-``로 잇는다.
 
     예: ``VersionWriteError <- IntegrityError <- CheckViolation [23514] constraint=c pg_table=t``.
+
+    예외를 올리지 않는다. 연쇄 읽기가 실패하면(``orig`` 속성이 예외를 올리는 경우 등) ``exc``의 형 이름만
+    돌려준다. 이유는 :func:`safe_error_text`와 같다(#906).
     """
-    links, truncated = _links(exc)
-    names = [" ".join([type(link).__name__, *_own_diag_parts(link)]) for link in links]
+    try:
+        links, truncated = _links(exc)
+        names = [" ".join([type(link).__name__, *_own_diag_parts(link)]) for link in links]
+    except Exception:  # noqa: BLE001 - a log argument must not change the failure path
+        return type(exc).__name__
     if truncated:
         names.append("...")
     return " <- ".join(names)

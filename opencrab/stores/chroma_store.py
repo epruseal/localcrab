@@ -255,7 +255,8 @@ class ChromaStore:
             self._available = True
         except Exception as exc:
             if self._local_mode:
-                logger.warning("ChromaDB local init failed: %s", exc)
+                # #906: 문장은 저장 경로를 담을 수 있다. #713과 같이 식별자만 싣는다.
+                logger.warning("ChromaDB local init failed: %s", safe_error_text(exc))
             else:
                 # #713: the host setting can be a URL with userinfo, and the client quotes it.
                 logger.warning(

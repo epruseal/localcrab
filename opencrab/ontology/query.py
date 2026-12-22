@@ -26,6 +26,7 @@ from itertools import chain, zip_longest
 from typing import Any
 
 from opencrab.common.pack_tags import canonicalize_pack_alias
+from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.search_trace import observed, span
 from opencrab.ontology import bm25 as _bm25_mod
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
@@ -2286,10 +2287,10 @@ class HybridQuery:
             # #168: this receipt's stores map flows straight into an MCP
             # response (pack.py's legacy ingest path, via write_source) --
             # str(exc) here would put a ChromaDB backend's own error text
-            # there. Full detail goes to the operator log; the caller gets
-            # only the exception's type name, same shape as
-            # source_writer.py's doc-store/vector-store catches.
-            logger.warning("Ingest to ChromaDB failed: %s", exc, exc_info=True)
+            # there. The caller gets only the exception's type name.
+            # #906: 이 쓰기가 임베딩을 하므로 운영 기록에도 예외 형 연쇄만
+            # 싣고 추적은 싣지 않는다.
+            logger.warning("Ingest to ChromaDB failed: %s", redacted_chain_text(exc))
             result["stores"]["chromadb"] = f"error: {type(exc).__name__}"
 
         # Doc-store mutations happen outside ingest() today, but vector
