@@ -239,16 +239,19 @@ def test_an_unknown_receipt_is_a_500(rest, monkeypatch, path, body, method, stor
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("error", "code", "graph_status"), [
-    (GraphSchemaMigrationRequired, 503, "unavailable (GraphSchemaMigrationRequired)"),
-    (GraphWriteUnavailable, 503, "unavailable (GraphWriteUnavailable)"),
-    (TimeoutError, 500, "error: TimeoutError"),
+# The operator log has the cause. The REST handler logs the type of an exception that
+# reaches it. The builder logs the text of one that it puts in the receipt.
+@pytest.mark.parametrize(("error", "code", "graph_status", "logged"), [
+    (GraphSchemaMigrationRequired, 503, "unavailable (GraphSchemaMigrationRequired)",
+     "GraphSchemaMigrationRequired"),
+    (GraphWriteUnavailable, 503, "unavailable (GraphWriteUnavailable)", "GraphWriteUnavailable"),
+    (TimeoutError, 500, "error: TimeoutError", SECRET),
 ])
 @pytest.mark.parametrize(("path", "body", "method"), [
     ("/api/nodes", NODE_ARGS, "upsert_node"), ("/api/edges", EDGE_ARGS, "upsert_edge"),
 ])
 def test_a_refused_write_has_the_same_body(
-    either, monkeypatch, caplog, path, body, method, error, code, graph_status
+    either, monkeypatch, caplog, path, body, method, error, code, graph_status, logged
 ):
     either.env.seed_endpoints()
 
@@ -259,7 +262,7 @@ def test_a_refused_write_has_the_same_body(
     stores = _assert_refused(either, either.post(path, body), code)
     assert stores["graph"] == graph_status
     assert not either.has_node() and not either.has_edge()
-    assert error.__name__ in caplog.text  # the operator log has the cause
+    assert logged in caplog.text
 
 
 def test_an_exception_outside_the_builder_is_a_500(rest, monkeypatch, caplog):
