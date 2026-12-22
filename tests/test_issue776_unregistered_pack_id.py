@@ -202,7 +202,7 @@ def test_leftover_content_without_an_anchor_is_enough(env, orphan):
 def edge_only(env):
     """An edge tagged ``left`` between two nodes of another pack."""
     for node_id in ("n1", "n2"):
-        env.seed_node(node_id, pack=OTHER)
+        env.seed_node(node_id, pack=OTHER, props={"title": node_id})  # a fork copies only titled documents
     env.conn.execute(
         "INSERT INTO graph_edges (from_type, from_id, relation, to_type, to_id, properties) "
         "SELECT a.node_type, a.node_id, 'cites', b.node_type, b.node_id, '{\"pack_id\": \"left\"}' "
@@ -304,13 +304,28 @@ def graph_store(request, tmp_path):
         engine.dispose()
 
 
+def set_edge_properties(store, properties: dict[str, Any]) -> None:
+    raw = json.dumps(properties)
+    if isinstance(store, LocalGraphStore):
+        store._conn.execute("UPDATE graph_edges SET properties = ?", (raw,))
+        store._conn.commit()
+        return
+    from sqlalchemy import text
+
+    with store._engine.begin() as conn:
+        conn.execute(text(f"UPDATE {store._table('graph_edges')} SET properties = CAST(:p AS jsonb)"), {"p": raw})
+
+
 @pytest.mark.parametrize("where", ["node", "edge"])
 @pytest.mark.parametrize(("tag", "reads_as"), TAGS)
 def test_has_pack_rows_agrees_with_the_read_paths(graph_store, where, tag, reads_as):
     graph_store.upsert_node("Item", "a", {"pack_id": tag} if where == "node" else {})
     graph_store.upsert_node("Item", "b", {})
     if where == "edge":
-        graph_store.upsert_edge("Item", "a", "touches", "Item", "b", {"pack_id": tag})
+        # The current write path refuses a tag that is not a text. Only older
+        # rows have one, so the test writes the stored value itself.
+        graph_store.upsert_edge("Item", "a", "touches", "Item", "b", {})
+        set_edge_properties(graph_store, {"pack_id": tag})
 
     assert graph_store.list_pack_ids() == ({reads_as} if reads_as else set())
     found = {pid for pid in ("p", "5", "1.5", "True", "0", "0.0", "False", "None", "")

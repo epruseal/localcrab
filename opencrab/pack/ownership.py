@@ -626,7 +626,7 @@ def begin_pack_creation(
     """
     return _negotiate_pack_id(
         sql, owner_id, pack_id, title, description, forked_from, status=PACK_STATUS_CREATING,
-        incarnation=incarnation,
+        incarnation=incarnation, graph=graph,
     )
 
 
