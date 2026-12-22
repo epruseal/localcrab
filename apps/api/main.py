@@ -447,20 +447,15 @@ def _build_context() -> ApiContext:
 def _stop_bm25_worker(hybrid: Any) -> None:
     """Stop the BM25 rebuild worker, then wait until it ends (#568).
 
-    REST ingest starts that worker once the query object has a doc store. A
-    store that closes under a worker in mid-read leaves a thread that uses a
-    closed store. The wait has no time limit. It ends when the worker finishes
-    its current round, so shutdown time follows the build in progress. Section
-    3.3 of docs/issue-568-rest-doc-store.md states the contract.
+    REST ingest starts that worker once the query object has a doc store.
+    ``HybridQuery.stop_bm25_worker`` holds the contract that REST and MCP share
+    (#590). REST waits without a time limit, so shutdown time follows the build
+    in progress. Section 3.3 of docs/issue-568-rest-doc-store.md states it.
     """
     if hybrid is None:
         return
     try:
-        hybrid.shutdown_bm25()
-        worker = hybrid._bm25_worker  # noqa: SLF001 -- the join API is this class's own
-        if worker is not None and worker.is_alive():
-            logger.warning("BM25 rebuild worker still running; waiting for it before closing stores")
-            hybrid._bm25_join()  # noqa: SLF001
+        hybrid.stop_bm25_worker()
     except Exception as exc:
         logger.debug("Failed to stop the BM25 worker: %s", exc)
 
@@ -482,7 +477,7 @@ def _close_context(ctx: ApiContext | None) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> Any:
-    from opencrab.mcp.http_app import refuse_stale_shared_secret_env
+    from opencrab.mcp.http_app import mcp_shutdown_scope, refuse_stale_shared_secret_env
 
     refuse_stale_shared_secret_env()
     # The assignment itself is INSIDE the try, not before it. Two hazards, one
@@ -492,19 +487,24 @@ async def lifespan(app: FastAPI) -> Any:
     # asynchronous interrupt landing between the assignment and the try would
     # do the same. _close_context reads through getattr, so it copes with the
     # attribute never having been set.
-    try:
-        # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
-        # 그래서 기동 단계만 감싼다. yield는 밖에 두어 종료 단계의 예외는 그대로 둔다.
-        with db_errors.reraise_redacted(logger, "API startup failed"):
-            app.state.context = _build_context()
-            # #147: the registry/graph reconciliation guard needs a live sql + graph
-            # store, so it cannot run before _build_context() the way
-            # refuse_stale_shared_secret_env() does -- there is nothing to check
-            # against yet at that point.
-            assert_registry_covers_graph(app.state.context.sql, app.state.context.graph)
-        yield
-    finally:
-        _close_context(getattr(app.state, "context", None))
+    #
+    # #932: the /mcp routes of this app build their own context. The scope closes
+    # it and ends write.lock waits, those of the startup below included, when a
+    # stop signal arrives.
+    async with mcp_shutdown_scope():
+        try:
+            # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
+            # 그래서 기동 단계만 감싼다. yield는 밖에 두어 종료 단계의 예외는 그대로 둔다.
+            with db_errors.reraise_redacted(logger, "API startup failed"):
+                app.state.context = _build_context()
+                # #147: the registry/graph reconciliation guard needs a live sql + graph
+                # store, so it cannot run before _build_context() the way
+                # refuse_stale_shared_secret_env() does -- there is nothing to check
+                # against yet at that point.
+                assert_registry_covers_graph(app.state.context.sql, app.state.context.graph)
+            yield
+        finally:
+            _close_context(getattr(app.state, "context", None))
 
 
 app = FastAPI(
