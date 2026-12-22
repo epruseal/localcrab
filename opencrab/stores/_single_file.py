@@ -944,6 +944,7 @@ class SharedSqliteFile:
 
     def _require_unshadowed_storage(self, conn) -> None:
         from opencrab.stores import _node_bm25_sqlite as nbm
+        from opencrab.stores import _source_change_log as changes
         from opencrab.versions.schema import LOADER_TABLE
         from opencrab.versions.schema import TABLES as VERSION_TABLES
 
@@ -951,7 +952,7 @@ class SharedSqliteFile:
             "packs", "pack_delete_operations", "pack_delete_active", "doc_nodes",
             "doc_sources", "doc_source_integrity", "audit_log", "ontology_nodes",
             "ontology_edges", "graph_nodes", "graph_edges", "idx_doc_sources_fts_source_id",
-            LOADER_TABLE, *VERSION_TABLES, *nbm.OBJECT_NAMES,
+            LOADER_TABLE, *VERSION_TABLES, *nbm.OBJECT_NAMES, changes.TABLE,
         }
         protected.update(
             ascii_identifier(row[0]) for row in conn.execute("SELECT name FROM main.sqlite_master")
@@ -980,6 +981,8 @@ class SharedSqliteFile:
         expected = {ascii_identifier(ddl.split()[5]): ddl for ddl in nbm.ddl_statements() if ddl.startswith("CREATE TRIGGER")}
         expected.update({ascii_identifier(ddl.split()[2]): ddl for ddl in _PACK_WRITE_TRIGGERS})
         expected.update(vschema.expected_triggers())
+        # #955: 원문 변경 기록의 트리거는 있어도 되고 없어도 된다.
+        expected.update(changes.TRIGGERS)
         for name, table, ddl in conn.execute(
             "SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type='trigger'"
         ):
