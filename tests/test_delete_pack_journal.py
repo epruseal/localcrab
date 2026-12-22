@@ -67,7 +67,7 @@ test_available_vectors_axis_requeries_and_reopens_on_live_drift` 가 이 뒤집�
   - ``load_journal(data_dir, pack_name) -> dict | None`` — 없으면 `None`, 읽을 수
     없으면(파싱 실패/스키마 불일치) ``DeletePackJournalCorrupt``.
   - ``save_journal(data_dir, pack_name, payload) -> None`` — 임시파일 + fsync +
-    ``os.replace`` 원자적 교체(선례: opencrab-dump #9 rename 저널과 동형).
+    ``os.replace`` 원자적 교체(원자적 rename 저널과 같은 방식).
   - ``clear_journal(data_dir, pack_name) -> None``.
 - ``delete_pack(pack_name, graph, docs, vec, *, sql=None, resume=False,
   lock_timeout=None)`` — 새 키워드 인자. ``sql`` 은 ``load_chunks`` 의 기존
@@ -411,8 +411,7 @@ class TestJournalAtomicity:
     def test_a_torn_journal_file_aborts_rather_than_being_silently_treated_as_absent(
         self, tmp_path
     ):
-        """파싱 실패를 "저널 없음" 으로 접으면 소유 증거가 사라진 채 재개가 열린다
-        (opencrab-dump #9 rename 저널의 `load_journal` 계약과 동형).
+        """파싱 실패를 "저널 없음" 으로 접으면 소유 증거가 사라진 채 재개가 열린다.
 
         역변이: `load_journal` 이 `json.loads` 실패를 `except Exception: return None`
         으로 삼키면 이 테스트가 실패한다(찢어진 파일을 "새 실행" 으로 오인해 예외

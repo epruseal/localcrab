@@ -603,9 +603,8 @@ class TestTraceabilityRetarget:
 
         적대 검증에서 `self._ev_of[tgt][0]` 을 `[-1]` 로 바꿔도 116건이 전부 통과했다.
         위 테스트가 evidence 1건짜리라 첫/끝을 구분하지 못했기 때문이다. 실팩에서
-        resource 하나에 evidence 가 여러 건 달리는 것은 정상이고(egov-audit 최대 43,
-        n2sf 최대 52, msk-imaging 최대 26), "리타겟된 근거가 어느 것인가"는 팩 의미에
-        직결된다.
+        resource 하나에 evidence 가 여러 건 달리는 것은 정상이고, "리타겟된 근거가
+        어느 것인가"는 팩 의미에 직결된다.
         """
         doc = pack.resource("d", "문서")
         # **등록순과 사전순을 일부러 어긋나게** 둔다. `ev-a/b/c` 순으로 넣으면
@@ -1264,8 +1263,8 @@ class TestDefaults:
 
     적대 검증이 `source_type='reference-public'` 를 `'reference-private'` 로 바꿨는데
     57 건이 전부 통과했다(2026-08-05). 기존 검사가 override 경로만 봤기 때문이다.
-    실측: 호스트 리포의 `Pack()` 대입 60 건 중 `source_type` 을 명시하는 것은 22 건
-    뿐이고 **38 건이 이 기본값에 의존**한다. 이 값은 노드·청크의 최상위 필드로 그대로
+    실측: 저장소 밖 빌더의 `Pack()` 대입 가운데 `source_type` 을 명시하는 것은 일부
+    뿐이고 **나머지는 이 기본값에 의존**한다. 이 값은 노드·청크의 최상위 필드로 그대로
     라이브에 실린다.
     """
 

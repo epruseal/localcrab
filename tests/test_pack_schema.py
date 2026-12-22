@@ -1,7 +1,7 @@
 """팩 소스 계약(opencrab.pack.schema) 테스트.
 
 이 계약이 없어서 실제로 난 사고 두 건을 회귀 검사로 고정한다.
-  - 노드 커스텀 필드가 최상위에 펼쳐져 91만 건이 라이브에 도달하지 못한 건
+  - 노드 커스텀 필드가 최상위에 펼쳐져 대량으로 라이브에 도달하지 못한 건
   - grammar 표 사본이 정본과 드리프트할 수 있던 구조
 """
 
@@ -654,7 +654,7 @@ class TestValidateNode:
             validate_node(_node(properties=["a"]))
 
     def test_legacy_top_level_allowed_by_default(self):
-        """디스크에 91만 건이 남아 있다. 기본값이 이를 거부하면 기존 팩이 전부 죽는다."""
+        """디스크에 그 형태의 팩이 남아 있다. 기본값이 이를 거부하면 기존 팩이 전부 죽는다."""
         validate_node(_node(brand="Yamaha"))
 
     def test_legacy_top_level_rejected_in_strict_mode(self):

@@ -17,7 +17,7 @@
 - ⓕ PG형 fake 위반 0(신규 술어).
 - ⓖ 변형(무조건 OR 복원) → ⓐ red(사본에서 회귀 검출력 증명).
 
-ⓔ(전체 스위트 보존·r11/r12 green·128팩 diff)는 이 파일 밖 — 리드 보고 참고.
+ⓔ(전체 스위트 보존·r11/r12 green·전체 팩 diff)는 이 파일 밖 — 리드 보고 참고.
 """
 from __future__ import annotations
 

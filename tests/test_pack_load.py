@@ -1,7 +1,7 @@
 """``opencrab.pack.load`` — 적재 계층 계약과 행동.
 
 이 모듈은 팩 파일(`{nodes,edges,chunks}.jsonl`)을 4스토어에 반영한다. 생산자와 소비자가
-다른 리포에 있던 동안 아무도 둘을 대조하지 않았고, 그래서 노드 커스텀 필드 91만 건이
+다른 리포에 있던 동안 아무도 둘을 대조하지 않았고, 그래서 노드 커스텀 필드가
 파일에는 있는데 라이브에는 없는 채로 방치됐다. 그 사고를 첫 실행에서 잡았을 검사가
 `TestCustomPropertiesSurvive` 다.
 
@@ -334,7 +334,7 @@ class TestCustomPropertiesSurvive:
     def test_pack_id_in_the_file_never_overwrites_the_loading_pack(self, live, tmp_path):
         """덤프에 내장된 `pack_id` 가 적재 대상 팩을 덮으면 안 된다.
 
-        실사고: 엣지 216,711건이 파일 안의 옛 `pack_id` 로 오염됐다. 원본은
+        실사고: 많은 엣지가 파일 안의 옛 `pack_id` 로 오염됐다. 원본은
         `origin_pack_id` 로 보존하고 `pack_id` 는 적재 대상으로 강제한다.
         이 분기는 파일이 `properties.pack_id` 를 **갖고 있을 때만** 갈린다 —
         그 입력을 안 주면 강제 로직을 지워도 아무도 모른다.
@@ -908,7 +908,7 @@ class TestLoadEdges:
     def test_missing_endpoint_is_skipped_with_a_reason(self, live, tmp_path):
         """사유 집계가 **함수 안**에 있어야 한다 — 호출부에 맡기면 형제 호출부가 빠진다.
 
-        라이브 실손실 131,072 건이 사유 불명으로 누적된 뒤에 그렇게 바뀌었다.
+        라이브 실손실이 사유 불명으로 누적된 뒤에 그렇게 바뀌었다.
         """
         builder, _, _ = live
         ef = _write_jsonl(tmp_path / "edges.jsonl",
@@ -4868,8 +4868,8 @@ class TestPackLiveCountsIsTheSingleSourceOfTruth:
     "카운트가 안 맞는다"로만 보여 원인 추적이 어렵다. 스키마 세부는 스토어를 가진 쪽이
     정본이어야 한다는 것이 이 이관의 전제다(2026-08-11 통합).
 
-    **엣지축이 왜 있는가**: 노드·문서·벡터만 대사하던 동안 by-pack 대비 미적재 엣지
-    187,069건(15팩)이 전 팩 "정상" 판정을 통과했다. 축을 하나 빼면 그 축의 결손은
+    **엣지축이 왜 있는가**: 노드·문서·벡터만 대사하던 동안 by-pack 대비 미적재 엣지가
+    여러 팩에 있었는데도 전 팩이 "정상" 판정을 통과했다. 축을 하나 빼면 그 축의 결손은
     영영 안 보인다 — 그래서 축 집합 자체를 계약으로 건다.
     """
 
