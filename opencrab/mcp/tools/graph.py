@@ -31,16 +31,6 @@ _DECODE_ERROR_NOTE = (
 )
 
 
-# #925: OntologyBuilder reports a failed store as a status string and does not
-# raise. For these two tools, tools/call reads only a top-level "error" key as
-# a failure. Thus a receipt without a graph confirmation gets this fixed text. The
-# text says "did not confirm": after a commit-then-raise (#495) the row can
-# exist. It never quotes a store status or an exception.
-_GRAPH_WRITE_NOT_CONFIRMED = (
-    "the graph store did not confirm this write; see stores.graph for its status"
-)
-
-
 def _drop_decode_errors(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
     """The single rule for marker-bearing store rows in MCP list responses
     (#428): rows the store marked ``property_decode_error`` are removed, and
@@ -148,7 +138,7 @@ def ontology_add_node(
     """
     from opencrab.auth import current_principal
     from opencrab.mcp.tools import _clean_meta, _clean_str, _get_context
-    from opencrab.ontology.builder import graph_write_failed
+    from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, resolve_write_pack
 
     ctx = _get_context()
@@ -194,7 +184,7 @@ def ontology_add_node(
                     tenant_id, space, node_type, billing_result.get("error"),
                 )
         ctx["hybrid"].invalidate_bm25_cache()
-        return result if landed else {"error": _GRAPH_WRITE_NOT_CONFIRMED, **result}
+        return result if landed else {"error": GRAPH_WRITE_NOT_CONFIRMED, **result}
     except (ValueError, NodeIdentityConflict) as exc:
         return {"error": client_error_text("ontology_add_node", exc), "valid": False}
     except PackNotFoundError:
@@ -288,7 +278,7 @@ def ontology_add_edge(
     """
     from opencrab.auth import current_principal
     from opencrab.mcp.tools import _clean_meta, _clean_str, _get_context
-    from opencrab.ontology.builder import graph_write_failed
+    from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, resolve_write_pack
 
     ctx = _get_context()
@@ -333,7 +323,7 @@ def ontology_add_edge(
                     tenant_id, relation, billing_result.get("error"),
                 )
         ctx["hybrid"].invalidate_bm25_cache()
-        return result if landed else {"error": _GRAPH_WRITE_NOT_CONFIRMED, **result}
+        return result if landed else {"error": GRAPH_WRITE_NOT_CONFIRMED, **result}
     except ValueError as exc:
         return {"error": client_error_text("ontology_add_edge", exc), "valid": False}
     except PackNotFoundError:

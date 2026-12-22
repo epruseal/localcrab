@@ -495,9 +495,9 @@ def test_edge_receipt_has_no_stored_node_type(stack_client):
     with stores["graph"]._conn as conn:  # noqa: SLF001 - write the corrupt stored state directly
         conn.execute("UPDATE graph_nodes SET node_type = ? WHERE node_id = ?", (secret, "doc1"))
     response = test_client.post("/api/edges", json=_RECEIPT_EDGE)
-    assert response.status_code == 200, response.text
+    assert response.status_code == 503, response.text  # #927
     assert secret not in response.text
-    assert response.json()["stores"]["graph"] == (
+    assert response.json()["detail"]["stores"]["graph"] == (
         "unavailable (endpoint type lookup failed: lookup_node_type: matched node 'doc1' "
         "has an invalid node_type (str))"
     )
@@ -517,8 +517,9 @@ def test_foreign_lookup_failure_receipt_carries_type_name(stack_client, monkeypa
                         _ForeignStoreError(GraphReadCapabilityUnavailable(f"stored {secret}")))
     if route == "rest":
         response = test_client.post("/api/edges", json=_RECEIPT_EDGE)
-        assert response.status_code == 200
-        text = response.json()["stores"]["graph"]
+        assert response.status_code == 503  # #927
+        assert secret not in response.text
+        text = response.json()["detail"]["stores"]["graph"]
     elif route == "mcp":
         text = graph_tools.ontology_add_edge(**_RECEIPT_EDGE)["stores"]["graph"]
     else:

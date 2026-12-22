@@ -33,6 +33,10 @@ by-pack 적재기(`opencrab.pack.load_versions`)는 실행마다 새 식별자�
 
 MCP 서버의 종료(#932)는 기존 Python logger를 사용한다. 정리 완료는 모든 저장소를 닫은 뒤에만 기록한다. 시한을 넘긴 호출은 풀과 도구 이름, 단조 경과 시간으로 기록한다. 호출자가 쓸 수 없는 도구 이름은 외부 입력이므로 `unknown`으로 적는다. 닫기 실패는 저장소와 오류의 형 이름만 적는다. 인자, 팩 이름과 예외 원문은 기록하지 않는다. 신호 처리기 안에서는 기록하지 않는다. 강제 종료(SIGKILL, 두 번째 SIGINT)와 REST 자체 요청은 이 경계 밖이다. 이벤트 목록은 `docs/issue-932-http-shutdown.md` 2절에 있다.
 
+## REST 감사와 사용량 기록의 경계
+
+REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`를 거친다(#945). 기록하지 못하면 WARNING을 기록 하나에 한 줄 남기고, 응답은 바꾸지 않는다. 줄에는 이벤트 종류, 사용량 기록의 고정 경로와 오류 식별자(`safe_error_text`)만 적는다. 식별자는 오류 형 이름이고, PostgreSQL 오류에는 SQLSTATE와 제약, 표, 열 이름이 붙는다. 문서 저장소가 사용 불가이면 오류 자리에 `unavailable`을 적는다. 질문, 사용자 id, 토큰과 예외 원문은 적지 않는다. 노드와 엣지 쓰기의 `node_upsert`, `edge_upsert` 감사는 빌더가 남긴다. 그 실패는 영수증의 `audit`나 `docs` 상태가 알리므로 이 경계 밖이다. 프로세스 강제 종료로 빠진 기록도 이 경계 밖이다. 시험: `tests/test_issue945_rest_record_loss.py`.
+
 ## 정보 보호와 용량
 
 - 입력 원문, 예외 원문, 자격증명, 개인정보와 팩 내용을 기록하지 않는다. 필요한 구분은 정제된 식별자, 고정된 상태 코드와 집계값으로 한다. 식별자가 민감 정보를 복원하지 않는지도 확인한다.
@@ -52,7 +56,7 @@ MCP 서버의 종료(#932)는 기존 Python logger를 사용한다. 정리 완�
   - 진단에 서버 쪽 문장이 필요하면 DB 사본이나 시험 DB의 서버를 세 값의 기본값(`warning`, `error`, `default`)으로 띄우고 같은 입력으로 재현한다. 끝나면 그 서버와 로그를 지운다.
   - 라이브 서버의 설정 변경은 별도 승인 사안이다. 이 저장소의 변경은 compose 파일과 이 문서뿐이다.
   - 시험: compose 인자 고정 시험은 늘 돈다. 일회용 컨테이너로 서버 로그를 확인하는 시험은 docker가 필요하므로 `OPENCRAB_PG_SERVER_LOG_PROBE=1`로 켠다.
-- 원격 호출자가 받는 응답(#168, #895): 넓은 catch가 잡은 예외는 응답에 고정 문구와 예외 형 이름만 싣는다. `opencrab/mcp/tools/_registry.py`의 `safe_tool_error`가 그 문구를 만들고 원인을 운영 기록에 남긴다. REST `GET /api/nodes`, `GET /api/edges`의 500 응답도 이 함수를 쓴다. 범위 조회 실패도 같다. REST 사용량 집계의 `detail`은 형 이름이고 원인은 경고 기록 한 줄이다. `GET /api/usage`와 `POST /api/ingest` 응답의 사용량 항목이 이 집계를 쓴다. 식별자 요약(`log_safe_text`)도 응답에 싣지 않는다. 데이터에서 만든 제약 이름이 그대로 나오고 psycopg2 밖의 예외 문장은 요약되지 않기 때문이다.
+- 원격 호출자가 받는 응답(#168, #895): 넓은 catch가 잡은 예외는 응답에 고정 문구와 예외 형 이름만 싣는다. `opencrab/mcp/tools/_registry.py`의 `safe_tool_error`가 그 문구를 만들고 원인을 운영 기록에 남긴다. REST `GET /api/nodes`, `GET /api/edges`의 500 응답도 이 함수를 쓴다. 범위 조회 실패도 같다. REST `POST /api/nodes`, `POST /api/edges`의 저장 실패 응답은 고정 문구와 저장소 상태만 싣는다(#927). 예외로 끝난 쓰기의 상태에는 형 이름만 적고, 원인은 이 함수가 운영 기록에 남긴다. REST 사용량 집계의 `detail`은 형 이름이고 원인은 경고 기록 한 줄이다. `GET /api/usage`와 `POST /api/ingest` 응답의 사용량 항목이 이 집계를 쓴다. 식별자 요약(`log_safe_text`)도 응답에 싣지 않는다. 데이터에서 만든 제약 이름이 그대로 나오고 psycopg2 밖의 예외 문장은 요약되지 않기 때문이다.
   - 좁은 catch(`ValueError` 계열, `NodeIdentityConflict`)의 422와 MCP 도구 오류: 형으로는 작성된 안내와 드라이버가 저장된 값을 읽다 올린 `ValueError`를 가를 수 없다. 그래서 `client_error_text`(같은 모듈)는 추적의 마지막 프레임이 `opencrab` 패키지 안일 때만 예외 문장을 돌려준다. 그 밖이면 `safe_tool_error`의 문구다. 판정은 `opencrab/observability/error_origin.py`에 있다. 파일 이름이 절대 경로가 아니거나(`<string>` 같은 의사 이름, 상대 경로) 추적이 없으면 밖으로 본다. 작업 폴더에 따라 판정이 바뀌지 않게 하려고 이런 이름은 경로로 풀지 않는다. 저장소에 닿는 좁은 catch는 이 함수를 쓴다(REST 422 전부, MCP `ontology_add_node`, `ontology_add_edge`, `pack_publish`, `pack_ingest`의 근거 노드와 원문 쓰기 오류, `ontology_lever_simulate`). 순수 입력 검사만 감싸는 catch는 문장을 그대로 싣는다.
   - 영수증과 항목 오류 목록: 저장소 예외 문장을 영수증(`stores`)이나 `edge_errors`에 옮기는 자리는 `receipt_text`(같은 판정 모듈)를 쓴다. 이 패키지가 올린 예외면 문장, 아니면 형 이름이다. 엣지 쓰기의 끝점 조회 실패(`opencrab/ontology/builder.py`, `pack_ingest`의 엣지 오류)와 원문 쓰기의 그래프 쓰기 불가(`opencrab/pack/source_writer.py`)가 그 자리다.
   - 작성된 문장의 규칙: 이 저장소의 예외 문장에는 호출자가 보낸 값과 고정 문구만 넣는다. 저장된 값은 넣지 않는다. 예: `lookup_node_type`은 잘못된 저장 `node_type`의 값 대신 그 형 이름을 싣는다. 이 문장은 엣지 쓰기 영수증으로 응답에 실린다.

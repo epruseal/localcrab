@@ -23,13 +23,22 @@ load_dotenv(REPO_ROOT / "apps" / ".env", override=False)
 load_dotenv(REPO_ROOT / ".env", override=False)
 
 from opencrab.auth import Principal
-from opencrab.common.graph_identity import NodeIdentityConflict
+from opencrab.common.graph_identity import (
+    EdgeIdentityConflict,
+    GraphSchemaMigrationRequired,
+    GraphWriteUnavailable,
+    NodeIdentityConflict,
+)
 from opencrab.config import get_settings
 from opencrab.grammar.validator import describe_grammar
 from opencrab.locking import close_quietly, write_lock
 from opencrab.mcp.tools import client_error_text, safe_tool_error
 from opencrab.observability import db_errors
-from opencrab.ontology.builder import OntologyBuilder
+from opencrab.ontology.builder import (
+    GRAPH_WRITE_NOT_CONFIRMED,
+    OntologyBuilder,
+    graph_write_failed,
+)
 from opencrab.ontology.impact import ImpactEngine
 from opencrab.ontology.query import HybridQuery
 from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
@@ -249,7 +258,15 @@ def _source_owner(docs: Any, source_id: str) -> str | None:
 
 
 def _log_event(docs: Any, event_type: str, user_id: str, details: dict[str, Any]) -> None:
+    """Write one audit or metering row. A lost row never changes the response.
+
+    #945: each lost row leaves one WARNING. It carries only fixed identifiers: the
+    event type, the metered endpoint and the error type. The details hold the
+    question and an exception text can hold a path or a row value, so neither is
+    logged.
+    """
     if not _docs_available(docs):
+        _warn_event_lost(event_type, details, "unavailable")
         return
 
     try:
@@ -258,13 +275,20 @@ def _log_event(docs: Any, event_type: str, user_id: str, details: dict[str, Any]
     except TypeError:
         pass
     except Exception as exc:
-        logger.debug("Audit log write failed for %s: %s", event_type, exc)
+        _warn_event_lost(event_type, details, db_errors.safe_error_text(exc))
         return
 
     try:
         docs.log_event(event_type, payload=details, actor=user_id)
     except Exception as exc:
-        logger.debug("Audit log write failed for %s: %s", event_type, exc)
+        _warn_event_lost(event_type, details, db_errors.safe_error_text(exc))
+
+
+def _warn_event_lost(event_type: str, details: dict[str, Any], reason: str) -> None:
+    logger.warning(
+        "REST audit record lost: event=%s endpoint=%s error=%s",
+        event_type, details.get("endpoint", "-"), reason,
+    )
 
 
 def _count_user_nodes(docs: Any, user_id: str) -> CountResult:
@@ -960,6 +984,38 @@ def analyse_impact(
     return result
 
 
+def _write_not_confirmed(stores: Any) -> HTTPException:
+    """The failure response of a node or edge write that the graph did not confirm (#927).
+
+    The body carries only the fixed text and the store statuses. The codes follow
+    ``_VERSION_STATUS``: 409 when an endpoint is missing or differs from the stored
+    state, 503 when the graph cannot be written or asked, and 500 for every other
+    status, also for one that this function does not know.
+    """
+    graph = stores.get("graph") if isinstance(stores, dict) else None
+    if isinstance(graph, str) and graph.startswith("no match"):
+        code = status.HTTP_409_CONFLICT
+    elif isinstance(graph, str) and (graph == "unavailable" or graph.startswith("unavailable (")):
+        code = status.HTTP_503_SERVICE_UNAVAILABLE
+    else:
+        code = status.HTTP_500_INTERNAL_SERVER_ERROR
+    return HTTPException(
+        status_code=code, detail={"error": GRAPH_WRITE_NOT_CONFIRMED, "stores": stores or {}}
+    )
+
+
+def _write_raised(source: str, exc: Exception) -> HTTPException:
+    """The same response for a write that raised instead of returning a receipt (#927).
+
+    The builder raises when the graph refuses all writes. The cause goes to the
+    operator log only.
+    """
+    safe_tool_error(source, exc)
+    refused = isinstance(exc, (GraphSchemaMigrationRequired, GraphWriteUnavailable))
+    name = type(exc).__name__
+    return _write_not_confirmed({"graph": f"unavailable ({name})" if refused else f"error: {name}"})
+
+
 @app.post("/api/nodes")
 def add_node(
     payload: NodeRequest,
@@ -984,9 +1040,10 @@ def add_node(
     from opencrab.auth import principal_scope
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, resolve_write_pack
 
-    target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
     builder = OntologyBuilder(ctx.graph, ctx.docs, ctx.sql, vec=ctx.vector)
     try:
+        # Without a pack_id this waits for write.lock too, so it is inside the try (#927).
+        target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
         with principal_scope(auth.principal), write_lock():
             response = builder.add_node(
                 payload.space,
@@ -995,7 +1052,11 @@ def add_node(
                 dict(payload.properties),
                 pack_id=target_pack_id,
             )
-            _meter_call(ctx, auth, "/api/nodes")
+            # #927: the builder reports a failed store in the receipt and does not
+            # raise. Meter only a write that the graph confirmed, as MCP does (#66).
+            landed = not graph_write_failed(response.get("stores") or {})
+            if landed:
+                _meter_call(ctx, auth, "/api/nodes")
     except (ValueError, NodeIdentityConflict) as exc:
         # Grammar / required-field validation failure — a client error, not a 500.
         raise HTTPException(status_code=422, detail=client_error_text("add_node", exc)) from exc
@@ -1006,7 +1067,11 @@ def add_node(
         raise HTTPException(status_code=404, detail="pack not found; use pack_create first") from None
     except PackForbiddenError:
         raise HTTPException(status_code=403, detail="PACK_NOT_WRITABLE: not the pack owner") from None
+    except Exception as exc:  # noqa: BLE001 -- the response carries no exception text (#895)
+        raise _write_raised("add_node", exc) from None
 
+    if not landed:
+        raise _write_not_confirmed(response.get("stores"))
     return response
 
 
@@ -1033,9 +1098,10 @@ def add_edge(
     from opencrab.auth import principal_scope
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, resolve_write_pack
 
-    target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
     builder = OntologyBuilder(ctx.graph, ctx.docs, ctx.sql, vec=ctx.vector)
     try:
+        # Without a pack_id this waits for write.lock too, so it is inside the try (#927).
+        target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
         with principal_scope(auth.principal), write_lock():
             response = builder.add_edge(
                 payload.from_space,
@@ -1046,14 +1112,21 @@ def add_edge(
                 payload.properties,
                 pack_id=target_pack_id,
             )
-            _meter_call(ctx, auth, "/api/edges")
-    except ValueError as exc:
+            # #927: see add_node.
+            landed = not graph_write_failed(response.get("stores") or {})
+            if landed:
+                _meter_call(ctx, auth, "/api/edges")
+    except (ValueError, NodeIdentityConflict, EdgeIdentityConflict) as exc:
         raise HTTPException(status_code=422, detail=client_error_text("add_edge", exc)) from exc
     except PackNotFoundError:
         raise HTTPException(status_code=404, detail="pack not found; use pack_create first") from None
     except PackForbiddenError:
         raise HTTPException(status_code=403, detail="PACK_NOT_WRITABLE: not the pack owner") from None
+    except Exception as exc:  # noqa: BLE001 -- the response carries no exception text (#895)
+        raise _write_raised("add_edge", exc) from None
 
+    if not landed:
+        raise _write_not_confirmed(response.get("stores"))
     return response
 
 
