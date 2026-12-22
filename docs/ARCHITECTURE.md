@@ -354,10 +354,13 @@ deny 를 돌려주고 예외를 전파하지 않는다. 조회가 성공하고 �
 양방향 관계 쌍이 같은 이웃에 닿으면 나가는 엣지를 먼저 보고한다(#92,
 `tests/test_find_neighbors_contract.py`).
 
-> **BFS SQL LIMIT 최적화**: `find_neighbors()`는 각 탐색 스텝에서 `remaining = limit - len(results)`를
-> SQL LIMIT에 전달해 fetchall I/O 자체를 줄이고, 내부 루프에서도 limit 도달 시
-> 즉시 break한다. SQL LIMIT만으로는 pack 필터 통과율이 낮을 때 보완이 안 되므로
-> 두 guard를 병용한다.
+> **SQL 백엔드의 이웃 선택(#937)**: `LocalGraphStore`와 `PGGraphStore`의 `find_neighbors()`는
+> 깊이마다 앞선 노드 전체의 엣지 키만 방향별로 한 번에 읽는다. 키를 (앞선 노드, 방향, 관계)
+> 묶음으로 나누고 묶음마다 이웃을 하나씩 돌아가며 고른다. 읽을 수 있는 이웃이 있는 묶음만
+> 차례를 받는다. 속성은 상한에 남은 자리만큼씩 묶어서 읽고, 조건에서 탈락한 후보가 많으면
+> 더 읽는다. 그래서 이웃이 상한보다 많은 허브도 두 방향과 드문 관계를 돌려주고, 결과가
+> 저장 순서와 백엔드에 기대지 않는다. 대신 허브 하나의 비용에 그 허브의 엣지 키 전체를 읽는
+> 시간이 들어간다. 순서 계약은 `opencrab/stores/_graph_protocol.py`의 `find_neighbors`에 있다.
 
 ---
 
@@ -375,6 +378,7 @@ deny 를 돌려주고 예외를 전파하지 않는다. 조회가 성공하고 �
   graph.db-shm      # 공유 메모리 파일 (재구축 가능한 임시 파일이라 마찬가지로 복사하지 않는다)
   doc_store.db      # LocalSQLDocStore (SQLite)
   vectors.db        # SqliteVecStore 기본 벡터 스토어 (SQLite)
+  *.anncache        # 벡터 DB에서 만든 ANN 행 파일 (#956. 지우면 다시 만든다. 백업 대상에서 제외)
   chroma/           # ChromaStore PersistentClient 디렉터리 (옵션 벡터 백엔드)
   docs/             # 2.0.0 전의 JSON 문서 파일(있으면). 서비스는 읽지 않는다
   opencrab.db       # SQLStore (SQLite) — ontology_nodes/edges, impact_records,
@@ -676,9 +680,16 @@ make_vector_store(settings)
   예외로 끝난 호출은 기록을 바꾸지 않는다. 그래서 벡터 레그의 재시도는 재시도의 백엔드를 따르고,
   동시에 도는 다른 질의의 기록과 섞이지 않는다. 재현:
   `.venv/bin/pytest tests/test_query_embedding_fallback_warning.py -q`.
+- **폴백의 긴 입력(#657)**: 로컬 GGUF는 한 번에 512토큰까지 읽는다. 넘는 입력은 자르지 않고 줄바꿈이나
+  공백 근처에서 창으로 나눠 임베딩한 뒤 토큰 수로 가중 평균해 벡터 하나로 합친다. 512토큰 안의 입력은
+  나누지 않는다. CPU 시간은 토큰 수에 비례해 늘고 상한은 없다. 쓰기 도구는 그동안 `write.lock`을 쥔다(#331).
+  나눈 호출은 창 수와 경과 시간을 INFO로 남긴다. 이 변경 전에 폴백으로 쓴 긴 문서의 벡터는 앞부분만
+  반영한 채 남아 있다. 설계: `docs/issue-657-fallback-long-input.md`. 재현:
+  `.venv/bin/pytest tests/test_llamacpp_embedding_windows.py -q`.
 - **호출당 실패 시도 시간 예산**: 팩토리가 `attempt_budget = 2 * OPENAI_TIMEOUT`을 넘긴다(`OPENAI_TIMEOUT`이 0 이하이면 예산 없음). 한 호출에서
   첫 시도 이후 경과 시간이 예산 이상이면 이미 실패한 적이 있는 primary(재시도 대상)를 더 시도하지
-  않는다. 한 번도 실패하지 않은 primary는 예산과 무관하게 시도한다. 예산에 밀린 첫 재시도 대상은
+  않는다. 한 번도 실패하지 않은 primary와, 건너뜀 기한이 지난 뒤 600초 동안 시도되지 않은
+  primary(#594)는 예산과 무관하게 시도한다. 예산에 밀린 첫 재시도 대상은
   다음 호출의 첫 후보가 된다(굶김 방지). 설계와 보장 범위: `docs/issue-581-embed-backoff.md`.
 - **GGUF 자동 다운로드**: `LOCAL_GGUF_PATH` 미설정·파일 없으면 HuggingFace에서 자동 다운로드.
 - **컬렉션 분리**: minilm(384d)과 KURE(1024d)는 차원이 달라 별도 컬렉션 유지. 롤백 즉시 가능.

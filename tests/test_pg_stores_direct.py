@@ -44,17 +44,14 @@ def _drop_schema(pg_engine, schema: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# PGGraphStore — wide-frontier batching (_batch_frontier_edges / _batch_node_props_multi)
+# PGGraphStore — wide-frontier batching of find_neighbors
 # ---------------------------------------------------------------------------
 
 
 class TestPgGraphBatchHelpers:
-    def test_wide_frontier_batches_in_one_round_trip_and_respects_limit(self, pg_engine):
-        """A BFS level whose frontier (120 nodes) is far wider than the
-        traversal's `limit` (30) still resolves correctly: `_batch_frontier_edges`
-        collects every frontier node's candidate edges via one `unnest(...)`
-        query per hop (not one query per frontier node), and the Python
-        'remaining slot' loop still caps total results at `limit`."""
+    def test_wide_frontier_batches_in_few_round_trips_and_respects_limit(self, pg_engine, monkeypatch):
+        """The second hop expands 120 nodes. It reads their edges in one query
+        per direction and confirms them in chunks, not in one query per node."""
         schema = f"t{uuid.uuid4().hex[:12]}_wf"
         store = PGGraphStore(pg_engine, schema=schema)
         try:
@@ -66,12 +63,18 @@ class TestPgGraphBatchHelpers:
                 store.upsert_node("Leaf", f"leaf{i}", {})
                 store.upsert_edge("Person", f"p{i}", "owns", "Leaf", f"leaf{i}", {})
 
-            # depth=2: the hop-1 frontier is all 120 "Person" nodes (>> limit=30).
             results = store.find_neighbors("hub", direction="out", depth=2, limit=30)
             assert len(results) == 30
+            assert {r["depth"] for r in results} == {1}
+
+            queries = []
+            fetch_all = store._fetch_all
+            monkeypatch.setattr(store, "_fetch_all", lambda sql, params: queries.append(sql) or fetch_all(sql, params))
+            results = store.find_neighbors("hub", direction="out", depth=2, limit=150)
+            assert [r["depth"] for r in results] == [1] * 120 + [2] * 30
             ids = [r["properties"]["id"] for r in results]
             assert len(ids) == len(set(ids)), "duplicate neighbour across batched levels"
-            assert {r["depth"] for r in results} <= {1, 2}
+            assert len(queries) == 4, "two hops, each with one key read and one confirmation"
         finally:
             store.close()
             _drop_schema(pg_engine, schema)
@@ -80,18 +83,13 @@ class TestPgGraphBatchHelpers:
         """PG counterpart of test_sql_graph_base.py's same-named test — issue
         #62 follow-up. Confirms ``SqlDialect.json_truthy_text``'s PG branch
         (``jsonb_typeof`` + numeric-cast zero check, not text comparison)
-        agrees with ``_node_passes`` on the same falsy/typed pack_id shapes,
-        via ``_batch_frontier_edges`` (PG's actual find_neighbors query
-        path, not just the SQLite base's). Manually verified live against
-        this same PG instance before this test existed; this pins that
-        verification instead of leaving it a one-off.
+        agrees with ``_node_passes`` on the same falsy/typed pack_id shapes.
         """
         from opencrab.stores._graph_common import _node_passes
 
         schema = f"t{uuid.uuid4().hex[:12]}_pf"
         store = PGGraphStore(pg_engine, schema=schema)
         try:
-            store.upsert_node("Hub", "hub", {})
             variants: dict[str, dict] = {
                 "n_null": {"pack_id": None},
                 "n_missing": {},
@@ -107,71 +105,37 @@ class TestPgGraphBatchHelpers:
             }
             for node_id, props in variants.items():
                 store.upsert_node("Item", node_id, props)
-                store.upsert_edge("Hub", "hub", "touches", "Item", node_id)
 
-            for pack_ids, include_unpackaged in [
+            for case, (pack_ids, include_unpackaged) in enumerate([
                 (["A"], False),
                 (["A"], True),
                 (["5", "True"], False),
                 (["0"], False),
-            ]:
+            ]):
                 pack_set = set(pack_ids)
                 expected = {
                     node_id
                     for node_id, props in variants.items()
                     if _node_passes({**props, "id": node_id}, pack_set, include_unpackaged)
                 }
-                with store._conn() as conn:
-                    rows = store._batch_frontier_edges(
-                        conn, ["hub"], cap=50, out=True,
-                        pack_set=pack_set, include_unpackaged=include_unpackaged,
-                    )
-                actual = {other_id for _t, other_id, _rel, _props in rows.get("hub", [])}
+                # The anchor must pass its own filter, so each case has a hub in its own pack.
+                hub = f"hub{case}"
+                store.upsert_node("Hub", hub, {"pack_id": pack_ids[0]})
+                for node_id in variants:
+                    store.upsert_edge("Hub", hub, "touches", "Item", node_id)
+                rows = store.find_neighbors(hub, "out", 1, 50, pack_ids, include_unpackaged)
+                actual = {row["to_id"] for row in rows}
                 assert actual == expected, (pack_ids, include_unpackaged, actual, expected)
         finally:
             store.close()
             _drop_schema(pg_engine, schema)
 
-    def test_empty_frontier_short_circuits_without_a_query(self, pg_engine):
-        schema = f"t{uuid.uuid4().hex[:12]}_ef"
-        store = PGGraphStore(pg_engine, schema=schema)
-        try:
-            store.upsert_node("Solo", "solo1", {})
-            # depth=0 -> nothing is expandable -> both batch helpers take the
-            # empty-input early-return path inside find_neighbors.
-            assert store.find_neighbors("solo1", direction="both", depth=0, limit=10) == []
-
-            with store._engine.connect() as conn:
-                assert store._batch_frontier_edges(conn, [], cap=10, out=True) == {}
-                assert store._batch_node_props_multi(conn, set()) == {}
-        finally:
-            store.close()
-            _drop_schema(pg_engine, schema)
-
-    def test_batch_node_props_multi_excludes_corrupted_node_from_bfs_result(self, pg_engine):
+    def test_corrupted_node_is_excluded_from_bfs_result(self, pg_engine):
         """PG counterpart of test_sql_graph_base.py's 6a
-        (test_find_neighbors_corrupted_node_excluded_when_include_unpackaged_true)
-        -- issue #402, design.md §2 item 32. ``_batch_node_props_multi`` is
-        PGGraphStore's own single-round-trip override of
-        ``_batch_node_props`` (the shared base's version, already covered by
-        the SQLite-side BFS test); it is the only PG-specific site that
-        needed a dedicated live-PG fixture, since ``_expand`` itself (the
-        edge/pack-authorization logic) is inherited unmodified from
-        ``_SqlGraphStoreBase``.
-
-        Pre-#402 mechanism: a corrupted ``properties`` column decoded to
-        ``{}`` via ``_as_dict``, then ``_merge_space({}, space_id)`` made it
-        truthy again whenever ``space_id`` was set -- surviving
-        ``_expand``'s ``if not other_props: continue`` skip and leaking
-        through as "pack_id-less, unpackaged" whenever
-        ``include_unpackaged=True``. The corruption fixture is a JSON ARRAY
-        (``'[1,2,3]'::jsonb``), not malformed text: PG's own
-        ``properties->>'pack_id'`` on a non-object JSONB value resolves to
-        SQL NULL without error (confirmed live against this instance), so
-        the row survives PG's own ``idx_nodes_pack`` expression index and
-        reaches ``decode_properties`` in Python -- the same "syntactically
-        valid, not an object" shape design.md §12 pins for BFS fixtures,
-        distinct from #415's "malformed JSON text halts the query" shape.
+        (test_find_neighbors_corrupted_node_excluded_when_include_unpackaged_true),
+        issue #402. The stored value is a JSON array, not malformed text: PG
+        accepts it as jsonb and ``->>'pack_id'`` gives NULL, so the row passes
+        the SQL filter and Python must reject it.
         """
         schema = f"t{uuid.uuid4().hex[:12]}_corrupt"
         store = PGGraphStore(pg_engine, schema=schema)

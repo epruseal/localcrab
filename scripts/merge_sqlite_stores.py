@@ -1039,6 +1039,21 @@ def plan(source_dir: Path, files: list[str], *, immutable: bool,
     }
 
 
+def refuse_missing_source_tables(pl: dict[str, Any]) -> None:
+    """원본의 일반 표에 늘 있어야 하는 표가 빠졌으면 이름을 알리고 거부한다(#963).
+
+    이대로 게시하면 단일 DB를 여는 쪽이 거부한다(#954). 원본을 고쳐 처음부터 다시 게시해야 하므로 산출물을
+    만들기 전에 알린다.
+    """
+    from opencrab.stores._source_tables import missing_source_tables
+
+    schema = [(name, None) for info in pl["sources"].values() for name in info["regular"]]
+    missing = missing_source_tables(schema, {})
+    if missing:
+        raise MergeError(f"source files lost required tables: {', '.join(missing)}; "
+                         "repair the source before publication")
+
+
 def _columns(conn: sqlite3.Connection, schema: str, table: str) -> list[str]:
     return [row[1] for row in conn.execute(f"PRAGMA {schema}.table_info({_quote(table)})")]
 
@@ -2539,6 +2554,7 @@ def main(argv: list[str] | None = None) -> int:
                     check_inputs()
                     if pl["collisions"] or len(pl["page_sizes"]) != 1:
                         raise MergeError("source schemas are incompatible")
+                    refuse_missing_source_tables(pl)
                     if not args.apply:
                         print("publication mode is not ready", file=sys.stderr)
                         return 2
