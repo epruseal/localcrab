@@ -1158,14 +1158,14 @@ opencrab packs audit --all                                      # 수리 뒤 확
 
 - 그래프에 있는 노드와 엣지는 바꾸지 않는다. 문서, 등록부와 벡터를 그래프에 맞춘다.
 - 그래프에 없는 노드 문서는 지우지 않는다. 문서의 형, 공간과 속성으로 그래프에 되살린다. 그 문서 행은 바꾸지 않는다.
-- 어긋난 표만 쓴다. 원문이 있는 id의 벡터는 원문 본문으로 만든다.
+- 어긋난 표만 쓴다. 벡터는 소유 팩이나 공간이 다를 때, 그리고 문서를 새로 쓰면서 본문이 달라질 때 다시 만든다. 원문이 있는 id의 벡터는 원문 본문으로 만들고 소유 팩만 비교한다.
 - id마다 트랜잭션 하나다. 쓰기 잠금 안에서 그 id의 행과 팩의 상태를 다시 읽어 계획과 비교한다. 확정하기 전에 진단 0건, BM25 색인, 벡터의 본문과 소유, 그래프와 엣지와 원문이 그대로인지를 확인한다. 하나라도 어긋나면 그 id를 전부 되돌린다.
 
 고치는 검사는 `graph_missing`, `document_missing`, `document_type_differs`, `document_space_differs`, `document_owner_differs`, `vector_owner_differs`, `registry_missing`, `registry_type_differs`다. 나머지는 `not_repaired`에 건수만 적는다.
 
 ### 소유의 근거
 
-문서나 벡터가 그래프와 다른 팩의 것이면 어느 팩의 노드인지 정해야 한다. 계획의 `basis`가 그 근거다. 행을 내주는 팩은 `replaces_owner`에 적는다.
+문서나 벡터가 그래프와 다른 팩의 것이면 어느 팩의 노드인지 정해야 한다. 계획의 `basis`가 그 근거다. 행을 내주는 팩은 `replaces_owner`에 적는다. 문서를 그래프로 다시 쓰면서 없어지거나 바뀌는 문서 속성의 수는 `document_values_replaced`에 적는다. 그 값은 백업 세트에만 남는다.
 
 | `basis` | 뜻 |
 |---|---|
@@ -1192,8 +1192,8 @@ opencrab packs audit --all                                      # 수리 뒤 확
 | `graph_without_space` | 그래프 노드에 공간이 없다 |
 | `rejected` | 문서의 형, 공간이나 속성을 지금의 노드 쓰기가 받지 않는다 |
 | `bm25_stale` | 문서와 BM25 색인이 이미 어긋났다. `packs bm25-index rebuild`를 먼저 실행한다 |
-| `invalid_json` | 저장된 속성이나 메타데이터가 JSON 객체가 아니다 |
+| `invalid_json` | 저장된 속성이나 메타데이터가 JSON 객체가 아니거나 같은 키가 둘이다 |
 
-결과와 로그에는 id, 고정된 이유와 예외의 형 이름만 싣는다. 적용은 시작과 끝에 `pack_repair` 이벤트를 INFO로 남긴다.
+결과와 로그에는 id, 고정된 이유와 예외의 형 이름만 싣는다. 적용은 실행 식별자(`run_id`)를 두고 `pack_repair` 이벤트를 남긴다. 경계는 `docs/observability-rules.md`에 있다. 색인 확인은 용어와 용어 수까지다. 용어별 빈도는 `packs bm25-index verify`가 본다.
 
 시험: `pytest tests/test_pack_repair_rows.py -q`.

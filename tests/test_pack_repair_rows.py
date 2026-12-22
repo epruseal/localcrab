@@ -11,8 +11,10 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
+from opencrab.auth import principal_scope
 from opencrab.pack import repair
 from opencrab.pack.ownership import anchor_node_id
+from opencrab.pack.write_gate import IdentityWriteRejectedError
 from opencrab.stores import _node_bm25_sqlite as bm25
 from opencrab.versions import admin
 from tests._version_env import batch, law_item
@@ -53,13 +55,14 @@ def world(tmp_path, monkeypatch):
 
 
 def _reindex(world: World) -> None:
-    """SQL로 바꾼 문서에 BM25 색인을 맞춘다."""
+    """SQL로 바꾸거나 지운 문서에 BM25 색인을 맞춘다."""
     world.open()
     docs, sql = world.ctx["mongo"], world.ctx["sql"]
     from opencrab.stores.sql_store import shared_write_unit
 
     with shared_write_unit(sql) as conn:
-        for space, node_id in conn.execute("SELECT space, node_id FROM doc_nodes").fetchall():
+        for space, node_id in conn.execute(
+                f"SELECT space, node_id FROM doc_nodes UNION SELECT space, node_id FROM {bm25.DOCS}").fetchall():
             bm25.reindex_key(conn, docs._row_to_node, space, node_id)
     world.close()
 
@@ -70,6 +73,17 @@ def _document_owner(world: World) -> None:
               (B, NODE))
     _reindex(world)
     _vector_owner(world)
+
+
+def _old_row(world: World, space: str = "concept", node_type: str = "Entity") -> None:
+    """그래프만 새로 쓰이고 문서, 등록부와 벡터는 옛 형이나 공간으로 남은 상태(#495 이전의 부분 실패)."""
+    from opencrab.ontology.bm25 import _node_text
+
+    [(raw,)] = world.run("docs", "SELECT properties FROM doc_nodes WHERE node_id = ?", (NODE,))
+    world.run("docs", "UPDATE doc_nodes SET space = ?, node_type = ? WHERE node_id = ?", (space, node_type, NODE))
+    world.run("sql", "UPDATE ontology_nodes SET space = ?, node_type = ? WHERE node_id = ?", (space, node_type, NODE))
+    world.run("graph", f"UPDATE {VEC} SET metadata = json_set(metadata, '$.space', ?), document = ? WHERE node_id = ?",
+              (space, _node_text({"node_id": NODE, "node_type": node_type, "properties": json.loads(raw)}), NODE))
 
 
 def _own_edge(world: World, pack: str, target: str = NODE) -> None:
@@ -101,8 +115,11 @@ def _dump(world: World, *, without: str = "") -> dict[str, list[tuple]]:
 
 
 def _values(world: World) -> dict[str, list[tuple]]:
-    """그래프, 문서, 등록부와 벡터의 값. 시각, 행 번호와 엣지는 뺀다."""
-    return {table: world.run("graph", f"SELECT {columns} FROM {table} ORDER BY node_id, {columns}")
+    """그래프, 문서, 등록부와 벡터의 값. 시각, 행 번호와 엣지, 옛 공간에 남는 등록부 행은 뺀다."""
+    where = {"ontology_nodes": "WHERE NOT EXISTS (SELECT 1 FROM graph_nodes g WHERE g.node_id = "
+                               "ontology_nodes.node_id AND g.space_id <> ontology_nodes.space)"}
+    return {table: world.run("graph", f"SELECT {columns} FROM {table} {where.get(table, '')} "
+                                      f"ORDER BY node_id, {columns}")
             for table, columns in (("graph_nodes", "node_id, node_type, space_id, properties"),
                                    ("doc_nodes", "node_id, space, node_type, properties"),
                                    ("ontology_nodes", "node_id, space, node_type"),
@@ -122,7 +139,13 @@ def _skipped(plan: repair.Plan) -> dict[str, str]:
 # 이름: (결함, 근거, 쓰는 표, 자리를 내주는 팩)
 CASES = {
     "graph_missing": (_graph_missing, "document", ["graph"], None),
-    "document_missing": (DEFECTS["document_missing"][0], "graph", ["document"], None),
+    "document_missing": (lambda w: (DEFECTS["document_missing"][0](w), _reindex(w)), "graph", ["document"], None),
+    "vector_metadata_owner": (lambda w: w.set_vector_metadata_owner(NODE, B), "graph_and_document", ["vector"], None),
+    "vector_metadata_owner_of_source": (lambda w: w.set_vector_metadata_owner(RAW, B), "source", ["vector"], None),
+    "whole_old_space": (lambda w: (_old_row(w, space="resource"), _reindex(w)), "graph_and_document",
+                        ["document", "other_space_documents", "registry", "vector"], None),
+    "whole_old_type": (lambda w: (_old_row(w, node_type="Topic"), _reindex(w)), "graph_and_document",
+                       ["document", "registry", "vector"], None),
     "document_type": (lambda w: (_document_type(w), _registry_type(w), _reindex(w)), "graph_and_document",
                       ["document", "registry"], None),
     "document_space": (lambda w: (_document_space(w), _reindex(w)), "graph_and_document",
@@ -142,7 +165,7 @@ def test_each_class_is_repaired_once(world, name):
     inject, basis, writes, replaces = CASES[name]
     healthy = _values(world)
     inject(world)
-    node_id = RAW if name == "vector_owner_of_source" else NODE
+    node_id = RAW if name.endswith("_of_source") else NODE
     before, files = _dump(world, without=node_id), _tree(world.root)
     plan = _plan(world)
     assert _tree(world.root) == files
@@ -190,21 +213,26 @@ def test_restored_graph_node_is_resolved_and_keeps_its_document(world):
     assert after and all(canonical["resolved"] for canonical in after)
 
 
-def test_healed_vector_is_found_and_can_be_rewritten_by_its_pack(world):
+@pytest.mark.parametrize("axis", ["partition", "metadata"])
+def test_healed_vector_is_found_and_can_be_rewritten_by_its_pack(world, axis):
     """#305: 치유 전에는 A 범위의 벡터 검색에 없고 A의 재적재가 거부된다. 치유 뒤에는 둘 다 된다."""
-    _vector_owner(world)
+    if axis == "partition":
+        _vector_owner(world)
+    else:
+        world.set_vector_metadata_owner(NODE, B)
 
     def state() -> tuple[bool, str]:
         world.open()
         hits = world.ctx["chroma"].query(f"{A} e3", n_results=50, where={"pack_id": A})
         [raw] = world.run("graph", "SELECT properties FROM graph_nodes WHERE node_id = ?", (NODE,))
-        from opencrab.auth import principal_scope
-
         with principal_scope(world.principal):
-            out = world.ctx["builder"].add_node("concept", "Entity", NODE, json.loads(raw[0]), pack_id=A,
-                                                origin="server")
+            try:
+                out = world.ctx["builder"].add_node("concept", "Entity", NODE, json.loads(raw[0]), pack_id=A,
+                                                    origin="server")["stores"]["vector"]
+            except IdentityWriteRejectedError:
+                out = "error: rejected"
         world.close()
-        return NODE in {hit["id"] for hit in hits}, out["stores"]["vector"]
+        return NODE in {hit["id"] for hit in hits}, out
 
     found, rewrite = state()
     assert not found and rewrite.startswith("error")
@@ -239,7 +267,7 @@ def test_shared_id_without_a_clear_owner_is_reported(world, edges):
 
 def test_vector_of_another_pack_without_a_document_needs_a_basis(world):
     _vector_owner(world)
-    world.run("docs", "DELETE FROM doc_nodes WHERE node_id = ?", (NODE,))
+    DEFECTS["document_missing"][0](world)
     _reindex(world)
     assert _skipped(_plan(world)) == {NODE: "no_owner_basis"}
 
@@ -264,6 +292,63 @@ def test_restored_node_without_a_vector_gets_one(world):
     assert action["writes"] == ["graph", "vector"]
     assert _apply(world, _plan(world))["ok"]
     assert _parsed(_values(world)) == _parsed(healthy)
+
+
+def test_blank_source_keeps_its_vector(world):
+    """글이 공백뿐인 원문의 벡터도 지우지 않고 소유 팩만 바로잡는다."""
+    from opencrab.pack.source_writer import write_source
+
+    blank = f"{A}-blank-" + "x" * 600
+    world.open()
+    ctx = world.ctx
+    with principal_scope(world.principal):
+        write_source(ctx["sql"], ctx["hybrid"], ctx["mongo"], ctx["chroma"], graph=ctx["neo4j"], text="   ",
+                     source_id=blank, pack_id=A)
+    world.close()
+    healthy = _values(world)
+    assert any(row[0] == blank for row in healthy[VEC])
+    world.set_vector_owner(blank, B)
+    assert _apply(world, _plan(world))["repaired"] == [blank]
+    assert _parsed(_values(world)) == _parsed(healthy)
+
+
+def test_replaced_document_values_are_counted_in_the_plan(world):
+    """문서에만 있던 값은 그래프에 맞추면서 없어진다. 계획이 그 수를 알린다. 값과 키는 싣지 않는다."""
+    world.run("docs", "UPDATE doc_nodes SET node_type = 'Topic', properties = json_set(properties, '$.only_here', ?, "
+                      "'$.name', 'other') WHERE node_id = ?", (SECRET, NODE))
+    _reindex(world)
+    [action] = _plan(world).public()["repairs"]
+    assert action["document_values_replaced"] == 2
+    assert SECRET not in json.dumps(action) and "only_here" not in json.dumps(action)
+
+
+@pytest.mark.parametrize("raw", ["[1]", '"text"', "3", '{"pack_id": "alpha", "pack_id": "alpha"}'])
+def test_document_that_is_not_an_object_does_not_stop_other_repairs(world, raw):
+    _registry_type(world)
+    other = f"{A}-e0"
+    DEFECTS["registry_missing"][0](world)
+    world.run("sql", "UPDATE ontology_nodes SET node_type = 'Topic' WHERE node_id = ?", (other,))
+    world.run("docs", "UPDATE doc_nodes SET properties = ? WHERE node_id = ?", (raw, NODE))
+    world.run("docs", f"DELETE FROM {bm25.PENDING}")
+    plan = _plan(world)
+    assert _skipped(plan) == {NODE: "invalid_json"}
+    assert [action["id"] for action in plan.public()["repairs"]] == [other]
+
+
+def test_edge_with_two_owners_is_no_owner_basis(world):
+    """SQLite와 Python은 같은 키가 둘인 JSON에서 다른 값을 읽는다. 그런 엣지는 소유의 근거가 아니다."""
+    _document_owner(world)
+    _own_edge(world, A)
+    world.run("graph", "UPDATE graph_edges SET properties = ? WHERE to_id = ?",
+              (f'{{"pack_id": "{B}", "pack_id": "{A}"}}', NODE))
+    plan = _plan(world)
+    assert plan.actions == [] and _skipped(plan) == {NODE: "invalid_json"}
+
+
+def test_accept_with_a_stale_index_reports_the_index(world):
+    _document_owner(world)
+    INDEX_FAULTS["length"](world)
+    assert _skipped(_plan(world, None, NODE)) == {NODE: "bm25_stale"}
 
 
 def test_title_anchor_gets_only_its_vector(world):
@@ -367,6 +452,12 @@ def test_rows_without_a_safe_repair_are_reported_and_kept(world, reason):
 
 INDEX_FAULTS = {
     "pending": lambda w: w.run("docs", f"INSERT INTO {bm25.PENDING}(space, node_id) VALUES ('concept', ?)", (NODE,)),
+    "leftover_mapping": lambda w: w.run(
+        "docs", f"INSERT INTO {bm25.DOCS}(space, node_id, pack_id, dl, updated_at) VALUES ('resource', ?, '', 0, '')",
+        (NODE,)),
+    "extra_term": lambda w: w.run(
+        "docs", f"INSERT INTO {bm25.FTS}(rowid, tokens) SELECT doc_key, 'extraterm' FROM {bm25.DOCS} WHERE node_id = ?",
+        (NODE,)),
     "no_mapping": lambda w: w.run("docs", f"DELETE FROM {bm25.DOCS} WHERE node_id = ?", (NODE,)),
     "owner": lambda w: w.run("docs", f"UPDATE {bm25.DOCS} SET pack_id = ? WHERE node_id = ?", (B, NODE)),
     "length": lambda w: w.run("docs", f"UPDATE {bm25.DOCS} SET dl = dl + 1 WHERE node_id = ?", (NODE,)),
@@ -428,7 +519,48 @@ def _lose_registry(world, monkeypatch):
     monkeypatch.setattr(SQLStore, "register_node", lambda self, space, node_type, node_id: None)
 
 
+def _after(name: str, statement: str, *args: str):
+    """등록부 쓰기가 끝난 뒤 같은 트랜잭션에서 다른 행까지 바뀌는 부작용."""
+    def fault(world, monkeypatch):
+        from opencrab.stores.sql_store import SQLStore, shared_write_unit
+
+        real = SQLStore.register_node
+
+        def register_node(self, space, node_type, node_id):
+            real(self, space, node_type, node_id)
+            with shared_write_unit(self) as conn:
+                conn.execute(statement, args)
+
+        monkeypatch.setattr(SQLStore, "register_node", register_node)
+
+    fault.__name__ = name
+    return fault
+
+
+def _deny(target: str):
+    """쓰기 전 검사가 거부한다."""
+    def fault(world, monkeypatch):
+        def refuse(*args, **kwargs):
+            raise PermissionError(SECRET)
+
+        monkeypatch.setattr(target, refuse)
+
+    return fault
+
+
+_SIDE = "UPDATE {} SET {} WHERE node_id = ?"
 FAILURES = {
+    "graph_side_effect": (_registry_type, _after("graph", _SIDE.format(
+        "graph_nodes", "properties = json_set(properties, '$.name', 'x')"), NODE), "graph_changed"),
+    "edge_side_effect": (_registry_type, _after("edge", "UPDATE graph_edges SET to_id = ? WHERE from_id = ?",
+                                                NODE, f"{A}-e0"), "other_rows_changed"),
+    "vector_side_effect": (_registry_type, _after("vector", f"DELETE FROM {VEC} WHERE node_id = ?", NODE),
+                           "vector_changed"),
+    "document_side_effect": (lambda w: (_graph_missing(w), _registry_type(w)), _after("document", _SIDE.format(
+        "doc_nodes", "updated_at = 'x'"), NODE), "document_changed"),
+    "not_authorized": (_registry_type, _deny("opencrab.pack.write_gate.authorize"), "error: PermissionError"),
+    "layout_refused": (_registry_type, _deny("opencrab.stores._single_file.SharedSqliteFile.require_write_layout"),
+                       "error: PermissionError"),
     "registry_lost": (_registry_type, _lose_registry, "still_inconsistent"),
     "vector_error": (lambda w: (_document_owner(w), _own_edge(w, A)), _fail_vector, "error: RuntimeError"),
     "vector_lost": (lambda w: (_document_owner(w), _own_edge(w, A)), _lose_vector, "vector_not_written"),
@@ -451,10 +583,11 @@ def test_a_failed_write_leaves_the_row_as_it_was(world, monkeypatch, caplog, nam
     assert _apply(world, _plan(world))["ok"], "같은 계획을 다시 실행하면 끝난다"
 
 
-def test_a_failed_index_write_is_not_committed(world, monkeypatch):
-    """문서는 써졌지만 색인이 되돌아간 상태를 확정하지 않는다."""
-    DEFECTS["document_missing"][0](world)
-    world.run("docs", f"DELETE FROM {bm25.DOCS} WHERE node_id = ?", (NODE,))
+@pytest.mark.parametrize("inject", [DEFECTS["document_missing"][0], _document_space], ids=["write", "delete"])
+def test_a_failed_index_write_is_not_committed(world, monkeypatch, inject):
+    """문서는 쓰거나 지웠지만 색인이 되돌아간 상태를 확정하지 않는다."""
+    inject(world)
+    _reindex(world)
     before = _dump(world)
     plan = _plan(world)
     real = bm25.reindex_key
@@ -484,6 +617,8 @@ CHANGES = {
                                         "WHERE node_id = ?", (NODE,)),
     "pack": lambda w: w.run("sql", "UPDATE packs SET status = 'partial' WHERE pack_id = ?", (B,)),
     "incarnation": _recreate_pack,
+    "embedding": lambda w: w.run("graph", f"UPDATE {VEC} SET embedding = zeroblob(length(embedding)) "
+                                          "WHERE node_id = ?", (NODE,)),
 }
 
 
@@ -513,16 +648,50 @@ def test_a_change_after_the_plan_stops_the_repair(world, monkeypatch, name):
         _apply(world, new, sha=approved.sha256)
 
 
-def test_backup_failure_writes_nothing(world, monkeypatch):
-    import opencrab.stores.backup as backup
+def _events(caplog) -> list[dict[str, Any]]:
+    return [event for event in (json.loads(record.message) for record in caplog.records
+                                if record.name == "opencrab.pack.repair") if event["event"] == "pack_repair"]
 
+
+def test_backup_failure_writes_nothing(world, caplog):
+    """없는 백업 폴더에서는 아무 행도 바꾸지 않는다. 경로는 결과와 로그에 없다."""
     _graph_missing(world)
     before = _dump(world)
-    monkeypatch.setattr(backup, "backup_single_root",
-                        lambda *a, **k: SimpleNamespace(counts=lambda: {"error": 1}, set_dir=None))
-    with pytest.raises(admin.AdminError, match="backup_failed"):
-        _apply(world, _plan(world))
+    plan = _plan(world)
+    missing = world.backups / "no-such-folder"
+    with caplog.at_level(logging.INFO):
+        result = _cli(world, "--all", "--apply", "--plan-sha256", plan.sha256, "--backup-to", str(missing))
+    out = json.loads(result.stdout)
+    assert result.exit_code == 1 and out["error"] == "backup_failed"
+    assert "no-such-folder" not in result.output + caplog.text
     assert _dump(world) == before
+    assert [event["phase"] for event in _events(caplog)] == ["start", "failed"]
+
+
+def test_events_share_one_run_id(world, monkeypatch, caplog):
+    """시작과 끝은 응답과 같은 식별자를 쓴다. 중단은 취소로 남고 끝난 id는 온전하다."""
+    _registry_type(world)
+    world.run("sql", "UPDATE ontology_nodes SET node_type = 'Topic' WHERE node_id = ?", (f"{A}-e0",))
+    plan = _plan(world)
+    real = repair._apply_one
+
+    def interrupt(action, *args):
+        if action.rows.node_id == NODE:
+            raise KeyboardInterrupt
+        real(action, *args)
+
+    with monkeypatch.context() as patched, caplog.at_level(logging.INFO):
+        patched.setattr(repair, "_apply_one", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            _apply(world, plan)
+    assert [(event["phase"], event["repaired"]) for event in _events(caplog)] == [("start", 0), ("cancelled", 1)]
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        out = _apply(world, _plan(world))
+    assert out["repaired"] == [NODE]
+    assert {event["run_id"] for event in _events(caplog)} == {out["run_id"]}
+    assert [event["phase"] for event in _events(caplog)] == ["start", "completed"]
+    assert NODE not in caplog.text
 
 
 # ---------------------------------------------------------------------------

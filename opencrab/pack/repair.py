@@ -23,15 +23,18 @@ import logging
 import sqlite3
 import sys
 import time
+import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from opencrab.common.graph_identity import parse_properties_object
 from opencrab.ontology.bm25 import _node_text
 from opencrab.ontology.builder import validate_node_input
 from opencrab.pack import audit, write_gate
 from opencrab.stores import _node_bm25_sqlite as bm25
+from opencrab.stores._fts_rowid_guard import size_total
 from opencrab.versions import admin
 from opencrab.versions.admin import RC_UNSUPPORTED, AdminError
 from opencrab.versions.owned import is_reserved, owned_node_ids, owned_source_ids
@@ -58,10 +61,10 @@ class _Rows:
     docs: list[tuple[str, str, str, str]]  # 공간, 형, 속성, 시각
     registry: list[tuple[str, str]]  # 공간, 형
     source: tuple[str, str] | None  # 본문, 메타데이터
-    vector: tuple[str | None, str | None, str | None] | None  # 파티션, 본문, 메타데이터
+    vector: tuple[str | None, str | None, str | None, str] | None  # 파티션, 본문, 메타데이터, 임베딩의 지문
     edges: dict[str, int]  # 이 노드에 닿은 엣지 수, 엣지의 소유 팩마다
     version_owned: bool
-    index_ok: bool  # 모든 문서 행의 BM25 색인이 문서와 맞다
+    index_ok: bool  # BM25 색인이 있는 문서 행 전부와 맞고 없는 문서의 색인이 없다
 
 
 @dataclass
@@ -76,22 +79,26 @@ class _Action:
     props: dict[str, Any] = field(default_factory=dict)
     replaces: list[str] = field(default_factory=list)  # 행을 내주는 다른 팩
     vector: tuple[str, dict[str, Any]] | None = None  # 쓸 벡터의 본문과 메타데이터
+    lost: int = 0  # 문서에만 있거나 그래프와 값이 달라 문서에서 없어지는 속성의 수
 
     def public(self) -> dict[str, Any]:
         out = {"id": self.rows.node_id, "classes": self.classes, "writes": self.writes, "owner": self.owner,
                "basis": self.basis}
-        return out | ({"replaces_owner": self.replaces} if self.replaces else {})
+        out |= {"replaces_owner": self.replaces} if self.replaces else {}
+        return out | ({"document_values_replaced": self.lost} if self.lost else {})
+
+
+def _object(raw: str | None) -> dict[str, Any]:
+    """저장된 JSON 객체. 같은 키가 둘이면 SQLite와 Python이 다른 값을 읽으므로 받지 않는다."""
+    try:
+        return parse_properties_object(raw or "{}")
+    except (ValueError, RecursionError) as exc:
+        raise _SkipError("invalid_json") from exc
 
 
 def _pack(raw: str | None) -> str | None:
     """JSON 문자열의 ``pack_id``."""
-    try:
-        value = json.loads(raw or "{}")
-    except ValueError as exc:
-        raise _SkipError("invalid_json") from exc
-    if not isinstance(value, dict):
-        raise _SkipError("invalid_json")
-    return audit._owner(value.get("pack_id"))
+    return audit._owner(_object(raw).get("pack_id"))
 
 
 def _digest(value: Any) -> str:
@@ -106,17 +113,22 @@ def _digest(value: Any) -> str:
 
 def _index_matches(conn: sqlite3.Connection, space: str, node_id: str, node_type: str, raw: str,
                    updated: Any) -> bool:
-    """문서 행 하나의 BM25 매핑, 소유 팩, 길이와 용어가 문서와 맞고 대기 키가 없는가."""
-    if conn.execute(f"SELECT 1 FROM main.{bm25.PENDING} WHERE space = ? AND node_id = ?", (space, node_id)).fetchone():
-        return False
+    """문서 행 하나의 BM25 매핑, 소유 팩, 용어와 용어 수가 문서와 맞는가.
+
+    용어별 빈도까지는 보지 않는다. 어휘 전체를 읽어야 하므로 ``packs bm25-index verify``가 본다.
+    """
+    props = _object(raw)
     entry = conn.execute(f"SELECT doc_key, pack_id, dl, updated_at FROM main.{bm25.DOCS} "
                          "WHERE space = ? AND node_id = ?", (space, node_id)).fetchone()
     if entry is None:
         return False
     limit = dict(tuple(row) for row in conn.execute(f"SELECT key, value FROM main.{bm25.META}")).get("max_text_chars")
-    terms = bm25.node_terms({"node_id": node_id, "node_type": node_type, "properties": json.loads(raw)},
+    terms = bm25.node_terms({"node_id": node_id, "node_type": node_type, "properties": props},
                             bm25._decode_chars(limit))
+    size = conn.execute(f"SELECT sz FROM main.{bm25.FTS}_docsize WHERE id = ?", (entry[0],)).fetchone()
     if (entry[1], entry[2], entry[3]) != (_pack(raw) or "", len(terms), str(updated or "")):
+        return False
+    if size is None or size_total(size[0]) != len(terms):
         return False
     distinct = sorted(set(terms))
     for start in range(0, len(distinct), _MATCH_TERMS):
@@ -141,6 +153,9 @@ def _read(conn: sqlite3.Connection, table: str, node_id: str, spaces: list[str])
         f"SELECT space, node_type, properties, updated_at FROM main.doc_nodes WHERE {in_spaces} ORDER BY space", keys)]
     registry = [tuple(row) for row in conn.execute(
         f"SELECT space, node_type FROM main.ontology_nodes WHERE {in_spaces} ORDER BY space", keys)]
+    mapped = {row[0] for row in conn.execute(f"SELECT space FROM main.{bm25.DOCS} WHERE {in_spaces}", keys)}
+    pending = conn.execute(f"SELECT 1 FROM main.{bm25.PENDING} WHERE {in_spaces}", keys).fetchone()
+    vector = one(f'SELECT pack_id, document, metadata, embedding FROM main."{table}" WHERE node_id = ?')
     edges: Counter[str] = Counter()
     for (raw,) in conn.execute("SELECT properties FROM main.graph_edges WHERE from_id = ? UNION ALL "
                                "SELECT properties FROM main.graph_edges WHERE to_id = ? AND from_id <> to_id",
@@ -152,17 +167,18 @@ def _read(conn: sqlite3.Connection, table: str, node_id: str, spaces: list[str])
         docs=docs,
         registry=registry,
         source=one("SELECT text, metadata FROM main.doc_sources WHERE source_id = ?"),
-        vector=one(f'SELECT pack_id, document, metadata FROM main."{table}" WHERE node_id = ?'),
+        vector=vector and (*vector[:3], hashlib.sha256(vector[3]).hexdigest()),
         edges=dict(edges),
         version_owned=is_reserved(node_id) or bool(owned_node_ids(conn, [node_id]) | owned_source_ids(conn, [node_id])),
-        index_ok=all(_index_matches(conn, space, node_id, kind, raw, at) for space, kind, raw, at in docs),
+        index_ok=pending is None and mapped == {doc[0] for doc in docs} and all(
+            _index_matches(conn, space, node_id, kind, raw, at) for space, kind, raw, at in docs),
     )
 
 
 def _all_spaces(conn: sqlite3.Connection) -> list[str]:
-    """문서와 등록부에 있는 공간 이름."""
+    """문서, 문서의 색인과 등록부에 있는 공간 이름."""
     spaces: set[str] = set()
-    for table in ("doc_nodes", "ontology_nodes"):
+    for table in ("doc_nodes", "ontology_nodes", bm25.DOCS, bm25.PENDING):
         spaces.update(json.loads(audit._spaces(conn, table)))
     return sorted(spaces)
 
@@ -172,12 +188,13 @@ def _state(rows: _Rows) -> audit.NodeState:
     owner = _pack(rows.graph[2]) if rows.graph else None
     title_anchor = False
     if rows.graph and rows.graph[0] == "Dataset" and owner and rows.node_id == audit.anchor_node_id(owner):
-        title_anchor = not rows.docs and json.loads(rows.graph[2]).get("created_by") == "title-backfill"
+        title_anchor = not rows.docs and _object(rows.graph[2]).get("created_by") == "title-backfill"
     return audit.NodeState(
         graph=(owner, rows.graph[0], rows.graph[1]) if rows.graph else None,
         docs=[(_pack(raw), kind, space) for space, kind, raw, _ in rows.docs],
         registry=[(kind, space) for space, kind in rows.registry],
         has_vector=rows.vector is not None, vector=audit._owner(rows.vector[0]) if rows.vector else None,
+        vector_meta=_pack(rows.vector[2]) if rows.vector else None,
         has_source=rows.source is not None, source=_pack(rows.source[1]) if rows.source else None,
         title_anchor=title_anchor,
     )
@@ -231,10 +248,10 @@ def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, acc
         space, kind, raw, _ = rows.docs[0]
         [owner] = doc_owners
         others = {state.source} if state.has_source else set()
-        others |= {state.vector} if state.has_vector else set()
+        others |= {state.vector, state.vector_meta or state.vector} if state.has_vector else set()
         if others - {owner}:
             raise _SkipError("no_owner_basis")
-        action = _Action(rows, str(owner), "document", classes, ["graph"], space, kind, json.loads(raw))
+        action = _Action(rows, str(owner), "document", classes, ["graph"], space, kind, _object(raw))
         try:
             validate_node_input(action.props, space=space, node_type=kind, principal=principal,
                                 pack_id=action.owner, origin="server")
@@ -253,7 +270,7 @@ def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, acc
             others |= {state.vector} - {graph_owner}
         basis = _edge_basis(rows, graph_owner, accepted) if others else (
             "graph_and_document" if state.docs else "graph")
-        props = json.loads(rows.graph[2])  # type: ignore[index]
+        props = _object(rows.graph[2])  # type: ignore[index]
         # 그래프 저장소가 더한 키다. 문서에는 없던 값이다.
         for key, value in (("id", rows.node_id), ("space", space)):
             if props.get(key) == value:
@@ -261,35 +278,49 @@ def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, acc
         action = _Action(rows, graph_owner, basis, classes, [], space, kind, props)
         if not state.title_anchor and (graph_owner, kind, space) not in state.docs:
             action.writes.append("document")
+            old = [_object(raw) for doc_space, _, raw, _ in rows.docs if doc_space == space]
+            action.lost = sum(1 for doc in old for key, value in doc.items() if props.get(key) != value)
         if any(doc_space != space for _, _, doc_space in state.docs):
             action.writes.append("other_space_documents")
         action.replaces = sorted(str(owner) for owner in others)
 
     if action.space is not None and not state.title_anchor and (action.node_type, action.space) not in state.registry:
         action.writes.append("registry")
-    wrong_vector = state.has_vector and state.vector != action.owner
-    if wrong_vector or (not state.has_vector and {"graph", "document"} & set(action.writes)):
-        action.vector = _vector_content(action)
-        if wrong_vector or action.vector is not None:
-            action.writes.append("vector")
-    if wrong_vector and state.vector is not None:
-        action.replaces = sorted({*action.replaces, state.vector})
-    if wrong_vector and state.vector is None:
+    if state.has_vector and state.vector is None:
         raise _SkipError("row_without_pack")
+    text, meta = _vector_content(action)
+    # 새로 만드는 벡터는 제품의 쓰기와 같이 글이 있을 때만 만든다.
+    if _vector_differs(action, text, meta) if state.has_vector else (
+            text.strip() and {"graph", "document"} & set(action.writes)):
+        action.vector = (text, meta)
+        action.writes.append("vector")
+    if state.has_vector and state.vector != action.owner:
+        action.replaces = sorted({*action.replaces, str(state.vector)})
     if not all(packs.get(pack, ("", False))[1] for pack in (action.owner, *action.replaces)):
         raise _SkipError("pack_not_writable")
     return action
 
 
-def _vector_content(action: _Action) -> tuple[str, dict[str, Any]] | None:
-    """그 id의 벡터 본문과 메타데이터. 원문이 있으면 원문이 만든다(#529). 글이 없으면 ``None``이다."""
+def _vector_differs(action: _Action, text: str, meta: dict[str, Any]) -> bool:
+    """있는 벡터를 다시 써야 하는가. 소유 팩과 공간을 본다. 문서를 새로 쓸 때는 옛 문서로 만든 본문도 바꾼다."""
+    partition, document, raw, _ = action.rows.vector  # type: ignore[misc]
+    stored = _object(raw)
+    if partition != action.owner or audit._owner(stored.get("pack_id")) != action.owner:
+        return True
+    if action.rows.source is not None:
+        return False
+    return stored.get("space") != meta["space"] or ("document" in action.writes and document != text)
+
+
+def _vector_content(action: _Action) -> tuple[str, dict[str, Any]]:
+    """그 id의 벡터 본문과 메타데이터. 원문이 있으면 원문이 만든다(#529)."""
     rows = action.rows
     if rows.source is not None:
         text, raw = rows.source
-        return (text, json.loads(raw) | {"source_id": rows.node_id}) if text.strip() else None
+        return text, _object(raw) | {"source_id": rows.node_id}
     text = _node_text({"node_id": rows.node_id, "node_type": action.node_type, "properties": action.props})
     meta = {"pack_id": action.owner, "source": action.owner, "node_id": rows.node_id, "space": action.space}
-    return (text, meta) if text.strip() else None
+    return text, meta
 
 
 def _fingerprint(action: _Action, packs: dict[str, tuple[str, bool]]) -> str:
@@ -359,7 +390,8 @@ def plan(settings: Any, principal: Any, pack: str | None, *, accept: frozenset[s
                 if rows is not None and str(exc) == "no_owner_basis":
                     entry["evidence"] = _evidence(rows)
                 skipped.append(entry)
-    unknown = accept - {action.rows.node_id for action in actions if action.basis == "accepted"}
+    used = {action.rows.node_id for action in actions if action.basis == "accepted"}
+    unknown = accept - used - {entry["id"] for entry in skipped}  # 다른 이유로 건너뛴 id는 그 이유를 알린다.
     if unknown:
         raise AdminError("accept_not_applicable", f"--accept-graph-owner ids without an owner conflict: {sorted(unknown)}")
     return Plan(actions, [_fingerprint(action, packs) for action in actions], skipped,
@@ -396,7 +428,7 @@ def _write(action: _Action, stores: Any, vectors: list[list[float]] | None) -> N
         stores.doc.upsert_node_doc(action.space, action.node_type, node_id, action.props)
     if "registry" in action.writes:
         stores.sql.register_node(action.space, action.node_type, node_id)
-    if "vector" in action.writes and action.vector is not None:
+    if action.vector is not None:
         text, meta = action.vector
         stores.vector.upsert_precomputed([text], [dict(meta)], [node_id], vectors)
 
@@ -406,22 +438,19 @@ def _confirm(action: _Action, after: _Rows) -> None:
     before = action.rows
     if set(audit.judge(_state(after))) & set(REPAIRABLE):
         raise _RowFailedError("still_inconsistent")
-    if not after.index_ok:
-        raise _RowFailedError("bm25_not_consistent")
     if before.graph is not None and after.graph != before.graph:
         raise _RowFailedError("graph_changed")
     if before.graph is None and after.docs != before.docs:
         raise _RowFailedError("document_changed")
     if (after.source, after.edges) != (before.source, before.edges):
         raise _RowFailedError("other_rows_changed")
-    if "vector" not in action.writes:
+    if not after.index_ok:
+        raise _RowFailedError("bm25_not_consistent")
+    if action.vector is None:
         if after.vector != before.vector:
             raise _RowFailedError("vector_changed")
-    elif action.vector is None:
-        if after.vector is not None:
-            raise _RowFailedError("vector_not_written")
-    elif after.vector is None or (after.vector[0], after.vector[1], _pack(after.vector[2])) != (
-            action.owner, action.vector[0], action.owner):
+    elif after.vector is None or after.vector[:2] != (action.owner, action.vector[0]) or (
+            not _object(after.vector[2]).items() >= action.vector[1].items()):
         raise _RowFailedError("vector_not_written")
 
 
@@ -449,27 +478,48 @@ def _apply_one(action: _Action, fingerprint: str, stores: Any, principal: Any, t
         _confirm(action, _read(conn, table, action.rows.node_id, spaces))
 
 
-def _event(phase: str, started: float, **counts: Any) -> None:
-    logger.info(json.dumps({"schema": 1, "event": "pack_repair", "phase": phase,
-                            "elapsed": round(time.monotonic() - started, 3), **counts}))
+def _event(run_id: str, phase: str, started: float, out: dict[str, Any]) -> None:
+    """실행의 단계 하나. 식별자, 단계, 단조 경과 시간과 집계만 적는다. 기록 실패는 작업을 바꾸지 않는다."""
+    with contextlib.suppress(Exception):
+        logger.info(json.dumps({"schema": 1, "event": "pack_repair", "run_id": run_id, "phase": phase,
+                                "elapsed": round(time.monotonic() - started, 3), "planned": len(out["repairs"]),
+                                "repaired": len(out["repaired"]), "failed": len(out["failed"])}))
 
 
 def apply(settings: Any, principal: Any, stores: Any, approved: Plan, *, plan_sha256: str,
           backup_to: str) -> dict[str, Any]:
     """승인한 계획을 적용한다. ``approved``는 방금 다시 만든 계획이다."""
-    from opencrab.stores.backup import backup_single_root
-
     if approved.sha256 != plan_sha256:
         raise AdminError("plan_changed", "the plan is not the approved one; review a new plan")
     started = time.monotonic()
-    out = approved.public() | {"mode": "apply", "backup": None, "repaired": [], "failed": []}
+    run_id = uuid.uuid4().hex
+    out: dict[str, Any] = approved.public() | {"mode": "apply", "run_id": run_id, "backup": None, "repaired": [],
+                                               "failed": []}
     if not approved.actions:
         return out | {"ok": True}
-    outcome = backup_single_root(Path(settings.single_sqlite_file).parent, backup_to, settings=settings)
-    if outcome.counts().get("error", 0):
-        raise AdminError("backup_failed", "no row was changed")
-    out["backup"] = str(outcome.set_dir)
-    _event("start", started, repairs=len(approved.actions))
+    _event(run_id, "start", started, out)
+    try:
+        out["backup"] = _backup(settings, backup_to)
+        _apply_all(settings, principal, stores, approved, out)
+    except BaseException as exc:
+        _event(run_id, "failed" if isinstance(exc, Exception) else "cancelled", started, out)
+        raise
+    _event(run_id, "completed", started, out)
+    return out | {"ok": not out["failed"]}
+
+
+def _backup(settings: Any, backup_to: str) -> str:
+    """백업 세트를 만들고 그 폴더를 돌려준다. 실패의 문장에는 경로가 있으므로 형 이름만 싣는다."""
+    from opencrab.stores.backup import backup_single_root
+
+    try:
+        outcome = backup_single_root(Path(settings.single_sqlite_file).parent, backup_to, settings=settings)
+    except Exception as exc:
+        raise AdminError("backup_failed", f"no row was changed: {type(exc).__name__}") from exc
+    return str(outcome.set_dir)
+
+
+def _apply_all(settings: Any, principal: Any, stores: Any, approved: Plan, out: dict[str, Any]) -> None:
     for action, fingerprint in zip(approved.actions, approved.fingerprints, strict=True):
         node_id = action.rows.node_id
         try:
@@ -481,5 +531,3 @@ def apply(settings: Any, principal: Any, stores: Any, approved: Plan, *, plan_sh
             out["failed"].append({"id": node_id, "reason": f"error: {type(exc).__name__}"})
         else:
             out["repaired"].append(node_id)
-    _event("completed", started, repaired=len(out["repaired"]), failed=len(out["failed"]))
-    return out | {"ok": not out["failed"]}

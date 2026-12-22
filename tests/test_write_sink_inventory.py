@@ -57,6 +57,9 @@ ALLOWED: dict[tuple[str, str], str] = {
         "vector leg of writer 2; reachable only through write_source, which "
         "authorizes and stamps before calling it"
     ),
+    ("opencrab/pack/repair.py", "_write"): (
+        "operator repair of mismatched rows; _apply_one authorizes every affected pack under the write lock first"
+    ),
     # --- writer 3: the bulk chunk loader ---
     # These write to the stores directly rather than through write_source: the
     # loader batches one embedding call per `batch_size` chunks, and
