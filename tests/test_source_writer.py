@@ -49,7 +49,7 @@ class _Hybrid:
 
     def ingest(self, text, source_id, metadata=None):
         self.calls.append({"text": text, "source_id": source_id, "metadata": metadata})
-        return {"source_id": source_id, "stores": {"chromadb": self._status}}
+        return {"source_id": source_id, "stores": {"vector": self._status}}
 
 
 class _Vec:
@@ -251,7 +251,7 @@ def test_vector_unavailable_still_records_the_source(sql):
     docs = _Docs()
     receipt = _write(sql, docs=docs, hybrid=_Hybrid(status="unavailable"))
     assert docs.calls, "the source row must be written even with no vector store"
-    assert receipt["stores"]["chromadb"] == "unavailable"
+    assert receipt["stores"]["vector"] == "unavailable"
 
 
 def test_doc_error_stops_the_vector_write(sql):
@@ -259,7 +259,7 @@ def test_doc_error_stops_the_vector_write(sql):
     hybrid = _Hybrid()
     receipt = _write(sql, docs=_Docs(raises=True), hybrid=hybrid)
     assert receipt["stores"]["documents"].startswith("error:")
-    assert receipt["stores"]["chromadb"] == "skipped (source record failed)"
+    assert receipt["stores"]["vector"] == "skipped (source record failed)"
     assert hybrid.calls == []
 
 
@@ -318,7 +318,7 @@ def test_vector_exception_stays_in_the_receipt(sql):
     # #168: the receipt's stores map flows straight into an MCP response --
     # only the exception's type name is recorded, never str(exc) ("embed
     # failed", the backend message).
-    assert receipt["stores"]["chromadb"] == "error: RuntimeError"
+    assert receipt["stores"]["vector"] == "error: RuntimeError"
     assert docs.calls, "the doc row stands; only the vector leg failed"
 
 
@@ -333,7 +333,7 @@ def test_doc_unavailable_with_a_healthy_vector_is_a_successful_ingest(sql):
 
     receipt = _write(sql, docs=_Docs(available=False), hybrid=_Hybrid())
     assert receipt["stores"]["documents"] == "unavailable"
-    assert store_write_succeeded(receipt["stores"], "chromadb"), (
+    assert store_write_succeeded(receipt["stores"], "vector"), (
         "the vector leg must still land, and be readable as success"
     )
 

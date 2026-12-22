@@ -67,7 +67,7 @@ class PgMirror:
         self.sync()
 
     def context(self) -> dict[str, Any]:
-        return {"neo4j": self.graph, "mongo": self.docs, "chroma": None, "sql": self.sql}
+        return {"graph": self.graph, "docs": self.docs, "vector": None, "sql": self.sql}
 
     def _rows(self, table: str) -> tuple[list[str], list[tuple]]:
         cur = self.src.conn.execute(f"SELECT * FROM {table}")  # noqa: S608 -- 시험 표 이름

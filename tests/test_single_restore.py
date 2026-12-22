@@ -256,7 +256,7 @@ _HOLD_CODE = (
     "from opencrab.config import Settings\n"
     "from opencrab.stores.factory import hold_single_file\n"
     "root = sys.argv[1]\n"
-    f"s = Settings(STORAGE_MODE='local', LOCAL_DATA_DIR=root, SINGLE_SQLITE_FILE=root + '/single.db',"
+    f"s = Settings(STORAGE_MODE='sqlite', LOCAL_DATA_DIR=root, SINGLE_SQLITE_FILE=root + '/single.db',"
     f" EMBEDDING_BACKEND='openai', EMBED_DIM={_DIM})\n"
     "with hold_single_file(s):\n"
     "    print('READY', flush=True)\n"

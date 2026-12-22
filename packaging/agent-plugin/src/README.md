@@ -45,7 +45,7 @@ silently doing nothing:
 - `OPENCRAB_BOOTSTRAP_ON_EMPTY` is exactly `"1"` (unset/`""`/`"0"` means off
   and behavior is unchanged from before this feature existed; any other
   value refuses startup rather than being silently ignored).
-- `STORAGE_MODE` is exactly `local` — this package's own setting.
+- `STORAGE_MODE` is exactly `sqlite` — this package's own setting.
 - `LOCAL_DATA_DIR` was set explicitly (env or an env file), is non-blank,
   and does not contain `?` (SQLAlchemy's sqlite URL parsing truncates
   there, which would split the checked/locked path from the one the
@@ -67,7 +67,7 @@ afterward with `opencrab token issue <user_id>`):
 
 ```bash
 cd <PLUGIN_DATA>
-STORAGE_MODE=local LOCAL_DATA_DIR=<PLUGIN_DATA> LOCALCRAB_ENV_FILE=<PLUGIN_DATA>/localcrab.env opencrab init
+STORAGE_MODE=sqlite LOCAL_DATA_DIR=<PLUGIN_DATA> LOCALCRAB_ENV_FILE=<PLUGIN_DATA>/localcrab.env opencrab init
 ```
 
 Replace `<PLUGIN_DATA>` with the actual path your client reports for this

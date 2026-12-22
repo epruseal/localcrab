@@ -312,9 +312,9 @@ def test_t11_get_context_refuses_then_succeeds(tmp_path, monkeypatch, _fresh_sin
     ctx = tools_pkg._get_context()
     try:
         assert tools_pkg._context
-        assert ctx["chroma"].available is True
+        assert ctx["vector"].available is True
     finally:
-        for key in ("billing", "chroma", "mongo", "sql", "neo4j"):
+        for key in ("billing", "vector", "docs", "sql", "graph"):
             store = ctx.get(key)
             close = getattr(store, "close", None)
             if callable(close):
@@ -332,7 +332,7 @@ def _five_file_vec(data: Path, monkeypatch, **overrides):
 
     _point_at(monkeypatch, data)
     values = {
-        "STORAGE_MODE": "local",
+        "STORAGE_MODE": "sqlite",
         "LOCAL_DATA_DIR": str(data),
         "EMBEDDING_BACKEND": "openai",
         "EMBED_DIM": _DIM,

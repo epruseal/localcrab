@@ -82,7 +82,7 @@ def _load_module_from_path(name: str, path: Path) -> types.ModuleType:
 @pytest.fixture()
 def cli_env(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     from opencrab.config import get_settings
 
     get_settings.cache_clear()
@@ -260,7 +260,7 @@ def _run_seed(monkeypatch, tmp_path, *, add_node_receipt, add_edge_receipt):
     import io
 
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     from opencrab.config import get_settings
 
     get_settings.cache_clear()
@@ -284,12 +284,12 @@ def _run_seed(monkeypatch, tmp_path, *, add_node_receipt, add_edge_receipt):
     buf = io.StringIO()
     seed_mod.console = Console(file=buf, no_color=True, width=200, force_terminal=False)
 
-    fake_neo4j = MagicMock(available=True)
-    fake_neo4j.count_nodes.return_value = 0
-    fake_chroma = MagicMock(available=True)
-    fake_chroma.count.return_value = 0
-    fake_mongo = MagicMock(available=True)
-    fake_mongo.collection_stats.return_value = {}
+    fake_graph = MagicMock(available=True)
+    fake_graph.count_nodes.return_value = 0
+    fake_vector = MagicMock(available=True)
+    fake_vector.count.return_value = 0
+    fake_docs = MagicMock(available=True)
+    fake_docs.collection_stats.return_value = {}
     fake_sql = MagicMock(available=True)
     fake_sql.table_counts.return_value = {}
 
@@ -299,11 +299,11 @@ def _run_seed(monkeypatch, tmp_path, *, add_node_receipt, add_edge_receipt):
 
     try:
         with patch(
-            "opencrab.stores.factory.make_graph_store", return_value=fake_neo4j
+            "opencrab.stores.factory.make_graph_store", return_value=fake_graph
         ), patch(
-            "opencrab.stores.factory.make_vector_store", return_value=fake_chroma
+            "opencrab.stores.factory.make_vector_store", return_value=fake_vector
         ), patch(
-            "opencrab.stores.factory.make_doc_store", return_value=fake_mongo
+            "opencrab.stores.factory.make_doc_store", return_value=fake_docs
         ), patch(
             "opencrab.stores.factory.make_sql_store", return_value=fake_sql
         ), patch(
@@ -482,8 +482,8 @@ def test_store_write_succeeded_for_contract():
         {"graph": "error: x", "docs": "ok", "sql": "ok"}, "node"
     ) is False  # optional 만 ok 여도 False
     assert store_write_succeeded_for({"docs": "ok"}, "node") is False  # graph 부재
-    assert store_write_succeeded_for({"chromadb": "ok (id=v1)"}, "chunk") is True
-    assert store_write_succeeded_for({"chromadb": "ok (id=v1)"}, "node") is False
+    assert store_write_succeeded_for({"vector": "ok (id=v1)"}, "chunk") is True
+    assert store_write_succeeded_for({"vector": "ok (id=v1)"}, "node") is False
 
     for bad_stores in ("not a dict", None, [], 42):
         assert store_write_succeeded_for(bad_stores, "node") is False  # 무예외
@@ -570,5 +570,5 @@ def test_required_stores_pin():
     assert REQUIRED_STORES == {
         "node": frozenset({"graph"}),
         "edge": frozenset({"graph"}),
-        "chunk": frozenset({"chromadb"}),
+        "chunk": frozenset({"vector"}),
     }

@@ -3892,7 +3892,7 @@ def test_source_rejects_deletion_reserved_during_embedding(supported_stores, mon
             receipt = write_source(sql, hybrid, docs, vec, graph=graph, text="text",
                                    source_id="s1", metadata={}, pack_id="p")
             assert receipt["stores"]["documents"].startswith("error:")
-            assert receipt["stores"]["chromadb"].startswith("error:")
+            assert receipt["stores"]["vector"].startswith("error:")
         assert conn.execute("SELECT state FROM pack_delete_operations WHERE operation_id='op'").fetchone()[0] == "pending"
         assert _counts(path) == (0, 0, 0)
         assert conn.execute("SELECT count(*) FROM graph_nodes WHERE node_id='s1'").fetchone()[0] == 0
@@ -4017,7 +4017,7 @@ def test_source_success_embeds_outside_transaction(stores):
             receipt = write_source(sql, hybrid, docs, vec, graph=graph, text="text",
                                    source_id="s1", metadata={}, pack_id="p")
         assert receipt["stores"]["graph"] == "ok"
-        assert receipt["stores"]["chromadb"].startswith("ok (")
+        assert receipt["stores"]["vector"].startswith("ok (")
         assert _counts(path) == (1, 1, 1)
     finally:
         hybrid.shutdown_bm25()
@@ -4041,7 +4041,7 @@ def test_source_without_optional_vector_commits_other_axes(stores):
                                    source_id="s1", metadata={}, pack_id="p",
                                    fork_copy=True, write_vector=False)
         assert receipt["stores"]["graph"] == "ok"
-        assert receipt["stores"]["chromadb"] == "skipped (raw copy)"
+        assert receipt["stores"]["vector"] == "skipped (raw copy)"
         assert _counts(path) == (1, 1, 0)
     finally:
         hybrid.shutdown_bm25()
@@ -4140,7 +4140,7 @@ def test_source_vector_failure_rolls_back_graph_and_doc(stores, monkeypatch):
         with principal_scope(Principal(user_id=owner, is_local=True, disabled=False)):
             receipt = write_source(sql, hybrid, docs, vec, graph=graph, text="text",
                                    source_id="s1", metadata={}, pack_id="p")
-        assert receipt["stores"]["chromadb"].startswith("error:")
+        assert receipt["stores"]["vector"].startswith("error:")
         assert receipt["stores"]["graph"].startswith("error:")
         with sqlite3.connect(path) as conn:
             assert conn.execute("SELECT count(*) FROM graph_nodes WHERE node_id='s1'").fetchone()[0] == 0
@@ -4194,7 +4194,7 @@ def test_source_unavailable_vector_rolls_back_required_writes(stores, monkeypatc
         with principal_scope(Principal(user_id=owner, is_local=True, disabled=False)):
             receipt = write_source(sql, hybrid, docs, vec, graph=graph, text="text",
                                    source_id="s1", metadata={}, pack_id="p")
-        assert receipt["stores"]["chromadb"] == "unavailable"
+        assert receipt["stores"]["vector"] == "unavailable"
         assert receipt["stores"]["graph"] == "error: rolled back"
         assert _counts(path) == (0, 0, 0)
     finally:

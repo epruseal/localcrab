@@ -70,7 +70,7 @@ def _authorized_root(base_dir, monkeypatch):
     monkeypatch.setenv("LOCAL_DATA_DIR", str(live))
     get_settings.cache_clear()
     monkeypatch.setattr(factory, "_make_kure_embedding_function", lambda settings: _hash_embed)
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(live), EMBEDDING_BACKEND="openai", EMBED_DIM=_DIM)
+    settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(live), EMBEDDING_BACKEND="openai", EMBED_DIM=_DIM)
 
     graph = factory.make_graph_store(settings)
     docs = factory.make_doc_store(settings)
@@ -504,7 +504,7 @@ def _single_settings(root: Path, **overrides):
     from opencrab.config import Settings
 
     values = {
-        "STORAGE_MODE": "local",
+        "STORAGE_MODE": "sqlite",
         "LOCAL_DATA_DIR": str(root),
         "SINGLE_SQLITE_FILE": str(root / "single.db"),
         "EMBEDDING_BACKEND": "openai",
@@ -552,7 +552,7 @@ def test_single_setting_empty_uses_multi_file_paths(tmp_path, monkeypatch, _fres
     data = tmp_path / "data"
     data.mkdir()
     _point_at(monkeypatch, data)
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(data), EMBEDDING_BACKEND="openai", EMBED_DIM=_DIM)
+    settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(data), EMBEDDING_BACKEND="openai", EMBED_DIM=_DIM)
     assert settings.single_sqlite_file == ""
     graph = factory.make_graph_store(settings)
     docs = factory.make_doc_store(settings)
@@ -1057,7 +1057,7 @@ def test_single_rejects_bad_settings(tmp_path, monkeypatch, _fresh_single_regist
     data_dir_message = "single SQLite requires LOCAL_DATA_DIR to be the database directory"
     rows = [
         ("pg", {"STORAGE_MODE": "pg"}, None, _FACTORY_NAMES, RuntimeError,
-         "single SQLite requires STORAGE_MODE=local"),
+         "single SQLite requires STORAGE_MODE=sqlite"),
         ("pgvector", {"VECTOR_BACKEND": "pgvector"}, None, _FACTORY_NAMES, RuntimeError,
          "single SQLite requires the sqlite-vec vector backend"),
         ("bad-vector-ann", {"VECTOR_ANN": "bogus"}, None, ("make_vector_store",), ValueError,
@@ -1443,7 +1443,7 @@ def _single_env(monkeypatch, root: Path) -> None:
     from opencrab.config import get_settings
 
     _point_at(monkeypatch, root)
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.setenv("SINGLE_SQLITE_FILE", str(root / "single.db"))
     # 게시 표의 차원과 설정 차원을 맞춘다. 단일 모드는 표와 다른 EMBED_DIM을 거부한다(#671 B7).
     monkeypatch.setenv("EMBED_DIM", str(_DIM))
@@ -1473,7 +1473,7 @@ def test_auth_paths_with_empty_setting_keep_current_behavior(tmp_path, monkeypat
     root = tmp_path / "plain"
     root.mkdir()
     _point_at(monkeypatch, root)
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
     get_settings.cache_clear()
     assert _http_post().status_code == 401
@@ -2210,9 +2210,9 @@ def test_five_file_store_with_busy_wal_marker_db_is_unavailable(tmp_path, monkey
 
 
 _CONTEXT_VICTIMS = {
-    "graph.db": "neo4j",
-    "doc_store.db": "mongo",
-    "vectors.db": "chroma",
+    "graph.db": "graph",
+    "doc_store.db": "docs",
+    "vectors.db": "vector",
     "opencrab.db": "sql",
     "billing.db": "billing",
 }
@@ -2226,7 +2226,7 @@ def test_context_is_built_when_one_five_file_store_is_unavailable(tmp_path, monk
     from opencrab.stores import factory
 
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.setenv("VECTOR_BACKEND", "sqlite-vec")
     monkeypatch.setenv("EMBEDDING_BACKEND", "openai")
     monkeypatch.setenv("EMBED_DIM", str(_DIM))
@@ -2240,9 +2240,9 @@ def test_context_is_built_when_one_five_file_store_is_unavailable(tmp_path, monk
     try:
         ctx = tools_mod._get_context()
         stores = {
-            "neo4j": ctx["neo4j"],
-            "mongo": ctx["mongo"],
-            "chroma": ctx["chroma"],
+            "graph": ctx["graph"],
+            "docs": ctx["docs"],
+            "vector": ctx["vector"],
             "sql": ctx["sql"],
             "billing": ctx["billing"]._sql,
         }
@@ -2444,7 +2444,7 @@ def test_non_single_rollback_db_keeps_main_availability(tmp_path, monkeypatch, f
         if ctor == "sqlstore":
             store = SQLStore(f"sqlite:///{path}", create_tables=False)
         else:
-            settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+            settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path))
             store = factory.make_billing_sql_store(settings, None)
         elapsed = time.monotonic() - began
     finally:

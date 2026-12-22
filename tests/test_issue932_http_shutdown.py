@@ -127,7 +127,7 @@ class _Served:
             env={
                 **{k: v for k, v in os.environ.items() if not k.startswith(dropped)},
                 "HOME": str(tmp_path), "PYTHONUNBUFFERED": "1", "LOCALCRAB_ENV_FILE": os.devnull,
-                "STORAGE_MODE": "local", "LOCAL_DATA_DIR": str(self.data), "LOG_LEVEL": "INFO",
+                "STORAGE_MODE": "sqlite", "LOCAL_DATA_DIR": str(self.data), "LOG_LEVEL": "INFO",
                 "EMBEDDING_BACKEND": "openai", "VECTOR_BACKEND": "sqlite-vec", "EMBED_DIM": str(embedding.dim),
                 "OPENAI_API_BASE": f"http://127.0.0.1:{embedding.server_port}/v1", "OPENAI_TIMEOUT": "100",
                 **env,
@@ -399,9 +399,9 @@ def blocked_worker(monkeypatch):
     monkeypatch.setattr(query_mod._Bm25CacheWorker, "_observe", observe)
     hybrid = HybridQuery(MagicMock(), MagicMock(), doc_store=object())
     closed: list[tuple[str, bool]] = []
-    stores = {n: _Store(n, closed, lambda: hybrid._bm25_worker) for n in ("neo4j", "chroma", "mongo", "sql", "billing")}
+    stores = {n: _Store(n, closed, lambda: hybrid._bm25_worker) for n in ("graph", "vector", "docs", "sql", "billing")}
     context = {
-        **{n: stores[n] for n in ("neo4j", "chroma", "mongo", "sql")},
+        **{n: stores[n] for n in ("graph", "vector", "docs", "sql")},
         "hybrid": hybrid, "billing": SimpleNamespace(_sql=stores["billing"]),
     }
     monkeypatch.setattr(tools_mod, "_context", context)
@@ -434,7 +434,7 @@ def test_close_context_closes_the_stores_after_the_worker_ends(blocked_worker, m
         closer.join(_WAIT)
     assert result == [True]
     # Newest first, and the worker was dead at every close.
-    assert blocked_worker.closed == [(n, False) for n in ("billing", "sql", "mongo", "chroma", "neo4j")]
+    assert blocked_worker.closed == [(n, False) for n in ("billing", "sql", "docs", "vector", "graph")]
     assert tools_mod._context == {}
 
 
@@ -461,7 +461,7 @@ def test_close_context_closes_a_shared_billing_store_once(monkeypatch):
 def test_a_failed_close_is_reported_without_the_error_text(monkeypatch, caplog):
     graph, sql = MagicMock(), MagicMock()
     sql.close.side_effect = RuntimeError("driver text with a value")
-    monkeypatch.setattr(tools_mod, "_context", {"neo4j": graph, "sql": sql})
+    monkeypatch.setattr(tools_mod, "_context", {"graph": graph, "sql": sql})
     with caplog.at_level(logging.INFO):
         http_mod._close_mcp_stores()
     graph.close.assert_called_once_with()

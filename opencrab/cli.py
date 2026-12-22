@@ -490,9 +490,9 @@ def status() -> None:
     from opencrab.observability.url_text import redacted_url
 
     cfg = get_settings()
-    mode_label = "[bold cyan]LOCAL MODE[/bold cyan]"
-    storage_loc = cfg.local_data_dir
-    console.print(f"\n{mode_label} - storage at: {storage_loc}\n")
+    pg_url = redacted_url(cfg.postgres_url)
+    console.print(f"\n[bold cyan]STORAGE_MODE={cfg.storage_mode}[/bold cyan] - "
+                  f"storage at: {cfg.local_data_dir if cfg.is_local else pg_url}\n")
 
     # Use _optional_store for vector/docs so a single optional-store
     # construction failure (e.g., embedding backend mismatch) does not hide
@@ -502,16 +502,19 @@ def status() -> None:
     vector = _optional_store(cfg, "vector")
     docs = _optional_store(cfg, "doc")
 
-    if cfg.vector_backend_resolved == "sqlite-vec":
-        vector_label, vector_path = "Vector (sqlite-vec)", cfg.local_data_dir + "/" + cfg.vector_db_file
-    else:
-        vector_label, vector_path = "Vector (pgvector)", redacted_url(cfg.postgres_url)
+    engine = "SQLite" if cfg.is_local else "PostgreSQL"
 
+    def location(file_name: str, sqlite: bool = cfg.is_local) -> str:
+        if not sqlite:
+            return pg_url
+        return cfg.single_sqlite_file or f"{cfg.local_data_dir}/{file_name}"
+
+    vector_backend = cfg.vector_backend_resolved
     store_rows: list[tuple[str, str, Any]] = [
-        ("Graph (SQLite)",    cfg.local_data_dir + "/graph.db",    graph),
-        (vector_label,        vector_path,                         vector),
-        ("Docs (JSON files)", cfg.local_data_dir + "/docs",        docs),
-        ("SQL (SQLite)",      cfg.local_data_dir + "/opencrab.db", sql),
+        (f"Graph ({engine})", location("graph.db"), graph),
+        (f"Vector ({vector_backend})", location(cfg.vector_db_file, vector_backend == "sqlite-vec"), vector),
+        (f"Docs ({engine})", location("doc_store.db"), docs),
+        (f"SQL ({engine})", location("opencrab.db"), sql),
     ]
 
     table = Table(title="OpenCrab Store Status", show_header=True, header_style="bold cyan")
@@ -531,7 +534,7 @@ def status() -> None:
         table.add_row(name, url, status_text)
 
     # issue #105 codex follow-up: billing_events now lives in its own file
-    # in local mode (make_billing_sql_store) and can fail independently
+    # in sqlite mode (make_billing_sql_store) and can fail independently
     # of `sql` -- a corrupt billing.db or a permission problem specific to
     # that one file. BillingHooks swallows a failed table-creation into a
     # WARNING log only (see its `tables_ready` attribute), so without this
@@ -601,8 +604,8 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
 
     cfg = get_settings()
     stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
-    chroma, neo4j, mongo = stores.vector, stores.graph, stores.doc
-    hybrid = HybridQuery(chroma, neo4j, doc_store=mongo)
+    vector, graph, docs = stores.vector, stores.graph, stores.doc
+    hybrid = HybridQuery(vector, graph, doc_store=docs)
 
     extensions = [e.strip() for e in extension.split(",")]
     files, refused = _discover_source_files(path, recursive, extension, cfg.local_data_dir)
@@ -646,7 +649,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                     target_pack_id = resolve_write_pack(
                         stores.sql, principal, None,
                         admit=lambda new_pack_id: preflight_source_write(
-                            mongo, chroma, neo4j,
+                            docs, vector, graph,
                             text=text, source_id=source_id, metadata=meta,
                             principal=principal, pack_id=new_pack_id,
                         ),
@@ -658,15 +661,15 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                     from opencrab.ontology.builder import OntologyBuilder
                     from opencrab.pack.lifecycle import ensure_anchor
 
-                    _builder = OntologyBuilder(neo4j, mongo, stores.sql, vec=chroma)
+                    _builder = OntologyBuilder(graph, docs, stores.sql, vec=vector)
                     ensure_anchor(
-                        stores.sql, _builder, neo4j, mongo, chroma, target_pack_id, apply=True
+                        stores.sql, _builder, graph, docs, vector, target_pack_id, apply=True
                     )
                 except Exception:
                     pass
                 receipt = write_source(
-                    stores.sql, hybrid, mongo, chroma,
-                    graph=neo4j,
+                    stores.sql, hybrid, docs, vector,
+                    graph=graph,
                     text=text, source_id=source_id,
                     metadata=meta, pack_id=target_pack_id,
                 )
@@ -687,7 +690,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                 # trail.
                 doc_status = receipt["stores"].get("documents")
                 doc_ok = store_write_succeeded(receipt["stores"], "documents")
-                vector_ok = store_write_succeeded(receipt["stores"], "chromadb")
+                vector_ok = store_write_succeeded(receipt["stores"], "vector")
                 # A doc-less deployment is a supported shape: `write_source`
                 # deliberately keeps going and the vector leg carries the
                 # ingest. Requiring the doc row there would report a file as
@@ -695,17 +698,17 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                 # row on the way out. Fatal only when nothing landed.
                 if not doc_ok and not (doc_status == "unavailable" and vector_ok):
                     raise RuntimeError(f"source record failed: {doc_status}")
-                vector_status = receipt["stores"].get("chromadb")
+                vector_status = receipt["stores"].get("vector")
                 if vector_status and str(vector_status).startswith("error"):
                     console.print(
                         f"  [yellow]vector leg failed for {source_id}: "
                         f"{vector_status}[/yellow]"
                     )
 
-                if mongo.available:
+                if docs.available:
                     # Audit row carries the same actor as the source metadata.
                     try:
-                        mongo.log_event(
+                        docs.log_event(
                             "ingest",
                             subject_id=principal.user_id,
                             details={"source_id": source_id, "pack_id": target_pack_id},
@@ -1072,8 +1075,8 @@ def query(
 
     cfg = get_settings()
     stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
-    chroma, neo4j, docs, sql = stores.vector, stores.graph, stores.doc, stores.sql
-    hybrid = HybridQuery(chroma, neo4j)
+    vector, graph, docs, sql = stores.vector, stores.graph, stores.doc, stores.sql
+    hybrid = HybridQuery(vector, graph)
     if docs.available:
         hybrid._doc_store = docs  # noqa: SLF001 — same wiring tools.py uses
 
@@ -1085,7 +1088,7 @@ def query(
     # deployment problem with an actionable message, so print it and
     # exit 1 rather than showing a traceback.
     try:
-        assert_registry_covers_graph(sql, neo4j)
+        assert_registry_covers_graph(sql, graph)
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")
         raise SystemExit(1) from exc
@@ -1097,7 +1100,7 @@ def query(
     try:
         # The store object goes in even when it is not available, as in the MCP and REST
         # entries: the shared file test reads it, and a None would drop the version scope.
-        version = vsearch.resolve(graph=neo4j, docs=docs, vec=chroma, sql=sql,
+        version = vsearch.resolve(graph=graph, docs=docs, vec=vector, sql=sql,
                                   full_scope=scope, args=version_args)
         vkw: dict[str, Any] = {"version": version} if version is not None else {}
         selection = resolve_packs(

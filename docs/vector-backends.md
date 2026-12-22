@@ -10,7 +10,7 @@
 
 | 축 | 값 | 의미 |
 |----|----|------|
-| `STORAGE_MODE` | `local`(기본) / `pg` | 그래프·문서·SQL 스토어 위치. `local`은 SQLite, `pg`는 4스토어 전부 PostgreSQL(별도 분기, `is_local=False`)이다. |
+| `STORAGE_MODE` | `sqlite`(기본) / `pg` | 그래프·문서·SQL 스토어 위치. `sqlite`는 SQLite 파일(옛 이름 `local`도 받는다), `pg`는 4스토어 전부 PostgreSQL(별도 분기, `is_local=False`)이다. |
 | `VECTOR_BACKEND` | 미설정(모드를 따름) / `sqlite-vec` / `pgvector` | 벡터를 저장·검색하는 백엔드 |
 
 임베딩은 고를 것이 없다. `EMBEDDING_BACKEND`의 값은 `openai` 하나다(§5).
@@ -18,7 +18,7 @@
 2.0.0에서 `VECTOR_BACKEND=chroma`와 `EMBEDDING_BACKEND=local`(minilm)을 지웠다. 두 값은 시작할 때
 거부된다. 옛 벡터를 옮기는 방법은 [마이그레이션 6절](./migrations.md#6-chroma에서-sqlite-vec로)에 있다.
 
-> **운영 권장**: `local`(SQLite 단일 규율)이 기본 권장이다. 실시간 동시 write(MCP 서빙 중 백그라운드 로더) 또는 벡터 수백만 스케일이 확정 요구이면 `pg`(PostgreSQL 단일 통합, MVCC 다중 라이터)로 이행한다. 다중 라이터 운영 기준을 따른다.
+> **운영 권장**: `sqlite`(SQLite 단일 규율)가 기본 권장이다. 실시간 동시 write(MCP 서빙 중 백그라운드 로더) 또는 벡터 수백만 스케일이 확정 요구이면 `pg`(PostgreSQL 단일 통합, MVCC 다중 라이터)로 이행한다. 다중 라이터 운영 기준을 따른다.
 
 ---
 
@@ -33,9 +33,9 @@
 
 | STORAGE_MODE | VECTOR_BACKEND | 결과 | 비고 |
 |---|---|---|---|
-| `local` | _(미설정)_ | **`sqlite-vec`** | 아무 설정 없이 실행할 때의 기본 경로 |
-| `local` | `sqlite-vec` | `sqlite-vec` | 기본과 같다 |
-| `local` | `pgvector` | `pgvector` | 벡터만 PostgreSQL에 둔다. 단일 파일 배치(`SINGLE_SQLITE_FILE`)에서는 거부한다 |
+| `sqlite` | _(미설정)_ | **`sqlite-vec`** | 아무 설정 없이 실행할 때의 기본 경로 |
+| `sqlite` | `sqlite-vec` | `sqlite-vec` | 기본과 같다 |
+| `sqlite` | `pgvector` | `pgvector` | 벡터만 PostgreSQL에 둔다. 단일 파일 배치(`SINGLE_SQLITE_FILE`)에서는 거부한다 |
 | `pg` | _(미설정)_ | **`pgvector`** | 4스토어 전부 PostgreSQL |
 | `pg` | `sqlite-vec` | `sqlite-vec` | 벡터만 `LOCAL_DATA_DIR`의 SQLite 파일에 둔다 |
 
@@ -43,7 +43,7 @@
 
 ## 4. 백엔드별 장단점
 
-### `sqlite-vec` (로컬 모드 기본)
+### `sqlite-vec` (`STORAGE_MODE=sqlite` 기본)
 
 - **장점**
   - graph/doc/sql과 **같은 SQLite WAL 규율**을 쓴다. 벡터만의 프로세스 간 잠금이 없다.
@@ -435,7 +435,7 @@ Raspberry Pi 5급 자원 제한 환경에서 확인된 제약이다. 값은 그 
 이 버전은 Chroma 데이터를 읽지 못한다. 옮기는 도구는 지우기 전 버전에 있다. 절차는
 [마이그레이션 문서의 6절](./migrations.md#6-chroma에서-sqlite-vec로)이 정본이다.
 
-### SQLite(local) → PG-unified (`STORAGE_MODE=pg`) 전환
+### SQLite(`STORAGE_MODE=sqlite`) → PG-unified (`STORAGE_MODE=pg`) 전환
 
 전체 절차는 [마이그레이션 문서의 7절](./migrations.md#7-sqlite에서-postgresql로)이 정본이다.
 그래프 저장소는 이 스크립트로 옮기지 못한다(그래프 적용은 자격 검증 전까지 거부된다).

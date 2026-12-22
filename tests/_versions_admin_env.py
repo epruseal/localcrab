@@ -101,7 +101,7 @@ class AdminWorld:
         from opencrab.mcp import tools
 
         assert self.sql is not None, "open() first"
-        ctx = {"neo4j": self.graph, "mongo": self.docs, "chroma": self.vec, "sql": self.sql}
+        ctx = {"graph": self.graph, "docs": self.docs, "vector": self.vec, "sql": self.sql}
         self.monkeypatch.setattr(tools, "_get_context", lambda: ctx)
         with principal_scope(self.principal):
             return tools.dispatch_tool("ontology_versions", args)

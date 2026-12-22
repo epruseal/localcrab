@@ -43,11 +43,11 @@ def _node(node_id: str, *, pack_id: str | None = None, text: str = "alpha beta")
 
 
 def _hybrid(doc_store) -> HybridQuery:
-    chroma = MagicMock()
-    chroma.available = False
-    neo4j = MagicMock()
-    neo4j.available = False
-    hybrid = HybridQuery(chroma, neo4j)
+    vector = MagicMock()
+    vector.available = False
+    graph = MagicMock()
+    graph.available = False
+    hybrid = HybridQuery(vector, graph)
     hybrid._doc_store = doc_store
     hybrid._bm25_debounce = 0.0  # no debounce delay in tests
     return hybrid

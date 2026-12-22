@@ -322,7 +322,7 @@ def ontology_query(
     # #810 HS1 (design 5.1): one resolution per call, before the selection and the legs.
     try:
         version = vsearch.resolve(
-            graph=ctx.get("neo4j"), docs=ctx.get("mongo"), vec=ctx.get("chroma"), sql=ctx.get("sql"),
+            graph=ctx.get("graph"), docs=ctx.get("docs"), vec=ctx.get("vector"), sql=ctx.get("sql"),
             full_scope=scope, args=version_args,
         )
     except ReadError as exc:
@@ -410,7 +410,7 @@ def ontology_query(
                 for member in result_dict["metadata"]["folded_duplicates"]["members"]
             ]
             enrich_canonical(
-                ctx.get("neo4j"), result_dicts + members, pack_ids=sorted(scope)
+                ctx.get("graph"), result_dicts + members, pack_ids=sorted(scope)
             )
         # #511: cut long strings after the enrichment, so a folded member
         # keeps its canonical block and identifier places stay whole.
@@ -704,7 +704,7 @@ def ontology_get_source_range(
         return dict(_RANGE_INVALID)
 
     ctx = _get_context()
-    reader = getattr(ctx.get("mongo"), "get_source_scoped_exact", None)
+    reader = getattr(ctx.get("docs"), "get_source_scoped_exact", None)
     if not callable(reader):
         return dict(_RANGE_UNAVAILABLE)
     scope = _current_read_scope(ctx)

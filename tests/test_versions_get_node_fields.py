@@ -33,7 +33,7 @@ def env(tmp_path, monkeypatch):
 
 
 def _ctx(env):
-    return {"neo4j": env.graph, "chroma": env.vec, "mongo": env.docs, "sql": env.sql,
+    return {"graph": env.graph, "vector": env.vec, "docs": env.docs, "sql": env.sql,
             "hybrid": MagicMock(), "billing": MagicMock(), "rebac": MagicMock()}
 
 

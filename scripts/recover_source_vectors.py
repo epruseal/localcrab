@@ -320,7 +320,7 @@ def apply(
 
 
 def _supported_settings(settings: Any) -> bool:
-    return settings.storage_mode == "local" and settings.vector_backend_resolved == "sqlite-vec"
+    return settings.storage_mode == "sqlite" and settings.vector_backend_resolved == "sqlite-vec"
 
 
 def _main(argv: list[str] | None = None) -> int:

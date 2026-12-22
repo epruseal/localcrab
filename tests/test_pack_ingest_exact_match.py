@@ -40,10 +40,10 @@ def ctx(sql):
     builder = MagicMock()
     builder.add_node.return_value = {"stores": {"graph": "ok"}}
     hybrid = MagicMock()
-    mongo = MagicMock()
-    mongo.available = False
-    mongo.get_node_doc.return_value = None
-    mongo.get_source.return_value = None
+    docs = MagicMock()
+    docs.available = False
+    docs.get_node_doc.return_value = None
+    docs.get_source.return_value = None
     graph = MagicMock()
     graph.available = True
     # #146 P1(a): identity-ownership probes -- see _base_ctx's comment in
@@ -65,8 +65,8 @@ def ctx(sql):
     return {
         "builder": builder,
         "hybrid": hybrid,
-        "mongo": mongo,
-        "neo4j": graph,
+        "docs": docs,
+        "graph": graph,
         "sql": sql,
         "billing": MagicMock(),
     }
@@ -178,7 +178,7 @@ def test_response_dict_is_identical_for_unregistered_and_someone_elses_private(s
 def test_graph_unavailable_rejects_before_any_store_write(sql, ctx):
     """D1/D2: graph가 불가능하면 assert_writable조차 부르기 전에 거부한다
     -- 등록된 자기 소유 팩이어도 어떤 스토어에도 쓰지 않는다."""
-    ctx["neo4j"].available = False
+    ctx["graph"].available = False
     with patch("opencrab.mcp.tools._get_context", return_value=ctx):
         result = pack_ingest(pack_id="claude", text="본문")
     assert result == {"error": "graph store unavailable"}

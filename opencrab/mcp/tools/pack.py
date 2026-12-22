@@ -189,21 +189,21 @@ _NINE_SPACE_HINT: str = _nine_space_hint()
 def _node_probe_conflict(ctx: dict[str, Any], space: str, node_type: str, node_id: str,
                          pack_id: str) -> str | None:
     return node_identity_conflict(
-        ctx.get("neo4j"), ctx.get("mongo"), ctx.get("chroma"),
+        ctx.get("graph"), ctx.get("docs"), ctx.get("vector"),
         space=space, node_type=node_type, node_id=node_id, pack_id=pack_id,
     )
 
 
 def _source_probe_conflict(ctx: dict[str, Any], source_id: str, pack_id: str) -> str | None:
     return source_identity_conflict(
-        ctx.get("mongo"), ctx.get("chroma"), source_id=source_id, pack_id=pack_id
+        ctx.get("docs"), ctx.get("vector"), source_id=source_id, pack_id=pack_id
     )
 
 
 def _edge_probe_conflict(ctx: dict[str, Any], from_type: str, from_id: str, relation: str,
                          to_type: str, to_id: str, pack_id: str) -> str | None:
     return edge_identity_conflict(
-        ctx.get("neo4j"), from_type=from_type, from_id=from_id, relation=relation,
+        ctx.get("graph"), from_type=from_type, from_id=from_id, relation=relation,
         to_type=to_type, to_id=to_id, pack_id=pack_id,
     )
 
@@ -231,7 +231,7 @@ def _derivable_source(ctx: dict[str, Any], node_id: str, pack_id: str) -> bool |
     not a list of dicts, the list is empty or holds several rows, or the row
     has a property decode error. A resend can succeed after such a result.
     """
-    method = getattr(ctx.get("neo4j"), "get_nodes_by_id", None)
+    method = getattr(ctx.get("graph"), "get_nodes_by_id", None)
     if not pack_id:
         return False
     if method is None:
@@ -600,7 +600,7 @@ def _ingest_into_pack(
             # underlying fault cleared before builder.add_edge ran its own
             # lookup, the write would proceed there with no pack_id check
             # at all.
-            graph_store = ctx.get("neo4j")
+            graph_store = ctx.get("graph")
             lookup = getattr(graph_store, "lookup_node_type", None) if graph_store is not None else None
             try:
                 from_type = lookup(item_from_id) if lookup is not None else None
@@ -840,8 +840,8 @@ def _ingest_into_pack(
                 # flow they never arrive here.
                 try:
                     write_result = write_source(
-                        ctx["sql"], ctx["hybrid"], ctx["mongo"], ctx["chroma"],
-                        graph=ctx["neo4j"],
+                        ctx["sql"], ctx["hybrid"], ctx["docs"], ctx["vector"],
+                        graph=ctx["graph"],
                         text=text, source_id=source_id,
                         metadata=meta, pack_id=pack_id, create_load=create_load,
                     )
@@ -875,7 +875,7 @@ def _ingest_into_pack(
                     text_ingested = True
                     if not store_write_failures(write_stores) and not any(
                         store_write_succeeded(write_stores, key)
-                        for key in ("graph", "documents", "chromadb")
+                        for key in ("graph", "documents", "vector")
                     ):
                         # #928: a source id too long for a graph node, with no
                         # document store and no vector store. "skipped" and
@@ -893,7 +893,7 @@ def _ingest_into_pack(
     # legacy branch now writes a graph node too (via write_source, #74), but
     # this gate deliberately does not look at that key (design v13 §4.9 pins
     # today's billing meaning) -- its own signal is store_write_succeeded()
-    # against chromadb and documents BY NAME (it used to be the key-less form,
+    # against vector and documents BY NAME (it used to be the key-less form,
     # which meant the same thing back when those were the only two keys in the
     # map; see the block below the gate) — positive confirmation that at least
     # one of the two actually came back a recognized "ok"-prefixed status
@@ -902,7 +902,7 @@ def _ingest_into_pack(
     text_stores_failed = bool(store_write_failures(stores))  # for `status` below only
     # #74 pins the two keys this check has always actually seen. Before the
     # graph leg existed, `stores` on this branch held exactly `documents` and
-    # `chromadb`, so the key-less form and this one are the SAME predicate
+    # `vector`, so the key-less form and this one are the SAME predicate
     # today -- the change preserves the gate rather than altering it. Written
     # out because the graph leg now merges `graph`/`docs`/`sql` into the same
     # map, and a key-less "any store came back ok" would start billing a call
@@ -910,7 +910,7 @@ def _ingest_into_pack(
     # not get to change as a side effect.
     legacy_text_landed = text_ingested and not text_as_node and (
         store_write_succeeded(stores, "documents")
-        or store_write_succeeded(stores, "chromadb")
+        or store_write_succeeded(stores, "vector")
     )
     wrote_anything = billable_write or legacy_text_landed
     if wrote_anything:
@@ -927,7 +927,7 @@ def _ingest_into_pack(
     ctx["hybrid"].invalidate_bm25_cache()
 
     # Partial failure = any node/edge write error, or any leftover "error:"/
-    # "no match" status sitting in the legacy text-path `stores` dict (chromadb/
+    # "no match" status sitting in the legacy text-path `stores` dict (vector/
     # documents). pack_create/pack_ingest
     # both build their response as
     # {"status": "ok", ..., **ingest_result} — since ingest_result is spread
@@ -1080,7 +1080,7 @@ def content_pack_list(
     from opencrab.pack.ownership import list_packs_for
 
     ctx = _get_context()
-    graph = ctx["neo4j"]
+    graph = ctx["graph"]
 
     registry_rows = list_packs_for(ctx["sql"], current_principal())
 
@@ -1254,9 +1254,9 @@ def _write_reserved_anchor(
         mark_pack_partial,
     )
 
-    graph = ctx["neo4j"]
-    docs = ctx["mongo"]
-    vector = ctx["chroma"]
+    graph = ctx["graph"]
+    docs = ctx["docs"]
+    vector = ctx["vector"]
     anchor_id = anchor_node_id(slug)
 
     # #146 P1(a): the slug is only assigned above (registry may have
@@ -1514,7 +1514,7 @@ def _promote_loaded_pack(
             # vanished were refused, so the pack can be incomplete.
             try:
                 anchor_confirmed = (
-                    probe_anchor(ctx["neo4j"], ctx["mongo"], ctx["chroma"], slug).get("graph")
+                    probe_anchor(ctx["graph"], ctx["docs"], ctx["vector"], slug).get("graph")
                     == PROBE_PRESENT
                 )
             except Exception:
@@ -1701,7 +1701,7 @@ def _holds_only_request_content(
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
         text_ids += [derive_text_id(source_id), derive_text_id(source_id, digest)]
 
-    graph = ctx["neo4j"]
+    graph = ctx["graph"]
     # One row more than the request can explain is enough for a "no".
     stored_nodes = {
         row["props"].get("id"): row
@@ -1717,7 +1717,7 @@ def _holds_only_request_content(
     if unexplained:
         return False
     stored_edges = graph.export_edges_scoped([pack_id], len(edge_keys) + 1)
-    stored_sources = ctx["mongo"].list_sources_scoped([pack_id], 2)
+    stored_sources = ctx["docs"].list_sources_scoped([pack_id], 2)
     return all(
         (row["source_props"].get("id"), row["relation"], row["target_props"].get("id"))
         in edge_keys
@@ -1976,7 +1976,7 @@ def pack_create(
             return {"error": "nodes and edges must be arrays of objects"}
 
     ctx = _get_context()
-    graph = ctx["neo4j"]
+    graph = ctx["graph"]
     # #146 P1(a): reject before the registry row is created -- if the graph
     # (system of record for pack content, and where the identity-ownership
     # probes below read from) is down, there is nothing safe to register.
@@ -2285,7 +2285,7 @@ def pack_ingest(
     pack_id = _clean_str(pack_id)
 
     ctx = _get_context()
-    graph = ctx["neo4j"]
+    graph = ctx["graph"]
     # Reject before any store write is attempted -- if the graph (system of
     # record for pack content) is down, there is nothing safe to write.
     if not getattr(graph, "available", False):
@@ -2351,9 +2351,9 @@ def pack_ingest(
         ensure_anchor(
             ctx["sql"],
             ctx["builder"],
-            ctx["neo4j"],
-            ctx["mongo"],
-            ctx["chroma"],
+            ctx["graph"],
+            ctx["docs"],
+            ctx["vector"],
             pack_id,
             apply=True,
         )
@@ -2512,7 +2512,7 @@ def _create_and_ingest(
     try:
         reserved = interrupted is not None or reserve_exact_pack_id(
             ctx["sql"], subject_id, pack_id, title=new_title, description="",
-            graph=ctx["neo4j"],
+            graph=ctx["graph"],
         )
     except Exception as exc:
         # #168: the response carries the type name only; the log has the rest.
@@ -2768,7 +2768,7 @@ def pack_fork(
 
     ctx = _get_context()
     return _fork.fork_pack(
-        ctx["sql"], ctx["neo4j"], ctx["mongo"], ctx["chroma"], ctx["hybrid"], ctx["builder"],
+        ctx["sql"], ctx["graph"], ctx["docs"], ctx["vector"], ctx["hybrid"], ctx["builder"],
         principal=principal,
         src_pack_id=pack_id,
         new_pack_id=new_pack_id,
@@ -2840,4 +2840,4 @@ def pack_diagnose_residue(pack_id: str) -> dict[str, Any]:
     if pack_id not in readable_pack_ids(ctx["sql"], principal):
         return {"pack_id": pack_id, "classification": classify(False, {}), "axes": None}
 
-    return diagnose_pack(pack_id, graph=ctx["neo4j"], docs=ctx["mongo"], vec=ctx["chroma"])
+    return diagnose_pack(pack_id, graph=ctx["graph"], docs=ctx["docs"], vec=ctx["vector"])

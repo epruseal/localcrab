@@ -6,6 +6,7 @@ All values can be overridden via environment variables or a .env file.
 
 from __future__ import annotations
 
+import logging
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -13,6 +14,8 @@ from typing import Literal
 
 from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
 
 # 운영 환경파일의 표준 위치. systemd 유닛의 EnvironmentFile 과 같은 파일을 가리킨다.
 # LOCALCRAB_ENV_FILE 로 덮어쓸 수 있어 다른 호스트/테스트에 이식 가능하다.
@@ -89,14 +92,31 @@ _REMOVED_VALUES: dict[str, dict[str, str]] = {
     "EMBEDDING_BACKEND": {"local": "the MiniLM embedding was part of the Chroma vector store"},
 }
 _REMOVED_VALUE_HELP: dict[str, str] = {
-    "STORAGE_MODE": "Use STORAGE_MODE=local (SQLite) or STORAGE_MODE=pg (PostgreSQL). "
+    "STORAGE_MODE": "Use STORAGE_MODE=sqlite or STORAGE_MODE=pg. "
     "Your old data does not move by itself. Read docs/migrations.md section 8 before you change the setting.",
-    "VECTOR_BACKEND": "Leave VECTOR_BACKEND empty to use sqlite-vec (STORAGE_MODE=local) or pgvector (STORAGE_MODE=pg). "
+    "VECTOR_BACKEND": "Leave VECTOR_BACKEND empty to use sqlite-vec (STORAGE_MODE=sqlite) or pgvector (STORAGE_MODE=pg). "
     "Your old vectors do not move by themselves. Read docs/migrations.md section 6 before you change the setting.",
     "EMBEDDING_BACKEND": "Use EMBEDDING_BACKEND=openai (an OpenAI-compatible server with a local GGUF fallback). "
     "The old vectors have another dimension, so load the source data again. "
     "Read docs/migrations.md section 6 before you change the setting.",
 }
+
+
+@lru_cache(maxsize=1)
+def _warn_old_mode_name() -> None:
+    """옛 이름을 쓴 설정을 프로세스마다 한 번 알린다."""
+    logger.warning("STORAGE_MODE=local is the old name of STORAGE_MODE=sqlite. The old name still works.")
+
+
+def canonical_storage_mode(value: str) -> str:
+    """저장소 모드의 옛 이름 ``local``을 ``sqlite``로 바꾼다(#773). 다른 값은 그대로 돌려준다.
+
+    설정과 스크립트의 명령행 인자가 이 함수 하나를 쓴다. 옛 이름을 적은 배포가 설정을 고치지 않고 떠야 한다.
+    """
+    if value == "local":
+        _warn_old_mode_name()
+        return "sqlite"
+    return value
 
 
 class Settings(BaseSettings):
@@ -121,18 +141,19 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------------------------
     # Storage mode:
-    #   "local"  — SQLite(graph/doc/sql) + sqlite-vec(vector). 외부 서비스가 필요 없다.
+    #   "sqlite" — SQLite(graph/doc/sql) + sqlite-vec(vector). 외부 서비스가 필요 없다.
+    #              옛 이름 "local"도 받아 "sqlite"로 바꾼다(canonical_storage_mode).
     #   "pg"     — PG-unified: 4스토어(graph/doc/sql/vector) 전부 PostgreSQL 한
     #              서버·SQLAlchemy 공유 엔진으로 통합. MVCC 다중 라이터가 필요한
     #              운영(운영 기준: MCP 서빙 중 동시 write, 벡터 수백만 스케일)에
     #              권장. 설계/실측: docs/vector-backends.md pgvector 절.
     # ------------------------------------------------------------------
-    storage_mode: Literal["local", "pg"] = Field(default="local", alias="STORAGE_MODE")
+    storage_mode: Literal["sqlite", "pg"] = Field(default="sqlite", alias="STORAGE_MODE")
     local_data_dir: str = Field(default_factory=_default_local_data_dir, alias="LOCAL_DATA_DIR")
     single_sqlite_file: str = Field(default="", alias="SINGLE_SQLITE_FILE")
 
     # ------------------------------------------------------------------
-    # PostgreSQL (pg mode) / SQLite (local mode)
+    # PostgreSQL (pg mode) / SQLite (sqlite mode)
     # ------------------------------------------------------------------
     postgres_url: str = Field(
         default="postgresql://opencrab:opencrab@localhost:5432/opencrab",
@@ -203,13 +224,13 @@ class Settings(BaseSettings):
 
     @field_validator("storage_mode", "vector_backend", "embedding_backend", mode="before")
     @classmethod
-    def _refuse_removed_values(cls, v: object, info: ValidationInfo) -> object:
-        """지운 백엔드를 고른 설정을 이유와 대안을 적은 오류로 거부한다(#773)."""
+    def _check_backend_value(cls, v: object, info: ValidationInfo) -> object:
+        """지운 백엔드를 고른 설정을 이유와 대안을 적은 오류로 거부하고 옛 모드 이름을 바꾼다(#773)."""
         alias = cls.model_fields[str(info.field_name)].alias or ""
         reason = _REMOVED_VALUES[alias].get(v) if isinstance(v, str) else None
         if reason:
             raise ValueError(f"{alias}={v} was removed: {reason}. {_REMOVED_VALUE_HELP[alias]}")
-        return v
+        return canonical_storage_mode(v) if alias == "STORAGE_MODE" and isinstance(v, str) else v
 
     @field_validator(*_PATH_LIKE_FIELDS, mode="after")
     @classmethod
@@ -226,14 +247,14 @@ class Settings(BaseSettings):
     # 벡터 스토어 백엔드 (VECTOR_BACKEND 환경변수) — 임베딩 백엔드와 독립 축.
     #
     # 옵션:
-    #   ""(미설정, 기본) : STORAGE_MODE=local 이면 "sqlite-vec", pg 이면 "pgvector".
+    #   ""(미설정, 기본) : STORAGE_MODE=sqlite 이면 "sqlite-vec", pg 이면 "pgvector".
     #   "sqlite-vec"       : sqlite-vec(vec0). 다른 스토어와 같은 SQLite WAL 규율을 쓴다.
     #                        앱이 KURE(1024d) EF 로 직접 임베딩 후 INSERT(vec0 는 원시벡터
     #                        저장). VECTOR_DB_FILE 의 vec0 테이블 사용.
     #   "pgvector"         : pgvector(PostgreSQL 확장). PG-unified((B) 경로) 구현
     #                        완료 — HNSW(m16/ef_construction64), 쿼리 시 세션
     #                        hnsw.ef_search=PG_EF_SEARCH(기본 500). STORAGE_MODE=pg
-    #                        이면 자동 선택(vector_backend_resolved), local 모드에서
+    #                        이면 자동 선택(vector_backend_resolved), sqlite 모드에서
     #                        VECTOR_BACKEND=pgvector 명시 설정으로 벡터만 PG를 쓰는
     #                        조합도 가능(벡터만 PG로 보내는 조합). 실측: docs/vector-backends.md.
     #
@@ -342,7 +363,7 @@ class Settings(BaseSettings):
     @property
     def is_local(self) -> bool:
         """True when the graph, doc and SQL stores are SQLite files."""
-        return self.storage_mode == "local"
+        return self.storage_mode == "sqlite"
 
     @property
     def openai_api_bases(self) -> list[str]:

@@ -1201,7 +1201,7 @@ def test_upsert_nodes_batch_normalizes_space_same_as_upsert_node():
     _normalize_space reconciliation applied per node -- otherwise a batch
     caller could reintroduce the exact space_id/properties["space"]
     divergence upsert_node itself no longer allows. Precedence (codex
-    review [2]): the explicit space_id ARGUMENT wins, matching Neo4j."""
+    review [2]): the explicit space_id ARGUMENT wins."""
     store = _store()
     store.upsert_nodes_batch([
         {

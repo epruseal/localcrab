@@ -18,7 +18,7 @@ from tests._vector_sink_scan import REPO, call_sites, classify_sql, fingerprint
 ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/mcp/http_app.py', 'mcp_delete', 'vector_method'): ('128a110318afe9aa', 'untouched: FastAPI route decorator, not a vector store'),
     ('opencrab/ontology/builder.py', 'add_node', 'vector_method'): ('f16aef13ed0b2057', 'checked: calls a vector store method that runs _require_version_free'),
-    ('opencrab/ontology/query.py', 'ingest', 'vector_method'): ('121f452756306b78', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/ontology/query.py', 'ingest', 'vector_method'): ('733b8d3b20ca66e2', 'checked: calls a vector store method that runs _require_version_free'),
     ('opencrab/pack/fork.py', '__init__', 'vector_sql'): ('399d1ca472e905e7', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/pack/fork.py', '_import_vectors', 'vector_method'): ('3c31869b7455c87c', 'checked: calls a vector store method that runs _require_version_free; version vectors are written by the version path (#844)'),
     ('opencrab/pack/fork.py', 'close', 'vector_sql'): ('587fa628a9fe4642', 'untouched: connection setup, schema read or read snapshot statement'),
@@ -344,7 +344,7 @@ MUTATIONS = {
     "context_mapping_alias_dynamic_update": (
         {"opencrab/ontology/ctx_touch.py": (
             "def touch(ctx, table, blob, node_id):\n"
-            "    c = ctx['chroma']._conn\n"
+            "    c = ctx['vector']._conn\n"
             "    c.execute(f'UPDATE {table} SET embedding = ? WHERE node_id = ?', (blob, node_id))\n")},
         ("opencrab/ontology/ctx_touch.py", "touch", "vector_handle_sql")),
     # 새 모듈이 설정의 벡터 표 이름으로 f-string DELETE를 만든다.

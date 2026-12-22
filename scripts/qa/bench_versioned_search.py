@@ -141,7 +141,7 @@ class World:
             def on_query(self, *a: Any) -> dict[str, Any]:
                 return {"ok": True}
 
-        return {"neo4j": self.graph, "mongo": self.docs, "chroma": self.vec, "sql": self.sql,
+        return {"graph": self.graph, "docs": self.docs, "vector": self.vec, "sql": self.sql,
                 "hybrid": self.hybrid, "billing": Billing()}
 
 

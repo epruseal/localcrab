@@ -51,10 +51,10 @@ pytestmark = pytest.mark.usefixtures("bind_test_principal")
 
 @pytest.fixture()
 def local_env(tmp_path, monkeypatch):
-    """LOCAL_DATA_DIR/STORAGE_MODE를 tmp_path 로컬 모드로 고정하고 settings 캐시를 초기화."""
+    """LOCAL_DATA_DIR/STORAGE_MODE를 tmp_path sqlite 모드로 고정하고 settings 캐시를 초기화."""
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
-    monkeypatch.setenv("OPENCRAB_STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
+    monkeypatch.setenv("OPENCRAB_STORAGE_MODE", "sqlite")
     from opencrab.config import get_settings
 
     if hasattr(get_settings, "cache_clear"):
@@ -139,9 +139,9 @@ def mcp_local_ctx(local_stores, builder, local_principal):
     rebac = ReBACEngine(g, s)
     hybrid._rebac = rebac
     ctx = {
-        "neo4j": g,
-        "chroma": local_stores["vector"],
-        "mongo": local_stores["docs"],
+        "graph": g,
+        "vector": local_stores["vector"],
+        "docs": local_stores["docs"],
         "sql": s,
         "builder": builder,
         "rebac": rebac,
@@ -208,9 +208,9 @@ def _mock_query_ctx(results, sql=None):
     billing = MagicMock()
     billing.on_query = MagicMock()
     return {
-        "neo4j": MagicMock(),
-        "chroma": MagicMock(),
-        "mongo": MagicMock(),
+        "graph": MagicMock(),
+        "vector": MagicMock(),
+        "docs": MagicMock(),
         "sql": sql,
         "builder": MagicMock(),
         "rebac": MagicMock(),
@@ -913,7 +913,7 @@ class TestQueryResponseHTTP:
 
 # ===========================================================================
 # 3. Node / edge write paths
-#    MCP: builder 경유 (grammar 필수필드까지 검증, stores=neo4j/mongodb/postgres/chroma)
+#    MCP: builder 경유 (grammar 필수필드까지 검증, stores=graph/docs/sql/vector/audit)
 #    HTTP: 멀티스토어 직접 쓰기 (validate_node/edge만, stores=graph/documents/sql)
 # ===========================================================================
 
@@ -933,7 +933,7 @@ class TestNodeEdgeWriteMCP:
         assert result["space"] == "subject"
         assert result["node_type"] == "User"
         # §1.3 수렴: builder 는 멀티스토어 결과를 역할 기반 키(graph/docs/sql/vector)로
-        # 보고한다(이전의 백엔드 제품명 neo4j/mongodb/postgres/chroma 대신).
+        # 보고한다.
         assert set(result["stores"].keys()) == {"graph", "docs", "sql", "vector", "audit"}
         assert result["stores"]["graph"] == "ok"
         assert result["stores"]["sql"] == "ok"

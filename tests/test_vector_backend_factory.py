@@ -11,14 +11,14 @@ import pytest
 
 
 def test_unset_local_openai_resolves_sqlite_vec(tmp_path) -> None:
-    """VECTOR_BACKEND 미설정 + local 모드 + EMBEDDING_BACKEND=openai → sqlite-vec."""
+    """VECTOR_BACKEND 미설정 + sqlite 모드 + EMBEDDING_BACKEND=openai → sqlite-vec."""
     pytest.importorskip("sqlite_vec")
     from opencrab.config import Settings
     from opencrab.stores.factory import make_vector_store
     from opencrab.stores.sqlite_vec_store import SqliteVecStore
 
     settings = Settings(
-        STORAGE_MODE="local",
+        STORAGE_MODE="sqlite",
         EMBEDDING_BACKEND="openai",
         LOCAL_DATA_DIR=str(tmp_path),
     )

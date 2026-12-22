@@ -821,7 +821,7 @@ def maybe_bootstrap_on_empty() -> Principal | None:
     require_local_principal()``.
 
     G1-G4 (§3.1) gate every side effect: opt-in must be exactly "1"
-    (``bootstrap_on_empty_requested``), storage mode must be "local" (the
+    (``bootstrap_on_empty_requested``), storage mode must be "sqlite" (the
     plugin contract only ever pins a local sqlite store),
     ``LOCAL_DATA_DIR`` must be explicitly set and non-blank, must not
     contain "?" (sqlalchemy's sqlite URL parsing truncates there, splitting
@@ -866,9 +866,9 @@ def maybe_bootstrap_on_empty() -> Principal | None:
         return None if outcome is _NOT_FOUND else outcome
 
     # G2: the plugin contract pins a local sqlite store only.
-    if settings.storage_mode != "local":
+    if settings.storage_mode != "sqlite":
         raise RuntimeError(
-            "OPENCRAB_BOOTSTRAP_ON_EMPTY requires STORAGE_MODE=local -- got "
+            "OPENCRAB_BOOTSTRAP_ON_EMPTY requires STORAGE_MODE=sqlite -- got "
             f"{settings.storage_mode!r}. Automatic bootstrap only targets "
             "the plugin's own local SQLite store."
         )

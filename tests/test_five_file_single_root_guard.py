@@ -85,7 +85,7 @@ def _synthetic_root(base: Path, names=("ledger.json", "single.db"), dirname="roo
 def _settings(root: Path, **overrides):
     from opencrab.config import Settings
 
-    values = {"STORAGE_MODE": "local", "LOCAL_DATA_DIR": str(root), "EMBEDDING_BACKEND": "openai", "EMBED_DIM": _DIM}
+    values = {"STORAGE_MODE": "sqlite", "LOCAL_DATA_DIR": str(root), "EMBEDDING_BACKEND": "openai", "EMBED_DIM": _DIM}
     values.update(overrides)
     return Settings(**values)
 
@@ -96,7 +96,7 @@ def _env(monkeypatch, root: Path) -> None:
     from opencrab.stores import factory
 
     monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
     get_settings.cache_clear()
     monkeypatch.setattr(factory, "_make_kure_embedding_function", lambda settings: _hash_embed)

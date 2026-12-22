@@ -76,7 +76,7 @@ def _valid_mcp_obj(**overrides) -> dict:
                 "args": ["serve"],
                 "cwd": "${PLUGIN_DATA}",
                 "env": {
-                    "STORAGE_MODE": "local",
+                    "STORAGE_MODE": "sqlite",
                     "LOCAL_DATA_DIR": "${PLUGIN_DATA}",
                     "LOCALCRAB_ENV_FILE": "${PLUGIN_DATA}/localcrab.env",
                     "OPENCRAB_BOOTSTRAP_ON_EMPTY": "1",

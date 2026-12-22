@@ -427,7 +427,7 @@ def test_t12_g3_non_single_mode_unchanged(tmp_path, monkeypatch, single_registry
 
     root = tmp_path / "plain"
     root.mkdir()
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(root), SINGLE_SQLITE_FILE="")
+    settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(root), SINGLE_SQLITE_FILE="")
     # hold_single_file은 비단일 모드에서 레지스트리와 root를 바꾸지 않는다.
     with factory.hold_single_file(settings):
         assert single_registry == {}
@@ -452,7 +452,7 @@ def test_t12_g6_bootstrap_scope(tmp_path, monkeypatch):
 
     built = _authorized_and_pointed(tmp_path, monkeypatch)
     monkeypatch.setenv("OPENCRAB_BOOTSTRAP_ON_EMPTY", "1")
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
     get_settings.cache_clear()
     with pytest.raises(RuntimeError, match="single SQLite root requires SINGLE_SQLITE_FILE"):
@@ -544,7 +544,7 @@ def fresh_tool_context(monkeypatch):
     monkeypatch.setattr(tools_pkg, "_context", {})
     yield tools_pkg
     ctx = dict(tools_pkg._context)
-    for key in ("neo4j", "chroma", "mongo", "sql"):
+    for key in ("graph", "vector", "docs", "sql"):
         close = getattr(ctx.get(key), "close", None)
         if callable(close):
             close()

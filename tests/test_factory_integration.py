@@ -1,7 +1,7 @@
 """
 Integration tests for opencrab.stores.factory.make_doc_store().
 
-Verifies that local mode routes to LocalSQLDocStore (SQLite).  Settings are constructed directly (no
+Verifies that sqlite mode routes to LocalSQLDocStore (SQLite).  Settings are constructed directly (no
 lru_cache re-use) so each test gets a clean, isolated Settings instance.
 """
 
@@ -12,7 +12,7 @@ from __future__ import annotations
 # ---------------------------------------------------------------------------
 
 
-def _make_settings(tmp_path, storage_mode: str = "local"):
+def _make_settings(tmp_path, storage_mode: str = "sqlite"):
     """Return a fresh Settings instance pointing at tmp_path."""
     from opencrab.config import Settings
 
@@ -23,13 +23,13 @@ def _make_settings(tmp_path, storage_mode: str = "local"):
 
 
 # ---------------------------------------------------------------------------
-# make_doc_store — local mode
+# make_doc_store — sqlite mode
 # ---------------------------------------------------------------------------
 
 
 class TestMakeDocStoreLocalMode:
     def test_returns_local_sql_doc_store(self, tmp_path):
-        """local 모드에서 make_doc_store()가 LocalSQLDocStore를 반환하는지 확인."""
+        """sqlite 모드에서 make_doc_store()가 LocalSQLDocStore를 반환하는지 확인."""
         from opencrab.stores.factory import make_doc_store
         from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
@@ -39,7 +39,7 @@ class TestMakeDocStoreLocalMode:
         assert isinstance(store, LocalSQLDocStore)
 
     def test_db_file_created_at_expected_path(self, tmp_path):
-        """local 모드에서 db가 LOCAL_DATA_DIR/doc_store.db에 생성되는지 확인."""
+        """sqlite 모드에서 db가 LOCAL_DATA_DIR/doc_store.db에 생성되는지 확인."""
         import os
 
         from opencrab.stores.factory import make_doc_store

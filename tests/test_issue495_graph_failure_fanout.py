@@ -299,8 +299,8 @@ def test_t7_edge_no_match_skips_registry():
 
 def test_t7b_edge_probe_raises_is_unknown():
     builder, sql, pack_id = _edge_builder(_Graph(raise_exc=sqlite3.OperationalError("locked")))
-    builder._neo4j.edge_row = None
-    real_get_edge = builder._neo4j.get_edge
+    builder._graph.edge_row = None
+    real_get_edge = builder._graph.get_edge
     calls = {"n": 0}
 
     def get_edge(*args):
@@ -311,7 +311,7 @@ def test_t7b_edge_probe_raises_is_unknown():
             raise sqlite3.OperationalError("locked")
         return real_get_edge(*args)
 
-    builder._neo4j.get_edge = get_edge
+    builder._graph.get_edge = get_edge
     result = _edge(builder, pack_id)
     assert result["stores"]["sql"] == GRAPH_STATE_UNKNOWN
     assert _registry_rows(sql, "ontology_edges") == 0
@@ -379,7 +379,7 @@ def test_t9_edge_control_success_writes_registry():
 def _pack_ctx(sql, graph, docs, vec):
     builder = OntologyBuilder(graph, docs, sql, vec)
     return {
-        "neo4j": graph, "chroma": vec, "mongo": docs, "sql": sql, "builder": builder,
+        "graph": graph, "vector": vec, "docs": docs, "sql": sql, "builder": builder,
         "rebac": MagicMock(), "impact": MagicMock(), "hybrid": MagicMock(), "billing": MagicMock(),
     }
 

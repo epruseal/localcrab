@@ -1,8 +1,8 @@
 """
 Tests for ReBACEngine using LocalGraphStore (local / SQLite-backed mode).
 
-Verifies that the local-mode graph traversal correctly evaluates access
-decisions without relying on run_cypher() (which is a no-op in local mode).
+Verifies that the sqlite-mode graph traversal correctly evaluates access
+decisions without relying on run_cypher() (which is a no-op in sqlite mode).
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ def _make_sql_stub() -> MagicMock:
 
 
 def _make_engine(store: LocalGraphStore) -> ReBACEngine:
-    return ReBACEngine(neo4j=store, sql=_make_sql_stub())
+    return ReBACEngine(graph=store, sql=_make_sql_stub())
 
 
 # ---------------------------------------------------------------------------
@@ -273,7 +273,7 @@ class TestSQLStoreFailure:
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         engine = ReBACEngine(
-            neo4j=_make_store(tmp_path), sql=_failing_sql(RuntimeError("connection closed"))
+            graph=_make_store(tmp_path), sql=_failing_sql(RuntimeError("connection closed"))
         )
         with caplog.at_level(logging.WARNING, logger="opencrab.ontology.rebac"):
             decision = engine.check("u1", "view", "r1")
@@ -298,7 +298,7 @@ class TestSQLStoreFailure:
         with pytest.raises(OperationalError):
             sql.check_policy("u1", "view", "r1")
 
-        engine = ReBACEngine(neo4j=_make_store(tmp_path), sql=sql)
+        engine = ReBACEngine(graph=_make_store(tmp_path), sql=sql)
         with caplog.at_level(logging.WARNING, logger="opencrab.ontology.rebac"):
             decision = engine.check("u1", "view", "r1")
 
@@ -316,10 +316,10 @@ class TestSQLStoreFailure:
         ok_sql = MagicMock()
         ok_sql.available = True
         ok_sql.check_policy.return_value = None
-        assert ReBACEngine(neo4j=graph, sql=ok_sql).check("u1", "view", "r1").granted is True
+        assert ReBACEngine(graph=graph, sql=ok_sql).check("u1", "view", "r1").granted is True
 
         spy = _spy_graph(graph)
-        engine = ReBACEngine(neo4j=spy, sql=_failing_sql(RuntimeError("db down")))
+        engine = ReBACEngine(graph=spy, sql=_failing_sql(RuntimeError("db down")))
         decision = engine.check("u1", "view", "r1")
 
         assert decision.granted is False
@@ -330,7 +330,7 @@ class TestSQLStoreFailure:
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         exc = RuntimeError("SECRET-DSN-MARKER postgresql://user:pw@host/db")
-        engine = ReBACEngine(neo4j=_make_store(tmp_path), sql=_failing_sql(exc))
+        engine = ReBACEngine(graph=_make_store(tmp_path), sql=_failing_sql(exc))
         with caplog.at_level(logging.DEBUG, logger="opencrab.ontology.rebac"):
             engine.check("u1", "view", "r1")
 
@@ -350,7 +350,7 @@ class TestSQLStoreFailure:
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         spy = _spy_graph(_grant_graph(tmp_path))
-        engine = ReBACEngine(neo4j=spy, sql=_RaisingAvailable())
+        engine = ReBACEngine(graph=spy, sql=_RaisingAvailable())
         with caplog.at_level(logging.WARNING, logger="opencrab.ontology.rebac"):
             decision = engine.check("u1", "view", "r1")
 
@@ -369,13 +369,13 @@ class TestSQLStoreFailure:
         ok_sql = MagicMock()
         ok_sql.available = True
         ok_sql.check_policy.return_value = None
-        assert ReBACEngine(neo4j=graph, sql=ok_sql).check("u1", "view", "r1").granted is True
+        assert ReBACEngine(graph=graph, sql=ok_sql).check("u1", "view", "r1").granted is True
 
         spy = _spy_graph(graph)
         bad_sql = MagicMock()
         bad_sql.available = True
         bad_sql.check_policy.return_value = value
-        engine = ReBACEngine(neo4j=spy, sql=bad_sql)
+        engine = ReBACEngine(graph=spy, sql=bad_sql)
         with caplog.at_level(logging.WARNING, logger="opencrab.ontology.rebac"):
             decision = engine.check("u1", "view", "r1")
 
@@ -391,12 +391,12 @@ class TestSQLStoreFailure:
     ) -> None:
         graph = _grant_graph(tmp_path)
         # Control: an available store with no policy row lets the graph grant.
-        assert ReBACEngine(neo4j=graph, sql=_make_sql_stub()).check("u1", "view", "r1").granted is True
+        assert ReBACEngine(graph=graph, sql=_make_sql_stub()).check("u1", "view", "r1").granted is True
 
         spy = _spy_graph(graph)
         down = MagicMock()
         down.available = False
-        engine = ReBACEngine(neo4j=spy, sql=down)
+        engine = ReBACEngine(graph=spy, sql=down)
         with caplog.at_level(logging.WARNING, logger="opencrab.ontology.rebac"):
             decision = engine.check("u1", "view", "r1")
 
@@ -419,7 +419,7 @@ class TestSQLStoreFailure:
         assert sql.available is False
 
         spy = _spy_graph(_grant_graph(tmp_path))
-        engine = ReBACEngine(neo4j=spy, sql=sql)
+        engine = ReBACEngine(graph=spy, sql=sql)
         with caplog.at_level(logging.WARNING, logger="opencrab.ontology.rebac"):
             decision = engine.check("u1", "view", "r1")
 
@@ -432,7 +432,7 @@ class TestSQLStoreFailure:
         graph = MagicMock()
         graph.available = True
         graph.find_neighbors.side_effect = RuntimeError("graph down")
-        engine = ReBACEngine(neo4j=graph, sql=_make_sql_stub())
+        engine = ReBACEngine(graph=graph, sql=_make_sql_stub())
 
         decision = engine.check("u1", "view", "r1")
 
@@ -450,7 +450,7 @@ class TestSQLStoreFailure:
         sql = MagicMock()
         sql.available = True
         sql.check_policy.return_value = stored
-        engine = ReBACEngine(neo4j=_make_store(tmp_path), sql=sql)
+        engine = ReBACEngine(graph=_make_store(tmp_path), sql=sql)
 
         decision = engine.check("u1", "view", "r1")
 

@@ -48,9 +48,9 @@ def _clear_context():
 
 def _base_ctx(**overrides):
     ctx = {
-        "neo4j": MagicMock(),
-        "chroma": MagicMock(),
-        "mongo": MagicMock(),
+        "graph": MagicMock(),
+        "vector": MagicMock(),
+        "docs": MagicMock(),
         "sql": MagicMock(),
         "builder": MagicMock(),
         "rebac": MagicMock(),
@@ -64,9 +64,9 @@ def _base_ctx(**overrides):
     # reject it. These defaults spell out this suite's original implicit
     # assumption -- "no conflicting store" -- explicitly; tests that DO
     # want to exercise a conflict override these return_values themselves.
-    ctx["neo4j"].has_pack_rows.return_value = False
-    ctx["neo4j"].get_node.return_value = None
-    ctx["neo4j"].get_node_by_id.return_value = None
+    ctx["graph"].has_pack_rows.return_value = False
+    ctx["graph"].get_node.return_value = None
+    ctx["graph"].get_node_by_id.return_value = None
     # #148: the by-id axis probe (write_gate._check_by_id_axis) calls
     # get_nodes_by_id(node_id), the plural counterpart to get_node_by_id
     # above -- ALL rows sharing node_id, not just one. A bare MagicMock
@@ -75,17 +75,17 @@ def _base_ctx(**overrides):
     # ("unverifiable"). Kept consistent with get_node_by_id's None above:
     # no row for this id -- see GraphStoreExtended.get_nodes_by_id's
     # contract in opencrab/stores/_graph_protocol.py.
-    ctx["neo4j"].get_nodes_by_id.return_value = []
-    ctx["neo4j"].get_edge.return_value = None
+    ctx["graph"].get_nodes_by_id.return_value = []
+    ctx["graph"].get_edge.return_value = None
     # #177 R4-A: an unresolvable endpoint type is now fail-closed (rejected),
     # not skipped, so the default here must be a real type -- "endpoints
     # exist on this backend" -- matching get_edge.return_value = None above
     # ("no conflict found"). Tests that want the reject-on-None path set
     # this back to None themselves.
-    ctx["neo4j"].lookup_node_type.return_value = "Entity"
-    ctx["mongo"].get_node_doc.return_value = None
-    ctx["mongo"].get_source.return_value = None
-    ctx["chroma"].get_by_id.return_value = None
+    ctx["graph"].lookup_node_type.return_value = "Entity"
+    ctx["docs"].get_node_doc.return_value = None
+    ctx["docs"].get_source.return_value = None
+    ctx["vector"].get_by_id.return_value = None
     ctx.update(overrides)
     return ctx
 
@@ -119,7 +119,7 @@ def _real_local_graph(tmp_path):
     from opencrab.config import Settings
     from opencrab.stores.factory import make_graph_store
 
-    return make_graph_store(Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path)))
+    return make_graph_store(Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path)))
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +155,7 @@ class TestContentPackList:
             patch("opencrab.mcp.tools._get_context") as mock_ctx,
             patch("opencrab.pack.ownership.list_packs_for", return_value=[_reg_row("biomed")]),
         ):
-            mock_ctx.return_value = _base_ctx(neo4j=graph)
+            mock_ctx.return_value = _base_ctx(graph=graph)
             result = content_pack_list(min_nodes=1)
         assert result == {
             "total": 1,
@@ -172,7 +172,7 @@ class TestContentPackList:
             patch("opencrab.mcp.tools._get_context") as mock_ctx,
             patch("opencrab.pack.ownership.list_packs_for", return_value=[_reg_row("p1")]),
         ):
-            mock_ctx.return_value = _base_ctx(neo4j=graph)
+            mock_ctx.return_value = _base_ctx(graph=graph)
             result = content_pack_list()
         assert result["packs"][0]["title"] == "p1"
 
@@ -190,7 +190,7 @@ class TestContentPackList:
             patch("opencrab.mcp.tools._get_context") as mock_ctx,
             patch("opencrab.pack.ownership.list_packs_for", return_value=[_reg_row("mine")]),
         ):
-            mock_ctx.return_value = _base_ctx(neo4j=graph)
+            mock_ctx.return_value = _base_ctx(graph=graph)
             result = content_pack_list()
         assert [p["pack_id"] for p in result["packs"]] == ["mine"]
 
@@ -205,7 +205,7 @@ class TestContentPackList:
             patch("opencrab.mcp.tools._get_context") as mock_ctx,
             patch("opencrab.pack.ownership.list_packs_for", return_value=[_reg_row("mine")]),
         ):
-            mock_ctx.return_value = _base_ctx(neo4j=graph)
+            mock_ctx.return_value = _base_ctx(graph=graph)
             result = content_pack_list()
         assert "error" not in result
         assert result["node_count_known"] is False
@@ -313,9 +313,9 @@ class TestStoreWriteSucceeded:
 
     def test_normal_decorated_ok_with_id_is_success(self):
         """Real production shape for docs (builder.py add_node) and
-        chromadb (query.py HybridQuery.ingest())."""
+        vector (query.py HybridQuery.ingest())."""
         assert store_write_succeeded({"docs": "ok (id=abc123)"}, "docs") is True
-        assert store_write_succeeded({"chromadb": "ok (id=vec-1)"}) is True
+        assert store_write_succeeded({"vector": "ok (id=vec-1)"}) is True
 
     def test_error_audited_is_not_recognized_as_success(self):
         """Deliberately excluded (see the docstring): "audited" (edge audit
@@ -340,13 +340,13 @@ class TestStoreWriteSucceeded:
     def test_normal_key_none_checks_any_store(self):
         """key=None (pack.py's legacy text-ingest gate): success if ANY
         store in the map succeeded, regardless of which one."""
-        assert store_write_succeeded({"chromadb": "unavailable", "mongodb": "ok"}) is True
-        assert store_write_succeeded({"chromadb": "ok (id=x)", "mongodb": "unavailable"}) is True
+        assert store_write_succeeded({"vector": "unavailable", "docs": "ok"}) is True
+        assert store_write_succeeded({"vector": "ok (id=x)", "docs": "unavailable"}) is True
 
     def test_error_key_none_all_unavailable_is_not_success(self):
         """The exact scenario #66's 3rd codex round caught: both optional
         stores unavailable, key=None must not fall through to success."""
-        assert store_write_succeeded({"chromadb": "unavailable", "mongodb": "unavailable"}) is False
+        assert store_write_succeeded({"vector": "unavailable", "docs": "unavailable"}) is False
 
     # -----------------------------------------------------------------
     # Adversarial values (#66 codex re-review, 5th round, finding [1]):
@@ -537,7 +537,7 @@ class TestIngestIntoPack:
     def test_error_legacy_path_hybrid_ingest_failure_recorded(self, tmp_path):
         """text_as_node=False legacy path (now routed through
         opencrab.pack.source_writer.write_source, #148): an embed failure is
-        reported in stores['chromadb'], not propagated. hybrid.ingest() is
+        reported in stores['vector'], not propagated. hybrid.ingest() is
         given its REAL contract's failure shape (a returned "error: ..."
         status) rather than a raised exception -- HybridQuery.ingest()
         (opencrab/ontology/query.py) never raises in production, it always
@@ -551,7 +551,7 @@ class TestIngestIntoPack:
         exercise the write it must land before the doc/vector legs below
         are allowed to run at all. The graph leg's own identity probe also
         reads ``docs.get_node_doc`` (the doc_nodes slot, distinct from this
-        test's doc_sources ``get_source``/``upsert_source``), so the mongo
+        test's doc_sources ``get_source``/``upsert_source``), so the docs
         double needs both stubbed or the probe fails closed as
         "unverifiable" and the whole call raises ValueError before any
         store is touched."""
@@ -559,18 +559,18 @@ class TestIngestIntoPack:
 
         builder = MagicMock()
         hybrid = MagicMock()
-        hybrid.ingest.return_value = {"stores": {"chromadb": "error: embed failed"}}
-        mongo = MagicMock()
-        mongo.available = True
-        mongo.get_source.return_value = None  # #146 P1(a): no conflicting slot
-        mongo.get_node_doc.return_value = None  # #74 graph-leg identity probe
-        mongo.upsert_source.return_value = "src-2"
+        hybrid.ingest.return_value = {"stores": {"vector": "error: embed failed"}}
+        docs = MagicMock()
+        docs.available = True
+        docs.get_source.return_value = None  # #146 P1(a): no conflicting slot
+        docs.get_node_doc.return_value = None  # #74 graph-leg identity probe
+        docs.upsert_source.return_value = "src-2"
         graph = _real_local_graph(tmp_path)
         try:
             with patch("opencrab.mcp.tools._get_context") as mock_ctx:
                 mock_ctx.return_value = _writable_ctx(
-                    "pack-a", owner="u1", builder=builder, hybrid=hybrid, mongo=mongo,
-                    neo4j=graph,
+                    "pack-a", owner="u1", builder=builder, hybrid=hybrid, docs=docs,
+                    graph=graph,
                 )
                 with principal_scope(Principal(user_id="u1", is_local=True, disabled=False)):
                     result = _ingest_into_pack(
@@ -578,12 +578,12 @@ class TestIngestIntoPack:
                     )
         finally:
             graph.close()
-        assert result["stores"]["chromadb"] == "error: embed failed"
+        assert result["stores"]["vector"] == "error: embed failed"
         assert result["stores"]["documents"] == "ok (id=src-2)"
         assert result["text_ingested"] is True
 
-    def test_error_legacy_path_mongo_upsert_failure_recorded(self, tmp_path):
-        """text_as_node=False legacy path: mongo.upsert_source() raising is
+    def test_error_legacy_path_docs_upsert_failure_recorded(self, tmp_path):
+        """text_as_node=False legacy path: docs.upsert_source() raising is
         caught by write_source and recorded as stores['documents'], not
         propagated. write_source's doc-first contract also means the vector
         write is skipped after a doc-store failure (opencrab/pack/
@@ -598,18 +598,18 @@ class TestIngestIntoPack:
 
         builder = MagicMock()
         hybrid = MagicMock()
-        hybrid.ingest.return_value = {"stores": {"chromadb": "ok"}}
-        mongo = MagicMock()
-        mongo.available = True
-        mongo.get_source.return_value = None  # #146 P1(a): no conflicting slot
-        mongo.get_node_doc.return_value = None  # #74 graph-leg identity probe
-        mongo.upsert_source.side_effect = RuntimeError("mongo down")
+        hybrid.ingest.return_value = {"stores": {"vector": "ok"}}
+        docs = MagicMock()
+        docs.available = True
+        docs.get_source.return_value = None  # #146 P1(a): no conflicting slot
+        docs.get_node_doc.return_value = None  # #74 graph-leg identity probe
+        docs.upsert_source.side_effect = RuntimeError("docs down")
         graph = _real_local_graph(tmp_path)
         try:
             with patch("opencrab.mcp.tools._get_context") as mock_ctx:
                 mock_ctx.return_value = _writable_ctx(
-                    "pack-a", owner="u1", builder=builder, hybrid=hybrid, mongo=mongo,
-                    neo4j=graph,
+                    "pack-a", owner="u1", builder=builder, hybrid=hybrid, docs=docs,
+                    graph=graph,
                 )
                 with principal_scope(Principal(user_id="u1", is_local=True, disabled=False)):
                     result = _ingest_into_pack(
@@ -618,13 +618,13 @@ class TestIngestIntoPack:
         finally:
             graph.close()
         # #168: source_writer.py's doc-store catch now records only the
-        # exception's type name, never str(exc) -- "mongo down" (the
+        # exception's type name, never str(exc) -- "docs down" (the
         # backend message) must not reach the response.
         assert result["stores"]["documents"] == "error: RuntimeError"
 
     def test_error_legacy_path_both_stores_unavailable_does_not_bill(self, tmp_path):
         """#66 codex re-review (3rd round): the legacy text_as_node=False
-        path's billing signal is pinned to ``documents``/``chromadb`` alone
+        path's billing signal is pinned to ``documents``/``vector`` alone
         (#74: NOT a keyless "any store ok", now that the graph leg merges
         `graph`/`docs`/`sql` into the same map -- see the "money gates do
         not get to change" comment in opencrab/mcp/tools/pack.py). Before
@@ -640,15 +640,15 @@ class TestIngestIntoPack:
         builder = MagicMock()
         billing = MagicMock()
         hybrid = MagicMock()
-        hybrid.ingest.return_value = {"stores": {"chromadb": "unavailable"}}
-        mongo = MagicMock()
-        mongo.available = False  # -> stores["documents"] = "unavailable"
+        hybrid.ingest.return_value = {"stores": {"vector": "unavailable"}}
+        docs = MagicMock()
+        docs.available = False  # -> stores["documents"] = "unavailable"
         graph = _real_local_graph(tmp_path)
         try:
             with patch("opencrab.mcp.tools._get_context") as mock_ctx:
                 mock_ctx.return_value = _writable_ctx(
-                    "pack-a", owner="u1", builder=builder, hybrid=hybrid, mongo=mongo,
-                    billing=billing, neo4j=graph,
+                    "pack-a", owner="u1", builder=builder, hybrid=hybrid, docs=docs,
+                    billing=billing, graph=graph,
                 )
                 with principal_scope(Principal(user_id="u1", is_local=True, disabled=False)):
                     result = _ingest_into_pack(
@@ -657,23 +657,23 @@ class TestIngestIntoPack:
         finally:
             graph.close()
         # #74: `graph`/`docs`/`sql` now come from the graph leg's real
-        # TextUnit node write (docs="unavailable" because mongo.available is
-        # False here -- the SAME mongo the graph leg's doc_nodes write also
-        # sees). `chromadb`/`documents` are the two this test is actually
+        # TextUnit node write (docs="unavailable" because docs.available is
+        # False here -- the SAME docs the graph leg's doc_nodes write also
+        # sees). `vector`/`documents` are the two this test is actually
         # about and are still an exact, not a partial, comparison.
         assert result["stores"] == {
             "graph": "ok", "docs": "unavailable", "sql": "ok",
-            "chromadb": "unavailable", "documents": "unavailable",
+            "vector": "unavailable", "documents": "unavailable",
             "audit": "unavailable",
         }
         assert result["text_ingested"] is True  # the attempt was made
         billing.on_ingest.assert_not_called()  # but nothing billable landed
 
     def test_normal_legacy_path_vector_only_success_still_bills(self, tmp_path):
-        """Positive-confirmation counterpart: chromadb comes back its REAL
+        """Positive-confirmation counterpart: vector comes back its REAL
         production shape — "ok (id=...)" (opencrab/ontology/query.py's
         HybridQuery.ingest() decorates the status with the vector id, it
-        never returns a bare "ok") — even though mongodb, an optional audit
+        never returns a bare "ok") — even though docs, an optional audit
         record, is unavailable. The text really did land in the vector
         store, so this must still bill.
 
@@ -691,25 +691,25 @@ class TestIngestIntoPack:
         the registry ownership lines up without having to pass one.
 
         #74: same real-graph rationale as the three tests above (see
-        ``_real_local_graph``) -- a MagicMock ``neo4j`` here would make its
+        ``_real_local_graph``) -- a MagicMock ``graph`` here would make its
         ``upsert_node`` succeed unconditionally, so `stores["graph"] ==
         "ok"` would be faked rather than exercised, which is exactly the
-        class of false positive #74 closed. ``mongo.available = False``
+        class of false positive #74 closed. ``docs.available = False``
         means the identity probe's doc-store leg is skipped (unavailable
         stores are not probed, see ``write_gate._check_probes``), so no
-        extra ``mongo`` stub is needed for the graph leg to run for real."""
+        extra ``docs`` stub is needed for the graph leg to run for real."""
         builder = MagicMock()
         billing = MagicMock()
         hybrid = MagicMock()
-        hybrid.ingest.return_value = {"stores": {"chromadb": "ok (id=vec-src-5)"}}
-        mongo = MagicMock()
-        mongo.available = False
+        hybrid.ingest.return_value = {"stores": {"vector": "ok (id=vec-src-5)"}}
+        docs = MagicMock()
+        docs.available = False
         graph = _real_local_graph(tmp_path)
         try:
             with patch("opencrab.mcp.tools._get_context") as mock_ctx:
                 mock_ctx.return_value = _writable_ctx(
-                    "pack-a", builder=builder, hybrid=hybrid, mongo=mongo,
-                    billing=billing, neo4j=graph,
+                    "pack-a", builder=builder, hybrid=hybrid, docs=docs,
+                    billing=billing, graph=graph,
                 )
                 _ingest_into_pack("pack-a", text="legacy text", source_id="src-5", text_as_node=False)
         finally:
@@ -726,25 +726,25 @@ class TestIngestIntoPack:
 
         builder = MagicMock()
         billing = MagicMock()
-        chroma = MagicMock()
-        chroma.available = True
-        chroma.upsert_texts.return_value = ["vec-real-1"]
+        vector = MagicMock()
+        vector.available = True
+        vector.upsert_texts.return_value = ["vec-real-1"]
         # #148: write_source's identity guard probes vector.get_by_id
         # before this test's HybridQuery.ingest() ever runs -- explicit
         # None means the slot is empty, not "cannot verify".
-        chroma.get_by_id.return_value = None
-        hybrid = HybridQuery(chroma=chroma, neo4j=MagicMock(available=False))
-        mongo = MagicMock()
-        mongo.available = False
+        vector.get_by_id.return_value = None
+        hybrid = HybridQuery(vector=vector, graph=MagicMock(available=False))
+        docs = MagicMock()
+        docs.available = False
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
             mock_ctx.return_value = _writable_ctx(
-                "pack-a", builder=builder, hybrid=hybrid, mongo=mongo,
-                billing=billing, chroma=chroma,
+                "pack-a", builder=builder, hybrid=hybrid, docs=docs,
+                billing=billing, vector=vector,
             )
             result = _ingest_into_pack(
                 "pack-a", text="legacy text", source_id="src-6", text_as_node=False,
             )
-        assert result["stores"]["chromadb"] == "ok (id=vec-real-1)"
+        assert result["stores"]["vector"] == "ok (id=vec-real-1)"
         billing.on_ingest.assert_called_once_with("default", None, "src-6")
 
     def test_edge_no_content_is_a_noop(self):
@@ -1050,7 +1050,7 @@ class TestPackCreate:
 
         builder = MagicMock()
         builder.add_node.return_value = {
-            "stores": {"graph": "ok", "docs": "error: mongo down", "sql": "ok"}
+            "stores": {"graph": "ok", "docs": "error: docs down", "sql": "ok"}
         }
         sql = SQLStore("sqlite:///:memory:")
         from tests._pack_fixtures import ensure_test_user
@@ -1066,7 +1066,7 @@ class TestPackCreate:
         assert result["pack_id"] == "partial-store-pack"
         assert result["anchor_node"] == "dataset:partial-store-pack"
         assert result["status"] == "partial"
-        assert result["anchor_errors"] == ["docs: error: mongo down"]
+        assert result["anchor_errors"] == ["docs: error: docs down"]
 
 
     def test_480_response_carries_no_retry_fields_even_with_anchor_errors(self):
@@ -1076,7 +1076,7 @@ class TestPackCreate:
 
         builder = MagicMock()
         builder.add_node.return_value = {
-            "stores": {"graph": "ok", "docs": "error: mongo down", "sql": "ok"}
+            "stores": {"graph": "ok", "docs": "error: docs down", "sql": "ok"}
         }
         sql = SQLStore("sqlite:///:memory:")
         from tests._pack_fixtures import ensure_test_user
@@ -1096,7 +1096,7 @@ class TestPackCreate:
             mock_list.return_value = {"packs": []}
             result = pack_create(title="P480", pack_id="p480")
         assert result["status"] == "partial"
-        assert result["anchor_errors"] == ["docs: error: mongo down"]
+        assert result["anchor_errors"] == ["docs: error: docs down"]
         assert result["node_errors"] == ingest["node_errors"]
         assert "retryable" not in result and "reject_codes" not in result, result
 
@@ -1437,7 +1437,7 @@ class TestPackCreatePostWriterFailureDemotion:
         sql = self._sql()
         builder = MagicMock()
         builder.add_node.return_value = {
-            "stores": {"graph": "ok", "docs": "error: mongo down", "sql": "ok"}
+            "stores": {"graph": "ok", "docs": "error: docs down", "sql": "ok"}
         }
         with (
             patch("opencrab.mcp.tools._get_context") as mock_ctx,
@@ -1449,7 +1449,7 @@ class TestPackCreatePostWriterFailureDemotion:
         assert "error" not in result
         # The response reports the optional-store damage...
         assert result["status"] == "partial"
-        assert result["anchor_errors"] == ["docs: error: mongo down"]
+        assert result["anchor_errors"] == ["docs: error: docs down"]
         # ...while the registry keeps the pack usable and visible.
         row = get_pack(sql, "partial-store-pack")
         assert row is not None
@@ -1642,7 +1642,7 @@ class TestPackIngestErrors:
         ensure_anchor.assert_not_called()
         ctx["builder"].add_node.assert_not_called()
         ctx["builder"].add_edge.assert_not_called()
-        ctx["mongo"].upsert_source.assert_not_called()
+        ctx["docs"].upsert_source.assert_not_called()
         ctx["hybrid"].ingest.assert_not_called()
         ctx["hybrid"].invalidate_bm25_cache.assert_not_called()
         ctx["billing"].on_ingest.assert_not_called()
@@ -2082,7 +2082,7 @@ class TestHarnessPromotionApply:
         graph = LocalGraphStore(str(tmp_path / "graph.db"))
         docs = LocalSQLDocStore(str(tmp_path / "doc.db"))
         assert graph.available
-        ctx = _base_ctx(builder=OntologyBuilder(graph, docs, sql), sql=sql, neo4j=graph)
+        ctx = _base_ctx(builder=OntologyBuilder(graph, docs, sql), sql=sql, graph=graph)
         yield ctx, graph
         graph.close()
         docs.close()
@@ -2322,7 +2322,7 @@ class TestGetContextRealWiring:
             assert result["total"] == 0
             assert result["packs"] == []
             assert set(tools_mod._context.keys()) == {
-                "neo4j", "chroma", "mongo", "sql",
+                "graph", "vector", "docs", "sql",
                 "builder", "rebac", "impact", "hybrid", "billing",
             }
         finally:

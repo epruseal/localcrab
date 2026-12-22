@@ -223,7 +223,7 @@ def _fork_leg_ok(receipt: Any, kind: str) -> bool:
     if kind == "source":
         return (
             _leg_ok(stores.get("documents"))
-            and stores.get("chromadb") == "skipped (raw copy)"
+            and stores.get("vector") == "skipped (raw copy)"
         )
     raise ValueError(f"_fork_leg_ok: unknown kind {kind!r}")
 
@@ -1480,7 +1480,7 @@ def _fork_pack_inner(
 
             stores = pg_write.stores_for_call(graph, docs, vector, sql)
             builder = copy.copy(builder)
-            builder._neo4j, builder._mongo, builder._vec, builder._sql = stores.graph, stores.docs, stores.vec, stores.sql
+            builder._graph, builder._docs, builder._vec, builder._sql = stores.graph, stores.docs, stores.vec, stores.sql
             reservation = pg_fork.Reservation(stores, principal, requested_slug, src_pack_id, fork_title, fork_description)
             dst = reservation.pack
             sql, graph, docs, vector = stores.sql, stores.graph, stores.docs, stores.vec

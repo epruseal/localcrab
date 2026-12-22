@@ -113,9 +113,9 @@ def assert_registry_covers_graph(sql: Any, graph: Any) -> None:
 
     - It does not refuse when rows carry NO pack_id at all. That state is
       un-fixable on pg, because ``migrate_pack_ownership``'s
-      graph backfill only runs for ``STORAGE_MODE=local`` -- refusing on it
+      graph backfill only runs for ``STORAGE_MODE=sqlite`` -- refusing on it
       would brick those deployments from first boot while telling the
-      operator to run a script that cannot help them. On local it is
+      operator to run a script that cannot help them. On sqlite it is
       reachable through ordinary use too: every write path that does not
       stamp a pack_id (see #148) would arm the refusal for the next
       restart.
@@ -127,7 +127,7 @@ def assert_registry_covers_graph(sql: Any, graph: Any) -> None:
 
     The generalisation, recorded so the next attempt does not repeat it:
     "the data will be invisible" has no form that can be safely refused on
-    the non-local backends. Refuse only what the migration can actually
+    the pg backend. Refuse only what the migration can actually
     repair. A trustworthy gate would need a persisted "migration applied"
     marker, which needs its own table and coordination with ``opencrab
     init`` -- tracked as a follow-up, and #148 removes the ongoing source

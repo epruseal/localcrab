@@ -32,7 +32,7 @@ write, a rejected node would leave a committed row behind a 422.
 Between the two optional legs the doc row still leads. An early #148 draft
 wrote the vector first and skipped the doc row when the vector failed, which
 silently turned ingest into a no-op on any deployment without a vector store
--- ``ingest()`` returns ``{"chromadb": "unavailable"}`` there rather than
+-- ``ingest()`` returns ``{"vector": "unavailable"}`` there rather than
 raising.
 """
 
@@ -284,7 +284,7 @@ def write_source(
     "stores": {...}}``. Since #74 that map carries five keys, not two:
     ``graph``/``docs``/``sql`` come from the node write (``docs`` is the
     doc_nodes row, NOT this module's own ``documents``, which is the
-    doc_sources row) and ``documents``/``chromadb`` from the source legs.
+    doc_sources row) and ``documents``/``vector`` from the source legs.
     *Store* failures are
     reported in ``stores`` rather than raised, matching the #158 contract that
     callers read the receipt.
@@ -324,9 +324,8 @@ def write_source(
 
     ``write_vector`` (design v7 §4-C-3), default True, skips the vector leg
     entirely when False and records ``"skipped (raw copy)"`` under
-    ``stores["chromadb"]`` -- NOT ``stores["vector"]``; that key differs from
-    ``OntologyBuilder.add_node``'s because this function's receipt already
-    used ``chromadb`` for the vector leg before this parameter existed. Fork
+    ``stores["vector"]``. That key is the source's own vector leg. The status
+    of the node write's vector leg never reaches this receipt (``_graph_leg``). Fork
     sets this False because ``hybrid.ingest`` re-embeds, which issue #200
     forbids for a fork; the original vector is imported raw elsewhere instead.
 
@@ -400,7 +399,7 @@ def write_source(
         incarnation = _expected_pack_incarnation
         if incarnation is None and shared is not None:
             incarnation = shared.pack_incarnation(pack_id)
-        if write_vector and getattr(hybrid, "_chroma", None) is not vector:
+        if write_vector and getattr(hybrid, "_vector", None) is not vector:
             raise RuntimeError("hybrid vector differs from shared vector store")
         if write_vector and getattr(hybrid, "_doc_store", None) is not docs:
             raise RuntimeError("hybrid doc store differs from shared doc store")
@@ -418,7 +417,7 @@ def write_source(
                 return {"source_id": source_id, "metadata": meta, "stores": {
                     "graph": "error: rolled back", "docs": "error: rolled back",
                     "sql": "error: rolled back", "documents": "error: rolled back",
-                    "chromadb": f"error: {type(exc).__name__}",
+                    "vector": f"error: {type(exc).__name__}",
                 }}
         output = None
         try:
@@ -443,7 +442,7 @@ def write_source(
                 if not skipped_graph:
                     mandatory.extend(("graph", "docs", "sql"))
                 if write_vector and vector is not None:
-                    mandatory.append("chromadb")
+                    mandatory.append("vector")
                 if any(not store_write_succeeded(statuses, key) for key in mandatory):
                     (pg_uow if pg_uow is not None else shared).mark_rollback_only()
                     _mark_source_rolled_back(statuses)
@@ -452,7 +451,7 @@ def write_source(
             return {"source_id": source_id, "metadata": meta, "stores": {
                 "graph": "error: rolled back", "docs": "error: rolled back",
                 "sql": "error: rolled back", "documents": "error: rolled back",
-                "chromadb": "error: rolled back",
+                "vector": "error: rolled back",
             }}
         except RollbackOnlyError:
             if output is None:
@@ -481,7 +480,7 @@ def write_source(
         expected_pack_incarnation=_expected_pack_incarnation,
     ):
         receipt["stores"]["documents"] = _SKIPPED_GRAPH_FAILED
-        receipt["stores"]["chromadb"] = _SKIPPED_GRAPH_FAILED
+        receipt["stores"]["vector"] = _SKIPPED_GRAPH_FAILED
         return receipt
 
     doc_failed = False
@@ -508,7 +507,7 @@ def write_source(
         receipt["stores"]["documents"] = "unavailable"
 
     if doc_failed:
-        receipt["stores"]["chromadb"] = "skipped (source record failed)"
+        receipt["stores"]["vector"] = "skipped (source record failed)"
         return receipt
 
     if not write_vector:
@@ -517,7 +516,7 @@ def write_source(
         # `_fork_leg_ok` (opencrab/pack/fork.py) can require exactly this
         # value rather than treating an untouched "unavailable" as
         # equivalent.
-        receipt["stores"]["chromadb"] = "skipped (raw copy)"
+        receipt["stores"]["vector"] = "skipped (raw copy)"
         return receipt
 
     # `ingest` mutates the mapping it is handed (it sets `source_id` on it), so
@@ -538,7 +537,7 @@ def write_source(
             "vector store ingest failed for source_id=%s: %s",
             source_id, redacted_chain_text(exc),
         )
-        receipt["stores"]["chromadb"] = f"error: {type(exc).__name__}"
+        receipt["stores"]["vector"] = f"error: {type(exc).__name__}"
         return receipt
     receipt["stores"].update(vector_result.get("stores") or {})
     if "vector_id" in vector_result:
@@ -741,10 +740,10 @@ def _graph_leg(
 
     node_stores = node_receipt.get("stores") or {}
     for key, status in node_stores.items():
-        # The builder's vector leg is off, and its key would collide with
-        # nothing here anyway -- but reporting "skipped (raw copy)" under a
-        # name this receipt does not otherwise use would just be noise. Every
-        # other key is meaningful: `graph`, `docs` (the doc_nodes row, NOT this
+        # The builder's vector leg is off, so its status is always "skipped (raw
+        # copy)". ``stores["vector"]`` of this receipt is the SOURCE's vector
+        # leg, which runs after this one. The node status must not stand in for
+        # it. Every other key is meaningful: `graph`, `docs` (the doc_nodes row, NOT this
         # module's `documents`, which is the doc_sources row) and `sql`.
         if key != "vector":
             receipt["stores"][key] = status

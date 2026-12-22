@@ -239,7 +239,7 @@ def client_dual(bootstrapped, tmp_path, monkeypatch):
 
     sql, _user_id, _secret = bootstrapped
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.delenv("MCP_PROTOCOL_VERSIONS", raising=False)
     get_settings.cache_clear()
     context = MagicMock(side_effect=AssertionError("context must not be built"))

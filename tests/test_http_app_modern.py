@@ -53,9 +53,9 @@ def bootstrapped(tmp_path):
 
 def _stub_context(sql, **overrides):
     ctx = {
-        "neo4j": MagicMock(),
-        "chroma": MagicMock(),
-        "mongo": MagicMock(),
+        "graph": MagicMock(),
+        "vector": MagicMock(),
+        "docs": MagicMock(),
         "sql": sql,
         "builder": MagicMock(),
         "rebac": MagicMock(),
@@ -75,7 +75,7 @@ def client(bootstrapped, tmp_path, monkeypatch):
 
     sql, _user_id, _secret = bootstrapped
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     get_settings.cache_clear()
     monkeypatch.setattr(tools_pkg, "_get_context", lambda: _stub_context(sql))
     yield TestClient(create_app())
@@ -172,7 +172,7 @@ class TestModernNormal:
 
         sql, _user_id, secret = bootstrapped
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-        monkeypatch.setenv("STORAGE_MODE", "local")
+        monkeypatch.setenv("STORAGE_MODE", "sqlite")
         monkeypatch.setenv("MCP_ALLOWED_ORIGINS", "https://claude.ai")
         get_settings.cache_clear()
         monkeypatch.setattr(tools_pkg, "_get_context", lambda: _stub_context(sql))
@@ -430,7 +430,7 @@ class TestOriginGuard:
 
         sql, _user_id, secret = bootstrapped
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-        monkeypatch.setenv("STORAGE_MODE", "local")
+        monkeypatch.setenv("STORAGE_MODE", "sqlite")
         monkeypatch.setenv("MCP_ALLOWED_ORIGINS", "https://[2001:db8::1]")
         get_settings.cache_clear()
         monkeypatch.setattr(tools_pkg, "_get_context", lambda: _stub_context(sql))
@@ -514,7 +514,7 @@ class TestMalformedAllowedOriginsConfig:
         sys.modules.pop(module_name, None)
         monkeypatch.setenv("MCP_ALLOWED_ORIGINS", bad_origin)
         monkeypatch.setenv("LOCAL_DATA_DIR", "/tmp/does-not-matter-for-import")
-        monkeypatch.setenv("STORAGE_MODE", "local")
+        monkeypatch.setenv("STORAGE_MODE", "sqlite")
         get_settings.cache_clear()
         try:
             with pytest.raises(RuntimeError):

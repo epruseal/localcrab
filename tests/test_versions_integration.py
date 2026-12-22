@@ -327,7 +327,7 @@ def test_wt16_pack_ingest_reports_reserved_ids_as_final_rejections(env, text_as_
 
     from opencrab.mcp.tools.pack import _ingest_into_pack
 
-    ctx = {"neo4j": env.graph, "chroma": env.vec, "mongo": env.docs, "sql": env.sql, "builder": env.builder,
+    ctx = {"graph": env.graph, "vector": env.vec, "docs": env.docs, "sql": env.sql, "builder": env.builder,
            "hybrid": MagicMock(), "billing": MagicMock(), "rebac": MagicMock(), "impact": MagicMock()}
     env.seed_node("plain")
     before = env.counts()

@@ -132,13 +132,13 @@ class OntologyBuilder:
 
     def __init__(
         self,
-        neo4j: GraphStoreExtended,
-        mongo: Any,
+        graph: GraphStoreExtended,
+        docs: Any,
         sql: SQLStore,
         vec: Any = None,
     ) -> None:
-        self._neo4j = neo4j
-        self._mongo = mongo
+        self._graph = graph
+        self._docs = docs
         self._sql = sql
         self._vec = vec  # Optional vector store — if provided, add_node embeds each node
 
@@ -387,13 +387,13 @@ class OntologyBuilder:
         # here rather than at each entry point because every one of them --
         # MCP, REST, CLI, the loader, crabharness -- lands on this call.
         reason = node_identity_conflict(
-            self._neo4j, self._mongo, self._vec,
+            self._graph, self._docs, self._vec,
             space=space, node_type=node_type, node_id=node_id, pack_id=pack_id,
         )
         if reason:
             raise IdentityWriteRejectedError(identity_reject_message("node", node_id, reason))
 
-        required = [self._neo4j, self._mongo, self._sql]
+        required = [self._graph, self._docs, self._sql]
         if self._vec is not None:
             required.append(self._vec)
         pg_uow = common_pg_uow(*required)
@@ -434,7 +434,7 @@ class OntologyBuilder:
                 with manager:
                     if _loader_write and shared is not None:
                         shared.require_write_layout(
-                            node_indexes=True, docs=self._mongo, graph=self._neo4j, vec=self._vec,
+                            node_indexes=True, docs=self._docs, graph=self._graph, vec=self._vec,
                         )
                     if incarnation is not None:
                         shared.validate_pack_writes({pack_id: incarnation})
@@ -494,7 +494,7 @@ class OntologyBuilder:
         # (BM25 still finds the doc row) and has to be reconciled by hand. Returned as a receipt
         # rather than raised so the #158 contract ("callers read the receipt")
         # keeps holding.
-        if self._neo4j is None or not self._neo4j.available:
+        if self._graph is None or not self._graph.available:
             output["stores"] = {
                 "graph": "unavailable",
                 "docs": "skipped (graph unavailable)",
@@ -505,10 +505,10 @@ class OntologyBuilder:
             return output
 
         # --- Graph write ---
-        if self._neo4j is not None and self._neo4j.available:
+        if self._graph is not None and self._graph.available:
             try:
                 if _expected_current_digest is None:
-                    node_props = self._neo4j.upsert_node(
+                    node_props = self._graph.upsert_node(
                         node_type=node_type,
                         node_id=node_id,
                         properties=props,
@@ -520,7 +520,7 @@ class OntologyBuilder:
                     # delete-then-upsert unsafe, so use the graph's CAS
                     # reclassification primitive while retaining the normal
                     # document/registry/vector fan-out below.
-                    node_props = self._neo4j.reclassify_node(
+                    node_props = self._graph.reclassify_node(
                         node_id,
                         expected_current_digest=_expected_current_digest,
                         new_type=node_type,
@@ -574,9 +574,9 @@ class OntologyBuilder:
         # try/except/else below keeps the exact control flow this code had
         # before (log_event is still attempted only when upsert_node_doc
         # succeeds) and only splits which store the failure attaches to.
-        if self._mongo is not None and self._mongo.available:
+        if self._docs is not None and self._docs.available:
             try:
-                mongo_id = self._mongo.upsert_node_doc(space, node_type, node_id, props)
+                doc_id = self._docs.upsert_node_doc(space, node_type, node_id, props)
             except Exception as exc:
                 if _loader_write:
                     logger.warning("노드 쓰기 %s/%s/%s reason=doc_write_failed", space, node_type, node_id)
@@ -591,9 +591,9 @@ class OntologyBuilder:
                 # literal "ok (" (space + open-paren included) if this
                 # format ever changes, or this status silently stops being
                 # billed.
-                output["stores"]["docs"] = f"ok (id={mongo_id})"
+                output["stores"]["docs"] = f"ok (id={doc_id})"
                 try:
-                    self._mongo.log_event(
+                    self._docs.log_event(
                         "node_upsert",
                         subject_id=principal.user_id,
                         details={"space": space, "node_type": node_type, "node_id": node_id},
@@ -677,7 +677,7 @@ class OntologyBuilder:
         """#495: does the graph hold exactly this node write? True/False, or
         None when the graph cannot be asked. Both qualified stores compute
         their stored digest with ``prepare_node``, so the comparison is exact."""
-        getter = getattr(self._neo4j, "get_node_digest", None)
+        getter = getattr(self._graph, "get_node_digest", None)
         if getter is None or not callable(getter):
             return None
         try:
@@ -695,7 +695,7 @@ class OntologyBuilder:
     ) -> bool | None:
         """#495: does the graph hold this edge? True/False, or None when the
         graph cannot be asked."""
-        getter = getattr(self._neo4j, "get_edge", None)
+        getter = getattr(self._graph, "get_edge", None)
         if getter is None or not callable(getter):
             return None
         try:
@@ -817,7 +817,7 @@ class OntologyBuilder:
             origin=origin,
         )
         canonicalize_pack_alias(props)          # #171 — see add_node
-        required = (self._neo4j, self._mongo, self._sql)
+        required = (self._graph, self._docs, self._sql)
         pg_uow = common_pg_uow(*required)
         if not _atomic_inner and (pg_uow is not None or is_single_file(*required)):
             shared = self._sql.shared_file
@@ -874,7 +874,7 @@ class OntologyBuilder:
 
         # See add_node: graph down means the whole write is refused, not
         # fanned out to the optional stores (#146 follow-up).
-        if self._neo4j is None or not self._neo4j.available:
+        if self._graph is None or not self._graph.available:
             output["stores"] = {
                 "graph": "unavailable",
                 "docs": "skipped (graph unavailable)",
@@ -884,7 +884,7 @@ class OntologyBuilder:
 
         # Resolve real node types from whichever graph store is available.
         # Every backend exposes lookup_node_type(node_id) (see
-        # opencrab/stores/_graph_protocol.py), so local mode no longer flattens
+        # opencrab/stores/_graph_protocol.py), so sqlite mode no longer flattens
         # edge labels to a per-space default.
         #
         # lookup_node_type has a three-state contract (#162): it returns the
@@ -910,7 +910,7 @@ class OntologyBuilder:
         # fail-closed "graph unavailable" response every other gap here
         # produces.
         lookup = (
-            getattr(self._neo4j, "lookup_node_type", None) if self._neo4j is not None else None
+            getattr(self._graph, "lookup_node_type", None) if self._graph is not None else None
         )
         if lookup is None or not callable(lookup):
             output["stores"] = {
@@ -976,7 +976,7 @@ class OntologyBuilder:
         if not missing:
             for endpoint_type, endpoint_id in ((from_type, from_id), (to_type, to_id)):
                 reason = resolved_endpoint_pack_conflict(
-                    self._neo4j, endpoint_type, endpoint_id, pack_id
+                    self._graph, endpoint_type, endpoint_id, pack_id
                 )
                 if reason:
                     raise IdentityWriteRejectedError(
@@ -992,7 +992,7 @@ class OntologyBuilder:
         # could overwrite an existing edge and reattribute it to another pack.
         if not missing:
             reason = edge_identity_conflict(
-                self._neo4j, from_type=from_type, from_id=from_id,
+                self._graph, from_type=from_type, from_id=from_id,
                 relation=relation, to_type=to_type, to_id=to_id, pack_id=pack_id,
             )
             if reason:
@@ -1007,10 +1007,10 @@ class OntologyBuilder:
             )
             output["stores"]["graph"] = f"no match (missing node: {', '.join(missing)})"
             output["missing_nodes"] = missing
-        elif self._neo4j is not None and self._neo4j.available:
+        elif self._graph is not None and self._graph.available:
             try:
                 try:
-                    ok = self._neo4j.upsert_edge(from_type, from_id, relation, to_type, to_id, props)
+                    ok = self._graph.upsert_edge(from_type, from_id, relation, to_type, to_id, props)
                 except EdgeIdentityConflict:
                     if not replace_own:
                         raise
@@ -1018,12 +1018,12 @@ class OntologyBuilder:
                     # only through the CAS write: the digest read here is the
                     # expected value, and update_edge compares it again inside
                     # its transaction together with the owner pack.
-                    expected = self._neo4j.get_edge_digest(
+                    expected = self._graph.get_edge_digest(
                         from_id, relation, to_id, from_type=from_type, to_type=to_type,
                     )
                     if expected is None:
                         raise
-                    ok = self._neo4j.update_edge(
+                    ok = self._graph.update_edge(
                         from_type, from_id, relation, to_type, to_id, props,
                         expected_current_digest=expected, owner_pack_id=pack_id,
                     )
@@ -1088,9 +1088,9 @@ class OntologyBuilder:
             output["stores"]["sql"] = "unavailable"
 
         # --- Audit log write ---
-        if self._mongo.available:
+        if self._docs.available:
             try:
-                self._mongo.log_event(
+                self._docs.log_event(
                     "edge_upsert",
                     subject_id=principal.user_id,
                     details={
@@ -1197,7 +1197,7 @@ def store_write_succeeded(stores: dict[str, Any], key: str | None = None) -> boo
       rejected for being wider than the real values: it would silently
       have billed a future ``"okay"``/``"ok-error: ..."`` status too):
         "ok"                     — graph node/edge write, sql registry write
-        f"ok (id={mongo_id})"    — document write (add_node)
+        f"ok (id={doc_id})"    — document write (add_node)
         f"ok (id={vector_id})"   — vector write (query.py ingest())
 
       NOT recognized as success (on purpose):
@@ -1315,7 +1315,7 @@ REQUIRED_STORES: dict[str, frozenset[str]] = {
     # HybridQuery.ingest() (opencrab/ontology/query.py) ONLY — pack/load.py's
     # chunk loading is a separate (ok, err) contract that requires both the
     # vector and the doc store, so this mapping does not apply there.
-    "chunk": frozenset({"chromadb"}),
+    "chunk": frozenset({"vector"}),
 }
 
 NOT_APPLICABLE_STATUSES: frozenset[str] = frozenset({"audited"})

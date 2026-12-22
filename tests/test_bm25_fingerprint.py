@@ -14,8 +14,8 @@ from opencrab.ontology.query import Bm25CacheState, HybridQuery
 @pytest.fixture(autouse=True)
 def _memory_bm25_path(monkeypatch):
     """#541: these tests pin the memory BM25 path (cold build, fingerprint,
-    window, rebuild worker). The path still serves PostgreSQL, MongoDB and a
-    SQLite index in backfill, so the tests keep it by the kill switch."""
+    window, rebuild worker). The path still serves PostgreSQL and a SQLite
+    index in backfill, so the tests keep it by the kill switch."""
     monkeypatch.setenv("OPENCRAB_BM25_DB_INDEX", "0")
 
 
@@ -89,11 +89,11 @@ def test_t8_bm25_include_unpackaged_passes_legacy() -> None:
 
 
 def _hybrid(doc_store) -> HybridQuery:
-    chroma = MagicMock()
-    chroma.available = False
-    neo4j = MagicMock()
-    neo4j.available = False
-    hybrid = HybridQuery(chroma, neo4j)
+    vector = MagicMock()
+    vector.available = False
+    graph = MagicMock()
+    graph.available = False
+    hybrid = HybridQuery(vector, graph)
     hybrid._doc_store = doc_store
     hybrid._bm25_debounce = 0.0  # no debounce delay in tests
     return hybrid
@@ -141,11 +141,11 @@ def test_t8_background_rebuild_on_fingerprint_change() -> None:
 
 
 def test_t8_invalidate_marks_dirty() -> None:
-    chroma = MagicMock()
-    chroma.available = False
-    neo4j = MagicMock()
-    neo4j.available = False
-    hybrid = HybridQuery(chroma, neo4j)
+    vector = MagicMock()
+    vector.available = False
+    graph = MagicMock()
+    graph.available = False
+    hybrid = HybridQuery(vector, graph)
     # No doc store attached → inert: invalidate marks dirty but spawns no thread.
     hybrid._bm25_dirty = False
     hybrid.invalidate_bm25_cache()

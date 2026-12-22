@@ -116,7 +116,7 @@ def env(tmp_path, monkeypatch, src_dir):
     The vector store patch keeps ``ingest`` away from the real embedding chain (as in ``tests/test_cli.py``).
     """
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     from opencrab.auth import bootstrap_local_user
     from opencrab.config import get_settings
     from opencrab.stores.factory import make_sql_store

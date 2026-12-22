@@ -55,7 +55,7 @@ def env(tmp_path, monkeypatch):
     cache cleared before/after (same pattern as tests/test_cli.py's
     cli_env fixture)."""
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     from opencrab.config import get_settings
 
     get_settings.cache_clear()

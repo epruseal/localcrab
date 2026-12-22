@@ -277,7 +277,7 @@ class TestEngineControlGroup:
         graph.upsert_node("Resource", "no-policy", {"name": "r2"})
         graph.upsert_edge("User", "u", "owns", "Resource", "dirty-two")
         graph.upsert_edge("User", "u", "owns", "Resource", "no-policy")
-        return ReBACEngine(neo4j=graph, sql=sql)
+        return ReBACEngine(graph=graph, sql=sql)
 
     def test_graph_grants_when_no_policy_row(self, tmp_path, legacy_store):
         engine = self._engine(tmp_path, legacy_store)

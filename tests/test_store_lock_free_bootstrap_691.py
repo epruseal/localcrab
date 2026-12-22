@@ -484,7 +484,7 @@ def test_ac5_five_file_mode_keeps_lock_path(tmp_path, monkeypatch):
     _point_at(monkeypatch, live)
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
     get_settings.cache_clear()
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(live), EMBEDDING_BACKEND="openai", EMBED_DIM=4)
+    settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(live), EMBEDDING_BACKEND="openai", EMBED_DIM=4)
     assert built.root != live
     calls = _record_snapshots(monkeypatch)
     with _Holder(str(live)) as holder:

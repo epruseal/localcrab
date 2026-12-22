@@ -23,9 +23,11 @@
 ## 1. 스토어 구조
 
 LocalCrab은 `STORAGE_MODE` 환경변수로 저장소 백엔드 둘 중 하나를 선택한다:
-`local`(기본, SQLite)과 `pg`(4스토어 전부 PostgreSQL 통합).
+`sqlite`(기본)와 `pg`(4스토어 전부 PostgreSQL 통합). `sqlite`의 옛 이름 `local`도 받는다. 설정 검증이
+`sqlite`로 바꾸고 프로세스마다 한 번 경고하므로 코드는 새 이름만 비교한다
+(`opencrab/config.py`의 `canonical_storage_mode`).
 
-| 스토어 역할 | local 모드 | pg 모드 |
+| 스토어 역할 | sqlite 모드 | pg 모드 |
 | --- | --- | --- |
 | 그래프 | `LocalGraphStore` (`graph.db`, SQLite) | `PGGraphStore` (공유 SQLAlchemy 엔진) |
 | 문서 | `LocalSQLDocStore` (`doc_store.db`, SQLite) | `PgDocStore` (공유 엔진) |
@@ -45,7 +47,7 @@ LocalCrab은 `STORAGE_MODE` 환경변수로 저장소 백엔드 둘 중 하나�
 
 판본 표는 저장소를 열 때 만들지 않는다. [판본 설치](./migrations.md#12-postgresql-판본-설치와-복원)가 `public` 스키마에 기록선, 판본 표, 삭제 표식, 보호 트리거를 만든다. `record_clock` 한 행과 `record_tx` 순번 0 행이 있어야 한다. `versions verify`는 실제 표와 색인, 함수, 트리거를 기대 정의와 대조한다. 설치한 저장소에서는 공개 입구의 판본 쓰기, 판본 팩 fork, 시점 혼합 검색이 열린다(#882). 네 저장소가 같은 엔진과 스키마일 때만 판본 저장소로 본다. 두 백엔드의 판본 표 구성과 켜짐 판정은 [14절](#14-판본-저장-구조와-켜짐-판정-839882)에 모았다.
 
-**운영 권장 구성**: 기본은 `local` — 4스토어(graph/doc/sql/vector)를 SQLite 단일
+**운영 권장 구성**: 기본은 `sqlite` — 4스토어(graph/doc/sql/vector)를 SQLite 단일
 규율로 통일해 백업(디렉터리 1개 파일 복사)·정합성 관리 대상을 1개로 줄인다.
 실시간 동시 write(MCP 서빙 중 백그라운드 로더)가 확정 요구이거나 벡터가 수백만
 스케일이면 **`pg` 모드(PostgreSQL 단일 통합)**로 이행한다. MVCC로 리더가 라이터를
@@ -68,7 +70,7 @@ make_doc_store(settings)
     else                → PgDocStore(_get_pg_engine(POSTGRES_URL))
 
 make_vector_store(settings)
-    VECTOR_BACKEND(명시. 없으면 STORAGE_MODE=pg는 "pgvector", local은 "sqlite-vec") 로 분기:
+    VECTOR_BACKEND(명시. 없으면 STORAGE_MODE=pg는 "pgvector", sqlite는 "sqlite-vec") 로 분기:
       "sqlite-vec" → SqliteVecStore(db_path="<LOCAL_DATA_DIR>/<VECTOR_DB_FILE>")
       "pgvector"   → PgVectorStore(engine or POSTGRES_URL, dim=EMBED_DIM,
                                     collection=EMBED_COLLECTION, ef_search=PG_EF_SEARCH)
@@ -611,7 +613,7 @@ python3 -c "import sqlite3; print(sqlite3.sqlite_version)"
 python3 -c 'import sqlite3; print(sqlite3.connect(":memory:").execute("SELECT json_extract(?, ?)", ("{\"pack_id\": \"p1\"}", "$.pack_id")).fetchone()[0])'   # p1 이 출력되면 JSON 함수가 있다
 ```
 
-3.24.0 미만이면 upsert가 문법 오류로 실패한다. JSON 함수가 없으면 로컬 모드 초기화 시
+3.24.0 미만이면 upsert가 문법 오류로 실패한다. JSON 함수가 없으면 sqlite 모드 초기화 시
 인덱스 생성이 실패하고 `LocalGraphStore`가 `available=False`로 설정된다.
 
 `LocalSQLDocStore`도 두 요구를 모두 진다. JSON 컬럼 **전체를 왕복할 때는** Python
@@ -680,8 +682,8 @@ make_vector_store(settings)
 
 **벡터 스토어 백엔드 (`VECTOR_BACKEND`)**:
 `make_vector_store` 는 `VECTOR_BACKEND` 로 분기한다. 미설정이면(`vector_backend_resolved`)
-`STORAGE_MODE=pg` 는 `pgvector`, `local` 은 `sqlite-vec` 이다. 명시 설정은 항상 우선한다.
-- `sqlite-vec`(로컬 모드 기본): `SqliteVecStore`(vec0, `LOCAL_DATA_DIR/vectors.db`). 벡터를 graph/doc/sql 과 같은
+`STORAGE_MODE=pg` 는 `pgvector`, `sqlite` 는 `sqlite-vec` 이다. 명시 설정은 항상 우선한다.
+- `sqlite-vec`(`STORAGE_MODE=sqlite` 기본): `SqliteVecStore`(vec0, `LOCAL_DATA_DIR/vectors.db`). 벡터를 graph/doc/sql 과 같은
   SQLite WAL 규율로 저장한다. 임베딩은 KURE 공유 헬퍼 `_make_kure_embedding_function` 로 앱측 계산 후 INSERT.
   검색 경로는 이원화: 팩 32개 이하의 pack-scoped 는 partition key exact KNN(~8ms), 전역(pack 미지정)과
   팩 32개를 넘는 큰 범위는 기본 exact 브루트포스이며 `VECTOR_ANN=binary` 옵트인 시 **binary 2단계 ANN**(bit
@@ -774,7 +776,7 @@ space 없음), 정체성 변경(적용 전 같은 `node_id`가 다른 space나 t
 자체(`upsert_node()`가 `_as_dict()`로 기존 행을 재해석해 충돌을 놓치는
 경로)는 `#317`의 범위 밖이며 `#402`로 이관했다.
 
-**적용과 백업**: 실제 쓰기는 `--apply`가 있어야 한다. 로컬 모드는 그 전에
+**적용과 백업**: 실제 쓰기는 `--apply`가 있어야 한다. `sqlite` 모드는 그 전에
 `--backup-to <경로>`로 `opencrab/stores/backup.py`의 온라인 백업(#128)을 거치거나
 `--skip-backup`을 명시해야 한다. `pg` 모드는 이 백업이 실제 PostgreSQL 데이터를
 보호하지 못하므로 `--backup-to`를 줘도 `--skip-backup`을 함께 명시해야 적용을

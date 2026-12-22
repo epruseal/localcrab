@@ -378,8 +378,8 @@ def test_written_target_resumes_without_second_upsert(tmp_path, auth):
 @pytest.mark.parametrize(
     ("mode", "backend", "want"),
     [
-        ("local", "sqlite-vec", True),
-        ("local", "pgvector", False),
+        ("sqlite", "sqlite-vec", True),
+        ("sqlite", "pgvector", False),
         ("pg", "sqlite-vec", False),
         ("pg", "pgvector", False),
     ],
@@ -425,7 +425,7 @@ def test_source_reader_encodes_special_path_and_is_read_only(tmp_path, name):
 @pytest.mark.parametrize(
     ("mode", "backend"),
     [
-        ("local", "pgvector"),
+        ("sqlite", "pgvector"),
         ("pg", "sqlite-vec"), ("pg", "pgvector"),
     ],
 )
@@ -517,7 +517,7 @@ def test_source_reader_actual_connection_is_encoded_read_only_and_closed(tmp_pat
 
 def test_main_supported_pair_enters_only_supported_dependencies(tmp_path, monkeypatch):
     import opencrab.config
-    settings = type("Settings", (), {"storage_mode": "local", "vector_backend_resolved": "sqlite-vec", "local_data_dir": str(tmp_path)})()
+    settings = type("Settings", (), {"storage_mode": "sqlite", "vector_backend_resolved": "sqlite-vec", "local_data_dir": str(tmp_path)})()
     monkeypatch.setattr(opencrab.config, "get_settings", lambda: settings)
     calls = []
     monkeypatch.setattr(recovery, "require_local_principal", lambda: calls.append("principal") or principal())

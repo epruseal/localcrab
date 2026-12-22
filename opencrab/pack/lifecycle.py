@@ -960,12 +960,12 @@ def ensure_anchor(
         # which handles they were given. `add_node` writes through the
         # builder's stores, so when a builder is usable those are the ones
         # that count -- for the probe, for the identity predicate, and for the
-        # post-write re-probe alike. The `_neo4j` test is the same one the
+        # post-write re-probe alike. The `_graph` test is the same one the
         # availability check below uses; if the two differed, a builder whose
         # graph is None would leave "which stores?" undefined.
-        _has_builder = builder is not None and getattr(builder, "_neo4j", None)
+        _has_builder = builder is not None and getattr(builder, "_graph", None)
         if _has_builder:
-            graph, docs, vector = builder._neo4j, builder._mongo, builder._vec
+            graph, docs, vector = builder._graph, builder._docs, builder._vec
 
         probes = probe_anchor(graph, docs, vector, pack_id)
         if probes.get("graph") == PROBE_PRESENT:

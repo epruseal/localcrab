@@ -19,18 +19,58 @@ def test_single_file_setting_refuses_unwired_factory(tmp_path, monkeypatch, fact
 
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     get_settings.cache_clear()
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path), EMBEDDING_BACKEND="openai",
+    settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path), EMBEDDING_BACKEND="openai",
                         SINGLE_SQLITE_FILE=str(tmp_path / "single.db"))
     with pytest.raises(FileNotFoundError):
         getattr(factory, factory_name)(settings)
     assert not (tmp_path / "single.db").exists()
 
 
-def test_settings_local_is_local_true() -> None:
+def test_settings_sqlite_is_local_true() -> None:
     from opencrab.config import Settings
 
-    s = Settings(STORAGE_MODE="local")
+    s = Settings(STORAGE_MODE="sqlite")
     assert s.is_local is True
+
+
+@pytest.mark.parametrize("source", ["argument", "env", "env_file"])
+def test_old_mode_name_local_still_starts_as_sqlite(tmp_path, monkeypatch, caplog, source) -> None:
+    """#773: 옛 이름을 적은 배포는 설정을 고치지 않고 같은 저장소로 뜨고, 경고는 프로세스마다 한 번이다."""
+    from opencrab import config
+
+    config._warn_old_mode_name.cache_clear()
+    kwargs: dict[str, str] = {"LOCAL_DATA_DIR": str(tmp_path)}
+    if source == "argument":
+        kwargs["STORAGE_MODE"] = "local"
+    elif source == "env":
+        monkeypatch.setenv("STORAGE_MODE", "local")
+    else:
+        monkeypatch.delenv("STORAGE_MODE", raising=False)
+        env_file = tmp_path / "localcrab.env"
+        env_file.write_text("STORAGE_MODE=local\n", encoding="utf-8")
+        kwargs["_env_file"] = str(env_file)
+    first, second = config.Settings(**kwargs), config.Settings(**kwargs)
+    config._warn_old_mode_name.cache_clear()
+    for s in (first, second):
+        assert (s.storage_mode, s.is_local, s.vector_backend_resolved) == ("sqlite", True, "sqlite-vec")
+    warnings = [r.getMessage() for r in caplog.records if "STORAGE_MODE=local" in r.getMessage()]
+    assert len(warnings) == 1 and "STORAGE_MODE=sqlite" in warnings[0]
+
+
+def test_new_mode_name_does_not_warn(caplog) -> None:
+    from opencrab import config
+
+    config._warn_old_mode_name.cache_clear()
+    config.Settings(STORAGE_MODE="sqlite")
+    assert not [r for r in caplog.records if "STORAGE_MODE" in r.getMessage()]
+
+
+@pytest.mark.parametrize(("old", "expected"), [("local", "sqlite"), ("sqlite", "sqlite"), ("pg", "pg")])
+def test_script_arguments_accept_the_old_mode_name(old, expected) -> None:
+    from scripts import migrate_graph_identity, reconcile_doc_graph_nodes
+
+    assert reconcile_doc_graph_nodes._parse_args(["--storage-mode", old]).storage_mode == expected
+    assert migrate_graph_identity._parser().parse_args(["--backend", old]).backend == expected
 
 
 @pytest.mark.parametrize("mode", ["docker", "kuzu"])
@@ -55,7 +95,7 @@ def test_removed_storage_mode_is_refused_with_the_alternative(tmp_path, monkeypa
         Settings(**kwargs)
     message = str(caught.value)
     assert f"STORAGE_MODE={mode} was removed" in message
-    assert "STORAGE_MODE=local" in message and "STORAGE_MODE=pg" in message
+    assert "STORAGE_MODE=sqlite" in message and "STORAGE_MODE=pg" in message
     assert "docs/migrations.md section 8" in message
 
 
@@ -86,11 +126,11 @@ def test_unknown_storage_mode_is_refused_without_the_removal_text() -> None:
     assert "was removed" not in str(caught.value)
 
 
-def test_storage_mode_default_is_local(monkeypatch) -> None:
+def test_storage_mode_default_is_sqlite(monkeypatch) -> None:
     from opencrab.config import Settings
 
     monkeypatch.delenv("STORAGE_MODE", raising=False)
-    assert Settings(_env_file=None).storage_mode == "local"
+    assert Settings(_env_file=None).storage_mode == "sqlite"
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +141,7 @@ def test_storage_mode_default_is_local(monkeypatch) -> None:
 def _local_settings(tmp_path):
     from opencrab.config import Settings
 
-    return Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+    return Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path))
 
 
 @pytest.mark.parametrize("shape", ["file", "directory"])
@@ -241,7 +281,7 @@ def test_factory_local_returns_local_graph_store(tmp_path) -> None:
     from opencrab.stores.factory import make_graph_store
     from opencrab.stores.local_graph_store import LocalGraphStore
 
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+    settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path))
     store = make_graph_store(settings)
     assert isinstance(store, LocalGraphStore)
 
@@ -250,7 +290,7 @@ def test_factory_local_uses_graph_db_file(tmp_path) -> None:
     from opencrab.config import Settings
     from opencrab.stores.factory import make_graph_store
 
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+    settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path))
     store = make_graph_store(settings)
     assert store._db_path == str(tmp_path / "graph.db")
 

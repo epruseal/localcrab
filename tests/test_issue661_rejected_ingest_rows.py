@@ -65,7 +65,7 @@ def _changed(before: dict, after: dict) -> list[str]:
 @pytest.fixture()
 def data_dir(tmp_path, monkeypatch, mock_embedding):
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     # 무료 티어는 남의 source_id를 403으로 먼저 거절한다. 이 파일은 422 경로를 본다.
     monkeypatch.setenv("OPENCRAB_TIER", "pro")
     from opencrab.config import get_settings

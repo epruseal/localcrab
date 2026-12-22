@@ -341,7 +341,7 @@ root, kind, stopfile, repo, user_id, pack_id = sys.argv[1:7]
 worker_timeout = float(sys.argv[7]) if len(sys.argv) > 7 else 240.0
 DIM = 4
 os.environ["LOCAL_DATA_DIR"] = root
-os.environ["STORAGE_MODE"] = "local"
+os.environ["STORAGE_MODE"] = "sqlite"
 os.environ["SINGLE_SQLITE_FILE"] = os.path.join(root, "single.db")
 os.environ["EMBED_DIM"] = str(DIM)
 os.environ["EMBEDDING_BACKEND"] = "openai"
@@ -578,7 +578,7 @@ def test_a5_backup_under_load_restores_to_one_commit_point(tmp_path, monkeypatch
         env={
             **os.environ,
             "LOCAL_DATA_DIR": str(root),
-            "STORAGE_MODE": "local",
+            "STORAGE_MODE": "sqlite",
             "SINGLE_SQLITE_FILE": str(single),
             "EMBED_DIM": "4",
             "EMBEDDING_BACKEND": "openai",
@@ -599,12 +599,14 @@ def _assert_lookup(result: dict, pack_id: str) -> None:
 
 
 def _assert_status(output: str) -> None:
-    labels = ("Graph (SQLite)", "Vector (sqlite-vec)", "Docs (JSON files)", "SQL (SQLite)", "Billing (SQLite)")
+    labels = ("Graph (SQLite)", "Vector (sqlite-vec)", "Docs (SQLite)", "SQL (SQLite)", "Billing (SQLite)")
     for label in labels:
         rows = [[cell.strip() for cell in line.split("│")] for line in output.splitlines()]
         matches = [cells for cells in rows if len(cells) == 5 and cells[1] == label]
         assert len(matches) == 1, (label, matches, output)
         assert matches[0][3] == "OK", (label, matches)
+        if "/" in matches[0][2]:  # #773: 단일 파일 배치에서는 네 저장소가 single.db 하나를 가리킨다.
+            assert matches[0][2].endswith("/billing.db" if label.startswith("Billing") else "/single.db"), (label, matches)
 
 
 def test_lookup_and_status_reject_failure_controls():
@@ -614,7 +616,7 @@ def test_lookup_and_status_reject_failure_controls():
         _assert_lookup({**good, "node": {"found": False}}, "pack")
     with pytest.raises(AssertionError):
         _assert_lookup(good, "other-pack")
-    labels = ("Graph (SQLite)", "Vector (sqlite-vec)", "Docs (JSON files)", "SQL (SQLite)", "Billing (SQLite)")
+    labels = ("Graph (SQLite)", "Vector (sqlite-vec)", "Docs (SQLite)", "SQL (SQLite)", "Billing (SQLite)")
     output = "\n".join(f"│ {label} │ path │ OK │" for label in labels)
     _assert_status(output)
     with pytest.raises(AssertionError):

@@ -48,12 +48,12 @@ def test_t3_build_where_combined() -> None:
 
 
 def _make_hybrid_with_vector(query_mock: MagicMock) -> HybridQuery:
-    chroma = MagicMock()
-    chroma.available = True
-    chroma.query = query_mock
-    neo4j = MagicMock()
-    neo4j.available = False
-    return HybridQuery(chroma, neo4j)
+    vector = MagicMock()
+    vector.available = True
+    vector.query = query_mock
+    graph = MagicMock()
+    graph.available = False
+    return HybridQuery(vector, graph)
 
 
 def test_t12_vector_search_server_side_when_no_unpackaged() -> None:
@@ -179,8 +179,8 @@ def test_767_fallback_reports_incomplete_without_leaking_scope(reject_all) -> No
     )
     assert outcome.results == []
     assert any("vector:" in warning and "incomplete" in warning for warning in outcome.warnings)
-    assert hybrid._chroma.query.call_count == 2
-    assert hybrid._chroma.query.call_args.kwargs["where"] == {"pack_id": "pack-a"}
+    assert hybrid._vector.query.call_count == 2
+    assert hybrid._vector.query.call_args.kwargs["where"] == {"pack_id": "pack-a"}
 
 
 @pytest.mark.parametrize("invalid_space", [["claim"], {"space": "claim"}, None, "policy"])
@@ -356,10 +356,10 @@ def test_51_query_sets_transitional_warning_when_spaces_filter_used() -> None:
     instance state — HybridQuery is a process-lifetime singleton served from a
     threadpool, so instance state would race across concurrent requests.
     """
-    chroma = MagicMock()
-    chroma.available = True
-    chroma.query = MagicMock(return_value=[])
-    hybrid = HybridQuery(chroma, MagicMock(available=False))
+    vector = MagicMock()
+    vector.available = True
+    vector.query = MagicMock(return_value=[])
+    hybrid = HybridQuery(vector, MagicMock(available=False))
     outcome = hybrid.query(
         "q", pack_ids=["pack-a"], spaces=["claim"],
         use_rerank=False, use_bm25=False, use_fts=False,
@@ -370,10 +370,10 @@ def test_51_query_sets_transitional_warning_when_spaces_filter_used() -> None:
 
 def test_51_query_no_warning_when_spaces_not_used() -> None:
     """No spaces filter → no transitional warning (existing spaces=None behaviour)."""
-    chroma = MagicMock()
-    chroma.available = True
-    chroma.query = MagicMock(return_value=[])
-    hybrid = HybridQuery(chroma, MagicMock(available=False))
+    vector = MagicMock()
+    vector.available = True
+    vector.query = MagicMock(return_value=[])
+    hybrid = HybridQuery(vector, MagicMock(available=False))
     outcome = hybrid.query(
         "q", pack_ids=["pack-a"], spaces=None,
         use_rerank=False, use_bm25=False, use_fts=False,
@@ -385,10 +385,10 @@ def test_51_query_outcome_still_iterates_len_and_indexes_like_a_list() -> None:
     """QueryOutcome must stay a drop-in replacement for the old list[QueryResult]
     return value so unrelated call sites (cli.py, existing tests) don't break."""
     hit = {"id": "v1", "document": "a", "metadata": {"node_id": "n1"}, "distance": 0.1}
-    chroma = MagicMock()
-    chroma.available = True
-    chroma.query = MagicMock(return_value=[hit])
-    hybrid = HybridQuery(chroma, MagicMock(available=False))
+    vector = MagicMock()
+    vector.available = True
+    vector.query = MagicMock(return_value=[hit])
+    hybrid = HybridQuery(vector, MagicMock(available=False))
     outcome = hybrid.query(
         "q", pack_ids=["pack-a"], use_rerank=False, use_bm25=False, use_fts=False,
     )

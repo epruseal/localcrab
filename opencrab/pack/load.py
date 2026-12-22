@@ -3022,8 +3022,8 @@ def load_nodes_incremental(
     다시 쓴다. 문서 행 지문은 이 함수가 시작할 때 `docs` 에서 직접 한 번 읽는다
     (읽기만 하고 쓰지 않는다).
 
-    graph/docs는 명시 파라미터 — OntologyBuilder는 스토어를 내부명(_neo4j/_mongo)으로
-    보관하므로 builder 속성 접근은 불가(vendor 실측, 2026-07-22). `vec`도 같은
+    graph/docs는 명시 파라미터 — OntologyBuilder는 스토어를 비공개 속성(_graph/_docs)으로
+    보관하므로 builder 속성에 기대지 않는다. `vec`도 같은
     이유로 명시 파라미터다(#377) — 호출자는 `builder`를 구성할 때 쓴 것과
     동일한 벡터 스토어 인스턴스를 넘겨야 한다. 기본값 `None`은 벡터 축 없는
     배포에서 이 검사 전체를 안전하게 skip한다(아래 R1 설명).
@@ -3722,7 +3722,7 @@ def load_edges(
         reasons = Counter()
     handled_keys: set[tuple[str, str, str]] = set()
 
-    shared_edges = getattr(builder._neo4j, "shared_file", None) is not None
+    shared_edges = getattr(builder._graph, "shared_file", None) is not None
     _require_bound_principal()
     for row in iter_jsonl(edges_file):  # shard-aware 논리 스트림
         raw_label = row.get("label") or row.get("relation") or ""

@@ -86,8 +86,8 @@ def _refuse_inside_unit() -> None:
 
 def _single_mode_checks(settings: Settings) -> str:
     """단일 모드 설정을 검사하고 single.db 경로를 돌려준다. 파일을 만지기 전에 거부한다."""
-    if settings.storage_mode != "local":
-        raise RuntimeError("single SQLite requires STORAGE_MODE=local")
+    if settings.storage_mode != "sqlite":
+        raise RuntimeError("single SQLite requires STORAGE_MODE=sqlite")
     if settings.vector_backend_resolved != "sqlite-vec":
         raise RuntimeError("single SQLite requires the sqlite-vec vector backend")
     path = settings.single_sqlite_file
@@ -236,7 +236,7 @@ def make_vector_store(settings: Settings) -> Any:
     """벡터 스토어 백엔드를 VECTOR_BACKEND(resolved) 로 선택해 반환.
 
     VECTOR_BACKEND 명시 설정이 없으면 vector_backend_resolved 가 저장소 모드로
-    고른다(local은 "sqlite-vec", pg는 "pgvector").
+    고른다(sqlite는 "sqlite-vec", pg는 "pgvector").
       "sqlite-vec" : sqlite-vec(vec0). 앱이 KURE EF 로 직접 임베딩 후 INSERT.
                      다른 스토어와 같은 SQLite WAL 규율을 쓴다.
       "pgvector"   : pgvector(PostgreSQL 확장). STORAGE_MODE=pg 이면 sql/doc/graph
@@ -290,7 +290,7 @@ def make_vector_store(settings: Settings) -> Any:
         from opencrab.stores.pg_vector_store import PgVectorStore
 
         # storage_mode=="pg" 이면 sql/doc/graph 와 동일 공유 엔진. 아니면
-        # (VECTOR_BACKEND=pgvector 명시 + local 모드 등) 벡터 전용 DSN 으로
+        # (VECTOR_BACKEND=pgvector 명시 + sqlite 모드 등) 벡터 전용 DSN 으로
         # PgVectorStore 가 자체 엔진을 생성한다(dsn_or_engine=str 경로).
         dsn_or_engine: Any = (
             _get_pg_engine(settings.postgres_url)
@@ -387,7 +387,7 @@ def make_auth_sql_store(settings: Settings) -> Any:
     단일 모드는 공유 파일 위에서 열고 결속 검증을 거친다. 열기 단계의 오류(RuntimeError, ValueError,
     OSError, sqlite3.Error)는 SingleFileUnavailableError로 바꿔 올린다. HTTP 조회가 이 예외를 503으로
     답하게 하려는 것이다. 비가용 저장소는 닫고 같은 예외를 올려, 호출자에게 공유 파일의 소유자가 새지
-    않게 한다. 비단일 모드는 옛 규칙 그대로다. 로컬 모드는 opencrab.db가 파일로 없으면 None이다(연결이
+    않게 한다. 비단일 모드는 옛 규칙 그대로다. sqlite 모드는 opencrab.db가 파일로 없으면 None이다(연결이
     파일을 만들기 때문이다). 비가용 저장소는 그대로 돌려준다.
     """
     import sqlite3

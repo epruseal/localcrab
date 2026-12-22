@@ -30,7 +30,7 @@ from opencrab.mcp import tools as tools_mod
 _WAIT = 30.0
 
 _CONTEXT_KEYS = {
-    "neo4j", "chroma", "mongo", "sql",
+    "graph", "vector", "docs", "sql",
     "builder", "rebac", "impact", "hybrid", "billing",
 }
 
@@ -39,7 +39,7 @@ _CONTEXT_KEYS = {
 def isolated_context(tmp_path, monkeypatch):
     """Point the settings at a scratch dir and reset the context around a test."""
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     config_mod.get_settings.cache_clear()
     tools_mod._context.clear()
     try:
@@ -205,7 +205,7 @@ def test_concurrent_first_calls_share_one_context(isolated_context, monkeypatch)
 
     assert recorder.call_count == 1
     assert results["A"] is results["B"]
-    assert results["A"]["neo4j"] is results["B"]["neo4j"]
+    assert results["A"]["graph"] is results["B"]["graph"]
 
 
 # ---------------------------------------------------------------------------

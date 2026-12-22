@@ -40,7 +40,7 @@ def cli_env(tmp_path, monkeypatch):
     """LOCAL_DATA_DIR/STORAGE_MODE fixed to an isolated tmp dir; settings cache
     cleared before/after so other test modules' env leakage can't bleed in."""
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     from opencrab.config import get_settings
 
     get_settings.cache_clear()
@@ -370,10 +370,42 @@ class TestStatus:
         it gets its own row alongside the other four."""
         result = runner.invoke(main, ["status"])
         assert result.exit_code == 0
-        assert "LOCAL MODE" in result.output
+        assert "STORAGE_MODE=sqlite" in result.output
         assert "UNAVAILABLE" not in result.output
         assert "Billing" in result.output
         assert result.output.count("OK") == 5
+
+    def test_old_mode_name_local_starts_without_a_setting_change(self, cli_env, runner, monkeypatch):
+        """#773: 옛 이름 local을 적은 배포가 설정을 고치지 않고 같은 저장소를 연다."""
+        from opencrab.config import get_settings
+
+        monkeypatch.setenv("STORAGE_MODE", "local")
+        get_settings.cache_clear()
+        result = runner.invoke(main, ["status"])
+        assert result.exit_code == 0
+        assert "STORAGE_MODE=sqlite" in result.output
+        assert "UNAVAILABLE" not in result.output
+
+    def test_pg_mode_names_postgresql_and_hides_the_password(self, runner, monkeypatch):
+        """#773: 표가 실제 백엔드와 위치를 보인다. 전에는 pg 모드도 SQLite 파일 경로로 표시했다."""
+        from opencrab.config import get_settings
+
+        monkeypatch.setenv("STORAGE_MODE", "pg")
+        monkeypatch.setenv("POSTGRES_URL", "postgresql://someone:hush@db.invalid:5432/crab")
+        monkeypatch.setenv("COLUMNS", "300")
+        get_settings.cache_clear()
+        up = MagicMock(available=True)
+        up.ping.return_value = True
+        with (
+            patch("opencrab.cli._make_stores", return_value=MagicMock(sql=up)),
+            patch("opencrab.cli._optional_store", return_value=up),
+        ):
+            result = runner.invoke(main, ["status"])
+        get_settings.cache_clear()
+        assert result.exit_code == 0, result.output
+        for label in ("Graph (PostgreSQL)", "Vector (pgvector)", "Docs (PostgreSQL)", "SQL (PostgreSQL)"):
+            assert label in result.output
+        assert "hush" not in result.output and ".db" not in result.output
 
     # --- Error ---
     def test_billing_store_unavailable_is_reported_not_swallowed(self, cli_env, runner):
@@ -528,7 +560,7 @@ class TestIngest:
 
         with patch(
             "opencrab.pack.source_writer.write_source",
-            return_value={"stores": {"documents": "error: simulated", "chromadb": "ok"}},
+            return_value={"stores": {"documents": "error: simulated", "vector": "ok"}},
         ):
             result = runner.invoke(main, ["ingest", str(src_dir), "-e", ".txt"])
 

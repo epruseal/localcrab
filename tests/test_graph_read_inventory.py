@@ -26,8 +26,7 @@ Classes:
   every row, or a count that never lists rows. This class is not in #809
   10.1. The #841 design adds it, and each entry states why.
 
-Neo4j and Kuzu graph stores are out of scope: no version write path reaches
-them, and the general writers refuse reserved ids (#808 W-07).
+The general writers refuse reserved ids (#808 W-07).
 """
 
 from __future__ import annotations

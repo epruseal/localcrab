@@ -72,7 +72,7 @@ def http_env(tmp_path, monkeypatch):
     from opencrab.mcp import tools
 
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     for name in ("OPENCRAB_API_KEY", "LOCALCRAB_MCP_TOKEN", "LOCALCRAB_MCP_TOKEN_FILE"):
         monkeypatch.delenv(name, raising=False)
     get_settings.cache_clear()
@@ -155,7 +155,7 @@ class TestNormal:
         exc = exc_type("handler internal failure")
         graph = MagicMock()
         graph.get_node_by_id_scoped.side_effect = exc
-        context = {"neo4j": graph, "sql": SQLStore("sqlite:///:memory:")}
+        context = {"graph": graph, "sql": SQLStore("sqlite:///:memory:")}
         with patch("opencrab.mcp.tools._get_context", return_value=context):
             response = server.handle_request(
                 _call("ontology_get_node", {"node_id": "n1"}, modern=modern)

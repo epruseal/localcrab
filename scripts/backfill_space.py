@@ -4,7 +4,7 @@
 A vector or doc_sources record without a valid space is a backfill candidate.
 A spaces-filtered reader treats malformed values differently per backend, so this tool does not claim one common read rule.
 Part B made the pack chunk loaders keep a valid space for new writes. This
-tool repairs the records that were stored earlier. Only STORAGE_MODE=local
+tool repairs the records that were stored earlier. Only STORAGE_MODE=sqlite
 with a sqlite-vec vector file, ``doc_store.db`` and ``graph.db`` is covered.
 
 Terms
@@ -2062,9 +2062,9 @@ def main(argv: list[str] | None = None, before_commit: Any = None) -> int:
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    if cfg.storage_mode != "local" or cfg.vector_backend_resolved != "sqlite-vec":
+    if cfg.storage_mode != "sqlite" or cfg.vector_backend_resolved != "sqlite-vec":
         print(
-            "only STORAGE_MODE=local with the sqlite-vec vector backend is supported",
+            "only STORAGE_MODE=sqlite with the sqlite-vec vector backend is supported",
             file=sys.stderr,
         )
         return 2

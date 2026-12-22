@@ -48,7 +48,7 @@ def stack(tmp_path, monkeypatch, mock_embedding):
     )
 
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+    settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path))
     graph = make_graph_store(settings)
     docs = make_doc_store(settings)
     vector = make_vector_store(settings)
@@ -67,7 +67,7 @@ def stack(tmp_path, monkeypatch, mock_embedding):
     billing = MagicMock()
     billing.on_ingest.return_value = {"ok": True}
     ctx = {
-        "sql": sql, "neo4j": graph, "mongo": docs, "chroma": vector,
+        "sql": sql, "graph": graph, "docs": docs, "vector": vector,
         "builder": builder, "hybrid": hybrid, "billing": billing,
         "rebac": MagicMock(), "impact": MagicMock(),
     }
@@ -110,7 +110,7 @@ def _pack_rows(sql, prefix: str) -> list[tuple[str, str, str]]:
 
 
 def _graph_node(ctx, node_id: str):
-    rows = ctx["neo4j"].get_nodes_by_id(node_id)
+    rows = ctx["graph"].get_nodes_by_id(node_id)
     return rows[0] if rows else None
 
 
@@ -363,7 +363,7 @@ class TestErrorsAndEdges:
     def test_graph_unavailable_creates_nothing(self, stack):
         graph = MagicMock()
         graph.available = False
-        result = _ingest(dict(stack, neo4j=graph), pack_id="down-584", nodes=[NODE],
+        result = _ingest(dict(stack, graph=graph), pack_id="down-584", nodes=[NODE],
                          create_if_missing=True)
 
         assert result == {"error": "graph store unavailable"}
@@ -403,20 +403,20 @@ def _mock_ctx(sql, **overrides):
     builder = MagicMock()
     builder.add_node.return_value = {"stores": {"graph": "ok"}}
     ctx = {
-        "neo4j": MagicMock(), "chroma": MagicMock(), "mongo": MagicMock(),
+        "graph": MagicMock(), "vector": MagicMock(), "docs": MagicMock(),
         "sql": sql, "builder": builder, "rebac": MagicMock(), "impact": MagicMock(),
         "hybrid": MagicMock(), "billing": MagicMock(),
     }
-    ctx["neo4j"].available = True
-    ctx["neo4j"].has_pack_rows.return_value = False
-    ctx["neo4j"].get_node.return_value = None
-    ctx["neo4j"].get_node_by_id.return_value = None
-    ctx["neo4j"].get_nodes_by_id.return_value = []
-    ctx["neo4j"].get_edge.return_value = None
-    ctx["neo4j"].lookup_node_type.return_value = "Entity"
-    ctx["mongo"].get_node_doc.return_value = None
-    ctx["mongo"].get_source.return_value = None
-    ctx["chroma"].get_by_id.return_value = None
+    ctx["graph"].available = True
+    ctx["graph"].has_pack_rows.return_value = False
+    ctx["graph"].get_node.return_value = None
+    ctx["graph"].get_node_by_id.return_value = None
+    ctx["graph"].get_nodes_by_id.return_value = []
+    ctx["graph"].get_edge.return_value = None
+    ctx["graph"].lookup_node_type.return_value = "Entity"
+    ctx["docs"].get_node_doc.return_value = None
+    ctx["docs"].get_source.return_value = None
+    ctx["vector"].get_by_id.return_value = None
     ctx["billing"].on_ingest.return_value = {"ok": True}
     ctx.update(overrides)
     return ctx

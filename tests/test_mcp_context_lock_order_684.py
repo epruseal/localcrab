@@ -58,7 +58,7 @@ class _ObservedLock:
 @pytest.fixture
 def local_env(monkeypatch):
     monkeypatch.setenv("LOCALCRAB_ENV_FILE", "/dev/null")
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.setenv("SINGLE_SQLITE_FILE", "")
     monkeypatch.setenv("VECTOR_BACKEND", "sqlite-vec")
     monkeypatch.setenv("EMBEDDING_BACKEND", "openai")

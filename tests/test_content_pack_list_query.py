@@ -62,7 +62,7 @@ def _graph(agg_rows=(), available=True, raises=None):
 
 
 def _ctx(graph, sql=None):
-    return {"neo4j": graph, "sql": sql or MagicMock()}
+    return {"graph": graph, "sql": sql or MagicMock()}
 
 
 def _call(
@@ -398,7 +398,7 @@ def test_list_packs_for_called_with_real_principal_and_sql():
         patch("opencrab.ontology.pack_registry.load_pack_registry") as mock_reg,
         patch("opencrab.pack.ownership.list_packs_for") as mock_list_for,
     ):
-        mock_ctx.return_value = {"neo4j": _graph([_agg("p1", 1)]), "sql": sql_sentinel}
+        mock_ctx.return_value = {"graph": _graph([_agg("p1", 1)]), "sql": sql_sentinel}
         mock_reg.return_value = []
         mock_list_for.return_value = []
         with principal_scope(_PRINCIPAL):

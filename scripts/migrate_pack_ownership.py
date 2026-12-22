@@ -19,7 +19,7 @@ graph node's ``properties.pack_id`` matched a string. This script:
      scoping, coming in #147, never silently hides legacy rows).
 
 SCOPE (#146's time-box -- read before assuming a backend is covered):
-  - Graph: only STORAGE_MODE=local (the SQLite ``graph.db`` file). This
+  - Graph: only STORAGE_MODE=sqlite (the SQLite ``graph.db`` file). This
     delegates to the EXISTING ``opencrab.ontology.pack_provenance.
     backfill_pack_ids`` (already exposed as ``opencrab packs
     backfill-pack-id``) rather than re-implementing pack_id backfill --
@@ -40,7 +40,7 @@ SCOPE (#146's time-box -- read before assuming a backend is covered):
     an earlier version of this script did. GRAPH-TWIN CONSISTENCY (a doc
     row landing in the SAME pack_id its graph_nodes counterpart resolved
     to) is only GUARANTEED in a mode where the graph stage above is itself
-    in SCOPE (STORAGE_MODE=local, SQLite graph.db) -- in pg mode
+    in SCOPE (STORAGE_MODE=sqlite, SQLite graph.db) -- in pg mode
     there is no SQLite graph.db for the twin lookup to
     read, ``_backfill_graph`` already skips there, and that skip already
     demotes ``graph_backfill`` to rc 3 (see SAFETY below), which #147 is
@@ -823,12 +823,12 @@ def _graph_missing_node_ids(graph: Any) -> list[str]:
 
 
 def _local_graph_db_path(settings: Any) -> Path | None:
-    """The local ``graph.db`` path, or ``None`` when out of the local-mode-
+    """The local ``graph.db`` path, or ``None`` when out of the sqlite-mode-
     only SCOPE this migration's SQLite-specific graph helpers share (a
-    non-local ``storage_mode``, or the file not existing yet) -- shared by
+    non-sqlite ``storage_mode``, or the file not existing yet) -- shared by
     ``_backfill_graph`` and the node-pack-map builders below (#146 M P1-1)
     so the same guard isn't duplicated with a chance to drift."""
-    if settings.storage_mode != "local":
+    if settings.storage_mode != "sqlite":
         return None
     db_path = Path(settings.local_data_dir) / "graph.db"
     return db_path if db_path.exists() else None
@@ -838,12 +838,12 @@ def _backfill_graph(settings: Any, default_pack_id: str, apply: bool) -> dict[st
     """Delegates to the EXISTING ``opencrab.ontology.pack_provenance.
     backfill_pack_ids`` (same function ``opencrab packs backfill-pack-id``
     already exposes) rather than re-implementing pack_id backfill -- see
-    module docstring SCOPE for why this is local-mode-only."""
+    module docstring SCOPE for why this is sqlite-mode-only."""
     from opencrab.ontology.pack_provenance import inspect_pack_ids
 
     db_path = _local_graph_db_path(settings)
     if db_path is None:
-        if settings.storage_mode != "local":
+        if settings.storage_mode != "sqlite":
             print(
                 f"  storage_mode={settings.storage_mode!r} has no SQLite graph.db -- "
                 "skipping graph node/edge pack_id backfill (see module docstring SCOPE)."

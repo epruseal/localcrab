@@ -33,9 +33,9 @@ ALICE = Principal(user_id="alice-t99", is_local=True, disabled=False)
 def _ctx() -> dict:
     return {
         "sql": MagicMock(),
-        "neo4j": MagicMock(),
-        "mongo": MagicMock(),
-        "chroma": MagicMock(),
+        "graph": MagicMock(),
+        "docs": MagicMock(),
+        "vector": MagicMock(),
         "hybrid": MagicMock(),
         "builder": MagicMock(),
     }

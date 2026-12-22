@@ -26,7 +26,7 @@ class WrittenPair(reference.Pair):
         self.env = env
         self.monkeypatch = monkeypatch
         self.mirrors = [pg]
-        pg.context = lambda: {'neo4j': pg.graph, 'mongo': pg.docs, 'chroma': pg.vec, 'sql': pg.sql}
+        pg.context = lambda: {'graph': pg.graph, 'docs': pg.docs, 'vector': pg.vec, 'sql': pg.sql}
         pg.incarnation = False  # 기존 비교기의 서로 다른 세대 경로를 쓴다.
         create_pack(pg.sql, pg.user_id, OTHER)
         pg.q('UPDATE record_clock SET epoch=:epoch', epoch=cases.epoch(env))

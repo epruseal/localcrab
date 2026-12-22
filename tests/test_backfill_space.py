@@ -328,7 +328,7 @@ def env(tmp_path, monkeypatch):
     root = tmp_path / "data"
     root.mkdir()
     monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.delenv("VECTOR_BACKEND", raising=False)
     from opencrab.config import get_settings
 
@@ -652,7 +652,7 @@ def test_unsupported_mode_exits_2(world, monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("STORAGE_MODE", "pg")
     assert bf.main(["--dry-run-scratch", str(tmp_path)]) == 2
     assert capsys.readouterr().err == (
-        "only STORAGE_MODE=local with the sqlite-vec vector backend is supported\n"
+        "only STORAGE_MODE=sqlite with the sqlite-vec vector backend is supported\n"
     )
 
 
@@ -1418,7 +1418,7 @@ def test_dry_run_snapshots_the_configured_vector_file(tmp_path, monkeypatch, cap
     )
     value = "nested/v.sqlite" if kind == "nested" else str(vpath)
     monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.setenv("VECTOR_DB_FILE", value)
     monkeypatch.delenv("VECTOR_BACKEND", raising=False)
     from opencrab.config import get_settings
@@ -1766,7 +1766,7 @@ def _configured_world(tmp_path, monkeypatch, kind):
     }[kind]
     value = {"plain": "vectors.db", "nested": "nested/v.sqlite", "absolute": str(vpath)}[kind]
     monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.setenv("VECTOR_DB_FILE", value)
     monkeypatch.delenv("VECTOR_BACKEND", raising=False)
     from opencrab.config import get_settings

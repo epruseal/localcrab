@@ -65,9 +65,9 @@ def _base_ctx(sql, **overrides):
     builder = MagicMock()
     builder.add_node.return_value = {"stores": {"graph": "ok"}}
     ctx = {
-        "neo4j": MagicMock(),
-        "chroma": MagicMock(),
-        "mongo": MagicMock(),
+        "graph": MagicMock(),
+        "vector": MagicMock(),
+        "docs": MagicMock(),
         "sql": sql,
         "builder": builder,
         "rebac": MagicMock(),
@@ -75,15 +75,15 @@ def _base_ctx(sql, **overrides):
         "hybrid": MagicMock(),
         "billing": MagicMock(),
     }
-    ctx["neo4j"].has_pack_rows.return_value = False
-    ctx["neo4j"].get_node.return_value = None
-    ctx["neo4j"].get_node_by_id.return_value = None
-    ctx["neo4j"].get_nodes_by_id.return_value = []
-    ctx["neo4j"].get_edge.return_value = None
-    ctx["neo4j"].lookup_node_type.return_value = "Entity"
-    ctx["mongo"].get_node_doc.return_value = None
-    ctx["mongo"].get_source.return_value = None
-    ctx["chroma"].get_by_id.return_value = None
+    ctx["graph"].has_pack_rows.return_value = False
+    ctx["graph"].get_node.return_value = None
+    ctx["graph"].get_node_by_id.return_value = None
+    ctx["graph"].get_nodes_by_id.return_value = []
+    ctx["graph"].get_edge.return_value = None
+    ctx["graph"].lookup_node_type.return_value = "Entity"
+    ctx["docs"].get_node_doc.return_value = None
+    ctx["docs"].get_source.return_value = None
+    ctx["vector"].get_by_id.return_value = None
     ctx.update(overrides)
     return ctx
 
@@ -178,7 +178,7 @@ class TestIdentityConflictDeletion:
     def test_conflict_before_writer_deletes_the_row_and_never_calls_add_node(self, sql):
         ctx = _base_ctx(sql)
         # the anchor slot is already claimed by a DIFFERENT pack_id
-        ctx["neo4j"].get_node.return_value = {"pack_id": "someone-elses-pack"}
+        ctx["graph"].get_node.return_value = {"pack_id": "someone-elses-pack"}
 
         result = _create(ctx, title="My Pack", pack_id="taken-anchor")
 
@@ -191,7 +191,7 @@ class TestIdentityConflictDeletion:
 
     def test_conflict_when_delete_fails_demotes_to_partial_instead(self, sql):
         ctx = _base_ctx(sql)
-        ctx["neo4j"].get_node.return_value = {"pack_id": "someone-elses-pack"}
+        ctx["graph"].get_node.return_value = {"pack_id": "someone-elses-pack"}
 
         with patch("opencrab.pack.ownership.delete_pack_row", return_value=False):
             result = _create(ctx, title="My Pack", pack_id="taken-anchor-2")
@@ -216,7 +216,7 @@ class TestAnchorVerdictBranches:
             "stores": {"graph": "error: connection dropped after commit"}
         }
         # reprobe finds it under THIS pack_id -- the commit actually landed
-        ctx["neo4j"].get_node.return_value = {"pack_id": "verdict-graph"}
+        ctx["graph"].get_node.return_value = {"pack_id": "verdict-graph"}
 
         result = _create(ctx, title="P", pack_id="verdict-graph")
 
@@ -229,8 +229,8 @@ class TestAnchorVerdictBranches:
         ctx["builder"].add_node.return_value = {
             "stores": {"graph": "error: disk I/O", "docs": "ok"}
         }
-        ctx["neo4j"].get_node.return_value = None  # graph: absent
-        ctx["mongo"].get_node_doc.return_value = {
+        ctx["graph"].get_node.return_value = None  # graph: absent
+        ctx["docs"].get_node_doc.return_value = {
             "properties": {"pack_id": "verdict-optional"}
         }  # docs: present
 
@@ -269,7 +269,7 @@ class TestAnchorVerdictBranches:
                 return None  # pre-write identity probe: no conflict
             raise RuntimeError("graph read boom")  # post-write reprobe: cannot verify
 
-        ctx["neo4j"].get_node.side_effect = _flaky_get_node
+        ctx["graph"].get_node.side_effect = _flaky_get_node
 
         result = _create(ctx, title="P", pack_id="verdict-unverifiable")
 
@@ -287,7 +287,7 @@ class TestAnchorVerdictBranches:
         ctx_optional["builder"].add_node.return_value = {
             "stores": {"graph": "error: x", "docs": "ok"}
         }
-        ctx_optional["mongo"].get_node_doc.return_value = {
+        ctx_optional["docs"].get_node_doc.return_value = {
             "properties": {"pack_id": "distinct-optional"}
         }
         msg_optional = _create(ctx_optional, title="P", pack_id="distinct-optional")["error"]
@@ -306,7 +306,7 @@ class TestAnchorVerdictBranches:
                 return None
             raise RuntimeError("boom")
 
-        ctx_unverifiable["neo4j"].get_node.side_effect = _flaky
+        ctx_unverifiable["graph"].get_node.side_effect = _flaky
         msg_unverifiable = _create(ctx_unverifiable, title="P", pack_id="distinct-unverifiable")[
             "error"
         ]
@@ -353,7 +353,7 @@ class TestMarkReadyFalseReconciliation:
         ctx = _base_ctx(sql)
         # matches -- pre-write probe sees no conflict, post-vanish reprobe
         # confirms the graph anchor is really there
-        ctx["neo4j"].get_node.return_value = {"pack_id": "vanished-confirmed"}
+        ctx["graph"].get_node.return_value = {"pack_id": "vanished-confirmed"}
 
         with (
             patch("opencrab.pack.ownership.mark_pack_ready", side_effect=_vanish_row),
@@ -448,7 +448,7 @@ class TestNoDeletionAfterWriterInvariant:
         # ANCHOR_OPTIONAL_ONLY
         ctx = _base_ctx(sql)
         ctx["builder"].add_node.return_value = {"stores": {"graph": "error: x", "docs": "ok"}}
-        ctx["mongo"].get_node_doc.return_value = {"properties": {"pack_id": "inv-optional"}}
+        ctx["docs"].get_node_doc.return_value = {"properties": {"pack_id": "inv-optional"}}
         _create(ctx, title="P", pack_id="inv-optional")
         assert get_pack(sql, "inv-optional") is not None
 
@@ -469,7 +469,7 @@ class TestNoDeletionAfterWriterInvariant:
                 return None
             raise RuntimeError("boom")
 
-        ctx["neo4j"].get_node.side_effect = _flaky
+        ctx["graph"].get_node.side_effect = _flaky
         _create(ctx, title="P", pack_id="inv-unverifiable")
         assert get_pack(sql, "inv-unverifiable") is not None
 

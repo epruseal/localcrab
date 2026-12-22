@@ -1,7 +1,7 @@
 """#201 `pack_fork` orchestrator (design v7 §5, §6, §8 test table).
 
 Builds against the REAL local store stack (``opencrab.stores.factory`` +
-a per-test ``Settings(STORAGE_MODE="local")``)
+a per-test ``Settings(STORAGE_MODE="sqlite")``)
 rather than hand-rolled doubles: ``fork.py`` itself calls scoped-export
 methods (``export_nodes_scoped``, ``export_edges_scoped``,
 ``list_sources_scoped``, ``export_pack_vectors``, ``import_vectors``) that
@@ -77,7 +77,7 @@ def stack(tmp_path, mock_embedding):
         make_vector_store,
     )
 
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+    settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path))
     graph = make_graph_store(settings)
     docs = make_doc_store(settings)
     vector = make_vector_store(settings)

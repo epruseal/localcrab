@@ -493,7 +493,7 @@ def mpo_env(tmp_path: Path, monkeypatch):
         _sys.path.insert(0, scripts_dir)
 
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     from opencrab.auth import bootstrap_local_user
     from opencrab.config import get_settings
     from opencrab.stores.factory import make_sql_store

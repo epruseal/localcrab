@@ -399,12 +399,12 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
     from opencrab.versions import read
 
     ctx = _get_context()
-    graph = ctx["neo4j"]
+    graph = ctx["graph"]
     node_id = _clean_str(node_id)
     # #147: scope at the store, not after the lookup result has been chosen.
     scope = _current_read_scope(ctx)
-    snapshot = read.node_snapshot(node_id, sorted(scope), graph=graph, docs=ctx.get("mongo"),
-                                  vec=ctx.get("chroma"), sql=ctx.get("sql"))
+    snapshot = read.node_snapshot(node_id, sorted(scope), graph=graph, docs=ctx.get("docs"),
+                                  vec=ctx.get("vector"), sql=ctx.get("sql"))
     if snapshot is None:
         result, version_fields = graph.get_node_by_id_scoped(node_id, sorted(scope)), {}
     else:
@@ -508,7 +508,7 @@ def ontology_list_nodes(
 
     #55: pack_id given or not, this always queries the graph store now.
     Before this fix, omitting ``pack_id`` fell back to the doc store
-    (``ctx["mongo"].list_nodes_scoped``) instead -- a different store than
+    (``ctx["docs"].list_nodes_scoped``) instead -- a different store than
     ``ontology_get_node`` ever reads, so the two tools could disagree on
     whether a given node_id exists at all, and the doc-store branch
     returned raw, un-normalised rows while the pack_id branch returned the
@@ -578,7 +578,7 @@ def ontology_list_nodes(
     scope = _current_read_scope(ctx)
     effective, _ = narrow(scope, [pack_id] if pack_id else None)
 
-    graph_store = ctx["neo4j"]
+    graph_store = ctx["graph"]
     # True match count, independent of `limit` (issue #54's core
     # requirement -- see this function's docstring).
     total = graph_store.count_exported_nodes_scoped(effective, space=cleaned_space)
@@ -669,7 +669,7 @@ def ontology_list_edges(
     from opencrab.pack.read_scope import narrow
 
     ctx = _get_context()
-    graph = ctx["neo4j"]
+    graph = ctx["graph"]
     pack_id = _clean_str(pack_id) if pack_id else None
 
     scope = _current_read_scope(ctx)

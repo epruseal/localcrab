@@ -137,7 +137,7 @@ def apply_promotion_package(
         graph = make_graph_store(settings)
         docs = make_doc_store(settings)
         sql = make_sql_store(settings)
-        builder = OntologyBuilder(neo4j=graph, mongo=docs, sql=sql)
+        builder = OntologyBuilder(graph=graph, docs=docs, sql=sql)
 
         # #148: builder.add_node/add_edge require a bound principal (they call
         # current_principal() internally) and a pack_id.
@@ -229,7 +229,7 @@ def apply_promotion_package(
             )
             billing_status["billed_node_count"] = billed_node_count
             if billed_node_count > 0:
-                # issue #105: billing gets its own SQLite file in local mode
+                # issue #105: billing gets its own SQLite file in sqlite mode
                 # (no-op passthrough to `sql` in pg) -- see
                 # make_billing_sql_store's docstring.
                 billing_result = BillingHooks(make_billing_sql_store(settings, sql)).on_harness_apply(

@@ -964,13 +964,13 @@ class HybridQuery:
 
     def __init__(
         self,
-        chroma: Any,
-        neo4j: GraphStoreExtended,
+        vector: Any,
+        graph: GraphStoreExtended,
         *,
         doc_store: Any = None,
     ) -> None:
-        self._chroma = chroma
-        self._neo4j = neo4j
+        self._vector = vector
+        self._graph = graph
         # The doc store feeds the BM25 leg, the FTS leg and source proofs. Both
         # server contexts (REST _build_context, MCP _assemble_context) pass it
         # here (#568). Without it, query() skips those three steps.
@@ -1358,7 +1358,7 @@ class HybridQuery:
             + [hit.get("node_id") for hit in fts_hits],
             profile.anchor_limit,
         )
-        if anchor_ids and self._neo4j.available:
+        if anchor_ids and self._graph.available:
             graph_results = self._graph_expand(
                 anchor_ids, profile.graph_depth, profile.graph_limit,
                 pack_ids=pack_ids, include_unpackaged=include_unpackaged,
@@ -1962,7 +1962,7 @@ class HybridQuery:
         저장소 인자로 넘긴다. 재시도 조회도 같은 좌표의 판정을 받는다. 재시도의 메타데이터
         ``space`` 사후 필터는 개정본이 아닌 행에만 건다(6.1절).
         """
-        if not self._chroma.available:
+        if not self._vector.available:
             logger.debug("Vector store unavailable, skipping vector search.")
             return []
         if not pack_ids:
@@ -1986,7 +1986,7 @@ class HybridQuery:
             fallback_spaces: set[str] | None = None
             n_results = _vector_request_size(limit, overfetch=use_post_filter)
             try:
-                hits = self._chroma.query(
+                hits = self._vector.query(
                     query_text=question,
                     n_results=n_results,
                     where=where,
@@ -2003,7 +2003,7 @@ class HybridQuery:
                     )
                 fallback_where = _build_where(pack_ids=pack_ids)
                 fallback_spaces = set(spaces) if spaces else None
-                hits = self._chroma.query(
+                hits = self._vector.query(
                     query_text=question,
                     # This request starts from the limit, not from n_results,
                     # because the post filter request is already overfetched (#53).
@@ -2093,7 +2093,7 @@ class HybridQuery:
         on every backend, so no post-filter-after-LIMIT class of bug — see
         each store's ``find_neighbors`` docstring).
         """
-        if not self._neo4j.available:
+        if not self._graph.available:
             return []
         # #147: an empty scope means nothing is readable, and find_neighbors
         # would have to be trusted to agree. Answer it here instead.
@@ -2132,7 +2132,7 @@ class HybridQuery:
                     "pack_ids": pack_ids,
                     "include_unpackaged": include_unpackaged,
                 }
-                neighbours = self._neo4j.find_neighbors(
+                neighbours = self._graph.find_neighbors(
                     node_id=anchor_id,
                     direction="both",
                     depth=depth,
@@ -2247,17 +2247,17 @@ class HybridQuery:
 
         result: dict[str, Any] = {"source_id": source_id, "stores": {}}
 
-        if not self._chroma.available:
-            result["stores"]["chromadb"] = "unavailable"
+        if not self._vector.available:
+            result["stores"]["vector"] = "unavailable"
             return result
 
         try:
             if _precomputed_vectors is None:
-                ids = self._chroma.upsert_texts(
+                ids = self._vector.upsert_texts(
                     texts=[text], metadatas=[meta], ids=[source_id],
                 )
             else:
-                ids = self._chroma.upsert_precomputed(
+                ids = self._vector.upsert_precomputed(
                     [text], [meta], [source_id], _precomputed_vectors,
                 )
             # opencrab.ontology.builder.store_write_succeeded() only
@@ -2265,7 +2265,7 @@ class HybridQuery:
             # "ok" or status.startswith("ok (")) as success — keep the
             # literal "ok (" (space + open-paren included) if this format
             # ever changes, or this status silently stops being billed.
-            result["stores"]["chromadb"] = f"ok (id={ids[0]})"
+            result["stores"]["vector"] = f"ok (id={ids[0]})"
             result["vector_id"] = ids[0]
         except Exception as exc:
             # #168: this receipt's stores map flows straight into an MCP
@@ -2275,7 +2275,7 @@ class HybridQuery:
             # #906: 이 쓰기가 임베딩을 하므로 운영 기록에도 예외 형 연쇄만
             # 싣고 추적은 싣지 않는다.
             logger.warning("Vector write failed: %s", redacted_chain_text(exc))
-            result["stores"]["chromadb"] = f"error: {type(exc).__name__}"
+            result["stores"]["vector"] = f"error: {type(exc).__name__}"
 
         # Doc-store mutations happen outside ingest() today, but vector
         # additions still warrant a BM25 rebuild on the next query because
@@ -2313,7 +2313,7 @@ class HybridQuery:
         limit:
             Max results.
         """
-        if not self._neo4j.available:
+        if not self._graph.available:
             return []
         if not pack_ids:
             return []
@@ -2321,7 +2321,7 @@ class HybridQuery:
         # The store applies the keyword and space filters in its SQL WHERE ahead
         # of LIMIT (issue #86). Reading a capped export page and filtering it in
         # Python would hide every match past the cap.
-        rows = self._neo4j.search_nodes(
+        rows = self._graph.search_nodes(
             keyword, pack_ids=pack_ids, spaces=spaces, limit=limit,
             **({"version": version} if version is not None else {}),
         )
