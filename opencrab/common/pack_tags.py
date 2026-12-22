@@ -67,10 +67,11 @@ def canonicalize_pack_alias(tags: MutableMapping[str, Any]) -> None:
         return
     alias = tags[LEGACY_PACK_ALIAS_KEY]
     if alias != pack_id:
+        # 값은 싣지 않는다(#613). pack_id를 생략한 요청에서는 이 값이 저장소가 고른 기본 팩 id이고,
+        # 이 문장은 응답에 실린다.
         raise ValueError(
             f"properties.{LEGACY_PACK_ALIAS_KEY} is a retired alias of pack_id and "
-            f"cannot disagree with it (got {alias!r} vs pack_id {pack_id!r}); "
-            "drop it and set pack_id alone"
+            "cannot disagree with it; drop it and set pack_id alone"
         )
     del tags[LEGACY_PACK_ALIAS_KEY]
 

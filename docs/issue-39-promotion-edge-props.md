@@ -56,8 +56,8 @@
 
 - 승격 엣지 과금: #115가 맡는다.
 - 이 변경 전에 properties 없이 저장된 엣지의 보정 경로.
-- `apply_promotion_package`의 dry_run 엣지 검증과 노드 properties 처리.
-- 스토어 쓰기 실패가 반환값으로 올 때 `edges_written`이 영수증 수를 센다는 기존 동작.
+- `apply_promotion_package`의 dry_run 엣지 검증(#612가 더했다)과 노드 properties 처리.
+- 스토어 쓰기 실패가 반환값으로 올 때 `edges_written`이 영수증 수를 센다는 기존 동작(#613이 고쳤다. 규칙은 `docs/mcp-protocol-compat.md`의 "harness_promotion_apply의 일부 저장"에 있다).
 - 노드 승격 경로의 변경.
 
 ## 관측 경계 판정
