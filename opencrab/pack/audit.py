@@ -116,13 +116,12 @@ def judge(state: NodeState) -> dict[str, set[Owner]]:
     if not state.docs and not state.title_anchor:
         found["document_missing"].add(owner)
     for doc_owner, doc_type, doc_space in state.docs:
-        if doc_space != space:
-            found["document_space_differs"].update((owner, doc_owner))
-            continue
-        if doc_type != node_type:
-            found["document_type_differs"].update((owner, doc_owner))
         if doc_owner != owner:
             found["document_owner_differs"].update((owner, doc_owner))
+        if doc_space != space:
+            found["document_space_differs"].update((owner, doc_owner))
+        elif doc_type != node_type:
+            found["document_type_differs"].update((owner, doc_owner))
     registered = [kind for kind, kind_space in state.registry if kind_space == space]
     if not registered and not state.title_anchor:
         found["registry_missing"].add(owner)

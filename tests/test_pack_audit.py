@@ -361,6 +361,15 @@ def test_each_defect_raises_only_its_check(world, check):
             assert out["packs_with_findings"] == {pack: {check: 1} for pack in packs}
 
 
+def test_leftover_document_of_another_pack_is_an_owner_finding(world):
+    """다른 공간에 남은 문서가 다른 팩의 것이면 공간과 소유를 모두 알린다."""
+    _document_space(world)
+    world.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.pack_id', ?) "
+                      "WHERE node_id = ? AND space = 'resource'", (B, f"{A}-e3"))
+    for scope in (None, A, B):
+        assert _hits(world.audit(scope)) == {"document_owner_differs": 1, "document_space_differs": 1}
+
+
 def test_vector_owner_is_checked_against_a_source_without_graph_node(world):
     _vector_owner_of_source(world)
     for scope in (None, A, B):
