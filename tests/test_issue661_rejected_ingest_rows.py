@@ -199,8 +199,8 @@ def test_a_body_the_graph_write_refuses_leaves_no_row_and_gets_the_same_answer(
     assert _changed(before, _all_rows(data_dir)) == []
 
 
-def test_the_alias_answer_differs_only_in_the_pack_id_it_names(rest, data_dir):
-    """별칭 규칙의 메시지는 pack_id를 담는다. 기본 팩이 없으면 그 id는 아직 없는 임시 id다."""
+def test_the_alias_answer_is_the_same_and_names_no_pack_id(rest, data_dir):
+    """별칭 규칙의 메시지는 값을 담지 않는다(#613). 기본 팩이 없을 때 쓰는 임시 id도 나오지 않는다."""
     client, ctx = rest
     member_id, member_headers = _user(ctx.sql, "member")
     _legacy_id, legacy_headers = _legacy_user(ctx.sql, "legacy")
@@ -209,9 +209,11 @@ def test_the_alias_answer_differs_only_in_the_pack_id_it_names(rest, data_dir):
     expected = _ingest(client, member_headers, metadata=bad).json()["detail"]
     got = _ingest(client, legacy_headers, metadata=bad).json()["detail"]
 
-    real_id = _packs_of(ctx.sql, member_id)[0]
-    assert real_id in expected
-    assert re.sub(r"default-[0-9a-f]{16}", real_id, got) == expected
+    assert _ALIAS_DETAIL in expected
+    assert got == expected
+    assert _packs_of(ctx.sql, member_id)[0] not in expected
+    assert "default-" not in got
+    assert "some-other-pack" not in got
 
 
 def test_a_request_that_breaks_two_rules_gets_the_source_slot_answer_first(rest, data_dir):
