@@ -24,7 +24,6 @@ from opencrab.auth import Principal, principal_scope
 from opencrab.cli import main as _cli_main
 from opencrab.common.graph_identity import (
     GraphSchemaMigrationRequired,
-    GraphWriteCapabilityUnavailable,
     GraphWriteUnavailable,
     NodeIdentityConflict,
 )
@@ -689,15 +688,14 @@ def _sql_registry_has(stack, node_id: str) -> bool:
     [
         GraphSchemaMigrationRequired("schema migration required"),
         GraphWriteUnavailable("graph write unavailable"),
-        GraphWriteCapabilityUnavailable("graph write capability unavailable"),
     ],
-    ids=["migration-required", "write-unavailable", "capability-unavailable"],
+    ids=["migration-required", "write-unavailable"],
 )
 def test_declared_graph_write_exceptions_leave_no_registry_residue(stack, exc):
-    """`add_node` 의 첫 except 절이 이 세 타입을 즉시 재던진다.
+    """`add_node` 의 첫 except 절이 이 두 타입을 즉시 재던진다.
 
     그래서 `_graph_leg` 의 `node_stores` 병합 루프가 전혀 돌지 않아 doc_nodes/sql
-    레지스트리에 아무 키도 생기지 않는다. 이 세 타입까지 두 번째(흡수) except
+    레지스트리에 아무 키도 생기지 않는다. 이 두 타입까지 두 번째(흡수) except
     절로 새면 mongo/sql 이 계속 쓰여 잔여가 남는다.
     """
     receipt = _write(stack, source_id="src-declared-reject",

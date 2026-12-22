@@ -1,8 +1,7 @@
 """
 Integration tests for opencrab.stores.factory.make_doc_store().
 
-Verifies that local mode routes to LocalSQLDocStore (SQLite) instead of
-the legacy LocalDocStore (JSON).  Settings are constructed directly (no
+Verifies that local mode routes to LocalSQLDocStore (SQLite).  Settings are constructed directly (no
 lru_cache re-use) so each test gets a clean, isolated Settings instance.
 """
 
@@ -84,12 +83,6 @@ class TestMakeDocStoreLocalMode:
         assert len(nodes) == 1
         assert nodes[0]["node_id"] == "alice"
         assert nodes[0]["properties"]["name"] == "Alice"
-
-    def test_legacy_local_doc_store_class_still_importable(self):
-        """LocalDocStore (JSON) は削除されていない — レガシー互換性確認."""
-        from opencrab.stores.local_doc_store import LocalDocStore  # noqa: F401
-
-        assert LocalDocStore is not None
 
     def test_two_calls_same_settings_create_independent_stores(self, tmp_path):
         """make_doc_store()를 두 번 호출해도 독립적인 인스턴스가 반환된다."""

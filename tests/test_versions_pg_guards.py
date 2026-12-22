@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import replace
 
 import pytest
@@ -108,9 +107,7 @@ def test_direct_migration_refuses_before_source_read(env, migration_scripts, tmp
     assert env.q('SELECT count(*) FROM record_tx') == [(1,)]
 
 
-def test_migration_checks_visible_registry(env, migration_scripts, tmp_path):  # noqa: F811
-    from scripts import migrate_to_local
-
+def test_migration_checks_visible_registry(env):  # noqa: F811
     first = env.schema + '_empty'
     env.q(f'CREATE SCHEMA {first}')
     try:
@@ -125,10 +122,6 @@ def test_migration_checks_visible_registry(env, migration_scripts, tmp_path):  #
                     assert resolved.scalar_one() is True
             with pytest.raises(VersionMigrationUnsupportedError):
                 schema.reject_version_tables(engine)
-            dest = tmp_path / 'dest.db'
-            with pytest.raises(VersionMigrationUnsupportedError):
-                migrate_to_local.migrate_sql(url, str(dest), logging.getLogger(__name__))
-            assert not dest.exists()
         finally:
             engine.dispose()
     finally:

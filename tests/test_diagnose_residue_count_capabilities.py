@@ -8,12 +8,8 @@ Fixture styles mirror the existing precedents for the sibling
   - SQL graph: ``LocalGraphStore`` over a real ``tmp_path`` SQLite file,
     same style as ``tests/test_read_scope_isolation.py``'s store-level
     section.
-  - Neo4j: mocked driver/session, same style as
-    ``tests/test_neo4j_helpers.py``.
   - SQL doc: ``LocalSQLDocStore`` over a real ``tmp_path`` SQLite file,
     same style as ``tests/test_doc_sources_scoped.py``.
-  - Mongo doc: mocked collection double, same style as
-    ``tests/test_doc_sources_scoped.py``'s Mongo section.
   - Vectors: a minimal fake object exposing the three ``_vec_backend``
     shapes (``_conn``/sql, ``_collection``/chroma, ``_engine``/sqlalchemy),
     same dispatch ``opencrab.pack.fork._vec_backend`` already reads.
@@ -112,61 +108,6 @@ class TestCountExportedEdgesScopedSql:
 
 
 # ---------------------------------------------------------------------------
-# count_exported_edges_scoped -- Neo4j (mocked driver/session)
-# ---------------------------------------------------------------------------
-
-
-def _make_connected_neo4j_store():
-    from unittest.mock import patch
-
-    from opencrab.stores.neo4j_store import Neo4jStore
-
-    mock_session = MagicMock(name="session")
-    mock_driver = MagicMock(name="driver")
-    mock_driver.session.return_value.__enter__.return_value = mock_session
-    mock_driver.session.return_value.__exit__.return_value = False
-
-    with patch("neo4j.GraphDatabase") as mock_gdb:
-        mock_gdb.driver.return_value = mock_driver
-        store = Neo4jStore("bolt://mock:7687", "neo4j", "pw")
-    return store, mock_session
-
-
-class TestCountExportedEdgesScopedNeo4j:
-    def test_cypher_carries_the_and_predicate(self):
-        """Checks the AND *conjunction itself*, not just each fragment's
-        presence -- three independent ``in cypher`` substring checks on
-        the endpoint/own-pack-id clauses would all still pass if the
-        connective between them were mutated from AND to OR (mutation
-        testing found this gap, #407). Whitespace is normalized first so
-        the check is robust to the query's own indentation."""
-        store, session = _make_connected_neo4j_store()
-        session.run.return_value.single.return_value = {"total": 3}
-
-        result = store.count_exported_edges_scoped(["p1"])
-
-        cypher = " ".join(session.run.call_args[0][0].split())
-        assert "a.pack_id IN $pack_ids AND b.pack_id IN $pack_ids" in cypher
-        assert (
-            "b.pack_id IN $pack_ids AND (r.pack_id IS NULL OR r.pack_id IN $pack_ids)" in cypher
-        )
-        assert result == 3
-
-    def test_empty_pack_ids_returns_zero_without_querying(self):
-        store, session = _make_connected_neo4j_store()
-        session.run.reset_mock()
-
-        assert store.count_exported_edges_scoped([]) == 0
-        session.run.assert_not_called()
-
-    def test_no_record_returns_zero(self):
-        store, session = _make_connected_neo4j_store()
-        session.run.return_value.single.return_value = None
-
-        assert store.count_exported_edges_scoped(["p1"]) == 0
-
-
-# ---------------------------------------------------------------------------
 # count_nodes_scoped / count_sources_scoped -- SQL doc store
 # ---------------------------------------------------------------------------
 
@@ -251,90 +192,6 @@ class TestCountSourcesScopedSql:
         from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
         store = LocalSQLDocStore(str(tmp_path / "dead.db"))
-        store._available = False
-        with pytest.raises(RuntimeError, match="not available"):
-            store.count_sources_scoped([PACK_A])
-
-
-# ---------------------------------------------------------------------------
-# count_nodes_scoped / count_sources_scoped -- Mongo (mocked collection)
-# ---------------------------------------------------------------------------
-
-
-class TestCountNodesScopedMongo:
-    def _store(self, count: int):
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore.__new__(MongoStore)
-        store._available = True
-        collection = MagicMock()
-        collection.count_documents.return_value = count
-        store._db = {"nodes": collection}
-        return store, collection
-
-    def test_query_carries_the_strict_pack_filter_no_source_fallback(self):
-        store, collection = self._store(2)
-        result = store.count_nodes_scoped([PACK_A, PACK_B])
-
-        query = collection.count_documents.call_args[0][0]
-        assert query["properties.pack_id"]["$in"] == [PACK_A, PACK_B]
-        assert "$or" not in query
-        assert result == 2
-
-    def test_empty_scope_never_queries(self):
-        store, collection = self._store(0)
-        assert store.count_nodes_scoped([]) == 0
-        collection.count_documents.assert_not_called()
-
-    def test_unavailable_store_raises(self):
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore.__new__(MongoStore)
-        store._available = False
-        with pytest.raises(RuntimeError, match="not available"):
-            store.count_nodes_scoped([PACK_A])
-
-
-class TestCountSourcesScopedMongo:
-    def _store(self, count: int):
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore.__new__(MongoStore)
-        store._available = True
-        collection = MagicMock()
-        collection.count_documents.return_value = count
-        store._db = {"sources": collection}
-        return store, collection
-
-    def test_query_carries_pack_id_and_source_fallback(self):
-        from opencrab.stores.mongo_store import _scalar_falsy
-
-        store, collection = self._store(3)
-        result = store.count_sources_scoped([PACK_A])
-
-        query = collection.count_documents.call_args[0][0]
-        pack_clause = query["$or"][0]["metadata.pack_id"]
-        assert pack_clause["$in"] == [PACK_A]
-        # $and[0] is the "pack_id is absent" guard that makes the source
-        # fallback apply ONLY when pack_id is missing -- mutation testing
-        # found the original test never asserted this half of $and at all,
-        # so a guard swapped for another pack_id-scope check went
-        # undetected (#407).
-        guard = query["$or"][1]["$and"][0]["metadata.pack_id"]
-        assert guard == _scalar_falsy()
-        fallback = query["$or"][1]["$and"][1]["metadata.source"]
-        assert fallback["$in"] == [PACK_A]
-        assert result == 3
-
-    def test_empty_scope_never_queries(self):
-        store, collection = self._store(0)
-        assert store.count_sources_scoped([]) == 0
-        collection.count_documents.assert_not_called()
-
-    def test_unavailable_store_raises(self):
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore.__new__(MongoStore)
         store._available = False
         with pytest.raises(RuntimeError, match="not available"):
             store.count_sources_scoped([PACK_A])

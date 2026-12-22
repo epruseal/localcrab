@@ -2,11 +2,10 @@
 
 Covers:
   - unavailable store -> CountResult(status="unavailable")
-  - Mongo timeout (ExecutionTimeout-shaped exc) -> status="timeout"
+  - timeout exception (by type name) -> status="timeout"
   - Generic exception -> status="error" with the type name as detail (#895)
   - top-level owner_id only -> matched
   - nested properties.owner_id only -> matched (backward compatible)
-  - documents iter (non-Mongo) fallback path
 """
 
 from __future__ import annotations
@@ -24,6 +23,7 @@ from apps.api.main import (  # noqa: E402
     _count_user_nodes,
     _count_user_queries,
     _count_user_sources,
+    _recent_activity,
     _safe_count,
 )
 
@@ -32,38 +32,8 @@ from apps.api.main import (  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
-class _FakeExecutionTimeoutError(Exception):
-    """Imitates pymongo.errors.ExecutionTimeout by class name."""
-
-    pass
-
-
-_FakeExecutionTimeoutError.__name__ = "ExecutionTimeout"
-
-
-class _FakeCollection:
-    def __init__(self, *, match_count: int | None, raises: BaseException | None = None) -> None:
-        self._match_count = match_count
-        self._raises = raises
-
-    def count_documents(self, _query: dict[str, Any]) -> int:
-        if self._raises is not None:
-            raise self._raises
-        assert self._match_count is not None
-        return self._match_count
-
-
-class _FakeMongoDocs:
-    """Mongo-backed doc store double: exposes ._db dict of collections."""
-
-    available = True
-
-    def __init__(self, collections: dict[str, _FakeCollection]) -> None:
-        self._db = collections
-
-
 class _FakeListDocs:
-    """Non-Mongo doc store double: exposes list_nodes / list_sources / get_audit_log."""
+    """Doc store double: exposes list_nodes / list_sources / get_audit_log."""
 
     available = True
 
@@ -73,19 +43,28 @@ class _FakeListDocs:
         nodes: list[dict[str, Any]] | None = None,
         sources: list[dict[str, Any]] | None = None,
         audit: list[dict[str, Any]] | None = None,
+        raises: BaseException | None = None,
     ) -> None:
+        self._raises = raises
         self._nodes = nodes or []
         self._sources = sources or []
         self._audit = audit or []
 
     def list_nodes(self) -> list[dict[str, Any]]:
+        self._maybe_raise()
         return self._nodes
 
     def list_sources(self) -> list[dict[str, Any]]:
+        self._maybe_raise()
         return self._sources
 
     def get_audit_log(self, limit: int = 500) -> list[dict[str, Any]]:
+        self._maybe_raise()
         return self._audit[:limit]
+
+    def _maybe_raise(self) -> None:
+        if self._raises is not None:
+            raise self._raises
 
 
 class _UnavailableDocs:
@@ -103,29 +82,19 @@ def test_count_user_nodes_unavailable():
 
 
 def test_count_user_nodes_timeout():
-    docs = _FakeMongoDocs(
-        {"nodes": _FakeCollection(match_count=None, raises=_FakeExecutionTimeoutError("too slow"))}
-    )
+    docs = _FakeListDocs(raises=TimeoutError("too slow"))
     result = _count_user_nodes(docs, "u1")
     assert result.status == "timeout"
     assert result.value == 0
     # #895: detail carries the exception type name only, never its message.
-    assert result.detail == "ExecutionTimeout"
+    assert result.detail == "TimeoutError"
 
 
 def test_count_user_nodes_generic_error():
-    docs = _FakeMongoDocs(
-        {"nodes": _FakeCollection(match_count=None, raises=RuntimeError("boom"))}
-    )
+    docs = _FakeListDocs(raises=RuntimeError("boom"))
     result = _count_user_nodes(docs, "u1")
     assert result.status == "error"
     assert result.detail == "RuntimeError"
-
-
-def test_count_user_nodes_ok_via_mongo():
-    docs = _FakeMongoDocs({"nodes": _FakeCollection(match_count=42)})
-    result = _count_user_nodes(docs, "u1")
-    assert result == CountResult(value=42, status="ok")
 
 
 def test_count_user_nodes_top_level_only_iter():
@@ -172,9 +141,7 @@ def test_count_user_sources_top_level_or_nested_iter():
 
 
 def test_count_user_sources_timeout():
-    docs = _FakeMongoDocs(
-        {"sources": _FakeCollection(match_count=None, raises=_FakeExecutionTimeoutError("slow"))}
-    )
+    docs = _FakeListDocs(raises=TimeoutError("slow"))
     result = _count_user_sources(docs, "u1")
     assert result.status == "timeout"
 
@@ -184,17 +151,22 @@ def test_count_user_sources_timeout():
 # ---------------------------------------------------------------------------
 
 
-def test_count_user_queries_iter():
-    docs = _FakeListDocs(
-        audit=[
-            {"actor": "u1", "event_type": "query"},
-            {"actor": "u1", "event_type": "ingest"},
-            {"actor": "u2", "event_type": "query"},
-            {"actor": "u1", "event_type": "query"},
-        ]
-    )
-    result = _count_user_queries(docs, "u1")
-    assert result == CountResult(value=2, status="ok")
+def test_count_user_queries_and_recent_activity_read_real_audit_rows(tmp_path):
+    """The rows come from the real document store, so the field names are the stored ones."""
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+
+    docs = LocalSQLDocStore(str(tmp_path / "doc_store.db"))
+    try:
+        docs.log_event("query", "u1", {"n": 1})
+        docs.log_event("ingest", "u1", {"n": 2})
+        docs.log_event("query", "u2", {"n": 3})
+        docs.log_event("query", "u1", {"n": 4})
+        assert _count_user_queries(docs, "u1") == CountResult(value=2, status="ok")
+        activity = _recent_activity(docs, "u1")
+        assert sorted(row["details"]["n"] for row in activity) == [1, 2, 4]
+        assert {row["event_type"] for row in activity} == {"query", "ingest"}
+    finally:
+        docs.close()
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +189,7 @@ def test_safe_count_exception_classified_as_error():
 
 def test_safe_count_timeout_classified():
     def slow() -> int:
-        raise _FakeExecutionTimeoutError("deadline")
+        raise TimeoutError("deadline")
 
     result = _safe_count(slow)
     assert result.status == "timeout"

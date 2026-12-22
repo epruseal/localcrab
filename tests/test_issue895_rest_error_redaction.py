@@ -42,10 +42,6 @@ def _pg_error(secret: str) -> sa_exc.DataError:
             return wrapped
 
 
-class ExecutionTimeout(Exception):  # noqa: N818 - the name is what _is_timeout_exc reads
-    """Mongo 드라이버의 시간 초과 형과 같은 이름. ``_is_timeout_exc``는 이름으로 판정한다."""
-
-
 def _errors() -> list[tuple[str, BaseException, str]]:
     """(이름, 예외, 응답에 나올 형 이름). 각 예외의 문장에 고유 표식이 있다."""
     plain_secret = _secret()
@@ -149,7 +145,7 @@ def test_usage_detail_is_type_name_only(client, caplog):
     test_client, holder = client
     cases = [*_errors()]
     timeout_secret = _secret()
-    cases.append((timeout_secret, ExecutionTimeout(f"query timed out on {timeout_secret}"), "ExecutionTimeout"))
+    cases.append((timeout_secret, TimeoutError(f"query timed out on {timeout_secret}"), "TimeoutError"))
     for secret, exc, type_name in cases:
         holder["ctx"] = _ctx(docs=_RaisingDocs(exc))
         caplog.clear()
@@ -158,7 +154,7 @@ def test_usage_detail_is_type_name_only(client, caplog):
         assert response.status_code == 200
         assert secret not in response.text and "LINE" not in response.text
         usage = response.json()["usage"]
-        expected_status = "timeout" if type_name == "ExecutionTimeout" else "error"
+        expected_status = "timeout" if type_name == "TimeoutError" else "error"
         for key in ("nodes", "vectors", "sources", "queries"):
             assert usage[key] == {"value": 0, "status": expected_status, "detail": type_name}, key
         assert "usage count failed" in caplog.text and type_name in caplog.text
@@ -385,29 +381,6 @@ def test_sql_graph_lookup_node_type_hides_stored_value():
                            _fetch_one=lambda _sql, _params: (secret,))
     with pytest.raises(GraphReadCapabilityUnavailable) as caught:
         _SqlGraphStoreBase.lookup_node_type(fake, "n1")
-    assert secret not in str(caught.value)
-    assert str(caught.value) == "lookup_node_type: matched node 'n1' has an invalid node_type (str)"
-
-
-def test_neo4j_lookup_node_type_hides_stored_value():
-    from contextlib import contextmanager
-
-    from opencrab.common.graph_identity import GraphReadCapabilityUnavailable
-    from opencrab.stores.neo4j_store import Neo4jStore
-
-    secret = f"bad label {_secret()}"
-
-    class _Session:
-        def run(self, *_a: Any, **_k: Any) -> Any:
-            return SimpleNamespace(single=lambda: {"lbl": secret})
-
-    @contextmanager
-    def session() -> Any:
-        yield _Session()
-
-    fake = SimpleNamespace(_available=True, _session=session)
-    with pytest.raises(GraphReadCapabilityUnavailable) as caught:
-        Neo4jStore.lookup_node_type(fake, "n1")
     assert secret not in str(caught.value)
     assert str(caught.value) == "lookup_node_type: matched node 'n1' has an invalid node_type (str)"
 

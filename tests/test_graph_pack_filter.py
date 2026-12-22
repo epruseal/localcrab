@@ -2,10 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from opencrab.stores.local_graph_store import LocalGraphStore
-from opencrab.stores.neo4j_store import Neo4jStore
 
 
 def _make_store(tmp_path: Path) -> LocalGraphStore:
@@ -98,59 +95,6 @@ def test_t6_anchor_outside_filter_returns_empty(tmp_path: Path) -> None:
     # Anchor "a" has pack_id=B, but we filter on A — anchor itself fails.
     rows = store.find_neighbors("a", pack_ids=["A"])
     assert rows == []
-
-
-# ---------------------------------------------------------------------------
-# T11 — Neo4j Cypher structure (no live Neo4j)
-# ---------------------------------------------------------------------------
-
-
-def test_t11_neo4j_no_filter_omits_where() -> None:
-    cypher, params = Neo4jStore._build_neighbors_cypher(
-        node_id="x", direction="both", depth=2, limit=10,
-        pack_ids=None, include_unpackaged=False,
-    )
-    assert "WHERE" not in cypher
-    assert "pack_id" not in cypher
-    assert params == {"id": "x", "limit": 10}
-
-
-def test_t11_neo4j_strict_pack_filter() -> None:
-    cypher, params = Neo4jStore._build_neighbors_cypher(
-        node_id="x", direction="out", depth=1, limit=5,
-        pack_ids=["A", "B"], include_unpackaged=False,
-    )
-    # All nodes in path must satisfy pack filter (not just the final neighbor)
-    assert "ALL(n IN nodes(path) WHERE n.pack_id IN $pack_ids)" in cypher
-    assert "ALL(r IN relationships(path)" in cypher
-    assert "r.pack_id IS NULL OR r.pack_id IN $pack_ids" in cypher
-    assert params["pack_ids"] == ["A", "B"]
-
-
-def test_t11_neo4j_include_unpackaged_allows_null_neighbor() -> None:
-    cypher, _params = Neo4jStore._build_neighbors_cypher(
-        node_id="x", direction="both", depth=1, limit=5,
-        pack_ids=["A"], include_unpackaged=True,
-    )
-    # include_unpackaged: NULL or in set, applied to all path nodes
-    assert "ALL(n IN nodes(path) WHERE n.pack_id IS NULL OR n.pack_id IN $pack_ids)" in cypher
-
-
-def test_t11_neo4j_depth_string_coerced_to_int() -> None:
-    """depth may arrive as a str from raw JSON; must not leak into the pattern uncoerced."""
-    cypher, _params = Neo4jStore._build_neighbors_cypher(
-        node_id="x", direction="out", depth="3", limit=5,
-        pack_ids=None, include_unpackaged=False,
-    )
-    assert "*1..3]" in cypher
-
-
-def test_t11_neo4j_depth_rejects_non_numeric_injection() -> None:
-    with pytest.raises(ValueError):
-        Neo4jStore._build_neighbors_cypher(
-            node_id="x", direction="out", depth="1] MATCH (n) DETACH DELETE n //",
-            limit=5, pack_ids=None, include_unpackaged=False,
-        )
 
 
 # ---------------------------------------------------------------------------

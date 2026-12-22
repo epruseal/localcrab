@@ -32,10 +32,6 @@ class GraphWriteUnavailable(RuntimeError):  # noqa: N818 - public domain excepti
     """The graph backend is not available for writes."""
 
 
-class GraphWriteCapabilityUnavailable(GraphWriteUnavailable):
-    """The backend has no qualified atomic write capability."""
-
-
 class GraphReadCapabilityUnavailable(RuntimeError):  # noqa: N818 - public domain exception name
     """The backend has no qualified read capability."""
 
@@ -52,16 +48,15 @@ class GraphPropertyValidationError(ValueError):  # noqa: N818 - public domain ex
     offending value).
 
     #168 (Fix G) narrows ``OntologyBuilder.add_node``/``add_edge``'s
-    Neo4j-write except-tuple to re-raise exactly this type (not bare
+    graph-write except-tuple to re-raise exactly this type (not bare
     ``ValueError``), so a validation failure keeps stopping the whole
     write and surfacing its own safe, fixed-string message -- the same
     contract ``opencrab/pack/load.py``'s ``except ValueError: skip`` and
     ``opencrab/mcp/tools/graph.py``'s ``except ValueError: valid=False``
-    already depend on. An unrelated bare ``ValueError`` that the installed
-    Neo4j driver's own PackStream decoder can raise (see Fix G's
-    docstring in ``opencrab/ontology/builder.py``) is NOT this type, so it
-    still falls through to the generic per-store failure path instead of
-    being conflated with a validation rejection.
+    already depend on. An unrelated bare ``ValueError`` from a store or its
+    driver is NOT this type, so it still falls through to the generic
+    per-store failure path instead of being conflated with a validation
+    rejection.
     """
 
 
@@ -72,9 +67,8 @@ def is_valid_node_type_label(value: Any) -> bool:
     """True iff ``value`` is a syntactically legal node-type label.
 
     A legal label is a non-empty string of letters, digits, and
-    underscores, starting with a letter or underscore -- the same shape
-    ``Neo4jStore._label`` already enforces before interpolating a label
-    into Cypher. ``lookup_node_type()`` (#162, codex review round 2) uses
+    underscores, starting with a letter or underscore.
+    ``lookup_node_type()`` (#162, codex review round 2) uses
     this to catch a truthy-but-malformed stored ``node_type`` (an int, or
     a string containing spaces or punctuation) before it reaches a caller
     that trusts the declared ``str | None`` contract -- such a value is a
@@ -87,10 +81,6 @@ def is_valid_node_type_label(value: Any) -> bool:
     receipt.
     """
     return isinstance(value, str) and bool(_NODE_TYPE_LABEL_RE.fullmatch(value))
-
-
-class GraphQueryWriteRejected(GraphWriteUnavailable):
-    """An arbitrary query was not proven read-only."""
 
 
 class GraphMigrationFixtureOnlyError(RuntimeError):

@@ -1125,7 +1125,7 @@ class TestEdgeCases:
         assert doc["properties"]["emoji"] == "🐙"
 
     def test_node_id_with_special_chars(self, store):
-        """node_id containing '::' (LocalDocStore composite key separator) is OK."""
+        """node_id containing '::' is OK."""
         store.upsert_node_doc("s1", "T", "space::node::extra", {"ok": True})
         doc = store.get_node_doc("s1", "space::node::extra")
         assert doc is not None

@@ -375,7 +375,7 @@ def test_worker_marks_a_budget_cut_window_as_partial_coverage(sql_store, monkeyp
 
 
 class _LegacyStore:
-    """No native fingerprint and no budget method (the MongoStore shape)."""
+    """No native fingerprint and no budget method."""
 
     available = True
 

@@ -1,47 +1,19 @@
-"""
-Stage 5 (B1/B2) unified-behavior contract tests — EXPECTED RED until the
-E-agents implement the new contracts. Do not xfail these: a genuine failure
-here is the proof the old per-backend divergence still exists; the E-agents
-turn each assertion green by editing the corresponding store.
+"""Contract tests that both graph backends share.
 
-B1 find_path(from_id, to_id, max_depth) unifies to: "max_depth = maximum
-number of HOPS, out-edges only" (this is KuzuGraphStore's existing
-semantics — kuzu_graph_store.py:375 already checks
-``len(path) >= max_depth``, and its BFS only follows ``-[e]->``).
-Divergence being closed:
-  - local_graph_store.py:393 / pg_graph_store.py:526 check
-    ``len(path) >= max_depth * 2`` -- i.e. they allow up to 2x the named
-    depth in hops.
-  - neo4j_store.py:347-349 uses ``shortestPath((a)-[*1..max_depth]-(b))``
-    with NO arrow before ``(b)`` -- an undirected pattern -- while the other
-    three backends only ever follow outgoing edges.
+B1 ``find_path(from_id, to_id, max_depth)``: ``max_depth`` is the maximum number
+of hops, and the search follows outgoing edges only.
 
-B2 delete_node(node_type, node_id) -> bool unifies to: "True iff the node
-itself was deleted" (this is Neo4jStore's existing semantics --
-neo4j_store.py:177-185 returns ``count(n) > 0`` from a DETACH DELETE).
-Divergence being closed:
-  - local_graph_store.py / pg_graph_store.py return the *edge*-delete
-    rowcount (a reused-cursor-rowcount accident), so a node with zero
-    incident edges deletes silently but returns False -- see
-    pg_graph_store.py's "QUIRK PRESERVED ON PURPOSE" docstring.
-  - kuzu_graph_store.py:162-172 returns True unconditionally whenever no
-    exception was raised, even when the node never existed (a Cypher
-    DETACH DELETE on zero matches is not an error).
+B2 ``delete_node(node_type, node_id) -> bool``: True only when the node itself was
+deleted. The number of deleted edges does not change the answer.
 """
 
 from __future__ import annotations
 
 import os
 import uuid
-from unittest.mock import MagicMock, patch
 
 import pytest
 
-from opencrab.common.graph_identity import (
-    GraphReadCapabilityUnavailable,
-    GraphWriteCapabilityUnavailable,
-)
-from opencrab.stores.kuzu_graph_store import KuzuUnavailableGraphStore
 from opencrab.stores.local_graph_store import LocalGraphStore
 
 PG_URL = os.environ.get("OPENCRAB_PG_TEST_URL")
@@ -87,28 +59,6 @@ def pg_store(pg_engine):
     yield store
     with pg_engine.begin() as conn:
         conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-
-
-@pytest.fixture
-def kuzu_store():
-    return KuzuUnavailableGraphStore()
-
-
-def _make_neo4j_store():
-    """Build a Neo4jStore whose ``_connect`` succeeds against a mocked driver
-    (same pattern as tests/test_neo4j_helpers.py -- no live Neo4j needed)."""
-    from opencrab.stores.neo4j_store import Neo4jStore
-
-    mock_session = MagicMock(name="session")
-    mock_driver = MagicMock(name="driver")
-    mock_driver.session.return_value.__enter__.return_value = mock_session
-    mock_driver.session.return_value.__exit__.return_value = False
-    mock_session.execute_write.side_effect = lambda callback: callback(mock_session)
-
-    with patch("neo4j.GraphDatabase") as mock_gdb:
-        mock_gdb.driver.return_value = mock_driver
-        store = Neo4jStore("bolt://mock:7687", "neo4j", "pw")
-    return store, mock_session
 
 
 def _make_chain(store, length: int, prefix: str = "n") -> None:
@@ -189,54 +139,6 @@ class TestFindPathPg:
         assert pg_store.find_path("n0", "does_not_exist", max_depth=4) == []
 
 
-class TestFindPathKuzu:
-    """An unqualified Kùzu backend rejects graph reads before any access."""
-
-    def test_path_of_exactly_max_depth_hops_is_found(self, kuzu_store):
-        with pytest.raises(GraphReadCapabilityUnavailable):
-            kuzu_store.find_path("n0", "n4", max_depth=4)
-
-    def test_path_requiring_max_depth_plus_one_hops_not_found(self, kuzu_store):
-        with pytest.raises(GraphReadCapabilityUnavailable):
-            kuzu_store.find_path("n0", "n5", max_depth=4)
-
-    def test_no_path(self, kuzu_store):
-        with pytest.raises(GraphReadCapabilityUnavailable):
-            kuzu_store.find_path("a", "b", max_depth=4)
-
-    def test_unknown_src_or_dst_returns_empty(self, kuzu_store):
-        with pytest.raises(GraphReadCapabilityUnavailable):
-            kuzu_store.find_path("does_not_exist", "n2", max_depth=4)
-
-
-class TestFindPathNeo4j:
-    def test_cypher_pattern_is_directed_not_undirected(self):
-        """RED today: neo4j_store.py builds an undirected shortestPath
-        pattern (``-[*1..N]-(b)``, no arrow). The unified out-edges-only
-        contract requires a directed pattern (``-[*1..N]->(b)``)."""
-        store, mock_session = _make_neo4j_store()
-        mock_session.run.return_value.single.return_value = None
-
-        store.find_path("a", "b", max_depth=4)
-
-        cypher = mock_session.run.call_args[0][0]
-        assert "]->(b" in cypher, f"expected a directed pattern, got: {cypher!r}"
-
-    def test_max_depth_is_hop_bound_in_cypher(self):
-        store, mock_session = _make_neo4j_store()
-        mock_session.run.return_value.single.return_value = None
-
-        store.find_path("a", "b", max_depth=3)
-
-        cypher = mock_session.run.call_args[0][0]
-        assert "*1..3" in cypher
-
-    def test_no_record_returns_empty(self):
-        store, mock_session = _make_neo4j_store()
-        mock_session.run.return_value.single.return_value = None
-        assert store.find_path("a", "b") == []
-
-
 # ---------------------------------------------------------------------------
 # B2 -- delete_node: True iff the node itself was deleted
 # ---------------------------------------------------------------------------
@@ -280,28 +182,10 @@ class TestDeleteNodePg:
         assert pg_store.get_node("Item", "lonely") is None
 
 
-class TestDeleteNodeKuzu:
-    def test_node_with_edges_deleted_true(self, kuzu_store):
-        with pytest.raises(GraphWriteCapabilityUnavailable):
-            kuzu_store.delete_node("Item", "a")
-
-    def test_node_with_zero_edges_deleted_true(self, kuzu_store):
-        with pytest.raises(GraphWriteCapabilityUnavailable):
-            kuzu_store.delete_node("Item", "lonely")
-
-    def test_nonexistent_node_false(self, kuzu_store):
-        with pytest.raises(GraphWriteCapabilityUnavailable):
-            kuzu_store.delete_node("Item", "never_existed")
-
-
 class TestDeleteNodeTypeMismatch:
     """delete_node(node_type, node_id) must match on the (node_type, node_id)
     PAIR, not node_id alone — a wrong node_type must be a no-op (return
-    False, node stays). local/pg/neo4j already do this (WHERE .../Cypher
-    label checks both); kuzu_graph_store.py's Cypher now also matches both
-    (``MATCH (n:OntologyNode {node_id: $id, node_type: $nt}) DETACH DELETE n``)
-    — fixed in Stage 6b F4 (was previously node_id-only, so a wrong node_type
-    still deleted the node)."""
+    False, node stays)."""
 
     def test_local_wrong_type_is_noop(self, local_store):
         local_store.upsert_node("Item", "a", {})
@@ -313,21 +197,3 @@ class TestDeleteNodeTypeMismatch:
         pg_store.upsert_node("Item", "a", {})
         assert pg_store.delete_node("WrongType", "a") is False
         assert pg_store.get_node_by_id("a") is not None
-
-    def test_kuzu_wrong_type_is_noop(self, kuzu_store):
-        with pytest.raises(GraphWriteCapabilityUnavailable):
-            kuzu_store.delete_node("WrongType", "a")
-
-
-class TestDeleteNodeNeo4j:
-    """Neo4j is already the reference semantics for B2 -- pin, not RED."""
-
-    def test_node_with_edges_deleted_true(self):
-        store, mock_session = _make_neo4j_store()
-        mock_session.run.return_value.single.return_value = {"cnt": 1}
-        assert store.delete_node("Item", "a") is True
-
-    def test_nonexistent_node_false(self):
-        store, mock_session = _make_neo4j_store()
-        mock_session.run.return_value.single.return_value = {"cnt": 0}
-        assert store.delete_node("Item", "missing") is False

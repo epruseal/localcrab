@@ -6,10 +6,7 @@ nodes/edges, one high-degree hub, three packs) into both backends and asserts
 their query methods return equivalent results.
 
 ORDERING NOTE: neither SQLite nor PostgreSQL guarantee row order for
-"WHERE from_id=? LIMIT n" without an ORDER BY — this is a pre-existing,
-documented divergence in LocalGraphStore itself (see its find_neighbors()
-docstring: Neo4j vs SQLite Jaccard ~96.5% when a LIMIT truncates a hub's
-edge list). So: queries that return *complete* (untruncated) result sets are
+"WHERE from_id=? LIMIT n" without an ORDER BY. So: queries that return *complete* (untruncated) result sets are
 compared as sorted sets/lists (exact equality); the one query that
 deliberately exercises the hub fan-out cap (find_neighbors on the hub with
 the default limit) is compared structurally (bounded size, valid members, no
@@ -208,11 +205,6 @@ class TestGraphParity:
         pg_packs = sorted(pg.list_packs(), key=lambda r: r["pack_id"])
         assert local_packs == pg_packs
         assert {p["pack_id"] for p in local_packs} == set(PACKS)
-
-    def test_run_cypher_noop(self, graph_pair):
-        local, pg = graph_pair
-        assert local.run_cypher("MATCH (n) RETURN n") == []
-        assert pg.run_cypher("MATCH (n) RETURN n") == []
 
     @pytest.mark.parametrize("depth", [1, 2, 3])
     @pytest.mark.parametrize(

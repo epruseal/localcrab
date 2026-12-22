@@ -5,7 +5,7 @@ example ontology based on a fictional data analytics platform.
 Run with:
     python scripts/seed_ontology.py
 
-Requires all services to be running (docker-compose up -d).
+STORAGE_MODE selects the stores. The pg mode needs a running PostgreSQL server.
 """
 
 from __future__ import annotations
@@ -209,41 +209,35 @@ def seed(pack_id: str | None = None) -> None:
     # anywhere below must not leave it open with nothing to close it. This is
     # a short-lived script and process exit would eventually reclaim the lock,
     # but relying on that is exactly the gap this issue closes elsewhere.
-    neo4j = chroma = mongo = sql = None
+    graph = vector = docs = sql = None
     try:
-        neo4j = make_graph_store(cfg)
-        chroma = make_vector_store(cfg)
-        mongo = make_doc_store(cfg)
+        graph = make_graph_store(cfg)
+        vector = make_vector_store(cfg)
+        docs = make_doc_store(cfg)
         sql = make_sql_store(cfg)
 
         # Print store status
         store_table = Table(title="Store Status", show_header=True)
         store_table.add_column("Store")
         store_table.add_column("Status")
-        for name, store in [("Neo4j", neo4j), ("ChromaDB", chroma), ("MongoDB", mongo), ("PostgreSQL", sql)]:
+        for name, store in [("Graph", graph), ("Vectors", vector), ("Documents", docs), ("SQL", sql)]:
             status = "[green]CONNECTED[/green]" if store.available else "[red]UNAVAILABLE[/red]"
             store_table.add_row(name, status)
         console.print(store_table)
 
-        if not any([neo4j.available, chroma.available, mongo.available, sql.available]):
-            console.print("\n[red]All stores unavailable. Start services with: docker-compose up -d[/red]")
+        if not any([graph.available, vector.available, docs.available, sql.available]):
+            console.print("\n[red]All stores unavailable. Check STORAGE_MODE and the store settings.[/red]")
             return
 
-        builder = OntologyBuilder(neo4j, mongo, sql)
-        rebac = ReBACEngine(neo4j, sql)
-        hybrid = HybridQuery(chroma, neo4j)
+        builder = OntologyBuilder(graph, docs, sql)
+        rebac = ReBACEngine(graph, sql)
+        hybrid = HybridQuery(vector, graph)
 
         # #148: builder.add_node/add_edge now require a bound principal + pack_id.
         # This script is a standalone entry point, so bind the local user here
         # (same as opencrab.cli's write paths) rather than assume one is already bound.
         principal = require_local_principal()
         target_pack_id = resolve_write_pack(sql, principal, pack_id)
-
-        # Ensure constraints
-        if neo4j.available:
-            with write_lock(cfg.local_data_dir):
-                neo4j.ensure_constraints()
-            console.print("[dim]Neo4j constraints ensured.[/dim]")
 
         # --- Seed nodes ---
         console.print(f"\n[bold]Seeding {len(NODES)} nodes...[/bold]")
@@ -311,7 +305,7 @@ def seed(pack_id: str | None = None) -> None:
             except Exception as exc:
                 console.print(f"  [red]Policy seed failed: {exc}[/red]")
         else:
-            console.print("  [yellow]PostgreSQL unavailable, skipping ReBAC seed.[/yellow]")
+            console.print("  [yellow]SQL store unavailable, skipping ReBAC seed.[/yellow]")
 
         # --- Ingest text documents ---
         console.print(f"\n[bold]Ingesting {len(INGEST_TEXTS)} text documents...[/bold]")
@@ -320,8 +314,8 @@ def seed(pack_id: str | None = None) -> None:
             try:
                 with write_lock(cfg.local_data_dir):
                     hybrid.ingest(text=text, source_id=source_id, metadata=meta)
-                    if mongo.available:
-                        mongo.upsert_source(source_id, text, meta)
+                    if docs.available:
+                        docs.upsert_source(source_id, text, meta)
                 ingest_ok += 1
                 console.print(f"  [green]OK[/green] {source_id} ({len(text)} chars)")
             except Exception as exc:
@@ -333,28 +327,28 @@ def seed(pack_id: str | None = None) -> None:
         console.print("\n[bold green]Seed complete![/bold green]")
         if sql.available:
             counts = sql.table_counts()
-            summary = Table(title="PostgreSQL Table Counts")
+            summary = Table(title="SQL Table Counts")
             summary.add_column("Table")
             summary.add_column("Rows", justify="right")
             for table, count in counts.items():
                 summary.add_row(table, str(count))
             console.print(summary)
 
-        if mongo.available:
-            mongo_counts = mongo.collection_stats()
+        if docs.available:
+            doc_counts = docs.collection_stats()
             console.print(
-                f"\n[bold]MongoDB:[/bold] "
-                f"nodes={mongo_counts.get('nodes', 0)}, "
-                f"sources={mongo_counts.get('sources', 0)}, "
-                f"audit_log={mongo_counts.get('audit_log', 0)}"
+                f"\n[bold]Documents:[/bold] "
+                f"nodes={doc_counts.get('nodes', 0)}, "
+                f"sources={doc_counts.get('sources', 0)}, "
+                f"audit_log={doc_counts.get('audit_log', 0)}"
             )
 
-        if neo4j.available:
-            total_nodes = neo4j.count_nodes()
-            console.print(f"[bold]Neo4j:[/bold] {total_nodes} nodes")
+        if graph.available:
+            total_nodes = graph.count_nodes()
+            console.print(f"[bold]Graph:[/bold] {total_nodes} nodes")
 
-        if chroma.available:
-            console.print(f"[bold]ChromaDB:[/bold] {chroma.count()} vectors")
+        if vector.available:
+            console.print(f"[bold]Vectors:[/bold] {vector.count()} vectors")
 
         console.print(
             "\n[dim]Run 'opencrab query \"system performance\"' to test the ontology.[/dim]"
@@ -363,9 +357,9 @@ def seed(pack_id: str | None = None) -> None:
         from opencrab.locking import close_quietly
 
         for _store, _what in (
-            (chroma, "vector store"),
-            (mongo, "doc store"),
-            (neo4j, "graph store"),
+            (vector, "vector store"),
+            (docs, "doc store"),
+            (graph, "graph store"),
             (sql, "sql store"),
         ):
             close_quietly(_store, _what)
