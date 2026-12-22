@@ -358,6 +358,57 @@ def test_an_ingest_past_the_deadline_is_named_rolled_back_and_resumable(serve, e
     assert _tables_with(single, "source-1")
 
 
+# The first query builds the ANN cache and stops between two parts of its row file (#956).
+_HELD_ANN_FILE = """
+import os, pathlib, sys, time
+from opencrab.stores import _ann_rows, sqlite_vec_store
+
+sqlite_vec_store._PACK_KNN_MAX = 0
+sqlite_vec_store.SqliteVecStore._ANN_FILE_MIN_ROWS = 1
+real = _ann_rows.AnnFileWriter.append
+
+def held(self, *args):
+    out = real(self, *args)
+    pathlib.Path("inside-ann-file").touch()
+    time.sleep(float(os.environ["TEST_HELD_SECONDS"]))
+    return out
+
+_ann_rows.AnnFileWriter.append = held
+from opencrab.cli import main
+main(sys.argv[1:])
+"""
+
+
+@pytest.mark.parametrize("held", ["2", "600"], ids=["ends_in_time", "past_the_deadline"])
+def test_sigterm_while_the_first_query_writes_the_ann_row_file(serve, tmp_path, held):
+    """#956: the file is part of the query call, so the call deadline covers it. A cut call leaves no
+    file under the published name, and the next server answers."""
+    options = {"VECTOR_ANN": "binary", "TEST_HELD_SECONDS": held, "MCP_HTTP_SHUTDOWN_TIMEOUT": "10"}
+    question = {
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "ontology_query", "arguments": {"question": "text 0"}},
+    }
+    server = serve(entry=("-c", _HELD_ANN_FILE), **options)
+    assert server.post(_node(0))[0] == 200
+    answer = server.post_later(question)
+    server.until((tmp_path / "inside-ann-file").exists, "row file write")
+    server.stop()
+
+    names = [p.name for p in server.data.iterdir() if ".anncache" in p.name]
+    if held == "2":
+        assert answer.get("status") == 200 and "isError" not in answer["body"]["result"], answer
+        assert "doc-0" in json.dumps(answer["body"])
+        assert _CLOSED in server.text()
+        assert len(names) == 1 and names[0].endswith(".anncache"), names
+    else:
+        assert "status" not in answer, answer
+        assert len(names) == 1 and ".anncache.tmp-" in names[0], names
+    again = serve(server.data, server.secret, entry=("-c", _HELD_ANN_FILE), **{**options, "TEST_HELD_SECONDS": "0"})
+    status, body = again.post(question)
+    assert status == 200 and "doc-0" in json.dumps(body), body
+    assert ("code=ann_cache_loaded" in again.text()) == (held == "2")
+
+
 def test_sigterm_ends_a_server_whose_startup_waits_for_write_lock(serve, tmp_path):
     data, secret = _five_files(tmp_path)
     with (data / "write.lock").open("rb") as holder:

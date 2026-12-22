@@ -28,7 +28,8 @@ def test_session_default_is_the_forced_session_temp_dir():
     is the check that actually catches a shell that pre-exported LOCAL_DATA_DIR
     to a real (e.g. production) path: only an exact match to the value
     conftest.py itself created proves the override, not a passthrough, won."""
-    import conftest
+    # ``import conftest``는 같은 파일을 다른 이름으로 다시 실행해 LOCAL_DATA_DIR을 새 경로로 바꾼다.
+    from tests import conftest
 
     forced = Path(os.environ["LOCAL_DATA_DIR"]).resolve()
     assert forced == Path(conftest._TEST_DATA_DIR).resolve()

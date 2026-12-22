@@ -393,24 +393,10 @@ def test_apply_promotion_package_holds_write_lock_across_live_write(tmp_path, mo
     builder, auth, config, pack.ownership)의 속성을 패치해야 실제로 적용
     된다.
 
-    ``crabharness`` 는 opencrab 과 별개 배포 패키지라 이 테스트 스위트의
-    conftest 가 그 임포트 경로를 마련해 두지 않는다 -- 저장소 루트가 이미
-    ``sys.path`` 에 있으면 바깥쪽 ``crabharness/`` (프로젝트 디렉터리, 실제
-    패키지는 그 밑의 ``crabharness/crabharness/``)가 __init__.py 없는
-    네임스페이스 패키지로 잡혀버려 ``crabharness.apply`` 를 못 찾는다. 먼저
-    캐시된 ``crabharness`` 계열 모듈을 지우고 프로젝트 디렉터리를 앞쪽에
-    넣어야 진짜 패키지가 잡힌다.
+    ``crabharness`` 는 opencrab 과 별개 배포 패키지다. 그 임포트 경로는
+    ``tests/conftest.py`` 가 마련한다.
     """
     import json
-    import sys
-    from pathlib import Path as _Path
-
-    for _name in list(sys.modules):
-        if _name == "crabharness" or _name.startswith("crabharness."):
-            del sys.modules[_name]
-    _crabharness_dir = str(_Path(__file__).resolve().parent.parent / "crabharness")
-    if _crabharness_dir not in sys.path:
-        sys.path.insert(0, _crabharness_dir)
 
     from crabharness.apply import apply_promotion_package
 
@@ -434,6 +420,8 @@ def test_apply_promotion_package_holds_write_lock_across_live_write(tmp_path, mo
         local_data_dir = str(tmp_path)
         # B11: 적용 함수가 단일 모드 여부를 읽는다. 실제 Settings의 기본값과 같다.
         single_sqlite_file = ""
+        # 잠금 획득이 대기 시간을 읽는다(#683). 실제 Settings의 기본값과 같다.
+        write_lock_timeout = config_mod.Settings.model_fields["write_lock_timeout"].default
 
     def fake_make_graph_store(settings):
         # 별도 스레드에서 같은 디렉터리 write.lock 을 즉시(0.05s 타임아웃)

@@ -251,6 +251,15 @@ def test_t22_sidecars_are_moved_not_replayed(tmp_path, monkeypatch, variant):
     assert any(n.startswith(expected) for n in names), names
 
 
+def _assert_children_import_this_checkout() -> None:
+    """하위 프로세스가 어디에서 시작해도 시험 대상 체크아웃의 opencrab을 import한다(#701)."""
+    probe = subprocess.run(
+        [sys.executable, "-c", "import opencrab; print(opencrab.__file__)"], capture_output=True, text=True,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert Path(probe.stdout.strip()).resolve() == Path(__file__).resolve().parents[1] / "opencrab" / "__init__.py"
+
+
 _HOLD_CODE = (
     "import sys\n"
     "from opencrab.config import Settings\n"
@@ -266,6 +275,7 @@ _HOLD_CODE = (
 
 def test_t23_busy_lifetime_lock_refuses_apply(tmp_path, monkeypatch):
     """T23: 하위 프로세스가 hold_single_file을 쥔 동안 --apply가 rc 1로 거부된다. 해제 뒤에는 성공한다."""
+    _assert_children_import_this_checkout()
     built, settings = _world(tmp_path, monkeypatch)
     set_dir = _make_set(built, tmp_path)
     _add_rows(built.root)
@@ -753,6 +763,8 @@ def test_t39_post_check_reports_integrity_failure(tmp_path, monkeypatch):
 def test_t40_module_entry_point_subprocess(tmp_path, monkeypatch):
     """T40: python -m opencrab.stores.single_restore를 하위 프로세스로 부른다(dry-run, 잠금 거부, 적용)."""
     from tests.test_factory_single_file import _single_env
+
+    _assert_children_import_this_checkout()
 
     built, _settings = _world(tmp_path, monkeypatch)
     _single_env(monkeypatch, built.root)

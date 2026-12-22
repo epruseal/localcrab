@@ -375,6 +375,7 @@ deny 를 돌려주고 예외를 전파하지 않는다. 조회가 성공하고 �
   graph.db-shm      # 공유 메모리 파일 (재구축 가능한 임시 파일이라 마찬가지로 복사하지 않는다)
   doc_store.db      # LocalSQLDocStore (SQLite)
   vectors.db        # SqliteVecStore 기본 벡터 스토어 (SQLite)
+  *.anncache        # 벡터 DB에서 만든 ANN 행 파일 (#956. 지우면 다시 만든다. 백업 대상에서 제외)
   chroma/           # 2.0.0 전의 Chroma 벡터(있으면). 서비스는 읽지 않는다
   docs/             # 2.0.0 전의 JSON 문서 파일(있으면). 서비스는 읽지 않는다
   opencrab.db       # SQLStore (SQLite) — ontology_nodes/edges, impact_records,
