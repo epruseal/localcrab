@@ -1133,7 +1133,7 @@ class TestNodeEdgeWriteHTTP:
         assert body["to"] == {"space": "resource", "id": "p1"}
         # §1.3 수렴: HTTP edge 도 역할 기반 키(graph/sql/docs). docs 는 audit 표식.
         assert set(body["stores"].keys()) == {"graph", "sql", "docs"}
-        assert body["stores"]["graph"] in {"ok", "no match"}
+        assert body["stores"]["graph"] == "ok"
         assert body["stores"]["sql"] == "ok"
         assert body["stores"]["docs"] == "audited"
         # §1.6 수렴: edge 응답에도 receipt.

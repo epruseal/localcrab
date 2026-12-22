@@ -72,6 +72,7 @@ from time import monotonic
 from typing import Any
 
 from opencrab.locking import lock_data_dir
+from opencrab.observability import db_errors
 
 from ._registry import _REGISTRY, build_tools
 from ._registry import AccessTier as AccessTier
@@ -252,13 +253,16 @@ _context_init_lock = threading.RLock()
 _context_init_owner: threading.Thread | None = None
 
 
-def _close_all(stores: list[Any]) -> None:
+def _close_all(stores: list[Any]) -> bool:
     """Close every store that was built, newest first, swallowing close errors.
 
-    Used only on the initialisation failure path: the caller is already
-    unwinding an exception that describes what actually went wrong, so a
-    secondary failure while tidying up must not replace it.
+    Used on the initialisation failure path and by ``close_context``. On the
+    failure path the caller is already unwinding an exception that describes
+    what actually went wrong, so a secondary failure while tidying up must not
+    replace it. Returns False when a ``close()`` raised. The log gets
+    ``safe_error_text`` only: driver text can carry a path or a value.
     """
+    clean = True
     for store in reversed(stores):
         close = getattr(store, "close", None)
         if not callable(close):
@@ -266,8 +270,48 @@ def _close_all(stores: list[Any]) -> None:
         try:
             close()
         except Exception as exc:  # noqa: BLE001
+            clean = False
             logger.warning("Failed to close %s during context cleanup: %s",
-                           type(store).__name__, exc)
+                           type(store).__name__, db_errors.safe_error_text(exc))
+    return clean
+
+
+# Seconds that ``close_context`` callers give the BM25 worker to end its round.
+CONTEXT_CLOSE_SECONDS = 5.0
+
+
+def close_context(timeout: float) -> bool | None:
+    """Stop the BM25 worker, then close the stores of the MCP context (#590).
+
+    A server calls this when no tool call runs any more. Returns None when no
+    context exists. Returns False when the initialisation lock stays busy or the
+    worker still runs after ``timeout`` seconds (plus the default wait of
+    ``shutdown_bm25``). The stores then stay open: the worker still reads them,
+    and the end of the process releases them. Returns True after every store
+    closed, and False when a close failed. In both cases the context is gone and
+    the next ``_get_context()`` call builds a new one.
+    """
+    global _context
+    if not _context_init_lock.acquire(timeout=timeout):
+        logger.warning("MCP context cleanup: the initialisation lock is busy; stores stay open")
+        return False
+    try:
+        ctx = _context
+        if not ctx:
+            return None
+        hybrid = ctx.get("hybrid")
+        if hybrid is not None and not hybrid.stop_bm25_worker(timeout):
+            logger.warning("MCP context cleanup: the BM25 rebuild worker still runs; stores stay open")
+            return False
+        _context = {}
+        stores = [ctx.get(name) for name in ("neo4j", "chroma", "mongo", "sql")]
+        # pg and docker modes share one SQL store with billing.
+        billing_sql = getattr(ctx.get("billing"), "_sql", None)
+        if billing_sql is not stores[-1]:
+            stores.append(billing_sql)
+        return _close_all(stores)
+    finally:
+        _context_init_lock.release()
 
 
 def _get_context() -> dict[str, Any]:

@@ -824,6 +824,28 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 **비율 핀**(삭제 후보 비율 초과 시 중단)은 성격이 다르다 — 그것들은 "입력 자체가 수상하다"를
 보는 것이고 그대로 남아 있다.
 
+### 7. 끊긴 팩 생성은 이어서 끝내거나 지운다 (#939)
+
+`pack_create`와 `pack_ingest(create_if_missing=true)`는 예약(`creating`), 앵커, 내용, `ready` 순서로 쓴다. 내용 쓰기의 인가는 `write_gate.authorize_create_load`가 한다. 이 통로는 소유자의 `creating` 행 가운데 `pack_fork`가 예약하지 않은 것만 연다. 내용 적재 중에 프로세스가 끝나면 앞 항목만 있는 팩이 `creating`으로 남는다. 읽기는 `ready`만 보므로 이 팩은 완성된 팩처럼 읽히지 않는다.
+
+**이어서 끝내기.** 단일 SQLite 파일과 다섯 파일에서만 된다. 등록부가 `write.lock`과 같은 데이터 디렉터리에 있어, 잠금을 쥔 동안 도는 다른 생성이 없음을 알 수 있다. PostgreSQL은 데이터 디렉터리가 다른 프로세스들이 함께 쓸 수 있어 이것을 알 수 없다. 그래서 끊긴 팩을 잇지 않는다(#947). 소유자가 같은 요청을 다시 보낸다. 조건과 응답은 `docs/mcp-protocol-compat.md`의 "pack_create의 일부 저장과 끊긴 생성"이 정한다. 저장된 노드와 엣지는 id로만 대조하고, 원문은 내용까지 대조한다. 같은 id의 노드나 엣지에 다른 속성을 보내면 저장된 값이 남고, 그 항목은 식별 충돌로 `node_errors`나 `edge_errors`에 나온다.
+
+**지우기.** 소유자로 바인딩한 운영자가 `delete_pack`을 부른다. 지원 단일 SQLite와 판본을 설치한 PostgreSQL은 등록 행까지 지운다. 다섯 파일과 판본 미설치 PostgreSQL은 내용만 지우고 `creating` 행을 남긴다. 다섯 파일에서는 그 뒤 같은 요청이 남은 행을 이어서 쓴다. PostgreSQL에서는 지운 뒤에 `pack_create`로 다시 보낸다. 행이 남은 id는 다시 쓰지 못하므로 다른 id의 새 팩이 된다. 지우기 전에 다시 보내면 앞 팩에 저장된 노드와 식별 충돌이 난다. 지울 팩은 `packs repair-registry`의 dry-run 결과에서 찾는다. 삭제가 도중에 멈춰 저널이나 pending 기록이 남은 팩은 이어지지 않는다. 먼저 6절대로 삭제를 끝낸다.
+
+**회수.** `packs repair-registry --apply`는 오래된 `creating` 행을 `partial`로 내린다. `partial` 행은 이어지지 않는다. 지우거나, 운영자가 내용을 확인하고 `--promote`로 올린 뒤 소유자가 `pack_ingest`로 내용을 다시 보낸다.
+
+- 같은 데이터 디렉터리의 생성은 배치 전체의 `write.lock`을 쥐므로 회수가 기다린다. 오래 걸리는 정상 생성을 강등하지 않는다.
+- 여러 호스트가 한 PostgreSQL을 쓰면 이 잠금이 닿지 않는다. `--older-than`을 가장 긴 생성보다 크게 둔다. 강등된 생성은 실패 응답을 받고 팩은 공개되지 않는다.
+- 삭제 저널도 삭제를 시작한 호스트의 데이터 디렉터리에만 있다(판본 미설치 PostgreSQL). 멈춘 삭제는 그 호스트에서 먼저 끝낸다. 그 전에 다른 호스트에서 `ready` 팩에 `pack_ingest`로 쓰면, 나중에 `delete_pack(resume=True)`가 새 내용까지 지운다(#947).
+
+**옛 코드로 되돌리기.** #939 이전 코드의 회수는 앵커만 보고 `creating` 행을 `ready`로 올린다. 되돌리기 전에 다음을 한다.
+
+1. 팩 쓰기를 멈춘다.
+2. 그래프 저장소가 열린 상태에서 `packs repair-registry --older-than 0 --apply`를 실행한다.
+3. `SELECT count(*) FROM packs WHERE status = 'creating'`이 0인지 확인한다. 0이 아니면 되돌리지 않는다. 회수 결과의 `reason`이 남은 이유를 알린다(그래프 조회 불가, 해석할 수 없거나 미래인 시각).
+
+재현: `pytest tests/test_issue939_pack_create_incomplete.py -q`.
+
 ## 호출자가 반드시 아는 계약 — `gates/score.py`
 
 ### 청크 본문은 evidence와 claim 및 policy 노드에 붙인다

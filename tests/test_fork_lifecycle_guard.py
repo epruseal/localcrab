@@ -6,9 +6,10 @@ existing lifecycle behaviours are unsound against that ordering because both
 gate on the anchor probe alone, and for a fork the anchor probing PRESENT is
 evidence of nothing but the FIRST write having happened:
 
-- `repair_incomplete_packs`'s stale-`creating` auto-promote branch would
-  flip an in-flight or dead fork's copy straight to `ready`, exposing an
-  incomplete pack to user queries.
+- `repair_incomplete_packs` used to promote a stale `creating` row whose
+  anchor is present. That would flip an in-flight or dead fork's copy
+  straight to `ready`, exposing an incomplete pack to user queries. #939
+  removed that promotion for all rows.
 - `promote_partial_pack` (and `repair_incomplete_packs`'s own `--promote`
   planning branch) would let an operator manually promote a `partial` fork
   remnant for the same reason -- the anchor is there either way.
@@ -20,9 +21,9 @@ which branch runs, it does not `continue` past the row); a forked `partial`
 row is refused by both `promote_partial_pack` directly and by
 `repair_incomplete_packs`'s `--promote` planning branch (in BOTH `apply`
 modes, so the dry-run's plan and what `--apply` would actually do never
-diverge); and a `pack_create`-style row (no `forked_from`) is unaffected by
-any of this -- the ordinary promote/demote paths still apply to it exactly
-as `tests/test_pack_repair_registry.py` already pins.
+diverge); and a `pack_create`-style row (no `forked_from`) keeps its own
+rule: it demotes only when the graph store answered, exactly as
+`tests/test_pack_repair_registry.py` already pins.
 
 Fixture style follows ``tests/test_packs_lifecycle_registry.py`` (in-memory
 SQLite ``SQLStore``, ``create_user`` for owner ids) and
@@ -89,14 +90,17 @@ class FakeGraph:
     """Minimal ``get_node`` double -- same slot contract as
     ``tests/test_pack_repair_registry.py``'s ``FakeGraph``. ``present_ids``
     are node ids (``anchor_node_id(pack_id)`` results) that answer PRESENT;
-    everything else answers absent (``None``)."""
+    everything else answers absent (``None``), and ``raise_ids`` raise."""
 
     available = True
 
-    def __init__(self, *, present_ids=()):
+    def __init__(self, *, present_ids=(), raise_ids=()):
         self._present = set(present_ids)
+        self._raise = set(raise_ids)
 
     def get_node(self, node_type, node_id):  # noqa: ARG002
+        if node_id in self._raise:
+            raise RuntimeError("simulated graph store failure")
         if node_id in self._present:
             assert node_id.startswith("dataset:")
             return {"pack_id": node_id[len("dataset:") :]}
@@ -162,21 +166,19 @@ class TestForkedCreatingDemotesRegardlessOfProbe:
         assert result["counts"]["rows_examined"] >= 1
         assert result["counts"]["demoted"] >= 1
 
-    def test_aged_plain_creating_without_forked_from_still_promotes(self, sql, alice):
-        """Control / no-regression: a `pack_create`-style row (no
-        `forked_from`) with a present anchor must still auto-promote exactly
-        as before -- this guard is scoped to forked rows only, not a change
-        to `pack_create`'s own recovery path."""
-        pid = begin_pack_creation(sql, alice, "plain-create")
+    @pytest.mark.parametrize(("forked_from", "action"), [
+        ("src-pack", "demote"), (None, "skipped (unverifiable)"),
+    ])
+    def test_only_a_forked_row_demotes_without_a_graph_answer(self, sql, alice, forked_from, action):
+        """Control: the age-only rule is for forked rows. A `pack_create`-style
+        row waits until the graph store can answer."""
+        pid = begin_pack_creation(sql, alice, "no-answer", forked_from=forked_from)
         _stale(sql, pid)
-        graph = FakeGraph(present_ids={anchor_node_id(pid)})
+        graph = FakeGraph(raise_ids={anchor_node_id(pid)})
 
         result = repair_incomplete_packs(sql, graph, FakeDocs(), FakeVector(), apply=True)
 
-        row = _row_for(result, pid)
-        assert row["action"] == "promote"
-        assert row["applied"] is True
-        assert get_pack(sql, pid)["status"] == PACK_STATUS_READY
+        assert _row_for(result, pid)["action"] == action
 
 
 # ---------------------------------------------------------------------------

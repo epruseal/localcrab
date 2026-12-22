@@ -37,6 +37,7 @@ from opencrab.pack.write_gate import (
     NODE_STAMPED,
     IdentityWriteRejectedError,
     authorize,
+    authorize_create_load,
     authorize_fork_copy,
     edge_identity_conflict,
     identity_reject_message,
@@ -168,6 +169,7 @@ class OntologyBuilder:
         origin: str = "client",
         pack_anchor: bool = False,
         fork_copy: bool = False,
+        create_load: bool = False,
         write_vector: bool = True,
         _allow_ready_anchor: bool = False,
         _expected_current_digest: str | None = None,
@@ -203,10 +205,9 @@ class OntologyBuilder:
         lifecycle window:
 
         - ``pack_create`` (``opencrab/mcp/tools/pack.py``) -- ``creating``,
-          the anchor write that completes its two-phase creation.
+          the first write of the creation, before the content load (#939).
         - ``fork_pack`` (``opencrab/pack/fork.py``, #201) -- ``creating``
-          too, but FIRST rather than last: a fork lands its anchor before
-          copying content.
+          too, also before it copies the content.
         - ``ensure_anchor`` (``opencrab/pack/lifecycle.py``, #194) --
           ``ready``, rebuilding an anchor an already-published pack lost.
           It is the only caller that sets ``_allow_ready_anchor``.
@@ -232,8 +233,14 @@ class OntologyBuilder:
         unavailable => write nothing" contract -- is unchanged. The only
         intended caller is ``opencrab/pack/fork.py``.
 
-        ``write_vector`` (design v7 §4-C-3), default True, is the third:
-        when False the Chroma leg is skipped entirely and the receipt
+        ``create_load`` (#939) is the same kind of opt-in for the first
+        content load of ``pack_create`` and
+        ``pack_ingest(create_if_missing=True)``. Authorization goes through
+        ``write_gate.authorize_create_load``. The only intended caller is
+        ``_ingest_into_pack`` in ``opencrab/mcp/tools/pack.py``.
+
+        ``write_vector`` (design v7 §4-C-3), default True, is not a gate
+        opt-in: when False the Chroma leg is skipped entirely and the receipt
         records ``"skipped (raw copy)"`` under ``stores["vector"]`` instead
         of attempting a write. It exists because this leg unconditionally
         calls ``upsert_texts`` -- which re-embeds -- and issue #200
@@ -301,6 +308,11 @@ class OntologyBuilder:
         # `stamp` returns a NEW dict -- unlike the pre-#148 code this no longer
         # mutates the caller's properties.
         principal = current_principal()
+        if create_load and (pack_anchor or fork_copy):
+            # Same rule as the pair below: one opening for each call.
+            raise ValueError(
+                "create_load is mutually exclusive with pack_anchor and fork_copy"
+            )
         if pack_anchor and fork_copy:
             # These two opt-ins are mutually exclusive, and the combination
             # only became expressible when #194 and #201 landed in the same
@@ -362,6 +374,8 @@ class OntologyBuilder:
                 authorize(self._sql, principal, pack_id, allowed_statuses=(PACK_STATUS_CREATING,))
         elif fork_copy:
             authorize_fork_copy(self._sql, principal, pack_id)
+        elif create_load:
+            authorize_create_load(self._sql, principal, pack_id)
         else:
             authorize(self._sql, principal, pack_id)
         # 판본 소유 id의 접두사는 판본 쓰기만 쓴다(#808 계약 W-07).
@@ -431,7 +445,8 @@ class OntologyBuilder:
                         shared._uow.requested_pack = pack_id
                     output = self.add_node(
                         space, node_type, node_id, properties, pack_id=pack_id, origin=origin,
-                        pack_anchor=pack_anchor, fork_copy=fork_copy, write_vector=write_vector,
+                        pack_anchor=pack_anchor, fork_copy=fork_copy, create_load=create_load,
+                        write_vector=write_vector,
                         _allow_ready_anchor=_allow_ready_anchor,
                         _expected_current_digest=_expected_current_digest,
                         _atomic_inner=True, _precomputed_vector=prepared,
@@ -712,6 +727,7 @@ class OntologyBuilder:
         pack_id: str,
         origin: str = "client",
         fork_copy: bool = False,
+        create_load: bool = False,
         replace_own: bool = False,
         _atomic_inner: bool = False,
         _loader_write: bool = False,
@@ -749,6 +765,8 @@ class OntologyBuilder:
             (``write_gate.authorize_fork_copy``), same restriction to the
             pack's own fork-reserved ``creating`` window. There is no
             vector leg on an edge, so no ``write_vector`` counterpart here.
+        create_load:
+            See ``add_node``'s ``create_load`` (#939).
         replace_own:
             Opt-in for the pack loader's replay (``origin="server"``, not
             ``fork_copy``). When the edge slot already holds an edge with
@@ -781,7 +799,7 @@ class OntologyBuilder:
         edge_result.raise_if_invalid()
         # 예약 id에서 나가는 엣지는 판본 쓰기만 쓴다. 도착이 예약 id인 엣지는 막지 않는다(#808 계약 9.3절).
         reject_reserved(from_id)
-        if replace_own and (origin != "server" or fork_copy):
+        if replace_own and (origin != "server" or fork_copy or create_load):
             raise ValueError(
                 "replace_own is only for the pack loader's server-origin replay"
             )
@@ -790,8 +808,12 @@ class OntologyBuilder:
 
         # See add_node: gate first, alias normalisation second (#148).
         principal = current_principal()
+        if create_load and fork_copy:
+            raise ValueError("create_load and fork_copy are mutually exclusive")
         if fork_copy:
             authorize_fork_copy(self._sql, principal, pack_id)
+        elif create_load:
+            authorize_create_load(self._sql, principal, pack_id)
         else:
             authorize(self._sql, principal, pack_id)
         props = stamp(
@@ -816,7 +838,7 @@ class OntologyBuilder:
                     output = self.add_edge(
                         from_space, from_id, relation, to_space, to_id, properties,
                         pack_id=pack_id, origin=origin, fork_copy=fork_copy,
-                        replace_own=replace_own, _atomic_inner=True,
+                        create_load=create_load, replace_own=replace_own, _atomic_inner=True,
                         _loader_write=_loader_write,
                     )
                     if not all(store_write_succeeded(output["stores"], key) for key in ("graph", "sql")):
@@ -1261,6 +1283,17 @@ def graph_write_failed(stores: dict[str, Any]) -> bool:
     return not store_write_succeeded(stores, "graph")
 
 
+# #925, #927: OntologyBuilder reports a failed store as a status string and does
+# not raise. A caller that finds graph_write_failed() true sends this fixed text
+# with the store statuses: the two MCP tools in a top-level "error" key, the REST
+# node and edge writes in "detail". The text says "did not confirm": after a
+# commit-then-raise (#495) the row can exist. It never quotes a store status or
+# an exception.
+GRAPH_WRITE_NOT_CONFIRMED = (
+    "the graph store did not confirm this write; see stores.graph for its status"
+)
+
+
 # ---------------------------------------------------------------------------
 # Per-operation required stores (issue #163)
 # ---------------------------------------------------------------------------
@@ -1277,8 +1310,10 @@ def graph_write_failed(stores: dict[str, Any]) -> bool:
 # "graph") and are deliberately NOT routed through here (see #163: "전역 기본
 # 의미는 바꾸지 않는다 — 다른 소비자(과금 등)에 영향이 있다"). The two policies
 # are pinned as equivalent by tests/test_store_receipt_callers.py. graph.py also
-# marks the tool result as a failure with the same gate (#925). Edit this
-# table only together with a decision about those four call sites.
+# marks the tool result as a failure with the same gate (#925), and
+# apps/api/main.py uses it for the status code and the metering of a node or edge
+# write (#927). Edit this table only together with a decision about those five
+# call sites.
 REQUIRED_STORES: dict[str, frozenset[str]] = {
     "node": frozenset({"graph"}),
     "edge": frozenset({"graph"}),

@@ -648,6 +648,9 @@ CLASSIFIED: dict[tuple[str, str], str] = {
     ("opencrab/stores/_node_bm25_cache.py", "self:_cache"): "same as local_sql_doc_store self:_bm25_cache",
     ("opencrab/stores/_sql_graph_base.py", "self:_graph_tx_state"): "transaction state of this thread, no rows",
     ("opencrab/stores/local_graph_store.py", "self:_schema_state"): "schema check result, no rows",
+    ("opencrab/stores/local_graph_store.py", "self:_edge_pack_index_failed"): (
+        "flag of a failed index build, no rows; only the write path reads it, and the index changes the access "
+        "path of a read, not its rows or order (#822)"),
     ("opencrab/versions/coords.py", "global:_zones"): (
         "time zone provider; the response reports its tzdata_version and the window is resolved per call"),
 }

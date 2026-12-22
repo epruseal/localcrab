@@ -316,7 +316,7 @@ opencrab versions plan --pack <팩 id> --input <새 빌드 디렉터리>
 리드 재정은 새 팩 상태를 만들지 말고 기존 상태 값으로 격리할 수 있는지 확인하라고 했다. 코드로 확인한 결과 기존 값으로는 안 된다.
 
 - `packs.status`는 `creating`, `partial`, `ready` 셋이다(`sql_store.py`의 CHECK).
-- 쓰기 인가는 기본이 `ready`만 받는다(`write_gate.authorize`). 넓히는 곳은 팩 앵커와 fork 복사(`creating`, `forked_from` 필요)뿐이다. 그래서 팩을 `ready` 밖에 두면 이관 적재기가 그 팩에 쓰지 못한다.
+- 쓰기 인가는 기본이 `ready`만 받는다(`write_gate.authorize`). 넓히는 곳은 팩 앵커, fork 복사(`creating`, `forked_from` 필요), 생성 호출의 첫 내용 적재(`creating`, `forked_from` 없음, #939)뿐이다. 그래서 팩을 `ready` 밖에 두면 이관 적재기가 그 팩에 쓰지 못한다.
 - `ready`에서 내려가는 경로가 없다. `mark_pack_partial`은 `WHERE status='creating'`이다.
 
 그래서 이 설계는 격리 대신 7.4절의 대상별 원자 전환을 쓴다. 중간 상태가 없으므로 격리가 필요 없다. 전환 실패(주입 실패 포함)는 대상을 전과 바이트로 같은 상태로 둔다(탐침 M3). 마감의 부분 삭제 실패(`load.py`의 삭제 경고 뒤 계속)는 이관 대상의 옛 행에 닿지 않는다. 옛 행은 전환이 이미 지웠기 때문이다.
@@ -457,7 +457,7 @@ v1의 digest는 판본 표만 넣어 개정본 노드 속성의 변화를 놓쳤
 
 - 파일과 덤프 무결성: SQLite는 백업 도구의 `--verify`, 운영 파일은 `PRAGMA integrity_check`. PostgreSQL은 `pg_restore` 성공과 표별 행 수.
 - 원문 FTS(단일 SQLite): 기존 `_source_fts_sqlite.read_only_report(<single.db 경로>)`를 그대로 부르고 `report_consistent`로 판정한다. 원문마다 FTS 행 하나, 고아 행 0, 누락 0, 중복 0이다.
-- 노드 BM25: 지원하는 배치에서 `opencrab packs bm25-index verify`.
+- 노드 BM25: 지원하는 배치에서 `opencrab packs bm25-index verify`가 성공하고, `status`의 상태가 `ready`이고 대기가 0이다.
 - 일반 읽기: 이관하지 않은 행의 표본을 기존 조회로 읽어 결과가 비지 않는지 본다. `python scripts/check_read_endpoints.py <포트> mcp --token-env <변수>`는 빈 결과 목록도 성공으로 받으므로 서비스 응답 확인에만 쓰고 합격 판정에 쓰지 않는다.
 
 판본 표가 없는 배치(설치 전 백업으로 되돌린 경우):
@@ -472,7 +472,7 @@ v1의 digest는 판본 표만 넣어 개정본 노드 속성의 변화를 놓쳤
 - `never_effective` 판본은 검색 대조 대신 아래로 확인한다. 어느 좌표에서도 검색 후보가 아니고(#810 계약 5.2절), 시점 조회가 `ended`(사유 `never_effective`)이고, 종료 근거 행이 있고, 그 근거의 locator 범위 읽기가 성공한다(탐침 M28).
 
 - 단일 파일 배치에서 쓰기를 지원하지 않는 운영 명령(`opencrab packs source-fts-orphans --apply`는 단일 모드를 거부한다)은 쓰지 않는다. 그 자리는 3번 백업 복원이 맡는다.
-- `opencrab packs bm25-index backfill`은 이미 `ready`인 색인을 다시 만들지 않는다. 그래서 손상 복구 단계로 쓰지 않는다. `opencrab packs reindex-bm25`는 메모리 캐시 명령이므로 영속 색인 복구 단계가 아니다.
+- `opencrab packs bm25-index backfill`은 이미 `ready`인 색인을 다시 만들지 않는다. 그래서 손상 복구 단계로 쓰지 않는다. 단일 SQLite의 색인 손상은 서비스를 멈추고 `opencrab packs bm25-index rebuild --yes`로 고친다(#942, 절차는 [#541 5.5절](./issue-541-db-bm25.md)). 다섯 파일은 `drop --yes` 뒤 `backfill`로 고친다. `opencrab packs reindex-bm25`는 메모리 캐시 명령이므로 영속 색인 복구 단계가 아니다.
 - 서비스 재시작은 메모리 캐시를 다시 읽는다. 재시작은 리드 판단과 서비스 관리자 절차를 따른다.
 
 ### 11.2 롤백

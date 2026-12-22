@@ -236,7 +236,8 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
   오류) 127, 찾았지만 실행하지 못하면 126이 나온다. 이 값도 0이나 1이
   아니므로 2번이 거른다. 이 성질은 시험 실행 경로에 SIGTERM을 0이나 1로 바꾸는 처리기가
   없다는 전제에 선다(재확인:
-  `git grep -n -E 'signal\.signal\(|SIGTERM|add_signal_handler' -- opencrab tests`).
+  `git grep -n -E 'signal\.signal\(|SIGTERM|add_signal_handler' -- opencrab tests`). #932의 종료 처리기도 이
+  목록에 나온다. 앱의 처리기는 앞선 처리기를 다시 부르며, 그 시험의 처리기는 시험 하나가 도는 동안만 있다.
 
   **`MALLOC_ARENA_MAX=2`가 필요한 이유**: 이 변수 없이 주소공간 상한만 걸고
   `tests/test_issue74_ingest_graph_parity.py`를 돌린 실행 가운데 도중에 멈춰

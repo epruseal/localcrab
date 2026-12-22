@@ -1174,6 +1174,23 @@ class HybridQuery:
         """Stop the background worker (called from server shutdown hooks)."""
         self._bm25.shutdown(timeout)
 
+    def stop_bm25_worker(self, timeout: float | None = None) -> bool:
+        """Stop the BM25 rebuild worker and wait until it ends (#568, #590).
+
+        A server calls this before it closes the stores. A store that closes
+        under a worker in mid-read leaves a thread that uses a closed store. The
+        wait ends when the worker finishes its current round. ``timeout`` bounds
+        the wait that follows the default wait of ``shutdown_bm25``. ``None``
+        means no limit. Returns False when the worker still runs. The caller
+        must then leave the stores open.
+        """
+        self.shutdown_bm25()
+        worker = self._bm25_worker
+        if worker is not None and worker.is_alive():
+            logger.warning("BM25 rebuild worker still running; waiting for it before closing stores")
+            self._bm25_join(timeout)
+        return worker is None or not worker.is_alive()
+
     @observed("query")
     def query(
         self,

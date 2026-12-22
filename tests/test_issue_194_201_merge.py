@@ -1682,9 +1682,11 @@ def test_every_row_the_lock_touched_is_judged_and_written_by_what_it_re_read(
     recent_inlock = mk("recentinlock")
     boundary = with_anchor(mk("boundary"))
     nearmiss = with_anchor(mk("nearmiss"))
-    forked_late = with_anchor(mk("forkedlate"))
+    # The graph cannot answer for this one, so only the fork rule demotes it.
+    forked_late = mk("forkedlate")
+    graph.raise_for.add(anchor_node_id(forked_late))
     bob = create_user(sql, "Bob")
-    owner_promote = with_anchor(mk("ownermoved"))
+    owner_present = with_anchor(mk("ownermoved"))
     owner_absent = mk("ownerabsent")
     owner_fork = with_anchor(mk("ownerfork"))
     forked = mk("forked")
@@ -1720,22 +1722,21 @@ def test_every_row_the_lock_touched_is_judged_and_written_by_what_it_re_read(
         recent_inlock: _RECENT,
         # Just under the threshold when written, carried over it by the wait.
         # Which clock the age gate uses decides between two ACTIONS here.
-        boundary: "promote",
+        boundary: "demote",
         # Its twin without the wait. Together they pin the threshold from
         # both sides: raise it and `boundary` moves, lower it and this does.
         nearmiss: _RECENT,
         # Becomes a fork only under the lock. The fork guard has to read the
-        # row it re-read, or it promotes a copy still being made.
+        # row it re-read, or it reports the row as unverifiable.
         forked_late: "demote",
         # Change hands under the lock. Deciding on the re-read row is not
         # enough -- the transition has to be ATTEMPTED with the owner just
-        # adopted, or the compare-and-set matches nothing. One row would only
-        # cover the promote write; the registry pins the owner in all three.
-        owner_promote: "promote",
+        # adopted, or the compare-and-set matches nothing.
+        owner_present: "demote",
         owner_absent: "demote",
         owner_fork: "demote",
         forked: "demote",
-        present: "promote",
+        present: "demote",
         absent: "demote",
         unver: _UNVER,
         partial_row: "report only (no automatic remediation)",
@@ -1774,7 +1775,7 @@ def test_every_row_the_lock_touched_is_judged_and_written_by_what_it_re_read(
         boundary: lambda: age_to(boundary, _GATE_THRESHOLD - 0.75),
         nearmiss: lambda: age_to(nearmiss, _GATE_THRESHOLD - 0.75),
         forked_late: lambda: _write_cols(sql, forked_late, forked_from="elsewhere"),
-        owner_promote: lambda: _write_cols(sql, owner_promote, owner_id=bob),
+        owner_present: lambda: _write_cols(sql, owner_present, owner_id=bob),
         owner_absent: lambda: _write_cols(sql, owner_absent, owner_id=bob),
         owner_fork: lambda: _write_cols(
             sql, owner_fork, owner_id=bob, forked_from="elsewhere"
@@ -1814,7 +1815,6 @@ def test_every_row_the_lock_touched_is_judged_and_written_by_what_it_re_read(
     verdicts = list(expected.values())
     counts = result["counts"]
     assert counts["rows_examined"] == len(expected)
-    assert counts["promoted"] == verdicts.count("promote")
     assert counts["demoted"] == verdicts.count("demote")
     assert counts["skipped"] == sum(v.startswith("skipped") for v in verdicts)
 
@@ -1822,15 +1822,14 @@ def test_every_row_the_lock_touched_is_judged_and_written_by_what_it_re_read(
     with sql._engine.begin() as conn:
         final = dict(conn.execute(_t("SELECT pack_id, status FROM packs")).all())
     for pack_id, action in expected.items():
-        if action not in ("promote", "demote"):
+        if action != "demote":
             continue
         assert rows[pack_id].get("applied") is True, (
             f"row {pack_id} reports {action} with "
             f"applied={rows[pack_id].get('applied')!r} -- the transition was "
             f"attempted with something the registry did not match"
         )
-        want = PACK_STATUS_READY if action == "promote" else PACK_STATUS_PARTIAL
-        assert final[pack_id] == want, (
+        assert final[pack_id] == PACK_STATUS_PARTIAL, (
             f"row {pack_id} reports {action} but the registry says "
             f"{final[pack_id]!r}"
         )
@@ -1874,12 +1873,13 @@ def test_every_row_the_lock_touched_is_judged_and_written_by_what_it_re_read(
 
 
 def test_every_registry_transition_happens_under_a_lock(sql, alice, monkeypatch):
-    """Containment for all three writes, not one.
+    """Containment for both writes, not one.
 
     The first version of this spied `mark_pack_partial` only. That pins the
-    demote branch and leaves the promote CAS and `--promote` free to move
-    outside the window: releasing the lock one line before either of them
-    passed the whole suite. Asserting that all three were REACHED is half the
+    demote branch and leaves `--promote` free to move outside the window:
+    releasing the lock one line before it passed the whole suite. The spy on
+    `mark_pack_ready` shows that this pass never calls it (#939). Asserting
+    that both writes were REACHED is half the
     check -- covering one site and calling the axis closed is the mistake this
     test exists to make impossible.
     """
@@ -1913,9 +1913,9 @@ def test_every_registry_transition_happens_under_a_lock(sql, alice, monkeypatch)
 
     to_demote = begin_pack_creation(sql, alice, "demote-me")
     TestRepairRegistryLockWindows._stale(sql, to_demote)
-    to_promote = begin_pack_creation(sql, alice, "promote-me")
-    TestRepairRegistryLockWindows._stale(sql, to_promote)
-    graph.nodes[(ANCHOR_TYPE, anchor_node_id(to_promote))] = {"pack_id": to_promote}
+    anchored = begin_pack_creation(sql, alice, "anchored")
+    TestRepairRegistryLockWindows._stale(sql, anchored)
+    graph.nodes[(ANCHOR_TYPE, anchor_node_id(anchored))] = {"pack_id": anchored}
     explicit = begin_pack_creation(sql, alice, "explicit")
     assert ownership_mod.mark_pack_partial(sql, explicit, alice) is True
     graph.nodes[(ANCHOR_TYPE, anchor_node_id(explicit))] = {"pack_id": explicit}
@@ -1938,7 +1938,6 @@ def test_every_registry_transition_happens_under_a_lock(sql, alice, monkeypatch)
             assert depth > 0, f"{event} ran with no lock held -- events: {events}"
     assert reached == {
         "write:mark_pack_partial",
-        "write:mark_pack_ready",
         "write:promote_partial_pack",
     }, f"not every transition was exercised, so not every one was checked: {sorted(reached)}"
 
@@ -2086,7 +2085,6 @@ def test_the_window_has_no_verdict_the_fixture_never_reaches():
     )
 
     assert verdicts == {
-        "promote",
         "demote",
         "skipped (unknown age)",
         "skipped (too recent)",
@@ -2205,8 +2203,8 @@ _DENIED_BUILTINS = {
 _WINDOW_FN_PARAMS = {
     "_repair_creating_row_under_lock": (
         ("sql", "graph", "docs", "vector"),
-        ("pack_id", "snapshot", "now", "older_than_seconds", "mark_pack_ready",
-         "mark_pack_partial", "status_creating", "status_partial", "status_ready"),
+        ("pack_id", "snapshot", "now", "older_than_seconds",
+         "mark_pack_partial", "status_creating", "status_partial"),
     ),
     "_creating_row_verdict": (
         ("graph", "docs", "vector"),
@@ -2553,11 +2551,9 @@ def test_the_in_lock_age_gate_holds_at_the_exact_threshold():
             },
             now=now,
             older_than_seconds=threshold,
-            mark_pack_ready=lambda *a, **k: True,
             mark_pack_partial=lambda *a, **k: True,
             status_creating="creating",
             status_partial="partial",
-            status_ready="ready",
         )["action"]
 
     just_under = threshold - 1e-6

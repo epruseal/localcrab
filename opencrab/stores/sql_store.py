@@ -806,12 +806,10 @@ class SQLStore:
         has no ``status`` column at all, so every pack copied from it would
         land with whatever this default is. If that default were
         ``'creating'``, every pack that ever went through a forward
-        migration would land invisible, and nothing would reliably bring it
-        back: ``opencrab packs repair-registry`` promotes a ``creating`` row
-        only when it can positively find that pack's graph anchor, and a
-        legacy pack migrated from a pre-anchor era generally has none -- so
-        the repair pass would demote it to ``partial``, which is exactly the
-        state that requires a human to decide. ``'ready'`` is the correct
+        migration would land invisible, and nothing would bring it back:
+        ``opencrab packs repair-registry`` demotes a ``creating`` row to
+        ``partial``, which is exactly the state that requires a human to
+        decide. ``'ready'`` is the correct
         reading instead: a migrated pre-#170 row never had a lifecycle state
         to lose, so it keeps behaving as it did before #170.
 
@@ -845,8 +843,10 @@ class SQLStore:
         ``creating`` ones -- so the remainder is a mix, and each part needs
         a different move:
 
-        - a ``partial`` row whose graph probe says ``present``: promote it
-          with ``--promote <pack_id> --apply``. It has a real anchor.
+        - a ``partial`` row whose graph probe says ``present``: examine its
+          content, then promote it with ``--promote <pack_id> --apply``. It
+          has a real anchor, but a creation that ended early leaves the same
+          state (#939).
         - a ``partial`` row whose graph probe says ``absent``: this is the
           only leftover confirmed to have no anchor, and the only one a
           human should resolve directly in SQL.
@@ -862,6 +862,11 @@ class SQLStore:
           hand.
 
         Then return to step 3.
+
+        A build that has ``status`` but is older than #939 filters it. Its
+        repair pass makes a ``creating`` row with an anchor ``ready``. For
+        that build, no ``creating`` row may remain: see
+        "끊긴 팩 생성" in ``docs/pack-contract-layer.md``.
         """
         from sqlalchemy import text
         from sqlalchemy.exc import DBAPIError

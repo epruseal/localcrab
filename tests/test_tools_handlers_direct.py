@@ -1104,7 +1104,8 @@ class TestPackCreate:
         assert "retryable" not in result and "reject_codes" not in result, result
 
     def test_480_partial_ingest_with_a_clean_anchor_keeps_status_and_errors(self):
-        """The status of a partial ingest passes through, and only the two retry keys go."""
+        """The status of a partial ingest passes through. The two retry keys go, and
+        the failure text and the registry status come (#928)."""
         from opencrab.stores.sql_store import SQLStore
 
         builder = MagicMock()
@@ -1123,6 +1124,7 @@ class TestPackCreate:
             "anchor_node": "dataset:p480d",
             **{k: v for k, v in ingest.items()
                if k not in ("status", "pack_id", "retryable", "reject_codes")},
+            "registry_status": "ready",
         }
         with (
             patch("opencrab.mcp.tools._get_context") as mock_ctx,
@@ -1132,6 +1134,7 @@ class TestPackCreate:
             mock_ctx.return_value = _base_ctx(builder=builder, sql=sql)
             mock_list.return_value = {"packs": []}
             result = pack_create(title="P480D", pack_id="p480d")
+        assert "some of its content was not stored" in result.pop("error")
         assert result == expected
 
     def test_480_clean_response_is_unchanged(self):

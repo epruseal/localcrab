@@ -75,11 +75,13 @@ REST `query_ontology`의 `resolve_packs` 호출에 `hybrid=ctx.hybrid, spaces=pa
 2. 그 뒤에도 워커 스레드(`hybrid._bm25_worker`)가 살아 있으면 경고 로그를 남기고 `hybrid._bm25_join()`을 시간 제한 없이 부른다. `_bm25_join`은 "tests/shutdown"에서 진행 중인 재빌드가 정리되길 기다리는 용도로 `HybridQuery`에 이미 있다. 정지 신호가 세워졌으므로 워커는 진행 중인 회차를 끝내고 끝난다.
 3. 워커가 끝난 뒤에 기존 정리 루프가 저장소를 닫는다.
 
+1번과 2번은 `HybridQuery.stop_bm25_worker`에 있으며 MCP와 함께 쓴다(#590). REST는 시한을 주지 않는다.
+
 이 계약에서 저장소는 워커가 끝난 뒤에만 닫힌다. 종료 시간은 진행 중인 빌드의 완료에 종속된다. 빌드의 크기는 `OPENCRAB_BM25_NODE_LIMIT`와 `OPENCRAB_BM25_CHAR_BUDGET`이 묶는다(4.2절).
 
 워커가 시작하는 조건은 7절에 있다. 기본 배치(SQLite 문서 저장소에 노드 색인이 준비됨)에서는 `invalidate_bm25_cache`가 워커 시작을 건너뛰므로 REST 적재가 워커를 시작하지 않는다. 워커는 메모리 경로(PostgreSQL, MongoDB, 노드 색인 미준비, 킬 스위치)에서 시작한다. `_rebuild_loop`는 노드 색인 준비 상태를 검사하지 않는다. 이미 시작한 워커는 저장소 종류와 무관하게 `_observe`를 통해 그 저장소의 읽기 메서드(SQLite, `PgDocStore`, `MongoStore`)를 부른다. 이 읽기가 돌아오지 않으면 종료가 멈춘다. 이 설계는 그 읽기가 끝난다고 가정한다(10절). 멈추면 종료는 외부가 프로세스를 끊을 때까지 진행하지 않는다. `apps/api/main.py`의 직접 실행 진입점(`uvicorn.run`)은 정지 제한 시간을 설정하지 않는다.
 
-`opencrab/stores/_sqlite_base.py`의 `_SqliteConnMixin`은 `_conn`과 `_new_conn`이 종료 상태를 검사하지 않는다. 이 계약 아래에서는 워커가 이 속성에 도달하지 않는다. 속성 자체는 이 PR에서 고치지 않고 9절에 적는다. MCP 종료 경로에는 같은 정리 호출이 없다. 그 경로도 9절에 적는다.
+`opencrab/stores/_sqlite_base.py`의 `_SqliteConnMixin`은 `_conn`과 `_new_conn`이 종료 상태를 검사하지 않는다. 이 계약 아래에서는 워커가 이 속성에 도달하지 않는다. 속성 자체는 이 PR에서 고치지 않고 9절에 적는다. MCP 종료 경로의 같은 정리 호출은 #590이 더했다(`docs/issue-932-http-shutdown.md` 5절).
 
 ### 3.4 연결하지 않는 것: ReBAC
 
@@ -173,7 +175,7 @@ git grep -n "resolve_packs(" -- apps opencrab
 ## 9. 범위 밖과 후속 후보
 
 - REST range 조회 경로. #545의 둘째 기준은 "range 조회 경로(REST 또는 안내)"를 요구한다. 이 변경은 안내로 닫는다. `docs/ARCHITECTURE.md` 11절에 REST 응답의 `source_locator`를 읽으려면 같은 원문 저장소와 해당 팩의 읽기 권한이 필요하고, 읽는 길이 MCP 도구 `ontology_get_source_range`(응답의 `full_text_tool`)뿐이며 REST에는 해당 경로가 없다고 적는다. REST 경로를 새로 만드는 일은 범위 확장이므로 이 변경에 넣지 않는다. 사용자가 원하면 별도 이슈로 다룬다.
-- MCP 종료 경로의 `shutdown_bm25`. MCP도 종료 때 워커를 멈추지 않는다. 이 변경이 새로 만든 경로가 아니며 후속 후보로 올린다.
+- MCP 종료 경로의 `shutdown_bm25`. #590으로 처리했다(`docs/issue-932-http-shutdown.md` 5절).
 - `_SqliteConnMixin`의 닫힌 뒤 연결 재생성. `_conn`과 `_new_conn`이 종료 상태를 검사하지 않아 닫힌 저장소에서 다른 스레드가 연결을 새로 열 수 있다. 모든 SQLite 저장소에 걸치는 별도 변경이므로 후속 후보로 올린다.
 - REST 요청 모델에 `use_bm25`, `use_fts`, `use_rerank`를 더하는 일. 4.4절의 동등성 범위 밖이다.
 
