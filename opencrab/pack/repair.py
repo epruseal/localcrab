@@ -495,13 +495,12 @@ def apply(settings: Any, principal: Any, stores: Any, approved: Plan, *, plan_sh
     run_id = uuid.uuid4().hex
     out: dict[str, Any] = approved.public() | {"mode": "apply", "run_id": run_id, "backup": None, "repaired": [],
                                                "failed": [], "remaining": []}
-    if not approved.actions:
-        return out | {"ok": True}
     _event(run_id, "start", started, out)
     try:
-        out["backup"] = _backup(settings, backup_to)
-        _apply_all(settings, principal, stores, approved, out)
-        out["remaining"] = _remaining(settings, principal, approved.pack)
+        if approved.actions:  # 고칠 것이 없으면 백업도 만들지 않는다. 실행 기록은 남긴다.
+            out["backup"] = _backup(settings, backup_to)
+            _apply_all(settings, principal, stores, approved, out)
+            out["remaining"] = _remaining(settings, principal, approved.pack)
     except BaseException as exc:
         _event(run_id, "failed" if isinstance(exc, Exception) else "cancelled", started, out)
         raise

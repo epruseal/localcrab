@@ -742,6 +742,14 @@ def test_events_share_one_run_id(world, monkeypatch, caplog):
     assert {event["run_id"] for event in _events(caplog)} == {out["run_id"]}
     assert [event["phase"] for event in _events(caplog)] == ["start", "completed"]
     assert NODE not in caplog.text
+    caplog.clear()
+    sets = sorted(world.backups.iterdir())
+    with caplog.at_level(logging.INFO):
+        out = _apply(world, _plan(world))
+    assert (out["ok"], out["repairs"], out["backup"]) == (True, [], None), "고칠 것이 없는 적용"
+    assert sorted(world.backups.iterdir()) == sets
+    assert [(event["phase"], event["run_id"]) for event in _events(caplog)] == [
+        ("start", out["run_id"]), ("completed", out["run_id"])]
 
 
 # ---------------------------------------------------------------------------
