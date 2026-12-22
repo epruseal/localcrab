@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 # #613: some of the package is not stored. The server marks a result that has a
 # top-level "error" as a tool failure (isError, #694).
 _APPLY_INCOMPLETE_ERROR = (
-    "one or more nodes or edges of this promotion package were not stored; see errors for each "
+    "one or more nodes or edges of this promotion package are not confirmed as stored; see errors for each "
     "item and its reason. Correct the failed items and apply a package that contains only them"
 )
 

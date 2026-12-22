@@ -37,9 +37,10 @@ from tests.test_issue925_graph_write_is_error import (
 
 # Literal on purpose: this text is the response contract.
 INCOMPLETE = (
-    "one or more nodes or edges of this promotion package were not stored; see errors for each "
+    "one or more nodes or edges of this promotion package are not confirmed as stored; see errors for each "
     "item and its reason. Correct the failed items and apply a package that contains only them"
 )
+IDENTITY_REASON = "pack_id is set by the server and cannot be supplied with a different value"
 RESPONSE_KEYS = {
     "package_id", "mission_id", "run_id", "dry_run", "node_receipts", "edge_receipts", "errors",
     "summary",
@@ -267,10 +268,10 @@ class TestMcpApply:
                                    "expected string, got dict"),
         ({"title": "t", "pack": SECRET}, "properties.pack is a retired alias of pack_id and cannot "
                                          "disagree with it; drop it and set pack_id alone"),
+        ({"title": "t", "pack_id": SECRET}, IDENTITY_REASON),
     ])
     def test_refusal_text_has_no_property_value(self, env, era, properties, reason):
-        """No pack_id in the call: the pack is the default pack of the caller,
-        and its stored id is not in the text either."""
+        """The pack is the default pack of the caller. Its id is not in the text either."""
         from opencrab.auth import current_principal
         from opencrab.pack.ownership import resolve_write_pack
 
@@ -280,6 +281,16 @@ class TestMcpApply:
         body = _failed(result)
         assert body["errors"] == [{"node_id": "a613", "index": 0, "error": reason}]
         assert default_pack not in result["content"][0]["text"]
+
+    def test_edge_refusal_text_has_no_property_value(self, env, era):
+        result = _apply(env, era, _package(
+            [_node("a613"), _node("b613")], [_edge("a613", "b613", properties={"pack_id": SECRET})]
+        ))
+        body = _failed(result)
+        assert body["errors"] == [
+            {"edge": "a613-[cites]->b613", "index": 0, "error": IDENTITY_REASON}
+        ]
+        assert SECRET not in result["content"][0]["text"]
 
     def test_single_file_rollback_is_not_written(self, single_env, era, monkeypatch):
         """In one shared transaction an optional store failure rolls the graph
@@ -413,7 +424,7 @@ class TestCliApply:
         assert result["node_receipts"][0]["stores"]["docs"] == "error: RuntimeError"
 
 
-class TestCliRepeatedIdentity:
+class TestCliPartlyStored:
     def test_index_tells_the_items_apart(self, cli):
         code, result, _line = cli(_package(
             [_node("a613"), _node("a613", properties={"title": "other"}), _node("b613")],
@@ -422,6 +433,33 @@ class TestCliRepeatedIdentity:
         assert code == 1
         assert result["summary"] == {"nodes_written": 2, "edges_written": 1, "errors": 2}
         assert [e["index"] for e in result["errors"]] == [1, 1]
+
+    def test_a_partly_stored_package_bills_the_stored_nodes(self, cli, monkeypatch):
+        from opencrab.stores.local_graph_store import LocalGraphStore
+
+        upsert = LocalGraphStore.upsert_node
+
+        def fail_b613(self, node_type, node_id, *args, **kwargs):
+            if node_id == "b613":
+                raise RuntimeError(SECRET)
+            return upsert(self, node_type, node_id, *args, **kwargs)
+
+        monkeypatch.setattr(LocalGraphStore, "upsert_node", fail_b613)
+        code, result, _line = cli(_package([_node("a613"), _node("b613")]))
+        assert code == 1
+        assert result["summary"] == {"nodes_written": 1, "edges_written": 0, "errors": 1}
+        assert len(result["node_receipts"]) == 2
+        assert result["billing"] == {"billed_node_count": 1, "ok": True}
+
+    def test_a_refused_item_states_the_rule(self, cli):
+        code, result, _line = cli(_package(
+            [_node("a613"), _node("b613"), {**_node("c613"), "node_type": "NoSuchType"}],
+            [_edge("a613", "b613", relation="no_such_relation")],
+        ))
+        assert code == 1
+        node_error, edge_error = result["errors"]
+        assert "'NoSuchType' is not valid in space" in node_error["error"]
+        assert "'no_such_relation' is not valid" in edge_error["error"]
 
 
 class TestCliDryRun:

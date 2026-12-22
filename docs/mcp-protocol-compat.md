@@ -49,13 +49,13 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 ## harness_promotion_apply의 일부 저장 (#613)
 
 - `summary.nodes_written`과 `edges_written`은 그래프가 확인한 쓰기만 센다. 과금은 같은 노드 수를 쓴다.
-- 저장되지 않은 항목은 모두 `errors`에 있다. 노드는 `node_id`로, 엣지는 `edge`(`<from>-[<relation>]-><to>`)로 가리킨다. `index`는 `package.nodes`나 `package.edges` 안의 위치(0부터)다. 같은 식별자가 두 번 든 패키지에서 어느 항목이 실패했는지 가린다. 그래프가 확인하지 않은 쓰기는 고정 문구의 `error`와 그 쓰기의 `stores`를 싣는다. 이유는 `stores.graph`에 있다. 문법, 속성 스키마나 신원 충돌로 거부된 항목은 `error`가 그 이유를 적는다. 속성 스키마 거부는 첫 속성의 이름과 규칙만 적고 값은 적지 않는다.
+- 저장이 확인되지 않은 항목은 모두 `errors`에 있다. 그래프가 커밋한 뒤 예외를 낸 쓰기도 여기에 들며, 같은 내용으로 다시 적용해도 된다. 노드는 `node_id`로, 엣지는 `edge`(`<from>-[<relation>]-><to>`)로 가리킨다. `index`는 `package.nodes`나 `package.edges` 안의 위치(0부터)다. 같은 식별자가 두 번 든 패키지에서 어느 항목이 실패했는지 가린다. 그래프가 확인하지 않은 쓰기는 고정 문구의 `error`와 그 쓰기의 `stores`를 싣는다. 이유는 `stores.graph`에 있다. 문법, 속성 스키마나 신원 충돌로 거부된 항목은 `error`가 그 이유를 적는다. 속성 스키마 거부는 첫 속성의 이름과 규칙만 적는다. 어느 거부에도 속성 값은 적지 않는다.
 - `node_receipts`와 `edge_receipts`는 쓰기 호출의 기록이다. 그래프가 확인하지 않은 쓰기의 영수증도 남는다. 저장 여부는 목록 길이가 아니라 `summary`와 `errors`로 판단한다.
-- 선택 저장소(docs, sql)만 실패한 쓰기는 저장된 것으로 세고 `stores`가 그 상태를 알린다(#925와 같다).
+- 선택 저장소(docs, sql, vector)만 실패한 쓰기는 저장된 것으로 세고 `stores`가 그 상태를 알린다(#925와 같다).
 - 실패한 항목만 고쳐 그 항목만 든 패키지로 다시 적용한다.
-- `dry_run`은 쓰지 않는다. 무효한 항목이 있어도 검사 결과인 `errors`로만 알리고 최상위 `error`는 없다.
+- `dry_run`은 쓰지 않는다. 무효한 항목이 있어도 검사 결과인 `errors`로만 알리고 최상위 `error`는 없다. 이 `errors`에는 `index`가 없다.
 
-`crabharness promotion-apply`는 같은 `summary`와 `errors`를 내고, `errors`가 비어 있지 않으면 종료 코드 1로 끝난다. `--dry-run`도 엣지의 문법을 검사한다(#612).
+`crabharness promotion-apply`도 같은 규칙으로 `summary`와 `errors`를 낸다. 엣지는 `<from> -[<relation>]-> <to>`로 적고, 로컬 명령이므로 거부 이유는 예외 문장 그대로다. `errors`가 비어 있지 않으면 종료 코드 1로 끝난다. `--dry-run`도 엣지의 문법을 검사한다(#612).
 
 재현: `pytest tests/test_issue613_promotion_failures.py`.
 
