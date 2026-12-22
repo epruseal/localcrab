@@ -400,7 +400,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
     @property
     def supports_keyword(self) -> bool:
         """키워드 전문검색(FTS5) 지원 여부 — 하이브리드 키워드 레그 capability.
-        PgDocStore는 이 capability를 따로 구현한다."""
+        다른 백엔드(pgvector)는 이 capability를 따로 구현한다."""
         return self._available and self._fts_ok
 
     def ping(self) -> bool:
