@@ -18,6 +18,7 @@ import json
 import logging
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -124,6 +125,7 @@ def _make_stores(
     vector: bool = False,
     doc: bool = False,
     sql: bool = False,
+    json_errors: bool = False,
 ) -> SimpleNamespace:
     """Construct only the store backends a command actually needs.
 
@@ -133,6 +135,7 @@ def _make_stores(
     ``export-neo4j-pack`` that never touches vectors. Callers request only
     the stores they use; unrequested attributes are ``None``.
     """
+    from opencrab.stores._source_tables import SourceTablesMissingError
     from opencrab.stores.factory import (
         make_doc_store,
         make_graph_store,
@@ -159,7 +162,7 @@ def _make_stores(
             store = factory(cfg)
             built.append(store)
             made.append(store)
-    except BaseException:
+    except BaseException as exc:
         for store in reversed(built):
             close = getattr(store, "close", None)
             if callable(close):
@@ -167,6 +170,14 @@ def _make_stores(
                     close()
                 except Exception:  # noqa: BLE001, S110 - the original error wins
                     pass
+        if isinstance(exc, SourceTablesMissingError) and not json_errors:
+            # Same operator-facing shape the rest of this module uses for a
+            # deployment problem: an actionable message and exit 1, not a
+            # traceback. The vector-store call sits outside every command's
+            # `except RuntimeError` block, so the translation belongs here --
+            # one place that all vector-using commands pass through.
+            err_console.print(f"[red]{exc}[/red]")
+            raise SystemExit(1) from exc
         raise
 
     return SimpleNamespace(graph=made[0], vector=made[1], doc=made[2], sql=made[3])
@@ -215,15 +226,6 @@ def init(force: bool) -> None:
             "input.[/red]"
         )
         raise SystemExit(1)
-    # 캐시된 설정을 .env가 생기기 전에 굳히지 않으려고 새로 읽는다(_single_mode_requested와 같은 이유).
-    from opencrab.config import Settings
-    from opencrab.stores.factory import refuse_unmigrated_setup
-
-    try:
-        refuse_unmigrated_setup(Settings())
-    except RuntimeError as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        raise SystemExit(1) from exc
     here = Path.cwd()
     src = here / ".env.example"
     dst = here / ".env"
@@ -232,6 +234,14 @@ def init(force: bool) -> None:
     if not src.exists():
         pkg_dir = Path(__file__).parent.parent
         src = pkg_dir / ".env.example"
+
+    from opencrab.stores.factory import refuse_unmigrated_setup
+
+    try:
+        refuse_unmigrated_setup(_settings_after_init(dst, src, force))
+    except RuntimeError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise SystemExit(1) from exc
 
     if dst.exists() and not force:
         console.print(
@@ -259,6 +269,25 @@ def init(force: bool) -> None:
     )
 
     _bootstrap_local_user()
+
+
+def _settings_after_init(dst: Path, src: Path, force: bool) -> Any:
+    """init이 끝난 뒤의 설정을 .env를 쓰지 않고 구한다.
+
+    init은 새 .env가 가리키는 폴더에 사용자를 만든다. 지금 설정으로 검사하면 그 폴더의 옛 데이터를 놓친다.
+    캐시된 설정을 굳히지 않으려고 새로 읽는다(_single_mode_requested와 같은 이유).
+    """
+    from opencrab.config import Settings, _default_env_files
+
+    if dst.exists() and not force:
+        return Settings()
+    with tempfile.TemporaryDirectory() as folder:
+        planned = Path(folder, ".env")
+        if src.exists():
+            shutil.copy(src, planned)
+        else:
+            _write_default_env(planned)
+        return Settings(_env_file=(*_default_env_files()[:-1], str(planned)))
 
 
 def _bootstrap_local_user() -> None:
@@ -1516,6 +1545,8 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
         failure = {"verified": False, "conflicts": [str(exc)]}
         if getattr(exc, "operation_id", None):
             failure["operation_id"] = exc.operation_id
+        if getattr(exc, "index_notice", None):
+            failure["index_notice"] = exc.index_notice
         if getattr(exc, "manifest_sha256", None):
             failure.update(manifest=exc.manifest_path, manifest_sha256=exc.manifest_sha256)
         console.print_json(json.dumps(failure, ensure_ascii=False))
@@ -2024,7 +2055,7 @@ def _node_index_doc_store():
     from opencrab.stores.factory import make_doc_store
 
     if _single_index_mode():
-        # 보통의 열기는 없어진 ``doc_nodes``를 빈 표로 만들어 원본 유실을 가린다.
+        # 보통의 열기는 빠진 색인 객체를 만든다. 진단 명령은 DB를 바꾸지 않는다.
         docs = make_doc_store(get_settings(), create=False)
     else:
         docs = _make_stores(get_settings(), doc=True).doc
@@ -2338,7 +2369,7 @@ def _versions_principal():
 def _versions_write_stores():
     from opencrab.config import get_settings
     # 한 번 실행하는 CLI에는 무효화할 검색 캐시가 없다.
-    return _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True)
+    return _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True, json_errors=True)
 
 
 def _migration_failure(exc: Exception) -> None:

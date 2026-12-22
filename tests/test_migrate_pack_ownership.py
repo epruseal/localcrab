@@ -14,8 +14,7 @@ from pathlib import Path
 
 import pytest
 
-# scripts/ is not a package (see tests/test_migrate_to_local.py's identical
-# pattern) -- import it directly off sys.path instead.
+# scripts/ is not a package -- import it directly off sys.path instead.
 SCRIPTS_DIR = Path(__file__).parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 

@@ -133,12 +133,14 @@ def _read_manifest(set_dir: Path) -> dict[str, Any]:
 
 
 def _check_binding(root: Path, set_single: Path) -> None:
-    """P3: 세트 single.db의 결속 메타데이터가 root의 대장과 현재 경로에 맞는지 본다."""
+    """P3: 세트 single.db의 결속 메타데이터가 root의 대장과 현재 경로에 맞고 원본 표가 모두 있는지 본다(#954)."""
     from opencrab.stores._single_file import load_single_file_binding
+    from opencrab.stores._source_tables import SCHEMA_QUERY, missing_source_tables
 
     conn = sqlite3.connect(_immutable_uri(set_single), uri=True)
     try:
         rows = conn.execute("SELECT root, database_path, db_uuid, generation FROM single_file_metadata").fetchall()
+        schema = conn.execute(SCHEMA_QUERY).fetchall()
     finally:
         conn.close()
     if len(rows) != 1:
@@ -146,11 +148,14 @@ def _check_binding(root: Path, set_single: Path) -> None:
     metadata = dict(zip(("root", "database", "db_uuid", "generation"), rows[0], strict=True))
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        load_single_file_binding(
+        manifest = load_single_file_binding(
             str(root), str(root / _SINGLE), root_fd, root_fd, "ledger.json", "manifest.json", "marker.json", metadata
         )
     finally:
         os.close(root_fd)
+    missing = missing_source_tables(schema, manifest)
+    if missing:
+        raise _RefusedError("세트 single.db에 원본 표가 없다. 표가 모두 있는 다른 세트를 쓴다: " + ", ".join(missing))
 
 
 def _precheck(set_dir: Path, settings: Any) -> _Plan:

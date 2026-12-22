@@ -60,5 +60,3 @@ def test_local_list_packs_empty_when_no_anchor_no_pkg_title(local_store):
     rows = local_store.list_packs(min_nodes=1)
     row = next(r for r in rows if r["pack_id"] == "bare")
     assert row["sample_title"] == ""
-
-
