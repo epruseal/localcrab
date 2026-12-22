@@ -294,6 +294,27 @@ def test_restored_node_without_a_vector_gets_one(world):
     assert _parsed(_values(world)) == _parsed(healthy)
 
 
+def test_registry_repair_does_not_create_a_vector(world):
+    """벡터가 없는 노드는 정상이다. 그래프나 문서를 쓰지 않는 수리는 벡터를 만들지 않는다."""
+    world.run("graph", f"DELETE FROM {VEC} WHERE node_id = ?", (NODE,))
+    _registry_type(world)
+    [action] = _plan(world).public()["repairs"]
+    assert action["writes"] == ["registry"]
+
+
+def test_vector_of_a_source_is_kept_when_its_owner_is_right(world):
+    """원문이 만든 벡터는 노드의 본문이나 공간으로 바꾸지 않는다."""
+    node_id = f"{A}-src"
+    world.run("graph", f"UPDATE {VEC} SET document = 'loader text' WHERE node_id = ?", (node_id,))
+    healthy = _values(world)
+    world.run("docs", "DELETE FROM doc_nodes WHERE node_id = ?", (node_id,))
+    _reindex(world)
+    [action] = _plan(world).public()["repairs"]
+    assert (action["id"], action["writes"]) == (node_id, ["document"])
+    assert _apply(world, _plan(world))["ok"]
+    assert _parsed(_values(world)) == _parsed(healthy)
+
+
 def test_blank_source_keeps_its_vector(world):
     """글이 공백뿐인 원문의 벡터도 지우지 않고 소유 팩만 바로잡는다."""
     from opencrab.pack.source_writer import write_source
