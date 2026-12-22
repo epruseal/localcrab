@@ -220,9 +220,9 @@ def cmd_writes(args):
                 store.delete([old[i]])
             times[kind].append(_query_seconds(store, "first question", scope)[0])
     memory = _memory()
+    buffer = store._ann_cache.buffer  # a write clears the cache
     wide = names[: len(names) // 3]
     _insert(store, base + 1_000_000, _vectors(rng, len(wide)), wide)
-    buffer = store._ann_cache.buffer
     seconds, _ = _query_seconds(store, "first question", scope)
     _report(
         args, store, memory=memory, wide_s=round(seconds, 3), wide_chunks=len(wide),
