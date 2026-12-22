@@ -12,6 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 from opencrab.pack import repair
+from opencrab.pack.ownership import anchor_node_id
 from opencrab.stores import _node_bm25_sqlite as bm25
 from opencrab.versions import admin
 from tests._version_env import batch, law_item
@@ -33,6 +34,7 @@ from tests.test_pack_audit import (
     _graph_missing,
     _hits,
     _registry_type,
+    _title_anchor,
     _tree,
     _vector_owner,
     _vector_owner_of_source,
@@ -98,6 +100,21 @@ def _dump(world: World, *, without: str = "") -> dict[str, list[tuple]]:
     return out
 
 
+def _values(world: World) -> dict[str, list[tuple]]:
+    """그래프, 문서, 등록부와 벡터의 값. 시각, 행 번호와 엣지는 뺀다."""
+    return {table: world.run("graph", f"SELECT {columns} FROM {table} ORDER BY node_id, {columns}")
+            for table, columns in (("graph_nodes", "node_id, node_type, space_id, properties"),
+                                   ("doc_nodes", "node_id, space, node_type, properties"),
+                                   ("ontology_nodes", "node_id, space, node_type"),
+                                   (VEC, "node_id, pack_id, document, metadata"))}
+
+
+def _parsed(values: dict[str, list[tuple]]) -> dict[str, list[list[Any]]]:
+    """JSON 문자열을 풀어 키 순서와 무관하게 비교한다."""
+    return {table: [[json.loads(cell) if isinstance(cell, str) and cell.startswith("{") else cell for cell in row]
+                    for row in rows] for table, rows in values.items()}
+
+
 def _skipped(plan: repair.Plan) -> dict[str, str]:
     return {entry["id"]: entry["reason"] for entry in plan.skipped}
 
@@ -121,8 +138,9 @@ CASES = {
 
 @pytest.mark.parametrize("name", CASES)
 def test_each_class_is_repaired_once(world, name):
-    """계획은 바꾸지 않는다. 적용은 그 id의 어긋난 표만 바꾸고, 다시 계획하면 할 일이 없다."""
+    """계획은 바꾸지 않는다. 적용은 그 id를 어긋나기 전의 값으로 돌리고, 다시 계획하면 할 일이 없다."""
     inject, basis, writes, replaces = CASES[name]
+    healthy = _values(world)
     inject(world)
     node_id = RAW if name == "vector_owner_of_source" else NODE
     before, files = _dump(world, without=node_id), _tree(world.root)
@@ -137,6 +155,7 @@ def test_each_class_is_repaired_once(world, name):
     assert os.path.isdir(out["backup"])
     assert _hits(world.audit()) == {}
     assert _dump(world, without=node_id) == before
+    assert _parsed(_values(world)) == _parsed(healthy)
     again = _plan(world)
     assert again.actions == [] and again.skipped == []
     assert _apply(world, again)["backup"] is None
@@ -218,6 +237,48 @@ def test_shared_id_without_a_clear_owner_is_reported(world, edges):
     assert {name for name in _hits(world.audit())} <= {"edge_endpoint_owner_differs"}
 
 
+def test_vector_of_another_pack_without_a_document_needs_a_basis(world):
+    _vector_owner(world)
+    world.run("docs", "DELETE FROM doc_nodes WHERE node_id = ?", (NODE,))
+    _reindex(world)
+    assert _skipped(_plan(world)) == {NODE: "no_owner_basis"}
+
+
+@pytest.mark.parametrize("other", ["source", "vector"])
+def test_missing_node_with_rows_of_another_pack_is_not_restored(world, other):
+    """그래프에 없는 노드의 원문이나 벡터가 다른 팩의 것이면 문서만 보고 되살리지 않는다."""
+    if other == "source":
+        world.run("docs", "INSERT INTO doc_sources(source_id, text, metadata, ingested_at) VALUES (?, 'x', ?, '')",
+                  (NODE, json.dumps({"pack_id": B})))
+    else:
+        _vector_owner(world)
+    _graph_missing(world)
+    assert _skipped(_plan(world)) == {NODE: "no_owner_basis"}
+
+
+def test_restored_node_without_a_vector_gets_one(world):
+    healthy = _values(world)
+    world.run("graph", f"DELETE FROM {VEC} WHERE node_id = ?", (NODE,))
+    _graph_missing(world)
+    [action] = _plan(world).public()["repairs"]
+    assert action["writes"] == ["graph", "vector"]
+    assert _apply(world, _plan(world))["ok"]
+    assert _parsed(_values(world)) == _parsed(healthy)
+
+
+def test_title_anchor_gets_only_its_vector(world):
+    """제목 백필 앵커에는 문서와 등록부 행을 만들지 않는다."""
+    anchor = anchor_node_id(A)
+    _title_anchor(world, A)
+    _reindex(world)
+    world.set_vector_owner(anchor, B)
+    [action] = _plan(world, None, anchor).public()["repairs"]
+    assert (action["id"], action["writes"]) == (anchor, ["vector"])
+    assert _apply(world, _plan(world, None, anchor))["ok"]
+    assert _hits(world.audit()) == {}
+    assert world.run("graph", "SELECT count(*) FROM doc_nodes WHERE node_id = ?", (anchor,)) == [(0,)]
+
+
 def test_accept_needs_an_owner_conflict(world):
     with pytest.raises(admin.AdminError, match="accept_not_applicable"):
         _plan(world, None, NODE)
@@ -263,6 +324,15 @@ def _tag_only_source(world: World) -> None:
     world.run("docs", "UPDATE doc_sources SET metadata = json_object('source', ?) WHERE source_id = ?", (A, RAW))
 
 
+def _other_user(world: World) -> None:
+    from opencrab.auth import create_user
+
+    world.open()
+    other = create_user(world.stores[3], "someone")
+    world.close()
+    world.run("sql", "UPDATE packs SET owner_id = ? WHERE pack_id = ?", (other, B))
+
+
 SKIPS = {
     "source_owner_differs": (_with_source, NODE),
     "ambiguous_document": (_two_documents, NODE),
@@ -271,6 +341,10 @@ SKIPS = {
     "bm25_stale": (_document_type, NODE),
     "pack_not_writable": (lambda w: (_vector_owner(w), w.run(
         "sql", "UPDATE packs SET status = 'partial' WHERE pack_id = ?", (B,))), NODE),
+    "pack_of_another_user": (lambda w: (_vector_owner(w), _other_user(w)), NODE),
+    "pack_being_deleted": (lambda w: (_vector_owner(w), w.run(
+        "sql", "INSERT INTO pack_delete_operations(operation_id, pack_id, incarnation, state) "
+               "SELECT 'op', pack_id, incarnation, 'pending' FROM packs WHERE pack_id = ?", (B,))), NODE),
     "row_without_pack": (lambda w: (w.run(
         "docs", "UPDATE doc_nodes SET properties = json_remove(properties, '$.pack_id') WHERE node_id = ?", (NODE,)),
         _reindex(w)), NODE),
@@ -285,9 +359,30 @@ def test_rows_without_a_safe_repair_are_reported_and_kept(world, reason):
     inject(world)
     before = _dump(world)
     plan = _plan(world)
+    reason = "pack_not_writable" if reason.startswith("pack_") else reason
     assert plan.actions == [] and _skipped(plan) == {node_id: reason}
     out = _apply(world, plan)
     assert out["ok"] is True and out["repaired"] == [] and _dump(world) == before
+
+
+INDEX_FAULTS = {
+    "pending": lambda w: w.run("docs", f"INSERT INTO {bm25.PENDING}(space, node_id) VALUES ('concept', ?)", (NODE,)),
+    "no_mapping": lambda w: w.run("docs", f"DELETE FROM {bm25.DOCS} WHERE node_id = ?", (NODE,)),
+    "owner": lambda w: w.run("docs", f"UPDATE {bm25.DOCS} SET pack_id = ? WHERE node_id = ?", (B, NODE)),
+    "length": lambda w: w.run("docs", f"UPDATE {bm25.DOCS} SET dl = dl + 1 WHERE node_id = ?", (NODE,)),
+    "terms": lambda w: (w.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.note', 'another-body-text') "
+                                      "WHERE node_id = ?", (NODE,)),
+                        w.run("docs", f"DELETE FROM {bm25.PENDING}")),
+}
+
+
+@pytest.mark.parametrize("name", INDEX_FAULTS)
+def test_stale_index_of_the_document_stops_the_repair(world, name):
+    """어긋난 색인 위에 쓰면 확정 전 확인이 옛 어긋남과 새 실패를 가르지 못한다."""
+    _registry_type(world)
+    assert _skipped(_plan(world)) == {}
+    INDEX_FAULTS[name](world)
+    assert _skipped(_plan(world)) == {NODE: "bm25_stale"}
 
 
 def test_version_owned_rows_are_reported(world):
@@ -326,7 +421,15 @@ def _lose_vector(world, monkeypatch):
     monkeypatch.setattr(SqliteVecStore, "upsert_precomputed", lambda self, texts, metas, ids, vectors: ids)
 
 
+def _lose_registry(world, monkeypatch):
+    """등록부 쓰기가 오류 없이 아무것도 쓰지 않는다."""
+    from opencrab.stores.sql_store import SQLStore
+
+    monkeypatch.setattr(SQLStore, "register_node", lambda self, space, node_type, node_id: None)
+
+
 FAILURES = {
+    "registry_lost": (_registry_type, _lose_registry, "still_inconsistent"),
     "vector_error": (lambda w: (_document_owner(w), _own_edge(w, A)), _fail_vector, "error: RuntimeError"),
     "vector_lost": (lambda w: (_document_owner(w), _own_edge(w, A)), _lose_vector, "vector_not_written"),
 }
@@ -375,6 +478,8 @@ def _recreate_pack(world: World) -> None:
 
 CHANGES = {
     "edge": lambda w: w.run("graph", "DELETE FROM graph_edges WHERE to_id = ?", (NODE,)),
+    "graph": lambda w: w.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.name', 'new') "
+                                      "WHERE node_id = ?", (NODE,)),
     "document": lambda w: w.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.name', 'new') "
                                         "WHERE node_id = ?", (NODE,)),
     "pack": lambda w: w.run("sql", "UPDATE packs SET status = 'partial' WHERE pack_id = ?", (B,)),

@@ -331,9 +331,7 @@ def _evidence(rows: _Rows) -> dict[str, Any]:
 
 def plan(settings: Any, principal: Any, pack: str | None, *, accept: frozenset[str] = frozenset()) -> Plan:
     """고칠 행의 계획을 만든다. 읽기만 한다."""
-    if getattr(settings, "storage_mode", None) != "local" or not getattr(settings, "single_sqlite_file", ""):
-        raise AdminError("unsupported_backend", "packs repair-rows supports the single SQLite file only",
-                         RC_UNSUPPORTED)
+    # 단일 SQLite 배치가 아니면 bound_store가 unsupported_backend로 거부한다.
     table = settings.vector_collection
     with admin.bound_store(settings) as (path, _ident), contextlib.closing(
             admin.connect_read(path, immutable=False)) as conn:
