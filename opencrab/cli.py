@@ -2060,6 +2060,7 @@ def _refuse_on_single_index(command: str) -> None:
 
 def _node_index_doc_store():
     from opencrab.config import get_settings
+    from opencrab.locking import close_quietly
     from opencrab.stores.factory import make_doc_store
 
     if _single_index_mode():
@@ -2067,6 +2068,8 @@ def _node_index_doc_store():
         docs = make_doc_store(get_settings(), create=False)
     else:
         docs = _make_stores(get_settings(), doc=True).doc
+    # 명령이 어떻게 끝나든 닫는다(#978). 닫기의 실패는 이미 낸 결과와 종료 코드를 바꾸지 않는다.
+    click.get_current_context().call_on_close(lambda: close_quietly(docs, "node index document store"))
     if not getattr(docs, "available", False):
         console.print("[red]Doc store unavailable.[/red]")
         raise SystemExit(1)

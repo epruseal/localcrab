@@ -141,9 +141,9 @@ def stamp(
     for key in keys:
         expected = server_values[key]
         if origin == "client" and key in out and out[key] != expected:
+            # The text goes to the caller, so it has no value (#613).
             raise ClientIdentityFieldError(
-                f"{key} is set by the server and cannot be supplied as "
-                f"{out[key]!r}"
+                f"{key} is set by the server and cannot be supplied with a different value"
             )
         out[key] = expected
     return out
