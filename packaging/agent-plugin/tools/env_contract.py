@@ -70,6 +70,7 @@ ENV_CONTRACT: dict[str, str] = {
     # "serve 비도달" 접미는 붙이지 않고 튜너블로만 남긴다.
     "MCP_HTTP_HOST": "튜너블",
     "MCP_HTTP_PORT": "튜너블",
+    "MCP_HTTP_SHUTDOWN_TIMEOUT": "튜너블",
     # #136(#243): dual-era 프로토콜 게이트. 값이 malformed 면(미지 버전,
     # bare-origin 이 아닌 항목, 빈 항목) 기동을 거부하는 튜너블이다.
     # MCP_PROTOCOL_VERSIONS 는 MCPServer.__init__(stdio 포함) 경로에서,
