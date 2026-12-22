@@ -1524,6 +1524,8 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
         failure = {"verified": False, "conflicts": [str(exc)]}
         if getattr(exc, "operation_id", None):
             failure["operation_id"] = exc.operation_id
+        if getattr(exc, "index_notice", None):
+            failure["index_notice"] = exc.index_notice
         if getattr(exc, "manifest_sha256", None):
             failure.update(manifest=exc.manifest_path, manifest_sha256=exc.manifest_sha256)
         console.print_json(json.dumps(failure, ensure_ascii=False))
