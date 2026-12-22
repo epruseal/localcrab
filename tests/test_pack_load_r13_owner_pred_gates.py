@@ -243,7 +243,7 @@ class TestDerivedExportInvariants:
         """#415의 CASE 가드가 `idx_nodes_pack` 인덱스 탐색을 깨지 않았는지
         진짜 스토어(운영 스키마 그대로, 손으로 베낀 DDL 아님)로
         `EXPLAIN QUERY PLAN` 실측 고정. edges 쪽의 같은 성질은
-        `tests/test_issue822_edge_pack_index.py`가 고정한다."""
+        `tests/test_issue822_edge_pack_index_build.py`가 고정한다."""
         _builder, graph, _docs = live
         sqls = pack_load.build_count_sql(SQLITE)
         plan = graph._conn.execute(

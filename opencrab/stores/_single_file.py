@@ -1281,6 +1281,10 @@ class SharedSqliteFile:
     def joined_tx(self) -> Iterator[sqlite3.Connection]:
         """구간 안에서 저장소의 ``_tx()``가 쓰는 합류 트랜잭션(SAVEPOINT)."""
         conn = self.connection()
+        if self.in_unit_of_work and not conn.in_transaction:
+            # #822: SQLite가 단위의 트랜잭션을 이미 되돌렸다. 여기서 저장점을 열면 그것이 새 트랜잭션이 되어
+            # RELEASE가 이 쓰기만 따로 커밋한다.
+            raise RollbackOnlyError("shared unit of work lost its transaction")
         conn.execute("SAVEPOINT tx_join")
         try:
             yield conn
@@ -1289,6 +1293,10 @@ class SharedSqliteFile:
                 conn.execute("ROLLBACK TO SAVEPOINT tx_join")
                 conn.execute("RELEASE SAVEPOINT tx_join")
             except BaseException as rollback_exc:
+                # #822: SQLite가 트랜잭션 전체를 되돌렸으면 단위의 앞선 쓰기도 사라졌다. 호출자가 예외를
+                # 삼켜도 커밋 성공을 보고하지 않게 한다.
+                if self.in_unit_of_work:
+                    self.mark_rollback_only()
                 if self.safe_log_active:
                     logger.error("single SQLite savepoint recovery failed: code=savepoint_failed")
                 else:

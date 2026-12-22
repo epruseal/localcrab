@@ -65,8 +65,10 @@ def _seed(conn, background: int = 60) -> None:
     odd = [
         "{}", '{"pack_id": null}', '{"pack_id": ""}', '{"pack_id": 7}', '{"pack_id": ["p"]}', '{"pack_id": {"x": "p"}}',
         '{"pack_id": "p", "pack_id": "q"}', '{"pack_id": "q", "pack_id": "p"}', '{"PACK_ID": "p"}', '[1, 2]', '"p"',
-        "{pack_id: 'p'}",
     ]
+    if sqlite3.sqlite_version_info >= (3, 42):
+        # JSON5를 모르는 SQLite는 이 행을 손상 JSON으로 보고 색인을 만들지 않는다.
+        odd.append("{pack_id: 'p'}")
     for i, raw in enumerate(odd):
         _raw_edge(conn, "p0", "p5", raw, relation=f"odd{i}")
     _raw_edge(conn, "q0", "bg0", '{"pack_id": "p"}', relation="both-ends-elsewhere")
@@ -300,10 +302,11 @@ def test_first_mutation_builds_and_open_or_read_does_not(pair):
         assert not _has_index(other._conn)
         other.upsert_node("Document", "new", {"pack_id": "p"}, "resource")
         assert _has_index(other._conn)
-        assert not other._edge_pack_index_settled
-        other.upsert_node("Document", "new2", {"pack_id": "p"}, "resource")
-        assert other._edge_pack_index_settled
         assert other._classify_schema(other._conn) == "target"
+        # 밖에서 지워도 다음 변경이 다시 만든다.
+        other._conn.execute(DROP)
+        other.upsert_node("Document", "new2", {"pack_id": "p"}, "resource")
+        assert _has_index(other._conn)
     finally:
         other.close()
 
@@ -341,6 +344,54 @@ def test_corrupt_edge_row_keeps_the_store_writable(pair, caplog):
     assert pack_load.pack_live_counts("z", graph, docs, _NoVec())["edges"] == 1
 
 
+def _interrupt_build(conn) -> None:
+    """색인 생성 문장을 한 번 중단한다. SQLite는 이때 저장점이 아니라 트랜잭션 전체를 되돌린다."""
+    armed = [False]
+
+    def trace(sql: str) -> None:
+        if sql.startswith("CREATE INDEX"):
+            armed[0] = True
+
+    def tick() -> int:
+        if armed[0]:
+            armed[0] = False
+            return 1
+        return 0
+
+    conn.set_trace_callback(trace)
+    conn.set_progress_handler(tick, 1)
+
+
+def test_build_that_loses_the_transaction_fails_one_write_only(pair, caplog):
+    graph, docs = pair
+    _seed(graph._conn)
+    _interrupt_build(graph._conn)
+    with caplog.at_level(logging.WARNING, logger="opencrab.stores.local_graph_store"):
+        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+            graph.upsert_node("Document", "lost", {"pack_id": "p"})
+        assert not graph._conn.in_transaction
+        graph.upsert_node("Document", "kept", {"pack_id": "p"})
+    assert [r.getMessage() for r in caplog.records] == [
+        "edge pack index not built (exception=OperationalError); pack edge reads scan the table"]
+    assert not _has_index(graph._conn)
+    assert graph.get_node("Document", "lost") is None and graph.get_node("Document", "kept") is not None
+
+
+def test_no_sort_directory_skips_the_build(pair, monkeypatch, caplog):
+    from opencrab.stores import local_graph_store
+
+    graph, _docs = pair
+    assert local_graph_store._sort_file_dir_writable()
+    monkeypatch.setattr(local_graph_store.os, "access", lambda *_args, **_kwargs: False)
+    assert not local_graph_store._sort_file_dir_writable()
+    with caplog.at_level(logging.WARNING, logger="opencrab.stores.local_graph_store"):
+        for i in range(2):
+            graph.upsert_node("Document", f"n{i}", {"pack_id": "p"})
+    assert [r.getMessage() for r in caplog.records] == [
+        "edge pack index not built (no writable temporary directory); pack edge reads scan the table"]
+    assert not _has_index(graph._conn) and graph.get_node("Document", "n1") is not None
+
+
 def test_full_database_never_reports_a_lost_write(pair):
     """디스크가 차면 SQLite가 트랜잭션 전체를 되돌릴 수 있다. 성공을 보고한 쓰기는 남아 있어야 한다."""
     graph, _docs = pair
@@ -358,8 +409,10 @@ def test_full_database_never_reports_a_lost_write(pair):
     assert (conn.execute("SELECT 1 FROM graph_nodes WHERE node_id='full'").fetchone() is not None) == reported
 
 
-def test_concurrent_first_mutations_build_one_index(tmp_path):
-    stores = [LocalGraphStore(str(tmp_path / "graph.db")) for _ in range(4)]
+@pytest.mark.parametrize("shared_object", [False, True])
+def test_concurrent_first_mutations_build_one_index(tmp_path, shared_object):
+    path = str(tmp_path / "graph.db")
+    stores = [LocalGraphStore(path)] * 4 if shared_object else [LocalGraphStore(path) for _ in range(4)]
     _seed(stores[0]._conn, background=500)
     barrier, errors = threading.Barrier(len(stores)), []
 
@@ -502,7 +555,10 @@ def test_build_invalidates_each_fts_certificate_once(tmp_path, monkeypatch):
         monkeypatch.setattr(guard, "scan_rowids", scan)
         with pytest.raises(ValueError, match="caller failure"):
             with _unit(shared):
+                # 둘째 변경은 같은 단위가 만든 미커밋 색인을 본다. 그래도 되돌린 뒤에는 다시 만들어야 한다.
                 graph.upsert_node("Document", "lost", {"pack_id": "p"})
+                graph.upsert_node("Document", "lost2", {"pack_id": "p"})
+                assert _has_index(conn)
                 raise ValueError("caller failure")
         _write_all(docs, shared, "rolled-back-build")
         assert not _has_index(conn) and scans == []
@@ -516,6 +572,35 @@ def test_build_invalidates_each_fts_certificate_once(tmp_path, monkeypatch):
         assert sorted(scans) == sorted([f"main.{sfts.FTS}_docsize", f"main.{nbm.FTS}_docsize"])
         monkeypatch.setattr(guard, "scan_rowids", original)
         assert _assert_certificates_hold(conn) == [nbm.FTS, sfts.FTS]
+    finally:
+        graph.close()
+        docs.close()
+
+
+@pytest.mark.parametrize("write_after", [False, True])
+def test_unit_that_swallows_a_lost_transaction_does_not_report_a_commit(tmp_path, monkeypatch, write_after):
+    """SQLite가 단위 전체를 되돌렸는데 호출자가 예외를 삼키면, 앞선 쓰기가 사라진 채 커밋을 보고하면 안 된다."""
+    from opencrab.stores._single_file import RollbackOnlyError, SharedSqliteFile
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    shared = SharedSqliteFile(str(tmp_path / "single.db"))
+    docs = LocalSQLDocStore(shared.db_path, shared=shared)
+    graph = LocalGraphStore(shared.db_path, shared=shared)
+    conn = shared.connection()
+    try:
+        with pytest.raises(RollbackOnlyError):
+            with shared.unit_of_work():
+                docs.upsert_node_doc("resource", "Document", "before", {"pack_id": "p"})
+                _interrupt_build(conn)
+                with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+                    graph.upsert_node("Document", "n", {"pack_id": "p"})
+                if write_after:
+                    docs.upsert_node_doc("resource", "Document", "after", {"pack_id": "p"})
+        assert not conn.in_transaction
+        assert conn.execute("SELECT count(*) FROM doc_nodes").fetchone()[0] == 0
+        with shared.unit_of_work():
+            graph.upsert_node("Document", "n", {"pack_id": "p"})
+        assert graph.get_node("Document", "n") is not None
     finally:
         graph.close()
         docs.close()
