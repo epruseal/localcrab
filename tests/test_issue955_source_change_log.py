@@ -293,10 +293,10 @@ def test_a_large_rowid_of_another_table_does_not_trim_the_log(plain):
 
 def test_the_log_keeps_only_the_newest_rows(plain):
     conn = plain._conn
-    conn.execute(f"INSERT INTO {changes.TABLE}(seq, tag) VALUES (?, 0)", (_last(conn) + changes.KEPT + 5,))
+    last = _last(conn)
+    conn.executemany(f"INSERT INTO {changes.TABLE}(seq, tag) VALUES (?, 0)", [(last + 1,), (last + changes.KEPT - 1,)])
     conn.commit()
-    assert conn.execute(f"SELECT count(*) FROM {changes.TABLE}").fetchone()[0] == 2
     plain.upsert_source("a", "one", {"pack_id": "p"})
-    first, last, count = conn.execute(f"SELECT min(seq), max(seq), count(*) FROM {changes.TABLE}").fetchone()
-    assert (count, last - first) == (2, 1)
-    assert last - first < changes.KEPT
+    # 새 행까지 KEPT개의 번호만 남는다.
+    kept = [last + 1, last + changes.KEPT - 1, last + changes.KEPT]
+    assert [r[0] for r in conn.execute(f"SELECT seq FROM {changes.TABLE} ORDER BY seq")] == kept
