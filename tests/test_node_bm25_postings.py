@@ -104,6 +104,42 @@ def test_repeated_chunks_are_checked_without_a_scan(conn, monkeypatch, changed, 
     assert _both(conn, {1: text, 2: text}) == (same, 0)
 
 
+_REPEATED = [["a", "b", "c"], ["a", "c", "b"], ["b", "a", "c"], ["a", "b", "c"]]
+
+
+@pytest.mark.parametrize(("order", "same"), [
+    ((0, 1, 2, 3), True),
+    ((3, 1, 2, 0), True),
+    ((1, 0, 2, 3), False),
+    ((0, 2, 1, 3), False),
+    ((0, 1, 3, 2), False),
+    ((0, 1, 1, 3), False),
+    ((0, 1, 2, 2), False),
+    ((0, 1, 2), False),
+    ((0, 1, 2, 3, 3), False),
+], ids=["same", "equal_chunks_swapped", "swap_first", "swap_middle", "swap_last", "duplicate_replaces_middle",
+        "duplicate_replaces_last", "chunk_missing", "chunk_duplicated"])
+@pytest.mark.parametrize("repeat", [1, 1000])
+def test_chunks_of_repeated_terms_are_not_accepted_out_of_place(conn, monkeypatch, order, same, repeat):
+    """모든 용어가 되풀이되는 문서에서 조각의 순서 바꿈, 중복, 누락을 받지 않는다."""
+    chunks = _REPEATED if repeat == 1 else [
+        [f"{term}{index}" for index in range(repeat) for term in chunk] for chunk in _REPEATED]
+    if repeat == 1:
+        monkeypatch.setattr(postings, "PHRASE_MAX_TERMS", 3)
+    expected = [term for chunk in chunks for term in chunk]
+    _put(conn, 1, [term for number in order for term in chunks[number]])
+    assert _both(conn, {1: expected}) == (same, 0)
+
+
+@pytest.mark.parametrize("place", range(12))
+def test_same_length_substitution_among_repeated_terms(conn, monkeypatch, place):
+    monkeypatch.setattr(postings, "PHRASE_MAX_TERMS", 3)
+    expected = [term for chunk in _REPEATED for term in chunk]
+    for other in {"a", "b", "c", "x"} - {expected[place]}:
+        _put(conn, 1, [*expected[:place], other, *expected[place + 1:]])
+        assert _both(conn, {1: expected}) == (False, 0)
+
+
 def _long_text(kind):
     words = [f"w{index}" for index in range(3000)]
     return {

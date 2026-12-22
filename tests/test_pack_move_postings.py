@@ -1,13 +1,15 @@
 """#924: 팩 이동이 색인과 문서의 불일치를 계속 거부하고, 노드 수에 비례해 어휘 전체를 읽지 않는다."""
 from __future__ import annotations
 
+import json
 import re
 
 import pytest
 
-from opencrab.auth import principal_scope
+from opencrab.auth import Principal, principal_scope
 from opencrab.ontology.builder import OntologyBuilder
 from opencrab.pack.move import MoveConflictError
+from opencrab.pack.ownership import create_pack
 from opencrab.stores import _fts_rowid_guard as guard
 from opencrab.stores import _node_bm25_sqlite as bm25
 from tests.test_pack_move import _apply, _plan
@@ -35,6 +37,16 @@ def _corrupt(conn, node_id, kind):
     for changed in writes:
         conn.execute(f"INSERT INTO {bm25.FTS}(rowid,tokens) VALUES (?,?)", (doc_key, " ".join(changed)))
     assert _terms(conn, doc_key) != terms
+
+
+def _corrupt_behind_certificate(conn, node_id):
+    """인증을 만든 뒤 숨은 게시물이 드러난 상태를 만든다. 인증은 유효하지만 이 자리를 모른다(#924)."""
+    certificate = guard.acquire(conn, bm25.FTS, f"main.{bm25.VINST}")
+    doc_key = conn.execute(f"SELECT doc_key FROM {bm25.DOCS} WHERE node_id=?", (node_id,)).fetchone()[0]
+    assert doc_key not in certificate.dirty
+    _corrupt(conn, node_id, "overlaid")
+    guard.save(conn, certificate)
+    assert doc_key not in guard.load(conn, bm25.FTS).dirty
 
 
 def _packs(env):
@@ -121,6 +133,110 @@ def test_resume_refuses_a_different_index_before_any_write(env, reverse):
     assert _packs(env) == before
 
 
+@pytest.mark.parametrize("node_id", ["a", "z"])
+@pytest.mark.parametrize("mode", ["apply", "resume", "reverse"])
+def test_damage_unknown_to_the_certificate_is_refused_before_any_write(env, node_id, mode):
+    """인증이 모르는 손상도 실행 전에 드러나 있으면 첫 쓰기 전에 거부한다."""
+    plan = _plan(env)
+    if mode != "apply":
+        def interrupt(index):
+            raise RuntimeError("interrupted")
+
+        with pytest.raises(RuntimeError, match="interrupted") as stopped:
+            _apply(env, plan, after_batch=interrupt)
+    before = _packs(env)
+    with env.shared.unit_of_work() as conn:
+        _corrupt_behind_certificate(conn, node_id)
+    with pytest.raises(MoveConflictError, match="bm25_mapping_content"):
+        if mode == "apply":
+            _apply(env, plan)
+        else:
+            env.mover.resume(env.manifest, backup_to=env.backup, manifest_sha256=stopped.value.manifest_sha256,
+                             reverse=mode == "reverse")
+    assert _packs(env) == before
+
+
+@pytest.mark.parametrize("moved", ["first", "second"])
+def test_cli_reports_damage_that_appears_between_batches_and_recovers(tmp_path, monkeypatch, moved):
+    """배치 사이에 드러난 손상은 끝에서 실패로 보고된다. 색인을 다시 만들고 재개하면 끝난다.
+
+    first는 이미 옮긴 노드의 새 자리, second는 다음 배치가 비우는 옛 자리의 손상이다.
+    """
+    from click.testing import CliRunner
+
+    from opencrab.cli import main
+    from opencrab.pack.move import MoveNodes
+    from tests.test_factory_single_file import _authorized_and_pointed, _make_four, _single_settings
+
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    settings = _single_settings(built.root)
+    monkeypatch.setattr("opencrab.config.get_settings", lambda: settings)
+    stores = _make_four(settings)
+    graph, docs, vec, sql = stores
+    try:
+        shared = sql.shared_file
+        source, owner = shared.connection().execute(
+            "SELECT pack_id,owner_id FROM packs WHERE status='ready'").fetchone()
+        create_pack(sql, owner, "move-target")
+        principal = Principal(user_id=owner, is_local=True, disabled=False)
+        monkeypatch.setattr("opencrab.auth.require_local_principal", lambda: principal)
+        with principal_scope(principal):
+            builder = OntologyBuilder(graph, docs, sql, vec=vec)
+            for node in ("a-move", "z-move"):
+                builder.add_node("resource", "Document", node, {"title": f"title {node}"}, pack_id=source)
+        with shared.unit_of_work() as conn:
+            shared.validate_pack_writes({source: shared.pack_incarnation(source)})
+            while not bm25.is_ready(conn):
+                bm25.backfill_step(conn, docs._row_to_node, 100)
+            bm25.drain(conn, docs._row_to_node, 100)
+    finally:
+        for store in (sql, vec, docs, graph):
+            store.close()
+
+    original = MoveNodes.apply
+    order = []
+
+    def apply(self, plan, **kwargs):
+        order.extend(self._entry_node(plan["entries"][batch[0]]) for batch in plan["batches"])
+
+        def damage(index):
+            if index == 0:
+                with self.shared.unit_of_work() as conn:
+                    _corrupt_behind_certificate(conn, order[0 if moved == "first" else 1])
+
+        return original(self, plan, after_batch=damage, **kwargs)
+
+    monkeypatch.setattr(MoveNodes, "apply", apply)
+    backups, manifest = tmp_path / "backups", tmp_path / "manifest.json"
+    backups.mkdir()
+    runner = CliRunner()
+    failed = runner.invoke(main, ["packs", "move-nodes", "--from", source, "--to", "move-target", "--node-id", "a-move",
+                                  "--node-id", "z-move", "--batch-rows", "1", "--apply", "--manifest", str(manifest),
+                                  "--backup-to", str(backups)])
+    assert len(order) == 2 and failed.exit_code == 1, failed.output
+    report = json.loads(failed.stdout[failed.stdout.index("{\n"):])
+    assert report["verified"] is False and report["conflicts"] == ["bm25_mapping_content"]
+
+    index = ["packs", "bm25-index"]
+    assert runner.invoke(main, [*index, "verify"]).exit_code == 1
+    replay = ["packs", "move-nodes", "--resume", "--manifest", str(manifest),
+              "--manifest-sha256", report["manifest_sha256"], "--backup-to", str(backups)]
+    for args in ([*index, "drop", "--yes"], [*index, "backfill"], [*index, "verify"], replay, [*index, "verify"]):
+        done = runner.invoke(main, args)
+        assert done.exit_code == 0, (args, done.output)
+        if args is replay:
+            assert json.loads(done.output)["verified"] is True
+    stores = _make_four(settings)
+    graph, docs, vec, sql = stores
+    try:
+        packs = sql.shared_file.connection().execute(
+            f"SELECT DISTINCT pack_id FROM {bm25.DOCS} WHERE node_id IN ('a-move','z-move')").fetchall()
+        assert [row[0] for row in packs] == ["move-target"]
+    finally:
+        for store in (sql, vec, docs, graph):
+            store.close()
+
+
 def _vocab_reads(env, tmp_path, tag, ids, *, certified):
     """노드마다 한 배치로 옮기고 (계획, 적용)의 어휘 전체 읽기 수를 센다."""
     with env.shared.unit_of_work() as conn:
@@ -145,7 +261,7 @@ def _vocab_reads(env, tmp_path, tag, ids, *, certified):
                          ids=["short", "long", "long_without_a_unique_term"])
 @pytest.mark.parametrize("certified", [True, False])
 def test_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, words, distinct, certified):
-    """계획과 마지막 snapshot이 한 번씩 읽는다. 인증이 없으면 첫 배치가 한 번 더 읽어 만든다."""
+    """계획, 첫 쓰기 전, 마지막 snapshot이 한 번씩 읽는다. 인증이 없으면 첫 배치가 한 번 더 읽어 만든다."""
     builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
     few, many = ["n0"], ["n1", "n2", "n3", "n4"]
     with principal_scope(env.principal):
@@ -154,6 +270,6 @@ def test_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, words, disti
             builder.add_node("resource", "Document", node, {"title": text}, pack_id="alpha")
     lengths = [row[0] for row in env.conn.execute(f"SELECT dl FROM {bm25.DOCS} WHERE node_id LIKE 'n_'")]
     assert len(lengths) == 5 and all((length > 4096) is (words > 4096) for length in lengths)
-    want = [1, 1 if certified else 2]
+    want = [1, 2 if certified else 3]
     assert _vocab_reads(env, tmp_path, "few", few, certified=certified) == want
     assert _vocab_reads(env, tmp_path, "many", many, certified=certified) == want

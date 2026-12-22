@@ -292,8 +292,11 @@ class MoveNodes:
                 "updated_at": str(row["updated_at"] or ""),
                 "tokens": [(index, term) for index, term in enumerate(terms)]}
 
-    def _collect(self, conn, ids, config, sources=(), certificate=None):
-        """색인의 게시물은 ``certificate``가 있으면 문서마다, 없으면 색인을 한 번 훑어 대조한다(#924)."""
+    def _collect(self, conn, ids, config, sources=(), certificate=None, vacated=()):
+        """색인의 게시물은 ``certificate``가 있으면 문서마다, 없으면 색인을 한 번 훑어 대조한다(#924).
+
+        ``vacated``는 이 실행이 비운 색인 자리다. 다른 문서가 받지 않았으면 게시물이 없어야 한다.
+        """
         result = self._rows(conn, ids, sources)
         docs = {(row["space"], row["node_id"]): row for table, row in result if table == "doc_nodes"}
         mappings = {}
@@ -302,7 +305,8 @@ class MoveNodes:
             mappings[(row["space"], row["node_id"])] = dict(row)
         if set(docs) != set(mappings):
             raise MoveConflictError("bm25_mapping_keys")
-        postings = {}
+        postings = {doc_key: [] for doc_key in vacated if not conn.execute(
+            f"SELECT 1 FROM main.{bm25.DOCS} WHERE doc_key=?", (doc_key,)).fetchone()}
         for key, doc in docs.items():
             mapping, derived = mappings[key], self._derived(doc, config)
             doc_key, tokens = mapping.pop("doc_key"), derived.pop("tokens")
@@ -551,13 +555,14 @@ class MoveNodes:
                                      or entry["owner"] not in revisions):
                 raise MoveConflictError("manifest_format")
 
-    def _check(self, conn, plan, ids, *, final=False, reverse=False, remaining_nodes=None, certificate=None):
+    def _check(self, conn, plan, ids, *, final=False, reverse=False, remaining_nodes=None, certificate=None,
+               vacated=()):
         if self._packs(conn, plan["from"], plan["to"]) != plan["packs"]:
             raise MoveConflictError("pack_incarnation_changed")
         if self._index_config(conn) != plan["index"]:
             raise MoveConflictError("bm25_config_changed")
         self._global_checks(conn, plan["from"], plan["to"])
-        rows = self._collect(conn, set(plan["ids"]), plan["index"], _owners(plan), certificate)
+        rows = self._collect(conn, set(plan["ids"]), plan["index"], _owners(plan), certificate, vacated)
         current = {self._key(table, row): row for table, row in rows}
         expected = [entry for entry in plan["entries"] if self._entry_node(entry) in ids]
         if set(current) != {self._key(item["table"], item["before"]) for item in plan["entries"]}:
@@ -696,7 +701,12 @@ class MoveNodes:
                   "batches": {"count": 0, "max_hold_seconds": 0.0},
                   "logical_targets": 0, "locators_invalidated": False}
         source, target = (plan["to"], plan["from"]) if reverse else (plan["from"], plan["to"])
-        for index, batch in enumerate(self._execution_batches(plan)):
+        batches, vacated = self._execution_batches(plan), set()
+        # 인증은 만든 뒤 드러난 게시물을 모른다. 첫 쓰기 전에 잠금 밖에서 색인을 한 번 훑어 확인한다(#924).
+        with self._snapshot() as conn:
+            self._check(conn, plan, {self._entry_node(plan["entries"][number]) for number in batches[0]},
+                        reverse=reverse, remaining_nodes=set())
+        for index, batch in enumerate(batches):
             entries = [plan["entries"][number] for number in batch]
             ids = {self._entry_node(item) for item in entries}
             with write_lock(str(Path(self.shared.db_path).parent), purpose="pack-move"), self.shared.unit_of_work() as conn:
@@ -708,6 +718,9 @@ class MoveNodes:
                 targets = self._version_batch(conn, plan, remaining, target)
                 pending = [item for item in entries if self._entry_node(item) in remaining]
                 result["done"] += len(entries) - len(pending)
+                vacated.update(row[0] for row in conn.execute(
+                    f"SELECT doc_key FROM main.{bm25.DOCS} WHERE node_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(sorted(remaining)),)))
                 with _version_errors():
                     # logical_targets를 먼저 옮긴다. ON UPDATE CASCADE가 versions.pack_id를 따라 바꾼다.
                     if targets:
@@ -733,7 +746,7 @@ class MoveNodes:
             if after_batch:
                 after_batch(index)
         with self._snapshot() as conn:
-            self._check(conn, plan, set(plan["ids"]), final=True, reverse=reverse)
+            self._check(conn, plan, set(plan["ids"]), final=True, reverse=reverse, vacated=vacated)
             with _version_errors():
                 versions_move.require_consistent(
                     conn, sorted(versions_move.manifest_contents(plan["versions"])), self.table)
