@@ -28,8 +28,8 @@ TABLE_DDL = f"CREATE TABLE {TABLE} (seq INTEGER PRIMARY KEY, tag INTEGER NOT NUL
 def _trigger(name: str, event: str, *values: str) -> str:
     """``values``마다 한 행을 적고 오래된 행을 지우는 트리거.
 
-    지울 자리는 표의 가장 큰 ``seq``로 정한다. ``last_insert_rowid()``는 쓰지 않는다. 조건 때문에 한 행도
-    넣지 않은 INSERT 뒤에는 트리거 바깥의 다른 표에 넣은 rowid이기 때문이다.
+    지울 자리는 표의 가장 큰 ``seq``로 정한다. ``last_insert_rowid()``는 INSERT가 한 행도 넣지 않으면
+    트리거 바깥의 다른 표에 넣은 rowid이므로 쓰지 않는다.
     """
     rows = "".join(f"INSERT INTO {TABLE}(tag, source_id) SELECT random(), {value}; " for value in values)
     return (f"CREATE TRIGGER {name} AFTER {event} ON doc_sources BEGIN {rows}"
