@@ -329,7 +329,11 @@ def test_an_embedding_without_one_vector_for_each_text_is_not_a_saved_vector(fiv
     _assert_no_record(five)
 
 
-@pytest.mark.parametrize("stores", [{}, None, {"documents": None}, {"documents": "okay"}, {"graph": "ok"}])
+@pytest.mark.parametrize("stores", [
+    {}, None, {"documents": None}, {"documents": "okay"}, {"graph": "ok"},
+    # The vector counts only when there is no document store.
+    {"documents": "error: RuntimeError", "chromadb": "ok"}, {"chromadb": "ok"},
+])
 def test_an_unknown_receipt_is_a_500(either, monkeypatch, stores):
     monkeypatch.setattr(source_writer, "write_source",
                         lambda *_a, **_k: {"source_id": "s948", "metadata": {}, "stores": stores})

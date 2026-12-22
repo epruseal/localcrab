@@ -406,7 +406,7 @@ class PgVectorStore:
         # 작업)가 저장 불가능한 배치에 대해 헛수고로 실행되지 않는다.
         [dump_props(meta) for meta in metadatas]
         vectors = self.prepare_upsert_vectors(texts)
-        return self._upsert_vectors(texts, metadatas, ids, vectors, strict_count=False)
+        return self._upsert_vectors(texts, metadatas, ids, vectors)
 
     def prepare_upsert_vectors(self, texts: list[str]) -> list[list[float]]:
         self._require_available()
@@ -416,15 +416,15 @@ class PgVectorStore:
         self, texts: list[str], metadatas: list[dict[str, Any]], ids: list[str],
         vectors: list[list[float]],
     ) -> list[str]:
-        return self._upsert_vectors(texts, metadatas, ids, vectors, strict_count=True)
+        return self._upsert_vectors(texts, metadatas, ids, vectors)
 
     def _upsert_vectors(
         self, texts: list[str], metadatas: list[dict[str, Any]], ids: list[str],
-        vectors: list[list[float]], *, strict_count: bool,
+        vectors: list[list[float]],
     ) -> list[str]:
         self._require_available()
         validate_lengths(texts, metadatas, ids)
-        if strict_count and (len(vectors) != len(texts) or any(len(vec) != self._dim for vec in vectors)):
+        if len(vectors) != len(texts) or any(len(vec) != self._dim for vec in vectors):
             raise ValueError("precomputed vectors do not match texts or dimension")
         reject_batch_pack_conflicts(ids, metadatas)
         serialized_metadata = [dump_props(meta) for meta in metadatas]
