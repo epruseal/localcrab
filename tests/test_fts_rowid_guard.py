@@ -515,9 +515,10 @@ def test_external_rebuild_with_equal_records_drops_the_source_certificate(store)
     assert [row[0] for row in conn.execute(f"SELECT doc FROM {vocab} WHERE term='bbb'")] == [2] != [placed]
 
 
-@pytest.mark.parametrize("row_id", [guard._MARK_ID, guard._DIRTY_ID])
-def test_unreadable_certificate_is_made_again(store, row_id):
+@pytest.mark.parametrize("row", ["_MARK_ID", "_DIRTY_ID"])
+def test_unreadable_certificate_is_made_again(store, row):
     docs, shared, conn = store
+    row_id = getattr(guard, row)
     _warm(docs, shared)
     for fts in (nbm.FTS, sfts.FTS):
         conn.execute(f"UPDATE {fts}_data SET block=x'00ff' WHERE id=?", (row_id,))
@@ -565,10 +566,57 @@ def test_drain_onto_a_dirty_rowid_keeps_it_dirty(store):
     conn.commit()
     _drain(docs, shared)
     assert guard.load(conn, nbm.FTS).dirty == {key}
+    assert conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id='late'").fetchone()[0] != key
     conn.rollback()
     with pytest.raises(sfts.DerivedRowProtectionError):
         with _unit(shared):
             _node(docs, "late", "late update")
+
+
+def test_external_replacement_with_equal_token_count_invalidates(store):
+    """토큰 수가 같으면 평균 레코드가 그대로다. 구조 레코드가 다른 연결의 교체를 드러낸다."""
+    docs, shared, conn = store
+    _warm(docs, shared)
+    key = conn.execute(f"SELECT doc_key FROM {nbm.DOCS}").fetchone()[0]
+    count = conn.execute(f"SELECT count(*) FROM {nbm.VINST} WHERE doc={key}").fetchone()[0]
+    before = [tuple(row) for row in _marks(conn, nbm.FTS)]
+    other = sqlite3.connect(shared.db_path)
+    other.execute(f"DELETE FROM {nbm.FTS} WHERE rowid={key}")
+    other.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES ({key}, ?)", (" ".join(["z"] * count),))
+    other.commit()
+    other.close()
+    after = [tuple(row) for row in _marks(conn, nbm.FTS)]
+    assert after[0] == before[0] and after[1] != before[1]
+    assert guard.load(conn, nbm.FTS) is None
+
+
+def test_hidden_orphan_does_not_join_a_later_document(store):
+    """겹친 자리의 옛 게시물이 병합 뒤 드러나도 갱신한 문서의 단어가 되지 않는다."""
+    docs, shared, conn = store
+    with _unit(shared):
+        for index in range(160):
+            _node(docs, f"fill{index}", " ".join(f"f{index}x{word}" for word in range(40)))
+        _node(docs, "victim", "vworda vwordb")
+    conn.execute(f"INSERT INTO {nbm.FTS}({nbm.FTS}) VALUES ('optimize')")
+    key = conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id='victim'").fetchone()[0]
+    conn.execute(f"DELETE FROM {nbm.DOCS} WHERE doc_key=?", (key,))
+    conn.execute(f"DELETE FROM {nbm.FTS}_docsize WHERE id=?", (key,))
+    conn.execute(f"DELETE FROM {nbm.FTS}_data WHERE id=?", (guard._MARK_ID,))
+    conn.execute(f"INSERT INTO {nbm.PENDING}(space, node_id) VALUES ('s', 'victim')")
+    conn.commit()
+    _drain(docs, shared)
+    assert conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id='victim'").fetchone()[0] == key
+    for index in range(40):
+        with _unit(shared):
+            _node(docs, "victim", f"tick{index}")
+    placed = conn.execute(f"SELECT doc_key FROM {nbm.DOCS} WHERE node_id='victim'").fetchone()[0]
+    assert placed != key
+    terms = {row[0] for row in conn.execute(f"SELECT term FROM {nbm.VINST} WHERE doc=?", (placed,))}
+    assert "tick39" in terms and "vworda" not in terms
+    # 전제 확인: 옛 게시물은 병합 뒤 비운 자리에 실제로 다시 드러났다.
+    left = {row[0] for row in conn.execute(f"SELECT term FROM {nbm.VINST} WHERE doc=?", (key,))}
+    assert "vworda" in left
+    assert guard.load(conn, nbm.FTS).high >= placed
 
 
 def _fail_once(monkeypatch, target, name):

@@ -279,12 +279,15 @@ def _place_rowid(
 ) -> int:
     """매핑이 받은 자리에 게시물이 있었을 수 있으면 있었던 적 없는 자리로 옮긴다.
 
-    잔여가 드러난 자리는 옮기지 않는다. 보호 쓰기는 종전처럼 덮개 행이나 정확 조회로 거부한다.
+    방금 비운 자기 자리도 다시 쓰지 않는다. 겹친 게시물은 FTS5가 세그먼트를 병합할 때까지
+    보이지 않을 수 있다. 보호 쓰기는 받은 자리에 잔여가 드러나 있으면 종전처럼 거부한다.
     """
-    fresh = certificate.high + 1
-    if protected and _covered(conn, rowid):
+    if certificate.never_used(rowid):
         return rowid
-    if certificate.never_used(rowid) or rowid in certificate.dirty or fresh > _rowid_guard.MAX_ROWID:
+    if protected:
+        _require_empty_rowid(conn, rowid, proven=rowid not in certificate.dirty)
+    fresh = certificate.high + 1
+    if fresh > _rowid_guard.MAX_ROWID:
         return rowid
     conn.execute(f"UPDATE {DOCS} SET doc_key=? WHERE doc_key=?", (fresh, rowid))
     return fresh
@@ -333,17 +336,14 @@ def reindex_key(
         f"SELECT doc_key, dl FROM {DOCS} WHERE space=? AND node_id=?", (space, node_id)
     ).fetchone()
     certificate = _certificate(conn, protected)
-    freed: int | None = None
     if old is not None:
         try:
-            proven = certificate is not None and certificate.clean_after_delete(
-                old[0], _covered(conn, old[0])
-            )
+            covered = _covered(conn, old[0])
             conn.execute(f"DELETE FROM {FTS} WHERE rowid=?", (old[0],))
             if protected:
-                _require_empty_rowid(conn, old[0], proven=proven)
-            if protected or proven:
-                freed = old[0]
+                _require_empty_rowid(
+                    conn, old[0], proven=certificate.clean_after_delete(old[0], covered)
+                )
         except Exception as exc:
             if protected:
                 raise DerivedRowProtectionError(
@@ -369,8 +369,8 @@ def reindex_key(
              "" if updated is None else str(updated)),
         )
         new_rowid = cur.lastrowid
-        empty = new_rowid == freed
-        if certificate is not None and not empty:
+        empty = False
+        if certificate is not None:
             new_rowid = _place_rowid(conn, certificate, new_rowid, protected=protected)
             empty = certificate.never_used(new_rowid)
         if protected:
