@@ -119,6 +119,12 @@ class World:
         self.run("vec", f"DELETE FROM {VEC} WHERE node_id = ?", (node_id,))
         self.run("vec", f"INSERT INTO {VEC}({columns}) VALUES ({', '.join('?' * len(values))})", tuple(values))
 
+    def set_vector_metadata_owner(self, node_id: str, pack: str | None) -> None:
+        """벡터 메타데이터의 ``pack_id``만 바꾼다. 파티션은 그대로다."""
+        [(raw,)] = self.run("vec", f"SELECT metadata FROM {VEC} WHERE node_id = ?", (node_id,))
+        meta = json.loads(raw) | {"pack_id": pack}
+        self.run("vec", f"UPDATE {VEC} SET metadata = ? WHERE node_id = ?", (json.dumps(meta), node_id))
+
     def _vector_columns(self) -> set[str]:
         return {row[1] for row in self.run("vec", f"PRAGMA table_info({VEC})")}
 
@@ -402,6 +408,15 @@ def test_leftover_document_of_another_pack_is_an_owner_finding(world):
         assert _hits(world.audit(scope)) == {"document_owner_differs": 1, "document_space_differs": 1}
 
 
+@pytest.mark.parametrize("node_id", [f"{A}-e3", RAW])
+@pytest.mark.parametrize("pack", [B, None])
+def test_vector_metadata_owner_is_checked(world, node_id, pack):
+    """파티션은 맞고 메타데이터의 팩만 다르면 그 팩의 검색에 나오지 않는다. 소유 팩의 결함이다."""
+    world.set_vector_metadata_owner(node_id, pack)
+    assert _hits(world.audit()) == {"vector_owner_differs": 1} == _hits(world.audit(A))
+    assert _hits(world.audit(B)) == {}
+
+
 @pytest.mark.parametrize("axis", ["vector", "source"])
 def test_missing_graph_node_does_not_hide_an_owner_conflict(world, axis):
     """그래프 노드가 없는 id에서 벡터나 원문의 팩이 문서와 다르면 두 팩에 모두 나온다."""
@@ -415,7 +430,10 @@ def test_missing_graph_node_does_not_hide_an_owner_conflict(world, axis):
     assert _hits(world.audit(B)) == {f"{axis}_owner_differs": 1}
 
 
-def test_id_with_documents_in_two_spaces_is_counted_once(world):
+@pytest.mark.parametrize("batch", [1, 500])
+def test_id_with_documents_in_two_spaces_is_counted_once(world, monkeypatch, batch):
+    """두 문서가 같은 묶음에 있어도, 다른 묶음에 있어도 한 번 센다."""
+    monkeypatch.setattr(audit, "_BATCH", batch)
     _document_space(world)
     _graph_missing(world)
     assert _hits(world.audit()) == {"graph_missing": 1} == _hits(world.audit(A))
@@ -434,11 +452,15 @@ def test_vector_owner_is_checked_against_a_source_without_graph_node(world):
         assert _hits(world.audit(scope)) == {"vector_owner_differs": 1}
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("empty", ["{}", '{"pack_id": 0}'])
 @pytest.mark.parametrize("tag, hits", [(A, {}), ("report.pdf", {"vector_owner_differs": 1})])
-def test_source_tag_owns_a_source_only_when_it_names_a_pack(world, tag, hits):
-    """``pack_id``가 없는 원문은 ``source``가 등록된 팩일 때만 그 팩의 것이다."""
-    world.run("docs", "UPDATE doc_sources SET metadata = json_object('source', ?) WHERE source_id = ?",
-              (tag, RAW))
+def test_source_tag_owns_a_source_only_when_it_names_a_pack(world, tag, hits, empty, indexed):
+    """``pack_id``가 없는 원문은 ``source``가 등록된 팩일 때만 그 팩의 것이다. 팩 색인이 있어도 같다."""
+    if indexed:
+        _pack_indexes(world)
+    world.run("docs", "UPDATE doc_sources SET metadata = json_set(?, '$.source', ?) WHERE source_id = ?",
+              (empty, tag, RAW))
     out = world.audit(A)
     assert _hits(out) == hits, out
     assert out["counts"]["doc_sources"] == 1 + (tag == A)  # alpha-src와, 폴백이 맞으면 alpha-raw
@@ -482,8 +504,11 @@ def test_pack_values_that_are_not_strings_name_no_pack(world, value):
                                              ("graph", "graph_nodes", "properties", "node_id", f"{A}-e3")):
         world.run(role, f"UPDATE {table} SET {column} = json_set({column}, '$.pack_id', json(?)) WHERE {key} = ?",
                   (value, row_id))
+    world.run("docs", "UPDATE doc_sources SET metadata = json_set(metadata, '$.source', ?) WHERE source_id = ?",
+              (A, f"{A}-src"))
     whole = world.audit(json_values=True)
     assert SECRET not in json.dumps(whole)
+    assert world.audit(A)["counts"]["doc_sources"] == 1, "문자열이 아닌 pack_id는 source로 메우지 않는다"
     assert set(whole["packs_with_findings"]) == {A}
     tables = whole["checks"]["rows_without_pack"]["tables"]
     assert tables["doc_sources"] == {"count": 1, "fallback_tagged": 0}
@@ -791,6 +816,8 @@ def test_cli_exit_codes_and_output(world):
     unknown = _cli(world, "no-such-pack")
     assert unknown.exit_code == 2 and json.loads(unknown.stdout)["error"] == "pack_not_found"
     assert _cli(world).exit_code == 2 and _cli(world, A, "--all").exit_code == 2
+    world.run("docs", "UPDATE doc_sources SET metadata = json_set(metadata, '$.pack_id', '') WHERE source_id = ?",
+              (f"{B}-src",))
     empty = _cli(world, "")
     assert empty.exit_code == 2 and json.loads(empty.stdout)["error"] == "pack_not_found"
 

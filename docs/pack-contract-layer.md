@@ -876,7 +876,7 @@ opencrab packs audit --all --file <백업 세트>/single.db
 | `document_space_differs` | 문서가 그래프 노드와 다른 공간에 있다 | 실패 |
 | `document_owner_differs` | 문서와 그래프 노드의 소유 팩이 다르다 | 실패 |
 | `source_owner_differs` | 원문의 소유 팩이 그래프 노드(없으면 노드 문서)와 다르다 | 실패 |
-| `vector_owner_differs` | 벡터의 소유 팩이 그래프 노드와 다르다. 그래프 노드가 없으면 노드 문서, 문서도 없으면 원문과 비교한다 | 실패 |
+| `vector_owner_differs` | 벡터의 소유 팩이 그래프 노드와 다르다. 그래프 노드가 없으면 노드 문서, 문서도 없으면 원문과 비교한다. 파티션과 메타데이터의 `pack_id`가 다른 벡터도 여기에 든다. 팩으로 한정한 검색에 나오지 않기 때문이다 | 실패 |
 | `vector_orphan` | 벡터의 id가 그래프, 노드 문서, 원문에 없다 | 실패 |
 | `registry_missing` | 그래프 노드와 같은 공간의 등록부 행이 없다 | 경고 |
 | `registry_type_differs` | 같은 공간의 등록부 행과 형이 다르다 | 경고 |
@@ -901,7 +901,7 @@ opencrab packs audit --all --file <백업 세트>/single.db
 
 ### 소유 팩
 
-행의 소유 팩은 문자열 `pack_id`다. 빈 값, `0`, `false`는 없는 것이다. 다른 숫자, 객체와 배열은 어느 팩의 조회에도 걸리지 않으므로 소유 팩이 없는 행(`rows_without_pack`)으로 센다. 원문에 `pack_id`가 없으면 `source`를 본다. `source`에는 파일 이름 같은 출처도 들어가므로 등록된 팩의 이름일 때만 소유 팩으로 읽는다. 벡터의 소유 팩은 `vec0` 표의 파티션 값이다.
+행의 소유 팩은 문자열 `pack_id`다. 빈 값, `0`, `false`는 없는 것이다. 다른 숫자, 객체와 배열은 어느 팩의 조회에도 걸리지 않으므로 소유 팩이 없는 행(`rows_without_pack`)으로 센다. 원문에 `pack_id`가 없으면 `source`를 본다. `source`에는 파일 이름 같은 출처도 들어가므로 등록된 팩의 이름일 때만 소유 팩으로 읽는다. 벡터의 소유 팩은 `vec0` 표의 파티션 값이고, 메타데이터의 `pack_id`가 그것과 같아야 한다.
 
 ### 스냅숏과 비용
 
