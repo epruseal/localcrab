@@ -486,6 +486,9 @@ def serve(
         # #427: MCP over HTTP never uses WebSocket, and uvicorn's WebSocket
         # handshake lines log the full URL (including ?token=) on uvicorn.error.
         ws="none",
+        # #932: without a value uvicorn waits for running requests forever. A
+        # call that outlives the value is named in the log by mcp_shutdown_scope.
+        timeout_graceful_shutdown=cfg.mcp_http_shutdown_timeout,
     )
 
 

@@ -349,6 +349,12 @@ class Settings(BaseSettings):
     # used to describe was deleted.
     mcp_http_host: str = Field(default="127.0.0.1", alias="MCP_HTTP_HOST")
     mcp_http_port: int = Field(default=8765, alias="MCP_HTTP_PORT")
+    # #932: seconds that `serve --transport http` waits for running requests
+    # after a stop signal. A running write is cut only after this time, so the
+    # value is as long as a stop allows. The cleanup after it has its own limit
+    # (http_app._CLEANUP_SECONDS). Keep the sum below the stop timeout of the
+    # service manager (systemd: TimeoutStopSec, 90 seconds by default).
+    mcp_http_shutdown_timeout: float = Field(default=70.0, gt=0, allow_inf_nan=False, alias="MCP_HTTP_SHUTDOWN_TIMEOUT")
     # #136: dual-era protocol gates. MCP_PROTOCOL_VERSIONS restricts the
     # built-in supported set (comma-separated; subset only -- an unknown
     # version refuses startup; unset/blank = every built-in version). Turning
