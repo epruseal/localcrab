@@ -18,7 +18,7 @@ LocalCrab은 **로컬에서 실행하는 온톨로지 지식 서비스**입니�
 - **팩 내보내기** (선택): 구축한 그래프를 OpenCrab Pack v1 ZIP으로 내보내기 가능.
 - **단일 파일 배치** (선택, 기본 꺼짐): 다섯 SQLite 파일을 root 디렉터리 하나의 `single.db`로 합쳐 운영한다(`SINGLE_SQLITE_FILE`). 전환 절차는 [마이그레이션](#마이그레이션)에 있다.
 
-버전 1.4.0. 버전 규칙은 [Semantic Versioning 2.0.0](https://semver.org/)이고, 공개 API 범위와 버전별 저장소 배치는 [docs/migrations.md](./docs/migrations.md)에 있다.
+버전 2.0.0. 버전 규칙은 [Semantic Versioning 2.0.0](https://semver.org/)이고, 공개 API 범위와 버전별 저장소 배치는 [docs/migrations.md](./docs/migrations.md)에 있다.
 
 ---
 
@@ -60,17 +60,13 @@ opencrab serve
 
 > 벡터 백엔드 기본값은 조건부입니다(`EMBEDDING_BACKEND`·`STORAGE_MODE`에 따라 결정). 상세: [벡터 스토어 백엔드 섹션](#벡터-스토어-백엔드-vector_backend), [벡터 백엔드 매트릭스](./docs/vector-backends.md).
 
-`STORAGE_MODE=kuzu`로 실행하면 문서·벡터·SQL 스토어만 local 모드와 동일하게
-선택되고 그래프는 capability-negative facade가 됩니다. `KuzuGraphStore`는
-Ladybug의 원자적 transaction/CAS 능력을 검증하기 전까지 optional 패키지를 import
-하거나 `graph.kuzu` 경로를 만들지 않습니다. 그래프 호출은 capability 예외를
-냅니다. 이 상태의 qualification은 `python3 -m tests.kuzu_qualification`으로
-읽기 전용 실행합니다.
-
 `STORAGE_MODE=pg`로 실행하면 4스토어(graph/doc/sql/vector) 전부가 PostgreSQL 한
 서버(`POSTGRES_URL`)로 통합됩니다 — `PGGraphStore`/`PgDocStore`/`SQLStore(PG)`/
 `PgVectorStore`(pgvector HNSW), SQLAlchemy 공유 엔진·MVCC 다중 라이터. 설치:
 `pip install ".[pg]"`. 상세: [벡터 스토어 백엔드 섹션](#벡터-스토어-백엔드-vector_backend).
+
+`docker compose up`으로 PostgreSQL과 REST 앱을 함께 띄울 때는 먼저 `.env`에 `COMPOSE_STORAGE_MODE=pg`를 적습니다.
+정하지 않으면 REST 앱이 시작을 거부합니다. 옛 docker 모드의 데이터가 있으면 [마이그레이션 8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로)을 먼저 따릅니다.
 
 > **운영 권장**: 기본은 `STORAGE_MODE=local` — graph/doc/sql/vector(sqlite-vec)를
 > 전부 SQLite 한 규율로 통일해 백업 디렉터리 1개·정합성 관리 대상 1개로 운영합니다.
@@ -79,9 +75,8 @@ Ladybug의 원자적 transaction/CAS 능력을 검증하기 전까지 optional �
 > 라이터, `pip install ".[pg]"`, [벡터 백엔드 매트릭스](./docs/vector-backends.md)의
 > pgvector 절)로 이행하세요. 기존 SQLite에서 PG로 옮기는 데이터 이관(문서, SQL, 벡터는 1:1 복사이며 재임베딩이 없다.
 > 그래프는 아직 이 스크립트로 옮기지 못한다)은 [마이그레이션](#마이그레이션)을 보세요.
-> `docker` 모드(Neo4j+MongoDB+PostgreSQL+Chroma 4종 혼합)는 SaaS 규모가 아니면
-> 비권장입니다 — Neo4j/Mongo 각각의 이점이 4종 스토어를 따로 백업·버전관리·정합성
-> 관리하는 비용을 상회하지 못합니다.
+> 저장소 모드는 이 둘뿐입니다. 2.0.0에서 `docker`(Neo4j, MongoDB, Chroma HTTP)와 `kuzu` 모드를 지웠습니다.
+> 옛 모드의 데이터가 있으면 올리기 전에 [마이그레이션 8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로)을 보세요.
 
 아키텍처 상세는 [ARCHITECTURE.md](./docs/ARCHITECTURE.md) 참고.
 
@@ -364,9 +359,9 @@ export EMBEDDING_BACKEND=openai
 임베딩 백엔드(`EMBEDDING_BACKEND`)와 **독립된 축**으로, 벡터를 어디에 저장·검색할지 고릅니다.
 `VECTOR_BACKEND`를 명시하지 않으면 아래 규칙으로 조건부 결정됩니다.
 
-- `STORAGE_MODE=local`(또는 capability-negative `kuzu`) + `EMBEDDING_BACKEND=openai`(기본) → **`sqlite-vec`**
+- `STORAGE_MODE=local` + `EMBEDDING_BACKEND=openai`(기본) → **`sqlite-vec`**
 - `STORAGE_MODE=pg` → **`pgvector`** (4스토어 PG 통합의 벡터 축)
-- `STORAGE_MODE=docker` 이거나 `EMBEDDING_BACKEND=local`(minilm) → **`chroma`**
+- `STORAGE_MODE=local` + `EMBEDDING_BACKEND=local`(minilm) → **`chroma`**
 - `VECTOR_BACKEND`를 명시하면 항상 그 값이 우선합니다.
 - 예외: `VECTOR_BACKEND=sqlite-vec`를 명시했는데 `EMBEDDING_BACKEND=local`이면 기동 시 `ValueError`(minilm 384d는 sqlite-vec에서 미지원).
 
@@ -381,7 +376,7 @@ Chroma의 "다중 프로세스 동시 쓰기 불가"(자작 flock 층)를 제거
 > 전역 고속화는 `VECTOR_ANN=binary`(binary 2단계 양자화, 기본 off) 옵트인으로 제공 —
 > 상세·마이그레이션·롤백은 [벡터 백엔드 매트릭스 §4.1](./docs/vector-backends.md) 참고. 정확도는 exact라 Chroma HNSW보다 높습니다.
 
-**`chroma` (docker 모드 기본 / local+minilm 조합 기본)**: ChromaDB. 로컬은 PersistentClient, docker는 HttpClient. 기존 동작 100% 보존.
+**`chroma` (local+minilm 조합 기본)**: ChromaDB. 로컬 모드는 PersistentClient, `STORAGE_MODE=pg`에서 명시하면 HttpClient(`CHROMA_HOST`, `CHROMA_PORT`)를 쓴다.
 
 **`pgvector`** (`STORAGE_MODE=pg`에서 자동 선택): PostgreSQL 확장. HNSW 인덱스
 (`m=16, ef_construction=64`, 쿼리 시 `hnsw.ef_search=PG_EF_SEARCH` 기본 500)로
@@ -426,7 +421,8 @@ opencrab serve
 | 다섯 파일에서 단일 파일로 | [5절](./docs/migrations.md#5-다섯-파일에서-단일-파일로), 실행표는 [docs/issue-671-single-db-conversion.md 8.9절](./docs/issue-671-single-db-conversion.md#89-일반화-실행표) |
 | Chroma에서 sqlite-vec로 | [6절](./docs/migrations.md#6-chroma에서-sqlite-vec로) |
 | SQLite에서 PostgreSQL로 | [7절](./docs/migrations.md#7-sqlite에서-postgresql로) |
-| docker 모드에서 local 모드로 | [8절](./docs/migrations.md#8-docker-모드에서-local-모드로) |
+| 지운 백엔드(`docker`, `kuzu` 모드)에서 SQLite로 | [8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로) |
+| 1.4.0에서 2.0.0으로 올리기 | [14절](./docs/migrations.md#14-140에서-200으로-올리기) |
 | 판본 쓰기 켜기(단일 SQLite, 판본 이관 포함) | [11절](./docs/migrations.md#11-판본-쓰기-켜기) |
 | PostgreSQL 판본 설치와 복원 | [12절](./docs/migrations.md#12-postgresql-판본-설치와-복원), 백업은 [docs/live-backup.md](./docs/live-backup.md#postgresql-판본-저장소) |
 
@@ -447,8 +443,9 @@ opencrab serve
 |----------|--------|------|
 | `SINGLE_SQLITE_FILE` | _(비어 있음 = 다섯 파일 배치)_ | 단일 root 안 `single.db`의 절대 경로. 설정하면 `STORAGE_MODE=local`, sqlite-vec, `LOCAL_DATA_DIR`=root가 전제다. [마이그레이션](#마이그레이션) |
 | `LOCAL_DATA_DIR` | `~/.local/share/localcrab` | 로컬 모드 데이터 디렉터리 |
-| `STORAGE_MODE` | `local` | `local` \| `kuzu` \| `docker` \| `pg` |
-| `POSTGRES_URL` | `postgresql://opencrab:opencrab@localhost:5432/opencrab` | PostgreSQL 접속 문자열(`STORAGE_MODE=pg`, `docker`) |
+| `STORAGE_MODE` | `local` | `local`(SQLite) \| `pg`(PostgreSQL) |
+| `COMPOSE_STORAGE_MODE` | _(없음)_ | `docker compose`의 REST 앱이 쓰는 `STORAGE_MODE`. 새 배포는 `.env`에 `pg`를 적는다. 정하지 않으면 REST 앱이 시작을 거부한다 |
+| `POSTGRES_URL` | `postgresql://opencrab:opencrab@localhost:5432/opencrab` | PostgreSQL 접속 문자열(`STORAGE_MODE=pg`) |
 | `LOCALCRAB_ENV_FILE` | `~/.openclaw/localcrab-kure.env` | 표준 환경 파일 경로. 현재 디렉터리 `.env`가 이 파일을 덮는다 |
 | `WRITE_LOCK_TIMEOUT` | `120.0` | 이름 있는 파일 잠금(`write.lock` 포함)을 얻으려고 기다리는 상한(초). 호출자가 대기 시간을 정하지 않을 때의 기본값이다 |
 | `CHROMA_LOCK_TIMEOUT` | `30.0` | 로컬 Chroma 클라이언트를 여는 `chroma.lock` 공유 잠금의 대기 상한(초). 넘으면 거부한다 |
@@ -457,14 +454,9 @@ opencrab serve
 | `MCP_HTTP_PORT` | `8765` | `serve --transport http`의 기본 포트(`--port`가 덮는다) |
 | `MCP_HTTP_SHUTDOWN_TIMEOUT` | `70.0` | `serve --transport http`가 정지 신호 뒤 실행 중인 요청을 기다리는 상한(초). 그 뒤의 정리(최대 10초)와 더한 값을 서비스 관리자의 정지 시한보다 작게 둔다. [종료 순서](docs/issue-932-http-shutdown.md) |
 | `MCP_SERVER_NAME` | `opencrab` | MCP `serverInfo`에 보이는 서버 이름 |
-| `MCP_SERVER_VERSION` | `1.4.0` | MCP `serverInfo`에 보이는 서버 버전 |
-| `NEO4J_USER`, `NEO4J_PASSWORD` | `neo4j`, `opencrab` | docker 모드 Neo4j 계정 |
-| `MONGODB_DB` | `opencrab` | docker 모드 MongoDB 데이터베이스 이름 |
+| `MCP_SERVER_VERSION` | `2.0.0` | MCP `serverInfo`에 보이는 서버 버전 |
 | `CHROMA_COLLECTION` | `opencrab_vectors` | `EMBEDDING_BACKEND=local`일 때 쓰는 Chroma 컬렉션 이름 |
-| `NEO4J_URI` | `bolt://localhost:7687` | docker 모드 Neo4j 접속 주소 |
-| `NEO4J_DATABASE` | _(비어 있음 = 서버 기본 데이터베이스)_ | docker 모드 Neo4j 데이터베이스 이름 |
-| `MONGODB_URI` | `mongodb://root:opencrab@localhost:27017` | docker 모드 MongoDB 접속 문자열 |
-| `CHROMA_HOST`, `CHROMA_PORT` | `localhost`, `8000` | docker 모드 Chroma HTTP 서버 |
+| `CHROMA_HOST`, `CHROMA_PORT` | `localhost`, `8000` | `STORAGE_MODE=pg`에서 `VECTOR_BACKEND=chroma`를 고를 때의 Chroma HTTP 서버 |
 | `MCP_PROTOCOL_VERSIONS` | _(비어 있음 = 내장 버전 전부)_ | `/mcp`(stdio 서버도 같다)가 받을 프로토콜 버전을 내장 집합의 부분집합으로 제한한다(쉼표 구분). 모르는 버전은 기동을 거부한다. [docs/mcp-protocol-compat.md](docs/mcp-protocol-compat.md) |
 | `MCP_ALLOWED_ORIGINS` | _(비어 있음 = loopback 출처만)_ | `/mcp` Origin 검사의 허용 목록(`http(s)://host[:port]`, 쉼표 구분). 형식이 틀리면 기동을 거부한다 |
 | `OPENCRAB_CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | REST 앱(`apps/api`)의 CORS 허용 출처(쉼표 구분). 빈 값으로 두면 교차 출처 접근을 모두 막는다(wildcard로 열리지 않는다) |
@@ -514,20 +506,7 @@ opencrab serve
 
 ---
 
-## Docker 모드 (선택)
-
-`STORAGE_MODE=docker`로 외부 서비스에 연결합니다.
-
-```bash
-STORAGE_MODE=docker opencrab serve
-```
-
-| 역할 | 백엔드 |
-|------|--------|
-| 그래프 | Neo4j (`NEO4J_URI`, `NEO4J_DATABASE`) |
-| 문서 | MongoDB (`MONGODB_URI`) |
-| 벡터 | Chroma HTTP (`CHROMA_HOST:CHROMA_PORT`) |
-| SQL | PostgreSQL (`POSTGRES_URL`) |
+## 로컬 모드 요구사항과 제약
 
 > **SQLite 버전 요구사항**: 로컬 모드는 **SQLite 3.24.0 이상**이면서 **JSON 함수가 활성화된 빌드**가 필요합니다.
 > 하한 3.24.0 은 공유 upsert 경로(`INSERT ... ON CONFLICT (...) DO UPDATE SET`)에서 온다. 이것은 코어 문법이라 버전만으로 보장된다.
@@ -550,10 +529,6 @@ STORAGE_MODE=docker opencrab serve
 > ```
 >
 > **정책 스토어 장애 시 동작 (fail-closed, #78)**: `ReBACEngine.check()` 는 SQL 정책 조회가 예외를 내면 예외를 전파하지 않고 **deny** 를 돌려줍니다. 시작 시 연결에 실패해 `available=False` 인 스토어도 같은 deny 입니다(팩토리는 항상 SQL 스토어를 만들므로 unavailable 은 장애이지 그래프 전용 모드가 아닙니다). 이때 그래프 탐색을 타지 않습니다. 읽지 못한 명시 DENY 행을 그래프 GRANT 가 덮어쓰면 안 되기 때문입니다. 그래서 SQL 장애 중에는 그래프 관계만으로 허용되던 주체도 거부됩니다. 이는 권한 확대가 아니라 의도된 가용성 손실입니다. `check_policy` 가 `True`/`False`/`None` 밖 값을 돌려줄 때도 같은 이유로 deny 입니다. 결정의 `reason` 이 "SQL policy store unavailable", "SQL policy lookup failed" 또는 "SQL policy lookup returned a non-boolean value" 로 시작하므로 기본 deny 와 구분됩니다. 로거 `opencrab.ontology.rebac` 의 WARNING 은 예외 타입명과 subject/permission/resource 만 담고 예외 원문은 담지 않습니다(원문에 DSN 이나 서버 메시지가 섞일 수 있음). 전체 트레이스백은 같은 로거의 DEBUG 에만 남으니 DEBUG 를 켠 로그는 그만큼 민감하게 다루십시오. 장애가 대량 거부로 보이면 이 WARNING 을 먼저 찾으십시오. 재현: `pytest tests/test_rebac_local.py -k TestSQLStoreFailure`.
-
-### Docker → Local 모드 마이그레이션
-
-절차는 [마이그레이션 8절](./docs/migrations.md#8-docker-모드에서-local-모드로)에 있다.
 
 ---
 
@@ -609,12 +584,6 @@ make coverage      # 커버리지 리포트
 import 경로 확인, 린트 범위 차이, 필수 환경변수, 회귀 대사 판정 절차가 전부
 그 문서에 있다.
 
-통합 테스트 (Neo4j·MongoDB·Chroma 도커 필요):
-
-```bash
-OPENCRAB_INTEGRATION=1 pytest tests/ -v
-```
-
 ### PG 파리티 테스트
 
 `STORAGE_MODE=pg` (PGGraphStore/PgDocStore) 골든 파리티 테스트는 `OPENCRAB_PG_TEST_URL`
@@ -632,7 +601,7 @@ opencrab/
   schemas/        YAML 타입 스키마, 스키마 팩, 액션 스키마
   ontology/       빌더, 쿼리, identity, 정규화, 승인, ReBAC
   execution/      워크플로·승인 런타임
-  stores/         Local(SQLite), Kuzu capability-negative facade, PG(pgvector), docker(Neo4j/Mongo/Chroma) 스토어 + 임베딩 EF, 백업과 복원
+  stores/         SQLite와 PostgreSQL(pgvector) 스토어, Chroma 벡터 스토어 + 임베딩 EF, 백업과 복원
   mcp/            MCP 서버 및 툴 레지스트리
   pack/           팩 빌드, 검증, 적재, 내보내기 공용 라이브러리
   billing/        과금 훅과 billing_events

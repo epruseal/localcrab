@@ -1,7 +1,7 @@
 """
-_SqlGraphStoreBase — shared implementation of the 20-method graph-store
-surface (ensure_constraints, upsert_node, get_node, lookup_node_type,
-delete_node, upsert_edge, run_cypher, find_neighbors, find_path, count_nodes,
+_SqlGraphStoreBase — shared implementation of the 18-method graph-store
+surface (upsert_node, get_node, lookup_node_type,
+delete_node, upsert_edge, find_neighbors, find_path, count_nodes,
 list_packs, find_by_relations, get_node_by_id, export_nodes, export_edges,
 upsert_nodes_batch, upsert_edges_batch, plus the store-owned lifecycle trio
 available/ping/close), parameterised by a ``SqlDialect`` (SQLITE or POSTGRES
@@ -36,13 +36,13 @@ ADOPTION CONTRACT — a subclass must:
      connection model (identical division of responsibility to
      ``_sql_doc_base.py``'s adoption contract).
 
-ALL 20 METHODS AND WHERE THEY LIVE:
+ALL 18 METHODS AND WHERE THEY LIVE:
     Shared here (parameterised by ``self._dialect``, no override needed):
-        ensure_constraints, upsert_node, get_node, lookup_node_type,
-        delete_node, upsert_edge, run_cypher, find_neighbors, find_path,
+        upsert_node, get_node, lookup_node_type,
+        delete_node, upsert_edge, find_neighbors, find_path,
         count_nodes, list_packs, find_by_relations, get_node_by_id,
         export_nodes, export_edges, upsert_nodes_batch, upsert_edges_batch
-        (17 methods — the BFS-internal helpers ``_expand``/
+        (15 methods — the BFS-internal helpers ``_expand``/
         ``_fetch_node_props_by_id``/``_fetch_edges_for_node`` are private,
         not counted in the 20).
     Store-owned (per adoption contract point 4): available, ping, close
@@ -84,8 +84,8 @@ THE _prefetch_frontier / _batch_node_props HOOKS (find_neighbors' BFS):
     perf-only, not correctness, gap — but it means adopting LocalGraphStore
     onto this base as-is would slightly loosen (to PG's already-shipped,
     already-benchmarked level) its own historical hub-fanout optimization.
-    The adapters should re-run bench_graph_backends.py after substantial
-    traversal changes because hub fan-out remains load-bearing.
+    Measure again after substantial traversal changes because hub fan-out
+    remains load-bearing.
 
 PACK_ID TYPE UNIFICATION (Stage 6b Deliverable 2, user-approved: unify to
     str): ``list_packs()`` projects pack_id via a raw JSON-field extraction.
@@ -670,13 +670,6 @@ class _SqlGraphStoreBase(abc.ABC):
         """
 
     # ------------------------------------------------------------------
-    # Schema (no-op for both current backends — PRIMARY KEY covers uniqueness)
-    # ------------------------------------------------------------------
-
-    def ensure_constraints(self) -> None:
-        self._require_write_available()
-
-    # ------------------------------------------------------------------
     # Node operations
     # ------------------------------------------------------------------
 
@@ -746,7 +739,7 @@ class _SqlGraphStoreBase(abc.ABC):
     def lookup_node_type(self, node_id: str) -> str | None:
         """Resolve a node_id's type: present (str), absent (None), or raise.
 
-        Three-state contract (#162, mirrors Neo4jStore.lookup_node_type):
+        Three-state contract (#162):
         present/absent both come from a normal query outcome and are not
         raised -- a legacy database is intentionally left inspectable so an
         operator can discover the endpoint type before planning its
@@ -2693,8 +2686,7 @@ class _SqlGraphStoreBase(abc.ABC):
                 )
                 if tx.rowcount(edge_result) != 1:
                     raise GraphMigrationConflict("incident edge snapshot disappeared")
-                # The edge digest is a stored compatibility field only on
-                # Neo4j; SQL derives it from the row, so no extra column is
+                # The edge digest is derived from the row, so no extra column is
                 # written here.  ``edge_digest`` is still computed above to
                 # validate the complete post-reclassification identity.
                 del edge_digest
@@ -2774,14 +2766,6 @@ class _SqlGraphStoreBase(abc.ABC):
     # ------------------------------------------------------------------
     # Query operations
     # ------------------------------------------------------------------
-
-    def run_cypher(
-        self, cypher: str, params: dict[str, Any] | None = None
-    ) -> list[dict[str, Any]]:
-        """Not supported by either SQL backend — returns [] with a warning."""
-        self._require_available()
-        logger.warning("run_cypher() is not supported in %s mode; returning [].", self._dialect.name)
-        return []
 
     def _fetch_node_props_by_id(self, node_id: str) -> tuple[dict[str, Any] | None, bool]:
         """Returns ``(props, corrupted)``. Type-agnostic anchor lookup (#347)
@@ -3224,13 +3208,9 @@ class _SqlGraphStoreBase(abc.ABC):
         SQLite cannot add one without rebuilding the table -- a schema
         generation/migration unit of its own.)
 
-        SQL-backends only, and deliberately not on the GraphStore Protocol
-        (same call as ``search_nodes`` -- see its note there). Neo4j cannot
-        hold a relationship without both endpoints, and its own
-        ``_initialise_schema_state`` already walks every OpenCrab-owned
-        relationship and classifies label/type drift as partial_or_unknown,
-        which gates writes. The SQL classifiers only read DDL and column
-        metadata, never rows -- that asymmetry is the gap this closes.
+        Deliberately not on the GraphStore Protocol (same call as
+        ``search_nodes`` -- see its note there). The schema classifiers only
+        read DDL and column metadata, never rows. This report closes that gap.
 
         A damaged schema still answers rather than raising a driver error:
         ``inspect_graph_identity`` already takes that stance ("expose the
@@ -4415,9 +4395,7 @@ class _SqlGraphStoreBase(abc.ABC):
         matters more than it looks: SQLite treats a bound ``LIMIT -1`` as
         "no limit at all" (verified -- ``LIMIT ?`` with param ``-1`` returns
         every row), so without this guard a negative ``limit`` here would
-        silently return the *entire* unbounded table instead of nothing.
-        Kuzu's ``export_nodes`` applies the same ``limit <= 0`` guard so all
-        backends agree on both ``limit=0`` and negative ``limit``."""
+        silently return the *entire* unbounded table instead of nothing."""
         self._require_available()
         if limit <= 0:
             return []
@@ -4484,8 +4462,7 @@ class _SqlGraphStoreBase(abc.ABC):
         search term can't be misread as a SQL LIKE wildcard.
 
         ``limit <= 0`` short-circuits to ``[]`` without a query (issue
-        #86 boundary check, same class as #120's ``.limit(0)`` Mongo
-        surprise): SQLite treats a NEGATIVE ``LIMIT`` as "no limit at
+        #86 boundary check, same class as #120): SQLite treats a NEGATIVE ``LIMIT`` as "no limit at
         all" (unbounded scan) rather than "zero rows", and PostgreSQL
         raises ``LIMIT must not be negative`` for the same input --
         binding ``limit`` straight into ``LIMIT :lim`` would make this one

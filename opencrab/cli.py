@@ -18,6 +18,7 @@ import json
 import logging
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -236,6 +237,14 @@ def init(force: bool) -> None:
         pkg_dir = Path(__file__).parent.parent
         src = pkg_dir / ".env.example"
 
+    from opencrab.stores.factory import refuse_unmigrated_setup
+
+    try:
+        refuse_unmigrated_setup(_settings_after_init(dst, src, force))
+    except RuntimeError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise SystemExit(1) from exc
+
     if dst.exists() and not force:
         console.print(
             "[yellow].env already exists. Use --force to overwrite.[/yellow]"
@@ -262,6 +271,25 @@ def init(force: bool) -> None:
     )
 
     _bootstrap_local_user()
+
+
+def _settings_after_init(dst: Path, src: Path, force: bool) -> Any:
+    """init이 끝난 뒤의 설정을 .env를 쓰지 않고 구한다.
+
+    init은 새 .env가 가리키는 폴더에 사용자를 만든다. 지금 설정으로 검사하면 그 폴더의 옛 데이터를 놓친다.
+    캐시된 설정을 굳히지 않으려고 새로 읽는다(_single_mode_requested와 같은 이유).
+    """
+    from opencrab.config import Settings, _default_env_files
+
+    if dst.exists() and not force:
+        return Settings()
+    with tempfile.TemporaryDirectory() as folder:
+        planned = Path(folder, ".env")
+        if src.exists():
+            shutil.copy(src, planned)
+        else:
+            _write_default_env(planned)
+        return Settings(_env_file=(*_default_env_files()[:-1], str(planned)))
 
 
 def _bootstrap_local_user() -> None:
@@ -332,7 +360,7 @@ def _write_default_env(path: Path) -> None:
 LOCAL_DATA_DIR={default_data_dir}
 CHROMA_COLLECTION=opencrab_vectors
 MCP_SERVER_NAME=localcrab
-MCP_SERVER_VERSION=1.4.0-localcrab
+MCP_SERVER_VERSION=2.0.0-localcrab
 LOG_LEVEL=INFO
 """
     path.write_text(content)
@@ -549,14 +577,14 @@ def status() -> None:
         table.add_row(name, url, status_text)
 
     # issue #105 codex follow-up: billing_events now lives in its own file
-    # in local/kuzu mode (make_billing_sql_store) and can fail independently
+    # in local mode (make_billing_sql_store) and can fail independently
     # of `sql` -- a corrupt billing.db or a permission problem specific to
     # that one file. BillingHooks swallows a failed table-creation into a
     # WARNING log only (see its `tables_ready` attribute), so without this
     # row `status` could report every configured store OK while every
     # billing event is silently being dropped -- the same "failure is
     # swallowed and nobody notices" shape issue #105 itself was about, one
-    # layer up from emit()'s own return value. pg/docker mode shares `sql`
+    # layer up from emit()'s own return value. pg mode shares `sql`
     # (make_billing_sql_store returns it unchanged there), so its health is
     # already covered by the "SQL" row above -- no separate row needed.
     from opencrab.billing.hooks import BillingHooks
@@ -1368,7 +1396,8 @@ def export_neo4j_pack(
 ) -> None:
     """Export graph store snapshot to OpenCrab Pack v1 JSONL.
 
-    Works with all storage modes (local/kuzu/docker/pg) via STORAGE_MODE env var.
+    Reads the SQLite or PostgreSQL graph that STORAGE_MODE selects. The
+    ``neo4j`` in the command and path names is part of the Pack v1 format.
     """
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings

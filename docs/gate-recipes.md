@@ -280,9 +280,6 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
   `shutil.which("opencrab")`도 못 찾으면 실패(스킵 아님). 재현:
   `"<워크트리>/.venv/bin/pytest" tests/test_agent_plugin_smoke.py -v`
   (PATH에서 `opencrab` 실행파일을 뺀 상태).
-- **통합 테스트(Neo4j, MongoDB, Chroma)**: `OPENCRAB_INTEGRATION=1` 미설정
-  시 스킵. 재현: `OPENCRAB_INTEGRATION=1 "<워크트리>/.venv/bin/pytest" tests/ -v`
-  (해당 서비스가 로컬에 없는 상태에서 실행하면 접속 실패로 드러난다).
 
 ## 6. 회귀 대사
 
@@ -840,9 +837,6 @@ find . -name '__pycache__' -type d -prune -exec rm -rf {} +
 | 테스트 | `test` 타깃 | `--cov=opencrab -o addopts='' --durations=30 --junitxml=.pytest_cache/pytest-results.xml` | 4번 참고, 회귀 대사는 `--cov` 없이 |
 | 커버리지 | `coverage` 타깃 | 위 `--cov` 포함 실행 | 게이트 값(`fail_under`)은 동일하게 발효, 로컬/CI 전용 구분 아님 |
 | 인터프리터 | venv의 `python --version`으로 확인 | `ci.yml`의 `python-version` 설정으로 확인 | 결과 불일치 시 우선 의심 축 |
-
-추가로 CI는 issue80 Neo4j 계열까지 disposable 컨테이너로 띄워 실행하지만
-로컬 기본 게이트는 그렇게 하지 않는다(5번과 연결).
 
 CI는 pytest의 느린 시험 목록을 로그에 남긴다. `Upload test results` 단계는
 이번 실행의 JUnit XML을 `pytest-results` 아티팩트로 수집한다. XML이 없거나

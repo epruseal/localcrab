@@ -369,7 +369,7 @@ def _ingest_into_pack(
         When True (default), ``text`` goes through ``builder.add_node``
         directly: graph + doc_nodes + vector, the vector carrying the NODE's
         assembled text and node-shaped metadata. ``hybrid.ingest`` and
-        ``mongo.upsert_source`` are skipped, so there is no ``doc_sources``
+        ``upsert_source`` are skipped, so there is no ``doc_sources``
         row and the source does not appear in source listings or the
         free-tier source quota.
 
@@ -482,13 +482,8 @@ def _ingest_into_pack(
             item_node_type = _clean_str(item.get("node_type", ""))
             item_node_id = _clean_str(item.get("node_id", ""))
             # Grammar validation BEFORE the probes, not just inside
-            # builder.add_node afterwards. The probes pass node_type to
-            # graph.get_node, and Neo4jStore.get_node interpolates it into
-            # Cypher as a label (f"MATCH (n:{node_type} ...)"). Before the
-            # identity guard existed, every caller-supplied node_type reached
-            # a store only after this whitelist check; keeping that ordering
-            # is what stops an unvalidated label from being interpolated.
-            # validate_node is a pure membership test against the 9-space
+            # builder.add_node afterwards: no store sees a node_type that the
+            # whitelist did not accept. validate_node is a pure membership test against the 9-space
             # manifest, so builder.add_node re-running it costs nothing.
             try:
                 validate_node(item_space, item_node_type).raise_if_invalid()
@@ -570,10 +565,8 @@ def _ingest_into_pack(
             item_relation = _clean_str(item.get("relation", ""))
             item_to_space = _clean_str(item.get("to_space", ""))
             item_to_id = _clean_str(item.get("to_id", ""))
-            # Same ordering rule as the node loop above: the edge probe passes
-            # `relation` to graph.get_edge, and Neo4jStore.get_edge
-            # interpolates it into Cypher (-[r:{relation}]->), so it must
-            # clear the whitelist before any store sees it.
+            # Same ordering rule as the node loop above: `relation` must clear
+            # the whitelist before any store sees it.
             try:
                 validate_edge(item_from_space, item_to_space, item_relation).raise_if_invalid()
             except ValueError as exc:
@@ -692,7 +685,7 @@ def _ingest_into_pack(
         _warn_dropped_alias(apply_pack_tag(meta, pack_id), "source", source_id)
         # issue #52 follow-up: the legacy branch below (text_as_node=False)
         # writes this same `meta` into both the vector store (hybrid.ingest)
-        # and doc_sources (mongo.upsert_source) with no `space` tag, so
+        # and doc_sources (upsert_source) with no `space` tag, so
         # spaces-filtered queries could never match it. The text_as_node=True
         # branch a few lines down already tags its TextUnit node
         # `space="evidence"` — this is the same kind of content (raw
@@ -709,7 +702,7 @@ def _ingest_into_pack(
             # Materialise text as a 9-space evidence/TextUnit graph node so it
             # becomes a grammar-compliant first-class node (graph + doc_nodes +
             # vector), all tagged with pack_id.  builder.add_node handles vector
-            # embedding internally, so we skip hybrid.ingest / mongo.upsert_source
+            # embedding internally, so we skip hybrid.ingest / upsert_source
             # to avoid duplicate writes under the same source_id.
             node_props: dict[str, Any] = {"pack_id": pack_id, "text": text}
             if meta.get("title"):
@@ -935,8 +928,7 @@ def _ingest_into_pack(
 
     # Partial failure = any node/edge write error, or any leftover "error:"/
     # "no match" status sitting in the legacy text-path `stores` dict (chromadb/
-    # documents; the key was renamed from "mongodb" in #148 to match the
-    # name the source writer and REST already use). pack_create/pack_ingest
+    # documents). pack_create/pack_ingest
     # both build their response as
     # {"status": "ok", ..., **ingest_result} — since ingest_result is spread
     # last, this "status" wins over their literal "ok" and callers get an
@@ -1092,8 +1084,8 @@ def content_pack_list(
 
     registry_rows = list_packs_for(ctx["sql"], current_principal())
 
-    # All four backends implement list_packs() natively (Local/PG: SQL GROUP
-    # BY; Kuzu/Neo4j: Cypher aggregation) — see opencrab/stores/_graph_protocol.py.
+    # Every backend implements list_packs() as a SQL GROUP BY — see
+    # opencrab/stores/_graph_protocol.py.
     # Called unfiltered (0): min_nodes filtering now happens below, against
     # the registry-sourced candidate list, not delegated to the store.
     node_count_known = False

@@ -1,7 +1,7 @@
 """
 BM25 keyword search index over ontology node properties.
 
-Operates on the doc store (LocalDocStore / MongoStore) — no external deps.
+Operates on the doc store — no external deps.
 Provides fast, deterministic keyword matching as a complement to vector search.
 
 BM25 parameters:
@@ -407,7 +407,7 @@ def node_size(node: dict[str, Any]) -> int:
 
     The SQL doc stores write ``dump_props`` text, which escapes non-ASCII
     characters. This function measures the same text. A value that JSON cannot
-    carry, such as the ``datetime`` that MongoDB returns, counts as its
+    carry, such as a ``datetime``, counts as its
     ``str``. A size that cannot be measured at all falls back to ``repr``, so
     sizing never fails an index build. PostgreSQL JSONB does not escape
     non-ASCII, so the unit is a per-backend estimate.

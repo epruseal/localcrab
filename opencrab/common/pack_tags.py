@@ -29,8 +29,7 @@ from typing import Any
 LEGACY_PACK_ALIAS_KEY = "pack"
 
 # 폐기된 키. 라이브 행에는 남아 있지만 새 변환은 만들지 않는다. 증분 대조에서
-# 빼지 않으면 전 행이 매 런 chg 로 잡히고, neo4j 는 전달된 키만 SET 하므로
-# 재기록해도 이 키가 사라지지 않아 그 재기록이 영구히 반복된다.
+# 빼지 않으면 이 키를 가진 전 행이 chg 로 잡힌다.
 RETIRED_KEYS = frozenset({LEGACY_PACK_ALIAS_KEY})
 
 

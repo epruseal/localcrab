@@ -407,30 +407,6 @@ def test_unavailable_store_probe_is_skipped(graph):
 
 
 # ---------------------------------------------------------------------------
-# 12. Kuzu get_edge returns a parsed dict (not a raw JSON string), and a
-#     same-pack edge re-ingest passes end-to-end through the real guard
-#     (v2 결함 2 반례).
-# ---------------------------------------------------------------------------
-
-
-def test_kuzu_same_pack_edge_reingest_is_capability_negative():
-    from opencrab.common.graph_identity import (
-        GraphReadCapabilityUnavailable,
-        GraphWriteCapabilityUnavailable,
-    )
-    from opencrab.stores.kuzu_graph_store import KuzuUnavailableGraphStore
-
-    kuzu_graph = KuzuUnavailableGraphStore()
-    assert kuzu_graph.available is False
-    with pytest.raises(GraphWriteCapabilityUnavailable):
-        kuzu_graph.upsert_edge(
-            "Entity", "a", "related_to", "Entity", "b", {"pack_id": "my-pack"}
-        )
-    with pytest.raises(GraphReadCapabilityUnavailable):
-        kuzu_graph.get_edge("Entity", "a", "related_to", "Entity", "b")
-
-
-# ---------------------------------------------------------------------------
 # 13. pack_create + graph unavailable -> pre-blocked BEFORE the registry row
 #     is created; no store written at all (v2 결함 4 반례).
 # ---------------------------------------------------------------------------
@@ -466,13 +442,10 @@ def test_pack_create_graph_unavailable_blocks_before_registry_row(tmp_path):
 # ---------------------------------------------------------------------------
 # 15-16. Grammar validation runs BEFORE any store probe.
 #
-# The probes hand node_type/relation to graph.get_node/get_edge, and
-# Neo4jStore interpolates both into Cypher as identifiers
-# (f"MATCH (n:{node_type} ...)", "-[r:{relation}]->"). Before this guard
-# existed, a caller-supplied node_type/relation reached a store only after
-# builder.add_node/add_edge had run the 9-space whitelist check, so an
-# unvalidated identifier could never be interpolated. These tests pin that
-# ordering: an item whose node_type/relation is not in the manifest must be
+# The probes hand node_type/relation to graph.get_node/get_edge. Before this
+# guard existed, a caller-supplied node_type/relation reached a store only
+# after builder.add_node/add_edge had run the 9-space whitelist check. These
+# tests pin that ordering: an item whose node_type/relation is not in the manifest must be
 # rejected with ZERO probe calls, so no crafted identifier is ever passed to
 # a store method at all.
 # ---------------------------------------------------------------------------
@@ -674,8 +647,8 @@ def test_sql_get_edge_wrong_endpoint_type_returns_none(graph):
 # 21. #177 R4-A: an unresolvable edge endpoint type (lookup_node_type
 #     returning None) must REJECT the edge, not skip the ownership probe.
 #     `None` from lookup_node_type is ambiguous -- "node doesn't exist" and
-#     "the lookup query itself failed" (Neo4jStore.lookup_node_type
-#     swallows transient errors and returns None for both) look identical.
+#     "the lookup query itself failed" (a store that swallows a transient
+#     error returns None for both) look identical.
 #     Treating it as "no conflict, skip the check" let a transient failure
 #     that clears before builder.add_edge's own lookup runs slip a foreign
 #     edge through with no pack_id check at all.

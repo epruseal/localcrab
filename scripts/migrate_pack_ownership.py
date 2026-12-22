@@ -25,23 +25,23 @@ SCOPE (#146's time-box -- read before assuming a backend is covered):
     backfill-pack-id``) rather than re-implementing pack_id backfill --
     that function already infers pack_id from any ``/packs/<id>/`` path
     pattern first, falling back to ``assume_pack_id`` (this script passes
-    the default pack) only when inference finds nothing. pg/kuzu/docker
-    graph backends are skipped with a warning: pack_provenance.py is
+    the default pack) only when inference finds nothing. The pg
+    graph backend is skipped with a warning: pack_provenance.py is
     SQLite-file-specific (same scope the existing CLI command already
-    has), and re-implementing an equivalent for Cypher/PG is out of scope
+    has), and re-implementing an equivalent for PG is out of scope
     here.
-  - Doc: SQL-backed (local/kuzu/pg) via each store's own
+  - Doc: via each store's own
     ``_table``/``_fetch_one``/``_exec_write`` hooks (shared by
-    LocalSQLDocStore and PgDocStore, see _sql_doc_base.py), or Mongo
-    (docker) via a native ``update_many``. A ``doc_nodes`` row missing
+    LocalSQLDocStore and PgDocStore, see _sql_doc_base.py). A
+    ``doc_nodes`` row missing
     pack_id is backfilled with priority graph-twin(exact) ->
     graph-twin(fallback) -> self path-inference -> ``default`` (#146 P1(b),
     PR #177 review round 3) -- it does NOT unconditionally default the way
     an earlier version of this script did. GRAPH-TWIN CONSISTENCY (a doc
     row landing in the SAME pack_id its graph_nodes counterpart resolved
     to) is only GUARANTEED in a mode where the graph stage above is itself
-    in SCOPE (STORAGE_MODE=local, SQLite graph.db) -- in every other mode
-    (pg/kuzu/docker) there is no SQLite graph.db for the twin lookup to
+    in SCOPE (STORAGE_MODE=local, SQLite graph.db) -- in pg mode
+    there is no SQLite graph.db for the twin lookup to
     read, ``_backfill_graph`` already skips there, and that skip already
     demotes ``graph_backfill`` to rc 3 (see SAFETY below), which #147 is
     already documented to refuse to deploy against. A doc row still left
@@ -64,24 +64,11 @@ SCOPE (#146's time-box -- read before assuming a backend is covered):
 
 SAFETY:
   - Defaults to dry-run. Pass --apply to write anything.
-  - WHY the backup is MANDATORY (not merely advised): the kuzu backend
-    requires a SINGLE database connection, and a reader can be live
-    alongside the writer, so there is no safe way to recover in place if
-    this migration's writes go wrong -- the copy taken up front is the only
-    rollback. Other backends (SQLite/PG) tolerate multiple writers, so for
-    them a backup is strongly RECOMMENDED rather than strictly required.
-    The gate below is deliberately uniform across backends anyway: relaxing
-    it per-backend is a behaviour change tracked as a follow-up, not
-    something to slip into this migration. Recorded here so the next reader
-    does not "simplify" the gate away without knowing what it protects.
-    PROVENANCE: this constraint is operator-supplied domain knowledge, not
-    something this repository states anywhere -- nothing under
-    opencrab/stores/ or docs/ asserts it. Re-confirm it against the kuzu
-    driver's own documentation BEFORE acting on it (in particular before
-    relaxing the gate for other backends); do not treat this paragraph as
-    the source of truth.
+  - WHY the backup is MANDATORY (not merely advised): the copy taken up
+    front is the only rollback if this migration's writes go wrong. The
+    gate below is deliberately uniform across backends.
   - --apply requires --backup-to <dir> unless --skip-backup is passed
-    explicitly (the only option for pg/docker mode, where there is no
+    explicitly (the only option for pg mode, where there is no
     single file this script can safely copy -- take a pg_dump/snapshot
     yourself first). What --backup-to actually copies, via the same online
     .backup() pattern as migrate_add_binary_quantization.py: opencrab.db,
@@ -133,24 +120,14 @@ from typing import Any
 DEFAULT_PACK_ID = "default"
 DEFAULT_PACK_TITLE = "Default pack (pre-#146 legacy data)"
 
-# Sentinel distinguishing "key absent" from "key present with a None/falsy
-# value" (#146 P1(b), PR #177 review round 4 R4-C) -- ``dict.get(k) or {}``
-# collapses both, which is exactly the bug: a present-but-non-dict Mongo
-# field (empty list, non-empty list/string, or JSON null) must be EXCLUDED,
-# while an absent key must still fall through to the resolver (a dotted
-# ``$set`` creates the nested document fine when the key never existed).
-_MISSING = object()
-
-
 def _classify_pack_id(raw: Any) -> str:
     """Classify a raw ``pack_id`` value into ``"missing"`` / ``"valid"`` /
     ``"malformed"`` (#146 P1(b), PR #177 review round 6 P1).
 
-    SCOPE -- read this before assuming a call site is covered. Three
-    DOCUMENT-side callers share this predicate: ``_backfill_mongo``,
-    ``_sql_table_existing_pack_ids``, and ``_mongo_existing_pack_ids``.
-    That is what round 6 asked for and no more. NOT converted, deliberately
-    out of scope here: ``_graph_edge_pack_ids`` still does
+    SCOPE -- read this before assuming a call site is covered.
+    ``_sql_table_existing_pack_ids`` uses this predicate, and step 4's
+    missing predicate (``_missing_and_set_sql``) expresses the same rule in
+    SQL. NOT converted, deliberately out of scope here: ``_graph_edge_pack_ids`` still does
     ``if pid: pack_ids.add(str(pid))`` -- it can therefore still coin a
     graph-side pack_id like ``"12345"`` from a numeric value (tracked as a
     follow-up; its worst case, colliding with a foreign-owned string slug,
@@ -159,15 +136,7 @@ def _classify_pack_id(raw: Any) -> str:
     pid``. Do not read this docstring as "every pack_id check in this file
     now agrees".
 
-    What it does fix: before this function existed,
-    ``_mongo_existing_pack_ids`` judged a truthy non-string pack_id one way
-    (via a ``$ne`` query, which on Mongo matches ARRAY ELEMENTS, so
-    ``{"pack_id": [""]}`` escaped it) while step 4's missing predicate
-    (``_missing_and_set_sql``) judged it another (a SQL ``NULL`` / ``''``
-    check). Neither agreed about a document like ``{"pack_id": 12345}`` --
-    it fell through every check uncounted and the run still exited 0.
-
-    - absent (the ``_MISSING`` sentinel), ``None``, or ``""`` -> ``"missing"``
+    - ``None`` (also an absent key) or ``""`` -> ``"missing"``
       -- a normal backfill target, indistinguishable from "key never
       existed" for every purpose this migration cares about.
     - a non-empty ``str`` -> ``"valid"``.
@@ -186,7 +155,7 @@ def _classify_pack_id(raw: Any) -> str:
     ``True``) falls through to ``"malformed"`` rather than being mistaken
     for a numeric special case that might otherwise seem "falsy-safe".
     """
-    if raw is _MISSING or raw is None:
+    if raw is None:
         return "missing"
     if isinstance(raw, str):
         return "valid" if raw else "missing"
@@ -246,10 +215,8 @@ def _graph_edge_pack_ids(graph: Any) -> tuple[set[str], bool]:
     which edges even have a pack_id.
 
     Returns ``(pack_ids, enumerable)``. ``enumerable`` is False when
-    ``graph`` has no ``_table``/``_fetch_all`` (a non-SQL-backed wrapper,
-    e.g. Kuzu/Neo4j) -- re-implementing edge enumeration for a Cypher-style
-    backend is #182 scope, not this migration's; callers must not treat an
-    empty set as "no edge pack_ids" in that case.
+    ``graph`` has no ``_table``/``_fetch_all`` (a non-SQL-backed wrapper);
+    callers must not treat an empty set as "no edge pack_ids" in that case.
     """
     if not (hasattr(graph, "_table") and hasattr(graph, "_fetch_all")):
         return set(), False
@@ -587,10 +554,8 @@ def _missing_and_set_sql(col: str, is_pg: bool) -> tuple[str, str]:
     already IS that classification, expressed in SQL instead of Python. If
     this predicate and ``_classify_pack_id`` are ever allowed to drift (e.g.
     treating a JSON ``false``/``0`` as missing here but not there), PR #177
-    review round 6's malformed-pack_id bug reopens on the SQL-backed doc
-    tables (it originally only reproduced via Mongo's array-matching
-    semantics, but nothing about that bug's root cause -- a truthy
-    non-string value slipping past every check -- is Mongo-specific)."""
+    review round 6's malformed-pack_id bug reopens: a truthy non-string
+    value slips past every check."""
     # The set expression also DROPS the retired `pack` alias (#159/#171): this
     # backfill only touches rows with no pack_id, so a row carrying `pack` alone
     # would otherwise come out with the two ownership tags disagreeing -- exactly
@@ -1001,7 +966,7 @@ def _graph_twin_pack_map(
     disagree about a PG-only row.
 
     Returns ``({}, {}, {}, set())`` when ``graph`` exposes no ``_table``/
-    ``_fetch_all`` hooks (Kuzu/Neo4j) -- that backend's SCOPE gap already
+    ``_fetch_all`` hooks -- that backend's SCOPE gap already
     forces ``graph_backfill`` to ``skipped`` (rc 3, see module docstring
     SAFETY), so callers must not treat an empty map here as "no twins
     exist" (see module docstring's new SCOPE note on doc/graph twin
@@ -1199,152 +1164,8 @@ def _backfill_doc(docs: Any, graph: Any, default_pack_id: str, apply: bool) -> d
             docs, "doc_sources", "metadata", ("source_id",), "source_id", default_pack_id, apply
         )
         return {"doc_nodes": nodes, "doc_sources": sources}
-    if hasattr(docs, "_db"):
-        return _backfill_mongo(docs._db, default_pack_id, apply)
-    print("  doc store is neither SQL- nor Mongo-backed -- skipping.")
+    print("  doc store is not SQL-backed -- skipping.")
     return {"skipped": True}
-
-
-def _backfill_mongo(db: Any, default_pack_id: str, apply: bool) -> dict[str, Any]:
-    """#146 P1(b): applies the SAME existing -> inferred -> assumed
-    priority ``resolve_row_pack_id`` gives ``graph_nodes``/``graph_edges``
-    to every missing Mongo document's own ``properties``/``metadata``,
-    instead of the earlier version's unconditional
-    ``$set: {...pack_id: default_pack_id}``. Mongo (docker mode) has no
-    SQLite graph.db for a twin lookup (module docstring SCOPE) -- only the
-    row's own path-inference, then default, exactly the doc self-inference
-    step the SQL-backed path also falls through to.
-
-    Type judgment happens BEFORE ``resolve_row_pack_id`` is ever called
-    (#146 P1(b), PR #177 review round 4 R4-C): Mongo fields are NATIVE BSON
-    values, not JSON strings like every SQLite-backed column, so
-    ``resolve_row_pack_id``'s own non-dict detection (which normalizes via
-    ``json.loads``) never fires the way it does for SQL rows -- a native
-    Python list or str raises inside ``json.loads`` and is silently
-    swallowed to ``{}`` (a valid, empty dict) by ``_normalize_props``'s
-    malformed-JSON tolerance, so the row is treated as "no pack_id hint"
-    and ends up ``assumed`` -> ``default_pack_id`` instead of excluded.
-    ``["bad"]``/``"bad"`` would therefore still reach a dotted ``$set``
-    under the OLDER "trust the reason string" design -- this function
-    checks ``isinstance(raw, dict)`` itself first so it never asks
-    ``resolve_row_pack_id`` to judge a type it cannot see correctly:
-
-      - the field key is ABSENT (``_MISSING``) -- NOT excluded; a dotted
-        ``$set`` happily creates the nested document, so this still goes
-        through the resolver (-> self path-inference -> default), exactly
-        as before. Excluding an absent key would be over-exclusion.
-      - the field is PRESENT and a ``dict`` -- goes through the resolver
-        normally.
-      - the field is PRESENT and NOT a ``dict`` (``None``, ``""``, ``[]``,
-        a non-empty list/string, ...) -- EXCLUDED, no resolver call, no
-        ``$set`` attempted. This also covers the documented MongoDB
-        failure mode of a dotted ``$set`` under a JSON ``null`` field
-        (``{"properties": null}`` -> "Cannot create field 'pack_id' in
-        element {properties: null}"), which the old code would have
-        walked straight into.
-
-    A resolver-returned ``None`` (the true ``skipped-non-dict``/
-    ``skipped-unresolvable`` case -- unreachable here in practice since
-    ``assume_pack_id=default_pack_id`` is always given, kept as a
-    defensive second net) is also counted as excluded rather than silently
-    dropped.
-
-    Each collection's result dict carries its own ``excluded`` count (like
-    ``_backfill_doc_table``'s SQL-backed sub-dicts already do) so
-    ``_docs_stage_outcome``'s existing demote-to-``skipped`` rule (-> rc 3)
-    reaches Mongo too -- a row left without ANY pack_id violates invariant
-    5 the same way regardless of which backend it lives in.
-    """
-    from opencrab.ontology.pack_provenance import resolve_row_pack_id
-
-    results: dict[str, Any] = {}
-    for collection, field_root, id_field in (
-        ("nodes", "properties", "node_id"),
-        ("sources", "metadata", "source_id"),
-    ):
-        coll = db[collection]
-        total = coll.estimated_document_count()
-        missing_q = {
-            "$or": [
-                {f"{field_root}.pack_id": {"$exists": False}},
-                {f"{field_root}.pack_id": None},
-                {f"{field_root}.pack_id": ""},
-            ]
-        }
-        missing_docs = list(coll.find(missing_q))
-        missing = len(missing_docs)
-        by_pack: dict[str, list[Any]] = {}
-        excluded = 0
-        for doc in missing_docs:
-            raw = doc.get(field_root, _MISSING)
-            if raw is not _MISSING and not isinstance(raw, dict):
-                excluded += 1
-                continue
-            field = raw if raw is not _MISSING else {}
-            # PR #177 review round 6 P1: classify the pack_id VALUE itself
-            # BEFORE ever calling the resolver. missing_q's dotted-equality
-            # $or clauses match ARRAY ELEMENTS (real MongoDB semantics), so
-            # a document like {"properties": {"pack_id": [""]}} lands in
-            # missing_docs even though its pack_id is a truthy list, not a
-            # missing value. Without this check, resolve_row_pack_id's own
-            # ``existing = props.get("pack_id"); if existing: return
-            # str(existing), "existing"`` would stringify that list into a
-            # FABRICATED pack_id like "['']" and write it via update_many
-            # below -- exactly the bug this round closes. Skipping BOTH the
-            # resolver call and update_many for a malformed value keeps this
-            # function's contract identical to the SQL-backed path's, where
-            # _missing_and_set_sql's predicate already excludes such rows
-            # from ever reaching the backfill in the first place.
-            if _classify_pack_id(field.get("pack_id", _MISSING)) == "malformed":
-                excluded += 1
-                continue
-            id_value = doc.get(id_field, "")
-            pack_id, _reason = resolve_row_pack_id(field, {id_field: id_value}, default_pack_id)
-            if pack_id is None:
-                excluded += 1
-                continue
-            by_pack.setdefault(pack_id, []).append(doc["_id"])
-        by_pack_summary = ", ".join(f"{p}: {len(ids)}" for p, ids in sorted(by_pack.items()))
-        print(
-            f"  mongo.{collection}: total={total} missing_pack_id={missing} "
-            f"by_pack={{{by_pack_summary}}} excluded={excluded}"
-        )
-        updated = 0
-        if apply:
-            for pack_id, ids in by_pack.items():
-                # `$unset` also drops the retired `pack` alias (#159/#171) -- this
-                # backfill only selects docs with no pack_id, so a doc carrying the
-                # alias alone would otherwise come out with the two tags
-                # disagreeing. `$unset` on an absent field is a no-op and `$set`
-                # still changes the doc, so the modified_count assertion below
-                # holds unchanged.
-                result = coll.update_many(
-                    {"_id": {"$in": ids}},
-                    {
-                        "$set": {f"{field_root}.pack_id": pack_id},
-                        "$unset": {f"{field_root}.pack": ""},
-                    },
-                )
-                if result.modified_count != len(ids):
-                    raise RuntimeError(
-                        f"mongo.{collection}: expected to backfill {len(ids)} docs "
-                        f"(pack_id={pack_id!r}), actually updated {result.modified_count} "
-                        "-- aborting."
-                    )
-                updated += result.modified_count
-        results[collection] = {
-            "total": total,
-            "missing": missing,
-            "updated": updated,
-            "excluded": excluded,
-            # R5-B (PR #177 review round 5): same shape
-            # _backfill_doc_table's SQL-backed sub-dicts already carry --
-            # ``_register_doc_packs``'s step-3.5 preflight (main()) reads
-            # this to preview which pack_ids a dry-run of this function
-            # would assign, BEFORE step 4 writes anything for real.
-            "by_pack": {pid: len(ids) for pid, ids in by_pack.items()},
-        }
-    return results
 
 
 # ---------------------------------------------------------------------------
@@ -1374,8 +1195,7 @@ def _sql_table_existing_pack_ids(store: Any, table_name: str, prop_col: str) -> 
     it as-is or silently drop it. Uses ``_classify_pack_id`` (#177 review
     round 6 P1) rather than a locally re-derived ``isinstance(pid, str) and
     pid`` check -- the two said the same thing by coincidence, and sharing
-    the predicate keeps this collector and ``_mongo_existing_pack_ids``/
-    ``_backfill_mongo`` from diverging again. See ``_classify_pack_id``'s
+    the predicate keeps the rule in one place. See ``_classify_pack_id``'s
     SCOPE note for the call sites deliberately NOT converted.
     """
     from opencrab.ontology.pack_provenance import _normalize_props
@@ -1404,43 +1224,9 @@ def _sql_table_existing_pack_ids(store: Any, table_name: str, prop_col: str) -> 
     return pack_ids, malformed
 
 
-def _mongo_existing_pack_ids(db: Any) -> tuple[set[str], int]:
-    """(a) of ``_register_doc_packs``'s collection, Mongo (docker mode):
-    every DISTINCT pack_id already present in either collection's own
-    field, across BOTH ``nodes``/``properties`` and ``sources``/
-    ``metadata`` -- see ``_sql_table_existing_pack_ids`` for the SQL-backed
-    counterpart and why this matters.
-
-    FULL-COLLECTION SCAN (#177 review round 6 P1), not the earlier
-    ``$exists``/``$ne`` query -- MongoDB's dotted equality matches ARRAY
-    ELEMENTS, so a document like ``{"properties": {"pack_id": [""]}}``
-    FAILS a ``{"properties.pack_id": {"$ne": ""}}`` filter (one of its
-    array elements DOES equal ``""``) even though the pack_id itself is a
-    truthy list, not an empty string -- the query-based version silently
-    dropped exactly this shape from BOTH the existing-pack_id set AND the
-    malformed count. Reading every document's actual BSON value and
-    classifying it directly via ``_classify_pack_id`` sidesteps Mongo's
-    array-matching semantics entirely -- the classification no longer
-    depends on how a query operator happens to treat a list.
-    """
-    pack_ids: set[str] = set()
-    malformed = 0
-    for collection, field_root in (("nodes", "properties"), ("sources", "metadata")):
-        coll = db[collection]
-        for doc in coll.find():
-            field = doc.get(field_root)
-            raw = field.get("pack_id", _MISSING) if isinstance(field, dict) else _MISSING
-            cls = _classify_pack_id(raw)
-            if cls == "valid":
-                pack_ids.add(raw)
-            elif cls == "malformed":
-                malformed += 1
-    return pack_ids, malformed
-
-
 def _doc_existing_pack_ids(docs: Any) -> tuple[set[str], int]:
     """(a) of ``_register_doc_packs``'s collection, dispatched across
-    whichever doc backend ``docs`` is (SQL-backed local/pg, Mongo, or
+    whichever doc backend ``docs`` is (SQL-backed local/pg, or
     unavailable/unknown -- same dispatch ``_backfill_doc`` itself uses)."""
     if not getattr(docs, "available", True):
         return set(), 0
@@ -1452,19 +1238,15 @@ def _doc_existing_pack_ids(docs: Any) -> tuple[set[str], int]:
             pack_ids |= pids
             malformed += mal
         return pack_ids, malformed
-    if hasattr(docs, "_db"):
-        return _mongo_existing_pack_ids(docs._db)
     return set(), 0
 
 
 def _doc_predicted_pack_ids(stats: dict[str, Any]) -> tuple[set[str], int]:
     """(b) of ``_register_doc_packs``'s collection: every pack_id key of a
     ``_backfill_doc(..., apply=False)`` preview's ``by_pack`` sub-dicts.
-    Works uniformly for the SQL-backed ``{"doc_nodes": {...}, "doc_sources":
-    {...}}`` shape and the Mongo ``{"nodes": {...}, "sources": {...}}``
-    shape -- both now carry ``by_pack`` (see ``_backfill_doc_table`` and
-    ``_backfill_mongo``). ``{"skipped": True}`` (doc store unavailable, or
-    neither SQL- nor Mongo-backed) contributes nothing.
+    The preview has the ``{"doc_nodes": {...}, "doc_sources": {...}}``
+    shape (see ``_backfill_doc_table``). ``{"skipped": True}`` (doc store
+    unavailable, or not SQL-backed) contributes nothing.
 
     A key here being malformed should be structurally impossible --
     everything that populates a ``by_pack`` dict already stores a resolved
@@ -1516,7 +1298,7 @@ def _register_doc_packs(
     READ-ONLY against doc storage: the only write this function performs
     is to the ``packs`` registry (via ``_register_pack_id_candidates``,
     the SAME gate+insert function step 3 uses -- no second registration
-    code path). Nothing is written to ``doc_nodes``/``doc_sources``/Mongo
+    code path). Nothing is written to ``doc_nodes``/``doc_sources``
     here, so an abort from the foreign-owner gate below leaves every doc
     row provably untouched -- that is WHY this runs before step 4, not
     after.
@@ -1652,7 +1434,7 @@ def _backfill_vector(
 
 
 # ---------------------------------------------------------------------------
-# Backup (mandatory before --apply, local/kuzu SQLite only)
+# Backup (mandatory before --apply, local SQLite only)
 # ---------------------------------------------------------------------------
 
 
@@ -1682,9 +1464,9 @@ def _backup_sqlite_files(local_data_dir: str, backup_to: str, settings: Any) -> 
     would turn ``--backup-to``'s existing "local SQLite files only" contract
     into a hard requirement it never had, out of scope for this round (see
     module docstring SCOPE for chroma/pgvector's backup being out of scope
-    entirely). This branch is only ever reached for local/kuzu deployments:
+    entirely). This branch is only ever reached for local deployments:
     ``main()`` already rejects ``--backup-to`` with rc 2 for any deployment
-    where ``not settings.is_local`` (pg/docker), so pgvector never reaches
+    where ``not settings.is_local`` (pg), so pgvector never reaches
     here either.
     """
     import sqlite3
@@ -1876,25 +1658,20 @@ def _stage_outcome(stats: dict[str, Any], pending_keys: tuple[str, ...]) -> tupl
 
 def _docs_stage_outcome(stats: dict[str, Any]) -> tuple[str, str]:
     """Like ``_stage_outcome`` but for ``_backfill_doc``'s nested shape
-    (``{"doc_nodes": {...}, "doc_sources": {...}}`` for SQL-backed stores,
-    ``{"nodes": {...}, "sources": {...}}`` for Mongo -- both are dicts of
+    (``{"doc_nodes": {...}, "doc_sources": {...}}``, a dict of
     sub-dicts carrying their own "missing" count).
 
-    #146 P1(b): a sub-dict carrying a non-zero ``excluded`` count (BOTH
-    ``_backfill_doc_table``'s SQL-backed sub-dicts -- an ``(space, node_id)``
+    #146 P1(b): a sub-dict carrying a non-zero ``excluded`` count (an ``(space, node_id)``
     the graph-twin map reports ambiguous on either the exact or the
     blank-space fallback key, or a row whose own properties/metadata is
-    valid JSON but not an object -- AND, since PR #177 review round 4
-    R4-C, ``_backfill_mongo``'s sub-dicts too -- a document whose
-    properties/metadata field is present but a native non-dict BSON value)
-    demotes this stage to ``skipped`` regardless of ``missing`` -- those
+    valid JSON but not an object) demotes this stage to ``skipped`` regardless of ``missing`` -- those
     rows are left WITHOUT any pack_id by design (never guessed-and-
-    defaulted, see ``_backfill_doc_table``'s and ``_backfill_mongo``'s
-    docstrings), which violates invariant 5 the exact same way the graph
+    defaulted, see ``_backfill_doc_table``'s
+    docstring), which violates invariant 5 the exact same way the graph
     stage's own row-level ``nodes_skipped``/``edges_skipped`` demotion
     (``main()``) does, so it must gate the exit code too."""
     if stats.get("skipped"):
-        return "skipped", "doc store unavailable or not SQL/Mongo-backed"
+        return "skipped", "doc store unavailable or not SQL-backed"
     subs = [sub for sub in stats.values() if isinstance(sub, dict)]
     pending = sum(int(sub.get("missing") or 0) for sub in subs)
     excluded = sum(int(sub.get("excluded") or 0) for sub in subs)
@@ -1964,8 +1741,8 @@ def main(argv: list[str] | None = None) -> int:
             print("! --skip-backup passed: proceeding WITHOUT a backup.")
         else:
             print(
-                "! --apply requires --backup-to <dir> (local/kuzu SQLite) or "
-                "--skip-backup (explicit override -- required for pg/docker, "
+                "! --apply requires --backup-to <dir> (local SQLite) or "
+                "--skip-backup (explicit override -- required for pg, "
                 "where you must take your own backup first). Refusing to "
                 "run.",
                 file=sys.stderr,
@@ -2134,7 +1911,7 @@ def main(argv: list[str] | None = None) -> int:
                     registry_outcome, registry_reason = (
                         "skipped",
                         "graph_edges could not be scanned for pack_id on this backend "
-                        "(no _table/_fetch_all -- e.g. Kuzu/Neo4j, #182 scope) -- an "
+                        "(no _table/_fetch_all) -- an "
                         "edge-only pack_id may exist unregistered",
                     )
                 elif registry_pending == 0:

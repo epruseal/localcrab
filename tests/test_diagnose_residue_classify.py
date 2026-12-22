@@ -93,9 +93,8 @@ class TestAxisFunctionsGraphAndDoc:
     def test_missing_method_is_not_applicable(self, axis_fn, method_name):
         assert axis_fn(_NoMethod(), PACK) == {"state": "not_applicable", "count": None}
 
-    def test_kuzu_style_getattr_then_raise_is_unknown(self, axis_fn, method_name):
-        """Kuzu's ``KuzuUnavailableGraphStore.__getattr__`` makes hasattr()
-        True for every name but raises at call time -- must be caught, not
+    def test_method_that_raises_capability_error_is_unknown(self, axis_fn, method_name):
+        """A method that exists and raises at call time must be caught, not
         misread as not_applicable."""
         from opencrab.common.graph_identity import GraphReadCapabilityUnavailable
 

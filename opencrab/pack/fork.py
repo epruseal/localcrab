@@ -51,25 +51,10 @@ not repeat): a status this module has never seen (a typo, a new backend's
 new string) reads as success under a negative list and as failure here,
 which is the only direction that is safe to be wrong in.
 
-TWO SHAPE CONTRACTS the copy normalises on the way through (issue #201
-review round 6, design §18) -- both live here rather than in the stores
+A SHAPE CONTRACT the copy normalises on the way through (issue #201
+review round 6, design §18) -- it lives here rather than in the stores
 because fork is the one caller that legitimately re-tags rows to a new
 owner:
-
-  LABELS. ``export_nodes_scoped``'s ``labels`` is not uniform. The Neo4j
-    backend's ``upsert_node`` stamps ``_graph_common.GRAPH_BASE_LABEL``
-    beside the domain type and export hands back ``labels(n)`` verbatim,
-    in an order Cypher does not declare; the SQL and Kuzu backends return
-    a bare ``[node_type]``. So no positional read is correct. This module
-    resolves the type ONCE in the §5-1 node loop via
-    ``_graph_common.domain_labels`` and both later consumers -- the §5-2
-    step 12 identity probe and the §5-3 step 14 write -- reuse that value
-    through ``seen_node_types`` rather than re-indexing ``labels``. A node
-    carrying two or more domain labels rejects the whole fork: the
-    destination write stamps exactly one ``node_type``, so no policy can
-    reproduce that shape, and picking one of them is not deterministic.
-    That judgement runs BEFORE the anchor branch, because a row whose type
-    cannot be determined cannot be judged to be the anchor either.
 
   RETIRED ALIASES. A legacy row may carry only the retired ``pack`` key
     with no ``pack_id``. Copied verbatim it reaches the destination writer,
@@ -127,7 +112,6 @@ from opencrab.pack.write_gate import (
     node_identity_conflict,
     source_identity_conflict,
 )
-from opencrab.stores._graph_common import domain_labels
 from opencrab.stores._source_integrity import SourceCopyState, strict_utf8_digest
 from opencrab.stores._vector_base import validate_import_records
 from opencrab.versions import fork as vfork
@@ -233,7 +217,7 @@ def _fork_leg_ok(receipt: Any, kind: str) -> bool:
             and stores.get("vector") == "ok"
         )
     if kind == "edge":
-        # Edges have no vector leg. The docs leg ("audited", a Mongo audit
+        # Edges have no vector leg. The docs leg ("audited", an audit log
         # record) is deliberately excluded here -- design §6-3 only names
         # graph+sql for edges, and a missing audit entry is not a reason to
         # demote a pack to partial.
@@ -937,9 +921,8 @@ def _fork_pack_inner(
             node_errors.append("node missing props['id']; skipped (Tier 1)")
             continue
         raw_props = dict(record["props"] or {})
-        # Neo4j exports include storage metadata alongside user properties.
-        # Read the explicit type before removing those fields, then pass only
-        # writer-safe properties downstream; the graph writer stamps the
+        # A stored row can carry identity fields among its properties. Pass
+        # only writer-safe properties downstream; the graph writer stamps the
         # identity columns itself.
         props = {
             key: value
@@ -950,36 +933,7 @@ def _fork_pack_inner(
         record = dict(record)
         record["props"] = props
         labels = record.get("labels") or []
-        # design §18-3: `labels` is not uniform across backends and its order
-        # is undeclared (Neo4j returns the marker plus the domain type from
-        # `labels(n)`; SQL/Kuzu return a single-element `[node_type]`), so the
-        # type is read through `domain_labels` here ONCE and every downstream
-        # consumer reuses the result via `seen_node_types` rather than
-        # re-indexing `labels`.
-        domain = domain_labels(labels)
-        # The labels are the portable export shape: SQL/Kùzu return one
-        # domain label, while Neo4j returns that label plus its marker in an
-        # unspecified order.  The optional ``node_type`` field is a storage
-        # compatibility field, not a substitute for resolving the exported
-        # label shape.  In particular, a marker-only row must remain a
-        # missing-type Tier 1 defect instead of silently trusting a stale
-        # explicit column value.
-        node_type = domain[0] if len(domain) == 1 else None
-        if len(domain) >= 2:
-            # Decided BEFORE the anchor branch below on purpose: a row whose
-            # type cannot be determined cannot be judged "is this the anchor"
-            # either. Deliberately NOT `_declared_limit_reject` -- that helper
-            # is for shapes the #197 identity-scope limit covers and it
-            # prescribes "rename the colliding id", neither of which applies
-            # to a multi-label node.
-            raise _reject(
-                f"node {node_id!r} carries more than one domain label "
-                f"({', '.join(repr(name) for name in domain)}); the fork cannot "
-                "reproduce that shape because a node write stamps exactly one "
-                "node_type, and the export's label order is undeclared so picking "
-                "one of them is not deterministic -- collapse it to a single "
-                "domain label"
-            )
+        node_type = labels[0] if labels else None
         space = props.get("space")
         if node_id == src_anchor:
             # The source pack's OWN anchor is never copied as an ordinary

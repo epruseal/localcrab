@@ -14,19 +14,6 @@ inter-copy differences found, no parameterisation needed):
       pg_doc_store._SCHEMA_IDENT_RE, pg_vector_store._IDENT_RE, and
       sqlite_vec_store._IDENT_RE.
 
-C3 UPDATE: opencrab/stores/kuzu_graph_store.py originally re-implemented the
-    pack-filter 3-rule policy INLINE in ``find_neighbors()`` /
-    ``_find_neighbors_1hop()``, on the assumption that its Cypher result rows
-    didn't carry a standalone node/edge properties dict shaped for these
-    helpers. Verification found ``_parse()`` (opencrab/stores/_json.py)
-    already returns a plain dict for both, so no restructuring was needed —
-    the module now imports and calls ``_node_passes``/``_edge_passes``
-    directly. This also fixed two real divergences the inline copy had from
-    the policy below: it compared a node's raw ``pack_id`` (no ``str()``
-    cast, so a numeric pack_id failed a string ``pack_ids`` filter) and
-    treated a falsy pack_id (e.g. ``""``) as a real foreign pack_id (always
-    excluded) instead of "no pack_id" (governed by ``include_unpackaged``).
-    See tests/test_store_seams_misc.py::TestKuzuPackFilterEquivalence.
 """
 
 from __future__ import annotations
@@ -47,16 +34,8 @@ logger = logging.getLogger(__name__)
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # Node-property fields ``HybridQuery.keyword_search()``
-# (opencrab/ontology/query.py) matches a keyword against on the Local/PG/Kuzu
-# path. Shared by every graph-store backend's ``search_nodes()``
-# (_sql_graph_base.py, kuzu_graph_store.py) so those two implementations'
-# field lists can't drift apart (issue #86). Documented (not declared as an
-# actual member -- see that Protocol's docstring for why) in the GAP TABLE
-# of ``search_nodes``'s Protocol, _graph_protocol.py. query.py's own Neo4j
-# Cypher CONTAINS branch does NOT import this constant -- it still hardcodes
-# a 3-field subset (name/description/text, missing title/label/summary),
-# a pre-existing Local/Kuzu-vs-Neo4j field-list mismatch tracked separately
-# as issue #129, out of this issue's scope.
+# (opencrab/ontology/query.py) matches a keyword against, through the graph
+# store's ``search_nodes()`` (_sql_graph_base.py).
 #
 # ALSO THE WHITELIST for ``search_nodes(..., fields=...)`` (issue #86 bot
 # finding): the SQL backend interpolates each field name directly into a
@@ -87,12 +66,7 @@ def _validate_search_fields(fields: tuple[str, ...]) -> None:
     flagged: ``keyword`` was already a bound parameter (safe), ``fields``
     was raw string interpolation (not).
 
-    Called by both SQL and Kuzu ``search_nodes()`` even though Kuzu's own
-    use of ``fields`` (a plain ``dict.get(f)`` lookup, never interpolated
-    into Cypher text) has no injection surface of its own -- this keeps a
-    bad ``fields`` argument failing the SAME way (a loud ``ValueError``) on
-    every backend instead of "SQL error/wrong rows" on one and
-    "silently ignored" on another. REJECTS rather than silently dropping
+    REJECTS rather than silently dropping
     unknown fields: dropping would change a caller's result set with no
     signal about why, which is worse than a loud, immediate failure.
 
@@ -244,8 +218,7 @@ def _space_passes(props: dict[str, Any], space_set: set[str] | None) -> bool:
     — this mirrors the BM25 (``bm25.py``'s ``doc.get("space") not in
     spaces``) and vector (``sqlite_vec_store.py``) legs, which both treat a
     missing/foreign space as a hard exclude. ``props["space"]`` is expected
-    to already be folded in via ``_merge_space`` for the SQL/Kuzu backends
-    (native on Neo4jStore).
+    to already be folded in via ``_merge_space``.
     """
     if not space_set:
         return True
@@ -341,19 +314,9 @@ def _valid_space(value: Any) -> str | None:
 
 def _normalize_space(props: dict[str, Any], space_id: str | None) -> tuple[dict[str, Any], str | None]:
     """Reconcile a node's two space representations BEFORE a write lands
-    (issue #118), so ``space_id`` (the column SQL/Cypher predicates filter
+    (issue #118), so ``space_id`` (the column SQL predicates filter
     on) and ``props["space"]`` can never diverge for any node written
-    through ``upsert_node``/``upsert_nodes_batch`` again. Shared by
-    ``_sql_graph_base.py`` (SQLite + PG), ``kuzu_graph_store.py``, and
-    ``neo4j_store.py`` -- issue #118 codex review [2]: before this, Neo4j's
-    own inline ``if space_id: props["space"] = space_id`` (explicit argument
-    wins) and this function's precedence (JSON wins, matching ``_merge_space``
-    below) picked DIFFERENT winners for the same conflicting input, so the
-    same ``upsert_node(..., properties={"space": "B"}, space_id="A")`` call
-    landed as space "B" on SQL/Kuzu but space "A" on Neo4j -- a cross-backend
-    inconsistency worse than the single-store divergence this function
-    exists to close. All three backends now call this one function, so they
-    cannot drift again.
+    through ``upsert_node``/``upsert_nodes_batch`` again.
 
     PRECEDENCE: the explicit ``space_id`` ARGUMENT wins when it is a valid,
     truthy string -- not ``props["space"]``. This is the reverse of
@@ -361,9 +324,7 @@ def _normalize_space(props: dict[str, Any], space_id: str | None) -> tuple[dict[
     is a deliberate choice, not an oversight: an explicit ``space=`` the
     caller passed to ``upsert_node`` is the least-surprising authority --
     silently letting an incidental key in an arbitrary ``properties`` dict
-    override it is not. It is also what Neo4j already did (the actual
-    precedent named in the issue), so this makes SQL/Kuzu match Neo4j
-    instead of the other way around. Re-measured live 2026-08-06 (see PR
+    override it is not. Re-measured live 2026-08-06 (see PR
     description) across every combination the two values can disagree on
     (not just "both present and different" -- also JSON-truthy/column-NULL,
     the case codex review [1] pointed out the first measurement missed): 0
@@ -388,7 +349,7 @@ def _normalize_space(props: dict[str, Any], space_id: str | None) -> tuple[dict[
     caller's invalid, e.g. non-string, argument -- see ``_valid_space``).
 
     SCOPE: this closes the divergence for every write going through
-    ``upsert_node``/``upsert_nodes_batch``/Neo4jStore's own ``upsert_node``
+    ``upsert_node``/``upsert_nodes_batch``
     from here on. It does NOT retroactively fix rows already divergent
     before this shipped (measured 0 live, so nothing to backfill), and it
     does NOT cover writers that bypass these methods entirely -- two
@@ -397,7 +358,7 @@ def _normalize_space(props: dict[str, Any], space_id: str | None) -> tuple[dict[
     directly (codex review [4]/[7]); left as-is per that review (a
     follow-up, not this fix's scope), noted here so this docstring does not
     overstate the invariant's reach.
-    # ponytail: SQL/Cypher predicates (find_neighbors, export_nodes,
+    # ponytail: SQL predicates (find_neighbors, export_nodes,
     # count_exported_nodes, _scan_space_matching) still filter on the raw
     # space_id column, not an effective-space expression -- a row written
     # out-of-band (the two scripts above, a direct DB edit, a restored
@@ -438,7 +399,7 @@ def _merge_space(props: dict[str, Any], space_id: Any) -> dict[str, Any]:
 
     Consumers read the space from props (e.g. ``_resolve_space`` in
     opencrab/pack/neo4j_export.py, which the protocol's export docstring names
-    as the shape's consumer), so on the SQL/Kuzu backends they silently saw
+    as the shape's consumer), so they silently saw
     nothing: measured 2026-07-29 on a live store, 206,817 of 248,304 nodes
     (83.3%) had no ``space`` key, which dropped 88% of the candidates in the
     BM25 space filter (``ontology/query.py``), emptied the space field in
@@ -480,38 +441,3 @@ def _merge_space(props: dict[str, Any], space_id: Any) -> dict[str, Any]:
     if not space_id or _valid_space(props.get("space")):
         return props
     return {**props, "space": space_id}
-
-
-# ---------------------------------------------------------------------------
-# Label shape (design §18-3, issue #201)
-# ---------------------------------------------------------------------------
-
-#: The marker label ``Neo4jStore.upsert_node``'s ``MERGE`` stamps on EVERY node
-#: alongside its domain type -- see the ``MERGE (n:OpenCrabNode:{node_type} ...)``
-#: literal there. It is a storage-layer artefact, never a node's domain type, so
-#: any consumer that wants the type must filter it out (``domain_labels`` below).
-#: Named here rather than in ``neo4j_store`` because the CONSUMERS live outside
-#: that module and this file is already the backend-shared shape helper's home.
-GRAPH_BASE_LABEL = "OpenCrabNode"
-
-
-def domain_labels(labels: Any) -> list[str]:
-    """The domain type labels in *labels*, i.e. everything except
-    :data:`GRAPH_BASE_LABEL`, in the input's own order.
-
-    Exists because ``export_nodes_scoped``'s ``labels`` is NOT uniform across
-    backends: the SQL and Kuzu stores return a single-element ``[node_type]``,
-    while Neo4j returns ``labels(n)`` -- the marker plus the domain type, in an
-    order Cypher does not declare. So neither ``labels[0]`` nor ``labels[-1]``
-    is a correct way to read a node's type, and a consumer that needs the type
-    must ask this function instead.
-
-    Filters the marker ONLY. A label that is not a known node type is still a
-    domain label here (callers decide what to do with an unrecognised type);
-    dropping it would silently turn a two-label node into a one-label node and
-    hide exactly the ambiguity callers need to see.
-
-    Returns a new list; the input is never mutated. A ``None``/empty input
-    yields ``[]``.
-    """
-    return [label for label in (labels or []) if label != GRAPH_BASE_LABEL]
