@@ -156,24 +156,60 @@ def test_damage_unknown_to_the_certificate_is_refused_before_any_write(env, node
     assert _packs(env) == before
 
 
-def test_resume_points_to_the_index_check_it_cannot_do(env):
-    """끝에서 거부된 이동을 색인 재구성 없이 재개하면 앞선 실행이 비운 자리의 손상을 보지 못한다."""
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("ended", ["refused", "interrupted"])
+def test_replay_does_not_turn_damage_of_an_earlier_run_into_success(env, reverse, ended):
+    """앞선 실행이 비운 자리에 게시물이 남아 있으면 재개와 역방향도 끝에서 거부한다."""
     def damage(index):
         if index == 0:
             with env.shared.unit_of_work() as conn:
                 _corrupt_behind_certificate(conn, "z")
+        elif ended == "interrupted":
+            raise RuntimeError("interrupted")
 
-    with pytest.raises(MoveConflictError, match="bm25_mapping_content") as refused:
+    with pytest.raises((MoveConflictError, RuntimeError), match="bm25_mapping_content|interrupted") as stopped:
         _apply(env, _plan(env), after_batch=damage)
-    result = env.mover.resume(env.manifest, backup_to=env.backup, manifest_sha256=refused.value.manifest_sha256)
-    assert result["verified"] and "bm25-index verify" in result["index_notice"]
-    assert not env.docs.node_bm25_verify()["ok"]
+    assert isinstance(stopped.value, MoveConflictError) is (ended == "refused")
+    assert _packs(env) == {"a": "destination-long", "z": "destination-long"}
+    for _ in range(2):
+        with pytest.raises(MoveConflictError, match="bm25_index_damaged"):
+            env.mover.resume(env.manifest, backup_to=env.backup, manifest_sha256=stopped.value.manifest_sha256,
+                             reverse=reverse)
 
 
-def test_apply_checks_its_own_places_and_needs_no_notice(env):
-    result = _apply(env, _plan(env))
-    assert result["verified"] and "index_notice" not in result
+def test_apply_leaves_a_sound_index(env):
+    assert _apply(env, _plan(env))["verified"]
     assert env.docs.node_bm25_verify()["ok"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_replay_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, reverse):
+    """첫 쓰기 전, 마지막 snapshot, 색인 전체 검사가 한 번씩 읽는다."""
+    any_read = re.compile(rf"FROM\s+(?:main\.)?{bm25.VINST}\b(?!\s+WHERE term=)", re.IGNORECASE)
+    builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
+    with principal_scope(env.principal):
+        for index in range(6):
+            builder.add_node("resource", "Document", f"n{index}", {"title": f"text {index}"}, pack_id="alpha")
+    counts = []
+
+    def interrupt(index):
+        raise RuntimeError("interrupted")
+
+    for tag, ids in (("few", ["n0", "n1"]), ("many", ["n2", "n3", "n4", "n5"])):
+        manifest = tmp_path / f"{tag}.json"
+        plan = env.mover.plan("alpha", "destination-long", node_ids=ids, batch_rows=1)
+        with pytest.raises(RuntimeError, match="interrupted") as stopped:
+            env.mover.apply(plan, manifest=manifest, backup_to=env.backup, after_batch=interrupt)
+        seen = []
+        env.conn.set_trace_callback(seen.append)
+        try:
+            result = env.mover.resume(manifest, backup_to=env.backup, reverse=reverse,
+                                      manifest_sha256=stopped.value.manifest_sha256)
+        finally:
+            env.conn.set_trace_callback(None)
+        assert result["verified"] and result["batches"]["count"] == len(ids)
+        counts.append(sum(1 for sql in seen if any_read.search(sql)))
+    assert counts == [3, 3]
 
 
 @pytest.mark.parametrize("moved", ["first", "second"])
@@ -241,6 +277,9 @@ def test_cli_reports_damage_that_appears_between_batches_and_recovers(tmp_path, 
     assert runner.invoke(main, [*index, "verify"]).exit_code == 1
     replay = ["packs", "move-nodes", "--resume", "--manifest", str(manifest),
               "--manifest-sha256", report["manifest_sha256"], "--backup-to", str(backups)]
+    again = runner.invoke(main, replay)
+    assert again.exit_code == 1 and json.loads(again.stdout)["verified"] is False, again.output
+    assert ("bm25_mapping_content" if moved == "first" else "bm25_index_damaged") in again.output
     for args in ([*index, "drop", "--yes"], [*index, "backfill"], [*index, "verify"], replay, [*index, "verify"]):
         done = runner.invoke(main, args)
         assert done.exit_code == 0, (args, done.output)
