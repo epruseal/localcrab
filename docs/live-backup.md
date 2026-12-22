@@ -49,6 +49,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 | `--lock-timeout 초` | `write.lock`을 기다릴 최대 시간. 기본값은 환경변수 `OPENCRAB_BACKUP_LOCK_TIMEOUT` 또는 60초다. 단일 SQLite 모드에서는 이어서 얻는 `billing.db.lock`의 대기에도 같은 값을 쓴다. 어느 쪽도 벽시계 종료 상한은 아니다. |
 | `--json` | 최종 매니페스트에 만든 세트의 경로(`set_dir`)를 더한 JSON 객체 하나를 표준 출력에 낸다. `set_dir`는 만든 세트의 경로이며(`--to`에 상대 경로를 주면 상대 경로로 나온다) `MANIFEST.json` 파일에는 없다. 진행 메시지는 표준 오류로 간다. 스크립트에서 쓰기 좋다. |
 | `--verify 세트경로` | 백업 대신 이미 만든 세트를 검증한다. 쓰지 않는다. 검증 범위는 [검증의 한계](#검증의-한계)를 읽는다. |
+| `--allow-missing-tables` | 단일 SQLite 모드 전용이다. 원본 표가 없어진 DB의 손상 사본을 만든다. 진단용이며 복원에는 쓸 수 없다([단일 SQLite 모드](#단일-sqlite-모드671)). |
 
 종료 코드는 성공 `0`, 실패 `1`이다.
 
@@ -102,6 +103,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 - `lock`: 이 도구의 잠금 블록의 값이다. `wait_seconds`(잠금을 기다린 시간), `held_seconds`(블록 길이), `acquired_at`, `released_at`(블록 시작과 끝).
 - `entries`: 대상별 `label`, `status`(`verified`, `unverified`, `skipped`, `excluded`), 세트 안 상대 경로(`path`, 복사한 항목에만 있다). SQLite 항목에는 `capture`, `journal_mode`, `mcp_write_tools_hold_write_lock`이 더해진다.
 - `files`: 세트 안 상대 경로별 `size`와 `sha256`. 링크는 `symlink: true`.
+- `single_db_damaged`: `--allow-missing-tables`로 만든 손상 사본에만 있다. `missing_tables`가 없어진 원본 표의 이름이다.
 
 절대 경로, 호스트명, 사용자명은 매니페스트에 쓰지 않는다. 세트를 다른 장치로 옮겨도 그대로 검증된다.
 
@@ -144,6 +146,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 - 데이터 쓰기와 그 이벤트 기록을 한 `write.lock` 구간에서 하는 경로는 둘 사이의 상태로 세트에 잡히지 않는다. 이 문장은 시점만 다룬다. 이벤트 수가 데이터와 맞는다거나 이벤트가 빠짐없이 있다는 보장이 아니다. 노드 없이 엣지만 쓴 `apply`, 성공한 노드가 0인 `apply`, 이벤트 기록 실패처럼 백업과 무관하게 이벤트가 없는 경우가 있다. 데이터 쓰기와 이벤트 INSERT는 같은 구간 안에서도 별도 트랜잭션이므로 그 사이에 프로세스가 끝나면 세트에 데이터만 남을 수 있다. 서비스의 쓰기는 사용자 데이터 쓰기, 질의가 일으키는 BM25 파생 색인 갱신, 질의 이벤트로 나뉜다. 위 문장은 첫째와 그 이벤트에만 말한다. 파생 색인 갱신은 `write.lock` 밖에서 `single.db`에 커밋할 수 있다.
 - 비용은 이렇다. 백업이 두 잠금을 쥐는 동안 `billing.db`의 이벤트 삽입과 스키마 생성이 기다린다. 이벤트를 기록하는 질의는 그동안 늦어질 수 있다. 잠금을 놓은 뒤에도 재시도 주기와 경쟁 때문에 곧바로 얻지 못할 수 있다. 대기 시간의 상한은 약속하지 않는다. 이벤트 삽입이 잠금을 얻지 못해 시간 초과로 끝나면 그 이벤트는 기록되지 않는다. 스키마 생성의 시간 초과는 경고로만 처리하고 이어지는 삽입은 따로 성공할 수 있다. 구간의 길이는 잠금 안에서 복사하는 양에 달리며, 롤백 저널 모드의 `billing.db`는 복사가 구간 안에서 일어난다. `--lock-timeout`은 `write.lock` 얻기와 `billing.db.lock` 얻기에 각각 쓴다. 그 밖의 쓰임(스냅샷 연결 대기, 비WAL 복사 마감, 고정 WAL 파일 복사 예산)은 위 시간 상한 서술을 따른다.
 - 이 변경 이전에 만든 세트에는 이 보장이 없다. 새 세트는 매니페스트의 `lock.billing_lock_wait_seconds`가 있어 구별된다. 이 값은 `billing.db.lock`을 얻는 데 쓴 시간이며 진단용이다. 세트 안 이벤트가 완전하다는 것도 쓰기 주체가 잠금을 지켰다는 것도 알려 주지 않는다.
+- 원본 표가 없어진 DB(기준은 [전환 문서 7.1절](./issue-671-single-db-conversion.md#71-동작))는 백업을 거부한다(#954). 거부하지 않으면 정기 백업이 손상된 세트로 보존 한도를 채워 온전한 세트를 밀어낸다. 손상된 상태를 남겨야 하면 `--allow-missing-tables`를 준다. 이렇게 만든 손상 사본은 매니페스트에 `single_db_recovery` 대신 `single_db_damaged`가 있고, 삭제 이력을 검증하지 않으며, 복원 명령이 거부한다. 원본 표가 모두 있으면 이 옵션은 결과를 바꾸지 않는다. 복원 명령도 원래의 두 파일을 보존 이름으로 남기므로 복원만 할 때는 손상 사본이 필요 없다.
 - 복원은 서비스를 멈춘 뒤에 한다. 서비스가 멈췄는지는 운영자가 확인한다. `single_restore --apply`가 독점 수명 잠금을 얻었다는 사실은 서비스가 멈췄다는 증거가 아니다. 복원은 롤백 지점 뒤에 받은 쓰기를 지운다.
 - 복원은 `python -m opencrab.stores.single_restore <세트 디렉터리> [--apply]`다. 기본은 dry-run이다. 순서와 보존 이름 규칙은 `docs/issue-671-single-db-conversion.md`의 7.4절에 있다. 위 일반 복원 절차는 단일 root에 쓰지 않는다.
 - 세트의 `single.db`에 판본 표가 있으면 복원은 게시 전에 임시 사본의 판본 기록선 `epoch`를 새 값으로 바꾼다(S2b, `docs/issue-811-time-migration.md` 8.1절). 그래서 게시된 파일은 세트와 바이트가 다르다. 복원 전에 받은 `(epoch, known_seq)` 경계는 `epoch_mismatch`, 커서는 `cursor_stale`로 거부된다. 같음 판정은 `opencrab versions verify --file <세트>/single.db`와 복원 뒤 `opencrab versions verify`의 `digest`를 비교한다. 판본 표가 없는 세트는 이 단계를 건너뛰고 예전과 같이 게시한다.
@@ -197,6 +200,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 | 목적지에 `.backup-staging.*` 디렉터리가 남음 | 이름만으로 원인을 알 수 없다. 강제 종료된 실행, 발행 `rename` 실패로 보존한 staging, 정리 삭제의 실패, 지금 다른 백업이 쓰는 중인 staging일 수 있다. 그 목적지를 쓰는 백업 프로세스가 없음을 확인한 뒤에 직접 지운다. 도구는 남의 staging을 지우지 않는다. 같은 목적지에 백업을 겹쳐 돌리지 않는다. |
 | 발행 뒤 목적지 flush 실패 | 세트는 발행됐지만 정전 후 내구성을 알 수 없다. `--verify`로 확인하고 필요하면 다시 만든다. |
 | `integrity_check` 실패 | 원본 DB가 손상됐을 수 있다. 세트는 만들어지지 않는다. 원본을 먼저 점검한다. |
+| `single SQLite database lost source tables` | 단일 SQLite DB에서 원본 표가 없어졌다. 서비스를 멈추고 표가 모두 있는 세트로 복원한다. 표를 직접 만들면 유실이 0건으로 보이므로 만들지 않는다. |
 
 ## 하지 않는 것
 

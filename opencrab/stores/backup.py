@@ -800,6 +800,7 @@ def _write_manifest(
     set_id: str,
     lock_info: dict[str, Any],
     recovery: dict[str, Any] | None = None,
+    missing_tables: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
     for e in outcome.entries:
@@ -821,6 +822,8 @@ def _write_manifest(
     }
     if recovery is not None:
         manifest["single_db_recovery"] = recovery
+    if missing_tables:
+        manifest[_DAMAGED_KEY] = {"missing_tables": list(missing_tables)}
     fd = os.open(str(staging / MANIFEST_NAME), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2, sort_keys=False)
@@ -954,6 +957,22 @@ def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set
         raise BackupError("single SQLite recovery operation has no verified journal")
 
 
+# #954: 원본 표가 없어진 DB의 손상 사본임을 매니페스트에 적는 키다. 이 세트에는 single_db_recovery가 없어
+# 복원 명령이 받지 않는다.
+_DAMAGED_KEY = "single_db_damaged"
+
+
+def _damaged_tables(manifest: dict[str, Any]) -> list[str]:
+    """손상 사본이 적은 없어진 표 이름. 보통 세트이면 비어 있다."""
+    if _DAMAGED_KEY not in manifest:
+        return []
+    block = manifest[_DAMAGED_KEY]
+    tables = block.get("missing_tables") if isinstance(block, dict) else None
+    if "single_db_recovery" in manifest or not isinstance(tables, list) or not tables:
+        raise BackupError("damaged single SQLite manifest is malformed")
+    return [str(name) for name in tables]
+
+
 def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
     """Check a published set against its ``MANIFEST.json``. Writes nothing.
 
@@ -1051,7 +1070,7 @@ def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
         _verify_single_db_recovery(root, manifest, intact)
         if unlisted:
             raise BackupError("single SQLite recovery set has unlisted files")
-    else:
+    elif _DAMAGED_KEY not in manifest:
         for rel in intact:
             path = root / rel
             try:
@@ -1072,6 +1091,7 @@ def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
                 raise BackupError("single SQLite recovery manifest is missing")
     return {
         "set": root.name,
+        "missing_source_tables": _damaged_tables(manifest),
         "files_verified": len(intact),
         "sqlite_integrity_checked": checked,
         "unlisted": unlisted,
@@ -1610,6 +1630,22 @@ def _require_no_delete_traces(data_dir: Path, staged_single: Path) -> list[list[
         conn.close()
 
 
+def _single_recovery_block(staged_single: Path) -> dict[str, Any]:
+    """복원 명령이 읽는 single_db_recovery 블록. 포착한 DB의 삭제 이력을 검증해 담는다."""
+    conn = sqlite3.connect(staged_single.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+    try:
+        operations = _atomic_backup_operations(conn)
+    finally:
+        conn.close()
+    return {
+        "backup_id": secrets.token_hex(16),
+        "database": "single.db",
+        "billing": "billing.db",
+        "journals": {},
+        "operations": operations,
+    }
+
+
 def backup_single_root(
     data_dir: str | Path,
     dest_dir: str | Path | None,
@@ -1617,6 +1653,7 @@ def backup_single_root(
     settings: Any | None = None,
     lock_timeout: float | None = None,
     on_event: Callable[[str], None] | None = None,
+    allow_missing_tables: bool = False,
 ) -> BackupOutcome:
     """단일 SQLite root의 롤백 지점 세트를 만든다(#671 B6).
 
@@ -1627,6 +1664,11 @@ def backup_single_root(
     정지 상태는 강제하지 않는다(#718). write.lock을 얻은 뒤 billing.db.lock을 얻고 두 파일을 포착한 다음 함께 푼다.
     서비스가 도는 중에 만든 세트는 두 파일을 같은 커밋 시점으로 담는다. 범위는 두 잠금을 지키는 쓰기와 롤백 저널 모드의 billing.db다.
     lock_timeout은 두 잠금의 얻기에 각각 쓴다.
+
+    원본 표가 없어진 DB는 거부한다(#954). 거부하지 않으면 자동 백업이 손상된 세트로 보존 한도를 채워 온전한
+    세트를 밀어낸다. allow_missing_tables가 참이면 그런 DB의 손상 사본을 만든다. 손상 사본은 없어진 표를
+    매니페스트에 적고 single_db_recovery를 쓰지 않으므로 복원 명령이 거부한다. 삭제 이력 검증은 그 표가
+    없을 수 있어 하지 않는다. 원본 표가 모두 있으면 이 인자는 결과를 바꾸지 않는다.
     """
     from opencrab.locking import file_lock, write_lock
     from opencrab.stores._single_file import reject_single_root_under
@@ -1667,7 +1709,9 @@ def backup_single_root(
         targets = list(_SINGLE_TARGETS)
         _require_free_space(dest, data_dir, _estimate_bytes(targets, data_dir), [data_dir])
 
-        with hold_single_file(settings):
+        with hold_single_file(settings, allow_missing_tables=allow_missing_tables) as missing:
+            if missing:
+                say(f"! 원본 표가 없는 손상 사본을 만든다: {', '.join(missing)}. 복원에 쓸 수 없는 진단용이다")
             leftovers = _leftover_stagings(dest)
             for p in leftovers:
                 say(
@@ -1702,7 +1746,7 @@ def backup_single_root(
                     os.mkdir(staging, 0o700)
                     staging_owned = True
                     outcome = _run_targets(targets, data_dir, staging, final, say, timeout,
-                                           pins=pins, jobs=jobs, single_delete_guard=True)
+                                           pins=pins, jobs=jobs, single_delete_guard=not missing)
                 released = time.monotonic()
                 lock_info = {
                     "wait_seconds": round(acquired - wait_started, 3),
@@ -1712,20 +1756,10 @@ def backup_single_root(
                     "released_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
                 }
                 _finish_jobs(jobs, pins, staging, say, timeout)
-                conn = sqlite3.connect((staging / "single.db").resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
-                try:
-                    operations = _atomic_backup_operations(conn)
-                finally:
-                    conn.close()
-                recovery = {
-                    "backup_id": secrets.token_hex(16),
-                    "database": "single.db",
-                    "billing": "billing.db",
-                    "journals": {},
-                    "operations": operations,
-                }
+                recovery = None if missing else _single_recovery_block(staging / "single.db")
                 outcome.manifest = _write_manifest(
-                    staging, outcome, set_id=set_id, lock_info=lock_info, recovery=recovery
+                    staging, outcome, set_id=set_id, lock_info=lock_info, recovery=recovery,
+                    missing_tables=missing,
                 )
                 verify_backup_set(staging)
                 shutil.copymode(data_dir, staging)
@@ -1751,7 +1785,8 @@ def backup_single_root(
                     final,
                 ) from exc
         sizes = ", ".join(f"{e.label}={e.destination.stat().st_size}" for e in outcome.entries if e.destination)
-        say(f"backup set {final.name}: {sizes}; single_db_recovery 블록을 기록하고 verify_backup_set을 통과했다")
+        kind = "손상 사본(복원용 아님)" if missing else "single_db_recovery 블록"
+        say(f"backup set {final.name}: {sizes}; {kind}을 기록하고 verify_backup_set을 통과했다")
         say(
             "write.lock과 billing.db.lock을 쥔 채 포착했다. 두 잠금을 지키는 쓰기에 대해 두 파일은 같은 커밋 시점이다"
             "(롤백 저널 모드 billing.db 기준). 복원 전 서비스 정지 확인은 운영 절차의 몫이다."
@@ -2148,6 +2183,14 @@ def _main(argv: list[str] | None = None) -> int:
             "one: sizes, sha256 and integrity_check. Writes nothing."
         ),
     )
+    parser.add_argument(
+        "--allow-missing-tables",
+        action="store_true",
+        help=(
+            "single mode only: copy a database that lost source tables. The set is for diagnosis: "
+            "its manifest names the missing tables and the restore command refuses it."
+        ),
+    )
     args = parser.parse_args(argv)
 
     settings = None
@@ -2165,6 +2208,9 @@ def _main(argv: list[str] | None = None) -> int:
                 f"OK {report['set']}: {report['files_verified']} file(s) match the manifest, "
                 f"{len(report['sqlite_integrity_checked'])} SQLite file(s) pass integrity_check"
             )
+            if report["missing_source_tables"]:
+                print("  damaged copy, not for restore; missing source tables: "
+                      + ", ".join(report["missing_source_tables"]))
             for rel in report["unlisted"]:
                 print(f"  unlisted (not in the manifest, not checked): {rel}")
         return 0
@@ -2206,6 +2252,9 @@ def _main(argv: list[str] | None = None) -> int:
     if single_settings is not None and args.exclude:
         print("ERROR: 단일 모드 백업은 --exclude를 지원하지 않는다", file=sys.stderr)
         return 1
+    if single_settings is None and args.allow_missing_tables:
+        print("ERROR: --allow-missing-tables는 단일 모드 백업에만 쓴다", file=sys.stderr)
+        return 1
 
     try:
         # flush=True so a closed stdout fails HERE, inside the callback, not
@@ -2217,6 +2266,7 @@ def _main(argv: list[str] | None = None) -> int:
                 settings=single_settings,
                 lock_timeout=args.lock_timeout,
                 on_event=lambda m: print(m, file=progress_stream, flush=True),
+                allow_missing_tables=args.allow_missing_tables,
             )
         else:
             outcome = backup_data_dir(
