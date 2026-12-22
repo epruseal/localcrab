@@ -933,6 +933,7 @@ def old_tree(tmp_path_factory) -> Path:
     return dest
 
 
+# 옛 코드는 이름을 바꾸기 전이라 STORAGE_MODE=sqlite를 모른다(#773).
 _OLD_CODE = (
     "import hashlib, json, sys\n"
     "from pathlib import Path\n"
@@ -945,7 +946,7 @@ _OLD_CODE = (
     "def embed(texts):\n"
     f"    return [[hashlib.sha256(str(t).encode()).digest()[i] / 255.0 for i in range({_DIM})] for t in texts]\n"
     "factory._make_kure_embedding_function = lambda settings: embed\n"
-    "s = Settings(STORAGE_MODE='sqlite', LOCAL_DATA_DIR=root, SINGLE_SQLITE_FILE=root + '/single.db',"
+    "s = Settings(STORAGE_MODE='local', LOCAL_DATA_DIR=root, SINGLE_SQLITE_FILE=root + '/single.db',"
     f" EMBEDDING_BACKEND='openai', EMBED_DIM={_DIM})\n"
     "made = []\n"
     "try:\n"

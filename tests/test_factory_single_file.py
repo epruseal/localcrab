@@ -2605,7 +2605,7 @@ def test_kuzu_data_added_to_an_empty_single_root_refuses_to_start(tmp_path, monk
     root = _authorized_root(tmp_path, monkeypatch).root
     monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
     settings = Settings(
-        STORAGE_MODE="local", LOCAL_DATA_DIR=str(root), SINGLE_SQLITE_FILE=str(root / "single.db"), EMBED_DIM=_DIM,
+        STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(root), SINGLE_SQLITE_FILE=str(root / "single.db"), EMBED_DIM=_DIM,
     )
     (root / "graph.kuzu").write_bytes(b"kuzu")
     factory.make_graph_store(settings).close()  # 노드가 있으면 옛 데이터가 남아 있어도 시작한다.
