@@ -1715,8 +1715,9 @@ class TestVectorBatchDecomposition:
         reference dimension comes from `import_batch`'s FIRST record,
         never from a majority vote -- a single dim-1023 `n0` record placed
         at the HEAD of the export (with 29 untouched dim-1024 node records
-        after it) makes the fork REJECT with a `29/31` loss ratio, even
-        though 29 of 30 node records agree on dim 1024. Injection
+        after it) makes the fork REJECT, even though 29 of 30 node records
+        agree on dim 1024. Pass 1 keeps only the bad record, and pass 2
+        refuses it against the table dimension. Injection
         (exception to the tail-append convention, design §7: T221-8
         deliberately moves the head): `n0` is dim-truncated and moved to
         position 0 of the returned list; every other record (anchor + 29
@@ -1724,8 +1725,7 @@ class TestVectorBatchDecomposition:
         length (1023) is captured DURING the export injection (before
         pass 1 runs) and asserted ahead of every outcome assertion.
         Base color:
-        GREEN -- this IS the current, confirmed contract (design §4-1's
-        measured `29/31` row); design §5 V-KF-0 explicitly names this the
+        GREEN -- this IS the current, confirmed contract; design §5 V-KF-0 explicitly names this the
         intended limit fork.py's own "의도된 한계" comment already owns.
         Reverse-mutation (design §7 T221-8): computing the reference
         dimension by majority vote over the batch instead of from the
@@ -1759,7 +1759,7 @@ class TestVectorBatchDecomposition:
 
         assert captured["head_len"] == 1023, captured  # premise
         assert "error" in out, out
-        assert "vector loss ratio 29/31" in out["error"], out
+        assert "vector batch decomposition failed re-validation" in out["error"], out
 
     def test_o221_exactly_ten_percent_loss_is_not_a_rejection(self, stack, monkeypatch):
         """T221-9 (design #221 v3.1 §5, contract V-KF-3, strict-inequality

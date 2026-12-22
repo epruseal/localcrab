@@ -1323,8 +1323,8 @@ def _fork_pack_inner(
     # dimension to check against instead. So if
     # the FIRST record happens to be the one bad-dimension record, every
     # OTHER, perfectly good record in the batch is dropped here as "the
-    # mismatch" against that bad reference -- which can push the vector axis
-    # past step 8b's completeness floor and reject the whole fork over a
+    # mismatch" against that bad reference. Pass 2 then compares the bad
+    # reference with the table dimension and rejects the whole fork over a
     # single corrupt export row. This is deliberate, not a bug to "improve",
     # and #221's T221-8 pins it as contract rather than accident.
     #
