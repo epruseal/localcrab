@@ -213,8 +213,10 @@ def test_replay_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, rever
 
 
 @pytest.mark.parametrize("moved", ["first", "second"])
-def test_cli_reports_damage_that_appears_between_batches_and_recovers(tmp_path, monkeypatch, moved):
-    """배치 사이에 드러난 손상은 끝에서 실패로 보고된다. 색인을 다시 만들고 재개하면 끝난다.
+def test_cli_reports_damage_that_appears_between_batches(tmp_path, monkeypatch, moved):
+    """배치 사이에 드러난 손상은 끝에서 실패로 보고되고, 이동은 커밋된 채로 남는다.
+
+    단일 DB에는 색인을 다시 만드는 명령이 없다(#942). 거부된 명령은 데이터를 바꾸지 않는다.
 
     first는 이미 옮긴 노드의 새 자리, second는 다음 배치가 비우는 옛 자리의 손상이다.
     """
@@ -272,31 +274,41 @@ def test_cli_reports_damage_that_appears_between_batches_and_recovers(tmp_path, 
     assert len(order) == 2 and failed.exit_code == 1, failed.output
     report = json.loads(failed.stdout[failed.stdout.index("{\n"):])
     assert report["verified"] is False and report["conflicts"] == ["bm25_mapping_content"]
-    assert "커밋" in report["index_notice"] and "--resume" in report["index_notice"]
+    assert "커밋" in report["index_notice"] and "#942" in report["index_notice"]
 
+    def state():
+        graph, docs, vec, sql = stores = _make_four(settings)
+        try:
+            conn = sql.shared_file.connection()
+            return [[tuple(row) for row in conn.execute(query)] for query in (
+                "SELECT * FROM graph_nodes ORDER BY node_id", "SELECT * FROM doc_nodes ORDER BY space,node_id",
+                f'SELECT node_id,pack_id,embedding FROM "{vec._table}" ORDER BY node_id',
+                f"SELECT * FROM {bm25.DOCS} ORDER BY doc_key",
+                f"SELECT doc,offset,term FROM {bm25.VINST} ORDER BY doc,offset,term",
+                f"SELECT pack_id FROM {bm25.DOCS} WHERE node_id IN ('a-move','z-move')",
+                "SELECT json_extract(properties,'$.pack_id') FROM graph_nodes WHERE node_id IN ('a-move','z-move')",
+                f"SELECT pack_id FROM \"{vec._table}\" WHERE node_id IN ('a-move','z-move')")]
+        finally:
+            for store in reversed(stores):
+                store.close()
+
+    before = state()
+    assert before[-3:] == [[("move-target",), ("move-target",)]] * 3
     index = ["packs", "bm25-index"]
-    assert runner.invoke(main, [*index, "verify"]).exit_code == 1
-    replay = ["packs", "move-nodes", "--resume", "--manifest", str(manifest),
-              "--manifest-sha256", report["manifest_sha256"], "--backup-to", str(backups)]
-    again = runner.invoke(main, replay)
-    assert again.exit_code == 1 and json.loads(again.stdout)["verified"] is False, again.output
-    assert ("bm25_mapping_content" if moved == "first" else "bm25_index_damaged") in again.output
+    checked = runner.invoke(main, [*index, "verify"])
+    assert checked.exit_code == 1 and json.loads(checked.stdout)["ok"] is False
+    again = runner.invoke(main, ["packs", "move-nodes", "--resume", "--manifest", str(manifest),
+                                 "--manifest-sha256", report["manifest_sha256"], "--backup-to", str(backups)])
+    refused = json.loads(again.stdout)
+    assert again.exit_code == 1 and refused["verified"] is False
+    assert refused["conflicts"] == ["bm25_mapping_content" if moved == "first" else "bm25_index_damaged"]
     # first는 재개의 첫 쓰기 전에 거부하므로 커밋 안내가 없다.
-    assert ("index_notice" in json.loads(again.stdout)) is (moved == "second")
-    for args in ([*index, "drop", "--yes"], [*index, "backfill"], [*index, "verify"], replay, [*index, "verify"]):
-        done = runner.invoke(main, args)
-        assert done.exit_code == 0, (args, done.output)
-        if args is replay:
-            assert json.loads(done.output)["verified"] is True
-    stores = _make_four(settings)
-    graph, docs, vec, sql = stores
-    try:
-        packs = sql.shared_file.connection().execute(
-            f"SELECT DISTINCT pack_id FROM {bm25.DOCS} WHERE node_id IN ('a-move','z-move')").fetchall()
-        assert [row[0] for row in packs] == ["move-target"]
-    finally:
-        for store in (sql, vec, docs, graph):
-            store.close()
+    assert ("index_notice" in refused) is (moved == "second")
+    dropped = runner.invoke(main, [*index, "drop", "--yes"])
+    assert dropped.exit_code == 1 and "guarded unit of work" in str(dropped.exception)
+    filled = runner.invoke(main, [*index, "backfill"])
+    assert filled.exit_code == 1 and "error" in json.loads(filled.stdout)
+    assert state() == before
 
 
 def _vocab_reads(env, tmp_path, tag, ids, *, certified):
