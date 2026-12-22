@@ -2265,6 +2265,55 @@ def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool,
         raise SystemExit(1)
 
 
+@packs.command("repair-rows")
+@click.argument("pack_id", required=False)
+@click.option("--all", "whole", is_flag=True, help="모든 팩의 어긋난 행을 본다.")
+@click.option("--accept-graph-owner", "accept", multiple=True, metavar="NODE_ID",
+              help="공유 id의 그래프 소유 팩을 맞는 소유로 확인한다. 반복할 수 있다.")
+@click.option("--apply", "apply_changes", is_flag=True, help="계획을 적용한다. 없으면 계획만 낸다.")
+@click.option("--plan-sha256", default=None, help="승인한 계획의 plan_sha256이다.")
+@click.option("--backup-to", type=click.Path(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
+def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...], apply_changes: bool,
+                      plan_sha256: str | None, backup_to: str | None) -> None:
+    """어긋난 노드 행을 고친다(#951, #305). 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다.
+
+    있는 그래프 노드와 엣지는 바꾸지 않는다. 절차는 docs/pack-contract-layer.md의 "어긋난 행의 수리"
+    절에 있다.
+    """
+    if whole == (pack_id is not None):
+        raise click.UsageError("PACK_ID와 --all 가운데 하나만 준다.")
+    if apply_changes != bool(plan_sha256 and backup_to) or (not apply_changes and (plan_sha256 or backup_to)):
+        raise click.UsageError("--apply, --plan-sha256, --backup-to는 함께 준다.")
+    from opencrab.auth import LocalPrincipalRequiredError, require_local_principal
+    from opencrab.config import get_settings
+    from opencrab.pack import repair
+    from opencrab.versions.admin import AdminError
+
+    cfg = get_settings()
+    stores = None
+    try:
+        principal = require_local_principal()
+        plan = repair.plan(cfg, principal, pack_id, accept=frozenset(accept))
+        result = plan.public()
+        if apply_changes:
+            stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, json_errors=True)
+            result = repair.apply(cfg, principal, stores, plan, plan_sha256=str(plan_sha256),
+                                  backup_to=str(backup_to))
+    except AdminError as exc:
+        click.echo(json.dumps(exc.payload(), ensure_ascii=False, default=str))
+        raise SystemExit(exc.rc) from exc
+    except LocalPrincipalRequiredError as exc:
+        click.echo(json.dumps({"error": "local_principal_required"}))
+        raise SystemExit(1) from exc
+    finally:
+        if stores is not None:
+            for store in (stores.vector, stores.doc, stores.graph, stores.sql):
+                store.close()
+    click.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    if result.get("ok") is False:
+        raise SystemExit(1)
+
+
 # ---------------------------------------------------------------------------
 # versions group (#845, docs/issue-811-time-migration.md 6절, 8절)
 # ---------------------------------------------------------------------------

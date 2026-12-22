@@ -21,6 +21,7 @@
 | `build.py` | 생산자 헬퍼 — `Pack(slug, title)` 클래스. uid 네임스페이싱, evidence/청크 생성, 빌드타임 검증 | `schema.py`/`jsonl_io.py` 계약대로 쓰는 쪽이며 집합·표를 재선언하지 않는다 |
 | `load.py` | 적재기 — 3-jsonl을 그래프/문서/SQL/벡터 4스토어에 반영 | 쓰기 함수는 각자 `live_data.require_live_data()`를 호출한다(진입점 한 곳에서만 부르면 진입점을 우회하는 직접 호출 경로에서 가드가 빠진다) |
 | `audit.py` | 팩 정합성 진단(#237). 그래프, 노드 문서, 원문, 등록부, 벡터를 읽기 전용으로 대조한다 | 저장소 객체를 만들지 않고 SQLite 파일을 직접 연다. [팩 정합성 진단](#팩-정합성-진단-237) 절 참고 |
+| `repair.py` | 어긋난 노드 행의 수리(#951, #305). 진단이 찾은 행을 근거가 있을 때만 고친다 | 저장소의 쓰기 함수로 id마다 한 트랜잭션에 쓴다. 있는 그래프 노드와 엣지는 바꾸지 않는다 |
 | `delete_journal.py` | `delete_pack`의 크로스 스토어 부분 삭제 재개 저널(#327) — 저널 원자적 읽기/쓰기·예외 타입·축 이름(`JOURNAL_AXES`)·완료 판정(`is_complete`) 정본 | 정리 시점은 정하지 않는다. `delete_pack`이 정상 종료하며 모든 축을 `done`으로 둔 호출에서만 `clear_journal`을 부른다(#682) |
 | `live_data.py` | 쓰기 경로 공통 가드 — 대상 데이터 디렉터리가 실재하는지 확인 | 값을 어떤 방식으로도 정규화(expanduser 등)하지 않는다 — 정규화는 항상 수용 집합을 넓히고, 넓어진 만큼이 엉뚱한 저장소로 잘못 쓸 위험이다 |
 | `gates/` | 구조 품질 게이트 3종 — `dangling.py`(참조 무결성 + evidence/chunk 대사), `grammar_fit.py`(적재 시 grammar로 튕길 엣지 사전 예측), `score.py`(100점 루브릭 채점 `grade_pack`) | **판정만 하고 출력하지 않는다** — 형식·argv·종료코드는 호출자 CLI 몫. 팩 종류별 도메인 지식(어느 팩이 어떤 출처를 가져야 하는가 등)은 여기 두지 않는다 — 그러면 패키지가 특정 팩 컬렉션을 알게 되어 단방향 의존이 깨진다 |
@@ -1137,3 +1138,62 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 - 값을 쓰는 단위는 배치별 트랜잭션이다. 쓴 뒤 같은 판정 함수로 전량을 다시 읽어 대사한다. 대사가 어긋나면 종료 코드 1을 낸다.
 - 유효한 space가 이미 있는 레코드는 그래프 값과 달라도 덮어쓰지 않는다. 문자열 `"[]"` 같은 컨테이너형 문자열은 무효로 보고 교체한다.
 - 재현: `pytest tests/test_backfill_space.py`.
+
+## 어긋난 행의 수리 (#951, #305)
+
+`opencrab packs repair-rows`는 `packs audit`이 찾은 노드 행을 고친다. 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다. id 하나의 그래프, 문서, 색인, 등록부와 벡터를 한 트랜잭션에서 바꿀 수 있는 배치이기 때문이다. 다른 배치는 `unsupported_backend`(종료 코드 2)다.
+
+```bash
+opencrab packs repair-rows --all                                # 계획. 팩 하나는 PACK_ID를 준다
+opencrab packs repair-rows --all --accept-graph-owner NODE_ID   # 공유 id의 소유를 확인한 계획
+opencrab packs repair-rows --all --apply --plan-sha256 HEX --backup-to DIR
+opencrab packs audit --all                                      # 수리 뒤 확인
+```
+
+운영 저장소에는 쓰는 서비스를 멈추고 적용한다. 계획의 `repairs`와 `skipped`를 읽고, 그 계획의 `plan_sha256`과 같은 범위와 `--accept-graph-owner`를 `--apply`에 준다. 그 사이 근거가 바뀌었으면 `plan_changed`로 거부한다. 적용은 먼저 `--backup-to`에 백업 세트를 만들고, 백업이 실패하면 아무 행도 바꾸지 않는다. 되돌리기는 그 세트의 복원이다.
+
+종료 코드 0은 계획했거나 모두 고친 것이다. 1은 거부했거나 고치지 못한 id가 있는 것이고, `failed`에 이유가 있다. 건너뛴 id는 실패가 아니다. 끝난 id는 다시 실행하면 계획에 나오지 않는다.
+
+### 고치는 방향
+
+- 그래프에 있는 노드와 엣지는 바꾸지 않는다. 문서, 등록부와 벡터를 그래프에 맞춘다.
+- 그래프에 없는 노드 문서는 지우지 않는다. 문서의 형, 공간과 속성으로 그래프에 되살린다. 그 문서 행은 바꾸지 않는다.
+- 어긋난 표만 쓴다. 원문이 있는 id의 벡터는 원문 본문으로 만든다.
+- id마다 트랜잭션 하나다. 쓰기 잠금 안에서 그 id의 행과 팩의 상태를 다시 읽어 계획과 비교한다. 확정하기 전에 진단 0건, BM25 색인, 벡터의 본문과 소유, 그래프와 엣지와 원문이 그대로인지를 확인한다. 하나라도 어긋나면 그 id를 전부 되돌린다.
+
+고치는 검사는 `graph_missing`, `document_missing`, `document_type_differs`, `document_space_differs`, `document_owner_differs`, `vector_owner_differs`, `registry_missing`, `registry_type_differs`다. 나머지는 `not_repaired`에 건수만 적는다.
+
+### 소유의 근거
+
+문서나 벡터가 그래프와 다른 팩의 것이면 어느 팩의 노드인지 정해야 한다. 계획의 `basis`가 그 근거다. 행을 내주는 팩은 `replaces_owner`에 적는다.
+
+| `basis` | 뜻 |
+|---|---|
+| `graph_and_document` | 그래프와 모든 문서의 팩이 같다. 벡터나 등록부만 어긋났다 |
+| `graph` | 문서가 없고 벡터가 다른 팩을 가리키지 않는다 |
+| `document` | 그래프에 없고, 원문과 벡터가 문서와 다른 팩을 가리키지 않는다 |
+| `source` | 그래프와 문서가 없고 원문만 있다 |
+| `graph_owner_edges` | 문서의 팩이 다르지만, 노드에 닿은 엣지가 모두 그래프 소유 팩의 것이다 |
+| `accepted` | 운영자가 `--accept-graph-owner`로 확인했다 |
+
+근거가 없으면 `no_owner_basis`로 건너뛰고 `evidence`에 표마다의 소유 팩과 팩별 엣지 수를 싣는다. `--accept-graph-owner`는 그래프의 소유를 맞는 것으로 확인할 뿐이다. 다른 팩에 주는 선택지는 없다. 소유가 다투는 id가 아니면 `accept_not_applicable`로 거부한다.
+
+### 건너뛰는 이유
+
+| 이유 | 뜻 |
+|---|---|
+| `no_owner_basis` | 소유 팩을 정할 근거가 없다 |
+| `source_owner_differs` | 원문의 팩이 그래프와 다르다 |
+| `source_without_pack_id` | 원문에 `pack_id`가 없다 |
+| `row_without_pack` | 소유 팩이 없는 행이 있다 |
+| `pack_not_writable` | 관련 팩이 이 사용자의 것이 아니거나 `ready`가 아니거나 삭제 중이다 |
+| `version_owned` | 판본 쓰기가 소유한 id다 |
+| `ambiguous_document` | 그래프에 없고 문서가 둘 이상의 공간에 있다 |
+| `graph_without_space` | 그래프 노드에 공간이 없다 |
+| `rejected` | 문서의 형, 공간이나 속성을 지금의 노드 쓰기가 받지 않는다 |
+| `bm25_stale` | 문서와 BM25 색인이 이미 어긋났다. `packs bm25-index rebuild`를 먼저 실행한다 |
+| `invalid_json` | 저장된 속성이나 메타데이터가 JSON 객체가 아니다 |
+
+결과와 로그에는 id, 고정된 이유와 예외의 형 이름만 싣는다. 적용은 시작과 끝에 `pack_repair` 이벤트를 INFO로 남긴다.
+
+시험: `pytest tests/test_pack_repair_rows.py -q`.
