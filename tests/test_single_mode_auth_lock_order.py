@@ -337,7 +337,7 @@ def test_t12_e4_direct_conversion(tmp_path, monkeypatch, single_registry, case):
 
 
 def test_t12_e6_principal_states(tmp_path, monkeypatch, single_registry):
-    """T12-E6: 비활성 사용자와 사용자 없음과 users 표 없음은 단일 모드 문구로 거부된다."""
+    """T12-E6: 비활성 사용자와 사용자 없음은 단일 모드 문구로, users 표 유실(#954)은 표 이름으로 거부된다."""
     from opencrab import auth
 
     built = _authorized_and_pointed(tmp_path, monkeypatch)
@@ -348,13 +348,13 @@ def test_t12_e6_principal_states(tmp_path, monkeypatch, single_registry):
         auth.require_local_principal()
     assert _open_entries(single_registry) == []
     _edit_single_db(built.root, "UPDATE users SET disabled=0, is_local=0")
-    for drop_table in (False, True):
+    for drop_table, expected in ((False, _SINGLE_NO_USER), (True, "lost source tables: users")):
         if drop_table:
             _edit_single_db(built.root, "DROP TABLE users")
         with pytest.raises(RuntimeError) as info:
             auth.require_local_principal()
         message = str(info.value)
-        assert _SINGLE_NO_USER in message, message
+        assert expected in message, message
         assert "opencrab init" not in message and "OPENCRAB_BOOTSTRAP_ON_EMPTY" not in message
         assert _open_entries(single_registry) == []
 

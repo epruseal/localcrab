@@ -166,6 +166,13 @@ Settings와 factory 연결은 시제품에 넣지 않았다. 3단계에서 넣�
 - 설정이 있으면 graph, doc, vector, sql factory가 한 `SharedSqliteFile`을 나눠 쓴다. 객체는 경로별 등록부가 하나만 만들고 결속 검증(대장, manifest, marker, metadata 행)을 거친 뒤 등록한다(T-N2 `test_single_four_stores_share_one_file`, T-N4, T-N5, T-G1).
 - billing factory는 등록부에 결속된 열린 SQL 저장소가 있을 때만 root의 `billing.db`를 연다(T-N3, T-E11).
 - 대장 state가 authorized가 아니면 DB를 열기 전에 거부한다. root에 `-wal`과 `-shm`이 생기지 않는다(T-E1, T-G3).
+- 게시된 DB에서 원본 표가 없어졌으면 저장소를 만들기 전에 거부한다(#954). 오류 문장이 없어진 표의 이름과 복원 명령을 알린다. 빈 표를 만들지 않으므로 유실이 0건으로 보이지 않고, DB의 스키마는 바뀌지 않는다. 떠 있는 프로세스가 열린 공유 파일을 다시 쓸 때도 factory를 부를 때마다 확인한다. 그래서 인증이 파일을 연 뒤 표가 없어져도 첫 도구 호출이 빈 표를 만들지 않는다. 시험은 `tests/test_single_source_tables.py`다.
+  - 늘 있어야 하는 표: `graph_nodes`, `graph_edges`, `doc_nodes`, `doc_sources`, `audit_log`, `ontology_nodes`, `ontology_edges`, `impact_records`, `lever_simulations`, `rebac_policies`, `users`, `api_tokens`, `packs`. 저장소를 한 번 열면 모두 생기고 단일 모드보다 먼저 있던 표다.
+  - 게시 때 있었으면 있어야 하는 표(`manifest.json`의 `tables`로 판정): `doc_source_integrity`, `graph_migration_receipts`, `pack_delete_operations`, `pack_delete_active`, `node_aliases`, `duplicate_candidates`, `approval_queue`, `workflow_runs`, `action_log`. 게시 때 없던 표는 전과 같이 필요할 때 만든다. 그래서 이전 판본의 단일 DB도 그대로 열린다.
+  - 벡터: 게시 때 `vec0` 표가 있었는데 지금 하나도 없으면 거부한다. 표 이름이나 차원이 설정과 다르면 벡터 저장소의 기존 보호가 거부한다.
+  - 다시 만들 수 있는 표(원문 FTS, 노드 BM25)만 없으면 전과 같이 열린다.
+  - 거부가 보이는 자리: MCP HTTP와 REST는 기동하지 못하고 끝난다. stdio와 `opencrab status`를 포함한 CLI는 오류 문장을 내고 종료 코드 1로 끝난다. `opencrab versions`의 `plan`과 `migrate`는 오류 코드 `store_binding_refused`만, `record`와 `load`는 예외 형 이름만 JSON으로 낸다. 표 이름은 `opencrab status`로 본다. 떠 있던 서버가 공유 파일을 다시 열다가 거부되면 인증은 503(`store-unavailable`)이다.
+  - 한계: 이미 만든 저장소는 다시 확인하지 않는다. 떠 있는 서비스가 표를 잃으면 그 표를 쓰는 호출이 실패하고 다음 기동에서 거부된다. 확인을 마친 뒤 저장소가 표를 만들기 전의 짧은 틈에 없어진 표와, 기능이 처음 쓸 때 만드는 표(`node_aliases`, `duplicate_candidates`, `approval_queue`, `workflow_runs`, `action_log`)를 떠 있는 서비스가 잃은 경우에는 빈 표가 다시 생길 수 있다. 게시 뒤에 처음 생긴 표와 판본 표의 유실, 표는 남고 행만 사라진 유실은 찾지 못한다. 이전 코드가 이미 만든 빈 표도 구별하지 못한다.
 
 ### 7.2 전환 전제
 
@@ -214,6 +221,7 @@ python -m opencrab.stores.single_restore <세트 디렉터리> --apply    # root
 - 되돌리기 전에 옛 `single.db`, `billing.db`와 곁파일(`-wal`, `-shm`, `-journal`)을 지우지 않고 `<이름>.restore-saved-<적용 id>`로 남긴다. 임시 복사본은 `<이름>.restore-tmp-<적용 id>`다. 보존 이름이나 임시 이름이 하나라도 root에 있으면 재복원은 rc 3으로 거부한다. 그 이름을 확인해 치우거나 옮긴 뒤 다시 실행한다.
 - 임시 복사 뒤, 보존 링크를 걸기 전에 판본 표가 있는 사본은 판본 기록선의 `epoch`를 새 값으로 바꾸고 WAL을 반영하고 fsync한다(S2b, `docs/issue-811-time-migration.md` 8.1절, #845). 이 단계가 실패하면 임시 사본을 지우고 rc 1로 끝나며 root는 그대로다. 판본 표가 없는 사본은 이 단계를 건너뛴다.
 - 교체 순서는 `single.db` 보존 링크를 가장 먼저 걸고 `single.db` rename을 가장 나중에 한다. 그 사이 중단되면 live `single.db`의 링크 수가 2라 factory 경유 열기가 `file must be regular and have one link`로 거부된다. 이 거부는 의도한 닫힌 실패다.
+- 세트의 `single.db`에 7.1절의 원본 표가 없으면 사전 점검에서 거부한다(rc 1, #954). 지금 root의 `single.db`는 이 점검에서 열지 않으므로, 원본 표를 잃은 root도 온전한 세트로 되돌릴 수 있다.
 - 점검(`integrity_check`와 표별 행 수)은 독점 수명 잠금 아래에서 하고 결속 검증은 잠금을 푼 뒤에 한다. 계획 문서의 `quick_check` 순서와 다르다.
 - 복원 도구는 `openclaw-conversations/automation`과 `cursor_state.json`을 건드리지 않는다. 8.6 P7의 롤백 지점 사본의 되돌림은 운영 절차가 맡는다.
 

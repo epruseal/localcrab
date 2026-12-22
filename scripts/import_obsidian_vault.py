@@ -290,6 +290,7 @@ def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[N
     # itself (its direct callers, e.g. tests, are expected to bind their own).
     from opencrab.auth import current_principal
     from opencrab.pack.ownership import resolve_write_pack
+    from opencrab.pack.write_gate import identity_reject_message, source_identity_conflict
 
     target_pack_id = resolve_write_pack(sql, current_principal(), pack_id)
 
@@ -469,10 +470,15 @@ def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[N
                 note.rel_path,
             )
 
+            source_id = str(note.path.resolve())
+            conflict = source_identity_conflict(docs, None, source_id=source_id, pack_id=target_pack_id)
+            if conflict is not None:
+                raise ValueError(identity_reject_message("source", source_id, conflict))
             docs.upsert_source(
-                source_id=str(note.path.resolve()),
+                source_id=source_id,
                 text=note.text,
                 metadata={
+                    "pack_id": target_pack_id,
                     "source": "obsidian",
                     "workspace_id": workspace_id,
                     "workspace_label": vault_root.name,

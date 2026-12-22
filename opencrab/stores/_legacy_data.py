@@ -74,15 +74,41 @@ def legacy_data_present(settings: Settings) -> bool:
     return _has_kuzu_graph(settings) or _has_chroma_vectors(settings)
 
 
-def refuse_missing_store_files(settings: Settings) -> None:
-    """옛 데이터의 자리를 이을 SQLite 파일이 아직 없으면 거부한다. 빈 파일을 만들기 전에 부른다."""
-    def missing(name: str) -> bool:
-        return not os.path.lexists(os.path.join(settings.local_data_dir, name))
+def _known_empty(path: str, table: str) -> bool:
+    """SQLite 파일이 없거나 ``table``에 행이 없으면 참이다. 파일을 만들거나 고치지 않는다.
 
-    if _has_kuzu_graph(settings) and settings.is_local and missing("graph.db"):
+    읽지 못한 파일은 비었다고 하지 않는다. 저장소를 여는 쪽이 그 오류를 낸다.
+    """
+    if not os.path.lexists(path):
+        return True
+    # 쓰는 프로세스가 없으면 -wal이 없다. 그때 immutable로 열어야 읽기만 해도 생기는 -shm이 남지 않는다.
+    mode = "mode=ro" if os.path.lexists(path + "-wal") else "immutable=1"
+    try:
+        conn = sqlite3.connect(f"{Path(path).absolute().as_uri()}?{mode}", uri=True)
+        try:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone() is None:
+                return True
+            return conn.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone() is None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def refuse_empty_store_files(settings: Settings) -> None:
+    """옛 데이터의 자리를 이을 SQLite 파일이 없거나 비었으면 거부한다. 저장소를 열기 전에 부른다.
+
+    저장소를 여는 것만으로 쓰기 잠금 파일과 빈 표가 생기므로 파일을 읽기만 해서 먼저 가린다.
+    """
+    def path(name: str) -> str:
+        return settings.single_sqlite_file or os.path.join(settings.local_data_dir, name)
+
+    if _has_kuzu_graph(settings) and settings.is_local and _known_empty(path("graph.db"), "graph_nodes"):
         raise _kuzu_refusal()
-    if _has_chroma_vectors(settings) and settings.vector_backend_resolved == "sqlite-vec" and missing(settings.vector_db_file):
-        raise _chroma_refusal()
+    if _has_chroma_vectors(settings) and settings.vector_backend_resolved == "sqlite-vec":
+        # vec0 가상 표는 확장이 있어야 읽는다. 벡터마다 한 행인 그림자 표는 그냥 읽힌다.
+        if _known_empty(path(settings.vector_db_file), f"{settings.vector_collection}_rowids"):
+            raise _chroma_refusal()
 
 
 def refuse_unmigrated_data(settings: Settings, graph: Any, open_vectors: Callable[[Settings], Any]) -> None:

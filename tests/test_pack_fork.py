@@ -1413,8 +1413,8 @@ class TestVectorBatchDecomposition:
         record does NOT consume its id -- pass 1's duplicate check and its
         dimension check are independent, so a later record sharing the
         same id can still take the slot a dimension drop left open.
-        Injection: original `n0` removed, `BAD` (dim 383) then `GOOD`
-        (dim 384, matching the batch's reference dimension set by an
+        Injection: original `n0` removed, `BAD` (dim 1023) then `GOOD`
+        (dim 1024, matching the batch's reference dimension set by an
         earlier, untouched record) appended at the tail. Base color:
         GREEN.
         Reverse-mutation (measured, design §4-1): moving
@@ -1456,7 +1456,7 @@ class TestVectorBatchDecomposition:
 
     def test_o221_keep_first_is_stable_under_head_fixed_permutation(self, stack, monkeypatch):
         """T221-2 (design #221 v3.1 §5, contract V-KF-2): with the batch
-        HEAD fixed (an untouched earlier node, always dim 384, unaffected
+        HEAD fixed (an untouched earlier node, always dim 1024, unaffected
         by the injection below) and the same multiset of `n0` variants,
         the surviving id set and `copied.vectors` do not depend on which
         of the two tail orderings -- `(BAD, GOOD)` or `(GOOD, BAD)` --
@@ -1464,7 +1464,7 @@ class TestVectorBatchDecomposition:
         (design §3-4: no backend's export promises an order at all).
         Injection: original `n0` removed, variants appended at the tail
         for both orderings. Both orderings' `import_batch` head length is
-        computed and asserted 384 BEFORE comparing the two forks' results
+        computed and asserted 1024 BEFORE comparing the two forks' results
         -- the premise the rest of this test relies on. Base color:
         GREEN.
         Reverse-mutation (measured, design §4-2): the id-first (option 1)
@@ -1502,7 +1502,7 @@ class TestVectorBatchDecomposition:
             out = _fork(stack, principal=ALICE, src_pack_id=src)
             monkeypatch.setattr(type(stack["vector"]), "export_pack_vectors", real_export, raising=True)
 
-            assert captured["head_len"] == 384, captured  # premise, asserted before comparing
+            assert captured["head_len"] == 1024, captured  # premise, asserted before comparing
             results[order_name] = (
                 out["status"], out["copied"]["vectors"], out["skipped"]["vector_batch_invalid"],
             )
@@ -1513,7 +1513,7 @@ class TestVectorBatchDecomposition:
     def test_o221_first_valid_record_wins_among_equals(self, stack, monkeypatch):
         """T221-3 (design #221 v3.1 §5, literal keep-first among records
         that all share the batch reference dimension): with three `n0`
-        variants at the tail -- `GOOD2` (384), `BAD` (383), `GOOD` (384)
+        variants at the tail -- `GOOD2` (1024), `BAD` (1023), `GOOD` (1024)
         -- pass 1's duplicate check is literal keep-first among the
         reference-dimension-matching records: `GOOD2` (the first record
         with BOTH a fresh id and the reference dimension) survives, `BAD`
@@ -1667,17 +1667,17 @@ class TestVectorBatchDecomposition:
         convention, design §7: T221-7 deliberately moves the head, so it
         builds the whole returned list explicitly): the anchor's own
         record is dim-truncated and moved to position 0; every other
-        record (the 30 untouched, dim-384 node records) keeps its
+        record (the 30 untouched, dim-1024 node records) keeps its
         original relative order after it. `import_batch`'s head length
         (post-anchor-filter) is captured DURING the export injection --
-        i.e. before pass 1 ever runs -- and asserted 384 ahead of every
+        i.e. before pass 1 ever runs -- and asserted 1024 ahead of every
         outcome assertion below.
         Base color: GREEN.
         Reverse-mutation (design §7 T221-7): computing the reference
         dimension from `exported_vectors[0]` (the raw export's own head,
         BEFORE the anchor is filtered out) instead of from
-        `import_batch`'s head makes the anchor's dim-383 poison the
-        reference, dropping all 30 dim-384 node records and rejecting the
+        `import_batch`'s head makes the anchor's dim-1023 poison the
+        reference, dropping all 30 dim-1024 node records and rejecting the
         fork with a `30/31` loss ratio."""
         src = _seed_pack(
             stack, ALICE, "src-t221-7", node_count=30, with_edge=False, with_source=False,
@@ -1702,7 +1702,7 @@ class TestVectorBatchDecomposition:
         monkeypatch.setattr(type(stack["vector"]), "export_pack_vectors", _inject, raising=True)
         out = _fork(stack, principal=ALICE, src_pack_id=src)
 
-        assert captured["head_len"] == 384, captured  # premise
+        assert captured["head_len"] == 1024, captured  # premise
         assert out["status"] == "ok", out
         assert out["copied"]["vectors"] == 30, out["copied"]
         assert out["skipped"]["vector_batch_invalid"] == 0, out["skipped"]
@@ -1713,15 +1713,15 @@ class TestVectorBatchDecomposition:
     ):
         """T221-8 (design #221 v3.1 §5, contract V-KF-0): the batch
         reference dimension comes from `import_batch`'s FIRST record,
-        never from a majority vote -- a single dim-383 `n0` record placed
-        at the HEAD of the export (with 29 untouched dim-384 node records
+        never from a majority vote -- a single dim-1023 `n0` record placed
+        at the HEAD of the export (with 29 untouched dim-1024 node records
         after it) makes the fork REJECT with a `29/31` loss ratio, even
-        though 29 of 30 node records agree on dim 384. Injection
+        though 29 of 30 node records agree on dim 1024. Injection
         (exception to the tail-append convention, design §7: T221-8
         deliberately moves the head): `n0` is dim-truncated and moved to
         position 0 of the returned list; every other record (anchor + 29
         other nodes) keeps its original relative order after it. The head
-        length (383) is captured DURING the export injection (before
+        length (1023) is captured DURING the export injection (before
         pass 1 runs) and asserted ahead of every outcome assertion.
         Base color:
         GREEN -- this IS the current, confirmed contract (design §4-1's
@@ -1729,7 +1729,7 @@ class TestVectorBatchDecomposition:
         intended limit fork.py's own "의도된 한계" comment already owns.
         Reverse-mutation (design §7 T221-8): computing the reference
         dimension by majority vote over the batch instead of from the
-        first record makes this fork SUCCEED (384 wins the vote 29-1)
+        first record makes this fork SUCCEED (1024 wins the vote 29-1)
         instead of rejecting -- the expected rejection message
         disappears."""
         src = _seed_pack(
@@ -1757,7 +1757,7 @@ class TestVectorBatchDecomposition:
         monkeypatch.setattr(type(stack["vector"]), "export_pack_vectors", _inject, raising=True)
         out = _fork(stack, principal=ALICE, src_pack_id=src)
 
-        assert captured["head_len"] == 383, captured  # premise
+        assert captured["head_len"] == 1023, captured  # premise
         assert "error" in out, out
         assert "vector loss ratio 29/31" in out["error"], out
 
@@ -1811,7 +1811,7 @@ class TestVectorBatchDecomposition:
         `validate_import_records` (the real validator `import_vectors`
         calls at step 17) consumes a record's id UNCONDITIONALLY, before
         it ever checks that record's embedding dimension -- so two
-        records sharing an id, `[384-dim, 383-dim]`, always raise a
+        records sharing an id, `[1024-dim, 1023-dim]`, always raise a
         DUPLICATE id error, never a dimension error, regardless of
         whether a `dim` argument is passed. This is the "id-first" rule
         pass 1 deliberately does NOT mirror (design §5 V-KF-N: pass 1
@@ -1821,17 +1821,17 @@ class TestVectorBatchDecomposition:
         Reverse-mutation (design §7 T221-10): moving
         `validate_import_records`'s duplicate-id check to AFTER its
         dimension check turns this same input's error into `record 1
-        embedding has length 383 but record 0 has 384` instead of a
+        embedding has length 1023 but record 0 has 1024` instead of a
         duplicate-id message."""
         from opencrab.stores._vector_base import validate_import_records
 
         records = [
-            {"id": "o221-t10-dup", "embedding": [0.0] * 384},
-            {"id": "o221-t10-dup", "embedding": [0.0] * 383},
+            {"id": "o221-t10-dup", "embedding": [0.0] * 1024},
+            {"id": "o221-t10-dup", "embedding": [0.0] * 1023},
         ]
 
         with pytest.raises(ValueError) as exc_dim:
-            validate_import_records(records, pack_id="o221-t10-pack", dim=384)
+            validate_import_records(records, pack_id="o221-t10-pack", dim=1024)
         assert "duplicate id" in str(exc_dim.value), str(exc_dim.value)
 
         with pytest.raises(ValueError) as exc_none:

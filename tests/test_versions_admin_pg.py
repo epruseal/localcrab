@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-import select
+import selectors
 import subprocess
 import sys
 from dataclasses import replace
@@ -22,6 +22,13 @@ from tests._version_pg_env import DIM, PG_URL, PgVersionEnv, embed, only_session
 from tests.test_versions_admin import old_tree  # noqa: F401
 
 pytestmark = pytest.mark.skipif(not PG_URL, reason="OPENCRAB_PG_TEST_URL not set")
+
+
+def _has_output(stream) -> bool:
+    """30초 안에 읽을 것이 생겼는지. select()는 번호가 1024 이상인 파일을 받지 못한다."""
+    with selectors.DefaultSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        return bool(selector.select(30))
 
 
 @pytest.fixture
@@ -254,7 +261,7 @@ store.close()
                                  env={**os.environ, 'TEST_SCOPED_URL': db.url}, stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, text=True)
         children.append(child)
-        assert select.select([child.stdout], [], [], 30)[0]
+        assert _has_output(child.stdout)
         pid = int(child.stdout.readline())
         assert db.q('SELECT application_name <> :current FROM pg_stat_activity WHERE pid=:pid',
                     current=application_name(), pid=pid) == [(True,)]
@@ -426,7 +433,7 @@ def test_snapshot_cli(db):
     with subprocess.Popen([sys.executable, '-c', _EXPORT], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env=env, text=True) as proc:
         try:
-            assert select.select([proc.stdout], [], [], 30)[0]
+            assert _has_output(proc.stdout)
             report = json.loads(proc.stdout.readline())
             assert report['ok'] and proc.poll() is None
             db.graph.upsert_node('Agent', 'later', {})

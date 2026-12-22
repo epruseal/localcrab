@@ -166,15 +166,64 @@ def test_kuzu_data_with_an_empty_graph_refuses_to_start(tmp_path, shape) -> None
         store.close()
 
 
-def test_kuzu_data_next_to_an_empty_graph_file_refuses_to_start(tmp_path) -> None:
-    """빈 graph.db가 이미 있어도 거부한다. 앞서 빈 저장소로 한 번 시작한 폴더가 이 모양이다."""
+@pytest.mark.parametrize("shape", ["schema_only", "zero_bytes"])
+def test_kuzu_data_next_to_an_empty_graph_file_refuses_to_start(tmp_path, shape) -> None:
+    """빈 graph.db가 이미 있어도 파일을 만들거나 고치지 않고 거부한다. 앞서 빈 저장소로 한 번 시작한 폴더가 이 모양이다."""
     from opencrab.stores._legacy_data import UnmigratedDataError
     from opencrab.stores.factory import make_graph_store
 
-    make_graph_store(_local_settings(tmp_path)).close()
+    if shape == "schema_only":
+        make_graph_store(_local_settings(tmp_path)).close()
+        (tmp_path / "write.lock").unlink(missing_ok=True)
+    else:
+        (tmp_path / "graph.db").touch()
     (tmp_path / "graph.kuzu").write_bytes(b"kuzu")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
     with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 8"):
         make_graph_store(_local_settings(tmp_path))
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_kuzu_data_next_to_a_graph_that_another_process_holds_open(tmp_path) -> None:
+    """쓰는 쪽이 열려 있으면 행이 아직 -wal에만 있을 수 있다. 그 행을 보지 못하면 도는 서비스 옆의 시작을 막는다."""
+    from opencrab.stores.factory import make_graph_store
+
+    first = make_graph_store(_local_settings(tmp_path))
+    first.upsert_node("Person", "n1", {"name": "one"})
+    assert (tmp_path / "graph.db-wal").stat().st_size > 0
+    (tmp_path / "graph.kuzu").write_bytes(b"kuzu")
+    second = make_graph_store(_local_settings(tmp_path))
+    try:
+        assert second.count_nodes() == 1
+    finally:
+        second.close()
+        first.close()
+
+
+def test_kuzu_data_with_an_empty_postgres_graph_refuses_to_start(tmp_path, monkeypatch) -> None:
+    from functools import partial
+
+    from opencrab.config import Settings
+    from opencrab.stores import pg_graph_store
+    from opencrab.stores._legacy_data import UnmigratedDataError
+    from opencrab.stores.factory import _get_pg_engine, make_graph_store
+    from tests._version_pg_env import PG_URL, PgVersionEnv
+
+    if not PG_URL:
+        pytest.skip("OPENCRAB_PG_TEST_URL not set")
+    env = PgVersionEnv(prefix="t773")
+    # 팩토리는 public 스키마를 쓴다. 다른 시험의 행이 섞이지 않게 이 시험의 스키마로 돌린다.
+    monkeypatch.setattr(pg_graph_store, "PGGraphStore", partial(pg_graph_store.PGGraphStore, schema=env.schema))
+    settings = Settings(STORAGE_MODE="pg", LOCAL_DATA_DIR=str(tmp_path), POSTGRES_URL=env.url)
+    try:
+        (tmp_path / "graph.kuzu").write_bytes(b"kuzu")
+        with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 8"):
+            make_graph_store(settings)
+        env.graph.upsert_node("Person", "n1", {"name": "one"})
+        assert make_graph_store(settings).count_nodes() == 1
+    finally:
+        _get_pg_engine(settings.postgres_url).dispose()
+        env.close()
 
 
 def test_kuzu_data_next_to_a_filled_graph_starts(tmp_path) -> None:
@@ -232,6 +281,49 @@ def test_chroma_vectors_with_an_empty_vector_store_refuse_to_start(tmp_path, rea
         assert store.available
     finally:
         store.close()
+
+
+def test_chroma_vectors_next_to_an_empty_vector_file_refuse_to_start(tmp_path, mock_embedding) -> None:
+    from opencrab.stores._legacy_data import UnmigratedDataError
+    from opencrab.stores.factory import make_graph_store, make_vector_store
+
+    vectors = make_vector_store(_local_settings(tmp_path))
+    vectors.upsert_texts(texts=["gone"], metadatas=[{"pack_id": "p"}], ids=["v0"])
+    vectors.delete(["v0"])
+    vectors.close()
+    (tmp_path / "write.lock").unlink(missing_ok=True)
+    _chroma_catalog(tmp_path, rows=1)
+    before = {p.name for p in tmp_path.iterdir()}
+    with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 6"):
+        make_graph_store(_local_settings(tmp_path))
+    assert {p.name for p in tmp_path.iterdir()} == before
+
+
+def test_chroma_vectors_with_an_empty_pgvector_table_refuse_to_start(tmp_path, monkeypatch, mock_embedding) -> None:
+    from opencrab.config import Settings
+    from opencrab.stores import factory
+    from opencrab.stores._legacy_data import UnmigratedDataError
+
+    class _Vectors:
+        available = True
+        closed = 0
+        rows = 0
+
+        def count(self) -> int:
+            return self.rows
+
+        def close(self) -> None:
+            self.closed += 1
+
+    vectors = _Vectors()
+    monkeypatch.setattr(factory, "make_vector_store", lambda settings: vectors)
+    _chroma_catalog(tmp_path, rows=1)
+    settings = Settings(LOCAL_DATA_DIR=str(tmp_path), VECTOR_BACKEND="pgvector", POSTGRES_URL=_UNREACHABLE_PG_URL)
+    with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 6"):
+        factory.make_graph_store(settings)
+    vectors.rows = 1
+    factory.make_graph_store(settings).close()
+    assert vectors.closed == 2
 
 
 @pytest.mark.parametrize("shape", ["empty_folder", "empty_catalog"])

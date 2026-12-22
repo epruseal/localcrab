@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from opencrab.stores._legacy_data import (
     legacy_data_present,
-    refuse_missing_store_files,
+    refuse_empty_store_files,
     refuse_unmigrated_data,
     warn_unread_json_documents,
 )
@@ -114,30 +114,46 @@ def _single_mode_checks(settings: Settings) -> str:
 
 
 def _open_single_file(path: str, owner: object | None = None) -> Any:
-    """열린 공유 객체를 돌려준다. owner가 있으면 반환 전에 임시 소유자로 등록한다."""
+    """열린 공유 객체를 돌려준다. owner가 있으면 반환 전에 임시 소유자로 등록한다.
+
+    원본 표가 없어진 DB는 거부한다(#954). 저장소를 만들면 빈 표가 유실을 가린다. 열린 객체를 다시 쓸 때도
+    그 사이에 표가 없어졌을 수 있으므로 매번 확인한다. 거부해도 다른 소유자가 쓰는 객체는 닫지 않는다.
+    """
     from opencrab.stores._single_file import SharedSqliteFile
 
     _refuse_inside_unit()
     with _SINGLE_FILES_LOCK:
         shared = _SINGLE_FILES.get(path)
-        if shared is not None:
-            if shared.reserve(owner) if owner is not None else not shared._closed:
-                return shared
-        shared = SharedSqliteFile(path, checked=True)
-        try:
-            root = os.path.dirname(path)
-            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        if shared is None or not (shared.reserve(owner) if owner is not None else not shared._closed):
+            shared = SharedSqliteFile(path, checked=True)
             try:
-                shared.validate_binding(root, root_fd, root_fd, "ledger.json", "manifest.json", "marker.json")
-            finally:
-                os.close(root_fd)
-        except BaseException:
+                root = os.path.dirname(path)
+                root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    shared.validate_binding(root, root_fd, root_fd, "ledger.json", "manifest.json", "marker.json")
+                finally:
+                    os.close(root_fd)
+            except BaseException:
+                shared.close()
+                raise
+            if owner is not None:
+                shared.reserve(owner)
+            _SINGLE_FILES[path] = shared
+    # 등록부 잠금 밖이다. 거부할 때 공유 락을 기다려도 다른 열기를 막지 않는다. 등록한 소유자가 객체를 열어 둔다.
+    try:
+        shared.require_source_tables()
+    except BaseException:
+        shared.release(owner)
+        _close_if_unowned(shared)
+        raise
+    return shared
+
+
+def _close_if_unowned(shared: Any) -> None:
+    """소유자가 없는 공유 객체를 닫아 수명 잠금을 푼다."""
+    with shared.lock:
+        if not shared._users and not shared._closed:
             shared.close()
-            raise
-        if owner is not None:
-            shared.reserve(owner)
-        _SINGLE_FILES[path] = shared
-        return shared
 
 
 @contextlib.contextmanager
@@ -161,9 +177,7 @@ def _build_on_single_file(shared: Any, build: Any) -> Any:
         try:
             return build()
         except BaseException:
-            with shared.lock:
-                if not shared._users and not shared._closed:
-                    shared.close()
+            _close_if_unowned(shared)
             raise
 
 
@@ -171,15 +185,16 @@ def make_graph_store(settings: Settings) -> Any:
     """Return PGGraphStore (pg) or LocalGraphStore (local).
 
     서버의 시작 경로는 모두 이 함수를 지난다. 그래서 지운 백엔드의 데이터만 남은 폴더를
-    여기서 거부한다(#773). 단일 파일 root는 병합기가 옛 폴더를 이미 거부하므로 검사하지 않는다.
+    여기서 거부한다(#773).
     """
     if getattr(settings, "single_sqlite_file", ""):
         from opencrab.stores.local_graph_store import LocalGraphStore
 
         path = _single_mode_checks(settings)
+        refuse_empty_store_files(settings)
         with _reserved_single_file(path) as shared:
             return _build_on_single_file(shared, lambda: LocalGraphStore(db_path=path, shared=shared))
-    refuse_missing_store_files(settings)
+    refuse_empty_store_files(settings)
     if settings.storage_mode == "pg":
         from opencrab.stores.pg_graph_store import PGGraphStore
 
@@ -370,26 +385,27 @@ def make_sql_store(settings: Settings) -> Any:
 
 
 @contextlib.contextmanager
-def hold_single_file(settings: Settings) -> Iterator[None]:
+def hold_single_file(settings: Settings) -> Iterator[Any]:
     """write.lock을 잡기 전에 단일 파일의 결속 결정을 끝내고 블록 동안 공유 객체를 연 채 둔다.
 
     write.lock을 쥔 스레드의 첫 공유 파일 열기는 수명 잠금 순서 위반으로 거부된다(assert_lifetime_lock_order).
     write.lock을 factory보다 먼저 잡는 진입(MCP 쓰기 도구, crabharness 적용)은 이 함수 아래에서 잠가
     첫 factory 호출이 이미 열린 공유 객체를 재사용하게 한다. 결속 검증이 실패하면 write.lock이 생기기
-    전에 거부되므로 미승인 root에 새 파일이 남지 않는다. SINGLE_SQLITE_FILE이 비어 있으면 아무것도 하지 않는다.
+    전에 거부되므로 미승인 root에 새 파일이 남지 않는다. 블록에는 공유 객체를 준다. SINGLE_SQLITE_FILE이
+    비어 있으면 아무것도 하지 않고 None을 준다.
 
     임시 소유자가 객체 선택부터 실제 acquire까지 수명을 지킨다. acquire는 레지스트리 잠금 밖에서
     실행한다. 블록이 끝나면 소유자를 풀고 마지막 소유자이면 공유 객체가 닫힌다.
     """
     if not getattr(settings, "single_sqlite_file", ""):
-        yield
+        yield None
         return
     path = _single_mode_checks(settings)
     with _reserved_single_file(path) as shared:
         owner = object()
         shared.acquire(owner, None)
     try:
-        yield
+        yield shared
     finally:
         shared.release(owner)
 

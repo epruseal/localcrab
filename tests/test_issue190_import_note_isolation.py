@@ -72,7 +72,9 @@ def _write_note(tmp_path: Path, rel_path: str, text: str = "content") -> Path:
 def _wire_stores(import_mod, monkeypatch, fake_builder):
     monkeypatch.setattr(import_mod, "OntologyBuilder", MagicMock(return_value=fake_builder))
     monkeypatch.setattr(import_mod, "make_graph_store", MagicMock())
-    monkeypatch.setattr(import_mod, "make_doc_store", MagicMock())
+    docs = MagicMock()
+    docs.get_source.return_value = None  # 원문 id를 쓰는 다른 팩이 없다.
+    monkeypatch.setattr(import_mod, "make_doc_store", MagicMock(return_value=docs))
     monkeypatch.setattr(import_mod, "make_sql_store", MagicMock())
 
 
@@ -308,6 +310,7 @@ def test_write_phase_os_error_aborts_entire_run(import_mod, tmp_path, monkeypatc
     monkeypatch.setattr(import_mod, "make_sql_store", MagicMock())
 
     fake_docs = MagicMock()
+    fake_docs.get_source.return_value = None
     fake_docs.upsert_source.side_effect = OSError("No space left on device")
     monkeypatch.setattr(import_mod, "make_doc_store", MagicMock(return_value=fake_docs))
 
@@ -535,3 +538,47 @@ def test_import_vault_merges_collection_failures(import_mod, tmp_path, monkeypat
     assert result["notes"] == 1
     assert result["failed_notes"] == [{"item": "note:b.md", "error": "cannot read b.md"}]
     assert result["notes_failed"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 실제 저장소(#773): 원문이 대상 팩의 것으로 저장된다
+# ---------------------------------------------------------------------------
+
+
+def test_note_text_is_stored_under_the_target_pack(import_mod, tmp_path, monkeypatch):
+    from opencrab.auth import Principal, principal_scope
+    from opencrab.config import Settings
+    from opencrab.pack.ownership import create_pack
+    from opencrab.stores.factory import make_doc_store, make_sql_store
+    from tests._pack_fixtures import ensure_test_user
+
+    vault, data = tmp_path / "vault", tmp_path / "data"
+    vault.mkdir()
+    data.mkdir()
+    note = _write_note(vault, "a.md")
+    settings = Settings(LOCAL_DATA_DIR=str(data))
+    monkeypatch.setattr(import_mod, "get_settings", lambda: settings)
+    sql = make_sql_store(settings)
+    ensure_test_user(sql, "test-user")
+    first, second = create_pack(sql, "test-user", "first"), create_pack(sql, "test-user", "second")
+    sql.close()
+
+    # 노드는 없고 원문 id만 다른 팩이 이미 쓴다. 노드 검사는 이 경우를 막지 못한다.
+    taken = _write_note(vault, "b.md")
+    docs = make_doc_store(settings)
+    docs.upsert_source(str(taken.resolve()), "other text", {"pack_id": second})
+    docs.close()
+
+    notes = [import_mod.build_note_record(vault, path) for path in (note, taken)]
+    with principal_scope(Principal(user_id="test-user", is_local=True, disabled=False)):
+        result = import_mod._import_vault_unlocked(vault, data, notes, pack_id=first)
+
+    assert [item["item"] for item in result["failed_notes"]] == ["note:b.md"]
+    assert (result["node_write_failures"], result["edge_write_failures"]) == (0, 0)
+    docs = make_doc_store(settings)
+    try:
+        assert docs.count_sources_scoped([first]) == 1
+        assert docs.get_source(str(taken.resolve()))["text"] == "other text"
+        assert docs.count_sources_scoped([second]) == 1
+    finally:
+        docs.close()

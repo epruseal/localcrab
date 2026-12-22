@@ -145,8 +145,9 @@ class Stores:
         self.ef = StoredVectorEF(self.dim)
         kw = {}
         if layout == "single":
-            from opencrab.stores._single_file import SharedSqliteFile
+            from opencrab.stores._single_file import SharedSqliteFile, reject_published_root
 
+            reject_published_root(self.paths["graph"])
             kw = {"shared": SharedSqliteFile(str(self.paths["graph"]))}
         self.graph = LocalGraphStore(str(self.paths["graph"]), **kw)
         self.docs = LocalSQLDocStore(str(self.paths["doc"]), **kw)
