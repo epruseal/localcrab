@@ -14,7 +14,7 @@ from tests.test_pack_move import _apply, _plan
 from tests.test_pack_move import env as env  # noqa: F401
 
 _VOCAB_READ = re.compile(rf"FROM\s+(?:main\.)?{bm25.VINST}\s+(?!WHERE term=)", re.IGNORECASE)
-_KINDS = ["extra", "missing", "order"]
+_KINDS = ["extra", "missing", "order", "overlaid"]
 
 
 def _terms(conn, doc_key):
@@ -23,13 +23,18 @@ def _terms(conn, doc_key):
 
 
 def _corrupt(conn, node_id, kind):
-    """매핑과 문서는 그대로 두고 색인의 토큰 열만 바꾼다."""
+    """매핑과 문서는 그대로 두고 색인의 토큰 열만 바꾼다.
+
+    ``overlaid``는 docsize와 구문이 모두 맞는데 여분 용어가 겹쳐 있는 상태다. 지금 색인의 인증만 가려낸다.
+    """
     doc_key = conn.execute(f"SELECT doc_key FROM {bm25.DOCS} WHERE node_id=?", (node_id,)).fetchone()[0]
     terms = _terms(conn, doc_key)
-    changed = {"extra": [*terms, "stray"], "missing": terms[:-1], "order": terms[::-1]}[kind]
-    assert changed != terms
+    writes = {"extra": [[*terms, "stray"]], "missing": [terms[:-1]], "order": [terms[::-1]],
+              "overlaid": [["stray"], terms]}[kind]
     conn.execute(f"DELETE FROM {bm25.FTS} WHERE rowid=?", (doc_key,))
-    conn.execute(f"INSERT INTO {bm25.FTS}(rowid,tokens) VALUES (?,?)", (doc_key, " ".join(changed)))
+    for changed in writes:
+        conn.execute(f"INSERT INTO {bm25.FTS}(rowid,tokens) VALUES (?,?)", (doc_key, " ".join(changed)))
+    assert _terms(conn, doc_key) != terms
 
 
 def _packs(env):
@@ -56,23 +61,24 @@ def test_first_batch_refuses_a_later_node_before_any_write(env, kind):
     assert _packs(env) == {"a": "alpha", "z": "alpha"}
 
 
+@pytest.mark.parametrize("kind", ["order", "overlaid"])
 @pytest.mark.parametrize("node_id", ["a", "z"])
-def test_change_between_batches_stops_the_next_batch(env, node_id):
+def test_change_between_batches_stops_the_next_batch(env, node_id, kind):
     """끝난 노드와 남은 노드 모두 다음 배치가 쓰기 전에 거부한다."""
     plan = _plan(env)
 
     def change(index):
         if index == 0:
             with env.shared.unit_of_work() as conn:
-                _corrupt(conn, node_id, "order")
+                _corrupt(conn, node_id, kind)
 
     with pytest.raises(MoveConflictError, match="bm25_mapping_content"):
         _apply(env, plan, after_batch=change)
     assert sorted(_packs(env).values()) == ["alpha", "destination-long"]
 
 
-@pytest.mark.parametrize("kind", _KINDS)
-@pytest.mark.parametrize("certified", [True, False])
+@pytest.mark.parametrize(("kind", "certified"), [
+    *((kind, False) for kind in _KINDS), *((kind, True) for kind in _KINDS if kind != "overlaid")])
 def test_wrong_reindex_rolls_back_its_batch(env, monkeypatch, kind, certified):
     """길이 열을 그대로 두고 색인만 틀리게 써도 그 배치를 되돌린다. 인증이 유효하게 남아도 같다."""
     original = bm25.reindex_key
@@ -146,7 +152,7 @@ def test_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, words, certi
             text = " ".join(f"{node}w{index}" if index % 2 else "common" for index in range(words))
             builder.add_node("resource", "Document", node, {"title": text}, pack_id="alpha")
     lengths = [row[0] for row in env.conn.execute(f"SELECT dl FROM {bm25.DOCS} WHERE node_id LIKE 'n_'")]
-    assert len(lengths) == 5 and all((length > 8192) is (words > 8192) for length in lengths)
+    assert len(lengths) == 5 and all((length > 4096) is (words > 4096) for length in lengths)
     want = [1, 1 if certified else 2]
     assert _vocab_reads(env, tmp_path, "few", few, certified=certified) == want
     assert _vocab_reads(env, tmp_path, "many", many, certified=certified) == want

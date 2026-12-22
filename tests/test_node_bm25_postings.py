@@ -99,6 +99,23 @@ def test_long_document_without_a_unique_term_falls_back_to_one_scan(conn, monkey
     assert _both(conn, {1: text, 2: text}) == (False, 1)
 
 
+def test_long_document_is_read_in_even_bounded_phrases(conn):
+    """구문의 길이는 상한을 넘지 않는다. 끝에 흔한 용어만 남아도 색인을 훑지 않는다."""
+    limit = postings.PHRASE_MAX_TERMS
+    text = [f"w{index}" for index in range(limit)] + ["w0", "w1", "w2"]
+    _put(conn, 1, text)
+    certificate = guard.acquire(conn, bm25.FTS, f"main.{bm25.VINST}")
+    seen = []
+    conn.set_trace_callback(seen.append)
+    try:
+        assert postings.postings_match(conn, certificate, {1: text})
+    finally:
+        conn.set_trace_callback(None)
+    phrases = [len(re.findall(r"\bw\d+\b", sql)) for sql in seen if " MATCH " in sql]
+    assert len(phrases) == 2 and sum(phrases) == len(text) and max(phrases) <= limit
+    assert not any(_VOCAB_READ.search(sql) for sql in seen)
+
+
 def test_anchor_must_stand_once_at_its_own_place(conn, monkeypatch):
     """조각의 구문이 다른 자리에서 맞는 것만으로는 받지 않는다."""
     monkeypatch.setattr(postings, "PHRASE_MAX_TERMS", 2)
