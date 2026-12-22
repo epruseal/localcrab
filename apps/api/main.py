@@ -249,7 +249,15 @@ def _source_owner(docs: Any, source_id: str) -> str | None:
 
 
 def _log_event(docs: Any, event_type: str, user_id: str, details: dict[str, Any]) -> None:
+    """Write one audit or metering row. A lost row never changes the response.
+
+    #945: each lost row leaves one WARNING. It carries only fixed identifiers: the
+    event type, the metered endpoint and the error type. The details hold the
+    question and an exception text can hold a path or a row value, so neither is
+    logged.
+    """
     if not _docs_available(docs):
+        _warn_event_lost(event_type, details, "unavailable")
         return
 
     try:
@@ -258,13 +266,20 @@ def _log_event(docs: Any, event_type: str, user_id: str, details: dict[str, Any]
     except TypeError:
         pass
     except Exception as exc:
-        logger.debug("Audit log write failed for %s: %s", event_type, exc)
+        _warn_event_lost(event_type, details, db_errors.safe_error_text(exc))
         return
 
     try:
         docs.log_event(event_type, payload=details, actor=user_id)
     except Exception as exc:
-        logger.debug("Audit log write failed for %s: %s", event_type, exc)
+        _warn_event_lost(event_type, details, db_errors.safe_error_text(exc))
+
+
+def _warn_event_lost(event_type: str, details: dict[str, Any], reason: str) -> None:
+    logger.warning(
+        "REST audit record lost: event=%s endpoint=%s error=%s",
+        event_type, details.get("endpoint", "-"), reason,
+    )
 
 
 def _count_user_nodes(docs: Any, user_id: str) -> CountResult:
