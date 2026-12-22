@@ -2,8 +2,7 @@
 
 WHY THIS MODULE EXISTS (issues #128 and #123)
 ---------------------------------------------
-``scripts/migrate_to_local.py#backup_local_data()`` used to copy live SQLite
-files with ``shutil.copy2``. That is not a snapshot:
+An earlier migration script copied live SQLite files with ``shutil.copy2``. That is not a snapshot:
 
 * ``SQLStore`` and friends do not enable WAL (#105), so they use a rollback
   journal. When a writer dies mid-transaction its dirty pages have already
@@ -79,9 +78,8 @@ a full re-embed. ``local_data_dir_inventory()`` is now the single canonical
 list; the docs point at it instead of repeating it.
 
 The inventory is FIXED, not derived from the active backend. Backend-conditional
-targets look tidier and are wrong here: ``migrate_to_local.py`` overwrites
-``graph.db``/``doc_store.db``/``chroma/``/``opencrab.db`` regardless of the
-configured backend, ``--local-data-dir`` may differ from ``Settings.local_data_dir``,
+targets look tidier and are wrong here: a directory can still hold the files of
+a backend that is not configured now, ``--local-data-dir`` may differ from ``Settings.local_data_dir``,
 and ``get_settings()`` is ``lru_cache``d -- filtering on settings would drop
 targets that are about to be destroyed. Settings may only ADD a target (a
 renamed ``VECTOR_DB_FILE``), never remove one.
@@ -307,13 +305,14 @@ _FIXED_INVENTORY: tuple[BackupTarget, ...] = (
         "SqliteVecStore default vector file -- omitted before #123",
     ),
     BackupTarget("chroma", "chroma", "directory", "ChromaStore PersistentClient directory"),
-    BackupTarget("docs", "docs", "directory", "LocalDocStore JSON fallback directory"),
+    BackupTarget("docs", "docs", "directory", "JSON document files of releases before 2.0.0"),
     BackupTarget("delete-pack-journals", "delete-pack-journals", "directory", "팩 삭제 저널"),
     BackupTarget(
         "graph.kuzu",
         "graph.kuzu",
         "opaque",
-        "kuzu graph artifact -- not SQLite, so copied byte-wise without a consistency guarantee",
+        "Kuzu graph of releases before 2.0.0 -- not SQLite, so copied byte-wise "
+        "without a consistency guarantee",
     ),
     BackupTarget(
         "packs",

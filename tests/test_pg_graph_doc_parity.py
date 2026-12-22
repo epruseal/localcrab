@@ -204,11 +204,6 @@ class TestGraphParity:
         assert local_packs == pg_packs
         assert {p["pack_id"] for p in local_packs} == set(PACKS)
 
-    def test_run_cypher_noop(self, graph_pair):
-        local, pg = graph_pair
-        assert local.run_cypher("MATCH (n) RETURN n") == []
-        assert pg.run_cypher("MATCH (n) RETURN n") == []
-
     @pytest.mark.parametrize("depth", [1, 2, 3])
     @pytest.mark.parametrize(
         "pack_ids,include_unpackaged",

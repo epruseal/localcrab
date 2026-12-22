@@ -286,11 +286,6 @@ def test_upsert_edge_conflict_is_rejected_without_mutation():
     assert edge["since"] == 2020
 
 
-def test_run_cypher_is_noop():
-    store = _store()
-    assert store.run_cypher("MATCH (n) RETURN n") == []
-
-
 def test_count_nodes():
     store = _store()
     store.upsert_node("Person", "p1", {})
@@ -300,11 +295,6 @@ def test_count_nodes():
     assert store.count_nodes("Person") == 2
     assert store.count_nodes("Org") == 1
     assert store.count_nodes("Nope") == 0
-
-
-def test_ensure_constraints_is_noop():
-    store = _store()
-    store.ensure_constraints()  # must not raise
 
 
 # ---------------------------------------------------------------------------

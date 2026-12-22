@@ -108,21 +108,11 @@ def assert_registry_covers_graph(sql: Any, graph: Any) -> None:
     registers what it finds. That is what keeps the refusal message
     actionable rather than a dead end.
 
-    ONE EXCEPTION, stated here rather than left for the operator to
-    discover: the script still enumerates via ``list_packs``, which on
-    Neo4j matches only the ``OpenCrabNode`` label. This guard uses
-    ``list_pack_ids`` and so also sees packs imported under their own
-    domain labels -- which is the point -- but the script will not register
-    those, so re-running it does NOT clear such a case. Those need the
-    manual registration the deployment checklist describes. Bringing the
-    script onto ``list_pack_ids`` would close the gap and is a follow-up,
-    not something this guard can do for itself.
-
     WHAT THIS DOES NOT DO, and why not (two earlier designs tried and both
     were wrong):
 
     - It does not refuse when rows carry NO pack_id at all. That state is
-      un-fixable on pg/kuzu/docker, because ``migrate_pack_ownership``'s
+      un-fixable on pg, because ``migrate_pack_ownership``'s
       graph backfill only runs for ``STORAGE_MODE=local`` -- refusing on it
       would brick those deployments from first boot while telling the
       operator to run a script that cannot help them. On local it is
@@ -133,9 +123,7 @@ def assert_registry_covers_graph(sql: Any, graph: Any) -> None:
       That is both too weak and too strong: a registry holding a single
       row (the migration's own ``default`` pack) with an entirely
       pack-less graph slips past it, while a fresh install that writes one
-      node before creating any pack trips it -- as does a Neo4j instance
-      shared with another application, whose ``count_nodes()`` counts
-      labels this system never wrote.
+      node before creating any pack trips it.
 
     The generalisation, recorded so the next attempt does not repeat it:
     "the data will be invisible" has no form that can be safely refused on
@@ -151,21 +139,11 @@ def assert_registry_covers_graph(sql: Any, graph: Any) -> None:
     a number nobody can compare is worse than none.
 
     The graph side comes from ``graph.list_pack_ids()``, NOT from
-    ``list_packs``. Two reasons, both of which made the earlier
-    ``list_packs``-based version wrong:
-
-    - ``Neo4jStore.list_packs`` matches ``(n:OpenCrabNode)``, but
-      ``scripts/import_pack_graph_to_neo4j.py`` MERGEs each node under its
-      own domain label. A whole imported pack missing from the registry was
-      therefore absent from the comparison, the guard stayed silent, and
-      scoped reads hid the pack -- exactly the outcome this exists to
-      prevent.
-    - ``list_packs`` groups by the bare JSON extraction, so a pack_id of
-      ``""``/``0``/``false`` surfaced as a pack named ``"0"`` and could
-      trigger a refusal over rows no read can reach.
-      ``list_pack_ids`` applies the same truthiness rule as
-      ``_node_pack_id``/``scope_pack_id``, so the set compared here is
-      exactly the set scoped reads can resolve.
+    ``list_packs``. ``list_packs`` groups by the bare JSON extraction, so a
+    pack_id of ``""``/``0``/``false`` surfaced as a pack named ``"0"`` and
+    could trigger a refusal over rows no read can reach. ``list_pack_ids``
+    applies the same truthiness rule as ``_node_pack_id``/``scope_pack_id``,
+    so the set compared here is exactly the set scoped reads can resolve.
 
     Skipped entirely when the graph store is unavailable: the pack_id set
     cannot be enumerated, so the check cannot run. Skipping does not widen

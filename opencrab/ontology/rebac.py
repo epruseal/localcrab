@@ -2,7 +2,7 @@
 ReBAC (Relationship-Based Access Control) Engine.
 
 Determines whether a subject has a given permission over a resource
-by traversing the Neo4j graph along MetaOntology subject→resource edges
+by traversing the graph along MetaOntology subject→resource edges
 and consulting stored policy rows in PostgreSQL.
 
 Decision logic (in order of priority):
@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from opencrab.grammar.validator import validate_rebac_permission
-from opencrab.stores.neo4j_store import Neo4jStore
+from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores.sql_store import SQLStore
 
 logger = logging.getLogger(__name__)
@@ -84,7 +84,7 @@ class AccessDecision:
 class ReBACEngine:
     """Relationship-based access control engine."""
 
-    def __init__(self, neo4j: Neo4jStore, sql: SQLStore) -> None:
+    def __init__(self, neo4j: GraphStoreExtended, sql: SQLStore) -> None:
         self._neo4j = neo4j
         self._sql = sql
 

@@ -1,28 +1,14 @@
-"""
-R6 characterization contract: pins ``find_neighbors()`` behavior across
-LocalGraphStore and PGGraphStore (env-gated).
-A refactor of the traversal must keep this suite green without changes.
+"""``find_neighbors()`` contract for LocalGraphStore and PGGraphStore.
+
 ``TestNeighborSelection`` pins the selection and order contract (#937).
 
-This is NOT a cross-backend equivalence suite (test_pg_graph_doc_parity.py /
-test_graph_pack_filter*.py already cover pack-filter parity in depth) — it
-pins each backend's *own* current behavior, including one deliberate,
-already-existing divergence (self-loop handling at depth=1, see
-TestFindNeighborsEdge.test_self_loop_excludes_anchor_from_results): Kuzu's
-depth==1 fast path (``_find_neighbors_1hop``) does not filter the anchor id
-out of results the way Local/PG's BFS ``visited`` seed does, so a self-loop
-edge makes Kuzu return the anchor node as its own "neighbour" while Local/PG
-do not. Verified empirically against current code before writing this file
-(see Stage 4 report) — not a bug this stage fixes, just a fact this stage
-must not accidentally change.
+Every test runs against both backends. Pack-filter parity has its own suites
+(test_pg_graph_doc_parity.py, test_graph_pack_filter.py).
 
-Fixtures follow the project's existing gating conventions:
     - local: always runs (tmp_path sqlite file).
     - pg: skipped unless OPENCRAB_PG_TEST_URL is set (mirrors
       test_pg_graph_doc_parity.py / test_pg_stores_direct.py), own uuid
       schema per test, dropped in teardown.
-    - Kùzu is covered separately by a capability-negative assertion because
-      its transaction owner is not qualified.
 """
 
 from __future__ import annotations
@@ -56,8 +42,7 @@ def backend(request, tmp_path):
     """Yields (backend_name, store) for each of local/pg.
 
     The fixture gives a fresh store per test. The seeding and the assertions
-    below are the same for every backend, except where a test checks the
-    backend name (self-loop case).
+    below are the same for every backend.
     """
     name = request.param
     if name == "local":
@@ -74,14 +59,6 @@ def backend(request, tmp_path):
         with engine.begin() as conn:
             conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         engine.dispose()
-
-
-def test_kuzu_find_neighbors_is_capability_negative():
-    from opencrab.common.graph_identity import GraphReadCapabilityUnavailable
-    from opencrab.stores.kuzu_graph_store import KuzuUnavailableGraphStore
-
-    with pytest.raises(GraphReadCapabilityUnavailable):
-        KuzuUnavailableGraphStore().find_neighbors("n1")
 
 
 # ---------------------------------------------------------------------------
@@ -219,25 +196,30 @@ class TestFindNeighborsEdge:
         assert rows == []
 
     def test_self_loop_excludes_anchor_from_results(self, backend):
-        """Pins a real, pre-existing cross-backend divergence.
-
-        Local/PG's BFS seeds ``visited = {node_id}`` before expanding, so a
-        self-loop edge's destination (the anchor itself) is always filtered
-        out. Kuzu's depth==1 path calls ``_find_neighbors_1hop`` directly
-        without that anchor-exclusion check, so a self-loop DOES show up as
-        a "neighbour" of itself. This is characterization, not a bug fix —
-        the assertion branches on backend name because the two behaviors
-        are genuinely different today.
-        """
-        name, store = backend
+        """The BFS seeds ``visited`` with the anchor, so a self-loop never reports it."""
+        _name, store = backend
         store.upsert_node("Loop", "x", {"name": "x"})
         store.upsert_edge("Loop", "x", "self", "Loop", "x", {})
 
         rows = store.find_neighbors("x", direction="both", depth=1)
-        if name == "kuzu":
-            assert _ids(rows) == {"x"}
-        else:
-            assert rows == []
+        assert rows == []
+
+    @pytest.mark.parametrize("incoming_first", [False, True])
+    def test_two_way_pair_reports_the_outgoing_edge(self, backend, incoming_first):
+        """#92: a pair joined in both directions yields one row. With no other
+        relation, that row is the anchor's outgoing edge. The order of the writes
+        does not matter."""
+        _name, store = backend
+        store.upsert_node("Pair", "x", {})
+        store.upsert_node("Pair", "y", {})
+        edges = [("x", "sends", "y"), ("y", "replies", "x")]
+        for source, relation, target in reversed(edges) if incoming_first else edges:
+            store.upsert_edge("Pair", source, relation, "Pair", target, {})
+
+        both = store.find_neighbors("x", direction="both", depth=1)
+        assert [(r["relation_type"], r["from_id"], r["to_id"]) for r in both] == [("sends", "x", "y")]
+        incoming = store.find_neighbors("x", direction="in", depth=1)
+        assert [(r["relation_type"], r["from_id"], r["to_id"]) for r in incoming] == [("replies", "y", "x")]
 
     def test_exactly_max_depth_ring_does_not_reintroduce_anchor(self, backend):
         _name, store = backend
@@ -305,16 +287,8 @@ class TestFindNeighborsEdge:
         past the limit boundary in insertion/scan order. A backend that
         applies ``LIMIT 10`` before the pack filter sees only foreign-pack
         rows and returns nothing; one that filters first finds all 5.
-
-        Local/PG apply the filter before the limit. Kuzu was deliberately
-        left unfixed — its ``props``/``properties`` columns are opaque
-        serialized-JSON STRING blobs, not per-field columns, so there is no
-        safe way to push this into Cypher WHERE without a schema change
-        (see the note in ``kuzu_graph_store.py``'s ``_find_neighbors_1hop``)
-        — so this pins its still-broken behavior rather than papering over
-        it with an xfail.
         """
-        name, store = backend
+        _name, store = backend
         store.upsert_node("Hub", "h", {"pack_id": "A"})
         for i in range(100):
             store.upsert_node("Other", f"o{i}", {"pack_id": "OTHER"})
@@ -324,10 +298,7 @@ class TestFindNeighborsEdge:
             store.upsert_edge("Hub", "h", "touches", "Target", f"p{i}", {})
 
         rows = store.find_neighbors("h", direction="out", depth=1, limit=10, pack_ids=["A"])
-        if name == "kuzu":
-            assert _ids(rows) == set()
-        else:
-            assert _ids(rows) == {f"p{i}" for i in range(5)}
+        assert _ids(rows) == {f"p{i}" for i in range(5)}
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +311,7 @@ class TestFindNeighborsSpaceMismatch:
         """Issue #118: upsert_node used to store space_id (column) and
         properties["space"] (JSON) independently, so a caller passing
         different values for each produced a genuinely divergent row.
-        find_neighbors' SQL/Cypher pushdown filtered candidate edges on the
+        find_neighbors' SQL pushdown filtered candidate edges on the
         space_id COLUMN ahead of LIMIT, while the Python post-filter
         (_space_passes, fed by _merge_space) ran AFTER LIMIT -- so `limit`
         column-matching-but-JSON-mismatched rows consumed the whole limit
@@ -476,6 +447,17 @@ class TestNeighborSelection:
         _edge(store, "x", "supports", "hub")
 
         assert [r["properties"]["id"] for r in store.find_neighbors("hub", limit=2)] == ["a", "x"]
+
+    def test_two_way_pair_reports_the_edge_with_the_earlier_turn(self, backend):
+        """#92 and #937: "m" has an edge in each direction. The incoming group gets
+        its turn before the outgoing one reaches "m"."""
+        _name, store = backend
+        for name in ("hub", "a", "m"):
+            _node(store, name)
+        for from_id, relation, to_id in (("hub", "cites", "a"), ("hub", "cites", "m"), ("m", "supports", "hub")):
+            _edge(store, from_id, relation, to_id)
+
+        assert _picked(store.find_neighbors("hub")) == [("hub", "cites", "a", 1), ("m", "supports", "hub", 1)]
 
     def test_limit_below_the_number_of_groups_reaches_every_frontier_node(self, backend):
         _name, store = backend

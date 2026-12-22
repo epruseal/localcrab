@@ -2,10 +2,8 @@
 
 Scope (see coverage gaps against the existing test_query_*.py / test_bm25_*.py
 suite): BM25 debounced-rebuild worker lifecycle edge cases, the 3-way Chroma
-where-filter fallback's final exception leg, the Neo4j(Docker) keyword_search
-legacy cypher path (the local/kuzu export_nodes path is already fully covered
-by test_query_keyword_local.py — 판단 보류 on asserting shape parity between
-the two paths stands from Stage 1), _policy_filter, _graph_expand's pack_ids
+where-filter fallback's final exception leg, the keyword_search unavailable
+and routing contracts, _policy_filter, _graph_expand's pack_ids
 forwarding + per-anchor exception isolation, ingest()'s early-return and
 error-report branches, and a few small pure-function/orchestration branches
 (_profile_for_query multihop cue, _ordered_unique limit break,
@@ -358,52 +356,22 @@ class TestVectorSearchDoubleFailure:
 
 
 # ---------------------------------------------------------------------------
-# keyword_search legacy shim — Neo4j(Docker) cypher path
+# keyword_search: unavailable store and routing
 # ---------------------------------------------------------------------------
 
 
-class TestKeywordSearchNeo4jPath:
+class TestKeywordSearchUnavailable:
     def test_neo4j_unavailable_returns_empty(self) -> None:
         neo4j = MagicMock()
         neo4j.available = False
         hybrid = HybridQuery(MagicMock(available=False), neo4j)
         assert hybrid.keyword_search("x", pack_ids=["pack-a"]) == []
 
-    def test_cypher_path_returns_rows_and_forwards_params(self) -> None:
-        neo4j = MagicMock()
-        neo4j.available = True
-        neo4j.run_cypher = MagicMock(
-            return_value=[{"props": {"name": "n1"}, "label": "Concept"}]
-        )
-        hybrid = HybridQuery(MagicMock(available=False), neo4j)
-        results = hybrid.keyword_search("term", spaces=["s1"], limit=5, pack_ids=["pack-a"])
-        assert results == [{"node": {"name": "n1"}, "label": "Concept"}]
-        _cypher, params = neo4j.run_cypher.call_args.args
-        assert params["kw"] == "term"
-        assert params["spaces"] == ["s1"]
-        assert params["limit"] == 5
-
-    def test_cypher_path_exception_returns_empty(self) -> None:
-        neo4j = MagicMock()
-        neo4j.available = True
-        neo4j.run_cypher = MagicMock(side_effect=RuntimeError("boom"))
-        hybrid = HybridQuery(MagicMock(available=False), neo4j)
-        assert hybrid.keyword_search("x", pack_ids=["pack-a"]) == []
-
 
 class TestKeywordSearchPgRouting:
-    """issue #86: PGGraphStore was missing from the isinstance tuple that
-    routes keyword_search to the SQL-pushdown search_nodes() path, so
-    STORAGE_MODE=pg silently fell through to the "Neo4j(Docker) cypher
-    path" above instead -- which calls run_cypher(), a documented no-op
-    for every SQL backend (_SqlGraphStoreBase.run_cypher just logs a
-    warning and returns []). keyword_search() under PG mode always
-    returned [] with no error, a separate dead path from #86's main
-    50,000-node cap bug but caught by the same "check sibling call sites"
-    sweep -- both the Local/Kuzu path and the isinstance tuple that gates
-    it live in the one function this issue's fix touches."""
+    """#86: keyword_search() reaches the SQL-pushdown search_nodes() on PostgreSQL too."""
 
-    def test_pg_graph_store_routes_to_search_nodes_not_run_cypher(self) -> None:
+    def test_pg_graph_store_routes_to_search_nodes(self) -> None:
         from opencrab.stores.pg_graph_store import PGGraphStore
 
         pg = MagicMock(spec=PGGraphStore)
@@ -419,7 +387,6 @@ class TestKeywordSearchPgRouting:
         assert results == [{"node": {"name": "n1"}, "label": "Concept"}]
         # #147: search_nodes() now takes a required pack_ids kwarg too.
         pg.search_nodes.assert_called_once_with("term", pack_ids=["pack-a"], spaces=["s1"], limit=5)
-        pg.run_cypher.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

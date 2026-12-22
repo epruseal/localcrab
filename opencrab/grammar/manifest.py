@@ -118,7 +118,7 @@ META_EDGES: list[dict[str, Any]] = [
         "relations": ["contributes_to", "constrains", "predicts", "degrades", "can_derive_metric"],
         "description": "Concepts have causal or correlative links to outcomes.",
     },
-    # Added for opencrab-dump ingestion: source documents (resource) reference concepts
+    # Added for external ingestion paths: source documents (resource) reference concepts
     # via keyword-extraction (mentions) and structural schema edges (has_column).
     {
         "from_space": "resource",
@@ -156,7 +156,7 @@ META_EDGES: list[dict[str, Any]] = [
         "relations": ["permits", "denies", "requires_approval"],
         "description": "Policies define what subjects are allowed to do.",
     },
-    # Added for krds-enhanced / 공공데이터품질관리 ingestion
+    # Added for external ingestion paths
     {
         "from_space": "claim",
         "to_space": "outcome",

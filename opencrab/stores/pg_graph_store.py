@@ -1,11 +1,11 @@
 """
 PostgreSQL-backed graph store — PG mode 4-store integration (graph axis).
 
-STAGE 6b F4: the 17-method shared surface (upsert_node, get_node,
-lookup_node_type, delete_node, upsert_edge, run_cypher, find_neighbors,
+STAGE 6b F4: the 15-method shared surface (upsert_node, get_node,
+lookup_node_type, delete_node, upsert_edge, find_neighbors,
 find_path, count_nodes, list_packs, find_by_relations, get_node_by_id,
-export_nodes, export_edges, upsert_nodes_batch, upsert_edges_batch, plus
-ensure_constraints) is inherited from ``_SqlGraphStoreBase``
+export_nodes, export_edges, upsert_nodes_batch, upsert_edges_batch)
+is inherited from ``_SqlGraphStoreBase``
 (opencrab/stores/_sql_graph_base.py), parameterised by the POSTGRES
 ``SqlDialect`` (opencrab/stores/_sql_dialect.py). This module owns
 connection/engine management, DDL bootstrap, and lifecycle (available/ping/

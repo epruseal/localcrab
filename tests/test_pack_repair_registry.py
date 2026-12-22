@@ -578,7 +578,7 @@ def test_probe_methods_exist_on_every_real_store_backend():
     # shared bases -- so an ImportError there is breakage, never a missing
     # driver. Naming the drivers per backend, rather than accepting any
     # non-`opencrab` module name, is what makes the skip a POSITIVE
-    # identification: a typo'd `import neo4jx`, or a stdlib module going
+    # identification: a typo'd `import chromadbx`, or a stdlib module going
     # missing, is not on anyone's list and fails instead of quietly shrinking
     # what this test covers. Each set names what its module actually imports,
     # read off the import statements themselves -- the PostgreSQL backends
@@ -590,25 +590,14 @@ def test_probe_methods_exist_on_every_real_store_backend():
     # installed, because each defers its driver import to first use. The skip
     # branch therefore does not fire here at all (`checked` reaches the full
     # list). It is a guard against a future backend that imports its driver
-    # eagerly, not a path this suite exercises. Note also that
-    # `opencrab/stores/__init__.py` imports the chroma, mongo and neo4j stores
-    # eagerly, so importing ANY store submodule pulls those three in -- if one
-    # of them ever did need its driver at import time, the failure would
-    # surface on whichever backend this loop reached first rather than on the
-    # entry whose driver set names it.
+    # eagerly, not a path this suite exercises.
     graph_backends = [
         ("opencrab.stores.local_graph_store", "LocalGraphStore", frozenset()),
         ("opencrab.stores.pg_graph_store", "PGGraphStore", frozenset()),
-        # Kùzu is represented by its capability-negative facade. It does not
-        # import an optional driver or open a target during this inventory.
-        ("opencrab.stores.kuzu_graph_store", "KuzuUnavailableGraphStore", frozenset()),
-        ("opencrab.stores.neo4j_store", "Neo4jStore", frozenset({"neo4j"})),
     ]
     doc_backends = [
-        ("opencrab.stores.local_doc_store", "LocalDocStore", frozenset()),
         ("opencrab.stores.local_sql_doc_store", "LocalSQLDocStore", frozenset()),
         ("opencrab.stores.pg_doc_store", "PgDocStore", frozenset()),
-        ("opencrab.stores.mongo_store", "MongoStore", frozenset({"pymongo"})),
     ]
     vector_backends = [
         ("opencrab.stores.chroma_store", "ChromaStore", frozenset({"chromadb"})),
@@ -660,8 +649,7 @@ def test_probe_methods_exist_on_every_real_store_backend():
                 f"(module defines: "
                 f"{sorted(n for n in vars(mod) if n[:1].isupper())})"
             )
-            method_owner = cls() if cls_name == "KuzuUnavailableGraphStore" else cls
-            assert callable(getattr(method_owner, method, None)), (
+            assert callable(getattr(cls, method, None)), (
                 f"{cls_name}.{method} is gone -- opencrab.pack.lifecycle."
                 f"probe_anchor calls it and would silently degrade every "
                 f"re-probe to 'unknown'"
@@ -669,7 +657,7 @@ def test_probe_methods_exist_on_every_real_store_backend():
             checked += 1
     # Backstop for the whole list going unresolvable (a package rename making
     # every import fail). The floor is the count of backends that need no
-    # optional driver: local graph, local doc, local SQL doc.
+    # optional driver.
     assert checked >= 3, f"only {checked} backends resolved; the contract went unchecked"
     assert lifecycle.probe_anchor is not None
 

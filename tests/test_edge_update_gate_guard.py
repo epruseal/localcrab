@@ -28,8 +28,6 @@ NAMES = frozenset({"update_edge", "update_edges_batch"})
 # (파일, 둘러싼 범위, 참조 개수). 범위는 점으로 이은 클래스/함수 이름이고
 # 하위 중첩 범위도 포함한다.
 ALLOWED = {
-    ("opencrab/stores/neo4j_store.py", "Neo4jStore.update_edges_batch"): 1,
-    ("opencrab/stores/kuzu_graph_store.py", "KuzuUnavailableGraphStore"): 2,
     # 단일 SQLite 모드의 인가 덮개(#671). 배치는 단일 모드에서 거부하고 단건은 팩 검증 뒤에 위임한다.
     ("opencrab/stores/local_graph_store.py", "LocalGraphStore.update_edges_batch"): 1,
     ("opencrab/stores/local_graph_store.py", "LocalGraphStore.update_edge"): 1,

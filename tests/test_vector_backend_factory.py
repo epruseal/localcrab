@@ -49,18 +49,6 @@ def test_unset_local_embedding_local_resolves_chroma(tmp_path) -> None:
     assert isinstance(store, ChromaStore)
 
 
-def test_unset_docker_mode_resolves_chroma(tmp_path) -> None:
-    """VECTOR_BACKEND 미설정 + STORAGE_MODE=docker → chroma (openai 임베딩이어도)."""
-    from opencrab.config import Settings
-
-    settings = Settings(
-        STORAGE_MODE="docker",
-        EMBEDDING_BACKEND="openai",
-        LOCAL_DATA_DIR=str(tmp_path),
-    )
-    assert settings.vector_backend_resolved == "chroma"
-
-
 def test_explicit_chroma_overrides_smart_default(tmp_path) -> None:
     """local+openai 조합이어도 VECTOR_BACKEND 명시 설정이 항상 우선한다."""
     from opencrab.config import Settings

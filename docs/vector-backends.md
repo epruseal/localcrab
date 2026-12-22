@@ -11,11 +11,11 @@
 
 | 축 | 값 | 의미 |
 |----|----|------|
-| `STORAGE_MODE` | `local`(기본) / `kuzu` / `docker` / `pg` | 그래프·문서·SQL 스토어 위치. `local`은 SQLite 그래프를 쓰고 `kuzu`는 문서·SQL·벡터만 local로 선택하며 그래프는 capability-negative facade를 반환한다. `docker`는 Neo4j/MongoDB/PostgreSQL 외부 서비스, `pg`는 4스토어 전부 PostgreSQL(별도 분기, `is_local=False`)이다. |
+| `STORAGE_MODE` | `local`(기본) / `pg` | 그래프·문서·SQL 스토어 위치. `local`은 SQLite, `pg`는 4스토어 전부 PostgreSQL(별도 분기, `is_local=False`)이다. |
 | `VECTOR_BACKEND` | 미설정(조건부) / `chroma` / `sqlite-vec` / `pgvector` | 벡터를 저장·검색하는 백엔드. 임베딩 축과 독립 |
 | `EMBEDDING_BACKEND` | `openai`(기본) / `local` | 텍스트를 벡터로 바꾸는 방식. 벡터 백엔드 축과 독립 |
 
-> **운영 권장**: `local`(SQLite 단일 규율)이 기본 권장이며, `docker`(Neo4j+MongoDB+PostgreSQL+Chroma 4종 혼합)는 다중 테넌트 등 SaaS 규모 전제가 아니면 4종 스토어 관리 비용이 개별 이점을 상회해 비권장이다. 실시간 동시 write(MCP 서빙 중 백그라운드 로더) 또는 벡터 수백만 스케일이 확정 요구이면 `pg`(PostgreSQL 단일 통합, MVCC 다중 라이터)로 이행한다. 다중 라이터 운영 기준을 따른다.
+> **운영 권장**: `local`(SQLite 단일 규율)이 기본 권장이다. 실시간 동시 write(MCP 서빙 중 백그라운드 로더) 또는 벡터 수백만 스케일이 확정 요구이면 `pg`(PostgreSQL 단일 통합, MVCC 다중 라이터)로 이행한다. 다중 라이터 운영 기준을 따른다.
 
 ---
 
@@ -30,9 +30,9 @@ VECTOR_BACKEND 명시됨?
   → 아니오:
       STORAGE_MODE == "pg"
         → "pgvector"
-      is_local(STORAGE_MODE in {local, kuzu}) AND EMBEDDING_BACKEND == "openai"
+      STORAGE_MODE == "local" AND EMBEDDING_BACKEND == "openai"
         → "sqlite-vec"
-      그 외 (STORAGE_MODE == "docker" 이거나 EMBEDDING_BACKEND == "local")
+      그 외 (EMBEDDING_BACKEND == "local")
         → "chroma"
 ```
 
@@ -51,22 +51,18 @@ sqlite-vec 표준 차원(KURE 1024d)과 맞지 않기 때문이다. sqlite-vec�
 
 | STORAGE_MODE | EMBEDDING_BACKEND | VECTOR_BACKEND(명시 안 함) | 해석 결과 | 비고 |
 |---|---|---|---|---|
-| `local`/`kuzu` | `openai`(기본) | _(미설정)_ | **`sqlite-vec`** | 아무 설정 없이 local 축을 실행할 때 기본 경로이며 `kuzu`의 그래프 capability를 활성화하지 않는다. |
-| `local`/`kuzu` | `local` | _(미설정)_ | `chroma` | minilm 384d, ChromaDB PersistentClient |
-| `docker` | `openai` | _(미설정)_ | `chroma` | docker 모드는 항상 Chroma(HttpClient) — VECTOR_BACKEND 조건에 `is_local` 필요 |
-| `docker` | `local` | _(미설정)_ | `chroma` | 동일 |
+| `local` | `openai`(기본) | _(미설정)_ | **`sqlite-vec`** | 아무 설정 없이 실행할 때의 기본 경로 |
+| `local` | `local` | _(미설정)_ | `chroma` | minilm 384d, ChromaDB PersistentClient |
 
 | STORAGE_MODE | EMBEDDING_BACKEND | VECTOR_BACKEND(명시) | 결과 | 가능 여부 |
 |---|---|---|---|---|
-| `local`/`kuzu` | `openai` | `sqlite-vec` | 사용 | 가능(기본과 동일, 명시해도 무방) |
-| `local`/`kuzu` | `openai` | `chroma` | 사용 | 가능(명시 롤백) |
-| `local`/`kuzu` | `local` | `sqlite-vec` | **기동 실패** | **불가** — `ValueError`(minilm 384d는 sqlite-vec 미지원) |
-| `local`/`kuzu` | `local` | `chroma` | 사용 | 가능(minilm 기본 조합) |
-| `docker` | 무관 | `chroma` | 사용 | 가능(docker 모드 표준) |
-| `docker` | 무관 | `sqlite-vec` | 사용(단, 로컬 파일 경로) | 코드상 `is_local` 체크 없이 backend 자체는 동작하나, docker 모드에서 vector만 SQLite로 로컬화하는 조합은 설계 의도 밖 — 권장하지 않음 |
+| `local` | `openai` | `sqlite-vec` | 사용 | 가능(기본과 동일, 명시해도 무방) |
+| `local` | `openai` | `chroma` | 사용 | 가능(명시 롤백) |
+| `local` | `local` | `sqlite-vec` | **기동 실패** | **불가** — `ValueError`(minilm 384d는 sqlite-vec 미지원) |
+| `local` | `local` | `chroma` | 사용 | 가능(minilm 기본 조합) |
 | `pg` | `openai` | _(미설정)_ | **`pgvector`** | `STORAGE_MODE=pg`이면 자동 선택(4스토어 전부 PG) |
 | `pg` | `local` | 무관 | **기동 실패** | **불가** — `ValueError`(minilm 384d는 pgvector 미지원, sqlite-vec와 동일 가드) |
-| `local`/`kuzu`/`docker` | `openai` | `pgvector` | 사용(벡터만 PG) | 가능: `STORAGE_MODE!=pg`여도 명시하면 벡터만 PG로 보낼 수 있음 |
+| `local` | `openai` | `pgvector` | 사용(벡터만 PG) | 가능: `STORAGE_MODE!=pg`여도 명시하면 벡터만 PG로 보낼 수 있음 |
 
 ---
 
@@ -251,11 +247,11 @@ opencrab serve
 `VECTOR_ANN=binary`를 다시 켜도 마이그레이션 재실행이 필요 없다. bit 컬럼 자체를
 제거하려면 마이그레이션 전 백업(`--backup-to`)으로 파일을 되돌린다(스키마 원복).
 
-### `chroma` (docker 모드 기본 / local+minilm 조합 기본)
+### `chroma` (local+minilm 조합 기본)
 
 - **장점**
   - **HNSW ANN**이라 전역(pack 미지정) 검색이 대규모에서도 빠르다.
-  - **docker 모드 HTTP 서버 지원**(`CHROMA_HOST`/`CHROMA_PORT`) — 별도 서비스로 분리 운영 가능.
+  - `STORAGE_MODE=pg`에서 명시하면 HTTP 서버(`CHROMA_HOST`/`CHROMA_PORT`)를 쓴다.
   - **minilm 기본 임베딩 함수 내장** — 별도 서버·GGUF 없이 설정 0으로 바로 동작.
   - 성숙도가 sqlite-vec보다 높음(오래된 프로덕션 사용 이력).
 - **단점**
@@ -499,7 +495,7 @@ opencrab serve
 - 스크립트는 **재임베딩하지 않는다** — KURE 벡터를 그대로 복사한다. `--dry-run`,
   `--force`, `--batch` 옵션 지원. Chroma 원본은 삭제하지 않는(비파괴) 동작.
 
-### SQLite(local/kuzu) → PG-unified (`STORAGE_MODE=pg`) 전환
+### SQLite(local) → PG-unified (`STORAGE_MODE=pg`) 전환
 
 전체 절차는 [마이그레이션 문서의 7절](./migrations.md#7-sqlite에서-postgresql로)이 정본이다.
 그래프 저장소는 이 스크립트로 옮기지 못한다(그래프 적용은 자격 검증 전까지 거부된다).
@@ -557,7 +553,7 @@ opencrab serve
 | `EMBED_DIM` | `1024` | 임베딩 차원(모델에 맞게 설정) |
 | `LOCAL_GGUF_PATH` | _(자동 다운로드)_ | 로컬 GGUF 폴백 경로 |
 | `EMBED_COLLECTION` | `opencrab_vectors_kure` | openai 백엔드 전용 Chroma 컬렉션명(`VECTOR_BACKEND=chroma`일 때) |
-| `CHROMA_HOST` / `CHROMA_PORT` | `localhost` / `8000` | docker 모드 Chroma HTTP 서버 주소 |
+| `CHROMA_HOST` / `CHROMA_PORT` | `localhost` / `8000` | `STORAGE_MODE=pg`에서 `VECTOR_BACKEND=chroma`를 고를 때의 Chroma HTTP 서버 주소 |
 | `CHROMA_COLLECTION` | `opencrab_vectors` | minilm(local) 임베딩 전용 Chroma 컬렉션명 |
 
 ---

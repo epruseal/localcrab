@@ -1,23 +1,20 @@
 """
-동등성 테스트 — LocalSQLDocStore(SQLite)와 LocalDocStore(JSON)가
+동등성 테스트: LocalSQLDocStore(SQLite)와 PgDocStore(PostgreSQL)가
 동일한 인터페이스 행동을 보이는지 검증한다.
 
 두 스토어를 pytest.mark.parametrize로 동일한 테스트에 통과시킨다.
-
-알려진 차이점 (의도된 동작):
-  - LocalDocStore.upsert_source()는 text를 4096자로 잘린다.
-    → source text 동등성 테스트는 짧은 텍스트로 제한한다.
-  - LocalDocStore.log_event()는 None 반환, LocalSQLDocStore는 event_id(str) 반환.
-    → 반환값 대신 저장된 이벤트 내용을 검증한다.
-  - LocalDocStore의 audit_log 항목에는 'event_id' 키가 없다.
-    → event_id 키 검사는 동등성 테스트에서 제외한다.
+PostgreSQL은 OPENCRAB_PG_TEST_URL이 있을 때만 돈다.
 """
 
 from __future__ import annotations
 
+import os
 import time
+import uuid
 
 import pytest
+
+PG_URL = os.environ.get("OPENCRAB_PG_TEST_URL")
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -32,13 +29,24 @@ def sql_store(tmp_path):
 
 
 @pytest.fixture
-def json_store(tmp_path):
-    from opencrab.stores.local_doc_store import LocalDocStore
+def pg_store():
+    if not PG_URL:
+        pytest.skip("OPENCRAB_PG_TEST_URL not set")
+    from sqlalchemy import create_engine, text
 
-    return LocalDocStore(str(tmp_path / "docs"))
+    from opencrab.stores.pg_doc_store import PgDocStore
+
+    schema = f"eq_{uuid.uuid4().hex[:12]}"
+    engine = create_engine(PG_URL)
+    try:
+        yield PgDocStore(engine, schema=schema)
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        engine.dispose()
 
 
-@pytest.fixture(params=["sql_store", "json_store"])
+@pytest.fixture(params=["sql_store", "pg_store"])
 def store(request):
     return request.getfixturevalue(request.param)
 
@@ -164,10 +172,7 @@ class TestDeleteEquivalence:
 
 class TestSourceEquivalence:
     def test_upsert_get_source_equivalence(self, store):
-        """source upsert 후 get_source()로 동일한 데이터를 읽어야 한다.
-
-        NOTE: LocalDocStore는 text를 4096자로 잘리므로 짧은 텍스트를 사용한다.
-        """
+        """source upsert 후 get_source()로 동일한 데이터를 읽어야 한다."""
         short_text = "Hello, world!"
         store.upsert_source("src1", short_text, {"user": "alice"})
         src = store.get_source("src1")

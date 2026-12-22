@@ -649,7 +649,7 @@ def test_single_sqlite_mode_is_refused_before_store_access(world, monkeypatch, t
 
 
 def test_unsupported_mode_exits_2(world, monkeypatch, tmp_path, capsys):
-    monkeypatch.setenv("STORAGE_MODE", "docker")
+    monkeypatch.setenv("STORAGE_MODE", "pg")
     assert bf.main(["--dry-run-scratch", str(tmp_path)]) == 2
     assert capsys.readouterr().err == (
         "only STORAGE_MODE=local with the sqlite-vec vector backend is supported\n"

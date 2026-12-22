@@ -117,6 +117,8 @@ Settings와 factory 연결은 시제품에 넣지 않았다. 3단계에서 넣�
 
 ### 단계 5. 폐기 백엔드 제거
 
+> 결정 변경(#773): 아래 계획 가운데 둘을 바꿨다. 제거는 백엔드마다가 아니라 세 묶음(Kuzu와 docker 모드, Chroma, 이름 정리)으로 한다. 이관 도구는 호환 기간 동안 유지하지 않고 백엔드와 함께 지운다. 도구가 지운 저장소 구현과 드라이버를 import하므로 남기면 의존을 뺄 수 없다. 이관은 제거 전 코드로 한다([이관 문서 8절](./migrations.md#8-지운-백엔드에서-sqlite로)).
+
 - 내용: Chroma, MongoDB, Neo4j, Kuzu 경로와 그 의존을 제거한다. 백엔드마다 한 PR이다. 제거 순서는 사용처가 적고 이관 도구가 이미 있는 것부터 정한다.
 - `neo4j`, `chromadb`, `pymongo`는 필수 의존이다. 제거하면 local 모드만 쓰는 설치가 가벼워진다. 이관 도구(`scripts/migrate_chroma_to_sqlite_vec.py`, `scripts/migrate_sqlite_to_pg.py`, `scripts/migrate_to_local.py`)는 호환 기간 동안 유지한다.
 - 받아들임 기준:
@@ -333,7 +335,7 @@ factory를 거치지 않고 `single.db`를 여는 경로가 있다(`opencrab/sto
 - P9 경로 조건 확인. 기본 경로와 그 부모의 `realpath`가 자기 자신과 같은지, 기본 경로가 마운트 지점이 아닌지 확인한다(`findmnt -n <경로>`가 출력을 내지 않아야 한다). 마운트 지점이면 그 디렉터리를 rename할 수 없다. 사본 시험 전에 한 번, 전환 당일에 한 번 더 한다. 다르면 게시가 거부되므로 시작하지 않는다.
 - P10 `build_nemotron_personas_korea_pack.py`의 기능 제한. 이 스크립트는 단일 모드에서 쓸 수 없다. 단일 root를 가리키면 거부되고 root 밖 데이터 디렉터리로 돌리면 다섯 파일 구조의 별도 작업이라 운영 root에 반영되지 않는다. 이 스크립트가 만든 stage 산출물만 P3의 방법으로 `root/packs/`에 옮길 수 있다.
 
-기본 출력 경로가 `packs/` 아래인 오프라인 스크립트 셋(`export_pack_graph_from_neo4j.py`, `import_pack_graph_to_neo4j.py`, `build_nemotron_personas_korea_pack.py`)은 단일 root 안에서 거부가 유지된다. 이 스크립트 셋을 스위치 뒤에 다시 쓰려면 root 밖 경로로 실행하고 완성된 산출물만 옮긴다.
+기본 출력 경로가 `packs/` 아래인 오프라인 스크립트 `build_nemotron_personas_korea_pack.py`는 단일 root 안에서 거부가 유지된다(당시의 Neo4j 내보내기와 가져오기 스크립트 둘은 #773에서 지웠다). 이 스크립트를 스위치 뒤에 다시 쓰려면 root 밖 경로로 실행하고 완성된 산출물만 옮긴다.
 
 ### 8.7 설정 순서
 

@@ -198,7 +198,6 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('scripts/migrate_sqlite_to_pg.py', '_fetch_batches', 'vector_sql'): ('18ba5c477fc5ca4c', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
     ('scripts/migrate_sqlite_to_pg.py', 'migrate_doc', 'vector_sql'): ('6cf6e3a17a722fa9', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
     ('scripts/migrate_sqlite_to_pg.py', 'migrate_vector', 'vector_sql'): ('d60f57805e39f9cd', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
-    ('scripts/migrate_to_local.py', 'migrate_sql', 'vector_sql'): ('c549f4478ce57f6c', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
     ('scripts/probe_single_db_crash.py', 'inspect', 'vector_sql'): ('2adffca0631babb9', 'untouched: writes only its own temporary or synthetic database'),
     ('scripts/probe_time_migration.py', '_schema', 'vector_sql'): ('adadcfaec81fa8e3', 'untouched: writes only its own temporary or synthetic database'),
     ('scripts/probe_time_migration.py', 'close', 'vector_sql'): ('4ebc9c1dd9a81dc1', 'untouched: writes only its own temporary or synthetic database'),

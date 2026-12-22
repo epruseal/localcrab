@@ -1,105 +1,18 @@
 """
 GraphStore Protocol - the uniform graph-store interface implemented by
-LocalGraphStore, PGGraphStore, and Neo4jStore. ``STORAGE_MODE=kuzu`` uses a
-capability-negative facade: its lifecycle surface is present for startup
-plumbing, while graph reads and writes raise capability exceptions until the
-Ladybug transaction/CAS qualification is complete.
-
-Consumers historically decided which methods a graph store supports by
-``isinstance(store, (LocalGraphStore, KuzuGraphStore))`` (e.g.
-opencrab/mcp/tools.py:1064, opencrab/ontology/impact.py:124,263,
-opencrab/pack/neo4j_export.py:231) or ``hasattr(store, "...")``
-(opencrab/mcp/tools.py:1577,1580,1611,1661,1667). Both patterns exist only
-because Neo4jStore once lacked several methods the other backends shared -
-this module names that shared surface as a single ``typing.Protocol`` so new
-consumer code can branch on capability (``isinstance(store, GraphStore)`` or
-a plain ``hasattr``) without enumerating concrete classes.
+LocalGraphStore (SQLite) and PGGraphStore (PostgreSQL).
 
 This module is DECLARATION ONLY: it defines the Protocol and documents each
-method's contract (params, return shape) against the reference
-implementations (LocalGraphStore / PGGraphStore, which share the SQL graph
-base and therefore have line-for-line parity - see pg_graph_store.py's module
-docstring). It does not
-implement, patch, or monkeypatch anything on the store classes.
+method's contract (params, return shape). Both implementations share the SQL
+graph base (``_sql_graph_base.py``), so they have line-for-line parity. It
+does not implement, patch, or monkeypatch anything on the store classes.
 
-GAP TABLE - method presence per operational backend (checked against the
-current source of each store module). The Kùzu facade is intentionally
-capability-negative even where ``__getattr__`` supplies a compatibility
-callable, so a table "yes" means only that the protocol shape is reachable,
-not that the operation is supported:
-
-    method               Local   PG      Kuzu    Neo4j
-    -------------------- ------- ------- ------- -------
-    available            yes     yes     yes     yes
-    ping                  yes     yes     yes     yes
-    close                 yes     yes     yes     yes
-    ensure_constraints    yes     yes     yes     yes
-    upsert_node           yes     yes     yes     yes
-    get_node              yes     yes     yes     yes
-    lookup_node_type      yes     yes     yes     yes
-    delete_node           yes     yes     yes     yes
-    upsert_edge           yes     yes     yes     yes
-    get_edge              yes     yes     yes     yes
-    run_cypher            yes     yes     yes     yes
-    find_neighbors        yes     yes     yes     yes
-    find_path             yes     yes     yes     yes
-    count_nodes           yes     yes     yes     yes
-    -------------------- ------- ------- ------- -------
-    get_node_by_id        yes     yes     yes     yes
-    get_nodes_by_id       yes     yes     yes     yes
-    list_packs            yes     yes     yes     yes
-    find_by_relations     yes     yes     yes     yes
-    export_nodes          yes     yes     yes     yes
-    count_exported_nodes  yes     yes     yes     yes
-    search_nodes          yes     yes     yes     no
-    export_edges          yes     yes     yes     yes
-    upsert_nodes_batch    yes     yes     yes     yes
-    upsert_edges_batch    yes     yes     yes     yes
-    count_dangling_edges  yes     yes     yes     no
-
-``count_dangling_edges`` (issue #84) is the second row marked "no" for
-Neo4j, and like ``search_nodes`` it is deliberately not declared as a
-Protocol member. Its Kùzu cell reads "yes" for the same reason every other
-Kùzu cell does -- the unavailable facade's blanket ``__getattr__`` makes the
-call shape reachable and then raises ``GraphReadCapabilityUnavailable``, so
-"yes" here means reachable, not supported (the rule stated above the
-table). Neo4j is a real "no": no implementation and no shim. It counts edges whose endpoint snapshot
-resolves to no node row -- a state only the SQL schema permits, because it
-declares no foreign key. Neo4j cannot hold a relationship without both
-endpoints, and its ``_initialise_schema_state`` already walks every
-OpenCrab-owned relationship and classifies label/type drift as
-partial_or_unknown, which gates writes; the SQL classifiers only inspect DDL
-and column metadata, never rows, so the SQL backends had no equivalent
-signal at all. A Neo4j-side drift diagnostic is tracked separately rather
-than stubbed here -- a constant would be a claim this code cannot make.
-
-``search_nodes`` (issue #86) is the other row above that is genuinely "no" for
-Neo4j, not stale -- ``HybridQuery.keyword_search`` never needed a
-Neo4jStore.search_nodes because its Cypher ``CONTAINS`` branch already
-pushes the same keyword/space predicate straight into Cypher without going
-through a store method. The Kùzu facade rejects this call until qualification.
-
-CORRECTION (issue #54 audit finding [5], verified by grepping each `def` in
-neo4j_store.py): this table previously marked all 7 "extended" methods NO
-for Neo4j and claimed "Neo4j is missing exactly 7 methods" — stale relative
-to the source (already flagged separately as issue #64's D-3, since
-Neo4jStore has implemented every one of them for a while). Corrected here
-because #54's own changes added a new method (``count_exported_nodes``) and
-extended an existing one (``export_nodes``) on Neo4jStore, which would have
-made the table's staleness worse if left uncorrected. Note this table only
-tracks *method presence*; whether ``isinstance(store, GraphStore)`` /
-``isinstance(store, GraphStoreExtended)`` actually evaluates True for
-Neo4jStore today (the runtime-checkable behavior implied by the surrounding
-module docstring, e.g. mcp/tools.py's and ontology/impact.py's isinstance
-branches) is unverified here and is #64's scope, not #54's — do not treat
-this table's "yes" as a claim about those call sites' current behavior.
+``search_nodes`` (issue #86) and ``count_dangling_edges`` (issue #84) are
+implemented on the shared base but are not declared here. No consumer checks
+for them by capability.
 
 ``@runtime_checkable`` is set so ``isinstance(store, GraphStore)`` works as
-a drop-in replacement for capability checks; it does not turn the Kùzu
-facade's rejected methods into operational support. ``GraphStoreExtended``
-below is a separate Protocol consumers can check against independently of
-the base ``GraphStore`` (see #64 for whether that split is still warranted
-now that method presence is at parity).
+a drop-in replacement for capability checks.
 """
 
 from __future__ import annotations
@@ -121,7 +34,7 @@ from opencrab.common.graph_identity import (
 
 @runtime_checkable
 class GraphStore(Protocol):
-    """Core graph-store surface for operational backends and the Kùzu facade."""
+    """Core graph-store surface."""
 
     @property
     def available(self) -> bool:
@@ -129,8 +42,8 @@ class GraphStore(Protocol):
 
         Methods below raise RuntimeError (via each backend's
         ``_require_available``) when called while ``available`` is False,
-        except where individually noted otherwise. ``ping`` and
-        ``ensure_constraints`` degrade instead of raising; ``lookup_node_type``
+        except where individually noted otherwise. ``ping`` degrades instead
+        of raising; ``lookup_node_type``
         instead raises ``GraphReadCapabilityUnavailable`` (a RuntimeError
         subclass, #162) rather than degrading to ``None`` -- see its own
         docstring below for the full present/absent/unavailable contract.
@@ -153,16 +66,6 @@ class GraphStore(Protocol):
         """
         ...
 
-    def ensure_constraints(self) -> None:
-        """Create backend-native uniqueness constraints for all node types.
-
-        LocalGraphStore and PGGraphStore need no extra constraint call because
-        their classified target schemas use primary keys. Neo4j creates its
-        native constraints. The Kùzu facade raises a capability exception;
-        an unavailable Neo4j store still degrades to a warning log.
-        """
-        ...
-
     def upsert_node(
         self,
         node_type: str,
@@ -175,9 +78,8 @@ class GraphStore(Protocol):
         """Create or update one node; returns its stored properties dict.
 
         The returned dict always contains at least ``{"id": node_id, **properties}``.
-        SQL backends merge the dedicated space column into the returned shape;
-        the Kùzu facade raises until its writer capability is qualified.
-        Raises an availability or capability exception when unsupported.
+        The dedicated space column is merged into the returned shape.
+        Raises an availability exception when the store is down.
         """
         ...
 
@@ -204,11 +106,6 @@ class GraphStore(Protocol):
           (``OntologyBuilder.add_edge``) collapsing "absent" and
           "unavailable" into the same ``None`` and writing a wrong-typed
           edge as a result.
-
-        All four backends implement this contract identically, including
-        the Kùzu facade, which raises unconditionally until its
-        transaction/CAS qualification is complete (it has no "present" or
-        "absent" case yet).
         """
         ...
 
@@ -216,7 +113,7 @@ class GraphStore(Protocol):
         """Delete one node and its incident edges.
 
         Returns True iff the node itself was deleted (i.e. it existed
-        before the call) across operational backends. A node with
+        before the call). A node with
         zero incident edges still returns True. A nonexistent node returns
         False.
         """
@@ -240,17 +137,13 @@ class GraphStore(Protocol):
         Endpoints must already exist, and must already carry the node_type
         this call names -- an id that resolves to a row of a DIFFERENT type
         is refused just like a missing one, since the edge's endpoint
-        snapshot would not resolve either way. Both Neo4j and the qualified
-        SQL writers report that refusal as **False**, and write nothing.
-        The Kùzu facade is capability-negative.
+        snapshot would not resolve either way. The writer reports that
+        refusal as **False**, and writes nothing.
 
-        Note the deliberate asymmetry with ``upsert_edges_batch`` ON LOCAL/PG,
-        which raises instead: a single call has one outcome the caller is
-        already branching on, while a batch has to say WHICH row was bad, and
-        a lower count would not distinguish "all written" from "some skipped"
-        for those two backends. Neo4j batches differently and Kùzu rejects
-        the call outright -- see that method's own note; this is a Local/PG
-        rationale, not a cross-backend rule.
+        Note the deliberate asymmetry with ``upsert_edges_batch``, which
+        raises instead: a single call has one outcome the caller is already
+        branching on, while a batch has to say WHICH row was bad, and a lower
+        count would not distinguish "all written" from "some skipped".
         """
         ...
 
@@ -262,8 +155,7 @@ class GraphStore(Protocol):
         to_type: str,
         to_id: str,
     ) -> dict[str, Any] | None:
-        """Fetch one edge's properties by THIS backend's own upsert conflict
-        key; None if absent.
+        """Fetch one edge's properties by the upsert conflict key; None if absent.
 
         There is no single-edge read among ``upsert_edge``/``export_edges``/
         ``upsert_edges_batch`` — ``export_edges`` is a full scan and
@@ -271,10 +163,8 @@ class GraphStore(Protocol):
         This method exists for #146's identity-ownership check (a probe read
         before a write), not general traversal.
 
-        The contract is deliberately "match this backend's own conflict
-        key". Qualified SQL and Neo4j backends use the global edge key
-        ``(from_id, relation, to_id)`` and verify endpoint type snapshots.
-        The Kùzu facade rejects the read until qualification.
+        The conflict key is the global edge key ``(from_id, relation, to_id)``.
+        The read also verifies the endpoint type snapshots.
 
         Always returns a parsed ``dict``, never a raw JSON blob.
         """
@@ -343,8 +233,7 @@ class GraphStore(Protocol):
         It does not read a principal and does not consult the pack registry,
         like ``upsert_edge`` and ``delete_edge``. A pack write reaches this
         method only through ``OntologyBuilder.add_edge(replace_own=True)``,
-        which runs ``write_gate.authorize`` first. The Neo4j batch method also
-        calls it inside the store layer. Any other caller must call
+        which runs ``write_gate.authorize`` first. Any other caller must call
         ``write_gate.authorize`` for ``owner_pack_id`` first.
         ``tests/test_edge_update_gate_guard.py`` fails when production code
         outside the listed places references this method.
@@ -361,22 +250,6 @@ class GraphStore(Protocol):
         ...
 
     def backfill_pack_provenance(self, records: list[dict[str, Any]]) -> ProvenanceBatchReceipt:
-        ...
-
-    def run_cypher(
-        self, cypher: str, params: dict[str, Any] | None = None
-    ) -> list[dict[str, Any]]:
-        """Execute arbitrary Cypher; each result record as one dict.
-
-        Only Neo4jStore runs arbitrary graph queries in the qualified
-        production configuration. The Kùzu facade rejects both read and
-        write queries until its capability is qualified. LocalGraphStore and
-        PGGraphStore always return ``[]`` with a logger.warning — this method
-        is NOT a reliable capability probe;
-        use the extended-surface methods (``list_packs``, ``export_nodes``,
-        ``find_by_relations``, ...) as the SQL-backend-native replacements
-        for the Cypher queries those two backends can't run.
-        """
         ...
 
     def find_neighbors(
@@ -396,7 +269,7 @@ class GraphStore(Protocol):
         direction: "out", "in", or "both".
         depth: max hop count (0 returns no neighbours).
         limit: max results returned. ``limit <= 0`` or ``depth <= 0`` returns
-            ``[]`` without a query on the SQL backends (#347).
+            ``[]`` without a query (#347).
         pack_ids / include_unpackaged: the shared 3-rule pack filter policy
             (see opencrab/stores/_graph_common.py's ``_node_passes`` /
             ``_edge_passes``): nodes outside ``pack_ids`` (or unpackaged,
@@ -411,8 +284,8 @@ class GraphStore(Protocol):
             traversal. The anchor must also have its space in this list, or
             the whole call returns ``[]``.
 
-        Every backend applies both filters before ``limit``, so an excluded
-        neighbour never takes the place of a readable one (#62, #52).
+        Both filters apply before ``limit``, so an excluded neighbour never
+        takes the place of a readable one (#62, #52).
 
         Returns a list of dicts, each shaped:
             {"properties": dict, "labels": [str], "relation_type": str,
@@ -421,25 +294,29 @@ class GraphStore(Protocol):
         ``from_id``/``to_id`` are the canonical endpoints of the edge that
         reached this neighbour, in true edge direction (so with
         ``direction="both"`` the anchor may be either side, and at depth > 1
-        neither endpoint is the anchor). Optional: Neo4jStore does not emit
-        them yet, so consumers must treat their absence as "unknown", never as
-        "the anchor is the source".
-        Selection and order (SQL backends, #937): nearer neighbours come
-        first. Within one depth, the candidate edges form groups by (frontier
-        node, direction, relation). Every group gives one neighbour in turn,
-        until ``limit``. The first group of every frontier node comes before
-        the second group of any node. The groups of one node alternate between
-        outgoing and incoming, outgoing first, by relation name in each
-        direction. Edges in a group go in the order of the neighbour id. Names
-        and ids compare by code point. Only a group that gives a neighbour
-        takes a turn, and an excluded candidate costs its group nothing. So
-        rows outside ``pack_ids`` or ``spaces`` never change the result. So a hub with more neighbours than ``limit``
-        still returns both directions and its rare relations, and the result
-        does not depend on the storage order, on edge properties or on the
-        backend. A neighbour that several edges reach appears once, with the
-        edge selected first. Neo4j returns its engine order.
+        neither endpoint is the anchor). Consumers must treat their absence
+        as "unknown", never as "the anchor is the source".
+
+        Selection and order (#937): nearer neighbours come first. Within one
+        depth, the candidate edges form groups by (frontier node, direction,
+        relation). Every group gives one neighbour in turn, until ``limit``.
+        The first group of every frontier node comes before the second group of
+        any node. The groups of one node alternate between outgoing and
+        incoming, outgoing first, by relation name in each direction. Edges in
+        a group go in the order of the neighbour id. Names and ids compare by
+        code point. Only a group that gives a neighbour takes a turn, and an
+        excluded candidate costs its group nothing. So rows outside
+        ``pack_ids`` or ``spaces`` never change the result.
+
+        A hub with more neighbours than ``limit`` thus returns both directions
+        and its rare relations. The result does not depend on the storage
+        order, on edge properties or on the backend. A neighbour that several
+        edges reach appears once, with the edge selected first. So when two
+        nodes are joined by one edge in each direction and the anchor has no
+        other relation, the outgoing edge is the one reported (#92). With more
+        relations, the incoming edge can have the earlier turn.
         Unknown ``node_id``: returns ``[]`` (there is nothing to expand from;
-        this is NOT an error condition on any backend).
+        this is NOT an error condition).
         """
         ...
 
@@ -450,16 +327,13 @@ class GraphStore(Protocol):
 
         ``max_depth`` is the maximum number of HOPS (edges traversed), and
         traversal follows only OUTGOING edges (``from_id`` -> ... ->
-        ``to_id``) — unified across all four backends. A path requiring
+        ``to_id``). A path requiring
         more than ``max_depth`` hops is not found, and a reverse-only edge
         (b->a) does not make ``a`` reachable from ``a`` to ``b``.
 
         Returns a list of hop dicts: ``[{"node": dict, "relation": str}, ...]``,
         one entry per edge traversed (the ``from_id`` node itself is never
         included as an entry; the final entry's ``"node"`` is ``to_id``).
-        Neo4j's last hop uses ``""`` as a sentinel relation on ``find_path``'s
-        implicit trailing entry — the three non-Neo4j ports do not add a
-        trailing sentinel (their last entry's relation is a real edge type).
         """
         ...
 
@@ -468,14 +342,9 @@ class GraphStore(Protocol):
 
         Deliberately NOT ``{r["pack_id"] for r in list_packs(0)}``. That
         aggregation exists to report per-pack node counts and titles for a
-        UI, and each backend narrows it accordingly -- Neo4j to the
-        ``OpenCrabNode`` label, which the documented
-        ``scripts/import_pack_graph_to_neo4j.py`` path does not apply (it
-        MERGEs each node under its own domain label). Reusing it to answer
-        "which packs exist here" therefore under-reports, and the one caller
-        that asks that question is #147's startup reconciliation: an
-        under-report there means the guard stays silent while scoped reads
-        hide the pack.
+        UI. The one caller that asks "which packs exist here" is #147's
+        startup reconciliation: an under-report there means the guard stays
+        silent while scoped reads hide the pack.
 
         Uses the same truthiness rule as ``_graph_common._node_pack_id`` and
         ``pack_provenance.scope_pack_id`` -- ``""``/``0``/``false`` are "no
@@ -501,53 +370,17 @@ class GraphStore(Protocol):
 
 @runtime_checkable
 class GraphStoreExtended(Protocol):
-    """The 7 methods this Protocol was carved out for - originally the ones
-    LocalGraphStore/PGGraphStore/KuzuGraphStore had and Neo4jStore did not
-    (D3's Stage-4 R5 worklist).
+    """Lookup, listing, export and batch methods on top of ``GraphStore``.
 
-    That gap has since been closed: ``test_graph_protocol_contract.py::
-    test_neo4j_satisfies_graph_store_extended`` asserts
-    ``isinstance(neo4j_store, GraphStoreExtended)`` and passes, so the
-    sentence above describes why this Protocol is SEPARATE from
-    ``GraphStore``, not a live difference between the backends. It stays
-    separate because the split is what lets the assertion be a real parity
-    check rather than a tautology.
-
-    ``search_nodes`` (issue #86, see the GAP TABLE above) is deliberately
-    NOT declared as an 8th member here, even though it fits this Protocol's
-    "Local/PG/Kuzu have it, Neo4j doesn't" shape: ``test_graph_protocol_
-    contract.py::test_neo4j_satisfies_graph_store_extended`` asserts
-    ``isinstance(neo4j_store, GraphStoreExtended)`` is True, a real
-    per-instance parity check (``@runtime_checkable``) proving Neo4jStore
-    actually implements every declared member -- adding ``search_nodes``
-    here would make that assertion False and break the invariant this
-    Protocol exists to guarantee. ``search_nodes`` has no consumer that
-    checks ``isinstance(store, GraphStoreExtended)`` either: ``query.py``'s
-    only routing check is a concrete-class isinstance tuple (Local/PG/Kuzu),
-    so there is nothing for a Protocol declaration to buy here beyond the
-    GAP TABLE's documentation, which already covers it.
-
-    Split into its own Protocol (rather than folded into ``GraphStore``)
-    because until D3 implements these on Neo4jStore, no Neo4j instance can
-    satisfy them — keeping them separate lets consumer code do:
-
-        if isinstance(store, GraphStoreExtended):
-            ...  # SQL-native fast path (Local/PG/Kuzu)
-        else:
-            ...  # Cypher fallback (Neo4j today)
-
-    which is exactly the branch every hasattr/isinstance call site in
-    mcp/tools.py, ontology/impact.py, and pack/neo4j_export.py already
-    performs by hand.
+    Both backends implement every member. ``test_graph_protocol_contract.py``
+    checks that on real instances.
     """
 
     def get_node_by_id(self, node_id: str) -> dict[str, Any] | None:
         """Type-agnostic node lookup by id alone; None if not found.
 
         Returns the node's properties dict with ``"node_type"`` merged in
-        (e.g. ``{"id": ..., "node_type": "Lever", ...}``). Neo4j uses
-        ``OpenCrabNode.node_id`` and the explicit ``node_type`` property.
-        The Kùzu facade rejects this read until qualification.
+        (e.g. ``{"id": ..., "node_type": "Lever", ...}``).
         """
         ...
 
@@ -556,7 +389,7 @@ class GraphStoreExtended(Protocol):
         ``node_id``, not just whichever one ``get_node_by_id``'s unordered
         ``LIMIT 1`` happens to pick.
 
-        All qualified graph backends use global node_id identity, so a valid
+        The graph uses global node_id identity, so a valid
         target schema has at most one row for an id. The plural method remains
         available for inspecting legacy or externally corrupted data. Callers
         that need to reason about every matching row use this instead.
@@ -623,7 +456,7 @@ class GraphStoreExtended(Protocol):
         matches a node whose ``pack_id``, ``source``, or ``source_id``
         property equals ``pack_id``. ``space=None`` (default) applies no
         space filter; otherwise every implementation pushes the space
-        equality check into its native query (SQL WHERE / Cypher WHERE)
+        equality check into its SQL WHERE
         ahead of ``limit``, not after -- filtering client-side post-limit
         silently undercounts and misreports ``total`` whenever the matching
         rows happen to sort past the limit boundary (issue #54). Result
@@ -642,8 +475,7 @@ class GraphStoreExtended(Protocol):
         ``limit <= 0`` (issue #120): every implementation returns ``[]``
         immediately, without issuing a query. This is the pinned contract
         for both ``limit=0`` (0 rows requested -> 0 rows returned, checked
-        BEFORE any row is collected -- Kuzu's ``pack_id`` branch used to
-        collect one row before checking) and negative ``limit`` (which has
+        BEFORE any row is collected) and negative ``limit`` (which has
         no natural "N rows" meaning; treating it as unbounded would be a
         footgun -- e.g. SQLite maps a bound ``LIMIT -1`` to "no limit").
 
@@ -660,60 +492,28 @@ class GraphStoreExtended(Protocol):
             to guard: their bodies are ``...``. They state the interface;
             the guard lives in each implementation.
           - private helpers are excluded on entirely different grounds:
-            they DO contain real executable code, and each one uses its
-            ``limit`` (``_find_neighbors_1hop`` executes one bounded query
-            per directed pass; ``_build_neighbors_cypher`` executes nothing
-            and returns Cypher containing ``LIMIT $limit`` plus params
-            binding ``limit``, for ``find_neighbors`` to run).
-            They are excluded because production reaches both ONLY
-            through ``find_neighbors``, which is itself classified below,
-            so their status is decided there. A guard on a helper would be the
-            wrong placement, not a missing one. If any of them ever gains
+            they DO contain real executable code, and use their
+            ``limit``. Production reaches them ONLY through
+            ``find_neighbors``, which is itself classified below, so their
+            status is decided there. A guard on a helper would be the
+            wrong placement, not a missing one. If one of them ever gains
             a second public caller, it stops inheriting and needs its own
             row here.
         The ``limit <= 0 -> []`` contract is pinned on exactly the methods
         enumerated below, no more, no less --
-          - ``GraphStoreExtended.export_nodes`` -- implemented (and the
-            ``limit <= 0 -> []`` guard actually runs) on
-            ``_sql_graph_base.py`` (LocalGraphStore + PGGraphStore, shared)
-            and ``Neo4jStore``. Kuzu is NOT a third implementation here
-            despite the GAP TABLE's "yes" for this row: that "yes" means
-            only that ``KuzuUnavailableGraphStore.__getattr__`` (the class
-            the factory actually returns, per the caveat above the GAP
-            TABLE) makes the call shape reachable and raises a capability
-            exception before any guard logic runs; ``KuzuGraphStore``
-            itself cannot even be instantiated (its ``__init__`` raises
-            unconditionally). Neither class defines ``export_nodes``, so
-            there is no guard to place and none is claimed here.
-          - ``list_nodes`` / ``list_sources`` / ``get_audit_log`` on all 4
-            doc stores: ``_sql_doc_base.py`` (LocalSQLDocStore + PgDocStore,
-            shared), ``MongoStore``, and ``LocalDocStore`` (the legacy
-            JSON store -- NOT reachable through ``factory.py``, but kept
-            for callers that instantiate it directly per that module's own
-            "WHY LocalDocStore IS KEPT" docstring, so it is in scope too).
-          - ``search_nodes`` on 3 of the 4 graph stores, across 2
-            implementations: ``_sql_graph_base.py`` (LocalGraphStore +
-            PGGraphStore, shared) and ``KuzuGraphStore``. ``Neo4jStore`` has
-            no ``search_nodes`` -- see the GAP TABLE above, which is why
-            this is the one covered method that is not "all 4". Guarded by
-            issue #86, not by #120, but it is the same contract and belongs
-            in this enumeration so the list stays exhaustive.
-          - ``find_by_relations`` / ``export_edges`` (issue #131) -- same
-            two real implementations as ``export_nodes`` above:
-            ``_sql_graph_base.py`` (LocalGraphStore + PGGraphStore, shared)
-            and ``Neo4jStore``. Kuzu excluded for the identical reason:
-            neither method is defined on either Kuzu class, so the
-            unavailable facade's ``__getattr__`` intercepts before any
-            guard could run.
-          - ``find_neighbors`` (issue #347) on ``_sql_graph_base.py``
-            (LocalGraphStore + PGGraphStore, shared). The guard also covers
-            ``depth <= 0``, and it runs before the anchor lookup, so a call
-            with ``pack_ids`` or ``spaces`` runs no query either.
-            ``Neo4jStore`` is not covered, see below.
+          - ``GraphStoreExtended.export_nodes``, ``search_nodes`` (guarded by
+            issue #86), ``find_by_relations`` and ``export_edges`` (issue
+            #131) on ``_sql_graph_base.py`` (LocalGraphStore + PGGraphStore,
+            shared).
+          - ``list_nodes`` / ``list_sources`` / ``get_audit_log`` on
+            ``_sql_doc_base.py`` (LocalSQLDocStore + PgDocStore, shared).
+          - ``find_neighbors`` (issue #347) on ``_sql_graph_base.py``. The
+            guard also covers ``depth <= 0``, and it runs before the anchor
+            lookup, so a call with ``pack_ids`` or ``spaces`` runs no query
+            either.
           - ``keyword_search`` (issue #139) on the 2 doc stores that
             implement it, separately (NOT shared via ``_sql_doc_base.py``):
             ``local_sql_doc_store.py`` and ``pg_doc_store.py``.
-            ``MongoStore`` and ``LocalDocStore`` have no ``keyword_search``.
           - ``sql_store.py``'s ``get_impacts`` (issue #139) -- a single
             shared Local/PG class outside the graph/doc protocol surface
             this module otherwise enumerates (it belongs to a different
@@ -725,17 +525,12 @@ class GraphStoreExtended(Protocol):
           - Five scope-authorized variants that already carry this exact
             guard, unrelated to this round's changes: ``export_nodes_scoped``,
             ``export_edges_scoped``, ``find_by_relations_scoped``
-            (``_sql_graph_base.py`` shared base and ``Neo4jStore``, all
-            three), and ``list_nodes_scoped`` / ``list_sources_scoped``
-            (``_sql_doc_base.py`` shared base and ``mongo_store.py``, both).
+            (``_sql_graph_base.py``), and ``list_nodes_scoped`` /
+            ``list_sources_scoped`` (``_sql_doc_base.py``).
             Listed here for completeness of the enumeration; no code
             change accompanies this bullet.
         Explicitly NOT covered, left as pre-existing/tracked-separately
         gaps rather than silently absorbed into this contract:
-          - ``Neo4jStore.find_neighbors``. It has no BFS loop and always
-            issues one Cypher query. ``limit=0`` still queries and returns 0
-            rows. ``limit=-1`` is a negative ``LIMIT`` parameter, which Neo4j
-            rejects with a runtime error. #773 removes this store.
           - ``bm25_fingerprint`` on ``_sql_doc_base.py`` (no graph store
             implements it), which accepts a ``limit`` but never applies
             it: it is a whole-table ``COUNT(*)`` staleness probe and a
@@ -762,17 +557,8 @@ class GraphStoreExtended(Protocol):
         ``len(export_nodes(..., limit=N))`` silently truncates at ``N`` even
         after the space/pack_id pushdown fix).
 
-        Every implementation runs a real ``COUNT(*)``/``count(n)`` query
-        except ``KuzuGraphStore``'s ``pack_id`` case: ``pack_id`` lives
-        inside a JSON-serialized ``props`` blob Cypher cannot index into (the
-        same limitation ``export_nodes`` has there), so when ``pack_id`` is
-        given, KuzuGraphStore scans every space-matching row (no LIMIT
-        clause -- a cap here would just move issue #54's bug to a bigger
-        number) and counts the Python-filtered result. This guarantee --
-        exact, uncapped, regardless of match count -- holds for every
-        implementation and every argument combination; see
-        ``KuzuGraphStore.count_exported_nodes`` for the tracked scalability
-        follow-up (the pack_id case costs an O(n) scan, not O(1)).
+        Every implementation runs a real ``COUNT(*)`` query. The count is
+        exact and uncapped for every argument combination.
         """
         ...
 
@@ -798,12 +584,7 @@ class GraphStoreExtended(Protocol):
 
         Each item: ``{"node_type": str, "node_id": str,
         "properties": dict, "space_id": str | None}``. Faster than N calls
-        to ``upsert_node`` (single transaction/commit for the whole batch on
-        Local/PG; Neo4j loops per item). Kùzu has no implementation of this
-        method at all -- the production facade raises
-        ``GraphWriteCapabilityUnavailable`` on the name, same as every other
-        write (this docstring previously described a Kùzu per-item loop that
-        does not exist).
+        to ``upsert_node`` (single transaction/commit for the whole batch).
         """
         ...
 
@@ -811,31 +592,17 @@ class GraphStoreExtended(Protocol):
         """Bulk upsert; returns the count processed.
 
         Each item: ``{"from_type": str, "from_id": str, "relation": str,
-        "to_type": str, "to_id": str, "properties": dict | None}``. On
-        Local/PG this is ``len(edges)`` (or 0 for empty input); Neo4j loops
-        calling ``upsert_edge`` per item and counts only the ones that
-        returned True.
+        "to_type": str, "to_id": str, "properties": dict | None}``. The
+        count is ``len(edges)`` (or 0 for empty input).
 
-        ENDPOINT HANDLING DIFFERS BY BACKEND, so all four are stated here:
-
-        - Local/PG validate every item's endpoints (existence and node_type)
-          and raise ``ValueError`` naming the offending id. The batch is
-          all-or-none: one bad row and none of the good ones are written
-          either. That is why the count can be ``len(edges)`` -- the call
-          either wrote them all or raised.
-        - Neo4j loops calling its own ``upsert_edge`` and counts only the
-          items that returned True, so a bad endpoint lowers the count
-          instead of raising.
-        - Kùzu never gets as far as an endpoint. The production facade
-          classifies this name as a write and raises
-          ``GraphWriteCapabilityUnavailable`` before looking at the list, so
-          no item is processed and no count is returned at all -- not even
-          for an empty batch. There is no Kùzu batch implementation to
-          describe; ``KuzuGraphStore`` does not define this method and its
-          constructor is capability-negative.
+        Every item's endpoints are validated (existence and node_type). A bad
+        one raises ``ValueError`` naming the offending id. The batch is
+        all-or-none: one bad row and none of the good ones are written
+        either. That is why the count can be ``len(edges)`` -- the call
+        either wrote them all or raised.
 
         Contrast ``upsert_edge``, which reports the same condition as False
-        on Local/PG and Neo4j (see its note above); Kùzu raises there too.
+        (see its note above).
         """
         ...
 
@@ -865,10 +632,6 @@ class GraphStoreExtended(Protocol):
     # predicates. The scoped methods keep their existing pack-export use case
     # separate from permission checks (see issue #147 §3.4(b)/§8). This is a
     # new surface, not a signature change to the 4 existing methods above.
-    #
-    # Declared on Local/PG/Neo4j. The Kùzu facade rejects reads until its
-    # capability is qualified, so its compatibility callables are not a
-    # supported scoped-read implementation.
     # ------------------------------------------------------------------
 
     def export_nodes_scoped(
@@ -883,16 +646,7 @@ class GraphStoreExtended(Protocol):
         so there is nothing to fetch). ``limit <= 0`` -> ``[]``, same
         contract as ``export_nodes`` (issue #120).
 
-        ``labels`` SHAPE (issue #201): a row's ``labels`` may contain the
-        storage marker ``_graph_common.GRAPH_BASE_LABEL`` at an UNDECLARED
-        position alongside the domain type -- the Neo4j backend returns
-        ``labels(n)`` verbatim and its ``MERGE`` stamps both, while the SQL
-        and Kuzu backends return a single-element ``[node_type]``. A consumer
-        that needs the domain type must therefore filter with
-        ``_graph_common.domain_labels()`` rather than indexing ``labels``.
-        Stated as a fact about the return value, not as a claim about
-        callers: consumers that still index ``labels`` directly exist in this
-        repository.
+        ``labels`` is a single-element ``[node_type]``.
         """
         ...
 
@@ -921,7 +675,7 @@ class GraphStoreExtended(Protocol):
         membership -- the response embeds both endpoints' full properties,
         so an OR-across-endpoints predicate is a leak here, not just a
         looser filter (see ``_graph_common._edge_passes``, the same 3-rule
-        policy this reproduces as SQL/Cypher). Return shape identical to
+        policy this reproduces as SQL). Return shape identical to
         ``export_edges``.
 
         Empty ``pack_ids`` -> ``[]`` without querying. ``limit <= 0`` ->
@@ -938,16 +692,12 @@ class GraphStoreExtended(Protocol):
         by any LIMIT (#54's reasoning, applied to the scoped edge predicate;
         added for #407's per-pack edge-residue diagnostic, which needs a
         count, not a page of full edge rows). Empty ``pack_ids`` -> ``0``
-        without querying. Declared on Local/PG/Neo4j only, same as
-        ``export_edges_scoped`` -- Kuzu has neither ``export_edges`` nor
-        ``export_edges_scoped``, so there is no edge-export predicate here
-        to count.
+        without querying.
 
         #809 10.1 (#841): an edge with a version revision (``vrev:``) at
         either end is not counted, same as ``export_edges_scoped``.
         ``include_revisions=True`` counts every stored edge; only the
-        residue diagnosis (#407) uses it. Neo4j has no version rows and
-        ignores the flag."""
+        residue diagnosis (#407) uses it."""
         ...
 
     def get_node_by_id_scoped(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
@@ -956,13 +706,8 @@ class GraphStoreExtended(Protocol):
         operation (never a Python post-filter over a single already-picked
         row). Graph identity is global ``node_id``; duplicate legacy rows
         remain a migration condition and must not be hidden by an unscoped
-        ``LIMIT 1``. Concrete backend requirements differ because of this:
-          - SQL (Local/PG): the pack predicate is pushed into the SQL WHERE
-            clause AHEAD of ``LIMIT 1``.
-          - Kuzu: the capability-negative facade rejects this read until the
-            transaction/CAS qualification is complete.
-          - Neo4j: native properties, so ``n.pack_id IN $pack_ids`` is
-            pushed straight into the Cypher WHERE, same as SQL.
+        ``LIMIT 1``. The pack predicate is pushed into the SQL WHERE clause
+        AHEAD of ``LIMIT 1``.
 
         A valid target cannot contain two node types for one id. A legacy
         duplicate is therefore a migration condition, not an in-scope

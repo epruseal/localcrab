@@ -270,7 +270,7 @@ def _phrase_tokens_in_order(phrase_tokens: list[str], question_tokens: list[str]
     title 보너스는 `_phrase_at_boundary()`로 원문 substring을 그대로 쓴다 --
     title은 질의와 같은 자연어 문자열이라 구분자가 같다는 전제가 성립한다.
     pack_id는 다르다. #400은 pack_id 보너스를 whole-token *부분집합* 비교로
-    바꿔 "acupoint-medical" 같은 하이픈 식별자가 "acupoint medical" 같은
+    바꿔 "harbor-logistics" 같은 하이픈 식별자가 "harbor logistics" 같은
     공백 질의와도 만나게 했다(의도적 개선, `test_t400_hyphenated_pack_id
     _bonus_via_whole_token_subset`가 고정). 그런데 부분집합 비교는 순서를
     보지 않아 "dog-bites-man"과 "man-bites-dog"가 같은 토큰 집합이 되고,

@@ -972,121 +972,6 @@ class TestPgDocStorePredicateIsPresent:
         assert "if not pack_ids" in src
 
 
-class TestMongoDocStoreScoping:
-    """MongoStore's scoped listing, which no fixture here can reach.
-
-    `docker` mode is the only deployment that uses it and there is no Mongo
-    server in this environment, so the pack filter could be deleted with the
-    whole suite green -- the same shape of gap Kuzu and PostgreSQL had.
-    A collection double is enough: the thing to pin is that the filter
-    reaches the query at all, since `list_nodes_scoped` does not re-filter
-    what the driver returns.
-    """
-
-    def _store(self, rows):
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore.__new__(MongoStore)
-        store._available = True
-        cursor = MagicMock()
-        cursor.limit.return_value = rows
-        collection = MagicMock()
-        collection.find.return_value = cursor
-        store._db = {"nodes": collection}
-        return store, collection
-
-    def test_query_carries_the_pack_filter(self):
-        store, collection = self._store([])
-        store.list_nodes_scoped([PACK_A, PACK_PUBLIC], limit=10)
-
-        query = collection.find.call_args[0][0]
-        # Issue #222: the membership test alone is not enough. `$in` and
-        # `$type` examine array ELEMENTS, and a dotted path traverses an
-        # array of embedded documents, so a bare `$in` matched rows the SQL
-        # twin excludes -- cross-pack visibility on a read scope. The array
-        # exclusions below are what close that; `tests/
-        # test_mongo_owner_equivalence.py` pins the resulting verdicts
-        # against a real SQL store shape by shape.
-        assert query["properties.pack_id"] == {
-            "$in": [PACK_A, PACK_PUBLIC],
-            "$type": "string",
-            "$not": {"$type": "array"},
-        }
-        assert query["properties"] == {"$not": {"$type": "array"}}
-
-    def test_empty_scope_never_queries(self):
-        store, collection = self._store([])
-        assert store.list_nodes_scoped([], limit=10) == []
-        collection.find.assert_not_called()
-
-
-class TestNeo4jKeywordCypher:
-    """The Neo4j branch of `HybridQuery.keyword_search`, which no fixture reaches.
-
-    `keyword_search` routes Local/PG/Kuzu stores to `search_nodes` and only
-    falls through to raw Cypher for Neo4j, so the isolation tests above --
-    which all use a LocalGraphStore -- never execute this Cypher. Its pack
-    clause and its parenthesisation could both be deleted with the whole
-    suite green. The builder was split out as a pure function precisely so
-    it could be asserted without a server; these are the assertions that
-    claim was written for.
-    """
-
-    def test_pack_clause_is_present_and_the_or_group_is_closed(self):
-        from opencrab.ontology.query import _neo4j_keyword_cypher
-
-        for with_spaces in (False, True):
-            cypher = _neo4j_keyword_cypher(with_spaces=with_spaces)
-            assert "n.pack_id IN $pack_ids" in cypher
-
-            # The three CONTAINS terms must sit inside ONE parenthesised
-            # group that closes BEFORE the first AND. Cypher binds AND
-            # tighter than OR, so appending a filter to a bare OR chain
-            # yields `a OR b OR (c AND filter)` -- every row matching on
-            # name or description then skips the filter entirely while the
-            # query still reads as filtered.
-            where = cypher.split("WHERE", 1)[1]
-            # Match parentheses properly: the OR terms contain their own
-            # `toLower(...)` calls, so splitting on the first ")" would cut
-            # the group open in the wrong place.
-            start = where.index("(")
-            depth = 0
-            for i, ch in enumerate(where[start:], start):
-                depth += (ch == "(") - (ch == ")")
-                if depth == 0:
-                    end = i
-                    break
-            group = where[start : end + 1]
-            assert group.count("CONTAINS $kw") == 3
-            assert "AND" not in group
-            # ...and the pack filter is outside that group, i.e. ANDed with
-            # the whole disjunction rather than with its last term.
-            assert "AND" in where[end + 1 :]
-
-    def test_empty_scope_short_circuits_before_the_cypher_branch(self):
-        """The Neo4j branch has no Python re-filter under it."""
-        from opencrab.ontology.query import HybridQuery
-
-        neo4j = MagicMock(available=True)
-        hybrid = HybridQuery(MagicMock(available=False), neo4j)
-
-        assert hybrid.keyword_search("anything", pack_ids=[], limit=10) == []
-        neo4j.run_cypher.assert_not_called()
-
-    def test_non_empty_scope_reaches_the_cypher_with_the_pack_parameter(self):
-        """Positive control for the test above."""
-        from opencrab.ontology.query import HybridQuery
-
-        neo4j = MagicMock(available=True)
-        neo4j.run_cypher.return_value = []
-        hybrid = HybridQuery(MagicMock(available=False), neo4j)
-
-        hybrid.keyword_search("anything", pack_ids=[PACK_A], limit=10)
-        cypher, params = neo4j.run_cypher.call_args[0]
-        assert params["pack_ids"] == [PACK_A]
-        assert "n.pack_id IN $pack_ids" in cypher
-
-
 class TestCanonicalIdsScoping:
     """The canonical re-lookup, which happens AFTER the query legs are scoped.
 
@@ -1119,7 +1004,27 @@ class TestCanonicalIdsScoping:
 
 
 class TestSearchNodesScoping:
-    """``search_nodes`` directly: the predicate the fallback above depends on."""
+    """``search_nodes`` directly: the predicate the keyword fallback depends on."""
+
+    def test_empty_scope_never_reaches_the_store(self):
+        from opencrab.ontology.query import HybridQuery
+
+        graph = MagicMock(available=True)
+        hybrid = HybridQuery(MagicMock(available=False), graph)
+
+        assert hybrid.keyword_search("anything", pack_ids=[], limit=10) == []
+        graph.search_nodes.assert_not_called()
+
+    def test_non_empty_scope_reaches_the_store_with_the_pack_filter(self):
+        """Positive control for the test above."""
+        from opencrab.ontology.query import HybridQuery
+
+        graph = MagicMock(available=True)
+        graph.search_nodes.return_value = []
+        hybrid = HybridQuery(MagicMock(available=False), graph)
+
+        hybrid.keyword_search("anything", pack_ids=[PACK_A], limit=10)
+        assert graph.search_nodes.call_args.kwargs["pack_ids"] == [PACK_A]
 
     def test_search_nodes_excludes_other_users_rows(self, graph, sql, seeded):
         alice = sorted(read_scope(sql, seeded["alice"]))
@@ -1323,7 +1228,7 @@ class TestStartupCheck:
         """The brick regression.
 
         Rows with no pack_id at all are invisible, but refusing on them
-        cannot be repaired on pg/kuzu/docker (the migration's graph backfill
+        cannot be repaired on pg (the migration's graph backfill
         is local-only) and is reachable through ordinary use until #148
         stamps every writer. Two earlier revisions of this check refused
         here and would have bricked those deployments on first boot.
@@ -1337,17 +1242,13 @@ class TestStartupCheck:
     def test_enumeration_is_label_agnostic_not_list_packs(self):
         """The guard must not inherit `list_packs`' narrowing.
 
-        `Neo4jStore.list_packs` matches one label, but the documented Neo4j
-        import path MERGEs nodes under their own domain labels -- so a whole
-        imported pack missing from the registry was absent from the
-        comparison and the guard stayed silent while scoped reads hid it.
-        Pinned at the source level because the backend that has the
-        restriction has no server here.
+        `list_packs` reports pack anchor nodes, so a pack whose rows exist
+        without an anchor would be absent from the comparison and the guard
+        would stay silent while scoped reads hide it.
         """
         import inspect
 
         from opencrab.pack import read_scope as rs
-        from opencrab.stores.neo4j_store import Neo4jStore
 
         src = inspect.getsource(rs.assert_registry_covers_graph)
         # Strip the docstring: it discusses list_packs at length, explaining
@@ -1355,11 +1256,6 @@ class TestStartupCheck:
         body = src.split('"""', 2)[-1]
         assert "graph.list_pack_ids()" in body
         assert "list_packs(" not in body
-        # ...and the method it now uses really scans the common graph label,
-        # not a domain-specific label that an imported node may lack.
-        neo4j_body = inspect.getsource(Neo4jStore.list_pack_ids).split('"""', 2)[-1]
-        assert "MATCH (n:OpenCrabNode)" in neo4j_body
-        assert "list_packs(" not in neo4j_body
 
     def test_edge_only_pack_ids_are_enumerated(self, sql, graph, seeded):
         """An edge can carry a pack_id that appears on no node.

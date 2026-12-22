@@ -759,15 +759,13 @@ class TestBootstrapOptInGate:
 
 
 class TestBootstrapStorageModeGate:
-    """G2 (design §3.1, F2): non-local storage modes refuse even with opt-in,
-    so a pg/docker/kuzu deployment can never grow a stray local opencrab.db."""
+    """G2 (design §3.1, F2): a non-local storage mode refuses even with opt-in,
+    so a pg deployment can never grow a stray local opencrab.db."""
 
-    @pytest.mark.parametrize("mode", ["docker", "kuzu", "pg"])
-    def test_non_local_storage_mode_refuses(self, env, monkeypatch, mode):
-        """AC3: G2 across its full 3-mode enumeration -- refuse and create no
-        local file."""
+    def test_non_local_storage_mode_refuses(self, env, monkeypatch):
+        """AC3: refuse and create no local file."""
         monkeypatch.setenv("OPENCRAB_BOOTSTRAP_ON_EMPTY", "1")
-        monkeypatch.setenv("STORAGE_MODE", mode)
+        monkeypatch.setenv("STORAGE_MODE", "pg")
         from opencrab.config import get_settings
 
         get_settings.cache_clear()

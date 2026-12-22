@@ -305,7 +305,7 @@ def close_context(timeout: float) -> bool | None:
             return False
         _context = {}
         stores = [ctx.get(name) for name in ("neo4j", "chroma", "mongo", "sql")]
-        # pg and docker modes share one SQL store with billing.
+        # pg mode shares one SQL store with billing.
         billing_sql = getattr(ctx.get("billing"), "_sql", None)
         if billing_sql is not stores[-1]:
             stores.append(billing_sql)
@@ -439,8 +439,8 @@ def _assemble_context(graph, vector, docs, sql, billing_sql) -> dict[str, Any]:
     hybrid._rebac = rebac
 
     # Phase 5: billing hooks
-    # issue #105: billing_events gets its own SQLite file in local/kuzu mode
-    # (a no-op passthrough to `sql` in pg/docker mode) — see
+    # issue #105: billing_events gets its own SQLite file in local mode
+    # (a no-op passthrough to `sql` in pg mode) — see
     # make_billing_sql_store's docstring and opencrab/billing/hooks.py's
     # module docstring (including "NO AUTOMATIC MIGRATION") for why.
     from opencrab.billing.hooks import BillingHooks

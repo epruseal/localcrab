@@ -36,8 +36,7 @@ def _drop_decode_errors(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]
     (#428): rows the store marked ``property_decode_error`` are removed, and
     the caller gets the number removed. A corrupt node row has no readable
     node_id (the id lives in its properties), so surfacing it would still
-    hand back an unidentifiable entry. Stores without the marker (Neo4j's
-    native properties) never set it, so this is a no-op there.
+    hand back an unidentifiable entry.
     """
     clean = [row for row in rows if not row.get("property_decode_error")]
     return clean, len(rows) - len(clean)
@@ -531,10 +530,9 @@ def ontology_list_nodes(
     This calls (in this order, matching the code below)
     ``count_exported_nodes_scoped(pack_ids, space=..., no LIMIT)`` first for
     ``total``, THEN ``export_nodes_scoped(pack_ids, space=..., limit=...)``
-    for the displayed page. All three concrete backends (SQL-backed
-    local/pg, Kuzu, Neo4j) push ``space`` (and, for SQL/Neo4j, ``pack_id``
-    too) into their native query ahead of ``limit`` — see each backend's
-    export_nodes and the shared contract in opencrab/stores/_graph_protocol.py
+    for the displayed page. The store pushes ``space`` and ``pack_id`` into
+    its SQL ahead of ``limit`` — see the shared contract in
+    opencrab/stores/_graph_protocol.py
     — so the returned rows are correct before truncation instead of being
     Python-filtered after (issue #54; same class of bug #62 fixed for
     find_neighbors' pack filter). ``total`` is deliberately NOT
@@ -547,13 +545,7 @@ def ontology_list_nodes(
     ``len(nodes)`` (doc-store page size, capped at ``limit``), a narrower
     version of the same #54 bug in a different subsystem. Row order is not
     guaranteed by either code path: ``export_nodes_scoped`` makes no
-    ordering promise on any backend. (The old doc-store branch happened to
-    be ordered on the SQL-backed doc stores -- ``_sql_doc_base.py``'s
-    ``list_nodes_scoped`` runs ``ORDER BY updated_at DESC, space, node_id``
-    -- but not on MongoStore, whose ``list_nodes_scoped`` never sorts. That
-    was never a documented contract of this tool, so losing it here is not
-    a breaking change, just a fact worth recording for anyone who observed
-    it.)
+    ordering promise on any backend.
 
     ``limit <= 0`` (issue #120): ``export_nodes_scoped`` returns ``[]`` for
     the page, but ``total`` is UNAFFECTED -- ``count_exported_nodes_scoped``
@@ -566,17 +558,14 @@ def ontology_list_nodes(
     make ``total`` and ``len(nodes)`` momentarily disagree (e.g. a node
     inserted in that gap is counted in ``total`` but missed by the already-
     issued ``export_nodes`` page, or vice versa for a delete). This is a
-    deliberate tradeoff, not an oversight: a cross-query transaction here
-    would need to work uniformly across three backends with different
-    transaction/snapshot primitives (SQL, Kuzu, Neo4j) for a single-user,
-    mostly-read MCP tool call, which is not worth the complexity for a
+    deliberate tradeoff, not an oversight: a cross-query transaction for a
+    mostly-read MCP tool call is not worth the complexity for a
     momentary, self-correcting inconsistency (the next call reflects
     current state). Callers must not assume ``total`` and ``len(nodes)``
     are always perfectly reconciled under concurrent writes.
     """
     from opencrab.mcp.tools import _clean_str, _current_read_scope, _get_context
     from opencrab.pack.read_scope import narrow
-    from opencrab.stores._graph_common import domain_labels
 
     ctx = _get_context()
     pack_id = _clean_str(pack_id) if pack_id else None
@@ -594,7 +583,7 @@ def ontology_list_nodes(
     # requirement -- see this function's docstring).
     total = graph_store.count_exported_nodes_scoped(effective, space=cleaned_space)
     # Graph store: indexed/native pack_id + space filter → correct rows
-    # before limit (all three backends implement the same contract, see
+    # before limit (every backend implements the same contract, see
     # _graph_protocol.py#export_nodes).
     raw, decode_errors = _drop_decode_errors(
         graph_store.export_nodes_scoped(effective, limit=limit, space=cleaned_space)
@@ -607,8 +596,7 @@ def ontology_list_nodes(
     for item in raw:
         props = item.get("props") or {}
         labels = item.get("labels") or []
-        domains = domain_labels(labels)
-        node_type = props.get("node_type") or (domains[0] if len(domains) == 1 else "")
+        node_type = props.get("node_type") or (labels[0] if labels else "")
         n_id = props.get("node_id") or props.get("id", "")
         n_space = props.get("space_id") or props.get("space", "")
         if cleaned_space and n_space != cleaned_space:
