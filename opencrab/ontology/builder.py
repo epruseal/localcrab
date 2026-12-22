@@ -9,7 +9,7 @@ not abort the operation. The graph is the exception: it is the system of
 record, so a graph write that did not land stops the other legs (#495, see
 ``OntologyBuilder.add_node``). The ``stores`` map in the response keys results by
 role (``graph``/``docs``/``sql``/``vector``), not by backend product, so the
-status is meaningful regardless of the local/docker backend in use.
+status is meaningful regardless of the backend in use.
 """
 
 from __future__ import annotations
@@ -45,14 +45,13 @@ from opencrab.pack.write_gate import (
     resolved_endpoint_pack_conflict,
     stamp,
 )
+from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores._pg_uow import common_pg_uow
 from opencrab.stores._single_file import (
     PackWriteRejectedError,
     RollbackOnlyError,
     is_single_file,
 )
-from opencrab.stores.mongo_store import MongoStore
-from opencrab.stores.neo4j_store import Neo4jStore
 from opencrab.stores.sql_store import SQLStore, shared_write_unit
 from opencrab.versions.owned import reject_reserved
 
@@ -117,11 +116,8 @@ def validate_node_input(
 
     # Grammar validation FIRST -- before any probe. `node_type` is
     # caller-controlled on the REST /api/nodes and MCP ontology_add_node
-    # paths, and Neo4jStore.get_node interpolates it directly into
-    # `MATCH (n:{node_type} ...)`. Probing before validating let an
-    # authenticated caller run mutating Cypher (e.g. a label of
-    # `X) DETACH DELETE n //`) even though the request was rejected a few
-    # lines later. Validation is pure and cheap; it belongs in front.
+    # paths, so no store may see a value the whitelist did not accept.
+    # Validation is pure and cheap; it belongs in front.
     result = validate_node(space, node_type)
     result.raise_node_grammar_error()
 
@@ -136,8 +132,8 @@ class OntologyBuilder:
 
     def __init__(
         self,
-        neo4j: Neo4jStore,
-        mongo: MongoStore,
+        neo4j: GraphStoreExtended,
+        mongo: Any,
         sql: SQLStore,
         vec: Any = None,
     ) -> None:
@@ -508,7 +504,7 @@ class OntologyBuilder:
             }
             return output
 
-        # --- Neo4j write ---
+        # --- Graph write ---
         if self._neo4j is not None and self._neo4j.available:
             try:
                 if _expected_current_digest is None:
@@ -546,13 +542,13 @@ class OntologyBuilder:
                 if _loader_write:
                     logger.warning("노드 쓰기 %s/%s/%s reason=graph_write_failed", space, node_type, node_id)
                 else:
-                    logger.warning("Neo4j node write failed for %s: %s", node_id, exc)
+                    logger.warning("Graph node write failed for %s: %s", node_id, exc)
                 output["stores"]["graph"] = _safe_store_status(exc)
             except Exception as exc:
                 if _loader_write:
                     logger.warning("노드 쓰기 %s/%s/%s reason=graph_write_failed", space, node_type, node_id)
                 else:
-                    logger.warning("Neo4j node write failed for %s: %s", node_id, exc)
+                    logger.warning("Graph node write failed for %s: %s", node_id, exc)
                 output["stores"]["graph"] = _safe_store_status(exc)
         else:
             output["stores"]["graph"] = "unavailable"
@@ -568,7 +564,7 @@ class OntologyBuilder:
                     output["stores"][key] = leg
                 return output
 
-        # --- MongoDB write ---
+        # --- Document write ---
         # #375: the doc-row write (upsert_node_doc) and the audit log write
         # (log_event) used to share this one try block, so a log_event-only
         # failure overwrote an already-successful doc write's status to
@@ -585,7 +581,7 @@ class OntologyBuilder:
                 if _loader_write:
                     logger.warning("노드 쓰기 %s/%s/%s reason=doc_write_failed", space, node_type, node_id)
                 else:
-                    logger.warning("MongoDB node write failed for %s: %s", node_id, exc)
+                    logger.warning("Document node write failed for %s: %s", node_id, exc)
                 output["stores"]["docs"] = _safe_store_status(exc)
                 output["stores"]["audit"] = "skipped (doc write failed)"
             else:
@@ -607,7 +603,7 @@ class OntologyBuilder:
                     if _loader_write:
                         logger.warning("노드 쓰기 %s/%s/%s reason=audit_write_failed", space, node_type, node_id)
                     else:
-                        logger.warning("MongoDB audit log write failed for %s: %s", node_id, exc)
+                        logger.warning("Audit log write failed for %s: %s", node_id, exc)
                     output["stores"]["audit"] = _safe_store_status(exc)
         else:
             output["stores"]["docs"] = "unavailable"
@@ -887,7 +883,7 @@ class OntologyBuilder:
             return output
 
         # Resolve real node types from whichever graph store is available.
-        # All four backends expose lookup_node_type(node_id) (see
+        # Every backend exposes lookup_node_type(node_id) (see
         # opencrab/stores/_graph_protocol.py), so local mode no longer flattens
         # edge labels to a per-space default.
         #
@@ -903,12 +899,11 @@ class OntologyBuilder:
         # such a row could not be corrected by re-running the ingest -- it
         # stayed as a permanent dangling edge typed as the space's first node
         # type (resource -> Project, subject -> User). Both endpoints are now
-        # checked, and a missing one yields the same "no match" contract
-        # Neo4j already had; an unavailable one refuses the whole write
-        # (below), never a guessed type.
+        # checked, and a missing one yields "no match"; an unavailable one
+        # refuses the whole write (below), never a guessed type.
         #
         # getattr stays a soft check even though the Protocol declares this
-        # method on all four backends: Protocol is structurally checked only
+        # method on every backend: Protocol is structurally checked only
         # via isinstance, which nothing in this codebase does, so a test
         # double or a future backend that omits lookup_node_type would
         # otherwise die with a bare AttributeError instead of the same
@@ -1003,7 +998,7 @@ class OntologyBuilder:
             if reason:
                 raise IdentityWriteRejectedError(identity_reject_message("edge", from_id, reason))
 
-        # --- Neo4j write ---
+        # --- Graph write ---
         if missing:
             # Endpoint node absent -> refuse the write instead of inventing a type.
             logger.warning(
@@ -1047,13 +1042,13 @@ class OntologyBuilder:
                 if _loader_write:
                     logger.warning("엣지 쓰기 %s/%s-%s->%s/%s reason=graph_write_failed", from_space, from_id, relation, to_space, to_id)
                 else:
-                    logger.warning("Neo4j edge write failed: %s", exc)
+                    logger.warning("Graph edge write failed: %s", exc)
                 output["stores"]["graph"] = _safe_store_status(exc)
             except Exception as exc:
                 if _loader_write:
                     logger.warning("엣지 쓰기 %s/%s-%s->%s/%s reason=graph_write_failed", from_space, from_id, relation, to_space, to_id)
                 else:
-                    logger.warning("Neo4j edge write failed: %s", exc)
+                    logger.warning("Graph edge write failed: %s", exc)
                 output["stores"]["graph"] = _safe_store_status(exc)
         else:
             output["stores"]["graph"] = "unavailable"
@@ -1092,7 +1087,7 @@ class OntologyBuilder:
         else:
             output["stores"]["sql"] = "unavailable"
 
-        # --- MongoDB audit ---
+        # --- Audit log write ---
         if self._mongo.available:
             try:
                 self._mongo.log_event(
@@ -1115,7 +1110,7 @@ class OntologyBuilder:
                 if _loader_write:
                     logger.warning("엣지 쓰기 %s/%s-%s->%s/%s reason=audit_write_failed", from_space, from_id, relation, to_space, to_id)
                 else:
-                    logger.warning("MongoDB audit log write failed: %s", exc)
+                    logger.warning("Audit log write failed: %s", exc)
                 output["stores"]["docs"] = _safe_store_status(exc)
         else:
             output["stores"]["docs"] = "unavailable"
@@ -1202,11 +1197,11 @@ def store_write_succeeded(stores: dict[str, Any], key: str | None = None) -> boo
       rejected for being wider than the real values: it would silently
       have billed a future ``"okay"``/``"ok-error: ..."`` status too):
         "ok"                     — graph node/edge write, sql registry write
-        f"ok (id={mongo_id})"    — Mongo doc write (add_node)
+        f"ok (id={mongo_id})"    — document write (add_node)
         f"ok (id={vector_id})"   — Chroma vector write (query.py ingest())
 
       NOT recognized as success (on purpose):
-        "audited"                 — Mongo edge audit log (builder.py
+        "audited"                 — edge audit log (builder.py
                                      add_edge). This IS a real, positive
                                      confirmation that the edge write
                                      happened (log_event succeeded) — but it
@@ -1330,7 +1325,7 @@ NOT_APPLICABLE_STATUSES: frozenset[str] = frozenset({"audited"})
 def is_not_applicable_status(status: Any) -> bool:
     """True for a status that is neither a failure nor a confirmed write.
 
-    Today that is exactly ``"audited"`` — ``add_edge``'s Mongo audit-log
+    Today that is exactly ``"audited"`` — ``add_edge``'s audit-log
     entry above: the ``log_event`` succeeded, but an audit entry is not a
     stored copy of the edge, so it can never stand in for the edge's own
     write confirmation.

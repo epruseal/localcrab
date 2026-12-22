@@ -14,8 +14,7 @@ from pathlib import Path
 
 import pytest
 
-# scripts/ is not a package (see tests/test_migrate_to_local.py's identical
-# pattern) -- import it directly off sys.path instead.
+# scripts/ is not a package -- import it directly off sys.path instead.
 SCRIPTS_DIR = Path(__file__).parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -1893,172 +1892,6 @@ class TestPgDictPropertiesAndTwinDictStrEquivalence:
             assert doc_store.written_pack_id == "pack-a"
 
 
-class TestBackfillMongoPathInference:
-    """gate 11: Mongo (docker mode) applies the same existing -> inferred ->
-    assumed priority to its own documents' properties/metadata instead of
-    an unconditional blanket default."""
-
-    class _FakeMongoUpdateResult:
-        def __init__(self, modified_count: int):
-            self.modified_count = modified_count
-
-    class _FakeMongoCollection:
-        def __init__(self, docs: list[dict]):
-            self._docs = {d["_id"]: dict(d) for d in docs}
-
-        def estimated_document_count(self) -> int:
-            return len(self._docs)
-
-        def find(self, query=None):
-            # ``query=None`` (#177 review round 6 P1): a FULL-COLLECTION
-            # scan, as issued by ``_mongo_existing_pack_ids`` -- it no
-            # longer filters via ``$exists``/``$ne`` (see that function's
-            # docstring for why: those operators match ARRAY ELEMENTS in
-            # real MongoDB, which silently mis-classified a document like
-            # ``{"pack_id": [""]}``). This double is a records store, not a
-            # query engine, so it does not attempt to interpret every
-            # possible Mongo operator -- it only understands the exact
-            # shapes this script's own functions issue.
-            if query is None:
-                return [dict(doc) for doc in self._docs.values()]
-            field_root = next(iter(query["$or"][0])).split(".")[0]
-            results = []
-            for doc in self._docs.values():
-                # Real MongoDB dotted-path traversal into a non-document
-                # field (missing key, None, a list, a bare string, ...)
-                # never finds "<field>.pack_id" either -- it just doesn't
-                # exist, same as an absent key -- so $exists:False matches
-                # it too. A non-dict field must NOT be treated as "has a
-                # pack_id" by calling .get() on it (#146 P1(b), PR #177
-                # review round 4 R4-C -- the old ``doc.get(field_root) or {}``
-                # here crashed on a non-empty list/string with AttributeError
-                # since a list/str has no ``.get``).
-                field = doc.get(field_root, None)
-                if not isinstance(field, dict) or self._pack_id_missing(field):
-                    results.append(dict(doc))
-            return results
-
-        @staticmethod
-        def _pack_id_missing(field: dict) -> bool:
-            """Whether ``field["pack_id"]`` satisfies missing_q's ``$or``
-            (absent / ``None`` / ``""``) -- INCLUDING real MongoDB's dotted-
-            equality-matches-array-elements quirk (#177 review round 6 P1):
-            ``{"pack_id": [""]}`` or ``{"pack_id": [None]}`` also counts as
-            "missing" here, even though the value itself is a truthy list,
-            because a dotted ``{"field.pack_id": ""}``/``None`` query in
-            real MongoDB matches when ANY array element equals the target.
-            This is exactly what pulls such a document into
-            ``_backfill_mongo``'s ``missing_docs`` despite its pack_id being
-            malformed rather than genuinely missing -- the pre-resolver
-            ``_classify_pack_id`` check inside ``_backfill_mongo`` is what
-            then correctly excludes it instead of fabricating a pack_id."""
-            if "pack_id" not in field:
-                return True
-            value = field["pack_id"]
-            if not value:  # None / "" / [] / 0 / {} -- matches the old falsy rule
-                return True
-            return isinstance(value, list) and (None in value or "" in value)
-
-        def update_many(self, filt, update):
-            ids = set(filt["_id"]["$in"])
-            set_ops = update["$set"]
-            count = 0
-            for _id, doc in self._docs.items():
-                if _id not in ids:
-                    continue
-                for path, value in set_ops.items():
-                    root, key = path.split(".", 1)
-                    doc.setdefault(root, {})[key] = value
-                count += 1
-            return TestBackfillMongoPathInference._FakeMongoUpdateResult(count)
-
-    class _FakeMongoDb:
-        def __init__(self, nodes: list[dict], sources: list[dict]):
-            self._colls = {
-                "nodes": TestBackfillMongoPathInference._FakeMongoCollection(nodes),
-                "sources": TestBackfillMongoPathInference._FakeMongoCollection(sources),
-            }
-
-        def __getitem__(self, name):
-            return self._colls[name]
-
-    def test_11_mongo_uses_path_inference_not_blanket_default(self):
-        nodes = [
-            {"_id": 1, "node_id": "m1", "properties": {"source_path": "/packs/pack-m/x.md"}},
-            {"_id": 2, "node_id": "m2", "properties": {"note": "nothing to infer"}},
-        ]
-        db = self._FakeMongoDb(nodes, sources=[])
-
-        results = migrate._backfill_mongo(db, migrate.DEFAULT_PACK_ID, apply=True)
-
-        assert db._colls["nodes"]._docs[1]["properties"]["pack_id"] == "pack-m"
-        assert db._colls["nodes"]._docs[2]["properties"]["pack_id"] == migrate.DEFAULT_PACK_ID
-        assert results["nodes"]["missing"] == 2
-        assert results["nodes"]["updated"] == 2
-
-    def test_r4c_7_native_non_dict_properties_excluded_not_defaulted(self):
-        """PR #177 review round 4 R4-C: Mongo fields are NATIVE BSON, not
-        JSON strings -- ``resolve_row_pack_id``'s own non-dict detection
-        (built for a JSON-string column) never fires for these; the OLDER
-        design (trusting its ``reason`` string) would have silently
-        defaulted every one of these 4 types instead of excluding them.
-        Type judgment must happen in ``_backfill_mongo`` itself, before the
-        resolver is ever called."""
-        nodes = [
-            {"_id": 1, "node_id": "list-bad", "properties": ["bad"]},
-            {"_id": 2, "node_id": "str-bad", "properties": "bad"},
-            {"_id": 3, "node_id": "empty-list", "properties": []},
-            {"_id": 4, "node_id": "null-props", "properties": None},
-            {"_id": 5, "node_id": "resolvable", "properties": {"source_path": "/packs/pack-m/x.md"}},
-        ]
-        db = self._FakeMongoDb(nodes, sources=[])
-
-        results = migrate._backfill_mongo(db, migrate.DEFAULT_PACK_ID, apply=True)
-
-        # None of the 4 non-dict docs were touched by update_many -- their
-        # raw properties value is byte-for-byte unchanged (no dotted $set
-        # was ever attempted against them).
-        assert db._colls["nodes"]._docs[1]["properties"] == ["bad"]
-        assert db._colls["nodes"]._docs[2]["properties"] == "bad"
-        assert db._colls["nodes"]._docs[3]["properties"] == []
-        assert db._colls["nodes"]._docs[4]["properties"] is None
-        # The one genuinely resolvable doc still gets backfilled normally.
-        assert db._colls["nodes"]._docs[5]["properties"]["pack_id"] == "pack-m"
-        assert results["nodes"]["missing"] == 5
-        assert results["nodes"]["updated"] == 1
-        assert results["nodes"]["excluded"] == 4
-
-    def test_r4c_7b_missing_properties_key_not_excluded_gets_default(self):
-        """The over-exclusion guard: a document where the properties key is
-        ENTIRELY ABSENT (not merely non-dict) must NOT be excluded -- a
-        dotted ``$set`` happily creates the nested document, so this still
-        goes through the resolver (-> assumed -> default), exactly as
-        before R4-C."""
-        nodes = [{"_id": 1, "node_id": "no-props-key"}]
-        db = self._FakeMongoDb(nodes, sources=[])
-
-        results = migrate._backfill_mongo(db, migrate.DEFAULT_PACK_ID, apply=True)
-
-        assert db._colls["nodes"]._docs[1]["properties"]["pack_id"] == migrate.DEFAULT_PACK_ID
-        assert results["nodes"]["missing"] == 1
-        assert results["nodes"]["updated"] == 1
-        assert results["nodes"]["excluded"] == 0
-
-    def test_r4c_8_mongo_excluded_count_demotes_docs_stage_to_skipped_rc3(self):
-        """#146 P1(b): _docs_stage_outcome's existing excluded-count
-        demotion rule (-> skipped -> rc 3, see TestStageOutcomesAndExitCodes
-        for the generic docs_backfill-skipped-gates-rc3 wiring) must reach
-        the Mongo-shaped stats dict too, not just the SQL-backed
-        doc_nodes/doc_sources shape."""
-        stats = {
-            "nodes": {"total": 5, "missing": 5, "updated": 1, "excluded": 4},
-            "sources": {"total": 0, "missing": 0, "updated": 0, "excluded": 0},
-        }
-        outcome, reason = migrate._docs_stage_outcome(stats)
-        assert outcome == "skipped"
-        assert "4 row(s) left unattributed" in reason
-
-
 # ---------------------------------------------------------------------------
 # R5-B (PR #177 review round 5 P1): a pack_id that ONLY exists in doc
 # storage (self path-inference, or a value an interrupted prior run already
@@ -2585,9 +2418,7 @@ class TestRoundFiveReviewConformance:
 # could make it collide with a foreign-owned string pack_id). Before this
 # round no stage ever demoted on a nonzero malformed count, so a run left
 # real content pointing at no registry row and still exited 0. See
-# scripts/migrate_pack_ownership.py's _classify_pack_id and the round 6 fix
-# design doc for the full bug and its Mongo array-matching codex counter-
-# example.
+# scripts/migrate_pack_ownership.py's _classify_pack_id.
 # ---------------------------------------------------------------------------
 
 
@@ -2598,7 +2429,6 @@ class TestClassifyPackId:
     @pytest.mark.parametrize(
         "raw,expected",
         [
-            (migrate._MISSING, "missing"),
             (None, "missing"),
             ("", "missing"),
             ("pack-a", "valid"),
@@ -2763,84 +2593,6 @@ class TestMalformedPackIdDemotesRegistryEnumeration:
         finally:
             docs.close()
         assert row["properties"]["pack_id"] == migrate.DEFAULT_PACK_ID
-
-
-class TestMongoMalformedArrayPackIdCodexCounterexample:
-    """Regression test 7 of the round 6 fix design -- the exact codex
-    counterexample from the design-verification loop: MongoDB's dotted
-    equality matches ARRAY ELEMENTS, so a document like
-    ``{"properties": {"pack_id": [""]}}`` used to be invisible to BOTH
-    ``_mongo_existing_pack_ids``'s ``$ne`` filter (excluded because one
-    array element does equal ``""``) and (before this round) any
-    pre-resolver check in ``_backfill_mongo`` -- letting
-    ``resolve_row_pack_id`` stringify the truthy list into a FABRICATED
-    pack_id like ``"['']"``."""
-
-    class _FakeMongoUpdateResult:
-        def __init__(self, modified_count: int):
-            self.modified_count = modified_count
-
-    class _FakeMongoCollection(TestBackfillMongoPathInference._FakeMongoCollection):
-        """Reuses the existing fake's find()/update_many() -- see that
-        class for the query-shape support this double implements."""
-
-    class _FakeMongoDb:
-        def __init__(self, nodes: list[dict], sources: list[dict]):
-            self._colls = {
-                "nodes": TestMongoMalformedArrayPackIdCodexCounterexample._FakeMongoCollection(nodes),
-                "sources": TestMongoMalformedArrayPackIdCodexCounterexample._FakeMongoCollection(sources),
-            }
-
-        def __getitem__(self, name):
-            return self._colls[name]
-
-    def test_a_array_pack_id_counted_as_malformed_by_existing_scan(self):
-        nodes = [{"_id": 1, "node_id": "arr-empty", "properties": {"pack_id": [""]}}]
-        sources = [{"_id": 2, "source_id": "arr-none", "metadata": {"pack_id": [None]}}]
-        db = self._FakeMongoDb(nodes, sources)
-
-        pack_ids, malformed = migrate._mongo_existing_pack_ids(db)
-
-        assert pack_ids == set()
-        assert malformed == 2
-
-    def test_b_update_many_never_called_for_array_pack_id(self):
-        """update_many is only invoked (via the fake's own bookkeeping) for
-        ids present in `by_pack` -- the malformed doc's `_id` must never
-        land there, so `_docs[...]` stays byte-for-byte unchanged."""
-        nodes = [{"_id": 1, "node_id": "arr-empty", "properties": {"pack_id": [""]}}]
-        db = self._FakeMongoDb(nodes, sources=[])
-
-        results = migrate._backfill_mongo(db, migrate.DEFAULT_PACK_ID, apply=True)
-
-        # Untouched -- no $set was ever attempted against this document.
-        assert db._colls["nodes"]._docs[1]["properties"]["pack_id"] == [""]
-        assert results["nodes"]["excluded"] == 1
-        assert results["nodes"]["updated"] == 0
-
-    def test_c_no_fabricated_string_key_in_by_pack(self):
-        """Before this round, resolve_row_pack_id's ``str(existing)`` on a
-        truthy list would fabricate a by_pack key like ``"['']"`` -- assert
-        that key structurally cannot appear now that the pre-resolver check
-        excludes the row before the resolver is ever called."""
-        nodes = [{"_id": 1, "node_id": "arr-empty", "properties": {"pack_id": [""]}}]
-        db = self._FakeMongoDb(nodes, sources=[])
-
-        results = migrate._backfill_mongo(db, migrate.DEFAULT_PACK_ID, apply=True)
-
-        assert "['']" not in results["nodes"]["by_pack"]
-        assert results["nodes"]["by_pack"] == {}
-
-    def test_d_sources_metadata_array_none_pack_id_also_excluded(self):
-        sources = [{"_id": 1, "source_id": "arr-none", "metadata": {"pack_id": [None]}}]
-        db = self._FakeMongoDb(nodes=[], sources=sources)
-
-        results = migrate._backfill_mongo(db, migrate.DEFAULT_PACK_ID, apply=True)
-
-        assert db._colls["sources"]._docs[1]["metadata"]["pack_id"] == [None]
-        assert results["sources"]["excluded"] == 1
-        assert results["sources"]["updated"] == 0
-        assert "[None]" not in results["sources"]["by_pack"]
 
 
 # ---------------------------------------------------------------------------

@@ -18,6 +18,13 @@ import threading
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
+from opencrab.stores._legacy_data import (
+    legacy_data_present,
+    refuse_empty_store_files,
+    refuse_unmigrated_data,
+    warn_unread_json_documents,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -175,44 +182,43 @@ def _build_on_single_file(shared: Any, build: Any) -> Any:
 
 
 def make_graph_store(settings: Settings) -> Any:
-    """Return PGGraphStore (pg), the disabled Kuzu facade (kuzu), LocalGraphStore (local),
-    or Neo4jStore (docker).
+    """Return PGGraphStore (pg) or LocalGraphStore (local).
 
-    kuzu 모드는 Ladybug qualification이 끝날 때까지 capability-negative다.
-    RPi5 16KB 페이지 커널의 madvise 문제는 ladybug>=0.18에서 해결됐지만
-    (LadybugDB/ladybug#527), production 경로를 열려면 transaction owner와
-    node/edge 원자적 CAS를 별도로 검증해야 한다.
+    서버의 시작 경로는 모두 이 함수를 지난다. 그래서 지운 백엔드의 데이터만 남은 폴더를
+    여기서 거부한다(#773).
     """
     if getattr(settings, "single_sqlite_file", ""):
         from opencrab.stores.local_graph_store import LocalGraphStore
 
         path = _single_mode_checks(settings)
+        refuse_empty_store_files(settings)
         with _reserved_single_file(path) as shared:
             return _build_on_single_file(shared, lambda: LocalGraphStore(db_path=path, shared=shared))
+    refuse_empty_store_files(settings)
     if settings.storage_mode == "pg":
         from opencrab.stores.pg_graph_store import PGGraphStore
 
-        engine = _get_pg_engine(settings.postgres_url)
-        return PGGraphStore(engine)
-    elif settings.storage_mode == "kuzu":
-        from opencrab.stores.kuzu_graph_store import KuzuUnavailableGraphStore
-
-        db_path = os.path.join(settings.local_data_dir, "graph.kuzu")
-        return KuzuUnavailableGraphStore(db_path=db_path)
-    elif settings.is_local:
+        graph: Any = PGGraphStore(_get_pg_engine(settings.postgres_url))
+    else:
         from opencrab.stores.local_graph_store import LocalGraphStore
 
-        db_path = os.path.join(settings.local_data_dir, "graph.db")
-        return LocalGraphStore(db_path=db_path)
-    else:
-        from opencrab.stores.neo4j_store import Neo4jStore
+        graph = LocalGraphStore(db_path=os.path.join(settings.local_data_dir, "graph.db"))
+    try:
+        refuse_unmigrated_data(settings, graph)
+    except BaseException:
+        graph.close()
+        raise
+    return graph
 
-        return Neo4jStore(
-            uri=settings.neo4j_uri,
-            user=settings.neo4j_user,
-            password=settings.neo4j_password,
-            database=settings.neo4j_database,
-        )
+
+def refuse_unmigrated_setup(settings: Settings) -> None:
+    """로컬 사용자를 만들거나 만들라고 안내하기 전에 시작 검사를 먼저 한다(#773).
+
+    안내대로 ``opencrab init``을 실행하면 옮기지 않은 옛 데이터 옆에 빈 저장소가 생긴다. 옛 데이터가
+    없으면 저장소를 열지 않는다. 단일 파일 배치는 사용자를 만들지 않으므로 대상이 아니다.
+    """
+    if not settings.single_sqlite_file and legacy_data_present(settings):
+        make_graph_store(settings).close()
 
 
 def _make_kure_embedding_function(settings: Settings) -> Any:
@@ -392,21 +398,7 @@ def make_vector_store(settings: Settings) -> Any:
 
 
 def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
-    """Return LocalSQLDocStore (local/kuzu), PgDocStore (pg), or MongoStore (docker).
-
-    WHY LocalSQLDocStore INSTEAD OF LocalDocStore (JSON):
-        list_nodes(limit=50000) is called on every BM25 cache rebuild (i.e.
-        every query).  LocalDocStore._load() deserialises the entire JSON file
-        on each call — O(N) — so a 10× data growth means a 10× slower hot
-        path with no way to offset it.  LocalSQLDocStore issues a single
-        SELECT … LIMIT query, which SQLite satisfies with an O(k) range scan
-        and never reads rows beyond the limit.
-
-    WHY LocalDocStore IS KEPT (not removed):
-        Legacy callers that instantiate LocalDocStore directly (e.g. migration
-        scripts, unit tests written before this switch) must continue to work.
-        Removing the import here does not delete the class; leaving it avoids
-        a confusing ImportError if someone still references it.
+    """Return LocalSQLDocStore (local) or PgDocStore (pg).
 
     WHY db_path = LOCAL_DATA_DIR / "doc_store.db":
         Keeps the SQLite file in the same directory as graph.db and
@@ -423,34 +415,28 @@ def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
         with _reserved_single_file(path) as shared:
             return _build_on_single_file(shared, lambda: LocalSQLDocStore(path, shared=shared, create=create))
     if settings.is_local:
-        # LocalDocStore (JSON) → LocalSQLDocStore (SQLite).
-        # See module docstring in local_sql_doc_store.py for full rationale.
         from pathlib import Path
 
         from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
         db_path = Path(settings.local_data_dir) / "doc_store.db"
-        return LocalSQLDocStore(str(db_path))
-    elif settings.storage_mode == "pg":
-        from opencrab.stores.pg_doc_store import PgDocStore
+        docs: Any = LocalSQLDocStore(str(db_path))
+        warn_unread_json_documents(settings, docs)
+        return docs
+    from opencrab.stores.pg_doc_store import PgDocStore
 
-        engine = _get_pg_engine(settings.postgres_url)
-        return PgDocStore(engine)
-    else:
-        from opencrab.stores.mongo_store import MongoStore
-
-        return MongoStore(uri=settings.mongodb_uri, db_name=settings.mongodb_db)
+    return PgDocStore(_get_pg_engine(settings.postgres_url))
 
 
 def make_sql_store(settings: Settings) -> Any:
-    """local과 kuzu는 SQLite를 쓰고 pg는 공유 PostgreSQL 엔진을 쓴다."""
+    """local은 SQLite를 쓰고 pg는 공유 PostgreSQL 엔진을 쓴다."""
     from opencrab.stores.sql_store import SQLStore
 
     if getattr(settings, "single_sqlite_file", ""):
         path = _single_mode_checks(settings)
         with _reserved_single_file(path) as shared:
             return _build_on_single_file(shared, lambda: SQLStore(url=f"sqlite:///{path}", shared=shared))
-    url = settings.postgres_url if settings.storage_mode in ("docker", "pg") else settings.sqlite_url
+    url = settings.postgres_url if settings.storage_mode == "pg" else settings.sqlite_url
     engine = _get_pg_engine(url) if settings.storage_mode == "pg" else None
     return SQLStore(url=url, engine=engine)
 
@@ -545,11 +531,11 @@ def make_billing_sql_store(settings: Settings, sql_store: Any) -> Any:
     docstring for the full analysis of why WAL and retry-with-backoff both
     fail to fix this and only file separation does.
 
-    PG/docker mode: `sql_store` is returned as-is. PostgreSQL uses row-level
+    PG mode: `sql_store` is returned as-is. PostgreSQL uses row-level
     locking, not a whole-file lock, so this contention never existed there —
     no reason to open a second connection.
 
-    Local/kuzu (SQLite) mode: a new SQLStore on its own file, `billing.db`,
+    Local (SQLite) mode: a new SQLStore on its own file, `billing.db`,
     next to graph.db/doc_store.db/opencrab.db in the same LOCAL_DATA_DIR
     (fixed filename, no env var — same convention as doc_store.db; nobody
     has asked to configure this path). It starts EMPTY — a pre-#105 install's
@@ -580,7 +566,7 @@ def make_billing_sql_store(settings: Settings, sql_store: Any) -> Any:
             url=f"sqlite:///{os.path.dirname(path)}/billing.db", create_tables=False, allow_single_root=True
         )
 
-    if settings.storage_mode in ("docker", "pg"):
+    if settings.storage_mode == "pg":
         return sql_store
 
     from pathlib import Path

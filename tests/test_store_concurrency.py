@@ -7,7 +7,6 @@
 대상:
   - LocalGraphStore : 단일 sqlite3.Connection 공유 + threading.Lock(쓰기 직렬화)
   - LocalSQLDocStore: 기존 lock+WAL — 동시 읽기/쓰기 혼합 회귀
-  - LocalDocStore   : JSON 파일 — 쓰기 직렬화 + atomic read
   - ChromaStore     : Chroma 자체 스레드 안전 + reset_collection 핸들 보호
   - 다중 스토어 fan-out : graph+doc 동시 쓰기 데드락 부재(로더/builder 패턴 대리)
 """
@@ -72,13 +71,6 @@ def sql_doc_store(tmp_path):
     assert s.available
     yield s
     s.close()
-
-
-@pytest.fixture
-def json_doc_store(tmp_path):
-    from opencrab.stores.local_doc_store import LocalDocStore
-
-    return LocalDocStore(str(tmp_path / "docs"))
 
 
 @pytest.fixture
@@ -345,61 +337,6 @@ class TestLocalSQLDocStoreConcurrency:
         assert not [th for th in threads if th.is_alive()], "데드락 의심"
         assert errors == [], f"혼합 읽기/쓰기 에러: {errors}"
         assert sql_doc_store.collection_stats()["nodes"] == 50 + 3 * 100
-
-
-# ---------------------------------------------------------------------------
-# LocalDocStore (레거시 JSON) — 쓰기 직렬화 + atomic read
-# ---------------------------------------------------------------------------
-
-
-class TestLocalDocStoreConcurrency:
-    def test_concurrent_writes_serialized(self, json_doc_store):
-        """정상: 8스레드 × 25 upsert → 에러 0, 200개 모두 저장."""
-        N, M = 8, 25
-
-        def worker(tid: int) -> None:
-            for i in range(M):
-                json_doc_store.upsert_node_doc("s1", "T", f"t{tid}_n{i}", {"tid": tid})
-
-        errors = run_threads(worker, N)
-        assert errors == [], f"동시 쓰기 에러: {errors}"
-        assert json_doc_store.collection_stats()["nodes"] == N * M
-
-    def test_concurrent_read_during_write_no_corruption(self, json_doc_store):
-        """엣지: 쓰기 중 동시 읽기 → 부분/손상 JSON 미관측(예외 없음)."""
-        for i in range(30):
-            json_doc_store.upsert_node_doc("s1", "T", f"seed{i}", {"i": i})
-
-        stop = threading.Event()
-
-        def writer(tid: int) -> None:
-            for i in range(80):
-                json_doc_store.upsert_node_doc("s1", "T", f"w{tid}_{i}", {"tid": tid})
-            stop.set()
-
-        def reader(tid: int) -> None:
-            while not stop.is_set():
-                rows = json_doc_store.list_nodes(space="s1", limit=10000)
-                assert isinstance(rows, list)  # 손상 시 예외 발생할 위치
-
-        errors: list[Exception] = []
-        lk = threading.Lock()
-
-        def run(fn, tid):
-            try:
-                fn(tid)
-            except Exception as exc:  # noqa: BLE001
-                with lk:
-                    errors.append(exc)
-
-        threads = [threading.Thread(target=run, args=(writer, t)) for t in range(2)]
-        threads += [threading.Thread(target=run, args=(reader, t)) for t in range(3)]
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join(60.0)
-        assert not [th for th in threads if th.is_alive()], "데드락 의심"
-        assert errors == [], f"읽기 중 손상 관측: {errors}"
 
 
 # ---------------------------------------------------------------------------

@@ -31,20 +31,190 @@ def test_settings_local_is_local_true() -> None:
     assert s.is_local is True
 
 
-def test_settings_kuzu_is_local_true() -> None:
-    """kuzu is a local-mode variant — is_local must return True so doc/sql/vector
-    stores still use SQLite/local paths instead of docker services."""
+@pytest.mark.parametrize("mode", ["docker", "kuzu"])
+@pytest.mark.parametrize("source", ["argument", "env", "env_file"])
+def test_removed_storage_mode_is_refused_with_the_alternative(tmp_path, monkeypatch, mode, source) -> None:
+    """#773: 지운 모드는 어느 설정 경로로 들어와도 이유와 대안을 담은 오류로 거부된다."""
+    from pydantic import ValidationError
+
     from opencrab.config import Settings
 
-    s = Settings(STORAGE_MODE="kuzu")
-    assert s.is_local is True
+    kwargs = {}
+    if source == "argument":
+        kwargs["STORAGE_MODE"] = mode
+    elif source == "env":
+        monkeypatch.setenv("STORAGE_MODE", mode)
+    else:
+        monkeypatch.delenv("STORAGE_MODE", raising=False)
+        env_file = tmp_path / "localcrab.env"
+        env_file.write_text(f"STORAGE_MODE={mode}\n", encoding="utf-8")
+        kwargs["_env_file"] = str(env_file)
+    with pytest.raises(ValidationError) as caught:
+        Settings(**kwargs)
+    message = str(caught.value)
+    assert f"STORAGE_MODE={mode} was removed" in message
+    assert "STORAGE_MODE=local" in message and "STORAGE_MODE=pg" in message
+    assert "docs/migrations.md section 8" in message
 
 
-def test_settings_docker_is_local_false() -> None:
+def test_unknown_storage_mode_is_refused_without_the_removal_text() -> None:
+    from pydantic import ValidationError
+
     from opencrab.config import Settings
 
-    s = Settings(STORAGE_MODE="docker")
-    assert s.is_local is False
+    with pytest.raises(ValidationError) as caught:
+        Settings(STORAGE_MODE="mysql")
+    assert "was removed" not in str(caught.value)
+
+
+def test_storage_mode_default_is_local(monkeypatch) -> None:
+    from opencrab.config import Settings
+
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
+    assert Settings(_env_file=None).storage_mode == "local"
+
+
+# ---------------------------------------------------------------------------
+# 지운 백엔드의 데이터만 남은 폴더(#773)
+# ---------------------------------------------------------------------------
+
+
+def _local_settings(tmp_path):
+    from opencrab.config import Settings
+
+    return Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+
+
+@pytest.mark.parametrize("shape", ["file", "directory"])
+def test_kuzu_data_with_an_empty_graph_refuses_to_start(tmp_path, shape) -> None:
+    from opencrab.stores._legacy_data import UnmigratedDataError
+    from opencrab.stores.factory import make_graph_store
+
+    old = tmp_path / "graph.kuzu"
+    if shape == "file":
+        old.write_bytes(b"kuzu")
+    else:
+        old.mkdir()
+    with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 8"):
+        make_graph_store(_local_settings(tmp_path))
+    assert list(tmp_path.iterdir()) == [old]  # 거부가 빈 저장소를 남기지 않는다.
+    # 안내대로 옛 이름을 바꾸면 빈 저장소로 시작한다. 거부가 연 연결을 닫았다는 확인도 겸한다.
+    old.rename(tmp_path / "graph.kuzu.old")
+    store = make_graph_store(_local_settings(tmp_path))
+    try:
+        assert store.count_nodes() == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("shape", ["schema_only", "zero_bytes"])
+def test_kuzu_data_next_to_an_empty_graph_file_refuses_to_start(tmp_path, shape) -> None:
+    """빈 graph.db가 이미 있어도 파일을 만들거나 고치지 않고 거부한다. 앞서 빈 저장소로 한 번 시작한 폴더가 이 모양이다."""
+    from opencrab.stores._legacy_data import UnmigratedDataError
+    from opencrab.stores.factory import make_graph_store
+
+    if shape == "schema_only":
+        make_graph_store(_local_settings(tmp_path)).close()
+        (tmp_path / "write.lock").unlink(missing_ok=True)
+    else:
+        (tmp_path / "graph.db").touch()
+    (tmp_path / "graph.kuzu").write_bytes(b"kuzu")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 8"):
+        make_graph_store(_local_settings(tmp_path))
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_kuzu_data_next_to_a_graph_that_another_process_holds_open(tmp_path) -> None:
+    """쓰는 쪽이 열려 있으면 행이 아직 -wal에만 있을 수 있다. 그 행을 보지 못하면 도는 서비스 옆의 시작을 막는다."""
+    from opencrab.stores.factory import make_graph_store
+
+    first = make_graph_store(_local_settings(tmp_path))
+    first.upsert_node("Person", "n1", {"name": "one"})
+    assert (tmp_path / "graph.db-wal").stat().st_size > 0
+    (tmp_path / "graph.kuzu").write_bytes(b"kuzu")
+    second = make_graph_store(_local_settings(tmp_path))
+    try:
+        assert second.count_nodes() == 1
+    finally:
+        second.close()
+        first.close()
+
+
+def test_kuzu_data_with_an_empty_postgres_graph_refuses_to_start(tmp_path, monkeypatch) -> None:
+    from functools import partial
+
+    from opencrab.config import Settings
+    from opencrab.stores import pg_graph_store
+    from opencrab.stores._legacy_data import UnmigratedDataError
+    from opencrab.stores.factory import _get_pg_engine, make_graph_store
+    from tests._version_pg_env import PG_URL, PgVersionEnv
+
+    if not PG_URL:
+        pytest.skip("OPENCRAB_PG_TEST_URL not set")
+    env = PgVersionEnv(prefix="t773")
+    # 팩토리는 public 스키마를 쓴다. 다른 시험의 행이 섞이지 않게 이 시험의 스키마로 돌린다.
+    monkeypatch.setattr(pg_graph_store, "PGGraphStore", partial(pg_graph_store.PGGraphStore, schema=env.schema))
+    settings = Settings(STORAGE_MODE="pg", LOCAL_DATA_DIR=str(tmp_path), POSTGRES_URL=env.url)
+    try:
+        (tmp_path / "graph.kuzu").write_bytes(b"kuzu")
+        with pytest.raises(UnmigratedDataError, match="docs/migrations.md section 8"):
+            make_graph_store(settings)
+        env.graph.upsert_node("Person", "n1", {"name": "one"})
+        assert make_graph_store(settings).count_nodes() == 1
+    finally:
+        _get_pg_engine(settings.postgres_url).dispose()
+        env.close()
+
+
+def test_kuzu_data_next_to_a_filled_graph_starts(tmp_path) -> None:
+    from opencrab.stores.factory import make_graph_store
+
+    store = make_graph_store(_local_settings(tmp_path))
+    store.upsert_node("Person", "n1", {"name": "one"})
+    store.close()
+    (tmp_path / "graph.kuzu").write_bytes(b"kuzu")
+    store = make_graph_store(_local_settings(tmp_path))
+    try:
+        assert store.count_nodes() == 1
+    finally:
+        store.close()
+
+
+def test_kuzu_data_with_an_unreachable_postgres_is_not_judged_empty(tmp_path) -> None:
+    """연결하지 못한 저장소는 빈 저장소가 아니다. 이관 안내가 아니라 연결 실패로 멈춘다."""
+    from sqlalchemy.exc import OperationalError
+
+    from opencrab.config import Settings
+    from opencrab.stores.factory import make_graph_store
+
+    (tmp_path / "graph.kuzu").write_bytes(b"kuzu")
+    settings = Settings(STORAGE_MODE="pg", LOCAL_DATA_DIR=str(tmp_path), POSTGRES_URL=_UNREACHABLE_PG_URL)
+    with pytest.raises(OperationalError):
+        make_graph_store(settings)
+
+
+@pytest.mark.parametrize(
+    ("content", "filled", "warns"),
+    [('{"a": {"node_id": "a"}}', False, True), ("{}", False, False), ('{"a": {"node_id": "a"}}', True, False)],
+    ids=["unread_rows", "empty_json", "store_has_rows"],
+)
+def test_unread_json_documents_warn_but_do_not_stop(tmp_path, caplog, content, filled, warns) -> None:
+    from opencrab.stores.factory import make_doc_store
+
+    if filled:
+        store = make_doc_store(_local_settings(tmp_path))
+        store.upsert_source("s1", "text", {})
+        store.close()
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "nodes.json").write_text(content, encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        store = make_doc_store(_local_settings(tmp_path))
+    try:
+        assert store.available
+        assert ("JSON documents that the service does not read" in caplog.text) is warns
+    finally:
+        store.close()
 
 
 def test_factory_local_returns_local_graph_store(tmp_path) -> None:
@@ -57,21 +227,6 @@ def test_factory_local_returns_local_graph_store(tmp_path) -> None:
     assert isinstance(store, LocalGraphStore)
 
 
-def test_factory_kuzu_returns_capability_negative_graph_store(tmp_path) -> None:
-    from opencrab.config import Settings
-    from opencrab.stores.factory import make_graph_store
-    from opencrab.stores.kuzu_graph_store import KuzuUnavailableGraphStore
-
-    settings = Settings(STORAGE_MODE="kuzu", LOCAL_DATA_DIR=str(tmp_path))
-    store = make_graph_store(settings)
-    try:
-        assert isinstance(store, KuzuUnavailableGraphStore)
-        assert store.available is False
-        assert not (tmp_path / "graph.kuzu").exists()
-    finally:
-        store.close()
-
-
 def test_factory_local_uses_graph_db_file(tmp_path) -> None:
     from opencrab.config import Settings
     from opencrab.stores.factory import make_graph_store
@@ -79,40 +234,6 @@ def test_factory_local_uses_graph_db_file(tmp_path) -> None:
     settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
     store = make_graph_store(settings)
     assert store._db_path == str(tmp_path / "graph.db")
-
-
-def test_factory_kuzu_uses_graph_kuzu_file(tmp_path) -> None:
-    from opencrab.config import Settings
-    from opencrab.stores.factory import make_graph_store
-
-    settings = Settings(STORAGE_MODE="kuzu", LOCAL_DATA_DIR=str(tmp_path))
-    store = make_graph_store(settings)
-    try:
-        assert store._db_path == str(tmp_path / "graph.kuzu")
-    finally:
-        store.close()
-
-
-def test_factory_kuzu_doc_store_is_sqlite(tmp_path) -> None:
-    """In kuzu mode, make_doc_store must still return LocalSQLDocStore (SQLite),
-    not MongoStore — because is_local is True for kuzu."""
-    from opencrab.config import Settings
-    from opencrab.stores.factory import make_doc_store
-    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-
-    settings = Settings(STORAGE_MODE="kuzu", LOCAL_DATA_DIR=str(tmp_path))
-    store = make_doc_store(settings)
-    assert isinstance(store, LocalSQLDocStore)
-
-
-def test_factory_kuzu_sql_store_uses_sqlite_url(tmp_path) -> None:
-    """In kuzu mode, make_sql_store must use sqlite:// (not postgres://)."""
-    from opencrab.config import Settings
-    from opencrab.stores.factory import make_sql_store
-
-    settings = Settings(STORAGE_MODE="kuzu", LOCAL_DATA_DIR=str(tmp_path))
-    store = make_sql_store(settings)
-    assert "sqlite" in store._url
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +252,7 @@ _UNREACHABLE_PG_URL = "postgresql://opencrab:opencrab@127.0.0.1:1/opencrab"
 
 
 def test_settings_pg_is_local_false() -> None:
-    """pg is a separate branch, not a local-SQLite variant like kuzu."""
+    """pg is a separate branch from the local SQLite mode."""
     from opencrab.config import Settings
 
     s = Settings(STORAGE_MODE="pg")

@@ -1,4 +1,4 @@
-"""``opencrab.pack.cloud`` 계약(2026-08-10 opencrab-dump 이관).
+"""``opencrab.pack.cloud`` 계약(2026-08-10 별도 패키지에서 이관).
 
 **왜 이 파일이 필요한가.** 이 모듈은 `opencrab.pack.assembler.assemble_pack_v1`
 과 완전히 별개인 두 번째 ZIP 생성기다 — manifest 키(`format` vs `format_version`)와
@@ -8,12 +8,12 @@
 차이 자체를 테스트로 건다.
 
 또 이관 전에는 `pack_slug`만 받아 `BASE_DIR / "by-pack" / pack_slug`를 함수 내부에서
-조립했다. 그 `BASE_DIR`가 `Path(__file__).parents[N]` 유도값이라, 패키지가 원래
-리포(opencrab-dump)를 벗어나 이 리포(localcrab)에 들어오는 순간 엉뚱한 경로를
+조립했다. 그 `BASE_DIR`가 `Path(__file__).parents[N]` 유도값이라, 패키지가 이전
+위치를 벗어나 이 저장소에 들어오는 순간 엉뚱한 경로를
 가리키게 된다 — import 시점에는 안 터지고 파일을 쓰는 순간 조용히 엉뚱한 곳에
 쓴다. 그래서 pack_dir를 인자로 받아야 하고, 그 계약을 여기서 고정한다.
 
-기대값은 이 모듈이 아니라 호출자(구 opencrab-dump `build_pack_zip.py`) 계약과
+기대값은 이 모듈이 아니라 외부 호출자의 계약과
 매뉴얼 계산에서 가져온다 — `build_zip` 자체의 출력을 기대값으로 되읽지 않는다.
 
 **변이 스윕 결과(2026-08-10, `scripts/qa/mutate_module.py`) 202종 중 4종 생존,
@@ -81,7 +81,7 @@ class TestManifestDiffersFromAssemblePackV1:
     두 소비자가 산출물을 구분할 수 없다."""
 
     def test_format_key_and_value_are_cloud_specific(self, tmp_path):
-        d = _pack(tmp_path, "krds", [_n("a", space="resource")], edges=[],
+        d = _pack(tmp_path, "demo", [_n("a", space="resource")], edges=[],
                   chunks=[_c("c1", "hello")])
         out = tmp_path / "out.zip"
         manifest = build_zip(d, out)
@@ -90,7 +90,7 @@ class TestManifestDiffersFromAssemblePackV1:
         assert "format_version" not in manifest
 
     def test_differs_from_assemble_pack_v1_manifest(self, tmp_path):
-        cloud_dir = _pack(tmp_path, "krds", [_n("a", space="resource")], edges=[],
+        cloud_dir = _pack(tmp_path, "demo", [_n("a", space="resource")], edges=[],
                           chunks=[_c("c1", "hello")])
         cloud_manifest = build_zip(cloud_dir, tmp_path / "cloud.zip")
 
@@ -98,7 +98,7 @@ class TestManifestDiffersFromAssemblePackV1:
         stage.mkdir(parents=True)
         _write_jsonl(stage / "opencrab_ingest.jsonl",
                      [{"kind": "node", "payload": {"id": "node:a", "label": "A", "evidence_refs": []}}])
-        assemble_pack_v1(stage.parent, tmp_path / "assembled.zip", pack_id="krds-assembled")
+        assemble_pack_v1(stage.parent, tmp_path / "assembled.zip", pack_id="demo-assembled")
         with zipfile.ZipFile(tmp_path / "assembled.zip") as zf:
             assembled_manifest = json.loads(zf.read("manifest.json"))
 

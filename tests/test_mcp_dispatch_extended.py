@@ -156,9 +156,6 @@ class TestErrorEnvelopeContract:
         # #147: ontology_get_node calls get_node_by_id_scoped, not
         # get_node_by_id.
         graph.get_node_by_id_scoped.side_effect = RuntimeError("db connection lost")
-        # No run_cypher attr → the Neo4j Cypher branch is skipped, matching
-        # a local/Kuzu-style backend that only exposes get_node_by_id.
-        del graph.run_cypher
 
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
             # #147: _current_read_scope(ctx) needs a real SQLStore under
@@ -462,10 +459,9 @@ class TestOntologyListEdgesLocalBackend:
             result = ontology_list_edges()
         assert result == {"edges": [], "total": 0, "pack_id_filter": None}
 
-    def test_export_edges_failure_without_run_cypher_reports_real_error(self):
+    def test_export_edges_failure_reports_real_error(self):
         """Regression test for the fixed bug: when export_edges_scoped()
-        raises and the backend offers no run_cypher fallback (local/Kuzu-
-        only), a real, non-misleading error must surface — previously it was
+        raises, a real, non-misleading error must surface — previously it was
         discarded in favour of the misleading generic "graph store
         unavailable".
 
@@ -475,7 +471,6 @@ class TestOntologyListEdgesLocalBackend:
         """
         graph = MagicMock()
         graph.export_edges_scoped.side_effect = RuntimeError("disk I/O error")
-        del graph.run_cypher
 
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
             # No pack needs to be registered: the RuntimeError fires
@@ -492,7 +487,7 @@ class TestOntologyListEdgesLocalBackend:
 
     # #147 INTENTIONALLY FLIPPED PIN (see DESIGN.md §3.7 -- listed in the PR
     # body's flipped-pin list): the old hasattr()-style graceful fallback
-    # this test used to pin ("backend genuinely lacks export_edges/run_cypher
+    # this test used to pin ("backend genuinely lacks export_edges
     # -> generic {'error': 'graph store unavailable'} dict") no longer
     # exists. opencrab/mcp/tools/graph.py::ontology_list_edges now re-raises
     # AttributeError instead of folding a missing export_edges_scoped() into
@@ -506,7 +501,7 @@ class TestOntologyListEdgesLocalBackend:
         """A backend that lacks export_edges_scoped() entirely is a wiring
         defect, not a normal "no edges" case -- it must raise, not be
         swallowed into the generic unavailable-dict shape (DESIGN.md §3.7)."""
-        graph = MagicMock(spec=[])  # no export_edges_scoped, no run_cypher
+        graph = MagicMock(spec=[])  # no export_edges_scoped
         sql = SQLStore("sqlite:///:memory:")
 
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
@@ -516,19 +511,15 @@ class TestOntologyListEdgesLocalBackend:
 
 
 # ---------------------------------------------------------------------------
-# ontology_list_edges — Neo4j now implements export_edges() natively (R5),
-# so it returns the same wide shape as Local/PG/Kuzu instead of the old
-# narrow run_cypher fallback shape ({from_id,relation,to_id,props}).
+# ontology_list_edges passes the wide export_edges_scoped() shape through.
 # ---------------------------------------------------------------------------
 
 
-class TestOntologyListEdgesNeo4jWideShapeContract:
-    def test_neo4j_like_backend_returns_wide_shape_not_narrow(self):
-        """Pins the contract: every backend's export_edges() (including
-        Neo4j's, added in R5) returns the wide shape
+class TestOntologyListEdgesWideShapeContract:
+    def test_returns_the_wide_shape_unchanged(self):
+        """Every backend's export_edges_scoped() returns the wide shape
         {source_props,source_labels,target_props,target_labels,rel_props,
-        relation} — ontology_list_edges must pass it through unchanged, never
-        the old narrow Neo4j-only {from_id,relation,to_id,props} shape."""
+        relation}. ontology_list_edges must pass it through unchanged."""
         graph = MagicMock()
         graph.export_edges_scoped.return_value = [
             {
@@ -555,35 +546,6 @@ class TestOntologyListEdgesNeo4jWideShapeContract:
         }
         # #147: ontology_list_edges now forwards the narrowed effective
         # scope (a concrete list) positionally, not pack_id= by keyword —
-        # the backend (all four now) owns the a/b/r x pack_id filter
+        # the backend owns the a/b/r x pack_id filter
         # widening, not this dispatch function.
         graph.export_edges_scoped.assert_called_once_with(["pack-a"], limit=200)
-        graph.run_cypher.assert_not_called()
-
-    def test_export_edges_exception_does_not_fall_back_to_run_cypher(self):
-        """Regression: before this fix, export_edges() raising fell through
-        to a run_cypher narrow-shape query whenever the backend also exposed
-        run_cypher (true of every real Neo4jStore) — silently returning a
-        DIFFERENT edge shape as if it were a success instead of surfacing
-        the real failure. Now that export_edges() is Neo4j's own native
-        method (not a Local/Kuzu-only capability), an exception from it is
-        always the real error — there is no more capability to fall back to.
-
-        #168: the error value itself is now safe_tool_error(...)'s shape,
-        never str(exc) verbatim."""
-        graph = MagicMock()
-        graph.export_edges_scoped.side_effect = RuntimeError("neo4j session closed")
-
-        with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            # No pack_id argument and no pack registered: effective scope is
-            # [], but export_edges_scoped's side_effect fires unconditionally
-            # regardless of the (opaque, to a MagicMock) list passed in.
-            mock_ctx.return_value = {"neo4j": graph, "sql": SQLStore("sqlite:///:memory:")}
-            result = ontology_list_edges()
-
-        assert result == {
-            "edges": [], "total": 0,
-            "error": "ontology_list_edges failed (RuntimeError)",
-            "pack_id_filter": None,
-        }
-        graph.run_cypher.assert_not_called()

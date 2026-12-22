@@ -7,7 +7,7 @@
 - ② PG형 fake: `delete_pack`·`pack_live_counts`·`live_pack_state` 3 시나리오
   정상 동작 + qmark·bare 테이블명·sqlite 방언 검출 시 raise + FTS 문장 미실행.
 - ③(부분): sqlite 동작 보존은 `tests/test_pack_load.py`(기존 스위트, 전량 green)
-  가 건다 — 여기서는 재론하지 않는다. 128팩 재채점 diff 0 은 이 파일 밖(별도
+  가 건다 — 여기서는 재론하지 않는다. 전체 팩 재채점 diff 0 은 이 파일 밖(별도
   스크래치 산출물)이다.
 - ④ 앵커: `build_anchor_sql` 공백 정규화 동일성 + PG 방언 형태.
 - ⑤ P2: doc 쓰기 실패 불변식 5항.
@@ -124,7 +124,7 @@ class TestAnchorSqlDialectShape:
 
 class TestScalarOnlyPolicy:
     """`_json_str_eq` 는 JSON 문자열 스칼라만 매치한다 — 정수·불리언·null·복합값·
-    부재 키는 전부 비매치(레거시와의 행 집합 등가는 129팩 실측 0건, v6 검수)."""
+    부재 키는 전부 비매치(레거시와의 행 집합 등가는 전체 팩 실측에서 어긋남 0건, v6 검수)."""
 
     def test_sqlite_string_only_matches(self):
         conn = sqlite3.connect(":memory:")

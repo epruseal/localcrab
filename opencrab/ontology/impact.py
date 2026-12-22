@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from opencrab.grammar.manifest import IMPACT_CATEGORIES, space_for_node_type
-from opencrab.stores.neo4j_store import Neo4jStore
+from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores.sql_store import SQLStore
 
 logger = logging.getLogger(__name__)
@@ -91,7 +91,7 @@ class _LeverOutOfScopeError(Exception):
 class ImpactEngine:
     """Analyses the blast radius of ontology changes."""
 
-    def __init__(self, neo4j: Neo4jStore, sql: SQLStore) -> None:
+    def __init__(self, neo4j: GraphStoreExtended, sql: SQLStore) -> None:
         self._neo4j = neo4j
         self._sql = sql
 
@@ -141,11 +141,6 @@ class ImpactEngine:
         )
 
         # --- Discover node space and type ---
-        # All four backends implement get_node_by_id() natively (Neo4j's
-        # Cypher returns the authoritative `n.node_type` property,
-        # merging "space" from the node's own properties — identical to the
-        # `n.space` this call site used to read via a hand-rolled Cypher
-        # fallback). See opencrab/stores/_graph_protocol.py.
         if self._neo4j.available:
             try:
                 # #147: the scoped lookup, not get_node_by_id plus a Python
@@ -282,10 +277,6 @@ class ImpactEngine:
         outcomes: list[dict[str, Any]] = []
         concepts: list[dict[str, Any]] = []
 
-        # All four backends implement find_by_relations() natively (Neo4j's
-        # Cypher generalises the old hand-rolled relation patterns. The store
-        # returns the explicit node_type and keeps labels only as compatibility
-        # metadata. See opencrab/stores/_graph_protocol.py.
         if self._neo4j.available:
             try:
                 # #147: gate on the anchor first. An unreadable lever must

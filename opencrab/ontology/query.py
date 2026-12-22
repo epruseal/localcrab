@@ -2,7 +2,7 @@
 Hybrid Query Engine.
 
 Combines vector similarity search (ChromaDB) with graph traversal
-(Neo4j) to answer natural language questions about the ontology.
+to answer natural language questions about the ontology.
 
 Query pipeline:
   1. Embed the question and perform a vector similarity search in ChromaDB.
@@ -32,9 +32,9 @@ from opencrab.ontology import bm25 as _bm25_mod
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
+from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores._source_integrity import validate_source_row_payload
 from opencrab.stores.chroma_store import ChromaStore
-from opencrab.stores.neo4j_store import Neo4jStore
 from opencrab.stores.resilient_embedding import fallback_trace
 from opencrab.versions.search import DEGRADED_WARNING as _VERSION_DEGRADED_WARNING
 from opencrab.versions.search import PREFIX as _REVISION_PREFIX
@@ -570,38 +570,6 @@ def _build_chroma_where(
     return {"$and": clauses}
 
 
-def _neo4j_keyword_cypher(*, with_spaces: bool) -> str:
-    """Cypher for the Neo4j keyword leg, with the OR group PARENTHESISED.
-
-    Split out as a pure string builder so the grouping can be asserted in a
-    unit test. It has to be, because getting it wrong is silent: Cypher binds
-    AND tighter than OR, so appending a filter to the end of a bare OR chain
-    produces
-
-        name-match OR description-match OR (text-match AND <filter>)
-
-    and every row that matched on ``name`` or ``description`` skips the
-    filter entirely while the query still looks filtered. The pack predicate
-    added here (#147) is an authorization boundary, so it cannot go into a
-    boolean structure with that shape.
-
-    The pre-existing ``spaces`` filter was appended exactly that way and had
-    the same hole (a recall bug there rather than an authorization one).
-    Parenthesising the OR group fixes both at once -- they cannot be
-    separated, since the fix IS the grouping.
-    """
-    space_filter = "\n              AND n.space IN $spaces" if with_spaces else ""
-    return f"""
-        MATCH (n)
-        WHERE ( toLower(n.name) CONTAINS $kw
-             OR toLower(n.description) CONTAINS $kw
-             OR toLower(n.text) CONTAINS $kw )
-          AND n.pack_id IN $pack_ids{space_filter}
-        RETURN properties(n) AS props, n.node_type AS label
-        LIMIT $limit
-    """
-
-
 def _property_text(props: dict[str, Any], relation_type: str = "") -> str:
     parts = [relation_type.replace("_", " ")]
     for key in (
@@ -998,7 +966,7 @@ class HybridQuery:
     def __init__(
         self,
         chroma: ChromaStore,
-        neo4j: Neo4jStore,
+        neo4j: GraphStoreExtended,
         *,
         doc_store: Any = None,
     ) -> None:
@@ -1309,7 +1277,7 @@ class HybridQuery:
             # this change: opencrab/mcp/tools/pack.py's legacy ingestion path
             # (text_as_node=False) now defaults meta.setdefault("space",
             # "evidence") before writing the SAME meta dict to both
-            # hybrid.ingest (vector leg) and mongo.upsert_source (this leg).
+            # hybrid.ingest (vector leg) and upsert_source (this leg).
             # apps/api/main.py's REST /api/ingest endpoint does NOT go
             # through pack.py at all — it calls hybrid.ingest +
             # docs.upsert_source directly with no space default (main.py
@@ -2151,8 +2119,8 @@ class HybridQuery:
                 # smell, not a feature: it lets a filter silently vanish
                 # instead of failing loud). spaces is forwarded
                 # unconditionally: every find_neighbors implementation in
-                # this tree now has the parameter (see _sql_graph_base.py /
-                # kuzu_graph_store.py / neo4j_store.py), so there is no
+                # this tree now has the parameter (see _sql_graph_base.py),
+                # so there is no
                 # "older stub" left to protect — a stub that still lacks it
                 # is a test double that should be fixed, not accommodated.
                 # #147: forwarded UNCONDITIONALLY. The old `if pack_ids:`
@@ -2326,11 +2294,10 @@ class HybridQuery:
         version: Any = None,
     ) -> list[dict[str, Any]]:
         """
-        Simple keyword search in the Neo4j graph using CONTAINS.
+        Simple keyword search over the graph nodes.
 
         ``version`` (#810 HS1, design 6.7) applies the call's acceptance
-        condition to revision nodes before ``LIMIT``. Only SQL graph stores get
-        a version scope.
+        condition to revision nodes before ``LIMIT``.
 
         Parameters
         ----------
@@ -2352,54 +2319,20 @@ class HybridQuery:
         if not pack_ids:
             return []
 
-        # --- 로컬/PG/Kuzu 모드: 이 세 백엔드는 run_cypher()가 no-op이므로
-        #     search_nodes() 로 대체한다 -- keyword/space 필터를 각 백엔드의
-        #     SQL WHERE / Cypher WHERE 로 LIMIT 이전에 푸시다운한다 (issue #86:
-        #     이전에는 export_nodes(limit=_BM25_NODE_LIMIT) 로 먼저 5만 건만
-        #     가져온 뒤 그 안에서만 Python 으로 키워드/space 를 걸러, 25만 건
-        #     코퍼스의 약 80% 가 검색에서 영구히 제외됐다 -- #54 의
-        #     limit-before-filter 결함과 같은 클래스, export_nodes/
-        #     count_exported_nodes 가 아니라 search_nodes 라는 별도 메서드인
-        #     이유는 export_nodes 가 pack 추출용 범용 벌크 export 이고 이
-        #     키워드 검색과는 무관한 용도이기 때문).
-        # NOTE: GraphStore Protocol(opencrab/stores/_graph_protocol.py)에는
-        # keyword_search/search_nodes 메서드가 없어 이 isinstance 분기를 아직
-        # 제거할 수 없다 (R5는 그 Protocol에 이미 있는 7개 메서드만 다뤘다) —
-        # Stage 8에서 정리 예정.
-        from opencrab.stores.kuzu_graph_store import KuzuGraphStore  # noqa: PLC0415
-        from opencrab.stores.local_graph_store import LocalGraphStore  # noqa: PLC0415
-        from opencrab.stores.pg_graph_store import PGGraphStore  # noqa: PLC0415
-        if isinstance(self._neo4j, (LocalGraphStore, KuzuGraphStore, PGGraphStore)):
-            rows = self._neo4j.search_nodes(
-                keyword, pack_ids=pack_ids, spaces=spaces, limit=limit,
-                **({"version": version} if version is not None else {}),
-            )
-            return [
-                {
-                    "node": row.get("props", {}),
-                    # ``node_type`` is the graph identity.  ``labels`` is
-                    # retained only for rows produced by a pre-issue80
-                    # compatibility implementation.
-                    "label": row.get("node_type") or (row.get("labels") or [""])[0],
-                }
-                for row in rows
-            ]
-
-        # --- Neo4j(Docker) 모드: 기존 Cypher 경로 유지
-        params: dict[str, Any] = {
-            "kw": keyword.lower(),
-            "limit": limit,
-            "pack_ids": list(pack_ids),
-        }
-        if spaces:
-            params["spaces"] = spaces
-        cypher = _neo4j_keyword_cypher(with_spaces=bool(spaces))
-        try:
-            rows = self._neo4j.run_cypher(cypher, params)
-            return [
-                {"node": dict(r.get("props") or {}), "label": r.get("label")}
-                for r in rows
-            ]
-        except Exception as exc:
-            logger.warning("Keyword search error: %s", exc)
-            return []
+        # The store applies the keyword and space filters in its SQL WHERE ahead
+        # of LIMIT (issue #86). Reading a capped export page and filtering it in
+        # Python would hide every match past the cap.
+        rows = self._neo4j.search_nodes(
+            keyword, pack_ids=pack_ids, spaces=spaces, limit=limit,
+            **({"version": version} if version is not None else {}),
+        )
+        return [
+            {
+                "node": row.get("props", {}),
+                # ``node_type`` is the graph identity.  ``labels`` is
+                # retained only for rows produced by a pre-issue80
+                # compatibility implementation.
+                "label": row.get("node_type") or (row.get("labels") or [""])[0],
+            }
+            for row in rows
+        ]

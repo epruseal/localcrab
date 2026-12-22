@@ -4,8 +4,8 @@
 지원 단일 SQLite의 공개 삭제는 DB 안에서 원자 완료하므로 이 외부 저널을 만들지 않는다. 중간에 죽으면 일부 축만 지워진 채 남는데, 이 모듈이 그 상태를
 기록하고 다음 실행이 읽어 판단하게 한다.
 
-**계약은 명시-확인 전용이다(리드 재정, opencrab-dump #61 rename 저널과 동형의 원자적
-교체 방식).** 자동 재개는 없다.
+**계약은 명시-확인 전용이다(리드 재정). 파일 교체는 원자적 rename 저널과 같은 방식이다.**
+자동 재개는 없다.
 
   1. 재실행이 기존 저널을 보면 **기본은 탐지·보고뿐**이다 — 스토어를 건드리지
      않고 `DeletePackJournalPending` 을 던진다(`opencrab.pack.load.delete_pack` 이
@@ -47,8 +47,7 @@ JOURNAL_AXES = ("node_twin_loop", "doc_node_extra_and_sources", "graph_nodes", "
 class DeletePackJournalCorrupt(Exception):  # noqa: N818 - public domain exception name
     """저널 파일이 있는데 읽을 수 없다(파싱 실패 또는 스키마 불일치).
 
-    "없음"으로 접으면 소유 증거가 사라진 채 재개가 열린다 — opencrab-dump #61
-    rename 저널의 `load_journal` 계약과 동형.
+    "없음"으로 접으면 소유 증거가 사라진 채 재개가 열린다.
     """
 
 
@@ -147,7 +146,7 @@ def save_journal(data_dir: str | os.PathLike[str], pack_name: str, payload: dict
 
 
 def _save_journal(data_dir: str | os.PathLike[str], pack_name: str, payload: dict[str, Any]) -> None:
-    """임시파일 + fsync + `os.replace` 로 원자적 교체(opencrab-dump #61 rename 저널과 동형).
+    """임시파일 + fsync + `os.replace` 로 원자적 교체(원자적 rename 저널과 같은 방식).
 
     쓰기 도중 죽어도(예: `os.replace` 직전) 기존 저널 파일은 그대로 남는다 —
     이전 값을 읽는 재실행이 "반쯤 쓰인" 내용을 절대 보지 않는다.

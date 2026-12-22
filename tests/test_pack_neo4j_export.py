@@ -7,17 +7,16 @@ from unittest.mock import patch
 import pytest
 
 from opencrab.pack import export_neo4j_opencrab_ingest
-from opencrab.pack.neo4j_export import _normalise_edge, _normalise_node
 
 
-class FakeNeo4jStore:
-    """Stands in for a real Neo4jStore — export_nodes_scoped()/
+class FakeGraphStore:
+    """Stands in for a graph store: export_nodes_scoped()/
     export_edges_scoped() are the GraphStoreExtended methods
     export_neo4j_opencrab_ingest() now calls directly (issue #147 §3.4(b):
     the plain export_nodes()/export_edges() pair's 3/5-way OR predicate is
     forgeable and is no longer used for authorization -- see
     opencrab/stores/_graph_protocol.py); this fake mirrors the ``_scoped``
-    methods' Cypher-native return shape rather than a run_cypher() call."""
+    methods' return shape."""
 
     available = True
 
@@ -57,7 +56,7 @@ class FakeNeo4jStore:
 def test_export_neo4j_opencrab_ingest_writes_nodes_edges_and_status(tmp_path) -> None:
     output = tmp_path / "neo4j" / "opencrab_ingest.jsonl"
     status = export_neo4j_opencrab_ingest(
-        FakeNeo4jStore(), output, pack_id="bench-pack", scope=frozenset({"bench-pack"}),
+        FakeGraphStore(), output, pack_id="bench-pack", scope=frozenset({"bench-pack"}),
     )
 
     assert status["nodes"] == 1
@@ -76,61 +75,8 @@ def test_export_neo4j_opencrab_ingest_requires_available_store(tmp_path) -> None
     class Unavailable:
         available = False
 
-    with pytest.raises(RuntimeError, match="Neo4j store is not available"):
+    with pytest.raises(RuntimeError, match="Graph store is not available"):
         export_neo4j_opencrab_ingest(Unavailable(), tmp_path / "out.jsonl", scope=frozenset())
-
-
-# --- preset= convenience: matches the equivalent individual-flag combination ---
-
-
-def test_normalise_node_lenient_preset_matches_bare_defaults():
-    row = {"props": {"id": "n1", "name": "Doc A"}, "labels": ["Document"]}
-    assert _normalise_node(row, preset="lenient") == _normalise_node(row)
-    assert _normalise_node(row, preset=None) == _normalise_node(row)
-
-
-def test_normalise_node_strict_preset_matches_strict_copy_flags():
-    row = {"props": {"id": "n1", "name": "Doc A"}, "labels": ["Document"]}
-    assert _normalise_node(row, preset="strict") == _normalise_node(row, strict=True, copy=True)
-
-
-def test_normalise_node_strict_preset_raises_on_missing_keys():
-    with pytest.raises(KeyError):
-        _normalise_node({}, preset="strict")
-
-
-def test_normalise_node_explicit_flag_overrides_preset():
-    row = {"props": {"id": "n1"}, "labels": ["Document"]}
-    props = row["props"]
-    out = _normalise_node(row, preset="strict", copy=False)
-    # copy=False explicitly wins over the strict preset's copy=True.
-    assert out["payload"]["properties"] is props
-
-
-def test_normalise_edge_strict_preset_matches_individual_flags():
-    erow = {
-        "source_props": {"id": "s1", "space": "concept"},
-        "target_props": {"id": "t1", "space": "policy"},
-        "rel_props": {"confidence": 0.9},
-        "relation": "CONSTRAINS",
-        "source_labels": ["Entity"],
-        "target_labels": ["Policy"],
-    }
-    assert _normalise_edge(erow, preset="strict") == _normalise_edge(
-        erow, strict=True, copy=True, rel_endpoint_fallback=True
-    )
-
-
-def test_normalise_edge_lenient_preset_matches_bare_defaults():
-    erow = {
-        "source_props": {"id": "s1"},
-        "target_props": {"id": "t1"},
-        "rel_props": {},
-        "relation": "R",
-        "source_labels": [],
-        "target_labels": [],
-    }
-    assert _normalise_edge(erow, preset="lenient") == _normalise_edge(erow)
 
 
 def test_requested_pack_outside_the_scope_exports_nothing(tmp_path) -> None:
@@ -145,7 +91,7 @@ def test_requested_pack_outside_the_scope_exports_nothing(tmp_path) -> None:
     """
     from opencrab.pack import export_neo4j_opencrab_ingest
 
-    store = FakeNeo4jStore()
+    store = FakeGraphStore()
     out = tmp_path / "ingest.jsonl"
 
     export_neo4j_opencrab_ingest(
@@ -153,7 +99,7 @@ def test_requested_pack_outside_the_scope_exports_nothing(tmp_path) -> None:
     )
 
     # The assertion is on what reached the store, not on the row count:
-    # FakeNeo4jStore returns canned rows regardless of its argument, which
+    # FakeGraphStore returns canned rows regardless of its argument, which
     # is exactly why the count cannot show whether the filter was applied.
     # A real store returns nothing for an empty list.
     assert store.calls, "the exporter did not call the store at all"
@@ -169,7 +115,7 @@ def test_neo4j_export_open_uses_lf_newline_argument(tmp_path) -> None:
         return real_open(*args, **kwargs)
 
     with patch.object(Path, "open", autospec=True, side_effect=_spy) as mock_open:
-        export_neo4j_opencrab_ingest(FakeNeo4jStore(), output, scope=frozenset())
+        export_neo4j_opencrab_ingest(FakeGraphStore(), output, scope=frozenset())
 
     assert any(
         call.args[:2] == (output, "w") and call.kwargs.get("newline") == "\n"
@@ -181,7 +127,7 @@ def test_requested_pack_inside_the_scope_exports_it(tmp_path) -> None:
     """Positive control: the emptiness above is the intersection refusing."""
     from opencrab.pack import export_neo4j_opencrab_ingest
 
-    store = FakeNeo4jStore()
+    store = FakeGraphStore()
     out = tmp_path / "ingest.jsonl"
 
     status = export_neo4j_opencrab_ingest(

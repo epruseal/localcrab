@@ -810,7 +810,7 @@ def test_wt21_tools_refuse_a_single_root_with_version_tables(env):
         reject_single_root(str(env.d))
     with pytest.raises(RuntimeError):
         reject_unmanaged_single_file(str(env.path))
-    for script in ("migrate_sqlite_to_pg", "migrate_to_local", "backfill_space", "cleanup_openclaw_heartbeat_493",
+    for script in ("migrate_sqlite_to_pg", "backfill_space", "cleanup_openclaw_heartbeat_493",
                    "migrate_add_binary_quantization", "migrate_chroma_to_sqlite_vec", "repair_store_mismatch_499"):
         text = (REPO / "scripts" / f"{script}.py").read_text(encoding="utf-8")
         assert "reject_single_root" in text or "reject_unmanaged_single_file" in text, script

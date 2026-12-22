@@ -1545,8 +1545,7 @@ class TestExtract:
 class TestPackCommandWiring:
     """CLI 가 `opencrab.pack` 을 **올바른 인자로** 부르는지.
 
-    이 두 커맨드가 `opencrab.pack` 의 유일한 프로덕션 소비자인데(실측: cli.py 2곳 외에는
-    `scripts/export_pack_graph_from_neo4j.py` 뿐), 그 배선이 무검사였다.
+    이 두 커맨드의 배선이 무검사였다.
 
     export 표면 자체(`from opencrab.pack import ...`)는 pack 테스트들이 덮는다. 여기서
     닫는 것은 **CLI 배선**이다 — 옵션이 어느 파라미터로 가는지, 기본값이 무엇인지.

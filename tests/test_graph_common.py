@@ -269,9 +269,8 @@ class TestDecodeProperties:
 
 class TestNormalizeSpace:
     """Precedence (issue #118 codex review [2]): the explicit ``space_id``
-    ARGUMENT wins over a conflicting ``properties["space"]`` key -- matches
-    what neo4j_store.py's upsert_node already did, and is now shared by all
-    three backends via this one function (see its docstring)."""
+    ARGUMENT wins over a conflicting ``properties["space"]`` key. Both graph
+    backends share this one function (see its docstring)."""
 
     def test_truthy_space_id_wins_and_overwrites_props_space(self):
         props, space_id = _normalize_space({"space": "claim"}, "evidence")

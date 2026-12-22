@@ -142,27 +142,15 @@ def assert_public_unavailable(item: dict[str, Any], cell: str) -> None:
 
 # ---- #516 ledger-gap helpers (appended to tests/_issue516_flow.py) ----
 
-def build_stack(tmp_path: Any, pack: str, backend: str, document: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Real query stack over one doc-store backend: local JSON, local SQL or a mocked Mongo collection."""
+def build_stack(tmp_path: Any, pack: str) -> dict[str, Any]:
+    """Real query stack over the SQLite document store."""
     from opencrab.ontology.query import HybridQuery
     from opencrab.stores.local_graph_store import LocalGraphStore
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
     from tests._vec_helpers import build_vector_store
     from tests.test_mcp_pack_aware import _real_sql_with_owned_pack, _stub_context
 
-    harness = None
-    if backend == "local":
-        from opencrab.stores.local_doc_store import LocalDocStore
-
-        docs = LocalDocStore(str(tmp_path / "local"))
-    elif backend == "sql":
-        from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-
-        docs = LocalSQLDocStore(str(tmp_path / "doc.db"))
-    else:
-        from tests.test_mongo_unit import _CasHarness
-
-        harness = _CasHarness(document)
-        docs = harness.store
+    docs = LocalSQLDocStore(str(tmp_path / "doc.db"))
     vec = build_vector_store("sqlite-vec", tmp_path)
     graph = LocalGraphStore(str(tmp_path / "graph.db"))
     sql = _real_sql_with_owned_pack(pack)
@@ -173,16 +161,14 @@ def build_stack(tmp_path: Any, pack: str, backend: str, document: dict[str, Any]
     ctx["mongo"] = docs
     return {
         "vec": vec, "docs": docs, "graph": graph, "sql": sql, "hybrid": hybrid,
-        "ctx": ctx, "harness": harness, "backend": backend,
+        "ctx": ctx,
     }
 
 
 def close_stack(stack: dict[str, Any]) -> None:
     stack["vec"].close()
     stack["graph"].close()
-    close = getattr(stack["docs"], "close", None)
-    if stack["backend"] != "mongo" and callable(close):
-        close()
+    stack["docs"].close()
     stack["sql"]._engine.dispose()
 
 

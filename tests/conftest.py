@@ -111,25 +111,25 @@ def src_dir(tmp_path):
 
 
 @pytest.fixture
-def fast_mongo_timeout(monkeypatch):
-    """``pymongo.MongoClient``를 패치해 도달 불가능한 호스트에 대한
-    서버 선택 타임아웃을 짧게(100ms) 강제한다.
+def unavailable_graph(tmp_path):
+    """A graph store that answers ``available=False``, as after a failed open."""
+    from opencrab.stores.local_graph_store import LocalGraphStore
 
-    프로덕션 코드(mongo_store.py)는 그대로 ``serverSelectionTimeoutMS=5000``
-    으로 호출하지만, 테스트에서는 이 값을 덮어써서 "연결 불가" 동작 자체
-    (store.available=False 등)는 동일하게 재현하면서 실제 대기 시간만
-    줄인다. invalid-host 테스트가 매번 5초씩 실제로 기다리는 것이 스위트
-    성능의 지배적 병목이었다.
-    """
-    import pymongo
+    store = LocalGraphStore(str(tmp_path / "unavailable-graph.db"))
+    store._available = False
+    yield store
+    store.close()
 
-    real_client = pymongo.MongoClient
 
-    def _fast_client(uri, **kwargs):
-        kwargs["serverSelectionTimeoutMS"] = 100
-        return real_client(uri, **kwargs)
+@pytest.fixture
+def unavailable_docs(tmp_path):
+    """A document store that answers ``available=False``, as after a failed open."""
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
-    monkeypatch.setattr(pymongo, "MongoClient", _fast_client)
+    store = LocalSQLDocStore(str(tmp_path / "unavailable-docs.db"))
+    store._available = False
+    yield store
+    store.close()
 
 
 @pytest.fixture

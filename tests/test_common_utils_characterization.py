@@ -178,7 +178,7 @@ def test_dedupe_mark_seen_writes_aware_timestamps(tmp_path):
 
 
 # ===========================================================================
-# 2. file_sha256 family (5 implementations)
+# 2. file_sha256 family (4 implementations)
 # ===========================================================================
 
 # Golden digests for known content (verified against hashlib directly).
@@ -190,15 +190,15 @@ _SHA256_BIG = "87fdbc9d8a44bce194d4cc22e90e6c21dd71179b6ecd0ac1c2af0b34b85e2e18"
 
 
 def _file_sha256_impls():
-    """Return {label: callable(Path) -> str} for all 5 implementations.
+    """Return {label: callable(Path) -> str} for all 4 implementations.
 
-    Three live in importable packages; two live in scripts/ which is not a
-    package, so they are loaded by file path (with a stubbed pyarrow for the
+    Three live in importable packages; one lives in scripts/ which is not a
+    package, so it is loaded by file path (with a stubbed pyarrow for the
     nemotron builder which imports pyarrow.parquet at module load).
     """
     # media/pack now delegate to the shared ``file_sha256`` (re-exported into
-    # each module namespace via import). The two scripts/ impls still ship their
-    # own ``sha256_file`` (consolidated later, in the structural phase).
+    # each module namespace via import). The scripts/ impl still ships its
+    # own ``sha256_file``.
     from opencrab.media.image_context import file_sha256 as image_sha
     from opencrab.media.ocr import file_sha256 as ocr_sha
     from opencrab.pack.assembler import file_sha256 as assembler_sha
@@ -208,13 +208,6 @@ def _file_sha256_impls():
         "ocr._sha256": ocr_sha,
         "assembler._sha256": assembler_sha,
     }
-
-    # export_pack_graph_from_neo4j.sha256_file — needs the `neo4j` package,
-    # which is installed in this environment, so it loads directly.
-    export_mod = _load_module_from_path(
-        "_char_export_pack", SCRIPTS_DIR / "export_pack_graph_from_neo4j.py"
-    )
-    impls["export_pack_graph.sha256_file"] = export_mod.sha256_file
 
     # build_nemotron_personas_korea_pack.sha256_file — imports pyarrow.parquet
     # at module scope, which is not installed; stub it so the module loads.
@@ -243,12 +236,11 @@ def sha256_impls():
     return _file_sha256_impls()
 
 
-def test_file_sha256_has_five_implementations(sha256_impls):
+def test_file_sha256_has_four_implementations(sha256_impls):
     assert set(sha256_impls) == {
         "image_context._sha256",
         "ocr._sha256",
         "assembler._sha256",
-        "export_pack_graph.sha256_file",
         "build_nemotron.sha256_file",
     }
 
@@ -282,7 +274,7 @@ def test_file_sha256_binary_all_bytes(tmp_path, sha256_impls):
 
 
 def test_file_sha256_all_impls_agree(tmp_path, sha256_impls):
-    """The five implementations are byte-for-byte equivalent on arbitrary data."""
+    """The four implementations are byte-for-byte equivalent on arbitrary data."""
     p = tmp_path / "mixed.dat"
     p.write_bytes(b"\x00\x01mixed \xed\x95\x9c\xea\xb8\x80 content" * 1000)
     results = {label: fn(p) for label, fn in sha256_impls.items()}
@@ -374,25 +366,6 @@ def test_neo4j_export_sha_id_golden():
     assert prefix == "x"
     assert len(hexpart) == 16
     assert re.fullmatch(r"[0-9a-f]{16}", hexpart)
-
-
-def test_export_script_sha_id_matches_neo4j_export():
-    """scripts/export_pack_graph_from_neo4j.sha_id is equivalent to the
-    package _sha_id (same SHA256[:16], "prefix:digest", sorted-JSON)."""
-    from opencrab.pack.neo4j_export import _sha_id
-
-    export_mod = _load_module_from_path(
-        "_char_export_pack2", SCRIPTS_DIR / "export_pack_graph_from_neo4j.py"
-    )
-    for prefix, value in [
-        ("neo4j-node", {"id": "x", "name": "한글"}),
-        ("neo4j-edge", {"a": [1, 2, 3]}),
-        ("p", "hello"),
-        ("p", ""),
-    ]:
-        assert export_mod.sha_id(prefix, value) == _sha_id(prefix, value)
-    # Concrete golden, mirroring neo4j_export.
-    assert export_mod.sha_id("neo4j-node", {"id": "x", "name": "한글"}) == "neo4j-node:2fed141e36c8429b"
 
 
 def test_obsidian_sha_id_now_canonical_form():
@@ -574,21 +547,17 @@ def test_l2_normalize_both_impls_agree():
 
 
 # ===========================================================================
-# 6. parse_props / _parse (2 implementations)
+# 6. parse_props
 # ===========================================================================
 
 
 def _parse_impls():
     """Return {label: callable(str|None) -> dict}.
 
-    After the common-util extraction both graph stores delegate to the shared
-    ``parse_props`` (re-exported into each module namespace via import:
-    kuzu keeps the ``_parse`` alias, local imports ``parse_props``). Golden
-    values below are unchanged."""
-    from opencrab.stores.kuzu_graph_store import _parse as kuzu_parse
+    The graph store re-exports the shared ``parse_props``."""
     from opencrab.stores.local_graph_store import parse_props as local_parse
 
-    return {"local._parse_props": local_parse, "kuzu._parse": kuzu_parse}
+    return {"local._parse_props": local_parse}
 
 
 @pytest.fixture(scope="module")
@@ -619,24 +588,6 @@ def test_parse_props_non_dict_json_returns_empty(parse_impls):
 def test_parse_props_broken_json_returns_empty(parse_impls):
     for label, fn in parse_impls.items():
         assert fn("{not json") == {}, label
-
-
-def test_parse_props_both_impls_agree(parse_impls):
-    local = parse_impls["local._parse_props"]
-    kuzu = parse_impls["kuzu._parse"]
-    cases = [
-        '{"a": 1, "b": "한글"}',
-        None,
-        "",
-        "[1,2,3]",
-        "42",
-        '"hi"',
-        "{not json",
-        "null",
-        '{"nested": {"x": [1, 2]}}',
-    ]
-    for raw in cases:
-        assert local(raw) == kuzu(raw), raw
 
 
 # ===========================================================================

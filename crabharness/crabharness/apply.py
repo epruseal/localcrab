@@ -270,8 +270,8 @@ def apply_promotion_package(
 
             billing_status["billed_node_count"] = nodes_written
             if nodes_written > 0:
-                # issue #105: billing gets its own SQLite file in local/kuzu mode
-                # (no-op passthrough to `sql` in pg/docker) -- see
+                # issue #105: billing gets its own SQLite file in local mode
+                # (no-op passthrough to `sql` in pg) -- see
                 # make_billing_sql_store's docstring.
                 billing_result = BillingHooks(make_billing_sql_store(settings, sql)).on_harness_apply(
                     tenant_id, subject_id, package.package_id, nodes_written

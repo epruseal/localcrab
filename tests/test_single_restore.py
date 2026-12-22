@@ -476,7 +476,7 @@ def test_t30_restore_leaves_everything_else_alone(tmp_path, monkeypatch):
     """T30: 두 파일과 곁파일 밖의 root 내용(데이터 디렉터리, 대장, manifest, 표식)은 그대로다."""
     built, settings = _world(tmp_path, monkeypatch)
     root = built.root
-    for rel in ("openclaw-conversations/automation/state.json", "packs/p/a.txt", "datasets/d/b.txt"):
+    for rel in ("conversations/automation/state.json", "packs/p/a.txt", "datasets/d/b.txt"):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text("x:" + rel)
     set_dir = _make_set(built, tmp_path)
