@@ -154,6 +154,21 @@ def env(request, tmp_path, monkeypatch):
     built.close()
 
 
+def _assert_not_continued(tool: str, result: dict) -> None:
+    """The outcome of a request that must leave the pack ``p939`` alone.
+
+    A check that only looks for "no success" is too weak: the write gate and the
+    single file also refuse these writes, but then the caller gets an error that
+    repeats for each new request.
+    """
+    if tool == "pack_ingest":
+        assert result == {"error": "pack not found; use pack_create first", "pack_id": "p939"}
+    else:
+        assert result["pack_id"].startswith("p939-"), result
+        assert "resumed" not in result and "registry_status" not in result, result
+        assert result["status"] == "ok", result
+
+
 def _assert_not_readable(env: Env, pack_id: str) -> None:
     assert pack_id not in readable_pack_ids(env.sql, ALICE)
     listed = env.call("content_pack_list", {})
@@ -406,8 +421,7 @@ class TestWhichPackARetryContinues:
         else:
             begin_pack_creation(env.sql, ALICE.user_id, "p939", "Pack 939", "", forked_from="src939")
         before = get_pack(env.sql, "p939")
-        result = env.call(tool, {**arguments, "edges": []})
-        assert result.get("pack_id") != "p939" or "error" in result
+        _assert_not_continued(tool, env.call(tool, {**arguments, "edges": []}))
         assert get_pack(env.sql, "p939") == before
 
     @pytest.mark.parametrize("change", [
@@ -759,14 +773,19 @@ class TestSupportedSingleFile:
         assert env.graph.count_exported_nodes_scoped(["p939"]) == len(NODES) + 2
 
     def test_a_pending_deletion_is_not_continued(self, supported, tool, arguments):
+        """A delete record can stay pending without a journal file. The single file
+        refuses each write into that pack, so to continue it could never succeed."""
         env = supported
-        self._interrupt(env, tool, arguments)
+        # Interrupted before the first item: the request can then complete in a new pack.
+        with pytest.raises(ProcessDied):
+            _dispatch(env, tool, arguments, die_at="e939-0")
+        env.reopen()
+        assert get_pack(env.sql, "p939")["status"] == "creating"
         env.conn.execute(
             "INSERT INTO pack_delete_operations (operation_id, pack_id, incarnation, state) "
             "SELECT 'op939', pack_id, incarnation, 'pending' FROM packs WHERE pack_id='p939'")
         env.conn.commit()
-        result = _dispatch(env, tool, arguments)
-        assert "resumed" not in result
+        _assert_not_continued(tool, _dispatch(env, tool, {**arguments, "edges": []}))
         assert get_pack(env.sql, "p939")["status"] == "creating"
 
     def test_the_owner_side_delete_removes_it(self, supported, tool, arguments):
