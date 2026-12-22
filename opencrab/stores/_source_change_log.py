@@ -17,7 +17,10 @@ FTS5의 그림자 표에는 트리거를 두지 않는다. 방어 모드(``SQLIT
 코드가 새 트리거를 거부하므로, 받아들이는 코드를 먼저 배포한다.
 
 FTS 표만 고치는 SQL은 기록되지 않는다. 그래서 위치에 FTS5의 레코드를 함께 두고(``Position``), 고친 지도의
-행 수와 토큰 합을 FTS5의 값과 맞춰 본다(``_source_fts_rank``).
+행 수와 토큰 합을 FTS5의 값과 맞춰 본다(``_source_fts_rank``). ``rebuild`` 명령은 그 레코드를 처음 값으로
+되돌리므로 앞의 값과 같아질 수 있다. 이 명령은 ``%_data`` 표도 통째로 비운다. 그래서 FTS5가 쓰지 않는 id의
+표지 행을 그 표에 둔다(``_fts_rowid_guard``의 인증과 같은 성질). 표지가 없으면 기록을 쓰지 않고, 다음 원문
+저장이 표와 표지를 다시 만든다. 그때 ``schema_version``이 바뀌므로 ``rebuild`` 앞의 지도는 쓰이지 않는다.
 """
 
 from __future__ import annotations
@@ -57,14 +60,16 @@ TRIGGERS: dict[str, str] = {
 
 _DEFINITIONS = {("table", TABLE, TABLE_DDL), *(("trigger", name, sql) for name, sql in TRIGGERS.items())}
 _NAMES = ", ".join(f"'{name}'" for name in (TABLE, *TRIGGERS))
+# ``_fts_rowid_guard``의 두 id 다음 값이다. FTS5가 쓰는 id는 1, 10과 1 << 37 이상이다.
+_MARK_ID = (1 << 20) + 2
 
 
 class Position(NamedTuple):
     """한 스냅숏에서 읽은 기록의 끝. 같은 값이면 원문과 FTS 행이 같다.
 
     트리거를 지웠다 되살리는 동안의 쓰기는 기록되지 않는다. 그 일은 ``schema_version``을 올린다. ``fts``는
-    FTS5의 평균 레코드(id 1)와 구조 레코드(id 10)다. FTS5를 거친 모든 쓰기가 구조 레코드를 바꾸므로 원문을
-    거치지 않은 FTS 쓰기도 드러난다. 그림자 표를 직접 고치는 SQL은 드러나지 않는다.
+    FTS5의 평균 레코드(id 1)와 구조 레코드(id 10)다. 토큰이 있는 행의 쓰기는 구조 레코드를 바꾸므로 원문을
+    거치지 않은 FTS 쓰기도 드러난다. 토큰이 없는 행의 수정과 그림자 표를 직접 고치는 SQL은 드러나지 않는다.
     """
 
     schema_version: int
@@ -74,11 +79,12 @@ class Position(NamedTuple):
 
 
 def installed(conn: sqlite3.Connection) -> bool:
-    """표와 트리거의 정의가 정확히 같고 표에 다른 트리거가 없는지."""
+    """표와 트리거의 정의가 정확히 같고 표에 다른 트리거가 없으며 표지가 남아 있는지."""
     return {tuple(row) for row in conn.execute(
         f"SELECT type, name, sql FROM main.sqlite_master WHERE name IN ({_NAMES}) "
         f"OR (type = 'trigger' AND tbl_name = '{TABLE}' COLLATE NOCASE)"
-    )} == _DEFINITIONS
+    )} == _DEFINITIONS and conn.execute(
+        f"SELECT 1 FROM main.{FTS}_data WHERE id = ?", (_MARK_ID,)).fetchone() is not None
 
 
 def position(conn: sqlite3.Connection) -> Position | None:
@@ -108,7 +114,7 @@ def covers(conn: sqlite3.Connection, old: Position, now: Position) -> bool:
 
 
 def install(conn: sqlite3.Connection, certified: tuple[str, ...] = ()) -> None:
-    """열린 쓰기 트랜잭션에서 표와 트리거를 새로 만든다. 옛 행을 채우지 않으므로 저장소 크기와 무관하다.
+    """열린 쓰기 트랜잭션에서 표, 트리거와 표지를 새로 만든다. 옛 행을 채우지 않으므로 저장소 크기와 무관하다.
 
     첫 행은 위치의 바탕이다. 실패하면 저장점까지 되돌리고 예외를 올린다.
 
@@ -127,6 +133,7 @@ def install(conn: sqlite3.Connection, certified: tuple[str, ...] = ()) -> None:
         for sql in TRIGGERS.values():
             conn.execute(sql)
         conn.execute(f"INSERT INTO main.{TABLE}(tag) VALUES (random())")
+        conn.execute(f"REPLACE INTO main.{FTS}_data(id, block) VALUES (?, x'')", (_MARK_ID,))
         for certificate in held:
             if certificate is not None:
                 _rowid_guard.save(conn, certificate)

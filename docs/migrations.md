@@ -400,10 +400,11 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 
 - 만들지 못하면 `source change log not built` 경고를 남긴다. 원래 저장은 이어지고, 같은 저장소 객체는 다시 시도하지 않는다. 입출력 오류처럼 SQLite가 트랜잭션 전체를 되돌리는 실패에서는 그 저장도 실패로 보고된다.
 - 트리거는 `doc_sources`에만 있다. FTS5의 그림자 표에 트리거가 있으면 방어 모드의 연결이 DB 전체를 읽지 못한다. `sqlite3` 명령줄 도구는 방어 모드가 기본이다.
+- FTS5의 `rebuild` 명령은 기록의 표지를 지운다. 다음 원문 저장이 기록을 다시 만들고, 그때까지는 커밋마다 지도를 새로 만든다.
 - 표는 최근 16384행만 남긴다. 파일 크기는 더 늘지 않는다.
 - 표를 만들면 `schema_version`이 바뀌지만, 그때 유효한 FTS rowid 보호의 인증(#918)은 같은 트랜잭션에서 이어 적는다. 그래서 배포 뒤 첫 쓰기가 FTS 색인 전체를 다시 읽지 않는다. 아래 문장으로 기록을 지우는 일은 인증을 무효로 만든다. 그 뒤의 첫 노드 쓰기와 첫 원문 쓰기는 한 번씩 색인 전체를 읽는다. 시점과 규모를 재는 방법은 [13절](#13-엣지-팩-색인과-옛-코드로-되돌리기)과 같다.
 - 표만 지우면 트리거가 남아 원문의 삭제, 팩 이동과 직접 수정이 `no such table`로 실패한다. 다음 원문 저장이 표와 트리거를 다시 만들면 풀린다. 지울 때는 아래 문장을 모두 쓴다.
-- 다섯 파일 배치의 대화 기록 정리 도구([openclaw-heartbeat-cleanup.md](openclaw-heartbeat-cleanup.md))는 트리거가 있는 DB를 거부한다. 쓰기 프로세스를 멈추고 아래 문장으로 기록을 지운 뒤 돌린다. 다음 원문 저장이 다시 만든다.
+- 다섯 파일 배치의 대화 기록 정리 도구([openclaw-heartbeat-cleanup.md](openclaw-heartbeat-cleanup.md))는 트리거가 있는 DB를 거부한다. 쓰기 프로세스를 멈추고 아래 문장으로 기록을 지운 뒤 돌린다. 노드 BM25 색인처럼 다른 트리거가 있으면 그것도 지워야 한다. 다음 원문 저장이 기록을 다시 만든다.
 
 단일 SQLite의 쓰기 검사는 모르는 트리거가 있는 저장소의 쓰기를 거부한다. 그래서 기록을 받아들이는 판정이 만드는 코드보다 먼저 들어갔다.
 
@@ -422,7 +423,7 @@ grep -n "def _ensure_source_change_log" <체크아웃 경로>/opencrab/stores/lo
 - 받아들이는 코드로 되돌리기: 할 일이 없다. 트리거가 계속 적으므로 다시 올려도 이어진다.
 - 옛 코드로 되돌리기: 저장소를 여는 프로세스를 모두 멈추고, 옛 코드를 시작하기 전에 기록을 지운다. 만드는 코드가 하나라도 남아 있으면 다음 원문 저장이 다시 만든다. 기록이 든 백업을 복원해 옛 코드로 여는 경우도 같다. 다섯 파일 배치는 지우지 않아도 옛 코드가 쓴다.
 
-단일 SQLite는 `SINGLE_SQLITE_FILE`, 다섯 파일 배치는 데이터 디렉터리의 `doc_store.db`에서 실행한다. 표보다 트리거를 먼저 지운다. 원문과 색인은 바뀌지 않는다.
+단일 SQLite는 `SINGLE_SQLITE_FILE`, 다섯 파일 배치는 데이터 디렉터리의 `doc_store.db`에서 실행한다. 표보다 트리거를 먼저 지운다. 원문과 색인은 바뀌지 않는다. `doc_sources_fts_data`에 남는 빈 표지 행 하나는 FTS5와 옛 코드가 읽지 않는다.
 
 ```sql
 BEGIN IMMEDIATE;
@@ -433,7 +434,7 @@ DROP TABLE IF EXISTS doc_source_changes;
 COMMIT;
 ```
 
-검증: 아래 문장의 결과가 0이고, 옛 코드로 서비스를 시작한 뒤 원문 저장이 성공하는지 확인한다. 재현 명령: `pytest tests/test_issue955_fts_row_map.py tests/test_issue955_source_change_log.py -k "creat or drop or guarded or old or removal"`.
+검증: 아래 문장의 결과가 0이고, 옛 코드로 서비스를 시작한 뒤 원문 저장이 성공하는지 확인한다. 재현 명령: `pytest tests/test_issue955_fts_row_map.py tests/test_issue955_source_change_log.py -k "creat or drop or guarded or old or removal"`, 실제 옛 코드는 `pytest tests/test_versions_admin.py -k old_code`.
 
 ```sql
 SELECT count(*) FROM sqlite_master WHERE name LIKE 'doc_source_changes%';

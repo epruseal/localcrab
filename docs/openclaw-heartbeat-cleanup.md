@@ -73,7 +73,7 @@ manifest의 `protected`는 비후보 행 전체가 아니라 섹션별 (행 수,
 
 `protected`의 `nodes`(Claim 항목), `evidence`(영향 Claim을 지지하는 비후보 Evidence 항목), `registry_nodes`(claim 공간 Claim), `evidence_ids`(동결한 비후보 Evidence id)는 Claim 판정과 인라인 검사의 입력이다. `evidence`는 manifest 본문이 아니라 run directory의 `evidence.jsonl`에 줄 단위로 두고 manifest에는 파일 이름, 항목 수, 전체 sha256만 적는다. apply는 줄마다 길이와 sha256을 고정해 다시 읽을 때 대조한다. 후보 레코드도 `candidates.jsonl`에서 같은 방식으로 읽는다.
 
-apply는 네 DB마다 쓰기 연결을 유지하고 그 연결의 `PRAGMA data_version`으로 이 도구 밖의 commit을 감시한다. 가정: 네 DB에 쓰는 다른 주체는 SQLite 연결이다. 파일을 통째로 교체하면 감시가 보지 못한다. 변화가 없으면 후보 밖 상태가 상수이므로 후보 전체 대상 검사(보호 대조, Claim support, registry 보호 대조)는 첫 후보에서만 실행하고 결과를 재사용한다. 각 쓰기 트랜잭션은 `BEGIN IMMEDIATE` 직후 네 DB의 값을 다시 확인한다. 변화가 보이면 rollback하고, trigger를 다시 확인하고, 후보 전체 R/D/S를 확인하고, 위치 색인(FTS rowid와 registry 행 id)을 다시 만든 뒤 트랜잭션을 다시 시작한다. 전체 보호 digest 대조는 변화가 보인 축의 끝과 모든 후보 처리 뒤에 실행한다. apply는 DB에 trigger가 있으면 쓰기 전에 거부한다. 원문 변경 기록(#955)의 trigger도 같다. 지우는 문장은 [이관 문서 14절](migrations.md#14-원문-변경-기록과-옛-코드로-되돌리기)에 있다.
+apply는 네 DB마다 쓰기 연결을 유지하고 그 연결의 `PRAGMA data_version`으로 이 도구 밖의 commit을 감시한다. 가정: 네 DB에 쓰는 다른 주체는 SQLite 연결이다. 파일을 통째로 교체하면 감시가 보지 못한다. 변화가 없으면 후보 밖 상태가 상수이므로 후보 전체 대상 검사(보호 대조, Claim support, registry 보호 대조)는 첫 후보에서만 실행하고 결과를 재사용한다. 각 쓰기 트랜잭션은 `BEGIN IMMEDIATE` 직후 네 DB의 값을 다시 확인한다. 변화가 보이면 rollback하고, trigger를 다시 확인하고, 후보 전체 R/D/S를 확인하고, 위치 색인(FTS rowid와 registry 행 id)을 다시 만든 뒤 트랜잭션을 다시 시작한다. 전체 보호 digest 대조는 변화가 보인 축의 끝과 모든 후보 처리 뒤에 실행한다. apply는 DB에 trigger가 있으면 쓰기 전에 거부한다. 원문 변경 기록(#955)과 노드 BM25 색인의 trigger도 같다. 원문 변경 기록을 지우는 문장은 [이관 문서 14절](migrations.md#14-원문-변경-기록과-옛-코드로-되돌리기)에 있다.
 
 FTS 조회와 삭제는 `rowid`로 한다. 삭제는 같은 트랜잭션에서 읽은 `source_id`와 `text`를 조건에 다시 넣고 rowcount를 확인한다. vector 신원은 vec0 PK 열 `node_id`이다. metadata에 `node_id` 키가 있으면 후보 id와 같아야 하고 없으면 PK로 대신한다.
 

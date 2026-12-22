@@ -128,8 +128,9 @@ def _counts(store) -> tuple[int, int]:
 
 
 # 원문을 거치지 않으므로 기록에 남지 않는 쓰기. 혼자 돌면 위치의 FTS 레코드가 드러낸다. 보통 쓰기와 섞이면
-# 행 수나 토큰 합이 달라질 때만 드러난다(문서의 한계).
-FTS_ONLY = {"orphan", "duplicate", "orphan sweep", "optimize", "rebuild"}
+# 행 수나 토큰 합이 달라질 때만 드러난다(문서의 한계). ``rebuild``는 표지를 지우므로 언제나 드러난다.
+REBUILD = "INSERT INTO doc_sources_fts(doc_sources_fts) VALUES ('rebuild')"
+FTS_ONLY = {"orphan", "duplicate", "orphan sweep", "optimize"}
 
 
 def _mixed_writes(rng: random.Random, store, other, path):
@@ -186,7 +187,7 @@ def _mixed_writes(rng: random.Random, store, other, path):
                              "WHERE c0 LIKE ?)", pack + "2%"),
                             ("DELETE FROM doc_sources WHERE source_id LIKE ?", pack + "2%"))),
         ("optimize", raw(("INSERT INTO doc_sources_fts(doc_sources_fts) VALUES ('optimize')",))),
-        ("rebuild", raw(("INSERT INTO doc_sources_fts(doc_sources_fts) VALUES ('rebuild')",))),
+        ("rebuild", raw((REBUILD,))),
         ("rollback", undone),
         ("savepoint", partly_undone),
     ])
@@ -236,23 +237,18 @@ def test_unrelated_commits_reuse_the_map_and_the_scope_rows(store, path):
     assert _counts(store) == (1, 0)
 
 
-def test_a_large_rowid_of_another_table_does_not_force_a_build(store, path):
-    """메타데이터만 바꾸는 저장은 같은 연결이 다른 표에 큰 rowid를 넣은 뒤에도 기록을 끊지 않는다."""
-    conn = store._conn
-    conn.execute("CREATE TABLE other(id INTEGER PRIMARY KEY)")
-    _fill(store, 20)
+def test_packs_that_no_row_has_leave_the_map(store, path):
+    """지도에 남는 팩 이름은 행이 있는 팩뿐이다. 팩을 계속 바꾸어도 지도가 커지지 않는다."""
+    _fill(store, 3)
+    store.upsert_source("orphan", "alpha", {"pack_id": "gone"})
+    with _raw(path) as conn:
+        conn.execute("DELETE FROM doc_sources WHERE source_id = 'orphan'")
+    for i in range(5):
+        store.upsert_source("p0", "alpha", {"pack_id": f"pack{i}"})
+        assert [h["source_id"] for h in store.keyword_search("alpha", pack_ids=[f"pack{i}"])] == ["p0"]
+        assert set(store._fts_scope_cache._map.rows.packs) == {b"p", f"pack{i}".encode()}
+    assert _counts(store) == (1, 4)
     _agree(store, path)
-    known = store._fts_scope_cache._map.token
-    for i, write in enumerate((
-        lambda: conn.execute("UPDATE doc_sources SET metadata = '{\"pack_id\": \"q\"}' WHERE source_id = 'p3'"),
-        lambda: store.upsert_source("p4", "alpha ghost", {"pack_id": "q"}),
-    )):
-        conn.execute("INSERT INTO other VALUES (?)", (changes.KEPT * 100 + i,))
-        write()
-        conn.commit()
-        assert changes.covers(conn, known, changes.position(conn))
-        _agree(store, path)
-        assert _counts(store) == (1, i + 1)
 
 
 def test_a_real_pack_move_repairs_the_map(env):  # noqa: F811
@@ -436,6 +432,44 @@ def test_an_unusable_log_builds_the_map_again(store, path, change, monkeypatch):
     assert _counts(store) == (2, 1)
 
 
+def _refill(conn):
+    """색인을 비우고 원문에서 다시 채운다. 행마다 rowid가 바뀐다."""
+    conn.execute("DELETE FROM doc_sources_fts")
+    conn.execute("INSERT INTO doc_sources_fts(source_id, text) SELECT source_id, text FROM doc_sources "
+                 "ORDER BY source_id DESC")
+    conn.execute(REBUILD)
+
+
+def _renumber(conn):
+    conn.execute("UPDATE doc_sources_fts SET rowid = 900 WHERE source_id = 'p3'")
+    conn.execute(REBUILD)
+
+
+@pytest.mark.parametrize("change", [_refill, _renumber])
+def test_a_rebuild_of_the_index_is_never_missed(store, path, change):
+    """``rebuild``는 FTS5의 레코드를 처음 값으로 되돌린다. 그래서 그 값이 앞선 ``rebuild`` 뒤와 같을 수 있다."""
+    _fill(store, 20)
+    with _raw(path) as conn:
+        conn.execute(REBUILD)
+        assert not changes.installed(conn)
+        changes.install(conn)  # FTS5의 레코드는 ``rebuild`` 직후의 값 그대로다.
+    records = "SELECT id, block FROM doc_sources_fts_data WHERE id IN (1, 10) ORDER BY id"
+    before = store._conn.execute(records).fetchall()
+    _agree(store, path)
+    with _raw(path) as conn:
+        change(conn)
+    assert [tuple(r) for r in store._conn.execute(records)] == [tuple(r) for r in before]
+    assert not changes.installed(store._conn)
+    _agree(store, path)
+    # 다음 원문 저장이 기록을 다시 만들고, 그 뒤는 다시 고쳐 쓴다.
+    store.upsert_source("p4", "alpha ghost", {"pack_id": "q"})
+    assert changes.installed(store._conn)
+    _agree(store, path)
+    store.upsert_source("p5", "alpha ghost", {"pack_id": "q"})
+    _agree(store, path)
+    assert _counts(store) == (3, 1)
+
+
 def _drop_one(conn):
     conn.execute(f"DROP TRIGGER {changes.TABLE}_au")
 
@@ -574,14 +608,20 @@ def test_a_failed_creation_keeps_the_write(store, path, monkeypatch, caplog):
 
 
 @pytest.mark.skipif(not hasattr(sqlite3.Connection, "setconfig"), reason="needs Python 3.12")
-def test_a_defensive_connection_creates_and_uses_the_log(store, path):
+def test_a_defensive_connection_uses_the_log_but_cannot_create_it(store, path, caplog):
+    """방어 모드는 그림자 표의 직접 쓰기를 막으므로 표지를 둘 수 없다. 제품은 방어 모드로 쓰지 않는다."""
     store._conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
     store.upsert_source("a", "alpha", {"pack_id": "p"})
+    assert not changes.installed(store._conn)
+    assert len([r for r in caplog.records if "change log not built" in r.getMessage()]) == 1
+    other = _store(path)
+    other.upsert_source("b", "alpha", {"pack_id": "p"})
+    other.close()
     assert changes.installed(store._conn)
-    with contextlib.closing(sqlite3.connect(path)) as conn:
-        conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
-        assert conn.execute("SELECT count(*) FROM doc_sources").fetchone()[0] == 1
     _agree(store, path)
+    store.upsert_source("c", "alpha ghost", {"pack_id": "p"})
+    _agree(store, path)
+    assert _counts(store) == (1, 1)
 
 
 @pytest.mark.parametrize("options", [[], ["-cmd", ".dbconfig defensive on"]], ids=["default", "defensive"])

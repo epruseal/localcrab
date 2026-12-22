@@ -23,6 +23,7 @@ import math
 import re
 import sqlite3
 import threading
+from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
@@ -351,7 +352,8 @@ class _RowBuilder:
 
     def __init__(self, packs: dict[Any, int]) -> None:
         self.packs = packs
-        self._rows: list[tuple[int, int, int, bool, int]] = []
+        # Typed arrays keep the peak of a full build low: 33 bytes per row, no objects.
+        self._columns = tuple(array(code) for code in "qdqbq")
 
     def add(self, rowid: int, sid: bytes | None, pack: int | None, sz: bytes | None) -> None:
         """Add one content row. ``pack`` is ``None`` when the row has no source."""
@@ -359,17 +361,26 @@ class _RowBuilder:
             if pack is None:
                 return  # The averages record does not count this row either.
             raise RuntimeError("source FTS docsize row missing")
-        self._rows.append((rowid, size_total(sz), -1 if pack is None else pack,
-                           sid is not None and sid.startswith(_REVISION_BYTES), _source_hash(sid)))
+        for column, value in zip(self._columns, (
+                rowid, size_total(sz), -1 if pack is None else pack,
+                sid is not None and sid.startswith(_REVISION_BYTES), _source_hash(sid)), strict=True):
+            column.append(value)
 
     def columns(self) -> tuple[np.ndarray, ...]:
-        rows = self._rows
-        return tuple(np.fromiter((r[i] for r in rows), dtype=dtype, count=len(rows))
-                     for i, dtype in enumerate((np.int64, np.float64, np.int64, bool, np.int64)))
+        return tuple(np.array(column, dtype=dtype) for column, dtype in
+                     zip(self._columns, (np.int64, np.float64, np.int64, bool, np.int64), strict=True))
 
 
 def _row_map_rows(columns: tuple[np.ndarray, ...], packs: dict[Any, int]) -> ScopeRows:
-    return ScopeRows(*columns, tuple(packs), int(columns[1].sum()))
+    """The row map of ``columns``. It holds only the packs that a row has, so the pack ids
+    of past metadata do not pile up over many repairs."""
+    rowids, lengths, index, revision, source = columns
+    used = np.zeros(len(packs) + 1, dtype=bool)
+    used[index] = True  # The orphan index -1 marks the extra last slot.
+    used[-1] = False
+    number = np.where(used, np.cumsum(used) - 1, -1)
+    names = tuple(pack for pack, keep in zip(packs, used, strict=False) if keep)
+    return ScopeRows(rowids, lengths, number[index], revision, source, names, int(lengths.sum()))
 
 
 def _drift(whole: tuple[int, int], rows: ScopeRows) -> tuple[int, int]:
