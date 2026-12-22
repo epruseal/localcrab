@@ -209,6 +209,7 @@ python -m opencrab.stores.single_restore <세트 디렉터리> --apply    # root
 ```
 
 - 종료 코드: 0은 전부 통과다. 1은 보존 링크를 거는 단계 앞의 거부다(설정 읽기, 사전 점검, 수명 잠금, `write.lock`, 임시 복사). root의 두 파일은 그대로다. 임시 복사가 실패한 뒤 임시 이름 정리까지 실패한 드문 경우에만 `.restore-tmp-*` 이름이 남는다(#692). 2는 root가 바뀌었을 수 있는 오류다. 교체 중 오류, 교체 뒤 점검(무결성과 행 수) 불일치, `write.lock` 구간의 예외, 교체 뒤 결속 검증 실패, 예상하지 못한 실패가 여기에 든다. 사람이 보존 이름과 임시 이름을 보고 판단한다. 3은 이전 적용이 남긴 `.restore-tmp-*`나 `.restore-saved-*` 이름을 root에서 발견한 거부이고 root는 그대로다.
+- root의 `single.db.<표 이름>.anncache`는 벡터 검색용 유도 파일이다(#956). 복원 명령은 건드리지 않는다. 되돌린 DB를 처음 여는 프로세스가 맞지 않는 파일을 지운다.
 - 되돌리기 전에 옛 `single.db`, `billing.db`와 곁파일(`-wal`, `-shm`, `-journal`)을 지우지 않고 `<이름>.restore-saved-<적용 id>`로 남긴다. 임시 복사본은 `<이름>.restore-tmp-<적용 id>`다. 보존 이름이나 임시 이름이 하나라도 root에 있으면 재복원은 rc 3으로 거부한다. 그 이름을 확인해 치우거나 옮긴 뒤 다시 실행한다.
 - 임시 복사 뒤, 보존 링크를 걸기 전에 판본 표가 있는 사본은 판본 기록선의 `epoch`를 새 값으로 바꾸고 WAL을 반영하고 fsync한다(S2b, `docs/issue-811-time-migration.md` 8.1절, #845). 이 단계가 실패하면 임시 사본을 지우고 rc 1로 끝나며 root는 그대로다. 판본 표가 없는 사본은 이 단계를 건너뛴다.
 - 교체 순서는 `single.db` 보존 링크를 가장 먼저 걸고 `single.db` rename을 가장 나중에 한다. 그 사이 중단되면 live `single.db`의 링크 수가 2라 factory 경유 열기가 `file must be regular and have one link`로 거부된다. 이 거부는 의도한 닫힌 실패다.
