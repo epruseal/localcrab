@@ -1,66 +1,12 @@
 """
 Tests for store adapters.
 
-Tests that require live services are marked with pytest.mark.integration
-and skipped by default. Unit-level tests (connection failures, sanitization,
-etc.) run without any services.
+These tests run without any services.
 """
 
 from __future__ import annotations
 
-import os
-
 import pytest
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-INTEGRATION = pytest.mark.skipif(
-    os.environ.get("OPENCRAB_INTEGRATION") != "1",
-    reason="Integration tests require OPENCRAB_INTEGRATION=1 and live services.",
-)
-
-
-# ---------------------------------------------------------------------------
-# Neo4j store unit tests (no live DB)
-# ---------------------------------------------------------------------------
-
-
-class TestNeo4jStoreUnit:
-    def test_unavailable_when_connection_fails(self):
-        from opencrab.stores.neo4j_store import Neo4jStore
-
-        store = Neo4jStore("bolt://invalid-host:7687", "neo4j", "password")
-        assert store.available is False
-
-    def test_ping_returns_false_when_unavailable(self):
-        from opencrab.stores.neo4j_store import Neo4jStore
-
-        store = Neo4jStore("bolt://invalid-host:7687", "neo4j", "password")
-        assert store.ping() is False
-
-    def test_upsert_node_raises_when_unavailable(self):
-        from opencrab.stores.neo4j_store import Neo4jStore
-
-        store = Neo4jStore("bolt://invalid-host:7687", "neo4j", "password")
-        with pytest.raises(RuntimeError, match="not available"):
-            store.upsert_node("User", "u1", {})
-
-    def test_upsert_edge_raises_when_unavailable(self):
-        from opencrab.stores.neo4j_store import Neo4jStore
-
-        store = Neo4jStore("bolt://invalid-host:7687", "neo4j", "password")
-        with pytest.raises(RuntimeError, match="not available"):
-            store.upsert_edge("User", "u1", "owns", "Project", "p1")
-
-    def test_run_cypher_raises_when_unavailable(self):
-        from opencrab.stores.neo4j_store import Neo4jStore
-
-        store = Neo4jStore("bolt://invalid-host:7687", "neo4j", "password")
-        with pytest.raises(RuntimeError, match="not available"):
-            store.run_cypher("RETURN 1")
-
 
 # ---------------------------------------------------------------------------
 # ChromaDB store unit tests
@@ -120,56 +66,6 @@ class TestChromaStoreUnit:
         assert cleaned["none_val"] == ""
         assert cleaned["list_val"] == "[1, 2, 3]"
         assert cleaned["dict_val"] == "{'nested': 'obj'}"
-
-
-# ---------------------------------------------------------------------------
-# MongoDB store unit tests
-# ---------------------------------------------------------------------------
-
-
-class TestMongoStoreUnit:
-    @pytest.fixture(autouse=True)
-    def _fast_timeout(self, fast_mongo_timeout):
-        """invalid-host 연결 실패를 5s가 아닌 ~100ms 만에 재현
-        (conftest.py의 fast_mongo_timeout 참고). 이 클래스의 모든
-        테스트가 대상이므로 클래스 레벨 autouse fixture로 적용."""
-
-    def test_unavailable_when_connection_fails(self):
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore("mongodb://invalid-host:27017", "testdb")
-        assert store.available is False
-
-    def test_ping_returns_false_when_unavailable(self):
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore("mongodb://invalid-host:27017", "testdb")
-        assert store.ping() is False
-
-    def test_log_event_raises_when_unavailable(self):
-        # Contract aligned with LocalSQLDocStore/PgDocStore: log_event raises
-        # RuntimeError (and returns an event_id str) instead of silently
-        # no-op'ing. See tests/test_mongo_unit.py for the full contract
-        # coverage (mocked, instant).
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore("mongodb://invalid-host:27017", "testdb")
-        with pytest.raises(RuntimeError, match="not available"):
-            store.log_event("test_event", "u1", {"detail": "value"})
-
-    def test_collection_stats_empty_when_unavailable(self):
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore("mongodb://invalid-host:27017", "testdb")
-        stats = store.collection_stats()
-        assert stats == {}
-
-    def test_upsert_node_doc_raises_when_unavailable(self):
-        from opencrab.stores.mongo_store import MongoStore
-
-        store = MongoStore("mongodb://invalid-host:27017", "testdb")
-        with pytest.raises(RuntimeError, match="not available"):
-            store.upsert_node_doc("subject", "User", "u1", {"name": "Alice"})
 
 
 # ---------------------------------------------------------------------------
@@ -476,11 +372,6 @@ class TestBillingHooksUnit:
 
 
 # ---------------------------------------------------------------------------
-# Integration tests (require OPENCRAB_INTEGRATION=1)
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
 # LocalGraphStore unit tests (uses on-disk SQLite under tmp_path)
 # ---------------------------------------------------------------------------
 
@@ -502,24 +393,23 @@ class TestLocalGraphStore:
 
     def test_builder_edge_preserves_real_node_type_in_local_mode(self, tmp_path):
         """Regression: OntologyBuilder.add_edge used to flatten from_type/to_type
-        to per-space defaults in local mode (no Neo4j), so edges between two
+        to per-space defaults in local mode, so edges between two
         Team nodes — or any subject-space pair other than the per-space
         default — would end up with the default label on both ends and
         graph traversal could not match the real types.
 
-        With the lookup_node_type method on LocalGraphStore (mirrored on
-        Neo4jStore), the builder now resolves the actual node_type from the
+        With the lookup_node_type method on LocalGraphStore, the builder now resolves the actual node_type from the
         store and writes typed edges in either mode.
         """
         from opencrab.auth import Principal, principal_scope
         from opencrab.ontology.builder import OntologyBuilder
         from opencrab.pack.ownership import create_pack
-        from opencrab.stores.local_doc_store import LocalDocStore
         from opencrab.stores.local_graph_store import LocalGraphStore
+        from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
         from opencrab.stores.sql_store import SQLStore
 
         graph = LocalGraphStore(db_path=str(tmp_path / "graph.db"))
-        doc = LocalDocStore(data_dir=str(tmp_path / "docs"))
+        doc = LocalSQLDocStore(str(tmp_path / "doc_store.db"))
         sql = SQLStore(url=f"sqlite:///{tmp_path / 'registry.db'}")
         builder = OntologyBuilder(graph, doc, sql)
 
@@ -572,7 +462,7 @@ class TestBuilderSubjectIdAudit:
     These tests replace it with "a different bound principal's writes are
     attributed to THAT principal, not the first" -- the same non-hardcoded
     plumbing guarantee the old pair of tests gave, adapted to the new
-    mechanism. They exercise the REAL LocalDocStore (not a mock) so the
+    mechanism. They exercise the REAL LocalSQLDocStore (not a mock) so the
     audit trail is checked end to end: bound principal -> builder call ->
     log_event -> get_audit_log.
     """
@@ -580,12 +470,12 @@ class TestBuilderSubjectIdAudit:
     def _builder(self, tmp_path):
         from opencrab.ontology.builder import OntologyBuilder
         from opencrab.pack.ownership import create_pack
-        from opencrab.stores.local_doc_store import LocalDocStore
         from opencrab.stores.local_graph_store import LocalGraphStore
+        from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
         from opencrab.stores.sql_store import SQLStore
 
         graph = LocalGraphStore(db_path=str(tmp_path / "graph.db"))
-        doc = LocalDocStore(data_dir=str(tmp_path / "docs"))
+        doc = LocalSQLDocStore(str(tmp_path / "doc_store.db"))
         sql = SQLStore(url=f"sqlite:///{tmp_path / 'registry.db'}")
         # Each principal below needs its own owned pack to write into
         # (add_node/add_edge authorize via assert_writable, #148).
@@ -666,33 +556,3 @@ class TestBuilderSubjectIdAudit:
         entries = doc.get_audit_log(event_type="edge_upsert")
         assert len(entries) == 1
         assert entries[0]["subject_id"] == "actor-2"
-
-
-@INTEGRATION
-class TestNeo4jIntegration:
-    @pytest.fixture
-    def store(self):
-        from opencrab.config import get_settings
-        from opencrab.stores.neo4j_store import Neo4jStore
-
-        cfg = get_settings()
-        s = Neo4jStore(cfg.neo4j_uri, cfg.neo4j_user, cfg.neo4j_password)
-        assert s.available, "Neo4j not available for integration test"
-        return s
-
-    def test_upsert_and_get_node(self, store):
-        store.upsert_node("User", "test-u1", {"name": "Test User"}, space_id="subject")
-        node = store.get_node("User", "test-u1")
-        assert node is not None
-        assert node["id"] == "test-u1"
-
-    def test_delete_node(self, store):
-        store.upsert_node("User", "test-u2", {"name": "Delete Me"})
-        deleted = store.delete_node("User", "test-u2")
-        assert deleted is True
-        assert store.get_node("User", "test-u2") is None
-
-    def test_count_nodes(self, store):
-        count = store.count_nodes()
-        assert isinstance(count, int)
-        assert count >= 0

@@ -17,7 +17,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 - `server/discover`: resultType/supportedVersions/capabilities/instructions/ttlMs/`cacheScope: "public"` + `_meta.serverInfo`.
 - `tools/list`: resultType, ttlMs, **`cacheScope: "private"`** (#150 — 목록이 principal 별로 달라 공유 캐시 금지), 결정적 순서(레지스트리 `order=` 고정), 단일 페이지(`nextCursor` 없음, 임의 cursor 제시는 -32602).
-- `tools/call`: resultType, `isError` (도구가 예외를 던진 경우와 예외 없이 최상위 `{"error": ...}` 를 반환한 경우, 또는 `pack_ingest`가 `status: "partial"`을 반환한 경우 true). `ontology_add_node`와 `ontology_add_edge`는 그래프 저장소가 쓰기를 확인하지 않으면(`stores.graph`가 `ok`나 `ok (...)`가 아니면) 영수증에 고정 문구의 최상위 `error`를 더해 돌려준다(#925). 그래서 이 규칙으로 실패가 된다. 영수증의 다른 필드는 그대로다. 필수 저장소는 그래프 하나다. 선택 저장소(docs, sql, vector)만 실패하고 그래프에 남은 쓰기는 성공이며 `stores`가 그 상태를 알린다. 단일 SQLite 파일과 PostgreSQL 작업 단위에서는 노드의 docs, sql, vector 실패와 엣지의 sql 실패가 그래프 쓰기까지 되돌리므로 실패다. 재현: `pytest tests/test_issue925_graph_write_is_error.py`. `pack_create`는 요청한 노드, 엣지, 원문 중 저장되지 않은 것이 있으면 최상위 `error`와 `registry_status: "ready"`를 더해 돌려주므로 두 세대 모두 실패가 된다(#928). 자세한 규칙은 아래 "pack_create의 일부 저장과 끊긴 생성"에 있다. 미지 도구는 **-32602** (legacy 는 종전대로 -32601).
+- `tools/call`: resultType, `isError` (도구가 예외를 던진 경우와 예외 없이 최상위 `{"error": ...}` 를 반환한 경우, 또는 `pack_ingest`가 `status: "partial"`을 반환한 경우 true). `ontology_add_node`와 `ontology_add_edge`는 그래프 저장소가 쓰기를 확인하지 않으면(`stores.graph`가 `ok`나 `ok (...)`가 아니면) 영수증에 고정 문구의 최상위 `error`를 더해 돌려준다(#925). 그래서 이 규칙으로 실패가 된다. 영수증의 다른 필드는 그대로다. 필수 저장소는 그래프 하나다. 선택 저장소(docs, sql, vector)만 실패하고 그래프에 남은 쓰기는 성공이며 `stores`가 그 상태를 알린다. 단일 SQLite 파일과 PostgreSQL 작업 단위에서는 노드의 docs, sql, vector 실패와 엣지의 sql 실패가 그래프 쓰기까지 되돌리므로 실패다. 재현: `pytest tests/test_issue925_graph_write_is_error.py`. `pack_create`는 요청한 노드, 엣지, 원문 중 저장되지 않은 것이 있으면 최상위 `error`와 `registry_status: "ready"`를 더해 돌려주므로 두 세대 모두 실패가 된다(#928). 자세한 규칙은 아래 "pack_create의 일부 저장과 끊긴 생성"에 있다. `harness_promotion_apply`는 `dry_run`이 아닌 적용에서 저장되지 않은 노드나 엣지가 하나라도 있으면 최상위 `error`를 더해 돌려주므로 실패가 된다(#613). 자세한 규칙은 아래 "harness_promotion_apply의 일부 저장"에 있다. 미지 도구는 **-32602** (legacy 는 종전대로 -32601).
 - `ping`·`initialize` 는 modern 에서 제거된 메서드 → -32601.
 - 오류: 미지원 버전 → **-32022** + `data.supported/requested`, `_meta` 필수 필드 누락·malformed → -32602.
 - 모든 modern result 에 `_meta.io.modelcontextprotocol/serverInfo` 를 싣는다(오류 응답에는 싣지 않음).
@@ -32,9 +32,9 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 ## legacy 경로 계약 (호환 계층)
 
-`initialize`/`notifications/initialized` handshake, `ping`, modern 표식이 없는 `tools/list`, `tools/call`, JSON-RPC 배치 전부 종전 그대로 동작한다. 응답 봉투도 바이트 호환이다(modern 필드를 섞지 않는다). 예외는 `tools/call`의 실패 결과다. 도구가 예외를 던지거나 최상위 `{"error": ...}`를 반환하면, 또는 `pack_ingest`가 최상위 `status: "partial"`을 반환하면 legacy 결과에도 `isError: true`를 더한다(#694, partial은 #446). 일부만 저장한 `pack_create`는 최상위 `error`를 싣는다(#928). 판정은 modern과 같은 함수 하나(`opencrab/mcp/server.py`의 `_tool_result_is_error`)가 한다. 서버는 도구가 돌려준 content를 그대로 두고 이 필드 하나만 더한다. 성공 결과에는 `isError` 키를 넣지 않는다. 활성 legacy 네 버전(2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25)의 공식 스키마는 모두 `CallToolResult`에 선택 필드 `isError`를 두고, 키가 없으면 false로 읽는다. 재현: `pytest tests/test_issue694_tools_call_is_error.py`. partial 결과의 `retryable`과 `reject_codes` 규칙은 아래 "pack_ingest partial 결과의 retryable 표"가 정한다. #136 의 변경은 정확히 하나였다: **initialize 가 미지 버전을 무검증 echo 하지 않는다.** 지원 legacy 버전은 그대로 echo, 버전 부재는 종전 fallback `2024-11-05`, 미지 및 modern 전용 버전은 서버가 서빙하는 최신 legacy(`2025-11-25`)를 제시하고 클라이언트가 진행 여부를 판단한다(legacy 협상 규칙).
+`initialize`/`notifications/initialized` handshake, `ping`, modern 표식이 없는 `tools/list`, `tools/call`, JSON-RPC 배치 전부 종전 그대로 동작한다. 응답 봉투도 바이트 호환이다(modern 필드를 섞지 않는다). 예외는 `tools/call`의 실패 결과다. 도구가 예외를 던지거나 최상위 `{"error": ...}`를 반환하면, 또는 `pack_ingest`가 최상위 `status: "partial"`을 반환하면 legacy 결과에도 `isError: true`를 더한다(#694, partial은 #446). 일부만 저장한 `pack_create`(#928)와 `harness_promotion_apply`(#613)는 최상위 `error`를 싣는다. 판정은 modern과 같은 함수 하나(`opencrab/mcp/server.py`의 `_tool_result_is_error`)가 한다. 서버는 도구가 돌려준 content를 그대로 두고 이 필드 하나만 더한다. 성공 결과에는 `isError` 키를 넣지 않는다. 활성 legacy 네 버전(2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25)의 공식 스키마는 모두 `CallToolResult`에 선택 필드 `isError`를 두고, 키가 없으면 false로 읽는다. 재현: `pytest tests/test_issue694_tools_call_is_error.py`. partial 결과의 `retryable`과 `reject_codes` 규칙은 아래 "pack_ingest partial 결과의 retryable 표"가 정한다. #136 의 변경은 정확히 하나였다: **initialize 가 미지 버전을 무검증 echo 하지 않는다.** 지원 legacy 버전은 그대로 echo, 버전 부재는 종전 fallback `2024-11-05`, 미지 및 modern 전용 버전은 서버가 서빙하는 최신 legacy(`2025-11-25`)를 제시하고 클라이언트가 진행 여부를 판단한다(legacy 협상 규칙).
 
-**`tools/call` 형상 검증(#251)**: legacy 도 modern 과 **같은** 공유 검증기(`validate_tools_call_params`)를 dispatch 이전에 통과한다 — 비문자열 `name`, truthy 비객체 `arguments`, 비객체 `params` 는 -32602 다. 전에는 이 형상들이 dispatch 안에서 터져 내부 TypeError 가 JSON-RPC **성공 봉투**에 실려 나가거나(-32601 로 갈리거나) -32603 이 됐다. 도구를 실행시키던 입력은 하나도 바뀌지 않았다. 남은 era 차이는 정확히 하나: legacy 는 present + **falsy** 비객체 `arguments`(`null`/`[]`/`0`/`0.0`/`false`/`""`)를 종전대로 `{}` 로 정규화해 **도구를 실행한다**(modern 은 -32602). 그 형상은 오늘 성공하는 호출이므로 D절 제거 시점까지 유지한다 — `docs/mcp-legacy-transition.md` §3.
+**`tools/call` 형상 검증(#251)**: legacy 도 modern 과 **같은** 공유 검증기(`validate_tools_call_params`)를 dispatch 이전에 통과한다 — 비문자열 `name`, truthy 비객체 `arguments`, 비객체 `params` 는 -32602 다. 전에는 이 형상들이 dispatch 안에서 터져 내부 TypeError 가 JSON-RPC **성공 봉투**에 실려 나가거나(-32601 로 갈리거나) -32603 이 됐다. 도구를 실행시키던 입력은 하나도 바뀌지 않았다. 남은 era 차이는 정확히 하나: legacy 는 present + **falsy** 비객체 `arguments`(`null`/`[]`/`0`/`0.0`/`false`/`""`)를 종전대로 `{}` 로 정규화해 **도구를 실행한다**(modern 은 -32602). 그 형상은 오늘 성공하는 호출이므로 legacy 경로와 함께 유지한다(`docs/mcp-legacy-transition.md` §3).
 
 ## tools/call 인자 이름 검증 (#627)
 
@@ -45,6 +45,19 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 값의 타입과 중첩 객체 안의 키는 대조하지 않는다. 도구 본문이 던진 예외는 종전대로 ERROR와 Traceback으로 기록한다. 대조의 전제인 스키마와 함수 시그니처의 일치는 레지스트리 계약 시험이 고정한다.
 
 재현: `pytest tests/test_issue627_tool_argument_validation.py tests/test_tool_registry_contract.py::TestInputSchemaMatchesHandlerSignature`.
+
+## harness_promotion_apply의 일부 저장 (#613)
+
+- `summary.nodes_written`과 `edges_written`은 그래프가 확인한 쓰기만 센다. 과금은 같은 노드 수를 쓴다.
+- 저장이 확인되지 않은 항목은 모두 `errors`에 있다. 그래프가 커밋한 뒤 예외를 낸 쓰기도 여기에 들며, 같은 내용으로 다시 적용해도 된다. 노드는 `node_id`로, 엣지는 `edge`(`<from>-[<relation>]-><to>`)로 가리킨다. `index`는 `package.nodes`나 `package.edges` 안의 위치(0부터)다. 같은 식별자가 두 번 든 패키지에서 어느 항목이 실패했는지 가린다. 그래프가 확인하지 않은 쓰기는 고정 문구의 `error`와 그 쓰기의 `stores`를 싣는다. 이유는 `stores.graph`에 있다. 문법, 속성 스키마나 신원 충돌로 거부된 항목은 `error`가 그 이유를 적는다. 속성 스키마 거부는 첫 속성의 이름과 규칙만 적는다. 어느 거부에도 속성 값은 적지 않는다.
+- `node_receipts`와 `edge_receipts`는 쓰기 호출의 기록이다. 그래프가 확인하지 않은 쓰기의 영수증도 남는다. 저장 여부는 목록 길이가 아니라 `summary`와 `errors`로 판단한다.
+- 선택 저장소(docs, sql, vector)만 실패한 쓰기는 저장된 것으로 세고 `stores`가 그 상태를 알린다(#925와 같다).
+- 실패한 항목만 고쳐 그 항목만 든 패키지로 다시 적용한다.
+- `dry_run`은 쓰지 않는다. 무효한 항목이 있어도 검사 결과인 `errors`로만 알리고 최상위 `error`는 없다. 이 `errors`에는 `index`가 없다.
+
+`crabharness promotion-apply`도 같은 규칙으로 `summary`와 `errors`를 낸다. 엣지는 `<from> -[<relation>]-> <to>`로 적고, 로컬 명령이므로 거부 이유는 예외 문장 그대로다. `errors`가 비어 있지 않으면 종료 코드 1로 끝난다. `--dry-run`도 엣지의 문법을 검사한다(#612).
+
+재현: `pytest tests/test_issue613_promotion_failures.py`.
 
 ## pack_create의 일부 저장과 끊긴 생성 (#928, #939)
 
@@ -155,7 +168,7 @@ Claude 훅이 이어진 세션을 보내면 세션 Document와 Claim의 속성�
 
 | env | 의미 | 오류 시 |
 |---|---|---|
-| `MCP_PROTOCOL_VERSIONS` | 쉼표 구분 부분집합으로 지원 버전 제한 (미설정 = 전체). legacy 전부 제외 = handshake 비활성(D절 이행 레버 — 이 modern-only 구성의 transport 오류 status 는 위 "상태 매핑" 참조), modern 전부 제외 = legacy 고정 | 빌드가 모르는 버전이 있으면 **기동 거부** |
+| `MCP_PROTOCOL_VERSIONS` | 쉼표 구분 부분집합으로 지원 버전 제한 (미설정 = 전체). legacy 전부 제외 = handshake 비활성(이 modern-only 구성의 transport 오류 status 는 위 "상태 매핑" 참조), modern 전부 제외 = legacy 고정 | 빌드가 모르는 버전이 있으면 **기동 거부** |
 | `MCP_ALLOWED_ORIGINS` | 쉼표 구분 Origin allowlist. `http(s)://host[:port]` 형태만, 브라우저가 보내는 형태 그대로(기본 포트 생략) | 경로·쿼리·userinfo 포함, `null`, 비-http 스킴이면 **기동 거부** |
 
 두 설정 모두 standalone(`opencrab serve`)과 apps/api 양쪽에서 서빙 시작 전에 검증된다. 두 설정 모두 **완전히 빈 값(미설정·빈 문자열)은 기본값**이지만, **구분자·빈 항목만 있는 값(예: `,`, `a,,b`)은 malformed 로 기동 거부**된다 — 오타로 항목이 사라진 채 조용히 뜨는 것을 막는다.
@@ -164,10 +177,10 @@ Claude 훅이 이어진 세션을 보내면 세션 Document와 Claim의 속성�
 
 ## 범위 밖 (후속)
 
-- **`subscriptions/listen` / `listChanged`**: 도구 레지스트리가 import 시점에 고정되어 프로세스 수명 동안 목록이 변하지 않으므로, capability 를 선언하지 않는 것이 진실한 선언이다. 목록이 런타임에 변하게 되면 그때 #150 의 principal 별 통지 문제와 함께 설계한다. #135 가 가시 뷰 기준 카탈로그 fingerprint(`tool_search` 의 `catalog_version`)를 도입했지만 목록은 여전히 불변이므로 이 결정은 유지된다(docs/mcp-tool-catalog.md).
+- **`subscriptions/listen` / `listChanged`**: 만들지 않는다(#255). 도구 목록은 프로세스를 시작할 때 정해지고 실행 중에 바뀌지 않으므로 알릴 변경이 없다. modern 응답은 이 capability 를 선언하지 않고 legacy `initialize` 응답은 `listChanged: false` 로 선언한다. 배포로 목록이 바뀐 것은 `tool_search` 의 `catalog_version` 으로 확인한다(docs/mcp-tool-catalog.md).
 - **MRTR / tasks extension**: 서버발 요청(roots/sampling/elicitation)이 코드베이스에 없어 적용 대상이 없다.
 - **structuredContent**: 소비자가 생기면 추가한다.
-- **D절 제거(ping·legacy handshake 삭제)**: deprecation 기간 이후 별도 결정. 이행 레버는 `MCP_PROTOCOL_VERSIONS`(legacy 제외 구성)로 이미 존재한다. 소비자 매트릭스, 제거 승인 조건, 관측 수단 부재와 롤백 경로는 **`docs/mcp-legacy-transition.md`** 가 정본이다(추적 이슈 #251). 기간은 아직 정해지지 않았다.
+- **legacy 경로 제거(#136 D절, ping과 legacy handshake 삭제)**: 하지 않는다(#251). 위 매트릭스의 소비자가 legacy 경로를 쓴다. 결정, 소비자별 근거와 modern-only 설정은 **`docs/mcp-legacy-transition.md`** 가 정본이다.
 - **HTTP+SSE (2024-11-05 구 전송)**: 종전부터 미구현이며 새로 추가하지 않는다.
 
 ## 재현 명령 (살아 있는 상태 확인)

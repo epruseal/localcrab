@@ -607,9 +607,8 @@ def require_local_principal() -> Principal:
       exist creates the file. Hence the ``is_file()`` precheck, which is only
       meaningful where the store is a local file.
 
-    ``settings.is_local`` is ``local`` and ``kuzu``. The other two modes,
-    ``docker`` and ``pg``, both point ``make_sql_store`` at PostgreSQL, where
-    there is no file to check -- they connect (without DDL) and read.
+    ``pg`` mode points ``make_sql_store`` at PostgreSQL, where there is no
+    file to check -- it connects (without DDL) and reads.
 
     A missing ``users`` table is treated as "not bootstrapped", the same as a
     missing file. A *connection* failure is not: swallowing it as "run init"
@@ -618,15 +617,15 @@ def require_local_principal() -> Principal:
     that lost the table and names it (#954).
     """
     from opencrab.config import get_settings
-    from opencrab.stores.factory import make_auth_sql_store
+    from opencrab.stores.factory import make_auth_sql_store, refuse_unmigrated_setup
 
     settings = get_settings()
     if settings.single_sqlite_file:
         # 단일 root의 사용자는 병합 입력에서 온다. init과 bootstrap-on-empty는 사용자를 만들지 않으므로
         # 그 안내를 따르면 막다른 길이다(#671).
-        not_bootstrapped = LocalPrincipalRequiredError(_SINGLE_NOT_BOOTSTRAPPED)
+        message = _SINGLE_NOT_BOOTSTRAPPED
     else:
-        not_bootstrapped = LocalPrincipalRequiredError(
+        message = (
             "No local user is bootstrapped. Run 'opencrab init' first -- it "
             "creates the local user and issues its first token. (Looked for a "
             f"local user under {settings.local_data_dir!r}. If this process is "
@@ -635,11 +634,16 @@ def require_local_principal() -> Principal:
             "instead of running 'opencrab init' by hand -- see #245.)"
         )
 
+    def not_bootstrapped() -> LocalPrincipalRequiredError:
+        # #773: 옮기지 않은 옛 데이터가 있으면 init을 안내하지 않고 그 이유로 거부한다.
+        refuse_unmigrated_setup(settings)
+        return LocalPrincipalRequiredError(message)
+
     # make_auth_sql_store keeps the no-create rule: no DDL, and on SQLite no connect to a missing
     # opencrab.db. None means there is demonstrably nothing to look up.
     sql = make_auth_sql_store(settings)
     if sql is None:
-        raise not_bootstrapped
+        raise not_bootstrapped()
     try:
         if not getattr(sql, "available", False):
             # SQLStore swallows the connect error into a log line and a False
@@ -661,11 +665,11 @@ def require_local_principal() -> Principal:
             # Distinguish "no users table yet" (not bootstrapped) from a real
             # query/driver failure, which must surface as itself.
             if _looks_like_missing_table(exc):
-                raise not_bootstrapped from exc
+                raise not_bootstrapped() from exc
             raise
 
         if principal is None:
-            raise not_bootstrapped
+            raise not_bootstrapped()
         if principal.disabled:
             raise LocalPrincipalRequiredError(
                 f"The local user ({principal.user_id}) is disabled. Re-enable it "
@@ -824,9 +828,8 @@ def maybe_bootstrap_on_empty() -> Principal | None:
     require_local_principal()``.
 
     G1-G4 (§3.1) gate every side effect: opt-in must be exactly "1"
-    (``bootstrap_on_empty_requested``), storage mode must be exactly
-    "local" (narrower than ``settings.is_local``, which also allows
-    "kuzu" -- the plugin contract only ever pins a local sqlite store),
+    (``bootstrap_on_empty_requested``), storage mode must be "local" (the
+    plugin contract only ever pins a local sqlite store),
     ``LOCAL_DATA_DIR`` must be explicitly set and non-blank, must not
     contain "?" (sqlalchemy's sqlite URL parsing truncates there, splitting
     the checked/locked path from the connected one), and must already
@@ -853,7 +856,7 @@ def maybe_bootstrap_on_empty() -> Principal | None:
     from opencrab.config import get_settings
     from opencrab.locking import file_lock
     from opencrab.stores._single_file import reject_single_root
-    from opencrab.stores.factory import make_auth_sql_store
+    from opencrab.stores.factory import make_auth_sql_store, refuse_unmigrated_setup
     from opencrab.stores.sql_store import SQLStore
 
     settings = get_settings()
@@ -869,8 +872,7 @@ def maybe_bootstrap_on_empty() -> Principal | None:
             _close_store(sql)
         return None if outcome is _NOT_FOUND else outcome
 
-    # G2: exactly "local" -- narrower than settings.is_local (also true for
-    # "kuzu"), since the plugin contract pins a local sqlite store only.
+    # G2: the plugin contract pins a local sqlite store only.
     if settings.storage_mode != "local":
         raise RuntimeError(
             "OPENCRAB_BOOTSTRAP_ON_EMPTY requires STORAGE_MODE=local -- got "
@@ -919,6 +921,9 @@ def maybe_bootstrap_on_empty() -> Principal | None:
             _close_store(sql)
         if outcome is not _NOT_FOUND:
             return outcome  # Principal, or None to delegate.
+
+    # #773: 옮기지 않은 옛 데이터 옆에 빈 저장소를 만들지 않는다. 잠금 파일을 만들기 전에 거부한다.
+    refuse_unmigrated_setup(settings)
 
     with ExitStack() as stack:
         # Step 1: acquire the cross-process creation lock. Only ACQUISITION

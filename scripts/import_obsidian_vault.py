@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
-import os
 import re
 import sys
 from collections import defaultdict
@@ -15,15 +14,14 @@ from typing import Any
 from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
 from opencrab.common.ids import stable_id
 from opencrab.common.text import slugify as _common_slugify
+from opencrab.config import get_settings
 from opencrab.locking import write_lock
 from opencrab.ontology.builder import (
     OntologyBuilder,
     store_write_failures,
     store_write_succeeded_for,
 )
-from opencrab.stores.local_doc_store import LocalDocStore
-from opencrab.stores.neo4j_store import Neo4jStore
-from opencrab.stores.sql_store import SQLStore
+from opencrab.stores.factory import make_doc_store, make_graph_store, make_sql_store
 
 logger = logging.getLogger(__name__)
 
@@ -268,7 +266,7 @@ def _collect_notes(vault_root: Path) -> tuple[list[NoteRecord], list[dict[str, s
     return notes, failed
 
 
-def _import_vault_unlocked(vault_root: Path, neo4j_uri: str, neo4j_user: str, neo4j_password: str, neo4j_database: str, local_data_dir: Path, notes: list[NoteRecord] | None = None, pack_id: str | None = None) -> dict[str, Any]:
+def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[NoteRecord] | None = None, pack_id: str | None = None) -> dict[str, Any]:
     # notes=None 분기는 실제 호출자가 없는 죽은 코드다(테스트 편의용 시그니처로
     # 남겨둔다 -- #190 범위 밖). 도달할 경우에 대비해 튜플 언패킹만 안전하게
     # 고치고, 그 경로의 수집 실패는 버려진다(도달 불가능하므로 무해).
@@ -280,9 +278,10 @@ def _import_vault_unlocked(vault_root: Path, neo4j_uri: str, neo4j_user: str, ne
     for note in notes:
         note_by_basename[note.path.stem].append(note)
 
-    graph = Neo4jStore(neo4j_uri, neo4j_user, neo4j_password, database=neo4j_database)
-    docs = LocalDocStore(str(local_data_dir / "docs"))
-    sql = SQLStore(f"sqlite:///{local_data_dir / 'opencrab.db'}")
+    settings = get_settings().model_copy(update={"local_data_dir": str(local_data_dir)})
+    graph = make_graph_store(settings)
+    docs = make_doc_store(settings)
+    sql = make_sql_store(settings)
     builder = OntologyBuilder(graph, docs, sql)
 
     # #148: builder.add_node/add_edge now require a bound principal + pack_id.
@@ -291,6 +290,7 @@ def _import_vault_unlocked(vault_root: Path, neo4j_uri: str, neo4j_user: str, ne
     # itself (its direct callers, e.g. tests, are expected to bind their own).
     from opencrab.auth import current_principal
     from opencrab.pack.ownership import resolve_write_pack
+    from opencrab.pack.write_gate import identity_reject_message, source_identity_conflict
 
     target_pack_id = resolve_write_pack(sql, current_principal(), pack_id)
 
@@ -470,10 +470,15 @@ def _import_vault_unlocked(vault_root: Path, neo4j_uri: str, neo4j_user: str, ne
                 note.rel_path,
             )
 
+            source_id = str(note.path.resolve())
+            conflict = source_identity_conflict(docs, None, source_id=source_id, pack_id=target_pack_id)
+            if conflict is not None:
+                raise ValueError(identity_reject_message("source", source_id, conflict))
             docs.upsert_source(
-                source_id=str(note.path.resolve()),
+                source_id=source_id,
                 text=note.text,
                 metadata={
+                    "pack_id": target_pack_id,
                     "source": "obsidian",
                     "workspace_id": workspace_id,
                     "workspace_label": vault_root.name,
@@ -573,12 +578,12 @@ def _import_vault_unlocked(vault_root: Path, neo4j_uri: str, neo4j_user: str, ne
     }
 
 
-def import_vault(vault_root: Path, neo4j_uri: str, neo4j_user: str, neo4j_password: str, neo4j_database: str, local_data_dir: Path, pack_id: str | None = None) -> dict[str, Any]:
+def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = None) -> dict[str, Any]:
     """Import one vault under the same cross-process write boundary as APIs."""
     from opencrab.auth import principal_scope, require_local_principal
     from opencrab.stores._single_file import reject_single_root
 
-    # 단일 SQLite root는 write.lock과 docs 디렉터리를 만들기 전에 거부한다(B11).
+    # 단일 SQLite root는 write.lock과 DB 파일을 만들기 전에 거부한다(B11).
     reject_single_root(str(local_data_dir))
 
     # 잠금 밖에서 먼저 수집한다(#190) -- vault 파싱은 순수 파일 읽기이므로 다른
@@ -591,7 +596,7 @@ def import_vault(vault_root: Path, neo4j_uri: str, neo4j_user: str, neo4j_passwo
     principal = require_local_principal()
     with write_lock(str(local_data_dir)), principal_scope(principal):
         result = _import_vault_unlocked(
-            vault_root, neo4j_uri, neo4j_user, neo4j_password, neo4j_database, local_data_dir, notes, pack_id=pack_id
+            vault_root, local_data_dir, notes, pack_id=pack_id
         )
     result["failed_notes"] = collect_failures + result.get("failed_notes", [])
     result["notes_failed"] = len(result["failed_notes"])
@@ -601,11 +606,7 @@ def import_vault(vault_root: Path, neo4j_uri: str, neo4j_user: str, neo4j_passwo
 def main() -> None:
     parser = argparse.ArgumentParser(description="Import an Obsidian vault into the OpenCrab ontology.")
     parser.add_argument("--vault-root", required=True)
-    parser.add_argument("--neo4j-uri", default=os.environ.get("NEO4J_URI", "bolt://127.0.0.1:7687"))
-    parser.add_argument("--neo4j-user", default=os.environ.get("NEO4J_USER", "neo4j"))
-    parser.add_argument("--neo4j-password", default=os.environ.get("NEO4J_PASSWORD", "opencrab"))
-    parser.add_argument("--neo4j-database", default=os.environ.get("NEO4J_DATABASE", "opencrab"))
-    parser.add_argument("--local-data-dir", default=os.environ.get("LOCAL_DATA_DIR", "./opencrab_data"))
+    parser.add_argument("--local-data-dir", default=None, help="Defaults to LOCAL_DATA_DIR.")
     parser.add_argument(
         "--pack-id",
         dest="pack_id",
@@ -616,11 +617,7 @@ def main() -> None:
 
     result = import_vault(
         vault_root=Path(args.vault_root),
-        neo4j_uri=args.neo4j_uri,
-        neo4j_user=args.neo4j_user,
-        neo4j_password=args.neo4j_password,
-        neo4j_database=args.neo4j_database,
-        local_data_dir=Path(args.local_data_dir),
+        local_data_dir=Path(args.local_data_dir or get_settings().local_data_dir),
         pack_id=args.pack_id,
     )
     print(result)

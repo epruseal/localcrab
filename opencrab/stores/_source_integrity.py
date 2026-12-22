@@ -46,13 +46,8 @@ def _has_json_duplicates(value: Any) -> bool:
 
 
 def source_json_object_pairs_hook(pairs: list[tuple[str, Any]]) -> _JsonObject:
-    """Keep JSON duplicate-key evidence until LocalDocStore normalizes rows."""
+    """Keep JSON duplicate-key evidence until the decoder normalizes the value."""
     return _JsonObject(pairs)
-
-
-def load_source_json(stream: Any) -> dict[str, Any]:
-    """Load sources JSON while preserving duplicate keys until normalization."""
-    return json.load(stream, object_pairs_hook=source_json_object_pairs_hook)
 
 
 def decode_integrity_value(value: Any, *, encoded_json: bool) -> Any:
@@ -65,26 +60,6 @@ def decode_integrity_value(value: Any, *, encoded_json: bool) -> Any:
     if _has_json_duplicates(value) or not _is_strict_json_value(value):
         return unknown_integrity()
     return _normalize_json_value(value)
-
-
-def normalize_source_rows(data: dict[str, Any]) -> dict[str, Any]:
-    """Convert source helper duplicates and remove temporary JSON wrappers."""
-    for source_id in list(data):
-        row = data[source_id]
-        if isinstance(row, _JsonObject):
-            helper = row.get("source_integrity")
-            if "source_integrity" in row.duplicate_keys:
-                row["source_integrity"] = unknown_integrity()
-            elif "source_integrity" in row:
-                row["source_integrity"] = decode_integrity_value(
-                    helper, encoded_json=False
-                )
-        data[source_id] = _normalize_json_value(row)
-    if isinstance(data, _JsonObject):
-        plain_root = dict(data)
-        del data
-        return plain_root
-    return data
 
 
 def _normalize_json_value(value: Any) -> Any:

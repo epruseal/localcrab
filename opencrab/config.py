@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 운영 환경파일의 표준 위치. systemd 유닛의 EnvironmentFile 과 같은 파일을 가리킨다.
@@ -79,6 +79,18 @@ def expand_user_path(value: str) -> str:
 # 적용되고 그 함수는 os.environ 을 직접 읽으므로 서로 간섭하지 않는다.
 _PATH_LIKE_FIELDS = ("local_data_dir", "local_gguf_path", "single_sqlite_file")
 
+# 지운 백엔드를 고르던 설정값(#773). 필드의 허용값에서 빼기만 하면 대안을 알 수 없는 오류가 된다.
+_REMOVED_VALUES: dict[str, dict[str, str]] = {
+    "STORAGE_MODE": {
+        "docker": "the Neo4j, MongoDB and Chroma services are no longer supported",
+        "kuzu": "the Kuzu graph store is no longer supported",
+    },
+}
+_REMOVED_VALUE_HELP: dict[str, str] = {
+    "STORAGE_MODE": "Use STORAGE_MODE=local (SQLite) or STORAGE_MODE=pg (PostgreSQL). "
+    "Your old data does not move by itself. Read docs/migrations.md section 8 before you change the setting.",
+}
+
 
 class Settings(BaseSettings):
     """Application-wide settings loaded from environment / .env file."""
@@ -102,40 +114,18 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------------------------
     # Storage mode:
-    #   "local"  — no Docker. SQLite(graph/doc/sql) + Chroma/sqlite-vec(vector).
-    #   "docker" — full services (Neo4j + MongoDB + Postgres(sql only) + Chroma).
-    #   "kuzu"   — local document/vector/SQL variant whose graph axis remains
-    #              capability-negative until Ladybug is qualified.
+    #   "local"  — SQLite(graph/doc/sql) + sqlite-vec/Chroma(vector). 외부 서비스가 필요 없다.
     #   "pg"     — PG-unified: 4스토어(graph/doc/sql/vector) 전부 PostgreSQL 한
     #              서버·SQLAlchemy 공유 엔진으로 통합. MVCC 다중 라이터가 필요한
     #              운영(운영 기준: MCP 서빙 중 동시 write, 벡터 수백만 스케일)에
     #              권장. 설계/실측: docs/vector-backends.md pgvector 절.
     # ------------------------------------------------------------------
-    storage_mode: Literal["local", "docker", "kuzu", "pg"] = Field(
-        default="local", alias="STORAGE_MODE"
-    )
+    storage_mode: Literal["local", "pg"] = Field(default="local", alias="STORAGE_MODE")
     local_data_dir: str = Field(default_factory=_default_local_data_dir, alias="LOCAL_DATA_DIR")
     single_sqlite_file: str = Field(default="", alias="SINGLE_SQLITE_FILE")
 
     # ------------------------------------------------------------------
-    # Neo4j (docker mode only)
-    # ------------------------------------------------------------------
-    neo4j_uri: str = Field(default="bolt://localhost:7687", alias="NEO4J_URI")
-    neo4j_user: str = Field(default="neo4j", alias="NEO4J_USER")
-    neo4j_password: str = Field(default="opencrab", alias="NEO4J_PASSWORD")
-    neo4j_database: str | None = Field(default=None, alias="NEO4J_DATABASE")
-
-    # ------------------------------------------------------------------
-    # MongoDB (docker mode only)
-    # ------------------------------------------------------------------
-    mongodb_uri: str = Field(
-        default="mongodb://root:opencrab@localhost:27017",
-        alias="MONGODB_URI",
-    )
-    mongodb_db: str = Field(default="opencrab", alias="MONGODB_DB")
-
-    # ------------------------------------------------------------------
-    # PostgreSQL (docker mode) / SQLite (local mode)
+    # PostgreSQL (pg mode) / SQLite (local mode)
     # ------------------------------------------------------------------
     postgres_url: str = Field(
         default="postgresql://opencrab:opencrab@localhost:5432/opencrab",
@@ -143,7 +133,7 @@ class Settings(BaseSettings):
     )
 
     # ------------------------------------------------------------------
-    # ChromaDB (docker mode uses HttpClient; local mode uses PersistentClient)
+    # ChromaDB (VECTOR_BACKEND=chroma)
     # ------------------------------------------------------------------
     chroma_host: str = Field(default="localhost", alias="CHROMA_HOST")
     chroma_port: int = Field(default=8000, alias="CHROMA_PORT")
@@ -234,6 +224,16 @@ class Settings(BaseSettings):
     # 다른 모델을 쓰려면 LOCAL_GGUF_PATH 로 직접 경로 지정.
     local_gguf_path: str = Field(default="", alias="LOCAL_GGUF_PATH")
 
+    @field_validator("storage_mode", mode="before")
+    @classmethod
+    def _refuse_removed_values(cls, v: object, info: ValidationInfo) -> object:
+        """지운 백엔드를 고른 설정을 이유와 대안을 적은 오류로 거부한다(#773)."""
+        alias = cls.model_fields[str(info.field_name)].alias or ""
+        reason = _REMOVED_VALUES[alias].get(v) if isinstance(v, str) else None
+        if reason:
+            raise ValueError(f"{alias}={v} was removed: {reason}. {_REMOVED_VALUE_HELP[alias]}")
+        return v
+
     @field_validator(*_PATH_LIKE_FIELDS, mode="after")
     @classmethod
     def _expand_path_fields(cls, v: str) -> str:
@@ -250,9 +250,8 @@ class Settings(BaseSettings):
     #
     # 옵션:
     #   ""(미설정, 기본) : 조건부 스마트 기본값 — vector_backend_resolved 참고.
-    #                      is_local(local/kuzu) AND EMBEDDING_BACKEND=openai 이면
-    #                      "sqlite-vec", 그 외(docker 모드 또는 EMBEDDING_BACKEND=local)
-    #                      는 "chroma". local 운영의 기본 조합(openai+local)이 곧
+    #                      STORAGE_MODE=local AND EMBEDDING_BACKEND=openai 이면
+    #                      "sqlite-vec", EMBEDDING_BACKEND=local 이면 "chroma". local 운영의 기본 조합(openai+local)이 곧
     #                      sqlite-vec 이 되어 Chroma 다중프로세스 쓰기 제약을 피한다.
     #   "chroma"           : ChromaDB. 기존 동작 100% 보존(명시 롤백 옵션).
     #   "sqlite-vec"       : sqlite-vec(vec0). 4스토어를 단일 SQLite WAL 규율로 통일해
@@ -340,7 +339,7 @@ class Settings(BaseSettings):
     # MCP server
     # ------------------------------------------------------------------
     mcp_server_name: str = Field(default="opencrab", alias="MCP_SERVER_NAME")
-    mcp_server_version: str = Field(default="1.4.0", alias="MCP_SERVER_VERSION")
+    mcp_server_version: str = Field(default="2.0.0", alias="MCP_SERVER_VERSION")
     # HTTP transport (opencrab serve --transport http). Bind host defaults to
     # loopback; expose on a trusted network (e.g. Tailscale) via --host 0.0.0.0.
     # #145: auth is per-user bearer tokens (opencrab.auth.verify_token against
@@ -358,8 +357,8 @@ class Settings(BaseSettings):
     # #136: dual-era protocol gates. MCP_PROTOCOL_VERSIONS restricts the
     # built-in supported set (comma-separated; subset only -- an unknown
     # version refuses startup; unset/blank = every built-in version). Turning
-    # every legacy version off is the migration lever for the eventual
-    # legacy-handshake removal. MCP_ALLOWED_ORIGINS allowlists non-loopback
+    # every legacy version off turns the legacy handshake off.
+    # MCP_ALLOWED_ORIGINS allowlists non-loopback
     # browser Origins for the /mcp Origin guard (bare http(s)://host[:port]
     # entries; a malformed entry refuses startup). Parsing/validation lives in
     # opencrab/mcp/protocol.py.
@@ -381,10 +380,8 @@ class Settings(BaseSettings):
 
     @property
     def is_local(self) -> bool:
-        # "pg" is deliberately excluded — it is a separate branch (make_*
-        # dispatches on storage_mode == "pg" explicitly in factory.py), not a
-        # local-SQLite variant like "kuzu".
-        return self.storage_mode in ("local", "kuzu")
+        """True when the graph, doc and SQL stores are SQLite files."""
+        return self.storage_mode == "local"
 
     @property
     def openai_api_bases(self) -> list[str]:
@@ -400,7 +397,7 @@ class Settings(BaseSettings):
     def vector_backend_resolved(self) -> str:
         """VECTOR_BACKEND 가 명시 설정되면 그대로, 미설정("")이면 조건부 기본값을
         반환한다. local 운영(is_local) + KURE 임베딩(openai) 조합에서만 sqlite-vec
-        을 기본으로 골라, docker 모드나 minilm(local) 임베딩에서는 기존 chroma
+        을 기본으로 골라, minilm(local) 임베딩에서는 기존 chroma
         경로를 그대로 유지한다. storage_mode=="pg" 는 4스토어 통합 모드이므로
         벡터도 무조건 pgvector(명시 VECTOR_BACKEND 설정이 여전히 최우선).
         자세한 규칙은 vector_backend 필드 주석 참고."""

@@ -2,7 +2,7 @@
 
 상태: 제안 (Proposed) · 최초 작성일: 2026-06-18 · 개정: 2026-07-03(post-chroma 3-백엔드 현행화) · 코드 구현 없음 (설계 문서)
 
-> **개정 배경:** 최초 작성 시점엔 벡터 백엔드가 Chroma 하나뿐이었고, 이 문서의 핵심 동기는 "적재 시 MCP 중지" 운영 제약과 `chroma.lock(LOCK_EX)` 회피였다. 현재는 `VECTOR_BACKEND`가 `chroma`/`sqlite-vec`/`pgvector` 3종이고, **로컬 모드 기본값이 이미 `sqlite-vec`로 바뀌었다** — chroma는 이제 예외 경로(docker 모드, `EMBEDDING_BACKEND=local` 롤백, 명시적 오버라이드)다. §1이 이 현행 아키텍처를 먼저 설명하고, chroma 전용이었던 배경 서술은 §10(이력)으로 압축했다. §2 이후의 실질 설계(신규 MCP write 도구, 배치·purge-replace)는 벡터 백엔드와 무관하게 대부분 유효하다.
+> **개정 배경:** 최초 작성 시점엔 벡터 백엔드가 Chroma 하나뿐이었고, 이 문서의 핵심 동기는 "적재 시 MCP 중지" 운영 제약과 `chroma.lock(LOCK_EX)` 회피였다. 현재는 `VECTOR_BACKEND`가 `chroma`/`sqlite-vec`/`pgvector` 3종이고, **로컬 모드 기본값이 이미 `sqlite-vec`로 바뀌었다** — chroma는 이제 예외 경로(`EMBEDDING_BACKEND=local` 롤백, 명시적 오버라이드)다. docker 모드(Neo4j, MongoDB, Chroma HTTP)는 2.0.0에서 없어졌다(#773). §1이 이 현행 아키텍처를 먼저 설명하고, chroma 전용이었던 배경 서술은 §10(이력)으로 압축했다. §2 이후의 실질 설계(신규 MCP write 도구, 배치·purge-replace)는 벡터 백엔드와 무관하게 대부분 유효하다.
 
 범위 확정: `pack_purge`(삭제) · `pack_ingest_chunks`(청크 배치) **두 신규 MCP write 도구 신설 포함**. `--fresh`(purge-replace)까지 MCP 무중단으로 달성한다.
 
@@ -19,18 +19,18 @@ VECTOR_BACKEND 명시됨?
   → 예: 그 값을 그대로 사용 (항상 최우선)
   → 아니오:
       STORAGE_MODE == "pg"                              → "pgvector"
-      is_local(STORAGE_MODE in {local, kuzu}) AND
+      STORAGE_MODE == "local" AND
         EMBEDDING_BACKEND == "openai"(기본값)            → "sqlite-vec"
-      그 외 (docker 모드이거나 EMBEDDING_BACKEND=local)   → "chroma"
+      그 외 (EMBEDDING_BACKEND=local)                    → "chroma"
 ```
 
-즉 **아무 설정 없이 로컬 모드를 그대로 실행하면 `sqlite-vec`가 기본이다.** chroma는 이제 docker 모드 표준이거나 명시적 롤백(`EMBEDDING_BACKEND=local`/minilm, 또는 `VECTOR_BACKEND=chroma` 오버라이드)일 때만 선택된다. 상세 매트릭스는 `docs/vector-backends.md` §2-3 참고.
+즉 **아무 설정 없이 로컬 모드를 그대로 실행하면 `sqlite-vec`가 기본이다.** chroma는 이제 명시적 롤백(`EMBEDDING_BACKEND=local`/minilm, 또는 `VECTOR_BACKEND=chroma` 오버라이드)일 때만 선택된다. 상세 매트릭스는 `docs/vector-backends.md` §2-3 참고.
 
 ### 1.2 백엔드별 적재 동시성 현황
 
 | 백엔드 | 적재 중 서빙 | 메커니즘 | 비고 |
 |---|---|---|---|
-| `chroma` | **불가** (MCP 중지 필요) | `PersistentClient`는 동일 persist 경로에 다중 프로세스 동시 쓰기 미지원 → `chroma.lock(LOCK_EX)` | 이제 로컬 chroma `PersistentClient` 를 여는 **모든** 소유자가 락을 잡는다 — `ChromaStore` 로컬 모드 인스턴스가 자기 수명 동안 보유하므로(#140) MCP·REST·CLI·마이그레이션이 함께 배제된다. docker 모드·레거시 롤백 한정 |
+| `chroma` | **불가** (MCP 중지 필요) | `PersistentClient`는 동일 persist 경로에 다중 프로세스 동시 쓰기 미지원 → `chroma.lock(LOCK_EX)` | 이제 로컬 chroma `PersistentClient` 를 여는 **모든** 소유자가 락을 잡는다 — `ChromaStore` 로컬 모드 인스턴스가 자기 수명 동안 보유하므로(#140) MCP·REST·CLI·마이그레이션이 함께 배제된다. 레거시 롤백 한정 |
 | `sqlite-vec` | **가능** (무중단) | graph/doc/sql과 동일한 SQLite **WAL** 규율. 리더는 락 없이 동시 진행, 라이터는 `busy_timeout(5s)`로 직렬화(`sqlite_vec_store.py` `_new_conn`) | **로컬 모드 신규 기본값**. 라이터는 여전히 **직렬화**(동시에 하나) — MVCC 아님 |
 | `pgvector`(`STORAGE_MODE=pg`) | **가능** (진짜 다중 라이터) | PostgreSQL **MVCC** — 리더가 라이터를 막지 않고, 라이터끼리도 행 단위로만 경합 | `opencrab/stores/factory.py`가 graph/doc/sql/vector 4스토어 전부 `PGGraphStore`/`PgDocStore`/`SQLStore`/`PgVectorStore`로 PG에 통합 배치. `EMBEDDING_BACKEND=openai`(KURE) 필수 |
 
@@ -38,15 +38,15 @@ VECTOR_BACKEND 명시됨?
 
 - **가벼운 로컬 배포(현행 stop-to-load에 가까운 워크로드):** `sqlite-vec` 무중단 ingest로 충분 — 별도 인프라 없이 "MCP 중지" 절차만 제거.
 - **진짜 동시 다중 라이터가 확정 요구(예: 백그라운드 로더 + 다수 MCP 클라이언트가 상시 동시 write, 또는 수백만 벡터 스케일):** `STORAGE_MODE=pg`로 이행 — 이것이 현재 아키텍처의 프로덕션/SaaS-스케일 답이다.
-- **chroma:** docker 모드 표준이거나 명시적 롤백일 때만 남는 레거시 경로. 원래의 단일-라이터 제약과 `chroma.lock` 워크어라운드가 그대로 적용된다(§10 이력 참고).
+- **chroma:** 명시적 롤백일 때만 남는 레거시 경로. 원래의 단일-라이터 제약과 `chroma.lock` 워크어라운드가 그대로 적용된다(§10 이력 참고).
 
 ### 1.3 그럼에도 MCP 경유 적재가 여전히 유효한 이유
 
 `sqlite-vec`/`pg`가 스토어 계층의 동시성 문제를 이미 해소했다고 해서 본 문서의 목표가 사라지는 건 아니다. 남는 이유는 셋:
 
-1. **로직 중복 제거.** 현행 로더 `load_local_packs.py`가 `make_*_store`+`OntologyBuilder`로 스토어를 직접 여는 경로가 `load_to_localcrab.py`(docker/Neo4j)와 중복 구현돼 있다(§1.5). MCP write 경로로 통일하면 스토어 API 변경 시 손봐야 할 지점이 하나로 준다.
+1. **로직 중복 제거.** 현행 로더 `load_local_packs.py`가 `make_*_store`+`OntologyBuilder`로 스토어를 직접 여는 경로가 `load_to_localcrab.py`(옛 docker 모드용)와 중복 구현돼 있다(§1.5). MCP write 경로로 통일하면 스토어 API 변경 시 손봐야 할 지점이 하나로 준다.
 2. **원자적 purge-replace가 지금 MCP에 없다.** `pack_ingest`는 있지만 팩 삭제(purge)는 MCP write 도구로 노출돼 있지 않다 — 백엔드와 무관하게 필요한 갭.
-3. **chroma 경로(docker 모드)에는 여전히 구조적으로 필요.** chroma를 쓰는 한 "쓰기 프로세스는 MCP 하나뿐"이라는 구조가 유일한 해法이다.
+3. **chroma 경로에는 여전히 구조적으로 필요.** chroma를 쓰는 한 "쓰기 프로세스는 MCP 하나뿐"이라는 구조가 유일한 해法이다.
 
 반대로 **`_write_lock()`(write.lock)은 현재 백엔드에 관계없이 모든 write 도구에 무조건 적용된다**(`dispatch_tool`, `opencrab/mcp/tools.py` — `WRITE_TOOLS`에 속하면 `_write_lock()`으로 직렬화). `chroma.lock`은 이제 chroma 클라이언트를 여는 주체가 곧 잡는 주체이므로 백엔드 분기 자체가 필요없지만(#140), `write.lock` 직렬화는 여전히 백엔드 무관하게 걸린다 — pg 모드에서는 스토어가 MVCC로 진짜 동시 라이터를 지원함에도 MCP 계층에서 인위적으로 한 번에 하나만 쓰게 된다. 이는 본 계획의 결함이 아니라 **향후 최적화 여지**로 기록해 둔다(§6 단점).
 
@@ -60,9 +60,9 @@ VECTOR_BACKEND 명시됨?
 |---|---|---|---|
 | ① | `load_local_packs.py` (외부 ops 스크립트, `~/opencrab-dump/scripts/ops/`) | 로컬 스토어 **직접** 적재(`make_*_store`+`OntologyBuilder`) + `--fresh` 삭제(`delete_pack`). 로더는 백엔드 무관 **무조건** `chroma.lock(LOCK_EX)`을 flock한다 — 다만 sqlite-vec/pg 백엔드에서는 `ChromaStore` 자체가 만들어지지 않아 아무도 이 락의 SH를 잡지 않으므로 EX 획득이 항상 즉시 성공해 **결과적으로 MCP 중지가 불필요**하다. chroma 백엔드일 때만 EX 실패 → MCP 중지 안내 경로가 발동한다 | **MCP 모드 전환 대상** |
 | ② | 대화 reingest hook — `hooks/claude/localcrab-session-end.sh` + `hooks/claude/localcrab-lib.sh` | **이미 MCP `pack_ingest` 경유**(append-only, purge 없음). `lc_call`이 `initialize`→`tools/call` 핸드셰이크 + 3회 재시도 + outbox 재시도 큐 구현 | **호환성 회귀 검증 대상** (신규 도구가 기존 `pack_ingest` 동작을 깨지 않는지) |
-| ③ | `load_to_localcrab.py` | Neo4j(STORAGE_MODE=docker) 벌크 적재. ①과 노드/엣지/청크 패스 **중복(복붙)** | **비목표**(별도 토폴로지, 영향분석만) |
+| ③ | `load_to_localcrab.py` | 옛 docker 모드(2.0.0에서 제거)의 벌크 적재. ①과 노드/엣지/청크 패스 **중복(복붙)** | **비목표**(별도 토폴로지, 영향분석만) |
 | 보조 | `backfill_kure.py`(vector/doc upsert만), `dump_*conversations.py` 3종(jsonl 변환 전단계, 스토어 미접근) | — | **비목표** |
-| 보조 | `scripts/migrate_chroma_to_sqlite_vec.py`, `migrate_sqlite_to_pg.py`, `migrate_add_binary_quantization.py`, `migrate_graph_to_ladybug.py` | 1회성 백엔드 이전 도구(재임베딩 불필요, 4스토어 1:1) | **비목표**(§9에서 포인터만) |
+| 보조 | `scripts/migrate_chroma_to_sqlite_vec.py`, `migrate_sqlite_to_pg.py`, `migrate_add_binary_quantization.py` | 1회성 백엔드 이전 도구(재임베딩 불필요, 4스토어 1:1) | **비목표**(§9에서 포인터만) |
 
 - **재사용 레퍼런스:** ②의 `lc_call`(`localcrab-lib.sh`)은 로더 MCP 클라이언트가 그대로 참고할 수 있는 기존 구현이다 — 특히 재시도·부분실패 처리·outbox 큐 패턴. (MCP HTTP가 stateless라 핸드셰이크 자체는 생략 가능하나 기존 hook과 동작 호환을 유지한다.)
 - **중복 경고:** ①③이 적재 로직을 복제하므로 스토어 API 변경 시 두 곳을 각각 손봐야 한다. 본 계획은 **①만 MCP로 전환**하고, ②는 호환성만 검증하며, ③의 중복 통합은 별건으로 남긴다.
@@ -193,7 +193,7 @@ VECTOR_BACKEND 명시됨?
 - 신규 서버 프로세스(chroma 서버 모드)나 전면 재적재가 불필요 — **가장 가벼운 경로**.
 - purge-replace까지 무중단으로 MCP 경로에 통합 — 현재 MCP에 없는 갭을 메운다(백엔드 무관).
 - 로더가 스토어를 직접 열지 않으므로 스토어 API 변경 시 손볼 지점이 하나로 준다(§1.3).
-- chroma 사용 시(docker 모드 등): "적재 시 MCP 중지" 운영 제약 제거, 다중 프로세스 제약을 구조적으로 회피(쓰기 프로세스가 MCP 1개).
+- chroma 사용 시: "적재 시 MCP 중지" 운영 제약 제거, 다중 프로세스 제약을 구조적으로 회피(쓰기 프로세스가 MCP 1개).
 - HTTP가 stateless라 로더 클라이언트가 단순(initialize 핸드셰이크 불필요). hook의 `lc_call` 재사용 가능.
 - 로컬에서는 stdio 전송을 쓰면 토큰 처리가 불필요하다(로컬 사용자로 자동 바인딩).
 - 적응형 배치 + JSON-RPC 배치 배열로 **대량 팩 로드 효율 확보**(왕복·락 횟수 절감, 짧은 락 점유 유지).
@@ -239,8 +239,6 @@ VECTOR_BACKEND 명시됨?
 - `scripts/migrate_chroma_to_sqlite_vec.py` — chroma → sqlite-vec (로컬 모드 신규 기본값으로 전환).
 - `scripts/migrate_sqlite_to_pg.py` — 4스토어(graph/doc/sql/vector) 1:1 이전, `STORAGE_MODE=pg`로 전환.
 - `scripts/migrate_add_binary_quantization.py` — 기존 sqlite-vec DB에 binary 2단계 양자화 컬럼 백필(`VECTOR_ANN=binary`).
-- `scripts/migrate_graph_to_ladybug.py` — 과거 그래프 스토어 kuzu → ladybug 이전 경로의
-  read-only inspection 포인터. 현재 apply는 qualification 전까지 fixture-only이다.
 
 백엔드 조합 매트릭스와 동시성 판단은 `docs/vector-backends.md` 참고.
 

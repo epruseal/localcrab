@@ -20,7 +20,6 @@ makes them meaningful.
 
 from __future__ import annotations
 
-import logging
 import os
 import subprocess
 import sys
@@ -596,60 +595,6 @@ class TestLockOrderInversionIsBounded:
                 holder.terminate()
                 holder.join(10)
 
-    def test_migration_bounds_its_write_lock_wait(self, tmp_path, monkeypatch):
-        """마이그레이션의 write.lock 획득이 무한 대기가 아니다.
-
-        위 테스트는 공유 쪽 상한만 본다. 배타 쪽 상한은 여기서 고정한다.
-        상한이 없으면 상대가 풀릴 때까지 무기한 매달린다.
-
-        소스를 파싱하지 않고 실제로 호출한다. timeout 인자의 존재만 확인하면
-        ``timeout=None`` 이 통과하는데 그것이 바로 무한 대기다."""
-        import multiprocessing
-        import sys as _sys
-        import time
-
-        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        scripts_dir = os.path.join(repo, "scripts")
-        if scripts_dir not in _sys.path:
-            _sys.path.insert(0, scripts_dir)
-        migrate_to_local = pytest.importorskip("migrate_to_local")
-
-        data_dir = str(tmp_path)
-        # Shrink the derived bound (chroma_lock_timeout + 60) to something a
-        # test can wait for, without hard-coding the derivation here.
-        monkeypatch.setenv("CHROMA_LOCK_TIMEOUT", "-58")
-        from opencrab.config import get_settings
-
-        get_settings.cache_clear()
-        try:
-            ready = multiprocessing.Event()
-            stop = multiprocessing.Event()
-
-
-            holder = multiprocessing.Process(
-                target=_hold_write_lock, args=(data_dir, ready, stop)
-            )
-            holder.start()
-            try:
-                assert ready.wait(30), "write.lock 보유자가 기동하지 않았다"
-                started = time.monotonic()
-                with pytest.raises(TimeoutError):
-                    migrate_to_local._migrate_vectors_locked(
-                        None, data_dir, "irrelevant", 1, logging.getLogger(__name__)
-                    )
-                elapsed = time.monotonic() - started
-                assert elapsed < 30, f"상한이 걸리지 않았다: {elapsed}s"
-                assert holder.is_alive(), "보유자가 도중에 죽어 대기가 끝난 것이다"
-            finally:
-                stop.set()
-                holder.join(30)
-                if holder.is_alive():
-                    holder.terminate()
-                    holder.join(10)
-        finally:
-            get_settings.cache_clear()
-
-
 class TestRestContextFailureAtomicity:
     def test_rest_build_context_closes_earlier_stores(self, tmp_path, monkeypatch):
         """엣지: REST 컨텍스트 빌더도 뒤쪽 팩토리 실패 시 앞을 닫는다.
@@ -666,9 +611,6 @@ class TestRestContextFailureAtomicity:
 
             def close(self) -> None:
                 closed.append(self._name)
-
-            def ensure_constraints(self) -> None:
-                pass
 
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
         monkeypatch.setattr(api_main, "make_graph_store", lambda s: Fake("graph"))
@@ -953,71 +895,6 @@ class TestNoFramePinsTheClientAtReleaseTime:
         assert observed == [True], (
             "잠금을 푸는 시점에 _connect 프레임이 여전히 클라이언트를 붙들고 있다"
         )
-
-    def test_migrate_to_local_does_not_pin_the_client(self, tmp_path, monkeypatch):
-        """에러: 벡터 마이그레이션 실패도 클라이언트를 프레임에 남기지 않는다."""
-        import gc
-        import logging as _logging
-        import sys as _sys
-        import weakref
-
-        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        scripts_dir = os.path.join(repo, "scripts")
-        if scripts_dir not in _sys.path:
-            _sys.path.insert(0, scripts_dir)
-        mtl = pytest.importorskip("migrate_to_local")
-        chromadb = pytest.importorskip("chromadb")
-
-        made = {"clients": 0}
-        client_ids: list[int] = []
-        refs: list = []
-
-        class FakeClient:
-            # Bound method on purpose: an inline
-            # `close = getattr(local_chroma, "close", None)` must have
-            # something to pin, or the defect is unobservable.
-            def close(self):
-                pass
-
-        def fake_persistent_client(*a, **k):
-            client = FakeClient()
-            made["clients"] += 1
-            client_ids.append(id(client))
-            refs.append(weakref.ref(client))
-            return client
-
-        monkeypatch.setattr(chromadb, "PersistentClient", fake_persistent_client)
-
-        def boom(http_client, local_chroma, *a, **k):
-            # Drop this stand-in's own references BEFORE raising: otherwise its
-            # frame anchors the client and the check below means nothing.
-            del http_client, local_chroma
-            raise RuntimeError("migrate boom")
-
-        monkeypatch.setattr(mtl, "migrate_vectors", boom)
-
-        caught = None
-        try:
-            mtl._migrate_vectors_locked(
-                None, str(tmp_path), "coll", 10, _logging.getLogger(__name__)
-            )
-        except RuntimeError as exc:
-            caught = exc
-
-        assert caught is not None and caught.__traceback__ is not None
-        assert made["clients"] == 1, "가짜 클라이언트가 만들어지지 않았다"
-
-        gc.collect()
-        tb = caught.__traceback__
-        while tb is not None:
-            for name, value in tb.tb_frame.f_locals.items():
-                assert id(value) not in client_ids, (
-                    f"traceback 프레임 {tb.tb_frame.f_code.co_name} 이 "
-                    f"클라이언트를 {name} 으로 붙들고 있다"
-                )
-            tb = tb.tb_next
-        assert refs[0]() is None, "잠금이 풀린 뒤에도 클라이언트가 살아 있다"
-
 
 class TestWindowsProcessWideRegistration:
     """Windows takes chroma.lock once per path per process (#140).
@@ -1316,9 +1193,6 @@ class TestContextBoundariesCoverEngineConstruction:
             def close(self) -> None:
                 closed.append(self._name)
 
-            def ensure_constraints(self) -> None:
-                pass
-
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
         for attr, name in (
             ("make_graph_store", "graph"),
@@ -1382,88 +1256,6 @@ class TestContextBoundariesCoverEngineConstruction:
         assert closed == ["billing_sql", "sql", "docs", "vector", "graph"], (
             f"전량 역순 정리가 되지 않았다: {closed}"
         )
-
-
-_OUTER_WAIT_PROBE = r"""
-import sys, logging
-sys.path.insert(0, sys.argv[1])
-import opencrab.locking as lk
-lk.chroma_lock_wait_timeout = lambda: 1.0
-sys.path.insert(0, sys.argv[2])
-import migrate_to_local as mtl
-try:
-    mtl._migrate_vectors_locked(None, sys.argv[3], "c", 1, logging.getLogger("p"))
-except TimeoutError as exc:
-    print("TIMEOUT:" + str(exc))
-except Exception as exc:
-    print("OTHER:" + type(exc).__name__ + ":" + str(exc))
-else:
-    print("COMPLETED")
-"""
-
-
-class TestOuterChromaLockWaitIsBounded:
-    """The outer chroma.lock acquisition must not wait forever (#140).
-
-    A server holding the lifetime shared lock would otherwise stall the vector
-    step indefinitely -- and by then the graph and document steps have already
-    written, so the operator is left with a hung command, a half-migrated
-    target, and nothing saying what blocked it.
-
-    The call runs in a CHILD process on purpose. Removing the bound makes the
-    call itself hang, so an in-process check would never reach its assertions:
-    the test would hang instead of failing.
-    """
-
-    def test_outer_wait_times_out_with_an_actionable_message(self, tmp_path):
-        """RED: 바깥 획득에 상한이 없으면 이 호출이 끝나지 않는다."""
-        import multiprocessing
-
-        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        data_dir = str(tmp_path)
-
-        ready = multiprocessing.Event()
-        stop = multiprocessing.Event()
-
-
-        holder = multiprocessing.Process(
-            target=_hold_chroma_lock, args=(data_dir, ready, stop, True)
-        )
-        holder.start()
-        try:
-            assert ready.wait(30), "공유 잠금 보유자가 기동하지 않았다"
-            out = subprocess.run(
-                [
-                    sys.executable, "-c", _OUTER_WAIT_PROBE,
-                    repo, os.path.join(repo, "scripts"), data_dir,
-                ],
-                capture_output=True, text=True, cwd=repo, timeout=60,
-            )
-            result = (out.stdout or "").strip()
-            assert result.startswith("TIMEOUT:"), (
-                f"유한 시간에 타임아웃으로 끝나지 않았다: {result!r} {out.stderr[-400:]}"
-            )
-            # The holder must still be alive: otherwise the wait ended because
-            # the peer went away, which proves nothing about the bound.
-            assert holder.is_alive(), "보유자가 먼저 죽어서 끝난 것이다"
-
-            msg = result[len("TIMEOUT:"):]
-            # Item by item. A vague "has guidance" check would pass a message
-            # that names the wrong kind of holder.
-            # The ACTUAL directory, not the literal "chroma.lock": the fixed
-            # sentence already contains that word, so matching it would pass a
-            # message that dropped the path entirely.
-            assert data_dir in msg, f"잠금 파일의 실제 경로가 없다: {msg}"
-            assert "shared" in msg and "exclusiv" in msg, (
-                f"공유·배타 두 가능성을 함께 안내하지 않는다: {msg}"
-            )
-            assert "Stop that process" in msg, f"조치가 없다: {msg}"
-        finally:
-            stop.set()
-            holder.join(30)
-            if holder.is_alive():
-                holder.terminate()
-                holder.join(10)
 
 
 _EXCLUSIVE_PROBE = r"""

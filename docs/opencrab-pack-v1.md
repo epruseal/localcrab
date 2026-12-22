@@ -17,6 +17,11 @@ validate -> Neo4j import/check -> Neo4j graph export -> package
 
 The ZIP is not just an archive. It is the promotion artifact.
 
+The `neo4j` names in this format are part of the contract. LocalCrab 2.0.0
+removed the Neo4j storage backend. Run the Neo4j import and check with your own
+Neo4j server. `opencrab export-neo4j-pack` reads the configured SQLite or
+PostgreSQL graph store.
+
 ## Required Layout
 
 ```text
@@ -41,7 +46,6 @@ parsed/
 ocr/
 images/
 clip/
-scripts/import_pack_graph_to_neo4j.py
 neo4j/import_status.json
 neo4j/export_status.json
 ```

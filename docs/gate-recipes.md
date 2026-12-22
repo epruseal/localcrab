@@ -167,6 +167,10 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
   실패하면 스킵이 아니라 실패로 처리된다(의도된 설계다. `sys.executable`로
   조용히 대체하지 않는다).
 - git 기록: `tests/test_versions_admin.py`의 옛 코드 시험은 #839 병합 커밋의 부모 트리를 기록에서 꺼낸다. 얕은 clone에서는 건너뛰지 않고 실패하므로 먼저 `git fetch --unshallow`를 실행한다(CI checkout은 `fetch-depth: 0`).
+- 시험의 순서와 위치: 시험 파일은 하나만 돌리거나 순서를 바꿔 돌려도, 다른 디렉터리에서
+  pytest를 불러도 결과가 같아야 한다. `tests/conftest.py`가 시험마다 환경 변수와
+  `get_settings` 캐시를 되돌리고 저장소 루트에서 시험을 돌린다. 계약은
+  `tests/test_suite_order_isolation.py`가 지킨다.
 - `--basetemp`: 6번의 회귀 대사 절에서 다룬다(파괴적 동작이라 별도 절보다
   대사 절차 안에서 설명하는 편이 낫다).
 - `--cov` 회피: 로컬 전체 스위트 재실행(회귀 대사용)은 `--cov` 없이 돈다.
@@ -280,9 +284,6 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
   `shutil.which("opencrab")`도 못 찾으면 실패(스킵 아님). 재현:
   `"<워크트리>/.venv/bin/pytest" tests/test_agent_plugin_smoke.py -v`
   (PATH에서 `opencrab` 실행파일을 뺀 상태).
-- **통합 테스트(Neo4j, MongoDB, Chroma)**: `OPENCRAB_INTEGRATION=1` 미설정
-  시 스킵. 재현: `OPENCRAB_INTEGRATION=1 "<워크트리>/.venv/bin/pytest" tests/ -v`
-  (해당 서비스가 로컬에 없는 상태에서 실행하면 접속 실패로 드러난다).
 
 ## 6. 회귀 대사
 
@@ -294,7 +295,7 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
   base와 작업을 같은 상한, 같은 변수로 돌린다.
 
   `<임시 루트>`는 저장소 밖 디스크 경로다. 이 머신의 시스템 임시 디렉터리(메모리
-  tmpfs)는 쓰지 않는다. `TMPDIR`을 `<임시 루트>`로 두고 `--basetemp`를 그 아래에 둔다. 일부 시험은 basetemp가 `tempfile.gettempdir()`나 시스템 임시 디렉터리 아래에 있기를 요구한다.
+  tmpfs)는 쓰지 않는다. `TMPDIR`을 `<임시 루트>`로 두고 `--basetemp`를 그 아래에 둔다. 시험의 결과는 basetemp의 위치에 기대지 않는다(#548). `TMPDIR`도 함께 옮기는 이유는 `tempfile`을 쓰는 시험과 하위 프로세스가 그 자리에 파일을 만들기 때문이다.
 
   재현 명령은 아래 한 줄이며, base 실행과 작업 실행은 이 줄에서 `<워크트리>`
   자리(cd 대상 경로, 파이썬 인터프리터 경로, 임시 경로, 로그 파일명의
@@ -840,9 +841,6 @@ find . -name '__pycache__' -type d -prune -exec rm -rf {} +
 | 테스트 | `test` 타깃 | `--cov=opencrab -o addopts='' --durations=30 --junitxml=.pytest_cache/pytest-results.xml` | 4번 참고, 회귀 대사는 `--cov` 없이 |
 | 커버리지 | `coverage` 타깃 | 위 `--cov` 포함 실행 | 게이트 값(`fail_under`)은 동일하게 발효, 로컬/CI 전용 구분 아님 |
 | 인터프리터 | venv의 `python --version`으로 확인 | `ci.yml`의 `python-version` 설정으로 확인 | 결과 불일치 시 우선 의심 축 |
-
-추가로 CI는 issue80 Neo4j 계열까지 disposable 컨테이너로 띄워 실행하지만
-로컬 기본 게이트는 그렇게 하지 않는다(5번과 연결).
 
 CI는 pytest의 느린 시험 목록을 로그에 남긴다. `Upload test results` 단계는
 이번 실행의 JUnit XML을 `pytest-results` 아티팩트로 수집한다. XML이 없거나

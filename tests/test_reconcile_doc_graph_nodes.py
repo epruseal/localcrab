@@ -83,10 +83,10 @@ class _FakeGraphStore:
 
 class _RejectingGraphStore:
     def inspect_graph_identity(self):
-        raise GraphReadCapabilityUnavailable("Neo4j/Kuzu 는 이 진단을 지원하지 않는다")
+        raise GraphReadCapabilityUnavailable("이 저장소는 이 진단을 지원하지 않는다")
 
     def graph_schema_state(self):
-        raise GraphReadCapabilityUnavailable("Neo4j/Kuzu 는 이 진단을 지원하지 않는다")
+        raise GraphReadCapabilityUnavailable("이 저장소는 이 진단을 지원하지 않는다")
 
 
 # ---------------------------------------------------------------------------

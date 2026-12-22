@@ -6,7 +6,7 @@
 (정규화된 노드·엣지) + `cloud/*.jsonl`(documents·chunks).
 
 **`opencrab.pack.assembler.assemble_pack_v1` 과는 별개 산출물이다 — 혼동 금지.**
-그쪽 소비자는 로컬 그래프 스토어·neo4j 임포트 경로이고, manifest 키는
+그쪽 소비자는 로컬 그래프 스토어 재적재와 팩을 Neo4j로 가져가는 외부 경로이고, manifest 키는
 `format_version`, 값은 `"opencrab-pack-v1"`(`-cloud-` 없음), 입력은 neo4j
 ingest jsonl·evidence 인덱스를 갖춘 스테이징 디렉터리, 산출물에는 이 모듈에 없는
 neo4j 아티팩트·해시·품질 리포트가 있다. 교차 참조 0건 — 통합하지 마라.

@@ -548,6 +548,77 @@ def test_alive_primary_that_never_failed_is_not_skipped_by_budget(scenario: str)
         assert prims[1].successes == 1
 
 
+@pytest.mark.parametrize(
+    ("quiet", "served_by_second"), [(3600.0, True), (300.0, False)], ids=["old-failure", "recent-failure"]
+)
+def test_an_old_failure_does_not_send_the_whole_input_to_the_fallback(
+    quiet: float, served_by_second: bool
+) -> None:
+    """#594: B 는 한 번 실패한 뒤 복구됐지만 A 가 계속 처리해 실패 기록이 남아 있다. A 가 예산
+    이상 쓰고 실패하면, 기록이 오래됐을 때 B 가 처리하고 최근이면 종전처럼 건너뛴다."""
+    ef, clk, led, (a, b), fb = _build(2)
+    _call(ef, clk, led, gap=15.0)  # 둘 다 한 번 실패한다
+    a.alive = b.alive = True
+    t_end = clk() + quiet
+    while clk() < t_end:
+        _call(ef, clk, led, gap=60.0)  # A 가 처리하므로 B 는 시도되지 않는다
+    assert len(b.attempts) == 1
+    a.alive, a.cost = False, 20.0  # 여러 배치를 처리한 뒤 실패하는 호출
+    before = fb.calls
+    _call(ef, clk, led, gap=1.0)
+    assert (b.successes, fb.calls - before) == ((1, 0) if served_by_second else (0, 1))
+
+
+@pytest.mark.parametrize(("early", "served_by_second"), [(0.0, True), (0.5, False)])
+def test_failure_memory_ends_exactly_at_its_limit(early: float, served_by_second: bool) -> None:
+    ef, clk, led, (a, b), fb = _build(2)
+    _call(ef, clk, led, gap=0.0)
+    b_failed_at = b.fail_ends[0]
+    b.alive = True
+    a.cost = 20.0
+    # B 의 차례는 A 가 20초를 쓰고 실패한 시각에 온다.
+    turn = b_failed_at + 15.0 + 600.0 - early
+    clk.advance(turn - 20.0 - clk())
+    fb.calls = 0
+    _call(ef, clk, led, gap=0.0)
+    assert clk() - (0.0 if served_by_second else fb.cost) == pytest.approx(turn)
+    assert (b.successes, fb.calls) == ((1, 0) if served_by_second else (0, 1))
+
+
+def test_old_failures_add_at_most_one_attempt_per_memory_period() -> None:
+    """#594의 대가: 폴백이 600초보다 오래 걸리면 다음 호출은 죽은 셋을 모두 시도한다. 그래도
+    한 원격의 시도 사이 간격은 600초보다 길다."""
+    ef, clk, led, prims, fb = _build(3, fb_cost=1000.0)
+    costs = [_call(ef, clk, led, gap=1.0) for _ in range(6)]
+    assert costs == [24.0] * 6
+    assert fb.calls == 6
+    for p in prims:
+        assert all(b - a > 600.0 for a, b in zip(p.attempts, p.attempts[1:], strict=False))
+
+
+def test_an_old_failure_still_counts_for_the_next_backoff() -> None:
+    """#594: 오래된 기록은 예산 검사에서만 빠진다. 다시 실패하면 간격은 이어서 늘어난다."""
+    ef, clk, led, (a, b), _ = _build(2)
+    _call(ef, clk, led, gap=15.0)  # 둘 다 한 번 실패한다
+    a.alive = True
+    _call(ef, clk, led, gap=3600.0)  # A 가 처리하고 B 의 기록은 오래된다
+    a.alive, a.cost = False, 20.0
+    _call(ef, clk, led, gap=16.0)  # B 도 다시 실패한다: 두 번째 연속 실패, 30초
+    assert len(b.attempts) == 2
+    a.cost = 0.0
+    _call(ef, clk, led, gap=1.0)
+    assert (len(a.attempts), len(b.attempts)) == (4, 2)
+
+
+def test_a_primary_without_a_failure_is_not_a_retry_target_right_after_boot() -> None:
+    """time.monotonic 은 부팅 직후 작은 값이다. 실패 기록이 없는 원격의 기한 0 을 최근 기록으로
+    읽으면 정상 원격을 건너뛴다."""
+    ef, clk, led, (a, b), fb = _build(2, cost=20.0, alive=(1,))
+    clk.t = 0.0
+    _call(ef, clk, led, gap=1.0)
+    assert (len(a.attempts), b.successes, fb.calls) == (1, 1, 0)
+
+
 def test_recovered_primary_is_reused_after_backoff_expires() -> None:
     ef, clk, led, prims, _ = _build(1)
     p = prims[0]

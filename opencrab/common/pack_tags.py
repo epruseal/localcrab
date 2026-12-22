@@ -29,8 +29,7 @@ from typing import Any
 LEGACY_PACK_ALIAS_KEY = "pack"
 
 # 폐기된 키. 라이브 행에는 남아 있지만 새 변환은 만들지 않는다. 증분 대조에서
-# 빼지 않으면 전 행이 매 런 chg 로 잡히고, neo4j 는 전달된 키만 SET 하므로
-# 재기록해도 이 키가 사라지지 않아 그 재기록이 영구히 반복된다.
+# 빼지 않으면 이 키를 가진 전 행이 chg 로 잡힌다.
 RETIRED_KEYS = frozenset({LEGACY_PACK_ALIAS_KEY})
 
 
@@ -68,10 +67,11 @@ def canonicalize_pack_alias(tags: MutableMapping[str, Any]) -> None:
         return
     alias = tags[LEGACY_PACK_ALIAS_KEY]
     if alias != pack_id:
+        # 값은 싣지 않는다(#613). pack_id를 생략한 요청에서는 이 값이 저장소가 고른 기본 팩 id이고,
+        # 이 문장은 응답에 실린다.
         raise ValueError(
             f"properties.{LEGACY_PACK_ALIAS_KEY} is a retired alias of pack_id and "
-            f"cannot disagree with it (got {alias!r} vs pack_id {pack_id!r}); "
-            "drop it and set pack_id alone"
+            "cannot disagree with it; drop it and set pack_id alone"
         )
     del tags[LEGACY_PACK_ALIAS_KEY]
 

@@ -25,7 +25,7 @@
 | `live_data.py` | 쓰기 경로 공통 가드 — 대상 데이터 디렉터리가 실재하는지 확인 | 값을 어떤 방식으로도 정규화(expanduser 등)하지 않는다 — 정규화는 항상 수용 집합을 넓히고, 넓어진 만큼이 엉뚱한 저장소로 잘못 쓸 위험이다 |
 | `gates/` | 구조 품질 게이트 3종 — `dangling.py`(참조 무결성 + evidence/chunk 대사), `grammar_fit.py`(적재 시 grammar로 튕길 엣지 사전 예측), `score.py`(100점 루브릭 채점 `grade_pack`) | **판정만 하고 출력하지 않는다** — 형식·argv·종료코드는 호출자 CLI 몫. 팩 종류별 도메인 지식(어느 팩이 어떤 출처를 가져야 하는가 등)은 여기 두지 않는다 — 그러면 패키지가 특정 팩 컬렉션을 알게 되어 단방향 의존이 깨진다 |
 | `cloud.py` | 3-jsonl → `opencrab-cloud-pack-v1` ZIP (OpenCrab Cloud 업로드용) | `assembler.py`와는 **다른 산출물** — 아래 참조 |
-| `assembler.py` | 스테이징 디렉토리 → `opencrab-pack-v1` ZIP ([`opencrab-pack-v1.md`](./opencrab-pack-v1.md) 형식, 로컬 그래프 스토어·Neo4j 재현용) | `manifest.json`의 `format_version` 키(`cloud.py`는 `format` 키) |
+| `assembler.py` | 스테이징 디렉토리 → `opencrab-pack-v1` ZIP ([`opencrab-pack-v1.md`](./opencrab-pack-v1.md) 형식, 그래프 저장소 재적재와 외부 Neo4j 재현용) | `manifest.json`의 `format_version` 키(`cloud.py`는 `format` 키) |
 | `neo4j_export.py` | 그래프 스냅샷 → Pack v1의 Neo4j ingest 아티팩트 | `assembler.py`가 소비 |
 
 ## JSONL writer newline contract
@@ -39,7 +39,6 @@ JSONL text writers open their output with `newline="\n"`. This preserves LF as t
 | `assembler.py` `_write_jsonl` | assembled Pack files | `Path.write_text(newline="\n")` |
 | `neo4j_export.py` | Neo4j ingest file | `newline="\n"` |
 | `cloud.py` `jsonl_bytes` | ZIP JSONL entries | `jsonl_bytes` encodes StringIO content as UTF-8 bytes; no file text translation applies |
-| `export_pack_graph_from_neo4j.py` | graph export | `newline="\n"` |
 | `build_nemotron_personas_korea_pack.py` | staged graph, evidence, and ingest files | `newline="\n"` |
 | `reconcile_doc_graph_nodes.py` `RecordWriter` | reconciliation run record | `newline="\n"` |
 | `repair_store_mismatch_499.py` `Progress` and `publish_run` | repair progress record, candidate file | `newline="\n"`; `publish_run` writes encoded bytes, so no text translation applies |
@@ -54,7 +53,7 @@ This table excludes JSONL readers, test fixtures, logs, and writers for non-JSON
 
 | | `cloud.py` (`build_cloud_zip`) | `assembler.py` (`assemble_pack_v1`) |
 |---|---|---|
-| 소비자 | OpenCrab Cloud 업로드 파이프라인 | 로컬 그래프 스토어 / Neo4j 임포트 경로 |
+| 소비자 | OpenCrab Cloud 업로드 파이프라인 | 그래프 저장소 재적재 / 팩을 Neo4j로 가져가는 외부 경로 |
 | manifest 키 | `format` = `"opencrab-cloud-pack-v1"` | `format_version` = `"opencrab-pack-v1"` |
 | 입력 | `nodes/edges/chunks.jsonl` 3파일 평면 디렉터리 | Neo4j ingest jsonl·evidence 인덱스를 갖춘 스테이징 디렉터리 |
 | 산출물 | `graph/*.jsonl`(정규화 노드·엣지) + `cloud/*.jsonl`(documents·chunks) | Neo4j 아티팩트·해시·품질 리포트 포함 |
@@ -180,8 +179,7 @@ callable 벡터 metadata 훅은 증분 진입에서 거부한다. 직접 청크�
   청크축은 이 두 상수를 쓰지 않는다. `transform_chunk_meta` 가 파일 쪽 meta 를 만들 때
   `apply_pack_tag` 로 그 자리에서 별칭을 버리고, 비교 직전에는 `strip_retired_keys` 로
   라이브 쪽 meta 에서 뺀다. 빼지 않으면 그 키를 가진 라이브 행이 매 증분 전량 chg 로
-  잡히는데, neo4j 의 upsert 는 전달된 키만 SET 하므로 재기록해도 사라지지 않아 그
-  재기록이 영구히 반복된다.
+  잡힌다.
 - **노드축 증분 대조는 필터를 걸기 전에 `prepare_node` 로 원본 `props` 를 먼저
   검증한다(#379).** `STORED_NODE_IGNORED_KEYS`/`FILE_NODE_IGNORED_KEYS` 필터는 값을
   검증하지 않고 키만 뺀다. 어떤 필터 키 구성에서도 `prepare_node` 검증 단계 없이
@@ -220,14 +218,12 @@ callable 벡터 metadata 훅은 증분 진입에서 거부한다. 직접 청크�
   뜻이다. 이 신호는 `doc_row_missing` 판정 자체(이번 런 시작 시점에 doc 스토어를
   직접 읽은 사실)에서 나오고, `add_node` 가 반환하는 `res["stores"]["docs"]` 상태
   문자열에는 기대지 않는다. 그 문자열은 문서 upsert 성공 뒤 같은 try 블록의
-  audit_log 실패(`MongoDB.log_event`)가 덮어써 오염될 수 있다(#375). 그래서 doc
+  audit_log 실패(`log_event`)가 덮어써 오염될 수 있다(#375). 그래서 doc
   자체는 잘 써졌는데 audit_log 만 실패한 경우를 이 신호는 "doc 쓰기 실패"로
   오집계하지 않는다.
 
-  **이 수렴은 CAS 갱신이 properties 를 전량 치환한다는 데 기댄다.** SQL 백엔드는 properties
-  열을 통째로 쓴다. neo4j 는 사전 검사를 라이브 속성 재계산으로 하고 실제 쓰기는 저장된
-  `node_digest` 속성으로 CAS 를 걸어 **출처가 둘**이다. 두 값이 갈리면 갱신이 0행을 잡아
-  드리프트가 해소되지 않는다. 그 축은 #298 이 추적한다.
+  **이 수렴은 CAS 갱신이 properties 를 전량 치환한다는 데 기댄다.** 두 백엔드 모두 properties
+  열을 통째로 쓴다.
 - **라이브 잔여분은 청소하지 않는다.** 읽는 코드가 없어 무해하다. 확인하고 싶으면
   실행 중인 백엔드에 대해 읽기 전용으로 센다(아래는 로컬 SQLite 예시 — 다른 백엔드·다른
   축은 같은 형태로 각자 질의해야 한다):
@@ -393,13 +389,10 @@ row-at-a-time 기록은 되돌리지 않는다. 단일 SQLite 모드는 일반 g
   `reclassify_node` 는 인접 엣지의 타입 스냅샷을 같은 트랜잭션에서 다시 쓰므로, 뒤이은 엣지
   교체는 새 끝점 타입으로 digest 를 읽는다. `applied` 는 쓰기 전에 키를 담으므로 교체했든 실패했든
   `incremental_finalize` 가 그 엣지를 지우지 않는다.
-- **Neo4j**: 이 경로의 Cypher 는 시험에서 실행하지 않았다. `update_edge` 가 저장된
-  `edge_digest` 속성을 요구하므로 그 속성이 없는 옛 엣지는 교체되지 않고 err 로 남는다.
 - **#524, 갱신 메서드의 인가 계약**: `update_edge` 와 `update_edges_batch` 는 저장소 계층이라
   principal 이나 등록부를 읽지 않는다(`upsert_edge`, `delete_edge`, `update_node` 와 같다). 팩 쓰기가
   단건 `update_edge` 에 닿는 길은 `OntologyBuilder.add_edge(replace_own=True)` 하나이며, 호출 앞에
-  최상위 `authorize` 문장이 있다(Neo4j 의 `update_edges_batch` 가 저장소 계층 안에서 `update_edge` 를
-  부르는 길은 별개다). 팩 쓰기가 `update_edges_batch` 를 부르는 곳은 없다. 다른 호출자는
+  최상위 `authorize` 문장이 있다. 팩 쓰기가 `update_edges_batch` 를 부르는 곳은 없다. 다른 호출자는
   `owner_pack_id` 에 대해 `write_gate.authorize` 를 먼저 불러야 한다. `tests/test_edge_update_gate_guard.py` 는 두 이름을 가리키는 프로덕션 참조가
   허용표 밖에 있거나 빌더 안의 참조가 `authorize` 뒤에 있지 않으면 실패한다. 한계가 둘 있다.
   실행 중에 조립한 이름은 정적 검사로 볼 수 없고, 패키지 밖 호출자는 이 문서 계약으로만

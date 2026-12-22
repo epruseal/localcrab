@@ -155,7 +155,6 @@ class TestNormal:
         exc = exc_type("handler internal failure")
         graph = MagicMock()
         graph.get_node_by_id_scoped.side_effect = exc
-        del graph.run_cypher
         context = {"neo4j": graph, "sql": SQLStore("sqlite:///:memory:")}
         with patch("opencrab.mcp.tools._get_context", return_value=context):
             response = server.handle_request(

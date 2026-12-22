@@ -7,8 +7,7 @@ Defect this pins down (observed 2026-07-29 on a fresh local-mode deployment,
 fell back to ``_space_to_default_type(space)`` whenever the lookup returned
 None. A None lookup means *the node does not exist*, so the fallback invented a
 type and the SQL backends wrote the edge anyway -- their ``upsert_edge`` is a
-plain INSERT with no endpoint check, unlike ``Neo4jStore.upsert_edge`` which
-uses MATCH and writes nothing.
+plain INSERT with no endpoint check.
 
 The invented type was the space's first declared node type (resource ->
 Project, subject -> User). Because ``graph_edges``' primary key includes

@@ -117,6 +117,8 @@ Settings와 factory 연결은 시제품에 넣지 않았다. 3단계에서 넣�
 
 ### 단계 5. 폐기 백엔드 제거
 
+> 결정 변경(#773): 아래 계획 가운데 둘을 바꿨다. 제거는 백엔드마다가 아니라 세 묶음(Kuzu와 docker 모드, Chroma, 이름 정리)으로 한다. 이관 도구는 호환 기간 동안 유지하지 않고 백엔드와 함께 지운다. 도구가 지운 저장소 구현과 드라이버를 import하므로 남기면 의존을 뺄 수 없다. 이관은 제거 전 코드로 한다([이관 문서 8절](./migrations.md#8-지운-백엔드에서-sqlite로)).
+
 - 내용: Chroma, MongoDB, Neo4j, Kuzu 경로와 그 의존을 제거한다. 백엔드마다 한 PR이다. 제거 순서는 사용처가 적고 이관 도구가 이미 있는 것부터 정한다.
 - `neo4j`, `chromadb`, `pymongo`는 필수 의존이다. 제거하면 local 모드만 쓰는 설치가 가벼워진다. 이관 도구(`scripts/migrate_chroma_to_sqlite_vec.py`, `scripts/migrate_sqlite_to_pg.py`, `scripts/migrate_to_local.py`)는 호환 기간 동안 유지한다.
 - 받아들임 기준:
@@ -216,6 +218,7 @@ python -m opencrab.stores.single_restore <세트 디렉터리> --apply    # root
 ```
 
 - 종료 코드: 0은 전부 통과다. 1은 보존 링크를 거는 단계 앞의 거부다(설정 읽기, 사전 점검, 수명 잠금, `write.lock`, 임시 복사). root의 두 파일은 그대로다. 임시 복사가 실패한 뒤 임시 이름 정리까지 실패한 드문 경우에만 `.restore-tmp-*` 이름이 남는다(#692). 2는 root가 바뀌었을 수 있는 오류다. 교체 중 오류, 교체 뒤 점검(무결성과 행 수) 불일치, `write.lock` 구간의 예외, 교체 뒤 결속 검증 실패, 예상하지 못한 실패가 여기에 든다. 사람이 보존 이름과 임시 이름을 보고 판단한다. 3은 이전 적용이 남긴 `.restore-tmp-*`나 `.restore-saved-*` 이름을 root에서 발견한 거부이고 root는 그대로다.
+- root의 `single.db.<표 이름>.anncache`는 벡터 검색용 유도 파일이다(#956). 복원 명령은 건드리지 않는다. 되돌린 DB를 처음 여는 프로세스가 맞지 않는 파일을 지운다.
 - 되돌리기 전에 옛 `single.db`, `billing.db`와 곁파일(`-wal`, `-shm`, `-journal`)을 지우지 않고 `<이름>.restore-saved-<적용 id>`로 남긴다. 임시 복사본은 `<이름>.restore-tmp-<적용 id>`다. 보존 이름이나 임시 이름이 하나라도 root에 있으면 재복원은 rc 3으로 거부한다. 그 이름을 확인해 치우거나 옮긴 뒤 다시 실행한다.
 - 임시 복사 뒤, 보존 링크를 걸기 전에 판본 표가 있는 사본은 판본 기록선의 `epoch`를 새 값으로 바꾸고 WAL을 반영하고 fsync한다(S2b, `docs/issue-811-time-migration.md` 8.1절, #845). 이 단계가 실패하면 임시 사본을 지우고 rc 1로 끝나며 root는 그대로다. 판본 표가 없는 사본은 이 단계를 건너뛴다.
 - 교체 순서는 `single.db` 보존 링크를 가장 먼저 걸고 `single.db` rename을 가장 나중에 한다. 그 사이 중단되면 live `single.db`의 링크 수가 2라 factory 경유 열기가 `file must be regular and have one link`로 거부된다. 이 거부는 의도한 닫힌 실패다.
@@ -333,7 +336,7 @@ factory를 거치지 않고 `single.db`를 여는 경로가 있다(`opencrab/sto
 - P9 경로 조건 확인. 기본 경로와 그 부모의 `realpath`가 자기 자신과 같은지, 기본 경로가 마운트 지점이 아닌지 확인한다(`findmnt -n <경로>`가 출력을 내지 않아야 한다). 마운트 지점이면 그 디렉터리를 rename할 수 없다. 사본 시험 전에 한 번, 전환 당일에 한 번 더 한다. 다르면 게시가 거부되므로 시작하지 않는다.
 - P10 `build_nemotron_personas_korea_pack.py`의 기능 제한. 이 스크립트는 단일 모드에서 쓸 수 없다. 단일 root를 가리키면 거부되고 root 밖 데이터 디렉터리로 돌리면 다섯 파일 구조의 별도 작업이라 운영 root에 반영되지 않는다. 이 스크립트가 만든 stage 산출물만 P3의 방법으로 `root/packs/`에 옮길 수 있다.
 
-기본 출력 경로가 `packs/` 아래인 오프라인 스크립트 셋(`export_pack_graph_from_neo4j.py`, `import_pack_graph_to_neo4j.py`, `build_nemotron_personas_korea_pack.py`)은 단일 root 안에서 거부가 유지된다. 이 스크립트 셋을 스위치 뒤에 다시 쓰려면 root 밖 경로로 실행하고 완성된 산출물만 옮긴다.
+기본 출력 경로가 `packs/` 아래인 오프라인 스크립트 `build_nemotron_personas_korea_pack.py`는 단일 root 안에서 거부가 유지된다(당시의 Neo4j 내보내기와 가져오기 스크립트 둘은 #773에서 지웠다). 이 스크립트를 스위치 뒤에 다시 쓰려면 root 밖 경로로 실행하고 완성된 산출물만 옮긴다.
 
 ### 8.7 설정 순서
 
@@ -554,7 +557,7 @@ mkdir <TMP>
 <HEAVY> <PY> <REPO>/scripts/merge_sqlite_stores.py --source-dir <DATA_PARENT>/<SETC> --publication-root <ROOT> --evidence-file <DATA_PARENT>/evidence.json
 ```
 
-- 합격: `publication mode is not ready`와 rc 2다. 계획 모드의 정상 출력이다. 원본 세트 경로와 게시 root가 위 값과 같은지 읽는다.
+- 합격: `publication mode is not ready`와 rc 2다. 계획 모드의 정상 출력이다. `source files lost required tables`가 나오면 원본에 7.1절의 늘 있어야 하는 표가 없다(#963). 종료 코드는 같으므로 문장으로 가른다. 게시하지 않고 갈래 E로 간다. 원본 세트 경로와 게시 root가 위 값과 같은지 읽는다.
 
 ```bash
 env SQLITE_TMPDIR=<TMP> <HEAVY> <PY> <REPO>/scripts/merge_sqlite_stores.py --source-dir <DATA_PARENT>/<SETC> --publication-root <ROOT> --evidence-file <DATA_PARENT>/evidence.json --apply --verify --immutable-source > <RUN>/3-merge.out 2>&1

@@ -647,8 +647,8 @@ def migrate_sql(
         _copy_natural_key(spec)
 
     src.close()
-    # SQLStore has no close(); dispose its private engine directly (the store
-    # was created here solely to run its idempotent PG ensure-schema).
+    # Empty the connection pool of the engine that ``main`` shares between the
+    # migrations. The next migration opens new connections on the same engine.
     if getattr(store, "_engine", None) is not None:
         store._engine.dispose()
     return counts
