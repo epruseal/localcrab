@@ -153,6 +153,24 @@ def test_cancel_slot_clears_the_handler_and_reports_an_open_transaction(tmp_path
     store.close()
 
 
+def test_cancel_slot_covers_the_read_connection_of_the_search(tmp_path):
+    """#851: the node search reads on the read connection, so the handler goes there too."""
+    store = _slot_store(tmp_path)
+    slot = faults._CancelSlot(store)
+    read_conn = store._fts_read_conn()
+    handler = _Counting()
+    slot.call(handler, lambda: read_conn.execute(_HEAVY).fetchone())
+    seen = handler.calls
+    assert seen > 0
+    read_conn.execute(_HEAVY).fetchone()
+    assert handler.calls == seen
+    assert slot.state() is None
+    read_conn.execute("BEGIN")
+    assert slot.state() == {"read_in_tx": True}
+    read_conn.rollback()
+    store.close()
+
+
 def test_cancel_slot_reports_a_replaced_connection_that_stays_open(tmp_path):
     store = _slot_store(tmp_path)
     slot = faults._CancelSlot(store)
