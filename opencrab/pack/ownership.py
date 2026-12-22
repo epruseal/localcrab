@@ -328,7 +328,8 @@ def _insert_pack(
 
 
 class ContentStores(NamedTuple):
-    """The stores that hold pack content under a ``pack_id`` tag."""
+    """The stores that hold pack content under a ``pack_id`` tag. ``vec`` is
+    None in a context without a vector store, as in ``OntologyBuilder``."""
 
     graph: Any
     docs: Any
@@ -347,7 +348,7 @@ def leftover_content(sql: Any, stores: ContentStores, pack_id: str) -> str | Non
         return "the version loader record"
     for name, store in (("the graph", stores.graph), ("a vector table", stores.vec),
                         ("the document store", stores.docs)):
-        if store.has_pack_rows(pack_id):
+        if store is not None and store.has_pack_rows(pack_id):
             return name
     return None
 
