@@ -83,7 +83,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 판본 쓰기 켜기 | 단일 SQLite의 판본 표, 트리거, `packs.member_gen`과 적재 기록 표 | 11 |
 | PostgreSQL 판본 설치와 복원 | 판본 표와 보호 트리거, 등록부 세대 열과 적재 기록 표 | 12 |
 | 엣지 팩 색인과 옛 코드로 되돌리기 | SQLite 그래프 저장소의 선택 색인 하나. 명령 없이 첫 그래프 쓰기가 만든다 | 13 |
-| 원문 변경 기록과 옛 코드로 되돌리기 | SQLite 문서 저장소의 표 하나와 트리거 여섯. 명령 없이 첫 원문 저장이 만든다 | 14 |
+| 원문 변경 기록과 옛 코드로 되돌리기 | SQLite 문서 저장소의 표 하나와 트리거 셋. 명령 없이 첫 원문 저장이 만든다 | 14 |
 
 모든 절차는 이 틀을 따른다. 틀에 없는 항목은 각 절에서 따로 적는다.
 
@@ -396,9 +396,10 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 
 ## 14. 원문 변경 기록과 옛 코드로 되돌리기
 
-문서 저장소의 표 `doc_source_changes`와 트리거 여섯은 저장이 끼어도 다음 검색이 원문 FTS 행 지도를 전부 다시 만들지 않게 한다(#955). 동작은 [원문 FTS 문서 3절](issue-814-fts-scope-stats.md#3-흐름-opencrabstores_source_fts_rankpy)에 있다. 이관 명령은 없다. 기록이 없는 SQLite 저장소에 처음으로 원문을 저장하는 호출이 그 쓰기 트랜잭션 안에서 만든다. 옛 행을 채우지 않으므로 만드는 시간은 저장소 크기와 무관하다. 저장소를 열거나 읽기만 하는 명령은 만들지 않는다. 기록이 없어도 검색 결과는 같고 느릴 뿐이다. PostgreSQL 저장소는 바뀌지 않는다.
+문서 저장소의 표 `doc_source_changes`와 트리거 셋은 저장이 끼어도 다음 검색이 원문 FTS 행 지도를 전부 다시 만들지 않게 한다(#955). 동작은 [원문 FTS 문서 3절](issue-814-fts-scope-stats.md#3-흐름-opencrabstores_source_fts_rankpy)에 있다. 이관 명령은 없다. 기록이 없는 SQLite 저장소에 처음으로 원문을 저장하는 호출이 그 쓰기 트랜잭션 안에서 만든다. 옛 행을 채우지 않으므로 만드는 시간은 저장소 크기와 무관하다. 저장소를 열거나 읽기만 하는 명령은 만들지 않는다. 기록이 없어도 검색 결과는 같고 느릴 뿐이다. PostgreSQL 저장소는 바뀌지 않는다.
 
-- 만들지 못하면 `source change log not built` 경고를 남긴다. FTS5 그림자 표에 트리거를 만들지 못하게 하는 SQLite의 방어 모드 연결이 그런 경우다. 원래 저장은 이어지고, 같은 저장소 객체는 다시 시도하지 않는다. 입출력 오류처럼 SQLite가 트랜잭션 전체를 되돌리는 실패에서는 그 저장도 실패로 보고된다.
+- 만들지 못하면 `source change log not built` 경고를 남긴다. 원래 저장은 이어지고, 같은 저장소 객체는 다시 시도하지 않는다. 입출력 오류처럼 SQLite가 트랜잭션 전체를 되돌리는 실패에서는 그 저장도 실패로 보고된다.
+- 트리거는 `doc_sources`에만 있다. FTS5의 그림자 표에 트리거가 있으면 방어 모드의 연결이 DB 전체를 읽지 못한다. `sqlite3` 명령줄 도구는 방어 모드가 기본이다.
 - 표는 최근 16384행만 남긴다. 파일 크기는 더 늘지 않는다.
 - 표를 만들면 `schema_version`이 바뀌지만, 그때 유효한 FTS rowid 보호의 인증(#918)은 같은 트랜잭션에서 이어 적는다. 그래서 배포 뒤 첫 쓰기가 FTS 색인 전체를 다시 읽지 않는다. 아래 문장으로 기록을 지우는 일은 인증을 무효로 만든다. 그 뒤의 첫 노드 쓰기와 첫 원문 쓰기는 한 번씩 색인 전체를 읽는다. 시점과 규모를 재는 방법은 [13절](#13-엣지-팩-색인과-옛-코드로-되돌리기)과 같다.
 - 표만 지우면 트리거가 남아 원문의 삭제, 팩 이동과 직접 수정이 `no such table`로 실패한다. 다음 원문 저장이 표와 트리거를 다시 만들면 풀린다. 지울 때는 아래 문장을 모두 쓴다.
@@ -428,14 +429,11 @@ BEGIN IMMEDIATE;
 DROP TRIGGER IF EXISTS doc_source_changes_ai;
 DROP TRIGGER IF EXISTS doc_source_changes_au;
 DROP TRIGGER IF EXISTS doc_source_changes_ad;
-DROP TRIGGER IF EXISTS doc_source_changes_fts_ai;
-DROP TRIGGER IF EXISTS doc_source_changes_fts_au;
-DROP TRIGGER IF EXISTS doc_source_changes_fts_ad;
 DROP TABLE IF EXISTS doc_source_changes;
 COMMIT;
 ```
 
-검증: 아래 문장의 결과가 0이고, 옛 코드로 서비스를 시작한 뒤 원문 저장이 성공하는지 확인한다. 재현 명령: `pytest tests/test_issue955_fts_row_map.py tests/test_issue955_source_change_log.py -k "creat or drop or guarded or old"`.
+검증: 아래 문장의 결과가 0이고, 옛 코드로 서비스를 시작한 뒤 원문 저장이 성공하는지 확인한다. 재현 명령: `pytest tests/test_issue955_fts_row_map.py tests/test_issue955_source_change_log.py -k "creat or drop or guarded or old or removal"`.
 
 ```sql
 SELECT count(*) FROM sqlite_master WHERE name LIKE 'doc_source_changes%';

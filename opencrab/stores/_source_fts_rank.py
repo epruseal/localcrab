@@ -92,13 +92,15 @@ class ScopeRows:
 
     ``pack_index`` points into ``packs``. It is -1 for an orphan row, which only the
     row map holds. ``revision`` is true when the source id starts with
-    ``REVISION_PREFIX``. ``tokens`` is the sum of ``lengths``.
+    ``REVISION_PREFIX``. ``source`` is ``_source_hash`` of the source id. Only the row
+    map holds it, because only a repair reads it. ``tokens`` is the sum of ``lengths``.
     """
 
     rowids: np.ndarray
     lengths: np.ndarray
     pack_index: np.ndarray
     revision: np.ndarray
+    source: np.ndarray
     packs: tuple[Any, ...]
     tokens: int
 
@@ -263,6 +265,7 @@ class _Bound:
         if known is not None and known.token == self._token:
             return known.rows
         rows = _repaired(conn, known, self._token) if known is not None else None
+        # The log does not name a write that changes only the FTS table.
         repaired = rows is not None and _drift(whole, rows) == known.drift
         if not repaired:
             rows = _all_rows(conn, pack_expr)
@@ -332,13 +335,23 @@ def _whole_totals(conn: sqlite3.Connection, *, committed: bool) -> tuple[int, in
 
 _REVISION_BYTES = REVISION_PREFIX.encode()
 
+# A repair reads each changed row with some lookups by key. A full build reads every row in
+# table order, which is much cheaper per row. Above this share of the rows, build.
+REPAIR_SHARE = 160
+REPAIR_FLOOR = 64
+
+
+def _source_hash(sid: bytes | None) -> int:
+    """The key that finds the map rows of a source. Two sources may share a key."""
+    return hash(sid)
+
 
 class _RowBuilder:
     """Collect FTS rows one by one. ``_all_rows`` and ``_repaired`` share its rules."""
 
     def __init__(self, packs: dict[Any, int]) -> None:
         self.packs = packs
-        self._rows: list[tuple[int, int, int, bool]] = []
+        self._rows: list[tuple[int, int, int, bool, int]] = []
 
     def add(self, rowid: int, sid: bytes | None, pack: int | None, sz: bytes | None) -> None:
         """Add one content row. ``pack`` is ``None`` when the row has no source."""
@@ -347,12 +360,12 @@ class _RowBuilder:
                 return  # The averages record does not count this row either.
             raise RuntimeError("source FTS docsize row missing")
         self._rows.append((rowid, size_total(sz), -1 if pack is None else pack,
-                           sid is not None and sid.startswith(_REVISION_BYTES)))
+                           sid is not None and sid.startswith(_REVISION_BYTES), _source_hash(sid)))
 
-    def columns(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def columns(self) -> tuple[np.ndarray, ...]:
         rows = self._rows
         return tuple(np.fromiter((r[i] for r in rows), dtype=dtype, count=len(rows))
-                     for i, dtype in enumerate((np.int64, np.float64, np.int64, bool)))
+                     for i, dtype in enumerate((np.int64, np.float64, np.int64, bool, np.int64)))
 
 
 def _row_map_rows(columns: tuple[np.ndarray, ...], packs: dict[Any, int]) -> ScopeRows:
@@ -400,17 +413,16 @@ def _all_rows(conn: sqlite3.Connection, pack_expr: str) -> ScopeRows:
 
 
 def _touched_sql(pack_expr: str) -> str:
-    """SQL of the FTS rows that the change log names after ``:seq`` (#955).
+    """SQL of the FTS rows ``:ids`` and of the rows of the sources logged after ``:seq`` (#955).
 
-    These are the logged FTS rowids and the rows whose text source id is logged. Every
-    step is a lookup by key: ``CROSS JOIN`` keeps the log as the outer loop. The four
+    Every step is a lookup by key: ``CROSS JOIN`` keeps the log as the outer loop. The four
     values after the id decide the row as ``_all_rows`` does. ``held`` is 0 when the
     row is gone.
     """
     return (
-        f"WITH log AS (SELECT fts_rowid, source_id FROM main.{_changes.TABLE} WHERE seq > :seq), "
-        "touched(id) AS (SELECT fts_rowid FROM log WHERE fts_rowid IS NOT NULL UNION "
-        f"SELECT c.id FROM log CROSS JOIN {CONTENT} c ON c.c0 = log.source_id) "
+        "WITH touched(id) AS (SELECT value FROM json_each(:ids) UNION "
+        f"SELECT c.id FROM main.{_changes.TABLE} log CROSS JOIN {CONTENT} c ON c.c0 = log.source_id "
+        "WHERE log.seq > :seq) "
         f"SELECT t.id, c.id IS NOT NULL AS held, {_key_bytes('c.c0')}, d.sz, "
         f"s.source_id IS NOT NULL, CAST(({pack_expr}) AS BLOB) "
         f"FROM touched t LEFT JOIN {CONTENT} c ON c.id = t.id "
@@ -422,20 +434,27 @@ def _touched_sql(pack_expr: str) -> str:
 def _repaired(conn: sqlite3.Connection, known: RowMap, now: Hashable) -> ScopeRows | None:
     """The row map of the snapshot at ``now``, made from ``known`` and the change log.
 
-    ``None`` when the log cannot name every changed row. An entry of the map depends on
-    the content row, the docsize row and the source row of that content row. A change
-    of the first two logs the FTS rowid and a change of the last one logs the source
-    id. So the rows of ``_touched_sql`` hold every entry that can differ. SQLite reads
-    only those rows. The new arrays cost one copy of the map in memory.
+    ``None`` when the log cannot name every changed source, or when so many changed that a
+    full build costs less. An entry can differ only when its source is in the log. So the
+    old rows of a logged source (found by hash) and its present rows (found by source id)
+    hold every difference. All of them are read again by rowid, so a shared hash costs a
+    read and never a wrong entry. SQLite reads only those rows. The new arrays cost one
+    copy of the map in memory.
     """
-    if not (isinstance(now, _changes.Position) and isinstance(known.token, _changes.Position)
-            and _changes.covers(conn, known.token, now)):
+    if not (isinstance(now, _changes.Position) and isinstance(known.token, _changes.Position)):
         return None
-    old = known.rows
+    old, seq = known.rows, known.token.seq
+    if (now.seq - seq > max(REPAIR_FLOOR, len(old.rowids) // REPAIR_SHARE)
+            or not _changes.covers(conn, known.token, now)):
+        return None
+    logged = {_source_hash(sid) for sid, in conn.execute(
+        f"SELECT {_key_bytes('source_id')} FROM main.{_changes.TABLE} WHERE seq > ?", (seq,))}
+    was = np.isin(old.source, np.fromiter(logged, dtype=np.int64, count=len(logged)))
     built = _RowBuilder({pack: i for i, pack in enumerate(old.packs)})
     touched: list[int] = []
     for rowid, held, sid, sz, sourced, pack_id in conn.execute(
-            _touched_sql(known.pack_expr), {"seq": known.token.seq}).fetchall():
+            _touched_sql(known.pack_expr),
+            {"seq": seq, "ids": "[" + ",".join(map(str, old.rowids[was].tolist())) + "]"}).fetchall():
         touched.append(rowid)
         if held:
             pack = built.packs.setdefault(pack_id, len(built.packs)) if sourced else None
@@ -444,8 +463,8 @@ def _repaired(conn: sqlite3.Connection, known: RowMap, now: Hashable) -> ScopeRo
         return old
     keep = ~np.isin(old.rowids, np.asarray(touched, dtype=np.int64))
     columns = tuple(
-        np.concatenate([was[keep], new]) for was, new in
-        zip((old.rowids, old.lengths, old.pack_index, old.revision), built.columns(), strict=True))
+        np.concatenate([column[keep], new]) for column, new in
+        zip((old.rowids, old.lengths, old.pack_index, old.revision, old.source), built.columns(), strict=True))
     order = np.argsort(columns[0], kind="stable")
     return _row_map_rows(tuple(c[order] for c in columns), built.packs)
 
@@ -472,7 +491,7 @@ def _select(rows: ScopeRows, key: tuple[str, ...]) -> ScopeRows:
     mask = np.isin(rows.pack_index, chosen)
     lengths = rows.lengths[mask]
     return ScopeRows(rows.rowids[mask], lengths, rows.pack_index[mask], rows.revision[mask],
-                     names, int(lengths.sum()))
+                     rows.source[:0], names, int(lengths.sum()))
 
 
 def _space_filter(conn: sqlite3.Connection, scope: Scope, rowids: np.ndarray) -> np.ndarray:

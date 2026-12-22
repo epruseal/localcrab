@@ -628,6 +628,8 @@ def test_the_read_connection_holds_no_snapshot_or_lock_between_searches(tmp_path
     with store._tx() as conn:
         conn.execute("DELETE FROM doc_sources_fts_docsize WHERE id = "
                      "(SELECT min(id) FROM doc_sources_fts_docsize)")
+    if store._fts_scope_cache is not None:
+        store._fts_scope_cache.clear()  # Only a full build scans the rows (#955).
     with pytest.raises(RuntimeError, match="docsize") as excinfo:
         store.keyword_search("alpha", pack_ids=["pa"])
     assert excinfo.value.__traceback__ is not None

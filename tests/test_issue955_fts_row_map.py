@@ -9,7 +9,10 @@ from __future__ import annotations
 import contextlib
 import logging
 import random
+import shutil
 import sqlite3
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -87,9 +90,9 @@ def _raw(path):
 
 def _rows(rows: frank.ScopeRows) -> list[tuple]:
     """팩 번호의 순서와 무관한 행 목록."""
-    return [(int(rowid), int(length), None if pack < 0 else (rows.packs[pack],), bool(revision))
-            for rowid, length, pack, revision in
-            zip(rows.rowids, rows.lengths, rows.pack_index, rows.revision, strict=True)]
+    return [(int(rowid), int(length), None if pack < 0 else (rows.packs[pack],), bool(revision), int(source))
+            for rowid, length, pack, revision, source in
+            zip(rows.rowids, rows.lengths, rows.pack_index, rows.revision, rows.source, strict=True)]
 
 
 def _built(path) -> frank.ScopeRows:
@@ -122,6 +125,11 @@ def _counts(store) -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 # 고친 지도와 새로 만든 지도의 대조
 # ---------------------------------------------------------------------------
+
+
+# 원문을 거치지 않으므로 기록에 남지 않는 쓰기. 혼자 돌면 위치의 FTS 레코드가 드러낸다. 보통 쓰기와 섞이면
+# 행 수나 토큰 합이 달라질 때만 드러난다(문서의 한계).
+FTS_ONLY = {"orphan", "duplicate", "orphan sweep", "optimize", "rebuild"}
 
 
 def _mixed_writes(rng: random.Random, store, other, path):
@@ -184,8 +192,10 @@ def _mixed_writes(rng: random.Random, store, other, path):
     ])
 
 
-@pytest.mark.parametrize("seed", range(4))
-def test_repaired_map_equals_a_new_one_after_mixed_writes(store, path, seed):
+@pytest.mark.parametrize("seed, one_hash", [(0, False), (1, False), (2, False), (3, False), (4, True)])
+def test_repaired_map_equals_a_new_one_after_mixed_writes(store, path, seed, one_hash, monkeypatch):
+    if one_hash:  # 모든 원문의 해시가 겹쳐도 답은 같다.
+        monkeypatch.setattr(frank, "_source_hash", lambda sid: 7)
     rng = random.Random(seed)
     for pack in "pqr":
         _fill(store, 25, pack)
@@ -198,13 +208,17 @@ def test_repaired_map_equals_a_new_one_after_mixed_writes(store, path, seed):
             # 한 번에 여러 쓰기를 모으면 같은 행이 여러 번 기록된다.
             for _ in range(rng.choice((1, 1, 1, 4))):
                 name, write = _mixed_writes(rng, store, other, path)
+                if name in FTS_ONLY and done:
+                    continue
                 write()
                 done.append(name)
+                if name in FTS_ONLY:
+                    break
             _agree(store, path, (seed, step, done))
     finally:
         other.close()
     builds, repairs = _counts(store)
-    assert builds == 1 and repairs > 30
+    assert repairs > 30 and repairs > builds
 
 
 def test_unrelated_commits_reuse_the_map_and_the_scope_rows(store, path):
@@ -276,14 +290,8 @@ def test_a_real_pack_delete_repairs_the_map(single):  # noqa: F811
 # ---------------------------------------------------------------------------
 
 
-def _steps(store, query: str = "zzznone") -> int:
-    """검색 한 번이 돈 SQLite 가상 기계 명령 수. 읽은 행 수에 비례한다.
-
-    먼저 FTS5 세그먼트를 하나로 합친다. 구절 조회는 세그먼트마다 문장을 돌므로 쓰기 이력에 따라 달라진다.
-    합치기는 행을 바꾸지 않아 변경 기록에 남지 않는다.
-    """
-    store._conn.execute("INSERT INTO doc_sources_fts(doc_sources_fts) VALUES ('optimize')")
-    store._conn.commit()
+def _steps(store) -> int:
+    """검색 한 번이 돈 SQLite 가상 기계 명령 수. 읽은 행 수에 비례한다."""
     conn, count = store._fts_read.holder.conn, [0]
 
     def tick() -> int:
@@ -292,7 +300,7 @@ def _steps(store, query: str = "zzznone") -> int:
 
     conn.set_progress_handler(tick, 1)
     try:
-        store.keyword_search(query, pack_ids=["p"])
+        store.keyword_search("zzznone", pack_ids=["p"])
     finally:
         conn.set_progress_handler(None, 0)
     return count[0]
@@ -302,21 +310,31 @@ def _steps(store, query: str = "zzznone") -> int:
 def test_sql_work_after_a_write_follows_the_changed_rows(tmp_path, analyzed):
     def measure(size: int) -> dict[str, int]:
         store = _store(tmp_path / f"{size}.db")
+        fts = "INSERT INTO doc_sources_fts(doc_sources_fts"
+        writes = {
+            "same": (lambda: None, (0, 0)),
+            "changed 1": (lambda: _fill(store, 1), (0, 1)),
+            "changed 30": (lambda: _fill(store, 30), (0, 1)),
+            "unrelated": (lambda: store.upsert_node_doc("resource", "Document", "n", {"title": "t"}), (0, 0)),
+            "build": (store._fts_scope_cache.clear, (1, 0)),
+        }
+        got = {}
         try:
             _fill(store, size)
+            # 구절 조회는 FTS5 세그먼트마다 문장을 돈다. 두 크기의 세그먼트 수를 같게 둔다.
+            store._conn.execute(f"{fts}, rank) VALUES ('automerge', 0)")
             if analyzed:
                 store._conn.execute("ANALYZE")
+            store._conn.commit()
+            for key, (write, expected) in writes.items():
+                store._conn.execute(f"{fts}) VALUES ('optimize')")
                 store._conn.commit()
-            store.keyword_search("zzznone", pack_ids=["p"])
-            got = {"same": _steps(store)}
-            for changed in (1, 30):
-                _fill(store, changed)
-                got[f"changed {changed}"] = _steps(store)
-            store.upsert_node_doc("resource", "Document", "n", {"title": "t"})
-            got["unrelated"] = _steps(store)
-            assert _counts(store) == (1, 2)
-            store._fts_scope_cache.clear()
-            got["build"] = _steps(store)
+                store.keyword_search("zzznone", pack_ids=["p"])
+                before = _counts(store)
+                write()
+                got[key] = _steps(store)
+                after = _counts(store)
+                assert (after[0] - before[0], after[1] - before[1]) == expected, key
             return got
         finally:
             store.close()
@@ -328,6 +346,23 @@ def test_sql_work_after_a_write_follows_the_changed_rows(tmp_path, analyzed):
         assert large[key] <= small[key] + 20, key
         assert large[key] < large["build"] / 2, key
     assert small["unrelated"] <= small["same"] + 20
+
+
+def test_many_changes_build_the_map_again(store, path, monkeypatch):
+    """바뀐 원문이 많으면 하나씩 찾아 고치는 것보다 전체를 읽는 것이 싸다."""
+    _fill(store, 20)
+    _agree(store, path)
+    monkeypatch.setattr(frank, "REPAIR_FLOOR", 5)
+    _fill(store, 5)
+    _agree(store, path)
+    assert _counts(store) == (1, 1)
+    _fill(store, 6)
+    _agree(store, path)
+    assert _counts(store) == (2, 1)
+    monkeypatch.setattr(frank, "REPAIR_SHARE", 2)
+    _fill(store, 10)
+    _agree(store, path)
+    assert _counts(store) == (2, 2)
 
 
 # ---------------------------------------------------------------------------
@@ -367,17 +402,29 @@ def _triggers_off_and_on(path):
             conn.execute(sql)
 
 
-def _unnamed_change(path):
-    """기록에 이름이 빠진 FTS 쓰기. FTS5의 행 수가 고친 지도와 어긋난다."""
+def _fts_only_write(path):
+    """원문을 거치지 않고 FTS 행만 바꾼다. 행 수와 토큰 합은 그대로다."""
     with _raw(path) as conn:
         last = _last(conn)
+        conn.execute("DELETE FROM doc_sources_fts WHERE rowid = 4")
+        conn.execute("INSERT INTO doc_sources_fts(source_id, text) SELECT source_id, replace(text, 'alpha', 'ghost') "
+                     "FROM doc_sources WHERE source_id = 'p3'")
+        assert _last(conn) == last
+
+
+def _fts_only_write_and_a_source_write(path):
+    """보통 쓰기가 함께 있으면 FTS5의 행 수와 토큰 합이 고친 지도와 어긋난다."""
+    with _raw(path) as conn:
         conn.execute("INSERT INTO doc_sources_fts(source_id, text) VALUES ('p3', 'alpha ghost')")
-        conn.execute(f"UPDATE {changes.TABLE} SET fts_rowid = NULL WHERE seq > ?", (last,))
+        conn.execute("UPDATE doc_sources SET metadata = '{\"pack_id\": \"q\"}' WHERE source_id = 'p5'")
 
 
 @pytest.mark.parametrize("change", [
-    _rewrite_history, _shorter_history, _outrun, _triggers_off_and_on, _unnamed_change])
-def test_an_unusable_log_builds_the_map_again(store, path, change):
+    _rewrite_history, _shorter_history, _outrun, _triggers_off_and_on, _fts_only_write,
+    _fts_only_write_and_a_source_write])
+def test_an_unusable_log_builds_the_map_again(store, path, change, monkeypatch):
+    # 바뀐 건수의 한도가 아니라 기록의 검사가 가려내야 한다.
+    monkeypatch.setattr(frank, "REPAIR_FLOOR", changes.KEPT * 4)
     _fill(store, 20)
     _agree(store, path)
     change(path)
@@ -394,9 +441,9 @@ def _drop_one(conn):
 
 
 def _alter_one(conn):
-    name = f"{changes.TABLE}_fts_ad"
+    name = f"{changes.TABLE}_ad"
     conn.execute(f"DROP TRIGGER {name}")
-    conn.execute(changes.TRIGGERS[name].replace("OLD.id", "NULL"))
+    conn.execute(changes.TRIGGERS[name].replace("OLD.source_id", "NULL"))
 
 
 def _foreign_trigger(conn):
@@ -434,14 +481,20 @@ def test_other_definitions_fall_back_and_the_next_source_write_restores_them(sto
     assert _counts(store) == (4, 1)
 
 
-def test_a_missing_docsize_row_is_an_error_after_the_map_is_cached(store, path):
+def test_a_docsize_row_removed_after_the_map_is_cached(store, path):
+    """그림자 표를 직접 고치는 SQL은 지원하지 않는다. 그 행이 맞는 질의는 FTS5가 오류를 내고, 맞지 않는
+    질의의 답은 그대로다. 지도를 새로 만들면 모든 질의가 오류다."""
     _fill(store, 20)
-    assert store.keyword_search("alpha", pack_ids=["p"])
+    want = _shape(store.keyword_search("word3", pack_ids=["p"]))
     with _raw(path) as conn:
+        assert conn.execute("SELECT c0 FROM doc_sources_fts_content WHERE id = 3").fetchone()[0] == "p2"
         conn.execute("DELETE FROM doc_sources_fts_docsize WHERE id = 3")
-    for _ in range(2):
-        with pytest.raises(RuntimeError, match="docsize"):
-            store.keyword_search("alpha", pack_ids=["p"])
+    assert want and _shape(store.keyword_search("word3", pack_ids=["p"])) == want
+    with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+        store.keyword_search("word2", pack_ids=["p"])
+    store._fts_scope_cache.clear()
+    with pytest.raises(RuntimeError, match="docsize"):
+        store.keyword_search("word3", pack_ids=["p"])
 
 
 def test_an_old_snapshot_gets_its_own_rows(store, path):
@@ -521,21 +574,32 @@ def test_a_failed_creation_keeps_the_write(store, path, monkeypatch, caplog):
 
 
 @pytest.mark.skipif(not hasattr(sqlite3.Connection, "setconfig"), reason="needs Python 3.12")
-def test_a_defensive_connection_keeps_the_write_and_uses_an_existing_log(store, path):
-    """방어 모드는 그림자 표에 트리거를 만들지 못하게 한다. 이미 있는 트리거는 돈다."""
+def test_a_defensive_connection_creates_and_uses_the_log(store, path):
     store._conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
     store.upsert_source("a", "alpha", {"pack_id": "p"})
-    assert not changes.installed(store._conn)
-    assert store._conn.execute(f"SELECT count(*) FROM sqlite_master WHERE name = '{changes.TABLE}'").fetchone()[0] == 0
+    assert changes.installed(store._conn)
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
+        assert conn.execute("SELECT count(*) FROM doc_sources").fetchone()[0] == 1
     _agree(store, path)
-    other = _store(path)
-    other.upsert_source("b", "alpha", {"pack_id": "p"})
-    other.close()
+
+
+@pytest.mark.parametrize("options", [[], ["-cmd", ".dbconfig defensive on"]], ids=["default", "defensive"])
+def test_the_documented_removal_runs_in_the_sqlite_shell(store, path, options):
+    shell = shutil.which("sqlite3")
+    if shell is None:
+        pytest.skip("no sqlite3 shell")
+    _fill(store, 3)
+    guide = (Path(__file__).resolve().parent.parent / "docs" / "migrations.md").read_text(encoding="utf-8")
+    remove = "BEGIN IMMEDIATE;" + guide.partition("```sql\nBEGIN IMMEDIATE;")[2].partition("```")[0]
+    done = subprocess.run([shell, *options, str(path), remove], capture_output=True, text=True, timeout=60)
+    assert (done.returncode, done.stderr) == (0, "")
+    left = "SELECT count(*) FROM sqlite_master WHERE name LIKE 'doc_source_changes%'"
+    assert store._conn.execute(left).fetchone()[0] == 0
     _agree(store, path)
-    before = _counts(store)
-    store.upsert_source("c", "alpha ghost", {"pack_id": "q"})
+    store.upsert_source("p1", "alpha ghost", {"pack_id": "q"})
+    assert changes.installed(store._conn)
     _agree(store, path)
-    assert _counts(store) == (before[0], before[1] + 1)
 
 
 def test_a_creation_that_ends_the_transaction_fails_the_write(store, monkeypatch):
