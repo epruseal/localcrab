@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import contextlib
+import shutil
 import sqlite3
+import subprocess
 
 import pytest
 
@@ -37,9 +39,9 @@ def _install(conn, statements=INSTALL) -> None:
     conn.commit()
 
 
-def _log(conn, after: int = 0) -> list[tuple]:
-    return [tuple(r) for r in conn.execute(
-        f"SELECT fts_rowid, source_id FROM {changes.TABLE} WHERE seq > ? ORDER BY seq", (after,))]
+def _log(conn, after: int = 0) -> list[str | None]:
+    return [r[0] for r in conn.execute(
+        f"SELECT source_id FROM {changes.TABLE} WHERE seq > ? ORDER BY seq", (after,))]
 
 
 def _last(conn) -> int:
@@ -77,7 +79,7 @@ def _altered(name: str, old: str, new: str) -> tuple[str, ...]:
     # 일부만 있어도 정의가 같으면 받는다.
     ((changes.TABLE_DDL, changes.TRIGGERS[f"{changes.TABLE}_ai"]), None),
     (_altered(f"{changes.TABLE}_ad", "OLD.source_id", "'x'"), "unexpected trigger"),
-    (_altered(f"{changes.TABLE}_fts_ai", str(changes.KEPT), "8"), "unexpected trigger"),
+    (_altered(f"{changes.TABLE}_ai", str(changes.KEPT), "8"), "unexpected trigger"),
     ((*INSTALL, f"CREATE TRIGGER other AFTER INSERT ON {changes.TABLE} BEGIN "
                 f"DELETE FROM {changes.TABLE} WHERE seq = NEW.seq; END"), "unexpected trigger"),
     ((*INSTALL, f"CREATE TABLE child(seq INTEGER REFERENCES {changes.TABLE}(seq) ON DELETE CASCADE)"),
@@ -104,7 +106,7 @@ def test_guarded_write_refuses_a_temporary_log_table(single):
     try:
         conn = stores[1].shared_file.connection()
         _install(conn)
-        conn.execute(f"CREATE TEMP TABLE {changes.TABLE} (seq INTEGER PRIMARY KEY, tag, fts_rowid, source_id)")
+        conn.execute(f"CREATE TEMP TABLE {changes.TABLE} (seq INTEGER PRIMARY KEY, tag, source_id)")
         with pytest.raises(PackWriteRejectedError, match="temporary object"):
             _guarded_source_write(stores, built.pack_id)
     finally:
@@ -119,8 +121,7 @@ def test_guarded_writes_are_recorded_and_a_rollback_removes_the_record(single):
         conn = docs.shared_file.connection()
         _install(conn)
         _guarded_source_write(stores, built.pack_id)
-        rowid = conn.execute("SELECT id FROM doc_sources_fts_content WHERE c0 = 's955'").fetchone()[0]
-        assert sorted(_log(conn, 1), key=str) == sorted([(None, "s955"), (rowid, None)], key=str)
+        assert _log(conn, 1) == ["s955"]
         before = _log(conn)
         shared = docs.shared_file
         with pytest.raises(LookupError), shared.unit_of_work():
@@ -207,47 +208,67 @@ def test_stored_definitions_equal_the_ddl(plain):
     assert stored == {changes.TABLE: changes.TABLE_DDL, **changes.TRIGGERS}
 
 
+def test_no_trigger_is_on_an_fts5_shadow_table(plain):
+    """그림자 표에 트리거가 있으면 방어 모드의 연결이 DB 전체를 열지 못한다."""
+    owners = "SELECT DISTINCT tbl_name FROM sqlite_master WHERE type = 'trigger'"
+    shadows = {r[0] for r in plain._conn.execute("SELECT name FROM pragma_table_list WHERE type = 'shadow'")}
+    assert "doc_sources_fts_docsize" in shadows
+    assert not shadows & {r[0] for r in plain._conn.execute(owners)}
+    assert [r[0] for r in plain._conn.execute(owners + " AND name LIKE ?", (changes.TABLE + "%",))] == ["doc_sources"]
+
+
+@pytest.mark.parametrize("options", [[], ["-cmd", ".dbconfig defensive on"]], ids=["default", "defensive"])
+def test_the_sqlite_shell_reads_and_writes_the_database(plain, options):
+    shell = shutil.which("sqlite3")
+    if shell is None:
+        pytest.skip("no sqlite3 shell")
+    path = plain._conn.execute("PRAGMA database_list").fetchone()[2]
+    plain.upsert_source("a", "one", {"pack_id": "p"})
+    mark = _last(plain._conn)
+    done = subprocess.run([shell, *options, path, "UPDATE doc_sources SET metadata = '{}'; SELECT 'read', count(*) "
+                           "FROM doc_sources;"], capture_output=True, text=True, timeout=60)
+    assert (done.returncode, done.stderr, done.stdout.splitlines()[-1]) == (0, "", "read|1")
+    assert _log(plain._conn, mark) == ["a"]
+
+
 def test_each_write_is_recorded(plain):
     conn = plain._conn
 
-    def rowid(source_id):
-        return conn.execute("SELECT id FROM doc_sources_fts_content WHERE c0 = ?", (source_id,)).fetchone()[0]
-
-    def recorded(write) -> set[tuple]:
+    def recorded(write) -> list[str | None]:
         mark = _last(conn)
         write()
         conn.commit()
-        return set(_log(conn, mark))
+        return _log(conn, mark)
 
-    assert recorded(lambda: plain.upsert_source("a", "one", {"pack_id": "p"})) == {(None, "a"), (1, None)}
-    # 본문만 바꾸면 원문 행은 적지 않는다. FTS 행이 새로 생기므로 옛 rowid와 새 rowid가 남는다.
-    old = rowid("a")
-    got = recorded(lambda: plain.upsert_source("a", "two", {"pack_id": "p"}))
-    assert got == {(old, None), (rowid("a"), None)}
-    assert (None, "a") in recorded(lambda: plain.upsert_source("a", "two", {"pack_id": "q"}))
+    assert recorded(lambda: plain.upsert_source("a", "one", {"pack_id": "p"})) == ["a"]
+    # 같은 값을 다시 저장해도 FTS 행은 새 rowid로 바뀐다.
+    before = conn.execute("SELECT id FROM doc_sources_fts_content WHERE c0 = 'a'").fetchall()
+    plain.upsert_source("b", "one", {"pack_id": "p"})
+    assert recorded(lambda: plain.upsert_source("a", "one", {"pack_id": "p"})) == ["a"]
+    assert conn.execute("SELECT id FROM doc_sources_fts_content WHERE c0 = 'a'").fetchall() != before
     retag = "UPDATE doc_sources SET metadata = '{\"pack_id\": \"r\"}' WHERE source_id = 'a'"
-    assert recorded(lambda: conn.execute(retag)) == {(None, "a")}
-    assert recorded(lambda: conn.execute(retag)) == set()
-    assert recorded(lambda: conn.execute("UPDATE doc_sources SET text = 'x', ingested_at = '2'")) == set()
-    assert recorded(lambda: conn.execute("UPDATE doc_sources SET source_id = 'b'")) == {(None, "a"), (None, "b")}
-    old = rowid("a")
-    assert recorded(lambda: conn.execute(f"DELETE FROM doc_sources_fts WHERE rowid = {old}")) == {(old, None)}
-    assert recorded(lambda: conn.execute("DELETE FROM doc_sources")) == {(None, "b")}
+    assert recorded(lambda: conn.execute(retag)) == ["a"]
+    assert recorded(lambda: conn.execute("UPDATE doc_sources SET text = text WHERE source_id = 'b'")) == ["b"]
+    assert recorded(lambda: conn.execute("UPDATE doc_sources SET ingested_at = '2'")) == []
+    rename = "UPDATE doc_sources SET source_id = 'c' WHERE source_id = 'b'"
+    assert recorded(lambda: conn.execute(rename)) == ["b", "c"]
+    replace = "INSERT OR REPLACE INTO doc_sources(source_id, text, metadata, ingested_at) VALUES ('a', 'x', '{}', '3')"
+    assert recorded(lambda: conn.execute(replace)) == ["a"]
+    assert sorted(recorded(lambda: conn.execute("DELETE FROM doc_sources"))) == ["a", "c"]
+    assert recorded(lambda: plain.upsert_node_doc("resource", "Document", "n", {"title": "t"})) == []
 
 
 def test_triggers_keep_the_caller_counts(plain):
-    """FTS5와 호출자가 읽는 ``last_insert_rowid``와 바뀐 행 수는 트리거가 없을 때와 같다."""
+    """호출자가 읽는 ``last_insert_rowid``와 바뀐 행 수는 트리거가 없을 때와 같다."""
     conn = plain._conn
     for i in range(3):
-        plain.upsert_source(f"s{i}", "word " * (i + 1), {"pack_id": "p"})
-    cur = conn.execute("INSERT INTO doc_sources_fts(source_id, text) VALUES ('orphan', 'word')")
-    top = conn.execute("SELECT max(id) FROM doc_sources_fts_content").fetchone()[0]
-    assert cur.lastrowid == top and cur.rowcount == 1
-    assert conn.execute("SELECT count(*) FROM doc_sources_fts WHERE doc_sources_fts MATCH 'word'").fetchone()[0] == 4
-    assert conn.execute("DELETE FROM doc_sources_fts WHERE rowid IN (SELECT id FROM doc_sources_fts_content "
-                        "WHERE c0 IN ('s0', 's1'))").rowcount == 2
+        plain.upsert_source(f"s{i}", "word", {"pack_id": "p"})
+    cur = conn.execute("INSERT INTO doc_sources(source_id, text, metadata, ingested_at) VALUES ('x', 'word', '{}', '1')")
+    assert cur.lastrowid == conn.execute("SELECT rowid FROM doc_sources WHERE source_id = 'x'").fetchone()[0]
+    assert cur.rowcount == 1
+    assert conn.execute("SELECT last_insert_rowid()").fetchone()[0] == cur.lastrowid
+    assert conn.execute("UPDATE doc_sources SET metadata = '{}'").rowcount == 4
     assert conn.execute("DELETE FROM doc_sources WHERE source_id IN ('s0', 's1')").rowcount == 2
-    conn.execute("INSERT INTO doc_sources_fts(doc_sources_fts) VALUES ('integrity-check')")
     conn.commit()
 
 
@@ -259,7 +280,6 @@ def test_a_large_rowid_of_another_table_does_not_trim_the_log(plain):
     plain.upsert_source("a", "one", {"pack_id": "p"})
     writes = (
         lambda: conn.execute("UPDATE doc_sources SET metadata = '{\"pack_id\": \"q\"}'"),
-        lambda: conn.execute("UPDATE doc_sources_fts_docsize SET sz = sz"),
         lambda: plain.upsert_source("a", "one", {"pack_id": "r"}),
     )
     for i, write in enumerate(writes):
@@ -278,5 +298,5 @@ def test_the_log_keeps_only_the_newest_rows(plain):
     assert conn.execute(f"SELECT count(*) FROM {changes.TABLE}").fetchone()[0] == 2
     plain.upsert_source("a", "one", {"pack_id": "p"})
     first, last, count = conn.execute(f"SELECT min(seq), max(seq), count(*) FROM {changes.TABLE}").fetchone()
-    assert (count, last - first) == (3, 2)
+    assert (count, last - first) == (2, 1)
     assert last - first < changes.KEPT
