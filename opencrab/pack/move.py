@@ -305,11 +305,11 @@ class MoveNodes:
         postings = {}
         for key, doc in docs.items():
             mapping, derived = mappings[key], self._derived(doc, config)
-            doc_key = mapping.pop("doc_key")
-            postings[doc_key] = [term for _, term in derived["tokens"]]
-            mapping["tokens"] = derived["tokens"]
+            doc_key, tokens = mapping.pop("doc_key"), derived.pop("tokens")
             if _fingerprint(mapping) != _fingerprint(derived):
                 raise MoveConflictError("bm25_mapping_content")
+            postings[doc_key] = [term for _, term in tokens]
+            mapping["tokens"] = tokens
             result.append((bm25.DOCS, mapping))
         if not (scan_matches(conn, postings) if certificate is None else postings_match(conn, certificate, postings)):
             raise MoveConflictError("bm25_mapping_content")

@@ -141,15 +141,16 @@ def _vocab_reads(env, tmp_path, tag, ids, *, certified):
     return counts
 
 
-@pytest.mark.parametrize("words", [5, 9000])
+@pytest.mark.parametrize(("words", "distinct"), [(5, 5), (9000, 9000), (9000, 3000)],
+                         ids=["short", "long", "long_without_a_unique_term"])
 @pytest.mark.parametrize("certified", [True, False])
-def test_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, words, certified):
+def test_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, words, distinct, certified):
     """계획과 마지막 snapshot이 한 번씩 읽는다. 인증이 없으면 첫 배치가 한 번 더 읽어 만든다."""
     builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
     few, many = ["n0"], ["n1", "n2", "n3", "n4"]
     with principal_scope(env.principal):
         for node in few + many:
-            text = " ".join(f"{node}w{index}" if index % 2 else "common" for index in range(words))
+            text = " ".join(f"{node}w{index % distinct}" for index in range(words))
             builder.add_node("resource", "Document", node, {"title": text}, pack_id="alpha")
     lengths = [row[0] for row in env.conn.execute(f"SELECT dl FROM {bm25.DOCS} WHERE node_id LIKE 'n_'")]
     assert len(lengths) == 5 and all((length > 4096) is (words > 4096) for length in lengths)

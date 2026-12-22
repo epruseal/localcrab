@@ -89,20 +89,35 @@ def test_empty_and_unindexed_documents(conn):
     assert _both(conn, {3: [], 1: [], 2: ["a"]}) == (True, 1)
 
 
-def test_long_document_without_a_unique_term_falls_back_to_one_scan(conn, monkeypatch):
+@pytest.mark.parametrize(("changed", "same"), [
+    (["a", "b", "c", "a", "b", "c", "a", "b", "c"], True),
+    (["a", "b", "c", "a", "c", "b", "a", "b", "c"], False),
+    (["a", "b", "c", "a", "b", "c", "c", "b", "a"], False),
+    (["a", "b", "c", "a", "b", "c", "x", "y", "z"], False),
+])
+def test_repeated_chunks_are_checked_without_a_scan(conn, monkeypatch, changed, same):
+    """조각이 문서 안에서 되풀이되면 구문만으로는 자리를 정할 수 없다."""
     monkeypatch.setattr(postings, "PHRASE_MAX_TERMS", 3)
     text = ["a", "b", "c"] * 3
     _put(conn, 1, text)
-    _put(conn, 2, text)
-    assert _both(conn, {1: text, 2: text}) == (True, 1)
-    _put(conn, 2, ["a", "b", "c", "a", "c", "b", "a", "b", "c"])
-    assert _both(conn, {1: text, 2: text}) == (False, 1)
+    _put(conn, 2, changed)
+    assert _both(conn, {1: text, 2: text}) == (same, 0)
 
 
-def test_long_document_is_read_in_even_bounded_phrases(conn):
-    """구문의 길이는 상한을 넘지 않는다. 끝에 흔한 용어만 남아도 색인을 훑지 않는다."""
-    limit = postings.PHRASE_MAX_TERMS
-    text = [f"w{index}" for index in range(limit)] + ["w0", "w1", "w2"]
+def _long_text(kind):
+    words = [f"w{index}" for index in range(3000)]
+    return {
+        "distinct": [f"d{index}" for index in range(9000)],
+        "no_unique_term": words + words[::-1] + words[::2] + words[1::2],
+        "copied": words * 3,
+        "one_term": ["w0"] * 9000,
+        "common_tail": [f"d{index}" for index in range(postings.PHRASE_MAX_TERMS)] + ["d0", "d1", "d2"],
+    }[kind]
+
+
+@pytest.mark.parametrize("kind", ["distinct", "no_unique_term", "copied", "one_term", "common_tail"])
+def test_long_documents_are_checked_with_bounded_phrases_and_no_scan(conn, kind):
+    text = _long_text(kind)
     _put(conn, 1, text)
     certificate = guard.acquire(conn, bm25.FTS, f"main.{bm25.VINST}")
     seen = []
@@ -111,9 +126,13 @@ def test_long_document_is_read_in_even_bounded_phrases(conn):
         assert postings.postings_match(conn, certificate, {1: text})
     finally:
         conn.set_trace_callback(None)
-    phrases = [len(re.findall(r"\bw\d+\b", sql)) for sql in seen if " MATCH " in sql]
-    assert len(phrases) == 2 and sum(phrases) == len(text) and max(phrases) <= limit
+    phrases = [len(re.findall(r"\b[dw]\d+\b", sql)) for sql in seen if " MATCH " in sql]
+    assert phrases and max(phrases) <= postings.PHRASE_MAX_TERMS
     assert not any(_VOCAB_READ.search(sql) for sql in seen)
+    if kind != "one_term":
+        swapped = [*text[:-2], text[-1], text[-2]]
+        _put(conn, 1, swapped)
+        assert _both(conn, {1: text}) == (False, 0)
 
 
 def test_anchor_must_stand_once_at_its_own_place(conn, monkeypatch):
