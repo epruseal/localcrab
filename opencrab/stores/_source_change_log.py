@@ -29,14 +29,14 @@ TABLE_DDL = (
 
 
 def _trigger(name: str, event: str, column: str, *values: str) -> str:
-    """``values``마다 한 행을 적고 오래된 행을 지우는 트리거. 트리거 안의 ``last_insert_rowid()``는
-    방금 넣은 행의 ``seq``이며, 트리거가 끝나면 바깥 값으로 돌아간다."""
-    body = " ".join(
-        f"INSERT INTO {TABLE}(tag, {column}) SELECT random(), {value}; "
-        f"DELETE FROM {TABLE} WHERE seq <= last_insert_rowid() - {KEPT};"
-        for value in values
-    )
-    return f"CREATE TRIGGER {name} AFTER {event} BEGIN {body} END"
+    """``values``마다 한 행을 적고 오래된 행을 지우는 트리거.
+
+    지울 자리는 표의 가장 큰 ``seq``로 정한다. ``last_insert_rowid()``는 쓰지 않는다. 조건 때문에 한 행도
+    넣지 않은 INSERT 뒤에는 트리거 바깥의 다른 표에 넣은 rowid이기 때문이다.
+    """
+    rows = "".join(f"INSERT INTO {TABLE}(tag, {column}) SELECT random(), {value}; " for value in values)
+    return (f"CREATE TRIGGER {name} AFTER {event} BEGIN {rows}"
+            f"DELETE FROM {TABLE} WHERE seq <= (SELECT max(seq) FROM {TABLE}) - {KEPT}; END")
 
 
 _SOURCES = "doc_sources"
