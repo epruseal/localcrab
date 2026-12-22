@@ -664,6 +664,8 @@ class TestRegisterGraphPacksFromEdges:
         finally:
             store.close()
         with sqlite3.connect(str(env / "graph.db")) as conn:
+            # #822: the edge pack index rejects malformed JSON. Such a row exists only in a DB without it.
+            conn.execute("DROP INDEX idx_edges_pack")
             conn.execute(
                 "INSERT INTO graph_edges (from_type, from_id, relation, to_type, to_id, properties) "
                 "VALUES ('Entity', 'e1', 'broken_rel', 'Entity', 'e2', ?)",
