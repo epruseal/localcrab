@@ -45,6 +45,8 @@ from opencrab.stores.sql_store import SQLStore
 _WAIT = 30.0
 _EXIT_BOUND = 40.0
 _CLOSED = "MCP shutdown: BM25 worker stopped and stores closed"
+# uvicorn logs "Application startup complete" before it opens the port.
+_LISTENING = "Uvicorn running on"
 
 
 # ---------------------------------------------------------------------------
@@ -109,13 +111,13 @@ def _five_files(tmp_path) -> tuple[Path, str]:
 class _Served:
     def __init__(
         self, tmp_path, embedding, data: Path, secret: str, *,
-        ready: str = "Application startup complete", entry: tuple[str, ...] = ("-m", "opencrab.cli"), **env: str,
+        ready: str = _LISTENING, entry: tuple[str, ...] = ("-m", "opencrab.cli"), **env: str,
     ) -> None:
         self.data, self.secret = data, secret
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
-        self.log = tmp_path / "server.log"
+        self.log = tmp_path / f"server-{self.port}.log"
         dropped = ("OPENCRAB_", "LOCAL_", "MCP_", "OPENAI_", "EMBED", "VECTOR_", "SINGLE_", "WRITE_LOCK")
         self._handle = self.log.open("wb")
         self.proc = subprocess.Popen(
@@ -202,6 +204,7 @@ def serve(tmp_path, embedding):
     yield start
     for server in servers:
         server.close()
+        print(f"--- {server.log.name}\n{server.text()[-3000:]}")  # pytest shows it for a failed test
 
 
 def _node(n: int) -> dict[str, Any]:
