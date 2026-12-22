@@ -98,8 +98,11 @@ class Env:
         self.builder = OntologyBuilder(self.graph, self.docs, self.sql)
         billing = MagicMock()
         billing.on_ingest.return_value = {"ok": True}
+        # write_source refuses a hybrid that has other stores than the context.
+        hybrid = MagicMock(_chroma=None, _doc_store=self.docs)
+        hybrid.ingest.return_value = {"stores": {"chromadb": "ok"}, "vector_id": "v"}
         self.ctx = {"neo4j": self.graph, "mongo": self.docs, "sql": self.sql, "chroma": None,
-                    "builder": self.builder, "hybrid": MagicMock(), "billing": billing}
+                    "builder": self.builder, "hybrid": hybrid, "billing": billing}
 
     def close(self) -> None:
         for store in (self.graph, self.docs, self.sql):
@@ -187,9 +190,6 @@ class TestFinishedCreationIsUnchanged:
 
     @pytest.mark.parametrize("text_as_node", [True, False])
     def test_text_paths_can_write_before_the_pack_is_ready(self, env, text_as_node):
-        env.ctx["hybrid"].ingest.return_value = {"stores": {"chromadb": "ok"}, "vector_id": "v"}
-        env.ctx["hybrid"]._chroma = None
-        env.ctx["hybrid"]._doc_store = env.docs
         result = env.call("pack_create", {"title": "Pack 939", "text": "body 939",
                                           "text_as_node": text_as_node})
         assert result["text_ingested"] is True, result
@@ -384,14 +384,14 @@ class TestWhichPackARetryContinues:
     @pytest.mark.parametrize("change", [{"title": "Other"}, {"description": "other"}])
     def test_a_different_title_or_description_makes_a_new_pack(self, env, change):
         env.die_during("pack_create", CREATE, "e939-2")
-        result = env.call("pack_create", {"title": "Pack 939", "pack_id": "p939", **change})
+        result = env.call("pack_create", {**CREATE, **change})
         assert result["pack_id"] != "p939" and "resumed" not in result
         assert get_pack(env.sql, "p939")["status"] == "creating"
 
     @pytest.mark.parametrize(("tool", "arguments"), TOOLS)
     def test_another_owner_never_reaches_it(self, env, tool, arguments):
         env.die_during(tool, arguments, "e939-2")
-        result = env.call(tool, {**arguments, "nodes": [_node(8)], "edges": []}, BOB)
+        result = env.call(tool, arguments, BOB)
         assert result["pack_id"] != "p939" or result == {
             "error": "pack not found; use pack_create first", "pack_id": "p939"}
         assert "resumed" not in result
@@ -428,17 +428,20 @@ class TestWhichPackARetryContinues:
             assert env.rows() == [("p939", "creating")]
         else:
             assert result["pack_id"].startswith("p939-")
-        # The original request still finishes its own pack.
+        # The original request still continues its own pack. It is complete when
+        # the other creation took none of its node ids.
         result = env.call(tool, arguments)
-        assert (result["pack_id"], result["status"], result["resumed"]) == ("p939", "ok", True)
+        assert (result["pack_id"], result["resumed"]) == ("p939", True)
+        if tool == "pack_ingest" or not change["nodes"]:
+            assert result["status"] == "ok", result
 
     @pytest.mark.parametrize("extra", ["edge", "source"])
     def test_a_stored_edge_or_document_that_the_request_lacks_does_not_continue(self, env, extra):
-        env.ctx["hybrid"].ingest.return_value = {"stores": {"chromadb": "ok"}, "vector_id": "v"}
         first = {**CREATE, "text_as_node": False}
         with patch("opencrab.pack.ownership.mark_pack_ready", side_effect=RuntimeError("locked")):
             assert "error" in env.call("pack_create", first)
         assert env.rows() == [("p939", "creating")]
+        assert env.graph.count_exported_edges_scoped(["p939"]) == 2
         other = {**first, "edges": first["edges"][:1]} if extra == "edge" else {**first, "text": None}
         if extra == "source":
             # Only the document row is left of the text, so the node check cannot see it.
@@ -452,7 +455,6 @@ class TestWhichPackARetryContinues:
     @pytest.mark.parametrize("text_as_node", [True, False])
     @pytest.mark.parametrize("tool", ["pack_create", "pack_ingest"])
     def test_a_load_that_ended_before_ready_continues_with_its_text(self, env, tool, text_as_node):
-        env.ctx["hybrid"].ingest.return_value = {"stores": {"chromadb": "ok"}, "vector_id": "v"}
         arguments = {**dict(TOOLS)[tool], "text_as_node": text_as_node}
         with patch("opencrab.pack.ownership.mark_pack_ready", side_effect=RuntimeError("locked")):
             assert "error" in env.call(tool, arguments)
@@ -606,7 +608,8 @@ class TestPartialContentIsAToolFailure:
         body = json.loads(result["content"][0]["text"])
         assert result["isError"] is True, body
         assert body["status"] == "partial" and "pack_ingest" in body["error"]
-        if lost == "no store has the text":
+        if lost == "no store has the text" and env.layout == "five":
+            # In a single file, the document store cannot be down alone.
             assert body["node_errors"] and body["text_ingested"] is False
         assert env.rows() == [(body["pack_id"], "ready")]
 
@@ -618,6 +621,7 @@ class TestPartialContentIsAToolFailure:
         assert body["status"] == "ok"
         assert not {"error", "registry_status", "resumed"} & set(body)
 
+    @pytest.mark.parametrize("env", ["five"], indirect=True)
     def test_content_and_an_optional_anchor_store_failed(self, env):
         real = env.builder.add_node
 
@@ -633,9 +637,13 @@ class TestPartialContentIsAToolFailure:
         assert result["isError"] is True and body["edge_errors"]
         assert body["anchor_errors"] == ["docs: error: RuntimeError"]
 
+    @pytest.mark.parametrize("env", ["five"], indirect=True)
     @pytest.mark.parametrize("era", ERAS)
     def test_only_an_optional_anchor_store_failed(self, env, era):
-        """All requested content is stored, so this stays a success (#584, #925)."""
+        """All requested content is stored, so this stays a success (#584, #925).
+
+        A single file rolls the whole anchor back, so this case is for five files.
+        """
         real = env.builder.add_node
 
         def add_node(*args, **kwargs):
