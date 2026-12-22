@@ -256,6 +256,10 @@ _ANN_SERIALS = itertools.count(1)
 _ANN_BLOCK_MAX = 65536
 
 
+# Candidate rows scored in one step of the int8 rerank (#740). The step bounds the float arrays:
+# about 13 MB at 1024 dimensions. The scores and the selection keep a few bytes per candidate.
+_ANN_RERANK_ROWS = 1024
+
 # Rows copied in one step when live rows move to a new buffer (#956).
 _ANN_COPY_ROWS = 8192
 
@@ -2051,10 +2055,12 @@ class SqliteVecStore(_SqliteConnMixin):
         try:
             return self._obtain_ann_cache(epoch, installs)
         except Exception:
-            # A failure gives no base to trust, so the next build reads every row (#820).
-            # A cache installed by another query since this one started stays the base.
+            # A failure gives no cache or base to trust, so the next build reads every row (#820).
+            # A cache installed by another query since this one started stays. The epoch does not
+            # change: no row changed, so a build that runs now may still install its cache (#741).
             with self._ann_epoch_lock:
                 if self._ann_installs == installs:
+                    self._ann_cache = None
                     self._ann_base = None
             raise
 
@@ -2072,12 +2078,14 @@ class SqliteVecStore(_SqliteConnMixin):
                 # any cache that this query builds now. If a cache was present, the freshness
                 # check above has also pinned a stale snapshot. Take the exact path, so that
                 # each waiting query does not repeat a refused build.
+                self._log_ann_contended("epoch")
                 return None
             if self._ann_installs != installs:
                 # Another query installed a cache while this one waited, and no fresh cache is
                 # here for this query's snapshot: the installed cache belongs to another
                 # snapshot, or a failure has cleared it since. Do not build: this query may
                 # hold an older snapshot and would replace the newer cache. Take the exact path.
+                self._log_ann_contended("install")
                 return None
             t0 = time.perf_counter()
             loaded = False
@@ -2142,6 +2150,15 @@ class SqliteVecStore(_SqliteConnMixin):
                 )
             return cache
 
+    @staticmethod
+    def _log_ann_contended(reason: str) -> None:
+        """Log that a concurrent write or build sends this query to the exact path (#742)."""
+        logger.info(
+            "ANN cache changed while the query waited, exact search serves the query: "
+            "code=ann_cache_contended reason=%s",
+            reason,
+        )
+
     def _knn_bit_rerank(
         self,
         qvec: list[float],
@@ -2168,8 +2185,10 @@ class SqliteVecStore(_SqliteConnMixin):
            vec0 point queries (~0.76ms each → ~23ms at R=30). Returned
            distances are exact — same contract as :meth:`_knn`.
 
-        Returns None on a cache failure or a candidate-stage failure → caller
-        uses the exact path. A candidate-stage failure keeps the cache: global
+        Returns None when the cache failed or changed while the query waited, when
+        the candidate stage failed, or when candidates that dropped out in the refine
+        step left the result short → caller uses the exact path. Each case logs one line with a
+        fixed code (#742). A candidate-stage failure keeps the cache: global
         queries still use it. ``query()`` applies the full filter to the result
         rows in every case (#671 I4); the candidate stage only decides recall
         and speed. Candidates the first stage misses cannot be recovered; int8
@@ -2179,12 +2198,11 @@ class SqliteVecStore(_SqliteConnMixin):
         try:
             cache = self._get_ann_cache()
         except Exception as exc:
+            # `_get_ann_cache` has dropped the cache. The log carries no exception text (#741).
             logger.warning(
-                "SqliteVecStore: ANN cache unavailable (%s) — falling back "
-                "to exact search.",
-                exc,
+                "ANN cache failed, exact search serves the query: code=ann_cache_failed type=%s",
+                type(exc).__name__,
             )
-            self._ann_cache = None
             return None
         if cache is None:
             return None
@@ -2214,13 +2232,14 @@ class SqliteVecStore(_SqliteConnMixin):
         refine_ids = self._ann_rerank_candidates(cache, cand, qvec, n_results)
         rows = self._ann_refine_exact(qvec, refine_ids)
         if len(rows) < n_results and len(rows) < len(refine_ids):
-            returned = {row["id"] for row in rows}
-            try:
-                omitted = self._knn_distances(qvec, [nid for nid in refine_ids if nid not in returned])
-            except Exception:
-                omitted = {}
-            if any(distance is None for distance in omitted.values()):
-                return None
+            # The refine step drops a candidate only when its distance is NULL (#768) or when another
+            # connection deleted it since the freshness check (five-file mode). Rows behind the
+            # pool can match, so a short result is not an answer (#742).
+            logger.info(
+                "ANN candidates dropped out and left the result short, exact search serves the "
+                "query: code=ann_result_short"
+            )
+            return None
         return rows
 
     def _scoped_candidates(
@@ -2245,7 +2264,10 @@ class SqliteVecStore(_SqliteConnMixin):
         - ``pack_only`` (the whole filter reads only ``pack_id``): a scope value
           stays when ``predicate({"pack_id": value})`` holds, so ``$ne`` and a
           second pack clause count too. The result is the top ``budget`` of the
-          remaining rows by hamming distance. No database read.
+          remaining rows by hamming distance. No database read. With a prefix-only
+          row predicate, the walk below also drops the revision rows by id and
+          reads further blocks for them: a scope before the first recorded version
+          can hold more revision rows than the budget (#1016).
         - otherwise: walk the scope rows in hamming order in blocks (the first
           ``budget`` rows, then blocks of twice the previous size, at most
           ``_ANN_BLOCK_MAX``). ``_matching_rows`` reads the metadata of a block by
@@ -2264,7 +2286,7 @@ class SqliteVecStore(_SqliteConnMixin):
             raise RuntimeError("the ANN cache has no partition values")
         budget = max(int(budget), 1)
         # #810 HS1: a prefix-only row predicate (no version in the scope) keeps the pack-only
-        # path. Its pack test is the base predicate, and revision ids leave the block below.
+        # path. Its pack test is the base predicate, and the walk below drops the revision ids.
         prefix_only = isinstance(predicate, _RowPredicate) and predicate.prefix_only
         pack_test = predicate.base if isinstance(predicate, _RowPredicate) else predicate
         keep = np.fromiter(
@@ -2282,22 +2304,23 @@ class SqliteVecStore(_SqliteConnMixin):
             block, rest = scoped[part[:budget]], scoped[part[budget:]]
         else:
             block, rest = scoped, scoped[:0]
-        if pack_only and prefix_only:
-            return np.array([i for i in block.tolist() if not str(cache.ids[i]).startswith("vrev:")],
-                            dtype=np.int64)
-        if pack_only or predicate is None:
+        by_id = pack_only and prefix_only
+        if predicate is None or (pack_only and not by_id):
             return block
         if isinstance(predicate, _RowPredicate):
             # #810 HS1: the set form of the scope's accepted revision rows (design 6.1).
             predicate.judge.load_all()
-        if cache.meta_column is None:
+        if not by_id and cache.meta_column is None:
             raise RuntimeError("the ANN cache has no metadata column")
         matched: list[int] = []
         ordered = None
         offset = 0
         size = len(block)
         while True:
-            matched.extend(self._matching_rows(cache, block, predicate))
+            if by_id:
+                matched.extend(i for i in block.tolist() if not str(cache.ids[i]).startswith("vrev:"))
+            else:
+                matched.extend(self._matching_rows(cache, block, predicate))
             if len(matched) >= budget:
                 break
             if ordered is None:
@@ -2375,15 +2398,19 @@ class SqliteVecStore(_SqliteConnMixin):
     ) -> list[str]:
         """Stage 2 (rerank): int8-dequantized cosine over the coarse
         candidates (RAM, ~5ms) → node ids of the top R = max(3n, n+20)
-        refinement pool."""
+        refinement pool. It scores ``_ANN_RERANK_ROWS`` rows at a time, so only
+        the scores, not the float rows, grow with the candidates (#740)."""
         import numpy as np
 
         q = np.asarray(qvec, dtype=np.float32)
-        slots = cache.slots[cand]
-        sub = cache.q8[slots].astype(np.float32) * cache.scale[slots, None]
-        denom = np.linalg.norm(sub, axis=1) * (np.linalg.norm(q) or 1.0)
-        denom[denom == 0] = 1.0
-        sims = (sub @ q) / denom
+        q_norm = np.linalg.norm(q) or 1.0
+        sims = np.empty(len(cand), dtype=np.float32)
+        for start in range(0, len(cand), _ANN_RERANK_ROWS):
+            slots = cache.slots[cand[start:start + _ANN_RERANK_ROWS]]
+            sub = cache.q8[slots].astype(np.float32) * cache.scale[slots, None]
+            denom = np.linalg.norm(sub, axis=1) * q_norm
+            denom[denom == 0] = 1.0
+            sims[start:start + _ANN_RERANK_ROWS] = (sub @ q) / denom
         r = min(len(cand), max(3 * int(n_results), int(n_results) + 20))
         top_local = (
             np.argpartition(-sims, r - 1)[:r] if r < len(cand) else np.arange(len(cand))

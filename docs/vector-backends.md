@@ -99,7 +99,9 @@ sqlite-vec 백엔드 전용 옵트인 기능이며 **기본 off**(미설정 시 
    XOR+`bitwise_count`) → 후보 C개(`VECTOR_ANN_COARSE_K`, 기본 512). 179k 기준 ~16ms.
 2. **rerank**: 후보 C개를 RAM int8 양자화 행렬(~184MB)로 근사 cosine 재정렬 후,
    상위 ~3n개만 vec0 point 쿼리로 **exact float cosine 재확정**(`vec_distance_cosine`)
-   → 반환 distance 는 exact(콜러 계약 보존).
+   → 반환 distance 는 exact(콜러 계약 보존). 재정렬은 1024행씩 계산한다(#740). 그래서
+   역양자화한 행의 메모리는 후보 수와 무관하고, 점수와 선택에 후보마다 수십 바이트가 든다. 큰 팩 범위에서는
+   후보가 C개보다 훨씬 많을 수 있다.
 
 **왜 vec0 네이티브가 아닌 인프로세스 캐시인가(실측).** vec0 0.1.9 의 bit KNN
 MATCH 스캔은 ~336ms(행당 vtab 오버헤드), 임의 point 접근은 ~0.76ms/행(접근마다
@@ -186,6 +188,21 @@ sqlite-vec의 cosine 거리가 NULL인 행은 KNN 후보 선정과 ANN의 정확
   호출자에게 간다.
 
 첫 경우를 뺀 나머지는 고정 코드로 경고 로그를 남긴다.
+
+ANN을 탈 수 있는 질의가 캐시로 답하지 못하면 exact 경로가 답한다. 그 답은 위의 규칙과 예외를
+따르고, 대개 ANN보다 느리다. 까닭마다 고정 코드를 한 줄 남긴다(#742). 팩 이름, 질의 원문과 예외 원문은 싣지 않는다.
+
+| 기록 | 까닭 | 수준 |
+| --- | --- | --- |
+| `code=ann_cache_contended reason=epoch` | 질의가 기다리는 동안 이 저장소의 쓰기가 캐시를 무효화함 | INFO |
+| `code=ann_cache_contended reason=install` | 질의가 기다리는 동안 다른 질의가 캐시를 설치했는데 이 질의의 상태와 맞지 않음 | INFO |
+| `code=ann_cache_failed type=<예외 형>` | 캐시의 신선도 확인, 갱신이나 빌드가 실패함 | WARNING |
+| `code=ann_scope_candidates_failed type=<예외 형>` | 큰 범위의 후보 단계가 실패함(캐시는 남음) | WARNING |
+| `code=ann_result_short` | 정밀 재계산에서 후보가 빠져(거리가 NULL이거나, 다섯 파일 모드에서 그 사이 지워짐) 결과가 모자람 | INFO |
+
+캐시 실패는 캐시와 증분의 기준을 함께 비우므로 다음 질의가 전체를 읽는다(행 파일이 있으면 되살린다). 그
+질의가 시작한 뒤 다른 질의가 설치한 캐시는 비우지 않는다. 데이터가 바뀌지 않았으므로 무효화 세대(epoch)는
+올리지 않는다(#741).
 
 **팩 32개(`_PACK_KNN_MAX`) 이하의 pack-scoped 검색은 ANN을 타지 않는다** — partition key
 사전필터로 이미 ~8ms라 exact 유지(위 §4.1의 안전 기본). 그보다 큰 팩 범위(읽을 수 있는
