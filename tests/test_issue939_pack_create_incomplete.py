@@ -485,6 +485,23 @@ class TestWhichPackARetryContinues:
         journal.unlink()
         assert env.call(tool, arguments)["pack_id"] == "p939"
 
+    @pytest.mark.parametrize("env", ["five"], indirect=True)
+    @pytest.mark.parametrize(("tool", "arguments"), TOOLS)
+    def test_the_row_that_a_five_file_delete_leaves_is_used_again(self, env, tool, arguments):
+        from opencrab.pack import load as pack_load
+        from tests._vec_helpers import build_vector_store
+
+        env.die_during(tool, arguments, "e939-2")
+        vec = build_vector_store("sqlite-vec", env.root, dim=32)
+        with principal_scope(ALICE):
+            pack_load.delete_pack("p939", env.graph, env.docs, vec, sql=env.sql)
+        vec.close()
+        assert env.stored_nodes() == {}
+        assert env.rows() == [("p939", "creating")]
+        result = env.call(tool, arguments)
+        assert (result["pack_id"], result["status"]) == ("p939", "ok"), result
+        assert env.rows() == [("p939", "ready")]
+
     def test_an_anchor_conflict_on_a_continued_pack_deletes_nothing(self, env):
         """The first attempt can have written content, so the row must stay."""
         env.die_during("pack_create", CREATE, "e939-2")
@@ -621,6 +638,19 @@ class TestPartialContentIsAToolFailure:
         assert body["status"] == "ok"
         assert not {"error", "registry_status", "resumed"} & set(body)
 
+    @pytest.mark.parametrize("env", ["single"], indirect=True)
+    @pytest.mark.parametrize("era", ERAS)
+    def test_a_failed_anchor_store_in_a_single_file(self, env, era):
+        """One transaction holds all stores, so no store can fail alone. The creation
+        fails before the content, and no read shows the pack."""
+        with patch.object(env.docs, "upsert_node_doc", side_effect=RuntimeError("secret-939")):
+            result = self._rpc(env, era, CREATE)
+        assert result["isError"] is True and "secret-939" not in json.dumps(result)
+        body = json.loads(result["content"][0]["text"])
+        assert (body["pack_id"], body["registry_status"]) == ("p939", "partial"), body
+        assert env.graph.count_exported_nodes_scoped(["p939"]) == 0
+        _assert_not_readable(env, "p939")
+
     @pytest.mark.parametrize("env", ["five"], indirect=True)
     def test_content_and_an_optional_anchor_store_failed(self, env):
         real = env.builder.add_node
@@ -643,6 +673,7 @@ class TestPartialContentIsAToolFailure:
         """All requested content is stored, so this stays a success (#584, #925).
 
         A single file rolls the whole anchor back, so this case is for five files.
+        See ``test_a_failed_anchor_store_in_a_single_file``.
         """
         real = env.builder.add_node
 
@@ -739,3 +770,46 @@ class TestSupportedSingleFile:
         assert env.graph.count_exported_nodes_scoped(["p939"]) == 0
         result = _dispatch(env, tool, arguments)
         assert result["status"] == "ok" and "resumed" not in result
+
+
+@pytest.fixture
+def postgres(tmp_path, monkeypatch):
+    from tests._version_pg_env import PG_URL, PgVersionEnv
+
+    if not PG_URL:
+        pytest.skip("OPENCRAB_PG_TEST_URL not set")
+    from opencrab.auth import create_user
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    built = PgVersionEnv(prefix="t939")
+    try:
+        built.principal = Principal(
+            user_id=create_user(built.sql, "owner939"), is_local=False, disabled=False)
+        yield built
+    finally:
+        built.close()
+
+
+@pytest.mark.parametrize(("tool", "arguments"), TOOLS)
+def test_postgresql_keeps_and_continues_an_interrupted_pack(postgres, tool, arguments):
+    env = postgres
+    with pytest.raises(ProcessDied):
+        _dispatch(env, tool, arguments, die_at="e939-2")
+    assert get_pack(env.sql, "p939")["status"] == "creating"
+    assert "p939" not in readable_pack_ids(env.sql, env.principal)
+    assert env.graph.count_exported_nodes_scoped(["p939"]) == 3
+
+    other = _dispatch(env, tool, {**arguments, "nodes": NODES[1:], "edges": []})
+    assert "resumed" not in other
+    assert get_pack(env.sql, "p939")["status"] == "creating"
+
+    if tool == "pack_ingest":
+        result = _dispatch(env, tool, arguments)
+        assert (result["status"], result["resumed"]) == ("ok", True), result
+        assert env.graph.count_exported_nodes_scoped(["p939"]) == len(NODES) + 2
+    else:
+        # The other creation now owns the later node ids, so this pack reports them.
+        result = _dispatch(env, tool, arguments)
+        assert (result["pack_id"], result["resumed"]) == ("p939", True), result
+        assert "error" in result and result["node_errors"]
+    assert get_pack(env.sql, "p939")["status"] == "ready"
