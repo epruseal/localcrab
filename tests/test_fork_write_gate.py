@@ -523,7 +523,7 @@ def _caller_files(keyword: str, value: bool) -> list[str]:
     return files
 
 
-def test_fork_copy_true_has_at_most_one_caller_file_repo_wide():
+def test_fork_copy_true_is_passed_only_by_the_fork_module():
     """T22 (strengthened): the orchestrator has landed, so "at most one"
     tightens to "exactly one, and it is opencrab/pack/fork.py"."""
     files = _caller_files("fork_copy", True)
@@ -533,7 +533,7 @@ def test_fork_copy_true_has_at_most_one_caller_file_repo_wide():
     )
 
 
-def test_write_vector_false_has_at_most_one_caller_file_repo_wide():
+def test_write_vector_false_is_passed_only_by_fork_and_source_writer():
     """T22 (strengthened once, widened once more by #74).
 
     The orchestrator landed, tightening "at most one" to "exactly one, and

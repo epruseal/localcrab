@@ -719,6 +719,11 @@ def cmd_maintenance(args: argparse.Namespace) -> int:
     out_dir = Path(args.backup_dir) if args.backup_dir else d / "backup"
     check_dirs(d, out_dir)
     files = db_files(args.layout, d, args.single_name)
+    if args.op == "vacuum":  # 이 op만 받은 DB를 고쳐 쓴다(#979).
+        from opencrab.stores._single_file import reject_published_root
+
+        for f in files:
+            reject_published_root(f)
     sizes = [f.stat().st_size for f in files]
     need = {"backup": int(sum(sizes) * 1.1), "vacuum": int(max(sizes) * 2.2), "check": 0,
             "restore": int(sum(sizes) * 1.0)}[args.op]

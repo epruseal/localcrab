@@ -63,11 +63,8 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/_sql_graph_base.py", "count_exported_edges_scoped"): (
         "exclude", "edge count with the export_edges_scoped predicate",
     ),
-    ("opencrab/stores/_sql_graph_base.py", "_fetch_edges_for_node"): (
+    ("opencrab/stores/_sql_graph_base.py", "_edge_groups"): (
         "exclude", "find_neighbors candidate edges (ontology_query graph context, impact, ReBAC)",
-    ),
-    ("opencrab/stores/pg_graph_store.py", "_batch_frontier_edges"): (
-        "exclude", "PostgreSQL batch form of _fetch_edges_for_node",
     ),
     ("opencrab/stores/_sql_graph_base.py", "find_by_relations_scoped"): (
         "exclude", "ontology_lever_simulate and ontology_impact relation lookup",
@@ -82,13 +79,7 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
         "exclude", "public entry of _count_exported_nodes_scoped",
     ),
     ("opencrab/stores/_sql_graph_base.py", "find_neighbors"): (
-        "exclude", "BFS expansion; refuses a revision anchor, edges filtered in _fetch_edges_for_node",
-    ),
-    ("opencrab/stores/_sql_graph_base.py", "_prefetch_frontier"): (
-        "exclude", "find_neighbors hook over _fetch_edges_for_node",
-    ),
-    ("opencrab/stores/pg_graph_store.py", "_prefetch_frontier"): (
-        "exclude", "PostgreSQL find_neighbors hook over _batch_frontier_edges",
+        "exclude", "BFS expansion; refuses a revision anchor, edges filtered in _edge_groups",
     ),
     # --- direct: one id the caller names (#809 10.2) ---
     ("opencrab/stores/_sql_graph_base.py", "get_node"): ("direct", "one (node_type, node_id)"),
@@ -110,14 +101,8 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/_sql_graph_base.py", "get_nodes_by_id"): (
         "direct", "every row of one node_id (legacy homonym diagnosis)",
     ),
-    ("opencrab/stores/pg_graph_store.py", "_batch_node_props_multi"): (
-        "direct", "properties of (type, id) pairs the BFS already selected",
-    ),
-    ("opencrab/stores/pg_graph_store.py", "_batch_node_props"): (
-        "direct", "find_neighbors hook over _batch_node_props_multi",
-    ),
-    ("opencrab/stores/_sql_graph_base.py", "_batch_node_props"): (
-        "direct", "properties of (type, id) pairs the BFS already selected",
+    ("opencrab/stores/_sql_graph_base.py", "_confirm_neighbors"): (
+        "direct", "properties of the edge keys that _edge_groups returned",
     ),
     # --- search: #810 ---
     ("opencrab/stores/_sql_graph_base.py", "search_nodes"): (

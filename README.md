@@ -184,6 +184,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab assemble-pack-v1 <dir>` | 스테이징 디렉토리에서 Pack v1 ZIP 조립 (`--output`과 `--pack-id` 필수, `--title`) |
 | `opencrab packs list` | `<LOCAL_DATA_DIR>/packs/` 아래에서 찾은 팩 목록 |
 | `opencrab packs show <pack_id>` | 팩 매니페스트 상세 |
+| `opencrab packs audit PACK_ID\|--all` | 팩의 그래프, 노드 문서, 원문, 등록부, 벡터가 서로 맞는지 읽기 전용으로 진단한다(`--limit`, `--json-values`, `--file <세트>/single.db`, [검사 표](./docs/pack-contract-layer.md#팩-정합성-진단-237)) |
 | `opencrab packs backfill-pack-id` | 노드와 엣지에 `pack_id` 역보충 (기본 dry-run, `--dry-run/--no-dry-run`, `--apply`로 적용, `--assume-pack-id`) |
 | `opencrab packs move-nodes` | 단일 SQLite 모드에서 노드 id와 임베딩을 유지해 팩 소속을 이동한다. 기본 동작은 dry run이다. |
 | `opencrab packs reindex-bm25` | BM25 캐시 강제 재구성 |
@@ -283,7 +284,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 
 ## 임베딩 백엔드
 
-**`openai`**(유일한 값): OpenAI 호환 임베딩 서버(LM Studio, Ollama 등)를 primary로, 로컬 GGUF를 fallback으로 쓰는 `ResilientEmbeddingFunction` 구조입니다. KURE-v1(한국어 특화, 1024d)이 기본 모델입니다. GGUF 폴백은 KURE-v1-Q8_0(약 635MB, 품질 우선)을 자동 다운로드하며, 외부 서버 없이도 완전 로컬로 동작할 수 있습니다(`pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요). 저사양 환경은 `LOCAL_GGUF_PATH`로 Q4_K_M(438MB) 등 다른 양자화를 지정할 수 있습니다. 폴백이 적재한 모델은 마지막 사용 뒤 일정 시간(생성자 인자 `idle_unload_seconds`, 기본 120초)이 지나면 내려놓습니다(`Llama.close()` 뒤에 glibc에서는 `malloc_trim`으로 힙 반환을 시도합니다). 다음 폴백 호출이 모델을 다시 올립니다(설계: `docs/issue-508-gguf-fallback-release.md`).
+**`openai`**(유일한 값): OpenAI 호환 임베딩 서버(LM Studio, Ollama 등)를 primary로, 로컬 GGUF를 fallback으로 쓰는 `ResilientEmbeddingFunction` 구조입니다. KURE-v1(한국어 특화, 1024d)이 기본 모델입니다. GGUF 폴백은 KURE-v1-Q8_0(약 635MB, 품질 우선)을 자동 다운로드하며, 외부 서버 없이도 완전 로컬로 동작할 수 있습니다(`pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요). 저사양 환경은 `LOCAL_GGUF_PATH`로 Q4_K_M(438MB) 등 다른 양자화를 지정할 수 있습니다. 폴백이 적재한 모델은 마지막 사용 뒤 일정 시간(생성자 인자 `idle_unload_seconds`, 기본 120초)이 지나면 내려놓습니다(`Llama.close()` 뒤에 glibc에서는 `malloc_trim`으로 힙 반환을 시도합니다). 다음 폴백 호출이 모델을 다시 올립니다(설계: `docs/issue-508-gguf-fallback-release.md`). 폴백은 512토큰을 넘는 입력을 창으로 나눠 임베딩하고 벡터 하나로 합치므로 긴 문서는 길이에 비례해 오래 걸립니다(설계: `docs/issue-657-fallback-long-input.md`).
 
 | 모델 | top-1 (5건) | MRR | 정답−무관 마진 | 건당 속도 |
 |------|-------------|-----|----------------|-----------|

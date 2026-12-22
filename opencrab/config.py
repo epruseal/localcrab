@@ -348,8 +348,8 @@ class Settings(BaseSettings):
     # #136: dual-era protocol gates. MCP_PROTOCOL_VERSIONS restricts the
     # built-in supported set (comma-separated; subset only -- an unknown
     # version refuses startup; unset/blank = every built-in version). Turning
-    # every legacy version off is the migration lever for the eventual
-    # legacy-handshake removal. MCP_ALLOWED_ORIGINS allowlists non-loopback
+    # every legacy version off turns the legacy handshake off.
+    # MCP_ALLOWED_ORIGINS allowlists non-loopback
     # browser Origins for the /mcp Origin guard (bare http(s)://host[:port]
     # entries; a malformed entry refuses startup). Parsing/validation lives in
     # opencrab/mcp/protocol.py.

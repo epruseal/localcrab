@@ -45,10 +45,9 @@ emitted ``INSERT OR REPLACE``, which is a DELETE-then-INSERT under the hood —
 it allocates a NEW rowid for the replaced row. The pre-refactor
 local_graph_store.py instead hand-wrote ``INSERT ... ON CONFLICT (...) DO
 UPDATE SET ...`` (rowid-preserving), because _sql_graph_base.py's
-find_neighbors()/export_*() rely on stable, repeatable no-ORDER-BY scan order
-across re-upserts of already-seen keys (a LIMIT-capped hub fan-out must
-return the *same* truncated subset run over run, not just an unordered
-equivalent set — see _sql_graph_base.py's find_neighbors() docstring). Once
+find_neighbors()/export_*() relied on stable, repeatable no-ORDER-BY scan order
+across re-upserts of already-seen keys (a LIMIT-capped read must return the
+*same* truncated subset run over run, not just an unordered equivalent set). Once
 LocalGraphStore adopted this shared dialect, the OR-REPLACE branch silently
 reintroduced that instability. Fixed by dropping the SQLite/PG branch
 entirely: SQLite has supported ``ON CONFLICT (...) DO UPDATE SET col =
@@ -59,6 +58,11 @@ already exercised only via order-agnostic (sorted-set) parity assertions, so
 they never depended on OR REPLACE's delete+reinsert behavior for
 correctness — but they get the same rowid-preserving upsert as a side effect
 of the unification.
+
+``find_neighbors()`` no longer relies on this property (#937). It orders its
+candidates by edge key, so an update that moves a row cannot change its result.
+On PostgreSQL an update can move a row even with ``ON CONFLICT DO UPDATE``. The
+``export_*()`` and ``find_by_relations*()`` reads still have no ``ORDER BY``.
 """
 
 from __future__ import annotations
@@ -256,7 +260,8 @@ class SqlDialect:
         on a canonical text form for a composite value, and reconciling
         JSON-serialization vs Python-repr is not attempted here (a
         composite ``pack_id`` is a data error, not a value either side
-        needs to correctly rank-and-file). See ``_SqlGraphStoreBase._expand``
+        needs to correctly rank-and-file). See
+        ``_SqlGraphStoreBase._confirm_neighbors``
         for why the Python-side filter staying in place still matters for
         this one gap.
 
@@ -361,12 +366,7 @@ class SqlDialect:
             directly -- the driver (psycopg2, via SQLAlchemy) adapts it to
             a PG array literal -- so the transform is the identity
             (``list``, which also defensively copies rather than aliasing
-            the caller's list). This mirrors the existing
-            ``pg_graph_store.py::_batch_frontier_edges`` /
-            ``_batch_node_props_multi`` precedent of binding a Python list
-            straight into ``CAST(:ids AS text[])`` for ``unnest(...)`` --
-            reusing that established pattern rather than introducing a
-            second PG array-binding convention.
+            the caller's list).
         """
         if self.name == "sqlite":
             return f"{expr} IN (SELECT value FROM json_each({placeholder}))", json.dumps
