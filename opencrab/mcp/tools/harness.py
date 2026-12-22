@@ -9,9 +9,30 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from ._registry import AccessTier, safe_tool_error, tool
+from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
 logger = logging.getLogger(__name__)
+
+# #613: some of the package is not stored. The server marks a result that has a
+# top-level "error" as a tool failure (isError, #694).
+_APPLY_INCOMPLETE_ERROR = (
+    "one or more nodes or edges of this promotion package were not stored; see errors for each "
+    "item and its reason. Correct the failed items and apply a package that contains only them"
+)
+
+
+def _refusal_text(exc: Exception) -> str:
+    """The reason the builder refused an item, without a property value (#613).
+
+    A property schema message quotes the value, so build the text from the safe
+    summary that the validator keeps. It names the first refused property. The
+    other refusals name only identifiers and the rule."""
+    from opencrab.grammar.validator import GrammarValidationError
+
+    if isinstance(exc, GrammarValidationError) and exc.reason[0] == "property":
+        _, field, expected, actual = exc.reason
+        return f"property '{field}' does not match the node type schema: expected {expected}, got {actual}"
+    return client_error_text("harness_promotion_apply", exc)
 
 
 @tool(
@@ -20,6 +41,8 @@ logger = logging.getLogger(__name__)
         "description": (
             "Apply a CrabHarness PromotionPackage to the OpenCrab ontology stores. "
             "Writes each node and edge, returning receipt_id + receipt_ts per operation. "
+            "If a node or edge is not stored, the result is a tool failure: errors names each "
+            "such item with its reason, and summary counts only the items that the graph confirmed. "
             "Use dry_run=true to validate grammar and schema without writing."
         ),
         "inputSchema": {
@@ -65,6 +88,11 @@ def harness_promotion_apply(
     be called inline from Claude or any MCP client without file I/O.
 
     Each node and edge write returns a receipt_id + receipt_ts for provenance.
+    A receipt records the builder call, not a stored item (#613): a write that
+    the graph did not confirm keeps its receipt, is not counted in ``summary``,
+    and has an entry in ``errors``. ``index`` in that entry is the position in
+    ``package.nodes`` or ``package.edges``: one id can occur more than once.
+    Any entry in ``errors`` of a live apply adds a top-level ``error``.
 
     Parameters
     ----------
@@ -139,8 +167,9 @@ def harness_promotion_apply(
         }
 
     from opencrab.auth import current_principal
+    from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
     from opencrab.mcp.tools import _clean_meta, _get_context
-    from opencrab.ontology.builder import graph_write_failed
+    from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
     from opencrab.pack.ownership import (
         PackForbiddenError,
         PackNotFoundError,
@@ -177,7 +206,13 @@ def harness_promotion_apply(
             ),
         }
 
-    for node in promo.nodes:
+    # #613: the builder reports a failed store in the receipt and does not raise.
+    # Count and bill only what the graph confirmed (#66), and report the rest.
+    nodes_written = 0
+    edges_written = 0
+
+    for index, node in enumerate(promo.nodes):
+        item = {"node_id": node.node_id, "index": index}
         try:
             result = builder.add_node(
                 space=node.space,
@@ -186,16 +221,24 @@ def harness_promotion_apply(
                 properties=node.properties or {},
                 pack_id=target_pack_id,
             )
+            stores = result.get("stores")
             node_receipts.append({
                 "node_id": node.node_id,
                 "receipt_id": result.get("receipt_id"),
                 "receipt_ts": result.get("receipt_ts"),
-                "stores": result.get("stores"),
+                "stores": stores,
             })
+            if graph_write_failed(stores or {}):
+                errors.append({**item, "error": GRAPH_WRITE_NOT_CONFIRMED, "stores": stores})
+            else:
+                nodes_written += 1
+        except (ValueError, NodeIdentityConflict) as exc:
+            errors.append({**item, "error": _refusal_text(exc)})
         except Exception as exc:
-            errors.append({"node_id": node.node_id, "error": safe_tool_error("harness_promotion_apply", exc)})
+            errors.append({**item, "error": safe_tool_error("harness_promotion_apply", exc)})
 
-    for edge in promo.edges:
+    for index, edge in enumerate(promo.edges):
+        item = {"edge": f"{edge.from_id}-[{edge.relation}]->{edge.to_id}", "index": index}
         try:
             result = builder.add_edge(
                 from_space=edge.from_space,
@@ -208,19 +251,23 @@ def harness_promotion_apply(
                 properties=_clean_meta(edge.properties or {}),
                 pack_id=target_pack_id,
             )
+            stores = result.get("stores")
             edge_receipts.append({
                 "from_id": edge.from_id,
                 "relation": edge.relation,
                 "to_id": edge.to_id,
                 "receipt_id": result.get("receipt_id"),
                 "receipt_ts": result.get("receipt_ts"),
-                "stores": result.get("stores"),
+                "stores": stores,
             })
+            if graph_write_failed(stores or {}):
+                errors.append({**item, "error": GRAPH_WRITE_NOT_CONFIRMED, "stores": stores})
+            else:
+                edges_written += 1
+        except (ValueError, NodeIdentityConflict, EdgeIdentityConflict) as exc:
+            errors.append({**item, "error": _refusal_text(exc)})
         except Exception as exc:
-            errors.append({
-                "edge": f"{edge.from_id}-[{edge.relation}]->{edge.to_id}",
-                "error": safe_tool_error("harness_promotion_apply", exc),
-            })
+            errors.append({**item, "error": safe_tool_error("harness_promotion_apply", exc)})
 
     # #44: mark the BM25 index stale after a write, as the other write tools
     # do. Skipped when no builder call returned a receipt: an empty or fully
@@ -235,20 +282,10 @@ def harness_promotion_apply(
                 "invalidate_bm25_cache failed after promotion: %s", type(exc).__name__
             )
 
-    # #66 hardening: builder.add_node() never raises for a per-store failure
-    # (see builder.py's module docstring) — a node_receipts entry exists even
-    # when result["stores"]["graph"] is "error: ..."/"unavailable", so
-    # len(node_receipts) alone overcounts. graph_write_failed() reads each
-    # receipt's own "stores" map (already captured above) to bill only the
-    # nodes that actually landed in the graph — the system of record.
-    # Doesn't touch node_receipts/summary themselves (existing contract for
-    # callers), only the count fed to billing.
-    billed_node_count = sum(
-        1 for r in node_receipts if not graph_write_failed(r.get("stores") or {})
-    )
-    if billed_node_count > 0:
+    # #66: bill only the nodes that landed in the graph, the system of record.
+    if nodes_written > 0:
         billing_result = ctx["billing"].on_harness_apply(
-            tenant_id, subject_id, promo.package_id, billed_node_count
+            tenant_id, subject_id, promo.package_id, nodes_written
         )
         if not billing_result.get("ok"):
             # #105: don't discard emit()'s result — surface a failed persist
@@ -259,7 +296,7 @@ def harness_promotion_apply(
                 promo.package_id, billing_result.get("error"),
             )
 
-    return {
+    response = {
         "package_id": promo.package_id,
         "mission_id": promo.mission_id,
         "run_id": promo.run_id,
@@ -268,8 +305,9 @@ def harness_promotion_apply(
         "edge_receipts": edge_receipts,
         "errors": errors,
         "summary": {
-            "nodes_written": len(node_receipts),
-            "edges_written": len(edge_receipts),
+            "nodes_written": nodes_written,
+            "edges_written": edges_written,
             "errors": len(errors),
         },
     }
+    return {"error": _APPLY_INCOMPLETE_ERROR, **response} if errors else response

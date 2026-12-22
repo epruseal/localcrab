@@ -1286,9 +1286,9 @@ def graph_write_failed(stores: dict[str, Any]) -> bool:
 # #925, #927: OntologyBuilder reports a failed store as a status string and does
 # not raise. A caller that finds graph_write_failed() true sends this fixed text
 # with the store statuses: the two MCP tools in a top-level "error" key, the REST
-# node and edge writes in "detail". The text says "did not confirm": after a
-# commit-then-raise (#495) the row can exist. It never quotes a store status or
-# an exception.
+# node and edge writes in "detail", and the two promotion applies (#613) in an
+# "errors" entry. The text says "did not confirm": after a commit-then-raise
+# (#495) the row can exist. It never quotes a store status or an exception.
 GRAPH_WRITE_NOT_CONFIRMED = (
     "the graph store did not confirm this write; see stores.graph for its status"
 )
@@ -1310,7 +1310,8 @@ GRAPH_WRITE_NOT_CONFIRMED = (
 # "graph") and are deliberately NOT routed through here (see #163: "전역 기본
 # 의미는 바꾸지 않는다 — 다른 소비자(과금 등)에 영향이 있다"). The two policies
 # are pinned as equivalent by tests/test_store_receipt_callers.py. graph.py also
-# marks the tool result as a failure with the same gate (#925), and
+# marks the tool result as a failure with the same gate (#925), harness.py and
+# apply.py count and report the promoted items with it (#613), and
 # apps/api/main.py uses it for the status code and the metering of a node or edge
 # write (#927). Edit this table only together with a decision about those five
 # call sites.
