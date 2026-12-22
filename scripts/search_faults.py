@@ -192,7 +192,7 @@ def selftest_cases() -> list[tuple[str, Any, Any]]:
     hit = {"node_id": "n", "space": "s", "node_type": "t", "score": 1.0, "pack_id": "p",
            "text": "x", "properties": {}}
     pending = f"{sb.COVERAGE_PREFIX} pending changes: 1"
-    slow = "BM25 latency over budget: 600 ms against 500 ms"
+    slow = "BM25 latency over budget: the search took longer than 500 ms"
     cases += [
         ("oracle match with only a latency warning", True, _db_matches_oracle(([hit], [slow]), [hit])),
         ("oracle match with a coverage warning", False, _db_matches_oracle(([hit], [pending, slow]), [hit])),
