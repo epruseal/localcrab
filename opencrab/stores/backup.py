@@ -1627,6 +1627,9 @@ def backup_single_root(
     정지 상태는 강제하지 않는다(#718). write.lock을 얻은 뒤 billing.db.lock을 얻고 두 파일을 포착한 다음 함께 푼다.
     서비스가 도는 중에 만든 세트는 두 파일을 같은 커밋 시점으로 담는다. 범위는 두 잠금을 지키는 쓰기와 롤백 저널 모드의 billing.db다.
     lock_timeout은 두 잠금의 얻기에 각각 쓴다.
+
+    원본 표가 없어진 DB는 hold_single_file이 거부한다(#954). 잠금을 기다리는 동안 없어질 수 있으므로 포착한
+    사본도 게시 전에 확인한다. 거부하지 않으면 자동 백업이 손상된 세트로 보존 한도를 채워 온전한 세트를 밀어낸다.
     """
     from opencrab.locking import file_lock, write_lock
     from opencrab.stores._single_file import reject_single_root_under
@@ -1667,7 +1670,7 @@ def backup_single_root(
         targets = list(_SINGLE_TARGETS)
         _require_free_space(dest, data_dir, _estimate_bytes(targets, data_dir), [data_dir])
 
-        with hold_single_file(settings):
+        with hold_single_file(settings) as shared:
             leftovers = _leftover_stagings(dest)
             for p in leftovers:
                 say(
@@ -1714,6 +1717,7 @@ def backup_single_root(
                 _finish_jobs(jobs, pins, staging, say, timeout)
                 conn = sqlite3.connect((staging / "single.db").resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
                 try:
+                    shared.require_source_tables(conn)
                     operations = _atomic_backup_operations(conn)
                 finally:
                     conn.close()
