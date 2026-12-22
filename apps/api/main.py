@@ -464,8 +464,9 @@ def _stop_bm25_worker(hybrid: Any) -> None:
 
     REST ingest starts that worker once the query object has a doc store.
     ``HybridQuery.stop_bm25_worker`` holds the contract that REST and MCP share
-    (#590). REST waits without a time limit, so shutdown time follows the build
-    in progress. Section 3.3 of docs/issue-568-rest-doc-store.md states it.
+    (#590). REST waits without a time limit: no store closes under a live worker.
+    Section 3.3 of docs/issue-568-rest-doc-store.md states it. The server ends
+    this cleanup at the limit of ``mcp_shutdown_scope`` (#933).
     """
     if hybrid is None:
         return
@@ -495,30 +496,31 @@ async def lifespan(app: FastAPI) -> Any:
     from opencrab.mcp.http_app import mcp_shutdown_scope, refuse_stale_shared_secret_env
 
     refuse_stale_shared_secret_env()
-    # The assignment itself is INSIDE the try, not before it. Two hazards, one
+    # The assignment itself is INSIDE the scope, not before it. Two hazards, one
     # boundary (#140). The guard below can refuse startup, and a refusal
-    # outside the try left a fully built context open for the life of the process. And an
-    # asynchronous interrupt landing between the assignment and the try would
-    # do the same. _close_context reads through getattr, so it copes with the
+    # outside the scope left a fully built context open for the life of the process. And an
+    # asynchronous interrupt landing between the assignment and the scope would
+    # do the same. close() reads through getattr, so it copes with the
     # attribute never having been set.
     #
     # #932: the /mcp routes of this app build their own context. The scope closes
-    # it and ends write.lock waits, those of the startup below included, when a
-    # stop signal arrives.
-    async with mcp_shutdown_scope():
-        try:
-            # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
-            # 그래서 기동 단계만 감싼다. yield는 밖에 두어 종료 단계의 예외는 그대로 둔다.
-            with db_errors.reraise_redacted(logger, "API startup failed"):
-                app.state.context = _build_context()
-                # #147: the registry/graph reconciliation guard needs a live sql + graph
-                # store, so it cannot run before _build_context() the way
-                # refuse_stale_shared_secret_env() does -- there is nothing to check
-                # against yet at that point.
-                assert_registry_covers_graph(app.state.context.sql, app.state.context.graph)
-            yield
-        finally:
-            _close_context(getattr(app.state, "context", None))
+    # it and ends lock waits, those of the startup below included, when a stop
+    # signal arrives. #933: it closes both contexts only when no REST request and
+    # no /mcp call still runs.
+    def close() -> None:
+        _close_context(getattr(app.state, "context", None))
+
+    async with mcp_shutdown_scope(close):
+        # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
+        # 그래서 기동 단계만 감싼다. yield는 밖에 두어 종료 단계의 예외는 그대로 둔다.
+        with db_errors.reraise_redacted(logger, "API startup failed"):
+            app.state.context = _build_context()
+            # #147: the registry/graph reconciliation guard needs a live sql + graph
+            # store, so it cannot run before _build_context() the way
+            # refuse_stale_shared_secret_env() does -- there is nothing to check
+            # against yet at that point.
+            assert_registry_covers_graph(app.state.context.sql, app.state.context.graph)
+        yield
 
 
 app = FastAPI(
@@ -1371,6 +1373,7 @@ def set_pack_visibility(
 # uses standalone, reused here rather than reimplemented.
 
 from opencrab.mcp.http_app import (  # noqa: E402
+    RunningRequests,
     install_mcp_no_store,
     install_mcp_origin_guard,
     mcp_router,
@@ -1385,6 +1388,8 @@ app.include_router(mcp_router())
 # wrap the guard's 403 responses too.
 install_mcp_origin_guard(app)
 install_mcp_no_store(app)
+# #933: outermost, so that it sees the whole request. It changes no response.
+app.add_middleware(RunningRequests)
 
 
 if __name__ == "__main__":
@@ -1395,4 +1400,7 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=int(os.getenv("PORT", "8001")),
         reload=False,
+        # #933: without a value uvicorn waits for running requests forever. This server
+        # mounts /mcp too, so it uses the setting of `opencrab serve --transport http`.
+        timeout_graceful_shutdown=get_settings().mcp_http_shutdown_timeout,
     )
