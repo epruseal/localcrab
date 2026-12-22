@@ -1671,13 +1671,16 @@ def _holds_only_request_content(
     edges: list[dict[str, Any]] | None,
     text: str | None,
     source_id: str | None,
+    text_as_node: bool,
 ) -> bool:
     """Is all content of the unfinished ``pack_id`` also in this request (#939)?
 
-    The check compares ids: nodes, edges, and the document of the text. The
-    pack's anchor does not count. A pack that holds anything else comes from a
-    different request, and the caller must not continue it. A store that is
-    not available raises.
+    The check compares the ids of nodes and edges. The pack's anchor does not
+    count. A stored text must be the text of this request: the request can put
+    its own text under a derived id, so an equal ``source_id`` with another text
+    would publish the other text and report no error. A pack that holds anything
+    else comes from a different request, and the caller must not continue it. A
+    store that is not available raises.
     """
     from opencrab.mcp.tools import _clean_str
     from opencrab.pack.ownership import anchor_node_id
@@ -1689,30 +1692,40 @@ def _holds_only_request_content(
         }
 
     node_ids = {node_id for (node_id,) in keys(nodes, "node_id")}
-    source_ids: set[str] = set()
-    if text and source_id:
-        source_ids.add(source_id)
-        digest = hashlib.sha256(_clean_str(text).encode("utf-8")).hexdigest()[:16]
-        node_ids |= {
-            source_id, derive_text_id(source_id) or source_id,
-            derive_text_id(source_id, digest) or source_id,
-        }
     node_ids.add(anchor_node_id(pack_id))
     edge_keys = keys(edges, "from_id", "relation", "to_id")
+    text = _clean_str(text) if text and source_id else None
+    # The ids that ``_ingest_into_pack`` tries for the text, in its order. It
+    # goes to the next one only when the graph already has the one before.
+    text_ids: list[str | None] = [source_id] if text else []
+    if text and source_id and text_as_node:
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        text_ids += [derive_text_id(source_id), derive_text_id(source_id, digest)]
 
     graph = ctx["neo4j"]
     # One row more than the request can explain is enough for a "no".
-    stored_nodes = graph.export_nodes_scoped([pack_id], len(node_ids) + 1)
+    stored_nodes = {
+        row["props"].get("id"): row
+        for row in graph.export_nodes_scoped([pack_id], len(node_ids) + len(text_ids) + 1)
+    }
+    unexplained = set(stored_nodes) - node_ids
+    for text_id in text_ids:
+        row = stored_nodes.get(text_id)
+        if row is None:
+            break
+        if row.get("node_type") == "TextUnit" and row["props"].get("text") == text:
+            unexplained.discard(text_id)
+    if unexplained:
+        return False
     stored_edges = graph.export_edges_scoped([pack_id], len(edge_keys) + 1)
-    stored_sources = ctx["mongo"].list_sources_scoped([pack_id], len(source_ids) + 1)
-    return (
-        all(row["props"].get("id") in node_ids for row in stored_nodes)
-        and all(
-            (row["source_props"].get("id"), row["relation"], row["target_props"].get("id"))
-            in edge_keys
-            for row in stored_edges
-        )
-        and all(row["source_id"] in source_ids for row in stored_sources)
+    stored_sources = ctx["mongo"].list_sources_scoped([pack_id], 2)
+    return all(
+        (row["source_props"].get("id"), row["relation"], row["target_props"].get("id"))
+        in edge_keys
+        for row in stored_edges
+    ) and all(
+        text is not None and (row["source_id"], row["text"]) == (source_id, text)
+        for row in stored_sources
     )
 
 
@@ -1743,6 +1756,8 @@ def _load_reserved_pack(
     Returns ``(error, ingest_result, anchor_optional_failures)``. When
     ``error`` is not None, it is the response to return unchanged.
     """
+    from opencrab.pack.ownership import PACK_STATUS_CREATING
+
     error, anchor_failures = _write_reserved_anchor(
         ctx, slug, subject_id, title, description, tool_name=tool_name, resumed=resumed,
     )
@@ -1755,10 +1770,14 @@ def _load_reserved_pack(
         logger.error(
             tool_name + ": content load raised for pack_id=%s: %s", slug, exc, exc_info=True,
         )
-        return _pack_error(
+        error = _pack_error(
             ctx, slug, subject_id,
-            f"the content load of pack '{slug}' stopped ({type(exc).__name__}). {_CONTINUE_HINT}",
-        ), {}, []
+            f"the content load of pack '{slug}' stopped ({type(exc).__name__}).",
+        )
+        # Another actor can have moved the row. Then the same request does not continue it.
+        if error["registry_status"] == PACK_STATUS_CREATING:
+            error["error"] += f" {_CONTINUE_HINT}"
+        return error, {}, []
     error = _promote_loaded_pack(
         ctx, slug, subject_id, title, description, tool_name=tool_name,
     )
@@ -1768,6 +1787,8 @@ def _load_reserved_pack(
             key: ingest_result[key]
             for key in ("node_errors", "edge_errors") if ingest_result.get(key)
         })
+        if anchor_failures:
+            error["anchor_errors"] = anchor_failures
     return error, ingest_result, anchor_failures
 
 
@@ -1780,7 +1801,8 @@ def _load_reserved_pack(
             "the server does NOT call any LLM. pack_id is auto-slugged from title unless provided. "
             "Optional `text` is embedded locally into the vector/doc store (no external API). "
             "The pack becomes readable only after its content is loaded. "
-            "If the call ends without a response, call content_pack_list first. If it does not list the pack, "
+            "If the call ends without a response, it can still be running and no list shows its pack. Wait until "
+            "it cannot run any more, then call content_pack_list. If it does not list the pack, "
             "send the same request again: the server continues your unfinished pack and returns resumed=true. "
             "It continues a pack only when the title, description and pack_id are the same and the request "
             "contains all items already stored. Otherwise it creates another pack. "
@@ -1943,6 +1965,14 @@ def pack_create(
         if reason is not None:
             return {"error": reason}
 
+    for items in (nodes, edges):
+        # #939: such an item stops the content load, and the same request would
+        # stop at it again. Refuse it before the reservation.
+        if items and not (
+            isinstance(items, list) and all(isinstance(item, dict) for item in items)
+        ):
+            return {"error": "nodes and edges must be arrays of objects"}
+
     ctx = _get_context()
     graph = ctx["neo4j"]
     # #146 P1(a): reject before the registry row is created -- if the graph
@@ -1972,7 +2002,7 @@ def pack_create(
         title=_clean_str(title), description=_clean_str(description or ""),
         same_load=lambda candidate: _holds_only_request_content(
             ctx, candidate, nodes=nodes, edges=edges, text=text,
-            source_id=_text_source_id(candidate, title, text),
+            source_id=_text_source_id(candidate, title, text), text_as_node=text_as_node,
         ),
     )
     try:
@@ -2232,7 +2262,8 @@ def pack_ingest(
     changed. Only a ``PackNotFoundError`` with the flag set to the boolean
     True goes to ``_create_and_ingest``. That path gives the same not-found
     response, and writes nothing, for every case where the flag must not
-    create a pack: another owner's row, an unfinished row, a pending
+    create a pack: another owner's row, an unfinished row that this request
+    does not continue, a pending
     deletion, an invalid id, and a call without content. A ready pack of the
     caller takes the existing path and the response adds ``created: False``.
     """
@@ -2466,6 +2497,7 @@ def _create_and_ingest(
         same_load=lambda candidate: _holds_only_request_content(
             ctx, candidate, nodes=nodes, edges=edges, text=text,
             source_id=source_id or _text_source_id(candidate, title, text),
+            text_as_node=text_as_node,
         ),
     )
     if interrupted:

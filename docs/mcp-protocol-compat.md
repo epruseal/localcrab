@@ -48,13 +48,13 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 ## pack_create의 일부 저장과 끊긴 생성 (#928, #939)
 
-**일부 저장.** 초기 적재에서 노드, 엣지, 원문 중 하나라도 저장되지 않으면 `status`가 `partial`이고 최상위 `error`가 있다. 종전 필드(`pack_id`, `node_errors`, `edge_errors`, `anchor_errors`, `stores`)는 그대로다. 팩은 `ready`이므로 `pack_create`를 다시 부르지 않는다. 실패한 항목만 고쳐 `pack_ingest`로 보낸다. 앵커의 선택 저장소만 실패한 결과(`anchor_errors`만 있는 `partial`)에는 `error`가 없고 `isError`도 붙지 않는다. 요청한 내용이 모두 저장됐기 때문이다(#584).
+**일부 저장.** 초기 적재에서 노드, 엣지, 원문 중 하나라도 저장되지 않으면 `status`가 `partial`이고 최상위 `error`가 있다. 종전 필드(`pack_id`, `node_errors`, `edge_errors`, `anchor_errors`, `stores`)는 그대로다. 팩은 `ready`이므로 `pack_create`를 다시 부르지 않는다. 실패한 항목만 고쳐 `pack_ingest`로 보낸다. 앵커의 선택 저장소만 실패한 결과(`anchor_errors`만 있는 `partial`)에는 `error`가 없고 성공으로 나간다(legacy는 `isError` 키가 없고 modern은 false다). 요청한 내용이 모두 저장됐기 때문이다(#584).
 
-**끊긴 생성.** 팩은 내용 적재가 끝난 뒤에 `ready`가 된다. 그 전에 프로세스가 끝나면 팩은 등록부에 `creating`으로 남고 어떤 읽기에도 나오지 않는다. 응답을 받지 못한 클라이언트는 먼저 `content_pack_list`를 부른다. 팩이 목록에 있으면 적재가 끝난 것이다. 이때 저장되지 않은 항목이 있었는지는 `ontology_list_nodes`와 `ontology_list_edges`로 확인하고, 빠진 것만 `pack_ingest`로 보낸다. 없으면 같은 요청을 다시 보낸다. 서버는 아래를 모두 만족하는 팩을 이어서 끝내고 응답에 `resumed: true`를 더한다.
+**끊긴 생성.** 팩은 내용 적재가 끝난 뒤에 `ready`가 된다. 그 전에 프로세스가 끝나면 팩은 등록부에 `creating`으로 남고 어떤 읽기에도 나오지 않는다. 응답을 받지 못한 클라이언트는 첫 호출이 더 돌 수 없을 때까지 기다린 뒤 `content_pack_list`를 부른다. 적재 중인 팩도 목록에 없기 때문이다. 첫 호출이 도는 동안 `pack_create`를 다시 보내면, 그 요청은 첫 호출이 끝난 뒤 실행되어 다른 id의 새 팩을 만든다. 그 팩의 노드는 첫 팩의 노드와 식별 충돌이 나고 응답은 실패다. 이때는 첫 팩을 쓰고 새 팩을 지운다. 팩이 목록에 있으면 적재가 끝난 것이다. 이때 저장되지 않은 항목이 있었는지는 `ontology_list_nodes`와 `ontology_list_edges`로 확인하고, 빠진 것만 `pack_ingest`로 보낸다. 없으면 같은 요청을 다시 보낸다. 서버는 아래를 모두 만족하는 팩을 이어서 끝내고 응답에 `resumed: true`를 더한다.
 
 - 호출자가 소유한 `creating` 팩이고 `pack_fork`가 만든 것이 아니다.
 - `pack_create`이면 제목과 설명이 같고, `pack_id`가 요청한 값이거나 그 값에 충돌 접미사가 붙은 것이다. `pack_ingest(create_if_missing=true)`이면 `pack_id`가 같다. 제목과 설명은 기존 팩의 값을 유지한다.
-- 이미 저장된 노드, 엣지, 원문의 id가 모두 새 요청에 있다. 하나라도 없으면 다른 생성으로 본다.
+- 이미 저장된 노드와 엣지의 id가 모두 새 요청에 있고, 저장된 원문은 새 요청의 원문과 내용이 같다. 하나라도 어긋나면 다른 생성으로 본다.
 - 그 팩의 삭제가 시작되지 않았다.
 
 조건을 만족하지 않으면 `pack_create`는 다른 id로 새 팩을 만들고, `pack_ingest`는 팩이 없을 때와 같은 응답을 준다. 확인하지 못한 경우도 같다. 이어 가는 요청은 내용을 처음부터 다시 쓰므로 과금 이벤트(`on_ingest`)가 한 번 더 기록될 수 있다. 지우는 방법과 운영 제약은 `docs/pack-contract-layer.md`의 "끊긴 팩 생성" 절에 있다.

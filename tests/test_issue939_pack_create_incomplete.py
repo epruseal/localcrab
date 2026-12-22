@@ -20,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -326,6 +327,27 @@ class TestProcessEndsDuringTheContentLoad:
         assert env.call(tool, arguments)["resumed"] is True
         assert env.rows() == [("p939", "ready")]
 
+    def test_a_demoted_pack_is_not_said_to_continue(self, env, tool, arguments):
+        """On a shared PostgreSQL another host can demote the row during the load."""
+        from opencrab.pack.ownership import mark_pack_partial
+
+        def load(pack_id, **_):
+            assert mark_pack_partial(env.sql, pack_id, ALICE.user_id)
+            raise RuntimeError("secret-939")
+
+        with patch("opencrab.mcp.tools.pack._ingest_into_pack", side_effect=load):
+            result = env.call(tool, arguments)
+        assert (result["pack_id"], result["registry_status"]) == ("p939", "partial")
+        assert "same request" not in result["error"], result
+
+
+@pytest.mark.parametrize("bad", [{"nodes": [_node(0), "bad"]}, {"edges": ["bad"]}, {"nodes": "bad"}])
+def test_an_item_that_is_no_object_is_refused_before_the_reservation(env, bad):
+    """The load would stop at it, and so would each retry of the same request."""
+    result = env.call("pack_create", {"title": "Pack 939", "pack_id": "p939", **bad})
+    assert result == {"error": "nodes and edges must be arrays of objects"}
+    assert env.rows() == [] and env.stored_nodes() == {}
+
 
 _CHILD = """\
 import os, signal, sys
@@ -476,6 +498,52 @@ class TestWhichPackARetryContinues:
         assert (result["status"], result["resumed"]) == ("ok", True), result
         assert env.rows() == [("p939", "ready")]
 
+    @pytest.mark.parametrize("stored", ["entity at the derived id", "other text"])
+    @pytest.mark.parametrize("text_as_node", [True, False])
+    def test_other_content_at_an_id_of_the_text_does_not_continue(self, env, text_as_node, stored):
+        """The new request would write its text elsewhere and publish the stored item with no error."""
+        first = {"pack_id": "p939", "create_if_missing": True, "source_id": "s939"}
+        if stored == "other text":
+            with patch("opencrab.pack.ownership.mark_pack_ready", side_effect=RuntimeError("locked")):
+                assert "error" in env.call("pack_ingest", {**first, "text": "other 939"})
+        else:
+            entity = {**_node(0), "node_id": "s939#text"}
+            entity["properties"] = {**entity["properties"], "text": "body 939"}
+            nodes = [entity, _node(1)]
+            env.die_during("pack_ingest", {**first, "nodes": nodes}, "e939-1")
+        assert env.graph.count_exported_nodes_scoped(["p939"]) == 2
+        result = env.call("pack_ingest", {**first, "text": "body 939", "text_as_node": text_as_node})
+        assert result == {"error": "pack not found; use pack_create first", "pack_id": "p939"}
+        assert env.rows() == [("p939", "creating")]
+        assert env.graph.count_exported_nodes_scoped(["p939"]) == 2
+
+    @pytest.mark.parametrize("slot", [1, 2])
+    def test_the_derived_text_of_the_same_request_continues(self, env, slot):
+        nodes = [{"space": "evidence", "node_type": "LogEntry", "node_id": "s939",
+                  "properties": {"session_id": "x"}}]
+        if slot == 2:
+            nodes.append({"space": "evidence", "node_type": "TextUnit", "node_id": "s939#text",
+                          "properties": {"text": "other 939"}})
+        request = {"pack_id": "p939", "create_if_missing": True, "source_id": "s939",
+                   "nodes": nodes, "text": "body 939"}
+        with patch("opencrab.pack.ownership.mark_pack_ready", side_effect=RuntimeError("locked")):
+            assert "error" in env.call("pack_ingest", request)
+        assert env.graph.count_exported_nodes_scoped(["p939"]) == len(nodes) + 2
+        result = env.call("pack_ingest", request)
+        assert (result["status"], result["resumed"]) == ("ok", True), result
+        assert result["evidence_node"].startswith("s939#text")
+        assert (result["evidence_node"] == "s939#text") is (slot == 1)
+        assert env.graph.count_exported_nodes_scoped(["p939"]) == len(nodes) + 2
+
+    @pytest.mark.parametrize(("tool", "arguments"), TOOLS)
+    def test_a_changed_property_is_reported_and_the_stored_value_stays(self, env, tool, arguments):
+        env.die_during(tool, arguments, "e939-2")
+        changed = {**_node(0), "properties": {"name": "changed", "entity_type": "other"}}
+        result = env.call(tool, {**arguments, "nodes": [changed, *NODES[1:]]})
+        assert (result["pack_id"], result["status"], result["resumed"]) == ("p939", "partial", True)
+        assert [e for e in result["node_errors"] if e.startswith("e939-0")], result
+        assert env.graph.get_node("Entity", "e939-0")["name"] == "n0"
+
     @pytest.mark.parametrize(("tool", "arguments"), TOOLS)
     def test_a_store_that_cannot_be_read_continues_nothing(self, env, tool, arguments):
         env.die_during(tool, arguments, "e939-2")
@@ -523,6 +591,77 @@ class TestWhichPackARetryContinues:
             result = env.call("pack_create", CREATE)
         assert "error" in result and result["pack_id"] == "p939"
         assert env.rows() == [("p939", "creating")]
+
+
+def _while_loading(env: Env, tool: str, arguments: dict, other) -> tuple[dict, object]:
+    """Run ``other`` in a second thread while the first call loads its content.
+
+    ``other`` must wait for the write lock that the first call holds.
+    """
+    from opencrab.mcp.tools import dispatch_tool
+
+    inside, go = threading.Event(), threading.Event()
+    results: dict = {}
+    real = env.builder.add_node
+
+    def add_node(*args, **kwargs):
+        if kwargs.get("node_id") == "e939-2":
+            inside.set()
+            assert go.wait(60)
+        return real(*args, **kwargs)
+
+    def run(name, call):
+        with principal_scope(ALICE):
+            try:
+                results[name] = call()
+            except BaseException as exc:  # noqa: BLE001 -- recorded for the assert
+                results[name] = exc
+
+    first = threading.Thread(target=run, args=("first", lambda: dispatch_tool(tool, arguments)))
+    second = threading.Thread(target=run, args=("second", other))
+    with patch("opencrab.mcp.tools._get_context", return_value=env.ctx), \
+         patch.object(env.builder, "add_node", add_node):
+        first.start()
+        assert inside.wait(60), results
+        assert env.rows() == [("p939", "creating")]
+        second.start()
+        second.join(0.5)
+        waited = second.is_alive()
+        go.set()
+        first.join(60)
+        second.join(60)
+    assert waited, results
+    assert isinstance(results.get("first"), dict), results
+    return results["first"], results.get("second")
+
+
+@pytest.mark.parametrize(("tool", "arguments"), TOOLS)
+class TestWhileTheFirstCallStillRuns:
+    def test_the_same_request_waits_and_does_not_join_the_load(self, env, tool, arguments):
+        from opencrab.mcp.tools import dispatch_tool
+
+        first, second = _while_loading(env, tool, arguments, lambda: dispatch_tool(tool, arguments))
+        assert first["status"] == "ok" and "resumed" not in first, first
+        assert isinstance(second, dict) and "resumed" not in second, second
+        assert set(env.stored_nodes().values()) == {"p939"}
+        if tool == "pack_ingest":
+            assert (second["status"], second["created"]) == ("ok", False), second
+            assert env.rows() == [("p939", "ready")]
+        else:
+            # The documented reason to wait before a new ``pack_create``.
+            assert second["pack_id"].startswith("p939-")
+            assert "error" in second and len(second["node_errors"]) == len(NODES), second
+
+    def test_the_repair_pass_waits_and_leaves_it(self, env, tool, arguments):
+        from opencrab.pack.lifecycle import repair_incomplete_packs
+
+        first, report = _while_loading(env, tool, arguments, lambda: repair_incomplete_packs(
+            env.sql, env.graph, env.docs, None, older_than_seconds=0, apply=True,
+            data_dir=str(env.root)))
+        assert first["status"] == "ok", first
+        assert isinstance(report, dict), report
+        assert [r["action"] for r in report["rows"]] == ["skipped (row moved before the lock)"]
+        assert env.rows() == [("p939", "ready")]
 
 
 # ---------------------------------------------------------------------------
@@ -675,8 +814,9 @@ class TestPartialContentIsAToolFailure:
         again = env.call("pack_create", {**CREATE, "edges": []})
         assert again["status"] == "ok" and again["pack_id"].startswith("p939-"), again
 
+    @pytest.mark.parametrize("promoted", [True, False])
     @pytest.mark.parametrize("env", ["five"], indirect=True)
-    def test_content_and_an_optional_anchor_store_failed(self, env):
+    def test_content_and_an_optional_anchor_store_failed(self, env, promoted):
         real = env.builder.add_node
 
         def add_node(*args, **kwargs):
@@ -686,10 +826,15 @@ class TestPartialContentIsAToolFailure:
             return receipt
 
         with patch.object(env.builder, "add_node", add_node):
-            result = self._rpc(env, "modern", {**CREATE, "edges": [self.BAD_EDGE]})
+            if promoted:
+                result = self._rpc(env, "modern", {**CREATE, "edges": [self.BAD_EDGE]})
+            else:
+                with patch("opencrab.pack.ownership.mark_pack_ready", side_effect=RuntimeError("locked")):
+                    result = self._rpc(env, "modern", {**CREATE, "edges": [self.BAD_EDGE]})
         body = json.loads(result["content"][0]["text"])
         assert result["isError"] is True and body["edge_errors"]
         assert body["anchor_errors"] == ["docs: error: RuntimeError"]
+        assert body["registry_status"] == ("ready" if promoted else "creating")
 
     @pytest.mark.parametrize("env", ["five"], indirect=True)
     @pytest.mark.parametrize("era", ERAS)

@@ -1806,9 +1806,9 @@ def _optional_store(cfg: Any, kind: str) -> Any:
     show_default=True,
     help=(
         "Only act on incomplete rows whose updated_at is at least this many "
-        "seconds old. 0 acts on every incomplete row regardless of age, "
-        "including any a pack_create is holding right now -- use it only with "
-        "pack writes stopped."
+        "seconds old. 0 removes the age limit, so the pass also acts on a row that "
+        "a pack_create is holding right now -- use it only with pack writes "
+        "stopped. A row with a future or unreadable updated_at stays as it is."
     ),
 )
 @click.option(
@@ -1833,7 +1833,7 @@ def packs_repair_registry(
 
     Never deletes a registry row (#170, design v4 §3.0). A stale
     ``creating`` row is demoted to ``partial``, or left alone when the graph
-    store cannot be asked. It is never promoted: its graph anchor does not
+    store cannot be asked (a fork's row is demoted without that check). It is never promoted: its graph anchor does not
     prove that its content is complete (#939). Until then its owner can
     continue it with the same ``pack_create`` or ``pack_ingest`` request.
     ``partial`` rows get no automatic action -- only ``--promote PACK_ID``
