@@ -283,7 +283,7 @@ def test_cli_reports_damage_that_appears_between_batches_and_recovers(tmp_path, 
     assert ("bm25_mapping_content" if moved == "first" else "bm25_index_damaged") in again.output
     # first는 재개의 첫 쓰기 전에 거부하므로 커밋 안내가 없다.
     assert ("index_notice" in json.loads(again.stdout)) is (moved == "second")
-    for args in ([*index, "rebuild", "--yes"], [*index, "verify"], replay, [*index, "verify"]):
+    for args in ([*index, "drop", "--yes"], [*index, "backfill"], [*index, "verify"], replay, [*index, "verify"]):
         done = runner.invoke(main, args)
         assert done.exit_code == 0, (args, done.output)
         if args is replay:

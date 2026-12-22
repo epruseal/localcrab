@@ -29,7 +29,7 @@ MANIFEST_VERSION = 2
 LOCATOR_NOTICE = versions_move.LOCATOR_NOTICE
 # 모든 배치를 커밋한 뒤 색인 손상으로 거부할 때의 안내(#924).
 INDEX_NOTICE = ("이동 내용은 모두 커밋됐지만 BM25 색인이 문서와 다르다. 서비스를 멈추고 "
-                "`opencrab packs bm25-index rebuild --yes`로 색인을 다시 만든 뒤 "
+                "`opencrab packs bm25-index drop --yes`와 `opencrab packs bm25-index backfill`로 색인을 다시 만든 뒤 "
                 "같은 원장으로 같은 방향의 이동(`--resume` 또는 `--reverse`)을 다시 실행하면 끝난다.")
 
 
