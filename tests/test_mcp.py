@@ -1049,7 +1049,7 @@ class TestMCPServer:
         assert json.loads(result["content"][0]["text"]) == {
             "error": "limit must be an integer >= 1"
         }
-        assert result.get("isError", False) is modern
+        assert result["isError"] is True  # #694: both eras mark the error dict
         context.assert_not_called()
 
     def test_handle_tools_call_manifest(self, server):

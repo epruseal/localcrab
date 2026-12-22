@@ -61,6 +61,22 @@ def _is_partial_pack_ingest(name: str, result: Any) -> bool:
     return name == "pack_ingest" and isinstance(result, dict) and result.get("status") == "partial"
 
 
+def _tool_result_is_error(name: str, result: Any) -> bool:
+    """Return whether a tools/call result must carry ``isError: true``.
+
+    Both protocol eras use this one judgment (#694). It covers both error
+    channels the handlers use: a raised exception, which the call site turns
+    into a top-level ``{"error": ...}`` dict, and a top-level
+    ``{"error": ...}`` dict that a handler returns without raising (#136
+    design 4.2.7). A partial pack_ingest also needs a retry acknowledgement
+    (#446). The result stays in the content, so this is a tool result and
+    not a JSON-RPC protocol error.
+    """
+    return (isinstance(result, dict) and "error" in result) or _is_partial_pack_ingest(
+        name, result
+    )
+
+
 class MCPServer:
     """
     Minimal stdio MCP server compatible with Claude Code's MCP protocol.
@@ -403,20 +419,12 @@ class MCPServer:
         except Exception as exc:
             logger.warning("Tool '%s' raised: %s", name, exc)
             result = {"error": safe_tool_error(name, exc)}
-        # isError covers BOTH error channels the handlers use: raising, and
-        # returning a top-level {"error": ...} dict without raising (e.g.
-        # graph-handler validation failures) -- issue #136 design §4.2.7.
-        # A partial pack_ingest also needs a retry acknowledgement. The result
-        # stays in the content receipt, so this remains a tool result rather
-        # than a JSON-RPC protocol error.
-        is_error = (isinstance(result, dict) and "error" in result) or _is_partial_pack_ingest(
-            name, result
-        )
+        # The legacy path uses the same judgment (#694).
         content_text = serialize_tool_result(result)
         return {
             "resultType": "complete",
             "content": [{"type": "text", "text": content_text}],
-            "isError": is_error,
+            "isError": _tool_result_is_error(name, result),
         }
 
     # ------------------------------------------------------------------
@@ -558,9 +566,11 @@ class MCPServer:
             result = {"error": safe_tool_error(name, exc)}
 
         # MCP content format: wrap result in a content list.
-        # A legacy pack_ingest partial is the narrow compatibility exception.
-        # Retain the receipt for outbox users.
-        # Add a retry acknowledgement for outbox users.
+        # #694: a tool failure and a partial pack_ingest add `isError: true`,
+        # with the same judgment as `_modern_tools_call`. Every enabled legacy
+        # version defines the optional `isError` field. A successful result
+        # keeps the #136 byte-compatible envelope: no `isError` key, which
+        # the specification reads as false.
         content_text = serialize_tool_result(result)
         response = {
             "content": [
@@ -570,7 +580,7 @@ class MCPServer:
                 }
             ]
         }
-        if _is_partial_pack_ingest(name, result):
+        if _tool_result_is_error(name, result):
             response["isError"] = True
         return response
 

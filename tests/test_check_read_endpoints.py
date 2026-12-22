@@ -43,7 +43,7 @@ class Fake:
         self.api_packs_extra = {}  # GET /api/packs 본문에 더 얹을 키
         self.api_status_extra = {}
         self.mcp_result_override = None  # result 값을 통째로 바꾼다.
-        self.legacy_error_tool = None  # 이 도구는 200과 {"error": ...} 본문을 돌려준다(isError 키 없음).
+        self.legacy_error_tool = None  # 이 도구는 200과 {"error": ...} 본문을 돌려준다(#694 이전 서버 형태, isError 키 없음).
         self.rpc_error = False
         self.sse = False
         self.echo_token_in_error = False
