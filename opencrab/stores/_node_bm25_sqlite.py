@@ -55,19 +55,18 @@ _SCAN_BATCH = 1000
 PENDING_WARNING = "BM25 coverage pending changes: {n} node rows are not indexed yet"
 UNAVAILABLE_WARNING = "BM25 coverage unavailable: node index query failed"
 
-# #569: the response says so when a search with common query terms runs past
-# the latency requirement of docs/issue-542-search-baseline.md section 4.3. The
-# per-pack probe gets the auto-selection request budget (2500 ms) minus the
-# budget of the BM25 leg of the query that follows it (500 ms). The prefix is
-# not "BM25 coverage", so coverage classification ignores this warning, and
-# ``pack_selection.PROBE_LATENCY_PREFIX`` routes it to its own warning code.
+# #569: the response says so when a search runs past the latency requirement of
+# docs/issue-542-search-baseline.md section 4.3. The per-pack probe gets the
+# auto-selection request budget (2500 ms) minus the budget of the BM25 leg of the
+# query that follows it (500 ms). The prefix is not "BM25 coverage", so coverage
+# classification ignores this warning, and ``pack_selection.PROBE_LATENCY_PREFIX``
+# routes it to its own warning code.
+# #827: the text holds only the fixed budget. Index-wide term counts showed terms of
+# packs outside the scope, and the elapsed time changes the response size that the
+# response budget cuts. The server log keeps the elapsed time.
 LEG_BUDGET_MS = 500.0
 PROBE_BUDGET_MS = 2000.0
-SLOW_WARNING = (
-    "BM25 latency over budget: {ms} ms against {budget} ms; "
-    "{common} of {terms} indexed query terms are common: they occur in more than half of the "
-    "indexed documents or more than {cf_max} times"
-)
+SLOW_WARNING = "BM25 latency over budget: the search took longer than {budget} ms"
 
 
 class IndexFormatMismatchError(RuntimeError):
@@ -637,19 +636,22 @@ def search(
     Returns ``(hits, warnings)``. ``hits`` is a list, or a dict of lists keyed
     by pack when ``per_pack``. Raises ``NotReadyError`` when the snapshot is not a
     ready index of this format. The hits do not depend on the elapsed time.
+
+    #827: the latency warning depends on the elapsed time only. It reads no index
+    statistics, so documents outside ``pack_ids`` do not change its text, and its
+    text has no elapsed time, so the response size does not follow the clock.
     """
     started = time.perf_counter()
-    terms: dict[str, int] = {}
     hits, warnings = _search(
         conn, row_to_node, question, pack_ids=pack_ids, spaces=spaces, limit=limit,
-        per_pack=per_pack, terms=terms, cache_scope=cache_scope, version=version,
+        per_pack=per_pack, cache_scope=cache_scope, version=version,
     )
     elapsed_ms = (time.perf_counter() - started) * 1000
     budget = PROBE_BUDGET_MS if per_pack else LEG_BUDGET_MS
-    if elapsed_ms > budget and terms.get("common"):
-        warnings = [*warnings, SLOW_WARNING.format(
-            ms=int(elapsed_ms), budget=int(budget), common=terms["common"], terms=terms["all"],
-            cf_max=_prune.FULL_SCAN_CF_MAX)]
+    if elapsed_ms > budget:
+        logger.info("node BM25 search over budget: %d ms against %d ms (per_pack=%s)",
+                    int(elapsed_ms), int(budget), per_pack)
+        warnings = [*warnings, SLOW_WARNING.format(budget=int(budget))]
     return hits, warnings
 
 
@@ -662,11 +664,10 @@ def _search(
     spaces: list[str] | None,
     limit: int,
     per_pack: bool,
-    terms: dict[str, int],
     cache_scope: Any | None = None,
     version: Any = None,
 ) -> tuple[Any, list[str]]:
-    """``search`` without the latency warning; ``terms`` receives the term counts.
+    """``search`` without the latency warning.
 
     ``version`` (#810 HS1, design 6.3) is the call's ``VersionScope`` or None.
     Its node row condition joins the pack and space conditions of the full
@@ -721,8 +722,9 @@ def _search(
         return empty, warnings
 
     uniq = list(dict.fromkeys(q_terms))
-    # ``dfs`` and ``cfs`` are index-wide. They choose paths, check the MATCH sets of the
-    # pruner and explain the latency warning. The scores use the scope values below (#781).
+    # ``dfs`` and ``cfs`` are index-wide. They choose paths and check the MATCH sets of
+    # the pruner. The scores use the scope values below (#781). The latency warning does
+    # not read them (#827).
     dfs: dict[str, int] = {}
     cfs: dict[str, int] = {}
     # #667: heavy terms come from the cache. The vocabulary read costs time in proportion to
@@ -741,13 +743,6 @@ def _search(
                 cfs[term] = int(cnt)
                 if session is not None and int(cnt) > _prune.FULL_SCAN_CF_MAX:
                     session.stats_put(term, int(df), int(cnt))
-    terms["all"] = len(dfs)
-    # #667: a term is common when it is in more than half of the documents or has more
-    # occurrences than the pruner's full-scan bound. The query cost follows both.
-    terms["common"] = sum(
-        1 for term, df in dfs.items()
-        if 2 * df > n_docs or cfs[term] > _prune.FULL_SCAN_CF_MAX
-    )
     # #781: N, avgdl and df of the scores come from the indexed documents of the requested
     # packs, so documents of other packs do not change the scores or the order.
     n_scope, len_scope, scope_df = _scope_statistics(conn, session, pack_set, n_docs, dfs, cfs)

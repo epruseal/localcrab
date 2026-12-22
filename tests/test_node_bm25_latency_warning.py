@@ -1,11 +1,14 @@
-"""#569: the latency warning of a BM25 search with common query terms.
+"""#569: the latency warning of a BM25 search over its budget.
 
-Design: docs/issue-569-common-term-latency.md. A search over the budget names the
-latency in a warning and returns the same hits as a fast search.
+Design: docs/issue-569-common-term-latency.md and, for the condition and the text,
+docs/issue-827-bm25-latency-warning-scope.md. A search over the budget says so in a
+warning and returns the same hits as a fast search. The warning depends on the
+elapsed time only, and its text names only the fixed budget (#827).
 """
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from types import SimpleNamespace
 
@@ -19,6 +22,9 @@ pytestmark = pytest.mark.skipif(
     reason="FTS5 contentless_delete needs SQLite 3.43 or newer",
 )
 
+LEG_TEXT = "BM25 latency over budget: the search took longer than 500 ms"
+PROBE_TEXT = "BM25 latency over budget: the search took longer than 2000 ms"
+
 
 def test_budgets_follow_the_latency_requirement():
     """docs/issue-542-search-baseline.md 4.3: BM25 leg 500 ms. The auto request gets 2500 ms
@@ -27,7 +33,7 @@ def test_budgets_follow_the_latency_requirement():
     assert nbm.PROBE_BUDGET_MS + nbm.LEG_BUDGET_MS == 2500.0
 
 
-def test_slow_search_with_common_terms_names_the_latency(tmp_path, monkeypatch):
+def test_slow_search_names_the_budget(tmp_path, monkeypatch):
     store = _store(tmp_path)
     _skewed(store)
     common, rare = "alpha beta gamma", "qxrare"
@@ -38,17 +44,17 @@ def test_slow_search_with_common_terms_names_the_latency(tmp_path, monkeypatch):
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", -1.0)
     monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", -1.0)
     hits, warnings = _search(store, common, ["pa"], limit=10)
-    assert len(warnings) == 1
-    assert warnings[0].startswith("BM25 latency over budget:")
-    assert "3 of 3 indexed query terms are common" in warnings[0]
-    assert not warnings[0].startswith("BM25 coverage")
+    assert warnings == ["BM25 latency over budget: the search took longer than -1 ms"]
     # The hits equal the hits of a search that is fast enough.
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 10**9)
     fast, fast_warnings = _search(store, common, ["pa"], limit=10)
     assert fast_warnings == [] and _shape(hits) == _shape(fast)
-    # A query without a common term gets no latency warning at any speed.
+    # #827: a query without a common term gets the same warning when it is slow.
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", -1.0)
-    assert _search(store, rare, ["pa"], limit=10)[1] == []
+    assert len(_search(store, rare, ["pa"], limit=10)[1]) == 1
+    # A query term that is not in the index, or a scope without documents, too.
+    assert len(_search(store, "qzxnotindexed", ["pa"], limit=10)[1]) == 1
+    assert len(_search(store, common, ["no-such-pack"], limit=10)[1]) == 1
     # The per-pack probe reads its own budget.
     monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 10**9)
     assert _search(store, common, ["pa"], limit=10, per_pack=True)[1] == []
@@ -56,27 +62,23 @@ def test_slow_search_with_common_terms_names_the_latency(tmp_path, monkeypatch):
     assert len(_search(store, common, ["pa"], limit=10, per_pack=True)[1]) == 1
 
 
-def test_a_term_with_many_occurrences_counts_as_common_below_half_the_documents(
-        tmp_path, monkeypatch):
-    """#667: the query cost follows the occurrences, so a term that is in few documents but
-    occurs often counts as common (``qxrare``: 60 of 460 documents, 150 occurrences)."""
+def test_the_warning_does_not_follow_the_common_term_rule(tmp_path, monkeypatch):
+    """#827: the pruner's full-scan bound still chooses paths, but it no longer decides
+    whether a slow search warns (``qxrare``: 60 of 460 documents, 150 occurrences)."""
     from opencrab.stores import _node_bm25_prune as prune
 
     store = _store(tmp_path)
     _skewed(store)
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", -1.0)
-    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", 200)
-    assert _search(store, "qxrare", ["pa"], limit=10)[1] == []
-    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", 150)  # "more than": the bound itself is not common
-    assert _search(store, "qxrare", ["pa"], limit=10)[1] == []
-    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", 149)
-    warnings = _search(store, "qxrare", ["pa"], limit=10)[1]
-    assert len(warnings) == 1
-    assert "1 of 1 indexed query terms are common" in warnings[0]
-    assert "more than 149 times" in warnings[0]
-    # The same rule applies to the per-pack probe.
     monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", -1.0)
-    assert len(_search(store, "qxrare", ["pa"], limit=10, per_pack=True)[1]) == 1
+    seen = set()
+    for bound in (200, 150, 149):
+        monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", bound)
+        for per_pack in (False, True):
+            hits, warnings = _search(store, "qxrare", ["pa"], limit=10, per_pack=per_pack)
+            assert len(warnings) == 1
+            seen.add(warnings[0])
+    assert seen == {"BM25 latency over budget: the search took longer than -1 ms"}
 
 
 class _Clock:
@@ -89,11 +91,10 @@ class _Clock:
         return next(self._reads)
 
 
-def _timed_search(monkeypatch, ms, *, per_pack=False, common=1, earlier=()):
-    """``nbm.search`` with a body that takes ``ms`` and reports ``common`` of 4 terms."""
+def _timed_search(monkeypatch, ms, *, per_pack=False, earlier=()):
+    """``nbm.search`` with a body that takes ``ms``."""
 
-    def body(conn, row_to_node, question, *, terms, **kwargs):
-        terms.update(common=common, all=4)
+    def body(conn, row_to_node, question, **kwargs):
         return [], list(earlier)
 
     monkeypatch.setattr(nbm, "_search", body)
@@ -102,50 +103,31 @@ def _timed_search(monkeypatch, ms, *, per_pack=False, common=1, earlier=()):
                       per_pack=per_pack)[1]
 
 
-def test_the_warning_needs_a_time_over_the_budget_and_a_common_term(monkeypatch):
+def test_the_warning_needs_only_a_time_over_the_budget(monkeypatch):
     assert _timed_search(monkeypatch, 500) == []  # the budget itself is within it
-    assert len(_timed_search(monkeypatch, 501)) == 1
+    assert _timed_search(monkeypatch, 501) == [LEG_TEXT]
     assert _timed_search(monkeypatch, 2000, per_pack=True) == []
-    assert len(_timed_search(monkeypatch, 2001, per_pack=True)) == 1
-    assert _timed_search(monkeypatch, 10**6, common=0) == []
+    assert _timed_search(monkeypatch, 2001, per_pack=True) == [PROBE_TEXT]
 
 
-def test_the_warning_text_names_time_budget_and_term_counts(monkeypatch):
-    leg = _timed_search(monkeypatch, 750)[0]
-    assert leg.startswith("BM25 latency over budget: 750 ms against 500 ms; "
-                          "1 of 4 indexed query terms are common")
-    assert "more than 50000 times" in leg
-    probe = _timed_search(monkeypatch, 2500, per_pack=True)[0]
-    assert probe.startswith("BM25 latency over budget: 2500 ms against 2000 ms; ")
+def test_the_warning_text_has_no_elapsed_time(monkeypatch):
+    """#827: the response budget measures the response, so the text must not grow or
+    shrink with the clock. Two slow searches give the same text."""
+    assert _timed_search(monkeypatch, 501) == _timed_search(monkeypatch, 99_999) == [LEG_TEXT]
+    assert _timed_search(monkeypatch, 2001, per_pack=True) == \
+        _timed_search(monkeypatch, 123_456, per_pack=True) == [PROBE_TEXT]
+
+
+def test_the_server_log_keeps_the_elapsed_time(monkeypatch, caplog):
+    with caplog.at_level(logging.INFO, logger=nbm.__name__):
+        _timed_search(monkeypatch, 750)
+    assert [r.getMessage() for r in caplog.records] == [
+        "node BM25 search over budget: 750 ms against 500 ms (per_pack=False)"]
 
 
 def test_the_warning_follows_the_earlier_warnings(monkeypatch):
     warnings = _timed_search(monkeypatch, 750, earlier=("earlier one",))
-    assert warnings[0] == "earlier one" and len(warnings) == 2
-    assert warnings[1].startswith("BM25 latency over budget:")
-
-
-def test_the_term_counts_cover_distinct_indexed_terms_only(tmp_path, monkeypatch):
-    store = _store(tmp_path)
-    _skewed(store)
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", -1.0)
-    # "alpha" twice and a term that is not in the index: two indexed terms, both common.
-    warnings = _search(store, "alpha alpha beta qzxnotindexed", ["pa"], limit=10)[1]
-    assert len(warnings) == 1 and "2 of 2 indexed query terms are common" in warnings[0]
-
-
-def test_a_term_in_exactly_half_of_the_documents_is_not_common(tmp_path, monkeypatch):
-    store = _store(tmp_path)
-    for i, text in enumerate(["most half", "most half", "most other", "most other", "most"]):
-        store.upsert_node_doc("evidence", "Note", f"n{i}", {"text": text, "pack_id": "pa"})
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", -1.0)
-    # 5 documents: "half" is in 2 of them and "most" in all 5.
-    assert _search(store, "half", ["pa"], limit=10)[1] == []
-    assert len(_search(store, "most", ["pa"], limit=10)[1]) == 1
-    store.upsert_node_doc("evidence", "Note", "n5", {"text": "half", "pack_id": "pa"})
-    assert _search(store, "half", ["pa"], limit=10)[1] == []  # 3 of 6: exactly half
-    store.upsert_node_doc("evidence", "Note", "n6", {"text": "half", "pack_id": "pa"})
-    assert len(_search(store, "half", ["pa"], limit=10)[1]) == 1  # 4 of 7: more than half
+    assert warnings == ["earlier one", LEG_TEXT]
 
 
 def test_probe_latency_warning_has_its_own_selection_code(monkeypatch):
@@ -159,7 +141,7 @@ def test_probe_latency_warning_has_its_own_selection_code(monkeypatch):
     assert not nbm.PENDING_WARNING.startswith(ps.PROBE_LATENCY_PREFIX)
     assert ps.mcp_warning_text(ps.PackWarning(ps.AUTO_PACK_PROBE_SLOW))
     assert ps.cli_warning_text(ps.PackWarning(ps.AUTO_PACK_PROBE_SLOW))
-    slow = nbm.SLOW_WARNING.format(ms=3000, budget=2000, common=2, terms=3, cf_max=50000)
+    slow = nbm.SLOW_WARNING.format(budget=2000)
     coverage = nbm.PENDING_WARNING.format(n=1)
     monkeypatch.setattr(
         "opencrab.pack.ownership.list_packs_for",
@@ -186,3 +168,13 @@ def test_probe_latency_warning_has_its_own_selection_code(monkeypatch):
     assert codes([slow]) == [ps.AUTO_PACK_PROBE_SLOW]
     assert codes([coverage]) == [ps.AUTO_PACK_PROBE_COVERAGE]
     assert codes([coverage, slow]) == [ps.AUTO_PACK_PROBE_COVERAGE, ps.AUTO_PACK_PROBE_SLOW]
+
+
+def test_selection_wording_names_no_cause():
+    """#827: the probe warning does not claim common terms, a judgment of the whole index."""
+    from opencrab.services import pack_selection as ps
+
+    for text in (ps.mcp_warning_text(ps.PackWarning(ps.AUTO_PACK_PROBE_SLOW)),
+                 ps.cli_warning_text(ps.PackWarning(ps.AUTO_PACK_PROBE_SLOW))):
+        assert "latency budget" in text
+        assert "common" not in text

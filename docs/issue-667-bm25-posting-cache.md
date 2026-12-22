@@ -132,6 +132,8 @@
 
 기준을 `2 * df > n_docs 또는 cf > FULL_SCAN_CF_MAX`로 넓힌다. 경고는 예산을 넘었을 때만 붙는 규칙을 그대로 두므로 빠른 질의에는 붙지 않는다. 접두 `BM25 latency over budget`은 그대로다(`pack_selection.PROBE_LATENCY_PREFIX`가 이 접두로 가른다). 문구의 뒷부분을 "{common} of {terms} indexed query terms are common: they occur in more than half of the indexed documents or more than {cf_max} times"로 바꾼다. `{cf_max}`는 `search`가 `FULL_SCAN_CF_MAX`로 채운다. 문구 칸이 하나 늘므로 `tests/test_node_bm25_latency_warning.py`의 문구 단언(42행)과 `SLOW_WARNING.format` 호출(69행)을 함께 고친다.
 
+#827 후속: 지연 경고에서 흔한 용어 기준과 문구의 용어 수, 경과 시간을 뺐다. 경고는 시간이 예산을 넘으면 붙는다(`docs/issue-827-bm25-latency-warning-scope.md`). `FULL_SCAN_CF_MAX`는 가지치기와 캐시의 경로 선택에만 쓴다.
+
 ### 5.7 이슈의 판정 기준 넷
 
 - 서빙 스레드와 연결 수: 읽기 작업자 풀의 크기가 고정이라(`http_app`의 `_READ_WORKERS`) 연결 수가 고정이다. 연결마다 캐시를 두면 배열이 연결 수만큼 중복되고 연결마다 첫 질의가 느리다. 스토어 하나가 캐시를 공유하고 표지 연결 하나를 더한다.

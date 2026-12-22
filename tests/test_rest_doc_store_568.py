@@ -185,7 +185,7 @@ def test_rest_and_mcp_carry_the_outcome_warnings_under_both_keys(world, monkeypa
 
     ctx = _rest_ctx(world, monkeypatch)
     mcp_ctx = _mcp_ctx(world, monkeypatch)
-    warned = ["BM25 latency over budget: 9 ms against 5 ms; 1 of 1 indexed query terms are common"]
+    warned = ["BM25 latency over budget: the search took longer than 500 ms"]
     for hybrid in (ctx.hybrid, mcp_ctx["hybrid"]):
         monkeypatch.setattr(hybrid, "query", lambda *a, **k: QueryOutcome(results=[], warnings=list(warned)))
     rest = _rest_ask(ctx, world, RARE, pack_ids=[PACK])
