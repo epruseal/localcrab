@@ -738,6 +738,25 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             _nbm.drop(conn)
         self._node_bm25_ok = False
 
+    def node_bm25_rebuild(self) -> dict[str, Any]:
+        """색인 객체를 지우고 ``doc_nodes``에서 다시 만든다(#942).
+
+        한 트랜잭션이므로 도중에 끊기면 옛 색인이 그대로 남는다. 단일 DB에서는 팩 하나의 쓰기가 아니므로
+        ``_tx()`` 대신 작업 단위를 직접 연다. 원본은 읽기만 한다.
+        """
+        from opencrab.ontology.bm25 import max_text_chars_setting
+
+        unit = self._tx(immediate=True) if self._shared is None else self._shared.unit_of_work()
+        with self._bootstrap_lock(), unit as conn:
+            _nbm.drop(conn)
+            _nbm.ensure_schema(conn, max_text_chars_setting())
+            while _nbm.backfill_step(
+                conn, self._row_to_node, self._NODE_BM25_BACKFILL_BATCH
+            )["state"] != _nbm.STATE_READY:
+                pass
+        self._node_bm25_ok = True
+        return self.node_bm25_status()
+
     # ------------------------------------------------------------------
     # Source ingestion — override to keep the FTS5 shadow table in sync
     # ------------------------------------------------------------------

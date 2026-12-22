@@ -2056,6 +2056,32 @@ def packs_bm25_index_verify() -> None:
         raise SystemExit(1)
 
 
+@packs_bm25_index.command("rebuild")
+@click.option("--yes", is_flag=True, help="Confirm the rebuild.")
+def packs_bm25_index_rebuild(yes: bool) -> None:
+    """Drop and refill the index in one transaction. Stop the services first."""
+    from opencrab.config import get_settings
+    from opencrab.observability.db_errors import log_safe_text
+
+    if not yes:
+        console.print("[red]Refusing to rebuild without --yes.[/red]")
+        raise SystemExit(1)
+    # 손상되어 꺼진 색인도 다시 만들어야 하므로 supports_node_bm25를 묻지 않는다.
+    docs = _make_stores(get_settings(), doc=True).doc
+    if not getattr(docs, "available", False):
+        console.print("[red]Doc store unavailable.[/red]")
+        raise SystemExit(1)
+    if not hasattr(docs, "node_bm25_rebuild"):
+        console.print_json(json.dumps({"state": "unsupported"}))
+        raise SystemExit(1)
+    try:
+        status = docs.node_bm25_rebuild()
+    except Exception as exc:  # noqa: BLE001 -- report and fail; the old index stays
+        console.print_json(json.dumps({"error": log_safe_text(exc)}, ensure_ascii=False))
+        raise SystemExit(1) from exc
+    console.print_json(json.dumps(status, ensure_ascii=False, default=str))
+
+
 @packs_bm25_index.command("drop")
 @click.option("--yes", is_flag=True, help="Confirm the removal.")
 def packs_bm25_index_drop(yes: bool) -> None:
