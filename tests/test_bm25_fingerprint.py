@@ -375,8 +375,8 @@ def test_t8_coalesces_burst_invalidations() -> None:
 # a pack can be correctly scoped and still score zero BM25 hits if its docs
 # were already pushed out of the GLOBAL cap window before pack_ids filtering
 # ever runs (list_nodes() orders by updated_at DESC across ALL packs, with
-# no per-pack floor). #397 measured this live as 0/2798 hits for an
-# "acupoint-medical" pack query. The two tests below reproduce the same
+# no per-pack floor). #397 measured this live as zero hits for a
+# query about one whole pack. The two tests below reproduce the same
 # shape at a 20-row scale, borrowing the cap-injection pattern from
 # test_t8_no_rebuild_scheduled_when_over_cap_and_unchanged above.
 # ---------------------------------------------------------------------------
@@ -385,12 +385,12 @@ def test_t8_coalesces_burst_invalidations() -> None:
 def _seed_two_packs_ordered(ds, *, old_count: int, new_count: int) -> None:
     """``old_count`` nodes in ``old-pack`` (oldest updated_at, pushed out of
     a small cap first) followed by ``new_count`` nodes in ``new-pack``
-    (newest updated_at, always inside the cap). Old-pack text is "acupoint
-    meridian" and new-pack text is "widget catalog" so a query can target
+    (newest updated_at, always inside the cap). Old-pack text is "harbor
+    lantern" and new-pack text is "widget catalog" so a query can target
     one pack's content without the other's matching by accident."""
     for i in range(old_count):
         ds.upsert_node_doc(
-            "s1", "T", f"old{i}", {"name": "acupoint meridian", "pack_id": "old-pack"}
+            "s1", "T", f"old{i}", {"name": "harbor lantern", "pack_id": "old-pack"}
         )
         ds._conn.execute(
             "UPDATE doc_nodes SET updated_at=? WHERE node_id=?",
@@ -428,7 +428,7 @@ def test_398_capped_global_index_excludes_a_correctly_scoped_pack(tmp_path, monk
     hybrid = _hybrid(ds)
     try:
         hits = hybrid._bm25_search(
-            "acupoint", spaces=None, limit=25, pack_ids=["old-pack"]
+            "harbor", spaces=None, limit=25, pack_ids=["old-pack"]
         )
         assert hits == [], (
             "#398 not yet fixed: old-pack's rows are all outside the global "
@@ -460,7 +460,7 @@ def test_398_reproduction_fixture_confirms_hits_once_the_cap_is_lifted(
     hybrid = _hybrid(ds)
     try:
         hits = hybrid._bm25_search(
-            "acupoint", spaces=None, limit=25, pack_ids=["old-pack"]
+            "harbor", spaces=None, limit=25, pack_ids=["old-pack"]
         )
         assert {h["node_id"] for h in hits} == {f"old{i}" for i in range(10)}
     finally:
@@ -479,7 +479,7 @@ def test_398_capped_global_index_warns_for_missing_requested_pack(tmp_path, monk
     hybrid = _hybrid(ds)
     try:
         hits, warnings = hybrid._bm25_search_with_warnings(
-            "acupoint", spaces=None, limit=25, pack_ids=["old-pack"]
+            "harbor", spaces=None, limit=25, pack_ids=["old-pack"]
         )
         assert hits == []
         assert any("old-pack" in warning and "missing" in warning for warning in warnings)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import os
 import threading
@@ -9,14 +10,26 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from uuid import uuid4
 
 from dotenv import load_dotenv
-from fastapi import Body, Depends, FastAPI, HTTPException, status
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field, StrictInt, StrictStr, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
+from pydantic.functional_validators import ModelWrapValidatorHandler
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(REPO_ROOT / "apps" / ".env", override=False)
@@ -68,13 +81,50 @@ FREE_MAX_SOURCES = 1
 QUERY_EVENTS = {"query"}
 
 
-class IngestRequest(BaseModel):
+def _reject_lone_surrogates(value: Any) -> Any:
+    """Refuse a decoded body with a lone surrogate in a key or a value (#678).
+
+    UTF-8 cannot carry one. A stored one makes every later response that
+    contains it fail.
+    """
+    try:
+        json.dumps(value, ensure_ascii=False, default=str).encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("request body must not contain lone surrogate code points") from None
+    return value
+
+
+class ApiRequest(BaseModel):
+    """The base of every ``/api`` request model.
+
+    An unknown field is an error (#644). A field that the server drops makes the
+    caller believe that the server applied it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _check_text(cls, data: Any, handler: ModelWrapValidatorHandler[Any]) -> Any:
+        # The field rules run first: their errors name the field. pydantic stops at a key
+        # with a lone surrogate and names no field, so such a key goes in as "?". It stays
+        # unknown, because no field name has that character.
+        fields = data
+        if isinstance(data, dict):
+            fields = {key.encode("utf-8", "replace").decode("utf-8"): value for key, value in data.items()}
+        model = handler(fields)
+        # `dict[str, Any]` and `Any` fields accept every string, so check the whole body.
+        _reject_lone_surrogates(data)
+        return model
+
+
+class IngestRequest(ApiRequest):
     text: str = Field(..., min_length=1, description="Text to ingest into the ontology vector layer.")
     source_id: str | None = Field(default=None, description="Optional stable source identifier.")
     metadata: dict[str, Any] = Field(default_factory=dict, description="Optional metadata for the ingested source.")
 
 
-class QueryRequest(BaseModel):
+class QueryRequest(ApiRequest):
     question: str = Field(..., min_length=1, description="Natural language query.")
     spaces: list[str] | None = Field(default=None, description="Optional space filter.")
     limit: int = Field(default=10, ge=1, le=25, description="Maximum result count.")
@@ -120,13 +170,13 @@ class QueryRequest(BaseModel):
         return validate_pack_family(value)
 
 
-class ImpactRequest(BaseModel):
+class ImpactRequest(ApiRequest):
     node_id: str = Field(..., min_length=1)
     change_type: str = Field(default="update", min_length=1)
     depth: int = Field(default=2, ge=1, le=5)
 
 
-class NodeRequest(BaseModel):
+class NodeRequest(ApiRequest):
     space: str = Field(..., min_length=1)
     node_type: str = Field(..., min_length=1)
     node_id: str = Field(..., min_length=1)
@@ -134,11 +184,11 @@ class NodeRequest(BaseModel):
     pack_id: str | None = Field(default=None, description="Optional destination pack_id. Defaults to the caller's default pack.")
 
 
-class VisibilityRequest(BaseModel):
+class VisibilityRequest(ApiRequest):
     visibility: str = Field(..., min_length=1, description="One of opencrab.pack.ownership.VISIBILITIES.")
 
 
-class EdgeRequest(BaseModel):
+class EdgeRequest(ApiRequest):
     from_space: str = Field(..., min_length=1)
     from_id: str = Field(..., min_length=1)
     relation: str = Field(..., min_length=1)
@@ -496,6 +546,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid_request(request: Request, exc: RequestValidationError) -> Response:
+    """The 422 response of FastAPI without ``input`` (#678).
+
+    ``input`` repeats what the caller sent. It can hold a credential, and a lone
+    surrogate or a NaN in it makes the response fail with status 500.
+    """
+    errors = [{key: value for key, value in error.items() if key != "input"} for error in exc.errors()]
+    return await request_validation_exception_handler(request, RequestValidationError(errors))
 
 
 def get_context() -> ApiContext:
@@ -1081,14 +1142,16 @@ _VERSION_STATUS = {
 
 @app.post("/api/versions")
 def record_versions_endpoint(
-    payload: Any = Body(...),
+    # Body() stays inside Annotated: FastAPI drops the validator when Body() is the default value.
+    payload: Annotated[Any, AfterValidator(_reject_lone_surrogates), Body()],
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
     """판본 묶음 하나를 쓴다(#808 U2, #848). 본문은 묶음 객체다(#808 계약 7.1절).
 
     거부의 ``detail``은 14절 오류 객체다. 상태 코드는 입력 400, 상태 충돌 409, 쓰기 불가 503, 예상 밖
-    실패 500이다. 팩 없음(404)과 남의 팩(403)은 ``/api/nodes``와 같은 문장이다.
+    실패 500이다. 팩 없음(404)과 남의 팩(403)은 ``/api/nodes``와 같은 문장이다. JSON 문법 오류와 고립
+    서러게이트가 든 본문은 묶음 검증 전에 422로 끝난다(#678).
     """
     from opencrab.auth import principal_scope
     from opencrab.versions import entry
