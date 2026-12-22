@@ -397,6 +397,22 @@ def _drop_and_reopen(tmp_path, store) -> LocalSQLDocStore:
     return LocalSQLDocStore(str(tmp_path / "doc.db"))
 
 
+def test_drop_removes_an_index_with_a_broken_fts_structure(tmp_path):
+    """다섯 파일의 복구 절차도 FTS5가 열지 못하는 색인을 지운다(#942)."""
+    store = _store(tmp_path)
+    store.upsert_node_doc("evidence", "Note", "k", {"text": "alpha", "pack_id": "a"})
+    store.close()
+    raw = sqlite3.connect(tmp_path / "doc.db")
+    raw.execute(f"UPDATE {nbm.FTS}_data SET block=x'00000000FFFFFFFFFFFFFFFFFF' WHERE id=10")
+    raw.commit()
+    raw.close()
+    store = _drop_and_reopen(tmp_path, LocalSQLDocStore(str(tmp_path / "doc.db")))
+    assert store.node_bm25_status()["state"] == "backfill"
+    while store.node_bm25_backfill_step(batch=10)["state"] != "ready":
+        pass
+    assert store.node_bm25_verify()["ok"]
+
+
 def test_existing_rows_start_at_backfill_and_resume_after_failure(tmp_path, monkeypatch):
     store = _store(tmp_path)
     for i in range(12):

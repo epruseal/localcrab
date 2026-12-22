@@ -105,6 +105,9 @@ _DAMAGE = {
     # FTS5는 앞의 것을 빈 색인으로 읽고, 뒤의 것은 읽지 못해 오류를 낸다.
     "emptied_structure": [f"UPDATE {nbm.FTS}_data SET block=x'00' WHERE id=10"],
     "broken_structure": [f"UPDATE {nbm.FTS}_data SET block=x'00000000FFFFFFFFFFFFFFFFFF' WHERE id=10"],
+    "missing_structure": [f"DELETE FROM {nbm.FTS}_data"],
+    "other_fts_format": [f"UPDATE {nbm.FTS}_config SET v=99 WHERE k='version'"],
+    "missing_shadow_tables": [f"DROP TABLE {nbm.FTS}_{name}" for name in ("data", "idx", "docsize", "config")],
     "objects_missing": [*(f"DROP TRIGGER {name}" for name in nbm.TRIGGERS),
                         *(f"DROP TABLE {name}" for name in
                           (nbm.VINST, nbm.VROW, nbm.FTS, nbm.DOCS, nbm.STATS, nbm.PENDING, nbm.META))],

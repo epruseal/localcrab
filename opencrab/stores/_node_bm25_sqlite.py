@@ -547,10 +547,24 @@ def backfill_step(conn: sqlite3.Connection, row_to_node: RowToNode, batch: int) 
     return {"state": STATE_READY, "processed": 0, "pending_drained": drained}
 
 
+def _make_fts_droppable(conn: sqlite3.Connection) -> None:
+    """``DROP TABLE``은 FTS5 표를 먼저 연다. 구조 행이나 설정 행이 깨졌으면 열리지 않으므로 빈 값으로 바꾼다(#942).
+
+    바꾼 행은 바로 뒤의 ``DROP TABLE``이 표와 함께 지운다.
+    """
+    if conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?", (FTS,)).fetchone() is None:
+        return
+    conn.execute(f"CREATE TABLE IF NOT EXISTS main.{FTS}_data(id INTEGER PRIMARY KEY, block BLOB)")
+    conn.execute(f"CREATE TABLE IF NOT EXISTS main.{FTS}_config(k PRIMARY KEY, v) WITHOUT ROWID")
+    conn.execute(f"INSERT OR REPLACE INTO main.{FTS}_data(id,block) VALUES (10,x'00000000000000')")
+    conn.execute(f"INSERT OR REPLACE INTO main.{FTS}_config(k,v) VALUES ('version',4)")
+
+
 def drop(conn: sqlite3.Connection) -> None:
     """Remove the triggers and every index object (design 5.5)."""
     for trig in TRIGGERS:
         conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
+    _make_fts_droppable(conn)
     for table in (VINST, VROW, FTS, DOCS, STATS, PENDING, META):
         conn.execute(f"DROP TABLE IF EXISTS {table}")
 
