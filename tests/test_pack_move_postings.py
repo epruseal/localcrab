@@ -214,10 +214,106 @@ def test_replay_does_not_turn_damage_of_an_earlier_run_into_success(env, path, r
             env.mover.resume(env.manifest, backup_to=env.backup, manifest_sha256=stopped.value.manifest_sha256,
                              reverse=reverse)
         # scanned의 손상은 문서가 있는 자리에 있어 첫 쓰기 전에 거부한다.
-        assert (str(again.value), "2개 중 2개" in again.value.index_notice) == (
-            ("bm25_index_damaged", True) if path == "checked" else ("bm25_mapping_content", False))
+        assert str(again.value) == "bm25_mapping_content"
+        assert f"2개 중 {2 if path == 'checked' else 0}개" in again.value.index_notice
         if path == "scanned":
-            assert "2개 중 0개" in again.value.index_notice and _packs(env) == moved
+            assert _packs(env) == moved
+
+
+@pytest.mark.parametrize("ids", [["a"], ["z"], ["a", "z"]], ids="+".join)
+@pytest.mark.parametrize("ended", ["refused", "interrupted"])
+def test_a_new_plan_refuses_what_an_earlier_run_left(env, monkeypatch, path, tmp_path, ended, ids):
+    """앞 실행이 비운 자리에 남은 게시물은 새 계획의 적용도 성공으로 끝내지 않는다(#980).
+
+    남는 것은 앞 실행이 문서마다 대조할 때뿐이다. ``path``는 새 계획의 대조 방법이다.
+    """
+    later = postings.SCANNED_PER_CHECKED
+
+    def damage(index):
+        if index == 0:
+            with env.shared.unit_of_work() as conn:
+                _corrupt_behind_certificate(conn, "z")
+        elif ended == "interrupted":
+            raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(postings, "SCANNED_PER_CHECKED", 0)
+    with pytest.raises((MoveConflictError, RuntimeError), match="bm25_mapping_content|interrupted"):
+        _apply(env, _plan(env), after_batch=damage)
+    monkeypatch.setattr(postings, "SCANNED_PER_CHECKED", later)
+    manifest = tmp_path / "next.json"
+    plan = env.mover.plan("destination-long", "alpha", node_ids=ids, batch_rows=1)
+    with pytest.raises(MoveConflictError, match="bm25_mapping_content") as refused:
+        env.mover.apply(plan, manifest=manifest, backup_to=env.backup)
+    assert f"{len(ids)}개 중 {len(ids)}개" in refused.value.index_notice
+    assert _packs(env) == {node: "alpha" if node in ids else "destination-long" for node in ("a", "z")}
+    env.docs.node_bm25_rebuild()
+    assert env.mover.resume(manifest, backup_to=env.backup, manifest_sha256=refused.value.manifest_sha256)["verified"]
+    assert env.docs.node_bm25_verify()["ok"]
+
+
+@pytest.mark.parametrize("mode", ["apply", "resume", "reverse"])
+def test_a_lost_docsize_row_is_refused_before_any_write(env, path, mode):
+    """토큰 열이 같아도 docsize 행이 없는 문서는 옮길 수 없다. 배치의 쓰기까지 가지 않고 복구를 안내한다(#980)."""
+    plan, stopped = _plan(env), None
+    if mode != "apply":
+        def interrupt(index):
+            raise RuntimeError("interrupted")
+
+        with pytest.raises(RuntimeError, match="interrupted") as stopped:
+            _apply(env, plan, after_batch=interrupt)
+    before = _packs(env)
+    with env.shared.unit_of_work() as conn:
+        conn.execute(f"DELETE FROM {bm25.FTS}_docsize WHERE id="
+                     f"(SELECT doc_key FROM {bm25.DOCS} WHERE node_id='z')")
+
+    def run():
+        if mode == "apply":
+            return _apply(env, plan)
+        return env.mover.resume(env.manifest, backup_to=env.backup, manifest_sha256=stopped.value.manifest_sha256,
+                                reverse=mode == "reverse")
+
+    with pytest.raises(MoveConflictError, match="bm25_mapping_content") as refused:
+        run()
+    assert "2개 중 0개" in refused.value.index_notice and _packs(env) == before
+    env.docs.node_bm25_rebuild()
+    env.manifest.unlink() if mode == "apply" else None
+    assert run()["verified"] and env.docs.node_bm25_verify()["ok"]
+
+
+@pytest.mark.parametrize("mode", ["apply", "resume", "reverse"])
+def test_a_move_without_documents_does_not_read_the_vocabulary(env, tmp_path, mode):
+    """그래프에만 있는 노드의 이동은 색인을 건드리지 않으므로 색인의 손상과 무관하게 끝난다."""
+    with env.shared.unit_of_work() as conn:
+        conn.execute("INSERT INTO graph_nodes(node_id,node_type,space_id,properties) VALUES "
+                     "('g','Document','resource','{\"id\":\"g\",\"pack_id\":\"alpha\"}')")
+        conn.execute(f"INSERT INTO {bm25.FTS}(rowid,tokens) VALUES (999,'stray')")
+        guard.acquire(conn, bm25.FTS, f"main.{bm25.VINST}")
+    any_read = re.compile(rf"FROM\s+(?:main\.)?{bm25.VINST}\b(?!\s+WHERE term=)", re.IGNORECASE)
+    plan = env.mover.plan("alpha", "destination-long", node_ids=["g"], batch_rows=1)
+    seen = []
+    env.conn.set_trace_callback(seen.append)
+    try:
+        result = _apply(env, plan)
+        if mode != "apply":
+            result = env.mover.resume(env.manifest, backup_to=env.backup, manifest_sha256=result["manifest_sha256"],
+                                      reverse=mode == "reverse")
+    finally:
+        env.conn.set_trace_callback(None)
+    assert result["verified"] and not [sql for sql in seen if any_read.search(sql)]
+
+
+def test_an_unrelated_orphan_stops_the_move_only_at_its_end(env, path):
+    """이동과 무관한 고아 게시물은 계획과 배치를 막지 않는다. 끝에서 거부하고 재구성 뒤 재개로 끝난다."""
+    with env.shared.unit_of_work() as conn:
+        conn.execute(f"INSERT INTO {bm25.FTS}(rowid,tokens) VALUES (999,'stray')")
+    plan = _plan(env)
+    with pytest.raises(MoveConflictError, match="bm25_mapping_content") as refused:
+        _apply(env, plan)
+    assert "2개 중 2개" in refused.value.index_notice
+    assert _packs(env) == {"a": "destination-long", "z": "destination-long"}
+    env.docs.node_bm25_rebuild()
+    assert env.mover.resume(env.manifest, backup_to=env.backup,
+                            manifest_sha256=refused.value.manifest_sha256)["verified"]
 
 
 def test_apply_leaves_a_sound_index(env):
@@ -227,7 +323,7 @@ def test_apply_leaves_a_sound_index(env):
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_replay_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, monkeypatch, reverse):
-    """첫 쓰기 전, 마지막 snapshot, 색인 전체 검사가 한 번씩 읽는다. 배치의 대조는 문서마다 한다."""
+    """적용처럼 첫 쓰기 전과 마지막 snapshot이 한 번씩 읽는다. 배치의 대조는 문서마다 한다."""
     monkeypatch.setattr(postings, "SCANNED_PER_CHECKED", 0)
     any_read = re.compile(rf"FROM\s+(?:main\.)?{bm25.VINST}\b(?!\s+WHERE term=)", re.IGNORECASE)
     builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
@@ -253,7 +349,7 @@ def test_replay_vocabulary_reads_do_not_grow_with_the_nodes(env, tmp_path, monke
             env.conn.set_trace_callback(None)
         assert result["verified"] and result["batches"]["count"] == len(ids)
         counts.append(sum(1 for sql in seen if any_read.search(sql)))
-    assert counts == [3, 3]
+    assert counts == [2, 2]
 
 
 @pytest.mark.parametrize("mode", ["--resume", "--reverse"])
@@ -271,7 +367,6 @@ def test_cli_damage_between_batches_is_reported_and_recovered(tmp_path, monkeypa
 
     from opencrab.cli import main
     from opencrab.pack.move import MoveNodes
-    from opencrab.stores import factory
     from tests.test_factory_single_file import _authorized_and_pointed, _make_four, _single_settings
 
     built = _authorized_and_pointed(tmp_path, monkeypatch)
@@ -347,12 +442,7 @@ def test_cli_damage_between_batches_is_reported_and_recovered(tmp_path, monkeypa
     assert [sorted(rows) for rows in before[-3:]] == [packs] * 3
 
     def index(*args):
-        """명령 하나를 별도 프로세스처럼 끝낸다. ``verify``는 저장소를 닫지 않아 열린 파일이 남는다(#978)."""
-        result = runner.invoke(main, ["packs", "bm25-index", *args])
-        for shared in list(factory._SINGLE_FILES.values()):
-            for store in list(shared._users):
-                store.close()
-        return result
+        return runner.invoke(main, ["packs", "bm25-index", *args])
 
     checked = index("verify")
     assert checked.exit_code == 1 and json.loads(checked.stdout)["ok"] is False
@@ -363,7 +453,7 @@ def test_cli_damage_between_batches_is_reported_and_recovered(tmp_path, monkeypa
     assert again.exit_code == 1 and refused["verified"] is False
     # 비운 자리의 손상만 재개의 첫 쓰기 전에 보이지 않는다.
     late = path == "checked" and moved == "second"
-    assert refused["conflicts"] == ["bm25_index_damaged" if late else "bm25_mapping_content"]
+    assert refused["conflicts"] == ["bm25_mapping_content"]
     assert f"2개 중 {2 if late else 0}개" in refused["index_notice"]
     if mode == "--resume" or not late:
         assert state() == before

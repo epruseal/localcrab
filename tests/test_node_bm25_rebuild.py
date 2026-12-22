@@ -455,6 +455,45 @@ def test_single_file_refuses_drop_and_backfill_with_a_hint(path, command, damage
     assert _dump(path) == before
 
 
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+@pytest.mark.parametrize("single", [True, False], ids=["single", "five_files"])
+@pytest.mark.parametrize(("args", "damage", "code"), [
+    (["status"], None, 0), (["verify"], None, 0), (["verify"], "extra_posting", 1),
+    (["status"], "objects_missing", 1), (["verify"], "broken_structure", 1),
+    (["backfill"], None, 0), (["drop", "--yes"], None, 0)], ids=lambda value: "-".join(value) if isinstance(value, list) else None)
+def test_index_commands_close_their_store(path, tmp_path, monkeypatch, single, args, damage, code):
+    """색인 명령은 성공과 실패 모두 연 DB 파일을 닫는다(#978)."""
+    if not single:
+        if damage == "objects_missing":
+            pytest.skip("다섯 파일 배치는 여는 것만으로 빠진 객체를 만든다")
+        root = tmp_path / "five"
+        root.mkdir()
+        monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
+        monkeypatch.delenv("SINGLE_SQLITE_FILE")
+        get_settings.cache_clear()
+        docs = make_doc_store(get_settings())
+        docs.upsert_node_doc("s", "Note", "n", {"text": "words", "pack_id": "p"})
+        path = str(root / "doc_store.db")
+        docs.close()
+    elif args[0] in ("backfill", "drop"):
+        code = 1  # 단일 DB는 저장소를 열기 전에 거부한다.
+    _raw(path, *_DAMAGE.get(damage, []))
+
+    def opened():
+        names = []
+        for number in os.listdir("/proc/self/fd"):
+            try:
+                names.append(os.readlink(f"/proc/self/fd/{number}"))
+            except FileNotFoundError:
+                pass  # 목록을 읽는 동안 닫힌 번호
+        return sorted(name for name in names if name.startswith(str(tmp_path)))
+
+    before = opened()
+    for _ in range(2):
+        assert _run("packs", "bm25-index", *args).exit_code == code
+    assert opened() == before
+
+
 @pytest.mark.parametrize("command", ["status", "verify"])
 def test_a_disabled_index_points_to_the_rebuild(path, command):
     _raw(path, *_DAMAGE["objects_missing"])
