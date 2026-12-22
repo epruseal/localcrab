@@ -5,8 +5,8 @@ factory는 표와 색인을 만들 수 있기 때문이다. ``write.lock``을 �
 트랜잭션에서 모든 표를 본다. 다섯 파일 배치는 파일마다 연결이 있어 파일 사이의 공통 스냅숏이 없다.
 그래서 진단하는 동안 어느 파일이든 바뀌면 판정하지 않고 거부한다.
 
-노드 id를 흘려 읽고 묶음마다 저장소별 행을 모아 ``judge`` 하나로 판정한다. 팩 하나의 진단은 그 팩의
-행만 읽는다. 팩 하나와 전체가 같은 판정 함수를 쓰므로 전체 진단의 팩별 결과와 팩 하나의 결과가 같다.
+노드 id를 흘려 읽고 묶음마다 저장소별 행을 모아 ``judge`` 하나로 판정한다. 본 id를 기억하지 않으므로
+메모리는 묶음, 벡터 청크와 팩의 수를 따른다. 팩 하나의 진단은 그 팩의 행만 읽는다. 팩 하나와 전체가 같은 판정 함수를 쓰므로 전체 진단의 팩별 결과와 팩 하나의 결과가 같다.
 
 출력에는 건수와 id만 싣는다. 본문과 속성 값은 싣지 않는다. 검사 표와 사용법은
 ``docs/pack-contract-layer.md``의 "팩 정합성 진단" 절에 있다.
@@ -23,7 +23,7 @@ import types
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +70,8 @@ _NEVER_CHECKED = (
     {"name": "vector_metadata_owner", "reason": "not_implemented"},
     # 증분 적재는 지운 노드와 옛 공간의 등록부 행을 남긴다. 읽기 결과를 바꾸지 않으므로 결함이 아니다.
     {"name": "registry_leftovers", "reason": "normal_after_incremental_load"},
+    {"name": "edge_registry", "reason": "not_implemented"},
+    {"name": "source_fts", "reason": "other_command", "command": "opencrab packs source-fts-orphans"},
     {"name": "node_bm25", "reason": "other_command", "command": "opencrab packs bm25-index verify"},
     {"name": "versions", "reason": "other_command", "command": "opencrab versions verify"},
 )
@@ -104,12 +106,17 @@ def judge(state: NodeState) -> dict[str, set[Owner]]:
     """어긋난 검사 이름마다 그 어긋남에 걸친 소유 팩을 돌려준다. 맞으면 빈 dict다."""
     found: dict[str, set[Owner]] = defaultdict(set)
     if state.graph is None:
+        owners = {owner for owner, _, _ in state.docs}
         if state.docs:
-            found["graph_missing"].update(owner for owner, _, _ in state.docs)
-        if state.has_vector and not state.docs and not state.has_source:
+            found["graph_missing"].update(owners)
+            if state.has_source and state.source not in owners:
+                found["source_owner_differs"].update((*owners, state.source))
+        elif state.has_source:
+            owners = {state.source}
+        if state.has_vector and not owners:
             found["vector_orphan"].add(state.vector)
-        if state.has_vector and state.has_source and state.vector != state.source:
-            found["vector_owner_differs"].update((state.vector, state.source))
+        elif state.has_vector and state.vector not in owners:
+            found["vector_owner_differs"].update((*owners, state.vector))
         return dict(found)
 
     owner, node_type, space = state.graph
@@ -162,8 +169,12 @@ class _Findings:
 
 
 def _owner(value: Any) -> Owner:
-    """저장된 ``pack_id``의 소유 팩. 빈 값, 0, false는 없는 것이다(``SqlDialect.json_truthy_text``와 같다)."""
-    return str(value) if value else None
+    """저장된 ``pack_id``의 소유 팩. 비어 있지 않은 문자열만 팩 이름이다.
+
+    숫자, 객체와 배열은 어느 팩의 조회에도 걸리지 않는다(``load._doc_owner_pred``). SQLite는 객체와 배열을
+    JSON 문자열로 돌려준다. 팩 이름은 그 글자로 시작하지 못한다(``ownership.PACK_ID_RE``).
+    """
+    return value if isinstance(value, str) and value and value[0] not in "{[" else None
 
 
 def _batches(items: Iterable[Any], size: int = _BATCH) -> Iterator[list[Any]]:
@@ -180,10 +191,12 @@ class _Table:
     """JSON 열에 ``pack_id``를 담은 표 하나. 팩 색인이 있으면 그 색인의 식을 그대로 쓴다.
 
     색인이 있는 표에는 깨진 JSON이 들어가지 못하므로 식이 예외를 내지 않는다. 색인이 없는 표는 깨진 행을
-    소유 팩 없음으로 읽는 식을 쓴다.
+    소유 팩 없음으로 읽는 식을 쓴다. ``json_values``이면 행마다 표준 JSON인지도 함께 읽는다. SQLite의 JSON
+    함수는 ``NaN``을 읽으므로 엄격한 ``json_valid``로 가린다.
     """
 
-    def __init__(self, conn: sqlite3.Connection, name: str, id_column: str, json_column: str) -> None:
+    def __init__(self, conn: sqlite3.Connection, name: str, id_column: str, json_column: str,
+                 json_values: bool) -> None:
         self.conn = conn
         self.name = name
         self.id = id_column
@@ -194,19 +207,27 @@ class _Table:
             "SELECT name, sql FROM main.sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
             (name,)) if "".join(sql.lower().split()).replace('"', "").endswith(want)), None)
         self.pack = plain if self.index else SQLITE.json_get_safe(json_column, "pack_id")
+        self.valid = f"json_valid({json_column})" if json_values else "1"
         self.absent = f"({self.pack} IS NULL OR {self.pack} = '' OR {self.pack} = 0)"
+        # _owner가 팩 이름으로 읽지 않는 값. 숫자는 문자열보다 앞에 놓인다.
+        self.unowned = (f"({self.pack} IS NULL OR {self.pack} <= '' OR ({self.pack} >= '[' AND {self.pack} < '\\') "
+                        f"OR ({self.pack} >= '{{' AND {self.pack} < '|'))")
 
     def rows(self, columns: str, pack: str | None) -> Iterator[tuple]:
-        """팩 하나 또는 전체의 행. 마지막 열은 저장된 ``pack_id``다."""
+        """팩 하나 또는 전체의 행. 끝의 두 열은 표준 JSON인지와 저장된 ``pack_id``다."""
+        columns = f"{columns}, {self.valid}, {self.pack}"
         if pack is None:
             hint = f' INDEXED BY "{self.index}"' if self.index else ""
-            return self.conn.execute(f"SELECT {columns}, {self.pack} FROM {self.name}{hint}")
-        return self.conn.execute(f"SELECT {columns}, {self.pack} FROM {self.name} WHERE {self.pack} = ?", (pack,))
+            return self.conn.execute(f"SELECT {columns} FROM {self.name}{hint}")
+        return self.conn.execute(f"SELECT {columns} FROM {self.name} WHERE {self.pack} = ?", (pack,))
 
     def foreign(self, columns: str, key: str, ids: str, pack: str) -> Iterator[tuple]:
         """``key`` 열이 ``ids``에 드는 행 가운데 소유 팩이 ``pack``이 아닌 것."""
         return self.conn.execute(f"SELECT {columns}, {self.pack} FROM {self.name} "
                                  f"WHERE {_in(key)} AND {self.pack} IS NOT ?", (ids, pack))
+
+    def lookup_owner(self, ids: str) -> Iterator[tuple]:
+        return self.conn.execute(f"SELECT {self.id}, {self.pack} FROM {self.name} WHERE {_in(self.id)}", (ids,))
 
     def lookup(self, columns: str, ids: str, spaces: str | None = None) -> Iterator[tuple]:
         where = _in(self.id) + (f" AND {_in('space')}" if spaces is not None else "")
@@ -260,7 +281,7 @@ class _Store:
     """진단이 읽는 표 전부. 단일 SQLite에서는 네 연결이 같은 연결이다."""
 
     def __init__(self, graph: sqlite3.Connection, docs: sqlite3.Connection, sql: sqlite3.Connection,
-                 vectors: _Vectors | None) -> None:
+                 vectors: _Vectors | None, *, json_values: bool = False) -> None:
         for conn, table, key in ((graph, "graph_nodes", ["node_id"]),
                                  (graph, "graph_edges", ["from_id", "relation", "to_id"]),
                                  (docs, "doc_nodes", ["space", "node_id"]), (docs, "doc_sources", ["source_id"]),
@@ -269,11 +290,12 @@ class _Store:
             found = [row[1] for row in sorted(columns, key=lambda row: row[5]) if row[5]]
             if not columns or (key is not None and found != key):
                 raise AdminError("unsupported_layout", f"the store has no current {table} table", RC_UNSUPPORTED)
-        self.nodes = _Table(graph, "graph_nodes", "node_id", "properties")
-        self.edges = _Table(graph, "graph_edges", "from_id", "properties")
-        self.docs = _Table(docs, "doc_nodes", "node_id", "properties")
-        self.sources = _Table(docs, "doc_sources", "source_id", "metadata")
+        self.nodes = _Table(graph, "graph_nodes", "node_id", "properties", json_values)
+        self.edges = _Table(graph, "graph_edges", "from_id", "properties", json_values)
+        self.docs = _Table(docs, "doc_nodes", "node_id", "properties", json_values)
+        self.sources = _Table(docs, "doc_sources", "source_id", "metadata", json_values)
         self.tables = (self.nodes, self.edges, self.docs, self.sources)
+        self.json_values = json_values
         self.sql = sql
         self.vectors = vectors
         self.doc_spaces = _spaces(docs, "doc_nodes")
@@ -281,26 +303,33 @@ class _Store:
         self._source_tag = SQLITE.json_get_safe("metadata", "source")
         self.packs = {str(pack): str(status) for pack, status in sql.execute("SELECT pack_id, status FROM packs")}
 
-    def source_rows(self, pack: str | None) -> Iterator[tuple[str, Owner]]:
-        """원문의 (id, 소유 팩).
+    def source_rows(self, pack: str | None) -> Iterator[tuple[str, Any, Owner]]:
+        """원문의 (id, 표준 JSON인지, 소유 팩).
 
         ``pack_id``가 없으면 ``source``가 소유 팩이다(``load._doc_owner_pred``). 등록된 팩의 이름일 때만
         그렇게 읽는다. ``source``에는 파일 이름 같은 출처도 들어가기 때문이다.
         """
-        for source_id, tag, raw in self.sources.rows(f"source_id, {self._source_tag}", pack):
-            yield source_id, self._source_owner(raw, tag)
-        if pack in self.packs:
-            for source_id, tag in self.sources.conn.execute(
-                    f"SELECT source_id, {self._source_tag} FROM doc_sources WHERE {self.sources.absent}"):
-                if tag == pack:
-                    yield source_id, pack
+        table = self.sources
+        # 팩 색인이 있으면 두 조건을 따로 찾고, 없으면 표를 한 번만 훑는다.
+        stream = table.rows(f"source_id, {self._source_tag}", pack if table.index else None)
+        if pack in self.packs and table.index:
+            stream = chain(stream, table.conn.execute(
+                f"SELECT source_id, {self._source_tag}, {table.valid}, {table.pack} FROM doc_sources "
+                f"WHERE {table.absent}"))
+        for source_id, tag, valid, raw in stream:
+            owner = self._source_owner(raw, tag)
+            if pack is None or owner == pack:
+                yield source_id, valid, owner
 
     def _source_owner(self, raw: Any, tag: Any) -> Owner:
-        return _owner(raw) or (tag if isinstance(tag, str) and tag in self.packs else None)
+        if raw:
+            return _owner(raw)
+        return tag if isinstance(tag, str) and tag in self.packs else None
 
-    def in_graph(self, ids: list[str]) -> set[str]:
-        return {row[0] for row in self.nodes.conn.execute(
-            f"SELECT node_id FROM graph_nodes WHERE {_in('node_id')}", (json.dumps(ids),))}
+    def in_graph(self, ids: list[str], pack: str | None) -> set[str]:
+        """그래프에 있는 id. ``pack``이 있으면 그 팩의 노드만 본다."""
+        return {node_id for node_id, raw in self.nodes.lookup_owner(json.dumps(ids))
+                if pack is None or _owner(raw) == pack}
 
     def states(self, ids: list[str]) -> dict[str, NodeState]:
         """id마다 모든 저장소의 행을 모은다."""
@@ -344,8 +373,22 @@ class _Audit:
         self.expected: Counter[str] = Counter()
         self._endpoints: dict[str, tuple[str, Owner]] = {}
 
-    def _judge(self, ids: list[str]) -> None:
-        for node_id, state in self.store.states(ids).items():
+    def _in_scope(self, owner: Owner) -> bool:
+        return self.pack is None or owner == self.pack
+
+    def _judged_before(self, table: str, space: str | None, state: NodeState) -> bool:
+        """앞 차례의 표나 같은 표의 앞 행에서 이미 판정한 id인가. 본 id를 기억하는 대신 행으로 정한다."""
+        spaces = [doc_space for owner, _, doc_space in state.docs if self._in_scope(owner)]
+        if table == "doc_nodes":
+            return space != min(spaces, default=space)
+        if table == "doc_sources":
+            return bool(spaces)
+        return bool(spaces) or (state.has_source and self._in_scope(state.source))
+
+    def _judge(self, table: str, ids: dict[str, str | None]) -> None:
+        for node_id, state in self.store.states(list(ids)).items():
+            if table != "graph_nodes" and self._judged_before(table, ids[node_id], state):
+                continue
             if state.source_only and self.pack in (None, state.source):
                 self.expected["sources_only"] += 1
             if state.title_anchor and self.pack in (None, state.graph[0]):
@@ -353,58 +396,61 @@ class _Audit:
             for check, owners in judge(state).items():
                 self.found.add(check, owners, node_id)
 
-    def _streams(self) -> Iterator[tuple[str, Iterator[tuple[str, Any]]]]:
+    def _streams(self) -> Iterator[tuple[str, Iterator[tuple[str, str | None, Any, Any]]]]:
+        """표마다 (id, 공간, 표준 JSON인지, 소유 팩)."""
         store, pack = self.store, self.pack
-        yield "graph_nodes", store.nodes.rows("node_id", pack)
-        yield "doc_nodes", store.docs.rows("node_id", pack)
-        yield "doc_sources", store.source_rows(pack)
+        yield "graph_nodes", store.nodes.rows("node_id, NULL", pack)
+        yield "doc_nodes", store.docs.rows("node_id, space", pack)
+        yield "doc_sources", ((node_id, None, valid, owner) for node_id, valid, owner in store.source_rows(pack))
         if store.vectors is not None:
-            yield "vectors", store.vectors.rows(pack)
+            yield "vectors", ((node_id, None, 1, owner) for node_id, owner in store.vectors.rows(pack))
 
     def nodes(self) -> None:
-        """id마다 한 번 판정한다.
-
-        팩 하나는 그 팩의 id 집합을 기억한다. 전체는 그래프에 있는 id를 그래프 차례에서 판정하고, 그 뒤의
-        표에서는 그래프에 없는 id만 판정한다. 기억하는 것은 그래프에 없는 id뿐이다.
-        """
-        seen: set[str] = set()
+        """id마다 한 번 판정한다. 범위의 행이 처음 나오는 표와 공간의 차례에서 판정한다."""
         for table, stream in self._streams():
             for batch in _batches(stream):
-                self.rows[table].update(_owner(owner) for _, owner in batch)
-                ids = [node_id for node_id in dict.fromkeys(row[0] for row in batch) if node_id not in seen]
-                if self.pack is None and table != "graph_nodes":
-                    known = self.store.in_graph(ids)
-                    ids = [node_id for node_id in ids if node_id not in known]
-                if self.pack is not None or table != "graph_nodes":
-                    seen.update(ids)
+                self._count(table, batch)
+                ids: dict[str, str | None] = {}
+                for node_id, space, _valid, _raw in batch:
+                    ids[node_id] = min(space, ids[node_id]) if ids.get(node_id) is not None else space
+                if table != "graph_nodes":
+                    for node_id in self.store.in_graph(list(ids), self.pack):
+                        del ids[node_id]
                 if ids:
-                    self._judge(ids)
+                    self._judge(table, ids)
+
+    def _count(self, table: str, batch: list[tuple]) -> None:
+        """행을 소유 팩별로 세고 표준 JSON이 아닌 행을 적는다."""
+        self.rows[table].update(_owner(row[-1]) for row in batch)
+        for row in batch:
+            if not row[-2]:
+                self.found.add("json_not_standard", {_owner(row[-1])}, row[0])
 
     def edges(self) -> None:
         """엣지의 끝점을 본다. 팩 하나는 그 팩의 엣지와, 그 팩의 노드에 닿은 다른 팩의 엣지를 본다."""
         columns, table = "from_id, from_type, to_id, to_type, relation", self.store.edges
         for batch in _batches(table.rows(columns, self.pack)):
-            self.rows["graph_edges"].update(_owner(row[-1]) for row in batch)
+            self._count("graph_edges", batch)
             self._judge_edges(batch)
         if self.pack is None:
             return
-        seen: set[tuple[str, str, str]] = set()
         for nodes in _batches(self.store.nodes.rows("node_id", self.pack)):
             ids = json.dumps([row[0] for row in nodes])
             for key in ("from_id", "to_id"):
                 for batch in _batches(table.foreign(columns, key, ids, self.pack)):
-                    fresh = {(row[0], row[4], row[2]): row for row in batch}
-                    self._judge_edges([row for edge, row in fresh.items() if edge not in seen])
-                    seen.update(fresh)
+                    # 두 끝점이 모두 이 팩의 노드인 엣지는 from_id 차례에서 이미 보았다.
+                    self._judge_edges(batch, skip_from_pack=key == "to_id")
 
-    def _judge_edges(self, batch: list[tuple]) -> None:
+    def _judge_edges(self, batch: list[tuple], *, skip_from_pack: bool = False) -> None:
         cache = self._endpoints
         if len(cache) > _ENDPOINT_CACHE:
             cache.clear()
         missing = {row[i] for row in batch for i in (0, 2)} - cache.keys()
         cache.update((node_id, (node_type, _owner(raw))) for node_id, node_type, raw
                      in self.store.nodes.lookup("node_type", json.dumps(sorted(missing))))
-        for from_id, from_type, to_id, to_type, _relation, raw in batch:
+        for from_id, from_type, to_id, to_type, *_, raw in batch:
+            if skip_from_pack and cache.get(from_id, ("", None))[1] == self.pack:
+                continue
             owner = _owner(raw)
             hits: dict[str, tuple[str, set[Owner]]] = {}
             for node_id, stored_type in ((from_id, from_type), (to_id, to_type)):
@@ -430,28 +476,21 @@ class _Audit:
                 self.found.add(f"pack_{status}", {pack}, pack)
 
     def rows_without_pack(self) -> dict[str, dict[str, int]]:
-        """소유 팩이 없는 행을 표마다 센다. ``fallback_tagged``의 뜻은 #325의 전역 카운트와 같다."""
+        """소유 팩이 없는 행을 표마다 센다. ``fallback_tagged``의 뜻은 #325의 전역 카운트와 같다.
+
+        ``pack_id``가 문자열이 아닌 행은 ``source``로 소유를 정하지 않으므로 태그가 있어도 세지 않는다.
+        """
         tables: dict[str, dict[str, int]] = {}
         for table in self.store.tables:
             tagged = " OR ".join(_json_string_present(SQLITE, table.json, key) for key in ("source", "source_id"))
             count = tag_count = 0
             for node_id, tag in table.conn.execute(
-                    f"SELECT {table.id}, ({tagged}) FROM {table.name} WHERE {table.absent}"):
+                    f"SELECT {table.id}, ({table.absent} AND ({tagged})) FROM {table.name} WHERE {table.unowned}"):
                 count += 1
                 tag_count += bool(tag)
                 self.found.add("rows_without_pack", (), node_id)
             tables[table.name] = {"count": count, "fallback_tagged": tag_count}
         return tables
-
-    def json_values(self) -> None:
-        """표준 JSON이 아닌 값. SQLite의 JSON 함수는 ``NaN``을 읽으므로 엄격한 ``json_valid``로 가린다."""
-        for table in self.store.tables:
-            where, args = f"NOT json_valid({table.json})", ()
-            if self.pack is not None:
-                where, args = f"{table.pack} = ? AND {where}", (self.pack,)
-            for node_id, raw in table.conn.execute(
-                    f"SELECT {table.id}, {table.pack} FROM {table.name} WHERE {where}", args):
-                self.found.add("json_not_standard", {_owner(raw)}, node_id)
 
 
 def _report(audit: _Audit, *, unowned: dict[str, dict[str, int]] | None, skipped: list[dict[str, str]],
@@ -487,9 +526,11 @@ def _report(audit: _Audit, *, unowned: dict[str, dict[str, int]] | None, skipped
     return out
 
 
-def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT, json_values: bool = False,
+def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT,
                 vectors_reason: str | None = None) -> dict[str, Any]:
     """열린 표를 진단한다. ``pack``이 ``None``이면 전체다."""
+    if pack == "":  # 빈 값을 가진 행은 팩의 행이 아니다.
+        raise AdminError("pack_not_found", "the pack id is empty", RC_UNSUPPORTED)
     audit = _Audit(store, pack, limit)
     registered = store.packs
     audit.nodes()
@@ -503,9 +544,7 @@ def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT, 
         unowned = audit.rows_without_pack()
     else:
         skipped.append({"name": "rows_without_pack", "reason": "whole_store_only", "command": "--all"})
-    if json_values:
-        audit.json_values()
-    else:
+    if not store.json_values:
         skipped.append({"name": "json_not_standard", "reason": "not_requested", "command": "--json-values"})
     return _report(audit, unowned=unowned, skipped=skipped, status=registered.get(pack) if pack is not None else None)
 
@@ -518,7 +557,10 @@ def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT, 
 def _vectors(conn: sqlite3.Connection, table: str | None) -> tuple[_Vectors | None, str | None]:
     from opencrab.stores.sqlite_vec_store import SqliteVecStore
 
-    if table is None or table not in admin.vec_tables(conn):
+    # SQLite의 표 이름은 대소문자를 가리지 않는다. 벡터 저장소도 그런 설정으로 열린다.
+    table = next((name for name in admin.vec_tables(conn) if table is not None and name.lower() == table.lower()),
+                 None)
+    if table is None:
         return None, "vector_table_not_found"
     layout = SqliteVecStore._ann_layout(types.SimpleNamespace(_table=table), conn)  # type: ignore[arg-type]
     if layout is None:
@@ -528,10 +570,11 @@ def _vectors(conn: sqlite3.Connection, table: str | None) -> tuple[_Vectors | No
 
 @contextlib.contextmanager
 def _reading(paths: dict[str, Path], *, immutable: bool) -> Iterator[dict[str, sqlite3.Connection]]:
-    """파일마다 읽기 전용 연결을 열고 읽기 트랜잭션을 시작한다. 같은 파일은 연결 하나를 나눠 쓴다.
+    """파일마다 읽기 전용 연결을 연다. 같은 파일은 연결 하나를 나눠 쓴다.
 
-    파일이 여럿이면 블록이 끝날 때 어느 파일도 바뀌지 않았는지 본다. 여러 파일에 걸친 쓰기의 앞부분만
-    읽으면 없는 결함이 나오기 때문이다.
+    파일이 하나면 읽기 트랜잭션 하나에서 읽는다. 파일이 여럿이면 트랜잭션을 열지 않고, 블록이 끝날 때 어느
+    파일도 바뀌지 않았는지 본다. 여러 파일에 걸친 쓰기의 앞부분만 읽으면 없는 결함이 나오기 때문이다. WAL이
+    아닌 파일(``opencrab.db``)은 읽기 트랜잭션이 다른 연결의 커밋을 막으므로 길게 쥐지 않는다.
     """
     with contextlib.ExitStack() as stack:
         conns: dict[Path, sqlite3.Connection] = {}
@@ -545,8 +588,9 @@ def _reading(paths: dict[str, Path], *, immutable: bool) -> Iterator[dict[str, s
             if path not in conns:
                 conns[path] = conn = admin.connect_read(path, immutable=immutable)
                 stack.callback(conn.close)
-                conn.execute("BEGIN")
-                conn.execute("SELECT count(*) FROM main.sqlite_master").fetchone()
+                if not watch:
+                    conn.execute("BEGIN")
+                    conn.execute("SELECT count(*) FROM main.sqlite_master").fetchone()
         yield {name: conns[path] for name, path in paths.items()}
         if _data_versions(watch) != before:
             raise AdminError("store_changed", "a store file changed during the audit; run it again when no writer runs",
@@ -578,6 +622,16 @@ def _five_files(settings: Any) -> dict[str, Path]:
     return paths
 
 
+@contextlib.contextmanager
+def readable_store() -> Iterator[None]:
+    """SQLite의 오류를 거부로 바꾼다. 잠긴 파일, 깨진 파일과 옛 열 구성이 여기에 든다. 오류의 문장은 싣지 않는다."""
+    try:
+        yield
+    except sqlite3.Error as exc:
+        raise AdminError("store_unreadable", type(exc).__name__, RC_UNSUPPORTED) from exc
+
+
+@readable_store()
 def audit_packs(settings: Any, pack: str | None, *, file: str | None = None, limit: int = DEFAULT_LIMIT,
                 json_values: bool = False) -> dict[str, Any]:
     """설정이 가리키는 저장소, 또는 백업 세트의 ``single.db``(``file``)를 진단한다."""
@@ -600,8 +654,8 @@ def audit_packs(settings: Any, pack: str | None, *, file: str | None = None, lim
             if file is not None:  # 백업의 컬렉션 이름은 지금 설정과 다를 수 있다.
                 table = admin._primary_vec_table(conns["vec"], table)
             vectors, reason = _vectors(conns["vec"], table)
-        store = _Store(conns["graph"], conns["docs"], conns["sql"], vectors)
-        out = audit_store(store, pack, limit=limit, json_values=json_values, vectors_reason=reason)
+        store = _Store(conns["graph"], conns["docs"], conns["sql"], vectors, json_values=json_values)
+        out = audit_store(store, pack, limit=limit, vectors_reason=reason)
     out["source"] = source
     out["snapshot"] = "single" if len(set(paths.values())) == 1 else "per_file"
     out["elapsed_ms"] = round((time.monotonic() - started) * 1000)
