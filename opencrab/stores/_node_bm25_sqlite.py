@@ -467,8 +467,9 @@ def scope_pending_keys(
     allowed = sorted(set(pack_set))
     if not allowed:
         return []
-    # The pack list appears three times and is bound once (numbered parameters).
-    marks = _numbered(1, len(allowed))
+    # The pack list appears three times and is bound once (a numbered parameter).
+    indexed_in, packs = _prune.pack_member("d.pack_id", "?1", allowed)
+    current_in, _ = _prune.pack_member("json_extract(n.properties, '$.pack_id')", "?1", allowed)
     # One SQL pass drops the keys that are surely out of scope: no indexed row in the packs, and
     # a current row whose valid JSON properties carry a text pack_id outside the packs. Python
     # then confirms the rest with ``scope_pack_id``. The SQL test drops a key only when that
@@ -478,15 +479,15 @@ def scope_pending_keys(
     # SQLite JSON functions cut a key or a value at an escaped NUL (``\u0000``), so a key such
     # as ``"pack_id\u0000x"`` can read as ``pack_id``. Rows with that escape go to Python.
     rows = conn.execute(
-        f"SELECT p.space, p.node_id, d.pack_id IN ({marks}) FROM {PENDING} p "
+        f"SELECT p.space, p.node_id, {indexed_in} FROM {PENDING} p "
         f"LEFT JOIN {DOCS} d ON d.space = p.space AND d.node_id = p.node_id "
         "LEFT JOIN doc_nodes n ON n.space = p.space AND n.node_id = p.node_id "
-        f"WHERE d.pack_id IN ({marks}) OR (n.node_id IS NOT NULL AND NOT ("
+        f"WHERE {indexed_in} OR (n.node_id IS NOT NULL AND NOT ("
         "json_valid(n.properties) AND instr(n.properties, '\\u0000') = 0 "
         "AND json_type(n.properties, '$.pack_id') = 'text' "
-        f"AND json_extract(n.properties, '$.pack_id') NOT IN ({marks}))) "
+        f"AND NOT {current_in})) "
         "ORDER BY p.space, p.node_id",
-        allowed,
+        (packs,),
     ).fetchall()
     found: list[tuple[str, str]] = []
     for space, node_id, indexed_in_scope in rows:
@@ -612,15 +613,6 @@ def _placeholders(n: int) -> str:
     return ",".join("?" for _ in range(n))
 
 
-def _numbered(first: int, n: int) -> str:
-    """``?first, ..., ?(first + n - 1)``: numbered parameters that a statement can reuse.
-
-    #781: a value list that appears more than once in a statement is bound once, so the
-    statement needs no more SQL variables than the list has values.
-    """
-    return ",".join(f"?{i}" for i in range(first, first + n))
-
-
 def serving_fault(conn: sqlite3.Connection, *, pending: bool) -> str | None:
     """Return the first serving check that the snapshot fails, or ``None`` (#554).
 
@@ -668,9 +660,9 @@ def _scope_statistics(
     key = tuple(pack_set)
     docs = session.scope_get(("docs", key)) if session is not None else None
     if docs is None:
+        member, packs = _prune.pack_member("pack_id", "?", pack_set)
         row = conn.execute(
-            f"SELECT COUNT(*), TOTAL(dl) FROM {DOCS} WHERE pack_id IN ({_placeholders(len(key))})",
-            key,
+            f"SELECT COUNT(*), TOTAL(dl) FROM {DOCS} WHERE {member}", (packs,)
         ).fetchone()
         docs = (int(row[0]), int(row[1]))
         if session is not None:
@@ -696,8 +688,8 @@ def _scope_frequencies(
     index-wide df, the term's df is counted again from the instance vocabulary, which the
     full computation reads. A heavy term's value is cached, as its index-wide pair is (#667).
     """
-    # ?1 is the MATCH term (used twice); the packs follow, so the statement binds the term once.
-    marks = _numbered(2, len(key))
+    # ?1 is the term (the MATCH statement uses it twice) and ?2 is the pack list.
+    member, packs = _prune.pack_member("d.pack_id", "?2", list(key))
     out: dict[str, int] = {}
     for term, df in dfs.items():
         heavy = session is not None and cfs[term] > _prune.FULL_SCAN_CF_MAX
@@ -710,15 +702,15 @@ def _scope_frequencies(
         total, scoped = conn.execute(
             f"SELECT (SELECT count(*) FROM {FTS} WHERE {FTS} MATCH ?1), count(*) "
             f"FROM {FTS} f JOIN {DOCS} d ON d.doc_key = f.rowid "
-            f"WHERE {FTS} MATCH ?1 AND d.pack_id IN ({marks})",
-            [match, *key],
+            f"WHERE {FTS} MATCH ?1 AND {member}",
+            (match, packs),
         ).fetchone()
         if int(total) != df:
             logger.warning("node BM25 scope df read the vocabulary table: match count differs")
             scoped = conn.execute(
                 f"SELECT count(DISTINCT v.doc) FROM {VINST} v JOIN {DOCS} d ON d.doc_key = v.doc "
-                f"WHERE v.term = ?1 AND d.pack_id IN ({marks})",
-                [term, *key],
+                f"WHERE v.term = ?1 AND {member}",
+                (term, packs),
             ).fetchone()[0]
         out[term] = int(scoped)
         if heavy:
@@ -866,15 +858,15 @@ def _search(
             space_params = list(spaces)
         if row_cond is not None:
             space_sql += f" AND {row_cond}"
+        member, packs = _prune.pack_member("d.pack_id", "?", pack_set)
         tf_by_doc: dict[int, dict[str, int]] = defaultdict(dict)
         info: dict[int, tuple[int, str, str, str, str]] = {}
         for term in idf:
             for doc_key, tf, dl, upd, space, node_id, pid in conn.execute(
                 f"SELECT v.doc, COUNT(*), d.dl, d.updated_at, d.space, d.node_id, d.pack_id "
                 f"FROM {VINST} v JOIN {DOCS} d ON d.doc_key = v.doc "
-                f"WHERE v.term = ? AND d.pack_id IN ({_placeholders(len(pack_set))}){space_sql} "
-                "GROUP BY v.doc",
-                [term, *pack_set, *space_params],
+                f"WHERE v.term = ? AND {member}{space_sql} GROUP BY v.doc",
+                [term, packs, *space_params],
             ):
                 tf_by_doc[doc_key][term] = int(tf)
                 info[doc_key] = (int(dl), upd, space, node_id, pid)
