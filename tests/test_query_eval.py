@@ -615,8 +615,18 @@ def test_changed_copy_is_not_the_same_data(world):
     for name in ("one", "two"):
         assert qe.main(_args(world, "run", name)) == 0
     with sqlite3.connect(world.copy / "single.db") as conn:
-        conn.execute("UPDATE doc_nodes SET updated_at = updated_at || 'x'")
+        conn.execute("UPDATE doc_nodes SET properties = json_set(properties, '$.name', 'zebra')")
     conn.close()
-    assert qe.main(_args(world, "run", "three")) == 0
-    one, two, three = (json.loads((world.tmp / n).read_text())["meta"]["data"] for n in ("one", "two", "three"))
-    assert one == two != three
+    # three는 밀린 색인을 넣은 뒤에 묻는다. four는 그 상태에 그대로 묻는다.
+    for name in ("three", "four"):
+        assert qe.main(_args(world, "run", name)) == 0
+    one, two, three, four = (json.loads((world.tmp / n).read_text())["meta"]["data"]
+                             for n in ("one", "two", "three", "four"))
+    assert one == two != three == four
+
+
+def test_output_inside_a_configured_folder_is_refused(monkeypatch, tmp_path):
+    monkeypatch.setattr(qe, "_configured_roots", lambda: [tmp_path / "data"])
+    with pytest.raises(qe.EvalError, match="out_inside_store_or_set"):
+        qe._new_path(tmp_path / "data" / "run.json")
+    assert qe._new_path(tmp_path / "run.json") == tmp_path / "run.json"
