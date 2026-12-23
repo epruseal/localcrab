@@ -408,7 +408,7 @@ def reject_single_root(directory: str) -> None:
         except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError as exc:
-            raise UnreadableFolderError(_UNREADABLE_FOLDER) from exc
+            raise UnreadableFolderError(f"{_UNREADABLE_FOLDER} ({exc.strerror})") from exc
         raise RuntimeError(f"{_SINGLE_ROOT_MESSAGE}: {directory}")
 
 

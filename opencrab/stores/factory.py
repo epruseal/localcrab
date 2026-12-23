@@ -249,6 +249,8 @@ def refuse_unready_folder(settings: Settings, *, need_user: bool = True) -> None
     ``need_user=False``는 사용자를 만들거나 만들라고 안내하기 직전과, 사용자 없이도 도는 진단 명령이 쓴다.
     """
     refuse_unmigrated_setup(settings)
+    if settings.is_local and not settings.single_sqlite_file:
+        _ = settings.sqlite_url  # "?"가 있는 폴더를 다른 저장소가 파일을 만들기 전에 거부한다.
     refuse_missing_registry(settings)
     refuse_missing_store_files(settings, at_start=True)
     if need_user:

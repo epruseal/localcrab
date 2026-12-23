@@ -16,6 +16,7 @@ from click.testing import CliRunner
 from opencrab.cli import main
 from opencrab.config import Settings, get_settings
 from opencrab.stores import factory
+from opencrab.stores._data_folder import MissingStoreFileError
 from opencrab.stores._single_file import UnreadableFolderError
 from opencrab.stores.local_graph_store import LocalGraphStore
 from opencrab.stores.sql_store import SQLStore
@@ -25,6 +26,7 @@ from tests.test_issue973_first_start import (
     _drop,
     _files,
     _folder_with_pack,
+    _init_only,
     _settings,
     _start,
 )
@@ -146,6 +148,36 @@ def test_a_folder_value_with_two_meanings_is_refused(tmp_path, args) -> None:
     assert list(real.iterdir()) == list(folded.iterdir()) == []
 
 
+def test_a_link_that_cannot_be_read_does_not_choose_a_folder(tmp_path) -> None:
+    """살펴볼 수 없는 링크 뒤의 ``..``는 글자로 풀린다. 전에는 다른 폴더에 등록부를 만들었다."""
+    if os.geteuid() == 0:
+        pytest.skip("root는 권한 없는 폴더도 읽는다")
+    (tmp_path / "a/sub/n").mkdir(parents=True)
+    (tmp_path / "a/data").mkdir()
+    (tmp_path / "b/data").mkdir(parents=True)
+    blocked = tmp_path / "b/blocked"
+    blocked.mkdir()
+    (blocked / "link").symlink_to(tmp_path / "a/sub/n")
+    blocked.chmod(0)
+    try:
+        code, text = _command(tmp_path / "home", f"{blocked}/link/../../data", "user", "list")
+    finally:
+        blocked.chmod(0o755)
+    assert code == 1 and "can mean two folders" in text
+    assert list((tmp_path / "a/data").iterdir()) == list((tmp_path / "b/data").iterdir()) == []
+
+
+@pytest.mark.parametrize("args", [("status",), ("user", "list"), ("packs", "bm25-index", "status")])
+def test_a_link_to_a_folder_with_a_question_mark_is_refused(tmp_path, args) -> None:
+    """SQLite URL은 ``?``에서 끊긴다. 링크를 풀면 링크 이름에 없던 ``?``가 나타난다."""
+    (tmp_path / "data?old").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "data?old")
+    code, text = _command(tmp_path / "home", tmp_path / "link", *args)
+    assert code == 1 and "has a '?'" in text and "Traceback" not in text, text[-3000:]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["data?old", "home", "link"]
+    assert list((tmp_path / "data?old").iterdir()) == []
+
+
 @pytest.mark.parametrize("form", ["link", "relative", "absent_parent"])
 def test_every_store_and_the_lock_use_one_folder(tmp_path, monkeypatch, form) -> None:
     data = tmp_path / "data"
@@ -201,6 +233,67 @@ def test_a_linked_database_file_still_opens(tmp_path) -> None:
         assert conn.execute("SELECT count(*) FROM graph_nodes").fetchone() == (1,)
 
 
+def test_content_in_the_wal_of_a_linked_file_counts_as_content(tmp_path) -> None:
+    """SQLite는 ``-wal``을 링크가 가리키는 파일 옆에 둔다. 링크 옆만 보면 확정된 행을 놓친다."""
+    data, other = tmp_path / "data", tmp_path / "other"
+    _init_only(data)
+    other.mkdir()
+    (data / "doc_store.db").symlink_to(other / "doc_store.db")
+    with closing(sqlite3.connect(other / "doc_store.db")) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE doc_sources (source_id TEXT)")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("INSERT INTO doc_sources VALUES ('s1')")
+        conn.commit()
+        with pytest.raises(MissingStoreFileError, match="graph.db"):
+            factory.refuse_unready_folder(_settings(data))
+
+
+# ---------------------------------------------------------------------------
+# 그 밖의 입구
+# ---------------------------------------------------------------------------
+
+
+def test_the_promotion_command_does_not_hide_a_lost_file(tmp_path, monkeypatch) -> None:
+    from tests.test_crabharness_promotion_billing import _real_crabharness_import_root
+
+    data, package = tmp_path / "data", tmp_path / "package.json"
+    _init_only(data)
+    with closing(sqlite3.connect(data / "doc_store.db")) as conn:
+        conn.execute("CREATE TABLE doc_sources (source_id TEXT)")
+        conn.execute("INSERT INTO doc_sources VALUES ('s1')")
+        conn.commit()
+    package.write_text(json.dumps({"package_id": "p", "mission_id": "m", "run_id": "r", "nodes": [], "edges": []}),
+                       encoding="utf-8")
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(data))
+    before = _files(data)
+    with _real_crabharness_import_root():
+        from crabharness.apply import apply_promotion_package
+
+        with pytest.raises(MissingStoreFileError, match="graph.db"):
+            apply_promotion_package(package, dry_run=False)
+    assert _files(data) == before
+
+
+def test_status_makes_no_folder_for_a_single_file(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "absent"
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
+    monkeypatch.setenv("SINGLE_SQLITE_FILE", str(root / "single.db"))
+    get_settings.cache_clear()
+    assert CliRunner().invoke(main, ["status"]).exit_code == 1
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("args", [("status",), ("user", "list"), ("packs", "repair-registry")])
+def test_a_command_names_the_old_data_without_a_traceback(tmp_path, args) -> None:
+    data = tmp_path / "data"
+    _init_only(data)
+    (data / "graph.kuzu").write_bytes(b"old")
+    code, text = _command(tmp_path / "home", data, *args)
+    assert code == 1 and "Kuzu graph" in text and "Traceback" not in text, text[-3000:]
+
+
 # ---------------------------------------------------------------------------
 # 살펴볼 수 없는 폴더(#700)
 # ---------------------------------------------------------------------------
@@ -218,9 +311,10 @@ def unreadable(tmp_path):
     assert list((parent / "data").iterdir()) == []
 
 
+@pytest.mark.parametrize("make_user", ["0", "1"])
 @pytest.mark.parametrize("entry", _SERVERS)
-def test_a_server_names_the_reason_for_an_unreadable_folder(tmp_path, unreadable, entry) -> None:
-    code, text = _start(entry, tmp_path, LOCAL_DATA_DIR=str(unreadable))
+def test_a_server_names_the_reason_for_an_unreadable_folder(tmp_path, unreadable, entry, make_user) -> None:
+    code, text = _start(entry, tmp_path, LOCAL_DATA_DIR=str(unreadable), OPENCRAB_BOOTSTRAP_ON_EMPTY=make_user)
     assert code not in (0, None) and "cannot be inspected" in text, text[-3000:]
     if entry != "rest":  # Starlette는 lifespan의 거부에 traceback을 붙인다.
         assert "Traceback" not in text
@@ -233,5 +327,5 @@ def test_a_command_names_the_reason_for_an_unreadable_folder(tmp_path, unreadabl
 
 
 def test_the_local_user_lookup_names_the_reason_for_an_unreadable_folder(unreadable) -> None:
-    with pytest.raises(UnreadableFolderError):
+    with pytest.raises(UnreadableFolderError, match="Permission denied"):
         factory.make_auth_sql_store(_settings(unreadable))

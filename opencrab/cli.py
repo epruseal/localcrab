@@ -663,20 +663,19 @@ def serve(
 def status() -> None:
     """Check connectivity to all configured data stores."""
     from opencrab.config import get_settings
+    from opencrab.observability.error_origin import OperatorActionError
     from opencrab.observability.url_text import redacted_url
-    from opencrab.stores._legacy_data import UnmigratedDataError
     from opencrab.stores.factory import refuse_unready_folder
 
     cfg = get_settings()
     try:
         # 저장소를 열면 빈 파일이 생긴다. 옮기지 않은 옛 데이터나 없어진 파일이 있으면 열기 전에 끝낸다(#773, #973).
         refuse_unready_folder(cfg, need_user=False)
-    except UnmigratedDataError as exc:
-        err_console.print(f"[red]{escape(str(exc))}[/red]")
-        raise SystemExit(1) from exc
+    except OperatorActionError:
+        raise  # _MainGroup이 문장을 보인다.
     except Exception:  # noqa: BLE001, S110 - 연결 실패는 아래 표가 UNAVAILABLE로 보인다.
-        pass  # 폴더의 문제는 _make_stores가 다시 보고 알린다.
-    if cfg.is_local:
+        pass  # 단일 root의 거부는 _make_stores가 다시 올린다.
+    if cfg.is_local and not cfg.single_sqlite_file:
         # SQL 저장소만 폴더를 만들지 않는다(#990). 없는 폴더에서 등록부만 빠지면 다음 시작이 유실로 거부한다.
         with contextlib.suppress(OSError):
             os.makedirs(cfg.local_data_dir, exist_ok=True)

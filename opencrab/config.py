@@ -16,6 +16,8 @@ from typing import Literal
 from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from opencrab.observability.error_origin import OperatorActionError
+
 logger = logging.getLogger(__name__)
 
 # 운영 환경파일의 표준 위치. systemd 유닛의 EnvironmentFile 과 같은 파일을 가리킨다.
@@ -71,6 +73,31 @@ def expand_user_path(value: str) -> str:
     후자는 빈 문자열을 그대로 ``""`` 로 둔다(#67).
     """
     return os.path.expanduser(value) if value else value
+
+
+def resolve_data_folder(value: str) -> str:
+    """데이터 폴더를 링크까지 푼 절대 경로 하나로 바꾼다(#702).
+
+    SQLite는 링크를 푼 뒤 ``..``를 처리하고 SQLAlchemy는 ``..``를 글자로 먼저 지운다. 여기서 한 번 풀면
+    저장소, 잠금, 검사가 같은 폴더를 받는다. 두 방식이 다른 폴더를 가리키는 값은 거부한다. 한쪽을 고르면
+    다른 폴더에 있던 사용자와 토큰이 조용히 바뀐다.
+    """
+    folder = os.path.realpath(value)
+    known = True
+    if ".." in Path(value).parts:
+        try:
+            os.path.realpath(value, strict=True)
+        except FileNotFoundError:
+            pass  # 아직 만들지 않은 폴더다.
+        except OSError:
+            known = False  # 살펴볼 수 없는 구간은 링크여도 글자로 풀린다. 어느 폴더인지 알 수 없다.
+    if not known or os.path.realpath(os.path.abspath(value)) != folder:
+        raise ValueError(
+            "The data folder path has '..' after a symbolic link or after a folder that cannot be read, so it can mean "
+            "two folders, and earlier versions used both. Read docs/migrations.md section 19, then set LOCAL_DATA_DIR to "
+            "the absolute path of one folder."
+        )
+    return folder
 
 
 # LOCAL_DATA_DIR/LOCAL_GGUF_PATH 처럼 사용자가 파일시스템 경로를 직접 입력하는
@@ -251,21 +278,8 @@ class Settings(BaseSettings):
     @field_validator("local_data_dir", mode="after")
     @classmethod
     def _fix_data_folder(cls, v: str) -> str:
-        """데이터 폴더를 링크까지 푼 절대 경로 하나로 고정한다(#702).
-
-        SQLite는 링크를 푼 뒤 ``..``를 처리하고 SQLAlchemy는 ``..``를 글자로 먼저 지운다. 여기서 한 번 풀면
-        저장소, 잠금, 검사가 같은 폴더를 받는다. 두 방식이 다른 폴더를 가리키는 값은 거부한다. 한쪽을 고르면
-        다른 폴더에 있던 사용자와 토큰이 조용히 바뀐다. 빈 값은 그대로 둔다. ``init``과 자동 생성이 거부한다.
-        """
-        if not v.strip():
-            return v
-        folder = os.path.realpath(v)
-        if os.path.realpath(os.path.abspath(v)) != folder:
-            raise ValueError(
-                "LOCAL_DATA_DIR has '..' after a symbolic link, so it can mean two folders, and earlier versions used "
-                "both. Read docs/migrations.md section 19, then set LOCAL_DATA_DIR to the absolute path of one folder."
-            )
-        return folder
+        """데이터 폴더를 한 번만 푼다. 빈 값은 그대로 둔다. ``init``과 자동 생성이 거부한다."""
+        return resolve_data_folder(v) if v.strip() else v
 
     # ------------------------------------------------------------------
     # 벡터 스토어 백엔드 (VECTOR_BACKEND 환경변수) — 임베딩 백엔드와 독립 축.
@@ -406,6 +420,12 @@ class Settings(BaseSettings):
 
     @property
     def sqlite_url(self) -> str:
+        if "?" in self.local_data_dir:
+            # SQLite URL은 "?" 뒤를 경로로 읽지 않는다. 다른 저장소와 다른 폴더에 파일이 생긴다.
+            raise OperatorActionError(
+                "The path of the data folder has a '?', so the SQL store would use another folder. Rename the folder "
+                "that LOCAL_DATA_DIR names or points to."
+            )
         return f"sqlite:///{self.local_data_dir}/opencrab.db"
 
 

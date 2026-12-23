@@ -49,7 +49,7 @@
 | 팩 삭제 | `delete_pack`(단일 파일 원자 경로와 저널 경로, 분리 저장소 경로) | 팩의 모든 행 삭제 | 판본 표 행의 삭제 순서와 허용 조건이 없음 |
 | 팩 이동 | `opencrab/pack/move.py`의 `MoveNodes`, CLI `packs move-nodes` | 배치마다 행의 `pack_id` 변경 | 판본 단위 일부만 옮김 |
 | fork | `opencrab/pack/fork.py`, MCP `pack_fork` | 새 id로 복사(PostgreSQL), 단일 파일은 거부(#844 전) | 판본 표 없이 개정본 노드와 원문만 복사 |
-| 운영 CLI | `packs backfill-pack-id`, `repair-registry`, `repair-anchors`, `reindex-bm25`, `bm25-index backfill`과 `drop`과 `rebuild`, `source-fts-orphans` | 메타데이터 재작성, 색인 재구축 | 보호 행의 메타데이터 변경 |
+| 운영 CLI | `packs backfill-pack-id`, `repair-registry`, `repair-anchors`, `bm25-index backfill`과 `drop`과 `rebuild`, `source-fts-orphans` | 메타데이터 재작성, 색인 재구축 | 보호 행의 메타데이터 변경 |
 | 운영 스크립트 | `scripts/`의 백필, 이관, 병합, 정리, 복구 도구(`ALLOWED` 표의 스크립트 항목, 삭제를 하는 `cleanup_*`, `repair_*`, `recover_*`) | 직접 쓰기와 삭제 | 보호 행 변경과 판본 표를 모르는 복사 |
 | 저장소 밖 증분 적재 호출자 | 이 저장소의 `incremental_finalize`를 부르는 외부 적재기 | 위 증분 적재와 마감 | 전량 교체 방식이 입력에서 빠진 세션 기록을 지움 |
 
@@ -374,7 +374,7 @@
 - 같은 방식으로 원문, 그래프, 노드 문서의 삭제와 메타데이터 재작성 호출도 분류한다. 이 표들은 DB 트리거가 막으므로 이 분류는 거부 소음을 줄이는 용도다.
 - 백필과 메타데이터 재작성(`packs backfill-pack-id`, `scripts/backfill_*`, `migrate_pack_ownership`)은 판본 소유 id를 건너뛰고 수를 보고한다. 보호 행의 `pack_id` 밖 키 변경은 트리거가 거부하기 때문이다. `packs backfill-pack-id`의 수는 출력의 `version_owned_skipped`다(#686).
 - 정리와 복구 도구(`cleanup_*`, `repair_*`, `recover_*`, `source-fts-orphans`)는 판본 소유 행을 지우지 않는다. 사건 기록의 잡음을 치우려면 `retract`를 쓴다. 이력은 남는다.
-- 색인 재구축(`reindex-bm25`, `bm25-index backfill`, `drop`, `rebuild`)은 파생 색인이므로 보호 원천에서 다시 만든다(#807 모델 8.1절).
+- 색인 재구축(`bm25-index backfill`, `drop`, `rebuild`)은 파생 색인이므로 보호 원천에서 다시 만든다(#807 모델 8.1절).
 - 판본 표를 모르는 이관과 병합 도구(`merge_sqlite_stores`, `migrate_sqlite_to_pg`, `migrate_graph_identity`)는 판본 표가 있는 저장소에서 시작 전에 거부한다(`version_migration_unsupported`). 판본 표를 옮기는 방법은 #811이 정한다. 지금 이 세 도구는 단일 SQLite 파일을 열기 전에 거부한다(`reject_single_root`, `reject_unmanaged_single_file`, 병합 원본의 단일 스키마 거부, 공유 연결 없는 그래프 저장소의 비가용). 판본 표는 단일 SQLite에만 생기므로(S-09) 판본 표가 있는 저장소에는 닿지 않는다. 단일 SQLite를 받는 이관 도구를 더할 때 `version_migration_unsupported` 검사를 함께 넣는다.
 
 ## 11. 팩 삭제, 이동, fork

@@ -569,8 +569,8 @@ class SQLStore:
         """
         from sqlalchemy import event
 
-        # 엔진 생성 때의 절대 경로로 고정해, 뒤의 chdir이 있어도 검사 대상이 엔진이 여는 파일과 같게 한다.
-        db_path = os.path.abspath(self._refusal_db_path) if self._refusal_db_path else None
+        # 생성자가 절대 경로로 고정했다. 뒤에 chdir이 있어도 검사 대상이 엔진이 여는 파일과 같다.
+        db_path = self._refusal_db_path
 
         def _recheck(dialect: Any, conn_rec: Any, cargs: Any, cparams: Any) -> None:
             from opencrab.stores import _single_file
