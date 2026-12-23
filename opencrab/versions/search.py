@@ -509,20 +509,6 @@ class SourceJudge:
         self.seal()
 
 
-@contextlib.contextmanager
-def leg_snapshot(conn: Any, scope: VersionScope) -> Iterator[Any]:
-    """연결에 트랜잭션이 없으면 읽기 스냅숏 하나를 열고 기록선을 확인한다. 끝나면 되돌린다."""
-    own = not conn.in_transaction
-    try:
-        if own:
-            conn.execute("BEGIN")
-        scope.check_epoch(conn)
-        yield conn
-    finally:
-        if own:
-            conn.rollback()
-
-
 def _unavailable(args: Mapping[str, Any]) -> None:
     if args:
         raise ReadError(read_tx.UNAVAILABLE, "time arguments need a store with version writes enabled")

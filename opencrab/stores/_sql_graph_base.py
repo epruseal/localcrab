@@ -3291,16 +3291,13 @@ class _SqlGraphStoreBase(abc.ABC):
         several statements. A deferred ``BEGIN`` makes them all read the
         state at the first read (WAL keeps that snapshot until the end).
         A connection that is already in a transaction keeps its own one.
-        Only SQLite adopters with a ``_conn`` call this."""
+        Only SQLite adopters with a ``_conn`` and ``_own_tx`` (``_SqliteConnMixin``) call this."""
         conn = self._conn
         if conn.in_transaction:
             yield
             return
-        conn.execute("BEGIN")
-        try:
+        with self._own_tx(conn):
             yield
-        finally:
-            conn.execute("ROLLBACK")
 
     def _node_keys_are_indexed(self) -> bool:
         """Conditions 1, 3 and 4 of ``_pack_index_reads_exact``: a SQLite table with
@@ -4773,9 +4770,8 @@ class _SqlGraphStoreBase(abc.ABC):
     def _version_rows(self, build: Any, version: Any) -> list[tuple]:
         """Run a ``search_nodes`` query in one read snapshot after the record
         line check (#810 13). A PostgreSQL store overrides this hook."""
-        from opencrab.versions.search import leg_snapshot
-
-        with leg_snapshot(self._conn, version):
+        with self._sqlite_read_snapshot():
+            version.check_epoch(self._conn)
             return self._fetch_all_json_safe(build)  # noqa: S608
 
     def export_edges(

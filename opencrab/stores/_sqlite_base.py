@@ -280,6 +280,9 @@ class _SqliteConnMixin:
         구조적이다: 블록 안에 두면 체크포인트 보조 로직이 던지는 어떤 예외든
         ``except BaseException`` 이 가로채 이미 성공한 commit 에 대해 잘못된
         rollback 을 시도하고, 호출자에게는 쓰기 자체가 실패한 것처럼 보인다.
+
+        ``immediate``나 ``exclusive``는 연결이 이미 트랜잭션 안이면 거부한다. 그 트랜잭션은 호출자의 것이므로
+        되돌리지 않는다(#1066).
         """
         shared = self._shared
         if shared is not None and not shared.in_unit_of_work:
@@ -306,16 +309,14 @@ class _SqliteConnMixin:
             return
         with self._lock:
             conn = self._conn
+            if immediate and exclusive:
+                raise ValueError("immediate and exclusive transactions are mutually exclusive")
+            if (immediate or exclusive) and conn.in_transaction:
+                raise RuntimeError("nested graph transaction is not allowed")
             try:
-                if immediate and exclusive:
-                    raise ValueError("immediate and exclusive transactions are mutually exclusive")
                 if immediate:
-                    if conn.in_transaction:
-                        raise RuntimeError("nested graph transaction is not allowed")
                     conn.execute("BEGIN IMMEDIATE")
                 elif exclusive:
-                    if conn.in_transaction:
-                        raise RuntimeError("nested graph transaction is not allowed")
                     conn.execute("BEGIN EXCLUSIVE")
                 yield conn
                 conn.commit()
@@ -329,6 +330,44 @@ class _SqliteConnMixin:
                     )
                 raise
             self._checkpoint_if_wal_large(conn)
+
+    @contextlib.contextmanager
+    def _own_tx(self, conn: Any, begin: str = "BEGIN") -> Iterator[None]:
+        """Run the block in a transaction that this method opens and always ends (#832).
+
+        An interrupt (progress handler) can stop ``BEGIN`` after it opened the transaction and
+        can stop ``COMMIT`` before it ended it. So both are inside the guard, and an error rolls
+        back. The first error goes to the caller. A transaction that the caller already holds
+        makes ``BEGIN`` fail and is left alone.
+        """
+        outer = conn.in_transaction
+        try:
+            conn.execute(begin)
+            yield
+            conn.commit()
+        except BaseException:
+            if not outer:
+                self._abort_tx(conn)
+            raise
+
+    def _abort_tx(self, conn: Any) -> None:
+        """Roll back. Drop the connection when that fails, so no later read joins the transaction."""
+        try:
+            conn.rollback()
+        except BaseException as exc:  # noqa: BLE001 -- the caller raises the first error
+            logger.warning("rollback failed: %s", type(exc).__name__)
+        try:
+            if not conn.in_transaction:
+                return  # An interrupted rollback can also end the transaction.
+        except sqlite3.ProgrammingError:
+            return  # ``close`` closed the connection. A closed store must not open a new one.
+        if self._private_db:
+            return  # The data exists only on this connection.
+        self._drop_stuck_conn(conn)
+
+    def _drop_stuck_conn(self, conn: Any) -> None:
+        """Hook: forget a connection of this store that keeps its transaction open."""
+        self._discard_conn(conn)
 
     def _exec(self, conn: sqlite3.Connection, sql: str) -> sqlite3.Cursor:
         """``conn.execute(sql)`` 의 얇은 위임.
