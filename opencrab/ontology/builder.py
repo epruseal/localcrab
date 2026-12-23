@@ -84,7 +84,7 @@ AUDIT_MISSING_NODE = "skipped (missing node)"
 # The pack loader records the load, not each row (#1197).
 AUDIT_PACK_LOAD = "skipped (pack load)"
 # 노드와 엣지의 등록부(ontology_nodes, ontology_edges)에는 쓰지 않는다(#635). 읽는 곳이 없고, 그래프와 어긋나면
-# 진단과 삭제를 방해했다. 표와 옛 행은 남고, 삭제가 옛 행을 함께 지운다. 응답의 모양을 지키려고 ``sql``은 남긴다.
+# 진단과 삭제를 방해했다. 표와 옛 행은 남는다. 응답의 모양을 지키려고 ``sql``은 남긴다.
 REGISTRY_NOT_WRITTEN = "skipped (registry not written)"
 # 같은 팩의 원문이 그 id의 벡터 칸을 쓴다(#529, #1165). 노드의 글로 바꾸지 않는다.
 VECTOR_OF_SOURCE = "skipped (the source with this id owns the vector)"
@@ -1412,7 +1412,7 @@ def store_write_failures(stores: dict[str, Any]) -> list[str]:
     write did NOT actually happen: ``"error: ..."`` (store threw) or
     ``"no match"`` / ``"no match (missing node: ...)"`` (edge endpoint
     missing, or the graph upsert matched nothing). ``"unavailable"`` and
-    ``"skipped (...)"`` on the optional stores (docs/sql/vector) are NOT
+    ``"skipped (...)"`` on the optional stores (docs/vector) are NOT
     failures — those are expected when a store isn't configured or was
     deliberately skipped after a sibling failure.
 
@@ -1552,7 +1552,7 @@ def graph_write_failed(stores: dict[str, Any]) -> bool:
     "graph")`` — see that function's docstring for the fail-closed
     contract this relies on.
 
-    Optional-store status (docs/sql/vector) is irrelevant here on purpose —
+    Optional-store status (docs/vector) is irrelevant here on purpose —
     an optional-store-only failure still means the write landed (the entity
     exists and is queryable), matching the same "graph failed = hard
     failure, optional-store-only failed = partial success" split

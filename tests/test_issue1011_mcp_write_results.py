@@ -193,16 +193,19 @@ def test_one_store_confirms_a_committed_node(five, monkeypatch, only):
     assert five.has_text(SID) == {"graph", only}
 
 
-def test_a_committed_node_that_no_store_confirms_is_not_ingested(five, monkeypatch):
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_committed_node_that_no_store_confirms_is_not_ingested(five, monkeypatch, route):
     """The known limit: every status is an error. The same request then confirms the node."""
+    five.prepare(route)
     with monkeypatch.context() as patch:
         patch.setattr(five.graph, "upsert_node", _raise_for_text_unit(five, commit=True))
         patch.setattr(five.docs, "upsert_node_doc", _raise)
         patch.setattr(five.vec, "upsert_texts", _raise)
-        body = five.ingest("direct")
+        body = five.ingest(route)
     assert body["text_ingested"] is False and body["retryable"] is True, body
-    assert five.has_text(SID) == {"graph"}
-    body = five.ingest("direct")
+    assert five.has_text(_node_id(route)) == {"graph"}
+    five.billing.on_ingest.assert_not_called()
+    body = five.ingest(route)
     assert body["status"] == "ok" and body["text_ingested"] is True, body
 
 

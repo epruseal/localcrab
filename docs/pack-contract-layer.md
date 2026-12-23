@@ -259,7 +259,7 @@ callable 벡터 metadata 훅은 증분 진입에서 거부한다. 직접 청크�
   성공했음을 전제**로 한다. doc 쓰기가 계속 실패하면 그래프 properties 가 수렴해도
   `doc_row_missing` 검사가 매 런 chg 를 만드는데, 그것은 doc 행 회수 축의 증상이지
   properties 드리프트의 재발이 아니다(그 축은 `test_pack_load_r12_selfheal_gates.py`).
-  등록부·벡터 쓰기 실패도 같은 이유로 이 문장의 대상이 아니다. "전체 적재 상태가 한 런에
+  벡터 쓰기 실패도 같은 이유로 이 문장의 대상이 아니다. "전체 적재 상태가 한 런에
   수렴한다"로 읽으면 안 된다.
 
   그 재발은 관측 가능하다(#301). `load_nodes_incremental` 이 `doc_row_missing` 발동
@@ -360,7 +360,7 @@ SQLite 파일이나 그 수명 잠금이 바뀌었으면 동일성 검사의 예
 의미 검색에서 없어진다.
 
 - `OntologyBuilder.add_node`가 임베딩하기 전에 `docs.get_source(node_id)`를 한 번 읽는다. 같은 팩의 원문이 있으면
-  그래프, 노드 문서와 등록부만 쓴다. 영수증의 `stores["vector"]`는
+  그래프와 노드 문서만 쓴다. 영수증의 `stores["vector"]`는
   `skipped (the source with this id owns the vector)`이고 실패가 아니다. MCP, REST, `pack_ingest`, 하네스 승격,
   주장의 상태 변경과 전량 적재가 모두 이 길을 쓴다. 노드의 이름과 속성은 키워드 검색이 찾는다.
 - 원문을 읽지 못하면 벡터만 쓰지 않고 `stores["vector"]`에 `error: <형 이름>`을 적는다. 같은 노드를 다시 보내면 된다.
@@ -1249,9 +1249,10 @@ opencrab packs audit --all --file <백업 세트>/single.db
 `ontology_nodes`와 `ontology_edges`는 노드와 엣지의 id를 그래프와 따로 적던 표다. 질의와 인가는 이 표를 읽지 않았고, 그래프와 어긋난 행은 진단과 수리의 대상이 되고 팩 삭제를 멈추게 했다. 이제 어떤 쓰기도 이 표에 행을 더하지 않는다. 팩의 등록 행(`packs`)은 그대로다.
 
 - 표와 앞 판이 쓴 행은 남는다. 앞 판으로 되돌려도 동작한다. 그 사이에 쓴 노드는 앞 판의 진단에서 `registry_missing` 경고로 나온다.
-- 팩 삭제는 그 팩의 남은 행을 함께 지운다. 형이 그래프와 달라도 지운다. 증분 적재는 노드가 떠난 공간의 행을 지운다.
+- 단일 SQLite와 판본을 설치한 PostgreSQL의 팩 삭제는 그 팩의 남은 행을 함께 지운다. 형이 그래프와 달라도 지운다. 다섯 파일과 그 밖의 PostgreSQL에서는 전과 같이 남는다. 증분 적재는 노드가 떠난 공간의 행을 지운다.
 - 진단의 `registry_missing`과 `registry_type_differs`는 없어졌다. `packs repair-rows`도 이 표를 보지 않고 쓰지 않는다.
-- 쓰기의 답에서 `stores.sql`은 늘 `skipped (registry not written)`이다. 실패가 아니다.
+- 쓰기의 답에 `stores.sql`이 있으면 값은 `skipped (registry not written)` 하나다. 실패가 아니다. 그래프 노드를 만들지 않은 원문의 답에는 전과 같이 이 키가 없다.
+- PostgreSQL에서 256자를 넘는 id의 노드와 엣지도 저장에 성공한다. 전에는 이 표의 열 길이 때문에 실패로 답했다. fork가 만드는 id의 상한(256자)은 그대로다.
 
 재현: `pytest tests/test_issue635_registry_not_written.py -q`.
 
@@ -1594,7 +1595,7 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 
 `opencrab packs backfill-pack-id`는 `pack_id`가 없는 그래프 노드와 엣지에 팩을 준다. 팩은 행의 경로(`/packs/<팩>/`)에서 추론하고, 추론하지 못한 행은 `--assume-pack-id`의 팩을 받는다. 옛 별칭 `pack` 키는 지운다. 기본은 dry-run이다.
 
-이 명령은 그래프만 쓴다. 같은 id의 문서, 벡터와 등록부는 이어서 맞춘다.
+이 명령은 그래프만 쓴다. 같은 id의 문서와 벡터는 이어서 맞춘다.
 
 1. `opencrab packs backfill-pack-id`로 계획을 보고, `--apply`로 적용한다.
 2. `opencrab packs audit --all`로 남은 불일치를 본다.
@@ -1622,7 +1623,7 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 
 ## 어긋난 행의 수리 (#951, #305)
 
-`opencrab packs repair-rows`는 `packs audit`이 찾은 노드 행을 고친다. 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다. id 하나의 그래프, 문서, 색인, 등록부와 벡터를 한 트랜잭션에서 바꿀 수 있는 배치이기 때문이다. 다른 배치는 `unsupported_backend`(종료 코드 2)다.
+`opencrab packs repair-rows`는 `packs audit`이 찾은 노드 행을 고친다. 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다. id 하나의 그래프, 문서, 색인과 벡터를 한 트랜잭션에서 바꿀 수 있는 배치이기 때문이다. 다른 배치는 `unsupported_backend`(종료 코드 2)다.
 
 ```bash
 opencrab packs repair-rows --all                                # 계획. 팩 하나는 PACK_ID를 준다
@@ -1650,7 +1651,7 @@ opencrab packs audit --all                                      # 수리 뒤 확
 
 | `basis` | 뜻 |
 |---|---|
-| `graph_and_document` | 그래프와 모든 문서의 팩이 같다. 벡터만 어긋났다 |
+| `graph_and_document` | 그래프와 모든 문서의 팩이 같다. 문서의 형이나 공간, 또는 벡터가 어긋났다 |
 | `graph` | 문서가 없고 벡터가 다른 팩을 가리키지 않는다 |
 | `document` | 그래프에 없고, 원문과 벡터가 문서와 다른 팩을 가리키지 않는다 |
 | `source` | 그래프와 문서가 없고 원문만 있다 |

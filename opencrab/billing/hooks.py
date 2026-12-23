@@ -25,7 +25,7 @@ system of record (opencrab/ontology/builder.py's module docstring), so a
 call whose write failed there is not billed even though add_node/add_edge
 raise no exception for a per-store failure (see
 `opencrab.ontology.builder.store_write_failures`/`graph_write_failed`).
-Optional-store-only failures (docs/sql/vector) still bill — the entity
+Optional-store-only failures (docs/vector) still bill — the entity
 exists and is queryable, matching pack_create's own "graph failed = hard
 error, optional-store-only failed = partial success" split.
 

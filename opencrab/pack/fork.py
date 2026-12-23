@@ -177,12 +177,12 @@ _DEFAULT_SLUG_SUFFIX = "-fork"
 
 
 def _leg_ok(status: Any) -> bool:
-    """The shared positive-check primitive for graph/docs/sql legs.
+    """The shared positive-check primitive for the graph and docs legs.
 
     Mirrors ``opencrab.ontology.builder``'s own internal
     ``store_write_succeeded``/``_is_ok`` reading: exactly ``"ok"`` or a
     string that starts with ``"ok ("`` (the decorated ``"ok (id=...)"``
-    shape docs/sql legs use). Anything else -- ``"unavailable"``,
+    shape the docs leg uses). Anything else -- ``"unavailable"``,
     ``"error: ..."``, ``"no match"``, a raised exception's message, a
     backend's brand-new status string this module has never seen -- is NOT
     success. Not a member of a curated failure list; a member of exactly one

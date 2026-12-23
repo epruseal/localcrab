@@ -4202,7 +4202,8 @@ def test_builder_edge_audit_failure_does_not_rollback_required_writes(stores, mo
         sql.close()
 
 
-def test_builder_edge_lost_transaction_rolls_back_graph(stores, monkeypatch):
+@pytest.mark.parametrize("failure", ["graph raises after its write", "audit loses the transaction"])
+def test_builder_edge_failure_rolls_back_graph(stores, monkeypatch, failure):
     from opencrab.auth import Principal, create_user, principal_scope
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.pack.ownership import create_pack
@@ -4221,7 +4222,15 @@ def test_builder_edge_lost_transaction_rolls_back_graph(stores, monkeypatch):
                 with shared.joined_tx() as conn:
                     conn.rollback()
                     raise RuntimeError("the audit write ended the transaction")
-            monkeypatch.setattr(docs, "log_event", lose)
+            upsert_edge = graph.upsert_edge
+
+            def write_and_raise(*args, **kwargs):
+                upsert_edge(*args, **kwargs)
+                raise RuntimeError("after the write")
+            if failure.startswith("audit"):
+                monkeypatch.setattr(docs, "log_event", lose)
+            else:
+                monkeypatch.setattr(graph, "upsert_edge", write_and_raise)
             receipt = builder.add_edge("resource", "n1", "cites", "resource", "n2", pack_id="p")
         assert receipt["stores"]["graph"].startswith("error:")
         with sqlite3.connect(path) as conn:

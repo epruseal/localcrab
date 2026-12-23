@@ -1,4 +1,4 @@
-"""팩 정합성 진단(#237 1단계): 그래프, 노드 문서, 원문, 등록부, 벡터를 읽기 전용으로 대조한다.
+"""팩 정합성 진단(#237 1단계): 그래프, 노드 문서, 원문, 벡터를 읽기 전용으로 대조한다.
 
 ``opencrab packs audit``의 본체다. 저장소 객체를 만들지 않고 SQLite 파일을 ``mode=ro``로 연다. 저장소
 factory는 표와 색인을 만들 수 있기 때문이다. ``write.lock``을 잡지 않는다. 단일 SQLite는 연결 하나의 읽기
@@ -338,7 +338,6 @@ class _Store:
         self.sources = _Table(docs, "doc_sources", "source_id", "metadata", json_values)
         self.tables = (self.nodes, self.edges, self.docs, self.sources)
         self.json_values = json_values
-        self.sql = sql
         self.vectors = vectors
         self.doc_spaces = _spaces(docs, "doc_nodes")
         self._source_tag = SQLITE.json_get_safe("metadata", "source")

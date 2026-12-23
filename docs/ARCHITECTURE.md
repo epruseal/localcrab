@@ -1348,7 +1348,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 `POST /api/nodes`와 `POST /api/edges`는 그래프가 확인한 쓰기만 200으로 알리고 사용량으로
 기록한다. 필수 저장소는 그래프 하나다(#163). 선택 저장소만 실패하고 그래프에 남은 쓰기는 200이며
-`stores`가 그 상태를 알린다. `stores.sql`은 늘 `skipped (registry not written)`이다(#635). 단일 SQLite 파일에서는 노드의 docs, vector
+`stores`가 그 상태를 알린다. `stores.sql`의 값은 `skipped (registry not written)` 하나다(#635). 단일 SQLite 파일에서는 노드의 docs, vector
 실패가 그래프 쓰기까지 되돌리므로 실패다. SQLite가 트랜잭션 전체를 되돌린 감사 실패도 같다(#822).
 다섯 파일 배치와 PostgreSQL의 REST는 저장소마다 커밋하므로 이 되돌림이 없다. MCP 도구의 판정과
 같다(`docs/mcp-protocol-compat.md`, #925).

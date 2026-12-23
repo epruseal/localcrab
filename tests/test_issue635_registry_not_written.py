@@ -75,6 +75,18 @@ def test_a_tool_write_says_so_and_names_the_pack_in_the_audit_row(load):  # noqa
     assert _counts(env) == before
 
 
+def test_an_id_longer_than_the_registry_column_is_a_success(load):  # noqa: F811
+    """PostgreSQL의 등록부 열은 256자다. 전에는 그래프가 받은 노드를 실패로 답했다."""
+    env, name = load.env, "n" * 257
+    with principal_scope(env.principal):
+        nodes = [env.builder.add_node("resource", "Document", key, {"title": "long"}, pack_id=PACK)
+                 for key in (name, "short")]
+        edge = env.builder.add_edge("resource", name, "cites", "resource", "short", pack_id=PACK)
+    assert [load_write_failures(made, "node") for made in nodes] == [[], []]
+    assert load_write_failures(edge, "edge") == []
+    assert env.graph.get_edge("Document", name, "cites", "Document", "short") is not None
+
+
 def test_a_source_write_says_so(load):  # noqa: F811
     from opencrab.ontology.query import HybridQuery
 
