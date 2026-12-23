@@ -385,6 +385,22 @@ def test_a_failing_leg_fails_the_run(world, monkeypatch, capsys, leg, store, met
     assert json.loads((world.tmp / "run.json").read_text())["meta"]["complete"] is False
 
 
+def test_one_failed_question_does_not_mark_the_next_one(world, monkeypatch, capsys):
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+
+    _prepare(world)
+    search = LocalSQLDocStore.keyword_search
+
+    def fail_once(self, query, *args, **kwargs):
+        if query == "node one":
+            raise RuntimeError
+        return search(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSQLDocStore, "keyword_search", fail_once)
+    assert qe.main(_args(world, "run", "run.json")) == 1
+    assert capsys.readouterr().err.strip() == "ERROR incomplete_run: node leg_error_fts"
+
+
 def test_a_leg_that_was_not_called_or_not_ready_fails_the_run(world, monkeypatch, capsys):
     from opencrab.ontology.query import HybridQuery
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
