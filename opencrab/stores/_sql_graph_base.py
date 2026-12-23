@@ -696,6 +696,11 @@ class _SqlGraphStoreBase(abc.ABC):
         adapter from silently skipping a phase when a new writer is added.
         """
 
+    def ensure_constraints(self) -> None:
+        """Check that the store accepts writes. The schema has the constraints, so this makes nothing."""
+        # No caller is in this repository. Load scripts outside it call this name (#1199).
+        self._require_write_available()
+
     # ------------------------------------------------------------------
     # Node operations
     # ------------------------------------------------------------------
