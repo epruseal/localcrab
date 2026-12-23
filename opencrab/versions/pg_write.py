@@ -68,7 +68,7 @@ def stores_for_call(graph: Any, docs: Any, vec: Any, sql: Any) -> write._Stores:
         raise write._unavailable('stores use different units of work') from exc
     if unit is not None and (unit.active or unit.engine is not graph._engine):
         raise write._unavailable('version writes need a separate transaction')
-    shared = unit or PgUnitOfWork(graph._engine)
+    shared = unit or PgUnitOfWork(graph._engine, schema=graph._schema)
     bound = write._Stores(*(copy.copy(s) for s in stores))
     for store in (bound.graph, bound.docs, bound.vec, bound.sql):
         store._pg_uow = shared
@@ -122,11 +122,8 @@ def transaction(stores: write._Stores, *, preview: bool = False) -> Iterator[Sta
     unit = stores.sql._pg_uow
     if unit.active:
         raise write._unavailable('version writes need a separate transaction')
-    with unit.unit_of_work() as conn:
-        if preview:
-            conn.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-        else:
-            conn.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+    with unit.unit_of_work(isolation='REPEATABLE READ' if preview else 'READ COMMITTED',
+                           read_only=preview) as conn:
         require_layout(conn, stores)
         yield Statements(conn)
 
