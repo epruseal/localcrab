@@ -1,4 +1,5 @@
-# uv.lock에 고정한 판으로 .venv를 만들고 PATH 앞에 둔다(이슈 #855). 새 판이 나와도 PR CI의 결과가 바뀌지 않는다.
+# uv.lock에 고정한 판으로 .venv를 만들고 PATH 앞에 둔다(이슈 #855). 의존성의 새 판이 나와도 PR CI의 결과가
+# 바뀌지 않는다. 설치 도구(uv, 빌드에 쓰는 setuptools)는 고정하지 않는다.
 # 잠금 밖 설치는 agent-plugin.yml의 wheel-install이 시험한다. 갱신 절차는 docs/gate-recipes.md 1절에 있다.
 name: Locked environment
 description: Install the project and the given extras from uv.lock into .venv
