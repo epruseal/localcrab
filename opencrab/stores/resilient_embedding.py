@@ -49,6 +49,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 from opencrab.stores._embedding_utils import l2_normalize
@@ -96,6 +97,80 @@ def _record_backend(from_fallback: bool) -> None:
     trace = getattr(_trace_local, "current", None)
     if trace is not None:
         trace.last_from_fallback = from_fallback
+
+
+# ── 원격과 폴백의 사용 집계 (#89) ─────────────────────────────────────────
+class EmbeddingUsage:
+    """임베딩 호출을 원격과 폴백이 각각 몇 번 처리하고 몇 번 실패했는지 센 집계.
+
+    한 번은 체인이 배치 하나를 엔드포인트에 맡긴 것이다. 문장 수, 창 수나 HTTP 요청 수가 아니다. 한 배치에서
+    원격 둘이 실패하고 폴백이 처리하면 원격 실패 2, 폴백 처리 1 이다. 건너뛴 원격은
+    세지 않는다. 시각 읽기, 증가와 상태 전환을 한 락 안에서 하므로 여러 스레드가 함께
+    적어도 수가 빠지지 않고, ``snapshot()`` 의 값은 모두 같은 시점의 것이다.
+    """
+
+    def __init__(self, now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+        self._lock = threading.Lock()
+        self._now = now
+        self._counting_since = now()
+        self._primary_calls = 0
+        self._primary_failures = 0
+        self._fallback_calls = 0
+        self._fallback_failures = 0
+        self._last_primary_at: datetime | None = None
+        self._last_primary_failure_at: datetime | None = None
+        self._last_fallback_at: datetime | None = None
+        self._fallback_since: datetime | None = None
+
+    def primary_succeeded(self) -> None:
+        with self._lock:
+            self._primary_calls += 1
+            self._last_primary_at = self._now()
+            self._fallback_since = None
+
+    def primary_failed(self) -> None:
+        with self._lock:
+            self._primary_failures += 1
+            self._last_primary_failure_at = self._now()
+
+    def fallback_succeeded(self) -> None:
+        with self._lock:
+            self._fallback_calls += 1
+            self._last_fallback_at = self._now()
+            if self._fallback_since is None:
+                self._fallback_since = self._last_fallback_at
+
+    def fallback_failed(self) -> None:
+        with self._lock:
+            self._fallback_failures += 1
+
+    def snapshot(self) -> dict[str, int | str | None]:
+        """운영자에게 보이는 값. 시각은 UTC ISO 8601 이고, 없으면 None 이다.
+
+        ``fallback_since`` 는 원격이 마지막으로 처리한 뒤 폴백이 처음 처리한 시각이다.
+        처리가 끝난 순서로 정한다. 원격 장애가 시작한 시각이 아니다. 주소, 모델 이름과
+        예외 문장은 싣지 않는다."""
+
+        def text(at: datetime | None) -> str | None:
+            return None if at is None else at.isoformat(timespec="seconds")
+
+        with self._lock:
+            return {
+                "counting_since": text(self._counting_since),
+                "primary_calls": self._primary_calls,
+                "primary_failures": self._primary_failures,
+                "fallback_calls": self._fallback_calls,
+                "fallback_failures": self._fallback_failures,
+                "last_primary_at": text(self._last_primary_at),
+                "last_primary_failure_at": text(self._last_primary_failure_at),
+                "last_fallback_at": text(self._last_fallback_at),
+                "fallback_since": text(self._fallback_since),
+            }
+
+
+# 이 프로세스의 모든 체인이 함께 적는 집계. 서버는 ``GET /status`` 로, ``opencrab ingest`` 는
+# 끝 요약으로 보인다. 프로세스를 다시 시작하면 0 이 된다.
+PROCESS_USAGE = EmbeddingUsage()
 
 
 def _label(index: int) -> str:
@@ -205,10 +280,10 @@ class ResilientEmbeddingFunction:
         self._state_lock = threading.Lock()
         # 폴백 사용 횟수. 폴백은 설계상 정상 동작이지만 CPU 라 10배 이상 느리다.
         # 2026-08-04 적재에서 primary 가 통째로 오배선돼 전량이 이 경로로 갔는데,
-        # WARNING 154줄 외에 집계가 없어 43분이 지나서야 발견됐다. 호출부가
-        # 종료 요약에 쓸 수 있도록 카운터를 노출한다.
-        self._fallback_calls = 0
-        self._primary_calls = 0
+        # WARNING 154줄 외에 집계가 없어 43분이 지나서야 발견됐다. 이 인스턴스의
+        # 집계와 프로세스 집계에 함께 적는다(#89).
+        self._usage = EmbeddingUsage()
+        self._usages = (self._usage, PROCESS_USAGE)
 
     def _embed_chain(self, input: list[str]) -> tuple[list[list[float]], bool]:
         """시도 대상 primary 를 순서대로 시도 → 전부 실패/건너뜀 시 fallback.
@@ -253,9 +328,12 @@ class ResilientEmbeddingFunction:
                     _label(i),
                     _failure_summary(exc),
                 )
+                for usage in self._usages:
+                    usage.primary_failed()
                 self._mark_unhealthy(i)
                 continue
-            self._primary_calls += 1
+            for usage in self._usages:
+                usage.primary_succeeded()
             with self._state_lock:
                 self._failures[i] = 0
                 self._unhealthy_until[i] = 0.0
@@ -267,7 +345,6 @@ class ResilientEmbeddingFunction:
             self._resume = 0 if first_skipped is None else first_skipped
 
         # 모든 primary 가 unhealthy 이거나 실패 → fallback 경로
-        self._fallback_calls += 1
         if first_skipped is not None:
             logger.info(
                 "임베딩 폴백: 로컬 GGUF (시도 예산 %.0fs 소진, 재시도 대상 primary 미시도)",
@@ -275,17 +352,25 @@ class ResilientEmbeddingFunction:
             )
         else:
             logger.info("임베딩 폴백: 로컬 GGUF (모든 primary 장애 또는 unhealthy)")
-        return self._fallback(input), True
+        try:
+            out = self._fallback(input)
+        except Exception:
+            for usage in self._usages:
+                usage.fallback_failed()
+            raise
+        for usage in self._usages:
+            usage.fallback_succeeded()
+        return out, True
 
     @property
     def fallback_calls(self) -> int:
         """폴백(로컬 GGUF, CPU)으로 처리한 배치 수."""
-        return self._fallback_calls
+        return int(self._usage.snapshot()["fallback_calls"] or 0)
 
     @property
     def primary_calls(self) -> int:
         """primary(원격 GPU)로 처리한 배치 수."""
-        return self._primary_calls
+        return int(self._usage.snapshot()["primary_calls"] or 0)
 
     def __call__(self, input: list[str]) -> list[list[float]]:
         """healthy 한 primary 를 순서대로 시도 → 전부 실패/unhealthy 시 fallback.
