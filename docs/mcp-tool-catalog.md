@@ -234,10 +234,23 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 
 `ontology_add_edge`, `pack_ingest`, `harness_promotion_apply`는 엣지에 적은 공간이 끝점 노드의 실제 공간과 다르면 저장하지 않고 실제 공간을 알린다.
 
+## 엣지의 최대 개수 (#1093)
+
+유형 스키마가 어떤 관계의 최대 개수를 선언하고 새 엣지가 그것을 넘으면 선언의 `severity`를 따른다. 지금 배포하는 스키마에는 최대 개수가 없다.
+
+| `severity` | 답 |
+|---|---|
+| `reject` | 저장하지 않는다. `ontology_add_edge`는 `error`, `pack_ingest`는 `edge_errors`(`reject_codes`는 `grammar_rejected`), `harness_promotion_apply`는 `errors`에 이유가 있다. REST는 422다 |
+| `warn` | 저장하고 `warnings`에 이유를 싣는다. `harness_promotion_apply`는 그 엣지의 `edge_receipts`에 싣는다. 경고가 없으면 `warnings`도 없다 |
+
+이미 있는 엣지를 다시 쓰는 것은 세지 않는다. 선언의 모양과 최소 개수는 [적재 계약](./pack-contract-layer.md#관계의-요구-1093)에 있다.
+
 ## 스키마 팩 (#1088)
 
 `schema_pack_install`로 설치한 팩의 노드 유형은 팩이 선언한 공간에서 문법의 유형처럼 쓴다. 설치한 유형이 있을 때만 `ontology_manifest`에
 `installed_types`(유형마다 공간, 팩, 필수 속성)가 나온다. 도구 설명과 `opencrab extract`의 프롬프트에는 문법의 유형만 있다. 설치와 제거는 떠 있는 다른 프로세스에도 바로 적용된다.
+
+매니페스트의 `type_specs`에는 `space`, `required`, `optional`, `relations`(관계의 요구, #1093)만 적는다. 모르는 키, 문법에 없는 관계나 공간, `types`에 없는 유형이 있으면 아무것도 설치하지 않고 `error`에 이유를 싣는다. 이미 설치한 파일의 틀린 요구는 로그에 경고하고 그 요구만 건너뛴다.
 
 | 결과의 자리 | 뜻 |
 |---|---|
@@ -285,7 +298,8 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - REST `/api/query`는 같은 인자 다섯을 요청 본문의 선택 필드로, CLI `query`는 `--valid-at`,
   `--known-at`, `--known-seq`, `--epoch`, `--valid-window`로 받는다(시간 인자는 #868). 세 입구는
   같은 해석 함수를 불러 같은 좌표에서 같은 판본을 고른다. 오류는 같은 이름이다. REST는 400 응답의 `detail`에 싣는다.
-  `read_scope_changed`만 503이다. 질의가 도는 동안 읽을 수 있는 팩이 거듭 빠졌다는 뜻이고, 다시 보내면 된다(#826).
+  `read_scope_changed`와 `search_failed`는 503이다. 앞의 것은 질의가 도는 동안 읽을 수 있는 팩이 거듭 빠졌다는 뜻이고(#826),
+  뒤의 것은 실행한 검색이 모두 실패했다는 뜻이다(#1128). 둘 다 나중에 다시 보내면 된다.
   CLI는 종료 코드 1로 끝난다. `--json-envelope`나 `--json-output`을 주면 오류를 표준 출력
   JSON으로 내고, 주지 않으면 오류 이름과 설명을 한 줄로 낸다. `--known-seq`가 정수가
   아니어도 사용법 오류가 아니라 `invalid_known_seq`다.

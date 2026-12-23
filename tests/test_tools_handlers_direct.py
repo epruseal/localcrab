@@ -1782,7 +1782,7 @@ class TestHarnessPromotionApply:
             mock_ctx.return_value = _base_ctx(builder=builder, billing=billing, sql=sql)
             with principal_scope(Principal(user_id="u1", is_local=True, disabled=False)):
                 harness_promotion_apply(_VALID_PACKAGE, dry_run=False)
-        billing.on_harness_apply.assert_called_once_with("default", "u1", "pkg-1", 1)
+        billing.on_harness_apply.assert_called_once_with("default", "u1", "pkg-1", 1, 0)
 
     def test_normal_pack_id_reaches_every_node_and_edge_write(self):
         """Issue #119: subject_id reached on_harness_apply (billing) but never
@@ -1960,7 +1960,7 @@ class TestHarnessPromotionApply:
             )
             result = harness_promotion_apply(package, dry_run=False)
         assert len(result["node_receipts"]) == 2
-        billing.on_harness_apply.assert_called_once_with("default", "test-user", "pkg-1", 1)
+        billing.on_harness_apply.assert_called_once_with("default", "test-user", "pkg-1", 1, 0)
 
     def test_error_apply_node_and_edge_write_failures_recorded(self):
         """Real (non-dry-run) write failures for both nodes and edges are

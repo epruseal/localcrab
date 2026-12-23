@@ -26,7 +26,6 @@ dependencies = [
     "rich>=13.0",
     "pydantic>=2.0",
     "pydantic-settings>=2.0",
-    "python-dotenv>=1.0",
     # 스키마 팩(opencrab/schemas)이 YAML 파일을 읽는다.
     "pyyaml>=6.0",
     "sqlite-vec>=0.1.9",
@@ -86,6 +85,8 @@ dev = [
     "mypy>=1.10",
     # packaging/agent-plugin 검증기(canonical_validate)의 직접 의존 (#246).
     "jsonschema>=4",
+    # WebSocket 처리기가 없으면 uvicorn이 핸드셰이크를 하지 않아 #609의 결함이 시험에서 나타나지 않는다.
+    "websockets>=13",
 ]
 # EMBEDDING_BACKEND=openai 의 로컬 GGUF 폴백(LlamaCppEmbeddingFunction)에 필요.
 # 기본 dependencies 에는 넣지 않음 — OpenAI 호환 서버가 항상 떠 있는 환경에서는
@@ -132,8 +133,6 @@ select = ["E", "F", "I", "N", "W", "UP"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
-# Imports after load_dotenv()/sys.path.insert() — intentional load-order dependency.
-"apps/api/main.py" = ["E402"]
 # Math/QA-notation matrix-style variable names (N, M, C, K) — deliberate, not identifiers to rename.
 "tests/test_store_concurrency.py" = ["N806"]
 # pytest fixture re-export (`live` imported from tests/test_pack_load, then injected as a

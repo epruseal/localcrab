@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.observability.search_trace import decision, observed, span
+from opencrab.ontology.leg_failure import BM25_FAILED, PROBE_FAILED_PREFIX, LegFailedError
 from opencrab.ontology.text_cues import without_particles, words_and_names
 from opencrab.pack.ownership import registry_title
 
@@ -549,7 +550,8 @@ def _choose_by_content_with_warnings(
     관측용으로 알리는 목록이다(§7 항목9, 선택 결과 자체에는 영향 없음).
     셋째 값은 BM25 탐침이 낸 경고다. ``BM25 coverage`` 접두 경고는 색인이 불완전하다는
     뜻이고(#541), ``BM25 latency over budget`` 접두 경고는 탐침이 예산을 넘었다는
-    뜻이다(#569). 호출자는 두 종류를 가려 응답에 남긴다.
+    뜻이다(#569). ``PROBE_FAILED_PREFIX`` 경고는 탐침이 실행하다 실패했다는 뜻이고 어느 단계인지와
+    수만 적는다(#1128). 호출자는 세 종류를 가려 응답에 남긴다.
 
     ``version``(#810 HS1, 6.6절)은 호출에서 한 번 해석한 좌표다. 모든 탐침과 팩별 대체 루프가
     같은 좌표를 받는다. 그래서 만료 판본만 맞는 팩이 탐침 점수로 선택되지 않는다. ``None``이면 탐침
@@ -574,14 +576,20 @@ def _choose_by_content_with_warnings(
     # 않는 백엔드나 호출 실패(None)는 종전 팩별 루프로 돌아간다.
     fts_by_pack: dict[str, list[dict[str, Any]]] | None = None
     per_pack_fts = getattr(hybrid, "_fts_search_per_pack", None)
+    # #1128: 한꺼번에 찾는 길이 실행하다 실패하면 팩별 루프의 점수가 달라 고른 팩도 달라질 수 있다.
+    whole_failed: set[str] = set()
     if per_pack_fts is not None:
-        result = per_pack_fts(  # noqa: SLF001 (내부 프로브 전용 호출)
-            question,
-            spaces,
-            PER_PACK_PROBE_LIMIT,
-            pack_ids=[p.pack_id for p in registry],
-            **vkw,
-        )
+        try:
+            result = per_pack_fts(  # noqa: SLF001 (내부 프로브 전용 호출)
+                question,
+                spaces,
+                PER_PACK_PROBE_LIMIT,
+                pack_ids=[p.pack_id for p in registry],
+                **vkw,
+            )
+        except LegFailedError:
+            result = None
+            whole_failed.add("FTS")
         if isinstance(result, dict):
             fts_by_pack = result
     # #411: BM25 도 같은 방식이다. 팩마다 _bm25_search 를 부르면 호출마다
@@ -603,7 +611,9 @@ def _choose_by_content_with_warnings(
             if isinstance(result_w[0], dict):
                 bm25_by_pack = result_w[0]
             if isinstance(result_w[1], list):
-                probe_warnings = [w for w in result_w[1] if isinstance(w, str)]
+                probe_warnings = [w for w in result_w[1] if isinstance(w, str) and w != BM25_FAILED]
+                if BM25_FAILED in result_w[1]:
+                    whole_failed.add("BM25")
     elif per_pack_bm25 is not None:
         result = per_pack_bm25(  # noqa: SLF001 (내부 프로브 전용 호출)
             question,
@@ -616,25 +626,39 @@ def _choose_by_content_with_warnings(
             bm25_by_pack = result
     decision("selection.dispatch", "batch_bm25" if bm25_by_pack is not None else "fallback_bm25")
     decision("selection.dispatch", "batch_fts" if fts_by_pack is not None else "fallback_fts")
+    failed = {"BM25": 0, "FTS": 0}  # The packs that the loop could not search.
     for pid in (p.pack_id for p in registry):
         if bm25_by_pack is not None:
             bm25_hits = bm25_by_pack.get(pid, [])
         else:
             with span("selection.fallback_bm25"):
-                bm25_hits = hybrid._bm25_search(  # noqa: SLF001 — 내부 프로브 전용 호출
-                    question, spaces, PER_PACK_PROBE_LIMIT, pack_ids=[pid], **vkw
-                )
+                try:
+                    bm25_hits = hybrid._bm25_search(  # noqa: SLF001 — 내부 프로브 전용 호출
+                        question, spaces, PER_PACK_PROBE_LIMIT, pack_ids=[pid], **vkw
+                    )
+                except LegFailedError:
+                    bm25_hits = []
+                    failed["BM25"] += 1
         if fts_by_pack is not None:
             fts_hits = fts_by_pack.get(pid, [])
         else:
             with span("selection.fallback_fts"):
-                fts_hits = hybrid._fts_search(  # noqa: SLF001 (내부 프로브 전용 호출)
-                    question, spaces, PER_PACK_PROBE_LIMIT, pack_ids=[pid], **vkw
-                )
+                try:
+                    fts_hits = hybrid._fts_search(  # noqa: SLF001 (내부 프로브 전용 호출)
+                        question, spaces, PER_PACK_PROBE_LIMIT, pack_ids=[pid], **vkw
+                    )
+                except LegFailedError:
+                    fts_hits = []
+                    failed["FTS"] += 1
         if len(bm25_hits) >= PER_PACK_PROBE_LIMIT or len(fts_hits) >= PER_PACK_PROBE_LIMIT:
             truncated_packs.append(pid)
         _accumulate(question, pid, bm25_hits, fts_hits, pack_hits, pack_hit_scores)
 
+    for leg, count in failed.items():
+        if count:
+            probe_warnings.append(f"{PROBE_FAILED_PREFIX}{leg} for {count} of {len(registry)} packs")
+        elif leg in whole_failed:
+            probe_warnings.append(f"{PROBE_FAILED_PREFIX}{leg} over all packs at once")
     if not pack_hits:
         return [], truncated_packs, probe_warnings
 

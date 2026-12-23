@@ -41,10 +41,9 @@ _CUT = "still running after the graceful timeout"
 _LIFETIME = "single.db.lifetime.lock"
 
 # ``python -m apps.api.main`` on the loopback address and the port of the harness (its last
-# argument). No ``.env`` file is read. The other arguments of ``uvicorn.run`` stay.
+# argument). The other arguments of ``uvicorn.run`` stay.
 _REST_ENTRY = ("-c", (
-    "import os, runpy, sys, dotenv, uvicorn; "
-    "dotenv.load_dotenv = lambda *a, **k: False; "
+    "import os, runpy, sys, uvicorn; "
     "os.environ['PORT'] = sys.argv[-1]; "
     "run = uvicorn.run; "
     "uvicorn.run = lambda app, **k: run(app, **{**k, 'host': '127.0.0.1'}); "

@@ -152,7 +152,7 @@ class MCPServer:
 
         try:
             request = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except ValueError as exc:  # JSONDecodeError, or an integer with too many digits
             logger.error("Parse error: %s", exc)
             return self._error_response(None, PARSE_ERROR, f"Parse error: {exc}")
         except RecursionError:
@@ -170,6 +170,11 @@ class MCPServer:
         or None for notifications (which must NOT be answered). Shared by the
         stdio loop (``_handle_raw``) and the HTTP transport (``http_app``).
         """
+        # #1051: valid JSON can be a scalar or an array. An array gets here from stdio,
+        # which has no batches, or as an item of an HTTP batch.
+        if not isinstance(request, dict):
+            return self._error_response(None, INVALID_REQUEST, "Invalid Request: the request must be a JSON object")
+
         # JSON-RPC notifications have no "id" field — must NOT be responded to
         is_notification = "id" not in request
         req_id = request.get("id")

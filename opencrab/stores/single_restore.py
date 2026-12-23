@@ -1,4 +1,4 @@
-"""단일 SQLite root를 백업 세트로 되돌리는 복원 명령(#671 B6).
+"""단일 SQLite root를 백업 세트로 되돌리거나 새 폴더에 만드는 복원 명령(#671 B6, #973).
 
 사용법: python -m opencrab.stores.single_restore SET_DIR [--apply]
 
@@ -19,6 +19,9 @@
   S9 잠금을 푼다
   S10 결속 검증(hold_single_file)
 
+데이터 폴더가 새 폴더이면 root를 만든다. 세트의 두 파일을 임시 폴더에서 검증하고 새 식별자를 준 뒤
+``_single_layout``의 순서로 놓는다. 끊기면 같은 명령을 다시 실행한다. S1~S10은 이미 있는 root의 순서다.
+
 옛 파일과 곁파일은 지우지 않고 ".restore-saved-<id>" 이름으로 남긴다. 서비스 정지와 fuser 확인은 운영 절차의
 몫이다. 코드는 factory 경유 열람자의 부재만 독점 수명 잠금으로 확인한다.
 
@@ -37,13 +40,14 @@ import shutil
 import sqlite3
 import sys
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
-from opencrab.locking import acquire_file_lock, release_file_lock, write_lock
+from opencrab.locking import acquire_file_lock, file_lock, release_file_lock, write_lock
+from opencrab.stores import _single_layout as layout
 from opencrab.stores.backup import MANIFEST_NAME, BackupError, _hash_file, verify_backup_set
 
 _SINGLE = "single.db"
@@ -90,22 +94,6 @@ def _print(message: str) -> None:
 
 def _immutable_uri(path: Path) -> str:
     return path.resolve().as_uri() + "?mode=ro&immutable=1"
-
-
-def _table_counts(path: Path) -> dict[str, int]:
-    """가상표를 뺀 일반 표의 행 수(그림자 표는 일반 표로 센다). 읽기 전용 immutable로 연다."""
-    conn = sqlite3.connect(_immutable_uri(path), uri=True)
-    try:
-        names = [
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
-                "AND sql NOT LIKE 'CREATE VIRTUAL%' ORDER BY name"
-            )
-        ]
-        return {name: conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in names}
-    finally:
-        conn.close()
 
 
 def _integrity_problem(path: Path) -> str | None:
@@ -158,10 +146,10 @@ def _check_binding(root: Path, set_single: Path) -> None:
         raise _RefusedError("세트 single.db에 원본 표가 없다. 표가 모두 있는 다른 세트를 쓴다: " + ", ".join(missing))
 
 
-def checked_set(
-    root: Path, set_dir: Path, *, trust_recorded_check: bool = False
+def _set_files(
+    set_dir: Path, *, trust_recorded_check: bool = False
 ) -> tuple[dict[str, Any], dict[str, tuple[Path, str]]]:
-    """``root``로 되돌릴 수 있는 온전한 세트인지 보고 매니페스트와 두 파일의 (경로, sha256)을 낸다. 쓰지 않는다."""
+    """세트를 검증하고 매니페스트와 두 파일의 (경로, sha256)을 돌려준다."""
     verify_backup_set(set_dir, trust_recorded_check=trust_recorded_check)
     manifest = _read_manifest(set_dir)
     block = manifest["single_db_recovery"]
@@ -174,9 +162,23 @@ def checked_set(
         if not isinstance(meta, dict) or not meta.get("sha256"):
             raise _RefusedError(f"매니페스트에 {name}의 sha256이 없다")
         files[name] = (set_dir / name, meta["sha256"])
+    return manifest, files
 
+
+def checked_set(
+    root: Path, set_dir: Path, *, trust_recorded_check: bool = False
+) -> tuple[dict[str, Any], dict[str, tuple[Path, str]]]:
+    """``root``로 되돌릴 수 있는 온전한 세트인지 보고 매니페스트와 두 파일의 (경로, sha256)을 낸다. 쓰지 않는다."""
+    manifest, files = _set_files(set_dir, trust_recorded_check=trust_recorded_check)
     _check_binding(root, files[_SINGLE][0])
     return manifest, files
+
+
+def _check_space(files: dict[str, tuple[Path, str]], folder: Path) -> None:
+    need = sum(path.stat().st_size for path, _ in files.values())
+    free = shutil.disk_usage(folder).free
+    if free < need:
+        raise _RefusedError(f"root 파일시스템 여유가 모자란다: 필요 {need}바이트, 여유 {free}바이트")
 
 
 def _precheck(set_dir: Path, settings: Any) -> _Plan:
@@ -198,12 +200,9 @@ def _precheck(set_dir: Path, settings: Any) -> _Plan:
         )
 
     _manifest, files = checked_set(root, set_dir)
-    need = sum(path.stat().st_size for path, _ in files.values())
-    free = shutil.disk_usage(root).free
-    if free < need:
-        raise _RefusedError(f"root 파일시스템 여유가 모자란다: 필요 {need}바이트, 여유 {free}바이트")
+    _check_space(files, root)
 
-    baseline = {name: _table_counts(path) for name, (path, _) in files.items()}
+    baseline = {name: layout.table_counts(path) for name, (path, _) in files.items()}
     restore_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3)
     return _Plan(root, set_dir, restore_id, files, baseline)
 
@@ -267,7 +266,7 @@ def _check_replaced(root: Path, baseline: dict[str, dict[str, int]]) -> list[str
         if reason is not None:
             problems.append(f"{name}: integrity_check 실패({reason})")
             continue
-        counts = _table_counts(path)
+        counts = layout.table_counts(path)
         if counts != expected:
             diff = sorted(t for t in set(counts) | set(expected) if counts.get(t) != expected.get(t))
             problems.append(f"{name}: 행 수가 세트와 다르다({', '.join(diff)})")
@@ -332,8 +331,9 @@ def _verify_binding(settings: Any, say: Callable[[str], None]) -> int:
     from opencrab.stores.factory import hold_single_file
 
     try:
-        with hold_single_file(settings):
-            pass
+        with hold_single_file(settings) as shared:
+            if shared is None:  # 폴더에서 찾은 값이 비었다. 단일 root로 읽히지 않는다.
+                raise RuntimeError(layout.refusal_advice(settings.local_data_dir) or "the folder is not a single root")
     except Exception as exc:
         say(f"결속 검증 실패: {exc}")
         return RC_FAILED
@@ -376,6 +376,127 @@ def _apply(plan: _Plan, settings: Any, say: Callable[[str], None]) -> int:
     return rc
 
 
+def _makes_new_root(settings: Any) -> bool:
+    """이미 있는 root가 아니라 새 root를 만드는 호출인지 본다. 끊긴 만들기도 여기에 든다."""
+    single = getattr(settings, "single_sqlite_file", "")
+    return not (single and os.path.lexists(single)) or layout.unfinished(Path(single).parent)
+
+
+def _new_root_folder(settings: Any) -> Path:
+    """새 root를 만들 폴더의 실제 경로. 단일 파일을 쓸 수 없는 설정과 플랫폼은 거부한다."""
+    from opencrab.stores.factory import _single_mode_checks
+
+    if not settings.local_data_dir.strip():
+        raise _RefusedError("LOCAL_DATA_DIR이 비어 있다")
+    root = os.path.realpath(settings.local_data_dir)
+    if "?" in root:
+        raise _RefusedError("SQLite URL이 '?'에서 끊기므로 경로에 '?'가 있는 폴더에는 만들 수 없다")
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise _RefusedError("이 플랫폼에서는 단일 SQLite 파일을 쓸 수 없다")
+    wanted = settings.model_copy(update={"single_sqlite_file": settings.single_sqlite_file or os.path.join(root, _SINGLE)})
+    if _single_mode_checks(wanted) != os.path.join(root, _SINGLE):
+        raise _RefusedError("SINGLE_SQLITE_FILE은 LOCAL_DATA_DIR 안의 single.db여야 한다")
+    return Path(root)
+
+
+def _check_set_tables(set_single: Path) -> None:
+    """세트에 메타데이터 한 행과 원본 표가 모두 있는지 본다. 새 식별자를 주므로 옛 대장과는 맞추지 않는다."""
+    from opencrab.stores._source_tables import SCHEMA_QUERY, missing_source_tables
+
+    conn = sqlite3.connect(_immutable_uri(set_single), uri=True)
+    try:
+        rows = conn.execute("SELECT count(*) FROM single_file_metadata").fetchone()[0]
+        missing = missing_source_tables(conn.execute(SCHEMA_QUERY), {})
+    finally:
+        conn.close()
+    if rows != 1:
+        raise _RefusedError("세트 single.db의 메타데이터 행이 하나가 아니다")
+    if missing:
+        raise _RefusedError("세트 single.db에 원본 표가 없다. 표가 모두 있는 다른 세트를 쓴다: " + ", ".join(missing))
+
+
+def _refuse_used_folder(root: Path) -> None:
+    found = layout.other_names(root)
+    if found:
+        shown = ", ".join(found[:10]) + (f" 외 {len(found) - 10}개" if len(found) > 10 else "")
+        raise _RefusedError(f"데이터 폴더가 비어 있지 않다: {shown}. 없는 폴더나 빈 폴더를 LOCAL_DATA_DIR로 준다")
+
+
+def _build_staging(root: Path, files: dict[str, tuple[Path, str]]) -> None:
+    from opencrab.versions.admin import rotate_staged_copy
+
+    staging = layout.fresh_staging(root)
+    _check_space(files, root)
+    for name, (source, expected) in files.items():
+        _copy_file(source, staging / name)
+        if not _sha_matches(staging / name, expected):
+            raise _RefusedError(f"임시 복사본의 sha256이 매니페스트와 다르다: {name}")
+    baseline = {name: layout.table_counts(path) for name, (path, _) in files.items()}
+    rotate_staged_copy(staging / _SINGLE)
+    layout.seal(root, staging, source="restore")
+    problems = _check_replaced(staging, baseline)
+    if problems:
+        raise _RefusedError("임시 복사본이 세트와 다르다: " + "; ".join(problems))
+
+
+def _place_new_root(root: Path, files: dict[str, tuple[Path, str]]) -> None:
+    """빈 폴더에 root를 만든다. 첫 파일을 놓기 전에 실패하면 임시 폴더를 치운다."""
+    _refuse_used_folder(root)
+    try:
+        _build_staging(root, files)
+        _refuse_used_folder(root)  # 복사하는 동안 다른 프로세스가 파일을 만들었을 수 있다.
+        layout.place(root, "restore")
+    except layout.StartedError:
+        raise
+    except Exception:
+        with suppress(OSError, layout.LayoutError):
+            layout.discard_staging(root)
+        raise
+
+
+def _restore_into_new_folder(set_dir: Path, settings: Any, *, apply: bool, say: Callable[[str], None]) -> int:
+    """새 폴더에 root를 만든다. 첫 파일을 옮기기 전의 실패는 거부(1)이고 그 뒤는 오류(2)다."""
+    root = _new_root_folder(settings)
+    files: dict[str, tuple[Path, str]] = {}
+    if not layout.unfinished(root):
+        _refuse_used_folder(root)
+        _manifest, files = _set_files(set_dir)
+        _check_set_tables(files[_SINGLE][0])
+        say(f"사전 점검 통과: 새 폴더={root}, 세트={set_dir.name}")
+        say("계획: 임시 복사 -> 판본 epoch 갱신(판본 표가 있을 때) -> 새 식별자 -> 파일 놓기 -> 결속 검증")
+    else:
+        say(f"앞의 명령이 {root}에 파일을 놓다 끊겼다. 그 명령의 남은 일을 마저 한다. 준 세트는 쓰지 않는다")
+        if not apply:
+            layout.check_stopped(root)
+    if not apply:
+        say("dry-run이다. 폴더를 바꾸지 않았다. 적용하려면 --apply를 붙인다.")
+        return RC_OK
+    root.mkdir(parents=True, exist_ok=True)
+    started = False
+    try:
+        with file_lock(layout.LAYOUT_LOCK, str(root), timeout=_WRITE_LOCK_TIMEOUT):
+            started = layout.unfinished(root)  # 잠금을 기다리는 동안 다른 명령이 끊겼거나 끝났을 수 있다.
+            if started:
+                say(f"끊긴 명령을 마쳤다: {layout.finish_stopped(root)}")
+            else:
+                _place_new_root(root, files or _set_files(set_dir)[1])
+                started = True
+    except Exception as exc:
+        if not started and not isinstance(exc, layout.StartedError):
+            say(f"거부: 파일을 놓기 전에 실패했다: {exc}")
+            return RC_REFUSED
+        say(
+            f"오류: 파일을 놓기 시작한 뒤에 실패했다: {exc}. 원인을 없앤 뒤 같은 명령을 다시 실행한다. "
+            "그래도 되지 않으면 폴더를 비우고 세트를 다시 복원한다"
+        )
+        return RC_FAILED
+    settings.detect_single_file()
+    rc = _verify_binding(settings, say)
+    if rc == RC_OK:
+        say("복원 완료: 결속 검증을 통과했다")
+    return rc
+
+
 def restore_single(
     set_dir: str | Path,
     settings: Any,
@@ -383,9 +504,11 @@ def restore_single(
     apply: bool = False,
     on_event: Callable[[str], None] | None = None,
 ) -> int:
-    """백업 세트로 단일 root의 두 파일을 되돌린다. 기본은 dry-run이다. 종료 코드를 돌려준다."""
+    """백업 세트로 단일 root의 두 파일을 되돌린다. 새 폴더이면 root를 만든다. 기본은 dry-run이다. 종료 코드를 돌려준다."""
     say = on_event or _print
     try:
+        if _makes_new_root(settings):
+            return _restore_into_new_folder(Path(set_dir), settings, apply=apply, say=say)
         plan = _precheck(Path(set_dir), settings)
     except _RefusedError as exc:
         say(f"거부: {exc}")
@@ -413,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = _Parser(
         prog="python -m opencrab.stores.single_restore",
-        description="백업 세트로 단일 SQLite root의 single.db와 billing.db를 되돌린다. 기본은 dry-run이다.",
+        description="백업 세트로 단일 SQLite root의 single.db와 billing.db를 되돌린다. 새 폴더이면 root를 만든다. 기본은 dry-run이다.",
     )
     parser.add_argument("set_dir", type=expand_user_path, help="backup_single_root가 만든 세트 디렉터리")
     parser.add_argument("--apply", action="store_true", help="root를 실제로 바꾼다(기본은 점검과 계획 출력만)")

@@ -48,6 +48,7 @@ CHILD_TIMEOUT = {True: 120.0, False: 900.0}
 POLL = 0.02
 
 PROBE_COVERAGE = "auto_pack_probe_coverage"
+PROBE_FAILED = "auto_pack_probe_failed"
 HARD_CLASSES = ("leak", "dup", "scope_error", "warning_dropped")
 # Worst first. "unavailable" is outside the order (D1b only, design 3.6).
 VERDICT_RANK = {"not_injected": -1, "inconsistent": 0, "silent_partial": 1,
@@ -105,7 +106,8 @@ def surface_violations(reference: dict[str, dict[str, Any]], observed: dict[str,
             out.append(f"{qid}:bm25: unflagged result differs from the oracle")
         if rows_unchanged and not obs["combined_cov"] and obs["combined_ids"] != ref["combined_ids"]:
             out.append(f"{qid}:combined: unflagged result differs from the reference")
-        if obs["wrong_pack"] and not ref["wrong_pack"] and PROBE_COVERAGE not in obs["selection_warnings"]:
+        if obs["wrong_pack"] and not ref["wrong_pack"] and not {PROBE_COVERAGE, PROBE_FAILED} & {
+                *obs["selection_warnings"]}:
             out.append(f"{qid}: wrong_pack without {PROBE_COVERAGE}")
     return out
 

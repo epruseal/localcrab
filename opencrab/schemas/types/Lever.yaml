@@ -1,0 +1,10 @@
+type: Lever
+version: "1.0"
+space: lever
+description: A control variable that can be adjusted to influence outcomes.
+properties: {}
+relations:
+  - relation: evidenced_by
+    direction: out
+    space: evidence
+    min: 1

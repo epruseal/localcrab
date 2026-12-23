@@ -429,12 +429,12 @@ def _make_read_only(ctx: dict[str, Any]) -> Callable[[], None]:
 class Legs:
     """저장소의 조회 자리에서 레그의 호출 수, 예외와 찾은 조각을 모은다.
 
-    검색 경로는 예외를 빈 결과로 바꾸고, 벡터 행과 원문의 id를 결과에 남기지 않는다. 그래서 저장소의 반환값에서 읽는다.
+    검색 경로는 단계의 예외를 경고로 바꾸고(#1128), 벡터 행과 원문의 id를 결과에 남기지 않는다. 그래서 저장소의 반환값에서 읽는다.
     """
 
     SITES = (("vector", "vector", "query"), ("bm25", "docs", "node_bm25_search"),
              ("fts", "docs", "keyword_search"), ("graph", "graph", "find_neighbors"))
-    # 팩 자동 선택이 팩마다 찾아보는 자리. 실패하면 제품은 점수의 척도가 다른 길로 조용히 바꾼다.
+    # 팩 자동 선택이 팩마다 찾아보는 자리. 실패하면 제품은 점수의 척도가 다른 길로 바꾸고 경고만 남긴다.
     PROBE = ("probe", "docs", "keyword_search_per_pack")
     PIECES = {"vector": ("row", "id", "document"), "fts": ("source", "source_id", "text")}
 
@@ -651,6 +651,8 @@ def _dispatch(row: dict[str, Any], legs: Legs, limit: int, auto_pack: bool) -> t
                                                   **row.get("args", {})})
     except Exception:  # noqa: BLE001 -- 예외의 글에는 자료가 들어갈 수 있다
         raise EvalError("query_exception") from None
+    if legs.errors:  # 세 검색이 모두 실패한 답은 오류다. 어느 레그인지가 먼저다.
+        raise EvalError(str(legs.problem()))
     if not isinstance(answer, dict) or "error" in answer or legs.outcome is None:
         raise EvalError("query_error")
     if problem := legs.problem():
@@ -815,6 +817,19 @@ def _candidates(row: dict[str, Any], ways: dict[str, list[list[Ident]]], identit
 def _pool_one(row: dict[str, Any], ctx: dict[str, Any], identity: Identity, legs: Legs, scope: set[str],
               direct: list[Ident]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """질의 하나의 후보와, 후보마다 어느 길의 몇 위였는지."""
+    from opencrab.ontology.leg_failure import LegFailedError
+    from opencrab.versions.coords import ReadError
+
+    try:
+        return _pool_ways(row, ctx, identity, legs, scope, direct)
+    except (LegFailedError, ReadError):  # 직접 부른 레그의 실패와, 세 검색이 모두 실패한 질의다.
+        if not legs.errors:
+            raise
+        raise EvalError(str(legs.problem()), [row["id"]]) from None
+
+
+def _pool_ways(row: dict[str, Any], ctx: dict[str, Any], identity: Identity, legs: Legs, scope: set[str],
+               direct: list[Ident]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     hybrid = ctx["hybrid"]
     text, spaces, packs = row["question"], row.get("args", {}).get("spaces"), sorted(scope)
     legs.reset()
