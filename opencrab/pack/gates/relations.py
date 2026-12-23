@@ -14,17 +14,26 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from opencrab.common.graph_identity import normalize_edge_properties, normalize_node_properties
+from opencrab.auth import Principal
+from opencrab.common.graph_identity import normalize_edge_properties, prepare_node
 from opencrab.grammar.requirements import Requirement, requirements_of
-from opencrab.grammar.validator import validate_node
+from opencrab.ontology.builder import validate_node_input
 from opencrab.pack.normalize import edge_properties, resolve_edge, transform_node
 from opencrab.pack.ownership import anchor_node_id
 from opencrab.versions.schema import RESERVED_PREFIXES
 
-# The rows that the store makes itself: revision nodes and the anchor of a pack. No file declares them.
+End = tuple[str, str, str | None]  # id, node type, space
+
+_LOADER = Principal(user_id="loader", is_local=True, disabled=False)
 _OWN_ROWS = (*RESERVED_PREFIXES, anchor_node_id(""))
 
-End = tuple[str, str, str | None]  # id, node type, space
+
+def is_own_row(node_id: str) -> bool:
+    """True for a node that the store makes itself: a revision node or the anchor of a pack.
+
+    No requirement counts it or judges it. No file declares it.
+    """
+    return node_id.startswith(_OWN_ROWS)
 
 
 @dataclass
@@ -57,7 +66,7 @@ class RequirementCount:
         return [tally.rule for tally in self._tallies(node_type)]
 
     def add_edge(self, relation: str, source: End, target: End) -> None:
-        if source[0].startswith(_OWN_ROWS) or target[0].startswith(_OWN_ROWS):
+        if is_own_row(source[0]) or is_own_row(target[0]):
             return
         for direction, (node_id, node_type, _space), other in (("out", source, target), ("in", target, source)):
             for tally in self._tallies(node_type):
@@ -66,13 +75,13 @@ class RequirementCount:
 
     def unmet(self, node_id: str, node_type: str) -> list[Requirement]:
         """Return the requirements that the node does not meet."""
-        if node_id.startswith(_OWN_ROWS):
+        if is_own_row(node_id):
             return []
         return [tally.rule for tally in self._tallies(node_type) if not tally.rule.met_by(tally.edges[node_id])]
 
     def judge(self, node_id: str, node_type: str) -> list[Requirement]:
         """Return the requirements that the node does not meet, and put them in the report."""
-        if node_id.startswith(_OWN_ROWS):
+        if is_own_row(node_id):
             return []
         self._judged[node_type] += 1
         lacking = self.unmet(node_id, node_type)
@@ -96,9 +105,11 @@ def _stored_node(row: Any) -> End | None:
     """The node that the loader stores for a row, or None when it refuses the row."""
     try:
         space, node_type, node_id, props = transform_node("pack", row)
-        if not validate_node(space, node_type, props).valid or node_id.startswith(RESERVED_PREFIXES):
+        if node_id.startswith(RESERVED_PREFIXES):
             return None
-        normalize_node_properties(node_id, props)
+        # The two pure checks of the write. The first one also adds the owner that a type can require.
+        props = validate_node_input(props, space=space, node_type=node_type, principal=_LOADER, pack_id="pack", origin="server")
+        prepare_node(node_type, node_id, props, space)
     except Exception:  # noqa: BLE001 -- the loader counts any error of a row as a row that it did not store
         return None
     return node_id, node_type, space

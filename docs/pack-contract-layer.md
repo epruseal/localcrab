@@ -1121,7 +1121,7 @@ opencrab packs audit --all --file <백업 세트>/single.db
 | `edge_endpoint_type_differs` | 엣지에 적힌 끝점의 형이 노드의 형과 다르다 | 실패 |
 | `edge_endpoint_owner_differs` | 끝점의 소유 팩이 엣지의 팩과 다르다 | 경고 |
 | `edge_not_in_grammar` | 관계가 두 끝점의 실제 공간 사이에 문법이 허용하지 않는 것이다. 예시는 `출발 id -[관계]-> 도착 id`다 | 경고 |
-| `relation_requirement` | 유형 스키마가 요구하는 관계의 개수를 채우지 못하거나 넘은 노드다(#1093). 노드 하나가 요구 둘을 어기면 둘로 센다. `requirements`에 요구마다의 노드 수(`nodes`), 어긴 수(`unmet`)와 예시가 있다. 선언과 세는 규칙은 [관계의 요구](#관계의-요구-1093)에 있다 | 경고 |
+| `relation_requirement` | 유형 스키마가 요구하는 관계의 개수를 채우지 못하거나 넘은 노드다(#1093). 노드 하나가 요구 둘을 어겨도 `count`에는 한 번 센다. `requirements`에는 요구마다의 노드 수(`nodes`), 어긴 수(`unmet`)와 예시가 있다. 선언과 세는 규칙은 [관계의 요구](#관계의-요구-1093)에 있다 | 경고 |
 | `graph_missing` | 노드 문서만 있고 그래프 노드가 없다 | 실패 |
 | `document_missing` | 그래프 노드의 문서가 없다 | 실패 |
 | `document_type_differs` | 같은 공간의 문서와 그래프 노드의 형이 다르다 | 실패 |
@@ -1196,7 +1196,8 @@ relations:
 
 - 증분 적재에 남은 옛 엣지는 진단만 본다. 판본 입력이 만든 논리 대상도 진단에만 나온다.
 - 적재기와 복제의 쓰기(`origin="server"`)에서는 `max`를 보지 않는다. 증분 적재는 새 엣지를 쓴 뒤 옛 엣지를 지우므로, 거부하면 둘 다 없어진다.
-- 단일 SQLite와 PostgreSQL의 공유 단위는 엣지를 쓰는 트랜잭션 안에서 센다. 다섯 파일에서는 `write.lock`을 잡는 공개 입구끼리만 동시 쓰기가 막힌다.
+- 단일 SQLite와, 저장소들이 작업 단위 하나를 함께 쓰는 PostgreSQL은 엣지를 쓰는 트랜잭션 안에서 센다. 다섯 파일과 작업 단위가 없는 PostgreSQL(지금의 기본 구성)은 세기와 저장이 따로다. 그래서 같은 `write.lock`을 잡는 공개 입구끼리만 동시 쓰기가 막히고, 라이브러리로 직접 쓰거나 다른 데이터 폴더에서 같은 PostgreSQL에 쓰면 둘이 함께 최대 개수를 넘을 수 있다.
+- `scripts/`의 적재 스크립트는 `warnings`를 출력하지 않는다. 팩을 만드는 도구(`opencrab.pack.build`)가 파일을 만들며 출력하는 "evidence_refs 없는" 안내는 이 선언을 읽지 않는 별도 안내다.
 
 시험: `pytest tests/test_relation_requirements_1093.py -q`.
 
@@ -1282,7 +1283,7 @@ evidence 노드는 같은 id의 청크를 가져야 하고, 같은 id의 evidenc
 
 `gates.score`의 resource `document_id` 검사와 `evidence_index` 연속성 검사는 이 본문 청크에도 적용된다.
 규칙 본문은 근거를 대체하지 않으므로 근거 추적성은 기존 evidence 연결로 판정한다.
-근거 추적성의 분모는 유형 스키마가 `evidence`를 하나 이상 요구하는 노드이고, 분자는 그 요구를 채운 노드다([관계의 요구](#관계의-요구-1093)). 적재기가 버릴 엣지는 근거가 아니다. 예를 들어 `policy`에서 `evidence`로 가는 `EVIDENCED_BY`는 문법에 없어 저장되지 않고, 유형이 `TextUnit`인 노드는 개념 공간의 `Topic`으로 저장되므로 세지 않는다. 파일에 `evidence`에서 `claim`으로 가는 `SUPPORTS`를 바로 적은 근거는 센다.
+근거 추적성의 분모는 유형 스키마가 `evidence`를 하나 이상 요구하는 노드이고, 분자는 그 요구를 채운 노드다([관계의 요구](#관계의-요구-1093)). 판정하지 않는 id(앵커, 개정본 노드)는 분모에도 없다. 적재기가 버릴 엣지는 근거가 아니다. 예를 들어 `policy`에서 `evidence`로 가는 `EVIDENCED_BY`는 문법에 없어 저장되지 않고, 유형이 `TextUnit`인 노드는 개념 공간의 `Topic`으로 저장되므로 세지 않는다. 파일에 `evidence`에서 `claim`으로 가는 `SUPPORTS`를 바로 적은 근거는 센다.
 `gates.dangling(..., ev_lt_ok=True)`는 기존 evidence 수와 청크 수의 단방향 개수 판정을 유지한다.
 이 레거시 완화 경로는 청크 결속을 검사하지 않는다.
 

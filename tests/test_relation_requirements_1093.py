@@ -182,6 +182,19 @@ def test_an_installed_type_is_judged_too(env):
         assert [found[1] for found in _before([*nodes, clause], cited).values()] == [unmet]
 
 
+@pytest.mark.parametrize("env", ["single", "five"], indirect=True)
+def test_the_loader_adds_the_owner_before_it_checks_the_type(env, declare):
+    declare("LogEntry")
+    path = loader.SCHEMAS_DIR / "LogEntry.yaml"
+    schema = yaml.safe_load(path.read_text(encoding="utf-8"))
+    schema["properties"] = {"owner_id": {"type": "string", "required": True}}
+    path.write_text(yaml.safe_dump(schema), encoding="utf-8")
+    loader._parse.cache_clear()
+    nodes, edges = [_row("log", "evidence", "LogEntry"), _row("c", "claim", "Claim")], [_link("log", "SUPPORTS", "c")]
+    _load(env, nodes, edges)
+    assert _after(env) == _before(nodes, edges) == {("Claim", "at least 1 supports from evidence"): (1, 0, [])}
+
+
 @pytest.mark.parametrize("row,edge", [
     ({"id": 5}, None),
     ({"id": ""}, None),
@@ -189,6 +202,7 @@ def test_an_installed_type_is_judged_too(env):
     ({"properties": {"node_digest": "x"}}, None),
     ({"space": "nowhere"}, None),
     ({"properties": 7}, None),
+    ({"properties": {"space": 5}}, None),
     (None, {"label": "RELATES_TO"}),
     (None, {"label": 5}),
     (None, {"properties": {"from_id": "c"}}),   # 저장소가 뒤집힌 끝점과 견주어 거부한다
@@ -296,8 +310,10 @@ def test_a_row_without_a_space_is_the_concept_that_the_loader_stores(tmp_path, d
     declare("Concept", {"relation": "mentions", "direction": "in", "space": "evidence", "min": 1})
     row = _row("k", "concept", "Concept")
     del row["space"]
-    assert _plain(_grade(tmp_path, [row], [])["relations"]) == _before([row], []) == {
+    result = _grade(tmp_path, [row], [])
+    assert _plain(result["relations"]) == _before([row], []) == {
         ("Concept", "at least 1 mentions from evidence"): (1, 1, ["k"])}
+    assert "(0/1 = 0%)" in result["report"][3]
 
 
 def test_the_score_counts_what_the_loader_stores(tmp_path):
@@ -305,8 +321,10 @@ def test_the_score_counts_what_the_loader_stores(tmp_path):
     nodes = [_row("ev-1", "evidence", "Evidence"), _row("c", "claim", "Claim"), _row("p", "policy", "Policy")]
     assert _grade(tmp_path, nodes, [_link("ev-1", "SUPPORTS", "c")])["sections"]["trace"] == 11
     assert _grade(tmp_path, nodes, [_link("p", "EVIDENCED_BY", "ev-1")])["sections"]["trace"] == 0
-    reserved = [nodes[0], _row("vrev:1", "claim", "Claim")]  # 저장되지 않는 노드는 채운 것이 아니다
-    assert _grade(tmp_path, reserved, [_link("ev-1", "SUPPORTS", "vrev:1")])["sections"]["trace"] == 0
+    refused = _row("c2", "claim", "Claim", properties={"node_digest": "x"})  # 저장되지 않는 노드는 채운 것이 아니다
+    own = [_row("vrev:1", "claim", "Claim"), _row("dataset:x", "claim", "Claim")]  # 판정하지 않는 노드는 분모에도 없다
+    links = [_link("ev-1", "SUPPORTS", key) for key in ("c", "c2", "vrev:1", "dataset:x")]
+    assert "(1/2 = 50%)" in _grade(tmp_path, [*nodes[:2], refused, *own], links)["report"][3]
     nodes[0]["node_type"] = "TextUnit"  # 파일의 이 유형은 개념 공간의 Topic으로 저장된다
     assert _grade(tmp_path, nodes, [_link("ev-1", "SUPPORTS", "c")])["sections"]["trace"] == 0
 
@@ -370,6 +388,49 @@ def test_the_maximum_holds_at_the_other_end(two_sources, declare):
     _support(env, "ev-1")
     with pytest.raises(RelationLimitError, match="a Evidence has at most 1 supports to claim, and node 'ev-1'"):
         _support(env, "ev-1", "c2")
+
+
+def test_the_rows_of_the_store_itself_do_not_count_toward_the_maximum(two_sources, declare):
+    env = two_sources
+    declare("Claim", supports(max=1, severity="reject"))
+    env.raw(lambda: env.graph.upsert_node("Claim", "vrev:2", {"pack_id": PACK, "statement": "x"}, "claim"))
+    for own in ("vrev:1", "dataset:own"):
+        env.raw(lambda key=own: env.graph.upsert_node("Evidence", key, {"pack_id": PACK, "title": key}, "evidence"))
+        env.raw(lambda key=own: env.graph.upsert_edge("Evidence", key, "supports", "Claim", "c", {"pack_id": PACK}))
+    _support(env, "ev-1")
+    with pytest.raises(RelationLimitError, match="has 1 already"):
+        _support(env, "ev-2")
+    _support(env, "dataset:own", "vrev:2")
+    for evidence in ("ev-1", "ev-2"):  # 개정본 자신도 판정하지 않는다
+        _support(env, evidence, "vrev:2")
+    declare("Evidence", {"relation": "supports", "direction": "out", "space": "claim", "max": 1, "severity": "reject"})
+    declare("Claim")
+    _support(env, "ev-3", "vrev:2")
+    _support(env, "ev-3")
+    _add(env, "c2", "claim", "Claim", statement="c2")
+    with pytest.raises(RelationLimitError, match="node 'ev-3' has 1 already"):
+        _support(env, "ev-3", "c2")
+
+
+def test_a_write_that_is_rolled_back_has_no_warning(two_sources, declare, monkeypatch):
+    env = two_sources
+    declare("Claim", supports(max=1))
+    _support(env, "ev-1")
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("registry")
+
+    monkeypatch.setattr(env.sql, "register_edge", fail)
+    written = _support(env, "ev-2")
+    assert ("warnings" in written, written["stores"]["graph"]) == (
+        (False, "error: rolled back") if env.atomic else (True, "ok"))
+
+
+@pytest.mark.parametrize("owner", [[], {}])
+def test_an_end_node_whose_owner_is_an_empty_value_is_still_linked(two_sources, owner):
+    env = two_sources
+    env.raw(lambda: env.graph.upsert_node("Evidence", "odd", {"pack_id": owner, "title": "odd"}, "evidence"))
+    assert _support(env, "odd")["stores"]["graph"] == "ok"
 
 
 def test_the_count_is_in_the_unit_of_the_write(two_sources, declare, monkeypatch):
@@ -464,6 +525,20 @@ def test_every_tool_passes_the_warning_and_the_refusal(search_env, declare):  # 
     answer = _call(env, "ontology_add_edge", who=env.principal, **_supports_body("ev-5"), pack_id=PACK)
     assert text.format(4) in answer["error"]
     assert text.format(4) in json.dumps(promote("ev-5")["errors"])
+
+
+@with_stores
+def test_a_new_pack_that_does_not_become_ready_still_shows_the_warning(search_env, declare, monkeypatch):  # noqa: F811
+    declare("Claim", supports(max=1))
+    monkeypatch.setattr("opencrab.pack.ownership.mark_pack_ready", MagicMock(side_effect=RuntimeError("locked")))
+    nodes = [{"space": "evidence", "node_type": "Evidence", "node_id": key, "properties": {"title": key}}
+             for key in ("new-1", "new-2")]
+    nodes.append({"space": "claim", "node_type": "Claim", "node_id": "new-c", "properties": {"statement": "c"}})
+    edges = [{**_supports_body(key), "to_id": "new-c"} for key in ("new-1", "new-2")]
+    answer = _call(search_env, "pack_create", who=search_env.principal, title="new", pack_id="new-pack",
+                   nodes=nodes, edges=edges)
+    assert "error" in answer
+    assert answer["warnings"] == ["a Claim has at most 1 supports from evidence, and node 'new-c' has 1 already"]
 
 
 def test_the_extraction_prints_the_warning(world, declare):  # noqa: F811

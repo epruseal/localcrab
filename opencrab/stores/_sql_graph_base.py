@@ -4471,7 +4471,8 @@ class _SqlGraphStoreBase(abc.ABC):
         """한 노드의 엣지 가운데 관계가 ``relations``에 드는 것과 상대 노드(#1093).
 
         키 ``(from_id, relation, to_id)``마다 ``(엣지 속성, 상대 유형, 상대 속성)``이다. ``out``이면 나가는
-        엣지다. 끝점이 없는 엣지는 없다. 쓰기와 같은 트랜잭션에서 읽는다.
+        엣지다. 끝점이 없는 엣지는 없고, 개정본 노드와 앵커에 닿은 엣지는 부르는 쪽이 거른다. 쓰기와 같은
+        트랜잭션에서 읽는다.
         """
         self._require_write_available()
         own, other = ("from_id", "to_id") if out else ("to_id", "from_id")

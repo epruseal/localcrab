@@ -621,14 +621,18 @@ def relation_limit_warnings(graph: Any, key: tuple[str, str, str], types: tuple[
 
     Returns a warning for each exceeded ``warn`` item and raises
     ``RelationLimitError`` for a ``reject`` item. An edge that is stored already
-    adds nothing. Only edges and nodes of ``pack_id`` count, as in ``packs audit``.
+    adds nothing. Only edges and nodes of ``pack_id`` count, and revision nodes and
+    anchors do not, as in ``packs audit``.
     The caller checks that both end nodes are in that pack.
     """
     from opencrab.grammar.manifest import node_space
     from opencrab.grammar.requirements import REJECT, requirements_of
+    from opencrab.pack.gates.relations import is_own_row
 
     from_id, relation, to_id = key
     warnings, refused = [], []
+    if is_own_row(from_id) or is_own_row(to_id):
+        return warnings
     for direction, node_id, node_type, other in (("out", from_id, types[0], spaces[1]), ("in", to_id, types[1], spaces[0])):
         for rule in requirements_of(node_type):
             if rule.max is None or not rule.matches(relation, direction, other):
@@ -638,7 +642,8 @@ def relation_limit_warnings(graph: Any, key: tuple[str, str, str], types: tuple[
                 continue
             count = sum(edge.get("pack_id") == node.get("pack_id") == pack_id
                         and node_space(node.get("space"), kind) == rule.space
-                        for edge, kind, node in stored.values())
+                        and not (is_own_row(source) or is_own_row(target))
+                        for (source, _relation, target), (edge, kind, node) in stored.items())
             if count >= rule.max:
                 text = f"a {node_type} has {rule}, and node {node_id!r} has {count} already"
                 (refused if rule.severity == REJECT else warnings).append(text)

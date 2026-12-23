@@ -1884,10 +1884,10 @@ def _load_reserved_pack(
         ctx, slug, subject_id, title, description, tool_name=tool_name,
     )
     if error is not None:
-        # The caller must also see the items of its request that failed.
+        # The caller must also see the items of its request that failed, and the warnings of the stored edges.
         error.update({
             key: ingest_result[key]
-            for key in ("node_errors", "edge_errors") if ingest_result.get(key)
+            for key in ("node_errors", "edge_errors", "warnings") if ingest_result.get(key)
         })
         if anchor_failures:
             error["anchor_errors"] = anchor_failures

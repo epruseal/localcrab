@@ -144,7 +144,9 @@ class TestApplyPromotionPackageSubjectIdAudit:
         ):
             from crabharness.apply import apply_promotion_package
 
-            apply_promotion_package(package_path, dry_run=False, tenant_id="acme", subject_id="u1")
+            builder_instance.add_edge.return_value["warnings"] = ["one too many"]
+            result = apply_promotion_package(package_path, dry_run=False, tenant_id="acme", subject_id="u1")
+        assert result["edge_receipts"][0]["warnings"] == ["one too many"]  # #1093
         node_pack_id = builder_instance.add_node.call_args.kwargs["pack_id"]
         assert node_pack_id is not None
         assert builder_instance.add_edge.call_args.kwargs["pack_id"] == node_pack_id

@@ -242,6 +242,7 @@ def apply_promotion_package(
                     "receipt_id": result.get("receipt_id"),
                     "receipt_ts": result.get("receipt_ts"),
                     "stores": stores,
+                    **({"warnings": result["warnings"]} if result.get("warnings") else {}),
                 })
                 if graph_write_failed(stores or {}):
                     errors.append({**item, "error": GRAPH_WRITE_NOT_CONFIRMED, "stores": stores})

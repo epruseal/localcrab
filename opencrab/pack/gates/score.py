@@ -32,7 +32,7 @@ from opencrab.pack.gates.chunk_bindings import (
     split_rows,
     split_unusable_nodes,
 )
-from opencrab.pack.gates.relations import count_rows
+from opencrab.pack.gates.relations import count_rows, is_own_row
 from opencrab.pack.jsonl_io import iter_jsonl
 from opencrab.pack.normalize import resolve_node_space_type
 from opencrab.pack.schema import SPACE_DEFAULT_TYPE, absorb_legacy_top_level
@@ -43,10 +43,12 @@ NSPACES = ["subject", "community", "policy", "claim", "concept",
 
 def _type_after_load(row: dict) -> str:
     """적재기가 저장할 노드 유형. 글이 아닌 유형은 공간의 기본 유형이고, 문법에 없는 공간이면 빈 글이다."""
-    node_type = row.get("node_type", "Concept")
+    space, node_type = row.get("space", "concept"), row.get("node_type", "Concept")
+    if not isinstance(space, str):
+        space = ""
     if not isinstance(node_type, str):
-        node_type = SPACE_DEFAULT_TYPE.get(row["space"], ("", ""))[1]
-    space, node_type = resolve_node_space_type(row["space"], node_type)
+        node_type = SPACE_DEFAULT_TYPE.get(space, ("", ""))[1]
+    space, node_type = resolve_node_space_type(space, node_type)
     return node_type if space in SPACE_DEFAULT_TYPE else ""
 
 
@@ -70,7 +72,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
         return None
     # counts와 규모 항목은 base처럼 입력 행 수를 쓴다. 아래에서 떼어 내는 행도 센다.
     counts = {"nodes": len(nodes), "edges": len(edges), "chunks": len(chunks)}
-    given_nodes = nodes
+    given_nodes = [n for n in nodes if isinstance(n, dict)]
     nodes, unusable_spaces = blank_unusable_spaces(nodes)
     # 공간 분포, 균형, 미상 키, 보고서도 입력 객체 행을 센다. 참조 판정만 걸러진 행을 쓴다.
     object_nodes = [n for n in nodes if isinstance(n, dict)]
@@ -170,8 +172,9 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     def traced(row):
         return (is_ref(row.get("id"), stored)
                 and not evidence_rules(requirements.unmet(row["id"], _type_after_load(row))))
-    # 분모는 기대치이므로 입력 행으로 센다. 연결 판정(분자)만 문자열 id를 요구한다.
-    need = [n for n in object_nodes if evidence_rules(requirements.requirements(_type_after_load(n)))]
+    # 분모는 기대치이므로 입력 행으로 센다. 연결 판정(분자)만 문자열 id를 요구한다. 판정하지 않는 id는 뺀다.
+    need = [n for n in given_nodes if evidence_rules(requirements.requirements(_type_after_load(n)))
+            and not is_own_row(str(n.get("id")))]
     unlinked = [n for n in need if not traced(n)]
     linked = len(need) - len(unlinked)
     rate = linked / max(1, len(need))

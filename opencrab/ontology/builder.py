@@ -921,7 +921,6 @@ class OntologyBuilder:
                                 output["stores"][key] = "error: rolled back"
                         if output["stores"].get("docs") == "audited":
                             output["stores"]["docs"] = "error: rolled back"
-                        output.pop("warnings", None)
             except PackWriteRejectedError as exc:
                 return {
                     "from": {"space": from_space, "id": from_id},
@@ -938,6 +937,7 @@ class OntologyBuilder:
                         output["stores"][key] = "error: rolled back"
                 if output["stores"].get("docs") == "audited":
                     output["stores"]["docs"] = "error: rolled back"
+            if not store_write_succeeded(output["stores"], "graph"):
                 output.pop("warnings", None)
             return output
         receipt_id = f"rcpt_{uuid.uuid4().hex[:12]}"
@@ -1059,13 +1059,13 @@ class OntologyBuilder:
         # refusal never tells the space of a node of another pack.
         if not missing:
             spaces: list[str | None] = []
-            owners = set()
+            owners = []
             for endpoint_type, endpoint_id in ((from_type, from_id), (to_type, to_id)):
                 reason, row = resolved_endpoint(self._graph, endpoint_type, endpoint_id, pack_id)
                 if reason:
                     raise identity_rejection("edge", endpoint_id, reason)
                 spaces.append(node_space((row or {}).get("space"), endpoint_type))
-                owners.add((row or {}).get("pack_id"))
+                owners.append((row or {}).get("pack_id"))
             mismatch = edge_space_mismatch((from_space, to_space), (from_id, to_id), (spaces[0], spaces[1]))
             if mismatch:
                 raise mismatch
@@ -1089,7 +1089,7 @@ class OntologyBuilder:
         # origin "server" and are not checked: an incremental load writes the new edge
         # before it removes the old one, so a refusal here would lose both.
         warnings: list[str] = []
-        if not missing and origin == "client" and owners == {pack_id}:
+        if not missing and origin == "client" and owners == [pack_id, pack_id]:
             warnings = relation_limit_warnings(
                 self._graph, (from_id, relation, to_id), (from_type, to_type), (spaces[0], spaces[1]), pack_id)
 
