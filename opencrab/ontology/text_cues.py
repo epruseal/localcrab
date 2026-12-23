@@ -45,57 +45,79 @@ def tokenize(text: str) -> list[str]:
 
 # 질의에만 쓰는 규칙(#1062). "ZX90R에서"는 문서의 낱말 "zx90r"과 다른 낱말이 된다. 색인은 ``tokenize``로 만들므로
 # 그 함수를 고치면 색인을 다시 만들어야 한다. 그래서 질의를 나누는 쪽에서 이름을 더한다.
-# "만"과 "도"는 숫자 뒤에서 단위로도 쓰이므로("100만", "360도") 다른 조사 뒤에 올 때만 조사로 본다.
+# 이름은 하이픈과 점으로 이은 코드까지 한 덩어리로 보고, 영문 글자가 있는 두 글자 이상만 센다. 숫자만 있으면 조사와 단위를
+# 가를 수 없다("3과", "360도", "2024부터").
 _NAME_AND_PARTICLE_RE = re.compile(
-    r"(?<!\w)([A-Za-z0-9_]+)"
-    r"(?:에게서|에게|에서|에|으로|로|이랑|랑|이나|나|이란|란|부터|까지|처럼|보다|마다|와|과|은|는|이|가|을|를|의)"
-    r"(?:는|도|의|만)?(?!\w)"
+    r"(?<!\w)(?<![A-Za-z0-9_][.-])(?=[0-9_.-]*[A-Za-z])(?=[A-Za-z0-9_.-]{2})"
+    r"((?:[A-Za-z0-9_]+[.-])*([A-Za-z0-9_]+))"
+    r"(?:에게서|에게|에서|에|으로서|으로써|으로|로서|로써|로|이랑|랑|이나|나|이라는|라는|이라고|라고|이란|란|이며|하고"
+    r"|부터|까지|처럼|보다|마다|와|과|은|는|이|가|을|를|의|도|만|인)"
+    r"(?:부터|까지|는|은|도|만|의|을|이)?(?!\w)"
 )
 # 한글과 붙은 영문 낱말. 다른 글자와 붙은 조각("café는"의 "caf")은 낱말이 아니다.
-_ASCII_PART_RE = re.compile(r"(?<![^\W가-힣])(?=\w*[a-z])[a-z0-9_]{2,}(?![^\W가-힣])")
+_ASCII_PART_RE = re.compile(r"(?<![^\W가-힣])(?=[0-9_]*[a-z])[a-z0-9_]{2,}(?![^\W가-힣])")
+# 이름의 다른 꼴이 이름 하나에 견주어 갖는 몫. 조사가 붙은 낱말은 하나마다, 조각은 모두 합쳐서 센다.
+JOINED_WEIGHT = 0.7
+FRAGMENTS_WEIGHT = 0.5
+# 문서가 이름 뒤에 흔히 붙이는 조사. 질의의 조사와 달라도 같은 이름이다.
+_COMMON_PARTICLES = ("은", "는", "이", "가", "을", "를", "의", "에", "로", "으로", "와", "과", "도", "만", "에서",
+                     "에는", "에서는", "까지", "부터", "처럼", "보다", "라는", "이라는", "이란", "란", "이나", "나")
 
 
-def names_before_particles(text: str) -> list[str]:
-    """Return each ASCII word of a QUERY that a Korean particle follows directly.
+def names_before_particles(text: str) -> list[tuple[str, str]]:
+    """Return ``(joined, name)`` for each ASCII name of a QUERY that a Korean particle follows.
 
-    The whole token must be the word and the particle. "LG전자" and "360도"
-    are other names, so they give nothing. The case stays as written.
+    Both are ``\\w+`` tokens of ``text`` in its case: "ABC-1234에서" gives
+    ``("1234에서", "1234")``. Hangul that is not a particle can be a part of the
+    name, so "LG전자" gives nothing. A number alone gives nothing either.
     """
-    return _NAME_AND_PARTICLE_RE.findall(text)
+    return [(m.group()[m.start(2) - m.start():], m.group(2)) for m in _NAME_AND_PARTICLE_RE.finditer(text)]
 
 
 def without_particles(text: str) -> str:
-    """Return ``text`` with only the names that ``names_before_particles`` finds."""
+    """Return ``text`` without the particles that ``names_before_particles`` finds."""
     return _NAME_AND_PARTICLE_RE.sub(r"\1", text)
 
 
-def query_tokens(text: str) -> list[str]:
-    """``tokenize`` for a QUERY: also the ASCII words that are joined to Hangul.
+def query_terms(text: str) -> tuple[list[str], dict[str, tuple[str, float]]]:
+    """``tokenize`` for a QUERY. The second value maps each other form of a name to ``(name, weight)``.
 
-    A name with a particle ("ZX90R에서") gives the token, the fragments of the
-    name and the name itself. The fragments find documents that write the name
-    only in a joined form. A similar name shares almost all of them, so the name
-    is repeated once more than their number. The fragments of the particle are
-    left out: they match every document that uses the same particle.
+    A name with a particle ("ZX90R에서") counts as the name, as it does without
+    the particle. Its other forms find the documents that write the name only
+    with Hangul after it: the name with each common particle, and the fragments
+    of the name. They count less than the name (``query_idf``). So a similar
+    name, which has some of the fragments, stays below the name, and one name
+    does not outweigh the other words of the question. A name of two or three
+    characters is a fragment itself and needs no other forms.
 
     Hangul that is not a particle can be a part of the name ("LG전자"). Such a
-    token keeps its fragments, and its ASCII words are added once.
+    token keeps the ``tokenize`` output, and its ASCII words are added.
 
     Never use this function for documents: the stored index holds ``tokenize``
     output.
     """
+    text = text.lower()
+    names = dict(names_before_particles(text))
     tokens: list[str] = []
-    for token in re.sub(r"[^\w\s]", " ", text.lower()).split():
-        joined = _NAME_AND_PARTICLE_RE.fullmatch(token)
-        if joined:
-            name = joined.group(1)
-            fragments = [name[i:i + n] for n in (2, 3) if n < len(name) for i in range(len(name) - n + 1)]
-            tokens += [token, *fragments, *[name] * (len(fragments) + 1)]
-        else:
+    forms: dict[str, tuple[str, float]] = {}
+    for token in re.sub(r"[^\w\s]", " ", text).split():
+        name = names.get(token)
+        if name is None:
             tokens += tokenize(token)
             if HANGUL_RE.search(token):
                 tokens += _ASCII_PART_RE.findall(token)
-    return tokens
+            continue
+        tokens.append(name)
+        forms[token] = (name, JOINED_WEIGHT)
+        if len(name) > 3:
+            forms.update((name + particle, (name, JOINED_WEIGHT)) for particle in _COMMON_PARTICLES)
+            fragments = {name[i:i + n] for n in (2, 3) for i in range(len(name) - n + 1)}
+            for fragment in fragments:
+                forms.setdefault(fragment, (name, FRAGMENTS_WEIGHT / len(fragments)))
+    # A word that the question also has on its own is not a form.
+    for token in tokens:
+        forms.pop(token, None)
+    return tokens + sorted(forms), forms
 
 
 # Canonical relation-cue set. Widens vector/bm25/graph limits and graph_depth

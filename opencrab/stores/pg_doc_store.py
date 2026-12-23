@@ -379,8 +379,8 @@ class PgDocStore(_SqlDocStoreBase):
             return []
 
         # #1062: a name with a particle ("ZX90R에서") also matches as the name alone. The branch and the
-        # rank follow the question without the particle, so both questions give the same order.
-        toks += names_before_particles(query)
+        # rank follow the question without the particle.
+        toks += [name for _joined, name in names_before_particles(query)]
         bare = without_particles(query)
         short_token = any(len(t) < 3 for t in toks)
         table = self._table("doc_sources")
@@ -422,16 +422,19 @@ class PgDocStore(_SqlDocStoreBase):
                 ).fetchall()
             else:
                 # plainto_tsquery needs every word, so the two forms of the question are alternatives.
+                # Each one ranks alone: ts_rank of an OR query ignores the distance of the words.
                 tsquery = "plainto_tsquery('simple', :q)"
+                ts_rank = f"ts_rank(to_tsvector('simple', d.text), {tsquery})"
                 bare_params: dict[str, Any] = {}
                 if bare != query:
+                    ts_rank = f"GREATEST({ts_rank}, {ts_rank.replace(':q', ':bare')})"
                     tsquery = f"({tsquery} || plainto_tsquery('simple', :bare))"
                     bare_params["bare"] = bare
                 rows = conn.execute(
                     self._text(
                         f"""
                         SELECT d.source_id, d.text, d.metadata,
-                               ts_rank(to_tsvector('simple', d.text), {tsquery}) AS rank
+                               {ts_rank} AS rank
                         FROM {table} d
                         WHERE to_tsvector('simple', d.text) @@ {tsquery}{space_where} AND {pack_frag}
                         ORDER BY rank DESC

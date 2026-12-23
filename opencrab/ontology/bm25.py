@@ -20,7 +20,7 @@ from collections import Counter
 from typing import Any
 
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
-from opencrab.ontology.text_cues import query_tokens as _query_tokens
+from opencrab.ontology.text_cues import query_terms as _query_terms
 from opencrab.ontology.text_cues import tokenize as _tokenize
 
 logger = logging.getLogger(__name__)
@@ -76,6 +76,21 @@ def max_text_chars_setting() -> int | None:
 def bm25_idf(n: int, df: int) -> float:
     """Return the IDF of a term with document frequency ``df`` among ``n`` docs."""
     return math.log((n - df + 0.5) / (df + 0.5) + 1)
+
+
+def query_idf(n: int, df: dict[str, int], forms: dict[str, tuple[str, float]]) -> dict[str, float]:
+    """Return the IDF of each term in ``df``. ``forms`` comes from ``query_terms`` (#1062).
+
+    A form of a name has the IDF of the name at most, times its weight. A form
+    is often rarer than the name, but it does not say more.
+    """
+    idf = {}
+    for term, count in df.items():
+        idf[term] = bm25_idf(n, count)
+        if term in forms:
+            name, weight = forms[term]
+            idf[term] = weight * min(idf[term], bm25_idf(n, df.get(name, 0)))
+    return idf
 
 
 def bm25_score(
@@ -326,7 +341,7 @@ class BM25Index:
         exclude_prefix: str | None = None,
     ) -> list[tuple[int, float, str]]:
         """``(position, score, pack)`` of each match, best first, ties by position."""
-        q_tokens = _query_tokens(query)
+        q_tokens, forms = _query_terms(query)
         if not q_tokens or not self._docs:
             return []
 
@@ -371,7 +386,7 @@ class BM25Index:
         if not n_docs:
             return []
         avgdl = total_len / n_docs
-        idf = {term: bm25_idf(n_docs, count) for term, count in df.items()}
+        idf = query_idf(n_docs, df, forms)
         scores: list[tuple[int, float, str]] = []
         for i, pack_id, tf, dl in candidates:
             score = bm25_score(q_tokens, tf, idf, dl, avgdl)

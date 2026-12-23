@@ -23,7 +23,7 @@ from typing import Any
 
 from opencrab.observability.search_trace import observed
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_CUES
-from opencrab.ontology.text_cues import query_tokens as _query_tokens
+from opencrab.ontology.text_cues import query_terms as _query_terms
 from opencrab.ontology.text_cues import tokenize as _tokenize
 
 logger = logging.getLogger(__name__)
@@ -149,7 +149,9 @@ def _merge_duplicate(existing: dict[str, Any], item: dict[str, Any]) -> None:
         existing["graph_context"] = item["graph_context"]
 
 
-def _bm25_cross_score(query_tokens: list[str], doc_tokens: list[str], avgdl: float) -> float:
+def _bm25_cross_score(
+    query_tokens: list[str], doc_tokens: list[str], avgdl: float, weights: dict[str, float]
+) -> float:
     """BM25 score for a single (query, doc) pair."""
     if not query_tokens or not doc_tokens:
         return 0.0
@@ -160,7 +162,7 @@ def _bm25_cross_score(query_tokens: list[str], doc_tokens: list[str], avgdl: flo
         tf = tf_map.get(term, 0)
         if tf == 0:
             continue
-        idf = 1.0  # flat IDF since we can't compute corpus DF here
+        idf = weights.get(term, 1.0)  # flat IDF since we can't compute corpus DF here
         num = tf * (_K1 + 1)
         den = tf + _K1 * (1 - _B + _B * dl / max(avgdl, 1))
         score += idf * (num / den)
@@ -234,7 +236,8 @@ class Reranker:
             max_rrf = 1.0
 
         # BM25 cross-score (query vs each result's text)
-        q_tokens = _query_tokens(query)
+        q_tokens, forms = _query_terms(query)
+        weights = {term: weight for term, (_name, weight) in forms.items()}
         bm25_cross: dict[str, float] = {}
 
         if use_bm25_cross and q_tokens:
@@ -244,7 +247,7 @@ class Reranker:
             }
             avg_dl = sum(len(t) for t in doc_texts.values()) / max(len(doc_texts), 1)
             raw_bm25 = {
-                nid: _bm25_cross_score(q_tokens, toks, avg_dl)
+                nid: _bm25_cross_score(q_tokens, toks, avg_dl, weights)
                 for nid, toks in doc_texts.items()
             }
             max_bm25 = max(raw_bm25.values()) if raw_bm25 else 1.0

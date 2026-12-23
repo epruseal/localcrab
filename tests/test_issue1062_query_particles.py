@@ -1,7 +1,8 @@
 """#1062: 영문이나 코드에 조사가 붙은 질의도 그 낱말이 적힌 문서를 찾는다.
 
-색인을 만드는 ``tokenize``는 그대로 두고 질의를 나누는 쪽만 낱말을 더한다. 자료는 지어낸 것이다. 한 글자만 다른
-이름에 조사가 붙은 문서를 함께 둔다. 조각이 여러 개 맞는 그런 문서가 정답을 이기는 것이 이 결함의 한 모습이다.
+색인을 만드는 ``tokenize``는 그대로 두고 질의를 나누는 쪽만 고친다. 자료는 지어낸 것이다. 두 가지를 함께 본다.
+이름이 답인 질의에서는 한 글자만 다른 이름에 조사가 붙은 문서가 이기지 못해야 한다. 이름이 곁가지인 질의에서는
+이름만 적힌 문서가 나머지 낱말이 맞는 문서를 이기지 못해야 한다.
 """
 
 from __future__ import annotations
@@ -9,15 +10,24 @@ from __future__ import annotations
 import random
 import re
 import sqlite3
+import time
 
 import pytest
 
-from opencrab.ontology.bm25 import BM25Index
-from opencrab.ontology.pack_registry import PackInfo, _choose_by_content, choose_packs, score_pack
+from opencrab.ontology.bm25 import BM25Index, bm25_idf, query_idf
+from opencrab.ontology.pack_registry import (
+    PackInfo,
+    _choose_by_content,
+    choose_packs,
+    score_pack,
+    score_packs,
+)
 from opencrab.ontology.reranker import Reranker
 from opencrab.ontology.text_cues import (
+    FRAGMENTS_WEIGHT,
+    JOINED_WEIGHT,
     names_before_particles,
-    query_tokens,
+    query_terms,
     tokenize,
     without_particles,
 )
@@ -41,19 +51,21 @@ needs_node_bm25 = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0),
     ("ZX90R에서 각 문자가 뜻하는 것", ["ZX90R"], "ZX90R 각 문자가 뜻하는 것"),
     ("QNTAL을 쓰는 법과 zx90r의 차이", ["QNTAL", "zx90r"], "QNTAL 쓰는 법과 zx90r 차이"),
     ("ABC-1234에서는, my_code를", ["1234", "my_code"], "ABC-1234, my_code"),
-    ("ZX-4는 2026의", ["4", "2026"], "ZX-4 2026"),
-    # 조사가 아닌 말이 붙으면 다른 이름이다. 단위로도 쓰는 "만"과 "도"는 다른 조사 뒤에서만 조사다.
-    ("LG전자 GM대우 ZX90R용 ZX90R의미", [], None),
-    ("360도 100만 2026년 제23조의2에서 3가지", [], None),
-    ("360도에서 신형ZX90R에서", [], None),
-    ("ZX90R에서만 ZX90R에서도", ["ZX90R", "ZX90R"], "ZX90R ZX90R"),
+    ("ZX-4는 v2.1은 3M의 신형-ZX90R이", ["4", "1", "3M", "ZX90R"], "ZX-4 v2.1 3M 신형-ZX90R"),
+    ("ZX90R도 ZX90R만 ZX90R에서도 ZX90R로부터 ZX90R이라는", ["ZX90R"] * 5, "ZX90R ZX90R ZX90R ZX90R ZX90R"),
+    # 조사가 아닌 말이 붙으면 다른 이름이다.
+    ("LG전자 GM대우 ZX90R용 ZX90R의미 신형ZX90R에서", [], None),
+    # 숫자만 있으면 조사와 단위를 가를 수 없다. 글자 하나는 이름으로 보지 않는다.
+    ("3과 360도 100만 2024부터 2026년 제23조의2에서 3.5는 C는 _에서", [], None),
     # 다른 글자와 붙은 조각은 낱말이 아니다.
     ("café에서 naïve는 별자리를 하하ㅋㅋ", [], None),
     ("ZX90R manual, page 3", [], None),
     ("", [], None),
 ])
 def test_names_before_particles(text, names, bare):
-    assert names_before_particles(text) == names
+    pairs = names_before_particles(text)
+    assert [name for _joined, name in pairs] == names
+    assert all(joined in re.findall(r"\w+", text) and joined.startswith(name) for joined, name in pairs)
     assert without_particles(text) == (text if bare is None else bare)
 
 
@@ -85,33 +97,60 @@ def test_the_index_side_does_not_change():
 
 @pytest.mark.parametrize("text", ["건축 설계의 변경 이유", "ZX90R manual page 3", "제23조의2 2026년 개정", "혈자리를 찾는다", ""])
 def test_queries_without_a_joined_word_do_not_change(text):
-    assert query_tokens(text) == tokenize(text)
-    assert phrases(text) == [f'"{t}"' for t in re.findall(r"\w+", text)]
+    assert query_terms(text) == (tokenize(text), {})
+    assert phrases(text) == [(f'"{t}"', 1.0) for t in re.findall(r"\w+", text)]
 
 
-@pytest.mark.parametrize("text,expected", [
-    ("AB는", ["ab는", "ab"]),
-    ("C에서", ["c에서", "c"]),
-    ("GPX의", ["gpx의", "gp", "px", "gpx", "gpx", "gpx"]),
-    ("ZX-4는", ["zx", "4는", "4"]),
+@pytest.mark.parametrize("text,tokens", [
+    ("ZX90R에서", ["zx90r"]),
+    ("ABC-1234에서 측정", ["abc", "1234", "측정"]),
     # 조사가 아닌 말이 붙은 낱말은 조각을 그대로 두고 영문 낱말을 한 번 더한다.
     ("LG전자", [*tokenize("LG전자"), "lg"]),
     ("신형ZX90R", [*tokenize("신형ZX90R"), "zx90r"]),
     # 숫자만 있는 부분과 다른 글자와 붙은 조각은 더하지 않는다.
+    ("2026년형LG전자", [*tokenize("2026년형LG전자"), "lg"]),
     ("2026년 café에서 T맵", tokenize("2026년 café에서 T맵")),
 ])
-def test_query_tokens(text, expected):
-    assert query_tokens(text) == expected
+def test_the_words_that_count_in_full(text, tokens):
+    terms, forms = query_terms(text)
+    assert [t for t in terms if t not in forms] == tokens
+    assert not set(tokens) & set(forms)
 
 
-@pytest.mark.parametrize("name", ["zx90r", "qntalox", "internationalization"])
-def test_the_name_outweighs_every_fragment_of_a_similar_name(name):
-    """비슷한 이름의 문서는 조각을 나누어 갖는다. 서로 다른 낱말의 수는 전보다 늘지 않는다."""
-    old, new = tokenize(f"{name}에서"), query_tokens(f"{name}에서")
-    fragments = [t for t in new if t in name and t != name]
-    assert new.count(name) == len(fragments) + 1
-    assert set(new) - set(old) == {name}
-    assert len(set(new)) <= len(set(old))
+def test_the_other_forms_of_a_name():
+    """조사가 붙은 낱말은 하나마다, 조각은 모두 합쳐서 이름보다 가볍다."""
+    terms, forms = query_terms("ZX90R에서")
+    assert terms == ["zx90r", *sorted(forms)]
+    assert {name for name, _weight in forms.values()} == {"zx90r"}
+    fragments = {t: w for t, (_name, w) in forms.items() if t in "zx90r"}
+    assert set(fragments) == {"zx", "x9", "90", "0r", "zx9", "x90", "90r"}
+    assert sum(fragments.values()) == pytest.approx(FRAGMENTS_WEIGHT)
+    joined = set(forms) - set(fragments)
+    assert {"zx90r에서", "zx90r은", "zx90r의"} <= joined
+    assert all(t.startswith("zx90r") and forms[t][1] == JOINED_WEIGHT for t in joined)
+    # 조사의 조각("에서")은 같은 조사를 쓴 모든 문서와 맞으므로 없다.
+    assert not {"에서", "r에", "r에서"} & set(forms)
+    # 두세 글자 이름은 색인에 조각으로 들어 있어 다른 꼴이 필요 없다.
+    assert query_terms("RX7에서") == (["rx7", "rx7에서"], {"rx7에서": ("rx7", JOINED_WEIGHT)})
+    # 질의에 따로 있는 낱말은 온전히 센다.
+    assert "90" not in query_terms("ZX90R에서 90 번")[1]
+
+
+def test_a_form_never_says_more_than_the_name():
+    forms = {"zx90r은": ("zx90r", 0.7)}
+    common = query_idf(100, {"zx90r": 40, "zx90r은": 1, "표기": 3}, forms)
+    assert common == {"zx90r": bm25_idf(100, 40), "zx90r은": 0.7 * bm25_idf(100, 40), "표기": bm25_idf(100, 3)}
+    only_joined = query_idf(100, {"zx90r은": 1}, forms)
+    assert only_joined == {"zx90r은": 0.7 * bm25_idf(100, 1)}
+
+
+def test_long_questions_stay_linear():
+    """겹쳐 되짚는 정규식은 이 길이에서 몇 초가 걸린다."""
+    started = time.perf_counter()
+    for text in ("가" * 20_000, "1-" * 10_000, "a_" * 10_000 + "é", "12" * 10_000 + "가", "A-" * 10_000 + "는"):
+        query_terms(text)
+        without_particles(text)
+    assert time.perf_counter() - started < 5
 
 
 # ---------------------------------------------------------------------------
@@ -122,7 +161,8 @@ def test_the_name_outweighs_every_fragment_of_a_similar_name(name):
 def _similar(name: str, i: int) -> str:
     """이름의 첫 글자부터 차례로 한 자리만 다른 이름."""
     at = [k for k, c in enumerate(name) if c.isalnum()][-1 - i % len(name.replace("-", "").replace("_", ""))]
-    return name[:at] + ("7" if name[at].isdigit() else "g" if name[at].islower() else "G") + name[at + 1:]
+    other = "78" if name[at].isdigit() else "gh" if name[at].islower() else "GH"
+    return name[:at] + other[name[at] == other[0]] + name[at + 1:]
 
 
 def _bodies(name: str, form: str) -> dict[str, str]:
@@ -152,28 +192,55 @@ def test_memory_bm25_puts_the_named_document_first(name):
         assert index.search(question.format(name), limit=3, pack_ids=["p"])[0]["node_id"] == "right"
 
 
-@pytest.mark.parametrize("form", ["를", "용", "시리즈"])
-@pytest.mark.parametrize("name", ["ZX90R", "QNTAL"])
+@pytest.mark.parametrize("form", ["를", "에서", "에서는"])
+@pytest.mark.parametrize("name", ["ZX90R", "QNTAL", "RX7"])
 def test_a_document_with_only_the_joined_form_is_still_found(name, form):
-    """조각을 질의에서 빼면 잃는 문서다."""
+    """조사가 질의와 달라도 같은 이름이다. 조사를 뺀 이름만으로 찾으면 잃는 문서다."""
     index = BM25Index.build(_nodes(name, form))
     assert index.search(JOINED.format(name), limit=3, pack_ids=["p"])[0]["node_id"] == "right"
 
 
-def test_a_noun_joined_to_the_name_keeps_the_exact_document_first():
-    """조사가 아닌 말까지 무게를 주면 "Bluetooth"만 적힌 문서가 "Bluetooth장치"를 이긴다."""
-    texts = {"exact": "Bluetooth장치", "word": "Bluetooth"}
-    index = BM25Index.build([{"node_id": k, "space": "s", "node_type": "Note", "pack_id": "p", "properties": {"text": t}}
-                             for k, t in texts.items()])
-    assert [h["node_id"] for h in index.search("Bluetooth장치", limit=3, pack_ids=["p"])] == ["exact", "word"]
+OTHERS = {f"o{i}": f"{word} 신청 절차" for i, word in enumerate(["휴가", "회의실", "명함", "교육", "보안"])}
+# (문서, 질의). 정답의 id는 right다. 설계 판정과 구현 판정이 찾은 반례가 들어 있다.
+CASES = {
+    "a short similar document": ({"right": "ZX90R 제품 사양 설명서", "similar": "YX90R에서"}, "ZX90R에서"),
+    "a longer name": ({"right": "RX7", **{f"s{i}": f"RX7{i}에서" for i in range(4)}, **OTHERS}, "RX7에서"),
+    "a noun is a part of the name": ({"right": "Bluetooth장치", "word": "Bluetooth"}, "Bluetooth장치"),
+    "two names": ({"right": "Bluetooth WiFi", **{f"s{i}": "Bluetooth Bluetooth" for i in range(4)}, **OTHERS},
+                  "Bluetooth와 WiFi"),
+    "the name is beside the point": (
+        {"right": "컨테이너 배포 실패 원인 정리", "a": "Docker 로고 색상 안내", "b": "Docker 요금제 비교",
+         "c": "Docker 행사 후기", "d": "Docker에서 책 추천", **OTHERS}, "Docker에서 배포 실패 원인 정리"),
+    "a particle on the other name": (
+        {"right": "ZX90R 부품 교체", **{f"s{i}": f"OpenCrab {w}" for i, w in enumerate(["소개", "설치", "요금", "후기"])},
+         "j": "OpenCrab에서 보기", **OTHERS}, "OpenCrab에서 ZX90R 부품 교체"),
+    "a lesson number": ({"right": "한국어 3과 본문", "a": "한국어 3 단원", "b": "한국어 5과 본문"}, "한국어 3과"),
+    "a year": ({"right": "건축 허가 기준 변경", **{f"s{i}": f"2024 {w}" for i, w in enumerate(["소개", "설치", "요금"])}, **OTHERS},
+               "2024부터 건축 허가 기준 변경"),
+}
 
 
-def test_a_short_similar_document_does_not_win():
-    """설계 판정의 반례. 첫 글자가 다르고 같은 조사가 붙은 짧은 문서다."""
-    texts = {"right": "ZX90R 제품 사양 설명서", "similar": "YX90R에서"}
-    index = BM25Index.build([{"node_id": k, "space": "s", "node_type": "Note", "pack_id": "p", "properties": {"text": t}}
-                             for k, t in texts.items()])
-    assert index.search("ZX90R에서", limit=3, pack_ids=["p"])[0]["node_id"] == "right"
+def _index(texts: dict[str, str]) -> BM25Index:
+    return BM25Index.build([{"node_id": k, "space": "s", "node_type": "Note", "pack_id": "p",
+                             "properties": {"text": t, "pack_id": "p"}} for k, t in texts.items()])
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_the_right_document_stays_first(case):
+    texts, question = CASES[case]
+    assert _index(texts).search(question, limit=3, pack_ids=["p"])[0]["node_id"] == "right"
+
+
+@pytest.mark.parametrize("case", set(CASES) - {"a short similar document"})
+def test_the_reranker_keeps_the_right_document_first(case):
+    texts, question = CASES[case]
+    results = [{"node_id": k, "text": t, "source": "vector", "score": 0.5} for k, t in texts.items()]
+    assert Reranker().rerank(question, [results], top_k=None)[0]["node_id"] == "right"
+
+
+def _ranked(hits: list[dict]) -> list[tuple[str, float]]:
+    """점수와 문서. 같은 점수끼리의 순서는 두 색인의 문서 순서를 따르므로 보지 않는다."""
+    return sorted(((h["node_id"], h["score"]) for h in hits), key=lambda x: (-x[1], x[0]))
 
 
 @needs_node_bm25
@@ -197,7 +264,12 @@ def test_the_stored_node_index_gives_the_same_result(tmp_path, monkeypatch, prun
                 hits, _warnings = store.node_bm25_search(question, pack_ids=[pack], spaces=None, limit=5, per_pack=False)
                 assert hits[0]["node_id"] == f"{pack}:right"
                 memory = index.search(question, limit=5, pack_ids=[pack])
-                assert [(h["node_id"], h["score"]) for h in hits] == [(h["node_id"], h["score"]) for h in memory]
+                assert _ranked(hits) == _ranked(memory)
+                everywhere = ["p" + n.replace("-", "") for n in NAMES]
+                by_pack, _warnings = store.node_bm25_search(question, pack_ids=everywhere, spaces=None, limit=3, per_pack=True)
+                memory = index.search_per_pack(question, limit=3, pack_ids=everywhere)
+                assert {p: _ranked(h) for p, h in by_pack.items()} == {p: _ranked(h) for p, h in memory.items()}
+                assert by_pack[pack][0]["node_id"] == f"{pack}:right"
         assert bool(calls) == pruned
     finally:
         store.close()
@@ -214,13 +286,11 @@ def sources(request, tmp_path):
 
 
 # 짧은 낱말이 있으면 PostgreSQL은 ILIKE로 찾는다. 없으면 모든 낱말을 요구하는 tsquery로 찾는다.
-@pytest.mark.parametrize("tail", ["각 문자가", "표기"])
+@pytest.mark.parametrize("tail", ["각 문자가", "표기해설 시험자료"])
 @pytest.mark.parametrize("name", ["ZX90R", "QNTAL", "ABC-1234"])
 def test_source_search_finds_the_named_source(sources, name, tail):
-    if tail == "표기":
-        tail = "국물 표기해설"
     for key, text in _bodies(name, " ").items():
-        sources.upsert_source(key, f"{text} 표기해설", {"pack_id": "p"})
+        sources.upsert_source(key, f"{text} 표기해설 시험자료", {"pack_id": "p"})
     found = {}
     for question in (f"{name}에서 {tail}", f"{name} {tail}"):
         hits = sources.keyword_search(question, pack_ids=["p"], limit=3)
@@ -237,10 +307,27 @@ def test_the_strict_postgresql_query_keeps_the_joined_form(pg_store):
     assert {h["source_id"] for h in hits} == {"joined", "apart"}
 
 
-@pytest.mark.parametrize("joined,apart", [("AI에서 사용법", "AI 사용법"), ("ZX90R에서 오류", "ZX90R 오류")])
+def test_the_source_index_counts_a_name_once(tmp_path):
+    """이름의 두 꼴이 다 적힌 원문이 나머지 낱말까지 맞는 원문을 이기지 않는다."""
+    store = LocalSQLDocStore(str(tmp_path / "doc.db"))
+    try:
+        for key, text in {"both": "ZX90R에서 바다 ZX90R", "right": "ZX90R 측정오류 해설", **OTHERS}.items():
+            store.upsert_source(key, text, {"pack_id": "p"})
+        for question in ("ZX90R에서 측정오류", "ZX90R 측정오류", "ZX90R도 측정오류"):
+            assert store.keyword_search(question, pack_ids=["p"], limit=3)[0]["source_id"] == "right"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("joined,apart", [
+    ("AI에서 사용법", "AI 사용법"), ("ZX90R에서 오류", "ZX90R 오류"), ("ZX90R에서 측정값 보고서", "ZX90R 측정값 보고서")])
 def test_postgresql_ranks_both_questions_alike(pg_store, joined, apart):
     """짧은 이름은 조사가 붙어도 같은 길로 찾고, 순위도 조사를 뺀 질의로 매긴다."""
-    for key, text in {"name": "AI", "right": "ZX90R 오류 설명서", "similar": "ZX90S에서 오류", "both": "AI 사용법"}.items():
+    far = " ".join(f"낱말{i}" for i in range(40))
+    for key, text in {
+        "name": "AI", "right": "ZX90R 오류 설명서", "similar": "ZX90S에서 오류", "both": "AI 사용법",
+        "near": "ZX90R 측정값 보고서", "far": f"ZX90R {far} 측정값 {far} 보고서 {far} 보고서 측정값 {far} 보고서 측정값",
+    }.items():
         pg_store.upsert_source(key, text, {"pack_id": "p"})
     order = [h["source_id"] for h in pg_store.keyword_search(apart, pack_ids=["p"], limit=10)]
     assert order
@@ -250,9 +337,12 @@ def test_postgresql_ranks_both_questions_alike(pg_store, joined, apart):
 def test_the_cross_score_of_the_reranker_uses_the_word():
     results = [{"node_id": key, "text": text, "source": "vector", "score": 0.5}
                for key, text in reversed(_bodies("ZX90R", " ").items())]
-    ranked = Reranker().rerank(JOINED.format("ZX90R"), [results], top_k=None, use_bm25_cross=True)
-    scores = {r["node_id"]: r["rerank_score"] for r in ranked}
-    assert scores["right"] > max(scores[f"similar{i}"] for i in range(5))
+    scores = []
+    for question in (JOINED, APART):
+        ranked = Reranker().rerank(question.format("ZX90R"), [results], top_k=None, use_bm25_cross=True)
+        scores.append({r["node_id"]: r["rerank_score"] for r in ranked})
+    for found in scores:
+        assert found["right"] > max(found[f"similar{i}"] for i in range(5))
 
 
 # ---------------------------------------------------------------------------
@@ -273,16 +363,26 @@ def test_a_pack_with_the_name_is_chosen_with_and_without_a_particle(field, name)
 
 def test_a_noun_after_the_name_does_not_open_the_gate():
     """"LG전자"는 "LG"와 다른 이름이다. 관문이 열리면 본문에 "LG전자"가 있는 팩을 찾는 탐침이 돌지 않는다."""
-    lg = PackInfo(pack_id="a", title="LG", keywords=["LG"])
-    assert score_pack("LG전자 냉장고", lg) == (0.0, [])
-    turn = PackInfo(pack_id="turn", title="360도")
-    assert [c[0] for c in choose_packs("360도", [PackInfo(pack_id="360"), turn])] == [turn]
+    assert score_packs("LG전자 냉장고", [PackInfo(pack_id="a", title="LG", keywords=["LG"])]) == []
+
+
+@pytest.mark.parametrize("title,short", [("360도", "360"), ("한국어 3과", "3"), ("AI와 건강", "ai")])
+def test_a_particle_that_is_a_part_of_the_title(title, short):
+    """질의에 적힌 그대로가 팩의 이름이면, 조사를 뺀 이름의 팩이 이기지 않는다."""
+    exact = PackInfo(pack_id="exact", title=title)
+    assert choose_packs(f"{title} 요약", [PackInfo(pack_id=short), exact])[0][0] == exact
+
+
+def test_the_particle_stays_out_when_no_title_has_it():
+    """다른 팩의 이름이 질의에 있어도, 그 이름에 조사가 든 것이 아니면 조사를 뺀 질의도 본다."""
+    named, other = PackInfo(pack_id="named", title="ZX90R"), PackInfo(pack_id="other", title="표기")
+    assert [c[0] for c in choose_packs("ZX90R에서 표기", [other, named], limit=2)] == [named, other]
 
 
 def test_a_title_with_an_underscore():
-    pack = PackInfo(pack_id="p", title="A_BC")
-    assert score_pack("A_BC에서", pack) == score_pack("A_BC", pack)
-    assert score_pack("A_BC", pack)[0] > 50
+    packs = [PackInfo(pack_id="p", title="A_BC")]
+    assert score_packs("A_BC에서", packs) == score_packs("A_BC", packs)
+    assert score_packs("A_BC", packs)[0][1] > 50
 
 
 def test_hangul_fragments_still_do_not_open_the_gate():
@@ -290,26 +390,28 @@ def test_hangul_fragments_still_do_not_open_the_gate():
     pack = PackInfo(pack_id="p2", title="자리", description="자리", keywords=["자리"])
     for question in ("x자리", "ab자리", "혈1자리", "혈자리를"):
         assert score_pack(question, pack) == (0.0, [])
+        assert score_packs(question, [pack]) == []
 
 
-@needs_node_bm25
-def test_the_content_probe_finds_the_pack_that_holds_the_name(tmp_path):
-    store = LocalSQLDocStore(str(tmp_path / "doc.db"))
-    try:
-        store.upsert_node_doc("s", "Note", "r", {"text": "ZX90R 표기 해설", "pack_id": "small"})
-        for i in range(30):
-            store.upsert_node_doc("s", "Note", f"o{i}", {"text": f"ZX90{'GHJ'[i % 3]}에서 바다 {i}", "pack_id": "big"})
-        fts = {p: store.keyword_search("ZX90R에서", pack_ids=[p], limit=50) for p in ("small", "big")}
+class _Probe:
+    """팩마다 문서 전부를 적중으로 낸다."""
 
-        class Probe:
-            def _bm25_search(self, question, spaces, limit, *, pack_ids):
-                return store.node_bm25_search(question, pack_ids=pack_ids, spaces=spaces, limit=limit, per_pack=False)[0]
+    def __init__(self, texts: dict[str, list[str]]):
+        self.texts = texts
 
-            def _fts_search(self, question, spaces, limit, *, pack_ids):
-                return fts[pack_ids[0]]
+    def _bm25_search(self, question, spaces, limit, *, pack_ids):
+        return [{"pack_id": p, "text": t, "score": 1.0} for p in pack_ids for t in self.texts[p]]
 
-        packs = [PackInfo(pack_id="big"), PackInfo(pack_id="small")]
-        chosen, _truncated = _choose_by_content("ZX90R에서", packs, Probe(), None)
-        assert [(c[0].pack_id, c[2]) for c in chosen] == [("small", ["zx90r"])]
-    finally:
-        store.close()
+    def _fts_search(self, question, spaces, limit, *, pack_ids):
+        return []
+
+
+@pytest.mark.parametrize("texts", [
+    {"a_other": ["ZX90R에서 바다 산책", "ZX90R 바다 사진"], "right": ["ZX90R 측정오류"]},
+    {"right": ["ZX90R에서 측정오류"], "z_other": ["ZX90R에서 바다", "ZX90R 사진"]},
+    {"a_other": ["ZX90R 바다", "ZX90S에서 측정"], "right": ["ZX90R 측정오류"]},
+])
+def test_the_content_probe_counts_a_name_once(texts):
+    packs = [PackInfo(pack_id=p) for p in texts]
+    chosen, _truncated = _choose_by_content("ZX90R에서 측정오류", packs, _Probe(texts), None)
+    assert [(c[0].pack_id, c[2]) for c in chosen] == [("right", ["zx90r", "측정오류"])]

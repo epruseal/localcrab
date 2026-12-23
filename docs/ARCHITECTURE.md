@@ -273,8 +273,9 @@ ctx["hybrid"].invalidate_bm25_cache()  # → epoch를 올려 재빌드 후 atomi
 > 구현은 `opencrab/stores/local_sql_doc_store.py`와 `opencrab/stores/pg_doc_store.py`를 참고한다.
 
 > **조사가 붙은 이름(#1062):** `ZX90R에서`는 문서의 낱말 `zx90r`과 다른 낱말이 된다. 그래서 질의를 나눌
-> 때만 조사를 뺀 이름을 더한다. BM25와 재정렬, 원문 FTS, 팩 자동 선택이 `opencrab/ontology/text_cues.py`의
-> 규칙 하나를 함께 쓴다. BM25에서는 이름을 되풀이해, 조각만 맞는 비슷한 이름의 문서가 이기지 못하게 한다.
+> 때는 조사를 뺀 이름을 센다. BM25와 재정렬, 원문 FTS, 팩 자동 선택이 `opencrab/ontology/text_cues.py`의
+> 규칙 하나를 함께 쓴다. BM25는 이름의 다른 꼴(흔한 조사가 붙은 낱말과 두세 글자 조각)도 찾되 이름보다
+> 가볍게 센다. 그래서 붙은 꼴로만 적힌 문서를 찾고, 비슷한 이름이나 질의의 나머지 낱말을 밀어내지 않는다.
 > 색인은 `tokenize`로 만든다. 그 결과를 바꾸면 노드 BM25 색인을 다시 만들어야 한다.
 
 이 경로에서 JSON 파일 백엔드는 매 쿼리마다 `nodes.json` 전체를 파싱한다. 데이터가

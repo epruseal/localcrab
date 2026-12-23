@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.observability.search_trace import decision, observed, span
-from opencrab.ontology.text_cues import without_particles
+from opencrab.ontology.text_cues import names_before_particles, without_particles
 
 logger = logging.getLogger(__name__)
 
@@ -213,19 +213,25 @@ def _whole_tokens(text: str) -> set[str]:
     return {m for m in _WHOLE_TOKEN_RE.findall(text) if m not in _STOPWORDS}
 
 
-def _question_tokens(question: str) -> set[str]:
-    """질의의 온 낱말에, 조사를 뺀 이름을 더한다(#1062).
-
-    팩과 문서에는 쓰지 않는다. 조사가 아닌 말이 붙은 낱말은 그대로 하나이므로 #400이 막은 조각은 생기지 않는다.
-    """
-    return _whole_tokens(question) | _whole_tokens(without_particles(question or ""))
-
-
 def _ordered_whole_tokens(text: str) -> list[str]:
     """`_whole_tokens()`의 순서 보존 버전. `_phrase_tokens_in_order()`의
     연속 부분열 비교에 쓴다 -- 집합은 순서를 버리므로 이 비교에는 못 쓴다."""
     text = (text or "").lower()
     return [m for m in _WHOLE_TOKEN_RE.findall(text) if m not in _STOPWORDS]
+
+
+def _question_words(question: str) -> dict[str, str]:
+    """Map each whole token of ``question`` that a text can hold to the word it counts as.
+
+    A name with a particle and the name alone are one word (#1062). Otherwise a
+    pack with both forms gets two matches for one name.
+    """
+    words = {token: token for token in _whole_tokens(without_particles(question or ""))}
+    for joined, name in names_before_particles((question or "").lower()):
+        parts, name_parts = _ordered_whole_tokens(joined), _ordered_whole_tokens(name)
+        if parts and name_parts and name_parts[-1] in words:
+            words[parts[-1]] = name_parts[-1]
+    return words
 
 
 def _phrase_at_boundary(phrase: str, text: str) -> bool:
@@ -310,7 +316,7 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     # "직업분포" 같은 붙여쓴 복합어가 "직업 분포" 공백 질의와 게이트에서 못
     # 만난다. keywords/tags 는 원래부터 자유 텍스트가 아니라 태그이므로
     # 토큰화하지 않고 원문을 소문자로만 바꿔 그대로 쓴다(변경 없음).
-    q_whole = _question_tokens(question)
+    q_whole = _whole_tokens(question)
 
     pack_tokens_all = (
         _tokens(pack.pack_id) | _whole_tokens(pack.pack_id)
@@ -357,25 +363,21 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     # 원본 결함은 순서 축, 하이픈-공백 관용은 별개로 이미 받아들여진
     # 기능) 세 보너스가 서로 다른 두 방식을 쓰는 것은 통일해야 할 불일치가
     # 아니다.
-    #
-    # #1062: 영문이나 코드 바로 뒤의 조사를 뺀 질의로도 본다. "ZX90R에서"가 제목 "ZX90R"과 맞아야 한다. 조사가
-    # 아닌 말이 붙은 "LG전자"는 "LG"로 보지 않는다.
-    q_texts = {q_lower, without_particles(q_lower)}
-    q_seqs = [_ordered_whole_tokens(text) for text in q_texts]
+    q_whole_seq = _ordered_whole_tokens(question)
 
     pack_id_seq = _ordered_whole_tokens(pack.pack_id)
-    if pack_id_seq and any(_phrase_tokens_in_order(pack_id_seq, seq) for seq in q_seqs):
+    if pack_id_seq and _phrase_tokens_in_order(pack_id_seq, q_whole_seq):
         score += 100.0
         matched.append(f"pack_id:{pack.pack_id}")
 
     title_lower = pack.title.strip().lower()
-    if title_lower and any(_phrase_at_boundary(title_lower, text) for text in q_texts):
+    if title_lower and _phrase_at_boundary(title_lower, q_lower):
         score += 50.0
         matched.append("title")
 
     if pack.source_label:
         source_seq = _ordered_whole_tokens(pack.source_label)
-        if source_seq and any(_phrase_tokens_in_order(source_seq, seq) for seq in q_seqs):
+        if source_seq and _phrase_tokens_in_order(source_seq, q_whole_seq):
             score += 30.0
             matched.append(f"source:{pack.source_label}")
 
@@ -413,6 +415,30 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     return score, unique_matched
 
 
+def score_packs(question: str, packs: list[PackInfo]) -> list[tuple[PackInfo, float, list[str]]]:
+    """Score ``packs`` with ``score_pack`` and return the ones above 0, best first.
+
+    ``choose_packs`` and ``content_pack_list(query=...)`` both use this function,
+    so they give one pack the same score and order. Packs with equal scores are
+    in ``pack_id`` order.
+
+    #1062: a question with particles after its names ("ZX90R에서") is also
+    scored without them, and each pack keeps its better score. This does not
+    happen when the question names a pack that has such a word in its own name:
+    in "AI와 건강" the particle is a part of the title, and a pack "AI" must not win.
+    """
+    scored = [(pack, *score_pack(question, pack)) for pack in packs]
+    joined = {token for token, word in _question_words(question).items() if token != word}
+    if joined and not any(
+        {f"pack_id:{pack.pack_id}", "title", f"source:{pack.source_label}"} & set(matched)
+        and joined & _whole_tokens(f"{pack.pack_id} {pack.title} {pack.source_label or ''}")
+        for pack, _score, matched in scored
+    ):
+        bare = without_particles(question)
+        scored = [max(entry, (entry[0], *score_pack(bare, entry[0])), key=lambda e: e[1]) for entry in scored]
+    return sorted((entry for entry in scored if entry[1] > 0.0), key=lambda e: (-e[1], e[0].pack_id))
+
+
 def choose_packs(
     question: str,
     packs: list[PackInfo],
@@ -430,13 +456,7 @@ def choose_packs(
         return []
     threshold = _env_min_score() if min_score is None else float(min_score)
 
-    scored: list[tuple[PackInfo, float, list[str]]] = []
-    for pack in packs:
-        score, matched = score_pack(question, pack)
-        if score >= threshold and score > 0.0:
-            scored.append((pack, score, matched))
-    scored.sort(key=lambda item: (-item[1], item[0].pack_id))
-    return scored[: max(1, limit)]
+    return [entry for entry in score_packs(question, packs) if entry[1] >= threshold][: max(1, limit)]
 
 
 # ---------------------------------------------------------------------------
@@ -466,14 +486,13 @@ def _accumulate(
     (§4.3). BM25 히트는 top-level ``pack_id``, FTS 히트는
     ``metadata.pack_id``에 소속 팩이 실려 온다.
     """
-    q_whole = _question_tokens(question)
+    words = _question_words(question)
     for hit in (*bm25_hits, *fts_hits):
         hit_pid = hit.get("pack_id") or (hit.get("metadata") or {}).get("pack_id")
         text = hit.get("text") or ""
         if hit_pid != pid or not text:
             continue
-        hit_whole = _whole_tokens(text)
-        matched = q_whole & hit_whole
+        matched = {words[token] for token in _whole_tokens(text) if token in words}
         if not matched:
             continue
         pack_hits.setdefault(pid, set()).update(matched)

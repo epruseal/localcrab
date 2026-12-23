@@ -31,7 +31,7 @@ from typing import Any
 
 import numpy as np
 
-from opencrab.ontology.text_cues import names_before_particles
+from opencrab.ontology.text_cues import JOINED_WEIGHT, names_before_particles
 from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS
@@ -276,14 +276,18 @@ class _Bound:
         return rows
 
 
-def phrases(query: str) -> list[str]:
-    """Return the quoted FTS5 phrase of each ``\\w+`` token, in query order.
+def phrases(query: str) -> list[tuple[str, float]]:
+    """Return the quoted FTS5 phrase of each ``\\w+`` token with its weight, in query order.
 
     The names that ``names_before_particles`` finds follow (#1062). They are
-    ASCII words, so no phrase can hold a quote or an operator.
+    ASCII words, so no phrase can hold a quote or an operator. The joined form
+    of a name counts less, so a row with both forms does not count it twice.
     """
+    names = names_before_particles(query or "")
+    joined = {token for token, _name in names}
     tokens = re.findall(r"\w+", query or "", flags=re.UNICODE)
-    return [f'"{token}"' for token in (*tokens, *names_before_particles(query or ""))]
+    return [(f'"{token}"', JOINED_WEIGHT if token in joined else 1.0) for token in tokens] + [
+        (f'"{name}"', 1.0) for _token, name in names]
 
 
 def idf(n_rows: int, n_hits: int) -> float:
@@ -580,7 +584,7 @@ def rank(
     avgdl_whole = float(tokens_whole) / float(n_whole)
     # Per distinct phrase: positions in ``in_scope`` of the matching rows and their counts.
     found: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for phrase in dict.fromkeys(quoted):
+    for phrase in dict.fromkeys(phrase for phrase, _weight in quoted):
         matched = conn.execute(
             f"SELECT rowid, bm25({FTS}, 0.0, :weight) FROM {FTS} WHERE {FTS} MATCH :match",
             {"weight": INVERT_WEIGHT, "match": phrase},
@@ -610,12 +614,12 @@ def rank(
     avgdl_scope = float(in_scope.tokens) / float(n_scope)
     norm = 1 - B + B * in_scope.lengths[candidates] / avgdl_scope
     scores = np.zeros(len(candidates))
-    for phrase in quoted:
+    for phrase, weight in quoted:
         where, counts = found[phrase]
         freq = np.zeros(len(candidates))
         slot, present = _locate(candidates, where)
         freq[slot[present]] = counts[present]
-        phrase_idf = idf(n_scope, len(where))
+        phrase_idf = idf(n_scope, len(where)) * weight
         # FTS5 operation order: score += idf * ((f * (k1 + 1)) / (f + k1 * norm)).
         scores = scores + phrase_idf * ((freq * (K1 + 1.0)) / (freq + K1 * norm))
     rowids = in_scope.rowids[candidates]
