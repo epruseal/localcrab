@@ -146,7 +146,7 @@ def test_a_set_with_versions_gets_a_new_epoch(tmp_path, monkeypatch):
 @pytest.mark.parametrize("name", [
     "ledger.json", "single.db", "opencrab.db", "vectors.db", "single.db-wal", "single.db.lifetime.lock",
     "single.db.restore-saved-1", "data-dir-id", "delete-pack-journals", "packs/a.json", "graph.kuzu", "notes.txt",
-    "single-root.new", "single-root.new/MANIFEST.json", "write.lock/a.txt", "billing.db.lock/a.txt",
+    "single-root.new", "single-root.new/MANIFEST.json", "single-root.new/single.db", "write.lock/a.txt", "billing.db.lock/a.txt",
 ])
 def test_a_folder_with_any_other_file_is_not_new(lost, name):
     target = lost.folder / name
