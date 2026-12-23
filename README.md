@@ -40,7 +40,7 @@ opencrab init
 
 설정은 실제 환경변수, 현재 디렉터리의 `.env`, 표준 환경 파일(`~/.openclaw/localcrab-kure.env`, `LOCALCRAB_ENV_FILE`로 바꿀 수 있음) 순으로 읽는다. 앞의 것이 뒤의 것을 덮는다. `LOCAL_DATA_DIR`의 기본값은 `~/.local/share/localcrab`이다. `SINGLE_SQLITE_FILE`은 적지 않는다. 적었으면 `opencrab init`이 거부된다. 끊긴 `opencrab init`은 다시 실행하면 이어서 끝난다.
 
-노드와 원문을 쓰기 전에 임베딩을 준비한다. 임베딩 서버(`OPENAI_API_BASE`)를 켜거나 로컬 모델을 쓰는 `gguf`를 함께 설치한다([임베딩 백엔드](#임베딩-백엔드)). 단일 파일은 임베딩하지 못한 노드와 원문을 저장하지 않고 쓰기를 거부한다. `EMBED_DIM`과 `VECTOR_COLLECTION`은 벡터 표를 처음 만들 때 굳는다. 그 전에는 바꿀 수 있다.
+노드와 원문을 쓰기 전에 임베딩을 준비한다. 임베딩 서버(`OPENAI_API_BASE`)를 켜거나 로컬 모델을 쓰는 `gguf`를 함께 설치한다([임베딩 백엔드](#임베딩-백엔드)). 단일 파일은 임베딩하지 못한 노드와 원문을 저장하지 않고 쓰기를 거부한다. `EMBED_DIM`과 `VECTOR_COLLECTION`은 벡터 저장소를 처음 열 때 굳는다. `opencrab status`나 `query` 같은 읽기도 연다. 그래서 `opencrab init` 바로 뒤에, 다른 명령을 쓰기 전에 정한다. `init` 전의 다른 명령은 파일을 만들지 않고 `init`을 안내한다.
 
 ### 3. 실행
 
@@ -460,7 +460,7 @@ opencrab serve
 | `MCP_PROTOCOL_VERSIONS` | _(비어 있음 = 내장 버전 전부)_ | `/mcp`(stdio 서버도 같다)가 받을 프로토콜 버전을 내장 집합의 부분집합으로 제한한다(쉼표 구분). 모르는 버전은 기동을 거부한다. [docs/mcp-protocol-compat.md](docs/mcp-protocol-compat.md) |
 | `MCP_ALLOWED_ORIGINS` | _(비어 있음 = loopback 출처만)_ | `/mcp`와 `/status` Origin 검사의 허용 목록(`http(s)://host[:port]`, 쉼표 구분). 형식이 틀리면 기동을 거부한다 |
 | `OPENCRAB_CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | REST 앱(`apps/api`)의 CORS 허용 출처(쉼표 구분). 빈 값으로 두면 교차 출처 접근을 모두 막는다(wildcard로 열리지 않는다) |
-| `OPENCRAB_BOOTSTRAP_ON_EMPTY` | _(꺼짐)_ | `1`이면 stdio MCP 서버가 로컬 사용자가 없을 때 시작하면서 자동으로 만든다. `STORAGE_MODE=sqlite`와 명시한 `LOCAL_DATA_DIR`가 필요하다. 저장소 파일이 일부만 있는 폴더에는 만들지 않고 이유를 알린다. 비어 있거나 `0`은 꺼짐이고 그 밖의 값은 기동을 거부한다. 단일 파일 배치에서는 사용자를 만들지 않는다 |
+| `OPENCRAB_BOOTSTRAP_ON_EMPTY` | _(꺼짐)_ | `1`이면 stdio MCP 서버가 로컬 사용자가 없을 때 시작하면서 자동으로 만든다. `STORAGE_MODE=sqlite`와 명시한 `LOCAL_DATA_DIR`가 필요하다. 저장소 파일이 일부만 있는 폴더에는 만들지 않고 이유를 알린다. 비어 있거나 `0`은 꺼짐이고 그 밖의 값은 기동을 거부한다. 새 폴더에는 단일 파일과 사용자를 함께 만든다. 이미 있는 단일 파일에는 사용자를 더하지 않는다 |
 | `OPENCRAB_TIER` | `free` | REST 앱의 등급(`free` \| `pro` \| `api`, 그 밖의 값은 `free`). `free`는 벡터와 소스 수에 상한을 둔다 |
 | `PORT` | `8001` | `python -m apps.api.main`으로 띄운 REST 앱의 포트(`0.0.0.0`에 바인드한다. 루프백만 열려면 `uvicorn apps.api.main:app --host 127.0.0.1 --ws none`을 쓴다. `--ws none`이 없으면 DEBUG 로그에 WebSocket 요청의 `Authorization` 헤더가 남는다) |
 | `JSONL_SHARD_LIMIT` | `41943040` (40 MiB) | Pack JSONL 샤드 하나의 바이트 상한 |

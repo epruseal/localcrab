@@ -593,7 +593,7 @@ class LocalPrincipalDisabledError(LocalPrincipalRequiredError):
     """로컬 사용자가 있지만 비활성이다. 새로 만들 수 없고 다시 켜야 한다."""
 
 
-def require_local_principal() -> Principal:
+def require_local_principal(settings: Any = None) -> Principal:
     """Return the enabled local-user Principal, or raise with what to do.
 
     stdio has no per-request identity: the transport's trust boundary is the
@@ -620,12 +620,14 @@ def require_local_principal() -> Principal:
     would send an operator chasing the wrong problem. A single SQLite file
     does not get that far: ``make_auth_sql_store`` refuses a published file
     that lost the table and names it (#954).
+
+    ``settings`` names another data folder. The default is ``get_settings()``.
     """
     from opencrab.config import get_settings
     from opencrab.stores._data_folder import lost_registry_advice
     from opencrab.stores.factory import make_auth_sql_store, refuse_unready_folder
 
-    settings = get_settings()
+    settings = settings or get_settings()
     if settings.single_sqlite_file and not settings.single_file_detected:
         # SINGLE_SQLITE_FILE을 적은 배포에서는 init과 bootstrap-on-empty가 사용자를 만들지 않으므로
         # 그 안내를 따르면 막다른 길이다(#671). 폴더에서 찾은 root에서는 init이 만든다(#973).
@@ -869,6 +871,20 @@ def maybe_bootstrap_on_empty() -> Principal | None:
     if not bootstrap_on_empty_requested():
         return None
 
+    from opencrab.config import get_settings
+    from opencrab.stores._single_layout import made_meanwhile
+
+    try:
+        return _find_or_make_local_user()
+    except RuntimeError:
+        # 잠금 앞의 검사는 다른 프로세스가 그 사이에 만든 root를 거부한다(#973). 그때는 한 번 더 본다.
+        if not made_meanwhile(get_settings()):
+            raise
+    return _find_or_make_local_user()
+
+
+def _find_or_make_local_user() -> Principal | None:
+    """``maybe_bootstrap_on_empty``의 G2부터 끝까지."""
     import sys
     from contextlib import ExitStack
     from pathlib import Path
@@ -882,6 +898,8 @@ def maybe_bootstrap_on_empty() -> Principal | None:
     from opencrab.stores.sql_store import SQLStore
 
     settings = get_settings()
+    # root를 놓다 끊긴 폴더는 잠금 안에서 마저 놓는다. 아래의 판별보다 먼저 봐야 그 사이에 끝난 root를 놓치지 않는다.
+    stopped = settings.is_local and layout.stopped_midway(settings.local_data_dir)
     settings.detect_single_file()  # 설정을 읽은 뒤에 다른 프로세스가 root를 만들었을 수 있다.
     if settings.single_sqlite_file:
         # 결속 검증이 잘못된 디렉터리를 이미 막으므로 아래 G2~G4와 reject_single_root는 비단일 모드만 지난다.
@@ -915,8 +933,7 @@ def maybe_bootstrap_on_empty() -> Principal | None:
         )
 
     # SINGLE_SQLITE_FILE 없이 단일 root를 받았거나 폴더를 살펴볼 수 없으면 거부한다(B11, #700). ``is_dir``은
-    # 권한 오류를 그대로 올리므로 그보다 먼저 본다. 없는 폴더는 통과한다. root를 놓다 끊긴 폴더는 잠금 안에서 마저 놓는다.
-    stopped = layout.stopped_midway(data_dir)
+    # 권한 오류를 그대로 올리므로 그보다 먼저 본다. 없는 폴더는 통과한다.
     if not stopped:
         reject_single_root(data_dir)
 
@@ -969,9 +986,9 @@ def maybe_bootstrap_on_empty() -> Principal | None:
         if settings.single_sqlite_file:
             return _user_of_single_root(settings)
         reject_single_root(data_dir)
-        if starts_as_one_file(settings):
-            user_id, _ = create_root(settings, issue_token=False)
-            print(f"opencrab: auto-bootstrapped local user {user_id} at {data_dir}", file=sys.stderr)
+        made = create_root(settings, issue_token=False) if starts_as_one_file(settings) else None
+        if made:
+            print(f"opencrab: auto-bootstrapped local user {made[0]} at {data_dir}", file=sys.stderr)
             return _user_of_single_root(settings)
 
         # Step 2: recheck immediately inside the lock -- another process may

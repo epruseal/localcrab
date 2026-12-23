@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import shutil
@@ -249,21 +250,57 @@ def test_a_folder_with_five_files_stays_as_it_is(new, monkeypatch, start, user) 
         assert conn.execute("SELECT count(*) FROM users").fetchone() == (1,)
 
 
-@pytest.mark.parametrize("values, name", [
-    ({"VECTOR_BACKEND": "pgvector"}, None), ({"STORAGE_MODE": "pg"}, None),
-    ({"VECTOR_DB_FILE": "mine.db"}, "mine.db"), ({}, "vectors.db"), ({}, "billing.db-journal"),
-    ({}, "delete-pack-journals/a"), ({}, "manifest.json"),
-], ids=str)
-def test_what_starts_with_separate_files(new, values, name) -> None:
+def test_what_starts_with_separate_files(new) -> None:
     from opencrab.stores.single_create import starts_as_one_file
 
-    settings = settings_for(new, **values)
-    assert starts_as_one_file(settings) is (name is not None)
-    if name:
-        (new / name).parent.mkdir(exist_ok=True)
-        (new / name).write_bytes(b"")
-        assert not starts_as_one_file(settings)
-    assert not starts_as_one_file(settings_for(new, SINGLE_SQLITE_FILE=str(new / "single.db")))
+    assert starts_as_one_file(settings_for(new)) and starts_as_one_file(settings_for(new, VECTOR_DB_FILE=""))
+    for values in ({"VECTOR_BACKEND": "pgvector"}, {"STORAGE_MODE": "pg"}, {"SINGLE_SQLITE_FILE": str(new / "single.db")}):
+        assert not starts_as_one_file(settings_for(new, **values)), values
+
+
+@pytest.mark.parametrize("start", ["init", "first_start", "status"])
+@pytest.mark.parametrize("name", ["mine.db", "vectors.db", "billing.db-journal", "delete-pack-journals/a", "manifest.json"])
+def test_a_folder_that_lost_its_databases_is_refused(new, monkeypatch, start, name) -> None:
+    """이 제품의 다른 파일만 남은 폴더에 빈 저장소를 만들면 유실을 가린다."""
+    from click.testing import CliRunner
+
+    from opencrab.cli import main
+
+    monkeypatch.setenv("VECTOR_DB_FILE", "mine.db")
+    (new / name).parent.mkdir(exist_ok=True)
+    (new / name).write_bytes(b"")
+    before = {**snapshot(new), "bootstrap.lock": "lock"}
+    if start == "first_start":
+        with pytest.raises(RuntimeError, match="move the named files away"):
+            first_start(monkeypatch)
+    else:
+        result = CliRunner().invoke(main, [start])
+        assert result.exit_code == 1 and name.split("/")[0] in result.output, result.output
+    assert {**snapshot(new), "bootstrap.lock": "lock"} == before
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root는 권한 없는 폴더도 읽는다")
+def test_a_name_that_cannot_be_inspected_counts_as_data(new) -> None:
+    from opencrab.stores.single_create import starts_as_one_file
+
+    locked = new / "locked"
+    locked.mkdir()
+    (locked / "custom.db").write_bytes(b"x")
+    locked.chmod(0)
+    try:
+        with pytest.raises(RuntimeError, match="locked/custom.db"):
+            starts_as_one_file(settings_for(new, VECTOR_DB_FILE="locked/custom.db"))
+    finally:
+        locked.chmod(0o755)
+    (new / "opencrab.db").write_bytes(b"")
+    journals = new / "delete-pack-journals"
+    journals.mkdir()
+    journals.chmod(0)
+    try:
+        code, said = init()
+    finally:
+        journals.chmod(0o755)
+    assert code == 0 and "single.db" not in names(new), said
 
 
 def test_a_platform_or_path_without_one_file_starts_with_separate_files(new, monkeypatch) -> None:
@@ -279,21 +316,39 @@ def test_a_platform_or_path_without_one_file_starts_with_separate_files(new, mon
     assert not starts_as_one_file(settings_for(new))
 
 
-def test_a_file_system_without_hard_links_works(new, monkeypatch) -> None:
-    from opencrab.stores import _single_layout as layout
+@pytest.mark.parametrize("start", ["init", "first_start"])
+def test_a_file_system_without_hard_links_starts_with_separate_files(new, monkeypatch, start) -> None:
+    """이름 바꾸기로 대신하면 그 사이에 생긴 파일을 덮어쓴다."""
+    def link(*_args, **_options):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
 
-    real = os.link
+    monkeypatch.setattr(os, "link", link)
+    if start == "init":
+        code, said = init()
+        assert code == 0 and "lc_" in said, said
+    else:
+        assert first_start(monkeypatch).is_local
+    assert names(new) == {"opencrab.db"}
 
-    def link(source, target, **options):
-        if "single-root.new" in str(source):
-            raise PermissionError(1, "Operation not permitted")
-        real(source, target, **options)
 
-    monkeypatch.setattr(layout.os, "link", link)
+def test_the_work_folder_does_not_depend_on_the_temporary_folder(new, monkeypatch) -> None:
+    """SQLite URL은 ``?``에서 끊긴다. 시스템의 임시 폴더에 만들면 다른 DB를 연다."""
+    outside = new.parent / "t?x"
+    outside.mkdir()
+    (new.parent / "t").write_bytes(b"")
+    monkeypatch.setattr("tempfile.tempdir", str(outside))
     code, said = init()
     assert code == 0, said
-    assert names(new) == ROOT_FILES
-    _close_all(_make_four(settings_for(new)))
+    assert names(new) == ROOT_FILES and (new.parent / "t").read_bytes() == b""
+
+
+@pytest.mark.parametrize("name", ["write.lock", "bootstrap.lock"])
+def test_a_lock_name_that_is_not_a_file_is_refused_first(new, name) -> None:
+    (new.parent / "elsewhere").write_bytes(b"")
+    (new / name).symlink_to(new.parent / "elsewhere")
+    code, said = init()
+    assert code == 1 and "Bootstrap token" not in said, said
+    assert names(new) == set()
 
 
 def test_a_failure_before_the_first_move_leaves_no_root(new, monkeypatch) -> None:
@@ -308,6 +363,21 @@ def test_a_failure_before_the_first_move_leaves_no_root(new, monkeypatch) -> Non
     assert code == 1 and "No space left" in said and "Bootstrap token" not in said
     assert names(new) == set()
     assert init()[0] == 0 and names(new) == ROOT_FILES
+
+
+def test_a_database_error_is_a_message(new, monkeypatch) -> None:
+    from opencrab.stores import single_create
+
+    def full(*_args):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(single_create, "_merge", full)
+        with pytest.raises(RuntimeError, match="disk is full"):
+            first_start(patch)
+        code, said = init()
+    assert code == 1 and "disk is full" in said
+    assert names(new) == set()
 
 
 @pytest.mark.parametrize("name", ["opencrab.db", "vectors.db"])
@@ -355,13 +425,17 @@ def test_a_start_killed_at_any_move_is_finished_by_the_next(new, monkeypatch, at
     _close_all(_make_four(settings_for(new)))
 
 
-def test_init_does_not_finish_a_changed_folder(new, monkeypatch) -> None:
+@pytest.mark.parametrize("name", ["single-root.new/moves.json", "delete-pack-journals/a", "vectors.db"])
+def test_a_changed_folder_is_not_finished(new, monkeypatch, name) -> None:
     with monkeypatch.context() as patch:
         killer(patch, 6, after=False)
         with pytest.raises(Killed):
             first_start(patch)
-    (new / "single-root.new" / "moves.json").write_text("{")
+    (new / name).parent.mkdir(exist_ok=True)
+    (new / name).write_text("{")
     before = snapshot(new)
+    with pytest.raises(RuntimeError):
+        first_start(monkeypatch)
     code, said = init()
     assert code == 1 and "Cannot set up" in said
     assert snapshot(new) == before and os.listdir(new.parent / "work") == []
@@ -415,6 +489,27 @@ def test_the_first_start_uses_the_root_made_while_it_waited(new, monkeypatch) ->
     assert names(new) == ROOT_FILES
 
 
+@pytest.mark.parametrize("start", ["init", "first_start"])
+def test_a_root_made_during_the_checks_before_the_lock_is_used(new, monkeypatch, start) -> None:
+    """잠금 앞의 거부 검사는 다른 프로세스가 방금 만든 root를 만날 수 있다."""
+    from opencrab.stores import factory
+    from opencrab.stores.single_create import create_root
+
+    made = []
+
+    def other() -> None:
+        if not made:
+            made.append(create_root(settings_for(new), issue_token=False)[0])
+
+    patched(monkeypatch, factory, "refuse_unmigrated_setup", before=other)
+    if start == "init":
+        code, said = init()
+        assert code == 0 and "already bootstrapped" in said, said
+    else:
+        assert first_start(monkeypatch).user_id == made[0]
+    assert users(new) == made and names(new) == ROOT_FILES
+
+
 # ---------------------------------------------------------------------------
 # 벡터 표의 "아직 없음" 표식
 # ---------------------------------------------------------------------------
@@ -445,6 +540,21 @@ def test_the_dimension_can_change_until_the_first_vector_store(new) -> None:
         conn.commit()
     with pytest.raises(SourceTablesMissingError, match="vec0"):
         factory.make_graph_store(settings_for(new))
+
+
+def test_the_marker_that_old_code_left_is_removed(new, monkeypatch) -> None:
+    """2.0.0은 표식을 모르고 벡터 표만 만든다. 다음 열기가 지우지 않으면 그 뒤의 유실을 놓친다."""
+    from opencrab.stores import factory
+    from opencrab.stores.sqlite_vec_store import SqliteVecStore
+
+    assert init()[0] == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(SqliteVecStore, "_is_pending", lambda *_args: False)
+        factory.make_vector_store(settings_for(new)).close()
+    assert rows(new, f"SELECT count(*) FROM {PENDING}") == [(0,)]
+    with closing(factory.make_vector_store(settings_for(new))) as vec:
+        assert vec.available
+    assert rows(new, "SELECT name FROM sqlite_master WHERE name IN ('vectors_kure', 'vector_table_pending')") == [("vectors_kure",)]
 
 
 def test_a_first_table_that_is_not_committed_keeps_the_marker(new, monkeypatch) -> None:
@@ -495,18 +605,16 @@ def test_the_example_data_needs_a_user_before_it_opens_a_store(new) -> None:
 @pytest.mark.parametrize("beside", [False, True], ids=["the_folder", "another_folder"])
 def test_a_vault_goes_into_one_file(new, monkeypatch, beside) -> None:
     from opencrab.config import get_settings
+    from opencrab.stores.single_create import create_root
     from scripts.import_obsidian_vault import import_vault
 
     assert init()[0] == 0
     target = new
-    if beside:  # 설정의 폴더와 다른 단일 root를 준다. 사용자는 같다.
-        from opencrab.stores.backup import backup_single_root
-
-        dest = new.parent / "backups"
-        dest.mkdir()
-        made = backup_single_root(new, dest, settings=settings_for(new)).set_dir
+    if beside:  # 설정의 폴더와 다른 단일 root를 준다. 사용자도 다르다.
         target = new.parent / "again"
-        assert restore(made, settings_for(new).at_folder(target))[0] == 0
+        target.mkdir()
+        create_root(settings_for(new).at_folder(target), issue_token=False)
+        assert users(target) != users(new)
     vault = new.parent / "vault"
     vault.mkdir()
     (vault / "a.md").write_text("# A\n")
@@ -521,10 +629,25 @@ def test_a_vault_goes_into_one_file(new, monkeypatch, beside) -> None:
         assert rows(new, "SELECT count(*) FROM graph_nodes") == [(0,)]
 
 
-def test_a_vault_is_refused_by_a_root_that_is_not_ready(new) -> None:
+def test_a_vault_needs_a_user_in_the_folder_that_takes_it(new) -> None:
+    from opencrab.config import get_settings
     from scripts.import_obsidian_vault import import_vault
 
     assert init()[0] == 0
+    get_settings.cache_clear()
+    empty = new.parent / "empty"
+    empty.mkdir()
+    with pytest.raises(RuntimeError, match="opencrab init"):
+        import_vault(new.parent / "work", empty)
+    assert os.listdir(empty) == []
+
+
+def test_a_vault_is_refused_by_a_root_that_is_not_ready(new) -> None:
+    from opencrab.config import get_settings
+    from scripts.import_obsidian_vault import import_vault
+
+    assert init()[0] == 0
+    get_settings.cache_clear()
     bad = new.parent / "bad"
     shutil.copytree(new, bad)
     ledger = json.loads((bad / "ledger.json").read_text())

@@ -281,7 +281,10 @@ class TestCliWriteActor:
 
     def test_admin_commands_need_no_local_user(self, env):
         """They are how a local user comes to exist -- gating them would be a
-        bootstrap deadlock."""
+        bootstrap deadlock. A new folder needs ``opencrab init`` first (#973)."""
+        from opencrab.config import get_settings
+
+        Path(get_settings().local_data_dir, "opencrab.db").touch()
         r = CliRunner().invoke(main, ["user", "add", "someone"])
         assert r.exit_code == 0
         assert "user_id" in json.loads(r.output)

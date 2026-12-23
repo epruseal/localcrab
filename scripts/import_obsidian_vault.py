@@ -622,7 +622,8 @@ def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = N
     # #148: builder.add_node/add_edge now require a bound principal -- this
     # is a standalone process entry point, so bind the local user here (same
     # as opencrab.cli's write paths) rather than assume one is already bound.
-    principal = require_local_principal()
+    # The user is the one of the folder that takes the notes (#973).
+    principal = require_local_principal(settings)
     with hold_single_file(settings), write_lock(str(local_data_dir)), principal_scope(principal):
         result = _import_vault_unlocked(
             vault_root, local_data_dir, notes, pack_id=pack_id

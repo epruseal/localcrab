@@ -40,6 +40,7 @@ _STAGED = frozenset({
 })
 
 _FIVE_FILE_STORES = ("graph.db", "doc_store.db", "opencrab.db")
+_JOURNALS = "delete-pack-journals"
 _DATA_NAMES = frozenset(
     f"{name}{suffix}" for name in (*_FIVE_FILE_STORES, "vectors.db", *NEW_ROOT_FILES) for suffix in ("", *_SIDECARS)
 )
@@ -108,20 +109,43 @@ def other_names(root: Path, known: tuple[str, ...] = ()) -> list[str]:
     return [name for name in _strangers(root, {*_LOCKS, *known}) if name != STAGING] + _strangers_in_staging(root)
 
 
-def data_names(root: Path, vector_file: str) -> list[str]:
-    """``root``에 있는 이 제품의 데이터 파일을 찾는다. ``vector_file``은 ``VECTOR_DB_FILE``의 값이다."""
-    names = _DATA_NAMES | {f"{vector_file}{suffix}" for suffix in ("", *_SIDECARS)}
-    journals = root / "delete-pack-journals"
-    kept = [journals.name] if journals.is_dir() and os.listdir(journals) else []
-    return sorted(name for name in names if os.path.lexists(root / name)) + kept
+def data_names(root: Path, vector_file: str = "") -> list[str]:
+    """``root``에 있는 이 제품의 데이터 이름을 찾는다. ``vector_file``은 ``VECTOR_DB_FILE``의 값이다.
+
+    권한이 없어 볼 수 없는 이름은 있는 것으로 센다.
+    """
+    def there(name: str) -> bool:
+        try:
+            return bool(os.listdir(root / name)) if name == _JOURNALS else bool(os.lstat(root / name))
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
+
+    custom = {f"{vector_file}{suffix}" for suffix in ("", *_SIDECARS)} if vector_file else set()
+    return sorted(name for name in _DATA_NAMES | custom | {_JOURNALS} if there(name))
 
 
-def _intruders(root: Path, command: str, known: tuple[str, ...]) -> list[str]:
+def has_separate_files(names: list[str]) -> bool:
+    """``data_names``의 결과에 다섯 파일의 그래프, 문서, SQL 저장소가 하나라도 있으면 참이다."""
+    return any(name in _FIVE_FILE_STORES for name in names)
+
+
+def intruders(root: Path, command: str, known: tuple[str, ...] = ()) -> list[str]:
     """``command``가 만드는 root에 있으면 안 되는 이름. ``init``의 폴더에는 이 제품의 것이 아닌 파일이 함께 있어도 된다."""
     found = other_names(root, known)
     if command != "init":
         return found
-    return [name for name in found if name in _DATA_NAMES or name in _LOCKS or name.split("/")[0] == STAGING]
+    ours = {*data_names(root), *_LOCKS}
+    return [name for name in found if name in ours or name.split("/")[0] == STAGING]
+
+
+def made_meanwhile(settings: Any) -> bool:
+    """검사하는 동안 다른 프로세스가 ``settings``의 폴더에 root를 만들었거나 만드는 중이면 참이다."""
+    if stopped_midway(settings.local_data_dir):  # 끝난 root는 아래에서 보이도록 먼저 본다.
+        return True
+    settings.detect_single_file()
+    return settings.single_file_detected
 
 
 def _strangers(folder: Path, known: set[str] | frozenset[str]) -> list[str]:
@@ -241,6 +265,7 @@ def seal(root: Path, staging: Path, *, source: str) -> None:
     }
     _bind_database(staging / SINGLE, identity)
     billing = staging / BILLING
+    _fsync(billing, os.O_RDWR)
 
     def encoded(payload: dict[str, Any]) -> bytes:
         return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
@@ -286,17 +311,13 @@ def _move_all(root: Path, command: str) -> None:
             except FileExistsError:
                 if not os.path.samestat(os.lstat(old), os.lstat(new)):
                     raise LayoutError(f"another process made {name} in {root}") from None
-            except OSError:  # 하드 링크가 없는 파일 시스템이다.
-                if os.path.lexists(new):
-                    raise
-                os.rename(old, new)
             started = True
             _fsync(root)
-            old.unlink(missing_ok=True)
+            os.unlink(old)
             _fsync(staging)
         # 잠금을 지키지 않는 프로세스가 마지막 확인 뒤에 만든 파일을 찾는다. 새 root를 이미 연 프로세스의 곁파일은 괜찮다.
         sidecars = (f"{name}{suffix}" for name in (SINGLE, BILLING) for suffix in _SIDECARS)
-        found = _intruders(root, command, (*NEW_ROOT_FILES, *sidecars))
+        found = intruders(root, command, (*NEW_ROOT_FILES, *sidecars))
         if found:
             raise LayoutError(f"another process made {', '.join(found)} in {root}")
     except Exception as exc:
@@ -314,7 +335,7 @@ def check_stopped(root: Path) -> str:
     if not isinstance(record, dict):
         raise LayoutError("the list of files to move is invalid")
     command, files = str(record.get("command")), record.get("files")
-    found = foreign or _intruders(root, command, NEW_ROOT_FILES)
+    found = foreign or intruders(root, command, NEW_ROOT_FILES)
     if found:
         raise LayoutError(f"{', '.join(found)} must not be in a folder that a command is making")
     if not isinstance(files, dict) or set(files) != set(NEW_ROOT_FILES):
@@ -342,6 +363,9 @@ def unfinished(root: Path) -> bool:
 
 def finish_stopped(root: Path) -> str:
     """끊긴 옮기기를 마저 하고 그 명령의 이름을 돌려준다."""
-    command = check_stopped(root)
-    _move_all(root, command)
+    try:
+        command = check_stopped(root)
+        _move_all(root, command)
+    except (OSError, ValueError) as exc:
+        raise LayoutError(f"the stopped command could not be finished: {exc}") from exc
     return command

@@ -605,8 +605,6 @@ def test_the_reconcile_script_closes_its_stores(world, monkeypatch, capsys, fail
 def test_the_vault_import_closes_its_stores(world, tmp_path, pack):
     from scripts import import_obsidian_vault as script
 
-    if world.layout == "single":
-        pytest.skip("the script refuses the single file")
     (tmp_path / "vault").mkdir()
     (tmp_path / "vault" / "n.md").write_text("text", encoding="utf-8")
     gc.disable()

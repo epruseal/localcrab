@@ -2836,4 +2836,3 @@ def main(argv: list[str] | None = None) -> int:
         args.report.write_text(json.dumps(report, indent=2))
     print(json.dumps({k: v for k, v in report.items() if k != "tables"}, indent=2))
     return 0
-
