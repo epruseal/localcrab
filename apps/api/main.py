@@ -68,6 +68,7 @@ from opencrab.services.pack_selection import (
     resolve_packs,
     validate_pack_family,
 )
+from opencrab.stores._pg_data_dir import DataDirMismatchError
 from opencrab.stores._single_file import (
     REFUSED_GRAPH_UNAVAILABLE,
     REFUSED_PACK_CHANGED,
@@ -1039,7 +1040,9 @@ def _refused_write(code: int, error: str, stores: Any) -> HTTPException:
 
 
 def _is_unavailable(state: Any) -> bool:
-    return isinstance(state, str) and (state == "unavailable" or state.startswith("unavailable ("))
+    """A refused data directory counts too (#947). The request is good, and only the operator can end the refusal."""
+    return isinstance(state, str) and (
+        state == "unavailable" or state.startswith(("unavailable (", f"error: {DataDirMismatchError.__name__}:")))
 
 
 def _write_not_confirmed(receipt: dict[str, Any]) -> HTTPException:
@@ -1073,6 +1076,7 @@ def _source_not_confirmed(receipt: dict[str, Any]) -> HTTPException:
         return _refused_write(status.HTTP_409_CONFLICT, _PACK_CHANGED, stores)
     failed = any(
         isinstance(state, str) and state.startswith("error:") and state != "error: rolled back"
+        and not _is_unavailable(state)
         for state in stores.values()
     )
     unavailable = any(_is_unavailable(stores.get(key)) for key in ("graph", "documents"))

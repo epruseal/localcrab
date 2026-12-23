@@ -302,18 +302,20 @@ def test_the_rest_api_names_the_command(env):
     from apps.api import main as api
 
     first_pack(env)
+    ownership.ensure_default_pack(env.sql, owner(env))  # The REST ingest writes to it.
     before = rows(env)
     use(env, env.b)
     auth = api.AuthContext(user_id=owner(env), tier="free", principal=env.principal)
     ctx = api.ApiContext(settings=None, graph=env.graph, vector=env.vec, docs=env.docs, sql=env.sql,
-                         hybrid=MagicMock(), impact=MagicMock())
+                         hybrid=HybridQuery(env.vec, env.graph, doc_store=env.docs), impact=MagicMock())
     env.monkeypatch.setitem(api.app.dependency_overrides, api.require_auth, lambda: auth)
     env.monkeypatch.setitem(api.app.dependency_overrides, api.get_context, lambda: ctx)
     client = TestClient(api.app)
     answers = [client.post(f"/api/packs/{PACK}/visibility", json={"visibility": "public-read"}),
-               client.post("/api/nodes", json={**NODE, "node_id": "e-3", "pack_id": PACK})]
+               client.post("/api/nodes", json={**NODE, "node_id": "e-3", "pack_id": PACK}),
+               client.post("/api/ingest", json={"text": "more", "source_id": "s-3"})]
     for answer in answers:
-        assert answer.status_code in (500, 503) and HINT in answer.text, answer.text
+        assert answer.status_code == 503 and HINT in answer.text, answer.text
         assert str(env.a) not in answer.text and str(env.b) not in answer.text
     assert rows(env) == before
 
@@ -693,6 +695,20 @@ def test_a_file_that_cannot_be_read_or_written_gives_an_error_without_its_path(t
     assert [p.name for p in tmp_path.iterdir()] == [ID_FILE]
     with pytest.raises(DataDirFileError, match="FileNotFoundError"):
         _pg_data_dir._write_id(tmp_path / "absent", replace=False)
+
+
+def test_the_rest_status_of_a_refused_directory():
+    from apps.api import main as api
+    from opencrab.ontology.builder import _safe_store_status
+
+    refused, broken = _safe_store_status(DataDirMismatchError()), "error: RuntimeError"
+    skipped = "skipped (graph write failed)"
+    assert api._write_not_confirmed({"stores": {"graph": refused}}).status_code == 503
+    assert api._write_not_confirmed({"stores": {"graph": broken}}).status_code == 500
+    for stores, code in (({"graph": refused, "documents": skipped}, 503), ({"documents": refused}, 503),
+                         ({"graph": refused, "documents": broken}, 500)):
+        answer = api._source_not_confirmed({"stores": stores})
+        assert (answer.status_code, HINT in str(answer.detail)) == (code, True)
 
 
 def test_the_error_text_reaches_responses_that_show_only_a_type_name():
