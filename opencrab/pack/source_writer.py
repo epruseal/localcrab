@@ -48,6 +48,7 @@ from opencrab.common.graph_identity import (
     NodeIdentityConflict,
     prepare_node,
 )
+from opencrab.common.json_walk import has_nul
 from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text, type_or_action
@@ -165,6 +166,15 @@ def validate_source_input(
     except (TypeError, ValueError):
         raise ValueError("metadata must contain only values that JSON can represent") from None
     return meta
+
+
+def _reject_nul(meta: Mapping[str, Any], *stores: Any) -> None:
+    """Raise ``ValueError`` when one of ``stores`` cannot hold U+0000 in the metadata (#1010).
+
+    The graph node holds no metadata, so it is saved before such a store fails.
+    """
+    if any(getattr(store, "refuses_nul", None) is True for store in stores) and has_nul(meta):
+        raise ValueError("metadata must not contain U+0000: PostgreSQL cannot store it")
 
 
 def source_write_confirmed(stores: Mapping[str, Any]) -> bool:
@@ -408,6 +418,7 @@ def write_source(
         docs, vector, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
         origin=origin,
     )
+    _reject_nul(meta, docs, vector)
 
     required = [sql, graph, docs]
     if vector is not None:
@@ -680,6 +691,7 @@ def preflight_source_write(
     meta = check_source(
         docs, vector, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
     )
+    _reject_nul(meta, docs, vector)
     rows = _existing_node_rows(graph, source_id)
     if _node_leg_skipped(source_id, rows):
         return

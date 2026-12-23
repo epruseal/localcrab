@@ -498,7 +498,7 @@ REFUSED_PACK_CHANGED = "pack_changed"
 REFUSED_GRAPH_UNAVAILABLE = "graph_unavailable"
 
 
-def refused_field(exc: PackWriteRejectedError) -> dict[str, str]:
+def refused_field(exc: Exception) -> dict[str, str]:
     """실패 영수증에 더할 필드. 팩 상태 때문이 아닌 거부에는 없다."""
     return {"refused": REFUSED_PACK_CHANGED} if isinstance(exc, PackStateChangedError) else {}
 
