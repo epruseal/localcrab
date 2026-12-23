@@ -36,7 +36,8 @@ from tests.test_issue973_first_start import (
 
 _ROOT = Path(__file__).resolve().parents[1]
 # 파일 하나만 읽고 그 파일이 없으면 먼저 끝난다. 다른 파일이 없어져도 계획을 낸다.
-_ONE_FILE = ("packs backfill-pack-id", "packs document-indexes", "packs incoming-edge-index", "packs source-fts-orphans")
+_ONE_FILE = ("packs backfill-pack-id", "packs document-indexes", "packs incoming-edge-index", "packs source-fts-orphans",
+             "packs prune-audit")
 _OPENS_STORES = (
     "status", "user list", "user add", "user enable", "user disable", "token issue", "token list", "token revoke",
     "packs list", "packs show", "packs register", "packs repair-registry", "packs repair-anchors", "query", "ingest", "claim-status",
@@ -96,7 +97,7 @@ def test_no_command_hides_a_lost_file(tmp_path, missing) -> None:
         assert report[name]["code"] == 1 and missing in report[name]["output"] and "missing" in report[name]["output"], (name, report[name])
     kept = "doc_store.db" if missing == "graph.db" else "graph.db"
     for name in _ONE_FILE:
-        uses_kept = name in (_ONE_FILE[0], _ONE_FILE[2]) if kept == "graph.db" else name in (_ONE_FILE[1], _ONE_FILE[3])
+        uses_kept = name in (_ONE_FILE[0], _ONE_FILE[2]) if kept == "graph.db" else name in (_ONE_FILE[1], *_ONE_FILE[3:])
         if uses_kept:
             assert report[name]["code"] == 0, (name, report[name])
             assert report[f"{name} --apply"]["made"] == []
