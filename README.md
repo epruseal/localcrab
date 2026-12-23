@@ -278,8 +278,8 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | | `pack_fork` | 공개-fork 팩의 노드·엣지·소스·벡터를 재임베딩 없이 새 팩으로 복사. 단일 SQLite와 판본을 설치한 PostgreSQL(#882)의 판본 팩은 판본마다 현재 상태와 그 개정본·원문·벡터를 새 순번으로 복사하고 `copied.versions`로 센다. 과거 상태와 과거 개정본은 복사하지 않는다. 풀리지 않는 판본 참조는 쓰기 전에 `version_fork_unresolved_reference`로 거부한다 (#844) |
 | | `pack_diagnose_residue` | 읽기 전용 진단: `content_pack_list`의 `node_count=0`이 데이터 유실 잔재인지 무해한 등록부 흔적인지 그래프·문서·벡터 5축을 세어 4분류로 판정 (#407) |
 | **스키마 팩** | `schema_pack_list` | 사용 가능한 스키마 팩 목록 (설치 여부) |
-| | `schema_pack_install` | 도메인 스키마 팩 설치 |
-| | `schema_pack_uninstall` | 스키마 팩 제거 |
+| | `schema_pack_install` | 도메인 스키마 팩 설치. 그 팩의 노드 유형을 선언한 공간에 쓸 수 있게 된다 |
+| | `schema_pack_uninstall` | 스키마 팩 제거. 그 유형의 노드가 저장돼 있으면 수를 알리고 멈춘다 |
 | **하니스** | `harness_promotion_apply` | CrabHarness PromotionPackage 적용 (`dry_run` 지원) |
 | **디스커버리** | `tool_search` | 도구 카탈로그 검색과 도구 하나의 전체 계약 조회. 도구 목록에는 짧은 설명만 있다 (#135, #531) |
 

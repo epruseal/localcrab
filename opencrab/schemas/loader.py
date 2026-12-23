@@ -1,23 +1,39 @@
 """
 Type Schema Registry loader.
 
-Loads YAML type schemas from opencrab/schemas/types/ and caches them.
-If a node type has no registered schema file, load_type_schema() returns None
-and validation is skipped (schema-optional pattern).
+A schema comes from one of two directories:
+
+- ``opencrab/schemas/types/`` ships with the package. It holds property rules
+  for some types of the grammar.
+- ``<LOCAL_DATA_DIR>/schemas/types/`` holds the types that a schema pack
+  installs (#1088). Only a file there adds a node type to the grammar.
+
+If a node type has no schema file, load_type_schema() returns None and the
+property checks are skipped (schema-optional pattern).
 """
 
 from __future__ import annotations
 
 import logging
-from functools import cache
+from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import yaml
 
+from opencrab.common.graph_identity import is_valid_node_type_label
+from opencrab.config import get_settings
+from opencrab.grammar.manifest import NODE_TYPE_SPACE, SPACES
+
 logger = logging.getLogger(__name__)
 
 SCHEMAS_DIR = Path(__file__).parent / "types"
+TYPE_NAME_LIMIT = 64  # the registry column of the PostgreSQL store
+
+
+def installed_dir() -> Path:
+    """Return the directory of the types that schema packs install."""
+    return Path(get_settings().local_data_dir) / "schemas" / "types"
 
 
 # Mirrors CPython's ntpath._reserved_chars / _reserved_names / _isreservedname
@@ -66,10 +82,9 @@ def safe_schema_name(name: Any) -> bool:
     that joins a caller-supplied name onto a directory has to check the name
     first, or the resulting path can address a file outside that directory.
 
-    This is a deny-list, not a character allow-list: unicode type names work
-    today (a pack may legitimately declare a Korean type) and an allow-list
-    would break them. Only what stops the name from denoting an ordinary file
-    inside the directory is rejected.
+    This is a deny-list, not a character allow-list: a pack name may be
+    unicode. Only what stops the name from denoting an ordinary file inside
+    the directory is rejected. ``usable_type_name`` is stricter for types.
 
     ``.`` and ``..`` are named explicitly rather than left to the
     ``PurePath.name`` comparison below: ``PurePosixPath(".").name`` is ``""``
@@ -82,8 +97,7 @@ def safe_schema_name(name: Any) -> bool:
     Both path flavours are consulted so that ``a\\b`` -- a perfectly legal
     single filename on POSIX -- is rejected too, and ``_is_reserved_filename``
     adds the rest of the Windows rules. This is deliberate rather than
-    incidental: the files these names produce are written into the repository
-    tree (``opencrab/schemas/types/``) and get checked out on other platforms,
+    incidental: a data directory can be copied to another platform,
     where a backslash or a drive prefix separates components and ``CON.yaml``
     addresses a device rather than a file. So the name must be a path
     component that denotes a file on either platform, and ``a\\b``, ``a:b``
@@ -94,27 +108,9 @@ def safe_schema_name(name: Any) -> bool:
     That distinction only matters for the trailing dot/space rule, and it
     makes this check STRICTER than the filename strictly requires: ``Foo.``
     becomes ``Foo..yaml``, which is a perfectly good filename. Refusing it
-    anyway is a conservative choice, not an accident:
-
-    - Every trailing dot/space name other than ``.`` and ``..`` is refused
-      because the mirrored Windows rule treats it as reserved. (``.`` and
-      ``..`` are excluded from that rule -- CPython excludes them and so does
-      this copy -- and are refused by the separate check above.) This is the
-      reason that applies to all of them.
-    - Some of them ALSO break their own round trip as a pack name.
-      ``uninstall_pack`` recognises a generated file by the raw substring
-      ``pack: <name>``, and PyYAML quotes a value it cannot leave bare, so
-      ``pack: 'Foo '`` and ``pack: '...'`` never match the substring and a
-      plain uninstall silently keeps the files install created. This depends
-      on whether PyYAML quotes the value, NOT on which character the name
-      ends with: ``Foo.`` is emitted bare and does round-trip. Pinned by a
-      characterisation test.
-
-    One predicate serves both type names and pack names, so both are refused.
-    Relaxing the rule means first fixing that marker check to compare the
-    parsed value instead of a substring -- tracked as follow-up work,
-    deliberately not bundled into a path-escape fix because it changes what
-    the DELETE path considers its own.
+    anyway is a conservative choice: the mirrored Windows rule treats every
+    trailing dot/space name as reserved. (``.`` and ``..`` are excluded from
+    that rule and are refused by the separate check above.)
 
     What this does NOT promise: that two accepted names are distinct files.
     A case-insensitive filesystem still collapses ``Foo`` and ``foo``, which
@@ -192,58 +188,80 @@ def load_yaml_schema(directory: Path, name: str) -> dict[str, Any] | None:
         )
         return None
     path = directory / f"{name}.yaml"
-    if not path.exists():
+    try:
+        stat = path.stat()
+        return _parse(path, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+    except (FileNotFoundError, NotADirectoryError):
         return None
+
+
+@lru_cache(maxsize=256)
+def _parse(path: Path, _ino: int, _mtime_ns: int, _size: int) -> dict[str, Any] | None:
+    """Parse one file. The file identity is the key, so an install in another process is seen (#1088)."""
     with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f)
 
 
-@cache
+def usable_type_name(name: Any) -> bool:
+    """Return True if a schema pack can declare *name*: the stores can hold it and the grammar does not have it.
+
+    A name from an input row meets this rule before any file is looked up, so a
+    malformed or a very long name is an unknown type and not a file error.
+    """
+    return (
+        safe_schema_name(name)
+        and is_valid_node_type_label(name)
+        and len(name) <= TYPE_NAME_LIMIT
+        and name not in NODE_TYPE_SPACE
+    )
+
+
+def installed_schema(node_type: Any) -> dict[str, Any] | None:
+    """Return the schema that adds *node_type* to the grammar, or None.
+
+    A type of the grammar never comes from an installed file. A file that does
+    not declare its own name, a known space and a property mapping adds nothing.
+    """
+    if not usable_type_name(node_type):
+        return None
+    try:
+        schema = load_yaml_schema(installed_dir(), node_type)
+    except (yaml.YAMLError, UnicodeDecodeError, OSError):
+        schema = {}
+    if schema is None:
+        return None
+    if (
+        isinstance(schema, dict)
+        and schema.get("type") == node_type
+        and schema.get("space") in tuple(SPACES)
+        and isinstance(schema.get("properties"), dict)
+        and all(isinstance(spec, dict) for spec in schema["properties"].values())
+    ):
+        return schema
+    logger.warning("Installed schema for %r is not usable; the type is not accepted.", node_type)
+    return None
+
+
+def installed_types(space: str | None = None) -> dict[str, dict[str, Any]]:
+    """Return the installed types by name, with the space, the pack and the required properties."""
+    found = ((path.stem, installed_schema(path.stem)) for path in sorted(installed_dir().glob("*.yaml")))
+    return {
+        name: {
+            "space": schema["space"],
+            "pack": schema.get("pack"),
+            "required": [key for key, spec in schema["properties"].items() if spec.get("required")],
+        }
+        for name, schema in found
+        if schema is not None and space in (None, schema["space"])
+    }
+
+
 def load_type_schema(node_type: str) -> dict[str, Any] | None:
-    """
-    Load the YAML schema for *node_type* from schemas/types/<node_type>.yaml.
-
-    Returns None if no schema file exists for that type.
-    The result is cached after the first load.
-
-    Warns when the loaded schema has a legacy shape (top-level `required`/
-    `optional` lists, no `properties` mapping) -- consumers such as
-    grammar.validator.validate_node_properties only read `properties`, so a
-    legacy schema silently enforces nothing. See opencrab/schemas/pack_registry.py
-    (install_pack migration) for the fix path: reinstalling the owning pack
-    regenerates the file in the current shape.
-    """
-    schema = load_yaml_schema(SCHEMAS_DIR, node_type)
-    if schema is not None and "properties" not in schema and ("required" in schema or "optional" in schema):
-        logger.warning(
-            "Type schema '%s' has a legacy shape (required/optional without "
-            "properties); required-field and enum checks will silently no-op "
-            "for this type. Reinstall the owning schema pack to migrate it.",
-            node_type,
-        )
-    return schema
+    """Return the property rules of *node_type*, or None if no file declares them."""
+    return installed_schema(node_type) or load_yaml_schema(SCHEMAS_DIR, node_type)
 
 
 def list_registered_types() -> list[str]:
-    """Return a list of all node types that have a registered YAML schema."""
-    if not SCHEMAS_DIR.exists():
-        return []
-    # #109: a stem this listing hands out goes straight back in as the load
-    # argument, so advertising one that safe_schema_name refuses would claim a
-    # schema is registered while the load returns None. Here the STEM is what
-    # is checked, unlike pack_registry.list_packs, which advertises (and so
-    # checks) the manifest's declared name. Same rule either way: check what
-    # is advertised.
+    """Return the node types whose schema ships with the package."""
+    # #109: do not name a stem that the load refuses.
     return sorted(p.stem for p in SCHEMAS_DIR.glob("*.yaml") if safe_schema_name(p.stem))
-
-
-def reload_schema(node_type: str) -> dict[str, Any] | None:
-    """Clear the entire schema cache and reload *node_type* from disk.
-
-    ``functools.cache`` has no per-key eviction, so this clears ALL cached
-    types (not just *node_type*) before reloading. Callers (e.g. pack
-    installers) only need "cache is not stale" — they don't rely on other
-    types' cache entries surviving this call.
-    """
-    load_type_schema.cache_clear()
-    return load_type_schema(node_type)

@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from opencrab.pack.jsonl_io import write_jsonl_sharded
-from opencrab.pack.normalize import fill_kind, resolve_edge
+from opencrab.pack.normalize import fill_kind, resolve_edge, resolve_node_space_type
 from opencrab.pack.schema import (
     ALL_SPACES,
     ALLOWED,
@@ -315,8 +315,8 @@ class Pack:
         hazard = Counter()
         for n in self.nodes:
             nt = n.get('node_type')
-            if nt in _NTO and _NTO[nt][0] != n['space']:
-                hazard[(n['space'], nt, _NTO[nt][0])] += 1
+            if nt in _NTO and (moved := resolve_node_space_type(n['space'], nt)[0]) != n['space']:
+                hazard[(n['space'], nt, moved)] += 1
         if hazard:
             total = sum(hazard.values())
             msg = (f'로더 node_type remap 함정 {total}건 — 선언 space와 로더 remap 후 space가 달라 '

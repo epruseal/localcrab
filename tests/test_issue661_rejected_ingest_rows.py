@@ -714,17 +714,17 @@ def test_the_cli_hook_runs_under_the_write_lock_with_the_request_and_a_throwaway
 
 @pytest.fixture()
 def schema_calls(monkeypatch):
-    """`validate_node_properties`가 받은 (node_type, 속성) 호출을 기록한다."""
+    """`validate_node`가 받은 (node_type, 속성) 호출을 기록한다."""
     import opencrab.ontology.builder as builder
 
     calls: list[tuple[str, dict[str, Any]]] = []
-    real = builder.validate_node_properties
+    real = builder.validate_node
 
-    def _record(node_type, props):
+    def _record(space, node_type, props):
         calls.append((node_type, dict(props)))
-        return real(node_type, props)
+        return real(space, node_type, props)
 
-    monkeypatch.setattr(builder, "validate_node_properties", _record)
+    monkeypatch.setattr(builder, "validate_node", _record)
     return calls
 
 
@@ -754,7 +754,7 @@ def test_the_request_body_and_a_throwaway_pack_id_reach_the_node_schema_check(
 
 
 def test_the_preflight_runs_the_node_schema_check_on_the_properties_of_the_request(schema_calls):
-    """스키마 팩이 TextUnit 스키마를 설치하면 add_node가 거부할 수 있다. 사전 검사도 같은 속성을 검사한다."""
+    """TextUnit에 스키마가 생기면 add_node가 거부할 수 있다. 사전 검사도 같은 속성을 검사한다."""
     from opencrab.pack.source_writer import preflight_source_write
 
     preflight_source_write(

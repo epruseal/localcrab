@@ -144,7 +144,7 @@ def harness_promotion_apply(
     except ImportError:
         return {"error": "crabharness package not installed. Run: pip install -e crabharness/"}
 
-    from opencrab.grammar.validator import validate_edge, validate_node, validate_node_properties
+    from opencrab.grammar.validator import validate_edge, validate_node
 
     try:
         promo = PromotionPackage.model_validate(package)
@@ -157,20 +157,16 @@ def harness_promotion_apply(
 
     if dry_run:
         for node in promo.nodes:
-            r = validate_node(node.space, node.node_type)
+            r = validate_node(node.space, node.node_type, node.properties or {})
             if not r.valid:
                 errors.append({"node_id": node.node_id, "error": r.error})
             else:
-                pr = validate_node_properties(node.node_type, node.properties or {})
-                if not pr.valid:
-                    errors.append({"node_id": node.node_id, "error": pr.error})
-                else:
-                    node_receipts.append({
-                        "node_id": node.node_id,
-                        "space": node.space,
-                        "node_type": node.node_type,
-                        "status": "dry_run_valid",
-                    })
+                node_receipts.append({
+                    "node_id": node.node_id,
+                    "space": node.space,
+                    "node_type": node.node_type,
+                    "status": "dry_run_valid",
+                })
         # #40: grammar only. Like the node loop above, this reads no store.
         # The live write checks endpoint existence, property rules and pack
         # permission; this branch does not.

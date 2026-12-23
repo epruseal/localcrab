@@ -602,8 +602,8 @@ def _ingest_into_pack(
             item_node_id = _clean_str(item.get("node_id", ""))
             # Grammar validation BEFORE the probes, not just inside
             # builder.add_node afterwards: no store sees a node_type that the
-            # whitelist did not accept. validate_node is a pure membership test against the 9-space
-            # manifest, so builder.add_node re-running it costs nothing.
+            # whitelist did not accept. validate_node reads no store, so
+            # builder.add_node re-running it is cheap.
             try:
                 validate_node(item_space, item_node_type).raise_if_invalid()
             except ValueError as exc:
