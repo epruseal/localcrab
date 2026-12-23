@@ -278,8 +278,9 @@ def test_stored_copies_stay_and_the_one_with_the_same_title_answers(env):  # noq
     _node(env, "s1#text", {"text": "zz-near body", "title": "t2", "source_id": "s1"}, "evidence", "TextUnit")
     before = set(_nodes(env))
     assert _ingest(env, "zz-near body", title="t3")["evidence_node"] == "s1"
-    same = _ingest(env, "zz-near body", title="t2")
-    assert same["evidence_node"] == "s1#text" and "warnings" not in same, same
+    same = _ingest(env, "zz-near body", title="t2")  # 두 노드에는 요청의 출처가 없다.
+    assert same["evidence_node"] == "s1#text" and same["added_nodes"] == 0, same
+    assert len(same["warnings"]) == 1 and "title and source did not change" in same["warnings"][0], same
     assert set(_nodes(env)) >= before and not [key for key in _nodes(env) if key.startswith("s1#text-")]
 
 
@@ -288,7 +289,8 @@ def test_a_stored_text_with_more_properties_is_the_same_text(env, key):  # noqa:
     """팩 파일로 적재한 노드에는 요청에 없는 속성이 있다."""
     if key != "s1":
         _node(env, "s1", {"text": "zz-near first"}, "evidence", "TextUnit")
-    _node(env, key, {"text": "zz-near body", "title": "t1", "label": "x", **({"source_id": "s1"} if key != "s1" else {})},
+    _node(env, key, {"text": "zz-near body", "title": "t1", "source": "pack_ingest", "label": "x",
+                      **({"source_id": "s1"} if key != "s1" else {})},
           "evidence", "TextUnit")
     before = _nodes(env)
     out = _ingest(env, "zz-near body", title="t1")
@@ -333,13 +335,36 @@ def test_an_unreadable_text_makes_no_copy(env):  # noqa: F811
     assert _ingest(env, "zz-near body", title="t2")["evidence_node"] == "s1#text"
 
 
+def test_a_source_that_cannot_be_read_again_makes_no_copy(env):  # noqa: F811
+    """원본의 유형은 읽었고 본문을 읽다 실패했다. 첫 파생 id가 비어 있어도 쓰지 않는다."""
+    from opencrab.mcp.tools import pack
+
+    _ingest(env, "zz-near body", title="t1")
+    before, fail = _nodes(env), []
+    real, derivable = env.graph.get_nodes_by_id, pack._derivable_source
+
+    def read(key):
+        if fail:
+            fail.clear()
+            raise RuntimeError("busy")
+        return real(key)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(env.graph, "get_nodes_by_id", read)
+        patch.setattr(pack, "_derivable_source", lambda *args: [derivable(*args), fail.append(1)][0])
+        out = _ingest(env, "zz-near body", title="t2")
+    assert (out["status"], out["retryable"], out["added_nodes"]) == ("partial", True, 0), out
+    assert _nodes(env) == before
+
+
 @pytest.mark.parametrize("title, more", [("t1", {}), ("t2", {}), ("t1", {"label": "x"})])
 def test_a_resend_completes_a_lost_vector(env, title, more):  # noqa: F811
     from opencrab.stores.sql_store import shared_write_unit
 
     _ingest(env, "zz-near first", title="t1")
     if more:
-        _node(env, "s1#text", {"text": "zz-near body", "title": "t1", "source_id": "s1", **more}, "evidence", "TextUnit")
+        _node(env, "s1#text", {"text": "zz-near body", "title": "t1", "source": "pack_ingest",
+                                "source_id": "s1", **more}, "evidence", "TextUnit")
     else:
         assert _ingest(env, "zz-near body", title="t1")["evidence_node"] == "s1#text"
     with shared_write_unit(env.sql), principal_scope(env.principal):

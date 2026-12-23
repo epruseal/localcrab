@@ -570,12 +570,12 @@ def _ingest_into_pack(
         is idempotent and ``evidence_node`` is ``source_id``.
 
         A stored TextUnit of this source can have the same text and another
-        title or other properties (#1152). Then the function adds no node. It
+        title, source or other properties (#1152). Then the function adds no node. It
         writes that node again with its stored properties, which completes a
         store that an earlier write missed. ``evidence_node`` is that node and
-        ``text_ingested`` is True. When the title differs, ``warnings`` says
-        that the stored title did not change, and ``added_nodes`` and the
-        billing do not count the write. When a node that can hold the text
+        ``text_ingested`` is True. When the title or the source differs,
+        ``warnings`` says that the stored title and source did not change, and
+        ``added_nodes`` and the billing do not count the write. When a node that can hold the text
         cannot be read, the function rejects the text and a resend can succeed.
 
         Slot 1 is ``derive_text_id(source_id)``. When that id is too long to
@@ -1011,7 +1011,9 @@ def _ingest_into_pack(
                     # #1152: when a node already has the text, that node is written
                     # again as it is. No other slot is tried.
                     slot, slot_props = stored or (derived_id, node_props)
-                    retitled = stored is not None and slot_props.get("title") != node_props.get("title")
+                    kept_as_is = stored is not None and any(
+                        slot_props.get(key) != node_props.get(key) for key in ("title", "source")
+                    )
                     outcome, receipt = _store_text_under_derived_id(
                         ctx, pack_id, source_id, slot, slot_props,
                         node_errors, stores, defer_conflict=True, create_load=create_load,
@@ -1035,7 +1037,7 @@ def _ingest_into_pack(
                         final_rejections.append(REJECT_DERIVED_CONFLICT)
                     if outcome in ("stored", "occupied"):
                         evidence_node = slot
-                    if outcome == "stored" and not retitled:
+                    if outcome == "stored" and not kept_as_is:
                         added_nodes += 1
                     if outcome == "occupied":
                         # The stored node has another owner id, for example.
@@ -1043,17 +1045,17 @@ def _ingest_into_pack(
                             f"{source_id}: node '{slot}' already has this text, but it could not be written "
                             "again, so the other stores were not checked"
                         )
-                    if evidence_node is not None and (retitled or outcome == "occupied"):
+                    if evidence_node is not None and (kept_as_is or outcome == "occupied"):
                         stores["evidence_node"] = "ok (text already stored)"
-                    if evidence_node is not None and retitled:
+                    if evidence_node is not None and kept_as_is:
                         warnings.append(
                             f"{source_id}: node '{slot}' already has this text, so no node was added "
-                            "and its stored title did not change"
+                            "and its stored title and source did not change"
                         )
                     derived_stores = receipt.get("stores") or {}
                     refused = refused or _refused(receipt)
                     text_ingested = outcome == "occupied" or _text_landed(derived_stores)
-                    if store_write_succeeded(derived_stores, "graph") and not retitled:
+                    if store_write_succeeded(derived_stores, "graph") and not kept_as_is:
                         billable_write = True
             except Exception as exc:
                 node_errors.append(f"{source_id} (evidence/TextUnit): {safe_tool_error('_ingest_into_pack', exc)}")
