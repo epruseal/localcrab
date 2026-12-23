@@ -140,12 +140,7 @@ def test_group_stops_after_reservation_is_replaced(db, monkeypatch):  # noqa: F8
 
 def test_failure_before_writes_removes_own_reservation(db, monkeypatch):  # noqa: F811
     db.record(batch(law_item()))
-    original = fork.count_pack_vectors
-
-    def count(vec, pack_id):
-        return 1 if pack_id == 'copy' else original(vec, pack_id)
-
-    monkeypatch.setattr(fork, 'count_pack_vectors', count)
+    monkeypatch.setattr(type(db.vec), 'has_pack_rows', lambda self, pack_id: pack_id == 'copy')
     before = db.snapshot()
     result = run(db, fork.fork_pack)
     assert 'error' in result and 'status' not in result, result

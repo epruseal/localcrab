@@ -489,6 +489,20 @@ class PackWriteRejectedError(RuntimeError):
     """팩 세대 또는 삭제 예약 때문에 쓰기를 거부한다."""
 
 
+class PackStateChangedError(PackWriteRejectedError):
+    """팩이 삭제 대기이거나 세대가 바뀌었다. 저장소 구조 이상과 달리 팩을 다시 읽으면 풀린다(#952)."""
+
+
+# 실패 영수증의 ``refused`` 값(#952). ``stores``의 상태 문자열로는 거부한 원인을 알 수 없다.
+REFUSED_PACK_CHANGED = "pack_changed"
+REFUSED_GRAPH_UNAVAILABLE = "graph_unavailable"
+
+
+def refused_field(exc: PackWriteRejectedError) -> dict[str, str]:
+    """실패 영수증에 더할 필드. 팩 상태 때문이 아닌 거부에는 없다."""
+    return {"refused": REFUSED_PACK_CHANGED} if isinstance(exc, PackStateChangedError) else {}
+
+
 class SharedSqliteFile:
     """한 SQLite 파일의 연결과 쓰기 락을 나눠 쓰는 저장소 묶음.
 
@@ -1136,18 +1150,18 @@ class SharedSqliteFile:
                     raise RuntimeError("pack identity is missing")
                 previous = self._uow.validated_packs.get(pack_id)
                 if previous is not None and previous != incarnation:
-                    raise PackWriteRejectedError("pack incarnation changed within unit of work")
+                    raise PackStateChangedError("pack incarnation changed within unit of work")
                 row = conn.execute(
                     "SELECT incarnation FROM main.packs WHERE pack_id = ?", (pack_id,)
                 ).fetchone()
                 if row is None or row[0] != incarnation:
-                    raise PackWriteRejectedError("pack incarnation changed or is missing")
+                    raise PackStateChangedError("pack incarnation changed or is missing")
                 pending = conn.execute(
                     "SELECT 1 FROM main.pack_delete_operations WHERE pack_id = ? AND state = 'pending'",
                     (pack_id,),
                 ).fetchone()
                 if pending is not None:
-                    raise PackWriteRejectedError("pack deletion is pending")
+                    raise PackStateChangedError("pack deletion is pending")
             self._uow.validated_packs.update(packs)
         except BaseException:
             self.mark_rollback_only()

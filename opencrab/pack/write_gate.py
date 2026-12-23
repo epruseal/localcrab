@@ -67,6 +67,10 @@ class IdentityWriteRejectedError(ValueError):
     """기존 저장소의 신원을 확인하지 못했거나 소유자가 다르다."""
 
 
+class IdentityUnverifiableError(IdentityWriteRejectedError):
+    """The owner of the stored row cannot be read (#952). The request can be correct."""
+
+
 class ClientIdentityFieldError(ValueError):
     """A request carried server-owned identity, or contradicted it."""
 
@@ -394,10 +398,17 @@ CONFLICT_UNVERIFIABLE = "unverifiable"
 
 
 def _extract(result: Any, path: tuple[str, ...]) -> Any:
+    """The value at ``path``. A missing or null step is None.
+
+    Raises ``TypeError`` when a step is not an object. Such a row is damaged, and a
+    damaged row must not read as a row without an owner (#952).
+    """
     value: Any = result
     for key in path:
-        if not isinstance(value, Mapping):
+        if value is None:
             return None
+        if not isinstance(value, Mapping):
+            raise TypeError(f"expected an object, got {type(value).__name__}")
         value = value.get(key)
     return value
 
@@ -420,15 +431,13 @@ def _check_probes(pack_id: str, probes: list[_Probe]) -> str | None:
             return CONFLICT_UNVERIFIABLE
         try:
             result = method(*args)
+            value = _extract(result, path)
         except Exception:  # noqa: BLE001 -- any failure is "cannot verify"
             return CONFLICT_UNVERIFIABLE
         if result is None:
             continue
-        if not isinstance(result, Mapping):
-            return CONFLICT_UNVERIFIABLE
         if result.get("property_decode_error"):
             return CONFLICT_UNVERIFIABLE
-        value = _extract(result, path)
         if value and value != pack_id:
             return CONFLICT_FOREIGN
     return None
@@ -558,6 +567,12 @@ def identity_reject_message(kind: str, ident: str, reason: str) -> str:
     if kind == "source":
         return f"{ident}: source identity is already attributed to a different pack"
     return f"{ident}: identity is already attributed to a different pack"
+
+
+def identity_rejection(kind: str, ident: str, reason: str) -> IdentityWriteRejectedError:
+    """The exception for the reason that an identity probe returned."""
+    error = IdentityUnverifiableError if reason == CONFLICT_UNVERIFIABLE else IdentityWriteRejectedError
+    return error(identity_reject_message(kind, ident, reason))
 
 
 def resolved_endpoint_pack_conflict(

@@ -326,13 +326,17 @@ def _pool(name: str) -> ThreadPoolExecutor:
 
 # #932: shutdown state of this process. A signal handler sets `_stopping`, so
 # it is a plain attribute (an Event takes a lock in `set()`). `_running` maps
-# each tool call that a pool thread runs to its label and its start time.
+# each tool call that a pool thread runs to its label and its start time. In the
+# REST app it also maps each request outside mcp_router to its ASGI scope (#933): the
+# router writes the route into the scope after the request starts. `_cut` holds
+# the entries of the requests that ended by the cancellation of a stopping server.
 _stopping = False
-_running: dict[object, tuple[str, float]] = {}
+_running: dict[object, tuple[str | dict[str, Any], float]] = {}
+_cut: list[tuple[str | dict[str, Any], float]] = []
 _RUNNING_LOCK = threading.Lock()
 # How long the server waits for the cleanup after the last request. It covers
 # the BM25 worker wait (2 seconds plus tools.CONTEXT_CLOSE_SECONDS) and the
-# store closes.
+# store closes. In the REST app it covers the cleanup of both contexts (#933).
 _CLEANUP_SECONDS = 10.0
 
 
@@ -364,6 +368,46 @@ def _run_call(label: str, fn: Callable[..., Any], *args: Any) -> Any:
             del _running[key]
 
 
+class RunningRequests:
+    """ASGI middleware that keeps each request outside ``mcp_router`` in ``_running`` (#933).
+
+    The handlers and the dependencies of such a request run on threads, and a
+    cancellation does not stop a thread. The ``http`` middlewares of the app keep the
+    cancelled request alive until its thread ends, so the entry stays that long. A
+    request that ends under the cancellation of a stopping server outlived the
+    graceful timeout. Its entry goes to ``_cut``, so that the log names it.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or _on_mcp_router(Request(scope)):
+            await self.app(scope, receive, send)
+            return
+        key, cut = object(), False
+        with _RUNNING_LOCK:
+            _running[key] = (scope, time.monotonic())
+        try:
+            await self.app(scope, receive, send)
+        except asyncio.CancelledError:
+            cut = _stopping
+            raise
+        finally:
+            with _RUNNING_LOCK:
+                entry = _running.pop(key)
+                if cut:
+                    _cut.append(entry)
+
+
+def _running_label(call: str | dict[str, Any]) -> str:
+    """The tool label, or the method and the path template of a REST request."""
+    if isinstance(call, str):
+        return call
+    template = getattr(call.get("route"), "path", None)
+    return f"{call['method']} {template}" if template else "unrouted request"
+
+
 def _close_mcp_stores() -> None:
     """Stop the BM25 worker and close the tool stores.
 
@@ -382,7 +426,7 @@ def _close_mcp_stores() -> None:
 
 
 @asynccontextmanager
-async def mcp_shutdown_scope() -> AsyncIterator[None]:
+async def mcp_shutdown_scope(close_app: Callable[[], None] | None = None) -> AsyncIterator[None]:
     """Lifespan part that stops the MCP side of an app in order (#932, #590).
 
     Both apps that mount ``mcp_router`` use it, whatever starts them. On entry
@@ -391,11 +435,14 @@ async def mcp_shutdown_scope() -> AsyncIterator[None]:
     or its graceful timeout passes, so the lifespan alone is too late to end a
     write.lock wait. The startup steps of an app can wait for write.lock too, so
     the scope goes around them. On exit it closes the stores, unless a call
-    still runs.
+    still runs. ``close_app`` closes the stores that the app itself opened. It
+    runs under the same condition and the same limit (#933).
     """
     global _stopping
     _stopping = False
     cancel_write_lock_waits(False)
+    with _RUNNING_LOCK:
+        _cut.clear()  # the requests of an earlier server in this process
     previous: dict[int, Any] = {}
     if threading.current_thread() is threading.main_thread():
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -421,16 +468,16 @@ async def mcp_shutdown_scope() -> AsyncIterator[None]:
         _begin_shutdown()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-        await _close_after_last_call()
+        await _close_after_last_call(close_app)
         if not signalled:  # the host process goes on
             _stopping = False
             cancel_write_lock_waits(False)
 
 
-async def _close_after_last_call() -> None:
+async def _close_after_last_call(close_app: Callable[[], None] | None = None) -> None:
     now = time.monotonic()
     with _RUNNING_LOCK:
-        running = [f"{label} ({now - since:.1f}s)" for label, since in _running.values()]
+        running = [f"{_running_label(call)} ({now - since:.1f}s)" for call, since in [*_running.values(), *_cut]]
     if running:
         # A thread cannot be stopped. Closing a store under it is not safe. The
         # end of the process releases the stores, and SQLite rolls an open
@@ -440,12 +487,22 @@ async def _close_after_last_call() -> None:
             "stores stay open", len(running), ", ".join(running),
         )
         return
+
+    expired = False
+
+    def close() -> None:
+        if close_app is not None:
+            close_app()  # the BM25 worker wait of the REST app has no limit
+        if not expired:  # after the limit the next server of this process can use the tool context
+            _close_mcp_stores()
+
     # A close can block, so it runs on a daemon thread with a limit.
-    closer = threading.Thread(target=_close_mcp_stores, name="mcp-close", daemon=True)
+    closer = threading.Thread(target=close, name="mcp-close", daemon=True)
     closer.start()
     while closer.is_alive() and time.monotonic() - now < _CLEANUP_SECONDS:
         await asyncio.sleep(0.02)
     if closer.is_alive():
+        expired = True
         logger.warning("MCP shutdown: store cleanup still running after %.0fs", _CLEANUP_SECONDS)
 
 
@@ -1070,7 +1127,7 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
     return router
 
 
-def _is_guarded(request: Request) -> bool:
+def _on_mcp_router(request: Request) -> bool:
     """True for the paths ``mcp_router`` serves (/mcp, and /status since #89)
     and their trailing-slash aliases, and nothing else."""
     return request.url.path.rstrip("/") in ("/mcp", "/status")
@@ -1094,7 +1151,7 @@ def install_mcp_no_store(app: FastAPI) -> None:
     @app.middleware("http")
     async def _no_store(request: Request, call_next):
         response = await call_next(request)
-        if _is_guarded(request):
+        if _on_mcp_router(request):
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -1106,7 +1163,7 @@ def install_mcp_no_store(app: FastAPI) -> None:
     # layer that sees it -- verified by injecting a handler-level raise and
     # watching the 500 come back with no Cache-Control before this existed.
     async def _no_store_on_error(request: Request, exc: Exception):
-        if not _is_guarded(request):
+        if not _on_mcp_router(request):
             # Registered app-wide because Starlette takes only one bare
             # Exception handler, but this function has no business changing
             # anything outside those paths -- apps/api serves /api/* from the same
@@ -1151,7 +1208,7 @@ def install_mcp_origin_guard(app: FastAPI) -> None:
 
     @app.middleware("http")
     async def _origin_guard(request: Request, call_next):
-        if _is_guarded(request):
+        if _on_mcp_router(request):
             origin = request.headers.get("origin")
             if origin is not None and not protocol.origin_allowed(origin, allowed):
                 return JSONResponse(
