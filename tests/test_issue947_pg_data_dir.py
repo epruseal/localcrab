@@ -705,6 +705,9 @@ def test_the_rest_status_of_a_refused_directory():
     skipped = "skipped (graph write failed)"
     assert api._write_not_confirmed({"stores": {"graph": refused}}).status_code == 503
     assert api._write_not_confirmed({"stores": {"graph": broken}}).status_code == 500
+    for source in ("add_node", "ingest"):  # The write raised and gave no receipt.
+        raised = api._write_raised(source, DataDirMismatchError())
+        assert (raised.status_code, HINT in str(raised.detail)) == (503, True)
     for stores, code in (({"graph": refused, "documents": skipped}, 503), ({"documents": refused}, 503),
                          ({"graph": refused, "documents": broken}, 500)):
         answer = api._source_not_confirmed({"stores": stores})
