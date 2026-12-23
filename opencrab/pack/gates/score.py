@@ -23,6 +23,7 @@ from typing import Any
 
 from opencrab.common.provenance import Coverage
 from opencrab.pack.gates.chunk_bindings import (
+    blank_unusable_spaces,
     chunk_binding_violations,
     count_distinct_ids,
     is_hashable,
@@ -58,6 +59,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
         return None
     # counts와 규모 항목은 base처럼 입력 행 수를 쓴다. 아래에서 떼어 내는 행도 센다.
     counts = {"nodes": len(nodes), "edges": len(edges), "chunks": len(chunks)}
+    nodes, unusable_spaces = blank_unusable_spaces(nodes)
     # 공간 분포, 균형, 미상 키, 보고서도 입력 객체 행을 센다. 참조 판정만 걸러진 행을 쓴다.
     object_nodes = [n for n in nodes if isinstance(n, dict)]
     # id를 키로 쓰기 전에 문자열 id가 없는 노드 행과 객체가 아닌 행을 떼어 참조 무결성 위반으로 센다.
@@ -166,7 +168,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     line(f"4. 근거 추적성          : {s4}/20   ({len(linked)}/{len(need)} = {rate:.0%})")
 
     # ── 5. 참조 무결성 (15) ──
-    details = unusable_nodes + unusable_edges + unusable_chunks + node_type_violations(nodes)
+    details = unusable_nodes + unusable_spaces + unusable_edges + unusable_chunks + node_type_violations(object_nodes)
     viol = len(details)
     for e in edges:
         if not is_ref(e["source_id"], nid):

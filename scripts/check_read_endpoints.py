@@ -20,11 +20,11 @@ JSON-RPC `error` 봉투, 본문의 최상위 `error` 키, `isError` 참을 모�
 mcp 형태는 `POST /mcp`로 `ontology_query`(토큰 있음, 없음)와 `content_pack_list`를 부른다.
 api 형태는 `GET /api/packs`(토큰 있음, 없음), `GET /api/status`, `POST /api/query`를 부른다.
 출력은 HTTP 상태, 결과 건수, isError, 팩 id 목록, 기대 집합과의 두 차집합이다.
-`--save-expected`는 합격한 실행에서만 팩 id 목록을 한 줄에 하나씩 파일에 쓴다(덮어쓰지 않는다).
+`--save-expected`는 합격한 실행에서만 팩 id 목록을 한 줄에 하나씩 파일에 쓴다(덮어쓰지 않는다). 빈 목록은 쓰지 않는다.
 `--expected`는 그런 파일을 읽어 대조한다. 기대에 있고 응답에 없는 id가 하나라도 있으면 실패다.
 
 종료 코드: 0 합격. 1 검사 실패(토큰 질의가 200이 아니거나 isError, 무토큰 질의가 401이 아님, 기대 대비 누락).
-2 사용법이나 설정 오류(토큰의 제어 문자, `--expected` 파일 읽기 실패, `--save-expected`의 상위 디렉터리 없음이나 쓰기 실패 포함).
+2 사용법이나 설정 오류(토큰의 제어 문자, `--expected` 파일 읽기 실패나 빈 목록, `--save-expected`의 상위 디렉터리 없음, 빈 목록이나 쓰기 실패 포함).
 """
 
 from __future__ import annotations
@@ -186,7 +186,10 @@ def _read_expected(path: Path) -> list[str]:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"--expected 파일을 읽지 못했다: {type(exc).__name__}") from exc
-    return [line.strip() for line in text.splitlines() if line.strip()]
+    wanted = [line.strip() for line in text.splitlines() if line.strip()]
+    if not wanted:
+        raise ValueError("--expected 파일에 팩 id가 없다")  # 빈 기대 목록은 누락을 찾지 못한다(#714).
+    return wanted
 
 
 def run(base: str, shape: str, auth: str, *, expected: Path | None, save_expected: Path | None) -> int:
@@ -195,6 +198,9 @@ def run(base: str, shape: str, auth: str, *, expected: Path | None, save_expecte
         print("pack_ids: 없음(팩 목록 응답을 읽지 못했다)")
         return 1
     print(f"pack_ids ({len(ids)}):", " ".join(ids))
+    if save_expected is not None and ok and not ids:
+        print("ERROR: 팩 목록이 비어 기대 목록을 쓰지 않는다", file=sys.stderr)
+        return 2
     if save_expected is not None and ok:
         created = False
         try:
