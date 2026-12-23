@@ -9,8 +9,7 @@ unrepresentability is the whole point of #143 invariant 3.
 Two states, and they are NOT the same thing:
 
 - ``None`` -- "no filter". Only legacy, non-authorization callers may use
-  it (``opencrab/ontology/rebac.py``'s policy traversal, the QA
-  benchmarks). Nothing in this module ever produces it.
+  it (the benchmarks). Nothing in this module ever produces it.
 - ``frozenset()`` / ``[]`` -- "nothing is readable". A principal who owns
   no pack and where no public pack exists gets exactly this, and every
   scoped read must return zero rows for it.

@@ -3,7 +3,7 @@
 Scope (see coverage gaps against the existing test_query_*.py / test_bm25_*.py
 suite): BM25 debounced-rebuild worker lifecycle edge cases, the vector
 where-filter fallback's final exception leg, the keyword_search unavailable
-and routing contracts, _policy_filter, _graph_expand's pack_ids
+and routing contracts, _graph_expand's pack_ids
 forwarding + per-anchor exception isolation, ingest()'s early-return and
 error-report branches, and a few small pure-function/orchestration branches
 (_profile_for_query multihop cue, _ordered_unique limit break,
@@ -17,10 +17,8 @@ so no daemon thread outlives its test.
 
 from __future__ import annotations
 
-import logging
 import threading
 import time
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -390,107 +388,6 @@ class TestKeywordSearchPgRouting:
 
 
 # ---------------------------------------------------------------------------
-# _policy_filter — normal/error/edge
-# ---------------------------------------------------------------------------
-
-
-class TestPolicyFilter:
-    def test_item_without_node_id_passes_through(self) -> None:
-        hybrid = _inert_hybrid()
-        results = [{"node_id": None, "score": 1.0}]
-        assert hybrid._policy_filter(results, "user1") == results
-
-    def test_granted_and_denied_split(self) -> None:
-        hybrid = _inert_hybrid()
-        hybrid._rebac = MagicMock()
-        hybrid._rebac.check = MagicMock(
-            side_effect=lambda subject_id, permission, resource_id: SimpleNamespace(
-                granted=(resource_id == "n1")
-            )
-        )
-        results = [{"node_id": "n1"}, {"node_id": "n2"}]
-        filtered = hybrid._policy_filter(results, "user1")
-        assert [r["node_id"] for r in filtered] == ["n1"]
-
-    def test_rebac_check_exception_denies_and_warns(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """#288: a rebac.check() failure must deny, not pass through.
-
-        The old characterization test modeled a raising check() as "no
-        policy registered" and asserted pass-through -- that is the bug
-        this issue fixes, not a contract. This test mixes a raising item
-        with a granted and a denied item so it also proves an exception
-        on one item does not abort the rest of the list (regression
-        surfaced during design review of #288: an earlier draft narrowed
-        the try to just the check() call and left decision.granted
-        access outside it, which let a malformed decision's
-        AttributeError escape and abort the whole filter).
-        """
-        hybrid = _inert_hybrid()
-        hybrid._rebac = MagicMock()
-        exc = RuntimeError("no policy")
-
-        def _check(subject_id: str, permission: str, resource_id: str):
-            if resource_id == "n_exc":
-                raise exc
-            return SimpleNamespace(granted=(resource_id == "n1"))
-
-        hybrid._rebac.check = MagicMock(side_effect=_check)
-        results = [{"node_id": "n_exc"}, {"node_id": "n1"}, {"node_id": "n2"}]
-
-        with caplog.at_level(logging.DEBUG, logger="opencrab.ontology.query"):
-            filtered = hybrid._policy_filter(results, "user1")
-
-        # n_exc dropped (fail-closed), n1 kept (granted), n2 dropped (denied,
-        # unrelated to the exception path) -- processing continues past the
-        # exception instead of aborting.
-        assert [r["node_id"] for r in filtered] == ["n1"]
-
-        warnings = [
-            r for r in caplog.records
-            if r.name == "opencrab.ontology.query" and r.levelno == logging.WARNING
-        ]
-        assert len(warnings) == 1
-        msg = warnings[0].getMessage()
-        for needle in ("RuntimeError", "subject=user1", "permission=view", "resource=n_exc"):
-            assert needle in msg, msg
-        assert "no policy" not in msg  # exception text must not leak to WARNING
-
-        debug_with_tb = [
-            r for r in caplog.records
-            if r.name == "opencrab.ontology.query" and r.exc_info
-        ]
-        assert any(r.exc_info[1] is exc for r in debug_with_tb)
-
-    def test_malformed_decision_denies_without_aborting(self) -> None:
-        """#288 design review finding: a decision object missing .granted
-        must be denied and isolated to its own item, not propagate an
-        AttributeError that aborts the rest of the filter."""
-        hybrid = _inert_hybrid()
-        hybrid._rebac = MagicMock()
-
-        def _check(subject_id: str, permission: str, resource_id: str):
-            if resource_id == "n_bad":
-                return object()  # no .granted attribute
-            return SimpleNamespace(granted=(resource_id == "n1"))
-
-        hybrid._rebac.check = MagicMock(side_effect=_check)
-        results = [{"node_id": "n_bad"}, {"node_id": "n1"}]
-        filtered = hybrid._policy_filter(results, "user1")
-        assert [r["node_id"] for r in filtered] == ["n1"]
-
-    def test_non_bool_truthy_granted_denies(self) -> None:
-        """#288 design review finding: granted must be compared with
-        `is True`, not truthiness, so a non-bool truthy value denies."""
-        hybrid = _inert_hybrid()
-        hybrid._rebac = MagicMock()
-        hybrid._rebac.check = MagicMock(return_value=SimpleNamespace(granted="yes"))
-        results = [{"node_id": "n1"}]
-        assert hybrid._policy_filter(results, "user1") == []
-
-
-# ---------------------------------------------------------------------------
 # _graph_expand — normal/error/edge
 # ---------------------------------------------------------------------------
 
@@ -669,28 +566,6 @@ class TestQueryOrchestrationBranches:
             "q", pack_ids=["packZ"], use_rerank=False, use_bm25=False, use_fts=False
         )
         assert "pack_id" not in results[0].metadata
-
-    def test_subject_id_and_rebac_triggers_policy_filter(self) -> None:
-        vector = MagicMock()
-        vector.available = True
-        vector.query = MagicMock(
-            return_value=[
-                {"id": "v1", "document": "d1", "metadata": {"node_id": "n1"}, "distance": 0.1},
-                {"id": "v2", "document": "d2", "metadata": {"node_id": "n2"}, "distance": 0.2},
-            ]
-        )
-        hybrid = HybridQuery(vector, MagicMock(available=False))
-        hybrid._rebac = MagicMock()
-        hybrid._rebac.check = MagicMock(
-            side_effect=lambda subject_id, permission, resource_id: SimpleNamespace(
-                granted=(resource_id == "n1")
-            )
-        )
-        results = hybrid.query(
-            "q", pack_ids=["pack-a"], subject_id="u1",
-            use_rerank=False, use_bm25=False, use_fts=False
-        )
-        assert [r.node_id for r in results] == ["n1"]
 
     # #397/#61: per-leg max-score normalization for the use_rerank=False
     # merge. Each leg's raw score comes from a different scale (vector

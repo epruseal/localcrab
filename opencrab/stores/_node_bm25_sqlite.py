@@ -775,9 +775,9 @@ def _search(
     check reads the condition again, and the search checks the record line of
     its snapshot.
     """
-    from opencrab.ontology.bm25 import _node_text, bm25_idf, bm25_score
+    from opencrab.ontology.bm25 import _node_text, bm25_score, name_slots, query_idf
     from opencrab.ontology.pack_provenance import scope_pack_id
-    from opencrab.ontology.text_cues import tokenize
+    from opencrab.ontology.text_cues import query_terms
 
     empty: Any = {} if per_pack else []
     # Design 4.5: another process may have dropped the index after the entry
@@ -806,7 +806,10 @@ def _search(
         n_seen = len(scope_pending_keys(conn, row_to_node, pack_set))
         if n_seen:
             warnings.append(PENDING_WARNING.format(n=n_seen))
-    q_terms = [fts_term(t) for t in tokenize(question)]
+    tokens, by_token = query_terms(question)
+    q_terms = [fts_term(t) for t in tokens]
+    forms = {fts_term(t): form._replace(name=fts_term(form.name)) for t, form in by_token.items()}
+    slots = name_slots(forms)
     if not q_terms or not pack_set:
         return empty, warnings
     # #554: the state row alone does not prove that the index tables agree. Every search
@@ -848,7 +851,7 @@ def _search(
     if n_scope <= 0:
         return empty, warnings
     avgdl = len_scope / n_scope
-    idf = {term: bm25_idf(n_scope, df) for term, df in scope_df.items() if df > 0}
+    idf = query_idf(n_scope, {term: df for term, df in scope_df.items() if df > 0}, forms)
 
     def full_scored() -> list[tuple]:
         space_sql = ""
@@ -874,7 +877,7 @@ def _search(
         scored = []
         for doc_key, tf_map in tf_by_doc.items():
             dl, upd, space, node_id, pid = info[doc_key]
-            score = bm25_score(q_terms, tf_map, idf, dl, avgdl)
+            score = bm25_score(q_terms, tf_map, idf, dl, avgdl, slots)
             if score > 0:
                 scored.append((score, upd, space, node_id, pid))
         # (-score, updated_at DESC, space, node_id): stable sorts, last key first.
@@ -967,7 +970,7 @@ def _search(
                 pack_set=pack_set, spaces=spaces, limit=limit, per_pack=per_pack,
                 max_text_chars=_decode_chars(_meta(conn).get("max_text_chars")),
                 node_terms=node_terms, node_columns=_NODE_COLUMNS, cache=session,
-                row_cond=row_cond,
+                row_cond=row_cond, slots=slots,
             )
             return render(pruned, strict=True), warnings
         except _prune.PruneFallbackError as exc:

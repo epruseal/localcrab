@@ -23,7 +23,6 @@
  "tests/test_edge_update_gate_guard.py": 2.3,
  "tests/test_embed_outside_write_lock.py": 26.8,
  "tests/test_embed_outside_write_lock_packs.py": 21.8,
- "tests/test_execution_workflow.py": 1.5,
  "tests/test_factory_single_file.py": 32.0,
  "tests/test_finalize_pg.py": 3.9,
  "tests/test_finalize_result.py": 32.4,
@@ -39,12 +38,10 @@
  "tests/test_http_app.py": 1.4,
  "tests/test_http_app_modern.py": 2.0,
  "tests/test_http_app_offload.py": 7.7,
- "tests/test_identity.py": 1.9,
  "tests/test_issue1001_version_load_pin.py": 12.4,
  "tests/test_issue1010_rest_refusals.py": 7.0,
  "tests/test_issue1011_mcp_write_results.py": 4.4,
  "tests/test_issue1033_incoming_edge_index.py": 25.2,
- "tests/test_issue152_rebac_granted_fail_closed.py": 2.2,
  "tests/test_issue613_promotion_failures.py": 3.8,
  "tests/test_issue644_rest_request_input.py": 7.3,
  "tests/test_issue661_rejected_ingest_rows.py": 3.9,
@@ -200,7 +197,6 @@
  "tests/test_versions_write.py": 149.1,
  "tests/test_versions_write_pg.py": 6.3,
  "tests/test_watchdog_lifecycle_573.py": 33.8,
- "tests/test_workflow_transitions.py": 1.6,
  "tests/test_write_lock_ownership_141.py": 3.2,
  "tests/test_write_sink_inventory.py": 8.9
 }

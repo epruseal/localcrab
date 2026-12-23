@@ -162,7 +162,7 @@ INGEST_TEXTS: list[tuple[str, str, dict]] = [
         {"space": "lever", "type": "analysis", "date": "2026-01-20"},
     ),
     (
-        "ReBAC Policy: The Data Access Policy v1.3 grants Alice Chen full read access to the "
+        "Access Policy: The Data Access Policy v1.3 grants Alice Chen full read access to the "
         "User Events Dataset. AI agents require explicit approval before accessing PII-sensitive data.",
         "src-policy-v1.3",
         {"space": "policy", "type": "policy_document", "version": "1.3"},
@@ -207,7 +207,6 @@ def seed(pack_id: str | None = None) -> int:
     from opencrab.locking import write_lock
     from opencrab.ontology.builder import OntologyBuilder, store_write_succeeded
     from opencrab.ontology.query import HybridQuery
-    from opencrab.ontology.rebac import ReBACEngine
     from opencrab.pack.ownership import resolve_write_pack
     from opencrab.pack.prepared_write import plan_source, prepared_write
     from opencrab.pack.source_writer import write_source
@@ -241,10 +240,8 @@ def seed(pack_id: str | None = None) -> int:
         if not any([graph.available, vector.available, docs.available, sql.available]):
             console.print("\n[red]All stores unavailable. Check STORAGE_MODE and the store settings.[/red]")
             return 1
-        failed = 0
 
         builder = OntologyBuilder(graph, docs, sql)
-        rebac = ReBACEngine(graph, sql)
         hybrid = HybridQuery(vector, graph, doc_store=docs)
 
         # #148: builder.add_node/add_edge now require a bound principal + pack_id.
@@ -299,23 +296,6 @@ def seed(pack_id: str | None = None) -> int:
 
         console.print(f"  Edges: [green]{edge_ok} ok[/green], [red]{edge_fail} failed[/red]")
 
-        # --- Seed ReBAC policies ---
-        console.print("\n[bold]Seeding ReBAC policies...[/bold]")
-        if sql.available:
-            try:
-                with write_lock(cfg.local_data_dir):
-                    rebac.grant("user-alice", "view",    "ds-events")
-                    rebac.grant("user-alice", "edit",    "doc-spec")
-                    rebac.grant("user-bob",   "admin",   "proj-analytics")
-                    rebac.grant("team-data",  "view",    "ds-events")
-                    rebac.deny("agent-rag",   "edit",    "ds-events")
-                console.print("  [green]5 policies seeded.[/green]")
-            except Exception as exc:
-                console.print(f"  [red]Policy seed failed: {exc}[/red]")
-                failed += 1
-        else:
-            console.print("  [yellow]SQL store unavailable, skipping ReBAC seed.[/yellow]")
-
         # --- Ingest text documents ---
         console.print(f"\n[bold]Ingesting {len(INGEST_TEXTS)} text documents...[/bold]")
         ingest_ok = 0
@@ -346,7 +326,7 @@ def seed(pack_id: str | None = None) -> int:
         console.print(f"  Ingested: [green]{ingest_ok}/{len(INGEST_TEXTS)}[/green]")
 
         # --- Summary ---
-        failed += node_fail + edge_fail + len(INGEST_TEXTS) - ingest_ok
+        failed = node_fail + edge_fail + len(INGEST_TEXTS) - ingest_ok
         if failed:
             console.print(f"\n[bold red]Seed incomplete: {failed} failure(s), see above.[/bold red]")
         else:

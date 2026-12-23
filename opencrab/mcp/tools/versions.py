@@ -32,7 +32,10 @@ DESCRIPTION = (
 )
 
 SCHEMA: dict[str, Any] = {
-    "description": DESCRIPTION,
+    "description": (
+        "Read recorded versions by time: the version valid at a time (as_of), every recorded "
+        "state (history), or a timeline. Details: tool_search."
+    ),
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -62,7 +65,7 @@ SCHEMA: dict[str, Any] = {
 }
 
 
-@tool("ontology_versions", SCHEMA, order=21, access=AccessTier.READ)
+@tool("ontology_versions", SCHEMA, details=DESCRIPTION, order=21, access=AccessTier.READ)
 def ontology_versions(
     mode: Any = None,
     valid_at: Any = None,
@@ -120,15 +123,20 @@ WRITE_DESCRIPTION = (
 )
 
 WRITE_SCHEMA: dict[str, Any] = {
-    "description": WRITE_DESCRIPTION,
+    "description": (
+        "Record versions and events with their valid period or event time. One batch is written "
+        "completely or not at all. To retry, send the same batch again. dry_run=true writes "
+        "nothing. Details: tool_search."
+    ),
     "inputSchema": {
         "type": "object",
         "properties": {
             "batch": {
                 "type": "object",
-                "description": "One version batch. Keys: pack_id (your pack), items (one item per version key: "
-                               "op, target, version, content, time, source_dates, evidence, predecessor, "
-                               "expected), sources ({source_key: {time_zone}}), dry_run (boolean).",
+                "description": (
+                    "One batch: {pack_id, items, sources, dry_run}. Item format: "
+                    "docs/issue-808-write-contract.md section 7."
+                ),
                 "properties": {
                     "pack_id": {"type": "string"},
                     "items": {"type": "array", "items": {"type": "object"}},
@@ -160,8 +168,23 @@ def _plan_record(get_context: Callable[[], dict[str, Any]], batch: Any) -> Any:
                          principal=current_principal())
 
 
-@tool("ontology_record_versions", WRITE_SCHEMA, order=22, access=AccessTier.WRITE, writes=True, plan=_plan_record,
-      execution_error=_record_error)
+@tool(
+    "ontology_record_versions",
+    WRITE_SCHEMA,
+    details=WRITE_DESCRIPTION,
+    argument_details={
+        "batch": (
+            "One version batch. Keys: pack_id (your pack), items (one item per version key: "
+            "op, target, version, content, time, source_dates, evidence, predecessor, "
+            "expected), sources ({source_key: {time_zone}}), dry_run (boolean)."
+        ),
+    },
+    order=22,
+    access=AccessTier.WRITE,
+    writes=True,
+    plan=_plan_record,
+    execution_error=_record_error,
+)
 def ontology_record_versions(batch: Any) -> dict[str, Any]:
     """판본 묶음 하나를 쓴다(#808 U2, #848). 성공 응답 또는 14절 오류 객체를 돌려준다.
 

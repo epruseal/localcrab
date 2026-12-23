@@ -3,7 +3,7 @@
 `write_source`(REST `/api/ingest`, CLI `ingest`, MCP `pack_ingest`
 `text_as_node=False`, `pack_fork` 가 모두 지나는 소스 텍스트 초크포인트)는
 doc_sources 행과 벡터 두 다리만 쓰고 그래프 다리가 없었다. 그래서 적재한
-텍스트가 `ontology_get_node`, 노드 목록, impact, ReBAC 어디에서도 보이지
+텍스트가 `ontology_get_node`, 노드 목록, impact 어디에서도 보이지
 않았다. MCP `pack_ingest` 의 기본값 `text_as_node=True` 만 `evidence/TextUnit`
 그래프 노드를 만들어, 같은 데이터가 표면에 따라 절반만 저장됐다.
 
@@ -198,7 +198,6 @@ def test_mcp_pack_ingest_rejects_before_write_source_when_graph_unavailable(stac
     from opencrab.billing.hooks import BillingHooks
     from opencrab.mcp.tools.pack import pack_ingest
     from opencrab.ontology.impact import ImpactEngine
-    from opencrab.ontology.rebac import ReBACEngine
 
     double_graph = _UnavailableGraph()
     ctx = {
@@ -207,7 +206,6 @@ def test_mcp_pack_ingest_rejects_before_write_source_when_graph_unavailable(stac
         "docs": stack["docs"],
         "sql": stack["sql"],
         "builder": OntologyBuilder(double_graph, stack["docs"], stack["sql"], vec=stack["vector"]),
-        "rebac": ReBACEngine(double_graph, stack["sql"]),
         "impact": ImpactEngine(double_graph, stack["sql"]),
         "hybrid": stack["hybrid"],
         "billing": BillingHooks(stack["sql"]),
@@ -1189,19 +1187,15 @@ def mcp_ctx(stack):
     """
     from opencrab.billing.hooks import BillingHooks
     from opencrab.ontology.impact import ImpactEngine
-    from opencrab.ontology.rebac import ReBACEngine
 
     g = stack["graph"]
     s = stack["sql"]
-    rebac = ReBACEngine(g, s)
-    stack["hybrid"]._rebac = rebac
     return {
         "graph": g,
         "vector": stack["vector"],
         "docs": stack["docs"],
         "sql": s,
         "builder": stack["builder"],
-        "rebac": rebac,
         "impact": ImpactEngine(g, s),
         "hybrid": stack["hybrid"],
         "billing": BillingHooks(s),
@@ -1430,7 +1424,6 @@ def test_mcp_legacy_ingest_reports_partial_when_graph_write_is_rejected(stack):
     from opencrab.billing.hooks import BillingHooks
     from opencrab.mcp.tools import _ingest_into_pack
     from opencrab.ontology.impact import ImpactEngine
-    from opencrab.ontology.rebac import ReBACEngine
 
     double_graph = _GraphThatRejectsTheWrite(GraphWriteUnavailable("down for maintenance"))
     ctx = {
@@ -1439,7 +1432,6 @@ def test_mcp_legacy_ingest_reports_partial_when_graph_write_is_rejected(stack):
         "docs": stack["docs"],
         "sql": stack["sql"],
         "builder": OntologyBuilder(double_graph, stack["docs"], stack["sql"], vec=stack["vector"]),
-        "rebac": ReBACEngine(double_graph, stack["sql"]),
         "impact": ImpactEngine(double_graph, stack["sql"]),
         "hybrid": stack["hybrid"],
         "billing": BillingHooks(stack["sql"]),
@@ -1473,12 +1465,9 @@ def _mcp_ctx_with_billing_spy(stack):
     from unittest.mock import MagicMock
 
     from opencrab.ontology.impact import ImpactEngine
-    from opencrab.ontology.rebac import ReBACEngine
 
     g = stack["graph"]
     s = stack["sql"]
-    rebac = ReBACEngine(g, s)
-    stack["hybrid"]._rebac = rebac
     billing = MagicMock()
     billing.on_ingest.return_value = {"ok": True}
     return {
@@ -1487,7 +1476,6 @@ def _mcp_ctx_with_billing_spy(stack):
         "docs": stack["docs"],
         "sql": s,
         "builder": stack["builder"],
-        "rebac": rebac,
         "impact": ImpactEngine(g, s),
         "hybrid": stack["hybrid"],
         "billing": billing,
@@ -1569,7 +1557,6 @@ def test_14d_residue_only_ok_under_docs_sql_keys_does_not_bill(stack):
 
     from opencrab.mcp.tools import _ingest_into_pack
     from opencrab.ontology.impact import ImpactEngine
-    from opencrab.ontology.rebac import ReBACEngine
 
     double_graph = _GraphThatRejectsTheWrite(RuntimeError("boom, unrelated failure"))
     billing = MagicMock()
@@ -1580,7 +1567,6 @@ def test_14d_residue_only_ok_under_docs_sql_keys_does_not_bill(stack):
         "docs": stack["docs"],
         "sql": stack["sql"],
         "builder": OntologyBuilder(double_graph, stack["docs"], stack["sql"], vec=stack["vector"]),
-        "rebac": ReBACEngine(double_graph, stack["sql"]),
         "impact": ImpactEngine(double_graph, stack["sql"]),
         "hybrid": stack["hybrid"],
         "billing": billing,
@@ -1651,24 +1637,20 @@ def test_16b_a_single_store_error_zeroes_added_nodes_and_marks_partial(stack, mo
 def mcp_ctx_from(stack):
     """`mcp_ctx` 픽스처와 동일한 ctx 를 픽스처 밖에서(같은 테스트 안 두 번 호출용)
 
-    직접 구성한다 — 매 호출 새 ReBACEngine/ImpactEngine 인스턴스라 상태 공유
+    직접 구성한다 — 매 호출 새 ImpactEngine 인스턴스라 상태 공유
     걱정이 없다.
     """
     from opencrab.billing.hooks import BillingHooks
     from opencrab.ontology.impact import ImpactEngine
-    from opencrab.ontology.rebac import ReBACEngine
 
     g = stack["graph"]
     s = stack["sql"]
-    rebac = ReBACEngine(g, s)
-    stack["hybrid"]._rebac = rebac
     return {
         "graph": g,
         "vector": stack["vector"],
         "docs": stack["docs"],
         "sql": s,
         "builder": stack["builder"],
-        "rebac": rebac,
         "impact": ImpactEngine(g, s),
         "hybrid": stack["hybrid"],
         "billing": BillingHooks(s),

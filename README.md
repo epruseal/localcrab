@@ -259,7 +259,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | **문법·노드** | `ontology_manifest` | MetaOntology OS 전체 문법 반환 |
 | | `ontology_add_node` | 문법 검증 후 노드 추가/업데이트 |
 | | `ontology_add_edge` | 문법 검증 후 방향 엣지 추가 |
-| **조회** | `ontology_query` | 벡터+BM25+그래프 하이브리드 검색 (RRF 재랭킹, pack 필터, ReBAC 필터). 결과 문자열 길이 상한과 응답 예산은 [ARCHITECTURE.md 11절](docs/ARCHITECTURE.md#11-질의-응답-크기-처리-511) |
+| **조회** | `ontology_query` | 벡터+BM25+그래프 하이브리드 검색 (RRF 재랭킹, pack 필터). 결과 문자열 길이 상한과 응답 예산은 [ARCHITECTURE.md 11절](docs/ARCHITECTURE.md#11-질의-응답-크기-처리-511) |
 | | `ontology_get_node` | node_id로 단일 노드 조회. 판본 개정본 id는 `version_ref`, 논리 대상 id는 `version_axis`를 더한다(#841) |
 | | `ontology_list_nodes` | 노드 목록 (space·pack_id·pack_family 필터, 속성 조건 `where`, 정렬 `order_by`, `offset`). 판본 개정본 노드(`vrev:`)는 행과 `total`에서 빠진다(#841) |
 | | `ontology_list_edges` | 엣지 목록 (pack_id·pack_family 필터). 끝점 하나라도 개정본인 엣지는 빠진다(#841). 상한에서 잘리면 `truncated`로 알린다 |
@@ -278,9 +278,9 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | | `schema_pack_install` | 도메인 스키마 팩 설치 |
 | | `schema_pack_uninstall` | 스키마 팩 제거 |
 | **하니스** | `harness_promotion_apply` | CrabHarness PromotionPackage 적용 (`dry_run` 지원) |
-| **디스커버리** | `tool_search` | 도구 카탈로그 부분 문자열 검색 — catalog fingerprint 포함, 실행 권한은 부여하지 않음 (#135) |
+| **디스커버리** | `tool_search` | 도구 카탈로그 검색과 도구 하나의 전체 계약 조회. 도구 목록에는 짧은 설명만 있다 (#135, #531) |
 
-> ReBAC/identity/promotion_promote/billing_get_usage 등 MCP 툴은 실사용 이력이 없어 죽은 코드로 삭제됐습니다(git history에 보존, 필요 시 복원). `opencrab/mcp/tools.py`는 더 이상 존재하지 않으며, 핸들러는 `opencrab/mcp/tools/`(graph.py/query.py/pack.py/schema.py/harness.py/catalog.py) 아래로 물리 분할됐습니다. 참고로 과금 자체(`opencrab.billing.hooks.BillingHooks`, `billing_events` 테이블)는 별개로 계속 살아 있고 `ontology_add_node`/`ontology_add_edge`/`ontology_query`/`pack_create`/`pack_ingest`/`harness_promotion_apply`에서 배선되어 있습니다. 삭제된 것은 `billing_get_usage` 같은 조회용 MCP 툴 노출뿐입니다.
+> ReBAC/identity/promotion_promote/billing_get_usage 등 MCP 툴은 실사용 이력이 없어 죽은 코드로 삭제됐습니다(git history에 보존, 필요 시 복원). 그 뒤에 남아 있던 ReBAC, identity, 정규화, 승인, 워크플로 엔진도 지웠습니다(#1083). 읽을 수 있는 팩은 준비가 끝난(`ready`) 팩 가운데 자기 것과 공개된 것입니다. `opencrab/mcp/tools.py`는 더 이상 존재하지 않으며, 핸들러는 `opencrab/mcp/tools/`(graph.py/query.py/pack.py/schema.py/harness.py/catalog.py) 아래로 물리 분할됐습니다. 참고로 과금 자체(`opencrab.billing.hooks.BillingHooks`, `billing_events` 테이블)는 별개로 계속 살아 있고 `ontology_add_node`/`ontology_add_edge`/`ontology_query`/`pack_create`/`pack_ingest`/`harness_promotion_apply`에서 배선되어 있습니다. 삭제된 것은 `billing_get_usage` 같은 조회용 MCP 툴 노출뿐입니다.
 
 > **사용자별 노출 (#150).** 위 표는 로컬 principal(stdio/CLI) 기준입니다. 원격(토큰 인증) principal은 `schema_pack_install` / `schema_pack_uninstall` / `harness_promotion_apply`(관리 등급, 호스트 파일시스템 또는 팩 경계 밖 쓰기) 3개가 `tools/list`에서 빠지고 `tools/call`로 직접 호출해도 거부됩니다. 등급은 `users.role` 컬럼이 아니라 `Principal.is_local`에서 유도합니다 — 로컬 사용자는 어차피 그 파일들을 직접 편집할 수 있는 주체라 나눌 실익이 있는 경계가 로컬 대 원격이기 때문입니다. 원격 관리자가 둘 이상 필요해지면 그때 역할 컬럼을 도입합니다. 자세한 내용은 `opencrab/mcp/tools/_registry.py`의 `AccessTier`/`allowed_access_tiers`를 참고하세요.
 
@@ -509,19 +509,6 @@ opencrab serve
 > python3 -c "import sqlite3; print(sqlite3.sqlite_version)"
 > python3 -c 'import sqlite3; print(sqlite3.connect(":memory:").execute("SELECT json_extract(?, ?)", ("{\"pack_id\": \"p1\"}", "$.pack_id")).fetchone()[0])'   # p1 이 출력되면 JSON 함수가 있다
 > ```
->
-> **SQLite 모드 ReBAC 제약**: 그래프 권한 탐색이 Python BFS(`find_neighbors()`)로 동작합니다. 직접 및 전이적(member_of/manages → permission) 경로는 완전 지원. depth 2 초과 복잡한 다중 홉 패턴은 미지원.
->
-> **정책 값 불변식 (fail-closed)**: `rebac_policies.granted` 는 SQLite 에서 INTEGER 로 저장됩니다. 저장값이 정확히 0/1 이 아닌 행(예: 직접 SQL 로 넣은 2)은 `check_policy`/`list_policies` 가 **deny** 로 해석하고 경고 로그를 남깁니다. 이전에는 이런 값이 허용으로 해석됐고, 그 동작 변경은 의도된 것입니다. `set_policy` 는 `True`/`False`/0/1 이외 입력을 `ValueError` 로 거부합니다. 새로 만드는 SQLite 테이블에는 `CHECK (granted IN (0, 1))` 가 있지만 이미 있는 테이블에는 소급되지 않습니다. 기존 DB 에서 오염 행을 찾으려면 아래 진단 API 를 쓰십시오(CLI 명령이 아니라 Python 메서드이며, 전량 스캔이라 진단 용도로만 쓰십시오).
->
-> ```python
-> from opencrab.stores.sql_store import SQLStore
-> store = SQLStore("sqlite:///opencrab.db")   # 실제 DB 파일 경로로 바꾼다
-> print(store.list_invalid_policies())   # [] 이면 오염 행 없음
-> store._engine.dispose()
-> ```
->
-> **정책 스토어 장애 시 동작 (fail-closed, #78)**: `ReBACEngine.check()` 는 SQL 정책 조회가 예외를 내면 예외를 전파하지 않고 **deny** 를 돌려줍니다. 시작 시 연결에 실패해 `available=False` 인 스토어도 같은 deny 입니다(팩토리는 항상 SQL 스토어를 만들므로 unavailable 은 장애이지 그래프 전용 모드가 아닙니다). 이때 그래프 탐색을 타지 않습니다. 읽지 못한 명시 DENY 행을 그래프 GRANT 가 덮어쓰면 안 되기 때문입니다. 그래서 SQL 장애 중에는 그래프 관계만으로 허용되던 주체도 거부됩니다. 이는 권한 확대가 아니라 의도된 가용성 손실입니다. `check_policy` 가 `True`/`False`/`None` 밖 값을 돌려줄 때도 같은 이유로 deny 입니다. 결정의 `reason` 이 "SQL policy store unavailable", "SQL policy lookup failed" 또는 "SQL policy lookup returned a non-boolean value" 로 시작하므로 기본 deny 와 구분됩니다. 로거 `opencrab.ontology.rebac` 의 WARNING 은 예외 타입명과 subject/permission/resource 만 담고 예외 원문은 담지 않습니다(원문에 DSN 이나 서버 메시지가 섞일 수 있음). 전체 트레이스백은 같은 로거의 DEBUG 에만 남으니 DEBUG 를 켠 로그는 그만큼 민감하게 다루십시오. 장애가 대량 거부로 보이면 이 WARNING 을 먼저 찾으십시오. 재현: `pytest tests/test_rebac_local.py -k TestSQLStoreFailure`.
 
 ---
 
@@ -590,10 +577,10 @@ skip됩니다. 상세 설정과 tripwire 동작은
 
 ```text
 opencrab/
-  grammar/        MetaOntology 문법, 검증기, 용어집
-  schemas/        YAML 타입 스키마, 스키마 팩, 액션 스키마
-  ontology/       빌더, 쿼리, identity, 정규화, 승인, ReBAC
-  execution/      워크플로·승인 런타임
+  grammar/        MetaOntology 문법, 검증기
+  schemas/        YAML 타입 스키마, 스키마 팩
+  ontology/       빌더, 쿼리, 영향 분석
+  execution/      과금, 인증, 팩 등록이 함께 쓰는 SQL 도우미
   stores/         SQLite와 PostgreSQL(pgvector) 스토어 + 임베딩 EF, 백업과 복원
   mcp/            MCP 서버 및 툴 레지스트리
   pack/           팩 빌드, 검증, 적재, 내보내기 공용 라이브러리

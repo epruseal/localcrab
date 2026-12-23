@@ -197,7 +197,7 @@ FTS5는 32768바이트보다 긴 용어를 바이트 단위로 자른다. 잘린
 
 입력은 기존 `BM25Index.search`와 같다(질의, `spaces`, `limit`, `pack_ids`). 단계는 다음과 같다.
 
-1. `q_tokens = tokenize(question)`. 비었거나 `pack_ids`가 비었으면 빈 결과다. `limit`은 기존처럼 정렬 목록에 `[:limit]` 자르기로 적용한다. 그래서 `limit <= 0`도 기존 `scores[:limit]`과 같은 결과다(음수는 뒤에서 그만큼 뺀다). 이 경우는 검증 대상 후보 전체를 검증한 뒤 자른다.
+1. `q_tokens, forms = query_terms(question)`. `tokenize`의 결과와 같다. 다만 `ZX90R에서`처럼 조사가 붙은 이름은 이름과 그 이름의 다른 꼴로 바꾼다(#1062). 다른 꼴의 IDF는 `query_idf`가 이름의 IDF 아래로 낮추고, 문서는 이름 하나에 한 몫만 받는다(`bm25.add_up`). 색인에는 `tokenize`만 쓴다. 비었거나 `pack_ids`가 비었으면 빈 결과다. `limit`은 기존처럼 정렬 목록에 `[:limit]` 자르기로 적용한다. 그래서 `limit <= 0`도 기존 `scores[:limit]`과 같은 결과다(음수는 뒤에서 그만큼 뺀다). 이 경우는 검증 대상 후보 전체를 검증한 뒤 자른다.
 2. pending 소진(4.6절).
 3. 하나의 읽기 트랜잭션에서 아래를 읽는다. 한 스냅숏이므로 stats, df, tf, pending, 상태가 서로 맞는다.
    - `meta.state`와 `meta.format`. 이 스냅숏에서 상태가 `ready`가 아니거나 형식이 이 코드의 형식과 다르면(다른 프로세스가 재설정했거나 지웠거나 다른 형식으로 바꾸었으면) DB 검색을 멈추고 기존 경로로 돌아간다. 검색 진입 전의 상태 확인(`node_bm25_ready`)도 같은 두 조건을 본다.

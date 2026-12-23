@@ -85,7 +85,8 @@ class TestToolDispatch:
         assert "spaces" in result
         assert "meta_edges" in result
         assert "impact_categories" in result
-        assert "rebac" in result
+        # #1083: no entry point applied this setting.
+        assert "rebac" not in result
 
     def test_ontology_add_node_validation_error(self):
         """Adding a node with invalid space returns an error dict (no exception)."""
@@ -104,7 +105,6 @@ class TestToolDispatch:
             builder.add_node.side_effect = ValueError("Unknown space 'badspace'.")
             mock_ctx.return_value = {
                 "builder": builder,
-                "rebac": MagicMock(),
                 "impact": MagicMock(),
                 "hybrid": MagicMock(),
                 "docs": MagicMock(),
@@ -133,7 +133,7 @@ class TestToolDispatch:
                 "properties": {}, "stores": {"graph": "ok"}
             }
             mock_ctx.return_value = {
-                "builder": builder, "rebac": MagicMock(),
+                "builder": builder,
                 "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
@@ -179,7 +179,7 @@ class TestToolDispatch:
             billing = MagicMock()
             builder.add_node.return_value = {"node_id": "u1", "stores": {"graph": "ok"}}
             mock_ctx.return_value = {
-                "builder": builder, "rebac": MagicMock(),
+                "builder": builder,
                 "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
@@ -226,7 +226,7 @@ class TestToolDispatch:
                 "node_id": "u1", "stores": {"graph": "error: disk down"}
             }
             mock_ctx.return_value = {
-                "builder": builder, "rebac": MagicMock(),
+                "builder": builder,
                 "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
@@ -256,7 +256,7 @@ class TestToolDispatch:
             billing = MagicMock()
             builder.add_node.return_value = {"node_id": "u1", "stores": {"sql": "ok"}}
             mock_ctx.return_value = {
-                "builder": builder, "rebac": MagicMock(),
+                "builder": builder,
                 "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
@@ -284,7 +284,7 @@ class TestToolDispatch:
                 "stores": {"graph": "ok"},
             }
             mock_ctx.return_value = {
-                "builder": builder, "rebac": MagicMock(),
+                "builder": builder,
                 "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
@@ -341,7 +341,7 @@ class TestToolDispatch:
             billing = MagicMock()
             builder.add_edge.return_value = {"relation": "owns", "stores": {"graph": "ok"}}
             mock_ctx.return_value = {
-                "builder": builder, "rebac": MagicMock(),
+                "builder": builder,
                 "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
@@ -388,7 +388,7 @@ class TestToolDispatch:
             billing = MagicMock()
             builder.add_edge.return_value = {"stores": {"docs": "ok"}}
             mock_ctx.return_value = {
-                "builder": builder, "rebac": MagicMock(),
+                "builder": builder,
                 "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
@@ -418,7 +418,7 @@ class TestToolDispatch:
             builder.add_edge.return_value = {"relation": "owns", "stores": {"graph": "ok"}}
             billing.on_edge_write.return_value = {"ok": False, "error": "database is locked"}
             mock_ctx.return_value = {
-                "builder": builder, "rebac": MagicMock(),
+                "builder": builder,
                 "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
@@ -447,7 +447,7 @@ class TestToolDispatch:
             billing = MagicMock()
             builder.add_edge.side_effect = ValueError("Relation 'mentions' is not valid")
             mock_ctx.return_value = {
-                "builder": builder, "rebac": MagicMock(),
+                "builder": builder,
                 "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
@@ -480,7 +480,7 @@ class TestToolDispatch:
                 "stores": {"graph": "no match (missing node: resource/doc1)"},
             }
             mock_ctx.return_value = {
-                "builder": builder, "rebac": MagicMock(),
+                "builder": builder,
                 "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
@@ -513,7 +513,7 @@ class TestToolDispatch:
                 "stores": {"graph": "ok", "docs": "error: docs down"},
             }
             mock_ctx.return_value = {
-                "builder": builder, "rebac": MagicMock(),
+                "builder": builder,
                 "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
@@ -535,7 +535,7 @@ class TestToolDispatch:
             builder = MagicMock()
             builder.add_edge.side_effect = ValueError("Relation 'mentions' is not valid")
             mock_ctx.return_value = {
-                "builder": builder, "rebac": MagicMock(),
+                "builder": builder,
                 "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": MagicMock(), "sql": sql,
             }
@@ -567,7 +567,7 @@ class TestToolDispatch:
             # the effective_pack_ids value that flows through them is opaque
             # to a MagicMock and does not affect the fixed return_value above.
             mock_ctx.return_value = {
-                "builder": MagicMock(), "rebac": MagicMock(),
+                "builder": MagicMock(),
                 "impact": MagicMock(), "hybrid": hybrid, "docs": MagicMock(),
                 "billing": MagicMock(), "sql": SQLStore("sqlite:///:memory:"),
             }
@@ -594,7 +594,7 @@ class TestToolDispatch:
             # SQLStore. impact_engine itself is mocked so no pack registration
             # is needed (the pack_ids value passed through is opaque to it).
             mock_ctx.return_value = {
-                "builder": MagicMock(), "rebac": MagicMock(),
+                "builder": MagicMock(),
                 "impact": impact_engine, "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": MagicMock(), "sql": SQLStore("sqlite:///:memory:"),
             }
@@ -623,7 +623,7 @@ class TestToolDispatch:
             }
             # #147: same read-scope derivation as ontology_impact above.
             mock_ctx.return_value = {
-                "builder": MagicMock(), "rebac": MagicMock(),
+                "builder": MagicMock(),
                 "impact": impact_engine, "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": MagicMock(), "sql": SQLStore("sqlite:///:memory:"),
             }
@@ -686,7 +686,6 @@ class TestToolDispatch:
                 "builder": builder,
                 "hybrid": hybrid,
                 "docs": docs,
-                "rebac": MagicMock(),
                 "impact": MagicMock(),
                 "billing": MagicMock(),
             }
@@ -780,7 +779,6 @@ class TestToolDispatch:
                     "hybrid": hybrid,
                     "docs": docs,
                     "vector": vector,
-                    "rebac": MagicMock(),
                     "impact": MagicMock(),
                     "billing": MagicMock(),
                 }
@@ -822,7 +820,7 @@ class TestToolDispatch:
             }
             mock_ctx.return_value = {
                 "graph": graph, "builder": MagicMock(), "hybrid": MagicMock(),
-                "docs": MagicMock(), "rebac": MagicMock(),
+                "docs": MagicMock(),
                 "impact": MagicMock(), "billing": MagicMock(),
                 "sql": SQLStore("sqlite:///:memory:"),
             }
@@ -847,7 +845,7 @@ class TestToolDispatch:
             graph.get_node_by_id_scoped.return_value = None
             mock_ctx.return_value = {
                 "graph": graph, "builder": MagicMock(), "hybrid": MagicMock(),
-                "docs": MagicMock(), "rebac": MagicMock(),
+                "docs": MagicMock(),
                 "impact": MagicMock(), "billing": MagicMock(),
                 "sql": SQLStore("sqlite:///:memory:"),
             }
@@ -881,7 +879,7 @@ class TestToolDispatch:
             docs = MagicMock()
             mock_ctx.return_value = {
                 "graph": graph, "docs": docs, "builder": MagicMock(),
-                "hybrid": MagicMock(), "rebac": MagicMock(),
+                "hybrid": MagicMock(),
                 "impact": MagicMock(), "billing": MagicMock(), "sql": sql,
             }
             result = dispatch_tool("ontology_list_nodes", {"pack_id": "pack-a"})
@@ -917,7 +915,7 @@ class TestToolDispatch:
             docs = MagicMock()
             mock_ctx.return_value = {
                 "graph": graph, "docs": docs, "builder": MagicMock(),
-                "hybrid": MagicMock(), "rebac": MagicMock(),
+                "hybrid": MagicMock(),
                 "impact": MagicMock(), "billing": MagicMock(), "sql": sql,
             }
             result = dispatch_tool(
@@ -956,7 +954,7 @@ class TestToolDispatch:
             ]
             mock_ctx.return_value = {
                 "graph": graph, "docs": MagicMock(), "builder": MagicMock(),
-                "hybrid": MagicMock(), "rebac": MagicMock(),
+                "hybrid": MagicMock(),
                 "impact": MagicMock(), "billing": MagicMock(), "sql": sql,
             }
             result = dispatch_tool(
@@ -982,7 +980,7 @@ class TestToolDispatch:
             ]
             mock_ctx.return_value = {
                 "graph": graph, "docs": MagicMock(), "builder": MagicMock(),
-                "hybrid": MagicMock(), "rebac": MagicMock(),
+                "hybrid": MagicMock(),
                 "impact": MagicMock(), "billing": MagicMock(), "sql": sql,
             }
             result = dispatch_tool("ontology_list_edges", {"pack_id": "test-pack"})
@@ -1199,61 +1197,6 @@ class TestOntologyBuilder:
     def test_add_edge_invalid_space_pair(self, builder, pack_id):
         with pytest.raises(ValueError):
             builder.add_edge("outcome", "o1", "owns", "subject", "u1", pack_id=pack_id)
-
-
-# ---------------------------------------------------------------------------
-# ReBACEngine unit tests (with SQLite)
-# ---------------------------------------------------------------------------
-
-
-class TestReBACEngine:
-    @pytest.fixture
-    def engine(self, unavailable_graph):
-        from opencrab.ontology.rebac import ReBACEngine
-        from opencrab.stores.sql_store import SQLStore
-
-        sql = SQLStore("sqlite:///:memory:")
-        from tests._pack_fixtures import ensure_test_user
-        ensure_test_user(sql, "test-user")
-        return ReBACEngine(unavailable_graph, sql)
-
-    def test_check_denied_when_no_policy_no_graph(self, engine):
-        decision = engine.check("u1", "view", "doc1")
-        assert decision.granted is False
-        assert "Default deny" in decision.reason
-
-    def test_explicit_grant(self, engine):
-        engine.grant("u1", "view", "doc1")
-        decision = engine.check("u1", "view", "doc1")
-        assert decision.granted is True
-
-    def test_explicit_deny(self, engine):
-        engine.grant("u1", "edit", "doc2")
-        engine.deny("u1", "edit", "doc2")
-        decision = engine.check("u1", "edit", "doc2")
-        assert decision.granted is False
-        assert "DENY" in decision.reason
-
-    def test_invalid_permission_returns_deny(self, engine):
-        decision = engine.check("u1", "delete", "doc1")
-        assert decision.granted is False
-        # The reason should contain either "Invalid permission" or "Unknown permission"
-        assert "permission" in decision.reason.lower()
-
-    def test_list_policies(self, engine):
-        engine.grant("u2", "view", "r1")
-        engine.grant("u2", "edit", "r2")
-        policies = engine.list_subject_policies("u2")
-        assert len(policies) == 2
-
-    def test_list_policies_raises_when_sql_store_is_unavailable(self, engine):
-        engine._sql._available = False
-
-        with pytest.raises(RuntimeError, match="SQL policy store is unavailable"):
-            engine.list_subject_policies("u2")
-
-    def test_list_policies_preserves_a_genuine_empty_result(self, engine):
-        assert engine.list_subject_policies("no-policies") == []
 
 
 # ---------------------------------------------------------------------------

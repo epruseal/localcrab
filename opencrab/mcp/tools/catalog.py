@@ -34,9 +34,9 @@ _NOTE = (
         # query="pack" ordering snapshot in tests/test_tool_catalog_search.py
         # pins the match list, and this tool must stay out of it (#135).
         "description": (
-            "Search the MCP tool catalog by case-insensitive substring over tool names "
-            "and descriptions. Returns the current catalog fingerprint and matching "
-            "tool metadata; grants no execution rights."
+            "Get the full contract of a tool: query=<tool name>, include_schema=true, limit=1. "
+            "The descriptions in the tool list are short. Also finds tools by a substring of "
+            "names and full descriptions. Grants no execution rights."
         ),
         "inputSchema": {
             "type": "object",
@@ -48,8 +48,8 @@ _NOTE = (
                 "query": {
                     "type": ["string", "null"],
                     "description": (
-                        "Case-insensitive substring matched against tool names and "
-                        "descriptions. Empty or null returns the whole visible catalog."
+                        "Case-insensitive substring of a tool name or full description. "
+                        "Empty or null returns the whole catalog."
                     ),
                 },
                 "access": {
@@ -62,8 +62,8 @@ _NOTE = (
                 "include_schema": {
                     "type": ["boolean", "null"],
                     "description": (
-                        "When true, embed each matching tool's inputSchema. "
-                        "Default (false/null) omits schemas."
+                        "True returns the full descriptions and the inputSchema of each "
+                        "match. False or null: short descriptions."
                     ),
                 },
                 "limit": {
@@ -89,9 +89,11 @@ def tool_search(
     Identity comes exclusively from ``current_principal()`` (server-derived,
     #145); there is no principal parameter on the MCP surface. Matching is a
     deterministic case-insensitive substring scan: name matches first, then
-    description-only matches, each group in catalog (registry ``order``)
-    sequence. Results carry the catalog fingerprint so a caller can detect a
-    stale earlier response; they grant no execution rights -- invocation
+    matches in the full description only, each group in catalog (registry
+    ``order``) sequence. The short descriptions are not searched: most of them
+    name this tool, so ``query="tool_search"`` would match them all (#531).
+    Results carry the catalog fingerprint so a caller can detect a stale
+    earlier response; they grant no execution rights -- invocation
     still goes through ``tools/call`` and ``dispatch_tool``'s own gate.
     """
     # Explicit JSON null == omitted for every parameter (design [R2-1]).
@@ -132,7 +134,7 @@ def tool_search(
     for entry in matched:
         item: dict[str, Any] = {
             "name": entry["name"],
-            "description": entry["description"],
+            "description": entry["description" if include_schema else "summary"],
             "access": entry["access"],
             "requires_write_lock": entry["requires_write_lock"],
         }

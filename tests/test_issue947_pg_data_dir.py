@@ -79,7 +79,7 @@ def call(env, tool: str, **args: Any) -> Any:
     billing.on_ingest.return_value = {"ok": True}
     hybrid = HybridQuery(env.vec, env.graph, doc_store=env.docs)
     context = {"graph": env.graph, "docs": env.docs, "vector": env.vec, "sql": env.sql, "hybrid": hybrid,
-               "billing": billing, "rebac": MagicMock(), "impact": MagicMock(), "builder": builder(env)}
+               "billing": billing, "impact": MagicMock(), "builder": builder(env)}
     env.monkeypatch.setattr(tools, "_get_context", lambda: context)
     with principal_scope(env.principal):
         return tools.dispatch_tool(tool, args)

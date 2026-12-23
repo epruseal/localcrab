@@ -278,6 +278,15 @@ ctx["hybrid"].invalidate_bm25_cache()  # → epoch를 올려 재빌드 후 atomi
 > `docs/issue-814-fts-scope-stats.md`). PostgreSQL 문서 저장소도 같은 capability로 구현했다.
 > 구현은 `opencrab/stores/local_sql_doc_store.py`와 `opencrab/stores/pg_doc_store.py`를 참고한다.
 
+> **조사가 붙은 이름(#1062):** `ZX90R에서`는 문서의 낱말 `zx90r`과 다른 낱말이 된다. 그래서 질의를 나눌
+> 때는 조사를 뺀 이름을 센다. BM25와 재정렬, 원문 FTS, 팩 자동 선택이 `opencrab/ontology/text_cues.py`의
+> 규칙 하나를 함께 쓴다. BM25는 이름의 다른 꼴(흔한 조사가 붙은 낱말과 두세 글자 조각)도 찾되 이름보다
+> 가볍게 센다. 문서는 이름 하나에 한 몫만 받는다. 이름이 따로 적힌 몫과, 가장 큰 붙은 꼴에 조각을 더한 몫
+> 가운데 큰 쪽이다(`bm25.add_up`). 그래서 이름을 여러 조사와 함께 적은 문서도 이름의 몫이 늘지 않는다. 원문
+> FTS도 이름과 붙은 꼴 가운데 큰 쪽만 쓴다. 이름이 붙은 꼴로만 적힌 문서의 몫은 이름을 따로 적은 문서와
+> 다를 수 있어, 그런 문서의 순위는 조사를 뺀 질의와 같지 않다.
+> 색인은 `tokenize`로 만든다. 그 결과를 바꾸면 노드 BM25 색인을 다시 만들어야 한다.
+
 이 경로에서 JSON 파일 백엔드는 매 쿼리마다 `nodes.json` 전체를 파싱한다. 데이터가
 늘어날수록 지연이 선형으로 증가한다.
 
@@ -395,13 +404,6 @@ table 교체 없이 receipt만 기록하고, 다른 상태는 target conflict로
 
 ### 4.2 이웃 탐색과 실패 계약
 
-`ReBACEngine.check()` 의 실패 계약(#78): SQL 스토어가 unavailable 을 보고하거나(시작 시
-연결 실패), 정책 조회가 예외를 내거나, `bool | None` 밖 값을 돌려주면 그래프 탐색 없이
-deny 를 돌려주고 예외를 전파하지 않는다. 조회가 성공하고 행이 없을 때(`None`)만 그래프로 간다. 읽지 못한
-명시 DENY 행을 그래프 GRANT 가 덮어쓰지 않게 하기 위해서다. WARNING 은 예외 타입명과
-식별자만 담고 원문은 DEBUG 에만 남긴다. 그래프 경로는 종전대로 예외를 삼키고 DEBUG 로
-남긴다. 재현: `pytest tests/test_rebac_local.py -k TestSQLStoreFailure`.
-
 `find_neighbors()`는 Python BFS다. 허브 노드(차수 수백 이상)에서 응답이 느려진다.
 양방향 관계 쌍이 같은 이웃에 닿으면 나가는 엣지를 먼저 보고한다(#92,
 `tests/test_find_neighbors_contract.py`).
@@ -434,7 +436,7 @@ deny 를 돌려주고 예외를 전파하지 않는다. 조회가 성공하고 �
   chroma/           # 2.0.0 전의 Chroma 벡터(있으면). 서비스는 읽지 않는다
   docs/             # 2.0.0 전의 JSON 문서 파일(있으면). 서비스는 읽지 않는다
   opencrab.db       # SQLStore (SQLite) — ontology_nodes/edges, impact_records,
-                     # lever_simulations, rebac_policies
+                     # lever_simulations, rebac_policies(행을 쓰는 제품 코드는 없다. #1083)
   billing.db        # billing_events 전용 (issue #105부터 opencrab.db 분리 —
                      # write.lock 쓰기와 SQLite 파일 잠금이 경합하지 않도록)
   packs/            # 외부에서 채워 넣는 팩 스테이징 콘텐츠 (백업 대상에서 제외)
@@ -893,11 +895,9 @@ docstring은 이 절을 가리킨다.
 - 한 노드가 병합 동안 저장 본문 여럿을 모으면 키는 그 집합 전체다. rerank 병합과
   flat 병합은 같은 node_id의 저장 본문을 합집합으로 합친다. 두 결과는 pack_id가
   같고 저장 본문 집합이 정확히 같을 때만 접힌다.
-- 접기는 정책 필터 단계 뒤에 한 번 돈다. rerank 경로에서는 rerank 결과
+- 접기는 병합 뒤에 한 번 돈다. rerank 경로에서는 rerank 결과
   상한(`_profile_for_query`의 `rerank_limit`)을 접기 뒤에 적용한다. 그래서 상한은 접은
-  뒤의 결과를 센다. 그다음 limit을 적용한다. 정책 필터는 `subject_id`가
-  주어지고 ReBAC 엔진이 붙어 있을 때만 돈다. 그때 접힌 결과는 모두 정책 필터를 통과한
-  결과다.
+  뒤의 결과를 센다. 그다음 limit을 적용한다.
 - 대표는 최종 점수 순서에서 그룹의 첫 결과다. 나머지는 대표의
   `metadata.folded_duplicates`에 남는다. 값은 `count`와 `members`다. `members`의
   각 항목은 그 결과가 접히지 않았다면 받았을 결과 항목(`QueryResult.to_dict()`의
@@ -949,7 +949,7 @@ docstring은 이 절을 가리킨다.
 - vector 레그와 graph 레그의 1위는 옮기지 않는다.
 - 새 창 밖에 남은 레그 상위(옮기지 못한 BM25와 FTS 상위 2, 창 밖의 vector와
   graph 1위)가 있으면 `warnings`에 `fusion: {n} leg top hit(s) fall outside the
-  returned results`를 더한다. 정책 필터가 지운 결과는 세지 않는다.
+  returned results`를 더한다.
 - 어휘 레그 3위 이하와 vector, graph 레그 2위 이하는 이 단계가 다루지 않는다.
   RRF와 평면 병합의 순서가 정한다.
 

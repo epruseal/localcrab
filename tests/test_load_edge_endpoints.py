@@ -210,10 +210,13 @@ def _fail_reads_of(monkeypatch, graph, node_id):
 
 def test_a_failed_read_of_an_endpoint_stops_the_load(load, monkeypatch):  # noqa: F811
     assert load.nodes([_node("a1"), _node("a2"), _node("a3")]) == (3, 0, 0)
-    _fail_reads_of(monkeypatch, load.env.graph, "a3")
-    with pytest.raises(OSError, match="injected"):
-        load.edges([_edge("e1", "a1", "a2"), _edge("e2", "a1", "a3")])
-    assert ("a1", "cites", "a2") in load.live()["edges"]
+    rows = [_edge("e1", "a1", "a2"), _edge("e2", "a1", "a3")]
+    with monkeypatch.context() as patch:
+        _fail_reads_of(patch, load.env.graph, "a3")
+        with pytest.raises(OSError, match="injected"):
+            load.edges(rows)
+    assert ("a1", "cites", "a2") not in load.live()["edges"]
+    assert load.edges(rows) == (2, 0, 0)
 
 
 @pytest.mark.parametrize(("why", "error"), [("read", OSError), ("space", pack_load.EdgeEndpointUnresolvedError)])
@@ -225,6 +228,7 @@ def test_a_stopped_load_spoils_the_unit_that_the_caller_opened(load, monkeypatch
     _without_space(load, ANCHOR)
     if why == "read":
         _fail_reads_of(monkeypatch, load.env.graph, ANCHOR)
+    monkeypatch.setattr(pack_load, "EDGE_BATCH", 1)  # 앞선 엣지를 먼저 쓴다.
     with pytest.raises(RollbackOnlyError), load.env.uow.unit_of_work():
         with pytest.raises(error):
             load.edges([_edge("e1", "a1", "a2"), _edge("e2", "a1", ANCHOR)])

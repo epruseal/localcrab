@@ -356,14 +356,14 @@ def test_a_source_without_a_pack_stays_in_the_single_file(dep, monkeypatch):
 
 @pytest.mark.parametrize(("name", "line"), [
     ("documents", "Ingested: 0/"), ("nodes", "Nodes: 0 ok"), ("vectors", "Ingested: 0/"),
-    ("policies", "Policy seed failed"), ("edges", "FAIL user-alice-[owns]->doc-spec"),
+    ("edges", "FAIL user-alice-[owns]->doc-spec"),
 ])
 def test_a_failed_store_changes_the_exit_code(dep, monkeypatch, name, line):
     def fail(*args: Any, **kwargs: Any) -> None:
         raise RuntimeError("injected")
 
     target, method = {"documents": (dep.docs, "upsert_source"), "nodes": (dep.docs, "upsert_node_doc"),
-                      "vectors": (dep.embedder, "before"), "policies": (dep.sql, "set_policy"),
+                      "vectors": (dep.embedder, "before"),
                       "edges": (dep.graph, "upsert_edge")}[name]
     monkeypatch.setattr(target, method, fail)
     code, out = dep.seed(monkeypatch)
