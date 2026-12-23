@@ -9,6 +9,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from opencrab.grammar.manifest import SPACES
+from opencrab.grammar.meanings import NODE_TYPE_MEANINGS, describe_meanings
+from opencrab.grammar.validator import validate_node
 from opencrab.mcp.tools import pack as pack_tools
 from opencrab.ontology.extractor import LLMExtractor, _grammar_text
 from opencrab.schemas import loader, pack_registry
@@ -37,6 +39,8 @@ def _space_of(text, wanted):
 def test_the_prompt_lists_a_type_only_while_it_is_installed():
     before = _grammar_text()
     assert "schema pack" not in before
+    # 문법의 표마다 한 줄이다. 머리글 둘과 빈 줄 하나가 더 있다.
+    assert len(before.splitlines()) == len(SPACES) + len(NODE_TYPE_MEANINGS) + len(describe_meanings()["relations"]) + 3
     pack_registry.install_pack("legal")
     after = _grammar_text()
     assert _space_of(after, CONTRACT) == "resource"
@@ -52,6 +56,23 @@ def test_a_type_without_required_properties(home, head, said):
     home.mkdir(parents=True)
     (home / "Widget.yaml").write_text(f"type: Widget\n{head}space: concept\nproperties: {{}}\n", encoding="utf-8")
     assert _space_of(_grammar_text(), f"  Widget: type of the schema pack {said}") == "concept"
+
+
+def test_a_property_with_a_default_is_not_required(home):
+    home.mkdir(parents=True)
+    (home / "Widget.yaml").write_text(
+        "type: Widget\npack: mine\nspace: concept\nproperties:\n  name: {type: string, required: true}\n"
+        "  size: {type: integer, required: true, default: 1}\n", encoding="utf-8")
+    assert _space_of(_grammar_text(), "  Widget: type of the schema pack mine, required properties: name") == "concept"
+    assert validate_node("concept", "Widget", {"name": "w"}).valid
+
+
+@pytest.mark.parametrize("line", ["version: 2024-13-01\nproperties: {}", "properties: {1: {required: true}}"])
+def test_a_file_that_cannot_be_used_does_not_stop_the_prompt(home, line):
+    before = _grammar_text()
+    home.mkdir(parents=True)
+    (home / "Widget.yaml").write_text(f"type: Widget\nspace: concept\n{line}\n", encoding="utf-8")
+    assert _grammar_text() == before and not validate_node("concept", "Widget").valid
 
 
 def test_the_tool_descriptions_tell_where_the_installed_types_are():
