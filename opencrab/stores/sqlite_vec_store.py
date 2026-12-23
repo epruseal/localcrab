@@ -575,10 +575,7 @@ class SqliteVecStore(_SqliteConnMixin):
     # ------------------------------------------------------------------
 
     def _embed(self, texts: list[str]) -> list[list[float]]:
-        vectors = embed_and_validate(self._ef, self._dim, texts)
-        if len(vectors) != len(texts):
-            raise RuntimeError("embedding count does not match text count")
-        return vectors
+        return embed_and_validate(self._ef, self._dim, texts)
 
     def _serialize(self, vec: list[float]) -> Any:
         import sqlite_vec
