@@ -18,8 +18,8 @@ from opencrab.ontology.builder import OntologyBuilder  # noqa: E402
 from opencrab.pack import ownership  # noqa: E402
 from opencrab.pack.lifecycle import ensure_anchor  # noqa: E402
 from opencrab.pack.titles import set_title  # noqa: E402
-from opencrab.stores._pg_uow import PgUnitOfWork  # noqa: E402
 from opencrab.versions.admin import AdminError  # noqa: E402
+from tests._pack_dates_env import raw_write  # noqa: E402
 from tests._version_pg_env import PG_URL  # noqa: E402
 from tests.test_factory_single_file import (  # noqa: E402
     _fresh_single_registry as single_registry,  # noqa: F401  (autouse 고정물)
@@ -38,10 +38,7 @@ def world(request, tmp_path, monkeypatch):
     if request.param == "postgres" and not PG_URL:
         pytest.skip("OPENCRAB_PG_TEST_URL not set")
     if request.param == "postgres":
-        w = PgWorld(tmp_path, monkeypatch)
-        unit = PgUnitOfWork(w.env.engine)
-        for store in (w.env.graph, w.env.docs, w.env.vec, w.env.sql):
-            store._pg_uow = unit
+        w = PgWorld(tmp_path, monkeypatch)  # 저장소를 만드는 함수와 같이 엔진만 함께 쓴다.
     else:
         w = World(request.param, tmp_path, monkeypatch)
     try:
@@ -85,7 +82,7 @@ def _state(world: World) -> dict[str, Any]:
 def _whole(world: World) -> dict[str, list[str]]:
     """제목 명령이 닿는 표의 모든 행."""
     tables = {"packs": "sql", "graph_nodes": "graph", "graph_edges": "graph", "doc_nodes": "docs",
-              "ontology_nodes": "sql"}
+              "doc_sources": "docs", "ontology_nodes": "sql", "ontology_edges": "sql"}
     out = {table: sorted(map(repr, world.run(role, f"SELECT * FROM {table}"))) for table, role in tables.items()}
     vectors = world.run("vec", f"SELECT node_id, document, metadata, embedding FROM {_table(world)}")
     return out | {"vectors": sorted(map(repr, vectors))}
@@ -194,17 +191,19 @@ def test_apply_changes_the_two_values_everywhere_and_nothing_else(world):
     assert metadata == before["vectors"][0][1]
     # 다른 노드와 팩 B의 행은 그대로다. 앵커와 등록 행만 바뀐다.
     now = _whole(world)
-    assert {table: len(set(others[table]) - set(rows)) for table, rows in now.items()} == {
-        "packs": 1, "graph_nodes": 1, "graph_edges": 0, "doc_nodes": 1, "vectors": 1,
-        "ontology_nodes": len(set(others["ontology_nodes"]) - set(now["ontology_nodes"]))}
-    assert {table: len(rows) for table, rows in now.items()} == {table: len(rows) for table, rows in others.items()}
+    for table, rows in others.items():
+        mine = f"'{A}'" if table == "packs" else f"'{ANCHOR}'"
+        assert [row for row in now[table] if mine not in row] == [row for row in rows if mine not in row], table
+        assert len(now[table]) == len(rows), table
     want = NEW["title"]
     assert _shown(world, want) == {"list": want, "rest": want, "visibility": want, "top": [(A, want)]}
 
 
 def test_one_value_leaves_the_other_and_an_empty_description_clears_it(world):
+    _set_property(world, "space", "resource")  # 문서에도 있던 키는 남는다
     assert _cli(world, A, "--title", "Harbor", "--apply")[0] == 0
     state = _state(world)
+    assert state["docs"][0]["space"] == "resource" and "id" not in state["docs"][0]
     assert state["registry"] == ("Harbor", "old words") and state["graph"][0]["description"] == "old words"
     assert _cli(world, A, "--description", "", "--apply")[0] == 0
     state = _state(world)
@@ -328,6 +327,21 @@ def test_a_pack_without_its_anchor_changes_the_registry_only(world, anchor):
                                  principal=world.principal, apply=True)
         world.close()
         assert made["action"] == "created" and _state(world)["graph"][0]["title"] == "Harbor"
+
+
+def test_the_vector_of_a_source_with_the_id_of_the_anchor_stays(world):
+    """벡터 자리는 id마다 하나다. 원문의 글을 앵커의 글로 덮으면 그 원문을 의미 검색에서 찾지 못한다."""
+    world.open()
+    ctx = world.ctx
+    raw_write(ctx["sql"], lambda: ctx["docs"].upsert_source(ANCHOR, "source body", {"pack_id": A}), A)
+    raw_write(ctx["sql"], lambda: ctx["vector"].upsert_texts(["source body"], [{"pack_id": A, "chunk": 1}], [ANCHOR]), A)
+    world.close()
+    before = _state(world)["vectors"]
+    assert before[0][0] == "source body"
+    assert _cli(world, A, "--title", NEW["title"], "--apply")[0] == 0
+    state = _state(world)
+    assert state["vectors"] == before
+    assert state["registry"][0] == state["graph"][0]["title"] == state["docs"][0]["title"] == NEW["title"]
 
 
 def test_an_anchor_of_another_shape_is_refused(world):

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import contextlib
+from types import SimpleNamespace
 from typing import Any
 
 from opencrab.auth import Principal, principal_scope
@@ -38,23 +39,22 @@ def set_title(
     """확인하고, ``apply``이면 바꾼다. 거부는 ``AdminError``다. ``None``인 값은 바꾸지 않는다."""
     changes = _changes(title, description)
     if not apply:
-        return _report(pack_id, _registry(stores, principal, pack_id), _anchor(stores.graph, pack_id), changes, False)
+        return _report(pack_id, _registry(stores, principal, pack_id), _anchor(stores, pack_id), changes, False)
 
     def plan() -> WritePlan | None:
         try:
             _registry(stores, principal, pack_id)
-            node = _new_anchor(_anchor(stores.graph, pack_id), pack_id, changes)
+            node = _new_anchor(_anchor(stores, pack_id), pack_id, changes)
         except AdminError:
             return None  # 잠금 안의 확인이 같은 이유로 거부한다.
-        text = "" if node is None else planned_node(
-            stores.graph, principal, pack_id, node, origin="server", replaces=True)[0]
+        text = _anchor_text(stores, principal, pack_id, node)
         return WritePlan(stores.vector, [[text]] if text else [], read_generation(stores.sql, pack_id))
 
     try:
         with principal_scope(principal), prepared_write(
             "packs set-title", plan, lambda: write_lock(data_dir, purpose="packs set-title"),
         ):
-            row, anchor = _registry(stores, principal, pack_id), _anchor(stores.graph, pack_id)
+            row, anchor = _registry(stores, principal, pack_id), _anchor(stores, pack_id)
             _write(stores, principal, pack_id, _new_anchor(anchor, pack_id, changes), changes)
             return _report(pack_id, row, anchor, changes, True)
     except (ownership.PackNotFoundError, ownership.PackForbiddenError) as exc:
@@ -89,17 +89,18 @@ def _not_found() -> AdminError:
     return AdminError("pack_not_found", "the local user owns no ready pack with this id")
 
 
-def _anchor(graph: Any, pack_id: str) -> dict[str, Any] | None:
+def _anchor(stores: Any, pack_id: str) -> dict[str, Any] | None:
     """이 팩의 앵커 속성. 없거나 그 id의 노드가 다른 팩의 것이면 ``None``이다."""
     node_id = ownership.anchor_node_id(pack_id)
-    node_type = graph.lookup_node_type(node_id)
-    props = None if node_type is None else graph.get_node(node_type, node_id)
+    node_type = stores.graph.lookup_node_type(node_id)
+    props = None if node_type is None else stores.graph.get_node(node_type, node_id)
     if props is None or props.get("pack_id") != pack_id:
         return None
     if (node_type, props.get("space")) != ("Dataset", "resource"):
         raise AdminError("anchor_shape", "the anchor of the pack is not a Dataset node of the resource space")
-    # 그래프 저장소가 더한 키다. 문서에는 없으므로 앵커를 다시 쓸 때 넘기지 않는다.
-    return {key: value for key, value in props.items() if key not in ("id", "space")}
+    # 그래프 저장소가 이 두 키를 더한다. 문서에 없던 키면 앵커를 다시 쓸 때 넘기지 않는다.
+    document = (stores.doc.get_node_doc("resource", node_id) or {}).get("properties") or {}
+    return {key: value for key, value in props.items() if key not in ("id", "space") or key in document}
 
 
 def _new_anchor(anchor: dict[str, Any] | None, pack_id: str, changes: dict[str, str]) -> dict[str, Any] | None:
@@ -109,12 +110,32 @@ def _new_anchor(anchor: dict[str, Any] | None, pack_id: str, changes: dict[str, 
     }
 
 
+def _anchor_text(stores: Any, principal: Principal, pack_id: str, node: dict[str, Any] | None) -> str:
+    """앵커의 벡터로 임베딩할 글. 앵커가 없거나, 같은 id의 원문이 그 벡터 자리를 쓰면 빈 글이다(#529)."""
+    from opencrab.pack.load import _same_pack_source
+
+    if node is None or _same_pack_source(stores.doc, node["node_id"], pack_id):
+        return ""
+    return planned_node(stores.graph, principal, pack_id, node, origin="server", replaces=True)[0]
+
+
+def _in_one_unit(stores: Any) -> Any:
+    """한 PostgreSQL의 네 저장소면 한 작업 단위에 묶은 사본이다. 저장소를 만드는 함수는 엔진만 함께 쓴다."""
+    from opencrab.versions import pg_write
+
+    members = (stores.graph, stores.doc, stores.vector, stores.sql)
+    if not pg_write.same_store(*members):
+        return stores
+    bound = pg_write.stores_for_call(*members)
+    return SimpleNamespace(graph=bound.graph, doc=bound.docs, vector=bound.vec, sql=bound.sql)
+
+
 def _write(
     stores: Any, principal: Principal, pack_id: str, node: dict[str, Any] | None, changes: dict[str, str],
 ) -> None:
-    vectors = None
-    if node is not None:
-        text = planned_node(stores.graph, principal, pack_id, node, origin="server", replaces=True)[0]
+    stores = _in_one_unit(stores)
+    text, vectors = _anchor_text(stores, principal, pack_id, node), None
+    if text:
         try:
             # 준비해 둔 임베딩을 쓴다. 준비가 실패했으면 첫 저장소에 쓰기 전에 여기서 끝난다.
             vectors = stores.vector.prepare_upsert_vectors([text])
@@ -144,12 +165,12 @@ def _write(
             receipt = OntologyBuilder(stores.graph, stores.doc, stores.sql, vec=stores.vector).add_node(
                 **node, pack_id=pack_id, origin="server", pack_anchor=True, _allow_ready_anchor=True,
                 _expected_current_digest=stores.graph.get_node_digest(node["node_id"], node_type="Dataset"),
-                _expected_pack_incarnation=incarnation,
+                _expected_pack_incarnation=incarnation, write_vector=bool(text),
                 _atomic_inner=atomic, _precomputed_vector=vectors if atomic else None,
             )
             failed = [store for store, _status in load_write_failures(receipt, "node")]
             if failed:
-                state = "nothing was written" if atomic else "the registry was not changed; run the command again"
+                state = "nothing was written" if atomic else "the texts in the registry were not changed; run the command again"
                 raise AdminError("anchor_not_written", f"{state}: {', '.join(failed)}")
         ownership.set_pack_texts(stores.sql, principal, pack_id, changes)
 
@@ -164,5 +185,6 @@ def _report(
     out = {"schema": SCHEMA, "mode": "apply" if applied else "plan", "pack_id": pack_id, "registry": both(row),
            "anchor": None if anchor is None else both(anchor), "applied": applied}
     if anchor is None:
-        out["note"] = "the pack has no anchor node; packs repair-anchors makes one from the registry"
+        out["note"] = ("the anchor node of the pack is missing or belongs to another pack; "
+                       "the plan of packs repair-anchors tells whether it can make one from the registry")
     return out
