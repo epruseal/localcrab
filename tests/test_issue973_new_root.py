@@ -81,6 +81,7 @@ def lost(tmp_path, monkeypatch):
 def test_a_set_makes_a_root_in_a_new_folder(lost, explicit):
     from opencrab.auth import get_local_user
     from opencrab.stores.backup import backup_single_root, verify_backup_set
+    from opencrab.stores.sql_store import shared_write_unit
 
     path = lost.folder / "single.db"
     settings = settings_for(lost.folder, **({"SINGLE_SQLITE_FILE": str(path)} if explicit else {}))
@@ -105,7 +106,10 @@ def test_a_set_makes_a_root_in_a_new_folder(lost, explicit):
         graph, docs, vec, sql = stores
         assert graph.get_node("Entity", "n1") and docs.get_source("src1")["text"] == "source text one"
         assert vec.count() == 1 and get_local_user(sql).user_id == lost.owner
-        graph.upsert_node("Entity", "n2", {"pack_id": lost.pack_id, "name": "node two"})
+        with shared_write_unit(sql):
+            sql.shared_file.validate_pack_writes({lost.pack_id: lost.incarnations[0]})
+            graph.upsert_node("Entity", "n2", {"pack_id": lost.pack_id, "name": "node two"})
+        assert graph.get_node("Entity", "n2")
     finally:
         _close_all(stores)
     dest = lost.folder.parent / "backups2"
