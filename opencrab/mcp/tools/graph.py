@@ -477,6 +477,13 @@ def _whole(limit: Any) -> Any:
     return int(limit) if isinstance(limit, float) and limit.is_integer() else limit
 
 
+def _checked_limit(limit: Any) -> int:
+    limit = _whole(limit)
+    if not isinstance(limit, int):
+        raise ValueError("limit must be an integer")
+    return limit
+
+
 def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, Any]:
     """Response fields of a list call that gave pack_family, and of no other call (#779)."""
     from opencrab.services.pack_selection import mcp_warning_text
@@ -503,8 +510,7 @@ def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, An
             "page. A larger `limit` may then return more rows, but extra rows it fetches "
             "can be corrupt too, and the tool withholds those. Alternatively the tool "
             "withheld corrupt rows (see `property_decode_error_count`). A larger `limit` "
-            "never returns those. COUNT and the page are separate queries, so concurrent "
-            "writes can also make them differ. Rows are ordered by node id unless order_by is given. Useful for inspecting a pack's contents after ingest. "
+            "never returns those. Concurrent writes can also make them differ. Rows are ordered by node id unless order_by is given. Useful for inspecting a pack's contents after ingest. "
             "Version revision nodes (ids starting with vrev:) are left out of the rows and of "
             "total, so content_pack_list node_count can be larger; read versions with "
             "ontology_versions or ontology_get_node (#841). "
@@ -538,7 +544,7 @@ def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, An
                     "description": (
                         "Property to sort by. Text sorts as text, so dates are in time order "
                         "only when all have one format like ISO 8601. $updated_at is the time "
-                        "this store last wrote the node, and loading a pack again changes it. "
+                        "this store last wrote the node, not the time of the record. "
                         "Nodes without a value come last."
                     ),
                 },
@@ -662,6 +668,7 @@ def ontology_list_nodes(
     try:
         pack_family = validate_pack_family(pack_family)
         selection = node_listing.parse_selection(where, order_by, direction, _whole(offset))
+        limit = _checked_limit(limit)
     except ValueError as exc:
         return {"error": str(exc)}
 
@@ -676,7 +683,6 @@ def ontology_list_nodes(
     scope = _current_read_scope(ctx)
     effective, _, warnings = narrow_to_named(scope, [pack_id] if pack_id else None, pack_family)
 
-    limit = _whole(limit)
     graph_store = ctx["graph"]
     # True match count, independent of `limit` (issue #54's core
     # requirement -- see this function's docstring).
@@ -788,6 +794,7 @@ def ontology_list_edges(
 
     try:
         pack_family = validate_pack_family(pack_family)
+        limit = _checked_limit(limit)
     except ValueError as exc:
         return {"error": str(exc)}
 
@@ -806,7 +813,6 @@ def ontology_list_edges(
     # is a wiring defect and must surface as one, so AttributeError is
     # re-raised rather than folded into the operational-error branch below.
     try:
-        limit = _whole(limit)
         rows = graph.export_edges_scoped(effective, limit=limit + 1)
         edges, decode_errors = _drop_decode_errors(rows[:limit])
         response: dict[str, Any] = {

@@ -231,7 +231,7 @@ class SqlDialect:
             return f"(CASE WHEN {json_valid_expr(col)} THEN {raw} ELSE NULL END)"
         return raw
 
-    def json_field(self, col: str, key: str) -> JsonField:
+    def json_field(self, col: str, key: str, *, safe: bool = False) -> JsonField:
         """The field that the bind parameter ``key`` names, split by JSON type (#583).
 
         The caller binds ``json_field_key(name)``, so a name from a caller never
@@ -239,8 +239,12 @@ class SqlDialect:
         extracted value, because SQLite extracts ``true`` as 1.
 
         A number outside [-2**63, 2**63) is NULL. SQLite reads such an integer as
-        a REAL, so it cannot compare it exactly. PostgreSQL applies the same bounds."""
+        a REAL, so it cannot compare it exactly. PostgreSQL applies the same bounds.
+
+        ``safe`` gives NULL for a ``col`` that is not JSON, as ``json_get_safe`` does."""
         if self.name == "sqlite":
+            if safe:
+                col = f"(CASE WHEN {json_valid_expr(col)} THEN {col} END)"
             kind, raw = f"json_type({col}, {key})", f"json_extract({col}, {key})"
             return JsonField(
                 number=(

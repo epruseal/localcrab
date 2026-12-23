@@ -35,6 +35,7 @@ INT64 = 2**63
 VALUES: list[Any] = [
     0, 1, 1.0, -1, 2, 10, 0.5, True, False, None, "", "0", "1", "10", "2", "true", "a", "B", "b", "é", "가", "나",
     "\U0001f600", "\uffff", [1], {"a": 1}, INT64 - 1, INT64, -INT64, -INT64 - 1, 2**53, 2**53 + 1, 1e300, -1e300,
+    float(INT64), 10**17 + 16, 10**17 + 20,
     "a'b", 'a"b', "a\\b", "%", "a", "a",
 ]
 
@@ -190,7 +191,7 @@ def _seed_values(world):
 
 CONDITIONS = [
     {}, {"v": 1}, {"v": 1.0}, {"v": "1"}, {"v": True}, {"v": False}, {"v": "a"}, {"v": "가"}, {"이름": "가"},
-    {"v": INT64 - 1}, {"v": -INT64}, {"v": 2**53 + 1}, {"v": float(2**53)}, {"v": 0.5}, {"v": ""}, {"v": 'a"b'},
+    {"v": INT64 - 1}, {"v": -INT64}, {"v": 2**53 + 1}, {"v": float(2**53)}, {"v": 1.0000000000000002e17}, {"v": -float(INT64)}, {"v": 0.5}, {"v": ""}, {"v": 'a"b'},
     {"v": "a\\b"}, {"a.b[0]": 1}, {"flag": True, "a.b[0]": 2}, {"node_type": "LogEntry"}, {"node_type": 1},
     {"node_type": True}, {"node_type": "LogEntry", "flag": True}, {"absent": "x"},
 ]
@@ -293,28 +294,52 @@ def test_updated_at_order(world, monkeypatch):
     world.document(monkeypatch, "conv", "other-pack", T0 + timedelta(days=1))
     world.add(FOREIGN, "foreign", doc_at=T0 + timedelta(days=2), monkeypatch=monkeypatch)
 
+    # A number is not the id of a pack, on any backend.
+    create_pack(world.sql, world.alice.user_id, "7", title="7")
+    world.add("7", "number")
+    with monkeypatch.context() as patched:
+        patched.setattr(_sql_doc_base, "datetime", MagicMock(now=lambda tz: T0))
+        world.docs.upsert_node_doc("resource", "Document", "number", {"pack_id": 7})
+    world.add("7", "text", doc_at=T0, monkeypatch=monkeypatch)
+    assert world.ids(order_by="$updated_at", pack_id="7") == ["text", "number"]
+
     rest = ["no-doc", "other-pack", "other-space"]
+    packs = {"pack_id": "other"}
     newest = ["e-micro", "d-new", "a-tie", "b-tie", "c-old", *rest]
-    assert world.ids(order_by="$updated_at") == newest
-    assert world.ids(order_by="$updated_at", direction="asc") == ["c-old", "a-tie", "b-tie", "d-new", "e-micro", *rest]
-    page = world.list(order_by="$updated_at", limit=2, offset=1)
+    assert world.ids(order_by="$updated_at", **packs) == newest
+    assert world.ids(order_by="$updated_at", direction="asc", **packs) == [
+        "c-old", "a-tie", "b-tie", "d-new", "e-micro", *rest]
+    page = world.list(order_by="$updated_at", limit=2, offset=1, **packs)
     assert ([n["node_id"] for n in page["nodes"]], page["total"]) == (newest[1:3], 8)
-    assert world.list(order_by="$updated_at", limit=0)["total"] == 8
+    assert world.list(order_by="$updated_at", limit=0, **packs)["total"] == 8
     assert world.ids(order_by="$updated_at", space="concept") == ["other-space"]
+    assert world.ids(order_by="$updated_at", space="resource", **packs) == [i for i in newest if i != "other-space"]
     assert world.ids(order_by="$updated_at", where={"node_type": "LogEntry"}) == []
     # The rows are those of the ordinary list.
     plain = {n["node_id"]: n for n in world.list()["nodes"]}
-    assert world.list(order_by="$updated_at")["nodes"] == [plain[i] for i in newest]
+    assert world.list(order_by="$updated_at", **packs)["nodes"] == [plain[i] for i in newest]
+
+
+def test_the_page_read_applies_the_scope_and_the_conditions_again(world):
+    """A node can move or change between the read of the keys and the read of the page."""
+    world.add("other", "mine", v=1)
+    world.add("other", "changed", v=2)
+    world.add(FOREIGN, "foreign", v=1)
+    ids = ["mine", "changed", "foreign"]
+    found = world.graph.export_nodes_by_id_scoped(["other"], ids, where={"v": 1})
+    assert list(found) == [("mine", "Document")]
+    assert len(world.graph.export_nodes_by_id_scoped(["other"], ids)) == 2
+    assert world.graph.export_nodes_by_id_scoped(["other"], ids, "concept") == {}
 
 
 def test_updated_at_reads_every_stored_form_of_a_time():
     graph, docs = MagicMock(), MagicMock(available=True)
     graph.list_node_keys_scoped.return_value = [("p", "s", i, "T") for i in "abcd"]
-    graph.export_nodes_by_id_scoped.side_effect = lambda packs, ids, space: {(i, "T"): i for i in ids}
+    graph.export_nodes_by_id_scoped.side_effect = lambda packs, ids, space, where: {(i, "T"): i for i in ids}
     # The column default writes the second form. A time that does not parse counts as none.
-    docs.list_node_updated_at_scoped.return_value = [
-        ("p", "s", "a", "2026-03-01T12:00:00+00:00"), ("p", "s", "b", "2026-03-01 12:00:01"),
-        ("p", "s", "c", "soon"), ("p", "s", "d", "2026-03-01T13:30:00+02:00"),
+    docs.list_node_updated_at.return_value = [
+        ("p", "a", "2026-03-01T12:00:00+00:00"), ("p", "b", "2026-03-01 12:00:01"),
+        ("p", "c", "soon"), ("p", "d", "2026-03-01T13:30:00+02:00"),
     ]
     selection = node_listing.parse_selection(None, "$updated_at", "desc", 0)
     assert node_listing.select_nodes(graph, docs, ["p"], None, selection, 10, scope_size=4) == (["b", "a", "d", "c"], 4)
@@ -361,9 +386,38 @@ def test_broken_rows(local, order_by):
     assert (answer["total"], answer["property_decode_error_count"]) == (2, 1)
 
 
+def test_the_guarded_field_reads_a_row_that_is_not_json(local):
+    """The scope condition can stop the row first, but SQL does not promise that order."""
+    dialect = local.graph._dialect
+    for bad, want in (("{broken", (None, None, None)), ('{"v": 1}', (1, None, None))):
+        field = dialect.json_field("t.p", ":k", safe=True)
+        row = local.graph._conn.execute(
+            f"SELECT {field.number}, {field.text}, {field.boolean} FROM (SELECT :p AS p) AS t",
+            {"p": bad, "k": dialect.json_field_key("v")},
+        ).fetchone()
+        assert tuple(row) == want
+
+
 # ---------------------------------------------------------------------------
-# Scope bound and arguments
+# Cost, scope bound and arguments
 # ---------------------------------------------------------------------------
+
+
+def test_the_reads_start_at_the_pack_and_at_the_document_key(local):
+    """A scan of the space or of all documents would cost the size of the store."""
+    for k in range(30):
+        local.add("other", f"n{k}", v=k)
+        local.docs.upsert_node_doc("resource", "Document", f"n{k}", {"pack_id": "other"})
+    for store, call in ((local.graph, {"order_by": "v"}), (local.docs, {"order_by": "$updated_at"})):
+        seen = []
+        fetch = store._fetch_all
+        with patch.object(store, "_fetch_all", side_effect=lambda sql, params: seen.append((sql, params)) or fetch(sql, params)):
+            local.list(pack_id="other", space="resource", **call)
+        plans = [r[3] for sql, params in seen for r in store._conn.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
+        assert plans and not [p for p in plans if "idx_nodes_space" in p or "SCAN doc_nodes" in p], plans
+        assert any("idx_nodes_pack" in p or "space=? AND node_id=?" in p for p in plans), plans
+
+
 
 
 def test_a_large_scope_is_refused_with_its_size(local, monkeypatch):
@@ -384,6 +438,7 @@ def test_a_large_scope_is_refused_with_its_size(local, monkeypatch):
 
 BAD_ARGUMENTS = [
     {"offset": -1}, {"offset": True}, {"offset": 1.5}, {"offset": "1"}, {"offset": None}, {"offset": INT64},
+    {"limit": "1"}, {"limit": None}, {"limit": 1.5},
     {"direction": "down"}, {"direction": None}, {"direction": ["desc"]},
     {"order_by": ""}, {"order_by": 1}, {"order_by": 'a"b'}, {"order_by": "a\\b"}, {"order_by": "a\nb"},
     {"order_by": "a\x00"}, {"order_by": "\ud800"}, {"order_by": "$created_at"}, {"order_by": ["v"]},
@@ -399,10 +454,10 @@ BAD_ARGUMENTS = [
 def test_a_bad_argument_is_refused_before_a_store_opens(bad):
     with patch.object(tools, "_get_context") as opened:
         answer = tools.ontology_list_nodes(**bad)
-        if "pack_family" in bad:
+        if "pack_family" in bad or "limit" in bad:
             assert tools.ontology_list_edges(**bad) == answer
     opened.assert_not_called()
-    assert list(answer) == ["error"] and answer["error"]
+    assert list(answer) == ["error"] and next(iter(bad)) in answer["error"]
 
 
 def test_a_call_without_the_new_arguments_answers_as_before(world):
@@ -415,6 +470,15 @@ def test_a_call_without_the_new_arguments_answers_as_before(world):
     assert [n["node_id"] for n in answer["nodes"]] == want
     assert world.list(where={}, order_by=None, pack_family=None, offset=0, direction="asc") == answer
     assert list(world.call("ontology_list_edges")) == ["edges", "total", "pack_id_filter"]
+    # No warning tells an unreadable pack apart, and none is added without a family.
+    assert list(world.list(pack_id=FOREIGN)) == list(answer)
+    assert list(world.call("ontology_list_edges", pack_id=FOREIGN)) == ["edges", "total", "pack_id_filter"]
+
+
+def test_a_limit_above_the_integer_range_reads_all(world):
+    world.add("other", "a", v=1)
+    for kw in ({"order_by": "v"}, {"where": {"v": 1}}, {"order_by": "$updated_at"}):
+        assert world.ids(limit=2**70, **kw) == ["a"]
 
 
 # ---------------------------------------------------------------------------

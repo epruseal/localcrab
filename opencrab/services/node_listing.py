@@ -73,7 +73,7 @@ def parse_selection(where: Any, order_by: Any, direction: Any, offset: Any) -> N
     if direction not in ("desc", "asc"):
         raise ValueError("direction must be 'desc' or 'asc'")
     if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset < _INT64:
-        raise ValueError("offset must be an integer of 0 or more")
+        raise ValueError("offset must be an integer of at least 0 and less than 2**63")
     return NodeSelection(dict(conditions), order_by, direction == "desc", offset)
 
 
@@ -107,16 +107,21 @@ def select_nodes(
     # The graph and the documents can be in two files or two databases, so no
     # statement can join them. A document counts for a node only when its pack,
     # space and id are all equal: its own key is (space, id), without the pack.
-    written: dict[tuple[str, str | None, str], datetime] = {}
-    for pack_id, doc_space, node_id, text in docs.list_node_updated_at_scoped(pack_ids, space):
-        when = _instant(text)
-        if when is not None:
-            written[pack_id, doc_space, node_id] = when
     keys = sorted(graph.list_node_keys_scoped(pack_ids, space, where=selection.where), key=lambda k: k[2:])
+    ids: dict[str, list[str]] = {}
+    for _pack_id, node_space, node_id, _node_type in keys:
+        if node_space is not None:
+            ids.setdefault(node_space, []).append(node_id)
+    written: dict[tuple[str | None, str | None, str], datetime] = {}
+    for node_space, node_ids in ids.items():
+        for pack_id, node_id, text in docs.list_node_updated_at(node_space, node_ids):
+            when = _instant(text)
+            if when is not None:
+                written[pack_id, node_space, node_id] = when
     dated = [k for k in keys if k[:3] in written]
     # A reversed sort keeps the id order of equal times.
     dated.sort(key=lambda k: written[k[:3]], reverse=selection.descending)
     ordered = dated + [k for k in keys if k[:3] not in written]
     page = [k[2:] for k in ordered[selection.offset:selection.offset + max(limit, 0)]]
-    rows = graph.export_nodes_by_id_scoped(pack_ids, [node_id for node_id, _ in page], space)
+    rows = graph.export_nodes_by_id_scoped(pack_ids, [k[0] for k in page], space, where=selection.where)
     return [rows[key] for key in page if key in rows], len(ordered)

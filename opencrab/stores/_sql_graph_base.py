@@ -3912,7 +3912,8 @@ class _SqlGraphStoreBase(abc.ABC):
             parts = [in_scope, not_content_sql("node_id")]
             params: dict[str, Any] = {"sc_packs": transform(packs_sorted)}
             if space:
-                parts.append("space_id = :space")
+                # COALESCE keeps idx_nodes_space out, or the plan could read the whole space.
+                parts.append("COALESCE(space_id, '') = :space")
                 params["space"] = space
             for n, (name, value) in enumerate(where.items()):
                 field = self._node_field(name, f"k{n}", params, safe)
@@ -3920,7 +3921,9 @@ class _SqlGraphStoreBase(abc.ABC):
                 if isinstance(value, bool):
                     got, value = field.boolean, json.dumps(value)
                 elif not isinstance(value, str):
-                    got, value, want = field.number, json.dumps(value), self._dialect.json_number(want)
+                    # The short form of a large float is another number for PostgreSQL.
+                    exact = int(value) if value == int(value) else value
+                    got, value, want = field.number, json.dumps(exact), self._dialect.json_number(want)
                 parts.append(f"{got} = {want}")
                 params[f"v{n}"] = value
             sql = f"SELECT {columns} FROM {self._table('graph_nodes')} WHERE {' AND '.join(parts)}"  # noqa: S608
@@ -3933,10 +3936,7 @@ class _SqlGraphStoreBase(abc.ABC):
         if name == "node_type":
             return JsonField(number="NULL", text="node_type", boolean="NULL")
         params[bind] = self._dialect.json_field_key(name)
-        col = "properties"
-        if safe and self._dialect.name == "sqlite":
-            col = f"(CASE WHEN {json_valid_expr(col)} THEN {col} END)"
-        return self._dialect.json_field(col, f":{bind}")
+        return self._dialect.json_field("properties", f":{bind}", safe=safe)
 
     def select_nodes_scoped(
         self,
@@ -3971,7 +3971,7 @@ class _SqlGraphStoreBase(abc.ABC):
                     f" num {way}, {self._dialect.code_point_order('txt')} {way}, {by_id}"
                 )
             matches, params = self._filtered_nodes(pack_ids, space, where or {}, columns)(safe)
-            params.update(keys, lim=max(limit, 0), skip=offset)
+            params.update(keys, lim=min(max(limit, 0), 2**63 - 1), skip=offset)
             sql = (
                 f"WITH matches AS ({matches}),"
                 f" page AS (SELECT * FROM matches ORDER BY {order} LIMIT :lim OFFSET :skip)"
@@ -4000,10 +4000,11 @@ class _SqlGraphStoreBase(abc.ABC):
         return [tuple(r) for r in self._fetch_all_json_safe(self._filtered_nodes(pack_ids, space, where or {}, columns))]
 
     def export_nodes_by_id_scoped(
-        self, pack_ids: list[str], node_ids: list[str], space: str | None = None
+        self, pack_ids: list[str], node_ids: list[str], space: str | None = None,
+        *, where: Mapping[str, Any] | None = None,
     ) -> dict[tuple[str, str], dict[str, Any]]:
         """``export_nodes_scoped`` entries of the named nodes, by (node_id, node_type).
-        A node outside the scope is left out."""
+        A node that is outside the scope or does not match ``where`` is left out."""
         self._require_available()
         if not pack_ids or not node_ids:
             return {}
@@ -4011,7 +4012,7 @@ class _SqlGraphStoreBase(abc.ABC):
 
         def build(safe: bool) -> tuple[str, dict[str, Any]]:
             sql, params = self._filtered_nodes(
-                pack_ids, space, {}, "node_id, node_type, space_id, properties"
+                pack_ids, space, where or {}, "node_id, node_type, space_id, properties"
             )(safe)
             return f"{sql} AND {wanted}", {**params, "ids": transform(node_ids)}
 

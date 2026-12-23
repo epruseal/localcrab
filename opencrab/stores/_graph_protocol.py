@@ -713,10 +713,12 @@ class GraphStoreExtended(Protocol):
         ...
 
     def export_nodes_by_id_scoped(
-        self, pack_ids: list[str], node_ids: list[str], space: str | None = None
+        self, pack_ids: list[str], node_ids: list[str], space: str | None = None,
+        *, where: Mapping[str, Any] | None = None,
     ) -> dict[tuple[str, str], dict[str, Any]]:
         """``export_nodes_scoped`` entries of the named nodes, by
-        (node_id, node_type). A node outside the scope is left out."""
+        (node_id, node_type). A node that is outside the scope or does not
+        match ``where`` is left out."""
         ...
 
     def count_exported_nodes_scoped(
