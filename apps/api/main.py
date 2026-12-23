@@ -1321,6 +1321,9 @@ def list_nodes(
     That is deliberate: this payload drives a rendered subgraph, so sizing and
     "N links" labels should describe what is on screen. Callers needing true
     degree must count edges themselves.
+
+    ``truncated`` is present and true when the scope has more nodes than
+    ``NODE_VIZ_LIMIT`` (#995).
     """
     # export_nodes_scoped/export_edges_scoped are the #147 authorization-scoped
     # counterparts of export_nodes/export_edges (opencrab/stores/_graph_protocol.py)
@@ -1331,7 +1334,7 @@ def list_nodes(
         # #895: the scope read is a store read too, so its failure gets the
         # same safe 500 body as the graph reads below (as in list_edges).
         scope_list = sorted(read_scope(ctx.sql, auth.principal))
-        raw = ctx.graph.export_nodes_scoped(scope_list, limit=NODE_VIZ_LIMIT)
+        raw = ctx.graph.export_nodes_scoped(scope_list, limit=NODE_VIZ_LIMIT + 1) or []
 
         # Computed from the same edge set the graph view renders, so the two
         # endpoints stay consistent with each other.
@@ -1343,7 +1346,7 @@ def list_nodes(
                     degree_in_view[nid] = degree_in_view.get(nid, 0) + 1
 
         nodes = []
-        for item in (raw or []):
+        for item in raw[:NODE_VIZ_LIMIT]:
             props = item.get("props") or {}
             nid = _viz_node_id(props)
             if not nid:
@@ -1357,7 +1360,8 @@ def list_nodes(
                 "properties": visible,
                 "degree_in_view": degree_in_view.get(nid, 0),
             })
-        return {"nodes": nodes, "total": len(nodes)}
+        cut = {"truncated": True} if len(raw) > NODE_VIZ_LIMIT else {}
+        return {"nodes": nodes, "total": len(nodes), **cut}
     except Exception as exc:
         # #895: 응답에는 고정 문구와 형 이름만 싣는다(#168). 원인과 추적은 safe_tool_error가 운영 기록에 남긴다.
         raise HTTPException(status_code=500, detail=safe_tool_error("list_nodes", exc)) from None
@@ -1368,12 +1372,13 @@ def list_edges(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
-    """Return all edges for graph visualization."""
+    """Return at most ``EDGE_VIZ_LIMIT`` edges for graph visualization. ``truncated``
+    is present and true when the scope has more (#995)."""
     try:
         scope_list = sorted(read_scope(ctx.sql, auth.principal))
-        raw = ctx.graph.export_edges_scoped(scope_list, limit=EDGE_VIZ_LIMIT)
+        raw = ctx.graph.export_edges_scoped(scope_list, limit=EDGE_VIZ_LIMIT + 1) or []
         edges = []
-        for item in (raw or []):
+        for item in raw[:EDGE_VIZ_LIMIT]:
             src = item.get("source_props") or {}
             tgt = item.get("target_props") or {}
             from_id, to_id = _viz_node_id(src), _viz_node_id(tgt)
@@ -1386,7 +1391,8 @@ def list_edges(
                 "from_space": _viz_space(src),
                 "to_space": _viz_space(tgt),
             })
-        return {"edges": edges, "total": len(edges)}
+        cut = {"truncated": True} if len(raw) > EDGE_VIZ_LIMIT else {}
+        return {"edges": edges, "total": len(edges), **cut}
     except Exception as exc:
         # #895: list_nodes와 같은 응답 규칙이다.
         raise HTTPException(status_code=500, detail=safe_tool_error("list_edges", exc)) from None

@@ -400,19 +400,38 @@ def test_failed_store_writes_do_not_move_times(env, monkeypatch):
 
 
 @needs_pg
-def test_loader_refuses_an_open_postgresql_unit(tmp_path, monkeypatch):
-    """이미 연 단위에서는 잠금 순서를 지킬 수 없으므로 아무것도 쓰지 않고 거부한다."""
+@pytest.mark.parametrize("step", ["nodes", "finalize"])
+def test_loader_in_an_open_postgresql_unit_locks_before_it_writes(tmp_path, monkeypatch, step):
+    """호출자가 연 단위에서도 그래프 잠금, 팩 행, 나머지 행의 순서다. 문서 삭제가 첫 쓰기여도 같다."""
+    from sqlalchemy import event
+
     e = DatesEnv("pg-unit", tmp_path / "store", monkeypatch)
     try:
-        path, live = e.file([node_row("n1")]), e.live()
+        props = {"pack_id": PACK, "owner_id": e.user_id}
+        e.raw(lambda: e.docs.upsert_node_doc("concept", "Document", "a", props))
+        path, live, seen = e.file([node_row("n1")]), e.live(), []
+
+        def before(_conn, _cursor, statement, *_a):
+            text = statement.strip()
+            if "pg_advisory_xact_lock" in text:
+                seen.append("graph")
+            elif "FROM packs" in text and text.endswith("FOR NO KEY UPDATE"):
+                seen.append("pack")
+            elif text.split()[0] in ("INSERT", "UPDATE", "DELETE"):
+                seen.append("write")
+
         with principal_scope(e.principal), e.sql._pg_uow.unit_of_work():
-            with pytest.raises(RuntimeError, match="inside a PostgreSQL unit"):
-                pack_load.load_nodes_incremental(PACK, path, e.builder, {}, live["nodes"], e.graph, e.docs,
-                                                 live["doc_node_spaces"], vec=e.vec, sql=e.sql)
-            with pytest.raises(RuntimeError, match="inside a PostgreSQL unit"):
-                e.finalize(drop_nodes=["b"])
-        assert e.graph.get_node("Document", "b") is not None
-        assert e.moved() == {}
+            event.listen(e.sql._engine, "before_cursor_execute", before)
+            try:
+                if step == "nodes":
+                    pack_load.load_nodes_incremental(PACK, path, e.builder, {}, live["nodes"], e.graph, e.docs,
+                                                     live["doc_node_spaces"], vec=e.vec, sql=e.sql)
+                else:
+                    e.finalize(drop_nodes=["b"])
+            finally:
+                event.remove(e.sql._engine, "before_cursor_execute", before)
+        assert seen[:2] == ["graph", "pack"] and "write" in seen, seen
+        assert e.moved() == {PACK: IN if step == "nodes" else OUT}
     finally:
         e.close()
 

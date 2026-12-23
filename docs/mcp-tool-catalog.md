@@ -100,6 +100,32 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 
 재현 명령은 아래 "재현 명령" 절의 판본 읽기 항목이다.
 
+## 상한과 잘림 표시 (#994, #995)
+
+아래 도구는 상한까지만 돌려준다. 상한 안의 행은 저장 순서가 아니라 정해진 순서로 고른다. 읽을 수 있는
+범위에 행이 더 있으면 응답이 알린다. 표시 필드는 해당할 때만 생긴다.
+
+| 도구 | 상한 | 순서 | 더 있을 때 |
+|---|---|---|---|
+| `ontology_list_nodes` | `limit`(기본 100) | 노드 id | `total`이 전체 수다 |
+| `ontology_list_edges` | `limit`(기본 200) | 출발 id, 관계, 도착 id | `truncated: true`. `total`은 돌려준 수다 |
+| `ontology_impact` | `affected_nodes` 20개 | 두 방향과 여러 관계를 번갈아(#937) | `affected_nodes_truncated: true` |
+| 같음 | `affected_spaces`와 영향 분류는 이웃 50개 | 같음 | `affected_spaces_truncated: true` |
+| `ontology_lever_simulate` | 결과 관계 20개, 개념 10개 | 관계, 노드 id | `predicted_outcome_changes_truncated: true`, `affected_concepts_truncated: true` |
+
+- `limit`이 0이나 음수면 빈 쪽이다. 이때는 `truncated`를 넣지 않는다.
+- 순서는 모두 코드 포인트 순서이고 SQLite와 PostgreSQL이 같다.
+- `ontology_impact`의 `affected_spaces`에는 `affected_nodes`에 나오지 않은 이웃의 공간도 들 수 있다.
+- `ontology_list_edges`는 읽을 수 없는 행을 빼기 전에 잘림을 정한다. 그래서 `total`이 `limit`보다 작아도
+  `truncated`가 있을 수 있다. 뺀 수는 `property_decode_error_count`다.
+- `ontology_impact`와 `ontology_lever_simulate`는 그래프를 읽지 못하면 `graph_error`를 넣는다. 이때 빈
+  목록은 이웃이 없다는 뜻이 아니다. 없는 노드와 읽을 수 없는 노드는 같은 응답이고 `graph_error`가 없다.
+- REST `POST /api/impact`의 응답은 `ontology_impact`와 같다. REST `GET /api/nodes`와 `GET /api/edges`도
+  고정 상한에서 잘리면 `truncated: true`를 넣는다.
+
+재현: `"<워크트리>/.venv/bin/python" -m pytest tests/test_capped_graph_reads.py -q`(PostgreSQL 시험은
+`OPENCRAB_PG_TEST_URL`이 필요하다).
+
 ## 기존 읽기 도구와 판본 행 (#841, #809 R2)
 
 판본 쓰기(#839)는 개정본 노드(`vrev:`)와 그 내용 엣지를 일반 그래프 행으로 쓴다.
