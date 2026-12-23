@@ -1238,7 +1238,7 @@ relations:
 
 | 읽는 곳 | 하는 일 |
 |---|---|
-| 엣지의 쓰기(MCP, REST, CLI 추출) | 저장하고 답의 `warnings`에 빠진 것을 적는다. `pack_create`, `pack_ingest`, `opencrab extract`는 같은 문장을 한 번만 싣고 엣지 수를 붙인다. `opencrab extract`는 파일마다 따로 센다. 판본을 기록하는 도구(`ontology_record_versions`, `POST /api/versions`)와 적재기의 답에는 이 경고가 없다 |
+| 엣지의 쓰기(MCP, REST, CLI 추출) | 저장하고 답의 `warnings`에 빠진 것을 적는다. `pack_create`, `pack_ingest`, `opencrab extract`는 같은 문장을 한 번만 싣고 엣지 수를 붙인다. `opencrab extract`는 파일마다 따로 센다. 판본을 기록하는 도구(`ontology_record_versions`, `POST /api/versions`, #1186)와 적재기의 답에는 이 경고가 없다 |
 | 적재 전 검사(`grade_pack`의 `causal_edges`) | 적재기가 저장할 엣지를 관계별로 센다. `versions.jsonl`이 있으면 개정본의 내용 엣지도 센다. 감점하지 않는다. `nodes.jsonl`에 읽을 노드가 없어 채점하지 못하는 팩은 판본만 있어도 세지 않는다 |
 | `packs audit` | 저장된 엣지를, 개정본에서 나가는 것까지 같은 규칙으로 세고(`causal_basis_missing`), 근거 노드가 있는지 본다(`causal_evidence_missing`) |
 | `ontology_list_edges`, `ontology_lever_simulate`, `ontology_versions`의 `content_edges` | 빠진 엣지에 `basis_missing`을 싣는다 |
