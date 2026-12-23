@@ -356,6 +356,8 @@ def test_mcp_transport_lock_timeout(env, busy_write_lock, caplog, modern):
                    "detail": "version write failed (WriteLockBusyError: the write did not start; send it again)"}
     assert env.scalar("SELECT last_seq FROM record_clock") == 0
     assert SECRET not in caplog.text and "Traceback" not in caplog.text and "write.lock" not in caplog.text
+    # 기다린 시간은 도구의 오류 기록과 따로 남는다(#986).
+    assert "write lock wait timed out: purpose=mcp tool: ontology_record_versions queued=0.0s locks=" in caplog.text
 
 
 def test_rest_transport_lock_timeout(env, rest, busy_write_lock, caplog):

@@ -21,3 +21,8 @@ properties:
     description: Default effect when the policy applies.
     enum: [allow, deny, require_approval]
     default: allow
+relations:
+  - relation: [cites, supports]
+    direction: out
+    space: evidence
+    min: 1
