@@ -320,8 +320,7 @@ def test_t12_no_overfetch_server_side_path() -> None:
 
 
 # ---------------------------------------------------------------------------
-# #51 — spaces filter: request builds the right where clause, and the
-# transitional "filter may be incomplete" signal is surfaced (not silently 0).
+# #51 — spaces filter: request builds the right where clause.
 # ---------------------------------------------------------------------------
 
 
@@ -342,39 +341,15 @@ def test_51_vector_search_forwards_spaces_where_clause() -> None:
     assert [r.node_id for r in results] == ["n1"]
 
 
-def test_51_query_sets_transitional_warning_when_spaces_filter_used() -> None:
-    """query() surfaces a caller-visible warning when a spaces filter is active.
-
-    Root cause: vectors ingested before builder.py wrote 'space' into metadata
-    have no such key, and both vector stores treat a missing key as a
-    match failure (not "ignored"), so a spaces filter silently zeroes the
-    vector leg for pre-fix data until a backfill runs. Callers must be able to
-    tell "no results" apart from "filter could not be applied".
-
-    The warning travels in QueryOutcome.warnings (query()'s return value), not
-    instance state — HybridQuery is a process-lifetime singleton served from a
-    threadpool, so instance state would race across concurrent requests.
-    """
+@pytest.mark.parametrize("spaces", [None, ["claim"]])
+def test_a_spaces_filter_alone_gives_no_warning(spaces) -> None:
+    """#1191: the filter gives no warning about rows without a space."""
     vector = MagicMock()
     vector.available = True
     vector.query = MagicMock(return_value=[])
     hybrid = HybridQuery(vector, MagicMock(available=False))
     outcome = hybrid.query(
-        "q", pack_ids=["pack-a"], spaces=["claim"],
-        use_rerank=False, use_bm25=False, use_fts=False,
-    )
-    assert outcome.warnings
-    assert "space" in outcome.warnings[0]
-
-
-def test_51_query_no_warning_when_spaces_not_used() -> None:
-    """No spaces filter → no transitional warning (existing spaces=None behaviour)."""
-    vector = MagicMock()
-    vector.available = True
-    vector.query = MagicMock(return_value=[])
-    hybrid = HybridQuery(vector, MagicMock(available=False))
-    outcome = hybrid.query(
-        "q", pack_ids=["pack-a"], spaces=None,
+        "q", pack_ids=["pack-a"], spaces=spaces,
         use_rerank=False, use_bm25=False, use_fts=False,
     )
     assert outcome.warnings == []
