@@ -52,6 +52,22 @@ def test_delete_without_versions_or_build_table(db):  # noqa: F811
     assert not db.q('SELECT 1 FROM pack_version_delete_marks')
 
 
+def test_delete_takes_registered_edges_and_keeps_the_others(db):  # noqa: F811
+    """지울 노드에 닿은 엣지와 그 등록부 행은 함께 없어지고, 남의 것은 남는다(#1133)."""
+    assert create_pack(db.sql, db.user_id, OTHER) == OTHER
+    for name, space, pack in (('a', 'resource', PACK), ('b', 'concept', PACK), ('c', 'evidence', OTHER), ('d', 'concept', OTHER)):
+        db.graph.upsert_node('Document', name, {'pack_id': pack, 'space': space}, space)
+    edges = (('concept', 'b', 'resource', 'a', PACK), ('evidence', 'c', 'resource', 'a', OTHER),
+             ('evidence', 'c', 'concept', 'd', OTHER))
+    for from_space, from_id, to_space, to_id, pack in edges:
+        db.graph.upsert_edge('Document', from_id, 'related_to', 'Document', to_id, {'pack_id': pack})
+        db.sql.register_edge(from_space, from_id, 'related_to', to_space, to_id)
+    assert db.q('SELECT count(*) FROM graph_edges') == [(3,)]
+    assert remove(db)[0] == 2
+    assert db.q('SELECT from_id, to_id FROM graph_edges') == [('c', 'd')]
+    assert db.q('SELECT from_space, from_id, to_space, to_id FROM ontology_edges') == [('evidence', 'c', 'concept', 'd')]
+
+
 def test_rollback_after_versions_and_vectors(db):  # noqa: F811
     db.record(batch(law_item()))
     before = db.snapshot()

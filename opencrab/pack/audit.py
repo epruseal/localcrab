@@ -31,6 +31,7 @@ from typing import Any
 from opencrab.common.provenance import Coverage
 from opencrab.grammar.manifest import NODE_TYPE_SPACE, node_space
 from opencrab.grammar.validator import validate_edge
+from opencrab.pack import delete_rows
 from opencrab.pack.gates.relations import RequirementCount
 from opencrab.pack.load import _json_string_present
 from opencrab.pack.ownership import anchor_node_id
@@ -293,10 +294,7 @@ class _Vectors:
 
 def _spaces(conn: sqlite3.Connection, table: str) -> str:
     """``(space, node_id)`` 키의 표에 있는 공간 목록(JSON 배열). 키 색인을 건너뛰며 읽는다."""
-    return json.dumps([row[0] for row in conn.execute(
-        f"WITH RECURSIVE s(x) AS (SELECT min(space) FROM {table} UNION ALL "
-        f"SELECT (SELECT min(space) FROM {table} WHERE space > s.x) FROM s WHERE s.x IS NOT NULL) "
-        "SELECT x FROM s WHERE x IS NOT NULL")])
+    return json.dumps(delete_rows.distinct(conn, table, "space"))
 
 
 class _Store:
