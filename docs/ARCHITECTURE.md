@@ -128,6 +128,11 @@ stdio 분기, `opencrab.mcp.server.main`, HTTP lifespan)는 이 예외로 기동
 절차는 [이관 문서 13절](migrations.md#13-엣지-팩-색인과-옛-코드로-되돌리기)에 있다. 재현 명령:
 `pytest tests/test_issue822_edge_pack_index.py tests/test_issue822_edge_pack_index_build.py`.
 
+들어오는 엣지 색인 `idx_edges_in`도 같은 규칙의 선택 색인이다(#1033). 만드는 때만 다르다. 새 SQLite
+저장소는 빈 표와 함께 만들고, 있는 저장소는 `opencrab packs incoming-edge-index --apply`만 만든다.
+절차는 [이관 문서 18절](migrations.md#18-들어오는-엣지-색인)에 있다. 재현 명령:
+`pytest tests/test_issue1033_incoming_edge_index.py`.
+
 SQLite 문서 저장소는 첫 원문 저장이 원문 변경 기록 `doc_source_changes`와 트리거 셋을 만든다(#955).
 키워드 검색은 이 기록으로 원문 FTS 행 지도의 바뀐 행만 고친다. 단일 SQLite의 쓰기 검사는 정의가
 정확히 같은 트리거만 받는다. 동작은 [원문 FTS 문서](issue-814-fts-scope-stats.md), 되돌리는 절차는

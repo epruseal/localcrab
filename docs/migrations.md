@@ -21,6 +21,7 @@
 15. [원문 변경 기록과 옛 코드로 되돌리기](#15-원문-변경-기록과-옛-코드로-되돌리기)
 16. [문서 팩 색인](#16-문서-팩-색인)
 17. [팩 주입 시각 열과 옛 코드로 되돌리기](#17-팩-주입-시각-열과-옛-코드로-되돌리기)
+18. [들어오는 엣지 색인](#18-들어오는-엣지-색인)
 
 ## 1. 버전 규칙
 
@@ -91,6 +92,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 원문 변경 기록과 옛 코드로 되돌리기 | SQLite 문서 저장소의 표 하나와 트리거 셋. 명령 없이 첫 원문 저장이 만든다 | 15 |
 | 문서 팩 색인 | 문서 저장소의 선택 색인 셋. 새 팩을 만드는 호출의 시간을 줄인다 | 16 |
 | 팩 주입 시각 열 | 팩 등록부의 열 하나. 명령 없이 새 코드가 저장소를 열 때 더한다 | 17 |
+| 들어오는 엣지 색인 | 그래프 저장소의 선택 색인 하나. 운영자의 명령이 만들고 지운다 | 18 |
 
 모든 절차는 이 틀을 따른다. 틀에 없는 항목은 각 절에서 따로 적는다.
 
@@ -672,3 +674,56 @@ ALTER TABLE packs DROP COLUMN ingested_at;
 ```
 
 재현 명령: `pytest tests/test_pack_dates.py -k "column or layout" -q`.
+
+## 18. 들어오는 엣지 색인
+
+그래프 저장소의 색인 `idx_edges_in`은 들어오는 엣지가 많은 노드의 이웃 조회(`find_neighbors`)가 엣지마다 표의 행을 읽지 않게 한다(#1033). 영향 분석과 질의의 그래프 문맥이 이 조회를 쓴다. 색인이 없어도 결과와 쓰기는 같고 느릴 뿐이다. 새 SQLite 저장소는 처음부터 이 색인을 가진다. 있는 저장소를 열거나 쓰는 일은 색인을 만들지 않는다. 운영자가 때를 골라 만든다.
+
+```bash
+opencrab packs incoming-edge-index                  # 색인의 유무와 엣지 수. DB의 내용을 바꾸지 않는다
+opencrab packs incoming-edge-index --apply          # 만든다
+opencrab packs incoming-edge-index --drop --apply   # 지운다
+```
+
+서비스와 같은 환경 변수로 실행한다. 단일 파일과 다섯 파일 배치에서 같다. 이미 그 상태면 아무것도 바꾸지 않고 종료 코드 0으로 끝난다.
+
+- 걸리는 시간은 엣지 수에 비례한다. 그동안 `write.lock`을 쥔다. 서비스와 CLI의 쓰기는 `WRITE_LOCK_TIMEOUT`까지 기다리고, 이미 연 저장소의 읽기는 이어진다. 다섯 파일 배치에서는 저장소를 새로 여는 일도 같은 잠금을 기다린다. `write.lock` 없이 DB에 직접 쓰는 도구는 SQLite의 잠금 대기 상한에서 실패하므로 그때 돌리지 않는다.
+- 파일은 엣지 표의 기본 키 색인(`sqlite_autoindex_graph_edges_1`)만큼 는다. 만드는 동안 WAL과 임시 폴더에도 그만큼 더 쓴다. 지워도 파일은 줄지 않고 빈 페이지를 다시 쓴다.
+- 엣지를 넣고 지우는 쓰기가 조금 느려진다. 엣지 속성만 바꾸는 쓰기는 같다.
+- 한 트랜잭션이므로 도중에 끊기면 앞 상태로 돌아간다. 다시 실행한다.
+- `graph_edges`에 `ANALYZE`의 통계가 있으면 명령이 색인을 만든 뒤 `ANALYZE graph_edges`로 표의 통계를 모두 다시 만든다. 다른 색인의 통계가 묵은 채로 남으면 SQLite가 새 색인을 고르지 않을 수 있다. 엣지를 읽는 다른 질의의 실행 계획도 지금 자료에 맞게 바뀔 수 있다. 색인을 지울 때는 통계를 옛 값으로 되돌리지 않는다. 통계가 없는 저장소에는 만들지 않는다. 손으로 분석할 때도 색인 하나가 아니라 표 전체를 분석한다.
+- 색인이 쓰이는지는 아래 문장으로 확인한다. 답에 `USING COVERING INDEX idx_edges_in`이 있어야 한다. 옛 색인 `idx_edges_to`가 나오면 `ANALYZE graph_edges`를 실행한다.
+
+  ```sql
+  EXPLAIN QUERY PLAN SELECT to_id, relation, from_id FROM graph_edges WHERE to_id = 'any';
+  ```
+
+- 단일 파일에서는 `schema_version`이 바뀌어 다른 캐시가 무효가 된다. 원문 FTS의 행 지도는 다음 키워드 질의가, 벡터 검색의 행 파일(`*.anncache`)은 다음에 시작한 프로세스의 첫 벡터 질의가 한 번 다시 만든다. 결과는 같고 그 질의가 늦다. 이미 열린 프로세스는 메모리의 벡터 캐시를 계속 쓴다. 유효한 FTS rowid 보호의 인증(#918)은 명령이 이어 적는다. 다섯 파일 배치의 문서와 벡터 DB는 바뀌지 않는다.
+- 색인을 바꾸기 앞에 만든 대화 기록 정리 도구([openclaw-heartbeat-cleanup.md](openclaw-heartbeat-cleanup.md))의 계획은 다시 만든다. 그 계획은 스키마를 지문에 넣는다.
+- 규모는 저장소 사본에서 잰다. [백업](./live-backup.md)을 새 폴더에 복원하고 명령을 실행하면 출력의 `seconds`가 잠금을 기다린 시간을 포함한 값이다.
+
+이 색인을 모르는 코드는 색인이 있는 저장소를 읽기만 하고 그래프 쓰기를 거부한다. 단일 파일에서는 이미 열어 둔 프로세스의 다음 노드 쓰기와 적재도 거부된다. 코드에 색인 이름이 있는지로 가른다.
+
+```bash
+grep -rn "^EDGE_IN_INDEX = " <체크아웃 경로>/opencrab/stores
+```
+
+- 사전 조건: 색인을 만들기 전에 저장소를 여는 서비스, 작업자, 타이머와 CLI가 모두 이 색인을 아는 코드여야 한다.
+- 옛 코드로 되돌리기: 저장소를 여는 프로세스를 모두 멈추고, 옛 코드를 시작하기 전에 `--drop --apply`로 지운다. 새 코드로 처음 만든 저장소와 색인이 든 백업을 복원한 저장소도 같다. 새 코드가 없으면 `write.lock`을 쥔 프로세스가 없을 때 아래 문장으로 지운다. 이때는 FTS 인증이 무효가 되어 다음 쓰기가 색인을 한 번 읽는다.
+
+```sql
+DROP INDEX IF EXISTS idx_edges_in;
+```
+
+PostgreSQL 저장소는 이 색인을 받아들이지만 만들지 않고, 명령도 `unsupported_backend`로 끝난다. 아래 문장으로 만든다. 그래프 저장소의 스키마 이름(기본 `public`)을 붙인다. `CREATE INDEX CONCURRENTLY`는 트랜잭션 밖에서 실행하고 쓰기를 막지 않는다. 도중에 실패하면 쓰이지 않는 색인이 남으므로 지우고 다시 만든다.
+
+```sql
+CREATE INDEX CONCURRENTLY idx_edges_in ON public.graph_edges (to_id, relation, from_id);
+VACUUM (ANALYZE) public.graph_edges;
+SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.idx_edges_in'::regclass;
+DROP INDEX CONCURRENTLY IF EXISTS public.idx_edges_in;  -- 되돌릴 때
+```
+
+PostgreSQL은 `VACUUM`이 지나간 페이지만 색인만으로 읽는다. 엣지를 많이 고친 뒤 `VACUUM` 전에는 표의 행도 읽으므로 이득이 줄어든다.
+
+검증: 재현 명령은 `pytest tests/test_issue1033_incoming_edge_index.py`, 실제 옛 코드는 `pytest tests/test_versions_admin.py -k old_code`다.
