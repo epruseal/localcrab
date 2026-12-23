@@ -70,7 +70,10 @@ def test_no_first_command_makes_a_new_folder_look_like_a_loss(tmp_path, state) -
     assert report["status"]["made"] == ["doc_store.db", "graph.db", "opencrab.db"]
     for name in ("status", "verify", "backfill", "drop --yes"):
         index = report[f"packs bm25-index {name}"]
-        assert index["code"] == 1 and "store_not_found" in index["output"] and index["made"] == []
+        assert index["code"] == 1 and "opencrab init" in index["output"] and index["made"] == []
+    if state == "absent":  # SQL 저장소가 열리지 않는다. 다른 저장소를 만들고 이어 가지 않는다.
+        repair = report["packs repair-registry"]
+        assert (repair["code"], repair["made"], repair["crash"]) == (1, [], "")
 
 
 @pytest.mark.parametrize("missing", ["opencrab.db", "graph.db", "doc_store.db"])
@@ -84,7 +87,7 @@ def test_no_command_hides_a_lost_file(tmp_path, missing) -> None:
     assert {name: r["made"] for name, r in report.items() if r["made"]} == {}
     assert {name: r["crash"] for name, r in report.items() if r["crash"]} == {}
     for name in _OPENS_STORES:
-        assert report[name]["code"] == 1 and missing in report[name]["output"], (name, report[name])
+        assert report[name]["code"] == 1 and missing in report[name]["output"] and "missing" in report[name]["output"], (name, report[name])
     kept = "doc_store.db" if missing == "graph.db" else "graph.db"
     for name in _ONE_FILE:
         uses_kept = name in (_ONE_FILE[0], _ONE_FILE[2]) if kept == "graph.db" else name in (_ONE_FILE[1], _ONE_FILE[3])

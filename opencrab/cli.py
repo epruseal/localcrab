@@ -161,6 +161,7 @@ def _make_stores(
     A folder that lost a store file is refused before the first store opens,
     because an open makes an empty file that hides the loss (#973).
     """
+    from opencrab.stores._data_folder import refuse_folder_without_registry
     from opencrab.stores._source_tables import SourceTablesMissingError
     from opencrab.stores.factory import (
         make_doc_store,
@@ -172,6 +173,8 @@ def _make_stores(
 
     if cfg.is_local:  # PostgreSQL에는 없어질 파일이 없다. 연결하지 못한 저장소는 아래에서 비가용이 된다.
         refuse_unready_folder(cfg, need_user=False)
+        if not sql:
+            refuse_folder_without_registry(cfg)
     # #140: construction is failure-atomic. A partly built namespace that
     # is abandoned mid-construction must not leave stores open. Build in order,
     # and close what exists if a later factory raises.
@@ -660,7 +663,6 @@ def serve(
 def status() -> None:
     """Check connectivity to all configured data stores."""
     from opencrab.config import get_settings
-    from opencrab.observability.error_origin import OperatorActionError
     from opencrab.observability.url_text import redacted_url
     from opencrab.stores._legacy_data import UnmigratedDataError
     from opencrab.stores.factory import refuse_unready_folder
@@ -669,11 +671,11 @@ def status() -> None:
     try:
         # 저장소를 열면 빈 파일이 생긴다. 옮기지 않은 옛 데이터나 없어진 파일이 있으면 열기 전에 끝낸다(#773, #973).
         refuse_unready_folder(cfg, need_user=False)
-    except (UnmigratedDataError, OperatorActionError) as exc:
+    except UnmigratedDataError as exc:
         err_console.print(f"[red]{escape(str(exc))}[/red]")
         raise SystemExit(1) from exc
     except Exception:  # noqa: BLE001, S110 - 연결 실패는 아래 표가 UNAVAILABLE로 보인다.
-        pass
+        pass  # 폴더의 문제는 _make_stores가 다시 보고 알린다.
     if cfg.is_local:
         # SQL 저장소만 폴더를 만들지 않는다(#990). 없는 폴더에서 등록부만 빠지면 다음 시작이 유실로 거부한다.
         with contextlib.suppress(OSError):
@@ -2322,20 +2324,13 @@ def _refuse_on_single_index(command: str) -> None:
 def _node_index_doc_store():
     from opencrab.config import get_settings
     from opencrab.locking import close_quietly
-    from opencrab.stores.factory import make_doc_store, refuse_unready_folder
+    from opencrab.stores.factory import make_doc_store
 
-    cfg = get_settings()
-    if cfg.single_sqlite_file:
+    if _single_index_mode():
         # 보통의 열기는 빠진 색인 객체를 만든다. 진단 명령은 DB를 바꾸지 않는다.
-        docs = make_doc_store(cfg, create=False)
+        docs = make_doc_store(get_settings(), create=False)
     else:
-        if cfg.is_local:
-            refuse_unready_folder(cfg, need_user=False)
-            if not os.path.exists(os.path.join(cfg.local_data_dir, "doc_store.db")):
-                # 새 폴더에 이 파일만 만들면 다음 시작이 등록부의 유실로 본다(#973).
-                click.echo(json.dumps({"error": "store_not_found", "detail": "doc_store.db does not exist"}))
-                raise SystemExit(1)
-        docs = _make_stores(cfg, doc=True).doc
+        docs = _make_stores(get_settings(), doc=True).doc
     # 명령이 어떻게 끝나든 닫는다(#978). 닫기의 실패는 이미 낸 결과와 종료 코드를 바꾸지 않는다.
     click.get_current_context().call_on_close(lambda: close_quietly(docs, "node index document store"))
     if not getattr(docs, "available", False):

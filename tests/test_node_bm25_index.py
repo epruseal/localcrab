@@ -657,16 +657,6 @@ def test_verify_stays_clean_across_normal_index_changes(tmp_path):
     clean()
 
 
-def _use_folder(folder, monkeypatch):
-    """명령은 doc_store.db가 없는 폴더에서 저장소를 열지 않는다(#973)."""
-    from opencrab.config import get_settings
-    from tests._data_folder import add_empty_content_files
-
-    add_empty_content_files(folder)
-    monkeypatch.setenv("LOCAL_DATA_DIR", str(folder))
-    get_settings.cache_clear()
-
-
 def test_cli_verify_fails_on_vocabulary_orphan(tmp_path, monkeypatch):
     from click.testing import CliRunner
 
@@ -678,7 +668,6 @@ def test_cli_verify_fails_on_vocabulary_orphan(tmp_path, monkeypatch):
     class _Stores:
         doc = store
 
-    _use_folder(tmp_path, monkeypatch)
     monkeypatch.setattr(cli_mod, "_make_stores", lambda *a, **k: _Stores())
     result = CliRunner().invoke(cli_mod.main, ["packs", "bm25-index", "verify"])
     assert result.exit_code == 1, result.output
@@ -763,7 +752,6 @@ def test_cli_status_backfill_verify_drop(tmp_path, monkeypatch):
         def __init__(self):
             self.doc = _store(tmp_path)
 
-    _use_folder(tmp_path, monkeypatch)
     monkeypatch.setattr(cli_mod, "_make_stores", lambda *a, **k: _Stores())
     runner = CliRunner()
     for args in (["status"], ["backfill", "--batch", "2"], ["verify"]):

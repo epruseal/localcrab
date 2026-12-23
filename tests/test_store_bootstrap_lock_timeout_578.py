@@ -417,7 +417,9 @@ def test_cli_make_stores_lets_the_lock_timeout_propagate(tmp_path, short_lock, m
     """직접 ``_make_stores`` 를 부르는 명령은 시간 초과 예외를 그대로 받는다. ``SystemExit`` 로
     바꾸면 ``_optional_store`` 의 ``except Exception`` 을 지나쳐 명령 전체가 끝난다."""
     from opencrab import cli as cli_mod
+    from tests._data_folder import add_empty_content_files
 
+    add_empty_content_files(tmp_path)
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     get_settings.cache_clear()
     cfg = get_settings()
