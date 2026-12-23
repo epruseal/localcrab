@@ -33,6 +33,8 @@ def test_split_puts_every_file_in_exactly_one_group(shards):
 def test_split_balances_by_duration():
     durations = {"a": 60.0, "b": 30.0, "c": 20.0, "d": 10.0}
     assert _shard.split(["a", "b", "c", "d"], durations, 2) == [["a"], ["b", "c", "d"]]
+    # 시간이 같으면 이름 순이다. 조각마다 다른 프로세스에서 나누므로 순서가 프로세스에 기대면 안 된다.
+    assert _shard.split(list("hgfedcba"), {}, 2) == [list("aceg"), list("bdfh")]
 
 
 def test_check_accepts_a_complete_run_and_names_each_gap():
@@ -45,22 +47,35 @@ def test_check_accepts_a_complete_run_and_names_each_gap():
     assert _shard.problems([], _records([], [])) == ["전체 목록이 비었다"]
 
 
-def test_shards_run_the_whole_suite_once_and_a_dropped_file_fails_the_check(tmp_path):
-    """작은 스위트를 실제 pytest 두 조각으로 돌린다. 모든 조각이 같은 파일을 빼도 확인이 거부한다."""
-    suite = tmp_path / "suite"
-    suite.mkdir()
-    (suite / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
-    for name in ("a", "b", "c"):
-        (suite / f"test_{name}.py").write_text(
-            "import pytest\n\n@pytest.mark.parametrize('n', [1, 2])\ndef test_one(n):\n    pass\n\n"
-            "def test_skipped():\n    pytest.skip('건너뛴 시험도 돈 것으로 센다')\n", encoding="utf-8")
-    env = {**os.environ, "PYTHONPATH": str(_REPO_ROOT)}
+@pytest.fixture
+def suite(tmp_path):
+    """작은 스위트의 폴더와, 거기서 pytest를 새 프로세스로 돌리는 함수."""
+    folder = tmp_path / "suite"
+    folder.mkdir()
+    (folder / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
 
     def run(*args: object) -> subprocess.CompletedProcess:
         return subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "tests._shard", *map(str, args)],
-            cwd=suite, env=env, capture_output=True, text=True, timeout=120)
+            cwd=folder, env={**os.environ, "PYTHONPATH": str(_REPO_ROOT)}, capture_output=True, text=True, timeout=120)
 
+    return folder, run
+
+
+def _check(run, listing: Path, *records: Path) -> subprocess.CompletedProcess:
+    listing.write_text(run("--collect-only", "--disable-warnings").stdout, encoding="utf-8")
+    return subprocess.run([sys.executable, "-m", "tests._shard", "check", str(listing), *map(str, records)],
+                          cwd=_REPO_ROOT, capture_output=True, text=True, timeout=120)
+
+
+def test_shards_run_the_whole_suite_once_and_a_dropped_file_fails_the_check(suite, tmp_path):
+    """작은 스위트를 실제 pytest 두 조각으로 돌린다. 모든 조각이 같은 파일을 빼도 확인이 거부한다."""
+    folder, run = suite
+    for name in ("a", "b", "c"):
+        (folder / f"test_{name}.py").write_text(
+            "import warnings\n\nimport pytest\n\nwarnings.warn('수집 때의 경고::시험 이름이 아니다')\n\n"
+            "@pytest.mark.parametrize('n', [1, 2])\ndef test_one(n):\n    pass\n\n"
+            "def test_skipped():\n    pytest.skip('건너뛴 시험도 돈 것으로 센다')\n", encoding="utf-8")
     records = [tmp_path / "records" / "1.json", tmp_path / "records" / "2.json"]
 
     def run_shards_and_check(*args: str) -> subprocess.CompletedProcess:
@@ -68,11 +83,8 @@ def test_shards_run_the_whole_suite_once_and_a_dropped_file_fails_the_check(tmp_
             done = run("--shard", f"{shard}/2", f"--shard-record={record}", *args)
             assert done.returncode == 0, done.stdout + done.stderr
             assert json.loads(record.read_text(encoding="utf-8"))["ran"], "한 조각이 비었다"
-        return subprocess.run(
-            [sys.executable, "-m", "tests._shard", "check", str(tmp_path / "suite.txt"), *map(str, records)],
-            cwd=_REPO_ROOT, capture_output=True, text=True, timeout=120)
+        return _check(run, tmp_path / "suite.txt", *records)
 
-    (tmp_path / "suite.txt").write_text(run("--collect-only").stdout, encoding="utf-8")
     complete = run_shards_and_check()
     assert complete.returncode == 0, complete.stderr
     assert "전체 시험 9건을 모두 한 번씩" in complete.stdout
@@ -82,3 +94,16 @@ def test_shards_run_the_whole_suite_once_and_a_dropped_file_fails_the_check(tmp_
     assert "돌지 않은 시험 3건" in refused.stderr
 
     assert run("--shard", "3/2").returncode == pytest.ExitCode.USAGE_ERROR
+
+
+def test_check_refuses_a_shard_that_stopped_early_with_exit_code_zero(suite, tmp_path):
+    """모은 시험이 아니라 끝낸 시험을 견준다."""
+    folder, run = suite
+    (folder / "test_stop.py").write_text(
+        "import pytest\n\ndef test_done():\n    pass\n\n"
+        "def test_stops():\n    pytest.exit('멈춤', returncode=0)\n\ndef test_after():\n    pass\n", encoding="utf-8")
+    record = tmp_path / "1.json"
+    assert run("--shard", "1/1", f"--shard-record={record}").returncode == 0
+    refused = _check(run, tmp_path / "suite.txt", record)
+    assert refused.returncode == 1
+    assert "돌지 않은 시험 2건" in refused.stderr

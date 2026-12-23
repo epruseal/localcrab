@@ -67,6 +67,11 @@ jobs:
             --shard "$SHARD/$SHARDS" --shard-record=".pytest_cache/shard/record-$SHARD.json" \
             --cov=opencrab --cov-report= --cov-fail-under=0 \
             --durations=30 --junitxml=".pytest_cache/shard/pytest-results-$SHARD.xml"
+          # 시험이 프로세스를 종료 코드 0으로 끝내면 결과가 없거나 비어 있다. 그대로 통과하면 다시 돌린 조각은
+          # 앞 시도의 아티팩트로, 빈 커버리지 데이터는 나머지 조각의 값으로 판정된다.
+          test -s ".pytest_cache/shard/record-$SHARD.json"
+          test -s ".pytest_cache/shard/pytest-results-$SHARD.xml"
+          test -s "$COVERAGE_FILE"
 
       - name: Upload test results
         if: always()
@@ -95,7 +100,7 @@ jobs:
 
       - name: Every test ran exactly once
         run: |
-          python -m pytest --collect-only -q -o addopts='' > .pytest_cache/suite.txt
+          python -m pytest --collect-only -q --disable-warnings -o addopts='' > .pytest_cache/suite.txt
           python -m tests._shard check .pytest_cache/suite.txt .pytest_cache/shard/record-*.json
 
       - name: Coverage of all shards

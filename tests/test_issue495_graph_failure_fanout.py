@@ -54,6 +54,9 @@ class _Docs:
         self.events: list[tuple] = []
         self.fail_audit = fail_audit
 
+    def has_pack_rows(self, pack_id):  # noqa: ARG002
+        return False
+
     def get_node_doc(self, space, node_id):
         return self.rows.get((space, node_id))
 
@@ -75,6 +78,9 @@ class _Vec:
 
     def __init__(self):
         self.writes: list[list[str]] = []
+
+    def has_pack_rows(self, pack_id):  # noqa: ARG002
+        return False
 
     def get_by_id(self, node_id):  # noqa: ARG002
         return None

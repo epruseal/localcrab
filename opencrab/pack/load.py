@@ -1,7 +1,7 @@
 """팩 적재 계층 — `{nodes,edges,chunks}.jsonl` 을 4스토어(graph/doc/sql/vector)에 반영.
 
 생산자(`opencrab.pack.build`)와 소비자(여기)가 서로 다른 리포에 있던 동안 아무도 둘을
-대조하지 않았고, 그래서 노드 커스텀 필드 91만 건이 파일에는 있는데 라이브에는 없는 상태로
+대조하지 않았고, 그래서 많은 노드 커스텀 필드가 파일에는 있는데 라이브에는 없는 상태로
 방치됐다 — 생산자는 props 를 노드 최상위에 펼쳤고 소비자는 중첩 `properties` 만 읽었다.
 어느 게이트도 잡지 못했다. 계약(`schema`)·생산자(`build`)·정규화(`normalize`)·소비자(여기)를
 한 패키지에 모아 빌드에서 적재까지 한 스위트로 왕복 검증할 수 있게 하는 것이 이 이관이다.
@@ -378,7 +378,7 @@ def _json_str_eq(dialect: SqlDialect, col: str, key: str, param: str) -> str:
 
     바닥 `json_extract`/`->>` 등가는 타입을 안 가린다(JSON 정수·불리언·복합값도
     텍스트로 변환돼 매치될 수 있다). `pack_id`/`source` 는 실측상 전량 문자열이라
-    (129팩 대사, v6 검수 — 갈리는 사례 0건) 문자열 전용으로 좁혀도 행 집합이
+    (전 팩 대사, v6 검수에서 갈리는 사례가 없었다) 문자열 전용으로 좁혀도 행 집합이
     바뀌지 않는다. sqlite `json_type=... AND json_extract=...` / PG
     `jsonb_typeof=... AND ->>=...` — 두 형 모두 "이 키가 JSON 문자열이고 그 값이
     param 과 같다"만 참으로 본다. 비문자열 `pack_id`(정의된 비지원, docstring)는
@@ -1073,7 +1073,7 @@ def pack_live_counts(pack_name: str, graph, docs, vec) -> dict[str, int | None]:
     있었다(2026-08-11 이관 정리에서 통합).
 
     **엣지축은 2026-07-30 에 추가됐다.** 노드·문서·벡터만 대사하던 동안 by-pack 대비
-    미적재 엣지 187,069건(15팩)이 전 팩 "정상" 판정을 통과했다. 축을 하나 빼면 그 축의
+    미적재 엣지가 여러 팩에 있었는데 전 팩이 "정상" 판정을 통과했다. 축을 하나 빼면 그 축의
     결손은 영영 안 보인다.
 
     결손의 **원인**(grammar 공간쌍 미정의 등)은 판정하지 않는다 — 숫자만 낸다.
@@ -3156,7 +3156,7 @@ def load_nodes_incremental(
     `ValueError: too many values to unpack (expected 6)`로 즉시 실패한다 —
     조용한 오염보다 시끄러운 실패가 낫다는 `load_chunks_incremental`(#332)과
     같은 설계 철학이다. 이 저장소 안 호출부(시험 전용, 프로덕션 호출 0건)는
-    전부 갱신했다. 저장소 밖 소비자(`opencrab-dump`)는 별도 업그레이드가
+    전부 갱신했다. 저장소 밖 소비자는 별도 업그레이드가
     필요하다 — 이 소비자는 #332의 청크 축 확장에도 이미 같은 방식으로
     맞춰 갱신한 전례가 있다.
 
@@ -3527,7 +3527,7 @@ def load_nodes_incremental(
             # needs the CAS digest — a property-only change included, not
             # only a type change. Passing it only for type changes made
             # every property drift fail with ``node identity conflict``
-            # (2026-09-02, 10,134 nodes on one pack). A store without
+            # (2026-09-02, measured on one pack). A store without
             # ``get_node_digest`` keeps the legacy upsert path.
             expected_current_digest = None
             if live is not None:
@@ -3768,7 +3768,7 @@ def load_edges(
 
     skip·err 사유를 (종류, 원라벨, from_space, to_space)로 집계해 **호출부와 무관하게** 요약을
     출력한다 — 사유가 log.debug 뿐이라 미적재 엣지가 카운트만 남고 원인이 증발하던 것을 막는다
-    (2026-07-30: 라이브 실손실 131,072건이 사유 불명으로 누적돼 있었다).
+    (2026-07-30: 라이브 실손실이 사유 불명으로 누적돼 있었다).
     집계·출력을 함수 안에 두는 이유: 호출부에 맡기면 형제 호출부(reload_nodes_only·
     load_packs_into_kure)가 빠진다 — 실제로 처음엔 그렇게 만들었다가 지적받았다.
     reasons를 넘기면 집계 Counter를 그대로 돌려받는다(호출부 추가 가공용).
@@ -3824,8 +3824,8 @@ def load_edges(
             props.update({k: str(v) if not isinstance(v, (str, int, float, bool)) else v
                           for k, v in row["properties"].items()})
         # pack_id는 row properties 병합 "후" 강제 — 덤프에 내장된 원본 pack_id가
-        # 덮어쓰는 버그 방지 (2026-07-05 openclaw: 엣지 216,711건이
-        # 'openclaw-conversations-local'로 오염됐던 사례; 원본은 origin_pack_id로 보존)
+        # 덮어쓰는 버그 방지 (2026-07-05: 한 팩의 엣지가
+        # 다른 로컬 팩의 id로 오염됐던 사례; 원본은 origin_pack_id로 보존)
         if props.get("pack_id") and props["pack_id"] != pack_name:
             props["origin_pack_id"] = props["pack_id"]
         apply_pack_tag(props, pack_name)   # 폐기 별칭도 함께 정리한다(#171)

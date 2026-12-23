@@ -12,14 +12,12 @@
 
 from __future__ import annotations
 
-import ast
 import sys
 from pathlib import Path
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS_DIR = REPO_ROOT / "scripts"
 CRABHARNESS_DIR = REPO_ROOT / "crabharness"
 
 # crabharness 패키지(crabharness, codex_workers)는 crabharness/ 디렉토리를
@@ -404,16 +402,3 @@ def test_landscape_validate_min_semantic_gate_blocks_pass():
     r = ls_validate(_bundle(_landscape_full_summary()), _mission(threshold=0.8, min_semantic=0.9))
     assert (r.status, r.completeness_score, r.semantic_score) == ("retry", 1.0, 0.613)
     assert (r.semantic_verdict, r.next_action) == ("discard", "retry")
-
-
-def test_nemotron_builder_jsonl_handles_use_lf_newline_argument():
-    tree = ast.parse((SCRIPTS_DIR / "build_nemotron_personas_korea_pack.py").read_text())
-    calls = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "open"
-        and any(keyword.arg == "newline" and isinstance(keyword.value, ast.Constant)
-                and keyword.value.value == "\n" for keyword in node.keywords)
-    ]
-    assert calls

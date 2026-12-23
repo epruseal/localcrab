@@ -19,6 +19,7 @@
 13. [엣지 팩 색인과 옛 코드로 되돌리기](#13-엣지-팩-색인과-옛-코드로-되돌리기)
 14. [1.4.0에서 2.0.0으로 올리기](#14-140에서-200으로-올리기)
 15. [원문 변경 기록과 옛 코드로 되돌리기](#15-원문-변경-기록과-옛-코드로-되돌리기)
+16. [문서 팩 색인](#16-문서-팩-색인)
 
 ## 1. 버전 규칙
 
@@ -87,6 +88,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 엣지 팩 색인과 옛 코드로 되돌리기 | SQLite 그래프 저장소의 선택 색인 하나. 명령 없이 첫 그래프 쓰기가 만든다 | 13 |
 | 1.4.0에서 2.0.0 | 코드와 설정값. 남은 배치는 그대로 | 14 |
 | 원문 변경 기록과 옛 코드로 되돌리기 | SQLite 문서 저장소의 표 하나와 트리거 셋. 명령 없이 첫 원문 저장이 만든다 | 15 |
+| 문서 팩 색인 | 문서 저장소의 선택 색인 셋. 새 팩을 만드는 호출의 시간을 줄인다 | 16 |
 
 모든 절차는 이 틀을 따른다. 틀에 없는 항목은 각 절에서 따로 적는다.
 
@@ -537,6 +539,26 @@ opencrab status
 - 검증: 두 버전 출력이 모두 2.0.0이다. `opencrab status`가 모든 저장소 `OK`를 낸다. 읽기 검증 도구가 `RESULT: PASS`를 낸다.
 - 롤백: 서비스를 멈추고 이전 커밋으로 되돌린 뒤 다시 설치한다. 데이터는 바뀌지 않으므로 데이터 롤백은 없다.
 
+### REST 호출자가 확인할 것
+
+예전에 200이던 요청 가운데 아래 요청은 이제 실패로 답한다. 저장된 쓰기의 응답은 그대로다. 상태 코드의 전체 표는 [ARCHITECTURE 15절](./ARCHITECTURE.md#15-rest-쓰기의-상태-코드-927-948-952), 입력 규칙은 [ARCHITECTURE 16절](./ARCHITECTURE.md#16-rest-요청-본문의-입력-오류-644-678)에 있다.
+
+| 요청 | 이제 받는 답 | 호출자가 할 일 |
+|---|---|---|
+| 모델에 없는 필드가 있다 | 422. `loc`이 필드 이름을 담는다 | 그 필드를 뺀다. 예전에는 조용히 버렸으므로 결과는 같다 |
+| 본문의 키나 값에 고립 서러게이트가 있다 | 422. 예전에는 자리에 따라 저장되거나 500이었다 | 짝이 없는 서러게이트를 빼거나 U+FFFD로 바꾼다 |
+| `POST /api/ingest`의 `metadata`에 `NaN`이나 `Infinity`가 있다 | 422 | 그 값을 빼거나 `null`이나 문자열로 바꾼다 |
+| 그래프가 노드나 엣지 쓰기를, 또는 어느 저장소도 원문을 확인하지 않았다 | 409, 500이나 503. `detail`은 `error`와 `stores`가 있는 객체다 | 2xx만 저장으로 본다. `stores`를 읽던 코드는 실패일 때 `detail.stores`를 읽는다 |
+
+아래 두 거부는 예전에도 저장하지 않았고 이제 상태 코드와 본문이 다르다.
+
+| 거부 | 1.4.0의 답 | 이제 받는 답 |
+|---|---|---|
+| 삭제 대기이거나 쓰는 동안 새 세대로 바뀐 팩의 쓰기 | 200과 영수증. 저장소 상태만 실패를 알렸다. 기본 팩이 삭제 대기인 원문은 500 | 409. `detail`은 `error`와 `stores`가 있는 객체다 |
+| 소유자를 읽을 수 없는 id의 쓰기 | 422. `detail`은 문자열이다 | 503. `detail`은 `error`와 `stores`가 있는 객체다 |
+
+첫째 거부를 200으로 받던 호출자는 그 쓰기가 저장되지 않았으므로 다시 보낸다. 둘째 거부의 `detail`을 문자열로 읽던 호출자는 `detail.error`를 읽는다.
+
 ## 15. 원문 변경 기록과 옛 코드로 되돌리기
 
 문서 저장소의 표 `doc_source_changes`와 트리거 셋은 저장이 끼어도 다음 검색이 원문 FTS 행 지도를 전부 다시 만들지 않게 한다(#955). 동작은 [원문 FTS 문서 3절](issue-814-fts-scope-stats.md#3-흐름-opencrabstores_source_fts_rankpy)에 있다. 이관 명령은 없다. 기록이 없는 SQLite 저장소에 처음으로 원문을 저장하는 호출이 그 쓰기 트랜잭션 안에서 만든다. 옛 행을 채우지 않으므로 만드는 시간은 저장소 크기와 무관하다. 저장소를 열거나 읽기만 하는 명령은 만들지 않는다. 기록이 없어도 검색 결과는 같고 느릴 뿐이다. PostgreSQL 저장소는 바뀌지 않는다.
@@ -582,3 +604,33 @@ COMMIT;
 ```sql
 SELECT count(*) FROM sqlite_master WHERE name LIKE 'doc_source_changes%';
 ```
+
+## 16. 문서 팩 색인
+
+새 팩을 만드는 호출은 요청한 id의 내용이 어느 저장소에도 남지 않았는지 먼저 확인한다(#920). 노드 문서와 원문의 표에는 팩 태그 색인이 기본으로 없어서, 이 확인은 새 id마다 두 표를 끝까지 읽는다. 시간은 행 수에 비례한다. 기존 팩에 대한 적재, 읽기와 삭제에는 이 확인이 없다.
+
+남은 내용이 있으면 서버 기록에 `has rows with this tag` 경고가 남고, 어느 저장소인지 적혀 있다. 벡터 표이면 지금 설정한 표만이 아니라 같은 데이터베이스의 옛 컬렉션 표도 본다. 옛 표를 더 쓰지 않으면 백업한 뒤 `DROP TABLE`로 지운다.
+
+큰 저장소에서 새 팩을 자주 만들면 아래 색인을 만든다. 만들지 않아도 결과는 같다.
+
+SQLite(다섯 파일이면 `doc_store.db`, 단일 파일이면 그 파일):
+
+```sql
+CREATE INDEX IF NOT EXISTS idx_doc_nodes_pack ON doc_nodes(json_extract(properties, '$.pack_id'));
+CREATE INDEX IF NOT EXISTS idx_doc_sources_pack ON doc_sources(json_extract(metadata, '$.pack_id'));
+CREATE INDEX IF NOT EXISTS idx_doc_sources_source ON doc_sources(json_extract(metadata, '$.source'));
+```
+
+- 시점과 백업: 서비스를 멈추고 [백업](./live-backup.md)을 만든 뒤 실행한다. 색인을 만드는 동안 다른 쓰기는 기다린다. `schema_version`이 바뀌므로 다음 적재가 [13절](#13-엣지-팩-색인과-옛-코드로-되돌리기)의 FTS 인증 비용을 한 번 치른다.
+- 손상 JSON 행이 있으면 `malformed JSON`으로 실패하고 색인은 생기지 않는다. 그 행을 고치거나 지운 뒤 다시 만든다. 색인이 생긴 뒤에는 SQLite가 그런 행의 삽입과 수정을 거부한다. 그래서 스키마 정의에 넣지 않았다. 넣으면 손상 행 하나가 문서 저장소 전체를 열지 못하게 한다.
+- 롤백: `DROP INDEX IF EXISTS`로 세 색인을 지운다.
+
+PostgreSQL에서는 식만 다르다. 문서 저장소의 스키마에서 실행한다. `CONCURRENTLY`를 쓰면 쓰기를 막지 않는다.
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_nodes_pack ON doc_nodes ((properties->>'pack_id'));
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_sources_pack ON doc_sources ((metadata->>'pack_id'));
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_sources_source ON doc_sources ((metadata->>'source'));
+```
+
+검증: `pytest tests/test_issue920_leftover_pack_id.py -k documented_indexes`가 위 SQLite 문장을 실행하고 확인 조회가 표를 끝까지 읽지 않는지 본다.
