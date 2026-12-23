@@ -89,7 +89,7 @@ logger = logging.getLogger(__name__)
                 },
                 "auto_pack": {
                     "type": "boolean",
-                    "description": "Pick the most relevant pack from the local registry (deterministic).",
+                    "description": "Search only the one pack that best fits the question. A wrong choice hides the answers in all other packs.",
                     "default": False,
                 },
                 "include_unpackaged": {
