@@ -102,11 +102,12 @@ class RequirementCount:
 
 
 def _stored_node(row: Any) -> End | None:
-    """The node that the loader stores for a row, or None when it refuses the row."""
+    """The node that the loader stores for a row, or None when it refuses the row.
+
+    The loader also refuses the id of a revision node. ``is_own_row`` leaves it out of every count.
+    """
     try:
         space, node_type, node_id, props = transform_node("pack", row)
-        if node_id.startswith(RESERVED_PREFIXES):
-            return None
         # The two pure checks of the write. The first one also adds the owner that a type can require.
         props = validate_node_input(props, space=space, node_type=node_type, principal=_LOADER, pack_id="pack", origin="server")
         prepare_node(node_type, node_id, props, space)

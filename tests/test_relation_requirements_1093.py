@@ -405,8 +405,8 @@ def test_the_rows_of_the_store_itself_do_not_count_toward_the_maximum(two_source
         _support(env, evidence, "vrev:2")
     declare("Evidence", {"relation": "supports", "direction": "out", "space": "claim", "max": 1, "severity": "reject"})
     declare("Claim")
-    _support(env, "ev-3", "vrev:2")
     _support(env, "ev-3")
+    _support(env, "ev-3", "vrev:2")
     _add(env, "c2", "claim", "Claim", statement="c2")
     with pytest.raises(RelationLimitError, match="node 'ev-3' has 1 already"):
         _support(env, "ev-3", "c2")
