@@ -437,6 +437,12 @@ def reject_single_root_under(path: str | os.PathLike[str]) -> None:
             directory = parent
 
 
+def reject_root_of(db_path: str) -> None:
+    """DB 파일이 단일 root 안에 있으면 거부한다. 링크를 풀기 전과 뒤의 폴더를 모두 본다."""
+    for directory in dict.fromkeys((os.path.dirname(os.path.abspath(db_path)), os.path.dirname(os.path.realpath(db_path)))):
+        reject_single_root(directory)
+
+
 def reject_unmanaged_single_file(db_path: str, *, allow_single_root: bool = False) -> None:
     """공유 연결 없이 단일 파일 스키마를 열지 않는다.
 
@@ -463,10 +469,7 @@ def reject_unmanaged_single_file(db_path: str, *, allow_single_root: bool = Fals
     if db_path == ":memory:":
         return
     if not allow_single_root:
-        for directory in dict.fromkeys(
-            (os.path.dirname(os.path.abspath(db_path)), os.path.dirname(os.path.realpath(db_path)))
-        ):
-            reject_single_root(directory)
+        reject_root_of(db_path)
     path = Path(db_path)
     if not path.is_file():
         return
