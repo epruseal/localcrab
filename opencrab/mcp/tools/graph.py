@@ -918,7 +918,10 @@ def ontology_list_edges(
         rows = graph.export_edges_scoped(effective, limit=limit + 1)
         edges, decode_errors = _drop_decode_errors(rows[:limit])
         hidden = ("source_props", "target_props", "rel_props")
-        edges = [{k: public_properties(v or {}) if k in hidden else v for k, v in e.items()} for e in edges]
+        edges = [
+            {k: public_properties(v or {}, edge=k == "rel_props") if k in hidden else v for k, v in e.items()}
+            for e in edges
+        ]
         response: dict[str, Any] = {
             "edges": edges, "total": len(edges), "pack_id_filter": pack_id, **choice,
         }

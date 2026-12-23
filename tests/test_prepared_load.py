@@ -186,6 +186,17 @@ def test_a_prepared_load_stores_the_same_and_embeds_nothing_under_the_lock(world
         assert loads.texts == []
 
 
+def test_a_full_load_accepts_the_zero_degree_of_an_earlier_load(world):
+    """전에 적재한 행에는 생산자가 주지 않은 ``degree`` 0이 있다. 같은 파일의 전량 적재는 그 행을 받는다(#1155)."""
+    loads = world()
+    rows = [_node("a"), _node("b"), _node("c")]
+    loads([{**row, "degree": 0} for row in rows], [], prepared=False, incremental=False)
+    before = loads.rows()
+    rows[2] = _node("c", label="바뀐 이름")  # 다른 까닭으로 다른 노드는 전처럼 거부한다.
+    assert loads(rows, [], prepared=True, incremental=False)[0] == (2, 0, 1)
+    assert loads.rows() == before and loads.held == []
+
+
 def test_a_load_that_is_not_prepared_embeds_under_the_lock(world):
     """앞 시험의 대조군. 잠금을 보는 도우미가 실제로 잠금을 본다."""
     loads = world()

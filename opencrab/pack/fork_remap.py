@@ -139,6 +139,12 @@ def remap_id(old: str, salt: str) -> str:
 # #470, #488: suffix of the TextUnit id that stores text rejected because the
 # client's own id already names a LogEntry or another text (a TextUnit).
 TEXT_ID_SUFFIX = "#text"
+# The evidence node types at a source id that can have such a TextUnit. A LogEntry is the
+# Codex session record. A TextUnit is an earlier text of the same source, for example the
+# first text of a Claude session.
+DERIVABLE_SOURCE_TYPES = ("LogEntry", "TextUnit")
+# #483: length of the text digest in the id of slot 2.
+TEXT_DIGEST_CHARS = 16
 
 # Trailing run of fork salts. A fork appends one salt per generation.
 _FORK_SALTS_TAIL = re.compile(
@@ -170,6 +176,24 @@ def derive_text_id(source_id: str, digest: str | None = None) -> str | None:
     if len(base) > SOURCE_NODE_ID_BUDGET or len(derived) > NODE_ID_COLUMN_LIMIT:
         return None
     return derived
+
+
+_TEXT_ID = re.compile(
+    "(.+)" + re.escape(TEXT_ID_SUFFIX) + "(?:-[0-9a-f]{" + str(TEXT_DIGEST_CHARS) + "})?"
+    + _FORK_SALTS_TAIL.pattern, re.DOTALL,
+)
+
+
+def text_id_source(node_id: str) -> str | None:
+    """Return the ``source_id`` for which ``derive_text_id`` makes ``node_id``, or None for another id (#1152).
+
+    A caller can choose an id of this form for an unrelated node. A derived TextUnit
+    also has the ``source_id`` property, so compare that property too.
+    """
+    found = _TEXT_ID.match(node_id)
+    if found is None:
+        return None
+    return found[1] + _FORK_SALTS_TAIL.search(node_id)[0]
 
 
 def build_mapping(

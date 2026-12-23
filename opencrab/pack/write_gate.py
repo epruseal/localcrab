@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from opencrab.pack.fork_remap import OWNER_KEYS
 from opencrab.pack.ownership import PACK_STATUS_CREATING, PACK_STATUS_READY
+from opencrab.pack.schema import has_unknown_degree
 
 if TYPE_CHECKING:
     from opencrab.auth import Principal
@@ -162,13 +163,15 @@ def stamp(
     return out
 
 
-def public_properties(props: Mapping[str, Any]) -> dict[str, Any]:
-    """A copy of stored properties or metadata without the id of the owner.
+def public_properties(props: Mapping[str, Any], *, edge: bool = False) -> dict[str, Any]:
+    """A copy of stored properties or metadata without the id of the owner and an unknown ``degree``.
 
-    A read response does not carry it (#1068): ``content_pack_list`` tells ownership
-    as ``is_owner``.
+    A read response does not carry the owner (#1068): ``content_pack_list`` tells ownership
+    as ``is_owner``. A node with ``degree`` 0 can have edges, because the loader wrote 0
+    when the producer gave no value (#1155). The loader never wrote it to an edge.
     """
-    return {key: value for key, value in props.items() if key not in OWNER_KEYS}
+    hidden = {*OWNER_KEYS, "degree"} if not edge and has_unknown_degree(props) else OWNER_KEYS
+    return {key: value for key, value in props.items() if key not in hidden}
 
 
 def authorize(

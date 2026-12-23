@@ -22,6 +22,7 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from itertools import chain, zip_longest
@@ -41,6 +42,7 @@ from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
+from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, text_id_source
 from opencrab.pack.write_gate import public_properties
 from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT, ROW_DOCUMENT_ID
 from opencrab.stores._graph_protocol import GraphStoreExtended
@@ -394,6 +396,9 @@ def _ordered_unique(values: list[str | None], limit: int) -> list[str]:
 # 본문 접기".
 _FOLD_BODIES = "_fold_bodies"
 _FOLDED_MEMBERS = "_folded_members"
+# #1152: the session that a version of its text belongs to, and the versions a result folds.
+_FOLD_SESSION = "_fold_session"
+_FOLDED_VERSIONS = "_folded_versions"
 # #571: This constant sets how many hits of each lexical leg (BM25, FTS) the
 # query passes to _reserve_leg_tops as candidates. The contract is in
 # docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
@@ -595,39 +600,40 @@ def _tag_fold_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 @observed("fold")
 def _fold_identical_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Fold results with the same pack and the same set of stored bodies.
+    """Fold results of one pack that have the same stored bodies or are versions of one session.
 
     ``items`` is in final score order, so the first item of a group is its
-    representative. The other items of the group move, unchanged, to the
-    representative's ``_folded_members`` list. A group is not folded when
-    its representative's metadata already has ``folded_duplicates``, so a
-    caller-written value is never overwritten. Items without stored-body
-    keys stay as they are. The input dicts are not changed.
+    representative. An item with the same set of stored bodies moves,
+    unchanged, to the representative's ``_folded_members`` list. Another
+    version of the same session (#1152) moves to ``_folded_versions``. A
+    folded item represents no group, so its own session or bodies can still
+    take one place. A group is not folded when its representative's metadata
+    already has ``folded_duplicates``, so a caller-written value is never
+    overwritten. Items without a key stay as they are. The input dicts are
+    not changed.
     """
-    groups: dict[tuple[str | None, frozenset[str]], list[int]] = {}
-    keys: list[tuple[str | None, frozenset[str]] | None] = []
-    for index, item in enumerate(items):
-        bodies = item.get(_FOLD_BODIES)
-        key = (scope_pack_id(item), bodies) if bodies else None
-        keys.append(key)
-        if key is not None:
-            groups.setdefault(key, []).append(index)
-
     output: list[dict[str, Any]] = []
-    for index, item in enumerate(items):
-        key = keys[index]
-        group = groups.get(key) if key is not None else None
-        folds = (
-            group is not None
-            and len(group) > 1
-            and _FOLD_METADATA_KEY not in (items[group[0]].get("metadata") or {})
-        )
-        if not folds:
+    first: dict[tuple[str, Any], int] = {}  # The place of each group's representative in ``output``.
+    for item in items:
+        bodies = item.get(_FOLD_BODIES)
+        keys = [
+            key for key in (
+                ("session", item.get(_FOLD_SESSION)),
+                ("bodies", (scope_pack_id(item), bodies) if bodies else None),
+            ) if key[1] is not None
+        ]
+        home = next((
+            first[key] for key in keys
+            if key in first and _FOLD_METADATA_KEY not in (output[first[key]].get("metadata") or {})
+        ), None)
+        if home is None:
+            for key in keys:
+                first.setdefault(key, len(output))
             output.append(item)
-        elif index == group[0]:
-            representative = dict(item)
-            representative[_FOLDED_MEMBERS] = [items[i] for i in group[1:]]
-            output.append(representative)
+            continue
+        same = bool(bodies) and output[home].get(_FOLD_BODIES) == bodies
+        kind = _FOLDED_MEMBERS if same else _FOLDED_VERSIONS
+        output[home] = {**output[home], kind: [*output[home].get(kind, ()), item]}
     return output
 
 
@@ -654,7 +660,7 @@ def _reserve_leg_tops(
     """
     position: dict[str, int] = {}
     for index, item in enumerate(items):
-        for member in [item, *(item.get(_FOLDED_MEMBERS) or [])]:
+        for member in [item, *(item.get(_FOLDED_MEMBERS) or []), *(item.get(_FOLDED_VERSIONS) or [])]:
             node_id = member.get("node_id")
             if node_id and node_id not in position:
                 position[node_id] = index
@@ -1359,8 +1365,9 @@ class HybridQuery:
         QueryOutcome — ``.results`` (list[QueryResult], descending score) plus
         ``.warnings`` (list[str]). Acts like the old bare list[QueryResult] for
         iteration/len/indexing (see QueryOutcome docstring), so existing callers
-        that only care about results are unaffected. Results with the same
-        pack and the same stored bodies can be folded into one. The rules
+        that only care about results are unaffected. Results of one pack with the
+        same stored bodies, or with versions of one session's text, can be folded
+        into one. The rules
         and the exceptions are in docs/ARCHITECTURE.md, "질의 결과의 동일
         본문 접기". A later step can reorder the results to keep some BM25
         and FTS hits in the returned results. That step can also add a
@@ -1600,8 +1607,9 @@ class HybridQuery:
                         merged.append(item)
                 merged.sort(key=lambda x: x.get("score", 0.0), reverse=True)
 
-        # --- Stage 5: Fold results with identical stored bodies (#482) ---
+        # --- Stage 5: Fold identical stored bodies (#482) and versions of a session (#1152) ---
         # Contract: docs/ARCHITECTURE.md, "질의 결과의 동일 본문 접기".
+        self._tag_sessions(merged)
         merged = _fold_identical_bodies(merged)
 
         # --- Stage 6: Keep leg top hits in the returned window (#556, #571) ---
@@ -1709,10 +1717,16 @@ class HybridQuery:
             _claim_status.show_status(metadata, node_type, node_props)  # #1090
             members = item.get(_FOLDED_MEMBERS) or []
             member_results = [to_result(member) for member in members]
-            if members:
+            # #1152: the versions share most of their text, so only the ids are given.
+            versions = [
+                {"node_id": other["node_id"], "score": other.get("rerank_score") or other.get("score", 0.0)}
+                for other in item.get(_FOLDED_VERSIONS) or []
+            ]
+            if members or versions:
                 metadata[_FOLD_METADATA_KEY] = {
-                    "count": len(members),
+                    "count": len(members) + len(versions),
                     "members": [member.to_dict() for member in member_results],
+                    **({"versions": versions} if versions else {}),
                 }
             return QueryResult(
                 source=item.get("source", "hybrid"),
@@ -1725,7 +1739,7 @@ class HybridQuery:
                 # item dict. A reranked item has no single per-leg raw
                 # score, so this is None for use_rerank=True results.
                 raw_score=item.get("raw_score"),
-                folded_count=len(members),
+                folded_count=len(members) + len(versions),
                 provenance=dict(provenance) if isinstance(provenance, dict) else None,
                 provenance_invalidated=invalidated,
                 text_transformed=transformed,
@@ -1744,6 +1758,40 @@ class HybridQuery:
         if unread and self._graph.available:  # A closed store has its own line already.
             warnings.append(_leg_failure.revisions_unread(len(unread)))
         return QueryOutcome(results=results, warnings=warnings)
+
+    def _tag_sessions(self, items: list[dict[str, Any]]) -> None:
+        """Mark the results that hold versions of one session's text (#1152).
+
+        ``pack_ingest`` stores a later text of ``<id>`` under an id of ``derive_text_id``
+        and writes ``<id>`` to its ``source_id``. The id form finds the candidates. The node
+        in the pack of the result proves them, because a caller can choose such an id for
+        another node. A node that is not a proven version stands for its own id.
+        """
+        named = [
+            (item, node_id, pack_id, text_id_source(node_id)) for item in items
+            if isinstance(node_id := item.get("node_id"), str) and (pack_id := scope_pack_id(item))
+        ]
+        claims = Counter((pack_id, key) for _, node_id, pack_id, source in named for key in (node_id, source) if key)
+
+        def evidence_type(node_id: str, pack_id: str) -> tuple[str | None, dict[str, Any]]:
+            node = self._read_node(node_id, [pack_id]) or {}
+            return node.get("node_type") if node.get("space") == "evidence" else None, node
+
+        versions: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        sources: dict[tuple[str, str], dict[str, Any]] = {}
+        for item, node_id, pack_id, source in named:
+            if source is not None and max(claims[pack_id, source], claims[pack_id, node_id]) > 1:
+                node_type, node = evidence_type(node_id, pack_id)
+                if node_type == "TextUnit" and node.get("source_id") == source:
+                    versions.setdefault((pack_id, source), []).append(item)
+                    continue
+            sources[pack_id, node_id] = item
+        for key, group in versions.items():
+            if key in sources and evidence_type(key[1], key[0])[0] in DERIVABLE_SOURCE_TYPES:
+                group.append(sources[key])
+            if len(group) > 1:
+                for item in group:
+                    item[_FOLD_SESSION] = key
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
         """The stored properties of a node in ``pack_ids``, or None when no node can be read (#1068)."""

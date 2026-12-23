@@ -194,6 +194,20 @@ def test_a_text_whose_source_id_is_taken_embeds_only_the_id_that_it_gets(anchore
     assert got[:2] == ["s1", "s1#text"] and got[2].startswith("s1#text-")
 
 
+@pytest.mark.parametrize("log", [False, True])
+def test_a_stored_text_with_another_title_embeds_the_text_of_its_node(anchored, log):
+    """그 노드를 저장된 속성 그대로 다시 쓴다. 새 파생 id의 글을 임베딩하지 않는다(#1152)."""
+    nodes = [{"space": "evidence", "node_type": "LogEntry", "node_id": "s1", "properties": {"title": "log"}}] * log
+    for text in ("first", "second", "third"):
+        anchored.mcp("pack_ingest", pack_id=PACK, nodes=nodes, text=text, source_id="s1", title="t1")
+    for text in ("first", "second", "third"):
+        anchored.embedder.calls.clear()
+        out = anchored.mcp("pack_ingest", pack_id=PACK, nodes=nodes, text=text, source_id="s1", title="t2")
+        assert out["status"] == "ok" and out["added_nodes"] == len(nodes), out
+        anchored.embedder.assert_outside(1 + len(nodes))
+        assert anchored.embedder.calls[-1][0] == [_stored_text(anchored, out["evidence_node"])]
+
+
 def test_a_node_of_the_same_request_takes_the_source_id(anchored):
     log = {"space": "evidence", "node_type": "LogEntry", "node_id": "s1", "properties": {"title": "log"}}
     out = anchored.mcp("pack_ingest", pack_id=PACK, nodes=[log], text="a text", source_id="s1")

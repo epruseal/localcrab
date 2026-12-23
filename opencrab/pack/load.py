@@ -62,6 +62,7 @@ from typing import Any, NamedTuple
 from opencrab.common.graph_identity import (
     GraphMigrationConflict,
     GraphPropertyValidationError,
+    NodeIdentityConflict,
     prepare_node,
 )
 from opencrab.common.pack_tags import RETIRED_KEYS, strip_retired_keys
@@ -93,6 +94,7 @@ from opencrab.pack.ownership import assert_writable, get_pack, in_open_unit, rec
 from opencrab.pack.ownership import same_pack_source as _same_pack_source
 from opencrab.pack.ownership import source_owner as _source_owner
 from opencrab.pack.prepared_write import PackReplacedError, WritePlan, planned_node, prepared_write
+from opencrab.pack.schema import has_unknown_degree
 from opencrab.pack.write_gate import (
     IdentityUnverifiableError,
     IdentityWriteRejectedError,
@@ -3090,6 +3092,19 @@ def _iter_input(path):
     return iter_jsonl(path)
 
 
+def _node_with_zero_degree(write, props: dict):
+    """``write(props)``의 답. 저장된 행과 다르다고 거부되면 ``degree`` 0을 붙여 한 번 더 부른다(#1155).
+
+    적재기는 전에 생산자가 주지 않은 ``degree``를 0으로 적었다. 그것만 다른 노드는 같은 노드다. 전량 적재는 저장된
+    행을 읽지 않으므로 거부된 뒤에 안다."""
+    try:
+        return write(props)
+    except NodeIdentityConflict:
+        if "degree" in props:
+            raise
+        return write({**props, "degree": 0})
+
+
 def load_nodes(
     pack_name: str,
     nodes_file: Path,
@@ -3115,8 +3130,9 @@ def load_nodes(
             changed_types[str(given), node_type] += 1
 
         try:
-            res = builder.add_node(space, node_type, node_id, properties=props,
-                                     pack_id=pack_name, origin="server", **started)
+            res = _node_with_zero_degree(
+                lambda given, key=(space, node_type, node_id): builder.add_node(
+                    *key, properties=given, pack_id=pack_name, origin="server", **started), props)
             # **영수증을 본다.** `add_node`는 스토어 실패를 예외로 올리지 않고 반환
             # dict에 적는다. `load_write_failures()`가 비어 있을 때만
             # 저장된 것이다. 모르는 상태와 빠진 키도 실패다(#1023).
@@ -3376,6 +3392,9 @@ def _node_state(node_type, node_id, space, props, live, doc_node_spaces, doc_fps
     # 쪽에서만 빠진다(#378 관찰 유지).
     file_cmp = {k: v for k, v in cmp_props.items()
                 if k not in FILE_NODE_IGNORED_KEYS}
+    if "degree" not in file_cmp and has_unknown_degree(live[2]):
+        # #1155: 전에 적은 0은 파일이 바뀐 것이 아니다. 이것만으로 팩의 노드를 모두 다시 쓰지 않는다.
+        file_cmp["degree"] = live[2]["degree"]
     live_cmp = {k: v for k, v in live[2].items()
                 if k not in STORED_NODE_IGNORED_KEYS}
     # 싱크 완전성 표(#358 재리뷰, 리드 요청). `add_node`
@@ -4993,10 +5012,10 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
                 if (state.same and not state.doc_missing and not state.doc_stale
                         and not _vector_lost(vec_set, node_id)):
                     return ""
-        return planned_node(
+        return _node_with_zero_degree(lambda given: planned_node(
             graph, principal, pack_name,
-            {"space": space, "node_type": node_type, "node_id": node_id, "properties": props},
-            origin="server", replaces=stored is not None, docs=docs)[0]
+            {"space": space, "node_type": node_type, "node_id": node_id, "properties": given},
+            origin="server", replaces=stored is not None, docs=docs)[0], props)
 
     file_nodes: set[str] = set()
     for row in iter_jsonl(item.nodes_file) if item.nodes_file is not None else ():
