@@ -95,6 +95,7 @@ class DatesEnv:
         self.d = d
         self._files = 0
         self._pg = None
+        self._hybrid = None
         if layout in ("single", "five"):
             from tests.test_single_incremental_load import _Env
 
@@ -134,7 +135,11 @@ class DatesEnv:
                                      builder=OntologyBuilder(pg.graph, pg.docs, pg.sql, vec=pg.vec))
 
     def close(self) -> None:
-        self._base.close()
+        """재빌드 스레드를 먼저 멈춘다. 남겨 두면 닫은 저장소에 다시 접속해 연결을 쥐고 있는다."""
+        stopped = self._hybrid is None or self._hybrid.stop_bm25_worker(timeout=10)
+        left = self._base.close()
+        assert stopped, "BM25 재빌드 스레드가 멈추지 않았다"
+        assert not left, f"닫히지 않은 PostgreSQL 연결 {left}개"
 
     @property
     def atomic(self) -> bool:
@@ -160,9 +165,11 @@ class DatesEnv:
     def source(self, key: str, body: str = "source text", *, pack: str = PACK, **kw: Any) -> dict[str, Any]:
         from opencrab.ontology.query import HybridQuery
 
+        if self._hybrid is None:
+            self._hybrid = HybridQuery(self.vec, self.graph, doc_store=self.docs)
         with principal_scope(self.principal):
-            return write_source(self.sql, HybridQuery(self.vec, self.graph, doc_store=self.docs), self.docs,
-                                self.vec, graph=self.graph, text=body, source_id=key, pack_id=pack, **kw)
+            return write_source(self.sql, self._hybrid, self.docs, self.vec, graph=self.graph, text=body,
+                                source_id=key, pack_id=pack, **kw)
 
     def raw(self, operation: Any, *, pack: str = PACK) -> None:
         raw_write(self.sql, operation, pack)

@@ -775,7 +775,7 @@ def pgv(tmp_path, monkeypatch):
         age(e.sql)
         yield e
     finally:
-        e.close()
+        assert e.close() == 0
 
 
 @pytest.fixture(params=["venv", "pgv"])
@@ -1011,6 +1011,7 @@ def test_delete_and_writes_to_the_other_pack_finish(pgv):
     docs = PgDocStore(pgv.engine, schema=pgv.schema, pg_uow=uow)
     vec = PgVectorStore(pgv.engine, embed, dim=DIM, collection_name=VEC, pg_uow=uow)
     builder = OntologyBuilder(graph, docs, sql, vec=vec)
+    hybrid = HybridQuery(vec, graph, doc_store=docs)
     with principal_scope(pgv.principal):
         for key in ("o1", "o2"):
             builder.add_node("resource", "Document", key, {"title": key}, pack_id=OTHER)
@@ -1021,8 +1022,7 @@ def test_delete_and_writes_to_the_other_pack_finish(pgv):
                 key = f"w{i}"
                 assert builder.add_node("resource", "Document", key, {"title": key}, pack_id=OTHER)[
                     "stores"]["graph"] == "ok"
-                write_source(sql, HybridQuery(vec, graph, doc_store=docs), docs, vec, graph=graph, text="body",
-                             source_id=f"s{i}", pack_id=OTHER)
+                write_source(sql, hybrid, docs, vec, graph=graph, text="body", source_id=f"s{i}", pack_id=OTHER)
 
     def delete():
         with principal_scope(pgv.principal):
@@ -1034,9 +1034,12 @@ def test_delete_and_writes_to_the_other_pack_finish(pgv):
                 pack_load.delete_pack(pack, graph, docs, vec, sql=sql)
                 assert get_pack(sql, pack) is None
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        for job in [pool.submit(write), pool.submit(delete)]:
-            job.result(timeout=90)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for job in [pool.submit(write), pool.submit(delete)]:
+                job.result(timeout=90)
+    finally:
+        assert hybrid.stop_bm25_worker(timeout=10)
     assert moved(pgv.sql) == {OTHER: IN}
 
 
@@ -1114,7 +1117,7 @@ def test_old_postgresql_table_gains_the_column():
             sql = SQLStore(e.url, engine=e.engine)
             assert get_pack(sql, PACK) == {**before, "ingested_at": None}
     finally:
-        e.close()
+        assert e.close() == 0
 
 
 def _reopen_an_old_single_file(e):
