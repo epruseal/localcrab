@@ -283,6 +283,11 @@ class _SqlDocStoreBase(abc.ABC):
     @abc.abstractmethod
     def _exec_write_many(self, statements: list[tuple[str, dict[str, Any]]]) -> list[int]: ...
 
+    def _exec_audit_write(self, sql: str, params: dict[str, Any]) -> int:
+        """Write one ``audit_log`` row. It is not pack content, and a read request writes one
+        too. A store that limits who writes content (#947) overrides this."""
+        return self._exec_write(sql, params)
+
     def _exec_node_write(self, sql: str, params: dict[str, Any], space: str, node_id: str) -> int:
         """Write one ``doc_nodes`` row and return the rowcount.
 
@@ -1100,7 +1105,7 @@ class _SqlDocStoreBase(abc.ABC):
             ["event_id", "event_type", "subject_id", "details", "timestamp"],
             json_columns=["details"],
         )
-        self._exec_write(
+        self._exec_audit_write(
             sql,
             {
                 "event_id": event_id,

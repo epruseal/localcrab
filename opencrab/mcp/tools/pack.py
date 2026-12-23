@@ -21,7 +21,7 @@ from typing import Any
 from opencrab.common.graph_identity import GraphReadCapabilityUnavailable, NodeIdentityConflict
 from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.common.text import slugify
-from opencrab.observability.error_origin import receipt_text
+from opencrab.observability.error_origin import receipt_text, type_or_action
 from opencrab.pack.fork_remap import derive_text_id
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
@@ -304,13 +304,13 @@ def _store_text_under_derived_id(
         return "conflict", False
     except ValueError as exc:
         node_errors.append(f"{source_id} (evidence/TextUnit): {client_error_text('_ingest_into_pack', exc)}")
-        stores["evidence_node"] = f"error: {type(exc).__name__}"
+        stores["evidence_node"] = f"error: {type_or_action(exc)}"
         return "rejected", False
     except Exception as exc:  # noqa: BLE001 -- per-item report, as the text branch does
         node_errors.append(
             f"{source_id} (evidence/TextUnit): {safe_tool_error('_ingest_into_pack', exc)}"
         )
-        stores["evidence_node"] = f"error: {type(exc).__name__}"
+        stores["evidence_node"] = f"error: {type_or_action(exc)}"
         return "rejected", False
     result_stores = result.get("stores") if isinstance(result, dict) else None
     billable = store_write_succeeded(result_stores or {}, "graph")
@@ -813,7 +813,7 @@ def _ingest_into_pack(
                 # here (not imported) since this is the only pack.py site
                 # writing a `stores[...]` marker from a caught exception
                 # rather than from a builder.add_node/add_edge return value.
-                stores["evidence_node"] = f"error: {type(exc).__name__}"
+                stores["evidence_node"] = f"error: {type_or_action(exc)}"
             text_ingested = not text_rejected
         else:
             # Legacy path: through the write_source chokepoint (#148/#74),
@@ -1776,7 +1776,7 @@ def _load_reserved_pack(
         )
         error = _pack_error(
             ctx, slug, subject_id,
-            f"the content load of pack '{slug}' stopped ({type(exc).__name__}).",
+            f"the content load of pack '{slug}' stopped ({type_or_action(exc)}).",
         )
         # Another actor can have moved the row. Then the same request does not continue it.
         if error["registry_status"] == PACK_STATUS_CREATING:
@@ -2032,7 +2032,7 @@ def pack_create(
             "pack_create: begin_pack_creation failed for pack_id=%s: %s",
             slug, exc, exc_info=True,
         )
-        return {"error": f"pack registration failed ({type(exc).__name__})"}
+        return {"error": f"pack registration failed ({type_or_action(exc)})"}
 
     error, ingest_result, anchor_optional_failures = _load_reserved_pack(
         ctx, slug, subject_id, title, description,
@@ -2528,7 +2528,7 @@ def _create_and_ingest(
         logger.error(
             "pack_ingest: reserving pack_id=%s raised: %s", pack_id, exc, exc_info=True,
         )
-        return {"error": f"pack registration failed ({type(exc).__name__})"}
+        return {"error": f"pack registration failed ({type_or_action(exc)})"}
     if not reserved:
         return not_found
 

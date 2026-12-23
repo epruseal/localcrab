@@ -152,6 +152,7 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 - REST `/api/query`는 같은 인자 다섯을 요청 본문의 선택 필드로, CLI `query`는 `--valid-at`,
   `--known-at`, `--known-seq`, `--epoch`, `--valid-window`로 받는다(시간 인자는 #868). 세 입구는
   같은 해석 함수를 불러 같은 좌표에서 같은 판본을 고른다. 오류는 같은 이름이다. REST는 400 응답의 `detail`에 싣는다.
+  `read_scope_changed`만 503이다. 질의가 도는 동안 읽을 수 있는 팩이 거듭 빠졌다는 뜻이고, 다시 보내면 된다(#826).
   CLI는 종료 코드 1로 끝난다. `--json-envelope`나 `--json-output`을 주면 오류를 표준 출력
   JSON으로 내고, 주지 않으면 오류 이름과 설명을 한 줄로 낸다. `--known-seq`가 정수가
   아니어도 사용법 오류가 아니라 `invalid_known_seq`다.
@@ -183,6 +184,8 @@ by-pack 적재기)는 모두 `opencrab.versions.entry`를 거쳐 하나의 쓰�
   `{id, built_at}`, `built_at`은 오프셋을 적은 일시), `sources`, `items`다. 모든 줄의 `build`가 같아야
   한다. 팩마다 마지막 적재 빌드를 기록하고 그보다 옛 빌드(같은 시각의 다른 빌드 포함)는
   `version_build_stale`로 거부한다(W-T05b). 기록 대조와 갱신은 각 줄의 쓰기 트랜잭션 안에서 한다.
+  모든 줄은 호출이 시작할 때의 팩 세대에만 쓴다. 도중에 팩이 지워지고 다시 만들어지면 그 줄에서
+  `pack_write_rejected`로 멈춘다(#1001). PostgreSQL에서 그 줄을 임베딩하는 동안 바뀌면 `not_found`다.
   첫 거부에서 멈추고 앞 줄의 확정은 남는다. 보고의 `version_ids`는 쓴 판본과 `unchanged` 판본의 id
   전부이고, 외부 오케스트레이터가 `incremental_finalize(version_input=...)`에 넘긴다.
   `--fill-expected`는 원자료를 권위로 삼는 전량 재적재용이다. `expected`가 없는 `record` 항목만 채우고
