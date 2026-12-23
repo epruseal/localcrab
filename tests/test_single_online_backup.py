@@ -610,7 +610,7 @@ def _assert_status(output: str) -> None:
 
 
 def test_lookup_and_status_reject_failure_controls():
-    good = {"ids": ["prep-1"], "node": {"found": True, "node": {"id": "prep-1", "pack_id": "pack"}}}
+    good = {"ids": ["prep-1"], "node": {"found": True, "properties": {"id": "prep-1", "pack_id": "pack"}}}
     _assert_lookup(good, "pack")
     with pytest.raises(AssertionError):
         _assert_lookup({**good, "node": {"found": False}}, "pack")

@@ -206,7 +206,8 @@ def test_member_keeps_every_field_it_had_unfolded(rerank):
     # Same stored body, different BM25-joined text and different raw scores.
     legs = dict(
         vector=[_vec("a", "S", 0.9, doc="RED"), _vec("b", "S", 0.6, doc="BLUE")],
-        bm25=[_bm("a", "DETAIL_RED", 5.0), _bm("b", "DETAIL_BLUE", 3.0)],
+        bm25=[{**_bm("a", "a DETAIL_RED", 5.0), "properties": {"text": "DETAIL_RED"}},
+              {**_bm("b", "b DETAIL_BLUE", 3.0), "properties": {"text": "DETAIL_BLUE"}}],
     )
     folded = _run(_hq_with_legs(**legs), rerank)
     unfolded = _run(_hq_with_legs(**legs), rerank, fold=False)
@@ -220,8 +221,8 @@ def test_member_keeps_every_field_it_had_unfolded(rerank):
     member = block["members"][0]
     assert member["metadata"]["doc"] == "BLUE"
     if rerank:
-        # The reranker joins the BM25 text onto the vector body.
-        assert "DETAIL_BLUE" in member["text"]
+        # The text of the node follows the vector body (#1068).
+        assert member["text"] == "S\nDETAIL_BLUE"
     else:
         # The flat merge keeps the first occurrence's text (pre-existing rule).
         assert member["raw_score"] is not None

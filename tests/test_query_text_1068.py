@@ -279,7 +279,7 @@ def test_no_read_response_carries_the_id_of_another_user(env):
         _source(env, f"src:{i}", "zz-near 신고 기한 원문", f"ev:{i}")
     # The stores hold the id in every place that a response reads.
     assert env.graph.get_node_by_id_scoped("lever:a", [PACK])["owner_id"] == env.user_id
-    assert env.graph.export_edges_scoped([PACK])[0]["rel_props"]["owner_id"] == env.user_id
+    assert env.graph.export_edges_scoped([PACK], limit=5)[0]["rel_props"]["owner_id"] == env.user_id
     assert env.docs.get_source("src:0")["metadata"]["user_id"] == env.user_id
 
     answers = {name: _ask(env, **legs) for name, legs in LEGS.items()}
@@ -329,12 +329,13 @@ def test_get_node_carries_the_properties_once(env):
 
 def test_a_query_that_names_no_pack_gets_the_size_of_the_scope(env):
     _node(env, "lever:a", LEVER)
-    whole = {"pack_ids": None, "pack_count": 1, "scope": "all_readable",
+    # The reader has a default pack too.
+    whole = {"pack_ids": None, "pack_count": 2, "scope": "all_readable",
              "auto_pack": False, "include_unpackaged": False}
     assert _ask(env, pack_ids=None)["pack_filter"] == whole
     assert _ask(env, pack_ids=[])["pack_filter"] == whole
     missed = _ask(env, "아무 팩에도 없는 말 qqqqq", pack_ids=None, auto_pack=True)["pack_filter"]
-    assert missed["pack_ids"] is None and missed["pack_count"] == 1 and missed["warnings"]
+    assert missed["pack_ids"] is None and missed["pack_count"] == 2 and missed["warnings"]
 
     named = {"pack_ids": [PACK], "auto_pack": False, "include_unpackaged": False}
     assert _ask(env, pack_ids=[PACK])["pack_filter"] == named
@@ -344,7 +345,8 @@ def test_a_query_that_names_no_pack_gets_the_size_of_the_scope(env):
     assert chosen["selected_packs"] and chosen["pack_filter"]["pack_ids"] == [PACK]
     # A named pack out of the scope searches nothing. That is not the whole scope.
     assert _ask(env, pack_ids=[OTHER])["pack_filter"]["pack_ids"] == []
-    assert env.rest("신고", principal=env.reader, pack_ids=None)["pack_filter"]["pack_ids"] == [PACK]
+    listed = env.rest("신고", principal=env.reader, pack_ids=None)["pack_filter"]["pack_ids"]
+    assert PACK in listed and len(listed) == 2
 
 
 # -- the text itself ---------------------------------------------------------

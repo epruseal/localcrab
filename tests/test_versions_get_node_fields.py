@@ -21,7 +21,7 @@ from tests._version_read_pg import PG_URL, PgMirror
 
 ARTICLE = "law:L:art3"
 TARGET = "law:L"
-PLAIN_KEYS = {"found", "node_id", "node_type", "space", "node", "properties"}
+PLAIN_KEYS = {"found", "node_id", "node_type", "space", "properties"}
 
 
 @pytest.fixture
