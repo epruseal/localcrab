@@ -39,7 +39,7 @@ HTTP 서버의 종료(#932, #933)는 기존 Python logger를 사용한다. 정�
 
 ## REST 감사와 사용량 기록의 경계
 
-REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`나 `ApiContext.records`의 대기열(#949)을 거친다(#945). 기록하지 못하면 WARNING을 기록 하나에 한 줄 남기고, 응답은 바꾸지 않는다. 줄에는 이벤트 종류, 사용량 기록의 고정 경로와 오류 식별자(`safe_error_text`)만 적는다. 식별자는 오류 형 이름이고, PostgreSQL 오류에는 SQLSTATE와 제약, 표, 열 이름이 붙는다. 오류 자리의 고정 값은 셋이다. `unavailable`은 문서 저장소가 사용 불가인 경우, `queue full`은 대기 중인 기록이 상한(`_RECORD_LIMIT`)에 이르러 새 기록을 버린 경우, `server stopped`는 서버가 끝날 때까지 쓰기를 시작하지 못한 경우다. 질문, 사용자 id, 토큰과 예외 원문은 적지 않는다. 노드와 엣지 쓰기의 `node_upsert`, `edge_upsert` 감사는 빌더가 남긴다. 그 실패는 영수증의 `audit`나 `docs` 상태가 알리므로 이 경계 밖이다. 프로세스 강제 종료로 빠진 기록도 이 경계 밖이다. 이때 대기열에 있던 기록은 응답이 이미 나갔어도 경고 없이 빠진다. 수는 `_RECORD_LIMIT`까지다.
+REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`나 `ApiContext.records`의 대기열(#949)을 거친다(#945). 기록하지 못하면 WARNING을 기록 하나에 한 줄 남기고, 응답은 바꾸지 않는다. 줄에는 이벤트 종류, 사용량 기록의 고정 경로와 오류 식별자(`safe_error_text`)만 적는다. 식별자는 오류 형 이름이고, PostgreSQL 오류에는 SQLSTATE와 제약, 표, 열 이름이 붙는다. 오류 자리의 고정 값은 셋이다. `unavailable`은 문서 저장소가 사용 불가인 경우, `queue full`은 대기 중인 기록이 상한(`_RECORD_LIMIT`)에 이르러 새 기록을 버린 경우, `server stopped`는 서버가 끝날 때까지 쓰기를 시작하지 못한 경우다. 이때 이벤트와 경로가 같은 기록은 한 줄로 묶고 수를 `count=<수>`로 붙인다. 정리 상한 뒤에 적는 줄이므로 로그의 속도가 종료를 늦추지 않게 하기 위해서다. 질문, 사용자 id, 토큰과 예외 원문은 적지 않는다. 노드와 엣지 쓰기의 `node_upsert`, `edge_upsert` 감사는 빌더가 남긴다. 그 실패는 영수증의 `audit`나 `docs` 상태가 알리므로 이 경계 밖이다. 프로세스 강제 종료로 빠진 기록도 이 경계 밖이다. 이때 대기열에 있던 기록은 응답이 이미 나갔어도 경고 없이 빠진다. 수는 `_RECORD_LIMIT`까지다.
 
 서버가 끝날 때 쓰는 중이던 기록은 저장됐는지 모른다. 이 기록은 `lost`가 아니라 WARNING `REST audit record not confirmed: event=<종류> endpoint=<경로>`로 한 줄 남기고, 그 뒤의 성공이나 실패는 적지 않는다.
 

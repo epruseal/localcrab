@@ -1279,14 +1279,14 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | 값 | 답하는 질문 | 무엇에서 나오는가 |
 |---|---|---|
 | `GET /api/usage`의 수 | 지금 저장소에 이 사용자의 것이 얼마나 있는가. 무료 등급 제한의 기준이다 | 저장된 행을 센다. `queries`만 `query` 감사 행의 수다 |
-| `billing_events` | MCP로 저장에 성공한 쓰기와 검색이 언제 몇 번 있었는가. 추가만 한다 | MCP 도구. 노드와 엣지 쓰기, `pack_ingest`, `harness_promotion_apply`, `ontology_query`다. REST와 CLI는 쓰지 않는다 |
-| `api_meter` 감사 행 | `api` 등급의 REST 호출이 언제 있었는가 | 등급이 `api`인 서버의 REST 요청. `/api/usage`의 수는 이 행을 세지 않고, `recent_activity`에는 이 행도 나온다 |
+| `billing_events` | MCP 도구와 `crabharness`의 성공한 쓰기와 검색이 언제 몇 번 있었는가. 추가만 한다 | `ontology_add_node`, `ontology_add_edge`, `pack_ingest`, 내용이 있는 `pack_create`, `harness_promotion_apply`, `ontology_query`와 `crabharness promotion-apply`. REST와 `opencrab` 명령은 쓰지 않는다 |
+| `api_meter` 감사 행 | `api` 등급의 REST 호출이 언제 있었는가 | 등급이 `api`인 서버에서 성공한 요청. 저장되지 않은 쓰기와 `GET /api/nodes`, `GET /api/edges`, `GET /api/status`는 남기지 않는다. `/api/usage`의 수는 이 행을 세지 않고, `recent_activity`에는 이 행도 나온다 |
 
 - 한 값으로 다른 값을 검산하지 않는다. 같은 일을 다르게 센다. 지우고 다시 쓴 노드는 `/api/usage`에서 하나이고
   `billing_events`에서는 쓰기마다 하나다.
 - 지금은 어느 값으로도 요금을 청구하지 않는다. 청구를 시작할 때는 이벤트 쪽을 기준으로 다시 정한다.
 
-### REST 읽기의 기록은 응답 뒤에 저장된다
+### REST 읽기의 응답은 기록을 기다리지 않는다
 
 단일 SQLite 파일 배치에서 감사 행의 쓰기는 `write.lock`을 기다린다. 읽기 요청이 이 기록을 기다리면 다른
 프로세스의 큰 적재가 끝날 때까지 응답이 늦어진다. 그래서 `write.lock`을 쥐지 않은 요청(`/api/query`,
@@ -1296,8 +1296,9 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 기록하고 나서 응답한다.
 
 - 행의 `timestamp`는 저장한 시각이 아니라 요청이 기록을 넘긴 시각이다.
-- `/api/usage`의 `queries`와 `recent_activity`는 저장된 기록만 보인다. 직전 검색이 아직 대기열에 있으면
-  다음 조회에 나타난다. `/api/usage` 자신의 기록도 같다. 나머지 수는 저장된 행을 세므로 관계없다.
+- `/api/usage`의 `queries`와 `recent_activity`는 그 순간까지 저장된 기록만 보인다. 직전 검색이나 이 요청
+  자신의 기록은 이미 저장됐으면 보이고, 아직 대기열에 있으면 저장된 뒤의 조회부터 보인다. 나머지 수는
+  감사 행을 세지 않으므로 관계없다.
 - 저장하지 못한 기록과 정지할 때의 처리는 [observability-rules.md](./observability-rules.md)의 "REST 감사와
   사용량 기록의 경계"에 있다.
 

@@ -7,7 +7,7 @@ import logging
 import os
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -393,7 +393,7 @@ class _RecordQueue:
             return "server stopped"
         if len(self._waiting) >= _RECORD_LIMIT:
             return "queue full"
-        if self._writer is None:
+        if self._writer is None or not self._writer.is_alive():  # a log handler can raise in the thread
             writer = threading.Thread(target=self._write, name="rest-records", daemon=True)
             try:
                 writer.start()
@@ -430,10 +430,11 @@ class _RecordQueue:
             writer.join()
 
     def abandon(self) -> None:
-        """Name each row that has no result when the server ends.
+        """Name the rows that have no result when the server ends.
 
         A waiting row is lost: no thread takes it after this call. The row that the thread
-        writes now can still reach the store, so it is only not confirmed.
+        writes now can still reach the store, so it is only not confirmed. This runs after
+        the limit of the cleanup, so lost rows with the same identifiers share one line.
         """
         with self._changed:
             self._closed = True
@@ -446,8 +447,9 @@ class _RecordQueue:
                 "REST audit record not confirmed: event=%s endpoint=%s",
                 writing[1], writing[3].get("endpoint", "-"),
             )
-        for row in waiting:
-            _warn_event_lost(row[1], row[3], "server stopped")
+        counts = Counter((row[1], row[3].get("endpoint", "-")) for row in waiting)
+        for (event_type, endpoint), count in counts.items():
+            _warn_event_lost(event_type, {"endpoint": endpoint}, f"server stopped count={count}")
 
 
 def _count_user_nodes(docs: Any, user_id: str) -> CountResult:

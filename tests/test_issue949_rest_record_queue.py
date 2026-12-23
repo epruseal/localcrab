@@ -72,8 +72,8 @@ def _audit(app, skip=0):
 
 
 def test_reads_answer_while_another_process_holds_the_write_lock(start):  # noqa: F811
-    """``WRITE_LOCK_TIMEOUT`` keeps its default. It is far above the timeout of these requests."""
-    app = start()
+    """One lock wait takes longer than the timeout of these requests (``_WAIT * 4`` at most)."""
+    app = start(WRITE_LOCK_TIMEOUT="600")
     free = app.query()
     assert free[0] == 200 and free[1]["total"] > 0, free
     app.server.until(lambda: app.rows() == [1, 2], "rows of the first query")
@@ -230,6 +230,23 @@ def test_a_thread_that_cannot_start_loses_one_row_and_no_answer(ctx, monkeypatch
     assert ctx.docs.calls == ["/second"]
 
 
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_a_dead_thread_is_replaced(ctx, monkeypatch):
+    """A log handler can raise, and that ends the thread."""
+    def broken(*args):
+        raise OSError("no log file")
+
+    ctx.docs.release.set()
+    with monkeypatch.context() as patch:
+        patch.setattr(ctx.docs, "available", False)
+        patch.setattr(api, "_warn_event_lost", broken)
+        api._meter_call(ctx, _AUTH, "/first")
+        ctx.records._writer.join(_WAIT)
+    api._meter_call(ctx, _AUTH, "/second")
+    ctx.records.close()
+    assert ctx.docs.calls == ["/second"]
+
+
 def test_a_failed_write_does_not_stop_the_next_one(monkeypatch, caplog):
     docs = _Docs(held=False)
     ctx = _context(docs)
@@ -288,7 +305,9 @@ def test_rows_that_the_server_leaves_behind_are_named(reason, ctx, clean_state, 
     async def run() -> None:
         async with api.lifespan(SimpleNamespace(state=SimpleNamespace())):
             api._meter_call(ctx, _AUTH, "/first")
-            ctx.records.add(ctx.docs, "query", _AUTH.user_id, {"question": _QUESTION})
+            for _ in range(2):
+                ctx.records.add(ctx.docs, "query", _AUTH.user_id, {"question": _QUESTION})
+            api._meter_call(ctx, _AUTH, "/second")
             assert ctx.docs.entered.wait(_WAIT)
             if reason == "a request still runs":
                 http_mod._running[object()] = ("read:probe", 0.0)
@@ -297,9 +316,12 @@ def test_rows_that_the_server_leaves_behind_are_named(reason, ctx, clean_state, 
         asyncio.run(run())
         assert ctx.docs.calls == []
         assert _unconfirmed(caplog) == ["event=api_meter endpoint=/first"]
-        assert _lost(caplog) == ["event=query endpoint=- error=server stopped"]
+        assert _lost(caplog) == [
+            "event=query endpoint=- error=server stopped count=2",
+            "event=api_meter endpoint=/second error=server stopped count=1",
+        ]
         api._meter_call(ctx, _AUTH, "/late")  # a thread that outlived the server
-        assert _lost(caplog)[1:] == ["event=api_meter endpoint=/late error=server stopped"]
+        assert _lost(caplog)[2:] == ["event=api_meter endpoint=/late error=server stopped"]
         ctx.docs.release.set()
         ctx.records.close()
     assert ctx.docs.calls[0] == "/first" and "query" not in ctx.docs.calls  # a row that is named as lost stays lost
