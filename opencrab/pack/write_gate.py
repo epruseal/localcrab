@@ -549,6 +549,7 @@ def source_identity_conflict(
 # #480: codes for items that a resend of the same input cannot fix. The
 # ``reject_codes`` field of a partial ingest result lists them.
 REJECT_NODE_CONFLICT = "node_identity_conflict"
+REJECT_EDGE_CONFLICT = "edge_identity_conflict"
 REJECT_DERIVED_CONFLICT = "derived_id_conflict"
 REJECT_FOREIGN_PACK = "foreign_pack_identity"
 REJECT_GRAMMAR = "grammar_rejected"
@@ -556,6 +557,8 @@ REJECT_GRAMMAR = "grammar_rejected"
 REJECT_RESERVED_ID = "reserved_id"
 # #662: ``source_writer.validate_source_input`` refused the metadata of a text.
 REJECT_SOURCE_INPUT = "invalid_source_input"
+# #1166: the shape of an item or a text is wrong (``request_items``).
+REJECT_ITEM = "invalid_item"
 
 
 def is_reserved_id(value: Any) -> bool:

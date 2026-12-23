@@ -17,7 +17,7 @@ query a live server via tools/list or the ``tool_search`` tool (#135).
 핸들러 본체는 이제 이 파일이 아니라 graph.py / query.py / pack.py / schema.py /
 harness.py / catalog.py 서브모듈에 물리적으로 산다. 이 파일(``__init__.py``)은
 공유 플러밍(``_get_context`` / ``_context`` 딕셔너리와 그 초기화 락 /
-``_clean_str`` / ``_clean_meta`` / 락 헬퍼 / ``WRITE_TOOLS`` / BillingHooks
+``_clean_str`` / 락 헬퍼 / ``WRITE_TOOLS`` / BillingHooks
 배선)만 소유하고,
 서브모듈 임포트로 ``@tool`` 데코레이터를 실행시켜 등록을 트리거한 뒤, 모든
 공개·과거-임포트 가능 이름을 재노출한다.
@@ -25,7 +25,7 @@ harness.py / catalog.py 서브모듈에 물리적으로 산다. 이 파일(``__i
 **mock.patch 네임스페이스 바인딩**: ``patch("opencrab.mcp.tools.<name>")``은
 "그 이름이 물리적으로 정의된 모듈"이 아니라 "그 이름을 속성으로 가진 모듈
 객체"(여기서는 이 패키지 자체)를 몽키패치한다. 서브모듈의 핸들러 함수 바디가
-``_get_context``/``_clean_str``/``_clean_meta``/``content_pack_list`` 등을
+``_get_context``/``_clean_str``/``content_pack_list`` 등을
 호출할 때 모듈 최상단에서 미리 임포트해두면, 그 이름은 서브모듈 자신의
 (패치 불가능한) 전역에 영구 바인딩되어버려 이 패키지 속성에 걸린 패치를 보지
 못한다. 그래서 각 핸들러 바디는 함수 스코프에서
@@ -216,19 +216,6 @@ def _clean_str(s: str) -> str:
     if not isinstance(s, str):
         return str(s)
     return s.encode("utf-8", errors="replace").decode("utf-8", errors="replace")
-
-
-def _clean_meta(meta: dict[str, Any]) -> dict[str, Any]:
-    """Recursively sanitize metadata dict — remove surrogates from string values."""
-    result: dict[str, Any] = {}
-    for k, v in meta.items():
-        if isinstance(v, str):
-            result[_clean_str(k)] = _clean_str(v)
-        elif isinstance(v, dict):
-            result[_clean_str(k)] = _clean_meta(v)
-        else:
-            result[_clean_str(k)] = v
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -546,7 +533,6 @@ __all__ = [
     "WRITE_TOOLS",
     "_NINE_SPACE_HINT",
     "_TOOL_FUNCTIONS",
-    "_clean_meta",
     "_clean_str",
     "_context",
     "_current_read_scope",

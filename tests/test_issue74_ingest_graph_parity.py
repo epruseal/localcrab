@@ -2409,11 +2409,11 @@ def test_480_non_logentry_conflict_and_too_long_id_are_final(stack):
         assert result["reject_codes"] == ["node_identity_conflict"], result
 
 
-def test_480_legacy_text_conflict_stays_retryable(stack):
+def test_480_legacy_text_conflict_with_another_node_type_is_final(stack):
     _seed_logentry(stack, "codex/s/480-i")
     result = _ingest468(stack, text="대화 원문", source_id="codex/s/480-i", text_as_node=False)
     assert result["status"] == "partial", result
-    assert result["retryable"] is True, result
+    assert (result["retryable"], result["reject_codes"]) == (False, ["node_identity_conflict"]), result  # #1166
 
 
 def test_480_foreign_edge_rejection_is_final(stack):

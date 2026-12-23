@@ -127,7 +127,7 @@ def owner(env) -> str:
 
 
 TOOLS = {
-    "pack_create": lambda e: call(e, "pack_create", title="n", pack_id="new", nodes=[ROW]),
+    "pack_create": lambda e: call(e, "pack_create", title="n", pack_id="new", nodes=[NODE | {"node_id": "e-2"}]),
     "pack_ingest": lambda e: call(e, "pack_ingest", pack_id=PACK, nodes=[NODE | {"node_id": "e-3"}], text="more",
                                   text_as_node=False),
     "pack_ingest creates": lambda e: call(e, "pack_ingest", pack_id="new", nodes=[NODE], create_if_missing=True),

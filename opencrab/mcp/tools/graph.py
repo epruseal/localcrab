@@ -1,6 +1,6 @@
 """Graph tools: manifest, node/edge writes, and node/edge reads.
 
-Handlers here call ``_get_context``/``_clean_str``/``_clean_meta`` via a
+Handlers here call ``_get_context``/``_clean_str`` via a
 function-scope ``from opencrab.mcp.tools import ...`` inside each handler
 body (not a module-level import). That is required for
 ``patch("opencrab.mcp.tools._get_context")`` (and friends) to keep working:
@@ -21,6 +21,7 @@ from typing import Any
 from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
 from opencrab.grammar.manifest import SPACES
 from opencrab.ontology.claim_status import CLAIM, NEXT, STALE
+from opencrab.pack.request_items import item_problem
 from opencrab.pack.write_gate import public_properties
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
@@ -92,14 +93,13 @@ def _plan_add_node(
     pack_id: str | None = None,
 ) -> Any:
     from opencrab.auth import current_principal
-    from opencrab.mcp.tools import _clean_meta, _clean_str
+    from opencrab.mcp.tools import _clean_str
     from opencrab.pack.prepared_write import plan_nodes
 
+    node = {"space": space, "node_type": node_type, "node_id": node_id, "properties": properties or {}}
+    if item_problem("node", node):
+        return None
     ctx = get_context()
-    node = {
-        "space": _clean_str(space), "node_type": _clean_str(node_type), "node_id": _clean_str(node_id),
-        "properties": _clean_meta(properties or {}),
-    }
     return plan_nodes(
         graph=ctx["graph"], vector=ctx["vector"], sql=ctx["sql"], principal=current_principal(),
         pack_id=_clean_str(pack_id) if pack_id else None, nodes=[node],
@@ -173,28 +173,30 @@ def ontology_add_node(
     separately, see opencrab/ontology/tenant.py's module docstring).
     """
     from opencrab.auth import current_principal
-    from opencrab.mcp.tools import _clean_meta, _clean_str, _get_context
+    from opencrab.mcp.tools import _clean_str, _get_context
     from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
     from opencrab.ontology.claim_status import ClaimStatusError, refuse_new_promoted
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, resolve_write_pack
 
+    # #1166: the node is stored as sent or not at all.
+    problem = item_problem("node", {
+        "space": space, "node_type": node_type, "node_id": node_id, "properties": properties,
+    })
+    if problem:
+        return {"error": problem, "valid": False}
     ctx = _get_context()
     principal = current_principal()
     # Billing identifiers only -- NOT stamps. The builder writes the ownership
     # keys; these two just label the metering event.
     tenant_id = "default"
     subject_id = principal.user_id
-    space = _clean_str(space)
-    node_type = _clean_str(node_type)
-    node_id = _clean_str(node_id)
     # #148: no stamping here. The builder is the single stamper -- a second
     # one in this handler is why the same node written over MCP carried
     # tenant_id/created_by and the same node written over REST did not.
-    props = _clean_meta(properties or {})
     try:
         target_pack_id = resolve_write_pack(
             ctx["sql"], principal, _clean_str(pack_id) if pack_id else None,
-            admit=lambda _pack: refuse_new_promoted(node_type, props),
+            admit=lambda _pack: refuse_new_promoted(node_type, properties),
         )
     except ClaimStatusError as exc:
         return {"error": client_error_text("ontology_add_node", exc), "valid": False}
@@ -203,7 +205,7 @@ def ontology_add_node(
             space=space,
             node_type=node_type,
             node_id=node_id,
-            properties=props,
+            properties=properties or {},
             pack_id=target_pack_id,
         )
         # #66 codex re-review (finding [8]): this sibling of
@@ -384,26 +386,29 @@ def ontology_add_edge(
     fixed at 'default', matching ontology_add_node.
     """
     from opencrab.auth import current_principal
-    from opencrab.mcp.tools import _clean_meta, _clean_str, _get_context
+    from opencrab.mcp.tools import _clean_str, _get_context
     from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, resolve_write_pack
 
+    problem = item_problem("edge", {
+        "from_space": from_space, "from_id": from_id, "relation": relation, "to_space": to_space, "to_id": to_id,
+        "properties": properties,
+    })
+    if problem:
+        return {"error": problem, "valid": False}
     ctx = _get_context()
     principal = current_principal()
     tenant_id = "default"
     subject_id = principal.user_id
-    from_id = _clean_str(from_id)
-    to_id = _clean_str(to_id)
-    relation = _clean_str(relation)
     target_pack_id = resolve_write_pack(ctx["sql"], principal, _clean_str(pack_id) if pack_id else None)
     try:
         result = ctx["builder"].add_edge(
-            from_space=_clean_str(from_space),
+            from_space=from_space,
             from_id=from_id,
             relation=relation,
-            to_space=_clean_str(to_space),
+            to_space=to_space,
             to_id=to_id,
-            properties=_clean_meta(properties or {}),
+            properties=properties or {},
             pack_id=target_pack_id,
         )
         # #66 hardening: builder.add_edge() never raises for a per-store

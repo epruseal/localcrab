@@ -2116,17 +2116,20 @@ class TestHarnessPromotionApply:
         assert {k: stored[k] for k in props} == props
 
     def test_normal_edge_properties_match_ontology_add_edge(self, real_stack):
-        """Same input, surrogate character included, stores the same
-        properties through the promotion path and through ontology_add_edge."""
+        """The same input stores the same properties through the promotion path and through
+        ontology_add_edge. Both refuse a lone surrogate (#1166)."""
         from opencrab.mcp.tools import ontology_add_edge, ontology_add_node
 
         ctx, graph = real_stack
-        props = {"confidence": 0.5, "note": "a\ud800b", "nested": {"s": "x\ud800y"}}
+        props = {"confidence": 0.5, "note": "ab", "nested": {"s": "xy"}}
         with patch("opencrab.mcp.tools._get_context", return_value=ctx):
             promoted = harness_promotion_apply(self._edge_package("b1", "b2", props))
             ontology_add_node("resource", "Dataset", "c1")
             ontology_add_node("resource", "Dataset", "c2")
             direct = ontology_add_edge("resource", "c1", "cites", "resource", "c2", props)
+            lone = {"note": "a\ud800b"}
+            [refused] = harness_promotion_apply(self._edge_package("b1", "b2", lone))["errors"]
+            assert refused["error"] == ontology_add_edge("resource", "c1", "cites", "resource", "c2", lone)["error"]
         assert promoted["errors"] == []
         assert "error" not in direct
 
@@ -2135,7 +2138,7 @@ class TestHarnessPromotionApply:
 
         via_harness = own(self._stored(graph, "b1", "b2"))
         via_tool = own(self._stored(graph, "c1", "c2"))
-        assert via_harness["note"] == "a?b"
+        assert via_harness["note"] == "ab"
         assert via_harness == via_tool
 
     def test_error_edge_reserved_property_is_rejected_by_store_rule(self, real_stack):

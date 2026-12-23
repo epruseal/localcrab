@@ -133,6 +133,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 | 경로 | 오류 | 분류 | 코드 |
 |---|---|---|---|
+| 노드 루프, 엣지 루프, 텍스트(두 분기) | 저장소를 읽지 않는 모양 검사가 거부했거나 그래프가 스스로 쓰는 속성 이름을 적음(아래 "항목의 모양") | 최종 | `invalid_item` |
 | 노드 루프 | 노드 id가 판본 예약 접두사(`vrev:`, `evt:`, `ver:`)를 씀(#808 W-07) | 최종 | `reserved_id` |
 | 노드 루프 | 소유권 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
 | 노드 루프 | 그래프가 노드 식별 충돌로 거부 | 최종 | `node_identity_conflict` |
@@ -141,25 +142,43 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 | 엣지 루프 | 출발 id가 판본 예약 접두사를 씀. 도착 쪽 예약 id는 막지 않는다 | 최종 | `reserved_id` |
 | 엣지 루프 | 소유권 probe가 같은 엣지의 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
 | 엣지 루프 | 문법 거부(관계 확인, 적은 공간이 끝점 노드의 실제 공간과 다름, 또는 유형 스키마가 `reject`로 선언한 최대 개수를 넘음(#1093)) | 최종 | `grammar_rejected` |
-| 엣지 루프 | probe 확인 불능, 끝점 미해결, 끝점 노드가 타 팩의 것(`ontology_add_edge`와 같은 문장이 온다), 엣지 식별 충돌(두 끝점 뒤에 `ontology_add_edge`와 같은 문장이 온다), 저장 실패, 그 밖의 예외 | 재시도 | |
+| 엣지 루프 | 끝점 노드가 타 팩의 것(#1158). `ontology_add_edge`와 같은 문장이 온다 | 최종 | `foreign_pack_identity` |
+| 엣지 루프 | 같은 엣지가 다른 속성으로 이미 있음. 두 끝점 뒤에 `ontology_add_edge`와 같은 문장이 온다 | 최종 | `edge_identity_conflict` |
+| 엣지 루프 | 끝점 노드가 없음. 노드가 뒤에 생길 수 있다. `no match (missing node: <공간>/<id>)`가 없는 노드를 모두 알린다 | 재시도 | |
+| 엣지 루프 | probe나 끝점의 소유를 확인하지 못함, 저장 실패, 그 밖의 예외 | 재시도 | |
 | 텍스트(두 분기) | `source_id`가 판본 예약 접두사를 씀. 본문을 쓰지 않는다 | 최종 | `reserved_id` |
 | 텍스트(`text_as_node` true) | 소유권 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
 | 텍스트 | 노드 식별 충돌이고 대상이 같은 팩의 evidence LogEntry나 TextUnit이 아님이 확정, 또는 첫 파생 id(`#text`)를 만들 수 없음 | 최종 | `node_identity_conflict` |
+| 텍스트(직접, 파생, legacy) | 문법 거부 | 최종 | `grammar_rejected` |
 | 텍스트 | 노드 식별 충돌이고 대상 노드를 읽을 수 없음 | 재시도 | |
 | 텍스트 | 소유권 probe 확인 불능, 저장 실패, 그 밖의 예외 | 재시도 | |
 | 파생 TextUnit | 파생 id의 소유권 probe가 타 팩 귀속을 확인, 또는 마지막으로 시도한 파생 id가 식별 충돌. `#text`가 소유권 probe를 통과한 다른 노드나 다른 본문을 담고 있으면 마지막 파생 id는 본문 digest id다. 단, digest id가 id 길이 예산을 넘으면 digest id는 시도하지 않고 `#text` 충돌을 이 코드로 보고한다(아래 "이어진 세션의 본문" 절) | 최종 | `derived_id_conflict` |
-| 파생 TextUnit | probe 확인 불능, 문법 거부, 저장 실패, 그 밖의 예외 | 재시도 | |
-| legacy 텍스트(`text_as_node` false) | 소스 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
+| 파생 TextUnit | probe 확인 불능, 저장 실패, 그 밖의 예외 | 재시도 | |
+| legacy 텍스트(`text_as_node` false) | 소스 probe나 노드 쓰기가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
 | legacy 텍스트 | 저장소를 읽지 않는 입력 확인(`validate_source_input`)이 `metadata`를 거부(#662). `pack_ingest`가 넣는 `metadata`는 제목과 출처뿐이라 이 도구의 호출자는 받지 않는다 | 최종 | `invalid_source_input` |
 | legacy 텍스트 | 어느 저장소에도 원문이 저장되지 않음(#928. `source_id`가 길어 노드를 만들지 않고 문서와 벡터 저장소도 없음) | 재시도 | |
-| legacy 텍스트 | source writer가 올린 노드 식별 충돌(compare-and-swap 경쟁일 수 있음), 입력 확인 뒤의 `ValueError`, 그래프 쓰기 불가, 스키마 이전 필요, probe 확인 불능, 저장 실패 | 재시도 | |
+| legacy 텍스트 | 노드 식별 충돌이고 그 id에 TextUnit이 아닌 노드가 있음 | 최종 | `node_identity_conflict` |
+| legacy 텍스트 | 그 밖의 노드 식별 충돌(원문의 TextUnit을 바꾸는 동안의 경쟁이거나 노드를 읽지 못함), 입력 확인 뒤의 `ValueError`, 그래프 쓰기 불가, 스키마 이전 필요, probe 확인 불능, 저장 실패 | 재시도 | |
 | 텍스트(두 분기) | 같은 요청의 `source_id`와 같은 id 노드가 노드 루프의 재시도 오류로 그래프에 쓰이지 않아 본문을 보류(#484, 규칙의 정본은 `_ingest_into_pack` docstring) | 재시도 | |
-
-텍스트 경로(직접, 파생, legacy)의 문법 거부는 아직 최종 거부로 세지 않는다. 표의 해당 행은 재시도다.
 
 표에 없는 예외(예: legacy 텍스트 경로에서 위 예외 밖의 예외)는 `pack_ingest` 도구 오류로 전파되어 partial 결과를 만들지 않는다.
 
 최종 거부의 의미: 외부에서 데이터를 고치지 않는 한 같은 입력을 다시 보내도 성공할 수 없다. 클라이언트는 `retryable: false`를 읽어 재시도를 멈출 수 있다(#480).
+
+### 항목의 모양 (#1166)
+
+`nodes`와 `edges`의 항목은 쓰기 전에 모양을 본다. 이 검사는 저장소를 읽지 않고 값을 고치지 않는다. 틀린 항목은 쓰지 않고, `node_errors`나 `edge_errors`가 `nodes[1]: ...`처럼 자리(0부터)와 틀린 키와 규칙을 알린다. 값은 싣지 않는다. 나머지 항목과 본문은 계속 처리한다.
+
+- 노드의 키는 `space`, `node_type`, `node_id`, `properties`다. 엣지의 키는 `from_space`, `from_id`, `relation`, `to_space`, `to_id`, `properties`이고, `id`는 받지만 저장하지 않는다. 다른 키가 있으면 거부한다. 이름이나 설명 같은 속성은 `properties` 안에 적는다.
+- `properties`를 뺀 키는 모두 필수이고 비지 않은 글자다. 수나 `null`을 글자로 바꾸지 않는다.
+- `properties`는 객체이고 `null`은 생략과 같다. 안의 값은 유한한 JSON이다.
+- 짝이 없는 서로게이트가 든 글자는 물음표로 바꾸지 않고 거부한다. `text`, `source_id`, `title`도 같고, 그때는 본문만 쓰지 않는다.
+
+모두 쓰거나 아무것도 쓰지 않는 요청(`pack_create`, 없는 팩을 만드는 `pack_ingest(create_if_missing=true)`)은 틀린 항목이 하나라도 있으면 팩을 만들지 않는다. 응답의 `node_errors`와 `edge_errors`가 틀린 곳을 모두 알린다. `create_if_missing`의 응답은 팩이 없을 때의 오류에 이 두 목록을 더한 것이고, 다른 사용자의 팩이 있을 때도 같다.
+
+`ontology_add_node`와 `ontology_add_edge`도 같은 규칙으로 거부하고 `valid: false`와 `error`를 준다. `harness_promotion_apply`와 `crabharness promotion-apply`는 `package.nodes`와 `package.edges`의 틀린 항목을 `errors`에 싣는다. 노드나 엣지를 `node`, `relations`처럼 다른 이름 아래에 적은 묶음은 아무것도 쓰지 않고 그 이름을 알린다. 묶음의 다른 여분 키는 받는다.
+
+재현: `pytest tests/test_issue1166_item_shapes.py`.
 
 ## 이어진 세션의 본문과 격리 payload 재적재 (#483, #488)
 
