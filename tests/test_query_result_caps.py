@@ -1005,11 +1005,12 @@ class TestRealStores:
         response = _ask(stack, "gammatoken")
         item = _by_id(response, "src:nbr")
         assert item["source"] == "graph"
-        assert len(item["text"]) <= LIMIT
-        assert item["metadata"]["text"] == (BIG + " nbr")[:LIMIT]
+        assert item["text"] == item["metadata"]["text"] == (BIG + " nbr")[:LIMIT]
+        # #1068: the text is the stored body, not a copy that the leg had cut.
         assert item["truncation"]["fields"] == [
-            {"path": ["metadata", "text"], "original_chars": len(BIG + " nbr")}
+            {"path": path, "original_chars": len(BIG + " nbr")} for path in (["text"], ["metadata", "text"])
         ]
+        assert item["truncation"]["full_text_tool"] == "ontology_get_node"
         _assert_bounded(response)
         assert _get(stack, "src:nbr")["properties"]["text"] == BIG + " nbr"
 
