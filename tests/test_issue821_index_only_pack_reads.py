@@ -48,20 +48,17 @@ def _seed_odd_shapes(store: LocalGraphStore) -> None:
     rows = [
         # Ordinary string packs, with anchors and plain members.
         ("dataset:alpha", _props(pack_id="alpha", title="Alpha T", description="Alpha D")),
-        ("a1", _props(pack_id="alpha", title="member title", source_package_title="Zeta")),
+        ("a1", _props(pack_id="alpha", title="member title")),
         ("a2", _props(pack_id="alpha", body="x" * 500), "s1"),
-        # Anchor title is empty text: COALESCE keeps '' and never falls back.
         ("dataset:beta", _props(pack_id="beta", title="", description="")),
-        ("b1", _props(pack_id="beta", source_package_title="Beta Src")),
-        # Anchor title is JSON null: falls back to MAX(source_package_title).
+        ("b1", _props(pack_id="beta")),
         ("dataset:gamma", _props(pack_id="gamma", title=None)),
-        ("g1", _props(pack_id="gamma", source_package_title="Gamma A")),
-        ("g2", _props(pack_id="gamma", source_package_title="Gamma B"), "s1"),
-        # No anchor, no source title: empty title.
+        ("g1", _props(pack_id="gamma")),
+        ("g2", _props(pack_id="gamma"), "s1"),
         ("d1", _props(pack_id="delta", title="not shown")),
         # Anchor node that belongs to ANOTHER pack: not an anchor of "eps".
         ("dataset:eps", _props(pack_id="alpha", title="wrong anchor")),
-        ("e1", _props(pack_id="eps", source_package_title="Eps Src")),
+        ("e1", _props(pack_id="eps")),
         # Anchor with a non-string title value.
         ("dataset:num_title", _props(pack_id="num_title", title=42, description=7)),
         # Falsy and non-string pack_id values.
@@ -86,10 +83,9 @@ def _seed_odd_shapes(store: LocalGraphStore) -> None:
         ("f_top_array", "[1, 2, 3]"),
         # JSON5 text: json_extract and json_valid(x, 3) both accept it.
         ("j5a", "{pack_id: 'alpha', title: 'j5',}"),
-        ("j5b", "{pack_id: 'json5pack', source_package_title: 'J5 Src'}"),
+        ("j5b", "{pack_id: 'json5pack'}"),
         ("dataset:json5pack", "{pack_id: 'json5pack', title: 'J5 Anchor', description: 'J5 D',}"),
-        # Non-ASCII pack id and source title.
-        ("u1", _props(pack_id="unicode-팩", source_package_title="유니코드")),
+        ("u1", _props(pack_id="unicode-팩")),
     ]
     for row in rows:
         _insert(store, *row)
@@ -106,7 +102,7 @@ def _assert_list_packs_equal(store: LocalGraphStore, monkeypatch, min_nodes: int
     old = _current(store, monkeypatch, lambda: store.list_packs(min_nodes))
     # Ties have no order in the current SQL, so compare the sorted rows and
     # the count order separately.
-    key = lambda r: (r["pack_id"], r["node_count"], r["sample_title"], r["sample_description"])  # noqa: E731
+    key = lambda r: (r["pack_id"], r["node_count"])  # noqa: E731
     assert sorted(new, key=key) == sorted(old, key=key)
     assert [r["node_count"] for r in new] == [r["node_count"] for r in old]
     assert [r["node_count"] for r in new] == sorted((r["node_count"] for r in new), reverse=True)
@@ -122,30 +118,19 @@ def test_list_packs_index_only_equals_current_sql(store, monkeypatch, min_nodes)
 def test_list_packs_known_values_on_odd_shapes(store):
     """Pin the expected values so both paths cannot drift together."""
     _seed_odd_shapes(store)
-    rows = {r["pack_id"]: r for r in store.list_packs(0)}
-    assert rows["alpha"]["node_count"] == 5  # anchor, a1, a2, foreign anchor, j5a
-    assert rows["alpha"]["sample_title"] == "Alpha T"
-    assert rows["alpha"]["sample_description"] == "Alpha D"
-    assert rows["beta"]["sample_title"] == ""
-    assert rows["gamma"]["sample_title"] == "Gamma B"
-    assert rows["delta"]["sample_title"] == ""
-    assert rows["eps"]["sample_title"] == "Eps Src"
-    assert rows["json5pack"]["sample_title"] == "J5 Anchor"
-    assert rows["json5pack"]["sample_description"] == "J5 D"
-    assert rows["unicode-팩"]["sample_title"] == "유니코드"
-    # A number and a string with the same text are two groups.
-
-    def groups(pid: str) -> list[tuple[int, str]]:
-        return sorted(
-            (r["node_count"], r["sample_title"]) for r in store.list_packs(0) if r["pack_id"] == pid
-        )
-
-    assert groups("1") == [(1, ""), (3, "int anchor")]  # number 1 and true; text "1"
-    assert groups("0") == [(1, ""), (2, "")]  # text "0"; number 0 and false
-    assert groups("2.5") == [(2, "")]
-    assert groups("") == [(1, "")]
-    assert groups("[1,2]") == [(1, "")]
-    assert groups('{"k":"v"}') == [(1, "")]
+    groups: dict[str, list[int]] = {}
+    for row in store.list_packs(0):
+        assert set(row) == {"pack_id", "node_count"}
+        groups.setdefault(row["pack_id"], []).append(row["node_count"])
+    assert {pack_id: sorted(counts) for pack_id, counts in groups.items()} == {
+        "alpha": [5],  # anchor, a1, a2, foreign anchor, j5a
+        "beta": [2], "gamma": [3], "delta": [1], "eps": [1], "num_title": [1],
+        "json5pack": [2], "unicode-팩": [1],
+        # A number and a string with the same text are two groups.
+        "1": [1, 3],  # text "1"; number 1 and true
+        "0": [1, 2],  # text "0"; number 0 and false
+        "True": [1], "2.5": [2], "": [1], "[1,2]": [1], '{"k":"v"}': [1],
+    }
 
 
 def test_list_packs_empty_store(store, monkeypatch):
@@ -283,33 +268,13 @@ def test_list_packs_counts_read_no_table_rows(store, fixture):
     if fixture.endswith("analyzed"):
         _analyze(store)
     issued = _issued(store, lambda: store.list_packs(0))
-    groups = [s for s in issued if "WITH RECURSIVE" in s[0]]
-    assert len(groups) == 1
-    reads = _table_reads(store, *groups[0])
+    assert len(issued) == 1 and "WITH RECURSIVE" in issued[0][0]
+    reads = _table_reads(store, *issued[0])
     # Only the two MIN(...) subqueries (first key, next key) read a row:
     # SQLite computes the MIN value from the row, once per distinct key.
     # The COUNT subquery and every other row read would add a cursor.
     assert {col for _cur, col in reads} <= {_PROPERTIES_COLUMN}, reads
     assert len({cur for cur, _col in reads}) <= 2, reads
-    for sql, params in issued:
-        if sql is groups[0][0]:
-            continue
-        plan = " ".join(r[-1] for r in store._conn.execute("EXPLAIN QUERY PLAN " + sql, params))
-        assert "SCAN graph_nodes" not in plan, (sql, plan)
-
-
-def test_list_packs_reads_source_title_only_when_anchor_title_is_null(store):
-    _seed_odd_shapes(store)
-    issued = _issued(store, lambda: store.list_packs(0))
-    fallback = sorted(
-        p["p"] for s, p in issued if "source_package_title" in s and "MAX(" in s and "GROUP BY" not in s
-    )
-    # gamma: anchor title null. The others have no anchor in the group.
-    # alpha, beta (title ""), json5pack and num_title have a non-null
-    # anchor title and must not read their group rows.
-    assert fallback == sorted(
-        ["", "0", "1", "True", "[1,2]", '{"k":"v"}', "delta", "eps", "gamma", "unicode-팩"]
-    )
 
 
 @pytest.mark.parametrize("fixture", ["odd", "odd_analyzed", "single", "single_analyzed"])
@@ -356,7 +321,7 @@ def test_content_pack_list_same_with_number_and_string_collision(monkeypatch, tm
         _insert(graph, "dataset:1", _props(pack_id="1", title="String One", description="S"))
         _insert(graph, "s2", _props(pack_id="1"))
         _insert(graph, "n1", _props(pack_id=1, title="x"))
-        _insert(graph, "n2", _props(pack_id=1, source_package_title="Number One"))
+        _insert(graph, "n2", _props(pack_id=1))
         _insert(graph, "dataset:other", _props(pack_id="other", title="Other", description="O"))
         registry = [
             {"pack_id": pid, "owner_id": "u1", "visibility": "private", "title": "",
@@ -376,9 +341,9 @@ def test_content_pack_list_same_with_number_and_string_collision(monkeypatch, tm
                 old = _current(graph, monkeypatch, lambda k=kwargs: content_pack_list(**k))
                 assert new == old
                 assert new["node_count_known"] is True
-            # The pinned answer: the number group comes last and wins.
+            # The title is the one of the pack's own anchor, as in the scores (#1119).
             row = next(p for p in content_pack_list()["packs"] if p["pack_id"] == "1")
-            assert row["title"] == "Number One"
+            assert row["title"] == "String One"
     finally:
         graph.close()
 
@@ -512,7 +477,7 @@ def test_legacy_schema_uses_current_sql(monkeypatch):
         fixture.seed(nodes=(
             ("Dataset", "dataset:alpha", None, {"pack_id": "alpha", "title": "Real Title", "description": "D2"}),
             ("Alias", "dataset:alpha", None, {"pack_id": "alpha", "title": "Alias", "description": "D1"}),
-            ("Item", "m1", None, {"pack_id": "alpha", "source_package_title": "Src"}),
+            ("Item", "m1", None, {"pack_id": "alpha"}),
         ))
         legacy = LocalGraphStore(str(fixture.db_path))
         try:
@@ -527,21 +492,16 @@ def test_legacy_schema_uses_current_sql(monkeypatch):
             legacy.close()
 
 
-def test_pack_anchor_texts_equal_the_list_packs_anchor_values(store):
-    """#91: the same anchor rule and JSON reads as ``list_packs``. There is no source title fallback."""
+def test_pack_anchor_texts_read_only_the_own_anchor(store):
+    """#91: the anchor belongs to the pack, and its JSON values become text."""
     _seed_odd_shapes(store)
-    listed = {r["pack_id"]: r for r in store.list_packs(0)}
-    texts = store.pack_anchor_texts([*listed, "absent"])
+    texts = store.pack_anchor_texts([*{r["pack_id"] for r in store.list_packs(0)}, "absent"])
     assert texts["alpha"] == ("Alpha T", "Alpha D")
     assert texts["json5pack"] == ("J5 Anchor", "J5 D")
     assert texts["num_title"] == ("42", "7")
     assert "eps" not in texts  # its dataset: node belongs to another pack
     assert "delta" not in texts and "absent" not in texts
     assert "1" not in texts  # the anchor holds the number 1, which is not the pack "1"
-    for pack_id, (title, description) in texts.items():
-        if title:
-            assert title == str(listed[pack_id]["sample_title"])
-            assert description == str(listed[pack_id]["sample_description"])
     assert store.pack_anchor_texts([]) == {}
 
 
@@ -561,7 +521,7 @@ def test_pack_anchor_texts_skip_a_malformed_row(store):
     assert store.pack_anchor_texts(["good", "bad"]) == {"good": ("Good", "")}
 
 
-def test_pack_anchor_texts_legacy_schema_picks_the_list_packs_value():
+def test_pack_anchor_texts_legacy_schema_does_not_depend_on_the_row_order():
     from tests.issue80_migration import FixtureHandle
 
     for order in (1, -1):
@@ -573,54 +533,37 @@ def test_pack_anchor_texts_legacy_schema_picks_the_list_packs_value():
             )[::order])
             legacy = LocalGraphStore(str(fixture.db_path))
             try:
-                row = legacy.list_packs(0)[0]
-                assert legacy.pack_anchor_texts(["alpha"]) == {
-                    "alpha": (row["sample_title"], row["sample_description"])
-                } == {"alpha": ("Real Title", "D2")}
+                assert legacy.pack_anchor_texts(["alpha"]) == {"alpha": ("Real Title", "D2")}
             finally:
                 legacy.close()
 
 
 def test_list_packs_reads_one_snapshot(store, monkeypatch, tmp_path):
-    """A write committed by another connection between the group query and
-    the anchor lookup must not mix two states in one answer."""
+    """Another connection drops the index after the gate. The count must still
+    read the state that the gate saw."""
     _insert(store, "m1", _props(pack_id="alpha"))
-    _insert(store, "dataset:alpha", _props(pack_id="alpha", title="Old"))
     other = sqlite3.connect(str(tmp_path / "graph.db"))
-    orig = store._fetch_all
-    done: list[bool] = []
+    real = type(store)._pack_index_reads_exact
 
-    def fetch_all(sql, params):
-        rows = orig(sql, params)
-        if "WITH RECURSIVE" in sql and not done:
-            done.append(True)
-            other.execute(
-                "UPDATE graph_nodes SET properties = :p WHERE node_id = 'dataset:alpha'",
-                {"p": _props(pack_id="alpha", title="New")},
-            )
-            other.execute(
-                "INSERT INTO graph_nodes VALUES ('Item', 'm2', NULL, :p)", {"p": _props(pack_id="alpha")}
-            )
-            other.commit()
-        return rows
+    def gate(self):
+        answer = real(self)
+        other.execute("DROP INDEX idx_nodes_pack")
+        other.execute("INSERT INTO graph_nodes VALUES ('Item', 'm2', NULL, :p)", {"p": _props(pack_id="alpha")})
+        other.commit()
+        return answer
 
-    monkeypatch.setattr(store, "_fetch_all", fetch_all)
     try:
-        rows = store.list_packs(0)
+        with monkeypatch.context() as m:
+            m.setattr(type(store), "_pack_index_reads_exact", gate)
+            assert store.list_packs(0) == [{"pack_id": "alpha", "node_count": 1}]
     finally:
         other.close()
-    assert done
-    assert [(r["node_count"], r["sample_title"]) for r in rows] == [(2, "Old")]
     assert not store._conn.in_transaction
-    monkeypatch.undo()
-    assert [(r["node_count"], r["sample_title"]) for r in store.list_packs(0)] == [(3, "New")]
+    assert store.list_packs(0) == [{"pack_id": "alpha", "node_count": 2}]
 
 
 def test_min_nodes_filter_runs_in_sql(store):
     _seed_odd_shapes(store)
-    issued = _issued(store, lambda: store.list_packs(4))
-    groups = [p for s, p in issued if "WITH RECURSIVE" in s]
-    assert groups == [{"min_nodes": 4}]
-    # Only alpha (5 rows) passes, so only its anchor is read.
-    anchors = [p for s, p in issued if "node_id = :aid" in s]
-    assert anchors == [{"aid": "dataset:alpha", "p": "alpha"}]
+    [(_sql, params)] = _issued(store, lambda: store.list_packs(4))
+    assert params == {"min_nodes": 4}
+    assert store.list_packs(4) == [{"pack_id": "alpha", "node_count": 5}]

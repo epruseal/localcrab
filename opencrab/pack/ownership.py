@@ -5,7 +5,7 @@ in #144 for #146 to build on without a DDL migration). This module is the
 SINGLE AUTHORITY for "does this pack exist, who owns it, is it visible to
 `principal`" -- ``graph.list_packs()`` (a ``GROUP BY`` over
 ``graph_nodes.properties->>'pack_id'``) is only ever an auxiliary
-node-count/title source now (#143 acceptance criteria: "graph.list_packs()
+node-count source now (#143 acceptance criteria: "graph.list_packs()
 를 팩 목록의 권위로 쓰는 호출부가 0건").
 
 Function signatures mirror ``opencrab/auth.py``'s: every function takes
@@ -176,11 +176,21 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
     }
 
 
+def registry_title(row: dict[str, Any]) -> str:
+    """The title that the registry row holds, or ``""`` when it holds none (#1119).
+
+    A title equal to the pack id says nothing that the id does not. It counts as no title, so
+    the readers go on to the manifest and to the anchor node.
+    """
+    title = str(row.get("title") or "").strip()
+    return "" if title == row["pack_id"] else title
+
+
 def origin_fields(row: dict[str, Any], user_id: str) -> dict[str, Any]:
     """Return the owner flag and the three times that every pack list shows (#504).
 
     ``ingested_at`` is the last write that put content in. ``updated_at`` is the last change of
-    any kind: content in, content out, status or visibility. The id of the owner is not here,
+    any kind: content in, content out, status, visibility, title or description. The id of the owner is not here,
     because a list also shows public packs of other users.
     """
     return {
@@ -1230,6 +1240,26 @@ def delete_pack_row(
             params,
         )
         return result.rowcount > 0
+
+
+def set_pack_texts(sql: Any, principal: Principal, pack_id: str, changes: dict[str, str]) -> None:
+    """Change ``title``, ``description`` or both of one ready pack that ``principal`` owns (#1119).
+
+    ``pack.register.set_title`` holds ``write.lock``. ``ingested_at`` stays, because no content changed.
+    """
+    from sqlalchemy import text
+
+    from opencrab.execution._sql import is_sqlite, now_expr, write_connection
+
+    sets = ", ".join(f"{column} = :{column}" for column in ("title", "description") if column in changes)
+    statement = (
+        f"UPDATE packs SET {sets}, updated_at = {now_expr(sql)} "  # noqa: S608
+        "WHERE pack_id = :pid AND owner_id = :oid AND status = 'ready'"
+    )
+    with write_connection(sql) if is_sqlite(sql) else pack_write(sql._engine) as conn:
+        changed = conn.execute(text(statement), {**changes, "pid": pack_id, "oid": principal.user_id})
+        if changed.rowcount != 1:
+            raise PackNotFoundError(pack_id)
 
 
 def mark_pack_ready(sql: Any, pack_id: str, owner_id: str, *, incarnation: str | None = None) -> bool:

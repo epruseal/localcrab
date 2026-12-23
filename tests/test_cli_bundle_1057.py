@@ -89,7 +89,7 @@ def test_packs_list_has_every_readable_pack(world):
     _foreign_pack(world, "theirs")
     _manifest(world, "theirs", title="hidden title")
     output = _ok(_cli(world, "packs", "list"))
-    assert _cells(output, A) == [A, A, "7", "3", "2", str(path)]
+    assert _cells(output, A) == [A, "manifest title", "7", "3", "2", str(path)]
     assert _cells(output, B) == [B, B, "", "", "", ""]
     assert "theirs" not in output and "hidden title" not in output and "only-on-disk" not in output
 
@@ -126,7 +126,7 @@ def test_packs_show_answers_for_a_pack_without_a_manifest(world):
                      source={"label": "l", "url": "u"})
     _foreign_pack(world, "theirs")
     shown = json.loads(_ok(_cli(world, "packs", "show", A)))
-    assert shown == {"pack_id": A, "title": A, "version": "7", "description": "d",
+    assert shown == {"pack_id": A, "title": "manifest title", "version": "7", "description": "d",
                      "source": {"label": "l", "url": "u"}, "counts": {"nodes": 3}, "path": str(path),
                      "manifest_path": str(path / "stage" / "manifest.json")}
     bare = json.loads(_ok(_cli(world, "packs", "show", B)))

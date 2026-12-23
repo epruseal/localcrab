@@ -170,10 +170,10 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
         "maintenance", "schema and index gate of the #821 index-only reads; reads no node row",
     ),
     ("opencrab/stores/_sql_graph_base.py", "_list_packs_index_only"): (
-        "maintenance", "list_packs index-only body; counts all rows, title fallback skips revisions (#841)",
+        "maintenance", "list_packs index-only body; counts all rows (#841)",
     ),
     ("opencrab/stores/_sql_graph_base.py", "_list_packs_guarded"): (
-        "maintenance", "list_packs guarded body; counts all rows, title fallback skips revisions (#841)",
+        "maintenance", "list_packs guarded body; counts all rows (#841)",
     ),
     ("opencrab/stores/local_graph_store.py", "__init__"): ("maintenance", "store open and schema check"),
     ("opencrab/stores/local_graph_store.py", "_init_db"): ("maintenance", "schema creation and check"),

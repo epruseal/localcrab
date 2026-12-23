@@ -51,7 +51,7 @@ def _is_rev(value) -> bool:
 @pytest.fixture
 def world(env):
     """Seed the world and return the ids the tests check."""
-    env.seed_node("plain-a", props={"source_package_title": "aaa general title"})
+    env.seed_node("plain-a")
     env.seed_node("plain-b")
     env.record(batch(law_item(TARGET, version_key="base")))
     past = env.record(batch(law_item(
@@ -240,18 +240,14 @@ def test_scoped_export_used_by_pack_export_leaves_revisions_out(env, world):
 
 
 @pytest.mark.parametrize("index_only", [True, False])
-def test_pack_list_counts_every_row_but_title_skips_revisions(env, monkeypatch, index_only):
-    """content_pack_list: node_count is the pack size; the source title
-    fallback never comes from a revision's properties (design verdict 1)."""
-    item = law_item(ARTICLE, "v1", body="text")
-    item["content"]["properties"]["source_package_title"] = "zzz revision title"
-    env.record(batch(item, pack=OTHER))
-    env.seed_node("plain-o", pack=OTHER, props={"source_package_title": "aaa general title"})
+def test_pack_list_counts_every_row(env, monkeypatch, index_only):
+    """content_pack_list: node_count is the pack size, revision nodes too (design verdict 1)."""
+    env.record(batch(law_item(ARTICLE, "v1", body="text"), pack=OTHER))
+    env.seed_node("plain-o", pack=OTHER)
     if not index_only:
         monkeypatch.setattr(type(env.graph), "_pack_index_reads_exact", lambda self: False)
     rows = {r["pack_id"]: r for r in env.graph.list_packs(0)}
-    assert rows[OTHER]["sample_title"] == "aaa general title"
-    assert rows[OTHER]["node_count"] == len(_all_pack_node_ids(env, OTHER))
+    assert rows[OTHER] == {"pack_id": OTHER, "node_count": len(_all_pack_node_ids(env, OTHER))}
 
 
 def test_store_without_version_rows_lists_the_same(env):
