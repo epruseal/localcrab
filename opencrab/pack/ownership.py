@@ -31,6 +31,8 @@ import logging
 import re
 import secrets
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from opencrab.common.timefmt import utc_seconds
@@ -554,19 +556,20 @@ def _claim_pack_id(
     # answer would tell the two apart (#776).
     if stores is not None and not was_absent:
         return False
-    if _deletion_pending(sql, candidate):
+    where = _id_holder(sql, candidate, stores)
+    if where == _DELETE_RECORD:
         if was_absent:
             logger.warning(
                 "pack_id %r has no registry row but a pending delete record holds it; the "
                 "creation treats it as taken.", candidate,
             )
         return False
-    where = leftover_content(sql, stores, candidate) if stores is not None else None
     if where is not None:
         logger.warning(
             "pack_id %r has no registry row but %s has rows with this tag; the creation treats it as "
             "taken. scripts/migrate_pack_ownership.py can register an id that the graph or the "
-            "document store has.", candidate, where,
+            "document store has. 'opencrab packs delete --unregistered' can delete the rows from a "
+            "single SQLite file.", candidate, where,
         )
         return False
     try:
@@ -638,12 +641,59 @@ def reserve_exact_pack_id(
     )
 
 
+_DELETE_RECORD = "a pending delete record"
+
+# The suffixes that one write request already drew (#331). None outside of a request.
+_drawn_suffixes: ContextVar[list[str] | None] = ContextVar("drawn_pack_id_suffixes", default=None)
+
+
+@contextmanager
+def same_pack_id_candidates() -> Iterator[None]:
+    """All negotiations in this block try the same candidates in the same order (#331).
+
+    A write request embeds the content of a new pack before it takes the lock, and the
+    pack id is part of that text. So the reservation must try the id that
+    ``free_pack_id`` found.
+    """
+    token = _drawn_suffixes.set([])
+    try:
+        yield
+    finally:
+        _drawn_suffixes.reset(token)
+
+
 def _pack_id_candidates(pack_id: str) -> Iterator[str]:
     """The requested slug, then random-suffixed retries (see ``create_pack``
     for why the suffix is random rather than sequential)."""
     yield pack_id
-    for _ in range(_MAX_RANDOM_ATTEMPTS):
-        yield f"{pack_id}-{secrets.token_hex(4)}"
+    drawn = _drawn_suffixes.get()
+    if drawn is None:
+        drawn = []
+    for number in range(_MAX_RANDOM_ATTEMPTS):
+        if number == len(drawn):
+            drawn.append(secrets.token_hex(4))
+        yield f"{pack_id}-{drawn[number]}"
+
+
+def free_pack_id(
+    sql: Any, pack_id: str, stores: ContentStores | None, *, exact: bool = False
+) -> str | None:
+    """The id that a reservation of ``pack_id`` would get now (#331). Write nothing.
+
+    ``exact`` is the rule of ``reserve_exact_pack_id``: the requested id or None. The
+    answer is a prediction. The reservation makes the same checks again under the lock.
+    """
+    for candidate in [pack_id] if exact else _pack_id_candidates(pack_id):
+        if get_pack(sql, candidate) is None and _id_holder(sql, candidate, stores) is None:
+            return candidate
+    return None
+
+
+def _id_holder(sql: Any, candidate: str, stores: ContentStores | None) -> str | None:
+    """What holds an id without a registry row, or None."""
+    if _deletion_pending(sql, candidate):
+        return _DELETE_RECORD
+    return leftover_content(sql, stores, candidate) if stores is not None else None
 
 
 def _deletion_pending(sql: Any, pack_id: str) -> bool:
@@ -837,9 +887,10 @@ def find_interrupted_creation(
     did not end never match. A check that fails gives None: the caller then
     reserves an id, and that step reports the failure.
 
-    The caller must hold the deployment write lock. Under that lock, a
-    ``creating`` row belongs to an attempt that ended: every creation runs in
-    one ``dispatch_tool`` call that holds the same lock. Where that does not
+    The caller must hold the deployment write lock before it acts on the answer.
+    Under that lock, a ``creating`` row belongs to an attempt that ended: every
+    creation runs in one ``dispatch_tool`` call that holds the same lock. A plan
+    (#331) asks without the lock and only embeds; the tool asks again. Where that does not
     hold, the result is always None (``continues_creations``).
     """
     if not continues_creations(sql):

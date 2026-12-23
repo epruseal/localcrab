@@ -17,21 +17,27 @@ from tests._vector_sink_scan import REPO, call_sites, classify_sql, fingerprint
 
 ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/mcp/http_app.py', 'mcp_delete', 'vector_method'): ('128a110318afe9aa', 'untouched: FastAPI route decorator, not a vector store'),
-    ('opencrab/ontology/builder.py', 'add_node', 'vector_method'): ('f16aef13ed0b2057', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/ontology/builder.py', '_write_node_legs', 'vector_method'): ('f16aef13ed0b2057', 'checked: calls a vector store method that runs _require_version_free'),
     ('opencrab/ontology/query.py', 'ingest', 'vector_method'): ('121f452756306b78', 'checked: calls a vector store method that runs _require_version_free'),
     ('opencrab/pack/audit.py', '__init__', 'vector_sql'): ('9d06d29c5d3d6ee7', 'untouched: 읽기 전용(mode=ro) 연결의 SELECT, PRAGMA와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
     ('opencrab/pack/audit.py', '_data_versions', 'vector_sql'): ('8415d69bd6c6d1c0', 'untouched: 읽기 전용(mode=ro) 연결의 SELECT, PRAGMA와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
     ('opencrab/pack/audit.py', '_reading', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: 읽기 전용(mode=ro) 연결의 SELECT, PRAGMA와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
     ('opencrab/pack/audit.py', '_spaces', 'vector_sql'): ('3b863b430823e5f3', 'untouched: 읽기 전용(mode=ro) 연결의 SELECT, PRAGMA와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
+    ('opencrab/pack/delete_plan.py', '_left_behind', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: 계획과 삭제 트랜잭션 안의 확인에 쓰는 SELECT와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
+    ('opencrab/pack/delete_plan.py', '_scope', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: 계획과 삭제 트랜잭션 안의 확인에 쓰는 SELECT와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
+    ('opencrab/pack/delete_plan.py', 'apply', 'vector_method'): ('6197595503f01ee2', 'checked: load.delete_pack과 load.delete_unregistered_pack을 부른다. 벡터 행은 그 삭제 트랜잭션이 지운다.'),
+    ('opencrab/pack/delete_plan.py', 'plan', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: 계획과 삭제 트랜잭션 안의 확인에 쓰는 SELECT와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
+    ('opencrab/pack/delete_plan.py', 'read', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: 계획과 삭제 트랜잭션 안의 확인에 쓰는 SELECT와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
     ('opencrab/pack/fork.py', '__init__', 'vector_sql'): ('399d1ca472e905e7', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/pack/fork.py', '_import_vectors', 'vector_method'): ('3c31869b7455c87c', 'checked: calls a vector store method that runs _require_version_free; version vectors are written by the version path (#844)'),
     ('opencrab/pack/fork.py', 'close', 'vector_sql'): ('587fa628a9fe4642', 'untouched: connection setup, schema read or read snapshot statement'),
-    ('opencrab/pack/load.py', '_apply_single_file_delete', 'vector_sql'): ('4b3c880355246163', 'checked: delete_pack_versions removes the pack version rows first in the same transaction'),
+    ('opencrab/pack/load.py', '_apply_single_file_delete', 'vector_sql'): ('a994910d21f1e825', 'checked: delete_pack_versions removes the pack version rows first in the same transaction'),
     ('opencrab/pack/load.py', '_atomic_delete_registry', 'vector_sql'): ('a6706f29599690c0', 'untouched: registry, journal or non-vector table statement'),
     ('opencrab/pack/load.py', '_delete_pack_vectors', 'vector_sql'): ('cae140c82665bfb1', 'checked: 단일 SQLite는 별도 경로를 쓴다. PostgreSQL은 _vector_write_connection에서 보호 트리거를 확인한다.'),
     ('opencrab/pack/load.py', '_independent_single_file_delete_keys', 'vector_sql'): ('f7164f015e9496a5', 'untouched: dynamic SELECT of delete keys'),
     ('opencrab/pack/load.py', '_live_vec_ids', 'vector_sql'): ('fc7ec06bb2153be2', 'untouched: dynamic SELECT of vector ids'),
     ('opencrab/pack/load.py', '_loader_shared_entry', 'vector_sql'): ('bd878a920d8f4708', 'untouched: registry, journal or non-vector table statement'),
+    ('opencrab/pack/load.py', '_other_vector_collections', 'vector_sql'): ('61303e8b7ec6259f', 'untouched: 설정 밖 벡터 표에 팩의 행이 있는지 보는 PRAGMA와 SELECT다. 벡터 행을 쓰지 않는다.'),
     ('opencrab/pack/load.py', '_reserve_single_file_delete', 'vector_sql'): ('95e45a9d1f661085', 'untouched: registry, journal or non-vector table statement'),
     ('opencrab/pack/load.py', '_resume_single_file_delete', 'vector_sql'): ('50b521a82ce2d1b5', 'untouched: dynamic SELECT of the delete journal'),
     ('opencrab/pack/load.py', '_single_file_delete_history_references', 'vector_sql'): ('b1cb323dab4315df', 'untouched: dynamic SELECT of history'),
@@ -87,7 +93,6 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/stores/pg_vector_store.py', '_version_query', 'vector_sql'): ('6ec27af6fbba43ad', 'untouched: 판본 검색의 읽기 전용 스냅숏에서 검색 설정을 바꾸고 벡터를 읽는다(#882).'),
     ('opencrab/stores/pg_vector_store.py', 'reset_collection', 'vector_sql'): ('e364d98c2276eef8', 'checked: _pg_connection이 전체 삭제 전에 판본 보호 트리거를 확인한다.'),
     ('opencrab/stores/sqlite_vec_store.py', '_ann_cache_fresh', 'vector_sql'): ('8415d69bd6c6d1c0', 'untouched: connection setup, schema read or read snapshot statement'),
-    ('opencrab/stores/sqlite_vec_store.py', '_ann_layout', 'vector_sql'): ('aebbdebcf7cd5751', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/sqlite_vec_store.py', '_ann_lineage', 'vector_sql'): ('4806ff831cbb51c6', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/sqlite_vec_store.py', '_configure_connection', 'vector_sql'): ('3fb0d11e1ded7901', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/sqlite_vec_store.py', '_data_version', 'vector_sql'): ('8415d69bd6c6d1c0', 'untouched: connection setup, schema read or read snapshot statement'),
@@ -96,7 +101,9 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/stores/sqlite_vec_store.py', '_matching_rows', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/sqlite_vec_store.py', '_obtain_ann_cache', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/sqlite_vec_store.py', '_open_snapshot', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/stores/sqlite_vec_store.py', '_pack_rows_in_shadow', 'vector_sql'): ('e553905a0997a334', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/sqlite_vec_store.py', '_table_has_pack', 'vector_sql'): ('a1c6a38c3ff71ed7', 'untouched: reads the chunk table or the vector table for one pack (#920)'),
+    ('opencrab/stores/sqlite_vec_store.py', '_vec0_layout', 'vector_sql'): ('4d2f9acdca2c0712', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/sqlite_vec_store.py', 'add_texts', 'vector_sql'): ('e1ec70d75bc358cd', 'checked: the sqlite-vec method runs _require_version_free before it writes'),
     ('opencrab/stores/sqlite_vec_store.py', 'delete', 'vector_sql'): ('87532f93c155fc7f', 'checked: the sqlite-vec method runs _require_version_free before it writes'),
     ('opencrab/stores/sqlite_vec_store.py', 'import_vectors', 'vector_sql'): ('e1ec70d75bc358cd', 'checked: the sqlite-vec method runs _require_version_free before it writes'),
@@ -137,7 +144,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/versions/move.py', 'move_protected_vector', 'vector_sql'): ('5b2c8b194dced5c8', 'checked: the protected vector move itself; it requires the version pack to be the new partition and the same embedding and document (#843)'),
     ('opencrab/versions/move.py', 'move_targets', 'vector_sql'): ('8ee2c71fa984a06b', 'untouched: updates logical_targets, not vector rows; the CASCADE moves versions'),
     ('opencrab/versions/owned.py', '_subset', 'vector_sql'): ('8a3836f8f2cd8c28', 'untouched: dynamic SELECT of version tables'),
-    ('opencrab/versions/owned.py', 'delete_pack_versions', 'vector_sql'): ('a4eddddc04f7cacf', 'untouched: deletes version tables and the loader build row, not vector rows, under the pending delete operation'),
+    ('opencrab/versions/owned.py', 'delete_pack_versions', 'vector_sql'): ('4edeaa0d4e405a41', 'untouched: deletes version tables and the loader build row, not vector rows, under the pending delete operation'),
     ('opencrab/pack/load.py', 'delete_pack', 'vector_method'): ('138c4e75f1849bd4', 'checked: 판본 설치 저장소는 팩 단위 트랜잭션에서 삭제한다.'),
     ('opencrab/versions/pg_delete.py', '_components', 'vector_sql'): ('2f4ae3cddbf6cf37', 'checked: 같은 트랜잭션에서 판본을 지운 뒤에 해당 팩의 벡터만 지운다.'),
     ('opencrab/versions/pg_delete.py', '_history', 'vector_sql'): ('7af99fb8197046f9', 'untouched: 판본 이력과 적재 기록만 지운다.'),
@@ -294,7 +301,7 @@ def test_every_reason_is_one_of_the_two_classes():
 
 def test_the_scan_covers_the_three_axes():
     sites = call_sites()
-    assert ("opencrab/ontology/builder.py", "add_node", "vector_method") in sites
+    assert ("opencrab/ontology/builder.py", "_write_node_legs", "vector_method") in sites
     assert ("opencrab/stores/sqlite_vec_store.py", "delete", "vector_sql") in sites
     assert ("opencrab/pack/load.py", "load_chunks_incremental", "vector_meta") in sites
 

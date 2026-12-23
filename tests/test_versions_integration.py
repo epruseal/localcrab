@@ -471,8 +471,9 @@ def test_wt17_protected_rows_cannot_change(env):
         with pytest.raises(Exception, match="version_content_immutable|version_history_immutable|version_owner_mismatch|derived_protection_rejected"):
             _in_unit(env, attempt)
         assert env.counts() == before
-    with pytest.raises(VersionOwnedRowError):
-        _in_unit(env, lambda c: env.vec.delete([source]))
+    for scope in ({}, {"pack_id": PACK}):
+        with pytest.raises(VersionOwnedRowError):
+            _in_unit(env, lambda c, scope=scope: env.vec.delete([source], **scope))
     with pytest.raises(VersionOwnedRowError):
         _in_unit(env, lambda c: env.vec.upsert_precomputed(["x"], [{"pack_id": PACK}], [source], [[0.2] * DIM]))
     assert env.counts() == before

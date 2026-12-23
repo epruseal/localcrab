@@ -15,10 +15,15 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from itertools import chain
 from typing import Any
 
-from opencrab.common.graph_identity import GraphReadCapabilityUnavailable, NodeIdentityConflict
+from opencrab.common.graph_identity import (
+    EdgeIdentityConflict,
+    GraphReadCapabilityUnavailable,
+    NodeIdentityConflict,
+)
 from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.common.text import slugify
 from opencrab.observability.error_origin import receipt_text, type_or_action
@@ -38,6 +43,7 @@ from opencrab.pack.write_gate import (
     node_identity_conflict,
     source_identity_conflict,
 )
+from opencrab.stores import _prepared_embeddings as embeddings
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
@@ -252,12 +258,106 @@ def _derivable_source(ctx: dict[str, Any], node_id: str, pack_id: str) -> bool |
     )
 
 
+def _derived_text_ids(source_id: str, text: str) -> tuple[str | None, str | None]:
+    """The two derived ids for a text whose source id is taken, in the order of use (#470, #483)."""
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    return derive_text_id(source_id), derive_text_id(source_id, digest)
+
+
+def _text_node_props(pack_id: str, text: str, meta: dict[str, Any]) -> dict[str, Any]:
+    """The properties of the evidence/TextUnit node of a request text."""
+    return {
+        "pack_id": pack_id, "text": text,
+        **{key: meta[key] for key in ("title", "source") if meta.get(key)},
+    }
+
+
+def _content_texts(
+    ctx: dict[str, Any], principal: Any, pack_id: str, *,
+    nodes: Any, text: str | None, source_id: str | None, metadata: dict[str, Any], text_as_node: bool,
+) -> Iterator[list[str]]:
+    """``_ingest_into_pack``가 임베딩할 글을 같은 순서로 낸다(#331). 아무것도 쓰지 않는다.
+
+    쓰기와 같은 검사와 같은 읽기로 정한다. 쓰기가 거부할 항목은 건너뛴다. 준비한 뒤에 상태가 바뀌면 쓰기가
+    다른 글을 임베딩할 수 있다.
+    """
+    from opencrab.common.graph_identity import NodeIdentityConflict
+    from opencrab.mcp.tools import _clean_meta, _clean_str
+    from opencrab.pack.prepared_write import planned_node
+
+    graph = ctx["neo4j"]
+    planned: dict[str, tuple[str | None, str, str]] = {}  # id마다 먼저 쓸 노드의 지문, 공간, 형
+    for item in nodes or []:
+        try:
+            node = {key: _clean_str(item.get(key, "")) for key in ("space", "node_type", "node_id")}
+            props = dict(_clean_meta(item.get("properties") or {}))
+            apply_pack_tag(props, pack_id)
+            node["properties"] = props
+            made, digest = planned_node(graph, principal, pack_id, node)
+        except (ValueError, TypeError, AttributeError, NodeIdentityConflict):
+            continue
+        if _node_probe_conflict(ctx, node["space"], node["node_type"], node["node_id"], pack_id):
+            continue
+        first = planned.setdefault(node["node_id"], (digest, node["space"], node["node_type"]))
+        if made and first[0] == digest:  # 다르면 앞 노드가 먼저 쓰여 그래프가 이 노드를 거부한다.
+            yield [made]
+
+    if not (text and source_id) or is_reserved_id(source_id):
+        return
+    text = _clean_str(text)
+    if not text_as_node:
+        if not _source_probe_conflict(ctx, source_id, pack_id):
+            yield [text]
+        return
+    props = _text_node_props(pack_id, text, _clean_meta(metadata))
+    for slot in (source_id, *_derived_text_ids(source_id, text)):
+        if slot is None or _node_probe_conflict(ctx, "evidence", "TextUnit", slot, pack_id):
+            return
+        node = {
+            "space": "evidence", "node_type": "TextUnit", "node_id": slot,
+            "properties": props if slot == source_id else {**props, "source_id": source_id},
+        }
+        first = planned.get(slot)  # 같은 요청의 노드가 먼저 이 id를 쓴다.
+        try:
+            made, digest = planned_node(graph, principal, pack_id, node)
+            taken = first is not None and first[0] != digest
+        except NodeIdentityConflict:
+            taken = True
+        except ValueError:
+            return
+        if not taken:
+            embeddings.expect("text", slot)
+            yield [made]
+            return
+        if slot == source_id and not (
+            _derivable_source(ctx, slot, pack_id) if first is None
+            else first[1] == "evidence" and first[2] in _DERIVABLE_SOURCE_TYPES
+        ):
+            return
+
+
+# The receipt keys that confirm a saved text. ``sql`` (the registry) holds ids only, but the
+# builder writes it only after the graph has the node with the text.
+_TEXT_CONFIRMATIONS = ("graph", "docs", "vector", "documents", "chromadb", "sql")
+
+
+def _text_landed(stores: dict[str, Any]) -> bool:
+    """True when a store status confirms that the text is saved (#1011).
+
+    The graph status alone is not enough. When the graph commits and then raises, the
+    builder finds the node and writes the other stores, but ``graph`` stays an error (#495).
+    """
+    from opencrab.ontology.builder import store_write_succeeded
+
+    return any(store_write_succeeded(stores, key) for key in _TEXT_CONFIRMATIONS)
+
+
 def _store_text_under_derived_id(
     ctx: dict[str, Any], pack_id: str, source_id: str, derived_id: str,
     node_props: dict[str, Any], node_errors: list[str], stores: dict[str, Any],
     *, defer_conflict: bool = False,
     create_load: bool = False,
-) -> tuple[str, bool]:
+) -> tuple[str, dict[str, Any]]:
     """Write ``node_props`` as a new evidence/TextUnit at ``derived_id`` (#470).
 
     The write is the ordinary ``add_node`` path. Ownership, the graph
@@ -265,7 +365,8 @@ def _store_text_under_derived_id(
     carries ``source_id`` (the id of the source LogEntry or TextUnit), a key that
     a pack fork remaps.
 
-    Return ``(outcome, billable)``. The outcome is one of five values.
+    Return ``(outcome, receipt)``. The receipt is the result of ``add_node``, or an
+    empty dict when no call returned one. The outcome is one of five values.
     ``"stored"``: the receipt reports no store failures. Optional stores can
     still be unavailable.
     ``"failed"``: ``add_node`` reported a store failure. The graph write may have landed.
@@ -280,16 +381,17 @@ def _store_text_under_derived_id(
     For the other outcomes the function reports the result in ``node_errors``
     and ``stores["evidence_node"]``. It never raises for a per-item failure.
     """
-    from opencrab.ontology.builder import store_write_failures, store_write_succeeded
+    from opencrab.ontology.builder import store_write_failures
 
     props = {**node_props, "source_id": source_id}
+    embeddings.decide("text", derived_id)
     try:
         reason = _node_probe_conflict(ctx, "evidence", "TextUnit", derived_id, pack_id)
         if reason:
             msg = _identity_reject_message("node", source_id, reason)
             node_errors.append(msg)
             stores["evidence_node"] = msg
-            return ("rejected" if reason == CONFLICT_UNVERIFIABLE else "conflict"), False
+            return ("rejected" if reason == CONFLICT_UNVERIFIABLE else "conflict"), {}
         result = ctx["builder"].add_node(
             space="evidence", node_type="TextUnit", node_id=derived_id,
             properties=props, pack_id=pack_id,
@@ -297,30 +399,34 @@ def _store_text_under_derived_id(
         )
     except NodeIdentityConflict:
         if defer_conflict:
-            return "occupied", False
+            return "occupied", {}
         node_errors.append(derived_conflict_message(source_id, derived_id))
         stores["evidence_node"] = "rejected (derived id conflict)"
         logger.warning("_ingest_into_pack: derived id conflict for %s", source_id)
-        return "conflict", False
+        return "conflict", {}
     except ValueError as exc:
         node_errors.append(f"{source_id} (evidence/TextUnit): {client_error_text('_ingest_into_pack', exc)}")
         stores["evidence_node"] = f"error: {type_or_action(exc)}"
-        return "rejected", False
+        return "rejected", {}
     except Exception as exc:  # noqa: BLE001 -- per-item report, as the text branch does
         node_errors.append(
             f"{source_id} (evidence/TextUnit): {safe_tool_error('_ingest_into_pack', exc)}"
         )
         stores["evidence_node"] = f"error: {type_or_action(exc)}"
-        return "rejected", False
-    result_stores = result.get("stores") if isinstance(result, dict) else None
-    billable = store_write_succeeded(result_stores or {}, "graph")
-    failures = store_write_failures(result_stores or {})
+        return "rejected", {}
+    receipt = result if isinstance(result, dict) else {}
+    failures = store_write_failures(receipt.get("stores") or {})
     if failures:
         node_errors.append(f"{derived_id} (evidence/TextUnit): " + "; ".join(failures))
         stores["evidence_node"] = "; ".join(failures)
-        return "failed", billable
+        return "failed", receipt
     stores["evidence_node"] = f"ok (derived id for {source_id})"
-    return "stored", billable
+    return "stored", receipt
+
+
+def _refused(receipt: Any) -> str | None:
+    """The ``refused`` field of a write receipt (#952)."""
+    return receipt.get("refused") if isinstance(receipt, dict) else None
 
 
 def _warn_dropped_alias(dropped: str | None, kind: str, ident: str) -> None:
@@ -410,8 +516,16 @@ def _ingest_into_pack(
         names its source in its ``source_id`` property. A text stored at
         ``source_id`` itself has no such property, and its node id is the
         source. A different node type, space or pack still rejects the item.
-        So does a conflict on the final derived id. ``text_ingested`` is then
-        False.
+        So does a conflict on the final derived id.
+
+        ``text_ingested`` is True only when a store status confirms that the
+        text is saved (#1011). A rejected text, a write that failed before a store had
+        the text, and a write that was rolled back give False. It can be True
+        in a partial result: ``stores`` names the store that failed.
+
+        ``refused`` is in a partial result when a receipt of the builder or of
+        the source writer has it (#952). The first value in the order nodes,
+        edges, text is reported.
 
         A node item of the same request can have the id ``source_id``. That
         node can fail to land in the graph with a retryable error. Then the
@@ -426,7 +540,7 @@ def _ingest_into_pack(
         A partial result carries ``retryable`` and, when it is False,
         ``reject_codes`` (#480). The table "pack_ingest partial 결과의 retryable
         표" in docs/mcp-protocol-compat.md defines both. ``pack_create`` drops
-        both keys from its own response.
+        these keys and ``refused`` from its own response.
 
         Collapsing the two into one path would change ``added_nodes`` /
         ``evidence_node`` and the vector shape for existing callers, so it is
@@ -471,6 +585,8 @@ def _ingest_into_pack(
     # retryable. Errors outside the table in docs/mcp-protocol-compat.md
     # propagate and make no partial result.
     final_rejections: list[str] = []
+    # #952: the first ``refused`` value of the receipts, in the order nodes, edges, text.
+    refused: str | None = None
     # #484: node ids of this request that landed in the graph, and node ids
     # whose graph write failed for a retryable reason. The text must not take
     # an id that a node of this request still needs.
@@ -531,6 +647,7 @@ def _ingest_into_pack(
             # stores map instead, so a bare try/except here would count a
             # failed write as a success. Inspect the map explicitly.
             node_stores = node_result.get("stores") if isinstance(node_result, dict) else None
+            refused = refused or _refused(node_result)
             failures = store_write_failures(node_stores or {})
             if failures:
                 node_errors.append(
@@ -646,6 +763,7 @@ def _ingest_into_pack(
             # stores["graph"] = "no match (missing node: ...)" without
             # raising, so it must be read out of the stores map too.
             edge_stores = edge_result.get("stores") if isinstance(edge_result, dict) else None
+            refused = refused or _refused(edge_result)
             failures = store_write_failures(edge_stores or {})
             if failures:
                 edge_errors.append(
@@ -656,6 +774,16 @@ def _ingest_into_pack(
                 added_edges += 1
             if store_write_succeeded(edge_stores or {}, "graph"):
                 billable_write = True
+        except EdgeIdentityConflict as exc:
+            # #993: the text names the edge of the request only.
+            edge_errors.append(
+                f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
+                f"{client_error_text('_ingest_into_pack', exc)}"
+            )
+            logger.warning(
+                "_ingest_into_pack: edge identity conflict for %s -> %s",
+                item.get("from_id", "?"), item.get("to_id", "?"),
+            )
         except Exception as exc:
             edge_errors.append(
                 f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
@@ -706,14 +834,9 @@ def _ingest_into_pack(
             # vector), all tagged with pack_id.  builder.add_node handles vector
             # embedding internally, so we skip hybrid.ingest / upsert_source
             # to avoid duplicate writes under the same source_id.
-            node_props: dict[str, Any] = {"pack_id": pack_id, "text": text}
-            if meta.get("title"):
-                node_props["title"] = meta["title"]
-            if meta.get("source"):
-                node_props["source"] = meta["source"]
-            # #470: True when an identity check or the derived id refused the text.
-            # Such an item is not "ingested", as in the legacy branch below. A store
-            # failure does not set it: the write was attempted.
+            node_props = _text_node_props(pack_id, text, meta)
+            # #470: ``text_rejected`` is True when an identity check or the derived id
+            # refused the text. A store failure does not set it.
             try:
                 reason = _node_probe_conflict(
                     ctx, "evidence", "TextUnit", source_id, pack_id
@@ -726,6 +849,7 @@ def _ingest_into_pack(
                     if reason != CONFLICT_UNVERIFIABLE:
                         final_rejections.append(REJECT_FOREIGN_PACK)
                 else:
+                    embeddings.decide("text", source_id)
                     evidence_result = ctx["builder"].add_node(
                         space="evidence",
                         node_type="TextUnit",
@@ -742,6 +866,8 @@ def _ingest_into_pack(
                         if isinstance(evidence_result, dict)
                         else None
                     )
+                    refused = refused or _refused(evidence_result)
+                    text_ingested = _text_landed(evidence_stores or {})
                     failures = store_write_failures(evidence_stores or {})
                     if failures:
                         node_errors.append(
@@ -760,7 +886,7 @@ def _ingest_into_pack(
                 # text to a new TextUnit under a derived id and leaves that node
                 # unchanged.
                 derivable = _derivable_source(ctx, source_id, pack_id)
-                derived_id = derive_text_id(source_id) if derivable else None
+                derived_id, slot2_id = _derived_text_ids(source_id, text) if derivable else (None, None)
                 if derived_id is None:
                     # The marker is fixed. store_write_failures() does not read it
                     # as a failure because it has no "error:" or "no match" prefix.
@@ -779,13 +905,11 @@ def _ingest_into_pack(
                     # ``<id>#text-<digest of the text>``. Each text of a continued
                     # session gets its own TextUnit. A foreign pack at slot 1 stays
                     # a final refusal.
-                    outcome, billed = _store_text_under_derived_id(
+                    outcome, receipt = _store_text_under_derived_id(
                         ctx, pack_id, source_id, derived_id, node_props,
                         node_errors, stores, defer_conflict=True, create_load=create_load,
                     )
                     if outcome == "occupied":
-                        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-                        slot2_id = derive_text_id(source_id, digest)
                         if slot2_id is None:
                             node_errors.append(derived_conflict_message(source_id, derived_id))
                             stores["evidence_node"] = "rejected (derived id conflict)"
@@ -795,7 +919,7 @@ def _ingest_into_pack(
                             outcome = "conflict"
                         else:
                             derived_id = slot2_id
-                            outcome, billed = _store_text_under_derived_id(
+                            outcome, receipt = _store_text_under_derived_id(
                                 ctx, pack_id, source_id, derived_id, node_props,
                                 node_errors, stores, create_load=create_load,
                             )
@@ -805,7 +929,11 @@ def _ingest_into_pack(
                     if outcome == "stored":
                         evidence_node = derived_id
                         added_nodes += 1
-                    billable_write = billable_write or billed
+                    derived_stores = receipt.get("stores") or {}
+                    refused = refused or _refused(receipt)
+                    text_ingested = _text_landed(derived_stores)
+                    if store_write_succeeded(derived_stores, "graph"):
+                        billable_write = True
             except Exception as exc:
                 node_errors.append(f"{source_id} (evidence/TextUnit): {safe_tool_error('_ingest_into_pack', exc)}")
                 # Same shape as builder.py's _safe_store_status(exc) -- the
@@ -814,7 +942,6 @@ def _ingest_into_pack(
                 # writing a `stores[...]` marker from a caught exception
                 # rather than from a builder.add_node/add_edge return value.
                 stores["evidence_node"] = f"error: {type_or_action(exc)}"
-            text_ingested = not text_rejected
         else:
             # Legacy path: through the write_source chokepoint (#148/#74),
             # which now also materialises an evidence/TextUnit graph node
@@ -874,15 +1001,12 @@ def _ingest_into_pack(
                         evidence_node = source_id
                         added_nodes += 1
 
-                    text_ingested = True
-                    if not store_write_failures(write_stores) and not any(
-                        store_write_succeeded(write_stores, key)
-                        for key in ("graph", "documents", "chromadb")
-                    ):
+                    refused = refused or _refused(write_result)
+                    text_ingested = _text_landed(write_stores)
+                    if not text_ingested and not store_write_failures(write_stores):
                         # #928: a source id too long for a graph node, with no
                         # document store and no vector store. "skipped" and
                         # "unavailable" are not failures, but no store has the text.
-                        text_ingested = False
                         node_errors.append(f"{source_id}: no store saved the text")
 
     # #66 codex re-review, findings [4]/[6]: the billing gate must be
@@ -952,6 +1076,8 @@ def _ingest_into_pack(
         result_extra["retryable"] = retryable
         if not retryable:
             result_extra["reject_codes"] = sorted(set(final_rejections))
+        if refused:
+            result_extra["refused"] = refused
 
     return {
         "status": status,
@@ -1206,6 +1332,7 @@ def _write_reserved_anchor(
         ANCHOR_ABSENT,
         ANCHOR_GRAPH,
         ANCHOR_OPTIONAL_ONLY,
+        anchor_properties,
         anchor_verdict,
         probe_anchor,
     )
@@ -1277,12 +1404,7 @@ def _write_reserved_anchor(
             space="resource",
             node_type="Dataset",
             node_id=anchor_id,
-            properties={
-                "pack_id": slug,
-                "title": _clean_str(title),
-                "description": _clean_str(description or ""),
-                "created_by": "localcrab-mcp",
-            },
+            properties=anchor_properties(slug, _clean_str(title), _clean_str(description or "")),
             pack_id=slug,
             pack_anchor=True,
         )
@@ -1663,8 +1785,7 @@ def _holds_only_request_content(
     # goes to the next one only when the graph already has the one before.
     text_ids: list[str | None] = [source_id] if text else []
     if text and source_id and text_as_node:
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-        text_ids += [derive_text_id(source_id), derive_text_id(source_id, digest)]
+        text_ids += _derived_text_ids(source_id, text)
 
     graph = ctx["neo4j"]
     # One row more than the request can explain is enough for a "no".
@@ -1722,6 +1843,7 @@ def _load_reserved_pack(
     """
     from opencrab.pack.ownership import PACK_STATUS_CREATING
 
+    embeddings.decide("pack", slug)
     error, anchor_failures = _write_reserved_anchor(
         ctx, slug, subject_id, title, description, tool_name=tool_name, resumed=resumed,
     )
@@ -1754,6 +1876,129 @@ def _load_reserved_pack(
         if anchor_failures:
             error["anchor_errors"] = anchor_failures
     return error, ingest_result, anchor_failures
+
+
+def _requested_pack_id(title: str, pack_id: str | None) -> tuple[str, dict[str, Any] | None]:
+    """The id that ``pack_create`` tries first, or the refusal response. It reads no store."""
+    from opencrab.mcp.tools import _clean_str
+
+    explicit_pack_id = pack_id is not None
+    if explicit_pack_id and not pack_id:
+        # #180 후속: 빈 문자열은 "생략"이 아니라 "명시적으로 무효한 값"이다
+        # (design-v1.md 는 `is not None` 을 명시 기준으로 뒀고, 형제 진입점
+        # `fork_pack` 의 `new_pack_id=""` 도 같은 방식으로 즉시 거부한다).
+        # 이 가드가 없으면 아래 슬러그 파생이 조용히 자동 슬러그로 넘어가면서
+        # `explicit_pack_id=True` 와 모순돼, 자동 생성된 한글 슬러그가 아래의
+        # 명시적-pack_id 전용 형식 검증에 잘못 걸린다.
+        return "", {
+            "error": "pack_id was supplied as an empty string; omit the "
+            "parameter to auto-generate one from title"
+        }
+    slug = _clean_str(pack_id) if pack_id else _slugify(title)
+    if not slug:
+        return "", {"error": "Could not derive a valid pack_id from title."}
+    if explicit_pack_id:
+        # #180: format/length validation for a CALLER-SUPPLIED pack_id, run
+        # before any registry lookup (below) so a rejection never confirms
+        # or denies whether that exact slug is already taken (요구 2, 존재
+        # 비노출). The auto-slugged path (pack_id omitted) is NOT validated
+        # here -- its `allow_hangul=True` mismatch with PACK_ID_RE is a
+        # separate, already-known defect (issue backlog candidate), out of
+        # this issue's "명시적 pack_id" scope.
+        from opencrab.pack.ownership import PACK_ID_BUDGET, validate_pack_id_format
+
+        reason = validate_pack_id_format(slug, max_len=PACK_ID_BUDGET)
+        if reason is not None:
+            return "", {"error": reason}
+    return slug, None
+
+
+def _unfinished_creation(
+    ctx: dict[str, Any], owner_id: str, pack_id: str, *,
+    nodes: Any, edges: Any, text: str | None, title: str | None, source_id: str | None, text_as_node: bool,
+    match: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """The ``creating`` row that this request continues (``ownership.find_interrupted_creation``)."""
+    from opencrab.pack.ownership import find_interrupted_creation
+
+    return find_interrupted_creation(
+        ctx["sql"], owner_id, pack_id,
+        same_load=lambda candidate: _holds_only_request_content(
+            ctx, candidate, nodes=nodes, edges=edges, text=text,
+            source_id=source_id or _text_source_id(candidate, title, text), text_as_node=text_as_node,
+        ),
+        **(match or {}),
+    )
+
+
+def _content_stores(ctx: dict[str, Any]) -> Any:
+    from opencrab.pack.ownership import ContentStores
+
+    return ContentStores(ctx["neo4j"], ctx["mongo"], ctx["chroma"])
+
+
+def _creation_plan(
+    ctx: dict[str, Any], principal: Any, pack_id: str, title: str, description: str, content: dict[str, Any],
+    *, resumed: bool,
+) -> Any:
+    """The embeddings of ``_load_reserved_pack``: the anchor, then the content (#331).
+
+    A resumed creation continues only the row that the plan found. If another write
+    deletes that row, or replaces it, the request is refused.
+    """
+    from opencrab.pack.lifecycle import anchor_properties
+    from opencrab.pack.prepared_write import WritePlan, anchor_texts, read_generation
+
+    embeddings.expect("pack", pack_id)
+    anchor = anchor_texts(ctx["neo4j"], principal, pack_id, anchor_properties(pack_id, title, description))
+    groups = chain(anchor, _content_texts(ctx, principal, pack_id, **content))
+    if not resumed:
+        return WritePlan(ctx["chroma"], groups)
+    return WritePlan(ctx["chroma"], groups, read_generation(ctx["sql"], pack_id, must_exist=True))
+
+
+def _plan_create(
+    get_context: Callable[[], dict[str, Any]],
+    title: str,
+    pack_id: str | None = None,
+    description: str | None = None,
+    nodes: list[dict[str, Any]] | None = None,
+    edges: list[dict[str, Any]] | None = None,
+    text: str | None = None,
+    text_as_node: bool = True,
+) -> Any:
+    """``pack_create``가 임베딩할 글(#331). 예약이 받을 id를 같은 규칙으로 미리 고른다."""
+    from opencrab.auth import current_principal
+    from opencrab.mcp.tools import _clean_str
+    from opencrab.pack.ownership import free_pack_id
+
+    principal = current_principal()
+    slug, error = _requested_pack_id(title, pack_id)
+    if error is not None or not _object_items(nodes, edges):
+        return None
+    ctx = get_context()
+    if not getattr(ctx["neo4j"], "available", False):
+        return None
+    names = {"title": _clean_str(title), "description": _clean_str(description or "")}
+    unfinished = _unfinished_creation(
+        ctx, principal.user_id, slug, nodes=nodes, edges=edges, text=text, source_id=None,
+        text_as_node=text_as_node, match=names, title=title,
+    )
+    target = unfinished["pack_id"] if unfinished else free_pack_id(ctx["sql"], slug, _content_stores(ctx))
+    if target is None:
+        return None
+    return _creation_plan(ctx, principal, target, names["title"], names["description"], {
+        "nodes": nodes, "text": text, "source_id": _text_source_id(target, title, text),
+        "metadata": {"title": names["title"], "source": "pack_create"}, "text_as_node": text_as_node,
+    }, resumed=unfinished is not None)
+
+
+def _object_items(*groups: Any) -> bool:
+    """Is each given group a list of objects? None and an empty group count as absent."""
+    return all(
+        not items or (isinstance(items, list) and all(isinstance(item, dict) for item in items))
+        for items in groups
+    )
 
 
 @tool(
@@ -1841,6 +2086,7 @@ def _load_reserved_pack(
     order=13,
     access=AccessTier.WRITE,
     writes=True,
+    plan=_plan_create,
 )
 def pack_create(
     title: str,
@@ -1897,51 +2143,20 @@ def pack_create(
     from opencrab.mcp.tools import _clean_str, _get_context
     from opencrab.pack.ownership import (
         PACK_STATUS_READY,
-        ContentStores,
         anchor_node_id,
         begin_pack_creation,
-        find_interrupted_creation,
     )
 
     principal = current_principal()
     tenant_id = "default"
     subject_id = principal.user_id
-    explicit_pack_id = pack_id is not None
-    if explicit_pack_id and not pack_id:
-        # #180 후속: 빈 문자열은 "생략"이 아니라 "명시적으로 무효한 값"이다
-        # (design-v1.md 는 `is not None` 을 명시 기준으로 뒀고, 형제 진입점
-        # `fork_pack` 의 `new_pack_id=""` 도 같은 방식으로 즉시 거부한다).
-        # 이 가드가 없으면 아래 슬러그 파생이 조용히 자동 슬러그로 넘어가면서
-        # `explicit_pack_id=True` 와 모순돼, 자동 생성된 한글 슬러그가 아래의
-        # 명시적-pack_id 전용 형식 검증에 잘못 걸린다.
-        return {
-            "error": "pack_id was supplied as an empty string; omit the "
-            "parameter to auto-generate one from title"
-        }
-    slug = _clean_str(pack_id) if pack_id else _slugify(title)
-    if not slug:
-        return {"error": "Could not derive a valid pack_id from title."}
-    if explicit_pack_id:
-        # #180: format/length validation for a CALLER-SUPPLIED pack_id, run
-        # before any registry lookup (below) so a rejection never confirms
-        # or denies whether that exact slug is already taken (요구 2, 존재
-        # 비노출). The auto-slugged path (pack_id omitted) is NOT validated
-        # here -- its `allow_hangul=True` mismatch with PACK_ID_RE is a
-        # separate, already-known defect (issue backlog candidate), out of
-        # this issue's "명시적 pack_id" scope.
-        from opencrab.pack.ownership import PACK_ID_BUDGET, validate_pack_id_format
-
-        reason = validate_pack_id_format(slug, max_len=PACK_ID_BUDGET)
-        if reason is not None:
-            return {"error": reason}
-
-    for items in (nodes, edges):
+    slug, error = _requested_pack_id(title, pack_id)
+    if error is not None:
+        return error
+    if not _object_items(nodes, edges):
         # #939: such an item stops the content load, and the same request would
         # stop at it again. Refuse it before the reservation.
-        if items and not (
-            isinstance(items, list) and all(isinstance(item, dict) for item in items)
-        ):
-            return {"error": "nodes and edges must be arrays of objects"}
+        return {"error": "nodes and edges must be arrays of objects"}
 
     ctx = _get_context()
     graph = ctx["neo4j"]
@@ -1967,13 +2182,10 @@ def pack_create(
     # NEVER reported as an error (#143 invariant 7), so `slug` below may
     # differ from the caller's requested pack_id. The actually-assigned
     # pack_id is always in the response.
-    interrupted = find_interrupted_creation(
-        ctx["sql"], subject_id, slug,
-        title=_clean_str(title), description=_clean_str(description or ""),
-        same_load=lambda candidate: _holds_only_request_content(
-            ctx, candidate, nodes=nodes, edges=edges, text=text,
-            source_id=_text_source_id(candidate, title, text), text_as_node=text_as_node,
-        ),
+    interrupted = _unfinished_creation(
+        ctx, subject_id, slug, nodes=nodes, edges=edges, text=text, title=title, source_id=None,
+        text_as_node=text_as_node,
+        match={"title": _clean_str(title), "description": _clean_str(description or "")},
     )
     try:
         slug = interrupted["pack_id"] if interrupted else begin_pack_creation(
@@ -1982,7 +2194,7 @@ def pack_create(
             pack_id=slug,
             title=_clean_str(title),
             description=_clean_str(description or ""),
-            stores=ContentStores(graph, ctx["mongo"], ctx["chroma"]),
+            stores=_content_stores(ctx),
         )
     except Exception as exc:
         # #168: str(exc) here would put backend registry text straight into
@@ -2014,11 +2226,11 @@ def pack_create(
     if error is not None:
         return error
 
-    # #480: retryable and reject_codes belong to the pack_ingest contract. The
+    # #480: retryable, reject_codes and refused belong to the pack_ingest contract. The
     # anchor errors below are not part of them, so pack_create does not repeat
-    # the two keys.
+    # the keys.
     ingest_result = {
-        k: v for k, v in ingest_result.items() if k not in ("retryable", "reject_codes")
+        k: v for k, v in ingest_result.items() if k not in ("retryable", "reject_codes", "refused")
     }
     result = {
         "status": "ok",
@@ -2043,6 +2255,64 @@ def pack_create(
         result["status"] = "partial"
         result["anchor_errors"] = anchor_optional_failures
     return result
+
+
+def _plan_ingest(
+    get_context: Callable[[], dict[str, Any]],
+    pack_id: str,
+    nodes: list[dict[str, Any]] | None = None,
+    edges: list[dict[str, Any]] | None = None,
+    text: str | None = None,
+    title: str | None = None,
+    source_id: str | None = None,
+    text_as_node: bool = True,
+    create_if_missing: bool = False,
+    create_title: str | None = None,
+) -> Any:
+    """``pack_ingest``가 임베딩할 글(#331). 잃은 앵커, 노드, 원문의 순서다."""
+    from opencrab.auth import current_principal
+    from opencrab.mcp.tools import _clean_str
+    from opencrab.pack.lifecycle import lost_anchor_texts
+    from opencrab.pack.ownership import PackNotFoundError, assert_writable, free_pack_id
+    from opencrab.pack.prepared_write import WritePlan, read_generation
+
+    principal = current_principal()
+    ctx = get_context()
+    if not getattr(ctx["neo4j"], "available", False):
+        return None
+    requested, pack_id = pack_id, _clean_str(pack_id)
+    content = {
+        "nodes": nodes, "text": text, "source_id": source_id or _text_source_id(pack_id, title, text),
+        "metadata": _ingest_metadata(title), "text_as_node": text_as_node,
+    }
+    try:
+        assert_writable(ctx["sql"], principal, pack_id)
+    except PackNotFoundError:
+        if (
+            create_if_missing is not True or not isinstance(requested, str)
+            or not _creatable(pack_id, nodes, edges, text)
+        ):
+            return None
+        unfinished = _unfinished_creation(
+            ctx, principal.user_id, pack_id, nodes=nodes, edges=edges, text=text, title=title,
+            source_id=source_id, text_as_node=text_as_node,
+        )
+        if unfinished is None and free_pack_id(ctx["sql"], pack_id, _content_stores(ctx), exact=True) is None:
+            return None
+        return _creation_plan(
+            ctx, principal, pack_id, *_missing_pack_names(pack_id, create_title, unfinished), content,
+            resumed=unfinished is not None,
+        )
+    if not (nodes or edges or text):
+        return None
+    return WritePlan(
+        ctx["chroma"],
+        chain(
+            lost_anchor_texts(ctx["sql"], ctx["builder"], pack_id),
+            _content_texts(ctx, principal, pack_id, **content),
+        ),
+        read_generation(ctx["sql"], pack_id, must_exist=create_if_missing is True),
+    )
 
 
 @tool(
@@ -2187,6 +2457,7 @@ def pack_create(
     order=14,
     access=AccessTier.WRITE,
     writes=True,
+    plan=_plan_ingest,
 )
 def pack_ingest(
     pack_id: str,
@@ -2359,15 +2630,13 @@ def _pack_ingest_content(
     """The ``pack_ingest`` write step, shared by its existing-pack path and its
     ``create_if_missing`` path (#584) so that both derive the same source id
     and record the same metadata."""
-    from opencrab.mcp.tools import _clean_str
-
     return _ingest_into_pack(
         pack_id,
         nodes=nodes,
         edges=edges,
         text=text,
         source_id=source_id or _text_source_id(pack_id, title, text),
-        metadata={"title": _clean_str(title or ""), "source": "pack_ingest"},
+        metadata=_ingest_metadata(title),
         text_as_node=text_as_node,
         tenant_id="default",
         subject_id=subject_id,
@@ -2395,6 +2664,34 @@ def _creatable_content(nodes: Any, edges: Any, text: Any) -> bool:
         ):
             return False
     return bool(text or nodes or edges)
+
+
+def _creatable(pack_id: str, nodes: Any, edges: Any, text: Any) -> bool:
+    """Can ``create_if_missing`` make this pack, as far as the request itself tells?"""
+    from opencrab.pack.ownership import PACK_ID_BUDGET, validate_pack_id_format
+
+    return _creatable_content(nodes, edges, text) and (
+        validate_pack_id_format(pack_id, max_len=PACK_ID_BUDGET) is None
+    )
+
+
+def _missing_pack_names(
+    pack_id: str, create_title: Any, unfinished: dict[str, Any] | None
+) -> tuple[str, str]:
+    """The title and description of a pack that ``create_if_missing`` makes. A continued
+    pack keeps those of its row. A non-string title is ignored rather than converted into one."""
+    from opencrab.mcp.tools import _clean_str
+
+    if unfinished:
+        return unfinished["title"] or pack_id, unfinished["description"] or ""
+    return (_clean_str(create_title) if isinstance(create_title, str) else "") or pack_id, ""
+
+
+def _ingest_metadata(title: str | None) -> dict[str, Any]:
+    """The metadata that ``pack_ingest`` records with its text."""
+    from opencrab.mcp.tools import _clean_str
+
+    return {"title": _clean_str(title or ""), "source": "pack_ingest"}
 
 
 def _create_and_ingest(
@@ -2448,40 +2745,20 @@ def _create_and_ingest(
     not interleave with another writer in the same deployment. The lock
     does not span hosts.
     """
-    from opencrab.mcp.tools import _clean_str
-    from opencrab.pack.ownership import (
-        PACK_ID_BUDGET,
-        ContentStores,
-        find_interrupted_creation,
-        reserve_exact_pack_id,
-        validate_pack_id_format,
-    )
+    from opencrab.pack.ownership import reserve_exact_pack_id
 
-    if not _creatable_content(nodes, edges, text):
-        return not_found
-    if validate_pack_id_format(pack_id, max_len=PACK_ID_BUDGET) is not None:
+    if not _creatable(pack_id, nodes, edges, text):
         return not_found
 
-    # A non-string title is ignored rather than converted into one.
-    new_title = (
-        _clean_str(create_title) if isinstance(create_title, str) else ""
-    ) or pack_id
-    new_description = ""
-    interrupted = find_interrupted_creation(
-        ctx["sql"], subject_id, pack_id,
-        same_load=lambda candidate: _holds_only_request_content(
-            ctx, candidate, nodes=nodes, edges=edges, text=text,
-            source_id=source_id or _text_source_id(candidate, title, text),
-            text_as_node=text_as_node,
-        ),
+    interrupted = _unfinished_creation(
+        ctx, subject_id, pack_id, nodes=nodes, edges=edges, text=text, title=title, source_id=source_id,
+        text_as_node=text_as_node,
     )
-    if interrupted:
-        new_title = interrupted["title"] or pack_id
-        new_description = interrupted["description"] or ""
+    new_title, new_description = _missing_pack_names(pack_id, create_title, interrupted)
     try:
         reserved = interrupted is not None or reserve_exact_pack_id(
             ctx["sql"], subject_id, pack_id, title=new_title, description="",
-            stores=ContentStores(ctx["neo4j"], ctx["mongo"], ctx["chroma"]),
+            stores=_content_stores(ctx),
         )
     except Exception as exc:
         # #168: the response carries the type name only; the log has the rest.
@@ -2620,6 +2897,42 @@ def pack_publish(pack_id: str, visibility: str) -> dict[str, Any]:
     return {"status": "ok", "pack_id": pack["pack_id"], "visibility": pack["visibility"]}
 
 
+def _plan_pack_fork(
+    get_context: Callable[[], dict[str, Any]],
+    pack_id: str,
+    new_pack_id: str | None = None,
+    title: str | None = None,
+    description: str | None = None,
+) -> Any:
+    from opencrab.auth import current_principal
+    from opencrab.pack.fork import plan_fork
+
+    ctx = get_context()
+    return plan_fork(
+        ctx["sql"], ctx["neo4j"], ctx["chroma"], principal=current_principal(),
+        **_fork_arguments(pack_id, new_pack_id, title, description),
+    )
+
+
+def _fork_arguments(
+    pack_id: str, new_pack_id: str | None, title: str | None, description: str | None
+) -> dict[str, Any]:
+    """The arguments of ``fork_pack`` from the request. None must stay None, so
+    ``fork_pack`` can tell "not supplied, inherit from source" apart from "supplied
+    as an explicit empty override" (design §3)."""
+    from opencrab.mcp.tools import _clean_str
+
+    return {
+        "src_pack_id": _clean_str(pack_id),
+        **{
+            name: None if value is None else _clean_str(value)
+            for name, value in (
+                ("new_pack_id", new_pack_id), ("title", title), ("description", description),
+            )
+        },
+    }
+
+
 @tool(
     "pack_fork",
     {
@@ -2681,6 +2994,7 @@ def pack_publish(pack_id: str, visibility: str) -> dict[str, Any]:
     order=17,
     access=AccessTier.WRITE,
     writes=True,
+    plan=_plan_pack_fork,
 )
 def pack_fork(
     pack_id: str,
@@ -2723,26 +3037,15 @@ def pack_fork(
     (two-tier error model, completeness floor, H4 post-write verification).
     """
     from opencrab.auth import current_principal
-    from opencrab.mcp.tools import _clean_str, _get_context
+    from opencrab.mcp.tools import _get_context
     from opencrab.pack import fork as _fork
 
     principal = current_principal()
-    pack_id = _clean_str(pack_id)
-    # Only clean an explicitly-supplied value -- None must stay None so
-    # fork_pack can tell "not supplied, inherit from source" apart from
-    # "supplied as an explicit empty override" (design §3).
-    new_pack_id = _clean_str(new_pack_id) if new_pack_id is not None else None
-    title = _clean_str(title) if title is not None else None
-    description = _clean_str(description) if description is not None else None
-
     ctx = _get_context()
     return _fork.fork_pack(
         ctx["sql"], ctx["neo4j"], ctx["mongo"], ctx["chroma"], ctx["hybrid"], ctx["builder"],
         principal=principal,
-        src_pack_id=pack_id,
-        new_pack_id=new_pack_id,
-        title=title,
-        description=description,
+        **_fork_arguments(pack_id, new_pack_id, title, description),
     )
 
 

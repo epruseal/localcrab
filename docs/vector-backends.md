@@ -56,6 +56,11 @@
     CPU/메모리대역폭 바운드). 전역 고속화는 **binary 2단계 양자화(`VECTOR_ANN=binary`,
     아래 §4.1)로 해결**, 구현 완료.
   - pre-v1(v0.1.x) 라이브러리 — 파괴적 변경 가능성.
+  - KNN이 아닌 질의는 `pack_id` 조건이 있어도 가상 표 전체를 훑는다. 그래서 팩 하나의 수, id와
+    내보내기는 행 표와 청크 표에서 행을 고른다(`sqlite_vec_store.pack_rows_from`, #989). 비용은 가상
+    표를 훑을 때보다 훨씬 작지만, 행 표는 끝까지 읽는다. 저장소가 만드는 선언과 다르거나 그림자
+    표의 배치가 다르면 가상 표를 그대로 읽는다. 팩 삭제문, 삭제 앞의 독립 확인과 판본 이관은
+    가상 표를 읽는다. 청크가 없는 행이 있는 손상된 표도 가상 표를 읽어 전과 같은 오류를 낸다.
   - metadata 필터는 vec0 제약(컬럼 최대 16개, `= != < <= > >=` 6연산자, partition key
     최대 4개)에 묶임 — `pack_id` 등가 필터에는 충분하나 임의 중첩 쿼리는 미지원.
 
@@ -635,9 +640,23 @@ python scripts/repair_pgvector_legacy_none_owner.py --pg-url <dsn> \
 그 개수뿐이다. 한 배치 안의 충돌은 예외인데, 두 값 모두 호출자가 방금 넘긴 것이라 새로 드러나는
 것이 없다.
 
-**계약 밖**: 쓰기만 규율한다. `delete(ids)` 는 여전히 팩을 가리지 않고 그 id 의 행을 지운다.
-`add_texts` 도 게이트를 걸지 않는다(시간 소금 id 이고 두 백엔드가 중복 기본키를 이미 거부한다).
-게이트 도입 이전에 이미 넘어간 슬롯은 치유하지 않는다.
+**삭제도 같은 규칙을 쓴다(#307).** `delete(ids, pack_id=팩)` 은 그 팩의 행과 미소유 행만 지우고 남의 행은
+건너뛴다. 반환은 실제로 지운 행 수다. 조건은 `DELETE` 문 자신에 있어, 먼저 읽은 뒤 주인이 바뀌어도 남의
+행이 남는다. 팩을 대신해 지우는 코드는 `pack_id` 를 준다. 증분 마감이 그렇게 한다. `pack_id` 를 주지 않은
+`delete(ids)` 는 소유로 거르지 않는다. 소유를 다른 수단으로 확인한 수리 도구와 관리 작업만 쓴다. 단일 SQLite
+의 쓰기 단위는 어느 쪽이든 요청 팩의 것이 아닌 행을 지우려는 호출 전체를 거부한다.
+
+위의 레거시 `'None'` 행은 삭제에서도 남의 것으로 읽힌다. 그 행을 고치기 전에는 마감이 지우지 않으므로
+원본 없는 벡터로 남을 수 있다. 수리 도구(#306)를 먼저 돌린다.
+
+**미소유 슬롯은 먼저 쓰는 팩이 가진다(#307).** 백필과 마이그레이션이 이 길로 주인을 채운다. 금지하면 그
+행은 어떤 쓰기로도 고쳐지지 않는다. 수리 도구가 슬롯의 주인을 바꿀 때 미소유 상태를 거치면 다른 팩이 먼저
+가져갈 수 있다. `opencrab.pack.repair` 는 지우기와 쓰기를 한 쓰기 단위에서 하므로 그 상태가 밖에 보이지
+않는다. 단일 SQLite 의 쓰기 단위는 미소유 행의 쓰기와 삭제를 모두 거부한다.
+
+**계약 밖**: `add_texts` 에는 소유 검사가 없다. 이미 있는 id 는 미소유 행까지 두 백엔드의 기본키가 거부하므로
+남의 슬롯을 덮을 수 없고, 제품 코드에 호출자가 없다. 게이트 도입 이전에 이미 넘어간 슬롯은 이 규칙이
+치유하지 않는다. 단일 SQLite 에서는 `opencrab packs repair-rows` 가 고친다.
 
 한 배치 안에서 같은 id 가 **같은 소유 상태**를 두 번 주장하면 통과하고 마지막 값이 남는다. 같은 팩을
 두 번 대는 것도, 소유 없음을 두 번 대는 것도 여기 든다. 이것이 모든 백엔드의 계약이다(#308). 배치를
@@ -656,7 +675,7 @@ python scripts/repair_pgvector_legacy_none_owner.py --pg-url <dsn> \
 허용하지만, import 는 이미 있는 id 를 소유자와 무관하게 거부한다. **따라서 fork 는 id 재매핑이
 필수다.**
 
-재현: `pytest tests/test_vector_slot_ownership.py`,
+재현: `pytest tests/test_vector_slot_ownership.py`, `pytest tests/test_vector_delete_ownership.py`,
 `pytest tests/test_store_concurrency.py -k SlotOwnership`,
 `pytest tests/test_pack_load.py -k SlotOwnershipThroughTheRealStores`
 

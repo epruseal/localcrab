@@ -306,7 +306,9 @@ def test_rest_query_selects_by_anchor_text(world, monkeypatch):
     for name, store in (("graph", world.graph), ("vector", world.vec), ("doc", world.docs), ("sql", world.sql)):
         monkeypatch.setattr(api, f"make_{name}_store", lambda s, store=store: store)
     auth = api.AuthContext(user_id=world.principal.user_id, tier="free", principal=world.principal)
-    out = api.query_ontology(api.QueryRequest(question=ANCHOR_QUERY, auto_pack=True), auth, api._build_context())
+    ctx = api._build_context()
+    out = api.query_ontology(api.QueryRequest(question=ANCHOR_QUERY, auto_pack=True), auth, ctx)
+    ctx.records.close()  # the test closes the stores itself (#949)
     assert [(p["pack_id"], p["score"]) for p in out["selected_packs"]] == [("p-one", 12.0)]
 
 

@@ -7,8 +7,10 @@ import logging
 import os
 import threading
 import time
+from collections import Counter, deque
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
@@ -56,6 +58,12 @@ from opencrab.ontology.builder import (
 )
 from opencrab.ontology.impact import ImpactEngine
 from opencrab.ontology.query import HybridQuery
+from opencrab.pack.prepared_write import (
+    WritePlan,
+    plan_nodes,
+    plan_source,
+    prepared_write,
+)
 from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
@@ -260,6 +268,7 @@ class ApiContext:
     sql: Any
     hybrid: HybridQuery
     impact: ImpactEngine
+    records: _RecordQueue = field(default_factory=lambda: _RecordQueue())
 
 
 def _tier() -> str:
@@ -327,35 +336,128 @@ def _source_owner(docs: Any, source_id: str) -> str | None:
 def _log_event(docs: Any, event_type: str, user_id: str, details: dict[str, Any]) -> None:
     """Write one audit or metering row. A lost row never changes the response.
 
-    #945: each lost row leaves one WARNING. It carries only fixed identifiers: the
-    event type, the metered endpoint and the error type. The details hold the
-    question and an exception text can hold a path or a row value, so neither is
-    logged.
+    In single SQLite file mode the write waits for ``write.lock``. A request that does
+    not hold that lock uses ``ApiContext.records`` instead (#949).
     """
+    reason = _write_event(docs, event_type, user_id, details)
+    if reason is not None:
+        _warn_event_lost(event_type, details, reason)
+
+
+def _write_event(
+    docs: Any, event_type: str, user_id: str, details: dict[str, Any], timestamp: datetime | None = None
+) -> str | None:
+    """Write the row. Return None, or the reason why it is lost."""
     if not _docs_available(docs):
-        _warn_event_lost(event_type, details, "unavailable")
-        return
-
+        return "unavailable"
     try:
-        docs.log_event(event_type, subject_id=user_id, details=details)
-        return
-    except TypeError:
-        pass
-    except Exception as exc:
-        _warn_event_lost(event_type, details, db_errors.safe_error_text(exc))
-        return
-
-    try:
-        docs.log_event(event_type, payload=details, actor=user_id)
-    except Exception as exc:
-        _warn_event_lost(event_type, details, db_errors.safe_error_text(exc))
+        docs.log_event(event_type, subject_id=user_id, details=details, timestamp=timestamp)
+    except Exception as exc:  # noqa: BLE001 -- the caller logs the reason
+        return db_errors.safe_error_text(exc)
+    return None
 
 
 def _warn_event_lost(event_type: str, details: dict[str, Any], reason: str) -> None:
+    """#945: each lost row leaves one WARNING. It carries only fixed identifiers: the
+    event type, the metered endpoint and the error type. The details hold the question
+    and an exception text can hold a path or a row value, so neither is logged.
+    """
     logger.warning(
         "REST audit record lost: event=%s endpoint=%s error=%s",
         event_type, details.get("endpoint", "-"), reason,
     )
+
+
+# How many rows can wait for the writer. A row is small (the question is cut at 240
+# characters). The limit bounds the memory and the rows that a killed process loses.
+_RECORD_LIMIT = 1000
+
+
+class _RecordQueue:
+    """The audit and metering rows of requests that must not wait for them (#949).
+
+    One daemon thread writes the rows in the order of ``add``. Each row has the time of
+    its ``add``. ``_changed`` guards the state. No write and no thread wait runs under it.
+    """
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._waiting: deque[tuple[Any, str, str, dict[str, Any], datetime]] = deque()
+        self._writing: tuple[Any, str, str, dict[str, Any], datetime] | None = None
+        self._writer: threading.Thread | None = None
+        self._closed = False
+
+    def add(self, docs: Any, event_type: str, user_id: str, details: dict[str, Any]) -> None:
+        with self._changed:
+            reason = self._refusal()
+            if reason is None:
+                self._waiting.append((docs, event_type, user_id, details, datetime.now(UTC)))
+                self._changed.notify()
+        if reason is not None:
+            _warn_event_lost(event_type, details, reason)
+
+    def _refusal(self) -> str | None:
+        if self._closed:
+            return "server stopped"
+        if len(self._waiting) >= _RECORD_LIMIT:
+            return "queue full"
+        if self._writer is None or not self._writer.is_alive():  # a log handler can raise in the thread
+            writer = threading.Thread(target=self._write, name="rest-records", daemon=True)
+            try:
+                writer.start()
+            except RuntimeError as exc:  # the process has no thread left
+                return db_errors.safe_error_text(exc)
+            self._writer = writer
+        return None
+
+    def _write(self) -> None:
+        while True:
+            with self._changed:
+                self._changed.wait_for(lambda: self._waiting or self._closed)
+                if not self._waiting:
+                    return
+                row = self._writing = self._waiting.popleft()
+            reason = _write_event(*row)
+            with self._changed:
+                reported = self._writing is None  # ``abandon`` named this row
+                self._writing = None
+            if reason is not None and not reported:
+                _warn_event_lost(row[1], row[3], reason)
+
+    def close(self) -> None:
+        """Take no more rows. Return when the thread has written the waiting rows and ended.
+
+        The wait has no limit: no store closes under a write. The server ends this
+        cleanup at the limit of ``mcp_shutdown_scope`` and then calls ``abandon``.
+        """
+        with self._changed:
+            self._closed = True
+            self._changed.notify()
+            writer = self._writer
+        if writer is not None:
+            writer.join()
+
+    def abandon(self) -> None:
+        """Name the rows that have no result when the server ends.
+
+        A waiting row is lost: no thread takes it after this call. The row that the thread
+        writes now can still reach the store, so it is only not confirmed. This runs after
+        the limit of the cleanup, so lost rows with the same identifiers share one line.
+        """
+        with self._changed:
+            self._closed = True
+            writing, self._writing = self._writing, None
+            waiting = list(self._waiting)
+            self._waiting.clear()
+            self._changed.notify()
+        if writing is not None:
+            logger.warning(
+                "REST audit record not confirmed: event=%s endpoint=%s",
+                writing[1], writing[3].get("endpoint", "-"),
+            )
+        counts = Counter((row[1], row[3].get("endpoint", "-")) for row in waiting)
+        for (event_type, endpoint), count in counts.items():
+            _warn_event_lost(event_type, {"endpoint": endpoint}, f"server stopped count={count}")
 
 
 def _count_in_store(docs: Any, method: str, *args: str) -> CountResult:
@@ -396,16 +498,13 @@ def _recent_activity(docs: Any, user_id: str, limit: int = 8) -> list[dict[str, 
     ]
 
 
-def _meter_call(ctx: ApiContext, auth: AuthContext, endpoint: str) -> None:
+def _meter_call(ctx: ApiContext, auth: AuthContext, endpoint: str, *, in_write_lock: bool = False) -> None:
+    """Meter one request. A caller that holds ``write.lock`` writes the row at once (#949)."""
     if auth.tier != "api":
         return
 
-    _log_event(
-        ctx.docs,
-        "api_meter",
-        auth.user_id,
-        {"endpoint": endpoint, "tier": auth.tier},
-    )
+    record = _log_event if in_write_lock else ctx.records.add
+    record(ctx.docs, "api_meter", auth.user_id, {"endpoint": endpoint, "tier": auth.tier})
 
 
 def _build_context() -> ApiContext:
@@ -466,6 +565,7 @@ def _close_context(ctx: ApiContext | None) -> None:
         return
 
     _stop_bm25_worker(getattr(ctx, "hybrid", None))
+    ctx.records.close()
     for store_name in ("graph", "docs", "vector", "sql"):
         store = getattr(ctx, store_name, None)
         close = getattr(store, "close", None)
@@ -495,17 +595,23 @@ async def lifespan(app: FastAPI) -> Any:
     def close() -> None:
         _close_context(getattr(app.state, "context", None))
 
-    async with mcp_shutdown_scope(close):
-        # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
-        # 그래서 기동 단계만 감싼다. yield는 밖에 두어 종료 단계의 예외는 그대로 둔다.
-        with db_errors.reraise_redacted(logger, "API startup failed"):
-            app.state.context = _build_context()
-            # #147: the registry/graph reconciliation guard needs a live sql + graph
-            # store, so it cannot run before _build_context() the way
-            # refuse_stale_shared_secret_env() does -- there is nothing to check
-            # against yet at that point.
-            assert_registry_covers_graph(app.state.context.sql, app.state.context.graph)
-        yield
+    try:
+        async with mcp_shutdown_scope(close):
+            # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
+            # 그래서 기동 단계만 감싼다. yield는 밖에 두어 종료 단계의 예외는 그대로 둔다.
+            with db_errors.reraise_redacted(logger, "API startup failed"):
+                app.state.context = _build_context()
+                # #147: the registry/graph reconciliation guard needs a live sql + graph
+                # store, so it cannot run before _build_context() the way
+                # refuse_stale_shared_secret_env() does -- there is nothing to check
+                # against yet at that point.
+                assert_registry_covers_graph(app.state.context.sql, app.state.context.graph)
+            yield
+    finally:
+        # #949: a request that still runs, or a cleanup over its limit, leaves rows here.
+        ctx = getattr(app.state, "context", None)
+        if ctx is not None:
+            ctx.records.abandon()
 
 
 app = FastAPI(
@@ -722,8 +828,18 @@ def ingest_text(
     metadata = dict(payload.metadata)
     metadata.setdefault("source_id", source_id)
 
+    def plan() -> WritePlan | None:
+        try:
+            _enforce_ingest_limits(ctx, auth, source_id)
+        except HTTPException:
+            return None  # the write refuses this request under the lock
+        return plan_source(
+            docs=ctx.docs, vector=ctx.vector, sql=ctx.sql, principal=auth.principal,
+            pack_id=None, text=payload.text, source_id=source_id, metadata=metadata,
+        )
+
     try:
-        with write_lock():
+        with prepared_write("rest: ingest", plan, write_lock):
             _enforce_ingest_limits(ctx, auth, source_id)
             # IngestRequest carries no pack_id field, so every REST ingest lands
             # in the caller's default pack (unlike /api/nodes /api/edges, which
@@ -761,7 +877,7 @@ def ingest_text(
                         "tier": auth.tier,
                     },
                 )
-                _meter_call(ctx, auth, "/api/ingest")
+                _meter_call(ctx, auth, "/api/ingest", in_write_lock=True)
     except HTTPException:
         raise
     except IdentityUnverifiableError as exc:
@@ -960,7 +1076,7 @@ def query_ontology(
         # #810 HS1 (design 8.1): a version store reserves the as_of block first.
         **({"reserve": ("as_of", version.as_of(), version.always_as_of())} if version is not None else {}),
     )
-    _log_event(
+    ctx.records.add(
         ctx.docs,
         "query",
         auth.user_id,
@@ -996,7 +1112,7 @@ def analyse_impact(
                 "change_type": payload.change_type,
             },
         )
-        _meter_call(ctx, auth, "/api/impact")
+        _meter_call(ctx, auth, "/api/impact", in_write_lock=True)
     return result
 
 
@@ -1106,7 +1222,14 @@ def add_node(
     try:
         # Without a pack_id this waits for write.lock too, so it is inside the try (#927).
         target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
-        with principal_scope(auth.principal), write_lock():
+
+        def plan() -> WritePlan | None:
+            return plan_nodes(
+                graph=ctx.graph, vector=ctx.vector, sql=ctx.sql, principal=auth.principal, pack_id=target_pack_id,
+                nodes=[payload.model_dump(include={"space", "node_type", "node_id", "properties"})],
+            )
+
+        with principal_scope(auth.principal), prepared_write("rest: add_node", plan, write_lock):
             response = builder.add_node(
                 payload.space,
                 payload.node_type,
@@ -1118,7 +1241,7 @@ def add_node(
             # raise. Meter only a write that the graph confirmed, as MCP does (#66).
             landed = not graph_write_failed(response.get("stores") or {})
             if landed:
-                _meter_call(ctx, auth, "/api/nodes")
+                _meter_call(ctx, auth, "/api/nodes", in_write_lock=True)
     except IdentityUnverifiableError as exc:
         raise _write_raised("add_node", exc) from None
     except (ValueError, NodeIdentityConflict) as exc:
@@ -1179,7 +1302,7 @@ def add_edge(
             # #927: see add_node.
             landed = not graph_write_failed(response.get("stores") or {})
             if landed:
-                _meter_call(ctx, auth, "/api/edges")
+                _meter_call(ctx, auth, "/api/edges", in_write_lock=True)
     except IdentityUnverifiableError as exc:
         raise _write_raised("add_edge", exc) from None
     except (ValueError, NodeIdentityConflict, EdgeIdentityConflict) as exc:
@@ -1221,8 +1344,13 @@ def record_versions_endpoint(
     from opencrab.auth import principal_scope
     from opencrab.versions import entry
 
+    def plan() -> WritePlan | None:
+        return entry.plan_versions(
+            payload, graph=ctx.graph, docs=ctx.docs, vector=ctx.vector, sql=ctx.sql, principal=auth.principal
+        )
+
     try:
-        with principal_scope(auth.principal), write_lock():
+        with principal_scope(auth.principal), prepared_write("rest: record_versions", plan, write_lock):
             response = entry.record(payload, graph=ctx.graph, docs=ctx.docs, vec=ctx.vector, sql=ctx.sql,
                                     principal=auth.principal, channel="rest", hybrid=ctx.hybrid)
     except Exception as exc:  # noqa: BLE001 -- 예외 원문을 응답과 기록에 싣지 않는다(관측 규칙)

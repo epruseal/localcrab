@@ -651,8 +651,8 @@ def test_candidate_whose_type_changed_after_the_snapshot_is_kept(tmp_path, monke
 def test_input_node_without_a_graph_row_holds_its_chunk_source_and_slot(tmp_path, monkeypatch, layout):
     """노드는 입력에 남고 같은 id 청크만 빠졌는데 재판정 전에 그래프 행이 사라지면 원본과 슬롯을 남긴다.
 
-    원본을 지우고 슬롯만 남기면 소유 행 없는 슬롯이 된다. 슬롯을 지우면 그 사이 다른 팩이 같은 id 로
-    쓴 슬롯을 지울 수 있다. 그래프 행이 돌아온 다음 실행은 원본만 지우고 슬롯을 남긴다.
+    원본을 지우고 슬롯만 남기면 소유 행 없는 슬롯이 된다. 그래프 행이 돌아온 다음 실행은 원본만 지우고
+    슬롯을 남긴다.
     """
     env = _Env(layout, tmp_path / layout, monkeypatch)
     try:
@@ -1422,10 +1422,10 @@ def test_foreign_graph_does_not_keep_owned_stale_chunk_slot(tmp_path, monkeypatc
             if slot == "lookup_failed" and "o1" in ids:
                 raise RuntimeError("injected owner lookup failure")
             return owners(conn, ids)
-        def remove(ids):
+        def remove(ids, **kwargs):
             if "o1" in ids and slot == "delete_failed":
                 raise RuntimeError("injected vector delete failure")
-            result = delete(ids)
+            result = delete(ids, **kwargs)
             if "o1" in ids and slot == "crash":
                 raise Interrupted()
             return result

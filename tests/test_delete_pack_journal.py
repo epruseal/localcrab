@@ -264,7 +264,8 @@ def _reopen(tmp_path, pack_name: str, snapshot: dict, axis: str) -> None:
 class _FakeSqlVec:
     """`sql` 모양의 벡터 저장소 대역. 메모리 SQLite 표에 `{node_id: pack_id}` 행을 담는다.
 
-    `_conn` 이 이 객체 자신이다. 벡터 표의 조회와 삭제를 차례로 기록하고,
+    `_conn` 이 이 객체 자신이다. 벡터 표의 조회와 삭제를 차례로 기록하고(표 배치를 확인하는
+    스키마 조회는 세지 않는다, #989),
     `fail_selects` 에 든 순번(1부터)의 조회와 `fail_deletes` 인 동안의 삭제를 실패시킨다."""
 
     available = True
@@ -285,7 +286,7 @@ class _FakeSqlVec:
             self.deletes.append(params)
             if self.fail_deletes:
                 raise sqlite3.OperationalError("injected delete failure")
-        else:
+        elif "sqlite_master" not in sql:
             self.selects.append(params)
             if len(self.selects) in self.fail_selects:
                 raise sqlite3.OperationalError("injected select failure")

@@ -562,6 +562,12 @@ opencrab status
 
 첫째 거부를 200으로 받던 호출자는 그 쓰기가 저장되지 않았으므로 다시 보낸다. 둘째 거부의 `detail`을 문자열로 읽던 호출자는 `detail.error`를 읽는다.
 
+### MCP 호출자가 확인할 것
+
+- `pack_ingest`와 `pack_create`의 `text_ingested`는 이제 저장소가 본문을 확인했을 때만 true다(#1011). 1.4.0은 저장을 시도하기만 해도 true였다. 새로 false가 되는 결과는 모두 전에도 `status: "partial"`이었다. 뜻은 [MCP 문서](./mcp-protocol-compat.md#pack_ingest의-text_ingested와-refused)에 있다.
+- `pack_ingest`의 partial 결과에 `refused`가 더 있을 수 있다. `retryable`과 `reject_codes`는 그대로다.
+- `ontology_add_edge`와 `pack_ingest`의 엣지 식별 충돌은 예외 형 이름 대신 `edge identity conflict: (<출발 id>, <관계>, <도착 id>)`를 담아 알린다(#993). 형 이름으로 충돌을 가리던 코드는 이 문구를 본다.
+
 ## 15. 원문 변경 기록과 옛 코드로 되돌리기
 
 문서 저장소의 표 `doc_source_changes`와 트리거 셋은 저장이 끼어도 다음 검색이 원문 FTS 행 지도를 전부 다시 만들지 않게 한다(#955). 동작은 [원문 FTS 문서 3절](issue-814-fts-scope-stats.md#3-흐름-opencrabstores_source_fts_rankpy)에 있다. 이관 명령은 없다. 기록이 없는 SQLite 저장소에 처음으로 원문을 저장하는 호출이 그 쓰기 트랜잭션 안에서 만든다. 옛 행을 채우지 않으므로 만드는 시간은 저장소 크기와 무관하다. 저장소를 열거나 읽기만 하는 명령은 만들지 않는다. 기록이 없어도 검색 결과는 같고 느릴 뿐이다. PostgreSQL 저장소는 바뀌지 않는다.

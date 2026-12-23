@@ -365,7 +365,7 @@ def test_rest_writes_one_audit_event_and_the_cli_prints_a_warning_once(env, monk
     import apps.api.main as api
 
     events = []
-    monkeypatch.setattr(api, "_log_event", lambda docs, kind, *a: events.append(kind))
+    monkeypatch.setattr(api, "_write_event", lambda docs, kind, *a: events.append(kind))
     calls = withdraw_at(env, monkeypatch, HybridQuery, "_graph_expand", "private", before=False)
     env.ask("rest")
     assert len(calls) == 2 and events == ["query"]

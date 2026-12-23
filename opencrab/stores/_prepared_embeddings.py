@@ -1,0 +1,190 @@
+"""쓰기 요청 하나가 write.lock을 잡기 전에 만든 임베딩을 잠금 안에서 꺼내 쓴다(#331, #934).
+
+임베딩은 몇 초가 걸리고 저장소를 읽지 않는다. 잠금 안에서 만들면 그동안 다른 프로세스의 쓰기가 모두
+기다린다. 그래서 요청의 입구가 표를 열고(``request_scope``) 쓸 글을 미리 임베딩한 뒤(``prepare``) 잠금을
+잡는다. 쓰기 함수는 이 표를 모른다. 벡터 저장소의 ``_embed``가 표를 먼저 보고, 없는 글만 그 자리에서 만든다.
+그래서 준비가 빗나가도 저장 결과는 같고, 잠금 안에서 만든 수만 기록에 남는다.
+
+값은 글로만 정해진다. 같은 글은 한 번이라도 성공하면 그 벡터를 쓰고, 실패만 했으면 준비하는 동안 다음
+차례에 다시 시도한다. 잠금 안에서는 실패한 글을 다시 시도하지 않고 준비할 때의 예외를 올린다. 쓰기 함수는
+그 자리에서 임베딩이 실패한 것과 같게 처리한다.
+"""
+
+from __future__ import annotations
+
+import logging
+from array import array
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from time import monotonic
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+# 잠금 안에서 임베딩한 이유. 기록에는 이 낱말만 나온다.
+NO_DEFAULT_PACK = "no_default_pack"
+PREPARE_FAILED = "prepare_failed"
+STATE_CHANGED = "state_changed"
+MISMATCH = "mismatch"
+
+
+@dataclass
+class _Table:
+    # 열쇠는 임베딩 함수, 차원, 글이다(``_key``).
+    vectors: dict[tuple[int, int, str], array[float]] = field(default_factory=dict)
+    failures: dict[tuple[int, int, str], Exception] = field(default_factory=dict)
+    preparing: bool = False
+    retry: bool = False
+    locked: bool = False
+    seconds: float = 0.0
+    reason: str = MISMATCH
+    expected: dict[str, str] = field(default_factory=dict)
+    changed: set[str] = field(default_factory=set)
+    inside: Counter[str] = field(default_factory=Counter)
+
+
+_current: ContextVar[_Table | None] = ContextVar("prepared_embeddings", default=None)
+
+
+def _key(store: Any, text: str) -> tuple[int, int, str]:
+    """벡터를 정하는 것은 임베딩 함수와 차원과 글이다.
+
+    저장소 객체는 열쇠가 되지 못한다. PostgreSQL의 판본 쓰기와 포크는 저장소의 사본으로 쓴다.
+    """
+    return id(store._ef), store._dim, text
+
+
+def embed(store: Any, texts: list[str], make: Callable[[list[str]], list[list[float]]]) -> list[list[float]]:
+    """``texts``의 벡터를 표에서 꺼내고 없는 것만 ``make``로 만든다. 표가 없으면 ``make``를 그대로 부른다."""
+    table = _current.get()
+    if table is None:
+        return make(texts)
+    keys = [_key(store, text) for text in texts]
+    missing = []
+    for key in dict.fromkeys(keys):
+        if key in table.vectors:
+            continue
+        if key in table.failures and not table.retry:
+            raise table.failures[key]
+        missing.append(key)
+    if missing:
+        if table.locked:
+            table.inside[STATE_CHANGED if table.changed else table.reason] += len(missing)
+        try:
+            made = [array("d", vector) for vector in make([text for *_, text in missing])]
+        except Exception as exc:
+            if table.preparing:
+                table.failures.update(dict.fromkeys(missing, exc))
+            raise
+        for key, vector in zip(missing, made):
+            table.vectors[key] = vector
+            table.failures.pop(key, None)
+    return [list(table.vectors[key]) for key in keys]
+
+
+def prepare(
+    store: Any, groups: Iterable[Sequence[str]], *, retry: bool = True, all_or_nothing: bool = False
+) -> None:
+    """열린 표에 글 묶음을 채운다. 묶음 하나가 임베딩 호출 하나다. 실패는 표에 남기고 다음 묶음으로 간다.
+
+    ``retry``가 거짓이면 이미 실패한 글을 다시 만들지 않는다. ``all_or_nothing``이면 첫 실패에서 멈춘다. 쓰기도
+    그 글에서 요청 전체를 거부한다. 쓸 수 없는 저장소는 건너뛴다.
+    """
+    table = _current.get()
+    make = getattr(store, "prepare_upsert_vectors", None)
+    if table is None or make is None or not getattr(store, "available", False):
+        return
+    started = monotonic()
+    before = table.preparing, table.retry
+    table.preparing, table.retry = True, retry
+    try:
+        for group in groups:
+            if group:
+                try:
+                    make(list(group))
+                except Exception:  # noqa: BLE001 -- 예외는 표에 있고, 쓰기가 자기 차례에 올린다.
+                    if all_or_nothing:
+                        break
+    finally:
+        table.preparing, table.retry = before
+        table.seconds += monotonic() - started
+
+
+@contextmanager
+def _open(table: _Table) -> Iterator[None]:
+    token = _current.set(table)
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
+@contextmanager
+def request_scope(label: str) -> Iterator[None]:
+    """쓰기 요청 하나의 표를 연다. 요청이 끝나면 표를 버리고 기록 한 줄을 남긴다."""
+    table = _Table()
+    try:
+        with _open(table):
+            yield
+    finally:
+        if table.vectors or table.failures or table.inside:
+            logger.info(
+                "write embeddings: %s texts=%d failed=%d seconds=%.3f under_lock=%d reasons=%s",
+                label, len(table.vectors) + len(table.failures), len(table.failures), table.seconds,
+                sum(table.inside.values()), ",".join(f"{k}:{v}" for k, v in sorted(table.inside.items())) or "-",
+            )
+
+
+@contextmanager
+def under_lock() -> Iterator[None]:
+    """이 블록에서 새로 만드는 임베딩을 잠금 안에서 만든 것으로 센다."""
+    table = _current.get()
+    if table is None:
+        yield
+        return
+    before, table.locked = table.locked, True
+    try:
+        yield
+    finally:
+        table.locked = before
+
+
+def note_reason(reason: str) -> None:
+    """이 뒤에 잠금 안에서 만드는 글의 이유를 정한다. 표가 없으면 아무것도 하지 않는다."""
+    table = _current.get()
+    if table is not None:
+        table.reason = reason
+
+
+def expect(kind: str, value: str) -> None:
+    """준비할 때 정한 id다. ``decide``가 잠금 안에서 정한 값과 비교한다."""
+    table = _current.get()
+    if table is not None:
+        table.expected[kind] = value
+
+
+def decide(kind: str, value: str) -> None:
+    """잠금 안에서 정한 id다. 준비할 때와 다르면 이 뒤의 임베딩은 다른 쓰기가 상태를 바꾼 탓이다."""
+    table = _current.get()
+    if table is None:
+        return
+    if table.expected.get(kind, value) == value:
+        table.changed.discard(kind)
+    else:
+        table.changed.add(kind)
+
+
+@contextmanager
+def embedded_first(store: Any, texts: Sequence[str]) -> Iterator[None]:
+    """첫 저장소에 커밋하기 전에 글을 임베딩해 둔다(#934).
+
+    저장소마다 따로 커밋하는 배치에서 임베딩하는 동안 프로세스가 죽어도 그래프에만 행이 남지 않는다.
+    요청의 표가 이미 열려 있으면 그 표를 쓰고, 이미 준비한 글은 다시 만들지 않는다.
+    """
+    with nullcontext() if _current.get() is not None else _open(_Table()):
+        # 준비가 이미 실패한 글은 쓰기가 자기 차례에 그 예외를 올린다.
+        prepare(store, [texts], retry=False)
+        yield

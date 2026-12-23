@@ -508,21 +508,14 @@ def test_filled_preview_matches_apply(env):
         assert [row["result"] for row in report["batches"][0]["items"]] == ["corrected", "recorded"]
 
 
-@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("when", ["before_auth", "after_auth", "embedding"])
 @pytest.mark.parametrize("day", [1, 9])
-def test_owner_swap_does_not_reveal_new_build_or_state(env, monkeypatch, dry_run, day):
-    """다른 연결이 인가 직후 팩을 교체해도 새 소유자의 빌드와 판본 상태를 노출하지 않는다."""
-    _check_owner_swap(env, monkeypatch, dry_run, day, before_auth=False)
+def test_owner_swap_does_not_reveal_new_build_or_state(env, monkeypatch, when, day):
+    """다른 연결이 팩을 교체해도 새 소유자의 빌드와 판본 상태를 노출하지 않는다.
 
-
-@pytest.mark.parametrize("dry_run", [True, False])
-@pytest.mark.parametrize("day", [1, 9])
-def test_owner_swap_before_authorization_uses_the_pinned_snapshot(env, monkeypatch, dry_run, day):
-    """읽기 시점을 고정한 뒤 인가 직전에 교체해도 소유권과 판본을 같은 시점에서 읽는다."""
-    _check_owner_swap(env, monkeypatch, dry_run, day, before_auth=True)
-
-
-def _check_owner_swap(env, monkeypatch, dry_run, day, *, before_auth):
+    미리보기는 잠금 없이 읽으므로 인가의 앞뒤에서 교체한다. 소유권과 판본은 고정한 한 시점에서 읽는다. 쓰기는
+    인가부터 저장까지 ``write.lock``을 쥐므로(#331) 임베딩하는 동안에만 교체될 수 있다.
+    """
     from concurrent.futures import ThreadPoolExecutor
 
     from opencrab.auth import Principal, create_user
@@ -546,14 +539,25 @@ def _check_owner_swap(env, monkeypatch, dry_run, day, *, before_auth):
     def replace_at_auth(*args, **kwargs):
         monkeypatch.setattr(write_gate, "authorize", original)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            if before_auth:
+            if when == "before_auth":
                 pool.submit(swap).result(timeout=30)
             result = original(*args, **kwargs)
-            if not before_auth:
+            if when == "after_auth":
                 pool.submit(swap).result(timeout=30)
         return result
 
-    monkeypatch.setattr(write_gate, "authorize", replace_at_auth)
+    def replace_while_embedding(texts):
+        monkeypatch.setattr(env.vec, "_ef", embed)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(swap).result(timeout=30)
+        return embed(texts)
+
+    dry_run = when != "embedding"
+    if dry_run:
+        monkeypatch.setattr(write_gate, "authorize", replace_at_auth)
+    else:
+        embed = env.vec._ef
+        monkeypatch.setattr(env.vec, "_ef", replace_while_embedding)
     report = _load(env, path, dry_run=dry_run)
     assert _recorded(env)[0] == "private-build"
     assert "private-build" not in repr(report) and "state_digest" not in repr(report)

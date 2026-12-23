@@ -62,6 +62,11 @@ def _shared_file(graph: Any, docs: Any, vec: Any, sql: Any) -> Any:
     return shared
 
 
+def require_installed(graph: Any, docs: Any, vec: Any, sql: Any) -> None:
+    """단일 SQLite가 판본 쓰기를 받는지 쓰기 전에 읽어 본다. 아니면 쓰기와 같은 오류다."""
+    require_enabled(_shared_file(graph, docs, vec, sql).connection())
+
+
 def require_enabled(conn: sqlite3.Connection) -> None:
     """판본 쓰기 켜짐과 외래 키 전제를 확인한다(#811 I-05, 설계 2판)."""
     state = vschema.schema_state(conn)
@@ -667,17 +672,24 @@ def _trigger_name(exc: BaseException) -> str | None:
     return None
 
 
-def _embed(batch: Batch, vec: Any, copies: dict[str, list[float]] | None = None) -> dict[str, list[list[float]]]:
-    out: dict[str, list[list[float]]] = {}
+def embedding_texts(batch: Batch) -> dict[str, list[str]]:
+    """개정본마다 임베딩할 글. 묶음 안의 같은 개정본은 한 번만 낸다."""
+    out: dict[str, list[str]] = {}
     for item in batch.items:
         if item.content is not None and item.content.content_id not in out:
-            texts = item.content.texts()
-            if not copies:
-                out[item.content.content_id] = vec.prepare_upsert_vectors(texts)
-                continue
-            missing = [text for text in texts if text not in copies]
-            fresh = iter(vec.prepare_upsert_vectors(missing) if missing else [])
-            out[item.content.content_id] = [copies[t] if t in copies else next(fresh) for t in texts]
+            out[item.content.content_id] = item.content.texts()
+    return out
+
+
+def _embed(batch: Batch, vec: Any, copies: dict[str, list[float]] | None = None) -> dict[str, list[list[float]]]:
+    out: dict[str, list[list[float]]] = {}
+    for content_id, texts in embedding_texts(batch).items():
+        if not copies:
+            out[content_id] = vec.prepare_upsert_vectors(texts)
+            continue
+        missing = [text for text in texts if text not in copies]
+        fresh = iter(vec.prepare_upsert_vectors(missing) if missing else [])
+        out[content_id] = [copies[t] if t in copies else next(fresh) for t in texts]
     return out
 
 

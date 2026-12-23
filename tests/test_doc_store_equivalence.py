@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import time
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 
@@ -224,6 +225,16 @@ class TestAuditLogEquivalence:
         log = store.get_audit_log(limit=10)
         timestamps = [e["timestamp"] for e in log]
         assert timestamps == sorted(timestamps, reverse=True)
+
+    def test_log_event_keeps_a_given_time(self, store):
+        """#949: 나중에 쓰는 기록은 넘겨받은 시각을 남긴다."""
+        given = datetime(2020, 1, 2, 3, 4, 5, tzinfo=UTC)
+        store.log_event("later", "u1", {}, given)
+        store.log_event("now", "u1", {})
+
+        newest, oldest = store.get_audit_log(limit=10)
+        assert (newest["event_type"], oldest["event_type"]) == ("now", "later")
+        assert datetime.fromisoformat(str(oldest["timestamp"])) == given
 
     def test_audit_log_filter_by_type(self, store):
         """event_type 필터링이 올바르게 작동해야 한다."""

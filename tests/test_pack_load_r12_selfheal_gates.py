@@ -73,7 +73,7 @@ class _EnumerableVec:
                 (i, self.pack_id))
         self._conn.commit()
 
-    def delete(self, ids):
+    def delete(self, ids, pack_id=None):
         ids = list(ids)
         if not ids:
             return

@@ -19,6 +19,7 @@ env/
 opencrab_data/
 *.sqlite3
 *.db
+*.db-*
 
 # Env files
 .env
@@ -35,6 +36,7 @@ Thumbs.db
 
 # Test artifacts
 .pytest_cache/
+.mypy_cache/
 .coverage
 htmlcov/
 

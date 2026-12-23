@@ -20,6 +20,7 @@ import os
 import shutil
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -757,7 +758,9 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.ontology.pack_provenance import infer_pack_id_from_path
     from opencrab.ontology.query import HybridQuery
+    from opencrab.pack.lifecycle import ensure_anchor
     from opencrab.pack.ownership import resolve_write_pack
+    from opencrab.pack.prepared_write import plan_source, prepared_write
     from opencrab.pack.source_writer import (
         preflight_source_write,
         source_write_confirmed,
@@ -835,12 +838,17 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                         ),
                     )
 
-            with principal_scope(principal), write_lock():
+            # The embeddings come before write.lock (#331), so the first read of the incarnation
+            # comes before them. A later file must not reach a pack made again in that time.
+            _require_same_pack(started, builder, principal, target_pack_id)
+            plan = partial(
+                plan_source, docs=mongo, vector=chroma, sql=stores.sql, principal=principal, pack_id=target_pack_id,
+                text=text, source_id=source_id, metadata=meta, anchor_builder=builder,
+            )
+            with principal_scope(principal), prepared_write("cli: ingest", plan, write_lock):
                 _require_same_pack(started, builder, principal, target_pack_id)
                 # #194: ensure anchor for ready packs that have lost it (best-effort)
                 try:
-                    from opencrab.pack.lifecycle import ensure_anchor
-
                     ensure_anchor(
                         stores.sql, builder, neo4j, mongo, chroma, target_pack_id, apply=True
                     )
@@ -2523,6 +2531,56 @@ def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...],
         raise SystemExit(1)
 
 
+@packs.command("delete")
+@click.argument("pack_id")
+@click.option("--unregistered", is_flag=True, help="등록 행이 없는 팩 id에 남은 내용을 지운다(#179).")
+@click.option("--as", "as_user", default=None, metavar="USER_ID", help="이 사용자의 팩으로 인가한다. 없으면 로컬 사용자다.")
+@click.option("--accept-untagged-sources", "accept_untagged", is_flag=True,
+              help="pack_id 없이 source만 이 팩인 원문도 이 팩의 것으로 확인한다.")
+@click.option("--apply", "apply_changes", is_flag=True, help="계획을 적용한다. 없으면 계획만 낸다.")
+@click.option("--plan-sha256", default=None, help="승인한 계획의 plan_sha256이다.")
+@click.option("--backup-to", type=click.Path(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
+def packs_delete(pack_id: str, unregistered: bool, as_user: str | None, accept_untagged: bool, apply_changes: bool,
+                 plan_sha256: str | None, backup_to: str | None) -> None:
+    """팩 하나를 모든 저장소와 등록부에서 지운다(#178). 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다.
+
+    되돌리기는 백업 세트의 복원뿐이다. 쓰는 서비스를 멈추고 적용한다. 절차는 docs/pack-contract-layer.md의
+    "팩 삭제 명령" 절에 있다.
+    """
+    if unregistered and as_user is not None:
+        raise click.UsageError("--unregistered와 --as는 함께 쓰지 않는다.")
+    if apply_changes != bool(plan_sha256 and backup_to) or (not apply_changes and (plan_sha256 or backup_to)):
+        raise click.UsageError("--apply, --plan-sha256, --backup-to는 함께 준다.")
+    from opencrab.auth import LocalPrincipalRequiredError, require_local_principal
+    from opencrab.config import get_settings
+    from opencrab.pack import delete_plan
+    from opencrab.versions.admin import AdminError
+
+    cfg = get_settings()
+    stores = None
+    try:
+        plan = delete_plan.plan(cfg, require_local_principal(), pack_id, unregistered=unregistered,
+                                accept_untagged=accept_untagged, as_user=as_user)
+        result = plan.public()
+        if apply_changes:
+            stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, json_errors=True)
+            result = delete_plan.apply(cfg, stores, plan, plan_sha256=str(plan_sha256), backup_to=str(backup_to))
+    except AdminError as exc:
+        click.echo(json.dumps(exc.payload(), ensure_ascii=False, default=str))
+        raise SystemExit(exc.rc) from exc
+    except LocalPrincipalRequiredError as exc:
+        click.echo(json.dumps({"error": "local_principal_required"}))
+        raise SystemExit(1) from exc
+    except Exception as exc:  # noqa: BLE001 -- 저장소를 열지 못했다. 예외의 문장에는 경로와 설정 값이 있다.
+        click.echo(json.dumps({"error": "store_unavailable", "detail": type(exc).__name__}))
+        raise SystemExit(1) from exc
+    finally:
+        if stores is not None:
+            for store in (stores.vector, stores.doc, stores.graph, stores.sql):
+                store.close()
+    click.echo(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 # ---------------------------------------------------------------------------
 # versions group (#845, docs/issue-811-time-migration.md 6절, 8절)
 # ---------------------------------------------------------------------------
@@ -2717,7 +2775,9 @@ def versions_record(input_path: str, dry_run: bool) -> None:
     """
     from opencrab.auth import principal_scope
     from opencrab.locking import write_lock
+    from opencrab.pack.prepared_write import prepared_write
     from opencrab.versions import entry
+    from opencrab.versions.entry import plan_versions
 
     try:
         text = sys.stdin.read() if input_path == "-" else Path(input_path).read_text(encoding="utf-8")
@@ -2731,7 +2791,9 @@ def versions_record(input_path: str, dry_run: bool) -> None:
     try:
         principal = _versions_principal()
         stores = _versions_write_stores()
-        with principal_scope(principal), write_lock():
+        plan = partial(plan_versions, batch, graph=stores.graph, docs=stores.doc, vector=stores.vector,
+                       sql=stores.sql, principal=principal)
+        with principal_scope(principal), prepared_write("cli: versions record", plan, write_lock):
             result = entry.record(batch, graph=stores.graph, docs=stores.doc, vec=stores.vector, sql=stores.sql,
                                   principal=principal, channel="cli")
     except Exception as exc:  # noqa: BLE001 -- 예외 원문을 출력과 기록에 싣지 않는다(관측 규칙)
@@ -2754,7 +2816,6 @@ def versions_load(pack_id: str, input_path: str, fill_expected: bool, dry_run: b
     JSON 한 줄이다. 멈춤과 거부는 종료 코드 1이다.
     """
     from opencrab.auth import principal_scope
-    from opencrab.locking import write_lock
     from opencrab.pack.live_data import require_live_data
     from opencrab.pack.load_versions import load_versions
     from opencrab.versions import entry
@@ -2769,7 +2830,7 @@ def versions_load(pack_id: str, input_path: str, fill_expected: bool, dry_run: b
     try:
         principal = _versions_principal()
         stores = _versions_write_stores()
-        with principal_scope(principal), write_lock():
+        with principal_scope(principal):
             report = load_versions(pack_id, input_path, graph=stores.graph, docs=stores.doc, vec=stores.vector,
                                    sql=stores.sql, fill_expected=fill_expected, dry_run=dry_run)
     except Exception as exc:  # noqa: BLE001 -- 예외 원문을 출력과 기록에 싣지 않는다(관측 규칙)

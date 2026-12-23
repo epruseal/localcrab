@@ -542,11 +542,11 @@ def test_finalize_retries_only_failed_ids_and_preserves_other_pack(tmp_path, mon
         calls = []
         if failure == "vector":
             original = env.vec.delete
-            def delete(ids):
+            def delete(ids, **kwargs):
                 calls.append(tuple(ids))
                 if bad in ids:
                     raise RuntimeError("vector failure")
-                return original(ids)
+                return original(ids, **kwargs)
             monkeypatch.setattr(env.vec, "delete", delete)
         else:
             original = env.docs.delete_sources_with_state

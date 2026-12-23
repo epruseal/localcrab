@@ -517,11 +517,10 @@ class TestIngestIntoPack:
         # #168: same safe-shape rule as the node loop above.
         assert result["edge_errors"] == ["a1→a2: _ingest_into_pack failed (RuntimeError)"]
 
-    def test_error_evidence_node_failure_still_marks_text_ingested(self):
+    def test_error_evidence_node_failure_is_not_ingested(self):
         """A failed evidence/TextUnit write is recorded in node_errors and
-        stores['evidence_node'], but text_ingested is still True — the
-        function only tracks whether a text+source_id pair was *attempted*,
-        not whether it succeeded."""
+        stores['evidence_node']. No store confirmed the text, so
+        text_ingested is False (#1011)."""
         builder = MagicMock()
         builder.add_node.side_effect = RuntimeError("vector store down")
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
@@ -529,7 +528,7 @@ class TestIngestIntoPack:
             result = _ingest_into_pack(
                 "pack-a", text="hello world", source_id="src-1",
             )
-        assert result["text_ingested"] is True
+        assert result["text_ingested"] is False
         assert result["evidence_node"] is None
         # #168: the exception's type name only, never str(exc) -- "vector
         # store down" (the backend message) must not reach the response.
@@ -670,7 +669,7 @@ class TestIngestIntoPack:
             "chromadb": "unavailable", "documents": "unavailable",
             "audit": "unavailable",
         }
-        assert result["text_ingested"] is True  # the attempt was made
+        assert result["text_ingested"] is True  # the graph node has the text (#1011)
         billing.on_ingest.assert_not_called()  # but nothing billable landed
 
     def test_normal_legacy_path_vector_only_success_still_bills(self, tmp_path):

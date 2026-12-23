@@ -205,7 +205,7 @@ def test_a_failed_shared_slot_delete_counts_only_the_requested_ids(five, monkeyp
     live = _live(five)
     calls = []
 
-    def fail(ids):
+    def fail(ids, **kwargs):
         calls.append(list(ids))
         raise RuntimeError("주입된 삭제 실패")
 
@@ -298,8 +298,8 @@ def test_unreported_vector_count_is_unknown(env, monkeypatch, capsys):
     """저장소가 행 수를 보고하지 않으면 0이나 요청 수로 바꾸지 않는다."""
     real = env.vec.delete
 
-    def silent(ids):
-        real(ids)
+    def silent(ids, **kwargs):
+        real(ids, **kwargs)
 
     monkeypatch.setattr(env.vec, "delete", silent)
     res = _finalize_without(env)

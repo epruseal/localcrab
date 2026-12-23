@@ -194,6 +194,7 @@ def seed(pack_id: str | None = None) -> None:
     from opencrab.ontology.query import HybridQuery
     from opencrab.ontology.rebac import ReBACEngine
     from opencrab.pack.ownership import resolve_write_pack
+    from opencrab.pack.prepared_write import WritePlan, prepared_write
     from opencrab.stores.factory import (
         make_doc_store,
         make_graph_store,
@@ -308,7 +309,9 @@ def seed(pack_id: str | None = None) -> None:
         ingest_ok = 0
         for text, source_id, meta in INGEST_TEXTS:
             try:
-                with write_lock(cfg.local_data_dir):
+                with prepared_write(
+                    "seed", lambda text=text: WritePlan(vector, [[text]]), lambda: write_lock(cfg.local_data_dir)
+                ):
                     hybrid.ingest(text=text, source_id=source_id, metadata=meta)
                     if docs.available:
                         docs.upsert_source(source_id, text, meta)
