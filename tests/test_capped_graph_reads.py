@@ -530,7 +530,7 @@ class TestImpact:
 class TestLever:
     @pytest.mark.parametrize("relation, field, listed, cap", [
         ("raises", "predicted_outcome_changes_truncated", "predicted_outcome_changes", 20),
-        ("affects", "affected_concepts_truncated", "affected_concepts", 10),
+        ("affects", "affected_outcomes_truncated", "affected_outcomes", 20),
     ])
     @pytest.mark.parametrize("extra", [0, 1])
     def test_tells_when_a_list_is_cut(self, star, relation, field, listed, cap, extra):
@@ -538,6 +538,25 @@ class TestLever:
         got = engine.lever_simulate("lev", "raises", 0.5, pack_ids=["p"])
         assert [r["node_id"] for r in got[listed]] == [f"o{i:03d}" for i in range(cap)]
         assert {k for k in got if k.endswith("_truncated")} == ({field} if extra else set())
+
+    @pytest.mark.parametrize("outcomes, concepts", [(0, 10), (0, 11), (20, 200), (21, 200), (200, 3), (200, 200)])
+    def test_affects_lists_outcomes_and_concepts_apart(self, star, outcomes, concepts):
+        # 개념의 id가 앞이라, 한 번에 자르면 결과가 목록에 들지 못한다.
+        graph = star(outcomes, relation="affects")
+        graph.upsert_nodes_batch([
+            {"node_type": "Concept", "node_id": f"c{i:03d}", "space_id": "concept", "properties": {"pack_id": "p"}}
+            for i in range(concepts)])
+        graph.upsert_edges_batch([
+            {"from_type": "Lever", "from_id": "lev", "relation": "affects", "to_type": "Concept",
+             "to_id": f"c{i:03d}", "properties": {}} for i in range(concepts)])
+        got = ImpactEngine(graph).lever_simulate("lev", "raises", 0.5, pack_ids=["p"])
+        assert got["predicted_outcome_changes"] == []
+        assert [r["node_id"] for r in got["affected_outcomes"]] == [f"o{i:03d}" for i in range(min(outcomes, 20))]
+        assert [r["node_id"] for r in got["affected_concepts"]] == [f"c{i:03d}" for i in range(min(concepts, 10))]
+        assert all(set(r) == {"node_id", "node_type", "name"} for r in got["affected_outcomes"])
+        assert {k for k in got if k.endswith("_truncated")} == {
+            *(["affected_outcomes_truncated"] if outcomes > 20 else []),
+            *(["affected_concepts_truncated"] if concepts > 10 else [])}
 
     def test_a_failed_read_differs_from_no_relations(self, star):
         graph = star(2)

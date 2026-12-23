@@ -949,7 +949,7 @@ with principal_scope(principal):
             id_map, applied = {}, set()
             nodes = load_nodes_incremental(p.name, p.nodes, builder, id_map, live["nodes"], graph, docs,
                                            live["doc_node_spaces"], vec=vec, sql=sql)
-            load_edges(p.name, p.edges, builder, id_map, applied)
+            load_edges(p.name, p.edges, builder, id_map, applied, replace_changed=True)
             chunks = load_chunks_incremental(p.name, p.chunks, vec, docs, live["chunks"], sql=sql)
             # 7. 팩의 전체 입력으로 한 번 마감한다.
             incremental_finalize(p.name, graph, docs, vec, live, nodes[5], chunks[5], applied, False,
@@ -996,6 +996,8 @@ with principal_scope(principal):
 | 청크 | 중복 제외 직후, 저장 전 |
 | 엣지 | `resolve_edge` 직후, `add_edge` 전 |
 | 벡터 고아 | 위 두 집합의 합에서 유도 |
+
+관계 이름이 바뀐 라벨(`normalize.FORMER_RELATION`)은 새 이름의 키만으로는 옛 엣지를 지키지 못한다. 그래서 그런 라벨의 행이 저장되지 않으면 적재가 끝날 때 옛 이름의 키도 보호 집합에 넣는다. 다른 라벨의 행이 같은 새 엣지를 먼저 저장했어도 그렇다(#1114).
 
 따라서 **저장에 실패한 행은 이미 삭제 후보가 아니다.** 그 위에 "실패가 있으면 팩 전체 정리를
 건너뛴다"는 핀을 얹으면 보호가 늘지 않고 정상 정리만 막는다. 결정적 실패(문법위반 등)가 있는

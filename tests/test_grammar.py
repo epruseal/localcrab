@@ -167,7 +167,7 @@ class TestValidateEdge:
             assert result.valid
 
     def test_valid_edge_lever_outcome(self):
-        for relation in ["raises", "lowers", "stabilizes", "optimizes"]:
+        for relation in ["raises", "lowers", "stabilizes", "optimizes", "affects"]:
             result = validate_edge("lever", "outcome", relation)
             assert result.valid
 
@@ -234,7 +234,7 @@ class TestValidateMetadataLayer:
 class TestDescribeGrammar:
     def test_describe_grammar_has_all_keys(self):
         grammar = describe_grammar()
-        assert grammar["version"] == "1.2.0"
+        assert grammar["version"] == "1.3.0"
         assert set(grammar) == {
             "version", "spaces", "meta_edges", "impact_categories", "active_metadata_layers",
         }

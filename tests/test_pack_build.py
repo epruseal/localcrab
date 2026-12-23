@@ -232,7 +232,7 @@ class TestEdgeUsesLoaderMappingBeforeFix:
     """
 
     MANIFEST_AUDIT_ROWS = [
-        ("lever", "outcome", "AFFECTS", "optimizes", False),
+        ("lever", "outcome", "AFFECTS", "affects", False),
         ("concept", "concept", "HAS_ASSEMBLY", "part_of", True),
         ("concept", "concept", "HAS_PART", "part_of", True),
         ("concept", "concept", "INSTANCE_OF", "subclass_of", False),
@@ -246,9 +246,9 @@ class TestEdgeUsesLoaderMappingBeforeFix:
         ("policy", "resource", "CONSTRAINS", "restricts", False),
         ("resource", "evidence", "CITES", "derived_from", False),
         ("resource", "evidence", "SUPPORTS", "derived_from", False),
-        ("concept", "concept", "DEPENDS_ON", "related_to", False),
+        ("concept", "concept", "DEPENDS_ON", "depends_on", False),
         ("lever", "outcome", "STABILIZES", "stabilizes", False),
-        ("policy", "evidence", "SUPPORTS", "cites", False),
+        ("policy", "evidence", "SUPPORTS", "supports", False),
     ]
 
     @pytest.mark.parametrize(

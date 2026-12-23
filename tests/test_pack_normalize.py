@@ -421,7 +421,7 @@ def test_transform_node_flattens_nested_properties():
     """
     _s, _t, _i, props = N.transform_node(
         "p", _node(properties={"d": {"a": 1}, "n": None, "mixed": [1, {"x": 2}]}))
-    assert props["d"] == "{'a': 1}"
+    assert props["d"] == '{"a": 1}'
     assert props["n"] == ""
     assert isinstance(props["mixed"], str)
 
@@ -429,7 +429,7 @@ def test_transform_node_flattens_nested_properties():
 def test_transform_node_flattens_absorbed_legacy_values_too():
     """흡수 경로도 같은 flatten 을 거쳐야 한다 — 최상위에도 중첩 dict 가 올 수 있다."""
     _s, _t, _i, props = N.transform_node("p", _node(레거시={"a": 1}, properties={}))
-    assert props["레거시"] == "{'a': 1}"
+    assert props["레거시"] == '{"a": 1}'
 
 
 def test_transform_node_is_deterministic():
@@ -453,10 +453,10 @@ def test_flatten_keeps_scalar_lists_but_scalar_meta_serializes_them():
     assert N.scalar_meta(d)["xs"] == "[1, 2, 3]"
 
 
-def test_nested_dict_is_stringified_by_flatten():
-    """스토어는 스칼라만 받는다 — dict 를 그대로 두면 적재가 죽는다."""
-    out = N.flatten_props({"d": {"a": 1}})["d"]
-    assert isinstance(out, str) and out == "{'a': 1}"
+def test_nested_dict_becomes_json_text_by_flatten():
+    """객체는 JSON 글로 적는다. 값의 형이 글이라 글을 요구하는 필드도 받는다(#1108)."""
+    out = N.flatten_props({"d": {"a": "가"}})["d"]
+    assert out == '{"a": "가"}'
 
 
 def test_none_handling_differs_between_the_two():
@@ -586,7 +586,7 @@ def test_scalar_meta_preserves_key_order():
     assert list(N.scalar_meta({"z": 1, "a": 2})) == ["z", "a"]
 
 
-def test_flatten_empty_dict_becomes_its_repr():
+def test_flatten_empty_dict_becomes_its_json():
     """빈 dict 는 `""` 가 아니라 `"{}"` 다 — None 과 구분되어야 한다."""
     assert N.flatten_props({"d": {}})["d"] == "{}"
     assert N.flatten_props({"n": None})["n"] == ""
@@ -751,7 +751,7 @@ def test_control_characters_in_property_values_survive():
 
 
 def test_control_characters_survive_flatten_of_nested_values():
-    assert N.flatten_props({"d": {"k": "a\x00b"}})["d"] == "{'k': 'a\\x00b'}"
+    assert N.flatten_props({"d": {"k": "a\x00b"}})["d"] == '{"k": "a\\u0000b"}'
 
 
 # ── 자동채움 클래스: 기존 유효값을 절대 덮지 않는다 ──────────────────────────
@@ -909,9 +909,9 @@ def _fingerprint(table):
 
 
 TABLE_FINGERPRINTS = {
-    "REL_MAP": ("a269d2029ccf067947cb468fb8880d4e453cb5c5a6f5b0f5c71641f3fbed3516", 55),
+    "REL_MAP": ("aaf34a50a933cd8e7472fc912c8906c1011dd2c3c2ee7a863f449733558676ef", 54),
     "REVERSE_RELATIONS": ("b9ac61265dba3b6a955bbb4178d6fde0692b2443e53740075f1ba894fc1b012b", 3),
-    "LABEL_SPACE_OVERRIDE": ("e500bcbe982f3bb6b33c45ea056ef178567ee0c544c6b77afaf025a36c99858e", 50),
+    "LABEL_SPACE_OVERRIDE": ("5b5a1a3aaa892d4fa16dc422924c4cc59a5ffbcc766770f26499138412508596", 59),
     "NODE_TYPE_OVERRIDE": ("a78048f4610c345c16416bf2c2faf603787eeda39528e328eb63824f5f1c0b36", 81),
     "SPACE_DEFAULT_TYPE": ("281b8aa6600302f054040006c7402bdbcee2d9cfa9bc6fcabe7fd102ee4f1398", 9),
 }
@@ -960,7 +960,6 @@ JUDGMENT_MAPPINGS = {
     "ACHIEVES": "contributes_to",
     "AFFECTS": "optimizes",
     "CONSTRAINS": "governs",
-    "CONTAINS_TURN": "describes",
     "DEPENDS_ON": "related_to",
     "ENABLES": "contributes_to",
     "EVIDENCES": "contains",
@@ -990,7 +989,7 @@ class TestOverrideTakesPrecedenceOverRelMap:
 
     실측: 비반전 override 45 건 중 **38 건이 REL_MAP 폴백과 다른 relation** 을 낸다.
     `SUPPORTS` 를 예로 들면 폴백은 `supports` 지만 lever->evidence 에서는
-    `evidenced_by`, policy->evidence 에서는 `cites` 다. return 이 사라지면 그 38 건이
+    `evidenced_by`, resource->evidence 에서는 `derived_from` 다. return 이 사라지면 그 38 건이
     조용히 폴백 값으로 실린다 — 라이브에서 근거 연결의 의미가 바뀐다.
     """
 
@@ -1030,7 +1029,7 @@ class TestOverrideTakesPrecedenceOverRelMap:
         assert N.resolve_edge("SUPPORTS", "lever", "evidence") == \
             ("lever", "evidenced_by", "evidence", False)
         assert N.resolve_edge("SUPPORTS", "policy", "evidence") == \
-            ("policy", "cites", "evidence", False)
+            ("policy", "supports", "evidence", False)
 
 
 def test_rel_map_partitions_into_identity_and_judgment():
