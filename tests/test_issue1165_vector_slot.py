@@ -2,7 +2,7 @@
 
 - 청크를 지우면 그 글은 어느 검색에도 나오지 않는다. 남은 노드는 자기 글로 검색된다.
 - 노드를 쓰는 어느 입구도 같은 팩의 원문의 벡터를 바꾸지 않는다.
-- 이미 바뀐 칸은 진단이 세고 증분 적재가 고친다.
+- 이미 바뀐 칸은 전량 적재가 고친다. 진단과 수리의 시험은 test_pack_audit.py와 test_pack_repair_rows.py에 있다.
 """
 
 from __future__ import annotations
@@ -101,13 +101,14 @@ def fail_on(loads, part):
 
 
 @pytest.mark.parametrize("prepared", [False, True])
-def test_the_text_of_a_removed_chunk_is_not_found_and_the_node_is(loads, prepared):
+def test_the_text_of_a_removed_chunk_is_not_found_and_the_node_is(loads, prepared, capsys):
     node = _node("c1", label="펌프 안내")
     full(loads, [node, _node("n2")], [SHARED, KEEP])
     assert "내려야할글" in answer(loads, "밸브 점검")
     by_node, by_chunk, done = sync(loads, [node, _node("n2")], [KEEP], prepared=prepared)
     assert (by_node, by_chunk) == ((0, 0, 2, 0, 0), (0, 0, 0, 1, 0))
     assert (done["chunk_del"], done["node_del"], done["delete_failed"], done["delete_deferred"]) == (1, 0, 0, 0)
+    assert "실패 0 / 보류 0 / 노드 글로 다시 쓴 칸 1\n" in capsys.readouterr().out
     assert [held for _text, held in loads.texts] == [not prepared]
     for options in ({}, {"use_bm25": False, "use_fts": False}, {"use_bm25": True, "use_fts": True}):
         assert "내려야할글" not in answer(loads, "밸브 점검", **options)
@@ -202,14 +203,16 @@ def _by_promotion(dep):
 def test_a_node_does_not_take_the_vector_of_a_source(loads, write):
     dep = loads.dep
     full(loads, [], [SHARED, KEEP])
-    before = slots(loads)
+    before = slots(loads)["c1"]
     dep.embedder.calls.clear()
     for _again in range(2):
         stores = write(dep)
         if stores is not None:
             assert stores.pop("vector") == VECTOR_OF_SOURCE
             assert all(status.startswith("ok") for status in stores.values()), stores
-    assert dep.embedder.calls == [] and slots(loads) == before
+    # `pack_ingest`는 팩의 앵커를 쓴다.
+    embedded = [text for group, _held in dep.embedder.calls for text in group]
+    assert not [text for text in embedded if not text.startswith("dataset:")] and slots(loads)["c1"] == before
     assert dep.graph.get_node("Document", "c1")["title"] == "노드 제목"
     assert dep.docs.get_node_doc("resource", "c1")["properties"]["title"] == "노드 제목"
 
@@ -281,46 +284,15 @@ def spoil(loads, node_id, text):
         dep.vec.upsert_precomputed([text], [meta], [node_id], vectors)
 
 
-@pytest.mark.parametrize("meta", [{}, {"metadata": {"theme": "새 값"}}], ids=["same", "metadata-changed"])
-@pytest.mark.parametrize("prepared", [False, True])
-def test_the_incremental_load_writes_a_wrong_slot_again(loads, prepared, meta):
+def test_a_full_load_gives_each_slot_its_own_text_again(loads):
+    """`packs repair-rows`는 단일 SQLite만 받는다. 다른 배치에서는 파일의 전량 적재가 고친다."""
     nodes = [_node("c1"), _node("n2")]
-    full(loads, nodes, [SHARED | meta, KEEP])
-    right = slots(loads)
     full(loads, nodes, [SHARED, KEEP])
-    spoil(loads, "c1", "c1 Document 노드 c1")
-    by_node, by_chunk, done = sync(loads, nodes, [SHARED | meta, KEEP], prepared=prepared)
-    assert (by_node, by_chunk, done["delete_failed"]) == ((0, 0, 2, 0, 0), (0, 1, 0, 1, 0), 0)
-    assert loads.texts == [(REMOVED, not prepared)] and slots(loads) == right
-    assert sync(loads, nodes, [SHARED | meta, KEEP])[1] == (0, 0, 0, 2, 0) and loads.texts == []
-
-
-def test_a_text_that_cannot_be_read_does_not_stop_the_load(loads, monkeypatch, caplog):
-    full(loads, [_node("c1")], [SHARED, KEEP])
-
-    def broken(_pack_id):
-        raise RuntimeError("private text")
-
-    monkeypatch.setattr(loads.dep.vec, "pack_documents", broken)
-    assert sync(loads, [_node("c1")], [SHARED, KEEP])[1] == (0, 0, 0, 2, 0)
-    assert "reason=vector_text_read_failed" in caplog.text and "private text" not in caplog.text
-
-
-@one_store
-def test_a_full_load_gives_a_node_without_a_source_its_text_again(loads):
-    """원문 없이 뺀 글만 남은 칸은 증분 적재가 보지 않는다. 진단이 세고 전량 적재가 고친다."""
-    full(loads, [_node("n2")], [KEEP])
     right = slots(loads)
+    spoil(loads, "c1", "c1 Document 노드 c1")
     spoil(loads, "n2", REMOVED)
-    assert sync(loads, [_node("n2")], [KEEP])[0] == (0, 0, 1, 0, 0) and slots(loads) != right
-    full(loads, [_node("n2")], [])
+    full(loads, nodes, [SHARED, KEEP])
     assert slots(loads) == right
-
-
-def test_the_documents_of_a_pack_are_those_of_that_pack(loads):
-    full(loads, [_node("n2")], [SHARED, KEEP])
-    assert dict(loads.dep.vec.pack_documents(PACK)) == {key: slot[0] for key, slot in slots(loads).items()}
-    assert list(loads.dep.vec.pack_documents("other")) == []
 
 
 @one_store

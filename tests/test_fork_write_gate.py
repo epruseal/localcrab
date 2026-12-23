@@ -162,6 +162,9 @@ class _Docs:
     def get_node_doc(self, space, node_id):  # noqa: ARG002
         return None
 
+    def get_source(self, source_id):  # noqa: ARG002
+        return None
+
     def upsert_node_doc(self, space, node_type, node_id, properties):  # noqa: ARG002
         return "doc-1"
 

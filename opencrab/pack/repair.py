@@ -45,7 +45,8 @@ logger = logging.getLogger(__name__)
 SCHEMA = "localcrab.pack-repair/v1"
 # 이 명령이 고치는 검사. 나머지 검사는 건수만 보고한다.
 REPAIRABLE = ("graph_missing", "document_missing", "document_type_differs", "document_space_differs",
-              "document_owner_differs", "vector_owner_differs", "registry_missing", "registry_type_differs")
+              "document_owner_differs", "vector_owner_differs", "vector_text_differs", "registry_missing",
+              "registry_type_differs")
 _MATCH_TERMS = 50
 
 
@@ -66,6 +67,7 @@ class _Rows:
     edges: dict[str, int]  # 이 노드에 닿은 엣지 수, 엣지의 소유 팩마다
     version_owned: bool
     index_ok: bool  # BM25 색인이 있는 문서 행 전부와 맞고 없는 문서의 색인이 없다
+    forked: bool  # 벡터의 소유 팩이 포크다. 벡터의 글에 원본의 id가 있다
 
 
 @dataclass
@@ -162,6 +164,8 @@ def _read(conn: sqlite3.Connection, table: str, node_id: str, spaces: list[str])
                                "SELECT properties FROM main.graph_edges WHERE to_id = ? AND from_id <> to_id",
                                (node_id, node_id)):
         edges[_pack(raw) or ""] += 1
+    fork = vector and conn.execute(
+        "SELECT 1 FROM main.packs WHERE pack_id = ? AND forked_from IS NOT NULL", (vector[0],)).fetchone()
     return _Rows(
         node_id=node_id,
         graph=graph,
@@ -173,6 +177,7 @@ def _read(conn: sqlite3.Connection, table: str, node_id: str, spaces: list[str])
         version_owned=is_reserved(node_id) or bool(owned_node_ids(conn, [node_id]) | owned_source_ids(conn, [node_id])),
         index_ok=pending is None and mapped == {doc[0] for doc in docs} and all(
             _index_matches(conn, space, node_id, kind, raw, at) for space, kind, raw, at in docs),
+        forked=bool(fork),
     )
 
 
@@ -190,7 +195,7 @@ def _state(rows: _Rows) -> audit.NodeState:
     title_anchor = False
     if rows.graph and rows.graph[0] == "Dataset" and owner and rows.node_id == audit.anchor_node_id(owner):
         title_anchor = not rows.docs and _object(rows.graph[2]).get("created_by") == "title-backfill"
-    return audit.NodeState(
+    state = audit.NodeState(
         graph=(owner, rows.graph[0], rows.graph[1]) if rows.graph else None,
         docs=[(_pack(raw), kind, space) for space, kind, raw, _ in rows.docs],
         registry=[(kind, space) for space, kind in rows.registry],
@@ -199,6 +204,10 @@ def _state(rows: _Rows) -> audit.NodeState:
         has_source=rows.source is not None, source=_pack(rows.source[1]) if rows.source else None,
         title_anchor=title_anchor,
     )
+    if rows.vector is not None:
+        state.vector_text_differs = audit.other_text(
+            rows.node_id, state, rows.vector[1] or "", rows.source[0] if rows.source else None, forked=rows.forked)
+    return state
 
 
 def _pack_states(conn: sqlite3.Connection, user_id: str) -> dict[str, tuple[str, bool]]:
@@ -229,11 +238,11 @@ def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, acc
     if rows.version_owned:
         raise _SkipError("version_owned")
     state = _state(rows)
+    if state.has_source and state.source is None:
+        raise _SkipError("source_without_pack_id")
     classes = [name for name in REPAIRABLE if name in audit.judge(state)]
     if not classes:
         raise _SkipError("nothing_to_repair")
-    if state.has_source and state.source is None:
-        raise _SkipError("source_without_pack_id")
     doc_owners = {owner for owner, _, _ in state.docs}
     if None in doc_owners:
         raise _SkipError("row_without_pack")
@@ -303,10 +312,12 @@ def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, acc
 
 
 def _vector_differs(action: _Action, text: str, meta: dict[str, Any]) -> bool:
-    """있는 벡터를 다시 써야 하는가. 소유 팩과 공간을 본다. 문서를 새로 쓸 때는 옛 문서로 만든 본문도 바꾼다."""
+    """있는 벡터를 다시 써야 하는가. 소유 팩, 공간과, 다른 쪽의 글이 남았는지를 본다(#1165). 문서를 새로 쓸
+    때는 옛 문서로 만든 본문도 바꾼다."""
     partition, document, raw, _ = action.rows.vector  # type: ignore[misc]
     stored = _object(raw)
-    if partition != action.owner or audit._owner(stored.get("pack_id")) != action.owner:
+    if (partition != action.owner or audit._owner(stored.get("pack_id")) != action.owner
+            or "vector_text_differs" in action.classes):
         return True
     if action.rows.source is not None:
         return False

@@ -269,11 +269,11 @@ def test_a_limit_that_is_not_a_positive_integer_is_refused(world, limit):
     assert loads.dep.embedder.calls == []
 
 
-def test_a_full_load_prepares_a_node_that_shares_its_id_with_a_source(world):
+def test_a_full_load_does_not_embed_a_node_that_shares_its_id_with_a_source(world):
     loads = world()
     loads([], [_chunk(9)], prepared=False, incremental=False)
     assert loads([_node("c9")], [], prepared=True, incremental=False)[0] == (1, 0, 0)
-    assert (len(loads.texts), loads.held) == (1, [])
+    assert (len(loads.texts), loads.held) == (0, [])
 
 
 def test_a_changed_node_with_a_nested_space_is_prepared(world):

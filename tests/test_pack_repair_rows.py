@@ -40,6 +40,7 @@ from tests.test_pack_audit import (
     _tree,
     _vector_owner,
     _vector_owner_of_source,
+    _vector_text,
 )
 
 NODE = f"{A}-e3"
@@ -154,6 +155,8 @@ CASES = {
     "registry_type": (_registry_type, "graph_and_document", ["registry"], None),
     "vector_owner": (_vector_owner, "graph_and_document", ["vector"], [B]),
     "vector_owner_of_source": (_vector_owner_of_source, "source", ["vector"], [B]),
+    "vector_text": (lambda w: _vector_text(w, NODE), "graph_and_document", ["vector"], None),
+    "vector_text_of_source": (lambda w: _vector_text(w, RAW), "source", ["vector"], None),
     "document_owner": (lambda w: (_document_owner(w), _own_edge(w, A)), "graph_owner_edges",
                        ["document", "vector"], [B]),
 }
@@ -311,7 +314,6 @@ def test_registry_repair_does_not_create_a_vector(world):
 def test_vector_of_a_source_is_kept_when_its_owner_is_right(world):
     """원문이 만든 벡터는 노드의 본문이나 공간으로 바꾸지 않는다."""
     node_id = f"{A}-src"
-    world.run("graph", f"UPDATE {VEC} SET document = 'loader text' WHERE node_id = ?", (node_id,))
     healthy = _values(world)
     world.run("docs", "DELETE FROM doc_nodes WHERE node_id = ?", (node_id,))
     _reindex(world)
@@ -319,6 +321,50 @@ def test_vector_of_a_source_is_kept_when_its_owner_is_right(world):
     assert (action["id"], action["writes"]) == (node_id, ["document"])
     assert _apply(world, _plan(world))["ok"]
     assert _parsed(_values(world)) == _parsed(healthy)
+
+
+def test_the_vector_of_a_shared_id_gets_the_text_of_the_source(world):
+    """#1165: 옛 쓰기가 원문의 칸을 노드의 글로 바꿨다. 원문의 글, 값과 메타데이터로 돌린다."""
+    node_id = f"{A}-src"
+    query = f"SELECT pack_id, document, metadata, embedding FROM {VEC} WHERE node_id = ?"
+    before = world.run("graph", query, (node_id,))
+    text = f"{A} src TextUnit"
+    world.open()
+    [vector] = world.ctx["vector"].prepare_upsert_vectors([text])
+    world.ctx["vector"].upsert_precomputed(
+        [text], [{"pack_id": A, "source": A, "node_id": node_id, "space": "evidence"}], [node_id], [vector])
+    world.close()
+    assert world.run("graph", query, (node_id,)) != before
+    [action] = _plan(world, A).public()["repairs"]
+    assert (action["id"], action["classes"], action["writes"]) == (node_id, ["vector_text_differs"], ["vector"])
+    assert _apply(world, _plan(world, A))["ok"]
+    [after] = world.run("graph", query, (node_id,))
+    assert (after[0], after[1], after[3]) == (before[0][0], before[0][1], before[0][3])
+    assert json.loads(after[2]) == json.loads(before[0][2])
+
+
+def test_the_text_of_a_source_without_a_pack_id_is_reported(world):
+    world.run("docs", "UPDATE doc_sources SET metadata = json_set(json_remove(metadata, '$.pack_id'), '$.source', ?) "
+                      "WHERE source_id = ?", (A, RAW))
+    _vector_text(world, RAW)
+    assert _skipped(_plan(world)) == {RAW: "source_without_pack_id"}
+
+
+def test_the_vectors_of_a_fork_are_repaired_only_for_a_source(world):
+    """포크한 노드의 벡터에는 원본의 id가 있다. 소유 팩을 고칠 때도 어긋난 글로 보지 않는다."""
+    world.open()
+    fork = world.call("pack_fork", pack_id=B, title="fork")["pack_id"]
+    world.close()
+    [(node_id,), *_] = world.run(
+        "graph", "SELECT node_id FROM graph_nodes WHERE json_extract(properties, '$.pack_id') = ? AND node_type = 'Entity'",
+        (fork,))
+    [(text,)] = world.run("graph", f"SELECT document FROM {VEC} WHERE node_id = ?", (node_id,))
+    assert not text.startswith(node_id)
+    world.run("sql", "DELETE FROM ontology_nodes WHERE node_id = ?", (node_id,))
+    [action] = _plan(world, fork).public()["repairs"]
+    assert (action["classes"], action["writes"]) == (["registry_missing"], ["registry"])
+    assert _apply(world, _plan(world, fork))["ok"]
+    assert world.run("graph", f"SELECT document FROM {VEC} WHERE node_id = ?", (node_id,)) == [(text,)]
 
 
 def test_blank_source_keeps_its_vector(world):

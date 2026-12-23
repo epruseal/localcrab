@@ -3451,28 +3451,11 @@ def _vector_lost(vec_set, item_id) -> bool:
     return vec_set is not None and item_id not in vec_set
 
 
-def _chunk_text_change(live, text, slot_differs: bool = False) -> str | None:
-    """청크를 새로 임베딩할 이유. 저장된 행이 없으면 ``"new"``, 본문이나 벡터 칸의 글이 다르면 ``"txt"``다."""
+def _chunk_text_change(live, text) -> str | None:
+    """청크를 새로 임베딩할 이유. 저장된 행이 없으면 ``"new"``, 본문이 다르면 ``"txt"``다."""
     if live is None:
         return "new"
-    return "txt" if live[0] != text or slot_differs else None
-
-
-def _slots_of_other_text(vec, pack_name: str, live_chunks: Mapping) -> set[str]:
-    """벡터 칸의 글이 저장된 원문의 글과 다른 청크 id(#1165). 적재가 칸을 원문의 글로 다시 쓴다.
-
-    같은 id의 노드를 쓴 옛 쓰기가 칸을 노드의 글로 바꿔 놓은 것이다. 읽지 못하면 빈 집합이다.
-    """
-    read = getattr(vec, "pack_documents", None)
-    if not callable(read) or not live_chunks or not getattr(vec, "available", False):
-        return set()
-    try:
-        return {chunk_id for chunk_id, text in read(pack_name)
-                if chunk_id in live_chunks and text != live_chunks[chunk_id][0]}
-    except Exception as exc:  # noqa: BLE001 -- 적재는 계속한다. 다음 적재가 다시 본다.
-        log.warning("벡터 칸의 글을 읽지 못함(%s) reason=vector_text_read_failed error=%s",
-                    pack_name, type(exc).__name__)
-        return set()
+    return "txt" if live[0] != text else None
 
 
 @_loader_write_boundary
@@ -4641,7 +4624,6 @@ def load_chunks_incremental(
     # 경우 txt 경로로 재임베딩시킨다 — 1회 계산, None 이면(벡터 축 없는 배포)
     # 검사 전체를 skip 한다(현행 동작 보존).
     vec_set, vec_enum_failed = _live_vec_ids_or_unconfirmed(vec, pack_name)
-    other_text = _slots_of_other_text(vec, pack_name, live_chunks)
 
     # #332: vec_set 이 None(열거 불가)이어도 백엔드가 단건 조회를 지원하면
     # recover_vectors=True 로 그 수단을 켠다. `_vec_backend` 와 같은 이유로
@@ -4788,10 +4770,8 @@ def load_chunks_incremental(
                 transform_chunk_meta(pack_name, row),
                 resolve_chunk_space(row, live[1] if live is not None else None))
 
-            change = _chunk_text_change(live, row["text"], chunk_id in other_text)
+            change = _chunk_text_change(live, row["text"])
             if change is not None:
-                if chunk_id in other_text:
-                    log.warning("벡터 칸의 글이 원문과 달라 다시 쓴다(%s) %s", pack_name, chunk_id)
                 b_ids.append(chunk_id)
                 b_texts.append(row["text"])
                 b_metas.append(meta)
@@ -4996,12 +4976,10 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
     pack_name = item.pack_name
     live = {"nodes": {}, "chunks": {}, "doc_node_spaces": {}}
     doc_fps = vec_set = None
-    other_text: set[str] = set()
     if item.incremental:
         live = live_pack_state(pack_name, graph, docs, vec)
         doc_fps = _doc_node_fingerprints(docs, pack_name) if item.nodes_file is not None else None
         vec_set = live["vec_ids"] if live["vec_ids_confirmed"] else None
-        other_text = _slots_of_other_text(vec, pack_name, live["chunks"]) if item.chunks_file is not None else set()
 
     def node_text(row) -> str:
         """이 행을 적재할 때 임베딩할 글. 임베딩하지 않으면 빈 글이다."""
@@ -5037,8 +5015,7 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
         if chunk_id in seen or is_reserved_id(chunk_id):
             continue
         seen.add(chunk_id)
-        change = _chunk_text_change(live["chunks"].get(chunk_id), row["text"], chunk_id in other_text)
-        if change or _vector_lost(vec_set, chunk_id):
+        if _chunk_text_change(live["chunks"].get(chunk_id), row["text"]) or _vector_lost(vec_set, chunk_id):
             texts.append(row["text"])
         if len(texts) >= CHUNK_BATCH:
             yield texts
@@ -5460,7 +5437,8 @@ def incremental_finalize(
     현재 상태 재판정(#724, #725, #728): 안전핀 다음, 첫 데이터 삭제 전에 후보 id 의 현재 그래프
     행을 한 번 읽는다. 스냅샷 뒤 앵커가 되거나 타입이나 소유가 바뀐 노드, 속성을 해석하지 못하는
     노드, 단일 모드 그래프 가드가 거부할 노드는 `reason=` 경고를 남기고 doc 축, 벡터, 그래프
-    삭제에서 모두 뺀다. 재판정 시점에 남는 id 의 슬롯은 두 벡터 삭제가 남긴다.
+    삭제에서 모두 뺀다. 재판정 시점에 남는 id 의 슬롯은 벡터 고아 정리가 남긴다. 청크를 지우고 노드가
+    남는 id 의 슬롯은 지운 뒤 노드의 글로 다시 쓴다(#1165).
     입력 노드 id 인데 현재 그래프 행이 없는 청크 후보는 `reason=input_node_missing` 경고를 남기고
     원본과 슬롯을 모두 남긴다. 입력 청크 id 인데 현재 원본 행이 없는 노드 후보는
     `reason=input_chunk_missing` 으로 보호한다. 청크 후보의 현재 원본 행은 해석기와 SQL 소유
@@ -5590,9 +5568,9 @@ def incremental_finalize(
     # 후보는 스냅샷(`live`)으로 정했다. 스냅샷 뒤 앵커가 되거나 타입이나 소유가 바뀐 노드,
     # 단일 모드 그래프 가드가 거부할 노드를 여기서 거른다. 예전에는 거부가 그래프 노드 삭제
     # 단계에서야 드러나 그 노드의 doc 행과 벡터가 이미 지워진 뒤였다(#725). 보호 id 는 doc 축,
-    # 두 벡터 삭제, 그래프 노드 삭제에서 모두 빠진다. `remaining` 은 재판정 시점에 남는 id 다
+    # 벡터 고아 정리, 그래프 노드 삭제에서 모두 빠진다. `remaining` 은 재판정 시점에 남는 id 다
     # (현재 그래프 행 가운데 노드 삭제 대상이 아닌 id). 슬롯은 남는 소유 행을 따라 남으므로
-    # (6-2절 공유 id) 두 벡터 삭제 목록이 함께 뺀다(#724). 노드 삭제 대상의 doc 삭제만 실패하면
+    # (6-2절 공유 id) 벡터 고아 정리가 뺀다(#724). 청크를 지우는 id 의 슬롯은 지우고 다시 쓴다(#1165). 노드 삭제 대상의 doc 삭제만 실패하면
     # 그 그래프 행은 남지만 `remaining` 에 들지 않는다. 그 id 가 입력 청크 id 가 아니고 재판정이
     # 남긴 원본 행도 없으면 고아 정리가 슬롯을 지운다. 입력 청크 id 이면 고아 후보가 아니고, 재판정이
     # 남긴 원본 행이 있으면 `remaining` 에 들므로(#762) 슬롯이 남는다(6-1절).
@@ -5624,10 +5602,8 @@ def incremental_finalize(
     doc_del_candidates = doc_del_candidates - set(protected)
     chunk_del_candidates = chunk_del_candidates - version_held
     remaining = (set(current) - node_del_candidates) | version_now
-    # 보류: 입력 노드 id 인데 현재 그래프 행이 없는 청크 후보. 그 슬롯은 입력 노드 id 라서 두 벡터
-    # 삭제에서 빠진다. 원본까지 지우면 슬롯이 소유 행 없이 남으므로 원본도 남긴다. 같은 입력의
-    # 다음 실행은 노드 적재가 그래프 행을 다시 쓴 뒤 원본만 지운다. 슬롯은 그 노드가 다시 쓸 자리라서
-    # 함께 지우지 않는다.
+    # 보류: 입력 노드 id 인데 현재 그래프 행이 없는 청크 후보. 원본도 슬롯도 남긴다. 같은 입력의
+    # 다음 실행은 노드 적재가 그래프 행을 다시 쓴 뒤 둘을 지우고 슬롯을 노드의 글로 다시 쓴다.
     held = {i for i in chunk_del_candidates if i in bypack_node_ids and i not in current}
     for source_id in sorted(held):
         log.warning("마감 보류(%s) chunk/%s reason=input_node_missing", pack_name, source_id)
@@ -5751,8 +5727,8 @@ def incremental_finalize(
 
         # 청크 벡터 삭제: 원본을 지울 청크의 슬롯에는 그 청크의 글이 들어 있다. 노드가 남는 id 도
         # 지우고, 원본을 지운 뒤 노드의 글로 다시 쓴다(#1165). 원본을 남기는 id(`held`, `source_hold`)의
-        # 슬롯은 그대로 둔다. 다른 팩의 슬롯은 `delete` 가 건너뛴다.
-        vec_del_ids = sorted(chunk_del_candidates - held - set(source_hold))
+        # 슬롯은 그대로 둔다. 다른 팩의 슬롯은 `delete` 가 건너뛴다. 공유 슬롯 회수가 다루는 id 는 뺀다.
+        vec_del_ids = sorted(chunk_del_candidates - held - set(source_hold) - shared_vectors)
         delete_vectors(sorted(shared_vectors), orphan=True, owned_only=True)
         if shared is not None:
             delete_vectors(vec_orphans, orphan=True)
@@ -5932,8 +5908,8 @@ def incremental_finalize(
     print(
         f"  [{pack_name}] 증분 삭제: 노드 {node_del} / 청크 {chunk_del} / 엣지 {edge_del} / "
         f"벡터고아 {'미확인' if vec_orphan_del is None else vec_orphan_del} / doc고아 {doc_orphan_del} / "
-        f"노드 글로 다시 쓴 칸 {slot_rewritten} / "
-        f"실패 {delete_failed} / 보류 {'미확인' if delete_deferred is None else delete_deferred}",
+        f"실패 {delete_failed} / 보류 {'미확인' if delete_deferred is None else delete_deferred}"
+        + (f" / 노드 글로 다시 쓴 칸 {slot_rewritten}" if slot_rewritten else ""),
         flush=True,
     )
     result = {

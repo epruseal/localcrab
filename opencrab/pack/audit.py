@@ -117,6 +117,19 @@ class NodeState:
         return self.graph is None and not self.docs and self.has_source
 
 
+def other_text(node_id: str, state: NodeState, vector: str, source: str | None, *, forked: bool) -> bool:
+    """벡터의 글이 같은 팩의 원문의 글도, 원문이 없는 노드의 글도 아닌가(#1165).
+
+    노드의 글은 id로 시작한다(``bm25._node_text``). 그래서 노드의 속성을 읽지 않고 정한다. 포크한 노드의
+    벡터는 원본 id로 만든 글을 그대로 복사하므로 원문만 본다.
+    """
+    if state.has_source:
+        return state.source == state.vector and vector != source
+    if state.graph is None or state.graph[0] != state.vector or forked:
+        return False
+    return not vector.startswith(_node_text({"node_id": node_id}))
+
+
 def judge(state: NodeState) -> dict[str, set[Owner]]:
     """어긋난 검사 이름마다 그 어긋남에 걸친 소유 팩을 돌려준다. 맞으면 빈 dict다."""
     found: dict[str, set[Owner]] = defaultdict(set)
@@ -372,18 +385,6 @@ class _Store:
         return {node_id for node_id, raw in self.nodes.lookup_owner(json.dumps(ids))
                 if pack is None or _owner(raw) == pack}
 
-    def _other_text(self, node_id: str, state: NodeState, vector: str, source: str | None) -> bool:
-        """벡터의 글이 같은 팩의 원문의 글도, 원문이 없는 노드의 글도 아닌가.
-
-        노드의 글은 id로 시작한다(``bm25._node_text``). 그래서 노드의 속성을 읽지 않고 정한다. 포크한 노드의
-        벡터는 원본 id로 만든 글을 그대로 복사하므로 원문만 본다.
-        """
-        if state.has_source:
-            return state.source == state.vector and vector != source
-        if state.graph is None or state.graph[0] != state.vector or state.vector in self.forks:
-            return False
-        return not vector.startswith(_node_text({"node_id": node_id}))
-
     def states(self, ids: list[str]) -> dict[str, NodeState]:
         """id마다 모든 저장소의 행을 모은다."""
         out = {node_id: NodeState() for node_id in ids}
@@ -405,7 +406,8 @@ class _Store:
                 state = out[node_id]
                 state.has_vector, state.vector, state.vector_meta = True, owner, meta_owner
                 if self.vectors.has_text:
-                    state.vector_text_differs = self._other_text(node_id, state, text, texts.get(node_id))
+                    state.vector_text_differs = other_text(
+                        node_id, state, text, texts.get(node_id), forked=owner in self.forks)
         bare = [node_id for node_id, state in out.items() if state.graph is not None and not state.docs]
         if bare:
             for (node_id,) in self.nodes.conn.execute(
