@@ -44,9 +44,13 @@ FIELDS = {"id", "question", "args", "type", "domain", "origin", "split", "status
 REQUIRED = {"id", "question", "type", "origin", "split", "status"}
 ARGS = {"pack_ids", "spaces"}
 LIMIT = 10
+QUESTION_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")  # 공개 출력에 나온다
 HITS_AT = (1, 3, 5, 10)
 POOL_DEPTH = 20
-POOL_TEXT = 1500
+POOL_TEXT = 4000
+
+
+Ident = tuple[str, str, str]  # (팩, 종류, id)
 
 
 class EvalError(Exception):
@@ -60,7 +64,7 @@ class EvalError(Exception):
 # ---------------------------------------------------------------- 자료 형식
 
 
-def _ident(value: Any) -> tuple[str, str, str]:
+def _ident(value: Any) -> Ident:
     if not (isinstance(value, dict) and set(value) == {"pack", "kind", "id"} and value["kind"] in KINDS
             and all(isinstance(v, str) and v for v in value.values())):
         raise ValueError
@@ -71,6 +75,8 @@ def _check_question(row: Any) -> None:
     if not isinstance(row, dict) or not REQUIRED <= set(row) <= FIELDS:
         raise ValueError
     if not all(isinstance(row[k], str) and row[k].strip() for k in REQUIRED):
+        raise ValueError
+    if not QUESTION_ID.fullmatch(row["id"]):
         raise ValueError
     if row["type"] not in TYPES or row["origin"] not in ("log", "written") or row["split"] not in ("dev", "test"):
         raise ValueError
@@ -84,7 +90,7 @@ def _check_question(row: Any) -> None:
         raise ValueError
     if (row["status"] == "no_answer") != bool(row.get("no_answer_reason")):
         raise ValueError
-    good: set[tuple[str, str, str]] = set()
+    good: set[Ident] = set()
     for answer in answers:
         if set(answer) != {"grade", "ids"} or answer["grade"] not in (1, 2) or not answer["ids"]:
             raise ValueError
@@ -181,12 +187,40 @@ def _configured_roots() -> list[Path]:
     return [Path(os.path.realpath(r)) for r in roots]
 
 
+def _new_path(path: Path) -> Path:
+    """새 출력의 실제 경로. 설정된 저장소, 백업 세트와 단일 저장소의 안이면 거부한다."""
+    if os.path.lexists(path):
+        raise EvalError("out_exists")
+    return _outside_stores(path)
+
+
+def _outside_stores(path: Path) -> Path:
+    real = Path(os.path.realpath(path.parent)) / path.name
+    if any(_inside(real, r) for r in _configured_roots()) or any(
+        (folder / name).exists() for folder in real.parents for name in ("MANIFEST.json", "ledger.json")
+    ):
+        raise EvalError("out_inside_store_or_set")
+    return real
+
+
+def _plain_file(path: Path, code: str) -> None:
+    """링크가 아니고 이 자리에만 있는 내 파일인지 본다."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        raise EvalError(code) from None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        raise EvalError(code)
+
+
 def prepare(set_dir: Path, copy: Path) -> dict[str, Any]:
     source, root = Path(os.path.realpath(set_dir)), Path(os.path.realpath(copy))
     if any(_inside(root, other) or _inside(other, root) for other in [source, *_configured_roots()]):
         raise EvalError("copy_overlaps_store_or_set")
-    if os.path.lexists(copy):
-        raise EvalError("copy_exists")
+    _new_path(copy)
+    for name in ("MANIFEST.json", *DB_FILES):
+        if not stat.S_ISREG(os.lstat(source / name).st_mode if os.path.lexists(source / name) else 0):
+            raise EvalError("set_files")
     try:
         listed = json.loads((source / "MANIFEST.json").read_text(encoding="utf-8"))
         expected = {name: listed["files"][name]["sha256"] for name in DB_FILES}
@@ -213,14 +247,11 @@ def _check_copy(copy: Path) -> tuple[Path, dict[str, Any]]:
     root = Path(os.path.realpath(copy))
     if any(_inside(root, r) or _inside(r, root) for r in _configured_roots()):
         raise EvalError("copy_overlaps_store_or_set")
-    owner = os.getuid()
+    for name in (MARK, *DB_FILES, "ledger.json", "manifest.json", "marker.json"):
+        _plain_file(root / name, "copy_files")
     try:
-        for name in (MARK, *DB_FILES, "ledger.json", "manifest.json", "marker.json"):
-            info = os.lstat(root / name)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != owner:
-                raise EvalError("copy_files")
         mark = json.loads((root / MARK).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except ValueError:
         raise EvalError("copy_files") from None
     if mark.get("format") != FORMAT:
         raise EvalError("copy_format")
@@ -243,10 +274,11 @@ class QueryVectors:
     """질의 벡터를 파일에 한 번만 받아 둔다. pool과 모든 run이 같은 벡터를 쓴다."""
 
     def __init__(self, path: Path) -> None:
-        self.path, self.requests, self.failed = path, 0, False
+        self.path, self.requests, self.failed = _outside_stores(path), 0, False
         self.settings: Any = None
         self.known: dict[str, list[float]] = {}
-        if path.exists():
+        if os.path.lexists(path):
+            _plain_file(path, "vectors_file")
             for line in path.read_text(encoding="utf-8").splitlines():
                 row = json.loads(line)
                 self.known[row["key"]] = row["vector"]
@@ -264,7 +296,7 @@ class QueryVectors:
                 except Exception:
                     self.failed = True  # 검색 경로가 다시 물어도 서버에 요청하지 않는다
                     raise
-                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as sink:
                     sink.write(json.dumps({"key": key, "vector": vector}) + "\n")
                 self.known[key] = vector
@@ -298,6 +330,8 @@ def _store(root: Path, vectors: QueryVectors | None) -> Iterator[dict[str, Any]]
         if principal is None:
             raise EvalError("local_user")
         _settle_index(ctx["docs"])
+        _refuse_version_store(ctx)
+        ctx["data"] = _data_state(ctx)
         if vectors is not None:
             vectors.settings = settings
             ctx["vector"]._ef = vectors
@@ -312,6 +346,23 @@ def _store(root: Path, vectors: QueryVectors | None) -> Iterator[dict[str, Any]]
         for key, value in before.items():
             os.environ.pop(key, None) if value is None else os.environ.__setitem__(key, value)
         get_settings.cache_clear()
+
+
+def _refuse_version_store(ctx: dict[str, Any]) -> None:
+    """판본 저장소에서는 후보와 정답도 시점을 따라야 한다. 아직 지원하지 않으므로 틀린 점수를 내기 전에 멈춘다."""
+    from opencrab.versions import search
+
+    if search.resolve(graph=ctx["graph"], docs=ctx["docs"], vec=ctx["vector"], sql=ctx["sql"], full_scope=(),
+                      args=search.normalize_args({})) is not None:
+        raise EvalError("version_store")
+
+
+def _data_state(ctx: dict[str, Any]) -> str:
+    """질의할 자료의 표시. WAL을 본 파일에 옮긴 뒤 본 파일의 정체, 크기와 고친 시각으로 만든다."""
+    shared = ctx["graph"]._shared
+    shared.connection().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    info = os.stat(shared.db_path)
+    return _digest([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns])
 
 
 def _settle_index(docs: Any) -> None:
@@ -339,14 +390,20 @@ def _make_read_only(ctx: dict[str, Any]) -> Callable[[], None]:
 
 
 class Legs:
-    """저장소의 조회 자리에서 레그의 호출 수와 예외를 센다. 검색 경로는 예외를 빈 결과로 바꾸므로 여기서만 보인다."""
+    """저장소의 조회 자리에서 레그의 호출 수, 예외와 찾은 조각을 모은다.
+
+    검색 경로는 예외를 빈 결과로 바꾸고, 벡터 행과 원문의 id를 결과에 남기지 않는다. 그래서 저장소의 반환값에서 읽는다.
+    """
 
     SITES = (("vector", "vector", "query"), ("bm25", "docs", "node_bm25_search"),
              ("fts", "docs", "keyword_search"), ("graph", "graph", "find_neighbors"))
+    PIECES = {"vector": ("row", "id", "document"), "fts": ("source", "source_id", "text")}
 
     def __init__(self, ctx: dict[str, Any]) -> None:
         self.calls: Counter[str] = Counter()
         self.errors: Counter[str] = Counter()
+        self.anchors = False
+        self.pieces: dict[tuple[str, str], dict[Ident, str]] = {}
         self.outcome: Any = None
         for leg, store, method in self.SITES:
             setattr(ctx[store], method, self._watch(leg, getattr(ctx[store], method)))
@@ -368,8 +425,19 @@ class Legs:
             except BaseException:
                 self.errors[leg] += 1
                 raise
-            if found is None and leg == "bm25":  # 색인이 준비되지 않았다는 뜻이다
-                self.errors[leg] += 1
+            if leg == "bm25":
+                if found is None:  # 색인이 준비되지 않았다는 뜻이다
+                    self.errors[leg] += 1
+                self.anchors |= bool(found and found[0])
+            elif leg in self.PIECES:
+                self.anchors |= bool(found)
+                kind, key, text = self.PIECES[leg]
+                for hit in found:
+                    meta = hit.get("metadata") or {}
+                    pack, value = meta.get("pack_id"), hit[key]
+                    if isinstance(pack, str) and pack:
+                        owner = (pack, str(meta.get("node_id") or value))
+                        self.pieces.setdefault(owner, {})[pack, kind, value] = hit.get(text) or ""
             return found
 
         return watched
@@ -377,71 +445,123 @@ class Legs:
     def reset(self) -> None:
         self.calls.clear()
         self.errors.clear()
-        self.outcome = None
+        self.pieces.clear()
+        self.anchors, self.outcome = False, None
 
     def problem(self) -> str | None:
+        """제품의 질의 한 번 뒤에 부른다. 앞의 세 레그가 무엇이든 찾았으면 그래프도 불러야 한다."""
         if self.errors:
             return "leg_error_" + min(self.errors)
-        missing = {"vector", "bm25", "fts"} - set(self.calls)
+        missing = {"vector", "bm25", "fts", *(["graph"] if self.anchors else [])} - set(self.calls)
         return "leg_missing_" + min(missing) if missing else None
 
 
-def _doc_id(props: dict[str, Any]) -> str | None:
-    value = props.get("document_id") or props.get("source_id")
-    return value if isinstance(value, str) and value else None
+def _strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text).lower()
 
 
 class Identity:
-    """검색 결과의 id를 사본에서 확인한 (팩, 종류, id)로 바꾼다. 확인하지 못한 것은 벡터 행(row)으로만 남긴다."""
+    """검색 결과와 후보를 사본에서 확인한 (팩, 종류, id)로 바꾼다.
+
+    결과 하나는 {"seen": [[id...]...], "of": [id...]}다. seen은 결과에 글이 보이는 조각이고 조각마다 id의 묶음이다.
+    of는 그 조각이 속한 노드와 문서다. 조각의 글이 노드의 글에 들어 있으면 둘은 같은 조각이고 한 묶음이다.
+    """
 
     def __init__(self, ctx: dict[str, Any]) -> None:
         self.ctx = ctx
-        self.of = functools.lru_cache(maxsize=None)(self._of)
+        self.props = functools.lru_cache(maxsize=4096)(self._props)
+        self.group = functools.lru_cache(maxsize=4096)(self._group)
 
-    def _of(self, pack: str, node_id: str | None, source_id: str | None) -> frozenset[tuple[str, str, str]]:
-        ids: set[tuple[str, str, str]] = set()
-        for value in {node_id, source_id} - {None, ""}:
-            props = self.ctx["graph"].get_node_by_id_scoped(value, [pack])
-            if props is not None:
-                ids.add((pack, "node", value))
-                if doc := _doc_id(props):
-                    ids.add((pack, "document", doc))
-            if self.ctx["docs"].get_source_scoped_exact(value, [pack]) is not None:
-                ids.add((pack, "source", value))
-        if source_id or not ids:
-            if value := source_id or node_id:
-                ids.add((pack, "row", value))
-        return frozenset(ids)
+    def _props(self, pack: str, node_id: str) -> dict[str, Any] | None:
+        found = self.ctx["graph"].get_node_by_id_scoped(node_id, [pack])
+        return found if isinstance(found, dict) else None
 
-    def result(self, result: Any) -> list[tuple[str, str, str]]:
-        """결과 하나와 실제로 접힌 구성원의 id. 응답 메타데이터의 접힘 표시는 쓰지 않는다."""
-        ids: set[tuple[str, str, str]] = set()
-        for item in [result, *result.folded_members]:
-            pack = (item.metadata or {}).get("pack_id")
-            if isinstance(pack, str) and pack:
-                ids |= self.of(pack, item.node_id, item.source_id)
-        return sorted(ids)
-
-    def exists(self, ident: tuple[str, str, str]) -> bool:
+    def read(self, ident: Ident) -> tuple[str, dict[str, Any]] | None:
+        """조각의 글과 속성. 그 팩에 없으면 None이다."""
         pack, kind, value = ident
+        if kind == "node":
+            props = self.props(pack, value)
+            return None if props is None else ("\n".join(_strings(props)), props)
+        if kind == "source":
+            row = self.ctx["docs"].get_source_scoped_exact(value, [pack])
+            return None if row is None else (row.get("text") or "", row.get("metadata") or {})
         if kind == "row":
             row = self.ctx["vector"].get_by_id(value)
-            return row is not None and (row.get("metadata") or {}).get("pack_id") == pack
-        if kind == "document":
-            return self.ctx["graph"]._shared.connection().execute(
-                "SELECT 1 FROM doc_nodes WHERE json_extract(properties, '$.pack_id') = ? AND "
-                "? IN (json_extract(properties, '$.document_id'), json_extract(properties, '$.source_id')) LIMIT 1",
-                (pack, value)).fetchone() is not None
-        return (pack, kind, value) in self.of(pack, value, None)
+            meta = (row or {}).get("metadata") or {}
+            return (row.get("document") or "", meta) if row is not None and meta.get("pack_id") == pack else None
+        found = self.ctx["graph"]._shared.connection().execute(
+            "SELECT properties FROM doc_nodes WHERE json_extract(properties, '$.pack_id') = ? AND "
+            "? IN (json_extract(properties, '$.document_id'), json_extract(properties, '$.source_id')) LIMIT 1",
+            (pack, value)).fetchone()
+        return None if found is None else ("", json.loads(found[0]))
+
+    def _group(self, ident: Ident) -> tuple[frozenset[Ident], frozenset[Ident]]:
+        """조각 하나의 (같은 조각의 id 묶음, 그 조각이 속한 노드와 문서)."""
+        found = self.read(ident)
+        if found is None:
+            return frozenset(), frozenset()
+        text, props = found
+        pack, kind, value = ident
+        same, of = {ident}, set()
+        if kind != "node":
+            owner = (pack, "node", str(props.get("node_id") or value))
+            if (node := self.read(owner)) is not None:
+                (same if _squash(text) in _squash(node[0]) else of).add(owner)
+                of |= _documents(pack, node[1])
+        return frozenset(same), frozenset(of | _documents(pack, props))
+
+    def result(self, result: Any, pieces: dict[tuple[str, str], dict[Ident, str]]) -> dict[str, Any]:
+        """결과 하나와 실제로 접힌 구성원. 응답 메타데이터의 접힘 표시는 쓰지 않는다.
+
+        같은 노드의 조각이 여럿 합쳐진 결과에서는 글의 앞부분이 결과에 보이는 조각만 센다.
+        """
+        seen: set[frozenset[Ident]] = set()
+        of: set[Ident] = set()
+        for item in [result, *result.folded_members]:
+            pack = (item.metadata or {}).get("pack_id")
+            if not (isinstance(pack, str) and pack and item.node_id):
+                continue
+            shown = [i for i, text in pieces.get((pack, item.node_id), {}).items()
+                     if text and text[:200] in (item.text or "")]
+            groups = [self.group(i) for i in shown] or [self.group((pack, "node", item.node_id))]
+            seen |= {same for same, _ in groups if same}
+            of |= {i for _, more in groups for i in more}
+            if self.props(pack, item.node_id) is not None:
+                of.add((pack, "node", item.node_id))
+        return {"seen": sorted(sorted(g) for g in seen), "of": sorted(of - {i for g in seen for i in g})}
+
+    def in_scope(self, ident: Ident, packs: set[str], spaces: list[str] | None) -> bool:
+        if ident[0] not in packs:
+            return False
+        found = self.read(ident)
+        return found is not None and (not spaces or found[1].get("space") in spaces)
 
 
-def _version_args(ctx: dict[str, Any], scope: frozenset[str], mark: dict[str, Any]) -> dict[str, str]:
-    """판본 저장소면 두 시점을 백업을 뜬 때로 고정한다. 아니면 시점 인자를 받지 않는다."""
-    from opencrab.versions import search
+def _documents(pack: str, props: dict[str, Any]) -> set[Ident]:
+    value = props.get("document_id") or props.get("source_id")
+    return {(pack, "document", value)} if isinstance(value, str) and value else set()
 
-    found = search.resolve(graph=ctx["graph"], docs=ctx["docs"], vec=ctx["vector"], sql=ctx["sql"],
-                           full_scope=scope, args=search.normalize_args({}))
-    return {} if found is None else dict.fromkeys(("valid_at", "known_at"), mark["set_created_at"])
+
+def _scopes(ctx: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, set[str]]:
+    """질의마다 제품이 검색할 팩. 읽을 수 있는 팩과 질의가 준 팩의 교집합이다."""
+    from opencrab.mcp.tools import _current_read_scope
+
+    full = set(_current_read_scope(ctx))
+    found = {r["id"]: full & set(r.get("args", {}).get("pack_ids", full)) for r in rows}
+    if empty := [q for q, packs in found.items() if not packs]:
+        raise EvalError("empty_scope", empty)
+    return found
 
 
 # ---------------------------------------------------------------- run
@@ -463,13 +583,13 @@ def _settings_of_search() -> dict[str, Any]:
             "vector_ann_coarse_k": s.vector_ann_coarse_k, "bm25_env": env}
 
 
-def _ask(row: dict[str, Any], legs: Legs, identity: Identity, extra: dict[str, str]) -> dict[str, Any]:
+def _ask(row: dict[str, Any], legs: Legs, identity: Identity) -> dict[str, Any]:
     from opencrab.mcp.tools import dispatch_tool
 
     legs.reset()
     try:
         answer = dispatch_tool("ontology_query", {"question": row["question"], "limit": LIMIT,
-                                                  **row.get("args", {}), **extra})
+                                                  **row.get("args", {})})
     except Exception:  # noqa: BLE001 -- 예외의 글에는 자료가 들어갈 수 있다
         return {"id": row["id"], "error": "query_exception"}
     if not isinstance(answer, dict) or "error" in answer or legs.outcome is None:
@@ -480,28 +600,28 @@ def _ask(row: dict[str, Any], legs: Legs, identity: Identity, extra: dict[str, s
     if [r["node_id"] for r in shown] != [r.node_id for r in full[: len(shown)]]:
         return {"id": row["id"], "error": "order_differs"}
     return {"id": row["id"], "trimmed": len(shown) < len(full),
-            "results": [identity.result(r) for r in full[: len(shown)]]}
+            "results": [identity.result(r, legs.pieces) for r in full[: len(shown)]]}
+
+
+def _answer_ids(row: dict[str, Any]) -> list[Ident]:
+    return [_ident(i) for a in row.get("answers", []) for i in a["ids"]]
 
 
 def run(copy: Path, questions: Path, vectors: Path, out: Path) -> dict[str, Any]:
-    from opencrab.mcp.tools import _current_read_scope
-
     rows = load_questions(questions)
     root, mark = _check_copy(copy)
-    if out.exists():
-        raise EvalError("out_exists")
-    cache = QueryVectors(vectors)
+    out, cache = _new_path(out), QueryVectors(vectors)
     with _store(root, cache) as ctx:
-        identity = Identity(ctx)
-        stale = [r["id"] for r in rows
-                 if not all(identity.exists(_ident(i)) for a in r.get("answers", []) for i in a["ids"])]
+        identity, scopes = Identity(ctx), _scopes(ctx, rows)
+        stale = [r["id"] for r in rows if not all(
+            identity.in_scope(i, scopes[r["id"]], r.get("args", {}).get("spaces")) for i in _answer_ids(r))]
         if stale:
             raise EvalError("stale_answers", stale)
-        extra = _version_args(ctx, _current_read_scope(ctx), mark)
         legs = Legs(ctx)
-        found = [_ask(row, legs, identity, extra) for row in rows]
-        meta = {"format": FORMAT, "set": mark["set"], "single_sha256": mark["single_sha256"], "code": _commit(),
-                "search": _settings_of_search(), "input_digest": input_digest(rows)}
+        found = [_ask(row, legs, identity) for row in rows]
+        meta = {"format": FORMAT, "set": mark["set"], "data": ctx["data"], "code": _commit(),
+                "search": _settings_of_search(), "input_digest": input_digest(rows),
+                "answers": sorted({(r["id"], *i) for r in rows for i in _answer_ids(r)})}
     bad = [f"{r['id']} {r['error']}" for r in found if "error" in r]
     _write_private(out, json.dumps({"meta": {**meta, "complete": not bad}, "results": found}))
     if bad:
@@ -512,106 +632,126 @@ def run(copy: Path, questions: Path, vectors: Path, out: Path) -> dict[str, Any]
 # ---------------------------------------------------------------- pool
 
 
-def _squash(text: str) -> str:
-    return re.sub(r"\s+", "", text).lower()
-
-
 _TERM = re.compile(r"제\s*\d+\s*조(?:의\s*\d+)?|별[표지]\s*(?:제\s*)?\d+|[0-9A-Za-z][0-9A-Za-z_.\-/']*|[가-힣]{2,}")
 
 
+_PARTICLE = re.compile(r"(?<=[가-힣]{2})(?:에서|으로|은|는|이|가|을|를|의|에|로|과|와|도)$")
+
+
 def terms_of(question: str) -> list[str]:
-    """글자 그대로 찾을 낱말. 조문과 별표의 번호는 붙은 하나로 둔다."""
-    return sorted({t for t in (_squash(m.group()) for m in _TERM.finditer(question)) if len(t) >= 2})
+    """글자 그대로 찾을 낱말. 조문과 별표의 번호는 붙은 하나로 두고, 조사가 붙은 낱말은 뗀 것도 찾는다."""
+    found = {_squash(m.group()) for m in _TERM.finditer(question)}
+    return sorted(t for t in found | {_PARTICLE.sub("", t) for t in found} if len(t) >= 2)
 
 
-def _direct(ctx: dict[str, Any], rows: list[dict[str, Any]], scopes: dict[str, set[str]],
-            ) -> dict[str, list[tuple[str, str, str]]]:
-    """노드와 원문을 한 번 훑어 질의의 낱말이 글자 그대로 든 것을 찾는다. 드문 낱말일수록 무겁게 센다."""
-    wanted = {r["id"]: terms_of(r["question"]) for r in rows}
-    where: dict[str, list[int]] = {t: [] for ts in wanted.values() for t in ts}
-    keys: list[tuple[str, str, str]] = []
+def _pieces(ctx: dict[str, Any]) -> Iterator[tuple[Ident, str | None, str]]:
+    """저장소의 모든 노드, 원문과 벡터 행의 (id, 공간, 글)."""
     conn = ctx["graph"]._shared.connection()
     for kind, sql in (("node", "SELECT node_id, properties, '' FROM doc_nodes"),
-                      ("source", "SELECT source_id, metadata, text FROM doc_sources")):
-        for value, props, body in conn.execute(sql):
+                      ("source", "SELECT source_id, metadata, text FROM doc_sources"),
+                      ("row", f"SELECT node_id, metadata, document FROM {ctx['vector']._table}")):  # noqa: S608
+        for value, raw, body in conn.execute(sql):
             try:
-                pack = json.loads(props).get("pack_id")
+                props = json.loads(raw or "{}")
+                pack = props.get("pack_id")
             except (ValueError, AttributeError):
                 continue
-            if not isinstance(pack, str):
-                continue
-            text = _squash(f"{value} {props if kind == 'node' else ''} {body}")
-            hit = [t for t in where if t in text]
-            if hit:
-                keys.append((pack, kind, value))
-                for term in hit:
-                    where[term].append(len(keys) - 1)
+            if isinstance(pack, str) and pack:
+                text = " ".join([value, *(_strings(props) if kind == "node" else ()), body or ""])
+                yield (pack, kind, value), props.get("space"), text
+
+
+def _direct(ctx: dict[str, Any], rows: list[dict[str, Any]], scopes: dict[str, set[str]]) -> dict[str, list[Ident]]:
+    """저장소를 한 번 훑어 질의의 낱말이 글자 그대로 든 것을 찾는다. 드문 낱말일수록 무겁게 센다."""
+    wanted = {r["id"]: terms_of(r["question"]) for r in rows}
+    where: dict[str, list[int]] = {t: [] for ts in wanted.values() for t in ts}
+    keys: list[tuple[Ident, str | None]] = []
+    for ident, space, text in _pieces(ctx):
+        text = _squash(text)
+        if hit := [t for t in where if t in text]:
+            keys.append((ident, space))
+            for term in hit:
+                where[term].append(len(keys) - 1)
     out = {}
     for row in rows:
+        spaces = row.get("args", {}).get("spaces")
         score: dict[int, float] = defaultdict(float)
         for term in wanted[row["id"]]:
             for index in where[term]:
-                score[index] += 1.0 / math.log2(2 + len(where[term]))
-        ranked = sorted((i for i in score if keys[i][0] in scopes[row["id"]]), key=lambda i: (-score[i], keys[i]))
-        out[row["id"]] = [keys[i] for i in ranked[:POOL_DEPTH]]
+                (pack, _, _), space = keys[index]
+                if pack in scopes[row["id"]] and (not spaces or space in spaces):
+                    score[index] += 1.0 / math.log2(2 + len(where[term]))
+        out[row["id"]] = [keys[i][0] for i in sorted(score, key=lambda i: (-score[i], keys[i]))[:POOL_DEPTH]]
     return out
 
 
-def _text_of(ctx: dict[str, Any], ident: tuple[str, str, str]) -> str:
-    pack, kind, value = ident
-    if kind == "source":
-        return (ctx["docs"].get_source_scoped_exact(value, [pack]) or {}).get("text") or ""
-    if kind == "node":
-        return json.dumps(ctx["graph"].get_node_by_id_scoped(value, [pack]) or {}, ensure_ascii=False, default=str)
-    return (ctx["vector"].get_by_id(value) or {}).get("document") or ""
+def _candidates(row: dict[str, Any], ways: dict[str, list[list[Ident]]], identity: Identity,
+                ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """길마다의 조각을 같은 조각끼리 묶고 섞는다. 앞은 판정할 후보, 뒤는 어느 길의 몇 위였는지다."""
+    groups: list[set[Ident]] = []
+    seen_at = []
+    for way, ranked in ways.items():
+        for rank, pieces in enumerate(ranked, 1):
+            for piece in pieces:
+                same = set(identity.group(piece)[0])
+                if not same:
+                    continue
+                for old in [g for g in groups if g & same]:
+                    groups.remove(old)
+                    same |= old
+                groups.append(same)
+                seen_at.append((piece, way, rank))
+    groups.sort(key=sorted)
+    random.Random(row["id"]).shuffle(groups)
+    shown = []
+    for group in groups:
+        # 묶음에 노드가 있으면 다른 글은 노드의 글에 들어 있다.
+        text = (identity.read(min(group, key=lambda i: (i[1] != "node", i))) or ("",))[0]
+        shown.append({"ids": sorted(group), "text": text[:POOL_TEXT], "chars": len(text)})
+    paths = [{"id": row["id"], "candidate": next(n for n, g in enumerate(groups) if piece in g), "way": way,
+              "rank": rank} for piece, way, rank in seen_at]
+    return shown, paths
 
 
 def pool(copy: Path, questions: Path, vectors: Path, out: Path) -> dict[str, Any]:
-    """길마다 상위 후보를 모아 섞는다. candidates에는 어느 길의 몇 위인지 적지 않고 paths에만 적는다."""
-    from opencrab.mcp.tools import _current_read_scope
-
+    """길마다 상위 후보를 모은다. candidates에는 어느 길의 몇 위인지 적지 않고 paths에만 적는다."""
     rows = load_questions(questions)
     root, _mark = _check_copy(copy)
-    out.mkdir(mode=0o700)
-    cache = QueryVectors(vectors)
+    out, cache = _new_path(out), QueryVectors(vectors)
     candidates, paths = [], []
     with _store(root, cache) as ctx:
-        identity, legs, hybrid = Identity(ctx), Legs(ctx), ctx["hybrid"]
-        full = _current_read_scope(ctx)
-        scopes = {r["id"]: set(full) & set(r.get("args", {}).get("pack_ids", full)) for r in rows}
+        identity, legs, hybrid, scopes = Identity(ctx), Legs(ctx), ctx["hybrid"], _scopes(ctx, rows)
         direct = _direct(ctx, rows, scopes)
         for row in rows:
+            text, spaces, packs = row["question"], row.get("args", {}).get("spaces"), sorted(scopes[row["id"]])
             legs.reset()
-            text, spaces = row["question"], row.get("args", {}).get("spaces")
-            packs = sorted(scopes[row["id"]])
-            ways: dict[str, list[list[tuple[str, str, str]]]] = {
-                "query": [identity.result(r) for r in hybrid.query(
-                    question=text, spaces=spaces, limit=POOL_DEPTH, pack_ids=packs, full_scope=full).results],
-                "vector": [identity.result(r) for r in hybrid._vector_search(text, spaces, POOL_DEPTH, pack_ids=packs)],
-                "direct": [sorted(identity.of(p, v, None)) or [(p, k, v)] for p, k, v in direct[row["id"]]],
-            }
-            for way, hits in (("bm25", hybrid._bm25_search_with_warnings(text, spaces, POOL_DEPTH, pack_ids=packs)[0]),
-                              ("fts", hybrid._fts_search(text, spaces, POOL_DEPTH, pack_ids=packs))):
-                ways[way] = [sorted(identity.of((h.get("metadata") or {}).get("pack_id") or "", h.get("node_id"),
-                                                h.get("source_id"))) for h in hits]
+            found = hybrid.query(question=text, spaces=spaces, limit=POOL_DEPTH, pack_ids=packs,
+                                 full_scope=set(packs)).results
+            whole = [identity.result(r, legs.pieces)["seen"] for r in found]
             if problem := legs.problem():
                 raise EvalError(problem, [row["id"]])
-            # 이미 정한 정답이 있으면 그래프 이웃도 후보다.
-            around = [(p, v) for a in row.get("answers", []) for p, k, v in map(_ident, a["ids"]) if k == "node"]
-            ways["around"] = [sorted(identity.of(p, str(n["properties"].get("id")), None)) for p, v in around
-                              for n in ctx["graph"].find_neighbors(v, limit=POOL_DEPTH, pack_ids=[p])
-                              if n.get("properties", {}).get("id")]
-            merged: dict[tuple[str, str, str], list[tuple[str, str, str]]] = {}
-            for way, found in ways.items():
-                for rank, ids in enumerate(found, 1):
-                    strong = [i for i in ids if i[1] != "document"]
-                    if strong:
-                        merged.setdefault(strong[0], ids)
-                        paths.append({"id": row["id"], "candidate": strong[0], "way": way, "rank": rank})
-            order = sorted(merged)
-            random.Random(row["id"]).shuffle(order)
-            candidates.append({"id": row["id"], "question": text, "candidates": [
-                {"ids": merged[k], "text": _text_of(ctx, k)[:POOL_TEXT]} for k in order]})
+            legs.reset()
+            ways = {
+                "query": [[g[0] for g in seen] for seen in whole],
+                "vector": [[((r.metadata or {}).get("pack_id") or "", "row", r.source_id)]
+                           for r in hybrid._vector_search(text, spaces, POOL_DEPTH, pack_ids=packs)],
+                "bm25": [[(h.get("pack_id") or "", "node", h["node_id"])] for h in
+                         hybrid._bm25_search_with_warnings(text, spaces, POOL_DEPTH, pack_ids=packs)[0]],
+                "fts": [[((h.get("metadata") or {}).get("pack_id") or "", "source", h["source_id"])]
+                        for h in hybrid._fts_search(text, spaces, POOL_DEPTH, pack_ids=packs)],
+                "direct": [[i] for i in direct[row["id"]]],
+                # 이미 정한 정답이 있으면 그래프 이웃도 후보다.
+                "around": [[(p, "node", str(n["properties"]["id"]))] for p, k, v in _answer_ids(row)
+                           if k == "node" and p in packs
+                           for n in ctx["graph"].find_neighbors(v, limit=POOL_DEPTH, pack_ids=[p], spaces=spaces)
+                           if (n.get("properties") or {}).get("id")],
+            }
+            if legs.errors:
+                raise EvalError(str(legs.problem()), [row["id"]])
+            shown, where = _candidates(row, ways, identity)
+            candidates.append({"id": row["id"], "question": text, "candidates": shown})
+            paths += where
+    out.mkdir(mode=0o700)
     for name, lines in (("candidates.jsonl", candidates), ("paths.jsonl", paths)):
         _write_private(out / name, "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines))
     return {"questions": len(rows), "embedding_requests": cache.requests}
@@ -620,7 +760,7 @@ def pool(copy: Path, questions: Path, vectors: Path, out: Path) -> dict[str, Any
 # ---------------------------------------------------------------- score
 
 
-def judge(row: dict[str, Any], results: list[list[Any]]) -> tuple[list[int], int]:
+def judge(row: dict[str, Any], results: list[dict[str, Any]]) -> tuple[list[int], int]:
     """순위마다의 이득 등급과 판정하지 않은 결과의 수.
 
     결과 하나는 아직 맞히지 않은 정답 하나에만 이득을 준다. 등급이 높은 정답이 먼저고 같으면 목록의 앞쪽이다.
@@ -628,20 +768,21 @@ def judge(row: dict[str, Any], results: list[list[Any]]) -> tuple[list[int], int
     answers = [(a["grade"], {_ident(i) for i in a["ids"]}) for a in row.get("answers", [])]
     rejected = {_ident(i) for i in row.get("rejected", [])}
     left, grades, unjudged = set(range(len(answers))), [], 0
-    for raw in results[:LIMIT]:
-        ids = {tuple(i) for i in raw}
+    for result in results[:LIMIT]:
+        seen = [{tuple(i) for i in group} for group in result["seen"]]
+        ids = {tuple(i) for i in result["of"]}.union(*seen)
         match = [n for n, (_, good) in enumerate(answers) if good & ids]
         fresh = sorted((n for n in match if n in left), key=lambda n: (-answers[n][0], n))
         if fresh:
             left.discard(fresh[0])
         grades.append(answers[fresh[0]][0] if fresh else 0)
-        # 문서 id는 "이 결과를 보았다"는 표시가 되지 못한다. 같은 문서의 다른 조각일 수 있다.
-        if not match and not {i for i in ids if i[1] != "document"} & rejected:
+        # 보이는 조각을 모두 읽었어야 판정한 결과다. 속한 노드나 문서를 거부한 것은 이 조각을 읽은 것이 아니다.
+        if not match and not (seen and all(group & rejected for group in seen)):
             unjudged += 1
     return grades, unjudged
 
 
-def measure(row: dict[str, Any], results: list[list[Any]]) -> dict[str, float | None]:
+def measure(row: dict[str, Any], results: list[dict[str, Any]]) -> dict[str, float | None]:
     grades, _ = judge(row, results)
     wanted = [a["grade"] for a in row.get("answers", [])]
     first = next((n for n, g in enumerate(grades, 1) if g == 2), None)
@@ -670,9 +811,20 @@ def _load_run(path: Path, digest: str) -> dict[str, Any]:
         if data["meta"]["input_digest"] != digest:
             raise EvalError("run_is_for_other_questions")
         data["by_id"] = {r["id"]: r for r in data["results"]}
+        if len(data["by_id"]) != len(data["results"]):
+            raise EvalError("run_format")
     except (OSError, ValueError, KeyError, TypeError):
         raise EvalError("run_format") from None
     return data
+
+
+def _known_answers(data: dict[str, Any]) -> set[tuple[str, ...]]:
+    """그 실행의 사본에 있다고 확인된 (질의, id). 실행할 때의 정답과 실행이 돌려준 결과다."""
+    known = {tuple(i) for i in data["meta"]["answers"]}
+    for row in data["results"]:
+        for result in row["results"]:
+            known |= {(row["id"], *i) for group in [*result["seen"], result["of"]] for i in group}
+    return known
 
 
 def _summary(rows: list[dict[str, Any]], by_id: dict[str, Any]) -> dict[str, Any]:
@@ -702,6 +854,12 @@ def _summary(rows: list[dict[str, Any]], by_id: dict[str, Any]) -> dict[str, Any
 def score(questions: Path, runs: list[Path], split: str | None = None, origin: str | None = None) -> dict[str, Any]:
     rows = load_questions(questions)
     loaded = [_load_run(path, input_digest(rows)) for path in runs]
+    known = [_known_answers(d) for d in loaded]
+    same_data = len({d["meta"]["data"] for d in loaded}) == 1
+    if same_data:  # 같은 자료면 한쪽에서 확인한 것으로 된다
+        known = [set().union(*known)] * len(loaded)
+    if unknown := sorted({r["id"] for r in rows for i in _answer_ids(r) if any((r["id"], *i) not in k for k in known)}):
+        raise EvalError("unverified_answers", unknown)
     rows = [r for r in rows if split in (None, r["split"]) and origin in (None, r["origin"])]
     out: dict[str, Any] = {"judgments": judgment_digest(rows)[:12],
                            "runs": [_summary(rows, d["by_id"]) for d in loaded]}
@@ -717,7 +875,7 @@ def score(questions: Path, runs: list[Path], split: str | None = None, origin: s
                             "same": sum(1 for _, x, y in sure if x == y),
                             "mean_change": round(sum(y - x for _, x, y in sure) / len(sure), 4) if sure else None}
         out["compare"] = {"final": not pending, "needs_judgment": pending, "change": change,
-                          "same_copy": a["meta"]["single_sha256"] == b["meta"]["single_sha256"]}
+                          "same_data": same_data}
     return out
 
 
@@ -742,9 +900,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "score" and len(args.runs) > 2:
         parser.error("실행은 하나나 둘이다")
+    sys.path.insert(0, str(REPO))
     disabled = logging.root.manager.disable
     logging.disable(logging.CRITICAL)  # 제품의 로그에는 질의와 원문이 들어갈 수 있다
     try:
+        import opencrab
+
+        # 다른 작업 폴더의 가상환경으로 돌리면 그 폴더의 제품 코드를 재면서 이 폴더의 판을 적게 된다.
+        if REPO not in Path(os.path.realpath(opencrab.__file__)).parents:
+            raise EvalError("foreign_product_code")
         if args.command == "prepare":
             prepare(args.set, args.copy)
             done: dict[str, Any] = {"prepared": True}
