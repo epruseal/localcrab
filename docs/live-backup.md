@@ -49,6 +49,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 | `--lock-timeout 초` | `write.lock`을 기다릴 최대 시간. 기본값은 환경변수 `OPENCRAB_BACKUP_LOCK_TIMEOUT` 또는 60초다. 단일 SQLite 모드에서는 이어서 얻는 `billing.db.lock`의 대기에도 같은 값을 쓴다. 어느 쪽도 벽시계 종료 상한은 아니다. |
 | `--json` | 최종 매니페스트에 만든 세트의 경로(`set_dir`)를 더한 JSON 객체 하나를 표준 출력에 낸다. `set_dir`는 만든 세트의 경로이며(`--to`에 상대 경로를 주면 상대 경로로 나온다) `MANIFEST.json` 파일에는 없다. 진행 메시지는 표준 오류로 간다. 스크립트에서 쓰기 좋다. |
 | `--verify 세트경로` | 백업 대신 이미 만든 세트를 검증한다. 쓰지 않는다. 검증 범위는 [검증의 한계](#검증의-한계)를 읽는다. |
+| `--trust-recorded-check` | `--verify`와 함께 쓴다. `sha256`이 맞고, 세트를 만들 때 `integrity_check`를 통과했다고 매니페스트에 적힌 파일은 다시 검사하지 않는다. 방금 만든 단일 파일 세트를 확인하는 스크립트에 쓴다. 오래된 세트의 손상을 찾을 때는 쓰지 않는다. 표시가 없는 세트는 이 옵션이 있어도 검사한다. |
 
 종료 코드는 성공 `0`, 실패 `1`이다.
 
@@ -57,7 +58,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 백업은 두 단계로 나뉜다.
 
 1. **고정 구간(잠금 보유)**: `write.lock`을 잡는다. WAL 모드의 SQLite 파일마다 읽기 트랜잭션을 열어 둔다. 이 트랜잭션은 그 순간의 DB 상태를 고정한다. 그 뒤로 서비스가 커밋하는 쓰기는 고정된 상태에 보이지 않는다. 파일을 열 때 다른 쓰기 주체가 잠그고 있으면 최대 `min(5초, --lock-timeout)`을 기다린다. 이 대기는 `write.lock`을 쥔 채 하므로 짧게 묶었다. 디렉터리형 대상과 WAL이 아닌 SQLite 파일은 이 구간에서 곧바로 복사한다. 그런 파일은 읽기 트랜잭션을 쥐고 있으면 서비스의 쓰기를 막기 때문이다. 구간이 끝나면 이 도구의 잠금 블록이 끝난다. 호출자가 이미 쥔 잠금은 풀리지 않는다.
-2. **복사 구간(이 도구의 잠금 블록 밖)**: 고정한 연결에서 SQLite 온라인 백업 API로 WAL 모드 파일을 복사한다. 이 도구를 부른 쪽이 `write.lock`을 쥐고 있지 않으면 서비스는 이 동안 쓰기를 계속 받는다. 복사가 끝난 파일부터 연결을 닫는다. 이어서 인벤토리의 SQLite 대상 복사본마다 `PRAGMA integrity_check`를 돌리고, 파일별 크기와 sha256을 `MANIFEST.json`에 적고, 디스크에 flush한 뒤 하나의 `rename`으로 세트를 발행한다.
+2. **복사 구간(이 도구의 잠금 블록 밖)**: 고정한 연결에서 SQLite 온라인 백업 API로 WAL 모드 파일을 복사한다. 이 도구를 부른 쪽이 `write.lock`을 쥐고 있지 않으면 서비스는 이 동안 쓰기를 계속 받는다. 복사가 끝난 파일부터 연결을 닫는다. 이어서 인벤토리의 SQLite 대상 복사본마다 `PRAGMA integrity_check`를 한 번 돌리고, 파일별 크기와 sha256을 `MANIFEST.json`에 적고, 디스크에 flush한 뒤 하나의 `rename`으로 세트를 발행한다.
 
 고정한 파일의 복사본은 고정 시점의 상태이므로, 복사 도중 쓰기가 계속되어도 복사가 처음부터 다시 시작되지 않는다.
 
@@ -102,7 +103,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 - `format`, `set_id`, `created_at`(UTC).
 - `lock`: 이 도구의 잠금 블록의 값이다. `wait_seconds`(잠금을 기다린 시간), `held_seconds`(블록 길이), `acquired_at`, `released_at`(블록 시작과 끝).
 - `entries`: 대상별 `label`, `status`(`verified`, `unverified`, `skipped`, `excluded`), 세트 안 상대 경로(`path`, 복사한 항목에만 있다). SQLite 항목에는 `capture`, `journal_mode`, `mcp_write_tools_hold_write_lock`이 더해진다.
-- `files`: 세트 안 상대 경로별 `size`와 `sha256`. 링크는 `symlink: true`.
+- `files`: 세트 안 상대 경로별 `size`와 `sha256`. 링크는 `symlink: true`. 단일 파일 세트에서 만들 때 검사한 파일은 `integrity_check: "ok"`.
 
 절대 경로, 호스트명, 사용자명은 매니페스트에 쓰지 않는다. 세트를 다른 장치로 옮겨도 그대로 검증된다.
 
@@ -111,7 +112,8 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 `--verify`가 확인하는 것은 아래다.
 
 - 매니페스트에 적힌 모든 파일이 있고, 링크는 링크로 남아 있고, 크기와 sha256이 같다.
-- `capture`가 있는 SQLite 항목은 읽기 전용 immutable로 열어 `integrity_check`를 돌린다.
+- `capture`가 있는 SQLite 항목은 읽기 전용 immutable로 열어 `integrity_check`를 돌린다. 파일마다 한 번이다.
+- 단일 파일 세트의 매니페스트는 만들 때 `integrity_check`를 통과한 파일에 `"integrity_check": "ok"`를 적는다. 함께 적은 `sha256`은 검사 앞에서 계산한 값이고 발행 전에 파일과 다시 대조한다. 발행 직전에는 파일의 크기와 시각이 검사 앞과 같은지, 곁파일이 없는지 한 번 더 본다. 첫 `sha256`을 계산하기 전에 온전한 다른 내용으로 바뀐 사본은 찾지 못한다. `--trust-recorded-check`는 `sha256`이 맞으면 이 표시를 믿는다. 그래서 손상된 파일에 맞춰 매니페스트의 `sha256`까지 고친 세트는 이 옵션이 찾지 못한다. 옵션 없는 `--verify`는 찾는다. 출력은 다시 검사하지 않은 파일을 따로 적는다(`--json`은 `sqlite_integrity_recorded`. 다섯 파일 세트에서는 늘 비어 있다).
 - 매니페스트에 없는 파일은 `unlisted`로 보고만 한다. 다른 도구가 세트 옆에 자기 상태 파일을 둘 수 있기 때문이다.
 
 `--verify`는 매니페스트 자체를 믿는다. 아래는 확인하지 않는다. 구조적 검증 강화는 이슈 #522에서 다룬다.

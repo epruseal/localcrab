@@ -1,0 +1,266 @@
+"""#1115: 단일 파일 백업은 사본의 무결성을 한 번만 검사한다. 줄인 검사가 놓치는 바이트가 없어야 한다."""
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from opencrab.stores import backup as bk
+from tests.test_factory_single_file import (
+    _authorized_and_pointed,
+    _single_env,
+    _single_settings,
+)
+from tests.test_factory_single_file import (
+    _fresh_single_registry as _fresh_single_registry,  # noqa: F401
+)
+from tests.test_live_backup_510 import _set_dir, _Settings
+from tests.test_live_backup_510 import live_dir as live_dir  # noqa: F401
+from tests.test_single_restore import (
+    _rewrite_manifest_hashes,
+    _zero_page_that_only_integrity_check_sees,
+)
+
+FILES = ["billing.db", "single.db"]
+
+
+@pytest.fixture
+def checks(monkeypatch):
+    """``integrity_check``를 실행한 파일의 이름. 어느 코드가 실행했든 센다."""
+    seen: list[str] = []
+    connect = sqlite3.connect
+
+    def traced(database, *args, **kwargs):
+        conn = connect(database, *args, **kwargs)
+        name = Path(str(database).split("?")[0]).name
+        conn.set_trace_callback(lambda sql: seen.append(name) if "integrity_check" in sql.lower() else None)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    return seen
+
+
+@pytest.fixture
+def built(tmp_path, monkeypatch):
+    return _authorized_and_pointed(tmp_path, monkeypatch)
+
+
+def _backup(built, dest: Path):
+    dest.mkdir(exist_ok=True)
+    return bk.backup_single_root(built.root, dest, settings=_single_settings(built.root))
+
+
+def _edit(set_dir: Path, change) -> None:
+    path = set_dir / bk.MANIFEST_NAME
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    change(manifest)
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def _damaged(set_dir: Path, target: Path) -> Path:
+    """표는 읽히고 검사만 실패하는 세트. ``sha256``과 표시는 손상된 바이트에 맞다."""
+    shutil.copytree(set_dir, target)
+    _zero_page_that_only_integrity_check_sees(set_dir / "single.db", target / "single.db")
+    _rewrite_manifest_hashes(target)
+    return target
+
+
+def test_one_backup_checks_each_copy_once(built, tmp_path, checks):
+    outcome = _backup(built, tmp_path / "bk")
+    assert sorted(checks) == FILES
+    assert {rel: meta["integrity_check"] for rel, meta in outcome.manifest["files"].items()} == dict.fromkeys(FILES, "ok")
+
+    checks.clear()
+    report = bk.verify_backup_set(outcome.set_dir, trust_recorded_check=True)
+    assert checks == [] and report["files_verified"] == 2
+    assert report["sqlite_integrity_checked"] == [] and sorted(report["sqlite_integrity_recorded"]) == FILES
+
+    report = bk.verify_backup_set(outcome.set_dir)
+    assert sorted(checks) == FILES
+    assert sorted(report["sqlite_integrity_checked"]) == FILES and report["sqlite_integrity_recorded"] == []
+
+
+@pytest.mark.parametrize("name", FILES)
+@pytest.mark.parametrize("moment", ["during the check", "after the check", "after the manifest", "after the last hash"])
+def test_a_copy_that_changes_after_its_hash_is_not_published(built, tmp_path, monkeypatch, moment, name):
+    """검사 앞에서 계산한 sha256을 적으므로, 검사가 보지 못한 바이트에 표시가 붙지 않는다.
+
+    마지막 sha256 대조 뒤의 변경은 파일의 상태(크기와 시각)로 찾는다."""
+    dest = tmp_path / "bk"
+
+    def spoil(path: Path) -> None:
+        # 표를 더한 파일도 integrity_check를 통과한다. 크기나 sha256만 다르다.
+        with sqlite3.connect(path) as conn:
+            conn.execute("CREATE TABLE added_later(a)")
+        conn.close()
+
+    if moment == "during the check":
+        original = bk._readonly_integrity
+
+        def check(path):
+            original(path)
+            if path.name == name:
+                spoil(path)
+
+        monkeypatch.setattr(bk, "_readonly_integrity", check)
+    elif moment == "after the check":
+        original_finish = bk._finish_jobs
+
+        def finish(jobs, pins, staging, *args, **kwargs):
+            original_finish(jobs, pins, staging, *args, **kwargs)
+            spoil(staging / name)
+
+        monkeypatch.setattr(bk, "_finish_jobs", finish)
+    elif moment == "after the last hash":
+        original_verify = bk.verify_backup_set
+
+        def verify(staging, **kwargs):
+            original_verify(staging, **kwargs)
+            spoil(staging / name)
+
+        monkeypatch.setattr(bk, "verify_backup_set", verify)
+    else:
+        original_write = bk._write_manifest
+
+        def write(staging, *args, **kwargs):
+            manifest = original_write(staging, *args, **kwargs)
+            spoil(staging / name)
+            return manifest
+
+        monkeypatch.setattr(bk, "_write_manifest", write)
+    reason = "changed after their check" if moment == "after the last hash" else rf"{name}: (size|sha256) differs"
+    with pytest.raises(bk.BackupError, match=reason):
+        _backup(built, dest)
+    assert list(dest.iterdir()) == []
+
+
+@pytest.mark.parametrize("moment", ["before the check", "after the last hash"])
+def test_a_set_with_a_side_file_of_sqlite_is_not_published(built, tmp_path, monkeypatch, moment):
+    """``-wal``이 있으면 SQLite가 읽는 내용이 검사한 파일과 다르다. 정상 WAL이 손상된 본체를 가리는 경우도 거부한다."""
+    dest = tmp_path / "bk"
+    if moment == "before the check":
+        original = bk.backup_sqlite
+
+        def copy(source, destination, **kwargs):
+            original(source, destination, **kwargs)
+            Path(f"{destination}-wal").write_bytes(b"left")
+
+        monkeypatch.setattr(bk, "backup_sqlite", copy)
+    else:
+        original_verify = bk.verify_backup_set
+
+        def verify(staging, **kwargs):
+            original_verify(staging, **kwargs)
+            (staging / "single.db-wal").write_bytes(b"left")
+
+        monkeypatch.setattr(bk, "verify_backup_set", verify)
+    with pytest.raises(bk.BackupError, match="changed after their check"):
+        _backup(built, dest)
+    assert list(dest.iterdir()) == []
+
+
+def test_the_check_reads_the_database_file_alone(built, tmp_path, monkeypatch):
+    """사본의 유일한 검사는 ``immutable``이다. 다른 방식은 옆의 WAL을 함께 읽는다."""
+    opened: list[str] = []
+    connect = sqlite3.connect
+
+    def traced(database, *args, **kwargs):
+        conn = connect(database, *args, **kwargs)
+        conn.set_trace_callback(lambda sql: opened.append(str(database)) if "integrity_check" in sql.lower() else None)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    _backup(built, tmp_path / "bk")
+    assert len(opened) == 2 and all(uri.endswith("?mode=ro&immutable=1") for uri in opened)
+
+
+def test_a_damaged_copy_is_not_published(built, tmp_path, monkeypatch):
+    sound = _backup(built, tmp_path / "sound").set_dir
+    broken = _damaged(sound, tmp_path / "broken") / "single.db"
+    original = bk.backup_sqlite
+
+    def copy(source, destination, **kwargs):
+        original(source, destination, **kwargs)
+        if destination.name == "single.db":
+            shutil.copyfile(broken, destination)
+
+    monkeypatch.setattr(bk, "backup_sqlite", copy)
+    dest = tmp_path / "bk"
+    with pytest.raises(bk.BackupError, match="integrity_check|does not open"):
+        _backup(built, dest)
+    assert list(dest.iterdir()) == []
+
+
+@pytest.mark.parametrize("mark", [None, "", "failed", True, ["ok"]])
+def test_a_set_without_the_mark_is_checked(built, tmp_path, checks, mark):
+    """표시를 적지 않던 판이 만든 세트. 기록을 믿으라고 해도 검사한다."""
+    set_dir = _backup(built, tmp_path / "bk").set_dir
+
+    def change(manifest) -> None:
+        for meta in manifest["files"].values():
+            del meta["integrity_check"]
+            if mark is not None:
+                meta["integrity_check"] = mark
+
+    _edit(set_dir, change)
+    checks.clear()
+    report = bk.verify_backup_set(set_dir, trust_recorded_check=True)
+    assert sorted(checks) == FILES == sorted(report["sqlite_integrity_checked"])
+    broken = _damaged(set_dir, tmp_path / "broken")
+    with pytest.raises(bk.BackupError, match="integrity_check|does not open"):
+        bk.verify_backup_set(broken, trust_recorded_check=True)
+
+
+def test_the_default_does_not_believe_the_mark(built, tmp_path):
+    broken = _damaged(_backup(built, tmp_path / "bk").set_dir, tmp_path / "broken")
+    assert json.loads((broken / bk.MANIFEST_NAME).read_text())["files"]["single.db"]["integrity_check"] == "ok"
+    with pytest.raises(bk.BackupError, match="integrity_check|does not open"):
+        bk.verify_backup_set(broken)
+
+
+@pytest.mark.parametrize("trust", [False, True])
+def test_the_recovery_files_are_checked_without_their_entries(built, tmp_path, checks, trust):
+    """매니페스트의 항목에 ``capture``가 없어도 복구 블록이 가리키는 두 파일은 검사를 받는다."""
+    set_dir = _backup(built, tmp_path / "bk").set_dir
+    _edit(set_dir, lambda manifest: [entry.pop("capture") for entry in manifest["entries"]])
+    checks.clear()
+    bk.verify_backup_set(set_dir, trust_recorded_check=trust)
+    assert sorted(checks) == FILES
+
+
+def test_a_repeated_entry_is_checked_once(built, tmp_path, checks):
+    set_dir = _backup(built, tmp_path / "bk").set_dir
+    _edit(set_dir, lambda manifest: manifest["entries"].extend(list(manifest["entries"])))
+    checks.clear()
+    assert sorted(bk.verify_backup_set(set_dir)["sqlite_integrity_checked"]) == FILES == sorted(checks)
+
+
+def test_the_five_file_layout_is_as_before(live_dir, checks):  # noqa: F811
+    outcome = bk.backup_data_dir(live_dir, settings=_Settings())
+    assert not any("integrity_check" in meta for meta in outcome.manifest["files"].values())
+    copies = sorted(entry["path"] for entry in outcome.manifest["entries"] if "capture" in entry)
+    checks.clear()
+    report = bk.verify_backup_set(_set_dir(live_dir), trust_recorded_check=True)
+    assert sorted(checks) == copies == sorted(report["sqlite_integrity_checked"])
+    assert report["sqlite_integrity_recorded"] == []
+
+
+def test_the_command_says_what_it_did_not_repeat(built, tmp_path, monkeypatch, capsys):
+    _single_env(monkeypatch, built.root)
+    set_dir = _backup(built, tmp_path / "bk").set_dir
+    assert bk._main(["--verify", str(set_dir), "--trust-recorded-check"]) == 0
+    out = capsys.readouterr().out
+    assert "0 SQLite file(s) pass" in out and all(f"not repeated (passed when the set was made): {rel}" in out for rel in FILES)
+    assert bk._main(["--verify", str(set_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "2 SQLite file(s) pass" in out and "not repeated" not in out
+    assert bk._main(["--verify", str(set_dir), "--trust-recorded-check", "--json"]) == 0
+    assert sorted(json.loads(capsys.readouterr().out)["sqlite_integrity_recorded"]) == FILES
+
+    dest = tmp_path / "other"
+    dest.mkdir()
+    assert bk._main(["--to", str(dest), "--trust-recorded-check"]) == 1
+    assert "--verify" in capsys.readouterr().err and list(dest.iterdir()) == []

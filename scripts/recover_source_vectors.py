@@ -452,7 +452,7 @@ def _main(argv: list[str] | None = None) -> int:
                 set_dir = Path(payload["set_dir"])
             except (json.JSONDecodeError, KeyError, TypeError) as exc:
                 raise RecoveryError("online backup command returned invalid output") from exc
-            report = verify_backup_set(set_dir)
+            report = verify_backup_set(set_dir, trust_recorded_check=True)
             return {"verified": True, "set": str(set_dir), "report": report}
 
         manifest = apply(

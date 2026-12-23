@@ -144,7 +144,7 @@ def _skip_backup(world: World) -> None:
     """삭제 예약이 있으면 단일 백업도 거부한다. 쓰기의 검사를 보려고 백업을 건너뛴다."""
     done = SimpleNamespace(returncode=0, stdout=json.dumps({"set_dir": "x"}), stderr="")
     world.monkeypatch.setattr(recovery.subprocess, "run", lambda *a, **k: done)
-    world.monkeypatch.setattr("opencrab.stores.backup.verify_backup_set", lambda path: {})
+    world.monkeypatch.setattr("opencrab.stores.backup.verify_backup_set", lambda path, *, trust_recorded_check: {})
 
 
 REFUSED = {
