@@ -545,15 +545,15 @@ def test_t400_content_fallback_spaces_actually_exclude_out_of_space_hits() -> No
     assert candidates[0][0].pack_id == "in-space"
 
 
-def test_t400_content_fallback_tiebreak_prefers_higher_summed_score() -> None:
-    """설계 §7 항목11. 맞은 낱말이 같으면 적중의 점수가 더 큰 팩이 선택된다.
+def test_t400_content_fallback_tiebreak_prefers_the_higher_score() -> None:
+    """설계 §7 항목11. 맞은 낱말이 같으면 적중의 점수가 더 큰 팩이 선택된다. 적중의 점수를 더하지 않는다(#1064).
     모든 후보에 있는 낱말로는 고르지 않으므로(#1064) 그 낱말이 없는 팩을 하나 둔다."""
     low = PackInfo(pack_id="low-pack", title="", description="")
     high = PackInfo(pack_id="high-pack", title="", description="")
     other = PackInfo(pack_id="other-pack", title="", description="")
     hybrid = _FakeHybrid(
         bm25_by_pack={
-            "low-pack": [{"pack_id": "low-pack", "text": "고유토큰", "score": 1.0}],
+            "low-pack": [{"pack_id": "low-pack", "text": "고유토큰", "score": 5.0}] * 3,
             "high-pack": [{"pack_id": "high-pack", "text": "고유토큰", "score": 9.0}],
         },
     )

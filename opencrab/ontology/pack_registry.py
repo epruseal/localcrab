@@ -491,7 +491,8 @@ def _quotable(question: str) -> str:
     best hit. It shows where the question was asked, not where the answer is.
     """
     asked = question.lower().split()
-    return " ".join(asked).rstrip(" ?!.") if len(asked) >= QUOTED_QUESTION_WORDS else ""
+    long_enough = sum(any(map(str.isalnum, word)) for word in asked) >= QUOTED_QUESTION_WORDS
+    return " ".join(asked).rstrip(" ?!.") if long_enough else ""
 
 
 def _accumulate(
@@ -527,8 +528,8 @@ def _accumulate(
         lower = text.lower()
         if not ascii_words <= matched and with_hangul.search(lower):
             matched |= {words[token] for token in _whole_tokens(without_particles(text)) if token in words}
-        # 질의의 마지막 낱말에는 다른 말이 붙어 있을 수 있다("... badge라고 물었다").
-        if asked and len(matched) >= len(counted) - 1 and asked in " ".join(lower.split()):
+        # 질의의 첫 낱말과 마지막 낱말에는 다른 말이 붙어 있을 수 있다("고객이Zephyr ... badge라고 물었다").
+        if asked and len(matched) >= len(counted) - 2 and asked in " ".join(lower.split()):
             continue
         if matched:
             best = found.setdefault(pid, {})
