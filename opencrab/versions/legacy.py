@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 from opencrab.common import provenance
 from opencrab.pack import write_gate
+from opencrab.pack.schema import has_unknown_degree
 from opencrab.stores import _source_fts_sqlite
 from opencrab.versions.errors import VersionWriteError
 
@@ -184,6 +185,8 @@ class Legacy:
         for name in ('owner_id', 'created_by'):
             if name in props:
                 self.keep[name] = props[name]
+        if 'degree' not in self.keep and has_unknown_degree(props):
+            self.keep['degree'] = props['degree']  # 입력에 없는 0은 바뀐 값도 없어질 글도 아니다(#1155).
         for index, (_, _, raw) in enumerate(self.nodes + self.docs):
             current = metadata(raw)
             if index == 0:

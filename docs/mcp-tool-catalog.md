@@ -202,6 +202,10 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - **숫자의 범위.** -2^63 이상 2^63 미만만 견준다. 범위 밖의 저장 값은 나머지로 보고, 범위 밖의 조건 값은 오류다.
 - **이름.** `properties`에 저장된 이름을 쓴다. `node_type`은 노드의 유형이다. 공간은 `space` 인자로 고른다.
   큰따옴표, 역슬래시, 제어 문자가 있거나 `$`로 시작하는 이름은 받지 않는다.
+- **`degree`.** 팩의 생산자가 적은 이웃 수다. 서버는 세지 않고, 엣지를 더하거나 지워도 고치지 않는다. 주지 않은
+  팩의 노드에는 없다(#1155). 전에 적재한 노드에는 0이 저장되어 있을 수 있다. 이웃이 없다는 뜻이 아니므로 읽기
+  응답은 0을 내지 않는다. `where`와 `order_by`는 저장된 값을 본다. 그래서 `{"degree": 0}`은 이런 노드를 고르고,
+  정렬은 0의 자리에 놓는다. 이웃을 보려면 `ontology_impact`나 `ontology_list_edges`를 쓴다.
 - **시각 속성.** 문자열로 견준다. 그래서 한 형식(예: UTC의 ISO 8601)으로 적힌 속성만 시간 순서가 된다.
   `2024. 3. 5.`처럼 자릿수를 채우지 않은 날짜는 시간 순서가 아니다.
 - **`$updated_at`.** 이 저장소가 그 노드의 문서를 마지막으로 쓴 시각이다. 기록의 시각이 아니다. 노드를 다시 쓰면
@@ -268,6 +272,9 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - 노드의 글이 잘렸고 그 노드를 읽을 수 있으면 `truncation.full_text_tool`이 `ontology_get_node`다. 결과의 `node_id`를 넘기면 지금 저장된
   속성을 자르지 않고 준다. 원문이 잘렸고 증명이 있으면 `ontology_get_source_range`와 `source_locator`다. 둘 다 아니면
   `full_text_unavailable`이다.
+- 한 팩에서 저장 본문이 같은 결과와 같은 세션의 판(`<id>`, `<id>#text`, `<id>#text-<요약값>`)은 한 결과로 접는다. 나머지는
+  `metadata.folded_duplicates`에 있다. `members`는 본문이 같은 결과이고, `versions`는 같은 세션의 다른 판의 `node_id`와
+  `score`다(#1152, [ARCHITECTURE 10절](ARCHITECTURE.md#10-질의-결과의-동일-본문-접기-482)). 다른 판의 글은 `ontology_get_node`로 읽는다.
 - 아무것도 팩을 고르지 않은 질의의 `pack_filter`는 `pack_ids: null`, `pack_count`, `scope: "all_readable"`이다. 목록은
   `content_pack_list`가 준다.
 - 글이 어느 원본의 어디에서 왔는지는 결과의 `metadata.provenance`에 있다. `ontology_get_source_range`는 `provenance`로 준다. 팩이

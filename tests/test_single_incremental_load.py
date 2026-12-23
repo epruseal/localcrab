@@ -775,6 +775,27 @@ def test_each_public_delete_has_independent_authorized_outcome(tmp_path, monkeyp
         env.close()
 
 
+@pytest.mark.parametrize("layout", ["five", "single"])
+def test_a_zero_degree_of_an_earlier_load_is_not_a_change(tmp_path, monkeypatch, layout):
+    """생산자가 주지 않은 ``degree``를 0으로 적던 때의 행은 파일이 그대로면 다시 쓰지 않는다(#1155)."""
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        rows = [_node(f"n{i}") for i in range(4)]
+        env.run([{**row, "degree": 0} for row in rows], [], [], env.d / "a")
+        before = env.snapshot()
+        same = env.run(rows, [], [], env.d / "b")
+        assert same["nodes"][:3] == (0, 0, 4) and env.snapshot() == before
+        rows = [_node("n0", label="바뀐 이름"), {**rows[1], "degree": 2}, *rows[2:]]
+        changed = env.run(rows, [], [], env.d / "c")
+        assert changed["nodes"][:3] == (0, 2, 2)
+        stored = pack_load.live_pack_state(PACK, env.graph, env.docs, env.vec)["nodes"]
+        assert {key: row[2].get("degree") for key, row in stored.items()} == {"n0": None, "n1": 2, "n2": 0, "n3": 0}
+        doc = {key: env.docs.get_node_doc("resource", key)["properties"].get("degree") for key in stored}
+        assert doc == {"n0": None, "n1": 2, "n2": 0, "n3": 0}
+    finally:
+        env.close()
+
+
 @pytest.mark.parametrize("site", list(_DELETE_SITES))
 def test_delete_prefix_interrupt_matches_modes_and_reexecution_recovers(tmp_path, monkeypatch, site):
     import contextlib

@@ -36,12 +36,23 @@ ALL_SPACES: tuple[str, ...] = (
 # 노드 최상위에 허용되는 키. 이 밖의 최상위 키는 커스텀 필드가 잘못된 위치에
 # 있다는 뜻이다(아래 absorb_legacy_top_level 참조).
 #
-# ``degree`` 는 생산자가 쓰지 않지만 적재기·게이트·채점기가 구조 키로 취급한다.
-# 집합이 어긋나면 "빌드는 죽는데 게이트는 통과"하는 비대칭이 생기므로 맞춘다.
+# ``degree`` 는 생산자가 적은 이웃 수다. 생산자 대부분은 적지 않고 서버는 세지 않는다(#1155).
+# 적재기·게이트·채점기가 구조 키로 취급하므로, 집합이 어긋나면 "빌드는 죽는데 게이트는 통과"하는
+# 비대칭이 생긴다.
 NODE_STRUCT_KEYS: frozenset[str] = frozenset({
     "id", "workspace_id", "label", "node_type", "space",
     "source_type", "created_at", "properties", "degree",
 })
+
+
+def has_unknown_degree(props: Mapping[str, Any]) -> bool:
+    """저장된 ``degree`` 가 0인가(#1155).
+
+    적재기는 전에 생산자가 주지 않은 값을 0으로 적었다. 그 행에서는 이웃이 없다는 뜻이 아니라 모른다는 뜻이다.
+    """
+    value = props.get("degree")
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
+
 
 EDGE_STRUCT_KEYS: frozenset[str] = frozenset({
     "id", "workspace_id", "source_id", "target_id", "label",

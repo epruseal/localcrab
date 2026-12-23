@@ -229,11 +229,11 @@ def ontology_query(
     Run a hybrid vector + BM25 + graph query against the ontology.
 
     Pipeline: vector similarity → BM25 keyword → graph expansion → RRF
-    reranking. Results with the same pack and the same stored bodies can
-    be folded into one result; ``metadata.folded_duplicates`` keeps the
-    others. The rules and the exceptions are in docs/ARCHITECTURE.md,
-    "질의 결과의 동일 본문 접기". The caller's readable packs limit the
-    results. No other access filter runs (#1083).
+    reranking. Results of one pack with the same stored bodies, or with
+    versions of one session's text, can be folded into one result;
+    ``metadata.folded_duplicates`` keeps the others. The rules and the
+    exceptions are in docs/ARCHITECTURE.md, "질의 결과의 동일 본문 접기". The
+    caller's readable packs limit the results. No other access filter runs (#1083).
 
     ``offset`` starts a page inside the fixed ``limit`` result window. Reuse the
     same query input and limit with ``next_offset`` to resume an over-budget page.

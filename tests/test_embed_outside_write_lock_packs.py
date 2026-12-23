@@ -187,6 +187,16 @@ def test_a_text_whose_source_id_is_taken_embeds_only_the_id_that_it_gets(anchore
     assert got[:2] == ["s1", "s1#text"] and got[2].startswith("s1#text-")
 
 
+def test_a_stored_text_with_another_title_is_not_embedded(anchored):
+    for text in ("first", "second", "third"):
+        anchored.mcp("pack_ingest", pack_id=PACK, text=text, source_id="s1", title="t1")
+    anchored.embedder.calls.clear()
+    for text in ("first", "second", "third"):
+        out = anchored.mcp("pack_ingest", pack_id=PACK, text=text, source_id="s1", title="t2")
+        assert out["status"] == "ok" and out["added_nodes"] == 0, out
+    assert anchored.embedder.calls == []
+
+
 def test_a_node_of_the_same_request_takes_the_source_id(anchored):
     log = {"space": "evidence", "node_type": "LogEntry", "node_id": "s1", "properties": {"title": "log"}}
     out = anchored.mcp("pack_ingest", pack_id=PACK, nodes=[log], text="a text", source_id="s1")

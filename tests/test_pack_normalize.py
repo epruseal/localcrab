@@ -269,16 +269,13 @@ def test_missing_label_does_not_invent_a_name():
     assert "name" not in props
 
 
-def test_degree_defaults_from_top_level_then_zero():
-    """degree 는 구조 키라 흡수 대상이 아니다 — setdefault 가 유일한 유입 경로다.
-
-    실측(2026-08-04, 전체 팩): 중첩에 있는 노드는 일부이고 나머지는 최상위에만 있거나
-    둘 다 없다. 즉 대부분의 노드가 이 한 줄에 의존한다.
-    """
+def test_only_a_given_degree_is_stored():
+    """degree 는 구조 키라 흡수 대상이 아니다. 주지 않은 값은 0이 아니라 없는 것이다(#1155)."""
     _s, _t, _i, props = N.transform_node("p", _node(degree=7))
     assert props["degree"] == 7
-    _s, _t, _i, props = N.transform_node("p", _node())
-    assert props["degree"] == 0
+    for row in (_node(), _node(degree=None)):
+        assert "degree" not in N.transform_node("p", row)[3]
+    assert N.transform_node("p", _node(degree=0))[3]["degree"] == 0
 
 
 def test_nested_degree_beats_top_level():
