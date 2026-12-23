@@ -122,7 +122,7 @@ class SearchEnv(VersionEnv):
         self.hybrid = HybridQuery(self.vec, self.graph, doc_store=self.docs)
 
     def context(self) -> dict[str, Any]:
-        return {"neo4j": self.graph, "mongo": self.docs, "chroma": self.vec, "sql": self.sql,
+        return {"graph": self.graph, "docs": self.docs, "vector": self.vec, "sql": self.sql,
                 "hybrid": self.hybrid, "billing": self.billing}
 
     def query(self, question: str, principal: Principal | None = None, **args: Any) -> dict[str, Any]:

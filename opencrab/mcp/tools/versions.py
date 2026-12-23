@@ -99,7 +99,7 @@ def ontology_versions(
         return exc.payload()
     try:
         ctx = _get_context()
-        return read.read_versions(req, graph=ctx["neo4j"], docs=ctx["mongo"], vec=ctx["chroma"], sql=ctx["sql"],
+        return read.read_versions(req, graph=ctx["graph"], docs=ctx["docs"], vec=ctx["vector"], sql=ctx["sql"],
                                   principal=current_principal())
     except ReadError as exc:
         return exc.payload()
@@ -156,7 +156,7 @@ def _plan_record(get_context: Callable[[], dict[str, Any]], batch: Any) -> Any:
     from opencrab.versions.entry import plan_versions
 
     ctx = get_context()
-    return plan_versions(batch, graph=ctx["neo4j"], docs=ctx["mongo"], vector=ctx["chroma"], sql=ctx["sql"],
+    return plan_versions(batch, graph=ctx["graph"], docs=ctx["docs"], vector=ctx["vector"], sql=ctx["sql"],
                          principal=current_principal())
 
 
@@ -173,5 +173,5 @@ def ontology_record_versions(batch: Any) -> dict[str, Any]:
     from opencrab.versions import entry
 
     ctx = _get_context()
-    return entry.record(batch, graph=ctx["neo4j"], docs=ctx["mongo"], vec=ctx["chroma"], sql=ctx["sql"],
+    return entry.record(batch, graph=ctx["graph"], docs=ctx["docs"], vec=ctx["vector"], sql=ctx["sql"],
                         principal=current_principal(), channel="mcp", hybrid=ctx.get("hybrid"))

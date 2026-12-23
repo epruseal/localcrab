@@ -445,8 +445,8 @@ def test_pack_ingest_rebuilds_a_forked_anchor_with_its_provenance(bind_test_prin
     # builder holding bare mocks while the context holds configured ones is a
     # shape production never has, and it makes the probe read an unrelated
     # store. Mirroring them here keeps the double honest about that.
-    builder._neo4j, builder._mongo, builder._vec = (
-        ctx["neo4j"], ctx["mongo"], ctx["chroma"],
+    builder._graph, builder._docs, builder._vec = (
+        ctx["graph"], ctx["docs"], ctx["vector"],
     )
 
     with patch("opencrab.mcp.tools._get_context", return_value=ctx):
@@ -478,7 +478,7 @@ class TestCLIRepairAnchorsApply:
     @pytest.fixture()
     def cli_env(self, tmp_path, monkeypatch):
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-        monkeypatch.setenv("STORAGE_MODE", "local")
+        monkeypatch.setenv("STORAGE_MODE", "sqlite")
         from opencrab.config import get_settings
 
         get_settings.cache_clear()
@@ -736,7 +736,7 @@ class TestPlanAndApplyAgree:
         pack_id = create_pack(sql, alice, "no-attempt")
         graph = _ForeignGraph(anchor_node_id(pack_id), "other")
         b = MagicMock()
-        b._neo4j, b._mongo, b._vec = graph, Docs(), Vec()
+        b._graph, b._docs, b._vec = graph, Docs(), Vec()
 
         result = ensure_anchor(sql, b, graph, Docs(), Vec(), pack_id, apply=True)
 
@@ -788,7 +788,7 @@ class TestBuilderAvailabilityIsDecidedBeforeThePlan:
     def test_store_choice_follows_the_builder_s_graph_not_just_its_presence(
         self, sql, alice
     ):
-        """A builder object whose `_neo4j` is None is not a usable builder.
+        """A builder object whose `_graph` is None is not a usable builder.
 
         Selecting stores on `builder is not None` would probe through that
         None and fail-close to `skipped`, while the argument stores can answer
@@ -798,7 +798,7 @@ class TestBuilderAvailabilityIsDecidedBeforeThePlan:
         graph = Graph()
         graph.nodes[(ANCHOR_TYPE, anchor_node_id(pack_id))] = {"pack_id": pack_id}
         hollow = MagicMock()
-        hollow._neo4j = None
+        hollow._graph = None
 
         result = ensure_anchor(
             sql, hollow, graph, Docs(), Vec(), pack_id, apply=False
@@ -1050,7 +1050,7 @@ class TestCLIDryRunStillPlans:
     @pytest.fixture()
     def cli_env(self, tmp_path, monkeypatch):
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-        monkeypatch.setenv("STORAGE_MODE", "local")
+        monkeypatch.setenv("STORAGE_MODE", "sqlite")
         from opencrab.config import get_settings
 
         get_settings.cache_clear()

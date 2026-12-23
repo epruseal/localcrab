@@ -88,7 +88,7 @@ class Deployment:
         for name in ("on_node_write", "on_harness_apply"):
             getattr(billing, name).return_value = {"ok": True}
         self.context = {
-            "neo4j": self.graph, "mongo": self.docs, "chroma": self.vec, "sql": self.sql,
+            "graph": self.graph, "docs": self.docs, "vector": self.vec, "sql": self.sql,
             "builder": self.builder, "hybrid": self.hybrid, "billing": billing,
         }
 

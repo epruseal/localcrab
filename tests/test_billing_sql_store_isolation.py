@@ -45,7 +45,7 @@ class TestMakeBillingSqlStoreRouting:
         from opencrab.config import Settings
         from opencrab.stores.factory import make_billing_sql_store, make_sql_store
 
-        settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+        settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path))
         sql = make_sql_store(settings)
 
         billing_store = make_billing_sql_store(settings, sql)
@@ -65,7 +65,7 @@ class TestMakeBillingSqlStoreRouting:
         from opencrab.config import Settings
         from opencrab.stores.factory import make_billing_sql_store, make_sql_store
 
-        settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+        settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path))
         sql = make_sql_store(settings)
         billing_store = make_billing_sql_store(settings, sql)
         BillingHooks(billing_store)  # creates billing_events
@@ -100,7 +100,7 @@ class TestNoAutomaticMigration:
         from opencrab.config import Settings
         from opencrab.stores.factory import make_billing_sql_store, make_sql_store
 
-        settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+        settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path))
         sql = make_sql_store(settings)  # creates opencrab.db
         old_path = tmp_path / "opencrab.db"
 
@@ -127,7 +127,7 @@ class TestNoAutomaticMigration:
         from opencrab.config import Settings
         from opencrab.stores.factory import make_billing_sql_store, make_sql_store
 
-        settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+        settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path))
         sql = make_sql_store(settings)
         old_path = tmp_path / "opencrab.db"
 
@@ -160,7 +160,7 @@ class TestNoAutomaticMigration:
         from opencrab.config import Settings
         from opencrab.stores.factory import make_billing_sql_store, make_sql_store
 
-        settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+        settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path))
         sql = make_sql_store(settings)
 
         def _boom(*args, **kwargs):

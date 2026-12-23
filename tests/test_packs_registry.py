@@ -430,9 +430,9 @@ def _base_ctx(sql, **overrides):
     # return isn't a dict, so store_write_succeeded() would read it as "no".
     builder.add_node.return_value = {"stores": {"graph": "ok"}}
     ctx = {
-        "neo4j": MagicMock(),
-        "chroma": MagicMock(),
-        "mongo": MagicMock(),
+        "graph": MagicMock(),
+        "vector": MagicMock(),
+        "docs": MagicMock(),
         "sql": sql,
         "builder": builder,
         "rebac": MagicMock(),
@@ -445,22 +445,22 @@ def _base_ctx(sql, **overrides):
     # these must be explicit ("no conflicting store" is this suite's
     # original implicit assumption; a bare MagicMock lookup returns a
     # truthy non-dict, which the probe treats as fail-closed/unverifiable).
-    for name in ("neo4j", "mongo", "chroma"):
+    for name in ("graph", "docs", "vector"):
         ctx[name].has_pack_rows.return_value = False
-    ctx["neo4j"].get_node.return_value = None
-    ctx["neo4j"].get_node_by_id.return_value = None
+    ctx["graph"].get_node.return_value = None
+    ctx["graph"].get_node_by_id.return_value = None
     # #148: the by-id axis (write_gate._check_by_id_axis) calls
     # get_nodes_by_id, the plural, ALL-rows counterpart to get_node_by_id
     # above -- consistent with it: no row for this id.
-    ctx["neo4j"].get_nodes_by_id.return_value = []
-    ctx["neo4j"].get_edge.return_value = None
+    ctx["graph"].get_nodes_by_id.return_value = []
+    ctx["graph"].get_edge.return_value = None
     # #177 R4-A: an unresolvable endpoint type is fail-closed (rejected), not
     # skipped, so the default must be a real type ("endpoints exist on this
     # backend"), matching get_edge.return_value = None above ("no conflict").
-    ctx["neo4j"].lookup_node_type.return_value = "Entity"
-    ctx["mongo"].get_node_doc.return_value = None
-    ctx["mongo"].get_source.return_value = None
-    ctx["chroma"].get_by_id.return_value = None
+    ctx["graph"].lookup_node_type.return_value = "Entity"
+    ctx["docs"].get_node_doc.return_value = None
+    ctx["docs"].get_source.return_value = None
+    ctx["vector"].get_by_id.return_value = None
     ctx.update(overrides)
     return ctx
 

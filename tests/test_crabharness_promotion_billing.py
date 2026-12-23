@@ -77,7 +77,7 @@ def _bound_principal(tmp_path: Path, monkeypatch):
     from opencrab.stores.sql_store import SQLStore
 
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     sql = SQLStore(f"sqlite:///{tmp_path}/opencrab.db")
     user_id = create_user(sql, "harness-test-actor")
     return principal_scope(Principal(user_id=user_id, is_local=False, disabled=False))

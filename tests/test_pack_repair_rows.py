@@ -57,7 +57,7 @@ def world(tmp_path, monkeypatch):
 def _reindex(world: World) -> None:
     """SQL로 바꾸거나 지운 문서에 BM25 색인을 맞춘다."""
     world.open()
-    docs, sql = world.ctx["mongo"], world.ctx["sql"]
+    docs, sql = world.ctx["docs"], world.ctx["sql"]
     from opencrab.stores.sql_store import shared_write_unit
 
     with shared_write_unit(sql) as conn:
@@ -189,7 +189,7 @@ def test_each_class_is_repaired_once(world, name):
     assert again.actions == [] and again.skipped == []
     assert _apply(world, again)["backup"] is None
     world.open()
-    assert world.ctx["mongo"].node_bm25_verify()["ok"]
+    assert world.ctx["docs"].node_bm25_verify()["ok"]
     world.close()
 
 
@@ -229,7 +229,7 @@ def test_healed_vector_is_found_and_can_be_rewritten_by_its_pack(world, axis):
 
     def state() -> tuple[bool, str]:
         world.open()
-        hits = world.ctx["chroma"].query(f"{A} e3", n_results=50, where={"pack_id": A})
+        hits = world.ctx["vector"].query(f"{A} e3", n_results=50, where={"pack_id": A})
         [raw] = world.run("graph", "SELECT properties FROM graph_nodes WHERE node_id = ?", (NODE,))
         with principal_scope(world.principal):
             try:
@@ -329,7 +329,7 @@ def test_blank_source_keeps_its_vector(world):
     world.open()
     ctx = world.ctx
     with principal_scope(world.principal):
-        write_source(ctx["sql"], ctx["hybrid"], ctx["mongo"], ctx["chroma"], graph=ctx["neo4j"], text="   ",
+        write_source(ctx["sql"], ctx["hybrid"], ctx["docs"], ctx["vector"], graph=ctx["graph"], text="   ",
                      source_id=blank, pack_id=A)
     world.close()
     healthy = _values(world)

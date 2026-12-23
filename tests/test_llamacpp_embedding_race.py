@@ -306,7 +306,7 @@ def test_two_contexts_get_independent_embedding_function_instances(tmp_path) -> 
 
     settings = Settings(
         LOCAL_DATA_DIR=str(tmp_path),
-        STORAGE_MODE="local",
+        STORAGE_MODE="sqlite",
         EMBEDDING_BACKEND="openai",
     )
     assert settings.vector_backend_resolved == "sqlite-vec"

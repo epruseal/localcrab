@@ -69,8 +69,8 @@ def _make_builder() -> tuple[OntologyBuilder, str]:
     sql = SQLStore("sqlite:///:memory:")
     ensure_test_user(sql, "test-user")
     pack_id = create_pack(sql, "test-user", "issue168-valueerror-test-pack")
-    mongo = MagicMock(available=False)
-    builder = OntologyBuilder(neo4j=_BareValueErrorGraphStub(), mongo=mongo, sql=sql)
+    docs = MagicMock(available=False)
+    builder = OntologyBuilder(graph=_BareValueErrorGraphStub(), docs=docs, sql=sql)
     return builder, pack_id
 
 
@@ -149,8 +149,8 @@ def _make_property_validation_builder() -> tuple[OntologyBuilder, str]:
     sql = SQLStore("sqlite:///:memory:")
     ensure_test_user(sql, "test-user")
     pack_id = create_pack(sql, "test-user", "issue168-graphpropvalidation-test-pack")
-    mongo = MagicMock(available=False)
-    builder = OntologyBuilder(neo4j=_GraphPropertyValidationGraphStub(), mongo=mongo, sql=sql)
+    docs = MagicMock(available=False)
+    builder = OntologyBuilder(graph=_GraphPropertyValidationGraphStub(), docs=docs, sql=sql)
     return builder, pack_id
 
 
@@ -171,8 +171,8 @@ def _make_property_validation_edge_builder() -> tuple[OntologyBuilder, str]:
     sql = SQLStore("sqlite:///:memory:")
     ensure_test_user(sql, "test-user")
     pack_id = create_pack(sql, "test-user", "issue168-graphpropvalidation-edge-test-pack")
-    mongo = MagicMock(available=False)
-    builder = OntologyBuilder(neo4j=_GraphPropertyValidationEdgeOnlyGraphStub(), mongo=mongo, sql=sql)
+    docs = MagicMock(available=False)
+    builder = OntologyBuilder(graph=_GraphPropertyValidationEdgeOnlyGraphStub(), docs=docs, sql=sql)
     return builder, pack_id
 
 

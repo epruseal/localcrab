@@ -23,6 +23,10 @@ resolvable on the `PATH` that the client uses to launch stdio subprocesses:
 pip install opencrab   # or: pip install -e ".[dev]" from a LocalCrab checkout
 ```
 
+`opencrab` must be version 2.0.0 or later. An older version does not know
+`STORAGE_MODE=sqlite` and stops with a settings error. `opencrab --version` shows
+the installed version.
+
 If `opencrab` is not on that `PATH` (for example, it's only installed inside a
 virtualenv the client doesn't activate), the server will fail to launch —
 that's an installation problem, not a bug in this package.
@@ -45,7 +49,7 @@ silently doing nothing:
 - `OPENCRAB_BOOTSTRAP_ON_EMPTY` is exactly `"1"` (unset/`""`/`"0"` means off
   and behavior is unchanged from before this feature existed; any other
   value refuses startup rather than being silently ignored).
-- `STORAGE_MODE` is exactly `local` — this package's own setting.
+- `STORAGE_MODE` is exactly `sqlite` — this package's own setting.
 - `LOCAL_DATA_DIR` was set explicitly (env or an env file), is non-blank,
   and does not contain `?` (SQLAlchemy's sqlite URL parsing truncates
   there, which would split the checked/locked path from the one the
@@ -67,7 +71,7 @@ afterward with `opencrab token issue <user_id>`):
 
 ```bash
 cd <PLUGIN_DATA>
-STORAGE_MODE=local LOCAL_DATA_DIR=<PLUGIN_DATA> LOCALCRAB_ENV_FILE=<PLUGIN_DATA>/localcrab.env opencrab init
+STORAGE_MODE=sqlite LOCAL_DATA_DIR=<PLUGIN_DATA> LOCALCRAB_ENV_FILE=<PLUGIN_DATA>/localcrab.env opencrab init
 ```
 
 Replace `<PLUGIN_DATA>` with the actual path your client reports for this

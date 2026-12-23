@@ -117,8 +117,8 @@ class _LeverOutOfScopeError(Exception):
 class ImpactEngine:
     """Analyses the blast radius of ontology changes."""
 
-    def __init__(self, neo4j: GraphStoreExtended, sql: SQLStore) -> None:
-        self._neo4j = neo4j
+    def __init__(self, graph: GraphStoreExtended, sql: SQLStore) -> None:
+        self._graph = graph
         self._sql = sql
 
     def analyse(
@@ -173,12 +173,12 @@ class ImpactEngine:
         )
 
         # --- Discover node space and type ---
-        if self._neo4j.available:
+        if self._graph.available:
             try:
                 # #147: the scoped lookup, not get_node_by_id plus a Python
                 # check afterwards. The pack predicate has to run in the
                 # store query before its result limit is applied.
-                node = self._neo4j.get_node_by_id_scoped(node_id, pack_ids)
+                node = self._graph.get_node_by_id_scoped(node_id, pack_ids)
                 if node:
                     result.node_type = node.get("node_type")
                     result.space = (
@@ -209,9 +209,9 @@ class ImpactEngine:
         ]
 
         # --- Affected neighbouring nodes ---
-        if self._neo4j.available:
+        if self._graph.available:
             try:
-                neighbours = self._neo4j.find_neighbors(
+                neighbours = self._graph.find_neighbors(
                     node_id=node_id,
                     direction="both",
                     depth=depth,
@@ -322,20 +322,20 @@ class ImpactEngine:
         concepts: list[dict[str, Any]] = []
         notes: dict[str, Any] = {}
 
-        if not self._neo4j.available:
+        if not self._graph.available:
             notes["graph_error"] = _GRAPH_UNAVAILABLE
         else:
             try:
                 # #147: gate on the anchor first. An unreadable lever must
                 # look exactly like an absent one, and an absent one reaches
                 # the same empty lists by returning no relations.
-                anchor = self._neo4j.get_node_by_id_scoped(lever_id, pack_ids)
+                anchor = self._graph.get_node_by_id_scoped(lever_id, pack_ids)
                 if anchor is None:
                     raise _LeverOutOfScopeError
 
                 # Outcome 탐색: lever → (raises|lowers|stabilizes|optimizes) → outcome
                 _lever_relations = ["raises", "lowers", "stabilizes", "optimizes"]
-                rows = self._neo4j.find_by_relations_scoped(
+                rows = self._graph.find_by_relations_scoped(
                     lever_id, _lever_relations, pack_ids, "out", OUTCOME_CAP + 1
                 )
                 if len(rows) > OUTCOME_CAP:
@@ -351,7 +351,7 @@ class ImpactEngine:
                     })
 
                 # Concept 탐색: lever → affects → concept
-                rows = self._neo4j.find_by_relations_scoped(
+                rows = self._graph.find_by_relations_scoped(
                     lever_id, ["affects"], pack_ids, "out", CONCEPT_CAP + 1
                 )
                 if len(rows) > CONCEPT_CAP:

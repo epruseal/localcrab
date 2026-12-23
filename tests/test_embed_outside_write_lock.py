@@ -417,7 +417,7 @@ def test_a_failed_source_embedding_keeps_the_result_of_each_deployment(dep):
     with principal_scope(dep.principal):
         out = write_source(dep.sql, dep.hybrid, dep.docs, dep.vec, graph=dep.graph, text="t", source_id="s1",
                            pack_id=PACK)
-    assert out["stores"]["chromadb"] == "error: ConnectionError"
+    assert out["stores"]["vector"] == "error: ConnectionError"
     expected = set() if dep.mode == "single" else {"s1"}
     assert dep.node_ids() == expected
 

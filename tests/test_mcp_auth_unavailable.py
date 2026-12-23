@@ -66,7 +66,7 @@ class _Env:
 
 def _point_at(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     get_settings.cache_clear()
 
 

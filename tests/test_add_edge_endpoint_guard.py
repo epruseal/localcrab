@@ -1,6 +1,6 @@
 """Regression tests for OntologyBuilder.add_edge's endpoint-existence guard.
 
-Defect this pins down (observed 2026-07-29 on a fresh local-mode deployment,
+Defect this pins down (observed 2026-07-29 on a fresh sqlite-mode deployment,
 265 corrupted rows):
 
 ``add_edge`` resolved each endpoint's node type via ``lookup_node_type`` and

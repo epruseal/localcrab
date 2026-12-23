@@ -107,7 +107,7 @@ class TestToolDispatch:
                 "rebac": MagicMock(),
                 "impact": MagicMock(),
                 "hybrid": MagicMock(),
-                "mongo": MagicMock(),
+                "docs": MagicMock(),
                 "billing": MagicMock(),
                 "sql": sql,
             }
@@ -134,7 +134,7 @@ class TestToolDispatch:
             }
             mock_ctx.return_value = {
                 "builder": builder, "rebac": MagicMock(),
-                "impact": MagicMock(), "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
             result = dispatch_tool("ontology_add_node", {
@@ -180,7 +180,7 @@ class TestToolDispatch:
             builder.add_node.return_value = {"node_id": "u1", "stores": {"graph": "ok"}}
             mock_ctx.return_value = {
                 "builder": builder, "rebac": MagicMock(),
-                "impact": MagicMock(), "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
             actor = Principal(user_id="actor-1", is_local=True, disabled=False)
@@ -227,7 +227,7 @@ class TestToolDispatch:
             }
             mock_ctx.return_value = {
                 "builder": builder, "rebac": MagicMock(),
-                "impact": MagicMock(), "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
             result = dispatch_tool("ontology_add_node", {
@@ -257,7 +257,7 @@ class TestToolDispatch:
             builder.add_node.return_value = {"node_id": "u1", "stores": {"sql": "ok"}}
             mock_ctx.return_value = {
                 "builder": builder, "rebac": MagicMock(),
-                "impact": MagicMock(), "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
             dispatch_tool("ontology_add_node", {
@@ -285,7 +285,7 @@ class TestToolDispatch:
             }
             mock_ctx.return_value = {
                 "builder": builder, "rebac": MagicMock(),
-                "impact": MagicMock(), "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
             result = dispatch_tool("ontology_add_edge", {
@@ -317,7 +317,7 @@ class TestToolDispatch:
     def test_ontology_add_edge_forwards_principal_to_builder_audit(self):
         """Issue #119, inverted for #145: subject_id was billed via
         on_edge_write but never forwarded to builder.add_edge, so the edge's
-        audit event (builder.py's mongo.log_event("edge_upsert",
+        audit event (builder.py's docs.log_event("edge_upsert",
         subject_id=...)) recorded a null actor even though the billing row
         named one. Pin that the SAME principal -- now the caller's
         server-derived principal, not a client-supplied argument -- reaches
@@ -342,7 +342,7 @@ class TestToolDispatch:
             builder.add_edge.return_value = {"relation": "owns", "stores": {"graph": "ok"}}
             mock_ctx.return_value = {
                 "builder": builder, "rebac": MagicMock(),
-                "impact": MagicMock(), "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
             actor = Principal(user_id="actor-1", is_local=True, disabled=False)
@@ -389,7 +389,7 @@ class TestToolDispatch:
             builder.add_edge.return_value = {"stores": {"docs": "ok"}}
             mock_ctx.return_value = {
                 "builder": builder, "rebac": MagicMock(),
-                "impact": MagicMock(), "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
             dispatch_tool("ontology_add_edge", {
@@ -419,7 +419,7 @@ class TestToolDispatch:
             billing.on_edge_write.return_value = {"ok": False, "error": "database is locked"}
             mock_ctx.return_value = {
                 "builder": builder, "rebac": MagicMock(),
-                "impact": MagicMock(), "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
             with caplog.at_level(logging.WARNING):
@@ -448,7 +448,7 @@ class TestToolDispatch:
             builder.add_edge.side_effect = ValueError("Relation 'mentions' is not valid")
             mock_ctx.return_value = {
                 "builder": builder, "rebac": MagicMock(),
-                "impact": MagicMock(), "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
             dispatch_tool("ontology_add_edge", {
@@ -481,7 +481,7 @@ class TestToolDispatch:
             }
             mock_ctx.return_value = {
                 "builder": builder, "rebac": MagicMock(),
-                "impact": MagicMock(), "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
             result = dispatch_tool("ontology_add_edge", {
@@ -510,11 +510,11 @@ class TestToolDispatch:
             billing = MagicMock()
             builder.add_edge.return_value = {
                 "relation": "owns",
-                "stores": {"graph": "ok", "docs": "error: mongo down"},
+                "stores": {"graph": "ok", "docs": "error: docs down"},
             }
             mock_ctx.return_value = {
                 "builder": builder, "rebac": MagicMock(),
-                "impact": MagicMock(), "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": billing, "sql": sql,
             }
             dispatch_tool("ontology_add_edge", {
@@ -536,7 +536,7 @@ class TestToolDispatch:
             builder.add_edge.side_effect = ValueError("Relation 'mentions' is not valid")
             mock_ctx.return_value = {
                 "builder": builder, "rebac": MagicMock(),
-                "impact": MagicMock(), "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": MagicMock(), "sql": sql,
             }
             result = dispatch_tool("ontology_add_edge", {
@@ -568,7 +568,7 @@ class TestToolDispatch:
             # to a MagicMock and does not affect the fixed return_value above.
             mock_ctx.return_value = {
                 "builder": MagicMock(), "rebac": MagicMock(),
-                "impact": MagicMock(), "hybrid": hybrid, "mongo": MagicMock(),
+                "impact": MagicMock(), "hybrid": hybrid, "docs": MagicMock(),
                 "billing": MagicMock(), "sql": SQLStore("sqlite:///:memory:"),
             }
             result = dispatch_tool("ontology_query", {"question": "What is a lever?"})
@@ -595,7 +595,7 @@ class TestToolDispatch:
             # is needed (the pack_ids value passed through is opaque to it).
             mock_ctx.return_value = {
                 "builder": MagicMock(), "rebac": MagicMock(),
-                "impact": impact_engine, "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": impact_engine, "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": MagicMock(), "sql": SQLStore("sqlite:///:memory:"),
             }
             result = dispatch_tool("ontology_impact", {"node_id": "n1", "change_type": "update"})
@@ -624,7 +624,7 @@ class TestToolDispatch:
             # #147: same read-scope derivation as ontology_impact above.
             mock_ctx.return_value = {
                 "builder": MagicMock(), "rebac": MagicMock(),
-                "impact": impact_engine, "hybrid": MagicMock(), "mongo": MagicMock(),
+                "impact": impact_engine, "hybrid": MagicMock(), "docs": MagicMock(),
                 "billing": MagicMock(), "sql": SQLStore("sqlite:///:memory:"),
             }
             result = dispatch_tool("ontology_lever_simulate", {
@@ -664,14 +664,14 @@ class TestToolDispatch:
             builder = MagicMock()
             hybrid = MagicMock()
             hybrid.invalidate_bm25_cache = MagicMock()
-            mongo = MagicMock()
-            mongo.available = False
+            docs = MagicMock()
+            docs.available = False
             graph = MagicMock()
             graph.available = True
             # #146 P1(a): identity-ownership probes -- see _base_ctx's
             # comment in tests/test_tools_handlers_direct.py for why these
             # must be explicit ("no conflicting store" is this suite's
-            # original implicit assumption). mongo.available is False above
+            # original implicit assumption). docs.available is False above
             # so its own probe is already skipped; only graph needs it here.
             graph.get_node.return_value = None
             graph.get_node_by_id.return_value = None
@@ -681,11 +681,11 @@ class TestToolDispatch:
             # id.
             graph.get_nodes_by_id.return_value = []
             mock_ctx.return_value = {
-                "neo4j": graph,
+                "graph": graph,
                 "sql": sql,
                 "builder": builder,
                 "hybrid": hybrid,
-                "mongo": mongo,
+                "docs": docs,
                 "rebac": MagicMock(),
                 "impact": MagicMock(),
                 "billing": MagicMock(),
@@ -723,7 +723,7 @@ class TestToolDispatch:
         """pack_ingest with text_as_node=False uses the legacy vector+doc path.
 
         #74: this legacy path now also runs write_source's graph leg
-        (materialising an evidence/TextUnit node), so "neo4j" must be a REAL,
+        (materialising an evidence/TextUnit node), so "graph" must be a REAL,
         available local graph store here, not a MagicMock. A MagicMock's
         ``get_node``/``get_nodes_by_id`` answer with an unconfigured
         MagicMock rather than None/[], which write_gate's identity probe
@@ -761,25 +761,25 @@ class TestToolDispatch:
             with patch("opencrab.mcp.tools._get_context") as mock_ctx:
                 builder = MagicMock()
                 hybrid = MagicMock()
-                hybrid.ingest.return_value = {"stores": {"chromadb": "ok"}}
+                hybrid.ingest.return_value = {"stores": {"vector": "ok"}}
                 hybrid.invalidate_bm25_cache = MagicMock()
-                mongo = MagicMock()
-                mongo.available = False
+                docs = MagicMock()
+                docs.available = False
                 # #148: the legacy text path now runs write_source's identity
                 # guard, which probes vector.get_by_id(source_id) -- an
                 # unconfigured MagicMock would answer with another MagicMock
                 # (not None), which is unrecognised and fails closed
                 # ("cannot verify"). Explicit None means the slot is empty.
-                chroma = MagicMock()
-                chroma.available = True
-                chroma.get_by_id.return_value = None
+                vector = MagicMock()
+                vector.available = True
+                vector.get_by_id.return_value = None
                 mock_ctx.return_value = {
-                    "neo4j": graph,
+                    "graph": graph,
                     "sql": sql,
                     "builder": builder,
                     "hybrid": hybrid,
-                    "mongo": mongo,
-                    "chroma": chroma,
+                    "docs": docs,
+                    "vector": vector,
                     "rebac": MagicMock(),
                     "impact": MagicMock(),
                     "billing": MagicMock(),
@@ -821,8 +821,8 @@ class TestToolDispatch:
                 "space": "resource", "pack_id": "test",
             }
             mock_ctx.return_value = {
-                "neo4j": graph, "builder": MagicMock(), "hybrid": MagicMock(),
-                "mongo": MagicMock(), "rebac": MagicMock(),
+                "graph": graph, "builder": MagicMock(), "hybrid": MagicMock(),
+                "docs": MagicMock(), "rebac": MagicMock(),
                 "impact": MagicMock(), "billing": MagicMock(),
                 "sql": SQLStore("sqlite:///:memory:"),
             }
@@ -846,8 +846,8 @@ class TestToolDispatch:
             graph = MagicMock()
             graph.get_node_by_id_scoped.return_value = None
             mock_ctx.return_value = {
-                "neo4j": graph, "builder": MagicMock(), "hybrid": MagicMock(),
-                "mongo": MagicMock(), "rebac": MagicMock(),
+                "graph": graph, "builder": MagicMock(), "hybrid": MagicMock(),
+                "docs": MagicMock(), "rebac": MagicMock(),
                 "impact": MagicMock(), "billing": MagicMock(),
                 "sql": SQLStore("sqlite:///:memory:"),
             }
@@ -878,9 +878,9 @@ class TestToolDispatch:
                 {"props": {"node_id": "n1", "pack_id": "pack-a", "space": "evidence"}, "labels": ["TextUnit"]},
                 {"props": {"node_id": "n3", "pack_id": "pack-a", "space": "concept"}, "labels": ["Entity"]},
             ]
-            mongo = MagicMock()
+            docs = MagicMock()
             mock_ctx.return_value = {
-                "neo4j": graph, "mongo": mongo, "builder": MagicMock(),
+                "graph": graph, "docs": docs, "builder": MagicMock(),
                 "hybrid": MagicMock(), "rebac": MagicMock(),
                 "impact": MagicMock(), "billing": MagicMock(), "sql": sql,
             }
@@ -889,7 +889,7 @@ class TestToolDispatch:
             assert result["pack_id_filter"] == "pack-a"
             graph.export_nodes_scoped.assert_called_once_with(["pack-a"], limit=100, space=None)
             graph.count_exported_nodes_scoped.assert_called_once_with(["pack-a"], space=None)
-            mongo.list_nodes.assert_not_called()  # doc store는 pack_id 있을 때 사용 안 함
+            docs.list_nodes.assert_not_called()  # doc store는 pack_id 있을 때 사용 안 함
 
     def test_ontology_list_nodes_pack_and_space_filter_pushes_space_kwarg(self):
         """issue #54 contract: when both pack_id and space are given,
@@ -914,9 +914,9 @@ class TestToolDispatch:
             graph.export_nodes_scoped.return_value = [
                 {"props": {"node_id": "n3", "pack_id": "pack-a", "space": "concept"}, "labels": ["Entity"]},
             ]
-            mongo = MagicMock()
+            docs = MagicMock()
             mock_ctx.return_value = {
-                "neo4j": graph, "mongo": mongo, "builder": MagicMock(),
+                "graph": graph, "docs": docs, "builder": MagicMock(),
                 "hybrid": MagicMock(), "rebac": MagicMock(),
                 "impact": MagicMock(), "billing": MagicMock(), "sql": sql,
             }
@@ -955,7 +955,7 @@ class TestToolDispatch:
                 for i in range(10)
             ]
             mock_ctx.return_value = {
-                "neo4j": graph, "mongo": MagicMock(), "builder": MagicMock(),
+                "graph": graph, "docs": MagicMock(), "builder": MagicMock(),
                 "hybrid": MagicMock(), "rebac": MagicMock(),
                 "impact": MagicMock(), "billing": MagicMock(), "sql": sql,
             }
@@ -981,7 +981,7 @@ class TestToolDispatch:
                 {"from_id": "n1", "relation": "related_to", "to_id": "n2"},
             ]
             mock_ctx.return_value = {
-                "neo4j": graph, "mongo": MagicMock(), "builder": MagicMock(),
+                "graph": graph, "docs": MagicMock(), "builder": MagicMock(),
                 "hybrid": MagicMock(), "rebac": MagicMock(),
                 "impact": MagicMock(), "billing": MagicMock(), "sql": sql,
             }
@@ -1275,7 +1275,7 @@ class TestImpactEngine:
     # #147: pack_ids is now a required keyword-only argument on both
     # analyse() and lever_simulate(). Every test in this class builds its
     # ImpactEngine on an unavailable graph store
-    # (self._neo4j.available is False), so the pack-scoped branches inside
+    # (self._graph.available is False), so the pack-scoped branches inside
     # analyse()/lever_simulate() (anchor lookup, neighbour traversal) never
     # execute -- pack_ids=[] is passed for call-shape only and does not
     # change any of these tests' observed behaviour.

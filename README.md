@@ -35,7 +35,7 @@ pip install -e ".[dev]"
 
 ```bash
 opencrab init
-# 현재 디렉토리에 .env 생성(LOCAL_DATA_DIR 등 기본 설정 포함) + 데이터 폴더(local 모드에서 없으면), 로컬 사용자와 첫 토큰 1회 생성
+# 현재 디렉토리에 .env 생성(LOCAL_DATA_DIR 등 기본 설정 포함) + 데이터 폴더(sqlite 모드에서 없으면), 로컬 사용자와 첫 토큰 1회 생성
 ```
 
 설정은 실제 환경변수, 현재 디렉터리의 `.env`, 표준 환경 파일(`~/.openclaw/localcrab-kure.env`, `LOCALCRAB_ENV_FILE`로 바꿀 수 있음) 순으로 읽는다. 앞의 것이 뒤의 것을 덮는다. `LOCAL_DATA_DIR`의 기본값은 `~/.local/share/localcrab`이다. `SINGLE_SQLITE_FILE`을 쓰는 단일 root에서는 `opencrab init`이 거부된다(사용자와 토큰은 병합 입력에서 온다).
@@ -44,10 +44,10 @@ opencrab init
 
 ```bash
 opencrab serve
-# STORAGE_MODE=local (기본) — SQLite(그래프·문서·벡터)
+# STORAGE_MODE=sqlite (기본) — SQLite(그래프·문서·벡터)
 ```
 
-**로컬 모드 스토어 구성:**
+**SQLite 모드 스토어 구성:**
 
 | 역할 | 백엔드 | 파일 (`LOCAL_DATA_DIR` 기준) |
 |------|--------|------------------------------|
@@ -56,7 +56,7 @@ opencrab serve
 | 벡터 | `SqliteVecStore` | `vectors.db` |
 | SQL | SQLStore (SQLite) | `opencrab.db` |
 
-**단일 파일 배치(선택, 기본 꺼짐):** `SINGLE_SQLITE_FILE`에 root 안 `single.db`의 절대 경로를 주면 graph, doc, vector, sql 저장소가 한 SQLite 파일을 나눠 쓴다. root에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`이 있고 `STORAGE_MODE=local`, sqlite-vec 벡터 백엔드, `LOCAL_DATA_DIR`=root가 전제다. 다섯 파일 디렉터리를 root로 바꾸는 절차와 도구는 [마이그레이션](#마이그레이션)을 본다. 지원 스키마의 단일 모드는 팩 증분 노드, 청크와 마감 삭제를 처리한다. 운영자 `delete_pack`은 콘텐츠와 등록부 및 팩 세대를 한 트랜잭션으로 삭제하며 외부 저널을 만들지 않는다. 명령은 `opencrab packs delete`이고 MCP와 REST 삭제 도구는 없다. 로더는 진입과 실제 쓰기 단위에서 필요한 구성을 확인한다. 노드 빌더는 임베딩 뒤 실제 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 직접 청크는 미사용 노드 등록부와 BM25를 요구하지 않는다. 행별 소유 충돌은 해당 행을 보존하고 전체 요청 키와 고정 사유 코드로 경고한다. 설계와 지원하지 않는 기능은 [docs/issue-671-single-db-conversion.md](./docs/issue-671-single-db-conversion.md)에 있다.
+**단일 파일 배치(선택, 기본 꺼짐):** `SINGLE_SQLITE_FILE`에 root 안 `single.db`의 절대 경로를 주면 graph, doc, vector, sql 저장소가 한 SQLite 파일을 나눠 쓴다. root에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`이 있고 `STORAGE_MODE=sqlite`, sqlite-vec 벡터 백엔드, `LOCAL_DATA_DIR`=root가 전제다. 다섯 파일 디렉터리를 root로 바꾸는 절차와 도구는 [마이그레이션](#마이그레이션)을 본다. 지원 스키마의 단일 모드는 팩 증분 노드, 청크와 마감 삭제를 처리한다. 운영자 `delete_pack`은 콘텐츠와 등록부 및 팩 세대를 한 트랜잭션으로 삭제하며 외부 저널을 만들지 않는다. 명령은 `opencrab packs delete`이고 MCP와 REST 삭제 도구는 없다. 로더는 진입과 실제 쓰기 단위에서 필요한 구성을 확인한다. 노드 빌더는 임베딩 뒤 실제 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 직접 청크는 미사용 노드 등록부와 BM25를 요구하지 않는다. 행별 소유 충돌은 해당 행을 보존하고 전체 요청 키와 고정 사유 코드로 경고한다. 설계와 지원하지 않는 기능은 [docs/issue-671-single-db-conversion.md](./docs/issue-671-single-db-conversion.md)에 있다.
 
 > 벡터 백엔드는 정하지 않으면 `STORAGE_MODE`를 따릅니다. 상세: [벡터 스토어 백엔드 섹션](#벡터-스토어-백엔드-vector_backend), [벡터 백엔드 매트릭스](./docs/vector-backends.md).
 
@@ -68,14 +68,14 @@ opencrab serve
 `docker compose up`으로 PostgreSQL과 REST 앱을 함께 띄울 때는 먼저 `.env`에 `COMPOSE_STORAGE_MODE=pg`를 적습니다.
 정하지 않으면 REST 앱이 시작을 거부합니다. 옛 docker 모드의 데이터가 있으면 [마이그레이션 8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로)을 먼저 따릅니다.
 
-> **운영 권장**: 기본은 `STORAGE_MODE=local` — graph/doc/sql/vector(sqlite-vec)를
+> **운영 권장**: 기본은 `STORAGE_MODE=sqlite` — graph/doc/sql/vector(sqlite-vec)를
 > 전부 SQLite 한 규율로 통일해 백업 디렉터리 1개·정합성 관리 대상 1개로 운영합니다.
 > 실시간 동시 write(MCP 서빙 중 백그라운드 로더)가 확정 요구이거나 벡터가 수백만
 > 스케일로 커지면 `STORAGE_MODE=pg`(PostgreSQL 단일 통합, 4스토어 전부 PG·MVCC 다중
 > 라이터, `pip install ".[pg]"`, [벡터 백엔드 매트릭스](./docs/vector-backends.md)의
 > pgvector 절)로 이행하세요. 기존 SQLite에서 PG로 옮기는 데이터 이관(문서, SQL, 벡터는 1:1 복사이며 재임베딩이 없다.
 > 그래프는 아직 이 스크립트로 옮기지 못한다)은 [마이그레이션](#마이그레이션)을 보세요.
-> 저장소 모드는 이 둘뿐입니다. 2.0.0에서 `docker`(Neo4j, MongoDB, Chroma HTTP)와 `kuzu` 모드, Chroma 벡터 백엔드(`VECTOR_BACKEND=chroma`), minilm 임베딩(`EMBEDDING_BACKEND=local`)을 지웠습니다.
+> 저장소 모드는 이 둘뿐입니다. 2.0.0에서 `local`의 이름을 `sqlite`로 바꿨고(옛 이름도 계속 받습니다) `docker`(Neo4j, MongoDB, Chroma HTTP)와 `kuzu` 모드, Chroma 벡터 백엔드(`VECTOR_BACKEND=chroma`), minilm 임베딩(`EMBEDDING_BACKEND=local`)을 지웠습니다.
 > 옛 모드의 데이터가 있으면 올리기 전에 [마이그레이션 8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로)을 보세요.
 
 아키텍처 상세는 [ARCHITECTURE.md](./docs/ARCHITECTURE.md) 참고.
@@ -168,7 +168,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 
 | 명령어 | 설명 |
 |--------|------|
-| `opencrab init` | `.env` 생성(`--force`로 덮어쓰기) + 데이터 폴더(local 모드에서 없으면), 로컬 사용자와 첫 토큰 생성. 단일 root에서는 거부 |
+| `opencrab init` | `.env` 생성(`--force`로 덮어쓰기) + 데이터 폴더(sqlite 모드에서 없으면), 로컬 사용자와 첫 토큰 생성. 단일 root에서는 거부 |
 | `opencrab --version` | 설치 메타데이터의 패키지 버전 출력(editable 설치는 재설치 전까지 옛 값, [마이그레이션 10절](./docs/migrations.md#10-배포-절차와-editable-설치)) |
 | `opencrab serve` | MCP 서버 시작 (stdio 기본; `--transport http` 로 Streamable HTTP). 인증은 사용자별 토큰 필수 |
 | `opencrab user add\|list\|disable\|enable` | 사용자 관리 (`add --local`은 stdio/CLI 로컬 주체로 묶음) |
@@ -362,13 +362,13 @@ curl -s -H "Authorization: Bearer <token>" http://<host>:<port>/status
 
 벡터를 어디에 저장하고 검색할지 고릅니다. 명시하지 않으면 저장소 모드를 따릅니다.
 
-- `STORAGE_MODE=local` → **`sqlite-vec`**
+- `STORAGE_MODE=sqlite` → **`sqlite-vec`**
 - `STORAGE_MODE=pg` → **`pgvector`** (4스토어 PG 통합의 벡터 축)
 - `VECTOR_BACKEND`를 명시하면 항상 그 값이 우선합니다.
 
 모드×옵션 조합 전체 매트릭스와 백엔드별 장단점 상세는 [벡터 스토어 백엔드 매트릭스](./docs/vector-backends.md) 참고.
 
-**`sqlite-vec` (로컬 모드 기본)**: sqlite-vec(vec0). 벡터를 graph/doc/sql 과 **같은 SQLite WAL 규율**로
+**`sqlite-vec` (`STORAGE_MODE=sqlite` 기본)**: sqlite-vec(vec0). 벡터를 graph/doc/sql 과 **같은 SQLite WAL 규율**로
 저장합니다. 앱이 직접 임베딩한 뒤 `vec0` 테이블에 INSERT합니다. 벡터 DB는 `LOCAL_DATA_DIR/vectors.db`.
 설계와 트레이드오프: `docs/vector-backends.md` sqlite-vec 절.
 
@@ -437,9 +437,9 @@ opencrab serve
 
 | 환경변수 | 기본값 | 설명 |
 |----------|--------|------|
-| `SINGLE_SQLITE_FILE` | _(비어 있음 = 다섯 파일 배치)_ | 단일 root 안 `single.db`의 절대 경로. 설정하면 `STORAGE_MODE=local`, sqlite-vec, `LOCAL_DATA_DIR`=root가 전제다. [마이그레이션](#마이그레이션) |
+| `SINGLE_SQLITE_FILE` | _(비어 있음 = 다섯 파일 배치)_ | 단일 root 안 `single.db`의 절대 경로. 설정하면 `STORAGE_MODE=sqlite`, sqlite-vec, `LOCAL_DATA_DIR`=root가 전제다. [마이그레이션](#마이그레이션) |
 | `LOCAL_DATA_DIR` | `~/.local/share/localcrab` | 데이터 디렉터리. PostgreSQL 모드에서도 쓰기 잠금과 삭제 저널을 둔다. 한 PostgreSQL의 팩에 쓰는 프로세스는 모두 같은 디렉터리를 써야 하고, 다르면 쓰기를 거부한다(#947) |
-| `STORAGE_MODE` | `local` | `local`(SQLite) \| `pg`(PostgreSQL) |
+| `STORAGE_MODE` | `sqlite` | `sqlite` \| `pg`(PostgreSQL). 옛 이름 `local`도 받아 `sqlite`로 바꾸고 경고를 한 번 남긴다 |
 | `COMPOSE_STORAGE_MODE` | _(없음)_ | `docker compose`의 REST 앱이 쓰는 `STORAGE_MODE`. 새 배포는 `.env`에 `pg`를 적는다. 정하지 않으면 REST 앱이 시작을 거부한다 |
 | `POSTGRES_URL` | `postgresql://opencrab:opencrab@localhost:5432/opencrab` | PostgreSQL 접속 문자열(`STORAGE_MODE=pg`) |
 | `LOCALCRAB_ENV_FILE` | `~/.openclaw/localcrab-kure.env` | 표준 환경 파일 경로. 현재 디렉터리 `.env`가 이 파일을 덮는다 |
@@ -453,7 +453,7 @@ opencrab serve
 | `MCP_PROTOCOL_VERSIONS` | _(비어 있음 = 내장 버전 전부)_ | `/mcp`(stdio 서버도 같다)가 받을 프로토콜 버전을 내장 집합의 부분집합으로 제한한다(쉼표 구분). 모르는 버전은 기동을 거부한다. [docs/mcp-protocol-compat.md](docs/mcp-protocol-compat.md) |
 | `MCP_ALLOWED_ORIGINS` | _(비어 있음 = loopback 출처만)_ | `/mcp`와 `/status` Origin 검사의 허용 목록(`http(s)://host[:port]`, 쉼표 구분). 형식이 틀리면 기동을 거부한다 |
 | `OPENCRAB_CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | REST 앱(`apps/api`)의 CORS 허용 출처(쉼표 구분). 빈 값으로 두면 교차 출처 접근을 모두 막는다(wildcard로 열리지 않는다) |
-| `OPENCRAB_BOOTSTRAP_ON_EMPTY` | _(꺼짐)_ | `1`이면 stdio MCP 서버가 로컬 사용자가 없을 때 시작하면서 자동으로 만든다. `STORAGE_MODE=local`과 명시한 `LOCAL_DATA_DIR`가 필요하다. 비어 있거나 `0`은 꺼짐이고 그 밖의 값은 기동을 거부한다. 단일 파일 배치에서는 사용자를 만들지 않는다 |
+| `OPENCRAB_BOOTSTRAP_ON_EMPTY` | _(꺼짐)_ | `1`이면 stdio MCP 서버가 로컬 사용자가 없을 때 시작하면서 자동으로 만든다. `STORAGE_MODE=sqlite`와 명시한 `LOCAL_DATA_DIR`가 필요하다. 비어 있거나 `0`은 꺼짐이고 그 밖의 값은 기동을 거부한다. 단일 파일 배치에서는 사용자를 만들지 않는다 |
 | `OPENCRAB_TIER` | `free` | REST 앱의 등급(`free` \| `pro` \| `api`, 그 밖의 값은 `free`). `free`는 벡터와 소스 수에 상한을 둔다 |
 | `PORT` | `8001` | `python -m apps.api.main`으로 띄운 REST 앱의 포트(`0.0.0.0`에 바인드한다. 루프백만 열려면 `uvicorn --host 127.0.0.1`을 쓴다) |
 | `JSONL_SHARD_LIMIT` | `41943040` (40 MiB) | Pack JSONL 샤드 하나의 바이트 상한 |
@@ -499,9 +499,9 @@ opencrab serve
 
 ---
 
-## 로컬 모드 요구사항과 제약
+## SQLite 모드 요구사항과 제약
 
-> **SQLite 버전 요구사항**: 로컬 모드는 **SQLite 3.24.0 이상**이면서 **JSON 함수가 활성화된 빌드**가 필요합니다.
+> **SQLite 버전 요구사항**: `STORAGE_MODE=sqlite`는 **SQLite 3.24.0 이상**이면서 **JSON 함수가 활성화된 빌드**가 필요합니다.
 > 하한 3.24.0 은 공유 upsert 경로(`INSERT ... ON CONFLICT (...) DO UPDATE SET`)에서 온다. 이것은 코어 문법이라 버전만으로 보장된다.
 > `json_extract()` 는 JSON1 과 함께 3.9.0 에 도입됐지만 버전만으로는 가용성이 보장되지 않는다. 3.37.2 까지는 빌드 옵션(`SQLITE_ENABLE_JSON1`)이었고 3.38.0 부터 기본 포함이지만 여전히 `SQLITE_OMIT_JSON` 으로 제외할 수 있다. 그래서 버전이 아니라 함수 자체를 확인한다.
 >
@@ -510,7 +510,7 @@ opencrab serve
 > python3 -c 'import sqlite3; print(sqlite3.connect(":memory:").execute("SELECT json_extract(?, ?)", ("{\"pack_id\": \"p1\"}", "$.pack_id")).fetchone()[0])'   # p1 이 출력되면 JSON 함수가 있다
 > ```
 >
-> **로컬 모드 ReBAC 제약**: 그래프 권한 탐색이 Python BFS(`find_neighbors()`)로 동작합니다. 직접 및 전이적(member_of/manages → permission) 경로는 완전 지원. depth 2 초과 복잡한 다중 홉 패턴은 미지원.
+> **SQLite 모드 ReBAC 제약**: 그래프 권한 탐색이 Python BFS(`find_neighbors()`)로 동작합니다. 직접 및 전이적(member_of/manages → permission) 경로는 완전 지원. depth 2 초과 복잡한 다중 홉 패턴은 미지원.
 >
 > **정책 값 불변식 (fail-closed)**: `rebac_policies.granted` 는 SQLite 에서 INTEGER 로 저장됩니다. 저장값이 정확히 0/1 이 아닌 행(예: 직접 SQL 로 넣은 2)은 `check_policy`/`list_policies` 가 **deny** 로 해석하고 경고 로그를 남깁니다. 이전에는 이런 값이 허용으로 해석됐고, 그 동작 변경은 의도된 것입니다. `set_policy` 는 `True`/`False`/0/1 이외 입력을 `ValueError` 로 거부합니다. 새로 만드는 SQLite 테이블에는 `CHECK (granted IN (0, 1))` 가 있지만 이미 있는 테이블에는 소급되지 않습니다. 기존 DB 에서 오염 행을 찾으려면 아래 진단 API 를 쓰십시오(CLI 명령이 아니라 Python 메서드이며, 전량 스캔이라 진단 용도로만 쓰십시오).
 >

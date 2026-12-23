@@ -37,18 +37,18 @@ def _ctx(graph, **overrides):
     builder = MagicMock()
     builder.add_node.return_value = {"stores": {"graph": "ok"}}
     builder.add_edge.return_value = {"stores": {"graph": "ok"}}
-    mongo = MagicMock()
-    mongo.available = True
-    mongo.get_node_doc.return_value = None
-    mongo.get_source.return_value = None
-    chroma = MagicMock()
-    chroma.available = True
-    chroma.get_by_id.return_value = None
-    mongo.has_pack_rows.return_value = chroma.has_pack_rows.return_value = False
+    docs = MagicMock()
+    docs.available = True
+    docs.get_node_doc.return_value = None
+    docs.get_source.return_value = None
+    vector = MagicMock()
+    vector.available = True
+    vector.get_by_id.return_value = None
+    docs.has_pack_rows.return_value = vector.has_pack_rows.return_value = False
     ctx = {
-        "neo4j": graph,
-        "mongo": mongo,
-        "chroma": chroma,
+        "graph": graph,
+        "docs": docs,
+        "vector": vector,
         "sql": MagicMock(),
         "builder": builder,
         "hybrid": MagicMock(),
@@ -161,7 +161,7 @@ def test_same_node_id_different_type_foreign_pack_rejected(graph):
 
 def test_doc_nodes_slot_only_foreign_rejected(graph):
     ctx = _ctx(graph)
-    ctx["mongo"].get_node_doc.return_value = {"properties": {"pack_id": "other-pack"}}
+    ctx["docs"].get_node_doc.return_value = {"properties": {"pack_id": "other-pack"}}
 
     with patch("opencrab.mcp.tools._get_context", return_value=ctx):
         result = _ingest_into_pack(
@@ -183,7 +183,7 @@ def test_doc_nodes_slot_only_foreign_rejected(graph):
 
 def test_vector_slot_only_foreign_rejected(graph):
     ctx = _ctx(graph)
-    ctx["chroma"].get_by_id.return_value = {"metadata": {"pack_id": "other-pack"}}
+    ctx["vector"].get_by_id.return_value = {"metadata": {"pack_id": "other-pack"}}
 
     with patch("opencrab.mcp.tools._get_context", return_value=ctx):
         result = _ingest_into_pack(
@@ -311,7 +311,7 @@ def test_foreign_evidence_textunit_rejected(graph):
 
 def test_legacy_text_path_foreign_source_rejected(graph):
     ctx = _ctx(graph)
-    ctx["mongo"].get_source.return_value = {"metadata": {"pack_id": "other-pack"}}
+    ctx["docs"].get_source.return_value = {"metadata": {"pack_id": "other-pack"}}
 
     with patch("opencrab.mcp.tools._get_context", return_value=ctx):
         result = _ingest_into_pack(
@@ -323,7 +323,7 @@ def test_legacy_text_path_foreign_source_rejected(graph):
         "victim-src: source identity is already attributed to a different pack"
     ]
     ctx["hybrid"].ingest.assert_not_called()
-    ctx["mongo"].upsert_source.assert_not_called()
+    ctx["docs"].upsert_source.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -354,7 +354,7 @@ def test_probe_method_missing_fails_closed(graph):
 
 def test_probe_exception_fails_closed(graph):
     ctx = _ctx(graph)
-    ctx["mongo"].get_node_doc.side_effect = RuntimeError("mongo down")
+    ctx["docs"].get_node_doc.side_effect = RuntimeError("mongo down")
 
     with patch("opencrab.mcp.tools._get_context", return_value=ctx):
         result = _ingest_into_pack(
@@ -370,7 +370,7 @@ def test_probe_exception_fails_closed(graph):
 
 def test_probe_non_dict_return_fails_closed(graph):
     ctx = _ctx(graph)
-    ctx["mongo"].get_node_doc.return_value = "not-a-dict"
+    ctx["docs"].get_node_doc.return_value = "not-a-dict"
 
     with patch("opencrab.mcp.tools._get_context", return_value=ctx):
         result = _ingest_into_pack(
@@ -392,10 +392,10 @@ def test_probe_non_dict_return_fails_closed(graph):
 
 def test_unavailable_store_probe_is_skipped(graph):
     ctx = _ctx(graph)
-    ctx["mongo"].available = False
+    ctx["docs"].available = False
     # If this were probed despite being unavailable, it would fail-closed
     # (an exception) -- proving it is instead skipped entirely.
-    ctx["mongo"].get_node_doc.side_effect = RuntimeError("would fail-close if probed")
+    ctx["docs"].get_node_doc.side_effect = RuntimeError("would fail-close if probed")
 
     with patch("opencrab.mcp.tools._get_context", return_value=ctx):
         result = _ingest_into_pack(
@@ -423,9 +423,9 @@ def test_pack_create_graph_unavailable_blocks_before_registry_row(tmp_path):
     unavailable_graph.available = False
     builder = MagicMock()
     ctx = {
-        "neo4j": unavailable_graph,
-        "mongo": MagicMock(),
-        "chroma": MagicMock(),
+        "graph": unavailable_graph,
+        "docs": MagicMock(),
+        "vector": MagicMock(),
         "sql": sql,
         "builder": builder,
         "hybrid": MagicMock(),
@@ -487,8 +487,8 @@ def test_invalid_node_type_rejected_before_any_probe():
 
     graph.get_node.assert_not_called()
     graph.get_node_by_id.assert_not_called()
-    ctx["mongo"].get_node_doc.assert_not_called()
-    ctx["chroma"].get_by_id.assert_not_called()
+    ctx["docs"].get_node_doc.assert_not_called()
+    ctx["vector"].get_by_id.assert_not_called()
     ctx["builder"].add_node.assert_not_called()
     assert result["added_nodes"] == 0
     assert len(result["node_errors"]) == 1

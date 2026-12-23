@@ -155,7 +155,7 @@ def test_missing_pack_is_the_same_error_as_a_foreign_private_one(builder):
 
 
 def test_refusal_writes_nothing(builder):
-    graph = builder._neo4j
+    graph = builder._graph
     with pytest.raises(PackNotFoundError):
         _add(builder, principal=BOB, pack_id="pack-a", node_id="ghost")
     assert graph.get_nodes_by_id("ghost") == []
@@ -191,14 +191,14 @@ def test_an_edge_may_not_straddle_two_packs(builder, sql):
     _add(builder, node_id="b", pack_id="pack-b")
     with pytest.raises(ValueError, match="already attributed"), principal_scope(ALICE):
         builder.add_edge("resource", "a", "cites", "resource", "b", pack_id="pack-a")
-    assert builder._neo4j.edges == [], "refused, so nothing may have been written"
+    assert builder._graph.edges == [], "refused, so nothing may have been written"
 
 
 def test_an_unattributed_endpoint_is_allowed(builder):
     """Legacy nodes carry no pack_id and the seed scripts still make them;
     refusing those would block edges over data not yet migrated."""
     _add(builder, node_id="a")
-    builder._neo4j.nodes[("Document", "legacy")] = {"title": "t", "space": "resource"}
+    builder._graph.nodes[("Document", "legacy")] = {"title": "t", "space": "resource"}
     with principal_scope(ALICE):
         out = builder.add_edge(
             "resource", "a", "cites", "resource", "legacy", pack_id="pack-a"
@@ -237,7 +237,7 @@ def test_edge_is_stamped_with_its_pack(builder):
     with principal_scope(ALICE):
         out = builder.add_edge("resource", "a", "cites", "resource", "b", pack_id="pack-a")
     assert out["stores"]["graph"] == "ok"
-    assert builder._neo4j.edges[-1]["pack_id"] == "pack-a"
+    assert builder._graph.edges[-1]["pack_id"] == "pack-a"
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +274,7 @@ def test_edge_slot_probe_uses_resolved_types_not_spaces(builder, sql):
     only thing standing.
     """
     create_pack(sql, ALICE.user_id, "pack-b")
-    graph = builder._neo4j
+    graph = builder._graph
     graph.nodes[("Document", "x")] = {"title": "t", "space": "resource"}
     graph.nodes[("Document", "y")] = {"title": "t", "space": "resource"}
     graph.existing_edge = {"pack_id": "pack-b"}
@@ -295,7 +295,7 @@ def test_endpoint_check_uses_the_resolved_row_not_any_same_id_row(builder, sql):
     though a pack-a row with that id exists.
     """
     create_pack(sql, ALICE.user_id, "pack-b")
-    graph = builder._neo4j
+    graph = builder._graph
     _add(builder, node_id="anchor")
     # Insertion order decides what the unordered lookup returns; put the
     # FOREIGN row first so the resolved endpoint is pack-b's.

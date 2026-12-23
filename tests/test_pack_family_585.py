@@ -368,7 +368,7 @@ class TestMcpInvalidFamily:
         billing = MagicMock()
         sql = MagicMock()
         ctx = {
-            "neo4j": MagicMock(), "chroma": MagicMock(), "mongo": MagicMock(), "sql": sql,
+            "graph": MagicMock(), "vector": MagicMock(), "docs": MagicMock(), "sql": sql,
             "builder": MagicMock(), "rebac": MagicMock(), "impact": MagicMock(),
             "hybrid": hybrid, "billing": billing,
         }
@@ -452,8 +452,8 @@ class TestCliFamilyQuery:
     @pytest.fixture
     def cli_world(self, tmp_path, monkeypatch):
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-        monkeypatch.setenv("STORAGE_MODE", "local")
-        monkeypatch.setenv("OPENCRAB_STORAGE_MODE", "local")
+        monkeypatch.setenv("STORAGE_MODE", "sqlite")
+        monkeypatch.setenv("OPENCRAB_STORAGE_MODE", "sqlite")
         monkeypatch.setenv("OPENCRAB_BM25_DEBOUNCE", "0")
         from opencrab.auth import bootstrap_local_user
         from opencrab.config import get_settings

@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -636,11 +637,21 @@ def status() -> None:
     """Check connectivity to all configured data stores."""
     from opencrab.config import get_settings
     from opencrab.observability.url_text import redacted_url
+    from opencrab.stores._legacy_data import UnmigratedDataError
+    from opencrab.stores.factory import refuse_unmigrated_setup
 
     cfg = get_settings()
-    mode_label = "[bold cyan]LOCAL MODE[/bold cyan]"
-    storage_loc = cfg.local_data_dir
-    console.print(f"\n{mode_label} - storage at: {storage_loc}\n")
+    try:
+        # 저장소를 열면 빈 파일이 생긴다. 옮기지 않은 옛 데이터가 있으면 열기 전에 이유를 보이고 끝낸다(#773).
+        refuse_unmigrated_setup(cfg)
+    except UnmigratedDataError as exc:
+        err_console.print(f"[red]{escape(str(exc))}[/red]")
+        raise SystemExit(1) from exc
+    except Exception:  # noqa: BLE001, S110 - 연결 실패는 아래 표가 UNAVAILABLE로 보인다.
+        pass
+    pg_url = redacted_url(cfg.postgres_url)
+    console.print(f"\n[bold cyan]STORAGE_MODE={cfg.storage_mode}[/bold cyan] - "
+                  f"storage at: {escape(cfg.local_data_dir if cfg.is_local else pg_url)}\n")
 
     # Use _optional_store for vector/docs so a single optional-store
     # construction failure (e.g., embedding backend mismatch) does not hide
@@ -650,16 +661,21 @@ def status() -> None:
     vector = _optional_store(cfg, "vector")
     docs = _optional_store(cfg, "doc")
 
-    if cfg.vector_backend_resolved == "sqlite-vec":
-        vector_label, vector_path = "Vector (sqlite-vec)", cfg.local_data_dir + "/" + cfg.vector_db_file
-    else:
-        vector_label, vector_path = "Vector (pgvector)", redacted_url(cfg.postgres_url)
+    engine = "SQLite" if cfg.is_local else "PostgreSQL"
 
+    def location(file_name: str, sqlite: bool = cfg.is_local) -> str:
+        # 경로와 URL의 대괄호는 서식이 아니다. 감싸지 않으면 "[redacted URL]"이 빈칸이 된다.
+        if not sqlite:
+            return escape(pg_url)
+        # VECTOR_DB_FILE은 절대 경로일 수 있으므로 저장소 팩토리와 같은 규칙으로 잇는다.
+        return escape(cfg.single_sqlite_file or os.path.join(cfg.local_data_dir, file_name))
+
+    vector_backend = cfg.vector_backend_resolved
     store_rows: list[tuple[str, str, Any]] = [
-        ("Graph (SQLite)",    cfg.local_data_dir + "/graph.db",    graph),
-        (vector_label,        vector_path,                         vector),
-        ("Docs (JSON files)", cfg.local_data_dir + "/docs",        docs),
-        ("SQL (SQLite)",      cfg.local_data_dir + "/opencrab.db", sql),
+        (f"Graph ({engine})", location("graph.db"), graph),
+        (f"Vector ({vector_backend})", location(cfg.vector_db_file, vector_backend == "sqlite-vec"), vector),
+        (f"Docs ({engine})", location("doc_store.db"), docs),
+        (f"SQL ({engine})", location("opencrab.db"), sql),
     ]
 
     table = Table(title="OpenCrab Store Status", show_header=True, header_style="bold cyan")
@@ -679,7 +695,7 @@ def status() -> None:
         table.add_row(name, url, status_text)
 
     # issue #105 codex follow-up: billing_events now lives in its own file
-    # in local mode (make_billing_sql_store) and can fail independently
+    # in sqlite mode (make_billing_sql_store) and can fail independently
     # of `sql` -- a corrupt billing.db or a permission problem specific to
     # that one file. BillingHooks swallows a failed table-creation into a
     # WARNING log only (see its `tables_ready` attribute), so without this
@@ -705,7 +721,7 @@ def status() -> None:
                 billing_status = "[green]OK[/green]" if ok else "[yellow]CONNECTED (ping failed)[/yellow]"
             except Exception:
                 billing_status = "[yellow]CONNECTED[/yellow]"
-        table.add_row("Billing (SQLite)", cfg.local_data_dir + "/billing.db", billing_status)
+        table.add_row("Billing (SQLite)", escape(os.path.join(cfg.local_data_dir, "billing.db")), billing_status)
 
     console.print(table)
 
@@ -782,8 +798,8 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
 
     cfg = get_settings()
     stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
-    chroma, neo4j, mongo = stores.vector, stores.graph, stores.doc
-    hybrid = HybridQuery(chroma, neo4j, doc_store=mongo)
+    vector, graph, docs = stores.vector, stores.graph, stores.doc
+    hybrid = HybridQuery(vector, graph, doc_store=docs)
 
     extensions = [e.strip() for e in extension.split(",")]
     files, refused = _discover_source_files(path, recursive, extension, cfg.local_data_dir)
@@ -795,13 +811,13 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
         return
 
     # A refused data directory stops the run here. Later it would be one failure for each file (#947).
-    check_data_dir(stores.sql, neo4j, mongo, chroma)
+    check_data_dir(stores.sql, graph, docs, vector)
     console.print(f"[cyan]Ingesting {len(files)} file(s)...[/cyan]")
     usage_before = PROCESS_USAGE.snapshot()
 
     ok_count = 0
     fail_count = 0
-    builder = OntologyBuilder(neo4j, mongo, stores.sql, vec=chroma)
+    builder = OntologyBuilder(graph, docs, stores.sql, vec=vector)
     started: dict[str, Any] = {}
     for file in files:
         try:
@@ -832,7 +848,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                     target_pack_id = resolve_write_pack(
                         stores.sql, principal, None,
                         admit=lambda new_pack_id: preflight_source_write(
-                            mongo, chroma, neo4j,
+                            docs, vector, graph,
                             text=text, source_id=source_id, metadata=meta,
                             principal=principal, pack_id=new_pack_id,
                         ),
@@ -842,7 +858,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
             # comes before them. A later file must not reach a pack made again in that time.
             _require_same_pack(started, builder, principal, target_pack_id)
             plan = partial(
-                plan_source, docs=mongo, vector=chroma, sql=stores.sql, principal=principal, pack_id=target_pack_id,
+                plan_source, docs=docs, vector=vector, sql=stores.sql, principal=principal, pack_id=target_pack_id,
                 text=text, source_id=source_id, metadata=meta, anchor_builder=builder,
             )
             with principal_scope(principal), prepared_write("cli: ingest", plan, write_lock):
@@ -850,13 +866,13 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                 # #194: ensure anchor for ready packs that have lost it (best-effort)
                 try:
                     ensure_anchor(
-                        stores.sql, builder, neo4j, mongo, chroma, target_pack_id, apply=True
+                        stores.sql, builder, graph, docs, vector, target_pack_id, apply=True
                     )
                 except Exception:
                     pass
                 receipt = write_source(
-                    stores.sql, hybrid, mongo, chroma,
-                    graph=neo4j,
+                    stores.sql, hybrid, docs, vector,
+                    graph=graph,
                     text=text, source_id=source_id,
                     metadata=meta, pack_id=target_pack_id,
                 )
@@ -886,17 +902,17 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                     graph_status = str(receipt["stores"].get("graph") or "")
                     cause = f" ({graph_status})" if graph_status.startswith("error") else ""
                     raise RuntimeError(f"source record failed: {doc_status}{cause}")
-                vector_status = receipt["stores"].get("chromadb")
+                vector_status = receipt["stores"].get("vector")
                 if vector_status and str(vector_status).startswith("error"):
                     console.print(
                         f"  [yellow]vector leg failed for {source_id}: "
                         f"{vector_status}[/yellow]"
                     )
 
-                if mongo.available:
+                if docs.available:
                     # Audit row carries the same actor as the source metadata.
                     try:
-                        mongo.log_event(
+                        docs.log_event(
                             "ingest",
                             subject_id=principal.user_id,
                             details={"source_id": source_id, "pack_id": target_pack_id},
@@ -1273,8 +1289,8 @@ def query(
 
     cfg = get_settings()
     stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
-    chroma, neo4j, docs, sql = stores.vector, stores.graph, stores.doc, stores.sql
-    hybrid = HybridQuery(chroma, neo4j)
+    vector, graph, docs, sql = stores.vector, stores.graph, stores.doc, stores.sql
+    hybrid = HybridQuery(vector, graph)
     if docs.available:
         hybrid._doc_store = docs  # noqa: SLF001 — same wiring tools.py uses
 
@@ -1286,7 +1302,7 @@ def query(
     # deployment problem with an actionable message, so print it and
     # exit 1 rather than showing a traceback.
     try:
-        assert_registry_covers_graph(sql, neo4j)
+        assert_registry_covers_graph(sql, graph)
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")
         raise SystemExit(1) from exc
@@ -1297,7 +1313,7 @@ def query(
         """The answer for one read scope. #826: it can run again, so it prints nothing."""
         # The store object goes in even when it is not available, as in the MCP and REST
         # entries: the shared file test reads it, and a None would drop the version scope.
-        version = vsearch.resolve(graph=neo4j, docs=docs, vec=chroma, sql=sql,
+        version = vsearch.resolve(graph=graph, docs=docs, vec=vector, sql=sql,
                                   full_scope=scope, args=version_args)
         vkw: dict[str, Any] = {"version": version} if version is not None else {}
         selection = resolve_packs(
@@ -1311,7 +1327,7 @@ def query(
             sql=sql,
             principal=principal,
             hybrid=hybrid,
-            graph=neo4j,
+            graph=graph,
             spaces=space_filter,
             pack_family=pack_family,
             **vkw,

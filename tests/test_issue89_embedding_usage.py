@@ -249,7 +249,7 @@ def test_counts_from_many_threads_are_complete(usage):
 @pytest.fixture
 def secret(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     get_settings.cache_clear()
     sql = SQLStore(f"sqlite:///{tmp_path}/opencrab.db")
     _user_id, token = bootstrap_local_user(sql)

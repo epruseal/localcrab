@@ -84,8 +84,8 @@ class AccessDecision:
 class ReBACEngine:
     """Relationship-based access control engine."""
 
-    def __init__(self, neo4j: GraphStoreExtended, sql: SQLStore) -> None:
-        self._neo4j = neo4j
+    def __init__(self, graph: GraphStoreExtended, sql: SQLStore) -> None:
+        self._graph = graph
         self._sql = sql
 
     def check(
@@ -207,7 +207,7 @@ class ReBACEngine:
             )
 
         # 2. Graph traversal check
-        if self._neo4j.available:
+        if self._graph.available:
             decision = self._graph_check(subject_id, permission, resource_id)
             if decision is not None:
                 return decision
@@ -238,7 +238,7 @@ class ReBACEngine:
 
         # Direct check — find_neighbors() is implemented by all store backends
         try:
-            neighbors = self._neo4j.find_neighbors(
+            neighbors = self._graph.find_neighbors(
                 subject_id, direction="out", depth=1, limit=200
             )
             for nb in neighbors:
@@ -258,7 +258,7 @@ class ReBACEngine:
 
         # Transitive check: subject → (member_of|manages) → group → permission → resource
         try:
-            group_neighbors = self._neo4j.find_neighbors(
+            group_neighbors = self._graph.find_neighbors(
                 subject_id, direction="out", depth=1, limit=100
             )
             for gnb in group_neighbors:
@@ -267,7 +267,7 @@ class ReBACEngine:
                 group_id = gnb.get("properties", {}).get("id")
                 if not group_id:
                     continue
-                resource_neighbors = self._neo4j.find_neighbors(
+                resource_neighbors = self._graph.find_neighbors(
                     group_id, direction="out", depth=1, limit=100
                 )
                 for rnb in resource_neighbors:

@@ -38,8 +38,8 @@ from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 @pytest.fixture(autouse=True)
 def _memory_bm25_path(monkeypatch):
     """#541: these tests pin the memory BM25 path (cold build, fingerprint,
-    window, rebuild worker). The path still serves PostgreSQL, MongoDB and a
-    SQLite index in backfill, so the tests keep it by the kill switch."""
+    window, rebuild worker). The path still serves PostgreSQL and a SQLite
+    index in backfill, so the tests keep it by the kill switch."""
     monkeypatch.setenv("OPENCRAB_BM25_DB_INDEX", "0")
 
 
@@ -69,11 +69,11 @@ def _node(node_id: str, *, pack_id: str | None = "A", text: str = "alpha beta",
 
 
 def _hybrid(doc_store, debounce: float = 0.0) -> HybridQuery:
-    chroma = MagicMock()
-    chroma.available = False
-    neo4j = MagicMock()
-    neo4j.available = False
-    hybrid = HybridQuery(chroma, neo4j)
+    vector = MagicMock()
+    vector.available = False
+    graph = MagicMock()
+    graph.available = False
+    hybrid = HybridQuery(vector, graph)
     hybrid._doc_store = doc_store
     hybrid._bm25_debounce = debounce
     return hybrid

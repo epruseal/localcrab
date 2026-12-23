@@ -64,8 +64,8 @@ class Env:
         self.ctx = ctx
         self.builder = builder
         self.pack_id = pack_id
-        self.graph = ctx["neo4j"]
-        self.docs = ctx["mongo"]
+        self.graph = ctx["graph"]
+        self.docs = ctx["docs"]
 
     def call(self, era, name, arguments):
         params = {"name": name, "arguments": {**arguments, "pack_id": self.pack_id}}
@@ -100,7 +100,7 @@ def _build_env(monkeypatch, tmp_path, *, shared=None):
     billing = MagicMock()
     billing.on_node_write.return_value = {"ok": True}
     billing.on_edge_write.return_value = {"ok": True}
-    ctx = {"neo4j": graph, "mongo": docs, "sql": sql, "builder": builder,
+    ctx = {"graph": graph, "docs": docs, "sql": sql, "builder": builder,
            "hybrid": MagicMock(), "billing": billing}
     with patch("opencrab.mcp.server.get_settings") as cfg:
         cfg.return_value = MagicMock(
@@ -112,7 +112,7 @@ def _build_env(monkeypatch, tmp_path, *, shared=None):
 
 
 def _close(env):
-    for key in ("neo4j", "mongo", "sql"):
+    for key in ("graph", "docs", "sql"):
         env.ctx[key].close()
 
 
@@ -239,7 +239,7 @@ class TestGraphFailureIsAnError:
     def test_graph_unavailable(self, env, era, tool, arguments, method):  # noqa: ARG002
         graph = MagicMock(wraps=env.graph)
         graph.available = False
-        env.builder._neo4j = graph
+        env.builder._graph = graph
         body = _assert_failure(env.call(era, tool, arguments))
         assert body["stores"]["graph"] == "unavailable"
         # The cache is invalidated on a failure too: a commit can have landed.

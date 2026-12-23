@@ -57,7 +57,7 @@ def env(tmp_path, tmp_path_factory, monkeypatch):
 
     trust_pytest_basetemp(tmp_path_factory.getbasetemp())
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     from opencrab.config import get_settings
 
     get_settings.cache_clear()

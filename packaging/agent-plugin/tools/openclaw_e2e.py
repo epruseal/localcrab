@@ -589,7 +589,7 @@ def check_persisted(real_bin: str, plugin_data: str | os.PathLike, node_id: str,
     env = {
         "PATH": "/usr/bin:/bin",
         "HOME": plugin_data,
-        "STORAGE_MODE": "local",
+        "STORAGE_MODE": "sqlite",
         "LOCAL_DATA_DIR": plugin_data,
         "LOCALCRAB_ENV_FILE": os.path.join(plugin_data, "localcrab.env"),
         "OPENCRAB_BOOTSTRAP_ON_EMPTY": "1",

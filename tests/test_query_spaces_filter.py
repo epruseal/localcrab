@@ -142,7 +142,7 @@ def test_graph_expand_accepts_and_forwards_spaces():
 
     hq._graph_expand(["anchor"], depth=1, limit=10, pack_ids=["p1"], spaces=["A"])
 
-    assert hq._neo4j.received_spaces == [["A"]]
+    assert hq._graph.received_spaces == [["A"]]
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +365,7 @@ def test_ingest_into_pack_legacy_path_tags_space_and_filter_finds_it(tmp_path):
     and an unavailable graph makes it write NOTHING at all (graph is the
     system of record -- see tests/test_issue74_ingest_graph_parity.py's
     test_graph_unavailable_writes_nothing_at_all). This test is about the
-    doc_sources space tag, not the graph leg, so "neo4j" must be a real,
+    doc_sources space tag, not the graph leg, so "graph" must be a real,
     AVAILABLE local graph store -- ``MagicMock(available=False)`` would make
     the whole ingest a silent no-op and the FTS assertion below would fail
     for the wrong reason (nothing was ever written), not the one this test
@@ -378,9 +378,9 @@ def test_ingest_into_pack_legacy_path_tags_space_and_filter_finds_it(tmp_path):
 
     graph = LocalGraphStore(db_path=str(tmp_path / "graph.db"))
     ctx = {
-        "neo4j": graph,
-        "chroma": MagicMock(available=False),
-        "mongo": doc,
+        "graph": graph,
+        "vector": MagicMock(available=False),
+        "docs": doc,
         "sql": _registry_owning_pack_a(tmp_path),
         "builder": MagicMock(),
         "rebac": MagicMock(),
@@ -425,9 +425,9 @@ def test_ingest_into_pack_legacy_path_respects_caller_supplied_space(tmp_path):
 
     graph = LocalGraphStore(db_path=str(tmp_path / "graph.db"))
     ctx = {
-        "neo4j": graph,
-        "chroma": MagicMock(available=False),
-        "mongo": doc,
+        "graph": graph,
+        "vector": MagicMock(available=False),
+        "docs": doc,
         "sql": _registry_owning_pack_a(tmp_path),
         "builder": MagicMock(),
         "rebac": MagicMock(),

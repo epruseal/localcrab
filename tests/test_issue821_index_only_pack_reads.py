@@ -366,7 +366,7 @@ def test_content_pack_list_same_with_number_and_string_collision(monkeypatch, tm
         ]
         principal = Principal(user_id="u1", is_local=True, disabled=False)
         with (
-            patch("opencrab.mcp.tools._get_context", return_value={"neo4j": graph, "sql": object()}),
+            patch("opencrab.mcp.tools._get_context", return_value={"graph": graph, "sql": object()}),
             patch("opencrab.ontology.pack_registry.load_pack_registry", return_value=[]),
             patch("opencrab.pack.ownership.list_packs_for", return_value=registry),
             principal_scope(principal),

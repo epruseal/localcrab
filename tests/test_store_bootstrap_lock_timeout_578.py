@@ -322,7 +322,7 @@ def real_context(tmp_path, monkeypatch):
     import opencrab.mcp.tools as tools_mod
 
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.setenv("VECTOR_BACKEND", "sqlite-vec")
     monkeypatch.setenv("EMBEDDING_BACKEND", "openai")
     monkeypatch.setenv("WRITE_LOCK_TIMEOUT", _SHORT_TIMEOUT)
@@ -342,7 +342,7 @@ def real_context(tmp_path, monkeypatch):
         get_settings.cache_clear()
 
 
-_CONTEXT_STORES = ("neo4j", "chroma", "mongo", "sql")
+_CONTEXT_STORES = ("graph", "vector", "docs", "sql")
 
 
 def test_degraded_context_is_not_published_and_recovers_without_restart(real_context, tmp_path):

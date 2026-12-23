@@ -157,8 +157,8 @@ def build_stack(tmp_path: Any, pack: str) -> dict[str, Any]:
     hybrid = HybridQuery(vec, graph)
     hybrid._doc_store = docs
     ctx = _stub_context(hybrid, sql=sql)
-    ctx["neo4j"] = graph
-    ctx["mongo"] = docs
+    ctx["graph"] = graph
+    ctx["docs"] = docs
     return {
         "vec": vec, "docs": docs, "graph": graph, "sql": sql, "hybrid": hybrid,
         "ctx": ctx,

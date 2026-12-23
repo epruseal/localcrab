@@ -100,9 +100,9 @@ class Env:
         billing = MagicMock()
         billing.on_ingest.return_value = {"ok": True}
         # write_source refuses a hybrid that has other stores than the context.
-        hybrid = MagicMock(_chroma=None, _doc_store=self.docs)
-        hybrid.ingest.return_value = {"stores": {"chromadb": "ok"}, "vector_id": "v"}
-        self.ctx = {"neo4j": self.graph, "mongo": self.docs, "sql": self.sql, "chroma": None,
+        hybrid = MagicMock(_vector=None, _doc_store=self.docs)
+        hybrid.ingest.return_value = {"stores": {"vector": "ok"}, "vector_id": "v"}
+        self.ctx = {"graph": self.graph, "docs": self.docs, "sql": self.sql, "vector": None,
                     "builder": self.builder, "hybrid": hybrid, "billing": billing}
 
     def close(self) -> None:
@@ -860,7 +860,7 @@ class TestPartialContentIsAToolFailure:
                 return False
 
             monkeypatch.setattr(env.docs, "has_pack_rows", last_answer)
-        env.ctx["hybrid"].ingest.return_value = {"stores": {"chromadb": status}, "vector_id": None}
+        env.ctx["hybrid"].ingest.return_value = {"stores": {"vector": status}, "vector_id": None}
         result = self._rpc(env, era, arguments)
         body = json.loads(result["content"][0]["text"])
         assert result["isError"] is True, body
@@ -976,7 +976,7 @@ def _dispatch(env, tool: str, arguments: dict, die_at: str | None = None) -> dic
     builder.add_node = add_node
     billing = MagicMock()
     billing.on_ingest.return_value = {"ok": True}
-    ctx = {"neo4j": env.graph, "mongo": env.docs, "sql": env.sql, "chroma": env.vec,
+    ctx = {"graph": env.graph, "docs": env.docs, "sql": env.sql, "vector": env.vec,
            "builder": builder, "hybrid": MagicMock(), "billing": billing}
     with patch("opencrab.mcp.tools._get_context", return_value=ctx), principal_scope(env.principal):
         return tools.dispatch_tool(tool, arguments)

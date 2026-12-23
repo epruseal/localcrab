@@ -60,11 +60,11 @@ def _node(node_id: str, text: str = "alpha beta", updated_at: str | None = None)
 
 
 def _inert_hybrid() -> HybridQuery:
-    chroma = MagicMock()
-    chroma.available = False
-    neo4j = MagicMock()
-    neo4j.available = False
-    return HybridQuery(chroma, neo4j)
+    vector = MagicMock()
+    vector.available = False
+    graph = MagicMock()
+    graph.available = False
+    return HybridQuery(vector, graph)
 
 
 def _hybrid_with_doc_store(doc_store) -> HybridQuery:
@@ -314,17 +314,17 @@ class TestVectorSearchDoubleFailure:
     def test_both_primary_and_fallback_raise_returns_empty(self) -> None:
         """Server-side where AND the wider post-filter fallback both raise ->
         caught by the outer except, degrades to an empty result (not a crash)."""
-        chroma = MagicMock()
-        chroma.available = True
-        chroma.query = MagicMock(side_effect=RuntimeError("boom"))
-        neo4j = MagicMock()
-        neo4j.available = False
-        hybrid = HybridQuery(chroma, neo4j)
+        vector = MagicMock()
+        vector.available = True
+        vector.query = MagicMock(side_effect=RuntimeError("boom"))
+        graph = MagicMock()
+        graph.available = False
+        hybrid = HybridQuery(vector, graph)
         results = hybrid._vector_search(
             "x", spaces=None, limit=5, pack_ids=["pack-a"], include_unpackaged=False
         )
         assert results == []
-        assert chroma.query.call_count == 2
+        assert vector.query.call_count == 2
 
     def test_fallback_drops_orphan_hits_when_include_unpackaged_false(self) -> None:
         """Fallback path always sets an effective_pack_filter (regardless of
@@ -345,10 +345,10 @@ class TestVectorSearchDoubleFailure:
                 raise RuntimeError("simulated where rejection")
             return [orphan, matching]
 
-        chroma = MagicMock()
-        chroma.available = True
-        chroma.query = MagicMock(side_effect=fake_query)
-        hybrid = HybridQuery(chroma, MagicMock(available=False))
+        vector = MagicMock()
+        vector.available = True
+        vector.query = MagicMock(side_effect=fake_query)
+        hybrid = HybridQuery(vector, MagicMock(available=False))
         results = hybrid._vector_search(
             "x", spaces=None, limit=5, pack_ids=["pack-a"], include_unpackaged=False
         )
@@ -361,10 +361,10 @@ class TestVectorSearchDoubleFailure:
 
 
 class TestKeywordSearchUnavailable:
-    def test_neo4j_unavailable_returns_empty(self) -> None:
-        neo4j = MagicMock()
-        neo4j.available = False
-        hybrid = HybridQuery(MagicMock(available=False), neo4j)
+    def test_graph_unavailable_returns_empty(self) -> None:
+        graph = MagicMock()
+        graph.available = False
+        hybrid = HybridQuery(MagicMock(available=False), graph)
         assert hybrid.keyword_search("x", pack_ids=["pack-a"]) == []
 
 
@@ -496,24 +496,24 @@ class TestPolicyFilter:
 
 
 class TestGraphExpand:
-    def test_neo4j_unavailable_returns_empty(self) -> None:
+    def test_graph_unavailable_returns_empty(self) -> None:
         hybrid = _inert_hybrid()
         assert hybrid._graph_expand(["a"], depth=1, limit=10, pack_ids=["pack-a"]) == []
 
     def test_pack_ids_forwarded_only_when_active(self) -> None:
-        neo4j = MagicMock()
-        neo4j.available = True
-        neo4j.find_neighbors = MagicMock(return_value=[])
-        hybrid = HybridQuery(MagicMock(available=False), neo4j)
+        graph = MagicMock()
+        graph.available = True
+        graph.find_neighbors = MagicMock(return_value=[])
+        hybrid = HybridQuery(MagicMock(available=False), graph)
 
         hybrid._graph_expand(
             ["anchor1"], depth=1, limit=10, pack_ids=["packA"], include_unpackaged=True
         )
-        kwargs = neo4j.find_neighbors.call_args.kwargs
+        kwargs = graph.find_neighbors.call_args.kwargs
         assert kwargs["pack_ids"] == ["packA"]
         assert kwargs["include_unpackaged"] is True
 
-        neo4j.find_neighbors.reset_mock()
+        graph.find_neighbors.reset_mock()
         # #147: pack_ids is required and an empty/falsy scope now means
         # "nothing is readable" -- _graph_expand answers that itself with []
         # BEFORE ever calling find_neighbors (opencrab/ontology/query.py's
@@ -523,7 +523,7 @@ class TestGraphExpand:
         # when pack_ids is inactive, not that it's called without the kwarg.
         result = hybrid._graph_expand(["anchor1"], depth=1, limit=10, pack_ids=None)
         assert result == []
-        neo4j.find_neighbors.assert_not_called()
+        graph.find_neighbors.assert_not_called()
 
     def test_exception_for_one_anchor_does_not_abort_others(self) -> None:
         def side_effect(node_id, **kwargs):
@@ -538,18 +538,18 @@ class TestGraphExpand:
                 }
             ]
 
-        neo4j = MagicMock()
-        neo4j.available = True
-        neo4j.find_neighbors = MagicMock(side_effect=side_effect)
-        hybrid = HybridQuery(MagicMock(available=False), neo4j)
+        graph = MagicMock()
+        graph.available = True
+        graph.find_neighbors = MagicMock(side_effect=side_effect)
+        hybrid = HybridQuery(MagicMock(available=False), graph)
         results = hybrid._graph_expand(["bad", "good"], depth=1, limit=10, pack_ids=["pack-a"])
         assert len(results) == 1
         assert results[0].node_id == "good_n"
 
     def test_store_edge_endpoints_are_carried_into_graph_context(self) -> None:
-        neo4j = MagicMock()
-        neo4j.available = True
-        neo4j.find_neighbors = MagicMock(return_value=[{
+        graph = MagicMock()
+        graph.available = True
+        graph.find_neighbors = MagicMock(return_value=[{
             "properties": {"id": "n2"},
             "relation_type": "contains",
             "labels": ["X"],
@@ -557,22 +557,22 @@ class TestGraphExpand:
             "from_id": "n1",
             "to_id": "n2",
         }])
-        hybrid = HybridQuery(MagicMock(available=False), neo4j)
+        hybrid = HybridQuery(MagicMock(available=False), graph)
         ctx = hybrid._graph_expand(["anchor"], depth=2, limit=10, pack_ids=["pack-a"])[0].graph_context
         assert ctx["edge_endpoints"] == {"from_id": "n1", "to_id": "n2"}
         # anchor_id는 그대로 유지되어야 한다(호환), 다만 edge source가 아니다.
         assert ctx["anchor_id"] == "anchor"
 
     def test_missing_store_endpoints_leave_no_edge_endpoints_key(self) -> None:
-        neo4j = MagicMock()
-        neo4j.available = True
-        neo4j.find_neighbors = MagicMock(return_value=[{
+        graph = MagicMock()
+        graph.available = True
+        graph.find_neighbors = MagicMock(return_value=[{
             "properties": {"id": "n2"},
             "relation_type": "contains",
             "labels": ["X"],
             "depth": 1,
         }])
-        hybrid = HybridQuery(MagicMock(available=False), neo4j)
+        hybrid = HybridQuery(MagicMock(available=False), graph)
         ctx = hybrid._graph_expand(["anchor"], depth=1, limit=10, pack_ids=["pack-a"])[0].graph_context
         assert "edge_endpoints" not in ctx
 
@@ -600,21 +600,21 @@ class TestRerankerIgnoresEdgeEndpoints:
 
 
 class TestIngest:
-    def test_chroma_unavailable_short_circuits(self) -> None:
-        chroma = MagicMock()
-        chroma.available = False
-        hybrid = HybridQuery(chroma, MagicMock(available=False))
+    def test_vector_unavailable_short_circuits(self) -> None:
+        vector = MagicMock()
+        vector.available = False
+        hybrid = HybridQuery(vector, MagicMock(available=False))
         result = hybrid.ingest("text", "src1")
-        assert result["stores"]["chromadb"] == "unavailable"
+        assert result["stores"]["vector"] == "unavailable"
         assert "vector_id" not in result
 
     def test_upsert_exception_reported_gracefully(self) -> None:
-        chroma = MagicMock()
-        chroma.available = True
-        chroma.upsert_texts = MagicMock(side_effect=RuntimeError("boom"))
-        hybrid = HybridQuery(chroma, MagicMock(available=False))
+        vector = MagicMock()
+        vector.available = True
+        vector.upsert_texts = MagicMock(side_effect=RuntimeError("boom"))
+        hybrid = HybridQuery(vector, MagicMock(available=False))
         result = hybrid.ingest("text", "src1")
-        assert result["stores"]["chromadb"].startswith("error:")
+        assert result["stores"]["vector"].startswith("error:")
 
 
 # ---------------------------------------------------------------------------
@@ -624,15 +624,15 @@ class TestIngest:
 
 class TestQueryOrchestrationBranches:
     def test_flat_merge_without_rerank_sorts_by_score_desc(self) -> None:
-        chroma = MagicMock()
-        chroma.available = True
-        chroma.query = MagicMock(
+        vector = MagicMock()
+        vector.available = True
+        vector.query = MagicMock(
             return_value=[
                 {"id": "v1", "document": "d1", "metadata": {"node_id": "n1"}, "distance": 0.8},
                 {"id": "v2", "document": "d2", "metadata": {"node_id": "n2"}, "distance": 0.1},
             ]
         )
-        hybrid = HybridQuery(chroma, MagicMock(available=False))
+        hybrid = HybridQuery(vector, MagicMock(available=False))
         results = hybrid.query(
             "q", pack_ids=["pack-a"], use_rerank=False, use_bm25=False, use_fts=False
         )
@@ -652,9 +652,9 @@ class TestQueryOrchestrationBranches:
     # gets backfilled into metadata") is no longer true; the new contract is
     # that an unresolvable pack_id is left absent, never guessed.
     def test_pack_id_stays_absent_when_not_in_metadata_no_path_inference(self) -> None:
-        chroma = MagicMock()
-        chroma.available = True
-        chroma.query = MagicMock(
+        vector = MagicMock()
+        vector.available = True
+        vector.query = MagicMock(
             return_value=[
                 {
                     "id": "v1",
@@ -664,22 +664,22 @@ class TestQueryOrchestrationBranches:
                 }
             ]
         )
-        hybrid = HybridQuery(chroma, MagicMock(available=False))
+        hybrid = HybridQuery(vector, MagicMock(available=False))
         results = hybrid.query(
             "q", pack_ids=["packZ"], use_rerank=False, use_bm25=False, use_fts=False
         )
         assert "pack_id" not in results[0].metadata
 
     def test_subject_id_and_rebac_triggers_policy_filter(self) -> None:
-        chroma = MagicMock()
-        chroma.available = True
-        chroma.query = MagicMock(
+        vector = MagicMock()
+        vector.available = True
+        vector.query = MagicMock(
             return_value=[
                 {"id": "v1", "document": "d1", "metadata": {"node_id": "n1"}, "distance": 0.1},
                 {"id": "v2", "document": "d2", "metadata": {"node_id": "n2"}, "distance": 0.2},
             ]
         )
-        hybrid = HybridQuery(chroma, MagicMock(available=False))
+        hybrid = HybridQuery(vector, MagicMock(available=False))
         hybrid._rebac = MagicMock()
         hybrid._rebac.check = MagicMock(
             side_effect=lambda subject_id, permission, resource_id: SimpleNamespace(

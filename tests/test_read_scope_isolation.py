@@ -145,10 +145,10 @@ def ctx(graph, docs, sql):
     from opencrab.ontology.impact import ImpactEngine
 
     return {
-        "neo4j": graph,
-        "mongo": docs,
+        "graph": graph,
+        "docs": docs,
         "sql": sql,
-        "chroma": MagicMock(available=False),
+        "vector": MagicMock(available=False),
         "builder": MagicMock(),
         "rebac": MagicMock(),
         "impact": ImpactEngine(graph, sql),
@@ -867,7 +867,7 @@ class TestRetrievalPipelineScoping:
         assert "b-secret" not in got
         assert got & {"a-secret", "shared-doc"}
 
-    # _vector_search is NOT here: this fixture's chroma double is
+    # _vector_search is NOT here: this fixture's vector double is
     # unavailable, so that leg returns early for a reason unrelated to the
     # scope. It gets its own test below, with an available double.
     @pytest.mark.parametrize("leg", ["_bm25_search", "_fts_search", "_graph_expand"])
@@ -894,18 +894,18 @@ class TestRetrievalPipelineScoping:
         """
         from opencrab.ontology.query import HybridQuery
 
-        chroma = MagicMock(available=True)
-        chroma.query.return_value = [
+        vector = MagicMock(available=True)
+        vector.query.return_value = [
             {"id": "b-secret", "document": "leak", "distance": 0.1,
              "metadata": {"node_id": "b-secret", "pack_id": PACK_B}},
         ]
-        h = HybridQuery(chroma, graph)
+        h = HybridQuery(vector, graph)
         h._doc_store = docs
 
         assert h._vector_search("q", None, 10, pack_ids=[]) == []
         # And the store was never even asked -- the scope is answered before
         # a where-clause that cannot express "nothing" is ever built.
-        chroma.query.assert_not_called()
+        vector.query.assert_not_called()
 
         # Same double, non-empty scope: hits do flow, so the emptiness above
         # is the scope and not a broken double.

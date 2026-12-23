@@ -80,7 +80,7 @@ def world(env):
 def _ctx(env):
     from unittest.mock import MagicMock
 
-    return {"neo4j": env.graph, "chroma": env.vec, "mongo": env.docs, "sql": env.sql,
+    return {"graph": env.graph, "vector": env.vec, "docs": env.docs, "sql": env.sql,
             "hybrid": MagicMock(), "billing": MagicMock(), "rebac": MagicMock(),
             "impact": ImpactEngine(env.graph, env.sql)}
 

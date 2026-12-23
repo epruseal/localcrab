@@ -140,7 +140,7 @@ def test_source_embedding_preparation_warning_has_no_text(shared_stores, caplog)
     assert receipt["stores"] == {
         "graph": "error: rolled back", "docs": "error: rolled back",
         "sql": "error: rolled back", "documents": "error: rolled back",
-        "chromadb": "error: RuntimeError",
+        "vector": "error: RuntimeError",
     }
     assert _count(path, "SELECT count(*) FROM graph_nodes WHERE node_id='s1'") == 0
     assert _count(path, "SELECT count(*) FROM doc_sources WHERE source_id='s1'") == 0
@@ -179,7 +179,7 @@ def test_source_separate_embedding_failure_warning_has_no_text(separate_stores, 
     finally:
         hybrid.shutdown_bm25()
     _assert_clean(caplog, "opencrab.ontology.query", "Vector write failed: RuntimeError <- OSError")
-    assert receipt["stores"]["chromadb"] == "error: RuntimeError"
+    assert receipt["stores"]["vector"] == "error: RuntimeError"
     assert receipt["stores"]["documents"].startswith("ok")
 
 
@@ -198,7 +198,7 @@ def test_source_separate_vector_ingest_warning_has_no_text(separate_stores, capl
     finally:
         hybrid.shutdown_bm25()
     _assert_clean(caplog, "opencrab.pack.source_writer", "RuntimeError <- OSError")
-    assert receipt["stores"]["chromadb"] == "error: RuntimeError"
+    assert receipt["stores"]["vector"] == "error: RuntimeError"
     assert receipt["stores"]["documents"].startswith("ok")
 
 
@@ -366,7 +366,7 @@ def test_source_receipt_survives_broken_exception(shared_stores, caplog):
     finally:
         hybrid.shutdown_bm25()
     _assert_clean(caplog, "opencrab.pack.source_writer", "Source embedding preparation failed: _BrokenOrigError")
-    assert receipt["stores"]["chromadb"] == "error: _BrokenOrigError"
+    assert receipt["stores"]["vector"] == "error: _BrokenOrigError"
     assert receipt["stores"]["graph"] == "error: rolled back"
     assert _count(path, "SELECT count(*) FROM doc_sources WHERE source_id='s1'") == 0
 

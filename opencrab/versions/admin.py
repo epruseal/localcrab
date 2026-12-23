@@ -76,7 +76,7 @@ class AdminError(Exception):
 
 def single_db_path(settings: Any) -> Path:
     """설정이 가리키는 ``single.db``. 단일 SQLite 배치가 아니면 ``unsupported_backend``다."""
-    if getattr(settings, "storage_mode", None) != "local" or not getattr(settings, "single_sqlite_file", ""):
+    if getattr(settings, "storage_mode", None) != "sqlite" or not getattr(settings, "single_sqlite_file", ""):
         raise AdminError("unsupported_backend", "version admin commands support the single SQLite file only",
                          RC_UNSUPPORTED)
     from opencrab.stores.factory import _single_mode_checks

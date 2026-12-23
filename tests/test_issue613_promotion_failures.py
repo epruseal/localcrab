@@ -198,7 +198,7 @@ class TestMcpApply:
     def test_graph_unavailable(self, env, era):
         graph = MagicMock(wraps=env.graph)
         graph.available = False
-        env.builder._neo4j = graph
+        env.builder._graph = graph
         body = _failed(_apply(env, era, _package([_node("a613")])))
         assert body["summary"]["nodes_written"] == 0
         assert body["errors"][0]["stores"]["graph"] == "unavailable"
@@ -356,7 +356,7 @@ def cli(tmp_path, monkeypatch, capsys):
     data = tmp_path / "data"
     data.mkdir()
     monkeypatch.setenv("LOCAL_DATA_DIR", str(data))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
     get_settings.cache_clear()
     sql = make_sql_store(get_settings())
