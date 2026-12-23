@@ -12,13 +12,13 @@ Billable event types:
   ingest         — pack_create / pack_ingest called
   harness_apply  — harness_promotion_apply called (MCP or CLI, see below)
 
+Each event stores: tenant_id, subject_id, event_type, count, metadata, ts.
+Aggregation queries can sum counts by (tenant_id, event_type, day) for billing.
+
 One promotion is one operation, and its size is the number of saved nodes
 (#115). So ``harness_apply`` does not count edges, unlike one ``edge_write``
 for each ``ontology_add_edge`` call. Its metadata keeps the number of saved
 edges as ``edge_count``. A promotion that saved only edges has ``count`` 0.
-
-Each event stores: tenant_id, subject_id, event_type, count, metadata, ts.
-Aggregation queries can sum counts by (tenant_id, event_type, day) for billing.
 
 Only events for writes that actually landed are billed: `graph` is the
 system of record (opencrab/ontology/builder.py's module docstring), so a

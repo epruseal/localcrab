@@ -209,6 +209,7 @@ def test_query_token_never_reaches_rest_process_logs(rest_process):
 @pytest.mark.parametrize("rest_process", [_DEBUG_RUNNER], indirect=True, ids=["debug"])
 def test_the_authorization_header_of_a_websocket_request_is_not_logged_at_debug(rest_process):
     """#609: the WebSocket handshake of uvicorn wrote every request header at DEBUG."""
+    pytest.importorskip("websockets")  # without it uvicorn makes no handshake and the test proves nothing
     port, secret, read_logs = rest_process
     status = _ws_upgrade(port, "/mcp?marker=ws", header=f"Authorization: Bearer {secret}\r\n")
     assert status.startswith(b"HTTP/1.1 "), status
