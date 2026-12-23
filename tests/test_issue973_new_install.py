@@ -529,6 +529,7 @@ def test_a_vault_is_refused_by_a_root_that_is_not_ready(new) -> None:
     shutil.copytree(new, bad)
     ledger = json.loads((bad / "ledger.json").read_text())
     (bad / "ledger.json").write_text(json.dumps({**ledger, "state": "ready"}))
+    (bad / "write.lock").unlink(missing_ok=True)  # 거부는 이 파일도 만들지 않는다.
     before = snapshot(bad)
     with pytest.raises(RuntimeError, match="single SQLite root"):
         import_vault(new.parent, bad)
