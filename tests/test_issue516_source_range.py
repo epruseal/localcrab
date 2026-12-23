@@ -98,11 +98,11 @@ def test_query_range_row_payload_agree(row, allowed):
     response = _range(reader)
     assert (proof is not None) is allowed
     if allowed:
-        assert proof == {
+        assert proof == ({
             "source_id": "s1",
             "pack_id": PACK,
             "source_digest": strict_utf8_digest(TEXT),
-        }
+        }, row["metadata"])
         assert response["text"] == TEXT
     else:
         assert response == {"error": "full_text_unavailable"}

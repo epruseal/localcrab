@@ -21,6 +21,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from opencrab.common.provenance import Coverage
 from opencrab.pack.gates.chunk_bindings import (
     chunk_binding_violations,
     count_distinct_ids,
@@ -33,7 +34,7 @@ from opencrab.pack.gates.chunk_bindings import (
 from opencrab.pack.gates.relations import count_rows
 from opencrab.pack.jsonl_io import iter_jsonl
 from opencrab.pack.normalize import resolve_node_space_type
-from opencrab.pack.schema import SPACE_DEFAULT_TYPE
+from opencrab.pack.schema import SPACE_DEFAULT_TYPE, absorb_legacy_top_level
 
 NSPACES = ["subject", "community", "policy", "claim", "concept",
            "resource", "evidence", "lever", "outcome"]
@@ -276,6 +277,21 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     if relations:
         line("   관계 요구 미달(감점 없음): " + "; ".join(
             f"{r['node_type']} {r['requires']} {r['unmet']}/{r['nodes']}" for r in relations))
+    coverage = Coverage()
+    for n in object_nodes:
+        if n["space"] == "evidence":
+            readable = isinstance(n.get("properties") or {}, dict)
+            coverage.add("evidence_nodes", absorb_legacy_top_level(n) if readable else {}, n.get("workspace_id"), n.get("id"))
+    for c in chunks:
+        if isinstance(c.get("metadata"), dict):
+            coverage.add("chunks", c["metadata"], c.get("workspace_id"), c.get("id"))
+        else:
+            coverage.add("chunks", {})
+    origin = coverage.report(("evidence_nodes", "chunks"))
+    line("   출처(감점 없음, 정한 자리+옛 이름): " + "; ".join(
+        f"{kind} " + ", ".join(f"{name} {count['stored']}+{count['old_names']}/{part['rows']}"
+                               for name, count in part["fields"].items())
+        for kind, part in origin.items()))
     if gaps:
         line("\n[갭 목록]")
         for g in gaps:
@@ -289,4 +305,5 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
         "gaps": gaps,
         "counts": counts,
         "relations": relations,
+        "provenance": origin,
     }

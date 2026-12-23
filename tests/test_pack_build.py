@@ -481,11 +481,11 @@ class TestEv:
         pack.ev("e2", doc, "2", "b")
         assert [c["metadata"]["evidence_index"] for c in pack.chunks] == [1, 2]
 
-    def test_char_end_is_untrimmed_length(self, pack):
-        """text 는 strip 해서 싣지만 char_end 는 원문 길이다(characterization)."""
+    def test_text_is_trimmed_and_its_own_length_is_not_a_place(self, pack):
+        """청크 자신의 길이를 원본의 자리처럼 적지 않는다(#1092)."""
         doc = pack.resource("d", "문서")
         pack.ev("e1", doc, "라벨", "  ab  ")
-        assert pack.chunks[0]["metadata"]["char_end"] == 6
+        assert not {"char_start", "char_end"} & pack.chunks[0]["metadata"].keys()
         assert pack.chunks[0]["text"] == "ab"
 
     def test_contains_edge_is_an_exact_match_so_no_source_label(self, pack):
@@ -781,9 +781,7 @@ class TestRecordStructureMatchesTheSchema:
 
     def test_chunk_metadata_carries_the_documented_fields(self, built):
         meta = built.chunks[0]["metadata"]
-        assert set(meta) == {"evidence_index", "char_start", "char_end",
-                             "source_package_title", "page"}
-        assert meta["char_start"] == 0
+        assert set(meta) == {"evidence_index", "source_package_title", "page"}
         assert meta["source_package_title"] == built.title
 
     def test_edge_endpoints_are_not_swapped(self, pack):
@@ -1315,7 +1313,8 @@ class TestDefaults:
         "__init__": {"source_type": "reference-public", "out_root": None},
         "node": {"props": None},
         "edge": {"props": None},
-        "ev": {"extra": None, "ntype": "TextEvidence", "node_props": None},
+        "ev": {"extra": None, "ntype": "TextEvidence", "node_props": None,
+               "provenance": None},
         "resource": {"nt": "Document", "props": None},
         "subject": {"nt": "Org", "props": None},
         "concept": {"desc": ""},
