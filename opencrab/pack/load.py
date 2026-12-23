@@ -55,7 +55,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from functools import cache, wraps
+from functools import cache, partial, wraps
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -65,6 +65,7 @@ from opencrab.common.graph_identity import (
     NodeIdentityConflict,
     prepare_node,
 )
+from opencrab.common.ids import time_ordered_id
 from opencrab.common.pack_tags import RETIRED_KEYS, strip_retired_keys
 from opencrab.grammar.manifest import SPACES, space_for_node_type
 from opencrab.grammar.validator import GrammarValidationError, validate_edge
@@ -272,6 +273,28 @@ def _loader_write_unit(shared, sql, principal, pack_name, incarnation, *,
         if pg_uow is not None:
             raise _LoaderWriteAbort(exc) from exc
         raise
+
+
+def _audit_load(docs, principal, pack_name, step) -> Callable[..., None]:
+    """적재 함수 호출의 시작을 감사 기록에 한 줄 남기고, 끝을 남기는 함수를 준다(#1197).
+
+    두 줄은 ``details.load_id``가 같다. 예외나 강제 종료로 끊긴 호출은 시작한 줄만 남는다. 기록하지 못해도 적재의
+    결과를 바꾸지 않고 경고만 남긴다. 호출자가 연 쓰기 단위 안이면 그 단위와 함께 남거나 사라진다.
+    """
+    load_id = time_ordered_id()
+
+    def record(event, **counts):
+        if not getattr(docs, "available", False):
+            return
+        try:
+            docs.log_event(event, subject_id=principal.user_id,
+                           details={"pack_id": pack_name, "step": step, "load_id": load_id, **counts})
+        except Exception as exc:  # noqa: BLE001 -- 감사 행의 실패는 적재의 실패가 아니다(#375)
+            log.warning("적재 감사 기록 유실(%s) step=%s event=%s reason=audit_write_failed error=%s",
+                        pack_name, step, event, db_errors.safe_error_text(exc))
+
+    record("pack_load_start")
+    return partial(record, "pack_load_end")
 
 
 def _other_owner_map(graph, docs, keys, pack_name) -> tuple[dict[str, set[str]], dict[tuple[str, str], str]]:
@@ -3224,8 +3247,10 @@ def load_nodes(
     changed_types: Counter = Counter()
     first_rows = _FirstRows()
 
-    started = _start_incarnation(builder, _require_bound_principal(), pack_name)
+    principal = _require_bound_principal()
+    started = _start_incarnation(builder, principal, pack_name)
     check_data_dir(builder._sql, builder._graph, builder._docs, builder._vec)
+    finished = _audit_load(builder._docs, principal, pack_name, "nodes")
     for row in _iter_input(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
         space, node_type, node_id, props = transform_node(pack_name, row)
         if repeated := first_rows.repeats(node_id, _node_content(space, node_type, node_id, props)):
@@ -3240,7 +3265,7 @@ def load_nodes(
         try:
             res = _node_with_zero_degree(
                 lambda given, key=(space, node_type, node_id): builder.add_node(
-                    *key, properties=given, pack_id=pack_name, origin="server", **started), props)
+                    *key, properties=given, pack_id=pack_name, origin="server", _row_audit=False, **started), props)
             # **영수증을 본다.** `add_node`는 스토어 실패를 예외로 올리지 않고 반환
             # dict에 적는다. `load_write_failures()`가 비어 있을 때만
             # 저장된 것이다. 모르는 상태와 빠진 키도 실패다(#1023).
@@ -3279,6 +3304,7 @@ def load_nodes(
     _print_refused_nodes(pack_name, refused, unchangeable)
     first_rows.report(pack_name, "노드")
     _print_changed_types(pack_name, changed_types)
+    finished(stored=ok, skipped=skip, failed=err)
     return ok, skip, err
 
 
@@ -3800,6 +3826,8 @@ def load_nodes_incremental(
         return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
                                   docs=docs, graph=graph, vec=vec, node_indexes=True)
 
+    finished = _audit_load(docs, principal, pack_name, "nodes")
+
     # 판본 소유 id(#808 계약 10.2절). 이종 공간 정리와 구 타입 행 정리가 건너뛴다.
     version_owned = version_owned_ids(graph, pack_name)["nodes"]
 
@@ -3978,7 +4006,7 @@ def load_nodes_incremental(
                     if not expected_current_digest:
                         raise RuntimeError(f"current node digest unavailable: {node_id}")
             res = builder.add_node(space, node_type, node_id, properties=props,
-                                     pack_id=pack_name, origin="server",
+                                     pack_id=pack_name, origin="server", _row_audit=False,
                                      _vector_hold=VECTOR_OF_SOURCE if shared_source else "",
                                      _expected_current_digest=expected_current_digest,
                                      **({"_expected_pack_incarnation": incarnation, "_loader_write": True} if shared is not None else {}))
@@ -4174,6 +4202,7 @@ def load_nodes_incremental(
     first_rows.report(pack_name, "노드")
     _print_changed_types(pack_name, changed_types)
     err = ingest_err + cleanup_err
+    finished(new=n_new, changed=n_chg, same=n_same, skipped=skip, failed=err)
     return NodeIncrementalResult(
         (n_new, n_chg, n_same, skip, err, bypack_ids, vec_unrecovered),
         ingest_err=ingest_err,
@@ -4303,8 +4332,10 @@ def load_edges(
     handled_keys: set[tuple[str, str, str]] = set()
 
     shared_edges = getattr(builder._graph, "shared_file", None) is not None
-    started = _start_incarnation(builder, _require_bound_principal(), pack_name)
+    principal = _require_bound_principal()
+    started = _start_incarnation(builder, principal, pack_name)
     check_data_dir(builder._sql, builder._graph, builder._docs)
+    finished = _audit_load(builder._docs, principal, pack_name, "edges")
     endpoint = _endpoint_reader(builder._graph, id_map)
     # 관계 이름이 바뀐 라벨의 행이 전에 쓰던 키(#1114). 그런 행이 하나도 저장되지 않은 키는 끝에서 보호한다.
     # 새 키로 가리지 않는다. 다른 라벨의 행이 같은 새 키를 먼저 차지하면 옛 엣지의 속성을 잃는다.
@@ -4327,7 +4358,7 @@ def load_edges(
             try:
                 res = builder.add_edge(from_space, src_id, relation, to_space, tgt_id,
                                          properties=props, pack_id=pack_name, origin="server",
-                                         replace_own=replace_own, **started,
+                                         replace_own=replace_own, _row_audit=False, **started,
                                          **({"_loader_write": True} if shared_edges else {}))
                 # **영수증을 본다.** `add_edge`도 `add_node`와 같은 계약이다 — 스토어
                 # 실패를 예외로 올리지 않고 반환 dict에 적으므로, 호출자가 이것을 불러야
@@ -4478,6 +4509,7 @@ def load_edges(
         if rest:
             print(f"    … 그 외 {len(reasons) - len(shown)}종 {rest}건", flush=True)
 
+    finished(stored=ok - n_same, replaced=n_replaced, same=n_same, skipped=skip, failed=err)
     return ok, skip, err
 
 
@@ -4543,6 +4575,7 @@ def load_chunks(
         raise RuntimeError("chunk loader cannot run inside a shared unit of work")
     shared, incarnation = _loader_shared_entry(
         sql, principal, pack_name, docs=docs, vec=vec, incremental=False)
+    finished = _audit_load(docs, principal, pack_name, "chunks")
 
     def write_unit():
         return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
@@ -4693,6 +4726,7 @@ def load_chunks(
     flush()
     _print_unread_fields(pack_name, "청크", "metadata", unread)
     first_rows.report(pack_name, "청크")
+    finished(stored=ok, failed=err)
     return ok, err
 
 
@@ -4765,6 +4799,7 @@ def load_chunks_incremental(
         raise RuntimeError("chunk loader cannot run inside a shared unit of work")
     shared, incarnation = _loader_shared_entry(
         sql, principal, pack_name, docs=docs, vec=vec, incremental=True)
+    finished = _audit_load(docs, principal, pack_name, "chunks")
 
     def write_unit():
         return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
@@ -5044,6 +5079,7 @@ def load_chunks_incremental(
             log.warning(
                 "벡터 유실 회수 미확인(%s): %d건 — 단건 조회 오류로 확인하지 못했다",
                 pack_name, vec_unrecovered)
+    finished(new=c_new, changed=c_txt, metadata=c_meta, same=c_same, skipped=reserved_skips, failed=err)
     return c_new, c_txt, c_meta, c_same, err, bypack_ids, vec_unrecovered
 
 
@@ -5759,6 +5795,9 @@ def incremental_finalize(
                 "--force-delete 로 강행하십시오."
             )
 
+    # 안전핀이 멈춘 호출은 아무것도 지우지 않으므로 시작한 줄도 남기지 않는다.
+    finished = _audit_load(docs, principal, pack_name, "finalize")
+
     # ── 현재 상태 재판정: 첫 데이터 삭제 전에 지우지 않을 id 를 정한다(#724, #725, #728) ──
     # 후보는 스냅샷(`live`)으로 정했다. 스냅샷 뒤 앵커가 되거나 타입이나 소유가 바뀐 노드,
     # 단일 모드 그래프 가드가 거부할 노드를 여기서 거른다. 예전에는 거부가 그래프 노드 삭제
@@ -6116,6 +6155,7 @@ def incremental_finalize(
         "delete_failed": delete_failed,
         "delete_deferred": delete_deferred,
     }
+    finished = partial(finished, **result)
     try:
         version_owned, absent_targets, absent_versions = _finalize_version_report(
             graph, pack_name, owned_live, version_now, bypack_node_ids, version_input)
@@ -6125,6 +6165,7 @@ def incremental_finalize(
         log.warning("마감 판본 보고 미확인(%s) reason=version_report_failed error=%s",
                     pack_name, type(exc).__name__)
         # 키를 빼면 "판본 없음"으로 읽힌다.
+        finished()
         return {**result, "version_owned": None, "version_targets_absent": None, "versions_absent": None}
     if any(version_owned.values()):
         print(
@@ -6140,4 +6181,5 @@ def incremental_finalize(
         # 판본 소유 행이 없는 팩은 이 세 키를 받지 않는다.
         result.update(version_owned=version_owned, version_targets_absent=absent_targets,
                       versions_absent=absent_versions)
+    finished()
     return result

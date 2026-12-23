@@ -1568,6 +1568,11 @@ def backup_data_dir(
             with write_lock(str(data_dir), timeout=timeout):
                 acquired = time.monotonic()
                 acquired_at = datetime.now(UTC)
+                # 잠금을 기다리는 동안 폴더가 단일 파일이 되었을 수 있다(#973).
+                try:
+                    reject_single_root(str(data_dir))
+                except RuntimeError as exc:
+                    raise BackupError(str(exc)) from exc
                 # Exclusive create. Not makedirs(exist_ok=True): a pre-planted
                 # directory or symlink here would be written through, and every
                 # temporary artifact below relies on this directory being ours.

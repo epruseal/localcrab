@@ -20,6 +20,13 @@ class NodeIdentityConflict(RuntimeError):  # noqa: N818 - public domain exceptio
     """A global node id is already used for another logical node."""
 
 
+class StoredNodeDiffersError(NodeIdentityConflict):
+    """The pack of this write already has the node, with other content (#1170).
+
+    The message names what differs and has no value. ``node_conflict`` makes it.
+    """
+
+
 class EdgeIdentityConflict(RuntimeError):  # noqa: N818 - public domain exception name
     """A global edge key is already used for another logical edge."""
 
@@ -349,6 +356,57 @@ def prepare_node(node_type: str, node_id: str, properties: dict[str, Any], space
     effective_space, props = normalize_space(space_id, props)
     digest = canonical_node_digest(node_type, effective_space, props)
     return node_type, props, effective_space, digest
+
+
+_MAX_NAMES = 5
+_MAX_NAME_CHARS = 60
+
+
+def different_properties(stored: Mapping[str, Any], sent: Mapping[str, Any], names: Iterable[str]) -> str:
+    """The names in ``names`` whose stored and sent values differ, as text without values (#1170).
+
+    The bytes of the digest decide, so 1 and 1.0 differ. Each name has quotes, so an empty name
+    or a name with a comma stays readable. A long list ends with the number of the names left
+    out. The text is empty when nothing differs.
+    """
+    def encoded(properties: Mapping[str, Any], name: str) -> bytes | None:
+        try:
+            return canonical_json_bytes(properties[name]) if name in properties else None
+        except (TypeError, ValueError):
+            return b""  # A damaged stored value. No JSON value has these bytes.
+
+    found = sorted(name for name in set(names) if encoded(stored, name) != encoded(sent, name))
+    shown = [repr(name if len(name) <= _MAX_NAME_CHARS else name[:_MAX_NAME_CHARS] + "...") for name in found[:_MAX_NAMES]]
+    more = f" and {len(found) - _MAX_NAMES} more" if len(found) > _MAX_NAMES else ""
+    return ", ".join(shown) + more
+
+
+def _label(value: Any) -> str:
+    """A stored space or type for a message. A damaged value is not repeated."""
+    if value is None:
+        return "no space"
+    return value if is_valid_node_type_label(value) and len(value) <= _MAX_NAME_CHARS else "(unreadable)"
+
+
+def node_conflict(
+    node_id: str, stored: tuple[str, str | None, Mapping[str, Any]], sent: tuple[str, str | None, Mapping[str, Any]],
+) -> NodeIdentityConflict:
+    """The refusal of a node write whose id is stored with other content (#1170).
+
+    ``stored`` and ``sent`` are ``(node_type, space, properties)``. Only a node that has the
+    pack id of the write gets the detail. For any other node the text stays fixed, so the
+    answer tells nothing about a node of another pack.
+    """
+    (stored_type, stored_space, old), (sent_type, sent_space, new) = stored, sent
+    if not new.get("pack_id") or old.get("pack_id") != new["pack_id"]:
+        return NodeIdentityConflict(f"node identity conflict: {node_id}")
+    parts = [f"{node_id}: this pack already has this node"]
+    if (stored_type, stored_space) != (sent_type, sent_space):
+        parts.append(f"it is stored as {_label(stored_space)}/{_label(stored_type)}")
+    if names := different_properties(old, new, (old.keys() | new.keys()) - {"space"}):
+        parts.append(f"these properties differ: {names}")
+    parts.append("this item was not written, because a node write does not change a stored node")
+    return StoredNodeDiffersError("; ".join(parts))
 
 
 def normalize_edge_properties(

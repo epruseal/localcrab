@@ -27,6 +27,7 @@ from opencrab.common.graph_identity import (
     GraphInventory,
     LegacyNodeRow,
     MigrationReceipt,
+    NodeIdentityConflict,
     NodeWriteReceipt,
     ProvenanceBatchReceipt,
 )
@@ -75,12 +76,20 @@ class GraphStore(Protocol):
         *,
         return_receipt: bool = False,
     ) -> dict[str, Any] | NodeWriteReceipt:
-        """Create or update one node; returns its stored properties dict.
+        """Create one node, or confirm that the same node is stored; returns its stored properties dict.
+
+        A stored node with other content is refused with ``NodeIdentityConflict`` and does not change.
 
         The returned dict always contains at least ``{"id": node_id, **properties}``.
         The dedicated space column is merged into the returned shape.
         Raises an availability exception when the store is down.
         """
+        ...
+
+    def node_write_conflict(
+        self, node_type: str, node_id: str, properties: dict[str, Any], space_id: str | None = None,
+    ) -> NodeIdentityConflict | None:
+        """The refusal that ``upsert_node`` gives for this node now, or None. Writes nothing."""
         ...
 
     def get_node(self, node_type: str, node_id: str) -> dict[str, Any] | None:

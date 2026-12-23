@@ -419,9 +419,11 @@ def init(force: bool) -> None:
             Panel(
                 "[bold]Next steps:[/bold]\n\n"
                 "1. Optional: edit [cyan].env[/cyan] to change LOCAL_DATA_DIR.\n"
-                "2. Add to Claude Code MCP config:\n"
+                "2. Prepare embeddings before you write content:\n"
+                "   start the server at OPENAI_API_BASE, or run [cyan]pip install 'opencrab\\[gguf]'[/cyan]\n"
+                "3. Add to Claude Code MCP config:\n"
                 "   [cyan]claude mcp add opencrab -- opencrab serve[/cyan]\n"
-                "3. Seed example data:\n"
+                "4. Seed example data:\n"
                 "   [cyan]python scripts/seed_ontology.py[/cyan]",
                 title="OpenCrab Setup",
                 border_style="green",
@@ -1558,8 +1560,7 @@ def query(
         )
 
     results = outcome.results[offset:limit]
-    # #51: spaces 필터의 과도기 경고(백필 전 기존 벡터 제외)를 pack 경고와 동일하게 echo.
-    # outcome.warnings 는 query() 의 반환값(지역 변수)이라 인스턴스 상태 경합이 없다.
+    # 질의의 경고도 pack 경고와 같은 모양으로 쓴다(#51).
     for warning in (*outcome.warnings, *result_caps.window_warnings(offset, limit)):
         click.echo(f"warning: {warning}", err=True)
 
@@ -2126,6 +2127,8 @@ def _pack_file(cfg: Any, legacy_name: str, purpose: str | None) -> Iterator[tupl
             shared = stack.enter_context(hold_single_file(cfg))
             if purpose is not None:
                 stack.enter_context(write_lock(cfg.local_data_dir, purpose=purpose))
+            if shared is None:
+                reject_single_root(cfg.local_data_dir)  # 잠금을 기다리는 동안 단일 파일이 되었을 수 있다(#973).
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             err_console.print(_console_error_text(exc, "red"))
             raise SystemExit(1) from exc
@@ -3388,6 +3391,63 @@ def token_revoke(token_id: str) -> None:
         _say((f"No such token: {token_id}", "red"))
         raise SystemExit(1)
     _say((f"Revoked {token_id}", "green"))
+
+
+# ---------------------------------------------------------------------------
+# storage
+# ---------------------------------------------------------------------------
+
+
+@main.group()
+def storage() -> None:
+    """Change how the data folder keeps its databases."""
+
+
+@storage.command("import")
+@click.option("--undo", is_flag=True, help="Move the separate files back. Content written after the import stays aside.")
+@click.option("--apply", "apply_changes", is_flag=True, help="Change the folder. The default only checks it.")
+def storage_import(undo: bool, apply_changes: bool) -> None:
+    """Move the separate database files of LOCAL_DATA_DIR into one file.
+
+    Stop every service and command that uses the folder first. The default
+    only checks the folder. The old files stay in the folder
+    'five-files.before-import'. Exit code 1 means that nothing was moved. Exit
+    code 2 means that the command stopped midway: run the same command again.
+    """
+    from opencrab.config import get_settings
+    from opencrab.stores import _single_layout as layout
+    from opencrab.stores import single_import
+
+    cfg = get_settings()
+    said: list[str] = []
+    try:
+        if apply_changes and undo:
+            single_import.undo_import(cfg)
+            said = ["The separate files are back. The single database is in a folder with the name single-root.undone-<time>."]
+        elif apply_changes:
+            done = single_import.import_folder(cfg)
+            said = [f"The folder uses one file now. The old files are in {layout.KEPT}. Start the services and check the content. "
+                    "Then delete that folder, or go back with 'opencrab storage import --undo --apply'."]
+            if done != layout.IMPORT:
+                said = [f"Finished the folder that a stopped command was making ({done}). There were no separate files to import."]
+        elif undo:
+            names = single_import.check_undo(cfg)
+            said = [f"These files go back: {', '.join(names)}.",
+                    "Content that was written after the import stays only in the folder single-root.undone-<time>.",
+                    "Nothing was changed. Stop the services, then add --apply."]
+        else:
+            sources = single_import.check_import(cfg)
+            said = [f"{item.path} ({item.size:,} bytes){'' if item.kept else ' stays where it is'}" for item in sources]
+            vectors = single_import.missing_vectors(cfg)
+            if vectors:
+                said.append(f"There is no vector database at {vectors}. If the services use another VECTOR_DB_FILE, set it here too.")
+            said.append("Nothing was changed. Stop the services, then add --apply.")
+    except (layout.LayoutError, KeyboardInterrupt) as exc:
+        _say((f"Cannot change {cfg.local_data_dir}: {str(exc) or 'interrupted'}", "red"), to=err_console)
+        midway = isinstance(exc, layout.StartedError) or layout.stopped_midway(cfg.local_data_dir)
+        raise SystemExit(2 if midway and apply_changes else 1) from exc
+    for line in said:
+        _say(line)
 
 
 # ---------------------------------------------------------------------------

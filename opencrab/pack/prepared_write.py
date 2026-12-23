@@ -154,9 +154,9 @@ def planned_node(
 
     빈 글은 임베딩하지 않는다. 지문은 같은 요청의 노드끼리 견줄 때 쓴다. 구하지 못하면 ``None``이다. 쓰기가 거부할 노드면 같은 형의 예외(``ValueError``, ``NodeIdentityConflict``)를 낸다.
     """
-    from opencrab.common.graph_identity import NodeIdentityConflict, prepare_node
+    from opencrab.common.graph_identity import prepare_node
     from opencrab.ontology.bm25 import _node_text
-    from opencrab.ontology.builder import node_write_conflicts, validate_node_input, vector_hold
+    from opencrab.ontology.builder import node_write_conflict, validate_node_input, vector_hold
     from opencrab.versions.owned import reject_reserved
 
     space, node_type, node_id = node["space"], node["node_type"], node["node_id"]
@@ -165,8 +165,8 @@ def planned_node(
         node.get("properties"), space=space, node_type=node_type,
         principal=principal, pack_id=pack_id, origin=origin,
     )
-    if not replaces and node_write_conflicts(graph, node_type, node_id, props, space):
-        raise NodeIdentityConflict(f"node identity conflict: {node_id}")
+    if not replaces and (conflict := node_write_conflict(graph, node_type, node_id, props, space)):
+        raise conflict
     try:
         digest = prepare_node(node_type, node_id, props, space)[3]
     except ValueError:

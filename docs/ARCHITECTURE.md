@@ -345,7 +345,8 @@ CREATE TABLE doc_sources (
     ingested_at TEXT NOT NULL
 );
 
--- 감사 로그 (uuid4 PK, timestamp DESC 인덱스)
+-- 감사 로그 (UUIDv7 PK, timestamp DESC 인덱스). 키가 시각 순서라 새 행끼리 키 색인의 한곳에 모인다.
+-- #1197 전에 쓴 행의 키는 uuid4다. 두 모양이 섞여 있어도 된다.
 CREATE TABLE audit_log (
     event_id    TEXT PRIMARY KEY,
     event_type  TEXT NOT NULL,
@@ -440,7 +441,9 @@ table 교체 없이 receipt만 기록하고, 다른 상태는 target conflict로
 ### 데이터 디렉터리 구조
 
 새 설치의 단일 파일 배치에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`,
-`single.db.lifetime.lock`이 있다. 아래는 다섯 파일 배치다.
+`single.db.lifetime.lock`이 있다. `opencrab storage import`로 바꾼 폴더에는 옛 파일을 보존한
+`five-files.before-import/`가 더 있다([이관 문서 25절](./migrations.md#25-있는-폴더를-그-자리에서-단일-파일로)).
+아래는 다섯 파일 배치다.
 
 ```
 <LOCAL_DATA_DIR>/
@@ -1496,7 +1499,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | `nodes` | `doc_nodes`에서 `properties.owner_id`가 사용자인 행 |
 | `sources`, `vectors` | `doc_sources`에서 `metadata.user_id`가 사용자인 행 |
 | `queries` | `audit_log`에서 `subject_id`가 사용자이고 `event_type`이 `query`인 행 |
-| `recent_activity` | 같은 사용자의 감사 기록 가운데 최신 여덟 건 |
+| `recent_activity` | 같은 사용자의 감사 기록 가운데 최신 여덟 건. 팩 적재는 행마다가 아니라 적재 함수의 호출마다 `pack_load_start`와 `pack_load_end`를 남긴다([6-3절](pack-contract-layer.md)) |
 
 - 소유자 값이 JSON 문자열로 저장된 행만 센다. 소유자가 없는 행(판본의 개정본 등)은 어느 사용자에게도
   속하지 않는다. 팩의 소유자로 추정하지 않는다.

@@ -207,10 +207,14 @@ def _report_dangling_edges(store: Any) -> None:
 
 def _store(args: argparse.Namespace) -> Any:
     if args.backend == "sqlite":
+        from opencrab.config import get_settings
+        from opencrab.stores._single_layout import detected_single_file
         from opencrab.stores.local_graph_store import LocalGraphStore
 
-        data_dir = Path(os.environ.get("LOCAL_DATA_DIR", "./opencrab_data"))
-        db_path = Path(args.db_path) if args.db_path else data_dir / "graph.db"
+        db_path = Path(args.db_path or Path(get_settings().local_data_dir, "graph.db"))
+        if detected_single_file(str(db_path.parent)):
+            raise ValueError(f"{db_path.parent} holds a single SQLite file, which this tool does not migrate; "
+                             "'opencrab init' and 'opencrab storage import' only make files with the target schema")
         if not db_path.is_file():
             raise FileNotFoundError(db_path)
         return LocalGraphStore(str(db_path))

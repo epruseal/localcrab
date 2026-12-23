@@ -458,6 +458,9 @@ def _restore_into_new_folder(set_dir: Path, settings: Any, *, apply: bool, say: 
         say(f"사전 점검 통과: 새 폴더={root}, 세트={set_dir.name}")
         say("계획: 임시 복사 -> 판본 epoch 갱신(판본 표가 있을 때) -> 새 식별자 -> 파일 놓기 -> 결속 검증")
     else:
+        advice = layout.stopped_undo(root)
+        if advice:
+            raise _RefusedError(f"이 폴더의 가져오기를 되돌리다 끊겼다. {advice}")
         say(f"앞의 명령이 {root}에 파일을 놓다 끊겼다. 그 명령의 남은 일을 마저 한다. 준 세트는 쓰지 않는다")
         if not apply:
             layout.check_stopped(root)

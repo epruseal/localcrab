@@ -80,6 +80,8 @@ GRAPH_STATE_UNKNOWN = "error: graph state unknown"
 AUDIT_GRAPH_UNCONFIRMED = "skipped (graph write not confirmed)"
 AUDIT_EDGE_UNCHANGED = "skipped (edge unchanged)"
 AUDIT_MISSING_NODE = "skipped (missing node)"
+# The pack loader records the load, not each row (#1197).
+AUDIT_PACK_LOAD = "skipped (pack load)"
 # 같은 팩의 원문이 그 id의 벡터 칸을 쓴다(#529, #1165). 노드의 글로 바꾸지 않는다.
 VECTOR_OF_SOURCE = "skipped (the source with this id owns the vector)"
 
@@ -175,22 +177,21 @@ def validate_node_input(
     return props
 
 
-def node_write_conflicts(
+def node_write_conflict(
     graph: Any, node_type: str, node_id: str, props: dict[str, Any], space: str
-) -> bool:
-    """그래프가 이 노드를 신원 충돌로 거부할지 임베딩하기 전에 읽어 본다(#331).
+) -> NodeIdentityConflict | None:
+    """그래프가 이 노드를 신원 충돌로 거부하면 그 예외다. 임베딩하기 전에 읽어 본다(#331).
 
-    읽기로 판정할 수 없으면 거짓이다. 판정은 그래프 쓰기가 다시 한다.
+    읽기로 판정할 수 없으면 ``None``이다. 판정은 그래프 쓰기가 다시 한다.
     """
     if graph is None or not graph.available:
-        return False
+        return None
     try:
         # 쓰기를 받지 않는 그래프는 그 이유를 먼저 알린다. 그 오류는 그래프 쓰기가 낸다.
-        graph._require_write_available()
-        stored = graph.get_node_digest(node_id)
-        return isinstance(stored, str) and stored != prepare_node(node_type, node_id, props, space)[3]
+        found = graph.node_write_conflict(node_type, node_id, props, space)
     except Exception:  # noqa: BLE001 -- 그래프 쓰기가 같은 오류를 정해진 자리에서 낸다.
-        return False
+        return None
+    return found if isinstance(found, NodeIdentityConflict) else None
 
 
 @dataclass(frozen=True)
@@ -258,11 +259,17 @@ class OntologyBuilder:
         _precomputed_vector: Any = None,
         _expected_pack_incarnation: str | None = None,
         _loader_write: bool = False,
+        _row_audit: bool = True,
         _audit_details: dict[str, Any] | None = None,
         _vector_hold: str | None = None,
     ) -> dict[str, Any]:
         """
-        Add or update a node in all stores.
+        Add a node in all stores.
+
+        The same content again is a success and completes a store that an earlier call
+        missed. A stored node with other content is refused with ``NodeIdentityConflict``
+        and does not change (#1170). The pack loader replaces one with
+        ``_expected_current_digest``.
 
         ``origin="server"`` is for replaying data this server previously wrote
         -- the pack loader restoring its own dump. A dump can carry an
@@ -494,10 +501,10 @@ class OntologyBuilder:
             raise identity_rejection("node", node_id, reason)
 
         embeds = write_vector and not _atomic_inner and self._vec is not None and self._vec.available
-        if embeds and _expected_current_digest is None and node_write_conflicts(
-            self._graph, node_type, node_id, props, space
+        if embeds and _expected_current_digest is None and (
+            conflict := node_write_conflict(self._graph, node_type, node_id, props, space)
         ):
-            raise NodeIdentityConflict(f"node identity conflict: {node_id}")
+            raise conflict
         from opencrab.ontology.bm25 import _node_text
 
         text = _node_text({"node_id": node_id, "node_type": node_type, "properties": props})
@@ -559,7 +566,7 @@ class OntologyBuilder:
                         _expected_current_digest=_expected_current_digest,
                         _atomic_inner=True, _precomputed_vector=prepared,
                         _expected_pack_incarnation=incarnation,
-                        _loader_write=_loader_write, _audit_details=_audit_details,
+                        _loader_write=_loader_write, _row_audit=_row_audit, _audit_details=_audit_details,
                     )
                     stores = output["stores"]
                     mandatory = ["graph", "docs", "sql"]
@@ -594,7 +601,8 @@ class OntologyBuilder:
                 principal, space, node_type, node_id, props, text, pack_id=pack_id, pack_row=pack_row,
                 pack_anchor=pack_anchor, write_vector=write_vector, _vector_hold=_vector_hold,
                 _expected_current_digest=_expected_current_digest, _atomic_inner=_atomic_inner,
-                _precomputed_vector=_precomputed_vector, _loader_write=_loader_write, _audit_details=_audit_details,
+                _precomputed_vector=_precomputed_vector, _loader_write=_loader_write, _row_audit=_row_audit,
+                _audit_details=_audit_details,
             )
 
     def _write_node_legs(
@@ -615,6 +623,7 @@ class OntologyBuilder:
         _atomic_inner: bool,
         _precomputed_vector: Any,
         _loader_write: bool,
+        _row_audit: bool,
         _audit_details: dict[str, Any] | None,
     ) -> dict[str, Any]:
         """검사를 마친 노드를 저장소마다 차례로 쓴다. 실패는 영수증에 적는다."""
@@ -736,20 +745,19 @@ class OntologyBuilder:
                 # billed.
                 output["stores"]["docs"] = f"ok (id={doc_id})"
                 try:
-                    if output["stores"]["graph"] == "ok":
+                    if output["stores"]["graph"] != "ok":
+                        output["stores"]["audit"] = AUDIT_GRAPH_UNCONFIRMED
+                    elif not _row_audit:
+                        output["stores"]["audit"] = AUDIT_PACK_LOAD
+                    else:
                         self._docs.log_event(
                             "node_upsert",
                             subject_id=principal.user_id,
                             details={"space": space, "node_type": node_type, "node_id": node_id, **(_audit_details or {})},
                         )
                         output["stores"]["audit"] = "ok"
-                    else:
-                        output["stores"]["audit"] = AUDIT_GRAPH_UNCONFIRMED
                 except Exception as exc:
-                    if _loader_write:
-                        logger.warning("노드 쓰기 %s/%s/%s reason=audit_write_failed", space, node_type, node_id)
-                    else:
-                        logger.warning("Audit log write failed for %s: %s", node_id, exc)
+                    logger.warning("Audit log write failed for %s: %s", node_id, exc)
                     output["stores"]["audit"] = _safe_store_status(exc)
         else:
             output["stores"]["docs"] = "unavailable"
@@ -943,6 +951,7 @@ class OntologyBuilder:
         replace_own: bool = False,
         _atomic_inner: bool = False,
         _loader_write: bool = False,
+        _row_audit: bool = True,
         _expected_pack_incarnation: str | None = None,
     ) -> dict[str, Any]:
         """
@@ -1047,7 +1056,7 @@ class OntologyBuilder:
                         from_space, from_id, relation, to_space, to_id, properties,
                         pack_id=pack_id, origin=origin, fork_copy=fork_copy,
                         create_load=create_load, replace_own=replace_own, _atomic_inner=True,
-                        _loader_write=_loader_write,
+                        _loader_write=_loader_write, _row_audit=_row_audit,
                     )
                     if not all(store_write_succeeded(output["stores"], key) for key in ("graph", "sql")):
                         (pg_uow if pg_uow is not None else shared).mark_rollback_only()
@@ -1333,6 +1342,8 @@ class OntologyBuilder:
             audit_skip = AUDIT_GRAPH_UNCONFIRMED
         elif not edge_changed:
             audit_skip = AUDIT_EDGE_UNCHANGED
+        elif not _row_audit:
+            audit_skip = AUDIT_PACK_LOAD
         if self._docs.available and audit_skip is not None:
             output["stores"]["docs"] = audit_skip
         elif self._docs.available:
@@ -1354,10 +1365,7 @@ class OntologyBuilder:
                 # not a stored copy of the edge.
                 output["stores"]["docs"] = "audited"
             except Exception as exc:
-                if _loader_write:
-                    logger.warning("엣지 쓰기 %s/%s-%s->%s/%s reason=audit_write_failed", from_space, from_id, relation, to_space, to_id)
-                else:
-                    logger.warning("Audit log write failed: %s", exc)
+                logger.warning("Audit log write failed: %s", exc)
                 output["stores"]["docs"] = _safe_store_status(exc)
         else:
             output["stores"]["docs"] = "unavailable"

@@ -387,11 +387,11 @@ def test_a_failure_before_the_first_move_leaves_no_root(new, monkeypatch) -> Non
 def test_a_database_error_is_a_message(new, monkeypatch) -> None:
     from opencrab.stores import single_create
 
-    def full(*_args):
+    def full(*_args, **_options):
         raise sqlite3.OperationalError("database or disk is full")
 
     with monkeypatch.context() as patch:
-        patch.setattr(single_create, "_merge", full)
+        patch.setattr(single_create, "merge_files", full)
         with pytest.raises(RuntimeError, match="disk is full"):
             first_start(patch)
         code, said = init()

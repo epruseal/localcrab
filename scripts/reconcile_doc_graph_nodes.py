@@ -630,20 +630,26 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def _build_stores(args: argparse.Namespace) -> tuple[Any, Any, str, str]:
+def _settings(args: argparse.Namespace) -> Any:
     from opencrab.config import Settings
-    from opencrab.stores.factory import make_doc_store, make_graph_store
 
     storage_mode = args.storage_mode or ("pg" if args.pg_url else "sqlite")
     kwargs: dict[str, Any] = {"STORAGE_MODE": storage_mode}
     if args.local_data_dir:
-        kwargs["LOCAL_DATA_DIR"] = args.local_data_dir
+        # 인자의 폴더가 환경의 SINGLE_SQLITE_FILE보다 먼저다. 배치는 그 폴더에서 찾는다.
+        kwargs.update(LOCAL_DATA_DIR=args.local_data_dir, SINGLE_SQLITE_FILE="")
     if args.pg_url:
         kwargs["POSTGRES_URL"] = args.pg_url
     settings = Settings(**kwargs)
+    return settings.at_folder(args.local_data_dir) if args.local_data_dir else settings
+
+
+def _build_stores(settings: Any) -> tuple[Any, Any]:
+    from opencrab.stores.factory import make_doc_store, make_graph_store
+
     graph_store = make_graph_store(settings)
     try:
-        return graph_store, make_doc_store(settings), storage_mode, settings.local_data_dir
+        return graph_store, make_doc_store(settings, create=not settings.single_sqlite_file)
     except BaseException:
         graph_store.close()  # #985: 두 번째를 열지 못하면 첫 번째를 닫을 곳이 여기뿐이다.
         raise
@@ -656,10 +662,14 @@ def main(argv: list[str] | None = None) -> int:
         print("--apply 는 --backup-to 또는 --skip-backup 을 요구한다.", file=sys.stderr)
         return EXIT_USAGE
 
-    graph_store, doc_store, storage_mode, local_data_dir = _build_stores(args)
+    settings = _settings(args)
+    if args.apply and settings.single_sqlite_file:
+        print("단일 SQLite 파일은 진단만 받는다. 'opencrab packs repair-rows --all'로 고친다.", file=sys.stderr)
+        return EXIT_REJECTED
+    graph_store, doc_store = _build_stores(settings)
     # #985: 거부와 실패로 끝나도 두 저장소를 닫는다.
     with contextlib.closing(graph_store), contextlib.closing(doc_store):
-        return _reconcile(args, graph_store, doc_store, storage_mode, local_data_dir)
+        return _reconcile(args, graph_store, doc_store, settings.storage_mode, settings.local_data_dir)
 
 
 def _reconcile(args: argparse.Namespace, graph_store: Any, doc_store: Any, storage_mode: str,

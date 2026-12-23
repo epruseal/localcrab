@@ -77,7 +77,7 @@ def rest(world, monkeypatch, question=QUESTION, **args):
         ctx.records.close()
 
 
-def cli(world, monkeypatch, question=QUESTION):
+def cli(world, monkeypatch, question=QUESTION, *options):
     from click.testing import CliRunner
 
     import opencrab.auth as auth_mod
@@ -88,7 +88,7 @@ def cli(world, monkeypatch, question=QUESTION):
     monkeypatch.setattr(cli_mod, "_make_stores", lambda _cfg, **_kwargs: stores)
     monkeypatch.setattr(auth_mod, "require_local_principal", lambda: dep.principal)
     monkeypatch.setattr("opencrab.ontology.query.HybridQuery", dep.make_hybrid)
-    return CliRunner().invoke(cli_mod.main, ["query", question, "--pack-id", PACK, "--json-envelope"])
+    return CliRunner().invoke(cli_mod.main, ["query", question, "--pack-id", PACK, "--json-envelope", *options])
 
 
 def _said(done):

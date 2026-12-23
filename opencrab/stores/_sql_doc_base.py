@@ -56,11 +56,11 @@ from __future__ import annotations
 
 import abc
 import json
-import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+from opencrab.common.ids import time_ordered_id
 from opencrab.stores import _source_fts_sqlite as _sfts
 from opencrab.stores._graph_common import decode_properties, pack_tag_where
 from opencrab.stores._json import dump_props
@@ -1163,7 +1163,7 @@ class _SqlDocStoreBase(abc.ABC):
     ) -> str:
         """``timestamp`` is the time of the event when the row is written later (#949)."""
         self._require_available()
-        event_id = str(uuid.uuid4())
+        event_id = time_ordered_id()
         now = timestamp or datetime.now(UTC)
         sql = self._dialect.insert(
             self._table("audit_log"),

@@ -429,7 +429,7 @@ def test_the_same_promoted_claim_again_changes_nothing(dep):
     for key, properties in changed.items():
         old = stores_of(dep, key)
         again |= {"node_id": key, "properties": properties}
-        assert "node identity conflict" in dep.mcp("ontology_add_node", pack_id=PACK, **again)["error"]
+        assert "this pack already has this node; these properties differ: " in dep.mcp("ontology_add_node", pack_id=PACK, **again)["error"]
         assert stores_of(dep, key) == old
 
 

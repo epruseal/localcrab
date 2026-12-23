@@ -233,6 +233,11 @@ class _SqliteConnMixin:
         if self._shared is not None:
             # 공유 파일: 연결 생성과 모든 저장소의 설정 훅 적용을 공유 객체가 맡는다.
             return self._shared.new_conn()
+        from opencrab.stores._single_file import reject_root_of
+
+        # 잠금을 기다리는 동안 이 폴더가 단일 파일이 되었을 수 있다(#973). 그 폴더에 새 파일을 만들지 않는다.
+        if not self._private_db:
+            reject_root_of(self._db_path)
         conn = sqlite3.connect(self._db_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
