@@ -243,7 +243,8 @@ def test_more_declarations_do_not_read_the_edges_again(env, declare):
     many = reads()
     assert len(usual[0]) == len(none[0]) == len(many[0]) > 0
     assert len(usual[1]) == len(none[1]) == len(many[1]) == 1
-    assert (usual[2], none[2], many[2]) == (4, 0, 6)
+    # evidence의 세 유형(고정물의 원문이 만든 TextUnit까지)과 Claim이 둘씩이다
+    assert (usual[2], none[2], many[2]) == (4, 0, 8)
 
 
 # ───────────────────── 채점 ─────────────────────
