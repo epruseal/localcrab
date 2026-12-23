@@ -178,7 +178,7 @@ def test_a_link_to_a_folder_with_a_question_mark_still_works(tmp_path) -> None:
     for args in (("init",), ("status",), ("packs", "list")):
         code, text = _command(tmp_path / "home", tmp_path / "link", *args)
         assert code == 0, text[-3000:]
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["data?old", "home", "link"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".env", "data?old", "home", "link"]
     assert {"opencrab.db", "graph.db", "doc_store.db", "write.lock"} <= set(_files(tmp_path / "data?old"))
 
 
