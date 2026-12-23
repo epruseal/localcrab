@@ -371,6 +371,10 @@ FIFO 특성상 항상 레벨(홉) 단위로 진행되므로, 한 홉의 프론�
 36개 전부 통과(`OPENCRAB_PG_TEST_URL` 설정 시). 재귀 CTE(canonical 경로)로의 전환은
 여전히 미착수 상태이나, 이번 홉 단위 배치화만으로 게이트를 9배 이상 여유 있게 통과했다.
 
+> 위 수치와 쿼리 모양은 당시 구현의 기록이다. #937부터 후보 엣지를 `LIMIT`으로 자르지 않는다.
+> 홉마다 엣지 키 전체를 방향별로 한 번에 읽고, 필요한 만큼의 속성을 묶어서 읽는다. 홉 단위
+> 배치 성질은 그대로다. 지금 구현은 `opencrab/stores/_sql_graph_base.py`의 `find_neighbors`에 있다.
+
 **doc 스팟체크** (`PgDocStore.keyword_search`, 실데이터 질의 3종):
 
 | 질의 유형 | 질의 | 지연 | 결과 |
@@ -502,7 +506,7 @@ opencrab serve
 ### SQLite(local) → PG-unified (`STORAGE_MODE=pg`) 전환
 
 전체 절차는 [마이그레이션 문서의 7절](./migrations.md#7-sqlite에서-postgresql로)이 정본이다.
-그래프 저장소는 이 스크립트로 옮기지 못한다(그래프 적용은 자격 검증 전까지 거부된다).
+그래프 저장소는 이 스크립트로 옮기지 못한다. 그래프가 필요하면 팩을 다시 적재한다(같은 절).
 
 ```bash
 pip install ".[pg]"

@@ -24,12 +24,7 @@ ADOPTION CONTRACT — a subclass must:
        - ``_fetch_all(sql, params) -> list[tuple]``   SELECT, all rows
        - ``_fetch_one(sql, params) -> tuple | None``  SELECT, first row
        - ``_require_available() -> None``             raise if store unavailable
-  3. Override the BFS prefetch hooks IF batching matters for that backend
-     (see "THE _prefetch_frontier / _batch_node_props HOOKS" below) — the
-     base's default implementations reproduce the historical LocalGraphStore
-     per-node-query behavior and are correct (if less round-trip-efficient)
-     for any subclass that does not override them.
-  4. Provide ``available`` / ``ping()`` / ``close()`` and own DDL bootstrap,
+  3. Provide ``available`` / ``ping()`` / ``close()`` and own DDL bootstrap,
      calling ``self._dialect.render_ddl(GRAPH_STORE_SCHEMA, schema_name=...)``
      for the two tables' CREATE TABLE / CREATE INDEX statements — lifecycle
      stays store-specific because it's entangled with each backend's
@@ -42,50 +37,21 @@ ALL 18 METHODS AND WHERE THEY LIVE:
         delete_node, upsert_edge, find_neighbors, find_path,
         count_nodes, list_packs, find_by_relations, get_node_by_id,
         export_nodes, export_edges, upsert_nodes_batch, upsert_edges_batch
-        (15 methods — the BFS-internal helpers ``_expand``/
-        ``_fetch_node_props_by_id``/``_fetch_edges_for_node`` are private,
-        not counted in the 20).
-    Store-owned (per adoption contract point 4): available, ping, close
-        (3 methods). 17 + 3 = 20.
+        (15 methods — private helpers are not counted in the 18).
+    Store-owned (per adoption contract point 3): available, ping, close
+        (3 methods). 15 + 3 = 18.
 
-THE _prefetch_frontier / _batch_node_props HOOKS (find_neighbors' BFS):
-    find_neighbors' BFS was already extracted to a level-batched skeleton in
-    Stage 4/the PG port (process one whole BFS depth-level at a time, not one
-    node at a time) — this base adopts THAT structure verbatim as the shared
-    algorithm, since queue-based BFS with FIFO insertion already visits nodes
-    in level order, so "all same-depth nodes, batched" produces the exact
-    same ``results`` append sequence as "one node at a time" (this equivalence
-    is what let pg_graph_store.py's batched port pass byte-for-byte parity
-    against LocalGraphStore's original per-node port — see its module
-    docstring). Two hook points:
-        ``_prefetch_frontier(frontier_ids, cap, out) -> dict[str, list[tuple]]``
-            candidate (other_type, other_id, relation, properties_raw) rows
-            for every node in ``frontier_ids``, keyed by frontier node id.
-            DEFAULT (this base): one query per id (``_fetch_edges_for_node``)
-            — reproduces LocalGraphStore's historical per-node SQL-LIMIT
-            query, just called from inside the level loop instead of a
-            per-node while-loop.
-        ``_batch_node_props(pairs) -> dict[(type, id), dict]``
-            properties for a set of (node_type, node_id) pairs.
-            DEFAULT (this base): one ``get_node()`` call per pair.
-    PgGraphStore's adopter (F4) OVERRIDES BOTH with its existing
-    ``_batch_frontier_edges``/``_batch_node_props_multi`` VERBATIM (one
-    ``unnest(...) CROSS JOIN LATERAL`` round trip per level instead of N) —
-    do not lose that optimization when wiring PGGraphStore onto this base.
+NEIGHBOUR TRAVERSAL (find_neighbors, #937):
+    One BFS level runs two kinds of query, and both backends share the SQL.
+    ``_edge_groups`` reads the edge keys of the whole frontier, once per
+    direction. ``_confirm_neighbors`` reads the properties of candidate edges
+    and endpoints in chunks, about as many as the limit still needs. More
+    chunks follow only when checks reject candidates. So the number of round
+    trips follows the rejected candidates, not the size of the frontier.
 
-    KNOWN TRADEOFF (flagged, not fixed, here): both this base's default
-    ``_prefetch_frontier`` and PgGraphStore's existing override cap each
-    per-node fetch at ``limit`` (a level-wide, static upper bound), not at
-    the live "remaining slots" LocalGraphStore's ORIGINAL per-node loop used
-    (which shrinks as ``results`` fills up within the same level — see
-    local_graph_store.py's "수정 1" comment on ``_expand``, a documented 32x
-    hub-fanout speedup). Final ``results`` are IDENTICAL either way (``_expand``
-    still slices ``batch[node][:remaining]`` before appending), so this is a
-    perf-only, not correctness, gap — but it means adopting LocalGraphStore
-    onto this base as-is would slightly loosen (to PG's already-shipped,
-    already-benchmarked level) its own historical hub-fanout optimization.
-    Measure again after substantial traversal changes because hub fan-out
-    remains load-bearing.
+    A hub costs one key read of all its edges. The outgoing side reads the
+    primary key index only. The incoming side also reads the table rows,
+    because ``idx_edges_to`` holds ``to_id`` alone.
 
 PACK_ID TYPE UNIFICATION (Stage 6b Deliverable 2, user-approved: unify to
     str): ``list_packs()`` projects pack_id via a raw JSON-field extraction.
@@ -113,6 +79,7 @@ import zlib
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
+from itertools import islice, zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -427,6 +394,36 @@ def validate_graph_sql(sql: str) -> None:
         raise ValueError("graph SQL must contain exactly one statement")
 
 
+# One confirmation query of ``find_neighbors`` reads at most this many edges.
+# Each one binds three variables, and old SQLite builds allow 999.
+_NEIGHBOR_CHUNK = 300
+
+
+class _EdgeGroup:
+    """The candidate edges of one (frontier node, direction, relation) in ``find_neighbors``."""
+
+    __slots__ = ("node_id", "out", "relation", "unread", "ready")
+
+    def __init__(self, node_id: str, out: bool, relation: str, other_ids: list[str]) -> None:
+        self.node_id = node_id
+        self.out = out
+        self.relation = relation
+        # Neighbour ids without a confirmation query yet. The next one is last.
+        self.unread = sorted(other_ids, reverse=True)
+        # Neighbours that passed every check: (neighbour id, node type, properties).
+        self.ready: deque[tuple[str, str, dict[str, Any]]] = deque()
+
+    def skip_unread(self, visited: set[str]) -> bool:
+        """Drop the next ids that are already in the result. Return whether an id is left."""
+        while self.unread and self.unread[-1] in visited:
+            self.unread.pop()
+        return bool(self.unread)
+
+    def edge_key(self, other_id: str) -> tuple[str, str, str]:
+        """``(from_id, relation, to_id)`` in true edge direction."""
+        return (self.node_id, self.relation, other_id) if self.out else (other_id, self.relation, self.node_id)
+
+
 class GraphResult:
     """Small result facade that prevents cursor/driver objects escaping."""
 
@@ -722,8 +719,7 @@ class _SqlGraphStoreBase(abc.ABC):
     def get_node(self, node_type: str, node_id: str) -> dict[str, Any] | None:
         self._require_available()
         # space_id is folded in for the same reason as export_nodes (see
-        # _merge_space). This is the funnel for _batch_node_props (hence
-        # find_neighbors' BFS) and find_path, so fixing it here covers them.
+        # _merge_space). This is the funnel for find_path.
         sql = (
             f"SELECT properties, space_id FROM {self._table('graph_nodes')}"
             " WHERE node_type=:node_type AND node_id=:node_id"
@@ -2794,201 +2790,125 @@ class _SqlGraphStoreBase(abc.ABC):
             return None, True
         return _merge_space(props, row[1]), False
 
-    def _fetch_edges_for_node(
-        self,
-        node_id: str,
-        cap: int,
-        out: bool,
-        pack_set: set[str] | None = None,
-        include_unpackaged: bool = False,
-        space_set: set[str] | None = None,
-    ) -> list[tuple[str, str, str, Any]]:
-        """Default per-node candidate-edge fetch (one query, LIMIT cap).
-        Column order is always (other_type, other_id, relation, properties)
-        regardless of direction, so callers never branch on direction to
-        read a row.
+    def _edge_groups(
+        self, frontier: list[str], direction: str, visited: set[str]
+    ) -> list[list[deque[_EdgeGroup]]]:
+        """Read the edge keys of ``frontier``. Each node gets one queue of groups for
+        each direction that has edges: outgoing first, by relation name in a queue.
 
-        When ``pack_set``/``space_set`` are given, their filters
-        (``_pack_where`` / ``space_id IN (...)``) are pushed into this
-        query's WHERE clause — joined against ``graph_nodes`` for the
-        "other" endpoint — so ``LIMIT :cap`` applies AFTER filtering, not
-        before (issue #62, and issue #52 for the space leg). Unlike
-        ``pack_id`` (a JSON property), ``space_id`` is a real column, so no
-        JSON extraction helper is needed — a plain ``IN`` clause suffices.
+        The read has no ``LIMIT``, because the traversal must know every group
+        before it shares the limit. It reads keys only, so nothing here knows
+        which groups have a readable neighbour (#937).
 
-        #809 10.1: an edge whose other endpoint is a revision node
-        (``vrev:``) is dropped in SQL, ahead of ``LIMIT``, on both branches.
-        ``find_neighbors`` refuses a revision anchor before this runs."""
-        edges = self._table("graph_edges")
-        anchor_col = "from_id" if out else "to_id"
-        other_type_col = "to_type" if out else "from_type"
-        other_id_col = "to_id" if out else "from_id"
-
-        if pack_set is None and space_set is None:
-            sql = (
-                f"SELECT {other_type_col}, {other_id_col}, relation, properties"
-                f" FROM {edges} WHERE {anchor_col}=:nid AND {not_content_sql(other_id_col)} LIMIT :cap"
-            )
-            return self._fetch_all(sql, {"nid": node_id, "cap": cap})
-
-        nodes = self._table("graph_nodes")
-        where_clauses: list[str] = []
-        params: dict[str, Any] = {"nid": node_id, "cap": cap}
-        if pack_set is not None:
-            pack_where, pack_params = self._pack_where(
-                "n.properties", "e.properties", pack_set, include_unpackaged, "fe"
-            )
-            where_clauses.append(pack_where)
-            params.update(pack_params)
-        if space_set is not None:
-            placeholders, space_params = self._in_placeholders(sorted(space_set), "fesp")
-            where_clauses.append(f"n.space_id IN ({placeholders})")
-            params.update(space_params)
-        extra_where = " AND ".join(where_clauses)
-        sql = (
-            f"SELECT e.{other_type_col}, e.{other_id_col}, e.relation, e.properties"
-            f" FROM {edges} e"
-            f" JOIN {nodes} n ON n.node_type=e.{other_type_col} AND n.node_id=e.{other_id_col}"
-            f" WHERE e.{anchor_col}=:nid AND {not_content_sql('e.' + other_id_col)} AND {extra_where}"
-            f" LIMIT :cap"
-        )
-        return self._fetch_all(sql, params)
-
-    def _prefetch_frontier(
-        self,
-        frontier_ids: list[str],
-        cap: int,
-        out: bool,
-        pack_set: set[str] | None = None,
-        include_unpackaged: bool = False,
-        space_set: set[str] | None = None,
-    ) -> dict[str, list[tuple[str, str, str, Any]]]:
-        """HOOK — default per-row prefetch (one query per frontier node,
-        reproducing LocalGraphStore's historical behavior). PgGraphStore's
-        adopter overrides this with a single unnest+LATERAL batch query (see
-        module docstring)."""
-        return {
-            fid: self._fetch_edges_for_node(fid, cap, out, pack_set, include_unpackaged, space_set)
-            for fid in frontier_ids
-        }
-
-    def _batch_node_props(
-        self, pairs: set[tuple[str, str]]
-    ) -> dict[tuple[str, str], dict[str, Any]]:
-        """HOOK — default per-pair prop fetch. PgGraphStore's adopter
-        overrides this with a single unnest+JOIN batch query."""
-        result: dict[tuple[str, str], dict[str, Any]] = {}
-        for node_type, node_id in pairs:
-            try:
-                props = self.get_node(node_type, node_id)
-            except GraphPropertyCorruptionError:
-                # #402: a corrupted node must never enter props_cache disguised
-                # as an "unpackaged" node (see _expand's pack_set branch) --
-                # omitting it here makes the existing `if not other_props:
-                # continue` in _expand exclude it, same as a missing pair.
-                logger.warning(
-                    "skipping corrupted graph node during BFS expansion: node_type=%s node_id=%s",
-                    node_type, node_id,
-                )
+        #809 10.1: an edge whose other endpoint is a revision node (``vrev:``) is
+        dropped here. ``find_neighbors`` refuses a revision anchor before this runs."""
+        nodes: dict[str, list[deque[_EdgeGroup]]] = {node_id: [] for node_id in frontier}
+        for out in (True, False):
+            if direction not in ("both", "out" if out else "in"):
                 continue
-            if props:
-                result[(node_type, node_id)] = props
-        return result
+            own, other = ("from_id", "to_id") if out else ("to_id", "from_id")
+            member, transform = self._dialect.in_string_array(own, ":frontier")
+            found: dict[str, dict[str, list[str]]] = {}
+            for node_id, relation, other_id in self._fetch_all(
+                f"SELECT {own}, relation, {other} FROM {self._table('graph_edges')}"
+                f" WHERE {member} AND {not_content_sql(other)}",
+                {"frontier": transform(frontier)},
+            ):
+                if other_id not in visited:
+                    found.setdefault(node_id, {}).setdefault(relation, []).append(other_id)
+            for node_id, relations in found.items():
+                nodes[node_id].append(deque(
+                    _EdgeGroup(node_id, out, relation, relations[relation]) for relation in sorted(relations)
+                ))
+        return [queues for queues in nodes.values() if queues]
 
-    def _expand(
+    def _confirm_neighbors(
         self,
-        direction: str,
-        batch: dict[str, list],
-        current_id: str,
-        current_depth: int,
-        remaining: int,
+        groups: list[_EdgeGroup],
+        size: int,
         visited: set[str],
-        results: list[dict[str, Any]],
-        next_level: list[tuple[str, int]],
-        limit: int,
         pack_set: set[str] | None,
         include_unpackaged: bool,
-        props_cache: dict[tuple[str, str], dict[str, Any]],
-        space_set: set[str] | None = None,
-    ) -> None:
-        """Consume one node's prefetched candidate edges for one direction."""
-        is_out = direction == "out"
-        for other_type, other_id, relation, edge_props_raw in batch.get(current_id, [])[:remaining]:
-            if len(results) >= limit:
-                break
-            if other_id in visited:
+        space_set: set[str] | None,
+    ) -> tuple[int, int]:
+        """Read the next ``size`` candidates of ``groups`` in equal shares, and move the
+        readable ones to ``ready``. Returns (candidates read, readable ones).
+
+        The space and pack filters run here in SQL and again in Python (#62, #52).
+        SQL drops a row before its properties are read and decoded, so a hub with
+        few neighbours in the requested scope stays cheap."""
+        share = max(1, size // len(groups))
+        read = readable = 0
+        for out in (True, False):
+            batch: list[tuple[_EdgeGroup, str]] = []
+            for group in groups:
+                if group.out is out:
+                    for _ in range(share):
+                        if not group.skip_unread(visited):
+                            break
+                        batch.append((group, group.unread.pop()))
+            if not batch:
                 continue
-            other_props = props_cache.get((other_type, other_id))
-            if not other_props:
-                continue
+            keys = [group.edge_key(other_id) for group, other_id in batch]
+            values = ", ".join(f"(:f{i}, :r{i}, :t{i})" for i in range(len(keys)))
+            params: dict[str, Any] = {
+                f"{name}{i}": part for i, key in enumerate(keys) for name, part in zip("frt", key, strict=True)
+            }
+            where = f"(e.from_id, e.relation, e.to_id) IN (VALUES {values})"
             if space_set is not None:
-                # Redundant for the common case: SQL already filtered on the
-                # real `space_id` column ahead of LIMIT (see
-                # _fetch_edges_for_node). Kept as defense-in-depth for the one
-                # divergent case _merge_space documents — an explicit
-                # caller-supplied props["space"] wins over the column — so a
-                # node whose properties JSON disagrees with its column is
-                # still caught here rather than leaking cross-space.
-                if not _space_passes(other_props, space_set):
-                    continue
-            # #402 finding 4: a corrupted edge must always be excluded, not
-            # only when a pack filter is active. This check used to live
-            # inside the `if pack_set is not None:` branch below, so the
-            # default find_neighbors(..., pack_ids=None) call path returned
-            # corrupted edges as if they were normal relationships,
-            # contradicting this function's own "must always be excluded"
-            # intent. It now runs unconditionally, before any pack-specific
-            # logic, and `edge_props` remains available for the pack_set
-            # branch's own use below.
-            edge_props, edge_corrupted = decode_properties(edge_props_raw)
-            if edge_corrupted:
-                logger.warning(
-                    "skipping corrupted graph edge during BFS expansion: from_id=%s relation=%s to_id=%s",
-                    current_id if is_out else other_id, relation, other_id if is_out else current_id,
-                )
-                continue
+                # COALESCE keeps idx_nodes_space out of the plan. With one space and no
+                # statistics, SQLite would start there and read every node of the space.
+                member, transform = self._dialect.in_string_array("COALESCE(n.space_id, '')", ":spaces")
+                where += f" AND {member}"
+                params["spaces"] = transform(sorted(space_set))
             if pack_set is not None:
-                # Provably redundant for SCALAR pack_id values only: SQL
-                # already applied this same policy (via _pack_where /
-                # json_truthy_text) before LIMIT ran, so for a string/
-                # number/boolean/null pack_id this can never reject a row
-                # that reached here. It stays real, load-bearing defense
-                # for a non-scalar pack_id (a JSON object/array) — SQL's
-                # json_truthy_text falls through to a raw JSON-serialized
-                # ELSE for those (undefined relative to Python, see its
-                # docstring), so a composite pack_id can slip past the SQL
-                # filter and only get caught here. Do not delete this
-                # thinking it is dead code.
-                other_pass = _node_passes(other_props, pack_set, include_unpackaged)
-                if not other_pass:
-                    continue
-                # The `True` here says "the anchor side already passed". That
-                # holds for the anchor this call was given, but NOT for a
-                # same-node_id row in another pack: the edge fetch matches on
-                # from_id/to_id identify one global edge key, so the fetched
-                # endpoint row is the same graph node selected by the edge.
-                # Confidentiality is preserved by the fetch's own JOIN, which
-                # pack-filters the OTHER endpoint in SQL -- not by
-                # _edge_passes. See _pack_where's docstring.
-                from_pass, to_pass = (True, other_pass) if is_out else (other_pass, True)
-                if not _edge_passes(edge_props, from_pass, to_pass, pack_set):
-                    continue
-            visited.add(other_id)
-            results.append({
-                "properties": other_props,
-                "labels": [other_type],
-                "relation_type": relation,
-                "relationship_types": [relation],
-                "depth": current_depth + 1,
-                # Canonical endpoints of the edge just traversed. Both ids are
-                # already in hand here (no extra query), and they are the only
-                # place the *direction* survives: find_neighbors is usually
-                # called with direction="both", and the caller's anchor is not
-                # the edge source once depth > 1.
-                "from_id": current_id if is_out else other_id,
-                "to_id": other_id if is_out else current_id,
-            })
-            next_level.append((other_id, current_depth + 1))
+                pack_where, pack_params = self._pack_where(
+                    "n.properties", "e.properties", pack_set, include_unpackaged, "fn"
+                )
+                where += f" AND {pack_where}"
+                params.update(pack_params)
+            end = "to" if out else "from"
+            # A table with the old composite key can hold two node types for one id,
+            # so one edge key can have several rows. The first readable type wins.
+            rows: dict[tuple[str, str, str], list[Any]] = {}
+            for row in self._fetch_all(
+                "SELECT e.from_id, e.relation, e.to_id, n.node_type, e.properties, n.properties, n.space_id"
+                f" FROM {self._table('graph_edges')} e JOIN {self._table('graph_nodes')} n"
+                f" ON n.node_type=e.{end}_type AND n.node_id=e.{end}_id WHERE {where}",
+                params,
+            ):
+                rows.setdefault((row[0], row[1], row[2]), []).append(row[3:])
+            read += len(batch)
+            for (group, other_id), key in zip(batch, keys, strict=True):
+                for node_type, raw_edge, raw_node, space_id in sorted(rows.get(key, ()), key=lambda row: row[0]):
+                    # #402: a corrupted node or edge is skipped with or without a
+                    # filter. It must not look like an unpackaged one.
+                    props, corrupted = decode_properties(raw_node)
+                    if corrupted:
+                        logger.warning(
+                            "skipping corrupted graph node during BFS expansion: node_type=%s node_id=%s",
+                            node_type, other_id,
+                        )
+                        continue
+                    edge_props, corrupted = decode_properties(raw_edge)
+                    if corrupted:
+                        logger.warning(
+                            "skipping corrupted graph edge during BFS expansion: from_id=%s relation=%s to_id=%s",
+                            *key,
+                        )
+                        continue
+                    props = _merge_space(props, space_id)
+                    # These checks repeat the SQL filters, and they are not dead code.
+                    # An explicit props["space"] wins over the column in _merge_space,
+                    # so the two can differ. A composite pack_id (JSON object or array)
+                    # reads differently in SQL and in Python (see json_truthy_text).
+                    # The side the traversal came from already passed the filter.
+                    passes = _node_passes(props, pack_set, include_unpackaged) and _space_passes(props, space_set)
+                    if props and passes and _edge_passes(edge_props, True, passes, pack_set):
+                        group.ready.append((other_id, node_type, props))
+                        readable += 1
+                        break
+        return read, readable
 
     def find_neighbors(
         self,
@@ -3000,20 +2920,20 @@ class _SqlGraphStoreBase(abc.ABC):
         include_unpackaged: bool = False,
         spaces: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """BFS neighbour traversal, processed one depth-level at a time (see
-        module docstring's "_prefetch_frontier / _batch_node_props HOOKS").
+        """BFS neighbour traversal, one depth level at a time. See
+        ``GraphStore.find_neighbors`` for the contract.
 
-        ``spaces`` (issue #52): strict space-membership filter, pushed into
-        the SQL WHERE clause ahead of LIMIT (``_fetch_edges_for_node``) —
-        same "filter before limit, not after" discipline as ``pack_ids``
-        (issue #62), and cheaper since ``space_id`` is a real column, not a
-        JSON property. No "include unspaced" escape hatch, matching the
-        BM25/vector legs' strict semantics."""
+        Each level groups its candidate edges by (frontier node, direction,
+        relation), and every group with a readable neighbour gives one in turn
+        (#937). ``take`` finds the next readable neighbour of one group.
+        ``turns`` gives the turns. A group without a readable neighbour takes no
+        turn, so rows outside the filters change neither the order nor the set."""
         self._require_available()
+        # #347: no query for a call that can return nothing.
         # #809 10.1: a revision node is not a neighbour and not an anchor.
         # Its edges carry version content, which only the version read tool
         # reads with a time condition.
-        if is_content_id(node_id):
+        if limit <= 0 or depth <= 0 or is_content_id(node_id):
             return []
         # issue #147 §3.4(a): `pack_ids=[]` must NOT collapse into `pack_set
         # = None` ("no filter") the way `set(pack_ids) if pack_ids else
@@ -3026,83 +2946,102 @@ class _SqlGraphStoreBase(abc.ABC):
             return []
         space_set: set[str] | None = set(spaces) if spaces else None
 
-        if pack_set is not None or space_set is not None:
-            anchor_props, anchor_corrupted = self._fetch_node_props_by_id(node_id)
-            if anchor_corrupted or not _node_passes(anchor_props or {}, pack_set, include_unpackaged):
-                return []
-            if not _space_passes(anchor_props or {}, space_set):
-                return []
-        elif limit > 0 and depth > 0:
-            # #402 gap 2: the unfiltered path (no pack_ids/spaces) skipped
-            # the anchor's own corruption check entirely, so a corrupted
-            # anchor's neighbours were returned as if the anchor were
-            # healthy. Gated on limit>0 and depth>0 so the pre-existing,
-            # separately-tracked "limit<=0 (or depth<=0) -> [] with zero
-            # queries" contract for this path (see find_neighbors' docstring
-            # in _graph_protocol.py, issue #347) is not regressed: the BFS
-            # loop below already returns [] with no query in either case, so
-            # this check would only add an avoidable query there.
-            _anchor_props, anchor_corrupted = self._fetch_node_props_by_id(node_id)
-            if anchor_corrupted:
-                return []
+        # #402 gap 2: a corrupted anchor has no neighbours, with or without a filter.
+        anchor_props, anchor_corrupted = self._fetch_node_props_by_id(node_id)
+        if (
+            anchor_corrupted
+            or not _node_passes(anchor_props or {}, pack_set, include_unpackaged)
+            or not _space_passes(anchor_props or {}, space_set)
+        ):
+            return []
 
         visited: set[str] = {node_id}
         results: list[dict[str, Any]] = []
-        level: list[tuple[str, int]] = [(node_id, 0)]
+        pending = 0  # neighbours in the ``ready`` queues
+        missed = 0  # candidates read since the last result that gave none
 
-        while level and len(results) < limit:
-            expandable = [nid for nid, d in level if d < depth]
+        def take(group: _EdgeGroup, level: list[_EdgeGroup]) -> tuple[str, str, dict[str, Any]] | None:
+            nonlocal pending, missed
+            while True:
+                while group.ready:
+                    entry = group.ready.popleft()
+                    pending -= 1
+                    if entry[0] not in visited:
+                        missed = 0
+                        return entry
+                    missed += 1
+                if not group.skip_unread(visited):
+                    return None
+                # Properties can be large, so read about as many as the limit still
+                # needs, for this group and for the others that hold less than their
+                # share of the open places. When checks reject many candidates, the
+                # reads grow.
+                places = limit - len(results)
+                fair = max(1, places // len(level))
+                size = min(_NEIGHBOR_CHUNK, max(places - pending, fair, missed))
+                others = (g for g in level if g is not group and g.unread and len(g.ready) < fair)
+                groups = [group, *islice(others, max(0, size - 1 - pending))]
+                read, readable = self._confirm_neighbors(
+                    groups, size, visited, pack_set, include_unpackaged, space_set
+                )
+                pending += readable
+                missed += read - readable
 
-            out_batch: dict[str, list] = {}
-            in_batch: dict[str, list] = {}
-            if expandable:
-                if direction in ("out", "both"):
-                    out_batch = self._prefetch_frontier(
-                        expandable, limit, out=True,
-                        pack_set=pack_set, include_unpackaged=include_unpackaged,
-                        space_set=space_set,
-                    )
-                if direction in ("in", "both"):
-                    in_batch = self._prefetch_frontier(
-                        expandable, limit, out=False,
-                        pack_set=pack_set, include_unpackaged=include_unpackaged,
-                        space_set=space_set,
-                    )
+        def turns(nodes: list[list[deque[_EdgeGroup]]]) -> Iterator[tuple[_EdgeGroup, tuple[str, str, dict[str, Any]]]]:
+            columns = zip_longest(*(queue for queues in nodes for queue in queues))
+            level = [group for column in columns for group in column if group is not None]
+            opened: list[_EdgeGroup] = []
+            # First every node opens one group, then every node opens a second one.
+            # A node changes its direction after each group that gave a neighbour.
+            while nodes:
+                for queues in nodes:
+                    while queues:
+                        group = queues[0].popleft()
+                        entry = take(group, level)
+                        if entry is not None:
+                            queues.append(queues.pop(0))
+                        queues[:] = filter(None, queues)
+                        if entry is not None:
+                            opened.append(group)
+                            yield group, entry
+                            break
+                nodes = [queues for queues in nodes if queues]
+            while opened:
+                still_open = []
+                for group in opened:
+                    entry = take(group, opened)
+                    if entry is not None:
+                        still_open.append(group)
+                        yield group, entry
+                opened = still_open
 
-            candidate_pairs: set[tuple[str, str]] = set()
-            for rows in out_batch.values():
-                candidate_pairs.update((c1, c2) for c1, c2, _rel, _props in rows)
-            for rows in in_batch.values():
-                candidate_pairs.update((c1, c2) for c1, c2, _rel, _props in rows)
-            props_cache = self._batch_node_props(candidate_pairs)
-
-            next_level: list[tuple[str, int]] = []
-
-            for current_id, current_depth in level:
-                if current_depth >= depth:
-                    continue
-
-                if direction in ("out", "both"):
-                    remaining = limit - len(results)
-                    if remaining > 0:
-                        self._expand(
-                            "out", out_batch, current_id, current_depth, remaining,
-                            visited, results, next_level, limit, pack_set,
-                            include_unpackaged, props_cache, space_set,
-                        )
-
-                if direction in ("in", "both"):
-                    remaining = limit - len(results)
-                    if remaining > 0:
-                        self._expand(
-                            "in", in_batch, current_id, current_depth, remaining,
-                            visited, results, next_level, limit, pack_set,
-                            include_unpackaged, props_cache, space_set,
-                        )
-
-            level = next_level
-
-        return results[:limit]
+        frontier = [node_id]
+        for hop in range(1, depth + 1):
+            nodes = self._edge_groups(frontier, direction, visited)
+            frontier = []
+            pending = missed = 0
+            for group, (other_id, node_type, props) in turns(nodes):
+                from_id, relation, to_id = group.edge_key(other_id)
+                visited.add(other_id)
+                frontier.append(other_id)
+                results.append({
+                    "properties": props,
+                    "labels": [node_type],
+                    "relation_type": relation,
+                    "relationship_types": [relation],
+                    "depth": hop,
+                    # Canonical endpoints of the edge just traversed. They are the
+                    # only place the *direction* survives: find_neighbors is usually
+                    # called with direction="both", and the caller's anchor is not
+                    # the edge source once depth > 1.
+                    "from_id": from_id,
+                    "to_id": to_id,
+                })
+                if len(results) >= limit:
+                    return results
+            if not frontier:
+                break
+        return results
 
     def find_path(
         self, from_id: str, to_id: str, max_depth: int = 4
@@ -3111,7 +3050,7 @@ class _SqlGraphStoreBase(abc.ABC):
         ``max_depth`` is a hop bound).
 
         #402 finding 3: corrupted data is always excluded, mirroring
-        ``_expand()``'s contract for ``find_neighbors()`` -- a corrupted
+        ``_confirm_neighbors()``'s contract for ``find_neighbors()`` -- a corrupted
         start node has no path from it, a corrupted edge is never
         traversed, and a corrupted destination/intermediate node is never
         enqueued or matched.
@@ -3614,9 +3553,7 @@ class _SqlGraphStoreBase(abc.ABC):
         ahead of ``LIMIT`` instead of applied in Python after truncation
         (issue #62: a hub whose first ``limit`` edges are all out-of-pack
         could starve every in-pack neighbour before the Python filter ever
-        saw them). Both ``_fetch_edges_for_node`` (below) and
-        ``PGGraphStore._batch_frontier_edges`` call this one method, so a
-        future change to the policy cannot silently diverge between them.
+        saw them). ``_confirm_neighbors`` is the caller on both backends.
 
         Written for a candidate edge whose "current" endpoint has already
         passed ``_node_passes``, which is what lets this reduce to two
@@ -3624,8 +3561,8 @@ class _SqlGraphStoreBase(abc.ABC):
         ``_edge_passes`` (``src_passes`` is then always True).
 
         The anchor is resolved by ``_fetch_node_props_by_id`` and the edge
-        fetch uses the global endpoint ids. Both queries join the endpoint
-        node when a pack or space filter is active, so the SQL predicate is
+        fetch uses the global endpoint ids. The query joins the endpoint
+        node, so the SQL predicate is
         applied before the traversal limit. Keep that JOIN as the
         confidentiality boundary; the Python predicate remains defense in
         depth for malformed composite property values.
@@ -3641,9 +3578,8 @@ class _SqlGraphStoreBase(abc.ABC):
         optional): ``_graph_expand``/``ImpactEngine`` now call
         ``find_neighbors(pack_ids=sorted(readable_scope))`` with the
         caller's FULL readable-pack scope -- every non-private pack in the
-        deployment, not a small hand-typed filter -- on every BFS frontier
-        query this method's callers (``_fetch_edges_for_node``,
-        ``pg_graph_store.py::_batch_frontier_edges``) issue. The old
+        deployment, not a small hand-typed filter -- on every confirmation
+        query of the traversal. The old
         ``_in_placeholders``-per-value expansion would blow past SQLite's
         bind-variable cap at that scale ("too many SQL variables"), and the
         callers that could hit it (``impact.py::analyse``'s bare
@@ -3679,8 +3615,9 @@ class _SqlGraphStoreBase(abc.ABC):
         all, because it backs AUTHORIZATION reads and data outside every
         pack is outside every read scope (#143 invariant 5). Neither of them
         touches ``source``/``source_id`` -- that is ``_export_nodes_where``,
-        the pack-EXPORT predicate, whose 3-way OR is unusable for an access
-        decision because those two properties are caller-written.
+        the predicate of the unscoped bulk export. Its 3-way OR is unusable
+        for an access decision because those two properties are
+        caller-written.
 
         TYPE PARITY, stated precisely (it is not uniform, and an earlier
         draft of this docstring overclaimed it): for a pack_id that is a
@@ -3751,8 +3688,9 @@ class _SqlGraphStoreBase(abc.ABC):
         self, pack_ids: list[str], limit: int, space: str | None = None
     ) -> list[dict[str, Any]]:
         """Authorization-scoped node export (issue #147 §3.4(b)) -- the
-        ``export_nodes``/``count_exported_nodes`` counterpart for a READ
-        path caller instead of a pack-export/fork tool. Differs from
+        ``export_nodes``/``count_exported_nodes`` counterpart. The MCP and
+        REST node lists, pack export and pack fork all call this scoped method.
+        Nothing under ``opencrab/`` or ``apps/`` calls ``export_nodes``. Differs from
         ``export_nodes`` in exactly the ways that matter for authorization:
         pack_id ONLY (never ``source``/``source_id`` -- ``export_nodes``'s
         3-way OR is deliberately loose for its bulk-export use case, but
@@ -4152,8 +4090,8 @@ class _SqlGraphStoreBase(abc.ABC):
 
             for other_ntype, other_nid, relation, edge_props_raw, anchor_props_raw in self._fetch_all_json_safe(build):
                 # #402 (round 6): the edge's own properties must be decode-
-                # checked here too, matching _expand()'s "must always be
-                # excluded" contract. Without this, a corrupted edge row
+                # checked here too: find_neighbors always excludes a
+                # corrupted edge. Without this, a corrupted edge row
                 # still passed the anchor/other/pack-membership SQL filter
                 # above and was returned as an ordinary relationship,
                 # because only the far-side NODE was ever decode-checked
@@ -4234,7 +4172,7 @@ class _SqlGraphStoreBase(abc.ABC):
             rows = self._fetch_all(sql, {"nid": node_id, "lim": limit, **rel_params})
             for to_type, to_id, relation, edge_props_raw, anchor_props_raw in rows:
                 # #402 (round 6): decode-check the edge itself, matching
-                # _expand()'s contract. find_by_relations (unscoped) has no
+                # find_neighbors' contract. find_by_relations (unscoped) has no
                 # edge-property SQL condition at all, and previously never
                 # fetched or checked the edge's properties column -- a
                 # corrupted edge row was returned as an ordinary

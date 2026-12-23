@@ -23,8 +23,8 @@ completeness lemma: **nothing here deletes a registry row.** A creating call
 (``pack_create``, ``pack_ingest(create_if_missing=True)``, ``pack_fork``)
 deletes only the row that it reserved itself, and only when it fails BEFORE the
 content writer is ever called, where "no content exists" follows from control
-flow rather than from a probe. Once the writer has run, a pack that cannot be
-finalised is demoted to ``partial`` instead. The operator function
+flow rather than from a probe. Once the writer has run, no failure deletes the
+row: it stays ``creating`` or is demoted to ``partial``. The operator function
 ``opencrab.pack.load.delete_pack`` removes a whole pack and is separate.
 
 "Finalised" is narrower than "everything went well", and the two ``status``

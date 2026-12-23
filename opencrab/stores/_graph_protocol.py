@@ -268,10 +268,8 @@ class GraphStore(Protocol):
         ----------
         direction: "out", "in", or "both".
         depth: max hop count (0 returns no neighbours).
-        limit: max results returned; also caps per-node/per-direction
-            fan-out during traversal (a "remaining slot" budget — see
-            local_graph_store.find_neighbors's docstring for the hub
-            fan-out performance rationale).
+        limit: max results returned. ``limit <= 0`` or ``depth <= 0`` returns
+            ``[]`` without a query (#347).
         pack_ids / include_unpackaged: the shared 3-rule pack filter policy
             (see opencrab/stores/_graph_common.py's ``_node_passes`` /
             ``_edge_passes``): nodes outside ``pack_ids`` (or unpackaged,
@@ -281,10 +279,13 @@ class GraphStore(Protocol):
             endpoints pass the node filter. The anchor itself must also
             pass, or the whole call returns ``[]``.
         spaces: optional space allow-list (issue #52). Strict membership —
-            unlike ``pack_ids`` there is no "include unspaced" mode. Every
-            node visited (anchor included) must have its space in this
-            list, or the whole call returns ``[]``. Pushed into the SQL
-            ahead of any LIMIT (``space_id`` is a real column).
+            unlike ``pack_ids`` there is no "include unspaced" mode. A node
+            whose space is not in this list is dropped and does not expand
+            traversal. The anchor must also have its space in this list, or
+            the whole call returns ``[]``.
+
+        Both filters apply before ``limit``, so an excluded neighbour never
+        takes the place of a readable one (#62, #52).
 
         Returns a list of dicts, each shaped:
             {"properties": dict, "labels": [str], "relation_type": str,
@@ -295,13 +296,25 @@ class GraphStore(Protocol):
         ``direction="both"`` the anchor may be either side, and at depth > 1
         neither endpoint is the anchor). Consumers must treat their absence
         as "unknown", never as "the anchor is the source".
-        A neighbour appears once. When two nodes are joined by an edge in
-        each direction and ``direction="both"``, the outgoing edge is the one
-        reported: each hop reads the outgoing edges first and skips a node it
-        already visited (#92).
-        Ordering is backend-native (edge-table insertion/scan order) — not
-        guaranteed identical across backends when a LIMIT truncates a
-        high-degree hub.
+
+        Selection and order (#937): nearer neighbours come first. Within one
+        depth, the candidate edges form groups by (frontier node, direction,
+        relation). Every group gives one neighbour in turn, until ``limit``.
+        The first group of every frontier node comes before the second group of
+        any node. The groups of one node alternate between outgoing and
+        incoming, outgoing first, by relation name in each direction. Edges in
+        a group go in the order of the neighbour id. Names and ids compare by
+        code point. Only a group that gives a neighbour takes a turn, and an
+        excluded candidate costs its group nothing. So rows outside
+        ``pack_ids`` or ``spaces`` never change the result.
+
+        A hub with more neighbours than ``limit`` thus returns both directions
+        and its rare relations. The result does not depend on the storage
+        order, on edge properties or on the backend. A neighbour that several
+        edges reach appears once, with the edge selected first. So when two
+        nodes are joined by one edge in each direction and the anchor has no
+        other relation, the outgoing edge is the one reported (#92). With more
+        relations, the incoming edge can have the earlier turn.
         Unknown ``node_id``: returns ``[]`` (there is nothing to expand from;
         this is NOT an error condition).
         """
@@ -494,6 +507,10 @@ class GraphStoreExtended(Protocol):
             shared).
           - ``list_nodes`` / ``list_sources`` / ``get_audit_log`` on
             ``_sql_doc_base.py`` (LocalSQLDocStore + PgDocStore, shared).
+          - ``find_neighbors`` (issue #347) on ``_sql_graph_base.py``. The
+            guard also covers ``depth <= 0``, and it runs before the anchor
+            lookup, so a call with ``pack_ids`` or ``spaces`` runs no query
+            either.
           - ``keyword_search`` (issue #139) on the 2 doc stores that
             implement it, separately (NOT shared via ``_sql_doc_base.py``):
             ``local_sql_doc_store.py`` and ``pg_doc_store.py``.
@@ -514,14 +531,6 @@ class GraphStoreExtended(Protocol):
             change accompanies this bullet.
         Explicitly NOT covered, left as pre-existing/tracked-separately
         gaps rather than silently absorbed into this contract:
-          - ``find_neighbors``. The BFS loop boundary (``while level and
-            len(results) < limit``) yields ``[]`` for ``limit <= 0`` when
-            neither ``pack_ids`` nor ``spaces`` is passed. When a non-empty
-            ``pack_ids`` or ``spaces`` argument IS passed,
-            ``_fetch_node_props_by_id`` is already called once before the
-            loop starts -- so the no-query half of the contract still fails
-            whenever a scope argument is non-empty. Tracked as a separate
-            issue (#347).
           - ``bm25_fingerprint`` on ``_sql_doc_base.py`` (no graph store
             implements it), which accepts a ``limit`` but never applies
             it: it is a whole-table ``COUNT(*)`` staleness probe and a
@@ -619,10 +628,11 @@ class GraphStoreExtended(Protocol):
     #
     # These 4 methods exist because the 4 above (``get_node_by_id``,
     # ``export_nodes``, ``count_exported_nodes``, ``export_edges``) are
-    # deliberately broad bulk-export surfaces rather than authorization
-    # predicates. The scoped methods keep their existing pack-export use case
-    # separate from permission checks (see issue #147 §3.4(b)/§8). This is a
-    # new surface, not a signature change to the 4 existing methods above.
+    # deliberately broad surfaces rather than authorization predicates
+    # (issue #147). The MCP and REST lists and counts, pack export and pack
+    # fork go through the scoped methods. Nothing
+    # under ``opencrab/`` or ``apps/`` calls the plain ``export_nodes``, ``export_edges`` and
+    # ``count_exported_nodes``.
     # ------------------------------------------------------------------
 
     def export_nodes_scoped(

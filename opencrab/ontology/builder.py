@@ -188,7 +188,7 @@ class OntologyBuilder:
         converge owner stamps, or transfer pack ownership. Every
         client-reachable path keeps the default.
 
-        ``pack_anchor`` (#170, design v4 §3.4) opts into writing ONE
+        ``pack_anchor`` (#170) opts into writing ONE
         specific node: the pack's own graph anchor. When True, the call must
         ALSO be shaped exactly like that anchor write -- ``space ==
         "resource"``, ``node_type == "Dataset"``, and ``node_id ==

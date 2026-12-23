@@ -263,8 +263,9 @@ SELECT COUNT(*) FROM graph_nodes
 노드가 어느 팩에도 안 걸린 경우다. `load.fallback_tag_without_pack_id_counts()` 가 그
 잔여의 존재를 전역(팩 비한정)으로 탐지한다(localcrab #164) — 실제로 그런 행이 나오면
 어떻게 닫을지(생산자 `pack_id` 필수화 vs 주기적 sweep), 그리고 이 함수를 실제 진단
-표면에 연결할지는 localcrab #325 가 다룬다(이 함수를 호출하는 프로덕션 코드는 현재
-저장소에 없다 — `pack_live_counts`/`incremental_finalize` 계열 전부 테스트 전용).
+표면에 연결할지는 localcrab #325 가 다룬다(`fallback_tag_without_pack_id_counts()`를
+호출하는 프로덕션 코드는 현재 저장소에 없다. `live_pack_state`와 `incremental_finalize`는
+`opencrab/versions/migration.py`가 부른다).
 
 ### 2. `pack_live_counts()` 는 `int | None` 을 돌려준다
 
@@ -374,9 +375,13 @@ row-at-a-time 기록은 되돌리지 않는다. 단일 SQLite 모드는 일반 g
   잡지만 실행 시작 시점의 상태를 고정하지는 않는다.
 - **거부**: 미바인딩 principal 은 `add_edge` 의 `current_principal()`(`LookupError`)이나 `load_edges`
   진입의 `RuntimeError` 로, 비소유 principal 은 `authorize` 로 거부된다. 둘 다 그래프 스토어
-  호출 전에 끝난다. 다른 팩 소유 엣지는 `edge_identity_conflict` 가 슬롯을 읽고 거부하므로 교체
+  호출 전에 끝난다. 단일 SQLite 에서는 `load_edges` 와 `load_nodes` 가 첫 행 전에 인가하므로 쓸 수 없는
+  팩이면 행마다 err 를 세지 않고 `PackNotFoundError` 나 `PackForbiddenError` 로 끝난다(#732). 여러 팩을
+  도는 호출자는 이 예외를 팩 단위로 받는다. 다른 팩 소유 엣지는 `edge_identity_conflict` 가 슬롯을 읽고 거부하므로 교체
   경로에 닿지 않는다. `pack_id` 없는 레거시 엣지, 읽은 뒤 digest 가 바뀐 엣지는
   `EdgeIdentityConflict` 로 남아 err 에 센다.
+- **도중에 다시 만들어진 팩**: 단일 SQLite 에서 `load_edges` 와 `load_nodes` 는 시작할 때의 팩 세대에만
+  쓴다(#732). 행 사이에 팩이 지워지고 같은 이름으로 다시 만들어지면 남은 행은 저장되지 않고 err 에 센다.
 - **속성 전체 교체**: 교체는 저장된 속성을 파일 행의 속성으로 통째로 덮어쓴다. 파일 행에 없는
   라이브 전용 속성은 사라진다. 노드 교체와 같다.
 - **같은 호출 안의 중복 키**: `normalize.REL_MAP` 이 여러 원라벨을 한 관계로 접으므로 한 파일에
