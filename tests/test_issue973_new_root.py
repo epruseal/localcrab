@@ -488,6 +488,19 @@ def test_a_run_killed_at_any_move_is_finished_by_the_next(lost, monkeypatch, at,
     _close_all(_make_four(settings_for(lost.folder)))
 
 
+def test_dropping_an_old_copy_can_be_killed(lost, monkeypatch):
+    """앞의 임시 폴더를 버리는 도중에 끊겨도 그 폴더는 여전히 자기 것이다."""
+    for at in (1, 2, 3):
+        with monkeypatch.context() as patch:
+            killer(patch, at, after=False)
+            with pytest.raises(Killed):
+                restore(lost.set_dir, settings_for(lost.folder))
+    assert "single-root.new" in os.listdir(lost.folder)
+    rc, said = restore(lost.set_dir, settings_for(lost.folder))
+    assert rc == 0, said
+    assert set(os.listdir(lost.folder)) - LOCKS == ROOT_FILES
+
+
 def test_a_list_left_beside_a_used_root_is_not_a_stopped_command(lost, monkeypatch):
     """다 옮긴 뒤에 끊기고 그 root를 이미 썼으면, 복원은 준 세트로 되돌린다. 목록은 막지 않는다."""
     with monkeypatch.context() as patch:
