@@ -461,14 +461,18 @@ def test_a_pack_that_cannot_be_written_is_not_embedded_and_the_loader_refuses(wo
     dep.embedder.assert_outside(1)
 
 
-def test_a_cut_input_is_refused_by_the_loader(world):
+@pytest.mark.parametrize(("cut", "prepared"), [("nodes", 0), ("chunks", 2)])
+def test_a_cut_input_is_not_embedded_and_the_loader_refuses(world, cut, prepared):
+    """청크 파일만 잘렸으면 적재기가 저장하는 노드까지는 잠금 앞에서 준비한다."""
     loads = world()
-    nodes, chunks = loads.file([_node("a")]), loads.file([_chunk(1), _chunk(2)])
-    seal_jsonl(chunks)
-    chunks.write_text(chunks.read_text(encoding="utf-8").splitlines(keepends=True)[0], encoding="utf-8")
+    files = {"nodes": loads.file([_node("a"), _node("b")]), "chunks": loads.file([_chunk(1), _chunk(2)])}
+    seal_jsonl(files[cut])
+    files[cut].write_text(files[cut].read_text(encoding="utf-8").splitlines(keepends=True)[0], encoding="utf-8")
     with pytest.raises(RuntimeError, match="완결 표지와 파일이 다르다"):
-        loads(nodes, chunks, prepared=True)
-    assert loads.held == [] and loads.rows()["chunks"] == {}
+        loads(files["nodes"], files["chunks"], prepared=True)
+    assert (len(loads.texts), loads.held) == (prepared, [])
+    rows = loads.rows()
+    assert (len(rows["nodes"]), rows["chunks"]) == (prepared, {})
 
 
 def test_nothing_is_written_when_the_lock_is_not_given(world):
