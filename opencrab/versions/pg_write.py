@@ -180,7 +180,8 @@ def trigger_name(exc: BaseException) -> str | None:
 
 
 def record(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any,
-           channel: str, hybrid: Any = None, loader_build: LoaderBuild | None = None) -> dict[str, Any]:
+           channel: str, hybrid: Any = None, loader_build: LoaderBuild | None = None,
+           expected_incarnation: str | int | None = None) -> dict[str, Any]:
     """판본 한 묶음을 기록한다. 공개 입구는 ``write.record_versions``를 거쳐 여기 온다."""
     if channel not in write.CHANNELS or (loader_build is not None and channel != 'loader'):
         raise ValueError('invalid version write channel')
@@ -190,6 +191,7 @@ def record(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: 
     with transaction(stores, preview=True) as db:
         authorize(stores.sql, principal, pack)
         generation = incarnation(db, pack)
+        write.require_incarnation(generation, expected_incarnation)
         if loader_build is not None:
             _build(db, graph._schema, pack, loader_build, preview=True)
         if parsed.dry_run:
