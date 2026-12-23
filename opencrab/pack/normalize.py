@@ -306,8 +306,9 @@ def resolve_node_space_type(space: str, node_type: str) -> tuple[str, str]:
          (미등록 타입, 그리고 subject/Document 처럼 다른 space 전용인 타입)
     """
     if node_type in NODE_TYPE_OVERRIDE and installed_schema(node_type) is None:
-        mapped = NODE_TYPE_OVERRIDE[node_type]
-        if mapped[0] == space or space_for_node_type(node_type) != space:
+        mapped, own = NODE_TYPE_OVERRIDE[node_type], space_for_node_type(node_type)
+        # space 가 없는 행에서 문법에 없는 타입의 own 도 None 이다. 둘을 같다고 보지 않는다
+        if own is None or own != space or mapped[0] == space:
             space, node_type = mapped
     if space_for_node_type(node_type) != space:
         return SPACE_DEFAULT_TYPE.get(space, (space, node_type))
