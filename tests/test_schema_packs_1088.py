@@ -405,6 +405,8 @@ def test_a_reinstall_updates_only_an_untouched_file(packs, home):
 def test_a_file_that_the_pack_does_not_own_stays(packs, home, how):
     packs("other")
     pack_registry.install_pack("other" if how == "other pack" else "demo")
+    if how == "other pack":
+        assert {p["name"]: p["installed"] for p in pack_registry.list_packs()} == {"demo": False, "other": True}
     path = home / "Widget.yaml"
     if how == "edited":
         path.write_text(path.read_text(encoding="utf-8") + "# mine\n", encoding="utf-8")
