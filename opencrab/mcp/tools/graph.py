@@ -504,7 +504,7 @@ def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, An
             "can be corrupt too, and the tool withholds those. Alternatively the tool "
             "withheld corrupt rows (see `property_decode_error_count`). A larger `limit` "
             "never returns those. COUNT and the page are separate queries, so concurrent "
-            "writes can also make them differ. Rows are ordered by node id. Useful for inspecting a pack's contents after ingest. "
+            "writes can also make them differ. Rows are ordered by node id unless order_by is given. Useful for inspecting a pack's contents after ingest. "
             "Version revision nodes (ids starting with vrev:) are left out of the rows and of "
             "total, so content_pack_list node_count can be larger; read versions with "
             "ontology_versions or ontology_get_node (#841). "
