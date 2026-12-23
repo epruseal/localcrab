@@ -3272,6 +3272,13 @@ def test_544_a_separate_display_id_is_refused_before_any_write(stack, claimed):
     assert [_snapshot(stack, "TextUnit", n) for n in ("other-node-544", "foreign-node-544")] == others
 
 
+def test_662_the_display_id_must_have_the_type_of_the_source_id(stack):
+    """검색은 `metadata.node_id`를 저장된 형 그대로 보여 준다. 정수 7은 노드 id "7"이 아니다."""
+    with pytest.raises(ValueError, match="node_id"):
+        _write(stack, text="본문", source_id="7", metadata={"node_id": 7})
+    _no_source_rows(stack, "7")
+
+
 @pytest.mark.parametrize("empty", [None, ""])
 def test_544_an_empty_display_id_is_harmless_and_accepted(stack, empty):
     """표시 id 결정은 `metadata.node_id or 저장 id` 라서 거짓 값은 표시를 바꾸지 못한다."""

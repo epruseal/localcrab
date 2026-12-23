@@ -230,13 +230,12 @@ class TestStandaloneEntryPoint:
         assert p.returncode != 0
         assert "OPENCRAB_API_KEY" in p.stderr
 
-    def test_stale_env_message_names_dotenv_sources(self, env):
-        """apps/api promotes repo .env into the environment at import time
-        (#88), so an operator who only cleared their shell needs to be told
-        where else to look."""
+    def test_stale_env_message_rules_out_dotenv_files(self, env):
+        """No entry point reads a .env file into the environment (#88), so the
+        message sends the operator to whatever launched the process."""
         _bootstrap()
         p = _run_module(env, {"LOCALCRAB_MCP_TOKEN": "leftover"})
-        assert ".env" in p.stderr
+        assert "No entry point reads a .env file" in p.stderr
 
 
 class TestServeFlagScope:

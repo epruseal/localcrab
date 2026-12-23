@@ -36,12 +36,10 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _LOST = "REST audit record lost"
 _QUESTION = "sentinel945 private question"
 
-# The app of ``python -m apps.api.main``, on the loopback address. No ``.env`` file is
-# read. The port is the last argument of the harness.
+# The app of ``python -m apps.api.main``, on the loopback address. The port is
+# the last argument of the harness.
 _RUNNER = (
-    "import sys, dotenv; "
-    "dotenv.load_dotenv = lambda *a, **k: False; "
-    "import uvicorn; "
+    "import sys, uvicorn; "
     "uvicorn.run('apps.api.main:app', host='127.0.0.1', port=int(sys.argv[-1]))"
 )
 
