@@ -1280,7 +1280,7 @@ evidence 노드는 같은 id의 청크를 가져야 하고, 같은 id의 evidenc
 
 `gates.score`의 resource `document_id` 검사와 `evidence_index` 연속성 검사는 이 본문 청크에도 적용된다.
 규칙 본문은 근거를 대체하지 않으므로 근거 추적성은 기존 evidence 연결로 판정한다.
-근거 추적성의 분모는 유형 스키마가 `evidence`를 하나 이상 요구하는 노드이고, 분자는 그 요구를 채운 노드다([관계의 요구](#관계의-요구-1093)). 적재기가 버릴 엣지는 근거가 아니다. 예를 들어 `policy`에서 `evidence`로 가는 `EVIDENCED_BY`는 문법에 없어 저장되지 않으므로 세지 않는다. 파일에 `evidence`에서 `claim`으로 가는 `SUPPORTS`를 바로 적은 근거는 센다.
+근거 추적성의 분모는 유형 스키마가 `evidence`를 하나 이상 요구하는 노드이고, 분자는 그 요구를 채운 노드다([관계의 요구](#관계의-요구-1093)). 적재기가 버릴 엣지는 근거가 아니다. 예를 들어 `policy`에서 `evidence`로 가는 `EVIDENCED_BY`는 문법에 없어 저장되지 않고, 유형이 `TextUnit`인 노드는 개념 공간의 `Topic`으로 저장되므로 세지 않는다. 파일에 `evidence`에서 `claim`으로 가는 `SUPPORTS`를 바로 적은 근거는 센다.
 `gates.dangling(..., ev_lt_ok=True)`는 기존 evidence 수와 청크 수의 단방향 개수 판정을 유지한다.
 이 레거시 완화 경로는 청크 결속을 검사하지 않는다.
 

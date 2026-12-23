@@ -81,7 +81,7 @@ def _link(source, label, target):
 
 
 NODES = [
-    _row("ev-1", "evidence", "Evidence"), _row("ev-2", "evidence", "TextUnit"), _row("topic", "concept", "Topic"),
+    _row("ev-1", "evidence", "Evidence"), _row("ev-2", "evidence", "LogEntry"), _row("topic", "concept", "Topic"),
     *(_row(f"c-{name}", "claim", "Claim") for name in ("turned", "direct", "twice", "topic", "against", "none")),
     _row("c-odd", "claim", "Observation"),  # 문법에 없는 유형은 Claim으로 저장된다
     *(_row(f"p-{name}", "policy", "Policy") for name in ("cites", "supports", "none")),
@@ -273,6 +273,8 @@ def test_the_score_counts_what_the_loader_stores(tmp_path):
     nodes = [_row("ev-1", "evidence", "Evidence"), _row("c", "claim", "Claim"), _row("p", "policy", "Policy")]
     assert _grade(tmp_path, nodes, [_link("ev-1", "SUPPORTS", "c")])["sections"]["trace"] == 11
     assert _grade(tmp_path, nodes, [_link("p", "EVIDENCED_BY", "ev-1")])["sections"]["trace"] == 0
+    nodes[0]["node_type"] = "TextUnit"  # 파일의 이 유형은 개념 공간의 Topic으로 저장된다
+    assert _grade(tmp_path, nodes, [_link("ev-1", "SUPPORTS", "c")])["sections"]["trace"] == 0
 
 
 # ───────────────────── 단건 쓰기의 최대 개수 ─────────────────────
