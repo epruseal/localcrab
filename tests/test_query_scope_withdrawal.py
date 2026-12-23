@@ -147,6 +147,9 @@ class ReaderEnv(SearchEnv):
             argv = ["--limit", str(args["limit"])]
             for pack in args["pack_ids"] or []:
                 argv += ["--pack-id", pack]
+            for name in ("offset", "known_seq", "epoch"):
+                if name in args:
+                    argv += ["--" + name.replace("_", "-"), str(args[name])]
             if args.get("valid_window"):
                 argv += ["--valid-window", json.dumps(args["valid_window"])]
             res = self.cli(question, *argv)
@@ -221,6 +224,21 @@ def test_a_pack_withdrawn_during_the_query_leaves_no_trace(env, monkeypatch, ent
     assert raced == env.ask(entry)
     scores = {i["node_id"]: i["score"] for i in before["results"]}
     assert any(scores.get(i["node_id"]) != i["score"] for i in raced["results"]), "the pack changed no score"
+
+
+@needs_fts
+@pytest.mark.parametrize("entry", ["mcp", "rest", "cli"])
+def test_the_next_window_drops_a_pack_withdrawn_while_it_is_read(env, monkeypatch, entry):
+    """첫 응답의 좌표로 다음 창을 읽는 동안 팩이 빠진다. 좌표는 그대로이고 그 팩의 행만 없어진다."""
+    as_of = env.ask(entry)["as_of"]
+    window = {"offset": 2, **{name: as_of[name] for name in ("known_seq", "epoch", "valid_window")}}
+    assert "gone" in json.dumps(env.ask(entry, **window)["results"])
+    calls = withdraw_at(env, monkeypatch, HybridQuery, "_graph_expand", "private", before=False)
+    raced = env.ask(entry, **window)
+    assert len(calls) == 2 and "gone" not in json.dumps(raced) and "kept" in json.dumps(raced["results"])
+    assert {name: raced["as_of"][name] for name in ("known_seq", "epoch", "valid_window")} == {
+        name: as_of[name] for name in ("known_seq", "epoch", "valid_window")}
+    assert raced == env.ask(entry, **window)
 
 
 @needs_fts
