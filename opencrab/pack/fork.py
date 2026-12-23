@@ -114,6 +114,7 @@ from opencrab.pack.write_gate import (
 )
 from opencrab.stores._source_integrity import SourceCopyState, strict_utf8_digest
 from opencrab.stores._vector_base import validate_import_records
+from opencrab.stores.sqlite_vec_store import pack_rows_from
 from opencrab.versions import fork as vfork
 from opencrab.versions.errors import VersionWriteError
 
@@ -260,9 +261,7 @@ def count_pack_vectors(vec: Any, pack_id: str) -> int | None:
     """
     kind, handle, table = _vec_backend(vec)
     if kind == "sql":
-        row = handle.execute(
-            f"SELECT COUNT(*) FROM {table} WHERE pack_id = ?", (pack_id,)  # noqa: S608
-        ).fetchone()
+        row = handle.execute(f"SELECT COUNT(*) {pack_rows_from(handle, table)}", (pack_id,)).fetchone()  # noqa: S608
         return int(row[0]) if row else 0
     if kind == "sqlalchemy":
         import sqlalchemy

@@ -176,6 +176,80 @@ def _is_vec0(sql: str | None) -> bool:
     return re.match(pattern, sql, re.IGNORECASE | re.DOTALL) is not None
 
 
+def _vec0_columns(conn: Any, table: str) -> list[str]:
+    """The column declarations of a ``vec0`` table, or an empty list for another table."""
+    row = conn.execute(
+        # SQLite identifiers ignore ASCII case, and the store accepts a table name that
+        # differs from the created one only in case.
+        "SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+        (table,),
+    ).fetchone()
+    match = re.search(_VEC0_USING + r"(.*)\)\s*$", (row[0] if row else "") or "",
+                      re.IGNORECASE | re.DOTALL)
+    return [column.strip() for column in match.group(1).split(",")] if match else []
+
+
+def _vec0_layout(conn: Any, table: str) -> tuple[str, str] | None:
+    """Locate the shadow-table columns of the ``pack_id`` partition key and the
+    ``metadata`` auxiliary column, as ``(chunks column, auxiliary column)``.
+
+    vec0 names partition columns ``partitionNN`` in ``{table}_chunks`` and
+    auxiliary columns ``valueNN`` in ``{table}_auxiliary``, numbered in
+    declaration order (verified on 0.1.9). Returns None when the declaration
+    or the shadow tables do not match; the cache is then built without pack
+    values and scoped queries take the exact path (#705).
+    """
+    partition = auxiliary = None
+    n_partition = n_auxiliary = 0
+    for column in _vec0_columns(conn, table):
+        if column.startswith("+"):
+            if column[1:].split()[0:1] == ["metadata"]:
+                auxiliary = f"value{n_auxiliary:02d}"
+            n_auxiliary += 1
+        elif re.search(r"\bpartition\s+key\b", column, re.IGNORECASE):
+            if column.split()[0:1] == ["pack_id"]:
+                partition = f"partition{n_partition:02d}"
+            n_partition += 1
+    if partition is None or auxiliary is None:
+        return None
+    chunk_cols = {r[1] for r in conn.execute(f'PRAGMA main.table_info("{table}_chunks")')}
+    aux_cols = {r[1] for r in conn.execute(f'PRAGMA main.table_info("{table}_auxiliary")')}
+    if partition not in chunk_cols or auxiliary not in aux_cols:
+        return None
+    return partition, auxiliary
+
+
+def _pack_rows_in_shadow(conn: Any, table: str) -> str | None:
+    """``FROM ... WHERE`` that selects the rows of one pack from the shadow tables of a ``vec0`` table (#989).
+
+    ``vec0`` ignores a ``pack_id`` condition outside a KNN: SQLite then reads the partition value
+    of every row. The row table has the id and the chunk of each row, and a chunk has one partition
+    value. One statement reads both, so the answer comes from one commit state.
+
+    The columns are ``node_id``, ``chunk_id`` and ``chunk_offset``, and the one parameter is the
+    pack id. Returns None for another layout. The row table holds the primary key, and only a text
+    key, so ``node_id`` must be declared as that key.
+    """
+    layout = _vec0_layout(conn, table)
+    key = r"node_id\s+text\s+primary\s+key"
+    if layout is None or not any(re.fullmatch(key, c, re.IGNORECASE) for c in _vec0_columns(conn, table)):
+        return None
+    name = table.replace('"', '""')
+    columns = {r[1] for r in conn.execute(f'PRAGMA main.table_info("{name}_rowids")')}
+    if not {"id", "chunk_id", "chunk_offset"} <= columns:
+        return None
+    return (f'FROM (SELECT id AS node_id, chunk_id, chunk_offset FROM main."{name}_rowids")'  # noqa: S608
+            f' WHERE chunk_id IN (SELECT chunk_id FROM main."{name}_chunks" WHERE {layout[0]} = ?)')
+
+
+def pack_rows_from(conn: Any, table: str) -> str:
+    """``FROM ... WHERE`` for the count or the ``node_id`` list of one pack's vectors.
+
+    The one parameter is the pack id. A table with an unknown layout is read directly.
+    """
+    return _pack_rows_in_shadow(conn, table) or f"FROM {table} WHERE pack_id = ?"
+
+
 def _declared_dim(sql: str | None) -> int | None:
     """vec0 표 정의에서 ``embedding float[N]``의 N을 읽는다. 읽지 못하면 None이다."""
     match = re.search(r"\bembedding\s+float\s*\[\s*(\d+)\s*\]", sql or "", re.IGNORECASE)
@@ -1492,46 +1566,9 @@ class SqliteVecStore(_SqliteConnMixin):
         return True
 
     def _ann_layout(self, conn: Any, table: str | None = None) -> tuple[str, str] | None:
-        """Locate the shadow-table columns of the ``pack_id`` partition key and the
-        ``metadata`` auxiliary column, as ``(chunks column, auxiliary column)``.
-
-        vec0 names partition columns ``partitionNN`` in ``{table}_chunks`` and
-        auxiliary columns ``valueNN`` in ``{table}_auxiliary``, numbered in
-        declaration order (verified on 0.1.9). Returns None when the declaration
-        or the shadow tables do not match; the cache is then built without pack
-        values and scoped queries take the exact path (#705). ``table`` names another
-        ``vec0`` table of the same database (#920).
-        """
-        table = table or self._table
-        row = conn.execute(
-            # SQLite identifiers ignore ASCII case, and the store accepts a table name that
-            # differs from the created one only in case.
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
-            (table,),
-        ).fetchone()
-        match = re.search(_VEC0_USING + r"(.*)\)\s*$", (row[0] if row else "") or "",
-                          re.IGNORECASE | re.DOTALL)
-        if match is None:
-            return None
-        partition = auxiliary = None
-        n_partition = n_auxiliary = 0
-        for column in match.group(1).split(","):
-            column = column.strip()
-            if column.startswith("+"):
-                if column[1:].split()[0:1] == ["metadata"]:
-                    auxiliary = f"value{n_auxiliary:02d}"
-                n_auxiliary += 1
-            elif re.search(r"\bpartition\s+key\b", column, re.IGNORECASE):
-                if column.split()[0:1] == ["pack_id"]:
-                    partition = f"partition{n_partition:02d}"
-                n_partition += 1
-        if partition is None or auxiliary is None:
-            return None
-        chunk_cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}_chunks")')}
-        aux_cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}_auxiliary")')}
-        if partition not in chunk_cols or auxiliary not in aux_cols:
-            return None
-        return partition, auxiliary
+        """``_vec0_layout`` of this store's table, or of another ``vec0`` table of the same
+        database (#920)."""
+        return _vec0_layout(conn, table or self._table)
 
     def _quantize_rows(self, sub: Any) -> tuple[Any, Any, Any]:
         """Derive sign-bit packing + symmetric int8 quantization for a batch of
@@ -2510,9 +2547,16 @@ class SqliteVecStore(_SqliteConnMixin):
         same type across all three backends.
         """
         self._require_available()
+        shadow = _pack_rows_in_shadow(self._conn, self._table)
+        if shadow is None:
+            source = f"{self._table} v WHERE v.pack_id = ?"
+        else:
+            # Point reads in the order of a full scan. LIMIT keeps the ORDER BY of the inner
+            # query, which sorts the ids only and not the vectors.
+            source = (f"(SELECT node_id {shadow} ORDER BY chunk_id, chunk_offset LIMIT -1) p"  # noqa: S608
+                      f" CROSS JOIN {self._table} v ON v.node_id = p.node_id")
         rows = self._conn.execute(
-            f"SELECT node_id, embedding, document, metadata FROM {self._table}"
-            " WHERE pack_id = ?",
+            f"SELECT v.node_id, v.embedding, v.document, v.metadata FROM {source}",  # noqa: S608
             (pack_id,),
         ).fetchall()
         records: list[dict[str, Any]] = []
