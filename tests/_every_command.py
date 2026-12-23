@@ -36,7 +36,7 @@ def arguments(command: click.Command, work: Path) -> list[str]:
     for param in command.params:
         if not param.required:
             continue
-        value = "x"
+        value = "2001-01-01" if param.name == "before_text" else "x"
         if isinstance(param.type, click.Path):
             path = work / f"in-{param.name}"
             if param.type.exists or param.name == "path":
