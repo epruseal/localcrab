@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
 import subprocess
@@ -22,6 +23,7 @@ from opencrab.pack.ownership import create_pack
 from opencrab.stores import factory
 from opencrab.stores._data_folder import (
     MissingStoreFileError,
+    UninitialisedFolderError,
     refuse_missing_registry,
     refuse_missing_store_files,
 )
@@ -256,12 +258,87 @@ def test_the_vector_store_does_not_make_a_shared_document_file(tmp_path) -> None
 
 @pytest.mark.parametrize("kept", _CONTENT)
 def test_a_missing_registry_is_found_from_either_store(tmp_path, kept) -> None:
+    """남은 파일이 비어 있어도 등록부가 없는 것은 유실이다. 서버는 등록부를 먼저 만든다."""
+    (tmp_path / kept).touch()
+    with pytest.raises(MissingStoreFileError, match="opencrab.db is missing"):
+        refuse_missing_registry(_settings(tmp_path))
+
+
+@pytest.mark.parametrize("bootstrap", ["", "1"], ids=["plain", "bootstrap"])
+@pytest.mark.parametrize("entry", ["http", "stdio", "module"])
+def test_a_missing_file_is_named_before_any_user_is_made(tmp_path, entry, bootstrap) -> None:
+    """로컬 사용자가 없는 폴더다. 사용자를 만들거나 init을 안내하기 전에 없어진 파일을 알린다."""
     data = tmp_path / "data"
     _folder_with_pack(data)
-    for name in ("opencrab.db", *(n for n in _CONTENT if n != kept)):
-        _drop(data, name)
-    with pytest.raises(MissingStoreFileError, match="opencrab.db is missing"):
-        refuse_missing_registry(_settings(data))
+    _insert(data, "UPDATE users SET is_local = 0")
+    _drop(data, "graph.db")
+    before = _files(data)
+    code, text = _start(entry, tmp_path, OPENCRAB_BOOTSTRAP_ON_EMPTY=bootstrap)
+    assert code == 1, text[-3000:]
+    assert "graph.db missing from LOCAL_DATA_DIR" in text and "opencrab init" not in text
+    assert _files(data) == before
+
+
+def test_a_missing_file_is_named_when_there_is_no_user(tmp_path) -> None:
+    data = tmp_path / "data"
+    _folder_with_pack(data)
+    _insert(data, "PRAGMA foreign_keys = OFF", "DELETE FROM users")
+    _drop(data, "graph.db")
+    with pytest.raises(MissingStoreFileError, match="graph.db missing"):
+        factory.refuse_unready_folder(_settings(data))
+
+
+@pytest.mark.parametrize("missing", _CONTENT)
+def test_the_other_content_file_is_evidence(tmp_path, missing) -> None:
+    """원문만 있는 옛 기본 팩은 등록부에 흔적이 없다."""
+    _init_only(tmp_path)
+    _insert(tmp_path, "ALTER TABLE packs DROP COLUMN ingested_at")
+    cfg = _settings(tmp_path)
+    if missing == "graph.db":
+        with closing(factory.make_doc_store(cfg)) as docs:
+            docs.upsert_source("s1", "text", {})
+    else:
+        with closing(factory.make_graph_store(cfg)) as graph:
+            graph.upsert_node("Entity", "n1", {"name": "n1"}, space_id="concept")
+    with pytest.raises(MissingStoreFileError, match=f"{missing} missing"):
+        refuse_missing_store_files(cfg)
+
+
+_CRASH = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+conn.execute("PRAGMA cache_size = 1")
+conn.execute("BEGIN IMMEDIATE")
+for i in range(5000):
+    conn.execute("INSERT INTO ontology_nodes (space, node_type, node_id) VALUES ('concept', 'Entity', ?)", (f"lost-{i}",))
+os._exit(0)
+"""
+
+
+def test_a_registry_with_a_journal_to_roll_back_is_still_evidence(tmp_path) -> None:
+    """읽기 전용 연결은 되돌릴 저널이 있는 파일을 읽지 못한다. 못 읽었다고 유실을 지나치지 않는다."""
+    data = tmp_path / "data"
+    _folder_with_pack(data)
+    _drop(data, "graph.db")
+    _drop(data, "doc_store.db")
+    subprocess.run([sys.executable, "-c", _CRASH, str(data / "opencrab.db")], check=True, timeout=60)
+    assert (data / "opencrab.db-journal").stat().st_size > 0
+    with pytest.raises(MissingStoreFileError, match="show that this folder had content"):
+        factory.make_graph_store(_settings(data))
+    assert not (data / "graph.db").exists()
+
+
+def test_a_locked_registry_does_not_pass_as_a_new_folder(tmp_path) -> None:
+    data = tmp_path / "data"
+    _folder_with_pack(data)
+    _drop(data, "graph.db")
+    _drop(data, "doc_store.db")
+    with closing(sqlite3.connect(data / "opencrab.db", isolation_level=None)) as conn:
+        conn.execute("BEGIN EXCLUSIVE")
+        conn.execute("UPDATE packs SET title = 'x'")
+        with pytest.raises(MissingStoreFileError, match="opencrab.db cannot be read"):
+            factory.make_graph_store(_settings(data))
+    assert not (data / "graph.db").exists()
 
 
 def test_the_repair_commands_show_what_the_operator_must_do(tmp_path, capsys) -> None:
@@ -279,16 +356,57 @@ def test_the_repair_commands_show_what_the_operator_must_do(tmp_path, capsys) ->
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("entry", ["http", "rest"])
+def test_the_http_app_checks_the_folder_without_the_cli(tmp_path, monkeypatch) -> None:
+    """다른 ASGI 서버가 앱을 직접 띄우면 lifespan의 검사만 남는다."""
+    from opencrab.config import get_settings
+    from opencrab.mcp.http_app import create_app
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    get_settings.cache_clear()
+    app = create_app()
+
+    async def run() -> None:
+        async with app.router.lifespan_context(app):
+            raise AssertionError("the app started")
+
+    with pytest.raises(UninitialisedFolderError):
+        asyncio.run(run())
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("rows", [0, 1])
+def test_old_chroma_vectors_are_compared_with_pgvector(tmp_path, monkeypatch, rows) -> None:
+    from types import SimpleNamespace
+
+    from opencrab.stores._legacy_data import UnmigratedDataError
+
+    (tmp_path / "chroma").mkdir()
+    with closing(sqlite3.connect(tmp_path / "chroma" / "chroma.sqlite3")) as conn:
+        conn.executescript("CREATE TABLE embeddings (id INTEGER PRIMARY KEY); INSERT INTO embeddings VALUES (1);")
+    vectors = SimpleNamespace(available=True, count=lambda: rows, close=lambda: None)
+    monkeypatch.setattr(factory, "make_vector_store", lambda cfg: vectors)
+    cfg = _settings(tmp_path, vector_backend="pgvector")
+    if rows:
+        factory.refuse_unmigrated_setup(cfg)
+    else:
+        with pytest.raises(UnmigratedDataError, match="section 6"):
+            factory.refuse_unmigrated_setup(cfg)
+    assert [p.name for p in tmp_path.iterdir()] == ["chroma"]
+
+
+@pytest.mark.parametrize("entry", ["http", "rest", "stdio", "init"])
 def test_a_single_root_is_not_told_to_run_init(tmp_path, entry) -> None:
     data = tmp_path / "data"
-    data.mkdir()
+    _folder_with_pack(data)
+    _drop(data, "opencrab.db")
+    (data / "graph.kuzu").write_bytes(b"kuzu")
     (data / "ledger.json").write_text("{}")
     before = _files(data)
     code, text = _start(entry, tmp_path)
     assert code not in (0, None), text[-3000:]
     assert "single SQLite root requires SINGLE_SQLITE_FILE" in text and "opencrab init" not in text
     assert _files(data) == before
+    assert not (tmp_path / "home" / ".env").exists()
 
 
 @pytest.mark.parametrize("entry", ["http", "rest", "stdio"])
@@ -342,6 +460,16 @@ def test_a_vector_table_that_differs_from_the_settings_is_refused(vectors, chang
     assert caught.value.reason == reason
     assert "VECTOR_DB_FILE" in str(caught.value) and "게시" not in str(caught.value)
     assert _schema(db) == before
+
+
+def test_the_operator_sees_which_setting_differs(vectors, capsys) -> None:
+    from opencrab import cli
+
+    db, _ = vectors
+    cfg = _settings(db.parent, vector_backend="sqlite-vec", embed_dim=8)
+    assert cli._optional_store(cfg, "vector") is None
+    shown = "".join(capsys.readouterr().out.split())
+    assert "EMBED_DIM=8" in shown and "VECTOR_DB_FILE" in shown
 
 
 def test_the_same_settings_and_a_second_table_still_open(vectors) -> None:

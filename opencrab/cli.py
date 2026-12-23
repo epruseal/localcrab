@@ -2079,9 +2079,12 @@ def _optional_store(cfg: Any, kind: str) -> Any:
         return getattr(_make_stores(cfg, **{kind: True}), kind)
     except Exception as exc:  # noqa: BLE001 -- a store we cannot build is one we cannot ask
         from opencrab.observability.error_origin import type_or_action
+        from opencrab.stores.sqlite_vec_store import VectorTableMismatchError
 
+        # 벡터 표 오류의 문장은 설정과 표의 이름이다. 운영자의 화면에만 싣는다(#693).
+        why = f"{type(exc).__name__}: {exc}" if isinstance(exc, VectorTableMismatchError) else type_or_action(exc)
         console.print(
-            f"[yellow]{kind} store unavailable ({escape(type_or_action(exc))}); "
+            f"[yellow]{kind} store unavailable ({escape(why)}); "
             f"rows needing it will be reported as unverifiable.[/yellow]"
         )
         return None

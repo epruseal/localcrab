@@ -224,9 +224,16 @@ def refuse_unmigrated_setup(settings: Settings) -> None:
 
     안내대로 ``opencrab init``을 실행하면 옮기지 않은 옛 데이터 옆에 빈 저장소가 생긴다. 옛 데이터가
     없으면 저장소를 열지 않는다. 단일 파일 배치는 사용자를 만들지 않으므로 대상이 아니다. 로컬 SQLite는
-    파일을 읽기만 해서 답하므로 이 검사가 잠금 파일을 남기지 않는다.
+    파일을 읽기만 해서 답하므로 이 검사가 잠금 파일을 남기지 않는다. 단일 root는 먼저 거부한다. 그 폴더에도
+    ``opencrab init``을 권하지 않는다.
     """
-    if settings.single_sqlite_file or not legacy_data_present(settings):
+    if settings.single_sqlite_file:
+        return
+    if settings.is_local:
+        from opencrab.stores._single_file import reject_single_root
+
+        reject_single_root(settings.local_data_dir)
+    if not legacy_data_present(settings):
         return
     if settings.is_local:
         refuse_empty_store_files(settings)
@@ -238,19 +245,14 @@ def refuse_unmigrated_setup(settings: Settings) -> None:
 def refuse_unready_folder(settings: Settings, *, need_user: bool = True) -> None:
     """덜 갖춰진 데이터 폴더로 시작하지 않는다. 저장소를 하나라도 열기 전에 부른다(#973).
 
-    순서가 안내를 정한다. 단일 root와 옛 데이터가 있는 폴더에 ``opencrab init``을 권하지 않는다.
-    ``need_user=False``는 사용자 없이도 도는 진단 명령이 쓴다.
+    순서가 안내를 정한다. 단일 root, 옛 데이터, 없어진 파일이 있는 폴더에 ``opencrab init``부터 권하지 않는다.
+    ``need_user=False``는 사용자를 만들거나 만들라고 안내하기 직전과, 사용자 없이도 도는 진단 명령이 쓴다.
     """
-    if settings.is_local and not settings.single_sqlite_file:
-        from opencrab.stores._single_file import reject_single_root
-
-        reject_single_root(settings.local_data_dir)
     refuse_unmigrated_setup(settings)
+    refuse_missing_registry(settings)
+    refuse_missing_store_files(settings)
     if need_user:
         refuse_folder_without_user(settings)
-    else:
-        refuse_missing_registry(settings)
-    refuse_missing_store_files(settings)
 
 
 def _make_kure_embedding_function(settings: Settings) -> Any:

@@ -621,8 +621,8 @@ def require_local_principal() -> Principal:
     that lost the table and names it (#954).
     """
     from opencrab.config import get_settings
-    from opencrab.stores._data_folder import LOST_REGISTRY, registry_lost
-    from opencrab.stores.factory import make_auth_sql_store, refuse_unmigrated_setup
+    from opencrab.stores._data_folder import lost_registry_advice
+    from opencrab.stores.factory import make_auth_sql_store, refuse_unready_folder
 
     settings = get_settings()
     if settings.single_sqlite_file:
@@ -640,11 +640,9 @@ def require_local_principal() -> Principal:
         )
 
     def not_bootstrapped() -> LocalPrincipalRequiredError:
-        # #773: 옮기지 않은 옛 데이터가 있으면 init을 안내하지 않고 그 이유로 거부한다.
-        refuse_unmigrated_setup(settings)
-        # #973: 등록부만 없어진 폴더에서 init을 먼저 실행하면 빈 등록부가 유실을 가린다.
-        lost = f"{LOST_REGISTRY} " if registry_lost(settings) else ""
-        return LocalPrincipalRequiredError(lost + message)
+        # #773, #973: 옮기지 않은 옛 데이터나 없어진 파일이 있으면 init을 안내하지 않고 그 이유로 거부한다.
+        refuse_unready_folder(settings, need_user=False)
+        return LocalPrincipalRequiredError(lost_registry_advice(settings) + message)
 
     # make_auth_sql_store keeps the no-create rule: no DDL, and on SQLite no connect to a missing
     # opencrab.db. None means there is demonstrably nothing to look up.
@@ -860,9 +858,8 @@ def maybe_bootstrap_on_empty() -> Principal | None:
 
     from opencrab.config import get_settings
     from opencrab.locking import file_lock
-    from opencrab.stores._data_folder import refuse_missing_registry
     from opencrab.stores._single_file import reject_single_root
-    from opencrab.stores.factory import make_auth_sql_store, refuse_unmigrated_setup
+    from opencrab.stores.factory import make_auth_sql_store, refuse_unready_folder
     from opencrab.stores.sql_store import SQLStore
 
     settings = get_settings()
@@ -928,10 +925,9 @@ def maybe_bootstrap_on_empty() -> Principal | None:
         if outcome is not _NOT_FOUND:
             return outcome  # Principal, or None to delegate.
 
-    # #773, #973: 옮기지 않은 옛 데이터나 등록부를 잃은 저장소 옆에 빈 등록부를 만들지 않는다. 잠금 파일을
+    # #773, #973: 옮기지 않은 옛 데이터나 없어진 파일이 있는 폴더에 사용자를 만들지 않는다. 잠금 파일을
     # 만들기 전에 거부한다.
-    refuse_unmigrated_setup(settings)
-    refuse_missing_registry(settings)
+    refuse_unready_folder(settings, need_user=False)
 
     with ExitStack() as stack:
         # Step 1: acquire the cross-process creation lock. Only ACQUISITION
