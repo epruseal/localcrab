@@ -45,6 +45,16 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
 
 시험: `tests/test_issue945_rest_record_loss.py`, `tests/test_issue949_rest_record_queue.py`.
 
+## 임베딩 폴백 집계의 경계
+
+임베딩 체인(`opencrab/stores/resilient_embedding.py`)은 원격과 로컬 폴백의 처리 수, 실패 수와 마지막 시각을 프로세스 단위로 센다(#89). HTTP 서버는 인증된 `GET /status`로, `opencrab ingest`는 끝 요약 한 줄로 보인다. 단위는 배치 하나를 엔드포인트에 맡긴 것이고 문장 수, 창 수나 HTTP 요청 수가 아니다. 응답에는 수와 시각만 싣는다. 주소, 모델 이름, 예외 원문과 토큰은 싣지 않는다. `/status`는 메모리의 집계만 읽는다. 도구 컨텍스트와 벡터 저장소를 만들지 않으며, 토큰 확인만 DB를 읽는다.
+
+한계: 프로세스를 다시 시작하면 0이 된다. 스스로 알리지 않으므로 운영자가 물어보아야 한다. `fallback_since`는 처리가 끝난 순서로 정한다. 느린 폴백 호출이 원격 복구 뒤에 끝나면 다음 원격 처리까지 값이 다시 생긴다. 집계를 보이는 곳은 위의 둘뿐이다. stdio 서버, 임베딩을 부르는 다른 CLI 명령(`versions record`, `versions load`, `versions migrate`, `packs repair-rows --apply` 등), 스크립트와 이 패키지를 라이브러리로 쓰는 적재 도구는 보이지 않으며 경고 로그만 남는다. 질의 하나의 폴백은 응답 경고(#709)가 알린다. 시험: `tests/test_issue89_embedding_usage.py`.
+
+## 벡터 질의가 정확 경로로 간 까닭의 경계
+
+`VECTOR_ANN=binary`의 질의가 캐시로 답하지 못해 정확 경로로 가면 기존 Python logger로 질의마다 한 줄을 남긴다(#742). 줄에는 고정 코드, 고정 사유와 예외 형 이름만 적는다. 팩 이름, 질의 원문과 예외 원문은 적지 않는다. 코드의 목록은 `docs/vector-backends.md` 4.1절에 있다. 캐시로 답한 질의, 후보 순회의 블록 수와 걸린 시간, 처음부터 정확 경로를 쓰는 질의(열린 트랜잭션 안, 작은 팩 범위)는 이 경계 밖이다. 기록은 답을 바꾸지 않는다.
+
 ## 정보 보호와 용량
 
 - 입력 원문, 예외 원문, 자격증명, 개인정보와 팩 내용을 기록하지 않는다. 필요한 구분은 정제된 식별자, 고정된 상태 코드와 집계값으로 한다. 식별자가 민감 정보를 복원하지 않는지도 확인한다.
@@ -66,6 +76,7 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
   - 시험: compose 인자 고정 시험은 늘 돈다. 일회용 컨테이너로 서버 로그를 확인하는 시험은 docker가 필요하므로 `OPENCRAB_PG_SERVER_LOG_PROBE=1`로 켠다.
 - 원격 호출자가 받는 응답(#168, #895): 넓은 catch가 잡은 예외는 응답에 고정 문구와 예외 형 이름만 싣는다. `opencrab/mcp/tools/_registry.py`의 `safe_tool_error`가 그 문구를 만들고 원인을 운영 기록에 남긴다. REST `GET /api/nodes`, `GET /api/edges`의 500 응답도 이 함수를 쓴다. 범위 조회 실패도 같다. REST `POST /api/nodes`, `POST /api/edges`, `POST /api/ingest`의 저장 실패 응답은 고정 문구와 저장소 상태만 싣는다(#927, #948). 원문 영수증의 그래프 거부 상태에는 이 패키지의 예외 문장이 들 수 있으므로 REST는 고정 문구로 바꿔 싣는다. 예외로 끝난 쓰기의 상태에는 형 이름만 적고, 원인은 이 함수가 운영 기록에 남긴다. REST 요청 모델의 검증 오류 응답은 보낸 값(`input`)을 되돌려 쓰지 않는다(#678). REST 사용량 집계의 `detail`은 형 이름이고 원인은 경고 기록 한 줄이다. `GET /api/usage`와 `POST /api/ingest` 응답의 사용량 항목이 이 집계를 쓴다. 식별자 요약(`log_safe_text`)도 응답에 싣지 않는다. 데이터에서 만든 제약 이름이 그대로 나오고 psycopg2 밖의 예외 문장은 요약되지 않기 때문이다.
   - 좁은 catch(`ValueError` 계열, `NodeIdentityConflict`)의 422와 MCP 도구 오류: 형으로는 작성된 안내와 드라이버가 저장된 값을 읽다 올린 `ValueError`를 가를 수 없다. 그래서 `client_error_text`(같은 모듈)는 추적의 마지막 프레임이 `opencrab` 패키지 안일 때만 예외 문장을 돌려준다. 그 밖이면 `safe_tool_error`의 문구다. 판정은 `opencrab/observability/error_origin.py`에 있다. 파일 이름이 절대 경로가 아니거나(`<string>` 같은 의사 이름, 상대 경로) 추적이 없으면 밖으로 본다. 작업 폴더에 따라 판정이 바뀌지 않게 하려고 이런 이름은 경로로 풀지 않는다. 저장소에 닿는 좁은 catch는 이 함수를 쓴다(REST 422 전부, MCP `ontology_add_node`, `ontology_add_edge`, `harness_promotion_apply`, `pack_publish`, `pack_ingest`의 근거 노드와 원문 쓰기 오류, `ontology_lever_simulate`). 순수 입력 검사만 감싸는 catch는 문장을 그대로 싣는다. `harness_promotion_apply`의 실제 적용은 속성 스키마 거부의 문장이 속성 값을 인용하므로, 검증기가 남긴 요약(속성 이름, 규칙, 형 이름)으로 문장을 만든다(#613). 로컬 명령인 `crabharness promotion-apply`는 이 절의 대상이 아니다. 거부한 예외의 문장을 그대로 출력한다.
+  - 분석 도구의 그래프 읽기 실패(#994): `opencrab/ontology/impact.py`는 실패를 빈 목록으로 감추지 않는다. `ontology_impact`와 `ontology_lever_simulate`의 `graph_error`에는 고정 문구와 형 이름만 싣고, 예외는 객체로 경고 기록에 넘긴다. 읽을 수 없는 노드는 없는 노드와 같은 응답이며 이 필드를 만들지 않는다. 시험: `tests/test_capped_graph_reads.py`.
   - 영수증과 항목 오류 목록: 저장소 예외 문장을 영수증(`stores`)이나 `edge_errors`에 옮기는 자리는 `receipt_text`(같은 판정 모듈)를 쓴다. 이 패키지가 올린 예외면 문장, 아니면 형 이름이다. 엣지 쓰기의 끝점 조회 실패(`opencrab/ontology/builder.py`, `pack_ingest`의 엣지 오류)와 원문 쓰기의 그래프 쓰기 불가(`opencrab/pack/source_writer.py`)가 그 자리다.
   - 작성된 문장의 규칙: 이 저장소의 예외 문장에는 호출자가 보낸 값과 고정 문구만 넣는다. 저장된 값은 넣지 않는다. 예: `lookup_node_type`은 잘못된 저장 `node_type`의 값 대신 그 형 이름을 싣는다. 이 문장은 엣지 쓰기 영수증으로 응답에 실린다.
   - 한계: 이 저장소 코드가 저장된 값에 내장 함수(`int()` 등)를 직접 불러 난 예외는 마지막 프레임이 이 저장소라 문장이 나간다. 다른 경로에서 컴파일한 `.pyc`만 배포하면 모든 프레임이 밖으로 판정되어 안내 문장 대신 형 이름이 나간다. 이 경우 누출은 없다.

@@ -82,6 +82,20 @@ def _exit_if_partial_failure(has_failures: bool) -> None:
         raise SystemExit(EXIT_PARTIAL_FAILURE)
 
 
+def _report_embedding_usage(before: dict[str, Any], after: dict[str, Any]) -> None:
+    """Print how many embedding calls of this run the remote server and the local
+    fallback served and failed (#89). Print nothing when the run embedded nothing."""
+    keys = ("primary_calls", "primary_failures", "fallback_calls", "fallback_failures")
+    primary, primary_failed, fallback, fallback_failed = (after[k] - before[k] for k in keys)
+    if not (primary or primary_failed or fallback or fallback_failed):
+        return
+    style = "yellow" if primary_failed or fallback or fallback_failed else "cyan"
+    console.print(
+        f"[{style}]Embedding calls: remote {primary} (failed {primary_failed}), "
+        f"local fallback {fallback} (failed {fallback_failed})[/{style}]"
+    )
+
+
 def _discover_source_files(
     path: str, recursive: bool, extension: str, data_dir: str
 ) -> tuple[list[Path], list[Path]]:
@@ -665,6 +679,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
         source_write_confirmed,
         write_source,
     )
+    from opencrab.stores.resilient_embedding import PROCESS_USAGE
 
     # #145: a CLI write is attributed to the local user, and resolving the
     # principal happens BEFORE any store is opened or written -- a missing
@@ -692,6 +707,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
         return
 
     console.print(f"[cyan]Ingesting {len(files)} file(s)...[/cyan]")
+    usage_before = PROCESS_USAGE.snapshot()
 
     ok_count = 0
     fail_count = 0
@@ -803,6 +819,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
             console.print(f"  [red]FAIL[/red] {file.name}:", _console_error_text(exc))
 
     console.print(f"\n[bold green]Ingested {ok_count}/{len(files)} files.[/bold green]")
+    _report_embedding_usage(usage_before, PROCESS_USAGE.snapshot())
     # #189: an empty file is skipped above (neither ok_count nor fail_count),
     # not a failure -- only this except-branch counter may flip the exit code.
     _exit_if_partial_failure(fail_count > 0)
