@@ -352,7 +352,8 @@ def test_the_metadata_of_a_loaded_source_is_kept(world):
 
     vectors = ctx["vector"].prepare_upsert_vectors(["본문"])
     with shared_write_unit(ctx["sql"]):
-        ctx["sql"].shared_file._uow.requested_pack = A
+        shared = ctx["sql"].shared_file
+        shared.validate_pack_writes({A: shared.pack_incarnation(A)})
         ctx["docs"].upsert_source("loaded", "본문", meta)
         ctx["vector"].upsert_precomputed(["본문"], [meta], ["loaded"], vectors)
     world.close()
