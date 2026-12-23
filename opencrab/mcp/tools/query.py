@@ -724,13 +724,15 @@ def _range_response(value: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-def _revision_origin(ctx: Mapping[str, Any], source_id: str, pack_id: str) -> dict[str, Any] | None:
-    """The origin on the node of a revision (#1120). Its source rows hold none."""
+def _node_origin(ctx: Mapping[str, Any], source_id: str, pack_id: str) -> dict[str, Any] | None:
+    """The origin on the node of a source row that holds none: its revision (#1120) or the node with its id (#1149)."""
     from opencrab.versions import read
 
     try:
         found = read.node_of_source(source_id, [pack_id], graph=ctx.get("graph"), docs=ctx.get("docs"),
                                     vec=ctx.get("vector"), sql=ctx.get("sql"))
+        if found is None and (node := ctx["graph"].get_node_by_id_scoped(source_id, [pack_id])):
+            found = source_id, node
     except Exception as exc:  # The origin must not stop the read of the text.
         logger.warning("Node read for the origin of a source range failed: %s", type(exc).__name__)
         return None
@@ -820,7 +822,7 @@ def ontology_get_source_range(
     if "error" in response:
         return response
     # #1092: the same shape as ``metadata.provenance`` of a query result.
-    origin = provenance.read(record["metadata"], locator["pack_id"], locator["source_id"]) or _revision_origin(
+    origin = provenance.read(record["metadata"], locator["pack_id"], locator["source_id"]) or _node_origin(
         ctx, locator["source_id"], locator["pack_id"]
     )
     if origin and "error" not in _range_response({**response, provenance.KEY: origin}):

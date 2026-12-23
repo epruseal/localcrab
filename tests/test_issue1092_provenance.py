@@ -93,6 +93,7 @@ def test_the_address_names_have_an_order():
 
 @pytest.mark.parametrize("metadata", [
     {"source": "p"}, {"source_id": "c1"}, {"source_id": "n", "node_id": "n"}, {"source": "pack_ingest"}, {"source": "obsidian"}, {"url": ""}, {"url": "  "}, {"url": None}, {"url": 3}, {"url": ["a"]},
+    {"doi": ""}, {"pmid": 0.5}, {"pmid": True}, {"doi": "c1"}, {"page": 1.5}, {"page": [1]}, {"page": True},
     {"char_start": 0, "char_end": 40}, {"date": "2026-01-01", "text_sha256": "ab"}, {},
 ])
 def test_what_is_not_an_origin(metadata):
@@ -101,9 +102,27 @@ def test_what_is_not_an_origin(metadata):
 
 def test_old_places_keep_their_names_and_values():
     places = {"locator": {"line": 3}, "article": "제3조", "hang": 0, "section": "1", "pages": [1, 2], "sec_index": 0,
-              "part": "가", "turn_index": 7, "segment_id": "s1"}
+              "part": "가", "turn_index": 7, "segment_id": "s1", "section_title": "설치", "page": 12}
     assert provenance.read({**places, "char_start": 0, "title": "x"}) == {"location": places}
     assert provenance.read({"article": "", "hang": None, "pages": []}) is None
+
+
+@pytest.mark.parametrize("metadata, want", [
+    ({"doi": "10.1000/ab.1"}, "doi:10.1000/ab.1"),
+    ({"doi": "https://doi.org/10.1000/ab.1"}, "https://doi.org/10.1000/ab.1"),
+    ({"doi": "doi:10.1000/ab.1"}, "doi:10.1000/ab.1"),
+    ({"doi": "DOI: 10.1000/ab.1"}, "DOI: 10.1000/ab.1"),
+    ({"pmid": 123}, "pmid:123"),
+    ({"pmid": " 123 "}, "pmid:123"),
+    ({"pmcid": "PMC9"}, "pmcid:PMC9"),
+    ({"pmcid": "PMC9", "pmid": "1", "doi": "10.1/x"}, "doi:10.1/x"),
+    ({"pmid": "1", "doi": ""}, "pmid:1"),
+    ({"doi": "10.1/x", "sourceKey": "archive"}, "archive"),  # 주소가 있으면 번호는 쓰지 않는다.
+])
+def test_the_number_of_a_paper_is_an_address_when_no_other_is(metadata, want):
+    """#1156. 번호는 이름을 앞에 붙여야 무엇의 번호인지 안다."""
+    assert provenance.read(metadata, "p", "c1") == {"source_ref": want}
+    assert provenance.read({**metadata, "provenance": {"source_ref": "a.pdf"}}, "p", "c1") == {"source_ref": "a.pdf"}
 
 
 def test_the_stored_object_wins_field_by_field():
@@ -625,7 +644,8 @@ def test_only_the_text_of_a_result_changes(world):
     add = {"space": "evidence", "node_type": "Evidence", "pack_id": PACK}
     world.dep.mcp("ontology_add_node", node_id="ev-1", properties={"name": "밸브", "digest": SHA, "document_id": "d-1", "kind": "사진"}, **add)
     [item] = world.dep.mcp("ontology_query", question="밸브", pack_ids=[PACK])["results"]
-    assert item["text"] == "밸브\nkind: 사진" and item["canonical"]["document_id"] == "d-1"
+    # 그 id의 노드가 없으므로 문서로 내지 않는다(#1150).
+    assert item["text"] == "밸브\nkind: 사진" and item["canonical"]["unresolved_fields"] == ["document_id"]
     [item] = world.dep.mcp("ontology_query", question="밸브", pack_ids=[PACK], include_canonical_ids=False)["results"]
     # PostgreSQL은 속성의 순서를 지키지 않는다.
     assert sorted(item["text"].split("\n")) == sorted(["밸브", "document_id: d-1", "kind: 사진"])

@@ -3,7 +3,9 @@
 The search legs carry the text that the indexes hold: id fragments, names of
 properties, the pack, the owner. The ranking, the fold and the source proof use
 that text. ``HybridQuery.query`` replaces it here after all of them are done.
-A result that only source rows found keeps its text and its proof.
+A result that only source rows found keeps its text and its proof. For an evidence node
+that no source row found, ``HybridQuery.query`` first adds the stored body (#1149), so a
+result does not depend on the leg that found it.
 """
 
 from __future__ import annotations
@@ -46,6 +48,10 @@ class ResultParts:
     # The space of the node. A source row with the same id can have another one.
     space: str | None = None
 
+    def source_pack(self, default: Any) -> Any:
+        """The pack of the source rows. ``default`` is for rows without a proof."""
+        return next((proof["pack_id"] for _body, proof in self.bodies if proof), default)
+
     def shown_bodies(self) -> list[str]:
         """The bodies that the result shows. A body inside another one is not shown again."""
         bodies: list[str] = []
@@ -64,6 +70,12 @@ class ResultParts:
                 if body not in "\n".join(bodies):
                     bodies.append(body)
         return [body for i, body in enumerate(bodies) if sum(len(other) + 1 for other in bodies[:i]) < limit]
+
+    def visible_origins(self, limit: int) -> list[dict[str, Any] | None]:
+        """Where each source row of the visible text came from. Empty when no row tells it."""
+        shown = self.visible_bodies(limit)
+        rows = [origin for (_row, body), origin in self.origins.items() if body in shown]
+        return rows if any(rows) else []
 
 
 @dataclass(frozen=True)
@@ -164,9 +176,7 @@ def origin(
     The older names tell an origin only on a source row or an evidence node. On another
     node they can mean something else.
     """
-    shown = parts.visible_bodies(limit)
-    rows = [origin for (_row, body), origin in parts.origins.items() if body in shown]
-    if any(rows):
+    if rows := parts.visible_origins(limit):
         return provenance.common([origin or {} for origin in rows])
     return node_origin(node_id, props, pack_id, parts.space)
 

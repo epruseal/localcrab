@@ -51,7 +51,7 @@ def _entry(meaning: str, term: str | None = None, **extra: Any) -> dict[str, Any
 # The optional fields of the ``provenance`` object of a chunk or an evidence node (#1092).
 # ``opencrab.common.provenance`` owns their form.
 PROVENANCE_MEANINGS: dict[str, dict[str, Any]] = {
-    "source_ref": _entry("The address or the identifier of the original, such as a URL.", "prov:wasDerivedFrom"),
+    "source_ref": _entry("The address or the identifier of the original, such as a URL or ``doi:10.1000/ab.1``.", "prov:wasDerivedFrom"),
     "location": _entry("The place in the original: page, section, or character range.", "prov:atLocation"),
     "retrieved_at": _entry("The time when the original was fetched.", "pav:retrievedOn"),
     "extracted_by": _entry("The tool or the model that took the text out, with its version.", "prov:wasGeneratedBy"),

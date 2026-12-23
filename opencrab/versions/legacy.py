@@ -61,7 +61,7 @@ def _holds(props, place, value):
     kept = props.get(name)
     # 적재기는 원문 행의 목록과 객체를 글로 바꿔 적었다(``normalize.scalar_meta``).
     return (_equal(kept, value) or (isinstance(kept, (list, dict)) and str(kept) == value)
-            or _equal(provenance.new_place(name, origin), value))
+            or _equal(provenance.new_place(name, origin), provenance.as_moved(name, value)))
 
 
 def _label(place):

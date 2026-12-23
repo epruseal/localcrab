@@ -1,0 +1,242 @@
+"""근거 노드와 그 원문 행은 어느 쪽이 맞아도 같은 본문과 출처를 준다(#1149). 지어낸 자료만 쓴다.
+
+- 제목으로 물으면 노드만, 본문 문장으로 물으면 원문만 맞는다. 두 답의 본문, 이어 읽기, 출처, 문서가 같다.
+- 결과의 id, 순서, 점수는 바뀌지 않고, 읽기는 결과마다 한 번이다.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from opencrab.auth import principal_scope
+from opencrab.ontology.query import HybridQuery
+from opencrab.pack.build import Pack
+from opencrab.pack.ownership import create_pack
+from opencrab.pack.source_writer import write_source
+from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT as LIMIT
+from tests._version_env import PACK, batch, law_item
+from tests._version_search_env import SearchEnv
+from tests.test_issue1092_provenance import FULL, MODES, _World
+from tests.test_versioned_search_response import revisions
+
+LEGS = {
+    "node": ({"_vector_search", "_fts_search", "_graph_expand"}, {}),
+    "source": ({"_graph_expand"}, {"use_bm25": False}),
+}
+LONG = "전원을 끄고 나사를 푼다. " + "긴 본문 " * LIMIT
+FROM_NODE = {"source_ref": "node.pdf", "location": {"page": 7}}
+
+
+@pytest.fixture(params=MODES)
+def world(request, tmp_path, monkeypatch):
+    from tests._write_entry_env import Deployment
+
+    dep = Deployment(tmp_path / "store", monkeypatch, request.param)
+    try:
+        yield _World(dep, tmp_path)
+    finally:
+        dep.close()
+
+
+def _pack(tmp_path):
+    pack = Pack(PACK, "보기 팩", out_root=tmp_path / "out")
+    doc = pack.resource("doc", "보기 설명서")
+    pack.ev("ev-both", doc, "설치 절", "전원을 끄고 나사를 푼다", provenance=FULL)
+    pack.ev("ev-row", doc, "점검 절", "압력을 점검하고 기록한다", {"url": "https://example.org/a", "page": 3})
+    pack.ev("ev-node", doc, "보관 절", "그늘에 보관하고 습기를 막는다", node_props={"provenance": FROM_NODE})
+    pack.ev("ev-none", doc, "폐기 절", "부품을 나눠서 버린다")
+    pack.ev("ev-long", doc, "분해 절", LONG.strip(), {"doi": "10.1000/ab.1"})
+    return pack
+
+
+def _only(found_by, ask, **options):
+    """``found_by`` 쪽의 갈래만 답하게 하고 물은 답. 나머지 갈래는 아무것도 찾지 못한다."""
+    silent, legs = LEGS[found_by]
+    with pytest.MonkeyPatch.context() as patch:
+        for leg in silent:
+            patch.setattr(HybridQuery, leg, lambda *_args, **_kwargs: [])
+        return ask(**{**legs, **options})
+
+
+def _ask(world, found_by, question="설치 점검 보관 폐기 분해 절 나사 압력 습기 부품", packs=(PACK,), **options):
+    found = _only(found_by, lambda **legs: world.dep.mcp(
+        "ontology_query", question=question, pack_ids=list(packs), limit=20, **legs), **options)
+    assert "error" not in found, found
+    return found["results"]
+
+
+def _evidence(results):
+    return {item["node_id"]: item for item in results if item["node_id"].startswith("ev-")}
+
+
+@pytest.mark.parametrize("rerank", [True, False])
+def test_the_title_and_the_body_get_the_same_evidence(world, tmp_path, rerank):
+    pack = _pack(tmp_path)
+    world.load(pack)
+    by_node, by_source = (_evidence(_ask(world, side, use_rerank=rerank)) for side in ("node", "source"))
+    assert set(by_node) == set(by_source) == {c["id"] for c in pack.chunks}
+    want = {"ev-both": FULL, "ev-row": {"source_ref": "https://example.org/a", "location": {"page": 3}},
+            "ev-node": FROM_NODE, "ev-none": None, "ev-long": {"source_ref": "doi:10.1000/ab.1"}}
+    for chunk in pack.chunks:
+        key, body = chunk["id"], chunk["text"]
+        node, source = by_node[key], by_source[key]
+        assert source["text"] == body[:LIMIT]
+        assert node["text"].startswith(source["text"])
+        assert node["metadata"].get("provenance") == source["metadata"].get("provenance") == want[key], key
+        assert node["metadata"]["document_id"] == source["metadata"]["document_id"] == chunk["document_id"]
+        assert node["canonical"] == source["canonical"]
+        assert node["canonical"]["document_id"] == chunk["document_id"]
+        assert node.get("truncation") == source.get("truncation")
+        assert world.range(key).get("provenance") == want[key], key
+    cut = by_node["ev-long"]["truncation"]
+    assert cut["full_text_tool"] == "ontology_get_source_range"
+    read = world.dep.mcp("ontology_get_source_range", source_locator=cut["source_locator"], offset_bytes=0, length_bytes=60)
+    assert LONG.startswith(read["text"]) and read["text"]
+
+
+@pytest.mark.parametrize("side", LEGS)
+@pytest.mark.parametrize("rerank", [True, False])
+def test_the_rank_does_not_change_and_each_result_reads_once(world, tmp_path, monkeypatch, side, rerank):
+    world.load(_pack(tmp_path))
+    rows, nodes = [], []
+    read_row, read_node, own = world.dep.docs.get_source_scoped_exact, HybridQuery._read_node, HybridQuery._with_own_source
+    monkeypatch.setattr(HybridQuery, "_with_own_source",
+                        lambda self, *args, **kw: rows.append(args[0]) or own(self, *args, **kw))
+    monkeypatch.setattr(HybridQuery, "_read_node", lambda self, key, packs: nodes.append(key) or read_node(self, key, packs))
+    exact = []
+    monkeypatch.setattr(world.dep.docs, "get_source_scoped_exact", lambda key, packs: exact.append(key) or read_row(key, packs))
+
+    def ranking():
+        return [(r["node_id"], r["score"], r["raw_score"], r["source"]) for r in _ask(world, side, use_rerank=rerank)]
+
+    after = ranking()
+    evidence = [key for key, *_ in after if key.startswith("ev-")]
+    assert len(evidence) == 5
+    if side == "node":
+        assert sorted(rows) == sorted(key for key, *_ in after)
+        # 근거가 아닌 노드의 원문 행은 찾지 않는다.
+        assert sorted(exact) == sorted(evidence)
+    else:
+        assert rows == []
+        # 원문 행에 출처가 있으면 노드를 읽지 않는다.
+        assert sorted(key for key in nodes if key.startswith("ev-")) == ["ev-node", "ev-none"]
+    assert len(nodes) == len(set(nodes))
+    monkeypatch.setattr(HybridQuery, "_with_own_source", lambda self, _key, parts, *args, **kw: parts)
+    monkeypatch.setattr(HybridQuery, "_read_node", lambda *_args: None)
+    assert ranking() == after
+
+
+def test_a_row_with_any_origin_hides_the_origin_of_the_node(world, tmp_path):
+    """두 원문 행의 출처가 다르면 함께 가진 값이 없다. 그래도 노드의 출처로 바꾸지 않는다."""
+    pack = Pack(PACK, "보기 팩", out_root=tmp_path / "out")
+    doc = pack.resource("doc", "보기 설명서")
+    for page, body in ((1, "나사를 푼다"), (2, "나사를 조인다")):
+        pack.ev(f"part-{page}", doc, f"{page}쪽", body, {"node_id": "ev-whole"}, provenance={"source_ref": f"{page}.pdf"})
+    pack.node("ev-whole", "전체", "TextEvidence", "evidence", {"provenance": FROM_NODE})
+    world.load(pack)
+    assert "provenance" not in _evidence(_ask(world, "source", "나사"))["ev-whole"]["metadata"]
+    for chunk in pack.chunks:
+        del chunk["metadata"]["provenance"]
+    world.load(pack, incremental=True)
+    assert _evidence(_ask(world, "source", "나사"))["ev-whole"]["metadata"]["provenance"] == FROM_NODE
+
+
+@pytest.mark.parametrize("packs", [("other",), (PACK, "other")])
+def test_the_row_and_the_node_of_another_pack_are_not_joined(world, tmp_path, packs):
+    """같은 id의 원문 행과 노드가 다른 팩의 것이다. 두 팩을 함께 읽을 수 있어도 섞지 않는다."""
+    dep = world.dep
+    pack = _pack(tmp_path)
+    pack.nodes = [node for node in pack.nodes if node["id"] != "ev-none"]
+    world.load(pack)
+    with principal_scope(dep.principal):
+        create_pack(dep.sql, dep.user_id, "other")
+    made = dep.mcp("ontology_add_node", node_id="ev-none", space="evidence", node_type="TextEvidence", pack_id="other",
+                   properties={"name": "폐기 절", "provenance": FROM_NODE})
+    if made.get("error"):
+        pytest.skip(f"this deployment refuses the shared id: {made['error']}")
+    node = _evidence(_ask(world, "node", "폐기 절", packs))["ev-none"]
+    assert node["text"] == "폐기 절" and node["metadata"]["provenance"] == FROM_NODE
+    assert "document_id" not in node["metadata"]
+    source = _evidence(_ask(world, "source", "부품을 나눠서 버린다", packs)).get("ev-none")
+    assert (source is not None) == (PACK in packs)
+    assert source is None or "provenance" not in source["metadata"]
+    assert "provenance" not in world.range("ev-none")
+
+
+def _raise(*_args, **_kwargs):
+    raise RuntimeError("injected")
+
+
+@pytest.mark.parametrize("change", [
+    None, _raise,
+    lambda row: {**row, "metadata": {**row["metadata"], "pack_id": "other"}},
+    lambda row: {**row, "source_id": "ev-other"},
+    lambda row: {**row, "text": ""},
+    lambda row: {**row, "text": None},
+], ids=["no row", "failed read", "other pack", "other id", "empty", "no text"])
+def test_a_row_that_proves_nothing_leaves_the_answer_of_the_node(world, tmp_path, monkeypatch, change):
+    world.load(_pack(tmp_path))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(HybridQuery, "_with_own_source", lambda self, _key, parts, *args, **kw: parts)
+        before = _ask(world, "node")
+    read = world.dep.docs.get_source_scoped_exact
+
+    def changed(key, packs):
+        if change is None or change is _raise:
+            return None if change is None else change()
+        return change(read(key, packs))
+
+    monkeypatch.setattr(world.dep.docs, "get_source_scoped_exact", changed)
+    assert _ask(world, "node") == before
+    assert _evidence(before)["ev-node"]["metadata"]["provenance"] == FROM_NODE
+
+
+def test_a_node_without_a_row_and_a_node_of_another_space_stay_as_they_are(world):
+    dep = world.dep
+    dep.mcp("ontology_add_node", node_id="ev-alone", space="evidence", node_type="Evidence", pack_id=PACK,
+            properties={"name": "밸브 사진", "document_id": "archive-key"})
+    dep.mcp("ontology_add_node", node_id="ev-concept", space="concept", node_type="Concept", pack_id=PACK,
+            properties={"name": "밸브"})
+    rows = world.file([{"id": "ev-concept", "text": "밸브를 연다", "metadata": {"url": "https://example.org/a"}}])
+    from opencrab.pack import load as pack_load
+
+    with principal_scope(dep.principal):
+        assert pack_load.load_chunks(PACK, rows, dep.vec, dep.docs, sql=dep.sql)
+    found = _evidence(_ask(world, "node", "밸브 사진"))
+    assert found["ev-alone"]["text"] == "밸브 사진"  # 문서의 id가 아닌 값은 canonical에 없다(#1150).
+    assert found["ev-alone"]["canonical"]["document_id"] is None
+    assert found["ev-concept"]["text"] == "밸브" and "provenance" not in found["ev-concept"]["metadata"]
+
+
+def test_a_single_write_gives_the_same_answer_on_both_sides(world):
+    dep = world.dep
+    with principal_scope(dep.principal):
+        write_source(dep.sql, dep.hybrid, dep.docs, dep.vec, graph=dep.graph, text="나사를 조인다", source_id="ev-1",
+                     metadata={"title": "조립", "pmid": 123}, pack_id=PACK)
+    by_node, by_source = (_evidence(_ask(world, side, "조립 나사를 조인다"))["ev-1"] for side in ("node", "source"))
+    assert by_node["text"].startswith("나사를 조인다") and by_source["text"] == "나사를 조인다"
+    assert by_node["metadata"]["provenance"] == by_source["metadata"]["provenance"] == {"source_ref": "pmid:123"}
+
+
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0), reason="FTS5 contentless_delete needs SQLite 3.43 or newer")
+@pytest.mark.parametrize("space, kind", [("evidence", "TextUnit"), ("resource", "Document")])
+def test_a_revision_gives_its_body_on_both_sides(tmp_path, monkeypatch, space, kind):
+    env = SearchEnv(tmp_path / "store", monkeypatch)
+    try:
+        body = "zz-near omega " + "긴 조문 " * LIMIT
+        entry = law_item(body=body.strip())
+        entry["target"].update(space=space, node_type=kind)
+        entry["content"]["node_type"] = kind
+        entry["content"]["properties"].update({"title": "omega 조문", "provenance": FULL})
+        revision = env.record(batch(entry))["items"][0]["content_id"]
+        node, source = (revisions(_only(side, lambda **legs: env.query("omega", limit=20, **legs)))[revision]
+                        for side in LEGS)
+        assert node["text"] == source["text"] == body[:LIMIT]
+        assert node["truncation"] == source["truncation"]
+        assert node["truncation"]["full_text_tool"] == "ontology_get_source_range"
+        assert node["metadata"]["provenance"] == source["metadata"]["provenance"] == FULL
+        assert node["version"] == source["version"]
+    finally:
+        env.close()

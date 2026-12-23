@@ -21,8 +21,8 @@ import os
 import re
 import threading
 import time
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from itertools import chain, zip_longest
 from typing import Any
 
@@ -412,12 +412,22 @@ def _source_provenance(
     *,
     permitted_packs: set[str],
 ) -> tuple[dict[str, str], Mapping[str, Any]] | None:
-    """Return private proof and the stored metadata only for one unchanged, scoped source row.
+    """Return private proof and the stored metadata only for one unchanged, scoped source row."""
+    if not isinstance(text, str):
+        return None
+    found = _proven_source(doc_store, source_id, permitted_packs, expected_text=text)
+    return None if found is None else (found[0], found[1]["metadata"])
+
+
+def _proven_source(
+    doc_store: Any, source_id: Any, permitted_packs: set[str], **expected: str
+) -> tuple[dict[str, str], Mapping[str, Any]] | None:
+    """Read one scoped source row. Return its private proof and the row, or None when the row proves nothing.
 
     The row-payload judgment is one shared G1 function. This function only
     reads the scoped row and shapes the proof.
     """
-    if not isinstance(source_id, str) or not isinstance(text, str) or not permitted_packs:
+    if not isinstance(source_id, str) or not permitted_packs:
         return None
     read_exact = getattr(doc_store, "get_source_scoped_exact", None)
     if not callable(read_exact):
@@ -431,12 +441,12 @@ def _source_provenance(
         row,
         permitted_packs=permitted_packs,
         expected_source_id=source_id,
-        expected_text=text,
+        **expected,
     )
     if validated is None:
         return None
     proof_source_id, pack_id, _text, digest = validated
-    return {"source_id": proof_source_id, "pack_id": pack_id, "source_digest": digest}, row["metadata"]
+    return {"source_id": proof_source_id, "pack_id": pack_id, "source_digest": digest}, row
 
 
 def _add_provenance(
@@ -1582,11 +1592,22 @@ class HybridQuery:
             node_id = item.get("node_id")
             parts = parts_by_node.get(node_id) if node_id else None
             node_props: dict[str, Any] | None = None
+            node_reads: list[dict[str, Any] | None] = []
+
+            def read_node() -> dict[str, Any] | None:
+                """The node of this result. The store gives it once."""
+                if not node_reads:
+                    node_reads.append(self._read_node(node_id, pack_ids))
+                return node_reads[0]
+
             if parts is not None and parts.from_node:
+                if not parts.bodies:
+                    parts = self._with_own_source(
+                        node_id, parts, metadata, read_node, proof_packs, revision=node_id in blocks
+                    )
                 # #1068: the ranking text of a node is not for a reader.
                 shown_text = _result_text.show(
-                    node_id, parts, metadata, lambda: self._read_node(node_id, pack_ids), QUERY_FIELD_CHAR_LIMIT,
-                    canonical_ids,
+                    node_id, parts, metadata, read_node, QUERY_FIELD_CHAR_LIMIT, canonical_ids,
                 )
                 text, provenance = shown_text.text, shown_text.proof
                 transformed, node_has_rest = shown_text.incomplete, shown_text.node_has_rest
@@ -1599,12 +1620,13 @@ class HybridQuery:
                 origin = _result_text.origin(
                     node_id, parts, node_props, metadata.get("pack_id"), QUERY_FIELD_CHAR_LIMIT
                 )
-            if not origin and node_props is None and node_id in blocks:
-                # #1120: the source rows of a revision hold no origin. Its node does.
-                revision_props = self._read_node(node_id, pack_ids)
-                if revision_props is None:
+            if node_props is None and parts is not None and not parts.visible_origins(QUERY_FIELD_CHAR_LIMIT):
+                # #1120, #1149: the source rows hold no origin. The node with the id of the result can.
+                own_node = read_node()
+                if own_node is None and node_id in blocks:
                     unread.add(node_id)
-                origin = _result_text.node_origin(node_id, revision_props, metadata.get("pack_id"))
+                if own_node is not None and own_node.get("pack_id") == parts.source_pack(metadata.get("pack_id")):
+                    origin = _result_text.node_origin(node_id, own_node, own_node["pack_id"])
             if origin:
                 metadata[_provenance.KEY] = origin
             members = item.get(_FOLDED_MEMBERS) or []
@@ -1643,6 +1665,40 @@ class HybridQuery:
         if unread and self._graph.available:  # A closed store has its own line already.
             warnings.append(_leg_failure.revisions_unread(len(unread)))
         return QueryOutcome(results=results, warnings=warnings)
+
+    def _with_own_source(
+        self,
+        node_id: str,
+        parts: _result_text.ResultParts,
+        metadata: dict[str, Any],
+        read_node: Callable[[], dict[str, Any] | None],
+        permitted_packs: set[str],
+        *,
+        revision: bool,
+    ) -> _result_text.ResultParts:
+        """``parts`` with the stored body of a node that no source leg found (#1149).
+
+        The body of an evidence node or a revision is the source row with the id of the node
+        and the same pack. The row passes the check that a found row passes. ``metadata``
+        gets the document id that only the row holds.
+        """
+        pack_id = metadata.get("pack_id")
+        space = parts.space or (parts.props or {}).get("space")
+        if not isinstance(pack_id, str) or not (
+            revision or (space or (read_node() or {}).get("space")) == "evidence"
+        ):
+            return parts
+        found = _proven_source(self._doc_store, node_id, permitted_packs & {pack_id})
+        if found is None or not found[1]["text"]:
+            return parts
+        proof, row = found
+        if not metadata.get("document_id") and row["metadata"].get("document_id"):
+            metadata["document_id"] = row["metadata"]["document_id"]
+        return replace(
+            parts,
+            bodies=[(row["text"], proof)],
+            origins={(node_id, row["text"]): _provenance.read(row["metadata"], pack_id, node_id)},
+        )
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
         """The stored properties of a node in ``pack_ids``, or None when no node can be read (#1068)."""

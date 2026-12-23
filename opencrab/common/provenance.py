@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from datetime import datetime
@@ -24,15 +25,18 @@ _PARTS: dict[str, dict[str, tuple[type, ...]]] = {
     "source_version": {"id": (str,), "modified_at": (str,), "sha256": (str,)},
 }
 
-# 이 자리가 생기기 전에 팩이 쓰던 이름. 이름만 보고 값은 해석하지 않는다. 앞의 것이 이긴다.
+# 이 자리가 생기기 전에 팩이 쓰던 이름. 이름만 보고 값은 해석하지 않는다. 앞의 것이 이긴다. 논문 번호만 예외다.
 # 적재기는 원본의 ``source``를 ``source_doc``으로 옮기고 ``source``에 팩 이름을 적는다.
 ADDRESS_NAMES = ("source_url", "url", "source_ref", "source_doc", "source", "source_id", "source_key", "sourceKey")
+# 주소가 없을 때 주소로 쓰는 논문 번호(#1156). 번호만으로는 무엇의 번호인지 모르므로 이름을 앞에 붙인다.
+_IDENTIFIER_NAMES = ("doi", "pmid", "pmcid")
+_HAS_PREFIX = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")  # ``https:``이나 ``doi:``로 이미 시작한다.
 # LocalCrab의 쓰기 도구가 ``source``에 적는 자기 이름. 원본의 주소가 아니다.
 WRITER_NAMES = ("pack_create", "pack_ingest", "obsidian")
 # 분야마다 다른 위치는 합치지 않고 이름 그대로 옮긴다. ``char_start``와 ``char_end``는 원본의 자리가 아니라
 # 청크 자신의 길이로 적혀 왔으므로 넣지 않는다.
-_OLD_LOCATION_NAMES = ("locator", "article", "hang", "section", "pages", "sec_index", "part", "turn_index",
-                       "segment_id")
+_OLD_LOCATION_NAMES = ("locator", "article", "hang", "section", "section_title", "page", "pages", "sec_index", "part",
+                       "turn_index", "segment_id")
 
 
 def is_empty(value: Any) -> bool:
@@ -92,6 +96,14 @@ def without_object(props: Mapping[str, Any]) -> Mapping[str, Any]:
     return {k: v for k, v in props.items() if k != KEY} if isinstance(props.get(KEY), dict) else props
 
 
+def as_moved(name: str, value: Any) -> Any:
+    """옛 이름 ``name``의 값을 새 자리에 옮겨 적을 때의 값. 논문 번호에만 이름이 붙는다."""
+    if name not in _IDENTIFIER_NAMES or type(value) not in (str, int):
+        return value
+    text = str(value).strip()
+    return text if _HAS_PREFIX.match(text) else f"{name}:{text}"
+
+
 def _from_old_names(metadata: Mapping[str, Any], own: tuple[Any, ...]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     own = (*own, metadata.get("node_id"), *WRITER_NAMES)
@@ -100,7 +112,15 @@ def _from_old_names(metadata: Mapping[str, Any], own: tuple[Any, ...]) -> dict[s
         if isinstance(value, str) and value.strip() and value not in own:
             out["source_ref"] = value
             break
-    location = {name: metadata[name] for name in _OLD_LOCATION_NAMES if not is_empty(metadata.get(name))}
+    else:
+        for name in _IDENTIFIER_NAMES:
+            value = metadata.get(name)
+            if type(value) in (str, int) and str(value).strip() and value not in own:
+                out["source_ref"] = as_moved(name, value)
+                break
+    location = {name: metadata[name] for name in _OLD_LOCATION_NAMES
+                if not is_empty(metadata.get(name))
+                and (name != "page" or type(metadata[name]) in _PARTS["location"]["page"])}
     if location:
         out["location"] = location
     return out
@@ -113,8 +133,8 @@ def stored(metadata: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def new_place(name: str, origin: Mapping[str, Any]) -> Any:
-    """옛 이름 ``name``의 값을 옮겨 적는 자리에 ``origin``이 적은 값. 없으면 ``None``이다."""
-    if name in ADDRESS_NAMES:
+    """옛 이름 ``name``의 값을 옮겨 적는 자리에 ``origin``이 적은 값. 없으면 ``None``이다. :func:`as_moved`와 견준다."""
+    if name in ADDRESS_NAMES or name in _IDENTIFIER_NAMES:
         return origin.get("source_ref")
     location = origin.get("location")
     return location.get(name) if name in _OLD_LOCATION_NAMES and isinstance(location, dict) else None

@@ -127,6 +127,14 @@ def test_a_location_with_an_old_name_added_still_holds_the_first_one(env):
         assert lost(plan(env, build(env, item(body="body", props=moved)))) == want
 
 
+@pytest.mark.parametrize("ref, want", [("doi:10.1/x", {}), ("10.1/x", {"doi": 1}), ("pmid:10.1/x", {"doi": 1})])
+def test_the_number_of_a_paper_moves_to_the_address_with_its_name(env, ref, want):
+    env.seed_node("x", props={"degree": 0, "title": "x"})
+    put(env, "x", "zz-near omega body", source={"doi": "10.1/x"})
+    path = build(env, item(body="zz-near omega body", props={"provenance": {"source_ref": ref}}))
+    assert lost(plan(env, path)) == want
+
+
 def test_a_value_on_the_node_that_stays_is_not_lost(env):
     env.seed_node("x", props={"degree": 0, "title": "x", "url": A})
     put(env, "x", "body", source={"url": A, "author": "김"})
@@ -267,7 +275,7 @@ def test_a_plain_row_does_not_get_the_origin_of_a_revision_that_it_names(env, mo
     resp = env.query("omega", limit=20, **ROWS_ONLY)
     found = {r["node_id"]: r["metadata"].get("provenance") for r in resp["results"]}
     assert found == {"doc:plain": None, revision: FULL}
-    assert reads == [revision]  # 돌려줄 개정본만 한 번 읽는다.
+    assert sorted(reads) == sorted(["doc:plain", revision])  # 결과마다 그 결과의 id로 한 번 읽는다(#1149).
     assert read_range(env, "doc:plain", "zz-near omega plain") is None
 
 
@@ -294,9 +302,9 @@ def check_plain_rows_with_a_reserved_name(env):
         for key in ("vrev:old", "vrev:old#1"):
             env.seed_source(key, f"zz-near omega {key}")
     found = {r["node_id"]: r["metadata"].get("provenance") for r in env.query("omega", limit=20, **ROWS_ONLY)["results"]}
-    assert found["vrev:old#1"] is None
-    for key in ("vrev:old", "vrev:old#1"):
-        assert read_range(env, key, f"zz-near omega {key}") is None
+    assert found == {"vrev:old": FULL, "vrev:old#1": None}  # id가 같은 노드의 출처만 온다(#1149).
+    for key, want in found.items():
+        assert read_range(env, key, f"zz-near omega {key}") == want
 
 
 def test_plain_rows_with_a_reserved_name_do_not_get_an_origin(tmp_path, monkeypatch):
