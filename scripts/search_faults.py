@@ -2530,6 +2530,10 @@ def _actor_enospc(directory: Path, args: argparse.Namespace) -> int:
 
 
 def cmd_actor(args: argparse.Namespace) -> int:
+    # #931: 셸의 `&`나 nohup으로 띄운 부모는 이 신호를 무시하고 자식이 그것을 물려받는다. 하네스가 보내는
+    # 신호로 끝나야 하므로 처분을 여기서 정한다.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     # The D1b outer child outlives its inner child by the copy back.
     signal.alarm(max(1, int(args.timeout)) + (60 if args.role == "enospc" else 0))
     if args.fsize_limit:

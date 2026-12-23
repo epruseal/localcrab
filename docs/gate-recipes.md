@@ -168,20 +168,21 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
 - `--basetemp`: 6번의 회귀 대사 절에서 다룬다(파괴적 동작이라 별도 절보다
   대사 절차 안에서 설명하는 편이 낫다).
 - **조각으로 나눠 돌리기(이슈 #971)**: CI는 시험 파일을 여러 작업으로 나눠 동시에
-  돌린다. 조각마다 자기 PostgreSQL을 쓴다. 조각 수는 `ci.yml`의 `matrix.shard`가
-  정본이다. CI의 조각 하나를 로컬에서 그대로 돌리는 명령은 아래와 같다(`2/5`는 다섯
-  조각 가운데 둘째다). 환경 변수 셋은 CI와 같은 시험을 같은 설치로 돌리는 데 필요하다.
+  돌린다. 조각 수는 `ci.yml`의 `matrix.shard`가 정본이다. 조각 안에서도 시험 파일을
+  묶음으로 나눠 프로세스 여럿으로 동시에 돌린다(이슈 #1035). 묶음마다 데이터베이스,
+  `TMPDIR`과 커버리지 파일이 따로 있고 작업 트리는 함께 쓴다.
+  묶음 하나를 로컬에서 돌리는 명령은 아래와 같다(`2/20`은 묶음 스물 가운데 둘째다. CI의 묶음 번호는 `Test` 단계의 로그에 있다). 환경 변수 셋은 CI와 같은 시험을 같은 설치로 돌리는 데 필요하다.
   전용 시험 데이터베이스인지 먼저 확인한다:
 
   ```bash
   cd "<워크트리>"
   OPENCRAB_PG_TEST_URL=<Makefile test-pg 타깃의 값> OPENCRAB_ISSUE80_SERVICE_APPLY=1 \
     OPENCRAB_SMOKE_BIN_DIR="<워크트리>/.venv/bin" \
-    .venv/bin/python -m pytest -o addopts='' -p tests._shard --shard 2/5 tests/
+    .venv/bin/python -m pytest -o addopts='' -p tests._shard --shard 2/20 tests/
   ```
 
-  조각은 `tests/durations.json`의 파일별 시간으로 고르게 나눈다. 거기 없는 새 파일도
-  한 조각에 들어가므로 시험을 더할 때 이 파일을 고칠 필요가 없다. 조각의 시간이 크게
+  묶음은 `tests/durations.json`의 파일별 시간으로 고르게 나눈다. 거기 없는 새 파일도
+  한 묶음에 들어가므로 시험을 더할 때 이 파일을 고칠 필요가 없다. 묶음의 시간이 크게
   벌어지면 CI 실행의 기록으로 시간표를 다시 쓴다:
 
   ```bash
@@ -189,7 +190,7 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
   .venv/bin/python -m tests._shard durations <임시 루트>/shards/*/record-*.json
   ```
 
-  CI의 `whole-suite` 작업은 전체 목록을 따로 모아 조각이 끝낸 시험과 견준다. 모든 시험이
+  CI의 `whole-suite` 작업은 전체 목록을 따로 모아 묶음들이 끝낸 시험과 견준다. 모든 시험이
   정확히 한 번 돌았는지 확인하고(`python -m tests._shard check`), 합친 커버리지에 `fail_under`를 적용한다.
 - `--cov` 회피: 로컬 전체 스위트 재실행(회귀 대사용)은 `--cov` 없이 돈다.
   이유는 실행 시간뿐이다. 커버리지 게이트(`pyproject.toml`의
@@ -857,12 +858,12 @@ find . -name '__pycache__' -type d -prune -exec rm -rf {} +
 |---|---|---|---|
 | 린트 | `make lint` 타깃 | `ruff check .` | 3번 참고, 게이트는 `ruff check .` |
 | 설치 | `dev-install` 타깃(`[dev]`) | `uv.lock`의 `[dev,pg]`(1번) | 게이트는 `[dev,pg]`로 직접 설치. `agent-plugin.yml`은 `[dev]`만 설치하는데 그쪽은 패키징 검증이 목적이라 별개 |
-| 테스트 | `test` 타깃 | `Test` 단계(조각마다 `--shard`) | 4번 참고, 회귀 대사는 `--cov` 없이 |
-| 커버리지 | `coverage` 타깃 | `whole-suite` 작업의 `coverage report` | 게이트 값(`fail_under`)은 동일하게 발효, 로컬/CI 전용 구분 아님. CI는 조각을 합친 데이터에 적용한다 |
+| 테스트 | `test` 타깃 | `Test` 단계(묶음마다 `--shard`) | 4번 참고, 회귀 대사는 `--cov` 없이 |
+| 커버리지 | `coverage` 타깃 | `whole-suite` 작업의 `coverage report` | 게이트 값(`fail_under`)은 동일하게 발효, 로컬/CI 전용 구분 아님. CI는 묶음을 합친 데이터에 적용한다 |
 | 인터프리터 | venv의 `python --version`으로 확인 | `ci.yml`의 `python-version` 설정으로 확인 | 결과 불일치 시 우선 의심 축 |
 
 CI는 pytest의 느린 시험 목록을 로그에 남긴다. `Upload test results` 단계는
-조각의 JUnit XML, 돌린 시험의 기록과 커버리지 데이터를 `shard-<번호>` 아티팩트로 수집한다. XML이 없거나
+묶음마다의 JUnit XML, 돌린 시험의 기록과 커버리지 데이터를 조각별 `shard-<번호>` 아티팩트로 수집한다. XML이 없거나
 불완전하면 해당 실행의 시험 결과를 확인한 것으로 판정하지 않는다.
 
 **main이 바뀐 뒤 PR의 CI를 다시 돌리기**: 아래 한 줄을 쓴다. GitHub가 지금의 main을
@@ -892,3 +893,11 @@ PR을 닫았다가 다시 열거나 실행을 `Re-run`하지 않는다. PR의 CI
 각 lifecycle 원문의 run_id, nonce와 cleanup을 부모의 기대값과 대조한다. 별도 새 경로에서 lifecycle 옵션 없이 같은 generate와 load를 실행하고 corpus 파일과 load 상태를 비교한다. run의 계측 및 비계측 비교는 동일 corpus와 종료된 공통 work를 사용한다. 두 run의 출력 경로는 분리한다. 보고서 selection과 warning 및 판정을 비교한다. 보고서는 전체 원시 반환을 보관하지 않는다. 전체 반환 비간섭은 `tests/test_query_duplicate_fold.py::test_trace_preserves_query_outcome`으로 별도 검사한다. trace terminal, checksum, ledger 및 replay 검증도 별도로 확인한다.
 
 두 child 시험은 `OPENCRAB_573_FIXTURE`가 없으면 pytest 임시 경로에 S0 corpus와 work를 생성한다. 이 변수를 지정하면 값은 `corpus`와 `work`를 포함한 입력 부모 경로여야 한다. 시험은 입력 정합을 검사하고 각 시험의 임시 경로로 복사한다. 빈 값이나 손상된 입력은 실패하며 자동 생성으로 대체하지 않는다.
+
+## 실제 질의 평가
+
+검색의 순위를 바꾸는 변경은 합성 하네스와 함께 실제 질의 셋으로도 견준다. 도구의 시험은 아래 명령이다. 실제 셋은 비공개 자료이고 저장소에 없다. 사본 만들기와 실행은 시험 슬롯에서 하고, 명령과 자료 형식은 `docs/issue-663-query-eval.md`를 따른다.
+
+```bash
+.venv/bin/python -m pytest -q tests/test_query_eval.py
+```
