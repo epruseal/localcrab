@@ -439,6 +439,7 @@ def test_prune_checks_the_layout_and_writes_nothing_without_an_orphan(tmp_path):
     with closing(LocalSQLDocStore(str(tmp_path / "doc_store.db"))) as docs:
         docs.upsert_source("s1", "words", {"pack_id": A})
         conn = docs._conn
+        sfts._certificate(conn, sfts._protected_vocab(conn))  # 인증이 있어도 다시 적지 않는다
         before = conn.total_changes
         assert sfts.prune_orphans(conn)["deleted"] == 0
         assert conn.total_changes == before
