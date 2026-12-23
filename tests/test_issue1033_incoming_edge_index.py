@@ -240,6 +240,34 @@ def test_the_product_reads_the_new_index_after_old_statistics(pair):
         assert COVERED not in _plan(fresh, statement)
 
 
+@pytest.mark.parametrize("statistics", ["none", "other_table", "edges"])
+def test_the_new_index_stays_in_use_while_edges_grow(pair, statistics):
+    """색인을 만든 뒤 다시 분석하지 않고 엣지가 늘어난 저장소다. 자료의 모양이 처음과 크게 달라진다."""
+    graph, _docs = pair
+    conn = graph._conn
+    conn.execute(DROP)
+    _seed(conn)
+    _seed_hub(conn)
+    if statistics != "none":
+        conn.execute("ANALYZE main.graph_edges" if statistics == "edges" else "ANALYZE main.graph_nodes")
+        conn.commit()
+    assert graph.set_incoming_edge_index(True)
+    tables = {"none": set(), "other_table": {"graph_nodes"}, "edges": {"graph_edges"}}[statistics]
+    if tables:
+        assert {row[0] for row in conn.execute("SELECT tbl FROM sqlite_stat1")} == tables
+    else:
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'sqlite_stat1'").fetchone() is None
+    # 처음에는 목적지마다 하나씩, 이어서 한 노드로 몰린다.
+    for number, target in enumerate((None, "p0")):
+        for i in range(3000):
+            _raw_edge(conn, f"g{number}-{i}", target or f"t{i}", "{}")
+        conn.commit()
+        with contextlib.closing(sqlite3.connect(graph._db_path)) as fresh:
+            for direction in ("in", "both"):
+                statement, = _key_reads(graph, direction)
+                assert COVERED in _plan(fresh, statement)
+
+
 def test_incoming_relation_lookup_stops_at_the_limit(pair):
     graph, _docs = pair
     _seed(graph._conn, background=300)
