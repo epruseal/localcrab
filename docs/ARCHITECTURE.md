@@ -723,6 +723,9 @@ make_vector_store(settings)
   filter가 URL 자리를 `<url redacted>`로 바꾼다. 이 filter는 프로세스 안의 다른 httpx 요청 기록에도
   적용된다. httpcore의 DEBUG 기록(호스트와 포트)과 서버가 정한 응답 사유 문구(reason phrase)는 대상이 아니다. 재현:
   `.venv/bin/pytest tests/test_issue593_embed_failure_log_redaction.py -q`.
+- **응답과 글의 짝(#1074)**: 원격 응답의 항목은 `index`로 제자리에 놓는다. 어느 항목에도 `index`가 없으면 배열
+  순서를 쓴다. 항목 수가 글 수와 다르거나, `index`가 일부에만 있거나, 겹치거나, 범위 밖이거나, 정수가 아니면 그
+  엔드포인트의 실패로 보고 다음 엔드포인트를 시도한다. 재현: `.venv/bin/pytest tests/test_issue1074_embedding_index.py -q`.
 - **폴백 질의 경고(#709)**: 로컬 GGUF 폴백의 벡터는 원격 서버의 벡터와 약간 다를 수 있다. 그래서
   폴백이 질의 문장을 임베딩하면 같은 데이터에서도 벡터 점수와 가까운 순위가 달라질 수 있다. 폴백은
   한 호출에서 성공한 primary가 없을 때 쓰인다. 이때 각 primary는 시도했다가 실패했거나, 건너뜀 기간

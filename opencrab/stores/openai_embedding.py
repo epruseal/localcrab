@@ -18,6 +18,7 @@ Ollama, vLLM, Text-Embeddings-Inference, 실제 OpenAI API 등 동일 스펙을 
 """
 
 import logging
+from typing import Any
 
 import httpx
 
@@ -55,6 +56,22 @@ def _install_httpx_url_redaction() -> None:
 
 
 _install_httpx_url_redaction()
+
+
+def _in_input_order(items: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
+    """응답 항목을 입력 순서로 놓는다. 입력과 하나씩 짝지을 수 없으면 ``RuntimeError``다(#1074).
+
+    항목의 ``index``는 그 벡터가 몇 번째 입력의 것인지다. 어느 항목에도 없으면 배열 순서가 입력 순서다.
+    항목 수를 요청마다 본다. 배치 여럿이나 장문 창을 합친 뒤에는 넘친 수와 모자란 수가 가려진다.
+    """
+    if len(items) != count:
+        raise RuntimeError(f"Embedding server returned {len(items)} vectors for {count} texts.")
+    places = [item.get("index") for item in items]
+    if all(place is None for place in places):
+        return items
+    if any(type(place) is not int for place in places) or sorted(places) != list(range(count)):
+        raise RuntimeError("Embedding server returned indexes that do not match the texts.")
+    return sorted(items, key=lambda item: item["index"])
 
 
 class OpenAIEmbeddingFunction:
@@ -144,6 +161,6 @@ class OpenAIEmbeddingFunction:
         )
         resp.raise_for_status()
         data = resp.json()
-        vecs = [item["embedding"] for item in data["data"]]
+        vecs = [item["embedding"] for item in _in_input_order(data["data"], len(texts))]
         # KURE 등은 이미 L2 정규화된 벡터를 반환하나, 안전하게 재정규화.
         return [l2_normalize(v) for v in vecs]
