@@ -415,7 +415,7 @@ def safe_tool_error(source: str, exc: Exception) -> str:
 def client_error_text(source: str, exc: Exception) -> str:
     """Caller-facing text for an exception a NARROW catch took as a client error (#895).
 
-    The narrow catches (``ValueError`` family, ``NodeIdentityConflict``) keep
+    The narrow catches (``ValueError`` family, node and edge identity conflicts) keep
     the message this codebase wrote for the caller -- grammar guidance, an
     identity conflict on the caller's own id. The exception type cannot tell
     that guidance from a ``ValueError`` a driver or library raised while it
