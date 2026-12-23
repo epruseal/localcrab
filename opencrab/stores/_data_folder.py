@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from opencrab.config import Settings
 
 _REGISTRY = "opencrab.db"
-# 내용이 있으면 행이 생기는 표. 노드와 엣지의 등록은 opencrab.db에도 남는다.
+# 내용이 있으면 행이 생기는 표. opencrab.db에는 팩의 주입 시각이 남고, #635 앞의 판이 쓴 노드와 엣지의 등록이 있다.
 _CONTENT_TABLES = {"graph.db": ("graph_nodes",), "doc_store.db": ("doc_nodes", "doc_sources")}
 
 LOST_REGISTRY = (

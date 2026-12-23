@@ -153,6 +153,15 @@ def _assert_success(result, era):
     return body
 
 
+def lose_transaction(sql):
+    """An audit write during which SQLite ends the whole shared transaction (#822). It is the last write of an edge."""
+    def lose(*_args, **_kwargs):
+        sql.shared_file.connection().rollback()
+        raise sqlite3.OperationalError(SECRET)
+
+    return lose
+
+
 def _raise(*_args, **_kwargs):
     raise RuntimeError(SECRET)
 
@@ -267,7 +276,7 @@ class TestGraphFailureIsAnError:
 
     def test_single_file_rollback_of_an_edge(self, single_env, era, monkeypatch):
         single_env.seed_endpoints()
-        monkeypatch.setattr(single_env.ctx["sql"], "register_edge", _raise)
+        monkeypatch.setattr(single_env.docs, "log_event", lose_transaction(single_env.ctx["sql"]))
         body = _assert_failure(single_env.call(era, "ontology_add_edge", EDGE_ARGS))
         assert body["stores"]["graph"] == "error: rolled back"
         assert single_env.graph.get_edge(
@@ -281,7 +290,7 @@ class TestGraphFailureIsAnError:
 
 @pytest.mark.parametrize("era", ERAS)
 class TestBoundary:
-    @pytest.mark.parametrize("leg", ["docs", "audit", "sql", "vector"])
+    @pytest.mark.parametrize("leg", ["docs", "audit", "vector"])
     def test_optional_store_failure_alone_of_a_node_is_not_an_error(
         self, env, era, monkeypatch, leg
     ):
@@ -291,7 +300,6 @@ class TestBoundary:
         owner, method = {
             "docs": (env.docs, "upsert_node_doc"),
             "audit": (env.docs, "log_event"),
-            "sql": (env.ctx["sql"], "register_node"),
             "vector": (env.builder._vec, "upsert_texts"),
         }[leg]
         monkeypatch.setattr(owner, method, _raise)
@@ -300,19 +308,12 @@ class TestBoundary:
         assert body["stores"][leg] == "error: RuntimeError"
         assert env.graph.get_node("Document", "n925") is not None
 
-    @pytest.mark.parametrize("leg", ["docs", "sql"])
-    def test_optional_store_failure_alone_of_an_edge_is_not_an_error(
-        self, env, era, monkeypatch, leg
-    ):
+    def test_audit_failure_alone_of_an_edge_is_not_an_error(self, env, era, monkeypatch):
         env.seed_endpoints()
-        owner, method = {
-            "docs": (env.docs, "log_event"),
-            "sql": (env.ctx["sql"], "register_edge"),
-        }[leg]
-        monkeypatch.setattr(owner, method, _raise)
+        monkeypatch.setattr(env.docs, "log_event", _raise)
         body = _assert_success(env.call(era, "ontology_add_edge", EDGE_ARGS), era)
         assert body["stores"]["graph"] == "ok"
-        assert body["stores"][leg] == "error: RuntimeError"
+        assert body["stores"]["docs"] == "error: RuntimeError"
         assert env.graph.get_edge("Document", "from925", "cites", "Document", "to925") is not None
 
     def test_node_commit_then_raise_is_not_confirmed(self, env, era, monkeypatch):
@@ -343,7 +344,6 @@ class TestBoundary:
         monkeypatch.setattr(env.graph, "upsert_edge", commit_then_raise)
         body = _assert_failure(env.call(era, "ontology_add_edge", EDGE_ARGS))
         assert body["stores"]["graph"] == "error: OperationalError"
-        assert body["stores"]["sql"] == "ok"
         monkeypatch.setattr(env.graph, "upsert_edge", real)
         _assert_success(env.call(era, "ontology_add_edge", EDGE_ARGS), era)
 

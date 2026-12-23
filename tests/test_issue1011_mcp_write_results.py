@@ -201,7 +201,6 @@ def test_one_store_confirms_a_committed_node(five, monkeypatch, only):
         monkeypatch.setattr(five.docs, "upsert_node_doc", _raise)
     if only != "vector":
         monkeypatch.setattr(five.vec, "upsert_texts", _raise)
-    monkeypatch.setattr(five.sql, "register_node", _raise)
     body = five.ingest("direct")
     assert body["status"] == "partial" and body["text_ingested"] is True, body
     assert five.has_text(SID) == {"graph", only}
@@ -212,7 +211,6 @@ def test_a_committed_node_that_no_store_confirms_is_not_ingested(five, monkeypat
     with monkeypatch.context() as patch:
         patch.setattr(five.graph, "upsert_node", _raise_for_text_unit(five, commit=True))
         patch.setattr(five.docs, "upsert_node_doc", _raise)
-        patch.setattr(five.sql, "register_node", _raise)
         patch.setattr(five.vec, "upsert_texts", _raise)
         body = five.ingest("direct")
     assert body["text_ingested"] is False and body["retryable"] is True, body
@@ -251,7 +249,6 @@ def test_a_failed_embedding_that_rolls_back_is_not_ingested(single, monkeypatch,
 
 @pytest.mark.parametrize(("route", "store", "method"), [
     ("direct", "docs", "upsert_node_doc"),
-    ("direct", "sql", "register_node"),
     ("source", "docs", "upsert_source"),
     ("source", "vec", "upsert_precomputed"),
 ])

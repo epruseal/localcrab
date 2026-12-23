@@ -200,7 +200,8 @@ def test_a_saved_source_is_a_metered_200(either):
     assert set(response.json()) == {"source_id", "stores", "vector_id", "tier", "usage"}
     stores = response.json()["stores"]
     assert set(stores) == {"graph", "docs", "sql", "audit", "documents", "vector"}
-    assert all(status.startswith("ok") for key, status in stores.items() if key != "audit")
+    assert all(status.startswith("ok") for key, status in stores.items() if key not in ("audit", "sql"))
+    assert stores["sql"] == "skipped (registry not written)"
     assert either.where() == {"graph", "docs", "documents", "vector"}
     assert either.events() == ["/api/ingest"]
     assert len(either.events("ingest")) == 1
@@ -282,7 +283,6 @@ def test_a_graph_that_refuses_all_writes_is_a_503(either, monkeypatch, error):
 
 @pytest.mark.parametrize(("store", "method", "leg"), [
     ("docs", "upsert_node_doc", "docs"),
-    ("sql", "register_node", "sql"),
     ("docs", "upsert_source", "documents"),
     ("vec", "upsert_precomputed", "vector"),
 ])

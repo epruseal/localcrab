@@ -429,9 +429,11 @@ def test_a_write_that_is_rolled_back_has_no_warning(two_sources, declare, monkey
     _support(env, "ev-1")
 
     def fail(*_args, **_kwargs):
-        raise RuntimeError("registry")
+        if env.atomic:  # 감사 기록을 쓰다가 묶음을 잃는다(#822).
+            (getattr(env.graph, "_pg_uow", None) or env.sql.shared_file).mark_rollback_only()
+        raise RuntimeError("audit")
 
-    monkeypatch.setattr(env.sql, "register_edge", fail)
+    monkeypatch.setattr(env.docs, "log_event", fail)
     written = _support(env, "ev-2")
     assert ("warnings" in written, written["stores"]["graph"]) == (
         (False, "error: rolled back") if env.atomic else (True, "ok"))

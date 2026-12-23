@@ -206,30 +206,27 @@ def _fork_leg_ok(receipt: Any, kind: str) -> bool:
     if not isinstance(stores, dict):
         return False
     if kind == "node":
-        # fork_copy node write: graph/docs/sql land normally; the vector leg
+        # fork_copy node write: graph/docs land normally; the vector leg
         # is explicitly turned off (raw-copy contract, #200) and must read
         # back exactly "skipped (raw copy)" -- not "unavailable", not "ok".
         return (
             stores.get("graph") == "ok"
             and _leg_ok(stores.get("docs"))
-            and _leg_ok(stores.get("sql"))
             and stores.get("vector") == "skipped (raw copy)"
         )
     if kind == "anchor":
         # The anchor does NOT turn write_vector off -- the new pack needs a
-        # real anchor vector, so all four legs must positively succeed.
+        # real anchor vector, so all three legs must positively succeed.
         return (
             stores.get("graph") == "ok"
             and _leg_ok(stores.get("docs"))
-            and _leg_ok(stores.get("sql"))
             and stores.get("vector") == "ok"
         )
     if kind == "edge":
         # Edges have no vector leg. The docs leg ("audited", an audit log
-        # record) is deliberately excluded here -- design §6-3 only names
-        # graph+sql for edges, and a missing audit entry is not a reason to
-        # demote a pack to partial.
-        return stores.get("graph") == "ok" and _leg_ok(stores.get("sql"))
+        # record) is deliberately excluded here: a missing audit entry is not a
+        # reason to demote a pack to partial.
+        return stores.get("graph") == "ok"
     if kind == "source":
         return (
             _leg_ok(stores.get("documents"))

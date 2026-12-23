@@ -40,6 +40,7 @@ _SCAN = re.compile(r"SCAN (?:main\.)?(graph_nodes|graph_edges|doc_nodes|doc_sour
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     w = _build("single", tmp_path, monkeypatch)
+    w.fill_old_registry()  # 삭제는 #635 앞의 판이 쓴 행도 함께 지운다.
     w.backups = tmp_path / "backups"
     w.backups.mkdir()
     yield w

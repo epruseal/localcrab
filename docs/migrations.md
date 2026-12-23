@@ -596,6 +596,8 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 | 파이썬 설정 값 | `get_settings().storage_mode`의 `local` | `sqlite`. `settings.is_local`은 그대로다 |
 | 파이썬 인자 | `OntologyBuilder(neo4j=, mongo=)`, `HybridQuery(chroma=, neo4j=)`, `ImpactEngine(neo4j=)` | `graph=`, `docs=`, `vector=`. 위치 인자의 순서는 같다 |
 | 파이썬 인자와 함수 | `ImpactEngine(sql=)`, `SQLStore`의 `save_impact`, `get_impacts`, `save_simulation` | `ImpactEngine(graph)`. 분석은 저장하지 않는다(#1072) |
+| 응답 값 | 노드, 엣지와 원문을 쓴 답의 `stores.sql`이 내던 `ok`와 실패 상태 | 늘 `skipped (registry not written)`. 저장됐는지는 `stores.graph`로 본다. 노드와 엣지의 등록부에 쓰지 않는다([까닭](./pack-contract-layer.md#노드와-엣지의-등록부에는-쓰지-않는다-635)). 표와 이미 있는 행은 지우지 않는다 |
+| 응답 키 | `packs audit`의 `registry_missing`, `registry_type_differs` | 없음. 등록부를 보지 않는다(#635) |
 | 응답 키 | `ontology_lever_simulate`의 `confidence` | 없음. 준 크기만으로 만든 수였고 근거가 없었다(#1072) |
 | 응답 키 | `ontology_manifest`, `GET /api/manifest`, `opencrab manifest --json-output`의 `rebac`. `opencrab manifest`가 그리던 ReBAC 칸 | 없음. 이 설정을 적용하던 입구가 없었다(#1083). 읽을 수 있는 팩은 준비가 끝난(`ready`) 팩 가운데 자기 것과 공개된 것이다 |
 | 파이썬 모듈 | `opencrab.ontology`의 `rebac`, `identity`, `canonicalize`. `opencrab.execution`의 `approvals`, `workflow`, `action_registry`. `opencrab.grammar.glossary`. `SQLStore`의 정책 함수와 `HybridQuery.query(subject_id=)` | 없음. 제품이 부르지 않던 코드다(#1083). 이미 있는 표와 행은 지우지 않는다. `rebac_policies` 표는 새 저장소에도 계속 만든다 |
@@ -941,7 +943,7 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 팩 파일의 `evidence`/`TextUnit` 노드를 전에는 적재기가 `concept`/`Topic`으로 저장하고 그 노드의 근거 엣지를 버렸다(#1140). 이제 근거로 저장한다. MCP나 REST로 쓴 노드는 처음부터 근거였으므로 할 일이 없다.
 
 - 대상은 파일에 그런 노드가 있는 팩이다. 저장된 노드는 유형이 `Topic`이고 `original_type`이 `TextUnit`이다. 파일에 `concept`/`TextUnit`이라고 적은 노드도 이렇게 남으며 그 노드는 바뀌지 않는다.
-- 같은 원본을 **증분으로** 적재한다. 노드의 유형과 공간, 노드 문서, 등록부 행과 벡터가 함께 바뀌고 버려졌던 엣지가 저장된다. 옛 공간의 노드 문서와 등록부 행은 지운다. 전량 적재는 저장된 노드의 유형을 바꾸지 못한다.
+- 같은 원본을 **증분으로** 적재한다. 노드의 유형과 공간, 노드 문서와 벡터가 함께 바뀌고 버려졌던 엣지가 저장된다. 옛 공간의 노드 문서와 등록부 행은 지운다. 전량 적재는 저장된 노드의 유형을 바꾸지 못한다.
 - 파일에 그 노드가 더는 없으면 다시 적재해도 바뀌지 않는다. 증분 적재의 마감은 파일에 없는 노드를 지울 후보로 본다. `packs audit`은 이런 노드를 알리지 않는다. 저장된 유형과 공간이 서로 맞기 때문이다. `original_type`으로 찾는다.
 - 노드가 개념일 때만 문법에 맞던 엣지는 이제 저장되지 않고 요약에 문법 위반으로 나온다. 문서에서 이 노드로 가는 `ABOUT`이나 이 노드에서 개념으로 가는 `RELATED_TO`가 그렇다. 전에 저장된 엣지는, 라벨이 다른 관계 이름으로 풀리게 되면(`ABOUT`, `DESCRIBES`, `PART_OF`, `DEPENDS_ON`, `DEFINES`, `TARGETS` 등) 마감이 지우고, 이름이 그대로이면(`RELATED_TO`, 문서의 `MENTIONS`) 문법에 맞지 않은 채 남아 `packs audit`의 `edge_not_in_grammar`에 나온다. 적재 전에 `predict_grammar_fit`이 이런 행을 센다. 근거에 맞는 라벨로 파일을 고치고 적재한다.
 - 노드와 id가 같은 청크가 있으면 노드의 벡터 대신 그 청크의 벡터를 쓴다. 청크의 `metadata.space`가 파일이나 저장소에 `concept`으로 적혀 있으면 청크는 그대로 남는다. `scripts/backfill_space.py`가 옛 청크에 적은 값이 그럴 수 있다. 파일에서 그 청크의 `metadata.space`를 `evidence`로 적고 증분 적재한다.

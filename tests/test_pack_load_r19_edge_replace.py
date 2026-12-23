@@ -144,24 +144,6 @@ class TestReplaceChangedEdge:
         assert res == (2, 0, 0)
         assert counters["replaced"] == 4, "변경 없는 재실행이 카운터를 바꿨다"
 
-    def test_replacement_with_a_failed_leg_counts_as_error_not_replaced(
-            self, live, tmp_path, monkeypatch):
-        builder, graph, docs, id_map = _setup(live, tmp_path)
-        f1 = _edges_file(tmp_path, "e1.jsonl", [_edge(note="a")])
-        _load("pack-a", f1, builder, id_map, replace_changed=True)
-
-        def _boom(*args, **kwargs):
-            raise RuntimeError("registry write failed")
-
-        monkeypatch.setattr(builder._sql, "register_edge", _boom)
-        counters: Counter = Counter()
-        f2 = _edges_file(tmp_path, "e2.jsonl", [_edge(note="b")])
-        res = _load("pack-a", f2, builder, id_map, replace_changed=True, counters=counters)
-
-        assert res == (0, 0, 1)
-        assert counters["replaced"] == 0
-        assert _stored_edges(tmp_path)[_KEY]["note"] == "b", "그래프 쓰기는 이미 반영됐다"
-
     def test_unchanged_rerun_writes_nothing(self, live, tmp_path, monkeypatch):
         builder, graph, docs, id_map = _setup(live, tmp_path)
         f1 = _edges_file(tmp_path, "e1.jsonl", [_edge(note="a")])

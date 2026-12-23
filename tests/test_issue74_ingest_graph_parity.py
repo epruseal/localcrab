@@ -721,7 +721,6 @@ def test_generic_runtime_error_from_graph_write_leaves_no_doc_or_sql_residue(sta
 
     assert receipt["stores"]["graph"].startswith("error:"), receipt["stores"]
     assert receipt["stores"]["docs"] == "skipped (graph write failed)", receipt["stores"]
-    assert receipt["stores"]["sql"] == "skipped (graph write failed)", receipt["stores"]
     assert receipt["stores"]["documents"] == "skipped (graph write failed)"
     assert receipt["stores"]["vector"] == "skipped (graph write failed)"
     assert stack["docs"].get_source("src-generic-reject") is None
@@ -1239,12 +1238,6 @@ def test_rest_ingest_materialises_graph_node_and_all_store_rows(
     # 슬롯)도 확인해야 한다. doc_sources 만 보면 그래프 다리가 doc_nodes 를
     # 남기지 않는 변이를 놓친다.
     assert ctx.docs.get_node_doc("evidence", "src-rest-1") is not None
-    with ctx.sql._engine.begin() as conn:
-        row = conn.execute(
-            _sql_text("SELECT node_id FROM ontology_nodes WHERE node_id=:n"),
-            {"n": "src-rest-1"},
-        ).fetchone()
-    assert row is not None, "sql 레지스트리에 노드 행이 없다"
 
     # 설계 §9-1(b): `ontology_list_nodes(pack_id=...)` 축에서도 보여야 한다.
     # get_node 단일조회만 통과하고 목록 조회 경로(export_nodes_scoped 등)가
@@ -1295,12 +1288,6 @@ def test_cli_ingest_materialises_graph_node_and_all_store_rows(cli74_bootstrappe
         assert vector.get_by_id(source_id) is not None
         # 설계 §9-1: doc_nodes 축도 확인한다(doc_sources 와는 다른 슬롯).
         assert docs.get_node_doc("evidence", source_id) is not None
-        with sql._engine.begin() as conn:
-            row = conn.execute(
-                _sql_text("SELECT node_id FROM ontology_nodes WHERE node_id=:n"),
-                {"n": source_id},
-            ).fetchone()
-        assert row is not None
 
         # 설계 §9-1(b): `ontology_list_nodes(pack_id=...)` 축에서도 보여야 한다.
         from opencrab.mcp.tools.graph import ontology_list_nodes
@@ -1341,7 +1328,6 @@ def test_mcp_legacy_ingest_materialises_graph_node(mcp_ctx):
     assert mcp_ctx["docs"].get_source("src-mcp-1") is not None
     assert mcp_ctx["docs"].get_node_doc("evidence", "src-mcp-1") is not None
     assert mcp_ctx["vector"].get_by_id("src-mcp-1") is not None
-    assert _sql_registry_has({"sql": mcp_ctx["sql"]}, "src-mcp-1")
 
     # 설계 §9-1(b): `ontology_list_nodes(pack_id=...)` 축에서도 보여야 한다.
     from opencrab.mcp.tools.graph import ontology_list_nodes
@@ -1578,7 +1564,6 @@ def test_14d_residue_only_ok_under_docs_sql_keys_does_not_bill(stack):
         )
 
     assert result["stores"].get("docs") == "skipped (graph write failed)", result["stores"]
-    assert result["stores"].get("sql") == "skipped (graph write failed)", result["stores"]
     assert result["stores"]["documents"] == "skipped (graph write failed)", result["stores"]
     assert result["stores"]["vector"] == "skipped (graph write failed)", result["stores"]
     billing.on_ingest.assert_not_called()

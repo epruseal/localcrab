@@ -3,13 +3,14 @@ Ontology Builder.
 
 High-level API for adding nodes and edges to the multi-store ontology.
 Validates against the MetaOntology grammar before writing to any store.
-Writes to the graph, document, SQL-registry and (optionally) vector stores in
+Writes to the graph, document and (optionally) vector stores in
 a best-effort fan-out pattern — individual store failures are logged but do
 not abort the operation. The graph is the exception: it is the system of
 record, so a graph write that did not land stops the other legs (#495, see
 ``OntologyBuilder.add_node``). The ``stores`` map in the response keys results by
 role (``graph``/``docs``/``sql``/``vector``), not by backend product, so the
-status is meaningful regardless of the backend in use.
+status is meaningful regardless of the backend in use. ``sql`` always reads
+``REGISTRY_NOT_WRITTEN``.
 """
 
 from __future__ import annotations
@@ -82,6 +83,9 @@ AUDIT_EDGE_UNCHANGED = "skipped (edge unchanged)"
 AUDIT_MISSING_NODE = "skipped (missing node)"
 # The pack loader records the load, not each row (#1197).
 AUDIT_PACK_LOAD = "skipped (pack load)"
+# 노드와 엣지의 등록부(ontology_nodes, ontology_edges)에는 쓰지 않는다(#635). 읽는 곳이 없고, 그래프와 어긋나면
+# 진단과 삭제를 방해했다. 표와 옛 행은 남고, 삭제가 옛 행을 함께 지운다. 응답의 모양을 지키려고 ``sql``은 남긴다.
+REGISTRY_NOT_WRITTEN = "skipped (registry not written)"
 # 같은 팩의 원문이 그 id의 벡터 칸을 쓴다(#529, #1165). 노드의 글로 바꾸지 않는다.
 VECTOR_OF_SOURCE = "skipped (the source with this id owns the vector)"
 
@@ -330,8 +334,8 @@ class OntologyBuilder:
         ``_ingest_into_pack`` in ``opencrab/mcp/tools/pack.py``.
 
         When a source of the same pack has this id, the vector of the id is
-        the vector of the source (#529). Then the graph, the document and the
-        registry are written, and ``stores["vector"]`` is
+        the vector of the source (#529). Then the graph and the document
+        are written, and ``stores["vector"]`` is
         ``VECTOR_OF_SOURCE``. This is not a failure. When the source cannot be
         read, the vector is not written and its status is an error (#1165).
         ``_vector_hold`` is for a caller that made this check: the status to
@@ -351,14 +355,14 @@ class OntologyBuilder:
         builder asks the graph whether it holds exactly this write
         (``get_node_digest`` against the ``prepare_node`` digest):
 
-        - held (the commit landed, then the call raised): the doc, registry
-          and vector legs run as usual; ``stores["graph"]`` keeps its
+        - held (the commit landed, then the call raised): the doc and
+          vector legs run as usual; ``stores["graph"]`` keeps its
           "error: ..." status. The audit leg reads ``AUDIT_GRAPH_UNCONFIRMED``
           and writes no row (#946).
-        - not held: those four legs read ``SKIPPED_GRAPH_WRITE_FAILED`` and
+        - not held: those three legs read ``SKIPPED_GRAPH_WRITE_FAILED`` and
           nothing else is written.
         - unknown (the read raised, or the store has no digest read): those
-          four legs read ``GRAPH_STATE_UNKNOWN`` and nothing else is written.
+          three legs read ``GRAPH_STATE_UNKNOWN`` and nothing else is written.
 
         Accepted window (lead ruling on #495): a reclassify that commits,
         then raises, and whose digest read also fails, leaves the graph on
@@ -542,7 +546,7 @@ class OntologyBuilder:
                             "properties": props, "receipt_id": f"rcpt_{uuid.uuid4().hex[:12]}",
                             "receipt_ts": now_iso(),
                             "stores": {"graph": "error: rolled back", "docs": "error: rolled back",
-                                       "sql": "error: rolled back", "audit": "error: rolled back",
+                                       "sql": REGISTRY_NOT_WRITTEN, "audit": "error: rolled back",
                                        "vector": _safe_store_status(exc)},
                         }
             output = None
@@ -569,7 +573,7 @@ class OntologyBuilder:
                         _loader_write=_loader_write, _row_audit=_row_audit, _audit_details=_audit_details,
                     )
                     stores = output["stores"]
-                    mandatory = ["graph", "docs", "sql"]
+                    mandatory = ["graph", "docs"]
                     if self._vec is not None and write_vector:
                         mandatory.append("vector")
                     if any(not store_write_succeeded(stores, key) and not (
@@ -584,7 +588,8 @@ class OntologyBuilder:
                     "node_id": node_id, "space": space, "node_type": node_type,
                     "properties": props, "receipt_id": f"rcpt_{uuid.uuid4().hex[:12]}",
                     "receipt_ts": now_iso(),
-                    "stores": {key: "error: rolled back" for key in ("graph", "docs", "sql", "audit", "vector")},
+                    "stores": {**dict.fromkeys(("graph", "docs", "audit", "vector"), "error: rolled back"),
+                               "sql": REGISTRY_NOT_WRITTEN},
                     **refused_field(exc),
                 }
             except RollbackOnlyError:
@@ -650,7 +655,7 @@ class OntologyBuilder:
             output["stores"] = {
                 "graph": "unavailable",
                 "docs": "skipped (graph unavailable)",
-                "sql": "skipped (graph unavailable)",
+                "sql": REGISTRY_NOT_WRITTEN,
                 "vector": "skipped (graph unavailable)",
                 "audit": "skipped (graph unavailable)",
             }
@@ -671,7 +676,7 @@ class OntologyBuilder:
                     # by that same pack.  Global node identity makes
                     # delete-then-upsert unsafe, so use the graph's CAS
                     # reclassification primitive while retaining the normal
-                    # document/registry/vector fan-out below.
+                    # document/vector fan-out below.
                     node_props = self._graph.reclassify_node(
                         node_id,
                         expected_current_digest=_expected_current_digest,
@@ -712,8 +717,7 @@ class OntologyBuilder:
             held = self._graph_holds_node(node_type, node_id, props, space, _safe_log=_loader_write)
             if held is not True:
                 leg = SKIPPED_GRAPH_WRITE_FAILED if held is False else GRAPH_STATE_UNKNOWN
-                for key in ("docs", "audit", "sql", "vector"):
-                    output["stores"][key] = leg
+                output["stores"].update(dict.fromkeys(("docs", "audit", "vector"), leg), sql=REGISTRY_NOT_WRITTEN)
                 return output
 
         # --- Document write ---
@@ -753,7 +757,8 @@ class OntologyBuilder:
                         self._docs.log_event(
                             "node_upsert",
                             subject_id=principal.user_id,
-                            details={"space": space, "node_type": node_type, "node_id": node_id, **(_audit_details or {})},
+                            details={"space": space, "node_type": node_type, "node_id": node_id, "pack_id": pack_id,
+                                     **(_audit_details or {})},
                         )
                         output["stores"]["audit"] = "ok"
                 except Exception as exc:
@@ -763,19 +768,7 @@ class OntologyBuilder:
             output["stores"]["docs"] = "unavailable"
             output["stores"]["audit"] = "unavailable"
 
-        # --- PostgreSQL registry write ---
-        if self._sql is not None and self._sql.available:
-            try:
-                self._sql.register_node(space, node_type, node_id)
-                output["stores"]["sql"] = "ok"
-            except Exception as exc:
-                if _loader_write:
-                    logger.warning("노드 쓰기 %s/%s/%s reason=registry_write_failed", space, node_type, node_id)
-                else:
-                    logger.warning("SQL node registry write failed for %s: %s", node_id, exc)
-                output["stores"]["sql"] = _safe_store_status(exc)
-        else:
-            output["stores"]["sql"] = "unavailable"
+        output["stores"]["sql"] = REGISTRY_NOT_WRITTEN
 
         # --- Vector write ---
         if _vector_hold:
@@ -914,23 +907,6 @@ class OntologyBuilder:
                 logger.warning("graph digest read failed for %s: %s", node_id, exc)
             return None
 
-    def _graph_holds_edge(
-        self, from_type: str, from_id: str, relation: str, to_type: str, to_id: str, *, _safe_log: bool = False
-    ) -> bool | None:
-        """#495: does the graph hold this edge? True/False, or None when the
-        graph cannot be asked."""
-        getter = getattr(self._graph, "get_edge", None)
-        if getter is None or not callable(getter):
-            return None
-        try:
-            return getter(from_type, from_id, relation, to_type, to_id) is not None
-        except Exception as exc:  # noqa: BLE001 -- unknown is the answer
-            if _safe_log:
-                logger.warning("엣지 확인 %s/%s-%s->%s/%s reason=graph_edge_unavailable", from_type, from_id, relation, to_type, to_id)
-            else:
-                logger.warning("graph edge read failed for %s -[%s]-> %s: %s", from_id, relation, to_id, exc)
-            return None
-
     # ------------------------------------------------------------------
     # Edges
     # ------------------------------------------------------------------
@@ -1058,27 +1034,21 @@ class OntologyBuilder:
                         create_load=create_load, replace_own=replace_own, _atomic_inner=True,
                         _loader_write=_loader_write, _row_audit=_row_audit,
                     )
-                    if not all(store_write_succeeded(output["stores"], key) for key in ("graph", "sql")):
+                    if not store_write_succeeded(output["stores"], "graph"):
                         (pg_uow if pg_uow is not None else shared).mark_rollback_only()
-                        for key in ("graph", "sql"):
-                            if store_write_succeeded(output["stores"], key):
-                                output["stores"][key] = "error: rolled back"
-                        if output["stores"].get("docs") == "audited":
-                            output["stores"]["docs"] = "error: rolled back"
             except PackWriteRejectedError as exc:
                 return {
                     "from": {"space": from_space, "id": from_id},
                     "relation": relation, "to": {"space": to_space, "id": to_id},
                     "receipt_id": f"rcpt_{uuid.uuid4().hex[:12]}", "receipt_ts": now_iso(),
-                    "stores": {key: "error: rolled back" for key in ("graph", "docs", "sql")},
+                    "stores": {"graph": "error: rolled back", "docs": "error: rolled back", "sql": REGISTRY_NOT_WRITTEN},
                     **refused_field(exc),
                 }
             except RollbackOnlyError:
                 if output is None:
                     raise
-                for key in ("graph", "sql"):
-                    if store_write_succeeded(output["stores"], key):
-                        output["stores"][key] = "error: rolled back"
+                if store_write_succeeded(output["stores"], "graph"):
+                    output["stores"]["graph"] = "error: rolled back"
                 if output["stores"].get("docs") == "audited":
                     output["stores"]["docs"] = "error: rolled back"
             if not store_write_succeeded(output["stores"], "graph"):
@@ -1102,7 +1072,7 @@ class OntologyBuilder:
             output["stores"] = {
                 "graph": "unavailable",
                 "docs": "skipped (graph unavailable)",
-                "sql": "skipped (graph unavailable)",
+                "sql": REGISTRY_NOT_WRITTEN,
             }
             return output
 
@@ -1140,7 +1110,7 @@ class OntologyBuilder:
             output["stores"] = {
                 "graph": "unavailable (lookup_node_type not implemented)",
                 "docs": "skipped (graph unavailable)",
-                "sql": "skipped (graph unavailable)",
+                "sql": REGISTRY_NOT_WRITTEN,
             }
             return output
         try:
@@ -1150,7 +1120,7 @@ class OntologyBuilder:
             output["stores"] = {
                 "graph": f"unavailable (endpoint type lookup failed: {receipt_text(exc)})",
                 "docs": "skipped (graph unavailable)",
-                "sql": "skipped (graph unavailable)",
+                "sql": REGISTRY_NOT_WRITTEN,
             }
             return output
         except Exception as exc:
@@ -1176,7 +1146,7 @@ class OntologyBuilder:
                 "graph": "unavailable (endpoint type lookup failed: "
                 "lookup_node_type: unexpected failure resolving endpoint type)",
                 "docs": "skipped (graph unavailable)",
-                "sql": "skipped (graph unavailable)",
+                "sql": REGISTRY_NOT_WRITTEN,
             }
             return output
         missing = [
@@ -1298,39 +1268,7 @@ class OntologyBuilder:
         else:
             output["stores"]["graph"] = "unavailable"
 
-        # --- PostgreSQL registry ---
-        # Skipped when the graph does not hold the edge, so the registry cannot
-        # end up listing an edge the graph does not hold (#495: this used to
-        # check only `missing`, so a graph error or "no match" still wrote it).
-        # The registry row has no properties, so existence is the exact test.
-        registry_skip: str | None = None
-        if missing:
-            registry_skip = "skipped (missing node)"
-        elif output["stores"]["graph"] != "ok":
-            graph_status = output["stores"]["graph"]
-            held = (
-                self._graph_holds_edge(from_type, from_id, relation, to_type, to_id, _safe_log=_loader_write)
-                if isinstance(graph_status, str) and graph_status.startswith("error:")
-                else False
-            )
-            if held is not True:
-                registry_skip = (
-                    SKIPPED_GRAPH_WRITE_FAILED if held is False else GRAPH_STATE_UNKNOWN
-                )
-        if registry_skip is not None:
-            output["stores"]["sql"] = registry_skip
-        elif self._sql is not None and self._sql.available:
-            try:
-                self._sql.register_edge(from_space, from_id, relation, to_space, to_id)
-                output["stores"]["sql"] = "ok"
-            except Exception as exc:
-                if _loader_write:
-                    logger.warning("엣지 쓰기 %s/%s-%s->%s/%s reason=registry_write_failed", from_space, from_id, relation, to_space, to_id)
-                else:
-                    logger.warning("SQL edge registry failed: %s", exc)
-                output["stores"]["sql"] = _safe_store_status(exc)
-        else:
-            output["stores"]["sql"] = "unavailable"
+        output["stores"]["sql"] = REGISTRY_NOT_WRITTEN
 
         # --- Audit log write ---
         # Only an edge that this call stored gets a row (#946, #1078). A graph store
@@ -1357,6 +1295,7 @@ class OntologyBuilder:
                         "relation": relation,
                         "to_space": to_space,
                         "to_id": to_id,
+                        "pack_id": pack_id,
                     },
                 )
                 # Deliberately not "ok"-prefixed: store_write_succeeded()
@@ -1541,7 +1480,7 @@ def store_write_succeeded(stores: dict[str, Any], key: str | None = None) -> boo
       guess — a bare ``startswith("ok")`` was tried in the 4th round and
       rejected for being wider than the real values: it would silently
       have billed a future ``"okay"``/``"ok-error: ..."`` status too):
-        "ok"                     — graph node/edge write, sql registry write
+        "ok"                     — graph node/edge write
         f"ok (id={doc_id})"    — document write (add_node)
         f"ok (id={vector_id})"   — vector write (query.py ingest())
 

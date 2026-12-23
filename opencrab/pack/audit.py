@@ -71,8 +71,6 @@ CHECKS: dict[str, str] = {
     "document_space_differs": FAIL,
     "document_owner_differs": FAIL,
     "source_owner_differs": FAIL,
-    "registry_missing": WARN,
-    "registry_type_differs": WARN,
     "vector_owner_differs": FAIL,
     "vector_orphan": FAIL,
     "vector_text_differs": FAIL,
@@ -85,9 +83,8 @@ _NEVER_CHECKED = (
     {"name": "source_coverage", "reason": "no_manifest"},
     {"name": "vector_presence", "reason": "not_implemented"},
     {"name": "property_values", "reason": "not_implemented"},
-    # 증분 적재는 지운 노드와 옛 공간의 등록부 행을 남긴다. 읽기 결과를 바꾸지 않으므로 결함이 아니다.
-    {"name": "registry_leftovers", "reason": "normal_after_incremental_load"},
-    {"name": "edge_registry", "reason": "not_implemented"},
+    # 노드와 엣지의 등록부에는 #635 앞의 판이 쓴 행만 남는다. 읽는 기능이 없으므로 결함이 아니다.
+    {"name": "registry", "reason": "no_longer_written"},
     {"name": "source_fts", "reason": "other_command", "command": "opencrab packs source-fts-orphans"},
     {"name": "node_bm25", "reason": "other_command", "command": "opencrab packs bm25-index verify"},
     {"name": "versions", "reason": "other_command", "command": "opencrab versions verify"},
@@ -107,14 +104,13 @@ class NodeState:
 
     graph: tuple[Owner, str, str | None] | None = None  # 소유 팩, 형, 공간
     docs: list[tuple[Owner, str, str]] = field(default_factory=list)
-    registry: list[tuple[str, str]] = field(default_factory=list)  # 형, 공간
     has_vector: bool = False
     vector: Owner = None  # 파티션
     vector_meta: Owner = None  # 메타데이터의 pack_id. 파티션과 다른 벡터는 팩으로 한정한 검색에 나오지 않는다.
     vector_text_differs: bool = False  # 벡터의 글이 그 id의 원문이나 노드의 글이 아니다(#1165).
     has_source: bool = False
     source: Owner = None
-    title_anchor: bool = False  # 제목 백필이 만든 앵커. 문서와 등록부 행을 만들지 않는다.
+    title_anchor: bool = False  # 제목 백필이 만든 앵커. 문서 행을 만들지 않는다.
 
     @property
     def source_only(self) -> bool:
@@ -168,11 +164,6 @@ def judge(state: NodeState) -> dict[str, set[Owner]]:
             found["document_space_differs"].update((owner, doc_owner))
         elif doc_type != node_type:
             found["document_type_differs"].update((owner, doc_owner))
-    registered = [kind for kind, kind_space in state.registry if kind_space == space]
-    if not registered and not state.title_anchor:
-        found["registry_missing"].add(owner)
-    if any(kind != node_type for kind in registered):
-        found["registry_type_differs"].add(owner)
     if state.has_source and state.source != owner:
         found["source_owner_differs"].update((owner, state.source))
     if state.has_vector and (state.vector != owner or state.vector_meta != owner):
@@ -336,7 +327,7 @@ class _Store:
         for conn, table, key in ((graph, "graph_nodes", ["node_id"]),
                                  (graph, "graph_edges", ["from_id", "relation", "to_id"]),
                                  (docs, "doc_nodes", ["space", "node_id"]), (docs, "doc_sources", ["source_id"]),
-                                 (sql, "ontology_nodes", None), (sql, "packs", None)):
+                                 (sql, "packs", None)):
             columns = conn.execute(f"PRAGMA main.table_info({table})").fetchall()
             found = [row[1] for row in sorted(columns, key=lambda row: row[5]) if row[5]]
             if not columns or (key is not None and found != key):
@@ -350,7 +341,6 @@ class _Store:
         self.sql = sql
         self.vectors = vectors
         self.doc_spaces = _spaces(docs, "doc_nodes")
-        self.registry_spaces = _spaces(sql, "ontology_nodes")
         self._source_tag = SQLITE.json_get_safe("metadata", "source")
         self.packs = {str(pack): str(status) for pack, status in sql.execute("SELECT pack_id, status FROM packs")}
 
@@ -401,10 +391,6 @@ class _Store:
             out[node_id].graph = (_owner(raw), node_type, space)
         for node_id, node_type, space, raw in self.docs.lookup("node_type, space", wanted, self.doc_spaces):
             out[node_id].docs.append((_owner(raw), node_type, space))
-        for node_id, node_type, space in self.sql.execute(
-                f"SELECT node_id, node_type, space FROM ontology_nodes WHERE {_in('node_id')} AND {_in('space')}",
-                (wanted, self.registry_spaces)):
-            out[node_id].registry.append((node_type, space))
         texts = {}
         for source_id, tag, text, raw in self.sources.lookup(f"{self._source_tag}, text", wanted):
             out[source_id].has_source, out[source_id].source = True, self._source_owner(raw, tag)

@@ -532,7 +532,6 @@ def _write_target(conn: sqlite3.Connection, stores: _Stores, p: Planned, pack: s
         stores.graph.upsert_node(item.node_type, item.logical_id, props, item.space)
         # 색인 실패를 묶음 전체의 되돌림으로 전파하는 문서 쓰기다(9.1절).
         stores.docs.write_version_node_doc(item.space, item.node_type, item.logical_id, props)
-        stores.sql.register_node(item.space, item.node_type, item.logical_id)
     conn.execute("INSERT INTO logical_targets (logical_id, pack_id, axis_kind, first_recorded_seq, forked_from_id) "
                  "VALUES (?, ?, ?, ?, ?)", (item.logical_id, pack, p.axis_kind, seq, forked_from_id))
 
@@ -588,12 +587,11 @@ def _write_content_node(conn: sqlite3.Connection, stores: _Stores, p: Planned, p
     props["pack_id"] = pack
     stores.graph.upsert_node(content.node_type, cid, props, item.space)
     stores.docs.write_version_node_doc(item.space, content.node_type, cid, props)
-    stores.sql.register_node(item.space, content.node_type, cid)
 
 
 def _write_content(conn: sqlite3.Connection, stores: _Stores, p: Planned, pack: str, seq: int,
                    vectors: list[list[float]]) -> None:
-    """개정본의 엣지, 벡터, 원문과 등록 행."""
+    """개정본의 엣지, 벡터, 원문과 판본 구성 행."""
     from opencrab.grammar.validator import validate_edge
     from opencrab.pack.write_gate import (
         edge_identity_conflict,
@@ -616,7 +614,6 @@ def _write_content(conn: sqlite3.Connection, stores: _Stores, p: Planned, pack: 
             raise VersionWriteError("version_owner_mismatch", item=item.index, version_id=item.version_id,
                                     detail=identity_reject_message("edge", f"{cid}->{to_id}", reason))
         stores.graph.upsert_edge(content.node_type, cid, relation, to_type, to_id, {**eprops, "pack_id": pack})
-        stores.sql.register_edge(item.space, cid, relation, to_space, to_id)
     ids, texts = content.source_ids(), content.texts()
     for source_id in ids:
         reason = source_identity_conflict(stores.docs, stores.vec, source_id=source_id, pack_id=pack)

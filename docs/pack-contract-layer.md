@@ -20,7 +20,7 @@
 | `normalize.py` | 순수 정규화 함수 — 라벨·공간 해석(`resolve_node_space_type`, `resolve_edge`), grammar 판정(`fits`류) | 부작용 없음(스토어 쓰기·env·파일 I/O 없음). 적재 경로·grammar 게이트·리포트가 **같은 함수**를 호출해야 판정이 갈라지지 않는다 |
 | `build.py` | 생산자 헬퍼 — `Pack(slug, title)` 클래스. uid 네임스페이싱, evidence/청크 생성, 빌드타임 검증 | `schema.py`/`jsonl_io.py` 계약대로 쓰는 쪽이며 집합·표를 재선언하지 않는다 |
 | `load.py` | 적재기 — 3-jsonl을 그래프/문서/SQL/벡터 4스토어에 반영 | 쓰기 함수는 각자 `live_data.require_live_data()`를 호출한다(진입점 한 곳에서만 부르면 진입점을 우회하는 직접 호출 경로에서 가드가 빠진다) |
-| `audit.py` | 팩 정합성 진단(#237). 그래프, 노드 문서, 원문, 등록부, 벡터를 읽기 전용으로 대조한다 | 저장소 객체를 만들지 않고 SQLite 파일을 직접 연다. [팩 정합성 진단](#팩-정합성-진단-237) 절 참고 |
+| `audit.py` | 팩 정합성 진단(#237). 그래프, 노드 문서, 원문, 벡터를 읽기 전용으로 대조한다 | 저장소 객체를 만들지 않고 SQLite 파일을 직접 연다. [팩 정합성 진단](#팩-정합성-진단-237) 절 참고 |
 | `repair.py` | 어긋난 노드 행의 수리(#951, #305). 진단이 찾은 행을 근거가 있을 때만 고친다 | 저장소의 쓰기 함수로 id마다 한 트랜잭션에 쓴다. 있는 그래프 노드와 엣지는 바꾸지 않는다 |
 | `delete_plan.py` | 팩 삭제 명령의 계획과 적용(#178, #179). 지울 행과 막는 상태를 읽고, 승인한 계획만 실행되게 한다 | 지우는 일은 `load.py`가 한다. [팩 삭제 명령](#팩-삭제-명령-178-179) 절 참조 |
 | `delete_journal.py` | `delete_pack`의 크로스 스토어 부분 삭제 재개 저널(#327) — 저널 원자적 읽기/쓰기·예외 타입·축 이름(`JOURNAL_AXES`)·완료 판정(`is_complete`) 정본 | 정리 시점은 정하지 않는다. `delete_pack`이 정상 종료하며 모든 축을 `done`으로 둔 호출에서만 `clear_journal`을 부른다(#682) |
@@ -950,7 +950,6 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 - 입력을 읽는 도중 예외로 끝나면 그 묶음에서 앞서 읽은 행도 저장되지 않는다.
 - 묶음을 읽은 뒤 그 묶음을 쓰는 동안 팩이 지워지고 다시 만들어지면, 읽을 때 그대로이던 행은 `ok`로 남는다. 쓰려던 행은 새 팩에 들어가지 않고 `err`다. 다음 묶음은 모두 `err`다. 이 대조는 단일 SQLite에만 있다(#732).
 - 묶음 읽기가 없는 그래프 저장소에는 모든 행을 보낸다.
-- 다시 적재해도 등록부(`ontology_edges`)에서 빠진 행을 채우지 않는다. 공유 작업 단위가 없는 배치에서 그래프에는 저장됐고 등록부 쓰기만 실패한 엣지는, 처음에는 `err`이고 다음 적재부터 `ok`다.
 
 도구와 REST가 쓴 엣지의 `edge_upsert` 감사 행은 그래프가 이번에 저장한 엣지에만 남는다. 남기지 않으면 `add_edge`의 `stores.docs`가 까닭을 적는다.
 
@@ -970,7 +969,7 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 
 #### 적재의 감사 기록 (#1197)
 
-적재는 노드와 엣지마다가 아니라 적재 함수의 호출마다 감사 행을 둘 남긴다. 수는 팩의 크기와 무관하다. 도구와 REST가 쓴 노드와 엣지는 행마다 `node_upsert`와 `edge_upsert`를 남긴다.
+적재는 노드와 엣지마다가 아니라 적재 함수의 호출마다 감사 행을 둘 남긴다. 수는 팩의 크기와 무관하다. 도구와 REST가 쓴 노드와 엣지는 행마다 `node_upsert`와 `edge_upsert`를 남기고, `details`에 `pack_id`가 있다(#635).
 
 | 이벤트 | 언제 | `details` |
 |---|---|---|
@@ -1011,7 +1010,7 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 - `applied`에 들지 않은 입력 엣지는 끝점 노드가 저장소에 없는 엣지뿐이다. 마감은 `applied`에 없는 라이브 엣지를 지우므로 이 성질이 필요하다.
 - 끝점의 조회가 실패하거나 공간을 정하지 못하면 `load_edges`는 예외로 끝난다. `applied`가 온전하지 않으므로 **호출자는 그 팩의 `incremental_finalize`를 부르지 않는다.** 공간을 정하지 못한 노드는 노드 입력에 넣거나 저장된 공간을 고친 뒤 다시 적재한다. 호출자가 연 PostgreSQL 작업 단위는 호출자가 예외를 잡아도 커밋되지 않는다.
 - 앞선 적재가 저장된 공간과 맞지 않는 관계로 쓴 엣지는 이번 적재가 맞는 관계로 쓰고 마감이 앞의 것을 지운다. 맞는 관계가 문법에 없으면 쓰지 않는다.
-- 노드 입력에서 빠졌지만 아직 저장소에 있는 일반 노드로도 엣지를 쓴다. 이어지는 마감이 그 노드를 지우면 엣지도 함께 지워진다. 이번에 새로 쓴 엣지였다면 등록부 행이 남을 수 있다. 소유 표식이 없는 옛 노드로 가는 엣지도 저장된다. 다른 팩의 노드로 가는 엣지는 빌더가 거부한다.
+- 노드 입력에서 빠졌지만 아직 저장소에 있는 일반 노드로도 엣지를 쓴다. 이어지는 마감이 그 노드를 지우면 엣지도 함께 지워진다. 소유 표식이 없는 옛 노드로 가는 엣지도 저장된다. 다른 팩의 노드로 가는 엣지는 빌더가 거부한다.
 - 입력 파일만 보는 `grammar_fit` 게이트는 노드 입력에 없는 끝점을 지금처럼 `missing_endpoint`로 센다.
 
 재현: `pytest tests/test_load_edge_endpoints.py -q`.
@@ -1220,8 +1219,6 @@ opencrab packs audit --all --file <백업 세트>/single.db
 | `vector_owner_differs` | 벡터의 소유 팩이 그래프 노드와 다르다. 그래프 노드가 없으면 노드 문서, 문서도 없으면 원문과 비교한다. 파티션과 메타데이터의 `pack_id`가 다른 벡터도 여기에 든다. 팩으로 한정한 검색에 나오지 않기 때문이다 | 실패 |
 | `vector_orphan` | 벡터의 id가 그래프, 노드 문서, 원문에 없다 | 실패 |
 | `vector_text_differs` | 벡터의 글이 그 id의 원문이나 노드의 글이 아니다(#1165). 의미 검색이 그 글로 찾고 그 글을 보인다 | 실패 |
-| `registry_missing` | 그래프 노드와 같은 공간의 등록부 행이 없다 | 경고 |
-| `registry_type_differs` | 같은 공간의 등록부 행과 형이 다르다 | 경고 |
 | `pack_unregistered` | 행의 소유 팩이 팩 등록부에 없다 | 실패 |
 | `pack_partial`, `pack_creating` | 팩의 상태가 `partial`, `creating`이다 | 실패, 경고 |
 | `rows_without_pack` | 소유 팩이 없는 행이다. `source`나 `source_id` 태그만 있는 행은 `fallback_tagged`로 따로 센다(#325). `--all`에서만 본다 | 경고 |
@@ -1238,12 +1235,23 @@ opencrab packs audit --all --file <백업 세트>/single.db
 ### 결함으로 세지 않는 것
 
 - 원문과 벡터만 있고 그래프 노드가 없는 id. fork의 원문 복사, 청크 적재, 노드 id로 쓸 수 없게 긴 원문 id가 이런 행을 만든다. 행 수는 `counts.sources_only`에 있다.
-- 제목 백필이 만든 앵커(`dataset:<팩 id>`이고 `created_by`가 `title-backfill`인 `Dataset`)의 없는 문서와 등록부 행. 행 수는 `counts.title_anchors`에 있다.
-- 증분 적재가 남긴 등록부 행. 지운 노드의 행과, #1140 앞의 판이 남긴 옛 공간의 행이다.
+- 제목 백필이 만든 앵커(`dataset:<팩 id>`이고 `created_by`가 `title-backfill`인 `Dataset`)의 없는 문서. 행 수는 `counts.title_anchors`에 있다.
+- 노드와 엣지의 등록부(`ontology_nodes`, `ontology_edges`)의 행. 있든 없든 보지 않는다. [아래](#노드와-엣지의-등록부에는-쓰지-않는다-635)에 까닭이 있다.
 - 벡터가 없는 노드와 엣지가 없는 노드.
 - 소유 팩이 없는 옛 노드로 가는 엣지. 그 노드는 `rows_without_pack`이 센다.
 
 보지 않은 것은 `not_checked`에 이유와 대신 쓸 명령을 적는다. 원문이 빠짐없이 적재됐는지는 알 수 없으므로 `coverage_mode`는 `best_effort`다.
+
+### 노드와 엣지의 등록부에는 쓰지 않는다 (#635)
+
+`ontology_nodes`와 `ontology_edges`는 노드와 엣지의 id를 그래프와 따로 적던 표다. 질의와 인가는 이 표를 읽지 않았고, 그래프와 어긋난 행은 진단과 수리의 대상이 되고 팩 삭제를 멈추게 했다. 이제 어떤 쓰기도 이 표에 행을 더하지 않는다. 팩의 등록 행(`packs`)은 그대로다.
+
+- 표와 앞 판이 쓴 행은 남는다. 앞 판으로 되돌려도 동작한다. 그 사이에 쓴 노드는 앞 판의 진단에서 `registry_missing` 경고로 나온다.
+- 팩 삭제는 그 팩의 남은 행을 함께 지운다. 형이 그래프와 달라도 지운다. 증분 적재는 노드가 떠난 공간의 행을 지운다.
+- 진단의 `registry_missing`과 `registry_type_differs`는 없어졌다. `packs repair-rows`도 이 표를 보지 않고 쓰지 않는다.
+- 쓰기의 답에서 `stores.sql`은 늘 `skipped (registry not written)`이다. 실패가 아니다.
+
+재현: `pytest tests/test_issue635_registry_not_written.py -q`.
 
 ### 소유 팩
 
@@ -1627,12 +1635,12 @@ opencrab packs audit --all                                      # 수리 뒤 확
 
 ### 고치는 방향
 
-- 그래프에 있는 노드와 엣지는 바꾸지 않는다. 문서, 등록부와 벡터를 그래프에 맞춘다.
+- 그래프에 있는 노드와 엣지는 바꾸지 않는다. 문서와 벡터를 그래프에 맞춘다.
 - 그래프에 없는 노드 문서는 지우지 않는다. 문서의 형, 공간과 속성으로 그래프에 되살린다. 그 문서 행은 바꾸지 않는다.
 - 어긋난 표만 쓴다. 벡터는 소유 팩이나 공간이 다를 때, `vector_text_differs`일 때, 그리고 문서를 새로 쓰면서 본문이 달라질 때 다시 만든다. 원문이 있는 id의 벡터는 원문 본문으로 만들고 소유 팩과 본문만 비교한다. 벡터를 다시 만들려면 임베딩 서버가 있어야 한다. 임베딩은 id마다 쓰기 잠금 밖에서 한다.
 - id마다 트랜잭션 하나다. 쓰기 잠금 안에서 그 id의 행과 팩의 상태를 다시 읽어 계획과 비교한다. 확정하기 전에 진단 0건, BM25 색인, 벡터의 본문과 소유, 그래프와 엣지와 원문이 그대로인지를 확인한다. 하나라도 어긋나면 그 id를 전부 되돌린다.
 
-고치는 검사는 `graph_missing`, `document_missing`, `document_type_differs`, `document_space_differs`, `document_owner_differs`, `vector_owner_differs`, `vector_text_differs`, `registry_missing`, `registry_type_differs`다. 나머지는 `not_repaired`에 건수만 적는다.
+고치는 검사는 `graph_missing`, `document_missing`, `document_type_differs`, `document_space_differs`, `document_owner_differs`, `vector_owner_differs`, `vector_text_differs`다. 나머지는 `not_repaired`에 건수만 적는다.
 
 ### 소유의 근거
 
@@ -1640,7 +1648,7 @@ opencrab packs audit --all                                      # 수리 뒤 확
 
 | `basis` | 뜻 |
 |---|---|
-| `graph_and_document` | 그래프와 모든 문서의 팩이 같다. 벡터나 등록부만 어긋났다 |
+| `graph_and_document` | 그래프와 모든 문서의 팩이 같다. 벡터만 어긋났다 |
 | `graph` | 문서가 없고 벡터가 다른 팩을 가리키지 않는다 |
 | `document` | 그래프에 없고, 원문과 벡터가 문서와 다른 팩을 가리키지 않는다 |
 | `source` | 그래프와 문서가 없고 원문만 있다 |
@@ -1708,7 +1716,7 @@ opencrab packs delete PACK_ID --apply --plan-sha256 HEX --use-backup SET   # 이
 
 - fork한 팩은 자기 행을 따로 가진다. 원본을 지워도 내용과 판본이 온전하다. `forked_from`은 없어진 원본의 id를 그대로 가리킨다. 계획은 `forks`에 수만 싣는다. 이 id를 가리키는 팩의 수이므로, 같은 id로 다시 만든 팩이면 앞 팩의 fork도 센다.
 - 삭제의 완료 이력(`pack_delete_operations`)은 남는다. 같은 id로 다시 만든 팩은 새 세대를 받는다.
-- 등록부의 노드와 엣지 행은 그래프에 있는 것과 짝이 맞는 것만 지운다. 그래프 행이 이미 없던 id의 등록부 행은 남는다. 진단이 결함으로 세지 않는 행이다.
+- 등록부의 노드와 엣지 행은 [앞 판이 쓴 것](#노드와-엣지의-등록부에는-쓰지-않는다-635)이다. 공간과 id가 그래프에 있는 것과 맞으면 지운다. 그래프 행이 이미 없던 id의 등록부 행은 남는다. 진단이 결함으로 세지 않는 행이다.
 - `<LOCAL_DATA_DIR>/packs/` 아래의 설치 파일과 설치한 스키마, 감사 기록(`audit_log`), 별칭과 영향 분석의 표는 지우지 않는다.
 
 상태가 `creating`이나 `partial`인 팩, 빈 팩과 기본 팩도 지운다. 기본 팩은 다음에 필요할 때 새로 생긴다.
