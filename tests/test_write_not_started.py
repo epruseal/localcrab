@@ -94,7 +94,7 @@ def test_a_timeout_after_the_lock_does_not_ask_for_a_resend(seeded, rest, monkey
         assert "TimeoutError" in response.text and ADVICE not in response.text and "/srv" not in response.text
 
 
-def test_a_timeout_after_the_commit_does_not_ask_for_a_resend(seeded, rest, monkeypatch):  # noqa: F811
+def test_a_timeout_at_the_end_of_a_write_does_not_ask_for_a_resend(seeded, rest, monkeypatch):  # noqa: F811
     from opencrab.ontology.builder import OntologyBuilder
 
     real = OntologyBuilder.add_node
@@ -105,7 +105,8 @@ def test_a_timeout_after_the_commit_does_not_ask_for_a_resend(seeded, rest, monk
 
     monkeypatch.setattr(OntologyBuilder, "add_node", committed)
     response = rest("/api/nodes", WRITES["/api/nodes"])
-    assert seeded.graph.get_node_by_id_scoped(NODE["node_id"], [PACK]) is not None
+    stored = seeded.graph.get_node_by_id_scoped(NODE["node_id"], [PACK]) is not None
+    assert stored is (seeded.mode != "single")  # 단일 파일은 예외가 나면 한 트랜잭션을 되돌린다.
     assert response.status_code == 500 and "retry-after" not in response.headers and ADVICE not in response.text
 
 

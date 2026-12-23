@@ -21,6 +21,7 @@ from opencrab.mcp import tools
 from opencrab.ontology.impact import ImpactEngine
 from opencrab.pack.ownership import set_visibility
 from opencrab.services.settled_scope import MAX_COMPUTATIONS
+from opencrab.stores.sql_store import shared_write_unit
 from tests._version_entry import api_module
 from tests._version_env import PACK
 from tests.test_embed_outside_write_lock import dep  # noqa: F401 -- fixtures
@@ -156,7 +157,8 @@ def test_a_node_deleted_between_the_two_reads_is_found_without_neighbours(seeded
     real = seeded.graph.find_neighbors
 
     def after_delete(*args, **kwargs):
-        assert seeded.graph.delete_node("Lever", "lev")
+        with shared_write_unit(seeded.sql) if seeded.mode == "single" else contextlib.nullcontext():
+            assert seeded.graph.delete_node("Lever", "lev")
         return real(*args, **kwargs)
 
     monkeypatch.setattr(seeded.graph, "find_neighbors", after_delete)
