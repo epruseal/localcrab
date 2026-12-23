@@ -123,15 +123,17 @@ def _copy_rows(
 
 
 def main() -> int:
+    from opencrab.config import expand_user_path
+
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--db-path", type=os.path.expanduser, default=None,
+    ap.add_argument("--db-path", type=expand_user_path, default=None,
                     help="vectors.db path (default: <LOCAL_DATA_DIR>/<VECTOR_DB_FILE>)")
     ap.add_argument("--table", default=None,
                     help="vec0 table name (default: VECTOR_COLLECTION)")
     ap.add_argument("--dim", type=int, default=None,
                     help="vector dimension (default: EMBED_DIM)")
     ap.add_argument("--batch", type=int, default=5000)
-    ap.add_argument("--backup-to", type=os.path.expanduser, default=None,
+    ap.add_argument("--backup-to", type=expand_user_path, default=None,
                     help="write an online .backup() copy here before migrating (REQUIRED)")
     ap.add_argument("--skip-backup", action="store_true",
                     help="explicitly skip the mandatory pre-migration backup")
@@ -202,10 +204,8 @@ def _migrate(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
             return 2
         print(f"# backing up -> {args.backup_to}")
         t = time.perf_counter()
-        dst = sqlite3.connect(args.backup_to)
-        with dst:
+        with contextlib.closing(sqlite3.connect(args.backup_to)) as dst, dst:
             conn.backup(dst)
-        dst.close()
         print(f"#   backup done in {time.perf_counter()-t:.1f}s")
 
     t0 = time.perf_counter()

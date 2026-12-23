@@ -2300,6 +2300,7 @@ def _actor_cli(role: str, directory: Path, args: argparse.Namespace) -> int:
             store.node_bm25_backfill_step = slow_step
         _tag("opened", {"available": store.available, "supports": store.supports_node_bm25})
         _wait_go(args)
+        cli._close_with_command(store)
         return SimpleNamespace(doc=store)
 
     cli._make_stores = make

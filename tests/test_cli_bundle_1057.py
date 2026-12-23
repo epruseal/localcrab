@@ -10,7 +10,9 @@ import gc
 import json
 import os
 import shutil
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -119,11 +121,12 @@ def test_a_title_comes_from_the_registry_then_the_manifest_then_the_anchor(world
 
 
 def test_packs_show_answers_for_a_pack_without_a_manifest(world):
+    world.run("sql", "UPDATE packs SET description = NULL WHERE pack_id = ?", (A,))
     path = _manifest(world, A, title="manifest title", version="7", description="d", counts={"nodes": 3},
                      source={"label": "l", "url": "u"})
     _foreign_pack(world, "theirs")
     shown = json.loads(_ok(_cli(world, "packs", "show", A)))
-    assert shown == {"pack_id": A, "title": A, "version": "7", "description": shown["description"],
+    assert shown == {"pack_id": A, "title": A, "version": "7", "description": "d",
                      "source": {"label": "l", "url": "u"}, "counts": {"nodes": 3}, "path": str(path),
                      "manifest_path": str(path / "stage" / "manifest.json")}
     bare = json.loads(_ok(_cli(world, "packs", "show", B)))
@@ -255,6 +258,11 @@ def test_extract_prints_odd_ids(world, tmp_path, fail):
 def test_tables_and_messages_print_values_as_they_are(world):
     world.run("sql", "UPDATE packs SET title = ? WHERE pack_id = ?", (ODD, A))
     assert _cells(_ok(_cli(world, "packs", "list")), A)[1] == ODD
+    world.open()
+    create_pack(world.stores[3], world.user_id, "old:fire:x", title="t")
+    world.close()
+    listed = _ok(_cli(world, "packs", "list"))
+    assert [line for line in listed.splitlines() if line.startswith("old:fire:x: is_owner=true ")], listed
     _ok(_cli(world, "user", "add", ODD))
     assert ODD in _ok(_cli(world, "user", "list"))
     _ok(_cli(world, "token", "issue", world.user_id, "--name", ODD))
@@ -271,6 +279,33 @@ def test_serve_prints_the_folder_of_a_refusal_as_it_is(tmp_path, monkeypatch):
     monkeypatch.setattr("opencrab.auth.maybe_bootstrap_on_empty", _raise_text(f"no user in {folder} [/y]"))
     refused = CliRunner().invoke(main, ["serve"])
     assert refused.exit_code == 1 and f"no user in {folder} [/y]\n" in refused.output, refused.output
+
+
+def test_the_http_server_and_status_print_paths_as_they_are(tmp_path, monkeypatch):
+    from opencrab.stores import factory
+
+    folder = tmp_path / "d [red]x[red] :fire:\\"
+    name = ":fire:[draft].db"
+    for key, value in (("LOCAL_DATA_DIR", folder), ("VECTOR_DB_FILE", name), ("STORAGE_MODE", "sqlite"),
+                       ("COLUMNS", "400")):
+        monkeypatch.setenv(key, str(value))
+    get_settings.cache_clear()
+    _ok(CliRunner().invoke(main, ["init"]))
+    settings = get_settings()
+    for make in (factory.make_graph_store, factory.make_doc_store, factory.make_sql_store):
+        make(settings).close()
+    for file in (name, "billing.db"):
+        with closing(sqlite3.connect(folder / file)) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS t(x)")
+            conn.commit()
+    output = _ok(CliRunner().invoke(main, ["status"]))
+    assert f"STORAGE_MODE=sqlite - storage at: {folder}" in output.splitlines()
+    for file in ("graph.db", name, "billing.db"):
+        assert f"{folder}/{file}" in output, output
+
+    monkeypatch.setattr(factory, "refuse_unready_folder", _raise_text(f"not ready: {folder}"))
+    refused = CliRunner().invoke(main, ["serve", "--transport", "http"])
+    assert refused.exit_code == 1 and f"not ready: {folder}\n" in refused.output, refused.output
 
 
 def _raise_text(text: str) -> Any:
@@ -298,7 +333,7 @@ def test_verify_tells_an_unreadable_file_from_a_mismatch(single, tmp_path, shape
     assert json.loads(result.stdout) == {"error": "store_unreadable", "detail": "DatabaseError"}
 
 
-def test_the_configured_store_file_that_cannot_be_read_is_not_a_binding_refusal(single):
+def test_the_configured_store_file_that_cannot_be_read_is_not_a_binding_refusal(single, tmp_path):
     """결속 검사가 DB를 읽다가 실패해도 거부의 문장과 종료 코드 1이 아니다."""
     from opencrab.versions import admin
 
@@ -309,6 +344,22 @@ def test_the_configured_store_file_that_cannot_be_read_is_not_a_binding_refusal(
         result = _cli(single, "versions", *args)
         assert result.exit_code == admin.RC_UNSUPPORTED, (args, result.output, repr(result.exception))
         assert json.loads(result.stdout) == {"error": "store_unreadable", "detail": "DatabaseError"}
+    (tmp_path / "in").mkdir()
+    (tmp_path / "plan.json").write_text('{"ok": true}', encoding="utf-8")
+    target = ("--pack", A, "--input", str(tmp_path / "in"))
+    for args in (("plan", *target), ("migrate", *target, "--plan", str(tmp_path / "plan.json"), "--apply")):
+        result = _cli(single, "versions", *args)
+        assert result.exit_code == admin.RC_UNSUPPORTED, (args, result.output, repr(result.exception))
+        assert json.loads(result.stdout) == {"ok": False, "error": "store_unreadable"}
+
+
+def test_plan_answers_for_a_layout_that_it_does_not_support(world, tmp_path):
+    if world.layout == "single":
+        pytest.skip("the single file is supported")
+    (tmp_path / "in").mkdir()
+    result = _cli(world, "versions", "plan", "--pack", A, "--input", str(tmp_path / "in"))
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert json.loads(result.stdout) == {"ok": False, "error": "unsupported_backend"}
 
 
 def test_verify_keeps_the_other_exit_codes(single, tmp_path):
@@ -511,6 +562,7 @@ def test_a_failed_close_does_not_change_the_result(world):
     assert _ok(_cli(world, "packs", "list")) == before
 
 
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
 def test_the_document_store_frees_the_shared_file_after_a_failed_close(world):
     """앞의 연결 닫기가 실패해도 공유 파일의 소유를 푼다."""
     world.open()
@@ -518,7 +570,8 @@ def test_the_document_store_frees_the_shared_file_after_a_failed_close(world):
     token, docs._bm25_token = docs._bm25_token, SimpleNamespace(close=_boom)
     with pytest.raises(RuntimeError, match="boom"):
         docs.close()
-    token.close()
+    if token is not None:
+        token.close()
     world.stores = tuple(store for store in world.stores if store is not docs)
     world.close()
     gc.collect()
@@ -526,14 +579,15 @@ def test_the_document_store_frees_the_shared_file_after_a_failed_close(world):
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
-@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("fail", [None, "diagnose", "make_doc_store"])
 def test_the_reconcile_script_closes_its_stores(world, monkeypatch, capsys, fail):
+    from opencrab.stores import factory
     from scripts import reconcile_doc_graph_nodes as script
 
     if world.layout == "single":
         pytest.skip("the script opens the five files")
     if fail:
-        monkeypatch.setattr(script, "diagnose", _boom)
+        monkeypatch.setattr(script if fail == "diagnose" else factory, fail, _boom)
     gc.disable()
     try:
         if fail:
@@ -586,6 +640,82 @@ def test_the_vector_table_migration_closes_its_connection(tmp_path, monkeypatch,
         assert "already migrated" in capsys.readouterr().out
     finally:
         gc.enable()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_scripts_close_a_vector_file_that_they_cannot_use(tmp_path, monkeypatch):
+    """표가 없는 사본과 백업의 실패로 끝나도 연결을 닫는다. 예외가 산 채로 열린 파일을 본다."""
+    from argparse import Namespace
+
+    from scripts import find_truncated_vectors, migrate_add_binary_quantization
+
+    file = tmp_path / "vectors.db"
+    with closing(sqlite3.connect(file)) as conn:
+        conn.execute("CREATE TABLE t(a)")
+        conn.commit()
+    gc.disable()
+    try:
+        with pytest.raises(find_truncated_vectors.StopRunError) as absent:
+            find_truncated_vectors.Source(file, "none", 8)
+        assert _open_files(tmp_path) == [], absent
+
+        source = SimpleNamespace(backup=_boom)
+        monkeypatch.setattr(migrate_add_binary_quantization, "_has_column", lambda *_: False)
+        source.execute = lambda *_: SimpleNamespace(fetchone=lambda: (8,))
+        args = Namespace(table="t", dim=8, dry_run=False, skip_backup=False, batch=1,
+                         backup_to=str(tmp_path / "copy.db"))
+        with pytest.raises(RuntimeError, match="boom") as failed:
+            migrate_add_binary_quantization._migrate(source, args)
+        assert _open_files(tmp_path) == [], failed
+    finally:
+        gc.enable()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_the_space_backfill_closes_its_files(world, tmp_path, capsys):
+    from scripts import backfill_space as script
+
+    if world.layout == "single":
+        pytest.skip("the script refuses the single file")
+    _ok(_cli(world, "packs", "list"))  # 명령과 같은 설정을 쓴다
+    (tmp_path / "scratch").mkdir()
+    gc.disable()
+    try:
+        for scratch, want in ((tmp_path / "scratch", 0), (tmp_path / "absent", 1)):
+            got = script.main(["--data-dir", str(world.root), "--dry-run-scratch", str(scratch)])
+            assert got == want, capsys.readouterr()
+            assert _open_files(tmp_path) == [], want
+    finally:
+        gc.enable()
+
+
+@pytest.mark.parametrize("fail", ["guard", "read"])
+def test_the_postgres_scripts_dispose_their_engine(tmp_path, monkeypatch, fail):
+    import sqlalchemy
+
+    from opencrab.stores import pg_graph_store
+    from opencrab.versions import pg_schema
+    from scripts import migrate_graph_identity
+
+    monkeypatch.syspath_prepend(str(Path(migrate_graph_identity.__file__).parent))
+    from scripts import migrate_sqlite_to_pg
+
+    engines = []
+    monkeypatch.setattr(sqlalchemy, "create_engine", lambda *_a, **_k: engines.append(MagicMock()) or engines[-1])
+    if fail == "guard":
+        monkeypatch.setattr(pg_schema, "reject_version_tables", _boom)
+    else:
+        monkeypatch.setattr(pg_schema, "reject_version_tables", lambda *_: None)
+        monkeypatch.setattr(pg_graph_store, "PGGraphStore", lambda engine, **_: SimpleNamespace(
+            _engine=engine, close=lambda: None, inspect_graph_identity=_boom))
+    with pytest.raises(RuntimeError, match="boom"):
+        migrate_graph_identity.main(["--backend", "pg", "--pg-url", "postgresql://unused.invalid/x"])
+    if fail == "guard":
+        (tmp_path / "doc.db").touch()
+        monkeypatch.setattr("sys.argv", ["x", "--only", "doc", "--doc-db", str(tmp_path / "doc.db"),
+                                         "--pg-url", "postgresql://unused.invalid/x"])
+        assert migrate_sqlite_to_pg.main() == 1
+    assert [engine.dispose.call_count for engine in engines] == [1] * (2 if fail == "guard" else 1)
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")

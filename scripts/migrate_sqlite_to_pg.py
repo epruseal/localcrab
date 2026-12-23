@@ -801,6 +801,12 @@ def _migrate_vector(
 
 
 def main() -> int:
+    # #985: 거부와 실패로 끝나도 엔진의 연결을 닫는다.
+    with contextlib.ExitStack() as cleanup:
+        return _main(cleanup)
+
+
+def _main(cleanup: contextlib.ExitStack) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--data-dir", type=expand_user_path, default=None, help="dir with graph.db/doc_store.db/opencrab.db/vectors.db")
     ap.add_argument("--graph-db", type=expand_user_path, default=None, help="override graph.db path")
@@ -905,6 +911,8 @@ def main() -> int:
         # #713: the class name only. A parse error can quote the URL, and with it the password.
         print(f"! --pg-url could not be used: {type(exc).__name__}")
         return 2
+    if engine is not None:
+        cleanup.callback(engine.dispose)
     if engine is not None and any(os.path.exists(sources[k]) for k in only & sources.keys()):
         # 판본 표는 복사하지 않는다. 원본이 모두 없으면 대상에 접속할 필요가 없다.
         from opencrab.versions.errors import VersionMigrationUnsupportedError

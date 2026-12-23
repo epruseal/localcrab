@@ -641,7 +641,12 @@ def _build_stores(args: argparse.Namespace) -> tuple[Any, Any, str, str]:
     if args.pg_url:
         kwargs["POSTGRES_URL"] = args.pg_url
     settings = Settings(**kwargs)
-    return make_graph_store(settings), make_doc_store(settings), storage_mode, settings.local_data_dir
+    graph_store = make_graph_store(settings)
+    try:
+        return graph_store, make_doc_store(settings), storage_mode, settings.local_data_dir
+    except BaseException:
+        graph_store.close()  # #985: 두 번째를 열지 못하면 첫 번째를 닫을 곳이 여기뿐이다.
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:

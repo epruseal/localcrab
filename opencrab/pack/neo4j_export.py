@@ -85,6 +85,18 @@ def _normalise_edge(row: dict[str, Any]) -> dict[str, Any]:
     return {"kind": "edge", "payload": payload}
 
 
+def _read_up_to(read: Any, pack_ids: list[str], limit: int | None) -> tuple[list[dict[str, Any]], bool]:
+    """The rows and whether the limit left rows out.
+
+    One more row than the limit tells it. A later count can differ, because
+    another process can change the store between the two reads.
+    """
+    if limit is None or limit < 0:
+        return read(pack_ids, sys.maxsize), False
+    rows = read(pack_ids, limit + 1)
+    return rows[:limit], len(rows) > limit
+
+
 def export_neo4j_opencrab_ingest(
     graph: Any,
     output_path: str | Path,
@@ -135,20 +147,16 @@ def export_neo4j_opencrab_ingest(
     # as export_nodes()/export_edges(), so the JSONL this produces stays
     # byte-identical in shape to the pre-#147 export -- only which rows are
     # eligible changes.
-    node_rows = graph.export_nodes_scoped(effective_pack_ids, sys.maxsize if node_limit is None else node_limit)
-    edge_rows = graph.export_edges_scoped(effective_pack_ids, sys.maxsize if edge_limit is None else edge_limit)
+    node_rows, nodes_cut = _read_up_to(graph.export_nodes_scoped, effective_pack_ids, node_limit)
+    edge_rows, edges_cut = _read_up_to(graph.export_edges_scoped, effective_pack_ids, edge_limit)
 
     truncated: dict[str, Any] = {}
     node_ids: set[str] | None = None
-    if any(limit is not None and len(rows) >= limit
-           for limit, rows in ((node_limit, node_rows), (edge_limit, edge_rows))):
-        total_nodes = graph.count_exported_nodes_scoped(effective_pack_ids)
-        total_edges = graph.count_exported_edges_scoped(effective_pack_ids)
-        if len(node_rows) < total_nodes:
-            node_ids = {_node_id(_clean_props(row.get("props"))) for row in node_rows}
-        if len(node_rows) < total_nodes or len(edge_rows) < total_edges:
-            truncated = {"truncated": True, "total_nodes": total_nodes, "total_edges": total_edges,
-                         "edges_without_nodes": 0}
+    if nodes_cut:
+        node_ids = {_node_id(_clean_props(row.get("props"))) for row in node_rows}
+    if nodes_cut or edges_cut:
+        truncated = {"truncated": True, "total_nodes": graph.count_exported_nodes_scoped(effective_pack_ids),
+                     "total_edges": graph.count_exported_edges_scoped(effective_pack_ids), "edges_without_nodes": 0}
 
     node_count = 0
     edge_count = 0

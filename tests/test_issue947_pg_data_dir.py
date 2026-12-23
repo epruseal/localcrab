@@ -85,7 +85,7 @@ def call(env, tool: str, **args: Any) -> Any:
         with principal_scope(env.principal):
             return tools.dispatch_tool(tool, args)
     finally:
-        hybrid.stop_bm25_worker(timeout=10)
+        assert hybrid.stop_bm25_worker(timeout=10)
 
 
 def builder(env) -> OntologyBuilder:

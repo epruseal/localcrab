@@ -221,11 +221,15 @@ class Source:
         self.table, self.dim = table, dim
         self.identity = {**self._stat(), "table": table, "dim": dim}
         self.conn = connect_read(path, immutable=True)
-        self.conn.execute("PRAGMA query_only=ON")
-        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()
-        if row is None or not _is_vec0(row[0]) or _declared_dim(row[0]) != dim:
-            raise StopRunError("설정한 이름과 차원의 벡터 표가 없다")
-        self.incarnations = self._incarnations()
+        try:
+            self.conn.execute("PRAGMA query_only=ON")
+            row = self.conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()
+            if row is None or not _is_vec0(row[0]) or _declared_dim(row[0]) != dim:
+                raise StopRunError("설정한 이름과 차원의 벡터 표가 없다")
+            self.incarnations = self._incarnations()
+        except BaseException:
+            self.close()  # #985: 만들다 만 객체는 부른 쪽이 닫지 못한다.
+            raise
 
     def _in_use(self) -> bool:
         return any(Path(f"{self.path}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal"))

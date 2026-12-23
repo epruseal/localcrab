@@ -29,7 +29,6 @@ from typing import TYPE_CHECKING, Any
 
 import click
 from rich.console import Console
-from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -37,7 +36,7 @@ from rich.text import Text
 if TYPE_CHECKING:
     from opencrab.config import Settings
 
-console = Console()
+console = Console(emoji=False)  # A value can have a :name: code (#911).
 # #245: stdout is the JSON-RPC channel for `serve --transport stdio`, so its
 # startup rejection diagnostics (stale secret, --allow-query-token, missing
 # principal, registry violation) must never share `console`'s stream -- a
@@ -48,7 +47,7 @@ console = Console()
 # process that fails to start is equally an operator-facing rejection, not
 # JSON-RPC traffic; `serve`'s own normal (non-rejection) output and every
 # other command keep using `console`.
-err_console = Console(stderr=True)
+err_console = Console(stderr=True, emoji=False)
 
 
 def _console_error_text(exc: BaseException, style: str = "") -> Text:
@@ -471,7 +470,6 @@ def _bootstrap_local_user(cfg: Settings) -> None:
                 "Set LOCAL_DATA_DIR to a folder that you can write, then run 'opencrab init' again.",
                 style="red",
                 markup=False,
-                emoji=False,
                 soft_wrap=True,
             )
             raise SystemExit(1) from exc
@@ -709,13 +707,13 @@ def status() -> None:
         # 저장소를 열면 빈 파일이 생긴다. 옮기지 않은 옛 데이터나 없어진 파일이 있으면 열기 전에 끝낸다(#773, #973).
         refuse_unready_folder(cfg, need_user=False)
     except (UnmigratedDataError, MissingStoreFileError) as exc:
-        err_console.print(f"[red]{escape(str(exc))}[/red]")
+        _say((str(exc), "red"), to=err_console)
         raise SystemExit(1) from exc
     except Exception:  # noqa: BLE001, S110 - 연결 실패는 아래 표가 UNAVAILABLE로 보인다.
         pass
     pg_url = redacted_url(cfg.postgres_url)
-    console.print(f"\n[bold cyan]STORAGE_MODE={cfg.storage_mode}[/bold cyan] - "
-                  f"storage at: {escape(cfg.local_data_dir if cfg.is_local else pg_url)}\n")
+    _say("\n", (f"STORAGE_MODE={cfg.storage_mode}", "bold cyan"),
+         f" - storage at: {cfg.local_data_dir if cfg.is_local else pg_url}\n")
 
     # Use _optional_store for vector/docs so a single optional-store
     # construction failure (e.g., embedding backend mismatch) does not hide
@@ -727,15 +725,15 @@ def status() -> None:
 
     engine = "SQLite" if cfg.is_local else "PostgreSQL"
 
-    def location(file_name: str, sqlite: bool = cfg.is_local) -> str:
+    def location(file_name: str, sqlite: bool = cfg.is_local) -> Text:
         # 경로와 URL의 대괄호는 서식이 아니다. 감싸지 않으면 "[redacted URL]"이 빈칸이 된다.
         if not sqlite:
-            return escape(pg_url)
+            return Text(pg_url)
         # VECTOR_DB_FILE은 절대 경로일 수 있으므로 저장소 팩토리와 같은 규칙으로 잇는다.
-        return escape(cfg.single_sqlite_file or os.path.join(cfg.local_data_dir, file_name))
+        return Text(cfg.single_sqlite_file or os.path.join(cfg.local_data_dir, file_name))
 
     vector_backend = cfg.vector_backend_resolved
-    store_rows: list[tuple[str, str, Any]] = [
+    store_rows: list[tuple[str, Text, Any]] = [
         (f"Graph ({engine})", location("graph.db"), graph),
         (f"Vector ({vector_backend})", location(cfg.vector_db_file, vector_backend == "sqlite-vec"), vector),
         (f"Docs ({engine})", location("doc_store.db"), docs),
@@ -786,7 +784,7 @@ def status() -> None:
                 billing_status = "[green]OK[/green]" if ok else "[yellow]CONNECTED (ping failed)[/yellow]"
             except Exception:
                 billing_status = "[yellow]CONNECTED[/yellow]"
-        table.add_row("Billing (SQLite)", escape(os.path.join(cfg.local_data_dir, "billing.db")), billing_status)
+        table.add_row("Billing (SQLite)", Text(os.path.join(cfg.local_data_dir, "billing.db")), billing_status)
 
     console.print(table)
 
@@ -1649,6 +1647,9 @@ def export_neo4j_pack(
     ``truncated: true`` and the full counts, and the exit code stays 0. If the
     node limit leaves nodes out, the file has no edge to a node that is not in
     the file. ``edges_without_nodes`` counts those edges (#1008).
+
+    The nodes, the edges and the counts come from separate reads. They can
+    disagree when another process writes during the export.
     """
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
@@ -2121,10 +2122,7 @@ def _optional_store(cfg: Any, kind: str) -> Any:
 
         # 벡터 표 오류의 문장은 설정과 표의 이름이다. 운영자의 화면에만 싣는다(#693).
         why = f"{type(exc).__name__}: {exc}" if isinstance(exc, VectorTableMismatchError) else type_or_action(exc)
-        console.print(
-            f"[yellow]{kind} store unavailable ({escape(why)}); "
-            f"rows needing it will be reported as unverifiable.[/yellow]"
-        )
+        _say((f"{kind} store unavailable ({why}); rows needing it will be reported as unverifiable.", "yellow"))
         return None
 
 
@@ -2878,11 +2876,11 @@ def versions_verify(pack_id: str | None, file_path: str | None, as_user: str | N
         raise SystemExit(1)
 
 
-def _versions_emit(payload: dict[str, Any], *, failed: bool) -> None:
-    """판본 쓰기 명령의 결과를 JSON 한 줄로 낸다. 거부와 실패는 종료 코드 1이다(#848)."""
+def _versions_emit(payload: dict[str, Any], *, failed: bool, rc: int = 1) -> None:
+    """판본 쓰기 명령의 결과를 JSON 한 줄로 낸다. 거부와 실패는 종료 코드 1이다(#848). 다루지 못하는 저장소는 2다(#996)."""
     click.echo(json.dumps(payload, ensure_ascii=False, default=str))
     if failed:
-        raise SystemExit(1)
+        raise SystemExit(rc)
 
 
 def _versions_principal():
@@ -2916,7 +2914,8 @@ def _migration_failure(exc: Exception) -> None:
         error = "invalid_request"
     else:
         error = entry.failure("cli", exc)["error"]
-    _versions_emit({"ok": False, "error": error}, failed=True)
+    _versions_emit({"ok": False, "error": error}, failed=True,
+                   rc=exc.rc if isinstance(exc, admin.AdminError) else 1)
 
 
 @versions.command("plan")

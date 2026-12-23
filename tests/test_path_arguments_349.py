@@ -28,6 +28,7 @@ REPO = Path(__file__).resolve().parents[1]
 _LIFECYCLE = {"--lifecycle-run-id", "--lifecycle-nonce"}
 # 스크립트와, 경로가 아닌 글을 받는 인자
 NOT_PATHS: dict[str, set[str]] = {
+    "scripts/backfill_space.py": set(),
     "scripts/build_agent_plugin.py": set(),
     "scripts/check_read_endpoints.py": {"--host", "--token-env", "--server"},
     "scripts/find_truncated_vectors.py": set(),
@@ -61,7 +62,6 @@ NOT_PATHS: dict[str, set[str]] = {
 # 명령행의 경로가 없거나 다른 시험이 보는 스크립트
 OTHERS = {
     "scripts/_migration_tables.py": "명령이 아니다",
-    "scripts/backfill_space.py": "#973에서 지운다",
     "scripts/seed_ontology.py": "경로를 받지 않는다",
     "scripts/qa/check_no_machine_paths.py": "경로를 받지 않는다",
     "scripts/census_time_fields.py": "sys.argv를 바로 읽는다",
@@ -114,9 +114,7 @@ def test_every_script_is_in_one_of_the_lists():
     found = {str(path.relative_to(REPO)) for path in (REPO / "scripts").rglob("*.py")}
     listed = {name.split()[0] for name in NOT_PATHS if name.startswith("scripts/")}
     assert listed.isdisjoint(OTHERS)
-    assert found - listed - set(OTHERS) == set()
-    # 지운 스크립트는 여기서도 뺀다. backfill_space.py는 #973이 지운다.
-    assert (listed | set(OTHERS)) - found <= {"scripts/backfill_space.py"}
+    assert found == listed | set(OTHERS)
 
 
 @pytest.mark.parametrize("name", NOT_PATHS)
@@ -150,6 +148,21 @@ def test_scripts_without_argparse_expand_their_path(monkeypatch, tmp_path):
         with pytest.raises(_ParsedError):
             module.main()
     assert seen == [str(tmp_path / "x")] * 2
+
+
+@pytest.mark.parametrize("target", [("--all",), ("opencrab/a.py", "tests/test_a.py")])
+def test_the_mutation_script_writes_its_result_under_the_home(monkeypatch, tmp_path, target):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    name = "scripts/qa/mutate_module.py"
+    module = _load(name, monkeypatch)
+    row = {"module": "opencrab/a.py", "total": 0, "killed": 0, "broken": [], "hung": [], "survived": []}
+    for attribute, value in (("_install_signal_handlers", lambda: None), ("_recover_backups", lambda _clone: []),
+                             ("_all_targets", lambda _clone: [("opencrab/a.py", ("tests/test_a.py",))]),
+                             ("sweep", lambda *_: row)):
+        monkeypatch.setattr(module, attribute, value)
+    monkeypatch.setattr(sys, "argv", [name, "~/x", *target, "~/out.json"])
+    assert module.main() == 0
+    assert json.loads((tmp_path / "out.json").read_text(encoding="utf-8")) == [row]
 
 
 def _commands(command: click.Command, name: str = "opencrab") -> Iterator[tuple[str, click.Command]]:

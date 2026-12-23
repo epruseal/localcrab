@@ -85,6 +85,8 @@ class World:
         return self
 
     def close(self) -> None:
+        if self.stores:
+            assert self.ctx["hybrid"].stop_bm25_worker(timeout=10)
         for store in reversed(self.stores):
             store.close()
         self.stores = ()

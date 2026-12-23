@@ -224,9 +224,13 @@ def _store(args: argparse.Namespace) -> Any:
 
     engine = create_engine(normalize_pg_url(args.pg_url), hide_parameters=True,
                            connect_args=pg_connect_args(args.pg_url))
-    # #808 10.4, #881: version rows own graph rows. This tool does not know them.
-    reject_version_tables(engine, args.pg_schema)
-    return PGGraphStore(engine, schema=args.pg_schema)
+    try:
+        # #808 10.4, #881: version rows own graph rows. This tool does not know them.
+        reject_version_tables(engine, args.pg_schema)
+        return PGGraphStore(engine, schema=args.pg_schema)
+    except BaseException:
+        engine.dispose()
+        raise
 
 
 def _json_value(value: Any) -> Any:
@@ -286,6 +290,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         store.close()
+        if args.backend == "pg":
+            store._engine.dispose()  # The store does not own an engine that it got (#985).
 
 
 if __name__ == "__main__":

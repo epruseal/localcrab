@@ -124,7 +124,7 @@ class SearchEnv(VersionEnv):
         self.hybrid = HybridQuery(self.vec, self.graph, doc_store=self.docs)
 
     def close(self) -> None:
-        self.hybrid.stop_bm25_worker(timeout=10)
+        assert self.hybrid.stop_bm25_worker(timeout=10)
         super().close()
 
     def context(self) -> dict[str, Any]:

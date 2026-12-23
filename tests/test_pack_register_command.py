@@ -499,6 +499,17 @@ def test_the_refusal_shows_an_odd_id_as_it_is(tmp_path, monkeypatch):
         assert result.exit_code == 1 and odd in result.output, (command, result.output)
 
 
+@pytest.mark.parametrize("layout", ["single", "five"])
+def test_the_shared_world_stops_the_rebuild_thread(tmp_path, monkeypatch, layout):
+    """DB 노드 색인을 끄면 쓰기가 재구축 스레드를 띄운다. ``World.close``가 멈춘다(#534)."""
+    monkeypatch.setenv("OPENCRAB_BM25_DB_INDEX", "0")
+    w = World(layout, tmp_path, monkeypatch).open()
+    w.call("pack_create", title=A, pack_id=A, **_content(A))
+    worker = w.ctx["hybrid"]._bm25_worker
+    w.close()
+    assert worker is not None and not worker.is_alive()
+
+
 def test_every_message_names_a_command_that_exists(tmp_path, monkeypatch, caplog):
     """제품이 가리키는 명령과 선택지가 실제로 있다."""
     from opencrab import cli
