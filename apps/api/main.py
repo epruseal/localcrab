@@ -91,7 +91,6 @@ if not logging.getLogger().handlers:
 security = HTTPBearer(auto_error=False)
 FREE_MAX_VECTORS = 1000
 FREE_MAX_SOURCES = 1
-QUERY_EVENTS = {"query"}
 # Fixed response texts of a write that the stores refused (#948, #952).
 _SOURCE_NOT_CONFIRMED = "no store confirmed the source text; see stores for the status of each store"
 _PACK_CHANGED = (
@@ -359,59 +358,23 @@ def _warn_event_lost(event_type: str, details: dict[str, Any], reason: str) -> N
     )
 
 
-def _count_user_nodes(docs: Any, user_id: str) -> CountResult:
+def _count_in_store(docs: Any, method: str, *args: str) -> CountResult:
+    """Count in the store. A listing has a limit, so its rows are not a total (#960)."""
     if not _docs_available(docs):
         return CountResult(value=0, status="unavailable")
+    return _safe_count(lambda: getattr(docs, method)(*args))
 
-    try:
-        rows = docs.list_nodes()
-    except Exception as exc:
-        return _classify_count_exc(exc)
 
-    matched = sum(
-        1
-        for row in rows
-        if row.get("owner_id") == user_id
-        or (row.get("properties") or {}).get("owner_id") == user_id
-    )
-    return CountResult(value=matched, status="ok")
+def _count_user_nodes(docs: Any, user_id: str) -> CountResult:
+    return _count_in_store(docs, "count_nodes_by_owner", user_id)
 
 
 def _count_user_sources(docs: Any, user_id: str) -> CountResult:
-    if not _docs_available(docs):
-        return CountResult(value=0, status="unavailable")
-
-    try:
-        rows = docs.list_sources()
-    except Exception as exc:
-        return _classify_count_exc(exc)
-
-    matched = sum(
-        1
-        for row in rows
-        if row.get("user_id") == user_id
-        or (row.get("metadata") or {}).get("user_id") == user_id
-    )
-    return CountResult(value=matched, status="ok")
+    return _count_in_store(docs, "count_sources_by_user", user_id)
 
 
 def _count_user_queries(docs: Any, user_id: str) -> CountResult:
-    if not _docs_available(docs):
-        return CountResult(value=0, status="unavailable")
-
-    try:
-        rows = docs.get_audit_log(limit=500)
-    except TypeError:
-        rows = docs.get_audit_log()
-    except Exception as exc:
-        return _classify_count_exc(exc)
-
-    matched = sum(
-        1
-        for row in rows
-        if row.get("subject_id") == user_id and row.get("event_type") in QUERY_EVENTS
-    )
-    return CountResult(value=matched, status="ok")
+    return _count_in_store(docs, "count_audit_events", user_id, "query")
 
 
 def _recent_activity(docs: Any, user_id: str, limit: int = 8) -> list[dict[str, Any]]:
@@ -419,20 +382,17 @@ def _recent_activity(docs: Any, user_id: str, limit: int = 8) -> list[dict[str, 
         return []
 
     try:
-        rows = docs.get_audit_log(limit=100)
-    except TypeError:
-        rows = docs.get_audit_log()
+        rows = docs.get_audit_log(limit=limit, subject_id=user_id)
     except Exception:
         return []
 
-    filtered = [row for row in rows if row.get("subject_id") == user_id][:limit]
     return [
         {
             "event_type": row.get("event_type"),
             "timestamp": row.get("timestamp"),
             "details": row.get("details") or {},
         }
-        for row in filtered
+        for row in rows
     ]
 
 
