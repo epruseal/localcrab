@@ -147,18 +147,24 @@ def _plant_stale_document(e):
     e.load_nodes([node_row("n1")])
     props = {"pack_id": PACK, "owner_id": e.user_id}
     e.raw(lambda: e.docs.upsert_node_doc("concept", "Document", "n1", props))
-    age(e.sql)
 
 
-@pytest.mark.parametrize("name", [*CONTENT_WRITES, "finalize", "stale-document"])
+# 앞 적재가 남긴 것을 정리하는 쓰기. 첫 함수는 준비이고 둘째 함수가 견줄 쓰기다.
+CLEANUPS = {
+    "stale-document": (_plant_stale_document, CONTENT_WRITES["load-nodes-incremental"]),
+    "retyped-node": (CONTENT_WRITES["load-nodes-incremental"],
+                     lambda e: e.load_nodes([node_row("n1", space="concept", node_type="Concept")])),
+}
+
+
+@pytest.mark.parametrize("name", [*CONTENT_WRITES, "finalize", *CLEANUPS])
 @pytest.mark.parametrize("layout", ["five", pytest.param("pg", marks=needs_pg)])
 def test_every_write_leaves_a_recreated_pack_alone(tmp_path, monkeypatch, layout, name):
     """내용과 시각을 따로 쓰는 배치에서, 그사이 다시 만든 팩의 시각은 바뀌지 않는다.
 
     첫 기록 앞에서 한 번만 다시 만든다. 기록마다 시각을 되돌리면 앞 기록의 잘못이 뒤 기록에 가려진다."""
     e = DatesEnv(layout, tmp_path / "store", monkeypatch)
-    write = CONTENT_WRITES["load-nodes-incremental"] if name == "stale-document" else (
-        CONTENT_WRITES.get(name) or REMOVALS[name][0])
+    prepare, write = CLEANUPS.get(name) or (None, CONTENT_WRITES.get(name) or REMOVALS[name][0])
     later = "2021-01-01 00:00:00" + ("" if e.sql._is_sqlite else "+00")
     owner, opener = _record_opener(e)
     real, records = getattr(owner, opener), []
@@ -170,14 +176,18 @@ def test_every_write_leaves_a_recreated_pack_alone(tmp_path, monkeypatch, layout
         return real(target)
 
     try:
-        if name == "stale-document":
-            _plant_stale_document(e)
+        if prepare:
+            prepare(e)
+            age(e.sql)
         with monkeypatch.context() as scoped:
             scoped.setattr(owner, opener, recreated)
             write(e)
         assert records
         row = times(e.sql)[PACK]
         assert (row["ingested_at"], row["updated_at"]) == (OLD, OLD)
+        if name in CLEANUPS:  # 정리가 실제로 돌았다
+            spaces = [space for space in ("resource", "concept") if e.docs.get_node_doc(space, "n1")]
+            assert spaces == [{"stale-document": "resource", "retyped-node": "concept"}[name]]
     finally:
         e.close()
 
@@ -279,15 +289,17 @@ def test_incremental_node_cleanup_is_a_removal(env, monkeypatch, twin):
     assert env.moved() == {PACK: OUT}
 
 
-@pytest.mark.parametrize("drop", ["node", "chunk", "edge"])
+@pytest.mark.parametrize("drop", ["node", "chunk", "source", "edge"])
 def test_finalize_moves_only_the_change_time(env, drop):
     env.load_nodes([node_row("n1")])
     env.load_chunks([chunk_row("c1", "one")])
+    if drop == "source":  # 벡터가 이미 없는 청크는 원문만 지운다
+        env.raw(lambda: env.vec.delete(["c1"]))
     env.edge("b", "a")
     age(env.sql)
     env.finalize()
     assert env.moved() == {}
-    kwargs = {"node": {"drop_nodes": ["n1"]}, "chunk": {"drop_chunks": ["c1"]},
+    kwargs = {"node": {"drop_nodes": ["n1"]}, "chunk": {"drop_chunks": ["c1"]}, "source": {"drop_chunks": ["c1"]},
               "edge": {"drop_edges": [("b", "cites", "a")]}}[drop]
     env.finalize(**kwargs)
     assert env.moved() == {PACK: OUT}
@@ -551,7 +563,7 @@ def test_loader_in_an_open_postgresql_unit_locks_before_it_writes(tmp_path, monk
 
 @contextlib.contextmanager
 def _lock_orders(engine):
-    """내용과 주입일을 쓴 트랜잭션마다, 잠금과 쓰기가 나온 순서."""
+    """내용의 시각을 남긴 트랜잭션마다, 잠금과 쓰기가 나온 순서."""
     from sqlalchemy import event
 
     transactions, current, orders = [], {}, []
@@ -567,9 +579,9 @@ def _lock_orders(engine):
         marks, text = current[key(conn)], statement.strip()
         if "pg_advisory_xact_lock" in text and "947" not in text:
             marks.append("graph")
-        elif "FROM packs" in text and text.endswith("FOR NO KEY UPDATE"):
+        elif "FROM packs" in text and text.endswith(("FOR NO KEY UPDATE", "FOR UPDATE")):
             marks.append("pack")
-        elif text.startswith("UPDATE packs") and "ingested_at" in text:
+        elif text.startswith("UPDATE packs SET updated_at"):
             marks.append("time")
         elif text.split()[0] in ("INSERT", "UPDATE", "DELETE"):
             marks.append("write")
@@ -618,6 +630,19 @@ def test_postgresql_fork_locks_before_it_writes(pgv):
                                 src_pack_id=PACK, new_pack_id="copy")
     assert out.get("status") == "ok", out
     assert orders and all(marks[:2] == ["graph", "pack"] for marks in orders), orders
+
+
+def test_postgresql_versioned_delete_locks_before_it_writes(pgv):
+    from opencrab.ontology.builder import OntologyBuilder
+
+    with principal_scope(pgv.principal):
+        builder = OntologyBuilder(pgv.graph, pgv.docs, pgv.sql, vec=pgv.vec)
+        builder.add_node("resource", "Document", "a", {"title": "a"}, pack_id=PACK)
+        builder.add_node("resource", "Document", "o1", {"title": "o1"}, pack_id=OTHER)
+        cross_edge(pgv, "o1", "a")
+        with _lock_orders(pgv.engine) as orders:
+            pack_load.delete_pack(PACK, pgv.graph, pgv.docs, pgv.vec, sql=pgv.sql)
+    assert [marks[:2] for marks in orders] == [["graph", "pack"]], orders
 
 
 def test_atomic_write_and_time_roll_back_together(env, monkeypatch):
