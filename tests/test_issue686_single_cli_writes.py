@@ -38,7 +38,7 @@ from tests.test_factory_single_file import (
 from tests.test_factory_single_file import (
     _fresh_single_registry as single_registry,  # noqa: F401  (autouse 고정물)
 )
-from tests.test_pack_audit import A, B, World, _build, _edge_owner, _hits, _tree
+from tests.test_pack_audit import A, B, World, _build, _hits, _tree
 from tests.test_pack_audit import single as single  # noqa: PLC0414  (고정물)
 from tests.test_pack_audit import world as world  # noqa: PLC0414  (고정물)
 from tests.test_pack_repair_rows import _apply as _repair
@@ -128,7 +128,7 @@ def test_backfill_gives_the_same_rows_in_both_layouts(world, tmp_path):
     code, out, text = _cli(world, *BACKFILL, "--apply")
     assert code == 0, text
     assert out["dry_run"] is False and out["records"] == plan["records"]
-    assert sum(r["affected_rows"] for r in out["receipt"]["receipts"]) == 3
+    assert sum(r["rowcount"] for r in out["receipt"]["records"]) == 3
     assert _owner(world) == (A, None) == _owner(world, "graph_edges", "from_id", FROM)
     assert _owner(world, value=f"{B}-e0") == (B, None)
     # 행을 새로 받은 팩만 적재 시각이 바뀐다. 옛 별칭만 지운 B는 아니다.
@@ -136,7 +136,7 @@ def test_backfill_gives_the_same_rows_in_both_layouts(world, tmp_path):
     changed = _graph(world)
     assert sum(a != b for old, new in zip(rows, changed, strict=True) for a, b in zip(old, new, strict=True)) == 3
     if world.layout == "single":
-        assert len(out["receipt"]["receipts"]) == 3
+        assert len(out["receipt"]["records"]) == 3
         assert {k: v for k, v in _tree(world.root).items() if k != "single.db"} == {
             k: v for k, v in files.items() if k != "single.db"}
 
@@ -194,8 +194,8 @@ def test_backfill_refuses_a_pack_without_an_incarnation(single):
     single.run("sql", "UPDATE packs SET incarnation = NULL WHERE pack_id = ?", (A,))
     single.run("sql", ddl)
     rows = _graph(single)
-    code, _out, text = _cli(single, *BACKFILL, "--apply")
-    assert code == 1, text
+    code, out, text = _cli(single, *BACKFILL, "--apply")
+    assert (code, out["refused_packs"]) == (1, [{"pack_id": A, "reason": "incarnation_missing"}]), text
     assert _graph(single) == rows
 
 
@@ -221,7 +221,8 @@ def test_backfill_does_not_make_a_cross_pack_edge(single, name):
 
 def test_backfill_accepts_a_cross_pack_edge_that_was_there(single):
     """이미 갈려 있던 엣지는 다른 행의 역보충을 막지 않는다."""
-    _edge_owner(single)
+    single.run("graph", "UPDATE graph_edges SET to_id = ?1, properties = json_set(properties, '$.to_id', ?1) "
+                        "WHERE from_id = ?2", (f"{B}-e3", FROM))
     _loosen(single, NODE)
     code, out, text = _cli(single, *BACKFILL, "--apply")
     assert (code, out["new_cross_pack_edges"]) == (0, []), text
@@ -241,42 +242,44 @@ def test_backfill_rolls_back_when_the_pack_time_is_not_recorded(single, monkeypa
     assert _graph(single) == rows
 
 
-def _with_version_rows(world: World) -> tuple[list[str], str]:
-    """판본을 설치하고 하나를 쓴다. 논리 대상과 개정본의 노드 id, 개정본의 id를 준다."""
+def _with_version_rows(world: World) -> tuple[list[str], list[str]]:
+    """판본을 설치하고 조문 둘을 쓴다. 둘째 조문의 개정본이 첫째 조문을 인용한다. 논리 대상과 개정본의 id를 준다."""
     assert admin.install_apply(world.settings)["result"] == "installed"
-    world.admin.record(batch(law_item(body="body", chunks=["one"]), pack=A))
-    world.close()
-    [(target,)] = world.run("sql", "SELECT logical_id FROM logical_targets")
-    [(content,)] = world.run("sql", "SELECT content_id FROM content_revisions")
-    return [target, content], content
+    world.admin.record(batch(law_item("law:one", body="one", chunks=["one"]), pack=A))
+    world.admin.record(batch(law_item("law:two", body="two", edges=[{"relation": "cites", "to_id": "law:one"}]), pack=A))
+    contents = [row[0] for row in world.run("sql", "SELECT content_id FROM content_revisions ORDER BY 1")]
+    return ["law:one", "law:two"], contents
 
 
 def test_backfill_leaves_version_rows_alone(single):
-    """논리 대상, 개정본과 개정본에서 나가는 엣지는 건너뛰고 센다. 개정본으로 들어가는 엣지는 고친다."""
-    owned, content = _with_version_rows(single)
+    """논리 대상, 개정본과 개정본에서 나가는 엣지는 건너뛰고 센다.
+
+    개정본으로 들어가는 엣지와 논리 대상 사이의 엣지는 판본 소유가 아니므로 고친다.
+    """
+    targets, contents = _with_version_rows(single)
     guards = single.run("sql", "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
                                "AND tbl_name IN ('graph_nodes', 'graph_edges')")
     for name, _ddl in guards:
         single.run("graph", f"DROP TRIGGER {name}")
-    single.run("graph", "INSERT INTO graph_edges(from_type, from_id, relation, to_type, to_id, properties) "
-                        "SELECT 'Entity', ?, 'related_to', node_type, node_id, json_object('pack_id', ?, 'pack', 'x') "
-                        "FROM graph_nodes WHERE node_id = ?", (NODE, A, content))
-    single.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.pack', 'x') "
-                        "WHERE node_id IN (?, ?, ?)", (*owned, NODE))
-    single.run("graph", "UPDATE graph_edges SET properties = json_set(properties, '$.pack', 'x') WHERE from_id = ?",
-               (content,))
+    for from_id, to_id in ((NODE, contents[0]), targets):
+        single.run("graph", "INSERT INTO graph_edges(from_type, from_id, relation, to_type, to_id, properties) "
+                            "SELECT f.node_type, f.node_id, 'related_to', t.node_type, t.node_id, "
+                            "json_object('pack_id', ?) FROM graph_nodes f, graph_nodes t "
+                            "WHERE f.node_id = ? AND t.node_id = ?", (A, from_id, to_id))
+    single.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.pack', 'x')")
+    single.run("graph", "UPDATE graph_edges SET properties = json_set(properties, '$.pack', 'x')")
     for _name, ddl in guards:
         single.run("graph", ddl)
-    [(out_edges,)] = single.run("graph", "SELECT count(*) FROM graph_edges WHERE from_id = ?", (content,))
-    assert guards and out_edges
+    cited = single.run("graph", "SELECT from_id, to_id FROM graph_edges WHERE relation = 'cites'")
+    assert guards and len(cited) == 1 and cited[0][0] in contents
 
     code, out, text = _cli(single, *BACKFILL, "--apply")
     assert code == 0, text
-    assert out["version_owned_skipped"] == 2 + out_edges
+    assert out["version_owned_skipped"] == len(targets) + len(contents) + 1
     left = single.run("graph", "SELECT node_id FROM graph_nodes WHERE json_type(properties, '$.pack') IS NOT NULL")
-    assert sorted(row[0] for row in left) == sorted(owned)
-    assert single.run("graph", "SELECT DISTINCT from_id FROM graph_edges "
-                               "WHERE json_type(properties, '$.pack') IS NOT NULL") == [(content,)]
+    assert {row[0] for row in left} == {*targets, *contents}
+    assert single.run("graph", "SELECT from_id, to_id FROM graph_edges "
+                               "WHERE json_type(properties, '$.pack') IS NOT NULL") == cited
 
 
 def test_backfill_refuses_a_partial_version_schema(single):
