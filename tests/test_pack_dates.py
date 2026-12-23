@@ -527,13 +527,15 @@ def test_failed_store_writes_do_not_move_times(env, monkeypatch):
 @needs_pg
 @pytest.mark.parametrize("step", ["nodes", "finalize"])
 def test_loader_in_an_open_postgresql_unit_locks_before_it_writes(tmp_path, monkeypatch, step):
-    """호출자가 연 단위에서도 그래프 잠금, 팩 행, 나머지 행의 순서다. 문서 삭제가 첫 쓰기여도 같다."""
+    """호출자가 연 단위에서도 그래프 잠금, 팩 행, 나머지 행의 순서다. 문서 삭제가 첫 쓰기여도 같다.
+
+    빌더는 열린 단위에서 벡터가 있는 노드를 쓰지 않는다. 그래서 노드 적재는 같은 노드의 낡은 문서만 지운다."""
     from sqlalchemy import event
 
     e = DatesEnv("pg-unit", tmp_path / "store", monkeypatch)
     try:
-        props = {"pack_id": PACK, "owner_id": e.user_id}
-        e.raw(lambda: e.docs.upsert_node_doc("concept", "Document", "a", props))
+        _plant_stale_document(e)
+        age(e.sql)
         path, live, seen = e.file([node_row("n1")]), e.live(), []
 
         def before(_conn, _cursor, statement, *_a):
@@ -556,7 +558,9 @@ def test_loader_in_an_open_postgresql_unit_locks_before_it_writes(tmp_path, monk
             finally:
                 event.remove(e.sql._engine, "before_cursor_execute", before)
         assert seen[:2] == ["graph", "pack"] and "write" in seen, seen
-        assert e.moved() == {PACK: IN if step == "nodes" else OUT}
+        if step == "nodes":
+            assert e.docs.get_node_doc("concept", "n1") is None
+        assert e.moved() == {PACK: OUT}
     finally:
         e.close()
 
