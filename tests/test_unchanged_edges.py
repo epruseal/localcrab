@@ -187,7 +187,7 @@ def test_a_change_between_two_batches_is_seen(load, monkeypatch):  # noqa: F811
     asked = []
 
     def unchanged_edges(edges, **kwargs):
-        if asked:
+        if len(asked) == 1:
             _raw(env, "DELETE FROM graph_edges WHERE from_id = 'a2'")
         asked.append(edges)
         return real(edges, **kwargs)
