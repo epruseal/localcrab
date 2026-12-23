@@ -17,7 +17,6 @@ from opencrab.auth import Principal, create_user, principal_scope  # noqa: E402
 from opencrab.ontology.builder import OntologyBuilder  # noqa: E402
 from opencrab.pack import ownership  # noqa: E402
 from opencrab.pack.lifecycle import ensure_anchor  # noqa: E402
-from opencrab.pack.prepared_write import PackReplacedError  # noqa: E402
 from opencrab.pack.titles import set_title  # noqa: E402
 from opencrab.stores._pg_uow import PgUnitOfWork  # noqa: E402
 from opencrab.versions.admin import AdminError  # noqa: E402
@@ -124,7 +123,7 @@ def _shown(world: World, query: str) -> dict[str, Any]:
     world.open()
     try:
         [listed] = [p["title"] for p in world.call("content_pack_list")["packs"] if p["pack_id"] == A]
-        ranked = [p["pack_id"] for p in world.call("content_pack_list", query=query)["packs"]]
+        ranked = [(p["pack_id"], p["title"]) for p in world.call("content_pack_list", query=query)["packs"]]
         auth, ctx = _api(world)
         [rest] = [p["title"] for p in api.list_packs(auth, ctx)["packs"] if p["pack_id"] == A]
         changed = api.set_pack_visibility(A, api.VisibilityRequest(visibility="private"), auth, ctx)["title"]
@@ -144,7 +143,7 @@ def test_a_title_that_is_the_pack_id_gives_way_to_the_anchor(world, registry):
     _set_property(world, "title", "Harbor pilot handbook")
     world.run("sql", "UPDATE packs SET title = :t WHERE pack_id = :p", {"t": registry, "p": A})
     want = "Harbor pilot handbook"
-    assert _shown(world, want) == {"list": want, "rest": want, "visibility": want, "top": [A]}
+    assert _shown(world, want) == {"list": want, "rest": want, "visibility": want, "top": [(A, want)]}
 
 
 def test_the_manifest_comes_before_the_anchor_and_the_registry_before_both(world):
@@ -153,15 +152,15 @@ def test_the_manifest_comes_before_the_anchor_and_the_registry_before_both(world
     stage.mkdir(parents=True)
     (stage / "manifest.json").write_text(json.dumps({"pack_id": A, "title": "Manifest words"}), encoding="utf-8")
     want = "Manifest words"
-    assert _shown(world, want) == {"list": want, "rest": want, "visibility": want, "top": [A]}
+    assert _shown(world, want) == {"list": want, "rest": want, "visibility": want, "top": [(A, want)]}
     want = "Registry words"
     world.run("sql", "UPDATE packs SET title = :t WHERE pack_id = :p", {"t": want, "p": A})
-    assert _shown(world, want) == {"list": want, "rest": want, "visibility": want, "top": [A]}
+    assert _shown(world, want) == {"list": want, "rest": want, "visibility": want, "top": [(A, want)]}
 
 
 def test_a_pack_without_a_title_shows_its_id(world):
     """대조군. 어디에도 제목이 없으면 id를 낸다. 앵커의 제목도 id인 팩이 그렇다."""
-    assert _shown(world, A) == {"list": A, "rest": A, "visibility": A, "top": [A]}
+    assert _shown(world, A) == {"list": A, "rest": A, "visibility": A, "top": [(A, A)]}
 
 
 # ---------------------------------------------------------------------------
@@ -200,7 +199,7 @@ def test_apply_changes_the_two_values_everywhere_and_nothing_else(world):
         "ontology_nodes": len(set(others["ontology_nodes"]) - set(now["ontology_nodes"]))}
     assert {table: len(rows) for table, rows in now.items()} == {table: len(rows) for table, rows in others.items()}
     want = NEW["title"]
-    assert _shown(world, want) == {"list": want, "rest": want, "visibility": want, "top": [A]}
+    assert _shown(world, want) == {"list": want, "rest": want, "visibility": want, "top": [(A, want)]}
 
 
 def test_one_value_leaves_the_other_and_an_empty_description_clears_it(world):
@@ -318,7 +317,7 @@ def test_a_pack_without_its_anchor_changes_the_registry_only(world, anchor):
     code, out = _cli(world, A, "--title", "Harbor", "--apply")
     assert code == 0 and out["anchor"] is None and out["applied"] and "packs repair-anchors" in out["note"]
     after = _state(world)
-    assert after["registry"] == ("Harbor", "old words")
+    assert after["registry"] == ("Harbor", "old words") and after["ingested"] == OLD and after["touched"]
     assert [after[name] for name in ("graph", "docs", "vectors")] == [before[name] for name in ("graph", "docs", "vectors")]
     if anchor == "missing":
         world.open()
@@ -340,15 +339,23 @@ def test_an_anchor_of_another_shape_is_refused(world):
     assert _whole(world) == before
 
 
-def test_a_pack_made_again_during_the_embedding_is_refused(world, monkeypatch):
-    from opencrab.pack import titles
+def test_a_pack_made_again_during_the_embedding_is_refused(tmp_path, monkeypatch):
+    """세대는 단일 SQLite만 있다. 계획 때의 세대와 잠금 안의 세대가 다르면 쓰지 않는다."""
+    w = World("single", tmp_path, monkeypatch).open()
+    w.call("pack_create", title=A, pack_id=A, **_content(A))
+    w.close()
+    before = _whole(w)
+    w.open()
+    shared, seen = w.ctx["sql"].shared_file, []
 
-    before = _whole(world)
+    def next_generation(_pack: str) -> str:
+        seen.append(None)
+        return str(len(seen)) * 32
 
-    class Changed:
-        def check(self) -> None:
-            raise PackReplacedError
-
-    monkeypatch.setattr(titles, "read_generation", lambda *_args: Changed())
-    code, out = _cli(world, A, "--title", "Harbor", "--apply")
-    assert (code, out["error"]) == (1, "changed") and _whole(world) == before
+    with monkeypatch.context() as patched:
+        patched.setattr(shared, "pack_incarnation", next_generation)
+        with pytest.raises(AdminError) as raised:
+            _set(w, title="Harbor")
+    w.close()
+    assert raised.value.error == "changed" and len(seen) == 2
+    assert _whole(w) == before

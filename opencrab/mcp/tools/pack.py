@@ -1196,7 +1196,7 @@ def content_pack_list(
     from opencrab.auth import current_principal
     from opencrab.config import get_settings
     from opencrab.mcp.tools import _clean_str, _get_context
-    from opencrab.ontology.pack_registry import load_candidates, pack_titles
+    from opencrab.ontology.pack_registry import load_candidates, candidate_titles
     from opencrab.pack.ownership import list_packs_for, origin_fields
 
     ctx = _get_context()
@@ -1229,7 +1229,7 @@ def content_pack_list(
     data_dir = get_settings().local_data_dir
     candidates = load_candidates(registry_rows, data_dir, graph) if query else []
     titles = ({info.pack_id: info.title for info in candidates} if query
-              else pack_titles(registry_rows, data_dir, graph))
+              else candidate_titles(registry_rows, data_dir, graph))
     enriched = []
     for row in registry_rows:
         pid = row["pack_id"]

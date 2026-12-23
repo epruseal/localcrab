@@ -9,7 +9,7 @@ Public API:
     score_pack(question, pack)
     build_candidate_registry(sql_rows, fs_packs)
     load_candidates(sql_rows, local_data_dir, graph)
-    pack_titles(sql_rows, local_data_dir, graph)
+    candidate_titles(sql_rows, local_data_dir, graph)
 
 Auto-pack scoring is deterministic and keyword-based (no LLM). The first
 implementation returns only the top-1 candidate above ``min_score``; multi-
@@ -720,7 +720,7 @@ def load_candidates(
     return _fill_from_anchors(build_candidate_registry(sql_rows, fs_packs), graph)
 
 
-def pack_titles(sql_rows: list[dict[str, Any]], local_data_dir: str | Path, graph: Any = None) -> dict[str, str]:
+def candidate_titles(sql_rows: list[dict[str, Any]], local_data_dir: str | Path, graph: Any = None) -> dict[str, str]:
     """``{pack_id: title}`` for the pack lists, with the title that the search scores (#1119).
 
     ``""`` means that no source has a title. Only packs without a title in the registry read the

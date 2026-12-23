@@ -1564,7 +1564,7 @@ def _pack_view(row: dict[str, Any], user_id: str, title: str) -> dict[str, Any]:
     screen contract (design #149 §5.2/§5.3). ``owner_id``, ``status``,
     ``description`` and ``forked_from`` are never forwarded -- see the design
     note for why each is excluded. The list adds the times itself (#504). ``title`` comes from
-    ``pack_titles`` (#1119). It falls back to ``pack_id`` here, so the display-name
+    ``candidate_titles`` (#1119). It falls back to ``pack_id`` here, so the display-name
     fallback lives in exactly one place (the server), not in the client.
     ``is_owner`` is a display-only derivation, not an authorization
     decision -- ``set_visibility`` below is what actually gates writes.
@@ -1583,11 +1583,11 @@ def list_packs(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
-    from opencrab.ontology.pack_registry import pack_titles
+    from opencrab.ontology.pack_registry import candidate_titles
     from opencrab.pack.ownership import list_packs_for, origin_fields
 
     rows = list_packs_for(ctx.sql, auth.principal)
-    titles = pack_titles(rows, ctx.settings.local_data_dir, ctx.graph)
+    titles = candidate_titles(rows, ctx.settings.local_data_dir, ctx.graph)
     packs = sorted(
         ({**_pack_view(row, auth.user_id, titles[row["pack_id"]]), **origin_fields(row, auth.user_id)} for row in rows),
         key=lambda p: p["pack_id"],
@@ -1603,7 +1603,7 @@ def set_pack_visibility(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
-    from opencrab.ontology.pack_registry import pack_titles
+    from opencrab.ontology.pack_registry import candidate_titles
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, set_visibility
 
     try:
@@ -1621,7 +1621,7 @@ def set_pack_visibility(
         raise _write_raised("set_pack_visibility", exc) from None
 
     _meter_call(ctx, auth, "/api/packs/{pack_id}/visibility")
-    return _pack_view(row, auth.user_id, pack_titles([row], ctx.settings.local_data_dir, ctx.graph)[row["pack_id"]])
+    return _pack_view(row, auth.user_id, candidate_titles([row], ctx.settings.local_data_dir, ctx.graph)[row["pack_id"]])
 
 
 ## ─── Remote MCP Server (Streamable HTTP) ────────────────────────────────────
