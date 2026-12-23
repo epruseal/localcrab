@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 SCHEMA = "localcrab.pack-delete/v1"
 SAMPLES = 20
-REGISTER_INSTEAD = "python scripts/migrate_pack_ownership.py"
+REGISTER_INSTEAD = "opencrab packs register PACK_ID"
 
 
 @dataclass(frozen=True)

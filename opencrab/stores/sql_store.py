@@ -580,13 +580,8 @@ class SQLStore:
     def close(self) -> None:
         """Dispose the underlying SQLAlchemy engine's connection pool.
 
-        issue #141 항목 5: ``scripts/migrate_pack_ownership.py`` 는 ``sql``
-        을 (graph/docs/vector 와 달리) 어떤 종료 경로에서도 닫지 않았다.
-        ``opencrab.locking.close_quietly`` 는 대상에 ``close`` 가 없으면
-        그냥 지나치므로(no-op), 그 finally 블록이 실제로 무엇을 닫으려면
-        ``SQLStore`` 자신에 ``close`` 가 있어야 한다 -- 이 메서드가 그
-        빠진 반쪽이다. SQLite 로컬 파일이면 커넥션 풀이 열어 둔 파일
-        핸들을 반환하고, PostgreSQL 이면 풀의 소켓 연결을 반환한다.
+        SQLite 로컬 파일이면 커넥션 풀이 열어 둔 파일 핸들을 반환하고,
+        PostgreSQL 이면 풀의 소켓 연결을 반환한다(#141).
         """
         try:
             if self._engine is not None and self._owns_engine:

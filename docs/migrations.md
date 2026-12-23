@@ -319,11 +319,26 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 
 | 스크립트 | 용도 |
 |---|---|
-| `scripts/migrate_pack_ownership.py` | 팩 등록부가 없던 시기의 데이터를 부트스트랩 소유자에게 귀속한다 |
 | `scripts/migrate_graph_identity.py` | SQL 그래프를 전역 노드 식별 방식으로 계획하고 적용한다 |
 | `scripts/migrate_add_binary_quantization.py` | 기존 vec0 표에 binary 양자화 벡터를 채운다 |
 | `scripts/backfill_space.py` | 벡터와 문서 소스 기록에 `space`를 채운다 |
 | `scripts/reconcile_doc_graph_nodes.py` | 그래프와 문서 저장소의 노드 키 집합을 진단하고 보정한다 |
+
+### 팩 등록부가 없던 시기의 데이터
+
+팩 등록부(#146) 전에 만든 저장소는 팩 id가 등록부에 없어 서비스가 시작을 거부한다. 데이터를 먼저 백업하고 아래 순서로 옮긴다.
+
+1. 로컬 사용자를 만든다. 다섯 파일과 PostgreSQL은 `opencrab init`이다. 단일 SQLite는 `init`을 거부하므로 `opencrab user add NAME --local`이다.
+2. 시작을 거부하는 문장에 나온 id를 **모두** 등록하거나 지운다. 하나라도 남으면 서비스가 뜨지 않는다.
+   - 살릴 id는 `opencrab packs register PACK_ID --apply`로 하나씩 등록한다. 거부와 할 일은 [팩 계약 계층의 등록 절](pack-contract-layer.md#등록부-밖-팩-id의-등록-1044)에 있다.
+   - 지울 id는 단일 SQLite에서 `opencrab packs delete PACK_ID --unregistered`로 지운다. 다른 배치에는 등록부 밖 id를 지우는 명령이 없다. 등록한 뒤 소유자로 `delete_pack`을 부른다.
+3. 서비스를 띄운다.
+4. `pack_id`가 없는 행은 서비스를 막지 않지만 아무에게도 보이지 않는다. `opencrab packs backfill-pack-id`로 그래프의 행에 팩을 준다. SQLite 배치만 받는다. 거부와 한계는 [팩 소속의 역보충](pack-contract-layer.md#팩-소속의-역보충-686)에 있다.
+   - 단일 SQLite는 등록부에 있는 팩만 받는다(`not_registered`). 그 id의 행이 아직 없으면 `packs register`도 `no_content`로 거부한다. MCP 도구 `pack_create`로 그 id의 팩을 먼저 만든다.
+   - 다섯 파일은 등록 여부를 보지 않는다. 채운 뒤 새로 생긴 id를 서비스를 다시 띄우기 전에 2번처럼 등록한다.
+   - 경로에서 추론한 이름이 지금의 팩 id 형식(첫 글자는 영문자나 숫자이고 나머지는 영문자, 숫자, `.`, `_`, `-`)에 맞지 않으면 단일 SQLite에서는 이 길로 채울 수 없다. 그 팩을 만들 수 없기 때문이다. 원본을 다시 적재한다.
+
+없어진 기능도 있다. `migrate_pack_ownership.py`는 문서와 벡터의 소유 팩도 채웠다. 지금의 명령은 그래프만 채운다. 다섯 파일에서는 원래의 적재를 다시 실행해 문서와 벡터를 맞춘다. 단일 SQLite에서 소유 팩이 없는 문서와 벡터를 맞추는 일은 #1082에 있다. PostgreSQL에는 `pack_id`가 없는 행을 제자리에서 채우는 명령이 없다. 팩을 정해 다시 적재한다.
 
 ## 10. 배포 절차와 editable 설치
 
@@ -525,6 +540,7 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 | 설정값 | `EMBEDDING_BACKEND=local`(minilm 384차원) | `openai`. 차원이 달라 원본 자료를 다시 적재한다 |
 | 설정 키 | `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`, `NEO4J_DATABASE`, `MONGODB_URI`, `MONGODB_DB`, `CHROMA_HOST`, `CHROMA_PORT`, `CHROMA_COLLECTION`, `CHROMA_LOCK_TIMEOUT` | 없음. 남아 있어도 무시한다 |
 | 스크립트 | `migrate_to_local.py`, `migrate_graph_to_ladybug.py`, `bench_graph_backends.py`, `export_pack_graph_from_neo4j.py`, `import_pack_graph_to_neo4j.py`, `backfill_owner_id.py`, `migrate_chroma_to_sqlite_vec.py` | 팩 내보내기는 `opencrab export-neo4j-pack`(이름은 Pack v1 형식에서 온다) |
+| 스크립트 | `migrate_pack_ownership.py` | `opencrab packs register`와 `opencrab packs backfill-pack-id`(#1044). 순서는 [9절](#팩-등록부가-없던-시기의-데이터) |
 | 스크립트 인자 | `import_obsidian_vault.py`의 `--neo4j-*` | 설정이 고른 저장소에 쓴다. 문서도 이제 `docs/` JSON이 아니라 서비스가 읽는 문서 저장소에 쓴다 |
 | 스크립트 인자 | `scripts/qa/bench_vector_backend.py`의 `--mode chroma-parity` | 없음. `--mode`가 필수가 되었다 |
 | compose | `neo4j`, `mongodb`, `chromadb` 서비스 | `postgres` 하나와 `COMPOSE_STORAGE_MODE=pg` |

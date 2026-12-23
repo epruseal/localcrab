@@ -5,8 +5,8 @@ already-``ready`` registry pack_id.
 ``content_pack_list``'s ``node_count=0`` only confirms graph nodes are
 absent (or unknown). It says nothing about ``doc_sources``, ``doc_nodes``,
 or vector residue, so a ``ready`` row with ``node_count=0`` could be either
-harmless registry hygiene (``ensure_default_pack``, ownership-migration
-inserts, and generic ``create_pack`` all legally produce anchor-less
+harmless registry hygiene (``ensure_default_pack``, ``opencrab packs
+register``, and generic ``create_pack`` all legally produce anchor-less
 ``ready`` rows -- see ``opencrab.pack.ownership``'s module docstring) or
 genuine data-loss residue (a partial write that landed docs/vectors but
 never confirmed its graph anchor). This module tells the two apart by

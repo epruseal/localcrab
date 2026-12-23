@@ -3230,8 +3230,7 @@ class _SqlGraphStoreBase(abc.ABC):
         pid = self._dialect.json_truthy_text("properties", "pack_id")
         out: set[str] = set()
         # Nodes AND edges. An edge can carry a pack_id that appears on no
-        # node, and the migration's own registry enumeration unions the two
-        # for exactly that reason -- so leaving edges out here would let a
+        # node -- so leaving edges out here would let a
         # deployment start with that pack unregistered, after which scoped
         # traversal and export drop the edge because the caller's scope,
         # derived from the registry, cannot contain its pack.

@@ -82,7 +82,6 @@
  "tests/test_mcp_context_lock_order_684.py": 1.8,
  "tests/test_mcp_source_range.py": 1.3,
  "tests/test_merge_sqlite_stores.py": 85.2,
- "tests/test_migrate_pack_ownership.py": 5.8,
  "tests/test_migration_auth_tables.py": 2.6,
  "tests/test_no_machine_specific_paths.py": 1.4,
  "tests/test_node_bm25_cache.py": 30.7,

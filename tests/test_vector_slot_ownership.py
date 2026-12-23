@@ -70,8 +70,7 @@ class TestOwnedSlotWritesThatMustPass:
     def test_pack_takes_over_an_unowned_slot(self, store):
         """정상: `pack_id` 가 비어 있는 미소유 슬롯은 팩이 인수할 수 있다.
 
-        마이그레이션과 백필이 이 경로를 쓴다
-        (`scripts/migrate_pack_ownership.py` 의 `_backfill_vector`).
+        다섯 파일에서 팩이 없던 행을 원래의 적재로 다시 쓸 때 이 경로를 지난다.
         """
         store.upsert_texts(texts=["미소유"], metadatas=[{"pack_id": ""}], ids=["orphan"])
         store.upsert_texts(texts=["이제 A 소유"], metadatas=[{"pack_id": "A"}], ids=["orphan"])

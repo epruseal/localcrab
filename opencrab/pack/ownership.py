@@ -17,8 +17,8 @@ call sites, same as every other ``opencrab.auth`` function.
 ``ready`` has two different producers with two different meanings:
 a pack that went through the ``creating`` -> ``ready`` (or ``partial`` ->
 ``ready``) lifecycle really does have a graph anchor node, but a pack
-registered by ``ensure_default_pack`` (the default pack) or by the
-ownership-migration script never goes through that lifecycle at all -- it
+registered by ``ensure_default_pack`` (the default pack) or by
+``opencrab packs register`` never goes through that lifecycle at all -- it
 is inserted straight into ``ready`` because those registrations have no
 anchor concept to begin with (see each of those two functions' own
 docstrings). No code anywhere may treat ``status == 'ready'`` as "this
@@ -567,9 +567,9 @@ def _claim_pack_id(
     if where is not None:
         logger.warning(
             "pack_id %r has no registry row but %s has rows with this tag; the creation treats it as "
-            "taken. scripts/migrate_pack_ownership.py can register an id that the graph or the "
-            "document store has. 'opencrab packs delete --unregistered' can delete the rows from a "
-            "single SQLite file.", candidate, where,
+            "taken. 'opencrab packs register PACK_ID' keeps the rows as a pack of the local user. "
+            "'opencrab packs delete PACK_ID --unregistered' deletes them from a single SQLite file.",
+            candidate, where,
         )
         return False
     try:
@@ -770,7 +770,7 @@ def create_pack(
     from the requested ``pack_id``.
 
     For registering an ALREADY-COMPLETE pack that has no lifecycle to run
-    (the default pack, an ownership-migration row): there is no anchor to
+    (for example, the default pack): there is no anchor to
     wait for, so the row is ``ready`` from the moment it exists. A pack
     that needs to run the ``creating`` -> ``ready``/``partial`` lifecycle
     (anything with a graph anchor to land first) uses ``begin_pack_creation``

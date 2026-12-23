@@ -101,36 +101,31 @@ def assert_registry_covers_graph(sql: Any, graph: Any) -> None:
     than "detect a deployment that will hide its data". It refuses exactly
     one condition, the one the issue names: a ``pack_id`` exists on graph
     data but has no ``packs`` row, so read scoping will drop it while the
-    operator has no way to see that from the outside. Re-running
-    ``scripts/migrate_pack_ownership.py --apply`` clears this in the
-    ordinary case: its registry stage enumerates the graph's packs and
-    registers what it finds. That is what keeps the refusal message
-    actionable rather than a dead end.
+    operator has no way to see that from the outside. ``opencrab packs
+    register`` clears this in every layout, one id at a time (#1044). That is
+    what keeps the refusal message actionable rather than a dead end.
 
     WHAT THIS DOES NOT DO, and why not (two earlier designs tried and both
     were wrong):
 
     - It does not refuse when rows carry NO pack_id at all. That state is
-      un-fixable on pg, because ``migrate_pack_ownership``'s
-      graph backfill only runs for ``STORAGE_MODE=sqlite`` -- refusing on it
+      un-fixable on pg, because ``opencrab packs backfill-pack-id`` only
+      runs for ``STORAGE_MODE=sqlite`` -- refusing on it
       would brick those deployments from first boot while telling the
-      operator to run a script that cannot help them. On sqlite it is
+      operator to run a command that cannot help them. On sqlite it is
       reachable through ordinary use too: every write path that does not
       stamp a pack_id (see #148) would arm the refusal for the next
       restart.
     - It does not refuse on "registry is empty while the graph has nodes".
       That is both too weak and too strong: a registry holding a single
-      row (the migration's own ``default`` pack) with an entirely
+      row (a default pack) with an entirely
       pack-less graph slips past it, while a fresh install that writes one
       node before creating any pack trips it.
 
     The generalisation, recorded so the next attempt does not repeat it:
     "the data will be invisible" has no form that can be safely refused on
-    the pg backend. Refuse only what the migration can actually
-    repair. A trustworthy gate would need a persisted "migration applied"
-    marker, which needs its own table and coordination with ``opencrab
-    init`` -- tracked as a follow-up, and #148 removes the ongoing source
-    of pack-less rows anyway.
+    the pg backend. Refuse only what an operator command can actually
+    repair. #148 removed the ongoing source of pack-less rows.
 
     Everything else is a WARNING line, below: an empty registry alongside a
     graph store in use. It carries no counts -- a count of "rows this
@@ -177,18 +172,18 @@ def assert_registry_covers_graph(sql: Any, graph: Any) -> None:
             f"have no row in the 'packs' registry: {shown}{more}.\n"
             "Read scoping resolves against the registry, so data in those packs "
             "would be invisible to every user, including its owner.\n"
-            "Fix by running: python scripts/migrate_pack_ownership.py --apply\n"
-            "(the migration is a hard prerequisite for deploying this version -- "
-            "it is dry-run by default, so merging the code does not attribute "
-            "anything on its own)."
+            "Decide for each id. To keep its rows as a private pack of the local user, run: "
+            "opencrab packs register PACK_ID --apply\n"
+            "To delete its rows from a single SQLite file, start with the plan of: "
+            "opencrab packs delete PACK_ID --unregistered"
         )
 
     if not registered:
         logger.warning(
             "Pack registry is empty while the graph store is in use. If this "
-            "deployment has existing data, it has not been attributed yet and "
-            "will be invisible to every user -- run "
-            "'python scripts/migrate_pack_ownership.py --apply'. This is a "
+            "deployment has existing data, its rows have no pack_id and are "
+            "invisible to every user -- see the plan of "
+            "'opencrab packs backfill-pack-id'. This is a "
             "warning, not the condition this check refuses on -- see its "
             "docstring for why that state cannot be safely refused."
         )

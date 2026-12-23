@@ -145,6 +145,7 @@ def _make_stores(
     doc: bool = False,
     sql: bool = False,
     json_errors: bool = False,
+    create_doc: bool = True,
 ) -> SimpleNamespace:
     """Construct only the store backends a command actually needs.
 
@@ -153,6 +154,9 @@ def _make_stores(
     would e.g. load an embedding model for a command like
     ``export-neo4j-pack`` that never touches vectors. Callers request only
     the stores they use; unrequested attributes are ``None``.
+
+    ``create_doc=False`` opens the document store of a single SQLite file
+    without the creation of missing tables and indexes (``make_doc_store``).
     """
     from opencrab.stores._source_tables import SourceTablesMissingError
     from opencrab.stores.factory import (
@@ -169,7 +173,7 @@ def _make_stores(
     requested = (
         (graph, make_graph_store),
         (vector, make_vector_store),
-        (doc, make_doc_store),
+        (doc, make_doc_store if create_doc else partial(make_doc_store, create=False)),
         (sql, make_sql_store),
     )
     made: list[Any] = []
@@ -2606,6 +2610,46 @@ def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...],
                 store.close()
     click.echo(json.dumps(result, ensure_ascii=False, indent=2))
     if result.get("ok") is False:
+        raise SystemExit(1)
+
+
+@packs.command("register")
+@click.argument("pack_id")
+@click.option("--apply", "apply_changes", is_flag=True, help="등록한다. 없으면 계획만 낸다.")
+def packs_register(pack_id: str, apply_changes: bool) -> None:
+    """등록부에 없는 팩 id 하나를 로컬 사용자의 비공개 팩으로 등록한다(#1044). 기본은 읽기 전용 계획이다.
+
+    등록부 행만 쓴다. 내용 행은 바꾸지 않는다. 지울 내용이면 packs delete --unregistered를 쓴다.
+    """
+    from opencrab.auth import LocalPrincipalRequiredError, require_local_principal
+    from opencrab.config import get_settings
+    from opencrab.observability.error_origin import OperatorActionError
+    from opencrab.pack.register import register
+    from opencrab.versions.admin import AdminError
+
+    cfg = get_settings()
+    stores = None
+    failure: dict[str, Any] | None = None
+    try:
+        principal = require_local_principal()
+        stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, json_errors=True, create_doc=False)
+        result = register(stores, principal, pack_id, data_dir=cfg.local_data_dir, apply=apply_changes)
+    except AdminError as exc:
+        failure = exc.payload()
+    except LocalPrincipalRequiredError:
+        failure = {"error": "local_principal_required"}
+    except TimeoutError:
+        failure = {"error": "store_in_use", "detail": "another process holds write.lock; nothing was registered"}
+    except OperatorActionError:
+        raise  # 할 일을 적은 고정 문장이다. _MainGroup이 보여 준다.
+    except Exception as exc:  # noqa: BLE001 -- 예외의 문장에는 경로와 설정 값이 있다.
+        failure = {"error": "store_unavailable", "detail": type(exc).__name__}
+    finally:
+        if stores is not None:
+            for store in (stores.vector, stores.doc, stores.graph, stores.sql):
+                store.close()
+    click.echo(json.dumps(failure or result, ensure_ascii=False, indent=2))
+    if failure:
         raise SystemExit(1)
 
 

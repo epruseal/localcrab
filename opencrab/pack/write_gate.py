@@ -609,9 +609,7 @@ def endpoint_pack_conflict(graph: Any, node_id: str, pack_id: str) -> str | None
 
     Unattributed endpoints pass. Legacy nodes carry no pack_id and the seed
     scripts still create them; a rule that rejected those would refuse edges
-    over data this repo has not finished migrating (the ``default`` pack in
-    scripts/migrate_pack_ownership.py exists precisely because such rows are
-    still around).
+    over data that has no pack yet.
     """
     if graph is None or not getattr(graph, "available", False):
         return None
