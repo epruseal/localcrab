@@ -3044,7 +3044,8 @@ def _require_bound_principal():
 
 
 def _safe_summary_token(value: str) -> str:
-    """Return a bounded token that cannot add a log line."""
+    """Return a bounded token that cannot add a log line and that every output can encode."""
+    value = value.encode("utf-8", errors="replace").decode()
     return re.sub(r"[\x00-\x1f\x7f\x85  ]", "?", value)[:80]
 
 
@@ -3065,6 +3066,19 @@ def _print_node_skip_reasons(pack_name: str, reasons: Counter) -> None:
         f"    [{_safe_summary_token(pack_name)}] node grammar skip reasons ({len(reasons)} kinds): {summary}",
         flush=True,
     )
+
+
+def _print_changed_types(pack_name: str, changed: Counter) -> None:
+    """유형을 바꿔 저장하려 한 노드를 원래 유형마다 센다(#1088)."""
+    if not changed:
+        return
+    shown = changed.most_common(40)
+    summary = "; ".join(
+        f"{_safe_summary_token(old)} -> {_safe_summary_token(new)} x{count}" for (old, new), count in shown)
+    if len(changed) > len(shown):
+        summary += f"; other-kinds={len(changed) - len(shown)} " \
+                   f"other-items={sum(changed.values()) - sum(count for _, count in shown)}"
+    print(f"    [{_safe_summary_token(pack_name)}] node types changed ({sum(changed.values())}): {summary}", flush=True)
 
 
 class _SkippedNode(tuple):
@@ -3120,12 +3134,15 @@ def load_nodes(
     require_live_data("load_nodes")
     ok = skip = err = 0
     grammar_reasons: Counter = Counter()
+    changed_types: Counter = Counter()
 
     started = _start_incarnation(builder, _require_bound_principal(), pack_name)
     check_data_dir(builder._sql, builder._graph, builder._docs, builder._vec)
     for row in _iter_input(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
         space, node_type, node_id, props = transform_node(pack_name, row)
         id_map[node_id] = (space, node_type)
+        if (given := row.get("node_type", "Concept")) != node_type:
+            changed_types[str(given), node_type] += 1
 
         try:
             res = builder.add_node(space, node_type, node_id, properties=props,
@@ -3160,6 +3177,7 @@ def load_nodes(
             print(f"    …노드 {done} (ok={ok} skip={skip} err={err})", flush=True)
 
     _print_node_skip_reasons(pack_name, grammar_reasons)
+    _print_changed_types(pack_name, changed_types)
     return ok, skip, err
 
 
@@ -3596,6 +3614,7 @@ def load_nodes_incremental(
     require_live_data("load_nodes_incremental")
     n_new = n_chg = n_same = skip = ingest_err = cleanup_err = 0
     grammar_reasons: Counter = Counter()
+    changed_types: Counter = Counter()
     n_doc_recovered = 0
     vec_unrecovered = 0  # #377: 판정 시점에 벡터 존재를 확인 못 한 same-후보 입력 행 수
     bypack_ids: set[str] = set()
@@ -3718,6 +3737,8 @@ def load_nodes_incremental(
             continue
         id_map[node_id] = (space, node_type)
         bypack_ids.add(node_id)  # add 성공 여부와 무관하게 항상(엣지 endpoint·삭제 대조용)
+        if (given := row.get("node_type", "Concept")) != node_type:
+            changed_types[str(given), node_type] += 1
         file_types[node_id] = node_type  # same-continue 앞 — same 판정 노드도 스윕 대상에 든다
 
         live = live_nodes.get(node_id)
@@ -4029,6 +4050,7 @@ def load_nodes_incremental(
                 log.warning("구 타입 행 스윕 삭제(%s) %s(%s)", pack_name, node_id, stale_type)
 
     _print_node_skip_reasons(pack_name, grammar_reasons)
+    _print_changed_types(pack_name, changed_types)
     err = ingest_err + cleanup_err
     return NodeIncrementalResult(
         (n_new, n_chg, n_same, skip, err, bypack_ids, vec_unrecovered),

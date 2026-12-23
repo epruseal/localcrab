@@ -7,6 +7,7 @@ uid 는 팩 슬러그를 네임스페이스로 써서 팩 간 노드 id 충돌�
 집합·표를 재선언하지 않는다 — 재선언이 두 번의 실사고를 만든 원인이다.
 """
 
+import copy
 import json
 import os
 import uuid
@@ -14,8 +15,9 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
+from opencrab.common import provenance as _provenance
 from opencrab.pack.jsonl_io import write_jsonl_sharded
-from opencrab.pack.normalize import fill_kind, resolve_edge
+from opencrab.pack.normalize import fill_kind, resolve_edge, resolve_node_space_type
 from opencrab.pack.schema import (
     ALL_SPACES,
     ALLOWED,
@@ -24,6 +26,7 @@ from opencrab.pack.schema import (
     NODE_TYPE_OVERRIDE,
     RESERVED_NODE_KEYS,
     TRACE_SRC,
+    PackSchemaError,
     validate_node_props,
 )
 
@@ -158,24 +161,33 @@ class Pack:
                            'source_id': src, 'target_id': tgt, 'label': rel,
                            'created_at': self.now, 'properties': p})
 
-    def ev(self, eid, doc_id, label, text, extra=None, ntype='TextEvidence', node_props=None):
+    def ev(self, eid, doc_id, label, text, extra=None, ntype='TextEvidence', node_props=None, *, provenance=None):
         """evidence 노드 + 청크 + contains 엣지를 함께 생성한다.
         extra: 청크(chunks.jsonl) metadata에만 병합되는 부가정보(예: evidence_index 옆 필드).
         node_props: evidence 노드(nodes.jsonl) properties에만 펼쳐지는 부가정보(예: mst, article).
         두 값은 서로 독립이며 자동으로 복사되지 않는다 — 노드와 청크 양쪽에 싣고 싶으면 호출자가
         같은 dict(또는 각각 dict)를 extra와 node_props 양쪽에 명시적으로 넘겨야 한다.
         node_props 생략 시(기본값 None) 노드 생성 동작은 이전과 동일하다.
+        provenance: 이 글이 어느 원본의 어디에서 왔는지(#1092). 청크와 노드 양쪽에 같은 값을 적는다.
+        모양은 docs/pack-contract-layer.md의 "출처 필드" 절에 있다. 모양이 틀리면 PackSchemaError다.
+        원본에서의 글자 자리는 provenance의 location에 적는다. 청크 자신의 길이는 적지 않는다.
         주의: eid가 이미 등록돼 있으면 아무것도 만들지 않고 그 id만 반환한다.
         이때 extra와 node_props는 조용히 무시되며 반환값으로는 구분할 수 없다.
         같은 eid에 뒤늦게 속성을 덧붙이려는 용도로 재호출하지 마라."""
         if eid in self._nid:
             return eid
+        origin = {}
+        if provenance is not None:
+            wrong = _provenance.problems(provenance)
+            if wrong:
+                raise PackSchemaError(f"ev({eid!r}) provenance: {'; '.join(wrong)}")
+            origin = {_provenance.KEY: copy.deepcopy(provenance)}   # 호출자가 같은 객체를 고쳐 다시 넘긴다.
         self._evidx[doc_id] = self._evidx.get(doc_id, 0) + 1
-        self.node(eid, label, ntype, 'evidence', node_props)
+        self.node(eid, label, ntype, 'evidence', {**(node_props or {}), **origin})
         self._ev_of.setdefault(doc_id, []).append(eid)
         self.edge(doc_id, eid, 'contains')
-        meta = {'evidence_index': self._evidx[doc_id], 'char_start': 0,
-                'char_end': len(text), 'source_package_title': self.title, **(extra or {})}
+        meta = {'evidence_index': self._evidx[doc_id], 'source_package_title': self.title,
+                **(extra or {}), **origin}
         self.chunks.append({'id': eid, 'document_id': doc_id, 'workspace_id': self.slug,
                             'text': text.strip(), 'source': doc_id, 'source_type': self.source_type,
                             'created_at': self.now, 'metadata': meta})
@@ -315,8 +327,8 @@ class Pack:
         hazard = Counter()
         for n in self.nodes:
             nt = n.get('node_type')
-            if nt in _NTO and _NTO[nt][0] != n['space']:
-                hazard[(n['space'], nt, _NTO[nt][0])] += 1
+            if nt in _NTO and (moved := resolve_node_space_type(n['space'], nt)[0]) != n['space']:
+                hazard[(n['space'], nt, moved)] += 1
         if hazard:
             total = sum(hazard.values())
             msg = (f'로더 node_type remap 함정 {total}건 — 선언 space와 로더 remap 후 space가 달라 '

@@ -12,6 +12,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+from opencrab.common import provenance
 from opencrab.common.json_transport import serialize_tool_result
 from opencrab.services import result_caps
 from opencrab.services.result_caps import _SOURCE_LOCATOR_VERSION
@@ -389,6 +390,7 @@ def ontology_query(
                 use_fts=use_fts,
                 pack_ids=selection.effective_pack_ids,
                 full_scope=scope,
+                canonical_ids=include_canonical_ids,
                 **vkw,
             )
             results = outcome.results[offset:limit]
@@ -798,4 +800,8 @@ def ontology_get_source_range(
     response = source_range_from_record(record, locator, scope, offset_bytes, length_bytes)
     if "error" in response:
         return response
+    # #1092: the same shape as ``metadata.provenance`` of a query result.
+    origin = provenance.read(record["metadata"], locator["pack_id"], locator["source_id"])
+    if origin and "error" not in _range_response({**response, provenance.KEY: origin}):
+        response[provenance.KEY] = origin  # An origin larger than the budget must not stop the read of the text.
     return _range_response(response)

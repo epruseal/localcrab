@@ -234,15 +234,31 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 
 `ontology_add_edge`, `pack_ingest`, `harness_promotion_apply`는 엣지에 적은 공간이 끝점 노드의 실제 공간과 다르면 저장하지 않고 실제 공간을 알린다.
 
+## 스키마 팩 (#1088)
+
+`schema_pack_install`로 설치한 팩의 노드 유형은 팩이 선언한 공간에서 문법의 유형처럼 쓴다. 설치한 유형이 있을 때만 `ontology_manifest`에
+`installed_types`(유형마다 공간, 팩, 필수 속성)가 나온다. 도구 설명과 `opencrab extract`의 프롬프트에는 문법의 유형만 있다. 설치와 제거는 떠 있는 다른 프로세스에도 바로 적용된다.
+
+| 결과의 자리 | 뜻 |
+|---|---|
+| 설치의 `created`, `updated`, `unchanged` | 새로 쓴 유형, 새 내용으로 고친 유형, 그대로인 유형 |
+| 설치의 `kept` | 손댔거나 이 팩이 쓰지 않은 파일이라 두었다. 유형마다 `path`와 새 내용과의 `diff`가 있다. 읽거나 쓰지 못한 파일은 `diff` 대신 `reason`이 있고, 다른 유형은 그대로 처리한다. 새 내용을 받으려면 그 파일 하나를 지우고 다시 설치한다 |
+| 제거의 `removed`, `kept` | 지운 유형, 두었던 유형과 그 `path`와 `reason`. `force=true`면 손댄 파일도 지운다. 다른 팩의 이름이 적힌 파일은 늘 둔다 |
+| 제거의 `error`와 `nodes` | 그 유형으로 저장된 노드가 있어 아무것도 지우지 않았다. `force=true`면 지운다. 남은 노드는 읽을 수 있고 고칠 수 없다 |
+
 ## ontology_query 결과의 글과 팩 범위 (#1068)
 
 - 노드 결과의 `text`는 본문 속성, 그 뒤에 나머지 속성의 `이름: 값`이다. 함께 맞은 원문은 맨 앞에 저장된 그대로 나온다. 색인용 글과 노드 id
   조각은 나오지 않는다.
+- 값 전체가 지문(16진수 32자 이상, 앞에 `sha256:` 같은 이름이 있어도 같다)인 속성과, `canonical`에 있는 `document_id`는 `text`에 붙이지
+  않는다(#1116). 보일 것이 그것뿐인 노드에서는 붙인다. 값은 `ontology_get_node`에 있다.
 - 노드의 글이 잘렸고 그 노드를 읽을 수 있으면 `truncation.full_text_tool`이 `ontology_get_node`다. 결과의 `node_id`를 넘기면 지금 저장된
   속성을 자르지 않고 준다. 원문이 잘렸고 증명이 있으면 `ontology_get_source_range`와 `source_locator`다. 둘 다 아니면
   `full_text_unavailable`이다.
 - 아무것도 팩을 고르지 않은 질의의 `pack_filter`는 `pack_ids: null`, `pack_count`, `scope: "all_readable"`이다. 목록은
   `content_pack_list`가 준다.
+- 글이 어느 원본의 어디에서 왔는지는 결과의 `metadata.provenance`에 있다. `ontology_get_source_range`는 `provenance`로 준다. 팩이
+  적지 않았으면 키가 없다(#1092, [출처 필드](pack-contract-layer.md#출처-필드-1092)).
 - 읽기 도구의 응답에는 소유자의 id가 없다. `ontology_get_node`는 속성을 `properties` 하나로 준다.
 
 규칙의 전체는 [ARCHITECTURE 11절](ARCHITECTURE.md#11-질의-응답-크기-처리-511)에 있다.

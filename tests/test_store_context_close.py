@@ -16,6 +16,7 @@ class TestCliStores:
         from opencrab import cli as cli_mod
         from opencrab.config import Settings
         from opencrab.stores import factory as factory_mod
+        from tests._data_folder import add_empty_content_files
 
         closed: list[str] = []
 
@@ -29,6 +30,7 @@ class TestCliStores:
             "make_vector_store",
             lambda cfg: (_ for _ in ()).throw(RuntimeError("vector boom")),
         )
+        add_empty_content_files(tmp_path)
         cfg = Settings(LOCAL_DATA_DIR=str(tmp_path))
         with pytest.raises(RuntimeError, match="vector boom"):
             cli_mod._make_stores(cfg, graph=True, vector=True)

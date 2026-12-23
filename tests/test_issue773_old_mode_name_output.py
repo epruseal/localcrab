@@ -13,7 +13,12 @@ import sys
 
 import pytest
 
-_CLI = [sys.executable, "-c", "from opencrab.cli import main; main()"]
+# 질의는 임베딩을 부른다. conftest의 mock_embedding은 하위 프로세스에 닿지 않으므로 같은 가짜를 여기서 넣는다(#698).
+_CLI = [sys.executable, "-c", (
+    "from opencrab.stores import factory; from tests._vec_helpers import MockEF; "
+    "factory._make_kure_embedding_function = lambda settings: MockEF(settings.embed_dim); "
+    "from opencrab.cli import main; main()"
+)]
 _WARNING = "STORAGE_MODE=local is the old name"
 
 
@@ -27,9 +32,6 @@ def run(tmp_path):
         "PYTHONPATH": root,
         "LOCAL_DATA_DIR": str(tmp_path / "data"),
         "COLUMNS": "300",
-        # 임베딩 서버도 내려받기도 없이 돈다. 빈 저장소의 질의는 결과 없이 끝난다.
-        "OPENAI_API_BASE": "http://127.0.0.1:1/v1",
-        "LOCAL_GGUF_PATH": str(tmp_path / "absent.gguf"),
     }
 
     def _run(mode: str, *args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:

@@ -639,7 +639,7 @@ def test_t11_g10_single_mode_still_reaches_write_lock(tmp_path, monkeypatch, _re
 
 def test_t11_g1_unreadable_directory_fails_closed_and_missing_passes(tmp_path, monkeypatch):
     """T11-G1: lstat이 PermissionError를 내면 거부한다. FileNotFoundError와 NotADirectoryError는 없음으로 본다."""
-    from opencrab.stores._single_file import reject_single_root
+    from opencrab.stores._single_file import UnreadableFolderError, reject_single_root
 
     plain = tmp_path / "plain"
     plain.mkdir()
@@ -655,7 +655,7 @@ def test_t11_g1_unreadable_directory_fails_closed_and_missing_passes(tmp_path, m
         return real(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "lstat", denied)
-    with pytest.raises(RuntimeError, match=re.escape(_msg())):
+    with pytest.raises(UnreadableFolderError, match="cannot be inspected"):
         reject_single_root(str(plain))
 
 

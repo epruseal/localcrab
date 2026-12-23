@@ -876,6 +876,14 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 
 재현: `pytest tests/test_load_receipts.py -q`.
 
+#### 유형을 바꾼 노드 (#1088)
+
+그 공간의 유형이 아닌 노드는 그 공간의 기본 유형으로 저장한다. 설치한 스키마 팩의 유형은 팩이 선언한 공간에서 그대로 둔다. 설치한 이름이 `NODE_TYPE_OVERRIDE`에 있어도 같다. 유형을 바꾼 노드가 있으면 요약에 `node types changed (3): Contract -> Document x3`처럼 나온다. 유형은 40가지까지 적고 나머지는 합계로 적는다. 건너뛴 노드도 센다. 원래 유형은 노드의 `original_type`에 남는다.
+
+스키마 팩을 설치한 뒤 같은 원본을 증분 적재하면 기본 유형이던 노드가 원래 유형이 된다. 전량 적재는 저장된 노드의 유형을 바꾸지 못한다. 스키마의 필수 속성이 없는 노드는 건너뛰고 옛 노드가 남는다. 개정본이나 다른 팩의 엣지가 가리키는 노드도 유형이 바뀌지 않고 `err`이며, 이유는 로그에 남는다. 다른 노드는 그대로 처리한다.
+
+재현: `pytest tests/test_schema_packs_1088.py -q`.
+
 #### 그대로인 엣지는 다시 쓰지 않는다 (#1078, #946)
 
 `load_edges`는 입력을 `EDGE_BATCH`행씩 모아, `add_edge`와 같은 쓰기 단위 하나에서 그 키의 엣지와 끝점 노드를 읽는다. `add_edge`가 "같은 엣지가 이미 있다"로 끝낼 행은 보내지 않고 `ok`로 센다. 하나라도 다르거나 확인하지 못한 행은 `add_edge`로 보낸다. 판정은 `OntologyBuilder.unchanged_edges()`가 한다.
@@ -911,8 +919,8 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 | 하나이고 공간이 있다 | 관계없다 | 저장된 공간을 쓴다 |
 | 없다 | 있다 | `id_map`의 값으로 저장을 시도한다. 빌더가 없는 끝점을 거부한다 |
 | 없다 | 없다 | `skip`. 사유는 `endpoint 미존재`다 |
-| 하나이고 공간이 비었으며 유형이 문법에 있다 | 없거나, 문법에 없는 공간이거나, 유형의 공간과 같다 | 유형의 공간을 쓴다(#1103) |
-| 하나이고 공간이 비었으며 유형이 문법에 있다 | 문법에 있고 유형의 공간과 다르다 | `EdgeEndpointUnresolvedError`로 끝난다. 어느 쪽이 맞는지 알 수 없다(#1103) |
+| 하나이고 공간이 비었으며 유형이 문법이나 설치한 스키마 팩에 있다 | 없거나, 문법에 없는 공간이거나, 유형의 공간과 같다 | 유형의 공간을 쓴다(#1103) |
+| 하나이고 공간이 비었으며 유형이 문법이나 설치한 스키마 팩에 있다 | 문법에 있고 유형의 공간과 다르다 | `EdgeEndpointUnresolvedError`로 끝난다. 어느 쪽이 맞는지 알 수 없다(#1103) |
 | 유형으로도 공간을 모르거나 행이 여럿이다 | 문법에 있는 공간이다 | `id_map`의 값을 쓴다 |
 | 유형으로도 공간을 모르거나 행이 여럿이다 | 없거나 문법에 없는 공간이다 | `EdgeEndpointUnresolvedError`로 끝난다 |
 
@@ -1097,6 +1105,7 @@ MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 
 opencrab packs audit PACK_ID              # 팩 하나
 opencrab packs audit --all                # 전체. 팩별 결함 수와 소유 팩이 없는 행도 낸다
 opencrab packs audit --all --json-values  # 저장된 JSON이 표준 JSON인지도 본다. 속성 본문을 모두 읽는다
+opencrab packs audit PACK_ID --provenance # 출처 필드가 채워진 수도 센다. 판정하지 않는다
 opencrab packs audit --all --file <백업 세트>/single.db
 ```
 
@@ -1157,6 +1166,44 @@ opencrab packs audit --all --file <백업 세트>/single.db
 
 시험: `pytest tests/test_pack_audit.py -q`. 검사마다 양성 대조군이 있다.
 
+## 출처 필드 (#1092)
+
+글이 어느 원본의 어디에서 왔는지는 `provenance` 객체 하나에 적는다. 청크는 `metadata.provenance`, 근거 노드는 `properties.provenance`다. 교환 파일의 최상위 키는 늘리지 않는다. 모양과 읽기 규칙의 정본은 `opencrab/common/provenance.py`다.
+
+```json
+{"source_ref": "https://example.org/manual.pdf",
+ "location": {"page": 12, "section": "3.2 설치", "char_start": 480, "char_end": 612},
+ "retrieved_at": "2026-12-01T09:00:00Z",
+ "extracted_by": {"name": "example-ocr", "version": "1.4"},
+ "source_version": {"id": "2판", "modified_at": "2026-11-20", "sha256": "..."}}
+```
+
+- 다섯 필드는 모두 선택이다. 뜻과 표준 용어는 `opencrab manifest --space evidence`가 보여 준다.
+- `location`은 정한 네 이름 밖의 것도 받는다. 법령의 조와 항, 표의 칸처럼 분야마다 다른 위치를 이름 그대로 적는다. `char_start`와 `char_end`는 원본의 글에서 센 유니코드 글자 자리이고 끝은 들지 않는다.
+- `Pack.ev(..., provenance=...)`가 청크와 근거 노드에 같은 값을 적는다. 모양이 틀리면 `PackSchemaError`다. `metadata`의 `char_start: 0`과 `char_end`(청크 자신의 길이)는 더 적지 않는다. 그래서 새 함수로 다시 만든 팩은 다음 증분 적재에서 청크의 속성이 한 번 다시 쓰인다. 본문이 같으면 다시 임베딩하지 않는다.
+- 적재기는 객체인 `provenance`를 그대로 저장한다. 다른 중첩 값은 전처럼 문자열이 된다. 출처가 없는 행의 저장 결과는 바뀌지 않는다.
+- 객체가 아닌 `provenance`(글이나 수)는 이 자리가 생기기 전에 다른 뜻으로 쓴 속성이다. 저장, 색인, 비교는 전과 같고 출처로 읽지 않는다. 검색 결과의 `metadata`에는 나오지 않는다. 노드의 것은 결과의 `text`와 `ontology_get_node`에 있다.
+- 검색 결과의 `metadata.provenance`와 `ontology_get_source_range`의 `provenance`는 원문 행과 `evidence` 공간의 노드에서, 저장된 객체에 없는 `source_ref`와 `location`을 옛 이름(`source_url`, `url`, `article`, `locator` 등)으로 채워 준다. 이름만 보고 값을 해석하지 않는다. `ontology_get_node`와 내보내기는 저장된 속성만 준다.
+- 검색 결과의 출처는 결과의 `text`에 보이는 원문 행의 것이다. 원문 행이 여럿이면 모든 행에서 값이 같은 필드만 준다. 그 행들에 출처가 하나도 없으면 함께 맞은 노드의 것을 준다. 상한 뒤로 잘려 보이지 않는 글의 행은 세지 않는다. 출처는 글자 상한으로 자르지 않는다. 응답 전체의 예산은 그대로다. 벡터 행의 값이 저장된 원문 행과 다르면 저장된 원문 행의 것을 준다. `ontology_get_source_range`는 출처가 응답 예산을 넘기면 출처를 빼고 글을 준다.
+- 팩 이름, 그 행의 id, 행의 `node_id`와 같은 값은 주소로 읽지 않는다. `source`에 적힌 LocalCrab 쓰기 도구의 이름(`pack_create`, `pack_ingest`, `obsidian`)도 같다.
+- 단건 원문 쓰기는 `metadata.provenance`를 함께 만드는 `TextUnit` 노드에도 적는다.
+- 색인용 글과 순위 계산에는 넣지 않는다.
+- 이름이 비슷한 다른 것: 판본의 `source_key`는 출처 기관이나 자료의 열쇠이고, `truncation.source_locator`는 저장된 원문 행을 가리킨다. `metadata.source`는 팩 이름이다.
+
+채워진 비율은 적재 전에는 `gates.score.grade_pack`의 `provenance`로, 적재한 뒤에는 `opencrab packs audit PACK_ID --provenance`로 본다. 필드마다 `stored`는 정한 자리에 적힌 수, `old_names`는 옛 이름에서 채운 수다. `invalid`는 객체의 모양이 틀린 행의 수다. 객체가 아닌 값은 세지 않는다. 둘 다 점수나 판정을 바꾸지 않는다.
+
+한계:
+
+- 주소를 문서 노드에만 적은 팩은 청크의 결과에 주소가 나오지 않는다.
+- 이름만 보므로 `source_id`에 내부 id를 적은 팩은 그 id가 `source_ref`로 나온다.
+- 포크와 팩 이동은 `source_doc`처럼 주소를 적는 이름의 값이 옛 팩 이름이면 새 이름으로 바꾼다. 이동은 행의 id를 바꾸지 않으므로 행을 가리킬 수 있는 `source_id`와 열쇠인 `source_key`, `sourceKey`는 그대로 둔다. 그 값이 옛 팩 이름이면 이동 뒤에 `source_ref`로 나올 수 있다. 이 규칙이 생기기 전에 포크하거나 옮긴 팩은 고치지 않으므로, 옛 팩 이름이 `source_ref`로 나올 수 있다.
+- 증분 비교는 `1`과 `true`를 같은 값으로 본다.
+- 같은 id의 원문이 없는 노드는 출처만 바뀌어도 다음 증분 적재에서 다시 임베딩한다. 다른 속성만 바뀐 때와 같다.
+- REST의 키워드 대체 결과는 저장된 노드를 그대로 싣고, 그 안의 긴 글자열은 글자 상한으로 잘린다.
+- 이 필드가 생기기 전에 `provenance` 객체를 단건으로 쓴 노드는 다음에 쓸 때까지 색인용 글에 그 값이 남는다.
+
+시험: `pytest tests/test_issue1092_provenance.py -q`.
+
 ## 호출자가 반드시 아는 계약 — `gates/score.py`
 
 ### 청크 본문은 evidence와 claim 및 policy 노드에 붙인다
@@ -1167,6 +1214,7 @@ claim과 policy 노드도 같은 id의 본문 청크를 가질 수 있다.
 이 청크는 metadata의 `space`가 노드 공간과 같아야 한다.
 노드 타입의 실제 적재 공간도 같아야 하며 검색용 `metadata.node_id`가 다른 앵커를 가리키면 안 된다.
 같은 id의 노드 행은 타입과 중첩 키 순서를 보존한 JSON 표현이 같을 때만 반복으로 허용한다.
+그렇지 않은 id에 청크가 있으면 청크의 수와 관계없이 id마다 한 번 위반으로 센다.
 판정은 같은 id의 노드 행 전부를 보므로 행 순서는 결과를 바꾸지 않는다.
 잘못된 행과 참조는 예외가 아니라 위반으로 보고한다. 두 게이트의 기본 경로는 다음을 위반으로 센다.
 
@@ -1176,10 +1224,12 @@ claim과 policy 노드도 같은 id의 본문 청크를 가질 수 있다.
   추적성은 연결 판정(분자)만 문자열 id를 요구하므로 id가 잘못된 추적 노드는 연결되지 않은 노드로 센다.
   기대 소스 수에서 id가 없거나 null이거나 해시할 수 없는 resource 행은 한 행씩 센다(`count_distinct_ids`).
   base는 null id를 하나로 셌고 id가 없는 행에서 예외를 냈다.
+- `space`가 비어 있지 않은 문자열이 아닌 노드 행. 그 뒤의 판정과 집계는 이 행의 `space`를 빈 문자열로 본다.
 - 엣지 `source_id`와 `target_id`의 값이 문자열 노드 id가 아닌 경우. JSON `true`와 `1`은 같은 id로 보지 않는다.
 - 적재기가 처리하지 못하는 `node_type`(목록처럼 해시할 수 없는 값). 적재기처럼 null과 정수 같은 미등록 값은 공간 기본 타입으로 보고 위반으로 세지 않는다.
+  id가 잘못된 행의 타입도 센다.
 
-`gates.dangling`은 잘못된 엣지 행과 참조를 dangling으로 센다. 잘못된 노드 id는 `ev_lt_ok` 모드에서도 위반이다.
+`gates.dangling`은 잘못된 엣지 행과 참조를 dangling으로 센다. 잘못된 노드 id와 `space`는 `ev_lt_ok` 모드에서도 위반이다.
 `gates.dangling`의 반환 수치와 개수 판정은 잘못된 행을 빼지 않고 센다. 두 필드의 집계 단위는 다르다.
 
 - `evidence`와 개수 판정은 id와 관계없이 `space`가 `evidence`인 객체 행마다 센다. base와 같다.
@@ -1190,7 +1240,6 @@ claim과 policy 노드도 같은 id의 본문 청크를 가질 수 있다.
 `gates.score`는 숫자가 아닌 `evidence_index`가 섞이면 불연속으로 센다. 목록 같은 문자열 아닌 `source`는 없는 값으로 본다.
 엣지 참조 키가 없을 때의 처리는 종전과 같다. `gates.dangling`은 추측 키(`source`/`target`)만 있는 엣지에서 `KeyError`를 낸다.
 `gates.score`는 `from_id`/`to_id`를 정본 키로 복원하고, 두 형식의 키가 모두 없으면 `KeyError`를 낸다.
-노드 `space`가 없거나 해시할 수 없는 값인 팩은 이 계약 밖이며 `gates.score`는 종전처럼 예외를 낸다.
 
 evidence 노드 쪽 판정은 `gates.dangling` 기본 경로만 한다. 종전 개수 등식이 맡던 판정이기 때문이다.
 evidence 노드는 같은 id의 청크를 가져야 하고, 같은 id의 evidence 행은 내용이 같아도 한 줄만 허용한다.

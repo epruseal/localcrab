@@ -1462,3 +1462,84 @@ class TestBindingCounterexamples716:
         nodes = [_n("r", "resource"), _n("c")]
         assert chunk_binding_violations(nodes, [_chunk("c", 1, "claim", node_id="ghost")]) == [
             "chunk space 허용 밖 c"]
+
+
+class TestDefectsNeverRaiseTheScore735:
+    """같은 id의 노드 행이 부딪히는 것은 노드의 결함 하나다. 청크가 여럿이어도 한 번 센다."""
+
+    @pytest.mark.parametrize("bad_type", [False, True])
+    @pytest.mark.parametrize("chunks", [1, 2, 3])
+    def test_a_broken_id_does_not_raise_the_total(self, tmp_path, chunks, bad_type):
+        rows = [_chunk("rule", index + 1, "claim") for index in range(chunks)]
+        totals = []
+        for ident in ("rule", None):
+            concept = {**_n("rule", "concept"), "id": ident}
+            if bad_type:
+                concept["node_type"] = []
+            nodes = [_n("r", "resource"), _n("rule", "claim"), concept]
+            result = grade_pack(_pack(tmp_path / str(ident), nodes, [], rows))
+            assert result["sections"]["integrity"] == 15 - 3 * (1 + (chunks > 1) + bad_type)
+            totals.append(result["total"])
+        assert totals[1] <= totals[0]
+
+    def test_the_conflict_is_reported_once(self):
+        nodes = [_n("r", "resource"), _n("rule", "claim"), _n("rule", "concept")]
+        got = chunk_binding_violations(nodes, [_chunk("rule", index, "claim") for index in (1, 2, 3)])
+        assert got == ["chunk id 중복 rule", "chunk node id 충돌 rule"]
+
+
+MISSING = object()
+BAD_SPACES = [MISSING, None, [], ["claim"], {"a": 1}, 7, True, ""]
+
+
+class TestBadSpaceIsAViolation736:
+    @pytest.mark.parametrize("space", BAD_SPACES, ids=["missing", *map(repr, BAD_SPACES[1:])])
+    def test_a_bad_space_is_a_violation_not_an_exception(self, tmp_path, space):
+        nodes, edges, chunks = _reference_case("none")
+        good = grade_pack(_pack(tmp_path / "good", nodes, edges, chunks))
+        bad_row = {**_n("odd"), "space": space}
+        if space is MISSING:
+            bad_row.pop("space")
+        bad = grade_pack(_pack(tmp_path / "bad", [*nodes, bad_row], edges, chunks))
+        assert any("위반 1건: ['node space 문자열 아님 또는 누락 odd']" in gap for gap in bad["gaps"]), bad["gaps"]
+        assert bad["sections"] == good["sections"] | {"integrity": 12}
+        assert bad["counts"]["nodes"] == good["counts"]["nodes"] + 1
+
+
+def test_a_valid_pack_keeps_its_report_to_the_byte(tmp_path):
+    nodes = _base(lever=2)
+    edges = [_ge(f"e{i}", f"{sp}{i}", f"evidence{i}") for sp in ("claim", "policy", "outcome") for i in range(4)]
+    chunks = [{"id": f"evidence{i}", "document_id": "resource0", "source": "s", "text": "t",
+               "metadata": {"evidence_index": i + 1}} for i in range(4)]
+    result = grade_pack(_pack(tmp_path, nodes, edges, chunks))
+    assert "\n".join(result.pop("report")) == GOLDEN_REPORT
+    assert result == GOLDEN_RESULT
+
+
+GOLDEN_REPORT = """1. 9-space 커버리지     : 22/25   ({'subject': 4, 'community': 4, 'policy': 4, 'claim': 4, 'concept': 4, 'resource': 4, 'evidence': 4, 'lever': 2, 'outcome': 4})
+2. 공간 균형            : 10/10   (최다 비-evidence space 'subject' 13%)
+3. 소스 커버리지        : 5/20   (청크 보유 소스 1/4)
+4. 근거 추적성          : 19/20   (12/14 = 86%)
+5. 참조 무결성          : 15/15   (위반 0건)
+6. 규모/풍부도          : 1/10   (nodes=34 edges=12 chunks=4)
+────────────────────────────────────────────────────
+   node_type: {'Concept': 34}
+
+[갭 목록]
+  - [space] 'lever' 노드 2개(<3)
+  - [source] 청크 보유 소스 1/4
+  - [trace] 추적성 86%(<90%) 미연결 예: ['lever0', 'lever1']
+  - [scale] nodes=34(<250)
+  - [scale] edges=12(<300)
+  - [scale] chunks=4(<120)
+
+===================================================="""
+GOLDEN_RESULT = {'total': 72,
+ 'sections': {'space': 22, 'balance': 10, 'source': 5, 'trace': 19, 'integrity': 15, 'scale': 1},
+ 'gaps': ["[space] 'lever' 노드 2개(<3)",
+          '[source] 청크 보유 소스 1/4',
+          "[trace] 추적성 86%(<90%) 미연결 예: ['lever0', 'lever1']",
+          '[scale] nodes=34(<250)',
+          '[scale] edges=12(<300)',
+          '[scale] chunks=4(<120)'],
+ 'counts': {'nodes': 34, 'edges': 12, 'chunks': 4}}

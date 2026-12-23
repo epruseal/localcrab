@@ -21,6 +21,7 @@ import logging
 from collections import Counter, defaultdict
 from typing import Any
 
+from opencrab.common.provenance import without_object
 from opencrab.observability.search_trace import observed
 from opencrab.ontology.bm25 import add_up, name_slots
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_CUES
@@ -59,6 +60,8 @@ def _item_text(item: dict[str, Any]) -> str:
     # cue and shift ranking — a provenance field must not change scores.
     if "edge_endpoints" in graph_context:
         graph_context = {k: v for k, v in graph_context.items() if k != "edge_endpoints"}
+    # The same holds for the origin of the text (#1092).
+    metadata = without_object(metadata)
     try:
         parts.append(str(metadata))
         parts.append(str(graph_context))

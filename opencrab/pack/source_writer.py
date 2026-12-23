@@ -42,6 +42,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any, Literal
 
+from opencrab.common import provenance
 from opencrab.common.graph_identity import (
     GraphSchemaMigrationRequired,
     GraphWriteUnavailable,
@@ -225,6 +226,8 @@ def _source_node_props(text: str, meta: Mapping[str, Any], pack_id: str) -> dict
     for key in ("title", "source"):
         if meta.get(key):
             node_props[key] = meta[key]
+    if origin := provenance.stored(meta):
+        node_props[provenance.KEY] = origin
     return node_props
 
 

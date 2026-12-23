@@ -704,6 +704,16 @@ class _SnapshotPins:
         return len(self._open)
 
 
+def _data_folder(data_dir: str | Path) -> Path:
+    """The one folder that the copy and the lock both use. A path that can mean two folders is refused (#702)."""
+    from opencrab.config import resolve_data_folder
+
+    try:
+        return Path(resolve_data_folder(data_dir))
+    except ValueError as exc:
+        raise BackupError(str(exc)) from exc
+
+
 def _tree_bytes(path: Path) -> int:
     """Sum of regular file sizes under ``path``; links are not followed."""
     if path.is_file():
@@ -1425,7 +1435,7 @@ def backup_data_dir(
     from opencrab.locking import write_lock
     from opencrab.stores._single_file import reject_single_root
 
-    data_dir = Path(data_dir)
+    data_dir = _data_folder(data_dir)
     # The implicit destination is the data directory's REAL path: a data
     # root that is itself a symlink is a normal layout, and the symlink
     # refusal below is for a destination the operator pointed at explicitly.
@@ -1714,7 +1724,7 @@ def backup_single_root(
     from opencrab.stores._single_file import reject_single_root_under
     from opencrab.stores.factory import hold_single_file
 
-    data_dir = Path(data_dir)
+    data_dir = _data_folder(data_dir)
     say = _guard_callback(on_event or (lambda _msg: None))
     timeout = _resolve_timeout(lock_timeout)
     final: Path | None = None

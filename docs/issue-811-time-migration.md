@@ -472,7 +472,7 @@ v1의 digest는 판본 표만 넣어 개정본 노드 속성의 변화를 놓쳤
 - `never_effective` 판본은 검색 대조 대신 아래로 확인한다. 어느 좌표에서도 검색 후보가 아니고(#810 계약 5.2절), 시점 조회가 `ended`(사유 `never_effective`)이고, 종료 근거 행이 있고, 그 근거의 locator 범위 읽기가 성공한다(탐침 M28).
 
 - 원문 행이 없는 FTS 행은 단일 파일 배치에서도 `opencrab packs source-fts-orphans --apply`로 지운다(#686). 이 명령이 고치지 않는 중복 행과 FTS 행이 없는 원문은 3번 백업 복원이 맡는다.
-- `opencrab packs bm25-index backfill`은 이미 `ready`인 색인을 다시 만들지 않는다. 그래서 손상 복구 단계로 쓰지 않는다. 단일 SQLite의 색인 손상은 서비스를 멈추고 `opencrab packs bm25-index rebuild --yes`로 고친다(#942, 절차는 [#541 5.5절](./issue-541-db-bm25.md)). 다섯 파일은 `drop --yes` 뒤 `backfill`로 고친다. `opencrab packs reindex-bm25`는 메모리 캐시 명령이므로 영속 색인 복구 단계가 아니다.
+- `opencrab packs bm25-index backfill`은 이미 `ready`인 색인을 다시 만들지 않는다. 그래서 손상 복구 단계로 쓰지 않는다. 단일 SQLite의 색인 손상은 서비스를 멈추고 `opencrab packs bm25-index rebuild --yes`로 고친다(#942, 절차는 [#541 5.5절](./issue-541-db-bm25.md)). 다섯 파일은 `drop --yes` 뒤 `backfill`로 고친다.
 - 서비스 재시작은 메모리 캐시를 다시 읽는다. 재시작은 리드 판단과 서비스 관리자 절차를 따른다.
 
 ### 11.2 롤백

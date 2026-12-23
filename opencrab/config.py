@@ -78,6 +78,34 @@ def user_path(value: str) -> Path:
     return Path(expand_user_path(value))
 
 
+def resolve_data_folder(value: str | Path) -> str:
+    """데이터 폴더를 ``..``가 없는 절대 경로 하나로 고정한다(#702).
+
+    SQLite는 링크를 푼 뒤 ``..``를 처리하고 SQLAlchemy는 ``..``를 글자로 먼저 지운다. ``..``가 없으면
+    저장소, 잠금, 검사가 같은 폴더를 본다. 두 방식이 다른 폴더를 가리키는 값은 거부한다. 한쪽을 고르면
+    다른 폴더에 있던 사용자와 토큰이 조용히 바뀐다. 링크의 이름은 남긴다. 링크가 가리키는 폴더의 이름에
+    ``?``가 있으면 SQLite URL이 그 자리에서 끊긴다.
+    """
+    folder = os.path.abspath(value)
+    known = True
+    parts = Path(value).parts
+    for index, part in enumerate(parts):
+        if part == "..":
+            try:
+                os.stat(os.path.realpath(Path(*parts[:index])))
+            except (FileNotFoundError, NotADirectoryError):
+                pass  # 아직 만들지 않은 폴더다.
+            except OSError:
+                known = False  # 살펴볼 수 없는 구간은 링크여도 글자로 풀린다. 어느 폴더인지 알 수 없다.
+    if not known or os.path.realpath(folder) != os.path.realpath(value):
+        raise ValueError(
+            "The data folder path has '..' after a symbolic link or after a folder that cannot be read, so it can mean "
+            "two folders, and earlier versions used both. Read docs/migrations.md section 19, then use the absolute path "
+            "of one folder."
+        )
+    return folder
+
+
 # LOCAL_DATA_DIR/LOCAL_GGUF_PATH 처럼 사용자가 파일시스템 경로를 직접 입력하는
 # 필드 이름 목록. 새 path 성격 필드가 생기면 여기에 이름만 추가하면
 # _expand_path_fields validator 가 자동으로 적용된다(개별 validator 반복 없음).
@@ -252,6 +280,12 @@ class Settings(BaseSettings):
         (expand_user_path 참고).
         """
         return expand_user_path(v)
+
+    @field_validator("local_data_dir", mode="after")
+    @classmethod
+    def _fix_data_folder(cls, v: str) -> str:
+        """데이터 폴더를 한 번만 고정한다. 빈 값은 그대로 둔다. ``init``과 자동 생성이 거부한다."""
+        return resolve_data_folder(v) if v.strip() else v
 
     # ------------------------------------------------------------------
     # 벡터 스토어 백엔드 (VECTOR_BACKEND 환경변수) — 임베딩 백엔드와 독립 축.

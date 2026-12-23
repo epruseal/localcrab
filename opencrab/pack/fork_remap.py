@@ -83,6 +83,8 @@ import secrets
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from opencrab.common.provenance import ADDRESS_NAMES
+
 # 12 hex 문자(6 bytes). 콘텐츠 id 재매핑 접미사로 쓰기에 충분히 짧아 pack_id 를
 # salt 로 쓸 때 생기는 VARCHAR(256) 길이 예산 문제를 만들지 않는다(§3, 코멘트 7항).
 FORK_SALT_BYTES = 6
@@ -246,6 +248,11 @@ def _remap_reference_keys(
             # 합성 문자열 — 값 전체가 매핑 키와 같지 않으므로 여기로 떨어진다).
             # 새로 만들어 낼 근거가 없으므로 그대로 두고 집계만 한다.
             unverified += 1
+    # 원본의 주소를 적는 이름의 값이 옛 팩 이름이면 사본에서는 주소로 읽힌다(#1092). 적재기가 `source`를 옮긴
+    # `source_doc`이 그렇다. 다른 값은 원본의 주소이므로 두고, 참조로도 세지 않는다.
+    for key in ADDRESS_NAMES:
+        if new_props.get(key) == src_pack:
+            new_props[key] = dst_pack
     return new_props, unverified
 
 

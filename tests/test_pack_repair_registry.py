@@ -878,7 +878,9 @@ class TestCLIRepairRegistry:
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
         monkeypatch.setenv("STORAGE_MODE", "sqlite")
         from opencrab.config import get_settings
+        from tests._data_folder import add_empty_content_files
 
+        add_empty_content_files(tmp_path)
         get_settings.cache_clear()
         yield tmp_path
         get_settings.cache_clear()

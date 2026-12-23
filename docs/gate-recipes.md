@@ -300,6 +300,16 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
 
 - **PG 파리티 테스트**: `OPENCRAB_PG_TEST_URL` 미설정 시 자동 skip.
   재현: `"<워크트리>/.venv/bin/pytest" tests/ -v -k pg` (env 미설정 상태).
+- **issue80 서비스 테스트**(`tests/test_issue80_sql_graph.py`의 PostgreSQL 시험):
+  `OPENCRAB_ISSUE80_SERVICE_APPLY`가 없으면 필요한 변수의 이름을 적고 skip한다. 값이
+  `1`이면(CI) 주소가 없거나 시험용 DB가 아닐 때 실패한다. 돌리는 명령은 4절의
+  조각 명령처럼 `OPENCRAB_PG_TEST_URL`과 `OPENCRAB_ISSUE80_SERVICE_APPLY=1`을 함께 준다.
+- **검색 하네스의 S0 테스트**(`tests/test_search_faults.py`, `tests/test_search_baseline.py`,
+  `tests/test_search_trace.py`, `tests/test_watchdog_lifecycle_573.py`):
+  하네스의 감시가 장치 전체의 여유 메모리(`MemAvailable`)를 본다. 다른 작업 때문에
+  1GiB 아래로 내려가 측정이 멈추면 `mem_available`을 적고 skip한다. 회귀 대사에서 한쪽만
+  skip이면 메모리가 넉넉할 때 그 파일을 다시 돌린다. 다른 까닭의 중단은 실패다.
+  하네스를 pytest 프로세스 안에서 부르는 시험은 장치 전체의 메모리를 보지 않는다.
 - **에이전트 플러그인 스모크 테스트**: `OPENCRAB_SMOKE_BIN_DIR`도
   `shutil.which("opencrab")`도 못 찾으면 실패(스킵 아님). 재현:
   `"<워크트리>/.venv/bin/pytest" tests/test_agent_plugin_smoke.py -v`

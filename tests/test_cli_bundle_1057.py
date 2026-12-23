@@ -417,7 +417,6 @@ COMMANDS: dict[str, tuple[tuple[str, ...], int, str | None]] = {
     "repair-registry": (("packs", "repair-registry"), 0, None),
     "repair-anchors": (("packs", "repair-anchors"), 0, None),
     "repair-anchors failed": (("packs", "repair-anchors"), 1, "opencrab.pack.lifecycle.repair_missing_anchors"),
-    "reindex-bm25": (("packs", "reindex-bm25"), 0, None),
     "bm25-index status": (("packs", "bm25-index", "status"), 0, None),
     "register refused": (("packs", "register", A), 1, None),
     "user list": (("user", "list"), 0, None),

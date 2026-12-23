@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from opencrab.grammar.validator import validate_node
 from opencrab.pack.fork_remap import REFERENCE_KEYS, remap_id
 from opencrab.pack.ownership import record_pack_write
 from opencrab.versions import identity as vid
@@ -28,6 +29,7 @@ from opencrab.versions.request import InlineContent, Item
 
 CHANNELS = vwrite.CHANNELS
 UNRESOLVED = "version_fork_unresolved_reference"
+INVALID_NODE = "version_fork_invalid_node"
 TOO_LONG = "version_identifier_too_long"
 # 판본 쓰기 묶음 하나의 판본 수 상한. 연결 성분 하나가 상한을 넘으면 그 성분만으로 묶음 하나를 만든다.
 BATCH_VERSIONS = 200
@@ -244,6 +246,9 @@ def remap(col: Collected, salt: str) -> None:
                 raise _unresolved("a revision edge points to a revision that is not a current state")
             edges.append((relation, to_new, eprops))
             col.unverified += _reference_count(eprops)
+        # 개정본의 공간은 논리 대상의 공간이다. 일반 노드와 같은 검사를 쓰기 전에 한다(#1088).
+        if not validate_node(col.targets[col.copies[rev.version_old].target_old].space, rev.node_type, rev.props).valid:
+            raise VersionForkError(INVALID_NODE, "a revision has a node type or properties that the grammar rejects")
         body, chunks = rev.texts[0], rev.texts[1:]
         cdigest = vid.content_digest(rev.node_type, rev.props, body, chunks, edges)
         new_cid = vid.content_id(col.copies[rev.version_old].new, cdigest)

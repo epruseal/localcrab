@@ -278,7 +278,7 @@ class TestCliWriteActor:
         assert r.exit_code == 0
         assert "user_id" in json.loads(r.output)
 
-    def test_ingest_records_principal_as_source_actor(self, env, src_dir):
+    def test_ingest_records_principal_as_source_actor(self, env, src_dir, mock_embedding):
         from opencrab.config import get_settings
         from opencrab.stores.factory import make_doc_store
 

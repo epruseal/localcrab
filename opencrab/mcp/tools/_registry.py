@@ -49,8 +49,8 @@ class AccessTier(StrEnum):
     WRITE -- mutates graph/doc/vector/SQL state, including a read-shaped
              tool with a write side effect (ontology_query's billing insert).
     ADMIN -- mutates the host filesystem or process-global schema state
-             (schema_pack_install/uninstall write YAML under
-             schemas/types/; harness_promotion_apply applies a promotion
+             (schema_pack_install/uninstall write YAML in the data
+             directory; harness_promotion_apply applies a promotion
              package). See `allowed_access_tiers` for who gets to see/call
              ADMIN-tier tools.
     """

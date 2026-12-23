@@ -116,10 +116,10 @@ def test_trailing_space_prefix_keeps_a_locator_and_reassembles(stack):
     stack["docs"].upsert_source(
         source_id, text, {"pack_id": _caps.PACK, "space": "evidence"}
     )
-    proof = query_mod._source_provenance(
+    # The real validator accepted the stored row.
+    proof, _row_metadata = query_mod._source_provenance(
         stack["docs"], source_id, text, permitted_packs={_caps.PACK}
     )
-    assert proof is not None  # the real validator accepted the stored row
     existing = {
         "source": "vector", "sources": ["vector"], "node_id": source_id, "score": 1.0,
         "text": text, "metadata": {"pack_id": _caps.PACK}, "_query_provenance": proof,
@@ -148,10 +148,10 @@ def test_prefix_cut_below_the_merge_slice_reports_the_source_length(stack):
     stack["docs"].upsert_source(
         source_id, text, {"pack_id": _caps.PACK, "space": "evidence"}
     )
-    proof = query_mod._source_provenance(
+    # The real validator accepted the stored row.
+    proof, _row_metadata = query_mod._source_provenance(
         stack["docs"], source_id, text, permitted_packs={_caps.PACK}
     )
-    assert proof is not None
     existing = {
         "source": "vector", "sources": ["vector"], "node_id": source_id, "score": 1.0,
         "text": text, "metadata": {"pack_id": _caps.PACK}, "_query_provenance": proof,

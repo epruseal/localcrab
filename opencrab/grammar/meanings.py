@@ -27,6 +27,7 @@ PREFIXES: dict[str, str] = {
     "dcat": "http://www.w3.org/ns/dcat#",
     "dcterms": "http://purl.org/dc/terms/",
     "foaf": "http://xmlns.com/foaf/0.1/",
+    "pav": "http://purl.org/pav/",
     "prov": "http://www.w3.org/ns/prov#",
     "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
     "schema": "https://schema.org/",
@@ -46,6 +47,16 @@ def _entry(meaning: str, term: str | None = None, **extra: Any) -> dict[str, Any
         entry["standard"] = term
     return {**entry, **extra}
 
+
+# The optional fields of the ``provenance`` object of a chunk or an evidence node (#1092).
+# ``opencrab.common.provenance`` owns their form.
+PROVENANCE_MEANINGS: dict[str, dict[str, Any]] = {
+    "source_ref": _entry("The address or the identifier of the original, such as a URL.", "prov:wasDerivedFrom"),
+    "location": _entry("The place in the original: page, section, or character range.", "prov:atLocation"),
+    "retrieved_at": _entry("The time when the original was fetched.", "pav:retrievedOn"),
+    "extracted_by": _entry("The tool or the model that took the text out, with its version.", "prov:wasGeneratedBy"),
+    "source_version": _entry("The version of the original: number, change time, or hash.", "pav:version"),
+}
 
 NODE_TYPE_MEANINGS: dict[str, dict[str, Any]] = {
     # subject
@@ -353,12 +364,18 @@ def describe_meanings(space: str | None = None, relation: str | None = None) -> 
 
     answer: dict[str, Any] = {}
     if space is not None:
+        from opencrab.schemas.loader import installed_types
+
         answer["space"] = {"name": space, "meaning": SPACES[space]["description"]}
         if space in SPACE_TERMS:
             answer["space"]["standard"] = SPACE_TERMS[space]
         answer["space"]["node_types"] = [
             {"name": name, **NODE_TYPE_MEANINGS[name]} for name in SPACES[space]["node_types"]
         ]
+        if installed := installed_types(space):
+            answer["space"]["installed_types"] = installed
+    if space == "evidence" and relation is None:
+        answer["provenance"] = PROVENANCE_MEANINGS
     answer["relations"] = [
         {
             "from_space": edge["from_space"],

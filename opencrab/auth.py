@@ -905,6 +905,10 @@ def maybe_bootstrap_on_empty() -> Principal | None:
             "into an ambiguous path."
         )
 
+    # SINGLE_SQLITE_FILE 없이 단일 root를 받았거나 폴더를 살펴볼 수 없으면 거부한다(B11, #700). ``is_dir``은
+    # 권한 오류를 그대로 올리므로 그보다 먼저 본다. 없는 폴더는 통과한다.
+    reject_single_root(data_dir)
+
     # G4: the directory itself must already exist -- never created here.
     if not Path(data_dir).is_dir():
         raise RuntimeError(
@@ -912,9 +916,6 @@ def maybe_bootstrap_on_empty() -> Principal | None:
             "bootstrap never creates directories, only the database inside "
             "one that already exists."
         )
-
-    # SINGLE_SQLITE_FILE 없이 단일 root를 받았으면 bootstrap.lock을 만들기 전에 거부한다(B11).
-    reject_single_root(data_dir)
 
     db_path = Path(data_dir, "opencrab.db")
 

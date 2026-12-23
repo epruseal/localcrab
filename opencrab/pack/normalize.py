@@ -18,19 +18,19 @@ import json
 from collections.abc import Mapping
 from types import MappingProxyType
 
+from opencrab.common import provenance
 from opencrab.common.pack_tags import apply_pack_tag
-from opencrab.grammar.manifest import SPACES as _GRAMMAR_SPACES
+from opencrab.grammar.manifest import NODE_TYPE_SPACE, space_for_node_type
 from opencrab.pack.schema import (
     NODE_TYPE_OVERRIDE,
     SPACE_DEFAULT_TYPE,
     absorb_legacy_top_level,
 )
+from opencrab.schemas.loader import installed_schema
 from opencrab.stores._graph_common import _valid_space
 
-# grammar에서 허용 node_type 집합 동적 생성 (하드코딩 없이 manifest 기준)
-_GRAMMAR_NODE_TYPES: frozenset[str] = frozenset(
-    nt for s in _GRAMMAR_SPACES.values() for nt in s["node_types"]
-)
+# 저장소 밖의 적재 스크립트가 쓰는 이름이다(#1105).
+_GRAMMAR_NODE_TYPES: frozenset[str] = frozenset(NODE_TYPE_SPACE)
 
 # 세 표는 **불변**이다. 모듈 최상단의 평범한 dict/set 이면 소비자 한 곳이
 # `REL_MAP["X"] = ...` 한 줄로 적재기·게이트·리포트의 판정을 전역에서 바꿀 수 있다 —
@@ -239,6 +239,14 @@ def flatten_props(d: dict) -> dict:
     return out
 
 
+def _keep_origin(out: dict, raw: Mapping | None) -> dict:
+    """정제한 `out`에 원본 행의 출처(`provenance`)만 객체로 되돌린다(#1092). JSON으로 적을 수 없는 객체는 글로 남는다."""
+    value = raw.get(provenance.KEY) if isinstance(raw, Mapping) else None
+    if isinstance(value, dict) and _json_text(value) is not None:
+        out[provenance.KEY] = value
+    return out
+
+
 def fill_kind(props: dict, label: str, from_space: str, to_space: str) -> None:
     """라벨이 뜻하는 `kind`를 적는다. 팩이 적은 값은 비어 있어도 그대로 둔다(#1114)."""
     kind = LABEL_KIND.get(((label or "").upper(), from_space, to_space))
@@ -290,22 +298,15 @@ def resolve_node_space_type(space: str, node_type: str) -> tuple[str, str]:
     재구현하면 게이트 통과가 적재 성공을 뜻하지 않게 되므로 양쪽이 이 함수를 공용한다.
 
     순서가 계약이다:
-      1. NODE_TYPE_OVERRIDE 명시 매핑이 최우선
-      2. grammar 미등록 타입은 space 기반 fallback
-      3. grammar 등록 타입이어도 그 space 에 무효하면 다시 fallback
-         (예: subject/Document — Document 는 resource 전용) → skip 방지
+      1. 설치한 스키마 팩의 타입이면 NODE_TYPE_OVERRIDE 를 쓰지 않는다(#1088)
+      2. 그 밖에는 NODE_TYPE_OVERRIDE 명시 매핑이 먼저다
+      3. 그 space 의 타입이 아니면 space 기반 fallback → skip 방지
+         (미등록 타입, 그리고 subject/Document 처럼 다른 space 전용인 타입)
     """
-    if node_type in NODE_TYPE_OVERRIDE:
+    if node_type in NODE_TYPE_OVERRIDE and installed_schema(node_type) is None:
         space, node_type = NODE_TYPE_OVERRIDE[node_type]
-    elif node_type not in _GRAMMAR_NODE_TYPES:
-        fallback = SPACE_DEFAULT_TYPE.get(space)
-        if fallback:
-            space, node_type = fallback
-    _allowed = _GRAMMAR_SPACES.get(space, {}).get("node_types", ())
-    if _allowed and node_type not in _allowed:
-        fallback = SPACE_DEFAULT_TYPE.get(space)
-        if fallback:
-            space, node_type = fallback
+    if space_for_node_type(node_type) != space:
+        return SPACE_DEFAULT_TYPE.get(space, (space, node_type))
     return space, node_type
 
 
@@ -362,7 +363,8 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
     # 변환이라 흡수 전/후 어느 시점에 적용해도 최종 승자 값은 같다.
     # statement 폴백은 흡수 전 값(_nested_only)만 본다(아래 사유).
     _nested_only = flatten_props(row.get("properties") or {})
-    props = flatten_props(absorb_legacy_top_level(row))
+    raw_props = absorb_legacy_top_level(row)
+    props = _keep_origin(flatten_props(raw_props), raw_props)
     # 원본 타입 보존 (오버라이드된 경우)
     # 흡수분이 로더가 계산한 original_type을 덮지 않도록, 레거시 값이 있어도 실제 원본 타입을 쓴다.
     if original_type != node_type:
@@ -452,7 +454,7 @@ def transform_chunk_meta(pack_name: str, row: dict) -> dict:
     """
     # 원본 청크 메타(char_start/char_end, evidence_index, 지리·매출 코드 등)
     # 전체 보존 — 스칼라로 정제. doc_sources(JSON)에도 동일 사용.
-    meta: dict = scalar_meta(row.get("metadata"))
+    meta: dict = _keep_origin(scalar_meta(row.get("metadata")), row.get("metadata"))
     # 원본 문서 경로는 source_doc 으로 보존(아래 source=pack_name 과 충돌 방지)
     if "source" in meta:
         meta["source_doc"] = meta.pop("source")
