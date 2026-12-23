@@ -326,7 +326,8 @@ def ontology_query(
         Resolve every result against the graph with an exact ``node_id``
         lookup and attach a ``canonical`` block (plus ``graph_context.edge``
         for graph hits). Costs at most one indexed single-row lookup per
-        distinct node id in the returned page; set False to skip it entirely.
+        distinct node id and declared document id in the returned page; set
+        False to skip it entirely.
     valid_at, known_at, known_seq, epoch, valid_window:
         Version coordinates (#810, docs/issue-810-versioned-search.md). They
         are checked before the selection, the search and the billing event.
@@ -751,13 +752,20 @@ def _range_response(value: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-def _revision_origin(ctx: Mapping[str, Any], source_id: str, pack_id: str) -> dict[str, Any] | None:
-    """The origin on the node of a revision (#1120). Its source rows hold none."""
-    from opencrab.versions import read
+def _node_origin(ctx: Mapping[str, Any], source_id: str, node_id: Any, pack_id: str) -> dict[str, Any] | None:
+    """The origin on the node of a source row that tells no address (#1120, #1149).
+
+    It is the node that a query result of this row has as its ``node_id``.
+    """
+    from opencrab.versions import read, search
 
     try:
         found = read.node_of_source(source_id, [pack_id], graph=ctx.get("graph"), docs=ctx.get("docs"),
                                     vec=ctx.get("vector"), sql=ctx.get("sql"))
+        if found is None:
+            owner = node_id if isinstance(node_id, str) and node_id and not search.is_revision(node_id) else source_id
+            node = ctx["graph"].get_node_by_id_scoped(owner, [pack_id])
+            found = (owner, node) if node else None
     except Exception as exc:  # The origin must not stop the read of the text.
         logger.warning("Node read for the origin of a source range failed: %s", type(exc).__name__)
         return None
@@ -852,9 +860,11 @@ def ontology_get_source_range(
     if "error" in response:
         return response
     # #1092: the same shape as ``metadata.provenance`` of a query result.
-    origin = provenance.read(record["metadata"], locator["pack_id"], locator["source_id"]) or _revision_origin(
-        ctx, locator["source_id"], locator["pack_id"]
-    )
+    source_id, pack_id = locator["source_id"], locator["pack_id"]
+    origin = provenance.read(record["metadata"], pack_id, source_id)
+    if not provenance.tells_address([origin]):
+        node = _node_origin(ctx, source_id, record["metadata"].get("node_id"), pack_id)
+        origin = provenance.with_node([origin], node)
     if origin and "error" not in _range_response({**response, provenance.KEY: origin}):
         response[provenance.KEY] = origin  # An origin larger than the budget must not stop the read of the text.
     return _range_response(response)
