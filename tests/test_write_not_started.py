@@ -66,6 +66,21 @@ def test_a_rest_write_without_the_lock_is_a_503_and_stores_nothing(seeded, rest,
     assert rest(path, WRITES[path]).status_code == 200
 
 
+def test_a_timeout_after_the_lock_does_not_ask_for_a_resend(seeded, rest, monkeypatch):  # noqa: F811
+    """잠금을 얻은 뒤의 시한 초과는 저장한 뒤일 수 있다."""
+    def slow(*_args, **_kwargs):
+        raise TimeoutError("/srv/private/store.db")
+
+    monkeypatch.setattr("opencrab.ontology.builder.OntologyBuilder.add_node", slow)
+    monkeypatch.setattr("opencrab.ontology.builder.OntologyBuilder.add_edge", slow)
+    monkeypatch.setattr("opencrab.pack.source_writer.write_source", slow)
+    monkeypatch.setattr(entry, "record", slow)
+    for path, body in {**WRITES, "/api/versions": batch(law_item())}.items():
+        response = rest(path, body)
+        assert response.status_code == 500 and "retry-after" not in response.headers, path
+        assert "TimeoutError" in response.text and ADVICE not in response.text and "/srv" not in response.text
+
+
 def test_a_version_write_without_the_lock_is_a_503(versioned, give_up):  # noqa: F811
     from fastapi.testclient import TestClient
 
