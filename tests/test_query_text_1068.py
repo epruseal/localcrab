@@ -18,6 +18,8 @@ from opencrab.ontology.builder import OntologyBuilder
 from opencrab.ontology.impact import ImpactEngine
 from opencrab.ontology.result_text import ResultParts, is_node_document, show
 from opencrab.pack.fork import fork_pack
+from opencrab.pack.fork_remap import REMAP_SEP
+from opencrab.pack.normalize import transform_chunk_meta, with_chunk_space
 from opencrab.pack.ownership import set_visibility
 from opencrab.pack.source_writer import write_source
 from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT as LIMIT
@@ -188,6 +190,17 @@ def test_a_source_and_a_long_node_name_the_node_tool(env):
     assert "source_locator" not in got["truncation"]
 
 
+@pytest.mark.parametrize("length", [LIMIT - 1, LIMIT, LIMIT + 1])
+def test_a_source_at_the_limit_is_shown_whole(env, length):
+    body = ("zz-near 신고 기한 " + "긴" * LIMIT)[:length]
+    _node(env, "ev:edge", {"name": "제목"}, "evidence", "TextUnit")
+    env.seed_source("src:edge", body, node_id="ev:edge", space="evidence")
+    got = _result(_ask(env), "ev:edge")
+    assert got["text"] == (body + "\n제목")[:LIMIT] if length < LIMIT else got["text"] == body[:LIMIT]
+    tool = {LIMIT - 1: "ontology_get_node", LIMIT: None, LIMIT + 1: "ontology_get_source_range"}[length]
+    assert got.get("truncation", {}).get("full_text_tool") == tool
+
+
 def test_a_source_with_nothing_to_add_keeps_its_locator(env):
     body = "zz-near 신고 기한의 원문이다. " + "긴 본문 " * LIMIT
     body = body.strip()
@@ -250,6 +263,23 @@ def test_a_forked_node_shows_its_own_content(env):
         assert shown["node_id"] != "lever:a"
         assert shown["text"].split("\n")[:2] == [LEVER["name"], LEVER["description"]]
         assert env.user_id not in json.dumps(got, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("proof", ["read", "unread"])
+def test_a_pack_chunk_with_the_keys_of_a_node_stays_as_stored(env, proof):
+    body = "zz-near 신고 기한 청크"
+    row = {"id": "chunk-1", "document_id": "", "metadata": {"node_id": "chunk-1"}}
+    meta = with_chunk_space(transform_chunk_meta(PACK, row), "evidence")
+    assert set(meta) == {"pack_id", "source", "node_id", "space"}
+    with shared_write_unit(env.sql):
+        env.shared.validate_pack_writes({PACK: env.shared.pack_incarnation(PACK)})
+        env.shared._uow.requested_pack = PACK
+        env.docs.upsert_source("chunk-1", body, dict(meta))
+        env.vec.upsert_texts([body], [dict(meta)], ["chunk-1"])
+    if proof == "unread":
+        env.monkeypatch.setattr(env.docs, "get_source_scoped_exact", _fail)
+    got = _result(_ask(env, **LEGS["vector"]), "chunk-1")
+    assert got["text"] == body and "truncation" not in got
 
 
 def _fork(e: SearchEnv, pack: str) -> str:
@@ -352,8 +382,8 @@ def test_a_query_that_names_no_pack_gets_the_size_of_the_scope(env):
 # -- the text itself ---------------------------------------------------------
 
 def _show(props: dict[str, Any] | None, *bodies: tuple[str, dict | None], metadata: dict | None = None,
-          node: dict | None = None, limit: int = 100):
-    return show("n:1", ResultParts(list(bodies), True, props), metadata or {}, lambda: node, limit)
+          node: dict | None = None, limit: int = 100, node_id: str = "n:1"):
+    return show(node_id, ResultParts(list(bodies), True, props), metadata or {}, lambda: node, limit)
 
 
 def test_short_values_stay_and_long_repeats_go():
@@ -362,8 +392,22 @@ def test_short_values_stay_and_long_repeats_go():
     assert got.text == f"3\n{long}\n가"
     assert _show({"text": "3", "page": 3, "kind": "3", "note": long, "again": long}).text == (
         f"3\npage: 3\nkind: 3\nnote: {long}")
-    # The pack loader names a node without a name after its id.
+    # The pack loader names a node without a name after its id. A fork keeps that name.
     assert _show({"name": "n:1", "title": "n:1", "text": "글"}).text == "글"
+    assert _show({"name": "n", "text": "글"}, node_id=f"n{REMAP_SEP}0a1b2c3d").text == "글"
+    # A longer body takes the place of its own beginning.
+    assert _show({"description": long, "text": long + " 뒤"}).text == long + " 뒤"
+
+
+def test_a_value_that_is_false_or_zero_is_shown_with_its_name():
+    got = _show({"name": "위험 평가", "risk": False, "applicability": 0, "limitations": ["가"], "law": None, "source": ""})
+    assert got.text == '위험 평가\nrisk: false\napplicability: 0\nlimitations: ["가"]'
+
+
+def test_a_source_is_not_repeated_for_a_space_at_its_end():
+    one = {"source_id": "1"}
+    got = _show({"text": "신고 기한"}, ("신고 기한\n", one))
+    assert (got.text, got.proof) == ("신고 기한\n", one)
 
 
 def test_a_property_is_left_out_only_when_metadata_has_the_same_value():
@@ -393,6 +437,9 @@ def test_only_a_node_that_the_graph_has_is_named_for_the_rest():
     # The keyword index still has a node that the graph lost.
     assert _show(long).node_has_rest is False
     assert _show({"text": "짧다"}, node=long).node_has_rest is False
+    # The index is older than the node, so the node does not have the text that is cut.
+    assert _show(long, node={**long, "summary": "다" * 60}).node_has_rest is False
+    assert _show(long, node={**long, "extra": 1}).node_has_rest is True
 
 
 def test_two_bodies_or_two_proofs_give_no_proof():
@@ -402,7 +449,10 @@ def test_two_bodies_or_two_proofs_give_no_proof():
     assert _show({}, ("본문", one), ("본문", two)).proof is None
     both = _show({}, ("본문", one), ("다른 글", two))
     assert both.proof is None and both.text == "본문\n다른 글"
-    assert _show({}, ("본문", one), ("본문 전체", two)) == _show({}, ("본문 전체", two), ("본문", one))
+    # A version stores a body and its chunks. The body has the chunk in it.
+    for bodies in ((("본문", one), ("본문 전체", two)), (("본문 전체", two), ("본문", one))):
+        got = _show({}, *bodies)
+        assert (got.text, got.proof) == ("본문 전체", None)
     # Source text over the limit cannot be read from the node.
     node = {"name": "n"}
     full = _show(node, ("가" * 60, one), ("나" * 60, two), node=node)
@@ -410,17 +460,20 @@ def test_two_bodies_or_two_proofs_give_no_proof():
 
 
 NODE_META = {"pack_id": "p", "source": "p", "node_id": "a", "space": "lever"}
+INDEX_TEXT = "a Lever 제목 pack id p"
 
 
-@pytest.mark.parametrize(("row", "meta", "want"), [
-    ("a", NODE_META, True),
-    ("a", {k: v for k, v in NODE_META.items() if k != "space"}, True),
-    ("src:1", NODE_META, False),
-    (None, {"source": "p", "node_id": None}, False),
-    ("a", {k: v for k, v in NODE_META.items() if k != "node_id"}, False),
-    ("a", {k: v for k, v in NODE_META.items() if k != "source"}, False),
-    ("a", {**NODE_META, "source_id": "a"}, False),
-    ("a", {**NODE_META, "document_id": "d"}, False),
+@pytest.mark.parametrize(("row", "meta", "text", "want"), [
+    ("a", NODE_META, INDEX_TEXT, True),
+    ("a", {k: v for k, v in NODE_META.items() if k != "space"}, INDEX_TEXT, True),
+    ("a", NODE_META, "a 원문의 글", False),
+    ("a", NODE_META, None, False),
+    ("src:1", NODE_META, INDEX_TEXT, False),
+    (None, {"source": "p", "node_id": None}, INDEX_TEXT, False),
+    ("a", {k: v for k, v in NODE_META.items() if k != "node_id"}, INDEX_TEXT, False),
+    ("a", {k: v for k, v in NODE_META.items() if k != "source"}, INDEX_TEXT, False),
+    ("a", {**NODE_META, "source_id": "a"}, INDEX_TEXT, False),
+    ("a", {**NODE_META, "document_id": "d"}, INDEX_TEXT, False),
 ])
-def test_only_the_row_of_a_node_is_a_node_document(row, meta, want):
-    assert is_node_document(row, meta) is want
+def test_only_the_row_of_a_node_is_a_node_document(row, meta, text, want):
+    assert is_node_document(row, meta, text) is want

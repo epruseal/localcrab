@@ -209,8 +209,9 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 
 - 노드 결과의 `text`는 본문 속성, 그 뒤에 나머지 속성의 `이름: 값`이다. 함께 맞은 원문은 맨 앞에 저장된 그대로 나온다. 색인용 글과 노드 id
   조각은 나오지 않는다.
-- 노드의 글이 잘리면 `truncation.full_text_tool`이 `ontology_get_node`다. 결과의 `node_id`를 넘기면 자르지 않은 속성을 준다. 원문이 잘리면
-  지금처럼 `ontology_get_source_range`와 `source_locator`다.
+- 노드의 글이 잘렸고 저장된 노드에 그 글이 있으면 `truncation.full_text_tool`이 `ontology_get_node`다. 결과의 `node_id`를 넘기면 자르지
+  않은 속성을 준다. 원문이 잘렸고 증명이 있으면 `ontology_get_source_range`와 `source_locator`다. 둘 다 아니면
+  `full_text_unavailable`이다.
 - 아무것도 팩을 고르지 않은 질의의 `pack_filter`는 `pack_ids: null`, `pack_count`, `scope: "all_readable"`이다. 목록은
   `content_pack_list`가 준다.
 - 읽기 도구의 응답에는 소유자의 id가 없다. `ontology_get_node`는 속성을 `properties` 하나로 준다.

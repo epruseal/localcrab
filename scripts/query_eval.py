@@ -527,6 +527,7 @@ class Identity:
         self.ctx = ctx
         self.props = functools.lru_cache(maxsize=4096)(self._props)
         self.group = functools.lru_cache(maxsize=4096)(self._group)
+        self.node_row = functools.lru_cache(maxsize=4096)(self._node_row)
 
     def _props(self, pack: str, node_id: str) -> dict[str, Any] | None:
         found = self.ctx["graph"].get_node_by_id_scoped(node_id, [pack])
@@ -551,12 +552,12 @@ class Identity:
             (pack, value)).fetchone()
         return None if found is None else ("", json.loads(found[0]))
 
-    def node_row(self, ident: Ident) -> bool:
+    def _node_row(self, ident: Ident) -> bool:
         """노드의 색인용 글을 담은 벡터 행인가. 결과에는 그 글이 아니라 노드의 내용이 나온다(#1068)."""
         from opencrab.ontology.result_text import is_node_document
 
         found = self.read(ident) if ident[1] == "row" else None
-        return found is not None and is_node_document(ident[2], found[1])
+        return found is not None and is_node_document(ident[2], found[1], found[0])
 
     def _group(self, ident: Ident) -> tuple[frozenset[Ident], frozenset[Ident]]:
         """조각 하나의 (같은 조각의 id 묶음, 그 조각이 속한 노드와 문서)."""
@@ -585,7 +586,7 @@ class Identity:
             if not (isinstance(pack, str) and pack and item.node_id):
                 continue
             shown = [i for i, text in pieces.get((pack, item.node_id), {}).items()
-                     if self.node_row(i) or (text and text[:200] in (item.text or ""))]
+                     if item.text and text and (self.node_row(i) or text[:200] in item.text)]
             groups = [self.group(i) for i in shown] or [self.group((pack, "node", item.node_id))]
             seen |= {same for same, _ in groups if same}
             of |= {i for _, more in groups for i in more}

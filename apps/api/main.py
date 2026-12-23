@@ -60,6 +60,7 @@ from opencrab.ontology.builder import (
 )
 from opencrab.ontology.impact import ImpactEngine
 from opencrab.ontology.query import HybridQuery
+from opencrab.pack.fork_remap import OWNER_KEYS
 from opencrab.pack.prepared_write import (
     WritePlan,
     plan_nodes,
@@ -69,7 +70,6 @@ from opencrab.pack.prepared_write import (
 from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
-    IDENTITY_KEYS,
     IdentityUnverifiableError,
     identity_rejection,
     reject_boundary_identity,
@@ -1484,7 +1484,7 @@ def list_nodes(
             if not nid:
                 continue
             visible = {k: v for k, v in props.items()
-                       if k not in ("id", "node_id", "space", "space_id", "node_type", *IDENTITY_KEYS)}
+                       if k not in ("id", "node_id", "space", "space_id", "node_type", *OWNER_KEYS)}
             nodes.append({
                 "id": nid,
                 "space": _viz_space(props),

@@ -15,11 +15,11 @@ from typing import Any
 
 from opencrab.common.pack_tags import RETIRED_KEYS
 from opencrab.ontology.bm25 import _TEXT_FIELDS
-from opencrab.pack.write_gate import IDENTITY_KEYS
+from opencrab.pack.fork_remap import OWNER_KEYS, REMAP_SEP
 
 # The result has these outside ``text``, or a reader does not need them.
 _STRUCTURE_KEYS = frozenset(
-    {"id", "node_id", "node_type", "space", "space_id", "pack_id", "degree", *IDENTITY_KEYS}
+    {"id", "node_id", "node_type", "space", "space_id", "pack_id", "degree", *OWNER_KEYS}
 ) | RETIRED_KEYS
 # The metadata that ``OntologyBuilder`` writes with the vector of a node. ``space`` is
 # absent on an old row.
@@ -49,19 +49,22 @@ class ShownText:
     node_has_rest: bool
 
 
-def is_node_document(row_id: Any, metadata: Mapping[str, Any]) -> bool:
+def is_node_document(row_id: Any, metadata: Mapping[str, Any], text: Any) -> bool:
     """True when a vector row holds the index text of a node, not a source body.
 
-    The metadata decides, not the text: a fork copies the text with the old id in
-    it, and a source body can start with its own id. Each writer of a source adds a
-    key that the vector of a node does not have (``source_id``, ``content_id``) or
-    has no ``node_id``.
+    The metadata has the keys that the vector of a node has, and no other. A chunk
+    of a pack file can have the same keys, so the text must also have the words
+    that ``_node_text`` writes for the ``pack_id`` of every node. The id at the start
+    of the text is no sign: a fork copies the text with the old id, and a source
+    body can start with its own id.
     """
     return (
         isinstance(row_id, str)
         and metadata.get("node_id") == row_id
         and "source" in metadata
         and _NODE_VECTOR_KEYS.issuperset(metadata)
+        and isinstance(text, str)
+        and " pack id " in text
     )
 
 
@@ -76,19 +79,26 @@ def _node_pieces(
 ) -> list[str]:
     """The body values, then the other properties that ``metadata`` does not have."""
     pieces: list[str] = []
-    seen = list(bodies)
+    seen = [body.strip() for body in bodies]
 
     def repeats(text: str) -> bool:
         return len(text) >= _REPEAT_MIN_CHARS and any(text in earlier for earlier in seen)
 
     for name in _TEXT_FIELDS:
-        text = _value_text(props[name]) if props.get(name) else ""
-        # The pack loader gives a node without a name its id as the name.
-        if text and text != node_id and text not in seen and not repeats(text):
+        text = _value_text(props[name]) if isinstance(props.get(name), str) else ""
+        # The pack loader gives a node without a name its id as the name, and a fork
+        # keeps that value.
+        if text == node_id or node_id.startswith(text + REMAP_SEP):
+            continue
+        if text and text not in seen and not repeats(text):
+            pieces = [p for p in pieces if len(p) < _REPEAT_MIN_CHARS or p not in text] + [text]
             seen.append(text)
-            pieces.append(text)
-    others = [name for name in props if name not in _TEXT_FIELDS and name not in _STRUCTURE_KEYS]
+    others = [
+        name for name in props
+        if name not in _STRUCTURE_KEYS and (name not in _TEXT_FIELDS or not isinstance(props[name], str))
+    ]
     listed = [name for name in others if name not in metadata or metadata[name] != props[name]]
+    # Such a result would have no text at all.
     if not pieces and not bodies:
         listed = others
     for name in listed:
@@ -119,12 +129,11 @@ def show(
             bodies = [other for other in bodies if other not in body] + [body]
     source_length = len("\n".join(bodies))
     pieces: list[str] = []
-    incomplete = readable = False
+    incomplete = False
     if source_length < limit:
         props = parts.props
         if props is None:
             props = read_node()
-            readable = props is not None
             # The index text is all that is left of the node. It is not for a reader,
             # and it holds the id of the owner.
             incomplete = props is None and not bodies
@@ -133,9 +142,14 @@ def show(
     text = "\n".join([*bodies, *pieces])
     proof = None
     if len(bodies) == 1 and not pieces:
-        proofs = [proof for body, proof in parts.bodies if body == bodies[0] and proof is not None]
+        proofs = [proof for _body, proof in parts.bodies if proof is not None]
         if proofs and all(other == proofs[0] for other in proofs):
             proof = proofs[0]
-    # The index can have a node that the graph does not have.
-    node_has_rest = bool(pieces) and len(text) > limit and (readable or read_node() is not None)
+    node_has_rest = False
+    if pieces and len(text) > limit:
+        # The keyword index can have a node that the graph lost or has changed.
+        stored = read_node()
+        node_has_rest = stored is not None and set(pieces) <= set(
+            _node_pieces(node_id, stored, metadata, bodies)
+        )
     return ShownText(text, proof, incomplete, node_has_rest)

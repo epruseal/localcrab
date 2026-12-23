@@ -980,20 +980,21 @@ docstring은 이 절을 가리킨다.
 말이 있다. `HybridQuery.query`는 계산이 모두 끝난 뒤 노드가 맞은 결과의 `text`를 읽을 글로 바꾼다
 (`opencrab/ontology/result_text.py`). MCP, REST, CLI가 같은 글을 받는다.
 
-- 순서는 원문의 글, 본문 속성(`_TEXT_FIELDS`)의 값, 나머지 속성의 `이름: 값`이고 줄바꿈으로 잇는다. 나머지 속성은 그 결과의
-  `metadata`에 같은 이름과 같은 값으로 있으면 적지 않는다. BM25와 벡터가 찾은 결과의 `metadata`에는 노드의 속성이 없다.
-- 본문 속성의 값이 앞에 나온 글과 같으면 다시 적지 않는다. 40자 이상인 값은 앞의 글에 들어 있기만 해도 적지 않는다.
+- 순서는 원문의 글, 본문 속성(`_TEXT_FIELDS`)의 글, 나머지 속성의 `이름: 값`이고 줄바꿈으로 잇는다. 본문 속성의 값이 글이 아니면
+  (숫자, 거짓, 목록) 나머지 속성처럼 적는다. 나머지 속성은 그 결과의 `metadata`에 같은 이름과 같은 값으로 있으면 적지 않는다. 다만 원문도
+  본문 속성도 없으면 모두 적는다. BM25와 벡터가 찾은 결과의 `metadata`에는 노드의 속성이 없다.
+- 본문 속성의 값이 앞에 나온 글과 같으면 다시 적지 않는다. 40자 이상인 값은 다른 본문 속성이나 원문에 들어 있기만 해도 적지 않는다.
 - 노드 id, 노드 형, 공간, 팩, `degree`, 소유자 id는 적지 않는다. 노드 형과 공간은 MCP의 `canonical`에 있다.
 - 원문의 글은 고치지 않는다. 원문만 맞은 결과는 글, 증명, 이어 읽기가 이 단계와 무관하다. 원문이 항목 상한에 닿으면 노드의 글을
   붙이지 않는다.
-- 벡터 행이 노드의 색인용 글인지는 글이 아니라 메타데이터로 가른다(`is_node_document`). 포크는 옛 id가 든 글을 그대로 복사하고,
-  원문도 자기 id로 시작할 수 있기 때문이다.
+- 벡터 행이 노드의 색인용 글인지는 메타데이터의 모양과 색인용 글에 늘 있는 `pack id`라는 말로 가른다(`is_node_document`). 글이 id로
+  시작하는지는 보지 않는다. 포크는 옛 id가 든 글을 그대로 복사하고, 원문도 자기 id로 시작할 수 있기 때문이다.
 - 벡터만 찾은 노드는 질의한 팩 안에서 노드를 한 번 읽는다. 읽지 못하면 `text`를 비우고 `full_text_unavailable`을 붙인다.
 
 읽기 응답에는 소유자의 id(`owner_id`, `user_id`)가 없다(`opencrab/pack/write_gate.py`의 `public_properties`). 질의 결과의
 `metadata`, 노드와 엣지를 읽는 도구, `ontology_impact`, REST의 노드 목록, 영향 분석과 키워드 대체 결과가 이 규칙을 쓴다. 소유 여부는
-`content_pack_list`의 `is_owner`로 안다. 저장된 값과 쓰기의 소유 확인은 그대로다. 서버가 넣은 최상위 속성만 뺀다. 호출자가 다른
-속성 안에 넣은 값은 호출자의 자료다. REST `/api/ingest`가 만드는 원문 id에도 사용자 id를 넣지 않는다. 전에 만든 원문 id는 그대로다.
+`content_pack_list`의 `is_owner`로 안다. 저장된 값과 쓰기의 소유 확인은 그대로다. 최상위 속성만 뺀다. 두 이름은 서버의
+예약어라서 팩 파일이 같은 이름으로 넣은 값도 나오지 않는다. 다른 속성 안에 든 값은 호출자의 자료로 두고 그대로 낸다. REST `/api/ingest`가 만드는 원문 id에도 사용자 id를 넣지 않는다. 전에 만든 원문 id는 그대로다.
 
 호출자가 팩을 정하지 않고 자동 선택도 고르지 못한 MCP 질의의 `pack_filter`는 팩 목록 대신 수를 낸다: `pack_ids: null`,
 `pack_count`, `scope: "all_readable"`. REST와 CLI는 목록을 낸다.
@@ -1014,7 +1015,7 @@ docstring은 이 절을 가리킨다.
 - 식별자 자리(`node_id`, `canonical`, `graph_context`의 `anchor_id`와
   `edge_endpoints`와 `edge`, `selected_packs[i].pack_id`)와 객체 키는 자르지 않는다.
 - 항목의 `truncation`은 다음 네 모양 중 하나이거나 없다: `limit_chars`와 `fields`만 가진 모양, 그 모양에 `source_locator`와 `full_text_tool`을 더한 모양, 그 모양에 `full_text_tool: "ontology_get_node"`를 더한 모양, 그 모양에 `full_text_unavailable`을 더한 모양.
-- `full_text_tool: "ontology_get_node"`는 잘린 부분이 노드의 글이고 그 노드를 읽을 수 있을 때 붙는다(#1068). 항목의 `node_id`를 넘기면 자르지 않은 속성을 돌려준다.
+- `full_text_tool: "ontology_get_node"`는 잘린 부분이 노드의 글이고 저장된 노드에 지금도 그 글이 있을 때 붙는다(#1068). 색인이 노드보다 낡았으면 붙지 않는다. 항목의 `node_id`를 넘기면 자르지 않은 속성을 돌려준다.
 - `source_locator`와 `full_text_tool: "ontology_get_source_range"`는 다음 조건을 모두 만족할 때만 붙는다. `text`가 잘렸다. `text`에 변형 표지가 없다. 증명 무효화 표지가 없다. 현재 정확한 source row가 존재하고, 실제 row의 string `metadata.pack_id`가 읽기 범위와 질의 팩 범위에 있으며, backend-owned complete state의 digest와 본문이 일치한다. 표시되는 `text`가 source 본문과 바이트 단위로 같거나 증명된 본문의 앞 4000자와 글자 단위로 같다.
 - `full_text_unavailable`은 `text`가 잘렸거나 변형된 항목에서 locator도 노드를 읽는 도구도 붙지 않았을 때만 붙는다.
 - 변형 표지는 병합이 대표 `text`를 바꾼 경우에만 선다.
