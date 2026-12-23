@@ -30,7 +30,7 @@ from tests.test_pack_delete_command import (
     _stores,
 )
 
-_SCAN = re.compile(r"SCAN (graph_nodes|graph_edges|doc_nodes|doc_sources|ontology_nodes|ontology_edges)\b")
+_SCAN = re.compile(r"SCAN (?:main\.)?(graph_nodes|graph_edges|doc_nodes|doc_sources|ontology_nodes|ontology_edges)\b")
 
 
 @pytest.fixture
@@ -257,6 +257,7 @@ def test_one_set_serves_two_deletions_and_restores_both(world):
 
 
 def _other_store(world: World, set_dir: str, tmp_path: Any, monkeypatch: Any) -> str:
+    (tmp_path / "other").mkdir()
     other = _build("single", tmp_path / "other", monkeypatch)
     backups = tmp_path / "other-backups"
     backups.mkdir()
@@ -292,7 +293,7 @@ def _set_vanishes(world: World, set_dir: str, _tmp_path: Any, monkeypatch: Any) 
 def _new_node(world: World, set_dir: str, *_args: Any) -> str:
     world.open()
     world.call("ontology_add_node", space="concept", node_type="Entity", node_id=f"{A}-late",
-               properties={"name": "late"}, pack_id=A)
+               properties={"name": "late", "entity_type": "other"}, pack_id=A)
     world.close()
     return set_dir
 
@@ -322,8 +323,9 @@ def test_a_set_that_cannot_restore_the_rows_is_refused(world, tmp_path, monkeypa
     before, plan = _dump(world), _plan(world)
     with pytest.raises(admin.AdminError) as raised:
         _reuse(world, plan, set_dir)
-    payload = json.dumps(raised.value.payload())
-    assert raised.value.error == "backup_refused"
+    out = raised.value.payload()
+    assert out.pop("error") == "backup_refused" and out.pop("backup", set_dir) == set_dir
+    payload = json.dumps(out)
     assert str(world.root.parent) not in payload and SECRET not in payload
     assert _dump(world) == before
 

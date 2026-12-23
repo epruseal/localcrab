@@ -814,7 +814,7 @@ def test_t39_post_check_reports_integrity_failure(tmp_path, monkeypatch):
     damaged = _set_copy(set_dir, tmp_path, "zeroed")
     _zero_page_that_only_integrity_check_sees(set_dir / "single.db", damaged / "single.db")
     _rewrite_manifest_hashes(damaged)
-    monkeypatch.setattr(sr, "verify_backup_set", lambda path: None)  # P2를 우회해 S8까지 보낸다
+    monkeypatch.setattr(sr, "verify_backup_set", lambda path, **_kwargs: None)  # P2를 우회해 S8까지 보낸다
     rc, out = _restore(damaged, settings, apply=True)
     assert rc == 2, out
     assert "복원 파일이 세트와 다르다" in out
