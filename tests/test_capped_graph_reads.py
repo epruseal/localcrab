@@ -191,7 +191,7 @@ class TestOrder:
         _seed(store, [("hub", "p", "s"), ("a", "p", "s"), ("b", "p", "s")],
               [("hub", r, "a", "p") for r in relations[::60]] + [("b", r, "hub", "p") for r in relations[::60]])
         want = [(r, "a") for r in relations[::60]] + [(r, "b") for r in relations[::60]]
-        for limit in (1, 4, 7, 100):
+        for limit in (1, 3, 4, 6, 100):
             assert _related(store.find_by_relations("hub", relations, "both", limit)) == want[:limit]
             assert _related(store.find_by_relations_scoped("hub", relations, ["p"], "both", limit)) == want[:limit]
 
