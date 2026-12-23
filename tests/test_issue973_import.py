@@ -202,7 +202,11 @@ def test_a_folder_that_only_ran_init_is_imported(new) -> None:  # noqa: F811
     code, said = command("--apply")
     assert code == 0, said
     assert os.listdir(new / KEPT) == ["opencrab.db"] and usage(new) == 0
-    _close_all(_make_four(settings_for(new, EMBED_DIM=8)))
+    stores = _make_four(settings_for(new, EMBED_DIM=8))
+    try:
+        assert [store.available for store in stores] == [True] * 4
+    finally:
+        _close_all(stores)
     assert command("--undo", "--apply")[0] == 0
     assert {name for name in names(new) if not name.startswith("single-root.undone-")} == {"opencrab.db", "billing.db"}
 
@@ -381,10 +385,15 @@ def test_no_process_opens_the_old_files_during_the_import(five, monkeypatch) -> 
     assert said == [["database is locked"] * len(OLD)]
 
 
-def test_an_open_single_file_stops_the_undo(five) -> None:
+@pytest.mark.parametrize("opened", [
+    "from opencrab.stores.factory import make_sql_store; store = make_sql_store(Settings()); print(store.available, flush=True)",
+    # 여는 도중의 프로세스는 수명 잠금만 쥐고 있다.
+    "from opencrab.locking import acquire_file_lock; lock = acquire_file_lock('single.db.lifetime.lock', "
+    "Settings().local_data_dir, shared=True, timeout=0); print(True, flush=True)",
+], ids=["open", "opening"])
+def test_an_open_single_file_stops_the_undo(five, opened) -> None:
     assert command("--apply")[0] == 0
-    code = ("import sys\nfrom opencrab.config import Settings\nfrom opencrab.stores.factory import make_sql_store\n"
-            "store = make_sql_store(Settings()); print(store.available, flush=True); sys.stdin.read()\n")
+    code = f"import sys\nfrom opencrab.config import Settings\n{opened}\nsys.stdin.read()\n"
     holder = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                               env={**_ENV, "LOCAL_DATA_DIR": str(five.folder), "EMBED_DIM": "4"})
     try:
@@ -453,16 +462,22 @@ def test_a_folder_imported_while_a_store_opens_is_refused(five, monkeypatch, mak
     check_content(five, single=True)
 
 
-def test_a_store_that_is_opened_directly_does_not_use_the_moved_file(five, monkeypatch) -> None:
-    """스크립트는 factory를 거치지 않는다. 그런 저장소는 비가용이 된다."""
+@pytest.mark.parametrize("moment", ["before", "after"])
+def test_a_store_that_is_opened_directly_does_not_use_the_moved_file(five, monkeypatch, moment) -> None:
+    """스크립트는 factory를 거치지 않는다. 그런 저장소는 비가용이 되고 옛 이름의 파일에 쓰지 않는다."""
     from opencrab.stores import _sqlite_base
     from opencrab.stores.local_graph_store import LocalGraphStore
 
     proxy = SimpleNamespace(**vars(sqlite3))
-    patched(monkeypatch, proxy, "connect", after=once(five.folder))
+    patched(monkeypatch, proxy, "connect", **{moment: once(five.folder)})
     monkeypatch.setattr(_sqlite_base, "sqlite3", proxy)
     with closing(LocalGraphStore(str(five.folder / "graph.db"))) as graph:
         assert not graph.available
+    # 검사와 연결 사이의 짧은 틈에는 빈 파일이 생길 수 있다. 다음 시작이 거부하며 알린다.
+    assert set(OLD) & names(five.folder) == ({"graph.db"} if moment == "before" else set())
+    if moment == "before":
+        with closing(sqlite3.connect(five.folder / "graph.db")) as conn:
+            assert conn.execute("SELECT count(*) FROM sqlite_master").fetchone() == (0,)
 
 
 def test_vectors_outside_the_folder_are_refused_after_an_import(new, monkeypatch) -> None:  # noqa: F811
@@ -652,18 +667,35 @@ def test_a_file_made_during_the_moves_is_reported(five, monkeypatch) -> None:
     check_content(five, single=True)
 
 
-def test_commits_that_are_only_in_the_wal_survive_a_real_kill(five) -> None:
-    """앞의 프로세스가 WAL에만 남기고 죽었고, 가져오기도 옮기는 도중에 SIGKILL로 끊긴다."""
-    folder = five.folder
+def write_and_die(five) -> dict[str, str]:
+    """노드 하나를 WAL에만 남기고 죽는 프로세스. 쓴 환경을 돌려준다."""
     wal = ("import os, signal, sys\n"
            "from opencrab.config import Settings\n"
            "from opencrab.stores.factory import make_graph_store\n"
            "graph = make_graph_store(Settings())\n"
            "graph.upsert_node('Entity', 'wal', {'pack_id': sys.argv[1], 'name': 'wal'})\n"
            "os.kill(os.getpid(), signal.SIGKILL)\n")
-    env = {**_ENV, "LOCAL_DATA_DIR": str(folder), "EMBED_DIM": "4"}
+    env = {**_ENV, "LOCAL_DATA_DIR": str(five.folder), "EMBED_DIM": "4"}
     assert subprocess.run([sys.executable, "-c", wal, five.pack], env=env, capture_output=True).returncode == -signal.SIGKILL
-    assert (folder / "graph.db-wal").stat().st_size > 0
+    assert (five.folder / "graph.db-wal").stat().st_size > 0
+    return env
+
+
+def test_a_write_after_a_stop_before_the_first_move_is_imported(five, monkeypatch) -> None:
+    """첫 파일을 옮기기 전에 끊긴 폴더는 아직 다섯 파일이다. 그 뒤의 쓰기가 앞의 사본 때문에 빠지지 않는다."""
+    from opencrab.stores.single_import import import_folder
+
+    run_killed(monkeypatch, lambda: import_folder(settings_for(five.folder)), 1, after=True)
+    write_and_die(five)
+    code, said = command("--apply")
+    assert code == 0, said
+    assert node_ids(five.folder / "single.db") == {"n1", "wal"}
+
+
+def test_commits_that_are_only_in_the_wal_survive_a_real_kill(five) -> None:
+    """앞의 프로세스가 WAL에만 남기고 죽었고, 가져오기도 옮기는 도중에 SIGKILL로 끊긴다."""
+    folder = five.folder
+    env = write_and_die(five)
     stop = ("import os, signal\n"
             "from opencrab.config import Settings\n"
             "from opencrab.stores import _single_layout\n"
