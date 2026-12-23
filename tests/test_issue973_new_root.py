@@ -42,12 +42,16 @@ def settings_for(folder: Path, **overrides):
 
 
 def snapshot(folder: Path) -> dict[str, str]:
+    """파일마다 내용의 해시. 잠금 파일은 쥔 쪽의 기록이 바뀌므로 이름만 본다."""
     if not folder.exists():
         return {"": "missing"}
-    return {
-        str(path.relative_to(folder)): hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "folder"
-        for path in sorted(folder.rglob("*"))
-    }
+
+    def content(path: Path) -> str:
+        if not path.is_file() or path.name.endswith(".lock"):
+            return "folder" if path.is_dir() else "lock"
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    return {str(path.relative_to(folder)): content(path) for path in sorted(folder.rglob("*"))}
 
 
 def restore(set_dir, settings, *, apply=True) -> tuple[int, str]:
@@ -211,6 +215,21 @@ def test_a_damaged_set_leaves_the_folder_new(lost):
     with open(lost.set_dir / "billing.db", "ab") as handle:
         handle.write(b"x")
     assert restore(lost.set_dir, settings_for(lost.folder))[0] == 1
+    assert not lost.folder.exists()
+
+
+def test_a_set_that_lost_a_table_leaves_the_folder_new(lost):
+    from tests.test_single_restore import _rewrite_manifest_hashes
+
+    conn = sqlite3.connect(lost.set_dir / "single.db")
+    try:
+        conn.execute("DROP TABLE doc_nodes")
+        conn.commit()
+    finally:
+        conn.close()
+    _rewrite_manifest_hashes(lost.set_dir)
+    rc, said = restore(lost.set_dir, settings_for(lost.folder))
+    assert rc == 1 and "doc_nodes" in said, said
     assert not lost.folder.exists()
 
 
@@ -441,6 +460,7 @@ def assert_closed(folder: Path) -> None:
         factory.make_sql_store(settings_for(folder, SINGLE_SQLITE_FILE=str(folder / "single.db")))
     after = snapshot(folder)
     assert {name for name in after if name not in before} <= LOCKS
+    assert {name: after.get(name) for name in before} == before
 
 
 @pytest.mark.parametrize("after", [False, True], ids=["before", "after"])
