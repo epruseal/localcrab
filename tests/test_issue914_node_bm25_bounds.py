@@ -318,11 +318,8 @@ def test_a_private_database_keeps_its_only_connection(tmp_path, monkeypatch):
 def test_a_search_in_the_callers_transaction_changes_neither_it_nor_the_timeout(tmp_path, monkeypatch):
     """소진은 ``BEGIN``을 열 수 없으므로 연결에 손대기 전에 돌아간다."""
     store = _small(tmp_path)
-
-    def touched(*args, **kwargs):
-        raise AssertionError("the drain changed the timeout inside the caller's transaction")
-
-    monkeypatch.setattr(store, "_restore_busy_timeout", touched)
+    touched = []  # 소진은 오류를 삼키므로 부른 사실을 남겨 두고 본다.
+    monkeypatch.setattr(store, "_restore_busy_timeout", lambda *args: touched.append(args))
     conn = store._conn
     conn.execute("BEGIN")
     conn.execute("INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) VALUES (?, ?, ?, ?, ?)",
@@ -331,7 +328,7 @@ def test_a_search_in_the_callers_transaction_changes_neither_it_nor_the_timeout(
     assert hits and warnings == [nbm.PENDING_WARNING.format(n=1)]
     with pytest.raises(sqlite3.OperationalError, match="within a transaction"):
         store.node_bm25_verify()
-    assert store._conn is conn and conn.in_transaction
+    assert store._conn is conn and conn.in_transaction and touched == []
     conn.commit()
     monkeypatch.undo()
     assert "mine" in [h["node_id"] for h in store.node_bm25_search("steel", pack_ids=["p0"])[0]]
