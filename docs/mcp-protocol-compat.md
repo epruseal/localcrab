@@ -17,7 +17,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 - `server/discover`: resultType/supportedVersions/capabilities/instructions/ttlMs/`cacheScope: "public"` + `_meta.serverInfo`.
 - `tools/list`: resultType, ttlMs, **`cacheScope: "private"`** (#150 — 목록이 principal 별로 달라 공유 캐시 금지), 결정적 순서(레지스트리 `order=` 고정), 단일 페이지(`nextCursor` 없음, 임의 cursor 제시는 -32602).
-- `tools/call`: resultType, `isError` (도구가 예외를 던진 경우와 예외 없이 최상위 `{"error": ...}` 를 반환한 경우, 또는 `pack_ingest`가 `status: "partial"`을 반환한 경우 true). `ontology_add_node`와 `ontology_add_edge`는 그래프 저장소가 쓰기를 확인하지 않으면(`stores.graph`가 `ok`나 `ok (...)`가 아니면) 영수증에 고정 문구의 최상위 `error`를 더해 돌려준다(#925). 그래서 이 규칙으로 실패가 된다. 영수증의 다른 필드는 그대로다. 필수 저장소는 그래프 하나다. 선택 저장소(docs, sql, vector)만 실패하고 그래프에 남은 쓰기는 성공이며 `stores`가 그 상태를 알린다. 단일 SQLite 파일과 PostgreSQL 작업 단위에서는 노드의 docs, sql, vector 실패와 엣지의 sql 실패가 그래프 쓰기까지 되돌리므로 실패다. 재현: `pytest tests/test_issue925_graph_write_is_error.py`. `pack_create`는 요청한 노드, 엣지, 원문 중 저장되지 않은 것이 있으면 최상위 `error`와 `registry_status: "ready"`를 더해 돌려주므로 두 세대 모두 실패가 된다(#928). 자세한 규칙은 아래 "pack_create의 일부 저장과 끊긴 생성"에 있다. `harness_promotion_apply`는 `dry_run`이 아닌 적용에서 저장되지 않은 노드나 엣지가 하나라도 있으면 최상위 `error`를 더해 돌려주므로 실패가 된다(#613). 자세한 규칙은 아래 "harness_promotion_apply의 일부 저장"에 있다. 미지 도구는 **-32602** (legacy 는 종전대로 -32601).
+- `tools/call`: resultType, `isError` (도구가 예외를 던진 경우와 예외 없이 최상위 `{"error": ...}` 를 반환한 경우, 또는 `pack_ingest`가 `status: "partial"`을 반환한 경우 true). `ontology_add_node`와 `ontology_add_edge`는 그래프 저장소가 쓰기를 확인하지 않으면(`stores.graph`가 `ok`나 `ok (...)`가 아니면) 영수증에 고정 문구의 최상위 `error`를 더해 돌려준다(#925). 그래서 이 규칙으로 실패가 된다. 영수증의 다른 필드는 그대로다. 필수 저장소는 그래프 하나다. 선택 저장소(docs, sql, vector)만 실패하고 그래프에 남은 쓰기는 성공이며 `stores`가 그 상태를 알린다. 단일 SQLite 파일과 PostgreSQL 작업 단위에서는 노드의 docs, sql, vector 실패와 엣지의 sql 실패가 그래프 쓰기까지 되돌리므로 실패다. 팩이 삭제 대기이거나 새 세대로 바뀌어 거부한 쓰기의 영수증에는 `refused: "pack_changed"`가 더 있다(#952). `pack_id`를 생략했고 기본 팩이 삭제 대기이면 쓰기를 시작하기 전에 거부하므로 영수증이 없다. 그때는 `error`에 예외 형 이름 `PackStateChangedError`가 있다. 재현: `pytest tests/test_issue925_graph_write_is_error.py tests/test_issue948_rest_source_write_status.py`. `pack_create`는 요청한 노드, 엣지, 원문 중 저장되지 않은 것이 있으면 최상위 `error`와 `registry_status: "ready"`를 더해 돌려주므로 두 세대 모두 실패가 된다(#928). 자세한 규칙은 아래 "pack_create의 일부 저장과 끊긴 생성"에 있다. `harness_promotion_apply`는 `dry_run`이 아닌 적용에서 저장되지 않은 노드나 엣지가 하나라도 있으면 최상위 `error`를 더해 돌려주므로 실패가 된다(#613). 자세한 규칙은 아래 "harness_promotion_apply의 일부 저장"에 있다. 미지 도구는 **-32602** (legacy 는 종전대로 -32601).
 - `ping`·`initialize` 는 modern 에서 제거된 메서드 → -32601.
 - 오류: 미지원 버전 → **-32022** + `data.supported/requested`, `_meta` 필수 필드 누락·malformed → -32602.
 - 모든 modern result 에 `_meta.io.modelcontextprotocol/serverInfo` 를 싣는다(오류 응답에는 싣지 않음).
@@ -73,9 +73,11 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 조건을 만족하지 않으면 `pack_create`는 다른 id로 새 팩을 만들고, `pack_ingest`는 팩이 없을 때와 같은 응답을 준다. 확인하지 못한 경우도 같다. 이어 가는 요청은 내용을 처음부터 다시 쓰므로 과금 이벤트(`on_ingest`)가 한 번 더 기록될 수 있다. 지우는 방법과 운영 제약은 `docs/pack-contract-layer.md`의 "끊긴 팩 생성" 절에 있다.
 
-**앵커를 쓰지 못한 생성.** 내용을 쓰기 전에 실패한다. 응답은 `error`, `pack_id`, `registry_status`만 싣고 `status`는 없다. 등록부는 `partial`로 남고, 이 팩은 읽히지도 이어지지도 않는다. 저장된 내용이 없으므로 `pack_create`로 다시 보내면 다른 id의 새 팩이 된다. 단일 SQLite 파일은 노드 하나의 모든 저장소 쓰기를 한 트랜잭션으로 묶는다. 그래서 문서 저장소를 쓸 수 없는 경우도 여기에 해당하고, `anchor_errors`만 있는 결과는 나오지 않는다.
+**앵커를 쓰지 못한 생성.** 내용을 쓰기 전에 실패한다. 응답은 `error`, `pack_id`, `registry_status`만 싣고 `status`는 없다. 등록부는 `partial`로 남고, 이 팩은 읽히지도 이어지지도 않는다. 저장된 내용이 없으므로 `pack_create`로 다시 보내면 다른 id의 새 팩이 된다. 단일 SQLite 파일은 노드 하나의 모든 저장소 쓰기를 한 트랜잭션으로 묶는다. 그래서 앵커를 쓸 때 문서 저장소가 실패한 경우도 여기에 해당하고, `anchor_errors`만 있는 결과는 나오지 않는다.
 
-재현: `pytest tests/test_issue939_pack_create_incomplete.py`.
+**등록하지 못한 생성.** 서버는 id를 예약하기 전에 그 id의 내용이 남아 있는지 모든 저장소에서 확인한다(#920). 저장소를 읽지 못하면 등록부에 행을 만들지 않고 `pack registration failed (<형 이름>)`만 담은 오류로 끝난다. 같은 요청을 그대로 다시 보내면 된다.
+
+재현: `pytest tests/test_issue939_pack_create_incomplete.py tests/test_issue920_leftover_pack_id.py`.
 
 ## pack_ingest partial 결과의 retryable 표
 
