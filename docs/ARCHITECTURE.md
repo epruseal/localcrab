@@ -440,7 +440,9 @@ table 교체 없이 receipt만 기록하고, 다른 상태는 target conflict로
 ### 데이터 디렉터리 구조
 
 새 설치의 단일 파일 배치에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`,
-`single.db.lifetime.lock`이 있다. 아래는 다섯 파일 배치다.
+`single.db.lifetime.lock`이 있다. `opencrab storage import`로 바꾼 폴더에는 옛 파일을 보존한
+`five-files.before-import/`가 더 있다([이관 문서 24절](./migrations.md#24-있는-폴더를-그-자리에서-단일-파일로)).
+아래는 다섯 파일 배치다.
 
 ```
 <LOCAL_DATA_DIR>/

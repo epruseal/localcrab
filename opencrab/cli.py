@@ -419,9 +419,11 @@ def init(force: bool) -> None:
             Panel(
                 "[bold]Next steps:[/bold]\n\n"
                 "1. Optional: edit [cyan].env[/cyan] to change LOCAL_DATA_DIR.\n"
-                "2. Add to Claude Code MCP config:\n"
+                "2. Prepare embeddings before you write content:\n"
+                "   start the server at OPENAI_API_BASE, or run [cyan]pip install 'opencrab\\[gguf]'[/cyan]\n"
+                "3. Add to Claude Code MCP config:\n"
                 "   [cyan]claude mcp add opencrab -- opencrab serve[/cyan]\n"
-                "3. Seed example data:\n"
+                "4. Seed example data:\n"
                 "   [cyan]python scripts/seed_ontology.py[/cyan]",
                 title="OpenCrab Setup",
                 border_style="green",
