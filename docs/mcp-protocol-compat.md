@@ -25,10 +25,32 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 ### Streamable HTTP 전송 (modern 단일 요청)
 
 - 표준 헤더 필수: `MCP-Protocol-Version`(바디 `_meta` 값과 일치), `Mcp-Method`(바디 method 와 일치), `tools/call` 은 `Mcp-Name`(바디 `params.name` 과 일치, `=?base64?…?=` sentinel 디코딩 지원). 위반 → 400 + **-32020**. **헤더 검증이 바디 검증보다 먼저다**: `_meta` 없는 `server/discover` 는 HTTP 에서 -32020, stdio(헤더 계층 없음)에서 -32602.
-- 상태 매핑: 미지 메서드 -32601 → **404**, 검증 계열(-32700/-32600/-32602/-32020/-32021/-32022) → **400**, 그 외(-32603 포함)는 종전대로 200 (스펙 무규정 — 최소 이탈). **legacy 비활성(modern-only) 구성에서는 이 매핑이 모든 단일 요청에 적용된다(#250)**: legacy 형상 요청의 거부도 400 이고, 오류 봉투는 이 status 정합 수정 전후로 불변이다(같은 구성에서 HTTP status 만 바뀐다). 같은 구성에서 배열 바디(빈 배열 포함)와 비객체 바디는 400 + -32600 단일 오류 객체로, legacy 형상 알림은 400 빈 바디로 거부된다.
-- JSON-RPC **배치 배열은 legacy 전용 LocalCrab 확장**이다 (2026-07-28 은 POST 당 요청 1건). modern 표식(원소의 modern `_meta`·`server/discover`·비-dict `_meta`, 또는 modern 버전 헤더)이 있는 배열은 400 + -32600.
+- 상태 매핑: 미지 메서드 -32601 → **404**, 검증 계열(-32700/-32600/-32602/-32020/-32021/-32022) → **400**, 그 외(-32603 포함)는 종전대로 200 (스펙 무규정 — 최소 이탈). **legacy 비활성(modern-only) 구성에서는 이 매핑이 모든 단일 요청에 적용된다(#250)**: legacy 형상 요청의 거부도 400 이고, 오류 봉투는 이 status 정합 수정 전후로 불변이다(같은 구성에서 HTTP status 만 바뀐다). 같은 구성에서 배열 바디(빈 배열 포함)는 400 + -32600 단일 오류 객체로, legacy 형상 알림은 400 빈 바디로 거부된다. 객체도 배열도 아닌 바디는 모든 구성에서 400 + -32600이다(#1051. 전에는 legacy를 켠 구성이 500을 냈다).
+- JSON-RPC **배치 배열은 legacy 전용 LocalCrab 확장**이다 (2026-07-28 은 POST 당 요청 1건). modern 표식(원소의 modern `_meta`·`server/discover`·비-dict `_meta`, 또는 modern 버전 헤더)이 있는 배열은 400 + -32600. 받아들인 배열 안에 객체가 아닌 원소가 있으면 그 원소에만 `id`가 `null`인 -32600을 넣고 나머지는 처리한다(#1051).
 - `GET /mcp`·`DELETE /mcp` → **405** (`Allow: POST`). 2026-07-28 규정이며 legacy Streamable HTTP 도 세션 미발급 서버의 405 를 허용한다. (변경 전 DELETE 는 200 ack 였다.)
 - **Origin 검증**(모든 `/mcp` 요청, 라우팅·인증보다 앞): Origin 헤더 부재 → 통과(비브라우저 클라이언트). loopback(`localhost`/`127.0.0.1`/`[::1]`, 임의 포트) → 통과. `MCP_ALLOWED_ORIGINS` 정확 일치 → 통과. 그 외 → **403**(no-store). DNS rebinding 방어의 스펙 MUST.
+
+### stdio 전송
+
+한 줄이 요청 하나다. 객체가 아닌 JSON 값은 배열까지 모두 `id`가 `null`인 -32600으로 답하고 다음 줄을 읽는다(#1051). stdio는 배치를 받지 않는다. 읽지 못한 줄은 -32700이다. 재현: `pytest tests/test_issue1051_stdio_non_object_lines.py`.
+
+## 사용자가 정해지기 전에 답하는 요청 (#169)
+
+서버는 아래 표의 메서드에만 사용자 없이 결과를 준다. 결과에 담을 수 있는 것은 서버의 이름과 판, 지원하는 규약의 판, 고정된 설명 글이다. 등록된 도구의 목록, 팩, 사용자 정보는 담지 않고 저장소도 열지 않는다. HTTP의 `/mcp`는 토큰을 먼저 확인하므로 이 규칙은 처리기 자체의 두 번째 경계다.
+
+| 메서드 | 결과에 담는 것 | 사용자 없이 답해도 되는 까닭 |
+|---|---|---|
+| `initialize` | 고른 규약의 판, 도구 기능이 있다는 표시, 서버의 이름과 판, 설명 글 | 클라이언트가 규약을 정하는 첫 요청이다. 답은 설정과 상수뿐이다 |
+| `ping` | `status`와 서버의 이름 | 연결 확인이다 |
+| `notifications/`로 시작하는 이름에 `id`를 붙인 legacy 요청 | `null` | 규약에 없는 형태다. 받았다는 것만 알린다. modern은 답하지 않는다 |
+| `server/discover` | 지원하는 modern 판, 도구 기능이 있다는 표시, 설명 글, 캐시 힌트, 서버의 이름과 판 | `initialize`와 같은 정보의 modern 형태다. 모든 호출자에게 같다 |
+
+- 설명 글은 `opencrab/mcp/server.py`의 상수 `INSTRUCTIONS`다. 사용법에 도구 이름 둘을 적지만, 등록된 목록이나 호출자에 따라 달라지지 않는다.
+- 결과가 아닌 답은 둘이다. 형상이 틀린 요청과 모르는 메서드에는 요청이 보낸 값과 지원하는 판만 담은 JSON-RPC 오류로 답한다. 알림(`id`가 없는 요청)에는 답하지 않는다.
+- `tools/list`와 `tools/call`은 사용자가 있어야 한다. 없으면 있는 도구와 없는 도구에 같은 -32603으로 답한다.
+- 새 메서드나 이름의 접두사를 더하거나 설명 글에 도구 이름을 더하면 시험이 실패한다. 사용자 없이 답해야 하는 메서드면 이 표에 까닭과 함께 적고, 아니면 시험의 `_NEEDS_USER`에 넣는다.
+
+재현: `pytest tests/test_issue169_answers_without_a_user.py`.
 
 ## legacy 경로 계약 (호환 계층)
 
@@ -36,19 +58,26 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 **`tools/call` 형상 검증(#251)**: legacy 도 modern 과 **같은** 공유 검증기(`validate_tools_call_params`)를 dispatch 이전에 통과한다 — 비문자열 `name`, truthy 비객체 `arguments`, 비객체 `params` 는 -32602 다. 전에는 이 형상들이 dispatch 안에서 터져 내부 TypeError 가 JSON-RPC **성공 봉투**에 실려 나가거나(-32601 로 갈리거나) -32603 이 됐다. 도구를 실행시키던 입력은 하나도 바뀌지 않았다. 남은 era 차이는 정확히 하나: legacy 는 present + **falsy** 비객체 `arguments`(`null`/`[]`/`0`/`0.0`/`false`/`""`)를 종전대로 `{}` 로 정규화해 **도구를 실행한다**(modern 은 -32602). 그 형상은 오늘 성공하는 호출이므로 legacy 경로와 함께 유지한다(`docs/mcp-legacy-transition.md` §3).
 
-## tools/call 인자 이름 검증 (#627)
+## tools/call 인자 검증 (#627, #1148)
 
-두 세대 모두 `dispatch_tool`이 도구 함수를 부르기 전에 인자 이름을 그 도구의 `inputSchema`와 대조한다. 이 대조는 권한 확인과 `tenant_id`/`subject_id` 거부 뒤, write.lock 획득 앞에서 한다. `properties`에 없는 이름이나 `required`에 있는데 빠진 이름이 있으면 도구 함수를 부르지 않는다.
+두 세대 모두 `dispatch_tool`이 도구 함수를 부르기 전에 인자의 이름과 값을 그 도구의 `inputSchema`와 대조한다. 이 대조는 권한 확인과 `tenant_id`/`subject_id` 거부 뒤, write.lock 획득 앞에서 한다. `properties`에 없는 이름이나 `required`에 있는데 빠진 이름이 있거나, 값이 아래 규칙에 어긋나면 도구 함수를 부르지 않는다.
 
-`id`가 있는 요청의 응답은 거부된 이름을 담은 최상위 `{"error": ...}` 도구 결과다. 스키마 밖 이름이 있으면 그 도구가 받는 이름도 함께 담는다. JSON-RPC 오류가 아니며, 두 세대 모두 위 규칙대로 `isError`가 true다. 거부 기록은 WARNING 수준이고 호출자가 보낸 키 이름을 싣지 않으며 ERROR와 Traceback을 남기지 않는다.
+`id`가 있는 요청의 응답은 거부된 이름과 어긴 규칙을 담은 최상위 `{"error": ...}` 도구 결과다. 스키마 밖 이름이 있으면 그 도구가 받는 이름도 함께 담는다. JSON-RPC 오류가 아니며, 두 세대 모두 위 규칙대로 `isError`가 true다. 거부 기록은 WARNING 수준이고 호출자가 보낸 키 이름과 값을 싣지 않으며 ERROR와 Traceback을 남기지 않는다.
 
-값의 타입과 중첩 객체 안의 키는 대조하지 않는다. 도구 본문이 던진 예외는 종전대로 ERROR와 Traceback으로 기록한다. 대조의 전제인 스키마와 함수 시그니처의 일치는 레지스트리 계약 시험이 고정한다.
+값은 최상위 인자와 목록 원소의 `type`, `enum`, `minimum`, `maximum`을 대조한다. 객체 안은 대조하지 않는다.
 
-재현: `pytest tests/test_issue627_tool_argument_validation.py tests/test_tool_registry_contract.py::TestInputSchemaMatchesHandlerSignature`.
+- 글자 자리의 수, 참거짓 자리의 0과 1, 목록 자리의 글자를 바꿔 주지 않는다. 참거짓은 정수나 수가 아니다. 5.0은 정수이고 도구는 5로 받는다.
+- 선택 인자의 `null`은 모든 도구에서 생략과 같다(#1177). 도구에 넘기기 전에 빼므로 그 인자의 기본값이 쓰인다. 필수 인자의 `null`은 오류다.
+- `enum`이 있는 선택 인자의 빈 글자는 도구에 그대로 넘긴다. `ontology_list_nodes`의 빈 `space`는 거르지 않는다는 뜻이고 `ontology_impact`의 빈 `change_type`은 기본값이다. 그 밖의 도구는 빈 글자를 오류로 답한다.
+- 공간, `change_type`, 레버의 `direction`과 `tool_search`의 `access`에 적힌 허용 값은 코드의 표에서 만든다.
+
+도구 본문이 던진 예외는 종전대로 ERROR와 Traceback으로 기록한다. 대조의 전제인 스키마와 함수 시그니처의 일치는 레지스트리 계약 시험이 고정한다.
+
+재현: `pytest tests/test_issue627_tool_argument_validation.py tests/test_issue1148_argument_values.py tests/test_tool_registry_contract.py::TestInputSchemaMatchesHandlerSignature`.
 
 ## harness_promotion_apply의 일부 저장 (#613)
 
-- `summary.nodes_written`과 `edges_written`은 그래프가 확인한 쓰기만 센다. 과금은 같은 노드 수를 쓴다.
+- `summary.nodes_written`과 `edges_written`은 그래프가 확인한 쓰기만 센다. 과금은 같은 노드 수를 쓰고, 같은 기록의 `metadata.edge_count`에 엣지 수를 남긴다. 엣지만 저장된 승격은 `count`가 0인 기록이 된다(#115).
 - 저장이 확인되지 않은 항목은 모두 `errors`에 있다. 그래프가 커밋한 뒤 예외를 낸 쓰기도 여기에 들며, 같은 내용으로 다시 적용해도 된다. 노드는 `node_id`로, 엣지는 `edge`(`<from>-[<relation>]-><to>`)로 가리킨다. `index`는 `package.nodes`나 `package.edges` 안의 위치(0부터)다. 같은 식별자가 두 번 든 패키지에서 어느 항목이 실패했는지 가린다. 그래프가 확인하지 않은 쓰기는 고정 문구의 `error`와 그 쓰기의 `stores`를 싣는다. 이유는 `stores.graph`에 있다. 문법, 속성 스키마나 신원 충돌로 거부된 항목은 `error`가 그 이유를 적는다. 속성 스키마 거부는 첫 속성의 이름과 규칙만 적는다. 어느 거부에도 속성 값은 적지 않는다.
 - `node_receipts`와 `edge_receipts`는 쓰기 호출의 기록이다. 그래프가 확인하지 않은 쓰기의 영수증도 남는다. 저장 여부는 목록 길이가 아니라 `summary`와 `errors`로 판단한다.
 - 선택 저장소(docs, sql, vector)만 실패한 쓰기는 저장된 것으로 세고 `stores`가 그 상태를 알린다(#925와 같다).
@@ -104,39 +133,62 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 | 경로 | 오류 | 분류 | 코드 |
 |---|---|---|---|
+| 노드 루프, 엣지 루프, 텍스트(두 분기) | 저장소를 읽지 않는 모양 검사가 거부했거나 그래프가 스스로 쓰는 속성 이름을 적음(아래 "항목의 모양") | 최종 | `invalid_item` |
 | 노드 루프 | 노드 id가 판본 예약 접두사(`vrev:`, `evt:`, `ver:`)를 씀(#808 W-07) | 최종 | `reserved_id` |
 | 노드 루프 | 소유권 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
-| 노드 루프 | 그래프가 노드 식별 충돌로 거부 | 최종 | `node_identity_conflict` |
-| 노드 루프 | 문법 거부(노드 유형 확인, 또는 속성 검증: 필수 속성, null 허용, enum, 타입) | 최종 | `grammar_rejected` |
+| 노드 루프 | 그래프가 노드 식별 충돌로 거부. 이 팩의 노드면 `ontology_add_node`와 같은 문장이 다른 속성의 이름을 알린다(#1170) | 최종 | `node_identity_conflict` |
+| 노드 루프 | 문법 거부(노드 유형 확인, 또는 속성 검증: 필수 속성, null 허용, enum, 타입, 또는 `promoted`인 새 `Claim`(#1090)) | 최종 | `grammar_rejected` |
 | 노드 루프 | probe 확인 불능, 저장 실패, 문법 검증을 실행하지 못한 예외, 그 밖의 예외 | 재시도 | |
 | 엣지 루프 | 출발 id가 판본 예약 접두사를 씀. 도착 쪽 예약 id는 막지 않는다 | 최종 | `reserved_id` |
-| 엣지 루프 | 소유권 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
-| 엣지 루프 | 문법 거부(관계 확인) | 최종 | `grammar_rejected` |
-| 엣지 루프 | probe 확인 불능, 끝점 미해결, 엣지 식별 충돌(두 끝점 뒤에 `ontology_add_edge`와 같은 문장이 온다), 저장 실패, 그 밖의 예외 | 재시도 | |
+| 엣지 루프 | 소유권 probe가 같은 엣지의 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
+| 엣지 루프 | 문법 거부(관계 확인, 적은 공간이 끝점 노드의 실제 공간과 다름, 또는 유형 스키마가 `reject`로 선언한 최대 개수를 넘음(#1093)) | 최종 | `grammar_rejected` |
+| 엣지 루프 | 끝점 노드가 타 팩의 것(#1158). `ontology_add_edge`와 같은 문장이 온다 | 최종 | `foreign_pack_identity` |
+| 엣지 루프 | 같은 엣지가 다른 속성으로 이미 있음. 두 끝점 뒤에 `ontology_add_edge`와 같은 문장이 온다 | 최종 | `edge_identity_conflict` |
+| 엣지 루프 | 끝점 노드가 없고, 같은 요청에 있는 그 노드가 모양이나 문법 때문에 최종 거부됨. 코드는 그 노드의 것이다 | 최종 | `invalid_item` |
+| 엣지 루프 | 그 밖에 끝점 노드가 없음. 노드가 뒤에 생길 수 있다. `no match (missing node: <공간>/<id>)`가 없는 노드를 모두 알린다 | 재시도 | |
+| 엣지 루프 | probe나 끝점의 소유를 확인하지 못함, 저장 실패, 그 밖의 예외 | 재시도 | |
 | 텍스트(두 분기) | `source_id`가 판본 예약 접두사를 씀. 본문을 쓰지 않는다 | 최종 | `reserved_id` |
 | 텍스트(`text_as_node` true) | 소유권 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
 | 텍스트 | 노드 식별 충돌이고 대상이 같은 팩의 evidence LogEntry나 TextUnit이 아님이 확정, 또는 첫 파생 id(`#text`)를 만들 수 없음 | 최종 | `node_identity_conflict` |
+| 텍스트(직접, 파생, legacy) | 문법 거부 | 최종 | `grammar_rejected` |
 | 텍스트 | 노드 식별 충돌이고 대상 노드를 읽을 수 없음 | 재시도 | |
 | 텍스트 | 소유권 probe 확인 불능, 저장 실패, 그 밖의 예외 | 재시도 | |
 | 파생 TextUnit | 파생 id의 소유권 probe가 타 팩 귀속을 확인, 또는 마지막으로 시도한 파생 id가 식별 충돌. `#text`가 소유권 probe를 통과한 다른 노드나 다른 본문을 담고 있으면 마지막 파생 id는 본문 digest id다. 단, digest id가 id 길이 예산을 넘으면 digest id는 시도하지 않고 `#text` 충돌을 이 코드로 보고한다(아래 "이어진 세션의 본문" 절) | 최종 | `derived_id_conflict` |
-| 파생 TextUnit | probe 확인 불능, 문법 거부, 저장 실패, 그 밖의 예외 | 재시도 | |
-| legacy 텍스트(`text_as_node` false) | 소스 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
+| 파생 TextUnit | probe 확인 불능, 저장 실패, 그 밖의 예외 | 재시도 | |
+| legacy 텍스트(`text_as_node` false) | 소스 probe나 노드 쓰기가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
+| legacy 텍스트 | 저장소를 읽지 않는 입력 확인(`validate_source_input`)이 `metadata`를 거부(#662). `pack_ingest`가 넣는 `metadata`는 제목과 출처뿐이라 이 도구의 호출자는 받지 않는다 | 최종 | `invalid_source_input` |
 | legacy 텍스트 | 어느 저장소에도 원문이 저장되지 않음(#928. `source_id`가 길어 노드를 만들지 않고 문서와 벡터 저장소도 없음) | 재시도 | |
-| legacy 텍스트 | source writer가 올린 노드 식별 충돌(compare-and-swap 경쟁일 수 있음), `ValueError`, 그래프 쓰기 불가, 스키마 이전 필요, probe 확인 불능, 저장 실패 | 재시도 | |
+| legacy 텍스트 | 노드 식별 충돌이고 그 id에 TextUnit이 아닌 노드가 있음 | 최종 | `node_identity_conflict` |
+| legacy 텍스트 | 그 밖의 노드 식별 충돌(원문의 TextUnit을 바꾸는 동안의 경쟁이거나 노드를 읽지 못함), 입력 확인 뒤의 `ValueError`, 그래프 쓰기 불가, 스키마 이전 필요, probe 확인 불능, 저장 실패 | 재시도 | |
 | 텍스트(두 분기) | 같은 요청의 `source_id`와 같은 id 노드가 노드 루프의 재시도 오류로 그래프에 쓰이지 않아 본문을 보류(#484, 규칙의 정본은 `_ingest_into_pack` docstring) | 재시도 | |
-
-텍스트 경로(직접, 파생, legacy)의 문법 거부는 아직 최종 거부로 세지 않는다. 표의 해당 행은 재시도다.
+| 텍스트(두 분기) | 같은 요청의 `source_id`와 같은 id 노드를 모양 검사가 거부해 본문을 보류. 노드를 고쳐 둘을 함께 다시 보낸다 | 최종 | `invalid_item` |
 
 표에 없는 예외(예: legacy 텍스트 경로에서 위 예외 밖의 예외)는 `pack_ingest` 도구 오류로 전파되어 partial 결과를 만들지 않는다.
 
 최종 거부의 의미: 외부에서 데이터를 고치지 않는 한 같은 입력을 다시 보내도 성공할 수 없다. 클라이언트는 `retryable: false`를 읽어 재시도를 멈출 수 있다(#480).
+
+### 항목의 모양 (#1166)
+
+`nodes`와 `edges`의 항목은 쓰기 전에 모양을 본다. 이 검사는 저장소를 읽지 않고 값을 고치지 않는다. 틀린 항목은 쓰지 않고, `node_errors`나 `edge_errors`가 `nodes[1]: ...`처럼 자리(0부터)와 틀린 키와 규칙을 알린다. 값은 싣지 않는다. 나머지 항목과 본문은 계속 처리한다. 다만 `source_id`와 같은 id의 노드가 거부되면 본문도 쓰지 않는다. 본문이 그 id를 차지하면 노드를 고쳐 다시 보내도 식별 충돌로 거부되기 때문이다.
+
+- 노드의 키는 `space`, `node_type`, `node_id`, `properties`다. 엣지의 키는 `from_space`, `from_id`, `relation`, `to_space`, `to_id`, `properties`이고, `id`는 받지만 저장하지 않는다. 다른 키가 있으면 거부한다. 이름이나 설명 같은 속성은 `properties` 안에 적는다.
+- `properties`와 엣지의 `id`를 뺀 키는 모두 필수이고 비지 않은 글자다. 수나 `null`을 글자로 바꾸지 않는다.
+- `properties`는 객체이고 `null`은 생략과 같다. 안의 값은 유한한 JSON이다. 그래프가 스스로 쓰는 이름은 적을 수 없다. 노드는 `node_type`, `node_digest`, `space_id`, `property_decode_error`이고, 엣지는 `edge_key`, `from_type`, `to_type`, `edge_digest`, `property_decode_error`다. 노드의 `id`와 `node_id`, 엣지의 `from_id`, `relation`, `to_id`는 항목의 값과 같을 때만 받는다.
+- 짝이 없는 서로게이트가 든 글자는 물음표로 바꾸지 않고 거부한다. `text`, `source_id`, `title`도 같고, 그때는 본문만 쓰지 않는다.
+
+모두 쓰거나 아무것도 쓰지 않는 요청(`pack_create`, 없는 팩을 만드는 `pack_ingest(create_if_missing=true)`)은 틀린 항목이 하나라도 있으면 팩을 만들지 않는다. 응답의 `node_errors`와 `edge_errors`가 틀린 곳을 모두 알린다. `create_if_missing`의 응답은 팩이 없을 때의 오류에 이 두 목록을 더한 것이고, 다른 사용자의 비공개 팩이 있을 때도 같다. 다른 사용자의 공개 ready 팩이면 `PACK_NOT_WRITABLE`이다.
+
+`ontology_add_node`와 `ontology_add_edge`도 같은 규칙으로 거부하고 `valid: false`와 `error`를 준다. `harness_promotion_apply`와 `crabharness promotion-apply`는 `package.nodes`와 `package.edges`의 틀린 항목을 자리(`index`)와 함께 `errors`에 싣는다. 노드나 엣지를 `node`, `relations`처럼 다른 이름 아래에 적은 묶음은 아무것도 쓰지 않고 그 이름을 알린다. 묶음의 다른 여분 키는 받는다.
+
+재현: `pytest tests/test_issue1166_item_shapes.py`.
 
 ## 이어진 세션의 본문과 격리 payload 재적재 (#483, #488)
 
 같은 세션을 다른 LogEntry 속성(예: 더 늦은 `ended_at`)으로 다시 보내면 LogEntry 쓰기는 계속 `node_identity_conflict`로 거부된다. 본문은 파생 TextUnit 두 슬롯에 차례로 저장을 시도한다. Claude 세션은 LogEntry 없이 첫 본문을 `source_id` 자체에 TextUnit으로 저장한다. 그 TextUnit과 다른 본문이 오면 본문은 같은 두 슬롯에 저장을 시도한다(#488). 슬롯 규칙의 정본은 `_ingest_into_pack` docstring이다.
 
 - 슬롯 1은 `derive_text_id(source_id)`, 곧 `<id>#text`다. 슬롯 1이 비어 있으면 본문은 여기에 저장을 시도한다. 슬롯 1 id가 id 길이 예산을 넘어 만들어지지 않으면 본문은 `node_identity_conflict`로 거부된다.
-- 슬롯 1에 다른 노드나 다른 본문이 있고 소유권 probe가 통과하면 슬롯 2 `derive_text_id(source_id, digest)`에 저장을 시도한다. `digest`는 정제한 본문의 UTF-8 바이트 sha256 앞 16 hex다. 슬롯 1을 타 팩 노드가 점유하면 본문은 `derived_id_conflict`로 거부되고 슬롯 2는 시도하지 않는다. 슬롯 2 id가 id 길이 예산을 넘어 만들어지지 않을 때도 슬롯 2는 시도하지 않고 본문은 `derived_id_conflict`로 거부된다. 경계는 docstring이 정한다.
+- 슬롯 1에 다른 노드나 다른 본문이 있고 소유권 probe가 통과하면 슬롯 2 `derive_text_id(source_id, digest)`에 저장을 시도한다. `digest`는 본문의 UTF-8 바이트 sha256 앞 16 hex다. 슬롯 1을 타 팩 노드가 점유하면 본문은 `derived_id_conflict`로 거부되고 슬롯 2는 시도하지 않는다. 슬롯 2 id가 id 길이 예산을 넘어 만들어지지 않을 때도 슬롯 2는 시도하지 않고 본문은 `derived_id_conflict`로 거부된다. 경계는 docstring이 정한다.
+- 같은 본문을 제목이나 출처(`source`)만 바꿔 다시 보내면 새 노드를 만들지 않는다(#1152). `source_id`의 노드나 두 슬롯 가운데 같은 본문을 담은 노드가 있으면 `evidence_node`가 그 id이고, `text_ingested`는 true, `added_nodes`에는 더하지 않는다. `warnings`가 저장된 제목과 출처를 바꾸지 않았다고 알린다. 그 노드는 저장된 속성 그대로 다시 쓴다. 앞의 저장이 빠뜨린 벡터나 문서가 이때 채워진다. 이 쓰기는 과금하지 않는다. 본문이 있을 수 있는 노드를 읽지 못하면 새 노드를 만들지 않고 `node_identity_conflict`로 거부한다. 이때 `retryable`은 true다. 이미 저장된 사본은 지우지 않는다. `text_as_node`가 false인 요청은 전과 같이 `source_id`의 행을 고친다.
 - 같은 본문을 같은 메타데이터로 다시 보내면 같은 노드를 찾고 새 행을 만들지 않는다. 파생 슬롯의 본문은 `source_id` 속성으로 출처를 가리킨다. `source_id` 자체에 저장된 첫 본문은 그 속성이 없고 노드 id가 곧 출처다.
 
 훅의 재전송처럼 요청에 LogEntry 재기록이 들어 있다고 하자. 본문이 슬롯 1이나 슬롯 2에 저장되고 다른 오류가 없으면 결과는 partial이고 오류는 LogEntry 거부 하나다. 이때 `retryable`은 false이고 `reject_codes`는 `["node_identity_conflict"]`다. 본문이 거부되거나 다른 오류가 있으면 위 retryable 표가 각 오류의 코드를 정한다.
@@ -149,7 +201,7 @@ Claude 훅이 이어진 세션을 보내면 세션 Document와 Claim의 속성�
 
 1. 전제: 이 변경을 담은 서버를 배포했다. 훅은 `retryable: false` 영수증을 `localcrab-outbox/quarantine/`에 격리하는 판이다.
 2. 대상: 세션 payload만 다룬다. `pack_ingest` 인자에 비어 있지 않은 `text`와 `source_id`가 있고 엣지가 없다. Codex 세션 payload는 노드가 하나다. 그 노드는 `node_id`가 `source_id`와 같은 evidence/LogEntry다. Claude 세션 payload는 `source_id`가 `claude/`로 시작한다. 그 노드는 resource/Document, claim/Claim, evidence/Evidence뿐이다. 그 밖의 격리 파일은 모두 그대로 둔다. 이 절차는 본문 저장만 판정하고 다른 거부 항목(예: 낡은 훅 형식의 문법 거부)은 판정하지 않는다.
-3. 저장 확인(재전송 전후에 쓴다): 두 슬롯 id를 서버 함수 `derive_text_id(source_id)`와 `derive_text_id(source_id, digest)`로 계산한다. `digest`는 서버가 적용하는 `_clean_str`을 거친 본문의 UTF-8 바이트 sha256 앞 16 hex다. fork salt가 id 끝에 남으므로 문자열 연결로 id를 만들지 않는다. 후보 id는 이 두 슬롯 id와 `source_id` 자체다. 후보 가운데 하나가 일치하는 노드를 담으면 본문은 저장된 것이다. 일치하는 노드는 evidence/TextUnit이다. 그 `pack_id`는 payload의 팩과 같다. 그 `text`는 정제한 payload 본문과 같다. 슬롯 id의 노드는 `source_id` 속성이 payload의 `source_id`와 같아야 한다. `source_id` 자체의 노드는 id 일치로 출처를 확인한다.
+3. 저장 확인(재전송 전후에 쓴다): 두 슬롯 id를 서버 함수 `derive_text_id(source_id)`와 `derive_text_id(source_id, digest)`로 계산한다. `digest`는 본문의 UTF-8 바이트 sha256 앞 16 hex다. fork salt가 id 끝에 남으므로 문자열 연결로 id를 만들지 않는다. 후보 id는 이 두 슬롯 id와 `source_id` 자체다. 후보 가운데 하나가 일치하는 노드를 담으면 본문은 저장된 것이다. 일치하는 노드는 evidence/TextUnit이다. 그 `pack_id`는 payload의 팩과 같다. 그 `text`는 payload의 본문과 같다. 슬롯 id의 노드는 `source_id` 속성이 payload의 `source_id`와 같아야 한다. `source_id` 자체의 노드는 id 일치로 출처를 확인한다.
 4. 절차(운영자, 대상 하나씩, 클라이언트 훅 운영 절차를 따른다):
    1. 저장 확인을 한다. 참이면 본문을 잃지 않았다. 6단계로 간다.
    2. 파일을 outbox에 `reingest483-<원래 이름>`으로 복사한다. 접두는 사본과 그 재격리본을 찾기 쉽게 한다. 원본은 격리에 둔다.

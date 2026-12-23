@@ -32,6 +32,7 @@ is exactly the bug #147 had to fix.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -94,7 +95,8 @@ def users(sql):
     return {"alice": alice, "bob": bob, "carol": carol}
 
 
-def _node(graph, docs, pack_id: str, node_id: str, *, extra: dict[str, Any] | None = None):
+def _node(graph, docs, pack_id: str, node_id: str, *, extra: dict[str, Any] | None = None,
+          node_type: str = "Document", space: str = "resource"):
     """Write one node into BOTH stores, tagged with pack_id.
 
     Both, so this fixture also exercises the doc store's own doc_sources/FTS
@@ -106,8 +108,8 @@ def _node(graph, docs, pack_id: str, node_id: str, *, extra: dict[str, Any] | No
     """
     props = {"pack_id": pack_id, "node_id": node_id, "title": f"title of {node_id}"}
     props.update(extra or {})
-    graph.upsert_node("Document", node_id, dict(props), space_id="resource")
-    docs.upsert_node_doc("resource", "Document", node_id, dict(props))
+    graph.upsert_node(node_type, node_id, dict(props), space_id=space)
+    docs.upsert_node_doc(space, node_type, node_id, dict(props))
     # doc_sources too (and thus the FTS shadow table). Without it the FTS leg
     # is empty for everyone and any assertion about it is vacuous -- the
     # earlier version of this helper wrote only doc_nodes.
@@ -150,8 +152,7 @@ def ctx(graph, docs, sql):
         "sql": sql,
         "vector": MagicMock(available=False),
         "builder": MagicMock(),
-        "rebac": MagicMock(),
-        "impact": ImpactEngine(graph, sql),
+        "impact": ImpactEngine(graph),
         "hybrid": MagicMock(),
         "billing": MagicMock(),
     }
@@ -368,17 +369,19 @@ class TestNoExistenceLeak:
         """
         from opencrab.mcp.tools import ontology_lever_simulate
 
-        _node(graph, docs, PACK_B, "b-lever")
+        _node(graph, docs, PACK_B, "b-lever", node_type="Lever", space="lever")
         _node(graph, docs, PACK_B, "b-outcome")
         _node(graph, docs, PACK_B, "b-concept")
-        graph.upsert_edge("Document", "b-lever", "raises", "Document", "b-outcome", {})
-        graph.upsert_edge("Document", "b-lever", "affects", "Document", "b-concept", {})
+        graph.upsert_edge("Lever", "b-lever", "raises", "Document", "b-outcome", {})
+        graph.upsert_edge("Lever", "b-lever", "affects", "Document", "b-concept", {})
 
         with _as(ctx, seeded["alice"]):
             foreign = ontology_lever_simulate("b-lever", "raises", 0.5)
             absent = ontology_lever_simulate("no-such-lever", "raises", 0.5)
         assert foreign["predicted_outcome_changes"] == absent["predicted_outcome_changes"] == []
         assert foreign["affected_concepts"] == absent["affected_concepts"] == []
+        assert absent["found"] is False
+        assert json.dumps(foreign).replace("b-lever", "no-such-lever") == json.dumps(absent)
 
         # The other direction: bob DOES see them, so the emptiness above is
         # the scope talking and not an inert fixture.
@@ -404,22 +407,23 @@ class TestNoExistenceLeak:
         """
         from opencrab.mcp.tools import ontology_lever_simulate
 
-        _node(graph, docs, PACK_B, "b-lever2")
+        _node(graph, docs, PACK_B, "b-lever2", node_type="Lever", space="lever")
         _node(graph, docs, PACK_PUBLIC, "pub-outcome")
-        graph.upsert_edge("Document", "b-lever2", "raises", "Document", "pub-outcome", {})
+        graph.upsert_edge("Lever", "b-lever2", "raises", "Document", "pub-outcome", {})
 
         with _as(ctx, seeded["alice"]):
             foreign = ontology_lever_simulate("b-lever2", "raises", 0.5)
             absent = ontology_lever_simulate("no-such-lever", "raises", 0.5)
         assert foreign["predicted_outcome_changes"] == absent["predicted_outcome_changes"] == []
+        assert json.dumps(foreign).replace("b-lever2", "no-such-lever") == json.dumps(absent)
 
     def test_lever_relation_in_a_foreign_pack_is_not_reported(
         self, ctx, graph, docs, seeded
     ):
         """An edge with a foreign pack is hidden before relation projection.
 
-        `find_by_relations` never returns edge properties, so post-filtering
-        its results cannot see this case at all -- the relation type, and
+        `find_by_relations` did not return edge properties, so post-filtering
+        its results could not see this case at all -- the relation type, and
         the prediction derived from it, came back from a relationship the
         caller may not read. Closed by moving to a scoped relation lookup
         that constrains the edge before LIMIT. The global edge key means the
@@ -428,10 +432,10 @@ class TestNoExistenceLeak:
         """
         from opencrab.mcp.tools import ontology_lever_simulate
 
-        _node(graph, docs, PACK_A, "a-lever3")
+        _node(graph, docs, PACK_A, "a-lever3", node_type="Lever", space="lever")
         _node(graph, docs, PACK_A, "a-outcome3")
         graph.upsert_edge(
-            "Document", "a-lever3", "raises", "Document", "a-outcome3",
+            "Lever", "a-lever3", "raises", "Document", "a-outcome3",
             {"pack_id": PACK_B, "secret_note": "bob-only"},
         )
 
@@ -441,7 +445,7 @@ class TestNoExistenceLeak:
 
         with pytest.raises(EdgeIdentityConflict):
             graph.upsert_edge(
-                "Document", "a-lever3", "raises", "Document", "a-outcome3",
+                "Lever", "a-lever3", "raises", "Document", "a-outcome3",
                 {"pack_id": PACK_A},
             )
 
@@ -449,7 +453,7 @@ class TestNoExistenceLeak:
         # so the emptiness above is the edge's pack and not the lookup.
         _node(graph, docs, PACK_A, "a-outcome4")
         graph.upsert_edge(
-            "Document", "a-lever3", "raises", "Document", "a-outcome4",
+            "Lever", "a-lever3", "raises", "Document", "a-outcome4",
             {"pack_id": PACK_A},
         )
         with _as(ctx, seeded["alice"]):
@@ -468,14 +472,15 @@ class TestNoExistenceLeak:
         """
         from opencrab.mcp.tools import ontology_lever_simulate
 
-        _node(graph, docs, PACK_A, "a-lever")
+        _node(graph, docs, PACK_A, "a-lever", node_type="Lever", space="lever")
         _node(graph, docs, PACK_B, "b-outcome2")
         _node(graph, docs, PACK_B, "b-concept2")
-        graph.upsert_edge("Document", "a-lever", "raises", "Document", "b-outcome2", {})
-        graph.upsert_edge("Document", "a-lever", "affects", "Document", "b-concept2", {})
+        graph.upsert_edge("Lever", "a-lever", "raises", "Document", "b-outcome2", {})
+        graph.upsert_edge("Lever", "a-lever", "affects", "Document", "b-concept2", {})
 
         with _as(ctx, seeded["alice"]):
             got = ontology_lever_simulate("a-lever", "raises", 0.5)
+        assert got["is_lever"] is True
         assert got["predicted_outcome_changes"] == []
         assert got["affected_concepts"] == []
 
@@ -1219,7 +1224,7 @@ class TestStartupCheck:
         with pytest.raises(RegistryGraphMismatchError) as exc:
             assert_registry_covers_graph(sql, graph)
         assert "ghost-pack" in str(exc.value)
-        assert "migrate_pack_ownership" in str(exc.value)
+        assert "opencrab packs register PACK_ID --apply" in str(exc.value)
 
     def test_passes_when_the_registry_covers_every_graph_pack_id(self, sql, graph, seeded):
         assert_registry_covers_graph(sql, graph) is None
@@ -1228,8 +1233,8 @@ class TestStartupCheck:
         """The brick regression.
 
         Rows with no pack_id at all are invisible, but refusing on them
-        cannot be repaired on pg (the migration's graph backfill
-        is local-only) and is reachable through ordinary use until #148
+        cannot be repaired on pg (``packs backfill-pack-id``
+        is SQLite-only) and is reachable through ordinary use until #148
         stamps every writer. Two earlier revisions of this check refused
         here and would have bricked those deployments on first boot.
         """
@@ -1260,8 +1265,7 @@ class TestStartupCheck:
     def test_edge_only_pack_ids_are_enumerated(self, sql, graph, seeded):
         """An edge can carry a pack_id that appears on no node.
 
-        The migration's registry enumeration unions node and edge pack_ids,
-        so a guard that scans only nodes lets that pack go unregistered --
+        A guard that scans only nodes lets that pack go unregistered --
         after which scoped traversal and export drop the edge, because the
         caller's registry-derived scope cannot contain its pack.
         """

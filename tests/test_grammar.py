@@ -1,24 +1,15 @@
 """
-Tests for grammar/manifest.py, grammar/validator.py, and grammar/glossary.py.
+Tests for grammar/manifest.py and grammar/validator.py.
 
 These tests require no external services and should always pass.
 """
 
 import pytest
 
-from opencrab.grammar.glossary import (
-    IMPACT_GLOSSARY,
-    RELATION_GLOSSARY,
-    SPACE_GLOSSARY,
-    full_glossary,
-    lookup_term,
-)
 from opencrab.grammar.manifest import (
     ACTIVE_METADATA_LAYERS,
     IMPACT_CATEGORIES,
     META_EDGES,
-    REBAC_OBJECT_TYPES,
-    REBAC_PERMISSIONS,
     SPACES,
     all_node_types,
     all_relations,
@@ -30,7 +21,6 @@ from opencrab.grammar.validator import (
     validate_edge,
     validate_metadata_layer,
     validate_node,
-    validate_rebac_permission,
 )
 
 # ---------------------------------------------------------------------------
@@ -75,15 +65,6 @@ class TestManifest:
     def test_active_metadata_layers(self):
         expected_layers = {"existence", "quality", "relational", "behavioral"}
         assert set(ACTIVE_METADATA_LAYERS.keys()) == expected_layers
-
-    def test_rebac_permissions_complete(self):
-        expected = {"view", "edit", "execute", "simulate", "approve", "admin"}
-        assert set(REBAC_PERMISSIONS) == expected
-
-    def test_rebac_object_types_include_user(self):
-        assert "user" in REBAC_OBJECT_TYPES
-        assert "project" in REBAC_OBJECT_TYPES
-        assert "document" in REBAC_OBJECT_TYPES
 
     def test_all_node_types_is_flat_list(self):
         types = all_node_types()
@@ -186,7 +167,7 @@ class TestValidateEdge:
             assert result.valid
 
     def test_valid_edge_lever_outcome(self):
-        for relation in ["raises", "lowers", "stabilizes", "optimizes"]:
+        for relation in ["raises", "lowers", "stabilizes", "optimizes", "affects"]:
             result = validate_edge("lever", "outcome", relation)
             assert result.valid
 
@@ -250,70 +231,10 @@ class TestValidateMetadataLayer:
         assert not result.valid
 
 
-class TestValidateReBACPermission:
-    def test_all_valid_permissions(self):
-        for perm in REBAC_PERMISSIONS:
-            result = validate_rebac_permission(perm)
-            assert result.valid, f"Expected '{perm}' to be valid"
-
-    def test_invalid_permission(self):
-        result = validate_rebac_permission("delete")
-        assert not result.valid
-        assert "delete" in result.error
-
-
 class TestDescribeGrammar:
     def test_describe_grammar_has_all_keys(self):
         grammar = describe_grammar()
-        assert grammar["version"] == "1.1.0"
-        assert "spaces" in grammar
-        assert "meta_edges" in grammar
-        assert "impact_categories" in grammar
-        assert "active_metadata_layers" in grammar
-        assert "rebac" in grammar
-
-    def test_rebac_has_expected_structure(self):
-        grammar = describe_grammar()
-        rebac = grammar["rebac"]
-        assert "object_types" in rebac
-        assert "permissions" in rebac
-
-
-# ---------------------------------------------------------------------------
-# Glossary tests
-# ---------------------------------------------------------------------------
-
-
-class TestGlossary:
-    def test_all_spaces_in_glossary(self):
-        for space_id in SPACES:
-            assert space_id in SPACE_GLOSSARY, f"Space '{space_id}' missing from glossary"
-
-    def test_some_relations_in_glossary(self):
-        for rel in ["owns", "supports", "raises", "permits", "clusters"]:
-            assert rel in RELATION_GLOSSARY, f"Relation '{rel}' missing from glossary"
-
-    def test_all_impact_ids_in_glossary(self):
-        for cat in IMPACT_CATEGORIES:
-            assert cat["id"] in IMPACT_GLOSSARY
-
-    def test_lookup_term_finds_space(self):
-        defn = lookup_term("subject")
-        assert defn is not None
-        assert "actor" in defn.lower() or "subject" in defn.lower()
-
-    def test_lookup_term_finds_relation(self):
-        defn = lookup_term("owns")
-        assert defn is not None
-        assert "ownership" in defn.lower() or "own" in defn.lower()
-
-    def test_lookup_term_returns_none_for_unknown(self):
-        defn = lookup_term("nonexistent_term_xyz")
-        assert defn is None
-
-    def test_full_glossary_structure(self):
-        glossary = full_glossary()
-        assert "spaces" in glossary
-        assert "relations" in glossary
-        assert "impact_categories" in glossary
-        assert "metadata_layers" in glossary
+        assert grammar["version"] == "1.4.0"
+        assert set(grammar) == {
+            "version", "spaces", "meta_edges", "impact_categories", "active_metadata_layers",
+        }

@@ -40,17 +40,9 @@ from opencrab.stores._sql_graph_base import (
     GraphTx,
     _SqlGraphStoreBase,
 )
-from opencrab.stores._sqlite_base import _SqliteConnMixin
+from opencrab.stores._sqlite_base import _SqliteConnMixin, sort_file_dir_writable
 
 logger = logging.getLogger(__name__)
-
-
-def _sort_file_dir_writable() -> bool:
-    """SQLite가 색인 정렬 파일을 둘 폴더가 있는가(#822). 순서는 ``os_unix.c``의 ``unixTempFileDir``다."""
-    if os.name != "posix":
-        return True
-    candidates = (os.environ.get("SQLITE_TMPDIR"), os.environ.get("TMPDIR"), "/var/tmp", "/usr/tmp", "/tmp", ".")
-    return any(path and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK) for path in candidates)
 
 
 # 있어도 되고 없어도 되는 색인(#822, #1033)과 SQLite가 ``sqlite_master``에 두는 그 원문. JSON 경로는
@@ -192,6 +184,16 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
                 ):
                     self._shared.mark_rollback_only()
                     raise RuntimeError("graph edge owner is not validated")
+            # An edge and both of its nodes are in one pack (#148, #696). The builder refuses first; this is the
+            # second guard. An old file without the table above gets it too. A node without a pack passes.
+            pack = properties.get("pack_id") if isinstance(properties, dict) else None
+            for (raw,) in conn.execute(
+                "SELECT properties FROM graph_nodes WHERE node_id IN (?, ?)", (from_id, to_id)
+            ).fetchall() if pack else ():
+                owner = self._single_properties(raw)[0].get("pack_id")
+                if owner and owner != pack:
+                    self._shared.mark_rollback_only()
+                    raise RuntimeError("graph edge endpoint owner is not validated")
         return super().upsert_edge(
             from_type, from_id, relation, to_type, to_id, properties, return_receipt=return_receipt
         )
@@ -390,7 +392,7 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
             "SELECT 1 FROM main.sqlite_master WHERE type='index' AND name=?", (EDGE_PACK_INDEX.name,)
         ).fetchone() is not None:
             return
-        if not _sort_file_dir_writable():
+        if not sort_file_dir_writable():
             self._edge_pack_index_failed = True
             logger.warning("edge pack index not built (no writable temporary directory); pack edge reads scan the table")
             return
@@ -409,49 +411,13 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
             return
         conn.execute("RELEASE SAVEPOINT edge_pack_index")
 
-    @staticmethod
-    def _edges_have_statistics(conn: sqlite3.Connection) -> bool:
-        """``graph_edges``에 ``ANALYZE``의 통계가 있는가."""
-        return conn.execute(
-            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='sqlite_stat1'"
-        ).fetchone() is not None and conn.execute(
-            "SELECT 1 FROM main.sqlite_stat1 WHERE tbl='graph_edges'"
-        ).fetchone() is not None
-
     def set_incoming_edge_index(self, present: bool) -> bool:
-        """들어오는 엣지 색인을 만들거나 지운다(#1033). 바꾼 것이 있으면 참이다.
-
-        ``write.lock``과 트랜잭션 하나에서 한다. 끊기면 앞 상태로 돌아간다. 팩 하나의 쓰기가 아니므로 단일
-        SQLite에서는 ``_tx()`` 대신 작업 단위를 직접 연다. 이 DDL은 FTS 색인을 건드리지 않으므로 유효했던
-        rowid 보호의 인증(#918)을 이어 적는다.
-        """
-        from opencrab.stores import _fts_rowid_guard as rowid_guard
-        from opencrab.stores._node_bm25_sqlite import FTS as NODE_FTS
-        from opencrab.stores._source_fts_sqlite import FTS as SOURCE_FTS
-
-        transaction = self._tx(immediate=True) if self._shared is None else self._shared.unit_of_work()
-        with self._bootstrap_lock(), transaction as conn:
+        """들어오는 엣지 색인을 만들거나 지운다(#1033). 바꾼 것이 있으면 참이다. 본체는 ``_set_optional_indexes``다."""
+        def check(conn: sqlite3.Connection) -> None:
             if self._classify_schema(conn) != "target":
                 raise GraphSchemaMigrationRequired("graph schema is not current")
-            owner = conn.execute(
-                "SELECT tbl_name FROM main.sqlite_master WHERE type='index' AND name=?", (EDGE_IN_INDEX.name,)
-            ).fetchone()
-            if owner is not None and owner[0] != "graph_edges":
-                # 만드는 문장은 IF NOT EXISTS라서 아무것도 만들지 않고 끝난다. 지우는 문장은 남의 색인을 지운다.
-                raise RuntimeError(f"another table has an index named {EDGE_IN_INDEX.name}")
-            if (owner is not None) == present:
-                return False
-            if present and not _sort_file_dir_writable():
-                raise RuntimeError("no writable temporary directory for the index sort")
-            with rowid_guard.kept_over_ddl(conn, (SOURCE_FTS, NODE_FTS)):
-                conn.execute(
-                    SQLITE.render_index(EDGE_IN_INDEX) if present else f"DROP INDEX main.{EDGE_IN_INDEX.name}"
-                )
-                if present and self._edges_have_statistics(conn):
-                    # 다른 색인에만 통계가 있거나 그 통계가 새 색인의 것보다 묵었으면 SQLite가 새 색인을 고르지
-                    # 않을 수 있다. 병합 도구는 원본의 통계를 옮긴다. 그래서 표의 통계를 한 시점에서 다시 만든다.
-                    conn.execute("ANALYZE main.graph_edges")
-        return True
+
+        return bool(self._set_optional_indexes((EDGE_IN_INDEX,), present, check))
 
     def _classify_schema(self, conn: sqlite3.Connection) -> str:
         all_objects = conn.execute(

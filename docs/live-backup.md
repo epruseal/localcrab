@@ -12,6 +12,8 @@
   - 다섯 파일 모드의 팩 삭제 저널 디렉터리(`delete-pack-journals/`)는 `write.lock`에 더해 `delete-journals.lock` 아래에서 복사한다. 삭제 저널의 저장과 완료 정리(#682)가 같은 잠금을 지키므로 열거와 복사 사이에 파일이 바뀌지 않는다.
 - 세트 안 `MANIFEST.json`의 `lock.held_seconds`에는 이 도구의 잠금 블록 길이가 남는다. 호출자가 이미 쥔 잠금은 포함되지 않는다. 항목별 `journal_mode`로 어떤 파일이 잠금 안에서 복사됐는지 알 수 있다. 큰 디렉터리형 대상이 보유 시간을 늘리면 `--exclude`로 빼고 따로 보관한다.
 - 이 도구를 부르는 스크립트가 이미 `write.lock`을 쥐고 있으면(예: `scripts/backfill_space.py`) 잠금은 그 스크립트가 풀 때까지 유지된다. 이때 백업 중에도 쓰기 도구는 기다리고, `lock.held_seconds`는 실제 보유 시간보다 짧다.
+- 설치한 스키마 팩의 파일(`LOCAL_DATA_DIR/schemas/types/`)은 백업에 들지 않는다. 다른 폴더에 복원하면 스키마 팩을 다시 설치한다. 그전에는 그 유형의 노드를 읽을 수만 있다(#1088).
+- `opencrab storage import`가 옛 파일을 보존한 폴더(`five-files.before-import/`)는 백업에 들지 않는다.
 - 복원은 서비스를 멈추고 해야 한다. 백업과 달리 복원은 파일을 교체하기 때문이다([복원](#복원)).
 
 ## 다른 저장소에서 쓰는 법
@@ -49,15 +51,16 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 | `--lock-timeout 초` | `write.lock`을 기다릴 최대 시간. 기본값은 환경변수 `OPENCRAB_BACKUP_LOCK_TIMEOUT` 또는 60초다. 단일 SQLite 모드에서는 이어서 얻는 `billing.db.lock`의 대기에도 같은 값을 쓴다. 어느 쪽도 벽시계 종료 상한은 아니다. |
 | `--json` | 최종 매니페스트에 만든 세트의 경로(`set_dir`)를 더한 JSON 객체 하나를 표준 출력에 낸다. `set_dir`는 만든 세트의 경로이며(`--to`에 상대 경로를 주면 상대 경로로 나온다) `MANIFEST.json` 파일에는 없다. 진행 메시지는 표준 오류로 간다. 스크립트에서 쓰기 좋다. |
 | `--verify 세트경로` | 백업 대신 이미 만든 세트를 검증한다. 쓰지 않는다. 검증 범위는 [검증의 한계](#검증의-한계)를 읽는다. |
+| `--trust-recorded-check` | `--verify`와 함께 쓴다. `sha256`이 맞고, 세트를 만들 때 `integrity_check`를 통과했다고 매니페스트에 적힌 파일은 다시 검사하지 않는다. 방금 만든 단일 파일 세트를 확인하는 스크립트에 쓴다. 오래된 세트의 손상을 찾을 때는 쓰지 않는다. 손상된 파일에 맞춰 `sha256`까지 고친 매니페스트는 이 옵션이 찾지 못한다. 표시가 없는 세트는 이 옵션이 있어도 검사한다. |
 
-종료 코드는 성공 `0`, 실패 `1`이다.
+종료 코드는 성공 `0`, 실패 `1`, 인자 오류 `2`이다.
 
 ## 동작 원리
 
 백업은 두 단계로 나뉜다.
 
 1. **고정 구간(잠금 보유)**: `write.lock`을 잡는다. WAL 모드의 SQLite 파일마다 읽기 트랜잭션을 열어 둔다. 이 트랜잭션은 그 순간의 DB 상태를 고정한다. 그 뒤로 서비스가 커밋하는 쓰기는 고정된 상태에 보이지 않는다. 파일을 열 때 다른 쓰기 주체가 잠그고 있으면 최대 `min(5초, --lock-timeout)`을 기다린다. 이 대기는 `write.lock`을 쥔 채 하므로 짧게 묶었다. 디렉터리형 대상과 WAL이 아닌 SQLite 파일은 이 구간에서 곧바로 복사한다. 그런 파일은 읽기 트랜잭션을 쥐고 있으면 서비스의 쓰기를 막기 때문이다. 구간이 끝나면 이 도구의 잠금 블록이 끝난다. 호출자가 이미 쥔 잠금은 풀리지 않는다.
-2. **복사 구간(이 도구의 잠금 블록 밖)**: 고정한 연결에서 SQLite 온라인 백업 API로 WAL 모드 파일을 복사한다. 이 도구를 부른 쪽이 `write.lock`을 쥐고 있지 않으면 서비스는 이 동안 쓰기를 계속 받는다. 복사가 끝난 파일부터 연결을 닫는다. 이어서 인벤토리의 SQLite 대상 복사본마다 `PRAGMA integrity_check`를 돌리고, 파일별 크기와 sha256을 `MANIFEST.json`에 적고, 디스크에 flush한 뒤 하나의 `rename`으로 세트를 발행한다.
+2. **복사 구간(이 도구의 잠금 블록 밖)**: 고정한 연결에서 SQLite 온라인 백업 API로 WAL 모드 파일을 복사한다. 이 도구를 부른 쪽이 `write.lock`을 쥐고 있지 않으면 서비스는 이 동안 쓰기를 계속 받는다. 복사가 끝난 파일부터 연결을 닫는다. 이어서 인벤토리의 SQLite 대상 복사본마다 `PRAGMA integrity_check`를 한 번 돌리고, 파일별 크기와 sha256을 `MANIFEST.json`에 적고, 디스크에 flush한 뒤 하나의 `rename`으로 세트를 발행한다.
 
 고정한 파일의 복사본은 고정 시점의 상태이므로, 복사 도중 쓰기가 계속되어도 복사가 처음부터 다시 시작되지 않는다.
 
@@ -102,7 +105,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 - `format`, `set_id`, `created_at`(UTC).
 - `lock`: 이 도구의 잠금 블록의 값이다. `wait_seconds`(잠금을 기다린 시간), `held_seconds`(블록 길이), `acquired_at`, `released_at`(블록 시작과 끝).
 - `entries`: 대상별 `label`, `status`(`verified`, `unverified`, `skipped`, `excluded`), 세트 안 상대 경로(`path`, 복사한 항목에만 있다). SQLite 항목에는 `capture`, `journal_mode`, `mcp_write_tools_hold_write_lock`이 더해진다.
-- `files`: 세트 안 상대 경로별 `size`와 `sha256`. 링크는 `symlink: true`.
+- `files`: 세트 안 상대 경로별 `size`와 `sha256`. 링크는 `symlink: true`. 단일 파일 세트에서 만들 때 검사한 파일은 `integrity_check: "ok"`.
 
 절대 경로, 호스트명, 사용자명은 매니페스트에 쓰지 않는다. 세트를 다른 장치로 옮겨도 그대로 검증된다.
 
@@ -111,12 +114,14 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 `--verify`가 확인하는 것은 아래다.
 
 - 매니페스트에 적힌 모든 파일이 있고, 링크는 링크로 남아 있고, 크기와 sha256이 같다.
-- `capture`가 있는 SQLite 항목은 읽기 전용 immutable로 열어 `integrity_check`를 돌린다.
-- 매니페스트에 없는 파일은 `unlisted`로 보고만 한다. 다른 도구가 세트 옆에 자기 상태 파일을 둘 수 있기 때문이다.
+- `capture`가 있는 SQLite 항목은 읽기 전용 immutable로 열어 `integrity_check`를 돌린다. 파일마다 한 번이다.
+- 단일 파일 세트의 매니페스트는 만들 때 `integrity_check`를 통과한 파일에 `"integrity_check": "ok"`를 적는다. 함께 적은 `sha256`은 검사 앞에서 계산한 값이고 발행 전에 파일과 다시 대조한다. 사본 옆에 SQLite의 곁파일(`-wal`, `-shm`, `-journal`)이 있으면 발행하지 않는다. 첫 `sha256`을 계산하기 전에 온전한 다른 내용으로 바뀐 사본은 찾지 못한다. `--trust-recorded-check`는 `sha256`이 맞으면 이 표시를 믿는다. 손상된 파일에 맞춰 `sha256`까지 고친 세트는 옵션 없는 `--verify`만 찾는다. 출력은 다시 검사하지 않은 파일을 따로 적는다(`--json`은 `sqlite_integrity_recorded`. 다섯 파일 세트에서는 늘 비어 있다).
+- 파일마다 `sha256`을 읽기 직전의 상태(크기, 시각, inode, 장치)를 기억하고, 끝나기 직전에 다시 견준다. 다르면 실패한다. 내용이 같아도 확인하는 동안 하드 링크를 만들거나 권한을 바꾸면 실패한다. 상태에 나타나지 않는 변경은 이 대조로 찾지 못한다.
+- 매니페스트에 없는 파일은 `unlisted`로 보고만 한다. 다른 도구가 세트 옆에 자기 상태 파일을 둘 수 있기 때문이다. 단일 파일 세트에서는 실패한다.
 
-`--verify`는 매니페스트 자체를 믿는다. 아래는 확인하지 않는다. 구조적 검증 강화는 이슈 #522에서 다룬다.
+`--verify`는 매니페스트 자체를 믿는다. 아래는 확인하지 않는다. 이 검증은 파일의 손상과 유실을 찾는 것이고, 매니페스트를 손으로 고친 세트를 가려내는 것은 목적이 아니다.
 
-- `capture`가 빠진 SQLite 항목은 `integrity_check`를 받지 않는다.
+- `capture`가 빠진 SQLite 항목은 `integrity_check`를 받지 않는다. 단일 파일 세트의 두 DB는 `capture`가 없어도 받는다.
 - 항목의 `path`가 `files`에 있는지 요구하지 않는다.
 - 세트 안 디렉터리를 세트 밖으로 옮기고 링크로 바꾸는 변조를 알아채지 못한다.
 - 파일을 세트와 `files` 양쪽에서 함께 지우면 알아채지 못한다.
@@ -137,7 +142,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 
 ## 단일 SQLite 모드(#671)
 
-`SINGLE_SQLITE_FILE`이 설정된 단일 root에서는 CLI가 다섯 파일 백업 대신 단일 모드 백업(`backup_single_root`)을 만든다. 세트에는 `single.db`, `billing.db`, `MANIFEST.json`만 들어가고 `--list`도 이 둘만 출력한다. `--exclude`는 거부된다. `--data-dir`은 설정의 단일 root와 같아야 하고 목적지(`--to`)는 root 밖이어야 한다.
+단일 root에서는 CLI가 다섯 파일 백업 대신 단일 모드 백업(`backup_single_root`)을 만든다. 세트에는 `single.db`, `billing.db`, `MANIFEST.json`만 들어가고 `--list`도 이 둘만 출력한다. `--exclude`는 거부된다. `--data-dir`을 주면 그 폴더의 배치를 따른다. `SINGLE_SQLITE_FILE`을 적었으면 그 root와 같아야 한다. 목적지(`--to`)는 root 밖이어야 한다.
 
 - `single.db`는 `-wal`의 프레임까지 포함한 일관된 스냅샷이다. 백업은 체크포인트를 명령하지 않는다. 다만 백업 연결이 root의 마지막 rw 연결이면 닫을 때 체크포인트와 `-wal` 삭제가 일어나 `single.db` 바이트가 바뀐다. 표별 행 수는 같다.
 - 매니페스트에 `single_db_recovery` 블록과 실제 삭제 작업 목록을 기록하고 게시 전에 `verify_backup_set`으로 검증한다. 검증한 원자 완료 이력은 허용한다. 미해결 예약, 외부 저널, 비원자 완료 이력은 거부한다. 증거는 형식, 해시, 팩과 세대, 콘텐츠 및 등록부 키와 공간의 내부 관계를 검증한다. 삭제는 완료 커밋 전에 보존한 외부 endpoint 공간을 같은 트랜잭션의 그래프와 대조한다. 백업은 현재 외부 노드를 과거 삭제 시점의 공간 증명으로 사용하지 않는다. 외부 endpoint와 등록부 공간을 함께 바꾸고 해시도 다시 계산한 과거 증거를 백업이 독립 복원하거나 전량 검출한다는 보장은 없다. 백업은 `write.lock` 안에서 `delete-journals.lock`을 잡고 DB 스냅샷과 저널 부재를 함께 확인한다. 저널 저장과 정리도 같은 저널 잠금을 지킨다. WAL 복사는 스냅샷을 고정한 뒤 저널 잠금 밖에서 수행한다.
@@ -147,7 +152,12 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 - 이 변경 이전에 만든 세트에는 이 보장이 없다. 새 세트는 매니페스트의 `lock.billing_lock_wait_seconds`가 있어 구별된다. 이 값은 `billing.db.lock`을 얻는 데 쓴 시간이며 진단용이다. 세트 안 이벤트가 완전하다는 것도 쓰기 주체가 잠금을 지켰다는 것도 알려 주지 않는다.
 - 원본 표가 없어진 DB(기준은 [전환 문서 7.1절](./issue-671-single-db-conversion.md#71-동작))는 백업을 거부한다(#954). 시작할 때와 사본을 포착한 뒤에 확인하므로, 잠금을 기다리는 동안 표가 없어져도 세트를 게시하지 않는다. 거부하지 않으면 정기 백업이 손상된 세트로 보존 한도를 채워 온전한 세트를 밀어낸다. 손상된 상태를 남기는 방법은 둘이다. 하나는 서비스를 멈춘 채 `single.db`, `billing.db`와 있는 곁파일(`-wal`, `-shm`, `-journal`)을 root 밖으로 함께 복사하는 것이다. 다른 하나는 복원 명령이다. 이 명령은 바꾸기 전의 두 파일과 곁파일을 `.restore-saved-<적용 id>` 이름으로 root에 남긴다.
 - 복원은 서비스를 멈춘 뒤에 한다. 서비스가 멈췄는지는 운영자가 확인한다. `single_restore --apply`가 독점 수명 잠금을 얻었다는 사실은 서비스가 멈췄다는 증거가 아니다. 복원은 롤백 지점 뒤에 받은 쓰기를 지운다.
-- 복원은 `python -m opencrab.stores.single_restore <세트 디렉터리> [--apply]`다. 기본은 dry-run이다. 순서와 보존 이름 규칙은 `docs/issue-671-single-db-conversion.md`의 7.4절에 있다. 위 일반 복원 절차는 단일 root에 쓰지 않는다.
+- 복원은 `python -m opencrab.stores.single_restore <세트 디렉터리> [--apply]`다. 기본은 dry-run이다. 종료 코드는 아래 표와 같다. 순서와 보존 이름 규칙은 `docs/issue-671-single-db-conversion.md`의 7.4절에 있다. 위 일반 복원 절차는 단일 root에 쓰지 않는다.
+- **원래 root를 잃었으면** 새 폴더에 복원한다(#973). `LOCAL_DATA_DIR`을 없는 폴더나 빈 폴더로 두고 같은 명령을 실행한다. 다른 폴더나 장치로 옮길 때도 이렇게 한다. 새 root는 새 식별자를 받는다. 다른 파일이 하나라도 있는 폴더는 거부한다(잠금 파일은 괜찮다). 장치의 최상위 폴더처럼 처음부터 무엇이 들어 있는 곳이면 그 안에 새 폴더를 만들어 쓴다. 백업 세트는 이 폴더 밖에 둔다. `SINGLE_SQLITE_FILE`은 비우거나 그 폴더의 `single.db`로 적는다.
+  - 끊겼으면 같은 명령을 다시 실행한다. 파일을 옮기는 도중에 끊긴 폴더는 `ledger.json`이 있고 `single.db`가 없거나 아직 링크가 둘이라서 열리지 않는다. 다시 실행하면 파일이 만들어 둔 그대로인지 sha256으로 확인한 뒤 남은 것을 마저 옮기고, 이때 준 세트는 쓰지 않는다. 확인에서 거부되면 폴더를 비우고 세트로 다시 복원한다. 첫 파일을 옮기기 전에 끊겼으면 준 세트로 처음부터 한다. 마지막 파일까지 옮긴 뒤에 끊겼으면 root는 온전하다. 이때 남은 `single-root.new` 폴더는 지워도 된다.
+  - 끊긴 `opencrab storage import --undo --apply`가 있는 폴더에는 복원하지 않고 거부한다. 그 명령을 다시 실행해 끝낸 뒤 복원한다.
+  - 하드 링크가 없는 파일 시스템(FAT, exFAT 등)에는 복원하지 못한다. 계획은 통과하고 `--apply`가 첫 파일을 놓기 전에 거부한다. 다른 파일 시스템의 폴더에 복원한다.
+  - 이 복원은 세트를 읽고 새 폴더에만 쓴다. 그래서 다른 폴더의 서비스를 멈추지 않아도 된다. 새 폴더를 쓰는 다른 명령은 복원이 끝난 뒤에 실행한다. `opencrab init`은 복원이 끝날 때까지 기다린 뒤 복원한 root를 그대로 쓴다.
 - 세트의 `single.db`에 판본 표가 있으면 복원은 게시 전에 임시 사본의 판본 기록선 `epoch`를 새 값으로 바꾼다(S2b, `docs/issue-811-time-migration.md` 8.1절). 그래서 게시된 파일은 세트와 바이트가 다르다. 복원 전에 받은 `(epoch, known_seq)` 경계는 `epoch_mismatch`, 커서는 `cursor_stale`로 거부된다. 같음 판정은 `opencrab versions verify --file <세트>/single.db`와 복원 뒤 `opencrab versions verify`의 `digest`를 비교한다. 판본 표가 없는 세트는 이 단계를 건너뛰고 예전과 같이 게시한다.
 
   ```bash
@@ -158,6 +168,16 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
   ```
 
   두 검증 결과의 `digest`가 같고 `record_line.epoch`가 다르면 복원이 판본 내용을 보존했다.
+  `versions verify`의 종료 코드 1은 어긋남이나 거부다. 깨지거나 잠겨 읽지 못한 파일은 `store_unreadable`과 종료 코드 2로 끝난다(#996).
+
+복원 명령의 종료 코드는 다음과 같다.
+
+| 코드 | 뜻 |
+|------|------|
+| `0` | 전부 통과했다. dry-run이면 점검만 통과했다. |
+| `1` | 바꾸기 전에 거부했다. 인자 오류, 설정 오류, 사전 점검, 잠금, 임시 복사의 실패다. root는 그대로다. |
+| `2` | 바꾸는 도중이나 바꾼 뒤에 실패했다. root가 바뀌었을 수 있다. 출력에 나온 이름을 보고 사람이 판단한다. 새 폴더에 만들던 중이면 원인을 없앤 뒤 같은 명령을 다시 실행한다. |
+| `3` | `.restore-tmp-*`나 `.restore-saved-*` 이름이 root에 있다. 이전 적용이 남겼거나, 이번 적용이 거부하면서 임시 사본을 지우지 못했다. root의 두 파일은 그대로다. 출력에 나온 이름을 확인해 치운 뒤 다시 실행한다. |
 
 
 ## PostgreSQL 판본 저장소
@@ -200,7 +220,10 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 | 여유 공간 부족으로 거부 | 목적지 볼륨을 비우거나 다른 볼륨을 `--to`로 지정한다. 아무것도 쓰기 전에 거부되므로 정리할 것이 없다. |
 | 목적지에 `.backup-staging.*` 디렉터리가 남음 | 이름만으로 원인을 알 수 없다. 강제 종료된 실행, 발행 `rename` 실패로 보존한 staging, 정리 삭제의 실패, 지금 다른 백업이 쓰는 중인 staging일 수 있다. 그 목적지를 쓰는 백업 프로세스가 없음을 확인한 뒤에 직접 지운다. 도구는 남의 staging을 지우지 않는다. 같은 목적지에 백업을 겹쳐 돌리지 않는다. |
 | 발행 뒤 목적지 flush 실패 | 세트는 발행됐지만 정전 후 내구성을 알 수 없다. `--verify`로 확인하고 필요하면 다시 만든다. |
+| `exists but cannot be examined` | 백업 대상이나 그 상위 폴더가 자기 자신이나 없는 곳을 가리키는 링크이거나, 권한이 없어 볼 수 없다. 세트는 만들어지지 않는다. 링크의 대상(예: 붙지 않은 볼륨)이나 권한을 고친 뒤 다시 실행한다. 쓰지 않는 저장소의 옛 링크면 링크를 지우거나 `--exclude`로 뺀다. |
 | `integrity_check` 실패 | 원본 DB가 손상됐을 수 있다. 세트는 만들어지지 않는다. 원본을 먼저 점검한다. |
+| `changed during the verification` | 세트를 확인하는 동안 파일의 상태가 바뀌었다. 세트를 복사하거나 링크하는 다른 작업이 끝난 뒤 `--verify`를 다시 실행한다. 백업 중이면 세트는 만들어지지 않으므로 백업을 다시 실행한다. |
+| `changed during its check`, `unexpected files beside the copies` | 백업하는 동안 다른 프로그램이 staging 안의 파일을 바꾸거나 파일을 더했다. 세트는 만들어지지 않는다. 그 프로그램을 찾아 멈춘 뒤 다시 실행한다. |
 | `single SQLite database lost source tables` | 단일 SQLite DB에서 원본 표가 없어졌다. 서비스를 멈추고 표가 모두 있는 세트로 복원한다. 표를 직접 만들면 유실이 0건으로 보이므로 만들지 않는다. |
 
 ## 하지 않는 것

@@ -15,25 +15,8 @@
 레거시 ``HybridQuery.keyword_search()`` (다른 코드 경로, issue #86 소유)를 겨냥한
 것이라 이 갭을 덮지 못했다 — 이 파일이 그 갭을 채운다.
 
-PRE-BACKFILL GAP (검증 3라운드): FTS leg 의 space 필터 메커니즘은 정상이고,
-opencrab/mcp/tools/pack.py 의 legacy ingest(text_as_node=False)가 이제
-``meta.setdefault("space", "evidence")`` 로 신규 데이터를 태깅한다. 이 태깅은
-**pack.py 의 ingest 도구를 거치는 경로에 한정**된다 — apps/api/main.py 의
-REST ``/api/ingest`` 엔드포인트는 pack.py 를 전혀 거치지 않고
-``hybrid.ingest`` + ``docs.upsert_source`` 로 직행하며 space 기본값이 없다
-(3라운드 검증에서 확인됨; #66 도 이 표면을 배선하지 않았고 #110 의 backfill
-범위로 넘어감 — 이번 fix 범위 밖). 남는 갭은 두 가지: (1) #51 의 벡터 leg 와
-동일한 종류 — 이 fix 이전에 적재된 행은 space 태그가 없어 backfill 전까지
-spaces 필터에서 제외된다. (2) REST 경로로 적재된 행은 호출자가 명시적으로
-metadata["space"] 를 넣지 않는 한 이 fix 이후에도 계속 태그되지 않는다. 아래
-``test_fts_leg_pre_backfill_legacy_row_excluded_until_backfill`` 이 (1)을
-pin 하고, ``test_ingest_into_pack_legacy_path_tags_space_and_filter_finds_it``
-/ ``test_ingest_into_pack_legacy_path_respects_caller_supplied_space`` 가 실제
-프로덕션 함수(``_ingest_into_pack``, pack.py 경로)로 적재한 신규 데이터는
-필터가 정상 동작함을 증명한다. ``test_hybrid_query_warns_about_fts_space_gap``
-은 HybridQuery.query 의 경고가 이 두 갭을 정확한 범위로(REST 경로는 여전히
-태그 안 됨을 포함해) 명시적으로 알림을 검증한다(조용한 0건이나 과장된
-"전부 태그됨" 주장이 아니라).
+원문 검색은 ``metadata["space"]``로 거른다. ``write_source``는 공간을 적지 않은 원문에
+``evidence``를 채운다(#110). 공간이 없는 행은 공간을 지정한 질의에 나오지 않는다.
 """
 from __future__ import annotations
 
@@ -312,28 +295,16 @@ def test_hybrid_query_spaces_filter_end_to_end(hybrid):
 
 
 # ---------------------------------------------------------------------------
-# PRE-BACKFILL LEGACY ROWS (codex hostile review, round 2) — the FTS leg's
-# space filter is now correctly populated by production writers going
-# forward (opencrab/mcp/tools/pack.py's legacy ingest path defaults
-# meta.setdefault("space", "evidence"); apps/api/main.py's ingest_text
-# endpoint already passes caller-supplied metadata straight through, so a
-# caller-set "space" is honored too). What's still true, and what this test
-# pins, is that ROWS WRITTEN BEFORE THIS FIX have no 'space' key in their
-# metadata (nobody could have written one) and so are strictly excluded by
-# any spaces filter, matching the BM25/vector legs' strict semantics, until
-# a backfill runs. This is the same shape of gap as #51's vectors, not a
-# "structurally unfixable" one — see
-# test_ingest_into_pack_legacy_path_tags_space_and_filter_finds_it below for
-# proof that NEW writes through the real production function are found.
+# The space filter of the source text reads ``metadata["space"]``. A row without it is
+# strictly excluded, as in the vector and BM25 legs.
 # ---------------------------------------------------------------------------
 
 
-def test_fts_leg_pre_backfill_legacy_row_excluded_until_backfill(doc_store):
+def test_a_source_row_without_a_space_is_outside_every_space(doc_store):
     if not doc_store.supports_keyword:
         pytest.skip("FTS5 unavailable in this SQLite build")
 
-    # Simulates a row written BEFORE this fix shipped — no `space` key,
-    # because no writer populated one yet at that point in time.
+    # A direct write to the store. ``write_source`` would fill the space.
     doc_store.upsert_source(
         "src-untagged", "JASO M345 apple oil standard classification",
         {"pack_id": "fluid-specs-demo-pack", "node_id": "n-untagged"},
@@ -342,16 +313,12 @@ def test_fts_leg_pre_backfill_legacy_row_excluded_until_backfill(doc_store):
     unfiltered = doc_store.keyword_search(
         "JASO M345", pack_ids=["fluid-specs-demo-pack"], limit=10
     )
-    assert unfiltered, "unfiltered search must still find real, untagged legacy data"
+    assert unfiltered
 
     filtered = doc_store.keyword_search(
         "JASO M345", pack_ids=["fluid-specs-demo-pack"], spaces=["A"], limit=10
     )
-    assert filtered == [], (
-        "documents the pre-backfill gap: untagged doc_sources rows are "
-        "strictly excluded by any spaces filter until backfilled — "
-        "see the passing test below for post-fix new-write behavior"
-    )
+    assert filtered == []
 
 
 def test_ingest_into_pack_legacy_path_tags_space_and_filter_finds_it(tmp_path):
@@ -383,7 +350,6 @@ def test_ingest_into_pack_legacy_path_tags_space_and_filter_finds_it(tmp_path):
         "docs": doc,
         "sql": _registry_owning_pack_a(tmp_path),
         "builder": MagicMock(),
-        "rebac": MagicMock(),
         "impact": MagicMock(),
         "hybrid": MagicMock(),
         "billing": MagicMock(),
@@ -430,7 +396,6 @@ def test_ingest_into_pack_legacy_path_respects_caller_supplied_space(tmp_path):
         "docs": doc,
         "sql": _registry_owning_pack_a(tmp_path),
         "builder": MagicMock(),
-        "rebac": MagicMock(),
         "impact": MagicMock(),
         "hybrid": MagicMock(),
         "billing": MagicMock(),
@@ -453,7 +418,7 @@ def test_ingest_into_pack_legacy_path_respects_caller_supplied_space(tmp_path):
     ) == []
 
 
-def test_hybrid_query_warns_about_fts_space_gap(hybrid):
+def test_a_query_with_a_space_leaves_out_a_source_row_without_one(hybrid):
     hq, doc, _graph = hybrid
     if not doc.supports_keyword:
         pytest.skip("FTS5 unavailable in this SQLite build")
@@ -469,15 +434,3 @@ def test_hybrid_query_warns_about_fts_space_gap(hybrid):
     )
 
     assert "n-untagged" not in {r.node_id for r in outcome}
-    assert any("FTS/keyword leg" in w for w in outcome.warnings), (
-        "spaces-filtered query must warn that untagged doc_sources rows "
-        "are excluded, not fail silently"
-    )
-    # Round-3 verifier fix: the warning must NOT overclaim that everything
-    # ingested since this fix is tagged — only pack.py's ingest tools default
-    # a space; apps/api/main.py's REST endpoint does not, so the warning must
-    # name that carve-out explicitly rather than imply universal coverage.
-    assert any("pack.py" in w and "REST" in w for w in outcome.warnings), (
-        "warning must scope the 'tagged by default' claim to pack.py's "
-        "ingest tools, not REST /api/ingest"
-    )

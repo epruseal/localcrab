@@ -72,11 +72,9 @@ def refuse_stale_shared_secret_env() -> None:
             "Found in this process's environment. If you did not export it "
             "yourself, check whatever launched the process (a docker-compose "
             "environment: entry, a systemd unit's Environment=, a wrapper "
-            "script) -- and, when running apps/api, the repository root .env "
-            "or apps/.env, which that entry point loads into the environment "
-            "at import time (#88). Other entry points do not read those "
-            "files into the environment, so a value left only in a .env "
-            "file is not what triggered this."
+            "script). No entry point reads a .env file into the environment "
+            "(#88), so a value left only in a .env file is not what "
+            "triggered this."
         )
 
 
@@ -485,8 +483,11 @@ def token_store_unavailable_reason(exc: BaseException) -> str | None:
     return None
 
 
-def revoke_token(sql: Any, token_id: str) -> None:
-    """Mark a token revoked (sets ``revoked_at``). Idempotent."""
+def revoke_token(sql: Any, token_id: str) -> bool:
+    """Mark a token revoked (sets ``revoked_at``). Returns False if no such token (#1076).
+
+    Idempotent: a token that is already revoked keeps its first ``revoked_at`` and returns True.
+    """
     from sqlalchemy import text
 
     from opencrab.execution._sql import now_expr
@@ -496,19 +497,19 @@ def revoke_token(sql: Any, token_id: str) -> None:
         from opencrab.stores.sql_store import shared_write_unit
 
         with shared_write_unit(sql) as conn:
-            conn.execute(
-                "UPDATE api_tokens SET revoked_at=datetime('now') WHERE token_id=? AND revoked_at IS NULL",
+            return conn.execute(
+                "UPDATE api_tokens SET revoked_at=COALESCE(revoked_at, datetime('now')) WHERE token_id=?",
                 (token_id,),
-            )
-        return
+            ).rowcount > 0
     with sql._engine.begin() as conn:
-        conn.execute(
+        result = conn.execute(
             text(
-                f"UPDATE api_tokens SET revoked_at = {now_expr(sql)} "
-                "WHERE token_id = :token_id AND revoked_at IS NULL"
+                f"UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, {now_expr(sql)}) "
+                "WHERE token_id = :token_id"
             ),
             {"token_id": token_id},
         )
+    return result.rowcount > 0
 
 
 def list_tokens(sql: Any, user_id: str) -> list[dict[str, Any]]:
@@ -588,7 +589,11 @@ class LocalPrincipalRequiredError(RuntimeError):
     """로컬 사용자가 없거나 비활성이다. 저장소를 열거나 조회하지 못한 경우와 구분한다."""
 
 
-def require_local_principal() -> Principal:
+class LocalPrincipalDisabledError(LocalPrincipalRequiredError):
+    """로컬 사용자가 있지만 비활성이다. 새로 만들 수 없고 다시 켜야 한다."""
+
+
+def require_local_principal(settings: Any = None) -> Principal:
     """Return the enabled local-user Principal, or raise with what to do.
 
     stdio has no per-request identity: the transport's trust boundary is the
@@ -615,14 +620,17 @@ def require_local_principal() -> Principal:
     would send an operator chasing the wrong problem. A single SQLite file
     does not get that far: ``make_auth_sql_store`` refuses a published file
     that lost the table and names it (#954).
+
+    ``settings`` names another data folder. The default is ``get_settings()``.
     """
     from opencrab.config import get_settings
-    from opencrab.stores.factory import make_auth_sql_store, refuse_unmigrated_setup
+    from opencrab.stores._data_folder import lost_registry_advice
+    from opencrab.stores.factory import make_auth_sql_store, refuse_unready_folder
 
-    settings = get_settings()
-    if settings.single_sqlite_file:
-        # 단일 root의 사용자는 병합 입력에서 온다. init과 bootstrap-on-empty는 사용자를 만들지 않으므로
-        # 그 안내를 따르면 막다른 길이다(#671).
+    settings = settings or get_settings()
+    if settings.single_sqlite_file and not settings.single_file_detected:
+        # SINGLE_SQLITE_FILE을 적은 배포에서는 init과 bootstrap-on-empty가 사용자를 만들지 않으므로
+        # 그 안내를 따르면 막다른 길이다(#671). 폴더에서 찾은 root에서는 init이 만든다(#973).
         message = _SINGLE_NOT_BOOTSTRAPPED
     else:
         message = (
@@ -635,9 +643,9 @@ def require_local_principal() -> Principal:
         )
 
     def not_bootstrapped() -> LocalPrincipalRequiredError:
-        # #773: 옮기지 않은 옛 데이터가 있으면 init을 안내하지 않고 그 이유로 거부한다.
-        refuse_unmigrated_setup(settings)
-        return LocalPrincipalRequiredError(message)
+        # #773, #973: 옮기지 않은 옛 데이터나 없어진 파일이 있으면 init을 안내하지 않고 그 이유로 거부한다.
+        refuse_unready_folder(settings, need_user=False)
+        return LocalPrincipalRequiredError(lost_registry_advice(settings) + message)
 
     # make_auth_sql_store keeps the no-create rule: no DDL, and on SQLite no connect to a missing
     # opencrab.db. None means there is demonstrably nothing to look up.
@@ -671,7 +679,7 @@ def require_local_principal() -> Principal:
         if principal is None:
             raise not_bootstrapped()
         if principal.disabled:
-            raise LocalPrincipalRequiredError(
+            raise LocalPrincipalDisabledError(
                 f"The local user ({principal.user_id}) is disabled. Re-enable it "
                 f"with 'opencrab user enable {principal.user_id}'."
             )
@@ -817,6 +825,22 @@ def bootstrap_local_user_idempotent(
     return user_id, secret, True
 
 
+def _user_of_single_root(settings: Any) -> Principal | None:
+    """단일 root의 사용자를 읽기만 해서 찾는다(#671). root를 만든 명령이 사용자도 만든다.
+
+    열기 오류는 삼키지 않고 호출자에게 올린다. None은 사용자 없음과 비활성 사용자에만 쓴다. 그때 호출자가
+    ``require_local_principal``의 진단을 낸다.
+    """
+    from opencrab.stores.factory import make_auth_sql_store
+
+    sql = make_auth_sql_store(settings)
+    try:
+        outcome = _discover_local_user(sql)
+    finally:
+        _close_store(sql)
+    return None if outcome is _NOT_FOUND else outcome
+
+
 def maybe_bootstrap_on_empty() -> Principal | None:
     """Opt-in auto-bootstrap for the two stdio entry points (design #245
     v13). Returns a ``Principal`` when a local user is found or created,
@@ -847,28 +871,35 @@ def maybe_bootstrap_on_empty() -> Principal | None:
     if not bootstrap_on_empty_requested():
         return None
 
-    import sys
-    from contextlib import ExitStack
-    from pathlib import Path
-
     from opencrab.config import get_settings
-    from opencrab.locking import file_lock
-    from opencrab.stores._single_file import reject_single_root
-    from opencrab.stores.factory import make_auth_sql_store, refuse_unmigrated_setup
-    from opencrab.stores.sql_store import SQLStore
+    from opencrab.stores._single_layout import made_meanwhile
 
     settings = get_settings()
+    try:
+        found = _find_before_lock(settings)
+    except RuntimeError:
+        # 이 검사는 다른 프로세스가 그 사이에 만든 root를 거부한다(#973). 그때는 한 번 더 본다.
+        if not made_meanwhile(settings):
+            raise
+        found = _find_before_lock(settings)
+    return _make_under_lock(settings) if found is _NOT_FOUND else found
+
+
+def _find_before_lock(settings: Any) -> Any:
+    """G2부터 0단계까지. 아무 파일도 만들지 않는다. ``_NOT_FOUND``이면 잠금 안에서 만들어야 한다."""
+    from pathlib import Path
+
+    from opencrab.stores import _single_layout as layout
+    from opencrab.stores._single_file import reject_single_root
+    from opencrab.stores.factory import refuse_unready_folder
+    from opencrab.stores.sql_store import SQLStore
+
+    # root를 놓다 끊긴 폴더는 잠금 안에서 마저 놓는다. 아래의 판별보다 먼저 봐야 그 사이에 끝난 root를 놓치지 않는다.
+    stopped = settings.is_local and layout.stopped_midway(settings.local_data_dir)
+    settings.detect_single_file()  # 설정을 읽은 뒤에 다른 프로세스가 root를 만들었을 수 있다.
     if settings.single_sqlite_file:
-        # 단일 모드는 읽기만 한다(#671). 단일 root의 사용자는 병합이 가져온 것이므로 만들지 않는다. 결속 검증이
-        # 잘못된 디렉터리를 이미 막으므로 아래 G2~G4와 reject_single_root는 비단일 모드만 지난다.
-        # 열기 오류는 삼키지 않고 호출자에게 올린다. None은 사용자 없음과 비활성 사용자에만 쓴다. 그때
-        # 호출자가 require_local_principal의 진단을 낸다.
-        sql = make_auth_sql_store(settings)
-        try:
-            outcome = _discover_local_user(sql)
-        finally:
-            _close_store(sql)
-        return None if outcome is _NOT_FOUND else outcome
+        # 결속 검증이 잘못된 디렉터리를 이미 막으므로 아래 G2~G4와 reject_single_root는 비단일 모드만 지난다.
+        return _user_of_single_root(settings)
 
     # G2: the plugin contract pins a local sqlite store only.
     if settings.storage_mode != "sqlite":
@@ -897,6 +928,11 @@ def maybe_bootstrap_on_empty() -> Principal | None:
             "into an ambiguous path."
         )
 
+    # SINGLE_SQLITE_FILE 없이 단일 root를 받았거나 폴더를 살펴볼 수 없으면 거부한다(B11, #700). ``is_dir``은
+    # 권한 오류를 그대로 올리므로 그보다 먼저 본다. 없는 폴더는 통과한다.
+    if not stopped:
+        reject_single_root(data_dir)
+
     # G4: the directory itself must already exist -- never created here.
     if not Path(data_dir).is_dir():
         raise RuntimeError(
@@ -905,13 +941,10 @@ def maybe_bootstrap_on_empty() -> Principal | None:
             "one that already exists."
         )
 
-    # SINGLE_SQLITE_FILE 없이 단일 root를 받았으면 bootstrap.lock을 만들기 전에 거부한다(B11).
-    reject_single_root(data_dir)
-
     db_path = Path(data_dir, "opencrab.db")
 
     # Step 0: no-create, no-lock fast path.
-    if db_path.is_file():
+    if not stopped and db_path.is_file():
         sql = SQLStore(settings.sqlite_url, create_tables=False)
         try:
             outcome = _discover_local_user(sql)
@@ -920,9 +953,26 @@ def maybe_bootstrap_on_empty() -> Principal | None:
         if outcome is not _NOT_FOUND:
             return outcome  # Principal, or None to delegate.
 
-    # #773: 옮기지 않은 옛 데이터 옆에 빈 저장소를 만들지 않는다. 잠금 파일을 만들기 전에 거부한다.
-    refuse_unmigrated_setup(settings)
+    # #773, #973: 옮기지 않은 옛 데이터나 없어진 파일이 있는 폴더에 사용자를 만들지 않는다. 잠금 파일을
+    # 만들기 전에 거부한다.
+    if not stopped:
+        refuse_unready_folder(settings, need_user=False)
+    return _NOT_FOUND
 
+
+def _make_under_lock(settings: Any) -> Principal | None:
+    """``bootstrap.lock``을 쥐고 다시 본 뒤 사용자를 만든다. 여기서 난 실패는 다시 시도하지 않는다."""
+    import sys
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    from opencrab.locking import file_lock
+    from opencrab.stores import _single_layout as layout
+    from opencrab.stores._single_file import reject_single_root
+    from opencrab.stores.single_create import create_root, starts_as_one_file
+    from opencrab.stores.sql_store import SQLStore
+
+    data_dir = settings.local_data_dir
     with ExitStack() as stack:
         # Step 1: acquire the cross-process creation lock. Only ACQUISITION
         # failures convert to RuntimeError -- a body failure (the `try`
@@ -938,6 +988,19 @@ def maybe_bootstrap_on_empty() -> Principal | None:
                 "process may be holding it, or the lock file could not be "
                 "opened."
             ) from exc
+
+        # 새 설치는 단일 파일로 시작한다(#973). 기다리는 동안 다른 프로세스가 만들었거나, 만들다 끊겼을 수 있다.
+        root = Path(os.path.realpath(data_dir))
+        if layout.unfinished(root):
+            layout.finish_stopped(root)
+        settings.detect_single_file()
+        if settings.single_sqlite_file:
+            return _user_of_single_root(settings)
+        reject_single_root(data_dir)
+        made = create_root(settings, issue_token=False) if starts_as_one_file(settings) else None
+        if made:
+            print(f"opencrab: auto-bootstrapped local user {made[0]} at {data_dir}", file=sys.stderr)
+            return _user_of_single_root(settings)
 
         # Step 2: recheck immediately inside the lock -- another process may
         # have finished bootstrapping while this one waited.

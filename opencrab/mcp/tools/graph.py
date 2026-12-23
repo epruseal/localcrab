@@ -1,6 +1,6 @@
 """Graph tools: manifest, node/edge writes, and node/edge reads.
 
-Handlers here call ``_get_context``/``_clean_str``/``_clean_meta`` via a
+Handlers here call ``_get_context``/``_clean_str`` via a
 function-scope ``from opencrab.mcp.tools import ...`` inside each handler
 body (not a module-level import). That is required for
 ``patch("opencrab.mcp.tools._get_context")`` (and friends) to keep working:
@@ -19,6 +19,11 @@ from collections.abc import Callable
 from typing import Any
 
 from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
+from opencrab.grammar import causal
+from opencrab.grammar.manifest import SPACES, node_space
+from opencrab.ontology.claim_status import CLAIM, NEXT, STALE
+from opencrab.pack.request_items import item_problem
+from opencrab.pack.write_gate import public_properties
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
@@ -47,28 +52,37 @@ def _drop_decode_errors(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]
     "ontology_manifest",
     {
         "description": (
-            "Return the full MetaOntology OS grammar: spaces, meta-edges, "
-            "impact categories, active metadata layers, and ReBAC config."
+            "Return the MetaOntology OS grammar: spaces, node types, and the relations each "
+            "space pair accepts. Pass space, relation, or both to get what they mean instead, "
+            "with the direction of each relation. Use it before you choose between similar relations."
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "space": {
+                    "type": ["string", "null"],
+                    "description": "Space whose node types and relations to explain.",
+                },
+                "relation": {
+                    "type": ["string", "null"],
+                    "description": "Relation to explain in every space pair that accepts it.",
+                },
+            },
             "required": [],
         },
     },
     order=0,
     access=AccessTier.READ,
 )
-def ontology_manifest() -> dict[str, Any]:
-    """
-    Return the full MetaOntology OS grammar.
-
-    Includes spaces, meta-edges, impact categories, active metadata
-    layers, and ReBAC configuration.
-    """
+def ontology_manifest(space: str | None = None, relation: str | None = None) -> dict[str, Any]:
+    """Return the full grammar, or the meanings for ``space`` and ``relation``."""
+    from opencrab.grammar.meanings import GrammarNameError
     from opencrab.grammar.validator import describe_grammar
 
-    return describe_grammar()
+    try:
+        return describe_grammar(space, relation)
+    except GrammarNameError as exc:
+        return exc.payload()
 
 
 def _plan_add_node(
@@ -80,16 +94,15 @@ def _plan_add_node(
     pack_id: str | None = None,
 ) -> Any:
     from opencrab.auth import current_principal
-    from opencrab.mcp.tools import _clean_meta, _clean_str
+    from opencrab.mcp.tools import _clean_str
     from opencrab.pack.prepared_write import plan_nodes
 
+    node = {"space": space, "node_type": node_type, "node_id": node_id, "properties": properties or {}}
+    if item_problem("node", node):
+        return None
     ctx = get_context()
-    node = {
-        "space": _clean_str(space), "node_type": _clean_str(node_type), "node_id": _clean_str(node_id),
-        "properties": _clean_meta(properties or {}),
-    }
     return plan_nodes(
-        graph=ctx["graph"], vector=ctx["vector"], sql=ctx["sql"], principal=current_principal(),
+        graph=ctx["graph"], docs=ctx["docs"], vector=ctx["vector"], sql=ctx["sql"], principal=current_principal(),
         pack_id=_clean_str(pack_id) if pack_id else None, nodes=[node],
     )
 
@@ -97,7 +110,10 @@ def _plan_add_node(
 @tool(
     "ontology_add_node",
     {
-        "description": "Add or update a node in the MetaOntology graph.",
+        "description": (
+            "Add a node to the MetaOntology graph. The same content again is a success. A stored node with "
+            "other content is refused and does not change. A new Claim cannot have the status promoted."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -138,7 +154,10 @@ def ontology_add_node(
     pack_id: str | None = None,
 ) -> dict[str, Any]:
     """
-    Add or update a node in the MetaOntology graph.
+    Add a node to the MetaOntology graph.
+
+    The same content again is a success. When the pack already has the node with other
+    content, ``error`` names the properties that differ and the node does not change (#1170).
 
     Parameters
     ----------
@@ -161,30 +180,39 @@ def ontology_add_node(
     separately, see opencrab/ontology/tenant.py's module docstring).
     """
     from opencrab.auth import current_principal
-    from opencrab.mcp.tools import _clean_meta, _clean_str, _get_context
+    from opencrab.mcp.tools import _clean_str, _get_context
     from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
+    from opencrab.ontology.claim_status import ClaimStatusError, refuse_new_promoted
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, resolve_write_pack
 
+    # #1166: the node is stored as sent or not at all.
+    problem = item_problem("node", {
+        "space": space, "node_type": node_type, "node_id": node_id, "properties": properties,
+    })
+    if problem:
+        return {"error": problem, "valid": False}
     ctx = _get_context()
     principal = current_principal()
     # Billing identifiers only -- NOT stamps. The builder writes the ownership
     # keys; these two just label the metering event.
     tenant_id = "default"
     subject_id = principal.user_id
-    space = _clean_str(space)
-    node_type = _clean_str(node_type)
-    node_id = _clean_str(node_id)
     # #148: no stamping here. The builder is the single stamper -- a second
     # one in this handler is why the same node written over MCP carried
     # tenant_id/created_by and the same node written over REST did not.
-    props = _clean_meta(properties or {})
-    target_pack_id = resolve_write_pack(ctx["sql"], principal, _clean_str(pack_id) if pack_id else None)
+    try:
+        target_pack_id = resolve_write_pack(
+            ctx["sql"], principal, _clean_str(pack_id) if pack_id else None,
+            admit=lambda _pack: refuse_new_promoted(node_type, properties),
+        )
+    except ClaimStatusError as exc:
+        return {"error": client_error_text("ontology_add_node", exc), "valid": False}
     try:
         result = ctx["builder"].add_node(
             space=space,
             node_type=node_type,
             node_id=node_id,
-            properties=props,
+            properties=properties or {},
             pack_id=target_pack_id,
         )
         # #66 codex re-review (finding [8]): this sibling of
@@ -235,6 +263,70 @@ def ontology_add_node(
         return {"error": safe_tool_error("ontology_add_node", exc)}
 
 
+def _plan_claim_status(get_context: Callable[[], dict[str, Any]], node_id: str, status: str) -> Any:
+    from opencrab.mcp.tools import _clean_str
+    from opencrab.pack.prepared_write import plan_claim_status
+
+    ctx = get_context()
+    return plan_claim_status(ctx["builder"], vector=ctx["vector"], sql=ctx["sql"], node_id=_clean_str(node_id), status=status)
+
+
+@tool(
+    "ontology_set_claim_status",
+    {
+        "description": (
+            "Change the status of a stored Claim. candidate goes to validated, validated to promoted, any status "
+            "to rejected, rejected to candidate. promoted needs evidence with supports in the same pack. A Claim "
+            "without a status is a candidate."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node_id": {"type": "string", "description": "ID of the Claim node."},
+                "status": {"type": "string", "enum": list(NEXT), "description": "The new status."},
+            },
+            "required": ["node_id", "status"],
+        },
+    },
+    order=23,
+    access=AccessTier.WRITE,
+    writes=True,
+    plan=_plan_claim_status,
+)
+def ontology_set_claim_status(node_id: str, status: str) -> dict[str, Any]:
+    """Change the status of a claim in a pack of the caller (#1090).
+
+    The response has ``previous_status``, ``status`` and the state of each store. A refused
+    change writes nothing, and ``error`` says what to do. ``partial`` means that a store
+    does not have the new status yet: send the same request again.
+    """
+    from opencrab.auth import current_principal
+    from opencrab.mcp.tools import _clean_str, _get_context
+    from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
+    from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError
+
+    ctx = _get_context()
+    node_id = _clean_str(node_id)
+    try:
+        result = ctx["builder"].set_claim_status(node_id, status)
+        if graph_write_failed(result["stores"]):
+            return {"error": GRAPH_WRITE_NOT_CONFIRMED, **result}
+        billed = ctx["billing"].on_node_write("default", current_principal().user_id, "claim", CLAIM)
+        if not billed.get("ok"):
+            logger.warning("on_node_write billing event failed to persist (claim status): %s", billed.get("error"))
+        ctx["hybrid"].invalidate_bm25_cache()
+        return result
+    except NodeIdentityConflict:
+        return {"error": STALE, "node_id": node_id}
+    except (PackForbiddenError, PackNotFoundError):
+        return {"error": "PACK_NOT_WRITABLE: not the pack owner", "node_id": node_id}
+    except ValueError as exc:
+        return {"error": client_error_text("ontology_set_claim_status", exc), "node_id": node_id}
+    except Exception as exc:
+        logger.error("ontology_set_claim_status failed: %s", exc)
+        return {"error": safe_tool_error("ontology_set_claim_status", exc)}
+
+
 @tool(
     "ontology_add_edge",
     {
@@ -245,12 +337,18 @@ def ontology_add_node(
         "inputSchema": {
             "type": "object",
             "properties": {
-                "from_space": {"type": "string", "description": "Source node space."},
+                "from_space": {"type": "string", "description": "Source node space. It must be the space of the stored node."},
                 "from_id": {"type": "string", "description": "Source node ID."},
                 "relation": {"type": "string", "description": "Relation label."},
-                "to_space": {"type": "string", "description": "Target node space."},
+                "to_space": {"type": "string", "description": "Target node space. It must be the space of the stored node."},
                 "to_id": {"type": "string", "description": "Target node ID."},
-                "properties": {"type": "object", "description": "Optional edge properties."},
+                "properties": {
+                    "type": "object",
+                    "description": (
+                        "Optional edge properties. Give a causal relation its method and evidence_ids now. "
+                        "No later write adds them."
+                    ),
+                },
                 "pack_id": {
                     "type": "string",
                     "description": "Optional destination pack_id. Defaults to the caller's default pack.",
@@ -301,26 +399,29 @@ def ontology_add_edge(
     fixed at 'default', matching ontology_add_node.
     """
     from opencrab.auth import current_principal
-    from opencrab.mcp.tools import _clean_meta, _clean_str, _get_context
+    from opencrab.mcp.tools import _clean_str, _get_context
     from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, resolve_write_pack
 
+    problem = item_problem("edge", {
+        "from_space": from_space, "from_id": from_id, "relation": relation, "to_space": to_space, "to_id": to_id,
+        "properties": properties,
+    })
+    if problem:
+        return {"error": problem, "valid": False}
     ctx = _get_context()
     principal = current_principal()
     tenant_id = "default"
     subject_id = principal.user_id
-    from_id = _clean_str(from_id)
-    to_id = _clean_str(to_id)
-    relation = _clean_str(relation)
     target_pack_id = resolve_write_pack(ctx["sql"], principal, _clean_str(pack_id) if pack_id else None)
     try:
         result = ctx["builder"].add_edge(
-            from_space=_clean_str(from_space),
+            from_space=from_space,
             from_id=from_id,
             relation=relation,
-            to_space=_clean_str(to_space),
+            to_space=to_space,
             to_id=to_id,
-            properties=_clean_meta(properties or {}),
+            properties=properties or {},
             pack_id=target_pack_id,
         )
         # #66 hardening: builder.add_edge() never raises for a per-store
@@ -383,17 +484,8 @@ def ontology_add_edge(
     "ontology_get_node",
     {
         "description": (
-            "Fetch a single node by node_id regardless of type or space. "
-            "Suppose the row is readable in scope but its stored properties fail to "
-            "decode. Then found stays true and the response adds "
-            "property_decode_error=true at the top level. Its properties are not "
-            "trustworthy. For a row so broken that its ownership cannot be read, "
-            "the tool answers found=false, as for an absent node. (#428) "
-            "For a version revision id the response adds version_ref: the version, its "
-            "logical target, epoch, known_seq, the latest recorded state that used this "
-            "revision, current_use and closed_by. For a logical target id it adds "
-            "version_axis (valid or event); read versions with ontology_versions. Both "
-            "fields appear only when version rows exist. (#841)"
+            "Fetch one node by node_id, whatever its type or space. For a version revision id "
+            "the response adds its version. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -403,6 +495,19 @@ def ontology_add_edge(
             "required": ["node_id"],
         },
     },
+    details=(
+        "Fetch a single node by node_id regardless of type or space. "
+        "Suppose the row is readable in scope but its stored properties fail to "
+        "decode. Then found stays true and the response adds "
+        "property_decode_error=true at the top level. Its properties are not "
+        "trustworthy. For a row so broken that its ownership cannot be read, "
+        "the tool answers found=false, as for an absent node. (#428) "
+        "For a version revision id the response adds version_ref: the version, its "
+        "logical target, epoch, known_seq, the latest recorded state that used this "
+        "revision, current_use and closed_by. For a logical target id it adds "
+        "version_axis (valid or event); read versions with ontology_versions. Both "
+        "fields appear only when version rows exist. (#841)"
+    ),
     order=4,
     access=AccessTier.READ,
 )
@@ -443,14 +548,9 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
     # free to drift into a distinguishable one.
     if result is None:
         return {"found": False, "node_id": node_id}
-    # #55: same normalised fields ontology_list_nodes exposes (node_type/space/
-    # properties), added alongside the pre-existing "node" key rather than
-    # replacing it -- "node" is part of this tool's public MCP contract and at
-    # least one existing test pins its exact shape (tests/test_mcp.py,
-    # tests/test_mcp_dispatch_extended.py), so removing it would be a breaking
-    # change for any external caller reading it. "properties" and "node" are
-    # the same object (no copy), so a caller reading either sees identical
-    # data.
+    # #55: the same normalised fields as a row of ontology_list_nodes. #1068: the
+    # old "node" key held the same properties a second time and is gone.
+    result = public_properties(result)
     node_type = result.get("node_type", "")
     n_space = result.get("space", "")
     response: dict[str, Any] = {
@@ -458,10 +558,9 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
         "node_id": node_id,
         "node_type": node_type,
         "space": n_space,
-        "node": result,
         "properties": result,
     }
-    # #428: the store's marker also sits inside node/properties; surface it
+    # #428: the store's marker also sits inside properties; surface it
     # at the top level so a caller does not read {} as a real empty node.
     if result.get("property_decode_error"):
         response["property_decode_error"] = True
@@ -484,13 +583,11 @@ def _checked_limit(limit: Any) -> int:
     return limit
 
 
-def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, Any]:
-    """Response fields of a list call that gave pack_family, and of no other call (#779)."""
+def _pack_choice_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, Any]:
+    """The pack_family that a list call gave (#779), and the warnings of its pack choice (#1148)."""
     from opencrab.services.pack_selection import mcp_warning_text
 
-    if pack_family is None:
-        return {}
-    fields: dict[str, Any] = {"pack_family_filter": pack_family}
+    fields: dict[str, Any] = {} if pack_family is None else {"pack_family_filter": pack_family}
     if warnings:
         fields["warnings"] = [mcp_warning_text(w) for w in warnings]
     return fields
@@ -500,27 +597,14 @@ def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, An
     "ontology_list_nodes",
     {
         "description": (
-            "List nodes, optionally filtered by space and/or pack_id. Always lists from the "
-            "graph store, whether or not pack_id is given (issue #55: this used to fall back "
-            "to a separate doc store without pack_id, which could disagree with "
-            "ontology_get_node -- both now read the same store). `total` in the response is "
-            "the TRUE count of all matching nodes -- it is NOT capped by `limit` and can be "
-            "larger than the number of `nodes` actually returned. If `total` exceeds "
-            "len(nodes), the response omits some matching rows. `limit` may have cut the "
-            "page. A larger `limit` may then return more rows, but extra rows it fetches "
-            "can be corrupt too, and the tool withholds those. Alternatively the tool "
-            "withheld corrupt rows (see `property_decode_error_count`). A larger `limit` "
-            "never returns those. Concurrent writes can also make them differ. Rows are ordered by node id unless order_by is given. Useful for inspecting a pack's contents after ingest. "
-            "Version revision nodes (ids starting with vrev:) are left out of the rows and of "
-            "total, so content_pack_list node_count can be larger; read versions with "
-            "ontology_versions or ontology_get_node (#841). "
-            "order_by and where read property values exactly, without a search, and apply "
-            "before limit: the 10 latest records are order_by plus limit 10. "
-        ) + _DECODE_ERROR_NOTE,
+            "List and count nodes by space, pack or exact property values. order_by sorts by a "
+            "property before limit: the 10 latest records are order_by plus limit 10. total "
+            "counts all matching nodes. Details: tool_search."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "space": {"type": "string", "description": "Optional MetaOntology space filter (e.g. evidence, concept)."},
+                "space": {"type": "string", "enum": list(SPACES), "description": "Optional MetaOntology space filter."},
                 "pack_id": {"type": "string", "description": "Optional pack_id filter."},
                 "pack_family": {
                     "type": ["string", "null"],
@@ -532,9 +616,8 @@ def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, An
                 "where": {
                     "type": ["object", "null"],
                     "description": (
-                        "Property names and values that must all be equal, for example "
-                        "{\"node_type\": \"LogEntry\", \"channel\": \"a\"}. The type counts: "
-                        "1 is not \"1\"."
+                        "Property names and values that must all be equal: {\"node_type\": "
+                        "\"LogEntry\"}. The type counts: 1 is not \"1\"."
                     ),
                     "additionalProperties": {"type": ["string", "number", "boolean"]},
                     "maxProperties": 20,
@@ -542,10 +625,8 @@ def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, An
                 "order_by": {
                     "type": ["string", "null"],
                     "description": (
-                        "Property to sort by. Text sorts as text, so dates are in time order "
-                        "only when all have one format like ISO 8601. $updated_at is the time "
-                        "this store last wrote the node, not the time of the record. "
-                        "Nodes without a value come last."
+                        "Property to sort by. Text dates need one format. $updated_at is the "
+                        "time of the last write, not of the record."
                     ),
                 },
                 "direction": {
@@ -563,19 +644,51 @@ def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, An
                 "limit": {
                     "type": "integer",
                     "description": (
-                        "Maximum number of `nodes` rows returned (default 100). Does NOT cap "
-                        "`total`, which is the full match count regardless of `limit`, whether "
-                        "or not pack_id is given. 0 or negative values are not an error -- they "
-                        "return an empty `nodes` page (issue #120). This server does not "
-                        "validate `limit` against this schema before calling the handler, so a "
-                        "negative value is never rejected outright; it is simply defined to "
-                        "mean 'no rows'."
+                        "Maximum number of `nodes` rows returned (default 100). Does not cap "
+                        "`total`."
                     ),
                     "default": 100,
                 },
             },
             "required": [],
         },
+    },
+    details=(
+        "List nodes, optionally filtered by space and/or pack_id. Always lists from the "
+        "graph store, whether or not pack_id is given (issue #55: this used to fall back "
+        "to a separate doc store without pack_id, which could disagree with "
+        "ontology_get_node -- both now read the same store). `total` in the response is "
+        "the TRUE count of all matching nodes -- it is NOT capped by `limit` and can be "
+        "larger than the number of `nodes` actually returned. If `total` exceeds "
+        "len(nodes), the response omits some matching rows. `limit` may have cut the "
+        "page. A larger `limit` may then return more rows, but extra rows it fetches "
+        "can be corrupt too, and the tool withholds those. Alternatively the tool "
+        "withheld corrupt rows (see `property_decode_error_count`). A larger `limit` "
+        "never returns those. Concurrent writes can also make them differ. Rows are ordered by node id unless order_by is given. Useful for inspecting a pack's contents after ingest. "
+        "Version revision nodes (ids starting with vrev:) are left out of the rows and of "
+        "total, so content_pack_list node_count can be larger; read versions with "
+        "ontology_versions or ontology_get_node (#841). "
+        "order_by and where read property values exactly, without a search, and apply "
+        "before limit: the 10 latest records are order_by plus limit 10. "
+    ) + _DECODE_ERROR_NOTE,
+    argument_details={
+        "where": (
+            "Property names and values that must all be equal, for example "
+            "{\"node_type\": \"LogEntry\", \"channel\": \"a\"}. The type counts: "
+            "1 is not \"1\"."
+        ),
+        "order_by": (
+            "Property to sort by. Text sorts as text, so dates are in time order "
+            "only when all have one format like ISO 8601. $updated_at is the time "
+            "this store last wrote the node, not the time of the record. "
+            "Nodes without a value come last."
+        ),
+        "limit": (
+            "Maximum number of `nodes` rows returned (default 100). Does NOT cap "
+            "`total`, which is the full match count regardless of `limit`, whether "
+            "or not pack_id is given. 0 or negative values are not an error -- they "
+            "return an empty `nodes` page (issue #120)."
+        ),
     },
     order=5,
     access=AccessTier.READ,
@@ -720,7 +833,7 @@ def ontology_list_nodes(
             "node_id": n_id,
             "node_type": node_type,
             "space": n_space,
-            "properties": props,
+            "properties": public_properties(props),
         })
 
     response: dict[str, Any] = {
@@ -728,23 +841,28 @@ def ontology_list_nodes(
         "total": total,
         "space_filter": space,
         "pack_id_filter": pack_id,
-        **_family_fields(pack_family, warnings),
+        **_pack_choice_fields(pack_family, warnings),
     }
     if decode_errors:
         response["property_decode_error_count"] = decode_errors
     return response
 
 
+def _basis_missing(edge: dict[str, Any]) -> list[str]:
+    """What a causal edge of ``export_edges_scoped`` does not tell about its basis (#1091)."""
+    from_space, to_space = (
+        node_space(edge[f"{end}_props"].get("space"), (edge.get(f"{end}_labels") or [""])[0]) for end in ("source", "target"))
+    return causal.missing(from_space, edge.get("relation") or "", to_space, edge["rel_props"])
+
+
 @tool(
     "ontology_list_edges",
     {
         "description": (
-            "List edges, optionally filtered by pack_id. "
-            "Useful for inspecting graph relationships after ingest. "
-            "Edges are ordered by source id, relation and target id. total is the number of "
-            "returned edges; truncated is true when more edges exist. "
-            "An edge with a version revision (vrev:) at either end is left out (#841). "
-        ) + _DECODE_ERROR_NOTE,
+            "List edges, optionally of one pack, ordered by source id, relation and target id. "
+            "total is the number of returned edges; truncated is true when more edges exist. "
+            "Details: tool_search."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -768,6 +886,15 @@ def ontology_list_nodes(
             "required": [],
         },
     },
+    details=(
+        "List edges, optionally filtered by pack_id. "
+        "Useful for inspecting graph relationships after ingest. "
+        "Edges are ordered by source id, relation and target id. total is the number of "
+        "returned edges; truncated is true when more edges exist. "
+        "An edge with a version revision (vrev:) at either end is left out (#841). "
+        "An edge that says that one thing changes another has basis_missing when its method "
+        "or its evidence_ids is absent or not valid (#1091). "
+    ) + _DECODE_ERROR_NOTE,
     order=6,
     access=AccessTier.READ,
 )
@@ -806,7 +933,7 @@ def ontology_list_edges(
 
     scope = _current_read_scope(ctx)
     effective, _, warnings = narrow_to_named(scope, [pack_id] if pack_id else None, pack_family)
-    family = _family_fields(pack_family, warnings)
+    choice = _pack_choice_fields(pack_family, warnings)
 
     # #147: no hasattr() guard around export_edges_scoped, deliberately. The
     # old guard around export_edges was harmless because its fallback was a
@@ -817,8 +944,16 @@ def ontology_list_edges(
     try:
         rows = graph.export_edges_scoped(effective, limit=limit + 1)
         edges, decode_errors = _drop_decode_errors(rows[:limit])
+        hidden = ("source_props", "target_props", "rel_props")
+        edges = [
+            {k: public_properties(v or {}, edge=k == "rel_props") if k in hidden else v for k, v in e.items()}
+            for e in edges
+        ]
+        for edge in edges:
+            if lacking := _basis_missing(edge):
+                edge["basis_missing"] = lacking
         response: dict[str, Any] = {
-            "edges": edges, "total": len(edges), "pack_id_filter": pack_id, **family,
+            "edges": edges, "total": len(edges), "pack_id_filter": pack_id, **choice,
         }
         if len(rows) > limit > 0:
             response["truncated"] = True
@@ -836,5 +971,5 @@ def ontology_list_edges(
             "edges": [], "total": 0,
             "error": safe_tool_error("ontology_list_edges", exc),
             "pack_id_filter": pack_id,
-            **family,
+            **choice,
         }

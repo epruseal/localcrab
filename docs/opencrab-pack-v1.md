@@ -62,7 +62,7 @@ Required fields:
   "pack_id": "example_pack",
   "title": "Example Ontology Pack",
   "version": "1.0.0",
-  "grammar_version": "1.1.0",
+  "grammar_version": "1.4.0",
   "created_at": "2026-05-17T00:00:00Z",
   "created_by": "LocalCrab",
   "license": {
@@ -327,6 +327,15 @@ opencrab export-neo4j-pack \
 
 The command also writes `neo4j/export_status.json` with exported node and edge
 counts, timestamp, pack filter, and output path.
+
+The export has all nodes and edges by default. `--node-limit` and `--edge-limit`
+set a limit. When a limit leaves rows out, the status also has these keys, and
+the exit code stays 0:
+
+- `truncated`: `true`.
+- `total_nodes`, `total_edges`: the counts without a limit.
+- `edges_without_nodes`: the edges that are not in the file because the node
+  limit left one of their nodes out.
 
 ## SaaS Limits and Splitting
 

@@ -200,22 +200,10 @@ def test_the_first_mcp_write_builds_the_context_and_embeds_outside_the_lock(five
         get_settings.cache_clear()
 
 
-@pytest.mark.parametrize("dep", ["five", MODES[2]], indirect=True)  # 단일 파일에서는 이 원문 쓰기가 실패한다(별도 이슈).
 def test_the_seed_script_embeds_its_texts_outside_the_lock(dep, monkeypatch):
-    from opencrab import auth
-    from opencrab.config import get_settings
-    from opencrab.stores import factory
     from scripts import seed_ontology
 
-    get_settings.cache_clear()
-    with monkeypatch.context() as patch:
-        for name, store in (("graph", dep.graph), ("vector", dep.vec), ("doc", dep.docs), ("sql", dep.sql)):
-            patch.setattr(factory, f"make_{name}_store", lambda cfg, store=store: store)
-            patch.setattr(store, "close", lambda: None)
-        patch.setattr(auth, "require_local_principal", lambda: dep.principal)
-        patch.setattr("opencrab.ontology.query.HybridQuery", dep.make_hybrid)
-        seed_ontology.seed(PACK)
-    get_settings.cache_clear()
+    dep.seed(monkeypatch)
     dep.embedder.assert_outside(len(seed_ontology.INGEST_TEXTS))
     assert dep.vec.get_by_id(seed_ontology.INGEST_TEXTS[0][1]) is not None
 
@@ -224,21 +212,22 @@ def test_two_waits_of_one_request_share_the_bound(monkeypatch):
     """컨텍스트를 만드는 잠금에 쓴 시간을 쓰기 잠금의 상한에서 뺀다."""
     from opencrab import locking
 
-    waits, clock = [], iter([10.0, 13.0])
+    waits, clock = [], [10.0]
 
     @contextmanager
-    def lock(purpose=None, timeout=None):
+    def lock(*_args, timeout, **_kwargs):
         waits.append(timeout)
+        clock[0] += 3.0
         yield
 
     monkeypatch.setattr(locking, "default_lock_wait_timeout", lambda: 5.0)
+    monkeypatch.setattr(locking, "write_lock", lock)
     monkeypatch.setattr(tools, "_context", {})
     monkeypatch.setattr(tools, "_get_context", dict)
-    monkeypatch.setattr(tools, "_write_lock", lock)
-    monkeypatch.setattr(tools, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(tools, "monotonic", lambda: clock[0])
     with tools._planned_write_lock("test", lambda context: context() or None):
         pass
-    assert waits == [None, 2.0]
+    assert waits == [5.0, 2.0]
 
 
 def test_a_version_preview_does_not_embed(versioned):
@@ -500,7 +489,7 @@ def test_a_node_that_the_graph_refuses_does_not_embed(dep):
     assert dep.mcp("ontology_add_node", **make_node())["stores"]["graph"] == "ok"
     dep.embedder.calls.clear()
     out = dep.mcp("ontology_add_node", **make_node(properties={"title": "another title"}))
-    assert out["error"] == "node identity conflict: n-1" and dep.embedder.calls == []
+    assert "n-1: this pack already has this node; these properties differ: " in out["error"] and dep.embedder.calls == []
 
 
 @pytest.mark.parametrize("failing, attempts", [(1, 2), (2, 1)])

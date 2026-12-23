@@ -41,8 +41,11 @@ import os
 import re
 import sqlite3
 import threading
-from collections.abc import Iterable, Iterator
-from typing import Any
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from opencrab.stores._sql_dialect import IndexSpec
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +98,46 @@ def ddl_is_noop(conn: sqlite3.Connection, statements: Iterable[str]) -> bool:
         if found[0] != stored:
             return False
     return True
+
+
+def sort_file_dir_writable() -> bool:
+    """SQLite가 색인 정렬 파일을 둘 폴더가 있는가(#822). 순서는 ``os_unix.c``의 ``unixTempFileDir``다."""
+    if os.name != "posix":
+        return True
+    candidates = (os.environ.get("SQLITE_TMPDIR"), os.environ.get("TMPDIR"), "/var/tmp", "/usr/tmp", "/tmp", ".")
+    return any(path and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK) for path in candidates)
+
+
+def _same_index_names(conn: sqlite3.Connection, index: IndexSpec) -> list[str]:
+    """``index``와 정의가 같은 저장소의 색인 이름. 이름은 보지 않는다."""
+    from opencrab.stores._single_file import _schema_tokens
+    from opencrab.stores._sql_dialect import SQLITE
+
+    # ``create index 이름`` 뒤의 토큰을 견준다. ``UNIQUE``가 있으면 자리가 밀려 다르고, 문자열 안의 JSON 경로는
+    # 글자 그대로 견준다.
+    wanted = _schema_tokens(SQLITE.render_index(index))
+    stored = [(name, _schema_tokens(sql)) for name, sql in conn.execute(
+        "SELECT name, sql FROM main.sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name")]
+    return [name for name, held in stored if held[3:] == wanted[3:]]
+
+
+def optional_index_names(conn: sqlite3.Connection, indexes: Iterable[IndexSpec]) -> dict[str, list[str]]:
+    """``indexes`` 가운데 있는 것의 (정한 이름, 저장소의 이름들). 손으로 만든 색인은 이름이 달라도 정의로 찾는다(#975).
+
+    정한 이름을 다른 정의가 쓰고 있으면 거부한다. 만드는 문장은 ``IF NOT EXISTS``라서 아무것도 만들지 않고
+    끝나고, 지우는 문장은 남의 색인을 지운다.
+    """
+    from opencrab.stores._single_file import ascii_identifier
+
+    names = [row[0] for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type='index'")]
+    found = {}
+    for index in indexes:
+        same = _same_index_names(conn, index)
+        if any(ascii_identifier(name) == index.name and name not in same for name in names):
+            raise RuntimeError(f"another table or definition has an index named {index.name}")
+        if same:
+            found[index.name] = same
+    return found
 
 
 class _SqliteConnMixin:
@@ -190,6 +233,11 @@ class _SqliteConnMixin:
         if self._shared is not None:
             # 공유 파일: 연결 생성과 모든 저장소의 설정 훅 적용을 공유 객체가 맡는다.
             return self._shared.new_conn()
+        from opencrab.stores._single_file import reject_root_of
+
+        # 잠금을 기다리는 동안 이 폴더가 단일 파일이 되었을 수 있다(#973). 그 폴더에 새 파일을 만들지 않는다.
+        if not self._private_db:
+            reject_root_of(self._db_path)
         conn = sqlite3.connect(self._db_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
@@ -228,15 +276,18 @@ class _SqliteConnMixin:
         — "예외를 삼킨다"는 없이 불변식만 강화하는 변경이라 폭넓은 예외 포착의
         일반적 위험(에러 은폐)이 적용되지 않는다.
 
-        rollback() 자체가 실패할 가능성(디스크 오류 등)은 별개로 대비한다: 그 경우도
-        try/except로 감싸 로그만 남기고 원래 예외를 그대로 재던진다 — rollback 실패로
-        원래 예외가 가려지면 호출자는 배치가 왜 실패했는지 영영 알 수 없게 된다.
+        rollback() 자체가 실패할 가능성(디스크 오류 등)은 ``_abort_tx``가 맡는다: 원래 예외를
+        그대로 재던지고, 되돌리지 못한 커넥션은 버린다. 남겨 두면 다음 쓰기가 실패한 쓰기까지
+        커밋하고, 쥐고 있는 쓰기 잠금이 다른 커넥션을 막는다(#1066).
 
         commit 성공 뒤, 위 try/except BaseException 블록을 완전히 벗어난 자리에서
         ``_checkpoint_if_wal_large()`` 를 호출한다(이슈 #94). 그 자리를 고른 이유는
         구조적이다: 블록 안에 두면 체크포인트 보조 로직이 던지는 어떤 예외든
         ``except BaseException`` 이 가로채 이미 성공한 commit 에 대해 잘못된
         rollback 을 시도하고, 호출자에게는 쓰기 자체가 실패한 것처럼 보인다.
+
+        ``immediate``나 ``exclusive``는 연결이 이미 트랜잭션 안이면 거부한다. 그 트랜잭션은 호출자의 것이므로
+        되돌리지 않는다(#1066).
         """
         shared = self._shared
         if shared is not None and not shared.in_unit_of_work:
@@ -263,29 +314,60 @@ class _SqliteConnMixin:
             return
         with self._lock:
             conn = self._conn
+            if immediate and exclusive:
+                raise ValueError("immediate and exclusive transactions are mutually exclusive")
+            if (immediate or exclusive) and conn.in_transaction:
+                raise RuntimeError("nested transaction is not allowed: this connection has a transaction that has not ended")
             try:
-                if immediate and exclusive:
-                    raise ValueError("immediate and exclusive transactions are mutually exclusive")
                 if immediate:
-                    if conn.in_transaction:
-                        raise RuntimeError("nested graph transaction is not allowed")
                     conn.execute("BEGIN IMMEDIATE")
                 elif exclusive:
-                    if conn.in_transaction:
-                        raise RuntimeError("nested graph transaction is not allowed")
                     conn.execute("BEGIN EXCLUSIVE")
                 yield conn
                 conn.commit()
             except BaseException:
-                try:
-                    conn.rollback()
-                except BaseException as rollback_exc:
-                    logger.error(
-                        "%s._tx: rollback failed (original exception still raised): %s",
-                        type(self).__name__, rollback_exc,
-                    )
+                self._abort_tx(conn)
                 raise
             self._checkpoint_if_wal_large(conn)
+
+    @contextlib.contextmanager
+    def _own_tx(self, conn: Any, begin: str = "BEGIN") -> Iterator[None]:
+        """Run the block in a transaction that this method opens and always ends (#832).
+
+        An interrupt (progress handler) can stop ``BEGIN`` after it opened the transaction and
+        can stop ``COMMIT`` before it ended it. So both are inside the guard, and an error rolls
+        back. The first error goes to the caller. A transaction that the caller already holds
+        makes ``BEGIN`` fail and is left alone.
+        """
+        outer = conn.in_transaction
+        try:
+            conn.execute(begin)
+            yield
+            conn.commit()
+        except BaseException:
+            if not outer:
+                self._abort_tx(conn)
+            raise
+
+    def _abort_tx(self, conn: Any) -> None:
+        """Roll back. Drop the connection when that fails, so nothing later joins the transaction."""
+        for _ in range(2):  # An interrupt can stop the first rollback.
+            try:
+                conn.rollback()
+            except BaseException as exc:  # noqa: BLE001 -- the caller raises the first error
+                logger.warning("%s: rollback failed: %s", type(self).__name__, type(exc).__name__)
+            try:
+                if not conn.in_transaction:
+                    return  # An interrupted rollback can also end the transaction.
+            except sqlite3.ProgrammingError:
+                return  # ``close`` closed the connection. A closed store must not open a new one.
+        if self._private_db:
+            return  # The data exists only on this connection.
+        self._drop_stuck_conn(conn)
+
+    def _drop_stuck_conn(self, conn: Any) -> None:
+        """Hook: forget a connection of this store that keeps its transaction open."""
+        self._discard_conn(conn)
 
     def _exec(self, conn: sqlite3.Connection, sql: str) -> sqlite3.Cursor:
         """``conn.execute(sql)`` 의 얇은 위임.
@@ -451,6 +533,75 @@ class _SqliteConnMixin:
         # store's _init_db raises it again instead of degrading.
         with store_bootstrap_lock(write_lock(data_dir)):
             yield
+
+    def _set_optional_indexes(
+        self, indexes: Sequence[IndexSpec], present: bool, check: Callable[[sqlite3.Connection], None],
+        selective: Sequence[IndexSpec] = (),
+    ) -> list[str]:
+        """선택 색인을 만들거나 지우고, 만들거나 지운 색인의 이름을 모두 낸다(#1033, #975).
+
+        지울 때는 이름이 달라도 정의가 같은 색인을 모두 지운다.
+        ``write.lock``과 트랜잭션 하나에서 한다. 끊기거나 하나라도 실패하면 앞 상태로 돌아간다. 팩 하나의
+        쓰기가 아니므로 단일 SQLite에서는 ``_tx()`` 대신 작업 단위를 직접 연다. 이 DDL은 FTS 색인을 건드리지
+        않으므로 유효했던 rowid 보호의 인증(#918)을 이어 적는다. ``check``는 잠금 안에서 스키마를 본다.
+
+        ``selective``의 색인은 다시 만든 통계에서 값 하나의 행 수를 10으로 적는다. SQLite가 통계 없는 색인에
+        쓰는 값이다. ``ANALYZE``는 평균만 적는다. 팩이나 사용자가 적은 저장소에서는 평균이 커서 SQLite가
+        표를 훑는다. 행이 없는 팩을 물어도 그렇다. 같은 값의 항목은 ``rowid`` 순서라서 행이 많아도 색인으로
+        읽는 편이 훑는 것보다 크게 느리지 않다. 다른 연결은 스키마가 바뀐 것을 보고 이 통계를 읽는다. 이 연결은
+        ``ANALYZE``의 평균을 계속 쓰므로 호출자는 저장소를 닫는다.
+        """
+        from opencrab.stores import _fts_rowid_guard as rowid_guard
+        from opencrab.stores._node_bm25_sqlite import FTS as NODE_FTS
+        from opencrab.stores._source_fts_sqlite import FTS as SOURCE_FTS
+        from opencrab.stores._sql_dialect import SQLITE
+
+        transaction = self._tx(immediate=True) if self._shared is None else self._shared.unit_of_work()
+        with self._bootstrap_lock(), transaction as conn:
+            check(conn)
+            found = optional_index_names(conn, indexes)
+            names: list[str] = []
+            changed = [index for index in indexes if (index.name in found) != present]
+            if not changed:
+                return []
+            if present and not sort_file_dir_writable():
+                raise RuntimeError("no writable temporary directory for the index sort")
+            with rowid_guard.kept_over_ddl(conn, (SOURCE_FTS, NODE_FTS)):
+                for index in changed:
+                    if not present:
+                        for name in found[index.name]:
+                            quoted = name.replace('"', '""')
+                            conn.execute(f'DROP INDEX main."{quoted}"')
+                        names += found[index.name]
+                        continue
+                    try:
+                        conn.execute(SQLITE.render_index(index))
+                    except sqlite3.OperationalError as exc:
+                        if str(exc) != "malformed JSON":
+                            raise
+                        raise RuntimeError(f"{index.table} has a row that is not JSON; no index was built") from exc
+                    names.append(index.name)
+                if present:
+                    # 다른 색인에만 통계가 있거나 그 통계가 새 색인의 것보다 묵었으면 SQLite가 새 색인을 고르지
+                    # 않을 수 있다. 병합 도구는 원본의 통계를 옮긴다. 그래서 표의 통계를 한 시점에서 다시 만든다.
+                    for table in dict.fromkeys(index.table for index in changed):
+                        if self._table_has_statistics(conn, table):
+                            conn.execute(f"ANALYZE main.{table}")
+                            for index in selective:
+                                if index.table == table:
+                                    conn.executemany(
+                                        "UPDATE main.sqlite_stat1 SET stat = CAST(stat AS INTEGER) || ' 10' WHERE idx = ?",
+                                        [(name,) for name in _same_index_names(conn, index)])
+        return names
+
+    @staticmethod
+    def _table_has_statistics(conn: sqlite3.Connection, table: str) -> bool:
+        """``table``에 ``ANALYZE``의 통계가 있는가."""
+        return conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='sqlite_stat1'"
+        ).fetchone() is not None and conn.execute(
+            "SELECT 1 FROM main.sqlite_stat1 WHERE tbl=?", (table,)
+        ).fetchone() is not None
 
     def _current_schema_state(self, conn: sqlite3.Connection) -> dict[str, Any] | None:
         """``conn``의 상태에서 잠금 경로가 스키마를 바꾸지 않고 끝나면 그 경로가 정할 속성 값을 돌려준다.

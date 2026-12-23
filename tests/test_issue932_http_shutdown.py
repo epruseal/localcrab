@@ -274,7 +274,7 @@ def test_sigterm_ends_the_server_while_writes_wait_for_a_busy_write_lock(serve, 
         assert (polled["status"], queued["status"]) == (200, 503), answers
         waited = polled["body"]
     assert waited["result"]["isError"] is True
-    assert "WriteLockWaitCancelledError" in waited["result"]["content"][0]["text"]
+    assert "WriteLockWaitCancelledError: the write did not start; send it again" in waited["result"]["content"][0]["text"]
     assert not {"doc-1", "doc-2"} & server.nodes()
     idle.close()
 
@@ -551,11 +551,13 @@ def _lifespan(surface: str, monkeypatch, at_startup):
     monkeypatch.setattr(tools_mod, "_context", {})
     monkeypatch.setattr("opencrab.pack.read_scope.assert_registry_covers_graph", lambda *a: None)
     if surface == "mcp_http":
+        monkeypatch.setattr("opencrab.stores.factory.refuse_unready_folder", lambda cfg: None)
         monkeypatch.setattr("opencrab.stores.factory.make_sql_store", lambda cfg: at_startup())
         monkeypatch.setattr("opencrab.stores.factory.make_graph_store", lambda cfg: None)
         return http_mod._startup_registry_check(SimpleNamespace())
     import apps.api.main as api
 
+    monkeypatch.setattr(api, "refuse_unready_folder", lambda cfg: None)
     monkeypatch.setattr(api, "assert_registry_covers_graph", lambda *a: None)
     monkeypatch.setattr(api, "_build_context", lambda: at_startup() or SimpleNamespace(sql=None, graph=None, records=api._RecordQueue()))
     return api.lifespan(SimpleNamespace(state=SimpleNamespace()))

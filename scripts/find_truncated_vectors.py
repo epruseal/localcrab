@@ -33,6 +33,7 @@ from typing import Any
 
 import numpy as np
 
+from opencrab.config import expand_user_path, user_path
 from opencrab.stores import resilient_embedding
 from opencrab.stores._graph_common import IDENT_RE
 from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
@@ -220,11 +221,15 @@ class Source:
         self.table, self.dim = table, dim
         self.identity = {**self._stat(), "table": table, "dim": dim}
         self.conn = connect_read(path, immutable=True)
-        self.conn.execute("PRAGMA query_only=ON")
-        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()
-        if row is None or not _is_vec0(row[0]) or _declared_dim(row[0]) != dim:
-            raise StopRunError("설정한 이름과 차원의 벡터 표가 없다")
-        self.incarnations = self._incarnations()
+        try:
+            self.conn.execute("PRAGMA query_only=ON")
+            row = self.conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()
+            if row is None or not _is_vec0(row[0]) or _declared_dim(row[0]) != dim:
+                raise StopRunError("설정한 이름과 차원의 벡터 표가 없다")
+            self.incarnations = self._incarnations()
+        except BaseException:
+            self.close()  # #985: 만들다 만 객체는 부른 쪽이 닫지 못한다.
+            raise
 
     def _in_use(self) -> bool:
         return any(Path(f"{self.path}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal"))
@@ -523,10 +528,10 @@ def binding(source: Source, model: str, endpoint: str, model_path: str) -> dict[
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("--db", required=True, type=Path, help="백업 세트의 DB 파일(벡터 표가 든 파일)")
-    parser.add_argument("--run-dir", required=True, type=Path, help="결과를 둘 폴더. 이어서 할 때는 같은 폴더")
+    parser.add_argument("--db", required=True, type=user_path, help="백업 세트의 DB 파일(벡터 표가 든 파일)")
+    parser.add_argument("--run-dir", required=True, type=user_path, help="결과를 둘 폴더. 이어서 할 때는 같은 폴더")
     parser.add_argument("--remote-index", type=int, default=0, help="OPENAI_API_BASE 목록에서 쓸 원격의 순서(0부터)")
-    parser.add_argument("--model", default=None, help="폴백 GGUF 파일. 없으면 설정이나 기본 위치의 파일")
+    parser.add_argument("--model", type=expand_user_path, default=None, help="폴백 GGUF 파일. 없으면 설정이나 기본 위치의 파일")
     parser.add_argument("--max-seconds", type=float, default=None, help="이 시간이 지나면 멈춘다. 이어서 할 수 있다")
     args = parser.parse_args(argv)
 

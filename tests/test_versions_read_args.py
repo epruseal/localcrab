@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import pytest
 
+from opencrab.auth import principal_scope
+from opencrab.mcp import tools
 from opencrab.mcp.tools import TOOLS, ToolArgumentError
+from opencrab.mcp.tools._registry import _REGISTRY
 from opencrab.versions import cursor as vcursor
 from opencrab.versions import read_args, read_tx
 from tests import _version_read_cases as cases
@@ -90,9 +93,22 @@ PURE = [
 ]
 
 
+# #1148: ``dispatch_tool`` refuses these values with the schema of the tool, before the function runs.
+SCHEMA_FIRST = [
+    {"mode": "now"}, {"mode": "timeline", "axis": "space"}, {"mode": "as_of", "known_seq": -1, "epoch": "e"},
+    {"mode": "as_of", "limit": 0}, {"mode": "as_of", "limit": "5"},
+]
+
+
 @pytest.mark.parametrize(("args", "error"), PURE)
 def test_qt16_pure_argument_errors_read_nothing(env, tags, args, error):
-    resp = env.call(**args)
+    if args in SCHEMA_FIRST:
+        with pytest.raises(ToolArgumentError, match="must be"):
+            env.call(**args)
+        with principal_scope(env.principal):  # The function keeps its own rule.
+            resp = tools.ontology_versions(**args)
+    else:
+        resp = env.call(**args)
     assert resp["error"] == error and isinstance(resp["detail"], str)
     seen, opened = tags
     assert seen == [] and opened == []
@@ -225,13 +241,14 @@ def test_tool_schema_golden():
     schema = entry["inputSchema"]
     assert schema["required"] == []
     assert sorted(schema["properties"]) == sorted(read_args.ARG_NAMES)
-    assert "valid in its period" in entry["description"] and "legal applicability" in entry["description"]
+    details = _REGISTRY["ontology_versions"].details
+    assert "valid in its period" in details and "legal applicability" in details
 
 
 def test_request_limit_admits_full_zone_window():
-    import zoneinfo
+    from opencrab.versions.timevalue import _zone_names
 
-    zones = sorted(zoneinfo.available_timezones())
+    zones = sorted(_zone_names())
     window = {z: {"from": "2026-01-01T00:00:00.000000Z", "to": "2026-01-02T00:00:00.000000Z"} for z in zones}
     req = read_args.normalize({"mode": "as_of", "valid_window": window})
     assert len(req.args["valid_window"]) == len(zones)

@@ -42,7 +42,6 @@ JSONL text writers open their output with `newline="\n"`. This preserves LF as t
 | `neo4j_export.py` | Neo4j ingest file | `newline="\n"` |
 | `cloud.py` `jsonl_bytes` | ZIP JSONL entries | `jsonl_bytes` encodes StringIO content as UTF-8 bytes; no file text translation applies |
 | `reconcile_doc_graph_nodes.py` `RecordWriter` | reconciliation run record | `newline="\n"` |
-| `repair_store_mismatch_499.py` `Progress` and `publish_run` | repair progress record, candidate file | `newline="\n"`; `publish_run` writes encoded bytes, so no text translation applies |
 
 This table excludes JSONL readers, test fixtures, logs, and writers for non-JSONL files.
 
@@ -245,6 +244,9 @@ callable 벡터 metadata 훅은 증분 진입에서 거부한다. 직접 청크�
   `prepare_node` 가 값을 손대지 않으므로 대칭화 대상이 아니며, 기존 설계대로
   `STORED_NODE_IGNORED_KEYS`(라이브 쪽)에만 남는다: 파일이 owner_id 를 실으면
   값과 무관하게 항상 chg 로 재기록된다(#378).
+- **`degree` 는 생산자가 준 값만 저장한다**(#1155). 뜻은 생산자가 적은 이웃 수이고 서버는 세지 않는다. 전에는 주지
+  않은 값을 0으로 적었다. 저장된 값이 0이고 파일에 값이 없으면 증분은 같은 것으로 본다. 그 노드가 다른 까닭으로 바뀔
+  때 함께 없어진다. 전량 적재(`load_nodes`)도 그것만 다른 행을 받는다. 판본 이관은 그 0을 남긴다.
 - **properties 형상이 바뀌면 다음 증분 한 번은 전량 chg 다**(#279). 라이브 행의 properties 가
   파일 파생 properties 와 다르면 그 행은 chg 로 잡힌다. 그 런의 CAS 갱신이 properties 를
   전량 치환하므로 **그 다음 런은 same 으로 복귀한다.** 전량 chg 를 한 번 보는 것 자체는
@@ -352,18 +354,25 @@ SQLite 파일이나 그 수명 잠금이 바뀌었으면 동일성 검사의 예
 파일 쪽 키가 비교에 남아 반복 `chg` 가 될 수 있다. graph 와 doc 쓰기는 원자적이지
 않으므로 자동 owner 수렴은 별도 기능으로 설계해야 한다(#378).
 
-### 3-0. 공유 ID source가 있으면 노드 증분은 벡터를 쓰지 않는다(#529)
+### 3-0. 같은 id의 원문이 있으면 노드 쓰기는 벡터를 쓰지 않는다(#529, #1165)
 
-노드 ID와 source ID가 같을 때 노드 writer가 벡터 슬롯을 쓰면 source의 document,
-embedding, metadata를 노드 값으로 바꾼다. `load_nodes_incremental`은 실제 node write
-직전에 `docs.get_source(node_id)`를 읽는다. 그 source가 현재 팩 소유이면
-`add_node(..., write_vector=False)`를 써서 graph, node doc, registry는 갱신하고 vector
-leg만 건너뛴다. 청크 writer가 그 슬롯의 유일한 writer다.
+벡터의 칸은 id마다 하나다. 노드와 원문이 같은 id를 쓰면 칸은 원문의 것이다. 노드 쓰기가 칸을 쓰면 원문의 글이
+의미 검색에서 없어진다.
+
+- `OntologyBuilder.add_node`가 임베딩하기 전에 `docs.get_source(node_id)`를 한 번 읽는다. 같은 팩의 원문이 있으면
+  그래프, 노드 문서와 등록부만 쓴다. 영수증의 `stores["vector"]`는
+  `skipped (the source with this id owns the vector)`이고 실패가 아니다. MCP, REST, `pack_ingest`, 하네스 승격,
+  주장의 상태 변경과 전량 적재가 모두 이 길을 쓴다. 노드의 이름과 속성은 키워드 검색이 찾는다.
+- 원문을 읽지 못하면 벡터만 쓰지 않고 `stores["vector"]`에 `error: <형 이름>`을 적는다. 같은 노드를 다시 보내면 된다.
+- `load_nodes_incremental`은 행을 쓰기 앞에서 스스로 확인하고 그 결과를 `add_node`에 준다. 원문을 읽지 못하면 아래처럼
+  적재를 멈춘다.
+- 원문을 지우면 칸도 지우고, 노드가 남으면 노드의 글로 다시 쓴다([6-2절](#6-2-두-삭제-경로는-벡터를-소유-행보다-먼저-지운다640)).
+- 포크의 노드 복사(`write_vector=False`)는 이 확인을 하지 않는다. 벡터를 원본에서 그대로 옮긴다.
 
 소유 판정은 doc source의 기존 소유 술어와 같다. 비어 있지 않은 문자열 `pack_id`를
 먼저 본다. 키 부재, null, false, 숫자 0, 빈 문자열에서만 문자열 `source`를 폴백으로
 본다. 배열과 객체는 폴백하지 않는다. source reader가 없거나 읽기가 실패하거나 결과
-형태가 손상되면 해당 node write와 뒤 행의 node write 전에 적재를 중단한다. 앞 행의
+형태가 손상되면 증분 적재는 해당 node write와 뒤 행의 node write 전에 멈춘다. 앞 행의
 row-at-a-time 기록은 되돌리지 않는다. 단일 SQLite 모드는 일반 getter 오류를 전체 요청 키와
 고정 사유 코드로 warning에 기록한 뒤 같은 예외 객체를 전파한다. 직접 JSON 디코더의 깊이 오류인
 `PropertyDecodeDepthError`만 해당 노드의 err로 세고 다음 노드를 처리한다. 디코딩 뒤 검증의
@@ -373,12 +382,13 @@ row-at-a-time 기록은 되돌리지 않는다. 단일 SQLite 모드는 일반 g
 다섯 파일 `get_source`도 이 공유 계약을 따른다.
 손상 JSON은 한 번만 디코딩하며 기존 손상 표식을 유지한다.
 
-이 경로는 새 덮어쓰기를 막는다. 기존에 잘못된 vector가 있으나 source가 same인 상태를
-검출하거나 복구하지는 않는다. node와 chunk phase는 현재 호출자의 순차 실행을 전제로
-한다. 단일 SQLite 모드는 각 쓰기 단위에서 공통 writer lock을 잡지만 두 호출 전체를 묶지 않는다.
+이 규칙은 새 덮어쓰기를 막는다. 앞 판이 이미 바꾼 칸은 증분 적재가 찾지 않는다. `packs audit`의
+`vector_text_differs`가 세고 `packs repair-rows`(단일 SQLite)가 고친다. 다른 배치에서는 그 팩의 파일을 `load_nodes`와
+`load_chunks`로 전량 적재하면 두 쪽의 칸이 모두 제 글로 돌아온다. node와 chunk phase는 현재 호출자의 순차 실행을
+전제로 한다. 단일 SQLite 모드는 각 쓰기 단위에서 공통 writer lock을 잡지만 두 호출 전체를 묶지 않는다.
 비공유 모드는 기존 잠금 동작을 유지한다.
 
-재현: `pytest tests/test_issue529_shared_vector_slot.py -q`.
+재현: `pytest tests/test_issue529_shared_vector_slot.py tests/test_issue1165_vector_slot.py -q`.
 
 ### 3-1. `load_nodes_incremental(..., sql=)` 도 **필수**다(#424)
 
@@ -415,11 +425,11 @@ row-at-a-time 기록은 되돌리지 않는다. 단일 SQLite 모드는 일반 g
 
 - **옵트인**: `replace_changed` 는 키워드 전용이고 기본값이 False 다. 기본값의 동작은 종전과 같다.
   증분 적재 호출자가 켠다.
-- **경로**: 행마다 `builder.add_edge(..., replace_own=True)` 를 부른다. `add_edge` 는 평소처럼
+- **경로**: 저장된 것과 다른 행마다 `builder.add_edge(..., replace_own=True)` 를 부른다. `add_edge` 는 평소처럼
   `current_principal()`, `authorize`, 스탬프, 끝점 소유 팩 확인, `edge_identity_conflict` 를 거친
   뒤 `upsert_edge` 를 먼저 시도한다. `EdgeIdentityConflict` 가 나면 그때서야 `get_edge_digest` 로
   현재 digest 를 읽고 `update_edge(expected_current_digest=..., owner_pack_id=팩)` 를 부른다.
-  변경 없는 행의 비용은 종전과 같다.
+  변경 없는 행은 `add_edge` 로 보내지 않는다(6-3절, #1078).
 - **CAS 가 지키는 것**: `update_edge` 는 한 트랜잭션 안에서 끝점 타입, 저장된 엣지의 `pack_id` 가
   이 팩인지, 저장된 digest 가 읽은 값과 같은지를 다시 확인한다. 읽은 뒤 쓰기까지의 변경은
   잡지만 실행 시작 시점의 상태를 고정하지는 않는다.
@@ -458,6 +468,20 @@ row-at-a-time 기록은 되돌리지 않는다. 단일 SQLite 모드는 일반 g
   묶인다.
 
 재현 명령: `pytest tests/test_pack_load_r19_edge_replace.py tests/test_edge_update_gate_guard.py -q`.
+
+### 3-3. 엣지와 양 끝 노드는 한 팩에 있다 (#148, #353, #696)
+
+엣지는 자기 팩의 노드 둘만 잇는다. 끝 노드가 다른 팩의 것이면 쓰기를 거부한다. 한 팩으로 한정한 조회는 양 끝이 모두 그 팩에 있는 엣지만 돌려주므로, 저장해도 그 팩의 독자에게 보이지 않는다.
+
+- 거부 문장은 요청이 적은 끝 노드의 id와 해소 방법을 알린다. 이 팩의 노드를 쓰거나, 양 끝 노드가 모두 있는 팩에서 그 엣지를 쓴다. 같은 엣지를 다른 팩이 소유하면 그 팩만 다시 쓸 수 있다고 알린다. 다른 팩의 id는 적지 않는다(#143). 자기 팩이 여럿이면 `ontology_get_node`로 그 노드의 팩을 본다.
+- 적재기는 이런 행을 건너뛰고 센다. 요약의 사유는 `신원 충돌`이다.
+- 소유 팩이 없는 옛 노드는 끝점이 될 수 있다.
+- 판정은 `OntologyBuilder.add_edge`가 한다. 단일 파일의 그래프 저장소는 쓰기 단위 안에서 한 번 더 보고, 어긋나면 그 단위를 되돌린다.
+- 한 팩 안에서 노드를 먼저 적재하면 서로 다른 엣지의 순서는 상관없다. 출발, 관계, 도착이 같은 행은 첫 행이 남는다(3-2).
+- `id_map`은 저장소에 없거나 저장된 공간으로 정하지 못하는 끝점의 공간을 풀 때만 쓴다([표](#엣지의-끝점은-저장소에서-먼저-찾는다-1048)). 여러 팩의 적재가 같은 `id_map`을 나눠 써도 소유는 바뀌지 않는다.
+- #148 이전에 저장된 팩 사이의 엣지는 지우지 않는다. `packs audit`의 `edge_endpoint_owner_differs`가 센다. 다섯 파일의 `packs backfill-pack-id`는 노드와 엣지의 소유를 따로 채우므로 이런 엣지를 만들 수 있다. 단일 파일은 새로 생기면 적용을 거부한다.
+
+재현: `pytest tests/test_edge_owner_696.py -q`.
 
 ### 4. 앵커 판정은 **한 곳에서만** 정의한다
 
@@ -651,7 +675,7 @@ BM25 쪽 제외 시점은 색인 경로마다 다르다. SQLite 노드 색인(#5
 벡터 삭제를 확인할 수 없다는 뜻이다.
 
 **`incremental_finalize`.** 순서는 안전핀, 현재 상태 재판정, doc 축(6-1절), 벡터 단계, 그래프 노드 삭제,
-청크 원본 삭제, 엣지 정리다.
+청크 원본 삭제, 지운 청크의 칸 다시 쓰기(#1165), 엣지 정리다.
 
 **현재 상태 재판정(#724, #725, #728).** 후보는 `live_pack_state` 스냅샷으로 정한다. 안전핀 비율도 이
 후보로 계산한다. 첫 데이터 삭제 전에 마감은 노드 후보, doc 축 후보, 청크 후보, 벡터 고아 후보(스냅샷
@@ -682,20 +706,21 @@ BM25 쪽 제외 시점은 색인 경로마다 다르다. SQLite 노드 색인(#5
   드라이버가 디코딩한 값은 실제 삭제가 다시 해석하지 않으므로 이 판정은 과보호만 낳는다.
 - 노드 후보가 아닌 doc 축 후보는 현재 그래프 행이 있을 때만 `props_unreadable`, `anchor`,
   `owner_conflict`, `added_after_snapshot` 순서로 사유를 받는다.
-- 사유를 받은 id(보호 id)는 doc 축, 두 벡터 삭제, 그래프 노드 삭제에서 모두 빠진다. 보호 id 마다
+- 사유를 받은 id(보호 id)는 doc 축, 벡터 고아 정리, 그래프 노드 삭제에서 모두 빠진다. 보호 id 마다
   첫 데이터 삭제 전에 경고 한 줄(팩 이름, 노드 타입, 전체 id, `reason=` 사유 코드)을 남긴다. 같은 id 의
   청크 원본과 이 팩 엣지는 각자의 후보 규칙을 따른다.
 - 남는 id 는 두 종류다. 하나는 현재 그래프 행이 있고 이번 실행의 그래프 삭제 대상이 아닌 id 다(보호 id
   포함). 그 슬롯은 남는 그래프 노드가 소유한다. 다른 하나는 이번 실행이 지우지 않는 현재 청크 원본 행의
   id 다. 아래 원본 보류 id 와, 청크 후보가 아닌 벡터 고아 후보 가운데 현재 원본 행이 있는 id 가 여기
-  든다. 그 슬롯은 남는 원본이 소유한다. 두 벡터 삭제 목록은 남는 id 를 함께 뺀다. 보호 id 와 원본 보류
+  든다. 그 슬롯은 남는 원본이 소유한다. 벡터 고아 정리는 남는 id 를 모두 뺀다. 청크 벡터 삭제는 원본을 지울
+  청크의 슬롯을 지우므로, 원본이 남는 id 만 뺀다(아래 "지운 청크의 칸"). 보호 id 와 원본 보류
   id 가 아닌 남는 id 는 공유 id 의 정상 경우라 경고하지 않는다. 아래 공유 슬롯 회수는 정상 다른 팩
   원본만으로 남는 id를 별도로 판정한다.
-- 입력 노드 보류 id 는 입력 노드 id 인데 현재 그래프 행이 없는 청크 후보다. 그 슬롯은 입력 노드 id 라서
-  두 벡터 삭제에서 이미 빠진다. 마감은 벡터 갈래와 무관하게 원본도 지우지 않고 첫 데이터 삭제 전에 경고 한 줄(팩 이름, `chunk`,
+- 입력 노드 보류 id 는 입력 노드 id 인데 현재 그래프 행이 없는 청크 후보다. 그 슬롯은
+  두 벡터 삭제에서 빠진다. 마감은 벡터 갈래와 무관하게 원본도 지우지 않고 첫 데이터 삭제 전에 경고 한 줄(팩 이름, `chunk`,
   전체 id, `reason=input_node_missing`)을 남긴다. 그 슬롯은 입력 노드가 다시 쓸 자리라서
-  원본과 함께 지우지 않는다. 같은 입력의 다음 실행은 노드 적재가 그래프 행을 다시 쓴 뒤 원본만
-  지운다. 스냅샷 앵커 id 도 노드 입력에 남아 있으면 이 규칙을 따른다. 사라진 앵커의 원본과 슬롯을 함께
+  원본과 함께 지우지 않는다. 같은 입력의 다음 실행은 노드 적재가 그래프 행을 다시 쓴 뒤 원본을
+  지우고 슬롯을 노드의 글로 다시 쓴다. 스냅샷 앵커 id 도 노드 입력에 남아 있으면 이 규칙을 따른다. 사라진 앵커의 원본과 슬롯을 함께
   지우는 것은 그 id 가 노드 입력에도 없을 때다.
 - 원본 보류 id(#762)는 입력 노드 보류 id 가 아닌 청크 후보 가운데 현재 원본 행이 있고 그 소유를 요청
   팩으로 확정하지 못한 id 다. 마감은 두 판독기가 모두 요청 팩 소유로 읽는 원본만 지운다. 첫째 판독기는
@@ -744,8 +769,16 @@ BM25 쪽 제외 시점은 색인 경로마다 다르다. SQLite 노드 색인(#5
   위의 공유 슬롯 회수만은 주인 없는 슬롯을 남긴다. 먼저 읽은 소유가 요청 팩일 때만 지우기 때문이다.
   단일 모드의 쓰기 단위는 주인 없는 슬롯의 쓰기와 삭제를 모두 거부한다.
 
+- 지운 청크의 칸(#1165): 청크를 지우는데 같은 id 의 그래프 노드가 남으면 칸에는 지운 청크의 글이 들어 있다. 마감은
+  원본보다 먼저 그 벡터를 지우고, 원본을 지운 뒤 남은 그래프 노드의 글로 칸을 다시 쓴다. 노드의 속성은 그래프에
+  저장된 값이다. 어디서 멈추거나 실패해도 지운 청크의 글은 의미 검색에 남지 않는다. 다시 쓰지 못한 칸은 비고
+  `delete_failed` 에 들며 `reason=node_vector_write_failed` 경고가 남는다. 다음 증분 적재가 입력에 있는 노드의 빈 칸을
+  유실된 벡터로 보고 채운다. 입력에 없는 노드(앵커와 보호 id)의 빈 칸은 채우지 못한다. 그 노드를 다시 쓰면 채워진다.
+  묶음의 쓰기가 실패하면 id 별로 다시 쓴다. 남은 노드의 행을 읽지 못하거나 속성을 해석하지 못한 id 도 실패로 센다.
+  칸의 새 글은 `prepared_load` 가 잠금 앞에서 임베딩한다. 보호 id 처럼 마감이 정하는 노드의 글은 잠금 안에서
+  임베딩한다. PostgreSQL 은 속성의 순서를 바꿔 저장하므로 같은 실행에서 바뀐 노드의 글도 그럴 수 있다.
 - `ready`: 벡터 고아 정리(대상은 고아 후보에서 스냅샷 앵커와 남는 id 를 뺀 것)와 청크 벡터 삭제(대상은
-  `청크 후보 - 입력 노드 id - 남는 id`)를 먼저 한다. 입력 노드 id 가 아니고 그래프 행이 없는 `dataset:`
+  `청크 후보 - 입력 노드 보류 id - 원본 보류 id - 공유 슬롯 회수가 다루는 id`)를 먼저 한다. 입력 노드 id 가 아니고 그래프 행이 없는 `dataset:`
   접두 청크는 원본과 슬롯을 함께 지운다. 예외로 끝난 id 는 그래프 노드 삭제와 청크 원본 삭제가 건너뛴다.
   고아 정리는 모든 모드에서 500개 배치로 지운다. 청크 벡터 삭제는 모드에 따라 다르다. 다섯 파일과 PG 는
   대상 전부를 한 번에 요청하고, 그 호출이 실패하면 대상 전부의 원본 삭제가 미뤄진다. 단일 모드는 500개
@@ -764,11 +797,12 @@ BM25 쪽 제외 시점은 색인 경로마다 다르다. SQLite 노드 색인(#5
   마감을 다시 돌리면 지워진다. 손상된 속성은 다시 적재해도 고쳐지지 않는다. 그래프 쓰기가 손상된 행을 만나면
   거부하기 때문이다. 지금은 이런 행을 고치는 명령이 없다. 운영자가 백업한 뒤 그 행을 직접 고쳐야 한다(#758).
 - 공유 id(노드 id 와 청크 id 가 같다): 노드만 빠지면 그 슬롯은 고아 정리에서 빠지고 그래프 노드는
-  지운다(슬롯은 청크 원본이 소유한다). 청크만 빠지면 청크 벡터 삭제에서 빠지고 원본은 지운다(슬롯은
-  그래프 노드가 소유한다). 노드가 빠지고 청크가 이 팩 입력에 없어도 같은 id 의 원본이 이번 실행 뒤
+  지운다(슬롯은 청크 원본이 소유한다). 청크만 빠지면 슬롯과 원본을 지우고 슬롯을 노드의 글로 다시
+  쓴다. 노드가 빠지고 청크가 이 팩 입력에 없어도 같은 id 의 원본이 이번 실행 뒤
   남으면 그래프 노드는 지우고 슬롯은 원본 보호 판정을 따른다. 정상 다른 팩 원본만 남으면 위 공유 슬롯
   회수가 요청 팩 슬롯을 지운다. 둘 다 빠지면 벡터 삭제에 실패한 id의 두 소유 행을 모두 남긴다. 입력에서
-  빠졌어도 이번 실행 뒤 그래프 노드가 남는 id(앵커, 보호 id)의 슬롯은 남는 노드를 따라 남는다.
+  빠졌어도 이번 실행 뒤 그래프 노드가 남는 id(앵커, 보호 id)의 슬롯은 남는 노드를 따라 남는다. 그 id 의 청크를
+  함께 지웠으면 슬롯을 그 노드의 글로 다시 쓴다.
   노드는 입력에 있는데 그래프 행이 없으면 입력 노드 보류 id 이므로 원본과 슬롯이 함께 남는다. 청크는
   입력에 있는데 원본 행이 없으면 `input_chunk_missing` 보호 id 이므로 그래프 노드와 슬롯이 함께 남는다.
 
@@ -787,8 +821,9 @@ traceback과 영수증 실패 문자열을 기록하지 않는다.
 단일 모드의 `delete_edge=False`는 전체 요청 키로 경고한다. 같은 실행에서 실제 인접 키를 읽고
 `delete_node=True`로 커밋한 뒤, 엣지 단위가 그 키의 부재를 확인한 경우만 정상 연쇄 삭제로 구분한다.
 남은 소유 충돌은 성공이 아니다. 재판정이 미리 찾은 소유 충돌 후보는 `reason=owner_conflict` 나
-`reason=owner_unreadable` 로 경고하고 그 노드의 doc 행과 슬롯을 지우지 않는다. 재판정 뒤 생긴 충돌은 위
-전제 밖이다. 이미 존재하지만 내용이 잘못된 공유 id 벡터의 자동 복구는 범위 밖이다.
+`reason=owner_unreadable` 로 경고하고 그 노드의 doc 행과 슬롯을 지우지 않는다. 같은 id 의 청크를 지우면 슬롯은
+지우고 그 노드의 글로 다시 쓴다(6-2절의 "지운 청크의 칸"). 재판정 뒤 생긴 충돌은 위
+전제 밖이다. 앞 판이 내용을 바꾼 공유 id 벡터는 마감이 고치지 않는다(3-0절).
 
 **반환 dict (#161, #749).** 저장소 밖의 적재기는 반환값과 종료 코드만 본다. 그래서 끝나지 않은 정리는 경고뿐
 아니라 반환값에도 나타난다.
@@ -798,7 +833,8 @@ traceback과 영수증 실패 문자열을 기록하지 않는다.
 - `vec_orphan_del`: 성공한 고아 정리 호출에서 저장소의 `delete` 가 보고한 삭제 행 수의 합이다. 이미 없던 id 는
   세지 않는다. 행 수를 보고하지 않은 호출이 하나라도 있으면 `None`(미확인)이다. 산술 전에 `None` 을 거른다.
   예외로 끝난 고아 정리 뒤에 청크 벡터 삭제가 같은 id 를 지운 경우는 들지 않는다.
-- `delete_failed`: 예외로 끝난 삭제의 수다. doc 행, 벡터 id, 그래프 노드, 청크 원본 id, 엣지를 하나씩 센다. 같은
+- `delete_failed`: 예외로 끝난 삭제의 수다. doc 행, 벡터 id, 그래프 노드, 청크 원본 id, 엣지를 하나씩 센다. 지운
+  청크의 칸을 노드의 글로 다시 쓰지 못한 id 도 하나로 센다. 정리가 끝나지 않았기 때문이다(#1165). 같은
   벡터 id 가 두 번 실패해도 하나다. id 별 재시도가 성공한 것은 세지 않는다. 재시도가 없는 모드에서는 실패한
   배치가 요청한 id 를 모두 센다. 공유 id 의 소유를 읽지 못한 배치는 그 후보를 모두 센다. 단일 모드는 커밋 결과를 모르면 실행 전체를 중단한다. 다섯 파일과 PG 는 그 예외도
   여기에 센다. 이때 실제로는 지워졌을 수 있다. 그래서 지운 수는 확인한 최솟값이고, 다음 실행이 라이브를 다시
@@ -867,15 +903,96 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 
 `load_nodes`, `load_nodes_incremental`, `load_edges`는 빌더의 영수증을 `ontology.builder.load_write_failures()`로 읽는다.
 
-- **`ok`**: 필요한 저장소가 모두 성공을 보고했다. 노드는 그래프와 문서, 엣지는 그래프다. 나머지 저장소는 구성하지 않았거나(`unavailable`) 일부러 건너뛴(`skipped`) 때도 통과한다. 엣지의 `docs`는 사본이 아니라 감사 기록이라 `audited`가 정상이다.
-- **`err`**: 저장되지 않았거나 확인하지 못했다. 아는 실패, 처음 보는 상태, 영수증에 빠진 저장소, 소유를 읽지 못한 행(`IdentityUnverifiableError`)이 들어간다. 문서 저장소가 `unavailable`인 노드도 `err`다. 입력을 고칠 일이 아니다. 다시 돌리면 낫거나, 손상된 저장 행을 고쳐야 낫는다.
+- **`ok`**: 필요한 저장소가 모두 성공을 보고했다. 노드는 그래프와 문서, 엣지는 그래프다. 나머지 저장소는 구성하지 않았거나(`unavailable`) 일부러 건너뛴(`skipped`) 때도 통과한다. 적재는 행마다의 감사를 남기지 않으므로 노드의 `audit`와 엣지의 `docs`는 `skipped (pack load)`다(#1197). 저장된 것과 같은 엣지도 `ok`다.
+- **`err`**: 저장되지 않았거나 확인하지 못했다. 아는 실패, 처음 보는 상태, 영수증에 빠진 저장소, 소유를 읽지 못한 행(`IdentityUnverifiableError`)이 들어간다. 문서 저장소가 `unavailable`인 노드도 `err`다. 이런 행은 다시 돌리면 낫거나, 손상된 저장 행을 고쳐야 낫는다. 아래 둘은 다시 돌려도 같다(#1168).
+  - 앞에 나온 id를 되풀이했고 내용이 다른 노드나 청크 행. 한 번의 적재는 id마다 첫 행만 쓴다. 입력을 고친다.
+  - 전량 적재에서 저장된 노드와 내용이 다른 노드. 전량 적재는 저장된 노드를 바꾸지 않는다. 증분으로 적재한다. 청크는 전량 적재도 바꾼다.
 - **`skip`**: 이 입력으로는 쓰지 않는다. 문법 위반, 예약 id, 다른 팩의 신원, 그 밖의 값 검증 거부다.
 
-문법 위반으로 건너뛴 노드가 저장소에도 없으면 그 노드를 끝점으로 하는 엣지는 `skip`이고, 요약에 `끝점 노드 건너뜀`과 건수가 따로 나온다. 엣지의 저장은 먼저 시도한다. 앞선 실행이 저장한 같은 id의 노드가 있으면 그 엣지는 저장되고 `ok`다. 감사 기록 실패나 모르는 상태가 함께 있으면 `err`다. 없는 끝점이 저장에 실패한 노드이거나, 값 검증에 걸린 노드이거나, 아직 쓰지 않은 개정본뿐이면 `err`다.
+문법 위반으로 건너뛴 노드가 저장소에도 없으면 그 노드를 끝점으로 하는 엣지는 `skip`이고, 요약에 `끝점 노드 건너뜀`과 건수가 따로 나온다. 엣지의 저장은 먼저 시도한다. 앞선 실행이 저장한 같은 id의 노드가 있으면 그 엣지는 저장되고 `ok`다. 모르는 상태가 함께 있으면 `err`다. 없는 끝점이 저장에 실패한 노드이거나, 값 검증에 걸린 노드이거나, 아직 쓰지 않은 개정본뿐이면 `err`다.
 
-건너뛴 노드의 표시는 `id_map`의 값에 붙어 있다. 값은 보통의 `(space, node_type)`과 같게 비교되고, `id_map`을 그대로 넘기거나 `dict.update`로 합치면 남는다. 같은 id가 되풀이되면 마지막 값이 남는다. 값을 새 튜플로 만들거나 JSON으로 옮기면 표시를 잃고, 그 엣지는 `err`로 센다.
+건너뛴 노드의 표시는 `id_map`의 값에 붙어 있다. 값은 보통의 `(space, node_type)`과 같게 비교되고, `id_map`을 그대로 넘기거나 `dict.update`로 합치면 남는다. 같은 id가 되풀이되면 첫 행의 값이 남는다. 값을 새 튜플로 만들거나 JSON으로 옮기면 표시를 잃고, 그 엣지는 `err`로 센다.
 
 재현: `pytest tests/test_load_receipts.py -q`.
+
+#### 요약이 알리는 것 (#1168)
+
+쓰지 않은 행과 필드가 있을 때만 줄이 나온다.
+
+| 요약의 줄 | 뜻 |
+|---|---|
+| `엣지 행의 최상위 필드를 저장하지 않았다(properties에 넣는다): confidence x2` | 엣지는 `properties`, 청크는 `metadata`의 값만 저장한다. 노드는 최상위의 값도 저장한다. 정해진 이름이지만 저장하지 않는 청크의 `source`와 `source_type`은 적지 않는다. 수는 `load_edges`의 `counters["unread_fields"]`에도 있다 |
+| `엣지 행의 다른 이름을 읽지 않았다: relation(label의 값과 다르다) x1` | `relation`, `from_id`, `to_id`는 `label`, `source_id`, `target_id`가 없을 때만 읽는다. 둘의 값이 다르면 하나만 남긴다 |
+| ``노드 거부 1건: 예약된 속성 이름 `id` x1`` | 그 이름의 속성을 지우거나 바꾼다. 다른 팩의 노드 id면 `신원 충돌`이다. `skip`이다 |
+| ``skip/err 사유: 예약된 속성 이름 `relation` CITES→cites ...`` | 엣지도 같다. `grammar 위반`은 관계가 두 공간에 맞지 않을 때만 나온다 |
+| `id가 같고 내용이 다른 노드 행 1건을 쓰지 않았다(id마다 첫 행만 쓴다): a1` | 청크도 같다. 첫 행이 거부되어도 뒤 행을 대신 쓰지 않는다. id는 8개까지 적고 나머지는 로그에 있다. `err`다 |
+| `앞 행과 같은 노드 행 1건을 넘어갔다` | 저장할 값이 같은 행이다. 서버가 채우는 `owner_id`와 저장하지 않는 `created_at`은 보지 않는다. 세 수에 들지 않는다 |
+| `저장된 노드와 내용이 다르다 1건. ...` | 전량 적재에만 있다. `err`다. 소유 팩이 없는 옛 노드는 증분도 바꾸지 않는다 |
+
+`load_nodes_incremental`의 결과에는 되풀이된 행의 수가 `repeated_same`과 `repeated_other`로도 있다.
+
+재현: `pytest tests/test_load_report_1168.py -q`.
+
+#### 유형을 바꾼 노드 (#1088)
+
+그 공간의 유형이 아닌 노드는 그 공간의 기본 유형으로 저장한다. `NODE_TYPE_OVERRIDE`에 있는 유형은 그 표의 공간과 유형으로 저장한다. 다만 문법이 그 유형에 정한 공간을 적은 노드의 공간은 표가 바꾸지 않는다(#1140). `evidence`의 `TextUnit`이 그렇다. 설치한 스키마 팩의 유형은 팩이 선언한 공간에서 그대로 둔다. 설치한 이름이 `NODE_TYPE_OVERRIDE`에 있어도 같다. 유형을 바꾼 노드가 있으면 요약에 `node types changed (3): Contract -> Document x3`처럼 나온다. 유형은 40가지까지 적고 나머지는 합계로 적는다. 건너뛴 노드도 센다. 원래 유형은 노드의 `original_type`에 남는다.
+
+스키마 팩을 설치한 뒤 같은 원본을 증분 적재하면 기본 유형이던 노드가 원래 유형이 된다. 전량 적재는 저장된 노드의 유형을 바꾸지 못한다. 스키마의 필수 속성이 없는 노드는 건너뛰고 옛 노드가 남는다. 개정본의 엣지가 가리키는 노드도 유형이 바뀌지 않고 `err`이며, 이유는 로그에 남는다. 다른 팩의 엣지가 닿은 노드도 단일 파일에서는 같고, 다섯 파일과 PostgreSQL에서는 유형이 바뀌고 그 엣지는 남는다. 다른 노드는 그대로 처리한다.
+
+재현: `pytest tests/test_schema_packs_1088.py tests/test_textunit_evidence_1140.py -q`.
+
+#### 그대로인 엣지는 다시 쓰지 않는다 (#1078, #946)
+
+`load_edges`는 입력을 `EDGE_BATCH`행씩 모아, `add_edge`와 같은 쓰기 단위 하나에서 그 키의 엣지와 끝점 노드를 읽는다. `add_edge`가 "같은 엣지가 이미 있다"로 끝낼 행은 보내지 않고 `ok`로 센다. 하나라도 다르거나 확인하지 못한 행은 `add_edge`로 보낸다. 판정은 `OntologyBuilder.unchanged_edges()`가 한다.
+
+- 보내지 않은 행도 `applied`에 든다. 건수는 `counters["same"]`과 요약 한 줄에 나온다.
+- 묶음의 읽기가 실패하면 그 묶음을 모두 `add_edge`로 보낸다. 호출자가 연 작업 단위 안이면 예외로 끝나고 그 단위는 커밋되지 않는다.
+- 입력을 읽는 도중 예외로 끝나면 그 묶음에서 앞서 읽은 행도 저장되지 않는다.
+- 묶음을 읽은 뒤 그 묶음을 쓰는 동안 팩이 지워지고 다시 만들어지면, 읽을 때 그대로이던 행은 `ok`로 남는다. 쓰려던 행은 새 팩에 들어가지 않고 `err`다. 다음 묶음은 모두 `err`다. 이 대조는 단일 SQLite에만 있다(#732).
+- 묶음 읽기가 없는 그래프 저장소에는 모든 행을 보낸다.
+- 다시 적재해도 등록부(`ontology_edges`)에서 빠진 행을 채우지 않는다. 공유 작업 단위가 없는 배치에서 그래프에는 저장됐고 등록부 쓰기만 실패한 엣지는, 처음에는 `err`이고 다음 적재부터 `ok`다.
+
+도구와 REST가 쓴 엣지의 `edge_upsert` 감사 행은 그래프가 이번에 저장한 엣지에만 남는다. 남기지 않으면 `add_edge`의 `stores.docs`가 까닭을 적는다.
+
+| 그래프 쓰기의 결과 | 감사 행 | `stores.docs` |
+|---|---|---|
+| 새로 만들었거나 교체했다 | 하나 | `audited` |
+| 같은 엣지가 이미 있다 | 없다 | `skipped (edge unchanged)` |
+| 적재기가 새로 만들었거나 교체했다 | 없다 | `skipped (pack load)` |
+| 끝점 노드가 없다 | 없다 | `skipped (missing node)` |
+| 실패했거나 확인하지 못했다 | 없다 | `skipped (graph write not confirmed)` |
+
+- 만들었는지 이미 있었는지를 알려 주지 않는 그래프 저장소의 성공은 감사 행을 남긴다.
+- 그래프가 저장한 뒤 예외를 내면 감사 행이 없다. 다시 보내도 이미 있는 엣지라 남지 않는다.
+- 노드는 그래프 쓰기가 실패했지만 같은 노드가 있어 문서 쓰기를 이어 간 때에만 `node_upsert`를 남기지 않는다. `stores.audit`가 `skipped (graph write not confirmed)`다.
+
+재현: `pytest tests/test_unchanged_edges.py -q`.
+
+#### 적재의 감사 기록 (#1197)
+
+적재는 노드와 엣지마다가 아니라 적재 함수의 호출마다 감사 행을 둘 남긴다. 수는 팩의 크기와 무관하다. 도구와 REST가 쓴 노드와 엣지는 행마다 `node_upsert`와 `edge_upsert`를 남긴다.
+
+| 이벤트 | 언제 | `details` |
+|---|---|---|
+| `pack_load_start` | 인가와 배치 확인 뒤, 첫 쓰기 전 | `pack_id`, `step`, `load_id` |
+| `pack_load_end` | 함수가 답을 돌려주기 직전 | 위의 셋과 답의 수 |
+
+| `step` | 함수 | 끝난 줄의 수 |
+|---|---|---|
+| `nodes` | `load_nodes` | `stored`, `skipped`, `failed` |
+| `nodes` | `load_nodes_incremental` | `new`, `changed`, `same`, `skipped`, `failed` |
+| `edges` | `load_edges` | `stored`(`ok`에서 `same`을 뺀 수), `replaced`(`stored`에 든다), `same`(묶음에서 가려내 보내지 않은 행), `skipped`, `failed` |
+| `chunks` | `load_chunks` | `stored`, `failed` |
+| `chunks` | `load_chunks_incremental` | `new`, `changed`(글), `metadata`(메타데이터만), `same`, `skipped`, `failed` |
+| `finalize` | `incremental_finalize` | 반환의 지운 수와 `delete_failed`, `delete_deferred` |
+
+- 팩 하나를 노드, 엣지, 청크, 마감으로 적재하면 여덟 줄이다. 적재 스크립트가 여러 팩을 단계별로 섞어 부르므로 팩 전체의 시작과 끝은 적재기가 알 수 없다. 한 번에 돌린 네 단계는 `pack_id`와 시각으로 묶는다.
+- 시작과 끝은 `load_id`로 짝을 짓는다. **끝이 없는 시작은 지금 돌고 있거나, 예외나 강제 종료로 끊긴 호출이다.** 아래의 유실 경고가 있으면 끝까지 돌고 기록만 빠진 것이다. 끊기기 전에 커밋한 행은 저장소에 남아 있다.
+- 벡터 저장소가 없어 건너뛴 청크, 안전핀이 멈춘 마감과 판본 이관의 마감은 아무것도 쓰지 않으므로 줄이 없다. 쓸 수 없는 팩도 같다. 다만 다섯 파일과 PostgreSQL의 `load_nodes`와 `load_edges`는 팩을 행마다 거부하므로 두 줄이 남고 저장된 행은 없다.
+- 감사 행을 쓰지 못해도 적재의 답은 바뀌지 않는다. `적재 감사 기록 유실(...) reason=audit_write_failed` 경고만 남는다. 앞서는 노드와 엣지의 감사 행이 실패하면 그 행이 저장됐어도 `err`로 셌다.
+- 단일 파일의 감사 행은 `write.lock`을 기다린다. 적재 스크립트가 이미 쥐고 있으면 바로 쓴다. 호출자가 연 쓰기 단위 안에서는 그 단위와 함께 커밋되거나 사라진다.
+
+재현: `pytest tests/test_issue1197_load_audit.py -q`.
 
 #### 엣지의 끝점은 저장소에서 먼저 찾는다 (#1048)
 
@@ -886,13 +1003,15 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 | 하나이고 공간이 있다 | 관계없다 | 저장된 공간을 쓴다 |
 | 없다 | 있다 | `id_map`의 값으로 저장을 시도한다. 빌더가 없는 끝점을 거부한다 |
 | 없다 | 없다 | `skip`. 사유는 `endpoint 미존재`다 |
-| 공간이 비었거나 여럿이다 | 문법에 있는 공간이다 | `id_map`의 값을 쓴다 |
-| 공간이 비었거나 여럿이다 | 없거나 문법에 없는 공간이다 | `EdgeEndpointUnresolvedError`로 끝난다 |
+| 하나이고 공간이 비었으며 유형이 문법이나 설치한 스키마 팩에 있다 | 없거나, 문법에 없는 공간이거나, 유형의 공간과 같다 | 유형의 공간을 쓴다(#1103) |
+| 하나이고 공간이 비었으며 유형이 문법이나 설치한 스키마 팩에 있다 | 문법에 있고 유형의 공간과 다르다 | `EdgeEndpointUnresolvedError`로 끝난다. 어느 쪽이 맞는지 알 수 없다(#1103) |
+| 유형으로도 공간을 모르거나 행이 여럿이다 | 문법에 있는 공간이다 | `id_map`의 값을 쓴다 |
+| 유형으로도 공간을 모르거나 행이 여럿이다 | 없거나 문법에 없는 공간이다 | `EdgeEndpointUnresolvedError`로 끝난다 |
 
 - `applied`에 들지 않은 입력 엣지는 끝점 노드가 저장소에 없는 엣지뿐이다. 마감은 `applied`에 없는 라이브 엣지를 지우므로 이 성질이 필요하다.
 - 끝점의 조회가 실패하거나 공간을 정하지 못하면 `load_edges`는 예외로 끝난다. `applied`가 온전하지 않으므로 **호출자는 그 팩의 `incremental_finalize`를 부르지 않는다.** 공간을 정하지 못한 노드는 노드 입력에 넣거나 저장된 공간을 고친 뒤 다시 적재한다. 호출자가 연 PostgreSQL 작업 단위는 호출자가 예외를 잡아도 커밋되지 않는다.
 - 앞선 적재가 저장된 공간과 맞지 않는 관계로 쓴 엣지는 이번 적재가 맞는 관계로 쓰고 마감이 앞의 것을 지운다. 맞는 관계가 문법에 없으면 쓰지 않는다.
-- 노드 입력에서 빠졌지만 아직 저장소에 있는 일반 노드로도 엣지를 쓴다. 이어지는 마감이 그 노드를 지우면 엣지도 함께 지워진다. 이번에 새로 쓴 엣지였다면 등록부 행과 감사 기록이 남을 수 있다. 소유 표식이 없는 옛 노드로 가는 엣지도 저장된다. 다른 팩의 노드로 가는 엣지는 빌더가 거부한다.
+- 노드 입력에서 빠졌지만 아직 저장소에 있는 일반 노드로도 엣지를 쓴다. 이어지는 마감이 그 노드를 지우면 엣지도 함께 지워진다. 이번에 새로 쓴 엣지였다면 등록부 행이 남을 수 있다. 소유 표식이 없는 옛 노드로 가는 엣지도 저장된다. 다른 팩의 노드로 가는 엣지는 빌더가 거부한다.
 - 입력 파일만 보는 `grammar_fit` 게이트는 노드 입력에 없는 끝점을 지금처럼 `missing_endpoint`로 센다.
 
 재현: `pytest tests/test_load_edge_endpoints.py -q`.
@@ -924,7 +1043,7 @@ with principal_scope(principal):
             id_map, applied = {}, set()
             nodes = load_nodes_incremental(p.name, p.nodes, builder, id_map, live["nodes"], graph, docs,
                                            live["doc_node_spaces"], vec=vec, sql=sql)
-            load_edges(p.name, p.edges, builder, id_map, applied)
+            load_edges(p.name, p.edges, builder, id_map, applied, replace_changed=True)
             chunks = load_chunks_incremental(p.name, p.chunks, vec, docs, live["chunks"], sql=sql)
             # 7. 팩의 전체 입력으로 한 번 마감한다.
             incremental_finalize(p.name, graph, docs, vec, live, nodes[5], chunks[5], applied, False,
@@ -972,7 +1091,11 @@ with principal_scope(principal):
 | 엣지 | `resolve_edge` 직후, `add_edge` 전 |
 | 벡터 고아 | 위 두 집합의 합에서 유도 |
 
-따라서 **저장에 실패한 행은 이미 삭제 후보가 아니다.** 그 위에 "실패가 있으면 팩 전체 정리를
+관계 이름이 바뀐 라벨(`normalize.FORMER_RELATION`)은 새 이름의 키만으로는 옛 엣지를 지키지 못한다. 그래서 그런 라벨의 행이 저장되지 않으면 적재가 끝날 때 옛 이름의 키도 보호 집합에 넣는다. 다른 라벨의 행이 같은 새 엣지를 먼저 저장했어도 그렇다(#1114).
+
+끝점의 공간이 바뀌어 같은 라벨이 다른 관계로 풀리는 행도 새 키만 지킨다. 새 엣지가 문법에 맞지 않아 저장되지 않아도 옛 엣지는 지운다. 옛 엣지도 새 공간의 문법에 맞지 않기 때문이다(#1140).
+
+이 둘을 빼면 **저장에 실패한 행은 이미 삭제 후보가 아니다.** 그 위에 "실패가 있으면 팩 전체 정리를
 건너뛴다"는 핀을 얹으면 보호가 늘지 않고 정상 정리만 막는다. 결정적 실패(문법위반 등)가 있는
 팩은 그 정리가 **영구히** 꺼진다. 그래서 그 핀을 제거했다.
 
@@ -1007,7 +1130,7 @@ with principal_scope(principal):
 
 - **식별자.** 디렉터리의 `data-dir-id` 파일과 PostgreSQL의 한 행짜리 표 `write_data_dir`에 같은 임의 값을 둔다. 첫 쓰기가 둘을 만든다. 읽기만 하는 프로세스는 만들지 않는다. 값에 경로나 호스트 이름은 없다. 표는 쓰는 행이 있는 스키마마다 둔다. 접속의 첫 스키마(등록부와 벡터)와 그래프와 문서 저장소의 스키마이고, 보통은 둘 다 `public`이다. 파일의 권한은 umask를 따른다. 디렉터리를 함께 쓰는 프로세스가 모두 읽을 수 있어야 한다.
 - **거부하는 것.** 팩 내용과 등록 행을 바꾸는 트랜잭션이다. 저장소 메서드를 직접 부르는 스크립트도 걸린다. 오류는 `DataDirMismatchError`이고 원인과 명령을 적은 고정 문장을 응답에 싣는다. REST는 503과 같은 문장을 준다. 요청은 옳고, 운영자가 조치해야 끝나는 상태이기 때문이다. `data-dir-id` 파일이 없거나, 깨졌거나, 읽을 수 없어도 거부한다. 표가 없는 데이터베이스로 바뀌면 그때의 쓰기 하나를 거부하고 다음 쓰기가 다시 묶는다.
-- **거부하지 않는 것.** 읽기, 판본 쓰기의 미리보기, 사용자와 토큰, 감사 기록, 과금, 기본 팩의 등록 행, 영향 분석과 레버 모의의 기록, ReBAC 정책, 승인과 워크플로 기록, 판본 설치다. 이것들은 `write.lock`으로 배제하지 않거나, 다른 세션이 없을 때만 돈다. 새 데이터베이스를 채우는 `migrate_sqlite_to_pg.py`는 묶지 않고 쓴다. 이미 다른 디렉터리에 묶인 데이터베이스면 시작할 때 거부한다.
+- **거부하지 않는 것.** 읽기, 판본 쓰기의 미리보기, 사용자와 토큰, 감사 기록, 과금, 기본 팩의 등록 행, 영향 분석과 레버 모의의 기록, 판본 설치다. 이것들은 `write.lock`으로 배제하지 않거나, 다른 세션이 없을 때만 돈다. 새 데이터베이스를 채우는 `migrate_sqlite_to_pg.py`는 묶지 않고 쓴다. 이미 다른 디렉터리에 묶인 데이터베이스면 시작할 때 거부한다.
 - **견주는 디렉터리.** 쓰는 스레드가 쥔 `write.lock`의 디렉터리다. 쥔 잠금이 없으면 `LOCAL_DATA_DIR`이다. 팩 삭제의 잠금과 저널도 같은 디렉터리에 둔다.
 - **새 코드에서.** PostgreSQL의 팩이나 등록 행을 바꾸는 트랜잭션은 `opencrab/stores/_pg_data_dir.py`의 `pack_write`로 연다. 표 이름에 스키마를 직접 적으면 `schema`로 넘긴다. 저장소의 쓰기 연결과 `PgUnitOfWork`는 이미 이 함수를 쓴다.
 
@@ -1026,14 +1149,14 @@ with principal_scope(principal):
 
 ## 팩의 소유 여부와 세 시각 (#504)
 
-MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 같은 네 값을 낸다. 값은 등록부 `packs` 행에서만 읽는다. 목록을 부를 때 내용을 훑지 않는다.
+MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 같은 네 값을 낸다. 값은 등록부 `packs` 행에서만 읽는다. 목록을 부를 때 내용을 훑지 않는다. 세 목록 모두 매니페스트 파일이 없는 팩도 낸다(#1057).
 
 | 값 | 뜻 |
 |---|---|
 | `is_owner` | 부른 사용자가 소유자인지. 소유자의 식별자는 내지 않는다 |
 | `created_at` | 팩을 만든 때 |
 | `ingested_at` | 노드, 엣지, 원문이나 벡터를 마지막으로 넣은 때 |
-| `updated_at` | 내용을 넣거나 지운 때, 상태나 공개 범위를 바꾼 때 가운데 마지막 |
+| `updated_at` | 내용을 넣거나 지운 때, 상태, 공개 범위, 제목이나 설명을 바꾼 때 가운데 마지막 |
 
 시각은 `YYYY-MM-DDTHH:MM:SSZ` 형식의 UTC다. 모르면 `null`이다. 열이 생기기 전에 만든 팩의 `ingested_at`은 다음에 내용을 넣을 때까지 `null`이다.
 
@@ -1041,7 +1164,7 @@ MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 
 |---|---|---|
 | 노드, 엣지, 원문, 청크와 판본 쓰기, 포크의 복사본, 이동의 도착 팩, `backfill-pack-id --apply`가 행을 준 팩 | 바뀜 | 바뀜 |
 | 증분 적재의 정리와 마감 삭제, 이동의 출발 팩, 옛 원문만 지우는 판본 이관 | 그대로 | 바뀜 |
-| 팩 앵커 노드 쓰기, 상태와 공개 범위 변경 | 그대로 | 바뀜 |
+| 팩 앵커 노드 쓰기, 상태와 공개 범위 변경, 제목과 설명 변경(`packs set-title`) | 그대로 | 바뀜 |
 | `repair-rows --apply`가 고친 행의 팩과 그 행을 잃은 팩 | 그대로 | 바뀜 |
 | 다른 팩의 노드나 팩을 지울 때 함께 지워진 엣지와 문서의 소유 팩 | 그대로 | 바뀜 |
 | 읽기, 거부되거나 되돌린 쓰기, dry-run, 입력이 저장된 값과 같은 증분 적재와 판본 쓰기, 그래프가 이미 같은 값으로 가진 엣지의 쓰기, 지울 것이 없는 삭제 | 그대로 | 그대로 |
@@ -1068,6 +1191,7 @@ MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 
 opencrab packs audit PACK_ID              # 팩 하나
 opencrab packs audit --all                # 전체. 팩별 결함 수와 소유 팩이 없는 행도 낸다
 opencrab packs audit --all --json-values  # 저장된 JSON이 표준 JSON인지도 본다. 속성 본문을 모두 읽는다
+opencrab packs audit PACK_ID --provenance # 출처 필드가 채워진 수도 센다. 판정하지 않는다
 opencrab packs audit --all --file <백업 세트>/single.db
 ```
 
@@ -1082,6 +1206,11 @@ opencrab packs audit --all --file <백업 세트>/single.db
 | `edge_endpoint_missing` | 엣지의 끝점이 그래프에 없다 | 실패 |
 | `edge_endpoint_type_differs` | 엣지에 적힌 끝점의 형이 노드의 형과 다르다 | 실패 |
 | `edge_endpoint_owner_differs` | 끝점의 소유 팩이 엣지의 팩과 다르다 | 경고 |
+| `edge_not_in_grammar` | 관계가 두 끝점의 실제 공간 사이에 문법이 허용하지 않는 것이다. 예시는 `출발 id -[관계]-> 도착 id`다 | 경고 |
+| `relation_requirement` | 유형 스키마가 요구하는 관계의 개수를 채우지 못하거나 넘은 노드다(#1093). 노드 하나가 요구 둘을 어겨도 `count`에는 한 번 센다. `requirements`에는 요구마다의 노드 수(`nodes`), 어긴 수(`unmet`)와 예시가 있다. 선언과 세는 규칙은 [관계의 요구](#관계의-요구-1093)에 있다 | 경고 |
+| `claim_promoted_without_evidence` | 상태가 `promoted`인데 유형 스키마가 요구하는 근거가 없는 `Claim`이다(#1090). `relation_requirement`에도 센다. 근거가 나중에 지워졌거나 파일이 그렇게 적은 것이다. 근거를 잇거나 상태를 `rejected`로 바꾼다 | 경고 |
+| `causal_basis_missing` | 인과를 뜻하는 관계의 엣지에 `method`나 `evidence_ids`가 없거나 값이 틀리다(#1091). `relations`에는 관계마다의 엣지 수(`edges`), 방법이 없는 수(`without_method`), 근거가 없는 수(`without_evidence_ids`)와 예 하나가 있다. 규칙은 [인과 관계의 방법과 근거](#인과-관계의-방법과-근거-1091)에 있다 | 경고 |
+| `causal_evidence_missing` | 인과 엣지의 `evidence_ids`에 적힌 id가 그래프에 없거나 `evidence` 공간의 노드가 아니다. 엣지마다 한 번 세고 예시는 그 id다 | 경고 |
 | `graph_missing` | 노드 문서만 있고 그래프 노드가 없다 | 실패 |
 | `document_missing` | 그래프 노드의 문서가 없다 | 실패 |
 | `document_type_differs` | 같은 공간의 문서와 그래프 노드의 형이 다르다 | 실패 |
@@ -1090,6 +1219,7 @@ opencrab packs audit --all --file <백업 세트>/single.db
 | `source_owner_differs` | 원문의 소유 팩이 그래프 노드(없으면 노드 문서)와 다르다 | 실패 |
 | `vector_owner_differs` | 벡터의 소유 팩이 그래프 노드와 다르다. 그래프 노드가 없으면 노드 문서, 문서도 없으면 원문과 비교한다. 파티션과 메타데이터의 `pack_id`가 다른 벡터도 여기에 든다. 팩으로 한정한 검색에 나오지 않기 때문이다 | 실패 |
 | `vector_orphan` | 벡터의 id가 그래프, 노드 문서, 원문에 없다 | 실패 |
+| `vector_text_differs` | 벡터의 글이 그 id의 원문이나 노드의 글이 아니다(#1165). 의미 검색이 그 글로 찾고 그 글을 보인다 | 실패 |
 | `registry_missing` | 그래프 노드와 같은 공간의 등록부 행이 없다 | 경고 |
 | `registry_type_differs` | 같은 공간의 등록부 행과 형이 다르다 | 경고 |
 | `pack_unregistered` | 행의 소유 팩이 팩 등록부에 없다 | 실패 |
@@ -1097,7 +1227,11 @@ opencrab packs audit --all --file <백업 세트>/single.db
 | `rows_without_pack` | 소유 팩이 없는 행이다. `source`나 `source_id` 태그만 있는 행은 `fallback_tagged`로 따로 센다(#325). `--all`에서만 본다 | 경고 |
 | `json_not_standard` | 저장된 값이 표준 JSON이 아니다(`NaN`, `Infinity`, 깨진 값). `--json-values`에서만 본다 | 실패 |
 
-`edge_endpoint_owner_differs`는 #148 이전의 엣지다. 새 쓰기는 거부하고 있는 엣지는 지우지 않는다(#696). 이 엣지는 두 팩을 함께 읽을 때만 나온다. 한 팩으로 한정한 조회에서는 빠진다.
+`edge_endpoint_owner_differs`는 #148 이전의 엣지다. 새 쓰기는 거부하고 있는 엣지는 지우지 않는다(#696, [규칙](#3-3-엣지와-양-끝-노드는-한-팩에-있다-148-353-696)). 이 엣지는 두 팩을 함께 읽을 때만 나온다. 한 팩으로 한정한 조회에서는 빠진다.
+
+`edge_not_in_grammar`는 #1103 이전에 두 id를 바꾸거나 공간을 틀리게 적어 저장된 엣지다. 문법이 바뀌어 지금은 맞지 않는 옛 엣지도 여기에 든다. 공간은 노드에 저장된 공간이고 없으면 유형의 공간이다. 끝점이 없거나 공간을 알 수 없는 엣지는 판정하지 않는다. 팩 파일에서 온 엣지는 파일을 고쳐 증분 적재하면 옛 엣지가 지워진다. 저장할 엣지가 하나도 없는 파일이면 마감이 엣지를 지우지 않는다. MCP나 REST로 쓴 엣지는 바른 엣지를 새로 쓴다. 틀린 엣지만 지우는 도구는 없다.
+
+`vector_text_differs`는 원문과 노드가 칸 하나를 나눠 쓰는 id에서 앞 판이 남긴 것이다([규칙](#3-0-같은-id의-원문이-있으면-노드-쓰기는-벡터를-쓰지-않는다529-1165)). 두 가지가 있다. 원문이 있는데 칸에 노드의 글이 있으면 원문이 의미 검색에 나오지 않는다. 원문을 지웠는데 칸에 그 글이 남아 있으면 지운 글이 의미 검색에 나온다. 원문이 있으면 벡터의 소유 팩이 원문과 같을 때 원문의 글과 견준다. 원문이 없으면 노드의 글이 id로 시작하는지만 본다. 포크가 복사한 노드의 벡터에는 원본의 id가 있으므로 id 끝의 포크 표시(`~`와 16진수 12자)를 뗀 id도 받는다. 노드의 속성이 바뀌고 벡터가 옛 속성으로 남은 것과, 지운 글이 우연히 그 id의 낱말로 시작하는 것은 세지 않는다. `packs repair-rows`가 고친다.
 
 어긋남 하나가 두 팩에 걸치면 두 팩의 진단에 모두 나온다. 전체 진단의 총 건수는 한 번만 센다. `packs_with_findings`의 팩별 건수는 그 팩만 진단한 결과와 같다.
 
@@ -1105,7 +1239,7 @@ opencrab packs audit --all --file <백업 세트>/single.db
 
 - 원문과 벡터만 있고 그래프 노드가 없는 id. fork의 원문 복사, 청크 적재, 노드 id로 쓸 수 없게 긴 원문 id가 이런 행을 만든다. 행 수는 `counts.sources_only`에 있다.
 - 제목 백필이 만든 앵커(`dataset:<팩 id>`이고 `created_by`가 `title-backfill`인 `Dataset`)의 없는 문서와 등록부 행. 행 수는 `counts.title_anchors`에 있다.
-- 증분 적재가 남긴 등록부 행. 지운 노드와 옛 공간의 행이다.
+- 증분 적재가 남긴 등록부 행. 지운 노드의 행과, #1140 앞의 판이 남긴 옛 공간의 행이다.
 - 벡터가 없는 노드와 엣지가 없는 노드.
 - 소유 팩이 없는 옛 노드로 가는 엣지. 그 노드는 `rows_without_pack`이 센다.
 
@@ -1119,11 +1253,113 @@ opencrab packs audit --all --file <백업 세트>/single.db
 
 - 단일 SQLite 파일은 읽기 트랜잭션 하나에서 모든 표를 본다(`snapshot`이 `single`). 진단하는 동안 확정된 쓰기는 결과에 섞이지 않는다. 진단하는 동안 WAL 체크포인트는 그 스냅숏 뒤의 프레임을 되돌려 쓰지 못한다.
 - 다섯 파일 배치는 파일 사이에 공통 스냅숏이 없다(`snapshot`이 `per_file`). 읽기 트랜잭션을 열지 않으므로 서비스의 쓰기를 막지 않는다. 진단하는 동안 어느 파일이든 커밋이 있으면 `store_changed`(종료 코드 2)로 끝난다. 쓰는 프로세스가 없을 때 다시 실행한다. 쓰는 프로세스가 파일 하나를 확정하고 다음 파일을 아직 확정하지 않은 사이에 진단이 시작하고 끝나면 이 검사로도 알 수 없다. 결함이 나오면 쓰기가 끝난 뒤 다시 확인한다.
-- 팩 하나의 진단은 그 팩의 행과, 그 팩의 노드에 닿은 엣지만 읽는다. 벡터는 청크마다 파티션 값 하나를 더 읽는다. 팩 색인이 없는 표는 한 번 전체를 훑고 `full_scans`에 이름을 적는다. 메모리는 id 수가 아니라 묶음, 벡터 청크와 팩의 수를 따른다. 판정은 같다. 노드 문서와 원문의 팩 색인은 제품이 만들지 않는다.
-- 전체 진단은 모든 행을 읽는다. 서비스가 도는 저장소 대신 백업 세트를 `--file`로 볼 수 있다.
+- 팩 하나의 진단은 그 팩의 행과, 그 팩의 노드에 닿은 엣지만 읽는다. 벡터는 청크마다 파티션 값 하나를 더 읽는다. 벡터와 원문의 글은 읽어 견주고 버린다. 팩 색인이 없는 표는 한 번 전체를 훑고 `full_scans`에 이름을 적는다. 메모리는 id 수가 아니라 묶음, 벡터 청크와 팩의 수를 따른다. `relation_requirement`만 요구에 맞는 엣지가 있는 노드마다 수 하나를 쥐므로 그 노드의 수에 비례한다. 판정은 같다. 노드 문서와 원문의 팩 색인은 새 저장소에 처음부터 있고, 있는 저장소에는 `opencrab packs document-indexes --apply`가 만든다([절차](migrations.md#16-문서-저장소의-선택-색인)).
+- 전체 진단은 모든 행을 읽는다. 서비스가 도는 저장소 대신 백업 세트를 `--file`로 볼 수 있다. 백업에는 설치한 스키마가 없으므로 `relation_requirement`는 이때도 지금 프로세스의 선언을 쓴다.
 - PostgreSQL 배치는 지원하지 않는다(종료 코드 2). pgvector를 쓰는 로컬 배치는 벡터 검사만 빠진다.
 
 시험: `pytest tests/test_pack_audit.py -q`. 검사마다 양성 대조군이 있다.
+
+## 관계의 요구 (#1093)
+
+"주장에는 근거가 하나 이상 있어야 한다" 같은 요구는 유형 스키마(`opencrab/schemas/types/*.yaml`)의 `relations` 절에 적는다. 적재 전 검사, `packs audit`, 엣지 하나의 쓰기가 같은 선언을 읽는다.
+
+```yaml
+relations:
+  - relation: [cites, supports]   # 이 가운데 아무 관계나 센다. 하나면 이름만 적는다
+    direction: out                # 이 노드에서 나간다. in이면 들어온다
+    space: evidence               # 상대 노드의 공간
+    min: 1                        # min과 max 가운데 하나는 적는다
+    severity: warn                # warn(기본)이나 reject. reject는 max를 넘는 단건 쓰기를 막는다
+```
+
+- 관계와 방향은 저장된 그래프의 것이다. 교환 파일의 라벨과 방향은 적재기의 함수로 풀어서 견준다.
+- 절이 없는 유형은 그 공간의 기본 유형(`SPACE_DEFAULT_TYPE`)의 절을 쓴다. 스키마 팩이 설치한 유형도 같다. 요구를 없애려면 `relations: []`를 적는다.
+- 지금 선언은 넷이다. `Claim`은 들어오는 `supports`, `Policy`는 나가는 `cites`나 `supports`, `Outcome`과 `Lever`는 나가는 `evidenced_by`가 `evidence`와 하나 이상 있어야 한다. 모두 경고다.
+
+세는 규칙은 하나다(`opencrab.pack.gates.relations.RequirementCount`). 서로 다른 엣지를 세고, 엣지와 양 끝 노드가 같은 팩일 때만 센다. 개정본 노드(예약 id)와 앵커(id가 `dataset:`으로 시작하는 `Dataset`)는 세지 않고 판정하지도 않는다.
+
+| 읽는 곳 | 보는 것 |
+|---|---|
+| 적재 전 검사(`count_rows`, `grade_pack`의 `relations`) | 적재기가 저장할 노드와 엣지로 `min`과 `max`를 본다. 적재기가 거부할 행은 근거가 아니다 |
+| `packs audit`의 `relation_requirement` | 저장된 그래프에서 `min`과 `max`를 본다 |
+| 엣지 하나의 쓰기(MCP, REST, CLI 추출) | 양 끝 노드의 `max`를 본다. 넘으면 `reject`는 저장하지 않고 이유를 알리며, `warn`은 저장하고 답에 `warnings`를 싣는다. `min`은 노드를 엣지보다 먼저 쓰므로 알리지 않는다 |
+
+적재 전 검사와 진단은 새 팩이나 전체 교체 적재가 실패와 건너뜀 없이 끝났을 때 같은 노드를 낸다. 한계는 이렇다.
+
+- 증분 적재에 남은 옛 엣지는 진단만 본다. 판본 입력이 만든 논리 대상도 진단에만 나온다.
+- 적재기와 복제의 쓰기(`origin="server"`)에서는 `max`를 보지 않는다. 증분 적재는 새 엣지를 쓴 뒤 옛 엣지를 지우므로, 거부하면 둘 다 없어진다.
+- 단일 SQLite와, 저장소들이 작업 단위 하나를 함께 쓰는 PostgreSQL은 엣지를 쓰는 트랜잭션 안에서 센다. 다섯 파일과 작업 단위가 없는 PostgreSQL(지금의 기본 구성)은 세기와 저장이 따로다. 그래서 같은 `write.lock`을 잡는 공개 입구끼리만 동시 쓰기가 막히고, 잠금 없이 라이브러리로 직접 쓰면 둘이 함께 최대 개수를 넘을 수 있다. 넘은 노드는 `packs audit`이 알린다.
+- `scripts/`의 적재 스크립트는 `warnings`를 출력하지 않는다. 팩을 만드는 도구(`opencrab.pack.build`)가 파일을 만들며 출력하는 "evidence_refs 없는" 안내는 이 선언을 읽지 않는 별도 안내다.
+
+시험: `pytest tests/test_relation_requirements_1093.py -q`.
+
+## 인과 관계의 방법과 근거 (#1091)
+
+"레버를 올리면 성과가 오른다" 같은 관계는 어떻게 알았는지와 무엇이 근거인지를 엣지의 속성으로 적는다. 엣지에는 엣지를 이을 수 없으므로 근거도 속성이다.
+
+| 속성 | 값 |
+|---|---|
+| `method` | `experiment`(바꿔 보고 확인했다), `data_analysis`(자료를 분석했다), `source_claim`(원문이 그렇게 말한다), `model_extraction`(모델이 글에서 뽑았다) 가운데 하나 |
+| `evidence_ids` | 근거 노드(`evidence`)의 id 목록. 하나 이상이다 |
+
+- 인과를 뜻하는 관계는 문법의 뜻 표(`opencrab/grammar/meanings.py`)에서 `causal`로 표시한 것이다. `ontology_manifest(relation="raises")`의 답에 표시와 두 속성의 뜻이 나온다. `predicts`는 "이른 신호이고 늘 원인은 아니다"라는 뜻이라 표시하지 않는다.
+- 둘 다 선택이고 빠져도 저장한다. `method`가 네 값이 아니거나 `evidence_ids`가 글의 목록이 아니면 없는 것으로 본다. `confidence`는 방법이 아니다.
+- 저장한 엣지에 나중에 더하려면 파일에 적고, 바뀐 엣지를 교체하는 적재(`load_edges(..., replace_changed=True)`)를 한다. 이 인자가 없는 적재와, 속성이 다른 두 번째 단건 쓰기는 식별 충돌로 거부된다(#1179).
+
+| 읽는 곳 | 하는 일 |
+|---|---|
+| 엣지의 쓰기(MCP, REST, CLI 추출) | 저장하고 답의 `warnings`에 빠진 것을 적는다. `pack_create`, `pack_ingest`, `opencrab extract`는 같은 문장을 한 번만 싣고 엣지 수를 붙인다. `opencrab extract`는 파일마다 따로 센다. 판본을 기록하는 도구(`ontology_record_versions`, `POST /api/versions`, #1186)와 적재기의 답에는 이 경고가 없다 |
+| 적재 전 검사(`grade_pack`의 `causal_edges`) | 적재기가 저장할 엣지를 관계별로 센다. `versions.jsonl`이 있으면 개정본의 내용 엣지도 센다. 감점하지 않는다. `nodes.jsonl`에 읽을 노드가 없어 채점하지 못하는 팩은 판본만 있어도 세지 않는다 |
+| `packs audit` | 저장된 엣지를, 개정본에서 나가는 것까지 같은 규칙으로 세고(`causal_basis_missing`), 근거 노드가 있는지 본다(`causal_evidence_missing`) |
+| `ontology_list_edges`, `ontology_lever_simulate`, `ontology_versions`의 `content_edges` | 빠진 엣지에 `basis_missing`을 싣는다 |
+
+`opencrab extract`는 뽑은 인과 엣지의 `method`를 늘 `model_extraction`으로 적는다. 프롬프트에서는 이런 관계에 `(causal)`을 붙이고, 글이 그렇게 말할 때만 쓰라고 한다.
+
+포크는 인과 엣지의 `evidence_ids`에서 사본에도 노드로 있는 id만 새 id로 바꾼다. id의 목록이 아닌 값(글이 아닌 항목이 섞인 목록도 그렇다)은 통째로 그대로 두고 하나로 센다. 노드 없이 원문만 있는 id와 팩 밖의 id는 그대로 두고 `unverified_refs`로 센다. 개정본의 엣지는 바꾸지 않고 세기만 한다. 노드와 다른 엣지에 있는 같은 이름의 속성은 보지 않는다.
+
+적재 전 검사와 진단은 새 팩이나 전체 교체 적재가 실패와 건너뜀 없이 끝났을 때 같은 수를 낸다. 판본은 `versions load`가 모든 줄을 저장했을 때다. 적재 전 검사는 적재기가 거부하는 줄에서 세기를 멈춘다.
+
+시험: `pytest tests/test_issue1091_causal_basis.py -q`.
+
+## 출처 필드 (#1092)
+
+글이 어느 원본의 어디에서 왔는지는 `provenance` 객체 하나에 적는다. 청크는 `metadata.provenance`, 근거 노드는 `properties.provenance`다. 교환 파일의 최상위 키는 늘리지 않는다. 모양과 읽기 규칙의 정본은 `opencrab/common/provenance.py`다.
+
+```json
+{"source_ref": "https://example.org/manual.pdf",
+ "location": {"page": 12, "section": "3.2 설치", "char_start": 480, "char_end": 612},
+ "retrieved_at": "2026-12-01T09:00:00Z",
+ "extracted_by": {"name": "example-ocr", "version": "1.4"},
+ "source_version": {"id": "2판", "modified_at": "2026-11-20", "sha256": "..."}}
+```
+
+- 다섯 필드는 모두 선택이다. 뜻과 표준 용어는 `opencrab manifest --space evidence`가 보여 준다.
+- `location`은 정한 네 이름 밖의 것도 받는다. 법령의 조와 항, 표의 칸처럼 분야마다 다른 위치를 이름 그대로 적는다. `char_start`와 `char_end`는 원본의 글에서 센 유니코드 글자 자리이고 끝은 들지 않는다.
+- `Pack.ev(..., provenance=...)`가 청크와 근거 노드에 같은 값을 적는다. 모양이 틀리면 `PackSchemaError`다. `metadata`의 `char_start: 0`과 `char_end`(청크 자신의 길이)는 더 적지 않는다. 그래서 새 함수로 다시 만든 팩은 다음 증분 적재에서 청크의 속성이 한 번 다시 쓰인다. 본문이 같으면 다시 임베딩하지 않는다.
+- 적재기는 객체인 `provenance`를 그대로 저장한다. 다른 중첩 값은 전처럼 문자열이 된다. 출처가 없는 행의 저장 결과는 바뀌지 않는다.
+- 객체가 아닌 `provenance`(글이나 수)는 이 자리가 생기기 전에 다른 뜻으로 쓴 속성이다. 저장, 색인, 비교는 전과 같고 출처로 읽지 않는다. 검색 결과의 `metadata`에는 나오지 않는다. 노드의 것은 결과의 `text`와 `ontology_get_node`에 있다.
+- 검색 결과의 `metadata.provenance`와 `ontology_get_source_range`의 `provenance`는 원문 행과 `evidence` 공간의 노드에서, 저장된 객체에 없는 `source_ref`와 `location`을 옛 이름(`source_url`, `url`, `article`, `locator`, `section_title`, `page` 등)으로 채워 준다. 이름만 보고 값을 해석하지 않는다. 예외는 둘이다(#1156). `page`는 정수나 글자일 때만 옮긴다. 주소가 하나도 없으면 `doi`, `pmid`, `pmcid` 가운데 모양이 맞는 첫 값을 `source_ref`로 준다. DOI는 `10.`으로 시작하는 번호, PMID는 숫자, PMCID는 `PMC`와 숫자다. 번호만으로는 무엇의 번호인지 모르므로 `doi:10.1000/ab.1`처럼 이름을 앞에 붙인다. DOI 앞의 `https://doi.org/`는 떼고, 다른 웹 주소는 그대로 준다. 목록을 글로 바꿔 적은 값처럼 모양이 틀린 값은 주소로 읽지 않는다. 객체에 빈 값으로 적은 필드는 적지 않은 것으로 본다. `ontology_get_node`와 내보내기는 저장된 속성만 준다.
+- 검색 결과의 출처는 결과의 `text`에 보이는 원문 행의 것이다. 원문 행이 여럿이면 모든 행에서 값이 같은 필드만 준다. `location`은 그 안의 이름마다 본다. 어느 행에도 주소(`source_ref`)가 없으면 행이 적지 않은 필드를 결과와 id와 팩이 같은 노드의 출처에서 채운다. 노드가 함께 맞지 않았으면 한 번 읽는다(#1149). 주소를 적은 행이 있으면 노드를 보지 않으므로 서로 다른 원본의 값이 섞이지 않는다. 노드로만 맞은 근거는 같은 id의 원문 행을 한 번 읽어 그 본문과 출처를 준다. 상한 뒤로 잘려 보이지 않는 글의 행은 세지 않는다. 출처는 글자 상한으로 자르지 않는다. 응답 전체의 예산은 그대로다. 벡터 행의 값이 저장된 원문 행과 다르면 저장된 원문 행의 것을 준다. `ontology_get_source_range`는 출처가 응답 예산을 넘기면 출처를 빼고 글을 준다.
+- 판본의 개정본은 출처를 내용 속성의 `provenance`에 적는다. 개정본의 원문 행에는 출처가 없으므로 원문만 찾은 검색 결과, 접힌 결과와 `ontology_get_source_range`도 개정본 노드의 출처를 준다(#1120).
+- 이 보충은 결과마다 원문 행 한 건과 노드 한 건을 넘게 읽지 않는다. 상한은 `offset`까지 포함한 결과 창과 그 안에 접힌 결과의 수다. 주소를 적은 원문 행만 맞은 결과에는 읽기가 늘지 않는다. `ontology_get_source_range`도 같은 규칙으로, 그 행이 맞은 결과의 `node_id`인 노드에서 채운다.
+- 팩 이름, 그 행의 id, 행의 `node_id`와 같은 값은 주소로 읽지 않는다. `source`에 적힌 LocalCrab 쓰기 도구의 이름(`pack_create`, `pack_ingest`, `obsidian`)도 같다.
+- 단건 원문 쓰기는 `metadata.provenance`를 함께 만드는 `TextUnit` 노드에도 적는다.
+- 색인용 글과 순위 계산에는 넣지 않는다.
+- 이름이 비슷한 다른 것: 판본의 `source_key`는 출처 기관이나 자료의 열쇠이고, `truncation.source_locator`는 저장된 원문 행을 가리킨다. `metadata.source`는 팩 이름이다.
+
+채워진 비율은 적재 전에는 `gates.score.grade_pack`의 `provenance`로, 적재한 뒤에는 `opencrab packs audit PACK_ID --provenance`로 본다. 필드마다 `stored`는 정한 자리에 적힌 수, `old_names`는 옛 이름에서 채운 수다. `invalid`는 객체의 모양이 틀린 행의 수다. 객체가 아닌 값은 세지 않는다. 둘 다 점수나 판정을 바꾸지 않는다.
+
+한계:
+
+- 주소를 문서 노드에만 적은 팩은 청크의 결과에 주소가 나오지 않는다.
+- 이름만 보므로 `source_id`에 내부 id를 적은 팩은 그 id가 `source_ref`로 나온다.
+- 포크와 팩 이동은 `source_doc`처럼 주소를 적는 이름의 값이 옛 팩 이름이면 새 이름으로 바꾼다. 이동은 행의 id를 바꾸지 않으므로 행을 가리킬 수 있는 `source_id`와 열쇠인 `source_key`, `sourceKey`는 그대로 둔다. 그 값이 옛 팩 이름이면 이동 뒤에 `source_ref`로 나올 수 있다. 이 규칙이 생기기 전에 포크하거나 옮긴 팩은 고치지 않으므로, 옛 팩 이름이 `source_ref`로 나올 수 있다.
+- 증분 비교는 `1`과 `true`를 같은 값으로 본다.
+- 같은 id의 원문이 없는 노드는 출처만 바뀌어도 다음 증분 적재에서 다시 임베딩한다. 다른 속성만 바뀐 때와 같다.
+- REST의 키워드 대체 결과는 저장된 노드를 그대로 싣고, 그 안의 긴 글자열은 글자 상한으로 잘린다.
+- 이 필드가 생기기 전에 `provenance` 객체를 단건으로 쓴 노드는 다음에 쓸 때까지 색인용 글에 그 값이 남는다.
+
+시험: `pytest tests/test_issue1092_provenance.py -q`.
 
 ## 호출자가 반드시 아는 계약 — `gates/score.py`
 
@@ -1135,6 +1371,7 @@ claim과 policy 노드도 같은 id의 본문 청크를 가질 수 있다.
 이 청크는 metadata의 `space`가 노드 공간과 같아야 한다.
 노드 타입의 실제 적재 공간도 같아야 하며 검색용 `metadata.node_id`가 다른 앵커를 가리키면 안 된다.
 같은 id의 노드 행은 타입과 중첩 키 순서를 보존한 JSON 표현이 같을 때만 반복으로 허용한다.
+그렇지 않은 id에 청크가 있으면 청크의 수와 관계없이 id마다 한 번 위반으로 센다.
 판정은 같은 id의 노드 행 전부를 보므로 행 순서는 결과를 바꾸지 않는다.
 잘못된 행과 참조는 예외가 아니라 위반으로 보고한다. 두 게이트의 기본 경로는 다음을 위반으로 센다.
 
@@ -1144,10 +1381,12 @@ claim과 policy 노드도 같은 id의 본문 청크를 가질 수 있다.
   추적성은 연결 판정(분자)만 문자열 id를 요구하므로 id가 잘못된 추적 노드는 연결되지 않은 노드로 센다.
   기대 소스 수에서 id가 없거나 null이거나 해시할 수 없는 resource 행은 한 행씩 센다(`count_distinct_ids`).
   base는 null id를 하나로 셌고 id가 없는 행에서 예외를 냈다.
+- `space`가 비어 있지 않은 문자열이 아닌 노드 행. 그 뒤의 판정과 집계는 이 행의 `space`를 빈 문자열로 본다.
 - 엣지 `source_id`와 `target_id`의 값이 문자열 노드 id가 아닌 경우. JSON `true`와 `1`은 같은 id로 보지 않는다.
 - 적재기가 처리하지 못하는 `node_type`(목록처럼 해시할 수 없는 값). 적재기처럼 null과 정수 같은 미등록 값은 공간 기본 타입으로 보고 위반으로 세지 않는다.
+  id가 잘못된 행의 타입도 센다.
 
-`gates.dangling`은 잘못된 엣지 행과 참조를 dangling으로 센다. 잘못된 노드 id는 `ev_lt_ok` 모드에서도 위반이다.
+`gates.dangling`은 잘못된 엣지 행과 참조를 dangling으로 센다. 잘못된 노드 id와 `space`는 `ev_lt_ok` 모드에서도 위반이다.
 `gates.dangling`의 반환 수치와 개수 판정은 잘못된 행을 빼지 않고 센다. 두 필드의 집계 단위는 다르다.
 
 - `evidence`와 개수 판정은 id와 관계없이 `space`가 `evidence`인 객체 행마다 센다. base와 같다.
@@ -1156,9 +1395,9 @@ claim과 policy 노드도 같은 id의 본문 청크를 가질 수 있다.
 
 청크 `document_id`는 종전처럼 `gates.score`만 검사한다. 값이 문자열 resource id가 아니면 위반이다.
 `gates.score`는 숫자가 아닌 `evidence_index`가 섞이면 불연속으로 센다. 목록 같은 문자열 아닌 `source`는 없는 값으로 본다.
+`gates.dangling`은 적재기가 저장하지 않는 최상위 필드가 엣지나 청크 행에 있으면 `ev_lt_ok` 모드에서도 위반으로 답한다(#1168). 필드의 이름과 줄 수를 사유에 적는다.
 엣지 참조 키가 없을 때의 처리는 종전과 같다. `gates.dangling`은 추측 키(`source`/`target`)만 있는 엣지에서 `KeyError`를 낸다.
 `gates.score`는 `from_id`/`to_id`를 정본 키로 복원하고, 두 형식의 키가 모두 없으면 `KeyError`를 낸다.
-노드 `space`가 없거나 해시할 수 없는 값인 팩은 이 계약 밖이며 `gates.score`는 종전처럼 예외를 낸다.
 
 evidence 노드 쪽 판정은 `gates.dangling` 기본 경로만 한다. 종전 개수 등식이 맡던 판정이기 때문이다.
 evidence 노드는 같은 id의 청크를 가져야 하고, 같은 id의 evidence 행은 내용이 같아도 한 줄만 허용한다.
@@ -1167,6 +1406,7 @@ evidence 노드는 같은 id의 청크를 가져야 하고, 같은 id의 evidenc
 
 `gates.score`의 resource `document_id` 검사와 `evidence_index` 연속성 검사는 이 본문 청크에도 적용된다.
 규칙 본문은 근거를 대체하지 않으므로 근거 추적성은 기존 evidence 연결로 판정한다.
+근거 추적성의 분모는 유형 스키마가 `evidence`를 하나 이상 요구하는 노드이고, 분자는 그 요구를 채운 노드다([관계의 요구](#관계의-요구-1093)). 판정하지 않는 id(앵커, 개정본 노드)는 분모에도 없다. 적재기가 버릴 엣지는 근거가 아니다. 예를 들어 `policy`에서 `evidence`로 가는 `EVIDENCED_BY`는 문법에 없어 저장되지 않는다. 파일에 `concept`/`TextUnit`으로 적은 노드는 개념 공간의 `Topic`으로 저장되므로 세지 않는다. 파일에 `evidence`에서 `claim`으로 가는 `SUPPORTS`를 바로 적은 근거는 센다.
 `gates.dangling(..., ev_lt_ok=True)`는 기존 evidence 수와 청크 수의 단방향 개수 판정을 유지한다.
 이 레거시 완화 경로는 청크 결속을 검사하지 않는다.
 
@@ -1340,6 +1580,36 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 - 유효한 space가 이미 있는 레코드는 그래프 값과 달라도 덮어쓰지 않는다. 문자열 `"[]"` 같은 컨테이너형 문자열은 무효로 보고 교체한다.
 - 재현: `pytest tests/test_backfill_space.py`.
 
+## 팩 소속의 역보충 (#686)
+
+`opencrab packs backfill-pack-id`는 `pack_id`가 없는 그래프 노드와 엣지에 팩을 준다. 팩은 행의 경로(`/packs/<팩>/`)에서 추론하고, 추론하지 못한 행은 `--assume-pack-id`의 팩을 받는다. 옛 별칭 `pack` 키는 지운다. 기본은 dry-run이다.
+
+이 명령은 그래프만 쓴다. 같은 id의 문서, 벡터와 등록부는 이어서 맞춘다.
+
+1. `opencrab packs backfill-pack-id`로 계획을 보고, `--apply`로 적용한다.
+2. `opencrab packs audit --all`로 남은 불일치를 본다.
+3. 다섯 파일에서는 그 행을 원래의 적재로 다시 쓴다. 단일 SQLite에서는 [`packs repair-rows`](#어긋난-행의-수리-951-305)로 고친다.
+
+**단일 SQLite의 한계.** 팩을 받을 노드의 문서, 원문이나 벡터에 소유 팩이 없거나 다른 팩이 적혀 있으면 적용을 거부한다(`owner_conflicts`). 그래프만 팩을 얻으면 `packs audit`이 실패로 판정하고, 그 팩의 `packs delete`가 막힐 수 있기 때문이다. 문서에 적힌 팩이 맞고 `--assume-pack-id`로 준 팩이 틀렸으면 맞는 팩으로 다시 돌린다. 경로에서 추론한 팩은 이 선택지로 바뀌지 않는다. 그 밖에는 그런 행을 제자리에서 고치는 명령이 아직 없다. `repair-rows`는 소유 팩이 없는 문서와 원문을 `row_without_pack`과 `source_without_pack_id`로 건너뛰고, 적재는 소유 팩이 다른 행을 바꾸지 않는다. 그때 할 수 있는 일은 둘이다.
+
+- 모든 팩의 입력이 있으면 빈 저장소에 전부 다시 적재한다.
+- 전환 전의 다섯 파일을 계속 쓸 수 있으면, 거기서 역보충하고 다시 적재한 뒤 단일 파일로 옮긴다.
+
+둘 다 안 되면 지금은 고칠 방법이 없다. 저장소를 그대로 둔다.
+
+**단일 SQLite의 적용.** 계획, 확인, 그래프의 쓰기와 팩의 시각(#504)이 한 트랜잭션이다. 거부하거나 쓰기가 실패하면 행은 하나도 바뀌지 않고 종료 코드 1이다. 바뀔 엣지의 끝점 노드가 없어도 거부한다. 출력을 받지 못해 적용됐는지 모르면 dry-run을 다시 돌린다. 다시 적용해도 이미 바뀐 행은 바뀌지 않는다. 출력에 아래 항목이 더 있다.
+
+| 항목 | 뜻 | `--apply` |
+|---|---|---|
+| `refused_packs` | 바뀌는 행의 팩 가운데 쓰기를 받지 않는 팩과 이유. `not_registered`(등록부에 없음. 그 id의 행이 이미 있으면 [`packs register`](#등록부-밖-팩-id의-등록-1044)로, 없으면 `pack_create`로 먼저 팩을 만든다), `not_ready`(생성이 끝나지 않음), `deletion_pending`(삭제 중), `incarnation_missing`(세대 없음) | 하나라도 있으면 거부 |
+| `new_cross_pack_edges` | 적용하면 엣지와 끝점의 소유가 새로 갈리는 엣지. 이런 엣지는 그 팩의 조회에 나오지 않는다. 이미 갈려 있던 엣지는 없다 | 하나라도 있으면 거부 |
+| `owner_conflicts` | 팩을 받을 노드 가운데 문서, 원문이나 벡터의 소유 팩이 없거나 그 팩과 다른 것. [진단](#팩-정합성-진단-237)의 검사 이름(`document_owner_differs`, `source_owner_differs`, `vector_owner_differs`)마다 수(`count`)와 예시 id(`samples`)다. 이 표를 읽지 못하면 명령이 실패한다 | 하나라도 있으면 거부 |
+| `version_owned_skipped` | 판본이 소유해서 건너뛴 행의 수. 논리 대상, 개정본과 개정본에서 나가는 엣지다 | 건너뜀 |
+
+`receipt`에는 바뀐 행만 있고, 바뀔 행이 없으면 `null`이다. 다섯 파일의 `receipt`에는 이미 팩이 있던 행도 있다. 다섯 파일은 위의 거부를 하지 않는다.
+
+적용하는 동안 다른 쓰기는 `write.lock`을 기다린다. 읽기는 계속된다. 기다리는 시간은 바뀌는 행이 아니라 그래프의 전체 행 수에 비례하므로, 적재가 없는 때에 적용한다.
+
 ## 어긋난 행의 수리 (#951, #305)
 
 `opencrab packs repair-rows`는 `packs audit`이 찾은 노드 행을 고친다. 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다. id 하나의 그래프, 문서, 색인, 등록부와 벡터를 한 트랜잭션에서 바꿀 수 있는 배치이기 때문이다. 다른 배치는 `unsupported_backend`(종료 코드 2)다.
@@ -1359,10 +1629,10 @@ opencrab packs audit --all                                      # 수리 뒤 확
 
 - 그래프에 있는 노드와 엣지는 바꾸지 않는다. 문서, 등록부와 벡터를 그래프에 맞춘다.
 - 그래프에 없는 노드 문서는 지우지 않는다. 문서의 형, 공간과 속성으로 그래프에 되살린다. 그 문서 행은 바꾸지 않는다.
-- 어긋난 표만 쓴다. 벡터는 소유 팩이나 공간이 다를 때, 그리고 문서를 새로 쓰면서 본문이 달라질 때 다시 만든다. 원문이 있는 id의 벡터는 원문 본문으로 만들고 소유 팩만 비교한다.
+- 어긋난 표만 쓴다. 벡터는 소유 팩이나 공간이 다를 때, `vector_text_differs`일 때, 그리고 문서를 새로 쓰면서 본문이 달라질 때 다시 만든다. 원문이 있는 id의 벡터는 원문 본문으로 만들고 소유 팩과 본문만 비교한다. 벡터를 다시 만들려면 임베딩 서버가 있어야 한다. 임베딩은 id마다 쓰기 잠금 밖에서 한다.
 - id마다 트랜잭션 하나다. 쓰기 잠금 안에서 그 id의 행과 팩의 상태를 다시 읽어 계획과 비교한다. 확정하기 전에 진단 0건, BM25 색인, 벡터의 본문과 소유, 그래프와 엣지와 원문이 그대로인지를 확인한다. 하나라도 어긋나면 그 id를 전부 되돌린다.
 
-고치는 검사는 `graph_missing`, `document_missing`, `document_type_differs`, `document_space_differs`, `document_owner_differs`, `vector_owner_differs`, `registry_missing`, `registry_type_differs`다. 나머지는 `not_repaired`에 건수만 적는다.
+고치는 검사는 `graph_missing`, `document_missing`, `document_type_differs`, `document_space_differs`, `document_owner_differs`, `vector_owner_differs`, `vector_text_differs`, `registry_missing`, `registry_type_differs`다. 나머지는 `not_repaired`에 건수만 적는다.
 
 ### 소유의 근거
 
@@ -1408,16 +1678,29 @@ opencrab packs delete PACK_ID                   # 계획. 지울 행의 수와 �
 opencrab packs delete PACK_ID --as USER_ID      # 다른 소유자의 팩. 운영자가 그 소유자로 인가한다
 opencrab packs delete PACK_ID --unregistered    # 등록 행이 없는 팩 id에 남은 내용
 opencrab packs delete PACK_ID --apply --plan-sha256 HEX --backup-to DIR
+opencrab packs delete PACK_ID --apply --plan-sha256 HEX --use-backup SET   # 이미 만든 세트를 되돌릴 자리로 쓴다
 ```
 
 쓰는 서비스를 멈추고 적용한다. 삭제 자체는 서비스가 열려 있어도 한 트랜잭션이고 읽기에서 바로 사라진다. 그러나 삭제 앞에서 시작한 검색이 메모리의 BM25 색인을 채우는 경합이 남아 있다(#1027).
 
 1. 계획의 `deletes`, `other_packs_edges`, `forks`, `blocked`를 읽는다.
 2. 그 계획의 `plan_sha256`과 같은 선택지를 `--apply`에 준다. 지문은 지울 행의 키와 내용, 팩의 등록 행, fork 목록, 판본 행과 막는 상태를 담는다.
-3. 적용은 먼저 `--backup-to`에 백업 세트를 만든다. 백업이 실패하면 아무것도 지우지 않는다.
+3. 적용은 먼저 `--backup-to`에 백업 세트를 만든다. 백업이 실패하면 아무것도 지우지 않는다. `--use-backup`이면 만들지 않고 아래의 확인을 한다.
 4. 삭제 트랜잭션은 첫 행을 지우기 앞에서 지문을 다시 만든다. 다르면 `plan_changed`로 끝내고 전부 되돌린다. 확정하기 앞에서는 그 id의 행이 어느 저장소에든 남는지 본다. 남으면 `rows_remain`으로 되돌린다.
 
 되돌리기는 백업 세트의 복원뿐이다. 복원은 저장소 전체를 백업 때로 돌린다. 종료 코드 0은 계획했거나 지운 것이고, 1은 거부했거나 끝을 확인하지 못한 것이다. 이유는 `error`에 있다. 백업 뒤에 끝난 거부와 실패는 만든 세트를 `backup`에 적는다. `delete_failed`나 중단 뒤에는 다시 계획해 상태를 본다. 확정한 뒤의 정리에서 난 실패일 수도 있기 때문이다.
+
+### 한 세트로 여러 팩을 지우기 (#1133)
+
+서비스를 멈춘 동안 여러 팩을 이어서 지우면 첫 백업이 모든 삭제의 되돌릴 자리다. 첫 팩은 `--backup-to`로 지우고, 결과의 `backup`에 있는 세트를 다음 팩부터 `--use-backup`에 준다. 계획은 팩마다 지우기 바로 앞에서 다시 낸다. 앞 팩의 삭제가 뒤 팩의 계획을 바꿀 수 있기 때문이다.
+
+`--use-backup`은 다음을 확인하고, 하나라도 어긋나면 `backup_refused`로 끝낸다. 이때 아무것도 지우지 않는다.
+
+- 세트가 온전하고 이 저장소로 되돌릴 수 있다. `restore-single`의 사전 점검과 같은 검사로 세트의 온전함과 저장소의 짝을 본다. 판본 표가 일부만 있는 세트도 거부한다. 복원이 끝나지 않기 때문이다. 만들 때 무결성 검사를 통과했다는 기록이 있고 sha256이 맞으면 무결성 검사를 되풀이하지 않는다.
+- 지울 행이 모두 지금의 내용 그대로 세트에 있다. 내용, 판본, 등록부의 행과 팩의 등록 행을 본다. 세트를 만든 뒤에 만들거나 고친 팩은 거부한다. 등록 행의 `updated_at`은 보지 않는다.
+- 지우기 앞에서도 세트의 파일이 확인할 때와 같다.
+
+다른 팩의 변화는 보지 않는다. 되돌리면 저장소 전체가 세트를 만든 때로 돌아간다. 그 뒤에 다른 쓰기가 있었으면 그 쓰기도 없어진다. 그래서 서비스를 멈춘 동안에만 쓴다. 결과의 `backup_created_at`은 세트의 매니페스트를 쓴 시각이다. 되돌리면 그보다 조금 앞, 사본을 뜬 때의 상태가 된다. 서비스를 멈추고 만든 세트면 차이가 없다. 매니페스트의 값이 시각이 아니면 `null`이다. 삭제가 모두 끝나고 결과를 확인할 때까지 그 세트를 지우지 않는다.
 
 ### 지우는 것과 남는 것
 
@@ -1453,14 +1736,79 @@ opencrab packs delete PACK_ID --apply --plan-sha256 HEX --backup-to DIR
 
 `--unregistered`는 등록 행이 없는 팩 id에 남은 내용을 지운다. 등록 행이 있으면 상태와 무관하게 `registered`로 거부한다. 적용 트랜잭션도 등록 행이 없음을 다시 확인한다. 지운 뒤에는 그 id로 새 팩을 만들 수 있다.
 
-남은 내용은 찌꺼기가 아니라 등록이 빠진 팩일 수도 있다. 지우기 전에 내용을 확인한다. 살릴 내용이면 `python scripts/migrate_pack_ownership.py`로 등록한다. 계획의 `register_instead`가 이 명령을 가리킨다. 이 스크립트는 등록부 밖 id를 모두 한꺼번에 로컬 사용자에게 등록하고, 단일 SQLite 파일은 백업하지 않는다. 그래서 지울 id를 먼저 회수하고, 백업 세트를 따로 만든 뒤 실행한다.
+남은 내용은 찌꺼기가 아니라 등록이 빠진 팩일 수도 있다. 지우기 전에 내용을 확인한다. 살릴 내용이면 [`packs register`](#등록부-밖-팩-id의-등록-1044)로 등록한다. 계획의 `register_instead`가 이 명령을 가리킨다.
 
 대상은 `packs audit --all`의 `pack_unregistered`에서 찾는다. 이 검사는 내용 행의 팩을 본다. 판본 적재 기록(`version_loader_builds`)만 남은 id는 나오지 않는다. 그런 id도 알고 있으면 이 명령으로 지운다.
 
 ### 비용
 
-계획과 적용은 그 팩의 모든 행을 읽고, 엣지 표와 태그 색인이 없는 표는 전체를 훑는다. 적용은 백업이 끝난 뒤 `write.lock`을 잡고, 지문 확인과 삭제가 끝날 때까지 놓지 않는다.
+계획은 그래프의 노드와 엣지, 노드 문서, 원문의 표를 한 번씩 통째로 읽어 그 팩의 것일 수 있는 행을 고른다. 그 뒤에는 고른 행과 그 팩의 행만 읽는다. 적용은 계획을 다시 내고, 백업이 끝난 뒤 `write.lock`을 잡고, 지문 확인과 삭제가 끝날 때까지 놓지 않는다. 이 동안에는 지우기 앞과 뒤에 한 번씩 표를 통째로 읽는다(#1133).
 
 결과와 로그에는 id, 건수, 고정된 이유와 예외의 형 이름만 싣는다. 로그에는 팩 id도 싣지 않는다. 적용은 `pack_delete` 이벤트를 남긴다. 경계는 `docs/observability-rules.md`에 있다.
 
-시험: `pytest tests/test_pack_delete_command.py -q`.
+시험: `pytest tests/test_pack_delete_command.py tests/test_pack_delete_rows.py -q`.
+
+## 등록부 밖 팩 id의 등록 (#1044)
+
+`opencrab packs register`는 팩 등록부에 행이 없는 팩 id 하나를 로컬 사용자의 비공개 팩으로 등록한다. 단일 SQLite, 다섯 파일과 PostgreSQL에서 같다. 그래프에 그런 id가 있으면 서비스가 시작을 거부하고 그 id를 알린다.
+
+```bash
+opencrab packs register PACK_ID           # 계획. 내용이 있는 저장소를 낸다
+opencrab packs register PACK_ID --apply   # 등록한다
+```
+
+등록 행 하나만 쓰고 내용 행은 바꾸지 않는다. 등록하면 소유자의 읽기와 쓰기에 바로 나온다. 도는 서비스를 다시 시작할 필요는 없다. id는 하나씩 등록한다. 살릴 팩과 지울 찌꺼기가 섞여 있을 수 있기 때문이다.
+
+내용은 그래프의 노드와 엣지, 문서와 원문, 벡터에서 찾는다. 셋 가운데 하나에만 있어도 등록한다. id의 형식은 보지 않는다. 시작 거부 문장에 나온 글자 그대로 준다.
+
+**등록은 내용을 고치지 않는다.** 내용이 온전한지도 판정하지 않는다. 어긋난 행은 `packs audit`(SQLite 배치)으로 보고 `packs repair-rows`(단일 SQLite)로 고친다. 숫자로 저장된 태그나 다른 팩과 겹치는 id처럼 `packs delete`를 막는 상태는 등록해도 남는다. 같은 id의 판본 이력과 적재 기록이 남아 있으면 등록한 팩이 이어받는다. 그래서 남은 기록보다 오래된 빌드의 적재는 거부된다.
+
+계획은 등록부와 내용 행을 쓰지 않는다. 저장소는 다른 명령과 같은 방법으로 열고, 이때 없는 표나 색인이 생길 수 있다. 단일 SQLite의 문서 저장소만 만들지 않고 연다.
+
+| `error` | 뜻 | 할 일 |
+|---|---|---|
+| `registered` | 이미 등록 행이 있다. `status`가 그 상태다 | `creating`이나 `partial`이면 `packs repair-registry`를 본다 |
+| `deletion_pending` | 끝나지 않은 삭제가 이 id를 붙들고 있다 | 아래 "삭제 기록이 남은 id"를 본다 |
+| `no_content` | 이 id의 내용이 없다. 판본 적재 기록만 남은 id도 그렇다 | 새 팩이면 `pack_create`로 만든다. 적재 기록만 남았으면 단일 SQLite에서는 `packs delete --unregistered`로 지운다. PostgreSQL에는 이 기록만 지우는 명령이 없으므로 다른 id로 만든다 |
+| `id_too_long` | id가 등록부의 열(256자)보다 길다 | 등록할 수 없다. 빈 저장소에 짧은 id로 다시 적재한다. 지울 내용이면 단일 SQLite에서는 `packs delete --unregistered`로 지운다 |
+| `store_in_use` | 제한 시간 안에 끝나지 않았다. 대개 다른 프로세스가 `write.lock`을 쥐고 있다 | 그 쓰기가 끝난 뒤 다시 한다 |
+| `store_unavailable` | 저장소를 열거나 읽거나 쓰지 못했다 | `opencrab status`로 상태를 본다 |
+| `local_principal_required` | 로컬 사용자가 없다 | `opencrab init`을 먼저 한다. 단일 SQLite에서는 `opencrab user add NAME --local`이다 |
+| `local_principal_disabled` | 로컬 사용자가 비활성이다 | `opencrab user list`에서 id를 찾아 `opencrab user enable USER_ID`로 켠다 |
+
+거부와 실패는 종료 코드 1이다. 거부는 등록 행과 내용 행을 쓰지 않는다. `store_unavailable`로 끝난 적용은 결과가 확정되지 않았을 수 있다. PostgreSQL이 커밋한 뒤 연결이 끊긴 경우가 그렇다. 계획을 다시 불러 `registered`가 나오면 등록된 것이다. 적용은 확인부터 등록까지 `write.lock`을 놓지 않는다. PostgreSQL이 다른 데이터 디렉터리에 묶여 있으면 적용을 거부한다([8절](#8-한-postgresql의-팩에-쓰는-데이터-디렉터리는-하나다-947)). 아직 어느 디렉터리에도 묶이지 않은 PostgreSQL은 거부된 적용으로도 지금의 디렉터리에 묶인다. 서비스와 같은 `LOCAL_DATA_DIR`로 실행한다.
+
+**삭제 기록이 남은 id.** 등록 행이 없으면 `delete_pack(resume=True)`도 소유자를 확인하지 못해 거부한다. 이 상태를 푸는 명령은 없다. 내용은 지우다 만 것일 수 있다. 삭제를 시작하기 전의 백업이 있으면 그것을 복원한다. 백업이 없고 기록이 저널 파일이면, 남은 내용을 확인하고 그 파일을 다른 곳으로 옮긴 뒤 등록한다. 파일은 `<LOCAL_DATA_DIR>/delete-pack-journals/`에 있고 이름은 팩 id의 SHA-256 앞 32자에 `.json`을 붙인 것이다. 앞 32자는 `printf %s 'PACK_ID' | sha256sum | cut -c1-32`로 구한다. 지울 내용이면 그다음 소유자로 삭제를 처음부터 한다.
+
+등록한 팩에는 앵커 노드가 없을 수 있다. `opencrab packs repair-anchors --pack-id PACK_ID --apply`로 만든다. 등록을 취소하는 명령은 없다. 찌꺼기를 잘못 등록했으면 단일 SQLite에서는 `packs delete`로 지운다. 다른 배치에서는 소유자로 `delete_pack`을 부른다. 이때 다섯 파일과 판본을 설치하지 않은 PostgreSQL에는 등록 행이 남는다.
+
+시험: `pytest tests/test_pack_register_command.py -q`.
+
+## 팩의 제목과 설명 (#1119)
+
+**읽는 순서.** 제목은 등록부, `manifest.json`, 앵커 노드의 순서로 처음 있는 값을 쓴다. 등록부의 제목이 비었거나 팩 id와 같으면 제목이 없는 것으로 본다. 모두 없으면 팩 id를 낸다. 자동 팩 선택, MCP `content_pack_list`, REST `/api/packs`, CLI `packs list`와 `packs show`가 이 순서를 함께 쓴다. 보이는 제목은 `pack_registry.candidate_titles`가 정한다. `packs list`의 표만 60자에서 자른다.
+
+자동 팩 선택과 목록 검색은 제목과 설명으로 점수를 매긴다. 사람이 쓰는 이름이 제목에 없으면 그 이름으로 물어도 팩을 고르지 못한다. 등록부의 제목이 팩 id인 팩은 id의 낱말도 제목의 낱말로 센다. 그래서 매니페스트나 앵커의 제목으로도, id의 낱말 일부로도 찾는다.
+
+**바꾸는 명령.** `opencrab packs set-title`은 등록부 행의 제목과 설명을 바꾼다. 다른 표는 바꾸지 않는다. 단일 SQLite, 다섯 파일과 PostgreSQL에서 같다.
+
+```bash
+opencrab packs set-title PACK_ID --title "새 제목"            # 계획. 지금 값과 새 값을 낸다
+opencrab packs set-title PACK_ID --title "새 제목" --apply    # 바꾼다
+opencrab packs set-title PACK_ID --description "" --apply    # 설명을 지운다
+```
+
+`--title`과 `--description` 가운데 하나는 준다. 주지 않은 값은 그대로 둔다. `updated_at`은 바뀌고 `ingested_at`은 그대로다.
+
+- **앵커 노드(`dataset:PACK_ID`)의 제목은 바꾸지 않는다.** 팩 파일의 앵커를 고쳐 다시 적재하면 바뀐다. 읽는 순서에서 등록부가 앞이므로 목록과 팩 선택은 바로 새 제목을 쓴다. 노드 검색은 앵커의 옛 글을 찾는다.
+- 등록부의 설명을 지우면 매니페스트나 앵커의 설명을 쓴다.
+- 새 제목을 팩 id와 같게 주면 제목이 없는 것과 같다. 매니페스트나 앵커의 제목이 보인다.
+
+| `error` | 뜻 | 할 일 |
+|---|---|---|
+| `pack_not_found` | 로컬 사용자가 소유한 `ready` 팩이 아니다. 없는 팩과 남의 팩의 답이 같다 | id를 확인한다. `creating`이나 `partial`이면 `packs repair-registry`를 본다 |
+| `nothing_to_change`, `empty_title`, `title_too_long` | 바꿀 값이 없거나, 제목이 비었거나, 등록부의 열(512자)보다 길다 | 값을 고친다 |
+
+`store_in_use`, `store_unavailable`과 로컬 사용자 오류의 뜻은 [등록 절](#등록부-밖-팩-id의-등록-1044)과 같다. 거부와 실패는 종료 코드 1이다.
+
+시험: `pytest tests/test_issue1119_pack_title.py -q`.

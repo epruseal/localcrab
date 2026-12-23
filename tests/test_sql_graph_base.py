@@ -26,6 +26,7 @@ from opencrab.common.graph_identity import (
 )
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.stores._sql_graph_base import GRAPH_STORE_SCHEMA, _SqlGraphStoreBase
+from opencrab.stores._sqlite_base import _SqliteConnMixin
 
 
 class _SqliteGraphStoreDouble(_SqlGraphStoreBase):
@@ -34,6 +35,9 @@ class _SqliteGraphStoreDouble(_SqlGraphStoreBase):
     need them; proves the base's hook CONTRACT is sufficient on its own."""
 
     _dialect = SQLITE
+    _private_db = True
+    _own_tx = _SqliteConnMixin._own_tx
+    _abort_tx = _SqliteConnMixin._abort_tx
 
     def __init__(self) -> None:
         self._conn = sqlite3.connect(":memory:")
@@ -316,29 +320,11 @@ def test_list_packs_pack_id_is_always_str():
     assert packs[0]["node_count"] == 2
 
 
-def test_list_packs_sample_title_from_dataset_anchor():
+def test_list_packs_gives_the_id_and_the_count():
     store = _store()
-    store.upsert_node(
-        "Dataset",
-        "dataset:packA",
-        {"pack_id": "packA", "title": "My Pack", "description": "About pack A"},
-    )
+    store.upsert_node("Dataset", "dataset:packA", {"pack_id": "packA", "title": "My Pack"})
     store.upsert_node("Item", "i1", {"pack_id": "packA"})
-    packs = store.list_packs()
-    assert packs[0] == {
-        "pack_id": "packA",
-        "node_count": 2,
-        "sample_title": "My Pack",
-        # description은 anchor에만 있고 노드 단위 폴백이 없다.
-        "sample_description": "About pack A",
-    }
-
-
-def test_list_packs_sample_description_empty_without_anchor():
-    store = _store()
-    store.upsert_node("Item", "i1", {"pack_id": "packB", "description": "노드 설명"})
-    packs = store.list_packs()
-    assert packs[0]["sample_description"] == ""
+    assert store.list_packs() == [{"pack_id": "packA", "node_count": 2}]
 
 
 def test_list_packs_min_nodes_filter():

@@ -30,6 +30,7 @@ from click.testing import CliRunner
 
 from opencrab.cli import main
 from tests import _issue516_flow as _flow
+from tests._data_folder import add_empty_content_files
 
 # ---------------------------------------------------------------------------
 # Shared fixtures
@@ -40,6 +41,7 @@ from tests import _issue516_flow as _flow
 def cli_env(tmp_path, monkeypatch):
     """LOCAL_DATA_DIR/STORAGE_MODE fixed to an isolated tmp dir; settings cache
     cleared before/after so other test modules' env leakage can't bleed in."""
+    add_empty_content_files(tmp_path)
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("STORAGE_MODE", "sqlite")
     from opencrab.config import get_settings
@@ -80,8 +82,11 @@ def mock_vector_store(tmp_path):
     function, so patching the factory module attribute here is picked up by
     the next ``from opencrab.stores.factory import make_vector_store``."""
     store = build_vector_store("sqlite-vec", tmp_path, dim=32)
+    # 명령은 끝날 때 저장소를 닫는다(#985). 시험이 명령 뒤에 이 저장소를 읽으므로 끝에서 닫는다.
+    close, store.close = store.close, lambda: None
     with patch("opencrab.stores.factory.make_vector_store", return_value=store):
         yield store
+    close()
 
 
 def _parse_leading_json(output: str) -> dict:
@@ -940,7 +945,8 @@ class TestManifest:
         result = runner.invoke(main, ["manifest", "--json-output"])
         assert result.exit_code == 0
         grammar = json.loads(result.output)
-        assert {"spaces", "meta_edges", "impact_categories", "rebac"} <= grammar.keys()
+        assert {"spaces", "meta_edges", "impact_categories"} <= grammar.keys()
+        assert "rebac" not in grammar
 
 
 # ---------------------------------------------------------------------------
@@ -993,10 +999,11 @@ class TestPacksListShow:
         assert info["title"] == "Demo Pack"
 
     # --- Edge ---
-    def test_list_empty_registry_reports_none_found(self, bootstrapped, cli_env, runner):
+    def test_list_shows_the_default_pack_without_a_manifest(self, bootstrapped, cli_env, runner):
+        """#1057: 매니페스트가 하나도 없어도 등록부의 팩은 나온다."""
         result = runner.invoke(main, ["packs", "list"])
         assert result.exit_code == 0
-        assert "No packs under" in result.output
+        assert ": is_owner=true created_at=" in result.output
 
     # --- Error ---
     def test_show_unknown_pack_id_exits_nonzero(self, bootstrapped, cli_env, runner):
@@ -1069,6 +1076,7 @@ class TestPacksBackfillPackId:
 
     # --- Error ---
     def test_missing_graph_db_exits_nonzero(self, cli_env, runner):
+        (cli_env / "graph.db").unlink()
         result = runner.invoke(main, ["packs", "backfill-pack-id"])
         assert result.exit_code != 0
         assert "not found" in result.output
@@ -1652,7 +1660,7 @@ class TestPackCommandWiring:
             "scope": frozenset({default_pack_id})}
 
     def test_export_neo4j_pack_defaults(self, bootstrapped, cli_env, runner):
-        """기본값이 조용히 바뀌면 운영 산출물의 크기 상한이 달라진다."""
+        """기본은 상한 없음이다(#1008). 조용히 상한이 생기면 산출물에서 행이 빠진다."""
         with patch("opencrab.pack.export_neo4j_opencrab_ingest") as fake:
             fake.return_value = {}
             result = runner.invoke(
@@ -1665,7 +1673,7 @@ class TestPackCommandWiring:
 
         default_pack_id = ensure_default_pack(make_sql_store(get_settings()), bootstrapped)
         assert fake.call_args.kwargs == {
-            "pack_id": None, "node_limit": 500_000, "edge_limit": 1_000_000,
+            "pack_id": None, "node_limit": None, "edge_limit": None,
             "scope": frozenset({default_pack_id})}
 
     def test_assemble_pack_v1_passes_options_through(self, cli_env, runner):

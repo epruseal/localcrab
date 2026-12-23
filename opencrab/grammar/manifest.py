@@ -2,8 +2,8 @@
 MetaOntology OS — canonical grammar manifest.
 
 This module is the single source of truth for all space definitions,
-meta-edge relationship grammar, impact categories, active metadata layers,
-and ReBAC configuration.
+meta-edge relationship grammar, impact categories, and active metadata
+layers.
 """
 
 from typing import Any
@@ -12,7 +12,7 @@ from typing import Any
 # Grammar versioning
 # ---------------------------------------------------------------------------
 
-GRAMMAR_VERSION = "1.1.0"
+GRAMMAR_VERSION = "1.4.0"
 
 # ---------------------------------------------------------------------------
 # Spaces
@@ -129,7 +129,7 @@ META_EDGES: list[dict[str, Any]] = [
     {
         "from_space": "lever",
         "to_space": "outcome",
-        "relations": ["raises", "lowers", "stabilizes", "optimizes"],
+        "relations": ["raises", "lowers", "stabilizes", "optimizes", "affects"],
         "description": "Levers directly control outcome values.",
     },
     {
@@ -313,6 +313,30 @@ META_EDGES: list[dict[str, Any]] = [
         "relations": ["cites"],
         "description": "Resources cite other resources (e.g. a law cites its implementing text).",
     },
+    {
+        "from_space": "evidence",
+        "to_space": "resource",
+        "relations": ["cites"],
+        "description": "Evidence points to a resource by a link or an attachment.",
+    },
+    {
+        "from_space": "evidence",
+        "to_space": "subject",
+        "relations": ["mentions"],
+        "description": "Evidence names a subject.",
+    },
+    {
+        "from_space": "claim",
+        "to_space": "concept",
+        "relations": ["describes"],
+        "description": "Claims are about concepts.",
+    },
+    {
+        "from_space": "community",
+        "to_space": "resource",
+        "relations": ["clusters", "summarizes"],
+        "description": "Communities group and summarize resources.",
+    },
 ]
 
 # ---------------------------------------------------------------------------
@@ -371,30 +395,6 @@ ACTIVE_METADATA_LAYERS: dict[str, list[str]] = {
 }
 
 # ---------------------------------------------------------------------------
-# ReBAC Configuration
-# Relationship-Based Access Control object types and permissions.
-# ---------------------------------------------------------------------------
-
-REBAC_OBJECT_TYPES: list[str] = [
-    "user",
-    "team",
-    "org",
-    "project",
-    "document",
-    "lever",
-    "tool",
-]
-
-REBAC_PERMISSIONS: list[str] = [
-    "view",
-    "edit",
-    "execute",
-    "simulate",
-    "approve",
-    "admin",
-]
-
-# ---------------------------------------------------------------------------
 # Convenience helpers
 # ---------------------------------------------------------------------------
 
@@ -415,9 +415,24 @@ def all_relations() -> list[str]:
     return sorted(relations)
 
 
-def space_for_node_type(node_type: str) -> str | None:
-    """Return the space_id that owns a given node_type, or None."""
-    for space_id, spec in SPACES.items():
-        if node_type in spec["node_types"]:
-            return space_id
-    return None
+# Each type of the grammar belongs to one space.
+NODE_TYPE_SPACE: dict[str, str] = {
+    node_type: space_id for space_id, spec in SPACES.items() for node_type in spec["node_types"]
+}
+
+
+def space_for_node_type(node_type: object) -> str | None:
+    """Return the space of a node type of the grammar or of an installed schema pack, or None."""
+    if not isinstance(node_type, str):
+        return None
+    if node_type in NODE_TYPE_SPACE:
+        return NODE_TYPE_SPACE[node_type]
+    from opencrab.schemas.loader import installed_schema
+
+    schema = installed_schema(node_type)
+    return schema["space"] if schema else None
+
+
+def node_space(stored: object, node_type: str) -> str | None:
+    """The space of a node: the stored space, or the space of its type when none is stored."""
+    return stored if isinstance(stored, str) and stored else space_for_node_type(node_type)

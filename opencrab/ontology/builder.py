@@ -16,6 +16,9 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from opencrab.common.graph_identity import (
@@ -25,14 +28,19 @@ from opencrab.common.graph_identity import (
     GraphSchemaMigrationRequired,
     GraphWriteUnavailable,
     NodeIdentityConflict,
+    canonical_edge_digest,
+    normalize_edge_properties,
     prepare_node,
 )
 from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.common.timefmt import now_iso
-from opencrab.grammar.validator import validate_edge, validate_node, validate_node_properties
+from opencrab.grammar import causal
+from opencrab.grammar.manifest import node_space
+from opencrab.grammar.validator import validate_edge, validate_node
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text, type_or_action
-from opencrab.pack.ownership import record_pack_write
+from opencrab.ontology import claim_status
+from opencrab.pack.ownership import in_open_unit, record_pack_write
 from opencrab.pack.write_gate import (
     EDGE_STAMPED,
     NODE_STAMPED,
@@ -40,9 +48,11 @@ from opencrab.pack.write_gate import (
     authorize_create_load,
     authorize_fork_copy,
     edge_identity_conflict,
+    edge_space_mismatch,
     identity_rejection,
     node_identity_conflict,
-    resolved_endpoint_pack_conflict,
+    relation_limit_warnings,
+    resolved_endpoint,
     stamp,
 )
 from opencrab.stores._graph_protocol import GraphStoreExtended
@@ -55,7 +65,7 @@ from opencrab.stores._single_file import (
     refused_field,
 )
 from opencrab.stores.sql_store import SQLStore, shared_write_unit
-from opencrab.versions.owned import reject_reserved
+from opencrab.versions.owned import is_reserved, reject_reserved
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +76,14 @@ logger = logging.getLogger(__name__)
 # confirms the graph through its own re-probe (pack_create's anchor path).
 SKIPPED_GRAPH_WRITE_FAILED = "skipped (graph write failed)"
 GRAPH_STATE_UNKNOWN = "error: graph state unknown"
+# 감사 행은 그래프가 이번에 저장한 쓰기에만 남긴다(#946, #1078). 남기지 않은 까닭이다.
+AUDIT_GRAPH_UNCONFIRMED = "skipped (graph write not confirmed)"
+AUDIT_EDGE_UNCHANGED = "skipped (edge unchanged)"
+AUDIT_MISSING_NODE = "skipped (missing node)"
+# The pack loader records the load, not each row (#1197).
+AUDIT_PACK_LOAD = "skipped (pack load)"
+# 같은 팩의 원문이 그 id의 벡터 칸을 쓴다(#529, #1165). 노드의 글로 바꾸지 않는다.
+VECTOR_OF_SOURCE = "skipped (the source with this id owns the vector)"
 
 
 def _safe_store_status(exc: Exception) -> str:
@@ -83,6 +101,40 @@ def _safe_store_status(exc: Exception) -> str:
     ``OperatorActionError``는 이 저장소가 쓴 고정 문장이므로 형 이름 뒤에 싣는다(#947).
     """
     return f"error: {type_or_action(exc)}"
+
+
+def vector_hold(docs: Any, node_id: str, pack_id: str) -> str | None:
+    """이 노드의 벡터를 쓰지 않을 까닭. 영수증의 ``vector``에 적는 상태이고, 써도 되면 ``None``이다(#1165).
+
+    같은 팩의 원문이 그 id를 쓰면 칸은 원문의 것이다. 원문을 읽지 못하면 원문이 있는지 모르므로 쓰지 않고
+    실패로 적는다. 그래프와 문서의 쓰기는 막지 않는다. 문서 저장소가 없는 구성에는 원문도 없다.
+    """
+    from opencrab.pack.ownership import same_pack_source
+
+    if docs is None:
+        return None
+    try:
+        return VECTOR_OF_SOURCE if same_pack_source(docs, node_id, pack_id) else None
+    except Exception as exc:  # noqa: BLE001 -- 원문이 없다고 볼 수 없다.
+        logger.warning("node vector not written, source read failed: %s", type_or_action(exc))
+        return _safe_store_status(exc)
+
+
+def node_vector_metadata(space: str, node_id: str, pack_id: str) -> dict[str, Any]:
+    """노드 벡터의 메타데이터. ``space``는 공간으로 거르는 질의가 읽는다(#51)."""
+    return {"pack_id": pack_id, "source": pack_id, "node_id": node_id, "space": space}
+
+
+def _stamped_edge_properties(
+    properties: dict[str, Any] | None, *, principal: Any, pack_id: str, origin: str
+) -> dict[str, Any]:
+    """``add_edge``가 그래프에 넘기는 속성. ``unchanged_edges``도 같은 값으로 견준다."""
+    props = stamp(
+        properties, principal=principal, pack_id=pack_id, keys=EDGE_STAMPED,
+        origin=origin,
+    )
+    canonicalize_pack_alias(props)          # #171 — see add_node
+    return props
 
 
 def validate_node_input(
@@ -121,31 +173,44 @@ def validate_node_input(
     # caller-controlled on the REST /api/nodes and MCP ontology_add_node
     # paths, so no store may see a value the whitelist did not accept.
     # Validation is pure and cheap; it belongs in front.
-    result = validate_node(space, node_type)
-    result.raise_node_grammar_error()
-
-    # Schema property validation (raises ValueError on failure)
-    prop_result = validate_node_properties(node_type, props)
-    prop_result.raise_node_grammar_error()
+    validate_node(space, node_type, props).raise_node_grammar_error()
     return props
 
 
-def node_write_conflicts(
+def node_write_conflict(
     graph: Any, node_type: str, node_id: str, props: dict[str, Any], space: str
-) -> bool:
-    """그래프가 이 노드를 신원 충돌로 거부할지 임베딩하기 전에 읽어 본다(#331).
+) -> NodeIdentityConflict | None:
+    """그래프가 이 노드를 신원 충돌로 거부하면 그 예외다. 임베딩하기 전에 읽어 본다(#331).
 
-    읽기로 판정할 수 없으면 거짓이다. 판정은 그래프 쓰기가 다시 한다.
+    읽기로 판정할 수 없으면 ``None``이다. 판정은 그래프 쓰기가 다시 한다.
     """
     if graph is None or not graph.available:
-        return False
+        return None
     try:
         # 쓰기를 받지 않는 그래프는 그 이유를 먼저 알린다. 그 오류는 그래프 쓰기가 낸다.
-        graph._require_write_available()
-        stored = graph.get_node_digest(node_id)
-        return isinstance(stored, str) and stored != prepare_node(node_type, node_id, props, space)[3]
+        found = graph.node_write_conflict(node_type, node_id, props, space)
     except Exception:  # noqa: BLE001 -- 그래프 쓰기가 같은 오류를 정해진 자리에서 낸다.
-        return False
+        return None
+    return found if isinstance(found, NodeIdentityConflict) else None
+
+
+@dataclass(frozen=True)
+class ClaimStatusChange:
+    """A checked change of the status of one stored claim (#1090)."""
+
+    node_id: str
+    before: str
+    after: str
+    space: str
+    pack_id: str
+    properties: dict[str, Any]
+    digest: str
+
+    def text(self) -> str:
+        """The text that the write embeds."""
+        from opencrab.ontology.bm25 import _node_text
+
+        return _node_text({"node_id": self.node_id, "node_type": claim_status.CLAIM, "properties": self.properties})
 
 
 class OntologyBuilder:
@@ -194,9 +259,17 @@ class OntologyBuilder:
         _precomputed_vector: Any = None,
         _expected_pack_incarnation: str | None = None,
         _loader_write: bool = False,
+        _row_audit: bool = True,
+        _audit_details: dict[str, Any] | None = None,
+        _vector_hold: str | None = None,
     ) -> dict[str, Any]:
         """
-        Add or update a node in all stores.
+        Add a node in all stores.
+
+        The same content again is a success and completes a store that an earlier call
+        missed. A stored node with other content is refused with ``NodeIdentityConflict``
+        and does not change (#1170). The pack loader replaces one with
+        ``_expected_current_digest``.
 
         ``origin="server"`` is for replaying data this server previously wrote
         -- the pack loader restoring its own dump. A dump can carry an
@@ -256,6 +329,14 @@ class OntologyBuilder:
         ``write_gate.authorize_create_load``. The only intended caller is
         ``_ingest_into_pack`` in ``opencrab/mcp/tools/pack.py``.
 
+        When a source of the same pack has this id, the vector of the id is
+        the vector of the source (#529). Then the graph, the document and the
+        registry are written, and ``stores["vector"]`` is
+        ``VECTOR_OF_SOURCE``. This is not a failure. When the source cannot be
+        read, the vector is not written and its status is an error (#1165).
+        ``_vector_hold`` is for a caller that made this check: the status to
+        report, or ``""`` when the vector can be written.
+
         ``write_vector`` (design v7 §4-C-3), default True, is not a gate
         opt-in: when False the vector leg is skipped entirely and the receipt
         records ``"skipped (raw copy)"`` under ``stores["vector"]`` instead
@@ -270,9 +351,10 @@ class OntologyBuilder:
         builder asks the graph whether it holds exactly this write
         (``get_node_digest`` against the ``prepare_node`` digest):
 
-        - held (the commit landed, then the call raised): the doc, audit,
-          registry and vector legs run as usual; ``stores["graph"]`` keeps
-          its "error: ..." status.
+        - held (the commit landed, then the call raised): the doc, registry
+          and vector legs run as usual; ``stores["graph"]`` keeps its
+          "error: ..." status. The audit leg reads ``AUDIT_GRAPH_UNCONFIRMED``
+          and writes no row (#946).
         - not held: those four legs read ``SKIPPED_GRAPH_WRITE_FAILED`` and
           nothing else is written.
         - unknown (the read raised, or the store has no digest read): those
@@ -401,6 +483,10 @@ class OntologyBuilder:
             properties, space=space, node_type=node_type,
             principal=principal, pack_id=pack_id, origin=origin,
         )
+        # The identity rule decides for a node that this pack has: the same claim again succeeds (#1090).
+        # A node of another pack gets the answer of an absent one.
+        if origin == "client" and claim_status.is_promoted(node_type, props) and not self._pack_has_node(node_id, pack_id):
+            claim_status.refuse_new_promoted(node_type, props)
 
         # Identity slot guard (#146, promoted to the gate in #148). Node
         # identity is not qualified by pack on any backend, so writing an id
@@ -415,13 +501,17 @@ class OntologyBuilder:
             raise identity_rejection("node", node_id, reason)
 
         embeds = write_vector and not _atomic_inner and self._vec is not None and self._vec.available
-        if embeds and _expected_current_digest is None and node_write_conflicts(
-            self._graph, node_type, node_id, props, space
+        if embeds and _expected_current_digest is None and (
+            conflict := node_write_conflict(self._graph, node_type, node_id, props, space)
         ):
-            raise NodeIdentityConflict(f"node identity conflict: {node_id}")
+            raise conflict
         from opencrab.ontology.bm25 import _node_text
 
         text = _node_text({"node_id": node_id, "node_type": node_type, "properties": props})
+        if _vector_hold is None and embeds and text.strip():
+            _vector_hold = vector_hold(self._docs, node_id, pack_id)
+        if _vector_hold:
+            write_vector = embeds = False
 
         required = [self._graph, self._docs, self._sql]
         if self._vec is not None:
@@ -471,12 +561,12 @@ class OntologyBuilder:
                     output = self.add_node(
                         space, node_type, node_id, properties, pack_id=pack_id, origin=origin,
                         pack_anchor=pack_anchor, fork_copy=fork_copy, create_load=create_load,
-                        write_vector=write_vector,
+                        write_vector=write_vector, _vector_hold=_vector_hold,
                         _allow_ready_anchor=_allow_ready_anchor,
                         _expected_current_digest=_expected_current_digest,
                         _atomic_inner=True, _precomputed_vector=prepared,
                         _expected_pack_incarnation=incarnation,
-                        _loader_write=_loader_write,
+                        _loader_write=_loader_write, _row_audit=_row_audit, _audit_details=_audit_details,
                     )
                     stores = output["stores"]
                     mandatory = ["graph", "docs", "sql"]
@@ -509,9 +599,10 @@ class OntologyBuilder:
         with embedded_first(self._vec if embeds else None, [text]):
             return self._write_node_legs(
                 principal, space, node_type, node_id, props, text, pack_id=pack_id, pack_row=pack_row,
-                pack_anchor=pack_anchor, write_vector=write_vector,
+                pack_anchor=pack_anchor, write_vector=write_vector, _vector_hold=_vector_hold,
                 _expected_current_digest=_expected_current_digest, _atomic_inner=_atomic_inner,
-                _precomputed_vector=_precomputed_vector, _loader_write=_loader_write,
+                _precomputed_vector=_precomputed_vector, _loader_write=_loader_write, _row_audit=_row_audit,
+                _audit_details=_audit_details,
             )
 
     def _write_node_legs(
@@ -527,10 +618,13 @@ class OntologyBuilder:
         pack_row: dict[str, Any],
         pack_anchor: bool,
         write_vector: bool,
+        _vector_hold: str | None,
         _expected_current_digest: str | None,
         _atomic_inner: bool,
         _precomputed_vector: Any,
         _loader_write: bool,
+        _row_audit: bool,
+        _audit_details: dict[str, Any] | None,
     ) -> dict[str, Any]:
         """검사를 마친 노드를 저장소마다 차례로 쓴다. 실패는 영수증에 적는다."""
         receipt_id = f"rcpt_{uuid.uuid4().hex[:12]}"
@@ -651,17 +745,19 @@ class OntologyBuilder:
                 # billed.
                 output["stores"]["docs"] = f"ok (id={doc_id})"
                 try:
-                    self._docs.log_event(
-                        "node_upsert",
-                        subject_id=principal.user_id,
-                        details={"space": space, "node_type": node_type, "node_id": node_id},
-                    )
-                    output["stores"]["audit"] = "ok"
-                except Exception as exc:
-                    if _loader_write:
-                        logger.warning("노드 쓰기 %s/%s/%s reason=audit_write_failed", space, node_type, node_id)
+                    if output["stores"]["graph"] != "ok":
+                        output["stores"]["audit"] = AUDIT_GRAPH_UNCONFIRMED
+                    elif not _row_audit:
+                        output["stores"]["audit"] = AUDIT_PACK_LOAD
                     else:
-                        logger.warning("Audit log write failed for %s: %s", node_id, exc)
+                        self._docs.log_event(
+                            "node_upsert",
+                            subject_id=principal.user_id,
+                            details={"space": space, "node_type": node_type, "node_id": node_id, **(_audit_details or {})},
+                        )
+                        output["stores"]["audit"] = "ok"
+                except Exception as exc:
+                    logger.warning("Audit log write failed for %s: %s", node_id, exc)
                     output["stores"]["audit"] = _safe_store_status(exc)
         else:
             output["stores"]["docs"] = "unavailable"
@@ -682,7 +778,9 @@ class OntologyBuilder:
             output["stores"]["sql"] = "unavailable"
 
         # --- Vector write ---
-        if not write_vector:
+        if _vector_hold:
+            output["stores"]["vector"] = _vector_hold
+        elif not write_vector:
             # design v7 §4-C-3: fork's raw node copy imports the original
             # embedding itself later (no re-embedding, #200) -- this leg
             # must not run for that call. Recorded, not silently skipped,
@@ -693,20 +791,8 @@ class OntologyBuilder:
         elif self._vec is not None and self._vec.available:
             try:
                 if text.strip():
-                    meta = {
-                        "pack_id": str(props.get("pack_id") or ""),
-                        # `pack_id` 단일 소유 키. 종전엔 폐기 별칭 `properties.pack` 을
-                        # 먼저 봤는데, 그 별칭이 stale 이면 벡터 `source` 가 옛 팩 이름으로
-                        # 찍혔다(#159). `pack_id` 없는 행은 빈 문자열이 된다 — 그 행에
-                        # source 를 주던 유일한 근거가 지금 없애는 별칭이었다.
-                        "source": str(props.get("pack_id") or ""),
-                        "node_id": node_id,
-                        # #51 루트 픽스: space where-필터(query.py._build_where)가
-                        # 매치할 키가 벡터 메타데이터에 없어 항상 0건이었다. 신규 벡터부터
-                        # 기록한다 — 백필 전 기존 벡터는 여전히 없으므로 query.py 쪽에서
-                        # 과도기 경고를 노출한다(sqlite_vec_store.py 주석 참조).
-                        "space": space,
-                    }
+                    # `pack_id`가 단일 소유 키다. 폐기한 별칭 `pack`을 보지 않는다(#159).
+                    meta = node_vector_metadata(space, node_id, str(props.get("pack_id") or ""))
                     if _atomic_inner and _precomputed_vector is not None:
                         self._vec.upsert_precomputed([text], [meta], [node_id], _precomputed_vector)
                     else:
@@ -729,6 +815,85 @@ class OntologyBuilder:
             record_pack_write(self._sql, pack_id, ingested=not pack_anchor, row=pack_row)
         logger.info("Node added: %s/%s (%s)", space, node_id, node_type)
         return output
+
+    def claim_status_change(self, node_id: str, status: str) -> ClaimStatusChange:
+        """Read a stored claim and check the change of its status (#1090). It writes nothing.
+
+        ``set_claim_status`` checks the evidence of a promotion, because that check needs the
+        write lock. The digest is read before the properties: when the node changes after
+        that, the write finds another digest and refuses.
+        """
+        from opencrab.auth import current_principal
+        from opencrab.pack.read_scope import read_scope
+
+        claim_status.check_name(status)
+        principal = current_principal()
+        # A node of a pack that the caller cannot read gives the answer of an absent node.
+        row = self._graph.get_node_by_id_scoped(node_id, sorted(read_scope(self._sql, principal)))
+        if row is None:
+            raise claim_status.ClaimNotFoundError("no claim with this node_id")
+        if is_reserved(node_id):
+            raise claim_status.ClaimStatusError("a recorded revision does not change")
+        if row["node_type"] != claim_status.CLAIM:
+            raise claim_status.ClaimStatusError("only a node of the type Claim has this status")
+        authorize(self._sql, principal, str(row.get("pack_id") or ""))
+        digest = self._graph.get_node_digest(node_id)
+        stored = self._graph.get_node(claim_status.CLAIM, node_id)
+        if stored is None or not digest:
+            raise claim_status.ClaimStatusConflictError("the stored claim cannot be read; read it again and retry")
+        pack_id = str(stored.get("pack_id") or "")
+        before = claim_status.status_of(stored)
+        claim_status.check_change(before, status)
+        space = stored.get("space") or "claim"
+        # The graph adds the id and the space to the properties. The document has them only when the writer gave them.
+        row = self._docs.get_node_doc(space, node_id) or {}
+        given = row.get("properties") or {}
+        properties = {key: value for key, value in stored.items() if key not in ("id", "space") or key in given}
+        if before != status:
+            properties["status"] = status
+        return ClaimStatusChange(
+            node_id=node_id, before=before, after=status, space=space, pack_id=pack_id,
+            properties=properties, digest=digest,
+        )
+
+    def set_claim_status(self, node_id: str, status: str) -> dict[str, Any]:
+        """Change the status of a stored claim, and nothing else of it (#1090).
+
+        Call it with the write lock held. The same status again writes the documents and the
+        vector again, so a request that some store refused can be sent again. Returns the
+        receipt of ``add_node`` with ``previous_status``, ``status`` and notes for the caller.
+        Raises ``ClaimStatusError`` when a rule refuses the change, and ``NodeIdentityConflict``
+        when the claim changed after it was read. Then nothing was written.
+        """
+        change = self.claim_status_change(node_id, status)
+        if change.before != change.after and change.after == claim_status.PROMOTED:
+            claim_status.check_evidence(self._graph, node_id, change.pack_id)
+        receipt = self.add_node(
+            change.space, claim_status.CLAIM, node_id, change.properties, pack_id=change.pack_id, origin="server",
+            _expected_current_digest=change.digest,
+            _audit_details={"status_from": change.before, "status_to": change.after},
+        )
+        stores = receipt["stores"]
+        landed = not graph_write_failed(stores)
+        # An unavailable store keeps the old status too, so it counts here.
+        missed = store_write_failures(stores) or not store_write_succeeded(stores, "docs") or (
+            stores.get("vector") != VECTOR_OF_SOURCE and not store_write_succeeded(stores, "vector"))
+        return {
+            "node_id": node_id, "pack_id": change.pack_id, "previous_status": change.before,
+            "status": change.after if landed else change.before,
+            "receipt_id": receipt["receipt_id"], "receipt_ts": receipt["receipt_ts"], "stores": stores,
+            **({"refused": receipt["refused"]} if "refused" in receipt else {}),
+            **({"partial": True, "retry": claim_status.SEND_AGAIN} if landed and missed else {}),
+            "note": claim_status.FILE_WINS,
+        }
+
+    def _pack_has_node(self, node_id: str, pack_id: str) -> bool:
+        """Does the graph have a node with this id in this pack? An unreadable graph gives False."""
+        try:
+            return self._graph.get_node_by_id_scoped(node_id, [pack_id]) is not None
+        except Exception as exc:  # noqa: BLE001 -- the write is refused, so nothing is lost
+            logger.warning("graph node read failed for %s: %s", node_id, type_or_action(exc))
+            return False
 
     def _graph_holds_node(
         self, node_type: str, node_id: str, props: dict[str, Any], space: str, *, _safe_log: bool = False
@@ -786,6 +951,7 @@ class OntologyBuilder:
         replace_own: bool = False,
         _atomic_inner: bool = False,
         _loader_write: bool = False,
+        _row_audit: bool = True,
         _expected_pack_incarnation: str | None = None,
     ) -> dict[str, Any]:
         """
@@ -846,9 +1012,13 @@ class OntologyBuilder:
         Raises
         ------
         ValueError
-            If the edge relation is invalid for the given spaces, or
+            If the edge relation is invalid for the given spaces, a given space
+            is not the space of the stored node (``EdgeSpaceMismatchError``), or
             ``replace_own`` is combined with ``origin="client"`` or
-            ``fork_copy``.
+            ``fork_copy``. Also when a client edge exceeds a maximum that the
+            type schema of an endpoint declares with ``severity: reject``
+            (``RelationLimitError``). With ``warn`` the edge is stored and the
+            result has ``warnings``.
         """
         edge_result = validate_edge(from_space, to_space, relation)
         edge_result.raise_if_invalid()
@@ -871,11 +1041,7 @@ class OntologyBuilder:
             pack_row = authorize_create_load(self._sql, principal, pack_id)
         else:
             pack_row = authorize(self._sql, principal, pack_id)
-        props = stamp(
-            properties, principal=principal, pack_id=pack_id, keys=EDGE_STAMPED,
-            origin=origin,
-        )
-        canonicalize_pack_alias(props)          # #171 — see add_node
+        props = _stamped_edge_properties(properties, principal=principal, pack_id=pack_id, origin=origin)
         required = (self._graph, self._docs, self._sql)
         pg_uow = common_pg_uow(*required)
         if not _atomic_inner and (pg_uow is not None or is_single_file(*required)):
@@ -885,18 +1051,12 @@ class OntologyBuilder:
                 incarnation = shared.pack_incarnation(pack_id)
             output = None
             try:
-                manager = pg_uow.unit_of_work() if pg_uow is not None else shared_write_unit(self._sql, safe_log=_loader_write)
-                with manager:
-                    if pg_uow is not None:
-                        pg_uow.lock_pack(pack_id, graph=self._graph)
-                    if incarnation is not None:
-                        shared.validate_pack_writes({pack_id: incarnation})
-                        shared._uow.requested_pack = pack_id
+                with self._edge_write_unit(pack_id, incarnation, safe_log=_loader_write):
                     output = self.add_edge(
                         from_space, from_id, relation, to_space, to_id, properties,
                         pack_id=pack_id, origin=origin, fork_copy=fork_copy,
                         create_load=create_load, replace_own=replace_own, _atomic_inner=True,
-                        _loader_write=_loader_write,
+                        _loader_write=_loader_write, _row_audit=_row_audit,
                     )
                     if not all(store_write_succeeded(output["stores"], key) for key in ("graph", "sql")):
                         (pg_uow if pg_uow is not None else shared).mark_rollback_only()
@@ -921,6 +1081,8 @@ class OntologyBuilder:
                         output["stores"][key] = "error: rolled back"
                 if output["stores"].get("docs") == "audited":
                     output["stores"]["docs"] = "error: rolled back"
+            if not store_write_succeeded(output["stores"], "graph"):
+                output.pop("warnings", None)
             return output
         receipt_id = f"rcpt_{uuid.uuid4().hex[:12]}"
         receipt_ts = now_iso()
@@ -1035,13 +1197,22 @@ class OntologyBuilder:
         # Check the RESOLVED typed rows, not a guessed type-agnostic result.
         # Global node identity makes each resolved id the only valid endpoint
         # in a qualified graph target.
+        #
+        # #1103: the grammar check above used the spaces that the caller declared.
+        # The same rows give the real spaces. Both owners are checked first, so the
+        # refusal never tells the space of a node of another pack.
         if not missing:
+            spaces: list[str | None] = []
+            owners = []
             for endpoint_type, endpoint_id in ((from_type, from_id), (to_type, to_id)):
-                reason = resolved_endpoint_pack_conflict(
-                    self._graph, endpoint_type, endpoint_id, pack_id
-                )
+                reason, row = resolved_endpoint(self._graph, endpoint_type, endpoint_id, pack_id)
                 if reason:
-                    raise identity_rejection("edge", endpoint_id, reason)
+                    raise identity_rejection("endpoint", endpoint_id, reason)
+                spaces.append(node_space((row or {}).get("space"), endpoint_type))
+                owners.append((row or {}).get("pack_id"))
+            mismatch = edge_space_mismatch((from_space, to_space), (from_id, to_id), (spaces[0], spaces[1]))
+            if mismatch:
+                raise mismatch
 
         # The edge's own slot, keyed by the backend's upsert conflict key --
         # which is (from_type, from_id, relation, to_type, to_id), the REAL
@@ -1057,6 +1228,17 @@ class OntologyBuilder:
             )
             if reason:
                 raise identity_rejection("edge", from_id, reason)
+
+        # #1093: the maximum of the type schemas. The loader and the fork write with
+        # origin "server" and are not checked: an incremental load writes the new edge
+        # before it removes the old one, so a refusal here would lose both.
+        warnings: list[str] = []
+        if not missing and origin == "client" and owners == [pack_id, pack_id]:
+            warnings = relation_limit_warnings(
+                self._graph, (from_id, relation, to_id), (from_type, to_type), (spaces[0], spaces[1]), pack_id)
+        # #1091: a causal edge should tell its basis. A fork copies the edge of another writer.
+        if origin == "client" and not fork_copy and (lacking := causal.missing(from_space, relation, to_space, props)):
+            warnings.append(causal.warning(from_space, relation, to_space, lacking))
 
         # --- Graph write ---
         edge_changed = True
@@ -1151,7 +1333,20 @@ class OntologyBuilder:
             output["stores"]["sql"] = "unavailable"
 
         # --- Audit log write ---
-        if self._docs.available:
+        # Only an edge that this call stored gets a row (#946, #1078). A graph store
+        # that does not report the operation counts as "stored".
+        audit_skip: str | None = None
+        if missing:
+            audit_skip = AUDIT_MISSING_NODE
+        elif output["stores"]["graph"] != "ok":
+            audit_skip = AUDIT_GRAPH_UNCONFIRMED
+        elif not edge_changed:
+            audit_skip = AUDIT_EDGE_UNCHANGED
+        elif not _row_audit:
+            audit_skip = AUDIT_PACK_LOAD
+        if self._docs.available and audit_skip is not None:
+            output["stores"]["docs"] = audit_skip
+        elif self._docs.available:
             try:
                 self._docs.log_event(
                     "edge_upsert",
@@ -1170,19 +1365,102 @@ class OntologyBuilder:
                 # not a stored copy of the edge.
                 output["stores"]["docs"] = "audited"
             except Exception as exc:
-                if _loader_write:
-                    logger.warning("엣지 쓰기 %s/%s-%s->%s/%s reason=audit_write_failed", from_space, from_id, relation, to_space, to_id)
-                else:
-                    logger.warning("Audit log write failed: %s", exc)
+                logger.warning("Audit log write failed: %s", exc)
                 output["stores"]["docs"] = _safe_store_status(exc)
         else:
             output["stores"]["docs"] = "unavailable"
 
-        # The loader sends every edge again. An edge that the graph already held is not a change (#504).
+        if warnings and output["stores"]["graph"] == "ok":
+            output["warnings"] = warnings
+        # An edge that the graph already held is not a change (#504).
         if edge_changed and store_write_succeeded(output["stores"], "graph"):
             record_pack_write(self._sql, pack_id, ingested=True, row=pack_row)
         logger.info("Edge added: %s/%s -[%s]-> %s/%s", from_space, from_id, relation, to_space, to_id)
         return output
+
+    @contextmanager
+    def _edge_write_unit(self, pack_id: str, incarnation: str | None, *, safe_log: bool) -> Iterator[None]:
+        """엣지를 쓰는 단위를 열고 팩을 잠그거나 세대와 삭제 예약을 확인한다. 저장소마다 파일이 다르면 열 것이 없다."""
+        required = (self._graph, self._docs, self._sql)
+        pg_uow = common_pg_uow(*required)
+        if pg_uow is not None:
+            with pg_uow.unit_of_work():
+                pg_uow.lock_pack(pack_id, graph=self._graph)
+                yield
+        elif is_single_file(*required):
+            shared = self._sql.shared_file
+            with shared_write_unit(self._sql, safe_log=safe_log):
+                if incarnation is not None:
+                    shared.validate_pack_writes({pack_id: incarnation})
+                    shared._uow.requested_pack = pack_id
+                yield
+        else:
+            yield
+
+    def unchanged_edges(
+        self,
+        edges: Sequence[tuple[str, str, str, str, str, dict[str, Any]]],
+        *,
+        pack_id: str,
+        _expected_pack_incarnation: str | None = None,
+    ) -> list[bool]:
+        """``add_edge(origin="server")``가 "같은 엣지가 이미 있다"로 끝낼 엣지를 묶음 하나로 찾는다(#1078).
+
+        ``edges``는 ``(from_space, from_id, relation, to_space, to_id, properties)``이고, 답은 같은 순서다. 쓰지
+        않는다. ``add_edge``가 여는 단위 안에서 읽으므로, 다시 만들어졌거나 지워지는 중인 팩과 쓸 수 없는
+        그래프는 여기서도 걸린다. 참은 ``add_edge``의 검사를 모두 통과한 엣지뿐이다. 확인하지 못하면 거짓이고
+        호출자가 ``add_edge``로 보낸다. 답은 읽은 때의 것이다. 같은 묶음에서 먼저 보낸 엣지의 뒤 행은 호출자가
+        가린다. 등록부는 보지 않는다. 단일 SQLite의 세대와 삭제 예약은 ``_expected_pack_incarnation``을 줄 때만 견준다.
+
+        단위를 열지 못하거나 읽기가 실패하면 모두 거짓이다. 호출자가 연 단위 안이면 예외로 끝난다. 그 단위는
+        이미 커밋할 수 없다.
+        """
+        from opencrab.auth import current_principal
+
+        unsure = [False] * len(edges)
+        read = getattr(self._graph, "get_edges_with_endpoints", None)
+        # 문법에 없는 관계는 읽지 않는다. 드라이버가 받지 못하는 글자가 들어 있을 수 있다.
+        keys = [None if is_reserved(from_id) or not validate_edge(from_space, to_space, relation)
+                else (from_id, relation, to_id) for from_space, from_id, relation, to_space, to_id, _props in edges]
+        if not any(keys) or not callable(read):
+            return unsure
+        principal = current_principal()
+        joined = in_open_unit(self._sql)
+        try:
+            with self._edge_write_unit(pack_id, _expected_pack_incarnation, safe_log=True):
+                authorize(self._sql, principal, pack_id)
+                stored, nodes = read(key for key in keys if key is not None)
+        except Exception as exc:  # noqa: BLE001 -- add_edge가 행마다 같은 오류를 정해진 자리에서 낸다.
+            if joined:
+                raise
+            logger.warning("엣지 묶음 확인 실패 reason=unchanged_edges_unread error_type=%s", type(exc).__name__)
+            return unsure
+
+        def unchanged(key, declared, properties) -> bool:
+            if key not in stored:
+                return False
+            (from_id, relation, to_id), held = key, stored[key]
+            ends = nodes.get(from_id), nodes.get(to_id)
+            if None in ends:
+                return False
+            for space, (node_type, props) in zip(declared, ends, strict=True):
+                if node_space(props.get("space"), node_type) not in (None, space):
+                    return False
+                if props.get("property_decode_error") or (props.get("pack_id") or pack_id) != pack_id:
+                    return False
+            try:
+                given = normalize_edge_properties(
+                    from_id, relation, to_id,
+                    _stamped_edge_properties(properties, principal=principal, pack_id=pack_id, origin="server"),
+                    reject_reserved_marker=True)
+                kept = normalize_edge_properties(from_id, relation, to_id, held[2])
+                # 지문에 유형과 소유 팩이 들어 있다. 같으면 그 둘도 같다.
+                return (canonical_edge_digest(from_id, relation, to_id, ends[0][0], ends[1][0], given)
+                        == canonical_edge_digest(from_id, relation, to_id, held[0], held[1], kept))
+            except (TypeError, ValueError):
+                return False
+
+        return [unchanged(key, (edge[0], edge[3]), edge[5]) for key, edge in zip(keys, edges, strict=True)]
 
 
 # ---------------------------------------------------------------------------
@@ -1352,7 +1630,7 @@ def graph_write_failed(stores: dict[str, Any]) -> bool:
 # "errors" entry. The text says "did not confirm": after a commit-then-raise
 # (#495) the row can exist. It never quotes a store status or an exception.
 GRAPH_WRITE_NOT_CONFIRMED = (
-    "the graph store did not confirm this write; see stores.graph for its status"
+    "the graph store did not confirm this write; see stores for the status of each store"
 )
 
 

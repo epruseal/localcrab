@@ -34,17 +34,13 @@ def tmp_schema_env(tmp_path, monkeypatch):
     types_dir = tmp_path / "types"
     types_dir.mkdir()
     monkeypatch.setattr(schema_loader, "SCHEMAS_DIR", types_dir)
-    schema_loader.load_type_schema.cache_clear()
     yield types_dir
-    schema_loader.load_type_schema.cache_clear()
 
 
 @pytest.fixture
 def real_schema_env():
-    """The repository's own schemas/types/*.yaml, with a clean cache."""
-    schema_loader.load_type_schema.cache_clear()
-    yield schema_loader.SCHEMAS_DIR
-    schema_loader.load_type_schema.cache_clear()
+    """The repository's own schemas/types/*.yaml."""
+    return schema_loader.SCHEMAS_DIR
 
 
 def _write(types_dir, node_type: str, properties: dict) -> None:
@@ -222,16 +218,12 @@ def tmp_pack_env(tmp_path, monkeypatch):
     }
     (packs_dir / "testpack.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
     monkeypatch.setattr(pack_registry, "_PACKS_DIR", packs_dir)
-    monkeypatch.setattr(pack_registry, "_TYPES_DIR", types_dir)
-    monkeypatch.setattr(schema_loader, "SCHEMAS_DIR", types_dir)
-    schema_loader.load_type_schema.cache_clear()
+    monkeypatch.setattr(schema_loader, "installed_dir", lambda: types_dir)
     yield types_dir
-    schema_loader.load_type_schema.cache_clear()
 
 
 def test_issue106_generated_schema_required_none_rejected_optional_none_allowed(tmp_pack_env):
     pack_registry.install_pack("testpack")
-    schema_loader.load_type_schema.cache_clear()
     data = yaml.safe_load((tmp_pack_env / "Widget.yaml").read_text(encoding="utf-8"))
     # Precondition: the generated schema still carries no nullable key.
     assert all("nullable" not in spec for spec in data["properties"].values())

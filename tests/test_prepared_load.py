@@ -178,12 +178,23 @@ def test_a_prepared_load_stores_the_same_and_embeds_nothing_under_the_lock(world
     assert loads.held == []
     if incremental:
         nodes, chunks = counts
-        assert nodes[:5] == (1, 7, 1, 2, 0), "같은 행은 하나다"
+        assert nodes[:5] == (1, 6, 1, 2, 1), "같은 행은 하나이고, 되풀이한 id의 둘째 행은 err다(#1168)"
         assert chunks[:4] == (2, 3, 1, 2)
-        # 바뀐 것이 없으면 임베딩하지 않는다. 같은 id를 다르게 되풀이한 마지막 행은 늘 내용을 바꾸므로 뺀다.
+        # 바뀐 것이 없으면 임베딩하지 않는다. 같은 id를 다르게 되풀이한 마지막 행도 쓰지 않는다.
         for _ in range(2):
-            loads(_SECOND_NODES[:-1], _SECOND_CHUNKS, prepared=True)
+            loads(_SECOND_NODES, _SECOND_CHUNKS, prepared=True)
         assert loads.texts == []
+
+
+def test_a_full_load_accepts_the_zero_degree_of_an_earlier_load(world):
+    """전에 적재한 행에는 생산자가 주지 않은 ``degree`` 0이 있다. 같은 파일의 전량 적재는 그 행을 받는다(#1155)."""
+    loads = world()
+    rows = [_node("a"), _node("b"), _node("c")]
+    loads([{**row, "degree": 0} for row in rows], [], prepared=False, incremental=False)
+    before = loads.rows()
+    rows[2] = _node("c", label="바뀐 이름")  # 다른 까닭으로 다른 노드는 전처럼 거부한다.
+    assert loads(rows, [], prepared=True, incremental=False)[0] == (2, 0, 1)
+    assert loads.rows() == before and loads.held == []
 
 
 def test_a_load_that_is_not_prepared_embeds_under_the_lock(world):
@@ -241,24 +252,24 @@ def test_a_node_dumped_by_another_owner_is_prepared(world, incremental):
 
 
 @pytest.mark.parametrize("incremental", [True, False])
-def test_a_repeated_new_node_with_another_order_of_properties_is_prepared(world, incremental):
-    """지문은 속성의 순서를 보지 않지만 임베딩할 글은 순서를 따른다. 둘째 행도 저장된다."""
+def test_a_repeated_new_node_with_another_order_of_properties_is_embedded_once(world, incremental):
+    """적재기는 id마다 첫 행만 쓴다(#1168). 속성의 순서만 다른 행은 같은 행이다."""
     loads = world()
     nodes = [_node("a", properties={"aa": 1, "bb": 2}), _node("a", properties={"bb": 2, "aa": 1})]
-    assert loads(nodes, [], prepared=True, incremental=incremental)[0][0] == 2
-    assert (len(loads.texts), loads.held) == (2, [])
+    assert loads(nodes, [], prepared=True, incremental=incremental)[0][0] == 1
+    assert (len(loads.texts), loads.held) == (1, [])
 
 
 @pytest.mark.parametrize("incremental", [True, False])
 def test_a_repeated_new_node_with_other_content_is_refused_by_the_loader(world, incremental):
-    """둘째 행은 신원 충돌이다. 헛되이 임베딩할 수 있지만 잠금 앞에서 하고, 결과는 준비하지 않은 적재와 같다."""
+    """적재기는 id마다 첫 행만 쓴다(#1168). 둘째 행의 글은 준비하지도 않는다."""
     results = []
     for prepared in (False, True):
         loads = world()
         results.append((loads([_node("a"), _node("a", label="다른 이름")], [], prepared=prepared,
                               incremental=incremental), loads.rows()))
     assert results[0] == results[1] and results[0][0][0][0] == 1
-    assert loads.held == []
+    assert (len(loads.texts), loads.held) == (1, [])
 
 
 @pytest.mark.parametrize("limit", [0, -1, None, 1.5])
@@ -269,11 +280,11 @@ def test_a_limit_that_is_not_a_positive_integer_is_refused(world, limit):
     assert loads.dep.embedder.calls == []
 
 
-def test_a_full_load_prepares_a_node_that_shares_its_id_with_a_source(world):
+def test_a_full_load_does_not_embed_a_node_that_shares_its_id_with_a_source(world):
     loads = world()
     loads([], [_chunk(9)], prepared=False, incremental=False)
     assert loads([_node("c9")], [], prepared=True, incremental=False)[0] == (1, 0, 0)
-    assert (len(loads.texts), loads.held) == (1, [])
+    assert (len(loads.texts), loads.held) == (0, [])
 
 
 def test_a_changed_node_with_a_nested_space_is_prepared(world):

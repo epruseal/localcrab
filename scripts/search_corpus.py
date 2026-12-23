@@ -19,6 +19,7 @@ import bisect
 import hashlib
 import json
 import math
+import os
 import random
 import sys
 from datetime import UTC, datetime, timedelta
@@ -614,7 +615,7 @@ def main(argv: list[str] | None = None) -> int:
     gen = sub.add_parser("generate")
     gen.add_argument("--preset", required=True, choices=sorted(PRESETS))
     gen.add_argument("--seed", type=int, required=True)
-    gen.add_argument("--out", required=True)
+    gen.add_argument("--out", type=os.path.expanduser, required=True)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from search_baseline import add_lifecycle_options
     add_lifecycle_options(gen)

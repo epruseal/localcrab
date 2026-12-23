@@ -17,7 +17,7 @@ query a live server via tools/list or the ``tool_search`` tool (#135).
 핸들러 본체는 이제 이 파일이 아니라 graph.py / query.py / pack.py / schema.py /
 harness.py / catalog.py 서브모듈에 물리적으로 산다. 이 파일(``__init__.py``)은
 공유 플러밍(``_get_context`` / ``_context`` 딕셔너리와 그 초기화 락 /
-``_clean_str`` / ``_clean_meta`` / 락 헬퍼 / ``WRITE_TOOLS`` / BillingHooks
+``_clean_str`` / 락 헬퍼 / ``WRITE_TOOLS`` / BillingHooks
 배선)만 소유하고,
 서브모듈 임포트로 ``@tool`` 데코레이터를 실행시켜 등록을 트리거한 뒤, 모든
 공개·과거-임포트 가능 이름을 재노출한다.
@@ -25,7 +25,7 @@ harness.py / catalog.py 서브모듈에 물리적으로 산다. 이 파일(``__i
 **mock.patch 네임스페이스 바인딩**: ``patch("opencrab.mcp.tools.<name>")``은
 "그 이름이 물리적으로 정의된 모듈"이 아니라 "그 이름을 속성으로 가진 모듈
 객체"(여기서는 이 패키지 자체)를 몽키패치한다. 서브모듈의 핸들러 함수 바디가
-``_get_context``/``_clean_str``/``_clean_meta``/``content_pack_list`` 등을
+``_get_context``/``_clean_str``/``content_pack_list`` 등을
 호출할 때 모듈 최상단에서 미리 임포트해두면, 그 이름은 서브모듈 자신의
 (패치 불가능한) 전역에 영구 바인딩되어버려 이 패키지 속성에 걸린 패치를 보지
 못한다. 그래서 각 핸들러 바디는 함수 스코프에서
@@ -61,7 +61,8 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from time import monotonic
 from typing import Any
 
@@ -102,13 +103,41 @@ def _lock_data_dir() -> str:
 # that assembly for the full rationale of *why* write tools need serialising.
 
 
+# HTTP 서버가 이 요청을 작업 스레드에 넘긴 시각(``monotonic``). 줄을 거치지 않는 호출에서는 None이다(#986).
+request_queued_at: ContextVar[float | None] = ContextVar("opencrab_request_queued_at", default=None)
+
+
+class _LockWait:
+    """요청 하나가 쓰기 잠금을 기다릴 수 있는 시간. WRITE_LOCK_TIMEOUT에서 줄과 잠금을 기다린 시간을 뺀다(#986).
+
+    쓰기 스레드는 하나다. 줄에서 기다린 시간을 빼지 않으면 뒤에 선 요청일수록 상한의 몇 배를 기다린다.
+    """
+
+    def __init__(self) -> None:
+        from opencrab.locking import default_lock_wait_timeout
+
+        queued_at = request_queued_at.get()
+        self.limit = default_lock_wait_timeout()
+        self.queued = 0.0 if queued_at is None else monotonic() - queued_at
+        self.locks = 0.0
+
+    @contextmanager
+    def timed(self):
+        """잠금 하나를 기다리는 구간. 남은 시간을 준다. 0이어도 비어 있는 잠금은 얻는다."""
+        started = monotonic()
+        try:
+            yield max(0.0, self.limit - self.queued - self.locks)
+        finally:
+            self.locks += monotonic() - started
+
+
 @contextmanager
-def _write_lock(purpose: str | None = None, timeout: float | None = None):
+def _write_lock(purpose: str | None = None, wait: _LockWait | None = None):
     """Hold an exclusive cross-process lock for the duration of a write tool.
 
     컨텍스트 초기화 잠금을 먼저 잡아 첫 읽기와 쓰기의 잠금 역전을 막는다(#684).
     handler는 필요할 때만 컨텍스트를 만든다. 초기화된 읽기는 잠금을 거치지 않는다.
-    초기화 잠금 대기와 write.lock 대기는 WRITE_LOCK_TIMEOUT의 상한을 나눠 쓴다.
+    HTTP 서버의 줄, 초기화 잠금과 write.lock에서 기다리는 시간은 WRITE_LOCK_TIMEOUT 하나를 나눠 쓴다.
 
     Goes through ``opencrab.locking.write_lock`` rather than calling
     ``file_lock`` directly (#69): a bare ``file_lock("write.lock", ...)``
@@ -128,26 +157,33 @@ def _write_lock(purpose: str | None = None, timeout: float | None = None):
     leaves no write.lock behind. It does nothing when SINGLE_SQLITE_FILE is
     empty.
 
-    ``timeout`` replaces WRITE_LOCK_TIMEOUT for a request that already spent
-    a part of that bound (``_planned_write_lock``).
+    ``wait`` is the bound of a request that waits for the lock more than once
+    (``_planned_write_lock``). The time spent here is added to it.
     """
     from opencrab.config import get_settings
-    from opencrab.locking import default_lock_wait_timeout, write_lock
+    from opencrab.locking import WriteLockBusyError, WriteLockWaitCancelledError, write_lock
     from opencrab.stores.factory import hold_single_file
 
-    if timeout is None:
-        timeout = default_lock_wait_timeout()
-    started = monotonic()
-    if not _context_init_lock.acquire(timeout=timeout):
-        raise TimeoutError("write.lock entry timed out at context initialisation lock")
-    try:
-        remaining = max(0.0, timeout - (monotonic() - started))
-        with hold_single_file(get_settings()), write_lock(
-            _lock_data_dir(), purpose=purpose, timeout=remaining,
-        ):
-            yield
-    finally:
-        _context_init_lock.release()
+    wait = _LockWait() if wait is None else wait
+    with ExitStack() as held:
+        try:
+            with wait.timed() as left:
+                if not _context_init_lock.acquire(timeout=left):
+                    raise WriteLockBusyError("write.lock entry timed out at context initialisation lock")
+                held.callback(_context_init_lock.release)
+            held.enter_context(hold_single_file(get_settings()))
+            with wait.timed() as left:
+                held.enter_context(write_lock(_lock_data_dir(), purpose=purpose, timeout=left))
+        except WriteLockWaitCancelledError:
+            raise  # 서버의 정지다. 시간 초과가 아니다(#932).
+        except WriteLockBusyError:
+            with suppress(Exception):  # 기록 실패가 원래 오류를 바꾸지 않는다.
+                logger.warning(
+                    "write lock wait timed out: purpose=%s queued=%.1fs locks=%.1fs limit=%gs",
+                    purpose, wait.queued, wait.locks, wait.limit,
+                )
+            raise
+        yield
 
 
 @contextmanager
@@ -155,29 +191,23 @@ def _planned_write_lock(purpose: str, plan: Callable[[Callable[[], dict[str, Any
     """임베딩을 잠금 앞에서 끝내고 쓰기 도구의 잠금을 잡는다(#331).
 
     계획 함수는 필요할 때만 컨텍스트를 얻는다. 첫 쓰기에는 컨텍스트가 없다. 그때는 전과 같이 잠금 안에서
-    만들고, 잠금을 푼 뒤 임베딩한다. 두 번의 잠금 대기는 WRITE_LOCK_TIMEOUT 하나를 나눠 쓴다. 임베딩에
-    걸린 시간은 이 상한에 들지 않는다.
+    만들고, 잠금을 푼 뒤 임베딩한다. 줄에서 기다린 시간과 두 번의 잠금 대기는 WRITE_LOCK_TIMEOUT 하나를
+    나눠 쓴다. 임베딩에 걸린 시간은 이 상한에 들지 않는다.
     """
-    from opencrab.locking import default_lock_wait_timeout
     from opencrab.pack.prepared_write import StoresNotOpenedError, prepared_write
 
-    remaining = default_lock_wait_timeout()
+    wait = _LockWait()
 
     def context() -> dict[str, Any]:
-        nonlocal remaining
         if _context:
             return _get_context()
-        started = monotonic()
         try:
-            with _write_lock(purpose=purpose):
-                remaining = max(0.0, remaining - (monotonic() - started))
+            with _write_lock(purpose=purpose, wait=wait):
                 return _get_context()
         except Exception as exc:
             raise StoresNotOpenedError from exc
 
-    with prepared_write(
-        purpose, lambda: plan(context), lambda: _write_lock(purpose=purpose, timeout=remaining)
-    ):
+    with prepared_write(purpose, lambda: plan(context), lambda: _write_lock(purpose=purpose, wait=wait)):
         yield
 
 
@@ -186,19 +216,6 @@ def _clean_str(s: str) -> str:
     if not isinstance(s, str):
         return str(s)
     return s.encode("utf-8", errors="replace").decode("utf-8", errors="replace")
-
-
-def _clean_meta(meta: dict[str, Any]) -> dict[str, Any]:
-    """Recursively sanitize metadata dict — remove surrogates from string values."""
-    result: dict[str, Any] = {}
-    for k, v in meta.items():
-        if isinstance(v, str):
-            result[_clean_str(k)] = _clean_str(v)
-        elif isinstance(v, dict):
-            result[_clean_str(k)] = _clean_meta(v)
-        else:
-            result[_clean_str(k)] = v
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -435,15 +452,10 @@ def _assemble_context(graph, vector, docs, sql, billing_sql) -> dict[str, Any]:
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.ontology.impact import ImpactEngine
     from opencrab.ontology.query import HybridQuery
-    from opencrab.ontology.rebac import ReBACEngine
 
     builder = OntologyBuilder(graph, docs, sql, vec=vector)
-    rebac = ReBACEngine(graph, sql)
-    impact = ImpactEngine(graph, sql)
+    impact = ImpactEngine(graph)
     hybrid = HybridQuery(vector, graph, doc_store=docs)
-
-    # Attach the Phase 4 policy filter dependency to HybridQuery
-    hybrid._rebac = rebac
 
     # Phase 5: billing hooks
     # issue #105: billing_events gets its own SQLite file in sqlite mode
@@ -460,7 +472,6 @@ def _assemble_context(graph, vector, docs, sql, billing_sql) -> dict[str, Any]:
         "docs": docs,
         "sql": sql,
         "builder": builder,
-        "rebac": rebac,
         "impact": impact,
         "hybrid": hybrid,
         "billing": billing,
@@ -484,6 +495,7 @@ from .graph import (  # noqa: E402
     ontology_list_edges,
     ontology_list_nodes,
     ontology_manifest,
+    ontology_set_claim_status,
 )
 from .harness import harness_promotion_apply  # noqa: E402
 from .pack import (  # noqa: E402
@@ -521,7 +533,6 @@ __all__ = [
     "WRITE_TOOLS",
     "_NINE_SPACE_HINT",
     "_TOOL_FUNCTIONS",
-    "_clean_meta",
     "_clean_str",
     "_context",
     "_current_read_scope",
@@ -545,6 +556,7 @@ __all__ = [
     "ontology_manifest",
     "ontology_query",
     "ontology_record_versions",
+    "ontology_set_claim_status",
     "ontology_versions",
     "pack_create",
     "pack_diagnose_residue",
@@ -587,8 +599,8 @@ dispatch_tool = _registry_dispatch_tool
 # *Derived* from each handler's `@tool(..., writes=True)` declaration (see
 # _registry.tool) rather than hand-copied here. Issue #65: a hand-maintained
 # WRITE_TOOLS set silently missed ontology_impact / ontology_lever_simulate,
-# which persist rows via save_impact/save_simulation, so dispatch_tool never
-# locked around them. Deriving it means a future write handler that forgets
+# which wrote a row until #1072, so dispatch_tool never locked around them.
+# Deriving it means a future write handler that forgets
 # `writes=True` fails the registry contract test instead of silently
 # bypassing the lock.
 #

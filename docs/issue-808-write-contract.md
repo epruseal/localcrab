@@ -38,7 +38,7 @@
 
 | 경로 | 입구 | 저장소에 닿는 함수 | 판본 모델에서 생기는 위험 |
 |---|---|---|---|
-| MCP 노드와 엣지 | `opencrab/mcp/tools/graph.py`의 `ontology_add_node`, `ontology_add_edge` | `OntologyBuilder.add_node`, `add_edge`(쓰기 게이트) | 개정본 노드를 덮어쓰거나 개정본에서 나가는 엣지를 더함 |
+| MCP 노드와 엣지 | `opencrab/mcp/tools/graph.py`의 `ontology_add_node`, `ontology_add_edge` | `OntologyBuilder.add_node`, `add_edge`(쓰기 게이트) | 개정본의 id로 노드를 만들거나 개정본에서 나가는 엣지를 더함. 저장된 노드의 속성은 바꾸지 않는다(#1170) |
 | MCP 팩 적재 | `opencrab/mcp/tools/pack.py`의 `pack_ingest`와 `pack_create`의 초기 적재(둘 다 `_ingest_into_pack`) | 빌더, `pack/source_writer.py`의 `write_source` | 세션 본문을 같은 `source_id`에 다시 쓰면 원문을 덮어씀(지금은 다른 본문이면 파생 id로 피한다) |
 | REST | `apps/api/main.py`의 `/api/ingest`, `/api/nodes`, `/api/edges` | `write_source`, 빌더 | MCP와 같다 |
 | CLI 적재와 추출 | `opencrab/cli.py`의 `ingest`, `extract` | `write_source`, 빌더(LLM 추출 결과) | 추출 모델이 추정한 날짜가 사실 시각처럼 저장될 수 있음 |
@@ -49,7 +49,7 @@
 | 팩 삭제 | `delete_pack`(단일 파일 원자 경로와 저널 경로, 분리 저장소 경로) | 팩의 모든 행 삭제 | 판본 표 행의 삭제 순서와 허용 조건이 없음 |
 | 팩 이동 | `opencrab/pack/move.py`의 `MoveNodes`, CLI `packs move-nodes` | 배치마다 행의 `pack_id` 변경 | 판본 단위 일부만 옮김 |
 | fork | `opencrab/pack/fork.py`, MCP `pack_fork` | 새 id로 복사(PostgreSQL), 단일 파일은 거부(#844 전) | 판본 표 없이 개정본 노드와 원문만 복사 |
-| 운영 CLI | `packs backfill-pack-id`, `repair-registry`, `repair-anchors`, `reindex-bm25`, `bm25-index backfill`과 `drop`과 `rebuild`, `source-fts-orphans` | 메타데이터 재작성, 색인 재구축 | 보호 행의 메타데이터 변경 |
+| 운영 CLI | `packs backfill-pack-id`, `repair-registry`, `repair-anchors`, `bm25-index backfill`과 `drop`과 `rebuild`, `source-fts-orphans` | 메타데이터 재작성, 색인 재구축 | 보호 행의 메타데이터 변경 |
 | 운영 스크립트 | `scripts/`의 백필, 이관, 병합, 정리, 복구 도구(`ALLOWED` 표의 스크립트 항목, 삭제를 하는 `cleanup_*`, `repair_*`, `recover_*`) | 직접 쓰기와 삭제 | 보호 행 변경과 판본 표를 모르는 복사 |
 | 저장소 밖 증분 적재 호출자 | 이 저장소의 `incremental_finalize`를 부르는 외부 적재기 | 위 증분 적재와 마감 | 전량 교체 방식이 입력에서 빠진 세션 기록을 지움 |
 
@@ -125,7 +125,7 @@
 
 ### 7.2 논리 대상과 판본 키
 
-- 기존 노드를 논리 대상으로 쓸 때: `target.logical_id`에 기존 노드 id를 적는다. 그 노드가 같은 팩에 있어야 한다(S-14). `space`와 `node_type`을 함께 적고 저장된 값과 다르면 거부한다(`logical_target_mismatch`). 판본 쓰기는 논리 대상 노드의 속성을 바꾸지 않는다. 판본과 무관한 속성은 기존 `ontology_add_node`로 고친다.
+- 기존 노드를 논리 대상으로 쓸 때: `target.logical_id`에 기존 노드 id를 적는다. 그 노드가 같은 팩에 있어야 한다(S-14). `space`와 `node_type`을 함께 적고 저장된 값과 다르면 거부한다(`logical_target_mismatch`). 판본 쓰기는 논리 대상 노드의 속성을 바꾸지 않는다. `target.properties`에 적은 값이 저장된 것과 다르면 응답의 `warnings`가 그 속성의 이름을 알린다(#1170). 저장된 노드의 속성을 바꾸는 공개 도구는 없다. 주장의 상태만 `ontology_set_claim_status`가 바꾼다. 팩 파일에서 온 노드는 파일을 고쳐 증분 적재한다.
 - 새 판본 대상: `target.logical_id`, `space`, `node_type`, `properties`를 적는다. 노드가 없으면 같은 트랜잭션에서 만든다. id는 예약 접두사(W-07)를 쓰지 못한다. `properties`에는 팩 이름 태그 `source`와 정체 키(`id`, `node_id`, `pack_id`, `space`)를 적지 못한다(W-12, `invalid_request`). 같은 묶음의 여러 항목이 같은 새 대상을 선언하면 `space`, `node_type`과 `properties`의 정규 JSON 바이트가 모두 같아야 한다. 다르면 묶음 순서와 무관하게 거부한다(`logical_target_mismatch`).
 - 새 사건 대상(W-10): `target.event_key`를 적고 `logical_id`는 적지 않는다. 서버가 `"evt:"`와 `sha256(b"opencrab.issue808.event.v1\0" + canonical_json_bytes({"source_key": ..., "event_key": ...}))`의 앞 32자리로 id를 만든다. `pack_id`는 입력에 넣지 않는다. 그래서 이동이 id를 바꾸지 않는다. 다른 팩이 같은 출처 키와 사건 키를 쓰면 같은 id가 나오므로 기존 소유 검사가 거부한다(#807 모델 10.1절). 사건 키가 없으면 거부한다(`event_key_required`). 내용 digest나 도착 순번으로 사건 키를 대신하지 않는다. 같은 사건의 본문 정정이 새 사건이 되기 때문이다.
 - 축 종류: 첫 기록이 `target.axis_kind`(`valid` 또는 `event`)를 정한다. 뒤 항목의 값이 다르면 거부한다(`axis_kind_conflict`).
@@ -149,7 +149,7 @@
 
 - 오프셋은 `Z` 또는 `+HH:MM`, `-HH:MM`이다. 오프셋 없는 일시는 그 항목 `source_key`의 `sources` 선언 시간대를 물려받는다. 둘 다 없으면 `time_zone_required`다(T-11).
 - 날짜와 그보다 낮은 정밀도 값은 결과 단위의 관할 시간대로 해석한다(T-12, #807 모델 9절). 결과 단위의 첫 판본 항목이 `version.jurisdiction_time_zone`으로 그 값을 정한다. 유효 축 대상에서 필수다. 뒤 항목의 값이 저장된 값과 다르면 거부한다(`result_unit_time_zone_conflict`). 같은 묶음에서 새 결과 단위를 만들면 그 단위의 항목 가운데 시간대를 적은 항목의 값을 모든 항목에 쓴다. 한 항목에만 적어도 묶음 순서와 무관하게 같은 결과다. 묶음 안에서 값이 서로 다르면 거부한다. 바꾸는 절차는 이 설계의 범위 밖이다.
-- 시간대 이름은 서버의 IANA 시간대 자료로 확인한다. 모르는 이름은 `invalid_time_zone`이다. 쓸 때 쓴 tzdata 판을 상태의 `attrs`에 남긴다(#807 모델 4.1절).
+- 시간대 이름은 서버가 설치한 `tzdata` 패키지의 목록으로 확인하고 그 패키지의 자료로 연다. 목록에 없는 이름은 `invalid_time_zone`이다. 전에 받던 운영체제만의 이름(`localtime`, `posixrules`)도 그렇다. 이미 저장된 그런 이름에 날짜를 물으면 같은 오류로 답한다. 운영체제의 시간대 자료는 읽지 않는다. 판이 달라 적어 두는 판과 계산이 어긋날 수 있기 때문이다(#982). 쓸 때 쓴 tzdata 판을 상태의 `attrs`에 남긴다(#807 모델 4.1절).
 - 시만 있는 형식, 주 날짜, 서수 날짜, `24:00`, 초 `60`(T-16), 7자리 이상 소수는 `invalid_time_value`다.
 - 시간대를 물려받은 현지 일시는 순간이 정확히 하나일 때만 받는다. 판정은 역변환이다. `fold=0`과 `fold=1`로 각각 UTC로 바꾸고, 그 UTC를 같은 시간대의 현지 일시로 되돌린다. 두 결과 순간이 다르고 둘 다 원래 현지 일시로 돌아오면 겹친 시각이므로 `time_zone_ambiguous`다. 어느 쪽도 원래 현지 일시로 돌아오지 않으면 건너뛴 시각이므로 `time_nonexistent`다. 둘이 같은 순간이면 받는다. 날짜 이하 정밀도의 경계(관할 시간대의 그날 자정)도 같은 판정을 받는다. 그날 자정이 없는 시간대면 `time_nonexistent`로 거부한다. 다음 단위의 시작(다음 날 자정 등)은 그 순간을 저장하는 곳에서만 같은 판정을 받는다. 포함 종료(7.4절)와 날짜 이하 정밀도 사건 시각의 끝(`event_end_us`)이다. 그래서 다음 자정이 없는 날짜도 시작 값과 배타 종료 값으로는 받고, 포함 종료와 사건 시각으로는 `time_nonexistent`로 거부한다. 달력 범위를 넘는 값(예: 연도 9999의 포함 종료)은 `invalid_time_value`다. 오류 응답은 오프셋을 적으라고 알린다. 오프셋을 적은 값은 이 판정을 받지 않는다.
 - `*_original` 열에는 입력 문자열을 그대로 둔다. 물려받은 시간대는 `attrs`의 `time_zone_source`에 출처 종류(`source_declaration` 또는 `result_unit`)와 IANA 이름(예: `Asia/Seoul`)을 함께 남긴다. 오프셋을 적은 값은 `value`이고 이름이 없다. 이름을 남기므로 tzdata 판(위 항목)과 함께 같은 순간을 다시 계산할 수 있다.
@@ -372,10 +372,10 @@
 - 이 시험은 여섯 변이에서 실패해야 한다. 이미 허용된 함수 안에 검사 없는 직접 벡터 갱신을 더한 변이, 새 모듈에 벡터 표 직접 SQL을 더한 변이, 벡터 저장소에 f-string 동적 표 이름의 `DELETE`를 더한 변이, 벡터 연결 핸들로 임베딩 열을 바꾸는 `UPDATE`를 다른 모듈에 더한 변이, 임베딩만 바꾸는 `WITH ... UPDATE`를 더한 변이, `WITH ... DELETE`를 더한 변이다. 임베딩만 바꾸는 갱신은 #807 모델 16.2절의 문서와 원문 불일치 질의가 세지 못하므로 이 시험이 유일한 보호다. 문서를 바꾸는 경로가 정적 수집을 빠져나가면 #807 모델 16.2절의 검증 질의(벡터 문서와 원문 본문의 불일치)가 사후에 센다.
 - 스키마 판정: 새 보호 트리거와 예약 id 트리거를 기대 목록에 넣는 곳은 `_require_unshadowed_storage`만이 아니다. `local_graph_store.py`와 `pg_graph_store.py`의 그래프 스키마 판정도 지금은 그래프 표의 트리거를 보면 배치를 `partial`로 분류한다. 두 판정에 같은 기대 목록을 넣는다. U1은 SQLite 판정만 바꾼다. `pg_graph_store.py`의 기대 목록은 PostgreSQL 트리거를 설치하는 U5(S-13 해제)에서 넣는다. 회귀 시험은 새 트리거가 있는 정상 배치의 쓰기 재개와 목록에 없는 트리거의 거부를 함께 고정한다.
 - 같은 방식으로 원문, 그래프, 노드 문서의 삭제와 메타데이터 재작성 호출도 분류한다. 이 표들은 DB 트리거가 막으므로 이 분류는 거부 소음을 줄이는 용도다.
-- 백필과 메타데이터 재작성(`packs backfill-pack-id`, `scripts/backfill_*`, `migrate_pack_ownership`)은 판본 소유 id를 건너뛰고 수를 보고한다. 보호 행의 `pack_id` 밖 키 변경은 트리거가 거부하기 때문이다.
+- 백필과 메타데이터 재작성(`packs backfill-pack-id`, `scripts/backfill_*`, `migrate_pack_ownership`)은 판본 소유 id를 건너뛰고 수를 보고한다. 보호 행의 `pack_id` 밖 키 변경은 트리거가 거부하기 때문이다. `packs backfill-pack-id`의 수는 출력의 `version_owned_skipped`다(#686).
 - 정리와 복구 도구(`cleanup_*`, `repair_*`, `recover_*`, `source-fts-orphans`)는 판본 소유 행을 지우지 않는다. 사건 기록의 잡음을 치우려면 `retract`를 쓴다. 이력은 남는다.
-- 색인 재구축(`reindex-bm25`, `bm25-index backfill`, `drop`, `rebuild`)은 파생 색인이므로 보호 원천에서 다시 만든다(#807 모델 8.1절).
-- 판본 표를 모르는 이관과 병합 도구(`merge_sqlite_stores`, `migrate_sqlite_to_pg`, `migrate_graph_identity`)는 판본 표가 있는 저장소에서 시작 전에 거부한다(`version_migration_unsupported`). 판본 표를 옮기는 방법은 #811이 정한다. 지금 이 세 도구는 단일 SQLite 파일을 열기 전에 거부한다(`reject_single_root`, `reject_unmanaged_single_file`, 병합 원본의 단일 스키마 거부, 공유 연결 없는 그래프 저장소의 비가용). 판본 표는 단일 SQLite에만 생기므로(S-09) 판본 표가 있는 저장소에는 닿지 않는다. 단일 SQLite를 받는 이관 도구를 더할 때 `version_migration_unsupported` 검사를 함께 넣는다.
+- 색인 재구축(`bm25-index backfill`, `drop`, `rebuild`)은 파생 색인이므로 보호 원천에서 다시 만든다(#807 모델 8.1절).
+- 판본 표를 모르는 이관과 병합 도구(`merge_sqlite_stores`, `migrate_sqlite_to_pg`, `migrate_graph_identity`)는 판본 표가 있는 저장소에서 시작 전에 거부한다(`version_migration_unsupported`). 판본 표를 옮기는 방법은 #811이 정한다. `migrate_sqlite_to_pg`는 단일 SQLite 파일을 원본으로 받고, 판본 표가 있으면 대상에 접속하기 전에 거부한다(#973). 나머지 두 도구는 단일 SQLite 파일을 열기 전에 거부한다(`reject_single_root`, `reject_unmanaged_single_file`, 병합 원본의 단일 스키마 거부, 공유 연결 없는 그래프 저장소의 비가용). 판본 표는 단일 SQLite에만 생기므로(S-09) 이 두 도구는 판본 표가 있는 저장소에 닿지 않는다. 단일 SQLite를 받는 도구를 더할 때는 `version_migration_unsupported` 검사를 함께 넣는다.
 
 ## 11. 팩 삭제, 이동, fork
 
@@ -525,7 +525,7 @@
 입구별 겉모양(#848). 오류 이름과 오류 객체는 입구와 무관하게 같다.
 
 - MCP `ontology_record_versions`: 오류 객체를 응답으로 낸다. 묶음 안의 신원 키(`owner_id` 등)는 도구 디스패처가 먼저 `ForbiddenArgumentError`로 거부한다. 다른 입구에서는 `invalid_request`다.
-- REST `POST /api/versions`: 오류 객체를 `detail`에 싣는다. 입력 검증 400, 기대 상태와 트랜잭션 안 거부(`version_precondition_required`, `version_state_conflict`, 트랜잭션 안 이름들, `reserved_id`, `fork_copy_reingest_forbidden`, `version_build_stale`, `pack_write_rejected`) 409, `version_write_unavailable` 503, 예상 밖 실패 500이다. 팩 없음 404와 공개된 남의 팩 403의 `detail`은 `/api/nodes`와 같은 문장이다. JSON 문법 오류, 고립 서러게이트, 100단계보다 깊은 중첩이 든 본문은 묶음 검증 전에 422로 끝난다(#678, #1010).
+- REST `POST /api/versions`: 오류 객체를 `detail`에 싣는다. 입력 검증 400, 기대 상태와 트랜잭션 안 거부(`version_precondition_required`, `version_state_conflict`, 트랜잭션 안 이름들, `reserved_id`, `fork_copy_reingest_forbidden`, `version_build_stale`, `pack_write_rejected`) 409, `version_write_unavailable` 503, `write.lock`을 얻지 못해 시작하지 못한 쓰기 503과 `Retry-After`(#1054), 그 밖의 예상 밖 실패 500이다. 팩 없음 404와 공개된 남의 팩 403의 `detail`은 `/api/nodes`와 같은 문장이다. JSON 문법 오류, 고립 서러게이트, 100단계보다 깊은 중첩이 든 본문은 묶음 검증 전에 422로 끝난다(#678, #1010).
 - CLI `versions record`와 `versions load`: 결과를 JSON 한 줄로 내고 거부와 실패는 종료 코드 1이다. 적재 대상 디렉터리가 없으면 `version_write_unavailable`로 거부한다. 적재기의 멈춤은 보고의 `stopped`(줄 번호, 분류, 오류 객체)다.
 
 성공 응답은 아래 모양이다.
@@ -537,13 +537,15 @@
 
 모든 항목이 `unchanged`이면 `seq`와 `recorded_at`은 `null`이다.
 
+저장된 논리 대상의 속성이 `target.properties`와 다르면 `warnings`(글자 목록)가 더 있다(#1170). 값은 싣지 않고 이름만 적는다. `dry_run`도 같다. 다르지 않으면 이 키가 없다. 팩별 적재기에는 이 경고가 없다. 그 팩의 속성은 노드 파일이 정한다.
+
 오류 이름은 아래로 확정한다. #807 모델 11절의 이름은 그대로 쓴다.
 
 | 오류 | 지점 |
 |---|---|
 | `recorded_time_not_client_settable`, `time_zone_required`, `invalid_time_zone`, `time_zone_ambiguous`, `time_nonexistent`, `invalid_time_value`, `invalid_period_reversed`, `invalid_period_empty`, `time_boundary_required`, `inclusive_end_requires_date`, `end_kind_requires_end`, `end_evidence_required`, `time_evidence_required` | 입력 검증(7절) |
 | `event_key_required`, `event_version_fields_forbidden`, `version_key_required`, `axis_kind_conflict`, `logical_target_mismatch`, `result_unit_time_zone_conflict`, `version_identity_conflict` | 입력 검증과 등록(7.2절) |
-| `invalid_request`, `version_identifier_too_long` | 묶음과 항목의 모양, 문법 검증, 식별자 길이(7.1절, 7.2절) |
+| `invalid_request`, `version_identifier_too_long` | 묶음과 항목의 모양, 문법 검증, 식별자 길이(7.1절, 7.2절). 클라이언트가 새로 만드는 대상이나 개정본이 `promoted`인 `Claim`이면 `invalid_request`다(#1090) |
 | `version_reference_invalid` | 없는 선행 판본, 근거 원문이나 내용 참조, 원문 범위 밖 위치(7.6절, 7.7절) |
 | `version_duplicate_in_batch`, `version_precondition_required`, `version_state_conflict` | 묶음 검사와 기대 상태(8.2절) |
 | `version_period_overlap`, `version_digest_mismatch`, `version_content_immutable`, `version_history_immutable`, `version_owner_mismatch`, `version_edge_endpoint_mismatch` | 트랜잭션 안(#807 모델 11절) |
@@ -553,7 +555,7 @@
 | `pack_write_rejected` | 쓰기 중 팩 세대가 바뀜(9.2절). by-pack 적재기는 호출이 시작한 뒤의 변경도 거부한다(#1001). 저장소 문장 대신 고정 문장을 낸다 |
 | `version_write_failed` | 입구의 예상 밖 실패. 예외 원문 대신 형 이름만 낸다(`docs/observability-rules.md`) |
 | `version_move_unsupported`, `version_move_partial_selection`, `version_move_evidence_crossing`, `version_move_pack_mismatch`, `version_move_fork_lineage_conflict` | 이동(11.2절) |
-| `version_fork_unsupported`, `version_fork_unresolved_reference`, `fork_copy_reingest_forbidden` | fork(11.3절) |
+| `version_fork_unsupported`, `version_fork_unresolved_reference`, `version_fork_invalid_node`(#1088), `fork_copy_reingest_forbidden` | fork(11.3절) |
 | `version_migration_unsupported` | 판본 표를 모르는 이관 도구(10.4절) |
 
 ## 15. 축소 탐침
@@ -564,6 +566,8 @@
 python3 scripts/probe_version_write_contract.py --sqlite-dir <존재하는 상위 디렉터리> \
   --pg-url <Makefile test-pg 타깃의 URL>
 ```
+
+(#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/probe_version_write_contract.py`로 지운 커밋을 찾고, `git worktree add --detach <새 폴더> <커밋>^`로 지우기 전의 저장소를 꺼내 거기서 실행한다.)
 
 운영 장치에서는 `docs/gate-recipes.md`의 주소공간 상한 실행 형태로 감싼다.
 

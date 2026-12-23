@@ -12,6 +12,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from opencrab.grammar import causal
+from opencrab.grammar.manifest import node_space
+from opencrab.stores._graph_common import decode_properties
 from opencrab.versions import coords, judge, read_sql, read_tx
 from opencrab.versions import cursor as vcursor
 from opencrab.versions.coords import ReadError
@@ -616,13 +619,13 @@ def _unit_rows(ctx: Ctx, logical_id: str, jurisdiction: str) -> Iterator[tuple[l
 # -- 확장(6.5절) --------------------------------------------------------------
 
 
-def _node_in_scope(ctx: Ctx, node_id: str) -> tuple[str, str] | None:
+def _node_in_scope(ctx: Ctx, node_id: str) -> tuple[str, str, str | None] | None:
     r = ctx.reader
     params: dict[str, Any] = {"nid": node_id}
     scope = r.node_scope("properties", "nscope", ctx.packs, params)
-    row = r.one("page:node", f"SELECT node_type, node_id FROM {r.table('graph_nodes')} "
+    row = r.one("page:node", f"SELECT node_type, node_id, space_id FROM {r.table('graph_nodes')} "
                 f"WHERE node_id = :nid AND {scope}", params)
-    return None if row is None else (str(row[0]), str(row[1]))
+    return None if row is None else (str(row[0]), str(row[1]), node_space(row[2], str(row[0])))
 
 
 def _target(ctx: Ctx, logical_id: str) -> str | None:
@@ -652,15 +655,19 @@ def _units_of(ctx: Ctx, logical_id: str, *, source_keys: bool) -> list[str]:
 def _edge_rows(ctx: Ctx, rec: dict[str, Any]) -> Iterator[tuple[list[Any], dict[str, Any]]]:
     r = ctx.reader
     c = r.collate
-    edges = r.rows("page:edges", f"SELECT relation, to_id, to_type FROM {r.table('graph_edges')} "
+    edges = r.rows("page:edges", f"SELECT relation, to_id, to_type, properties FROM {r.table('graph_edges')} "
                    f"WHERE from_id = :cid ORDER BY relation{c}, to_id{c}", {"cid": rec["content_id"]})
-    for relation, to_id, to_type in edges:
+    for relation, to_id, to_type, raw in edges:
         relation, to_id = str(relation), str(to_id)
         node = _node_in_scope(ctx, to_id)
         if node is None:
             continue  # 읽기 범위 밖 도착은 내지 않는다
         base = {"row": "edge", "version_id": rec["version_id"], "content_id": rec["content_id"],
                 "relation": relation, "to_id": to_id, "to_type": node[0]}
+        if relation in causal.CAUSAL_NAMES:
+            source = _node_in_scope(ctx, rec["content_id"])
+            lacking = causal.missing(source[2] if source else None, relation, node[2], decode_properties(raw)[0])
+            base |= {"basis_missing": lacking} if lacking else {}  # #1091
         axis = _target(ctx, to_id)
         if axis == "valid":
             jurs = _units_of(ctx, to_id, source_keys=False)
@@ -1096,6 +1103,28 @@ def node_snapshot(node_id: str, packs: list[str], *, graph: Any, docs: Any, vec:
             if row is None:
                 return None, {}
             return r.graph.scoped_node_props(row), _node_fields(r, node_id, packs)
+    except ReadError as exc:
+        if exc.error == read_tx.UNAVAILABLE:
+            return None
+        raise
+
+
+def node_of_source(source_id: str, packs: list[str], *, graph: Any, docs: Any, vec: Any,
+                   sql: Any) -> tuple[str, dict[str, Any]] | None:
+    """개정본 원문이 속한 개정본의 id와 노드(#1120). 개정본의 원문이 아니거나 범위 밖이면 ``None``이다.
+
+    판본을 설치하지 않은 저장소에는 예약 접두사를 가진 옛 일반 행이 있을 수 있으므로 표의 짝으로 정한다.
+    """
+    from opencrab.versions.schema import is_content_id
+
+    if not is_content_id(source_id):
+        return None
+    try:
+        with read_tx.open_reader(graph=graph, docs=docs, vec=vec, sql=sql) as r:
+            row = r.one("source:revision", f"SELECT content_id FROM {r.table('content_sources')} "
+                        "WHERE source_id = :s", {"s": source_id})
+            node = _scoped_node_row(r, str(row[0]), packs) if row else None
+            return (str(row[0]), r.graph.scoped_node_props(node)) if node else None
     except ReadError as exc:
         if exc.error == read_tx.UNAVAILABLE:
             return None

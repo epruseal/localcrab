@@ -33,7 +33,6 @@ from opencrab.pack import load as pack_load
 from opencrab.pack.normalize import transform_chunk_meta
 from opencrab.pack.ownership import create_pack
 from opencrab.schemas import loader as schema_loader
-from opencrab.schemas.pack_registry import _build_type_schema
 from opencrab.stores.local_graph_store import LocalGraphStore
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from opencrab.stores.sql_store import SQLStore
@@ -410,10 +409,7 @@ class TestNodeGrammarSkipSummary:
         assert len(pack_load._safe_summary_token("x" * 81)) == 80
 
     def test_generated_numeric_field_key_has_safe_summary(self, monkeypatch):
-        schema = _build_type_schema(
-            {"name": "test", "spaces": ["claim"], "type_specs": {"Claim": {"required": [17]}}},
-            "Claim",
-        )
+        schema = {"properties": {17: {"required": True}}}
         monkeypatch.setattr(schema_loader, "load_type_schema", lambda _type: schema)
         result = grammar_validator.validate_node_properties("Claim", {})
         assert result.reason == ("property", "17", "required", "missing")
@@ -1026,7 +1022,7 @@ class _RecordingVec:
 
     벡터 백엔드는 배치 실패 주입이 필요한데(아래 배치 폴백 검사) 실스토어로는 결정적으로
     실패시킬 수 없다. 실패 주입이 필요한 축에만 스텁을 쓰는 것이 이 리포의 관례다
-    (`tests/test_impact_graph_paths.py` 의 FakeSQLStore 와 같은 계층).
+    (`tests/test_impact_graph_paths.py` 의 FakeGraphStore 와 같은 계층).
     """
 
     def __init__(self, fail_batches_larger_than: int | None = None,
@@ -1152,7 +1148,7 @@ class TestLoadChunks:
                          [_chunk(1, "처음"), _chunk(1, "나중"), _chunk(2)])
         vec = _RecordingVec()
         ok, err = pack_load.load_chunks("pack-1", f, vec, docs, sql=pack_sql)
-        assert (ok, err) == (2, 0), "중복 ID 가 dedup 되지 않았다"
+        assert (ok, err) == (2, 1), "글이 다른 둘째 행은 쓰지 않고 err로 센다(#1168)"
         assert vec.ids == ["c1", "c2"]
 
     def test_batch_boundary_flushes(self, live, tmp_path, pack_sql):
@@ -1860,10 +1856,11 @@ class TestPinRemovalIsNeutralAcrossSinks:
             raise RuntimeError("주입된 그래프 쓰기 실패")
         monkeypatch.setattr(graph, "upsert_edge", _broken_upsert_edge)
 
-        # 이번 증분: e1 만 재반영을 시도하지만 저장이 실패한다. e2 는 파일에서
+        # 이번 증분: e1 만 바뀌어 다시 쓰지만 저장이 실패한다. e2 는 파일에서
         # 아예 빠졌다 — e1 의 실패와 무관한 stale 후보다.
         ef2 = _write_jsonl(tmp_path / "e2.jsonl",
-                           [{"id": "e1", "source_id": "n1", "target_id": "n2", "label": "CITES"}])
+                           [{"id": "e1", "source_id": "n1", "target_id": "n2", "label": "CITES",
+                             "properties": {"note": "new"}}])
         applied: set = set()
         ok, skip, err = pack_load.load_edges("pack-1", ef2, builder, id_map, applied=applied)
         assert (ok, err) == (0, 1), f"저장 실패가 err 로 안 잡혔다: ok={ok} err={err}"
@@ -4133,7 +4130,10 @@ class TestFailedEdgeWriteStaysInAppliedProtection:
         live_state = pack_load.live_pack_state("pack-1", graph, docs, _NoVec())
         assert live_state["edges"], "사전 조건: 엣지가 라이브에 있어야 한다"
 
-        # 이번 증분에서 같은 엣지를 다시 반영하려는데 그래프 쓰기가 실패한다고 가정.
+        # 이번 증분에서 바뀐 엣지를 다시 쓰려는데 그래프 쓰기가 실패한다고 가정.
+        ef = _write_jsonl(tmp_path / "edges2.jsonl",
+                          [{"id": "e1", "source_id": "n1", "target_id": "n2", "label": "CITES",
+                            "properties": {"note": "new"}}])
         def _broken_upsert_edge(*a, **kw):
             raise RuntimeError("주입된 그래프 쓰기 실패")
         monkeypatch.setattr(graph, "upsert_edge", _broken_upsert_edge)

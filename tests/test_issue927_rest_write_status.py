@@ -37,7 +37,7 @@ from tests.test_issue925_graph_write_is_error import (
 pytestmark = pytest.mark.usefixtures("bind_test_principal")
 
 # Literal on purpose: this text is the response contract.
-NOT_CONFIRMED = "the graph store did not confirm this write; see stores.graph for its status"
+NOT_CONFIRMED = "the graph store did not confirm this write; see stores for the status of each store"
 WRITES = [("/api/nodes", NODE_ARGS, "add_node"), ("/api/edges", EDGE_ARGS, "add_edge")]
 
 
@@ -293,8 +293,10 @@ def test_a_refused_write_has_the_same_body(
         raise error(SECRET)
 
     monkeypatch.setattr(either.graph, method, refuse)
-    stores = _assert_refused(either, either.post(path, body), code)
+    response = either.post(path, body)
+    stores = _assert_refused(either, response, code)
     assert stores["graph"] == graph_status
+    assert "retry-after" not in response.headers  # only a write that did not start (#1054)
     assert not either.has_node() and not either.has_edge()
     assert logged in caplog.text
 

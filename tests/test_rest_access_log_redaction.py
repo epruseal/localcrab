@@ -9,7 +9,7 @@ instance (``opencrab serve``) masked it (#427). The redaction install lives in
 The process test starts the real entry point (``apps.api.main`` as ``__main__``)
 in a subprocess, sends requests that carry a fake secret generated at run time,
 and asserts on the raw stdout and stderr. The child cannot read a ``.env`` file
-or an inherited store setting (see ``_child_env`` and ``_RUNNER``).
+or an inherited store setting (see ``_child_env``).
 """
 
 from __future__ import annotations
@@ -28,19 +28,18 @@ from pathlib import Path
 import pytest
 
 from opencrab.mcp.http_app import AccessLogTokenRedactor, mcp_router
+from tests._data_folder import add_first_user
 
 _UVICORN_LOGGERS = ("uvicorn.access", "uvicorn.asgi", "uvicorn.error")
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# ``apps/api/main.py`` calls ``load_dotenv`` for two ``.env`` files. This runner
-# makes both calls no-ops and then runs the module as ``__main__``, the same
-# code path as ``python -m apps.api.main`` (the module name and the
-# ``uvicorn.run`` call are the same).
-_RUNNER = (
-    "import dotenv, runpy; "
-    "dotenv.load_dotenv = lambda *a, **k: False; "
-    'runpy.run_module("apps.api.main", run_name="__main__")'
-)
+# ``python -m apps.api.main``. The second runner only adds the DEBUG level of uvicorn.
+_RUNNER = 'import runpy; runpy.run_module("apps.api.main", run_name="__main__")'
+_DEBUG_RUNNER = (
+    "import uvicorn; "
+    "run = uvicorn.run; "
+    'uvicorn.run = lambda app, **k: run(app, **{**k, "log_level": "debug"}); '
+) + _RUNNER
 
 
 def test_mcp_router_installs_the_redactor_on_every_uvicorn_logger():
@@ -83,7 +82,7 @@ def _request(url: str, method: str = "GET", data: bytes | None = None) -> int:
         return exc.code
 
 
-def _ws_upgrade(port: int, target: str) -> bytes:
+def _ws_upgrade(port: int, target: str, header: str = "") -> bytes:
     """Send a WebSocket upgrade request and return the HTTP status line.
 
     A connection error, a timeout, or a reply that ends before the first CRLF
@@ -94,7 +93,7 @@ def _ws_upgrade(port: int, target: str) -> bytes:
             (
                 f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
                 "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                "Sec-WebSocket-Version: 13\r\n\r\n"
+                f"Sec-WebSocket-Version: 13\r\n{header}\r\n"
             ).encode()
         )
         s.settimeout(5)
@@ -128,12 +127,13 @@ def _child_env(home: Path, data: Path, port: int) -> dict[str, str]:
 
 
 @pytest.fixture
-def rest_process(tmp_path):
-    """Run the real REST entry point; yield (port, secret, read_logs())."""
+def rest_process(tmp_path, request):
+    """Run the real REST entry point (or the runner in the parameter); yield (port, secret, read_logs())."""
     home = tmp_path / "home"
     data = tmp_path / "data"
     home.mkdir()
     data.mkdir()
+    add_first_user(data)
     port = _free_port()
     out = tmp_path / "stdout.log"
     err = tmp_path / "stderr.log"
@@ -144,7 +144,7 @@ def rest_process(tmp_path):
     env = _child_env(home, data, port)
     with out.open("wb") as fo, err.open("wb") as fe:
         proc = subprocess.Popen(
-            [sys.executable, "-c", _RUNNER],
+            [sys.executable, "-c", getattr(request, "param", _RUNNER)],
             stdout=fo,
             stderr=fe,
             env=env,
@@ -199,14 +199,22 @@ def test_query_token_never_reaches_rest_process_logs(rest_process):
     assert "/mcp?token=***" in stdout
     assert "/api/usage?token=***" in stdout
     assert "x=1&token=***" in stdout
-    if ws_status.startswith(b"HTTP/1.1 403"):
-        # uvicorn handled the handshake and the app refused it. Positive
-        # control for the uvicorn.error channel.
-        assert 'WebSocket /mcp?token=***"' in stderr
-    else:
-        # Without a WebSocket library uvicorn hands the upgrade request to the
-        # HTTP path, and the missing credential answers 401. Any other status
-        # line is a failure.
-        assert ws_status.startswith(b"HTTP/1.1 401"), ws_status
+    # #609: ``ws="none"`` sends the upgrade request to the HTTP path, and the missing
+    # credential answers 401.
+    assert ws_status.startswith(b"HTTP/1.1 401"), ws_status
     for text in (stdout, stderr):
         assert secret not in text
+
+
+@pytest.mark.parametrize("rest_process", [_DEBUG_RUNNER], indirect=True, ids=["debug"])
+def test_the_authorization_header_of_a_websocket_request_is_not_logged_at_debug(rest_process):
+    """#609: the WebSocket handshake of uvicorn wrote every request header at DEBUG."""
+    pytest.importorskip("websockets")  # without it uvicorn makes no handshake and the test proves nothing
+    port, secret, read_logs = rest_process
+    status = _ws_upgrade(port, "/mcp?marker=ws", header=f"Authorization: Bearer {secret}\r\n")
+    assert status.startswith(b"HTTP/1.1 "), status
+
+    stdout, stderr = read_logs()
+
+    assert "marker=ws" in stdout, stderr[-2000:]  # the request reached the server
+    assert secret not in stdout + stderr

@@ -12,7 +12,6 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
-import importlib.util
 import json
 import os
 import shutil
@@ -23,10 +22,11 @@ from pathlib import Path
 import pytest
 import sqlite_vec
 
+from opencrab.stores import single_merge as merge_mod
+from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests._document_indexes import NAMES, drop_document_indexes, present
+
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "merge_sqlite_stores.py"
-_spec = importlib.util.spec_from_file_location("merge_sqlite_stores", SCRIPT)
-merge_mod = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(merge_mod)
 
 
 @pytest.mark.parametrize("kind", ["directory", "symlink", "file"])
@@ -2575,6 +2575,31 @@ def test_merge_copies_every_table_and_queries_agree(source_dir, tmp_path):
     assert merged.execute(stat).fetchall() == src_g.execute(stat).fetchall() != []
     src_g.close()
     merged.close()
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_the_document_indexes_follow_the_source(source_dir, tmp_path, indexed):
+    """원본에 있던 선택 색인만 생긴다. 색인이 없는 옛 원본은 JSON이 아닌 행이 있어도 합쳐진다(#975, #1056)."""
+    path = source_dir / "doc_store.db"
+    path.unlink()
+    store = LocalSQLDocStore(str(path))
+    store.upsert_node_doc("s", "T", "n", {"pack_id": "p1", "owner_id": "me"})
+    store.upsert_source("c", "text", {"pack_id": "p1", "user_id": "me"})
+    store.log_event("query", "me", {})
+    store.close()
+    if not indexed:
+        drop_document_indexes(path)
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            conn.execute("INSERT INTO doc_nodes VALUES ('s', 'bad', 'T', '{bad', '1')")
+            conn.execute("INSERT INTO doc_sources VALUES ('bad', 'text', '{bad', '1')")
+            conn.commit()
+    out = tmp_path / "merged.db"
+    assert merge_mod.main(["--source-dir", str(source_dir), "--out", str(out), "--apply", "--verify",
+                           "--min-free-gib", "0", "--cache-kib", "4096"]) == 0
+    assert present(path) == present(out) == (NAMES if indexed else [])
+    with contextlib.closing(sqlite3.connect(out)) as merged:
+        rows = [merged.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in ("doc_nodes", "doc_sources")]
+    assert rows == ([1, 1] if indexed else [2, 2])
 
 
 def test_reserved_delete_schema_collision_is_refused(source_dir, tmp_path):

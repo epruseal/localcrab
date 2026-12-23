@@ -116,6 +116,7 @@ from opencrab.common.graph_identity import (
     canonical_receipt_bytes,
     decode_raw_properties,
     is_valid_node_type_label,
+    node_conflict,
     normalize_edge_properties,
     parse_properties_object,
     plan_sha256,
@@ -696,6 +697,11 @@ class _SqlGraphStoreBase(abc.ABC):
         adapter from silently skipping a phase when a new writer is added.
         """
 
+    def ensure_constraints(self) -> None:
+        """Check that the store accepts writes. The schema has the constraints, so this makes nothing."""
+        # No caller is in this repository. Load scripts outside it call this name (#1199).
+        self._require_write_available()
+
     # ------------------------------------------------------------------
     # Node operations
     # ------------------------------------------------------------------
@@ -728,23 +734,45 @@ class _SqlGraphStoreBase(abc.ABC):
                 row = tx.fetchone(f"SELECT node_type, space_id, properties FROM {table} WHERE node_id=:nid", {"nid": node_id})
             if row is None:
                 raise RuntimeError("graph node insert did not produce a row")
-            stored_type, stored_space, stored_raw = row
-            stored_props_raw, stored_corrupted = decode_properties(stored_raw)
-            stored_props = _merge_space(stored_props_raw, stored_space)
-            if stored_corrupted:
-                raise GraphPropertyCorruptionError(f"node properties corrupted: {node_id}")
-            try:
-                stored_digest = canonical_node_digest(stored_type, stored_space or stored_props.get("space"), stored_props)
-            except (TypeError, ValueError):
-                stored_digest = ""
+            stored_type, stored_space, _raw = row
+            stored_props, stored_digest = self._stored_node(node_id, row)
             if stored_digest != digest:
-                raise NodeIdentityConflict(f"node identity conflict: {node_id}")
+                raise node_conflict(
+                    node_id, (stored_type, stored_space or stored_props.get("space"), stored_props), (node_type, space_id, props),
+                )
             if operation != "created":
                 operation = "idempotent"
             if return_receipt:
                 return NodeWriteReceipt(operation, node_id, stored_type, stored_space, stored_props, stored_digest)
             return stored_props
         return self._run_mutation_tx(body)
+
+    @staticmethod
+    def _stored_node(node_id: str, row: Any) -> tuple[dict[str, Any], str]:
+        """The properties and the digest of a ``(node_type, space_id, properties)`` row. The digest is empty when the row has none."""
+        raw, corrupted = decode_properties(row[2])
+        if corrupted:
+            raise GraphPropertyCorruptionError(f"node properties corrupted: {node_id}")
+        props = _merge_space(raw, row[1])
+        try:
+            return props, canonical_node_digest(row[0], row[1] or props.get("space"), props)
+        except (TypeError, ValueError):
+            return props, ""
+
+    def node_write_conflict(
+        self, node_type: str, node_id: str, properties: dict[str, Any], space_id: str | None = None,
+    ) -> NodeIdentityConflict | None:
+        """The refusal that ``upsert_node`` gives for this node now, or None. Reads one row and writes nothing (#1170)."""
+        self._require_write_available()
+        row = self._fetch_one(
+            f"SELECT node_type, space_id, properties FROM {self._table('graph_nodes')} WHERE node_id=:nid", {"nid": node_id})
+        if row is None:
+            return None
+        node_type, props, space_id, digest = prepare_node(node_type, node_id, properties, space_id)
+        stored, stored_digest = self._stored_node(node_id, row)
+        if stored_digest == digest:
+            return None
+        return node_conflict(node_id, (row[0], row[1] or stored.get("space"), stored), (node_type, space_id, props))
 
     def get_node(self, node_type: str, node_id: str) -> dict[str, Any] | None:
         self._require_available()
@@ -3230,8 +3258,7 @@ class _SqlGraphStoreBase(abc.ABC):
         pid = self._dialect.json_truthy_text("properties", "pack_id")
         out: set[str] = set()
         # Nodes AND edges. An edge can carry a pack_id that appears on no
-        # node, and the migration's own registry enumeration unions the two
-        # for exactly that reason -- so leaving edges out here would let a
+        # node -- so leaving edges out here would let a
         # deployment start with that pack unregistered, after which scoped
         # traversal and export drop the edge because the caller's scope,
         # derived from the registry, cannot contain its pack.
@@ -3287,21 +3314,18 @@ class _SqlGraphStoreBase(abc.ABC):
     def _sqlite_read_snapshot(self) -> Iterator[None]:
         """issue #821: hold one SQLite read snapshot across several SELECTs.
 
-        The guarded ``list_packs`` SQL is one statement, so its counts and
-        titles come from one committed state. The index-only form issues
-        several statements. A deferred ``BEGIN`` makes them all read the
-        state at the first read (WAL keeps that snapshot until the end).
+        The index-only reads issue several statements: the checks of
+        ``_pack_index_reads_exact``, then the read. A deferred ``BEGIN`` makes
+        them all read the state at the first read (WAL keeps that snapshot
+        until the end), so the index that the check saw is there.
         A connection that is already in a transaction keeps its own one.
-        Only SQLite adopters with a ``_conn`` call this."""
+        Only SQLite adopters with a ``_conn`` and ``_own_tx`` (``_SqliteConnMixin``) call this."""
         conn = self._conn
         if conn.in_transaction:
             yield
             return
-        conn.execute("BEGIN")
-        try:
+        with self._own_tx(conn):
             yield
-        finally:
-            conn.execute("ROLLBACK")
 
     def _node_keys_are_indexed(self) -> bool:
         """Conditions 1, 3 and 4 of ``_pack_index_reads_exact``: a SQLite table with
@@ -3345,10 +3369,7 @@ class _SqlGraphStoreBase(abc.ABC):
         3. ``idx_nodes_pack`` exists with its canonical expression. Without
            it the index-only shapes would scan the table once per pack.
         4. ``node_id`` alone has a unique, non-partial index (the target
-           schema's primary key). The anchor lookup reads one row by
-           ``node_id``. The legacy schema keys rows by ``(node_type,
-           node_id)``, so two anchors can share one ``node_id`` there, and
-           the lookup would also scan the table.
+           schema's primary key). A legacy store keeps the guarded SQL.
         5. Every ``properties`` value is stored as TEXT. ``json_extract``
            also reads a JSONB BLOB, which ``json_valid(col, 3)`` rejects.
            Every write path in this package binds serialized TEXT, so a BLOB
@@ -3379,8 +3400,8 @@ class _SqlGraphStoreBase(abc.ABC):
         return all_text
 
     def _list_packs_index_only(self, min_nodes: int) -> list[dict[str, Any]]:
-        """issue #821: ``list_packs`` from ``idx_nodes_pack`` and primary-key
-        lookups. Same rows, values and order as ``_list_packs_guarded`` when
+        """issue #821: ``list_packs`` from ``idx_nodes_pack`` alone. Same rows,
+        values and order as ``_list_packs_guarded`` when
         ``_pack_index_reads_exact()`` is true.
 
         - Groups: the distinct index keys, read by skipping through the
@@ -3393,20 +3414,13 @@ class _SqlGraphStoreBase(abc.ABC):
           returns ties in reverse input order. This method returns the same
           order, so a caller that keys by ``str(pack_id)`` (where a number
           ``1`` and a string ``"1"`` collide) keeps the same entry.
-        - Text keys: the anchor is the row ``dataset:<key>`` read by primary
-          key, used only when its own ``pack_id`` is the key (the guarded
-          SQL only sees anchors inside the group). ``source_package_title``
-          is read from the group only when the anchor title is NULL.
-        - Numeric keys: a data error, rare. The guarded aggregate runs for
-          that one group, so the per-row ``'dataset:' || pid`` test and the
-          reported spelling come from the same SQL as before. A group that
-          mixes integer and real spellings of one value has no defined
-          spelling in either path.
+        - A group that mixes integer and real spellings of one number has no
+          defined spelling in either path.
         """
         table = self._table("graph_nodes")
         idx = self._PACK_INDEX_NAME
         key = self._dialect.json_get("properties", "pack_id")
-        groups = self._fetch_all(
+        rows = self._fetch_all(
             f"""
             WITH RECURSIVE v(p) AS (
                 SELECT (SELECT MIN({key}) FROM {table} INDEXED BY {idx})
@@ -3421,73 +3435,23 @@ class _SqlGraphStoreBase(abc.ABC):
             """,  # noqa: S608
             {"min_nodes": min_nodes},
         )
-        pid = self._dialect.json_get_safe("properties", "pack_id")
-        title = self._dialect.json_get_safe("properties", "title")
-        src_title = self._dialect.json_get_safe("properties", "source_package_title")
-        desc = self._dialect.json_get_safe("properties", "description")
-        rows: list[tuple[Any, int, Any, Any]] = []
-        for value, node_count in groups:
-            if isinstance(value, str):
-                anchor = self._fetch_one(
-                    f"SELECT {title}, {desc} FROM {table} WHERE node_id = :aid AND {pid} = :p",  # noqa: S608
-                    {"aid": "dataset:" + value, "p": value},
-                )
-                sample_title = anchor[0] if anchor else None
-                sample_description = anchor[1] if anchor else None
-                if sample_title is None:
-                    found = self._fetch_one(
-                        f"SELECT MAX({src_title}) FROM {table} INDEXED BY {idx}"  # noqa: S608
-                        f" WHERE {key} = :p AND {not_content_sql('node_id')}",
-                        {"p": value},
-                    )
-                    sample_title = found[0] if found else None
-                rows.append((
-                    value,
-                    node_count,
-                    "" if sample_title is None else sample_title,
-                    "" if sample_description is None else sample_description,
-                ))
-                continue
-            found = self._fetch_one(
-                f"""
-                SELECT {pid}, COUNT(*),
-                    COALESCE(MAX(CASE WHEN node_id = 'dataset:' || ({pid}) THEN {title} END),
-                             MAX(CASE WHEN {not_content_sql('node_id')} THEN {src_title} END), ''),
-                    COALESCE(MAX(CASE WHEN node_id = 'dataset:' || ({pid}) THEN {desc} END), '')
-                FROM {table} INDEXED BY {idx}
-                WHERE {key} = :p AND {pid} IS NOT NULL
-                GROUP BY {pid}
-                """,  # noqa: S608
-                {"p": value},
-            )
-            if found is not None and found[1] >= min_nodes:
-                rows.append((found[0], found[1], found[2], found[3]))
-        rows.reverse()
-        rows.sort(key=lambda r: -r[1])
         return [
-            {
-                "pack_id": str(pack_id),
-                "node_count": node_count,
-                "sample_title": sample_title or "",
-                "sample_description": sample_description or "",
-            }
-            for pack_id, node_count, sample_title, sample_description in rows
+            {"pack_id": str(pack_id), "node_count": node_count}
+            for pack_id, node_count in sorted(reversed(rows), key=lambda r: -r[1])
         ]
 
     def list_packs(self, min_nodes: int = 1) -> list[dict[str, Any]]:
         """pack_id is unified to ``str`` on BOTH backends (Stage 6b Deliverable
         2 — see module docstring's "PACK_ID TYPE UNIFICATION").
 
-        issue #821: on SQLite this reads only ``idx_nodes_pack`` and primary
-        keys when ``_pack_index_reads_exact()`` allows it (see
+        issue #821: on SQLite this reads only ``idx_nodes_pack`` when
+        ``_pack_index_reads_exact()`` allows it (see
         ``_list_packs_index_only``). A malformed JSON row makes that path
         raise; this method then runs the guarded SQL once (issue #415). All
         statements of one call read one snapshot.
 
         #809 10.1 (#841): ``node_count`` counts every row the pack owns,
-        revision nodes too, because it is the pack size. The
-        ``source_package_title`` fallback skips revision nodes, because
-        their properties are version content and not the pack's title."""
+        revision nodes too, because it is the pack size."""
         self._require_available()
         if self._dialect.name != "sqlite":
             return self._list_packs_guarded(min_nodes)
@@ -3517,56 +3481,24 @@ class _SqlGraphStoreBase(abc.ABC):
         # enough: one malformed properties row must not crash every caller's
         # pack listing.
         pid = self._dialect.json_get_safe("properties", "pack_id")
-        title = self._dialect.json_get_safe("properties", "title")
-        src_title = self._dialect.json_get_safe("properties", "source_package_title")
-        desc = self._dialect.json_get_safe("properties", "description")
         sql = f"""
-            SELECT
-                {pid} AS pack_id,
-                COUNT(*) AS node_count,
-                COALESCE(
-                    -- ({pid}) parenthesized: PG's `||` binds tighter than `->>`,
-                    -- so an unparenthesized `'dataset:' || properties->>'pack_id'`
-                    -- parses as `('dataset:' || properties) ->> 'pack_id'` and
-                    -- throws on the raw jsonb concat. SQLite's json_extract(...)
-                    -- is a function call, so the extra parens are a no-op there.
-                    MAX(CASE WHEN node_id = 'dataset:' || ({pid}) THEN {title} END),
-                    -- #809 10.1: a revision node's properties are version
-                    -- content; they never stand in as the pack title.
-                    MAX(CASE WHEN {not_content_sql('node_id')} THEN {src_title} END),
-                    ''
-                ) AS sample_title,
-                COALESCE(
-                    MAX(CASE WHEN node_id = 'dataset:' || ({pid}) THEN {desc} END),
-                    ''
-                ) AS sample_description
+            SELECT {pid} AS pack_id, COUNT(*) AS node_count
             FROM {table}
             WHERE {pid} IS NOT NULL
             GROUP BY {pid}
             HAVING COUNT(*) >= :min_nodes
             ORDER BY COUNT(*) DESC
-        """
+        """  # noqa: S608
         rows = self._fetch_all(sql, {"min_nodes": min_nodes})
-        return [
-            {
-                "pack_id": str(pack_id),
-                "node_count": node_count,
-                "sample_title": sample_title or "",
-                "sample_description": sample_description or "",
-            }
-            for pack_id, node_count, sample_title, sample_description in rows
-        ]
+        return [{"pack_id": str(pack_id), "node_count": node_count} for pack_id, node_count in rows]
 
     def pack_anchor_texts(self, pack_ids: list[str]) -> dict[str, tuple[str, str]]:
         """``{pack_id: (title, description)}`` of the anchor nodes.
 
         Only an anchor that ``_scoped_node_where`` counts as a row of the pack
         is read. So a JSON number ``0`` or ``false`` does not stand for the pack
-        named ``"0"`` or ``"false"``. The JSON reads are those of
-        ``_list_packs_guarded``, so the texts of an own anchor are the same.
-        The legacy schema can hold two anchors with one ``node_id``; ``MAX``
-        picks the same value there too. There is no ``source_package_title``
-        fallback.
+        named ``"0"`` or ``"false"``. The legacy schema can hold two anchors
+        with one ``node_id``; ``MAX`` picks one value of each text there.
         """
         self._require_available()
         table = self._table("graph_nodes")
@@ -4352,9 +4284,8 @@ class _SqlGraphStoreBase(abc.ABC):
         which is what the caller used to do -- is not enough on three
         counts, each of which lets something out of scope through:
 
-        - The edge's own ``pack_id`` is never returned by
-          ``find_by_relations``, so a relationship belonging to a pack the
-          caller cannot read still contributes its ``relation_type`` (and,
+        - A relationship belonging to a pack the caller cannot read
+          still contributes its ``relation_type`` and its properties (and,
           for lever simulation, a prediction derived from it).
         - The anchor is matched on ``node_id`` alone, so a same-id node in
           another pack supplies its edges.
@@ -4466,8 +4397,9 @@ class _SqlGraphStoreBase(abc.ABC):
             for branch, other_id, other_type, _own_type, space_id, other_raw, edge_raw, anchor_raw in rows:
                 props, other_corrupted = decode_properties(other_raw)
                 props = {} if other_corrupted else _merge_space(props, space_id)
+                edge_props, edge_corrupted = decode_properties(edge_raw)
                 corrupted = [
-                    part for part, raw in (("edge", edge_raw), ("anchor", anchor_raw)) if decode_properties(raw)[1]
+                    part for part, bad in (("edge", edge_corrupted), ("anchor", decode_properties(anchor_raw)[1])) if bad
                 ]
                 relation = branches[branch][2]
                 if corrupted:
@@ -4478,10 +4410,88 @@ class _SqlGraphStoreBase(abc.ABC):
                 elif props:
                     results.append({
                         "properties": props, "labels": [other_type], "node_type": other_type, "relation_type": relation,
+                        "edge_properties": edge_props,
                     })
             if len(results) >= limit or cut is None:
                 return results[:limit]
             most *= 4
+
+    def edges_among_scoped(
+        self, node_ids: list[str], pack_ids: list[str], spaces: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """The edges with both ends in ``node_ids``, for a caller that may read ``pack_ids`` (#1151).
+
+        Both nodes and the edge pass the checks that ``find_neighbors`` makes on a neighbour:
+        the pack and space filters in SQL and again in Python, and no corrupted row. An edge
+        of a revision node and an edge of a node to itself are left out. Each entry has
+        ``from_id``, ``relation``, ``to_id``, ``from_type`` and ``to_type``, in key order.
+
+        The first statement reads keys only, and most calls find none. The others start
+        from those keys, so no index on the pack or the space can start them."""
+        self._require_available()
+        pack_set, space_set = set(pack_ids), set(spaces) if spaces else None
+        ids = sorted(set(node_ids))
+        if not pack_set or len(ids) < 2:
+            return []
+        nodes, edges = self._table("graph_nodes"), self._table("graph_edges")
+        from_ids, bind = self._dialect.in_string_array("from_id", ":ids")
+        to_ids, _ = self._dialect.in_string_array("to_id", ":ids")
+        keys = sorted({tuple(row) for row in self._fetch_all(
+            f"SELECT from_id, relation, to_id FROM {edges} WHERE {from_ids} AND {to_ids} AND from_id <> to_id"
+            f" AND {not_content_sql('from_id')} AND {not_content_sql('to_id')}",
+            {"ids": bind(ids)},
+        )})
+        if not keys:
+            return []
+
+        member, _ = self._dialect.in_string_array("node_id", ":ids")
+        params: dict[str, Any] = {}
+        filters = []
+        for end in ("a", "b"):
+            where, pack_params = self._pack_where(f"{end}.properties", "e.properties", pack_set, False, "among")
+            params.update(pack_params)
+            filters.append(where)
+            if space_set is not None:
+                # COALESCE keeps idx_nodes_space out of the plan, as in ``_confirm_neighbors``.
+                where, bind_spaces = self._dialect.in_string_array(f"COALESCE({end}.space_id, '')", ":spaces")
+                params["spaces"] = bind_spaces(sorted(space_set))
+                filters.append(where)
+        readable: set[tuple[str, str]] = set()
+        for node_type, node_id, raw, space_id in self._fetch_all(
+            f"SELECT node_type, node_id, properties, space_id FROM {nodes} WHERE {member}",
+            {"ids": bind(sorted({end for key in keys for end in (key[0], key[2])}))},
+        ):
+            props, corrupted = decode_properties(raw)
+            props = _merge_space(props, space_id) if props and not corrupted else {}
+            if props and _node_passes(props, pack_set, False) and _space_passes(props, space_set):
+                readable.add((node_type, node_id))
+
+        found: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for start in range(0, len(keys), _NEIGHBOR_CHUNK):
+            chunk = keys[start:start + _NEIGHBOR_CHUNK]
+            values = ", ".join(f"(:f{i}, :r{i}, :t{i})" for i in range(len(chunk)))
+            for from_id, relation, to_id, from_type, to_type, raw in sorted(self._fetch_all(
+                f"SELECT e.from_id, e.relation, e.to_id, e.from_type, e.to_type, e.properties FROM {edges} e"
+                f" JOIN {nodes} a ON a.node_type=e.from_type AND a.node_id=e.from_id"
+                f" JOIN {nodes} b ON b.node_type=e.to_type AND b.node_id=e.to_id"
+                f" WHERE (e.from_id, e.relation, e.to_id) IN (VALUES {values}) AND {' AND '.join(filters)}",
+                {**params, **{
+                    f"{name}{i}": part for i, key in enumerate(chunk) for name, part in zip("frt", key, strict=True)
+                }},
+            ), key=lambda row: tuple(row[:5])):
+                if (from_type, from_id) not in readable or (to_type, to_id) not in readable:
+                    continue
+                edge_props, corrupted = decode_properties(raw)
+                if corrupted:
+                    # No id here: the pack of a corrupted edge is unknown.
+                    logger.warning("skipping a corrupted graph edge between two results")
+                elif _edge_passes(edge_props, True, True, pack_set):
+                    # A table with the old composite key can hold two types for one id. The first one wins.
+                    found.setdefault((from_id, relation, to_id), {
+                        "from_id": from_id, "relation": relation, "to_id": to_id,
+                        "from_type": from_type, "to_type": to_type,
+                    })
+        return [found[key] for key in keys if key in found]
 
     def get_node_by_id(self, node_id: str) -> dict[str, Any] | None:
         self._require_available()
@@ -4523,6 +4533,66 @@ class _SqlGraphStoreBase(abc.ABC):
                 props["property_decode_error"] = True
             results.append(props)
         return results
+
+    def get_edges_with_endpoints(
+        self, keys: Iterable[tuple[str, str, str]]
+    ) -> tuple[dict[tuple[str, str, str], tuple[str, str, dict[str, Any]]], dict[str, tuple[str, dict[str, Any]]]]:
+        """키 ``(from_id, relation, to_id)``의 엣지와 양 끝점 노드를 질의 하나로 읽는다(#1078).
+
+        엣지는 키마다 ``(from_type, to_type, properties)``, 노드는 id마다 ``(node_type, properties)``다. 없는 행과
+        읽을 수 없는 행(손상된 속성, 유효하지 않은 유형 이름)은 싣지 않는다. 둘을 가려야 하면 단건 조회를 쓴다.
+        질의가 하나라 엣지와 노드가 같은 시점의 것이다. 쓰기와 같은 트랜잭션에서 읽으므로 쓸 수 없는 그래프에서는
+        쓰기처럼 예외다.
+        """
+        self._require_write_available()
+        keys = list(dict.fromkeys(keys))
+        if not keys:
+            return {}, {}
+        rows, params = [], {}
+        for i, key in enumerate(keys):
+            rows.append(f"(:f{i}, :r{i}, :t{i})")
+            params.update(zip((f"f{i}", f"r{i}", f"t{i}"), key, strict=True))
+        # SQLite의 CROSS JOIN은 순서를 고정한다. 키마다 기본 키로 찾는다.
+        found = self._run_mutation_tx(lambda tx: tx.fetchall(
+            f"WITH k(f, r, t) AS (VALUES {', '.join(rows)})"
+            " SELECT e.from_id, e.relation, e.to_id, e.from_type, e.to_type, e.properties"
+            f" FROM k CROSS JOIN {self._table('graph_edges')} e"
+            " WHERE e.from_id = k.f AND e.relation = k.r AND e.to_id = k.t"
+            " UNION ALL SELECT n.node_id, NULL, n.space_id, n.node_type, NULL, n.properties"
+            f" FROM {self._table('graph_nodes')} n WHERE n.node_id IN (SELECT f FROM k UNION SELECT t FROM k)", params))
+        edges, nodes = {}, {}
+        for from_id, relation, to_id, from_type, to_type, raw in found:
+            props, corrupted = decode_properties(raw)
+            if corrupted:
+                continue
+            if relation is not None:
+                edges[(from_id, relation, to_id)] = (from_type, to_type, props)
+            elif is_valid_node_type_label(from_type):
+                nodes[from_id] = (from_type, _merge_space(props, to_id))  # 노드 행의 셋째 열은 공간이다
+        return edges, nodes
+
+    def related_nodes(
+        self, node_id: str, relations: Iterable[str], *, out: bool
+    ) -> dict[tuple[str, str, str], tuple[dict[str, Any], str, dict[str, Any]]]:
+        """한 노드의 엣지 가운데 관계가 ``relations``에 드는 것과 상대 노드(#1093).
+
+        키 ``(from_id, relation, to_id)``마다 ``(엣지 속성, 상대 유형, 상대 속성)``이다. ``out``이면 나가는
+        엣지다. 끝점이 없는 엣지는 없고, 개정본 노드와 앵커에 닿은 엣지는 부르는 쪽이 거른다. 작업 단위
+        안에서 부르면 그 트랜잭션에서 읽는다. 밖에서도 부를 수 있다(#1090).
+        """
+        self._require_write_available()
+        own, other = ("from_id", "to_id") if out else ("to_id", "from_id")
+        member, transform = self._dialect.in_string_array("e.relation", ":relations")
+        rows = self._fetch_all(
+            "SELECT e.from_id, e.relation, e.to_id, e.properties, n.node_type, n.space_id, n.properties"
+            f" FROM {self._table('graph_edges')} e JOIN {self._table('graph_nodes')} n ON n.node_id = e.{other}"
+            f" WHERE e.{own} = :node_id AND {member}",
+            {"node_id": node_id, "relations": transform(list(relations))})
+        return {
+            (from_id, relation, to_id): (
+                decode_properties(edge)[0], node_type, _merge_space(decode_properties(node)[0], space))
+            for from_id, relation, to_id, edge, node_type, space, node in rows
+        }
 
     def _export_nodes_where(
         self, pack_id: str | None, space: str | None
@@ -4737,9 +4807,8 @@ class _SqlGraphStoreBase(abc.ABC):
     def _version_rows(self, build: Any, version: Any) -> list[tuple]:
         """Run a ``search_nodes`` query in one read snapshot after the record
         line check (#810 13). A PostgreSQL store overrides this hook."""
-        from opencrab.versions.search import leg_snapshot
-
-        with leg_snapshot(self._conn, version):
+        with self._sqlite_read_snapshot():
+            version.check_epoch(self._conn)
             return self._fetch_all_json_safe(build)  # noqa: S608
 
     def export_edges(

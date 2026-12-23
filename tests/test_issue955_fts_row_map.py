@@ -25,6 +25,7 @@ from opencrab.stores import _source_fts_rank as frank
 from opencrab.stores._single_file import PackWriteRejectedError
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests._document_indexes import drop_document_indexes
 from tests.test_factory_single_file import (
     _close_all,
     _make_four,
@@ -197,6 +198,7 @@ def _mixed_writes(rng: random.Random, store, other, path):
 def test_repaired_map_equals_a_new_one_after_mixed_writes(store, path, seed, one_hash, monkeypatch):
     if one_hash:  # 모든 원문의 해시가 겹쳐도 답은 같다.
         monkeypatch.setattr(frank, "_source_hash", lambda sid: 7)
+    drop_document_indexes(store._conn)
     rng = random.Random(seed)
     for pack in "pqr":
         _fill(store, 25, pack)

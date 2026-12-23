@@ -21,7 +21,7 @@ from tests._version_read_pg import PG_URL, PgMirror
 
 ARTICLE = "law:L:art3"
 TARGET = "law:L"
-PLAIN_KEYS = {"found", "node_id", "node_type", "space", "node", "properties"}
+PLAIN_KEYS = {"found", "node_id", "node_type", "space", "properties"}
 
 
 @pytest.fixture
@@ -34,7 +34,7 @@ def env(tmp_path, monkeypatch):
 
 def _ctx(env):
     return {"graph": env.graph, "vector": env.vec, "docs": env.docs, "sql": env.sql,
-            "hybrid": MagicMock(), "billing": MagicMock(), "rebac": MagicMock()}
+            "hybrid": MagicMock(), "billing": MagicMock()}
 
 
 def _get(env, node_id, principal=None):
@@ -278,7 +278,7 @@ def test_corrupt_properties_keep_the_decode_contract_in_a_version_store(env, sto
     got = _get(env, "plain-a")
     if found:
         assert got["found"] is True and got["property_decode_error"] is True
-        assert got["node"] == want
+        assert got["properties"] == want
     else:
         assert got == {"found": False, "node_id": "plain-a"}
 

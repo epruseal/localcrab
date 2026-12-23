@@ -9,6 +9,7 @@ Public API:
     score_pack(question, pack)
     build_candidate_registry(sql_rows, fs_packs)
     load_candidates(sql_rows, local_data_dir, graph)
+    candidate_titles(sql_rows, local_data_dir, graph)
 
 Auto-pack scoring is deterministic and keyword-based (no LLM). It returns at
 most one pack. The pack names decide first (``min_score``). The pack contents
@@ -29,12 +30,14 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from opencrab.observability.search_trace import decision, observed, span
+from opencrab.ontology.leg_failure import BM25_FAILED, PROBE_FAILED_PREFIX, LegFailedError
 from opencrab.ontology.text_cues import (
     question_words,
     without_particles,
     word_forms,
     words_and_names,
 )
+from opencrab.pack.ownership import registry_title
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +69,14 @@ class PackInfo:
     keywords: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
+    # The registry row holds the pack id as the title (#1119). ``title`` is then the one of the manifest
+    # or the anchor, or "". ``score_pack`` still counts the words of the id as title words.
+    id_is_title: bool = False
+
+    @property
+    def has_manifest(self) -> bool:
+        """False for a pack that only the SQL registry has. Then the manifest fields have no value."""
+        return self.manifest_path != Path()
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -86,7 +97,7 @@ def _read_manifest(manifest_path: Path) -> dict[str, Any] | None:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
-    except (json.JSONDecodeError, OSError) as exc:
+    except (ValueError, OSError) as exc:  # not JSON, or not UTF-8
         logger.warning("Failed to read manifest %s: %s", manifest_path, exc)
         return None
     if not isinstance(manifest, dict):
@@ -397,6 +408,8 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
             matched.append(f"source:{pack.source_label}")
 
     title_tokens = _tokens(pack.title)
+    if pack.id_is_title:
+        title_tokens |= _tokens(pack.pack_id)
     overlap_title = q_long & title_tokens
     if overlap_title:
         score += 5.0 * len(overlap_title)
@@ -649,7 +662,8 @@ def _choose_by_content_with_warnings(
     관측용으로 알리는 목록이다(§7 항목9, 선택 결과 자체에는 영향 없음).
     셋째 값은 BM25 탐침이 낸 경고다. ``BM25 coverage`` 접두 경고는 색인이 불완전하다는
     뜻이고(#541), ``BM25 latency over budget`` 접두 경고는 탐침이 예산을 넘었다는
-    뜻이다(#569). 호출자는 두 종류를 가려 응답에 남긴다.
+    뜻이다(#569). ``PROBE_FAILED_PREFIX`` 경고는 탐침이 실행하다 실패했다는 뜻이고 어느 단계인지와
+    수만 적는다(#1128). 호출자는 세 종류를 가려 응답에 남긴다.
 
     ``version``(#810 HS1, 6.6절)은 호출에서 한 번 해석한 좌표다. 모든 탐침과 팩별 대체 루프가
     같은 좌표를 받는다. 그래서 만료 판본만 맞는 팩이 탐침 점수로 선택되지 않는다. ``None``이면 탐침
@@ -674,14 +688,20 @@ def _choose_by_content_with_warnings(
     # 않는 백엔드나 호출 실패(None)는 종전 팩별 루프로 돌아간다.
     fts_by_pack: dict[str, list[dict[str, Any]]] | None = None
     per_pack_fts = getattr(hybrid, "_fts_search_per_pack", None)
+    # #1128: 한꺼번에 찾는 길이 실행하다 실패하면 팩별 루프의 점수가 달라 고른 팩도 달라질 수 있다.
+    whole_failed: set[str] = set()
     if per_pack_fts is not None:
-        result = per_pack_fts(  # noqa: SLF001 (내부 프로브 전용 호출)
-            question,
-            spaces,
-            PER_PACK_PROBE_LIMIT,
-            pack_ids=[p.pack_id for p in registry],
-            **vkw,
-        )
+        try:
+            result = per_pack_fts(  # noqa: SLF001 (내부 프로브 전용 호출)
+                question,
+                spaces,
+                PER_PACK_PROBE_LIMIT,
+                pack_ids=[p.pack_id for p in registry],
+                **vkw,
+            )
+        except LegFailedError:
+            result = None
+            whole_failed.add("FTS")
         if isinstance(result, dict):
             fts_by_pack = result
     # #411: BM25 도 같은 방식이다. 팩마다 _bm25_search 를 부르면 호출마다
@@ -703,7 +723,9 @@ def _choose_by_content_with_warnings(
             if isinstance(result_w[0], dict):
                 bm25_by_pack = result_w[0]
             if isinstance(result_w[1], list):
-                probe_warnings = [w for w in result_w[1] if isinstance(w, str)]
+                probe_warnings = [w for w in result_w[1] if isinstance(w, str) and w != BM25_FAILED]
+                if BM25_FAILED in result_w[1]:
+                    whole_failed.add("BM25")
     elif per_pack_bm25 is not None:
         result = per_pack_bm25(  # noqa: SLF001 (내부 프로브 전용 호출)
             question,
@@ -716,25 +738,39 @@ def _choose_by_content_with_warnings(
             bm25_by_pack = result
     decision("selection.dispatch", "batch_bm25" if bm25_by_pack is not None else "fallback_bm25")
     decision("selection.dispatch", "batch_fts" if fts_by_pack is not None else "fallback_fts")
+    failed = {"BM25": 0, "FTS": 0}  # The packs that the loop could not search.
     for pid in (p.pack_id for p in registry):
         if bm25_by_pack is not None:
             bm25_hits = bm25_by_pack.get(pid, [])
         else:
             with span("selection.fallback_bm25"):
-                bm25_hits = hybrid._bm25_search(  # noqa: SLF001 — 내부 프로브 전용 호출
-                    question, spaces, PER_PACK_PROBE_LIMIT, pack_ids=[pid], **vkw
-                )
+                try:
+                    bm25_hits = hybrid._bm25_search(  # noqa: SLF001 — 내부 프로브 전용 호출
+                        question, spaces, PER_PACK_PROBE_LIMIT, pack_ids=[pid], **vkw
+                    )
+                except LegFailedError:
+                    bm25_hits = []
+                    failed["BM25"] += 1
         if fts_by_pack is not None:
             fts_hits = fts_by_pack.get(pid, [])
         else:
             with span("selection.fallback_fts"):
-                fts_hits = hybrid._fts_search(  # noqa: SLF001 (내부 프로브 전용 호출)
-                    question, spaces, PER_PACK_PROBE_LIMIT, pack_ids=[pid], **vkw
-                )
+                try:
+                    fts_hits = hybrid._fts_search(  # noqa: SLF001 (내부 프로브 전용 호출)
+                        question, spaces, PER_PACK_PROBE_LIMIT, pack_ids=[pid], **vkw
+                    )
+                except LegFailedError:
+                    fts_hits = []
+                    failed["FTS"] += 1
         if len(bm25_hits) >= PER_PACK_PROBE_LIMIT or len(fts_hits) >= PER_PACK_PROBE_LIMIT:
             truncated_packs.append(pid)
         _accumulate(asked, pid, bm25_hits, fts_hits, found, recorded)
 
+    for leg, count in failed.items():
+        if count:
+            probe_warnings.append(f"{PROBE_FAILED_PREFIX}{leg} for {count} of {len(registry)} packs")
+        elif leg in whole_failed:
+            probe_warnings.append(f"{PROBE_FAILED_PREFIX}{leg} over all packs at once")
     best = _best_pack(found, len(registry), recorded)
     if best is None:
         return [], truncated_packs, probe_warnings
@@ -754,8 +790,8 @@ def build_candidate_registry(
     the returned list -- the SQL ``packs`` table is the read-scope authority
     (#143), so admitting a manifest-only pack here would open a path around
     that scope. ``title``/``description`` come from the SQL row when it has
-    a non-empty value; the manifest fills them only when the SQL row does
-    not, since ``pack_publish`` keeps the SQL row current while the
+    a value (a title equal to the pack_id is none, #1119); the manifest fills
+    them only when the SQL row does not, since ``pack_publish`` keeps the SQL row current while the
     manifest is a load-time snapshot. Every other field
     (``source_label``, ``source_url``, ``keywords``, ``tags``, ``counts``,
     ``path``, ``manifest_path``) is manifest-only data with no SQL
@@ -767,7 +803,7 @@ def build_candidate_registry(
     for row in sql_rows:
         pack_id = row["pack_id"]
         fs = fs_by_id.get(pack_id)
-        title = row.get("title") or (fs.title if fs else "") or ""
+        title = registry_title(row) or (fs.title.strip() if fs else "")
         description = row.get("description") or (fs.description if fs else "") or ""
         registry.append(
             PackInfo(
@@ -783,6 +819,7 @@ def build_candidate_registry(
                 keywords=list(fs.keywords) if fs else [],
                 tags=list(fs.tags) if fs else [],
                 raw=dict(fs.raw) if fs else {},
+                id_is_title=bool((row.get("title") or "").strip()) and not registry_title(row),
             )
         )
     return registry
@@ -828,6 +865,25 @@ def load_candidates(
         logger.error("pack manifest scan failed: %s", exc, exc_info=True)
         fs_packs = []
     return _fill_from_anchors(build_candidate_registry(sql_rows, fs_packs), graph)
+
+
+def candidate_titles(
+    sql_rows: list[dict[str, Any]], local_data_dir: str | Path, graph: Any = None,
+    candidates: list[PackInfo] | None = None,
+) -> dict[str, str]:
+    """``{pack_id: title}`` that every pack list shows (#1119).
+
+    The title is the one that the search scores: the registry, the manifest, then the anchor node.
+    A pack without a title shows its id. ``candidates`` is the result of ``load_candidates`` for
+    these rows when the caller has it. Else only the packs without a title in the registry read the
+    manifests and the graph.
+    """
+    titles = {row["pack_id"]: registry_title(row) for row in sql_rows}
+    untitled = [row for row in sql_rows if not titles[row["pack_id"]]]
+    if untitled and candidates is None:
+        candidates = load_candidates(untitled, local_data_dir, graph)
+    titles |= {pack.pack_id: pack.title.strip() for pack in candidates or []}
+    return {pack_id: title or pack_id for pack_id, title in titles.items()}
 
 
 # ---------------------------------------------------------------------------

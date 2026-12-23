@@ -180,8 +180,8 @@ class TestHandleRequestEdge:
         response = server.handle_request({"id": 12, "method": "ping"})
         assert response["result"]["status"] == "ok"
 
-    def test_batch_list_is_not_handled_at_this_layer(self, server):
-        """Batch requests are unpacked by the HTTP transport before calling
-        handle_request; a bare list here is not a supported input shape."""
-        with pytest.raises(AttributeError):
-            server.handle_request([{"jsonrpc": "2.0", "id": 1, "method": "ping"}])
+    def test_batch_list_is_refused_at_this_layer(self, server):
+        """The HTTP transport unpacks a batch before it calls handle_request.
+        A list here is an invalid request (#1051)."""
+        response = server.handle_request([{"jsonrpc": "2.0", "id": 1, "method": "ping"}])
+        assert response["id"] is None and response["error"]["code"] == -32600

@@ -33,7 +33,10 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Literal
 
+from opencrab.common.graph_identity import NodeIdentityConflict, StoredNodeDiffersError
+from opencrab.pack.fork_remap import OWNER_KEYS
 from opencrab.pack.ownership import PACK_STATUS_CREATING, PACK_STATUS_READY
+from opencrab.pack.schema import has_unknown_degree
 
 if TYPE_CHECKING:
     from opencrab.auth import Principal
@@ -69,6 +72,14 @@ class IdentityWriteRejectedError(ValueError):
 
 class IdentityUnverifiableError(IdentityWriteRejectedError):
     """The owner of the stored row cannot be read (#952). The request can be correct."""
+
+
+class EdgeSpaceMismatchError(ValueError):
+    """A declared endpoint space is not the space of the stored node (#1103)."""
+
+
+class RelationLimitError(ValueError):
+    """The edge would exceed a maximum that the type schema of an endpoint declares (#1093)."""
 
 
 class ClientIdentityFieldError(ValueError):
@@ -151,6 +162,17 @@ def stamp(
             )
         out[key] = expected
     return out
+
+
+def public_properties(props: Mapping[str, Any], *, edge: bool = False) -> dict[str, Any]:
+    """A copy of stored properties or metadata without the id of the owner and an unknown ``degree``.
+
+    A read response does not carry the owner (#1068): ``content_pack_list`` tells ownership
+    as ``is_owner``. A node with ``degree`` 0 can have edges, because the loader wrote 0
+    when the producer gave no value (#1155). The loader never wrote it to an edge.
+    """
+    hidden = {*OWNER_KEYS, "degree"} if not edge and has_unknown_degree(props) else OWNER_KEYS
+    return {key: value for key, value in props.items() if key not in hidden}
 
 
 def authorize(
@@ -423,24 +445,29 @@ def _check_probes(pack_id: str, probes: list[_Probe]) -> str | None:
     truthy extracted value differs from ``pack_id``; a falsy one is
     unattributed legacy data and passes.
     """
-    for store, method_name, args, path in probes:
-        if store is None or not getattr(store, "available", False):
-            continue
-        method = getattr(store, method_name, None)
-        if method is None:
-            return CONFLICT_UNVERIFIABLE
-        try:
-            result = method(*args)
-            value = _extract(result, path)
-        except Exception:  # noqa: BLE001 -- any failure is "cannot verify"
-            return CONFLICT_UNVERIFIABLE
-        if result is None:
-            continue
-        if result.get("property_decode_error"):
-            return CONFLICT_UNVERIFIABLE
-        if value and value != pack_id:
-            return CONFLICT_FOREIGN
-    return None
+    return next((reason for probe in probes if (reason := _check_probe(pack_id, probe)[0])), None)
+
+
+def _check_probe(pack_id: str, probe: _Probe) -> tuple[str | None, Any]:
+    """The conflict of one probe, and the row that it read when there is no conflict."""
+    store, method_name, args, path = probe
+    if store is None or not getattr(store, "available", False):
+        return None, None
+    method = getattr(store, method_name, None)
+    if method is None:
+        return CONFLICT_UNVERIFIABLE, None
+    try:
+        result = method(*args)
+        value = _extract(result, path)
+    except Exception:  # noqa: BLE001 -- any failure is "cannot verify"
+        return CONFLICT_UNVERIFIABLE, None
+    if result is None:
+        return None, None
+    if result.get("property_decode_error"):
+        return CONFLICT_UNVERIFIABLE, None
+    if value and value != pack_id:
+        return CONFLICT_FOREIGN, None
+    return None, result
 
 
 def _check_by_id_axis(graph: Any, node_id: str, pack_id: str) -> str | None:
@@ -523,11 +550,16 @@ def source_identity_conflict(
 # #480: codes for items that a resend of the same input cannot fix. The
 # ``reject_codes`` field of a partial ingest result lists them.
 REJECT_NODE_CONFLICT = "node_identity_conflict"
+REJECT_EDGE_CONFLICT = "edge_identity_conflict"
 REJECT_DERIVED_CONFLICT = "derived_id_conflict"
 REJECT_FOREIGN_PACK = "foreign_pack_identity"
 REJECT_GRAMMAR = "grammar_rejected"
 # #808 W-07: a general write used a version-owned id prefix.
 REJECT_RESERVED_ID = "reserved_id"
+# #662: ``source_writer.validate_source_input`` refused the metadata of a text.
+REJECT_SOURCE_INPUT = "invalid_source_input"
+# #1166: the shape of an item or a text is wrong (``request_items``).
+REJECT_ITEM = "invalid_item"
 
 
 def is_reserved_id(value: Any) -> bool:
@@ -540,10 +572,15 @@ def is_reserved_id(value: Any) -> bool:
     return is_reserved(value)
 
 
-def node_conflict_message(ident: str) -> str:
+def node_conflict_message(ident: str, exc: NodeIdentityConflict) -> str:
     """Report one item the graph rejected because its id already names a
-    different node (#468). Fixed wording: it describes only the rejected
-    item, predicts nothing about a retry, and carries no store detail."""
+    different node (#468).
+
+    When this pack has the node, the text is the one of ``ontology_add_node``: it names
+    what differs, without a value (#1170). Otherwise the wording is fixed and carries no
+    store detail."""
+    if isinstance(exc, StoredNodeDiffersError):
+        return str(exc)
     return f"{ident}: node id already names a different node; this item was not written"
 
 
@@ -563,7 +600,11 @@ def identity_reject_message(kind: str, ident: str, reason: str) -> str:
     if reason == CONFLICT_UNVERIFIABLE:
         return f"{ident}: cannot verify existing ownership on this backend"
     if kind == "edge":
-        return f"{ident}: edge identity is already attributed to a different pack"
+        return (f"{ident}: edge identity is already attributed to a different pack; "
+                "only that pack can write this edge again")
+    if kind == "endpoint":
+        return (f"{ident}: this node is already attributed to a different pack; an edge and both of its nodes "
+                "must be in one pack. Use a node of this pack, or write the edge in the pack that has both nodes")
     if kind == "source":
         return f"{ident}: source identity is already attributed to a different pack"
     return f"{ident}: identity is already attributed to a different pack"
@@ -575,49 +616,82 @@ def identity_rejection(kind: str, ident: str, reason: str) -> IdentityWriteRejec
     return error(identity_reject_message(kind, ident, reason))
 
 
-def resolved_endpoint_pack_conflict(
+def edge_space_mismatch(declared: tuple[str, str], ids: tuple[str, str],
+                        real: tuple[str | None, str | None]) -> EdgeSpaceMismatchError | None:
+    """The refusal when a declared space is not the space of the node (#1103).
+
+    An endpoint whose space is not known passes. A stored space that is not in the
+    grammar is not quoted, because the text can hold any stored value."""
+    from opencrab.grammar.manifest import SPACES
+
+    wrong = [f"node {node_id!r} is in " + (f"space {space!r}" if space in SPACES else "a space that is not in the grammar")
+             + f", not {said!r}"
+             for said, node_id, space in zip(declared, ids, real, strict=True) if space is not None and space != said]
+    if not wrong:
+        return None
+    hint = ("; from_id and to_id look swapped" if declared[0] != declared[1] and real == declared[::-1] else "")
+    return EdgeSpaceMismatchError(f"edge not written: {'; '.join(wrong)}{hint}")
+
+
+def _count_stored(stored: Mapping[tuple[str, str, str], Any], node_id: str, rule: Any, pack_id: str) -> int:
+    """The edges of ``related_nodes`` that count for one requirement of ``node_id``, as in ``packs audit``."""
+    from opencrab.grammar.manifest import node_space
+    from opencrab.pack.gates.relations import is_own_row
+
+    return sum(edge.get("pack_id") == node.get("pack_id") == pack_id
+               and node_space(node.get("space"), kind) == rule.space
+               and not is_own_row(source if target == node_id else target, kind)
+               for (source, _relation, target), (edge, kind, node) in stored.items())
+
+
+def count_related(graph: Any, node_id: str, rule: Any, pack_id: str) -> int:
+    """The number of stored edges in ``pack_id`` that count for one requirement of a node (#1090)."""
+    return _count_stored(graph.related_nodes(node_id, rule.relations, out=rule.direction == "out"), node_id, rule, pack_id)
+
+
+def relation_limit_warnings(graph: Any, key: tuple[str, str, str], types: tuple[str, str],
+                            spaces: tuple[str | None, str | None], pack_id: str) -> list[str]:
+    """Compare a new edge with the maximum numbers that the types of its end nodes declare (#1093).
+
+    Returns a warning for each exceeded ``warn`` item and raises
+    ``RelationLimitError`` for a ``reject`` item. An edge that is stored already
+    adds nothing. Only edges and nodes of ``pack_id`` count, and revision nodes and
+    anchors do not, as in ``packs audit``.
+    The caller checks that both end nodes are in that pack.
+    """
+    from opencrab.grammar.requirements import REJECT, requirements_of
+    from opencrab.pack.gates.relations import is_own_row
+
+    from_id, relation, to_id = key
+    warnings, refused = [], []
+    if is_own_row(from_id, types[0]) or is_own_row(to_id, types[1]):
+        return warnings
+    for direction, node_id, node_type, other in (("out", from_id, types[0], spaces[1]), ("in", to_id, types[1], spaces[0])):
+        for rule in requirements_of(node_type):
+            if rule.max is None or not rule.matches(relation, direction, other):
+                continue
+            stored = graph.related_nodes(node_id, rule.relations, out=direction == "out")
+            if key in stored:
+                continue
+            count = _count_stored(stored, node_id, rule, pack_id)
+            if count >= rule.max:
+                text = f"a {node_type} has {rule}, and node {node_id!r} has {count} already"
+                (refused if rule.severity == REJECT else warnings).append(text)
+    if refused:
+        raise RelationLimitError(f"edge not written: {'; '.join(refused)}")
+    return warnings
+
+
+def resolved_endpoint(
     graph: Any, node_type: str, node_id: str, pack_id: str
-) -> str | None:
+) -> tuple[str | None, dict[str, Any] | None]:
     """Is the endpoint row the writer will actually attach to foreign?
 
     Checks the exact typed row that the caller's ``lookup_node_type`` resolved.
     Global node identity makes that row the only valid endpoint in a qualified
     target; legacy duplicate rows are rejected by the schema gate before a
     writer can attach an edge.
+
+    Returns the conflict, and the row when there is no conflict.
     """
-    return _check_probes(pack_id, [
-        (graph, "get_node", (node_type, node_id), ("pack_id",)),
-    ])
-
-
-def endpoint_pack_conflict(graph: Any, node_id: str, pack_id: str) -> str | None:
-    """Is this edge endpoint attributed to a pack other than ``pack_id``?
-
-    An edge whose endpoints straddle two packs is invisible to its own pack's
-    readers: ``export_edges_scoped`` requires BOTH endpoints to be in scope, so
-    the row exists and never appears. Rather than write that, refuse it.
-
-    Unattributed endpoints pass. Legacy nodes carry no pack_id and the seed
-    scripts still create them; a rule that rejected those would refuse edges
-    over data this repo has not finished migrating (the ``default`` pack in
-    scripts/migrate_pack_ownership.py exists precisely because such rows are
-    still around).
-    """
-    if graph is None or not getattr(graph, "available", False):
-        return None
-    method = getattr(graph, "get_nodes_by_id", None)
-    if method is None:
-        return CONFLICT_UNVERIFIABLE
-    try:
-        rows = method(node_id)
-    except Exception:  # noqa: BLE001
-        return CONFLICT_UNVERIFIABLE
-    try:
-        verdict = classify_by_id_rows(rows, pack_id)
-    except TypeError:
-        return CONFLICT_UNVERIFIABLE
-    if verdict == "foreign":
-        return CONFLICT_FOREIGN
-    if verdict == "unverifiable":
-        return CONFLICT_UNVERIFIABLE
-    return None
+    return _check_probe(pack_id, (graph, "get_node", (node_type, node_id), ("pack_id",)))

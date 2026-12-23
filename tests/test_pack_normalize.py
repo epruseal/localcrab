@@ -9,6 +9,7 @@ from types import MappingProxyType
 
 import pytest
 
+from opencrab.grammar.manifest import SPACES
 from opencrab.pack import normalize
 from opencrab.pack.schema import (
     ALL_SPACES,
@@ -25,6 +26,8 @@ N = normalize
 @pytest.mark.parametrize("src_type", sorted(NODE_TYPE_OVERRIDE))
 def test_override_wins_over_grammar_registration(src_type):
     """NODE_TYPE_OVERRIDE 는 space 까지 바꾼다 — grammar 등록 여부보다 먼저 본다.
+
+    grammar 가 그 타입에 정한 space 를 적은 노드만 예외다(#1140, `test_textunit_evidence_1140.py`).
 
     전 항목을 도는 이유: 우선순위가 실제로 갈리는 것은 **grammar 미등록**인 키뿐이다.
     임의의 한 항목만 보면 그 키가 등록형일 때 순서를 뒤집어도 테스트가 통과한다
@@ -49,24 +52,18 @@ def test_unregistered_type_falls_back_to_space_default():
 def test_registered_type_invalid_for_space_falls_back_again():
     """subject/Document — Document 는 resource 전용이라 subject 에서는 무효다.
 
-    이 3단계가 없으면 add_node 가 ValueError 를 던지고 로더가 skip 으로 삼킨다.
+    이 대체가 없으면 add_node 가 ValueError 를 던지고 로더가 skip 으로 삼킨다.
     """
     assert "Document" in N._GRAMMAR_NODE_TYPES
-    assert "Document" not in N._GRAMMAR_SPACES["subject"]["node_types"]
+    assert "Document" not in SPACES["subject"]["node_types"]
     assert N.resolve_node_space_type("subject", "Document") == SPACE_DEFAULT_TYPE["subject"]
 
 
 def test_space_default_keys_are_all_real_spaces():
-    """2단계(grammar 미등록 -> space 기본형)가 3단계에 흡수되는 전제.
-
-    3단계는 `_allowed` 가 비어 있지 않을 때만 발동한다. SPACE_DEFAULT_TYPE 의 키가
-    전부 실재 space 라면 미등록 타입은 3단계에서도 똑같이 걸리므로 2단계 제거는
-    등가 변이다(적대 검증이 전 조합 differences 0 으로 실증). 이 전제가 깨지면
-    2단계가 유일 경로가 되므로 여기서 못박는다.
-    """
+    """기본형은 실재 space 에만 준다. 없는 space 는 검증이 거부한다."""
     for space in SPACE_DEFAULT_TYPE:
-        allowed = N._GRAMMAR_SPACES.get(space, {}).get("node_types", ())
-        assert allowed, f"{space} 가 grammar 에 없다 — 2단계가 유일 경로가 된다"
+        allowed = SPACES.get(space, {}).get("node_types", ())
+        assert allowed, f"{space} 가 grammar 에 없다"
 
 
 def test_valid_pair_is_left_alone():
@@ -76,7 +73,7 @@ def test_valid_pair_is_left_alone():
 def test_every_space_default_is_valid_in_its_space():
     """SPACE_DEFAULT_TYPE 자체가 무효하면 3단계 귀착이 헛돈다."""
     for space, (out_space, out_type) in SPACE_DEFAULT_TYPE.items():
-        allowed = N._GRAMMAR_SPACES.get(out_space, {}).get("node_types", ())
+        allowed = SPACES.get(out_space, {}).get("node_types", ())
         assert out_type in allowed, f"{space} 의 기본형 {out_space}/{out_type} 이 grammar 에 없다"
 
 
@@ -274,16 +271,13 @@ def test_missing_label_does_not_invent_a_name():
     assert "name" not in props
 
 
-def test_degree_defaults_from_top_level_then_zero():
-    """degree 는 구조 키라 흡수 대상이 아니다 — setdefault 가 유일한 유입 경로다.
-
-    실측(2026-08-04, 전체 팩): 중첩에 있는 노드는 일부이고 나머지는 최상위에만 있거나
-    둘 다 없다. 즉 대부분의 노드가 이 한 줄에 의존한다.
-    """
+def test_only_a_given_degree_is_stored():
+    """degree 는 구조 키라 흡수 대상이 아니다. 주지 않은 값은 0이 아니라 없는 것이다(#1155)."""
     _s, _t, _i, props = N.transform_node("p", _node(degree=7))
     assert props["degree"] == 7
-    _s, _t, _i, props = N.transform_node("p", _node())
-    assert props["degree"] == 0
+    for row in (_node(), _node(degree=None)):
+        assert "degree" not in N.transform_node("p", row)[3]
+    assert N.transform_node("p", _node(degree=0))[3]["degree"] == 0
 
 
 def test_nested_degree_beats_top_level():
@@ -421,7 +415,7 @@ def test_transform_node_flattens_nested_properties():
     """
     _s, _t, _i, props = N.transform_node(
         "p", _node(properties={"d": {"a": 1}, "n": None, "mixed": [1, {"x": 2}]}))
-    assert props["d"] == "{'a': 1}"
+    assert props["d"] == '{"a": 1}'
     assert props["n"] == ""
     assert isinstance(props["mixed"], str)
 
@@ -429,7 +423,7 @@ def test_transform_node_flattens_nested_properties():
 def test_transform_node_flattens_absorbed_legacy_values_too():
     """흡수 경로도 같은 flatten 을 거쳐야 한다 — 최상위에도 중첩 dict 가 올 수 있다."""
     _s, _t, _i, props = N.transform_node("p", _node(레거시={"a": 1}, properties={}))
-    assert props["레거시"] == "{'a': 1}"
+    assert props["레거시"] == '{"a": 1}'
 
 
 def test_transform_node_is_deterministic():
@@ -453,10 +447,10 @@ def test_flatten_keeps_scalar_lists_but_scalar_meta_serializes_them():
     assert N.scalar_meta(d)["xs"] == "[1, 2, 3]"
 
 
-def test_nested_dict_is_stringified_by_flatten():
-    """스토어는 스칼라만 받는다 — dict 를 그대로 두면 적재가 죽는다."""
-    out = N.flatten_props({"d": {"a": 1}})["d"]
-    assert isinstance(out, str) and out == "{'a': 1}"
+def test_nested_dict_becomes_json_text_by_flatten():
+    """객체는 JSON 글로 적는다. 값의 형이 글이라 글을 요구하는 필드도 받는다(#1108)."""
+    out = N.flatten_props({"d": {"a": "가"}})["d"]
+    assert out == '{"a": "가"}'
 
 
 def test_none_handling_differs_between_the_two():
@@ -586,7 +580,7 @@ def test_scalar_meta_preserves_key_order():
     assert list(N.scalar_meta({"z": 1, "a": 2})) == ["z", "a"]
 
 
-def test_flatten_empty_dict_becomes_its_repr():
+def test_flatten_empty_dict_becomes_its_json():
     """빈 dict 는 `""` 가 아니라 `"{}"` 다 — None 과 구분되어야 한다."""
     assert N.flatten_props({"d": {}})["d"] == "{}"
     assert N.flatten_props({"n": None})["n"] == ""
@@ -751,7 +745,7 @@ def test_control_characters_in_property_values_survive():
 
 
 def test_control_characters_survive_flatten_of_nested_values():
-    assert N.flatten_props({"d": {"k": "a\x00b"}})["d"] == "{'k': 'a\\x00b'}"
+    assert N.flatten_props({"d": {"k": "a\x00b"}})["d"] == '{"k": "a\\u0000b"}'
 
 
 # ── 자동채움 클래스: 기존 유효값을 절대 덮지 않는다 ──────────────────────────
@@ -839,7 +833,7 @@ def test_missing_node_type_defaults_to_concept_type():
 
 @pytest.mark.parametrize("space", [None, "", "존재하지않는space"])
 def test_unknown_space_does_not_crash_type_resolution(space):
-    """`_GRAMMAR_SPACES.get(space, {})` 의 기본값을 지우면 None.get 으로 죽는다."""
+    """`SPACE_DEFAULT_TYPE.get(space, ...)` 의 기본값을 지우면 None 을 돌려준다."""
     assert N.resolve_node_space_type(space, "Concept") == (space, "Concept")
 
 
@@ -909,9 +903,9 @@ def _fingerprint(table):
 
 
 TABLE_FINGERPRINTS = {
-    "REL_MAP": ("a269d2029ccf067947cb468fb8880d4e453cb5c5a6f5b0f5c71641f3fbed3516", 55),
+    "REL_MAP": ("aaf34a50a933cd8e7472fc912c8906c1011dd2c3c2ee7a863f449733558676ef", 54),
     "REVERSE_RELATIONS": ("b9ac61265dba3b6a955bbb4178d6fde0692b2443e53740075f1ba894fc1b012b", 3),
-    "LABEL_SPACE_OVERRIDE": ("e500bcbe982f3bb6b33c45ea056ef178567ee0c544c6b77afaf025a36c99858e", 50),
+    "LABEL_SPACE_OVERRIDE": ("5b5a1a3aaa892d4fa16dc422924c4cc59a5ffbcc766770f26499138412508596", 59),
     "NODE_TYPE_OVERRIDE": ("a78048f4610c345c16416bf2c2faf603787eeda39528e328eb63824f5f1c0b36", 81),
     "SPACE_DEFAULT_TYPE": ("281b8aa6600302f054040006c7402bdbcee2d9cfa9bc6fcabe7fd102ee4f1398", 9),
 }
@@ -960,7 +954,6 @@ JUDGMENT_MAPPINGS = {
     "ACHIEVES": "contributes_to",
     "AFFECTS": "optimizes",
     "CONSTRAINS": "governs",
-    "CONTAINS_TURN": "describes",
     "DEPENDS_ON": "related_to",
     "ENABLES": "contributes_to",
     "EVIDENCES": "contains",
@@ -990,7 +983,7 @@ class TestOverrideTakesPrecedenceOverRelMap:
 
     실측: 비반전 override 45 건 중 **38 건이 REL_MAP 폴백과 다른 relation** 을 낸다.
     `SUPPORTS` 를 예로 들면 폴백은 `supports` 지만 lever->evidence 에서는
-    `evidenced_by`, policy->evidence 에서는 `cites` 다. return 이 사라지면 그 38 건이
+    `evidenced_by`, resource->evidence 에서는 `derived_from` 다. return 이 사라지면 그 38 건이
     조용히 폴백 값으로 실린다 — 라이브에서 근거 연결의 의미가 바뀐다.
     """
 
@@ -1030,7 +1023,7 @@ class TestOverrideTakesPrecedenceOverRelMap:
         assert N.resolve_edge("SUPPORTS", "lever", "evidence") == \
             ("lever", "evidenced_by", "evidence", False)
         assert N.resolve_edge("SUPPORTS", "policy", "evidence") == \
-            ("policy", "cites", "evidence", False)
+            ("policy", "supports", "evidence", False)
 
 
 def test_rel_map_partitions_into_identity_and_judgment():
@@ -1128,7 +1121,7 @@ def test_every_reverse_relation_is_declared_in_rel_map():
 @pytest.mark.parametrize("name", ["NODE_TYPE_OVERRIDE", "SPACE_DEFAULT_TYPE"])
 def test_every_type_table_target_is_valid_in_its_space(name):
     bad = [(k, v) for k, v in _table(name).items()
-           if v[1] not in N._GRAMMAR_SPACES.get(v[0], {}).get("node_types", ())]
+           if v[1] not in SPACES.get(v[0], {}).get("node_types", ())]
     assert not bad, f"{name} 의 무효 (space, node_type): {bad}"
 
 

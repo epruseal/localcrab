@@ -90,6 +90,7 @@ def apply_promotion_package(
             graph_write_failed,
         )
         from opencrab.pack.ownership import resolve_write_pack
+        from opencrab.pack.request_items import item_problems, package_problem
         from opencrab.pack.write_gate import reject_boundary_identity
         from opencrab.stores._single_file import reject_single_root
         from opencrab.stores.factory import (
@@ -98,6 +99,7 @@ def apply_promotion_package(
             make_doc_store,
             make_graph_store,
             make_sql_store,
+            refuse_unready_folder,
         )
     except ImportError as exc:
         raise ImportError(
@@ -111,6 +113,17 @@ def apply_promotion_package(
     edge_receipts: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
+    # #1166: the same checks as harness_promotion_apply. The model accepts a name that it
+    # does not know and drops what is under it.
+    if problem := package_problem(raw):
+        return {
+            "package_id": package.package_id, "node_receipts": [], "edge_receipts": [],
+            "errors": [{"error": problem}], "dry_run": dry_run,
+            "summary": {"nodes_written": 0, "edges_written": 0, "errors": 1},
+        }
+    refused_nodes = item_problems("node", raw.get("nodes", []))
+    refused_edges = item_problems("edge", raw.get("edges", []))
+
     if dry_run:
         # Validate grammar + schema without writing
         from opencrab.grammar.validator import (
@@ -118,7 +131,10 @@ def apply_promotion_package(
             validate_node,
             validate_node_properties,
         )
-        for node in package.nodes:
+        for index, node in enumerate(package.nodes):
+            if index in refused_nodes:
+                errors.append({"index": index, "error": refused_nodes[index]})
+                continue
             r = validate_node(node.space, node.node_type)
             if not r.valid:
                 errors.append({"node_id": node.node_id, "error": r.error})
@@ -135,7 +151,10 @@ def apply_promotion_package(
                     })
         # #612: grammar only, as in the MCP twin (#40). This reads no store, so it
         # does not check endpoint existence, property rules or pack permission.
-        for edge in package.edges:
+        for index, edge in enumerate(package.edges):
+            if index in refused_edges:
+                errors.append({"index": index, "error": refused_edges[index]})
+                continue
             er = validate_edge(edge.from_space, edge.to_space, edge.relation)
             if not er.valid:
                 errors.append({"edge": _edge_label(edge), "error": er.error})
@@ -165,6 +184,9 @@ def apply_promotion_package(
     # write.lock 앞에서 결속을 판정하고, 첫 factory 호출이 열린 공유 객체를 재사용하게 한다(#671).
     if not settings.single_sqlite_file:
         reject_single_root(settings.local_data_dir)
+    if settings.is_local:
+        # 저장소를 여는 것만으로 없어진 파일 자리에 빈 파일이 생긴다(#973).
+        refuse_unready_folder(settings, need_user=False)
     with hold_single_file(settings), write_lock(settings.local_data_dir):
         graph = make_graph_store(settings)
         docs = make_doc_store(settings)
@@ -190,6 +212,9 @@ def apply_promotion_package(
 
         for index, node in enumerate(package.nodes):
             item = {"node_id": node.node_id, "index": index}
+            if index in refused_nodes:
+                errors.append({"index": index, "error": refused_nodes[index]})
+                continue
             try:
                 result = builder.add_node(
                     space=node.space,
@@ -216,6 +241,9 @@ def apply_promotion_package(
 
         for index, edge in enumerate(package.edges):
             item = {"edge": _edge_label(edge), "index": index}
+            if index in refused_edges:
+                errors.append({"index": index, "error": refused_edges[index]})
+                continue
             try:
                 # #39: edge properties are stored now, so apply the same
                 # reserved identity key check the MCP dispatch applies to
@@ -238,6 +266,7 @@ def apply_promotion_package(
                     "receipt_id": result.get("receipt_id"),
                     "receipt_ts": result.get("receipt_ts"),
                     "stores": stores,
+                    **({"warnings": result["warnings"]} if result.get("warnings") else {}),
                 })
                 if graph_write_failed(stores or {}):
                     errors.append({**item, "error": GRAPH_WRITE_NOT_CONFIRMED, "stores": stores})
@@ -269,12 +298,12 @@ def apply_promotion_package(
             from opencrab.billing.hooks import BillingHooks
 
             billing_status["billed_node_count"] = nodes_written
-            if nodes_written > 0:
+            if nodes_written or edges_written:  # #115: the event keeps the edge count too
                 # issue #105: billing gets its own SQLite file in sqlite mode
                 # (no-op passthrough to `sql` in pg) -- see
                 # make_billing_sql_store's docstring.
                 billing_result = BillingHooks(make_billing_sql_store(settings, sql)).on_harness_apply(
-                    tenant_id, subject_id, package.package_id, nodes_written
+                    tenant_id, subject_id, package.package_id, nodes_written, edges_written
                 )
                 if not billing_result.get("ok"):
                     billing_status["ok"] = False

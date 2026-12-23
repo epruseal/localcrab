@@ -1,9 +1,9 @@
 {
-  "description": "Record versions and events with their valid period or event time. The argument batch is one batch: {pack_id, items, sources, dry_run}. One call is one transaction: every item is written or none is. Each item declares the target state of one version (op=record) or closes its current state (op=retract). The server computes version_id and content_id and reports the result of each item: recorded, unchanged, corrected or retracted. To retry, send the same batch again; a committed item answers unchanged. A change to a recorded version needs expected (from an earlier response or a dry_run), else version_precondition_required. dry_run=true writes nothing and reports the stored state and the expected result of each item. The caller cannot set recorded time, sequence or recorder. The item format is docs/issue-808-write-contract.md section 7.",
+  "description": "Record versions and events with their valid period or event time. One batch is written completely or not at all. To retry, send the same batch again. dry_run=true writes nothing. Details: tool_search.",
   "inputSchema": {
     "properties": {
       "batch": {
-        "description": "One version batch. Keys: pack_id (your pack), items (one item per version key: op, target, version, content, time, source_dates, evidence, predecessor, expected), sources ({source_key: {time_zone}}), dry_run (boolean).",
+        "description": "One batch: {pack_id, items, sources, dry_run}. Item format: docs/issue-808-write-contract.md section 7.",
         "properties": {
           "dry_run": {
             "type": "boolean"

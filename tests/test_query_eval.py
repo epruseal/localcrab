@@ -493,6 +493,47 @@ def test_a_leg_that_failed_only_in_the_whole_scope_search_fails_the_pool(world, 
     assert capsys.readouterr().err.strip() == "ERROR leg_error_fts: node" and asked == ["node one"]
 
 
+@pytest.mark.parametrize(("leg", "store", "method", "good"), [
+    ("fts", "docs", "keyword_search", 2), ("vector", "vector", "query", 2), ("bm25", "docs", "node_bm25_search", 3)])
+def test_a_leg_that_failed_only_when_the_pool_asks_it_alone(world, monkeypatch, capsys, leg, store, method, good):
+    """pool의 두 질의가 성공한 뒤 레그 하나를 직접 부를 때의 실패다. 키워드의 셋 가운데 하나는 자동 선택의 탐침이다."""
+    _prepare(world)
+    original, asked = qe.Legs.__init__, []
+
+    def broken(self, ctx):
+        call = getattr(ctx[store], method)
+
+        def late(*args, **kwargs):
+            asked.append(1)
+            if len(asked) > good:
+                raise RuntimeError("비밀 자료")
+            return call(*args, **kwargs)
+        setattr(ctx[store], method, late)
+        original(self, ctx)
+
+    monkeypatch.setattr(qe.Legs, "__init__", broken)
+    assert qe.main(_args(world, "pool", "pool")) == 1
+    assert capsys.readouterr().err.strip() == f"ERROR leg_error_{leg}: node"
+
+
+@pytest.mark.parametrize("command", ["run", "pool"])
+def test_a_query_whose_legs_all_failed_names_a_leg(world, monkeypatch, capsys, command):
+    _prepare(world)
+    original = qe.Legs.__init__
+
+    def broken(self, ctx):
+        def fail(*_args, **_kwargs):
+            raise RuntimeError("비밀 자료")
+        for _leg, store, method in qe.Legs.SITES[:3]:
+            setattr(ctx[store], method, fail)
+        original(self, ctx)
+
+    monkeypatch.setattr(qe.Legs, "__init__", broken)
+    assert qe.main(_args(world, command, "out")) == 1
+    error = capsys.readouterr().err
+    assert "leg_error_bm25" in error and "비밀" not in error and "unexpected" not in error
+
+
 def test_auto_pack_run_keeps_the_chosen_pack(world, capsys):
     _prepare(world)
     assert qe.main([*_args(world, "run", "auto.json"), "--auto-pack"]) == 0
@@ -697,6 +738,15 @@ def test_result_names_the_pieces_it_shows(world):
             "pack_id": pack, "node_id": "n1", "document_id": "law"}}
         assert identity.result(_item(world, "n1", "vector text one"), pieces) == {
             "seen": [[row]], "of": [(pack, "document", "law"), node]}
+        # 노드의 색인용 글을 담은 행은 노드와 같은 조각이다. 결과에는 그 글이 나오지 않는다(#1068).
+        real, own = ctx["vector"].get_by_id, (pack, "row", "n1")
+        ctx["vector"].get_by_id = lambda _id: {"document": "n1 Document node one pack id p", "metadata": {
+            "pack_id": pack, "source": pack, "node_id": "n1", "space": "resource"}}
+        assert identity.result(_item(world, "n1", "node one"), {(pack, "n1"): {own: "n1 Document node one"}}) == {
+            "seen": [[node, own]], "of": []}
+        # 읽을 노드가 없어 글이 비면 그 행이 보인 것이 아니다.
+        assert identity.result(_item(world, "n1", ""), {(pack, "n1"): {own: "n1"}})["seen"] == [[node]]
+        ctx["vector"].get_by_id = real
         # 글이 보이지 않는 조각은 세지 않는다.
         assert identity.result(_item(world, "n1", "node one"), pieces) == {"seen": [[node]], "of": []}
         # 응답에 적힌 접힘은 믿지 않고 실제 구성원만 센다.

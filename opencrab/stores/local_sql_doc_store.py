@@ -18,7 +18,7 @@ SCHEMA DESIGN:
     Three tables hold the three logical collections:
         doc_nodes   — upserted node docs (space × node_id PK)
         doc_sources — ingested source records (source_id PK)
-        audit_log   — append-only event log (uuid4 PK, indexed by timestamp)
+        audit_log   — append-only event log (UUIDv7 PK, indexed by timestamp)
 
     properties / metadata / details are stored as JSON TEXT.  Structured
     columns are avoided because the dict schema is open and varies by caller.
@@ -49,7 +49,7 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -61,7 +61,7 @@ from opencrab.stores import _source_fts_rank as _frank
 from opencrab.stores import _source_fts_sqlite as _sfts
 from opencrab.stores._graph_common import decode_properties
 from opencrab.stores._sql_dialect import SQLITE
-from opencrab.stores._sql_doc_base import DOC_STORE_SCHEMA, _SqlDocStoreBase
+from opencrab.stores._sql_doc_base import DOC_STORE_SCHEMA, DOCUMENT_INDEXES, _SqlDocStoreBase
 from opencrab.stores._sqlite_base import _SqliteConnMixin, ddl_is_noop
 
 logger = logging.getLogger(__name__)
@@ -193,16 +193,18 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         # #667: ``close`` also runs from inside ``_init_db`` (bootstrap lock timeout), before
         # the token source exists.
         token = getattr(self, "_bm25_token", None)
-        if token is not None:
-            token.close()
-        # #814: the read connections belong to this store, also on a shared file.
-        lock = getattr(self, "_fts_read_lock", None)
-        if lock is not None:
-            with lock:
-                read_conns, self._fts_read_conns = self._fts_read_conns, []
-            for conn in read_conns:
-                self._discard_conn(conn)
-        super().close()
+        try:
+            if token is not None:
+                token.close()
+            # #814: the read connections belong to this store, also on a shared file.
+            lock = getattr(self, "_fts_read_lock", None)
+            if lock is not None:
+                with lock:
+                    read_conns, self._fts_read_conns = self._fts_read_conns, []
+                for conn in read_conns:
+                    self._discard_conn(conn)
+        finally:
+            super().close()  # #985: 앞의 닫기가 실패해도 공유 파일의 소유를 푼다.
 
     def _init_db(self) -> None:
         """
@@ -245,7 +247,11 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 try:
                     conn = self._conn  # 이 스레드 커넥션 생성 + WAL pragma
                     cur = conn.cursor()
-                    for ddl in SQLITE.render_ddl(DOC_STORE_SCHEMA):
+                    new = cur.execute(
+                        "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='doc_nodes'").fetchone() is None
+                    # #975: 선택 색인은 새 저장소에만 만든다. 있는 저장소는 운영자의 명령이 만든다.
+                    optional = [SQLITE.render_index(index) for index in DOCUMENT_INDEXES] if new else []
+                    for ddl in (*SQLITE.render_ddl(DOC_STORE_SCHEMA), *optional):
                         cur.execute(ddl)
                     conn.commit()
                     self._available = True
@@ -307,6 +313,19 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             logger.warning("LocalSQLDocStore bootstrap lock failed: %s", exc)
             self._available = False
             return
+
+    def set_document_indexes(self, names: Iterable[str], present: bool) -> list[str]:
+        """``names``의 선택 색인을 만들거나 지우고, 만들거나 지운 이름을 낸다(#975, #1056)."""
+        wanted = set(names)
+
+        def check(conn: sqlite3.Connection) -> None:
+            tables = {row[0] for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
+            if not {index.table for index in DOCUMENT_INDEXES} <= tables:
+                raise RuntimeError("the document tables are missing")
+
+        self._require_available()
+        return self._set_optional_indexes(
+            [index for index in DOCUMENT_INDEXES if index.name in wanted], present, check, DOCUMENT_INDEXES)
 
     def _init_node_bm25(self) -> None:
         """#541: create or check the node BM25 index in one transaction.
@@ -671,38 +690,8 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         with self._own_tx(conn, "BEGIN IMMEDIATE"):
             return step(conn)
 
-    @contextlib.contextmanager
-    def _own_tx(self, conn: Any, begin: str = "BEGIN") -> Iterator[None]:
-        """Run the block in a transaction that this method opens and always ends (#832).
-
-        An interrupt (progress handler) can stop ``BEGIN`` after it opened the transaction and
-        can stop ``COMMIT`` before it ended it. So both are inside the guard, and an error rolls
-        back. The first error goes to the caller. A transaction that the caller already holds
-        makes ``BEGIN`` fail and is left alone.
-        """
-        outer = conn.in_transaction
-        try:
-            conn.execute(begin)
-            yield
-            conn.commit()
-        except BaseException:
-            if not outer:
-                self._abort_tx(conn)
-            raise
-
-    def _abort_tx(self, conn: Any) -> None:
-        """Roll back. Drop the connection when that fails, so no later read joins the transaction."""
-        try:
-            conn.rollback()
-        except BaseException as exc:  # noqa: BLE001 -- the caller raises the first error
-            logger.warning("rollback failed: %s", type(exc).__name__)
-        try:
-            if not conn.in_transaction:
-                return  # An interrupted rollback can also end the transaction.
-        except sqlite3.ProgrammingError:
-            return  # ``close`` closed the connection. A closed store must not open a new one.
-        if self._private_db:
-            return  # The data exists only on this connection.
+    def _drop_stuck_conn(self, conn: Any) -> None:
+        """The search connection of the thread (``_fts_read_conn``) has its own holder."""
         holder = getattr(self._fts_read, "holder", None)
         if holder is not None and holder.conn is conn:
             self._drop_read_conn(conn)
@@ -857,14 +846,15 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         self._require_available()
         import contextlib
         import os
-        import uuid
 
+        from opencrab.common.ids import time_ordered_id
         from opencrab.stores._json import dump_props
 
-        event_id = str(uuid.uuid4())
+        event_id = time_ordered_id()
         from opencrab.locking import write_lock
 
-        transaction = self._shared.joined_tx() if self._shared.in_unit_of_work else self._shared.unit_of_work()
+        # 적재기도 이 길로 쓴다. 커밋 뒤의 체크포인트가 실패해도 예외 원문을 로그에 적지 않는다(#1197).
+        transaction = self._shared.joined_tx() if self._shared.in_unit_of_work else self._shared.unit_of_work(safe_log=True)
         lock = contextlib.nullcontext() if self._shared.in_unit_of_work else write_lock(
             os.path.dirname(self._shared.db_path)
         )
@@ -1105,19 +1095,27 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
     def source_fts_report(self) -> dict[str, Any]:
         """#642: counts of the source FTS rows from one read snapshot."""
         self._require_available()
-        return _sfts.report(self._conn)
+        conn = self._conn
+        with contextlib.nullcontext() if conn.in_transaction else self._own_tx(conn):
+            return _sfts.report(conn)
 
     def prune_orphan_source_fts(self) -> dict[str, Any]:
         """#642: delete the FTS rows that have no doc_sources row.
 
         One write transaction finds and deletes the rows. Only the operator
         command ``packs source-fts-orphans --apply`` calls this method, under
-        write.lock.
+        write.lock. An orphan row has no pack, so the single SQLite file opens
+        the unit of work itself, as ``node_bm25_rebuild`` does (#686).
         """
         self._require_available()
         if not self._fts_ok:
             raise RuntimeError("the source FTS index is not available")
-        with self._tx(immediate=True) as conn:
+        shared = self._shared
+        transaction = self._tx(immediate=True) if shared is None else shared.unit_of_work()
+        with self._bootstrap_lock(), transaction as conn:
+            if shared is not None:
+                shared._require_unshadowed_storage(conn)
+                _sfts.require_definitions(conn)
             return _sfts.prune_orphans(conn)
 
     def keyword_search(

@@ -48,6 +48,7 @@ CHILD_TIMEOUT = {True: 120.0, False: 900.0}
 POLL = 0.02
 
 PROBE_COVERAGE = "auto_pack_probe_coverage"
+PROBE_FAILED = "auto_pack_probe_failed"
 HARD_CLASSES = ("leak", "dup", "scope_error", "warning_dropped")
 # Worst first. "unavailable" is outside the order (D1b only, design 3.6).
 VERDICT_RANK = {"not_injected": -1, "inconsistent": 0, "silent_partial": 1,
@@ -105,8 +106,9 @@ def surface_violations(reference: dict[str, dict[str, Any]], observed: dict[str,
             out.append(f"{qid}:bm25: unflagged result differs from the oracle")
         if rows_unchanged and not obs["combined_cov"] and obs["combined_ids"] != ref["combined_ids"]:
             out.append(f"{qid}:combined: unflagged result differs from the reference")
+        flagged = {PROBE_COVERAGE, PROBE_FAILED} & {*obs["selection_warnings"]}
         for miss in ("wrong_pack", "no_pack"):
-            if obs[miss] and not ref[miss] and PROBE_COVERAGE not in obs["selection_warnings"]:
+            if obs[miss] and not ref[miss] and not flagged:
                 out.append(f"{qid}: {miss} without {PROBE_COVERAGE}")
     return out
 
@@ -2302,6 +2304,7 @@ def _actor_cli(role: str, directory: Path, args: argparse.Namespace) -> int:
             store.node_bm25_backfill_step = slow_step
         _tag("opened", {"available": store.available, "supports": store.supports_node_bm25})
         _wait_go(args)
+        cli._close_with_command(store)
         return SimpleNamespace(doc=store)
 
     cli._make_stores = make
@@ -2558,26 +2561,26 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
-    run.add_argument("--corpus", required=True)
-    run.add_argument("--work", required=True)
-    run.add_argument("--run-root", required=True)
-    run.add_argument("--out", required=True)
+    run.add_argument("--corpus", type=os.path.expanduser, required=True)
+    run.add_argument("--work", type=os.path.expanduser, required=True)
+    run.add_argument("--run-root", type=os.path.expanduser, required=True)
+    run.add_argument("--out", type=os.path.expanduser, required=True)
     run.add_argument("--scenarios", default="")
     sb.add_lifecycle_options(run)
     actor = sub.add_parser("actor")
     actor.add_argument("role", choices=("backfill", "verify", "drop", "status", "open", "writer",
                                         "search", "enospc"))
-    actor.add_argument("--dir", required=True)
-    actor.add_argument("--corpus", required=True)
+    actor.add_argument("--dir", type=os.path.expanduser, required=True)
+    actor.add_argument("--corpus", type=os.path.expanduser, required=True)
     actor.add_argument("--timeout", type=int, required=True)
     actor.add_argument("--fsize-limit", type=int, default=0)
     actor.add_argument("--batch", type=int, default=500)
     actor.add_argument("--max-seconds", type=float, default=None)
     actor.add_argument("--fail-key", default="")
     actor.add_argument("--wait-go", action="store_true")
-    actor.add_argument("--plan", default="")
+    actor.add_argument("--plan", type=os.path.expanduser, default="")
     actor.add_argument("--max-fail", type=int, default=10**9)
-    actor.add_argument("--search-file", default="")
+    actor.add_argument("--search-file", type=os.path.expanduser, default="")
     actor.add_argument("--write-id", default="")
     actor.add_argument("--loop", action="store_true")
     actor.add_argument("--slow-drain", action="store_true")

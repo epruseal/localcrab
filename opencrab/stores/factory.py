@@ -18,6 +18,11 @@ import threading
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
+from opencrab.stores._data_folder import (
+    refuse_folder_without_user,
+    refuse_missing_registry,
+    refuse_missing_store_files,
+)
 from opencrab.stores._legacy_data import (
     legacy_data_present,
     refuse_empty_store_files,
@@ -105,7 +110,8 @@ def _single_mode_checks(settings: Settings) -> str:
     # 둘이 갈라지면 write.lock이 서로 다른 파일이 되므로 둘 다 root와 같아야 한다.
     if os.path.realpath(settings.local_data_dir) != root:
         raise RuntimeError(message)
-    env_dir = os.environ.get("LOCAL_DATA_DIR")
+    # 폴더를 인자로 받은 명령은 그 폴더의 잠금을 직접 잡으므로 환경변수와 달라도 된다(#973).
+    env_dir = "" if getattr(settings, "folder_given", False) else os.environ.get("LOCAL_DATA_DIR")
     if env_dir:
         from opencrab.config import expand_user_path
 
@@ -182,6 +188,23 @@ def _build_on_single_file(shared: Any, build: Any) -> Any:
             raise
 
 
+def _refuse_new_root(settings: Settings, store: Any) -> Any:
+    """저장소를 여는 동안 폴더가 단일 파일이 되었으면 닫고 거부한다(#973). 아니면 그대로 돌려준다.
+
+    생성자는 이 거부를 비가용으로 바꾼다. 여기서 이유를 알린다. 벡터 파일이 폴더 밖에 있으면 생성자가 보지 못한다.
+    """
+    from opencrab.stores._single_file import UnreadableFolderError, reject_single_root
+
+    try:
+        reject_single_root(settings.local_data_dir)
+    except UnreadableFolderError:
+        pass  # 볼 수 없는 폴더의 저장소는 비가용이다(#700).
+    except BaseException:
+        store.close()
+        raise
+    return store
+
+
 def make_graph_store(settings: Settings) -> Any:
     """Return PGGraphStore (pg) or LocalGraphStore (sqlite).
 
@@ -196,6 +219,7 @@ def make_graph_store(settings: Settings) -> Any:
         with _reserved_single_file(path) as shared:
             return _build_on_single_file(shared, lambda: LocalGraphStore(db_path=path, shared=shared))
     refuse_empty_store_files(settings)
+    refuse_missing_store_files(settings)
     refuse_empty_vector_table(settings, make_vector_store)
     if settings.storage_mode == "pg":
         from opencrab.stores.pg_graph_store import PGGraphStore
@@ -204,7 +228,7 @@ def make_graph_store(settings: Settings) -> Any:
     else:
         from opencrab.stores.local_graph_store import LocalGraphStore
 
-        graph = LocalGraphStore(db_path=os.path.join(settings.local_data_dir, "graph.db"))
+        graph = _refuse_new_root(settings, LocalGraphStore(db_path=os.path.join(settings.local_data_dir, "graph.db")))
     try:
         refuse_unmigrated_graph(settings, graph)
     except BaseException:
@@ -217,10 +241,36 @@ def refuse_unmigrated_setup(settings: Settings) -> None:
     """로컬 사용자를 만들거나 만들라고 안내하기 전에 시작 검사를 먼저 한다(#773).
 
     안내대로 ``opencrab init``을 실행하면 옮기지 않은 옛 데이터 옆에 빈 저장소가 생긴다. 옛 데이터가
-    없으면 저장소를 열지 않는다. 단일 파일 배치는 사용자를 만들지 않으므로 대상이 아니다.
+    없으면 저장소를 열지 않는다. 단일 파일 배치는 사용자를 만들지 않으므로 대상이 아니다. 로컬 SQLite는
+    파일을 읽기만 해서 답하므로 이 검사가 잠금 파일을 남기지 않는다. 단일 root는 먼저 거부한다. 그 폴더에도
+    ``opencrab init``을 권하지 않는다.
     """
-    if not settings.single_sqlite_file and legacy_data_present(settings):
+    if settings.single_sqlite_file:
+        return
+    if settings.is_local:
+        from opencrab.stores._single_file import reject_single_root
+
+        reject_single_root(settings.local_data_dir)
+    if not legacy_data_present(settings):
+        return
+    if settings.is_local:
+        refuse_empty_store_files(settings)
+        refuse_empty_vector_table(settings, make_vector_store)
+    else:
         make_graph_store(settings).close()
+
+
+def refuse_unready_folder(settings: Settings, *, need_user: bool = True) -> None:
+    """덜 갖춰진 데이터 폴더로 시작하지 않는다. 저장소를 하나라도 열기 전에 부른다(#973).
+
+    순서가 안내를 정한다. 단일 root, 옛 데이터, 없어진 파일이 있는 폴더에 ``opencrab init``부터 권하지 않는다.
+    ``need_user=False``는 사용자를 만들거나 만들라고 안내하기 직전과, 사용자 없이도 도는 진단 명령이 쓴다.
+    """
+    refuse_unmigrated_setup(settings)
+    refuse_missing_registry(settings)
+    refuse_missing_store_files(settings, at_start=True)
+    if need_user:
+        refuse_folder_without_user(settings)
 
 
 def _make_kure_embedding_function(settings: Settings) -> Any:
@@ -308,16 +358,22 @@ def make_vector_store(settings: Settings) -> Any:
 
                 return _build_on_single_file(shared, build)
 
+        from opencrab.stores._single_file import reject_single_root
+
+        # 벡터 파일이 하위 폴더나 밖에 있으면 생성자의 검사가 데이터 폴더를 보지 못한다(#973).
+        reject_single_root(settings.local_data_dir)
+        refuse_missing_store_files(settings)
         db_path = os.path.join(settings.local_data_dir, settings.vector_db_file)
         ef = _make_kure_embedding_function(settings)
-        return SqliteVecStore(
+        return _refuse_new_root(settings, SqliteVecStore(
             db_path=db_path,
             embedding_function=ef,
             dim=settings.embed_dim,
             collection_name=settings.vector_collection,
             ann=settings.vector_ann,
             ann_coarse_k=settings.vector_ann_coarse_k,
-        )
+            guard_existing_table=True,
+        ))
 
     if backend == "pgvector":
         from opencrab.stores.pg_vector_store import PgVectorStore
@@ -364,8 +420,9 @@ def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
 
         from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
+        refuse_missing_store_files(settings)
         db_path = Path(settings.local_data_dir) / "doc_store.db"
-        docs: Any = LocalSQLDocStore(str(db_path))
+        docs = _refuse_new_root(settings, LocalSQLDocStore(str(db_path)))
         warn_unread_json_documents(settings, docs)
         return docs
     from opencrab.stores.pg_doc_store import PgDocStore
@@ -458,6 +515,9 @@ def make_auth_sql_store(settings: Settings) -> Any:
     if settings.is_local:
         from pathlib import Path
 
+        from opencrab.stores._single_file import reject_single_root
+
+        reject_single_root(settings.local_data_dir)  # 살펴볼 수 없는 폴더를 이유 있게 거부한다(#700).
         if not Path(settings.local_data_dir, "opencrab.db").is_file():
             return None
         return SQLStore(url=settings.sqlite_url, create_tables=False)
@@ -468,7 +528,7 @@ def make_billing_sql_store(settings: Settings, sql_store: Any) -> Any:
     """Return the SQLStore ``BillingHooks`` should use.
 
     issue #105: billing_events used to share `sql_store`'s file/engine with
-    ontology_nodes/impact_records/lever_simulations — tables written under
+    ontology_nodes/ontology_edges — tables written under
     the cross-process write.lock. SQLite's default (non-WAL) journal mode
     takes a whole-FILE write lock, so an unlocked billing insert could block
     behind, or lose to, an unrelated long write (e.g. bulk pack_ingest) for

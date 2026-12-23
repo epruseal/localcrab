@@ -441,12 +441,12 @@ def _make_read_only(ctx: dict[str, Any]) -> Callable[[], None]:
 class Legs:
     """저장소의 조회 자리에서 레그의 호출 수, 예외와 찾은 조각을 모은다.
 
-    검색 경로는 예외를 빈 결과로 바꾸고, 벡터 행과 원문의 id를 결과에 남기지 않는다. 그래서 저장소의 반환값에서 읽는다.
+    검색 경로는 단계의 예외를 경고로 바꾸고(#1128), 벡터 행과 원문의 id를 결과에 남기지 않는다. 그래서 저장소의 반환값에서 읽는다.
     """
 
     SITES = (("vector", "vector", "query"), ("bm25", "docs", "node_bm25_search"),
              ("fts", "docs", "keyword_search"), ("graph", "graph", "find_neighbors"))
-    # 팩 자동 선택이 팩마다 찾아보는 자리. 실패하면 제품은 점수의 척도가 다른 길로 조용히 바꾼다.
+    # 팩 자동 선택이 팩마다 찾아보는 자리. 실패하면 제품은 점수의 척도가 다른 길로 바꾸고 경고만 남긴다.
     PROBE = ("probe", "docs", "keyword_search_per_pack")
     PIECES = {"vector": ("row", "id", "document"), "fts": ("source", "source_id", "text")}
 
@@ -539,6 +539,7 @@ class Identity:
         self.ctx = ctx
         self.props = functools.lru_cache(maxsize=4096)(self._props)
         self.group = functools.lru_cache(maxsize=4096)(self._group)
+        self.node_row = functools.lru_cache(maxsize=4096)(self._node_row)
 
     def _props(self, pack: str, node_id: str) -> dict[str, Any] | None:
         found = self.ctx["graph"].get_node_by_id_scoped(node_id, [pack])
@@ -563,6 +564,13 @@ class Identity:
             (pack, value)).fetchone()
         return None if found is None else ("", json.loads(found[0]))
 
+    def _node_row(self, ident: Ident) -> bool:
+        """노드의 색인용 글을 담은 벡터 행인가. 결과에는 그 글이 아니라 노드의 내용이 나온다(#1068)."""
+        from opencrab.ontology.result_text import is_node_document
+
+        found = self.read(ident) if ident[1] == "row" else None
+        return found is not None and is_node_document(ident[2], found[1])
+
     def _group(self, ident: Ident) -> tuple[frozenset[Ident], frozenset[Ident]]:
         """조각 하나의 (같은 조각의 id 묶음, 그 조각이 속한 노드와 문서)."""
         found = self.read(ident)
@@ -574,7 +582,7 @@ class Identity:
         if kind != "node":
             owner = (pack, "node", str(props.get("node_id") or value))
             if (node := self.read(owner)) is not None:
-                (same if _squash(text) in _squash(node[0]) else of).add(owner)
+                (same if self.node_row(ident) or _squash(text) in _squash(node[0]) else of).add(owner)
                 of |= _documents(pack, node[1])
         return frozenset(same), frozenset(of | _documents(pack, props))
 
@@ -590,7 +598,7 @@ class Identity:
             if not (isinstance(pack, str) and pack and item.node_id):
                 continue
             shown = [i for i, text in pieces.get((pack, item.node_id), {}).items()
-                     if text and text[:200] in (item.text or "")]
+                     if item.text and text and (self.node_row(i) or text[:200] in item.text)]
             groups = [self.group(i) for i in shown] or [self.group((pack, "node", item.node_id))]
             seen |= {same for same, _ in groups if same}
             of |= {i for _, more in groups for i in more}
@@ -655,6 +663,8 @@ def _dispatch(row: dict[str, Any], legs: Legs, limit: int, auto_pack: bool) -> t
                                                   **row.get("args", {})})
     except Exception:  # noqa: BLE001 -- 예외의 글에는 자료가 들어갈 수 있다
         raise EvalError("query_exception") from None
+    if legs.errors:  # 세 검색이 모두 실패한 답은 오류다. 어느 레그인지가 먼저다.
+        raise EvalError(str(legs.problem()))
     if not isinstance(answer, dict) or "error" in answer or legs.outcome is None:
         raise EvalError("query_error")
     if problem := legs.problem():
@@ -819,6 +829,19 @@ def _candidates(row: dict[str, Any], ways: dict[str, list[list[Ident]]], identit
 def _pool_one(row: dict[str, Any], ctx: dict[str, Any], identity: Identity, legs: Legs, scope: set[str],
               direct: list[Ident]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """질의 하나의 후보와, 후보마다 어느 길의 몇 위였는지."""
+    from opencrab.ontology.leg_failure import LegFailedError
+    from opencrab.versions.coords import ReadError
+
+    try:
+        return _pool_ways(row, ctx, identity, legs, scope, direct)
+    except (LegFailedError, ReadError):  # 직접 부른 레그의 실패와, 세 검색이 모두 실패한 질의다.
+        if not legs.errors:
+            raise
+        raise EvalError(str(legs.problem()), [row["id"]]) from None
+
+
+def _pool_ways(row: dict[str, Any], ctx: dict[str, Any], identity: Identity, legs: Legs, scope: set[str],
+               direct: list[Ident]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     hybrid = ctx["hybrid"]
     text, spaces, packs = row["question"], row.get("args", {}).get("spaces"), sorted(scope)
     legs.reset()
@@ -1023,29 +1046,31 @@ def score(questions: Path, runs: list[Path], split: str | None = None, origin: s
 
 
 def main(argv: list[str] | None = None) -> int:
+    sys.path.insert(0, str(REPO))
+    from opencrab.config import user_path
+
     parser = argparse.ArgumentParser(description="실제 질의 평가 도구(#663)")
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("prepare")
-    p.add_argument("--set", type=Path, required=True)
-    p.add_argument("--copy", type=Path, required=True)
+    p.add_argument("--set", type=user_path, required=True)
+    p.add_argument("--copy", type=user_path, required=True)
     for name in ("pool", "run"):
         p = sub.add_parser(name)
         for option in ("--copy", "--questions", "--vectors", "--out"):
-            p.add_argument(option, type=Path, required=True)
+            p.add_argument(option, type=user_path, required=True)
     p.add_argument("--auto-pack", action="store_true")  # run만 받는다
     p = sub.add_parser("confirm")
     for option in ("--copy", "--questions"):
-        p.add_argument(option, type=Path, required=True)
-    p.add_argument("run", type=Path)
+        p.add_argument(option, type=user_path, required=True)
+    p.add_argument("run", type=user_path)
     p = sub.add_parser("score")
-    p.add_argument("--questions", type=Path, required=True)
+    p.add_argument("--questions", type=user_path, required=True)
     p.add_argument("--split", choices=("dev", "test"))
     p.add_argument("--origin", choices=("log", "written"))
-    p.add_argument("runs", type=Path, nargs="+")
+    p.add_argument("runs", type=user_path, nargs="+")
     args = parser.parse_args(argv)
     if args.command == "score" and len(args.runs) > 2:
         parser.error("실행은 하나나 둘이다")
-    sys.path.insert(0, str(REPO))
     disabled = logging.root.manager.disable
     logging.disable(logging.CRITICAL)  # 제품의 로그에는 질의와 원문이 들어갈 수 있다
     try:

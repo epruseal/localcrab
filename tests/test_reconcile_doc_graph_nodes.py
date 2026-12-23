@@ -16,8 +16,7 @@ from unittest.mock import patch
 
 import pytest
 
-# scripts/ is not a package (tests/test_repair_pgvector_legacy_none_owner.py's
-# identical pattern) -- import it directly off sys.path instead.
+# scripts/ is not a package -- import it directly off sys.path instead.
 SCRIPTS_DIR = Path(__file__).parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -79,6 +78,9 @@ class _FakeGraphStore:
 
     def upsert_node(self, node_type, node_id, properties, space_id):
         self.upsert_calls.append((node_type, node_id, properties, space_id))
+
+    def close(self):
+        pass
 
 
 class _RejectingGraphStore:
@@ -620,7 +622,7 @@ class TestSchemaStateRejection:
 
     def test_fresh_schema_state_rejects_apply_via_main(self, doc_store, monkeypatch):
         fake_graph = _FakeGraphStore(schema_state="fresh")
-        monkeypatch.setattr(recon, "_build_stores", lambda args: (fake_graph, doc_store, "sqlite", "/unused"))
+        monkeypatch.setattr(recon, "_build_stores", lambda settings: (fake_graph, doc_store))
 
         exit_code = recon.main(["--local-data-dir", "/unused", "--apply", "--skip-backup"])
         assert exit_code == recon.EXIT_REJECTED

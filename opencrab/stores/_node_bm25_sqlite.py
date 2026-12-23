@@ -688,6 +688,7 @@ def _scope_frequencies(
     The statement also counts the whole MATCH set. When that count differs from the
     index-wide df, the term's df is counted again from the instance vocabulary, which the
     full computation reads. A heavy term's value is cached, as its index-wide pair is (#667).
+    ``CROSS JOIN`` keeps the term's rows as the outer loop, as in ``_match_docs`` (#1193).
     """
     # ?1 is the term (the MATCH statement uses it twice) and ?2 is the pack list.
     member, packs = _prune.pack_member("d.pack_id", "?2", list(key))
@@ -702,14 +703,14 @@ def _scope_frequencies(
         match = '"' + term.replace('"', '""') + '"'
         total, scoped = conn.execute(
             f"SELECT (SELECT count(*) FROM {FTS} WHERE {FTS} MATCH ?1), count(*) "
-            f"FROM {FTS} f JOIN {DOCS} d ON d.doc_key = f.rowid "
+            f"FROM {FTS} f CROSS JOIN {DOCS} d ON d.doc_key = f.rowid "
             f"WHERE {FTS} MATCH ?1 AND {member}",
             (match, packs),
         ).fetchone()
         if int(total) != df:
             logger.warning("node BM25 scope df read the vocabulary table: match count differs")
             scoped = conn.execute(
-                f"SELECT count(DISTINCT v.doc) FROM {VINST} v JOIN {DOCS} d ON d.doc_key = v.doc "
+                f"SELECT count(DISTINCT v.doc) FROM {VINST} v CROSS JOIN {DOCS} d ON d.doc_key = v.doc "
                 f"WHERE v.term = ?1 AND {member}",
                 (term, packs),
             ).fetchone()[0]
@@ -867,9 +868,10 @@ def _search(
         tf_by_doc: dict[int, dict[str, int]] = defaultdict(dict)
         info: dict[int, tuple[int, str, str, str, str]] = {}
         for term in idf:
+            # ``CROSS JOIN`` keeps the term's rows as the outer loop (#1193).
             for doc_key, tf, dl, upd, space, node_id, pid in conn.execute(
                 f"SELECT v.doc, COUNT(*), d.dl, d.updated_at, d.space, d.node_id, d.pack_id "
-                f"FROM {VINST} v JOIN {DOCS} d ON d.doc_key = v.doc "
+                f"FROM {VINST} v CROSS JOIN {DOCS} d ON d.doc_key = v.doc "
                 f"WHERE v.term = ? AND {member}{space_sql} GROUP BY v.doc",
                 [term, packs, *space_params],
             ):

@@ -482,9 +482,9 @@ opencrab serve
 ```
 
 - **재임베딩 불필요** — sqlite-vec 표준이 이미 KURE(1024d)이므로 `vectors.db`의 raw
-  float 벡터를 `vec_to_json`으로 읽어 그대로 pgvector에 복사한다.
-- 스크립트는 원본 SQLite에 쓰는 문을 보내지 않는다. 연결을 읽기 전용으로 열지는
-  않으므로 WAL 모드 파일에는 곁파일이 생길 수 있다. 이 스크립트에는 `--backup-to`
+  float32 값을 읽어 같은 값으로 되살아나는 자릿수로 pgvector에 복사한다. #973 전에는 `vec_to_json`이
+  소수점 아래 여섯 자리로 반올림했다.
+- 스크립트는 원본 SQLite에 쓰는 문을 보내지 않는다. WAL 모드 파일에는 곁파일이 생길 수 있다. 이 스크립트에는 `--backup-to`
   옵션이 없다. 이관 전 백업은 `python -m opencrab.stores.backup --to <경로>`로 한다.
   `--verify`로 이관 후 행수 대조.
 - 재실행: 표마다 다르다. 자연 키가 있는 SQL 표는 행수가 같아도 매번 upsert하고, 벡터, `doc_nodes`, `audit_log`는 행수가 같고 0보다 크면 건너뛰며 `doc_sources`는 건너뛰지 않는다. 상세는 [마이그레이션 7절](./migrations.md#7-sqlite에서-postgresql로).
@@ -497,7 +497,7 @@ opencrab serve
 |----------|--------|------|
 | `VECTOR_BACKEND` | _(미설정: 저장소 모드를 따름, §2)_ | `sqlite-vec` \| `pgvector` |
 | `VECTOR_DB_FILE` | `vectors.db` | sqlite-vec 벡터 DB 파일명(`LOCAL_DATA_DIR` 하위) |
-| `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. 단일 모드(`SINGLE_SQLITE_FILE`)에서는 게시 DB의 표와 이름이나 `EMBED_DIM`이 다르면 벡터 저장소 생성을 거부한다(MCP 서버는 첫 도구 호출에서, REST 앱은 기동할 때 실패한다) |
+| `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. DB에 있는 vec0 표와 이름이나 `EMBED_DIM`이 다르면 벡터 저장소 생성을 거부한다(MCP 서버는 저장소가 필요한 첫 도구 호출에서, REST 앱은 기동할 때 실패한다) |
 | `VECTOR_ANN` | _(미설정 = off)_ | `binary` = 전역 검색과 큰 팩 범위(팩 32개 초과) 검색의 2단계 양자화 가속(§4.1, sqlite-vec 전용) |
 | `VECTOR_ANN_COARSE_K` | `512` | binary 2단계 coarse 후보 수 C(recall 튜닝 노브). 큰 팩 범위 검색의 후보 예산은 `max(C, 4096)`. 코드 상한 없음(캐시 행 수가 상한) |
 | `PG_EF_SEARCH` | `500` | pgvector HNSW 쿼리 세션 파라미터 `hnsw.ef_search`(recall/속도 트레이드오프, pgvector 전용). §4.2 재측정으로 값을 150에서 500으로 올렸다(recall@10 게이트 ≥0.95 확보) |
@@ -593,45 +593,34 @@ vec0 에 대한 사실 하나만 덧붙인다. 이 저장소의 writer 가 그 �
 이 값을 만들 수 있었던 경로는 좁다. 팩 적재와 노드 쓰기는 항상 문자열을 넣으므로, 호출자가
 `pack_id` 를 명시적으로 `null` 로 준 적재에서만 생긴다.
 
-**왜 게이트가 이 행을 알아서 접지 않는가.** 접을 수 없어서가 아니다. 아래 수리 문장이 쓰는
-판별자(`metadata` 의 `pack_id` 가 SQL NULL 인가)가 레거시 행과 실제 `None` 이름 팩의 행을
+**왜 게이트가 이 행을 알아서 접지 않는가.** 접을 수 없어서가 아니다. 아래 질의가 쓰는
+판별자(`metadata` 의 `pack_id` 가 JSON null 인가)가 레거시 행과 실제 `None` 이름 팩의 행을
 무손실로 가른다. 그것을 게이트에 넣지 않은 이유는 둘이다. 첫째, 그러면 모든 쓰기의 소유자 조회가
 컬럼 하나를 더 읽어야 하고, 일회성 레거시 형태가 영구 계약에 박힌다. 둘째, 저장된 행을 고치는
 것은 데이터 변경이라 운영자가 판단할 일이다. 그래서 게이트는 저장된 값을 곧이곧대로 읽고,
-수리 수단만 아래에 둔다.
+찾는 질의와 고치는 방법만 아래에 둔다.
 
 기본 테이블명은 pgvector 가 `opencrab_vectors_kure` 다. 배포가 바꿨으면 그 이름으로 읽는다.
 
-**수리 도구 (#306)**: `scripts/repair_pgvector_legacy_none_owner.py` 가 이 절이 예전에
-운영자 판단에 맡기던 수동 SQL을 대신한다. 기본은 dry-run 이고, 탐지 조건은
-`pack_id = 'None'` 과 `metadata` 의 `pack_id` 키가 실제로 SQL/JSON null 인 조건을 함께
-요구해 `None` 이라는 이름을 쓰는 진짜 팩의 행을 위양성 없이 지켜 준다. 실제 쓰기는
-`--apply` 가 있어야 한다. 백업 경로를 `--backup-to <path>` 로 주면 복구 대상 행이
-있을 때 그 게시가 성공한 뒤에만 DB 를 커밋하고(게시 실패는 트랜잭션 전체를
-되돌린다), 대상 행이 0 건이면(멱등 재실행 등) 백업할 내용이 없어 파일을 만들지
-않고 그대로 커밋한다. 백업을 명시적으로 생략하면(`--skip-backup`) 이 게이트
-없이 바로 커밋한다. `--rollback-from`
-으로 되돌릴 수 있으나, PostgreSQL `xmin`(트랜잭션 id) 지문 대조에 기대므로 트랜잭션 id
-순환/`VACUUM FREEZE` 앞에서는 오래된 백업의 롤백을 보장하지 않는다(스크립트가 실행
-시점마다 이 한계를 stderr 로도 경고한다). 사용법은 `--help` 로 확인하고, 종료 코드를
-포함한 전체 동작은 스크립트 상단 docstring 이 정본이다(`--help` 는 그 docstring 첫
-줄만 설명으로 보여 준다).
+**찾기와 고치기.** 아래 질의는 읽기만 한다. `pack_id` 키가 실제로 있고 값이 JSON null 인 조건을 함께 걸어, `None`
+이라는 이름을 쓰는 진짜 팩의 행은 고르지 않는다.
 
-```
-python scripts/repair_pgvector_legacy_none_owner.py --pg-url <dsn>                     # 확인만(dry-run)
-python scripts/repair_pgvector_legacy_none_owner.py --pg-url <dsn> \
-    --apply --backup-to /path/to/backup.json                                          # 실제 수리
+```sql
+SELECT node_id FROM opencrab_vectors_kure
+WHERE pack_id = 'None' AND metadata @> '{"pack_id": null}'::jsonb ORDER BY node_id;
 ```
 
-각주: 이 절이 예전에 실었던 수동 확인/수리 SQL(`WHERE pack_id = 'None'` 탐지,
-`UPDATE ... SET pack_id = ''` 수리)은 위 스크립트의 실제 구현으로 대체됐다. 옛 SQL의
-`metadata->>'pack_id' IS NULL` 은 값이 JSON null 인 행뿐 아니라 `pack_id` 키 자체가
-없는 행도 함께 골랐다. 스크립트는 `metadata @> '{"pack_id": null}'::jsonb` 로 조건을
-좁혀 키가 실제로 있고 값이 null 인 행만 잡는다(생산 경로는 키 부재 행을 만들지 않으므로
-실질적 수리 대상은 같다). 스크립트는 이 좁힌 조건을 원자적 트랜잭션과 백업/롤백
-안전장치를 갖춰 실행한다. `tests/test_repair_pgvector_legacy_none_owner.py` 가 탐지
-정확도(위양성 0), 적용, dry-run, 백업 게이트, 롤백 왕복을 실 PostgreSQL 인스턴스로
-검증한다.
+행이 나오면 쓰기를 멈추고 데이터베이스를 백업한 뒤 소유 열만 비운다.
+
+```sql
+UPDATE opencrab_vectors_kure SET pack_id = ''
+WHERE pack_id = 'None' AND metadata @> '{"pack_id": null}'::jsonb;
+```
+
+그 행은 미소유가 되고 본문, 임베딩과 메타데이터는 그대로 남는다. 그 id를 쓰는 팩이 있으면 그 팩을 다시 적재한다. 게이트가
+미소유 행 위의 쓰기를 받으므로 소유자가 채워진다. 행을 지우지는 않는다. 팩 없이 저장한 행이라 다시 적재할 원본이 없을 수
+있다. 이 순서는 `tests/test_vector_slot_ownership.py`의 `TestLegacyNoneOwnerRow`가 실제 PostgreSQL에서 확인한다. 이 일을
+하던 일회성 스크립트(#306)는 지웠다(#1096).
 
 **거부 메시지는 남의 팩 이름을 담지 않는다.** 그 텍스트는 쓰기 영수증에 원문 그대로 실려 나가므로
 (`OntologyBuilder.add_node` 가 예외를 잡아 벡터 스토어 상태 문자열에 넣는다), 소유자를 적으면
@@ -647,7 +636,7 @@ python scripts/repair_pgvector_legacy_none_owner.py --pg-url <dsn> \
 의 쓰기 단위는 어느 쪽이든 요청 팩의 것이 아닌 행을 지우려는 호출 전체를 거부한다.
 
 위의 레거시 `'None'` 행은 삭제에서도 남의 것으로 읽힌다. 그 행을 고치기 전에는 마감이 지우지 않으므로
-원본 없는 벡터로 남을 수 있다. 수리 도구(#306)를 먼저 돌린다.
+원본 없는 벡터로 남을 수 있다. 위 방법으로 먼저 고친다.
 
 **미소유 슬롯은 먼저 쓰는 팩이 가진다(#307).** 백필과 마이그레이션이 이 길로 주인을 채운다. 금지하면 그
 행은 어떤 쓰기로도 고쳐지지 않는다. 수리 도구가 슬롯의 주인을 바꿀 때 미소유 상태를 거치면 다른 팩이 먼저

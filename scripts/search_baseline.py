@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import opencrab.observability.search_trace as trace_obs
+from opencrab.config import expand_user_path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GIB = 1 << 30
@@ -409,7 +410,7 @@ def watchdog_scope(watchdog: Watchdog):
 def add_lifecycle_options(parser):
     parser.add_argument("--lifecycle-run-id")
     parser.add_argument("--lifecycle-nonce")
-    parser.add_argument("--lifecycle-path")
+    parser.add_argument("--lifecycle-path", type=expand_user_path)
 
 
 def lifecycle_prepare(args, sources, smoke):
@@ -503,9 +504,21 @@ class HashEmbedding:
 
 
 class NoGraph:
-    """Graph store stand-in that turns the graph leg off (design section 2)."""
+    """Graph store stand-in that turns the graph leg off (design section 2).
 
-    available = False
+    It is a graph without nodes. A store that is not available is a failure (#1128).
+    """
+
+    available = True
+
+    def find_neighbors(self, **_kwargs: Any) -> list[dict[str, Any]]:
+        return []
+
+    def get_node_by_id_scoped(self, *_args: Any) -> None:
+        return None
+
+    def edges_among_scoped(self, *_args: Any) -> list[dict[str, Any]]:
+        return []
 
 
 def _principal(user_id: str) -> Any:
@@ -1975,15 +1988,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     load = sub.add_parser("load")
-    load.add_argument("--corpus", required=True)
-    load.add_argument("--work", required=True)
+    load.add_argument("--corpus", type=expand_user_path, required=True)
+    load.add_argument("--work", type=expand_user_path, required=True)
     add_lifecycle_options(load)
     run = sub.add_parser("run")
-    run.add_argument("--corpus", required=True)
-    run.add_argument("--work", required=True)
-    run.add_argument("--run-dir", required=True)
-    run.add_argument("--out", required=True)
-    run.add_argument("--trace-out")
+    run.add_argument("--corpus", type=expand_user_path, required=True)
+    run.add_argument("--work", type=expand_user_path, required=True)
+    run.add_argument("--run-dir", type=expand_user_path, required=True)
+    run.add_argument("--out", type=expand_user_path, required=True)
+    run.add_argument("--trace-out", type=expand_user_path)
     add_lifecycle_options(run)
     run.add_argument("--config", choices=("default", "scaled-cap"), default="default")
     run.add_argument("--repeats", type=int, default=5)
@@ -1991,8 +2004,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--concurrent-seconds", type=float, default=60.0)
     run.add_argument("--concurrent-rate", type=float, default=5.0)
     cmp_ = sub.add_parser("compare")
-    cmp_.add_argument("base")
-    cmp_.add_argument("head")
+    cmp_.add_argument("base", type=expand_user_path)
+    cmp_.add_argument("head", type=expand_user_path)
     sub.add_parser("selftest")
     args = parser.parse_args(argv)
     if args.command == "load":

@@ -27,7 +27,7 @@ REST 서버는 실행 중인 REST 요청을 시한 없이 기다렸다(#933). �
 uvicorn CLI로 띄운 REST 앱(`uvicorn apps.api.main:app`, `apps/api/Dockerfile`의 이미지)은 이 설정을 uvicorn에 주지 않는다. uvicorn의 기본값은 시한 없음이므로 직접 준다.
 
 ```sh
-uvicorn apps.api.main:app --timeout-graceful-shutdown 70
+uvicorn apps.api.main:app --timeout-graceful-shutdown 70 --ws none
 ```
 
 이 값은 정수다. 5번의 규칙은 같다. 컨테이너의 정지 시한은 systemd와 다르고 기본값이 더 짧다(`docker stop --time`, compose의 `stop_grace_period`). 그 시한을 늘리거나 이 값을 줄인다.
@@ -59,13 +59,13 @@ REST 요청은 `RunningRequests`(`opencrab/mcp/http_app.py`)가 시작부터 끝
 | 노드, 엣지 | 항목 하나. 임베딩은 `write.lock` 앞에서 끝낸다. | 그 항목은 온전히 되돌려진다. | 같은 결과가 된다. |
 | `pack_ingest` | 노드, 엣지, 원문(문서, 그래프, 벡터) 각각 하나 | 끊긴 항목은 되돌려진다. 앞 항목은 온전히 남고 뒤 항목은 없다. | 나머지가 저장된다. |
 | `harness_promotion_apply` | 노드나 엣지 하나 | `pack_ingest`와 같다. | 나머지가 저장된다. |
+| `ontology_set_claim_status` | 노드 하나 | 온전히 되돌려진다. | 저장됐으면 같은 상태로 다시 쓰고, 아니면 바꾼다. |
 | `ontology_record_versions` | 묶음 전체 | 온전히 되돌려진다. | 저장된 항목은 `unchanged`다. |
 | `pack_publish` | 등록부 갱신 하나 | 되돌려진다. | 같은 결과가 된다. |
-| `ontology_impact`, `ontology_lever_simulate` | 분석 기록 행 하나 | 되돌려진다. | 새로 분석한다. |
 | `pack_create` | 예약 행, 앵커, 내용 항목(`pack_ingest`와 같다), `ready` 전환 각각 | 팩이 `creating`으로 남는다. 앞 항목만 있어도 읽기에 보이지 않는다(#939). | 같은 요청이면 그 팩을 이어서 끝낸다. 내용이 다른 요청이거나 PostgreSQL이면 다른 id의 새 팩이 만들어진다. |
 | `pack_ingest`의 `create_if_missing` | `pack_create`와 같다 | `pack_create`와 같다. | 같은 요청이면 그 팩을 이어서 끝낸다. 내용이 다르거나, 회수가 `partial`로 낮춘 뒤거나, PostgreSQL이면 없는 팩으로 거부된다. |
 | `pack_fork` | 예약 행 뒤에 노드, 엣지, 원문, 벡터 단계별 | 복사하던 `creating` 팩이 남는다. 읽기에 보이지 않는다. | 이어지지 않고 새 팩을 만든다. 남은 행은 회수 경로가 `partial`로 낮춘다. |
-| `schema_pack_install`, `schema_pack_uninstall` | 파일 하나씩, 원자적이지 않다 | 일부 파일만 처리되거나 쓰던 파일이 잘릴 수 있다. | 나머지가 처리된다. 잘린 파일은 지운 뒤 다시 설치한다. |
+| `schema_pack_install`, `schema_pack_uninstall` | 파일 하나씩, 원자적이지 않다 | 일부 유형만 처리될 수 있다. 파일은 통째로 바뀌어 잘리지 않는다. 쓰던 임시 파일(`.<유형>.*.tmp`)이 남을 수 있고 읽히지 않는다. | 나머지가 처리된다. 남은 임시 파일은 지워도 된다. |
 | 검색 시 BM25 대기 키 소진 | 묶음 하나 | 되돌려지고 키는 대기 상태로 남는다. | 다음 검색이나 쓰기가 처리한다. |
 
 항목이 여럿인 호출은 전체가 한 트랜잭션이 아니다. #932의 "부분 상태가 남지 않는다"는 그런 호출에서 충족되지 않는다. 되돌려지는 단위는 항목 하나다. 정지 시한뿐 아니라 프로세스가 죽는 모든 경우에 같다(#939).
@@ -94,7 +94,7 @@ REST 요청은 `RunningRequests`(`opencrab/mcp/http_app.py`)가 시작부터 끝
 - 기다리는 잠금이 다른 프로세스가 쥔 `write.lock`이거나, `*.lifetime.lock`의 공유 획득이다. `write.lock`을 같은 프로세스의 다른 스레드가 쥔 경우에는 그 스레드가 끝나기를 전과 같이 기다린다. 수명 잠금은 쥔 쪽을 가리지 않는다. 서버 안에는 이 잠금을 배타로 쥐는 경로가 없다.
 - 기다리는 스레드가 다른 이름 있는 잠금을 쥐지 않았다. 다른 잠금을 쥔 작업은 중간 단계일 수 있다.
 
-비어 있는 잠금은 정지 중에도 얻는다. 표시는 프로세스 전체에 걸린다. 그래서 REST 쓰기 요청의 대기도 함께 끝난다. `WriteLockWaitCancelledError`는 `TimeoutError`의 하위 형이다. 저장소 부트스트랩은 이 예외도 `StoreBootstrapLockTimeoutError`로 바꿔 올린다(#578).
+비어 있는 잠금은 정지 중에도 얻는다. 표시는 프로세스 전체에 걸린다. 그래서 REST 쓰기 요청의 대기도 함께 끝나고 503과 `Retry-After`로 답한다(#1054). `WriteLockWaitCancelledError`는 `WriteLockBusyError`의 하위 형이고, 그 위는 `TimeoutError`다. 저장소 부트스트랩은 이 예외도 `StoreBootstrapLockTimeoutError`로 바꿔 올린다(#578).
 
 수명 잠금의 공유 획득은 단일 SQLite 파일을 여는 자리 하나에 있다(`opencrab/stores/_single_file.py`). 서버는 기동할 때 이 잠금을 얻는다. `opencrab serve`는 기동 검사 뒤 저장소를 닫으므로 첫 토큰 조회와 첫 도구 호출이 다시 얻는다. 파일을 열기 전이고, `write.lock`이나 팩 삭제 잠금을 쥔 스레드는 이 파일을 새로 열지 못하므로(`assert_lifetime_lock_order`) 아무것도 쓰지 않았다. `LifetimeLockWaitCancelledError`도 `TimeoutError`의 하위 형이다. 토큰 조회는 바쁜 저장소와 같이 503으로 답한다. 복원과 색인 관리 명령의 배타 획득은 취소하지 않으며 잠금을 얻는 순서는 바뀌지 않는다.
 

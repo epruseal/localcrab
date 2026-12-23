@@ -24,11 +24,18 @@ searches the current catalog by case-insensitive substring and returns a
 catalog fingerprint (`catalog_version`) for staleness detection; its results
 grant no execution rights.
 
+The descriptions in `tools/list` can be short. When a short description is not
+enough, get the full contract of one tool with
+`tool_search(query="<tool name>", include_schema=true, limit=1)`.
+
 ## Choosing a tool by task
 
 - **Understand the grammar first**: call `ontology_manifest` to get the full
   space/edge/node-type vocabulary before adding or querying anything
-  unfamiliar. It is a pure, read-only call, safe to call speculatively.
+  unfamiliar. It is a pure, read-only call, safe to call speculatively. The
+  full answer has names only. Before you choose between similar relations,
+  pass `space`, `relation`, or both to get what each one means and in which
+  direction it goes.
 - **Search existing knowledge**: call `ontology_query` for hybrid
   graph + vector + BM25 search. Prefer it over listing tools
   (`ontology_list_nodes`/`ontology_list_edges`) when the question is "what's

@@ -27,6 +27,7 @@ from opencrab.auth import bootstrap_local_user, create_user, issue_token
 from opencrab.cli import main as _cli_main
 from opencrab.pack.fork_remap import SOURCE_NODE_ID_BUDGET
 from opencrab.pack.ownership import create_pack
+from tests._data_folder import add_empty_content_files, add_first_user
 
 _NODE_ID_DETAIL = "metadata.node_id must equal the source id"
 _ALIAS_DETAIL = "retired alias of pack_id"
@@ -92,6 +93,7 @@ def rest(data_dir):
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    add_first_user(data_dir)
     with TestClient(module.app, raise_server_exceptions=False) as client:
         yield client, module.app.state.context
 
@@ -564,6 +566,7 @@ def test_a_rejected_cli_ingest_for_a_local_user_without_a_default_pack_changes_n
     from opencrab.config import get_settings
     from opencrab.stores.factory import make_doc_store, make_sql_store, make_vector_store
 
+    add_empty_content_files(data_dir)
     sql = make_sql_store(get_settings())
     user_id, _secret = bootstrap_local_user(sql)
     with sql._engine.begin() as conn:
@@ -711,17 +714,17 @@ def test_the_cli_hook_runs_under_the_write_lock_with_the_request_and_a_throwaway
 
 @pytest.fixture()
 def schema_calls(monkeypatch):
-    """`validate_node_properties`가 받은 (node_type, 속성) 호출을 기록한다."""
+    """`validate_node`가 받은 (node_type, 속성) 호출을 기록한다."""
     import opencrab.ontology.builder as builder
 
     calls: list[tuple[str, dict[str, Any]]] = []
-    real = builder.validate_node_properties
+    real = builder.validate_node
 
-    def _record(node_type, props):
+    def _record(space, node_type, props):
         calls.append((node_type, dict(props)))
-        return real(node_type, props)
+        return real(space, node_type, props)
 
-    monkeypatch.setattr(builder, "validate_node_properties", _record)
+    monkeypatch.setattr(builder, "validate_node", _record)
     return calls
 
 
@@ -751,7 +754,7 @@ def test_the_request_body_and_a_throwaway_pack_id_reach_the_node_schema_check(
 
 
 def test_the_preflight_runs_the_node_schema_check_on_the_properties_of_the_request(schema_calls):
-    """스키마 팩이 TextUnit 스키마를 설치하면 add_node가 거부할 수 있다. 사전 검사도 같은 속성을 검사한다."""
+    """TextUnit에 스키마가 생기면 add_node가 거부할 수 있다. 사전 검사도 같은 속성을 검사한다."""
     from opencrab.pack.source_writer import preflight_source_write
 
     preflight_source_write(
@@ -919,3 +922,14 @@ def test_a_non_list_answer_of_the_rows_probe_reads_as_cannot_tell():
     for answer, expected in ((tuple(rows), None), ({"node_type": "TextUnit"}, None), (rows, rows), ([], [])):
         graph = SimpleNamespace(available=True, get_nodes_by_id=lambda _id, answer=answer: answer)
         assert _existing_node_rows(graph, "src-661") == expected, answer
+
+
+def test_an_id_that_the_server_makes_does_not_name_the_user(rest, data_dir):
+    """`source_id`가 없는 요청의 id는 공개 팩을 읽는 모든 사용자에게 보인다(#1068)."""
+    client, ctx = rest
+    user_id, headers = _user(ctx.sql, "made")
+    response = client.post("/api/ingest", json={"text": "본문"}, headers=headers)
+    assert response.status_code == 200, response.text
+    made = response.json()["source_id"]
+    assert made.startswith("src-") and user_id not in made
+    assert ctx.docs.get_source(made)["text"] == "본문"

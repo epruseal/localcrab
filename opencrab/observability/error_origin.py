@@ -18,7 +18,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-__all__ = ["OperatorActionError", "authored_text", "raised_in_package", "receipt_text", "type_or_action"]
+__all__ = [
+    "NotStartedError", "OperatorActionError", "authored_text", "raised_in_package", "receipt_text",
+    "request_error", "type_or_action",
+]
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,10 +34,30 @@ class OperatorActionError(RuntimeError):
     """
 
 
+class NotStartedError(Exception):
+    """쓰기가 첫 저장 전에 끝났으므로 호출자가 그대로 다시 보내도 되는 예외(#1054).
+
+    예외 문장에는 잠금 파일의 경로가 들 수 있다. 응답에는 형 이름과 ``ADVICE``만 싣는다.
+    """
+
+    ADVICE = "the write did not start; send it again"
+
+
 def type_or_action(exc: BaseException) -> str:
     """응답과 영수증에 실을 예외 표시. 형 이름이고, 운영자가 조치할 예외면 고정 문장을 붙인다."""
     name = type(exc).__name__
     return f"{name}: {exc}" if isinstance(exc, OperatorActionError) else name
+
+
+def request_error(exc: BaseException) -> str:
+    """요청 하나가 통째로 끝난 자리(MCP 도구, REST)의 예외 표시.
+
+    ``NotStartedError``의 안내는 여기서만 붙인다. 여러 줄을 하나씩 저장하는 적재 명령에서는 앞줄이 이미 저장됐을
+    수 있으므로 쓰지 않는다.
+    """
+    if isinstance(exc, NotStartedError):
+        return f"{type(exc).__name__}: {exc.ADVICE}"
+    return type_or_action(exc)
 
 
 def raised_in_package(exc: BaseException) -> bool:

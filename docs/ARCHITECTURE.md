@@ -21,6 +21,7 @@
 17. [질의 도중 읽기 범위가 줄어드는 경우 (#826)](#17-질의-도중-읽기-범위가-줄어드는-경우-826)
 18. [REST 사용량 집계 (#960)](#18-rest-사용량-집계-960)
 19. [사용량을 나타내는 세 값의 역할 (#116, #949)](#19-사용량을-나타내는-세-값의-역할-116-949)
+20. [검색 단계의 실패 (#1128)](#20-검색-단계의-실패-1128)
 
 ---
 
@@ -30,6 +31,9 @@ LocalCrab은 `STORAGE_MODE` 환경변수로 저장소 백엔드 둘 중 하나�
 `sqlite`(기본)와 `pg`(4스토어 전부 PostgreSQL 통합). `sqlite`의 옛 이름 `local`도 받는다. 설정 검증이
 `sqlite`로 바꾸고 프로세스마다 한 번 경고하므로 코드는 새 이름만 비교한다
 (`opencrab/config.py`의 `canonical_storage_mode`).
+
+새 설치의 `sqlite` 모드는 네 스토어가 `single.db` 하나를 함께 쓴다(#973). 표의 파일 이름은 전부터 쓰던 다섯 파일 배치의
+것이다. 어느 배치인지는 데이터 폴더를 보고 정한다([이관 문서 2절](./migrations.md#2-버전과-저장소-배치)).
 
 | 스토어 역할 | sqlite 모드 | pg 모드 |
 | --- | --- | --- |
@@ -133,6 +137,13 @@ stdio 분기, `opencrab.mcp.server.main`, HTTP lifespan)는 이 예외로 기동
 절차는 [이관 문서 18절](migrations.md#18-들어오는-엣지-색인)에 있다. 재현 명령:
 `pytest tests/test_issue1033_incoming_edge_index.py`.
 
+문서 저장소에는 선택 색인이 여섯 있다(#975, #1056). 팩 태그의 셋, 사용자의 둘과 감사 기록의 하나다. 새 SQLite
+저장소는 빈 표와 함께 만들고, 있는 저장소는 `opencrab packs document-indexes --apply`만 만든다. 손상 JSON 행
+하나가 저장소를 열지 못하게 하지 않도록 필수 스키마에 넣지 않는다. 조회는 색인의 식으로 먼저 묻고, SQLite가
+손상 행 때문에 거부하면 그 행을 건너뛰는 식으로 다시 묻는다. 절차는
+[이관 문서 16절](migrations.md#16-문서-저장소의-선택-색인)에 있다. 재현 명령:
+`pytest tests/test_document_indexes.py`.
+
 SQLite 문서 저장소는 첫 원문 저장이 원문 변경 기록 `doc_source_changes`와 트리거 셋을 만든다(#955).
 키워드 검색은 이 기록으로 원문 FTS 행 지도의 바뀐 행만 고친다. 단일 SQLite의 쓰기 검사는 정의가
 정확히 같은 트리거만 받는다. 동작은 [원문 FTS 문서](issue-814-fts-scope-stats.md), 되돌리는 절차는
@@ -141,9 +152,13 @@ SQLite 문서 저장소는 첫 원문 저장이 원문 변경 기록 `doc_source
 
 MCP 쓰기 도구는 컨텍스트 초기화 잠금을 `write.lock`보다 먼저 얻는다(#684).
 handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽기는 이 잠금을 거치지 않는다.
-초기화 잠금 대기와 `write.lock` 대기는 `WRITE_LOCK_TIMEOUT`의 상한을 나눠 쓴다.
-초기화 잠금에서 상한을 넘기면 호출은 `TimeoutError`로 끝나고 handler는 실행되지 않는다.
-재현 명령: `pytest tests/test_mcp_context_lock_order_684.py`.
+HTTP 서버의 줄에서 기다린 시간, 초기화 잠금 대기와 `write.lock` 대기는 `WRITE_LOCK_TIMEOUT`의 상한을 나눠 쓴다(#986).
+쓰기 스레드가 하나라서, 줄에서 기다린 시간을 빼지 않으면 뒤에 선 요청일수록 상한의 몇 배를 기다린다. 묶음 요청의
+뒤 항목에는 앞 항목을 기다린 시간도 줄에서 기다린 시간이다. 요청 자신의 임베딩 시간은 넣지 않는다. 남은 시간이
+없어도 잠금이 비어 있으면 쓰기를 실행한다. 상한을 넘기면 호출은 `WriteLockBusyError`로 끝나고 handler는 실행되지
+않는다. 그때 WARNING `write lock wait timed out: purpose= queued= locks= limit=`가 한 줄 남는다. `queued`는 줄에서,
+`locks`는 두 잠금에서 기다린 시간이다. stdio, CLI, REST의 쓰기는 이 줄을 거치지 않는다.
+재현 명령: `pytest tests/test_mcp_context_lock_order_684.py tests/test_issue986_queue_wait.py`.
 
 ### 쓰기는 임베딩한 뒤 `write.lock`을 잡는다 (#331)
 
@@ -172,9 +187,8 @@ handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽�
 `over_limit`는 메모리 상한에서 준비를 멈춘 것이다.
 
 임베딩하는 쓰기 도구를 더할 때는 `@tool(..., writes=True, plan=<계획 함수>)`로 등록한다. 계획 함수를 주지 않아도
-저장 결과는 같지만 임베딩이 잠금 안에서 돈다. 정비 명령 셋은 잠금 안에서 임베딩한다. 정비 구간에서 도는 `versions migrate`, 서비스가 떠 있으면
-거부하는 `scripts/repair_store_mismatch_499.py`, 등록부가 없던 자료를 한 번 옮기는
-`scripts/migrate_pack_ownership.py`다. 재현 명령: `pytest tests/test_embed_outside_write_lock.py`.
+저장 결과는 같지만 임베딩이 잠금 안에서 돈다. 정비 구간에서 도는
+`versions migrate`는 잠금 안에서 임베딩한다. 재현 명령: `pytest tests/test_embed_outside_write_lock.py`.
 
 저장소마다 따로 커밋하는 배치(다섯 파일, 저장소 생성 함수가 만드는 PostgreSQL)도 첫 커밋 앞에서 임베딩한다(#934).
 임베딩하는 동안 프로세스가 죽으면 어느 저장소에도 행이 남지 않는다. `versions load`는 줄마다 임베딩하고 줄마다
@@ -348,7 +362,8 @@ CREATE TABLE doc_sources (
     ingested_at TEXT NOT NULL
 );
 
--- 감사 로그 (uuid4 PK, timestamp DESC 인덱스)
+-- 감사 로그 (UUIDv7 PK, timestamp DESC 인덱스). 키가 시각 순서라 새 행끼리 키 색인의 한곳에 모인다.
+-- #1197 전에 쓴 행의 키는 uuid4다. 두 모양이 섞여 있어도 된다.
 CREATE TABLE audit_log (
     event_id    TEXT PRIMARY KEY,
     event_type  TEXT NOT NULL,
@@ -421,13 +436,6 @@ table 교체 없이 receipt만 기록하고, 다른 상태는 target conflict로
 
 ### 4.2 이웃 탐색과 실패 계약
 
-`ReBACEngine.check()` 의 실패 계약(#78): SQL 스토어가 unavailable 을 보고하거나(시작 시
-연결 실패), 정책 조회가 예외를 내거나, `bool | None` 밖 값을 돌려주면 그래프 탐색 없이
-deny 를 돌려주고 예외를 전파하지 않는다. 조회가 성공하고 행이 없을 때(`None`)만 그래프로 간다. 읽지 못한
-명시 DENY 행을 그래프 GRANT 가 덮어쓰지 않게 하기 위해서다. WARNING 은 예외 타입명과
-식별자만 담고 원문은 DEBUG 에만 남긴다. 그래프 경로는 종전대로 예외를 삼키고 DEBUG 로
-남긴다. 재현: `pytest tests/test_rebac_local.py -k TestSQLStoreFailure`.
-
 `find_neighbors()`는 Python BFS다. 허브 노드(차수 수백 이상)에서 응답이 느려진다.
 양방향 관계 쌍이 같은 이웃에 닿으면 나가는 엣지를 먼저 보고한다(#92,
 `tests/test_find_neighbors_contract.py`).
@@ -449,6 +457,11 @@ deny 를 돌려주고 예외를 전파하지 않는다. 조회가 성공하고 �
 
 ### 데이터 디렉터리 구조
 
+새 설치의 단일 파일 배치에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`,
+`single.db.lifetime.lock`이 있다. `opencrab storage import`로 바꾼 폴더에는 옛 파일을 보존한
+`five-files.before-import/`가 더 있다([이관 문서 25절](./migrations.md#25-있는-폴더를-그-자리에서-단일-파일로)).
+아래는 다섯 파일 배치다.
+
 ```
 <LOCAL_DATA_DIR>/
   graph.db          # LocalGraphStore (SQLite)
@@ -460,7 +473,8 @@ deny 를 돌려주고 예외를 전파하지 않는다. 조회가 성공하고 �
   chroma/           # 2.0.0 전의 Chroma 벡터(있으면). 서비스는 읽지 않는다
   docs/             # 2.0.0 전의 JSON 문서 파일(있으면). 서비스는 읽지 않는다
   opencrab.db       # SQLStore (SQLite) — ontology_nodes/edges, impact_records,
-                     # lever_simulations, rebac_policies
+                     # lever_simulations, rebac_policies(뒤의 셋은 행을 쓰는 제품 코드가
+                     # 없다. #1072, #1083)
   billing.db        # billing_events 전용 (issue #105부터 opencrab.db 분리 —
                      # write.lock 쓰기와 SQLite 파일 잠금이 경합하지 않도록)
   packs/            # 외부에서 채워 넣는 팩 스테이징 콘텐츠 (백업 대상에서 제외)
@@ -538,9 +552,12 @@ WAL 모드 파일은 `write.lock`을 쥔 채 읽기 트랜잭션으로 고정하
 읽어 안내 메시지에 보유자 정보를 붙인다 — 레코드가 없거나 헐었으면
 "보유자 불명"으로 안내한다.
 
-`-wal`/`-shm` 사이드카 파일은 더 이상 함께 복사하지 않는다. 온라인 백업
+SQLite 대상의 `-wal`/`-shm` 사이드카 파일은 복사하지 않는다. 온라인 백업
 API가 WAL을 통과해 읽어 사이드카 없이 독립적으로 열리는 파일을 만들어
-내므로, 이제는 사이드카를 따로 복사하는 쪽이 잘못이다.
+내므로, 사이드카를 따로 복사하는 쪽이 잘못이다. 디렉터리로 복사하는 대상은
+안에 있는 사이드카도 다른 파일과 같이 복사한다. `chroma/`의 카탈로그는 복사한
+뒤 사본을 열어 검사한다. 이때 사이드카의 내용이 사본의 본 파일에 합쳐지므로
+게시한 세트에는 보통 본 파일만 남는다.
 
 `chroma/`, `docs/`처럼 디렉터리로 존재하는 대상은 심볼릭 링크를 두 가지로
 나누어 다룬다. 스토어 디렉터리 **안에서 발견된** 링크는 따라가지 않고 링크
@@ -552,8 +569,9 @@ API가 WAL을 통과해 읽어 사이드카 없이 독립적으로 열리는 파
 
 `packs/`는 백업 대상에서 의도적으로 제외된다. 외부에서 채워 넣는 팩
 스테이징 콘텐츠라 이 저장소의 어떤 코드도 쓰지 않고 마이그레이션도
-덮어쓰지 않기 때문이다. 그 제외 사실은 실행할 때 화면에 안내되며 운영자가
-별도로 보관해야 한다.
+덮어쓰지 않기 때문이다. 내용은 운영자가 별도로 보관해야 한다. 다섯 파일 배치는
+`packs/`가 있으면 실행할 때 제외한다고 화면에 안내하고, 없으면 안내 없이 매니페스트에
+`skipped`로만 적는다. 단일 파일 배치는 화면에도 매니페스트에도 적지 않는다.
 
 `--to`로 지정한 목적지는 운영자가 고른 위치로 취급한다. 목적지 자신이
 심볼릭 링크면 거부하지만, 그 상위 경로가 링크인 경우는 따라간다. 백업
@@ -616,7 +634,7 @@ BM25 인덱스는 최근 노드만 전역 순서로 담는다. 오래된 팩의 
   반환한다.
 
 MCP 응답은 기존 `spaces_filter_warnings`와 같은 목록의 새 키 `warnings`에 이 경고를 담는다(#667). BM25 미커버 노드는
-벡터 검색과 FTS에서 여전히 후보가 될 수 있다.
+벡터 검색과 FTS에서 여전히 후보가 될 수 있다. 검색이 실패한 것은 [20절](#20-검색-단계의-실패-1128)의 줄로 알린다.
 
 ### 조정 방법
 
@@ -747,6 +765,9 @@ make_vector_store(settings)
   filter가 URL 자리를 `<url redacted>`로 바꾼다. 이 filter는 프로세스 안의 다른 httpx 요청 기록에도
   적용된다. httpcore의 DEBUG 기록(호스트와 포트)과 서버가 정한 응답 사유 문구(reason phrase)는 대상이 아니다. 재현:
   `.venv/bin/pytest tests/test_issue593_embed_failure_log_redaction.py -q`.
+- **응답과 글의 짝(#1074)**: 원격 응답의 항목은 `index`로 제자리에 놓는다. 모든 항목의 `index`가 없거나
+  `null`이면 배열 순서를 쓴다. 항목 수가 글 수와 다르거나, `index`가 일부에만 있거나, 겹치거나, 범위 밖이거나, 정수가 아니면 그
+  엔드포인트의 실패로 센다. 그래서 다음 엔드포인트를 시도하고, 남은 것이 없으면 로컬 GGUF가 임베딩한다. 재현: `.venv/bin/pytest tests/test_issue1074_embedding_index.py -q`.
 - **폴백 질의 경고(#709)**: 로컬 GGUF 폴백의 벡터는 원격 서버의 벡터와 약간 다를 수 있다. 그래서
   폴백이 질의 문장을 임베딩하면 같은 데이터에서도 벡터 점수와 가까운 순위가 달라질 수 있다. 폴백은
   한 호출에서 성공한 primary가 없을 때 쓰인다. 이때 각 primary는 시도했다가 실패했거나, 건너뜀 기간
@@ -889,16 +910,14 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 `iter_graph_node_identities()`의 배치 경계 스트리밍, `node_id=""` 노드 누락
 방지, 실제 페이지 단위 fetch 수행(단일 무제한 fetch로의 회귀 방지)을 검증한다.
 
-**유형 불일치와 문서 전용 행의 일회성 정리(#499)**: 그래프와 노드 문서 저장소의
-유형이 어긋난 id와 그래프 노드 없는 문서 행의 기존분은
-`scripts/repair_store_mismatch_499.py`가 정리한다. 이 도구는 서비스를 멈춘 상태에서만
-쓰기를 한다. 기본 실행은 쓰기 없는 선택과 보고이고, 문서 전용 행은 승인 파일에 든
-삭제만 처리한다. 분류, 상태 검사, 재개 규칙의 정본은 그 모듈의 docstring이다.
+단일 SQLite에서 어긋난 노드 행을 찾고 고치는 명령은 `opencrab packs audit`와 `opencrab packs repair-rows`다. 정본은
+[pack-contract-layer.md](pack-contract-layer.md)에 있다.
 
 ## 10. 질의 결과의 동일 본문 접기 (#482)
 
-이 절은 `HybridQuery.query()`의 동일 본문 접기 계약의 정본이다. 코드의
-docstring은 이 절을 가리킨다.
+이 절은 `HybridQuery.query()`의 접기 계약의 정본이다. 접는 경우는 둘이다. 저장
+본문이 같은 결과와, 같은 세션의 다른 판인 결과(#1152)다. 코드의 docstring은 이
+절을 가리킨다.
 
 같은 짧은 본문이 서로 다른 노드로 여러 번 적재되면 그 결과들이 limit 슬롯을
 채운다. 결과마다 본문이 같으므로 호출자는 정보를 더 얻지 못한다. #482에서는
@@ -915,21 +934,20 @@ docstring은 이 절을 가리킨다.
   검색용으로 합성한 문자열이라 키가 되지 않는다. 키는 병합이 끝난 결과가 모은 본문
   집합이다. 그래서 BM25나 그래프 leg에서 온 결과도 같은 node_id의 벡터나 FTS 결과와
   병합되면 그 본문 키를 받아 접힐 수 있다. 병합이 끝난 뒤 본문 키가 없는 결과는
-  접히지 않는다.
+  본문으로는 접히지 않는다.
 - 한 노드가 병합 동안 저장 본문 여럿을 모으면 키는 그 집합 전체다. rerank 병합과
   flat 병합은 같은 node_id의 저장 본문을 합집합으로 합친다. 두 결과는 pack_id가
-  같고 저장 본문 집합이 정확히 같을 때만 접힌다.
-- 접기는 정책 필터 단계 뒤에 한 번 돈다. rerank 경로에서는 rerank 결과
+  같고 저장 본문 집합이 정확히 같을 때만 본문으로 접힌다.
+- 접기는 병합 뒤에 한 번 돈다. rerank 경로에서는 rerank 결과
   상한(`_profile_for_query`의 `rerank_limit`)을 접기 뒤에 적용한다. 그래서 상한은 접은
-  뒤의 결과를 센다. 그다음 limit을 적용한다. 정책 필터는 `subject_id`가
-  주어지고 ReBAC 엔진이 붙어 있을 때만 돈다. 그때 접힌 결과는 모두 정책 필터를 통과한
-  결과다.
+  뒤의 결과를 센다. 그다음 limit을 적용한다.
 - 대표는 최종 점수 순서에서 그룹의 첫 결과다. 나머지는 대표의
   `metadata.folded_duplicates`에 남는다. 값은 `count`와 `members`다. `members`의
   각 항목은 그 결과가 접히지 않았다면 받았을 결과 항목(`QueryResult.to_dict()`의
   키와 값)이다.
 - 대표 후보 metadata에 folded_duplicates가 이미 있는 그룹은 기존 값 보존을 위해
   접지 않는다.
+- 세션의 판은 아래 "같은 세션의 판" 절의 규칙으로 함께 접고 `versions`에 남긴다.
 - `QueryResult.folded_count`는 접힌 결과 수다. `to_dict()`에는 나가지 않는다.
   호출자는 이 값으로 접기 블록과 호출자가 쓴 같은 이름의 metadata 값을 구별한다.
 - 효과의 범위: 접기는 후보를 더 조회하지 않는다. 결과는 각 leg가 가져온 후보에서만
@@ -938,11 +956,29 @@ docstring은 이 절을 가리킨다.
   `rerank_limit`도 넘지 않는다. 어느 상한이 걸리는지는 `HybridQuery.query`와
   `_profile_for_query`가 정한다.
 
+### 같은 세션의 판 (#1152)
+
+이어진 세션은 저장할 때마다 새 노드가 된다. 앞의 판을 덮으면 저장된 글을 잃기 때문이다(#483). 판은 앞부분이
+같고 뒤만 길어지므로 저장 본문이 같지 않다. 응답은 글을 앞에서부터 자르므로 읽는 쪽에는 같은 글이 되풀이된다.
+
+- 한 팩에서 `<id>`와, 그 본문을 담은 파생 노드(`<id>#text`, `<id>#text-<요약값>`)가 한 세션이다. id를 만드는
+  규칙(`opencrab/pack/fork_remap.py`의 `derive_text_id`)의 역으로 `<id>`를 찾는다. 글이 비슷한지는 보지 않는다.
+  id의 모양은 호출자가 다른 노드에도 쓸 수 있으므로 그 결과의 팩에서 노드를 읽어 저장할 때의 조건을 본다. 파생
+  노드는 evidence의 TextUnit이고 `source_id` 속성이 `<id>`일 때만 판이다. `<id>`는 evidence의 LogEntry나 TextUnit일
+  때만 그 세션이다. 읽지 못한 노드는 접지 않는다. `<id>`가 결과에 없어도 판끼리는 접힌다.
+- 한 결과가 두 까닭에 모두 맞으면 세션을 먼저 본다. 세션의 대표와 저장 본문까지 같은 판은 `members`에, 나머지
+  판은 `versions`에 남긴다. 다른 노드에 접힌 판은 세션을 대표하지 않는다. 그 세션의 다음 판이 자기 칸을 갖는다.
+- `versions`의 항목은 `node_id`와 `score`다. 대부분 같은 글이라 본문을 다시 싣지 않는다. 글은
+  `ontology_get_node`로 읽는다. `count`는 `members`와 `versions`를 더한 수다. 접힌 판이 없으면 `versions`가 없다.
+- 대표는 점수가 가장 높은 판이고 가장 새 판이 아닐 수 있다. 저장된 판은 지우지 않고 표시도 쓰지 않는다.
+- 접기는 결과의 창을 자르기 전에 한다. 접어서 생긴 칸은 다음 결과가 채운다. 한 세션의 판이 어느 leg의 후보
+  상한을 모두 채우면 위 "효과의 범위"와 같이 그 leg는 다른 결과를 더 가져오지 않는다.
+
 ### 응답 호환성
 
 | 응답 표면 | 바뀌는 것 | 그대로인 것 |
 | --- | --- | --- |
-| MCP `ontology_query` | 같은 pack, 같은 저장 본문의 결과가 한 건으로 줄어 `total`과 결과 수가 줄 수 있다. 대표 `metadata.folded_duplicates`가 생긴다. `include_canonical_ids`가 참이면 `members` 항목도 `canonical` 보강을 받는다. | 결과 항목의 최상위 키와 점수 규칙 |
+| MCP `ontology_query` | 같은 pack에서 저장 본문이 같거나 같은 세션의 판인 결과가 한 건으로 줄어 `total`과 결과 수가 줄 수 있다. 대표 `metadata.folded_duplicates`가 생긴다. `include_canonical_ids`가 참이면 `members` 항목도 `canonical` 보강을 받는다. | 결과 항목의 최상위 키와 점수 규칙 |
 | CLI `query --json-output` | 같다(결과 수, 대표 metadata). | 결과 항목의 최상위 키와 점수 규칙 |
 | CLI `query --json-envelope` | 같다(결과 수, 대표 metadata). | 결과 항목의 최상위 키와 점수 규칙 |
 | REST `/api/query` | 같다(결과 수, 대표 metadata). | 결과 항목의 최상위 키와 점수 규칙 |
@@ -953,7 +989,7 @@ docstring은 이 절을 가리킨다.
 ### 재현 명령
 
 ```bash
-.venv/bin/pytest tests/test_query_duplicate_fold.py -q
+.venv/bin/pytest tests/test_query_duplicate_fold.py tests/test_session_versions_1152.py -q
 ```
 
 ### 결합 결과의 레그 상위 (#556, #571)
@@ -975,7 +1011,7 @@ docstring은 이 절을 가리킨다.
 - vector 레그와 graph 레그의 1위는 옮기지 않는다.
 - 새 창 밖에 남은 레그 상위(옮기지 못한 BM25와 FTS 상위 2, 창 밖의 vector와
   graph 1위)가 있으면 `warnings`에 `fusion: {n} leg top hit(s) fall outside the
-  returned results`를 더한다. 정책 필터가 지운 결과는 세지 않는다.
+  returned results`를 더한다.
 - 어휘 레그 3위 이하와 vector, graph 레그 2위 이하는 이 단계가 다루지 않는다.
   RRF와 평면 병합의 순서가 정한다.
 
@@ -985,17 +1021,81 @@ docstring은 이 절을 가리킨다.
 .venv/bin/pytest tests/test_query_lexical_reservation.py -q
 ```
 
+### 함께 찾은 결과 사이의 관계 (#1151)
+
+그래프 확장은 다른 레그가 이미 찾은 노드를 결과로 다시 만들지 않으므로 그 노드까지의 엣지도 버린다. 그래서 순위, 접기, 상한 자르기가 모두
+끝난 뒤 돌려줄 결과끼리의 엣지를 그래프 저장소에서 읽어(`edges_among_scoped`) `graph_context`가 빈 결과에 싣는다.
+
+- 접힌 구성원(`members`)도 결과로 본다. `versions`에 id만 남은 판과 개정본(`vrev:`)은 보지 않는다.
+- 두 끝과 엣지가 팩 범위 안에 있고, `spaces`를 주면 두 끝이 그 공간 안에 있어야 한다. `find_neighbors`가 이웃 노드와 엣지에
+  거는 검사(SQL 조건과 읽은 값의 검사)를 두 끝에 그대로 건다.
+- 결과마다 엣지 하나다. 아직 다른 결과가 보여 주지 않은 엣지, 가중치가 큰 관계, 순위가 높은 상대의 차례로 고른다.
+- 그 노드와 이 질의의 다른 결과를 잇는 엣지가 더 있으면 그 수를 `more_edges`에 적는다. 그래프 확장이 만든 `graph_context`에도 적는다. 그래서
+  어느 결과도 보여 주지 않은 엣지가 있으면 두 끝의 결과가 모두 수로 알린다. 나머지는 `ontology_list_edges`로 읽는다.
+- 칸은 그래프 확장의 것과 같다. `anchor_id`는 엣지의 다른 끝이고 `depth`는 1이다. 방향은 `edge_endpoints`에 있다.
+- 이미 있는 `graph_context`의 값은 바꾸지 않는다. 순위와 점수도 바뀌지 않는다. 재순위가 `graph_context`의 글을 읽으므로 그 앞에서 붙이면 안 된다.
+- `null`은 이 질의의 다른 결과와 이어진 엣지를 찾지 못했다는 뜻이다. 노드에 관계가 없다는 뜻이 아니다. 읽지 못했을 때는 `warnings`가 알린다.
+- 응답의 크기 예산(11절)이 뒤쪽 결과를 뺄 때 엣지의 상대가 빠질 수 있다. 그 id는 `edge_endpoints`에 남는다.
+
+재현 명령:
+
+```bash
+.venv/bin/pytest tests/test_query_result_links_1151.py -q
+```
+
 ## 11. 질의 응답 크기 처리 (#511)
 
 이 절은 MCP `ontology_query`, REST `/api/query`, CLI `query --json-envelope` 응답의 크기 처리 계약의 정본이다. 설계와 결정표는
 `docs/issue-511-query-text-cap.md`에 있고 코드는 `opencrab/services/result_caps.py`다.
 세 구조화 응답은 같은 항목 상한을 적용한다.
 
+### 결과의 글 (#1068)
+
+순위, 접기와 원문 증명은 색인에 든 글로 계산한다. 그 글에는 노드 id 조각, `pack id`, `owner id`처럼 읽는 쪽에 필요 없는
+말이 있다. `HybridQuery.query`는 계산이 모두 끝난 뒤 노드가 맞은 결과의 `text`를 읽을 글로 바꾼다
+(`opencrab/ontology/result_text.py`). MCP, REST, CLI가 같은 글을 받는다.
+
+- 순서는 원문의 글, 본문 속성(`_TEXT_FIELDS`)의 글, 나머지 속성의 `이름: 값`이고 줄바꿈으로 잇는다. 본문 속성의 값이 글이 아니면
+  (숫자, 거짓, 목록) 나머지 속성처럼 적는다. 나머지 속성은 그 결과의 `metadata`에 같은 이름과 같은 값으로 있으면 적지 않는다. 다만 원문도
+  본문 속성도 없으면 모두 적는다. BM25와 벡터가 찾은 결과의 `metadata`에는 노드의 속성이 없다.
+- 본문 속성의 값이 앞에 나온 글과 같으면 다시 적지 않는다. 40자 이상인 값은 다른 본문 속성이나 원문에 들어 있기만 해도 적지 않는다.
+- 노드 id, 노드 형, 공간, 팩, `degree`, 소유자 id는 적지 않는다. 노드 형과 공간은 MCP의 `canonical`에 있다. 출처 객체
+  `provenance`도 적지 않는다. 결과의 `metadata`에 있다.
+- 값 전체가 16진수 32자 이상인 속성(제목 같은 본문 속성도, 앞에 `sha256:` 같은 이름이 붙은 것도 같다)은 읽는 쪽에 뜻이 없어 적지 않는다(#1116). MCP가
+  `canonical`을 붙이는 질의에서는 `document_id`도 적지 않는다. 이 둘을 빼면 보일 글이 하나도 없을 때는 적는다. 뺀 값은
+  `ontology_get_node`에 그대로 있다. 한계: 색인에는 있고 그래프에는 없는 노드는 `canonical`이 풀리지 않아 그 `document_id`가 결과에 없다.
+- `canonical.document_id`는 노드의 `document_id`, 결과의 `metadata.document_id`, 원문 행의 `document_id`, 노드의 `source_id` 가운데 호출자가 읽을 수 있는 노드가 있는 첫 값이다(#1150).
+  옛 노드의 `source_id`에는 원본 자료의 열쇠가 들어 있을 수 있어 노드가 없는 값은 건너뛴다. 하나도 없으면 `null`이고 `unresolved_fields`에
+  적는다. 이때 노드에 적힌 값은 `text`에도 나오지 않는다. `ontology_get_node`에는 있다.
+- 근거의 본문과 출처는 어느 갈래로 맞았는지에 달리지 않는다(#1149). 노드로만 맞은 `evidence` 공간의 노드와 개정본은 같은 id, 같은 팩의 원문 행을
+  기본 키로 한 번 읽고, 원문 검색과 같은 검증을 거친 본문을 맨 앞에 둔다. `source_locator`와 `truncation`, 행에만 있는 `document_id`도 함께 맞은
+  결과와 같다. 원문 행이 없거나 검증을 통과하지 못하면 노드의 글만 준다. 원문으로만 맞았고 보이는 원문 행에 주소가 하나도 없으면 같은 id, 같은 팩의
+  노드를 한 번 읽어 행이 적지 않은 출처의 필드를 채운다. 제목 같은 노드의 다른 속성은 붙이지 않는다. `spaces`를 정한 질의에서는 원문 검색처럼 그 공간을
+  적은 행만, 그 공간의 노드만 쓴다. 원문 저장소가 답하지 않아 원문을 증명하지 못한 결과에는 노드의 출처를 붙이지 않는다. `metadata.node_id`로만 노드를 가리키는 원문 행은 찾지 않는다.
+  원문의 글이 앞에 오므로, 본문이 항목 상한보다 길면 제목으로 맞은 결과에도 노드의 글이 보이지 않는다. 응답 예산에 드는 결과의 수도 준다.
+- 이 보충은 순위와 접기가 끝난 뒤에 돌려줄 결과와 접힌 구성원에만 한다. id, 순서, 점수는 그대로다. 보충한 뒤 본문이 같아진 두 결과는 접지 않고
+  둘 다 준다.
+- 원문의 글은 고치지 않는다. 원문만 맞은 결과는 글, 증명, 이어 읽기가 이 단계와 무관하다. 원문이 항목 상한에 닿으면 노드의 글을
+  붙이지 않는다.
+- 벡터 행이 노드의 색인용 글인지는 글이 아니라 메타데이터의 키로 가른다(`is_node_document`). 포크는 옛 id가 든 글을 그대로 복사하고,
+  원문도 자기 id로 시작할 수 있기 때문이다. 한계: 팩 파일의 청크가 `document_id` 없이 `metadata`에 자기 id와 같은 `node_id`만 가지면
+  키가 노드와 같다. 이런 청크는 벡터만 찾았고 원문의 증명도 읽지 못했을 때 노드로 보인다.
+- 벡터만 찾은 노드는 질의한 팩 안에서 노드를 한 번 읽는다. 읽지 못하면 `text`를 비우고 `full_text_unavailable`을 붙인다.
+
+읽기 응답에는 소유자의 id(`owner_id`, `user_id`)가 없다(`opencrab/pack/write_gate.py`의 `public_properties`). 질의 결과의
+`metadata`, 노드와 엣지를 읽는 도구, `ontology_impact`, REST의 노드 목록, 영향 분석과 키워드 대체 결과가 이 규칙을 쓴다. 소유 여부는
+`content_pack_list`의 `is_owner`로 안다. 저장된 값과 쓰기의 소유 확인은 그대로다. 최상위 속성만 뺀다. 두 이름은 서버의
+예약어라서 팩 파일이 같은 이름으로 넣은 값도 나오지 않는다. 노드의 `degree`도 값이 0이면 내지 않는다(#1155,
+[노드 목록](mcp-tool-catalog.md#노드-목록의-정렬-조건-계열-583-779)). 질의 결과의 `metadata`에서는 원문 청크가 가진 0도 내지 않는다. 다른 속성 안에 든 값은 호출자의 자료로 두고 그대로 낸다. REST `/api/ingest`가 만드는 원문 id에도 사용자 id를 넣지 않는다. 전에 만든 원문 id는 그대로다.
+
+호출자가 팩을 정하지 않고 자동 선택도 고르지 못한 MCP 질의의 `pack_filter`는 팩 목록 대신 수를 낸다: `pack_ids: null`,
+`pack_count`, `scope: "all_readable"`. REST와 CLI는 목록을 낸다.
+
 ### 항목 상한
 
 결과 항목의 `text`, `metadata`, `graph_context`에 든 문자열은 `QUERY_FIELD_CHAR_LIMIT`(글자 수)을 넘을 때만 `cap_query_item`이 앞부분만 싣는다. 접힌 결과의
 `metadata.folded_duplicates.members`는 각각 결과 항목으로 처리한다.
-`selected_packs[i]`의 문자열도 같은 상한을 받는다. 항목의 `truncation` 키는 문자열이 잘렸거나 `text`가 변형됐을 때만 붙는다.
+`selected_packs[i]`의 문자열도 같은 상한을 받는다. 항목의 `truncation` 키는 문자열이 잘렸거나 `text`가 변형됐을 때만 붙는다. 원문과 노드의 글을 함께 실은 `text`는 잘리지 않았으면 변형으로 치지 않는다(#1068).
 
 ```json
 {"limit_chars": 4000,
@@ -1004,14 +1104,16 @@ docstring은 이 절을 가리킨다.
  "full_text_tool": "ontology_get_source_range"}
 ```
 
+- 출처(`metadata.provenance`)는 자르지 않는다(#1092). 잘린 주소는 아무것도 가리키지 않는다.
 - 식별자 자리(`node_id`, `canonical`, `graph_context`의 `anchor_id`와
   `edge_endpoints`와 `edge`, `selected_packs[i].pack_id`)와 객체 키는 자르지 않는다.
-- 항목의 `truncation`은 다음 네 모양 중 하나이거나 없다: 키 없음, `limit_chars`와 `fields`만 가진 모양, 그 모양에 `source_locator`와 `full_text_tool`을 더한 모양, 그 모양에 `full_text_unavailable`을 더한 모양.
-- `source_locator`와 `full_text_tool`은 다음 조건을 모두 만족할 때만 붙는다. `text`가 잘렸다. `text`에 변형 표지가 없다. 증명 무효화 표지가 없다. 현재 정확한 source row가 존재하고, 실제 row의 string `metadata.pack_id`가 읽기 범위와 질의 팩 범위에 있으며, backend-owned complete state의 digest와 본문이 일치한다. 표시되는 `text`가 source 본문과 바이트 단위로 같거나 증명된 본문의 앞 4000자와 글자 단위로 같다.
-- `full_text_unavailable`은 `text`가 잘렸거나 변형된 항목에서 locator가 붙지 않았을 때만 붙는다.
+- 항목의 `truncation`은 다음 네 모양 중 하나이거나 없다: `limit_chars`와 `fields`만 가진 모양, 그 모양에 `source_locator`와 `full_text_tool`을 더한 모양, 그 모양에 `full_text_tool: "ontology_get_node"`를 더한 모양, 그 모양에 `full_text_unavailable`을 더한 모양.
+- `full_text_tool: "ontology_get_node"`는 잘린 부분이 노드의 글이고 그 노드를 읽을 수 있을 때 붙는다(#1068). 항목의 `node_id`를 넘기면 지금 저장된 속성을 자르지 않고 돌려준다.
+- `source_locator`와 `full_text_tool: "ontology_get_source_range"`는 다음 조건을 모두 만족할 때만 붙는다. `text`가 잘렸다. `text`에 변형 표지가 없다. 증명 무효화 표지가 없다. 현재 정확한 source row가 존재하고, 실제 row의 string `metadata.pack_id`가 읽기 범위와 질의 팩 범위에 있으며, backend-owned complete state의 digest와 본문이 일치한다. 표시되는 `text`가 source 본문과 바이트 단위로 같거나 증명된 본문의 앞 4000자와 글자 단위로 같다.
+- `full_text_unavailable`은 `text`가 잘렸거나 변형된 항목에서 locator도 노드를 읽는 도구도 붙지 않았을 때만 붙는다.
 - 변형 표지는 병합이 대표 `text`를 바꾼 경우에만 선다.
 - 병합 전 본문과 source 본문의 일치는 `validate_source_row_payload`가 판정하고, 앞 4000자와의 일치는 병합이 증명된 본문에서 값으로 계산한다. source row의 판정은 `opencrab/stores/_source_integrity.py`의 `validate_source_row_payload` 한 곳이 맡는다.
-- `ontology_get_source_range(source_locator, offset_bytes, length_bytes)`는 다음 중 하나를 돌려준다: `source_id`, `offset_bytes`, `length_bytes`, `total_bytes`, `source_digest`, `text`를 가진 strict UTF-8 구간(남은 바이트가 있으면 `next_offset_bytes`도 가진다), 또는 `error`가 `invalid_source_locator`, `invalid_source_range`, `source_not_found`, `full_text_unavailable`, `stale_source_locator`, `response_too_large` 중 하나인 오류.
+- `ontology_get_source_range(source_locator, offset_bytes, length_bytes)`는 다음 중 하나를 돌려준다: `source_id`, `offset_bytes`, `length_bytes`, `total_bytes`, `source_digest`, `text`를 가진 strict UTF-8 구간(남은 바이트가 있으면 `next_offset_bytes`, 출처가 있으면 `provenance`도 가진다), 또는 `error`가 `invalid_source_locator`, `invalid_source_range`, `source_not_found`, `full_text_unavailable`, `stale_source_locator`, `response_too_large` 중 하나인 오류. 원문과 맞지 않는 구간의 `invalid_source_range`는 까닭을 적은 `message`, `total_bytes`와 글자 경계에 맞는 가까운 구간의 `offset_bytes`, `length_bytes`를 함께 준다(#1148).
 - 구간은 다음 조건을 모두 만족할 때만 돌려준다. locator의 모양이 유효하다. offset은 0 이상 정수이고 length는 양의 정수이다. 현재 source row가 `validate_source_row_payload`를 통과한다. locator의 digest가 현재 source digest와 같다. 시작점과 끝점이 UTF-8 코드포인트 경계이다. 구간 응답이 응답 예산 이하이다.
 - 응답에는 private 증거(`_query_provenance` 계열 키, `source_integrity`, `_source_classification`)가 어느 깊이에도 실리지 않는다. 모든 공개 cap(결과 항목, 접힌 member, `selected_packs`, REST keyword fallback)은 같은 재귀 sanitizer를 거친다.
 - 앞 4000자만 남은 경우의 `original_chars`(source 전체 길이)는 병합이 만든 값이며 cap은 그 값과 저장 원문의 관계를 따로 인증하지 않는다.
@@ -1087,8 +1189,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   보기도 개정본을 내지 않는다.
 - 논리 대상 노드와 사건 대상(`evt:`)은 지금처럼 나온다.
 - 잔여 진단(#407)의 그래프 축은 `include_revisions=True`로 팩의 모든 행을 센다.
-- `list_packs`의 `node_count`는 팩 크기이므로 모든 행을 센다. 대체 제목
-  (`source_package_title`)은 개정본 노드에서 가져오지 않는다.
+- `list_packs`의 `node_count`는 팩 크기이므로 모든 행을 센다.
 - 키워드 검색 `search_nodes`의 시간 조건은 13절이다.
 - 그래프 저장소 함수의 분류 목록은 `tests/test_graph_read_inventory.py`가 소스에서
   수집해 대조한다. 수집 대상은 `graph_nodes`나 `graph_edges`를 `SELECT`하는
@@ -1300,8 +1401,13 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | 팩이 삭제 대기이거나 쓰는 동안 새 세대로 바뀜(단일 SQLite) | 409 | 팩을 다시 읽는다. 삭제가 끝나기 전에는 다시 보내도 실패한다 |
 | 이미 있는 행의 소유자를 읽을 수 없음(손상된 행, 읽기 실패) | 503 | 저장소를 확인한다. 요청은 고칠 것이 없다 |
 | 다른 팩이 소유한 id | 422 | 다른 id를 쓴다 |
+| `write.lock`을 얻지 못해 시작하지 못함(#1054) | 503과 `Retry-After` | 그 시간 뒤에 같은 요청을 다시 보낸다 |
 
 `POST /api/packs/{pack_id}/visibility`도 삭제 대기인 팩이면 같은 409다(#1009). 등록부의 행은 바뀌지 않는다.
+
+시작하지 못한 쓰기는 요청한 내용을 하나도 저장하지 않았다. 팩을 지정하지 않은 첫 쓰기는 기본 팩 행을 먼저 만들 수
+있고, 다시 보내면 그 팩을 쓴다. `POST /api/versions`와 단일 SQLite의 팩 공개 범위 변경도 같은 503이다. 잠금을 얻은
+뒤의 시한 초과는 저장한 뒤일 수 있으므로 503이 아니라 500이다. 다른 이름 있는 잠금을 쥔 채 기다린 작업도 같다.
 
 단일 SQLite의 노드 쓰기는 팩의 상태를 보기 전에 임베딩한다. 삭제 대기와 임베딩 실패가 겹치면 409가 아니라
 500이다. 두 경우 모두 저장하지 않는다.
@@ -1312,8 +1418,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   `IdentityUnverifiableError`)으로 가른다. 영수증이 나오기 전의 거부는 `stores`가 빈 객체다.
 - 실패 본문은 `{"detail": {"error": <고정 문구>, "stores": <저장소 상태>}}`다. 예외 문장은 싣지 않는다.
 - 빌더가 영수증 없이 예외로 끝나도 본문 모양은 같다. 그래프가 쓰기를 거부한 예외
-  (`GraphSchemaMigrationRequired`, `GraphWriteUnavailable`)는 503, 그 밖은 500이다. `write.lock`
-  대기가 끝나 시작하지 못한 쓰기도 500이며 `error: <오류 형>`이다. 원인은 운영 기록에 있다.
+  (`GraphSchemaMigrationRequired`, `GraphWriteUnavailable`)는 503, 그 밖은 500이다. 원인은 운영 기록에 있다.
 - 500은 저장되지 않았다는 뜻이 아니라 확인되지 않았다는 뜻이다. 커밋 뒤에 예외가 나면 행이 남을 수
   있다(#495). 같은 내용으로 다시 보내면 같은 결과가 된다.
 - 문법과 속성 오류, 이미 쓰인 id나 엣지에 다른 내용을 보낸 신원 충돌은 422다. 팩이 없으면 404, 남의
@@ -1322,7 +1427,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ### 재현 명령
 
 ```bash
-.venv/bin/pytest tests/test_issue927_rest_write_status.py tests/test_issue948_rest_source_write_status.py -q
+.venv/bin/pytest tests/test_issue927_rest_write_status.py tests/test_issue948_rest_source_write_status.py \
+  tests/test_write_not_started.py -q
 ```
 
 ## 16. REST 요청 본문의 입력 오류 (#644, #678, #1010)
@@ -1353,7 +1459,9 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   있으면 응답을 만들지 못해 500이 된다.
 - 토큰 검사가 이 규칙보다 먼저다. JSON으로 해석하지 못한 본문만 토큰 검사 전에 거부된다. 문법 오류는
   422와 오류 목록이고, UTF-8이 아닌 본문은 400이며 `detail`이 문자열이다.
-- GET 경로는 질의 매개변수를 받지 않는다. 모르는 매개변수는 무시한다.
+- 질의 매개변수를 받는 GET 경로는 `/api/manifest` 하나다. `space`나 `relation`에 문법에 없는 이름을 주면 422이고
+  `detail`은 `error`(`unknown_grammar_name`), `detail`, `allowed`가 있는 객체다(#1089). 다른 GET 경로는 받지 않는다. 모르는
+  매개변수는 무시한다.
 
 ```bash
 .venv/bin/pytest tests/test_issue644_rest_request_input.py tests/test_issue1010_rest_refusals.py -q
@@ -1361,7 +1469,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 ## 17. 질의 도중 읽기 범위가 줄어드는 경우 (#826)
 
-질의는 호출자가 읽을 수 있는 팩의 집합을 한 번 구하고, 그 집합으로 팩을 고르고 레그를 차례로 돌린다. 그 사이에 팩이 비공개로 바뀌거나 삭제되면 앞서 구한 집합은 낡는다. MCP `ontology_query`, REST `/api/query`, CLI `query`는 계산이 끝난 뒤 집합을 다시 구해 이 경우를 거른다. 코드는 `opencrab/services/settled_scope.py`의 `settle`이다.
+질의는 호출자가 읽을 수 있는 팩의 집합을 한 번 구하고, 그 집합으로 팩을 고르고 레그를 차례로 돌린다. 그 사이에 팩이 비공개로 바뀌거나 삭제되면 앞서 구한 집합은 낡는다. MCP `ontology_query`, REST `/api/query`, CLI `query`와 영향 분석(`ontology_impact`, `ontology_lever_simulate`, REST `/api/impact`. #1072)은 계산이 끝난 뒤 집합을 다시 구해 이 경우를 거른다. 코드는 `opencrab/services/settled_scope.py`의 `settle`이다.
 
 - 계산에 쓴 팩이 모두 남아 있으면 그 응답을 보낸다. 팩이 늘어난 것은 다시 계산할 이유가 아니다.
 - 하나라도 빠졌으면 응답을 버리고 새 집합으로 처음부터 다시 계산한다. 후보, BM25 통계와 캐시 키, pending 경고, 자동 선택, 표준 식별자가 모두 새 집합만 쓴다. 요청 팩만이 아니라 읽기 범위 전체를 비교한다. 자동 선택과 표준 식별자는 요청하지 않은 팩도 읽기 때문이다.
@@ -1374,6 +1482,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ### 알려진 한계
 
 - 마지막 확인 뒤에 비공개가 된 팩은 그 응답에 남는다.
+- 계산하는 동안 비공개가 됐다가 다시 공개된 팩은 빠진 것으로 보이지 않는다. 그 사이에만 있던 행이 응답에 남을 수 있다.
 - 다섯 파일 배치와 판본을 설치하지 않은 PostgreSQL의 팩 삭제는 내용만 지우고 등록부 행을 남긴다. 삭제 직전에 읽은 행이 그 응답에 남을 수 있다. 호출자가 읽을 수 있는 팩이므로 권한은 어기지 않는다.
 - 다시 계산하면 노드 BM25의 검색 시 소진이 한 번 더 돈다. 남은 팩의 대기 키가 많으면 한 번만 계산한 질의보다 더 많은 행이 색인되어 결과에 들어올 수 있다. 첫 계산이 빠진 팩의 대기 키부터 소진했으면 그만큼 덜 색인된다. 어느 쪽이든 결과에는 남은 팩의 현재 행만 있고 pending 경고가 남은 양을 알린다.
 - `OPENCRAB_BM25_DB_INDEX=0`의 메모리 색인은 팩이 삭제된 뒤에도 뒤에서 다시 만들 때까지 앞서 만든 창을 쓴다. 다시 계산한 질의도 그 창을 쓴다. 빠진 팩의 행은 나오지 않지만, 창에서 밀려난 남은 팩의 행은 새 색인이 나올 때까지 빠진다.
@@ -1387,26 +1496,30 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 ## 18. REST 사용량 집계 (#960)
 
-`GET /api/usage`, `POST /api/ingest` 응답의 `usage`와 무료 등급의 원문 수 제한은 문서 저장소의 모든 행에서
-사용자의 행을 센다. SQL이 사용자 조건으로 세므로 다른 사용자의 행 수와 무관하다.
+`GET /api/usage`, `POST /api/ingest` 응답의 `usage`와 무료 등급의 원문 수 제한은 문서 저장소에서 사용자의 행을
+모두 센다. SQL이 사용자 조건으로 세므로 다른 사용자의 행 수와 무관하다.
 
 | 값 | 세는 행 |
 |---|---|
 | `nodes` | `doc_nodes`에서 `properties.owner_id`가 사용자인 행 |
 | `sources`, `vectors` | `doc_sources`에서 `metadata.user_id`가 사용자인 행 |
 | `queries` | `audit_log`에서 `subject_id`가 사용자이고 `event_type`이 `query`인 행 |
-| `recent_activity` | 같은 사용자의 감사 기록 가운데 최신 여덟 건 |
+| `recent_activity` | 같은 사용자의 감사 기록 가운데 최신 여덟 건. 팩 적재는 행마다가 아니라 적재 함수의 호출마다 `pack_load_start`와 `pack_load_end`를 남긴다([6-3절](pack-contract-layer.md)) |
 
 - 소유자 값이 JSON 문자열로 저장된 행만 센다. 소유자가 없는 행(판본의 개정본 등)은 어느 사용자에게도
   속하지 않는다. 팩의 소유자로 추정하지 않는다.
 - 저장소를 쓸 수 없거나 세지 못하면 값은 0이고 `status`가 이유를 알린다. 이때 무료 등급의 제한은 걸리지
   않는다.
-- 노드, 원문과 감사 기록에는 사용자 색인이 없어 표 전체를 읽는다. SQLite의 원문 행은 본문까지 지나가므로
-  시간이 전체 본문 크기에 비례한다. 무료 등급의 제한 확인은 `write.lock` 안에서 원문을 세므로 그동안 다른
-  쓰기가 기다린다. 임베딩하기 전에 잠금 밖에서도 한 번 세어, 제한을 넘은 요청은 임베딩하지 않는다(#331).
-  색인을 두면 저장소 배치가 바뀐다. 이 집계는 이벤트 기록과 합치지 않고 남긴다(19절, #116).
+- 사용자의 선택 색인(#1056)이 있으면 시간은 그 사용자의 행 수를 따른다. 없으면 표 전체를 읽고, SQLite의 원문
+  행은 본문까지 지나가므로 시간이 전체 본문 크기에 비례한다. 무료 등급의 제한 확인은 `write.lock` 안에서 원문을
+  세므로 그동안 다른 쓰기가 기다린다. 있는 저장소의 색인은 운영자가 만든다([절차](migrations.md#16-문서-저장소의-선택-색인)).
+  임베딩하기 전에 잠금 밖에서도 한 번 세어, 제한을 넘은 요청은 임베딩하지 않는다(#331). 이 집계는 이벤트
+  기록과 합치지 않고 남긴다(19절, #116).
+- 최근 활동에서 시각이 같은 기록은 `event_id` 순서다. 상한에 걸린 행이 색인의 유무에 따라 달라지지 않는다.
 - SQLite의 SQL은 저장소가 쓰지 않는 두 형태(같은 키가 두 번 있는 객체, 3.45 이상에서 JSON5)도 읽는다. 파일을
-  밖에서 고친 행에만 생기고, 이 행도 센다. 팩 범위의 집계와 같다.
+  밖에서 고친 행에만 생기고, 이 행도 센다. 팩 범위의 집계와 같다. 사용자의 노드와 원문 수는 3.42부터 3.44의
+  JSON5와 3.45 이상의 JSONB BLOB도 센다. 색인만 읽으려고 JSON 검사 함수를 부르지 않기 때문이다. 같은 표에 JSON이
+  아닌 행이 있으면 검사하는 식으로 다시 묻고, 그때는 이 두 형태를 세지 않는다.
 
 ```bash
 .venv/bin/pytest tests/test_issue960_usage_counts.py tests/test_counters.py -q
@@ -1429,10 +1542,10 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ### REST 읽기의 응답은 기록을 기다리지 않는다
 
 단일 SQLite 파일 배치에서 감사 행의 쓰기는 `write.lock`을 기다린다. 읽기 요청이 이 기록을 기다리면 다른
-프로세스의 큰 적재가 끝날 때까지 응답이 늦어진다. 그래서 `write.lock`을 쥐지 않은 요청(`/api/query`,
+프로세스의 큰 적재가 끝날 때까지 응답이 늦어진다. 그래서 `write.lock`을 쥐지 않은 요청(`/api/query`, `/api/impact`,
 `/api/manifest`, `/api/usage`, `/api/packs`, 팩 공개 범위 변경, `/api/versions`)은 기록을 프로세스 안의 대기열에
 넣고 바로 응답한다. 스레드 하나가 넣은 순서대로 쓴다. 응답은 기록 때문에 `write.lock`을 기다리지 않는다.
-세 배치가 같다. `/api/ingest`, `/api/impact`, `/api/nodes`, `/api/edges`는 전과 같이 쓰기와 같은 잠금 안에서
+세 배치가 같다. `/api/ingest`, `/api/nodes`, `/api/edges`는 전과 같이 쓰기와 같은 잠금 안에서
 기록하고 나서 응답한다.
 
 - 행의 `timestamp`는 저장한 시각이 아니라 요청이 기록을 넘긴 시각이다.
@@ -1444,4 +1557,45 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 ```bash
 .venv/bin/pytest tests/test_issue949_rest_record_queue.py tests/test_issue945_rest_record_loss.py -q
+```
+
+## 20. 검색 단계의 실패 (#1128)
+
+질의는 벡터, 키워드(BM25), 원문(FTS)의 세 검색과 그 적중에서 시작하는 그래프 확장으로 이뤄진다. 한 단계가 실패하면
+나머지 단계의 결과로 답하고 그 단계의 줄 하나를 알린다. MCP와 REST는 응답의 `warnings`에, CLI는 표준 오류의 `warning:`
+줄에 쓴다. 줄이 없으면 실행한 단계가 모두 끝까지 찾은 것이다. 문구는 `opencrab/ontology/leg_failure.py`에 있고 예외의 문장, 질의, 저장된 값을 담지 않는다.
+
+| 줄의 시작 | 뜻 |
+|---|---|
+| `vector: the search failed` | 벡터 저장소를 쓸 수 없거나 두 번째 조회까지 실패했다. 벡터 적중이 없다 |
+| `vector: the initial search failed` | 첫 조회가 실패하고 조건을 줄인 두 번째 조회가 성공했다. 적중이 빠졌을 수 있다 |
+| `BM25 coverage unavailable`, `bm25: the keyword search failed` | 앞의 것은 DB 색인, 뒤의 것은 메모리 색인의 실패다. 키워드 적중이 없다 |
+| `fts: the source text search failed` | 문서 저장소를 쓸 수 없거나 조회가 실패했다. 원문 적중이 없다 |
+| `graph: neighbour search failed for N of M anchors` | 앵커 M개 가운데 N개의 이웃을 읽지 못했다. 나머지 앵커의 이웃은 결과에 있다 |
+| `graph: N revision nodes could not be read` | 원문으로만 맞은 개정본 N개의 노드를 읽지 못했다. 결과는 있고 `provenance`가 없다 |
+| `graph: the relations between the results could not be read` | 결과는 모두 있고, 결과끼리의 엣지만 `graph_context`에 없다(#1151) |
+| `graph: the store is not available` | 그래프 저장소를 쓸 수 없다. 이웃이 없고, 노드에서 읽는 글과 `canonical`도 빠진다 |
+
+- **모두 실패하면 오류다.** 실행한 검색(벡터, 키워드, 원문)이 모두 실패하면 결과가 없다고 답하지 않고 `search_failed`
+  오류를 낸다. MCP는 `{"error": "search_failed", "detail": ...}`, REST는 503과 같은 내용의 `detail`, CLI는 종료 코드
+  1이다. REST는 이때 키워드 대체 검색을 하지 않고, 사용량도 기록하지 않는다. 그래프는 앞의 셋이 준 앵커에서 시작하므로
+  세지 않는다.
+- **실행하지 않은 것은 실패가 아니다.** 호출자가 끈 단계, 범위가 빈 질의, 저장소가 지원하지 않는 원문 검색에는 줄이 없다.
+- **자동 팩 선택.** 내용 탐침이 실패하면 `pack_filter.warnings`에 `auto_pack content probe failed: ...` 한 줄이 있다.
+  `for N of M packs`는 그 수의 팩을 찾지 못했다는 뜻이다. `over all packs at once`는 후보를 한꺼번에 찾는 조회가 실패해
+  팩마다 따로 찾았다는 뜻이다. 두 길은 점수의 통계가 달라 고른 팩이 다를 수 있다. DB 색인의 탐침 실패는 전부터 있던 BM25
+  범위 경고로 알린다. 줄에 팩 이름은 없다.
+- 판본의 `epoch_mismatch`는 단계의 실패가 아니다. 질의 전체를 끝낸다. 벡터와 원문 검색, 개정본의 그래프 확장에서 난 메모리
+  부족과 재귀 한도 초과도 같다.
+
+한계는 다음과 같다.
+
+- SQLite의 FTS5와 PostgreSQL의 `pg_trgm`은 "지원하지 않음"과 "색인 준비가 실패함"을 같은 값으로 알린다. 둘째 경우에도
+  원문 검색의 줄이 없다. 저장소를 열 때의 서버 기록에는 있다.
+- `include_pack_provenance=false`이면 `pack_filter`가 통째로 없으므로 탐침의 줄도 없다.
+- CLI의 표준 오류에는 이 줄과 함께 서버 기록도 나온다. 기록 줄의 예외 문장은
+  [observability-rules.md](./observability-rules.md)의 규칙을 따른다.
+
+```bash
+.venv/bin/pytest tests/test_issue1128_leg_failures.py -q
 ```

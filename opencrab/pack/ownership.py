@@ -5,7 +5,7 @@ in #144 for #146 to build on without a DDL migration). This module is the
 SINGLE AUTHORITY for "does this pack exist, who owns it, is it visible to
 `principal`" -- ``graph.list_packs()`` (a ``GROUP BY`` over
 ``graph_nodes.properties->>'pack_id'``) is only ever an auxiliary
-node-count/title source now (#143 acceptance criteria: "graph.list_packs()
+node-count source now (#143 acceptance criteria: "graph.list_packs()
 를 팩 목록의 권위로 쓰는 호출부가 0건").
 
 Function signatures mirror ``opencrab/auth.py``'s: every function takes
@@ -17,8 +17,8 @@ call sites, same as every other ``opencrab.auth`` function.
 ``ready`` has two different producers with two different meanings:
 a pack that went through the ``creating`` -> ``ready`` (or ``partial`` ->
 ``ready``) lifecycle really does have a graph anchor node, but a pack
-registered by ``ensure_default_pack`` (the default pack) or by the
-ownership-migration script never goes through that lifecycle at all -- it
+registered by ``ensure_default_pack`` (the default pack) or by
+``opencrab packs register`` never goes through that lifecycle at all -- it
 is inserted straight into ``ready`` because those registrations have no
 anchor concept to begin with (see each of those two functions' own
 docstrings). No code anywhere may treat ``status == 'ready'`` as "this
@@ -30,7 +30,7 @@ from __future__ import annotations
 import logging
 import re
 import secrets
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -176,11 +176,21 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
     }
 
 
+def registry_title(row: dict[str, Any]) -> str:
+    """The title that the registry row holds, or ``""`` when it holds none (#1119).
+
+    A title equal to the pack id says nothing that the id does not. It counts as no title, so
+    the readers go on to the manifest and to the anchor node.
+    """
+    title = str(row.get("title") or "").strip()
+    return "" if title == row["pack_id"] else title
+
+
 def origin_fields(row: dict[str, Any], user_id: str) -> dict[str, Any]:
     """Return the owner flag and the three times that every pack list shows (#504).
 
     ``ingested_at`` is the last write that put content in. ``updated_at`` is the last change of
-    any kind: content in, content out, status or visibility. The id of the owner is not here,
+    any kind: content in, content out, status, visibility, title or description. The id of the owner is not here,
     because a list also shows public packs of other users.
     """
     return {
@@ -419,6 +429,9 @@ def _insert_pack(
         raise
 
 
+_LOADER_RECORD = "the version loader record"
+
+
 class ContentStores(NamedTuple):
     """The stores that hold pack content under a ``pack_id`` tag. ``vec`` is
     None in a context without a vector store, as in ``OntologyBuilder``."""
@@ -437,7 +450,7 @@ def leftover_content(sql: Any, stores: ContentStores, pack_id: str) -> str | Non
     read both document tables whole. A read that fails raises.
     """
     if _loader_build_recorded(sql, pack_id):
-        return "the version loader record"
+        return _LOADER_RECORD
     for name, store in (("the graph", stores.graph), ("a vector table", stores.vec),
                         ("the document store", stores.docs)):
         if store is not None and store.has_pack_rows(pack_id):
@@ -564,12 +577,19 @@ def _claim_pack_id(
                 "creation treats it as taken.", candidate,
             )
         return False
+    if where == _LOADER_RECORD:
+        logger.warning(
+            "pack_id %r has no registry row but the version loader record has it; the creation treats it as "
+            "taken. The plan of 'opencrab packs register PACK_ID' tells if content is left to keep. If not, use "
+            "another id, or 'opencrab packs delete PACK_ID --unregistered' on a single SQLite file.", candidate,
+        )
+        return False
     if where is not None:
         logger.warning(
             "pack_id %r has no registry row but %s has rows with this tag; the creation treats it as "
-            "taken. scripts/migrate_pack_ownership.py can register an id that the graph or the "
-            "document store has. 'opencrab packs delete --unregistered' can delete the rows from a "
-            "single SQLite file.", candidate, where,
+            "taken. 'opencrab packs register PACK_ID' keeps the rows as a pack of the local user. "
+            "'opencrab packs delete PACK_ID --unregistered' deletes them from a single SQLite file.",
+            candidate, where,
         )
         return False
     try:
@@ -770,7 +790,7 @@ def create_pack(
     from the requested ``pack_id``.
 
     For registering an ALREADY-COMPLETE pack that has no lifecycle to run
-    (the default pack, an ownership-migration row): there is no anchor to
+    (for example, the default pack): there is no anchor to
     wait for, so the row is ``ready`` from the moment it exists. A pack
     that needs to run the ``creating`` -> ``ready``/``partial`` lifecycle
     (anything with a graph anchor to land first) uses ``begin_pack_creation``
@@ -1222,6 +1242,26 @@ def delete_pack_row(
         return result.rowcount > 0
 
 
+def set_pack_texts(sql: Any, principal: Principal, pack_id: str, changes: dict[str, str]) -> None:
+    """Change ``title``, ``description`` or both of one ready pack that ``principal`` owns (#1119).
+
+    ``pack.register.set_title`` holds ``write.lock``. ``ingested_at`` stays, because no content changed.
+    """
+    from sqlalchemy import text
+
+    from opencrab.execution._sql import is_sqlite, now_expr, write_connection
+
+    sets = ", ".join(f"{column} = :{column}" for column in ("title", "description") if column in changes)
+    statement = (
+        f"UPDATE packs SET {sets}, updated_at = {now_expr(sql)} "  # noqa: S608
+        "WHERE pack_id = :pid AND owner_id = :oid AND status = 'ready'"
+    )
+    with write_connection(sql) if is_sqlite(sql) else pack_write(sql._engine) as conn:
+        changed = conn.execute(text(statement), {**changes, "pid": pack_id, "oid": principal.user_id})
+        if changed.rowcount != 1:
+            raise PackNotFoundError(pack_id)
+
+
 def mark_pack_ready(sql: Any, pack_id: str, owner_id: str, *, incarnation: str | None = None) -> bool:
     """``creating`` -> ``ready``. Returns True iff a row actually
     transitioned.
@@ -1554,3 +1594,41 @@ def set_visibility(sql: Any, principal: Principal, pack_id: str, visibility: str
     pack = get_pack(sql, pack_id)
     assert pack is not None  # just wrote it inside this same function
     return pack
+
+
+def same_pack_source(docs: Any, source_id: str, pack_name: str) -> bool:
+    """Return whether `source_id` names this pack's authoritative source.
+
+    This mirrors `_doc_owner_pred`: a non-empty string `pack_id` is the
+    owner. Only missing/null/false/numeric-zero/empty-string scalar values
+    use the string `source` fallback. Unknown source shapes stop the caller
+    instead of permitting a node vector overwrite.
+    """
+    getter = getattr(docs, "get_source", None)
+    if not callable(getter):
+        raise RuntimeError("doc store cannot read a source for vector collision protection")
+    record = getter(source_id)
+    if record is None:
+        return False
+    if not isinstance(record, dict) or record.get("property_decode_error"):
+        raise RuntimeError("doc source is malformed for vector collision protection")
+    metadata = record.get("metadata")
+    if not isinstance(metadata, dict):
+        raise RuntimeError("doc source metadata is malformed for vector collision protection")
+    return source_owner(metadata) == pack_name
+
+
+def source_owner(metadata: Mapping[str, Any]) -> str | None:
+    """해석된 청크 원본 메타데이터의 소유 팩. 소유 팩이 없으면 `None`.
+
+    `pack_id` 가 비어 있지 않은 문자열이면 그 값이다. `pack_id` 가 없거나 `null`, `false`,
+    `""`, 숫자 0 이면 문자열 `source` 다. 그 밖의 값에는 소유 팩이 없다. 단일 모드 원본
+    가드(`_require_owner`)와 `_doc_owner_pred` 의 스칼라 판정이 쓰는 규칙이다.
+    """
+    pack_id = metadata.get("pack_id")
+    if isinstance(pack_id, str) and pack_id:
+        return pack_id
+    absent = pack_id is None or pack_id is False or pack_id == "" or (
+        isinstance(pack_id, (int, float)) and not isinstance(pack_id, bool) and pack_id == 0)
+    source = metadata.get("source")
+    return source if absent and isinstance(source, str) else None

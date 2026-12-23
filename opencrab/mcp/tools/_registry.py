@@ -16,14 +16,15 @@ import functools
 import hashlib
 import json
 import logging
+import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from opencrab.common.json_walk import MAX_REQUEST_DEPTH, nested_deeper_than
-from opencrab.observability.error_origin import authored_text, type_or_action
+from opencrab.observability.error_origin import authored_text, request_error
 from opencrab.pack.write_gate import boundary_identity_violations
 
 if TYPE_CHECKING:
@@ -49,8 +50,8 @@ class AccessTier(StrEnum):
     WRITE -- mutates graph/doc/vector/SQL state, including a read-shaped
              tool with a write side effect (ontology_query's billing insert).
     ADMIN -- mutates the host filesystem or process-global schema state
-             (schema_pack_install/uninstall write YAML under
-             schemas/types/; harness_promotion_apply applies a promotion
+             (schema_pack_install/uninstall write YAML in the data
+             directory; harness_promotion_apply applies a promotion
              package). See `allowed_access_tiers` for who gets to see/call
              ADMIN-tier tools.
     """
@@ -83,6 +84,9 @@ class ToolSpec:
     execution_error: Callable[[Exception], dict[str, Any]] | None = None
     # 쓰기 도구가 임베딩할 글을 잠금 앞에서 정하는 함수(#331). ``tool()``의 설명을 본다.
     plan: Callable[..., Any] | None = None
+    # 도구 목록에 싣지 않는 긴 글(#531). ``tool()``의 설명을 본다.
+    details: str | None = None
+    argument_details: dict[str, str] = field(default_factory=dict)
 
 
 def tool(
@@ -94,6 +98,8 @@ def tool(
     writes: bool = False,
     execution_error: Callable[[Exception], dict[str, Any]] | None = None,
     plan: Callable[..., Any] | None = None,
+    details: str | None = None,
+    argument_details: dict[str, str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register `fn` as the handler for MCP tool `name`, with its tools/list schema.
 
@@ -137,7 +143,8 @@ def tool(
     future handler performs a store mutation that a shared file's write
     lock is the only thing protecting, it must be `writes=True` regardless
     of how "read-shaped" the tool's name looks (this is exactly how #65 was
-    missed for ontology_impact/ontology_lever_simulate).
+    missed for ontology_impact/ontology_lever_simulate, which wrote a row
+    until #1072).
 
     `access` (#150) is required and keyword-only with NO default: a missing
     value fails the call with ``TypeError`` before ``deco`` even runs, i.e.
@@ -153,7 +160,20 @@ def tool(
     text that the plan misses is embedded under the lock and counted in the
     log line of the request, so a wrong plan costs time, not data. A handler
     that embeds and has no plan holds write.lock for the whole embedding call.
+
+    `details` and `argument_details` (#531) hold the text that is too long for
+    tools/list. A client puts tools/list into the context of the model at each
+    connection, so the descriptions in `schema` are short: what the tool does,
+    and what a caller must know before the first call. A test limits their
+    length. `details` is the full description of the tool. `argument_details`
+    maps the name of a top-level argument to its full description. Only
+    `tool_search` with include_schema=true returns them, in the place of the
+    short text. A tool with one of them ends its short description with
+    "Details: tool_search.". A name that is not in the schema fails at import.
     """
+    unknown = set(argument_details or {}) - set(schema.get("inputSchema", {}).get("properties", {}))
+    if unknown:
+        raise ValueError(f"tool {name!r}: argument_details for unknown argument(s) {sorted(unknown)}")
 
     def deco(fn: Callable[..., Any]) -> Callable[..., Any]:
         if name in _REGISTRY:
@@ -164,7 +184,7 @@ def tool(
             raise ValueError(f"tool {name!r} order={resolved_order} collides with {collision!r}")
         _REGISTRY[name] = ToolSpec(
             name=name, schema=schema, fn=fn, order=resolved_order, access=access, writes=writes,
-            execution_error=execution_error, plan=plan,
+            execution_error=execution_error, plan=plan, details=details, argument_details=argument_details or {},
         )
         return fn
 
@@ -190,12 +210,12 @@ class ForbiddenArgumentError(ValueError):
 
 
 class ToolArgumentError(TypeError):
-    """호출 인자 이름이 도구의 ``inputSchema``와 맞지 않을 때 dispatch_tool()이 던진다(#627).
+    """호출 인자가 도구의 ``inputSchema``와 맞지 않을 때 dispatch_tool()이 던진다(#627, #1148).
 
-    스키마의 ``properties``에 없는 이름과 ``required``에 있는데 빠진 이름이
-    대상이다. 도구 함수를 부르기 전에 거르므로 호출자의 실수가 함수 바인딩의
+    스키마의 ``properties``에 없는 이름, ``required``에 있는데 빠진 이름과 스키마의
+    규칙을 어긴 값이 대상이다. 도구 함수를 부르기 전에 거르므로 호출자의 실수가 함수 바인딩의
     TypeError와 ERROR, Traceback 기록으로 바뀌지 않는다. 메시지는 도구 이름과
-    거부된 인자 이름을 담고, 스키마 밖 이름이 있으면 그 도구가 받는 인자 이름도
+    거부된 인자 이름과 어긴 규칙을 담고, 스키마 밖 이름이 있으면 그 도구가 받는 인자 이름도
     담는다. 받는 인자 이름은 이 호출자에게 tools/list로 이미 보이는 스키마
     이름이다.
 
@@ -284,6 +304,14 @@ def tool_pool_kind(name: Any, principal: Principal) -> str | None:
     return "write" if spec.writes else "read"
 
 
+def _full_input_schema(spec: ToolSpec) -> dict[str, Any]:
+    """A copy of the tool's inputSchema with the full argument descriptions (#531)."""
+    schema = copy.deepcopy(spec.schema.get("inputSchema", {}))
+    for argument, text in spec.argument_details.items():
+        schema["properties"][argument]["description"] = text
+    return schema
+
+
 def get_tool_catalog(principal: Principal) -> dict[str, Any]:
     """Principal-scoped tool catalog snapshot with a content fingerprint (#135).
 
@@ -294,11 +322,15 @@ def get_tool_catalog(principal: Principal) -> dict[str, Any]:
     honestly as ``requires_write_lock`` instead (see ``AccessTier``'s
     docstring for why the two must not be conflated).
 
+    ``summary`` is the short description of tools/list. ``description`` and
+    ``inputSchema`` carry the full text (#531). The fingerprint hashes the
+    tools/list view too, so it moves when a short or a full text changes.
+
     Raw ``order`` values are deliberately absent from both the entries and
     the fingerprint input: array position already carries determinism, and
     integer gaps in a remote caller's view would hint at hidden slots,
     breaking #150's hidden==unregistered invariant. The fingerprint hashes
-    ONLY the visible entries (canonical JSON, sha256), so a hidden tool's
+    ONLY what is visible (canonical JSON, sha256), so a hidden tool's
     existence, removal, or mutation never moves a remote caller's
     fingerprint. Entries are deep-copied -- mutating a returned snapshot
     must not reach the registry or the next snapshot. Computed fresh per
@@ -310,15 +342,16 @@ def get_tool_catalog(principal: Principal) -> dict[str, Any]:
     entries = [
         {
             "name": spec.name,
-            "description": spec.schema.get("description", ""),
-            "inputSchema": copy.deepcopy(spec.schema.get("inputSchema", {})),
+            "summary": spec.schema.get("description", ""),
+            "description": spec.details or spec.schema.get("description", ""),
+            "inputSchema": _full_input_schema(spec),
             "access": spec.access.value,
             "requires_write_lock": spec.writes,
         }
         for spec in sorted(_REGISTRY.values(), key=lambda s: s.order)
         if _tool_allowed(spec, principal)
     ]
-    canonical = json.dumps(entries, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    canonical = json.dumps([tools_for_principal(principal), entries], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return {
         "generated_at": datetime.now(UTC).isoformat(),
         "fingerprint": hashlib.sha256(canonical.encode("ascii")).hexdigest(),
@@ -341,27 +374,88 @@ _FORBIDDEN_ARGS = ("tenant_id", "subject_id")
 _reserved_identity_violations = boundary_identity_violations
 
 
+# JSON Schema의 형. 2.0은 정수이고 bool은 수가 아니다. 파이썬의 JSON 해석기는 NaN과 Infinity도 받는다.
+_JSON_TYPES: dict[str, Callable[[Any], bool]] = {
+    "string": lambda v: isinstance(v, str),
+    "boolean": lambda v: isinstance(v, bool),
+    "integer": lambda v: not isinstance(v, bool) and (isinstance(v, int) or isinstance(v, float) and v.is_integer()),
+    "number": lambda v: not isinstance(v, bool) and (isinstance(v, int) or isinstance(v, float) and math.isfinite(v)),
+    "array": lambda v: isinstance(v, list),
+    "object": lambda v: isinstance(v, dict),
+    "null": lambda v: v is None,
+}
+
+
+def _value_rule(value: Any, schema: dict[str, Any]) -> str | None:
+    """``value``가 어긴 규칙의 문장이다. 맞으면 None이다(#1148).
+
+    ``type``, ``enum``, ``minimum``, ``maximum``을 보고, 목록은 원소도 본다. 객체 안은 보지 않는다.
+    """
+    declared = schema.get("type")
+    types = [declared] if isinstance(declared, str) else declared or []
+    if types and not any(_JSON_TYPES[name](value) for name in types):
+        return f"must be {' or '.join(types)}"
+    if value is None:
+        return None
+    if "enum" in schema and value not in schema["enum"]:
+        return f"must be one of {[name for name in schema['enum'] if name is not None]}"
+    if "minimum" in schema and value < schema["minimum"]:
+        return f"must be at least {schema['minimum']}"
+    if "maximum" in schema and value > schema["maximum"]:
+        return f"must be at most {schema['maximum']}"
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            rule = _value_rule(item, schema.get("items", {}))
+            if rule is not None:
+                return f"item {index} {rule}"
+    return None
+
+
+def _handler_arguments(input_schema: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+    """도구 함수에 넘길 인자의 사본이다.
+
+    선택 인자의 ``null``은 뺀다(#1177). 함수의 기본값이 뜻을 정하므로 ``null``과 생략이 같다.
+    정수 자리의 2.0은 2로 바꾼다. 함수는 정수만 받는다.
+    """
+    properties = input_schema.get("properties", {})
+    required = input_schema.get("required", [])
+    return {
+        key: int(value) if isinstance(value, float) and "integer" in str(properties[key].get("type")) else value
+        for key, value in arguments.items()
+        if value is not None or key in required
+    }
+
+
 def _tool_argument_error(
     name: str, input_schema: dict[str, Any], arguments: dict[str, Any]
 ) -> ToolArgumentError | None:
-    """인자 이름이 스키마와 맞지 않으면 던질 예외를 만들어 돌려준다(#627).
+    """인자의 이름이나 값이 스키마와 맞지 않으면 던질 예외를 만들어 돌려준다(#627, #1148).
 
     돌려주기 전에 WARNING 수준 기록을 한 번 부른다.
 
-    최상위 인자 이름만 본다. 값의 타입과 중첩 객체 안의 키는 보지 않는다. 스키마
+    최상위 인자만 본다. 값의 규칙은 ``_value_rule``이고 객체 안은 보지 않는다. 스키마
     밖 이름은 호출자가 보낸 순서를, 빠진 필수 이름은 스키마의 순서를 따른다.
-    이름이 모두 맞으면 None을 돌려준다.
+    모두 맞으면 None을 돌려준다.
 
-    로그에는 도구 이름, 스키마 밖 이름의 개수, 빠진 필수 이름만 싣는다. 빠진
-    이름은 스키마가 정한 서버 쪽 이름이다. 호출자가 보낸 키 이름은 입력 원문이라
-    싣지 않는다(docs/observability-rules.md). 예외를 로그 호출보다 먼저 만들고
+    로그에는 도구 이름, 스키마 밖 이름의 개수, 빠진 필수 이름, 값이 틀린 인자의
+    이름만 싣는다. 뒤의 둘은 스키마가 정한 서버 쪽 이름이다. 호출자가 보낸 키 이름과
+    값은 입력 원문이라 싣지 않는다(docs/observability-rules.md). 예외를 로그 호출보다 먼저 만들고
     로그 호출의 Exception 계열 실패를 버리므로, 기록 경로의 예외가 이 입력 오류를
     대신하지 않는다(safe_tool_error의 로그 보호와 같은 방식).
     """
     properties = input_schema.get("properties", {})
     unexpected = [key for key in arguments if key not in properties]
-    missing = [key for key in input_schema.get("required", []) if key not in arguments]
-    if not unexpected and not missing:
+    required = input_schema.get("required", [])
+    missing = [key for key in required if key not in arguments]
+    # 선택 인자의 null은 생략과 같다(#1177). enum이 있는 선택 인자의 빈 글자는 도구가 판단한다.
+    invalid = {
+        key: rule
+        for key, value in arguments.items()
+        if key in properties
+        and (key in required or not (value is None or value == "" and "enum" in properties[key]))
+        and (rule := _value_rule(value, properties[key])) is not None
+    }
+    if not unexpected and not missing and not invalid:
         return None
     problems = []
     if unexpected:
@@ -372,12 +466,13 @@ def _tool_argument_error(
         )
     if missing:
         problems.append(f"missing required argument(s) {missing}")
+    problems += [f"argument {key!r} {rule}" for key, rule in invalid.items()]
     error = ToolArgumentError(f"tool {name!r}: " + "; ".join(problems))
     try:
         logger.warning(
             "tool %r: rejected call arguments before the handler ran "
-            "(unexpected=%d, missing=%s)",
-            name, len(unexpected), missing,
+            "(unexpected=%d, missing=%s, invalid=%s)",
+            name, len(unexpected), missing, list(invalid),
         )
     except Exception:  # noqa: BLE001
         pass
@@ -397,6 +492,7 @@ def safe_tool_error(source: str, exc: Exception) -> str:
     Python identifier this codebase defines or imports, never user data) --
     never ``str(exc)`` or ``repr(exc)``. The one exception is
     ``OperatorActionError``: its text is a constant of this codebase (#947).
+    ``NotStartedError`` adds such a constant too (#1054).
 
     Full detail (`str(exc)`, traceback) goes to the operator-only log
     channel, not the response. This is a log-sink trust boundary: whatever
@@ -413,7 +509,7 @@ def safe_tool_error(source: str, exc: Exception) -> str:
     degrades this call to "no operator log line" but never to "no
     response" or "unsafe response".
     """
-    safe_message = f"{source} failed ({type_or_action(exc)})"
+    safe_message = f"{source} failed ({request_error(exc)})"
     try:
         logger.error("%s failed: %s: %s", source, type(exc).__name__, exc, exc_info=True)
     except Exception:  # noqa: BLE001
@@ -488,8 +584,8 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
                                    the SAME tools_for_principal(principal)
                                    "Available" list
         3. client-argument validation -- _FORBIDDEN_ARGS / reserved-identity,
-                                   이어서 인자 이름과 inputSchema 대조
-                                   (ToolArgumentError, #627)
+                                   이어서 인자의 이름과 값을 inputSchema와 대조
+                                   (ToolArgumentError, #627, #1148)
         4. handler execution
 
     Step 2 running before step 3 is the fix: the earlier ordering validated
@@ -589,12 +685,13 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
             "caller does not believe its value was stored."
         )
 
-    # #627: 인자 이름을 inputSchema와 대조한다. 권한 확인 뒤에 두므로 숨긴
+    # #627, #1148: 인자의 이름과 값을 inputSchema와 대조한다. 권한 확인 뒤에 두므로 숨긴
     # 도구의 스키마 이름은 메시지로 새지 않는다. 실행(write.lock 획득 포함)
     # 앞에 두므로 거부된 호출은 도구 함수에 닿지 않는다.
     argument_error = _tool_argument_error(name, spec.schema.get("inputSchema", {}), arguments)
     if argument_error is not None:
         raise argument_error
+    arguments = _handler_arguments(spec.schema.get("inputSchema", {}), arguments)
 
     # Step 4: execute.
     try:

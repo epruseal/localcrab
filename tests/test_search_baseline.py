@@ -17,6 +17,7 @@ import pytest
 
 from scripts import search_baseline as harness
 from scripts import search_corpus as corpus_gen
+from tests._search_memory_guard import skip_if_memory_was_low
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -172,10 +173,10 @@ def _run(args: list[str], tmp_path: Path, script: str = "search_baseline.py") ->
     tmp = tmp_path / "tmp"
     tmp.mkdir(exist_ok=True)
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(tmp))
-    return subprocess.run(
+    return skip_if_memory_was_low(subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / script), *args],
         cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=600,
-    )
+    ))
 
 
 def _run_args(corpus: Path, work: Path, run_dir: Path, report: Path) -> list[str]:

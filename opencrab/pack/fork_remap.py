@@ -83,6 +83,9 @@ import secrets
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from opencrab.common.provenance import ADDRESS_NAMES
+from opencrab.grammar.causal import EVIDENCE_IDS, evidence_ids
+
 # 12 hex 문자(6 bytes). 콘텐츠 id 재매핑 접미사로 쓰기에 충분히 짧아 pack_id 를
 # salt 로 쓸 때 생기는 VARCHAR(256) 길이 예산 문제를 만들지 않는다(§3, 코멘트 7항).
 FORK_SALT_BYTES = 6
@@ -119,6 +122,9 @@ REFERENCE_KEYS = ("node_id", "source_id", "document_id", "source", "id")
 OWNER_KEYS = ("user_id", "owner_id")
 
 
+_FORK_SALT_TAIL = re.compile(re.escape(REMAP_SEP) + "[0-9a-f]{" + str(FORK_SALT_BYTES * 2) + r"}\Z")
+
+
 def new_salt() -> str:
     """fork 호출 하나당 salt 하나. 12-hex, 암호학적으로 예측 불가능하다.
 
@@ -134,9 +140,26 @@ def remap_id(old: str, salt: str) -> str:
     return f"{old}{REMAP_SEP}{salt}"
 
 
+def ids_before_forks(node_id: str) -> list[str]:
+    """이 id와, 끝에 붙은 fork의 salt를 하나씩 뗀 id. 벡터의 글에는 이 가운데 하나가 있다(#1165).
+
+    fork는 벡터를 다시 만들지 않고 글까지 복사한다. 복사한 노드를 다른 팩으로 옮겨도 id와 글은 그대로다.
+    """
+    ids = [node_id]
+    while (cut := _FORK_SALT_TAIL.search(ids[-1])) and cut.start():
+        ids.append(ids[-1][:cut.start()])
+    return ids
+
+
 # #470, #488: suffix of the TextUnit id that stores text rejected because the
 # client's own id already names a LogEntry or another text (a TextUnit).
 TEXT_ID_SUFFIX = "#text"
+# The evidence node types at a source id that can have such a TextUnit. A LogEntry is the
+# Codex session record. A TextUnit is an earlier text of the same source, for example the
+# first text of a Claude session.
+DERIVABLE_SOURCE_TYPES = ("LogEntry", "TextUnit")
+# #483: length of the text digest in the id of slot 2.
+TEXT_DIGEST_CHARS = 16
 
 # Trailing run of fork salts. A fork appends one salt per generation.
 _FORK_SALTS_TAIL = re.compile(
@@ -168,6 +191,24 @@ def derive_text_id(source_id: str, digest: str | None = None) -> str | None:
     if len(base) > SOURCE_NODE_ID_BUDGET or len(derived) > NODE_ID_COLUMN_LIMIT:
         return None
     return derived
+
+
+_TEXT_ID = re.compile(
+    "(.+)" + re.escape(TEXT_ID_SUFFIX) + "(?:-[0-9a-f]{" + str(TEXT_DIGEST_CHARS) + "})?"
+    + _FORK_SALTS_TAIL.pattern, re.DOTALL,
+)
+
+
+def text_id_source(node_id: str) -> str | None:
+    """Return the ``source_id`` for which ``derive_text_id`` makes ``node_id``, or None for another id (#1152).
+
+    A caller can choose an id of this form for an unrelated node. A derived TextUnit
+    also has the ``source_id`` property, so compare that property too.
+    """
+    found = _TEXT_ID.match(node_id)
+    if found is None:
+        return None
+    return found[1] + _FORK_SALTS_TAIL.search(node_id)[0]
 
 
 def build_mapping(
@@ -246,6 +287,11 @@ def _remap_reference_keys(
             # 합성 문자열 — 값 전체가 매핑 키와 같지 않으므로 여기로 떨어진다).
             # 새로 만들어 낼 근거가 없으므로 그대로 두고 집계만 한다.
             unverified += 1
+    # 원본의 주소를 적는 이름의 값이 옛 팩 이름이면 사본에서는 주소로 읽힌다(#1092). 적재기가 `source`를 옮긴
+    # `source_doc`이 그렇다. 다른 값은 원본의 주소이므로 두고, 참조로도 세지 않는다.
+    for key in ADDRESS_NAMES:
+        if new_props.get(key) == src_pack:
+            new_props[key] = dst_pack
     return new_props, unverified
 
 
@@ -265,6 +311,24 @@ def remap_props(
     오케스트레이터가 응답의 `unverified_refs` 로 그대로 합산해 보고한다.
     """
     return _remap_reference_keys(props, mapping, src_pack=src_pack, dst_pack=dst_pack)
+
+
+def remap_evidence_ids(
+    props: Mapping[str, Any], mapping: Mapping[str, str], node_ids: set[str]
+) -> tuple[dict[str, Any], int]:
+    """인과 엣지의 ``evidence_ids``에서 사본에도 노드로 있는 id만 새 id로 바꾼다(#1091).
+
+    ``mapping``에는 노드 없이 원문만 있는 id도 들어 있어, 그것으로 바꾸면 없는 노드를 가리킨다. 그래서 복사한
+    그래프 노드(``node_ids``)만 바꾸고 나머지는 그대로 두어 센다. id의 목록이 아닌 값은 통째로 그대로 두고 하나로 센다.
+    사후 확인도 같은 ``evidence_ids``로 읽는다. 다른 엣지와 노드의 같은 이름은 호출자가 넘기지 않는다.
+    """
+    ids = evidence_ids(props)
+    if not ids:
+        return dict(props), int(bool(props.get(EVIDENCE_IDS)))
+    return (
+        {**props, EVIDENCE_IDS: [mapping[item] if item in node_ids else item for item in ids]},
+        sum(item not in node_ids for item in ids),
+    )
 
 
 def remap_vector_metadata(

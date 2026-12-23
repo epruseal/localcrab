@@ -91,7 +91,7 @@
 - 원래 표현은 `*_original` 열에 문자열로 그대로 둔다. 원래 오프셋, 날짜 표기, 원자료의 포함 종료 표기를 잃지 않는다(T-10, T-22).
 - 정밀도는 `*_precision` 열에 `year`, `month`, `day`, `minute`, `second`, `microsecond` 가운데 하나로 둔다(T-14).
 - 날짜 경계는 결과 단위의 관할 시간대(`result_units.time_zone`, IANA 이름)로 그 날짜 00:00의 UTC 순간을 계산해 `*_us`에 둔다(T-12, T-13, T-17). 월과 연 정밀도 경계는 그 단위의 첫 순간이다.
-- `*_us`는 쓸 때 한 번 계산하고 그 자리에서 다시 계산하지 않는다. 쓸 때의 tzdata 판을 상태의 `attrs`에 남긴다. tzdata가 과거 규칙을 고쳐 값이 달라지면 일반 시간 정정(7절)으로 새 기록 상태를 만든다. 그래서 저장된 경계는 tzdata 갱신으로 바뀌지 않는다. 재계산 대상을 찾는 명령은 #811이 정한다. 질의 쪽 날짜 값의 UTC 구간은 질의마다 계산하므로 tzdata 갱신으로 바뀔 수 있다. 그 재현은 5.4절이 정한다.
+- `*_us`는 쓸 때 한 번 계산하고 그 자리에서 다시 계산하지 않는다. 쓸 때의 tzdata 판을 상태의 `attrs`에 남긴다. 이 판은 계산에 쓴 `tzdata` 패키지의 판이다(#982). tzdata가 과거 규칙을 고쳐 값이 달라지면 일반 시간 정정(7절)으로 새 기록 상태를 만든다. 그래서 저장된 경계는 tzdata 갱신으로 바뀌지 않는다. 재계산 대상을 찾는 명령은 #811이 정한다. 질의 쪽 날짜 값의 UTC 구간은 질의마다 계산하므로 tzdata 갱신으로 바뀔 수 있다. 그 재현은 5.4절이 정한다.
 - 사건 시각은 정밀도 단위 전체의 구간이다(T-19). 그래서 `event_us`(단위의 시작)와 `event_end_us`(다음 단위의 시작)를 함께 둔다.
 
 ### 4.2 경계 상태
@@ -393,7 +393,7 @@ S-11, S-14, S-15의 강제 방법이다. 보호 대상은 `content_revisions`의
   - 다른 팩의 노드가 먼저 있으면, `logical_targets` INSERT 트리거가 거부한다.
 - 판본은 논리 대상의 팩에 속한다. 합성 외래 키 `(logical_id, pack_id)`가 이를 강제한다. 다른 팩이 남의 논리 대상에 판본을 쓰면 외래 키 위반으로 거부된다.
 - 새 행의 자리마다 기존 검사를 쓴다. 개정본 노드와 논리 대상 노드는 `node_identity_conflict`, 본문과 청크 원문은 `source_identity_conflict`, 내용 엣지는 `edge_identity_conflict`다. 쓰기 게이트의 `stamp`가 `pack_id`를 넣는다.
-- `edge_identity_conflict`는 기존 엣지 키만 본다. 그래서 내용 엣지에는 지금의 `OntologyBuilder`처럼 도착 끝점 검사(`resolved_endpoint_pack_conflict`)도 쓴다. 도착 노드가 있어야 하고, 유형이 쓰기 함수가 해석한 유형과 같아야 하며, 팩이 판본 팩과 같아야 한다. 특정 판본을 가리키는 엣지의 도착은 같은 팩의 `content_id`여야 한다. DB는 등록 트리거로 존재와 팩을 다시 검사한다(8.1절). 유형 검사는 쓰기 함수만 한다.
+- `edge_identity_conflict`는 기존 엣지 키만 본다. 그래서 내용 엣지에는 지금의 `OntologyBuilder`처럼 도착 끝점 검사(`resolved_endpoint`)도 쓴다. 도착 노드가 있어야 하고, 유형이 쓰기 함수가 해석한 유형과 같아야 하며, 팩이 판본 팩과 같아야 한다. 특정 판본을 가리키는 엣지의 도착은 같은 팩의 `content_id`여야 한다. DB는 등록 트리거로 존재와 팩을 다시 검사한다(8.1절). 유형 검사는 쓰기 함수만 한다.
 - `predecessor_version_id`는 같은 논리 대상의 판본만 가리킨다. 쓰기 함수가 검사한다. `state_evidence`는 같은 팩의 개정본 원문을 가리킨다(6절). DB 트리거가 검사한다.
 - 팩 하나가 소유한 같은 실제 대상을 다른 팩이 다루는 경우(팩 사이 판본 비교)는 이 단계의 범위 밖이다. 기존 별칭과 중복 후보(`opencrab/ontology/identity.py`) 위에서 따로 설계한다.
 - 읽기 범위는 `versions.pack_id`와 기존 읽기 범위(`opencrab/pack/read_scope.py`)로 거른다.
@@ -461,7 +461,7 @@ PostgreSQL fork는 지금 동작한다. 원본의 그래프, 원문, 벡터를 �
 | 논리 대상 노드가 없거나 다른 팩임(등록 때) | DB 외래 키, `logical_targets` INSERT 트리거 | 무결성 오류, `version_owner_mismatch` |
 | 등록 뒤 다른 팩이 논리 대상 노드를 씀, 논리 대상 노드 삭제 | 쓰기 게이트 `node_identity_conflict`, DB 트리거와 외래 키 | 기존 소유 충돌 오류, `version_owner_mismatch` |
 | 판본 소유 행 하나만 다른 팩으로 옮김(이동 배치 사이의 판본 등록 포함) | DB 팩 일치 트리거(S-15) | `version_owner_mismatch` |
-| 내용 엣지의 도착 노드가 없거나 다른 팩임 | 쓰기 함수 `resolved_endpoint_pack_conflict`, DB 등록 트리거 | 기존 소유 충돌 오류, `version_edge_endpoint_mismatch` |
+| 내용 엣지의 도착 노드가 없거나 다른 팩임 | 쓰기 함수 `resolved_endpoint`, DB 등록 트리거 | 기존 소유 충돌 오류, `version_edge_endpoint_mismatch` |
 | 근거가 다른 팩의 원문을 가리킴 | DB `state_evidence` INSERT 트리거 | `version_owner_mismatch` |
 | 이동 선택의 경계를 넘는 근거 | 이동의 시작과 배치 검사 | `version_move_evidence_crossing` |
 | 이동이 한 팩에 원본 논리 대상과 그 fork 사본을 함께 둠 | 이동의 시작과 배치 검사(#808 계약 11.2절) | `version_move_fork_lineage_conflict` |
@@ -557,6 +557,8 @@ PostgreSQL fork는 지금 동작한다. 원본의 그래프, 원문, 벡터를 �
 python3 scripts/probe_version_storage_model.py --sqlite-dir <존재하는 상위 디렉터리> --n 2000 \
   --pg-url <Makefile test-pg 타깃의 URL>
 ```
+
+(#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/probe_version_storage_model.py`로 지운 커밋을 찾고, `git worktree add --detach <새 폴더> <커밋>^`로 지우기 전의 저장소를 꺼내 거기서 실행한다.)
 
 운영 장치에서는 `docs/gate-recipes.md`의 주소공간 상한 실행 형태로 감싼다. 탐침은 상위 디렉터리 아래에 새 임시 디렉터리를 만들어 쓰고 끝나면 지운다. PostgreSQL 스키마는 이번 실행이 만든 경우에만 지운다.
 

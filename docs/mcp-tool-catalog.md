@@ -4,6 +4,30 @@
 언제나 `tools/list` 다(modern 경로는 ttlMs/cacheScope 신선도 계약 포함 — see
 docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표면이다.
 
+## 짧은 목록과 상세 조회 (#531)
+
+`tools/list`는 연결마다 모델의 컨텍스트에 실린다. 그래서 목록에는 짧은 글만 싣고 긴 계약은 `tool_search`로
+조회한다. 허용된 도구와, 스키마에 선언한 인자의 이름, 형, 필수 여부, enum, 기본값은 모두 목록에 있다.
+
+상세 조회는 `tool_search(query="<도구 이름>", include_schema=true, limit=1)`이다. 도구와 인자의 전체 글이 같은
+`description` 키에 온다. 서버 안내(`instructions`)와 `tool_search`의 설명이 이 호출을 알린다. 전체 글이 따로 있는
+도구의 짧은 글은 `Details: tool_search.`로 끝난다.
+
+도구를 더하거나 고칠 때:
+
+- 스키마의 `description`에는 무엇을 하는지와, 모르고 부르면 되돌리기 어렵거나 헛부르는 사실만 적는다.
+- 나머지는 `@tool`의 `details`(도구)와 `argument_details`(최상위 인자)에 적는다.
+- `tests/test_tool_details_531.py`가 도구와 인자의 글 길이, 목록 전체의 크기에 상한을 건다. 도구가 늘어 전체 상한에
+  닿으면 먼저 기존 글을 줄인다.
+
+지금 크기를 보는 명령:
+
+```bash
+python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dumps(TOOLS, ensure_ascii=False)))"
+```
+
+문법의 이름이 무슨 뜻인지는 `tool_search`가 아니라 `ontology_manifest`에 `space`나 `relation`을 주어 조회한다(#1089).
+
 ## 카탈로그 스냅샷
 
 `opencrab.mcp.tools._registry.get_tool_catalog(principal)` 이 단일 출처다.
@@ -11,13 +35,14 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 - **가시 범위**: `tools/list` 와 동일한 노출 필터(`_tool_allowed`)를 공유한다.
   principal 의 access tier 밖 도구는 스냅샷·fingerprint 어디에도 반영되지 않는다 —
   숨김 도구는 미등록 도구와 구별 불가라는 #150 불변식이 fingerprint 채널에서도 성립한다.
-- **entry 필드**: `name`, `description`, `inputSchema`, `access`(read/write/admin tier),
+- **entry 필드**: `name`, `summary`(목록의 짧은 글), `description`과 `inputSchema`(전체 글),
+  `access`(read/write/admin tier),
   `requires_write_lock`(교차 프로세스 write.lock 필요 여부 — access 분류와 다른 축이다.
   `ontology_query` 는 lock 불필요이지만 billing 부수효과 때문에 write tier 다).
 - **결정성**: 배열 순서가 레지스트리 order 정렬 그대로다. 원시 order 값은 노출하지
   않는다(원격 뷰의 정수 갭이 숨김 슬롯을 시사하는 것을 막는다).
-- **fingerprint**: 가시 entry 배열의 canonical JSON sha256. 같은 프로세스·같은 가시
-  뷰에서는 상수다 — 레지스트리는 import 시점에 고정되기 때문이다. 레지스트리가
+- **fingerprint**: 가시 도구의 `tools/list` 목록과 entry 배열의 canonical JSON sha256. 짧은 글이나 전체 글 하나만
+  바뀌어도 바뀐다. 같은 프로세스·같은 가시 뷰에서는 상수다 — 레지스트리는 import 시점에 고정되기 때문이다. 레지스트리가
   런타임 가변이 되는 날, 이 값이 stale 응답 감지의 기반이 된다.
 - 스냅샷은 매 호출 재계산되고 deepcopy 로 격리된다(반환값 변조가 레지스트리에
   닿지 않는다).
@@ -29,9 +54,10 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 
 - 입력(전부 optional, **명시적 JSON null 은 생략과 동치**, 공개 inputSchema 도
   `["<type>","null"]` 로 이를 선언한다):
-  - `query`: 대소문자 무시 부분 문자열. 비면 가시 카탈로그 전체.
+  - `query`: 이름과 전체 설명의 대소문자 무시 부분 문자열. 비면 가시 카탈로그 전체. 짧은 글은 찾지 않는다.
+    여러 도구의 짧은 글에 `tool_search`가 있기 때문이다.
   - `access`: `read`/`write`/`admin` 필터.
-  - `include_schema`: true 면 각 entry 에 inputSchema 포함.
+  - `include_schema`: true 면 각 entry 에 inputSchema 를 더하고 전체 글을 싣는다. 아니면 `description`은 짧은 글이다.
   - `limit`: 정수 >= 1. 없으면 무제한.
 - 출력: `catalog_version`(fingerprint), `generated_at`, `total_matched`, `returned`,
   `tools`(name-매치 그룹 우선, 그다음 description-만 매치 그룹, 각 그룹은 카탈로그
@@ -86,7 +112,8 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
   생겨도 순회 결과는 바뀌지 않는다. 복원으로 epoch가 바뀌면
   `cursor_stale`(`epoch_changed`), 읽을 수 있는 팩 범위가 바뀌면
   `cursor_stale`(`pack_changed`)이다.
-- 오류 모양은 `{"error": 이름, "detail": 설명}`이다. 이름:
+- 오류 모양은 `{"error": 이름, "detail": 설명}`이다. 단, 스키마의 형, 허용 값, 최솟값에 어긋난 인자는 `tools/call`이
+  먼저 거부하고 이름 대신 문장으로 답한다(#1148, docs/mcp-protocol-compat.md). 이름:
   - 인자: `invalid_argument`, `invalid_limit`, `mode_required`, `invalid_mode`,
     `argument_not_allowed_for_mode`, `conflicting_coordinates`, `axis_required`, `invalid_axis`,
     `invalid_range`, `request_too_large`.
@@ -109,22 +136,51 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 |---|---|---|---|
 | `ontology_list_nodes` | `limit`(기본 100) | 노드 id. `order_by`를 주면 아래 절의 순서 | `total`이 전체 수다 |
 | `ontology_list_edges` | `limit`(기본 200) | 출발 id, 관계, 도착 id | `truncated: true`. `total`은 돌려준 수다 |
+| `content_pack_list` | `limit`(기본은 `query`를 주면 10, 아니면 없음) | `query`를 주면 점수, 아니면 노드 수. 같으면 팩 id | `truncated: true`. `total`은 돌려준 수다 |
+| `ontology_query` | `limit`(기본 10). 재순위를 하면 80 | 점수 | 더 큰 `limit`으로 80건이 차면 `warnings`가 알린다(#1148) |
 | `ontology_impact` | `affected_nodes` 20개 | 두 방향과 여러 관계를 번갈아(#937) | `affected_nodes_truncated: true` |
 | 같음 | `affected_spaces`와 영향 분류는 이웃 50개 | 같음 | `affected_spaces_truncated: true` |
-| `ontology_lever_simulate` | 결과 관계 20개, 개념 10개 | 관계, 노드 id | `predicted_outcome_changes_truncated: true`, `affected_concepts_truncated: true` |
+| `ontology_lever_simulate` | 결과 관계 20개, 방향을 모르는 결과 20개, 개념 10개 | 관계, 노드 id | `predicted_outcome_changes_truncated: true`, `affected_outcomes_truncated: true`, `affected_concepts_truncated: true` |
 
-- `limit`이 0이나 음수면 빈 쪽이다. 이때는 `truncated`를 넣지 않는다.
+- `ontology_list_nodes`와 `ontology_list_edges`의 `limit`이 0이나 음수면 빈 쪽이다. 이때는 `truncated`를 넣지 않는다. `content_pack_list`의 음수는 상한 없음이고, `ontology_query`는 1보다 작은 값을 거부한다.
+- `ontology_query`의 `offset`은 처음 `limit`개로 된 창 안의 위치다. `limit` 이상이면 맞는 결과가 더 있어도 0건이고 `warnings`가 알린다. `limit`을 키워야만 더 볼 수 있다. REST와 CLI도 같다(#1148).
+- `ontology_query`의 결과에서 `graph_context`가 `null`이면 이 질의의 다른 결과와 이어진 엣지를 찾지 못했다는 뜻이다. 관계가 없다는 뜻이 아니다. 엣지가 더 있으면 `more_edges`가 그 수다(#1151).
+- `ontology_query`에 `spaces`를 주면 관계 탐색도 그 공간 안에서만 한다(#52). 두 공간 사이의 관계가 필요하면 둘을 함께 준다.
+- `ontology_list_nodes`와 `ontology_list_edges`에 준 `pack_id`를 쓸 수 없으면 0건과 함께 `warnings`가 온다. 없는 팩과 읽을 수 없는 팩은 같은 문장이다(#1148).
 - 순서는 모두 코드 포인트 순서이고 SQLite와 PostgreSQL이 같다.
 - `ontology_impact`의 `affected_spaces`에는 `affected_nodes`에 나오지 않은 이웃의 공간도 들 수 있다.
 - `ontology_list_edges`는 읽을 수 없는 행을 빼기 전에 잘림을 정한다. 그래서 `total`이 `limit`보다 작아도
   `truncated`가 있을 수 있다. 뺀 수는 `property_decode_error_count`다.
 - `ontology_impact`와 `ontology_lever_simulate`는 그래프를 읽지 못하면 `graph_error`를 넣는다. 이때 빈
   목록은 이웃이 없다는 뜻이 아니다. 없는 노드와 읽을 수 없는 노드는 같은 응답이고 `graph_error`가 없다.
+  그 밖의 키는 아래 절에 있다.
 - REST `POST /api/impact`의 응답은 `ontology_impact`와 같다. REST `GET /api/nodes`와 `GET /api/edges`도
   고정 상한에서 잘리면 `truncated: true`를 넣는다.
 
 재현: `"<워크트리>/.venv/bin/python" -m pytest tests/test_capped_graph_reads.py -q`(PostgreSQL 시험은
 `OPENCRAB_PG_TEST_URL`이 필요하다).
+
+## 분석 도구의 답 (#1072)
+
+서버가 저장소를 연 뒤에는 `ontology_impact`와 `ontology_lever_simulate`가 아무것도 저장하지 않으며 다른 프로세스의
+쓰기를 기다리지 않는다. 저장소를 여는 첫 호출은 다른 읽기 도구와 같이 `write.lock`을 기다릴 수 있다(#684). 계산하는
+동안 읽을 수 있는 팩이 줄면 다시 계산하고, 계속 줄면 `{"error": "read_scope_changed", ...}`로 답한다.
+
+| 키 | 뜻 |
+|---|---|
+| `found` | `true`: 읽을 수 있는 팩에 노드가 있다. `false`: 없다. 영향 분류, 이웃, 예측이 비어 있다. `null`: 조회가 실패해 모른다. `graph_error`가 함께 있다 |
+| `node_type` | 찾은 노드의 유형 |
+| `is_lever`(레버) | `false`: 레버 공간의 노드가 아니다. 예측이 비어 있고 `note`가 유형을 알린다. `null`: 노드가 없거나 공간을 알 수 없다. 공간만 모르는 노드는 관계로 예측한다 |
+| `name`(레버의 결과와 개념) | `name`, `title`, `label` 가운데 글이 있는 첫 값. id와 같은 값은 이름이 아니다. 없으면 `null` |
+| `predicted_delta`(레버) | `magnitude`에 요청한 방향의 계수와 관계의 계수를 곱한 값(`raises` 1, `lowers` -1, `optimizes` 0.8, `stabilizes` 0). 방향과 상대 크기만 뜻하고 잰 값이 아니다 |
+| `affected_outcomes`(레버) | `affects`로 이은 결과(#1114). 영향을 주지만 방향이 적혀 있지 않아 `predicted_delta`가 없다. `predicted_outcome_changes`에는 나오지 않는다 |
+
+한계
+
+- 스키마 팩이 더한 유형의 노드에 공간이 저장되어 있지 않으면 레버인지 알 수 없다. 이때 `is_lever`는 `null`이다.
+- 노드와 이웃을 따로 읽는다. 그 사이에 다른 쓰기가 노드를 지우면 `found: true`와 빈 목록이 함께 나올 수 있다.
+
+재현: `"<워크트리>/.venv/bin/python" -m pytest tests/test_analysis_reads_only.py tests/test_impact_graph_paths.py -q`.
 
 ## 노드 목록의 정렬, 조건, 계열 (#583, #779)
 
@@ -153,6 +209,11 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 - **숫자의 범위.** -2^63 이상 2^63 미만만 견준다. 범위 밖의 저장 값은 나머지로 보고, 범위 밖의 조건 값은 오류다.
 - **이름.** `properties`에 저장된 이름을 쓴다. `node_type`은 노드의 유형이다. 공간은 `space` 인자로 고른다.
   큰따옴표, 역슬래시, 제어 문자가 있거나 `$`로 시작하는 이름은 받지 않는다.
+- **`degree`.** 팩의 생산자가 적은 이웃 수다. 서버는 세지 않고, 엣지를 더하거나 지워도 고치지 않는다. 주지 않은
+  팩의 노드에는 없다(#1155). 전에 적재한 노드에는 0이 저장되어 있을 수 있다. 이웃이 없다는 뜻이 아니므로 읽기
+  응답은 0을 내지 않는다. `where`와 `order_by`는 저장된 값을 본다. 그래서 `{"degree": 0}`은 이런 노드를 고르고,
+  정렬은 0의 자리에 놓는다. `ontology_query`는 그래프로 닿은 결과의 `metadata`에만 노드의 속성을 싣는다. 벡터나 색인이
+  찾은 결과에는 이 값이 없다. 이웃을 보려면 `ontology_impact`나 `ontology_list_edges`를 쓴다.
 - **시각 속성.** 문자열로 견준다. 그래서 한 형식(예: UTC의 ISO 8601)으로 적힌 속성만 시간 순서가 된다.
   `2024. 3. 5.`처럼 자릿수를 채우지 않은 날짜는 시간 순서가 아니다.
 - **`$updated_at`.** 이 저장소가 그 노드의 문서를 마지막으로 쓴 시각이다. 기록의 시각이 아니다. 노드를 다시 쓰면
@@ -181,6 +242,106 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
   최근 기록 상태 `state`, `current_use`, `closed_by`)를 더한다. 논리 대상 id는
   `version_axis`(`valid` 또는 `event`)를 더한다. 두 필드는 판본 행이 있을 때만 생긴다.
 
+## 엣지에 적는 공간 (#1103)
+
+`ontology_add_edge`, `pack_ingest`, `harness_promotion_apply`는 엣지에 적은 공간이 끝점 노드의 실제 공간과 다르면 저장하지 않고 실제 공간을 알린다.
+
+## 엣지의 최대 개수 (#1093)
+
+유형 스키마가 어떤 관계의 최대 개수를 선언하고 새 엣지가 그것을 넘으면 선언의 `severity`를 따른다. 지금 배포하는 스키마에는 최대 개수가 없다.
+
+| `severity` | 답 |
+|---|---|
+| `reject` | 저장하지 않는다. `ontology_add_edge`는 `error`, `pack_ingest`는 `edge_errors`(`reject_codes`는 `grammar_rejected`), `harness_promotion_apply`는 `errors`에 이유가 있다. REST는 422다 |
+| `warn` | 저장하고 `warnings`에 이유를 싣는다. `harness_promotion_apply`는 그 엣지의 `edge_receipts`에 싣는다. 경고가 없으면 `warnings`도 없다 |
+
+이미 있는 엣지를 다시 쓰는 것은 세지 않는다. 선언의 모양과 최소 개수는 [적재 계약](./pack-contract-layer.md#관계의-요구-1093)에 있다.
+
+## 주장의 상태 (#1090)
+
+`Claim` 노드의 `status`는 넷이다. 상태가 없으면 `candidate`다. 저장된 주장의 상태는 다음 입구로만 바꾼다. 셋이 같은
+메서드(`OntologyBuilder.set_claim_status`)를 부르고, 규칙은 `opencrab/ontology/claim_status.py`에 있다.
+
+- MCP `ontology_set_claim_status(node_id, status)`
+- REST `POST /api/claims/status` 본문 `{"node_id": ..., "status": ...}`
+- CLI `opencrab claim-status NODE_ID STATUS`
+
+| 지금 | 갈 수 있는 상태 |
+|---|---|
+| `candidate` | `validated`, `rejected` |
+| `validated` | `promoted`, `rejected` |
+| `promoted` | `rejected` |
+| `rejected` | `candidate` |
+
+- `promoted`로 가려면 `Claim.yaml`의 `relations`가 선언한 근거가 있어야 한다. 지금 선언은 같은 팩의 `evidence`에서 오는
+  `supports` 하나 이상이다. 저장된 엣지만 세고 `contradicts`는 세지 않는다.
+- 다른 속성과 엣지는 그대로다. 팩은 노드에 저장된 팩이고 인자로 받지 않는다. 감사 기록에 앞뒤 상태가 남는다.
+- 응답에는 앞 상태(`previous_status`), 새 상태(`status`)와 저장소마다의 결과(`stores`)가 있다. `partial`이 있으면 새
+  상태가 없는 저장소가 있다는 뜻이다(쓸 수 없는 저장소도 센다). 같은 요청을 다시 보내면 그 저장소를 다시 쓴다. 같은 상태의 요청은 근거를 다시
+  묻지 않는다.
+- 거부하면 아무것도 쓰지 않는다. REST는 틀린 요청 422, 지금 상태나 근거가 허용하지 않는 변경 409, 없거나 읽을 수 없는
+  팩의 노드 404, 읽을 수만 있는 팩 403이다. CLI의 종료 코드는 거부 1, `partial` 3이다.
+- **새 주장은 `promoted`로 쓸 수 없다.** `ontology_add_node`, `pack_create`, `pack_ingest`, `harness_promotion_apply`,
+  `ontology_record_versions`와 그에 해당하는 REST, CLI가 모두 같다. 근거를 같은 묶음에 넣어도 받지 않는다. 쓰고 나서
+  근거를 잇고 상태를 바꾼다. 다른 세 상태는 받는다. 이미 저장된 `promoted` 주장을 똑같이 다시 보내면 앞처럼 성공한다.
+  판본 기록도 새로 만드는 대상과 개정본만 본다.
+- 팩 적재, 포크, 이동은 이 규칙을 보지 않는다. 파일이나 원본의 상태가 그대로 들어간다. **파일로 다시 적재하면 파일의
+  상태가 이긴다.** 바꾼 상태를 남기려면 파일에도 적는다. 증분 적재가 그렇다. 지우지 않은 팩 위의 전량 적재는 앞처럼
+  내용이 다른 노드를 신원 충돌로 거부한다.
+- `ontology_query`의 결과는 `candidate`가 아닌 주장의 `metadata.status`에 상태를 싣는다. 순위는 바뀌지 않는다. 주장의
+  노드가 아니라 원문만 맞은 결과에는 없다. 그때는 `ontology_get_node`로 본다.
+- 근거 없는 `promoted`는 적재 전 검사와 `packs audit`(`claim_promoted_without_evidence`)이 센다.
+
+## 인과 관계의 방법과 근거 (#1091)
+
+`raises`, `influences`처럼 하나가 다른 하나를 바꾼다는 뜻의 관계에는 엣지 속성 `method`와 `evidence_ids`를 적는다. 관계의 목록과
+값의 뜻은 `ontology_manifest`에 관계 이름을 주면 나온다. 빠져도 저장하며, 쓰기의 답에 `warnings`가 온다.
+
+- `ontology_add_edge`로 쓸 때 함께 적는다. 같은 엣지를 속성을 더해 다시 쓰면 거부된다.
+- `ontology_list_edges`는 빠진 엣지에 `basis_missing`(빠진 속성 이름의 목록)을 싣는다. 없으면 빠진 것이 없거나 인과를 뜻하지
+  않는 관계다.
+- `ontology_lever_simulate`의 항목에는 엣지가 적은 `method`와 `evidence_ids`가 있고, 빠졌으면 `basis_missing`이 있다. 빠진 예측이
+  있으면 `note`가 그 수를 알린다. 예측의 값과 순서는 방법과 근거를 보지 않는다.
+- `ontology_versions`의 `expand=content_edges`가 내는 엣지 행에도 `basis_missing`이 있다.
+
+규칙은 [`pack-contract-layer.md`](pack-contract-layer.md)의 "인과 관계의 방법과 근거"에 있다.
+
+## 스키마 팩 (#1088)
+
+`schema_pack_install`로 설치한 팩의 노드 유형은 팩이 선언한 공간에서 문법의 유형처럼 쓴다. 설치한 유형이 있을 때만 `ontology_manifest`에
+`installed_types`(유형마다 공간, 팩, 필수 속성)가 나온다. `opencrab extract`의 프롬프트에는 설치한 유형이 공간마다 팩과 필수 속성과 함께 나온다(#1135). 도구 설명은 서버가 뜰 때 정해지므로 문법의 유형만 있고, 설치한 유형은 `ontology_manifest`에서 보라고 알린다. 설치와 제거는 떠 있는 다른 프로세스에도 바로 적용된다.
+
+매니페스트의 `type_specs`에는 `space`, `required`, `optional`, `relations`(관계의 요구, #1093)만 적는다. 모르는 키, 문법에 없는 관계나 공간, `types`에 없는 유형이 있으면 아무것도 설치하지 않고 `error`에 이유를 싣는다. 이미 설치한 파일의 틀린 요구는 로그에 경고하고 그 요구만 건너뛴다.
+
+| 결과의 자리 | 뜻 |
+|---|---|
+| 설치의 `created`, `updated`, `unchanged` | 새로 쓴 유형, 새 내용으로 고친 유형, 그대로인 유형 |
+| 설치의 `kept` | 손댔거나 이 팩이 쓰지 않은 파일이라 두었다. 유형마다 `path`와 새 내용과의 `diff`가 있다. 읽거나 쓰지 못한 파일은 `diff` 대신 `reason`이 있고, 다른 유형은 그대로 처리한다. 새 내용을 받으려면 그 파일 하나를 지우고 다시 설치한다 |
+| 제거의 `removed`, `kept` | 지운 유형, 두었던 유형과 그 `path`와 `reason`. `force=true`면 손댄 파일도 지운다. 다른 팩의 이름이 적힌 파일은 늘 둔다 |
+| 제거의 `error`와 `nodes` | 그 유형으로 저장된 노드가 있어 아무것도 지우지 않았다. `force=true`면 지운다. 남은 노드는 읽을 수 있고 고칠 수 없다 |
+
+## ontology_query 결과의 글과 팩 범위 (#1068)
+
+- 노드 결과의 `text`는 본문 속성, 그 뒤에 나머지 속성의 `이름: 값`이다. 근거 노드의 원문은 제목만 맞았어도 맨 앞에 저장된 그대로 나온다(#1149). 색인용 글과 노드 id
+  조각은 나오지 않는다.
+- 값 전체가 지문(16진수 32자 이상, 앞에 `sha256:` 같은 이름이 있어도 같다)인 속성과, `canonical`에 있는 `document_id`는 `text`에 붙이지
+  않는다(#1116). 보일 것이 그것뿐인 노드에서는 붙인다. 값은 `ontology_get_node`에 있다.
+- 노드의 글이 잘렸고 그 노드를 읽을 수 있으면 `truncation.full_text_tool`이 `ontology_get_node`다. 결과의 `node_id`를 넘기면 지금 저장된
+  속성을 자르지 않고 준다. 원문이 잘렸고 증명이 있으면 `ontology_get_source_range`와 `source_locator`다. 둘 다 아니면
+  `full_text_unavailable`이다.
+- 한 팩에서 저장 본문이 같은 결과와 같은 세션의 판(`<id>`, `<id>#text`, `<id>#text-<요약값>`)은 한 결과로 접는다. 나머지는
+  `metadata.folded_duplicates`에 있다. `members`는 본문이 같은 결과이고, `versions`는 같은 세션의 다른 판의 `node_id`와
+  `score`다(#1152, [ARCHITECTURE 10절](ARCHITECTURE.md#10-질의-결과의-동일-본문-접기-482)). 다른 판의 글은 `ontology_get_node`로 읽는다.
+- 아무것도 팩을 고르지 않은 질의의 `pack_filter`는 `pack_ids: null`, `pack_count`, `scope: "all_readable"`이다. 목록은
+  `content_pack_list`가 준다.
+- 글이 어느 원본의 어디에서 왔는지는 결과의 `metadata.provenance`에 있다. `ontology_get_source_range`는 `provenance`로 준다. 팩이
+  적지 않았으면 키가 없다(#1092, [출처 필드](pack-contract-layer.md#출처-필드-1092)). 같은 근거의 출처는 제목으로 물어도 본문 문장으로 물어도
+  같다(#1149).
+- `canonical.document_id`는 읽을 수 있는 노드가 있는 값만 준다. 없으면 `null`이고 `unresolved_fields`에 적는다(#1150).
+- 읽기 도구의 응답에는 소유자의 id가 없다. `ontology_get_node`는 속성을 `properties` 하나로 준다.
+
+규칙의 전체는 [ARCHITECTURE 11절](ARCHITECTURE.md#11-질의-응답-크기-처리-511)에 있다.
+
 ## ontology_query의 시점 좌표 (#842, #810 HS1)
 
 혼합 검색은 판본 저장소(판본 스키마가 설치된 단일 SQLite, 또는 판본을 설치했고 네 저장소가
@@ -202,8 +363,10 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
   묶이지 않은 경우다(#893).
 - REST `/api/query`는 같은 인자 다섯을 요청 본문의 선택 필드로, CLI `query`는 `--valid-at`,
   `--known-at`, `--known-seq`, `--epoch`, `--valid-window`로 받는다(시간 인자는 #868). 세 입구는
-  같은 해석 함수를 불러 같은 좌표에서 같은 판본을 고른다. 오류는 같은 이름이다. REST는 400 응답의 `detail`에 싣는다.
-  `read_scope_changed`만 503이다. 질의가 도는 동안 읽을 수 있는 팩이 거듭 빠졌다는 뜻이고, 다시 보내면 된다(#826).
+  같은 해석 함수를 불러 같은 좌표에서 같은 판본을 고른다. 오류는 같은 이름이다. 단, MCP에서 스키마의
+  형이나 최솟값에 어긋난 값(음수 `known_seq` 등)은 `tools/call`이 먼저 문장으로 거부한다(#1148). REST는 400 응답의 `detail`에 싣는다.
+  `read_scope_changed`와 `search_failed`는 503이다. 앞의 것은 질의가 도는 동안 읽을 수 있는 팩이 거듭 빠졌다는 뜻이고(#826),
+  뒤의 것은 실행한 검색이 모두 실패했다는 뜻이다(#1128). 둘 다 나중에 다시 보내면 된다.
   CLI는 종료 코드 1로 끝난다. `--json-envelope`나 `--json-output`을 주면 오류를 표준 출력
   JSON으로 내고, 주지 않으면 오류 이름과 설명을 한 줄로 낸다. `--known-seq`가 정수가
   아니어도 사용법 오류가 아니라 `invalid_known_seq`다.
@@ -260,7 +423,7 @@ by-pack 적재기)는 모두 `opencrab.versions.entry`를 거쳐 하나의 쓰�
 
 ```bash
 # 카탈로그·검색 계약 전체
-.venv/bin/pytest tests/test_tool_catalog_search.py -q
+.venv/bin/pytest tests/test_tool_catalog_search.py tests/test_tool_details_531.py -q
 
 # 골든 도구 목록(이름·순서·tier)
 .venv/bin/pytest tests/test_tool_registry_contract.py -q

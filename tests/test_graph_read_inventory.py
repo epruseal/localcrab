@@ -76,7 +76,7 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
         "exclude", "edge count with the export_edges_scoped predicate",
     ),
     ("opencrab/stores/_sql_graph_base.py", "_edge_groups"): (
-        "exclude", "find_neighbors candidate edges (ontology_query graph context, impact, ReBAC)",
+        "exclude", "find_neighbors candidate edges (ontology_query graph context, impact)",
     ),
     ("opencrab/stores/_sql_graph_base.py", "find_by_relations_scoped"): (
         "exclude", "ontology_lever_simulate and ontology_impact relation lookup",
@@ -89,6 +89,9 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ),
     ("opencrab/stores/_sql_graph_base.py", "_relation_rows"): (
         "exclude", "statement of _find_by_relations",
+    ),
+    ("opencrab/stores/_sql_graph_base.py", "edges_among_scoped"): (
+        "exclude", "edges between the results of one query (#1151)",
     ),
     ("opencrab/stores/_sql_graph_base.py", "_scope_id_pages"): (
         "exclude", "node ids of the scoped node and edge lists in key order (#995)",
@@ -110,6 +113,7 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/_sql_graph_base.py", "lookup_node_type"): ("direct", "type of one node_id"),
     ("opencrab/stores/_sql_graph_base.py", "get_edge"): ("direct", "one edge key"),
     ("opencrab/stores/_sql_graph_base.py", "get_node_digest"): ("direct", "digest of one node_id"),
+    ("opencrab/stores/_sql_graph_base.py", "node_write_conflict"): ("direct", "the refusal of a write to one node_id (#1170)"),
     ("opencrab/stores/_sql_graph_base.py", "get_edge_digest"): ("direct", "digest of one edge key"),
     ("opencrab/stores/_sql_graph_base.py", "get_node_identity_by_id"): ("direct", "identity of one node_id"),
     ("opencrab/stores/_sql_graph_base.py", "_fetch_node_props_by_id"): (
@@ -127,6 +131,12 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ),
     ("opencrab/stores/_sql_graph_base.py", "get_nodes_by_id"): (
         "direct", "every row of one node_id (legacy homonym diagnosis)",
+    ),
+    ("opencrab/stores/_sql_graph_base.py", "get_edges_with_endpoints"): (
+        "direct", "the edge keys of the loader input and their end nodes (#1078)",
+    ),
+    ("opencrab/stores/_sql_graph_base.py", "related_nodes"): (
+        "direct", "edges of one end node; the maximum check of the edge write drops revision nodes (#1093)",
     ),
     ("opencrab/stores/_sql_graph_base.py", "_nodes_by_id_pages"): (
         "direct", "rows of the node ids that _scope_id_pages gave",
@@ -167,10 +177,10 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
         "maintenance", "schema and index gate of the #821 index-only reads; reads no node row",
     ),
     ("opencrab/stores/_sql_graph_base.py", "_list_packs_index_only"): (
-        "maintenance", "list_packs index-only body; counts all rows, title fallback skips revisions (#841)",
+        "maintenance", "list_packs index-only body; counts all rows (#841)",
     ),
     ("opencrab/stores/_sql_graph_base.py", "_list_packs_guarded"): (
-        "maintenance", "list_packs guarded body; counts all rows, title fallback skips revisions (#841)",
+        "maintenance", "list_packs guarded body; counts all rows (#841)",
     ),
     ("opencrab/stores/local_graph_store.py", "__init__"): ("maintenance", "store open and schema check"),
     ("opencrab/stores/local_graph_store.py", "_init_db"): ("maintenance", "schema creation and check"),
@@ -178,9 +188,6 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/local_graph_store.py", "_current_schema_state"): ("maintenance", "schema state check"),
     ("opencrab/stores/local_graph_store.py", "set_incoming_edge_index"): (
         "maintenance", "builds or drops an optional index; reads no graph row (#1033)",
-    ),
-    ("opencrab/stores/local_graph_store.py", "_edges_have_statistics"): (
-        "maintenance", "looks for planner statistics; reads no graph row (#1033)",
     ),
     ("opencrab/stores/pg_graph_store.py", "__init__"): ("maintenance", "store open and schema check"),
     ("opencrab/stores/pg_graph_store.py", "_init_db"): ("maintenance", "schema creation and check"),

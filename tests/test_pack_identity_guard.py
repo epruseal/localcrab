@@ -221,7 +221,7 @@ def test_foreign_edge_identity_rejected(graph):
 
     assert result["added_edges"] == 0
     assert result["edge_errors"] == [
-        "a->b: edge identity is already attributed to a different pack"
+        "a->b: edge identity is already attributed to a different pack; only that pack can write this edge again"
     ]
     ctx["builder"].add_edge.assert_not_called()
     assert graph.get_edge("Entity", "a", "related_to", "Entity", "b") == before
@@ -681,9 +681,9 @@ def test_unresolvable_edge_endpoint_type_rejected():
     ctx["builder"].add_edge.assert_not_called()
     assert result["added_edges"] == 0
     assert result["edge_errors"] == [
-        "a->b: cannot verify existing ownership on this backend"
+        "a->b: no match (missing node: concept/a, concept/b); write the node first, then send the edge again"
     ]
-    assert result["status"] == "partial"
+    assert result["status"] == "partial" and result["retryable"] is True
 
 
 def test_unresolvable_edge_endpoint_race_still_rejected():
@@ -728,9 +728,9 @@ def test_unresolvable_edge_endpoint_race_still_rejected():
     ctx["builder"].add_edge.assert_not_called()
     assert result["added_edges"] == 0
     assert result["edge_errors"] == [
-        "a->b: cannot verify existing ownership on this backend"
+        "a->b: no match (missing node: concept/a); write the node first, then send the edge again"
     ]
-    assert result["status"] == "partial"
+    assert result["status"] == "partial" and result["retryable"] is True
 
 
 def test_resolvable_edge_endpoints_no_conflict_passes():

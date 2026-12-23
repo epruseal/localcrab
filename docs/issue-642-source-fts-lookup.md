@@ -127,7 +127,10 @@ NOT EXISTS (SELECT 1 FROM doc_sources s WHERE s.source_id = c.c0)
 `packs` 그룹 아래에 둔다. 노드 BM25 색인 관리 명령(`packs bm25-index`)과 같은 그룹이다.
 
 - 문서 저장소 백엔드가 로컬 SQLite가 아니면(`settings.is_local`이 거짓) 아무것도 하지 않고 종료
-  코드 1로 끝난다. `LOCAL_DATA_DIR/doc_store.db`가 없어도 종료 코드 1이다.
+  코드 1로 끝난다. 다섯 파일에서 `LOCAL_DATA_DIR/doc_store.db`가 없어도 종료 코드 1이다.
+- `SINGLE_SQLITE_FILE`을 설정하면 결속 검사를 통과한 단일 파일을 읽고 쓴다(#686). root에 남은
+  `doc_store.db`는 읽지 않는다. 결속이 맞지 않으면 dry-run도 `write.lock`을 만들기 전에 종료 코드 1로
+  끝난다. 설정 없이 단일 root를 받아도 같다.
 - 옵션 없이 실행하면 dry-run이다. DB를 `mode=ro`로 연다. write.lock을 잡지 않는다. 저장소를 만들지
   않으므로 부트스트랩도 색인 생성도 실행하지 않는다. 표준 출력은 JSON 객체 하나와 그 뒤의 안내 한
   줄이다(`backfill-pack-id`의 dry-run과 같은 형태). JSON 항목은 `dry_run`, 배치 검사 결과
@@ -150,7 +153,13 @@ NOT EXISTS (SELECT 1 FROM doc_sources s WHERE s.source_id = c.c0)
   출력은 사전 보고, 그 트랜잭션이 지운 행 수와 rowid 구간, 사후 보고를 담은 JSON 객체 하나다.
 - 사후 보고의 고아 행 수, FTS 행이 없는 원문 수, 중복 source_id 수가 모두 0이고 FTS 행 수와
   `doc_sources` 행 수가 같을 때만 종료 코드 0이다. 아니면 종료 코드 3이다. 고아 행 삭제는 그 경우에도
-  커밋된 채 남는다.
+  커밋된 채 남는다. 두 배치가 같다. 사후 보고를 읽지 못해도 삭제는 저장됐으므로 종료 코드 3이다.
+- 삭제가 거부되거나 실패하면 아무것도 바뀌지 않고 종료 코드 1이다. 단일 파일에서는 삭제와 같은
+  트랜잭션에서 임시 객체의 가림, 예상 밖의 트리거, FTS 표와 조회 색인의 정의를 먼저 본다. 저장소를
+  만들기 없이 열므로 조회 색인이 없으면 종료 코드 3이고 색인을 만들지 않는다. 판본이 소유한 원문의
+  행은 트리거가 삭제를 막으므로 고아가 되지 않는다. 고아가 없으면 쓰지 않는다.
+- 단일 파일의 원문 쓰기는 같은 id의 고아 FTS 행이 있으면 거부된다. 이 명령으로 지운 뒤 다시 쓴다.
+  `doc_source_integrity`에만 남은 고아 행은 이 명령의 대상이 아니고, 그 id의 원문 쓰기는 계속 거부된다.
 
 ### D8. 범위 밖
 

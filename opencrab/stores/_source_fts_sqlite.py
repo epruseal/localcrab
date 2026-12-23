@@ -58,6 +58,20 @@ def require_layout(conn: Any) -> None:
         raise RuntimeError(f"{FTS} does not have the layout that LocalSQLDocStore creates")
 
 
+def require_definitions(conn: sqlite3.Connection) -> None:
+    """Raise unless the FTS table and its lookup index have the definitions of this store.
+
+    ``layout_ok`` compares the column names only. A regular table can have the
+    same names.
+    """
+    from opencrab.stores._single_file import _schema_matches
+
+    for name, kind, ddl in ((FTS, "table", FTS_DDL), (INDEX, "index", INDEX_DDL)):
+        found = conn.execute("SELECT type, sql FROM main.sqlite_master WHERE name = ?", (name,)).fetchone()
+        if found is None or found[0] != kind or not _schema_matches(name, kind, found[1], ddl):
+            raise RuntimeError(f"{name} does not have the definition that LocalSQLDocStore creates")
+
+
 def delete_sql(source_id_condition: str) -> str:
     """Return the FTS delete for the rows whose source_id meets the condition.
 
@@ -206,51 +220,44 @@ def insert_protected(conn: sqlite3.Connection, source_id: str, text: str) -> Non
 
 
 def report(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Counts of the source FTS rows. All values come from one read snapshot.
+    """Counts of the source FTS rows. The caller holds the read transaction, so all values are of one state.
 
     The report holds flags, counts, rowid bounds and plan text. It holds no
     body text and no source_id values.
     """
-    own = not conn.in_transaction
-    if own:
-        conn.execute("BEGIN")
-    try:
-        ok = layout_ok(conn)
-        out: dict[str, Any] = {
-            "layout_ok": ok,
-            "index_present": bool(conn.execute(
-                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?", (INDEX,)
-            ).fetchone()[0]),
-            "doc_sources": conn.execute("SELECT count(*) FROM doc_sources").fetchone()[0],
-        }
-        if not ok:
-            return out
-        orphans = conn.execute(
-            f"SELECT count(*), min(c.id), max(c.id) FROM {CONTENT} AS c WHERE {ORPHAN_CONDITION}"
-        ).fetchone()
-        out.update({
-            "fts_rows": conn.execute(f"SELECT count(*) FROM {CONTENT}").fetchone()[0],
-            "orphan_rows": orphans[0],
-            "orphan_rowid_min": orphans[1],
-            "orphan_rowid_max": orphans[2],
-            # A LEFT JOIN lets SQLite build a temporary index when the lookup
-            # index does not exist yet, so a legacy DB is not read N x M times.
-            "sources_without_fts": conn.execute(
-                f"SELECT count(*) FROM doc_sources AS s LEFT JOIN {CONTENT} AS c "
-                "ON s.source_id = c.c0 WHERE c.id IS NULL"
-            ).fetchone()[0],
-            "duplicate_source_ids": conn.execute(
-                f"SELECT count(*) FROM (SELECT c0 FROM {CONTENT} WHERE c0 IS NOT NULL "
-                "GROUP BY c0 HAVING count(*) > 1)"
-            ).fetchone()[0],
-            "delete_plan": [
-                row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + delete_sql("= ?"), ("",))
-            ],
-        })
+    ok = layout_ok(conn)
+    out: dict[str, Any] = {
+        "layout_ok": ok,
+        "index_present": bool(conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?", (INDEX,)
+        ).fetchone()[0]),
+        "doc_sources": conn.execute("SELECT count(*) FROM doc_sources").fetchone()[0],
+    }
+    if not ok:
         return out
-    finally:
-        if own:
-            conn.commit()
+    orphans = conn.execute(
+        f"SELECT count(*), min(c.id), max(c.id) FROM {CONTENT} AS c WHERE {ORPHAN_CONDITION}"
+    ).fetchone()
+    out.update({
+        "fts_rows": conn.execute(f"SELECT count(*) FROM {CONTENT}").fetchone()[0],
+        "orphan_rows": orphans[0],
+        "orphan_rowid_min": orphans[1],
+        "orphan_rowid_max": orphans[2],
+        # A LEFT JOIN lets SQLite build a temporary index when the lookup
+        # index does not exist yet, so a legacy DB is not read N x M times.
+        "sources_without_fts": conn.execute(
+            f"SELECT count(*) FROM doc_sources AS s LEFT JOIN {CONTENT} AS c "
+            "ON s.source_id = c.c0 WHERE c.id IS NULL"
+        ).fetchone()[0],
+        "duplicate_source_ids": conn.execute(
+            f"SELECT count(*) FROM (SELECT c0 FROM {CONTENT} WHERE c0 IS NOT NULL "
+            "GROUP BY c0 HAVING count(*) > 1)"
+        ).fetchone()[0],
+        "delete_plan": [
+            row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + delete_sql("= ?"), ("",))
+        ],
+    })
+    return out
 
 
 def report_consistent(summary: dict[str, Any]) -> bool:
@@ -273,6 +280,7 @@ def read_only_report(db_path: str) -> dict[str, Any]:
     """
     conn = sqlite3.connect(f"{Path(db_path).absolute().as_uri()}?mode=ro", uri=True)
     try:
+        conn.execute("BEGIN")
         return report(conn)
     finally:
         conn.close()
@@ -282,11 +290,14 @@ def prune_orphans(conn: sqlite3.Connection) -> dict[str, Any]:
     """Delete the orphan FTS rows. The caller holds a write transaction.
 
     The orphan set comes from this transaction. Returns the number of deleted
-    rows and their rowid bounds.
+    rows and their rowid bounds. Without an orphan it writes nothing.
     """
+    require_layout(conn)
     count, low, high = conn.execute(
         f"SELECT count(*), min(c.id), max(c.id) FROM {CONTENT} AS c WHERE {ORPHAN_CONDITION}"
     ).fetchone()
+    if not count:
+        return {"deleted": 0, "rowid_min": None, "rowid_max": None}
     certificate = _rowid_guard.load(conn, FTS)
     deleted = conn.execute(
         f"DELETE FROM {FTS} WHERE rowid IN "

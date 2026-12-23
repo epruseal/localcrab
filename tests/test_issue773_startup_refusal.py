@@ -120,7 +120,7 @@ def test_refusal_leaves_no_file_next_to_an_existing_user(tmp_path, entry, make, 
 
 
 @_LEGACY
-@pytest.mark.parametrize("entry", ["init", "stdio", "module", "status"])
+@pytest.mark.parametrize("entry", ["init", "status", *_SERVERS])
 def test_unmigrated_data_is_reported_before_the_user_setup(tmp_path, entry, make, section) -> None:
     """사용자가 없다는 안내를 먼저 하면, 안내대로 init을 실행한 사람이 옛 데이터 옆에 빈 저장소를 만든다."""
     data = tmp_path / "data"

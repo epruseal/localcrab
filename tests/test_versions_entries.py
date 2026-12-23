@@ -225,13 +225,19 @@ def test_cli_record_exit_codes_and_stdin(env):
 
 @pytest.mark.parametrize("cmd", ["record", "load"])
 @pytest.mark.parametrize("state", ["missing_store", "missing_table", "no_user", "disabled", "unavailable", "open_error"])
-def test_cli_principal_is_required(env, cmd, state, caplog):
+def test_cli_principal_is_required(env, cmd, state, caplog, monkeypatch):
     """인증 저장소 장애와 사용자가 없거나 비활성인 경우를 구분한다."""
     from click.testing import CliRunner
     from sqlalchemy import create_engine
 
     from opencrab import cli
+    from opencrab.config import get_settings
 
+    # env.d는 단일 root라서 사용자 안내보다 그 거부가 먼저 나온다(#973). 빈 새 폴더로 사용자 없음을 본다.
+    data_dir = env.d / "new"
+    data_dir.mkdir()
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(data_dir))
+    get_settings.cache_clear()
     args = ["versions", cmd, "--input", "-"]
     if cmd == "load":
         args += ["--pack", PACK]
@@ -347,9 +353,11 @@ def test_mcp_transport_lock_timeout(env, busy_write_lock, caplog, modern):
         assert result["isError"] is True
     out = json.loads(result["content"][0]["text"])
     assert out == {"error": "version_write_failed", "item": None, "version_id": None,
-                   "detail": "version write failed (TimeoutError)"}
+                   "detail": "version write failed (WriteLockBusyError: the write did not start; send it again)"}
     assert env.scalar("SELECT last_seq FROM record_clock") == 0
     assert SECRET not in caplog.text and "Traceback" not in caplog.text and "write.lock" not in caplog.text
+    # 기다린 시간은 도구의 오류 기록과 따로 남는다(#986).
+    assert "write lock wait timed out: purpose=mcp tool: ontology_record_versions queued=0.0s locks=" in caplog.text
 
 
 def test_rest_transport_lock_timeout(env, rest, busy_write_lock, caplog):
@@ -357,9 +365,9 @@ def test_rest_transport_lock_timeout(env, rest, busy_write_lock, caplog):
 
     client = TestClient(rest.api.app, raise_server_exceptions=False)
     response = client.post("/api/versions", json=batch(law_item()), headers=rest.headers)
-    assert response.status_code == 500
+    assert (response.status_code, response.headers["Retry-After"]) == (503, "5")
     assert response.json()["detail"] == {"error": "version_write_failed", "item": None, "version_id": None,
-                                         "detail": "version write failed (TimeoutError)"}
+                                         "detail": "version write failed (WriteLockBusyError: the write did not start; send it again)"}
     assert env.scalar("SELECT last_seq FROM record_clock") == 0
     assert SECRET not in caplog.text and "Traceback" not in caplog.text and "write.lock" not in caplog.text
 

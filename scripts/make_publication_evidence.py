@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import sys
@@ -32,11 +31,10 @@ from pathlib import Path
 
 
 def _merge_module():
-    path = Path(__file__).resolve().with_name("merge_sqlite_stores.py")
-    spec = importlib.util.spec_from_file_location("merge_sqlite_stores", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from opencrab.stores import single_merge
+
+    return single_merge
 
 
 def _is_inside(path: Path, directory: Path) -> bool:
@@ -71,8 +69,8 @@ def build_evidence(manifest_raw: bytes, args: argparse.Namespace) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="병합 입력 세트의 게시 증거 파일을 만든다.")
-    parser.add_argument("set_dir", type=Path, help="백업 세트 디렉터리(MANIFEST.json이 있다)")
-    parser.add_argument("--out", type=Path, required=True, help="만들 증거 파일(없어야 한다)")
+    parser.add_argument("set_dir", type=lambda v: Path(os.path.expanduser(v)), help="백업 세트 디렉터리(MANIFEST.json이 있다)")
+    parser.add_argument("--out", type=lambda v: Path(os.path.expanduser(v)), required=True, help="만들 증거 파일(없어야 한다)")
     parser.add_argument("--preparer-id", required=True, help="증거를 만든 사람이나 절차의 이름")
     parser.add_argument("--frozen-from", required=True, help="쓰기 정지 시작(UTC)")
     parser.add_argument("--packs-checked-at", required=True, help="팩 부재 확인 시각(UTC)")

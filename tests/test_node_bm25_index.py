@@ -19,6 +19,7 @@ from opencrab.ontology.query import HybridQuery
 from opencrab.stores import _node_bm25_cache as cmod
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests._document_indexes import drop_document_indexes
 
 FTS5_DELETE_OK = sqlite3.sqlite_version_info >= (3, 43, 0)
 pytestmark = pytest.mark.skipif(
@@ -105,6 +106,7 @@ def _corpus(store, rng: random.Random, n: int = 160) -> None:
     store.upsert_node_doc("evidence", "Note", "dup-a", {"text": "steel beam", "pack_id": "pa"})
     store.upsert_node_doc("evidence", "Note", "dup-b", {"text": "steel beam", "pack_id": "pa"})
     # malformed properties written by a raw writer
+    drop_document_indexes(store._conn)
     with store._tx() as conn:
         conn.execute(
             "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
@@ -749,6 +751,7 @@ def test_cli_status_backfill_verify_drop(tmp_path, monkeypatch):
     class _Stores:
         def __init__(self):
             self.doc = _store(tmp_path)
+            cli_mod._close_with_command(self.doc)
 
     monkeypatch.setattr(cli_mod, "_make_stores", lambda *a, **k: _Stores())
     runner = CliRunner()

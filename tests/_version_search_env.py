@@ -90,6 +90,8 @@ class FakeBilling:
         self.calls.append(args)
         return {"ok": True}
 
+    on_node_write = on_edge_write = on_ingest = on_harness_apply = on_query
+
 
 class SearchEnv(VersionEnv):
     """판본 저장소와 혼합 검색. ``install=False``면 판본 표가 없는 단일 파일이다.
@@ -120,6 +122,10 @@ class SearchEnv(VersionEnv):
                                   dim=getattr(self, "dim", 4), **kw, **extra)
         self.sql = SQLStore(f"sqlite:///{self.path}", **kw)
         self.hybrid = HybridQuery(self.vec, self.graph, doc_store=self.docs)
+
+    def close(self) -> None:
+        assert self.hybrid.stop_bm25_worker(timeout=10)
+        super().close()
 
     def context(self) -> dict[str, Any]:
         return {"graph": self.graph, "docs": self.docs, "vector": self.vec, "sql": self.sql,

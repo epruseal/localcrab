@@ -51,7 +51,7 @@ def api(rest, data_dir):  # noqa: F811
 
     class Api:
         def __init__(self):
-            self.client, self.ctx, self.pack_id = client, ctx, pack_id
+            self.client, self.ctx, self.pack_id, self.headers = client, ctx, pack_id, headers
 
         def post(self, path, body, *, headers=json_headers):
             raw = body if isinstance(body, str) else json.dumps(body)
@@ -285,12 +285,9 @@ def test_every_api_body_passes_the_shared_check(rest):  # noqa: F811
         if not path.startswith("/api/"):
             continue
         hints = typing.get_type_hints(route.endpoint, include_extras=True)
-        defaults = {
-            name: parameter.default
-            for name, parameter in inspect.signature(route.endpoint).parameters.items()
-        }
-        for name, default in defaults.items():
-            if isinstance(default, DependsParam) or f"{{{name}}}" in path:
+        query = {field.name for field in route.dependant.query_params}
+        for name, parameter in inspect.signature(route.endpoint).parameters.items():
+            if isinstance(parameter.default, DependsParam) or name in query or f"{{{name}}}" in path:
                 continue
             hint = hints[name]
             validators = [getattr(m, "func", None) for m in getattr(hint, "__metadata__", ())]
@@ -300,5 +297,6 @@ def test_every_api_body_passes_the_shared_check(rest):  # noqa: F811
             checked.add(path)
     assert checked == {
         "/api/ingest", "/api/query", "/api/impact", "/api/nodes", "/api/edges", "/api/versions",
+        "/api/claims/status",
         "/api/packs/{pack_id}/visibility",
     }

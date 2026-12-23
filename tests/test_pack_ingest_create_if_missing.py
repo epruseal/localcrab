@@ -69,7 +69,7 @@ def stack(tmp_path, monkeypatch, mock_embedding):
     ctx = {
         "sql": sql, "graph": graph, "docs": docs, "vector": vector,
         "builder": builder, "hybrid": hybrid, "billing": billing,
-        "rebac": MagicMock(), "impact": MagicMock(),
+        "impact": MagicMock(),
     }
     try:
         yield ctx
@@ -404,7 +404,7 @@ def _mock_ctx(sql, **overrides):
     builder.add_node.return_value = {"stores": {"graph": "ok"}}
     ctx = {
         "graph": MagicMock(), "vector": MagicMock(), "docs": MagicMock(),
-        "sql": sql, "builder": builder, "rebac": MagicMock(), "impact": MagicMock(),
+        "sql": sql, "builder": builder, "impact": MagicMock(),
         "hybrid": MagicMock(), "billing": MagicMock(),
     }
     ctx["graph"].available = True
@@ -505,17 +505,14 @@ class TestMalformedInputCreatesNothing:
         stack["billing"].on_ingest.assert_not_called()
 
     def test_non_string_pack_id_through_dispatch_writes_nothing(self, stack):
-        from opencrab.mcp.tools import dispatch_tool
+        from opencrab.mcp.tools import ToolArgumentError, dispatch_tool
 
         before = _all_pack_ids(stack["sql"])
-        with patch("opencrab.mcp.tools._get_context", return_value=stack):
-            with principal_scope(ALICE):
-                flagged = dispatch_tool(
-                    "pack_ingest", {"pack_id": None, "nodes": [NODE], "create_if_missing": True}
-                )
-                plain = dispatch_tool("pack_ingest", {"pack_id": None, "nodes": [NODE]})
+        with patch("opencrab.mcp.tools._get_context", return_value=stack), principal_scope(ALICE):
+            for more in ({"create_if_missing": True}, {}):
+                with pytest.raises(ToolArgumentError, match="'pack_id' must be string"):
+                    dispatch_tool("pack_ingest", {"pack_id": None, "nodes": [NODE], **more})
 
-        assert flagged == plain
         assert _all_pack_ids(stack["sql"]) == before
         stack["billing"].on_ingest.assert_not_called()
 
@@ -546,10 +543,10 @@ class TestMalformedInputCreatesNothing:
     def test_malformed_content_gets_not_found_and_writes_nothing(self, stack, content):
         result = _ingest(stack, pack_id="bad-content-584", create_if_missing=True, **content)
 
-        assert result == {
-            "error": "pack not found; use pack_create first",
-            "pack_id": "bad-content-584",
-        }
+        assert (result.pop("error"), result.pop("pack_id")) == (
+            "pack not found; use pack_create first", "bad-content-584",
+        )
+        assert result and set(result) <= {"node_errors", "edge_errors"}  # #1166: the reasons
         assert _pack_rows(stack["sql"], "bad-content-584") == []
         stack["billing"].on_ingest.assert_not_called()
 

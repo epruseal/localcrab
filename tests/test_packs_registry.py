@@ -435,7 +435,6 @@ def _base_ctx(sql, **overrides):
         "docs": MagicMock(),
         "sql": sql,
         "builder": builder,
-        "rebac": MagicMock(),
         "impact": MagicMock(),
         "hybrid": MagicMock(),
         "billing": MagicMock(),
@@ -577,17 +576,16 @@ class TestPackPublish:
                 )
 
     def test_invalid_visibility_rejected(self, sql):
-        from opencrab.mcp.tools import dispatch_tool
+        from opencrab.mcp.tools import ToolArgumentError, dispatch_tool, pack_publish
 
         ensure_test_user(sql, "alice")
         create_pack(sql, "alice", "alice-pack")
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
             mock_ctx.return_value = _base_ctx(sql)
             with principal_scope(Principal(user_id="alice", is_local=True, disabled=False)):
-                result = dispatch_tool(
-                    "pack_publish", {"pack_id": "alice-pack", "visibility": "public"}
-                )
-        assert "error" in result
+                with pytest.raises(ToolArgumentError, match="'visibility' must be one of"):
+                    dispatch_tool("pack_publish", {"pack_id": "alice-pack", "visibility": "public"})
+                assert "error" in pack_publish("alice-pack", "public")
         assert get_pack(sql, "alice-pack")["visibility"] == "private"
 
     def test_nonexistent_pack_publish_rejected(self, sql):

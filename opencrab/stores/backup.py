@@ -121,8 +121,8 @@ import shutil
 import sqlite3
 import sys
 import time
-from collections.abc import Callable, Iterable
-from contextlib import ExitStack, nullcontext
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -161,6 +161,9 @@ _EXTERNAL_DIR = "external-vector"
 #: target was captured, and how long this function's write.lock block lasted (#510).
 MANIFEST_NAME = "MANIFEST.json"
 _MANIFEST_FORMAT = 1
+#: Key of a ``files`` entry: the bytes with the ``sha256`` beside it passed
+#: ``integrity_check`` when the set was made (#1115). Older versions ignore it.
+_CHECK_MARK = "integrity_check"
 
 #: Upper bound of the busy wait, in seconds, when the backup opens a source for
 #: a snapshot. The backup waits while it holds write.lock, so the bound is short
@@ -219,7 +222,9 @@ class _CallbackError(Exception):
     failure is not a backup failure -- the CLI's ``print`` raising
     ``BrokenPipeError`` after the set was published must not be reported as
     "the backup failed" -- so it is carried past the boundary and re-raised
-    unchanged there.
+    unchanged there. ``_on_step`` belongs to ``backup_sqlite``, which re-raises its failure
+    unchanged. When ``backup_data_dir`` made that call, its own boundary then turns a
+    ``sqlite3.Error`` or an ``OSError`` other than ``TimeoutError`` into ``BackupError``.
     """
 
     def __init__(self, exc: Exception) -> None:
@@ -324,7 +329,7 @@ _FIXED_INVENTORY: tuple[BackupTarget, ...] = (
 )
 
 
-def local_data_dir_inventory(settings: Any | None = None) -> list[BackupTarget]:
+def local_data_dir_inventory(settings: Any | None = None, *, data_dir: str | None = None) -> list[BackupTarget]:
     """Every artifact known to live under LOCAL_DATA_DIR, and what to do with it.
 
     This is the canonical list. ``docs/ARCHITECTURE.md`` points here instead
@@ -332,7 +337,8 @@ def local_data_dir_inventory(settings: Any | None = None) -> list[BackupTarget]:
     ``vectors.db`` fall out of the backup (#123).
 
     ``settings`` may only ADD a target. See the module docstring for why
-    filtering on the active backend is wrong.
+    filtering on the active backend is wrong. Without ``settings``, ``data_dir``
+    names the folder whose layout the configured settings must follow (#973).
     """
     targets = list(_FIXED_INVENTORY)
     known = {t.location for t in targets}
@@ -342,6 +348,8 @@ def local_data_dir_inventory(settings: Any | None = None) -> list[BackupTarget]:
             from opencrab.config import get_settings
 
             settings = get_settings()
+            if data_dir is not None:
+                settings = settings.at_folder(data_dir)
         except Exception as exc:
             # Fail closed. Falling back to the fixed list here would drop a
             # renamed VECTOR_DB_FILE and still report a complete backup --
@@ -440,6 +448,11 @@ def backup_sqlite(
     this replaced, which preserved the mode. During the copy the file (and
     the transient ``-journal`` SQLite derives from it) is readable by the
     owner only.
+
+    A failed call removes the destination that it created, so the same call can be repeated
+    (#293). A destination that was already there is refused and stays, and so does a file that
+    replaced the copy during the call. SQLite owns the names ``<dst>-journal`` and ``<dst>-wal``:
+    keep no other file there.
     """
     if not math.isfinite(deadline):
         # A NaN or infinite deadline can never expire; refuse it before the
@@ -451,8 +464,12 @@ def backup_sqlite(
     # OperationalError when the path is a directory or not writable), the
     # copy itself and the final copymode -- reports as BackupError. The
     # deadline (TimeoutError) and the observer's own exception pass through.
+    created: os.stat_result | None = None
+    done = False
     try:
-        os.close(os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        fd = os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        created = os.fstat(fd)
+        os.close(fd)
         # timeout=0 so a contended source returns SQLITE_BUSY to us
         # IMMEDIATELY. The default 5s busy timeout would be spent inside a
         # single sqlite3_backup_step(), and the progress callback -- the only
@@ -512,6 +529,7 @@ def backup_sqlite(
         # whose backups are read by another account configured that on the
         # source.
         shutil.copymode(src, dst)
+        done = True
     except _CallbackError as cf:
         raise cf.exc
     except TimeoutError:
@@ -526,8 +544,13 @@ def backup_sqlite(
         # "believed to have a backup" harm #128 is about.
         raise BackupError(
             f"{src} could not be copied with SQLite's online backup API ({exc}). "
-            "It is not a usable SQLite database; refusing to report a raw copy as a backup."
+            "It may be corrupt or locked by another writer; refusing to report a raw copy as a backup."
         ) from exc
+    finally:
+        if created and not done:
+            with suppress(OSError):  # the failure of the copy is the one to report
+                if os.path.samestat(created, os.lstat(dst)):
+                    os.unlink(dst)
 
 
 def verify_sqlite(path: Path) -> None:
@@ -684,6 +707,16 @@ class _SnapshotPins:
         return len(self._open)
 
 
+def _data_folder(data_dir: str | Path) -> Path:
+    """The one folder that the copy and the lock both use. A path that can mean two folders is refused (#702)."""
+    from opencrab.config import resolve_data_folder
+
+    try:
+        return Path(resolve_data_folder(data_dir))
+    except ValueError as exc:
+        raise BackupError(str(exc)) from exc
+
+
 def _tree_bytes(path: Path) -> int:
     """Sum of regular file sizes under ``path``; links are not followed."""
     if path.is_file():
@@ -700,6 +733,22 @@ def _tree_bytes(path: Path) -> int:
     return total
 
 
+def _present(source: Path) -> bool:
+    """Whether a target exists. One that is there but cannot be examined is an error (#294).
+
+    ``Path.exists()`` says False for a link to itself and for a link whose target is gone, at the
+    name or in a folder above it. The set would then be published without that store.
+    """
+    try:
+        source.stat()
+    except OSError as exc:
+        gone = isinstance(exc, (FileNotFoundError, NotADirectoryError))
+        if gone and not any(path.is_symlink() and not path.exists() for path in (source, *source.parents)):
+            return False
+        raise BackupError(f"backup target {source} exists but cannot be examined ({exc})") from exc
+    return True
+
+
 def _estimate_bytes(targets: Iterable[BackupTarget], data_dir: Path) -> int:
     """Rough bytes the set will take: main file plus ``-wal`` for SQLite, tree size otherwise.
 
@@ -711,7 +760,7 @@ def _estimate_bytes(targets: Iterable[BackupTarget], data_dir: Path) -> int:
         if target.kind == "excluded":
             continue
         source = _source_for(target, data_dir)
-        if not source.exists():
+        if not _present(source):
             continue
         if target.kind == "sqlite":
             # SQLite puts the -wal beside the resolved database, not beside a link to it.
@@ -766,8 +815,13 @@ def _hash_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _manifest_files(root: Path) -> dict[str, dict[str, Any]]:
-    """Every file under ``root`` except the manifest. Links are recorded, not followed."""
+def _manifest_files(root: Path, checked: Mapping[str, str] | None = None) -> dict[str, dict[str, Any]]:
+    """Every file under ``root`` except the manifest. Links are recorded, not followed.
+
+    ``checked`` maps a path to the sha256 taken BEFORE its ``integrity_check`` passed. The entry
+    gets that sha256 and the mark ``integrity_check: ok`` (#1115).
+    """
+    checked = checked or {}
     files: dict[str, dict[str, Any]] = {}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
@@ -782,6 +836,8 @@ def _manifest_files(root: Path) -> dict[str, dict[str, Any]]:
                 continue
             if f.is_symlink():
                 files[rel] = {"symlink": True}
+            elif rel in checked:
+                files[rel] = {"size": f.stat().st_size, "sha256": checked[rel], _CHECK_MARK: "ok"}
             else:
                 files[rel] = {"size": f.stat().st_size, "sha256": _hash_file(f)}
     return dict(sorted(files.items()))
@@ -799,6 +855,7 @@ def _write_manifest(
     set_id: str,
     lock_info: dict[str, Any],
     recovery: dict[str, Any] | None = None,
+    checked: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
     for e in outcome.entries:
@@ -816,7 +873,7 @@ def _write_manifest(
         "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "lock": lock_info,
         "entries": entries,
-        "files": _manifest_files(staging),
+        "files": _manifest_files(staging, checked),
     }
     if recovery is not None:
         manifest["single_db_recovery"] = recovery
@@ -841,7 +898,15 @@ def _readonly_integrity(path: Path) -> None:
         raise BackupError(f"{path.name} failed integrity_check: {result}")
 
 
-def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set[str]) -> None:
+def _stat_mark(path: Path) -> tuple[int, ...]:
+    st = path.stat()
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _verify_single_db_recovery(
+    root: Path, manifest: dict[str, Any], intact: set[str], check: Callable[[str], None]
+) -> None:
+    """Check the recovery block. ``check`` runs the one ``integrity_check`` of a file."""
     recovery = manifest.get("single_db_recovery")
     if not isinstance(recovery, dict):
         raise BackupError("single SQLite recovery manifest is malformed")
@@ -866,8 +931,8 @@ def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set
             cursor = cursor / component
             if cursor.is_symlink():
                 raise BackupError("single SQLite recovery path contains a symlink")
-    _readonly_integrity(root / database)
-    _readonly_integrity(root / billing)
+    for rel in (database, billing):
+        check(rel)
     try:
         conn = sqlite3.connect((root / database).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
         try:
@@ -953,19 +1018,26 @@ def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set
         raise BackupError("single SQLite recovery operation has no verified journal")
 
 
-def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
+def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False) -> dict[str, Any]:
     """Check a published set against its ``MANIFEST.json``. Writes nothing.
 
     Checks that every listed file exists, that links are still links, that
     sizes and sha256 match, and that every SQLite entry that declares a
     ``capture`` passes ``integrity_check`` (opened immutable and read-only). A
     file that is in the set but not in the manifest is reported as ``unlisted``
-    and is not a failure: other tools add their own state beside a set. Raises
-    ``BackupError`` naming every mismatch.
+    and is not a failure (except in a single-file set): other tools add their own state beside a set. Raises
+    ``BackupError`` naming every mismatch. A file is integrity-checked at most once.
+    A file whose stat values change between its hash and the end of this call is a failure.
 
-    Limits (the stronger structural checks are tracked in issue #522): the
-    manifest is trusted for its own structure. An entry whose ``capture`` is
-    missing is not integrity-checked, an entry's ``path`` is not required to
+    ``trust_recorded_check`` skips ``integrity_check`` for a file whose sha256 matches and whose
+    manifest entry says that these bytes passed it when the set was made (#1115). It is for a set
+    that was just made. The result names those files in ``sqlite_integrity_recorded``. A set
+    without the mark is checked as before.
+
+    Limits: a copy that changed to other sound content before the backup hashed it passes.
+    A change that leaves every stat value as it was is found only if a later read sees it.
+    The manifest is trusted for its own structure. An entry whose ``capture`` is
+    missing is not integrity-checked (except the two databases of a single-file set), an entry's ``path`` is not required to
     appear in ``files``, a directory inside the set replaced by a link is not detected (a set root
     that is a link is refused),
     and a file removed from both the set and ``files`` goes unnoticed. The
@@ -1002,6 +1074,7 @@ def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
 
     problems: list[str] = []
     intact: set[str] = set()
+    marks: dict[str, tuple[int, ...]] = {}
     for rel, meta in files.items():
         parts = Path(rel).parts
         if os.path.isabs(rel) or ".." in parts or not isinstance(meta, dict):
@@ -1015,6 +1088,7 @@ def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
         if path.is_symlink() or not path.is_file():
             problems.append(f"{rel}: missing or not a regular file")
             continue
+        marks[rel] = _stat_mark(path)
         if path.stat().st_size != meta.get("size"):
             problems.append(f"{rel}: size differs from the manifest")
             continue
@@ -1024,18 +1098,30 @@ def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
         intact.add(rel)
 
     checked: list[str] = []
+    recorded: list[str] = []
+
+    def check(rel: str) -> None:
+        if rel in checked or rel in recorded:
+            return
+        if trust_recorded_check and files[rel].get(_CHECK_MARK) == "ok":
+            recorded.append(rel)
+            return
+        _readonly_integrity(root / rel)
+        checked.append(rel)
+
+    # The recovery block checks its two files itself, as the last step that reads them whole.
+    recovery = manifest.get("single_db_recovery")
+    later = [recovery.get("database"), recovery.get("billing")] if isinstance(recovery, dict) else []
     for e in entries:
         if not isinstance(e, dict) or "capture" not in e or "path" not in e:
             continue
         rel = e["path"]
-        if rel not in intact:
-            continue  # already reported above
+        if rel not in intact or rel in later:
+            continue  # already reported above, or checked below
         try:
-            _readonly_integrity(root / rel)
+            check(rel)
         except BackupError as exc:
             problems.append(str(exc))
-        else:
-            checked.append(rel)
 
     unlisted = sorted(
         p.relative_to(root).as_posix()
@@ -1047,7 +1133,7 @@ def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
     if problems:
         raise BackupError(f"backup set {root.name} failed verification: " + "; ".join(problems))
     if "single_db_recovery" in manifest:
-        _verify_single_db_recovery(root, manifest, intact)
+        _verify_single_db_recovery(root, manifest, intact, check)
         if unlisted:
             raise BackupError("single SQLite recovery set has unlisted files")
     else:
@@ -1069,10 +1155,17 @@ def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
                 raise BackupError("backup SQLite recovery marker cannot be read") from exc
             if marker is not None:
                 raise BackupError("single SQLite recovery manifest is missing")
+    try:
+        changed = [rel for rel in sorted(intact) if _stat_mark(root / rel) != marks[rel]]
+    except OSError as exc:
+        raise BackupError(f"backup set {root.name} changed during the verification: {exc}") from exc
+    if changed:
+        raise BackupError(f"backup set {root.name} changed during the verification: {', '.join(changed)}")
     return {
         "set": root.name,
         "files_verified": len(intact),
         "sqlite_integrity_checked": checked,
+        "sqlite_integrity_recorded": recorded,
         "unlisted": unlisted,
     }
 
@@ -1345,7 +1438,7 @@ def backup_data_dir(
     from opencrab.locking import write_lock
     from opencrab.stores._single_file import reject_single_root
 
-    data_dir = Path(data_dir)
+    data_dir = _data_folder(data_dir)
     # The implicit destination is the data directory's REAL path: a data
     # root that is itself a symlink is a normal layout, and the symlink
     # refusal below is for a destination the operator pointed at explicitly.
@@ -1374,7 +1467,7 @@ def backup_data_dir(
             try:
                 from opencrab.config import get_settings
 
-                settings = get_settings()
+                settings = get_settings().at_folder(data_dir)
             except Exception as exc:
                 raise BackupError(f"cannot read backup configuration, including vector settings ({exc})") from exc
         targets = local_data_dir_inventory(settings)
@@ -1475,6 +1568,11 @@ def backup_data_dir(
             with write_lock(str(data_dir), timeout=timeout):
                 acquired = time.monotonic()
                 acquired_at = datetime.now(UTC)
+                # 잠금을 기다리는 동안 폴더가 단일 파일이 되었을 수 있다(#973).
+                try:
+                    reject_single_root(str(data_dir))
+                except RuntimeError as exc:
+                    raise BackupError(str(exc)) from exc
                 # Exclusive create. Not makedirs(exist_ok=True): a pre-planted
                 # directory or symlink here would be written through, and every
                 # temporary artifact below relies on this directory being ours.
@@ -1634,7 +1732,7 @@ def backup_single_root(
     from opencrab.stores._single_file import reject_single_root_under
     from opencrab.stores.factory import hold_single_file
 
-    data_dir = Path(data_dir)
+    data_dir = _data_folder(data_dir)
     say = _guard_callback(on_event or (lambda _msg: None))
     timeout = _resolve_timeout(lock_timeout)
     final: Path | None = None
@@ -1644,7 +1742,7 @@ def backup_single_root(
             try:
                 from opencrab.config import get_settings
 
-                settings = get_settings()
+                settings = get_settings().at_folder(data_dir)
             except Exception as exc:
                 raise BackupError(f"cannot read backup configuration ({exc})") from exc
         single_file = getattr(settings, "single_sqlite_file", "")
@@ -1713,7 +1811,19 @@ def backup_single_root(
                     "acquired_at": acquired_at.isoformat(timespec="milliseconds"),
                     "released_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
                 }
-                _finish_jobs(jobs, pins, staging, say, timeout)
+                checked: dict[str, str] = {}
+
+                def check_once(copy: Path) -> None:
+                    # #1115: the only integrity_check of this copy. ``immutable`` reads the database
+                    # file alone, so the check sees the bytes that the sha256 before it covers.
+                    # The same stat values before both and after both tie the two together.
+                    mark = _stat_mark(copy)
+                    checked[copy.name] = _hash_file(copy)
+                    _readonly_integrity(copy)
+                    if _stat_mark(copy) != mark:
+                        raise BackupError(f"{copy.name} changed during its check")
+
+                _finish_jobs(jobs, pins, staging, say, timeout, verify=check_once)
                 conn = sqlite3.connect((staging / "single.db").resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
                 try:
                     shared.require_source_tables(conn)
@@ -1728,11 +1838,15 @@ def backup_single_root(
                     "operations": operations,
                 }
                 outcome.manifest = _write_manifest(
-                    staging, outcome, set_id=set_id, lock_info=lock_info, recovery=recovery
+                    staging, outcome, set_id=set_id, lock_info=lock_info, recovery=recovery, checked=checked
                 )
-                verify_backup_set(staging)
+                verify_backup_set(staging, trust_recorded_check=True)
                 shutil.copymode(data_dir, staging)
                 _fsync_tree(staging)
+                extra = {path.name for path in staging.iterdir()} - {*checked, MANIFEST_NAME}
+                if extra:
+                    # A -wal, -shm or -journal file changes what SQLite reads from the checked file.
+                    raise BackupError(f"unexpected files beside the copies: {', '.join(sorted(extra))}")
             except BaseException:
                 pins.close_all()
                 if staging_owned:
@@ -1860,7 +1974,7 @@ def _run_targets(
                 outcome.entries.append(BackupEntry(target.label, "skipped", note="not present"))
             continue
 
-        if not source.exists():
+        if not _present(source):
             outcome.entries.append(BackupEntry(target.label, "skipped", note="not present"))
             continue
 
@@ -1965,6 +2079,8 @@ def _finish_jobs(
     staging: Path,
     say: Callable[[str], None],
     timeout: float,
+    *,
+    verify: Callable[[Path], None] | None = None,
 ) -> None:
     """Copy the pinned snapshots, then verify the inventory SQLite copies in ``jobs``.
     Runs after this function's lock block has ended; a lock the caller holds itself stays held.
@@ -1972,6 +2088,8 @@ def _finish_jobs(
     Each snapshot connection is closed as soon as its copy ends, so the WAL of
     that database can be checkpointed again while the others are still being
     copied.
+
+    ``verify`` replaces ``verify_sqlite`` as the check of one copy.
     """
     for job in jobs:
         snapshot = job.snapshot
@@ -1987,7 +2105,7 @@ def _finish_jobs(
         )
         pins.close_checked(snapshot.connection)
     for job in jobs:
-        verify_sqlite(job.destination)
+        (verify or verify_sqlite)(job.destination)
         say(
             f"  {job.entry.status:10} {job.entry.label} -> "
             f"{job.destination.relative_to(staging)}  ({job.entry.note})"
@@ -2072,34 +2190,42 @@ def _directory_note(target: BackupTarget, destination: Path, source: Path) -> st
 # ---------------------------------------------------------------------------
 
 
-def _single_mode_settings() -> Any | None:
-    """단일 SQLite 설정이면 그 settings를, 아니거나 읽지 못하면 None을 돌려준다."""
+def _single_mode_settings(data_dir: str | None = None) -> Any | None:
+    """단일 SQLite 설정이면 그 settings를, 아니거나 읽지 못하면 None을 돌려준다.
+
+    ``data_dir``을 주면 그 폴더의 배치를 본다. 설정의 폴더와 배치가 다를 수 있다(#973).
+    """
     try:
         from opencrab.config import get_settings
 
         settings = get_settings()
+        if data_dir is not None:
+            settings = settings.at_folder(data_dir)
     except Exception:
         return None
     return settings if getattr(settings, "single_sqlite_file", "") else None
 
 
 def _main(argv: list[str] | None = None) -> int:
+    from opencrab.config import expand_user_path
+
     parser = argparse.ArgumentParser(
         prog="python -m opencrab.stores.backup",
         description=(
             "Back up the local store directory as one set while the services keep running. "
-            "SQLite files are copied with the online backup API and verified; see the "
+            "SQLite files are copied with the online backup API and each copy must pass "
+            "PRAGMA integrity_check; directories are copied as they are. See the "
             "module docstring and docs/live-backup.md for exactly what is and is not "
             "guaranteed."
         ),
     )
     parser.add_argument(
-        "--data-dir",
+        "--data-dir", type=expand_user_path,
         default=None,
         help="directory to back up (default: LOCAL_DATA_DIR from settings)",
     )
     parser.add_argument(
-        "--to",
+        "--to", type=expand_user_path,
         default=None,
         help=(
             "where to create the backup set (default: alongside the data in five-file mode; "
@@ -2143,21 +2269,36 @@ def _main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
-        "--verify",
+        "--verify", type=expand_user_path,
         default=None,
         metavar="SET_DIR",
         help=(
             "check a published backup set against its MANIFEST.json instead of making "
-            "one: sizes, sha256 and integrity_check. Writes nothing."
+            "one: the listed files exist with the recorded size and sha256, and the store "
+            "databases copied with the online backup API pass integrity_check. Links are only "
+            "checked to be links. SQLite files inside a copied directory (chroma/, docs/) get no "
+            "integrity_check. The manifest itself is trusted. Writes nothing."
+        ),
+    )
+    parser.add_argument(
+        "--trust-recorded-check",
+        action="store_true",
+        help=(
+            "with --verify: do not repeat integrity_check for a file whose sha256 matches and "
+            "whose manifest entry says it passed when the set was made. For a set that was just "
+            "made; leave it out to look for damage in an older set."
         ),
     )
     args = parser.parse_args(argv)
 
     settings = None
 
+    if args.trust_recorded_check and args.verify is None:
+        print("ERROR: --trust-recorded-check needs --verify", file=sys.stderr)
+        return 1
     if args.verify is not None:
         try:
-            report = verify_backup_set(args.verify)
+            report = verify_backup_set(args.verify, trust_recorded_check=args.trust_recorded_check)
         except BackupError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
@@ -2168,6 +2309,8 @@ def _main(argv: list[str] | None = None) -> int:
                 f"OK {report['set']}: {report['files_verified']} file(s) match the manifest, "
                 f"{len(report['sqlite_integrity_checked'])} SQLite file(s) pass integrity_check"
             )
+            for rel in report["sqlite_integrity_recorded"]:
+                print(f"  integrity_check not repeated (passed when the set was made): {rel}")
             for rel in report["unlisted"]:
                 print(f"  unlisted (not in the manifest, not checked): {rel}")
         return 0
@@ -2179,7 +2322,10 @@ def _main(argv: list[str] | None = None) -> int:
         # printed a traceback instead of the reason. local_data_dir_inventory
         # raises BackupError for that case on its own.
         try:
-            targets = list(_SINGLE_TARGETS) if _single_mode_settings() is not None else local_data_dir_inventory(settings)
+            if _single_mode_settings(args.data_dir) is not None:
+                targets = list(_SINGLE_TARGETS)
+            else:
+                targets = local_data_dir_inventory(settings, data_dir=args.data_dir)
         except BackupError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
@@ -2205,7 +2351,7 @@ def _main(argv: list[str] | None = None) -> int:
     # With --json, stdout carries only the final object; progress goes to stderr.
     progress_stream = sys.stderr if args.json else None
 
-    single_settings = settings if getattr(settings, "single_sqlite_file", "") else _single_mode_settings()
+    single_settings = settings if getattr(settings, "single_sqlite_file", "") else _single_mode_settings(args.data_dir)
     if single_settings is not None and args.exclude:
         print("ERROR: 단일 모드 백업은 --exclude를 지원하지 않는다", file=sys.stderr)
         return 1

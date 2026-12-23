@@ -12,7 +12,11 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+from opencrab.common import provenance
 from opencrab.common.json_transport import serialize_tool_result
+from opencrab.grammar.manifest import SPACES
+from opencrab.ontology.impact import CHANGE_TYPES, LEVER_DIRECTIONS
+from opencrab.ontology.result_text import node_origin
 from opencrab.services import result_caps
 from opencrab.services.result_caps import _SOURCE_LOCATOR_VERSION
 from opencrab.stores._source_integrity import source_range_from_record
@@ -26,36 +30,10 @@ logger = logging.getLogger(__name__)
     "ontology_query",
     {
         "description": (
-            "Hybrid vector + BM25 + graph search with RRF reranking. "
-            "A string inside a result's text, metadata or graph_context is cut only "
-            "when it is longer than 4000 characters; a `truncation` key with the cut "
-            "paths and original lengths appears only on a result with a cut or a "
-            "transformed text. Identifier places (a result's "
-            "node_id and canonical, graph_context anchor_id, edge_endpoints and edge) "
-            "and object keys are not cut. A cut source result has a source locator only "
-            "when its current scoped source row proves that it retains the full text. "
-            "Use ontology_get_source_range to read that source by UTF-8 byte range. "
-            "full_text_unavailable appears only on a result whose text is cut or "
-            "transformed and that has no locator. "
-            "When the response would pass its size budget, "
-            "results are dropped from the tail: `total` is the number of results "
-            "returned, `results_truncated` is true, `omitted_results` is the number "
-            "dropped, and `next_offset` resumes the same query window. If no result can be "
-            "returned within the budget, the response is "
-            "{\"error\": \"response_too_large\", \"message\": ...}. (#511) "
-            "pack_family names a family of packs with one value: the packs you can read "
-            "whose id equals it or starts with it followed by '-', '.' or '_' "
-            "(\"conv\" takes \"conv-a\", not \"convx\"). Packs you cannot read never join. "
-            "It is joined with pack_ids. A family with no readable pack returns empty "
-            "results and a warning; it never widens to all your packs. (#585) "
-            "In a store with version writes, every leg returns only the versions that are "
-            "valid in their period at valid_at (default: now) as the store knew them at "
-            "known_at (default: now). The response then has an as_of block, and a revision "
-            "result has a version block. To read the next window of the same versions, drop "
-            "valid_at and known_at and give as_of.known_seq, as_of.epoch and "
-            "as_of.valid_window with the new offset. An offset alone resolves new "
-            "coordinates and can see versions recorded since. A store without version writes "
-            "answers time arguments with version_read_unavailable. (#810)"
+            "Search the packs that you can read with hybrid vector, BM25 and graph search, "
+            "ranked by relevance. When results_truncated is true, continue from next_offset. If "
+            "the response has as_of, send its known_seq, epoch and valid_window in place of "
+            "valid_at and known_at. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -63,8 +41,8 @@ logger = logging.getLogger(__name__)
                 "question": {"type": "string", "description": "Natural language query."},
                 "spaces": {
                     "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional list of spaces to filter results.",
+                    "items": {"type": "string", "enum": list(SPACES)},
+                    "description": "Optional list of spaces to filter results and related nodes.",
                 },
                 "limit": {
                     "type": "integer",
@@ -75,7 +53,10 @@ logger = logging.getLogger(__name__)
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Start index in the fixed result window (default 0).",
+                    "description": (
+                        "Position inside the window of the first `limit` results (default 0). Keep "
+                        "the same limit for the next page."
+                    ),
                     "default": 0,
                 },
                 "use_bm25": {
@@ -102,14 +83,8 @@ logger = logging.getLogger(__name__)
                     # null is the same as omission (#585).
                     "type": ["string", "null"],
                     "description": (
-                        "Search a family of packs with one value. Members are the packs "
-                        "you can read whose id equals this value or starts with it "
-                        "followed by '-', '.' or '_' (\"conv\" takes \"conv-a\", not "
-                        "\"convx\"). Packs you cannot read never join. Joined with "
-                        "pack_ids (union). Wins over auto_pack. A family with no readable "
-                        "pack returns empty results and a warning; it never widens to all "
-                        "your packs. Null is the same as omission. Must not end with '-', "
-                        "'.' or '_'. (#585)"
+                        "One value for a family of packs: the pack with this id and ids that "
+                        "start with it plus '-', '.' or '_'."
                     ),
                 },
                 "auto_pack": {
@@ -119,7 +94,7 @@ logger = logging.getLogger(__name__)
                 },
                 "include_unpackaged": {
                     "type": "boolean",
-                    "description": ("IGNORED (#147). Reads are always scoped to the packs you can read, and data belonging to no pack is outside every scope. Passing true returns a warning, not unpackaged rows."),
+                    "description": "IGNORED (#147). Only packs that you can read are searched.",
                     "default": False,
                 },
                 "include_pack_provenance": {
@@ -129,7 +104,7 @@ logger = logging.getLogger(__name__)
                 },
                 "include_canonical_ids": {
                     "type": "boolean",
-                    "description": "Resolve each result against the graph (exact lookup) and attach canonical pack_id/node_id/node_type/space/document_id, plus canonical source/relation/target for graph edges. Unresolvable ids are reported as unresolved, never substituted.",
+                    "description": "Look up each result in the graph and attach its canonical ids.",
                     "default": True,
                 },
                 "valid_at": {
@@ -168,6 +143,86 @@ logger = logging.getLogger(__name__)
             "required": ["question"],
         },
     },
+    details=(
+        "Hybrid vector + BM25 + graph search with RRF reranking. "
+        "The text of a node result is its body properties, then its other properties as "
+        "name: value lines. Stored source text comes first and is not changed. (#1068) "
+        "A string inside a result's text, metadata or graph_context is cut only "
+        "when it is longer than 4000 characters; a `truncation` key with the cut "
+        "paths and original lengths appears only on a result with a cut or a "
+        "transformed text. Identifier places (a result's "
+        "node_id and canonical, graph_context anchor_id, edge_endpoints and edge) "
+        "and object keys are not cut. A cut source result has a source locator only "
+        "when its current scoped source row proves that it retains the full text. "
+        "Use ontology_get_source_range to read that source by UTF-8 byte range. "
+        "When node text is cut and the node can be read, truncation.full_text_tool is "
+        "ontology_get_node: with the node_id of the result it gives the properties "
+        "that are stored now. "
+        "full_text_unavailable appears only on a result whose text is cut or "
+        "transformed and that names no full_text_tool. "
+        "When the response would pass its size budget, "
+        "results are dropped from the tail: `total` is the number of results "
+        "returned, `results_truncated` is true, `omitted_results` is the number "
+        "dropped, and `next_offset` resumes the same query window. If no result can be "
+        "returned within the budget, the response is "
+        "{\"error\": \"response_too_large\", \"message\": ...}. (#511) "
+        "pack_family names a family of packs with one value: the packs you can read "
+        "whose id equals it or starts with it followed by '-', '.' or '_' "
+        "(\"conv\" takes \"conv-a\", not \"convx\"). Packs you cannot read never join. "
+        "It is joined with pack_ids. A family with no readable pack returns empty "
+        "results and a warning; it never widens to all your packs. (#585) "
+        "When nothing chose a pack, pack_filter has pack_ids null, scope all_readable "
+        "and pack_count, the number of packs searched. (#1068) "
+        "A search step that failed adds its line to warnings, and the other steps still "
+        "answer. When every search step failed, the response is {\"error\": \"search_failed\", "
+        "...}: it does not mean that nothing matches, so send the request again later. (#1128) "
+        "graph_context holds one stored edge of the result: the edge that led to it, or an edge "
+        "to another result of this query. more_edges counts its other edges to results of this "
+        "query. null means that no edge to another result was found. It does not mean that the "
+        "node has no relations: read them with ontology_list_edges. A version result (vrev:) "
+        "takes no part in this. (#1151) "
+        "A result whose node is a Claim has metadata.status when the claim is validated, "
+        "promoted or rejected. A Claim without it is a candidate. When only the source text of "
+        "a claim matched, the result has no status: read the node. The status does not change "
+        "the rank. (#1090) "
+        "In a store with version writes, every leg returns only the versions that are "
+        "valid in their period at valid_at (default: now) as the store knew them at "
+        "known_at (default: now). The response then has an as_of block, and a revision "
+        "result has a version block. To read the next window of the same versions, drop "
+        "valid_at and known_at and give as_of.known_seq, as_of.epoch and "
+        "as_of.valid_window with the new offset. An offset alone resolves new "
+        "coordinates and can see versions recorded since. A store without version writes "
+        "answers time arguments with version_read_unavailable. (#810)"
+    ),
+    argument_details={
+        "spaces": (
+            "Optional list of spaces to filter results. The relation search also stays inside "
+            "these spaces (#52): to see relations between two spaces, give both."
+        ),
+        "limit": (
+            "Maximum number of results (default 10). A query with reranking returns at most 80; "
+            "a warning tells when a larger limit reaches that number. (#1148)"
+        ),
+        "offset": (
+            "Position inside the window of the first `limit` results (default 0). Keep the same "
+            "limit for the next page. An offset that is not less than limit gives no results and "
+            "a warning, also when more results match. Only a larger limit can show them. (#1148)"
+        ),
+        "pack_family": (
+            "Search a family of packs with one value. Members are the packs "
+            "you can read whose id equals this value or starts with it "
+            "followed by '-', '.' or '_' (\"conv\" takes \"conv-a\", not "
+            "\"convx\"). Packs you cannot read never join. Joined with "
+            "pack_ids (union). Wins over auto_pack. A family with no readable "
+            "pack returns empty results and a warning; it never widens to all "
+            "your packs. Null is the same as omission. Must not end with '-', "
+            "'.' or '_'. (#585)"
+        ),
+        "include_unpackaged": (
+            "IGNORED (#147). Reads are always scoped to the packs you can read, and data belonging to no pack is outside every scope. Passing true returns a warning, not unpackaged rows."
+        ),
+        "include_canonical_ids": "Resolve each result against the graph (exact lookup) and attach canonical pack_id/node_id/node_type/space/document_id, plus canonical source/relation/target for graph edges. Unresolvable ids are reported as unresolved, never substituted.",
+    },
     order=3,
     # #150: WRITE, not READ, despite the read-shaped name and writes=False
     # (no cross-process lock needed -- see the `writes` field docstring in
@@ -201,17 +256,11 @@ def ontology_query(
     Run a hybrid vector + BM25 + graph query against the ontology.
 
     Pipeline: vector similarity → BM25 keyword → graph expansion → RRF
-    reranking. Results with the same pack and the same stored bodies can
-    be folded into one result; ``metadata.folded_duplicates`` keeps the
-    others. The rules and the exceptions are in docs/ARCHITECTURE.md,
-    "질의 결과의 동일 본문 접기". No policy-aware (ReBAC) filter runs here: HybridQuery's
-    ``subject_id`` param drives ``_policy_filter``, which is fail-closed
-    (ReBACEngine.check denies a node unless a policy or a graph relation
-    grants it), so wiring the caller's principal into it would silently drop
-    every result with no such grant (#143's explicit prohibition). The
-    caller's readable packs limit the results instead. subject_id is
-    therefore never forwarded to ``hybrid.query`` here, client-supplied or
-    not -- #145 removed it as a tool argument entirely.
+    reranking. Results of one pack with the same stored bodies, or with
+    versions of one session's text, can be folded into one result;
+    ``metadata.folded_duplicates`` keeps the others. The rules and the
+    exceptions are in docs/ARCHITECTURE.md, "질의 결과의 동일 본문 접기". The
+    caller's readable packs limit the results. No other access filter runs (#1083).
 
     ``offset`` starts a page inside the fixed ``limit`` result window. Reuse the
     same query input and limit with ``next_offset`` to resume an over-budget page.
@@ -229,9 +278,9 @@ def ontology_query(
     and the proof is neither missing nor invalidated. Read the whole source with
     ``ontology_get_source_range(source_locator, offset_bytes, length_bytes)``.
     ``truncation.full_text_unavailable`` appears only on an item whose ``text``
-    is cut or transformed and that carries no locator.
-    ``ontology_get_node(node_id)`` keeps its graph-node meaning and is not the
-    way to read the source text.
+    is cut or transformed and that names no ``full_text_tool``.
+    ``ontology_get_node(node_id)`` is that tool when the cut part is node text
+    (#1068). It is not the way to read the source text.
 
     Response budget (#546): ``result_caps.apply_response_budget`` gives one of
     three responses. A response within ``QUERY_RESPONSE_CHAR_BUDGET`` is not
@@ -282,7 +331,8 @@ def ontology_query(
         Resolve every result against the graph with an exact ``node_id``
         lookup and attach a ``canonical`` block (plus ``graph_context.edge``
         for graph hits). Costs at most one indexed single-row lookup per
-        distinct node id in the returned page; set False to skip it entirely.
+        distinct node id and declared document id in the returned page; set
+        False to skip it entirely.
     valid_at, known_at, known_seq, epoch, valid_window:
         Version coordinates (#810, docs/issue-810-versioned-search.md). They
         are checked before the selection, the search and the billing event.
@@ -312,7 +362,9 @@ def ontology_query(
         return {"error": "limit must be an integer >= 1"}
 
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-        raise ValueError("offset must be an integer >= 0")
+        return {"error": "offset must be an integer >= 0"}
+    if not question.strip():
+        return {"error": "question must have text"}
 
     # #585: checked before the selection and the search, so a rejected value
     # never reaches the billing event below.
@@ -372,6 +424,7 @@ def ontology_query(
                 use_fts=use_fts,
                 pack_ids=selection.effective_pack_ids,
                 full_scope=scope,
+                canonical_ids=include_canonical_ids,
                 **vkw,
             )
             results = outcome.results[offset:limit]
@@ -464,15 +517,11 @@ def ontology_query(
             "total": len(results),
             "results": result_dicts,
         }
-        # #51: spaces 필터가 벡터 leg 에서 조용히 0건이 되는 과도기 상태를 응답에
-        # 드러낸다(호출자가 "결과 없음"과 "필터 적용 불가"를 구분할 수 있도록).
-        # outcome.warnings 는 query() 호출마다 새로 만들어지는 지역 반환값이라
-        # 동시 요청 간 공유 상태 경합이 없다(QueryOutcome 참조).
-        # #667: 경고는 spaces 필터 밖의 것(BM25 커버리지, 지연)도 싣는다. 내용에 맞는
-        # 이름은 `warnings`이고, 기존 소비자를 위해 옛 키도 같은 목록으로 남긴다.
-        if outcome.warnings:
-            response["spaces_filter_warnings"] = list(outcome.warnings)
-            response["warnings"] = list(outcome.warnings)
+        # 질의의 경고는 spaces 필터 밖의 것(BM25 커버리지, 지연)도 싣는다. 내용에 맞는 이름은
+        # `warnings`이고, 기존 소비자를 위해 옛 키도 같은 목록으로 남긴다(#667).
+        if warnings := [*outcome.warnings, *result_caps.window_warnings(offset, limit)]:
+            response["spaces_filter_warnings"] = warnings
+            response["warnings"] = list(warnings)
         if include_pack_provenance:
             response["selected_packs"] = [
                 result_caps.cap_selected_pack(
@@ -480,8 +529,11 @@ def ontology_query(
                 )
                 for pack in selected_packs
             ]
+            # #1068: a call that named no pack did not ask for the list of all packs.
+            whole = selection.whole_scope
             response["pack_filter"] = {
-                "pack_ids": effective_pack_ids,
+                "pack_ids": None if whole else effective_pack_ids,
+                **({"pack_count": len(effective_pack_ids), "scope": "all_readable"} if whole else {}),
                 "auto_pack": bool(auto_pack),
                 "include_unpackaged": selection.include_unpackaged_effective,
             }
@@ -506,12 +558,8 @@ def ontology_query(
     "ontology_impact",
     {
         "description": (
-            "Analyse the I1–I7 impact of a change to a node. affected_nodes lists at most 20 "
-            "neighbours; affected_nodes_truncated is true when more exist. affected_spaces and "
-            "the triggered impacts come from the first 50 neighbours, so a space can come from "
-            "a neighbour that is not listed; affected_spaces_truncated is true when more than "
-            "50 exist. graph_error means that the graph could not be read, so empty lists do "
-            "not mean that nothing is affected."
+            "Analyse the I1–I7 impact of a change to a node: affected neighbours, spaces and "
+            "impact categories. The lists are capped. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -519,19 +567,27 @@ def ontology_query(
                 "node_id": {"type": "string", "description": "ID of the node being changed."},
                 "change_type": {
                     "type": "string",
-                    "description": "Type of change: create, update, delete, etc.",
+                    "enum": list(CHANGE_TYPES),
+                    "description": "Type of change (default update).",
                     "default": "update",
                 },
             },
             "required": ["node_id"],
         },
     },
+    details=(
+        "Analyse the I1–I7 impact of a change to a node. found is false when no node that "
+        "you can read has this id; then there are no impacts. "
+        "affected_nodes lists at most 20 "
+        "neighbours; affected_nodes_truncated is true when more exist. affected_spaces and "
+        "the triggered impacts come from the first 50 neighbours, so a space can come from "
+        "a neighbour that is not listed; affected_spaces_truncated is true when more than "
+        "50 exist. graph_error means that the graph could not be read, so empty lists do "
+        "not mean that nothing is affected; found is null when the node itself could not "
+        "be read."
+    ),
     order=7,
-    # #65: analyse() persists a row via ImpactEngine -> save_impact() (SQL
-    # INSERT into impact_records), so this "analysis" tool must be lock-covered
-    # like any other write despite its read-shaped name.
-    access=AccessTier.WRITE,
-    writes=True,
+    access=AccessTier.READ,
 )
 def ontology_impact(
     node_id: str,
@@ -548,19 +604,20 @@ def ontology_impact(
     node_id:
         ID of the node being changed.
     change_type:
-        Nature of the change: create, update, delete, permission_change,
-        relationship_add, relationship_remove, bulk_import.
+        Nature of the change, one of ``CHANGE_TYPES``. None and an empty text mean the default.
     """
     from opencrab.mcp.tools import _current_read_scope, _get_context
+    from opencrab.services.settled_scope import settle
+    from opencrab.versions.coords import ReadError
 
     ctx = _get_context()
     try:
-        result = ctx["impact"].analyse(
-            node_id=node_id,
-            change_type=change_type,
-            pack_ids=sorted(_current_read_scope(ctx)),
-        )
-        return result.to_dict()
+        # #1072: several reads without a lock, so a pack can leave the scope between them.
+        return settle(lambda: _current_read_scope(ctx), lambda scope: ctx["impact"].analyse(
+            node_id=node_id, change_type=change_type or "update", pack_ids=sorted(scope),
+        )).to_dict()
+    except ReadError as exc:
+        return exc.payload()
     except Exception as exc:
         logger.error("ontology_impact failed: %s", exc)
         return {"error": safe_tool_error("ontology_impact", exc)}
@@ -570,10 +627,8 @@ def ontology_impact(
     "ontology_lever_simulate",
     {
         "description": (
-            "Simulate downstream outcome changes from a lever movement. Lists at most 20 outcome "
-            "relations and 10 concepts, ordered by relation and node id; "
-            "predicted_outcome_changes_truncated and affected_concepts_truncated are true when "
-            "more exist. graph_error means that the graph could not be read."
+            "Simulate which outcomes and concepts change when a lever moves. The lists are "
+            "capped. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -581,21 +636,38 @@ def ontology_impact(
                 "lever_id": {"type": "string", "description": "ID of the Lever node."},
                 "direction": {
                     "type": "string",
-                    "description": "Direction: raises, lowers, stabilizes, optimizes.",
+                    "enum": list(LEVER_DIRECTIONS),
+                    "description": "Direction of the lever movement.",
                 },
                 "magnitude": {
                     "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
                     "description": "Strength of the lever movement (0.0–1.0).",
                 },
             },
             "required": ["lever_id", "direction", "magnitude"],
         },
     },
+    details=(
+        "Simulate downstream outcome changes from a lever movement. found is false when no "
+        "node that you can read has this id. is_lever is false when the node is not a "
+        "lever; node_type tells what it is. Both have no prediction. predicted_delta "
+        "multiplies magnitude by a fixed factor of the direction and one of the relation "
+        "(raises 1, lowers -1, optimizes 0.8, stabilizes 0): it gives a direction and a "
+        "relative size, not a measured value. name is null when a node has no name, title or label. "
+        "affected_outcomes lists the outcomes that the lever affects in a direction that is "
+        "not known, so they have no predicted_delta. Lists at most 20 outcome "
+        "relations, 20 affected outcomes and 10 concepts, ordered by relation and node id; "
+        "predicted_outcome_changes_truncated, affected_outcomes_truncated and "
+        "affected_concepts_truncated are true when "
+        "more exist. graph_error means that the graph could not be read; found is null when "
+        "the lever itself could not be read. An item has the method and the evidence_ids that its "
+        "edge gives. basis_missing names those that the edge does not give, so that prediction "
+        "has no stated basis."
+    ),
     order=8,
-    # #65: lever_simulate() persists a row via ImpactEngine -> save_simulation()
-    # (SQL INSERT into lever_simulations); same rationale as ontology_impact above.
-    access=AccessTier.WRITE,
-    writes=True,
+    access=AccessTier.READ,
 )
 def ontology_lever_simulate(
     lever_id: str,
@@ -613,20 +685,22 @@ def ontology_lever_simulate(
     lever_id:
         ID of the Lever node.
     direction:
-        One of: raises, lowers, stabilizes, optimizes.
+        One of ``LEVER_DIRECTIONS``.
     magnitude:
-        Strength of the lever movement (recommended 0.0–1.0).
+        Strength of the lever movement (0.0–1.0).
     """
     from opencrab.mcp.tools import _current_read_scope, _get_context
+    from opencrab.services.settled_scope import settle
+    from opencrab.versions.coords import ReadError
 
     ctx = _get_context()
     try:
-        return ctx["impact"].lever_simulate(
-            lever_id=lever_id,
-            direction=direction,
-            magnitude=float(magnitude),
-            pack_ids=sorted(_current_read_scope(ctx)),
-        )
+        # #1072: see ontology_impact.
+        return settle(lambda: _current_read_scope(ctx), lambda scope: ctx["impact"].lever_simulate(
+            lever_id=lever_id, direction=direction, magnitude=float(magnitude), pack_ids=sorted(scope),
+        ))
+    except ReadError as exc:
+        return exc.payload()
     except ValueError as exc:
         return {"error": client_error_text("ontology_lever_simulate", exc)}
     except Exception as exc:
@@ -681,10 +755,35 @@ def _range_response(value: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+def _node_origin(ctx: Mapping[str, Any], source_id: str, node_id: Any, pack_id: str) -> dict[str, Any] | None:
+    """The origin on the node of a source row that tells no address (#1120, #1149).
+
+    It is the node that a query result of this row has as its ``node_id``.
+    """
+    from opencrab.versions import read, search
+
+    try:
+        found = read.node_of_source(source_id, [pack_id], graph=ctx.get("graph"), docs=ctx.get("docs"),
+                                    vec=ctx.get("vector"), sql=ctx.get("sql"))
+        if found is None:
+            owner = node_id if isinstance(node_id, str) and node_id and not search.is_revision(node_id) else source_id
+            node = ctx["graph"].get_node_by_id_scoped(owner, [pack_id])
+            found = (owner, node) if node else None
+    except Exception as exc:  # The origin must not stop the read of the text.
+        logger.warning("Node read for the origin of a source range failed: %s", type(exc).__name__)
+        return None
+    if found is None or found[1].get("property_decode_error"):
+        return None
+    return node_origin(*found, pack_id)
+
+
 @tool(
     "ontology_get_source_range",
     {
-        "description": "Read a UTF-8 byte range from an exact scoped source locator.",
+        "description": (
+            "Read a UTF-8 byte range from an exact scoped source locator. The range must start and "
+            "end between characters; the invalid_source_range error gives the nearest such range."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -731,7 +830,9 @@ def ontology_get_source_range(
     ``next_offset_bytes`` when more bytes follow), or an error object whose
     ``error`` is ``invalid_source_locator``, ``invalid_source_range``,
     ``source_not_found``, ``full_text_unavailable``, ``stale_source_locator``
-    or ``response_too_large``.
+    or ``response_too_large``. An ``invalid_source_range`` about the text also has
+    ``message``, ``total_bytes`` and the nearest ``offset_bytes`` and ``length_bytes`` on
+    character boundaries. That range can still be larger than the response budget.
     """
     from opencrab.mcp.tools import _current_read_scope, _get_context
 
@@ -761,4 +862,12 @@ def ontology_get_source_range(
     response = source_range_from_record(record, locator, scope, offset_bytes, length_bytes)
     if "error" in response:
         return response
+    # #1092: the same shape as ``metadata.provenance`` of a query result.
+    source_id, pack_id = locator["source_id"], locator["pack_id"]
+    origin = provenance.read(record["metadata"], pack_id, source_id)
+    if not provenance.tells_address([origin]):
+        node = _node_origin(ctx, source_id, record["metadata"].get("node_id"), pack_id)
+        origin = provenance.with_node([origin], node)
+    if origin and "error" not in _range_response({**response, provenance.KEY: origin}):
+        response[provenance.KEY] = origin  # An origin larger than the budget must not stop the read of the text.
     return _range_response(response)

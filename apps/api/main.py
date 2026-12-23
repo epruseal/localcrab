@@ -4,18 +4,15 @@ import asyncio
 import inspect
 import json
 import logging
-import os
 import threading
 import time
 from collections import Counter, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
 
-from dotenv import load_dotenv
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -35,11 +32,7 @@ from pydantic import (
 from pydantic.functional_validators import ModelWrapValidatorHandler
 from pydantic_core import to_jsonable_python
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-load_dotenv(REPO_ROOT / "apps" / ".env", override=False)
-load_dotenv(REPO_ROOT / ".env", override=False)
-
-from opencrab.auth import Principal
+from opencrab.auth import TOKEN_STORE_RETRY_AFTER, Principal
 from opencrab.common.graph_identity import (
     EdgeIdentityConflict,
     GraphSchemaMigrationRequired,
@@ -48,8 +41,9 @@ from opencrab.common.graph_identity import (
 )
 from opencrab.common.json_walk import MAX_REQUEST_DEPTH, nested_deeper_than
 from opencrab.config import get_settings
+from opencrab.grammar.meanings import GrammarNameError
 from opencrab.grammar.validator import describe_grammar
-from opencrab.locking import close_quietly, write_lock
+from opencrab.locking import WriteLockBusyError, close_quietly, write_lock
 from opencrab.mcp.tools import client_error_text, safe_tool_error
 from opencrab.observability import db_errors
 from opencrab.observability.error_origin import OperatorActionError, type_or_action
@@ -58,10 +52,17 @@ from opencrab.ontology.builder import (
     OntologyBuilder,
     graph_write_failed,
 )
-from opencrab.ontology.impact import ImpactEngine
+from opencrab.ontology.claim_status import (
+    STALE,
+    ClaimNotFoundError,
+    ClaimStatusConflictError,
+    refuse_new_promoted,
+)
+from opencrab.ontology.impact import CHANGE_TYPES, ImpactEngine, check_change_type
 from opencrab.ontology.query import HybridQuery
 from opencrab.pack.prepared_write import (
     WritePlan,
+    plan_claim_status,
     plan_nodes,
     plan_source,
     prepared_write,
@@ -71,6 +72,7 @@ from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
     IdentityUnverifiableError,
     identity_rejection,
+    public_properties,
     reject_boundary_identity,
 )
 from opencrab.services.pack_selection import (
@@ -89,12 +91,13 @@ from opencrab.stores.factory import (
     make_graph_store,
     make_sql_store,
     make_vector_store,
+    refuse_unready_folder,
 )
 
 logger = logging.getLogger("opencrab.api")
 if not logging.getLogger().handlers:
     logging.basicConfig(
-        level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
+        level=getattr(logging, get_settings().log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
 
@@ -155,10 +158,13 @@ class IngestRequest(ApiRequest):
 
 
 class QueryRequest(ApiRequest):
-    question: str = Field(..., min_length=1, description="Natural language query.")
+    question: str = Field(..., min_length=1, pattern=r"\S", description="Natural language query.")
     spaces: list[str] | None = Field(default=None, description="Optional space filter.")
     limit: int = Field(default=10, ge=1, le=25, description="Maximum result count.")
-    offset: StrictInt = Field(default=0, ge=0, description="Start index in the fixed result window.")
+    offset: StrictInt = Field(
+        default=0, ge=0,
+        description="Position inside the window of the first `limit` results. Keep the same limit for the next page.",
+    )
     graph_depth: int = Field(default=1, ge=1, le=4, description="Neighborhood expansion depth.")
     pack_ids: list[str] | None = Field(default=None, description="Restrict search to these content packs.")
     pack_family: StrictStr | None = Field(
@@ -202,8 +208,13 @@ class QueryRequest(ApiRequest):
 
 class ImpactRequest(ApiRequest):
     node_id: str = Field(..., min_length=1)
-    change_type: str = Field(default="update", min_length=1)
+    change_type: str = Field(default="update", min_length=1, description=f"One of: {', '.join(CHANGE_TYPES)}.")
     depth: int = Field(default=2, ge=1, le=5)
+
+    @field_validator("change_type")
+    @classmethod
+    def _check_change_type(cls, value: str) -> str:
+        return check_change_type(value)  # #1148: a ValueError here becomes a 422 response.
 
 
 class NodeRequest(ApiRequest):
@@ -212,6 +223,11 @@ class NodeRequest(ApiRequest):
     node_id: str = Field(..., min_length=1)
     properties: dict[str, Any] = Field(default_factory=dict)
     pack_id: str | None = Field(default=None, description="Optional destination pack_id. Defaults to the caller's default pack.")
+
+
+class ClaimStatusRequest(ApiRequest):
+    node_id: str = Field(..., min_length=1)
+    status: str = Field(..., description="One of candidate, validated, promoted, rejected.")
 
 
 class VisibilityRequest(ApiRequest):
@@ -277,7 +293,7 @@ class ApiContext:
 
 
 def _tier() -> str:
-    tier = os.getenv("OPENCRAB_TIER", "free").strip().lower()
+    tier = get_settings().opencrab_tier.strip().lower()
     return tier if tier in {"free", "pro", "api"} else "free"
 
 
@@ -540,7 +556,7 @@ def _build_context() -> ApiContext:
             docs=docs,
             sql=sql,
             hybrid=HybridQuery(vector, graph, doc_store=docs),
-            impact=ImpactEngine(graph, sql),
+            impact=ImpactEngine(graph),
         )
     except BaseException:
         for store in reversed(built):
@@ -605,6 +621,7 @@ async def lifespan(app: FastAPI) -> Any:
             # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
             # 그래서 기동 단계만 감싼다. yield는 밖에 두어 종료 단계의 예외는 그대로 둔다.
             with db_errors.reraise_redacted(logger, "API startup failed"):
+                refuse_unready_folder(get_settings())  # 거부할 폴더에 파일을 만들지 않는다(#1006).
                 app.state.context = _build_context()
                 # #147: the registry/graph reconciliation guard needs a live sql + graph
                 # store, so it cannot run before _build_context() the way
@@ -627,7 +644,7 @@ app = FastAPI(
 
 cors_origins = [
     item.strip()
-    for item in os.getenv("OPENCRAB_CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
+    for item in get_settings().opencrab_cors_origins.split(",")
     if item.strip()
 ]
 # Fail CLOSED on an empty allowlist (#145). The previous `cors_origins or ["*"]`
@@ -701,7 +718,7 @@ def require_auth(
     audit attribution, ``/api/usage`` -- reads this server-derived value
     instead of a client-supplied one.
     """
-    from opencrab.auth import TOKEN_STORE_RETRY_AFTER, token_store_unavailable_reason, verify_token
+    from opencrab.auth import token_store_unavailable_reason, verify_token
 
     presented = (
         credentials.credentials
@@ -798,10 +815,17 @@ def get_status(
 
 
 @app.get("/api/manifest")
-def get_manifest(auth: AuthContext = Depends(require_auth)) -> dict[str, Any]:
+def get_manifest(
+    space: str | None = None,
+    relation: str | None = None,
+    auth: AuthContext = Depends(require_auth),
+) -> dict[str, Any]:
     ctx = get_context()
     _meter_call(ctx, auth, "/api/manifest")
-    return describe_grammar()
+    try:
+        return describe_grammar(space, relation)
+    except GrammarNameError as exc:
+        raise HTTPException(status_code=422, detail=exc.payload()) from exc
 
 
 @app.post("/api/ingest")
@@ -829,7 +853,8 @@ def ingest_text(
         write_source,
     )
 
-    source_id = payload.source_id or f"{auth.user_id}-{uuid4().hex[:12]}"
+    # #1068: the id is in the response of every reader, so it does not hold the id of the user.
+    source_id = payload.source_id or f"src-{uuid4().hex}"
     metadata = dict(payload.metadata)
     metadata.setdefault("source_id", source_id)
 
@@ -970,6 +995,7 @@ def query_ontology(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
+    from opencrab.ontology.leg_failure import SEARCH_FAILED
     from opencrab.services.settled_scope import SCOPE_CHANGED, settle
     from opencrab.versions import search as vsearch
     from opencrab.versions.coords import ReadError
@@ -1054,7 +1080,7 @@ def query_ontology(
         version, selection, outcome, keyword_fallback = settle(
             lambda: read_scope(ctx.sql, auth.principal), compute)
     except ReadError as exc:
-        code = 503 if exc.error == SCOPE_CHANGED else 400
+        code = 503 if exc.error in (SCOPE_CHANGED, SEARCH_FAILED) else 400
         raise HTTPException(status_code=code, detail=exc.payload()) from exc
     results = outcome.results[payload.offset:payload.limit]
 
@@ -1086,13 +1112,10 @@ def query_ontology(
         ],
         "pack_filter": pack_filter,
     }
-    # #51: spaces 필터의 과도기 경고를 MCP(response["spaces_filter_warnings"])와
-    # 동일하게 노출한다. outcome.warnings 는 query() 반환값(지역 변수)이라
-    # 스레드풀에서 동시 요청이 몰려도 서로의 경고를 훔쳐보지 않는다.
-    # #667: MCP와 같은 이유로 새 키 `warnings`를 옛 키와 같은 목록으로 싣는다.
-    if outcome.warnings:
-        response["spaces_filter_warnings"] = list(outcome.warnings)
-        response["warnings"] = list(outcome.warnings)
+    # 질의의 경고를 MCP와 같은 두 키로 싣는다(#51, #667).
+    if warnings := [*outcome.warnings, *result_caps.window_warnings(payload.offset, payload.limit)]:
+        response["spaces_filter_warnings"] = warnings
+        response["warnings"] = list(warnings)
     response = result_caps.apply_response_budget(
         response,
         offset=payload.offset,
@@ -1120,24 +1143,34 @@ def analyse_impact(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
-    with write_lock():
-        result = ctx.impact.analyse(
+    from opencrab.services.settled_scope import settle
+    from opencrab.versions.coords import ReadError
+
+    # #1072: several reads without a lock, so a pack can leave the scope between them.
+    try:
+        result = settle(lambda: read_scope(ctx.sql, auth.principal), lambda scope: ctx.impact.analyse(
             node_id=payload.node_id,
             change_type=payload.change_type,
             depth=payload.depth,
-            pack_ids=sorted(read_scope(ctx.sql, auth.principal)),
-        ).to_dict()
-        _log_event(
-            ctx.docs,
-            "impact",
-            auth.user_id,
-            {
-                "node_id": payload.node_id,
-                "change_type": payload.change_type,
-            },
-        )
-        _meter_call(ctx, auth, "/api/impact", in_write_lock=True)
+            pack_ids=sorted(scope),
+        )).to_dict()
+    except ReadError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=exc.payload()) from exc
+    ctx.records.add(
+        ctx.docs,
+        "impact",
+        auth.user_id,
+        {
+            "node_id": payload.node_id,
+            "change_type": payload.change_type,
+        },
+    )
+    _meter_call(ctx, auth, "/api/impact")
     return _with_stored_rows(result)
+
+
+# #1054: the same wait as for a busy token store.
+_SEND_AGAIN = {"Retry-After": TOKEN_STORE_RETRY_AFTER}
 
 
 def _refused_write(code: int, error: str, stores: Any) -> HTTPException:
@@ -1203,8 +1236,15 @@ def _write_raised(source: str, exc: Exception) -> HTTPException:
     The builder raises when the graph refuses all writes, and when the owner of a
     stored row cannot be read (#952). A request without a pack_id also meets a changed
     pack here, before the write starts. The cause goes to the operator log only.
+    A write that did not get write.lock has stored nothing, so the caller can send it
+    again (#1054). Any other ``TimeoutError`` can come after a store has written.
     """
     safe_tool_error(source, exc)
+    if isinstance(exc, WriteLockBusyError):
+        return HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail={"error": exc.ADVICE, "stores": {}},
+            headers=_SEND_AGAIN,
+        )
     if isinstance(exc, PackStateChangedError):
         return _refused_write(status.HTTP_409_CONFLICT, _PACK_CHANGED, {})
     if isinstance(exc, IdentityUnverifiableError):
@@ -1245,11 +1285,15 @@ def add_node(
     builder = OntologyBuilder(ctx.graph, ctx.docs, ctx.sql, vec=ctx.vector)
     try:
         # Without a pack_id this waits for write.lock too, so it is inside the try (#927).
-        target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
+        target_pack_id = resolve_write_pack(
+            ctx.sql, auth.principal, payload.pack_id,
+            admit=lambda _pack: refuse_new_promoted(payload.node_type, payload.properties),
+        )
 
         def plan() -> WritePlan | None:
             return plan_nodes(
-                graph=ctx.graph, vector=ctx.vector, sql=ctx.sql, principal=auth.principal, pack_id=target_pack_id,
+                graph=ctx.graph, docs=ctx.docs, vector=ctx.vector, sql=ctx.sql, principal=auth.principal,
+                pack_id=target_pack_id,
                 nodes=[payload.model_dump(include={"space", "node_type", "node_id", "properties"})],
             )
 
@@ -1284,6 +1328,49 @@ def add_node(
     if not landed:
         raise _write_not_confirmed(response)
     return _with_stored_rows(response)
+
+
+@app.post("/api/claims/status")
+def set_claim_status(
+    payload: ClaimStatusRequest,
+    auth: AuthContext = Depends(require_auth),
+    ctx: ApiContext = Depends(get_context),
+) -> dict[str, Any]:
+    """Change the status of a stored claim (#1090). The rules are in ``opencrab.ontology.claim_status``.
+
+    422 is a request that is wrong for every state of the claim, 409 a change that the stored
+    claim does not allow now, and 404 a node that is absent or in a pack that the caller cannot read.
+    """
+    from opencrab.auth import principal_scope
+    from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError
+
+    builder = OntologyBuilder(ctx.graph, ctx.docs, ctx.sql, vec=ctx.vector)
+
+    def plan() -> WritePlan:
+        return plan_claim_status(
+            builder, vector=ctx.vector, sql=ctx.sql, node_id=payload.node_id, status=payload.status)
+
+    try:
+        with principal_scope(auth.principal), prepared_write("rest: set_claim_status", plan, write_lock):
+            response = builder.set_claim_status(payload.node_id, payload.status)
+            landed = not graph_write_failed(response["stores"])
+            if landed:
+                _meter_call(ctx, auth, "/api/claims/status", in_write_lock=True)
+    except ClaimNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except ClaimStatusConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except NodeIdentityConflict:
+        raise HTTPException(status_code=409, detail=STALE) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=client_error_text("set_claim_status", exc)) from exc
+    except (PackForbiddenError, PackNotFoundError):
+        raise HTTPException(status_code=403, detail="PACK_NOT_WRITABLE: not the pack owner") from None
+    except Exception as exc:  # noqa: BLE001 -- the response carries no exception text (#895)
+        raise _write_raised("set_claim_status", exc) from None
+    if not landed:
+        raise _write_not_confirmed(response)
+    return response
 
 
 @app.post("/api/edges")
@@ -1380,7 +1467,9 @@ def record_versions_endpoint(
     except Exception as exc:  # noqa: BLE001 -- 예외 원문을 응답과 기록에 싣지 않는다(관측 규칙)
         refused = entry.refusal(exc)
         if refused is None:
-            raise HTTPException(status_code=500, detail=entry.failure("rest", exc)) from None
+            busy = isinstance(exc, WriteLockBusyError)
+            raise HTTPException(status_code=503 if busy else 500, detail=entry.failure("rest", exc),
+                                headers=_SEND_AGAIN if busy else None) from None
         code = _VERSION_STATUS[refused.kind]
         detail: Any = refused.payload["error"] if code in (403, 404) else refused.payload
         raise HTTPException(status_code=code, detail=detail) from None
@@ -1481,7 +1570,7 @@ def list_nodes(
             nid = _viz_node_id(props)
             if not nid:
                 continue
-            visible = {k: v for k, v in props.items()
+            visible = {k: v for k, v in public_properties(props).items()
                        if k not in ("id", "node_id", "space", "space_id", "node_type")}
             nodes.append({
                 "id": nid,
@@ -1528,19 +1617,18 @@ def list_edges(
         raise HTTPException(status_code=500, detail=safe_tool_error("list_edges", exc)) from None
 
 
-def _pack_view(row: dict[str, Any], user_id: str) -> dict[str, Any]:
+def _pack_view(row: dict[str, Any], user_id: str, title: str) -> dict[str, Any]:
     """Narrow an ``opencrab.pack.ownership`` registry row to the five-field
     screen contract (design #149 §5.2/§5.3). ``owner_id``, ``status``,
     ``description`` and ``forked_from`` are never forwarded -- see the design
-    note for why each is excluded. The list adds the times itself (#504). ``title`` falls back to
-    ``pack_id`` when the registry column is NULL/empty so the display-name
-    fallback lives in exactly one place (the server), not in the client.
+    note for why each is excluded. The list adds the times itself (#504). ``title`` comes from
+    ``candidate_titles`` (#1119), which also gives the ``pack_id`` for a pack without a title.
     ``is_owner`` is a display-only derivation, not an authorization
     decision -- ``set_visibility`` below is what actually gates writes.
     """
     return {
         "pack_id": row["pack_id"],
-        "title": row["title"] or row["pack_id"],
+        "title": title,
         "visibility": row["visibility"],
         "is_default": row["is_default"],
         "is_owner": row["owner_id"] == user_id,
@@ -1552,11 +1640,13 @@ def list_packs(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
+    from opencrab.ontology.pack_registry import candidate_titles
     from opencrab.pack.ownership import list_packs_for, origin_fields
 
     rows = list_packs_for(ctx.sql, auth.principal)
+    titles = candidate_titles(rows, ctx.settings.local_data_dir, ctx.graph)
     packs = sorted(
-        ({**_pack_view(row, auth.user_id), **origin_fields(row, auth.user_id)} for row in rows),
+        ({**_pack_view(row, auth.user_id, titles[row["pack_id"]]), **origin_fields(row, auth.user_id)} for row in rows),
         key=lambda p: p["pack_id"],
     )
     _meter_call(ctx, auth, "/api/packs")
@@ -1570,6 +1660,7 @@ def set_pack_visibility(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
+    from opencrab.ontology.pack_registry import candidate_titles
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, set_visibility
 
     try:
@@ -1583,11 +1674,11 @@ def set_pack_visibility(
         raise HTTPException(status_code=404, detail="pack not found; use pack_create first") from None
     except PackForbiddenError:
         raise HTTPException(status_code=403, detail="PACK_NOT_WRITABLE: not the pack owner") from None
-    except PackStateChangedError as exc:
+    except (PackStateChangedError, WriteLockBusyError) as exc:
         raise _write_raised("set_pack_visibility", exc) from None
 
     _meter_call(ctx, auth, "/api/packs/{pack_id}/visibility")
-    return _pack_view(row, auth.user_id)
+    return _pack_view(row, auth.user_id, candidate_titles([row], ctx.settings.local_data_dir, ctx.graph)[row["pack_id"]])
 
 
 ## ─── Remote MCP Server (Streamable HTTP) ────────────────────────────────────
@@ -1621,10 +1712,17 @@ app.add_middleware(RunningRequests)
 if __name__ == "__main__":
     import uvicorn
 
+    try:
+        port = int(get_settings().port)
+    except ValueError:
+        raise SystemExit("PORT must be a number. Set it in the environment or in the settings file.") from None
     uvicorn.run(
         "apps.api.main:app",
         host="0.0.0.0",
-        port=int(os.getenv("PORT", "8001")),
+        port=port,
+        # #609: this app has no WebSocket route. The handshake of uvicorn writes every
+        # request header, Authorization included, to the log at the DEBUG level.
+        ws="none",
         reload=False,
         # #933: without a value uvicorn waits for running requests forever. This server
         # mounts /mcp too, so it uses the setting of `opencrab serve --transport http`.

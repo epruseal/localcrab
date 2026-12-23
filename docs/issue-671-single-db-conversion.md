@@ -145,7 +145,7 @@ Settings와 factory 연결은 시제품에 넣지 않았다. 3단계에서 넣�
 | 캐시 무효화 범위 | `data_version`은 파일 전체의 쓰기에 오른다. ANN 캐시는 벡터 `max(rowid)`로 걸러 영향이 없다 | BM25 캐시는 3단계 측정 후 결정, ANN 캐시는 9절 |
 | `lower` UDF | 그래프 저장소가 등록한 `lower`가 단일 연결에서 다른 저장소에도 보인다. 지금 스키마의 인덱스와 트리거는 `lower`를 쓰지 않는다. `lower` 표현식 인덱스를 만들면 의미가 달라진다 | 새 인덱스 추가 때 점검 |
 | 전원 손실 | WAL과 `synchronous=NORMAL`에서 마지막 commit이 사라질 수 있다. 단일 파일은 한 commit이 원자적이므로 축 사이가 어긋난 상태는 남지 않는다. 다섯 파일은 파일마다 commit이 따로 사라질 수 있다. 시험하지 않았다. 분석만 했다 | 3단계 |
-| 백업 도구 | `backup_data_dir`는 고정 파일 목록을 쓰고 단일 모드를 거부한다. 단일 모드 백업은 별도 함수 `backup_single_root`이고 CLI가 `SINGLE_SQLITE_FILE`이 있을 때만 이 함수를 부른다. 복원은 `opencrab.stores.single_restore`다(7.4) | B6에서 구현 |
+| 백업 도구 | `backup_data_dir`는 고정 파일 목록을 쓰고 단일 모드를 거부한다. 단일 모드 백업은 별도 함수 `backup_single_root`이고 CLI가 `SINGLE_SQLITE_FILE`을 적었거나 폴더가 인가된 단일 root일 때(#973) 이 함수를 부른다. 복원은 `opencrab.stores.single_restore`다(7.4) | B6에서 구현 |
 | 쓰기 락 직렬화 | 프로세스 사이 쓰기는 지금도 `write.lock`으로 직렬화된다 | 측정으로 판정 |
 
 ## 6. 재현 명령
@@ -154,7 +154,7 @@ Settings와 factory 연결은 시제품에 넣지 않았다. 3단계에서 넣�
 - 강제 중단 시험: `python -m pytest tests/test_single_db_crash.py`.
 - 예외 주입 시험: `python -m pytest tests/test_load_chunks_single_file.py`.
 - 공유 연결 시험: `python -m pytest tests/test_single_file_store.py`.
-- 측정 도구: `python scripts/bench_single_db.py <samples|latency|judge|concurrent|maintenance> --help`.
+- 측정 도구: `python scripts/bench_single_db.py <samples|latency|judge|concurrent|maintenance> --help`. (#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/bench_single_db.py`로 지운 커밋을 찾고, `git worktree add --detach <새 폴더> <커밋>^`로 지우기 전의 저장소를 꺼내 거기서 실행한다.)
 
 ## 7. factory 연결과 전환 전제
 
@@ -162,7 +162,8 @@ Settings와 factory 연결은 시제품에 넣지 않았다. 3단계에서 넣�
 
 ### 7.1 동작
 
-- `SINGLE_SQLITE_FILE`이 비어 있으면 모든 factory가 다중 파일 구조를 그대로 만든다(T-N1 `test_single_setting_empty_uses_multi_file_paths`).
+- `SINGLE_SQLITE_FILE`이 비어 있고 데이터 폴더가 인가된 단일 root이면 설정이 그 `single.db`를 고른다(#973, `tests/test_issue973_new_root.py`).
+- `SINGLE_SQLITE_FILE`이 비어 있고 단일 root가 아니면 모든 factory가 다중 파일 구조를 그대로 만든다(T-N1 `test_single_setting_empty_uses_multi_file_paths`).
 - 설정이 있으면 graph, doc, vector, sql factory가 한 `SharedSqliteFile`을 나눠 쓴다. 객체는 경로별 등록부가 하나만 만들고 결속 검증(대장, manifest, marker, metadata 행)을 거친 뒤 등록한다(T-N2 `test_single_four_stores_share_one_file`, T-N4, T-N5, T-G1).
 - billing factory는 등록부에 결속된 열린 SQL 저장소가 있을 때만 root의 `billing.db`를 연다(T-N3, T-E11).
 - 대장 state가 authorized가 아니면 DB를 열기 전에 거부한다. root에 `-wal`과 `-shm`이 생기지 않는다(T-E1, T-G3).
@@ -182,14 +183,15 @@ Settings와 factory 연결은 시제품에 넣지 않았다. 3단계에서 넣�
 4. 설정의 `LOCAL_DATA_DIR`과 환경변수 `LOCAL_DATA_DIR`이 모두 root와 같아야 한다. `write.lock`과 `billing.db.lock`과 삭제 저널 디렉터리가 root 아래에 놓이기 때문이다(T-E3).
 5. 이전 데이터 디렉터리의 `packs/`, 대화 재인입 폴더(`<CONV>/`), `datasets/` 세 항목을 root로 옮기는 절차는 8.6에 있다. 삭제 저널은 옮기지 않고 옛 디렉터리에 둔다.
 6. 단일 모드에서 `write.lock`을 쥔 스레드가 factory를 직접 처음 부르면 수명 잠금 순서 위반으로 거부된다(T-E9 `test_single_first_call_under_write_lock_is_rejected`). `write.lock`을 factory보다 먼저 잡는 진입인 MCP 쓰기 도구와 `crabharness` 적용은 `hold_single_file`이 `write.lock` 앞에서 공유 파일을 열고 결속을 판정한다. 그래서 첫 쓰기 호출이 서고 미승인 root는 `write.lock`이 생기기 전에 거부된다(`tests/test_single_mode_auth_lock_order.py`의 T12-N6, N7, E1, G1).
-7. `SINGLE_SQLITE_FILE` 없이 단일 root(`ledger.json`이나 `single.db`가 있는 디렉터리)를 `LOCAL_DATA_DIR`로 받은 프로세스는, root에 파일을 만들거나 DB를 열기 전에 거부된다. 거부 지점은 다섯 파일 factory와 직접 생성자, chroma 분기, bootstrap-on-empty, 백업(데이터 디렉터리와 목적지 둘 다), `migrate_chroma_to_sqlite_vec.py`, `import_obsidian_vault.py`, 그리고 `LOCAL_DATA_DIR`을 필수 인자나 기본값으로 받아 root 아래에 쓰거나 `write.lock`을 잡는 스크립트 셋(`repair_store_mismatch_499.py`, `cleanup_openclaw_heartbeat_493.py`, `backfill_space.py`)과 CLI 명령 둘(`packs backfill-pack-id --apply`, `packs source-fts-orphans --apply`), `crabharness`의 승격 적용(`apply_promotion_package`)이다. `crabharness` 적용은 `SINGLE_SQLITE_FILE`이 없을 때만 이 거부를 지난다. 단일 모드에서는 root의 `write.lock`이 정상 구성원이다. `hold_single_file`이 `write.lock` 앞에서 결속을 판정한다. 두 CLI 명령은 단일 모드에서 `SINGLE_SQLITE_FILE is set` 문구로 `write.lock` 앞에서 거부한다. root에 옛 `graph.db`나 `doc_store.db`가 없으면 두 명령은 그 거부보다 먼저 `graph.db not found`나 `doc_store.db not found`로 끝난다. 이때도 root는 바뀌지 않는다. 두 명령은 root 안의 옛 `graph.db`와 `doc_store.db`로 계획을 만든다. 단일 모드의 factory는 단일 파일 위의 저장소를 돌려준다. 그 계획을 실행하면 계획을 단일 그래프에 쓰게 된다. `SINGLE_SQLITE_FILE is set` 거부는 그 오사용을 막는다(T12-E5). query, ingest, serve stdio는 단일 모드에서 인증을 단일 DB로 통과한다. `crabharness` CLI의 `promotion-apply`는 `SINGLE_SQLITE_FILE`이 없는 단일 root에서 인증 단계(`require_local_principal`)가 먼저 `No local user is bootstrapped` 오류로 끝나고 root는 바뀌지 않는다. 쓰기 거부는 라이브러리 호출자(`apply_promotion_package`)를 막는다. 거부된 경우 root는 바뀌지 않는다. 출력 경로를 명시해야 쓰는 스크립트와 읽기 전용 스크립트는 root 아래에 쓰지 않으므로 이 거부와 무관하다(인자 처리는 각 스크립트가 정하고 `tests/test_five_file_single_root_guard.py`가 거부 지점을 고정한다). 그래서 롤백은 root를 치운 뒤에 환경 설정을 고친다(7.4). 팩토리와 생성자 경로의 검사는 열려는 DB 파일의 바로 위 디렉터리만 본다. 다섯 파일 모드의 백업은 목적지 디렉터리만 보고, 단일 모드의 백업은 목적지의 모든 상위 디렉터리까지 본다. 거부 사유는 `single SQLite root requires SINGLE_SQLITE_FILE`이다(`tests/test_five_file_single_root_guard.py`). 이 거부와 root 불변은 옛 DB 파일(`graph.db`, `doc_store.db` 등)이 없는 root에 대한 약속이다. 옛 DB 파일이 섞인 혼합 root에서는 읽기 전용 경로가 거부 없이 `-wal`과 `-shm`을 만들 수 있다. 대상은 `packs backfill-pack-id`와 `packs source-fts-orphans`의 dry-run, 그리고 `mode=ro`로 여는 스크립트다. 그 보호는 이 단위의 범위 밖이다(같은 시험 파일의 `test_t11_e10_mixed_directory_with_wal_graph_db_gets_no_sidecars`는 표식 검사 경로 하나가 곁파일을 만들지 않음만 고정한다. 나머지 읽기 전용 경로의 곁파일 생성은 시험으로 고정되지 않았다). 운영 런북(8.6)은 옛 데이터 디렉터리를 root 밖의 `.pre671` 이름 디렉터리로 두고 root에는 세 항목만 옮기므로 운영 root에는 옛 DB 파일이 없다. 이 상태는 재인입 서비스가 옛 `graph.db`에 직접 연결하지 않을 때만 유지되며 그 대응은 별도 변경이다.
+7. 인가된 온전한 단일 root는 `SINGLE_SQLITE_FILE` 없이도 열린다(#973). 아래 거부는 그 밖의 단일 root에 남는다. 대장이 `authorized`가 아니거나, 옛 DB 파일이 섞였거나, `single.db`가 없는 root다. 그런 root(`ledger.json`이나 `single.db`가 있는 디렉터리)를 `SINGLE_SQLITE_FILE` 없이 `LOCAL_DATA_DIR`로 받은 프로세스는, root에 파일을 만들거나 DB를 열기 전에 거부된다. 거부 지점은 다섯 파일 factory와 직접 생성자, chroma 분기, bootstrap-on-empty, 백업(데이터 디렉터리와 목적지 둘 다), `migrate_chroma_to_sqlite_vec.py`, `import_obsidian_vault.py`, 그리고 `LOCAL_DATA_DIR`을 필수 인자나 기본값으로 받아 root 아래에 쓰거나 `write.lock`을 잡는 스크립트 셋(`repair_store_mismatch_499.py`, `cleanup_openclaw_heartbeat_493.py`, `backfill_space.py`)과 CLI 명령 둘(`packs backfill-pack-id`, `packs source-fts-orphans`. #686부터 dry-run도 거부한다), `crabharness`의 승격 적용(`apply_promotion_package`)이다. `crabharness` 적용은 `SINGLE_SQLITE_FILE`이 없을 때만 이 거부를 지난다. 단일 모드에서는 root의 `write.lock`이 정상 구성원이다. `hold_single_file`이 `write.lock` 앞에서 결속을 판정한다. 두 CLI 명령도 같은 순서로 결속을 판정하고 단일 파일을 읽고 쓴다(#686). root에 남은 옛 `graph.db`와 `doc_store.db`는 읽지 않는다. query, ingest, serve stdio는 단일 모드에서 인증을 단일 DB로 통과한다. `crabharness` CLI의 `promotion-apply`는 `SINGLE_SQLITE_FILE`이 없는 단일 root에서 인증 단계(`require_local_principal`)가 먼저 `No local user is bootstrapped` 오류로 끝나고 root는 바뀌지 않는다. 쓰기 거부는 라이브러리 호출자(`apply_promotion_package`)를 막는다. 거부된 경우 root는 바뀌지 않는다. 출력 경로를 명시해야 쓰는 스크립트와 읽기 전용 스크립트는 root 아래에 쓰지 않으므로 이 거부와 무관하다(인자 처리는 각 스크립트가 정하고 `tests/test_five_file_single_root_guard.py`가 거부 지점을 고정한다). 그래서 롤백은 root를 치운 뒤에 환경 설정을 고친다(7.4). 팩토리와 생성자 경로의 검사는 열려는 DB 파일의 바로 위 디렉터리만 본다. 벡터 팩토리는 데이터 폴더도 본다(#973). 다섯 파일 모드의 백업은 목적지 디렉터리만 보고, 단일 모드의 백업은 목적지의 모든 상위 디렉터리까지 본다. 거부 사유는 `single SQLite root requires SINGLE_SQLITE_FILE`이다(`tests/test_five_file_single_root_guard.py`). 이 거부와 root 불변은 옛 DB 파일(`graph.db`, `doc_store.db` 등)이 없는 root에 대한 약속이다. 옛 DB 파일이 섞인 혼합 root에서는 읽기 전용 경로가 거부 없이 `-wal`과 `-shm`을 만들 수 있다. 대상은 `mode=ro`로 여는 스크립트다. 그 보호는 이 단위의 범위 밖이다(같은 시험 파일의 `test_t11_e10_mixed_directory_with_wal_graph_db_gets_no_sidecars`는 표식 검사 경로 하나가 곁파일을 만들지 않음만 고정한다. 나머지 읽기 전용 경로의 곁파일 생성은 시험으로 고정되지 않았다). 운영 런북(8.6)은 옛 데이터 디렉터리를 root 밖의 `.pre671` 이름 디렉터리로 두고 root에는 세 항목만 옮기므로 운영 root에는 옛 DB 파일이 없다. 이 상태는 재인입 서비스가 옛 `graph.db`에 직접 연결하지 않을 때만 유지되며 그 대응은 별도 변경이다.
 
 ### 7.3 지원하지 않는 기능
 
-- 단일 모드의 사용자 생성: `opencrab init`은 `.env`를 만들기 전에 거부한다. bootstrap-on-empty는 읽기 전용이라 사용자를 만들지 않는다. 단일 root의 사용자와 토큰은 병합 입력에서 온다. 인증 세 경로(stdio와 CLI의 `require_local_principal`, `maybe_bootstrap_on_empty`, HTTP 토큰 조회)는 단일 DB를 읽는다. 열기 실패는 HTTP에서 503과 `Retry-After`다(`tests/test_single_mode_auth_lock_order.py`의 T12-N2, N3, N4, E3, E8).
+- 이미 있는 단일 root의 첫 로컬 사용자 만들기: `SINGLE_SQLITE_FILE`을 적었으면 `opencrab init`은 `.env`를 만들기 전에 거부하고, bootstrap-on-empty는 그 root를 읽기만 한다. 전환한 root의 로컬 사용자는 병합 입력에서 온다. 새 설치의 root는 `opencrab init`이나 bootstrap-on-empty가 사용자와 함께 만든다(#973). 인증 세 경로(stdio와 CLI의 `require_local_principal`, `maybe_bootstrap_on_empty`, HTTP 토큰 조회)는 단일 DB를 읽는다. 열기 실패는 HTTP에서 503과 `Retry-After`다(`tests/test_single_mode_auth_lock_order.py`의 T12-N2, N3, N4, E3, E8).
 - backfill과 `backup_data_dir`의 직접 호출: 단일 모드를 거부한다(T-E8 a와 b, 후속 `followup_671_backup_backfill_single`). `backfill_space`, `migrate_to_local`, `reconcile_doc_graph_nodes`가 단일 모드에서 조용히 백업을 얻지 않게 하려는 거부다. 단일 모드 백업은 CLI `python -m opencrab.stores.backup --to <목적지>`가 `backup_single_root`로 만든다. 세트에는 `single.db`, `billing.db`, `MANIFEST.json`만 들어가고 `--exclude`는 거부된다. 검증한 원자 완료 이력은 백업에 포함한다. 미해결 예약, 비원자 완료 이력과 외부 저널 파일은 계속 거부한다.
-- 관리 CLI: `packs backfill-pack-id --apply`와 `packs source-fts-orphans --apply`는 단일 모드에서 명시 문구로 거부한다(T-E8 c와 d, T12-E5). user와 token 관리 명령은 단일 모드를 모른다(후속 `followup_671_admin_cli_single`).
+- 관리 CLI(지원함): `packs backfill-pack-id`, `packs source-fts-orphans`와 user, token 관리 명령은 단일 파일을 읽고 쓴다(#686). 단일 root에 사용자를 더하는 명령은 `opencrab user add`다. 시험은 `tests/test_issue686_single_cli_writes.py`다.
 - fork는 단일 모드에서 동작한다(#844). 사전 검사는 원본을 읽기 스냅숏 하나에서 읽고, 쓰기는 예약한 대상 팩의 세대를 고정한다. 판본 팩은 현재 판본을 복사한다(#808 계약 11.3절). 증분 노드 정리와 마감은 지원 스키마에서 공개 삭제 메서드를 독립 쓰기 단위로 실행한다(#719). 각 단위는 실제 연결의 구성, 호출 시작 세대 및 요청 팩을 검증하고 재인가한다. 운영자 `delete_pack`은 지원 구성에서 콘텐츠와 등록부 및 세대를 한 트랜잭션으로 회수한다. 외부 저널은 만들지 않고 완료 증거를 DB 작업표에 남긴다. `resume=True`는 새 삭제를 시작하지 않는다. 기존 외부 저널과 같은 세대의 삭제 이력은 무변경 거부한다. 과거 등록부의 귀속을 추정해 회수하지 않는다.
+- 원문 벡터 복구(`scripts/recover_source_vectors.py`)와 예시 자료(`scripts/seed_ontology.py`)는 단일 파일을 읽고 쓴다(#687, #1018). 복구 도구는 원문마다 한 번 커밋한다. 쓴 벡터의 확인이 실패하면 그 원문만 되돌아가고, 같은 적용 명령으로 다시 시도한다. 커밋 직후 기록 전에 끊기면, 벡터가 달라진 원문은 "dry-run 뒤에 바뀌었다"로 거부된다. 그때는 새 실행 폴더로 dry-run부터 다시 한다. dry-run 뒤에 같은 id로 다시 만든 팩에는 적용하지 않는다. 백업 폴더는 root 밖에 미리 만들어 둔다. 예시 자료 스크립트는 하나라도 저장하지 못하면 종료 코드 3으로 끝난다. 저장소를 하나도 열지 못했거나 쓸 팩을 정하지 못해 시작하지 못하면 1이다. 시험은 `tests/test_issue687_single_scripts.py`다.
 
 증분 진입은 삭제 저널, 그래프 가드, BM25, 원본 FTS, 벡터 가용성과 공유할 수 없는 metadata 훅을 확인한다. 두 직접 청크 진입은 원본과 무결성, FTS 및 벡터 구성을 요구한다. 미사용 노드 등록부, 노드 문서, 감사 표와 노드 BM25는 요구하지 않는다. 노드 로더의 빌더는 임베딩 뒤 실제 쓰기 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 독립 빌더와 원본 writer의 기대 세대 인자는 이 로더 검사를 켜지 않는다.
 
@@ -217,10 +219,10 @@ python -m opencrab.stores.single_restore <세트 디렉터리>            # dry-
 python -m opencrab.stores.single_restore <세트 디렉터리> --apply    # root의 두 파일을 세트로 되돌린다
 ```
 
-- 종료 코드: 0은 전부 통과다. 1은 보존 링크를 거는 단계 앞의 거부다(설정 읽기, 사전 점검, 수명 잠금, `write.lock`, 임시 복사). root의 두 파일은 그대로다. 임시 복사가 실패한 뒤 임시 이름 정리까지 실패한 드문 경우에만 `.restore-tmp-*` 이름이 남는다(#692). 2는 root가 바뀌었을 수 있는 오류다. 교체 중 오류, 교체 뒤 점검(무결성과 행 수) 불일치, `write.lock` 구간의 예외, 교체 뒤 결속 검증 실패, 예상하지 못한 실패가 여기에 든다. 사람이 보존 이름과 임시 이름을 보고 판단한다. 3은 이전 적용이 남긴 `.restore-tmp-*`나 `.restore-saved-*` 이름을 root에서 발견한 거부이고 root는 그대로다.
+- 종료 코드: 0은 전부 통과다. 1은 보존 링크를 거는 단계 앞의 거부다(인자 오류, 설정 읽기, 사전 점검, 수명 잠금, `write.lock`, 임시 복사). root의 두 파일은 그대로다. 2는 root가 바뀌었을 수 있는 오류다. 교체 중 오류, 교체 뒤 점검(무결성과 행 수) 불일치, `write.lock` 구간의 예외, 교체 뒤 결속 검증 실패, 예상하지 못한 실패가 여기에 든다. 사람이 보존 이름과 임시 이름을 보고 판단한다. 3은 이전 적용이 남긴 `.restore-tmp-*`나 `.restore-saved-*` 이름을 root에서 발견한 거부이거나, 이번 적용이 거부하면서 임시 사본을 지우지 못한 경우다(#692). root의 두 파일은 그대로다.
 - root의 `single.db.<표 이름>.anncache`는 벡터 검색용 유도 파일이다(#956). 복원 명령은 건드리지 않는다. 되돌린 DB를 처음 여는 프로세스가 맞지 않는 파일을 지운다.
 - 되돌리기 전에 옛 `single.db`, `billing.db`와 곁파일(`-wal`, `-shm`, `-journal`)을 지우지 않고 `<이름>.restore-saved-<적용 id>`로 남긴다. 임시 복사본은 `<이름>.restore-tmp-<적용 id>`다. 보존 이름이나 임시 이름이 하나라도 root에 있으면 재복원은 rc 3으로 거부한다. 그 이름을 확인해 치우거나 옮긴 뒤 다시 실행한다.
-- 임시 복사 뒤, 보존 링크를 걸기 전에 판본 표가 있는 사본은 판본 기록선의 `epoch`를 새 값으로 바꾸고 WAL을 반영하고 fsync한다(S2b, `docs/issue-811-time-migration.md` 8.1절, #845). 이 단계가 실패하면 임시 사본을 지우고 rc 1로 끝나며 root는 그대로다. 판본 표가 없는 사본은 이 단계를 건너뛴다.
+- 임시 복사 뒤, 보존 링크를 걸기 전에 판본 표가 있는 사본은 판본 기록선의 `epoch`를 새 값으로 바꾸고 WAL을 반영하고 fsync한다(S2b, `docs/issue-811-time-migration.md` 8.1절, #845). 이 단계가 실패하면 임시 사본을 지우고 rc 1로 끝나며 root는 그대로다. 지우지 못하면 rc 3이다. 판본 표가 없는 사본은 이 단계를 건너뛴다.
 - 교체 순서는 `single.db` 보존 링크를 가장 먼저 걸고 `single.db` rename을 가장 나중에 한다. 그 사이 중단되면 live `single.db`의 링크 수가 2라 factory 경유 열기가 `file must be regular and have one link`로 거부된다. 이 거부는 의도한 닫힌 실패다.
 - 세트의 `single.db`에 7.1절의 원본 표가 없으면 사전 점검에서 거부한다(rc 1, #954). 지금 root의 `single.db`는 이 점검에서 열지 않으므로, 원본 표를 잃은 root도 온전한 세트로 되돌릴 수 있다.
 - 점검(`integrity_check`와 표별 행 수)은 독점 수명 잠금 아래에서 하고 결속 검증은 잠금을 푼 뒤에 한다. 계획 문서의 `quick_check` 순서와 다르다.
@@ -329,7 +331,7 @@ factory를 거치지 않고 `single.db`를 여는 경로가 있다(`opencrab/sto
 - P2 같은 파일시스템 확인과 이동 방법. 이동 직전에 옛 디렉터리와 root의 장치 번호를 `stat -c %d`로 비교한다. 같으면 `mv -T`로 옮긴다. 같은 장치의 `mv`는 rename 하나이므로 원자적이다. 다르면 중단한다. 다른 장치의 `mv`는 복사 뒤 삭제로 바뀌어 원자성과 정지 시간 계산이 깨진다. 이동 대상 이름이 root에 이미 있으면 `ls -d`로 확인해 덮어쓰지 않고 중단한다. `mv -T`는 같은 이름의 빈 디렉터리 위로 조용히 덮어쓰므로 이 확인이 필요하다.
 - P3 이동 전 서비스 정지 확인. 재인입 서비스와 타이머가 inactive인지 `systemctl --user is-active`로 확인한다. 활성이면 이동하지 않는다. 한 항목씩 옮기고 항목마다 이동 뒤 목록을 기록한다.
 - P4 이동 전후 기록. 이동 전에 각 이동 항목의 파일 목록(상대 경로와 크기)과 `packs/` 파일의 sha256 목록을 남긴다. 이동 뒤 같은 명령을 root에서 돌려 두 기록이 같음을 확인한다. rename은 내용을 바꾸지 않으므로 어긋나면 다른 프로세스가 건드린 것이고 중단한다.
-- P5 읽기 검증. 루프백 임시 인스턴스에서 `content_pack_list`와 `packs list`가 이동 전 `packs/` manifest의 팩 목록을 포함하는지 본다. 기준은 SQL `packs` 행이 있고 읽기 범위 안인 manifest 팩이다. 기준 집합의 누락이 0인지를 보고 건수를 기준으로 삼지 않는다. `content_pack_list`의 query로 manifest 키워드에만 있는 단어를 검색해 그 팩이 돌아오는지도 본다.
+- P5 읽기 검증. 루프백 임시 인스턴스에서 `content_pack_list`와 `packs list`가 이동 전 `packs/` manifest의 팩 목록을 포함하는지 본다. `packs list`는 manifest가 없는 팩도 보이므로(#1057) 그 팩의 `path` 칸이 채워졌는지 본다. 기준은 SQL `packs` 행이 있고 읽기 범위 안인 manifest 팩이다. 기준 집합의 누락이 0인지를 보고 건수를 기준으로 삼지 않는다. `content_pack_list`의 query로 manifest 키워드에만 있는 단어를 검색해 그 팩이 돌아오는지도 본다.
 - P6 서비스 시작 전 디렉터리 확인. 재인입 단위의 표준 출력 경로의 부모(`root/<CONV>/automation`)가 있는지 확인한다. 없으면 단위가 시작하지 못할 수 있다. 시작 명령 앞에서 늘 확인한다.
 - P7 롤백 순서. 서비스 정지 상태를 확인한다. 세 항목을 root에서 옛 디렉터리로 되돌린다(P2와 같은 확인). 디렉터리 이름을 맞바꾼다. `<root>.intent.json`과 `<root>.lifetime.lock`을 같은 접미사의 보존 이름으로 옮긴다. 모든 rename은 대상 이름이 이미 있으면 중단한다. root 잠금 파일(`<root>.lifetime.lock`)이 없으면 중단한다. 설정 출처에서 `SINGLE_SQLITE_FILE` 줄을 지우고 서비스 프로세스 환경에 그 값이 없음을 확인한다. 롤백 접미사는 `.saved-<UTC 시각>` 하나이며 root, intent, 잠금 파일 셋과 쓰기 개방 뒤에 옮기는 `<CONV>/automation`에 같은 값을 쓴다. 쓰기 개방 직전에 7.4의 롤백 지점 세트를 만들 때 같은 시점에 `<CONV>/automation`(`cursor_state.json`이 그 안에 있다)의 사본을 root 밖에 떠 둔다. 쓰기 개방 뒤 다섯 파일로 돌아갈 때는 위 순서에 더해 옛 디렉터리로 되돌린 `<CONV>/automation`을 그 사본으로 바꾼다. 이 단계를 빼면 커서가 앞서 있어 재인입이 롤백 지점 뒤의 메시지를 건너뛴다. 쓰기 개방 뒤의 MCP 쓰기는 다섯 파일에 없으므로 사라진다. 단일 모드에 남아 롤백 지점으로 되돌릴 때는 7.4의 복원 명령을 쓰고 같은 사본을 함께 되돌린다. 사본으로 바꿀 때는 먼저 지금의 `<CONV>/automation`을 같은 롤백 접미사의 보존 이름으로 옮기고 그다음 사본을 그 자리로 옮긴다. 이 두 이동도 P2와 같은 확인을 하고 대상 이름이 이미 있으면 중단한다. 다섯 파일로 돌아갈 때는 이 교체를 디렉터리 이름을 맞바꾸기 전에 한다. 사본은 root와 같은 파일시스템에 둔다. 지금의 `<CONV>/automation`이 옮겨 가는 보존 이름은 root 밖 `<root 부모>/automation.saved-<UTC 시각>`이고 시각은 롤백 접미사와 같은 값이다. 항목 이동(P1의 항목 이동 단계) 전에 롤백하면 세 항목을 옛 디렉터리로 되돌리는 단계를 건너뛴다. 이동을 시작했으면 root에 있는 이동 항목만 되돌린다. root가 없거나 8.4 복구로 보존 이름으로 옮겨졌으면 root 쪽 이름 바꾸기를 건너뛰고 `.pre671` 디렉터리만 기본 경로로 옮긴다. 재실행하지 않고 다섯 파일로 돌아가기로 정하면 8.4의 1~4단계로 남은 산출물을 보존 이름으로 옮긴 뒤 이 순서를 한다. 게시를 시작하지 않아 잠금 파일이 없으면 위의 '잠금 파일이 없으면 중단'을 적용하지 않는다.
 - P8 외부 경로 확인. `grep -rn 'data/localcrab' <외부 스크립트 디렉터리>`를 다시 실행해 이동 항목 셋 밖의 기본 경로를 고정 문자열로 쓰는 외부 스크립트가 있는지 확인한다. 새로 나온 경로가 있으면 이동 대상에 넣을지 정한 뒤에 이동한다.
@@ -362,7 +364,7 @@ factory를 거치지 않고 `single.db`를 여는 경로가 있다(`opencrab/sto
 
 ### 8.9 일반화 실행표
 
-이 표는 한 운영 환경에서 다섯 파일 데이터 디렉터리를 단일 root로 바꾸는 순서를 변수로 적는다. 8.1~8.7이 동작과 복구의 정본이고 이 표는 그 순서를 한 줄에 단순 명령 하나로 이어 붙인다. 표의 명령은 합성 데이터 디렉터리 하나로 끝까지 돌려 확인했다. 확인 방법은 이 절 끝에 있다. 한 줄에 단순 명령 하나만 실행하고, 반복문, 파이프, `&&`는 쓰지 않는다. 합격 기준을 어기면 같은 단계에서 멈추고 아래 갈래를 따른다.
+같은 폴더에서 명령 하나로 바꾸는 방법은 [이관 문서 25절](./migrations.md#25-있는-폴더를-그-자리에서-단일-파일로)에 있다(#973). 이 표는 한 운영 환경에서 다섯 파일 데이터 디렉터리를 단일 root로 바꾸는 순서를 변수로 적는다. 8.1~8.7이 동작과 복구의 정본이고 이 표는 그 순서를 한 줄에 단순 명령 하나로 이어 붙인다. 표의 명령은 합성 데이터 디렉터리 하나로 끝까지 돌려 확인했다. 확인 방법은 이 절 끝에 있다. 한 줄에 단순 명령 하나만 실행하고, 반복문, 파이프, `&&`는 쓰지 않는다. 합격 기준을 어기면 같은 단계에서 멈추고 아래 갈래를 따른다.
 
 #### 변수
 
@@ -412,10 +414,9 @@ mkdir -p <RUN>
 git -C <REPO> fetch origin
 git -C <REPO> show <대상 커밋>:scripts/check_read_endpoints.py > <RUN>/check_read_endpoints.py
 <PY> <RUN>/check_read_endpoints.py <GW_PORT_운영> mcp --token-env <토큰 변수> --save-expected <기준 팩 목록 파일>
-grep -c . <기준 팩 목록 파일>
 ```
 
-- 합격: `RESULT: PASS`와 rc 0이다. 저장된 파일이 비어 있지 않다(`grep -c .`가 1 이상. 빈 목록은 줄바꿈 한 줄로 저장되므로 `wc -l`은 쓰지 않는다). 파일이 이미 있으면 도구가 거부한다. 이 파일은 팩 id 목록이므로 저장소에 올리지 않는다.
+- 합격: `RESULT: PASS`와 rc 0이다. 팩 목록이 비었으면 도구가 파일을 만들지 않고 rc 2로 끝난다. 파일이 이미 있어도 거부한다. 이 파일은 팩 id 목록이므로 저장소에 올리지 않는다.
 
 ```bash
 mkdir -p <RUN>
@@ -637,7 +638,7 @@ systemctl --user stop <TMP_GW>
 REST 앱 형태는 같은 환경으로 아래처럼 띄운다. `python -m apps.api.main`은 모든 인터페이스(0.0.0.0)에 바인드하므로 쓰지 않는다. `WorkingDirectory`는 운영 REST 단위의 값(저장소 디렉터리)과 같게 둔다.
 
 ```bash
-systemd-run --user --unit=<TMP_API> --collect -p EnvironmentFile=<ENVFILE> -p Environment=STORAGE_MODE=local -p Environment=PATH=<운영 단위와 같은 PATH> -p WorkingDirectory=<REPO> <PY> -m uvicorn apps.api.main:app --host 127.0.0.1 --port <API_PORT>
+systemd-run --user --unit=<TMP_API> --collect -p EnvironmentFile=<ENVFILE> -p Environment=STORAGE_MODE=local -p Environment=PATH=<운영 단위와 같은 PATH> -p WorkingDirectory=<REPO> <PY> -m uvicorn apps.api.main:app --host 127.0.0.1 --port <API_PORT> --ws none
 <PY> <REPO>/scripts/check_read_endpoints.py <API_PORT> api --token-env <토큰 변수> --expected <기준 팩 목록 파일>
 systemctl --user stop <TMP_API>
 ```
@@ -648,7 +649,7 @@ systemctl --user stop <TMP_API>
 - `systemd-run` 직후에는 서버가 포트를 열 때까지 몇 초 걸린다. 검사가 연결 거부로 끝나면 `ss -ltn`으로 포트가 열렸는지 보고 같은 검사를 다시 돌린다.
 - 기준 팩 목록 파일은 전환 전 운영 인스턴스에 같은 도구를 `--save-expected <기준 팩 목록 파일>`로 돌려 만든다(0단계에서 서비스가 도는 동안 한 읽기 질의). 이 파일은 팩 id 목록이므로 저장소에 올리지 않는다.
 - 토큰은 환경변수로 넘기고 명령줄에 쓰지 않는다(`--client-config <클라이언트 설정 파일> --server <서버 이름>`도 쓸 수 있다).
-- P5가 요구하는 나머지 두 검사는 사람이 한다. `opencrab packs list`(환경은 같은 `<ENVFILE>`)가 `<ROOT>/packs/`의 manifest 팩을 모두 보이는지 보고, `content_pack_list`의 query로 manifest 키워드에만 있는 단어를 검색해 그 팩이 돌아오는지 본다. 운영에 manifest 팩이 있을 때만 해당한다.
+- P5가 요구하는 나머지 두 검사는 사람이 한다. `opencrab packs list`(환경은 같은 `<ENVFILE>`)가 `<ROOT>/packs/`의 manifest 팩을 모두 `path` 칸을 채워 보이는지 보고(manifest가 없는 팩은 빈칸이다), `content_pack_list`의 query로 manifest 키워드에만 있는 단어를 검색해 그 팩이 돌아오는지 본다. 운영에 manifest 팩이 있을 때만 해당한다.
 - 도구가 보내는 질의에 `ontology_query`와 `POST /api/query`가 있다. 이 둘은 팩 데이터를 바꾸지 않지만 billing 행과 질의 이벤트를 쓴다. 7단계의 롤백 지점 백업이 그 행을 포함하도록 6단계 임시 인스턴스를 먼저 멈춘다.
 
 ```bash

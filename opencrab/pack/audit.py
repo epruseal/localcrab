@@ -6,9 +6,10 @@ factory는 표와 색인을 만들 수 있기 때문이다. ``write.lock``을 �
 그래서 진단하는 동안 어느 파일이든 바뀌면 판정하지 않고 거부한다.
 
 노드 id를 흘려 읽고 묶음마다 저장소별 행을 모아 ``judge`` 하나로 판정한다. 본 id를 기억하지 않으므로
-메모리는 묶음, 벡터 청크와 팩의 수를 따른다. 팩 하나의 진단은 그 팩의 행만 읽는다. 팩 하나와 전체가 같은 판정 함수를 쓰므로 전체 진단의 팩별 결과와 팩 하나의 결과가 같다.
+메모리는 묶음, 벡터 청크와 팩의 수를 따른다. 관계의 요구(#1093)만 요구에 맞는 엣지가 있는 노드마다 수 하나를
+쥔다. 팩 하나의 진단은 그 팩의 행만 읽는다. 팩 하나와 전체가 같은 판정 함수를 쓰므로 전체 진단의 팩별 결과와 팩 하나의 결과가 같다.
 
-출력에는 건수와 id만 싣는다. 본문과 속성 값은 싣지 않는다. 검사 표와 사용법은
+출력에는 건수와 id, 엣지의 관계 이름만 싣는다. 본문과 속성 값은 싣지 않는다. 검사 표와 사용법은
 ``docs/pack-contract-layer.md``의 "팩 정합성 진단" 절에 있다.
 """
 
@@ -27,8 +28,19 @@ from itertools import chain, islice
 from pathlib import Path
 from typing import Any
 
+from opencrab.common.provenance import Coverage
+from opencrab.grammar import causal
+from opencrab.grammar.manifest import NODE_TYPE_SPACE, node_space
+from opencrab.grammar.validator import validate_edge
+from opencrab.ontology.bm25 import _node_text
+from opencrab.ontology.claim_status import CLAIM, PROMOTED
+from opencrab.pack import delete_rows
+from opencrab.pack.fork_remap import ids_before_forks
+from opencrab.pack.gates.relations import RequirementCount
 from opencrab.pack.load import _json_string_present
 from opencrab.pack.ownership import anchor_node_id
+from opencrab.schemas.loader import installed_types
+from opencrab.stores._graph_common import _valid_space, decode_properties
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.versions import admin
 from opencrab.versions.admin import RC_UNSUPPORTED, AdminError
@@ -48,6 +60,11 @@ CHECKS: dict[str, str] = {
     "edge_endpoint_missing": FAIL,
     "edge_endpoint_type_differs": FAIL,
     "edge_endpoint_owner_differs": WARN,
+    "edge_not_in_grammar": WARN,
+    "relation_requirement": WARN,
+    "claim_promoted_without_evidence": WARN,
+    "causal_basis_missing": WARN,
+    "causal_evidence_missing": WARN,
     "graph_missing": FAIL,
     "document_missing": FAIL,
     "document_type_differs": FAIL,
@@ -58,10 +75,11 @@ CHECKS: dict[str, str] = {
     "registry_type_differs": WARN,
     "vector_owner_differs": FAIL,
     "vector_orphan": FAIL,
+    "vector_text_differs": FAIL,
     "rows_without_pack": WARN,
     "json_not_standard": FAIL,
 }
-_VECTOR_CHECKS = ("vector_owner_differs", "vector_orphan")
+_VECTOR_CHECKS = ("vector_owner_differs", "vector_orphan", "vector_text_differs")
 # 이 명령이 보지 않는 것. pass를 "모두 맞다"로 읽지 않게 결과에 싣는다.
 _NEVER_CHECKED = (
     {"name": "source_coverage", "reason": "no_manifest"},
@@ -93,6 +111,7 @@ class NodeState:
     has_vector: bool = False
     vector: Owner = None  # 파티션
     vector_meta: Owner = None  # 메타데이터의 pack_id. 파티션과 다른 벡터는 팩으로 한정한 검색에 나오지 않는다.
+    vector_text_differs: bool = False  # 벡터의 글이 그 id의 원문이나 노드의 글이 아니다(#1165).
     has_source: bool = False
     source: Owner = None
     title_anchor: bool = False  # 제목 백필이 만든 앵커. 문서와 등록부 행을 만들지 않는다.
@@ -102,9 +121,29 @@ class NodeState:
         return self.graph is None and not self.docs and self.has_source
 
 
+def text_differs(node_id: str, vector: str, source: str | None) -> bool:
+    """벡터의 글이 그 id의 원문의 글이, 원문이 없으면 노드의 글이 아닌가(#1165).
+
+    노드의 글은 id로 시작한다(``bm25._node_text``). 그래서 노드의 속성을 읽지 않고 정한다. fork가 복사한 벡터의
+    글에는 원본의 id가 있다.
+    """
+    if source is not None:
+        return vector != source
+    heads = [_node_text({"node_id": known}) for known in ids_before_forks(node_id)]
+    return not any(vector == head or vector.startswith(head + " ") for head in heads)
+
+
+def other_text(node_id: str, state: NodeState, vector: str, source: str | None) -> bool:
+    """벡터에 다른 쪽의 글이 있는가. 칸의 주인과 벡터의 소유 팩이 다르면 다른 검사가 센다."""
+    owner = state.source if state.has_source else state.graph[0] if state.graph else None
+    return owner is not None and owner == state.vector and text_differs(node_id, vector, source)
+
+
 def judge(state: NodeState) -> dict[str, set[Owner]]:
     """어긋난 검사 이름마다 그 어긋남에 걸친 소유 팩을 돌려준다. 맞으면 빈 dict다."""
     found: dict[str, set[Owner]] = defaultdict(set)
+    if state.vector_text_differs:
+        found["vector_text_differs"].add(state.vector)
     if state.graph is None:
         owners = {owner for owner, _, _ in state.docs}
         if state.docs:
@@ -207,6 +246,8 @@ class _Table:
             "SELECT name, sql FROM main.sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
             (name,)) if "".join(sql.lower().split()).replace('"', "").endswith(want)), None)
         self.pack = plain if self.index else SQLITE.json_get_safe(json_column, "pack_id")
+        # 읽기는 속성의 공간이 글이면 열보다 먼저 쓴다(_merge_space).
+        self.given_space = SQLITE.json_field(json_column, "'$.space'", safe=True).text
         self.valid = f"json_valid({json_column})" if json_values else "1"
         self.absent = f"({self.pack} IS NULL OR {self.pack} = '' OR {self.pack} = 0)"
         # _owner가 팩 이름으로 읽지 않는 값. 숫자는 문자열보다 앞에 놓인다.
@@ -220,6 +261,14 @@ class _Table:
             hint = f' INDEXED BY "{self.index}"' if self.index else ""
             return self.conn.execute(f"SELECT {columns} FROM {self.name}{hint}")
         return self.conn.execute(f"SELECT {columns} FROM {self.name} WHERE {self.pack} = ?", (pack,))
+
+    def of_types(self, node_types: list[str], pack: str | None) -> Iterator[tuple]:
+        """유형이 ``node_types``에 드는 노드의 (id, 유형, 저장된 ``pack_id``)."""
+        hint = f' INDEXED BY "{self.index}"' if pack is not None and self.index else ""
+        scope = f" AND {self.pack} = ?" if pack is not None else ""
+        return self.conn.execute(
+            f"SELECT node_id, node_type, {self.pack} FROM {self.name}{hint} WHERE {_in('node_type')}{scope}",
+            (json.dumps(node_types), *([] if pack is None else [pack])))
 
     def foreign(self, columns: str, key: str, ids: str, pack: str) -> Iterator[tuple]:
         """``key`` 열이 ``ids``에 드는 행 가운데 소유 팩이 ``pack``이 아닌 것."""
@@ -242,12 +291,14 @@ class _Vectors:
     번호다. 지운 행의 번호도 남을 수 있으므로 행 표의 ``chunk_id``가 같은 것만 읽는다.
     """
 
-    def __init__(self, conn: sqlite3.Connection, table: str, partition: str, metadata: str) -> None:
+    def __init__(self, conn: sqlite3.Connection, table: str, partition: str, metadata: str,
+                 document: str | None) -> None:
         self.conn = conn
         quoted = table.replace('"', '""')
         self.chunks, self.rowids = f'"{quoted}_chunks"', f'"{quoted}_rowids"'
         self.auxiliary, self.meta_owner = f'"{quoted}_auxiliary"', SQLITE.json_get_safe(f"a.{metadata}", "pack_id")
         self.partition = partition
+        self.has_text, self.text = document is not None, f"a.{document}" if document else "NULL"
         self.owners = {chunk: _owner(owner) for chunk, owner in conn.execute(
             f"SELECT chunk_id, {partition} FROM {self.chunks}")}
 
@@ -264,20 +315,17 @@ class _Vectors:
                         (json.dumps(batch), chunk)):
                     yield node_id, pack
 
-    def lookup(self, ids: str) -> Iterator[tuple[str, Owner, Owner]]:
-        """id마다 파티션의 소유 팩과 메타데이터의 소유 팩."""
-        for node_id, chunk, raw in self.conn.execute(
-                f"SELECT r.id, r.chunk_id, {self.meta_owner} FROM {self.rowids} r "
+    def lookup(self, ids: str) -> Iterator[tuple[str, Owner, Owner, str]]:
+        """id마다 파티션의 소유 팩, 메타데이터의 소유 팩과 벡터의 글."""
+        for node_id, chunk, raw, text in self.conn.execute(
+                f"SELECT r.id, r.chunk_id, {self.meta_owner}, {self.text} FROM {self.rowids} r "
                 f"LEFT JOIN {self.auxiliary} a ON a.rowid = r.rowid WHERE {_in('r.id')}", (ids,)):
-            yield node_id, self.owners.get(chunk), _owner(raw)
+            yield node_id, self.owners.get(chunk), _owner(raw), text or ""
 
 
 def _spaces(conn: sqlite3.Connection, table: str) -> str:
     """``(space, node_id)`` 키의 표에 있는 공간 목록(JSON 배열). 키 색인을 건너뛰며 읽는다."""
-    return json.dumps([row[0] for row in conn.execute(
-        f"WITH RECURSIVE s(x) AS (SELECT min(space) FROM {table} UNION ALL "
-        f"SELECT (SELECT min(space) FROM {table} WHERE space > s.x) FROM s WHERE s.x IS NOT NULL) "
-        "SELECT x FROM s WHERE x IS NOT NULL")])
+    return json.dumps(delete_rows.distinct(conn, table, "space"))
 
 
 class _Store:
@@ -318,11 +366,22 @@ class _Store:
         if pack in self.packs and table.index:
             stream = chain(stream, table.conn.execute(
                 f"SELECT source_id, {self._source_tag}, {table.valid}, {table.pack} FROM doc_sources "
-                f"WHERE {table.absent}"))
+                f"WHERE {table.absent} AND {SQLITE.json_get('metadata', 'source')} = ?", (pack,)))
         for source_id, tag, valid, raw in stream:
             owner = self._source_owner(raw, tag)
             if pack is None or owner == pack:
                 yield source_id, valid, owner
+
+    def origins(self, pack: str | None) -> Iterator[tuple[str, Iterator[tuple[str, Any, Owner]]]]:
+        """출처를 적는 행의 갈래마다 (id, JSON 본문, 소유 팩)."""
+        nodes = self.nodes.rows(f"node_id, properties, node_type, space_id, {self.nodes.given_space}", pack)
+        yield "evidence_nodes", (
+            (node_id, raw, _owner(owner)) for node_id, raw, node_type, space, given, _valid, owner in nodes
+            if node_space(_valid_space(given) or space, node_type) == "evidence")
+        for batch in _batches(self.source_rows(pack)):
+            owners = {source_id: owner for source_id, _valid, owner in batch}
+            yield "sources", ((row[0], row[1], owners[row[0]]) for row in
+                              self.sources.lookup("metadata", json.dumps(list(owners))))
 
     def _source_owner(self, raw: Any, tag: Any) -> Owner:
         if raw:
@@ -346,12 +405,16 @@ class _Store:
                 f"SELECT node_id, node_type, space FROM ontology_nodes WHERE {_in('node_id')} AND {_in('space')}",
                 (wanted, self.registry_spaces)):
             out[node_id].registry.append((node_type, space))
-        for source_id, tag, raw in self.sources.lookup(self._source_tag, wanted):
+        texts = {}
+        for source_id, tag, text, raw in self.sources.lookup(f"{self._source_tag}, text", wanted):
             out[source_id].has_source, out[source_id].source = True, self._source_owner(raw, tag)
+            texts[source_id] = text
         if self.vectors is not None:
-            for node_id, owner, meta_owner in self.vectors.lookup(wanted):
+            for node_id, owner, meta_owner, text in self.vectors.lookup(wanted):
                 state = out[node_id]
                 state.has_vector, state.vector, state.vector_meta = True, owner, meta_owner
+                if self.vectors.has_text:
+                    state.vector_text_differs = other_text(node_id, state, text, texts.get(node_id))
         bare = [node_id for node_id, state in out.items() if state.graph is not None and not state.docs]
         if bare:
             for (node_id,) in self.nodes.conn.execute(
@@ -375,7 +438,9 @@ class _Audit:
         self.found = _Findings(pack, limit)
         self.rows: dict[str, Counter[Owner]] = defaultdict(Counter)
         self.expected: Counter[str] = Counter()
-        self._endpoints: dict[str, tuple[str, Owner]] = {}
+        self._endpoints: dict[str, tuple[str, Owner, str | None]] = {}
+        self.requirements = RequirementCount(limit)
+        self.basis = causal.BasisCount(limit)
 
     def _in_scope(self, owner: Owner) -> bool:
         return self.pack is None or owner == self.pack
@@ -432,7 +497,10 @@ class _Audit:
 
     def edges(self) -> None:
         """엣지의 끝점을 본다. 팩 하나는 그 팩의 엣지와, 그 팩의 노드에 닿은 다른 팩의 엣지를 본다."""
-        columns, table = "from_id, from_type, to_id, to_type, relation", self.store.edges
+        # 속성은 인과를 뜻하는 관계에서만 읽는다(#1091).
+        names = ", ".join(f"'{name}'" for name in sorted(causal.CAUSAL_NAMES))
+        columns = f"from_id, from_type, to_id, to_type, relation, CASE WHEN relation IN ({names}) THEN properties END"
+        table = self.store.edges
         for batch in _batches(table.rows(columns, self.pack)):
             self._count("graph_edges", batch)
             self._judge_edges(batch)
@@ -449,11 +517,14 @@ class _Audit:
         cache = self._endpoints
         if len(cache) > _ENDPOINT_CACHE:
             cache.clear()
-        missing = {row[i] for row in batch for i in (0, 2)} - cache.keys()
-        cache.update((node_id, (node_type, _owner(raw))) for node_id, node_type, raw
-                     in self.store.nodes.lookup("node_type", json.dumps(sorted(missing))))
-        for from_id, from_type, to_id, to_type, *_, raw in batch:
-            if skip_from_pack and cache.get(from_id, ("", None))[1] == self.pack:
+        bases = [decode_properties(row[5])[0] for row in batch]  # 손상된 행은 빈 속성이고 근거가 없는 것으로 센다
+        named = {node_id for props in bases for node_id in causal.evidence_ids(props)}
+        missing = ({row[i] for row in batch for i in (0, 2)} | named) - cache.keys()
+        cache.update((node_id, (node_type, _owner(raw), node_space(_valid_space(given) or space, node_type)))
+                     for node_id, node_type, space, given, raw
+                     in self.store.nodes.lookup(f"node_type, space_id, {self.store.nodes.given_space}", json.dumps(sorted(missing))))
+        for (from_id, from_type, to_id, to_type, relation, *_, raw), props in zip(batch, bases, strict=True):
+            if skip_from_pack and cache.get(from_id, ("", None, None))[1] == self.pack:
                 continue
             owner = _owner(raw)
             hits: dict[str, tuple[str, set[Owner]]] = {}
@@ -462,14 +533,55 @@ class _Audit:
                 if node is None:
                     hits.setdefault("edge_endpoint_missing", (node_id, {owner}))
                     continue
-                node_type, node_owner = node
+                node_type, node_owner, _space = node
                 if node_type != stored_type:
                     hits.setdefault("edge_endpoint_type_differs", (node_id, {owner}))[1].add(node_owner)
                 # 소유 팩이 없는 옛 노드로 가는 엣지는 저장소가 허용한다. rows_without_pack이 센다.
                 if owner is not None and node_owner not in (None, owner):
                     hits.setdefault("edge_endpoint_owner_differs", (node_id, {owner}))[1].add(node_owner)
+            spaces = [cache[node_id][2] if node_id in cache else None for node_id in (from_id, to_id)]
+            if None not in spaces and not validate_edge(*spaces, relation).valid:
+                hits["edge_not_in_grammar"] = (f"{from_id} -[{relation}]-> {to_id}", {owner})
+            ends = [cache.get(node_id) for node_id in (from_id, to_id)]
+            if all(end is not None and end[1] == owner for end in ends):
+                self.requirements.add_edge(relation, *((node_id, end[0], end[2]) for node_id, end
+                                                       in zip((from_id, to_id), ends, strict=True)))
+            if self._in_scope(owner):  # 개정본에서 나가는 엣지도 센다(#1091)
+                if self.basis.add((from_id, spaces[0]), relation, (to_id, spaces[1]), props):
+                    hits["causal_basis_missing"] = (causal.edge_text(from_id, relation, to_id), {owner})
+                unknown = [node_id for node_id in causal.evidence_ids(props) if cache.get(node_id, ("", None, None))[2] != "evidence"]
+                if unknown and causal.is_causal(spaces[0], relation, spaces[1]):
+                    hits["causal_evidence_missing"] = (unknown[0], {owner})
             for check, (node_id, owners) in hits.items():
                 self.found.add(check, owners, node_id)
+
+    def relations(self) -> None:
+        """유형 스키마의 관계 요구를 채우지 못한 노드. ``edges``가 센 수를 쓰므로 그 뒤에 부른다(#1093)."""
+        types = [name for name in (*NODE_TYPE_SPACE, *installed_types()) if self.requirements.requirements(name)]
+        no_evidence: dict[str, Owner] = {}
+        for node_id, node_type, raw in self.store.nodes.of_types(types, self.pack):
+            if (owner := _owner(raw)) is not None and (unmet := self.requirements.judge(node_id, node_type)):
+                self.found.add("relation_requirement", {owner}, node_id)
+                if node_type == CLAIM and any(rule.asks_evidence for rule in unmet):
+                    no_evidence[node_id] = owner
+        # 상태는 근거가 없는 주장만 읽는다(#1090). 거의 모든 주장에는 근거가 있다.
+        status = SQLITE.json_get_safe("properties", "status")
+        for batch in _batches(no_evidence):
+            for node_id, value, _pack in self.store.nodes.lookup(status, json.dumps(batch)):
+                if value == PROMOTED:
+                    self.found.add("claim_promoted_without_evidence", {no_evidence[node_id]}, node_id)
+
+    def provenance(self) -> dict[Owner, Coverage]:
+        """근거 노드와 원문 행에 출처가 적힌 수를 소유 팩별로 센다(#1092). 판정하지 않는다."""
+        by_owner: dict[Owner, Coverage] = defaultdict(Coverage)
+        for kind, stream in self.store.origins(self.pack):
+            for row_id, raw, owner in stream:
+                try:
+                    values = json.loads(raw)
+                except (TypeError, ValueError, RecursionError):
+                    values = None
+                by_owner[owner].add(kind, values if isinstance(values, dict) else {}, owner, row_id)
+        return by_owner
 
     def packs(self, registered: dict[str, str]) -> None:
         used = {owner for rows in self.rows.values() for owner in rows if owner is not None}
@@ -507,6 +619,8 @@ def _report(audit: _Audit, *, unowned: dict[str, dict[str, int]] | None, skipped
             continue
         count = found.counts[name]
         checks[name] = {"gate": severity if count else PASS, "count": count, "samples": list(found.samples[name])}
+    checks["relation_requirement"]["requirements"] = audit.requirements.report()
+    checks["causal_basis_missing"]["relations"] = audit.basis.report()
     if unowned is not None:
         checks["rows_without_pack"]["tables"] = unowned
     gates = {check["gate"] for check in checks.values()}
@@ -531,7 +645,7 @@ def _report(audit: _Audit, *, unowned: dict[str, dict[str, int]] | None, skipped
 
 
 def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT,
-                vectors_reason: str | None = None) -> dict[str, Any]:
+                vectors_reason: str | None = None, provenance: bool = False) -> dict[str, Any]:
     """열린 표를 진단한다. ``pack``이 ``None``이면 전체다."""
     if pack == "":  # 빈 값을 가진 행은 팩의 행이 아니다.
         raise AdminError("pack_not_found", "the pack id is empty", RC_UNSUPPORTED)
@@ -539,10 +653,13 @@ def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT,
     registered = store.packs
     audit.nodes()
     audit.edges()
+    audit.relations()
     if pack is not None and pack not in registered and not any(audit.rows.values()):
         raise AdminError("pack_not_found", "no registered pack and no stored row has this pack_id", RC_UNSUPPORTED)
     audit.packs(registered)
     skipped = [] if store.vectors is not None else [{"name": "vectors", "reason": vectors_reason or "unavailable"}]
+    if store.vectors is not None and not store.vectors.has_text:
+        skipped.append({"name": "vector_text_differs", "reason": "no_document_column"})
     unowned = None
     if pack is None:
         unowned = audit.rows_without_pack()
@@ -550,7 +667,18 @@ def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT,
         skipped.append({"name": "rows_without_pack", "reason": "whole_store_only", "command": "--all"})
     if not store.json_values:
         skipped.append({"name": "json_not_standard", "reason": "not_requested", "command": "--json-values"})
-    return _report(audit, unowned=unowned, skipped=skipped, status=registered.get(pack) if pack is not None else None)
+    if not provenance:
+        skipped.append({"name": "provenance", "reason": "not_requested", "command": "--provenance"})
+    out = _report(audit, unowned=unowned, skipped=skipped, status=registered.get(pack) if pack is not None else None)
+    if provenance:
+        by_owner = audit.provenance()
+        kinds = ("evidence_nodes", "sources")
+        if pack is not None:
+            out["provenance"] = by_owner[pack].report(kinds)
+        else:
+            owners = {*registered, *chain.from_iterable(audit.rows.values())} - {None}
+            out["provenance_by_pack"] = {owner: by_owner[owner].report(kinds) for owner in sorted(owners)}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -559,7 +687,7 @@ def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT,
 
 
 def _vectors(conn: sqlite3.Connection, table: str | None) -> tuple[_Vectors | None, str | None]:
-    from opencrab.stores.sqlite_vec_store import SqliteVecStore
+    from opencrab.stores.sqlite_vec_store import SqliteVecStore, vec0_auxiliary
 
     # SQLite의 표 이름은 대소문자를 가리지 않는다. 벡터 저장소도 그런 설정으로 열린다.
     table = next((name for name in admin.vec_tables(conn) if table is not None and name.lower() == table.lower()),
@@ -569,7 +697,7 @@ def _vectors(conn: sqlite3.Connection, table: str | None) -> tuple[_Vectors | No
     layout = SqliteVecStore._ann_layout(types.SimpleNamespace(_table=table), conn)  # type: ignore[arg-type]
     if layout is None:
         return None, "vector_layout_unknown"
-    return _Vectors(conn, table, *layout), None
+    return _Vectors(conn, table, *layout, vec0_auxiliary(conn, table, "document")), None
 
 
 @contextlib.contextmanager
@@ -583,11 +711,16 @@ def _reading(paths: dict[str, Path], *, immutable: bool) -> Iterator[dict[str, s
     with contextlib.ExitStack() as stack:
         conns: dict[Path, sqlite3.Connection] = {}
         watch: list[sqlite3.Connection] = []
-        if len(set(paths.values())) > 1:
-            for path in dict.fromkeys(paths.values()):
-                watch.append(admin.connect_read(path, immutable=False))
-                stack.callback(watch[-1].close)
-        before = _data_versions(watch)
+        several = len(set(paths.values())) > 1
+        try:
+            if several:
+                for path in dict.fromkeys(paths.values()):
+                    watch.append(admin.connect_read(path, immutable=False))
+                    stack.callback(watch[-1].close)
+            before = _data_versions(watch)  # 이 읽기부터 가져오기의 독점 잠금을 막는다(#973).
+        finally:
+            if several:  # 그 앞에 단일 파일이 되었으면, 옛 파일을 읽지 못한 오류보다 이것을 먼저 알린다.
+                _refuse_single_root(paths["graph"].parent)
         for path in paths.values():
             if path not in conns:
                 conns[path] = conn = admin.connect_read(path, immutable=immutable)
@@ -609,14 +742,18 @@ def _data_versions(conns: list[sqlite3.Connection]) -> list[int]:
 _ROLES = ("graph", "docs", "sql", "vec")
 
 
-def _five_files(settings: Any) -> dict[str, Path]:
+def _refuse_single_root(root: Path) -> None:
     from opencrab.stores._single_file import reject_single_root
 
-    root = Path(settings.local_data_dir)
     try:
         reject_single_root(str(root))
     except RuntimeError as exc:
         raise AdminError("store_binding_refused", str(exc)) from exc
+
+
+def _five_files(settings: Any) -> dict[str, Path]:
+    root = Path(settings.local_data_dir)
+    _refuse_single_root(root)
     paths = {"graph": root / "graph.db", "docs": root / "doc_store.db", "sql": root / "opencrab.db"}
     if settings.vector_backend_resolved == "sqlite-vec":
         paths["vec"] = root / settings.vector_db_file
@@ -626,18 +763,9 @@ def _five_files(settings: Any) -> dict[str, Path]:
     return paths
 
 
-@contextlib.contextmanager
-def readable_store() -> Iterator[None]:
-    """SQLite의 오류를 거부로 바꾼다. 잠긴 파일, 깨진 파일과 옛 열 구성이 여기에 든다. 오류의 문장은 싣지 않는다."""
-    try:
-        yield
-    except sqlite3.Error as exc:
-        raise AdminError("store_unreadable", type(exc).__name__, RC_UNSUPPORTED) from exc
-
-
-@readable_store()
+@admin.readable_store()
 def audit_packs(settings: Any, pack: str | None, *, file: str | None = None, limit: int = DEFAULT_LIMIT,
-                json_values: bool = False) -> dict[str, Any]:
+                json_values: bool = False, provenance: bool = False) -> dict[str, Any]:
     """설정이 가리키는 저장소, 또는 백업 세트의 ``single.db``(``file``)를 진단한다."""
     started = time.monotonic()
     with contextlib.ExitStack() as stack:
@@ -659,7 +787,7 @@ def audit_packs(settings: Any, pack: str | None, *, file: str | None = None, lim
                 table = admin._primary_vec_table(conns["vec"], table)
             vectors, reason = _vectors(conns["vec"], table)
         store = _Store(conns["graph"], conns["docs"], conns["sql"], vectors, json_values=json_values)
-        out = audit_store(store, pack, limit=limit, vectors_reason=reason)
+        out = audit_store(store, pack, limit=limit, vectors_reason=reason, provenance=provenance)
     out["source"] = source
     out["snapshot"] = "single" if len(set(paths.values())) == 1 else "per_file"
     out["elapsed_ms"] = round((time.monotonic() - started) * 1000)

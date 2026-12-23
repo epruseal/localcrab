@@ -328,7 +328,7 @@ def test_wt16_pack_ingest_reports_reserved_ids_as_final_rejections(env, text_as_
     from opencrab.mcp.tools.pack import _ingest_into_pack
 
     ctx = {"graph": env.graph, "vector": env.vec, "docs": env.docs, "sql": env.sql, "builder": env.builder,
-           "hybrid": MagicMock(), "billing": MagicMock(), "rebac": MagicMock(), "impact": MagicMock()}
+           "hybrid": MagicMock(), "billing": MagicMock(), "impact": MagicMock()}
     env.seed_node("plain")
     before = env.counts()
     with principal_scope(env.principal), patch("opencrab.mcp.tools._get_context", return_value=ctx):
@@ -517,7 +517,8 @@ def test_store_mutation_methods_on_version_rows_are_refused_by_db_triggers(env):
         except Exception as exc:  # noqa: BLE001 -- 거부 이름만 본다.
             outcome[name] = "refused" if any(word in repr(exc) or word in str(exc.__cause__) for word in (
                 "version_content_immutable", "version_history_immutable", "version_owner_mismatch",
-                "derived_protection_rejected", "reserved_id", "node identity conflict")) else repr(exc)
+                "derived_protection_rejected", "reserved_id", "node identity conflict",
+                "this pack already has this node")) else repr(exc)
         assert snapshot() == first, name
     # 모든 시도가 거부로 끝나고 행은 그대로다. 그래프 노드 갱신은 저장소의 식별 검사가 먼저 거부한다. 같은 갱신의
     # 직접 SQL은 W-T17이 트리거 거부로 고정한다.
@@ -811,11 +812,10 @@ def test_wt21_tools_refuse_a_single_root_with_version_tables(env):
         reject_single_root(str(env.d))
     with pytest.raises(RuntimeError):
         reject_unmanaged_single_file(str(env.path))
-    for script in ("migrate_sqlite_to_pg", "backfill_space", "cleanup_openclaw_heartbeat_493",
-                   "migrate_add_binary_quantization", "repair_store_mismatch_499"):
+    for script in ("migrate_sqlite_to_pg", "backfill_space", "migrate_add_binary_quantization"):
         text = (REPO / "scripts" / f"{script}.py").read_text(encoding="utf-8")
         assert "reject_single_root" in text or "reject_unmanaged_single_file" in text, script
-    merge = (REPO / "scripts" / "merge_sqlite_stores.py").read_text(encoding="utf-8")
+    merge = (REPO / "opencrab" / "stores" / "single_merge.py").read_text(encoding="utf-8")
     assert "single SQLite source requires authorized access" in merge
     # migrate_graph_identity의 로컬 저장소는 공유 연결 없이 단일 파일을 열지 못한다.
     from opencrab.stores.local_graph_store import LocalGraphStore
@@ -830,12 +830,12 @@ def _copy_single(env, dst: Path) -> None:
 
 
 def test_wt21_tool_entries_refuse_before_any_work(env, tmp_path, monkeypatch):
-    """실제 도구 진입: 백필과 정리, 병합, 이관이 판본 표가 있는 단일 SQLite를 시작 전에 거부한다(10.4절)."""
+    """실제 도구 진입: 백필, 병합, 이관이 판본 표가 있는 단일 SQLite를 시작 전에 거부한다(10.4절)."""
     from opencrab.config import get_settings
 
     env.record(batch(law_item("law:L:art1", chunks=["one"])))
     before = env.counts()
-    # 백필과 정리: 단일 root를 데이터 디렉터리로 받으면 열기 전에 거부한다.
+    # 백필: 단일 root를 데이터 디렉터리로 받으면 열기 전에 거부한다.
     from scripts import backfill_space
 
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
@@ -954,11 +954,11 @@ def _imported_names(clause: str | None) -> set[str]:
 # --- 판정과 시간 해석의 참조 대조 ------------------------------------------------------------
 
 
-def test_decide_matches_the_reference_probe():
+def test_decide_matches_the_reference():
     import itertools
 
     from opencrab.versions.decide import decide
-    from scripts.probe_version_write_contract import decide as reference
+    from tests._version_reference import decide as reference
 
     states = [
         {"kind": "absent"},
@@ -977,13 +977,13 @@ def test_decide_matches_the_reference_probe():
 
 
 @pytest.mark.parametrize("text", ["2026-03-08T02:30:00", "2026-11-01T01:30:00", "2026-06-01T12:00:00"])
-def test_resolve_local_matches_the_reference_probe(text):
+def test_resolve_local_matches_the_reference(text):
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
     from opencrab.versions.errors import VersionWriteError
     from opencrab.versions.timevalue import resolve_local
-    from scripts.probe_version_write_contract import resolve_local as reference
+    from tests._version_reference import resolve_local as reference
 
     expected, _attrs = reference(text, "America/New_York")
     try:

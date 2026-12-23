@@ -24,6 +24,8 @@ from collections.abc import Callable
 from typing import Any
 
 from opencrab.common.json_transport import serialize_tool_result
+from opencrab.common.provenance import KEY as PROVENANCE_KEY
+from opencrab.pack.write_gate import public_properties
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,7 @@ QUERY_FIELD_CHAR_LIMIT = 4000
 QUERY_RESPONSE_CHAR_BUDGET = 500_000
 
 _FULL_TEXT_TOOL = "ontology_get_source_range"
+_FULL_NODE_TOOL = "ontology_get_node"
 _SOURCE_LOCATOR_VERSION = "1"
 _FOLD_KEY = "folded_duplicates"
 _GRAPH_CONTEXT_SKIP = ("anchor_id", "edge_endpoints", "edge", "version_ref")
@@ -46,11 +49,17 @@ _PRIVATE_PROVENANCE = "_query_provenance"
 _PRIVATE_PROVENANCE_INVALIDATED = "_query_provenance_invalidated"
 _PRIVATE_TRANSFORMED = "_query_text_transformed"
 _PRIVATE_SOURCE_CHARS = "_query_text_source_chars"
+# #1068: the cut part of the text is node text, so ontology_get_node returns it.
+_PRIVATE_NODE_HAS_REST = "_query_node_has_rest"
+# The document id of the source row (#1150). ``canonical_ids`` reads it.
+ROW_DOCUMENT_ID = "_query_row_document_id"
 _PRIVATE_KEYS = (
+    ROW_DOCUMENT_ID,
     _PRIVATE_PROVENANCE,
     _PRIVATE_PROVENANCE_INVALIDATED,
     _PRIVATE_TRANSFORMED,
     _PRIVATE_SOURCE_CHARS,
+    _PRIVATE_NODE_HAS_REST,
     "source_integrity",
     "_source_classification",
 )
@@ -139,13 +148,13 @@ def _sanitize_public(value: Any) -> tuple[Any, bool]:
     return value, False
 
 
-_Evidence = tuple[Any, bool, bool, Any, tuple[Any, ...]]
+_Evidence = tuple[Any, bool, bool, Any, bool, tuple[Any, ...]]
 
 
 def _capture_evidence(item: Any, *, folded: bool) -> _Evidence:
     """Consume cap-local proof from a private item before it is sanitized."""
     if not isinstance(item, dict):
-        return None, False, False, None, ()
+        return None, False, False, None, False, ()
     members: tuple[Any, ...] = ()
     if folded:
         metadata = item.get("metadata")
@@ -158,6 +167,7 @@ def _capture_evidence(item: Any, *, folded: bool) -> _Evidence:
         bool(item.get(_PRIVATE_PROVENANCE_INVALIDATED)),
         bool(item.get(_PRIVATE_TRANSFORMED)),
         item.get(_PRIVATE_SOURCE_CHARS),
+        bool(item.get(_PRIVATE_NODE_HAS_REST)),
         members,
     )
 
@@ -169,6 +179,19 @@ def _valid_locator(provenance: Any) -> dict[str, str] | None:
     if not all(isinstance(provenance.get(key), str) for key in keys):
         return None
     return {"version": _SOURCE_LOCATOR_VERSION, **{key: provenance[key] for key in keys}}
+
+
+def window_warnings(offset: int, limit: int) -> list[str]:
+    """The warning of a window that holds no result by its position (#1148).
+
+    A caller that turns pages until an empty one must not read this page as the end.
+    """
+    if offset < limit:
+        return []
+    return [
+        f"offset {offset} is not less than limit {limit}, so there are no results: offset is a position "
+        "inside the window of the first `limit` results. Only a larger limit can show more results."
+    ]
 
 
 def cap_query_item(
@@ -188,7 +211,7 @@ def cap_query_item(
     """
     if evidence is None:
         evidence = _capture_evidence(item, folded=folded)
-    provenance, invalidated, transformed, source_chars, member_evidence = evidence
+    provenance, invalidated, transformed, source_chars, node_has_rest, member_evidence = evidence
     public_item, private_present = _sanitize_public(item)
     cuts: list[dict[str, Any]] = []
     updates: dict[str, Any] = {}
@@ -219,7 +242,8 @@ def cap_query_item(
             text_changed = True
 
     metadata = public_item.get("metadata")
-    metadata_skip = (_FOLD_KEY,) if folded else ()
+    # #1092: a cut address or place points nowhere, so the origin is whole or absent.
+    metadata_skip = (PROVENANCE_KEY, _FOLD_KEY) if folded else (PROVENANCE_KEY,)
     new_metadata, metadata_changed = _cap(
         metadata, ["metadata"], limit, cuts, metadata_skip
     )
@@ -282,7 +306,10 @@ def cap_query_item(
             truncation["source_locator"] = locator
             truncation["full_text_tool"] = _FULL_TEXT_TOOL
         elif text_changed or transformed:
-            truncation["full_text_unavailable"] = True
+            if node_has_rest:
+                truncation["full_text_tool"] = _FULL_NODE_TOOL
+            else:
+                truncation["full_text_unavailable"] = True
         out["truncation"] = truncation
     return out
 
@@ -305,6 +332,10 @@ def cap_keyword_fallback(
     """Cut non-identifier strings in one REST keyword fallback entry."""
     public_entry, private_present = _sanitize_public(entry)
     node = public_entry.get("node")
+    if isinstance(node, dict):
+        # #1068: the id of the owner is not in a read response.
+        node = public_properties(node)
+        public_entry, private_present = {**public_entry, "node": node}, True
     cuts: list[dict[str, Any]] = []
     new_node, changed = _cap(
         node,

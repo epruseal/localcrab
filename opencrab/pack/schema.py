@@ -36,12 +36,23 @@ ALL_SPACES: tuple[str, ...] = (
 # 노드 최상위에 허용되는 키. 이 밖의 최상위 키는 커스텀 필드가 잘못된 위치에
 # 있다는 뜻이다(아래 absorb_legacy_top_level 참조).
 #
-# ``degree`` 는 생산자가 쓰지 않지만 적재기·게이트·채점기가 구조 키로 취급한다.
-# 집합이 어긋나면 "빌드는 죽는데 게이트는 통과"하는 비대칭이 생기므로 맞춘다.
+# ``degree`` 는 생산자가 적은 이웃 수다. 생산자 대부분은 적지 않고 서버는 세지 않는다(#1155).
+# 적재기·게이트·채점기가 구조 키로 취급하므로, 집합이 어긋나면 "빌드는 죽는데 게이트는 통과"하는
+# 비대칭이 생긴다.
 NODE_STRUCT_KEYS: frozenset[str] = frozenset({
     "id", "workspace_id", "label", "node_type", "space",
     "source_type", "created_at", "properties", "degree",
 })
+
+
+def has_unknown_degree(props: Mapping[str, Any]) -> bool:
+    """저장된 ``degree`` 가 0인가(#1155).
+
+    적재기는 전에 생산자가 주지 않은 값을 0으로 적었다. 그 행에서는 이웃이 없다는 뜻이 아니라 모른다는 뜻이다.
+    """
+    value = props.get("degree")
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
+
 
 EDGE_STRUCT_KEYS: frozenset[str] = frozenset({
     "id", "workspace_id", "source_id", "target_id", "label",
@@ -53,6 +64,26 @@ CHUNK_STRUCT_KEYS: frozenset[str] = frozenset({
     "source_type", "created_at", "metadata",
 })
 
+# 적재기가 `label`, `source_id`, `target_id`가 없을 때 대신 읽는 엣지 행의 이름.
+EDGE_KEY_ALIASES: dict[str, str] = {"relation": "label", "from_id": "source_id", "to_id": "target_id"}
+
+
+def unread_edge_fields(row: Mapping[str, Any]) -> list[str]:
+    """적재기가 저장하지 않고 버리는 엣지 행의 최상위 필드(#1168). 적재 요약과 게이트 ``dangling``이 함께 쓴다.
+
+    별명은 대신 읽은 때와 본래 이름의 값과 같을 때 버린 것이 아니다."""
+    def read(key) -> bool:
+        own = row.get(EDGE_KEY_ALIASES[key]) if key in EDGE_KEY_ALIASES else None
+        return key in EDGE_STRUCT_KEYS or key in EDGE_KEY_ALIASES and (not own or own == row[key])
+
+    return sorted(key for key in row if not read(key))
+
+
+def unread_chunk_fields(row: Mapping[str, Any]) -> list[str]:
+    """적재기가 저장하지 않고 버리는 청크 행의 최상위 필드(#1168)."""
+    return sorted(key for key in row if key not in CHUNK_STRUCT_KEYS)
+
+
 # 노드 props 가 덮어써서는 안 되는 최상위 필드.
 #
 # ``id``/``workspace_id``: 덮이면 nodes.jsonl 에 유령 id 가 실리는데 생산자의 내부
@@ -62,6 +93,7 @@ CHUNK_STRUCT_KEYS: frozenset[str] = frozenset({
 #
 # ``source_type`` 은 일부러 뺀다. 팩 기본값을 노드별로 덮는 것이 의도된 기능이고
 # (생성본을 self-authored 로 구분하는 등) 내부 장부가 참조하지 않아 안전하다.
+# 덮은 값은 파일에만 있다. 적재기는 저장하지 않는다(#1167).
 RESERVED_NODE_KEYS: frozenset[str] = frozenset({
     "id", "workspace_id", "label", "node_type", "space", "created_at",
 })
@@ -130,6 +162,10 @@ FIX: dict[tuple[str, str], str] = {
     ("concept", "policy"): "governs",
     ("policy", "concept"): "scopes",
     ("resource", "resource"): "cites",
+    ("evidence", "resource"): "cites",
+    ("evidence", "subject"): "mentions",
+    ("claim", "concept"): "describes",
+    ("community", "resource"): "clusters",
 }
 
 # 적재기가 방향을 뒤집어 저장하는 공간쌍. 생산자는 라벨을 그대로 두고
@@ -149,11 +185,12 @@ TRACE_SRC: frozenset[str] = frozenset({"claim", "lever", "outcome", "policy"})
 #
 # **이 표는 생산자에게도 계약이다.** 선언한 space 와 표가 지목하는 space 가 다르면
 # 적재 시 노드가 다른 space 로 재태깅되고, 그 노드에 붙은 엣지가 grammar 위반으로
-# 통째로 skip 된다(예: evidence 노드에 node_type="TextUnit" -> 적재기가 concept 으로
-# remap -> 연결 엣지 전량 유실). 그래서 빌더의 validate() 가 이 표를 보고 함정을 경고한다.
+# 통째로 skip 된다(예: evidence 노드에 node_type="Law" -> 적재기가 resource 로
+# remap -> 연결 엣지 유실). 그래서 빌더의 validate() 가 이 표를 보고 함정을 경고한다.
+# grammar 가 그 타입에 정한 space 를 적은 노드는 이 표로 space 가 바뀌지 않는다(#1140).
 # 이관 전에는 이 표가 적재기에만 있어 빌더가 역방향 import(try/except) 로 겨우 참조했다.
 NODE_TYPE_OVERRIDE: Mapping[str, tuple[str, str]] = MappingProxyType({
-    # codex 구형 (evidence -> concept 수정)
+    # evidence 가 아닌 space 에 적은 TextUnit
     "TextUnit":             ("concept",    "Topic"),
     # graphrag/구형 Entity(필수 prop name·entity_type 미보유) -> Concept 통합
     # (concept/Entity 노드 skip 방지; original_type 보존)

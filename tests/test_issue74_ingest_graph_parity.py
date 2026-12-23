@@ -3,7 +3,7 @@
 `write_source`(REST `/api/ingest`, CLI `ingest`, MCP `pack_ingest`
 `text_as_node=False`, `pack_fork` 가 모두 지나는 소스 텍스트 초크포인트)는
 doc_sources 행과 벡터 두 다리만 쓰고 그래프 다리가 없었다. 그래서 적재한
-텍스트가 `ontology_get_node`, 노드 목록, impact, ReBAC 어디에서도 보이지
+텍스트가 `ontology_get_node`, 노드 목록, impact 어디에서도 보이지
 않았다. MCP `pack_ingest` 의 기본값 `text_as_node=True` 만 `evidence/TextUnit`
 그래프 노드를 만들어, 같은 데이터가 표면에 따라 절반만 저장됐다.
 
@@ -198,7 +198,6 @@ def test_mcp_pack_ingest_rejects_before_write_source_when_graph_unavailable(stac
     from opencrab.billing.hooks import BillingHooks
     from opencrab.mcp.tools.pack import pack_ingest
     from opencrab.ontology.impact import ImpactEngine
-    from opencrab.ontology.rebac import ReBACEngine
 
     double_graph = _UnavailableGraph()
     ctx = {
@@ -207,8 +206,7 @@ def test_mcp_pack_ingest_rejects_before_write_source_when_graph_unavailable(stac
         "docs": stack["docs"],
         "sql": stack["sql"],
         "builder": OntologyBuilder(double_graph, stack["docs"], stack["sql"], vec=stack["vector"]),
-        "rebac": ReBACEngine(double_graph, stack["sql"]),
-        "impact": ImpactEngine(double_graph, stack["sql"]),
+        "impact": ImpactEngine(double_graph),
         "hybrid": stack["hybrid"],
         "billing": BillingHooks(stack["sql"]),
     }
@@ -1151,7 +1149,7 @@ def rest_module(rest_env):
 
 
 @pytest.fixture()
-def rest_client(rest_env, rest_module, monkeypatch):
+def rest_client(rest_env, rest_module, rest_principal, monkeypatch):
     monkeypatch.setenv("OPENCRAB_TIER", "free")
     from fastapi.testclient import TestClient
 
@@ -1189,20 +1187,16 @@ def mcp_ctx(stack):
     """
     from opencrab.billing.hooks import BillingHooks
     from opencrab.ontology.impact import ImpactEngine
-    from opencrab.ontology.rebac import ReBACEngine
 
     g = stack["graph"]
     s = stack["sql"]
-    rebac = ReBACEngine(g, s)
-    stack["hybrid"]._rebac = rebac
     return {
         "graph": g,
         "vector": stack["vector"],
         "docs": stack["docs"],
         "sql": s,
         "builder": stack["builder"],
-        "rebac": rebac,
-        "impact": ImpactEngine(g, s),
+        "impact": ImpactEngine(g),
         "hybrid": stack["hybrid"],
         "billing": BillingHooks(s),
     }
@@ -1430,7 +1424,6 @@ def test_mcp_legacy_ingest_reports_partial_when_graph_write_is_rejected(stack):
     from opencrab.billing.hooks import BillingHooks
     from opencrab.mcp.tools import _ingest_into_pack
     from opencrab.ontology.impact import ImpactEngine
-    from opencrab.ontology.rebac import ReBACEngine
 
     double_graph = _GraphThatRejectsTheWrite(GraphWriteUnavailable("down for maintenance"))
     ctx = {
@@ -1439,8 +1432,7 @@ def test_mcp_legacy_ingest_reports_partial_when_graph_write_is_rejected(stack):
         "docs": stack["docs"],
         "sql": stack["sql"],
         "builder": OntologyBuilder(double_graph, stack["docs"], stack["sql"], vec=stack["vector"]),
-        "rebac": ReBACEngine(double_graph, stack["sql"]),
-        "impact": ImpactEngine(double_graph, stack["sql"]),
+        "impact": ImpactEngine(double_graph),
         "hybrid": stack["hybrid"],
         "billing": BillingHooks(stack["sql"]),
     }
@@ -1473,12 +1465,9 @@ def _mcp_ctx_with_billing_spy(stack):
     from unittest.mock import MagicMock
 
     from opencrab.ontology.impact import ImpactEngine
-    from opencrab.ontology.rebac import ReBACEngine
 
     g = stack["graph"]
     s = stack["sql"]
-    rebac = ReBACEngine(g, s)
-    stack["hybrid"]._rebac = rebac
     billing = MagicMock()
     billing.on_ingest.return_value = {"ok": True}
     return {
@@ -1487,8 +1476,7 @@ def _mcp_ctx_with_billing_spy(stack):
         "docs": stack["docs"],
         "sql": s,
         "builder": stack["builder"],
-        "rebac": rebac,
-        "impact": ImpactEngine(g, s),
+        "impact": ImpactEngine(g),
         "hybrid": stack["hybrid"],
         "billing": billing,
     }, billing
@@ -1569,7 +1557,6 @@ def test_14d_residue_only_ok_under_docs_sql_keys_does_not_bill(stack):
 
     from opencrab.mcp.tools import _ingest_into_pack
     from opencrab.ontology.impact import ImpactEngine
-    from opencrab.ontology.rebac import ReBACEngine
 
     double_graph = _GraphThatRejectsTheWrite(RuntimeError("boom, unrelated failure"))
     billing = MagicMock()
@@ -1580,8 +1567,7 @@ def test_14d_residue_only_ok_under_docs_sql_keys_does_not_bill(stack):
         "docs": stack["docs"],
         "sql": stack["sql"],
         "builder": OntologyBuilder(double_graph, stack["docs"], stack["sql"], vec=stack["vector"]),
-        "rebac": ReBACEngine(double_graph, stack["sql"]),
-        "impact": ImpactEngine(double_graph, stack["sql"]),
+        "impact": ImpactEngine(double_graph),
         "hybrid": stack["hybrid"],
         "billing": billing,
     }
@@ -1651,25 +1637,21 @@ def test_16b_a_single_store_error_zeroes_added_nodes_and_marks_partial(stack, mo
 def mcp_ctx_from(stack):
     """`mcp_ctx` 픽스처와 동일한 ctx 를 픽스처 밖에서(같은 테스트 안 두 번 호출용)
 
-    직접 구성한다 — 매 호출 새 ReBACEngine/ImpactEngine 인스턴스라 상태 공유
+    직접 구성한다 — 매 호출 새 ImpactEngine 인스턴스라 상태 공유
     걱정이 없다.
     """
     from opencrab.billing.hooks import BillingHooks
     from opencrab.ontology.impact import ImpactEngine
-    from opencrab.ontology.rebac import ReBACEngine
 
     g = stack["graph"]
     s = stack["sql"]
-    rebac = ReBACEngine(g, s)
-    stack["hybrid"]._rebac = rebac
     return {
         "graph": g,
         "vector": stack["vector"],
         "docs": stack["docs"],
         "sql": s,
         "builder": stack["builder"],
-        "rebac": rebac,
-        "impact": ImpactEngine(g, s),
+        "impact": ImpactEngine(g),
         "hybrid": stack["hybrid"],
         "billing": BillingHooks(s),
     }
@@ -1806,6 +1788,12 @@ def _seed_logentry(stack, node_id: str) -> dict[str, Any]:
     return stack["graph"].get_node("LogEntry", node_id)
 
 
+def _assert_named(result, node_id: str, place: str) -> None:
+    """이 팩에 있는 노드의 거부는 저장된 공간과 유형을 알린다(#1170)."""
+    [error] = result["node_errors"]
+    assert error.startswith(f"{node_id}: this pack already has this node; it is stored as {place}; "), result
+
+
 def _ingest468(stack, **kw):
     from opencrab.mcp.tools import _ingest_into_pack
 
@@ -1935,7 +1923,7 @@ def test_468_other_existing_nodes_keep_the_rejection(stack, make_existing):
     doc_before = stack["docs"].get_node_doc("evidence", "codex/s/468-o")
     result = _ingest468(stack, text="새 본문", source_id="codex/s/468-o")
     assert result["status"] == "partial", result
-    assert result["node_errors"] == [f"codex/s/468-o: {_CONFLICT_FIXED}"], result
+    _assert_named(result, "codex/s/468-o", "evidence/Evidence" if gtype == "Evidence" else "concept/Topic")
     assert result["stores"]["evidence_node"] == _CONFLICT_MARKER, result
     assert result["text_ingested"] is False and result["evidence_node"] is None, result
     assert stack["graph"].get_node("TextUnit", "codex/s/468-o" + _DERIVED) is None
@@ -1969,7 +1957,7 @@ def test_468_logentry_typed_node_in_another_space_is_not_derived_from(stack):
         stack["graph"].upsert_node("LogEntry", "codex/s/468-v", {"pack_id": "pack-a"},
                                    space_id="concept")
     result = _ingest468(stack, text="본문", source_id="codex/s/468-v")
-    assert result["node_errors"] == [f"codex/s/468-v: {_CONFLICT_FIXED}"], result
+    _assert_named(result, "codex/s/468-v", "concept/LogEntry")
     assert result["text_ingested"] is False, result
     assert stack["graph"].get_node("TextUnit", "codex/s/468-v" + _DERIVED) is None
 
@@ -1994,7 +1982,7 @@ def test_468_id_too_long_to_derive_keeps_the_rejection(stack):
     long_id = "L" * (SOURCE_NODE_ID_BUDGET - 2)
     _seed_logentry(stack, long_id)
     result = _ingest468(stack, text="본문", source_id=long_id)
-    assert result["node_errors"] == [f"{long_id}: {_CONFLICT_FIXED}"], result
+    _assert_named(result, long_id, "evidence/LogEntry")
     assert result["text_ingested"] is False, result
 
 
@@ -2242,7 +2230,7 @@ def test_468_nodes_loop_rejection_is_reported_and_later_items_still_land(stack, 
         ])
     assert result["status"] == "partial", result
     assert result["added_nodes"] == 1, result
-    assert result["node_errors"] == [f"codex/s/468-b: {_CONFLICT_FIXED}"], result
+    _assert_named(result, "codex/s/468-b", "evidence/LogEntry")
     # #480: the one error is a final rejection, so a resend cannot fix it.
     assert result["retryable"] is False, result
     assert result["reject_codes"] == ["node_identity_conflict"], result
@@ -2261,7 +2249,7 @@ def test_468_marker_does_not_depend_on_the_caller_id_spelling(stack, source_id):
     _seed_node(stack, "Evidence", source_id, text="기존")
     result = _ingest468(stack, text="본문", source_id=source_id, text_as_node=True)
     assert result["stores"]["evidence_node"] == _CONFLICT_MARKER, result
-    assert result["node_errors"] == [f"{source_id}: {_CONFLICT_FIXED}"], result
+    _assert_named(result, source_id, "evidence/Evidence")
 
 
 def test_468_legacy_text_path_keeps_its_own_behaviour(stack):
@@ -2408,8 +2396,8 @@ def test_480_unreadable_logentry_check_stays_retryable(stack):
         result = _ingest468(stack, text="본문", source_id="codex/s/480-g")
     assert len(calls) > 2, calls
     assert result["status"] == "partial" and result["text_ingested"] is False, result
-    # The fixed conflict message proves that the derivation check ran and returned None.
-    assert result["node_errors"] == [f"codex/s/480-g: {_CONFLICT_FIXED}"], result
+    # The conflict message proves that the derivation check ran and returned None.
+    _assert_named(result, "codex/s/480-g", "evidence/LogEntry")
     assert result["retryable"] is True, result
     assert "reject_codes" not in result, result
 
@@ -2427,11 +2415,11 @@ def test_480_non_logentry_conflict_and_too_long_id_are_final(stack):
         assert result["reject_codes"] == ["node_identity_conflict"], result
 
 
-def test_480_legacy_text_conflict_stays_retryable(stack):
+def test_480_legacy_text_conflict_with_another_node_type_is_final(stack):
     _seed_logentry(stack, "codex/s/480-i")
     result = _ingest468(stack, text="대화 원문", source_id="codex/s/480-i", text_as_node=False)
     assert result["status"] == "partial", result
-    assert result["retryable"] is True, result
+    assert (result["retryable"], result["reject_codes"]) == (False, ["node_identity_conflict"]), result  # #1166
 
 
 def test_480_foreign_edge_rejection_is_final(stack):
@@ -2679,17 +2667,17 @@ def test_483_first_text_lands_at_slot_1_even_if_it_is_a_later_version(stack):
     assert stack["graph"].get_node("TextUnit", _slot2("codex/s/483-b", "나중 본문")) is None
 
 
-def test_483_same_text_other_title_after_slot_1_adds_one_digest_node(stack):
+def test_1152_same_text_other_title_after_slot_1_adds_no_node(stack):
     _seed_logentry(stack, "codex/s/483-c")
     _ingest468(stack, text="본문 C", source_id="codex/s/483-c", metadata={"title": "t1"})
     result = _ingest468(stack, text="본문 C", source_id="codex/s/483-c", metadata={"title": "t2"})
     slot2 = _slot2("codex/s/483-c", "본문 C")
-    assert result["status"] == "ok" and result["evidence_node"] == slot2, result
-    assert stack["graph"].get_node("TextUnit", slot2)["title"] == "t2"
+    assert result["status"] == "ok" and result["evidence_node"] == "codex/s/483-c" + _DERIVED, result
+    assert stack["graph"].get_node("TextUnit", slot2) is None
     assert stack["graph"].get_node("TextUnit", "codex/s/483-c" + _DERIVED)["title"] == "t1"
 
 
-def test_483_same_text_other_title_after_slot_2_is_a_derived_conflict(stack):
+def test_1152_same_text_other_title_after_slot_2_adds_no_node(stack):
     _seed_logentry(stack, "codex/s/483-d")
     _ingest468(stack, text="첫 본문", source_id="codex/s/483-d")
     # Precondition: text B sits at its digest id.
@@ -2698,13 +2686,9 @@ def test_483_same_text_other_title_after_slot_2_is_a_derived_conflict(stack):
     assert first_b["evidence_node"] == slot2, first_b
     kept = _node_state(stack, "TextUnit", slot2)
     result = _ingest468(stack, text="본문 B", source_id="codex/s/483-d", metadata={"title": "t2"})
-    assert result["status"] == "partial" and result["text_ingested"] is False, result
-    assert result["node_errors"] == [
-        f"codex/s/483-d: derived id {slot2} already names a different node or "
-        "different content; this item was not written"
-    ], result
-    assert result["stores"]["evidence_node"] == "rejected (derived id conflict)", result
-    assert result["retryable"] is False and result["reject_codes"] == ["derived_id_conflict"]
+    assert result["status"] == "ok" and result["text_ingested"] is True, result
+    assert result["evidence_node"] == slot2 and result["added_nodes"] == 0, result
+    assert result["stores"]["evidence_node"] == "ok (text already stored)" and len(result["warnings"]) == 1, result
     assert _node_state(stack, "TextUnit", slot2) == kept
 
 
@@ -2984,7 +2968,8 @@ def test_488_unreadable_textunit_source_check_stays_retryable(stack):
     with patch.object(stack["graph"], "get_nodes_by_id", side_effect=flaky):
         result = _ingest468(stack, text="둘째 본문", source_id=sid)
     assert len(calls) > 2, calls
-    assert result["node_errors"] == [f"{sid}: {_CONFLICT_FIXED}"], result
+    [error] = result["node_errors"]
+    assert error.startswith(f"{sid}: this pack already has this node; these properties differ: 'text';"), result
     assert result["text_ingested"] is False, result
     assert result["retryable"] is True and "reject_codes" not in result, result
     assert stack["graph"].get_node("TextUnit", sid + _DERIVED) is None
@@ -2999,7 +2984,7 @@ def test_488_textunit_source_length_edges(stack):
         _ingest468(stack, text="첫 본문", source_id=sid)
         _ingest468(stack, text="둘째 본문", source_id=sid)
     refused_1 = _ingest468(stack, text="둘째 본문", source_id=no_slot_1)
-    assert refused_1["node_errors"] == [f"{no_slot_1}: {_CONFLICT_FIXED}"], refused_1
+    assert refused_1["node_errors"][0].startswith(f"{no_slot_1}: this pack already has this node; these properties differ: 'text';")
     assert refused_1["reject_codes"] == ["node_identity_conflict"], refused_1
     # Slot 1 holds the second text. A third text needs slot 2, which does not fit.
     assert stack["graph"].get_node("TextUnit", no_slot_2 + _DERIVED)["text"] == "둘째 본문"
@@ -3290,6 +3275,13 @@ def test_544_a_separate_display_id_is_refused_before_any_write(stack, claimed):
     assert [_snapshot(stack, "TextUnit", n) for n in ("other-node-544", "foreign-node-544")] == others
 
 
+def test_662_the_display_id_must_have_the_type_of_the_source_id(stack):
+    """검색은 `metadata.node_id`를 저장된 형 그대로 보여 준다. 정수 7은 노드 id "7"이 아니다."""
+    with pytest.raises(ValueError, match="node_id"):
+        _write(stack, text="본문", source_id="7", metadata={"node_id": 7})
+    _no_source_rows(stack, "7")
+
+
 @pytest.mark.parametrize("empty", [None, ""])
 def test_544_an_empty_display_id_is_harmless_and_accepted(stack, empty):
     """표시 id 결정은 `metadata.node_id or 저장 id` 라서 거짓 값은 표시를 바꾸지 못한다."""
@@ -3347,7 +3339,20 @@ def test_544_the_internal_legacy_ingest_branch_refuses_a_separate_display_id(sta
 
     assert result["text_ingested"] is False, result
     assert any("node_id" in e for e in result["node_errors"]), result
+    assert (result["retryable"], result["reject_codes"]) == (False, ["invalid_source_input"]), result  # #662
     _no_source_rows(stack, "src-544-mcp")
+
+
+def test_662_a_value_error_after_the_input_check_stays_retryable(stack, monkeypatch):
+    """저장소에서 난 ``ValueError``는 다시 보내면 성공할 수 있다."""
+    def refuse(*args, **kwargs):
+        raise ValueError("later")
+
+    monkeypatch.setattr("opencrab.pack.source_writer.write_source", refuse)
+    result = _ingest468(stack, text="본문", source_id="src-662-later", text_as_node=False)
+
+    assert result["retryable"] is True and "reject_codes" not in result, result
+    assert result["text_ingested"] is False, result
 
 
 def test_544_the_internal_legacy_ingest_branch_accepts_an_equal_display_id(stack):

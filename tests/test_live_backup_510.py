@@ -424,16 +424,18 @@ class TestPacedFlush:
         real_copy = bk.backup_sqlite
 
         def failing_copy(src: Path, dst: Path, **kw: Any) -> None:
-            if kw.get("src_conn") is not None:
-                monkeypatch.setattr(os, "fsync", _raise_io)
-            real_copy(src, dst, **kw)
+            # 고정 복사 안의 flush만 실패한다. 복사 뒤의 fsync는 정상이다(#527).
+            with monkeypatch.context() as during_copy:
+                if kw.get("src_conn") is not None:
+                    during_copy.setattr(os, "fsync", _raise_io)
+                real_copy(src, dst, **kw)
 
         def _raise_io(fd: int) -> None:
             raise OSError("injected flush failure")
 
         monkeypatch.setattr(bk, "backup_sqlite", failing_copy)
         monkeypatch.setattr(bk, "_COPY_FLUSH_BYTES", 256 * 1024)
-        with pytest.raises(bk.BackupError):
+        with pytest.raises(bk.BackupError, match="injected flush failure"):
             bk.backup_data_dir(big_live_dir, dest, settings=_Settings(), lock_timeout=5.0)
         assert list(dest.iterdir()) == []
 

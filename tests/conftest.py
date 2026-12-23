@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import warnings
 
 import pytest
@@ -158,6 +159,24 @@ def _run_from_repo_root():
     os.chdir(started_in)
 
 
+def _rebuild_threads() -> set[threading.Thread]:
+    return {thread for thread in threading.enumerate() if thread.name == "bm25-rebuild"}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _no_rebuild_thread_left():
+    """시험 파일이 끝날 때 BM25 재구축 스레드가 늘었으면 실패로 알린다(이슈 #534).
+
+    남은 스레드는 닫은 저장소를 읽고, 전체 실행에서는 쌓여 주소 공간을 채운다. ``HybridQuery``를
+    만든 쪽이 저장소를 닫기 전에 ``stop_bm25_worker()``를 부른다.
+    """
+    before = _rebuild_threads()
+    yield
+    left = len(_rebuild_threads() - before)
+    if left:
+        pytest.fail(f"{left} bm25-rebuild thread(s) left: call HybridQuery.stop_bm25_worker() before the stores close")
+
+
 @pytest.fixture(autouse=True)
 def _fresh_process_settings():
     """시험이 끝나면 환경 변수를 되돌리고 ``get_settings`` 캐시를 비운다(이슈 #838, #890, #683).
@@ -279,6 +298,12 @@ PRINCIPAL_REFUSAL_EXPECTED = {
         for state in ("missing_store", "missing_table", "no_user")
         for cmd in ("record", "load")
     },
+    "tests/test_issue973_new_install.py::test_the_example_data_needs_a_user_before_it_opens_a_store":
+        "사용자가 없는 폴더에서 예시 자료가 파일을 만들지 않는지 검사한다",
+    "tests/test_issue973_new_install.py::test_a_vault_needs_a_user_in_the_folder_that_takes_it":
+        "사용자가 없는 폴더에 vault를 가져오면 파일을 만들지 않고 거부하는지 검사한다",
+    "tests/test_pack_register_command.py::test_the_local_user_of_the_command[five]":
+        "사용자가 없는 경우와 비활성인 경우의 답이 다른지 검사한다",
 }
 
 
@@ -309,9 +334,9 @@ def _cli_write_needs_principal(request, _fresh_process_settings, monkeypatch):
     refused = []
     real = auth_mod.require_local_principal
 
-    def _wrapped():
+    def _wrapped(*args, **kwargs):
         try:
-            return real()
+            return real(*args, **kwargs)
         except RuntimeError as exc:
             if "opencrab init" in str(exc):
                 refused.append(str(exc))

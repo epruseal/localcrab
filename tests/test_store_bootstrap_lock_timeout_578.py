@@ -399,7 +399,9 @@ def test_cli_optional_store_returns_none_on_lock_timeout_and_recovers(tmp_path, 
     안 열려도 명령은 계속"이다. 잠금 시간 초과는 ``SystemExit`` 가 아니라 ``None`` 으로
     끝나야 하고(호출자는 ``None`` 을 "알 수 없음"으로 처리한다), 풀린 뒤에는 가용 스토어다."""
     from opencrab import cli as cli_mod
+    from tests._data_folder import add_empty_content_files
 
+    add_empty_content_files(tmp_path)  # 명령은 등록부를 먼저 연다.
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     get_settings.cache_clear()
     cfg = get_settings()
@@ -417,7 +419,9 @@ def test_cli_make_stores_lets_the_lock_timeout_propagate(tmp_path, short_lock, m
     """직접 ``_make_stores`` 를 부르는 명령은 시간 초과 예외를 그대로 받는다. ``SystemExit`` 로
     바꾸면 ``_optional_store`` 의 ``except Exception`` 을 지나쳐 명령 전체가 끝난다."""
     from opencrab import cli as cli_mod
+    from tests._data_folder import add_empty_content_files
 
+    add_empty_content_files(tmp_path)
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     get_settings.cache_clear()
     cfg = get_settings()
@@ -446,6 +450,7 @@ def _install_guard_fakes(monkeypatch, *, error: BaseException):
 
     sql = _ClosableSql()
     monkeypatch.setattr(factory_mod, "make_sql_store", lambda cfg: sql)
+    monkeypatch.setattr(factory_mod, "refuse_unready_folder", lambda cfg: None)
 
     def failing_graph(cfg):
         raise error
