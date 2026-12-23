@@ -835,8 +835,8 @@ class SqliteVecStore(_SqliteConnMixin):
             return 0
         counts = []
         scope, params = "", ()
-        in_unit = self._shared is not None and self._shared.in_unit_of_work
         with self._tx() as conn:
+            in_unit = self._shared is not None and self._shared.in_unit_of_work
             owners = self._slot_owners(conn, ids) if in_unit or pack_id is not None else {}
             if pack_id is not None:
                 # 지우지 않을 행 때문에 아래 두 검사가 예외를 내지 않게 한다. 지우는 조건은 문장에도 둔다.
