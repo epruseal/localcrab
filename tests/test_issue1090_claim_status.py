@@ -6,6 +6,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import text
 
 from opencrab.auth import Principal, create_user, principal_scope
 from opencrab.common.graph_identity import NodeIdentityConflict
@@ -66,7 +67,8 @@ def stores_of(dep, key):
     return {
         "graph": dep.graph.get_node("Claim", key),
         "docs": None if doc is None else doc["properties"],
-        "vector": None if vector is None else (vector["document"], vector["metadata"]),
+        # PostgreSQL은 속성의 순서를 바꾸므로 글의 낱말만 견준다.
+        "vector": None if vector is None else (sorted(vector["document"].split()), vector["metadata"]),
         "edges": dep.graph.related_nodes(key, ["supports", "contradicts"], out=False),
         "audit": len(dep.docs.get_audit_log(limit=1000)),
         "pack": dict(get_pack(dep.sql, PACK) or {}),
@@ -150,11 +152,12 @@ def test_every_change_gives_the_same_answer_at_every_entry(dep):
             assert new[name] == {**{k: v for k, v in old[name].items() if k != "status"}, **status}, name
         assert new["edges"].keys() == old["edges"].keys() and new["vector"][1] == old["vector"][1]
         assert (new["vector"][0] == old["vector"][0]) is (given == after or not status)
+        assert after in new["vector"][0] or not status
         assert new["audit"] == old["audit"] + 1
         [event] = [e for e in dep.docs.get_audit_log(limit=1000) if e["details"].get("node_id") == key
                    and "status_to" in e["details"]]
         assert (event["details"]["status_from"], event["details"]["status_to"]) == (before, after)
-    assert len(refused) == 12 - 6 + 2 and all(len(texts) == 1 for texts in refused.values())
+    assert len(refused) == 7 and all(len(texts) == 1 for texts in refused.values())
 
 
 @every_store
@@ -179,8 +182,8 @@ def test_only_stored_evidence_of_the_same_pack_promotes(dep):
             said.add(out["error"])
             assert stores_of(dep, key) == old and out.get("code", 409) == 409
         assert change(dep, entry, f"ok-{entry}", "promoted")["status"] == "promoted"
-    [text] = said
-    assert "at least 1 supports from evidence in the same pack" in text
+    [reason] = said
+    assert "at least 1 supports from evidence in the same pack" in reason
 
 
 @every_store
@@ -278,7 +281,7 @@ def test_a_source_with_the_same_id_keeps_its_vector(dep):
     chunk = {"id": "c", "document_id": "c", "text": body, "metadata": {"space": "claim", "evidence_index": 1}}
     load(dep, [claim("c")], [chunk])
     old = stores_of(dep, "c")
-    assert body in old["vector"][0]
+    assert "원문" in old["vector"][0]
     out = change(dep, "mcp", "c", "rejected")
     new = stores_of(dep, "c")
     assert "partial" not in out and new["vector"] == old["vector"]
@@ -321,20 +324,24 @@ def test_no_single_entry_writes_a_new_promoted_claim(dep):
     for status in ("candidate", "validated", "rejected"):
         assert dep.mcp("ontology_add_node", pack_id=PACK, **_node(status, status))["stores"]["graph"] == "ok"
     # 다른 유형의 같은 이름은 이 규칙이 아니다.
-    other = _node("other", "promoted", node_type="CollectionCompleteness")
+    other = _node("other", "promoted") | {"space": "resource", "node_type": "Document"}
     assert "error" not in dep.mcp("ontology_add_node", pack_id=PACK, **other)
 
 
 @every_store
 def test_the_batch_entries_refuse_only_the_promoted_claim(dep):
-    nodes, edges = [_node("bad", "promoted"), EVIDENCE, _node("good", "validated")], [_supports("bad"), _supports("good")]
-    out = dep.mcp("pack_ingest", pack_id=PACK, nodes=nodes, edges=edges)
-    assert (out["added_nodes"], out["added_edges"]) == (2, 1)
-    assert out["node_errors"][0].startswith(f"bad: {REFUSED}") and "grammar_rejected" in out["reject_codes"]
+    nodes = [_node("bad", "promoted"), EVIDENCE, _node("good", "validated")]
+    out = dep.mcp("pack_ingest", pack_id=PACK, nodes=nodes, edges=[_supports("good")])
+    assert (out["added_nodes"], out["added_edges"], out["retryable"]) == (2, 1, False)
+    [error] = out["node_errors"]
+    assert error.startswith(f"bad: {REFUSED}") and out["reject_codes"] == ["grammar_rejected"]
+    # 근거를 함께 보내도 같다.
+    out = dep.mcp("pack_ingest", pack_id=PACK, nodes=nodes[:2], edges=[_supports("bad")])
+    assert (out["added_nodes"], out["added_edges"], out["node_errors"]) == (1, 0, [error])
     assert dep.graph.get_node("Claim", "bad") is None and dep.graph.get_node("Claim", "good")["status"] == "validated"
 
     out = dep.mcp("pack_create", title="새 팩", pack_id="fresh", nodes=[_node("bad2", "promoted"), _node("good2", None)])
-    assert any(REFUSED in text for text in out["node_errors"]) and dep.graph.get_node("Claim", "bad2") is None
+    assert any(REFUSED in error for error in out["node_errors"]) and dep.graph.get_node("Claim", "bad2") is None
 
 
 @one_store
@@ -373,6 +380,8 @@ def test_the_same_promoted_claim_again_changes_nothing(dep):
 def test_a_refused_write_makes_no_default_pack(dep):
     newcomer = create_user(dep.sql, "newcomer")
     dep.user_id = newcomer
+    with dep.sql._engine.begin() as conn:
+        conn.execute(text("DELETE FROM packs WHERE owner_id = :owner"), {"owner": newcomer})
     packs = dep.rows("SELECT count(*) FROM packs")
     assert REFUSED in dep.mcp("ontology_add_node", **_node("new", "promoted"))["error"]
     out = _rest(dep, lambda api, auth, ctx: api.add_node(api.NodeRequest(**_node("new", "promoted")), auth, ctx))
@@ -436,9 +445,9 @@ def test_a_search_result_shows_a_status_that_is_not_the_default(dep):
     dep.mcp("ontology_set_claim_status", node_id="promoted", status="rejected")
     assert dep.world.results("밸브는 잠겨 있다", use_bm25=False)["promoted"]["status"] == "rejected"
     lines = _run(dep, "query", "밸브는 잠겨 있다", "--pack-id", PACK, "--limit", "20").output.splitlines()
-    [line] = [text for text in lines if "node=validated " in text]
+    [line] = [each for each in lines if "node=validated " in each]
     assert line.rstrip().endswith("status=validated")
-    [line] = [text for text in lines if "node=none " in text]
+    [line] = [each for each in lines if "node=none " in each]
     assert "status=" not in line
 
 

@@ -406,9 +406,9 @@ def test_the_rows_of_the_store_itself_do_not_count_toward_the_maximum(two_source
     env = two_sources
     declare("Claim", supports(max=1, severity="reject"))
     env.raw(lambda: env.graph.upsert_node("Claim", "vrev:2", {"pack_id": PACK, "statement": "x"}, "claim"))
-    for own in ("vrev:1", "dataset:own"):
-        env.raw(lambda key=own: env.graph.upsert_node("Evidence", key, {"pack_id": PACK, "title": key}, "evidence"))
-        env.raw(lambda key=own: env.graph.upsert_edge("Evidence", key, "supports", "Claim", "c", {"pack_id": PACK}))
+    for own, kind in (("vrev:1", "Evidence"), ("dataset:own", "Dataset")):
+        env.raw(lambda key=own, kind=kind: env.graph.upsert_node(kind, key, {"pack_id": PACK, "title": key}, "evidence"))
+        env.raw(lambda key=own, kind=kind: env.graph.upsert_edge(kind, key, "supports", "Claim", "c", {"pack_id": PACK}))
     _support(env, "ev-1")
     with pytest.raises(RelationLimitError, match="has 1 already"):
         _support(env, "ev-2")

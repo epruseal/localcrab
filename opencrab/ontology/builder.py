@@ -808,8 +808,8 @@ class OntologyBuilder:
         pack_id = str(stored.get("pack_id") or "")
         before = claim_status.status_of(stored)
         claim_status.check_change(before, status)
-        # The graph puts the space into the properties. The other stores do not have it there.
-        properties = {key: value for key, value in stored.items() if key != "space"}
+        # The graph adds the id and the space to the properties. The other stores do not have them there.
+        properties = {key: value for key, value in stored.items() if key not in ("id", "space")}
         if before != status:
             properties["status"] = status
         return ClaimStatusChange(
