@@ -394,7 +394,8 @@ def test_pack_ingest_says_that_the_edge_conflicts(either, era):
     body = _body(result)
     assert result["isError"] is True
     assert body["edge_errors"] == [f"from925→to925: {CONFLICT}"], body
-    assert body["retryable"] is True and body["added_edges"] == 0
+    assert body["retryable"] is False and body["reject_codes"] == ["edge_identity_conflict"], body
+    assert body["added_edges"] == 0
     assert "stored-993" not in result["content"][0]["text"]
     assert _edge(either) == before
     either.billing.on_ingest.assert_not_called()

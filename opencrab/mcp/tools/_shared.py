@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from opencrab.mcp.tools import (
     WRITE_TOOLS,
-    _clean_meta,
     _clean_str,
     _get_context,
     _lock_data_dir,
@@ -27,7 +26,6 @@ from opencrab.mcp.tools import (
 
 __all__ = [
     "WRITE_TOOLS",
-    "_clean_meta",
     "_clean_str",
     "_get_context",
     "_lock_data_dir",

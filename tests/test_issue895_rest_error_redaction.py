@@ -442,6 +442,7 @@ class _ForeignStoreError:
 
 _RECEIPT_EDGE = {"from_space": "resource", "from_id": "doc1", "relation": "contains",
                  "to_space": "evidence", "to_id": "tu1", "pack_id": "pack-a"}
+_INGEST_EDGE = {key: value for key, value in _RECEIPT_EDGE.items() if key != "pack_id"}
 
 
 @pytest.fixture
@@ -478,7 +479,7 @@ def test_edge_receipt_has_no_stored_node_type(stack_client):
         "has an invalid node_type (str))"
     )
     assert secret not in str(graph_tools.ontology_add_edge(**_RECEIPT_EDGE))
-    assert secret not in str(pack_tools.pack_ingest("pack-a", edges=[_RECEIPT_EDGE]))
+    assert secret not in str(pack_tools.pack_ingest("pack-a", edges=[_INGEST_EDGE]))
 
 
 @pytest.mark.parametrize("route", ["rest", "mcp", "pack_ingest"])
@@ -499,7 +500,7 @@ def test_foreign_lookup_failure_receipt_carries_type_name(stack_client, monkeypa
     elif route == "mcp":
         text = graph_tools.ontology_add_edge(**_RECEIPT_EDGE)["stores"]["graph"]
     else:
-        text = pack_tools.pack_ingest("pack-a", edges=[_RECEIPT_EDGE])["edge_errors"][0]
+        text = pack_tools.pack_ingest("pack-a", edges=[_INGEST_EDGE])["edge_errors"][0]
     assert secret not in text and "GraphReadCapabilityUnavailable" in text
 
 

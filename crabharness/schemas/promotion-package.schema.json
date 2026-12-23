@@ -24,7 +24,7 @@
           "node_id": { "type": "string" },
           "properties": { "type": "object" }
         },
-        "additionalProperties": true
+        "additionalProperties": false
       }
     },
     "edges": {
@@ -38,9 +38,10 @@
           "relation": { "type": "string" },
           "to_space": { "type": "string" },
           "to_id": { "type": "string" },
+          "id": {},
           "properties": { "type": "object" }
         },
-        "additionalProperties": true
+        "additionalProperties": false
       }
     },
     "evidence_refs": {

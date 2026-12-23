@@ -10,6 +10,8 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+from opencrab.pack.request_items import item_problems, package_problem
+
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
 logger = logging.getLogger(__name__)
@@ -42,7 +44,7 @@ def _plan_promotion(
     dry_run: bool = False,
     pack_id: str | None = None,
 ) -> Any:
-    if dry_run:
+    if dry_run or package_problem(package):
         return None
     from crabharness.models import PromotionPackage
 
@@ -50,13 +52,14 @@ def _plan_promotion(
     from opencrab.pack.prepared_write import plan_nodes
 
     promo = PromotionPackage.model_validate(package)
+    refused = item_problems("node", package.get("nodes", []))
     ctx = get_context()
     return plan_nodes(
         graph=ctx["graph"], docs=ctx["docs"], vector=ctx["vector"], sql=ctx["sql"], principal=current_principal(),
         pack_id=pack_id,
         nodes=[
             {"space": n.space, "node_type": n.node_type, "node_id": n.node_id, "properties": n.properties or {}}
-            for n in promo.nodes
+            for index, n in enumerate(promo.nodes) if index not in refused
         ],
     )
 
@@ -151,13 +154,21 @@ def harness_promotion_apply(
         promo = PromotionPackage.model_validate(package)
     except Exception as exc:
         return {"error": safe_tool_error("harness_promotion_apply", exc)}
+    # #1166: the model accepts a name that it does not know and drops what is under it.
+    if problem := package_problem(package):
+        return {"error": problem}
+    refused_nodes = item_problems("node", package.get("nodes", []))
+    refused_edges = item_problems("edge", package.get("edges", []))
 
     node_receipts: list[dict[str, Any]] = []
     edge_receipts: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
     if dry_run:
-        for node in promo.nodes:
+        for index, node in enumerate(promo.nodes):
+            if index in refused_nodes:
+                errors.append({"index": index, "error": refused_nodes[index]})
+                continue
             r = validate_node(node.space, node.node_type, node.properties or {})
             if not r.valid:
                 errors.append({"node_id": node.node_id, "error": r.error})
@@ -171,7 +182,10 @@ def harness_promotion_apply(
         # #40: grammar only. Like the node loop above, this reads no store.
         # The live write checks endpoint existence, property rules and pack
         # permission; this branch does not.
-        for edge in promo.edges:
+        for index, edge in enumerate(promo.edges):
+            if index in refused_edges:
+                errors.append({"index": index, "error": refused_edges[index]})
+                continue
             er = validate_edge(edge.from_space, edge.to_space, edge.relation)
             if not er.valid:
                 errors.append({
@@ -195,7 +209,7 @@ def harness_promotion_apply(
 
     from opencrab.auth import current_principal
     from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
-    from opencrab.mcp.tools import _clean_meta, _get_context
+    from opencrab.mcp.tools import _get_context
     from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
     from opencrab.pack.ownership import (
         PackForbiddenError,
@@ -240,6 +254,9 @@ def harness_promotion_apply(
 
     for index, node in enumerate(promo.nodes):
         item = {"node_id": node.node_id, "index": index}
+        if index in refused_nodes:
+            errors.append({"index": index, "error": refused_nodes[index]})
+            continue
         try:
             result = builder.add_node(
                 space=node.space,
@@ -266,6 +283,9 @@ def harness_promotion_apply(
 
     for index, edge in enumerate(promo.edges):
         item = {"edge": f"{edge.from_id}-[{edge.relation}]->{edge.to_id}", "index": index}
+        if index in refused_edges:
+            errors.append({"index": index, "error": refused_edges[index]})
+            continue
         try:
             result = builder.add_edge(
                 from_space=edge.from_space,
@@ -275,7 +295,7 @@ def harness_promotion_apply(
                 to_id=edge.to_id,
                 # #39: same properties handling as ontology_add_edge; the
                 # builder and graph store apply the shared validation.
-                properties=_clean_meta(edge.properties or {}),
+                properties=edge.properties or {},
                 pack_id=target_pack_id,
             )
             stores = result.get("stores")

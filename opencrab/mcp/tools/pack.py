@@ -21,22 +21,28 @@ from typing import Any
 
 from opencrab.common.graph_identity import (
     EdgeIdentityConflict,
+    GraphPropertyValidationError,
     GraphReadCapabilityUnavailable,
     NodeIdentityConflict,
 )
 from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.common.text import slugify
+from opencrab.grammar.validator import GrammarValidationError
 from opencrab.observability.error_origin import receipt_text, type_or_action
 from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, TEXT_DIGEST_CHARS, derive_text_id
+from opencrab.pack.request_items import item_problem, request_problems, text_problem
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
     REJECT_DERIVED_CONFLICT,
+    REJECT_EDGE_CONFLICT,
     REJECT_FOREIGN_PACK,
     REJECT_GRAMMAR,
+    REJECT_ITEM,
     REJECT_NODE_CONFLICT,
     REJECT_RESERVED_ID,
     REJECT_SOURCE_INPUT,
     EdgeSpaceMismatchError,
+    IdentityUnverifiableError,
     IdentityWriteRejectedError,
     RelationLimitError,
     derived_conflict_message,
@@ -257,6 +263,20 @@ def _derivable_source(ctx: dict[str, Any], node_id: str, pack_id: str) -> bool |
     )
 
 
+def _other_node_holds(ctx: dict[str, Any], source_id: str) -> bool:
+    """Does a node of another type have the id of a source (#1166)?
+
+    ``write_source`` replaces a TextUnit of the source, so a conflict on a TextUnit is a
+    race and a resend can succeed. It never replaces a node of another type. A read
+    that cannot tell gives False.
+    """
+    try:
+        rows = ctx["graph"].get_nodes_by_id(source_id)
+    except Exception:  # noqa: BLE001 -- cannot tell
+        return False
+    return isinstance(rows, list) and len(rows) == 1 and rows[0].get("node_type") not in (None, "TextUnit")
+
+
 def _derived_text_ids(source_id: str, text: str) -> tuple[str | None, str | None]:
     """The two derived ids for a text whose source id is taken, in the order of use (#470, #483)."""
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:TEXT_DIGEST_CHARS]
@@ -339,20 +359,22 @@ def _content_texts(
     다른 글을 임베딩할 수 있다.
     """
     from opencrab.common.graph_identity import NodeIdentityConflict
-    from opencrab.mcp.tools import _clean_meta, _clean_str
     from opencrab.pack.prepared_write import planned_node
 
     graph = ctx["graph"]
     planned: dict[str, str | None] = {}  # id마다 먼저 쓸 노드의 지문
     seen = _PlannedRows(graph)
+    invalid: set[str | None] = set()
     for item in nodes or []:
+        if item_problem("node", item):
+            invalid.add(_item_id(item))
+            continue
         try:
-            node = {key: _clean_str(item.get(key, "")) for key in ("space", "node_type", "node_id")}
-            props = dict(_clean_meta(item.get("properties") or {}))
+            props = dict(item.get("properties") or {})
             apply_pack_tag(props, pack_id)
-            node["properties"] = props
+            node = {**item, "properties": props}
             made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"])
-        except (ValueError, TypeError, AttributeError, NodeIdentityConflict):
+        except (ValueError, TypeError, NodeIdentityConflict):
             continue
         if _node_probe_conflict(ctx, node["space"], node["node_type"], node["node_id"], pack_id):
             continue
@@ -362,14 +384,15 @@ def _content_texts(
         if made and planned[node["node_id"]] == digest:  # 다르면 앞 노드가 먼저 쓰여 그래프가 이 노드를 거부한다.
             yield [made]
 
-    if not (text and source_id) or is_reserved_id(source_id):
+    if not (text and source_id) or is_reserved_id(source_id) or _text_errors(text, source_id, metadata):
         return
-    text = _clean_str(text)
+    if source_id in invalid - planned.keys():
+        return
     if not text_as_node:
         if not _source_probe_conflict(ctx, source_id, pack_id):
             yield [text]
         return
-    props = _text_node_props(pack_id, text, _clean_meta(metadata))
+    props = _text_node_props(pack_id, text, metadata)
 
     def made_at(slot: str, slot_props: dict[str, Any]) -> str | None:
         """이 자리에 쓸 때 임베딩할 글. ``None``이면 그래프가 신원 충돌로 거부한다."""
@@ -425,7 +448,7 @@ def _text_landed(stores: dict[str, Any]) -> bool:
 
 def _store_text_under_derived_id(
     ctx: dict[str, Any], pack_id: str, source_id: str, derived_id: str,
-    node_props: dict[str, Any], node_errors: list[str], stores: dict[str, Any],
+    node_props: dict[str, Any], node_errors: list[str], stores: dict[str, Any], final_rejections: list[str],
     *, defer_conflict: bool = False,
     create_load: bool = False,
 ) -> tuple[str, dict[str, Any]]:
@@ -437,15 +460,12 @@ def _store_text_under_derived_id(
     a pack fork remaps. A node at ``source_id`` itself does not carry it (#1152).
 
     Return ``(outcome, receipt)``. The receipt is the result of ``add_node``, or an
-    empty dict when no call returned one. The outcome is one of five values.
+    empty dict when no call returned one. The outcome is one of four values.
     ``"stored"``: the receipt reports no store failures. Optional stores can
     still be unavailable.
     ``"failed"``: ``add_node`` reported a store failure. The graph write may have landed.
-    ``"rejected"``: an exception in this stage, or an identity check that could
-    not verify ownership, refused the item. A resend can succeed.
-    ``"conflict"``: a foreign pack owns the derived id, or the graph refused it
-    with an identity conflict (#480). Callers treat it as ``"rejected"`` and
-    count it as a final rejection.
+    ``"rejected"``: an identity check or an exception refused the item. When a
+    resend cannot succeed (#480), the code is added to ``final_rejections``.
     ``"occupied"``: only with ``defer_conflict`` true (#483). The ownership probe
     passed and the graph refused the id with an identity conflict. The function
     then reports nothing, so the caller can try the next slot.
@@ -462,7 +482,9 @@ def _store_text_under_derived_id(
             msg = _identity_reject_message("node", source_id, reason)
             node_errors.append(msg)
             stores["evidence_node"] = msg
-            return ("rejected" if reason == CONFLICT_UNVERIFIABLE else "conflict"), {}
+            if reason != CONFLICT_UNVERIFIABLE:
+                final_rejections.append(REJECT_DERIVED_CONFLICT)
+            return "rejected", {}
         result = ctx["builder"].add_node(
             space="evidence", node_type="TextUnit", node_id=derived_id,
             properties=props, pack_id=pack_id,
@@ -474,10 +496,12 @@ def _store_text_under_derived_id(
         node_errors.append(derived_conflict_message(source_id, derived_id))
         stores["evidence_node"] = "rejected (derived id conflict)"
         logger.warning("_ingest_into_pack: derived id conflict for %s", source_id)
-        return "conflict", {}
+        final_rejections.append(REJECT_DERIVED_CONFLICT)
+        return "rejected", {}
     except ValueError as exc:
         node_errors.append(f"{source_id} (evidence/TextUnit): {client_error_text('_ingest_into_pack', exc)}")
         stores["evidence_node"] = f"error: {type_or_action(exc)}"
+        final_rejections.extend(_final_codes(exc))
         return "rejected", {}
     except Exception as exc:  # noqa: BLE001 -- per-item report, as the text branch does
         node_errors.append(
@@ -493,6 +517,37 @@ def _store_text_under_derived_id(
         return "failed", receipt
     stores["evidence_node"] = f"ok (derived id for {source_id})"
     return "stored", receipt
+
+
+def _final_codes(exc: Exception) -> list[str]:
+    """The reject code of an exception that the same input always meets, or none (#480, #1158, #1166).
+
+    An exception that is not in this list can come from the state of a store. A
+    resend can then succeed.
+    """
+    if isinstance(exc, IdentityUnverifiableError):
+        return []
+    for types, code in (
+        (IdentityWriteRejectedError, REJECT_FOREIGN_PACK),
+        ((GrammarValidationError, EdgeSpaceMismatchError, RelationLimitError), REJECT_GRAMMAR),
+        (GraphPropertyValidationError, REJECT_ITEM),
+        (EdgeIdentityConflict, REJECT_EDGE_CONFLICT),
+    ):
+        if isinstance(exc, types):
+            return [code]
+    return []
+
+
+def _item_id(item: Any) -> str | None:
+    """The id of a node item that the shape check refused, when it has a usable one."""
+    node_id = item.get("node_id") if isinstance(item, dict) else None
+    return node_id if isinstance(node_id, str) and node_id else None
+
+
+def _text_errors(text: Any, source_id: Any, metadata: dict[str, Any]) -> list[str]:
+    """Why the text of a request cannot be stored as sent (#1166). It reads no store."""
+    named = {**{key: value for key, value in metadata.items() if isinstance(value, str)}, "text": text, "source_id": source_id}
+    return [f"{name}: {problem}" for name, value in named.items() if (problem := text_problem(value))]
 
 
 def _refused(receipt: Any) -> str | None:
@@ -616,6 +671,8 @@ def _ingest_into_pack(
         is ``"deferred (node with this id not written)"``. When another item
         with that id landed in the graph, the function stores the text as usual.
         A resend that writes the node stores the text by the rules above.
+        The text also waits when the shape check refused that node (#1166). That
+        refusal is final: the caller corrects the node and sends both again.
 
         A partial result carries ``retryable`` and, when it is False,
         ``reject_codes`` (#480). The table "pack_ingest partial 결과의 retryable
@@ -636,8 +693,8 @@ def _ingest_into_pack(
         GraphWriteUnavailable,
         NodeIdentityConflict,
     )
-    from opencrab.grammar.validator import GrammarValidationError, validate_edge, validate_node
-    from opencrab.mcp.tools import _clean_meta, _clean_str, _get_context
+    from opencrab.grammar.validator import validate_edge, validate_node
+    from opencrab.mcp.tools import _get_context
     from opencrab.ontology.builder import (
         VECTOR_OF_SOURCE,
         store_write_failures,
@@ -678,13 +735,19 @@ def _ingest_into_pack(
     # an id that a node of this request still needs.
     landed_ids: set[str] = set()
     unsettled_ids: set[str] = set()
+    # #1166: the reject code of a node item that is final and can name a node that does not exist.
+    refused_nodes: dict[str, str] = {}
 
-    for item in nodes or []:
-        item_node_id = ""
+    for index, item in enumerate(nodes or []):
+        problem = item_problem("node", item)
+        if problem:
+            node_errors.append(f"nodes[{index}]: {problem}")
+            final_rejections.append(REJECT_ITEM)
+            if node_id := _item_id(item):
+                refused_nodes[node_id] = REJECT_ITEM
+            continue
+        item_space, item_node_type, item_node_id = item["space"], item["node_type"], item["node_id"]
         try:
-            item_space = _clean_str(item.get("space", ""))
-            item_node_type = _clean_str(item.get("node_type", ""))
-            item_node_id = _clean_str(item.get("node_id", ""))
             # Grammar validation BEFORE the probes, not just inside
             # builder.add_node afterwards: no store sees a node_type that the
             # whitelist did not accept. validate_node reads no store, so
@@ -701,6 +764,7 @@ def _ingest_into_pack(
                 # below that this fix targets.
                 node_errors.append(f"{item_node_id}: {exc}")
                 final_rejections.append(REJECT_GRAMMAR)
+                refused_nodes.setdefault(item_node_id, REJECT_GRAMMAR)
                 continue
             if is_reserved_id(item_node_id):
                 node_errors.append(_reserved_message("node", item_node_id))
@@ -718,7 +782,7 @@ def _ingest_into_pack(
                 else:
                     unsettled_ids.add(item_node_id)
                 continue
-            props = dict(_clean_meta(item.get("properties") or {}))
+            props = dict(item.get("properties") or {})
             _warn_dropped_alias(apply_pack_tag(props, pack_id), "node", item_node_id)
             node_result = ctx["builder"].add_node(
                 space=item_space,
@@ -736,9 +800,7 @@ def _ingest_into_pack(
             refused = refused or _refused(node_result)
             failures = store_write_failures(node_stores or {})
             if failures:
-                node_errors.append(
-                    f"{item.get('node_id', '?')}: " + "; ".join(failures)
-                )
+                node_errors.append(f"{item_node_id}: " + "; ".join(failures))
             else:
                 added_nodes += 1
             if store_write_succeeded(node_stores or {}, "graph"):
@@ -751,29 +813,34 @@ def _ingest_into_pack(
             # different node. This is an intended per-item rejection.
             # ontology_add_node and the legacy text branch report it the same
             # way. Log no traceback for it.
-            node_errors.append(node_conflict_message(item.get("node_id", "?")))
+            node_errors.append(node_conflict_message(item_node_id))
             final_rejections.append(REJECT_NODE_CONFLICT)
-            logger.warning("_ingest_into_pack: node identity conflict for %s", item.get("node_id", "?"))
+            logger.warning("_ingest_into_pack: node identity conflict for %s", item_node_id)
         except ClaimStatusError as exc:
             # #1090: the text is a fixed rule, and a resend gets the same answer.
             node_errors.append(f"{item_node_id}: {exc}")
             final_rejections.append(REJECT_GRAMMAR)
-        except GrammarValidationError as exc:
-            # #480: the builder's grammar verdict on the node (a property check) is
-            # final. The text stays the generic safe text.
-            node_errors.append(f"{item.get('node_id', '?')}: {safe_tool_error('_ingest_into_pack', exc)}")
-            final_rejections.append(REJECT_GRAMMAR)
+            refused_nodes.setdefault(item_node_id, REJECT_GRAMMAR)
         except Exception as exc:
-            node_errors.append(f"{item.get('node_id', '?')}: {safe_tool_error('_ingest_into_pack', exc)}")
-            unsettled_ids.add(item_node_id)
+            # #480: the builder's grammar verdict on the node (a property check) is
+            # final. Its text can quote a property value, so the generic safe text stays.
+            node_errors.append(f"{item_node_id}: {safe_tool_error('_ingest_into_pack', exc)}")
+            codes = _final_codes(exc)
+            final_rejections.extend(codes)
+            if codes:
+                refused_nodes.setdefault(item_node_id, codes[0])
+            else:
+                unsettled_ids.add(item_node_id)
 
-    for item in edges or []:
+    for index, item in enumerate(edges or []):
+        problem = item_problem("edge", item)
+        if problem:
+            edge_errors.append(f"edges[{index}]: {problem}")
+            final_rejections.append(REJECT_ITEM)
+            continue
+        item_from_space, item_from_id, item_relation = item["from_space"], item["from_id"], item["relation"]
+        item_to_space, item_to_id = item["to_space"], item["to_id"]
         try:
-            item_from_space = _clean_str(item.get("from_space", ""))
-            item_from_id = _clean_str(item.get("from_id", ""))
-            item_relation = _clean_str(item.get("relation", ""))
-            item_to_space = _clean_str(item.get("to_space", ""))
-            item_to_id = _clean_str(item.get("to_id", ""))
             # Same ordering rule as the node loop above: `relation` must clear
             # the whitelist before any store sees it.
             try:
@@ -817,7 +884,21 @@ def _ingest_into_pack(
             except GraphReadCapabilityUnavailable as exc:
                 edge_errors.append(f"{item_from_id}->{item_to_id}: {receipt_text(exc)}")
                 continue
-            if from_type is None or to_type is None:
+            missing = [
+                (space, node_id) for space, node_id, node_type in (
+                    (item_from_space, item_from_id, from_type), (item_to_space, item_to_id, to_type),
+                ) if node_type is None
+            ]
+            if missing and lookup is not None:
+                # #1166: the same words as the receipt of ``ontology_add_edge``.
+                edge_errors.append(
+                    f"{item_from_id}->{item_to_id}: no match (missing node: {', '.join(map('/'.join, missing))}); "
+                    "write the node first, then send the edge again"
+                )
+                # The same request writes this node, and it always refuses it.
+                final_rejections.extend([refused_nodes[key] for _, key in missing if key in refused_nodes][:1])
+                continue
+            if missing:
                 edge_errors.append(
                     _identity_reject_message(
                         "edge", f"{item_from_id}->{item_to_id}", "unverifiable"
@@ -837,7 +918,7 @@ def _ingest_into_pack(
                     final_rejections.append(REJECT_FOREIGN_PACK)
                 continue
 
-            props = dict(_clean_meta(item.get("properties") or {}))
+            props = dict(item.get("properties") or {})
             _warn_dropped_alias(apply_pack_tag(props, pack_id), "edge", item.get("id") or "?")
             edge_result = ctx["builder"].add_edge(
                 from_space=item_from_space,
@@ -856,52 +937,47 @@ def _ingest_into_pack(
             refused = refused or _refused(edge_result)
             failures = store_write_failures(edge_stores or {})
             if failures:
-                edge_errors.append(
-                    f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
-                    + "; ".join(failures)
-                )
+                edge_errors.append(f"{item_from_id}→{item_to_id}: " + "; ".join(failures))
             else:
                 added_edges += 1
             if isinstance(edge_result, dict):
                 warnings.extend(edge_result.get("warnings", []))
             if store_write_succeeded(edge_stores or {}, "graph"):
                 billable_write = True
-        except EdgeIdentityConflict as exc:
-            # #993: the text names the edge of the request only.
-            edge_errors.append(
-                f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
-                f"{client_error_text('_ingest_into_pack', exc)}"
-            )
+        except (
+            EdgeIdentityConflict, IdentityWriteRejectedError, EdgeSpaceMismatchError, RelationLimitError,
+            GraphPropertyValidationError,
+        ) as exc:
+            # The text names the edge of the request (#993) and its endpoints, and never the other pack (#353).
+            # Both endpoints passed the owner check before it names their spaces and edges (#1103, #1093).
+            edge_errors.append(f"{item_from_id}→{item_to_id}: {client_error_text('_ingest_into_pack', exc)}")
+            final_rejections.extend(_final_codes(exc))
             logger.warning(
-                "_ingest_into_pack: edge identity conflict for %s -> %s",
-                item.get("from_id", "?"), item.get("to_id", "?"),
+                "_ingest_into_pack: edge refused for %s -> %s (%s)", item_from_id, item_to_id, type(exc).__name__,
             )
-        except IdentityWriteRejectedError as exc:
-            # #353: the text names the endpoint of the request and tells the rule. It never names the other pack.
-            edge_errors.append(
-                f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
-                f"{client_error_text('_ingest_into_pack', exc)}"
-            )
-            logger.warning(
-                "_ingest_into_pack: edge refused for %s -> %s (%s)",
-                item.get("from_id", "?"), item.get("to_id", "?"), type(exc).__name__,
-            )
-        except (EdgeSpaceMismatchError, RelationLimitError) as exc:
-            # #1103, #1093: both endpoints passed the owner check, so the text can name their spaces and edges.
-            edge_errors.append(
-                f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
-                f"{client_error_text('_ingest_into_pack', exc)}"
-            )
-            final_rejections.append(REJECT_GRAMMAR)
         except Exception as exc:
-            edge_errors.append(
-                f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
-                f"{safe_tool_error('_ingest_into_pack', exc)}"
-            )
+            edge_errors.append(f"{item_from_id}→{item_to_id}: {safe_tool_error('_ingest_into_pack', exc)}")
+            final_rejections.extend(_final_codes(exc))
 
     text_ingested = False
     text_rejected = False
-    if text and source_id and source_id in unsettled_ids - landed_ids:
+    text_errors = _text_errors(text, source_id, metadata or {}) if text and source_id else []
+    if text_errors:
+        # #1166: the text is stored as sent or not at all.
+        node_errors.append("; ".join(text_errors))
+        stores["evidence_node"] = "rejected (invalid text)"
+        text_rejected = True
+        final_rejections.append(REJECT_ITEM)
+    elif text and source_id and source_id not in landed_ids and refused_nodes.get(source_id) == REJECT_ITEM:
+        # #1166: as below, but the caller must correct the node first.
+        node_errors.append(
+            f"{source_id} (evidence/TextUnit): not written because the node with "
+            "this id in the same request is invalid; correct the node and send both again"
+        )
+        stores["evidence_node"] = "rejected (node with this id is invalid)"
+        text_rejected = True
+        final_rejections.append(REJECT_ITEM)
+    elif text and source_id and source_id in unsettled_ids - landed_ids:
         # #484: a node of this request with this id did not reach the graph,
         # and a resend can write it. Storing the text now would take the id and
         # make that resend a final identity conflict. The text waits for the
@@ -919,8 +995,7 @@ def _ingest_into_pack(
         text_rejected = True
         final_rejections.append(REJECT_RESERVED_ID)
     elif text and source_id:
-        text = _clean_str(text)
-        meta = _clean_meta(metadata or {})
+        meta = dict(metadata or {})
         _warn_dropped_alias(apply_pack_tag(meta, pack_id), "source", source_id)
         # issue #52 follow-up: the legacy branch below (text_as_node=False)
         # writes this same `meta` into both the vector store (hybrid.ingest)
@@ -1031,7 +1106,7 @@ def _ingest_into_pack(
                     )
                     outcome, receipt = _store_text_under_derived_id(
                         ctx, pack_id, source_id, slot, slot_props,
-                        node_errors, stores, defer_conflict=True, create_load=create_load,
+                        node_errors, stores, final_rejections, defer_conflict=True, create_load=create_load,
                     )
                     if outcome == "occupied" and stored is None:
                         if slot2_id is None:
@@ -1040,16 +1115,15 @@ def _ingest_into_pack(
                             logger.warning(
                                 "_ingest_into_pack: derived id conflict for %s", source_id
                             )
-                            outcome = "conflict"
+                            final_rejections.append(REJECT_DERIVED_CONFLICT)
+                            outcome = "rejected"
                         else:
                             slot = slot2_id
                             outcome, receipt = _store_text_under_derived_id(
                                 ctx, pack_id, source_id, slot, node_props,
-                                node_errors, stores, create_load=create_load,
+                                node_errors, stores, final_rejections, create_load=create_load,
                             )
-                    text_rejected = outcome in ("rejected", "conflict")
-                    if outcome == "conflict":
-                        final_rejections.append(REJECT_DERIVED_CONFLICT)
+                    text_rejected = outcome == "rejected"
                     if outcome in ("stored", "occupied"):
                         evidence_node = slot
                     if outcome == "stored" and not kept_as_is:
@@ -1074,6 +1148,9 @@ def _ingest_into_pack(
                         billable_write = True
             except Exception as exc:
                 node_errors.append(f"{source_id} (evidence/TextUnit): {safe_tool_error('_ingest_into_pack', exc)}")
+                codes = _final_codes(exc)
+                final_rejections.extend(codes)
+                text_rejected = bool(codes)
                 # Same shape as builder.py's _safe_store_status(exc) -- the
                 # exception's type name only, never str(exc) -- kept inline
                 # here (not imported) since this is the only pack.py site
@@ -1129,6 +1206,11 @@ def _ingest_into_pack(
                     node_errors.append(f"{source_id} (evidence/TextUnit): {client_error_text('_ingest_into_pack', exc)}")
                     if invalid_input:
                         final_rejections.append(REJECT_SOURCE_INPUT)
+                    elif isinstance(exc, NodeIdentityConflict):
+                        if _other_node_holds(ctx, source_id):
+                            final_rejections.append(REJECT_NODE_CONFLICT)
+                    else:
+                        final_rejections.extend(_final_codes(exc))
                 else:
                     stores.update(write_result.get("stores", {}))
 
@@ -1385,7 +1467,7 @@ def content_pack_list(
         agg = graph_agg.get(pid)
         if node_count_known:
             node_count = agg["node_count"] if agg else 0
-            if node_count < (min_nodes or 0):
+            if node_count < min_nodes:
                 continue
         else:
             node_count = None
@@ -1882,6 +1964,12 @@ _PARTIAL_HINT = (
 )
 
 
+#: The fixed text of a ``pack_create`` with an item that can never be stored (#1166).
+_CREATE_REFUSED_ERROR = (
+    "no pack was created and nothing was written: correct the items in node_errors and edge_errors, "
+    "then send the whole request again"
+)
+
 #: The fixed text of a ``pack_create`` whose content was only partly stored (#928).
 _CREATE_PARTIAL_ERROR = (
     "the pack was created, but some of its content was not stored; see node_errors, edge_errors "
@@ -2128,7 +2216,7 @@ def _plan_create(
 
     principal = current_principal()
     slug, error = _requested_pack_id(title, pack_id)
-    if error is not None or not _object_items(nodes, edges):
+    if error is not None or request_problems(nodes, edges, text=text, title=title, description=description):
         return None
     ctx = get_context()
     if not getattr(ctx["graph"], "available", False):
@@ -2145,14 +2233,6 @@ def _plan_create(
         "nodes": nodes, "text": text, "source_id": _text_source_id(target, title, text),
         "metadata": {"title": names["title"], "source": "pack_create"}, "text_as_node": text_as_node,
     }, resumed=unfinished is not None)
-
-
-def _object_items(*groups: Any) -> bool:
-    """Is each given group a list of objects? None and an empty group count as absent."""
-    return all(
-        not items or (isinstance(items, list) and all(isinstance(item, dict) for item in items))
-        for items in groups
-    )
 
 
 @tool(
@@ -2246,7 +2326,10 @@ def _object_items(*groups: Any) -> bool:
         "operator must remove it before you send the request again. "
         "An operator can remove an unfinished pack with delete_pack. "
         "If the response has an error and registry_status ready, the pack exists but some content was not "
-        "stored: send only the failed items to pack_ingest.\n\n"
+        "stored: send only the failed items to pack_ingest. "
+        "An item with an unknown key, a missing key, an id that is not a string, or a value that is not JSON "
+        "stops the whole request before a pack exists: put attributes inside properties. node_errors and "
+        "edge_errors name each such item.\n\n"
         + _NINE_SPACE_HINT
     ),
     argument_details={
@@ -2327,10 +2410,11 @@ def pack_create(
     slug, error = _requested_pack_id(title, pack_id)
     if error is not None:
         return error
-    if not _object_items(nodes, edges):
-        # #939: such an item stops the content load, and the same request would
-        # stop at it again. Refuse it before the reservation.
-        return {"error": "nodes and edges must be arrays of objects"}
+    problems = request_problems(nodes, edges, text=text, title=title, description=description)
+    if problems:
+        # #939, #1166: an item with a wrong form is never stored. Refuse the request before the
+        # reservation, so that the caller corrects it and sends it again as a whole.
+        return {"error": _CREATE_REFUSED_ERROR, **problems}
 
     ctx = _get_context()
     graph = ctx["graph"]
@@ -2464,6 +2548,7 @@ def _plan_ingest(
     except PackNotFoundError:
         if (
             create_if_missing is not True or not isinstance(requested, str)
+            or _creation_problems(nodes, edges, text, title, source_id, create_title)
             or not _creatable(pack_id, nodes, edges, text)
         ):
             return None
@@ -2593,7 +2678,7 @@ def _plan_ingest(
         "It keeps the title of the pack and returns created=true and resumed=true. "
         "A server on PostgreSQL never continues an unfinished pack: an operator must remove it with "
         "delete_pack, and then you create the content again with pack_create. "
-        "In the other cases the server creates no pack, writes nothing, and gives the same response "
+        "In the other cases the server creates no pack, writes nothing, and gives the same error "
         "as a call without the flag. These cases are a pack of another owner, "
         "a pack of yours in registry status partial, an unfinished pack of yours that the server does "
         "not continue, "
@@ -2603,7 +2688,10 @@ def _plan_ingest(
         "That response is the not-found error, except for a public ready pack of another owner, "
         "which gets PACK_NOT_WRITABLE. "
         "The tool lists a node or text whose id already names a different node in node_errors. "
-        "It does not write that item. It still processes the rest of the request.\n\n"
+        "It does not write that item. It still processes the rest of the request. "
+        "An item with an unknown key, a missing key, an id that is not a string, or a value that is not JSON "
+        "is also refused: put attributes inside properties. When the pack must be created, one such "
+        "item stops the whole request, and the response names it in node_errors or edge_errors.\n\n"
         + _NINE_SPACE_HINT
     ),
     argument_details={
@@ -2615,7 +2703,7 @@ def _plan_ingest(
             "If you already own a ready pack with that id, the server ingests into it and returns "
             "created=false. The created key appears only when this flag is the boolean true and "
             "the call reaches the ingest. "
-            "The server creates nothing and gives the same response as without the flag for: "
+            "The server creates nothing and gives the error of a call without the flag for: "
             "a pack of another owner, a pack of yours in registry status partial, an unfinished "
             "pack of yours with items that are not in the request or on PostgreSQL, an unfinished "
             "fork, a pack of another owner "
@@ -2840,34 +2928,23 @@ def _pack_ingest_content(
     )
 
 
-def _creatable_content(nodes: Any, edges: Any, text: Any) -> bool:
-    """Is this content enough to create a pack for (#584)?
+def _creatable(pack_id: str, *content: Any) -> bool:
+    """Does the request name a valid pack id and give any content (#584)?
 
-    Two separate checks. Form: each given argument (not None) has its
-    schema shape -- ``text`` is a str, ``nodes`` and ``edges`` are lists of
-    dicts (an empty list included). Presence: at least one of them is
-    non-empty. A value that fails the form check would reach the ingest
-    converted (``text=41`` stored as "41") after the pack already exists.
-
-    The existing-pack path keeps its own looser check and its per-item
-    error reports. JSON null counts as an omitted argument, as it does there.
+    ``request_problems`` checks the form of the content.
     """
-    if text is not None and not isinstance(text, str):
-        return False
-    for items in (nodes, edges):
-        if items is not None and not (
-            isinstance(items, list) and all(isinstance(item, dict) for item in items)
-        ):
-            return False
-    return bool(text or nodes or edges)
-
-
-def _creatable(pack_id: str, nodes: Any, edges: Any, text: Any) -> bool:
-    """Can ``create_if_missing`` make this pack, as far as the request itself tells?"""
     from opencrab.pack.ownership import PACK_ID_BUDGET, validate_pack_id_format
 
-    return _creatable_content(nodes, edges, text) and (
-        validate_pack_id_format(pack_id, max_len=PACK_ID_BUDGET) is None
+    return any(content) and validate_pack_id_format(pack_id, max_len=PACK_ID_BUDGET) is None
+
+
+def _creation_problems(
+    nodes: Any, edges: Any, text: Any, title: Any, source_id: Any, create_title: Any,
+) -> dict[str, list[str]]:
+    """The wrong items and texts of a request that must create its pack. A title that is no string is ignored."""
+    return request_problems(
+        nodes, edges, text=text, title=title, source_id=source_id,
+        create_title=create_title if isinstance(create_title, str) else None,
     )
 
 
@@ -2885,9 +2962,7 @@ def _missing_pack_names(
 
 def _ingest_metadata(title: str | None) -> dict[str, Any]:
     """The metadata that ``pack_ingest`` records with its text."""
-    from opencrab.mcp.tools import _clean_str
-
-    return {"title": _clean_str(title or ""), "source": "pack_ingest"}
+    return {"title": title or "", "source": "pack_ingest"}
 
 
 def _create_and_ingest(
@@ -2916,7 +2991,9 @@ def _create_and_ingest(
     The function returns ``not_found`` unchanged, and writes nothing, in these
     cases:
 
-    - the content fails ``_creatable_content``;
+    - the request gives no content;
+    - an item or a text of the request has a wrong form. The response then adds
+      ``node_errors`` and ``edge_errors`` (#1166). They come from the request only;
     - the id fails the ``pack_create`` explicit-id format check;
     - the registry has a row under the id, or the registry read fails. The one
       exception is, in SQLite, the caller's own ``creating`` row that no fork reserved and
@@ -2943,8 +3020,9 @@ def _create_and_ingest(
     """
     from opencrab.pack.ownership import reserve_exact_pack_id
 
-    if not _creatable(pack_id, nodes, edges, text):
-        return not_found
+    problems = _creation_problems(nodes, edges, text, title, source_id, create_title)
+    if problems or not _creatable(pack_id, nodes, edges, text):
+        return {**not_found, **problems}
 
     interrupted = _unfinished_creation(
         ctx, subject_id, pack_id, nodes=nodes, edges=edges, text=text, title=title, source_id=source_id,

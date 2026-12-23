@@ -231,7 +231,7 @@ def test_no_tool_runs_with_a_value_of_another_type(calls, name, key):
     if key in schema.get("required", []):
         assert ran == [] and repr(key) in error
     else:
-        assert error is None and ran[0][key] is None
+        assert error is None and ran == calls(name)[0]  # null은 생략이다(#1177). 함수가 받는 것이 같다.
 
 
 def test_a_whole_number_reaches_the_tool_as_an_integer(calls):
@@ -263,8 +263,21 @@ def test_a_change_type_that_says_nothing_is_the_default(dep, value):
     assert default["found"] and call(dep, "ontology_impact", node_id="ev-full", change_type=value) == default
 
 
-def test_a_null_minimum_lists_every_pack(dep):
-    assert call(dep, "content_pack_list", min_nodes=None) == call(dep, "content_pack_list")
+@pytest.mark.parametrize(("name", "arguments"), [
+    ("ontology_query", {"question": QUESTION}), ("ontology_list_nodes", {}), ("ontology_list_edges", {}),
+    ("content_pack_list", {}), ("content_pack_list", {"query": PACK}), ("ontology_impact", {"node_id": "ev-full"}),
+])
+def test_null_for_each_optional_argument_gives_the_default_answer(dep, name, arguments):
+    schema = _registry._REGISTRY[name].schema["inputSchema"]
+    nulls = dict.fromkeys(key for key in schema["properties"] if key not in arguments)
+    default = call(dep, name, **arguments)
+    assert "error" not in default and call(dep, name, **nulls, **arguments) == default
+
+
+def test_a_null_flag_saves_the_text_as_a_node(dep):
+    answer = call(dep, "pack_ingest", pack_id=PACK, text="널 깃발의 글", source_id="null-flag", text_as_node=None)
+    assert answer["status"] == "ok" and answer["evidence_node"] == "null-flag"
+    assert dep.docs.get_source_scoped_exact("null-flag", [PACK]) is None  # 앞 형식의 원문 행이 아니다.
 
 
 def test_the_log_has_the_argument_name_and_not_the_value(calls, caplog):

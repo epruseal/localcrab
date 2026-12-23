@@ -543,10 +543,10 @@ class TestMalformedInputCreatesNothing:
     def test_malformed_content_gets_not_found_and_writes_nothing(self, stack, content):
         result = _ingest(stack, pack_id="bad-content-584", create_if_missing=True, **content)
 
-        assert result == {
-            "error": "pack not found; use pack_create first",
-            "pack_id": "bad-content-584",
-        }
+        assert (result.pop("error"), result.pop("pack_id")) == (
+            "pack not found; use pack_create first", "bad-content-584",
+        )
+        assert result and set(result) <= {"node_errors", "edge_errors"}  # #1166: the reasons
         assert _pack_rows(stack["sql"], "bad-content-584") == []
         stack["billing"].on_ingest.assert_not_called()
 
