@@ -341,6 +341,13 @@ def _vector_orphan(w):
     w.run("docs", "DELETE FROM doc_sources WHERE source_id = ?", (RAW,))
 
 
+def _claim_without_evidence(w):
+    w.open()
+    w.call("ontology_add_node", space="claim", node_type="Claim", node_id=f"{A}-claim",
+           properties={"statement": "claim"}, pack_id=A)
+    w.close()
+
+
 def _registry_missing(w):
     w.run("sql", "DELETE FROM ontology_nodes WHERE node_id = ?", (f"{A}-e3",))
 
@@ -370,6 +377,7 @@ DEFECTS = {
     "edge_endpoint_type_differs": (_edge_type, "fail", f"{A}-e2", {A}),
     "edge_endpoint_owner_differs": (_edge_owner, "warn", f"{B}-e3", {A, B}),
     "edge_not_in_grammar": (_edge_grammar, "warn", f"{A}-e1 -[supports]-> {A}-e2", {A}),
+    "relation_requirement": (_claim_without_evidence, "warn", f"{A}-claim", {A}),
     "graph_missing": (_graph_missing, "fail", f"{A}-e3", {A}),
     "document_missing": (_document_missing, "fail", f"{A}-e3", {A}),
     "document_type_differs": (_document_type, "fail", f"{A}-e3", {A}),

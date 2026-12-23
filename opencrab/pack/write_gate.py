@@ -76,6 +76,10 @@ class EdgeSpaceMismatchError(ValueError):
     """A declared endpoint space is not the space of the stored node (#1103)."""
 
 
+class RelationLimitError(ValueError):
+    """The edge would exceed a maximum that the type schema of an endpoint declares (#1093)."""
+
+
 class ClientIdentityFieldError(ValueError):
     """A request carried server-owned identity, or contradicted it."""
 
@@ -611,6 +615,43 @@ def edge_space_mismatch(declared: tuple[str, str], ids: tuple[str, str],
         return None
     hint = ("; from_id and to_id look swapped" if declared[0] != declared[1] and real == declared[::-1] else "")
     return EdgeSpaceMismatchError(f"edge not written: {'; '.join(wrong)}{hint}")
+
+
+def relation_limit_warnings(graph: Any, key: tuple[str, str, str], types: tuple[str, str],
+                            spaces: tuple[str | None, str | None], pack_id: str) -> list[str]:
+    """Compare a new edge with the maximum numbers that the types of its end nodes declare (#1093).
+
+    Returns a warning for each exceeded ``warn`` item and raises
+    ``RelationLimitError`` for a ``reject`` item. An edge that is stored already
+    adds nothing. Only edges and nodes of ``pack_id`` count, and revision nodes and
+    anchors do not, as in ``packs audit``.
+    The caller checks that both end nodes are in that pack.
+    """
+    from opencrab.grammar.manifest import node_space
+    from opencrab.grammar.requirements import REJECT, requirements_of
+    from opencrab.pack.gates.relations import is_own_row
+
+    from_id, relation, to_id = key
+    warnings, refused = [], []
+    if is_own_row(from_id) or is_own_row(to_id):
+        return warnings
+    for direction, node_id, node_type, other in (("out", from_id, types[0], spaces[1]), ("in", to_id, types[1], spaces[0])):
+        for rule in requirements_of(node_type):
+            if rule.max is None or not rule.matches(relation, direction, other):
+                continue
+            stored = graph.related_nodes(node_id, rule.relations, out=direction == "out")
+            if key in stored:
+                continue
+            count = sum(edge.get("pack_id") == node.get("pack_id") == pack_id
+                        and node_space(node.get("space"), kind) == rule.space
+                        and not (is_own_row(source) or is_own_row(target))
+                        for (source, _relation, target), (edge, kind, node) in stored.items())
+            if count >= rule.max:
+                text = f"a {node_type} has {rule}, and node {node_id!r} has {count} already"
+                (refused if rule.severity == REJECT else warnings).append(text)
+    if refused:
+        raise RelationLimitError(f"edge not written: {'; '.join(refused)}")
+    return warnings
 
 
 def resolved_endpoint(

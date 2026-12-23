@@ -141,7 +141,8 @@ class TestRubricSumsToOneHundred:
         edges = []
         for sp in trace:
             for k, nid in enumerate(ids[sp]):
-                edges.append(_e(nid, ids["evidence"][k % len(ids["evidence"])], "EVIDENCED_BY"))
+                edges.append(_e(nid, ids["evidence"][k % len(ids["evidence"])],
+                                "CITES" if sp == "policy" else "EVIDENCED_BY"))
         assert len(edges) == 60
         for i in range(240):  # 규모 임계(edges>=300) 채우는 필러 — 무결성엔 영향 없음
             edges.append(_e(ids["subject"][i % 10], ids["community"][(i + 1) % 10], "MENTIONS"))
@@ -316,8 +317,10 @@ def _gn(i, sp, **extra):
     return {"id": i, "label": i, "node_type": "Concept", "space": sp, **extra}
 
 
-def _ge(i, s, t, label="EVIDENCED_BY"):
-    return {"id": i, "source_id": s, "target_id": t, "label": label}
+def _ge(i, s, t, label=None):
+    """근거 엣지. 문법은 policy의 근거를 CITES나 SUPPORTS로만 받는다."""
+    return {"id": i, "source_id": s, "target_id": t,
+            "label": label or ("CITES" if s.startswith("policy") else "EVIDENCED_BY")}
 
 
 def _base(**counts):
@@ -892,6 +895,22 @@ class TestReportRendersTheGapList:
             "node_type 집계 줄이 사라졌다"
 
 
+class TestTheLabelDecidesOnlyTheTraceability:
+    def test_an_edge_that_the_loader_drops_is_no_evidence(self, tmp_path):
+        """적재기는 라벨로 관계를 정한다. 라벨이 없거나 문법에 없으면 버리므로 근거도 아니다(#1093)."""
+        nodes = _base()
+        need = [f"{sp}{i}" for sp in ("policy", "claim", "lever", "outcome") for i in range(4)]
+        labelled = [_ge(f"t{k}", nid, "evidence0") for k, nid in enumerate(need)]
+        no_label = [{k: v for k, v in e.items() if k != "label"} for e in labelled]
+        odd_label = [{**e, "label": "아무거나"} for e in labelled]
+        policy_label = [{**e, "label": "EVIDENCED_BY"} for e in labelled]
+
+        base = grade_pack(_pack(tmp_path / "lbl-a", nodes, labelled, []))["sections"]
+        assert base["trace"] == 20
+        for name, edges, trace in (("lbl-b", no_label, 0), ("lbl-c", odd_label, 0), ("lbl-d", policy_label, 17)):
+            assert grade_pack(_pack(tmp_path / name, nodes, edges, []))["sections"] == {**base, "trace": trace}, name
+
+
 class TestProvenEquivalences:
     """돌연변이 스윕에서 살아남되 **등가임이 증명된** 축. 추론이 아니라 측정으로 건다(D9).
 
@@ -899,31 +918,6 @@ class TestProvenEquivalences:
     방법이 없다 — 여기 테스트로 있으면 등가가 깨지는 순간 빨간불이 난다.
     ② `score.py` 소스는 이번 라운드에서 건드리지 않는다(이관 무결성 증거가 무효가 된다).
     """
-
-    def test_edge_label_is_never_read_by_the_rubric(self, tmp_path):
-        """L56-57 의 `label`/`relation` 정규화는 **채점에 무영향**이다.
-
-        루브릭 어디에서도 엣지 label 을 읽지 않는다(노드 label 만 읽는다). 그래서 그
-        그 두 줄에 도구가 만드는 변이는 **8종**이고, 격자 도입 전에는 8종 전부,
-        현재는 **5종**이 생존한다(3종은 `e['relation']` 을 KeyError 로 터뜨려 죽는다 —
-        label 을 읽어서가 아니다). 생존은 결함이 아니라 **도달 불가**다.
-        생산자 계층이 label 을 요구하므로 줄 자체는 남긴다.
-
-        이 단언이 깨지면 = 누가 label 을 채점에 쓰기 시작했다는 뜻이고, 그때는 그 5종이
-        진짜 미검사 축이 되므로 격자에 행을 추가해야 한다.
-        """
-        nodes = _base()
-        need = [f"{sp}{i}" for sp in ("policy", "claim", "lever", "outcome") for i in range(4)]
-        with_label = [_ge(f"t{k}", nid, "evidence0", "EVIDENCED_BY")
-                      for k, nid in enumerate(need)]
-        no_label = [{k: v for k, v in e.items() if k != "label"} for e in with_label]
-        odd_label = [{**e, "label": "아무거나"} for e in with_label]
-
-        base = grade_pack(_pack(tmp_path / "lbl-a", nodes, with_label, []))
-        for name, edges in (("lbl-b", no_label), ("lbl-c", odd_label)):
-            r = grade_pack(_pack(tmp_path / name, nodes, edges, []))
-            assert r["sections"] == base["sections"], \
-                f"엣지 label 이 채점에 영향을 준다({name}) — 등가 증명이 깨졌다"
 
     def test_balance_uses_the_maximum_space_regardless_of_how_many_are_fetched(self, tmp_path):
         """`most_common(1)[0]` 의 `1` 은 동작 축이 아니다 — `most_common(k)[0]` 은 k>=1 이면
@@ -1427,7 +1421,8 @@ class TestBindingCounterexamples716:
                     nodes[3].pop("id")
                 else:
                     nodes[3]["id"] = {"numeric": 2, "empty": "", "list": []}[fault]
-            return grade_pack(_pack(tmp_path / sub, nodes, [_e("q1", "e")], [_chunk("e", 1)]))["sections"]
+            return grade_pack(_pack(tmp_path / sub, nodes, [_e("q1", "e", "EVIDENCED_BY")],
+                                    [_chunk("e", 1)]))["sections"]
         good, bad = build("good", False), build("bad", True)
         assert good["trace"] == 11
         assert bad["trace"] == good["trace"]
@@ -1512,8 +1507,10 @@ def test_a_valid_pack_keeps_its_report_to_the_byte(tmp_path):
     chunks = [{"id": f"evidence{i}", "document_id": "resource0", "source": "s", "text": "t",
                "metadata": {"evidence_index": i + 1}} for i in range(4)]
     result = grade_pack(_pack(tmp_path, nodes, edges, chunks))
-    result.pop("provenance")  # 감점이 없는 출처 집계는 제 시험이 본다(#1092).
-    report = [line for line in result.pop("report") if not line.startswith("   출처(")]
+    # 감점이 없는 출처 집계(#1092)와 관계 요구(#1093)는 제 시험이 본다.
+    result.pop("provenance")
+    result.pop("relations")
+    report = [line for line in result.pop("report") if not line.startswith(("   출처(", "   관계 요구 미달("))]
     assert "\n".join(report) == GOLDEN_REPORT
     assert result == GOLDEN_RESULT
 
