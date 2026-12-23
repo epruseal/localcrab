@@ -1309,7 +1309,7 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 
 `receipt`에는 바뀐 행만 있고, 바뀔 행이 없으면 `null`이다. 다섯 파일의 `receipt`에는 이미 팩이 있던 행도 있다. 다섯 파일은 위의 거부를 하지 않는다.
 
-적용하는 동안 다른 쓰기는 `write.lock`을 기다린다. 읽기는 계속된다.
+적용하는 동안 다른 쓰기는 `write.lock`을 기다린다. 읽기는 계속된다. 기다리는 시간은 바뀌는 행이 아니라 그래프의 전체 행 수에 비례하므로, 적재가 없는 때에 적용한다.
 
 ## 어긋난 행의 수리 (#951, #305)
 
