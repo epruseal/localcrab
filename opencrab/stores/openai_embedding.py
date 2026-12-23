@@ -61,7 +61,8 @@ _install_httpx_url_redaction()
 def _in_input_order(items: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
     """응답 항목을 입력 순서로 놓는다. 입력과 하나씩 짝지을 수 없으면 ``RuntimeError``다(#1074).
 
-    항목의 ``index``는 그 벡터가 몇 번째 입력의 것인지다. 어느 항목에도 없으면 배열 순서가 입력 순서다.
+    항목의 ``index``는 그 벡터가 몇 번째 입력의 것인지다. 모든 항목에서 없거나 ``null``이면 배열 순서가 입력
+    순서다.
     항목 수를 요청마다 본다. 배치 여럿이나 장문 창을 합친 뒤에는 넘친 수와 모자란 수가 가려진다.
     """
     if len(items) != count:

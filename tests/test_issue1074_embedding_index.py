@@ -29,8 +29,14 @@ def _vector(text: str) -> list[float]:
     return [1.0 if i == place else 0.0 for i in range(DIM)]
 
 
-def _serve(monkeypatch: pytest.MonkeyPatch, change: Callable[[Items], Items], *, only_host: str | None = None) -> None:
+def _serve(
+    monkeypatch: pytest.MonkeyPatch, change: Callable[[Items], Items], *, only_host: str | None = None
+) -> list[str]:
+    """가짜 서버를 두고 요청을 받은 호스트의 목록을 돌려준다."""
+    hosts: list[str] = []
+
     def handle(self: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
         texts = json.loads(request.content)["input"]
         items: Items = [{"index": i, "embedding": _vector(text)} for i, text in enumerate(texts)]
         if only_host is None or request.url.host == only_host:
@@ -38,6 +44,7 @@ def _serve(monkeypatch: pytest.MonkeyPatch, change: Callable[[Items], Items], *,
         return httpx.Response(200, json={"data": items})
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+    return hosts
 
 
 def _remote(host: str = "embed-a", batch: int = 32) -> OpenAIEmbeddingFunction:
@@ -73,8 +80,9 @@ REFUSED = {
 
 @pytest.mark.parametrize("batch", [32, 3], ids=["one_request", "several_requests"])
 @pytest.mark.parametrize("change", [lambda items: items, lambda items: items[::-1], _without_index,
-                                    lambda items: [{**item, "index": None} for item in items]],
-                         ids=["in_order", "reversed", "no_index", "null_index"])
+                                    lambda items: [{**item, "index": None} for item in items],
+                                    lambda items: [{**items[0], "index": None}, *_without_index(items[1:])]],
+                         ids=["in_order", "reversed", "no_index", "null_index", "null_or_no_index"])
 def test_each_text_gets_its_own_vector(monkeypatch, change, batch):
     _serve(monkeypatch, change)
     assert _remote(batch=batch)(TEXTS) == [_vector(text) for text in TEXTS]
@@ -132,8 +140,29 @@ def test_the_chain_reorders_and_moves_past_a_refused_endpoint(monkeypatch):
     chain = ResilientEmbeddingFunction(primary=[_remote("embed-a"), _remote("embed-b")], fallback=_no_fallback)
     _serve(monkeypatch, lambda items: items[::-1])
     assert chain(TEXTS) == [_vector(text) for text in TEXTS]
-    _serve(monkeypatch, REFUSED["duplicate"], only_host="embed-a")
+    hosts = _serve(monkeypatch, lambda items: REFUSED["duplicate"](items[::-1]), only_host="embed-a")
     assert chain(TEXTS) == [_vector(text) for text in TEXTS]
+    assert hosts == ["embed-a", "embed-b"]
+
+
+def test_a_refused_only_endpoint_is_skipped_like_any_failure(monkeypatch):
+    """거부는 다른 실패와 같이 센다. 장치 안의 모델이 이 호출과 건너뛰는 동안의 한 건짜리 호출을 맡는다."""
+    hosts = _serve(monkeypatch, REFUSED["duplicate"])
+    local: list[list[str]] = []
+
+    def fallback(texts: list[str]) -> list[list[float]]:
+        local.append(texts)
+        return [_vector(text) for text in texts]
+
+    clock = [100.0]
+    chain = ResilientEmbeddingFunction(primary=_remote(), fallback=fallback, health_ttl=15.0, clock=lambda: clock[0])
+    assert chain(TEXTS) == [_vector(text) for text in TEXTS]
+    assert chain(["t1"]) == [_vector("t1")]
+    assert (hosts, local) == (["embed-a"], [TEXTS, ["t1"]])
+    clock[0] += 16.0
+    _serve(monkeypatch, lambda items: items)
+    assert chain(["t2"]) == [_vector("t2")]
+    assert local == [TEXTS, ["t1"]]
 
 
 def test_the_windows_of_a_long_text_stay_with_that_text(monkeypatch):
