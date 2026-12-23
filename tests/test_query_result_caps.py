@@ -773,8 +773,7 @@ class TestOntologyQueryHandler:
 
     @pytest.mark.parametrize("offset", [-1, True, "0"])
     def test_invalid_offset_is_rejected_by_handler(self, offset):
-        with pytest.raises(ValueError, match="offset must be an integer >= 0"):
-            _query([_qr("n1", "t")], offset=offset)
+        assert _query([_qr("n1", "t")], offset=offset) == {"error": "offset must be an integer >= 0"}
 
 
 # ---------------------------------------------------------------------------

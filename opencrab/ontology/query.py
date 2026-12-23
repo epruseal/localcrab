@@ -28,6 +28,7 @@ from typing import Any
 
 from opencrab.common import provenance as _provenance
 from opencrab.common.pack_tags import canonicalize_pack_alias
+from opencrab.grammar.manifest import SPACES
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import type_or_action
 from opencrab.observability.search_trace import observed, span
@@ -1319,6 +1320,12 @@ class HybridQuery:
         # 상태(self.*)는 프로세스 수명 싱글턴 + 스레드풀 실행 환경에서 요청 간 경합이
         # 생기므로 쓰지 않는다(BM25/FTS 레그는 영향 없음).
         warnings: list[str] = []
+        if unknown := [name for name in spaces or [] if name not in SPACES]:
+            # #1148: the REST and CLI entries have no schema that refuses the name.
+            warnings.append(
+                f"spaces filter: no space has the name {', '.join(map(repr, unknown))}; "
+                f"the spaces are {', '.join(SPACES)}"
+            )
 
         # #147: an empty scope is answered here, before any store call. Two
         # reasons it has to be this early rather than inside each leg:
@@ -1549,6 +1556,9 @@ class HybridQuery:
                     f"fusion: {outside} leg top hit(s) fall outside the returned results"
                 )
         if rerank_cap is not None:
+            # A search leg can stop at the same number, so the full list does not tell whether more match.
+            if limit > rerank_cap and len(merged) >= rerank_cap:
+                warnings.append(f"limit: a query with reranking returns at most {rerank_cap} results; more can match")
             merged = merged[:rerank_cap]
 
         # #810 HS1 (design 8.2): one version block per revision result of the returned
