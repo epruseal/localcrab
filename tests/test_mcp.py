@@ -988,7 +988,8 @@ class TestToolDispatch:
             result = dispatch_tool("ontology_list_edges", {"pack_id": "test-pack"})
             assert result["total"] == 1
             assert result["pack_id_filter"] == "test-pack"
-            graph.export_edges_scoped.assert_called_once_with(["test-pack"], limit=200)
+            # One more than the default limit, to tell whether more edges exist (#995).
+            graph.export_edges_scoped.assert_called_once_with(["test-pack"], limit=201)
 
 
 # ---------------------------------------------------------------------------
