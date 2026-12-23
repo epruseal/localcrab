@@ -34,6 +34,7 @@ from opencrab.grammar.validator import validate_edge
 from opencrab.ontology.bm25 import _node_text
 from opencrab.ontology.claim_status import CLAIM, PROMOTED
 from opencrab.pack import delete_rows
+from opencrab.pack.fork_remap import ids_before_forks
 from opencrab.pack.gates.relations import RequirementCount
 from opencrab.pack.load import _json_string_present
 from opencrab.pack.ownership import anchor_node_id
@@ -117,17 +118,22 @@ class NodeState:
         return self.graph is None and not self.docs and self.has_source
 
 
-def other_text(node_id: str, state: NodeState, vector: str, source: str | None, *, forked: bool) -> bool:
-    """벡터의 글이 같은 팩의 원문의 글도, 원문이 없는 노드의 글도 아닌가(#1165).
+def text_differs(node_id: str, vector: str, source: str | None) -> bool:
+    """벡터의 글이 그 id의 원문의 글이, 원문이 없으면 노드의 글이 아닌가(#1165).
 
-    노드의 글은 id로 시작한다(``bm25._node_text``). 그래서 노드의 속성을 읽지 않고 정한다. 포크한 노드의
-    벡터는 원본 id로 만든 글을 그대로 복사하므로 원문만 본다.
+    노드의 글은 id로 시작한다(``bm25._node_text``). 그래서 노드의 속성을 읽지 않고 정한다. fork가 복사한 벡터의
+    글에는 원본의 id가 있다.
     """
-    if state.has_source:
-        return state.source == state.vector and vector != source
-    if state.graph is None or state.graph[0] != state.vector or forked:
-        return False
-    return not vector.startswith(_node_text({"node_id": node_id}))
+    if source is not None:
+        return vector != source
+    heads = [_node_text({"node_id": known}) for known in ids_before_forks(node_id)]
+    return not any(vector == head or vector.startswith(head + " ") for head in heads)
+
+
+def other_text(node_id: str, state: NodeState, vector: str, source: str | None) -> bool:
+    """벡터에 다른 쪽의 글이 있는가. 칸의 주인과 벡터의 소유 팩이 다르면 다른 검사가 센다."""
+    owner = state.source if state.has_source else state.graph[0] if state.graph else None
+    return owner is not None and owner == state.vector and text_differs(node_id, vector, source)
 
 
 def judge(state: NodeState) -> dict[str, set[Owner]]:
@@ -344,7 +350,6 @@ class _Store:
         self.registry_spaces = _spaces(sql, "ontology_nodes")
         self._source_tag = SQLITE.json_get_safe("metadata", "source")
         self.packs = {str(pack): str(status) for pack, status in sql.execute("SELECT pack_id, status FROM packs")}
-        self.forks = {pack for (pack,) in sql.execute("SELECT pack_id FROM packs WHERE forked_from IS NOT NULL")}
 
     def source_rows(self, pack: str | None) -> Iterator[tuple[str, Any, Owner]]:
         """원문의 (id, 표준 JSON인지, 소유 팩).
@@ -406,8 +411,7 @@ class _Store:
                 state = out[node_id]
                 state.has_vector, state.vector, state.vector_meta = True, owner, meta_owner
                 if self.vectors.has_text:
-                    state.vector_text_differs = other_text(
-                        node_id, state, text, texts.get(node_id), forked=owner in self.forks)
+                    state.vector_text_differs = other_text(node_id, state, text, texts.get(node_id))
         bare = [node_id for node_id, state in out.items() if state.graph is not None and not state.docs]
         if bare:
             for (node_id,) in self.nodes.conn.execute(

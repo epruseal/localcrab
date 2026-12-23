@@ -36,6 +36,7 @@ from opencrab.pack import audit, write_gate
 from opencrab.pack.ownership import record_pack_write
 from opencrab.stores import _node_bm25_sqlite as bm25
 from opencrab.stores._fts_rowid_guard import size_total
+from opencrab.stores._vector_base import sanitize_metadata
 from opencrab.versions import admin
 from opencrab.versions.admin import RC_UNSUPPORTED, AdminError
 from opencrab.versions.owned import is_reserved, owned_node_ids, owned_source_ids
@@ -67,7 +68,6 @@ class _Rows:
     edges: dict[str, int]  # 이 노드에 닿은 엣지 수, 엣지의 소유 팩마다
     version_owned: bool
     index_ok: bool  # BM25 색인이 있는 문서 행 전부와 맞고 없는 문서의 색인이 없다
-    forked: bool  # 벡터의 소유 팩이 포크다. 벡터의 글에 원본의 id가 있다
 
 
 @dataclass
@@ -164,8 +164,6 @@ def _read(conn: sqlite3.Connection, table: str, node_id: str, spaces: list[str])
                                "SELECT properties FROM main.graph_edges WHERE to_id = ? AND from_id <> to_id",
                                (node_id, node_id)):
         edges[_pack(raw) or ""] += 1
-    fork = vector and conn.execute(
-        "SELECT 1 FROM main.packs WHERE pack_id = ? AND forked_from IS NOT NULL", (vector[0],)).fetchone()
     return _Rows(
         node_id=node_id,
         graph=graph,
@@ -177,7 +175,6 @@ def _read(conn: sqlite3.Connection, table: str, node_id: str, spaces: list[str])
         version_owned=is_reserved(node_id) or bool(owned_node_ids(conn, [node_id]) | owned_source_ids(conn, [node_id])),
         index_ok=pending is None and mapped == {doc[0] for doc in docs} and all(
             _index_matches(conn, space, node_id, kind, raw, at) for space, kind, raw, at in docs),
-        forked=bool(fork),
     )
 
 
@@ -206,7 +203,7 @@ def _state(rows: _Rows) -> audit.NodeState:
     )
     if rows.vector is not None:
         state.vector_text_differs = audit.other_text(
-            rows.node_id, state, rows.vector[1] or "", rows.source[0] if rows.source else None, forked=rows.forked)
+            rows.node_id, state, rows.vector[1] or "", rows.source[0] if rows.source else None)
     return state
 
 
@@ -315,21 +312,29 @@ def _vector_differs(action: _Action, text: str, meta: dict[str, Any]) -> bool:
     """있는 벡터를 다시 써야 하는가. 소유 팩, 공간과, 다른 쪽의 글이 남았는지를 본다(#1165). 문서를 새로 쓸
     때는 옛 문서로 만든 본문도 바꾼다."""
     partition, document, raw, _ = action.rows.vector  # type: ignore[misc]
-    stored = _object(raw)
-    if (partition != action.owner or audit._owner(stored.get("pack_id")) != action.owner
-            or "vector_text_differs" in action.classes):
+    stored, source = _object(raw), action.rows.source
+    if partition != action.owner or audit._owner(stored.get("pack_id")) != action.owner:
         return True
-    if action.rows.source is not None:
+    # 그래프에 되살릴 노드의 벡터도 본다. 진단은 그래프에 없는 노드의 글을 보지 않는다.
+    if audit.text_differs(action.rows.node_id, document or "", None if source is None else source[0]):
+        return True
+    if source is not None:
         return False
     return stored.get("space") != meta["space"] or ("document" in action.writes and document != text)
 
 
 def _vector_content(action: _Action) -> tuple[str, dict[str, Any]]:
-    """그 id의 벡터 본문과 메타데이터. 원문이 있으면 원문이 만든다(#529)."""
+    """그 id의 벡터 본문과 메타데이터. 원문이 있으면 원문이 만든다(#529).
+
+    적재기는 파일의 ``source_id``를 그대로 둔다. 값은 벡터 저장소가 저장하는 꼴로 바꿔 둔다. 확정하기 전에 견준다.
+    """
     rows = action.rows
     if rows.source is not None:
         text, raw = rows.source
-        return text, _object(raw) | {"source_id": rows.node_id}
+        try:
+            return text, sanitize_metadata({"source_id": rows.node_id} | _object(raw))
+        except ValueError as exc:
+            raise _SkipError("invalid_json") from exc
     text = _node_text({"node_id": rows.node_id, "node_type": action.node_type, "properties": action.props})
     meta = {"pack_id": action.owner, "source": action.owner, "node_id": rows.node_id, "space": action.space}
     return text, meta

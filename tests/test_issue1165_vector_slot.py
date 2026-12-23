@@ -120,12 +120,48 @@ def test_the_text_of_a_removed_chunk_is_not_found_and_the_node_is(loads, prepare
     assert again[:2] == ((0, 0, 3, 0, 0), (0, 0, 0, 1, 0)) and slots(loads)["c1"] == kept
 
 
-def test_a_changed_node_gives_its_new_text_to_the_slot_of_the_removed_chunk(loads):
-    full(loads, [_node("c1", label="옛 이름")], [SHARED, KEEP])
-    by_node, _by_chunk, done = sync(loads, [_node("c1", label="새 이름")], [KEEP])
-    assert by_node == (0, 1, 0, 0, 0) and done["delete_failed"] == 0
+@pytest.mark.parametrize("old", [[_node("c1", label="옛 이름")], []], ids=["changed", "new"])
+def test_the_new_text_of_a_node_goes_to_the_slot_of_the_removed_chunk(loads, old):
+    """바뀐 노드와 새 노드. 새 글을 잠금 앞에서 임베딩하고 옛 글은 임베딩하지 않는다."""
+    full(loads, old, [SHARED, KEEP])
+    by_node, _by_chunk, done = sync(loads, [_node("c1", label="새 이름")], [KEEP], prepared=True)
+    assert by_node == ((0, 1, 0, 0, 0) if old else (1, 0, 0, 0, 0)) and done["delete_failed"] == 0
     text = slots(loads)["c1"][0]
     assert "새 이름" in text and "옛 이름" not in text and "내려야할글" not in text
+    if loads.dep.mode != "pg":  # PostgreSQL은 속성의 순서를 바꾸므로 글이 달라져 잠금 안에서 다시 만들 수 있다.
+        assert loads.texts == [(text, False)]
+
+
+def test_one_failed_text_leaves_only_its_own_slot_empty(loads):
+    nodes = [_node("c1", label="펌프"), _node("c2", label="밸브 노드"), _node("n3")]
+    full(loads, nodes, [SHARED, _chunk(2, "둘째 뺀 글"), KEEP])
+    fail_on(loads, "펌프")
+    done = sync(loads, nodes, [KEEP])[2]
+    assert (done["chunk_del"], done["delete_failed"]) == (2, 1)
+    after = slots(loads)
+    assert "c1" not in after and "밸브 노드" in after["c2"][0]
+
+
+@pytest.mark.parametrize("broken", ["props", "read"])
+def test_a_node_that_cannot_be_read_again_is_counted(loads, monkeypatch, broken):
+    """청크는 이미 지웠다. 칸이 비었다는 것을 결과가 알린다."""
+    full(loads, [_node("c1")], [SHARED, KEEP])
+    rewrite = pack_load._rewrite_node_slots
+
+    def fails(*_args):
+        raise RuntimeError("private text")
+
+    def rewriting(graph, *args):
+        with monkeypatch.context() as patch:
+            if broken == "props":
+                patch.setattr(pack_load, "_readable_props", lambda raw: None)
+            else:
+                patch.setattr(graph, "_fetch_all", fails)
+            return rewrite(graph, *args)
+
+    monkeypatch.setattr(pack_load, "_rewrite_node_slots", rewriting)
+    done = sync(loads, [_node("c1")], [KEEP])[2]
+    assert (done["chunk_del"], done["delete_failed"]) == (1, 1) and "c1" not in slots(loads)
 
 
 def test_a_stopped_embedding_leaves_no_removed_text_and_the_next_load_fills_the_slot(loads):
@@ -215,6 +251,28 @@ def test_a_node_does_not_take_the_vector_of_a_source(loads, write):
     assert not [text for text in embedded if not text.startswith("dataset:")] and slots(loads)["c1"] == before
     assert dep.graph.get_node("Document", "c1")["title"] == "노드 제목"
     assert dep.docs.get_node_doc("resource", "c1")["properties"]["title"] == "노드 제목"
+
+
+def test_a_lost_anchor_does_not_take_or_embed_for_the_vector_of_a_source(loads):
+    dep, anchor = loads.dep, f"dataset:{PACK}"
+    full(loads, [], [{**SHARED, "id": anchor}])
+    before = slots(loads)
+    dep.embedder.calls.clear()
+    out = dep.mcp("pack_ingest", pack_id=PACK, nodes=[NODE | {"node_id": "n5"}])
+    assert (out["added_nodes"], out.get("node_errors")) == (1, []), out
+    assert [text[:2] for group, _held in dep.embedder.calls for text in group] == ["n5"]
+    assert dep.graph.get_node("Dataset", anchor) and slots(loads)[anchor] == before[anchor]
+
+
+def test_a_text_at_the_id_of_a_source_tells_that_semantic_search_finds_the_source(loads):
+    dep = loads.dep
+    full(loads, [], [SHARED, KEEP])
+    before = slots(loads)["c1"]
+    out = dep.mcp("pack_ingest", pack_id=PACK, text="다른 글", source_id="c1")
+    assert out["stores"]["evidence_node"] == "ok" and slots(loads)["c1"] == before
+    assert [line for line in out["warnings"] if "another source_id" in line], out
+    out = dep.mcp("pack_ingest", pack_id=PACK, text="다른 글", source_id="free")
+    assert not [line for line in out.get("warnings", []) if "another source_id" in line], out
 
 
 def test_the_stored_properties_sent_again_do_not_take_the_vector(loads):

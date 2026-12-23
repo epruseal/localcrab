@@ -929,6 +929,7 @@ def lost_anchor_texts(sql: Any, builder: Any, pack_id: str) -> Iterator[list[str
         return
     yield from anchor_texts(
         builder._graph, _anchor_principal(sql, pack, None), pack_id, _registry_anchor_properties(pack),
+        docs=builder._docs,
     )
 
 

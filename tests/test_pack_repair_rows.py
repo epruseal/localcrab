@@ -157,6 +157,8 @@ CASES = {
     "vector_owner_of_source": (_vector_owner_of_source, "source", ["vector"], [B]),
     "vector_text": (lambda w: _vector_text(w, NODE), "graph_and_document", ["vector"], None),
     "vector_text_of_source": (lambda w: _vector_text(w, RAW), "source", ["vector"], None),
+    "graph_missing_with_wrong_text": (lambda w: (_vector_text(w, NODE), _graph_missing(w)), "document",
+                                      ["graph", "vector"], None),
     "document_owner": (lambda w: (_document_owner(w), _own_edge(w, A)), "graph_owner_edges",
                        ["document", "vector"], [B]),
 }
@@ -339,6 +341,28 @@ def test_the_vector_of_a_shared_id_gets_the_text_of_the_source(world):
     [after] = world.run("graph", query, (node_id,))
     assert (after[0], after[1], after[3]) == (before[0][0], before[0][1], before[0][3])
     assert json.loads(after[2]) == json.loads(before[0][2])
+
+
+def test_the_metadata_of_a_loaded_source_is_kept(world):
+    """적재기는 파일의 ``source_id``를 두고, 벡터 저장소는 목록을 글로 저장한다. 수리도 같은 값을 만든다."""
+    world.open()
+    ctx = world.ctx
+    meta = {"pack_id": A, "source": A, "source_id": "original-doc", "tags": ["a", "b"], "none": None}
+    from opencrab.stores.sql_store import shared_write_unit
+
+    vectors = ctx["vector"].prepare_upsert_vectors(["본문"])
+    with shared_write_unit(ctx["sql"]):
+        ctx["sql"].shared_file._uow.requested_pack = A
+        ctx["docs"].upsert_source("loaded", "본문", meta)
+        ctx["vector"].upsert_precomputed(["본문"], [meta], ["loaded"], vectors)
+    world.close()
+    query = f"SELECT document, metadata FROM {VEC} WHERE node_id = 'loaded'"
+    [(text, raw)] = world.run("graph", query)
+    assert json.loads(raw)["tags"] == "['a', 'b']"
+    _vector_text(world, "loaded")
+    assert _apply(world, _plan(world))["repaired"] == ["loaded"]
+    [(again, stored)] = world.run("graph", query)
+    assert (again, json.loads(stored)) == (text, json.loads(raw))
 
 
 def test_the_text_of_a_source_without_a_pack_id_is_reported(world):

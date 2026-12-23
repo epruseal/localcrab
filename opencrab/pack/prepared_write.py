@@ -190,11 +190,13 @@ def node_texts(
             yield [text]
 
 
-def anchor_texts(graph: Any, principal: Any, pack_id: str, properties: Mapping[str, Any]) -> Iterator[list[str]]:
+def anchor_texts(
+    graph: Any, principal: Any, pack_id: str, properties: Mapping[str, Any], *, docs: Any = None
+) -> Iterator[list[str]]:
     """팩의 앵커 노드로 임베딩할 글."""
     return node_texts(graph, principal, pack_id, [{
         "space": "resource", "node_type": "Dataset", "node_id": anchor_node_id(pack_id), "properties": properties,
-    }])
+    }], docs=docs)
 
 
 def plan_nodes(

@@ -476,6 +476,19 @@ def test_a_forked_node_keeps_the_text_of_the_original_id(world):
     assert _hits(world.audit(fork)) == {"vector_text_differs": 1}
 
 
+def test_the_ids_before_the_forks_of_a_node():
+    """fork의 표시는 id 끝의 `~`와 16진수 12자다. 옮긴 노드도 id로 안다."""
+    from opencrab.pack.audit import text_differs
+
+    one, two = "n-1~0123456789ab", "n-1~0123456789ab~abcdef012345"
+    assert not any(text_differs(two, text, None) for text in (
+        "n 1 Entity 이름", "n 1~0123456789ab Entity", "n 1~0123456789ab~abcdef012345 Entity", "n 1"))
+    assert text_differs(one, "n 1~abcdef012345 Entity", None)
+    assert text_differs("n-1~short", "n 1 Entity", None)
+    assert text_differs("n1", "n10 지운 글", None)
+    assert text_differs("~0123456789ab", " 지운 글", None)
+
+
 @pytest.mark.parametrize("axis", ["vector", "source"])
 def test_missing_graph_node_does_not_hide_an_owner_conflict(world, axis):
     """그래프 노드가 없는 id에서 벡터나 원문의 팩이 문서와 다르면 두 팩에 모두 나온다."""

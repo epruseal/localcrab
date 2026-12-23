@@ -42,7 +42,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/pack/load.py', '_resume_single_file_delete', 'vector_sql'): ('50b521a82ce2d1b5', 'untouched: dynamic SELECT of the delete journal'),
     ('opencrab/pack/load.py', '_single_file_delete_history_references', 'vector_sql'): ('b1cb323dab4315df', 'untouched: dynamic SELECT of history'),
     ('opencrab/pack/load.py', '_vec_meta_update', 'vector_sql'): ('118fe896fbb4247c', 'checked: SQLite는 owned_source_ids로 판본 행을 건너뛴다. PostgreSQL은 _vector_write_connection에서 보호 트리거를 확인한다.'),
-    ('opencrab/pack/load.py', '_rewrite_node_slots', 'vector_method'): ('5e48e1c29c94c710', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/pack/load.py', 'write_slots', 'vector_method'): ('5e48e1c29c94c710', 'checked: calls a vector store method that runs _require_version_free'),
     ('opencrab/pack/load.py', 'delete_vectors', 'vector_method'): ('0334d4f00eac8c76', 'checked: calls a vector store method that runs _require_version_free'),
     ('opencrab/pack/load.py', 'flush', 'vector_method'): ('532eea4d159fae27', 'checked: calls a vector store method that runs _require_version_free'),
     ('opencrab/pack/load.py', 'flush_single', 'vector_method'): ('532eea4d159fae27', 'checked: calls a vector store method that runs _require_version_free'),

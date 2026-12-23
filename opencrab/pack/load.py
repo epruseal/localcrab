@@ -4999,6 +4999,7 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
         live = live_pack_state(pack_name, graph, docs, vec)
         doc_fps = _doc_node_fingerprints(docs, pack_name) if item.nodes_file is not None else None
         vec_set = live["vec_ids"] if live["vec_ids_confirmed"] else None
+    changed: dict[str, str] = {}  # 청크가 칸을 가진 노드의 새 글. 그 청크를 지우면 칸에 쓴다(#1165).
 
     def node_text(row) -> str:
         """이 행을 적재할 때 임베딩할 글. 임베딩하지 않으면 빈 글이다."""
@@ -5012,10 +5013,15 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
                 if (state.same and not state.doc_missing and not state.doc_stale
                         and not _vector_lost(vec_set, node_id)):
                     return ""
-        return _node_with_zero_degree(lambda given: planned_node(
+        of_chunk = node_id in live["chunks"]
+        text = _node_with_zero_degree(lambda given: planned_node(
             graph, principal, pack_name,
             {"space": space, "node_type": node_type, "node_id": node_id, "properties": given},
-            origin="server", replaces=stored is not None, docs=docs)[0], props)
+            origin="server", replaces=stored is not None, docs=None if of_chunk else docs)[0], props)
+        if of_chunk:
+            changed[node_id] = text
+            return ""
+        return text
 
     file_nodes: set[str] = set()
     for row in iter_jsonl(item.nodes_file) if item.nodes_file is not None else ():
@@ -5044,10 +5050,12 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
     if item.chunks_file is None:
         return
     # 마감이 파일에서 빠진 청크를 지우고 그 id의 노드가 남으면 칸을 노드의 글로 다시 쓴다(#1165).
-    dropped = [node_id for node_id in sorted((live["chunks"].keys() - seen) & live["nodes"].keys())
-               if node_id in file_nodes or _is_anchor_node(node_id, live["nodes"][node_id][2])]
+    dropped = [node_id for node_id in sorted(live["chunks"].keys() - seen) if node_id in changed or (
+        node_id in live["nodes"] and (
+            node_id in file_nodes or _is_anchor_node(node_id, live["nodes"][node_id][2])))]
     for batch in _batched(dropped, CHUNK_BATCH):
-        yield [_stored_node_text(node_id, live["nodes"][node_id][0], live["nodes"][node_id][2]) for node_id in batch]
+        yield [changed.get(node_id) or _stored_node_text(node_id, live["nodes"][node_id][0], live["nodes"][node_id][2])
+               for node_id in batch]
 
 
 def _stored_node_text(node_id: str, node_type: str, props: Mapping) -> str:
@@ -5059,31 +5067,51 @@ def _stored_node_text(node_id: str, node_type: str, props: Mapping) -> str:
 def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written) -> tuple[int, int]:
     """지운 청크의 칸을 남은 노드의 글로 다시 쓴다(#1165). 반환은 쓴 수와 쓰지 못한 수다.
 
-    칸은 이미 비어 있다. 쓰지 못하면 빈 채로 남고, 다음 증분 적재가 유실된 벡터로 보고 채운다.
+    칸은 이미 비어 있다. 쓰지 못한 칸은 빈 채로 남는다. 다음 증분 적재가 입력에 있는 노드의 빈 칸을 채운다.
     """
-    nodes = []
-    for batch in _batched(sorted(ids)):
-        names, params = _in_names("nid", batch)
-        for node_type, node_id, space, raw in graph._fetch_all(
-            f"SELECT node_type, node_id, space_id, properties FROM {graph._table('graph_nodes')} "
-            f"WHERE node_id IN ({names})", params,
-        ):
-            props = _readable_props(raw)
-            if props is not None and props.get("pack_id") == pack_name:
-                text = _stored_node_text(node_id, node_type, props)
-                nodes.append((node_id, text, node_vector_metadata(props.get("space") or space, node_id, pack_name)))
+    nodes: dict[str, tuple[str, dict]] = {}
     done = failed = 0
-    for batch in _batched(nodes, CHUNK_BATCH):
-        node_ids, texts, metas = (list(column) for column in zip(*batch, strict=True))
+
+    def fail(count: int, reason: str, error: str = "-") -> None:
+        nonlocal failed
+        failed += count
+        log.warning("지운 청크의 칸을 노드의 글로 쓰지 못함(%s) %d건 reason=%s error=%s",
+                    pack_name, count, reason, error)
+
+    def write_slots(batch: list[tuple[str, tuple[str, dict]]]) -> None:
+        nonlocal done
+        texts = [text for _node_id, (text, _meta) in batch]
+        with embeddings.embedded_first(vec, texts), write_unit():
+            vec.upsert_texts(texts=texts, metadatas=[meta for _node_id, (_text, meta) in batch],
+                             ids=[node_id for node_id, _slot in batch])
+            written()
+        done += len(batch)
+
+    for ids_batch in _batched(sorted(ids)):
+        names, params = _in_names("nid", ids_batch)
         try:
-            with embeddings.embedded_first(vec, texts), write_unit():
-                vec.upsert_texts(texts=texts, metadatas=metas, ids=node_ids)
-                written()
-            done += len(batch)
-        except Exception as exc:  # noqa: BLE001 -- 칸은 비어 있다. 실패로 세고 마감을 끝낸다.
-            failed += len(batch)
-            log.warning("지운 청크의 칸을 노드의 글로 쓰지 못함(%s) %d건 reason=node_vector_write_failed error=%s",
-                        pack_name, len(batch), type(exc).__name__)
+            rows = graph._fetch_all(
+                f"SELECT node_type, node_id, space_id, properties FROM {graph._table('graph_nodes')} "
+                f"WHERE node_id IN ({names})", params)
+        except Exception as exc:  # noqa: BLE001 -- 청크는 이미 지웠다. 실패로 세고 마감을 끝낸다.
+            fail(len(ids_batch), "node_read_failed", type(exc).__name__)
+            continue
+        for node_type, node_id, space, raw in rows:
+            props = _readable_props(raw)
+            if props is None:
+                fail(1, "props_unreadable")
+            elif props.get("pack_id") == pack_name:
+                nodes[node_id] = (_stored_node_text(node_id, node_type, props),
+                                  node_vector_metadata(props.get("space") or space, node_id, pack_name))
+    for batch in _batched(list(nodes.items()), CHUNK_BATCH):
+        try:
+            write_slots(batch)
+        except Exception:  # noqa: BLE001 -- 한 글의 실패가 같은 묶음의 칸을 비우지 않게 하나씩 다시 쓴다.
+            for item in batch:
+                try:
+                    write_slots([item])
+                except Exception as exc:  # noqa: BLE001
+                    fail(1, "node_vector_write_failed", type(exc).__name__)
     return done, failed
 
 

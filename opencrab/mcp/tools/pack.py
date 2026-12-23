@@ -638,7 +638,11 @@ def _ingest_into_pack(
     )
     from opencrab.grammar.validator import GrammarValidationError, validate_edge, validate_node
     from opencrab.mcp.tools import _clean_meta, _clean_str, _get_context
-    from opencrab.ontology.builder import store_write_failures, store_write_succeeded
+    from opencrab.ontology.builder import (
+        VECTOR_OF_SOURCE,
+        store_write_failures,
+        store_write_succeeded,
+    )
     from opencrab.ontology.claim_status import ClaimStatusError
 
     ctx = _get_context()
@@ -973,6 +977,11 @@ def _ingest_into_pack(
                     )
                     refused = refused or _refused(evidence_result)
                     text_ingested = _text_landed(evidence_stores or {})
+                    if (evidence_stores or {}).get("vector") == VECTOR_OF_SOURCE:
+                        warnings.append(
+                            f"{source_id}: a source with this id is already stored, so semantic search finds the "
+                            "text of that source. If your text is different, send it with another source_id"
+                        )
                     failures = store_write_failures(evidence_stores or {})
                     if failures:
                         node_errors.append(
@@ -2094,7 +2103,8 @@ def _creation_plan(
     from opencrab.pack.prepared_write import WritePlan, anchor_texts, read_generation
 
     embeddings.expect("pack", pack_id)
-    anchor = anchor_texts(ctx["graph"], principal, pack_id, anchor_properties(pack_id, title, description))
+    anchor = anchor_texts(
+        ctx["graph"], principal, pack_id, anchor_properties(pack_id, title, description), docs=ctx["docs"])
     groups = chain(anchor, _content_texts(ctx, principal, pack_id, **content))
     if not resumed:
         return WritePlan(ctx["vector"], groups)
