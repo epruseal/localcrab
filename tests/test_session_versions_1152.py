@@ -237,7 +237,7 @@ def test_stored_copies_stay_and_the_one_with_the_same_title_answers(env):  # noq
     _node(env, "s1#text", {"text": "zz-near body", "title": "t2", "source_id": "s1"}, "evidence", "TextUnit")
     before = set(_nodes(env))
     assert _ingest(env, "zz-near body", title="t3")["evidence_node"] == "s1"
-    same = _ingest(env, "zz-near body", title="t2")
+    same = _ingest(env, "zz-near body", title="t2")  # 저장된 노드에 없는 출처는 경고할 일이 아니다.
     assert same["evidence_node"] == "s1#text" and "warnings" not in same, same
     assert set(_nodes(env)) >= before and not [key for key in _nodes(env) if key.startswith("s1#text-")]
 

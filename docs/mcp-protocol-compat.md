@@ -160,7 +160,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 - 슬롯 1은 `derive_text_id(source_id)`, 곧 `<id>#text`다. 슬롯 1이 비어 있으면 본문은 여기에 저장을 시도한다. 슬롯 1 id가 id 길이 예산을 넘어 만들어지지 않으면 본문은 `node_identity_conflict`로 거부된다.
 - 슬롯 1에 다른 노드나 다른 본문이 있고 소유권 probe가 통과하면 슬롯 2 `derive_text_id(source_id, digest)`에 저장을 시도한다. `digest`는 정제한 본문의 UTF-8 바이트 sha256 앞 16 hex다. 슬롯 1을 타 팩 노드가 점유하면 본문은 `derived_id_conflict`로 거부되고 슬롯 2는 시도하지 않는다. 슬롯 2 id가 id 길이 예산을 넘어 만들어지지 않을 때도 슬롯 2는 시도하지 않고 본문은 `derived_id_conflict`로 거부된다. 경계는 docstring이 정한다.
-- 같은 본문을 제목만 바꿔 다시 보내면 저장하지 않는다(#1152). `source_id`의 노드나 두 슬롯 가운데 같은 본문을 담은 노드가 있으면 `evidence_node`가 그 id이고, `text_ingested`는 true, `added_nodes`에는 더하지 않는다. `warnings`가 저장된 제목과 출처를 바꾸지 않았다고 알린다. 이미 저장된 사본은 지우지 않는다. `text_as_node`가 false인 요청은 전과 같이 `source_id`의 행을 고친다.
+- 같은 본문을 제목만 바꿔 다시 보내면 저장하지 않는다(#1152). `source_id`의 노드나 두 슬롯 가운데 같은 본문을 담은 노드가 있으면 `evidence_node`가 그 id이고, `text_ingested`는 true, `added_nodes`에는 더하지 않는다. `warnings`가 저장된 제목을 바꾸지 않았다고 알린다. 이미 저장된 사본은 지우지 않는다. `text_as_node`가 false인 요청은 전과 같이 `source_id`의 행을 고친다.
 - 같은 본문을 같은 메타데이터로 다시 보내면 같은 노드를 찾고 새 행을 만들지 않는다. 파생 슬롯의 본문은 `source_id` 속성으로 출처를 가리킨다. `source_id` 자체에 저장된 첫 본문은 그 속성이 없고 노드 id가 곧 출처다.
 
 훅의 재전송처럼 요청에 LogEntry 재기록이 들어 있다고 하자. 본문이 슬롯 1이나 슬롯 2에 저장되고 다른 오류가 없으면 결과는 partial이고 오류는 LogEntry 거부 하나다. 이때 `retryable`은 false이고 `reject_codes`는 `["node_identity_conflict"]`다. 본문이 거부되거나 다른 오류가 있으면 위 retryable 표가 각 오류의 코드를 정한다.

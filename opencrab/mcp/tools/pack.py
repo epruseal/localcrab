@@ -282,8 +282,8 @@ def _same_text_node(
 ) -> tuple[str, bool] | None:
     """The stored TextUnit of this source that already has the request's text (#1152).
 
-    Return its id and whether its title and source are the request's too. A node that has
-    all of them comes first. ``None``: no such node, or it could not be read.
+    Return its id and whether it has the request's title. A node with that title comes
+    first. ``None``: no such node, or it could not be read.
     """
     found: tuple[str, bool] | None = None
     for slot in (source_id, *_derived_text_ids(source_id, node_props["text"])):
@@ -301,7 +301,7 @@ def _same_text_node(
             or (slot != source_id and row.get("source_id") != source_id)
         ):
             continue
-        if all(row.get(key) == node_props.get(key) for key in ("title", "source")):
+        if row.get("title") == node_props.get("title"):
             return slot, True
         found = found or (slot, False)
     return found
@@ -539,11 +539,12 @@ def _ingest_into_pack(
         is idempotent and ``evidence_node`` is ``source_id``.
 
         A stored TextUnit of this source can have the same text and another
-        title or source (#1152). Then the function writes nothing for the text.
+        title (#1152). Then the function writes nothing for the text.
         ``evidence_node`` is that node, ``text_ingested`` is True and
-        ``warnings`` says that its title and source did not change. When the
-        title and source are the same too, the write to a derived id runs again
-        and completes a store that an earlier write missed.
+        ``warnings`` says that its title did not change. When the title is the
+        same too, the write to a derived id runs again and completes a store
+        that an earlier write missed. A node that differs only in other
+        properties stays as it is, without a warning.
 
         Slot 1 is ``derive_text_id(source_id)``. When that id is too long to
         build, the function rejects the item with ``node_identity_conflict``.
@@ -961,7 +962,7 @@ def _ingest_into_pack(
                     if not stored[1]:
                         warnings.append(
                             f"{source_id}: node '{evidence_node}' already has this text, so no node was added "
-                            "and its stored title and source did not change"
+                            "and its stored title did not change"
                         )
                 elif derived_id is None:
                     # The marker is fixed. store_write_failures() does not read it
