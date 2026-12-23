@@ -26,6 +26,8 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dumps(TOOLS, ensure_ascii=False)))"
 ```
 
+문법의 이름이 무슨 뜻인지는 `tool_search`가 아니라 `ontology_manifest`에 `space`나 `relation`을 주어 조회한다(#1089).
+
 ## 카탈로그 스냅샷
 
 `opencrab.mcp.tools._registry.get_tool_catalog(principal)` 이 단일 출처다.

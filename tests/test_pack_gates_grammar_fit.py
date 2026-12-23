@@ -265,10 +265,15 @@ class TestAllowedIsNoneWhenNothingIsAllowed:
     """
 
     def test_detail_allowed_is_none_for_a_forbidden_direction(self):
-        nodes = [_n("e1", space="evidence"), _n("s1", space="subject")]
-        r = gf.predict_grammar_fit(nodes, [_e("e1", "s1", "아무관계")])
+        nodes = [_n("e1", space="evidence"), _n("o1", space="outcome")]
+        r = gf.predict_grammar_fit(nodes, [_e("e1", "o1", "아무관계")])
         assert r["violations"] == 1
         d = r["violations_detail"][0]
-        assert (d["from_space"], d["to_space"]) == ("evidence", "subject")
+        assert (d["from_space"], d["to_space"]) == ("evidence", "outcome")
         assert d["allowed"] is None, (
             f"허용이 없는 방향인데 {d['allowed']!r} — 빈 리스트와 None 은 다른 뜻이다")
+
+    def test_detail_allowed_lists_the_relations_of_a_known_direction(self):
+        nodes = [_n("e1", space="evidence"), _n("s1", space="subject")]
+        r = gf.predict_grammar_fit(nodes, [_e("e1", "s1", "아무관계")])
+        assert r["violations_detail"][0]["allowed"] == ["mentions"]

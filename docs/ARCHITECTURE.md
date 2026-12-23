@@ -1359,7 +1359,9 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   있으면 응답을 만들지 못해 500이 된다.
 - 토큰 검사가 이 규칙보다 먼저다. JSON으로 해석하지 못한 본문만 토큰 검사 전에 거부된다. 문법 오류는
   422와 오류 목록이고, UTF-8이 아닌 본문은 400이며 `detail`이 문자열이다.
-- GET 경로는 질의 매개변수를 받지 않는다. 모르는 매개변수는 무시한다.
+- 질의 매개변수를 받는 GET 경로는 `/api/manifest` 하나다. `space`나 `relation`에 문법에 없는 이름을 주면 422이고
+  `detail`은 `error`(`unknown_grammar_name`), `detail`, `allowed`가 있는 객체다(#1089). 다른 GET 경로는 받지 않는다. 모르는
+  매개변수는 무시한다.
 
 ```bash
 .venv/bin/pytest tests/test_issue644_rest_request_input.py tests/test_issue1010_rest_refusals.py -q

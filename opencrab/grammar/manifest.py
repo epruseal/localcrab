@@ -12,7 +12,7 @@ from typing import Any
 # Grammar versioning
 # ---------------------------------------------------------------------------
 
-GRAMMAR_VERSION = "1.1.0"
+GRAMMAR_VERSION = "1.2.0"
 
 # ---------------------------------------------------------------------------
 # Spaces
@@ -312,6 +312,18 @@ META_EDGES: list[dict[str, Any]] = [
         "to_space": "resource",
         "relations": ["cites"],
         "description": "Resources cite other resources (e.g. a law cites its implementing text).",
+    },
+    {
+        "from_space": "evidence",
+        "to_space": "resource",
+        "relations": ["cites"],
+        "description": "Evidence points to a resource by a link or an attachment.",
+    },
+    {
+        "from_space": "evidence",
+        "to_space": "subject",
+        "relations": ["mentions"],
+        "description": "Evidence names a subject.",
     },
 ]
 

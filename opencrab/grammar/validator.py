@@ -354,8 +354,17 @@ def validate_node_properties(node_type: str, properties: dict[str, Any]) -> Vali
     return ValidationResult(valid=True)
 
 
-def describe_grammar() -> dict[str, Any]:
-    """Return a JSON-serialisable summary of the full MetaOntology grammar."""
+def describe_grammar(space: str | None = None, relation: str | None = None) -> dict[str, Any]:
+    """Return the full grammar, or the meanings for a space, a relation, or both.
+
+    The full grammar carries names and structure only, because the meanings
+    make it several times longer. MCP, REST, and the CLI all answer from here.
+    """
+    if space is not None or relation is not None:
+        from opencrab.grammar.meanings import describe_meanings
+
+        return describe_meanings(space, relation)
+
     from opencrab.grammar.manifest import (
         ACTIVE_METADATA_LAYERS,
         GRAMMAR_VERSION,
