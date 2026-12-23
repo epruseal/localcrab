@@ -36,14 +36,15 @@ def is_hashable(value) -> bool:
     return True
 
 
-def node_type_violations(nodes: list[dict]) -> list[str]:
+def node_type_violations(nodes: list) -> list[str]:
     """적재기가 처리하지 못하는 node_type을 노드 행마다 보고한다. 두 게이트가 함께 쓴다.
 
     적재기는 null과 정수 같은 미등록 값을 공간 기본 타입으로 바꾸고, 해시할 수 없는 값에서만
     예외를 낸다(`normalize.resolve_node_space_type`). 게이트도 같은 값만 위반으로 본다.
+    id가 잘못된 행도 센다. 빼면 id를 망가뜨린 행의 타입 오류가 사라져 점수가 오른다(#735).
     """
     return [f"node 타입 오류 {_short(node.get('id'))}" for node in nodes
-            if not is_hashable(node.get("node_type", "Concept"))]
+            if isinstance(node, dict) and not is_hashable(node.get("node_type", "Concept"))]
 
 
 def count_distinct_ids(rows: list) -> int:

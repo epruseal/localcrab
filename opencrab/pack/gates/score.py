@@ -166,7 +166,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     line(f"4. 근거 추적성          : {s4}/20   ({len(linked)}/{len(need)} = {rate:.0%})")
 
     # ── 5. 참조 무결성 (15) ──
-    details = unusable_nodes + unusable_spaces + unusable_edges + unusable_chunks + node_type_violations(nodes)
+    details = unusable_nodes + unusable_spaces + unusable_edges + unusable_chunks + node_type_violations(object_nodes)
     viol = len(details)
     for e in edges:
         if not is_ref(e["source_id"], nid):

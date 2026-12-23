@@ -1467,14 +1467,18 @@ class TestBindingCounterexamples716:
 class TestDefectsNeverRaiseTheScore735:
     """같은 id의 노드 행이 부딪히는 것은 노드의 결함 하나다. 청크가 여럿이어도 한 번 센다."""
 
+    @pytest.mark.parametrize("bad_type", [False, True])
     @pytest.mark.parametrize("chunks", [1, 2, 3])
-    def test_a_broken_id_does_not_raise_the_total(self, tmp_path, chunks):
+    def test_a_broken_id_does_not_raise_the_total(self, tmp_path, chunks, bad_type):
         rows = [_chunk("rule", index + 1, "claim") for index in range(chunks)]
         totals = []
         for ident in ("rule", None):
-            nodes = [_n("r", "resource"), _n("rule", "claim"), {**_n("rule", "concept"), "id": ident}]
+            concept = {**_n("rule", "concept"), "id": ident}
+            if bad_type:
+                concept["node_type"] = []
+            nodes = [_n("r", "resource"), _n("rule", "claim"), concept]
             result = grade_pack(_pack(tmp_path / str(ident), nodes, [], rows))
-            assert result["sections"]["integrity"] == 15 - 3 * (1 + (chunks > 1))
+            assert result["sections"]["integrity"] == 15 - 3 * (1 + (chunks > 1) + bad_type)
             totals.append(result["total"])
         assert totals[1] <= totals[0]
 

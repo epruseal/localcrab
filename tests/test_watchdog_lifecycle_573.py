@@ -12,7 +12,19 @@ import pytest
 from scripts import search_baseline as h
 from scripts.search_baseline import Watchdog, watchdog_scope
 
+from ._search_memory_guard import read_no_machine_memory, skip_if_memory_was_low
 from .test_search_baseline import _run
+
+
+@pytest.fixture(autouse=True)
+def _no_machine_memory(monkeypatch):
+    read_no_machine_memory(monkeypatch)
+
+
+def test_low_machine_memory_does_not_end_pytest(tmp_path, monkeypatch):
+    """#563: the harness runs inside pytest here, and its guard ends the whole process."""
+    monkeypatch.setattr(h, "MEM_AVAILABLE_MIN", 1 << 62)
+    assert h.Watchdog("S0", "run", tmp_path / "abort", [])._condition() is None
 
 
 def _validate_s0_fixture(source):
@@ -123,12 +135,12 @@ def test_parent_nonce_supervision(tmp_path):
     run_id = secrets.token_hex(16)
     nonce = secrets.token_hex(16)
     evidence = tmp_path / "lifecycle.json"
-    child = subprocess.run(
+    child = skip_if_memory_was_low(subprocess.run(
         [sys.executable, "-I", "-B", str(root / "tests/search_watchdog_child_573.py"),
          str(root), str(evidence), run_id, nonce],
         cwd=root, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         capture_output=True, text=True, timeout=30,
-    )
+    ))
     assert child.returncode == 0, child.stdout + child.stderr
     observed = json.loads(evidence.read_text())
     assert observed["run_id"] == run_id
@@ -245,8 +257,9 @@ def test_product_lifecycle_cli(tmp_path):
         evidence = area / f"lifecycle-{index}.json"
         flags = (["--lifecycle-run-id", run_id, "--lifecycle-nonce", nonce,
                   "--lifecycle-path", str(evidence)] if mode == "supervised" else [])
-        result = subprocess.run([sys.executable, "-B", str(root / "scripts" / script), *args, *flags],
-                                cwd=root, env=env, capture_output=True, text=True, timeout=120)
+        result = skip_if_memory_was_low(subprocess.run(
+            [sys.executable, "-B", str(root / "scripts" / script), *args, *flags],
+            cwd=root, env=env, capture_output=True, text=True, timeout=120))
         assert result.returncode == expected, result.stdout + result.stderr
         if mode == "supervised":
             assert json.loads(evidence.read_text()) == {"run_id": run_id, "nonce": nonce, "cleanup": True}
@@ -322,12 +335,12 @@ def test_writer_unresolved_child(tmp_path, kind, s0_fixture):
     shutil.copytree(s0_fixture / "work", tmp_path / "work")
     temp = tmp_path / "temp"
     temp.mkdir()
-    result = subprocess.run(
+    result = skip_if_memory_was_low(subprocess.run(
         [sys.executable, "-I", "-B", str(root / "tests/search_cli_failure_child_573.py"),
          str(root), "supervised", "writer-protection", kind, str(tmp_path), "run", "nonce"],
         cwd=root, env={**os.environ, "TMPDIR": str(temp), "PYTHONDONTWRITEBYTECODE": "1"},
         capture_output=True, text=True, timeout=45,
-    )
+    ))
     assert result.returncode == 0, result.stdout + result.stderr
     observation = json.loads(result.stdout.splitlines()[-1])
     assert observation["identity"] and observation["failed"]
@@ -361,12 +374,12 @@ def test_actual_cli_failure_no_success_evidence(tmp_path, command, mode, kind, m
     temp = tmp_path / "temp"
     temp.mkdir()
     run_id, nonce = secrets.token_hex(16), secrets.token_hex(16)
-    result = subprocess.run(
+    result = skip_if_memory_was_low(subprocess.run(
         [sys.executable, "-I", "-B", str(root / "tests/search_cli_failure_child_573.py"),
          str(root), mode, command, kind, str(tmp_path), run_id, nonce],
         cwd=root, env={**os.environ, "TMPDIR": str(temp), "PYTHONDONTWRITEBYTECODE": "1"},
         capture_output=True, text=True, timeout=30,
-    )
+    ))
     assert result.returncode == 0, result.stdout + result.stderr
     observation = json.loads(result.stdout.splitlines()[-1])
     assert observation == {"identity": True, "state": "STOPPED", "alive": False, "slots": 0,

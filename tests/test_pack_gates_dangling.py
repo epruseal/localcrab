@@ -509,3 +509,11 @@ class TestBadSpaceIsAViolation736:
         assert good["ok"] is True, good["reasons"]
         assert bad == good | {"ok": False, "nodes": good["nodes"] + 1,
                               "reasons": ["node space 문자열 아님 또는 누락 odd"]}
+
+
+def test_a_bad_type_counts_with_a_bad_id_too(tmp_path):
+    """#735: id까지 망가진 행의 타입 오류가 사라지지 않는다."""
+    nodes, edges, chunks = _reference_case("none")
+    odd = {**_n("odd"), "id": None, "node_type": []}
+    result = check_pack(_pack(tmp_path, [*nodes, odd], edges, chunks))
+    assert result["reasons"] == ["node id 문자열 아님 또는 누락 None", "node 타입 오류 None"]

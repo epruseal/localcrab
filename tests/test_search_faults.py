@@ -77,10 +77,11 @@ def _prepare_s0(tmp_path: Path) -> tuple[Path, Path]:
     return corpus, work
 
 
-@pytest.mark.parametrize("constant,skipped", [("MEM_AVAILABLE_MIN = 1 << 62", True), ("RSS_ABORT_BYTES = 0", False)])
-def test_only_low_memory_skips_an_aborted_harness(tmp_path, constant, skipped):
+@pytest.mark.parametrize("key,value,skipped", [("MemAvailable", 0, True), ("VmRSS", 1 << 62, False)])
+def test_only_low_memory_skips_an_aborted_harness(tmp_path, key, value, skipped):
     """#563: the guard of the whole machine is not a defect. Every other abort stays a failure."""
-    code = (f"import sys; sys.path.insert(0, 'scripts'); import search_baseline as b; b.{constant}; "
+    code = ("import sys; sys.path.insert(0, 'scripts'); import search_baseline as b; "
+            f"b._read_kib = lambda path, key: {{{key!r}: {value}}}.get(key); "
             "import search_corpus as c; raise SystemExit(c.main(sys.argv[1:]))")
     (tmp_path / "tmp").mkdir()
     done = subprocess.run([sys.executable, "-c", code, "generate", "--preset", "S0", "--seed", "542",
