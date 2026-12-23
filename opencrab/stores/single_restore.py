@@ -22,8 +22,8 @@
 옛 파일과 곁파일은 지우지 않고 ".restore-saved-<id>" 이름으로 남긴다. 서비스 정지와 fuser 확인은 운영 절차의
 몫이다. 코드는 factory 경유 열람자의 부재만 독점 수명 잠금으로 확인한다.
 
-종료 코드: 0 전부 통과, 1 사전 점검 거부와 잠금 획득 거부(root 그대로), 2 적용 중 오류(root가 바뀌었을 수 있다),
-3 이전 적용 잔재 감지(root 그대로).
+종료 코드: 0 전부 통과, 1 인자 오류, 사전 점검 거부와 잠금 획득 거부(root 그대로), 2 적용 중 오류(root가 바뀌었을 수
+있다), 3 이전 적용의 잔재를 찾았거나 이번 적용이 임시 사본을 지우지 못했다(root의 두 파일은 그대로).
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from opencrab.locking import acquire_file_lock, release_file_lock, write_lock
 from opencrab.stores.backup import MANIFEST_NAME, BackupError, _hash_file, verify_backup_set
@@ -214,17 +214,12 @@ def _sha_matches(path: Path, expected: str) -> bool:
 
 
 def _stage_copies(plan: _Plan) -> None:
-    """S2: 세트 두 파일을 root 안 임시 이름으로 복사하고 sha256을 대조한다. 실패하면 임시를 지우고 올린다."""
-    try:
-        for name, (src, expected) in plan.files.items():
-            tmp = plan.tmp_path(name)
-            _copy_file(src, tmp)
-            if not _sha_matches(tmp, expected):
-                raise _RefusedError(f"임시 복사본의 sha256이 매니페스트와 다르다: {tmp.name}")
-    except BaseException:
-        for name in plan.files:
-            plan.tmp_path(name).unlink(missing_ok=True)
-        raise
+    """S2: 세트 두 파일을 root 안 임시 이름으로 복사하고 sha256을 대조한다. 실패하면 호출자가 임시를 지운다."""
+    for name, (src, expected) in plan.files.items():
+        tmp = plan.tmp_path(name)
+        _copy_file(src, tmp)
+        if not _sha_matches(tmp, expected):
+            raise _RefusedError(f"임시 복사본의 sha256이 매니페스트와 다르다: {tmp.name}")
 
 
 def _rotate_staged_epoch(plan: _Plan) -> bool:
@@ -234,12 +229,17 @@ def _rotate_staged_epoch(plan: _Plan) -> bool:
     return rotate_staged_copy(plan.tmp_path(_SINGLE))
 
 
-def _drop_staged(plan: _Plan) -> None:
-    """게시 전 거부에서 이 적용의 임시 사본과 그 곁파일을 지운다."""
+def _drop_staged(plan: _Plan) -> list[str]:
+    """게시 전 거부에서 이 적용의 임시 사본과 그 곁파일을 지운다. 지우지 못한 이름을 돌려준다(#692)."""
+    left: list[str] = []
     for name in plan.files:
         tmp = plan.tmp_path(name)
         for path in (tmp, *(Path(f"{tmp}{suffix}") for suffix in _SIDECAR_SUFFIXES)):
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                left.append(path.name)
+    return left
 
 
 def _fsync_dir(path: Path) -> None:
@@ -288,20 +288,21 @@ def _swap_files(plan: _Plan) -> None:
 
 
 def _replace_under_locks(plan: _Plan, say: Callable[[str], None]) -> int:
+    step = "임시 복사 단계"
     try:
         _stage_copies(plan)
-    except Exception as exc:
-        say(f"거부: 임시 복사 단계에서 실패했다(root는 그대로다): {exc}")
-        return RC_REFUSED
-    try:
-        rotated = _rotate_staged_epoch(plan)  # S2b
+        step = "판본 기록선의 epoch 갱신(S2b)"
+        rotated = _rotate_staged_epoch(plan)
     except BaseException as exc:
-        # S2와 같이 중단(KeyboardInterrupt 등)에서도 임시 사본을 남기지 않는다.
-        _drop_staged(plan)
+        # 중단(KeyboardInterrupt 등)에서도 임시 사본을 남기지 않는다.
+        left = _drop_staged(plan)
+        if isinstance(exc, Exception):
+            say(f"거부: {step}에서 실패했다. 게시하지 않았다(root의 두 파일은 그대로다): {exc}")
+        if left:
+            say("임시 사본을 지우지 못했다. 확인해 치운 뒤 다시 실행한다: " + ", ".join(left))
         if not isinstance(exc, Exception):
             raise
-        say(f"거부: 판본 기록선의 epoch 갱신(S2b)에서 실패했다. 게시하지 않았다(root는 그대로다): {exc}")
-        return RC_REFUSED
+        return RC_RESIDUE if left else RC_REFUSED
     if rotated:
         say("S2b: 임시 사본의 판본 기록선 epoch를 새 값으로 바꿨다")
     try:
@@ -392,8 +393,15 @@ def restore_single(
     return _apply(plan, settings, say)
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # argparse의 기본값 2는 "root가 바뀌었을 수 있다"와 겹친다(#692).
+        self.print_usage(sys.stderr)
+        self.exit(RC_REFUSED, f"{self.prog}: error: {message}\n")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="python -m opencrab.stores.single_restore",
         description="백업 세트로 단일 SQLite root의 single.db와 billing.db를 되돌린다. 기본은 dry-run이다.",
     )

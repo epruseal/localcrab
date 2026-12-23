@@ -150,7 +150,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 - 이 변경 이전에 만든 세트에는 이 보장이 없다. 새 세트는 매니페스트의 `lock.billing_lock_wait_seconds`가 있어 구별된다. 이 값은 `billing.db.lock`을 얻는 데 쓴 시간이며 진단용이다. 세트 안 이벤트가 완전하다는 것도 쓰기 주체가 잠금을 지켰다는 것도 알려 주지 않는다.
 - 원본 표가 없어진 DB(기준은 [전환 문서 7.1절](./issue-671-single-db-conversion.md#71-동작))는 백업을 거부한다(#954). 시작할 때와 사본을 포착한 뒤에 확인하므로, 잠금을 기다리는 동안 표가 없어져도 세트를 게시하지 않는다. 거부하지 않으면 정기 백업이 손상된 세트로 보존 한도를 채워 온전한 세트를 밀어낸다. 손상된 상태를 남기는 방법은 둘이다. 하나는 서비스를 멈춘 채 `single.db`, `billing.db`와 있는 곁파일(`-wal`, `-shm`, `-journal`)을 root 밖으로 함께 복사하는 것이다. 다른 하나는 복원 명령이다. 이 명령은 바꾸기 전의 두 파일과 곁파일을 `.restore-saved-<적용 id>` 이름으로 root에 남긴다.
 - 복원은 서비스를 멈춘 뒤에 한다. 서비스가 멈췄는지는 운영자가 확인한다. `single_restore --apply`가 독점 수명 잠금을 얻었다는 사실은 서비스가 멈췄다는 증거가 아니다. 복원은 롤백 지점 뒤에 받은 쓰기를 지운다.
-- 복원은 `python -m opencrab.stores.single_restore <세트 디렉터리> [--apply]`다. 기본은 dry-run이다. 순서와 보존 이름 규칙은 `docs/issue-671-single-db-conversion.md`의 7.4절에 있다. 위 일반 복원 절차는 단일 root에 쓰지 않는다.
+- 복원은 `python -m opencrab.stores.single_restore <세트 디렉터리> [--apply]`다. 기본은 dry-run이다. 종료 코드는 아래 표와 같다. 순서와 보존 이름 규칙은 `docs/issue-671-single-db-conversion.md`의 7.4절에 있다. 위 일반 복원 절차는 단일 root에 쓰지 않는다.
 - 세트의 `single.db`에 판본 표가 있으면 복원은 게시 전에 임시 사본의 판본 기록선 `epoch`를 새 값으로 바꾼다(S2b, `docs/issue-811-time-migration.md` 8.1절). 그래서 게시된 파일은 세트와 바이트가 다르다. 복원 전에 받은 `(epoch, known_seq)` 경계는 `epoch_mismatch`, 커서는 `cursor_stale`로 거부된다. 같음 판정은 `opencrab versions verify --file <세트>/single.db`와 복원 뒤 `opencrab versions verify`의 `digest`를 비교한다. 판본 표가 없는 세트는 이 단계를 건너뛰고 예전과 같이 게시한다.
 
   ```bash
@@ -161,6 +161,15 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
   ```
 
   두 검증 결과의 `digest`가 같고 `record_line.epoch`가 다르면 복원이 판본 내용을 보존했다.
+
+복원 명령의 종료 코드는 다음과 같다.
+
+| 코드 | 뜻 |
+|------|------|
+| `0` | 전부 통과했다. dry-run이면 점검만 통과했다. |
+| `1` | 바꾸기 전에 거부했다. 인자 오류, 설정 오류, 사전 점검, 잠금, 임시 복사의 실패다. root는 그대로다. |
+| `2` | 바꾸는 도중이나 바꾼 뒤에 실패했다. root가 바뀌었을 수 있다. 출력에 나온 이름을 보고 사람이 판단한다. |
+| `3` | `.restore-tmp-*`나 `.restore-saved-*` 이름이 root에 있다. 이전 적용이 남겼거나, 이번 적용이 거부하면서 임시 사본을 지우지 못했다. root의 두 파일은 그대로다. 출력에 나온 이름을 확인해 치운 뒤 다시 실행한다. |
 
 
 ## PostgreSQL 판본 저장소
@@ -203,6 +212,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 | 여유 공간 부족으로 거부 | 목적지 볼륨을 비우거나 다른 볼륨을 `--to`로 지정한다. 아무것도 쓰기 전에 거부되므로 정리할 것이 없다. |
 | 목적지에 `.backup-staging.*` 디렉터리가 남음 | 이름만으로 원인을 알 수 없다. 강제 종료된 실행, 발행 `rename` 실패로 보존한 staging, 정리 삭제의 실패, 지금 다른 백업이 쓰는 중인 staging일 수 있다. 그 목적지를 쓰는 백업 프로세스가 없음을 확인한 뒤에 직접 지운다. 도구는 남의 staging을 지우지 않는다. 같은 목적지에 백업을 겹쳐 돌리지 않는다. |
 | 발행 뒤 목적지 flush 실패 | 세트는 발행됐지만 정전 후 내구성을 알 수 없다. `--verify`로 확인하고 필요하면 다시 만든다. |
+| `exists but cannot be examined` | 백업 대상이 자기 자신이나 없는 곳을 가리키는 링크이거나 권한이 없어 볼 수 없다. 세트는 만들어지지 않는다. 링크의 대상(예: 붙지 않은 볼륨)이나 권한을 고친 뒤 다시 실행한다. |
 | `integrity_check` 실패 | 원본 DB가 손상됐을 수 있다. 세트는 만들어지지 않는다. 원본을 먼저 점검한다. |
 | `changed during the verification` | 세트를 확인하는 동안 파일의 상태가 바뀌었다. 세트를 복사하거나 링크하는 다른 작업이 끝난 뒤 `--verify`를 다시 실행한다. 백업 중이면 세트는 만들어지지 않으므로 백업을 다시 실행한다. |
 | `changed during its check`, `unexpected files beside the copies` | 백업하는 동안 다른 프로그램이 staging 안의 파일을 바꾸거나 파일을 더했다. 세트는 만들어지지 않는다. 그 프로그램을 찾아 멈춘 뒤 다시 실행한다. |
