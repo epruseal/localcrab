@@ -226,7 +226,7 @@ def installed_schema(node_type: Any) -> dict[str, Any] | None:
         return None
     try:
         schema = load_yaml_schema(installed_dir(), node_type)
-    except (yaml.YAMLError, UnicodeDecodeError, OSError):
+    except (yaml.YAMLError, ValueError, OSError):  # a YAML date that does not exist is a ValueError
         schema = {}
     if schema is None:
         return None
@@ -235,7 +235,7 @@ def installed_schema(node_type: Any) -> dict[str, Any] | None:
         and schema.get("type") == node_type
         and schema.get("space") in tuple(SPACES)
         and isinstance(schema.get("properties"), dict)
-        and all(isinstance(spec, dict) for spec in schema["properties"].values())
+        and all(isinstance(key, str) and isinstance(spec, dict) for key, spec in schema["properties"].items())
     ):
         return schema
     logger.warning("Installed schema for %r is not usable; the type is not accepted.", node_type)
@@ -249,7 +249,8 @@ def installed_types(space: str | None = None) -> dict[str, dict[str, Any]]:
         name: {
             "space": schema["space"],
             "pack": schema.get("pack"),
-            "required": [key for key, spec in schema["properties"].items() if spec.get("required")],
+            "required": [key for key, spec in schema["properties"].items()
+                         if spec.get("required") and "default" not in spec],
         }
         for name, schema in found
         if schema is not None and space in (None, schema["space"])

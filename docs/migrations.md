@@ -25,7 +25,8 @@
 19. [덜 갖춰진 데이터 폴더의 거부](#19-덜-갖춰진-데이터-폴더의-거부)
 20. [스키마 팩의 설치 자리](#20-스키마-팩의-설치-자리)
 21. [REST 앱이 읽는 설정 파일](#21-rest-앱이-읽는-설정-파일)
-22. [새 설치의 단일 파일](#22-새-설치의-단일-파일)
+22. [개념으로 저장된 TextUnit 근거](#22-개념으로-저장된-textunit-근거)
+23. [새 설치의 단일 파일](#23-새-설치의-단일-파일)
 
 ## 1. 버전 규칙
 
@@ -78,7 +79,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | `graph.db`, `doc_store.db`, `opencrab.db`가 있고 위 넷이 없음 | 다섯 파일 배치 |
 | `chroma/` 디렉터리 | 벡터가 Chroma인 다섯 파일 배치. 2.0.0부터 읽지 못한다([6절](#6-chroma에서-sqlite-vec로)). sqlite-vec로 옮긴 뒤 남겨 둔 폴더일 수도 있다 |
 
-2.0.0 뒤의 코드는 `SINGLE_SQLITE_FILE`이 비어 있으면 위 표로 배치를 정한다(#973). 새 설치는 단일 root로 시작한다([22절](#22-새-설치의-단일-파일)). 단일 root로 보는 조건은 `single.db`와 `state`가 `authorized`인 `ledger.json`이 있고 `graph.db`, `doc_store.db`, `opencrab.db`가 없는 것이다. 2.0.0까지의 코드와, 이 조건에 맞지 않는데 `ledger.json`이나 `single.db`가 있는 폴더는 root를 바꾸기 전에 거부된다(`docs/issue-671-single-db-conversion.md` 7.2의 7번). `STORAGE_MODE=pg`의 `claim-data-dir --apply`는 예외다. root에 `write.lock`과 식별자 파일을 만든다. 반대로 다섯 파일 디렉터리에 `SINGLE_SQLITE_FILE`을 설정하면 결속 검증에서 거부된다.
+2.0.0 뒤의 코드는 `SINGLE_SQLITE_FILE`이 비어 있으면 위 표로 배치를 정한다(#973). 새 설치는 단일 root로 시작한다([23절](#23-새-설치의-단일-파일)). 단일 root로 보는 조건은 `single.db`와 `state`가 `authorized`인 `ledger.json`이 있고 `graph.db`, `doc_store.db`, `opencrab.db`가 없는 것이다. 2.0.0까지의 코드와, 이 조건에 맞지 않는데 `ledger.json`이나 `single.db`가 있는 폴더는 root를 바꾸기 전에 거부된다(`docs/issue-671-single-db-conversion.md` 7.2의 7번). `STORAGE_MODE=pg`의 `claim-data-dir --apply`는 예외다. root에 `write.lock`과 식별자 파일을 만든다. 반대로 다섯 파일 디렉터리에 `SINGLE_SQLITE_FILE`을 설정하면 결속 검증에서 거부된다.
 
 ## 3. 이관 절차 색인
 
@@ -598,6 +599,7 @@ opencrab status
 | 본문이 100단계보다 깊이 중첩됐다 | 422. JSON 해석기가 읽지 못할 만큼 깊으면 400이다. 예전에는 원문과 엣지가 950단계 근처까지 200이었다. 노드는 250단계 근처까지 200이었고, 그보다 깊으면 저장한 뒤 500이었다 | 속성을 얕게 바꾸거나 깊은 값을 JSON 문자열로 넣는다 |
 | 문서나 벡터 저장소가 PostgreSQL이고 `POST /api/ingest`의 `metadata`에 NUL(U+0000)이 있다 | 422 | NUL을 뺀다 |
 | `POST /api/edges`에 적은 공간이 끝점 노드의 실제 공간과 다르다(#1103) | 422. `detail`이 노드의 실제 공간을 알린다. 두 id가 바뀐 것 같으면 그것도 알린다 | 실제 공간으로 고쳐 보낸다. 전에 저장된 틀린 엣지를 같은 내용으로 다시 보내도 422다. 저장된 틀린 엣지는 `opencrab packs audit`의 `edge_not_in_grammar`로 찾는다 |
+| `POST /api/edges`의 엣지가 유형 스키마의 최대 개수를 넘고 선언이 `reject`다(#1093) | 422. `detail`이 요구와 지금 개수를 알린다 | 옛 엣지를 정리하거나 선언을 고친다. 배포하는 스키마에는 최대 개수가 없다 |
 | 그래프가 노드나 엣지 쓰기를, 또는 어느 저장소도 원문을 확인하지 않았다 | 409, 500이나 503. `detail`은 `error`와 `stores`가 있는 객체다 | 2xx만 저장으로 본다. `stores`를 읽던 코드는 실패일 때 `detail.stores`를 읽는다 |
 
 아래 거부는 예전에도 저장하지 않았고 이제 상태 코드와 본문이 다르다.
@@ -615,13 +617,18 @@ opencrab status
 
 `POST /api/query`는 실행한 검색이 모두 실패하면 503이고 `detail.error`가 `search_failed`다(#1128). 예전에는 200과 빈 결과였다. 일부만 실패하면 200이고 `warnings`에 실패한 단계의 줄이 있다.
 
+`POST /api/query`의 공백뿐인 `question`과 `POST /api/impact`의 표에 없는 `change_type`은 422다(#1148). 예전에는 관련 없는 결과나 기본 분류로 200이었다. `spaces`에 문법에 없는 이름이 있거나 `offset`이 `limit` 이상이면 `warnings`가 알린다.
+
 ### MCP 호출자가 확인할 것
 
+- 인자의 값도 도구의 `inputSchema`와 대조한다(#1148). 글자 자리의 수, 참거짓 자리의 0과 1이나 `"true"`, 목록 자리의 글자, 허용 값에 없는 공간 이름과 `change_type`은 실행하기 전에 오류다. 예전에는 글자로 바꿔 쓰거나 0건, 다른 답을 주었다. 선택 인자의 `null`과 5.0 같은 정수는 그대로 받는다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#toolscall-인자-검증-627-1148)에 있다.
+- 공백뿐인 `question`은 오류다. `offset`이 `limit` 이상이거나 80보다 큰 `limit`으로 재순위의 상한 80건이 차면 `ontology_query`의 `warnings`가 알린다. `ontology_list_nodes`와 `ontology_list_edges`에 쓸 수 없는 `pack_id`를 주면 `warnings`가 있다(#1148).
 - 도구 인자를 100단계보다 깊이 중첩하면 저장하지 않고 이유가 있는 오류를 돌려준다(#1010). 예전에는 950단계 근처까지 저장했다.
 - `pack_ingest`와 `pack_create`의 `text_ingested`는 이제 저장소가 본문을 확인했을 때만 true다(#1011). 1.4.0은 저장을 시도하기만 해도 true였다. 새로 false가 되는 결과는 모두 전에도 `status: "partial"`이었다. 뜻은 [MCP 문서](./mcp-protocol-compat.md#pack_ingest의-text_ingested와-refused)에 있다.
 - `pack_ingest`의 partial 결과에 `refused`가 더 있을 수 있다. `retryable`과 `reject_codes`는 그대로다.
 - `ontology_add_edge`, `pack_ingest`, `harness_promotion_apply`는 엣지에 적은 공간이 끝점 노드의 실제 공간과 다르면 저장하지 않고 실제 공간을 알린다(#1103). 예전에는 문법에 없는 방향으로 저장하고 성공으로 답했다. `pack_ingest`에서는 다시 보내지 않을 거부(`grammar_rejected`)다.
 - `ontology_add_edge`와 `pack_ingest`의 엣지 식별 충돌은 예외 형 이름 대신 `edge identity conflict: (<출발 id>, <관계>, <도착 id>)`를 담아 알린다(#993). 형 이름으로 충돌을 가리던 코드는 이 문구를 본다.
+- 다른 팩의 노드에 닿은 엣지를 거부하는 문장은 엣지가 아니라 그 끝 노드를 가리키고 해소 방법을 담는다(#353). `pack_ingest`의 `edge_errors`는 이 거부를 예외 형 이름 대신 같은 문장으로 알린다. `already attributed to a different pack`은 두 문장에 그대로 있다.
 - `tools/list`와 `include_schema` 없는 `tool_search`의 `description`은 짧은 글이다(#531). 전체 글은 `tool_search(query="<도구 이름>", include_schema=true, limit=1)`이 같은 키로 돌려준다. 도구, 인자, 응답의 키는 그대로다. [도구 카탈로그 문서](mcp-tool-catalog.md#짧은-목록과-상세-조회-531)에 있다.
 - `ontology_impact`와 `ontology_lever_simulate`는 읽기만 한다(#1072). 부를 때마다 행 하나를 저장하던 것을 없앴고, 서버가 저장소를 연 뒤에는 `write.lock`을 기다리지 않는다. 저장소를 여는 첫 호출은 다른 읽기 도구와 같이 기다릴 수 있다. 응답에 `found`가 더 있다. 읽을 수 있는 팩에 노드가 없으면 `false`이고 영향 분류와 예측이 비어 있다. 1.4.0은 없는 노드에도 분류를 채워 답했다. 응답 키의 뜻은 [도구 카탈로그 문서](mcp-tool-catalog.md#분석-도구의-답-1072)에 있다.
 - `write.lock`을 얻지 못한 쓰기 도구의 오류는 `WriteLockBusyError`이고 `the write did not start; send it again`을 담는다(#1054). 예전에는 `TimeoutError`였다. 이 형 이름으로 가리던 코드는 새 이름을 본다.
@@ -863,6 +870,7 @@ PostgreSQL은 `VACUUM`이 지나간 페이지만 색인만으로 읽는다. 엣�
 - 이미 적재한 팩에 설치한 유형이 있으면 같은 원본을 **증분으로** 적재한다. 기본 유형으로 바뀌어 있던 노드가 원래 유형이 된다. 바뀌지 않는 노드는 [적재 계약](./pack-contract-layer.md)의 "유형을 바꾼 노드"에 적었다.
 - 도구의 답이 바뀐다. 설치의 `total_types`, `skipped`, `migrated`, `preserved_extra_fields`, `revived_manifest_fields`가 없어지고 `updated`, `unchanged`, `kept`가 생긴다. 제거의 `kept_user_customised`는 `kept`가 되고, 목록이 아니라 유형마다 경로를 담는다. 뜻은 [도구 카탈로그](./mcp-tool-catalog.md#스키마-팩-1088)에 있다.
 - 매니페스트(`opencrab/schemas/packs/*.yaml`)는 유형마다 `type_specs`에 공간을 선언한다. 선언이 없으면 설치하지 않는다. 한 유형을 두 번 적은 매니페스트의 정본은 처음 나온 순서로 한 번씩 적은 목록이다. 유형 하나가 파일 하나이므로 실제로 설치되는 것과 같기 때문이다(#345). `spaces` 목록은 읽지 않는다.
+- `type_specs`에 모르는 키나 `types`에 없는 유형이 있는 매니페스트는 이제 설치하지 않는다(#1093). 목록에서도 빠지고 제거도 거부하므로 매니페스트를 먼저 고친다. 전에는 조용히 버렸다. 배포하는 세 팩에는 그런 항목이 없다.
 - 롤백: 옛 코드로 돌아가면 설치한 유형의 노드를 읽을 수 있고 쓸 수 없다. 옛 코드로 팩을 증분 적재하면 그 노드는 기본 유형으로 돌아간다. 새 자리의 파일은 옛 코드가 읽지 않는다.
 
 ## 21. REST 앱이 읽는 설정 파일
@@ -883,7 +891,19 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 
 재현 명령: `pytest tests/test_issue88_one_settings_source.py -q`.
 
-## 22. 새 설치의 단일 파일
+## 22. 개념으로 저장된 TextUnit 근거
+
+팩 파일의 `evidence`/`TextUnit` 노드를 전에는 적재기가 `concept`/`Topic`으로 저장하고 그 노드의 근거 엣지를 버렸다(#1140). 이제 근거로 저장한다. MCP나 REST로 쓴 노드는 처음부터 근거였으므로 할 일이 없다.
+
+- 대상은 파일에 그런 노드가 있는 팩이다. 저장된 노드는 유형이 `Topic`이고 `original_type`이 `TextUnit`이다. 파일에 `concept`/`TextUnit`이라고 적은 노드도 이렇게 남으며 그 노드는 바뀌지 않는다.
+- 같은 원본을 **증분으로** 적재한다. 노드의 유형과 공간, 노드 문서, 등록부 행과 벡터가 함께 바뀌고 버려졌던 엣지가 저장된다. 옛 공간의 노드 문서와 등록부 행은 지운다. 전량 적재는 저장된 노드의 유형을 바꾸지 못한다.
+- 파일에 그 노드가 더는 없으면 다시 적재해도 바뀌지 않는다. 증분 적재의 마감은 파일에 없는 노드를 지울 후보로 본다. `packs audit`은 이런 노드를 알리지 않는다. 저장된 유형과 공간이 서로 맞기 때문이다. `original_type`으로 찾는다.
+- 노드가 개념일 때만 문법에 맞던 엣지는 이제 저장되지 않고 요약에 문법 위반으로 나온다. 문서에서 이 노드로 가는 `ABOUT`이나 이 노드에서 개념으로 가는 `RELATED_TO`가 그렇다. 전에 저장된 엣지는, 라벨이 다른 관계 이름으로 풀리게 되면(`ABOUT`, `DESCRIBES`, `PART_OF`, `DEPENDS_ON`, `DEFINES`, `TARGETS` 등) 마감이 지우고, 이름이 그대로이면(`RELATED_TO`, 문서의 `MENTIONS`) 문법에 맞지 않은 채 남아 `packs audit`의 `edge_not_in_grammar`에 나온다. 적재 전에 `predict_grammar_fit`이 이런 행을 센다. 근거에 맞는 라벨로 파일을 고치고 적재한다.
+- 노드와 id가 같은 청크가 있으면 노드의 벡터 대신 그 청크의 벡터를 쓴다. 청크의 `metadata.space`가 파일이나 저장소에 `concept`으로 적혀 있으면 청크는 그대로 남는다. `scripts/backfill_space.py`가 옛 청크에 적은 값이 그럴 수 있다. 파일에서 그 청크의 `metadata.space`를 `evidence`로 적고 증분 적재한다.
+- 개정본의 엣지가 가리키는 노드는 바뀌지 않고 `err`로 센다. 다른 팩의 엣지가 닿은 노드도 단일 파일에서는 같다. 다섯 파일과 PostgreSQL에서는 노드가 바뀌고 그 엣지는 남는다. 새 공간에서 문법에 맞지 않으면 그 엣지의 팩에서 `edge_not_in_grammar`로 나온다. `packs audit`은 로컬 SQLite만 읽는다.
+- 롤백: 옛 코드로 같은 팩을 증분 적재하면 그 노드는 `Topic`으로 돌아간다. 주장의 `EVIDENCED_BY`로 저장한 `supports`처럼 관계 이름이 달라지는 엣지는 빠지고, 나머지 근거 엣지는 문법에 맞지 않은 채 남는다. 새 코드로 다시 적재하면 돌아온다. 적재하지 않으면 근거로 남는다.
+
+## 23. 새 설치의 단일 파일
 
 2.0.0 뒤의 `opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 첫 시작은 단일 파일로 시작한다(#973). 전에는 `opencrab.db`를 만들고 나머지 파일은 처음 쓸 때 만들었다. **이미 있는 데이터 폴더는 바뀌지 않는다.**
 

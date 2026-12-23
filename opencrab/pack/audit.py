@@ -6,7 +6,8 @@ factory는 표와 색인을 만들 수 있기 때문이다. ``write.lock``을 �
 그래서 진단하는 동안 어느 파일이든 바뀌면 판정하지 않고 거부한다.
 
 노드 id를 흘려 읽고 묶음마다 저장소별 행을 모아 ``judge`` 하나로 판정한다. 본 id를 기억하지 않으므로
-메모리는 묶음, 벡터 청크와 팩의 수를 따른다. 팩 하나의 진단은 그 팩의 행만 읽는다. 팩 하나와 전체가 같은 판정 함수를 쓰므로 전체 진단의 팩별 결과와 팩 하나의 결과가 같다.
+메모리는 묶음, 벡터 청크와 팩의 수를 따른다. 관계의 요구(#1093)만 요구에 맞는 엣지가 있는 노드마다 수 하나를
+쥔다. 팩 하나의 진단은 그 팩의 행만 읽는다. 팩 하나와 전체가 같은 판정 함수를 쓰므로 전체 진단의 팩별 결과와 팩 하나의 결과가 같다.
 
 출력에는 건수와 id, 엣지의 관계 이름만 싣는다. 본문과 속성 값은 싣지 않는다. 검사 표와 사용법은
 ``docs/pack-contract-layer.md``의 "팩 정합성 진단" 절에 있다.
@@ -28,11 +29,13 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.common.provenance import Coverage
-from opencrab.grammar.manifest import node_space
+from opencrab.grammar.manifest import NODE_TYPE_SPACE, node_space
 from opencrab.grammar.validator import validate_edge
 from opencrab.pack import delete_rows
+from opencrab.pack.gates.relations import RequirementCount
 from opencrab.pack.load import _json_string_present
 from opencrab.pack.ownership import anchor_node_id
+from opencrab.schemas.loader import installed_types
 from opencrab.stores._graph_common import _valid_space
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.versions import admin
@@ -54,6 +57,7 @@ CHECKS: dict[str, str] = {
     "edge_endpoint_type_differs": FAIL,
     "edge_endpoint_owner_differs": WARN,
     "edge_not_in_grammar": WARN,
+    "relation_requirement": WARN,
     "graph_missing": FAIL,
     "document_missing": FAIL,
     "document_type_differs": FAIL,
@@ -229,6 +233,14 @@ class _Table:
             return self.conn.execute(f"SELECT {columns} FROM {self.name}{hint}")
         return self.conn.execute(f"SELECT {columns} FROM {self.name} WHERE {self.pack} = ?", (pack,))
 
+    def of_types(self, node_types: list[str], pack: str | None) -> Iterator[tuple]:
+        """유형이 ``node_types``에 드는 노드의 (id, 유형, 저장된 ``pack_id``)."""
+        hint = f' INDEXED BY "{self.index}"' if pack is not None and self.index else ""
+        scope = f" AND {self.pack} = ?" if pack is not None else ""
+        return self.conn.execute(
+            f"SELECT node_id, node_type, {self.pack} FROM {self.name}{hint} WHERE {_in('node_type')}{scope}",
+            (json.dumps(node_types), *([] if pack is None else [pack])))
+
     def foreign(self, columns: str, key: str, ids: str, pack: str) -> Iterator[tuple]:
         """``key`` 열이 ``ids``에 드는 행 가운데 소유 팩이 ``pack``이 아닌 것."""
         return self.conn.execute(f"SELECT {columns}, {self.pack} FROM {self.name} "
@@ -392,6 +404,7 @@ class _Audit:
         self.rows: dict[str, Counter[Owner]] = defaultdict(Counter)
         self.expected: Counter[str] = Counter()
         self._endpoints: dict[str, tuple[str, Owner, str | None]] = {}
+        self.requirements = RequirementCount(limit)
 
     def _in_scope(self, owner: Owner) -> bool:
         return self.pack is None or owner == self.pack
@@ -488,8 +501,19 @@ class _Audit:
             spaces = [cache[node_id][2] if node_id in cache else None for node_id in (from_id, to_id)]
             if None not in spaces and not validate_edge(*spaces, relation).valid:
                 hits["edge_not_in_grammar"] = (f"{from_id} -[{relation}]-> {to_id}", {owner})
+            ends = [cache.get(node_id) for node_id in (from_id, to_id)]
+            if all(end is not None and end[1] == owner for end in ends):
+                self.requirements.add_edge(relation, *((node_id, end[0], end[2]) for node_id, end
+                                                       in zip((from_id, to_id), ends, strict=True)))
             for check, (node_id, owners) in hits.items():
                 self.found.add(check, owners, node_id)
+
+    def relations(self) -> None:
+        """유형 스키마의 관계 요구를 채우지 못한 노드. ``edges``가 센 수를 쓰므로 그 뒤에 부른다(#1093)."""
+        types = [name for name in (*NODE_TYPE_SPACE, *installed_types()) if self.requirements.requirements(name)]
+        for node_id, node_type, raw in self.store.nodes.of_types(types, self.pack):
+            if (owner := _owner(raw)) is not None and self.requirements.judge(node_id, node_type):
+                self.found.add("relation_requirement", {owner}, node_id)
 
     def provenance(self) -> dict[Owner, Coverage]:
         """근거 노드와 원문 행에 출처가 적힌 수를 소유 팩별로 센다(#1092). 판정하지 않는다."""
@@ -539,6 +563,7 @@ def _report(audit: _Audit, *, unowned: dict[str, dict[str, int]] | None, skipped
             continue
         count = found.counts[name]
         checks[name] = {"gate": severity if count else PASS, "count": count, "samples": list(found.samples[name])}
+    checks["relation_requirement"]["requirements"] = audit.requirements.report()
     if unowned is not None:
         checks["rows_without_pack"]["tables"] = unowned
     gates = {check["gate"] for check in checks.values()}
@@ -571,6 +596,7 @@ def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT,
     registered = store.packs
     audit.nodes()
     audit.edges()
+    audit.relations()
     if pack is not None and pack not in registered and not any(audit.rows.values()):
         raise AdminError("pack_not_found", "no registered pack and no stored row has this pack_id", RC_UNSUPPORTED)
     audit.packs(registered)

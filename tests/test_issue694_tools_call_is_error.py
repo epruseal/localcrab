@@ -250,7 +250,7 @@ def client_dual(bootstrapped, tmp_path, monkeypatch):
 
 class TestLegacyOverHttp:
     def test_real_tool_error_dict_is_marked_on_legacy_http(self, client_dual, bootstrapped):
-        """``ontology_query`` rejects ``limit: 0`` with a returned error
+        """``ontology_query`` rejects a null ``limit`` with a returned error
         dict before it builds a context. A legacy client over HTTP now sees
         ``isError: true``."""
         _, _, secret = bootstrapped
@@ -258,7 +258,7 @@ class TestLegacyOverHttp:
             "jsonrpc": "2.0",
             "id": 7,
             "method": "tools/call",
-            "params": {"name": "ontology_query", "arguments": {"question": "q", "limit": 0}},
+            "params": {"name": "ontology_query", "arguments": {"question": "q", "limit": None}},
         }
         resp = client_dual.post("/mcp", json=body, headers={"Authorization": f"Bearer {secret}"})
         assert resp.status_code == 200

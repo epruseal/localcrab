@@ -1214,6 +1214,8 @@ def extract(
                                 detail = "; ".join(store_write_failures(stores)) or "no store confirmed the write"
                                 _say((f"    edge {edge.from_id}→{edge.to_id} not stored: {detail}", "red"))
                                 total_edge_write_failures += 1
+                            elif warnings := res.get("warnings"):
+                                _say((f"    edge {edge.from_id}→{edge.to_id}: {'; '.join(warnings)}", "yellow"))
                         except Exception as exc:
                             _say((f"    edge {edge.from_id}→{edge.to_id}: ", "yellow"),
                                  _console_error_text(exc, "yellow"))
@@ -1259,7 +1261,10 @@ def extract(
 @click.argument("question")
 @click.option("--spaces", "-s", default=None, help="Comma-separated space IDs to filter.")
 @click.option("--limit", "-n", type=click.IntRange(min=1), default=10, show_default=True)
-@click.option("--offset", type=click.IntRange(min=0), default=0, show_default=True)
+@click.option(
+    "--offset", type=click.IntRange(min=0), default=0, show_default=True,
+    help="Position inside the window of the first --limit results. Keep the same --limit for the next page.",
+)
 @click.option("--json-output", is_flag=True, default=False, help="Output raw JSON (legacy list format).")
 @click.option(
     "--pack-id",
@@ -1371,6 +1376,8 @@ def query(
     from opencrab.versions import search as vsearch
     from opencrab.versions.coords import ReadError
 
+    if not question.strip():
+        raise click.BadParameter("it must have text.", param_hint="QUESTION")
     # #585: a bad family name is a usage error, before any store is opened.
     try:
         pack_family = validate_pack_family(pack_family)
@@ -1490,7 +1497,7 @@ def query(
     results = outcome.results[offset:limit]
     # #51: spaces 필터의 과도기 경고(백필 전 기존 벡터 제외)를 pack 경고와 동일하게 echo.
     # outcome.warnings 는 query() 의 반환값(지역 변수)이라 인스턴스 상태 경합이 없다.
-    for warning in outcome.warnings:
+    for warning in (*outcome.warnings, *result_caps.window_warnings(offset, limit)):
         click.echo(f"warning: {warning}", err=True)
 
     result_dicts = [

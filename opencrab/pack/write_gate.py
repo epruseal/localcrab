@@ -76,6 +76,10 @@ class EdgeSpaceMismatchError(ValueError):
     """A declared endpoint space is not the space of the stored node (#1103)."""
 
 
+class RelationLimitError(ValueError):
+    """The edge would exceed a maximum that the type schema of an endpoint declares (#1093)."""
+
+
 class ClientIdentityFieldError(ValueError):
     """A request carried server-owned identity, or contradicted it."""
 
@@ -584,7 +588,11 @@ def identity_reject_message(kind: str, ident: str, reason: str) -> str:
     if reason == CONFLICT_UNVERIFIABLE:
         return f"{ident}: cannot verify existing ownership on this backend"
     if kind == "edge":
-        return f"{ident}: edge identity is already attributed to a different pack"
+        return (f"{ident}: edge identity is already attributed to a different pack; "
+                "only that pack can write this edge again")
+    if kind == "endpoint":
+        return (f"{ident}: this node is already attributed to a different pack; an edge and both of its nodes "
+                "must be in one pack. Use a node of this pack, or write the edge in the pack that has both nodes")
     if kind == "source":
         return f"{ident}: source identity is already attributed to a different pack"
     return f"{ident}: identity is already attributed to a different pack"
@@ -613,6 +621,43 @@ def edge_space_mismatch(declared: tuple[str, str], ids: tuple[str, str],
     return EdgeSpaceMismatchError(f"edge not written: {'; '.join(wrong)}{hint}")
 
 
+def relation_limit_warnings(graph: Any, key: tuple[str, str, str], types: tuple[str, str],
+                            spaces: tuple[str | None, str | None], pack_id: str) -> list[str]:
+    """Compare a new edge with the maximum numbers that the types of its end nodes declare (#1093).
+
+    Returns a warning for each exceeded ``warn`` item and raises
+    ``RelationLimitError`` for a ``reject`` item. An edge that is stored already
+    adds nothing. Only edges and nodes of ``pack_id`` count, and revision nodes and
+    anchors do not, as in ``packs audit``.
+    The caller checks that both end nodes are in that pack.
+    """
+    from opencrab.grammar.manifest import node_space
+    from opencrab.grammar.requirements import REJECT, requirements_of
+    from opencrab.pack.gates.relations import is_own_row
+
+    from_id, relation, to_id = key
+    warnings, refused = [], []
+    if is_own_row(from_id) or is_own_row(to_id):
+        return warnings
+    for direction, node_id, node_type, other in (("out", from_id, types[0], spaces[1]), ("in", to_id, types[1], spaces[0])):
+        for rule in requirements_of(node_type):
+            if rule.max is None or not rule.matches(relation, direction, other):
+                continue
+            stored = graph.related_nodes(node_id, rule.relations, out=direction == "out")
+            if key in stored:
+                continue
+            count = sum(edge.get("pack_id") == node.get("pack_id") == pack_id
+                        and node_space(node.get("space"), kind) == rule.space
+                        and not (is_own_row(source) or is_own_row(target))
+                        for (source, _relation, target), (edge, kind, node) in stored.items())
+            if count >= rule.max:
+                text = f"a {node_type} has {rule}, and node {node_id!r} has {count} already"
+                (refused if rule.severity == REJECT else warnings).append(text)
+    if refused:
+        raise RelationLimitError(f"edge not written: {'; '.join(refused)}")
+    return warnings
+
+
 def resolved_endpoint(
     graph: Any, node_type: str, node_id: str, pack_id: str
 ) -> tuple[str | None, dict[str, Any] | None]:
@@ -626,34 +671,3 @@ def resolved_endpoint(
     Returns the conflict, and the row when there is no conflict.
     """
     return _check_probe(pack_id, (graph, "get_node", (node_type, node_id), ("pack_id",)))
-
-
-def endpoint_pack_conflict(graph: Any, node_id: str, pack_id: str) -> str | None:
-    """Is this edge endpoint attributed to a pack other than ``pack_id``?
-
-    An edge whose endpoints straddle two packs is invisible to its own pack's
-    readers: ``export_edges_scoped`` requires BOTH endpoints to be in scope, so
-    the row exists and never appears. Rather than write that, refuse it.
-
-    Unattributed endpoints pass. Legacy nodes carry no pack_id and the seed
-    scripts still create them; a rule that rejected those would refuse edges
-    over data that has no pack yet.
-    """
-    if graph is None or not getattr(graph, "available", False):
-        return None
-    method = getattr(graph, "get_nodes_by_id", None)
-    if method is None:
-        return CONFLICT_UNVERIFIABLE
-    try:
-        rows = method(node_id)
-    except Exception:  # noqa: BLE001
-        return CONFLICT_UNVERIFIABLE
-    try:
-        verdict = classify_by_id_rows(rows, pack_id)
-    except TypeError:
-        return CONFLICT_UNVERIFIABLE
-    if verdict == "foreign":
-        return CONFLICT_FOREIGN
-    if verdict == "unverifiable":
-        return CONFLICT_UNVERIFIABLE
-    return None

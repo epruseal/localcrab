@@ -212,21 +212,22 @@ def test_two_waits_of_one_request_share_the_bound(monkeypatch):
     """컨텍스트를 만드는 잠금에 쓴 시간을 쓰기 잠금의 상한에서 뺀다."""
     from opencrab import locking
 
-    waits, clock = [], iter([10.0, 13.0])
+    waits, clock = [], [10.0]
 
     @contextmanager
-    def lock(purpose=None, timeout=None):
+    def lock(*_args, timeout, **_kwargs):
         waits.append(timeout)
+        clock[0] += 3.0
         yield
 
     monkeypatch.setattr(locking, "default_lock_wait_timeout", lambda: 5.0)
+    monkeypatch.setattr(locking, "write_lock", lock)
     monkeypatch.setattr(tools, "_context", {})
     monkeypatch.setattr(tools, "_get_context", dict)
-    monkeypatch.setattr(tools, "_write_lock", lock)
-    monkeypatch.setattr(tools, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(tools, "monotonic", lambda: clock[0])
     with tools._planned_write_lock("test", lambda context: context() or None):
         pass
-    assert waits == [None, 2.0]
+    assert waits == [5.0, 2.0]
 
 
 def test_a_version_preview_does_not_embed(versioned):

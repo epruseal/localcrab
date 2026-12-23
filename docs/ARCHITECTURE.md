@@ -152,9 +152,13 @@ SQLite 문서 저장소는 첫 원문 저장이 원문 변경 기록 `doc_source
 
 MCP 쓰기 도구는 컨텍스트 초기화 잠금을 `write.lock`보다 먼저 얻는다(#684).
 handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽기는 이 잠금을 거치지 않는다.
-초기화 잠금 대기와 `write.lock` 대기는 `WRITE_LOCK_TIMEOUT`의 상한을 나눠 쓴다.
-초기화 잠금에서 상한을 넘기면 호출은 `WriteLockBusyError`로 끝나고 handler는 실행되지 않는다.
-재현 명령: `pytest tests/test_mcp_context_lock_order_684.py`.
+HTTP 서버의 줄에서 기다린 시간, 초기화 잠금 대기와 `write.lock` 대기는 `WRITE_LOCK_TIMEOUT`의 상한을 나눠 쓴다(#986).
+쓰기 스레드가 하나라서, 줄에서 기다린 시간을 빼지 않으면 뒤에 선 요청일수록 상한의 몇 배를 기다린다. 묶음 요청의
+뒤 항목에는 앞 항목을 기다린 시간도 줄에서 기다린 시간이다. 요청 자신의 임베딩 시간은 넣지 않는다. 남은 시간이
+없어도 잠금이 비어 있으면 쓰기를 실행한다. 상한을 넘기면 호출은 `WriteLockBusyError`로 끝나고 handler는 실행되지
+않는다. 그때 WARNING `write lock wait timed out: purpose= queued= locks= limit=`가 한 줄 남는다. `queued`는 줄에서,
+`locks`는 두 잠금에서 기다린 시간이다. stdio, CLI, REST의 쓰기는 이 줄을 거치지 않는다.
+재현 명령: `pytest tests/test_mcp_context_lock_order_684.py tests/test_issue986_queue_wait.py`.
 
 ### 쓰기는 임베딩한 뒤 `write.lock`을 잡는다 (#331)
 
@@ -1035,7 +1039,7 @@ docstring은 이 절을 가리킨다.
 - `full_text_unavailable`은 `text`가 잘렸거나 변형된 항목에서 locator도 노드를 읽는 도구도 붙지 않았을 때만 붙는다.
 - 변형 표지는 병합이 대표 `text`를 바꾼 경우에만 선다.
 - 병합 전 본문과 source 본문의 일치는 `validate_source_row_payload`가 판정하고, 앞 4000자와의 일치는 병합이 증명된 본문에서 값으로 계산한다. source row의 판정은 `opencrab/stores/_source_integrity.py`의 `validate_source_row_payload` 한 곳이 맡는다.
-- `ontology_get_source_range(source_locator, offset_bytes, length_bytes)`는 다음 중 하나를 돌려준다: `source_id`, `offset_bytes`, `length_bytes`, `total_bytes`, `source_digest`, `text`를 가진 strict UTF-8 구간(남은 바이트가 있으면 `next_offset_bytes`, 출처가 있으면 `provenance`도 가진다), 또는 `error`가 `invalid_source_locator`, `invalid_source_range`, `source_not_found`, `full_text_unavailable`, `stale_source_locator`, `response_too_large` 중 하나인 오류.
+- `ontology_get_source_range(source_locator, offset_bytes, length_bytes)`는 다음 중 하나를 돌려준다: `source_id`, `offset_bytes`, `length_bytes`, `total_bytes`, `source_digest`, `text`를 가진 strict UTF-8 구간(남은 바이트가 있으면 `next_offset_bytes`, 출처가 있으면 `provenance`도 가진다), 또는 `error`가 `invalid_source_locator`, `invalid_source_range`, `source_not_found`, `full_text_unavailable`, `stale_source_locator`, `response_too_large` 중 하나인 오류. 원문과 맞지 않는 구간의 `invalid_source_range`는 까닭을 적은 `message`, `total_bytes`와 글자 경계에 맞는 가까운 구간의 `offset_bytes`, `length_bytes`를 함께 준다(#1148).
 - 구간은 다음 조건을 모두 만족할 때만 돌려준다. locator의 모양이 유효하다. offset은 0 이상 정수이고 length는 양의 정수이다. 현재 source row가 `validate_source_row_payload`를 통과한다. locator의 digest가 현재 source digest와 같다. 시작점과 끝점이 UTF-8 코드포인트 경계이다. 구간 응답이 응답 예산 이하이다.
 - 응답에는 private 증거(`_query_provenance` 계열 키, `source_integrity`, `_source_classification`)가 어느 깊이에도 실리지 않는다. 모든 공개 cap(결과 항목, 접힌 member, `selected_packs`, REST keyword fallback)은 같은 재귀 sanitizer를 거친다.
 - 앞 4000자만 남은 경우의 `original_chars`(source 전체 길이)는 병합이 만든 값이며 cap은 그 값과 저장 원문의 관계를 따로 인증하지 않는다.

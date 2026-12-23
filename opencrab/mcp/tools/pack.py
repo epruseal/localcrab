@@ -37,6 +37,8 @@ from opencrab.pack.write_gate import (
     REJECT_RESERVED_ID,
     REJECT_SOURCE_INPUT,
     EdgeSpaceMismatchError,
+    IdentityWriteRejectedError,
+    RelationLimitError,
     derived_conflict_message,
     edge_identity_conflict,
     identity_reject_message,
@@ -134,7 +136,8 @@ def _nine_space_hint() -> str:
             desc = spec.get("description", "")
             lines.append(f"  {space_id:<10} — {desc}: {types}")
         lines.append(
-            "For valid edge relations between spaces, call ontology_manifest."
+            "For the node types of installed schema packs and for valid edge relations between spaces, "
+            "call ontology_manifest."
         )
         return "\n".join(lines)
     except Exception:
@@ -567,6 +570,7 @@ def _ingest_into_pack(
     added_edges = 0
     node_errors: list[str] = []
     edge_errors: list[str] = []
+    edge_warnings: list[str] = []
     stores: dict[str, Any] = {}
     evidence_node: str | None = None
     # Billing-only signal (issue #66 codex review, findings [4]/[6]): kept
@@ -774,6 +778,8 @@ def _ingest_into_pack(
                 )
             else:
                 added_edges += 1
+            if isinstance(edge_result, dict):
+                edge_warnings.extend(edge_result.get("warnings", []))
             if store_write_succeeded(edge_stores or {}, "graph"):
                 billable_write = True
         except EdgeIdentityConflict as exc:
@@ -786,8 +792,18 @@ def _ingest_into_pack(
                 "_ingest_into_pack: edge identity conflict for %s -> %s",
                 item.get("from_id", "?"), item.get("to_id", "?"),
             )
-        except EdgeSpaceMismatchError as exc:
-            # #1103: both endpoints passed the owner check, so the text can name their spaces.
+        except IdentityWriteRejectedError as exc:
+            # #353: the text names the endpoint of the request and tells the rule. It never names the other pack.
+            edge_errors.append(
+                f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
+                f"{client_error_text('_ingest_into_pack', exc)}"
+            )
+            logger.warning(
+                "_ingest_into_pack: edge refused for %s -> %s (%s)",
+                item.get("from_id", "?"), item.get("to_id", "?"), type(exc).__name__,
+            )
+        except (EdgeSpaceMismatchError, RelationLimitError) as exc:
+            # #1103, #1093: both endpoints passed the owner check, so the text can name their spaces and edges.
             edge_errors.append(
                 f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
                 f"{client_error_text('_ingest_into_pack', exc)}"
@@ -1108,6 +1124,7 @@ def _ingest_into_pack(
         "stores": stores,
         "text_ingested": text_ingested,
         "evidence_node": evidence_node,
+        **({"warnings": edge_warnings} if edge_warnings else {}),
         **result_extra,
     }
 
@@ -1142,7 +1159,8 @@ _QUERY_DEFAULT_LIMIT = 10
         "created_at, ingested_at (last write that put content in) and updated_at (last change of any "
         "kind). null means the time is not known. Without `query` this is the full list; with `query` the "
         "packs are filtered and ranked by deterministic keyword relevance (pack_id, title, "
-        "description, source label, keywords/tags/category)."
+        "description, source label, keywords/tags/category). `total` is the number of returned "
+        "packs; `truncated` is true when more packs match."
     ),
     argument_details={
         "min_nodes": "Only return packs with at least this many nodes, when node counts are known (default 0 -- see node_count_known in the response).",
@@ -1254,7 +1272,7 @@ def content_pack_list(
         agg = graph_agg.get(pid)
         if node_count_known:
             node_count = agg["node_count"] if agg else 0
-            if node_count < min_nodes:
+            if node_count < (min_nodes or 0):
                 continue
         else:
             node_count = None
@@ -1890,10 +1908,10 @@ def _load_reserved_pack(
         ctx, slug, subject_id, title, description, tool_name=tool_name,
     )
     if error is not None:
-        # The caller must also see the items of its request that failed.
+        # The caller must also see the items of its request that failed, and the warnings of the stored edges.
         error.update({
             key: ingest_result[key]
-            for key in ("node_errors", "edge_errors") if ingest_result.get(key)
+            for key in ("node_errors", "edge_errors", "warnings") if ingest_result.get(key)
         })
         if anchor_failures:
             error["anchor_errors"] = anchor_failures
@@ -2477,7 +2495,7 @@ def _plan_ingest(
     argument_details={
         "create_if_missing": (
             "Create the pack when it does not exist, then ingest in the same call. "
-            "Only the boolean true enables this; any other value keeps the default behaviour. "
+            "Only the boolean true enables this. "
             "pack_id must be a string. The server uses exactly pack_id and never negotiates another id. "
             "A new pack is private, and the response has created=true. "
             "If you already own a ready pack with that id, the server ingests into it and returns "
@@ -2507,8 +2525,7 @@ def _plan_ingest(
         ),
         "create_title": (
             "Title of a new pack. The server uses it only when create_if_missing is exactly "
-            "the boolean true and the pack does not exist. Defaults to pack_id; a value that "
-            "is not a string is ignored. "
+            "the boolean true and the pack does not exist. Defaults to pack_id. "
             "The new pack gets exactly the requested pack_id, never another id, and is private. "
             "If you already own a ready pack with that id, the server does not create a pack, "
             "ingests into it, and does not change its title. "

@@ -221,7 +221,7 @@ def test_foreign_edge_identity_rejected(graph):
 
     assert result["added_edges"] == 0
     assert result["edge_errors"] == [
-        "a->b: edge identity is already attributed to a different pack"
+        "a->b: edge identity is already attributed to a different pack; only that pack can write this edge again"
     ]
     ctx["builder"].add_edge.assert_not_called()
     assert graph.get_edge("Entity", "a", "related_to", "Entity", "b") == before

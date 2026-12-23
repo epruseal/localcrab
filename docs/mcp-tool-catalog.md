@@ -112,7 +112,8 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
   생겨도 순회 결과는 바뀌지 않는다. 복원으로 epoch가 바뀌면
   `cursor_stale`(`epoch_changed`), 읽을 수 있는 팩 범위가 바뀌면
   `cursor_stale`(`pack_changed`)이다.
-- 오류 모양은 `{"error": 이름, "detail": 설명}`이다. 이름:
+- 오류 모양은 `{"error": 이름, "detail": 설명}`이다. 단, 스키마의 형, 허용 값, 최솟값에 어긋난 인자는 `tools/call`이
+  먼저 거부하고 이름 대신 문장으로 답한다(#1148, docs/mcp-protocol-compat.md). 이름:
   - 인자: `invalid_argument`, `invalid_limit`, `mode_required`, `invalid_mode`,
     `argument_not_allowed_for_mode`, `conflicting_coordinates`, `axis_required`, `invalid_axis`,
     `invalid_range`, `request_too_large`.
@@ -135,11 +136,16 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 |---|---|---|---|
 | `ontology_list_nodes` | `limit`(기본 100) | 노드 id. `order_by`를 주면 아래 절의 순서 | `total`이 전체 수다 |
 | `ontology_list_edges` | `limit`(기본 200) | 출발 id, 관계, 도착 id | `truncated: true`. `total`은 돌려준 수다 |
+| `content_pack_list` | `limit`(기본은 `query`를 주면 10, 아니면 없음) | `query`를 주면 점수, 아니면 노드 수. 같으면 팩 id | `truncated: true`. `total`은 돌려준 수다 |
+| `ontology_query` | `limit`(기본 10). 재순위를 하면 80 | 점수 | 더 큰 `limit`으로 80건이 차면 `warnings`가 알린다(#1148) |
 | `ontology_impact` | `affected_nodes` 20개 | 두 방향과 여러 관계를 번갈아(#937) | `affected_nodes_truncated: true` |
 | 같음 | `affected_spaces`와 영향 분류는 이웃 50개 | 같음 | `affected_spaces_truncated: true` |
 | `ontology_lever_simulate` | 결과 관계 20개, 방향을 모르는 결과 20개, 개념 10개 | 관계, 노드 id | `predicted_outcome_changes_truncated: true`, `affected_outcomes_truncated: true`, `affected_concepts_truncated: true` |
 
-- `limit`이 0이나 음수면 빈 쪽이다. 이때는 `truncated`를 넣지 않는다.
+- `ontology_list_nodes`와 `ontology_list_edges`의 `limit`이 0이나 음수면 빈 쪽이다. 이때는 `truncated`를 넣지 않는다. `content_pack_list`의 음수는 상한 없음이고, `ontology_query`는 1보다 작은 값을 거부한다.
+- `ontology_query`의 `offset`은 처음 `limit`개로 된 창 안의 위치다. `limit` 이상이면 맞는 결과가 더 있어도 0건이고 `warnings`가 알린다. `limit`을 키워야만 더 볼 수 있다. REST와 CLI도 같다(#1148).
+- `ontology_query`에 `spaces`를 주면 관계 탐색도 그 공간 안에서만 한다(#52). 두 공간 사이의 관계가 필요하면 둘을 함께 준다.
+- `ontology_list_nodes`와 `ontology_list_edges`에 준 `pack_id`를 쓸 수 없으면 0건과 함께 `warnings`가 온다. 없는 팩과 읽을 수 없는 팩은 같은 문장이다(#1148).
 - 순서는 모두 코드 포인트 순서이고 SQLite와 PostgreSQL이 같다.
 - `ontology_impact`의 `affected_spaces`에는 `affected_nodes`에 나오지 않은 이웃의 공간도 들 수 있다.
 - `ontology_list_edges`는 읽을 수 없는 행을 빼기 전에 잘림을 정한다. 그래서 `total`이 `limit`보다 작아도
@@ -234,10 +240,23 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 
 `ontology_add_edge`, `pack_ingest`, `harness_promotion_apply`는 엣지에 적은 공간이 끝점 노드의 실제 공간과 다르면 저장하지 않고 실제 공간을 알린다.
 
+## 엣지의 최대 개수 (#1093)
+
+유형 스키마가 어떤 관계의 최대 개수를 선언하고 새 엣지가 그것을 넘으면 선언의 `severity`를 따른다. 지금 배포하는 스키마에는 최대 개수가 없다.
+
+| `severity` | 답 |
+|---|---|
+| `reject` | 저장하지 않는다. `ontology_add_edge`는 `error`, `pack_ingest`는 `edge_errors`(`reject_codes`는 `grammar_rejected`), `harness_promotion_apply`는 `errors`에 이유가 있다. REST는 422다 |
+| `warn` | 저장하고 `warnings`에 이유를 싣는다. `harness_promotion_apply`는 그 엣지의 `edge_receipts`에 싣는다. 경고가 없으면 `warnings`도 없다 |
+
+이미 있는 엣지를 다시 쓰는 것은 세지 않는다. 선언의 모양과 최소 개수는 [적재 계약](./pack-contract-layer.md#관계의-요구-1093)에 있다.
+
 ## 스키마 팩 (#1088)
 
 `schema_pack_install`로 설치한 팩의 노드 유형은 팩이 선언한 공간에서 문법의 유형처럼 쓴다. 설치한 유형이 있을 때만 `ontology_manifest`에
-`installed_types`(유형마다 공간, 팩, 필수 속성)가 나온다. 도구 설명과 `opencrab extract`의 프롬프트에는 문법의 유형만 있다. 설치와 제거는 떠 있는 다른 프로세스에도 바로 적용된다.
+`installed_types`(유형마다 공간, 팩, 필수 속성)가 나온다. `opencrab extract`의 프롬프트에는 설치한 유형이 공간마다 팩과 필수 속성과 함께 나온다(#1135). 도구 설명은 서버가 뜰 때 정해지므로 문법의 유형만 있고, 설치한 유형은 `ontology_manifest`에서 보라고 알린다. 설치와 제거는 떠 있는 다른 프로세스에도 바로 적용된다.
+
+매니페스트의 `type_specs`에는 `space`, `required`, `optional`, `relations`(관계의 요구, #1093)만 적는다. 모르는 키, 문법에 없는 관계나 공간, `types`에 없는 유형이 있으면 아무것도 설치하지 않고 `error`에 이유를 싣는다. 이미 설치한 파일의 틀린 요구는 로그에 경고하고 그 요구만 건너뛴다.
 
 | 결과의 자리 | 뜻 |
 |---|---|
@@ -284,7 +303,8 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
   묶이지 않은 경우다(#893).
 - REST `/api/query`는 같은 인자 다섯을 요청 본문의 선택 필드로, CLI `query`는 `--valid-at`,
   `--known-at`, `--known-seq`, `--epoch`, `--valid-window`로 받는다(시간 인자는 #868). 세 입구는
-  같은 해석 함수를 불러 같은 좌표에서 같은 판본을 고른다. 오류는 같은 이름이다. REST는 400 응답의 `detail`에 싣는다.
+  같은 해석 함수를 불러 같은 좌표에서 같은 판본을 고른다. 오류는 같은 이름이다. 단, MCP에서 스키마의
+  형이나 최솟값에 어긋난 값(음수 `known_seq` 등)은 `tools/call`이 먼저 문장으로 거부한다(#1148). REST는 400 응답의 `detail`에 싣는다.
   `read_scope_changed`와 `search_failed`는 503이다. 앞의 것은 질의가 도는 동안 읽을 수 있는 팩이 거듭 빠졌다는 뜻이고(#826),
   뒤의 것은 실행한 검색이 모두 실패했다는 뜻이다(#1128). 둘 다 나중에 다시 보내면 된다.
   CLI는 종료 코드 1로 끝난다. `--json-envelope`나 `--json-output`을 주면 오류를 표준 출력

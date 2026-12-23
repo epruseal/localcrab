@@ -12,6 +12,7 @@ from opencrab.auth import create_user, principal_scope
 from opencrab.pack import delete_journal, load
 from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, create_pack
 from opencrab.stores.sqlite_vec_store import SqliteVecStore
+from tests._pack_dates_env import old_edge
 from tests.test_atomic_pack_delete import _single_env, _state, populated  # noqa: F401
 from tests.test_single_file_store import DIM, _embed
 
@@ -221,8 +222,7 @@ def test_content_space_conflict_refuses_completion(populated, monkeypatch, merge
 def test_external_endpoint_matches_graph_before_completion(populated, monkeypatch, corrupt):  # noqa: F811
     shared, graph = populated[1:3]
     with shared.unit_of_work() as conn:
-        shared.validate_pack_writes({"p": shared.pack_incarnation("p")})
-        graph.upsert_edge("Thing", "q1", "ref", "Thing", "q2", {"pack_id": "p"})
+        old_edge(conn, ("Thing", "q1"), "ref", ("Thing", "q2"), {"pack_id": "p"})
         conn.execute("INSERT INTO ontology_edges(from_space,from_id,relation,to_space,to_id) VALUES ('concept','q1','ref','concept','q2')")
     original = load._atomic_delete_registry
 
