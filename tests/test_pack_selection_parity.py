@@ -113,6 +113,24 @@ def test_list_and_auto_pack_agree_on_the_top_pack(world, pack, query):
     assert listed[:1] == auto
 
 
+@pytest.mark.parametrize("anchor", [None, {"title": "의료법 모음"}])
+def test_the_words_of_an_id_that_is_the_title_still_find_the_pack(world, anchor):
+    """등록부의 제목이 id면 id의 낱말 일부로도 찾는다(#1119). 앵커의 제목은 거기에 더해진다."""
+    _pack(world, "medical-law-kr", title="medical-law-kr", anchor=anchor)
+    _pack(world, "medical-law-jp", title="Other words")  # 대조군. 제목이 따로 있으면 id의 일부는 세지 않는다.
+    want = [("medical-law-kr", 10.0, ["law", "medical"])]
+    assert _listed(world, "medical law") == _auto_top(world, "medical law") == want
+    found = [p for p, _score, _matched in _auto_top(world, "의료법 모음")]
+    assert found == (["medical-law-kr"] if anchor else [])
+
+
+def test_a_manifest_that_is_not_utf8_leaves_the_other_manifests(world):
+    _pack(world, "p-one", manifest={"title": "x"})
+    _pack(world, "p-two", manifest={"title": "Lighthouse keeper log"})
+    (world.dir / "packs" / "p-one" / "stage" / "manifest.json").write_bytes(b'{"title": "\xff"}')
+    assert [p for p, _score, _matched in _listed(world, "lighthouse keeper log")] == ["p-two"]
+
+
 def test_category_counts_once_for_both_paths(world):
     """category는 tags와 같은 가점(4점)을 준다. 이미 tags에 있으면 두 번 세지 않는다."""
     _pack(world, "p-one", manifest={"category": "Shipping", "tags": ["shipping"], "keywords": ["shipping"]})
@@ -251,8 +269,8 @@ def test_only_packs_inside_the_scope_are_read(world):
     assert spy.reads == [["p-in"]]
 
 
-def test_title_from_other_nodes_is_shown_but_not_scored(world):
-    """source_package_title은 표시에만 쓴다. 두 경로 모두 그 제목으로 고르지 않는다."""
+def test_a_title_on_another_node_is_neither_shown_nor_scored(world):
+    """목록은 점수를 매기는 제목만 보인다(#1119). 두 경로 모두 다른 노드의 제목으로 고르지 않는다."""
     from opencrab.mcp import tools
 
     _pack(world, "p-one")
@@ -261,7 +279,7 @@ def test_title_from_other_nodes_is_shown_but_not_scored(world):
     ctx = {"graph": world.graph, "sql": world.sql}
     with principal_scope(world.principal), patch.object(tools, "_get_context", return_value=ctx):
         shown = {p["pack_id"]: p["title"] for p in tools.content_pack_list()["packs"]}
-    assert shown["p-one"] == "Harbor pilot handbook"
+    assert shown["p-one"] == "p-one"
     assert _listed(world, "harbor pilot handbook") == []
     assert _auto_top(world, "harbor pilot handbook") == []
 

@@ -602,8 +602,8 @@ def _ingest_into_pack(
             item_node_id = _clean_str(item.get("node_id", ""))
             # Grammar validation BEFORE the probes, not just inside
             # builder.add_node afterwards: no store sees a node_type that the
-            # whitelist did not accept. validate_node is a pure membership test against the 9-space
-            # manifest, so builder.add_node re-running it costs nothing.
+            # whitelist did not accept. validate_node reads no store, so
+            # builder.add_node re-running it is cheap.
             try:
                 validate_node(item_space, item_node_type).raise_if_invalid()
             except ValueError as exc:
@@ -1158,7 +1158,7 @@ def content_pack_list(
     legacy data before the backfill migration runs) is dropped rather than
     surfaced with no known owner.
 
-    graph.list_packs(0) is consulted only as an AUXILIARY node-count/title
+    graph.list_packs(0) is consulted only as an AUXILIARY node-count
     source, joined onto the registry rows by pack_id. When the graph store
     is unavailable, or the aggregation call itself raises, node counts are
     simply unknown for every pack in this response (never a partial mix,
@@ -1202,7 +1202,9 @@ def content_pack_list(
     reject packs that really exist.
     """
     from opencrab.auth import current_principal
+    from opencrab.config import get_settings
     from opencrab.mcp.tools import _clean_str, _get_context
+    from opencrab.ontology.pack_registry import candidate_titles, load_candidates
     from opencrab.pack.ownership import list_packs_for, origin_fields
 
     ctx = _get_context()
@@ -1228,6 +1230,13 @@ def content_pack_list(
             node_count_known = False
     min_nodes_applied = node_count_known
 
+    # Whitespace-only query == no query (an empty filter must not return an
+    # empty pack list). This is input normalisation, not term correction.
+    query = _clean_str(query).strip() if query else ""
+    # A query reads the texts of every pack once, for the titles and for the scores.
+    data_dir = get_settings().local_data_dir
+    candidates = load_candidates(registry_rows, data_dir, graph) if query else None
+    titles = candidate_titles(registry_rows, data_dir, graph, candidates)
     enriched = []
     for row in registry_rows:
         pid = row["pack_id"]
@@ -1238,22 +1247,13 @@ def content_pack_list(
                 continue
         else:
             node_count = None
-        # #146: registry title/description win (they're the authority for
-        # this pack's identity); the graph anchor node is only a fallback
-        # for a pack the registry has no title for yet. This is the DISPLAY
-        # title only. ``_rank_packs`` scores the texts of ``load_candidates``.
-        raw_title = str(row.get("title") or (agg.get("sample_title") if agg else "") or "")
-        display_title = raw_title.replace(" ontology pack", "").replace(" ontology Pack", "").strip()
         enriched.append({
             "pack_id": pid,
             "node_count": node_count,
-            "title": display_title or pid,
+            "title": titles[pid],
             **origin_fields(row, principal.user_id),
         })
 
-    # Whitespace-only query == no query (an empty filter must not return an
-    # empty pack list). This is input normalisation, not term correction.
-    query = _clean_str(query).strip() if query else ""
     if not query:
         if node_count_known:
             enriched.sort(key=lambda p: (-p["node_count"], p["pack_id"]))
@@ -1274,7 +1274,7 @@ def content_pack_list(
         return response
 
     scanned = len(enriched)
-    ranked = _rank_packs(query, enriched, registry_rows, graph)
+    ranked = _rank_packs(query, enriched, candidates or [])
     effective_limit = _QUERY_DEFAULT_LIMIT if limit is None else limit
     truncated = effective_limit >= 0 and len(ranked) > effective_limit
     if truncated:
@@ -1292,27 +1292,22 @@ def content_pack_list(
     return response
 
 
-def _rank_packs(
-    query: str, enriched: list[dict[str, Any]], registry_rows: list[dict[str, Any]], graph: Any
-) -> list[dict[str, Any]]:
+def _rank_packs(query: str, enriched: list[dict[str, Any]], candidates: list[Any]) -> list[dict[str, Any]]:
     """Score candidate packs against ``query``; deterministic ordering.
 
-    ``enriched`` is content_pack_list's per-pack display list. The scored
-    texts come from ``load_candidates``, the function auto_pack uses, so the
+    ``enriched`` is content_pack_list's per-pack display list. ``candidates``
+    come from ``load_candidates``, the function auto_pack uses, so the
     two paths give one pack the same score and order (#91).
     """
-    from opencrab.config import get_settings
-    from opencrab.ontology.pack_registry import load_candidates, score_packs
+    from opencrab.ontology.pack_registry import score_packs
 
     shown = {item["pack_id"]: item for item in enriched}
-    rows = [row for row in registry_rows if row["pack_id"] in shown]
     # (score desc, pack_id asc) -- same ordering whether node counts are
     # known or not (#146 C: node_count is no longer part of the tie-break,
     # since it can be null).
     return [
         {**shown[info.pack_id], "score": score, "matched": matched}
-        for info, score, matched in score_packs(
-            query, load_candidates(rows, get_settings().local_data_dir, graph))
+        for info, score, matched in score_packs(query, [info for info in candidates if info.pack_id in shown])
     ]
 
 

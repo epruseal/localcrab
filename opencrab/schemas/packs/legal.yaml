@@ -10,9 +10,28 @@ types:
   - Obligation
   - Regulation
   - Jurisdiction
-spaces:
-  - subject
-  - resource
-  - policy
-  - claim
-  - evidence
+type_specs:
+  Contract:
+    space: resource
+    required: [name]
+    optional: [description, status]
+  Clause:
+    space: evidence
+    required: [name]
+    optional: [description, status]
+  Party:
+    space: subject
+    required: [name]
+    optional: [description, status]
+  Obligation:
+    space: policy
+    required: [name]
+    optional: [description, status]
+  Regulation:
+    space: policy
+    required: [name]
+    optional: [description, status]
+  Jurisdiction:
+    space: concept
+    required: [name]
+    optional: [description, status]

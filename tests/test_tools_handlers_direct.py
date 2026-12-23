@@ -10,10 +10,8 @@ tests/test_mcp_pack_aware.py:
   - schema_pack_list/install/uninstall, content_pack_list
   - _get_context's real body (no mocking of _get_context itself)
 
-schema_pack_install/uninstall write to a hardcoded real directory
-(opencrab/schemas/types/) with no dependency injection — tests here patch
-opencrab.schemas.pack_registry's functions rather than calling them for
-real, so the MCP wrapper's delegation is verified without mutating the repo.
+The schema_pack tests here patch opencrab.schemas.pack_registry and look only
+at the delegation. tests/test_schema_packs_1088.py runs the real functions.
 """
 from __future__ import annotations
 
@@ -130,7 +128,7 @@ def _real_local_graph(tmp_path):
 def _reg_row(pack_id, title="", description=""):
     """A ``list_packs_for`` row shape (opencrab.pack.ownership._row_to_dict)
     -- see tests/test_content_pack_list_query.py for the full query/ranking
-    contract; this module's tests only cover the plumbing (title-stripping,
+    contract; this module's tests only cover the plumbing (title,
     fallback, the #146 registry-is-the-source join)."""
     return {
         "pack_id": pack_id,
@@ -146,15 +144,15 @@ def _reg_row(pack_id, title="", description=""):
 
 
 class TestContentPackList:
-    def test_normal_strips_pack_suffix_from_title(self):
+    def test_normal_shows_the_registry_title_as_it_is(self):
         graph = MagicMock()
         graph.available = True
         graph.list_packs.return_value = [
-            {"pack_id": "biomed", "node_count": 5, "sample_title": "Biomed ontology pack"},
+            {"pack_id": "biomed", "node_count": 5},
         ]
         with (
             patch("opencrab.mcp.tools._get_context") as mock_ctx,
-            patch("opencrab.pack.ownership.list_packs_for", return_value=[_reg_row("biomed")]),
+            patch("opencrab.pack.ownership.list_packs_for", return_value=[_reg_row("biomed", "Biomed ontology pack")]),
         ):
             mock_ctx.return_value = _base_ctx(graph=graph)
             result = content_pack_list(min_nodes=1)
@@ -162,14 +160,14 @@ class TestContentPackList:
             "total": 1,
             "node_count_known": True,
             "min_nodes_applied": True,
-            "packs": [{"pack_id": "biomed", "node_count": 5, "title": "Biomed", "is_owner": True,
+            "packs": [{"pack_id": "biomed", "node_count": 5, "title": "Biomed ontology pack", "is_owner": True,
                        "created_at": None, "ingested_at": None, "updated_at": None}],
         }
 
     def test_normal_falls_back_to_pack_id_when_no_title(self):
         graph = MagicMock()
         graph.available = True
-        graph.list_packs.return_value = [{"pack_id": "p1", "node_count": 2, "sample_title": ""}]
+        graph.list_packs.return_value = [{"pack_id": "p1", "node_count": 2}]
         with (
             patch("opencrab.mcp.tools._get_context") as mock_ctx,
             patch("opencrab.pack.ownership.list_packs_for", return_value=[_reg_row("p1")]),
@@ -185,8 +183,8 @@ class TestContentPackList:
         graph = MagicMock()
         graph.available = True
         graph.list_packs.return_value = [
-            {"pack_id": "mine", "node_count": 1, "sample_title": ""},
-            {"pack_id": "not-mine", "node_count": 1, "sample_title": ""},
+            {"pack_id": "mine", "node_count": 1},
+            {"pack_id": "not-mine", "node_count": 1},
         ]
         with (
             patch("opencrab.mcp.tools._get_context") as mock_ctx,
@@ -242,13 +240,13 @@ class TestSchemaPackDelegation:
                 "schema_pack_uninstall", {"name": "biomedical", "force": True}
             )
         assert result == {"removed": ["Gene.yaml"], "kept": []}
-        mock_uninstall.assert_called_once_with("biomedical", True)
+        assert mock_uninstall.call_args.args[:2] == ("biomedical", True)
 
     def test_schema_pack_uninstall_defaults_force_false(self):
         with patch("opencrab.schemas.pack_registry.uninstall_pack") as mock_uninstall:
             mock_uninstall.return_value = {"removed": [], "kept": ["Gene.yaml"]}
             dispatch_tool("schema_pack_uninstall", {"name": "biomedical"})
-        mock_uninstall.assert_called_once_with("biomedical", False)
+        assert mock_uninstall.call_args.args[:2] == ("biomedical", False)
 
 
 # ---------------------------------------------------------------------------

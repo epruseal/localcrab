@@ -58,8 +58,8 @@ def test_json_index_expr_per_dialect():
     assert POSTGRES.json_index_expr("properties", "pack_id") == "(properties->>'pack_id')"
 
 
-def test_list_packs_pg_json_get_is_parenthesized_in_concat():
-    """Regression guard: _sql_graph_base.py's list_packs() builds
+def test_pack_anchor_texts_pg_json_get_is_parenthesized_in_concat():
+    """Regression guard: _sql_graph_base.py's pack_anchor_texts() builds
     `'dataset:' || {json_get(...)}` — on PG, `||` binds tighter than `->>`,
     so an unparenthesized `'dataset:' || properties->>'pack_id'` parses as
     `('dataset:' || properties) ->> 'pack_id'` and throws
@@ -106,7 +106,7 @@ def test_list_packs_pg_json_get_is_parenthesized_in_concat():
             return False
 
     store = _CapturingPgDouble()
-    store.list_packs()
+    store.pack_anchor_texts(["p"])
     assert "'dataset:' || (properties->>'pack_id')" in store.captured_sql
 
 

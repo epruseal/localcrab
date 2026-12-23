@@ -189,6 +189,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs repair-rows PACK_ID\|--all` | 진단이 찾은 어긋난 노드 행을 고친다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. 단일 SQLite 배치만 받는다 |
 | `opencrab packs delete PACK_ID` | 팩 하나를 모든 저장소와 등록부에서 지운다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. `--unregistered`는 등록 행 없이 남은 내용을 지운다. 단일 SQLite 배치만 받는다([절차](./docs/pack-contract-layer.md#팩-삭제-명령-178-179)) |
 | `opencrab packs register PACK_ID` | 등록부에 없는 팩 id 하나를 로컬 사용자의 비공개 팩으로 등록한다. 기본은 계획만 내고 `--apply`로 적용한다. 모든 배치가 받는다([절차와 거부](./docs/pack-contract-layer.md#등록부-밖-팩-id의-등록-1044)) |
+| `opencrab packs set-title PACK_ID` | 팩의 제목(`--title`)과 설명(`--description`)을 등록부에서 바꾼다. 팩 목록이 이 제목을 보이고 자동 팩 선택이 이 글로 점수를 매긴다. 기본은 계획만 내고 `--apply`로 적용한다. 모든 배치가 받는다([순서와 거부](./docs/pack-contract-layer.md#팩의-제목과-설명-1119)) |
 | `opencrab packs backfill-pack-id` | 그래프의 노드와 엣지에 `pack_id` 역보충 (기본 dry-run, `--dry-run/--no-dry-run`, `--apply`로 적용, `--assume-pack-id`). 단일 SQLite도 받는다([절차와 거부](./docs/pack-contract-layer.md#팩-소속의-역보충-686)) |
 | `opencrab packs move-nodes` | 단일 SQLite 모드에서 노드 id와 임베딩을 유지해 팩 소속을 이동한다. 기본 동작은 dry run이다. |
 | `opencrab packs bm25-index status\|backfill\|verify\|rebuild\|drop` | 영속 노드 BM25 색인 관리. 단일 SQLite는 `rebuild`로, 다섯 파일은 `drop`과 `backfill`로 다시 만든다([issue-541](./docs/issue-541-db-bm25.md)) |
@@ -276,8 +277,8 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | | `pack_fork` | 공개-fork 팩의 노드·엣지·소스·벡터를 재임베딩 없이 새 팩으로 복사. 단일 SQLite와 판본을 설치한 PostgreSQL(#882)의 판본 팩은 판본마다 현재 상태와 그 개정본·원문·벡터를 새 순번으로 복사하고 `copied.versions`로 센다. 과거 상태와 과거 개정본은 복사하지 않는다. 풀리지 않는 판본 참조는 쓰기 전에 `version_fork_unresolved_reference`로 거부한다 (#844) |
 | | `pack_diagnose_residue` | 읽기 전용 진단: `content_pack_list`의 `node_count=0`이 데이터 유실 잔재인지 무해한 등록부 흔적인지 그래프·문서·벡터 5축을 세어 4분류로 판정 (#407) |
 | **스키마 팩** | `schema_pack_list` | 사용 가능한 스키마 팩 목록 (설치 여부) |
-| | `schema_pack_install` | 도메인 스키마 팩 설치 |
-| | `schema_pack_uninstall` | 스키마 팩 제거 |
+| | `schema_pack_install` | 도메인 스키마 팩 설치. 그 팩의 노드 유형을 선언한 공간에 쓸 수 있게 된다 |
+| | `schema_pack_uninstall` | 스키마 팩 제거. 그 유형의 노드가 저장돼 있으면 수를 알리고 멈춘다 |
 | **하니스** | `harness_promotion_apply` | CrabHarness PromotionPackage 적용 (`dry_run` 지원) |
 | **디스커버리** | `tool_search` | 도구 카탈로그 검색과 도구 하나의 전체 계약 조회. 도구 목록에는 짧은 설명만 있다 (#135, #531) |
 

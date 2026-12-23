@@ -1,7 +1,7 @@
 """content_pack_list(query=...) — 관련도 필터/정렬 계약 + #146 조인 역전 계약.
 
 #146 C: ``packs`` 등록부(``list_packs_for``)가 후보의 원천이고,
-``graph.list_packs(0)``는 node_count/title 보조 집계일 뿐이다. graph에만
+``graph.list_packs(0)``는 node_count 보조 집계일 뿐이다. graph에만
 있고 등록부 응답(list_packs_for)에 없는 pack_id는 절대 노출되지 않는다.
 graph 불가 또는 집계 예외 시 top-level "error" 대신 node_count_known=False로
 전부-아니면-전무(all-or-none) 응답한다 -- 부분적으로 아는 팩과 모르는 팩을
@@ -43,13 +43,8 @@ def _reg(pack_id, title="", description="", owner_id="u1", visibility="private")
 
 
 def _agg(pack_id, node_count=1, title="", description=""):
-    """A ``graph.list_packs()`` aggregate row shape."""
-    return {
-        "pack_id": pack_id,
-        "node_count": node_count,
-        "sample_title": title,
-        "sample_description": description,
-    }
+    """A pack in the graph: its node count and the texts of its anchor node."""
+    return {"pack_id": pack_id, "node_count": node_count, "anchor": (title, description)}
 
 
 def _graph(agg_rows=(), available=True, raises=None):
@@ -58,9 +53,9 @@ def _graph(agg_rows=(), available=True, raises=None):
     if raises is not None:
         g.list_packs.side_effect = raises
     else:
-        g.list_packs.return_value = list(agg_rows)
+        g.list_packs.return_value = [{k: r[k] for k in ("pack_id", "node_count")} for r in agg_rows]
     # 점수는 앵커 노드(dataset:<pack_id>)의 제목과 설명을 읽는다(#91).
-    anchors = {r["pack_id"]: (r["sample_title"], r["sample_description"]) for r in agg_rows}
+    anchors = {r["pack_id"]: r["anchor"] for r in agg_rows}
     g.pack_anchor_texts.side_effect = lambda ids: {p: anchors[p] for p in ids if p in anchors}
     return g
 
@@ -103,7 +98,7 @@ def test_no_query_known_counts_shape():
         "total": 1,
         "node_count_known": True,
         "min_nodes_applied": True,
-        "packs": [{"pack_id": "biomed", "node_count": 5, "title": "Biomed", "is_owner": True,
+        "packs": [{"pack_id": "biomed", "node_count": 5, "title": "Biomed ontology pack", "is_owner": True,
                    "created_at": None, "ingested_at": None, "updated_at": None}],
     }
     # 관련도 전용 키가 새어나오면 안 된다.
@@ -366,11 +361,11 @@ def test_blank_query_is_treated_as_no_query(blank):
 
 
 # ---------------------------------------------------------------------------
-# 실 store 연동 (list_packs가 anchor description을 실제로 투영하는지)
+# 실 store 연동 (list_packs의 행 모양과 앵커의 글)
 # ---------------------------------------------------------------------------
 
 
-def test_local_store_projects_anchor_description(tmp_path: Path):
+def test_local_store_gives_the_count_and_the_anchor_texts(tmp_path: Path):
     from opencrab.stores.local_graph_store import LocalGraphStore
 
     store = LocalGraphStore(str(tmp_path / "graph.db"))
@@ -384,18 +379,12 @@ def test_local_store_projects_anchor_description(tmp_path: Path):
         store.upsert_node(
             "TextUnit", "roastery/1", {"pack_id": "roastery"}, space_id="evidence"
         )
-        rows = store.list_packs(1)
+        rows, texts = store.list_packs(1), store.pack_anchor_texts(["roastery"])
     finally:
         store.close()
 
-    assert rows == [
-        {
-            "pack_id": "roastery",
-            "node_count": 2,
-            "sample_title": "로스터리",
-            "sample_description": "커피 원두 로스팅",
-        }
-    ]
+    assert rows == [{"pack_id": "roastery", "node_count": 2}]
+    assert texts == {"roastery": ("로스터리", "커피 원두 로스팅")}
 
 
 # ---------------------------------------------------------------------------

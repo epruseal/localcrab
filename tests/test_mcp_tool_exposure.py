@@ -124,10 +124,9 @@ class TestDispatchToolDeniesAdminForRemote:
 
     def test_local_principal_not_denied_schema_pack_install(self, monkeypatch):
         """Local principal must clear the tier check. schema_pack_install
-        writes real YAML under opencrab/schemas/types/ (a hardcoded path --
-        see tests/test_tools_handlers_direct.py's module docstring), so the
-        underlying pack_registry call is patched the same way that file
-        does; only the tier-check outcome is under test here."""
+        writes real YAML in the data directory, so the underlying
+        pack_registry call is patched; only the tier-check outcome is under
+        test here."""
         import opencrab.schemas.pack_registry as pack_registry
 
         monkeypatch.setattr(pack_registry, "install_pack", lambda name: {"installed": name})
@@ -138,7 +137,7 @@ class TestDispatchToolDeniesAdminForRemote:
     def test_local_principal_not_denied_schema_pack_uninstall(self, monkeypatch):
         import opencrab.schemas.pack_registry as pack_registry
 
-        monkeypatch.setattr(pack_registry, "uninstall_pack", lambda name, force=False: {"removed": name})
+        monkeypatch.setattr(pack_registry, "uninstall_pack", lambda name, force, count_nodes: {"removed": name})
         with principal_scope(_LOCAL):
             result = dispatch_tool("schema_pack_uninstall", {"name": "saas"})
         assert result == {"removed": "saas"}

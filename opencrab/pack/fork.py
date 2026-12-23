@@ -83,7 +83,7 @@ from typing import Any
 
 from opencrab.auth import Principal
 from opencrab.common.pack_tags import canonicalize_pack_alias, strip_retired_keys
-from opencrab.grammar.validator import validate_edge, validate_node, validate_node_properties
+from opencrab.grammar.validator import validate_edge, validate_node
 from opencrab.observability.error_origin import type_or_action
 from opencrab.pack.fork_remap import (
     REFERENCE_KEYS,
@@ -996,11 +996,7 @@ def _fork_pack_inner(
                 f"({seen_node_types[node_id]!r} and {node_type!r})"
             )
         seen_node_types[node_id] = node_type
-        grammar = validate_node(space, node_type)
-        if grammar.valid:
-            prop_result = validate_node_properties(node_type, props)
-            grammar = prop_result
-        if not grammar.valid:
+        if not validate_node(space, node_type, props).valid:
             node_errors.append(f"node {node_id!r} failed grammar validation; skipped (Tier 1)")
             continue
         try:

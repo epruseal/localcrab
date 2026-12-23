@@ -553,7 +553,7 @@
 | `pack_write_rejected` | 쓰기 중 팩 세대가 바뀜(9.2절). by-pack 적재기는 호출이 시작한 뒤의 변경도 거부한다(#1001). 저장소 문장 대신 고정 문장을 낸다 |
 | `version_write_failed` | 입구의 예상 밖 실패. 예외 원문 대신 형 이름만 낸다(`docs/observability-rules.md`) |
 | `version_move_unsupported`, `version_move_partial_selection`, `version_move_evidence_crossing`, `version_move_pack_mismatch`, `version_move_fork_lineage_conflict` | 이동(11.2절) |
-| `version_fork_unsupported`, `version_fork_unresolved_reference`, `fork_copy_reingest_forbidden` | fork(11.3절) |
+| `version_fork_unsupported`, `version_fork_unresolved_reference`, `version_fork_invalid_node`(#1088), `fork_copy_reingest_forbidden` | fork(11.3절) |
 | `version_migration_unsupported` | 판본 표를 모르는 이관 도구(10.4절) |
 
 ## 15. 축소 탐침

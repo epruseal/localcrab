@@ -9,6 +9,7 @@ from types import MappingProxyType
 
 import pytest
 
+from opencrab.grammar.manifest import SPACES
 from opencrab.pack import normalize
 from opencrab.pack.schema import (
     ALL_SPACES,
@@ -49,24 +50,18 @@ def test_unregistered_type_falls_back_to_space_default():
 def test_registered_type_invalid_for_space_falls_back_again():
     """subject/Document — Document 는 resource 전용이라 subject 에서는 무효다.
 
-    이 3단계가 없으면 add_node 가 ValueError 를 던지고 로더가 skip 으로 삼킨다.
+    이 대체가 없으면 add_node 가 ValueError 를 던지고 로더가 skip 으로 삼킨다.
     """
     assert "Document" in N._GRAMMAR_NODE_TYPES
-    assert "Document" not in N._GRAMMAR_SPACES["subject"]["node_types"]
+    assert "Document" not in SPACES["subject"]["node_types"]
     assert N.resolve_node_space_type("subject", "Document") == SPACE_DEFAULT_TYPE["subject"]
 
 
 def test_space_default_keys_are_all_real_spaces():
-    """2단계(grammar 미등록 -> space 기본형)가 3단계에 흡수되는 전제.
-
-    3단계는 `_allowed` 가 비어 있지 않을 때만 발동한다. SPACE_DEFAULT_TYPE 의 키가
-    전부 실재 space 라면 미등록 타입은 3단계에서도 똑같이 걸리므로 2단계 제거는
-    등가 변이다(적대 검증이 전 조합 differences 0 으로 실증). 이 전제가 깨지면
-    2단계가 유일 경로가 되므로 여기서 못박는다.
-    """
+    """기본형은 실재 space 에만 준다. 없는 space 는 검증이 거부한다."""
     for space in SPACE_DEFAULT_TYPE:
-        allowed = N._GRAMMAR_SPACES.get(space, {}).get("node_types", ())
-        assert allowed, f"{space} 가 grammar 에 없다 — 2단계가 유일 경로가 된다"
+        allowed = SPACES.get(space, {}).get("node_types", ())
+        assert allowed, f"{space} 가 grammar 에 없다"
 
 
 def test_valid_pair_is_left_alone():
@@ -76,7 +71,7 @@ def test_valid_pair_is_left_alone():
 def test_every_space_default_is_valid_in_its_space():
     """SPACE_DEFAULT_TYPE 자체가 무효하면 3단계 귀착이 헛돈다."""
     for space, (out_space, out_type) in SPACE_DEFAULT_TYPE.items():
-        allowed = N._GRAMMAR_SPACES.get(out_space, {}).get("node_types", ())
+        allowed = SPACES.get(out_space, {}).get("node_types", ())
         assert out_type in allowed, f"{space} 의 기본형 {out_space}/{out_type} 이 grammar 에 없다"
 
 
@@ -839,7 +834,7 @@ def test_missing_node_type_defaults_to_concept_type():
 
 @pytest.mark.parametrize("space", [None, "", "존재하지않는space"])
 def test_unknown_space_does_not_crash_type_resolution(space):
-    """`_GRAMMAR_SPACES.get(space, {})` 의 기본값을 지우면 None.get 으로 죽는다."""
+    """`SPACE_DEFAULT_TYPE.get(space, ...)` 의 기본값을 지우면 None 을 돌려준다."""
     assert N.resolve_node_space_type(space, "Concept") == (space, "Concept")
 
 
@@ -1127,7 +1122,7 @@ def test_every_reverse_relation_is_declared_in_rel_map():
 @pytest.mark.parametrize("name", ["NODE_TYPE_OVERRIDE", "SPACE_DEFAULT_TYPE"])
 def test_every_type_table_target_is_valid_in_its_space(name):
     bad = [(k, v) for k, v in _table(name).items()
-           if v[1] not in N._GRAMMAR_SPACES.get(v[0], {}).get("node_types", ())]
+           if v[1] not in SPACES.get(v[0], {}).get("node_types", ())]
     assert not bad, f"{name} 의 무효 (space, node_type): {bad}"
 
 

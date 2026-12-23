@@ -353,12 +353,16 @@ def describe_meanings(space: str | None = None, relation: str | None = None) -> 
 
     answer: dict[str, Any] = {}
     if space is not None:
+        from opencrab.schemas.loader import installed_types
+
         answer["space"] = {"name": space, "meaning": SPACES[space]["description"]}
         if space in SPACE_TERMS:
             answer["space"]["standard"] = SPACE_TERMS[space]
         answer["space"]["node_types"] = [
             {"name": name, **NODE_TYPE_MEANINGS[name]} for name in SPACES[space]["node_types"]
         ]
+        if installed := installed_types(space):
+            answer["space"]["installed_types"] = installed
     answer["relations"] = [
         {
             "from_space": edge["from_space"],

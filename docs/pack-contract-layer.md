@@ -876,6 +876,14 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 
 재현: `pytest tests/test_load_receipts.py -q`.
 
+#### 유형을 바꾼 노드 (#1088)
+
+그 공간의 유형이 아닌 노드는 그 공간의 기본 유형으로 저장한다. 설치한 스키마 팩의 유형은 팩이 선언한 공간에서 그대로 둔다. 설치한 이름이 `NODE_TYPE_OVERRIDE`에 있어도 같다. 유형을 바꾼 노드가 있으면 요약에 `node types changed (3): Contract -> Document x3`처럼 나온다. 유형은 40가지까지 적고 나머지는 합계로 적는다. 건너뛴 노드도 센다. 원래 유형은 노드의 `original_type`에 남는다.
+
+스키마 팩을 설치한 뒤 같은 원본을 증분 적재하면 기본 유형이던 노드가 원래 유형이 된다. 전량 적재는 저장된 노드의 유형을 바꾸지 못한다. 스키마의 필수 속성이 없는 노드는 건너뛰고 옛 노드가 남는다. 개정본이나 다른 팩의 엣지가 가리키는 노드도 유형이 바뀌지 않고 `err`이며, 이유는 로그에 남는다. 다른 노드는 그대로 처리한다.
+
+재현: `pytest tests/test_schema_packs_1088.py -q`.
+
 #### 그대로인 엣지는 다시 쓰지 않는다 (#1078, #946)
 
 `load_edges`는 입력을 `EDGE_BATCH`행씩 모아, `add_edge`와 같은 쓰기 단위 하나에서 그 키의 엣지와 끝점 노드를 읽는다. `add_edge`가 "같은 엣지가 이미 있다"로 끝낼 행은 보내지 않고 `ok`로 센다. 하나라도 다르거나 확인하지 못한 행은 `add_edge`로 보낸다. 판정은 `OntologyBuilder.unchanged_edges()`가 한다.
@@ -911,8 +919,8 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 | 하나이고 공간이 있다 | 관계없다 | 저장된 공간을 쓴다 |
 | 없다 | 있다 | `id_map`의 값으로 저장을 시도한다. 빌더가 없는 끝점을 거부한다 |
 | 없다 | 없다 | `skip`. 사유는 `endpoint 미존재`다 |
-| 하나이고 공간이 비었으며 유형이 문법에 있다 | 없거나, 문법에 없는 공간이거나, 유형의 공간과 같다 | 유형의 공간을 쓴다(#1103) |
-| 하나이고 공간이 비었으며 유형이 문법에 있다 | 문법에 있고 유형의 공간과 다르다 | `EdgeEndpointUnresolvedError`로 끝난다. 어느 쪽이 맞는지 알 수 없다(#1103) |
+| 하나이고 공간이 비었으며 유형이 문법이나 설치한 스키마 팩에 있다 | 없거나, 문법에 없는 공간이거나, 유형의 공간과 같다 | 유형의 공간을 쓴다(#1103) |
+| 하나이고 공간이 비었으며 유형이 문법이나 설치한 스키마 팩에 있다 | 문법에 있고 유형의 공간과 다르다 | `EdgeEndpointUnresolvedError`로 끝난다. 어느 쪽이 맞는지 알 수 없다(#1103) |
 | 유형으로도 공간을 모르거나 행이 여럿이다 | 문법에 있는 공간이다 | `id_map`의 값을 쓴다 |
 | 유형으로도 공간을 모르거나 행이 여럿이다 | 없거나 문법에 없는 공간이다 | `EdgeEndpointUnresolvedError`로 끝난다 |
 
@@ -1062,7 +1070,7 @@ MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 
 | `is_owner` | 부른 사용자가 소유자인지. 소유자의 식별자는 내지 않는다 |
 | `created_at` | 팩을 만든 때 |
 | `ingested_at` | 노드, 엣지, 원문이나 벡터를 마지막으로 넣은 때 |
-| `updated_at` | 내용을 넣거나 지운 때, 상태나 공개 범위를 바꾼 때 가운데 마지막 |
+| `updated_at` | 내용을 넣거나 지운 때, 상태, 공개 범위, 제목이나 설명을 바꾼 때 가운데 마지막 |
 
 시각은 `YYYY-MM-DDTHH:MM:SSZ` 형식의 UTC다. 모르면 `null`이다. 열이 생기기 전에 만든 팩의 `ingested_at`은 다음에 내용을 넣을 때까지 `null`이다.
 
@@ -1070,7 +1078,7 @@ MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 
 |---|---|---|
 | 노드, 엣지, 원문, 청크와 판본 쓰기, 포크의 복사본, 이동의 도착 팩, `backfill-pack-id --apply`가 행을 준 팩 | 바뀜 | 바뀜 |
 | 증분 적재의 정리와 마감 삭제, 이동의 출발 팩, 옛 원문만 지우는 판본 이관 | 그대로 | 바뀜 |
-| 팩 앵커 노드 쓰기, 상태와 공개 범위 변경 | 그대로 | 바뀜 |
+| 팩 앵커 노드 쓰기, 상태와 공개 범위 변경, 제목과 설명 변경(`packs set-title`) | 그대로 | 바뀜 |
 | `repair-rows --apply`가 고친 행의 팩과 그 행을 잃은 팩 | 그대로 | 바뀜 |
 | 다른 팩의 노드나 팩을 지울 때 함께 지워진 엣지와 문서의 소유 팩 | 그대로 | 바뀜 |
 | 읽기, 거부되거나 되돌린 쓰기, dry-run, 입력이 저장된 값과 같은 증분 적재와 판본 쓰기, 그래프가 이미 같은 값으로 가진 엣지의 쓰기, 지울 것이 없는 삭제 | 그대로 | 그대로 |
@@ -1562,3 +1570,32 @@ opencrab packs register PACK_ID --apply   # 등록한다
 등록한 팩에는 앵커 노드가 없을 수 있다. `opencrab packs repair-anchors --pack-id PACK_ID --apply`로 만든다. 등록을 취소하는 명령은 없다. 찌꺼기를 잘못 등록했으면 단일 SQLite에서는 `packs delete`로 지운다. 다른 배치에서는 소유자로 `delete_pack`을 부른다. 이때 다섯 파일과 판본을 설치하지 않은 PostgreSQL에는 등록 행이 남는다.
 
 시험: `pytest tests/test_pack_register_command.py -q`.
+
+## 팩의 제목과 설명 (#1119)
+
+**읽는 순서.** 제목은 등록부, `manifest.json`, 앵커 노드의 순서로 처음 있는 값을 쓴다. 등록부의 제목이 비었거나 팩 id와 같으면 제목이 없는 것으로 본다. 모두 없으면 팩 id를 낸다. 자동 팩 선택, MCP `content_pack_list`, REST `/api/packs`, CLI `packs list`와 `packs show`가 이 순서를 함께 쓴다. 보이는 제목은 `pack_registry.candidate_titles`가 정한다. `packs list`의 표만 60자에서 자른다.
+
+자동 팩 선택과 목록 검색은 제목과 설명으로 점수를 매긴다. 사람이 쓰는 이름이 제목에 없으면 그 이름으로 물어도 팩을 고르지 못한다. 등록부의 제목이 팩 id인 팩은 id의 낱말도 제목의 낱말로 센다. 그래서 매니페스트나 앵커의 제목으로도, id의 낱말 일부로도 찾는다.
+
+**바꾸는 명령.** `opencrab packs set-title`은 등록부 행의 제목과 설명을 바꾼다. 다른 표는 바꾸지 않는다. 단일 SQLite, 다섯 파일과 PostgreSQL에서 같다.
+
+```bash
+opencrab packs set-title PACK_ID --title "새 제목"            # 계획. 지금 값과 새 값을 낸다
+opencrab packs set-title PACK_ID --title "새 제목" --apply    # 바꾼다
+opencrab packs set-title PACK_ID --description "" --apply    # 설명을 지운다
+```
+
+`--title`과 `--description` 가운데 하나는 준다. 주지 않은 값은 그대로 둔다. `updated_at`은 바뀌고 `ingested_at`은 그대로다.
+
+- **앵커 노드(`dataset:PACK_ID`)의 제목은 바꾸지 않는다.** 팩 파일의 앵커를 고쳐 다시 적재하면 바뀐다. 읽는 순서에서 등록부가 앞이므로 목록과 팩 선택은 바로 새 제목을 쓴다. 노드 검색은 앵커의 옛 글을 찾는다.
+- 등록부의 설명을 지우면 매니페스트나 앵커의 설명을 쓴다.
+- 새 제목을 팩 id와 같게 주면 제목이 없는 것과 같다. 매니페스트나 앵커의 제목이 보인다.
+
+| `error` | 뜻 | 할 일 |
+|---|---|---|
+| `pack_not_found` | 로컬 사용자가 소유한 `ready` 팩이 아니다. 없는 팩과 남의 팩의 답이 같다 | id를 확인한다. `creating`이나 `partial`이면 `packs repair-registry`를 본다 |
+| `nothing_to_change`, `empty_title`, `title_too_long` | 바꿀 값이 없거나, 제목이 비었거나, 등록부의 열(512자)보다 길다 | 값을 고친다 |
+
+`store_in_use`, `store_unavailable`과 로컬 사용자 오류의 뜻은 [등록 절](#등록부-밖-팩-id의-등록-1044)과 같다. 거부와 실패는 종료 코드 1이다.
+
+시험: `pytest tests/test_issue1119_pack_title.py -q`.
