@@ -477,6 +477,25 @@ def _whole(limit: Any) -> Any:
     return int(limit) if isinstance(limit, float) and limit.is_integer() else limit
 
 
+def _checked_limit(limit: Any) -> int:
+    limit = _whole(limit)
+    if not isinstance(limit, int):
+        raise ValueError("limit must be an integer")
+    return limit
+
+
+def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, Any]:
+    """Response fields of a list call that gave pack_family, and of no other call (#779)."""
+    from opencrab.services.pack_selection import mcp_warning_text
+
+    if pack_family is None:
+        return {}
+    fields: dict[str, Any] = {"pack_family_filter": pack_family}
+    if warnings:
+        fields["warnings"] = [mcp_warning_text(w) for w in warnings]
+    return fields
+
+
 @tool(
     "ontology_list_nodes",
     {
@@ -491,17 +510,56 @@ def _whole(limit: Any) -> Any:
             "page. A larger `limit` may then return more rows, but extra rows it fetches "
             "can be corrupt too, and the tool withholds those. Alternatively the tool "
             "withheld corrupt rows (see `property_decode_error_count`). A larger `limit` "
-            "never returns those. COUNT and the page are separate queries, so concurrent "
-            "writes can also make them differ. Rows are ordered by node id. Useful for inspecting a pack's contents after ingest. "
+            "never returns those. Concurrent writes can also make them differ. Rows are ordered by node id unless order_by is given. Useful for inspecting a pack's contents after ingest. "
             "Version revision nodes (ids starting with vrev:) are left out of the rows and of "
             "total, so content_pack_list node_count can be larger; read versions with "
             "ontology_versions or ontology_get_node (#841). "
+            "order_by and where read property values exactly, without a search, and apply "
+            "before limit: the 10 latest records are order_by plus limit 10. "
         ) + _DECODE_ERROR_NOTE,
         "inputSchema": {
             "type": "object",
             "properties": {
                 "space": {"type": "string", "description": "Optional MetaOntology space filter (e.g. evidence, concept)."},
                 "pack_id": {"type": "string", "description": "Optional pack_id filter."},
+                "pack_family": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "Optional pack family, with the rules of ontology_query. "
+                        "Joined with pack_id (union)."
+                    ),
+                },
+                "where": {
+                    "type": ["object", "null"],
+                    "description": (
+                        "Property names and values that must all be equal, for example "
+                        "{\"node_type\": \"LogEntry\", \"channel\": \"a\"}. The type counts: "
+                        "1 is not \"1\"."
+                    ),
+                    "additionalProperties": {"type": ["string", "number", "boolean"]},
+                    "maxProperties": 20,
+                },
+                "order_by": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "Property to sort by. Text sorts as text, so dates are in time order "
+                        "only when all have one format like ISO 8601. $updated_at is the time "
+                        "this store last wrote the node, not the time of the record. "
+                        "Nodes without a value come last."
+                    ),
+                },
+                "direction": {
+                    "type": "string",
+                    "enum": ["desc", "asc"],
+                    "default": "desc",
+                    "description": "Direction of order_by.",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "Matching rows to skip before limit.",
+                },
                 "limit": {
                     "type": "integer",
                     "description": (
@@ -526,8 +584,18 @@ def ontology_list_nodes(
     space: str | None = None,
     pack_id: str | None = None,
     limit: int = 100,
+    pack_family: str | None = None,
+    where: dict[str, Any] | None = None,
+    order_by: str | None = None,
+    direction: str = "desc",
+    offset: int = 0,
 ) -> dict[str, Any]:
     """List nodes filtered by space and/or pack_id.
+
+    #583: ``where``, ``order_by`` and ``direction`` go through
+    ``node_listing.select_nodes``. Without them the reads below are unchanged.
+    #779: ``pack_family`` adds packs of the caller's own scope to ``pack_id``.
+    An invalid argument is answered before any store is opened.
 
     #147: every branch is pack-scoped now, and the calls below are the
     ``*_scoped`` variants -- ``count_exported_nodes_scoped`` /
@@ -594,7 +662,15 @@ def ontology_list_nodes(
     are always perfectly reconciled under concurrent writes.
     """
     from opencrab.mcp.tools import _clean_str, _current_read_scope, _get_context
-    from opencrab.pack.read_scope import narrow
+    from opencrab.services import node_listing
+    from opencrab.services.pack_selection import narrow_to_named, validate_pack_family
+
+    try:
+        pack_family = validate_pack_family(pack_family)
+        selection = node_listing.parse_selection(where, order_by, direction, _whole(offset))
+        limit = _checked_limit(limit)
+    except ValueError as exc:
+        return {"error": str(exc)}
 
     ctx = _get_context()
     pack_id = _clean_str(pack_id) if pack_id else None
@@ -605,19 +681,28 @@ def ontology_list_nodes(
     # someone else's private pack lands on the same empty list as naming a
     # pack_id that was never created (#143 invariant 7).
     scope = _current_read_scope(ctx)
-    effective, _ = narrow(scope, [pack_id] if pack_id else None)
+    effective, _, warnings = narrow_to_named(scope, [pack_id] if pack_id else None, pack_family)
 
-    limit = _whole(limit)
     graph_store = ctx["graph"]
     # True match count, independent of `limit` (issue #54's core
     # requirement -- see this function's docstring).
     total = graph_store.count_exported_nodes_scoped(effective, space=cleaned_space)
-    # Graph store: indexed/native pack_id + space filter → correct rows
-    # before limit (every backend implements the same contract, see
-    # _graph_protocol.py#export_nodes).
-    raw, decode_errors = _drop_decode_errors(
-        graph_store.export_nodes_scoped(effective, limit=limit, space=cleaned_space)
-    )
+    if selection.reads_whole_scope:
+        try:
+            rows, total = node_listing.select_nodes(
+                graph_store, ctx["docs"], effective, cleaned_space, selection, limit, scope_size=total
+            )
+        except node_listing.ListingRefusedError as exc:
+            return {"error": str(exc)}
+    elif selection.offset and selection.offset >= total:
+        rows = []  # Past the end. The store would read every row to skip it.
+    else:
+        # Graph store: indexed/native pack_id + space filter → correct rows
+        # before limit (every backend implements the same contract, see
+        # _graph_protocol.py#export_nodes).
+        skip = {"offset": selection.offset} if selection.offset else {}
+        rows = graph_store.export_nodes_scoped(effective, limit=limit, space=cleaned_space, **skip)
+    raw, decode_errors = _drop_decode_errors(rows)
     # export_nodes returns [{"props": dict, "labels": [str]}, ...]
     # normalise to a stable shape. The space check below is now redundant
     # with the backend's own filter (kept as cheap defense-in-depth) rather
@@ -643,6 +728,7 @@ def ontology_list_nodes(
         "total": total,
         "space_filter": space,
         "pack_id_filter": pack_id,
+        **_family_fields(pack_family, warnings),
     }
     if decode_errors:
         response["property_decode_error_count"] = decode_errors
@@ -663,6 +749,13 @@ def ontology_list_nodes(
             "type": "object",
             "properties": {
                 "pack_id": {"type": "string", "description": "Optional pack_id filter."},
+                "pack_family": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "Optional pack family, with the rules of ontology_query. "
+                        "Joined with pack_id (union)."
+                    ),
+                },
                 "limit": {
                     "type": "integer",
                     "description": (
@@ -681,8 +774,9 @@ def ontology_list_nodes(
 def ontology_list_edges(
     pack_id: str | None = None,
     limit: int = 200,
+    pack_family: str | None = None,
 ) -> dict[str, Any]:
-    """List edges, optionally filtered by pack_id.
+    """List edges, optionally filtered by pack_id or pack_family (#779).
 
     #147: routed through ``export_edges_scoped``, not ``export_edges``.
     The scoped predicate requires BOTH endpoints to be in the caller's
@@ -698,14 +792,21 @@ def ontology_list_edges(
     is also true when fewer than ``limit`` edges remain.
     """
     from opencrab.mcp.tools import _clean_str, _current_read_scope, _get_context
-    from opencrab.pack.read_scope import narrow
+    from opencrab.services.pack_selection import narrow_to_named, validate_pack_family
+
+    try:
+        pack_family = validate_pack_family(pack_family)
+        limit = _checked_limit(limit)
+    except ValueError as exc:
+        return {"error": str(exc)}
 
     ctx = _get_context()
     graph = ctx["graph"]
     pack_id = _clean_str(pack_id) if pack_id else None
 
     scope = _current_read_scope(ctx)
-    effective, _ = narrow(scope, [pack_id] if pack_id else None)
+    effective, _, warnings = narrow_to_named(scope, [pack_id] if pack_id else None, pack_family)
+    family = _family_fields(pack_family, warnings)
 
     # #147: no hasattr() guard around export_edges_scoped, deliberately. The
     # old guard around export_edges was harmless because its fallback was a
@@ -714,11 +815,10 @@ def ontology_list_edges(
     # is a wiring defect and must surface as one, so AttributeError is
     # re-raised rather than folded into the operational-error branch below.
     try:
-        limit = _whole(limit)
         rows = graph.export_edges_scoped(effective, limit=limit + 1)
         edges, decode_errors = _drop_decode_errors(rows[:limit])
         response: dict[str, Any] = {
-            "edges": edges, "total": len(edges), "pack_id_filter": pack_id,
+            "edges": edges, "total": len(edges), "pack_id_filter": pack_id, **family,
         }
         if len(rows) > limit > 0:
             response["truncated"] = True
@@ -736,4 +836,5 @@ def ontology_list_edges(
             "edges": [], "total": 0,
             "error": safe_tool_error("ontology_list_edges", exc),
             "pack_id_filter": pack_id,
+            **family,
         }

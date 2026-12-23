@@ -17,7 +17,7 @@ a drop-in replacement for capability checks.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any, Protocol, runtime_checkable
 
 from opencrab.common.graph_identity import (
@@ -653,7 +653,7 @@ class GraphStoreExtended(Protocol):
     # ------------------------------------------------------------------
 
     def export_nodes_scoped(
-        self, pack_ids: list[str], limit: int, space: str | None = None
+        self, pack_ids: list[str], limit: int, space: str | None = None, *, offset: int = 0
     ) -> list[dict[str, Any]]:
         """Authorization-scoped node export -- ``export_nodes``, but with
         ``pack_id`` REQUIRED (no "everything" mode) and matched STRICTLY
@@ -668,8 +668,57 @@ class GraphStoreExtended(Protocol):
 
         Order (#995): ``node_id`` by code point, on every backend. The scope
         itself can differ between backends for a ``pack_id`` that is not a
-        JSON string (see ``_scoped_node_where``).
+        JSON string (see ``_scoped_node_where``). ``offset`` skips rows of
+        that order (#583).
         """
+        ...
+
+    def select_nodes_scoped(
+        self,
+        pack_ids: list[str],
+        limit: int,
+        space: str | None = None,
+        *,
+        where: Mapping[str, Any] | None = None,
+        order_by: str | None = None,
+        descending: bool = True,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """The nodes of ``export_nodes_scoped`` that match ``where``, sorted by the
+        property ``order_by``, as (page, number of all matches) (#583).
+
+        ``where`` maps property names to a string, a number or a boolean. A node
+        matches when every named property holds an equal value of the same JSON
+        type: 1 equals 1.0, but not "1" or true. The name ``node_type`` means the
+        type of the node, here and in ``order_by``. The caller validates names and
+        values (``opencrab/services/node_listing.py``).
+
+        Order: numbers by size, then strings by code point, then every other node.
+        ``descending`` turns the order inside the first two groups, not the order
+        of the groups. Equal values go by ``node_id``, then by ``node_type``,
+        always ascending. A number outside [-2**63, 2**63) equals nothing and
+        sorts with the other nodes. Without ``order_by``, the order is that of
+        ``export_nodes_scoped``.
+
+        ``limit`` and ``offset`` cut the sorted matches. The cost follows the
+        size of the scope, not ``limit``.
+        """
+        ...
+
+    def list_node_keys_scoped(
+        self, pack_ids: list[str], space: str | None = None, *, where: Mapping[str, Any] | None = None
+    ) -> list[tuple[str, str | None, str, str]]:
+        """(pack_id, space, node_id, node_type) of every node that
+        ``select_nodes_scoped`` counts for the same arguments, in no order."""
+        ...
+
+    def export_nodes_by_id_scoped(
+        self, pack_ids: list[str], node_ids: list[str], space: str | None = None,
+        *, where: Mapping[str, Any] | None = None,
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """``export_nodes_scoped`` entries of the named nodes, by
+        (node_id, node_type). A node that is outside the scope or does not
+        match ``where`` is left out."""
         ...
 
     def count_exported_nodes_scoped(

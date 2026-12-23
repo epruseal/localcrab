@@ -57,6 +57,18 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/_sql_graph_base.py", "_count_exported_nodes_scoped"): (
         "exclude", "ontology_list_nodes total and the residue diagnosis node axis",
     ),
+    ("opencrab/stores/_sql_graph_base.py", "_filtered_nodes"): (
+        "exclude", "scope and property conditions of the three reads below (#583)",
+    ),
+    ("opencrab/stores/_sql_graph_base.py", "select_nodes_scoped"): (
+        "exclude", "ontology_list_nodes with where or order_by",
+    ),
+    ("opencrab/stores/_sql_graph_base.py", "list_node_keys_scoped"): (
+        "exclude", "matches of ontology_list_nodes with order_by $updated_at",
+    ),
+    ("opencrab/stores/_sql_graph_base.py", "export_nodes_by_id_scoped"): (
+        "exclude", "one page of ontology_list_nodes with order_by $updated_at",
+    ),
     ("opencrab/stores/_sql_graph_base.py", "export_edges_scoped"): (
         "exclude", "ontology_list_edges, REST graph view, fork read-back, pack export",
     ),
