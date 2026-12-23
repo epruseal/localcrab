@@ -37,14 +37,31 @@ python3 -m venv .venv
 소속이라 `[dev,pg]` 설치 없이는 애초에 없다. 넷 중 하나라도 import가
 실패하면 위 설치 명령이 온전히 끝나지 않은 것이다.
 
+**CI의 설치와 `uv.lock`(이슈 #855)**: CI는 `uv.lock`에 고정한 판을 설치한다
+(`.github/actions/locked-env`). 잠금 없이 설치하면 코드를 바꾸지 않아도 전이
+의존성의 새 판이 나오는 순간 모든 PR의 결과가 바뀐다. 로컬에서 CI와 같은 판을
+쓰려면 위 `pip install` 대신 `uv sync --locked --extra dev --extra pg`를 실행한다.
+`agent-plugin.yml`의 `wheel-install`만 잠금 없이 설치한다. 사용자가 `pip`으로 받는
+조합을 시험하는 자리다.
+
+`uv.lock` 갱신:
+
+- `pyproject.toml`의 의존성을 바꾸는 PR의 작성자가 `uv lock`을 실행하고 `uv.lock`을
+  같은 PR에 담는다. 담지 않으면 `uv sync --locked`가 실패해 CI가 멈춘다.
+- 전이 의존성까지 새 판으로 올릴 때는 `uv lock --upgrade`만 담은 PR을 따로 만든다.
+  릴리스 버전을 올리는 사람이 그 전에 이 PR을 올린다. 보안 수정이 필요하거나
+  `wheel-install`이 새 판 때문에 실패하면 그때도 올린다. 이 PR의 CI가 새 판 조합의
+  시험이다. 실패하면 원인 패키지의 상한을 `pyproject.toml`에 두고 이유와 해제 조건을
+  적는다.
+
 **tokenizers 상한(이슈 #854)**: `pyproject.toml`의 기본 의존성은
 `tokenizers`에 상한을 둔다. tokenizers는 chromadb의 전이 의존성이다.
 tokenizers 1.0은 `Tokenizer.enable_truncation`과 `enable_padding`을 없앴다.
 chromadb 기본 임베딩(ONNX MiniLM)은 둘을 부르므로 그 임베딩을 쓰는 Chroma
 노드 쓰기가 `'tokenizers.Tokenizer' object has no attribute 'enable_truncation'`으로
 실패한다. 이 임베딩은 `EMBEDDING_BACKEND=local`과 시험이 쓴다. 기본값
-`openai`는 다른 임베딩 함수를 쓰므로 이 경로를 거치지 않는다. CI는 `uv.lock` 없이 설치하므로 상한이 없으면 새 판을 그대로
-받는다. 상한 값은 `pyproject.toml`이 정본이다.
+`openai`는 다른 임베딩 함수를 쓰므로 이 경로를 거치지 않는다. `pip` 설치는 `uv.lock`을
+읽지 않으므로 상한이 없으면 새 판을 그대로 받는다. 상한 값은 `pyproject.toml`이 정본이다.
 
 상한을 푸는 절차:
 
@@ -119,8 +136,8 @@ diff <("<워크트리>/.venv/bin/ruff" check --show-files . 2>&1 | sort) \
 파일을 그대로 나열한다.) 게이트는 `ruff check .`를 직접 쓴다.
 
 **ruff 판 고정(이슈 #816)**: `pyproject.toml`의 dev 의존성은 ruff를 `==`로
-정확히 고정한다. CI 두 워크플로(`ci.yml`, `agent-plugin.yml`)는 `.[dev...]`를
-설치하므로 같은 판을 쓴다. ruff는 0.x 판이라 patch 판에서도 규칙 판정이
+정확히 고정한다. CI 두 워크플로(`ci.yml`, `agent-plugin.yml`)와 `.[dev...]`를
+설치한 로컬이 같은 판을 쓴다. ruff는 0.x 판이라 patch 판에서도 규칙 판정이
 바뀐다. 범위 지정은 코드를 바꾸지 않아도 새 판이 나오는 순간 모든 PR의
 CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서에 판 번호를
 박지 않는다.
@@ -173,6 +190,29 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
   `tests/test_suite_order_isolation.py`가 지킨다.
 - `--basetemp`: 6번의 회귀 대사 절에서 다룬다(파괴적 동작이라 별도 절보다
   대사 절차 안에서 설명하는 편이 낫다).
+- **조각으로 나눠 돌리기(이슈 #971)**: CI는 시험 파일을 여러 작업으로 나눠 동시에
+  돌린다. 조각마다 자기 PostgreSQL을 쓴다. 조각 수는 `ci.yml`의 `matrix.shard`가
+  정본이다. CI의 조각 하나를 로컬에서 그대로 돌리는 명령은 아래와 같다(`2/5`는 다섯
+  조각 가운데 둘째다). 환경 변수 둘은 CI와 같은 시험을 돌리는 데 필요하다. 전용 시험
+  데이터베이스인지 먼저 확인한다:
+
+  ```bash
+  cd "<워크트리>"
+  OPENCRAB_PG_TEST_URL=<Makefile test-pg 타깃의 값> OPENCRAB_ISSUE80_SERVICE_APPLY=1 \
+    .venv/bin/python -m pytest -o addopts='' -p tests._shard --shard 2/5 tests/
+  ```
+
+  조각은 `tests/durations.json`의 파일별 시간으로 고르게 나눈다. 거기 없는 새 파일도
+  한 조각에 들어가므로 시험을 더할 때 이 파일을 고칠 필요가 없다. 조각의 시간이 크게
+  벌어지면 CI 실행의 기록으로 시간표를 다시 쓴다:
+
+  ```bash
+  gh run download <CI 실행 번호> --pattern 'shard-*' --dir <임시 루트>/shards
+  .venv/bin/python -m tests._shard durations <임시 루트>/shards/*/record-*.json
+  ```
+
+  CI의 `whole-suite` 작업은 전체 목록을 따로 모아 조각이 끝낸 시험과 견준다. 모든 시험이
+  정확히 한 번 돌았는지 확인하고(`python -m tests._shard check`), 합친 커버리지에 `fail_under`를 적용한다.
 - `--cov` 회피: 로컬 전체 스위트 재실행(회귀 대사용)은 `--cov` 없이 돈다.
   이유는 실행 시간뿐이다. 커버리지 게이트(`pyproject.toml`의
   `[tool.coverage.report]` `fail_under`)는 CI 전용이 아니라 `make coverage`
@@ -837,13 +877,13 @@ find . -name '__pycache__' -type d -prune -exec rm -rf {} +
 | 진입점 | 로컬 | CI(`ci.yml`) | 차이와 게이트 선택 |
 |---|---|---|---|
 | 린트 | `make lint` 타깃 | `ruff check .` | 3번 참고, 게이트는 `ruff check .` |
-| 설치 | `dev-install` 타깃(`[dev]`) | `[dev,pg]` | 게이트는 `[dev,pg]`로 직접 설치. `agent-plugin.yml`은 `[dev]`만 설치하는데 그쪽은 패키징 검증이 목적이라 별개 |
-| 테스트 | `test` 타깃 | `--cov=opencrab -o addopts='' --durations=30 --junitxml=.pytest_cache/pytest-results.xml` | 4번 참고, 회귀 대사는 `--cov` 없이 |
-| 커버리지 | `coverage` 타깃 | 위 `--cov` 포함 실행 | 게이트 값(`fail_under`)은 동일하게 발효, 로컬/CI 전용 구분 아님 |
+| 설치 | `dev-install` 타깃(`[dev]`) | `uv.lock`의 `[dev,pg]`(1번) | 게이트는 `[dev,pg]`로 직접 설치. `agent-plugin.yml`은 `[dev]`만 설치하는데 그쪽은 패키징 검증이 목적이라 별개 |
+| 테스트 | `test` 타깃 | `Test` 단계(조각마다 `--shard`) | 4번 참고, 회귀 대사는 `--cov` 없이 |
+| 커버리지 | `coverage` 타깃 | `whole-suite` 작업의 `coverage report` | 게이트 값(`fail_under`)은 동일하게 발효, 로컬/CI 전용 구분 아님. CI는 조각을 합친 데이터에 적용한다 |
 | 인터프리터 | venv의 `python --version`으로 확인 | `ci.yml`의 `python-version` 설정으로 확인 | 결과 불일치 시 우선 의심 축 |
 
 CI는 pytest의 느린 시험 목록을 로그에 남긴다. `Upload test results` 단계는
-이번 실행의 JUnit XML을 `pytest-results` 아티팩트로 수집한다. XML이 없거나
+조각의 JUnit XML, 돌린 시험의 기록과 커버리지 데이터를 `shard-<번호>` 아티팩트로 수집한다. XML이 없거나
 불완전하면 해당 실행의 시험 결과를 확인한 것으로 판정하지 않는다.
 
 ## 합성 검색 trace 검사

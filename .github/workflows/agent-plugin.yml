@@ -8,8 +8,10 @@ on:
       - "tests/test_agent_plugin*"
       - "scripts/build_agent_plugin.py"
       - ".github/workflows/agent-plugin.yml"
+      - ".github/actions/locked-env/**"
       - "docs/agent-plugin-compatibility.md"
       - "pyproject.toml"
+      - "uv.lock"
       - "LICENSE"
   pull_request:
     paths:
@@ -17,9 +19,15 @@ on:
       - "tests/test_agent_plugin*"
       - "scripts/build_agent_plugin.py"
       - ".github/workflows/agent-plugin.yml"
+      - ".github/actions/locked-env/**"
       - "docs/agent-plugin-compatibility.md"
       - "pyproject.toml"
+      - "uv.lock"
       - "LICENSE"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   validate:
@@ -27,14 +35,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+      - uses: ./.github/actions/locked-env
         with:
-          python-version: "3.11"
-          cache: "pip"
-
-      - name: Install dependencies
-        run: pip install -e ".[dev]"
+          extras: --extra dev
 
       - name: Lint (ruff)
         run: ruff check .
@@ -87,6 +90,7 @@ jobs:
             dist/localcrab-plugin.SHA256SUMS
             dist/localcrab-plugin-*.RELEASE.SHA256SUMS
 
+  # uv.lock을 일부러 쓰지 않는다. 사용자가 받는 최신 판 조합으로 설치와 실행을 시험한다(이슈 #855).
   wheel-install:
     runs-on: ubuntu-latest
     steps:
