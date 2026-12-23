@@ -14,9 +14,12 @@ from typing import Any
 
 from opencrab.common import provenance
 from opencrab.common.json_transport import serialize_tool_result
+from opencrab.ontology.result_text import node_origin
 from opencrab.services import result_caps
 from opencrab.services.result_caps import _SOURCE_LOCATOR_VERSION
 from opencrab.stores._source_integrity import source_range_from_record
+from opencrab.versions.identity import content_id_of_source
+from opencrab.versions.search import is_revision
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
@@ -720,6 +723,22 @@ def _range_response(value: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+def _revision_origin(graph: Any, source_id: str, pack_id: str) -> dict[str, Any] | None:
+    """The origin on the node of a revision (#1120). Its source rows hold none.
+
+    The reserved row id names the revision. A usual row can have any ``content_id`` in its metadata.
+    """
+    if not is_revision(source_id):
+        return None
+    content_id = content_id_of_source(source_id)
+    try:
+        props = graph.get_node_by_id_scoped(content_id, [pack_id])
+    except Exception as exc:  # The origin must not stop the read of the text.
+        logger.warning("Node read for the origin of a source range failed: %s", type(exc).__name__)
+        return None
+    return None if not props or props.get("property_decode_error") else node_origin(content_id, props, pack_id)
+
+
 @tool(
     "ontology_get_source_range",
     {
@@ -801,7 +820,9 @@ def ontology_get_source_range(
     if "error" in response:
         return response
     # #1092: the same shape as ``metadata.provenance`` of a query result.
-    origin = provenance.read(record["metadata"], locator["pack_id"], locator["source_id"])
+    origin = provenance.read(record["metadata"], locator["pack_id"], locator["source_id"]) or _revision_origin(
+        ctx.get("graph"), locator["source_id"], locator["pack_id"]
+    )
     if origin and "error" not in _range_response({**response, provenance.KEY: origin}):
         response[provenance.KEY] = origin  # An origin larger than the budget must not stop the read of the text.
     return _range_response(response)

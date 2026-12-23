@@ -18,6 +18,7 @@ import pytest
 from opencrab.versions import search
 from opencrab.versions.coords import ReadError
 from opencrab.versions.search import DEGRADED_WARNING, VersionEpochMismatchError
+from tests import test_issue1120_migration_attributes as origin_tests
 from tests import test_versioned_search_graph as graph_tests
 from tests import test_versioned_search_legs as legs
 from tests import test_versioned_search_response as response
@@ -82,6 +83,9 @@ test_mixed_anchors_give_the_same_arrivals_in_both_orders = (
 test_plain_anchor_does_not_reach_revisions = graph_tests.test_plain_anchor_does_not_reach_revisions
 test_revision_anchor_expands_one_step_only = graph_tests.test_revision_anchor_expands_one_step_only
 test_query_attaches_arrivals_after_the_merge = graph_tests.test_query_attaches_arrivals_after_the_merge
+test_each_folded_revision_gives_its_own_origin = origin_tests.test_each_folded_revision_gives_its_own_origin
+test_old_names_on_a_revision_follow_the_rule_of_its_space = (
+    origin_tests.test_old_names_on_a_revision_follow_the_rule_of_its_space)
 
 
 def _read_range(env, locator: str) -> dict:

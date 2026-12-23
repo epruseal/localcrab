@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+from collections import Counter
 from dataclasses import dataclass, field
 
+from opencrab.common import provenance
 from opencrab.pack import write_gate
 from opencrab.stores import _source_fts_sqlite
 from opencrab.versions.errors import VersionWriteError
@@ -26,6 +28,33 @@ def metadata(raw):
     except (TypeError, ValueError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+# 적재기와 쓰기 도구가 원문 행과 벡터 행에 붙이는 이름. 팩이 적은 뜻이 없어 없어져도 세지 않는다.
+_ROW_STAMPS = frozenset({*write_gate.BOUNDARY_REJECTED, 'pack', 'pack_id', 'node_id', 'space', 'document_id',
+                         'evidence_index', 'char_start', 'char_end'})
+
+
+def _row_attributes(raw, *own):
+    """행이 적은 속성의 이름과 값. 출처 객체는 필드마다 낸다. ``own``은 원본의 주소일 수 없는 팩과 행의 id다."""
+    for name, value in metadata(raw).items():
+        if name == provenance.KEY and isinstance(value, dict):
+            yield from ((f'{name}.{part}', v) for part, v in value.items() if not provenance.is_empty(v))
+        elif not (name in _ROW_STAMPS or provenance.is_empty(value)
+                  or (name in provenance.ADDRESS_NAMES and value in (*own, *provenance.WRITER_NAMES))):
+            yield name, value
+
+
+def _holds(props, name, value):
+    """``props``가 같은 이름이나 출처의 새 자리에 같은 값을 적었는지 본다."""
+    origin = provenance.stored(props)
+    prefix, _, part = name.partition('.')
+    places = [origin.get(part)] if prefix == provenance.KEY and part else [
+        props.get(name), provenance.new_place(name, origin)]
+    text = json.dumps(value, sort_keys=True)
+    # 적재기는 원문 행의 목록과 객체를 글로 바꿔 적었다(``normalize.scalar_meta``).
+    return any(json.dumps(v, sort_keys=True) == text or (isinstance(v, (list, dict)) and str(v) == value)
+               for v in places)
 
 
 class Slots:
@@ -106,6 +135,23 @@ class Legacy:
     def lost(self, texts):
         values = [row[0] for row in (*self.sources.values(), *self.vectors.values())] + self.removed
         return [i for i, text in enumerate(values) if text not in texts]
+
+    def attributes_lost(self, contents):
+        """전환이 지울 행에만 있는 속성의 이름과 행의 수(#1120). id가 같은 원문 행과 벡터 행은 하나로 센다.
+
+        행의 글을 담은 개정본이 모두 적었거나 남는 노드가 적은 속성은 없어지지 않는다.
+        """
+        revisions = [(content.properties, set(content.texts())) for content in contents]
+        lost = Counter()
+        for slot in self.sources.keys() | self.vectors.keys():
+            names = set()
+            for text, raw, _ in filter(None, (self.sources.get(slot), self.vectors.get(slot))):
+                holders = [props for props, texts in revisions if text in texts]
+                names.update(name for name, value in _row_attributes(raw, slot, self.key, self.pack)
+                             if not _holds(self.keep, name, value)
+                             and not (holders and all(_holds(props, name, value) for props in holders)))
+            lost.update(names)
+        return dict(sorted(lost.items()))
 
     def reduce(self, wanted):
         if not self.nodes:

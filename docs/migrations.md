@@ -412,10 +412,18 @@ python -m pip install -e <체크아웃 경로> --no-deps
 `nodes.jsonl`에는 기존 대상의 id와 유지할 속성만 남긴다. `chunks.jsonl`에 옛 원문 id를 다시 넣지 않는다. 시각 근거가 없으면 판본 항목을 만들지 않는다. 경계가 미상이면 `unknown`으로 명시한다. 나머지 일반 노드, 원문과 구조 엣지는 기존 행과 같게 낸다. 이관은 보존 행을 다시 쓰지 않는다. 일반 행의 추가, 변경과 삭제는 별도 적재로 분리한다.
 
 1. `opencrab versions plan --pack PACK --input DIR > PLAN.json`으로 계획을 저장한다. 쓰기 잠금은 잡지 않는다. 설치 전에는 읽기 전용 연결의 임시 표로 미등록 상태를 판정한다.
-2. `ok`, `classes`, `targets`, `preserved`, `delete_sources`, `finalize`, `undecidable`을 검토한다. `targets`의 항목 번호와 판본별 `state`, `result`, `expected`를 입력과 대조한다. 정정이 필요하면 제안한 `expected`를 빌드에 명시하고 다시 계획한다. `not_preserved`는 대상 안의 미보존 행 번호다. 삭제한 일반 원문의 기존 locator는 더 이상 읽을 수 없다.
+2. `ok`, `classes`, `targets`, `preserved`, `delete_sources`, `attributes_lost`, `finalize`, `undecidable`을 검토한다. `targets`의 항목 번호와 판본별 `state`, `result`, `expected`를 입력과 대조한다. 정정이 필요하면 제안한 `expected`를 빌드에 명시하고 다시 계획한다. `not_preserved`는 대상 안의 미보존 행 번호다. 삭제한 일반 원문의 기존 locator는 더 이상 읽을 수 없다.
 3. 계획 전체와 입력을 별도로 승인받는다. 정비 구간을 열고 백업한다. 위 절차에 따라 판본 쓰기를 설치한다. 이미 설치된 저장소에서는 빌드 기록 표도 확인한다.
 4. `opencrab versions migrate --pack PACK --input DIR --plan PLAN.json --apply`를 실행한다. `ready` 팩의 소유자만 적용한다. 최초 설치로 생긴 빈 기록선 외에 계획이 달라지면 시작하지 않는다. `expected`는 자동으로 채우지 않는다. 전환은 옛 행의 소유, 지문과 본문 보존을 다시 확인한다. 모든 전환이 성공해야 마감한다. 이관의 마감 삭제 집합은 비어 있어야 한다.
 5. 중단된 실행은 같은 명령에 `--restart`를 더한다. 이미 확정한 대상만 건너뛴다. 입력이나 보존 행이 바뀌었으면 원인을 확인하고 다시 계획과 승인을 받는다. `versions verify`와 시점 조회를 확인한 뒤 서비스를 시작한다. 되돌림은 [설계 7.6절](issue-811-time-migration.md#76-실패와-재시작)을 따른다.
+
+**없어지는 속성** (#1120): 전환은 옛 원문 행과 벡터 행을 지운다. 본문은 개정본에 있지만 그 행의 속성은 개정본의 원문 행으로 옮기지 않는다. `attributes_lost`는 전환 뒤 어디에도 남지 않는 속성의 이름과 행의 수다. 대상마다 하나, 모두 합친 것 하나가 있다. 값은 내지 않고 이관을 막지도 않는다. 0이 아닌 이름은 옮길 것인지 정한 뒤 승인받는다.
+
+- 출처는 개정본의 내용 속성 `content.properties.provenance`에 [출처 필드](pack-contract-layer.md#출처-필드-1092)의 모양으로 적는다. 옛 이름의 주소(`source_url`, `url`, `source_doc` 등)는 `source_ref`에, 위치(`article`, `section` 등)는 `location`의 같은 이름에 같은 값으로 적으면 남은 것으로 센다. 검색 결과와 `ontology_get_source_range`는 개정본 노드의 출처를 준다.
+- 다른 속성은 내용 속성이나 남는 노드의 속성에 같은 이름과 같은 값으로 적는다. 내용 속성은 개정본 id를 정하므로 이관 전에 정한다.
+- 같은 글을 담은 개정본이 여럿이면 모두에 적어야 센다. 행의 `provenance` 객체는 필드마다 센다(`provenance.location` 등). 개정본 하나에는 위치를 하나만 적으므로 청크마다 다른 위치는 남은 건수로 나온다.
+- 빈 값, 적재기와 쓰기 도구가 붙이는 이름(`pack_id`, `node_id`, `space`, `document_id`, `evidence_index`, `char_start`, `char_end`와 작성자 표시), 팩과 행의 id를 적은 주소는 세지 않는다.
+- 이 키가 없는 옛 계획은 `migration_plan_changed`로 거부한다. 다시 계획하고 승인받는다.
 
 **계획의 한계**: `dry_run`은 키별 판정이다. 같은 출처와 적용 조건에서 확정 유효 기간이 겹치면 적용 중 `version_period_overlap`으로 그 대상만 되돌린다. 앞 대상은 이미 확정됐을 수 있다. 설치 전 여러 팩을 계획한 경우 첫 적용이 전역 순번을 바꾼다. 다음 팩은 새 계획을 승인받는다. `store_in_use`이면 정비 구간의 다른 작성자를 확인한다.
 
