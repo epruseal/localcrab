@@ -2297,7 +2297,7 @@ class SqliteVecStore(_SqliteConnMixin):
         rows = self._ann_refine_exact(qvec, refine_ids)
         kept = len(self._post_filter(rows, predicate, n_results))
         if (
-            kept < min(n_results, len(refine_ids))
+            kept < n_results
             and (len(refine_ids) < len(cand) or len(cand) >= coarse_k)
             and n_results <= _VEC0_K_MAX
         ):
