@@ -62,7 +62,8 @@ of the unification.
 ``find_neighbors()`` no longer relies on this property (#937). It orders its
 candidates by edge key, so an update that moves a row cannot change its result.
 On PostgreSQL an update can move a row even with ``ON CONFLICT DO UPDATE``. The
-``export_*()`` and ``find_by_relations*()`` reads still have no ``ORDER BY``.
+``*_scoped`` lists and ``find_by_relations*()`` order by key for the same reason
+(#995). The unscoped ``export_nodes()`` and ``export_edges()`` have no ``ORDER BY``.
 """
 
 from __future__ import annotations
@@ -250,9 +251,9 @@ class SqlDialect:
 
         SCALAR VALUES ONLY. This is exact for string/number/boolean/null —
         every shape ``pack_id`` has ever actually held (measured live,
-        2026-08-05: 252,579/252,585 graph_nodes and 614,986/614,988
-        graph_edges rows are JSON text, the rest missing; zero object,
-        array, or number/boolean rows). For a JSON object or array,
+        2026-08-05: every graph_nodes and graph_edges row holds JSON
+        text or has no ``pack_id``; no object, array, number or
+        boolean row). For a JSON object or array,
         behavior is UNDEFINED relative to Python: this falls through to
         ``ELSE`` (SQLite: the raw JSON text, e.g. ``'{"a":1}'``; PG: same
         via ``->>``), while Python's ``str(pid)`` on a dict/list produces
@@ -319,6 +320,13 @@ class SqlDialect:
         """
         expr = self.json_get(col, key)
         return f"({expr})" if self.name == "postgres" else expr
+
+    def code_point_order(self, expr: str) -> str:
+        """``expr`` as an ``ORDER BY`` term that sorts text by code point (#995).
+        SQLite does so in a UTF-8 file, and every file that this package creates is
+        one. PostgreSQL follows the collation of the database,
+        and in UTF-8 the "C" collation compares bytes, which is code point order."""
+        return expr if self.name == "sqlite" else f'{expr} COLLATE "C"'
 
     def in_string_array(
         self, expr: str, placeholder: str

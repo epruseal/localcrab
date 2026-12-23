@@ -55,11 +55,21 @@ from opencrab.ontology.builder import (
 from opencrab.ontology.impact import ImpactEngine
 from opencrab.ontology.query import HybridQuery
 from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
-from opencrab.pack.write_gate import reject_boundary_identity
+from opencrab.pack.write_gate import (
+    CONFLICT_UNVERIFIABLE,
+    IdentityUnverifiableError,
+    identity_rejection,
+    reject_boundary_identity,
+)
 from opencrab.services.pack_selection import (
     mcp_warning_text,
     resolve_packs,
     validate_pack_family,
+)
+from opencrab.stores._single_file import (
+    REFUSED_GRAPH_UNAVAILABLE,
+    REFUSED_PACK_CHANGED,
+    PackStateChangedError,
 )
 from opencrab.stores.factory import (
     make_doc_store,
@@ -79,6 +89,11 @@ security = HTTPBearer(auto_error=False)
 FREE_MAX_VECTORS = 1000
 FREE_MAX_SOURCES = 1
 QUERY_EVENTS = {"query"}
+# Fixed response texts of a write that the stores refused (#948, #952).
+_SOURCE_NOT_CONFIRMED = "no store confirmed the source text; see stores for the status of each store"
+_PACK_CHANGED = (
+    "the pack is being deleted or was replaced; read the pack again before you resend this write"
+)
 
 
 def _reject_lone_surrogates(value: Any) -> Any:
@@ -286,16 +301,23 @@ def _docs_available(docs: Any) -> bool:
 
 
 def _source_owner(docs: Any, source_id: str) -> str | None:
+    """The user of a stored source, or None when no such source exists.
+
+    A row that cannot be read is not a missing row (#952). As a missing row it became
+    a new source, and the limit of the free tier answered 429 for an update.
+    """
     if not _docs_available(docs):
         return None
 
     try:
         source = docs.get_source(source_id)
-    except Exception:
-        return None
+    except Exception as exc:  # noqa: BLE001 -- the handler logs the chained cause
+        raise identity_rejection("source", source_id, CONFLICT_UNVERIFIABLE) from exc
 
     if not source:
         return None
+    if source.get("property_decode_error"):
+        raise identity_rejection("source", source_id, CONFLICT_UNVERIFIABLE)
     metadata = source.get("metadata") or {}
     return metadata.get("user_id")
 
@@ -464,8 +486,9 @@ def _stop_bm25_worker(hybrid: Any) -> None:
 
     REST ingest starts that worker once the query object has a doc store.
     ``HybridQuery.stop_bm25_worker`` holds the contract that REST and MCP share
-    (#590). REST waits without a time limit, so shutdown time follows the build
-    in progress. Section 3.3 of docs/issue-568-rest-doc-store.md states it.
+    (#590). REST waits without a time limit: no store closes under a live worker.
+    Section 3.3 of docs/issue-568-rest-doc-store.md states it. The server ends
+    this cleanup at the limit of ``mcp_shutdown_scope`` (#933).
     """
     if hybrid is None:
         return
@@ -495,30 +518,31 @@ async def lifespan(app: FastAPI) -> Any:
     from opencrab.mcp.http_app import mcp_shutdown_scope, refuse_stale_shared_secret_env
 
     refuse_stale_shared_secret_env()
-    # The assignment itself is INSIDE the try, not before it. Two hazards, one
+    # The assignment itself is INSIDE the scope, not before it. Two hazards, one
     # boundary (#140). The guard below can refuse startup, and a refusal
-    # outside the try left a fully built context open for the life of the process. And an
-    # asynchronous interrupt landing between the assignment and the try would
-    # do the same. _close_context reads through getattr, so it copes with the
+    # outside the scope left a fully built context open for the life of the process. And an
+    # asynchronous interrupt landing between the assignment and the scope would
+    # do the same. close() reads through getattr, so it copes with the
     # attribute never having been set.
     #
     # #932: the /mcp routes of this app build their own context. The scope closes
-    # it and ends write.lock waits, those of the startup below included, when a
-    # stop signal arrives.
-    async with mcp_shutdown_scope():
-        try:
-            # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
-            # 그래서 기동 단계만 감싼다. yield는 밖에 두어 종료 단계의 예외는 그대로 둔다.
-            with db_errors.reraise_redacted(logger, "API startup failed"):
-                app.state.context = _build_context()
-                # #147: the registry/graph reconciliation guard needs a live sql + graph
-                # store, so it cannot run before _build_context() the way
-                # refuse_stale_shared_secret_env() does -- there is nothing to check
-                # against yet at that point.
-                assert_registry_covers_graph(app.state.context.sql, app.state.context.graph)
-            yield
-        finally:
-            _close_context(getattr(app.state, "context", None))
+    # it and ends lock waits, those of the startup below included, when a stop
+    # signal arrives. #933: it closes both contexts only when no REST request and
+    # no /mcp call still runs.
+    def close() -> None:
+        _close_context(getattr(app.state, "context", None))
+
+    async with mcp_shutdown_scope(close):
+        # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
+        # 그래서 기동 단계만 감싼다. yield는 밖에 두어 종료 단계의 예외는 그대로 둔다.
+        with db_errors.reraise_redacted(logger, "API startup failed"):
+            app.state.context = _build_context()
+            # #147: the registry/graph reconciliation guard needs a live sql + graph
+            # store, so it cannot run before _build_context() the way
+            # refuse_stale_shared_secret_env() does -- there is nothing to check
+            # against yet at that point.
+            assert_registry_covers_graph(app.state.context.sql, app.state.context.graph)
+        yield
 
 
 app = FastAPI(
@@ -719,15 +743,19 @@ def ingest_text(
         raise HTTPException(status_code=422, detail=client_error_text("ingest", exc)) from exc
     from opencrab.auth import principal_scope
     from opencrab.pack.ownership import resolve_write_pack
-    from opencrab.pack.source_writer import preflight_source_write, write_source
+    from opencrab.pack.source_writer import (
+        preflight_source_write,
+        source_write_confirmed,
+        write_source,
+    )
 
     source_id = payload.source_id or f"{auth.user_id}-{uuid4().hex[:12]}"
     metadata = dict(payload.metadata)
     metadata.setdefault("source_id", source_id)
 
-    with write_lock():
-        _enforce_ingest_limits(ctx, auth, source_id)
-        try:
+    try:
+        with write_lock():
+            _enforce_ingest_limits(ctx, auth, source_id)
             # IngestRequest carries no pack_id field, so every REST ingest lands
             # in the caller's default pack (unlike /api/nodes /api/edges, which
             # accept an explicit one). #661: this call creates the registry row
@@ -750,36 +778,48 @@ def ingest_text(
                     text=payload.text, source_id=source_id,
                     metadata=metadata, pack_id=target_pack_id,
                 )
-        except (ValueError, NodeIdentityConflict) as exc:
-            # Ownership-tag invariant violation (#171) — a client error, not a 500.
-            # Same disposition the node/edge endpoints already give ValueError.
-            #
-            # NodeIdentityConflict joined this catch with #74: the source is now
-            # materialised as a graph node, so the same id-already-taken
-            # rejection /api/nodes has always mapped to 422 is reachable here
-            # too. It is a RuntimeError subclass, so without this it would be a
-            # 500 for what is squarely a client error.
-            raise HTTPException(status_code=422, detail=client_error_text("ingest", exc)) from exc
+            # #948: `write_source` reports a failed store in the receipt and does not
+            # raise. Record and meter only a source whose text a store has.
+            landed = source_write_confirmed(receipt.get("stores") or {})
+            if landed:
+                _log_event(
+                    ctx.docs,
+                    "ingest",
+                    auth.user_id,
+                    {
+                        "source_id": source_id,
+                        "text_length": len(payload.text),
+                        "tier": auth.tier,
+                    },
+                )
+                _meter_call(ctx, auth, "/api/ingest")
+    except HTTPException:
+        raise
+    except IdentityUnverifiableError as exc:
+        raise _write_raised("ingest", exc) from None
+    except (ValueError, NodeIdentityConflict) as exc:
+        # Ownership-tag invariant violation (#171) — a client error, not a 500.
+        # Same disposition the node/edge endpoints already give ValueError.
+        #
+        # NodeIdentityConflict joined this catch with #74: the source is now
+        # materialised as a graph node, so the same id-already-taken
+        # rejection /api/nodes has always mapped to 422 is reachable here
+        # too. It is a RuntimeError subclass, so without this it would be a
+        # 500 for what is squarely a client error.
+        raise HTTPException(status_code=422, detail=client_error_text("ingest", exc)) from exc
+    except Exception as exc:  # noqa: BLE001 -- the response carries no exception text (#895)
+        raise _write_raised("ingest", exc) from None
 
-        # Adapter: keep the pre-#148 envelope (source_id/stores/vector_id at
-        # the top level, no receipt "metadata") rather than handing the
-        # write_source receipt back verbatim -- this shape is a pinned
-        # response contract.
-        result: dict[str, Any] = {"source_id": source_id, "stores": dict(receipt["stores"])}
-        if "vector_id" in receipt:
-            result["vector_id"] = receipt["vector_id"]
+    if not landed:
+        raise _source_not_confirmed(receipt)
 
-        _log_event(
-            ctx.docs,
-            "ingest",
-            auth.user_id,
-            {
-                "source_id": source_id,
-                "text_length": len(payload.text),
-                "tier": auth.tier,
-            },
-        )
-        _meter_call(ctx, auth, "/api/ingest")
+    # Adapter: keep the pre-#148 envelope (source_id/stores/vector_id at
+    # the top level, no receipt "metadata") rather than handing the
+    # write_source receipt back verbatim -- this shape is a pinned
+    # response contract.
+    result: dict[str, Any] = {"source_id": source_id, "stores": dict(receipt["stores"])}
+    if "vector_id" in receipt:
+        result["vector_id"] = receipt["vector_id"]
 
     sources_count = _count_user_sources(ctx.docs, auth.user_id)
     result["tier"] = auth.tier
@@ -990,36 +1030,79 @@ def analyse_impact(
     return result
 
 
-def _write_not_confirmed(stores: Any) -> HTTPException:
+def _refused_write(code: int, error: str, stores: Any) -> HTTPException:
+    """The body carries only a fixed text and the store statuses (#927)."""
+    return HTTPException(status_code=code, detail={"error": error, "stores": stores or {}})
+
+
+def _is_unavailable(state: Any) -> bool:
+    return isinstance(state, str) and (state == "unavailable" or state.startswith("unavailable ("))
+
+
+def _write_not_confirmed(receipt: dict[str, Any]) -> HTTPException:
     """The failure response of a node or edge write that the graph did not confirm (#927).
 
-    The body carries only the fixed text and the store statuses. The codes follow
-    ``_VERSION_STATUS``: 409 when an endpoint is missing or differs from the stored
-    state, 503 when the graph cannot be written or asked, and 500 for every other
-    status, also for one that this function does not know.
+    The codes follow ``_VERSION_STATUS``: 409 when the pack or an endpoint differs from
+    what the caller expects, 503 when the graph cannot be written or asked, and 500 for
+    every other status, also for one that this function does not know.
     """
-    graph = stores.get("graph") if isinstance(stores, dict) else None
+    stores = receipt.get("stores") or {}
+    graph = stores.get("graph")
+    if receipt.get("refused") == REFUSED_PACK_CHANGED:
+        return _refused_write(status.HTTP_409_CONFLICT, _PACK_CHANGED, stores)
     if isinstance(graph, str) and graph.startswith("no match"):
         code = status.HTTP_409_CONFLICT
-    elif isinstance(graph, str) and (graph == "unavailable" or graph.startswith("unavailable (")):
+    elif _is_unavailable(graph):
         code = status.HTTP_503_SERVICE_UNAVAILABLE
     else:
         code = status.HTTP_500_INTERNAL_SERVER_ERROR
-    return HTTPException(
-        status_code=code, detail={"error": GRAPH_WRITE_NOT_CONFIRMED, "stores": stores or {}}
+    return _refused_write(code, GRAPH_WRITE_NOT_CONFIRMED, stores)
+
+
+def _source_not_confirmed(receipt: dict[str, Any]) -> HTTPException:
+    """The failure response of ``/api/ingest`` when no store has the text (#948).
+
+    A store that is unavailable is the cause only when no store reports its own error.
+    """
+    stores = receipt.get("stores") or {}
+    refused = receipt.get("refused")
+    if refused == REFUSED_PACK_CHANGED:
+        return _refused_write(status.HTTP_409_CONFLICT, _PACK_CHANGED, stores)
+    failed = any(
+        isinstance(state, str) and state.startswith("error:") and state != "error: rolled back"
+        for state in stores.values()
     )
+    unavailable = any(_is_unavailable(stores.get(key)) for key in ("graph", "documents"))
+    if refused == REFUSED_GRAPH_UNAVAILABLE:
+        # The receipt has the text of the store exception. The response does not.
+        code = status.HTTP_503_SERVICE_UNAVAILABLE
+        stores = {**stores, "graph": "unavailable (the graph refuses all writes)"}
+    elif unavailable and not failed:
+        code = status.HTTP_503_SERVICE_UNAVAILABLE
+    else:
+        code = status.HTTP_500_INTERNAL_SERVER_ERROR
+    return _refused_write(code, _SOURCE_NOT_CONFIRMED, stores)
 
 
 def _write_raised(source: str, exc: Exception) -> HTTPException:
     """The same response for a write that raised instead of returning a receipt (#927).
 
-    The builder raises when the graph refuses all writes. The cause goes to the
-    operator log only.
+    The builder raises when the graph refuses all writes, and when the owner of a
+    stored row cannot be read (#952). A request without a pack_id also meets a changed
+    pack here, before the write starts. The cause goes to the operator log only.
     """
     safe_tool_error(source, exc)
+    if isinstance(exc, PackStateChangedError):
+        return _refused_write(status.HTTP_409_CONFLICT, _PACK_CHANGED, {})
+    if isinstance(exc, IdentityUnverifiableError):
+        # `identity_reject_message` writes this text. It has the id of the caller and a fixed phrase.
+        return _refused_write(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc), {})
     refused = isinstance(exc, (GraphSchemaMigrationRequired, GraphWriteUnavailable))
     name = type(exc).__name__
-    return _write_not_confirmed({"graph": f"unavailable ({name})" if refused else f"error: {name}"})
+    state = f"unavailable ({name})" if refused else f"error: {name}"
+    if source == "ingest":
+        return _source_not_confirmed({"stores": {"documents": state}})
+    return _write_not_confirmed({"stores": {"graph": state}})
 
 
 @app.post("/api/nodes")
@@ -1063,6 +1146,8 @@ def add_node(
             landed = not graph_write_failed(response.get("stores") or {})
             if landed:
                 _meter_call(ctx, auth, "/api/nodes")
+    except IdentityUnverifiableError as exc:
+        raise _write_raised("add_node", exc) from None
     except (ValueError, NodeIdentityConflict) as exc:
         # Grammar / required-field validation failure — a client error, not a 500.
         raise HTTPException(status_code=422, detail=client_error_text("add_node", exc)) from exc
@@ -1077,7 +1162,7 @@ def add_node(
         raise _write_raised("add_node", exc) from None
 
     if not landed:
-        raise _write_not_confirmed(response.get("stores"))
+        raise _write_not_confirmed(response)
     return response
 
 
@@ -1122,6 +1207,8 @@ def add_edge(
             landed = not graph_write_failed(response.get("stores") or {})
             if landed:
                 _meter_call(ctx, auth, "/api/edges")
+    except IdentityUnverifiableError as exc:
+        raise _write_raised("add_edge", exc) from None
     except (ValueError, NodeIdentityConflict, EdgeIdentityConflict) as exc:
         raise HTTPException(status_code=422, detail=client_error_text("add_edge", exc)) from exc
     except PackNotFoundError:
@@ -1132,7 +1219,7 @@ def add_edge(
         raise _write_raised("add_edge", exc) from None
 
     if not landed:
-        raise _write_not_confirmed(response.get("stores"))
+        raise _write_not_confirmed(response)
     return response
 
 
@@ -1235,10 +1322,13 @@ def list_nodes(
 
     ``degree_in_view`` counts a node's links **within the returned edge set**
     (``/api/edges``, capped at ``EDGE_VIZ_LIMIT``), not its degree in the whole
-    graph -- a hub node can score 458 here while holding 3302 edges overall.
+    graph -- a hub node can score far lower here than its edge count overall.
     That is deliberate: this payload drives a rendered subgraph, so sizing and
     "N links" labels should describe what is on screen. Callers needing true
     degree must count edges themselves.
+
+    ``truncated`` is present and true when the scope has more nodes than
+    ``NODE_VIZ_LIMIT`` (#995).
     """
     # export_nodes_scoped/export_edges_scoped are the #147 authorization-scoped
     # counterparts of export_nodes/export_edges (opencrab/stores/_graph_protocol.py)
@@ -1249,7 +1339,7 @@ def list_nodes(
         # #895: the scope read is a store read too, so its failure gets the
         # same safe 500 body as the graph reads below (as in list_edges).
         scope_list = sorted(read_scope(ctx.sql, auth.principal))
-        raw = ctx.graph.export_nodes_scoped(scope_list, limit=NODE_VIZ_LIMIT)
+        raw = ctx.graph.export_nodes_scoped(scope_list, limit=NODE_VIZ_LIMIT + 1) or []
 
         # Computed from the same edge set the graph view renders, so the two
         # endpoints stay consistent with each other.
@@ -1261,7 +1351,7 @@ def list_nodes(
                     degree_in_view[nid] = degree_in_view.get(nid, 0) + 1
 
         nodes = []
-        for item in (raw or []):
+        for item in raw[:NODE_VIZ_LIMIT]:
             props = item.get("props") or {}
             nid = _viz_node_id(props)
             if not nid:
@@ -1275,7 +1365,8 @@ def list_nodes(
                 "properties": visible,
                 "degree_in_view": degree_in_view.get(nid, 0),
             })
-        return {"nodes": nodes, "total": len(nodes)}
+        cut = {"truncated": True} if len(raw) > NODE_VIZ_LIMIT else {}
+        return {"nodes": nodes, "total": len(nodes), **cut}
     except Exception as exc:
         # #895: 응답에는 고정 문구와 형 이름만 싣는다(#168). 원인과 추적은 safe_tool_error가 운영 기록에 남긴다.
         raise HTTPException(status_code=500, detail=safe_tool_error("list_nodes", exc)) from None
@@ -1286,12 +1377,13 @@ def list_edges(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
-    """Return all edges for graph visualization."""
+    """Return at most ``EDGE_VIZ_LIMIT`` edges for graph visualization. ``truncated``
+    is present and true when the scope has more (#995)."""
     try:
         scope_list = sorted(read_scope(ctx.sql, auth.principal))
-        raw = ctx.graph.export_edges_scoped(scope_list, limit=EDGE_VIZ_LIMIT)
+        raw = ctx.graph.export_edges_scoped(scope_list, limit=EDGE_VIZ_LIMIT + 1) or []
         edges = []
-        for item in (raw or []):
+        for item in raw[:EDGE_VIZ_LIMIT]:
             src = item.get("source_props") or {}
             tgt = item.get("target_props") or {}
             from_id, to_id = _viz_node_id(src), _viz_node_id(tgt)
@@ -1304,7 +1396,8 @@ def list_edges(
                 "from_space": _viz_space(src),
                 "to_space": _viz_space(tgt),
             })
-        return {"edges": edges, "total": len(edges)}
+        cut = {"truncated": True} if len(raw) > EDGE_VIZ_LIMIT else {}
+        return {"edges": edges, "total": len(edges), **cut}
     except Exception as exc:
         # #895: list_nodes와 같은 응답 규칙이다.
         raise HTTPException(status_code=500, detail=safe_tool_error("list_edges", exc)) from None
@@ -1376,6 +1469,7 @@ def set_pack_visibility(
 # uses standalone, reused here rather than reimplemented.
 
 from opencrab.mcp.http_app import (  # noqa: E402
+    RunningRequests,
     install_mcp_no_store,
     install_mcp_origin_guard,
     mcp_router,
@@ -1390,6 +1484,8 @@ app.include_router(mcp_router())
 # wrap the guard's 403 responses too.
 install_mcp_origin_guard(app)
 install_mcp_no_store(app)
+# #933: outermost, so that it sees the whole request. It changes no response.
+app.add_middleware(RunningRequests)
 
 
 if __name__ == "__main__":
@@ -1400,4 +1496,7 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=int(os.getenv("PORT", "8001")),
         reload=False,
+        # #933: without a value uvicorn waits for running requests forever. This server
+        # mounts /mcp too, so it uses the setting of `opencrab serve --transport http`.
+        timeout_graceful_shutdown=get_settings().mcp_http_shutdown_timeout,
     )

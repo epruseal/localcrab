@@ -504,7 +504,14 @@ def ontology_query(
 @tool(
     "ontology_impact",
     {
-        "description": "Analyse the I1–I7 impact of a change to a node.",
+        "description": (
+            "Analyse the I1–I7 impact of a change to a node. affected_nodes lists at most 20 "
+            "neighbours; affected_nodes_truncated is true when more exist. affected_spaces and "
+            "the triggered impacts come from the first 50 neighbours, so a space can come from "
+            "a neighbour that is not listed; affected_spaces_truncated is true when more than "
+            "50 exist. graph_error means that the graph could not be read, so empty lists do "
+            "not mean that nothing is affected."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -561,7 +568,12 @@ def ontology_impact(
 @tool(
     "ontology_lever_simulate",
     {
-        "description": "Simulate downstream outcome changes from a lever movement.",
+        "description": (
+            "Simulate downstream outcome changes from a lever movement. Lists at most 20 outcome "
+            "relations and 10 concepts, ordered by relation and node id; "
+            "predicted_outcome_changes_truncated and affected_concepts_truncated are true when "
+            "more exist. graph_error means that the graph could not be read."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {

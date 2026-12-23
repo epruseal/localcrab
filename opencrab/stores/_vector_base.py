@@ -339,8 +339,14 @@ def embed_and_validate(
     dim: int,
     texts: list[str],
 ) -> list[list[float]]:
-    """Embed ``texts`` and raise RuntimeError if any vector's length != dim."""
+    """Embed ``texts``. Raise RuntimeError when the result does not fit them.
+
+    One vector of length ``dim`` for each text fits. The writers pair the texts with the
+    vectors, so a missing vector left out a row that the caller counted as saved (#948).
+    """
     vectors = embedding_function(list(texts))
+    if len(vectors) != len(texts):
+        raise RuntimeError(f"Embedding returned {len(vectors)} vectors for {len(texts)} texts.")
     for vec in vectors:
         if len(vec) != dim:
             raise RuntimeError(f"Embedding dim {len(vec)} != table dim {dim}.")

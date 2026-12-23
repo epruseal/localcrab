@@ -132,7 +132,7 @@ from opencrab.stores._graph_common import (
     _space_passes,
     _validate_search_fields,
     decode_properties,
-    pack_tag_value,
+    pack_tag_where,
 )
 from opencrab.stores._json import dump_props
 from opencrab.stores._sql_dialect import (
@@ -397,6 +397,22 @@ def validate_graph_sql(sql: str) -> None:
 # One confirmation query of ``find_neighbors`` reads at most this many edges.
 # Each one binds three variables, and old SQLite builds allow 999.
 _NEIGHBOR_CHUNK = 300
+
+# Scoped lists in key order on SQLite (#995, ``_scope_id_pages``). A scope of at
+# most _SMALL_SCOPE nodes is read from the pack index and sorted. For a larger
+# one, a walk of at most _WALK_ROWS rows in key order tries to fill the first page.
+_SMALL_SCOPE = 2000
+_WALK_ROWS = 10_000
+_LEAST_ID_PAGE = 100
+_MOST_ID_PAGE = 5000
+
+# SELECTs in one ``_relation_rows`` statement. SQLite allows 500 by default.
+_RELATION_BRANCHES = 100
+
+# The columns of ``_edge_entry``. The alias a is the source and b is the target.
+_EDGE_COLUMNS = (
+    "a.node_type, a.properties, b.node_type, b.properties, e.properties, e.relation, a.space_id, b.space_id"
+)
 
 
 class _EdgeGroup:
@@ -2035,7 +2051,7 @@ class _SqlGraphStoreBase(abc.ABC):
         """Compress the canonical receipt bytes for the ledger row.
 
         The receipt embeds the full mapping result, so its size scales with
-        the graph. A 918,518-mapping plan makes ~1.4 GB of canonical JSON,
+        the graph. A plan of ~900k mappings makes ~1.4 GB of canonical JSON,
         which passes SQLITE_MAX_LENGTH (a 1e9 compile-time hard cap that
         ``setlimit`` cannot raise) and fails the ledger INSERT after the
         cutover work is already done. The canonical JSON is repetitive, so
@@ -2045,7 +2061,7 @@ class _SqlGraphStoreBase(abc.ABC):
         return b"zlib\0" + zlib.compress(bytes(canonical), 6)
 
     # Upper bound for one decompressed ledger receipt. A receipt scales
-    # with the graph (a 918,518-mapping plan makes ~1.4 GB), so the bound
+    # with the graph (a plan of ~900k mappings makes ~1.4 GB), so the bound
     # must stay far above legitimate sizes while it stops a crafted
     # high-ratio stream from exhausting memory before validation runs.
     _LEDGER_RECEIPT_MAX_BYTES = 8 * 1024**3
@@ -3240,20 +3256,10 @@ class _SqlGraphStoreBase(abc.ABC):
         self._require_available()
         if not pack_id:
             return False
-        value = pack_tag_value(pack_id)
-        postgres = self._dialect.name == "postgres"
-        keys: list[Any] = [pack_id] if value is None or postgres else [pack_id, value]
 
         def probe(table: str) -> bool:
             def build(safe: bool) -> tuple[str, dict[str, Any]]:
-                where_sql, transform = self._scoped_node_where("properties", "pack_tags", safe=safe)
-                params: dict[str, Any] = {"pack_tags": transform(keys)}
-                if postgres and value is not None:
-                    # SQLite compares native values. ``->>`` gives text and
-                    # drops the type, so the value needs a jsonb comparison. It cannot
-                    # use the pack index, but few ids read as a value.
-                    where_sql = f"({where_sql} OR properties->'pack_id' = CAST(:pack_tag_value AS jsonb))"
-                    params["pack_tag_value"] = json.dumps(value)
+                where_sql, params = pack_tag_where(self._dialect, "properties", pack_id, safe=safe)
                 return f"SELECT 1 FROM {self._table(table)} WHERE {where_sql} LIMIT 1", params  # noqa: S608
 
             return self._fetch_one_json_safe(build) is not None
@@ -3282,6 +3288,28 @@ class _SqlGraphStoreBase(abc.ABC):
             yield
         finally:
             conn.execute("ROLLBACK")
+
+    def _node_keys_are_indexed(self) -> bool:
+        """Conditions 1, 3 and 4 of ``_pack_index_reads_exact``: a SQLite table with
+        one row per ``node_id`` and the canonical pack index."""
+        if self._dialect.name != "sqlite":
+            return False
+        table = self._table("graph_nodes")
+        rows = self._fetch_all(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = :name AND tbl_name = :tbl",
+            {"name": self._PACK_INDEX_NAME, "tbl": table},
+        )
+        expected = "".join(f"on{table}({self._dialect.json_get('properties', 'pack_id')})".lower().split())
+        if not rows or not "".join((rows[0][0] or "").lower().split()).endswith(expected):
+            return False
+        unique_node_id = self._fetch_one(
+            "SELECT 1 FROM pragma_index_list(:tbl) AS il "
+            "WHERE il.\"unique\" = 1 AND il.partial = 0 "
+            "AND (SELECT COUNT(*) FROM pragma_index_info(il.name)) = 1 "
+            "AND (SELECT ii.name FROM pragma_index_info(il.name) AS ii) = 'node_id'",
+            {"tbl": table},
+        )
+        return unique_node_id is not None
 
     def _pack_index_reads_exact(self) -> bool:
         """issue #821: True when a read of ``idx_nodes_pack`` alone gives the
@@ -3318,25 +3346,9 @@ class _SqlGraphStoreBase(abc.ABC):
         A malformed TEXT row still raises in ``json_extract``; the callers
         then rerun the guarded SQL once (issue #415).
         """
-        if self._dialect.name != "sqlite" or not sqlite_json5_valid_supported():
+        if not sqlite_json5_valid_supported() or not self._node_keys_are_indexed():
             return False
         table = self._table("graph_nodes")
-        rows = self._fetch_all(
-            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = :name AND tbl_name = :tbl",
-            {"name": self._PACK_INDEX_NAME, "tbl": table},
-        )
-        expected = "".join(f"on{table}({self._dialect.json_get('properties', 'pack_id')})".lower().split())
-        if not rows or not "".join((rows[0][0] or "").lower().split()).endswith(expected):
-            return False
-        unique_node_id = self._fetch_one(
-            "SELECT 1 FROM pragma_index_list(:tbl) AS il "
-            "WHERE il.\"unique\" = 1 AND il.partial = 0 "
-            "AND (SELECT COUNT(*) FROM pragma_index_info(il.name)) = 1 "
-            "AND (SELECT ii.name FROM pragma_index_info(il.name) AS ii) = 'node_id'",
-            {"tbl": table},
-        )
-        if unique_node_id is None:
-            return False
         all_text = getattr(self, "_graph_properties_all_text", None)
         if all_text is None:
             row = self._fetch_one(
@@ -3711,6 +3723,11 @@ class _SqlGraphStoreBase(abc.ABC):
         #809 10.1: revision nodes (``vrev:``) are not listed. The condition
         sits next to the scope condition, ahead of ``LIMIT``, and
         ``count_exported_nodes_scoped`` applies the same one.
+
+        #995: the rows come in ``node_id`` code point order, so ``limit`` cuts
+        the same rows on every backend. ``_nodes_by_id_pages`` gives that order
+        on a SQLite table with the current keys. Every other table runs one
+        ordered statement, which sorts the whole scope.
         """
         self._require_available()
         if not pack_ids or limit <= 0:
@@ -3730,13 +3747,17 @@ class _SqlGraphStoreBase(abc.ABC):
                 where_parts.append("space_id = :space")
                 params["space"] = space
             params["lim"] = limit
+            by_type = self._dialect.code_point_order("node_type")
             sql = (
                 f"SELECT node_type, space_id, properties FROM {table} "
-                f"WHERE {' AND '.join(where_parts)} LIMIT :lim"
+                f"WHERE {' AND '.join(where_parts)}"
+                f" ORDER BY {self._dialect.code_point_order('node_id')}, {by_type} LIMIT :lim"
             )
             return sql, params
 
-        rows = self._fetch_all_json_safe(build)
+        rows = self._in_one_snapshot(lambda: self._nodes_by_id_pages(packs_sorted, limit, space))
+        if rows is None:
+            rows = self._fetch_all_json_safe(build)
         results = []
         for node_type, space_id, properties in rows:
             props_raw, corrupted = decode_properties(properties)
@@ -3749,6 +3770,93 @@ class _SqlGraphStoreBase(abc.ABC):
                 entry["property_decode_error"] = True
             results.append(entry)
         return results
+
+    def _in_one_snapshot(self, read: Callable[[], list[Any]]) -> list[Any] | None:
+        """Run ``read``, which uses ``_scope_id_pages``, in one read snapshot. None
+        means that this table does not have the keys and the index for it."""
+        if self._dialect.name != "sqlite":
+            return None
+        with self._sqlite_read_snapshot():
+            return read() if self._node_keys_are_indexed() else None
+
+    def _scope_id_pages(
+        self, packs: list[str], limit: int, space: str | None = None, *, include_revisions: bool = False
+    ) -> Iterator[list[str]]:
+        """Yield the node ids of the scope in key order, one page at a time (#995).
+
+        ``ORDER BY node_id`` on the scoped query would read and sort every node of
+        the scope, and no index holds both the pack and the id. So a small scope is
+        read from the pack index and sorted here. For a large one, a short walk in
+        key order fills the first page when the scope is a good part of the table.
+        The rest comes from two indexes: the walk of the key index keeps the rowids
+        that the pack index gives. That reads no row and parses no JSON, so its cost
+        follows the size of the table and not the place of the pack in it.
+
+        The ids are candidates. The caller must apply the full scope condition when
+        it reads the rows. ``_node_keys_are_indexed`` must be true, and then every
+        ``properties`` value parses, because the index holds its ``pack_id``."""
+        table = self._table("graph_nodes")
+        size = min(max(limit, _LEAST_ID_PAGE), _MOST_ID_PAGE)
+        pack_id = self._dialect.json_get("properties", "pack_id")
+        in_pack, transform = self._dialect.in_string_array(pack_id, ":packs")
+        params: dict[str, Any] = {"packs": transform(packs)}
+        common = "" if include_revisions else f" AND {not_content_sql('node_id')}"
+        in_space = ""
+        if space:
+            # COALESCE keeps idx_nodes_space out, or the plan could start there.
+            in_space = " AND COALESCE(space_id, '') = :space"
+            params["space"] = space
+
+        counted = self._fetch_one(
+            f"SELECT COUNT(*) FROM (SELECT 1 FROM {table} WHERE {in_pack} LIMIT :most)",
+            {"packs": params["packs"], "most": _SMALL_SCOPE + 1},
+        )
+        if counted[0] <= _SMALL_SCOPE:
+            ids = sorted(row[0] for row in self._fetch_all(
+                f"SELECT node_id FROM {table} WHERE {in_pack}{common}{in_space}", params
+            ))
+        else:
+            last = self._fetch_one(
+                f"SELECT node_id FROM {table} ORDER BY node_id LIMIT 1 OFFSET :skip",
+                {"skip": min(10 * size, _WALK_ROWS) - 1},
+            )
+            # COALESCE keeps the pack index out, so the walk follows the key index.
+            walked, _ = self._dialect.in_string_array(f"COALESCE({pack_id}, '')", ":packs")
+            bound = " AND node_id <= :after" if last else ""
+            page = [row[0] for row in self._fetch_all(
+                f"SELECT node_id FROM {table} WHERE {walked}{common}{in_space}{bound} ORDER BY node_id LIMIT :size",
+                {**params, "size": size, **({"after": last[0]} if last else {})},
+            )]
+            if page:
+                yield page
+            if last is None and len(page) < size:
+                return
+            params["after"] = page[-1] if len(page) == size else last[0]
+            if space:
+                in_space = f" AND +rowid IN (SELECT rowid FROM {table} WHERE space_id = :space)"
+            ids = [row[0] for row in self._fetch_all(
+                f"SELECT node_id FROM {table} WHERE node_id > :after{common}"
+                f" AND +rowid IN (SELECT rowid FROM {table} WHERE {in_pack}){in_space} ORDER BY node_id",
+                params,
+            )]
+        for start in range(0, len(ids), size):
+            yield ids[start:start + size]
+
+    def _nodes_by_id_pages(self, packs: list[str], limit: int, space: str | None) -> list[Any]:
+        """The rows of ``export_nodes_scoped`` from ``_scope_id_pages``."""
+        where, transform = self._scoped_node_where("properties", "packs")
+        wanted, bind = self._dialect.in_string_array("node_id", ":ids")
+        rows: list[Any] = []
+        for page in self._scope_id_pages(packs, limit, space):
+            found = self._fetch_all(
+                f"SELECT node_id, node_type, space_id, properties FROM {self._table('graph_nodes')}"
+                f" WHERE {wanted} AND {where}",
+                {"ids": bind(page), "packs": transform(packs)},
+            )
+            rows += [row[1:] for row in sorted(found, key=lambda row: row[0])]
+            if len(rows) >= limit:
+                break
+        return rows[:limit]
 
     def count_exported_nodes_scoped(
         self, pack_ids: list[str], space: str | None = None, *, include_revisions: bool = False
@@ -3870,7 +3978,10 @@ class _SqlGraphStoreBase(abc.ABC):
         not listed, ahead of ``LIMIT``. ``count_exported_edges_scoped``
         applies the same condition. ``include_revisions=True`` lists those
         edges too, for the fork of a versioned pack (#844), which copies the
-        revision edges itself and remaps the other ones."""
+        revision edges itself and remaps the other ones.
+
+        #995: the rows come in edge key order (from, relation, to) by code
+        point, in the same two ways as ``export_nodes_scoped``."""
         self._require_available()
         if not pack_ids or limit <= 0:
             return []
@@ -3883,47 +3994,92 @@ class _SqlGraphStoreBase(abc.ABC):
         )
 
         def build(safe: bool) -> tuple[str, dict[str, Any]]:
-            a_where, transform = self._scoped_node_where("a.properties", "sc_packs", safe=safe)
-            b_where, _ = self._scoped_node_where("b.properties", "sc_packs", safe=safe)
-            edge_truthy = self._dialect.json_truthy_text("e.properties", "pack_id")
-            edge_getter = self._dialect.json_get_safe if safe else self._dialect.json_get
-            e_membership, _ = self._dialect.in_string_array(
-                edge_getter("e.properties", "pack_id"), ":sc_packs"
-            )
-            edge_cond = (
-                f"({edge_truthy} IS NULL OR ({e_membership} AND {edge_truthy} IS NOT NULL))"
-            )
+            where, transform = self._scoped_edge_where("sc_packs", safe=safe)
+            order = ", ".join(map(
+                self._dialect.code_point_order, ("e.from_id", "e.relation", "e.to_id", "e.from_type", "e.to_type")
+            ))
             sql = f"""
-                SELECT
-                    a.node_type AS from_type, a.properties AS source_props,
-                    b.node_type AS to_type,   b.properties AS target_props,
-                    e.properties AS rel_props, e.relation,
-                    a.space_id AS from_space_id, b.space_id AS to_space_id
+                SELECT {_EDGE_COLUMNS}
                 FROM {edges} e
                 JOIN {nodes} a ON e.from_type=a.node_type AND e.from_id=a.node_id
                 JOIN {nodes} b ON e.to_type=b.node_type   AND e.to_id=b.node_id
-                WHERE {a_where} AND {b_where} AND {edge_cond}
+                WHERE {where}
                   {revision_filter}
+                ORDER BY {order}
                 LIMIT :lim
             """
             params = {"sc_packs": transform(packs_sorted), "lim": limit}
             return sql, params
 
-        rows = self._fetch_all_json_safe(build)
-        results = []
-        for r in rows:
-            source_props, source_corrupted = decode_properties(r[1])
-            target_props, target_corrupted = decode_properties(r[3])
-            rel_props, rel_corrupted = decode_properties(r[4])
-            entry = {
-                "source_props": _merge_space(source_props, r[6]), "source_labels": [r[0]],
-                "target_props": _merge_space(target_props, r[7]), "target_labels": [r[2]],
-                "rel_props": rel_props, "relation": r[5],
-            }
-            if source_corrupted or target_corrupted or rel_corrupted:
-                entry["property_decode_error"] = True
-            results.append(entry)
-        return results
+        rows = self._in_one_snapshot(lambda: self._edges_by_id_pages(packs_sorted, limit, include_revisions))
+        if rows is None:
+            rows = self._fetch_all_json_safe(build)
+        return [self._edge_entry(row) for row in rows]
+
+    def _scoped_edge_where(
+        self, bind_name: str, *, safe: bool = False, safe_edge: bool = False
+    ) -> tuple[str, Callable[[list[str]], Any]]:
+        """The scope condition of one edge row: both endpoints (aliases a and b) are
+        in scope, and the edge's own pack_id is absent or in scope. ``safe`` and the
+        return value are as in ``_scoped_node_where``. ``safe_edge`` guards only the
+        edge, whose ``properties`` no required index covers."""
+        a_where, transform = self._scoped_node_where("a.properties", bind_name, safe=safe)
+        b_where, _ = self._scoped_node_where("b.properties", bind_name, safe=safe)
+        return f"{a_where} AND {b_where} AND {self._edge_pack_where(bind_name, safe=safe or safe_edge)}", transform
+
+    def _edge_pack_where(self, bind_name: str, *, safe: bool) -> str:
+        truthy = self._dialect.json_truthy_text("e.properties", "pack_id")
+        getter = self._dialect.json_get_safe if safe else self._dialect.json_get
+        member, _ = self._dialect.in_string_array(getter("e.properties", "pack_id"), f":{bind_name}")
+        return f"({truthy} IS NULL OR ({member} AND {truthy} IS NOT NULL))"
+
+    @staticmethod
+    def _edge_entry(row: Any) -> dict[str, Any]:
+        """One row of ``_EDGE_COLUMNS`` in the export shape."""
+        source_props, source_corrupted = decode_properties(row[1])
+        target_props, target_corrupted = decode_properties(row[3])
+        rel_props, rel_corrupted = decode_properties(row[4])
+        entry = {
+            "source_props": _merge_space(source_props, row[6]), "source_labels": [row[0]],
+            "target_props": _merge_space(target_props, row[7]), "target_labels": [row[2]],
+            "rel_props": rel_props, "relation": row[5],
+        }
+        if source_corrupted or target_corrupted or rel_corrupted:
+            entry["property_decode_error"] = True
+        return entry
+
+    def _edges_by_id_pages(self, packs: list[str], limit: int, include_revisions: bool) -> list[Any]:
+        """The rows of ``export_edges_scoped`` from ``_scope_id_pages``.
+
+        An edge sorts by its source first. So the edge keys of one page of sources
+        are read and sorted, and then the endpoints and the properties are read for
+        about as many edges as the limit still needs."""
+        nodes, edges = self._table("graph_nodes"), self._table("graph_edges")
+        where, transform = self._scoped_edge_where("packs", safe_edge=True)
+        from_page, bind = self._dialect.in_string_array("from_id", ":ids")
+        to_kept = "" if include_revisions else f" AND {not_content_sql('to_id')}"
+        rows: list[Any] = []
+        for page in self._scope_id_pages(packs, limit, include_revisions=include_revisions):
+            keys = sorted(map(tuple, self._fetch_all(
+                f"SELECT from_id, relation, to_id FROM {edges} WHERE {from_page}{to_kept}", {"ids": bind(page)}
+            )))
+            start = 0
+            while start < len(keys):
+                batch = keys[start:start + min(max(limit - len(rows), 50), _NEIGHBOR_CHUNK)]
+                start += len(batch)
+                values = ", ".join(f"(:f{i}, :r{i}, :t{i})" for i in range(len(batch)))
+                params = {f"{name}{i}": part for i, key in enumerate(batch) for name, part in zip("frt", key, strict=True)}
+                found = self._fetch_all(
+                    f"SELECT {_EDGE_COLUMNS}, e.from_id, e.to_id FROM {edges} e"
+                    f" JOIN {nodes} a ON e.from_type=a.node_type AND e.from_id=a.node_id"
+                    f" JOIN {nodes} b ON e.to_type=b.node_type AND e.to_id=b.node_id"
+                    f" WHERE (e.from_id, e.relation, e.to_id) IN (VALUES {values}) AND {where}",
+                    {**params, "packs": transform(packs)},
+                )
+                rows += sorted(found, key=lambda row: (row[8], row[5], row[9]))
+                if len(rows) >= limit:
+                    return rows[:limit]
+        return rows
 
     def count_exported_edges_scoped(self, pack_ids: list[str], *, include_revisions: bool = False) -> int:
         """Exact ``COUNT(*)`` counterpart to ``export_edges_scoped``, same
@@ -3948,22 +4104,13 @@ class _SqlGraphStoreBase(abc.ABC):
         )
 
         def build(safe: bool) -> tuple[str, dict[str, Any]]:
-            a_where, transform = self._scoped_node_where("a.properties", "sc_packs", safe=safe)
-            b_where, _ = self._scoped_node_where("b.properties", "sc_packs", safe=safe)
-            edge_truthy = self._dialect.json_truthy_text("e.properties", "pack_id")
-            edge_getter = self._dialect.json_get_safe if safe else self._dialect.json_get
-            e_membership, _ = self._dialect.in_string_array(
-                edge_getter("e.properties", "pack_id"), ":sc_packs"
-            )
-            edge_cond = (
-                f"({edge_truthy} IS NULL OR ({e_membership} AND {edge_truthy} IS NOT NULL))"
-            )
+            where, transform = self._scoped_edge_where("sc_packs", safe=safe)
             sql = f"""
                 SELECT COUNT(*)
                 FROM {edges} e
                 JOIN {nodes} a ON e.from_type=a.node_type AND e.from_id=a.node_id
                 JOIN {nodes} b ON e.to_type=b.node_type   AND e.to_id=b.node_id
-                WHERE {a_where} AND {b_where} AND {edge_cond}
+                WHERE {where}
                   {revision_cond}
             """  # noqa: S608
             params = {"sc_packs": transform(packs_sorted)}
@@ -4045,104 +4192,13 @@ class _SqlGraphStoreBase(abc.ABC):
 
         #809 10.1: a revision node (``vrev:``) is neither an anchor nor a
         result. The other-endpoint condition runs ahead of ``LIMIT``.
+
+        #995: the order is that of ``_find_by_relations``.
         """
         self._require_available()
         if not relations or not pack_ids or limit <= 0 or is_content_id(node_id):
             return []
-        edges = self._table("graph_edges")
-        nodes = self._table("graph_nodes")
-        placeholders, rel_params = self._in_placeholders(relations, "rel")
-        packs_sorted = sorted(set(pack_ids))
-        results: list[dict[str, Any]] = []
-
-        def leg(anchor_col: str, anchor_type: str, other_col: str, other_type: str, lim: int):
-            def build(safe: bool) -> tuple[str, dict[str, Any]]:
-                anchor_where, transform = self._scoped_node_where(
-                    "anchor.properties", "sc_packs", safe=safe
-                )
-                other_where, _ = self._scoped_node_where(
-                    "other.properties", "sc_packs", safe=safe
-                )
-                edge_truthy = self._dialect.json_truthy_text("e.properties", "pack_id")
-                edge_getter = self._dialect.json_get_safe if safe else self._dialect.json_get
-                edge_membership, _ = self._dialect.in_string_array(
-                    edge_getter("e.properties", "pack_id"), ":sc_packs"
-                )
-                edge_cond = (
-                    f"({edge_truthy} IS NULL OR ({edge_membership} AND {edge_truthy} IS NOT NULL))"
-                )
-                sql = (
-                    f"SELECT other.node_type, other.node_id, e.relation, e.properties AS edge_props,"
-                    f" anchor.properties AS anchor_props FROM {edges} e"
-                    f" JOIN {nodes} anchor ON anchor.node_type=e.{anchor_type} AND anchor.node_id=e.{anchor_col}"
-                    f" JOIN {nodes} other ON other.node_type=e.{other_type} AND other.node_id=e.{other_col}"
-                    f" WHERE e.{anchor_col}=:nid AND e.relation IN ({placeholders})"
-                    f" AND {not_content_sql('e.' + other_col)}"
-                    f" AND {anchor_where} AND {other_where} AND {edge_cond} LIMIT :lim"
-                )
-                params = {
-                    "nid": node_id,
-                    "lim": lim,
-                    "sc_packs": transform(packs_sorted),
-                    **rel_params,
-                }
-                return sql, params
-
-            for other_ntype, other_nid, relation, edge_props_raw, anchor_props_raw in self._fetch_all_json_safe(build):
-                # #402 (round 6): the edge's own properties must be decode-
-                # checked here too: find_neighbors always excludes a
-                # corrupted edge. Without this, a corrupted edge row
-                # still passed the anchor/other/pack-membership SQL filter
-                # above and was returned as an ordinary relationship,
-                # because only the far-side NODE was ever decode-checked
-                # (via get_node below) -- never the edge itself.
-                _edge_props, edge_corrupted = decode_properties(edge_props_raw)
-                if edge_corrupted:
-                    logger.warning(
-                        "skipping corrupted graph edge during find_by_relations_scoped: node_id=%s relation=%s other_id=%s",
-                        node_id, relation, other_nid,
-                    )
-                    continue
-                # #402 (round 7): the ANCHOR's own properties were never
-                # decode-checked either -- only the edge (above) and the
-                # far-side node (via get_node below). anchor_where only
-                # validates the pack_id *value* via json_get, which a
-                # duplicate-key JSON object still passes; decode_properties
-                # checks that the JSON is a well-formed object at all. The
-                # `anchor` JOIN alias is already type-precise (anchor.
-                # node_type=e.{anchor_type}), so this checks exactly the row
-                # this edge actually references -- reusing the type-agnostic
-                # _fetch_node_props_by_id() here would risk picking an
-                # unrelated same-id node under the legacy composite-key
-                # schema (node_type, node_id).
-                _anchor_props, anchor_corrupted = decode_properties(anchor_props_raw)
-                if anchor_corrupted:
-                    logger.warning(
-                        "skipping corrupted graph anchor during find_by_relations_scoped: node_id=%s relation=%s other_id=%s",
-                        node_id, relation, other_nid,
-                    )
-                    continue
-                try:
-                    props = self.get_node(other_ntype, other_nid)
-                except GraphPropertyCorruptionError:
-                    continue  # pre-existing falsy-skip behavior preserved (#402)
-                if props:
-                    results.append(
-                        {
-                            "properties": props,
-                            "labels": [other_ntype],
-                            "node_type": other_ntype,
-                            "relation_type": relation,
-                        }
-                    )
-
-        if direction in ("out", "both"):
-            leg("from_id", "from_type", "to_id", "to_type", limit)
-        if direction in ("in", "both"):
-            remaining = limit - len(results)
-            if remaining > 0:
-                leg("to_id", "to_type", "from_id", "from_type", remaining)
-        return results
+        return self._find_by_relations(node_id, relations, direction, limit, sorted(set(pack_ids)))
 
     def find_by_relations(
         self,
@@ -4152,112 +4208,105 @@ class _SqlGraphStoreBase(abc.ABC):
         limit: int = 20,
     ) -> list[dict[str, Any]]:
         """Unscoped relation lookup. #809 10.1: a revision node (``vrev:``)
-        is neither an anchor nor a result, same as the scoped form."""
+        is neither an anchor nor a result, same as the scoped form. The order
+        is the same too (#995)."""
         self._require_available()
         if not relations or limit <= 0 or is_content_id(node_id):
             return []
-        table = self._table("graph_edges")
-        nodes = self._table("graph_nodes")
-        placeholders, rel_params = self._in_placeholders(relations, "rel")
+        return self._find_by_relations(node_id, relations, direction, limit, None)
+
+    def _find_by_relations(
+        self, node_id: str, relations: list[str], direction: str, limit: int, packs: list[str] | None
+    ) -> list[dict[str, Any]]:
+        """The edges of ``node_id`` in the order: outgoing edges first, then relation,
+        then the id of the other node, by code point (#995). ``packs=None`` applies
+        no scope. More than ``_RELATION_BRANCHES`` relations take more than one statement."""
+        ends = [("from", "to")] * (direction in ("out", "both")) + [("to", "from")] * (direction in ("in", "both"))
+        branches = [(own, other, relation) for own, other in ends for relation in sorted(set(relations))]
         results: list[dict[str, Any]] = []
-
-        if direction in ("out", "both"):
-            sql = (
-                f"SELECT e.to_type, e.to_id, e.relation, e.properties AS edge_props,"
-                f" anchor.properties AS anchor_props FROM {table} e"
-                f" LEFT JOIN {nodes} anchor ON anchor.node_type=e.from_type AND anchor.node_id=e.from_id"
-                f" WHERE e.from_id=:nid AND e.relation IN ({placeholders})"
-                f" AND {not_content_sql('e.to_id')} LIMIT :lim"
-            )
-            rows = self._fetch_all(sql, {"nid": node_id, "lim": limit, **rel_params})
-            for to_type, to_id, relation, edge_props_raw, anchor_props_raw in rows:
-                # #402 (round 6): decode-check the edge itself, matching
-                # find_neighbors' contract. find_by_relations (unscoped) has no
-                # edge-property SQL condition at all, and previously never
-                # fetched or checked the edge's properties column -- a
-                # corrupted edge row was returned as an ordinary
-                # relationship as long as the far-side node decoded fine.
-                _edge_props, edge_corrupted = decode_properties(edge_props_raw)
-                if edge_corrupted:
-                    logger.warning(
-                        "skipping corrupted graph edge during find_by_relations (out): node_id=%s relation=%s other_id=%s",
-                        node_id, relation, to_id,
-                    )
-                    continue
-                # #402 (round 7): the ANCHOR itself was never decode-checked
-                # either. This method never constrains the anchor's own
-                # node_type in SQL (unlike find_by_relations_scoped), so the
-                # LEFT JOIN above resolves the anchor by the exact (type, id)
-                # this specific edge row recorded -- correct even under the
-                # legacy composite-key schema where the same node_id can be
-                # shared by nodes of different types. LEFT (not INNER) JOIN
-                # preserves the pre-existing behavior for an edge whose
-                # anchor node row does not exist at all (decode_properties
-                # (None) == ({}, False), so a missing anchor row is not
-                # treated as corrupted -- only an existing-but-malformed one
-                # is).
-                _anchor_props, anchor_corrupted = decode_properties(anchor_props_raw)
-                if anchor_corrupted:
-                    logger.warning(
-                        "skipping corrupted graph anchor during find_by_relations (out): node_id=%s relation=%s other_id=%s",
-                        node_id, relation, to_id,
-                    )
-                    continue
-                try:
-                    props = self.get_node(to_type, to_id)
-                except GraphPropertyCorruptionError:
-                    continue  # pre-existing falsy-skip behavior preserved (#402)
-                if props:
-                    results.append({
-                        "properties": props,
-                        "labels": [to_type],
-                        "node_type": to_type,
-                        "relation_type": relation,
-                    })
-
-        if direction in ("in", "both"):
-            remaining = limit - len(results)
-            if remaining > 0:
-                sql = (
-                    f"SELECT e.from_type, e.from_id, e.relation, e.properties AS edge_props,"
-                    f" anchor.properties AS anchor_props FROM {table} e"
-                    f" LEFT JOIN {nodes} anchor ON anchor.node_type=e.to_type AND anchor.node_id=e.to_id"
-                    f" WHERE e.to_id=:nid AND e.relation IN ({placeholders})"
-                    f" AND {not_content_sql('e.from_id')} LIMIT :lim"
-                )
-                rows = self._fetch_all(sql, {"nid": node_id, "lim": remaining, **rel_params})
-                for from_type, from_id, relation, edge_props_raw, anchor_props_raw in rows:
-                    # #402 (round 6): same edge decode-check as the "out"
-                    # leg above, see its comment.
-                    _edge_props, edge_corrupted = decode_properties(edge_props_raw)
-                    if edge_corrupted:
-                        logger.warning(
-                            "skipping corrupted graph edge during find_by_relations (in): node_id=%s relation=%s other_id=%s",
-                            node_id, relation, from_id,
-                        )
-                        continue
-                    # #402 (round 7): same anchor decode-check as the "out"
-                    # leg above, see its comment.
-                    _anchor_props, anchor_corrupted = decode_properties(anchor_props_raw)
-                    if anchor_corrupted:
-                        logger.warning(
-                            "skipping corrupted graph anchor during find_by_relations (in): node_id=%s relation=%s other_id=%s",
-                            node_id, relation, from_id,
-                        )
-                        continue
-                    try:
-                        props = self.get_node(from_type, from_id)
-                    except GraphPropertyCorruptionError:
-                        continue  # pre-existing falsy-skip behavior preserved (#402)
-                    if props:
-                        results.append({
-                            "properties": props,
-                            "labels": [from_type],
-                            "node_type": from_type,
-                            "relation_type": relation,
-                        })
-
+        for start in range(0, len(branches), _RELATION_BRANCHES):
+            part = branches[start:start + _RELATION_BRANCHES]
+            results += self._relation_rows(node_id, part, limit - len(results), packs)
+            if len(results) >= limit:
+                break
         return results
+
+    def _relation_rows(
+        self, node_id: str, branches: list[tuple[str, str, str]], limit: int, packs: list[str] | None
+    ) -> list[dict[str, Any]]:
+        """The rows of ``_find_by_relations`` for some branches: (own side, other side,
+        relation).
+
+        One statement reads them, with one SELECT for each branch. A branch stops
+        at ``limit``. On SQLite the key index already gives the order of an outgoing
+        branch, so a hub is not read whole. The other node's properties come from
+        the same row that passed the scope condition.
+
+        The far node, the edge and the anchor are each skipped when their stored
+        properties do not decode (#402). The JOIN matches the anchor by type as well,
+        so it is the row that the edge names, also in a table with the old composite
+        key. A skipped row does not use up a place: when rows are missing before the end
+        of a cut branch, the read runs again with a higher limit. So a caller that asks for
+        one row more than it shows learns whether more exist."""
+        nodes, edges = self._table("graph_nodes"), self._table("graph_edges")
+        # An unscoped edge whose anchor row is missing still counts.
+        anchor_join = "LEFT JOIN" if packs is None else "JOIN"
+
+        def build(safe: bool) -> tuple[str, dict[str, Any]]:
+            params: dict[str, Any] = {"nid": node_id, "lim": most}
+            scope = ""
+            if packs is not None:
+                anchor_where, transform = self._scoped_node_where("anchor.properties", "sc_packs", safe=safe)
+                other_where, _ = self._scoped_node_where("other.properties", "sc_packs", safe=safe)
+                scope = f" AND {anchor_where} AND {other_where} AND {self._edge_pack_where('sc_packs', safe=safe)}"
+                params["sc_packs"] = transform(packs)
+            parts = []
+            for i, (own, other, relation) in enumerate(branches):
+                params[f"rel{i}"] = relation
+                order = ", ".join(map(
+                    self._dialect.code_point_order, (f"e.{other}_id", f"e.{other}_type", f"e.{own}_type")
+                ))
+                parts.append(
+                    f"SELECT * FROM (SELECT {i} AS branch, e.{other}_id AS other_id, e.{other}_type AS other_type,"
+                    f" e.{own}_type AS own_type, other.space_id AS other_space, other.properties AS other_props,"
+                    f" e.properties AS edge_props, anchor.properties AS anchor_props FROM {edges} e"
+                    f" {anchor_join} {nodes} anchor ON anchor.node_type=e.{own}_type AND anchor.node_id=e.{own}_id"
+                    f" JOIN {nodes} other ON other.node_type=e.{other}_type AND other.node_id=e.{other}_id"
+                    f" WHERE e.{own}_id=:nid AND e.relation=:rel{i} AND {not_content_sql(f'e.{other}_id')}{scope}"
+                    f" ORDER BY {order} LIMIT :lim) AS branch{i}"
+                )
+            return " UNION ALL ".join(parts), params
+
+        most = limit
+        while True:
+            rows = sorted(self._fetch_all_json_safe(build), key=lambda row: tuple(row[:4]))
+            taken = [0] * len(branches)
+            for row in rows:
+                taken[row[0]] += 1
+            # The rest of a cut branch comes before the rows of the later branches.
+            cut = next((i for i, count in enumerate(taken) if count == most), None)
+            if cut is not None:
+                rows = [row for row in rows if row[0] <= cut]
+            results: list[dict[str, Any]] = []
+            for branch, other_id, other_type, _own_type, space_id, other_raw, edge_raw, anchor_raw in rows:
+                props, other_corrupted = decode_properties(other_raw)
+                props = {} if other_corrupted else _merge_space(props, space_id)
+                corrupted = [
+                    part for part, raw in (("edge", edge_raw), ("anchor", anchor_raw)) if decode_properties(raw)[1]
+                ]
+                relation = branches[branch][2]
+                if corrupted:
+                    logger.warning(
+                        "skipping corrupted graph %s during find_by_relations: node_id=%s relation=%s other_id=%s",
+                        corrupted[0], node_id, relation, other_id,
+                    )
+                elif props:
+                    results.append({
+                        "properties": props, "labels": [other_type], "node_type": other_type, "relation_type": relation,
+                    })
+            if len(results) >= limit or cut is None:
+                return results[:limit]
+            most *= 4
 
     def get_node_by_id(self, node_id: str) -> dict[str, Any] | None:
         self._require_available()
@@ -4398,7 +4447,7 @@ class _SqlGraphStoreBase(abc.ABC):
         filters after" class ``_export_nodes_where`` fixed for #54:
         ``HybridQuery.keyword_search`` used to fetch only the first
         50,000 rows via ``export_nodes`` and search only those in Python,
-        silently missing ~80% of a 252k-row corpus with no error). Unlike
+        silently missing the rest of a larger corpus with no error). Unlike
         ``export_nodes``, this ``LIMIT`` is the caller's actual desired
         result count, not an internal cap -- applying it here is correct
         once the keyword/space predicate is already in the WHERE clause,

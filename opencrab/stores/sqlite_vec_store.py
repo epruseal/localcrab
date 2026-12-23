@@ -51,7 +51,7 @@ BINARY 2-STAGE ANN (VECTOR_ANN=binary, docs/vector-backends.md section 4.1):
     ``max(C, 4096)`` of them when that many exist (#705, ``_scoped_candidates``).
     A filter without a pushable pack clause stays on the exact path.
 
-    WHY IN-PROCESS (measured on 0.1.9, 179,784×1024d):
+    WHY IN-PROCESS (measured on 0.1.9, 179k×1024d):
     vec0's own KNN/point machinery cannot meet the ≤100ms gate — its bit-KNN
     MATCH scan costs ~336ms (per-row vtab overhead, not popcount), and ANY
     per-row point access costs ~0.76ms (each read materialises a 4MB vector
@@ -90,6 +90,7 @@ BINARY 2-STAGE ANN (VECTOR_ANN=binary, docs/vector-backends.md section 4.1):
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import logging
@@ -102,6 +103,7 @@ import struct
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
@@ -162,11 +164,15 @@ class VectorTableMismatchError(RuntimeError):
         )
 
 
+# SQLite keeps the declaration as it was written, so the module name can have quotes.
+_VEC0_USING = r"""\bUSING\s*["'`\[]?vec0["'`\]]?\s*\("""
+
+
 def _is_vec0(sql: str | None) -> bool:
     """sqlite_master의 sql 문장이 vec0 가상 표 정의인지 판정한다. sql이 없는 행(자동 인덱스 등)은 아니다."""
     if not sql:
         return False
-    pattern = r"^\s*CREATE\s+VIRTUAL\s+TABLE\b.*?\bUSING\s+vec0\s*\("
+    pattern = r"^\s*CREATE\s+VIRTUAL\s+TABLE\b.*?" + _VEC0_USING
     return re.match(pattern, sql, re.IGNORECASE | re.DOTALL) is not None
 
 
@@ -250,6 +256,10 @@ _ANN_SERIALS = itertools.count(1)
 # bounds the memory of one block read; the walk itself stops at the candidate budget.
 _ANN_BLOCK_MAX = 65536
 
+
+# Candidate rows scored in one step of the int8 rerank (#740). The step bounds the float arrays:
+# about 13 MB at 1024 dimensions. The scores and the selection keep a few bytes per candidate.
+_ANN_RERANK_ROWS = 1024
 
 # Rows copied in one step when live rows move to a new buffer (#956).
 _ANN_COPY_ROWS = 8192
@@ -569,10 +579,7 @@ class SqliteVecStore(_SqliteConnMixin):
     # ------------------------------------------------------------------
 
     def _embed(self, texts: list[str]) -> list[list[float]]:
-        vectors = embed_and_validate(self._ef, self._dim, texts)
-        if len(vectors) != len(texts):
-            raise RuntimeError("embedding count does not match text count")
-        return vectors
+        return embed_and_validate(self._ef, self._dim, texts)
 
     def _serialize(self, vec: list[float]) -> Any:
         import sqlite_vec
@@ -817,17 +824,20 @@ class SqliteVecStore(_SqliteConnMixin):
         ).fetchall()
         return {row["node_id"]: row["pack_id"] for row in rows}
 
-    def delete(self, ids: list[str]) -> None:
+    def delete(self, ids: list[str]) -> int | None:
+        """``ids``의 벡터를 지우고 실제로 지운 행 수를 낸다. 드라이버가 세지 않았으면 ``None``이다."""
         self._require_available()
         if not ids:
-            return
+            return 0
+        counts = []
         with self._tx() as conn:
             self._require_version_free(conn, ids, inserting=False)
             if self._shared is not None and self._shared.in_unit_of_work:
                 self._require_pack_owners(list(self._slot_owners(conn, ids).values()))
             for _id in ids:
-                conn.execute(f"DELETE FROM {self._table} WHERE node_id = ?", (_id,))
+                counts.append(conn.execute(f"DELETE FROM {self._table} WHERE node_id = ?", (_id,)).rowcount)
         self._invalidate_ann_after_write()  # in-process write: invalidate ANN cache
+        return None if min(counts) < 0 else sum(counts)
 
     def reset_collection(self) -> None:
         """Empty the collection (destructive). Uses DELETE (not DROP+CREATE) so
@@ -850,6 +860,49 @@ class SqliteVecStore(_SqliteConnMixin):
             conn.execute(f"DELETE FROM {self._table}")
         self._invalidate_ann_after_write()  # in-process write: invalidate ANN cache
         logger.info("SqliteVecStore: table '%s' reset.", self._table)
+
+    def has_pack_rows(self, pack_id: str) -> bool:
+        """True when a row of a vector table in this database belongs to ``pack_id`` (#920).
+
+        A creation asks this before it takes an id that has no registry row. It reads all
+        ``vec0`` tables with a ``pack_id`` column, not only the configured one: a later change
+        of ``VECTOR_COLLECTION`` would show the rows of another table to the new owner, and
+        the pack deletion of a single SQLite store refuses such rows.
+
+        An unavailable store answers too. The vector store is optional, so an installation
+        that cannot load the extension must still create packs, and rows that an earlier
+        installation left must still hold their id. The chunk tables are ordinary tables: a
+        connection without the extension reads them.
+        """
+        if not pack_id:
+            return False
+        if self._available:
+            return self._any_table_has_pack(self._conn, pack_id)
+        path = Path(self._db_path)
+        if self._private_db or not path.exists():
+            return False
+        with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            return self._any_table_has_pack(conn, pack_id)
+
+    def _any_table_has_pack(self, conn: Any, pack_id: str) -> bool:
+        tables = conn.execute("SELECT name, sql FROM main.sqlite_master WHERE type = 'table'").fetchall()
+        return any(self._table_has_pack(conn, row[0], pack_id) for row in tables if _is_vec0(row[1]))
+
+    def _table_has_pack(self, conn: Any, table: str, pack_id: str) -> bool:
+        """vec0 reads all vectors for a pack condition outside a KNN, so this reads the chunk
+        table: a chunk has one partition value and one validity bit for each row slot. A table
+        with another layout is read directly."""
+        name = table.replace('"', '""')
+        layout = self._ann_layout(conn, table)
+        chunk_columns = {r[1] for r in conn.execute(f'PRAGMA main.table_info("{name}_chunks")')}
+        if layout is not None and "validity" in chunk_columns:
+            sql = (f'SELECT 1 FROM main."{name}_chunks" WHERE {layout[0]} = ?'  # noqa: S608
+                   " AND validity <> zeroblob(length(validity)) LIMIT 1")
+        elif "pack_id" not in {r[1].lower() for r in conn.execute(f'PRAGMA main.table_xinfo("{name}")')}:
+            return False
+        else:
+            sql = f'SELECT 1 FROM main."{name}" WHERE pack_id = ? LIMIT 1'  # noqa: S608
+        return conn.execute(sql, (pack_id,)).fetchone() is not None
 
     # ------------------------------------------------------------------
     # Query operations
@@ -1035,9 +1088,13 @@ class SqliteVecStore(_SqliteConnMixin):
     def _knn(
         self, qvec: list[float], k: int, pack: str | None
     ) -> list[dict[str, Any]]:
-        """Single vec0 KNN. `k` is assumed already clamped to _VEC0_K_MAX."""
+        """Single vec0 KNN. `k` is assumed already clamped to _VEC0_K_MAX.
+
+        A global call (``pack`` None) also returns the partition value of each
+        row, as ``partition``. ``_exact_knn`` takes it out (#920)."""
+        extra = "" if pack is not None else ", pack_id"
         sql = (
-            f"SELECT node_id, distance, document, metadata FROM {self._table}"
+            f"SELECT node_id, distance, document, metadata{extra} FROM {self._table}"
             " WHERE embedding MATCH ? AND k = ? AND distance <= ?"
         )
         # vec0의 거리 조건은 NULL을 k 후보에 넣지 않는다. 숫자 거리 범위는 좁히지 않는다.
@@ -1046,7 +1103,12 @@ class SqliteVecStore(_SqliteConnMixin):
             sql += " AND pack_id = ?"
             params.append(pack)
         sql += " ORDER BY distance"
-        return [self._knn_row(row) for row in self._conn.execute(sql, params).fetchall()]
+        found = self._conn.execute(sql, params).fetchall()
+        rows = [self._knn_row(row) for row in found]
+        if pack is None:
+            for row, raw in zip(rows, found):
+                row["partition"] = raw["pack_id"]
+        return rows
 
     @staticmethod
     def _knn_row(row: Any) -> dict[str, Any]:
@@ -1113,7 +1175,7 @@ class SqliteVecStore(_SqliteConnMixin):
             )
             if rows_ann is not None:
                 return rows_ann
-        return self._exact_filtered(qvec, predicate, fetch_k, n_results, None)
+        return self._exact_filtered(qvec, predicate, fetch_k, n_results, None, pack_scope)
 
     # ------------------------------------------------------------------
     # Exact path: recovery of matches past the top-k cut (#739)
@@ -1126,9 +1188,12 @@ class SqliteVecStore(_SqliteConnMixin):
         fetch_k: int,
         n_results: int,
         packs: list[str] | None,
+        scope: frozenset[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Exact KNN (one call per pack in ``packs``, else one global call) and, when its
-        cut can miss a match, ``_exact_fallback`` (#739).
+        cut can miss a match, ``_exact_fallback`` (#739). With ``scope``, the global call
+        keeps only the rows whose partition value is in it: the partition decides which pack
+        owns a row, as in a call per pack and in the ANN path (#920).
 
         The answer must come from one commit state. Single-file mode is already inside the
         query's read snapshot, and a caller's open transaction is used as it is. A filtered
@@ -1150,20 +1215,22 @@ class SqliteVecStore(_SqliteConnMixin):
         """
         watch = predicate is not None and not self._conn.in_transaction
         before = self._data_version() if watch else None
-        first, calls = self._exact_knn(qvec, fetch_k, packs)
+        partitions = packs if scope is None else sorted(scope)
+        first, calls = self._exact_knn(qvec, fetch_k, packs, scope)
         _prefetch(predicate, first)
         missed = self._may_have_missed(first, calls, predicate, fetch_k, n_results)
         if not watch:
-            return self._exact_fallback(qvec, predicate, n_results, first, packs) if missed else first
+            return self._exact_fallback(qvec, predicate, n_results, first, partitions) if missed else first
         try:
             rows = first
             for attempt in range(_EXACT_STATE_ATTEMPTS):
                 if attempt:
                     before = self._data_version()
-                    rows, calls = self._exact_knn(qvec, fetch_k, packs)
+                    rows, calls = self._exact_knn(qvec, fetch_k, packs, scope)
                     _prefetch(predicate, rows)
                     missed = self._may_have_missed(rows, calls, predicate, fetch_k, n_results)
-                answer = self._exact_fallback(qvec, predicate, n_results, rows, packs) if missed else rows
+                answer = (self._exact_fallback(qvec, predicate, n_results, rows, partitions)
+                          if missed else rows)
                 # A repeated attempt whose fallback gave no exact answer does not serve the
                 # query. A concurrent commit can cause that, so a changed state still tries
                 # the next attempt.
@@ -1189,12 +1256,17 @@ class SqliteVecStore(_SqliteConnMixin):
         return first
 
     def _exact_knn(
-        self, qvec: list[float], fetch_k: int, packs: list[str] | None
+        self, qvec: list[float], fetch_k: int, packs: list[str] | None,
+        scope: frozenset[str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[list[dict[str, Any]]]]:
-        """KNN rows merged in distance order, and the rows of each KNN call."""
+        """KNN rows merged in distance order, and the rows of each KNN call. ``scope``
+        drops rows from the first list only: the second one shows where a call was cut."""
         if packs is None:
             rows = self._knn(qvec, fetch_k, pack=None)
-            return rows, [rows]
+            partitions = [row.pop("partition", None) for row in rows]
+            if scope is None:
+                return rows, [rows]
+            return [row for row, owner in zip(rows, partitions) if owner in scope], [rows]
         calls = [self._knn(qvec, fetch_k, pack=pk) for pk in packs]
         rows = [row for part in calls for row in part]
         rows.sort(key=lambda r: r["distance"])
@@ -1426,7 +1498,7 @@ class SqliteVecStore(_SqliteConnMixin):
         self._ann_seen.record = (conn, dv, changes, cache.serial)
         return True
 
-    def _ann_layout(self, conn: Any) -> tuple[str, str] | None:
+    def _ann_layout(self, conn: Any, table: str | None = None) -> tuple[str, str] | None:
         """Locate the shadow-table columns of the ``pack_id`` partition key and the
         ``metadata`` auxiliary column, as ``(chunks column, auxiliary column)``.
 
@@ -1434,15 +1506,17 @@ class SqliteVecStore(_SqliteConnMixin):
         auxiliary columns ``valueNN`` in ``{table}_auxiliary``, numbered in
         declaration order (verified on 0.1.9). Returns None when the declaration
         or the shadow tables do not match; the cache is then built without pack
-        values and scoped queries take the exact path (#705).
+        values and scoped queries take the exact path (#705). ``table`` names another
+        ``vec0`` table of the same database (#920).
         """
+        table = table or self._table
         row = conn.execute(
             # SQLite identifiers ignore ASCII case, and the store accepts a table name that
             # differs from the created one only in case.
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
-            (self._table,),
+            (table,),
         ).fetchone()
-        match = re.search(r"\bUSING\s+vec0\s*\((.*)\)\s*$", (row[0] if row else "") or "",
+        match = re.search(_VEC0_USING + r"(.*)\)\s*$", (row[0] if row else "") or "",
                           re.IGNORECASE | re.DOTALL)
         if match is None:
             return None
@@ -1460,8 +1534,8 @@ class SqliteVecStore(_SqliteConnMixin):
                 n_partition += 1
         if partition is None or auxiliary is None:
             return None
-        chunk_cols = {r[1] for r in conn.execute(f"PRAGMA table_info({self._table}_chunks)")}
-        aux_cols = {r[1] for r in conn.execute(f"PRAGMA table_info({self._table}_auxiliary)")}
+        chunk_cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}_chunks")')}
+        aux_cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}_auxiliary")')}
         if partition not in chunk_cols or auxiliary not in aux_cols:
             return None
         return partition, auxiliary
@@ -1833,7 +1907,7 @@ class SqliteVecStore(_SqliteConnMixin):
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
             (self._table,),
         ).fetchone()
-        match = re.search(r"\bUSING\s+vec0\s*\((.*)\)\s*$", (row[0] if row else "") or "",
+        match = re.search(_VEC0_USING + r"(.*)\)\s*$", (row[0] if row else "") or "",
                           re.IGNORECASE | re.DOTALL)
         columns: list[tuple[str, str, int] | None] = []
         for column in match.group(1).split(",") if match is not None else ():
@@ -2045,10 +2119,12 @@ class SqliteVecStore(_SqliteConnMixin):
         try:
             return self._obtain_ann_cache(epoch, installs)
         except Exception:
-            # A failure gives no base to trust, so the next build reads every row (#820).
-            # A cache installed by another query since this one started stays the base.
+            # A failure gives no cache or base to trust, so the next build reads every row (#820).
+            # A cache installed by another query since this one started stays. The epoch does not
+            # change: no row changed, so a build that runs now may still install its cache (#741).
             with self._ann_epoch_lock:
                 if self._ann_installs == installs:
+                    self._ann_cache = None
                     self._ann_base = None
             raise
 
@@ -2066,12 +2142,14 @@ class SqliteVecStore(_SqliteConnMixin):
                 # any cache that this query builds now. If a cache was present, the freshness
                 # check above has also pinned a stale snapshot. Take the exact path, so that
                 # each waiting query does not repeat a refused build.
+                self._log_ann_contended("epoch")
                 return None
             if self._ann_installs != installs:
                 # Another query installed a cache while this one waited, and no fresh cache is
                 # here for this query's snapshot: the installed cache belongs to another
                 # snapshot, or a failure has cleared it since. Do not build: this query may
                 # hold an older snapshot and would replace the newer cache. Take the exact path.
+                self._log_ann_contended("install")
                 return None
             t0 = time.perf_counter()
             loaded = False
@@ -2136,6 +2214,15 @@ class SqliteVecStore(_SqliteConnMixin):
                 )
             return cache
 
+    @staticmethod
+    def _log_ann_contended(reason: str) -> None:
+        """Log that a concurrent write or build sends this query to the exact path (#742)."""
+        logger.info(
+            "ANN cache changed while the query waited, exact search serves the query: "
+            "code=ann_cache_contended reason=%s",
+            reason,
+        )
+
     def _knn_bit_rerank(
         self,
         qvec: list[float],
@@ -2162,8 +2249,10 @@ class SqliteVecStore(_SqliteConnMixin):
            vec0 point queries (~0.76ms each → ~23ms at R=30). Returned
            distances are exact — same contract as :meth:`_knn`.
 
-        Returns None on a cache failure or a candidate-stage failure → caller
-        uses the exact path. A candidate-stage failure keeps the cache: global
+        Returns None when the cache failed or changed while the query waited, when
+        the candidate stage failed, or when candidates dropped out in the refine step
+        and other matching rows can replace them → caller uses the exact path. Each
+        case logs one line with a fixed code (#742). A candidate-stage failure keeps the cache: global
         queries still use it. ``query()`` applies the full filter to the result
         rows in every case (#671 I4); the candidate stage only decides recall
         and speed. Candidates the first stage misses cannot be recovered; int8
@@ -2173,12 +2262,11 @@ class SqliteVecStore(_SqliteConnMixin):
         try:
             cache = self._get_ann_cache()
         except Exception as exc:
+            # `_get_ann_cache` has dropped the cache. The log carries no exception text (#741).
             logger.warning(
-                "SqliteVecStore: ANN cache unavailable (%s) — falling back "
-                "to exact search.",
-                exc,
+                "ANN cache failed, exact search serves the query: code=ann_cache_failed type=%s",
+                type(exc).__name__,
             )
-            self._ann_cache = None
             return None
         if cache is None:
             return None
@@ -2207,14 +2295,22 @@ class SqliteVecStore(_SqliteConnMixin):
                 return []
         refine_ids = self._ann_rerank_candidates(cache, cand, qvec, n_results)
         rows = self._ann_refine_exact(qvec, refine_ids)
-        if len(rows) < n_results and len(rows) < len(refine_ids):
-            returned = {row["id"] for row in rows}
-            try:
-                omitted = self._knn_distances(qvec, [nid for nid in refine_ids if nid not in returned])
-            except Exception:
-                omitted = {}
-            if any(distance is None for distance in omitted.values()):
-                return None
+        kept = len(self._post_filter(rows, predicate, n_results))
+        if (
+            kept < n_results
+            and (len(refine_ids) < len(cand) or len(cand) >= coarse_k)
+            and n_results <= _VEC0_K_MAX
+        ):
+            # Candidates dropped out: a NULL distance (#768), or a row that another connection
+            # deleted or moved out of the filter since the candidate stage (five-file mode). Matching
+            # rows can lie behind the pool or behind the candidate budget, so the result can miss
+            # them (#742). Without such rows the short result is the answer. The exact path cannot
+            # serve a request above `_VEC0_K_MAX` rows.
+            logger.info(
+                "ANN candidates dropped out and left the result short, exact search serves the "
+                "query: code=ann_result_short"
+            )
+            return None
         return rows
 
     def _scoped_candidates(
@@ -2239,7 +2335,10 @@ class SqliteVecStore(_SqliteConnMixin):
         - ``pack_only`` (the whole filter reads only ``pack_id``): a scope value
           stays when ``predicate({"pack_id": value})`` holds, so ``$ne`` and a
           second pack clause count too. The result is the top ``budget`` of the
-          remaining rows by hamming distance. No database read.
+          remaining rows by hamming distance. No database read. With a prefix-only
+          row predicate, the walk below also drops the revision rows by id and
+          reads further blocks for them: a scope before the first recorded version
+          can hold more revision rows than the budget (#1016).
         - otherwise: walk the scope rows in hamming order in blocks (the first
           ``budget`` rows, then blocks of twice the previous size, at most
           ``_ANN_BLOCK_MAX``). ``_matching_rows`` reads the metadata of a block by
@@ -2258,7 +2357,7 @@ class SqliteVecStore(_SqliteConnMixin):
             raise RuntimeError("the ANN cache has no partition values")
         budget = max(int(budget), 1)
         # #810 HS1: a prefix-only row predicate (no version in the scope) keeps the pack-only
-        # path. Its pack test is the base predicate, and revision ids leave the block below.
+        # path. Its pack test is the base predicate, and the walk below drops the revision ids.
         prefix_only = isinstance(predicate, _RowPredicate) and predicate.prefix_only
         pack_test = predicate.base if isinstance(predicate, _RowPredicate) else predicate
         keep = np.fromiter(
@@ -2276,22 +2375,23 @@ class SqliteVecStore(_SqliteConnMixin):
             block, rest = scoped[part[:budget]], scoped[part[budget:]]
         else:
             block, rest = scoped, scoped[:0]
-        if pack_only and prefix_only:
-            return np.array([i for i in block.tolist() if not str(cache.ids[i]).startswith("vrev:")],
-                            dtype=np.int64)
-        if pack_only or predicate is None:
+        by_id = pack_only and prefix_only
+        if predicate is None or (pack_only and not by_id):
             return block
         if isinstance(predicate, _RowPredicate):
             # #810 HS1: the set form of the scope's accepted revision rows (design 6.1).
             predicate.judge.load_all()
-        if cache.meta_column is None:
+        if not by_id and cache.meta_column is None:
             raise RuntimeError("the ANN cache has no metadata column")
         matched: list[int] = []
         ordered = None
         offset = 0
         size = len(block)
         while True:
-            matched.extend(self._matching_rows(cache, block, predicate))
+            if by_id:
+                matched.extend(i for i in block.tolist() if not str(cache.ids[i]).startswith("vrev:"))
+            else:
+                matched.extend(self._matching_rows(cache, block, predicate))
             if len(matched) >= budget:
                 break
             if ordered is None:
@@ -2369,15 +2469,20 @@ class SqliteVecStore(_SqliteConnMixin):
     ) -> list[str]:
         """Stage 2 (rerank): int8-dequantized cosine over the coarse
         candidates (RAM, ~5ms) → node ids of the top R = max(3n, n+20)
-        refinement pool."""
+        refinement pool. It scores ``_ANN_RERANK_ROWS`` rows at a time, so only
+        the scores, not the float rows, grow with the candidates (#740)."""
         import numpy as np
 
         q = np.asarray(qvec, dtype=np.float32)
-        slots = cache.slots[cand]
-        sub = cache.q8[slots].astype(np.float32) * cache.scale[slots, None]
-        denom = np.linalg.norm(sub, axis=1) * (np.linalg.norm(q) or 1.0)
-        denom[denom == 0] = 1.0
-        sims = (sub @ q) / denom
+        q_norm = np.linalg.norm(q) or 1.0
+        sims = np.empty(len(cand), dtype=np.float32)
+        for start in range(0, len(cand), _ANN_RERANK_ROWS):
+            slots = cache.slots[cand[start:start + _ANN_RERANK_ROWS]]
+            sub = cache.q8[slots].astype(np.float32) * cache.scale[slots, None]
+            denom = np.linalg.norm(sub, axis=1) * q_norm
+            denom[denom == 0] = 1.0
+            sims[start:start + _ANN_RERANK_ROWS] = (sub @ q) / denom
+            del sub  # else it lives until the next step has made its own rows
         r = min(len(cand), max(3 * int(n_results), int(n_results) + 20))
         top_local = (
             np.argpartition(-sims, r - 1)[:r] if r < len(cand) else np.arange(len(cand))

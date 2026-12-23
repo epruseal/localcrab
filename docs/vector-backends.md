@@ -49,7 +49,7 @@
   - graph/doc/sql과 **같은 SQLite WAL 규율**을 쓴다. 벡터만의 프로세스 간 잠금이 없다.
   - **무중단 ingest**: 벡터가 SQLite WAL이라 로더 쓰기와 serve 읽기가 동시 진행되고,
     라이터는 `write.lock`/SQLite `busy_timeout(5s)`로 직렬화된다.
-  - **pack-scoped 검색이 매우 빠르다** — 실측(179,622 KURE 벡터) p95 약 8.3ms.
+  - **pack-scoped 검색이 매우 빠르다** — 실측(약 18만 KURE 벡터) p95 약 8.3ms.
   - **정확 검색(exact)**: 브루트포스 KNN이라 근사 색인의 recall 손실이 없다.
 - **단점**
   - **전역(pack 미지정) 브루트포스 검색이 느리다** — 실측 p95 약 868ms(179k×1024d,
@@ -71,7 +71,9 @@ sqlite-vec 백엔드 전용 옵트인 기능이며 **기본 off**(미설정 시 
    XOR+`bitwise_count`) → 후보 C개(`VECTOR_ANN_COARSE_K`, 기본 512). 179k 기준 ~16ms.
 2. **rerank**: 후보 C개를 RAM int8 양자화 행렬(~184MB)로 근사 cosine 재정렬 후,
    상위 ~3n개만 vec0 point 쿼리로 **exact float cosine 재확정**(`vec_distance_cosine`)
-   → 반환 distance 는 exact(콜러 계약 보존).
+   → 반환 distance 는 exact(콜러 계약 보존). 재정렬은 1024행씩 계산한다(#740). 그래서
+   역양자화한 행의 메모리는 후보 수와 무관하고, 점수와 선택에 후보마다 수십 바이트가 든다. 큰 팩 범위에서는
+   후보가 C개보다 훨씬 많을 수 있다.
 
 **왜 vec0 네이티브가 아닌 인프로세스 캐시인가(실측).** vec0 0.1.9 의 bit KNN
 MATCH 스캔은 ~336ms(행당 vtab 오버헤드), 임의 point 접근은 ~0.76ms/행(접근마다
@@ -134,7 +136,7 @@ sqlite-vec의 cosine 거리가 NULL인 행은 KNN 후보 선정과 ANN의 정확
 메타데이터 오류와 짧은 제한 결과에는 추가 판별 조회가 생긴다. 정상 거리와 정상 메타데이터로
 요청 수를 채운 경로에는 판별 조회가 없다. SQLite authorizer가 거리 열이나 함수 결과를 NULL로 가리는
 정책의 기존 예외와 결과까지 보존하지는 않는다. ANN이 실제 NULL 후보를 제외해 요청 수를 채우지
-못하면 기존 exact 경로로 복귀한다. NULL 없는 ANN의 근사 정책은 바꾸지 않는다. 메타데이터 오류의
+못하고 뒤에 맞는 행이 더 있을 수 있으면 exact 경로로 복귀한다. NULL 없는 ANN의 근사 정책은 바꾸지 않는다. 메타데이터 오류의
 거리 판별은 제한 블록으로 묶되 predicate는 기존 행 순서대로 평가한다. 첫 정상 거리 행의 원예외를
 유지하며 뒤 행의 predicate를 먼저 평가하지 않는다.
 
@@ -158,6 +160,21 @@ sqlite-vec의 cosine 거리가 NULL인 행은 KNN 후보 선정과 ANN의 정확
   호출자에게 간다.
 
 첫 경우를 뺀 나머지는 고정 코드로 경고 로그를 남긴다.
+
+ANN을 탈 수 있는 질의가 캐시로 답하지 못하면 exact 경로가 답한다. 그 답은 위의 규칙과 예외를
+따르고, 대개 ANN보다 느리다. 까닭마다 고정 코드를 한 줄 남긴다(#742). 팩 이름, 질의 원문과 예외 원문은 싣지 않는다.
+
+| 기록 | 까닭 | 수준 |
+| --- | --- | --- |
+| `code=ann_cache_contended reason=epoch` | 질의가 기다리는 동안 이 저장소의 쓰기가 캐시를 무효화함 | INFO |
+| `code=ann_cache_contended reason=install` | 질의가 기다리는 동안 다른 질의가 캐시를 설치했는데 이 질의의 상태와 맞지 않음 | INFO |
+| `code=ann_cache_failed type=<예외 형>` | 캐시의 신선도 확인, 갱신이나 빌드가 실패함 | WARNING |
+| `code=ann_scope_candidates_failed type=<예외 형>` | 큰 범위의 후보 단계가 실패함(캐시는 남음) | WARNING |
+| `code=ann_result_short` | 정밀 재계산에서 후보가 빠져(거리가 NULL이거나, 다섯 파일 모드에서 그 사이 지워지거나 조건을 벗어남) 결과가 모자라고, 뒤에 맞는 행이 더 있을 수 있음 | INFO |
+
+캐시 실패는 캐시와 증분의 기준을 함께 비우므로 다음 질의가 전체를 읽는다(행 파일이 있으면 되살린다). 그
+질의가 시작한 뒤 다른 질의가 설치한 캐시는 비우지 않는다. 데이터가 바뀌지 않았으므로 무효화 세대(epoch)는
+올리지 않는다(#741).
 
 **팩 32개(`_PACK_KNN_MAX`) 이하의 pack-scoped 검색은 ANN을 타지 않는다** — partition key
 사전필터로 이미 ~8ms라 exact 유지(위 §4.1의 안전 기본). 그보다 큰 팩 범위(읽을 수 있는
@@ -187,7 +204,7 @@ scale/ids) — 179k 기준 ~210MB. 행 파일을 쓰면 bit, int8, scale은 파�
 serve 인스턴스들이 페이지를 나누어 쓰고, 메모리가 모자라면 swap 없이 회수된다(#956). ids, rowid와 파일을
 쓴 뒤의 새 행은 인스턴스마다 따로 가진다. 파일을 쓰지 못하면 전량을 각자 가진다. 디스크에는 같은 크기의 파일이 생긴다.
 
-**게이트 실측 (179,784 KURE 1024d 실데이터 사본, `scripts/qa/bench_vector_backend.py --mode binary`):**
+**게이트 실측 (약 18만 KURE 1024d 실데이터 사본, `scripts/qa/bench_vector_backend.py --mode binary`):**
 
 | 지표 | 결과 | 게이트 |
 |------|------|--------|
@@ -238,7 +255,7 @@ opencrab serve
     (MCP 서버 + 백그라운드 로더)가 락 없이 동시에 읽고 쓸 수 있다.
   - **HNSW 인덱스**(`vector_cosine_ops`, `m=16, ef_construction=64`, 쿼리 세션
     `hnsw.ef_search`=`PG_EF_SEARCH` 기본 500 — §4.2 Phase 2 게이트 재측정으로 150→500
-    상향)가 **전역(pack 미지정) 검색도** 서브선형으로 처리 — 179,784건 전량 실측 global
+    상향)가 **전역(pack 미지정) 검색도** 서브선형으로 처리 — 약 18만 벡터 전량 실측 global
     p95 **24.61ms**(ef=500). sqlite-vec가 전역 브루트포스(868ms)를 완화하려고 도입한
     binary 2단계 양자화(§4.1) 같은 별도 가속이 애초에 불필요하다.
   - `pg_dump`/`pg_restore`/PITR로 vectors·doc·sql·graph를 한 번에 정합성 있게 백업·복구.
@@ -262,8 +279,8 @@ opencrab serve
 #### 4.2 Phase 2 통합 벤치: sqlite-vec(A) vs pgvector(B) 벤치마크 성공 기준 실측
 
 실코드 경로(`PgVectorStore`/`PGGraphStore`/`PgDocStore`, factory가 만드는 것과 동일한
-클래스)로 **179,784건 실데이터 KURE 1024d 벡터 전량 + graph 154,561 노드/431,377
-엣지 전량 + doc 156,744/64,801/1,711,237(node/source/audit) 전량**을 임시 PG 16
+클래스)로 **실데이터 KURE 1024d 벡터 약 18만 개 전량 + graph 약 15만 노드/약 43만
+엣지 전량 + doc(node/source/audit) 전량**을 임시 PG 16
 컨테이너(`pgvector/pgvector:pg16`, `--shm-size=1g`)로 1:1 이관(`scripts/migrate_sqlite_to_pg.py
 --verify`, 행수 전부 일치 확인)한 뒤 측정했다. 벤치 조건: RPi5, ef_search=150(별도
 표기 없는 한 — 측정 당시 `PG_EF_SEARCH` 기본값. recall 게이트 미달로 이후 기본값을
@@ -279,16 +296,16 @@ opencrab serve
 | 지표 | 목표 | 실측 | 판정 |
 |------|------|------|------|
 | global top-10 p50/p95 | (참고) | 8.24 / 22.60 ms | — |
-| pack-scoped p95 — 대(10,887건) | ≤100ms | 2.93 / **4.36** ms | ✅ |
-| pack-scoped p95 — 중(316건) | ≤100ms | 3.93 / **6.73** ms | ✅ |
-| pack-scoped p95 — 소(10건) | ≤100ms | 1.83 / **3.36** ms | ✅ |
+| pack-scoped p95 — 큰 팩 | ≤100ms | 2.93 / **4.36** ms | ✅ |
+| pack-scoped p95 — 중간 팩 | ≤100ms | 3.93 / **6.73** ms | ✅ |
+| pack-scoped p95 — 작은 팩 | ≤100ms | 1.83 / **3.36** ms | ✅ |
 | 필터 조합(pack_id+metadata) p95 | ≤200ms | 7.09 / **7.90** ms | ✅ |
 | recall@10 (HNSW vs exact, ef_search=500) | ≥0.95 | **0.9600** | ✅ |
 | pack isolation leak | 0 | **0** | ✅ |
 
 **recall 게이트 — 수정 및 재측정:** 최초 실측(`ef_search=150`)은 recall@10 0.9440으로
 게이트 미달이었다. `PG_EF_SEARCH` 기본값을 500으로 상향(`opencrab/config.py`)하고
-179,784건 전량·200쿼리·동일 시드(1234)로 ef별 recall/global p95 곡선을 재실측했다:
+약 18만 벡터 전량·200쿼리·동일 시드(1234)로 ef별 recall/global p95 곡선을 재실측했다:
 
 | ef_search | recall@10 | global p50/p95 |
 |---|---|---|
@@ -303,7 +320,7 @@ opencrab serve
 30~60배 급격히 나빠지므로 그 구간은 피해야 한다.
 
 **graph 게이트** (`PGGraphStore.find_neighbors` vs `LocalGraphStore.find_neighbors`,
-동일 노드 20개 — 차수 상위 허브 5개(최대 차수 6,586) + 무작위 15개, `direction=both,
+동일 노드 20개 — 차수 상위 허브 5개(최대 차수 수천) + 무작위 15개, `direction=both,
 depth=3, limit=50`):
 
 | 지표 | 목표 | 실측(수정 후) | 판정 |
@@ -315,7 +332,7 @@ depth=3, limit=50`):
 
 **graph 게이트 — 원인 및 수정 내역:** 최초 실측(102.27/164.82ms)의 원인은
 `find_neighbors`가 홉의 각 프론티어 노드마다 엣지를 조회한 뒤 **반환된 각 행마다
-목적지/출발지 노드 속성을 개별 SELECT로 재조회**하는 N+1 패턴이었다 — 차수 6,586 허브는
+목적지/출발지 노드 속성을 개별 SELECT로 재조회**하는 N+1 패턴이었다 — 차수가 수천인 허브는
 1홉만으로도 최대 ~50회의 개별 SQL 왕복(소켓 비용)이 발생했다. `PGGraphStore.find_neighbors`
 (`opencrab/stores/pg_graph_store.py`)를 홉 단위 배치 조회로 재작성해 해소했다: BFS 큐는
 FIFO 특성상 항상 레벨(홉) 단위로 진행되므로, 한 홉의 프론티어 노드 전체를
@@ -340,14 +357,13 @@ FIFO 특성상 항상 레벨(홉) 단위로 진행되므로, 한 홉의 프론�
 | 약어 | `MRR` | 7.07ms | 2건, 내용 타당 |
 | 모델번호 | `KURE-v1` | **2873.17ms** | 10건, 내용 타당하나 지연 큼 — 짧은 토큰(`v1` 등) trigram ILIKE 폴백 경로가 인덱스를 충분히 활용하지 못한 것으로 추정(§ pg_doc_store.py KEYWORD SEARCH 주석 참고, 후속 조사 필요) |
 
-**pack delete 정합성** (`PgVectorStore.delete`, 소형 팩 `shiftone-dutch-coffee-assets`
-4건 삭제):
+**pack delete 정합성** (`PgVectorStore.delete`, 소형 팩 하나 삭제):
 
 | 지표 | 목표 | 실측 | 판정 |
 |---|---|---|---|
 | 잔존 행(해당 pack_id) | 0 | 0 | ✅ |
 | 고아 행(삭제된 id) | 0 | 0 | ✅ |
-| 전체 행수 델타 | -4 | -4(179,784→179,780) | ✅ |
+| 전체 행수 감소량 | 지운 팩의 벡터 수와 같음 | 같음 | ✅ |
 
 **백업/복구 게이트** (`pg_dump -Fc` → DB drop/recreate → `pg_restore`, 4스토어 행수
 재대조):
@@ -356,7 +372,7 @@ FIFO 특성상 항상 레벨(홉) 단위로 진행되므로, 한 홉의 프론�
 |---|---|
 | `pg_dump` 소요 / 덤프 크기 | 2m22.6s / 730MB |
 | `pg_restore` 소요(HNSW 재빌드 포함, 병렬 3워커 자동 채택) | 6m41.0s |
-| 복구 후 행수 | graph_nodes 154,561 / graph_edges 431,377 / doc_nodes 156,744 / doc_sources 64,801 / audit_log 1,711,237 / opencrab_vectors_kure 179,780 — **사전 수치와 전부 일치** |
+| 복구 후 행수 | 그래프, 문서, 감사, 벡터의 모든 표의 행수가 **사전 수치와 일치** |
 | 게이트(1커맨드 왕복 완전 복구) | ✅ **PASS** |
 
 **라이브 무간섭** (적재/HNSW 빌드/restore 전 구간, `POST /mcp initialize` 프로브):
@@ -378,7 +394,7 @@ FIFO 특성상 항상 레벨(홉) 단위로 진행되므로, 한 홉의 프론�
 | 디스크 사용량 | 2,474 MB(graph 299 + doc 970 + vector 1,205) | **3,584 MB**(graph 260 + doc 806 + vector 2,518) | **PG가 약 45% 큼** — HNSW 인덱스(벡터 테이블 2,518MB 중 상당 비중) + JSONB/TOAST + PG 튜플 오버헤드가 원인. VACUUM 미실행 상태 수치 |
 | 콜드 커넥션(최초 1회) | 0.4ms(파일 open) | 73.1ms(TCP 커넥션+ping) | 상시 서버 프로세스 특성상 1회성 비용, 커넥션 풀 재사용 후 steady-state 영향 없음 |
 
-**벤치마크 성공 기준 종합 판정** (pgvector, 179,784×1024d 전량, ef_search=500, find_neighbors
+**벤치마크 성공 기준 종합 판정** (pgvector, 약 18만×1024d 전량, ef_search=500, find_neighbors
 홉 단위 배치화 적용 기준 — 수정 후 재측정):
 
 | 게이트 | 목표 | 실측 | 판정 |

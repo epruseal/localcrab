@@ -404,7 +404,7 @@ class PgVectorStore:
         # 작업)가 저장 불가능한 배치에 대해 헛수고로 실행되지 않는다.
         [dump_props(meta) for meta in metadatas]
         vectors = self.prepare_upsert_vectors(texts)
-        return self._upsert_vectors(texts, metadatas, ids, vectors, strict_count=False)
+        return self._upsert_vectors(texts, metadatas, ids, vectors)
 
     def prepare_upsert_vectors(self, texts: list[str]) -> list[list[float]]:
         self._require_available()
@@ -414,15 +414,15 @@ class PgVectorStore:
         self, texts: list[str], metadatas: list[dict[str, Any]], ids: list[str],
         vectors: list[list[float]],
     ) -> list[str]:
-        return self._upsert_vectors(texts, metadatas, ids, vectors, strict_count=True)
+        return self._upsert_vectors(texts, metadatas, ids, vectors)
 
     def _upsert_vectors(
         self, texts: list[str], metadatas: list[dict[str, Any]], ids: list[str],
-        vectors: list[list[float]], *, strict_count: bool,
+        vectors: list[list[float]],
     ) -> list[str]:
         self._require_available()
         validate_lengths(texts, metadatas, ids)
-        if strict_count and (len(vectors) != len(texts) or any(len(vec) != self._dim for vec in vectors)):
+        if len(vectors) != len(texts) or any(len(vec) != self._dim for vec in vectors):
             raise ValueError("precomputed vectors do not match texts or dimension")
         reject_batch_pack_conflicts(ids, metadatas)
         serialized_metadata = [dump_props(meta) for meta in metadatas]
@@ -482,10 +482,11 @@ class PgVectorStore:
         ).fetchall()
         return {row[0]: row[1] for row in rows}
 
-    def delete(self, ids: list[str]) -> None:
+    def delete(self, ids: list[str]) -> int | None:
+        """``ids``의 벡터를 지우고 실제로 지운 행 수를 낸다. 드라이버가 세지 않았으면 ``None``이다."""
         self._require_available()
         if not ids:
-            return
+            return 0
         from sqlalchemy import text
 
         params: dict[str, Any] = {}
@@ -495,10 +496,11 @@ class PgVectorStore:
             params[pname] = _id
             names.append(f":{pname}")
         with self._pg_connection(write=True) as conn:
-            conn.execute(
+            deleted = conn.execute(
                 text(f"DELETE FROM {self._table} WHERE node_id IN ({', '.join(names)})"),
                 params,
-            )
+            ).rowcount
+        return None if deleted < 0 else deleted
 
     def reset_collection(self) -> None:
         """컬렉션 비우기(파괴적). DROP이 아닌 DELETE — 동시 리더가 "no such
@@ -655,9 +657,10 @@ class PgVectorStore:
         if row is None:
             return None
         meta = row.metadata
-        if not isinstance(meta, dict):
-            meta = json.loads(meta) if meta else {}
-        return {"id": row.node_id, "document": row.document, "metadata": meta}
+        if meta and not isinstance(meta, dict):
+            meta = json.loads(meta)
+        # An empty list stays a list. The ownership check refuses it (#952).
+        return {"id": row.node_id, "document": row.document, "metadata": {} if meta is None else meta}
 
     # ------------------------------------------------------------------
     # 팩 단위 raw export/import (#200)
@@ -742,6 +745,36 @@ class PgVectorStore:
                     },
                 )
         return [record["id"] for record in clean]
+
+    def has_pack_rows(self, pack_id: str) -> bool:
+        """True when a row of a vector table of this kind in the same schema belongs to
+        ``pack_id`` (#920).
+
+        A creation asks this before it takes an id that has no registry row. It reads the
+        tables of other collections too: a later change of ``EMBED_COLLECTION`` would show
+        their rows to the new owner, and a pack deletion with versions also deletes them.
+
+        An unavailable store answers too: without the ``vector`` extension the database has
+        no such table, so no row holds the id. A lost connection raises.
+        """
+        from sqlalchemy import text
+
+        if not pack_id:
+            return False
+        with self._pg_connection() as conn:
+            tables = conn.execute(text(
+                "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') "
+                "AND n.oid = COALESCE((SELECT relnamespace FROM pg_class WHERE oid = to_regclass(:table)), "
+                "(SELECT oid FROM pg_namespace WHERE nspname = current_schema())) "
+                "AND (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = c.oid AND NOT a.attisdropped "
+                "AND a.attname IN ('node_id', 'pack_id', 'embedding', 'document', 'metadata')) = 5"
+            ), {"table": self._table}).scalars().all()
+            return any(
+                conn.execute(text(f"SELECT 1 FROM {table} WHERE pack_id = :pack LIMIT 1"),  # noqa: S608
+                             {"pack": pack_id}).first() is not None
+                for table in tables
+            )
 
     def count(self) -> int:
         if not self._available:
