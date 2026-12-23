@@ -21,6 +21,7 @@
 | `build.py` | 생산자 헬퍼 — `Pack(slug, title)` 클래스. uid 네임스페이싱, evidence/청크 생성, 빌드타임 검증 | `schema.py`/`jsonl_io.py` 계약대로 쓰는 쪽이며 집합·표를 재선언하지 않는다 |
 | `load.py` | 적재기 — 3-jsonl을 그래프/문서/SQL/벡터 4스토어에 반영 | 쓰기 함수는 각자 `live_data.require_live_data()`를 호출한다(진입점 한 곳에서만 부르면 진입점을 우회하는 직접 호출 경로에서 가드가 빠진다) |
 | `audit.py` | 팩 정합성 진단(#237). 그래프, 노드 문서, 원문, 등록부, 벡터를 읽기 전용으로 대조한다 | 저장소 객체를 만들지 않고 SQLite 파일을 직접 연다. [팩 정합성 진단](#팩-정합성-진단-237) 절 참고 |
+| `repair.py` | 어긋난 노드 행의 수리(#951, #305). 진단이 찾은 행을 근거가 있을 때만 고친다 | 저장소의 쓰기 함수로 id마다 한 트랜잭션에 쓴다. 있는 그래프 노드와 엣지는 바꾸지 않는다 |
 | `delete_journal.py` | `delete_pack`의 크로스 스토어 부분 삭제 재개 저널(#327) — 저널 원자적 읽기/쓰기·예외 타입·축 이름(`JOURNAL_AXES`)·완료 판정(`is_complete`) 정본 | 정리 시점은 정하지 않는다. `delete_pack`이 정상 종료하며 모든 축을 `done`으로 둔 호출에서만 `clear_journal`을 부른다(#682) |
 | `live_data.py` | 쓰기 경로 공통 가드 — 대상 데이터 디렉터리가 실재하는지 확인 | 값을 어떤 방식으로도 정규화(expanduser 등)하지 않는다 — 정규화는 항상 수용 집합을 넓히고, 넓어진 만큼이 엉뚱한 저장소로 잘못 쓸 위험이다 |
 | `gates/` | 구조 품질 게이트 3종 — `dangling.py`(참조 무결성 + evidence/chunk 대사), `grammar_fit.py`(적재 시 grammar로 튕길 엣지 사전 예측), `score.py`(100점 루브릭 채점 `grade_pack`) | **판정만 하고 출력하지 않는다** — 형식·argv·종료코드는 호출자 CLI 몫. 팩 종류별 도메인 지식(어느 팩이 어떤 출처를 가져야 하는가 등)은 여기 두지 않는다 — 그러면 패키지가 특정 팩 컬렉션을 알게 되어 단방향 의존이 깨진다 |
@@ -104,10 +105,10 @@ pytest 대상: `tests/test_pack_jsonl_io.py`의 `TestShardPathsSingleScandirPass
 |---|---|---|
 | **회수** — 지운다 | `delete_pack` 의 graph_nodes·doc_nodes | `pack_id` |
 | | `delete_pack` 의 doc_sources | `pack_id` \| `source` |
-| | `delete_pack`·`live_pack_state`·`pack_live_counts` 의 chroma | `pack_id` |
+| | `delete_pack`·`live_pack_state` 의 벡터 | `pack_id` |
 | **대사** — 센다·비교한다 | `COUNT_SQL` 노드·엣지 · `live_pack_state` 노드·엣지·`doc_node_spaces` | `pack_id` |
 | | `COUNT_SQL["docs"]` · `live_pack_state` 청크 | `pack_id` \| `source` |
-| | `pack_live_counts` **벡터축** | sql·sqlalchemy: `pack_id` 컬럼 · chroma: `pack_id` |
+| | `pack_live_counts` **벡터축** | `pack_id` 컬럼 |
 
 **두 축이 갈리는 자리는 청크축 하나뿐이다.** `doc_sources` 는 회수도 대사도 `pack_id | source`
 를 본다 — `transform_chunk_meta` 가 `source = pack_name` 을 **강제**하고 원본 `source` 는
@@ -263,18 +264,19 @@ SELECT COUNT(*) FROM graph_nodes
 노드가 어느 팩에도 안 걸린 경우다. `load.fallback_tag_without_pack_id_counts()` 가 그
 잔여의 존재를 전역(팩 비한정)으로 탐지한다(localcrab #164) — 실제로 그런 행이 나오면
 어떻게 닫을지(생산자 `pack_id` 필수화 vs 주기적 sweep), 그리고 이 함수를 실제 진단
-표면에 연결할지는 localcrab #325 가 다룬다(이 함수를 호출하는 프로덕션 코드는 현재
-저장소에 없다 — `pack_live_counts`/`incremental_finalize` 계열 전부 테스트 전용).
+표면에 연결할지는 localcrab #325 가 다룬다(`fallback_tag_without_pack_id_counts()`를
+호출하는 프로덕션 코드는 현재 저장소에 없다. `live_pack_state`와 `incremental_finalize`는
+`opencrab/versions/migration.py`가 부른다).
 
 ### 2. `pack_live_counts()` 는 `int | None` 을 돌려준다
 
 `None` 은 **"셀 방법이 없다"**(백엔드가 팩 단위 열거를 지원 안 함), `0` 은 **"세어 보니 없다"** 다.
-다른 사실이라 섞으면 안 된다 — 종전에는 둘 다 `0` 이라 Chroma·pgvector 에서 **항상 결손처럼
+다른 사실이라 섞으면 안 된다 — 종전에는 둘 다 `0` 이라 pgvector 에서 **항상 결손처럼
 보였다**. 호출자는 **산술 전에 `None` 을 걸러라.** 그냥 빼면 `TypeError` 다.
 
 벡터 스토어의 `available` 읽기가 예외를 내도 `vectors` 는 `None` 이다(#653). 노드, 엣지, 문서 축은
 그대로 센다. 증분 마감은 삭제를 모두 마친 뒤 이 함수로 대사하므로, 이 읽기 실패가 이미 끝난 삭제의
-반환 dict 를 잃게 하지 않는다. 모양 판별, 카운트 질의, 컬렉션 조회의 예외는 종전대로 호출자에게 전파된다.
+반환 dict 를 잃게 하지 않는다. 모양 판별과 카운트 질의의 예외는 종전대로 호출자에게 전파된다.
 
 ### 3. `load_nodes_incremental(..., doc_node_spaces=)` 는 **필수**다
 
@@ -418,25 +420,13 @@ Python 술어와 SQL 조각을 같은 정의에서 낸다. 두 벌로 두면 갈
 재현: 같은 node_id 격자(`dataset:` · `DATASET:` · `DaTaSeT:` · `created_by` 없음)를 두 구현에
 태워 판정이 일치하는지 본다.
 
-### 5. `_vec_meta_update`의 chroma 분기는 delete+add **치환**이다
+### 5. `_vec_meta_update`는 메타데이터를 **치환**한다
 
-chromadb의 `update`/`upsert`는 메타데이터를 **병합**한다(겹치는 키만 갱신, 그 외 키는
-존속) — 실측(2026-08-12, chromadb 1.5.7, `EphemeralClient`). 청크 스키마가 줄어들어
-없어진 옛 메타 키(스테일 키)를 지우려면 병합이 아니라 치환이 필요해서, 이 분기는
-`delete`+`add`로 레코드를 처음부터 다시 짓는다.
+텍스트가 그대로인 청크는 임베딩을 두고 메타데이터 열만 통째로 바꾼다. 병합이 아니므로
+청크 스키마가 줄어 없어진 옛 메타 키가 남지 않는다. 요청 팩이 소유한 행이 없으면 `False`를
+돌려 호출자가 재임베딩으로 우회하게 한다.
 
-URI가 붙은 레코드(`uris` API로 만들어진 레코드 — 이 시스템은 그런 레코드를 생산하지
-않는다)는 **치환하지 않는다.** 외부 기록으로 보고 `False`를 돌려 호출자가 upsert
-병합으로 우회하게 한다. 치환 후에는 4축을 검증한다 — ID 동일성, 메타 정확 일치, 문서
-일치, 임베딩 존재·차원·허용오차(상대+절대 `1e-6`) 값 비교. 하나라도 어긋나면 `False`
-(재임베딩으로 우회).
-
-**닫지 않은 창**: `delete`가 실패하고 호출자가 upsert로 우회하면, 겹치는 메타 키는
-갱신되지만 그 외 스테일 키는 살아남는다(병합이므로). 이 창은 `localcrab#175`로
-위임돼 있다 — `_vec_meta_update`가 닫는 범위가 아니다.
-
-재현: `tests/test_pack_load.py`의 `TestVecMetaUpdateChromaReplace`(결함주입
-`_FakeChromaCollection`으로 get/delete/add 각 실패 축과 후검증 축을 개별로 확인).
+재현: `tests/test_pack_load.py`의 `_vec_meta_update` 시험.
 
 ### 6. 다섯 파일과 PG의 `delete_pack`은 재개 저널로 부분 삭제 상태를 식별한다(#327)
 
@@ -473,16 +463,15 @@ URI가 붙은 레코드(`uris` API로 만들어진 레코드 — 이 시스템�
 벡터 축은 세 갈래로 갈린다 — `_delete_pack_vectors()` docstring 참고: 백엔드 모양
 자체가 없으면(구조적 미지원) 즉시 `done=True`, 모양은 있는데 `available=False`면
 (연결·초기화 실패) 재시도 대상으로 `done=False`, `available=True`면 기존 kind 기반
-삭제를 실행하고 확인 결과로 `done` 을 정한다.
+삭제를 실행하고 확인 결과로 `done` 을 정한다. 가용한데 코드가 모르는 모양이면 지우지 않고
+미확인(`done=False`)으로 남긴다(#361).
 
 축 실행 순서는 `node_twin_loop`, `vectors`, `doc_node_extra_and_sources`, `graph_nodes` 다(#640).
 벡터를 그 소유 행(노드 벡터는 그래프 노드, 청크 벡터는 doc_sources 행)보다 먼저 지운다.
 `vectors` 가 done 이 아니면 `doc_node_extra_and_sources` 축은 doc_nodes 만 지우고 doc_sources 는
 남기며 done 이 되지 않는다. `graph_nodes` 축은 `node_twin_loop` 과 `vectors` 가 모두 done 일 때만
-진입한다. chroma 분기는 삭제 뒤 재조회에서 요청한 id 가 하나라도 남아 있으면 `vectors` 를 done 으로
-두지 않는다. 그래서 `vectors` done 은 이번 시도에서 확인하지 못한 것이 없고 확인된 생존 벡터도
-없다는 뜻이다(열거를 못 하는 가용 백엔드는 지우지 않고 done 이 된다. 6-2절 1번). 세부와 불가피
-조건은 아래 6-2절에 있다.
+진입한다. 그래서 `vectors` done 은 이번 시도에서 확인하지 못한 것이 없고 확인된 생존 벡터도
+없다는 뜻이다. 세부와 불가피 조건은 아래 6-2절에 있다.
 
 **삭제 진입점의 소유권 게이트(#434).** `delete_pack` 과 `incremental_finalize` 는 키워드
 전용 필수 `sql`(등록부 `SQLStore`)을 받고, 진입에서 `require_live_data`, 바인딩된
@@ -692,8 +681,8 @@ BM25 쪽 제외 시점은 색인 경로마다 다르다. SQLite 노드 색인(#5
   정상 객체인 다른 팩 그래프나 원본만으로는 요청 팩 슬롯을 보호하지 않는다. 원본은 해석한 소유 팩을 기존
   SQL 소유 술어로도 확인한다. 무소유, 손상, 판독 불일치와 PG 문자열 스칼라는 보존한다. 현재 그래프 앵커,
   보호 id와 doc 축 뒤에도 남은 요청 팩 doc 행은 슬롯을 보호한다. doc 앵커도 그래프 유무와 무관하게 보호한다.
-  회수는 현재 슬롯이 요청 팩 소유로 확인될 때만 수행한다. SQL은 실제 `pack_id` 열을 읽고 Chroma는 기존
-  공유 잠금 안에서 팩 술어로 조회하고 같은 원시 핸들로 삭제한다. 다른 팩 슬롯은 보존한다. 조회나 삭제가
+  회수는 현재 슬롯이 요청 팩 소유로 확인될 때만 수행한다. 실제 `pack_id` 열을 읽어
+  판정한다. 다른 팩 슬롯은 보존한다. 조회나 삭제가
   실패한 id는 기존 벡터 실패 경로가 소유 행 삭제를 보류한다. 이 회수의 요청 수는 `vec_orphan_del`에 합산한다.
 
 - `ready`: 벡터 고아 정리(대상은 고아 후보에서 스냅샷 앵커와 남는 id 를 뺀 것, 500개 배치,
@@ -749,39 +738,33 @@ doc_sources 가 남아 있으면 경고 한 줄을 남긴다. 저널 스키마, 
 
 **벗어나는 조건과 회수 경로.**
 
-1. 열거를 지원하지 않는 가용 백엔드(`available` 참, 모양 없음). 실 백엔드 세 종(sqlite-vec, chroma,
+1. 열거를 지원하지 않는 가용 백엔드(`available` 참, 모양 없음). 실 백엔드 두 종(sqlite-vec,
    pgvector)은 해당하지 않는다. 증분 마감은 노드 벡터를 찾지 못하고 그래프 노드를 지운다. 벡터
    저장소의 `delete(ids)` 는 팩 술어가 없어 다른 팩 슬롯을 지울 수 있으므로(#307) 노드 벡터를 id 로
-   지우지 않는다. 팩 삭제는 종전대로 벡터 축을 done 으로 확정하고 수동 정리 경고를 남긴다. 회수:
-   운영자가 그 백엔드의 수단으로 지운다.
+   지우지 않는다. 회수: 운영자가 그 백엔드의 수단으로 지운다. 팩 삭제는 벡터 축을 미확인으로 남기고
+   경고한다(#361). 그래프 노드와 doc_sources 도 남는다. 회수: `_vec_shape` 가 그 백엔드를 알아보게
+   고친 뒤 `resume=True` 로 재실행한다.
 2. 벡터 삭제를 계속 확인하지 못하는 백엔드. 팩 삭제는 벡터 축이 done 이 되지 못하면(rowcount
-   미보고 드라이버, chroma 의 반복 생존, 벡터 삭제 호출의 계속되는 예외, 계속되는 미가용이나 판별 실패)
+   미보고 드라이버, 벡터 삭제 호출의 계속되는 예외, 계속되는 미가용이나 판별 실패)
    `resume=True` 를 반복해도 그래프 노드와 doc_sources 를 남긴다. 증분 마감은 rowcount 를 보지 않고
    `delete(ids)` 의 정상 반환을 지움으로 받는다. 증분 마감에서 확인할 수 없는 세 갈래(계속되는 미가용,
    가용성 읽기 실패, 모양 판별 실패)는 모든 후보를 남긴다. `ready` 갈래에서도 벡터 삭제 호출이 계속
    예외로 끝나면 그 호출 대상 id 의 후보를 남긴다. 두 경우 모두 후보가 쌓여 비율 핀에 걸릴 수 있고,
-   `--force-delete` 로 넘겨도 다시 보류한다. 증분 마감에서 chroma 가 예외 없이 일부를 남기는 경우는
-   3번이다. `make_vector_store` 는 일부 초기화 실패에서 미가용 스토어 객체를 돌려주므로 미가용은
+   `--force-delete` 로 넘겨도 다시 보류한다. `make_vector_store` 는 일부 초기화 실패에서 미가용 스토어 객체를 돌려주므로 미가용은
    운영에서 생길 수 있다. 회수: 벡터 백엔드를 고친 뒤 증분을 다시 돌리거나 `resume=True` 로 재실행한다.
-3. chroma 의 예외 없는 부분 삭제. 증분 마감은 `delete(ids)` 의 정상 반환을 "지웠다"로 받는다. 일부가
-   남으면 그 노드를 지운 뒤 다음 증분까지 소유 행 없는 벡터가 남는다. 회수: 다음 증분의 고아 정리.
-   팩 삭제는 재조회로 생존을 확인하므로 이 조건이 없다.
-4. pack_id 태그가 없는 레거시 벡터. 두 함수 모두 pack_id 술어로만 벡터를 찾으므로 이 계약 밖이다.
-5. 입력에 있지만 이번 적재가 쓰기에 실패한 행. 입력 id 는 저장 전에 보호 집합에 들어간다. 공유 id 에서
+3. pack_id 태그가 없는 레거시 벡터. 두 함수 모두 pack_id 술어로만 벡터를 찾으므로 이 계약 밖이다.
+4. 입력에 있지만 이번 적재가 쓰기에 실패한 행. 입력 id 는 저장 전에 보호 집합에 들어간다. 공유 id 에서
    노드만 빠지고 입력 청크의 doc_sources 쓰기가 실패해 원본 행이 없으면, 재판정이 그 노드를
    `input_chunk_missing` 으로 보호하므로 그래프 노드와 슬롯이 남는다. 같은 원리로 노드 쓰기가 실패해
    그래프 행이 없으면 입력 노드 보류가 원본과 슬롯을 남긴다. 원본이나 그래프 행이 이전 값으로 남은 채
    갱신만 실패한 경우는 이 계약이 판별하지 않는다. 다음 실행의 적재가 행을 다시 쓴다(#161 소관).
-6. `live_pack_state` 의 관대한 chroma 열거. 응답에 `ids` 키가 없으면 빈 집합으로 접으므로 노드 벡터를
-   놓친다. 응답이 `get` 메서드를 지원하지 않거나 `ids` 가 `None` 이면 예외가 나서 `live_pack_state` 가
-   먼저 실패한다. 회수: 다음 증분의 열거가 성공하면 고아 정리가 지운다.
-7. 모양 판별이 AttributeError 로 끝나는 백엔드. `_vec_shape` 는 `hasattr` 를 쓰므로 모양 없음으로
+5. 모양 판별이 AttributeError 로 끝나는 백엔드. `_vec_shape` 는 `hasattr` 를 쓰므로 모양 없음으로
    분류된다(예: `enable_load_extension` 없는 sqlite3 빌드). 회수: 정상 환경의 다음 증분이나 팩 삭제
    재개.
 
 재현: `pytest tests/test_pack_load_r21_vector_first.py -q`(벡터 삭제 실패 주입, 저장소 변경 호출과
 저널 저장의 모든 지점에서 중단 주입과 재실행 회수, 확인할 수 없는 백엔드, 공유 id, 열거 불가 백엔드,
-chroma 삭제 뒤 생존, 대조군). 현재 상태 재판정과 대사 가용성 읽기:
+대조군). 현재 상태 재판정과 대사 가용성 읽기:
 `pytest tests/test_pack_load_r22_finalize_protect.py -q`(앵커 슬롯, 스냅샷 뒤 앵커와 타입과 소유 변경,
 사유 우선순위, 다음 실행 재인식, 사전 판정과 가드의 일치, 해석기와 손상 인접 엣지, 입력 노드 보류,
 `input_chunk_missing`, 첫 삭제 전 경고 순서, 재귀 한도를 낮춘 환경의 속성 깊이 경계 전수 검사, 청크
@@ -862,6 +845,7 @@ MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 
 | 노드, 엣지, 원문, 청크와 판본 쓰기, 포크의 복사본, 이동의 도착 팩, `backfill-pack-id --apply`가 행을 준 팩 | 바뀜 | 바뀜 |
 | 증분 적재의 정리와 마감 삭제, 이동의 출발 팩, 옛 원문만 지우는 판본 이관 | 그대로 | 바뀜 |
 | 팩 앵커 노드 쓰기, 상태와 공개 범위 변경 | 그대로 | 바뀜 |
+| `repair-rows --apply`가 고친 행의 팩과 그 행을 잃은 팩 | 그대로 | 바뀜 |
 | 다른 팩의 노드나 팩을 지울 때 함께 지워진 엣지와 문서의 소유 팩 | 그대로 | 바뀜 |
 | 읽기, 거부되거나 되돌린 쓰기, dry-run, 입력이 저장된 값과 같은 증분 적재와 판본 쓰기 | 그대로 | 그대로 |
 
@@ -873,7 +857,7 @@ MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 
 - `packs repair-registry`는 `updated_at`으로 `creating` 행의 나이를 잰다. 내용을 쓰는 동안에는 나이가 다시 0이 된다.
 - 저장소에 직접 쓰는 `scripts/`의 일회성 수리와 벤치 스크립트는 시각을 남기지 않는다. 새 내용 쓰기 경로를 만들면 저장이 성공한 자리에서 `ownership.record_pack_write`를 부르고 `tests/test_pack_dates.py`에 사례를 더한다.
 
-열의 이관과 옛 코드로 되돌리는 절차는 [이관 안내 15절](migrations.md#15-팩-주입-시각-열과-옛-코드로-되돌리기)에 있다.
+열의 이관과 옛 코드로 되돌리는 절차는 [이관 안내 16절](migrations.md#16-팩-주입-시각-열과-옛-코드로-되돌리기)에 있다.
 
 재현: `pytest tests/test_pack_dates.py -q`.
 
@@ -938,7 +922,7 @@ opencrab packs audit --all --file <백업 세트>/single.db
 - 다섯 파일 배치는 파일 사이에 공통 스냅숏이 없다(`snapshot`이 `per_file`). 읽기 트랜잭션을 열지 않으므로 서비스의 쓰기를 막지 않는다. 진단하는 동안 어느 파일이든 커밋이 있으면 `store_changed`(종료 코드 2)로 끝난다. 쓰는 프로세스가 없을 때 다시 실행한다. 쓰는 프로세스가 파일 하나를 확정하고 다음 파일을 아직 확정하지 않은 사이에 진단이 시작하고 끝나면 이 검사로도 알 수 없다. 결함이 나오면 쓰기가 끝난 뒤 다시 확인한다.
 - 팩 하나의 진단은 그 팩의 행과, 그 팩의 노드에 닿은 엣지만 읽는다. 벡터는 청크마다 파티션 값 하나를 더 읽는다. 팩 색인이 없는 표는 한 번 전체를 훑고 `full_scans`에 이름을 적는다. 메모리는 id 수가 아니라 묶음, 벡터 청크와 팩의 수를 따른다. 판정은 같다. 노드 문서와 원문의 팩 색인은 제품이 만들지 않는다.
 - 전체 진단은 모든 행을 읽는다. 서비스가 도는 저장소 대신 백업 세트를 `--file`로 볼 수 있다.
-- PostgreSQL 배치는 지원하지 않는다(종료 코드 2). Chroma나 pgvector를 쓰는 로컬 배치는 벡터 검사만 빠진다.
+- PostgreSQL 배치는 지원하지 않는다(종료 코드 2). pgvector를 쓰는 로컬 배치는 벡터 검사만 빠진다.
 
 시험: `pytest tests/test_pack_audit.py -q`. 검사마다 양성 대조군이 있다.
 
@@ -1167,3 +1151,62 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 - 값을 쓰는 단위는 배치별 트랜잭션이다. 쓴 뒤 같은 판정 함수로 전량을 다시 읽어 대사한다. 대사가 어긋나면 종료 코드 1을 낸다.
 - 유효한 space가 이미 있는 레코드는 그래프 값과 달라도 덮어쓰지 않는다. 문자열 `"[]"` 같은 컨테이너형 문자열은 무효로 보고 교체한다.
 - 재현: `pytest tests/test_backfill_space.py`.
+
+## 어긋난 행의 수리 (#951, #305)
+
+`opencrab packs repair-rows`는 `packs audit`이 찾은 노드 행을 고친다. 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다. id 하나의 그래프, 문서, 색인, 등록부와 벡터를 한 트랜잭션에서 바꿀 수 있는 배치이기 때문이다. 다른 배치는 `unsupported_backend`(종료 코드 2)다.
+
+```bash
+opencrab packs repair-rows --all                                # 계획. 팩 하나는 PACK_ID를 준다
+opencrab packs repair-rows --all --accept-graph-owner NODE_ID   # 공유 id의 소유를 확인한 계획
+opencrab packs repair-rows --all --apply --plan-sha256 HEX --backup-to DIR
+opencrab packs audit --all                                      # 수리 뒤 확인
+```
+
+운영 저장소에는 쓰는 서비스를 멈추고 적용한다. 계획의 `repairs`와 `skipped`를 읽고, 그 계획의 `plan_sha256`과 같은 범위와 `--accept-graph-owner`를 `--apply`에 준다. 그 사이 근거가 바뀌었으면 `plan_changed`로 거부한다. 적용은 먼저 `--backup-to`에 백업 세트를 만들고, 백업이 실패하면 아무 행도 바꾸지 않는다. 되돌리기는 그 세트의 복원이다.
+
+종료 코드 0은 계획했거나 모두 고친 것이다. 1은 거부했거나 고치지 못한 id가 있는 것이고, `failed`에 이유가 있다. 적용은 끝에 같은 범위를 다시 계획한다. 고칠 id가 남으면 `remaining`에 싣고 1로 끝난다. 다시 계획하지 못하면 `remaining`은 `null`이고 역시 1이다. 건너뛴 id는 실패가 아니다. 끝난 id는 다시 실행하면 계획에 나오지 않는다.
+
+### 고치는 방향
+
+- 그래프에 있는 노드와 엣지는 바꾸지 않는다. 문서, 등록부와 벡터를 그래프에 맞춘다.
+- 그래프에 없는 노드 문서는 지우지 않는다. 문서의 형, 공간과 속성으로 그래프에 되살린다. 그 문서 행은 바꾸지 않는다.
+- 어긋난 표만 쓴다. 벡터는 소유 팩이나 공간이 다를 때, 그리고 문서를 새로 쓰면서 본문이 달라질 때 다시 만든다. 원문이 있는 id의 벡터는 원문 본문으로 만들고 소유 팩만 비교한다.
+- id마다 트랜잭션 하나다. 쓰기 잠금 안에서 그 id의 행과 팩의 상태를 다시 읽어 계획과 비교한다. 확정하기 전에 진단 0건, BM25 색인, 벡터의 본문과 소유, 그래프와 엣지와 원문이 그대로인지를 확인한다. 하나라도 어긋나면 그 id를 전부 되돌린다.
+
+고치는 검사는 `graph_missing`, `document_missing`, `document_type_differs`, `document_space_differs`, `document_owner_differs`, `vector_owner_differs`, `registry_missing`, `registry_type_differs`다. 나머지는 `not_repaired`에 건수만 적는다.
+
+### 소유의 근거
+
+문서나 벡터가 그래프와 다른 팩의 것이면 어느 팩의 노드인지 정해야 한다. 계획의 `basis`가 그 근거다. 행을 내주는 팩은 `replaces_owner`에 적는다. 문서를 그래프로 다시 쓰면서 없어지거나 바뀌는 문서 속성의 수는 `document_values_replaced`에 적는다. 그 값은 백업 세트에만 남는다.
+
+| `basis` | 뜻 |
+|---|---|
+| `graph_and_document` | 그래프와 모든 문서의 팩이 같다. 벡터나 등록부만 어긋났다 |
+| `graph` | 문서가 없고 벡터가 다른 팩을 가리키지 않는다 |
+| `document` | 그래프에 없고, 원문과 벡터가 문서와 다른 팩을 가리키지 않는다 |
+| `source` | 그래프와 문서가 없고 원문만 있다 |
+| `graph_owner_edges` | 문서의 팩이 다르지만, 노드에 닿은 엣지가 모두 그래프 소유 팩의 것이다 |
+| `accepted` | 운영자가 `--accept-graph-owner`로 확인했다 |
+
+근거가 없으면 `no_owner_basis`로 건너뛰고 `evidence`에 표마다의 소유 팩과 팩별 엣지 수를 싣는다. `--accept-graph-owner`는 그래프의 소유를 맞는 것으로 확인할 뿐이다. 다른 팩에 주는 선택지는 없다. 소유가 다투는 id가 아니면 `accept_not_applicable`로 거부한다.
+
+### 건너뛰는 이유
+
+| 이유 | 뜻 |
+|---|---|
+| `no_owner_basis` | 소유 팩을 정할 근거가 없다 |
+| `source_owner_differs` | 원문의 팩이 그래프와 다르다 |
+| `source_without_pack_id` | 원문에 `pack_id`가 없다 |
+| `row_without_pack` | 소유 팩이 없는 행이 있다 |
+| `pack_not_writable` | 관련 팩이 이 사용자의 것이 아니거나 `ready`가 아니거나 삭제 중이다 |
+| `version_owned` | 판본 쓰기가 소유한 id다 |
+| `ambiguous_document` | 그래프에 없고 문서가 둘 이상의 공간에 있다 |
+| `graph_without_space` | 그래프 노드에 공간이 없다 |
+| `rejected` | 문서의 형, 공간이나 속성을 지금의 노드 쓰기가 받지 않는다 |
+| `bm25_stale` | 문서와 BM25 색인이 이미 어긋났다. `packs bm25-index rebuild`를 먼저 실행한다 |
+| `invalid_json` | 저장된 속성이나 메타데이터가 JSON 객체가 아니거나 같은 키가 둘이다 |
+
+결과와 로그에는 id, 고정된 이유와 예외의 형 이름만 싣는다. 적용은 실행 식별자(`run_id`)를 두고 `pack_repair` 이벤트를 남긴다. 경계는 `docs/observability-rules.md`에 있다. 색인 확인은 용어와 용어 수까지다. 용어별 빈도는 `packs bm25-index verify`가 본다.
+
+시험: `pytest tests/test_pack_repair_rows.py -q`.

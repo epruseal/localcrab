@@ -500,9 +500,9 @@ def mixed(request, tmp_path, monkeypatch):
 
 
 def _scope_where(spaces=None):
-    from opencrab.ontology.query import _build_chroma_where
+    from opencrab.ontology.query import _build_where
 
-    return _build_chroma_where(spaces=spaces, pack_ids=SCOPE)
+    return _build_where(spaces=spaces, pack_ids=SCOPE)
 
 
 def test_delete_pack_vectors_drops_the_cache_after_commit(mixed):

@@ -86,6 +86,34 @@ def test_content_write_moves_both_times(env, name):
     assert env.moved() == {PACK: IN}
 
 
+REMOVALS = {
+    "finalize": (lambda e: e.finalize(drop_nodes=["b"], drop_edges=[("a", "cites", "b")]), {PACK: OUT}),
+    "delete": (lambda e: e.delete(), {OTHER: OUT}),
+}
+
+
+@pytest.mark.parametrize("name", [*CONTENT_WRITES, *REMOVALS])
+def test_single_sqlite_records_inside_the_write_unit(tmp_path, monkeypatch, name):
+    """단일 SQLite의 쓰기는 잠금을 다시 잡지 않고 내용과 같은 단위에 시각을 남긴다."""
+    import opencrab.execution._sql as execution_sql
+
+    def outside(_sql):
+        raise AssertionError("recorded outside the write unit")
+
+    write, expected = REMOVALS.get(name) or (CONTENT_WRITES[name], {PACK: IN})
+    e = DatesEnv("single", tmp_path / "store", monkeypatch)
+    try:
+        if name == "delete":
+            e.cross_edge("o1", "a")
+            age(e.sql)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(execution_sql, "write_connection", outside)
+            write(e)
+        assert e.moved() == expected
+    finally:
+        e.close()
+
+
 def test_anchor_write_is_not_content(env):
     """앵커는 팩 자체의 기록이다. 내용을 넣지 않은 팩의 주입일은 비어 있다."""
     with principal_scope(env.principal):

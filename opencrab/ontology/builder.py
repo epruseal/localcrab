@@ -141,7 +141,7 @@ class OntologyBuilder:
         self._neo4j = neo4j
         self._mongo = mongo
         self._sql = sql
-        self._vec = vec  # Optional ChromaStore — if provided, add_node embeds each node
+        self._vec = vec  # Optional vector store — if provided, add_node embeds each node
 
     @staticmethod
     def _raise_graph_gate(exc: RuntimeError) -> None:
@@ -188,7 +188,7 @@ class OntologyBuilder:
         converge owner stamps, or transfer pack ownership. Every
         client-reachable path keeps the default.
 
-        ``pack_anchor`` (#170, design v4 §3.4) opts into writing ONE
+        ``pack_anchor`` (#170) opts into writing ONE
         specific node: the pack's own graph anchor. When True, the call must
         ALSO be shaped exactly like that anchor write -- ``space ==
         "resource"``, ``node_type == "Dataset"``, and ``node_id ==
@@ -237,7 +237,7 @@ class OntologyBuilder:
         ``_ingest_into_pack`` in ``opencrab/mcp/tools/pack.py``.
 
         ``write_vector`` (design v7 §4-C-3), default True, is not a gate
-        opt-in: when False the Chroma leg is skipped entirely and the receipt
+        opt-in: when False the vector leg is skipped entirely and the receipt
         records ``"skipped (raw copy)"`` under ``stores["vector"]`` instead
         of attempting a write. It exists because this leg unconditionally
         calls ``upsert_texts`` -- which re-embeds -- and issue #200
@@ -626,7 +626,7 @@ class OntologyBuilder:
         else:
             output["stores"]["sql"] = "unavailable"
 
-        # --- Chroma vector write ---
+        # --- Vector write ---
         if not write_vector:
             # design v7 §4-C-3: fork's raw node copy imports the original
             # embedding itself later (no re-embedding, #200) -- this leg
@@ -648,7 +648,7 @@ class OntologyBuilder:
                         # source 를 주던 유일한 근거가 지금 없애는 별칭이었다.
                         "source": str(props.get("pack_id") or ""),
                         "node_id": node_id,
-                        # #51 루트 픽스: space where-필터(query.py._build_chroma_where)가
+                        # #51 루트 픽스: space where-필터(query.py._build_where)가
                         # 매치할 키가 벡터 메타데이터에 없어 항상 0건이었다. 신규 벡터부터
                         # 기록한다 — 백필 전 기존 벡터는 여전히 없으므로 query.py 쪽에서
                         # 과도기 경고를 노출한다(sqlite_vec_store.py 주석 참조).
@@ -666,7 +666,7 @@ class OntologyBuilder:
                     logger.warning("노드 쓰기 %s/%s/%s reason=vector_write_failed", space, node_type, node_id)
                 else:
                     # #906: 이 쓰기가 임베딩을 하므로 임베딩 실패도 여기로 온다. 예외 형 연쇄만 싣는다.
-                    logger.warning("Chroma node write failed for %s: %s", node_id, redacted_chain_text(exc))
+                    logger.warning("Vector node write failed for %s: %s", node_id, redacted_chain_text(exc))
                 output["stores"]["vector"] = _safe_store_status(exc)
         else:
             output["stores"]["vector"] = "unavailable"
@@ -1208,7 +1208,7 @@ def store_write_succeeded(stores: dict[str, Any], key: str | None = None) -> boo
       have billed a future ``"okay"``/``"ok-error: ..."`` status too):
         "ok"                     — graph node/edge write, sql registry write
         f"ok (id={mongo_id})"    — document write (add_node)
-        f"ok (id={vector_id})"   — Chroma vector write (query.py ingest())
+        f"ok (id={vector_id})"   — vector write (query.py ingest())
 
       NOT recognized as success (on purpose):
         "audited"                 — edge audit log (builder.py

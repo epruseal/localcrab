@@ -13,9 +13,9 @@ Characterization tests for the interface service layer (MCP / CLI / HTTP).
 설계 노트
 ---------
 * node/edge 쓰기 경로는 결정적이므로 **실제 LocalGraphStore/LocalSQLDocStore/SQLStore/
-  ChromaStore**를 tmp_path 위에 띄워 실제 반환 dict를 박제한다 (기존 test_query_keyword_local
+  SqliteVecStore**를 tmp_path 위에 띄워 실제 반환 dict를 박제한다 (기존 test_query_keyword_local
   픽스처 패턴 + builder 직결).
-* query 경로는 ChromaStore 임베딩에 의존해 비결정적이므로, 기존 test_mcp_pack_aware.py가
+* query 경로는 임베딩에 의존해 비결정적이므로, 기존 test_mcp_pack_aware.py가
   쓰는 **hybrid=MagicMock** 방식으로 envelope 구조/pack 분기만 박제한다. 결과 값은 박지 않는다.
 * CLI / HTTP는 빈 store에서 결과가 결정적으로 비므로 그 경우의 응답 형식을 박제한다.
 """
@@ -60,7 +60,7 @@ def local_env(tmp_path, monkeypatch):
     if hasattr(get_settings, "cache_clear"):
         get_settings.cache_clear()
 
-    # 기본 EMBEDDING_BACKEND="openai" 이면 vector store(sqlite-vec/chroma)가 실제
+    # 기본 EMBEDDING_BACKEND="openai" 이면 vector store(sqlite-vec)가 실제
     # KURE EF(OpenAI 원격 서버 + GGUF 자동 다운로드 폴백)를 만든다. 이 파일의 CLI
     # query 경로(TestPackSelectionCLI)와 node/edge 쓰기 경로(TestNodeEdgeWriteMCP)가
     # 모두 실제 vector store를 거치므로, factory 레벨에서 목으로 대체해 CI에서
@@ -157,9 +157,9 @@ def mcp_local_ctx(local_stores, builder, local_principal):
 class _MockKureEF:
     """KURE 임베딩 EF 목(mock) — 네트워크 호출/GGUF 자동 다운로드 없이 결정적
     고정 차원 벡터를 반환한다. tests/test_resilient_embedding.py 의 _MockEF /
-    _MockFallback 패턴과 동일한 최소 프로토콜(callable + name())만 구현한다.
+    _MockFallback 패턴과 동일한 최소 프로토콜(callable)만 구현한다.
 
-    node/edge 쓰기 경로 박제는 실제 vector store(SqliteVecStore/ChromaStore)의
+    node/edge 쓰기 경로 박제는 실제 vector store(SqliteVecStore)의
     반환 dict 형태가 목적이지 임베딩 품질이 아니므로, factory._make_kure_embedding_function
     을 이걸로 대체해 ResilientEmbeddingFunction(OpenAI 원격 + GGUF 폴백) 의존을 없앤다.
     """

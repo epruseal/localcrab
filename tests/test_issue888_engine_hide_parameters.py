@@ -219,7 +219,7 @@ def test_pg_fork_reservation_failure_keeps_description_out_of_log(caplog):
 
 
 @pytest.fixture
-def local_stack(tmp_path):
+def local_stack(tmp_path, mock_embedding):
     from opencrab.ontology.query import HybridQuery
     from opencrab.stores.factory import (
         make_doc_store,
@@ -228,7 +228,7 @@ def local_stack(tmp_path):
         make_vector_store,
     )
 
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path), EMBEDDING_BACKEND="local")
+    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
     graph = make_graph_store(settings)
     docs = make_doc_store(settings)
     vec = make_vector_store(settings)

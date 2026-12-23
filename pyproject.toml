@@ -27,21 +27,16 @@ dependencies = [
     "pydantic>=2.0",
     "pydantic-settings>=2.0",
     "python-dotenv>=1.0",
-    "chromadb>=0.5",
-    # tokenizers: chromadb 전이 의존성이지만 상한을 직접 둔다(이슈 #854).
-    # tokenizers 1.0은 Tokenizer.enable_truncation/enable_padding을 없앴고
-    # chromadb 기본 임베딩(ONNX MiniLM)이 둘을 부르므로 그 임베딩을 쓰는
-    # Chroma 쓰기(EMBEDDING_BACKEND=local과 시험)가 실패한다.
-    # 해제 조건: tokenizers 1.x에서 기본 임베딩에 성공하는 chromadb 판이 나오면
-    # chromadb 하한을 그 판으로 올리고 이 줄을 지운다. 절차는
-    # docs/gate-recipes.md 1절 "tokenizers 상한".
-    "tokenizers<1",
+    # 스키마 팩(opencrab/schemas)이 YAML 파일을 읽는다.
+    "pyyaml>=6.0",
     "sqlite-vec>=0.1.9",
     # numpy: sqlite-vec binary 2단계 양자화(VECTOR_ANN=binary)의 sign-bit 패킹/
-    # hamming coarse(np.bitwise_count는 numpy 2.0+)/int8 rerank. chromadb 전이
-    # 의존성이지만 opencrab가 직접 import 하므로 명시.
+    # hamming coarse(np.bitwise_count는 numpy 2.0+)/int8 rerank.
     "numpy>=2.0",
     "sqlalchemy>=2.0",
+    # tzdata: 판본 좌표가 IANA 시간대 이름을 받는다. 배포판에 따라 시스템 자료에 옛 이름(예: US/Pacific)이
+    # 없고, 저장한 상태에는 이 패키지의 판을 적는다. 전에는 chromadb가 끌어왔다.
+    "tzdata>=2024.1",
     "psycopg2-binary>=2.9",
     "fastapi>=0.110",
     "uvicorn>=0.28",
@@ -89,7 +84,6 @@ dev = [
     "ruff==0.17.7",
     "mypy>=1.10",
     # packaging/agent-plugin 검증기(canonical_validate)의 직접 의존 (#246).
-    # chromadb 전이 의존으로도 설치되지만 직접 사용 의존은 직접 선언한다.
     "jsonschema>=4",
 ]
 # EMBEDDING_BACKEND=openai 의 로컬 GGUF 폴백(LlamaCppEmbeddingFunction)에 필요.
@@ -97,6 +91,8 @@ dev = [
 # 불필요한 빌드 의존성(llama-cpp-python은 네이티브 빌드)이기 때문.
 gguf = [
     "llama-cpp-python>=0.3",
+    # GGUF 파일이 없을 때의 자동 다운로드.
+    "huggingface_hub>=0.23",
 ]
 # STORAGE_MODE=pg (PGGraphStore/PgDocStore/PgVectorStore, 4스토어 PostgreSQL
 # 통합) 에 필요. sqlalchemy/psycopg2-binary 는 이미 기본 dependencies 에 있음

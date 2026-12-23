@@ -25,7 +25,6 @@ import sqlite3
 import subprocess
 import sys
 import traceback
-import types
 import uuid
 from pathlib import Path
 from typing import Any
@@ -35,7 +34,7 @@ import pytest
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
-from opencrab.observability.url_text import HIDDEN_URL, redacted_host, redacted_url
+from opencrab.observability.url_text import HIDDEN_URL, redacted_url
 from opencrab.stores._pg_url import (
     DatabaseConnectError,
     UnparseableDatabaseURLError,
@@ -185,13 +184,6 @@ class TestRedactedUrl:
     @pytest.mark.parametrize("url", ["sqlite:////abs/opencrab.db", "sqlite:///:memory:", "http://localhost:8000"])
     def test_urls_without_secrets_render_unchanged(self, url: str) -> None:
         assert redacted_url(url) == url
-
-    def test_redacted_host(self) -> None:
-        assert redacted_host("chroma.local") == "chroma.local"
-        assert redacted_host(f"http://u:{SECRET}@127.0.0.1") == "http://u:***@127.0.0.1"
-        assert redacted_host(f"u:{SECRET}@127.0.0.1") == HIDDEN_URL
-        assert redacted_host(None) == HIDDEN_URL
-
 
 # ---------------------------------------------------------------------------
 # opencrab.stores._pg_url: parse and connect errors carry no input text
@@ -350,16 +342,6 @@ class _EchoError(Exception):
     """A driver error that quotes its input, as some parse errors do."""
 
 
-def _fake_chroma(monkeypatch: pytest.MonkeyPatch) -> None:
-    chroma = types.ModuleType("chromadb")
-
-    def http_client(host: str = "", **_: Any) -> Any:
-        raise _EchoError(f"bad host {host}")
-
-    chroma.HttpClient = http_client  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "chromadb", chroma)
-
-
 def test_graph_identity_dangling_report_has_no_password(capsys: pytest.CaptureFixture[str]) -> None:
     class Store:
         def count_dangling_edges(self) -> int:
@@ -390,19 +372,6 @@ class TestProductLogs:
         finally:
             store.close()
 
-    def test_chroma_unavailable_warning_has_no_password(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        from opencrab.stores import chroma_store
-
-        _fake_chroma(monkeypatch)
-        caplog.set_level(logging.WARNING, logger=chroma_store.__name__)
-        store = chroma_store.ChromaStore(host=f"http://u:{SECRET}@127.0.0.1", port=1, collection_name="c")
-        assert not store.available
-        assert_no_secret(caplog.text)
-        assert "ChromaDB unavailable (http://u:***@127.0.0.1:1): _EchoError" in caplog.text
-
-
 # ---------------------------------------------------------------------------
 # A bad percent-encoding through the real entry points (lead ruling on finding 4)
 #
@@ -430,7 +399,6 @@ def _entry_env(tmp_path: Path, **extra: str) -> dict[str, str]:
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(SCRIPTS_DIR), env.get("PYTHONPATH", "")) if p)
     env["COLUMNS"] = "100000"  # rich must not wrap a marker across two lines
     env["PGCONNECT_TIMEOUT"] = "5"
-    env["ANONYMIZED_TELEMETRY"] = "False"  # chromadb: no outbound telemetry from a test
     env.update(extra)
     return env
 
@@ -538,7 +506,7 @@ class TestBadPercentThroughEntryPoints:
         )
         proc = _run_entry(
             tmp_path, ["-c", code], STORAGE_MODE="pg", POSTGRES_URL=ALL_INPUTS[name],
-            VECTOR_BACKEND="pgvector", EMBEDDING_BACKEND="minilm",
+            VECTOR_BACKEND="pgvector",
         )
         assert_no_secret(proc.stdout + proc.stderr)
         if name == "bad_percent":

@@ -1,7 +1,7 @@
 """Shared test helpers for vector-store parity/concurrency tests.
 
-A deterministic embedding function (text -> fixed unit vector) lets Chroma and
-sqlite-vec be compared exactly: both backends embed the same text to the same
+A deterministic embedding function (text -> fixed unit vector) lets sqlite-vec
+and pgvector be compared exactly: both backends embed the same text to the same
 vector, so any divergence is a backend bug, not embedding noise. No network /
 LM Studio / GGUF dependency.
 """
@@ -19,20 +19,14 @@ import pytest
 
 class MockEF:
     """Deterministic embedding function with the same interface as the real
-    EFs (``__call__(list[str]) -> list[list[float]]``, ``embed_query``,
-    ``name``). Vectors are pseudo-random unit vectors seeded by sha256(text)."""
+    EFs (``__call__(list[str]) -> list[list[float]]``). Vectors are
+    pseudo-random unit vectors seeded by sha256(text)."""
 
     def __init__(self, dim: int = 32) -> None:
         self._dim = dim
 
     def __call__(self, input: list[str]) -> list[list[float]]:  # noqa: A002
         return [self._vec(t) for t in input]
-
-    def embed_query(self, input: list[str]) -> list[list[float]]:  # noqa: A002
-        return self.__call__(input)
-
-    def name(self) -> str:
-        return "mock_ef"
 
     def _vec(self, text: str) -> list[float]:
         seed = hashlib.sha256(text.encode()).digest()
@@ -64,18 +58,6 @@ def build_vector_store(
     directly is what keeps the pg branch's env-skip and per-test table name."""
     if ef is None:
         ef = MockEF(dim)
-    if backend == "chroma":
-        from opencrab.stores.chroma_store import ChromaStore
-
-        return ChromaStore(
-            host="localhost",
-            port=0,
-            collection_name="vtest",
-            local_mode=True,
-            local_path=str(tmp_path / "chroma"),
-            embedding_function=ef,
-            **kwargs,
-        )
     if backend == "sqlite-vec":
         from opencrab.stores.sqlite_vec_store import SqliteVecStore
 

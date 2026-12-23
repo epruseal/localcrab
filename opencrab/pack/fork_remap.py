@@ -23,8 +23,8 @@ fork 호출마다 하나의 salt로 모든 콘텐츠 id를 결정적으로 재�
    앵커 노드 자체와 그 벡터는 앵커 생성 경로(`add_node(..., pack_anchor=True)`)가
    새로 만든다. **호출자가 이 매핑 항목을 "앵커를 복사하라"는 뜻으로 읽고
    `mapping[src_anchor]` 를 새 노드 id 로 써서 앵커를 한 번 더 쓰면, 벡터
-   임포트에서 같은 id 로 두 번째 ADD 가 걸려 배치 전체가 거부된다**(chroma 는
-   배치 거부, sqlite-vec 은 트랜잭션 롤백, pgvector 는 IntegrityError) — 새
+   임포트에서 같은 id 로 두 번째 ADD 가 걸려 배치 전체가 거부된다**(sqlite-vec 은
+   트랜잭션 롤백, pgvector 는 IntegrityError) — 새
    앵커는 제목·설명이 달라 원본 앵커 벡터를 재사용하는 것도 의미상 틀리다.
 
 3. 참조 키 재작성(H3). 순회 도메인은 **최상위 scalar `str` 값**으로 못박는다 —

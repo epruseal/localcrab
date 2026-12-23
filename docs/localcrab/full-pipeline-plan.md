@@ -17,8 +17,7 @@ User-facing wrappers and deployment assets should use `localcrab`.
 
 1. Core ontology stores and MCP tools — done
    - local graph store (SQLite by default; `STORAGE_MODE=pg` unifies all stores on PostgreSQL)
-   - local vector store (sqlite-vec by default; Chroma as an alternate backend,
-     pgvector under `STORAGE_MODE=pg`)
+   - local vector store (sqlite-vec by default; pgvector under `STORAGE_MODE=pg`)
    - local document store (SQLite-backed `LocalSQLDocStore`, not JSON)
    - MCP server exposed as `localcrab` (stdio, or direct Streamable HTTP via `serve --transport http`)
 

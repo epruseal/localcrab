@@ -33,16 +33,12 @@ ENV_CONTRACT: dict[str, str] = {
     "STORAGE_MODE": "설정 소스 선택",
     "LOCAL_DATA_DIR": "상태 위치",
     "POSTGRES_URL": "외부 전송 결정",
-    "CHROMA_HOST": "외부 전송 결정",
-    "CHROMA_PORT": "외부 전송 결정",
-    "CHROMA_COLLECTION": "튜너블",
     "EMBEDDING_BACKEND": "외부 전송 결정",
     "OPENAI_API_BASE": "외부 전송 결정",
     "OPENAI_EMBED_MODEL": "튜너블",
     "OPENAI_API_KEY": "외부 전송 결정",
     "EMBED_DIM": "튜너블",
     "OPENAI_TIMEOUT": "튜너블",
-    "CHROMA_LOCK_TIMEOUT": "튜너블",
     # #69: file_lock()/acquire_file_lock() 의 timeout 생략 기본값. write.lock
     # 을 포함해 opencrab/mcp/tools 의 모든 쓰기 도구가 거치는 _write_lock() 이
     # 이 경로를 타므로 serve 도달 경로다.
