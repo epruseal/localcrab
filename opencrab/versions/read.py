@@ -1102,6 +1102,28 @@ def node_snapshot(node_id: str, packs: list[str], *, graph: Any, docs: Any, vec:
         raise
 
 
+def node_of_source(source_id: str, packs: list[str], *, graph: Any, docs: Any, vec: Any,
+                   sql: Any) -> tuple[str, dict[str, Any]] | None:
+    """개정본 원문이 속한 개정본의 id와 노드(#1120). 개정본의 원문이 아니거나 범위 밖이면 ``None``이다.
+
+    판본을 설치하지 않은 저장소에는 예약 접두사를 가진 옛 일반 행이 있을 수 있으므로 표의 짝으로 정한다.
+    """
+    from opencrab.versions.schema import is_content_id
+
+    if not is_content_id(source_id):
+        return None
+    try:
+        with read_tx.open_reader(graph=graph, docs=docs, vec=vec, sql=sql) as r:
+            row = r.one("source:revision", f"SELECT content_id FROM {r.table('content_sources')} "
+                        "WHERE source_id = :s", {"s": source_id})
+            node = _scoped_node_row(r, str(row[0]), packs) if row else None
+            return (str(row[0]), r.graph.scoped_node_props(node)) if node else None
+    except ReadError as exc:
+        if exc.error == read_tx.UNAVAILABLE:
+            return None
+        raise
+
+
 def _scoped_node_row(r: read_tx.Reader, node_id: str, packs: list[str]) -> tuple | None:
     """``get_node_by_id_scoped``의 질의를 이 트랜잭션에서 실행한다. 손상 JSON 재시도도 같다.
 

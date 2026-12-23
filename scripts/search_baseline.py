@@ -503,9 +503,18 @@ class HashEmbedding:
 
 
 class NoGraph:
-    """Graph store stand-in that turns the graph leg off (design section 2)."""
+    """Graph store stand-in that turns the graph leg off (design section 2).
 
-    available = False
+    It is a graph without nodes. A store that is not available is a failure (#1128).
+    """
+
+    available = True
+
+    def find_neighbors(self, **_kwargs: Any) -> list[dict[str, Any]]:
+        return []
+
+    def get_node_by_id_scoped(self, *_args: Any) -> None:
+        return None
 
 
 def _principal(user_id: str) -> Any:

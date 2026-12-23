@@ -72,11 +72,9 @@ def refuse_stale_shared_secret_env() -> None:
             "Found in this process's environment. If you did not export it "
             "yourself, check whatever launched the process (a docker-compose "
             "environment: entry, a systemd unit's Environment=, a wrapper "
-            "script) -- and, when running apps/api, the repository root .env "
-            "or apps/.env, which that entry point loads into the environment "
-            "at import time (#88). Other entry points do not read those "
-            "files into the environment, so a value left only in a .env "
-            "file is not what triggered this."
+            "script). No entry point reads a .env file into the environment "
+            "(#88), so a value left only in a .env file is not what "
+            "triggered this."
         )
 
 
@@ -628,9 +626,9 @@ def require_local_principal() -> Principal:
     from opencrab.stores.factory import make_auth_sql_store, refuse_unready_folder
 
     settings = get_settings()
-    if settings.single_sqlite_file:
-        # 단일 root의 사용자는 병합 입력에서 온다. init과 bootstrap-on-empty는 사용자를 만들지 않으므로
-        # 그 안내를 따르면 막다른 길이다(#671).
+    if settings.single_sqlite_file and not settings.single_file_detected:
+        # SINGLE_SQLITE_FILE을 적은 배포에서는 init과 bootstrap-on-empty가 사용자를 만들지 않으므로
+        # 그 안내를 따르면 막다른 길이다(#671). 폴더에서 찾은 root에서는 init이 만든다(#973).
         message = _SINGLE_NOT_BOOTSTRAPPED
     else:
         message = (

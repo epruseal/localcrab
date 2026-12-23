@@ -493,6 +493,47 @@ def test_a_leg_that_failed_only_in_the_whole_scope_search_fails_the_pool(world, 
     assert capsys.readouterr().err.strip() == "ERROR leg_error_fts: node" and asked == ["node one"]
 
 
+@pytest.mark.parametrize(("leg", "store", "method", "good"), [
+    ("fts", "docs", "keyword_search", 2), ("vector", "vector", "query", 2), ("bm25", "docs", "node_bm25_search", 3)])
+def test_a_leg_that_failed_only_when_the_pool_asks_it_alone(world, monkeypatch, capsys, leg, store, method, good):
+    """pool의 두 질의가 성공한 뒤 레그 하나를 직접 부를 때의 실패다. 키워드의 셋 가운데 하나는 자동 선택의 탐침이다."""
+    _prepare(world)
+    original, asked = qe.Legs.__init__, []
+
+    def broken(self, ctx):
+        call = getattr(ctx[store], method)
+
+        def late(*args, **kwargs):
+            asked.append(1)
+            if len(asked) > good:
+                raise RuntimeError("비밀 자료")
+            return call(*args, **kwargs)
+        setattr(ctx[store], method, late)
+        original(self, ctx)
+
+    monkeypatch.setattr(qe.Legs, "__init__", broken)
+    assert qe.main(_args(world, "pool", "pool")) == 1
+    assert capsys.readouterr().err.strip() == f"ERROR leg_error_{leg}: node"
+
+
+@pytest.mark.parametrize("command", ["run", "pool"])
+def test_a_query_whose_legs_all_failed_names_a_leg(world, monkeypatch, capsys, command):
+    _prepare(world)
+    original = qe.Legs.__init__
+
+    def broken(self, ctx):
+        def fail(*_args, **_kwargs):
+            raise RuntimeError("비밀 자료")
+        for _leg, store, method in qe.Legs.SITES[:3]:
+            setattr(ctx[store], method, fail)
+        original(self, ctx)
+
+    monkeypatch.setattr(qe.Legs, "__init__", broken)
+    assert qe.main(_args(world, command, "out")) == 1
+    error = capsys.readouterr().err
+    assert "leg_error_bm25" in error and "비밀" not in error and "unexpected" not in error
+
+
 def test_auto_pack_run_keeps_the_chosen_pack(world, capsys):
     _prepare(world)
     assert qe.main([*_args(world, "run", "auto.json"), "--auto-pack"]) == 0

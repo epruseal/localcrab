@@ -390,11 +390,13 @@ def test_t8_destination_inside_root_refused(tmp_path, monkeypatch):
 
 
 def test_t9_cli_without_single_setting_refuses_single_root(tmp_path, monkeypatch, capsys):
-    """T9: SINGLE_SQLITE_FILE 없이 단일 root를 받는 CLI는 B11로 거부한다."""
+    """T9: SINGLE_SQLITE_FILE 없이 인가되지 않은 단일 root를 받는 CLI는 B11로 거부한다. 인가된 root는 연다(#973)."""
     from opencrab.config import get_settings
     from opencrab.stores import backup as bk
+    from tests.test_factory_single_file import _write_ledger_state
 
     built = _authorized_and_pointed(tmp_path, monkeypatch)
+    _write_ledger_state(built.root, "ready")
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
     get_settings.cache_clear()
     before = _names(built.root)

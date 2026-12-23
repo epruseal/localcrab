@@ -38,7 +38,7 @@ opencrab init
 # 현재 디렉토리에 .env 생성(LOCAL_DATA_DIR 등 기본 설정 포함) + 데이터 폴더(sqlite 모드에서 없으면), 로컬 사용자와 첫 토큰 1회 생성
 ```
 
-설정은 실제 환경변수, 현재 디렉터리의 `.env`, 표준 환경 파일(`~/.openclaw/localcrab-kure.env`, `LOCALCRAB_ENV_FILE`로 바꿀 수 있음) 순으로 읽는다. 앞의 것이 뒤의 것을 덮는다. `LOCAL_DATA_DIR`의 기본값은 `~/.local/share/localcrab`이다. `SINGLE_SQLITE_FILE`을 쓰는 단일 root에서는 `opencrab init`이 거부된다(사용자와 토큰은 병합 입력에서 온다).
+설정은 실제 환경변수, 현재 디렉터리의 `.env`, 표준 환경 파일(`~/.openclaw/localcrab-kure.env`, `LOCALCRAB_ENV_FILE`로 바꿀 수 있음) 순으로 읽는다. 앞의 것이 뒤의 것을 덮는다. `LOCAL_DATA_DIR`의 기본값은 `~/.local/share/localcrab`이다. `SINGLE_SQLITE_FILE`을 적었으면 `opencrab init`이 거부된다(사용자와 토큰은 병합 입력에서 온다).
 
 ### 3. 실행
 
@@ -56,7 +56,7 @@ opencrab serve
 | 벡터 | `SqliteVecStore` | `vectors.db` |
 | SQL | SQLStore (SQLite) | `opencrab.db` |
 
-**단일 파일 배치(선택, 기본 꺼짐):** `SINGLE_SQLITE_FILE`에 root 안 `single.db`의 절대 경로를 주면 graph, doc, vector, sql 저장소가 한 SQLite 파일을 나눠 쓴다. root에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`이 있고 `STORAGE_MODE=sqlite`, sqlite-vec 벡터 백엔드, `LOCAL_DATA_DIR`=root가 전제다. 다섯 파일 디렉터리를 root로 바꾸는 절차와 도구는 [마이그레이션](#마이그레이션)을 본다. 지원 스키마의 단일 모드는 팩 증분 노드, 청크와 마감 삭제를 처리한다. 운영자 `delete_pack`은 콘텐츠와 등록부 및 팩 세대를 한 트랜잭션으로 삭제하며 외부 저널을 만들지 않는다. 명령은 `opencrab packs delete`이고 MCP와 REST 삭제 도구는 없다. 로더는 진입과 실제 쓰기 단위에서 필요한 구성을 확인한다. 노드 빌더는 임베딩 뒤 실제 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 직접 청크는 미사용 노드 등록부와 BM25를 요구하지 않는다. 행별 소유 충돌은 해당 행을 보존하고 전체 요청 키와 고정 사유 코드로 경고한다. 설계와 지원하지 않는 기능은 [docs/issue-671-single-db-conversion.md](./docs/issue-671-single-db-conversion.md)에 있다.
+**단일 파일 배치(선택, 기본 꺼짐):** graph, doc, vector, sql 저장소가 한 SQLite 파일을 나눠 쓴다. `LOCAL_DATA_DIR`이 단일 root이면 스스로 알아보므로 `SINGLE_SQLITE_FILE`은 비워 두어도 된다. root에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`이 있고 `STORAGE_MODE=sqlite`, sqlite-vec 벡터 백엔드, `LOCAL_DATA_DIR`=root가 전제다. 다섯 파일 디렉터리를 root로 바꾸는 절차와 도구는 [마이그레이션](#마이그레이션)을 본다. 지원 스키마의 단일 모드는 팩 증분 노드, 청크와 마감 삭제를 처리한다. 운영자 `delete_pack`은 콘텐츠와 등록부 및 팩 세대를 한 트랜잭션으로 삭제하며 외부 저널을 만들지 않는다. 명령은 `opencrab packs delete`이고 MCP와 REST 삭제 도구는 없다. 로더는 진입과 실제 쓰기 단위에서 필요한 구성을 확인한다. 노드 빌더는 임베딩 뒤 실제 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 직접 청크는 미사용 노드 등록부와 BM25를 요구하지 않는다. 행별 소유 충돌은 해당 행을 보존하고 전체 요청 키와 고정 사유 코드로 경고한다. 설계와 지원하지 않는 기능은 [docs/issue-671-single-db-conversion.md](./docs/issue-671-single-db-conversion.md)에 있다.
 
 > 벡터 백엔드는 정하지 않으면 `STORAGE_MODE`를 따릅니다. 상세: [벡터 스토어 백엔드 섹션](#벡터-스토어-백엔드-vector_backend), [벡터 백엔드 매트릭스](./docs/vector-backends.md).
 
@@ -168,7 +168,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 
 | 명령어 | 설명 |
 |--------|------|
-| `opencrab init` | `.env` 생성(`--force`로 덮어쓰기) + 데이터 폴더(sqlite 모드에서 없으면), 로컬 사용자와 첫 토큰 생성. 단일 root에서는 거부 |
+| `opencrab init` | `.env` 생성(`--force`로 덮어쓰기) + 데이터 폴더(sqlite 모드에서 없으면), 로컬 사용자와 첫 토큰 생성. 사용자가 있으면 그대로 둔다. `SINGLE_SQLITE_FILE`을 적었으면 거부 |
 | `opencrab --version` | 설치 메타데이터의 패키지 버전 출력(editable 설치는 재설치 전까지 옛 값, [마이그레이션 10절](./docs/migrations.md#10-배포-절차와-editable-설치)) |
 | `opencrab serve` | MCP 서버 시작 (stdio 기본; `--transport http` 로 Streamable HTTP). 인증은 사용자별 토큰 필수 |
 | `opencrab user add\|list\|disable\|enable` | 사용자 관리 (`add --local`은 stdio/CLI 로컬 주체로 묶음) |
@@ -250,7 +250,7 @@ python -m opencrab.stores.backup --to <백업경로>             # 서비스 실
 python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별자>   # 쓰기 없이 검증
 ```
 
-서비스 중지와 재기동이 필요 없다. 이 명령을 직접 실행할 때 읽기는 `write.lock`에 막히지 않는다. 쓰기는 백업이 `write.lock`을 쥔 구간만 기다린다. WAL 모드 파일은 그 구간에 고정만 하므로 짧고, WAL이 아닌 SQLite 파일과 디렉터리형 대상은 잠금 안에서 복사하므로 크기에 비례해 늘어난다. 이 명령을 부르는 스크립트가 이미 `write.lock`을 쥐고 있으면 그 스크립트가 풀 때까지 쓰기가 기다린다. 다른 저장소나 다른 장치의 작업이 도는 중에도 같은 명령을 쓴다. 파일 사이 정렬 보장의 범위(`write.lock`을 지키는 쓰기 주체에 한함), `--verify`의 한계, 복원 절차(복원은 서비스를 멈추고 한다), 부하 제한 예시는 [docs/live-backup.md](./docs/live-backup.md)에 있다. `SINGLE_SQLITE_FILE`을 쓰는 단일 root는 같은 명령이 `single.db`와 `billing.db`만 담은 세트를 만들고, 서비스가 도는 중에 만든 단일 root 세트는 `single.db`와 `billing.db`를 같은 커밋 시점의 상태로 담는다. 백업이 `billing.db.lock`을 쥐는 동안 질의의 이벤트 기록은 기다릴 수 있다(범위와 한계는 `docs/live-backup.md`). 복원은 `python -m opencrab.stores.single_restore <세트>`(기본 dry-run, `--apply`로 적용)다.
+서비스 중지와 재기동이 필요 없다. 이 명령을 직접 실행할 때 읽기는 `write.lock`에 막히지 않는다. 쓰기는 백업이 `write.lock`을 쥔 구간만 기다린다. WAL 모드 파일은 그 구간에 고정만 하므로 짧고, WAL이 아닌 SQLite 파일과 디렉터리형 대상은 잠금 안에서 복사하므로 크기에 비례해 늘어난다. 이 명령을 부르는 스크립트가 이미 `write.lock`을 쥐고 있으면 그 스크립트가 풀 때까지 쓰기가 기다린다. 다른 저장소나 다른 장치의 작업이 도는 중에도 같은 명령을 쓴다. 파일 사이 정렬 보장의 범위(`write.lock`을 지키는 쓰기 주체에 한함), `--verify`의 한계, 복원 절차(복원은 서비스를 멈추고 한다), 부하 제한 예시는 [docs/live-backup.md](./docs/live-backup.md)에 있다. `SINGLE_SQLITE_FILE`을 쓰는 단일 root는 같은 명령이 `single.db`와 `billing.db`만 담은 세트를 만들고, 서비스가 도는 중에 만든 단일 root 세트는 `single.db`와 `billing.db`를 같은 커밋 시점의 상태로 담는다. 백업이 `billing.db.lock`을 쥐는 동안 질의의 이벤트 기록은 기다릴 수 있다(범위와 한계는 `docs/live-backup.md`). 복원은 `python -m opencrab.stores.single_restore <세트>`(기본 dry-run, `--apply`로 적용)다. `LOCAL_DATA_DIR`이 새 폴더이면 같은 명령이 그 폴더에 root를 만든다.
 
 ---
 
@@ -439,7 +439,7 @@ opencrab serve
 
 | 환경변수 | 기본값 | 설명 |
 |----------|--------|------|
-| `SINGLE_SQLITE_FILE` | _(비어 있음 = 다섯 파일 배치)_ | 단일 root 안 `single.db`의 절대 경로. 설정하면 `STORAGE_MODE=sqlite`, sqlite-vec, `LOCAL_DATA_DIR`=root가 전제다. [마이그레이션](#마이그레이션) |
+| `SINGLE_SQLITE_FILE` | _(비어 있음 = 데이터 폴더의 배치를 따름)_ | 단일 root 안 `single.db`의 절대 경로. 비워 두면 `LOCAL_DATA_DIR`이 단일 root인지 스스로 본다. 단일 root는 `STORAGE_MODE=sqlite`, sqlite-vec, `LOCAL_DATA_DIR`=root가 전제다. [마이그레이션](#마이그레이션) |
 | `LOCAL_DATA_DIR` | `~/.local/share/localcrab` | 데이터 디렉터리. PostgreSQL 모드에서도 쓰기 잠금과 삭제 저널을 둔다. 한 PostgreSQL의 팩에 쓰는 프로세스는 모두 같은 디렉터리를 써야 하고, 다르면 쓰기를 거부한다(#947) |
 | `STORAGE_MODE` | `sqlite` | `sqlite` \| `pg`(PostgreSQL). 옛 이름 `local`도 받아 `sqlite`로 바꾸고 경고를 한 번 남긴다 |
 | `COMPOSE_STORAGE_MODE` | _(없음)_ | `docker compose`의 REST 앱이 쓰는 `STORAGE_MODE`. 새 배포는 `.env`에 `pg`를 적는다. 정하지 않으면 REST 앱이 시작을 거부한다 |
@@ -457,7 +457,7 @@ opencrab serve
 | `OPENCRAB_CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | REST 앱(`apps/api`)의 CORS 허용 출처(쉼표 구분). 빈 값으로 두면 교차 출처 접근을 모두 막는다(wildcard로 열리지 않는다) |
 | `OPENCRAB_BOOTSTRAP_ON_EMPTY` | _(꺼짐)_ | `1`이면 stdio MCP 서버가 로컬 사용자가 없을 때 시작하면서 자동으로 만든다. `STORAGE_MODE=sqlite`와 명시한 `LOCAL_DATA_DIR`가 필요하다. 저장소 파일이 일부만 있는 폴더에는 만들지 않고 이유를 알린다. 비어 있거나 `0`은 꺼짐이고 그 밖의 값은 기동을 거부한다. 단일 파일 배치에서는 사용자를 만들지 않는다 |
 | `OPENCRAB_TIER` | `free` | REST 앱의 등급(`free` \| `pro` \| `api`, 그 밖의 값은 `free`). `free`는 벡터와 소스 수에 상한을 둔다 |
-| `PORT` | `8001` | `python -m apps.api.main`으로 띄운 REST 앱의 포트(`0.0.0.0`에 바인드한다. 루프백만 열려면 `uvicorn --host 127.0.0.1`을 쓴다) |
+| `PORT` | `8001` | `python -m apps.api.main`으로 띄운 REST 앱의 포트(`0.0.0.0`에 바인드한다. 루프백만 열려면 `uvicorn apps.api.main:app --host 127.0.0.1 --ws none`을 쓴다. `--ws none`이 없으면 DEBUG 로그에 WebSocket 요청의 `Authorization` 헤더가 남는다) |
 | `JSONL_SHARD_LIMIT` | `41943040` (40 MiB) | Pack JSONL 샤드 하나의 바이트 상한 |
 | `EMBED_WINDOW_CHARS` | `9000` | 임베딩 입력이 이 글자 수를 넘으면 윈도우로 나눠 임베딩한 뒤 평균 풀링한다 |
 | `OPENCRAB_BM25_DB_INDEX` | `1` | `0`이면 영속 노드 BM25 색인을 쓰지 않는다([issue-541](./docs/issue-541-db-bm25.md)) |

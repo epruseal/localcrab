@@ -25,10 +25,32 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 ### Streamable HTTP 전송 (modern 단일 요청)
 
 - 표준 헤더 필수: `MCP-Protocol-Version`(바디 `_meta` 값과 일치), `Mcp-Method`(바디 method 와 일치), `tools/call` 은 `Mcp-Name`(바디 `params.name` 과 일치, `=?base64?…?=` sentinel 디코딩 지원). 위반 → 400 + **-32020**. **헤더 검증이 바디 검증보다 먼저다**: `_meta` 없는 `server/discover` 는 HTTP 에서 -32020, stdio(헤더 계층 없음)에서 -32602.
-- 상태 매핑: 미지 메서드 -32601 → **404**, 검증 계열(-32700/-32600/-32602/-32020/-32021/-32022) → **400**, 그 외(-32603 포함)는 종전대로 200 (스펙 무규정 — 최소 이탈). **legacy 비활성(modern-only) 구성에서는 이 매핑이 모든 단일 요청에 적용된다(#250)**: legacy 형상 요청의 거부도 400 이고, 오류 봉투는 이 status 정합 수정 전후로 불변이다(같은 구성에서 HTTP status 만 바뀐다). 같은 구성에서 배열 바디(빈 배열 포함)와 비객체 바디는 400 + -32600 단일 오류 객체로, legacy 형상 알림은 400 빈 바디로 거부된다.
-- JSON-RPC **배치 배열은 legacy 전용 LocalCrab 확장**이다 (2026-07-28 은 POST 당 요청 1건). modern 표식(원소의 modern `_meta`·`server/discover`·비-dict `_meta`, 또는 modern 버전 헤더)이 있는 배열은 400 + -32600.
+- 상태 매핑: 미지 메서드 -32601 → **404**, 검증 계열(-32700/-32600/-32602/-32020/-32021/-32022) → **400**, 그 외(-32603 포함)는 종전대로 200 (스펙 무규정 — 최소 이탈). **legacy 비활성(modern-only) 구성에서는 이 매핑이 모든 단일 요청에 적용된다(#250)**: legacy 형상 요청의 거부도 400 이고, 오류 봉투는 이 status 정합 수정 전후로 불변이다(같은 구성에서 HTTP status 만 바뀐다). 같은 구성에서 배열 바디(빈 배열 포함)는 400 + -32600 단일 오류 객체로, legacy 형상 알림은 400 빈 바디로 거부된다. 객체도 배열도 아닌 바디는 모든 구성에서 400 + -32600이다(#1051. 전에는 legacy를 켠 구성이 500을 냈다).
+- JSON-RPC **배치 배열은 legacy 전용 LocalCrab 확장**이다 (2026-07-28 은 POST 당 요청 1건). modern 표식(원소의 modern `_meta`·`server/discover`·비-dict `_meta`, 또는 modern 버전 헤더)이 있는 배열은 400 + -32600. 받아들인 배열 안에 객체가 아닌 원소가 있으면 그 원소에만 `id`가 `null`인 -32600을 넣고 나머지는 처리한다(#1051).
 - `GET /mcp`·`DELETE /mcp` → **405** (`Allow: POST`). 2026-07-28 규정이며 legacy Streamable HTTP 도 세션 미발급 서버의 405 를 허용한다. (변경 전 DELETE 는 200 ack 였다.)
 - **Origin 검증**(모든 `/mcp` 요청, 라우팅·인증보다 앞): Origin 헤더 부재 → 통과(비브라우저 클라이언트). loopback(`localhost`/`127.0.0.1`/`[::1]`, 임의 포트) → 통과. `MCP_ALLOWED_ORIGINS` 정확 일치 → 통과. 그 외 → **403**(no-store). DNS rebinding 방어의 스펙 MUST.
+
+### stdio 전송
+
+한 줄이 요청 하나다. 객체가 아닌 JSON 값은 배열까지 모두 `id`가 `null`인 -32600으로 답하고 다음 줄을 읽는다(#1051). stdio는 배치를 받지 않는다. 읽지 못한 줄은 -32700이다. 재현: `pytest tests/test_issue1051_stdio_non_object_lines.py`.
+
+## 사용자가 정해지기 전에 답하는 요청 (#169)
+
+서버는 아래 표의 메서드에만 사용자 없이 결과를 준다. 결과에 담을 수 있는 것은 서버의 이름과 판, 지원하는 규약의 판, 고정된 설명 글이다. 등록된 도구의 목록, 팩, 사용자 정보는 담지 않고 저장소도 열지 않는다. HTTP의 `/mcp`는 토큰을 먼저 확인하므로 이 규칙은 처리기 자체의 두 번째 경계다.
+
+| 메서드 | 결과에 담는 것 | 사용자 없이 답해도 되는 까닭 |
+|---|---|---|
+| `initialize` | 고른 규약의 판, 도구 기능이 있다는 표시, 서버의 이름과 판, 설명 글 | 클라이언트가 규약을 정하는 첫 요청이다. 답은 설정과 상수뿐이다 |
+| `ping` | `status`와 서버의 이름 | 연결 확인이다 |
+| `notifications/`로 시작하는 이름에 `id`를 붙인 legacy 요청 | `null` | 규약에 없는 형태다. 받았다는 것만 알린다. modern은 답하지 않는다 |
+| `server/discover` | 지원하는 modern 판, 도구 기능이 있다는 표시, 설명 글, 캐시 힌트, 서버의 이름과 판 | `initialize`와 같은 정보의 modern 형태다. 모든 호출자에게 같다 |
+
+- 설명 글은 `opencrab/mcp/server.py`의 상수 `INSTRUCTIONS`다. 사용법에 도구 이름 둘을 적지만, 등록된 목록이나 호출자에 따라 달라지지 않는다.
+- 결과가 아닌 답은 둘이다. 형상이 틀린 요청과 모르는 메서드에는 요청이 보낸 값과 지원하는 판만 담은 JSON-RPC 오류로 답한다. 알림(`id`가 없는 요청)에는 답하지 않는다.
+- `tools/list`와 `tools/call`은 사용자가 있어야 한다. 없으면 있는 도구와 없는 도구에 같은 -32603으로 답한다.
+- 새 메서드나 이름의 접두사를 더하거나 설명 글에 도구 이름을 더하면 시험이 실패한다. 사용자 없이 답해야 하는 메서드면 이 표에 까닭과 함께 적고, 아니면 시험의 `_NEEDS_USER`에 넣는다.
+
+재현: `pytest tests/test_issue169_answers_without_a_user.py`.
 
 ## legacy 경로 계약 (호환 계층)
 
@@ -48,7 +70,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 ## harness_promotion_apply의 일부 저장 (#613)
 
-- `summary.nodes_written`과 `edges_written`은 그래프가 확인한 쓰기만 센다. 과금은 같은 노드 수를 쓴다.
+- `summary.nodes_written`과 `edges_written`은 그래프가 확인한 쓰기만 센다. 과금은 같은 노드 수를 쓰고, 같은 기록의 `metadata.edge_count`에 엣지 수를 남긴다. 엣지만 저장된 승격은 `count`가 0인 기록이 된다(#115).
 - 저장이 확인되지 않은 항목은 모두 `errors`에 있다. 그래프가 커밋한 뒤 예외를 낸 쓰기도 여기에 들며, 같은 내용으로 다시 적용해도 된다. 노드는 `node_id`로, 엣지는 `edge`(`<from>-[<relation>]-><to>`)로 가리킨다. `index`는 `package.nodes`나 `package.edges` 안의 위치(0부터)다. 같은 식별자가 두 번 든 패키지에서 어느 항목이 실패했는지 가린다. 그래프가 확인하지 않은 쓰기는 고정 문구의 `error`와 그 쓰기의 `stores`를 싣는다. 이유는 `stores.graph`에 있다. 문법, 속성 스키마나 신원 충돌로 거부된 항목은 `error`가 그 이유를 적는다. 속성 스키마 거부는 첫 속성의 이름과 규칙만 적는다. 어느 거부에도 속성 값은 적지 않는다.
 - `node_receipts`와 `edge_receipts`는 쓰기 호출의 기록이다. 그래프가 확인하지 않은 쓰기의 영수증도 남는다. 저장 여부는 목록 길이가 아니라 `summary`와 `errors`로 판단한다.
 - 선택 저장소(docs, sql, vector)만 실패한 쓰기는 저장된 것으로 세고 `stores`가 그 상태를 알린다(#925와 같다).
@@ -121,8 +143,9 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 | 파생 TextUnit | 파생 id의 소유권 probe가 타 팩 귀속을 확인, 또는 마지막으로 시도한 파생 id가 식별 충돌. `#text`가 소유권 probe를 통과한 다른 노드나 다른 본문을 담고 있으면 마지막 파생 id는 본문 digest id다. 단, digest id가 id 길이 예산을 넘으면 digest id는 시도하지 않고 `#text` 충돌을 이 코드로 보고한다(아래 "이어진 세션의 본문" 절) | 최종 | `derived_id_conflict` |
 | 파생 TextUnit | probe 확인 불능, 문법 거부, 저장 실패, 그 밖의 예외 | 재시도 | |
 | legacy 텍스트(`text_as_node` false) | 소스 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
+| legacy 텍스트 | 저장소를 읽지 않는 입력 확인(`validate_source_input`)이 `metadata`를 거부(#662). `pack_ingest`가 넣는 `metadata`는 제목과 출처뿐이라 이 도구의 호출자는 받지 않는다 | 최종 | `invalid_source_input` |
 | legacy 텍스트 | 어느 저장소에도 원문이 저장되지 않음(#928. `source_id`가 길어 노드를 만들지 않고 문서와 벡터 저장소도 없음) | 재시도 | |
-| legacy 텍스트 | source writer가 올린 노드 식별 충돌(compare-and-swap 경쟁일 수 있음), `ValueError`, 그래프 쓰기 불가, 스키마 이전 필요, probe 확인 불능, 저장 실패 | 재시도 | |
+| legacy 텍스트 | source writer가 올린 노드 식별 충돌(compare-and-swap 경쟁일 수 있음), 입력 확인 뒤의 `ValueError`, 그래프 쓰기 불가, 스키마 이전 필요, probe 확인 불능, 저장 실패 | 재시도 | |
 | 텍스트(두 분기) | 같은 요청의 `source_id`와 같은 id 노드가 노드 루프의 재시도 오류로 그래프에 쓰이지 않아 본문을 보류(#484, 규칙의 정본은 `_ingest_into_pack` docstring) | 재시도 | |
 
 텍스트 경로(직접, 파생, legacy)의 문법 거부는 아직 최종 거부로 세지 않는다. 표의 해당 행은 재시도다.

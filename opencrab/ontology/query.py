@@ -32,7 +32,9 @@ from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import type_or_action
 from opencrab.observability.search_trace import observed, span
 from opencrab.ontology import bm25 as _bm25_mod
+from opencrab.ontology import leg_failure as _leg_failure
 from opencrab.ontology import result_text as _result_text
+from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
@@ -41,6 +43,7 @@ from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT
 from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores._source_integrity import validate_source_row_payload
 from opencrab.stores.resilient_embedding import fallback_trace
+from opencrab.versions.coords import ReadError
 from opencrab.versions.search import DEGRADED_WARNING as _VERSION_DEGRADED_WARNING
 from opencrab.versions.search import PREFIX as _REVISION_PREFIX
 from opencrab.versions.search import VersionEpochMismatchError, is_revision
@@ -308,6 +311,10 @@ def _memory_exclusion(version: Any) -> dict[str, Any]:
 def _degraded(version: Any) -> list[str]:
     """#810 HS1 (H-04a): the leg degraded warning when the scope has versions."""
     return [_VERSION_DEGRADED_WARNING] if version is not None and version.present else []
+
+
+# A step never takes these for its own failure (#147 3.4(c), #810): they end the query.
+_ENDS_THE_QUERY = (MemoryError, RecursionError, VersionEpochMismatchError)
 
 
 def _merge_keys(version: Any, hits: list[dict[str, Any]]) -> Any:
@@ -1357,18 +1364,28 @@ class HybridQuery:
                 "are tagged by default and match normally."
             )
 
+        # #1128: a leg that could not search adds its line, and the other legs go on. A leg
+        # that was not asked for, or that the store does not have, is in neither count.
+        searched = failed = 0
+
         # --- Stage 1: Vector similarity search ---
         # #709: every vector store embeds the question in this thread, so the
         # thread-local trace sees which backend made the query vector. The
         # vector leg retries only after a failed store call, so when it returns
         # hits, the last successful embedding is the one behind them. Without
         # hits there are no vector scores, so there is nothing to warn about.
+        vector_hits: list[QueryResult] = []
         with fallback_trace() as embed_trace:
-            vector_hits = self._vector_search(
-                question, spaces, profile.vector_limit,
-                pack_ids=pack_ids, include_unpackaged=include_unpackaged,
-                warnings=warnings, **vkw,
-            )
+            try:
+                vector_hits = self._vector_search(
+                    question, spaces, profile.vector_limit,
+                    pack_ids=pack_ids, include_unpackaged=include_unpackaged,
+                    warnings=warnings, **vkw,
+                )
+                searched += 1
+            except LegFailedError as exc:
+                warnings.append(exc.warning)
+                failed += 1
         if vector_hits and embed_trace.last_from_fallback:
             warnings.append(_EMBED_FALLBACK_WARNING)
         if vector_hits:
@@ -1395,22 +1412,34 @@ class HybridQuery:
                 pack_ids=pack_ids, include_unpackaged=include_unpackaged, **vkw,
             )
             warnings.extend(bm25_warnings)
+            if _leg_failure.bm25_failure(bm25_warnings):
+                failed += 1
+            else:
+                searched += 1
             if bm25_hits:
                 result_lists.append(bm25_hits)
 
         # --- Stage 2b: FTS5 keyword search over doc bodies (capability-gated) ---
         fts_hits: list[dict[str, Any]] = []
         if use_fts:
-            fts_hits = self._fts_search(
-                question, spaces, profile.bm25_limit,
-                pack_ids=pack_ids, include_unpackaged=include_unpackaged, **vkw,
-            )
+            try:
+                fts_hits = self._fts_search(
+                    question, spaces, profile.bm25_limit,
+                    pack_ids=pack_ids, include_unpackaged=include_unpackaged, **vkw,
+                )
+                searched += bool(getattr(self._doc_store, "supports_keyword", False))
+            except LegFailedError as exc:
+                warnings.append(exc.warning)
+                failed += 1
             if fts_hits:
                 fts_hits = [
                     _add_provenance(hit, self._doc_store, hit.get("source_id"), proof_packs)
                     for hit in fts_hits
                 ]
                 result_lists.append(_tag_fold_bodies(fts_hits))
+
+        if failed and not searched:
+            raise ReadError(_leg_failure.SEARCH_FAILED, _leg_failure.SEARCH_FAILED_DETAIL)
 
         # --- Stage 3: Graph expansion from vector/BM25/FTS anchor nodes ---
         graph_results: list[QueryResult] = []
@@ -1420,11 +1449,11 @@ class HybridQuery:
             + [hit.get("node_id") for hit in fts_hits],
             profile.anchor_limit,
         )
-        if anchor_ids and self._graph.available:
+        if anchor_ids:
             graph_results = self._graph_expand(
                 anchor_ids, profile.graph_depth, profile.graph_limit,
                 pack_ids=pack_ids, include_unpackaged=include_unpackaged,
-                spaces=spaces, max_anchors=profile.max_expand_anchors,
+                spaces=spaces, max_anchors=profile.max_expand_anchors, warnings=warnings,
                 **({"version": version, "arrivals": arrivals_by_node} if version is not None else {}),
             )
             if graph_results:
@@ -1528,6 +1557,8 @@ class HybridQuery:
             ids += [m.get("node_id") for item in shown for m in (item.get(_FOLDED_MEMBERS) or [])]
             blocks = version.blocks(i for i in ids if is_revision(i))
 
+        unread: set[str] = set()  # The revisions whose node gave no answer about its origin.
+
         def to_result(item: dict[str, Any]) -> QueryResult:
             metadata = dict(item.get("metadata") or {})
             # #1092: the merged metadata can hold the origin of another row, so the shown rows give it below.
@@ -1568,6 +1599,12 @@ class HybridQuery:
                 origin = _result_text.origin(
                     node_id, parts, node_props, metadata.get("pack_id"), QUERY_FIELD_CHAR_LIMIT
                 )
+            if not origin and node_props is None and node_id in blocks:
+                # #1120: the source rows of a revision hold no origin. Its node does.
+                revision_props = self._read_node(node_id, pack_ids)
+                if revision_props is None:
+                    unread.add(node_id)
+                origin = _result_text.node_origin(node_id, revision_props, metadata.get("pack_id"))
             if origin:
                 metadata[_provenance.KEY] = origin
             members = item.get(_FOLDED_MEMBERS) or []
@@ -1603,6 +1640,8 @@ class HybridQuery:
         # Convert back to QueryResult
         with span("result_convert"):
             results = [to_result(item) for item in merged[:limit]]
+        if unread and self._graph.available:  # A closed store has its own line already.
+            warnings.append(_leg_failure.revisions_unread(len(unread)))
         return QueryOutcome(results=results, warnings=warnings)
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
@@ -1747,7 +1786,7 @@ class HybridQuery:
             return hits, self._coverage_warnings(state, pack_ids) + degraded
         except Exception as exc:
             logger.warning("BM25 search error: %s", exc)
-            return [], degraded
+            return [], [_leg_failure.BM25_FAILED]
 
     def _bm25_search_per_pack(
         self,
@@ -1791,7 +1830,9 @@ class HybridQuery:
         """``_bm25_search_per_pack`` plus the coverage warnings of that probe.
 
         #541 design 4.5: the auto-pack probe forwards these warnings to the
-        pack selection, so a probe on a partial index stays visible.
+        pack selection, so a probe on a partial index stays visible. #1128: ``None``
+        with ``BM25_FAILED`` means that the search failed. ``None`` alone means that
+        this store has no such search.
         """
         if self.__dict__.get("_bm25_search") is not None:
             return None, []
@@ -1824,7 +1865,7 @@ class HybridQuery:
             return out, self._coverage_warnings(state, pack_ids) + degraded
         except Exception as exc:
             logger.warning("BM25 per-pack search error: %s", exc)
-            return None, degraded
+            return None, [_leg_failure.BM25_FAILED, *degraded]
 
     @observed("query.bm25")
     def _bm25_search_with_warnings(
@@ -1866,8 +1907,8 @@ class HybridQuery:
         include_unpackaged: bool = False,
         version: Any = None,
     ) -> list[dict[str, Any]]:
-        """Return BM25 hits with the existing private hit-list contract."""
-        hits, _warnings = self._bm25_search_state(
+        """Return BM25 hits only. A search that failed raises ``LegFailedError`` (#1128)."""
+        hits, warnings = self._bm25_search_state(
             question,
             spaces,
             limit,
@@ -1875,6 +1916,8 @@ class HybridQuery:
             include_unpackaged=include_unpackaged,
             version=version,
         )
+        if line := _leg_failure.bm25_failure(warnings):
+            raise LegFailedError(line)
         return hits
 
     @observed("query.fts")
@@ -1891,7 +1934,7 @@ class HybridQuery:
         """FTS5 키워드 검색 레그(본문 다중어/약어/표준번호 정확매칭).
 
         백엔드-중립: doc store가 ``supports_keyword`` capability를 노출할 때만 사용.
-        미지원·예외 시 빈 리스트로 graceful fallback(기존 하이브리드 무손상).
+        미지원이면 빈 리스트다. 저장소를 쓸 수 없거나 조회가 실패하면 ``LegFailedError``다(#1128).
 
         issue #52: ``spaces`` was accepted here but never forwarded to
         ``keyword_search`` — this leg silently ignored the caller's space
@@ -1899,9 +1942,12 @@ class HybridQuery:
         its own SQL WHERE clause (see ``LocalSQLDocStore.keyword_search``).
         """
         ds = self._doc_store
-        if ds is None or not getattr(ds, "supports_keyword", False):
+        if ds is None or not pack_ids:
             return []
-        if not pack_ids:
+        # A store that did not open also says that it has no keyword search.
+        if getattr(ds, "available", True) is False:
+            raise LegFailedError(_leg_failure.FTS_FAILED)
+        if not getattr(ds, "supports_keyword", False):
             return []
         try:
             hits = ds.keyword_search(
@@ -1912,12 +1958,12 @@ class HybridQuery:
                 spaces=spaces,
                 **({"version": version} if version is not None else {}),
             )
-        except VersionEpochMismatchError:
+            key = _merge_keys(version, hits)
+        except _ENDS_THE_QUERY:
             raise
         except Exception as exc:
             logger.warning("FTS keyword search error: %s", exc)
-            return []
-        key = _merge_keys(version, hits)
+            raise LegFailedError(_leg_failure.FTS_FAILED) from None
         out: list[dict[str, Any]] = []
         for h in hits:
             out.append({
@@ -1944,9 +1990,9 @@ class HybridQuery:
 
         Returns ``{pack_id: hits}`` shaped like ``_fts_search`` hits (packs
         without a hit are absent), or ``None`` when the caller must loop over
-        ``_fts_search`` instead: the doc store has no
-        ``keyword_search_per_pack`` or the call raised. ``None`` keeps the
-        per-pack loop's own error handling (one bad pack probe becomes ``[]``).
+        ``_fts_search`` instead, because the doc store has no
+        ``keyword_search_per_pack``. A call that failed raises ``LegFailedError``
+        (#1128): the caller also loops, but the scores of the loop differ.
         """
         ds = self._doc_store
         per_pack = getattr(ds, "keyword_search_per_pack", None)
@@ -1959,14 +2005,14 @@ class HybridQuery:
                 question, pack_ids=pack_ids, per_pack_limit=limit, spaces=spaces,
                 **({"version": version} if version is not None else {}),
             )
-        except VersionEpochMismatchError:
+            if not isinstance(raw, dict):
+                return None
+            key = _merge_keys(version, [h for hits in raw.values() for h in hits])
+        except _ENDS_THE_QUERY:
             raise
         except Exception as exc:
             logger.warning("FTS per-pack keyword search error: %s", exc)
-            return None
-        if not isinstance(raw, dict):
-            return None
-        key = _merge_keys(version, [h for hits in raw.values() for h in hits])
+            raise LegFailedError(_leg_failure.FTS_FAILED) from None
         return {
             pid: [
                 {
@@ -2004,11 +2050,11 @@ class HybridQuery:
         저장소 인자로 넘긴다. 재시도 조회도 같은 좌표의 판정을 받는다. 재시도의 메타데이터
         ``space`` 사후 필터는 개정본이 아닌 행에만 건다(6.1절).
         """
-        if not self._vector.available:
-            logger.debug("Vector store unavailable, skipping vector search.")
-            return []
         if not pack_ids:
             return []
+        if not self._vector.available:
+            logger.debug("Vector store unavailable, skipping vector search.")
+            raise LegFailedError(_leg_failure.VECTOR_FAILED)
 
         def store_kw() -> dict[str, Any]:
             if version is None:
@@ -2026,6 +2072,7 @@ class HybridQuery:
                 effective_pack_filter = None
 
             fallback_spaces: set[str] | None = None
+            retried = False
             n_results = _vector_request_size(limit, overfetch=use_post_filter)
             try:
                 hits = self._vector.query(
@@ -2039,10 +2086,6 @@ class HybridQuery:
             except Exception as exc:
                 # 제한 창 뒤의 사후 필터는 정답을 놓칠 수 있으므로 팩 조건은 유지한다.
                 logger.warning("Vector search failed (%s); using scoped fallback.", exc)
-                if warnings is not None:
-                    warnings.append(
-                        "vector: the initial search failed; fallback results may be incomplete"
-                    )
                 fallback_where = _build_where(pack_ids=pack_ids)
                 fallback_spaces = set(spaces) if spaces else None
                 hits = self._vector.query(
@@ -2053,6 +2096,7 @@ class HybridQuery:
                     where=fallback_where,
                     **store_kw(),
                 )
+                retried = True
                 effective_pack_filter = list(pack_ids) if pack_ids else None
 
             key = _merge_keys(version, [{"source_id": h.get("id")} for h in hits] if version is not None else [])
@@ -2088,8 +2132,10 @@ class HybridQuery:
                         source_id=hit.get("id"),
                     )
                 )
+            if retried and warnings is not None:
+                warnings.append(_leg_failure.VECTOR_FALLBACK)
             return results
-        except (MemoryError, RecursionError, VersionEpochMismatchError):
+        except _ENDS_THE_QUERY:
             # #147 §3.4(c): a scope-sized blow-up must not be absorbed as
             # "no results". The vector leg receives the caller's whole
             # readable scope now, so an oversized query fails loudly rather
@@ -2098,7 +2144,7 @@ class HybridQuery:
             raise
         except Exception as exc:
             logger.warning("Vector search error: %s", exc)
-            return []
+            raise LegFailedError(_leg_failure.VECTOR_FAILED) from None
 
     @observed("query.graph")
     def _graph_expand(
@@ -2113,6 +2159,7 @@ class HybridQuery:
         max_anchors: int | None = None,
         version: Any = None,
         arrivals: dict[str, list[dict[str, Any]]] | None = None,
+        warnings: list[str] | None = None,
     ) -> list[QueryResult]:
         """Expand graph neighbourhood from anchor node IDs.
 
@@ -2134,8 +2181,15 @@ class HybridQuery:
         ``find_neighbors`` (real ``space``/``space_id`` column or property
         on every backend, so no post-filter-after-LIMIT class of bug — see
         each store's ``find_neighbors`` docstring).
+
+        #1128: a failure adds one line to ``warnings``. The leg starts from the hits of the
+        other legs, so it never makes the query fail.
         """
+        if warnings is None:
+            warnings = []
         if not self._graph.available:
+            logger.warning("Graph store unavailable, skipping graph expansion.")
+            warnings.append(_leg_failure.GRAPH_UNAVAILABLE)
             return []
         # #147: an empty scope means nothing is readable, and find_neighbors
         # would have to be trusted to agree. Answer it here instead.
@@ -2149,10 +2203,13 @@ class HybridQuery:
         hop_decay = 0.85 ** (depth - 1)
 
         revision_anchors: list[str] = []
+        tried = failed = 0
+        errors: set[str] = set()
         for anchor_id in anchor_ids[:max_anchors]:
             if version is not None and is_revision(anchor_id):
                 revision_anchors.append(anchor_id)
                 continue
+            tried += 1
             try:
                 # pack_ids/include_unpackaged stay conditional (pre-existing
                 # pattern, out of #52's scope — see #54 for why conditional
@@ -2216,10 +2273,19 @@ class HybridQuery:
                             )
                         )
             except Exception as exc:
-                logger.debug("Graph expand error for anchor %s: %s", anchor_id, exc)
+                failed += 1
+                errors.add(type(exc).__name__)
 
         if revision_anchors:
-            found, table = version.expand(revision_anchors, packs=list(pack_ids), spaces=spaces, limit=limit)
+            tried += len(revision_anchors)
+            found, table = [], {}
+            try:
+                found, table = version.expand(revision_anchors, packs=list(pack_ids), spaces=spaces, limit=limit)
+            except _ENDS_THE_QUERY:
+                raise
+            except Exception as exc:  # One read for all the revisions, so they fail together.
+                failed += len(revision_anchors)
+                errors.add(type(exc).__name__)
             if arrivals is not None:
                 for node_id, rows in table.items():
                     arrivals.setdefault(node_id, []).extend(rows)
@@ -2252,6 +2318,9 @@ class HybridQuery:
                     )
                 )
 
+        if failed:
+            logger.warning("Graph expansion failed for %d of %d anchors: %s", failed, tried, sorted(errors))
+            warnings.append(_leg_failure.graph_failed(failed, tried))
         return expanded
 
     def ingest(

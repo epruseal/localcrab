@@ -309,10 +309,10 @@ def harness_promotion_apply(
                 "invalidate_bm25_cache failed after promotion: %s", type(exc).__name__
             )
 
-    # #66: bill only the nodes that landed in the graph, the system of record.
-    if nodes_written > 0:
+    # #66, #115: record only what landed in the graph, the system of record.
+    if nodes_written or edges_written:
         billing_result = ctx["billing"].on_harness_apply(
-            tenant_id, subject_id, promo.package_id, nodes_written
+            tenant_id, subject_id, promo.package_id, nodes_written, edges_written
         )
         if not billing_result.get("ok"):
             # #105: don't discard emit()'s result — surface a failed persist

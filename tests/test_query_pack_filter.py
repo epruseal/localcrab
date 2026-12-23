@@ -156,8 +156,7 @@ def test_767_fallback_keeps_scoped_answer(tmp_path, monkeypatch, spaces) -> None
         store.close()
 
 
-@pytest.mark.parametrize("reject_all", [False, True])
-def test_767_fallback_reports_incomplete_without_leaking_scope(reject_all) -> None:
+def test_767_fallback_reports_incomplete_without_leaking_scope() -> None:
     foreign = {
         "id": "foreign", "document": "foreign", "distance": 0.0,
         "metadata": {"node_id": "foreign", "pack_id": "pack-b", "space": "claim"},
@@ -168,7 +167,7 @@ def test_767_fallback_reports_incomplete_without_leaking_scope(reject_all) -> No
     }
 
     def rejected(**kwargs):
-        if reject_all or "$and" in (kwargs["where"] or {}):
+        if "$and" in (kwargs["where"] or {}):
             raise ValueError("synthetic filter rejection")
         return [foreign, wrong_space]
 

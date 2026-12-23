@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from opencrab.ontology.bm25 import BM25Index, compute_fingerprint
+from opencrab.ontology.leg_failure import BM25_FAILED
 from opencrab.ontology.query import Bm25CacheState, HybridQuery
 
 
@@ -738,8 +739,9 @@ def test_398_hot_path_marker_failure_preserves_hits_and_warnings(monkeypatch) ->
 def test_398_index_search_failure_still_returns_empty_pair() -> None:
     """Control group for the test above: a failure inside ``index.search()``
     itself is a different contract point than probe/marker containment. The
-    existing outer catch in ``_bm25_search_state()`` still returns ``([], [])``
+    existing outer catch in ``_bm25_search_state()`` still returns a pair
     -- this issue's local containment does not change that existing contract.
+    #1128: the pair says that the search failed.
     """
     doc_store = MagicMock()
     doc_store.list_nodes = MagicMock(return_value=[_node("a", pack_id="A")])
@@ -755,7 +757,7 @@ def test_398_index_search_failure_still_returns_empty_pair() -> None:
             "alpha", spaces=None, limit=5, pack_ids=["A"]
         )
         assert hits == []
-        assert warnings == []
+        assert warnings == [BM25_FAILED]
     finally:
         hybrid.shutdown_bm25()
 

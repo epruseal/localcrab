@@ -270,6 +270,7 @@ opencrab versions plan --pack <팩 id> --input <새 빌드 디렉터리>
 | 대상별 분류 | 7.1절의 세 분류와 사유 |
 | 판본 판정 | 판본 키마다 판본 쓰기 함수의 `dry_run` 결과(#808 계약 8.3절): 계산한 판본 id, 저장 상태, 현재 `state_digest`, 예상 결과(`recorded`, `unchanged`, `corrected`, 거부 사유). 묶음에 넣을 `expected` |
 | 보존 대조 | 대상마다 옛 내용 전부를 이 묶음이 확정할 개정본 본문과 바이트로 대조한 결과(I-09). 없는 본문의 행 목록(`not_preserved`). 옛 행 digest |
+| 없어지는 속성 | 지울 원문 행과 벡터 행에만 있는 속성의 이름과 행의 수(`attributes_lost`, #1120). 대상마다와 합계. 전환을 막지 않는다 |
 | 소유 검사 | 7.2절의 소유 조건에 어긋나는 칸 목록(`legacy_owner_mismatch`, `legacy_owner_unknown`, `legacy_row_shared`) |
 | 재사용된 옛 id | 새 입력이 옛 원문 id를 다시 쓰는 목록(`legacy_id_reused`) |
 | 보존 대상 검사 | 7.1절의 `preserved_row_missing`, `preserved_row_changed` 목록 |

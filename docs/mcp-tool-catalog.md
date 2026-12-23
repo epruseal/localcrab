@@ -298,7 +298,8 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - REST `/api/query`는 같은 인자 다섯을 요청 본문의 선택 필드로, CLI `query`는 `--valid-at`,
   `--known-at`, `--known-seq`, `--epoch`, `--valid-window`로 받는다(시간 인자는 #868). 세 입구는
   같은 해석 함수를 불러 같은 좌표에서 같은 판본을 고른다. 오류는 같은 이름이다. REST는 400 응답의 `detail`에 싣는다.
-  `read_scope_changed`만 503이다. 질의가 도는 동안 읽을 수 있는 팩이 거듭 빠졌다는 뜻이고, 다시 보내면 된다(#826).
+  `read_scope_changed`와 `search_failed`는 503이다. 앞의 것은 질의가 도는 동안 읽을 수 있는 팩이 거듭 빠졌다는 뜻이고(#826),
+  뒤의 것은 실행한 검색이 모두 실패했다는 뜻이다(#1128). 둘 다 나중에 다시 보내면 된다.
   CLI는 종료 코드 1로 끝난다. `--json-envelope`나 `--json-output`을 주면 오류를 표준 출력
   JSON으로 내고, 주지 않으면 오류 이름과 설명을 한 줄로 낸다. `--known-seq`가 정수가
   아니어도 사용법 오류가 아니라 `invalid_known_seq`다.

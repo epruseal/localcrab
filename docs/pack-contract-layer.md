@@ -1220,6 +1220,7 @@ relations:
 - 객체가 아닌 `provenance`(글이나 수)는 이 자리가 생기기 전에 다른 뜻으로 쓴 속성이다. 저장, 색인, 비교는 전과 같고 출처로 읽지 않는다. 검색 결과의 `metadata`에는 나오지 않는다. 노드의 것은 결과의 `text`와 `ontology_get_node`에 있다.
 - 검색 결과의 `metadata.provenance`와 `ontology_get_source_range`의 `provenance`는 원문 행과 `evidence` 공간의 노드에서, 저장된 객체에 없는 `source_ref`와 `location`을 옛 이름(`source_url`, `url`, `article`, `locator` 등)으로 채워 준다. 이름만 보고 값을 해석하지 않는다. `ontology_get_node`와 내보내기는 저장된 속성만 준다.
 - 검색 결과의 출처는 결과의 `text`에 보이는 원문 행의 것이다. 원문 행이 여럿이면 모든 행에서 값이 같은 필드만 준다. 그 행들에 출처가 하나도 없으면 함께 맞은 노드의 것을 준다. 상한 뒤로 잘려 보이지 않는 글의 행은 세지 않는다. 출처는 글자 상한으로 자르지 않는다. 응답 전체의 예산은 그대로다. 벡터 행의 값이 저장된 원문 행과 다르면 저장된 원문 행의 것을 준다. `ontology_get_source_range`는 출처가 응답 예산을 넘기면 출처를 빼고 글을 준다.
+- 판본의 개정본은 출처를 내용 속성의 `provenance`에 적는다. 개정본의 원문 행에는 출처가 없으므로 원문만 찾은 검색 결과, 접힌 결과와 `ontology_get_source_range`도 개정본 노드의 출처를 준다(#1120). 검색은 노드를 아직 읽지 않은 개정본 결과마다 노드 한 건을 더 읽는다. 상한은 `offset`까지 포함한 결과 창의 크기다.
 - 팩 이름, 그 행의 id, 행의 `node_id`와 같은 값은 주소로 읽지 않는다. `source`에 적힌 LocalCrab 쓰기 도구의 이름(`pack_create`, `pack_ingest`, `obsidian`)도 같다.
 - 단건 원문 쓰기는 `metadata.provenance`를 함께 만드는 `TextUnit` 노드에도 적는다.
 - 색인용 글과 순위 계산에는 넣지 않는다.
