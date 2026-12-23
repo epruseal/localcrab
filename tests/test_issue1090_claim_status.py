@@ -324,7 +324,7 @@ def test_no_single_entry_writes_a_new_promoted_claim(dep):
     for status in ("candidate", "validated", "rejected"):
         assert dep.mcp("ontology_add_node", pack_id=PACK, **_node(status, status))["stores"]["graph"] == "ok"
     # 다른 유형의 같은 이름은 이 규칙이 아니다.
-    other = _node("other", "promoted") | {"space": "resource", "node_type": "Document"}
+    other = {"space": "resource", "node_type": "Document", "node_id": "other", "properties": {"title": "x", "status": "promoted"}}
     assert "error" not in dep.mcp("ontology_add_node", pack_id=PACK, **other)
 
 
@@ -359,7 +359,7 @@ def test_the_harness_refuses_only_the_promoted_claim(dep):
 @every_store
 def test_the_same_promoted_claim_again_changes_nothing(dep):
     load(dep, [claim("c", "promoted")])
-    props = {k: v for k, v in dep.graph.get_node("Claim", "c").items() if k not in ("space", "owner_id", "pack_id")}
+    props = {k: v for k, v in dep.graph.get_node("Claim", "c").items() if k not in ("id", "space", "owner_id", "pack_id")}
     again = {"space": "claim", "node_type": "Claim", "node_id": "c", "properties": props}
     old = stores_of(dep, "c")
     assert dep.mcp("ontology_add_node", pack_id=PACK, **again)["stores"]["graph"] == "ok"
