@@ -491,7 +491,7 @@ def test_binding_refusal_writes_nothing(world, variant):
 def test_non_single_settings_are_unsupported(world):
     from tests.test_factory_single_file import _single_settings
 
-    multi = _single_settings(world.root, SINGLE_SQLITE_FILE="")
+    multi = _single_settings(world.root.parent, SINGLE_SQLITE_FILE="")  # 단일 root가 아닌 폴더다.
     for call in (admin.install_plan, admin.install_apply, admin.rotate_plan, admin.verify_store):
         with pytest.raises(admin.AdminError) as caught:
             call(multi)
