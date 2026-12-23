@@ -743,6 +743,36 @@ class PgVectorStore:
                 )
         return [record["id"] for record in clean]
 
+    def has_pack_rows(self, pack_id: str) -> bool:
+        """True when a row of a vector table of this kind in the same schema belongs to
+        ``pack_id`` (#920).
+
+        A creation asks this before it takes an id that has no registry row. It reads the
+        tables of other collections too: a later change of ``EMBED_COLLECTION`` would show
+        their rows to the new owner, and a pack deletion with versions also deletes them.
+
+        An unavailable store answers too: without the ``vector`` extension the database has
+        no such table, so no row holds the id. A lost connection raises.
+        """
+        from sqlalchemy import text
+
+        if not pack_id:
+            return False
+        with self._pg_connection() as conn:
+            tables = conn.execute(text(
+                "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') "
+                "AND n.oid = COALESCE((SELECT relnamespace FROM pg_class WHERE oid = to_regclass(:table)), "
+                "(SELECT oid FROM pg_namespace WHERE nspname = current_schema())) "
+                "AND (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = c.oid AND NOT a.attisdropped "
+                "AND a.attname IN ('node_id', 'pack_id', 'embedding', 'document', 'metadata')) = 5"
+            ), {"table": self._table}).scalars().all()
+            return any(
+                conn.execute(text(f"SELECT 1 FROM {table} WHERE pack_id = :pack LIMIT 1"),  # noqa: S608
+                             {"pack": pack_id}).first() is not None
+                for table in tables
+            )
+
     def count(self) -> int:
         if not self._available:
             return 0
