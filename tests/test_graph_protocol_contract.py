@@ -95,6 +95,20 @@ class TestExtendedMethodsNormal:
         by_pack = {r["pack_id"]: r["node_count"] for r in rows}
         assert by_pack == {"packA": 3, "packB": 1}
 
+    def test_pack_anchor_texts_reads_only_the_own_anchor(self, backend):
+        """#91: ``dataset:<pack_id>`` nodes that belong to the pack, on both backends."""
+        _name, store = backend
+        store.upsert_node("Dataset", "dataset:p1", {"pack_id": "p1", "title": "T1", "description": "D1"},
+                          space_id="resource")
+        store.upsert_node("Dataset", "dataset:p2", {"pack_id": "p1", "title": "foreign"}, space_id="resource")
+        store.upsert_node("Dataset", "dataset:p3", {"pack_id": "p3", "title": 42}, space_id="resource")
+        store.upsert_node("Document", "d4", {"pack_id": "p4", "source_package_title": "T4"}, space_id="resource")
+        # A falsy JSON pack_id is no pack. It must not stand for the pack with that text as its id.
+        store.upsert_node("Dataset", "dataset:0", {"pack_id": 0, "title": "zero"}, space_id="resource")
+        store.upsert_node("Dataset", "dataset:false", {"pack_id": False, "title": "false"}, space_id="resource")
+        asked = ["p1", "p2", "p3", "p4", "p5", "0", "false"]
+        assert store.pack_anchor_texts(asked) == {"p1": ("T1", "D1"), "p3": ("42", "")}
+
     def test_list_packs_min_nodes_filters_small_packs(self, backend):
         _name, store = backend
         for i in range(3):

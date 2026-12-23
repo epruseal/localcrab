@@ -91,7 +91,7 @@ PACK_SUITES: dict[str, tuple[str, ...]] = {
     "opencrab/pack/normalize.py": ("tests/test_pack_normalize.py",),
     "opencrab/pack/move.py": ("tests/test_pack_move.py", "tests/test_pack_move_regressions.py", "tests/test_pack_move_batches.py"),
     "opencrab/pack/schema.py": ("tests/test_pack_schema.py",),
-    "opencrab/pack/jsonl_io.py": ("tests/test_pack_jsonl_io.py",),
+    "opencrab/pack/jsonl_io.py": ("tests/test_pack_jsonl_io.py", "tests/test_truncated_input.py"),
     "opencrab/pack/build.py": ("tests/test_pack_build.py",),
     "opencrab/pack/assembler.py": ("tests/test_pack_assembler.py",),
     "opencrab/pack/neo4j_export.py": ("tests/test_pack_neo4j_export.py",),

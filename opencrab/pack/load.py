@@ -68,7 +68,7 @@ from opencrab.locking import file_lock, lock_data_dir, write_lock_data_dir
 from opencrab.observability import db_errors
 from opencrab.ontology.builder import OntologyBuilder, store_write_failures
 from opencrab.pack import delete_journal
-from opencrab.pack.jsonl_io import iter_jsonl
+from opencrab.pack.jsonl_io import iter_jsonl, jsonl_sealed, shard_paths
 from opencrab.pack.live_data import require_live_data
 from opencrab.pack.normalize import (
     resolve_chunk_space,
@@ -2862,6 +2862,20 @@ def _print_node_skip_reasons(pack_name: str, reasons: Counter) -> None:
     )
 
 
+def _input_sealed(path) -> bool:
+    """적재 입력에 완결 표지가 있는가. 없으면 잘림을 확인할 수 없으므로 그 사실을 남긴다(#1022)."""
+    if jsonl_sealed(path):
+        return True
+    log.info("적재 입력의 완결을 확인하지 못했다 file=%s reason=input_unsealed", Path(path).name)
+    return False
+
+
+def _iter_input(path):
+    """적재 입력을 읽는다. 완결 표지와 다른 입력은 첫 행을 내기 전에 `RuntimeError` 다(#1022)."""
+    _input_sealed(path)
+    return iter_jsonl(path)
+
+
 def load_nodes(
     pack_name: str,
     nodes_file: Path,
@@ -2879,7 +2893,7 @@ def load_nodes(
 
     started = _start_incarnation(builder, _require_bound_principal(), pack_name)
     check_data_dir(builder._sql, builder._neo4j, builder._mongo, builder._vec)
-    for row in iter_jsonl(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
+    for row in _iter_input(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
         space, node_type, node_id, props = transform_node(pack_name, row)
         id_map[node_id] = (space, node_type)
 
@@ -3291,7 +3305,7 @@ def load_nodes_incremental(
         if callable(_cand):
             vec_get_by_id = _cand
 
-    for row in iter_jsonl(nodes_file):  # shard-aware 논리 스트림
+    for row in _iter_input(nodes_file):  # shard-aware 논리 스트림
         space, node_type, node_id, props = transform_node(pack_name, row)
         if is_reserved_id(node_id):
             # 판본 소유 id의 접두사는 판본 쓰기만 쓴다. DB 트리거보다 먼저 거부한다(#808 계약 10.3절).
@@ -3788,7 +3802,7 @@ def load_edges(
     shared_edges = getattr(builder._neo4j, "shared_file", None) is not None
     started = _start_incarnation(builder, _require_bound_principal(), pack_name)
     check_data_dir(builder._sql, builder._neo4j, builder._mongo)
-    for row in iter_jsonl(edges_file):  # shard-aware 논리 스트림
+    for row in _iter_input(edges_file):  # shard-aware 논리 스트림
         raw_label = row.get("label") or row.get("relation") or ""
         src_id    = row.get("source_id") or row.get("from_id") or ""
         tgt_id    = row.get("target_id") or row.get("to_id")   or ""
@@ -3960,6 +3974,8 @@ def load_chunks(
     # 아니면(기본) 아래 기존 경로가 한 줄도 달라지지 않는다.
     sqlite_shared = is_single_file(vec, docs, sql)
     if not sqlite_shared and not vec.available:
+        if _input_sealed(chunks_file):
+            shard_paths(chunks_file)  # 잘린 입력은 건너뛴 0건이 아니라 오류다(#1022).
         print(f"  [{pack_name}] 벡터 저장소 미가용 -> 청크 skip", flush=True)
         return 0, 0
     pg_uow = common_pg_uow(vec, docs, sql)
@@ -4085,7 +4101,7 @@ def load_chunks(
         b_ids.clear()
         b_metas.clear()
 
-    for row in iter_jsonl(chunks_file):  # shard-aware 논리 스트림
+    for row in _iter_input(chunks_file):  # shard-aware 논리 스트림
             chunk_id = row["id"]
             # 중복 ID skip (첫 등장만 유지)
             if chunk_id in seen_ids:
@@ -4317,7 +4333,7 @@ def load_chunks_incremental(
         b_metas.clear()
         b_kinds.clear()
 
-    for row in iter_jsonl(chunks_file):  # shard-aware 논리 스트림
+    for row in _iter_input(chunks_file):  # shard-aware 논리 스트림
             chunk_id = row["id"]
             # 중복 ID skip (첫 등장만 유지)
             if chunk_id in seen_ids:
