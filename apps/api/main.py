@@ -870,6 +870,7 @@ def query_ontology(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
+    from opencrab.services.settled_scope import SCOPE_CHANGED, settle
     from opencrab.versions import search as vsearch
     from opencrab.versions.coords import ReadError
 
@@ -883,14 +884,14 @@ def query_ontology(
     except ReadError as exc:
         raise HTTPException(status_code=400, detail=exc.payload()) from exc
 
-    # Pack selection shares the MCP/CLI service so the three query surfaces agree
-    # on the resolved filter and warning vocabulary (auto_pack failures degrade
-    # gracefully rather than failing the search).
-    scope = read_scope(ctx.sql, auth.principal)
-    try:
+    def compute(scope: frozenset[str]) -> tuple[Any, Any, Any, list[dict[str, Any]]]:
+        """The answer for one read scope. #826: it can run again."""
         version = vsearch.resolve(graph=ctx.graph, docs=ctx.docs, vec=ctx.vector, sql=ctx.sql,
                                   full_scope=scope, args=version_args)
         vkw: dict[str, Any] = {"version": version} if version is not None else {}
+        # Pack selection shares the MCP/CLI service so the three query surfaces agree
+        # on the resolved filter and warning vocabulary (auto_pack failures degrade
+        # gracefully rather than failing the search).
         selection = resolve_packs(
             payload.question,
             payload.pack_ids,
@@ -916,23 +917,19 @@ def query_ontology(
             full_scope=scope,
             **vkw,
         )
-    except ReadError as exc:
-        raise HTTPException(status_code=400, detail=exc.payload()) from exc
-    primary_results = outcome.results
-    results = primary_results[payload.offset:payload.limit]
+        primary_results = outcome.results
 
-    keyword_fallback: list[dict[str, Any]] = []
-    # #585: a named family that matched no readable pack gets no whole-scope
-    # fallback, even when pack_ids added packs to search. A family with members
-    # keeps the fallback, the same as pack_ids naming the same packs.
-    if not primary_results and not selection.family_matched_nothing:
-        # #147: the CALLER'S FULL readable scope, not selection.effective_pack_ids.
-        # This fallback only fires when the primary (pack-filtered) search came
-        # up empty, and its job is to widen the search -- narrowing it to the
-        # same effective_pack_ids the primary leg already tried would make it
-        # search the identical space and always come up empty too. Widening
-        # stops at the caller's own read scope, never past it.
-        try:
+        keyword_fallback: list[dict[str, Any]] = []
+        # #585: a named family that matched no readable pack gets no whole-scope
+        # fallback, even when pack_ids added packs to search. A family with members
+        # keeps the fallback, the same as pack_ids naming the same packs.
+        if not primary_results and not selection.family_matched_nothing:
+            # #147: the CALLER'S FULL readable scope, not selection.effective_pack_ids.
+            # This fallback only fires when the primary (pack-filtered) search came
+            # up empty, and its job is to widen the search -- narrowing it to the
+            # same effective_pack_ids the primary leg already tried would make it
+            # search the identical space and always come up empty too. Widening
+            # stops at the caller's own read scope, never past it.
             keyword_fallback = ctx.hybrid.keyword_search(
                 keyword=payload.question,
                 spaces=payload.spaces,
@@ -949,8 +946,16 @@ def query_ontology(
                     block = blocks.get(str((item.get("node") or {}).get("id")))
                     if block is not None:
                         item["version"] = block
-        except ReadError as exc:
-            raise HTTPException(status_code=400, detail=exc.payload()) from exc
+        return version, selection, outcome, keyword_fallback
+
+    # #826: a pack that leaves the caller's scope during the search takes its rows with it.
+    try:
+        version, selection, outcome, keyword_fallback = settle(
+            lambda: read_scope(ctx.sql, auth.principal), compute)
+    except ReadError as exc:
+        code = 503 if exc.error == SCOPE_CHANGED else 400
+        raise HTTPException(status_code=code, detail=exc.payload()) from exc
+    results = outcome.results[payload.offset:payload.limit]
 
     pack_filter: dict[str, Any] = {
         "pack_ids": selection.effective_pack_ids,
