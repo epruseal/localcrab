@@ -21,6 +21,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
@@ -2755,6 +2756,47 @@ def packs_document_indexes(names: tuple[str, ...], drop: bool, apply_changes: bo
         click.echo(json.dumps({"error": log_safe_text(exc)}, ensure_ascii=False))
         raise SystemExit(1) from exc
     click.echo(json.dumps({"mode": "apply" if apply_changes else "plan", **result}, ensure_ascii=False))
+
+
+@packs.command("prune-audit")
+@click.option("--before", "before_text", required=True, metavar="TIME",
+              help="이 시각보다 앞선 행을 고른다. ISO 8601 날짜나 시각이고 시간대가 없으면 UTC다.")
+@click.option("--apply", "apply_changes", is_flag=True, help="지운다. 없으면 지울 수와 크기만 낸다.")
+def packs_prune_audit(before_text: str, apply_changes: bool) -> None:
+    """노드와 엣지마다 남은 옛 감사 행(node_upsert, edge_upsert)을 지운다(#1197). 기본은 읽기 전용이다.
+
+    지운 행은 되돌릴 수 없으므로 먼저 백업을 만든다. 질의, 사용량, 원문 인입과 팩 적재의 기록은 지우지 않는다. 묶음마다
+    쓰기 잠금을 잡았다 놓는다. 끊기면 같은 명령을 다시 실행한다. 파일은 줄지 않는다. 절차는 docs/migrations.md의
+    "옛 감사 행의 정리" 절에 있다.
+    """
+    from opencrab.config import get_settings
+    from opencrab.observability.db_errors import log_safe_text
+    from opencrab.pack import audit_prune
+    from opencrab.versions.admin import AdminError
+
+    try:
+        before = audit_prune.parse_before(before_text)
+    except (ValueError, OverflowError) as exc:
+        raise click.BadParameter(f"{before_text!r}: 지금보다 앞선 ISO 8601 시각을 적는다.", param_hint="--before") from exc
+    cfg = get_settings()
+    started, deleted = time.monotonic(), 0
+    try:
+        if not apply_changes:
+            result = {"mode": "plan", **audit_prune.plan(cfg, before)}
+        else:
+            for batch, deleted in enumerate(audit_prune.prune(cfg, before), 1):
+                if batch % 100 == 0:
+                    click.echo(f"지금까지 {deleted}행을 지웠다.", err=True)
+            result = {"mode": "apply", "before": before.isoformat(), "deleted": deleted,
+                      "seconds": round(time.monotonic() - started, 2)}
+    except AdminError as exc:
+        click.echo(json.dumps(exc.payload(), ensure_ascii=False))
+        raise SystemExit(exc.rc) from exc
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 -- 앞 묶음은 커밋됐다. 지운 수와 원인을 내고 실패로 끝난다.
+        click.echo(json.dumps({"error": log_safe_text(exc) or type(exc).__name__, "deleted": deleted,
+                               "next": "같은 명령을 다시 실행하면 남은 행부터 지운다."}, ensure_ascii=False))
+        raise SystemExit(1) from exc
+    click.echo(json.dumps({**result, "notes": audit_prune.NOTES}, ensure_ascii=False))
 
 
 @packs.command("audit")

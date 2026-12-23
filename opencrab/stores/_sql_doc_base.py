@@ -174,6 +174,25 @@ DOCUMENT_INDEXES = (
 )
 
 
+# 운영자가 지울 수 있는 감사 이벤트(#1197). 나머지는 사용량과 이력의 근거라 넣지 않는다.
+PRUNABLE_AUDIT_EVENTS = ("node_upsert", "edge_upsert")
+# 감사 행 하나가 세 값(details, subject_id, event_type) 밖에 쓰는 대략의 바이트. 키와 시각, 두 색인의 항목이다.
+_AUDIT_ROW_BYTES = 190
+
+
+def prunable_audit_summary_sql(dialect: SqlDialect, table: str) -> str:
+    """``:before`` 앞의 지울 수 있는 행을 종류마다 센다. 열은 종류, 수, 처음과 끝 시각, 대략의 바이트다."""
+    details = "length(CAST(details AS BLOB))" if dialect.name == "sqlite" else "pg_column_size(details)"
+    return (
+        f"SELECT event_type, COUNT(*), MIN(timestamp), MAX(timestamp),"  # noqa: S608
+        f" SUM({details} + COALESCE(length(subject_id), 0) + length(event_type) + {_AUDIT_ROW_BYTES})"
+        f" FROM {table} WHERE {_PRUNABLE} AND timestamp < :before GROUP BY event_type"
+    )
+
+
+_PRUNABLE = f"event_type IN ({', '.join(repr(name) for name in PRUNABLE_AUDIT_EVENTS)})"
+
+
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """``json.loads(..., object_pairs_hook=...)`` 훅: 중복 키를 감지하면
     거부한다.
@@ -1208,6 +1227,32 @@ class _SqlDocStoreBase(abc.ABC):
         )
         rows = self._fetch_all(sql, params)
         return [self._row_to_audit(r) for r in rows]
+
+    def prunable_audit_rows(self, before: datetime, since: Any, limit: int) -> list[tuple[str, Any]]:
+        """``before`` 앞의 지울 수 있는 행을 오래된 것부터 ``limit``개까지 (키, 시각)으로 낸다(#1197).
+
+        ``since``는 앞 묶음의 끝 시각이다. 그 앞을 다시 훑지 않는다. 처음은 None이다. 잠금을 잡지 않는다.
+        """
+        self._require_available()
+        sql = (
+            f"SELECT event_id, timestamp FROM {self._table('audit_log')} WHERE {_PRUNABLE}"  # noqa: S608
+            f" AND timestamp < :before{'' if since is None else ' AND timestamp >= :since'}"
+            " ORDER BY timestamp LIMIT :lim"
+        )
+        params = {"before": self._dialect.bind_value_for_timestamp(before), "lim": limit}
+        if since is not None:
+            params["since"] = since
+        return [(self._row_get(row, "event_id"), self._row_get(row, "timestamp")) for row in self._fetch_all(sql, params)]
+
+    def _audit_delete(self, event_ids: list[str]) -> tuple[str, dict[str, Any]]:
+        pred, transform = self._dialect.in_string_array("event_id", ":ids")
+        return (f"DELETE FROM {self._table('audit_log')} WHERE {pred} AND {_PRUNABLE}",  # noqa: S608
+                {"ids": transform(event_ids)})
+
+    def delete_audit_rows(self, event_ids: list[str]) -> int:
+        """이 키의 감사 행을 한 트랜잭션으로 지우고 지운 수를 낸다(#1197). 지울 수 없는 종류의 행은 남긴다."""
+        self._require_available()
+        return self._exec_audit_write(*self._audit_delete(event_ids))
 
     # ------------------------------------------------------------------
     # Stats
