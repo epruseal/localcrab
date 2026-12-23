@@ -1560,8 +1560,7 @@ def query(
         )
 
     results = outcome.results[offset:limit]
-    # #51: spaces 필터의 과도기 경고(백필 전 기존 벡터 제외)를 pack 경고와 동일하게 echo.
-    # outcome.warnings 는 query() 의 반환값(지역 변수)이라 인스턴스 상태 경합이 없다.
+    # 질의의 경고도 pack 경고와 같은 모양으로 쓴다(#51).
     for warning in (*outcome.warnings, *result_caps.window_warnings(offset, limit)):
         click.echo(f"warning: {warning}", err=True)
 
