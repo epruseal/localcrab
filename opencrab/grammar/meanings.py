@@ -103,8 +103,21 @@ NODE_TYPE_MEANINGS: dict[str, dict[str, Any]] = {
     "ApprovalRule": _entry("A rule that names an action and the approval that it needs."),
 }
 
+# How somebody knows that one end of a causal edge changes the other: the values of its ``method`` (#1091).
+CAUSAL_METHODS: dict[str, str] = {
+    "experiment": "Somebody changed the one and saw the other change.",
+    "data_analysis": "An analysis of data that nobody changed on purpose.",
+    "source_claim": "The source says so, and gives no experiment or analysis.",
+    "model_extraction": "A model took the relation out of a text, and nobody checked it.",
+}
+CAUSAL_BASIS: dict[str, Any] = {
+    "method": {"meaning": "How it is known that the source changes the target.", "values": CAUSAL_METHODS},
+    "evidence_ids": {"meaning": "A list of the ids of the evidence nodes that show it."},
+}
+
 # (from_space, to_space) -> relation -> meaning. The sentence names both
 # ends by their spaces, and the source is ``from_space``. An entry says ``transitive`` only where it is certain.
+# ``causal`` marks a relation that says that the source changes the target (#1091).
 # The term of ``subclass_of`` depends on the node types of both ends, so it is a
 # list with conditions. A pair that no condition covers has no term.
 RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
@@ -171,14 +184,14 @@ RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
             ],
         ),
         "part_of": _entry("The source concept is a component of the target concept.", "dcterms:isPartOf"),
-        "influences": _entry("A change in the source concept changes the target concept."),
+        "influences": _entry("A change in the source concept changes the target concept.", causal=True),
         "depends_on": _entry("The source concept needs the target concept in order to work or to hold.", "dcterms:requires"),
     },
     ("concept", "outcome"): {
-        "contributes_to": _entry("The concept helps to bring about the outcome."),
+        "contributes_to": _entry("The concept helps to bring about the outcome.", causal=True),
         "constrains": _entry("The concept limits how far the outcome can go."),
         "predicts": _entry("The concept is an early sign of the outcome, but not always its cause."),
-        "degrades": _entry("The concept makes the outcome worse."),
+        "degrades": _entry("The concept makes the outcome worse.", causal=True),
         "can_derive_metric": _entry("The value of the outcome can be computed from the concept, such as a data column."),
     },
     ("resource", "concept"): {
@@ -186,21 +199,23 @@ RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
         "has_column": _entry("The resource is a table or a dataset, and the concept is one of its columns."),
     },
     ("lever", "outcome"): {
-        "raises": _entry("Turning the lever up raises the value of the outcome."),
-        "lowers": _entry("Turning the lever up lowers the value of the outcome."),
-        "stabilizes": _entry("The lever makes the value of the outcome vary less."),
+        "raises": _entry("Turning the lever up raises the value of the outcome.", causal=True),
+        "lowers": _entry("Turning the lever up lowers the value of the outcome.", causal=True),
+        "stabilizes": _entry("The lever makes the value of the outcome vary less.", causal=True),
         "optimizes": _entry(
             "The lever moves the outcome toward its target.",
             note="If the direction is known, use `lever raises outcome` or `lever lowers outcome`.",
+            causal=True,
         ),
         "affects": _entry(
             "The lever changes the outcome, but in which direction is not known.",
             note="If the direction is known, use `lever raises outcome`, `lever lowers outcome` or "
             "`lever stabilizes outcome`.",
+            causal=True,
         ),
     },
     ("lever", "concept"): {
-        "affects": _entry("The lever changes the state of the concept."),
+        "affects": _entry("The lever changes the state of the concept.", causal=True),
     },
     ("claim", "concept"): {
         "describes": _entry("The claim is about the concept.", "schema:about"),
@@ -388,6 +403,8 @@ def describe_meanings(space: str | None = None, relation: str | None = None) -> 
         for name in edge["relations"]
         if relation is None or name == relation
     ]
+    if any(entry.get("causal") for entry in answer["relations"]):
+        answer["causal_edge_properties"] = CAUSAL_BASIS
     used = {term.split(":", 1)[0] for term in _terms(answer)}
     prefixes = {prefix: iri for prefix, iri in PREFIXES.items() if prefix in used}
     return {"version": GRAMMAR_VERSION, "prefixes": prefixes, **answer}

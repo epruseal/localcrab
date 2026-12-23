@@ -12,6 +12,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from opencrab.grammar import causal
+from opencrab.grammar.manifest import node_space
+from opencrab.stores._graph_common import decode_properties
 from opencrab.versions import coords, judge, read_sql, read_tx
 from opencrab.versions import cursor as vcursor
 from opencrab.versions.coords import ReadError
@@ -616,13 +619,13 @@ def _unit_rows(ctx: Ctx, logical_id: str, jurisdiction: str) -> Iterator[tuple[l
 # -- 확장(6.5절) --------------------------------------------------------------
 
 
-def _node_in_scope(ctx: Ctx, node_id: str) -> tuple[str, str] | None:
+def _node_in_scope(ctx: Ctx, node_id: str) -> tuple[str, str, str | None] | None:
     r = ctx.reader
     params: dict[str, Any] = {"nid": node_id}
     scope = r.node_scope("properties", "nscope", ctx.packs, params)
-    row = r.one("page:node", f"SELECT node_type, node_id FROM {r.table('graph_nodes')} "
+    row = r.one("page:node", f"SELECT node_type, node_id, space_id FROM {r.table('graph_nodes')} "
                 f"WHERE node_id = :nid AND {scope}", params)
-    return None if row is None else (str(row[0]), str(row[1]))
+    return None if row is None else (str(row[0]), str(row[1]), node_space(row[2], str(row[0])))
 
 
 def _target(ctx: Ctx, logical_id: str) -> str | None:
@@ -652,15 +655,19 @@ def _units_of(ctx: Ctx, logical_id: str, *, source_keys: bool) -> list[str]:
 def _edge_rows(ctx: Ctx, rec: dict[str, Any]) -> Iterator[tuple[list[Any], dict[str, Any]]]:
     r = ctx.reader
     c = r.collate
-    edges = r.rows("page:edges", f"SELECT relation, to_id, to_type FROM {r.table('graph_edges')} "
+    edges = r.rows("page:edges", f"SELECT relation, to_id, to_type, properties FROM {r.table('graph_edges')} "
                    f"WHERE from_id = :cid ORDER BY relation{c}, to_id{c}", {"cid": rec["content_id"]})
-    for relation, to_id, to_type in edges:
+    for relation, to_id, to_type, raw in edges:
         relation, to_id = str(relation), str(to_id)
         node = _node_in_scope(ctx, to_id)
         if node is None:
             continue  # 읽기 범위 밖 도착은 내지 않는다
         base = {"row": "edge", "version_id": rec["version_id"], "content_id": rec["content_id"],
                 "relation": relation, "to_id": to_id, "to_type": node[0]}
+        if relation in causal.CAUSAL_NAMES:
+            source = _node_in_scope(ctx, rec["content_id"])
+            lacking = causal.missing(source[2] if source else None, relation, node[2], decode_properties(raw)[0])
+            base |= {"basis_missing": lacking} if lacking else {}  # #1091
         axis = _target(ctx, to_id)
         if axis == "valid":
             jurs = _units_of(ctx, to_id, source_keys=False)

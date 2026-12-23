@@ -429,9 +429,8 @@ class GraphStoreExtended(Protocol):
 
         Same shape, but the anchor, the other endpoint AND the edge itself
         must all be in ``pack_ids``, and all three are constrained before
-        ``LIMIT``. ``find_by_relations`` never returns edge properties, so a
-        caller cannot reproduce the edge half of that rule by post-filtering
-        its results. Empty ``pack_ids`` or ``relations`` -> ``[]``. The order is
+        ``LIMIT``, so a filter on the results cannot give the same rows. Each
+        row has the properties of the edge in ``edge_properties`` (#1091). Empty ``pack_ids`` or ``relations`` -> ``[]``. The order is
         that of ``find_by_relations``.
         """
         ...

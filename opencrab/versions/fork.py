@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from opencrab.grammar import causal
 from opencrab.grammar.validator import validate_node
 from opencrab.pack.fork_remap import REFERENCE_KEYS, remap_id
 from opencrab.pack.ownership import record_pack_write
@@ -216,6 +217,13 @@ def _reference_count(props: dict[str, Any]) -> int:
     return sum(1 for key in REFERENCE_KEYS if key in props)
 
 
+def _evidence_count(col: Collected, rev: Revision, relation: str, to_old: str, eprops: dict[str, Any]) -> int:
+    """개정본의 인과 엣지가 적은 근거 id의 수(#1091). 개정본의 엣지는 바꾸지 않고 베끼므로 모두 확인하지 못한 것이다."""
+    to_target = to_old if to_old in col.targets else col.copies[col.revisions[to_old].version_old].target_old
+    from_space = col.targets[col.copies[rev.version_old].target_old].space
+    return len(causal.evidence_ids(eprops)) if causal.is_causal(from_space, relation, col.targets[to_target].space) else 0
+
+
 def remap(col: Collected, salt: str) -> None:
     """대응표를 만들고 모든 참조가 그 안에서 풀리는지 본다. 풀리지 않으면 ``VersionForkError``다."""
     for target in col.targets.values():
@@ -245,7 +253,7 @@ def remap(col: Collected, salt: str) -> None:
             else:
                 raise _unresolved("a revision edge points to a revision that is not a current state")
             edges.append((relation, to_new, eprops))
-            col.unverified += _reference_count(eprops)
+            col.unverified += _reference_count(eprops) + _evidence_count(col, rev, relation, to_old, eprops)
         # 개정본의 공간은 논리 대상의 공간이다. 일반 노드와 같은 검사를 쓰기 전에 한다(#1088).
         if not validate_node(col.targets[col.copies[rev.version_old].target_old].space, rev.node_type, rev.props).valid:
             raise VersionForkError(INVALID_NODE, "a revision has a node type or properties that the grammar rejects")

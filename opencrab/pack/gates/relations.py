@@ -12,10 +12,12 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from opencrab.auth import Principal
 from opencrab.common.graph_identity import normalize_edge_properties, prepare_node
+from opencrab.grammar.causal import BasisCount
 from opencrab.grammar.requirements import Requirement, requirements_of
 from opencrab.ontology.builder import validate_node_input
 from opencrab.ontology.claim_status import is_promoted
@@ -57,6 +59,7 @@ class RequirementCount:
         self._types: dict[str, list[_Tally]] = {}
         self._judged: Counter[str] = Counter()
         self.promoted: list[str] = []  # the promoted claims that ``count_rows`` read (#1090)
+        self.basis = BasisCount()  # the causal edges that ``count_rows`` read (#1091)
 
     def _tallies(self, node_type: str) -> list[_Tally]:
         """One count reads the schema of a type once."""
@@ -118,8 +121,8 @@ def _stored_node(row: Any) -> tuple[End, dict[str, Any]] | None:
     return (node_id, node_type, space), props
 
 
-def _stored_edge(row: Any, nodes: dict[str, End]) -> tuple[End, str, End] | None:
-    """The edge that the loader stores for a row, or None when it refuses the row.
+def _stored_edge(row: Any, nodes: dict[str, End]) -> tuple[End, str, End, dict[str, Any]] | None:
+    """The edge that the loader stores for a row with its properties, or None when it refuses the row.
 
     The grammar is not checked here. A requirement names only triples of the
     grammar, so an edge outside the grammar matches none.
@@ -132,10 +135,10 @@ def _stored_edge(row: Any, nodes: dict[str, End]) -> tuple[End, str, End] | None
         if turned:
             source, target = target, source
         props = edge_properties("pack", row, label, from_space, to_space)
-        normalize_edge_properties(source[0], relation, target[0], props, reject_reserved_marker=True)
+        props = normalize_edge_properties(source[0], relation, target[0], props, reject_reserved_marker=True)
     except Exception:  # noqa: BLE001 -- as in _stored_node
         return None
-    return source, relation, target
+    return source, relation, target, props
 
 
 def count_rows(nodes: Iterable[Any], edges: Iterable[Any]) -> tuple[RequirementCount, dict[str, End]]:
@@ -157,8 +160,40 @@ def count_rows(nodes: Iterable[Any], edges: Iterable[Any]) -> tuple[RequirementC
     for row in edges:
         if (edge := _stored_edge(row, stored)) is None:
             continue
-        source, relation, target = edge
+        source, relation, target, props = edge
         if (key := (source[0], relation, target[0])) not in seen:
             seen.add(key)
             count.add_edge(relation, source, target)
+            count.basis.add((source[0], source[2]), relation, (target[0], target[2]), props)
     return count, stored
+
+
+def count_version_edges(path: Path | str, stored: dict[str, End], basis: BasisCount) -> None:
+    """Count the causal edges of the revisions that ``versions load`` stores from a pack file (#1091).
+
+    ``stored`` gives the nodes of ``nodes.jsonl``. The load stops at the first line that it
+    refuses, and so does this count. Two items with the same content id are one revision.
+    """
+    from opencrab.pack import load_versions
+    from opencrab.versions.errors import VersionWriteError
+    from opencrab.versions.request import parse_batch
+
+    spaces = {node_id: node[2] for node_id, node in stored.items()}
+    revisions: set[str] = set()
+    try:
+        lines = load_versions._read_lines(path)
+        load_versions._common_build(lines)
+        for _number, raw in lines:
+            items = [item for item in parse_batch(load_versions._batch("pack", raw)).items if item.op == "record"]
+            for item in items:
+                spaces[item.logical_id] = item.space
+                if item.content is not None:
+                    spaces[item.content.content_id] = item.space
+            for item in items:
+                if item.content is None or item.content.content_id in revisions:
+                    continue
+                revisions.add(item.content.content_id)
+                for relation, to_id, props in item.content.edges:
+                    basis.add((item.content.content_id, item.space), relation, (to_id, spaces.get(to_id)), props)
+    except (FileNotFoundError, VersionWriteError):
+        return

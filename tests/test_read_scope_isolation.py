@@ -422,8 +422,8 @@ class TestNoExistenceLeak:
     ):
         """An edge with a foreign pack is hidden before relation projection.
 
-        `find_by_relations` never returns edge properties, so post-filtering
-        its results cannot see this case at all -- the relation type, and
+        `find_by_relations` did not return edge properties, so post-filtering
+        its results could not see this case at all -- the relation type, and
         the prediction derived from it, came back from a relationship the
         caller may not read. Closed by moving to a scoped relation lookup
         that constrains the edge before LIMIT. The global edge key means the

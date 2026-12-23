@@ -65,9 +65,7 @@ class FakeGraphStore:
         """#147: what `lever_simulate` calls now.
 
         The real implementations constrain anchor, other endpoint AND the
-        edge itself in the query, before LIMIT -- the edge half in
-        particular cannot be reproduced by a caller, because
-        `find_by_relations` never returns edge properties. This double
+        edge itself in the query, before LIMIT. This double
         applies the endpoint half to its canned rows so that a fixture with
         out-of-scope rows still exercises the scoped path. The edge half is
         each store's own; the isolation suite pins it rather than this file.

@@ -291,6 +291,20 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
   노드가 아니라 원문만 맞은 결과에는 없다. 그때는 `ontology_get_node`로 본다.
 - 근거 없는 `promoted`는 적재 전 검사와 `packs audit`(`claim_promoted_without_evidence`)이 센다.
 
+## 인과 관계의 방법과 근거 (#1091)
+
+`raises`, `influences`처럼 하나가 다른 하나를 바꾼다는 뜻의 관계에는 엣지 속성 `method`와 `evidence_ids`를 적는다. 관계의 목록과
+값의 뜻은 `ontology_manifest`에 관계 이름을 주면 나온다. 빠져도 저장하며, 쓰기의 답에 `warnings`가 온다.
+
+- `ontology_add_edge`로 쓸 때 함께 적는다. 같은 엣지를 속성을 더해 다시 쓰면 거부된다.
+- `ontology_list_edges`는 빠진 엣지에 `basis_missing`(빠진 속성 이름의 목록)을 싣는다. 없으면 빠진 것이 없거나 인과를 뜻하지
+  않는 관계다.
+- `ontology_lever_simulate`의 항목에는 엣지가 적은 `method`와 `evidence_ids`가 있고, 빠졌으면 `basis_missing`이 있다. 빠진 예측이
+  있으면 `note`가 그 수를 알린다. 예측의 값과 순서는 방법과 근거를 보지 않는다.
+- `ontology_versions`의 `expand=content_edges`가 내는 엣지 행에도 `basis_missing`이 있다.
+
+규칙은 [`pack-contract-layer.md`](pack-contract-layer.md)의 "인과 관계의 방법과 근거"에 있다.
+
 ## 스키마 팩 (#1088)
 
 `schema_pack_install`로 설치한 팩의 노드 유형은 팩이 선언한 공간에서 문법의 유형처럼 쓴다. 설치한 유형이 있을 때만 `ontology_manifest`에

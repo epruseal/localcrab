@@ -1142,6 +1142,8 @@ opencrab packs audit --all --file <백업 세트>/single.db
 | `edge_not_in_grammar` | 관계가 두 끝점의 실제 공간 사이에 문법이 허용하지 않는 것이다. 예시는 `출발 id -[관계]-> 도착 id`다 | 경고 |
 | `relation_requirement` | 유형 스키마가 요구하는 관계의 개수를 채우지 못하거나 넘은 노드다(#1093). 노드 하나가 요구 둘을 어겨도 `count`에는 한 번 센다. `requirements`에는 요구마다의 노드 수(`nodes`), 어긴 수(`unmet`)와 예시가 있다. 선언과 세는 규칙은 [관계의 요구](#관계의-요구-1093)에 있다 | 경고 |
 | `claim_promoted_without_evidence` | 상태가 `promoted`인데 유형 스키마가 요구하는 근거가 없는 `Claim`이다(#1090). `relation_requirement`에도 센다. 근거가 나중에 지워졌거나 파일이 그렇게 적은 것이다. 근거를 잇거나 상태를 `rejected`로 바꾼다 | 경고 |
+| `causal_basis_missing` | 인과를 뜻하는 관계의 엣지에 `method`나 `evidence_ids`가 없거나 값이 틀리다(#1091). `relations`에는 관계마다의 엣지 수(`edges`), 방법이 없는 수(`without_method`), 근거가 없는 수(`without_evidence_ids`)와 예 하나가 있다. 규칙은 [인과 관계의 방법과 근거](#인과-관계의-방법과-근거-1091)에 있다 | 경고 |
+| `causal_evidence_missing` | 인과 엣지의 `evidence_ids`에 적힌 id가 그래프에 없거나 `evidence` 공간의 노드가 아니다. 엣지마다 한 번 세고 예시는 그 id다 | 경고 |
 | `graph_missing` | 노드 문서만 있고 그래프 노드가 없다 | 실패 |
 | `document_missing` | 그래프 노드의 문서가 없다 | 실패 |
 | `document_type_differs` | 같은 공간의 문서와 그래프 노드의 형이 다르다 | 실패 |
@@ -1220,6 +1222,34 @@ relations:
 - `scripts/`의 적재 스크립트는 `warnings`를 출력하지 않는다. 팩을 만드는 도구(`opencrab.pack.build`)가 파일을 만들며 출력하는 "evidence_refs 없는" 안내는 이 선언을 읽지 않는 별도 안내다.
 
 시험: `pytest tests/test_relation_requirements_1093.py -q`.
+
+## 인과 관계의 방법과 근거 (#1091)
+
+"레버를 올리면 성과가 오른다" 같은 관계는 어떻게 알았는지와 무엇이 근거인지를 엣지의 속성으로 적는다. 엣지에는 엣지를 이을 수 없으므로 근거도 속성이다.
+
+| 속성 | 값 |
+|---|---|
+| `method` | `experiment`(바꿔 보고 확인했다), `data_analysis`(자료를 분석했다), `source_claim`(원문이 그렇게 말한다), `model_extraction`(모델이 글에서 뽑았다) 가운데 하나 |
+| `evidence_ids` | 근거 노드(`evidence`)의 id 목록. 하나 이상이다 |
+
+- 인과를 뜻하는 관계는 문법의 뜻 표(`opencrab/grammar/meanings.py`)에서 `causal`로 표시한 것이다. `ontology_manifest(relation="raises")`의 답에 표시와 두 속성의 뜻이 나온다. `predicts`는 "이른 신호이고 늘 원인은 아니다"라는 뜻이라 표시하지 않는다.
+- 둘 다 선택이고 빠져도 저장한다. `method`가 네 값이 아니거나 `evidence_ids`가 글의 목록이 아니면 없는 것으로 본다. `confidence`는 방법이 아니다.
+- 저장한 엣지에 나중에 더하려면 파일에 적고, 바뀐 엣지를 교체하는 적재(`load_edges(..., replace_changed=True)`)를 한다. 이 인자가 없는 적재와, 속성이 다른 두 번째 단건 쓰기는 식별 충돌로 거부된다(#1179).
+
+| 읽는 곳 | 하는 일 |
+|---|---|
+| 엣지의 쓰기(MCP, REST, CLI 추출) | 저장하고 답의 `warnings`에 빠진 것을 적는다. `pack_create`, `pack_ingest`, `opencrab extract`는 같은 문장을 한 번만 싣고 엣지 수를 붙인다 |
+| 적재 전 검사(`grade_pack`의 `causal_edges`) | 적재기가 저장할 엣지를 관계별로 센다. `versions.jsonl`이 있으면 개정본의 내용 엣지도 센다. 감점하지 않는다 |
+| `packs audit` | 저장된 엣지를, 개정본에서 나가는 것까지 같은 규칙으로 세고(`causal_basis_missing`), 근거 노드가 있는지 본다(`causal_evidence_missing`) |
+| `ontology_list_edges`, `ontology_lever_simulate`, `ontology_versions`의 `content_edges` | 빠진 엣지에 `basis_missing`을 싣는다 |
+
+`opencrab extract`는 뽑은 인과 엣지의 `method`를 늘 `model_extraction`으로 적는다. 프롬프트에서는 이런 관계에 `(causal)`을 붙이고, 글이 그렇게 말할 때만 쓰라고 한다.
+
+포크는 인과 엣지의 `evidence_ids`에서 사본에도 노드로 있는 id만 새 id로 바꾼다. 노드 없이 원문만 있는 id와 팩 밖의 id는 그대로 두고 `unverified_refs`로 센다. 개정본의 엣지는 바꾸지 않고 세기만 한다. 노드와 다른 엣지에 있는 같은 이름의 속성은 보지 않는다.
+
+적재 전 검사와 진단은 새 팩이나 전체 교체 적재가 실패와 건너뜀 없이 끝났을 때 같은 수를 낸다. 판본은 `versions load`가 모든 줄을 저장했을 때다. 적재 전 검사는 적재기가 거부하는 줄에서 세기를 멈춘다.
+
+시험: `pytest tests/test_issue1091_causal_basis.py -q`.
 
 ## 출처 필드 (#1092)
 

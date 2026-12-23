@@ -354,6 +354,15 @@ def _promoted_without_evidence(w):
                    "WHERE node_id = ?", (f"{A}-claim",))
 
 
+def _influences(**properties):
+    def write(w):
+        w.open()
+        w.call("ontology_add_edge", from_space="concept", from_id=f"{A}-e1", relation="influences", to_space="concept",
+               to_id=f"{A}-e2", properties=properties, pack_id=A)
+        w.close()
+    return write
+
+
 def _registry_missing(w):
     w.run("sql", "DELETE FROM ontology_nodes WHERE node_id = ?", (f"{A}-e3",))
 
@@ -385,6 +394,8 @@ DEFECTS = {
     "edge_not_in_grammar": (_edge_grammar, "warn", f"{A}-e1 -[supports]-> {A}-e2", {A}),
     "relation_requirement": (_claim_without_evidence, "warn", f"{A}-claim", {A}),
     "claim_promoted_without_evidence": (_promoted_without_evidence, "warn", f"{A}-claim", {A}),
+    "causal_basis_missing": (_influences(method="experiment"), "warn", f"{A}-e1 -[influences]-> {A}-e2", {A}),
+    "causal_evidence_missing": (_influences(method="experiment", evidence_ids=["nowhere"]), "warn", "nowhere", {A}),
     "graph_missing": (_graph_missing, "fail", f"{A}-e3", {A}),
     "document_missing": (_document_missing, "fail", f"{A}-e3", {A}),
     "document_type_differs": (_document_type, "fail", f"{A}-e3", {A}),

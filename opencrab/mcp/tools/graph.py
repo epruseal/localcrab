@@ -19,7 +19,8 @@ from collections.abc import Callable
 from typing import Any
 
 from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
-from opencrab.grammar.manifest import SPACES
+from opencrab.grammar import causal
+from opencrab.grammar.manifest import SPACES, node_space
 from opencrab.ontology.claim_status import CLAIM, NEXT, STALE
 from opencrab.pack.request_items import item_problem
 from opencrab.pack.write_gate import public_properties
@@ -335,7 +336,13 @@ def ontology_set_claim_status(node_id: str, status: str) -> dict[str, Any]:
                 "relation": {"type": "string", "description": "Relation label."},
                 "to_space": {"type": "string", "description": "Target node space. It must be the space of the stored node."},
                 "to_id": {"type": "string", "description": "Target node ID."},
-                "properties": {"type": "object", "description": "Optional edge properties."},
+                "properties": {
+                    "type": "object",
+                    "description": (
+                        "Optional edge properties. For a relation that ontology_manifest marks as causal, give "
+                        "method and evidence_ids now: a later write cannot add them."
+                    ),
+                },
                 "pack_id": {
                     "type": "string",
                     "description": "Optional destination pack_id. Defaults to the caller's default pack.",
@@ -835,6 +842,13 @@ def ontology_list_nodes(
     return response
 
 
+def _basis_missing(edge: dict[str, Any]) -> list[str]:
+    """What a causal edge of ``export_edges_scoped`` does not tell about its basis (#1091)."""
+    from_space, to_space = (
+        node_space(edge[f"{end}_props"].get("space"), (edge.get(f"{end}_labels") or [""])[0]) for end in ("source", "target"))
+    return causal.missing(from_space, edge.get("relation") or "", to_space, edge["rel_props"])
+
+
 @tool(
     "ontology_list_edges",
     {
@@ -872,6 +886,8 @@ def ontology_list_nodes(
         "Edges are ordered by source id, relation and target id. total is the number of "
         "returned edges; truncated is true when more edges exist. "
         "An edge with a version revision (vrev:) at either end is left out (#841). "
+        "An edge that says that one thing changes another has basis_missing when its method "
+        "or its evidence_ids is absent or not valid (#1091). "
     ) + _DECODE_ERROR_NOTE,
     order=6,
     access=AccessTier.READ,
@@ -927,6 +943,9 @@ def ontology_list_edges(
             {k: public_properties(v or {}, edge=k == "rel_props") if k in hidden else v for k, v in e.items()}
             for e in edges
         ]
+        for edge in edges:
+            if lacking := _basis_missing(edge):
+                edge["basis_missing"] = lacking
         response: dict[str, Any] = {
             "edges": edges, "total": len(edges), "pack_id_filter": pack_id, **choice,
         }
