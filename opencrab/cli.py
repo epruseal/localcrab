@@ -1179,6 +1179,8 @@ def extract(
                                 detail = "; ".join(store_write_failures(stores)) or "no store confirmed the write"
                                 _say((f"    edge {edge.from_id}→{edge.to_id} not stored: {detail}", "red"))
                                 total_edge_write_failures += 1
+                            elif warnings := res.get("warnings"):
+                                _say((f"    edge {edge.from_id}→{edge.to_id}: {'; '.join(warnings)}", "yellow"))
                         except Exception as exc:
                             _say((f"    edge {edge.from_id}→{edge.to_id}: ", "yellow"),
                                  _console_error_text(exc, "yellow"))

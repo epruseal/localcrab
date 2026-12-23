@@ -131,6 +131,9 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/_sql_graph_base.py", "get_edges_with_endpoints"): (
         "direct", "the edge keys of the loader input and their end nodes (#1078)",
     ),
+    ("opencrab/stores/_sql_graph_base.py", "related_nodes"): (
+        "direct", "edges of one end node; the maximum check of the edge write drops revision nodes (#1093)",
+    ),
     ("opencrab/stores/_sql_graph_base.py", "_nodes_by_id_pages"): (
         "direct", "rows of the node ids that _scope_id_pages gave",
     ),
