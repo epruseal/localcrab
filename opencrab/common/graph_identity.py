@@ -365,8 +365,9 @@ _MAX_NAME_CHARS = 60
 def different_properties(stored: Mapping[str, Any], sent: Mapping[str, Any], names: Iterable[str]) -> str:
     """The names in ``names`` whose stored and sent values differ, as text without values (#1170).
 
-    The bytes of the digest decide, so 1 and 1.0 differ. A long list ends with the number of
-    the names left out. The text is empty when nothing differs.
+    The bytes of the digest decide, so 1 and 1.0 differ. Each name has quotes, so an empty name
+    or a name with a comma stays readable. A long list ends with the number of the names left
+    out. The text is empty when nothing differs.
     """
     def encoded(properties: Mapping[str, Any], name: str) -> bytes | None:
         try:
@@ -375,9 +376,16 @@ def different_properties(stored: Mapping[str, Any], sent: Mapping[str, Any], nam
             return b""  # A damaged stored value. No JSON value has these bytes.
 
     found = sorted(name for name in set(names) if encoded(stored, name) != encoded(sent, name))
-    shown = [name if len(name) <= _MAX_NAME_CHARS else name[:_MAX_NAME_CHARS] + "..." for name in found[:_MAX_NAMES]]
+    shown = [repr(name if len(name) <= _MAX_NAME_CHARS else name[:_MAX_NAME_CHARS] + "...") for name in found[:_MAX_NAMES]]
     more = f" and {len(found) - _MAX_NAMES} more" if len(found) > _MAX_NAMES else ""
     return ", ".join(shown) + more
+
+
+def _label(value: Any) -> str:
+    """A stored space or type for a message. A damaged value is not repeated."""
+    if value is None:
+        return "no space"
+    return value if is_valid_node_type_label(value) and len(value) <= _MAX_NAME_CHARS else "(unreadable)"
 
 
 def node_conflict(
@@ -394,7 +402,7 @@ def node_conflict(
         return NodeIdentityConflict(f"node identity conflict: {node_id}")
     parts = [f"{node_id}: this pack already has this node"]
     if (stored_type, stored_space) != (sent_type, sent_space):
-        parts.append(f"it is stored as {stored_space or 'no space'}/{stored_type}")
+        parts.append(f"it is stored as {_label(stored_space)}/{_label(stored_type)}")
     if names := different_properties(old, new, (old.keys() | new.keys()) - {"space"}):
         parts.append(f"these properties differ: {names}")
     parts.append("this item was not written, because a node write does not change a stored node")

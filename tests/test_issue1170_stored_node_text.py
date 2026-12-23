@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,8 +14,11 @@ from opencrab.common.graph_identity import (
     StoredNodeDiffersError,
     different_properties,
 )
+from opencrab.ontology.builder import node_write_conflict
 from opencrab.pack.ownership import create_pack
 from opencrab.versions import write as version_write
+from opencrab.versions.errors import VersionWriteError
+from opencrab.versions.request import parse_batch
 from tests._pack_dates_env import raw_write
 from tests._version_env import PACK, batch, law_item
 from tests.test_issue1090_claim_status import _rest, dep, every_store, one_store  # noqa: F401
@@ -54,13 +59,13 @@ def test_every_entry_names_what_differs_and_writes_nothing(dep):  # noqa: F811
     assert _answers(dep, _node(STORED)) == [None] * 4  # 같은 내용은 다시 보내도 성공이다.
     before = _rows(dep)
     for node, what in (
-        (_node({**STORED, "name": "새 이름"}), "these properties differ: name"),
-        (_node({**STORED, "more": SECRET}), "these properties differ: more"),
-        (_node({"name": "새 이름"}), "these properties differ: name, note, size"),
-        (_node({**STORED, "size": 1.0}), "these properties differ: size"),
+        (_node({**STORED, "name": "새 이름"}), "these properties differ: 'name'"),
+        (_node({**STORED, "more": SECRET}), "these properties differ: 'more'"),
+        (_node({"name": "새 이름"}), "these properties differ: 'name', 'note', 'size'"),
+        (_node({**STORED, "size": 1.0}), "these properties differ: 'size'"),
         (_node(STORED, "Concept"), "it is stored as concept/Topic"),
         (_node({**STORED, "note": "다른 말"}, "File", space="resource"),
-         "it is stored as concept/Topic; these properties differ: note"),
+         "it is stored as concept/Topic; these properties differ: 'note'"),
     ):
         want = f"c1: this pack already has this node; {what}{END}"
         assert _answers(dep, node) == [want] * 4
@@ -108,16 +113,17 @@ def test_a_text_names_the_node_that_has_its_id(dep):  # noqa: F811
 
 def test_a_long_list_of_names_is_cut():
     names = [f"k{i}" for i in range(8)]
-    assert different_properties(dict.fromkeys(names, 1), {}, names) == "k0, k1, k2, k3, k4 and 3 more"
-    assert different_properties({"n" * 100: 1}, {}, ["n" * 100]) == "n" * 60 + "..."
-    assert different_properties({"a": float("nan"), "b": True}, {"a": 1, "b": 1}, ["a", "b"]) == "a, b"
+    assert different_properties(dict.fromkeys(names, 1), {}, names) == "'k0', 'k1', 'k2', 'k3', 'k4' and 3 more"
+    assert different_properties({"n" * 100: 1}, {}, ["n" * 100]) == repr("n" * 60 + "...")
+    assert different_properties({"a": float("nan"), "b": True}, {"a": 1, "b": 1}, ["a", "b"]) == "'a', 'b'"
+    assert different_properties({"": 1, "x, y": 1}, {}, ["", "x, y"]) == "'', 'x, y'"
     assert different_properties({"a": {"x": 1, "y": 2}}, {"a": {"y": 2, "x": 1}}, ["a", "c"]) == ""
 
 
 @pytest.mark.parametrize("dep", MODES[1:], indirect=True)  # 판본은 단일 파일과 PostgreSQL에 있다.
 def test_a_version_write_names_the_properties_it_did_not_change(dep):  # noqa: F811
-    def record(channel="mcp", dry_run=False, **properties):
-        item = law_item(body="본문")
+    def record(channel="mcp", dry_run=False, version_key="rev1", jurisdiction="KR", **properties):
+        item = law_item(body="본문", version_key=version_key, jurisdiction=jurisdiction)
         item["target"]["properties"] = properties
         given = batch(item, dry_run=True) if dry_run else batch(item)
         with principal_scope(dep.principal):
@@ -133,6 +139,59 @@ def test_a_version_write_names_the_properties_it_did_not_change(dep):  # noqa: F
         out = record(title="다른 법", note=SECRET, more=SECRET, dry_run=dry_run)
         assert out["items"][0]["result"] == "unchanged" and out["warnings"] == [
             f"{target}: a version write does not change the properties of a stored target; "
-            "these differ from target.properties: more, title"]
+            "these differ from target.properties: 'more', 'title'"]
     assert "warnings" not in record("loader", title="다른 법")
+    assert "warnings" not in record(title="법", pack=PACK)  # 서버가 옮겨 적는 이름이다.
+    # 새 판본을 기록하는 답에도 경고가 있다.
+    out = record(version_key="rev2", jurisdiction="US", title="다른 법")
+    assert out["items"][0]["result"] == "recorded" and "'title'" in out["warnings"][0]
     assert dep.graph.get_nodes_by_id(target) == kept
+
+
+@one_store
+def test_a_target_of_another_pack_gives_no_warning(dep):  # noqa: F811
+    """노드와 등록부의 팩이 어긋난 저장소다. 소유를 거부한 답은 이름을 적지 않는다."""
+    create_pack(dep.sql, create_user(dep.sql, "someone"), "hidden")
+    planner = object.__new__(version_write._Planner)
+    planner.pack, planner.channel, planner.warnings = PACK, "mcp", {}
+    planner.conn = _Rows(("hidden", "valid"), ("Document", "resource", json.dumps({"pack_id": PACK, "note": SECRET})))
+    item = parse_batch(batch(law_item())).items[0]
+    with pytest.raises(VersionWriteError, match="version_owner_mismatch"):
+        planner.target(item)
+    assert planner.warnings == {}
+    planner.conn = _Rows((PACK, "valid"), planner.conn.rows[1])
+    planner.target(item)
+    assert "'title'" in next(iter(planner.warnings))
+
+
+class _Rows:
+    """논리 대상의 행과 노드의 행을 차례로 준다."""
+
+    def __init__(self, *rows):
+        self.rows = rows
+        self._left = list(rows)
+
+    def execute(self, _sql, _params):
+        row = self._left.pop(0)
+        return SimpleNamespace(fetchone=lambda: row)
+
+
+@pytest.mark.parametrize("dep", [MODES[0]], indirect=True)
+@pytest.mark.parametrize("column, inside, place", [
+    (None, {"note": SECRET}, "(unreadable)/Topic"),
+    ("resource", "concept", "resource/Topic"),
+    ("concept", "resource", None),
+    ("x" * 70, "concept", "(unreadable)/Topic"),
+])
+def test_both_checks_say_the_same_of_a_damaged_row(dep, column, inside, place):  # noqa: F811
+    """열과 속성의 공간이 어긋난 행이다. 임베딩하기 전의 검사와 저장소의 검사가 같은 행을 같은 규칙으로 본다."""
+    stored = {"id": "c1", "pack_id": PACK, "owner_id": dep.principal.user_id, "space": inside, "note": "x"}
+    dep.graph._conn.execute("INSERT INTO graph_nodes (node_type, node_id, space_id, properties) VALUES (?, ?, ?, ?)",
+                            ("Topic", "c1", column, json.dumps(stored)))
+    dep.graph._conn.commit()
+    sent = {"pack_id": PACK, "owner_id": dep.principal.user_id, "note": "y"}
+    with pytest.raises(StoredNodeDiffersError) as caught:
+        dep.graph.upsert_node("Topic", "c1", sent, "concept")
+    assert str(caught.value) == str(node_write_conflict(dep.graph, "Topic", "c1", sent, "concept"))
+    assert SECRET not in str(caught.value) and "'note'" in str(caught.value)
+    assert (f"it is stored as {place};" in str(caught.value)) if place else ("it is stored as" not in str(caught.value))

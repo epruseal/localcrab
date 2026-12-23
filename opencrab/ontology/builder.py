@@ -29,7 +29,6 @@ from opencrab.common.graph_identity import (
     GraphWriteUnavailable,
     NodeIdentityConflict,
     canonical_edge_digest,
-    node_conflict,
     normalize_edge_properties,
     prepare_node,
 )
@@ -187,19 +186,10 @@ def node_write_conflict(
         return None
     try:
         # 쓰기를 받지 않는 그래프는 그 이유를 먼저 알린다. 그 오류는 그래프 쓰기가 낸다.
-        graph._require_write_available()
-        stored = graph.get_node_digest(node_id)
-        node_type, props, space, digest = prepare_node(node_type, node_id, props, space)
-        if not isinstance(stored, str) or stored == digest:
-            return None
+        found = graph.node_write_conflict(node_type, node_id, props, space)
     except Exception:  # noqa: BLE001 -- 그래프 쓰기가 같은 오류를 정해진 자리에서 낸다.
         return None
-    try:
-        [row] = graph.get_nodes_by_id(node_id)
-        stored_type = row.pop("node_type")
-        return node_conflict(node_id, (stored_type, row.get("space"), row), (node_type, space, props))
-    except Exception:  # noqa: BLE001 -- 다른 점을 읽지 못해도 거부는 같다.
-        return NodeIdentityConflict(f"node identity conflict: {node_id}")
+    return found if isinstance(found, NodeIdentityConflict) else None
 
 
 @dataclass(frozen=True)

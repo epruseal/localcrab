@@ -2396,8 +2396,8 @@ def test_480_unreadable_logentry_check_stays_retryable(stack):
         result = _ingest468(stack, text="본문", source_id="codex/s/480-g")
     assert len(calls) > 2, calls
     assert result["status"] == "partial" and result["text_ingested"] is False, result
-    # The fixed conflict message proves that the derivation check ran and returned None.
-    assert result["node_errors"] == [f"codex/s/480-g: {_CONFLICT_FIXED}"], result
+    # The conflict message proves that the derivation check ran and returned None.
+    _assert_named(result, "codex/s/480-g", "evidence/LogEntry")
     assert result["retryable"] is True, result
     assert "reject_codes" not in result, result
 
@@ -2968,7 +2968,8 @@ def test_488_unreadable_textunit_source_check_stays_retryable(stack):
     with patch.object(stack["graph"], "get_nodes_by_id", side_effect=flaky):
         result = _ingest468(stack, text="둘째 본문", source_id=sid)
     assert len(calls) > 2, calls
-    assert result["node_errors"] == [f"{sid}: {_CONFLICT_FIXED}"], result
+    [error] = result["node_errors"]
+    assert error.startswith(f"{sid}: this pack already has this node; these properties differ: 'text';"), result
     assert result["text_ingested"] is False, result
     assert result["retryable"] is True and "reject_codes" not in result, result
     assert stack["graph"].get_node("TextUnit", sid + _DERIVED) is None
@@ -2983,7 +2984,7 @@ def test_488_textunit_source_length_edges(stack):
         _ingest468(stack, text="첫 본문", source_id=sid)
         _ingest468(stack, text="둘째 본문", source_id=sid)
     refused_1 = _ingest468(stack, text="둘째 본문", source_id=no_slot_1)
-    assert refused_1["node_errors"][0].startswith(f"{no_slot_1}: this pack already has this node; these properties differ: text;")
+    assert refused_1["node_errors"][0].startswith(f"{no_slot_1}: this pack already has this node; these properties differ: 'text';")
     assert refused_1["reject_codes"] == ["node_identity_conflict"], refused_1
     # Slot 1 holds the second text. A third text needs slot 2, which does not fit.
     assert stack["graph"].get_node("TextUnit", no_slot_2 + _DERIVED)["text"] == "둘째 본문"

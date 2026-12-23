@@ -320,7 +320,7 @@ class _Planner:
         node = conn.execute("SELECT node_type, space_id, properties FROM graph_nodes WHERE node_id = ?",
                             (item.logical_id,)).fetchone()
         if node is not None:
-            from opencrab.common.graph_identity import different_properties, parse_properties_object
+            from opencrab.common.graph_identity import parse_properties_object
 
             try:
                 kept = parse_properties_object(node[2])
@@ -335,14 +335,18 @@ class _Planner:
             if node[0] != item.node_type or node[1] != item.space:
                 raise VersionWriteError("logical_target_mismatch", item=i, version_id=item.version_id,
                                         detail="space or node_type differs from the stored target node")
-            sent = (item.target_properties or {}) if self.channel != "loader" else {}
-            if names := different_properties(kept, sent, sent):
-                self.warnings[f"{item.logical_id}: a version write does not change the properties of a stored target; "
-                              f"these differ from target.properties: {names}"] = None
         if stored is not None:
             if stored[0] != self.pack:
                 raise VersionWriteError("version_owner_mismatch", item=i, version_id=item.version_id,
                                         detail="the logical target belongs to a different pack")
+        if node is not None and self.channel != "loader":
+            from opencrab.common.graph_identity import different_properties
+
+            sent = {k: v for k, v in (item.target_properties or {}).items() if (k, v) != ("pack", self.pack)}
+            if names := different_properties(kept, sent, sent):
+                self.warnings[f"{item.logical_id}: a version write does not change the properties of a stored target; "
+                              f"these differ from target.properties: {names}"] = None
+        if stored is not None:
             if stored[1] != axis:
                 raise VersionWriteError("axis_kind_conflict", item=i, version_id=item.version_id,
                                         detail="the logical target has a different axis kind")

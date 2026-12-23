@@ -27,6 +27,7 @@ from opencrab.common.graph_identity import (
     GraphInventory,
     LegacyNodeRow,
     MigrationReceipt,
+    NodeIdentityConflict,
     NodeWriteReceipt,
     ProvenanceBatchReceipt,
 )
@@ -83,6 +84,12 @@ class GraphStore(Protocol):
         The dedicated space column is merged into the returned shape.
         Raises an availability exception when the store is down.
         """
+        ...
+
+    def node_write_conflict(
+        self, node_type: str, node_id: str, properties: dict[str, Any], space_id: str | None = None,
+    ) -> NodeIdentityConflict | None:
+        """The refusal that ``upsert_node`` gives for this node now, or None. Writes nothing."""
         ...
 
     def get_node(self, node_type: str, node_id: str) -> dict[str, Any] | None:
