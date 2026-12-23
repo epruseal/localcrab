@@ -122,7 +122,8 @@ class _Env:
                 state["doc_node_spaces"], vec=self.vec, sql=self.sql,
             )
             applied: set = set()
-            e_res = pack_load.load_edges(PACK, ef, self.builder, id_map, applied)
+            counters: Counter = Counter()
+            e_res = pack_load.load_edges(PACK, ef, self.builder, id_map, applied, counters=counters)
             c_res = pack_load.load_chunks_incremental(
                 PACK, cf, self.vec, self.docs, state["chunks"], sql=self.sql,
             )
@@ -143,8 +144,8 @@ class _Env:
         _assert_round_logs(self, records)
         assert _other_rows(self) == other_before
         assert set(audit_before).issubset(set(_audit_rows(self)))
-        if n_res[0] + n_res[1] + e_res[0]:
-            assert len(_audit_rows(self)) > len(audit_before)
+        written = n_res[0] + n_res[1] + e_res[0] - counters["same"]
+        assert (len(_audit_rows(self)) > len(audit_before)) == (written > 0)
         return {"node_errors": (n_res.ingest_err, n_res.cleanup_err),
                 "nodes": _result(n_res), "edges": tuple(e_res),
                 "chunks": _result(c_res), "finalize": fin}
