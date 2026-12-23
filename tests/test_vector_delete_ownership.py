@@ -139,6 +139,26 @@ def test_finalize_keeps_an_orphan_slot_that_changed_its_owner(env):
     assert (res["vec_orphan_del"], res["delete_failed"]) == (1, 0), res
 
 
+def test_a_foreign_slot_does_not_make_the_batch_fail(tmp_path, monkeypatch):
+    """단일 모드의 배치가 남의 슬롯 때문에 실패하면 배치의 모든 id를 한 건씩 다시 지운다. 결과는 같고 느리다."""
+    env = _Env("single", tmp_path / "single", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _give_slot(env, "c8")
+        live = _live(env)
+        real, calls = env.vec.delete, []
+
+        def record(ids, **kwargs):
+            calls.append((sorted(ids), kwargs))
+            return real(ids, **kwargs)
+
+        monkeypatch.setattr(env.vec, "delete", record)
+        _without(env, live, {"c7", "c8"})
+        assert calls == [(["c7", "c8"], {"pack_id": PACK})]
+    finally:
+        env.close()
+
+
 def test_a_retry_one_by_one_keeps_a_foreign_slot(tmp_path, monkeypatch):
     """단일 모드는 실패한 배치를 한 건씩 다시 지운다. 그때도 남의 슬롯은 남는다."""
     env = _Env("single", tmp_path / "single", monkeypatch)
