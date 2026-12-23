@@ -282,14 +282,13 @@ def test_t11_e8_bootstrap_on_empty_rejects_before_lock_and_database(tmp_path, mo
     assert "bootstrap.lock" not in names and "opencrab.db" not in names
 
 
-@pytest.mark.parametrize("state", ["authorized", "ready"])
+@pytest.mark.parametrize("state", ["staged", "ready"])
 def test_t11_e9_published_root_rejects_all_five_factories(tmp_path, monkeypatch, state):
-    """T11-E9: 실제 게시한 root(ready와 authorized)를 SINGLE_SQLITE_FILE 없이 받으면 다섯 factory가 거부한다."""
+    """T11-E9: 게시했지만 인가하지 않은 root를 SINGLE_SQLITE_FILE 없이 받으면 다섯 factory가 거부한다(#973)."""
     from tests.test_factory_single_file import _write_ledger_state
 
     built = _authorized(tmp_path, monkeypatch)
-    if state == "ready":
-        _write_ledger_state(built.root, "ready")
+    _write_ledger_state(built.root, state)
     _env(monkeypatch, built.root)
     settings = _settings(built.root)
     ledger_before = (built.root / "ledger.json").read_bytes()

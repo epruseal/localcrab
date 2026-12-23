@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 from apps.api import main as api
+from opencrab.config import get_settings
 from opencrab.mcp import http_app as http_mod
 from opencrab.mcp import tools as tools_mod
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
@@ -103,6 +104,7 @@ def test_reads_answer_while_another_process_holds_the_write_lock(start):  # noqa
 def test_only_requests_outside_the_write_lock_use_the_queue(client, monkeypatch):  # noqa: F811
     """A write request answers after its rows are stored, as before."""
     monkeypatch.setenv("OPENCRAB_TIER", "api")
+    get_settings.cache_clear()  # the fixture has read the settings
     queued: list[str] = []
     monkeypatch.setattr(
         client.ctx.records, "add",

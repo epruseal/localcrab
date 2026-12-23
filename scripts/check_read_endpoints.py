@@ -25,6 +25,7 @@ api 형태는 `GET /api/packs`(토큰 있음, 없음), `GET /api/status`, `POST 
 
 종료 코드: 0 합격. 1 검사 실패(토큰 질의가 200이 아니거나 isError, 무토큰 질의가 401이 아님, 기대 대비 누락).
 2 사용법이나 설정 오류(토큰의 제어 문자, `--expected` 파일 읽기 실패나 빈 목록, `--save-expected`의 상위 디렉터리 없음, 빈 목록이나 쓰기 실패 포함).
+다른 검사도 실패했으면 `--save-expected`의 빈 목록은 2가 아니라 1로 끝난다(#714).
 """
 
 from __future__ import annotations

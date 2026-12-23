@@ -70,6 +70,10 @@ ENV_CONTRACT: dict[str, str] = {
     "MCP_PROTOCOL_VERSIONS": "튜너블",
     "MCP_ALLOWED_ORIGINS": "튜너블",
     "LOG_LEVEL": "튜너블",
+    # REST 앱(apps/api)만 쓰는 필드(#88).
+    "OPENCRAB_TIER": "설정 소스 선택, serve 비도달",
+    "OPENCRAB_CORS_ORIGINS": "튜너블, serve 비도달",
+    "PORT": "튜너블, serve 비도달",
     # --- 직접 읽기 (alias 밖, opencrab/·apps/ AST 스캔으로 발견) ---
     # opencrab extract CLI 커맨드 전용(cli.py:584,614). opencrab serve 의 도구
     # 실행 경로(opencrab/mcp/**)는 이 커맨드 함수를 호출하지 않는다.
@@ -80,9 +84,6 @@ ENV_CONTRACT: dict[str, str] = {
     # 빈 스토어를 생성하고, "1"/"0"/빈 값 외의 malformed 값은 기동을 거부한다.
     # 스토어 생성 여부(상태 생성)를 좌우하므로 전용 분류를 둔다.
     "OPENCRAB_BOOTSTRAP_ON_EMPTY": "상태 생성 opt-in",
-    "PORT": "튜너블, serve 비도달",
-    "OPENCRAB_TIER": "설정 소스 선택, serve 비도달",
-    "OPENCRAB_CORS_ORIGINS": "튜너블, serve 비도달",
     "OPENCRAB_BM25_NODE_LIMIT": "튜너블",
     "OPENCRAB_BM25_DEBOUNCE": "튜너블",
     "OPENCRAB_BM25_MAX_NODE_CHARS": "튜너블",

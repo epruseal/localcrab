@@ -951,7 +951,6 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
             # at construction time by MCP_PROTOCOL_VERSIONS. With it off the
             # server is modern-only, and every transport rejection below is a
             # modern one (status mapping; batch/scalar/notification rules).
-            # With it on, all legacy behaviour is byte-for-byte unchanged.
             legacy_enabled = bool(server._enabled_legacy)
             # JSON-RPC batch: legacy-only LocalCrab extension (#136) --
             # anything modern-flagged in or on the array is rejected outright,
@@ -984,11 +983,9 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
                 return _jsonrpc_response(out, headers=_NO_STORE)
 
             # #250: a body that is neither an object nor an array is Invalid
-            # Request on a modern-only server (400 + -32600), rejected before
-            # the dict-presuming handle_request can trip over it. Legacy-
-            # enabled configurations keep their historical handling of this
-            # shape untouched.
-            if not legacy_enabled and not isinstance(body, dict):
+            # Request (400 + -32600). #1051: a server with the legacy era
+            # enabled failed on this shape with a 500.
+            if not isinstance(body, dict):
                 return _jsonrpc_response(
                     {
                         "jsonrpc": "2.0",
@@ -1006,7 +1003,7 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
             # its body is modern-era OR it carries a modern version header --
             # a modern header on a legacy body must not slip through as
             # unvalidated legacy traffic (design §4.3.1).
-            modern_http = isinstance(body, dict) and (
+            modern_http = (
                 protocol.is_modern_request(body.get("method"), body.get("params") or {})
                 or request.headers.get("mcp-protocol-version") in protocol.MODERN_VERSIONS
             )

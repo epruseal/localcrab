@@ -35,6 +35,7 @@ from opencrab.pack.write_gate import (
     REJECT_GRAMMAR,
     REJECT_NODE_CONFLICT,
     REJECT_RESERVED_ID,
+    REJECT_SOURCE_INPUT,
     EdgeSpaceMismatchError,
     derived_conflict_message,
     edge_identity_conflict,
@@ -962,7 +963,8 @@ def _ingest_into_pack(
                 if reason != CONFLICT_UNVERIFIABLE:
                     final_rejections.append(REJECT_FOREIGN_PACK)
             else:
-                from opencrab.pack.source_writer import write_source
+                from opencrab.auth import current_principal
+                from opencrab.pack.source_writer import validate_source_input, write_source
 
                 # #74: only these four become a response. NOT `except
                 # Exception` like the evidence branch above -- write_source now
@@ -975,7 +977,14 @@ def _ingest_into_pack(
                 # The two graph types are defensive only: write_source turns
                 # them into a `stores["graph"]` failure itself, so in the normal
                 # flow they never arrive here.
+                invalid_input = True
                 try:
+                    # #662: write_source runs this check too. It reads no store, so a refusal
+                    # here is final. A ValueError after it can come from the stores.
+                    validate_source_input(
+                        meta, source_id=source_id, principal=current_principal(), pack_id=pack_id
+                    )
+                    invalid_input = False
                     write_result = write_source(
                         ctx["sql"], ctx["hybrid"], ctx["docs"], ctx["vector"],
                         graph=ctx["graph"],
@@ -989,6 +998,8 @@ def _ingest_into_pack(
                     GraphWriteUnavailable,
                 ) as exc:
                     node_errors.append(f"{source_id} (evidence/TextUnit): {client_error_text('_ingest_into_pack', exc)}")
+                    if invalid_input:
+                        final_rejections.append(REJECT_SOURCE_INPUT)
                 else:
                     stores.update(write_result.get("stores", {}))
 

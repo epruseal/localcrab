@@ -273,12 +273,12 @@ def apply_promotion_package(
             from opencrab.billing.hooks import BillingHooks
 
             billing_status["billed_node_count"] = nodes_written
-            if nodes_written > 0:
+            if nodes_written or edges_written:  # #115: the event keeps the edge count too
                 # issue #105: billing gets its own SQLite file in sqlite mode
                 # (no-op passthrough to `sql` in pg) -- see
                 # make_billing_sql_store's docstring.
                 billing_result = BillingHooks(make_billing_sql_store(settings, sql)).on_harness_apply(
-                    tenant_id, subject_id, package.package_id, nodes_written
+                    tenant_id, subject_id, package.package_id, nodes_written, edges_written
                 )
                 if not billing_result.get("ok"):
                     billing_status["ok"] = False
