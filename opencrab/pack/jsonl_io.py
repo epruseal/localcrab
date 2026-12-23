@@ -11,6 +11,7 @@
     미개조 소비자가 base만 읽고 일부 데이터만 조용히 얻는 silent partial read를
     FileNotFoundError로 즉사시키기 위해, 분할 시 base 이름의 파일은 존재하지 않는다.
   - base와 shard가 동시에 존재하면 손상 상태로 보고 RuntimeError.
+  - 완결 표지(chunks.jsonl.seal)가 있으면 물리 파일의 이름과 크기를 견주고 다르면 RuntimeError(#1022).
 
 라인은 절대 쪼개지 않는다(라인 1개가 상한을 넘어도 그대로 기록).
 기존 write_jsonl 호출자는 write_jsonl_sharded로 자동 위임되어 무료 전환된다.
@@ -110,8 +111,19 @@ def shard_paths(path: Path | str) -> list[Path]:
     파일**(`{stem}{suffix}.gz` 도 `{stem}.<숫자>{suffix}.gz` 도)도 stray 로 잡는다 —
     이 모듈은 읽기를 지원하지 않지만(생산 경로 0), 존재를 조용히 무시하면 gz 만 남은
     팩이 "부재"로 읽힌다(2026-08-13 리뷰 지적). 그 외 압축 포맷은 이 함수의 범위 밖이다.
+
+    **마지막 조각이 빠지거나 줄 경계에서 잘린 파일은 이름만으로 알 수 없다.** 완결 표지
+    (:func:`seal_jsonl`)가 있으면 물리 파일의 이름과 크기를 표지와 견주고, 다르면
+    `RuntimeError` 를 낸다(#1022). 표지가 없으면 견줄 것이 없으므로 그대로 읽는다.
     """
     path = Path(path)
+    found = _physical_files(path)
+    _check_seal(path, found)
+    return found
+
+
+def _physical_files(path: Path) -> list[Path]:
+    """:func:`shard_paths` 에서 완결 표지 대조를 뺀 부분. 표지를 만들 때만 따로 쓴다."""
     shards, stray = _scan_shard_candidates(path)
     if stray:
         raise RuntimeError(
@@ -133,6 +145,73 @@ def shard_paths(path: Path | str) -> list[Path]:
                 f"  빠진 것: {missing}\n"
                 "이어붙이면 불완전한 팩을 오류 없이 적재한다 — 전송 중단이나 실수 삭제를 의심하라.")
     return shards
+
+
+# ── 완결 표지 (#1022) ────────────────────────────────────────
+#
+# 표지는 `<이름>.jsonl.seal` 이고 전량을 다 쓴 때의 물리 파일 이름과 바이트 수를 담는다. 증분 마감은
+# 입력에 없는 행을 지우므로, 잘린 입력을 온전한 것으로 읽으면 없어진 뒷부분의 행이 지워진다.
+# 만드는 쪽이 켠다. 이 모듈을 거치지 않고 파일을 고치는 도구가 있어 기본으로 만들지 않는다.
+
+def _seal_path(path: Path) -> Path:
+    return path.with_name(path.name + ".seal")
+
+
+def _write_seal(path: Path, files: list[Path] | None) -> None:
+    """`files` 가 `None` 이면 "쓰는 중"이다. 읽기는 그 표지를 거부한다."""
+    listed = None if files is None else [[p.name, p.stat().st_size] for p in files]
+    seal = _seal_path(path)
+    tmp = path.with_name(f".{seal.name}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump({"files": listed}, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, seal)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _check_seal(path: Path, found: list[Path]) -> None:
+    seal = _seal_path(path)
+    try:
+        raw = seal.read_bytes()
+    except FileNotFoundError:
+        return
+    try:
+        want = json.loads(raw)["files"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"완결 표지를 읽을 수 없다: {seal}") from exc
+    if want is None:
+        raise RuntimeError(
+            f"전량 다시 쓰기가 끝나지 않았다: {path}\n"
+            "같은 쓰기를 다시 하면 닫힌다. 지금 있는 파일을 온전한 것으로 보지 마라.")
+    have = [[p.name, p.stat().st_size] for p in found]
+    if have != want:
+        raise RuntimeError(
+            f"완결 표지와 파일이 다르다: {path}\n"
+            f"  표지: {want}\n  지금: {have}\n"
+            "잘렸거나 조각이 빠졌을 수 있다. 원본을 되찾거나 다시 만든다. 일부러 고친 파일이면 전량인지 "
+            "확인한 뒤 seal_jsonl 로 표지를 다시 만든다. 확인 없이 다시 만들면 손상을 승인하게 된다.")
+
+
+def seal_jsonl(path: Path | str) -> Path:
+    """지금 있는 물리 파일을 전량으로 선언하고 표지를 만든다. 반환: 표지 경로.
+
+    전량을 다 쓴 것을 아는 쪽만 부른다. 이미 있는 표지는 바꾼다. 다른 곳으로 복사할 때는 표지를 마지막에
+    옮긴다. 크기만 적으므로 크기가 같은 손상은 찾지 못한다.
+    """
+    path = Path(path)
+    found = _physical_files(path)
+    if not found:
+        raise FileNotFoundError(f"jsonl 없음(단일/분할 모두): {path}")
+    _write_seal(path, found)
+    return _seal_path(path)
+
+
+def jsonl_sealed(path: Path | str) -> bool:
+    """완결 표지가 있는가. 맞는지는 :func:`shard_paths` 가 본다."""
+    return _seal_path(Path(path)).exists()
 
 
 def jsonl_exists(path: Path | str) -> bool:
@@ -195,6 +274,11 @@ class ShardedAppender:
 
     def __init__(self, path: Path | str, limit: int = None):
         self.logical = Path(path)
+        if jsonl_sealed(self.logical):
+            # 이어 쓰기는 도중에 멈춘 앞부분을 남기는 계약이다(#471). 전량 표지와 함께 쓸 수 없다.
+            raise RuntimeError(
+                f"완결 표지가 있는 파일에는 이어 쓰지 않는다: {self.logical}\n"
+                "전량을 다시 쓰거나, 표지를 지우고 이어 쓴 뒤 seal_jsonl 로 다시 만든다.")
         self.limit = limit if limit is not None else SHARD_LIMIT
         paths = shard_paths(self.logical)
         self.logical.parent.mkdir(parents=True, exist_ok=True)
@@ -282,9 +366,15 @@ def write_jsonl_sharded(path: Path | str, records, limit: int = None) -> list[Pa
     반환: 기록된 물리 파일 목록.
 
     주의: str 레코드는 이미 직렬화된 JSON 라인으로 간주해 그대로 기록한다
-    (dict만 json.dumps — 구 write_jsonl은 str도 dumps했음). crash 내성은
-    구 open('w')와 동일 수준(비원자적) — rewrite 생산자는 소스에서 전량
-    재생성 가능하므로 재실행이 복구 경로다."""
+    (dict만 json.dumps. 구 write_jsonl은 str도 dumps했음).
+
+    **새 판본을 임시 파일에 다 쓴 뒤에 바꿔 넣는다(#1022).** 종전에는 원래 파일을 비우고 썼다. 레코드 하나가
+    직렬화되지 않으면 그 앞까지만 담긴 파일이 줄 경계에서 끝나 정상으로 읽혔다. 지금은 쓰는 도중에
+    실패하거나 멈추면 구 판본이 그대로 남는다. 바꿔 넣는 도중에 멈추면 :func:`shard_paths` 가 거부하는
+    상태가 남고, 같은 쓰기를 다시 하면 닫힌다(:func:`_swap_in`). 표지가 있던 파일은 새 판본의 표지를 얻는다.
+
+    보장은 프로세스의 중단까지다. 전원 상실 때 여러 이름 바꾸기의 순서까지 보장하지는 않는다. 심볼릭 링크는
+    따라가지 않고 그 자리를 새 파일로 바꾼다. 구 판본 첫 파일의 권한 비트를 이어받는다. 쓰는 쪽은 하나다."""
     path = Path(path)
     limit = limit if limit is not None else SHARD_LIMIT
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -292,40 +382,84 @@ def write_jsonl_sharded(path: Path | str, records, limit: int = None) -> list[Pa
     # 구 shard 를 못 찾아 정리에서 빠진다(shard_paths 와 같은 함정의 형제, 2026-08-13
     # 리뷰 지적). shard_paths 와 같은 scandir+정규식 열거를 공유하되, 여기서는 stray
     # 를 거부하지 않고(rewrite 정리는 raise 할 이유가 없다) 2자리 shard 집합만 쓴다.
-    _old_shards, _ = _scan_shard_candidates(path)
-    old = set(_old_shards) | ({path} if path.exists() else set())
+    old_shards, _ = _scan_shard_candidates(path)
+    old = ([path] if path.exists() else []) + sorted(old_shards)
+    mode = old[0].stat().st_mode & 0o777 if old else None
 
-    written: list[Path] = []
-    cur, size, f = path, 0, None
+    # 이름이 정해져 있어 강제 종료로 남은 것을 다음 쓰기가 덮고 지운다. 숨김 이름이라 읽기에 걸리지 않는다.
+    staged = [path.with_name(f".{path.name}.{i:02d}.tmp") for i in range(_MAX_SHARDS)]
+    count, size, f = 0, 0, None
 
-    def _open(p: Path):
-        nonlocal f
-        f = open(p, "w", encoding="utf-8", newline="\n")
-        written.append(p)
+    def _open_next():
+        nonlocal f, count
+        if count:
+            _shard_path(path, count)                 # 개수 상한 검사
+        f = open(staged[count], "w", encoding="utf-8", newline="\n")
+        count += 1
 
-    _open(cur)
-    try:
-        for rec in records:
-            line = rec if isinstance(rec, str) else json.dumps(rec, ensure_ascii=False)
-            nbytes = len(line.encode("utf-8")) + 1
-            if size > 0 and size + nbytes > limit:
-                f.close()
-                if cur == path:                               # base형 → .00 rename
-                    renamed = _shard_path(path, 0)
-                    cur.rename(renamed)
-                    written[0] = renamed
-                    cur = renamed
-                cur = _shard_path(path, int(cur.stem.rsplit(".", 1)[1]) + 1)
-                _open(cur)
-                size = 0
-            f.write(line + "\n")
-            size += nbytes
-    finally:
+    def _finish():
+        f.flush()
+        os.fsync(f.fileno())
         f.close()
 
-    for stale in old - set(written):
-        stale.unlink(missing_ok=True)  # base→.00 rename된 경우 base는 이미 없음
-    return written
+    try:
+        try:
+            _open_next()
+            for rec in records:
+                line = rec if isinstance(rec, str) else json.dumps(rec, ensure_ascii=False)
+                nbytes = len(line.encode("utf-8")) + 1
+                if size > 0 and size + nbytes > limit:
+                    _finish()
+                    _open_next()
+                    size = 0
+                f.write(line + "\n")
+                size += nbytes
+            _finish()
+        finally:
+            if f is not None:
+                f.close()
+        if mode is not None:
+            for tmp in staged[:count]:
+                os.chmod(tmp, mode)
+        sealed = jsonl_sealed(path)
+        if sealed:
+            _write_seal(path, None)
+        written = _swap_in(path, staged[:count], old_shards)
+        if sealed:
+            _write_seal(path, written)
+        return written
+    finally:
+        for tmp in staged:
+            if tmp.exists():
+                tmp.unlink()
+
+
+def _swap_in(path: Path, staged: list[Path], old_shards: list[Path]) -> list[Path]:
+    """다 쓴 임시 파일을 제자리로 옮긴다. 반환: 새 물리 파일 목록.
+
+    파일 여럿을 한 번에 바꾸는 연산은 없다. 그래서 도중의 상태를 모두 :func:`shard_paths` 가 거부하는
+    상태로 만든다. 순서가 계약이다.
+
+    - 새 판본이 파일 하나: base 를 한 번에 바꾼다. 구 shard 가 남아 있는 동안은 공존이라 거부된다.
+    - 새 판본이 shard 여럿이고 구 판본이 있다: base 를 끝까지 남긴다. 구 판본이 shard 였으면 빈 base 를 먼저
+      둔다. 구 shard 와 새 shard 가 섞인 채 번호가 이어지는 상태를 공존으로 거부하기 위해서다.
+    - 구 판본이 없다: 번호가 큰 것부터 옮겨 `00` 을 마지막에 둔다. 그때까지 번호가 `00` 부터 이어지지 않는다.
+      빈 base 를 두면 그 순간이 빈 정상 판본으로 읽힌다.
+    """
+    if len(staged) == 1:
+        os.replace(staged[0], path)
+        for stale in old_shards:
+            stale.unlink(missing_ok=True)
+        return [path]
+    targets = [_shard_path(path, i) for i in range(len(staged))]
+    if old_shards:
+        path.touch()
+    for tmp, target in reversed(list(zip(staged, targets, strict=True))):
+        os.replace(tmp, target)
+    for stale in set(old_shards) - set(targets):
+        stale.unlink(missing_ok=True)
+    path.unlink(missing_ok=True)
+    return targets
 
 
 def write_jsonl(path: Path, records: list) -> None:
