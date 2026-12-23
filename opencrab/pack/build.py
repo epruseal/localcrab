@@ -313,7 +313,7 @@ class Pack:
 
         # (e) 로더 node_type remap 함정 — 선언 space와 로더 NODE_TYPE_OVERRIDE 후 space 불일치.
         #     적재 시 로더가 노드 space를 바꿔 연결 엣지가 대량 skip된다(예: evidence 노드에
-        #     node_type='TextUnit' → 로더가 concept으로 remap → 엣지 grammar 위반 skip).
+        #     node_type='Law' → 로더가 resource로 remap → 엣지 grammar 위반 skip).
         #
         #     이관 전에는 이 표가 적재기에만 있어 `try: from <적재기> import
         #     NODE_TYPE_OVERRIDE / except: _NTO = None` 으로 가져왔다. 즉 import 가
