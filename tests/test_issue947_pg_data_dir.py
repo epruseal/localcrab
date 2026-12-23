@@ -620,21 +620,6 @@ def test_the_end_of_a_fork_reservation(env):
     assert made.finish(None)
 
 
-@pg
-def test_the_vector_repair_script(env):
-    from scripts import repair_pgvector_legacy_none_owner as script
-
-    first_pack(env)
-    before = rows(env)
-    use(env, env.b)
-    with pytest.raises(DataDirMismatchError):
-        script.repair(env.engine, "vecs", None)
-    env.monkeypatch.setattr(script, "validate_snapshot_signature", lambda *_: None)
-    with pytest.raises(DataDirMismatchError):
-        script.rollback(env.engine, "vecs", {"rows": []})
-    assert rows(env) == before
-
-
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 

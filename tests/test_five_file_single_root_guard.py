@@ -507,40 +507,8 @@ def test_t11_n6_under_root_check_walks_every_ancestor_of_the_target(tmp_path):
 
 
 # ----------------------------------------------------------------------------------------------
-# 오류: 설계 4판이 유보했던 스크립트 넷(R-B11-12)
+# 오류: 설계 4판이 유보했던 스크립트(R-B11-12)
 # ----------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("flag", ["--apply", "--check-guard"], ids=["apply", "check_guard"])
-def test_t11_e18_repair_store_mismatch_rejects_before_write_lock(tmp_path, monkeypatch, flag):
-    """T11-E18: repair_store_mismatch_499의 apply와 --check-guard가 write.lock을 만들기 전에 거부한다."""
-    module = _script("repair_store_mismatch_499")
-    root = _synthetic_root(tmp_path)
-    _env(monkeypatch, root)
-    argv = [
-        "--local-data-dir", str(root),
-        "--run-dir", str(tmp_path / "run"),
-        "--pack-input-root", str(tmp_path / "inputs"),
-        flag,
-    ]  # fmt: skip
-    _expect_rejected_and_unchanged(root, lambda: module.main(argv))
-    assert not (root / "write.lock").exists()
-
-
-@pytest.mark.parametrize("entry", ["apply", "prepare_rollback", "rollback"])
-def test_t11_e19_cleanup_heartbeat_rejects_before_load_and_write_lock(tmp_path, monkeypatch, entry):
-    """T11-E19: cleanup_openclaw_heartbeat_493의 apply, prepare_rollback, rollback이 write.lock 앞에서 거부한다."""
-    module = _script("cleanup_openclaw_heartbeat_493")
-    root = _synthetic_root(tmp_path)
-    _env(monkeypatch, root)
-    run_dir, backup_dir = tmp_path / "run", tmp_path / "backup"
-    calls = {
-        "apply": lambda: module.apply(root, run_dir, "vec", None, backup_dir),
-        "prepare_rollback": lambda: module.prepare_rollback(root, run_dir, backup_dir),
-        "rollback": lambda: module.rollback(root, run_dir, backup_dir),
-    }
-    _expect_rejected_and_unchanged(root, calls[entry])
-    assert not (root / "write.lock").exists()
 
 
 @pytest.mark.parametrize("apply", [False, True])

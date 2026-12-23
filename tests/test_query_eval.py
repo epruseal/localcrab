@@ -697,6 +697,15 @@ def test_result_names_the_pieces_it_shows(world):
             "pack_id": pack, "node_id": "n1", "document_id": "law"}}
         assert identity.result(_item(world, "n1", "vector text one"), pieces) == {
             "seen": [[row]], "of": [(pack, "document", "law"), node]}
+        # 노드의 색인용 글을 담은 행은 노드와 같은 조각이다. 결과에는 그 글이 나오지 않는다(#1068).
+        real, own = ctx["vector"].get_by_id, (pack, "row", "n1")
+        ctx["vector"].get_by_id = lambda _id: {"document": "n1 Document node one pack id p", "metadata": {
+            "pack_id": pack, "source": pack, "node_id": "n1", "space": "resource"}}
+        assert identity.result(_item(world, "n1", "node one"), {(pack, "n1"): {own: "n1 Document node one"}}) == {
+            "seen": [[node, own]], "of": []}
+        # 읽을 노드가 없어 글이 비면 그 행이 보인 것이 아니다.
+        assert identity.result(_item(world, "n1", ""), {(pack, "n1"): {own: "n1"}})["seen"] == [[node]]
+        ctx["vector"].get_by_id = real
         # 글이 보이지 않는 조각은 세지 않는다.
         assert identity.result(_item(world, "n1", "node one"), pieces) == {"seen": [[node]], "of": []}
         # 응답에 적힌 접힘은 믿지 않고 실제 구성원만 센다.

@@ -36,9 +36,7 @@ from sqlalchemy.exc import ArgumentError
 
 from opencrab.observability.url_text import HIDDEN_URL, redacted_url
 from opencrab.stores._pg_url import (
-    DatabaseConnectError,
     UnparseableDatabaseURLError,
-    connect_psycopg2,
     normalize_pg_url,
     pg_connect_args,
 )
@@ -48,7 +46,6 @@ SCRIPTS_DIR = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import migrate_graph_identity as graph_identity  # noqa: E402
-import repair_pgvector_legacy_none_owner as repair  # noqa: E402
 
 SECRET = "pw" + uuid.uuid4().hex  # synthetic, unique per run
 LEFT = "lf" + uuid.uuid4().hex
@@ -114,7 +111,7 @@ class TestControlsLeakWithoutTheFix:
         "name", ["query_password", "unencoded_at", "slash_in_user", "query_before_at", "fragment", "same_as_user"]
     )
     def test_hide_password_rendering_leaks(self, name: str) -> None:
-        """The old display in repair_pgvector_legacy_none_owner.py."""
+        """SQLAlchemy's own password hiding."""
         rendered = make_url(ALL_INPUTS[name]).render_as_string(hide_password=True)
         assert any(marker in rendered for marker in MARKERS)
 
@@ -236,19 +233,10 @@ class TestPgUrlErrors:
     def test_urls_without_a_bad_nested_dsn_still_normalize(self, url: str) -> None:
         assert normalize_pg_url(url).startswith("postgresql+psycopg2://")
 
-    @pytest.mark.parametrize("name", ["bad_percent", "key_value_bad_percent", "with_password", "non_utf8"])
-    def test_connect_psycopg2_error_has_no_password(self, name: str) -> None:
-        url = KEY_VALUE_DSN.replace("password=", "password=%zz") if name == "key_value_bad_percent" else ALL_INPUTS[name]
-        with pytest.raises(DatabaseConnectError) as caught:
-            connect_psycopg2(url)
-        exc = caught.value
-        assert exc.__cause__ is None and exc.__context__ is None
-        assert str(exc).startswith("PostgreSQL connection failed: ")
-        assert_no_secret(_all_text(exc))
 
 
-def test_probe_scripts_connect_through_the_helper() -> None:
-    """Every direct psycopg2 connection in scripts/ goes through connect_psycopg2."""
+def test_scripts_do_not_connect_with_psycopg2_directly() -> None:
+    """A driver error quotes parts of the DSN. Scripts connect through a normalized SQLAlchemy URL."""
     offenders = [
         str(path.relative_to(ROOT))
         for path in SCRIPTS_DIR.rglob("*.py")
@@ -300,37 +288,6 @@ class TestMigrateSqliteToPgOutput:
             # The version guard connects to the target, fails, and reports identifiers only.
             assert proc.returncode == 1
             assert "! version guard could not run: OperationalError" in proc.stdout
-
-
-# ---------------------------------------------------------------------------
-# scripts/repair_pgvector_legacy_none_owner.py
-# ---------------------------------------------------------------------------
-
-
-class TestRepairPgvectorOutput:
-    @pytest.mark.parametrize("name", NAMES)
-    def test_output_never_contains_the_password(
-        self, name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        monkeypatch.setenv("LOCALCRAB_ENV_FILE", os.devnull)
-        monkeypatch.setenv("PGCONNECT_TIMEOUT", "5")
-        monkeypatch.setenv("PGPORT", "1")
-        code = repair.main(["--pg-url", ALL_INPUTS[name], "--table", "vectors"])
-        captured = capsys.readouterr()
-        assert_no_secret(captured.out + captured.err)
-        assert code != 0  # nothing listens at the target
-        assert f"# pg-url : {redacted_url(ALL_INPUTS[name])}" in captured.out
-        assert "! could not connect: " in captured.out
-
-    def test_multi_host_message_hides_an_at_sign_host(self) -> None:
-        engine = repair.connect(f"postgresql://u:{LEFT}@{RIGHT}@a,b/db")
-        reason = repair.target_identity_reason(engine) or ""
-        assert "multiple hosts ([redacted])" in reason
-        assert_no_secret(reason)
-
-    def test_multi_host_message_keeps_a_plain_host(self) -> None:
-        reason = repair.target_identity_reason(repair.connect("postgresql://u:p@host-a,host-b/db")) or ""
-        assert "'host-a,host-b'" in reason
 
 
 # ---------------------------------------------------------------------------

@@ -88,6 +88,9 @@ class PackSelection:
     # whatever pack_ids added. REST skips its whole-scope keyword fallback then:
     # the caller named a family to narrow the search, not to widen it.
     family_matched_nothing: bool = False
+    # #1068: True when nothing chose packs, so ``effective_pack_ids`` is the whole
+    # read scope. The MCP response then gives its size, not the list.
+    whole_scope: bool = False
 
 
 def validate_pack_family(value: Any) -> str | None:
@@ -334,6 +337,7 @@ def resolve_packs(
     return PackSelection(
         effective, selected_packs, warnings, auto_pack, False, family,
         family is not None and not members,
+        whole_scope=not requested_explicit and not selected_packs,
     )
 
 

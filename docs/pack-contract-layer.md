@@ -42,7 +42,6 @@ JSONL text writers open their output with `newline="\n"`. This preserves LF as t
 | `neo4j_export.py` | Neo4j ingest file | `newline="\n"` |
 | `cloud.py` `jsonl_bytes` | ZIP JSONL entries | `jsonl_bytes` encodes StringIO content as UTF-8 bytes; no file text translation applies |
 | `reconcile_doc_graph_nodes.py` `RecordWriter` | reconciliation run record | `newline="\n"` |
-| `repair_store_mismatch_499.py` `Progress` and `publish_run` | repair progress record, candidate file | `newline="\n"`; `publish_run` writes encoded bytes, so no text translation applies |
 
 This table excludes JSONL readers, test fixtures, logs, and writers for non-JSONL files.
 

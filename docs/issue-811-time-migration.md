@@ -573,6 +573,8 @@ v1의 digest는 판본 표만 넣어 개정본 노드 속성의 변화를 놓쳤
 python3 scripts/probe_time_migration.py --sqlite-dir <존재하는 상위 디렉터리> --pg-url <Makefile test-pg 타깃의 URL>
 ```
 
+(#1096에서 이 스크립트와 이것이 불러 쓰는 `scripts/probe_version_storage_model.py`를 함께 지웠다. `git log --diff-filter=D -- scripts/probe_time_migration.py`로 지운 커밋을 찾고, `git worktree add --detach <새 폴더> <커밋>^`로 지우기 전의 저장소를 꺼내 거기서 실행한다.)
+
 | 묶음 | 사례 | 결과 |
 |---|---|---|
 | 이관 M26~M29(두 백엔드, v4) | 같은 팩 다른 원문의 벡터가 메타데이터로 X를 가리키면 공유로 거부(M26, v3 규칙 대조군), 등록 본문에 청크만 더한 입력은 내용 변경(M27, v3 대역 대조군), 종료 근거가 있는 `never_effective`의 기록과 검색 제외와 `ended`와 종료 근거(M28), 수용 좌표와 고유 검색어의 검색 대조(M29) | 모두 기대와 같음 |

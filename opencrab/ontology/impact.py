@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from opencrab.grammar.manifest import IMPACT_CATEGORIES, space_for_node_type
+from opencrab.pack.write_gate import public_properties
 from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores.sql_store import SQLStore
 
@@ -78,6 +79,11 @@ class ImpactResult:
             if getattr(self, name):
                 body[name] = getattr(self, name)
         return body
+
+    def public_dict(self) -> dict[str, Any]:
+        """The response of a read. ``to_dict`` is the stored record and keeps the owner (#1068)."""
+        nodes = [{**n, "properties": public_properties(n.get("properties") or {})} for n in self.affected_nodes]
+        return {**self.to_dict(), "affected_nodes": nodes}
 
 
 # Map: space → set of impact category IDs always triggered

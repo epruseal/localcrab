@@ -6,7 +6,6 @@ root를 복사하지 않고, 표마다 원래 바이트를 되돌려 같은 root
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import os
@@ -569,66 +568,18 @@ def test_restore_refuses_a_recovery_set_without_source_tables(tmp_path, monkeypa
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("tool", ["single", "versioned"])
-def test_bench_tools_refuse_a_published_root(tmp_path, monkeypatch, tool):
+@pytest.mark.parametrize("linked", [False, True], ids=["direct", "symlink"])
+def test_bench_tool_refuses_a_published_root(tmp_path, monkeypatch, linked):
+    from scripts.qa.bench_versioned_search import World
+
     built = _authorized_and_pointed(tmp_path, monkeypatch)
     _drop(built.root, "doc_nodes")
     before = _schema(built.root)
+    path = built.root / "single.db"
+    if linked:  # 다른 폴더의 심볼릭 링크로 열어도 거부한다.
+        (tmp_path / "copy").mkdir()
+        path = tmp_path / "copy" / "single.db"
+        path.symlink_to(built.root / "single.db")
     with pytest.raises(RuntimeError, match="test copies only"):
-        if tool == "single":
-            from scripts.bench_single_db import Stores
-
-            Stores("single", built.root, "single.db")
-        else:
-            from scripts.qa.bench_versioned_search import World
-
-            World(built.root / "single.db", ann=False)
+        World(path, ann=False)
     assert _schema(built.root) == before
-
-
-def _maintenance(directory, op, monkeypatch, name="single.db"):
-    from scripts import bench_single_db
-
-    monkeypatch.setattr(bench_single_db, "check_dirs", lambda *paths: None)
-    monkeypatch.setattr(bench_single_db, "machine_state", dict)  # /proc가 없는 플랫폼에서도 DB 동작을 본다.
-    return bench_single_db.main(["maintenance", "--op", op, "--layout", "single", "--dir", str(directory),
-                                 "--single-name", name, "--min-free-gib", "0"])
-
-
-@pytest.mark.parametrize("linked", [None, "single.db", "billing.db"])
-def test_bench_vacuum_refuses_a_published_root(tmp_path, monkeypatch, linked):
-    """#979: 측정 도구의 VACUUM은 DB를 열기 전에 게시 root를 거부한다."""
-    from tests.test_single_restore import _snapshot
-
-    built = _authorized_and_pointed(tmp_path, monkeypatch)
-    directory = built.root
-    if linked:  # 파일 하나만 게시 root로 이어져도 어느 파일도 열지 않는다.
-        directory = tmp_path / "copy"
-        directory.mkdir()
-        sqlite3.connect(directory / "single.db").close()
-        (directory / linked).unlink(missing_ok=True)
-        (directory / linked).symlink_to(built.root / linked)
-    before = _snapshot(built.root)
-    with monkeypatch.context() as patch:
-        patch.setattr("scripts.bench_single_db.sqlite3.connect",
-                      lambda *args, **kwargs: pytest.fail("the published database was opened"))
-        with pytest.raises(RuntimeError, match="test copies only"):
-            _maintenance(directory, "vacuum", patch)
-    assert _snapshot(built.root) == before
-
-
-def test_bench_maintenance_runs_on_a_test_copy(tmp_path, monkeypatch, capsys):
-    path = tmp_path / "merged.db"
-    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
-        conn.execute("CREATE TABLE t (x)")
-        conn.executemany("INSERT INTO t VALUES (?)", [("x" * 1000,)] * 500)
-        conn.execute("DELETE FROM t")
-    size = path.stat().st_size
-    assert _maintenance(tmp_path, "vacuum", monkeypatch, "merged.db") == 0
-    assert '"op": "vacuum"' in capsys.readouterr().out
-    assert path.stat().st_size < size
-
-
-def test_bench_check_still_reads_a_published_root(tmp_path, monkeypatch):
-    built = _authorized_and_pointed(tmp_path, monkeypatch)
-    assert _maintenance(built.root, "check", monkeypatch) == 0
