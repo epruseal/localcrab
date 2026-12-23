@@ -238,6 +238,17 @@ def test_a_small_limit_finds_a_match_at_the_end_of_the_id_order(world):
     assert world.ids(pack_id="other", order_by="ended_at", direction="asc", limit=1) == ["zz-match"]
 
 
+def test_an_offset_past_the_end_reads_no_row(local):
+    for k in range(3):
+        local.add("other", f"n{k}")
+    with patch.object(local.graph, "export_nodes_scoped") as read:
+        for offset in (3, 4, INT64 - 1):
+            answer = local.list(offset=offset)
+            assert (answer["nodes"], answer["total"]) == ([], 3)
+    read.assert_not_called()
+    assert local.ids(offset=2) == ["n2"]
+
+
 def test_whole_number_floats_are_accepted_for_offset(world):
     _seed_values(world)
     assert world.ids(offset=2.0, limit=3) == world.ids(limit=5)[2:]

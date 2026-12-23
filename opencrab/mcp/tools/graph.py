@@ -694,6 +694,8 @@ def ontology_list_nodes(
             )
         except node_listing.ListingRefusedError as exc:
             return {"error": str(exc)}
+    elif selection.offset and selection.offset >= total:
+        rows = []  # Past the end. The store would read every row to skip it.
     else:
         # Graph store: indexed/native pack_id + space filter → correct rows
         # before limit (every backend implements the same contract, see
