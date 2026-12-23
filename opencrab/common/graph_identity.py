@@ -10,7 +10,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
@@ -57,7 +57,14 @@ class GraphPropertyValidationError(ValueError):  # noqa: N818 - public domain ex
     driver is NOT this type, so it still falls through to the generic
     per-store failure path instead of being conflated with a validation
     rejection.
+
+    ``names``는 예약된 이름이라 거부한 속성의 이름이다. 호출자가 지은 이름은 들어가지 않는다. 문장에는 없고
+    적재 요약이 읽는다(#1168).
     """
+
+    def __init__(self, *args: object, names: Iterable[str] = ()) -> None:
+        super().__init__(*args)
+        self.names = tuple(names)
 
 
 _NODE_TYPE_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -287,7 +294,7 @@ def normalize_node_properties(node_id: str, properties: dict[str, Any]) -> dict[
     # legacy copy preserves those callers and does not create an ambiguity.
     # A disagreeing copy is still rejected before any database access.
     if "node_id" in properties and properties["node_id"] != node_id:
-        raise GraphPropertyValidationError("reserved graph property")
+        raise GraphPropertyValidationError("reserved graph property", names=("node_id",))
     # #402 finding 1: a fresh write must never define this store's synthetic
     # decode-corruption marker key, or it would later collide with the
     # marker a read path synthesizes for a genuinely corrupted row. Safe to
@@ -299,11 +306,11 @@ def normalize_node_properties(node_id: str, properties: dict[str, Any]) -> dict[
     # calls either function, so this never changes how an already-stored
     # row -- old or new -- is read.
     reserved = {"node_type", "node_digest", "space_id", "property_decode_error"}
-    if reserved.intersection(properties):
-        raise GraphPropertyValidationError("reserved graph property")
+    if found := reserved.intersection(properties):
+        raise GraphPropertyValidationError("reserved graph property", names=sorted(found))
     supplied = properties.get("id")
     if "id" in properties and supplied != node_id:
-        raise GraphPropertyValidationError("reserved graph property")
+        raise GraphPropertyValidationError("reserved graph property", names=("id",))
     out = dict(properties)
     out["id"] = node_id
     _validate_json(out)
@@ -317,7 +324,7 @@ def normalize_space(space_id: Any, properties: dict[str, Any]) -> tuple[str | No
         raise GraphPropertyValidationError("graph identity fields must be non-empty strings")
     prop_space = properties.get("space")
     if prop_space is not None and not isinstance(prop_space, str):
-        raise GraphPropertyValidationError("reserved graph property")
+        raise GraphPropertyValidationError("reserved graph property", names=("space",))
     effective = space_id if space_id is not None else (prop_space or None)
     out = dict(properties)
     if effective is None:
@@ -367,15 +374,15 @@ def normalize_edge_properties(
     # write paths); every read/re-validation call site leaves this at its
     # default False and is therefore provably unaffected.
     if reject_reserved_marker and "property_decode_error" in properties:
-        raise GraphPropertyValidationError("reserved graph property")
+        raise GraphPropertyValidationError("reserved graph property", names=("property_decode_error",))
     out = dict(properties)
     for key, expected in (("from_id", from_id), ("relation", relation), ("to_id", to_id)):
         if key in out and out[key] != expected:
-            raise GraphPropertyValidationError("reserved graph property")
+            raise GraphPropertyValidationError("reserved graph property", names=(key,))
         out[key] = expected
     for key in ("edge_key", "from_type", "to_type", "edge_digest"):
         if key in out:
-            raise GraphPropertyValidationError("reserved graph property")
+            raise GraphPropertyValidationError("reserved graph property", names=(key,))
     if "pack_id" in out and out["pack_id"] is not None and (not isinstance(out["pack_id"], str) or not out["pack_id"]):
         raise GraphPropertyValidationError("malformed graph edge owner")
     _validate_json(out)
