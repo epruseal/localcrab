@@ -31,7 +31,7 @@ def metadata(raw):
 
 
 # 적재기와 쓰기 도구가 원문 행과 벡터 행에 붙이는 이름. 팩이 적은 뜻이 없어 없어져도 세지 않는다.
-_ROW_STAMPS = frozenset({*write_gate.SOURCE_STAMPED, 'pack', 'node_id', 'space', 'document_id', 'evidence_index',
+_ROW_STAMPS = frozenset({*write_gate.SOURCE_STAMPED, *write_gate.NODE_STAMPED, 'pack', 'node_id', 'space', 'document_id', 'evidence_index',
                          'char_start', 'char_end'})
 
 
@@ -65,8 +65,13 @@ def _holds(props, place, value):
 
 
 def _label(place):
-    """출력에 적는 이름. 글로 쓸 수 없는 문자는 이스케이프한다."""
-    return '.'.join(filter(None, place)).encode('utf-8', 'backslashreplace').decode()
+    """출력에 적는 이름. 객체의 필드와 같아 보이는 보통 이름은 따옴표로 감싸고, 글로 쓸 수 없는 문자는 이스케이프한다."""
+    name, part = place
+    if part is not None:
+        name = f'{name}.{part}'
+    elif name.startswith(f'{provenance.KEY}.'):
+        name = json.dumps(name)
+    return name.encode('utf-8', 'backslashreplace').decode()
 
 
 class Slots:

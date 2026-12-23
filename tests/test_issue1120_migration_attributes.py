@@ -97,9 +97,9 @@ def test_a_text_that_no_revision_holds_keeps_nothing(env):
 
 def test_only_the_names_that_a_writer_adds_are_left_out(env):
     env.seed_node("x", props={"degree": 0, "title": "x"})
-    row = {"subject_id": "S-001", "tenant_id": "t", "created_by": "김", "owner_id": "o", "source_doc": "obsidian",
+    row = {"subject_id": "S-001", "tenant_id": "t", "created_by": "김", "source_doc": "obsidian",
            "source_key": "x", "source_url": A}
-    put(env, "x", "body", source={**row, "\ud800a": 1, "user_id": "u", "source": "pack_ingest", "source_id": "x"})
+    put(env, "x", "body", source={**row, "\ud800a": 1, "user_id": "u", "owner_id": "u", "source": "pack_ingest", "source_id": "x"})
     put(env, A, "chunk", source={"source_url": A, "source_id": A})
     report = plan(env, build(env, item(body="body", chunks=["chunk"])))
     assert lost(report) == {**dict.fromkeys(row, 1), "source_url": 2, "\\ud800a": 1}
@@ -112,8 +112,9 @@ def test_a_dotted_name_is_not_a_field_of_the_origin(env):
     texts = {"body": "body", "chunks": ["chunk one"]}
     put(env, "x", "body", source=flat)
     put(env, "x#1", "chunk one", source=inside)
-    for moved, count in ((flat, 1), (inside, 1), ({**flat, **inside}, 0), ({}, 2)):
-        want = {"provenance.source_ref": count} if count else {}
+    name = "provenance.source_ref"
+    for moved, want in ((flat, {name: 1}), (inside, {f'"{name}"': 1}), ({**flat, **inside}, {}),
+                        ({}, {name: 1, f'"{name}"': 1})):
         assert lost(plan(env, build(env, item(props=moved, **texts)))) == want, moved
 
 
