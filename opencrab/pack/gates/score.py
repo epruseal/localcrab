@@ -33,7 +33,7 @@ from opencrab.pack.gates.chunk_bindings import (
     split_rows,
     split_unusable_nodes,
 )
-from opencrab.pack.gates.relations import count_rows, is_own_row
+from opencrab.pack.gates.relations import count_rows, count_version_edges, is_own_row
 from opencrab.pack.jsonl_io import iter_jsonl
 from opencrab.pack.normalize import resolve_node_space_type
 from opencrab.pack.schema import SPACE_DEFAULT_TYPE, absorb_legacy_top_level
@@ -288,6 +288,12 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
             f"{r['node_type']} {r['requires']} {r['unmet']}/{r['nodes']}" for r in relations))
     if unsupported:
         line(f"   근거 없는 promoted 주장(감점 없음): {len(unsupported)}건 예: {unsupported[:8]}")
+    count_version_edges(d / "versions.jsonl", stored, requirements.basis)
+    causal_edges = requirements.basis.report()
+    if causal_edges:
+        line("   인과 관계의 방법과 근거 누락(감점 없음): " + "; ".join(
+            f"{r['relation']} 방법 {r['without_method']}/{r['edges']}, 근거 {r['without_evidence_ids']}/{r['edges']}"
+            + (f" 예: {r['sample']}" if r["sample"] else "") for r in causal_edges))
     coverage = Coverage()
     for n in object_nodes:
         if n["space"] == "evidence":
@@ -317,5 +323,6 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
         "counts": counts,
         "relations": relations,
         "promoted_without_evidence": {"count": len(unsupported), "samples": unsupported[:20]},
+        "causal_edges": causal_edges,
         "provenance": origin,
     }

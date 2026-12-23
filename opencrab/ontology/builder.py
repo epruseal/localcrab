@@ -34,6 +34,7 @@ from opencrab.common.graph_identity import (
 )
 from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.common.timefmt import now_iso
+from opencrab.grammar import causal
 from opencrab.grammar.manifest import node_space
 from opencrab.grammar.validator import validate_edge, validate_node
 from opencrab.observability.db_errors import redacted_chain_text
@@ -1226,6 +1227,9 @@ class OntologyBuilder:
         if not missing and origin == "client" and owners == [pack_id, pack_id]:
             warnings = relation_limit_warnings(
                 self._graph, (from_id, relation, to_id), (from_type, to_type), (spaces[0], spaces[1]), pack_id)
+        # #1091: a causal edge should tell its basis. A fork copies the edge of another writer.
+        if origin == "client" and not fork_copy and (lacking := causal.missing(from_space, relation, to_space, props)):
+            warnings.append(causal.warning(from_space, relation, to_space, lacking))
 
         # --- Graph write ---
         edge_changed = True

@@ -4256,9 +4256,8 @@ class _SqlGraphStoreBase(abc.ABC):
         which is what the caller used to do -- is not enough on three
         counts, each of which lets something out of scope through:
 
-        - The edge's own ``pack_id`` is never returned by
-          ``find_by_relations``, so a relationship belonging to a pack the
-          caller cannot read still contributes its ``relation_type`` (and,
+        - A relationship belonging to a pack the caller cannot read
+          still contributes its ``relation_type`` and its properties (and,
           for lever simulation, a prediction derived from it).
         - The anchor is matched on ``node_id`` alone, so a same-id node in
           another pack supplies its edges.
@@ -4370,8 +4369,9 @@ class _SqlGraphStoreBase(abc.ABC):
             for branch, other_id, other_type, _own_type, space_id, other_raw, edge_raw, anchor_raw in rows:
                 props, other_corrupted = decode_properties(other_raw)
                 props = {} if other_corrupted else _merge_space(props, space_id)
+                edge_props, edge_corrupted = decode_properties(edge_raw)
                 corrupted = [
-                    part for part, raw in (("edge", edge_raw), ("anchor", anchor_raw)) if decode_properties(raw)[1]
+                    part for part, bad in (("edge", edge_corrupted), ("anchor", decode_properties(anchor_raw)[1])) if bad
                 ]
                 relation = branches[branch][2]
                 if corrupted:
@@ -4382,6 +4382,7 @@ class _SqlGraphStoreBase(abc.ABC):
                 elif props:
                     results.append({
                         "properties": props, "labels": [other_type], "node_type": other_type, "relation_type": relation,
+                        "edge_properties": edge_props,
                     })
             if len(results) >= limit or cut is None:
                 return results[:limit]

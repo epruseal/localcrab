@@ -661,7 +661,9 @@ def ontology_impact(
         "predicted_outcome_changes_truncated, affected_outcomes_truncated and "
         "affected_concepts_truncated are true when "
         "more exist. graph_error means that the graph could not be read; found is null when "
-        "the lever itself could not be read."
+        "the lever itself could not be read. An item has the method and the evidence_ids that its "
+        "edge gives. basis_missing names those that the edge does not give, so that prediction "
+        "has no stated basis."
     ),
     order=8,
     access=AccessTier.READ,

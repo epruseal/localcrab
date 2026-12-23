@@ -693,6 +693,7 @@ def _ingest_into_pack(
         GraphWriteUnavailable,
         NodeIdentityConflict,
     )
+    from opencrab.grammar.causal import fold_warnings
     from opencrab.grammar.validator import validate_edge, validate_node
     from opencrab.mcp.tools import _get_context
     from opencrab.ontology.builder import (
@@ -708,6 +709,7 @@ def _ingest_into_pack(
     node_errors: list[str] = []
     edge_errors: list[str] = []
     warnings: list[str] = []
+    edge_warnings: list[tuple[str, str]] = []
     stores: dict[str, Any] = {}
     evidence_node: str | None = None
     # Billing-only signal (issue #66 codex review, findings [4]/[6]): kept
@@ -941,7 +943,7 @@ def _ingest_into_pack(
             else:
                 added_edges += 1
             if isinstance(edge_result, dict):
-                warnings.extend(edge_result.get("warnings", []))
+                edge_warnings.extend(("", text) for text in edge_result.get("warnings", []))
             if store_write_succeeded(edge_stores or {}, "graph"):
                 billable_write = True
         except (
@@ -1319,7 +1321,7 @@ def _ingest_into_pack(
         "stores": stores,
         "text_ingested": text_ingested,
         "evidence_node": evidence_node,
-        **({"warnings": warnings} if warnings else {}),
+        **({"warnings": told} if (told := [text for _edge, text in fold_warnings(edge_warnings)] + warnings) else {}),
         **result_extra,
     }
 

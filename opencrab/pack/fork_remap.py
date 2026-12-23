@@ -84,6 +84,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from opencrab.common.provenance import ADDRESS_NAMES
+from opencrab.grammar.causal import EVIDENCE_IDS, evidence_ids
 
 # 12 hex 문자(6 bytes). 콘텐츠 id 재매핑 접미사로 쓰기에 충분히 짧아 pack_id 를
 # salt 로 쓸 때 생기는 VARCHAR(256) 길이 예산 문제를 만들지 않는다(§3, 코멘트 7항).
@@ -310,6 +311,24 @@ def remap_props(
     오케스트레이터가 응답의 `unverified_refs` 로 그대로 합산해 보고한다.
     """
     return _remap_reference_keys(props, mapping, src_pack=src_pack, dst_pack=dst_pack)
+
+
+def remap_evidence_ids(
+    props: Mapping[str, Any], mapping: Mapping[str, str], node_ids: set[str]
+) -> tuple[dict[str, Any], int]:
+    """인과 엣지의 ``evidence_ids``에서 사본에도 노드로 있는 id만 새 id로 바꾼다(#1091).
+
+    ``mapping``에는 노드 없이 원문만 있는 id도 들어 있어, 그것으로 바꾸면 없는 노드를 가리킨다. 그래서 복사한
+    그래프 노드(``node_ids``)만 바꾸고 나머지는 그대로 두어 센다. id의 목록이 아닌 값은 통째로 그대로 두고 하나로 센다.
+    사후 확인도 같은 ``evidence_ids``로 읽는다. 다른 엣지와 노드의 같은 이름은 호출자가 넘기지 않는다.
+    """
+    ids = evidence_ids(props)
+    if not ids:
+        return dict(props), int(bool(props.get(EVIDENCE_IDS)))
+    return (
+        {**props, EVIDENCE_IDS: [mapping[item] if item in node_ids else item for item in ids]},
+        sum(item not in node_ids for item in ids),
+    )
 
 
 def remap_vector_metadata(

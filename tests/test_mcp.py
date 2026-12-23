@@ -974,7 +974,8 @@ class TestToolDispatch:
             create_pack(sql, "test-user", "test-pack")
             graph = MagicMock()
             graph.export_edges_scoped.return_value = [
-                {"from_id": "n1", "relation": "related_to", "to_id": "n2"},
+                {"relation": "related_to", "rel_props": {}, "source_props": {"id": "n1"}, "source_labels": ["Concept"],
+                 "target_props": {"id": "n2"}, "target_labels": ["Concept"]},
             ]
             mock_ctx.return_value = {
                 "graph": graph, "docs": MagicMock(), "builder": MagicMock(),

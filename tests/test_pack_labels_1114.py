@@ -304,6 +304,7 @@ def test_a_simulation_gives_no_direction_for_an_effect_without_one(load):  # noq
     assert load.nodes(nodes) == (4, 0, 0) and load.edges(edges) == (3, 0, 0)
     with principal_scope(load.env.principal):
         got = ImpactEngine(load.env.graph).lever_simulate("l", "raises", 0.5, pack_ids=[PACK])
-    assert got["affected_outcomes"] == [{"node_id": "o", "node_type": "Outcome", "name": "노드 o"}]
+    assert got["affected_outcomes"] == [{"node_id": "o", "node_type": "Outcome", "name": "노드 o",
+                                         "basis_missing": ["method", "evidence_ids"]}]
     assert [c["node_id"] for c in got["affected_concepts"]] == ["c"]
     assert [(o["node_id"], o["predicted_delta"]) for o in got["predicted_outcome_changes"]] == [("p", 0.5)]

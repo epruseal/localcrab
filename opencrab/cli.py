@@ -1158,6 +1158,7 @@ def extract(
     """LLM-extract ontology nodes/edges from files and write to the graph."""
     from opencrab.auth import principal_scope, require_local_principal
     from opencrab.config import get_settings
+    from opencrab.grammar.causal import fold_warnings
     from opencrab.locking import write_lock
     from opencrab.ontology.builder import (
         OntologyBuilder,
@@ -1255,6 +1256,7 @@ def extract(
                             _say((f"    node {node.node_id}: ", "red"), _console_error_text(exc, "red"))
                             total_node_write_failures += 1
 
+                    edge_warnings: list[tuple[str, str]] = []
                     for edge in result.edges:
                         try:
                             res = builder.add_edge(
@@ -1274,11 +1276,13 @@ def extract(
                                 _say((f"    edge {edge.from_id}→{edge.to_id} not stored: {detail}", "red"))
                                 total_edge_write_failures += 1
                             elif warnings := res.get("warnings"):
-                                _say((f"    edge {edge.from_id}→{edge.to_id}: {'; '.join(warnings)}", "yellow"))
+                                edge_warnings.extend((f"{edge.from_id}→{edge.to_id}", text) for text in warnings)
                         except Exception as exc:
                             _say((f"    edge {edge.from_id}→{edge.to_id}: ", "yellow"),
                                  _console_error_text(exc, "yellow"))
                             total_edge_write_failures += 1
+                    for name, text in fold_warnings(edge_warnings):
+                        _say((f"    edge {name}: {text}", "yellow"))
 
             total_nodes += len(result.nodes)
             total_edges += len(result.edges)

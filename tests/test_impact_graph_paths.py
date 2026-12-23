@@ -65,9 +65,7 @@ class FakeGraphStore:
         """#147: what `lever_simulate` calls now.
 
         The real implementations constrain anchor, other endpoint AND the
-        edge itself in the query, before LIMIT -- the edge half in
-        particular cannot be reproduced by a caller, because
-        `find_by_relations` never returns edge properties. This double
+        edge itself in the query, before LIMIT. This double
         applies the endpoint half to its canned rows so that a fixture with
         out-of-scope rows still exercises the scoped path. The edge half is
         each store's own; the isolation suite pins it rather than this file.
@@ -156,11 +154,13 @@ class TestAnalyseNormal:
 
         result = engine.lever_simulate("lev-1", direction="raises", magnitude=0.5, pack_ids=PACK_IDS)
 
+        lacking = {"basis_missing": ["method", "evidence_ids"]}  # #1091
         assert result["predicted_outcome_changes"] == [
-            {"node_id": "out-1", "node_type": "Outcome", "name": None, "relation": "raises", "predicted_delta": 0.5},
-            {"node_id": "out-2", "node_type": "KPI", "name": None, "relation": "lowers", "predicted_delta": -0.5},
+            {"node_id": "out-1", "node_type": "Outcome", "name": None, "relation": "raises", "predicted_delta": 0.5, **lacking},
+            {"node_id": "out-2", "node_type": "KPI", "name": None, "relation": "lowers", "predicted_delta": -0.5,
+             **lacking},
         ]
-        assert result["affected_concepts"] == [{"node_id": "c-1", "node_type": "Concept", "name": None}]
+        assert result["affected_concepts"] == [{"node_id": "c-1", "node_type": "Concept", "name": None, **lacking}]
         assert "confidence" not in result
 
     @pytest.mark.parametrize("props, name", [

@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.common.provenance import Coverage
+from opencrab.grammar import causal
 from opencrab.grammar.manifest import NODE_TYPE_SPACE, node_space
 from opencrab.grammar.validator import validate_edge
 from opencrab.ontology.bm25 import _node_text
@@ -39,7 +40,7 @@ from opencrab.pack.gates.relations import RequirementCount
 from opencrab.pack.load import _json_string_present
 from opencrab.pack.ownership import anchor_node_id
 from opencrab.schemas.loader import installed_types
-from opencrab.stores._graph_common import _valid_space
+from opencrab.stores._graph_common import _valid_space, decode_properties
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.versions import admin
 from opencrab.versions.admin import RC_UNSUPPORTED, AdminError
@@ -62,6 +63,8 @@ CHECKS: dict[str, str] = {
     "edge_not_in_grammar": WARN,
     "relation_requirement": WARN,
     "claim_promoted_without_evidence": WARN,
+    "causal_basis_missing": WARN,
+    "causal_evidence_missing": WARN,
     "graph_missing": FAIL,
     "document_missing": FAIL,
     "document_type_differs": FAIL,
@@ -437,6 +440,7 @@ class _Audit:
         self.expected: Counter[str] = Counter()
         self._endpoints: dict[str, tuple[str, Owner, str | None]] = {}
         self.requirements = RequirementCount(limit)
+        self.basis = causal.BasisCount(limit)
 
     def _in_scope(self, owner: Owner) -> bool:
         return self.pack is None or owner == self.pack
@@ -493,7 +497,10 @@ class _Audit:
 
     def edges(self) -> None:
         """엣지의 끝점을 본다. 팩 하나는 그 팩의 엣지와, 그 팩의 노드에 닿은 다른 팩의 엣지를 본다."""
-        columns, table = "from_id, from_type, to_id, to_type, relation", self.store.edges
+        # 속성은 인과를 뜻하는 관계에서만 읽는다(#1091).
+        names = ", ".join(f"'{name}'" for name in sorted(causal.CAUSAL_NAMES))
+        columns = f"from_id, from_type, to_id, to_type, relation, CASE WHEN relation IN ({names}) THEN properties END"
+        table = self.store.edges
         for batch in _batches(table.rows(columns, self.pack)):
             self._count("graph_edges", batch)
             self._judge_edges(batch)
@@ -510,11 +517,13 @@ class _Audit:
         cache = self._endpoints
         if len(cache) > _ENDPOINT_CACHE:
             cache.clear()
-        missing = {row[i] for row in batch for i in (0, 2)} - cache.keys()
+        bases = [decode_properties(row[5])[0] for row in batch]  # 손상된 행은 빈 속성이고 근거가 없는 것으로 센다
+        named = {node_id for props in bases for node_id in causal.evidence_ids(props)}
+        missing = ({row[i] for row in batch for i in (0, 2)} | named) - cache.keys()
         cache.update((node_id, (node_type, _owner(raw), node_space(_valid_space(given) or space, node_type)))
                      for node_id, node_type, space, given, raw
                      in self.store.nodes.lookup(f"node_type, space_id, {self.store.nodes.given_space}", json.dumps(sorted(missing))))
-        for from_id, from_type, to_id, to_type, relation, *_, raw in batch:
+        for (from_id, from_type, to_id, to_type, relation, *_, raw), props in zip(batch, bases, strict=True):
             if skip_from_pack and cache.get(from_id, ("", None, None))[1] == self.pack:
                 continue
             owner = _owner(raw)
@@ -537,6 +546,12 @@ class _Audit:
             if all(end is not None and end[1] == owner for end in ends):
                 self.requirements.add_edge(relation, *((node_id, end[0], end[2]) for node_id, end
                                                        in zip((from_id, to_id), ends, strict=True)))
+            if self._in_scope(owner):  # 개정본에서 나가는 엣지도 센다(#1091)
+                if self.basis.add((from_id, spaces[0]), relation, (to_id, spaces[1]), props):
+                    hits["causal_basis_missing"] = (causal.edge_text(from_id, relation, to_id), {owner})
+                unknown = [node_id for node_id in causal.evidence_ids(props) if cache.get(node_id, ("", None, None))[2] != "evidence"]
+                if unknown and causal.is_causal(spaces[0], relation, spaces[1]):
+                    hits["causal_evidence_missing"] = (unknown[0], {owner})
             for check, (node_id, owners) in hits.items():
                 self.found.add(check, owners, node_id)
 
@@ -605,6 +620,7 @@ def _report(audit: _Audit, *, unowned: dict[str, dict[str, int]] | None, skipped
         count = found.counts[name]
         checks[name] = {"gate": severity if count else PASS, "count": count, "samples": list(found.samples[name])}
     checks["relation_requirement"]["requirements"] = audit.requirements.report()
+    checks["causal_basis_missing"]["relations"] = audit.basis.report()
     if unowned is not None:
         checks["rows_without_pack"]["tables"] = unowned
     gates = {check["gate"] for check in checks.values()}

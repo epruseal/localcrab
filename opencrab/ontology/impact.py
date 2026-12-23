@@ -21,6 +21,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from opencrab.grammar import causal
 from opencrab.grammar.manifest import IMPACT_CATEGORIES, node_space, space_for_node_type
 from opencrab.pack.write_gate import public_properties
 from opencrab.stores._graph_protocol import GraphStoreExtended
@@ -140,6 +141,17 @@ def check_change_type(change_type: str) -> str:
     if change_type not in _CHANGE_TYPE_IMPACTS:
         raise ValueError(f"Invalid change_type '{change_type}'. Valid change types: {', '.join(CHANGE_TYPES)}.")
     return change_type
+
+
+def _edge_basis(row: dict[str, Any], from_space: str | None, to_space: str | None) -> dict[str, Any]:
+    """What a causal edge tells about its basis, and what it does not tell (#1091).
+
+    Empty for another relation, and when the space of an end is unknown."""
+    relation, props = row.get("relation_type", ""), row.get("edge_properties") or {}
+    if not causal.is_causal(from_space, relation, to_space):
+        return {}
+    lacking = causal.missing(from_space, relation, to_space, props)
+    return {**causal.basis(props), **({"basis_missing": lacking} if lacking else {})}
 
 
 class ImpactEngine:
@@ -321,12 +333,8 @@ class ImpactEngine:
 
             Relations are read through ``find_by_relations_scoped``,
             which constrains the anchor, the other endpoint AND the edge
-            itself inside the query, ahead of ``LIMIT``. There is no Python
-            post-filter here any more, and there cannot be a useful one:
-            ``find_by_relations`` never returns edge properties, so a caller
-            has no way to see that an edge belongs to a pack it may not
-            read. Moving the whole rule into the store also removed the
-            limit-then-filter recall loss the post-filter had.
+            itself inside the query, ahead of ``LIMIT``. A filter here
+            would lose rows that the limit already cut.
 
         The result lists at most ``OUTCOME_CAP`` outcome relations and ``CONCEPT_CAP``
         concepts, in the order of relation and node id (#995).
@@ -340,6 +348,10 @@ class ImpactEngine:
         node outside the lever space, and then there is no prediction (#1072). It is None
         when the space of the node is unknown; its relations still give a prediction.
         ``predicted_delta`` gives a direction and a relative size, not a measured value.
+
+        The item of a causal edge has the valid ``method`` and ``evidence_ids`` of the edge,
+        and ``basis_missing`` names what the edge does not have (#1091). ``note`` counts the
+        predictions with something missing.
         """
         if direction not in LEVER_DIRECTIONS:
             raise ValueError(
@@ -373,16 +385,18 @@ class ImpactEngine:
                 for r in rows[:OUTCOME_CAP]:
                     props = r.get("properties") or {}
                     rel = r.get("relation_type", "")
+                    other_type = r.get("node_type") or (r.get("labels") or ["Outcome"])[0]
                     outcomes.append({
                         "node_id": props.get("id", "?"),
-                        "node_type": r.get("node_type") or (r.get("labels") or ["Outcome"])[0],
+                        "node_type": other_type,
                         "name": _node_name(props),
                         "relation": rel,
                         "predicted_delta": _predict_delta(direction, rel, magnitude),
+                        **_edge_basis(r, space, _node_space({**props, "node_type": other_type})),
                     })
 
                 # lever → affects → concept, outcome. 방향이 없으므로 예측 수치를 내지 않는다(#1114).
-                to_outcomes, to_concepts = self._affected_by(lever_id, pack_ids)
+                to_outcomes, to_concepts = self._affected_by(lever_id, space, pack_ids)
                 if len(to_outcomes) > OUTCOME_CAP:
                     notes["affected_outcomes_truncated"] = True
                 if len(to_concepts) > CONCEPT_CAP:
@@ -401,6 +415,9 @@ class ImpactEngine:
                     "The prediction comes from its relations.")
         else:
             note = f"Lever '{lever_id}' moved in direction '{direction}' with magnitude {magnitude:.2f}."
+        if unproven := sum("basis_missing" in item for item in outcomes):
+            note += (f" {unproven} of the {len(outcomes)} predicted changes come from an edge that does not tell how "
+                     "its effect is known or which evidence shows it. basis_missing names what is missing.")
 
         return {
             "lever_id": lever_id,
@@ -418,7 +435,7 @@ class ImpactEngine:
         }
 
     def _affected_by(
-        self, lever_id: str, pack_ids: list[str]
+        self, lever_id: str, lever_space: str | None, pack_ids: list[str]
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """The outcomes and the other nodes at the end of ``affects``, one more than each cap when more exist.
 
@@ -432,8 +449,11 @@ class ImpactEngine:
             for r in rows:
                 props = r.get("properties") or {}
                 node_type = r.get("node_type") or (r.get("labels") or ["Concept"])[0]
-                to = outcomes if _node_space({**props, "node_type": node_type}) == "outcome" else others
-                to.append({"node_id": props.get("id", "?"), "node_type": node_type, "name": _node_name(props)})
+                space = _node_space({**props, "node_type": node_type})
+                (outcomes if space == "outcome" else others).append({
+                    "node_id": props.get("id", "?"), "node_type": node_type, "name": _node_name(props),
+                    **_edge_basis(r, lever_space, space),
+                })
             if len(rows) < limit or (len(outcomes) > OUTCOME_CAP and len(others) > CONCEPT_CAP):
                 return outcomes[:OUTCOME_CAP + 1], others[:CONCEPT_CAP + 1]
             limit *= 4
