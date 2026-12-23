@@ -440,6 +440,27 @@ def test_a_version_after_the_plan_changes_the_fingerprint(world):
         world.admin.record(batch(law_item(article), pack=A))
         prints.append(_plan(world).sha256)
     assert len(set(prints)) == 3
+    # 판본 표에만 있는 행도 지문에 든다.
+    _loader_row(world, A)
+    prints.append(_plan(world).sha256)
+    world.run("graph", "UPDATE version_loader_builds SET build_id = 'b2'")
+    prints.append(_plan(world).sha256)
+    assert len(set(prints)) == 5
+
+
+def _loader_row(world: World, pack: str) -> None:
+    world.run("graph", "INSERT INTO version_loader_builds VALUES (?, 'b1', 1, '1970-01-01T00:00:00.000001Z')", (pack,))
+
+
+def test_an_id_with_only_a_loader_record_is_reclaimed(world):
+    """판본 적재 기록만 남은 id는 진단에 나오지 않는다. 이름을 알면 회수한다."""
+    assert admin.install_apply(world.settings)["result"] == "installed"
+    _loader_row(world, "gone")
+    assert _hits(world.audit()) == {}
+    plan = _plan(world, "gone", unregistered=True)
+    assert plan.survey.deletes["version_rows"]["version_loader_builds"] == 1
+    assert _apply(world, plan)["ok"]
+    assert world.run("graph", "SELECT count(*) FROM version_loader_builds") == [(0,)]
 
 
 def _events(caplog) -> list[dict[str, Any]]:

@@ -172,7 +172,7 @@ def _survey(conn: sqlite3.Connection, table: str, pack_id: str, scope: dict[str,
     row = None if unregistered else tuple(conn.execute(
         "SELECT owner_id, visibility, status, is_default, forked_from, incarnation FROM main.packs WHERE pack_id = ?",
         (pack_id,)).fetchone())
-    digest = repair._digest([SCHEMA, pack_id, unregistered, accept_untagged, row, forks, blocked, registry,
+    digest = repair._digest([SCHEMA, pack_id, unregistered, row, forks, blocked, registry,
                              digests.hexdigest()])
     return _Survey(
         deletes={"nodes": len(nodes), "edges": len(scope["edges"]), "node_documents": len(documents),
