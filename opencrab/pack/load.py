@@ -66,7 +66,7 @@ from opencrab.common.pack_tags import RETIRED_KEYS, apply_pack_tag, strip_retire
 from opencrab.grammar.validator import GrammarValidationError
 from opencrab.locking import file_lock, lock_data_dir, write_lock_data_dir
 from opencrab.observability import db_errors
-from opencrab.ontology.builder import OntologyBuilder, store_write_failures
+from opencrab.ontology.builder import OntologyBuilder, load_write_failures
 from opencrab.pack import delete_journal
 from opencrab.pack.jsonl_io import iter_jsonl, jsonl_sealed, shard_paths
 from opencrab.pack.live_data import require_live_data
@@ -2923,6 +2923,31 @@ def _print_node_skip_reasons(pack_name: str, reasons: Counter) -> None:
     )
 
 
+class _SkippedNode(tuple):
+    """적재기가 쓰지 않는 노드의 `id_map` 값이다. 보통의 `(space, node_type)`과 같게 비교되고 풀린다.
+
+    문법 위반과 예약 id에만 붙인다. 이 둘은 입력이 같으면 늘 같다. 신원을 읽지 못해 건너뛴 노드는 다음
+    실행에서 저장될 수 있으므로 붙이지 않는다. 적재기는 `id_map`을 함수 사이로 넘기거나 `update`로
+    합치므로 값에 붙인 표시는 `load_edges`까지 간다. 표시를 잃으면 그 엣지는 `err`로 센다(#1023)."""
+
+    __slots__ = ()
+
+
+def _failure_text(failures: list[tuple[str, str]]) -> str:
+    return "; ".join(f"{store}: {status}" for store, status in failures)
+
+
+def _only_blocked_by_skipped_node(res, failures, *endpoints: tuple[str, tuple[str, str]]) -> bool:
+    """건너뛴 노드가 없다는 것이 이 엣지가 저장되지 않은 유일한 까닭인가. `endpoints`는 `(id, id_map 값)`이다.
+
+    빌더는 없는 끝점을 `missing_nodes`에 `공간/id`로 적는다. 하나라도 건너뛴 노드면 다른 끝점을 고쳐도 이
+    엣지는 저장되지 않는다. 다른 저장소의 실패는 따로 알려야 한다. 원자 단위가 되돌린 감사만 예외다."""
+    missing = res.get("missing_nodes") if isinstance(res, dict) else None
+    if not missing or any(store != "graph" and status != "error: rolled back" for store, status in failures):
+        return False
+    return any(isinstance(info, _SkippedNode) and f"{info[0]}/{node_id}" in missing for node_id, info in endpoints)
+
+
 def _input_sealed(path) -> bool:
     """적재 입력에 완결 표지가 있는가. 없으면 잘림을 확인할 수 없으므로 그 사실을 남긴다(#1022)."""
     if jsonl_sealed(path):
@@ -2962,21 +2987,24 @@ def load_nodes(
             res = builder.add_node(space, node_type, node_id, properties=props,
                                      pack_id=pack_name, origin="server", **started)
             # **영수증을 본다.** `add_node`는 스토어 실패를 예외로 올리지 않고 반환
-            # dict에 적는다 — `builder.store_write_failures()`의 docstring이
-            # "호출자가 이것을 불러야 실제 성공 여부를 안다"고 명시한다.
-            fails = store_write_failures(res.get("stores", {}) if isinstance(res, dict) else {})
+            # dict에 적는다. `load_write_failures()`가 비어 있을 때만
+            # 저장된 것이다. 모르는 상태와 빠진 키도 실패다(#1023).
+            fails = load_write_failures(res, "node")
             if fails:
                 err += 1
                 log.warning("노드 저장 실패 %s (%s/%s): %s",
-                            node_id, space, node_type, "; ".join(fails))
+                            node_id, space, node_type, _failure_text(fails))
             else:
                 ok += 1
         except GrammarValidationError as exc:
             skip += 1
+            id_map[node_id] = _SkippedNode((space, node_type))
             grammar_reasons[exc.reason] += 1
             log.debug("노드 문법위반 skip %s (%s/%s): %s", node_id, space, node_type, exc)
         except ValueError as ve:
             skip += 1
+            if is_reserved_id(node_id):
+                id_map[node_id] = _SkippedNode((space, node_type))
             log.debug("노드 검증 skip %s (%s/%s): %s", node_id, space, node_type, ve)
         except Exception as exc:
             err += 1
@@ -3373,6 +3401,8 @@ def load_nodes_incremental(
             skip += 1
             grammar_reasons[("reserved_id", "node_id", "unreserved", "reserved")] += 1
             log.warning("노드 %s/%s/%s reason=reserved_id", space, node_type, node_id)
+            # 엣지는 개정본에 도착할 수 있다. 끝점을 알아야 입력의 그 엣지가 반영 목록에 들어 마감이 지우지 않는다(#1023).
+            id_map[node_id] = _SkippedNode((space, node_type))
             continue
         id_map[node_id] = (space, node_type)
         bypack_ids.add(node_id)  # add 성공 여부와 무관하게 항상(엣지 endpoint·삭제 대조용)
@@ -3626,20 +3656,18 @@ def load_nodes_incremental(
                                      _expected_current_digest=expected_current_digest,
                                      **({"_expected_pack_incarnation": incarnation, "_loader_write": True} if shared is not None else {}))
             # **영수증을 본다.** `add_node` 는 스토어 실패를 예외로 올리지 않고 반환
-            # dict 에 적는다 — `builder.store_write_failures()` 의 docstring 이
-            # "호출자가 이것을 불러야 실제 성공 여부를 안다"고 명시한다.
-            fails = store_write_failures(res.get("stores", {}) if isinstance(res, dict) else {})
+            # dict 에 적는다. `load_write_failures()` 가 비어 있을 때만
+            # 저장된 것이다. 모르는 상태와 빠진 키도 실패다(#1023).
+            fails = load_write_failures(res, "node")
             if fails:
                 ingest_err += 1
                 if shared is not None:
-                    stores = res.get("stores", {}) if isinstance(res, dict) else {}
-                    for store in ("graph", "docs", "sql", "audit", "vector"):
-                        if store_write_failures({store: stores.get(store)}):
-                            log.warning("노드 저장 실패 %s/%s/%s store=%s reason=store_write_failed",
-                                        space, node_type, node_id, store)
+                    for store, _status in fails:
+                        log.warning("노드 저장 실패 %s/%s/%s store=%s reason=store_write_failed",
+                                    space, node_type, node_id, store)
                 else:
                     log.warning("노드 저장 실패 %s (%s/%s): %s",
-                                node_id, space, node_type, "; ".join(fails))
+                                node_id, space, node_type, _failure_text(fails))
             else:
                 already_deleted_spaces: frozenset[str] = frozenset()
                 if stale_typed is not None:
@@ -3690,6 +3718,7 @@ def load_nodes_incremental(
                     n_chg += 1
         except GrammarValidationError as exc:
             skip += 1
+            id_map[node_id] = _SkippedNode((space, node_type))
             grammar_reasons[exc.reason] += 1
             if shared is not None:
                 log.debug("노드 검증 %s/%s/%s reason=grammar_rejected", space, node_type, node_id)
@@ -3889,6 +3918,7 @@ def load_edges(
             raw_label, from_space, to_space)
         if _reversed:
             src_id, tgt_id = tgt_id, src_id
+            src_info, tgt_info = tgt_info, src_info
 
         if applied is not None:
             # **성공/실패와 무관하게 넣는다.** 이 시점에서 (src_id, relation, tgt_id)는
@@ -3924,20 +3954,22 @@ def load_edges(
                                      **({"_loader_write": True} if shared_edges else {}))
             # **영수증을 본다.** `add_edge`도 `add_node`와 같은 계약이다 — 스토어
             # 실패를 예외로 올리지 않고 반환 dict에 적으므로, 호출자가 이것을 불러야
-            # 실제 성공 여부를 안다(`builder.store_write_failures()` docstring).
-            fails = store_write_failures(res.get("stores", {}) if isinstance(res, dict) else {})
-            if fails:
+            # 실제 성공 여부를 안다(`load_write_failures()`).
+            fails = load_write_failures(res, "edge")
+            if fails and _only_blocked_by_skipped_node(res, fails, (src_id, src_info), (tgt_id, tgt_info)):
+                skip += 1
+                reasons[("끝점 노드 건너뜀", f"{raw_label}:{relation}", from_space, to_space)] += 1
+                log.debug("엣지 끝점 노드 건너뜀 skip %s->%s (%s)", src_id, tgt_id, raw_label)
+            elif fails:
                 err += 1
                 reasons[('저장 실패', f'{raw_label}→{relation}', from_space, to_space)] += 1
                 if shared_edges:
-                    stores = res.get("stores", {}) if isinstance(res, dict) else {}
-                    for store in ("graph", "docs", "sql"):
-                        if store_write_failures({store: stores.get(store)}):
-                            log.warning("엣지 저장 실패 %s/%s-%s->%s/%s store=%s reason=store_write_failed",
-                                        from_space, src_id, relation, to_space, tgt_id, store)
+                    for store, _status in fails:
+                        log.warning("엣지 저장 실패 %s/%s-%s->%s/%s store=%s reason=store_write_failed",
+                                    from_space, src_id, relation, to_space, tgt_id, store)
                 else:
                     log.warning("엣지 저장 실패 %s->%s [%s→%s]: %s",
-                                src_id[:8], tgt_id[:8], raw_label, relation, "; ".join(fails))
+                                src_id[:8], tgt_id[:8], raw_label, relation, _failure_text(fails))
             else:
                 ok += 1
                 if isinstance(res, dict) and res.get("replaced"):

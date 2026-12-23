@@ -1374,3 +1374,53 @@ def store_write_succeeded_for(stores: Any, kind: str) -> bool:
         return False
     return all(store_write_succeeded(stores, key) for key in required)
 
+
+# ---------------------------------------------------------------------------
+# Loader receipts (issue #1023)
+# ---------------------------------------------------------------------------
+
+# Stores that a pack loader needs, and the other stores that the builder reports
+# for the same write. This table is not REQUIRED_STORES: billing needs only the
+# graph, but a loader must also see a node whose document row was not written.
+_LOAD_STORES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "node": (("graph", "docs"), ("audit", "sql", "vector")),
+    "edge": (("graph",), ("docs", "sql")),
+}
+
+
+def _is_absent_leg(status: Any) -> bool:
+    """True when an optional store did not write and that is not a failure."""
+    return isinstance(status, str) and (
+        status in ("unavailable", "skipped")
+        or status.startswith(("unavailable (", "skipped ("))
+        or is_not_applicable_status(status)
+    )
+
+
+def load_write_failures(receipt: Any, kind: str) -> list[tuple[str, str]]:
+    """Return ``(store, status)`` for each store that stops a pack loader from
+    counting this write as ``ok``. An empty list means ``ok``.
+
+    A required store passes only when ``store_write_succeeded()`` confirms it.
+    Another store also passes when it reports ``unavailable``, ``skipped`` or
+    ``audited``. Everything else fails: an unknown status, a status that is not a
+    string, and a store that the receipt does not name. ``store_write_failures()``
+    is open for those shapes because it only builds messages.
+
+    ``receipt`` is the return value of ``add_node`` or ``add_edge``. ``kind`` is
+    ``"node"`` or ``"edge"``.
+    """
+    required, others = _LOAD_STORES[kind]
+    stores = receipt.get("stores") if isinstance(receipt, dict) else None
+    if not isinstance(stores, dict):
+        stores = {}
+    failures = []
+    for store in dict.fromkeys((*required, *others, *stores)):
+        status = stores.get(store, "missing from the receipt")
+        if store_write_succeeded({store: status}, store):
+            continue
+        if store not in required and _is_absent_leg(status):
+            continue
+        failures.append((store, str(status)))
+    return failures
+
