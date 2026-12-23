@@ -16,6 +16,7 @@ from opencrab.auth import Principal, create_user  # noqa: E402
 from opencrab.locking import write_lock  # noqa: E402
 from opencrab.pack import ownership  # noqa: E402
 from tests._version_pg_env import PG_URL  # noqa: E402
+from tests.test_cli_bundle_1057 import _cells  # noqa: E402
 from tests.test_factory_single_file import (  # noqa: E402
     _fresh_single_registry as single_registry,  # noqa: F401  (autouse 고정물)
 )
@@ -78,18 +79,26 @@ def _whole(world: World) -> dict[str, list[str]]:
     return out
 
 
-def _cli(world: World, *args: str) -> tuple[int, dict[str, Any]]:
+def _packs(world: World, *args: str) -> Any:
+    """``opencrab packs`` 명령 하나를 부른다."""
     from opencrab import auth, cli, config
+
+    def stores(_cfg: Any, **wanted: bool) -> SimpleNamespace:
+        # 팩토리는 public 스키마를 쓴다. 이 시험의 스키마에서 연 저장소를 준다.
+        graph = world.env.graph if wanted.get("graph") else None
+        return SimpleNamespace(graph=graph, doc=None, vector=None, sql=world.env.sql, close=lambda: None)
 
     with world.monkeypatch.context() as patched:
         patched.setattr(config, "get_settings", lambda: world.settings)
         patched.setattr(auth, "require_local_principal", lambda *a, **k: world.principal)
+        patched.setenv("COLUMNS", "400")
         if world.layout == "postgres":
-            # 팩토리는 public 스키마를 쓴다. 이 시험의 스키마에서 연 등록부를 주고 닫지 않게 한다.
-            patched.setattr(world.env.sql, "close", lambda: None)
-            stores = SimpleNamespace(graph=None, doc=None, vector=None, sql=world.env.sql)
-            patched.setattr(cli, "_make_stores", lambda *a, **k: stores)
-        result = CliRunner().invoke(cli.main, ["packs", "set-title", *args])
+            patched.setattr(cli, "_make_stores", stores)
+        return CliRunner().invoke(cli.main, ["packs", *args])
+
+
+def _cli(world: World, *args: str) -> tuple[int, dict[str, Any]]:
+    result = _packs(world, "set-title", *args)
     return result.exit_code, json.loads(result.stdout)
 
 
@@ -109,7 +118,10 @@ def _shown(world: World, query: str) -> dict[str, Any]:
         changed = api.set_pack_visibility(A, api.VisibilityRequest(visibility="private"), auth, ctx)["title"]
     finally:
         world.close()
-    return {"list": listed, "rest": rest, "visibility": changed, "top": ranked[:1]}
+    table, shown = _packs(world, "list"), _packs(world, "show", A)
+    assert table.exit_code == shown.exit_code == 0, (table.output, shown.output)
+    return {"list": listed, "rest": rest, "visibility": changed, "top": ranked[:1],
+            "cli": _cells(table.stdout, A)[1], "show": json.loads(shown.stdout)["title"]}
 
 
 # ---------------------------------------------------------------------------
@@ -118,8 +130,9 @@ def _shown(world: World, query: str) -> dict[str, Any]:
 
 
 def _same(world: World, want: str) -> None:
-    """목록 셋과 순위가 같은 제목을 낸다."""
-    assert _shown(world, want) == {"list": want, "rest": want, "visibility": want, "top": [(A, want)]}
+    """MCP, REST, CLI의 목록과 순위가 같은 제목을 낸다."""
+    assert _shown(world, want) == {"list": want, "rest": want, "visibility": want, "top": [(A, want)],
+                                   "cli": want, "show": want}
 
 
 def _manifest(world: World, title: str) -> None:

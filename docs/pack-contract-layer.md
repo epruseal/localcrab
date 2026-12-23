@@ -1055,7 +1055,7 @@ with principal_scope(principal):
 
 ## 팩의 소유 여부와 세 시각 (#504)
 
-MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 같은 네 값을 낸다. 값은 등록부 `packs` 행에서만 읽는다. 목록을 부를 때 내용을 훑지 않는다.
+MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 같은 네 값을 낸다. 값은 등록부 `packs` 행에서만 읽는다. 목록을 부를 때 내용을 훑지 않는다. 세 목록 모두 매니페스트 파일이 없는 팩도 낸다(#1057).
 
 | 값 | 뜻 |
 |---|---|
@@ -1565,7 +1565,7 @@ opencrab packs register PACK_ID --apply   # 등록한다
 
 ## 팩의 제목과 설명 (#1119)
 
-**읽는 순서.** 제목은 등록부, `manifest.json`, 앵커 노드의 순서로 처음 있는 값을 쓴다. 등록부의 제목이 비었거나 팩 id와 같으면 제목이 없는 것으로 본다. 모두 없으면 팩 id를 낸다. 자동 팩 선택, MCP `content_pack_list`와 REST `/api/packs`가 이 순서를 함께 쓴다. 목록의 제목은 `pack_registry.candidate_titles`가 정하고 부른 쪽은 고치지 않는다.
+**읽는 순서.** 제목은 등록부, `manifest.json`, 앵커 노드의 순서로 처음 있는 값을 쓴다. 등록부의 제목이 비었거나 팩 id와 같으면 제목이 없는 것으로 본다. 모두 없으면 팩 id를 낸다. 자동 팩 선택, MCP `content_pack_list`, REST `/api/packs`, CLI `packs list`와 `packs show`가 이 순서를 함께 쓴다. 보이는 제목은 `pack_registry.candidate_titles`가 정한다. `packs list`의 표만 60자에서 자른다.
 
 자동 팩 선택과 목록 검색은 제목과 설명으로 점수를 매긴다. 사람이 쓰는 이름이 제목에 없으면 그 이름으로 물어도 팩을 고르지 못한다.
 

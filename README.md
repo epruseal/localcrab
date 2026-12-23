@@ -172,7 +172,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab --version` | 설치 메타데이터의 패키지 버전 출력(editable 설치는 재설치 전까지 옛 값, [마이그레이션 10절](./docs/migrations.md#10-배포-절차와-editable-설치)) |
 | `opencrab serve` | MCP 서버 시작 (stdio 기본; `--transport http` 로 Streamable HTTP). 인증은 사용자별 토큰 필수 |
 | `opencrab user add\|list\|disable\|enable` | 사용자 관리 (`add --local`은 stdio/CLI 로컬 주체로 묶음) |
-| `opencrab token issue\|list\|revoke` | 사용자별 토큰 관리 (`issue --name`으로 라벨, 평문은 발급 시 1회만 출력) |
+| `opencrab token issue\|list\|revoke` | 사용자별 토큰 관리 (`issue --name`으로 라벨, 평문은 발급 시 1회만 출력). 없는 id를 취소하면 종료 코드 1 |
 | `opencrab status` | 모든 스토어 연결 상태 확인 |
 | `opencrab ingest <path>` | 파일을 벡터와 문서 스토어에 인제스트 (`--recursive`, `--extension`(기본 `.txt,.md,.py`), `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3. `--pack-id`나 경로로 정한 팩이 도중에 지워지고 다시 만들어지면 남은 파일은 실패다(단일 SQLite, `extract`도 같다) |
 | `opencrab extract <path>` | LLM으로 노드와 엣지를 추출해 그래프에 적재 (`--recursive`, `--extension`(기본 `.md,.txt,.py`), `--model`, `--dry-run`, `--api-key`, `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3 |
@@ -180,11 +180,11 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab manifest` | MetaOntology 전체 문법 출력 (`--json-output`). `--space`나 `--relation`을 주면 그 이름의 뜻을 출력한다 |
 | `opencrab ocr <path>` | 이미지/문서 OCR (easyocr/tesseract/metadata 백엔드, `--backend`, `--lang`, `-o/--output`)[^media] |
 | `opencrab image-context <path>` | 이미지 CLIP 스타일 증거 컨텍스트 빌드 (`--backend`, `--model-name`, `-o/--output`)[^media] |
-| `opencrab export-neo4j-pack` | 그래프 스냅샷을 OpenCrab Pack v1 JSONL로 내보내기 (`--output` 필수, `--pack-id`, `--node-limit`, `--edge-limit`) |
+| `opencrab export-neo4j-pack` | 그래프 스냅샷을 OpenCrab Pack v1 JSONL로 내보내기 (`--output` 필수, `--pack-id`, `--node-limit`, `--edge-limit`). 상한을 주지 않으면 전부 내보낸다. 상한 때문에 빠진 행이 있으면 결과에 `truncated: true`와 전체 수가 있다 |
 | `opencrab assemble-pack-v1 <dir>` | 스테이징 디렉토리에서 Pack v1 ZIP 조립 (`--output`과 `--pack-id` 필수, `--title`) |
 | `opencrab claim-data-dir` | PostgreSQL에 팩을 쓰는 데이터 디렉터리를 지금 `LOCAL_DATA_DIR`로 바꾼다. 기본은 읽기 전용이고 `--apply`로 적용한다([절차](./docs/pack-contract-layer.md#8-한-postgresql의-팩에-쓰는-데이터-디렉터리는-하나다-947)) |
-| `opencrab packs list` | `<LOCAL_DATA_DIR>/packs/` 아래에서 찾은 팩 목록. 표 뒤에 팩마다 소유 여부와 만든 때, 마지막 주입, 마지막 변경 시각을 한 줄씩 낸다([뜻](./docs/pack-contract-layer.md#팩의-소유-여부와-세-시각-504)) |
-| `opencrab packs show <pack_id>` | 팩 매니페스트 상세 |
+| `opencrab packs list` | 등록부에서 읽을 수 있는 팩 목록. 판, 노드와 엣지 수, 경로는 `<LOCAL_DATA_DIR>/packs/` 아래의 매니페스트에서 읽고 없으면 빈칸이다. 표 뒤에 팩마다 소유 여부와 만든 때, 마지막 주입, 마지막 변경 시각을 한 줄씩 낸다([뜻](./docs/pack-contract-layer.md#팩의-소유-여부와-세-시각-504)) |
+| `opencrab packs show <pack_id>` | 읽을 수 있는 팩 하나의 제목, 설명과 매니페스트 값. 매니페스트가 없으면 그 값은 `null`이다 |
 | `opencrab packs audit PACK_ID\|--all` | 팩의 그래프, 노드 문서, 원문, 등록부, 벡터가 서로 맞는지 읽기 전용으로 진단한다(`--limit`, `--json-values`, `--file <세트>/single.db`, [검사 표](./docs/pack-contract-layer.md#팩-정합성-진단-237)) |
 | `opencrab packs repair-rows PACK_ID\|--all` | 진단이 찾은 어긋난 노드 행을 고친다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. 단일 SQLite 배치만 받는다 |
 | `opencrab packs delete PACK_ID` | 팩 하나를 모든 저장소와 등록부에서 지운다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. `--unregistered`는 등록 행 없이 남은 내용을 지운다. 단일 SQLite 배치만 받는다([절차](./docs/pack-contract-layer.md#팩-삭제-명령-178-179)) |
@@ -205,7 +205,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab versions migrate --pack PACK --input DIR --plan FILE --apply` | 정비 구간에서 [승인한 계획](docs/migrations.md#판본-이관)과 같은 입력만 대상별로 전환한다. 중단 뒤에는 `--restart`를 더한다 |
 | `opencrab versions install` | 단일 SQLite 파일이나 PostgreSQL에 판본 표와 트리거를 설치한다. 기본은 읽기 전용 계획이다. 서비스를 멈춘 정비 구간에만 `--apply`를 쓴다([SQLite](./docs/migrations.md#11-판본-쓰기-켜기), [PostgreSQL](./docs/migrations.md#12-postgresql-판본-설치와-복원)) |
 | `opencrab versions uninstall` | PostgreSQL 전용이다. 판본 행, 양의 순번 기록과 적재 기록이 모두 없을 때만 `--apply`로 해제한다 |
-| `opencrab versions verify` | 판본 무결성, 예약 접두사, digest, 기록선, tzdata 재계산 대상을 읽기 전용으로 낸다 (`--pack`, `--file <세트>/single.db`, `--as <사용자>`, PostgreSQL 전용 `--export-snapshot`, [#811 8.4절](./docs/issue-811-time-migration.md)) |
+| `opencrab versions verify` | 판본 무결성, 예약 접두사, digest, 기록선, tzdata 재계산 대상을 읽기 전용으로 낸다 (`--pack`, `--file <세트>/single.db`, `--as <사용자>`, PostgreSQL 전용 `--export-snapshot`, 어긋남은 종료 코드 1, 읽지 못한 저장소는 2, [#811 8.4절](./docs/issue-811-time-migration.md)) |
 | `opencrab versions rotate-epoch` | 판본 기록선의 `epoch`를 새 값으로 바꾼다. 기본은 계획이고 `--apply`로 적용한다. 단일 root 복원은 게시 전에 같은 갱신을 한다([#811 8.1절](./docs/issue-811-time-migration.md)) |
 
 `packs move-nodes`는 같은 로컬 소유자의 ready 팩 사이에서만 동작한다. `--from <원-팩> --to <목적-팩> --node-id <노드-id>`로 대상을 고른다. `--node-id`는 반복하거나 `--node-ids-file <파일>`로 줄마다 지정한다. 조건 선택에는 `--node-type`, `--space`, `--where KEY=VALUE`를 쓴다. `--node-type`과 `--space`의 빈 문자열은 거부한다. 공백 문자열은 자르지 않고 실제 값과 비교한다.

@@ -161,6 +161,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
   ```
 
   두 검증 결과의 `digest`가 같고 `record_line.epoch`가 다르면 복원이 판본 내용을 보존했다.
+  `versions verify`의 종료 코드 1은 어긋남이나 거부다. 깨지거나 잠겨 읽지 못한 파일은 `store_unreadable`과 종료 코드 2로 끝난다(#996).
 
 복원 명령의 종료 코드는 다음과 같다.
 

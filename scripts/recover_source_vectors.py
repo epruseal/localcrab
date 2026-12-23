@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.auth import Principal, principal_scope, require_local_principal
+from opencrab.config import user_path
 from opencrab.locking import write_lock
 from opencrab.pack.prepared_write import WritePlan, prepared_write
 from opencrab.pack.write_gate import authorize
@@ -404,10 +405,10 @@ def _supported_settings(settings: Any) -> bool:
 
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--approved", required=True, type=Path)
-    parser.add_argument("--run-dir", required=True, type=Path)
+    parser.add_argument("--approved", required=True, type=user_path)
+    parser.add_argument("--run-dir", required=True, type=user_path)
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--backup-to", type=Path)
+    parser.add_argument("--backup-to", type=user_path)
     args = parser.parse_args(argv)
     if args.apply and args.backup_to is None:
         parser.error("--apply requires --backup-to")
@@ -429,8 +430,9 @@ def _main(argv: list[str] | None = None) -> int:
     # An old doc_store.db can stay in a single root. Its text must not replace a current vector.
     reader = SourceReader(Path(settings.local_data_dir) / (single or "doc_store.db"))
     sql = make_sql_store(settings)
-    vector = make_vector_store(settings)
+    vector = None
     try:
+        vector = make_vector_store(settings)
         if not args.apply:
             manifest = plan(args.approved, args.run_dir, reader, vector, sql, principal)
             print(json.dumps({"planned": len(manifest["targets"])}))

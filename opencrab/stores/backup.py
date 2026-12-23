@@ -2184,6 +2184,8 @@ def _single_mode_settings() -> Any | None:
 
 
 def _main(argv: list[str] | None = None) -> int:
+    from opencrab.config import expand_user_path
+
     parser = argparse.ArgumentParser(
         prog="python -m opencrab.stores.backup",
         description=(
@@ -2195,12 +2197,12 @@ def _main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
-        "--data-dir",
+        "--data-dir", type=expand_user_path,
         default=None,
         help="directory to back up (default: LOCAL_DATA_DIR from settings)",
     )
     parser.add_argument(
-        "--to",
+        "--to", type=expand_user_path,
         default=None,
         help=(
             "where to create the backup set (default: alongside the data in five-file mode; "
@@ -2244,7 +2246,7 @@ def _main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
-        "--verify",
+        "--verify", type=expand_user_path,
         default=None,
         metavar="SET_DIR",
         help=(

@@ -300,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--layout", choices=("five", "single"), required=True)
-    common.add_argument("--dir", required=True)
+    common.add_argument("--dir", type=os.path.expanduser, required=True)
     common.add_argument("--batches", type=int, default=2)
     common.add_argument("--batch-size", type=int, default=8)
     p_run = sub.add_parser("run", parents=[common])

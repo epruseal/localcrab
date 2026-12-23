@@ -2417,12 +2417,14 @@ def _authorize_observe(root: Path) -> str:
 
 def _authorize_main(argv: list[str]) -> int:
     """authorize 하위 명령. ready 게시 root의 대장 state를 authorized로 한 번 올린다(#671 B0)."""
+    from opencrab.config import user_path
+
     parser = argparse.ArgumentParser(prog="merge_sqlite_stores.py authorize",
                                      description="ready 게시 root의 대장을 authorized로 올린다")
-    parser.add_argument("--root", required=True, type=Path, help="게시 root의 절대 경로")
+    parser.add_argument("--root", required=True, type=user_path, help="게시 root의 절대 경로")
     parser.add_argument("--run-kind", required=True, choices=("copy-test", "production"))
-    parser.add_argument("--verification-pass", required=True, type=Path, help="독립 검증 PASS 판정 파일")
-    parser.add_argument("--copy-test-pass", type=Path, help="사본 시험 PASS 파일(production 전용)")
+    parser.add_argument("--verification-pass", required=True, type=user_path, help="독립 검증 PASS 판정 파일")
+    parser.add_argument("--copy-test-pass", type=user_path, help="사본 시험 PASS 파일(production 전용)")
     parser.add_argument("--copy-test-run-id", help="사본 시험 실행 식별자(copy-test 전용)")
     parser.add_argument("--apply", action="store_true", help="실제로 쓴다(기본은 점검만)")
     args = parser.parse_args(argv)
@@ -2491,12 +2493,14 @@ def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else list(argv)
     if arguments[:1] == ["authorize"]:
         return _authorize_main(arguments[1:])
+    from opencrab.config import user_path
+
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--source-dir", required=True, type=Path)
+    parser.add_argument("--source-dir", required=True, type=user_path)
     output = parser.add_mutually_exclusive_group(required=True)
-    output.add_argument("--out", type=Path)
-    output.add_argument("--publication-root", type=Path)
-    parser.add_argument("--evidence-file", type=Path)
+    output.add_argument("--out", type=user_path)
+    output.add_argument("--publication-root", type=user_path)
+    parser.add_argument("--evidence-file", type=user_path)
     parser.add_argument("--vector-file", default="vectors.db", help="원본 디렉터리의 벡터 DB 파일 이름")
     parser.add_argument("--apply", action="store_true", help="실제로 병합한다(기본은 계획만 출력)")
     parser.add_argument("--verify", action="store_true",
@@ -2506,7 +2510,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cache-kib", type=int, default=65536)
     parser.add_argument("--min-free-gib", type=float, default=30.0,
                         help="이 여유 아래로 내려가면 시작하지 않거나 복사를 멈춘다")
-    parser.add_argument("--report", type=Path, help="결과 JSON을 쓸 경로")
+    parser.add_argument("--report", type=user_path, help="결과 JSON을 쓸 경로")
     args = parser.parse_args(argv)
     if args.publication_root is not None:
         if args.evidence_file is None:

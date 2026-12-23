@@ -193,16 +193,18 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         # #667: ``close`` also runs from inside ``_init_db`` (bootstrap lock timeout), before
         # the token source exists.
         token = getattr(self, "_bm25_token", None)
-        if token is not None:
-            token.close()
-        # #814: the read connections belong to this store, also on a shared file.
-        lock = getattr(self, "_fts_read_lock", None)
-        if lock is not None:
-            with lock:
-                read_conns, self._fts_read_conns = self._fts_read_conns, []
-            for conn in read_conns:
-                self._discard_conn(conn)
-        super().close()
+        try:
+            if token is not None:
+                token.close()
+            # #814: the read connections belong to this store, also on a shared file.
+            lock = getattr(self, "_fts_read_lock", None)
+            if lock is not None:
+                with lock:
+                    read_conns, self._fts_read_conns = self._fts_read_conns, []
+                for conn in read_conns:
+                    self._discard_conn(conn)
+        finally:
+            super().close()  # #985: 앞의 닫기가 실패해도 공유 파일의 소유를 푼다.
 
     def _init_db(self) -> None:
         """
