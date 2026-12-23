@@ -345,7 +345,8 @@ CREATE TABLE doc_sources (
     ingested_at TEXT NOT NULL
 );
 
--- 감사 로그 (uuid4 PK, timestamp DESC 인덱스)
+-- 감사 로그 (UUIDv7 PK, timestamp DESC 인덱스). 키가 시각 순서라 새 행끼리 키 색인의 한곳에 모인다.
+-- #1197 전에 쓴 행의 키는 uuid4다. 두 모양이 섞여 있어도 된다.
 CREATE TABLE audit_log (
     event_id    TEXT PRIMARY KEY,
     event_type  TEXT NOT NULL,
@@ -1486,7 +1487,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | `nodes` | `doc_nodes`에서 `properties.owner_id`가 사용자인 행 |
 | `sources`, `vectors` | `doc_sources`에서 `metadata.user_id`가 사용자인 행 |
 | `queries` | `audit_log`에서 `subject_id`가 사용자이고 `event_type`이 `query`인 행 |
-| `recent_activity` | 같은 사용자의 감사 기록 가운데 최신 여덟 건 |
+| `recent_activity` | 같은 사용자의 감사 기록 가운데 최신 여덟 건. 팩 적재는 행마다가 아니라 적재 함수의 호출마다 `pack_load_start`와 `pack_load_end`를 남긴다([6-3절](pack-contract-layer.md)) |
 
 - 소유자 값이 JSON 문자열로 저장된 행만 센다. 소유자가 없는 행(판본의 개정본 등)은 어느 사용자에게도
   속하지 않는다. 팩의 소유자로 추정하지 않는다.
