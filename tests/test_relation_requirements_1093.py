@@ -254,6 +254,14 @@ def test_the_rows_of_the_store_itself_are_not_judged():
     assert count.unmet("c", "Claim") == []
 
 
+@pytest.mark.parametrize("env", ["single", "five"], indirect=True)
+def test_a_node_that_fails_two_requirements_is_one_finding(env, declare):
+    declare("Claim", supports(min=1), {"relation": "contradicts", "direction": "in", "space": "evidence", "min": 1})
+    _load(env, [_row("c", "claim", "Claim")], [])
+    check = _audited(env)["checks"]["relation_requirement"]
+    assert (check["count"], check["samples"], [r["unmet"] for r in check["requirements"]]) == (1, ["c"], [1, 1])
+
+
 def test_the_caller_chooses_the_nodes_that_it_judges():
     count, stored = count_rows(NODES, EDGES)
     assert count.judge(*stored["c-none"][:2]) and not count.judge(*stored["c-direct"][:2])
