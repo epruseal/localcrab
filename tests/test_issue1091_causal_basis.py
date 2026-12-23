@@ -69,6 +69,7 @@ def test_the_grammar_marks_the_relations_and_explains_the_properties():
     marked = {(e["from_space"], e["relation"], e["to_space"]) for e in describe_meanings()["relations"] if e.get("causal")}
     assert marked == CAUSAL
     assert all(causal.is_causal(*triple) for triple in CAUSAL) and not any(causal.is_causal(*triple) for triple in OTHERS)
+    assert not causal.is_causal("concept", "raises", "outcome")  # 이름만 같고 문법에 없는 쌍
     told = describe_meanings(relation="raises")["causal_edge_properties"]
     assert set(told) == {"method", "evidence_ids"} and set(told["method"]["values"]) == set(CAUSAL_METHODS)
     assert "causal_edge_properties" not in describe_meanings(relation="predicts")
@@ -101,6 +102,10 @@ def test_a_write_warns_only_for_what_a_causal_edge_lacks(load):  # noqa: F811
     for triple in sorted(OTHERS):
         for name in ("none", "wrong"):
             assert "warnings" not in write(triple, name, GIVEN[name][0]), triple
+    # 적재기와 포크의 쓰기는 알리지 않는다. 적재는 적재 전 검사가 센다.
+    with principal_scope(load.env.principal):
+        out = builder.add_edge("lever", "x-lever", "raises", "outcome", "y-outcome-none", {}, pack_id=PACK, origin="server")
+    assert out["stores"]["graph"].startswith("ok") and "warnings" not in out
 
 
 def _body(source, relation, target, target_id, **props):
@@ -204,6 +209,23 @@ def test_the_file_and_the_store_count_the_same_edges(layout, tmp_path, monkeypat
             assert (check["gate"], check["count"], sorted(check["samples"])) == ("warn", 2, ["d", "gone"])
     finally:
         env.close()
+
+
+@pytest.mark.parametrize("layout", ["single", "five"])
+def test_an_edge_outside_the_grammar_is_not_a_causal_edge(layout, tmp_path, monkeypatch):
+    stored = World(layout, tmp_path, monkeypatch).open()
+    stored.call("pack_create", title=A, pack_id=A, nodes=NODES, edges=[
+        _body("lever", "raises", "outcome", "o-0", evidence_ids=["gone"])])
+    stored.close()
+
+    def found():
+        checks = stored.audit()["checks"]
+        return tuple(checks[name]["count"] for name in ("causal_basis_missing", "causal_evidence_missing", "edge_not_in_grammar"))
+
+    assert found() == (1, 1, 0)
+    stored.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.space', 'concept') "
+                        "WHERE node_id = 'x-lever'")
+    assert found() == (0, 0, 1)
 
 
 # ───────────────────── 시뮬레이션 ─────────────────────
