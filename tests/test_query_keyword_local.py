@@ -1,7 +1,7 @@
 """
 Tests for search_nodes_by_keyword() in local (LocalGraphStore) mode.
 
-HybridQuery는 LocalGraphStore를 neo4j 인자로 받아 인스턴스화하며,
+HybridQuery는 LocalGraphStore를 graph 인자로 받아 인스턴스화하며,
 벡터 저장소는 MagicMock으로 대체한다.
 """
 
@@ -29,9 +29,9 @@ def local_store(tmp_path) -> LocalGraphStore:
 @pytest.fixture()
 def hybrid(local_store: LocalGraphStore) -> HybridQuery:
     """LocalGraphStore를 사용하는 HybridQuery 인스턴스."""
-    chroma = MagicMock()
-    chroma.available = False
-    return HybridQuery(chroma, local_store)
+    vector = MagicMock()
+    vector.available = False
+    return HybridQuery(vector, local_store)
 
 
 _PACK_ID = "p1"  # single shared pack across this file's fixtures (issue #147:

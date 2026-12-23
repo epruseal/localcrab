@@ -69,6 +69,7 @@ from opencrab.common.graph_identity import (
     plan_sha256,
     thaw_json,
 )
+from opencrab.config import canonical_storage_mode
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -81,7 +82,7 @@ def _parser() -> argparse.ArgumentParser:
         help="SQLite graph database (default: LOCAL_DATA_DIR/graph.db).",
     )
     parser.add_argument(
-        "--backend", choices=("local", "pg"), default="local",
+        "--backend", type=canonical_storage_mode, choices=("sqlite", "pg"), default="sqlite",
         help="Qualified SQL backend to use.",
     )
     parser.add_argument("--pg-url", default=os.environ.get("POSTGRES_URL"))
@@ -205,7 +206,7 @@ def _report_dangling_edges(store: Any) -> None:
 
 
 def _store(args: argparse.Namespace) -> Any:
-    if args.backend == "local":
+    if args.backend == "sqlite":
         from opencrab.stores.local_graph_store import LocalGraphStore
 
         data_dir = Path(os.environ.get("LOCAL_DATA_DIR", "./opencrab_data"))

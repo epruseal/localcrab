@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""시제품: local 모드의 SQLite 파일 여럿을 한 파일로 합친다 (#671).
+"""시제품: sqlite 모드의 SQLite 파일 여럿을 한 파일로 합친다 (#671).
 
 대상은 graph.db, doc_store.db, vectors.db, opencrab.db 네 파일이다. billing.db는 대상이
 아니다. billing_events와 idx_billing_tenant가 opencrab.db와 이름이 겹쳐 합칠 수 없고, 이름을

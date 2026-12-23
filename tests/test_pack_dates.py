@@ -232,7 +232,7 @@ def test_source_that_lands_only_as_a_vector_moves_both_times(tmp_path, monkeypat
         with monkeypatch.context() as scoped:
             scoped.setattr(type(e.docs), "available", False)
             stores = e.source("s" * (SOURCE_NODE_ID_BUDGET + 1))["stores"]
-        assert stores["documents"] == "unavailable" and stores["chromadb"].startswith("ok"), stores
+        assert stores["documents"] == "unavailable" and stores["vector"].startswith("ok"), stores
         assert e.moved() == {PACK: IN}
     finally:
         e.close()
@@ -1299,11 +1299,11 @@ def test_three_lists_give_the_same_values(tmp_path, monkeypatch):
 
     e = DatesEnv("five", tmp_path / "store", monkeypatch)
     try:
-        monkeypatch.setenv("STORAGE_MODE", "local")
+        monkeypatch.setenv("STORAGE_MODE", "sqlite")
         config.get_settings.cache_clear()
         e.node("n1")
         want = origin_fields(get_pack(e.sql, PACK), e.user_id)
-        monkeypatch.setattr(tools, "_get_context", lambda: {"neo4j": e.graph, "sql": e.sql})
+        monkeypatch.setattr(tools, "_get_context", lambda: {"graph": e.graph, "sql": e.sql})
         with principal_scope(e.principal):
             listed = tools.dispatch_tool("content_pack_list", {})
         mcp = next(p for p in listed["packs"] if p["pack_id"] == PACK)
@@ -1341,7 +1341,7 @@ def test_backfill_marks_the_packs_that_gained_rows(tmp_path, monkeypatch):
 
     e = DatesEnv("five", tmp_path / "store", monkeypatch)
     try:
-        monkeypatch.setenv("STORAGE_MODE", "local")
+        monkeypatch.setenv("STORAGE_MODE", "sqlite")
         config.get_settings.cache_clear()
         e.graph.upsert_node("Agent", "loose", {"source_path": f"/data/packs/{PACK}/x.md"})
         assert CliRunner().invoke(main, ["packs", "backfill-pack-id"]).exit_code == 0
@@ -1363,7 +1363,7 @@ def test_backfill_succeeds_when_the_registry_cannot_be_opened(tmp_path, monkeypa
 
     e = DatesEnv("five", tmp_path / "store", monkeypatch)
     try:
-        monkeypatch.setenv("STORAGE_MODE", "local")
+        monkeypatch.setenv("STORAGE_MODE", "sqlite")
         config.get_settings.cache_clear()
         e.graph.upsert_node("Agent", "loose", {"source_path": f"/data/packs/{PACK}/x.md"})
 

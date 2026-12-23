@@ -797,8 +797,8 @@ def stack(tmp_path):
     hybrid = HybridQuery(vec, graph)
     hybrid._doc_store = docs
     ctx = _stub_context(hybrid, sql=sql)
-    ctx["neo4j"] = graph
-    ctx["mongo"] = docs
+    ctx["graph"] = graph
+    ctx["docs"] = docs
     try:
         yield {"vec": vec, "docs": docs, "graph": graph, "sql": sql, "hybrid": hybrid, "ctx": ctx}
     finally:

@@ -58,7 +58,7 @@ def _no_secret(caplog) -> None:
 def _mcp(env, arguments):
     from opencrab.mcp import tools
 
-    context = {"neo4j": env.graph, "mongo": env.docs, "chroma": env.vec, "sql": env.sql, "hybrid": None}
+    context = {"graph": env.graph, "docs": env.docs, "vector": env.vec, "sql": env.sql, "hybrid": None}
     with mock.patch.object(tools, "_get_context", lambda: context), principal_scope(env.principal):
         return tools.dispatch_tool("ontology_record_versions", arguments)
 

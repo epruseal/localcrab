@@ -1261,7 +1261,7 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 
 ## 기존 레코드의 space 백필 (#110 단계 A)
 
-청크 적재기는 새로 쓰는 레코드에 유효한 space를 남긴다. 그 이전에 저장된 벡터와 `doc_sources` 레코드는 `scripts/backfill_space.py`로 채운다. 이 도구는 `STORAGE_MODE=local`과 sqlite-vec 벡터 파일만 다룬다.
+청크 적재기는 새로 쓰는 레코드에 유효한 space를 남긴다. 그 이전에 저장된 벡터와 `doc_sources` 레코드는 `scripts/backfill_space.py`로 채운다. 이 도구는 `STORAGE_MODE=sqlite`와 sqlite-vec 벡터 파일만 다룬다.
 
 - 기본은 읽기 전용 점검(dry-run)이다. 쓰기는 `--apply`와 `--backup-to`가 함께 있을 때만 일어난다.
 - 판정 규칙과 보류 분류, 복원 절차(WAL과 SHM 파일 처리 포함), 쓰기 전에 멈출 작성자 목록은 스크립트 docstring이 정본이다.

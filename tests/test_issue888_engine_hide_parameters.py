@@ -214,7 +214,7 @@ def test_pg_fork_reservation_failure_keeps_description_out_of_log(caplog):
 
 
 # ---------------------------------------------------------------------------
-# SQLite 대조: local 모드(파일 여러 개). 단일 모드는 보호 저장소의 트리거를 거부하므로 고장 주입에 쓰지 않는다.
+# SQLite 대조: sqlite 모드(파일 여러 개). 단일 모드는 보호 저장소의 트리거를 거부하므로 고장 주입에 쓰지 않는다.
 # ---------------------------------------------------------------------------
 
 
@@ -228,7 +228,7 @@ def local_stack(tmp_path, mock_embedding):
         make_vector_store,
     )
 
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+    settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path))
     graph = make_graph_store(settings)
     docs = make_doc_store(settings)
     vec = make_vector_store(settings)

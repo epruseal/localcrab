@@ -219,7 +219,7 @@ class TestBuilderAddNodeForkCopy:
                 "resource", "Document", "n1", {"title": "t"}, pack_id=pid,
                 origin="server", fork_copy=True,
             )
-        assert builder._neo4j.nodes == {}, "refused, so nothing may have been written"
+        assert builder._graph.nodes == {}, "refused, so nothing may have been written"
 
     def test_fork_copy_is_still_owner_only(self, builder, sql):
         pid = _reserve(sql, ALICE, "dst-e", forked_from="src-e")
@@ -238,7 +238,7 @@ class TestBuilderAddEdgeForkCopy:
 
     def test_fork_copy_true_succeeds_on_a_forked_creating_pack(self, builder, sql):
         pid = _reserve(sql, ALICE, "dst-g", forked_from="src-g")
-        graph = builder._neo4j
+        graph = builder._graph
         graph.nodes[("Document", "a")] = {"pack_id": pid, "space": "resource"}
         graph.nodes[("Document", "b")] = {"pack_id": pid, "space": "resource"}
         with principal_scope(ALICE):
@@ -279,7 +279,7 @@ class TestBuilderWriteVectorFalse:
         refused with write_vector=False -- the vector leg being skipped must
         not shrink the guard that runs before any store write."""
         pid = _reserve(sql, ALICE, "dst-i", forked_from="src-i")
-        builder._neo4j.nodes[("Document", "taken")] = {
+        builder._graph.nodes[("Document", "taken")] = {
             "pack_id": "someone-elses-pack", "space": "resource",
         }
         with pytest.raises(ValueError, match="already attributed"), principal_scope(ALICE):
@@ -351,7 +351,7 @@ class _Hybrid:
 
     def ingest(self, text, source_id, metadata=None):
         self.calls.append({"text": text, "source_id": source_id, "metadata": metadata})
-        return {"source_id": source_id, "stores": {"chromadb": self._status}}
+        return {"source_id": source_id, "stores": {"vector": self._status}}
 
 
 class _SourceVec:
@@ -430,7 +430,7 @@ class TestSourceWriterWriteVectorFalse:
         assert receipt["metadata"]["pack_id"] == pid
         assert receipt["metadata"]["user_id"] == ALICE.user_id
         assert receipt["stores"]["documents"].startswith("ok")
-        assert receipt["stores"]["chromadb"] == "skipped (raw copy)"
+        assert receipt["stores"]["vector"] == "skipped (raw copy)"
         assert hybrid.calls == [], "the vector leg must not have run at all"
 
     def test_write_vector_true_default_is_unchanged(self, sql):
@@ -439,7 +439,7 @@ class TestSourceWriterWriteVectorFalse:
         receipt = _write(
             sql, pack_id=pid, hybrid=hybrid, origin="server", fork_copy=True,
         )
-        assert receipt["stores"]["chromadb"].startswith("ok")
+        assert receipt["stores"]["vector"].startswith("ok")
         assert hybrid.calls, "the vector leg must have run"
 
 

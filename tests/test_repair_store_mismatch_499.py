@@ -631,7 +631,7 @@ def test_t12_vector_settings_are_checked_before_any_store_exists(world, monkeypa
     for mod, cls in ((local_graph_store, "LocalGraphStore"), (local_sql_doc_store, "LocalSQLDocStore"),
                      (sql_store, "SQLStore"), (sqlite_vec_store, "SqliteVecStore")):
         monkeypatch.setattr(getattr(mod, cls), "__init__", boom)
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(world.root), EMBEDDING_BACKEND="openai",
+    settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(world.root), EMBEDDING_BACKEND="openai",
                         **{"VECTOR_BACKEND": "sqlite-vec", **env})
     with pytest.raises(rp.RepairRefusedError):
         rp.build_stores(world.root, settings)

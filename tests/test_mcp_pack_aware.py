@@ -56,9 +56,9 @@ def _stub_context(hybrid_mock: MagicMock, sql: Any = None) -> dict:
     billing = MagicMock()
     billing.on_query = MagicMock()
     return {
-        "neo4j": MagicMock(),
-        "chroma": MagicMock(),
-        "mongo": MagicMock(),
+        "graph": MagicMock(),
+        "vector": MagicMock(),
+        "docs": MagicMock(),
         "sql": sql if sql is not None else MagicMock(),
         "builder": MagicMock(),
         "rebac": MagicMock(),

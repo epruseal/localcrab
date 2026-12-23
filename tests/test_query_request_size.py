@@ -34,9 +34,9 @@ def _vector_store(fail_first: bool = False) -> MagicMock:
 
 
 def _hybrid(store: MagicMock) -> HybridQuery:
-    neo4j = MagicMock()
-    neo4j.available = False
-    return HybridQuery(store, neo4j)
+    graph = MagicMock()
+    graph.available = False
+    return HybridQuery(store, graph)
 
 
 def _requested(store: MagicMock) -> list[int]:
@@ -202,19 +202,19 @@ def _graph_fixture(anchor_count: int):
             for i in range(anchor_count)
         ]
     )
-    neo4j = MagicMock()
-    neo4j.available = True
-    neo4j.find_neighbors = MagicMock(return_value=[])
-    return HybridQuery(store, neo4j), neo4j
+    graph = MagicMock()
+    graph.available = True
+    graph.find_neighbors = MagicMock(return_value=[])
+    return HybridQuery(store, graph), graph
 
 
 def test_default_budget_is_unchanged_through_query() -> None:
-    hybrid, neo4j = _graph_fixture(anchor_count=12)
+    hybrid, graph = _graph_fixture(anchor_count=12)
     hybrid.query("connect chain", pack_ids=["pack-a"], limit=10, use_bm25=False, use_fts=False)
-    assert neo4j.find_neighbors.call_count == 3
-    hybrid, neo4j = _graph_fixture(anchor_count=12)
+    assert graph.find_neighbors.call_count == 3
+    hybrid, graph = _graph_fixture(anchor_count=12)
     hybrid.query("alpha", pack_ids=["pack-a"], limit=10, use_bm25=False, use_fts=False)
-    assert neo4j.find_neighbors.call_count == 5
+    assert graph.find_neighbors.call_count == 5
 
 
 def test_profile_budget_reaches_the_expansion(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -223,19 +223,19 @@ def test_profile_budget_reaches_the_expansion(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(
         q, "_profile_for_query", lambda *a, **k: replace(original(*a, **k), max_expand_anchors=7)
     )
-    hybrid, neo4j = _graph_fixture(anchor_count=12)
+    hybrid, graph = _graph_fixture(anchor_count=12)
     hybrid.query("connect chain", pack_ids=["pack-a"], limit=10, use_bm25=False, use_fts=False)
-    assert neo4j.find_neighbors.call_count == 7
+    assert graph.find_neighbors.call_count == 7
 
 
 def test_graph_expand_parameter_and_default() -> None:
-    hybrid, neo4j = _graph_fixture(anchor_count=1)
+    hybrid, graph = _graph_fixture(anchor_count=1)
     ids = [f"n{i}" for i in range(9)]
     hybrid._graph_expand(ids, 2, 50, pack_ids=["pack-a"])
-    assert neo4j.find_neighbors.call_count == 3  # default rule, depth 2
-    neo4j.find_neighbors.reset_mock()
+    assert graph.find_neighbors.call_count == 3  # default rule, depth 2
+    graph.find_neighbors.reset_mock()
     hybrid._graph_expand(ids, 1, 50, pack_ids=["pack-a"])
-    assert neo4j.find_neighbors.call_count == 5  # default rule, depth 1
-    neo4j.find_neighbors.reset_mock()
+    assert graph.find_neighbors.call_count == 5  # default rule, depth 1
+    graph.find_neighbors.reset_mock()
     hybrid._graph_expand(ids, 2, 50, pack_ids=["pack-a"], max_anchors=8)
-    assert neo4j.find_neighbors.call_count == 8
+    assert graph.find_neighbors.call_count == 8

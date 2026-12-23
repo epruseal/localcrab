@@ -832,7 +832,7 @@ class _PlanBuilder:
     """
 
     def __init__(self, graph, docs, vector):
-        self._neo4j, self._mongo, self._vec = graph, docs, vector
+        self._graph, self._docs, self._vec = graph, docs, vector
 
 
 def test_ready_missing_anchor_dry_run_reports_planned_creation_separately(sql, alice):
@@ -876,7 +876,7 @@ class TestCLIRepairRegistry:
     @pytest.fixture()
     def cli_env(self, tmp_path, monkeypatch):
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-        monkeypatch.setenv("STORAGE_MODE", "local")
+        monkeypatch.setenv("STORAGE_MODE", "sqlite")
         from opencrab.config import get_settings
 
         get_settings.cache_clear()

@@ -64,7 +64,7 @@ def _range(reader: _Reader, digest: str | None = None) -> dict[str, Any]:
         "pack_id": PACK,
         "source_digest": digest or strict_utf8_digest(TEXT),
     }
-    ctx = {"mongo": reader}
+    ctx = {"docs": reader}
     with (
         patch.object(tools, "_get_context", return_value=ctx),
         patch.object(tools, "_current_read_scope", return_value={PACK}),

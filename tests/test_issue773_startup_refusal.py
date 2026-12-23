@@ -16,6 +16,7 @@ import pytest
 _CLI = [sys.executable, "-c", "from opencrab.cli import main; main()"]
 _ENTRIES = {
     "init": [*_CLI, "init"],
+    "status": [*_CLI, "status"],
     "stdio": [*_CLI, "serve"],
     "module": [sys.executable, "-m", "opencrab.mcp.server"],
     # 포트 0은 운영체제가 빈 포트를 고르게 한다. 거부가 사라져도 다른 서비스와 부딪치지 않는다.
@@ -119,7 +120,7 @@ def test_refusal_leaves_no_file_next_to_an_existing_user(tmp_path, entry, make, 
 
 
 @_LEGACY
-@pytest.mark.parametrize("entry", ["init", "stdio", "module"])
+@pytest.mark.parametrize("entry", ["init", "stdio", "module", "status"])
 def test_unmigrated_data_is_reported_before_the_user_setup(tmp_path, entry, make, section) -> None:
     """사용자가 없다는 안내를 먼저 하면, 안내대로 init을 실행한 사람이 옛 데이터 옆에 빈 저장소를 만든다."""
     data = tmp_path / "data"
@@ -132,6 +133,16 @@ def test_unmigrated_data_is_reported_before_the_user_setup(tmp_path, entry, make
     assert "opencrab init" not in " ".join(done.stderr.split())
     assert _files(data) == before
     assert not (tmp_path / ".env").exists()
+
+
+def test_status_still_reports_an_unreachable_database(tmp_path) -> None:
+    """옛 데이터 검사의 연결 실패가 status를 멈추면 운영자가 어느 저장소가 죽었는지 볼 수 없다."""
+    (tmp_path / "data").mkdir()
+    _kuzu(tmp_path / "data")
+    done = _start("status", tmp_path, STORAGE_MODE="pg", POSTGRES_URL="postgresql://u:hidden-pw@127.0.0.1:1/x", COLUMNS="300")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.count("UNAVAILABLE") == 4
+    assert "hidden-pw" not in done.stdout + done.stderr
 
 
 @pytest.mark.parametrize("force", [False, True], ids=["new_env", "forced_env"])

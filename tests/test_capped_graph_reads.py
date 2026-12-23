@@ -23,9 +23,9 @@ ROUTES = ["one_statement_size", "walk", "index_pair"]
 LEVER = ["raises", "lowers", "stabilizes", "optimizes"]
 
 
-@pytest.fixture(params=["local", "pg"])
+@pytest.fixture(params=["sqlite", "pg"])
 def store(request, tmp_path):
-    if request.param == "local":
+    if request.param == "sqlite":
         from opencrab.stores.local_graph_store import LocalGraphStore
 
         s = LocalGraphStore(str(tmp_path / "graph.db"))
@@ -557,7 +557,7 @@ class TestListTools:
         from opencrab.mcp import tools
 
         monkeypatch.setattr(tools, "_current_read_scope", lambda _ctx: {"p"})
-        with patch("opencrab.mcp.tools._get_context", return_value={"neo4j": local, "sql": None}):
+        with patch("opencrab.mcp.tools._get_context", return_value={"graph": local, "sql": None}):
             yield tools.ontology_list_edges
 
     def _seed(self, store, readable: int, hidden: int = 0) -> None:

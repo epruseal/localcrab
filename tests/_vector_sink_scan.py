@@ -41,9 +41,9 @@ _VECTOR_MARKERS = ("vec0", "embedding_bit", "vec_bit(", "vector_backend", "pgvec
                    "vector_collection", "embed_collection", "vectors_kure", "opencrab_vectors")
 _WRITE_WORDS = ("INSERT", "UPDATE", "DELETE", "REPLACE", "UPSERT", "MERGE", "DROP", "CREATE", "ALTER",
                 "TRUNCATE")
-# 벡터 연결 핸들로 보는 수신 식. 벡터 저장소 객체(이름이나 매핑 키에 vec, vector, chroma가 든 식)의
-# 연결과 `_conn`이다. 매핑 키는 ``ctx["chroma"]``처럼 도구 문맥이 벡터 저장소를 담는 형태다.
-_VEC_HANDLE = re.compile(r"(?i)(^|[^a-z0-9])(vec|vector|chroma)[a-z0-9_]*(\.|\(|'|\"|\]|$)")
+# 벡터 연결 핸들로 보는 수신 식. 벡터 저장소 객체(이름이나 매핑 키에 vec, vector가 든 식)의
+# 연결과 `_conn`이다. 매핑 키는 ``ctx["vector"]``처럼 도구 문맥이 벡터 저장소를 담는 형태다.
+_VEC_HANDLE = re.compile(r"(?i)(^|[^a-z0-9])(vec|vector)[a-z0-9_]*(\.|\(|'|\"|\]|$)")
 
 
 def is_vector_module(rel: str, text: str) -> bool:

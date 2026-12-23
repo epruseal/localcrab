@@ -101,7 +101,7 @@ class TestErrorEnvelopeContract:
             "rebac": MagicMock(),
             "impact": MagicMock(),
             "hybrid": MagicMock(),
-            "mongo": MagicMock(),
+            "docs": MagicMock(),
             "billing": MagicMock(),
             # #148: the handler resolves a pack_id (resolve_write_pack) from
             # ctx["sql"] before ever calling the (mocked) builder -- needs a
@@ -162,7 +162,7 @@ class TestErrorEnvelopeContract:
             # ctx["sql"]. No pack needs to be registered here -- the scope
             # value is opaque to graph (a MagicMock) and the RuntimeError
             # fires unconditionally.
-            mock_ctx.return_value = {"neo4j": graph, "sql": SQLStore("sqlite:///:memory:")}
+            mock_ctx.return_value = {"graph": graph, "sql": SQLStore("sqlite:///:memory:")}
             server = MCPServer()
             response = server.handle_request({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -210,7 +210,7 @@ class TestOntologyGetNodeLocalBackend:
     def test_normal_fetch_found(self, graph, sql):
         graph.upsert_node("User", "u1", {"name": "Ada", "pack_id": "pack-a"})
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "sql": sql}
             result = ontology_get_node("u1")
         assert result["found"] is True
         assert result["node_id"] == "u1"
@@ -231,7 +231,7 @@ class TestOntologyGetNodeLocalBackend:
         ontology_list_edges' backend-unavailable error, and intentional
         (the caller cannot otherwise distinguish "empty" from "missing")."""
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "sql": sql}
             result = ontology_get_node("does-not-exist")
         assert result == {"found": False, "node_id": "does-not-exist"}
         assert "error" not in result
@@ -275,7 +275,7 @@ class TestOntologyListNodesLocalBackend:
         graph.upsert_node("Lever", "lev-1", {"pack_id": "pack-a"})
         graph.upsert_node("Lever", "lev-2", {"pack_id": "pack-b"})
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "mongo": docs, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "docs": docs, "sql": sql}
             result = ontology_list_nodes(pack_id="pack-a")
         assert result["total"] == 1
         assert result["nodes"][0]["node_id"] == "lev-1"
@@ -283,7 +283,7 @@ class TestOntologyListNodesLocalBackend:
 
     def test_no_pack_id_reads_graph_store(self, graph, docs, sql):
         # #55: before this fix, omitting pack_id switched ontology_list_nodes
-        # to a SEPARATE doc-store read path (mongo.list_nodes_scoped) --
+        # to a SEPARATE doc-store read path (docs.list_nodes_scoped) --
         # disagreeing with ontology_get_node, which always reads the graph
         # store, on whether a graph-only node exists at all. Now both the
         # pack_id-given and pack_id-omitted branches read the same graph
@@ -293,7 +293,7 @@ class TestOntologyListNodesLocalBackend:
         graph.upsert_node("User", "u2", {"name": "Bob", "pack_id": "pack-a"})
         docs.upsert_node_doc("subject", "User", "doc-only", {"name": "Carol", "pack_id": "pack-a"})
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "mongo": docs, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "docs": docs, "sql": sql}
             result = ontology_list_nodes()
         assert result["total"] == 2
         assert result["pack_id_filter"] is None
@@ -308,7 +308,7 @@ class TestOntologyListNodesLocalBackend:
         # tool, absent via the other, for the identical node_id).
         graph.upsert_node("User", "graph-only", {"name": "Dana", "pack_id": "pack-a"})
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "mongo": docs, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "docs": docs, "sql": sql}
             listed = ontology_list_nodes()
             got = ontology_get_node("graph-only")
         assert got["found"] is True
@@ -323,7 +323,7 @@ class TestOntologyListNodesLocalBackend:
         # two empty strings trivially agreeing.
         graph.upsert_node("User", "shape-1", {"name": "Eve", "pack_id": "pack-a"}, space_id="resource")
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "mongo": docs, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "docs": docs, "sql": sql}
             listed = ontology_list_nodes()
             got = ontology_get_node("shape-1")
         entry = next(n for n in listed["nodes"] if n["node_id"] == "shape-1")
@@ -341,13 +341,13 @@ class TestOntologyListNodesLocalBackend:
         graph.upsert_node("User", "a1", {"pack_id": "pack-a"})
         graph.upsert_node("User", "b1", {"pack_id": "pack-b"})
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "mongo": docs, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "docs": docs, "sql": sql}
             result = ontology_list_nodes()
         assert {n["node_id"] for n in result["nodes"]} == {"a1", "b1"}
 
     def test_empty_listing_returns_empty_not_error(self, graph, docs, sql):
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "mongo": docs, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "docs": docs, "sql": sql}
             result = ontology_list_nodes()
         assert result == {
             "nodes": [], "total": 0, "space_filter": None, "pack_id_filter": None,
@@ -361,7 +361,7 @@ class TestOntologyListNodesLocalBackend:
         for i in range(5):
             graph.upsert_node("Lever", f"lev-{i}", {"pack_id": "pack-a"})
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "mongo": docs, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "docs": docs, "sql": sql}
             result = ontology_list_nodes(pack_id="pack-a", limit=2)
         assert len(result["nodes"]) == 2
         assert result["total"] == 5
@@ -374,7 +374,7 @@ class TestOntologyListNodesLocalBackend:
         이미 고쳐졌다 -- 이 테스트는 그 상태를 회귀로부터 고정한다.
 
         graph 뿐 아니라 docs(real LocalSQLDocStore)에도 같은 5건을 심어 둔다:
-        pack_id-없음 분기를 #55 이전 형태(``mongo.list_nodes_scoped`` 로 되돌리고
+        pack_id-없음 분기를 #55 이전 형태(``docs.list_nodes_scoped`` 로 되돌리고
         ``total = len(nodes)`` 로 계산)로 역변이했을 때, doc store 에도 매칭
         데이터가 있어야 그 경로가 실제로 #112 형태(문서 스토어 페이지 길이가
         total)로 실패한다. doc store 를 비워 두면 역변이가 빈 스토어를 읽어
@@ -384,7 +384,7 @@ class TestOntologyListNodesLocalBackend:
             graph.upsert_node("Lever", f"lev-{i}", {"pack_id": "pack-a"})
             docs.upsert_node_doc("subject", "Lever", f"lev-{i}", {"pack_id": "pack-a"})
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "mongo": docs, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "docs": docs, "sql": sql}
             result = ontology_list_nodes(limit=2)  # pack_id 없음
         assert len(result["nodes"]) == 2
         assert result["total"] == 5
@@ -412,7 +412,7 @@ class TestOntologyListNodesLocalBackend:
         graph.upsert_node("Lever", "real-1", {"pack_id": "pack-a"}, space_id="target")
 
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "mongo": docs, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "docs": docs, "sql": sql}
             result = ontology_list_nodes(pack_id="pack-a", space="target", limit=10)
 
         assert result["total"] == len(result["nodes"]) == 4
@@ -448,14 +448,14 @@ class TestOntologyListEdgesLocalBackend:
         graph.upsert_node("Outcome", "out-1", {"pack_id": "pack-a"})
         graph.upsert_edge("Lever", "lev-1", "raises", "Outcome", "out-1", {"pack_id": "pack-a"})
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "sql": sql}
             result = ontology_list_edges(pack_id="pack-a")
         assert result["total"] == 1
         assert result["edges"][0]["relation"] == "raises"
 
     def test_empty_graph_listing_returns_empty_not_error(self, graph, sql):
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "sql": sql}
             result = ontology_list_edges()
         assert result == {"edges": [], "total": 0, "pack_id_filter": None}
 
@@ -476,7 +476,7 @@ class TestOntologyListEdgesLocalBackend:
             # No pack needs to be registered: the RuntimeError fires
             # unconditionally, regardless of the (opaque, to a MagicMock)
             # scope value passed in.
-            mock_ctx.return_value = {"neo4j": graph, "sql": SQLStore("sqlite:///:memory:")}
+            mock_ctx.return_value = {"graph": graph, "sql": SQLStore("sqlite:///:memory:")}
             result = ontology_list_edges()
 
         assert result == {
@@ -505,7 +505,7 @@ class TestOntologyListEdgesLocalBackend:
         sql = SQLStore("sqlite:///:memory:")
 
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "sql": sql}
             with pytest.raises(AttributeError):
                 ontology_list_edges()
 
@@ -535,7 +535,7 @@ class TestOntologyListEdgesWideShapeContract:
         ensure_test_user(sql, "test-user")
         create_pack(sql, "test-user", "pack-a")
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
-            mock_ctx.return_value = {"neo4j": graph, "sql": sql}
+            mock_ctx.return_value = {"graph": graph, "sql": sql}
             result = ontology_list_edges(pack_id="pack-a")
 
         assert result["total"] == 1

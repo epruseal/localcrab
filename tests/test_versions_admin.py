@@ -751,7 +751,7 @@ _KILL_AFTER_S6 = (
     "from opencrab.config import Settings\n"
     "from opencrab.stores import single_restore as sr\n"
     "root, set_dir = sys.argv[1], sys.argv[2]\n"
-    "s = Settings(STORAGE_MODE='local', LOCAL_DATA_DIR=root, SINGLE_SQLITE_FILE=root + '/single.db',"
+    "s = Settings(STORAGE_MODE='sqlite', LOCAL_DATA_DIR=root, SINGLE_SQLITE_FILE=root + '/single.db',"
     f" EMBEDDING_BACKEND='openai', EMBED_DIM={_DIM})\n"
     "real = os.rename\n"
     "def rename(src, dst, *a, **k):\n"
@@ -933,6 +933,7 @@ def old_tree(tmp_path_factory) -> Path:
     return dest
 
 
+# 옛 코드는 이름을 바꾸기 전이라 STORAGE_MODE=sqlite를 모른다(#773).
 _OLD_CODE = (
     "import hashlib, json, sys\n"
     "from pathlib import Path\n"

@@ -74,9 +74,9 @@ def sql():
 
 def _base_ctx(sql, **overrides):
     ctx = {
-        "neo4j": MagicMock(),
-        "chroma": _FakeVec(),
-        "mongo": MagicMock(),
+        "graph": MagicMock(),
+        "vector": _FakeVec(),
+        "docs": MagicMock(),
         "sql": sql,
         "builder": MagicMock(),
         "rebac": MagicMock(),
@@ -98,11 +98,11 @@ def _call(sql, ctx, principal, pack_id):
 
 
 def _assert_zero_backend_calls(ctx):
-    ctx["neo4j"].count_exported_nodes_scoped.assert_not_called()
-    ctx["neo4j"].count_exported_edges_scoped.assert_not_called()
-    ctx["mongo"].count_sources_scoped.assert_not_called()
-    ctx["mongo"].count_nodes_scoped.assert_not_called()
-    assert ctx["chroma"].calls == 0
+    ctx["graph"].count_exported_nodes_scoped.assert_not_called()
+    ctx["graph"].count_exported_edges_scoped.assert_not_called()
+    ctx["docs"].count_sources_scoped.assert_not_called()
+    ctx["docs"].count_nodes_scoped.assert_not_called()
+    assert ctx["vector"].calls == 0
 
 
 class TestAuthorizationBoundaryUniformResponse:
@@ -138,11 +138,11 @@ class TestAuthorizationBoundaryUniformResponse:
         create_pack(sql, "bob", "bob-public")
         set_visibility(sql, BOB, "bob-public", "public-read")
         ctx = _base_ctx(sql)
-        ctx["neo4j"].count_exported_nodes_scoped.return_value = 0
-        ctx["neo4j"].count_exported_edges_scoped.return_value = 0
-        ctx["mongo"].count_sources_scoped.return_value = 0
-        ctx["mongo"].count_nodes_scoped.return_value = 0
-        ctx["chroma"] = _FakeVec()
+        ctx["graph"].count_exported_nodes_scoped.return_value = 0
+        ctx["graph"].count_exported_edges_scoped.return_value = 0
+        ctx["docs"].count_sources_scoped.return_value = 0
+        ctx["docs"].count_nodes_scoped.return_value = 0
+        ctx["vector"] = _FakeVec()
         result = _call(sql, ctx, ALICE, "bob-public")
         assert result["axes"] is not None
         assert result["classification"] == "confirmed_empty"
@@ -171,11 +171,11 @@ class TestAuthorizationBoundaryUniformResponse:
         ensure_test_user(sql, "alice")
         create_pack(sql, "alice", "alice-private")
         ctx = _base_ctx(sql)
-        ctx["neo4j"].count_exported_nodes_scoped.return_value = 0
-        ctx["neo4j"].count_exported_edges_scoped.return_value = 0
-        ctx["mongo"].count_sources_scoped.return_value = 0
-        ctx["mongo"].count_nodes_scoped.return_value = 0
-        ctx["chroma"] = _FakeVec()
+        ctx["graph"].count_exported_nodes_scoped.return_value = 0
+        ctx["graph"].count_exported_edges_scoped.return_value = 0
+        ctx["docs"].count_sources_scoped.return_value = 0
+        ctx["docs"].count_nodes_scoped.return_value = 0
+        ctx["vector"] = _FakeVec()
         result = _call(sql, ctx, ALICE, "alice-private")
         assert result["axes"] is not None
 
@@ -190,11 +190,11 @@ class TestEndToEndResponseShape:
         ensure_test_user(sql, "alice")
         create_pack(sql, "alice", "alice-pack")
         ctx = _base_ctx(sql)
-        ctx["neo4j"].count_exported_nodes_scoped.return_value = 5
-        ctx["neo4j"].count_exported_edges_scoped.return_value = 2
-        ctx["mongo"].count_sources_scoped.return_value = 1
-        ctx["mongo"].count_nodes_scoped.return_value = 1
-        ctx["chroma"] = _FakeVec(1)
+        ctx["graph"].count_exported_nodes_scoped.return_value = 5
+        ctx["graph"].count_exported_edges_scoped.return_value = 2
+        ctx["docs"].count_sources_scoped.return_value = 1
+        ctx["docs"].count_nodes_scoped.return_value = 1
+        ctx["vector"] = _FakeVec(1)
         result = _call(sql, ctx, ALICE, "alice-pack")
         assert result["classification"] == "not_candidate"
         assert result["axes"]["graph_nodes"] == {"state": "known", "count": 5}
@@ -204,11 +204,11 @@ class TestEndToEndResponseShape:
         ensure_test_user(sql, "alice")
         create_pack(sql, "alice", "alice-pack")
         ctx = _base_ctx(sql)
-        ctx["neo4j"].count_exported_nodes_scoped.return_value = 0
-        ctx["neo4j"].count_exported_edges_scoped.return_value = 0
-        ctx["mongo"].count_sources_scoped.return_value = 3
-        ctx["mongo"].count_nodes_scoped.return_value = 0
-        ctx["chroma"] = _FakeVec()
+        ctx["graph"].count_exported_nodes_scoped.return_value = 0
+        ctx["graph"].count_exported_edges_scoped.return_value = 0
+        ctx["docs"].count_sources_scoped.return_value = 3
+        ctx["docs"].count_nodes_scoped.return_value = 0
+        ctx["vector"] = _FakeVec()
         result = _call(sql, ctx, ALICE, "alice-pack")
         assert result["classification"] == "content_residue"
         assert result["axes"]["doc_sources"] == {"state": "known", "count": 3}
@@ -217,11 +217,11 @@ class TestEndToEndResponseShape:
         ensure_test_user(sql, "alice")
         create_pack(sql, "alice", "alice-pack")
         ctx = _base_ctx(sql)
-        ctx["neo4j"].count_exported_nodes_scoped.return_value = 0
-        ctx["neo4j"].count_exported_edges_scoped.return_value = 0
-        ctx["mongo"].count_sources_scoped.return_value = 0
-        ctx["mongo"].count_nodes_scoped.side_effect = RuntimeError("mongo down")
-        ctx["chroma"] = _FakeVec()
+        ctx["graph"].count_exported_nodes_scoped.return_value = 0
+        ctx["graph"].count_exported_edges_scoped.return_value = 0
+        ctx["docs"].count_sources_scoped.return_value = 0
+        ctx["docs"].count_nodes_scoped.side_effect = RuntimeError("mongo down")
+        ctx["vector"] = _FakeVec()
         result = _call(sql, ctx, ALICE, "alice-pack")
         assert result["classification"] == "incomplete_observation"
         assert result["axes"]["doc_nodes"] == {"state": "unknown", "count": None}
@@ -236,15 +236,15 @@ class TestEndToEndResponseShape:
         ensure_test_user(sql, "alice")
         create_pack(sql, "alice", "alice-pack")
         ctx = _base_ctx(sql)
-        ctx["neo4j"].count_exported_nodes_scoped.return_value = 0
-        ctx["neo4j"].count_exported_edges_scoped.return_value = 0
-        ctx["mongo"].count_sources_scoped.return_value = 0
-        ctx["mongo"].count_nodes_scoped.return_value = 0
-        ctx["chroma"] = _FakeVec(error=RuntimeError("vector connection lost"))
+        ctx["graph"].count_exported_nodes_scoped.return_value = 0
+        ctx["graph"].count_exported_edges_scoped.return_value = 0
+        ctx["docs"].count_sources_scoped.return_value = 0
+        ctx["docs"].count_nodes_scoped.return_value = 0
+        ctx["vector"] = _FakeVec(error=RuntimeError("vector connection lost"))
 
         result = _call(sql, ctx, ALICE, "alice-pack")
 
         assert result["axes"]["vectors"] == {"state": "unknown", "count": None}
         assert result["classification"] == "incomplete_observation"
-        assert ctx["chroma"].counts == 1
+        assert ctx["vector"].counts == 1
 

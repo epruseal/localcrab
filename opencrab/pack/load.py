@@ -328,7 +328,7 @@ def _start_incarnation(builder, principal, pack_name) -> dict[str, str]:
     ``PackNotFoundError``로 끝난다. 호출자가 연 쓰기 단위 안이면 그 연결로 읽는다. 단일 SQLite가 아니거나
     삭제 저널 표가 없는 파일이면 세대가 없으므로 빈 인자를 준다.
     """
-    stores = [builder._neo4j, builder._mongo, builder._sql]
+    stores = [builder._graph, builder._docs, builder._sql]
     if not is_single_file(*stores):
         return {}
     shared = builder._sql.shared_file
@@ -3094,7 +3094,7 @@ def load_nodes(
     grammar_reasons: Counter = Counter()
 
     started = _start_incarnation(builder, _require_bound_principal(), pack_name)
-    check_data_dir(builder._sql, builder._neo4j, builder._mongo, builder._vec)
+    check_data_dir(builder._sql, builder._graph, builder._docs, builder._vec)
     for row in _iter_input(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
         space, node_type, node_id, props = transform_node(pack_name, row)
         id_map[node_id] = (space, node_type)
@@ -3300,8 +3300,8 @@ def load_nodes_incremental(
     다시 쓴다. 문서 행 지문은 이 함수가 시작할 때 `docs` 에서 직접 한 번 읽는다
     (읽기만 하고 쓰지 않는다).
 
-    graph/docs는 명시 파라미터 — OntologyBuilder는 스토어를 내부명(_neo4j/_mongo)으로
-    보관하므로 builder 속성 접근은 불가(vendor 실측, 2026-07-22). `vec`도 같은
+    graph/docs는 명시 파라미터 — OntologyBuilder는 스토어를 비공개 속성(_graph/_docs)으로
+    보관하므로 builder 속성에 기대지 않는다. `vec`도 같은
     이유로 명시 파라미터다(#377) — 호출자는 `builder`를 구성할 때 쓴 것과
     동일한 벡터 스토어 인스턴스를 넘겨야 한다. 기본값 `None`은 벡터 축 없는
     배포에서 이 검사 전체를 안전하게 skip한다(아래 R1 설명).
@@ -4016,9 +4016,9 @@ def load_edges(
         reasons = Counter()
     handled_keys: set[tuple[str, str, str]] = set()
 
-    shared_edges = getattr(builder._neo4j, "shared_file", None) is not None
+    shared_edges = getattr(builder._graph, "shared_file", None) is not None
     started = _start_incarnation(builder, _require_bound_principal(), pack_name)
-    check_data_dir(builder._sql, builder._neo4j, builder._mongo)
+    check_data_dir(builder._sql, builder._graph, builder._docs)
     for row in _iter_input(edges_file):  # shard-aware 논리 스트림
         raw_label = row.get("label") or row.get("relation") or ""
         src_id    = row.get("source_id") or row.get("from_id") or ""

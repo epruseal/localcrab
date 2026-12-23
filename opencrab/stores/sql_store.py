@@ -552,7 +552,7 @@ class SQLStore:
                 # (not just billing), so a bigger value would make ANY
                 # contended statement here block longer. Billing doesn't
                 # need a bigger value anyway: billing_events lives in its
-                # own SQLite file (billing.db, local mode) so it never
+                # own SQLite file (billing.db, sqlite mode) so it never
                 # contends with a long writer transaction on THIS engine's
                 # file in the first place -- see
                 # opencrab.stores.factory.make_billing_sql_store.

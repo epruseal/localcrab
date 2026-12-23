@@ -44,7 +44,7 @@ class ReadEnv(VersionEnv):
         if self.mirror is not None:
             self.mirror.sync()
             return self.mirror.context()
-        return {"neo4j": self.graph, "mongo": self.docs, "chroma": self.vec, "sql": self.sql}
+        return {"graph": self.graph, "docs": self.docs, "vector": self.vec, "sql": self.sql}
 
     def synced(self) -> None:
         """읽기 도중 SQLite에 주입한 쓰기를 PostgreSQL 대역에 따로 커밋한다."""

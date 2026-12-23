@@ -76,7 +76,7 @@ def _mcp(env: Any, batch: Any) -> dict[str, Any]:
     from opencrab.auth import principal_scope
     from opencrab.mcp import tools
 
-    context = {"neo4j": env.graph, "mongo": env.docs, "chroma": env.vec, "sql": env.sql, "hybrid": None}
+    context = {"graph": env.graph, "docs": env.docs, "vector": env.vec, "sql": env.sql, "hybrid": None}
     with mock.patch.object(tools, "_get_context", lambda: context), principal_scope(env.principal):
         out = tools.dispatch_tool("ontology_record_versions", {"batch": batch})
     if "error" in out:

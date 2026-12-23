@@ -49,7 +49,7 @@ def stack(tmp_path, mock_embedding):
         make_vector_store,
     )
 
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
+    settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(tmp_path))
     graph = make_graph_store(settings)
     docs = make_doc_store(settings)
     vector = make_vector_store(settings)
@@ -181,7 +181,7 @@ def test_graph_unavailable_writes_nothing_at_all(stack):
 
     assert receipt["stores"]["graph"] == "unavailable", receipt["stores"]
     assert receipt["stores"]["documents"] == "skipped (graph write failed)", receipt["stores"]
-    assert receipt["stores"]["chromadb"] == "skipped (graph write failed)", receipt["stores"]
+    assert receipt["stores"]["vector"] == "skipped (graph write failed)", receipt["stores"]
     assert stack["docs"].get_source("src-nograph") is None
     assert stack["vector"].get_by_id("src-nograph") is None
 
@@ -202,9 +202,9 @@ def test_mcp_pack_ingest_rejects_before_write_source_when_graph_unavailable(stac
 
     double_graph = _UnavailableGraph()
     ctx = {
-        "neo4j": double_graph,
-        "chroma": stack["vector"],
-        "mongo": stack["docs"],
+        "graph": double_graph,
+        "vector": stack["vector"],
+        "docs": stack["docs"],
         "sql": stack["sql"],
         "builder": OntologyBuilder(double_graph, stack["docs"], stack["sql"], vec=stack["vector"]),
         "rebac": ReBACEngine(double_graph, stack["sql"]),
@@ -370,7 +370,7 @@ def test_an_id_past_the_budget_is_carved_out_but_still_ingests(stack):
         "skipped (id exceeds the node id limit after fork remap)"
     ), receipt["stores"]
     assert receipt["stores"]["documents"].startswith("ok"), receipt["stores"]
-    assert receipt["stores"]["chromadb"].startswith("ok"), receipt["stores"]
+    assert receipt["stores"]["vector"].startswith("ok"), receipt["stores"]
     assert stack["vector"].get_by_id(over) is not None
     assert stack["graph"].get_nodes_by_id(over) == []
 
@@ -491,7 +491,7 @@ def test_12f_a_over_budget_id_graph_unavailable_does_not_trigger_the_carve_out(s
 
     assert receipt["stores"]["graph"] == "unavailable", receipt["stores"]
     assert receipt["stores"]["documents"] == "skipped (graph write failed)", receipt["stores"]
-    assert receipt["stores"]["chromadb"] == "skipped (graph write failed)", receipt["stores"]
+    assert receipt["stores"]["vector"] == "skipped (graph write failed)", receipt["stores"]
     assert stack["docs"].get_source(over) is None
     assert stack["vector"].get_by_id(over) is None
 
@@ -694,7 +694,7 @@ def test_declared_graph_write_exceptions_leave_no_registry_residue(stack, exc):
 
     그래서 `_graph_leg` 의 `node_stores` 병합 루프가 전혀 돌지 않아 doc_nodes/sql
     레지스트리에 아무 키도 생기지 않는다. 이 두 타입까지 두 번째(흡수) except
-    절로 새면 mongo/sql 이 계속 쓰여 잔여가 남는다.
+    절로 새면 docs/sql 이 계속 쓰여 잔여가 남는다.
     """
     receipt = _write(stack, source_id="src-declared-reject",
                      graph=_GraphThatRejectsTheWrite(exc))
@@ -703,7 +703,7 @@ def test_declared_graph_write_exceptions_leave_no_registry_residue(stack, exc):
     assert "docs" not in receipt["stores"], receipt["stores"]
     assert "sql" not in receipt["stores"], receipt["stores"]
     assert receipt["stores"]["documents"] == "skipped (graph write failed)"
-    assert receipt["stores"]["chromadb"] == "skipped (graph write failed)"
+    assert receipt["stores"]["vector"] == "skipped (graph write failed)"
     assert stack["docs"].get_source("src-declared-reject") is None
     assert stack["vector"].get_by_id("src-declared-reject") is None
     assert stack["docs"].get_node_doc("evidence", "src-declared-reject") is None
@@ -713,7 +713,7 @@ def test_declared_graph_write_exceptions_leave_no_registry_residue(stack, exc):
 def test_generic_runtime_error_from_graph_write_leaves_no_doc_or_sql_residue(stack):
     """선언되지 않은 `RuntimeError` 는 `add_node` 의 두 번째(흡수) except 절로 빠진다.
 
-    #495 이전에는 흡수된 뒤에도 mongo/sql 을 계속 써서 고아 doc_nodes 행과
+    #495 이전에는 흡수된 뒤에도 docs/sql 을 계속 써서 고아 doc_nodes 행과
     sql 레지스트리 행이 남았다. 이제 그래프가 이 쓰기를 갖지 않으면(digest
     조회 결과 None) 나머지 다리를 건너뛴다. `_graph_leg` 는 그 `docs`/`sql`
     상태를 영수증에 병합한다.
@@ -725,7 +725,7 @@ def test_generic_runtime_error_from_graph_write_leaves_no_doc_or_sql_residue(sta
     assert receipt["stores"]["docs"] == "skipped (graph write failed)", receipt["stores"]
     assert receipt["stores"]["sql"] == "skipped (graph write failed)", receipt["stores"]
     assert receipt["stores"]["documents"] == "skipped (graph write failed)"
-    assert receipt["stores"]["chromadb"] == "skipped (graph write failed)"
+    assert receipt["stores"]["vector"] == "skipped (graph write failed)"
     assert stack["docs"].get_source("src-generic-reject") is None
     assert stack["vector"].get_by_id("src-generic-reject") is None
     assert stack["docs"].get_node_doc("evidence", "src-generic-reject") is None
@@ -770,7 +770,7 @@ def test_schema_state_distractor_does_not_change_the_unavailable_disposition(sta
 
     assert receipt["stores"]["graph"] == "unavailable", receipt["stores"]
     assert receipt["stores"]["documents"] == "skipped (graph write failed)", receipt["stores"]
-    assert receipt["stores"]["chromadb"] == "skipped (graph write failed)", receipt["stores"]
+    assert receipt["stores"]["vector"] == "skipped (graph write failed)", receipt["stores"]
     assert stack["docs"].get_source("src-schema-distractor") is None
     assert stack["vector"].get_by_id("src-schema-distractor") is None
 
@@ -941,7 +941,7 @@ def test_reclassify_node_conflict_propagates_and_leaves_old_values(stack, monkey
 def test_doc_sources_failure_after_graph_success_reports_partial_receipt(stack, monkeypatch):
     """그래프가 새 텍스트로 갱신된 뒤 doc_sources 쓰기가 실패하면
 
-    영수증은 `graph: ok` + `documents: error: ...` + `chromadb: skipped
+    영수증은 `graph: ok` + `documents: error: ...` + `vector: skipped
     (source record failed)` 를 내야 하고, doc_sources/벡터의 실제 값은 옛
     텍스트에 머물러야 한다 — 그래프만 갱신되고 나머지는 멈춘 상태를
     영수증이 정확히 반영하는지 본다.
@@ -957,7 +957,7 @@ def test_doc_sources_failure_after_graph_success_reports_partial_receipt(stack, 
 
     assert receipt["stores"]["graph"] == "ok", receipt["stores"]
     assert receipt["stores"]["documents"].startswith("error:"), receipt["stores"]
-    assert receipt["stores"]["chromadb"] == "skipped (source record failed)", receipt["stores"]
+    assert receipt["stores"]["vector"] == "skipped (source record failed)", receipt["stores"]
 
     assert _node(stack, "src-11")["text"] == "새 본문"
     assert stack["docs"].get_source("src-11")["text"] == "옛 본문"
@@ -1031,7 +1031,7 @@ def test_12c_over_budget_id_doc_nodes_only_foreign_row_succeeds_via_carve_out(st
         "skipped (id exceeds the node id limit after fork remap)"
     ), receipt["stores"]
     assert receipt["stores"]["documents"].startswith("ok"), receipt["stores"]
-    assert receipt["stores"]["chromadb"].startswith("ok"), receipt["stores"]
+    assert receipt["stores"]["vector"].startswith("ok"), receipt["stores"]
     assert stack["vector"].get_by_id(over) is not None
     assert stack["graph"].get_nodes_by_id(over) == []
 
@@ -1100,7 +1100,7 @@ def rest_env(tmp_path, monkeypatch, mock_embedding):
     settings 를 구성해야 REST/CLI 자신의 `get_settings()` 가 이 값을 본다.
     """
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     from opencrab.config import get_settings
 
     get_settings.cache_clear()
@@ -1162,7 +1162,7 @@ def rest_client(rest_env, rest_module, monkeypatch):
 @pytest.fixture()
 def cli74_env(tmp_path, monkeypatch, mock_embedding):
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     from opencrab.config import get_settings
 
     get_settings.cache_clear()
@@ -1196,9 +1196,9 @@ def mcp_ctx(stack):
     rebac = ReBACEngine(g, s)
     stack["hybrid"]._rebac = rebac
     return {
-        "neo4j": g,
-        "chroma": stack["vector"],
-        "mongo": stack["docs"],
+        "graph": g,
+        "vector": stack["vector"],
+        "docs": stack["docs"],
         "sql": s,
         "builder": stack["builder"],
         "rebac": rebac,
@@ -1261,7 +1261,7 @@ def test_rest_ingest_materialises_graph_node_and_all_store_rows(
     user_id, _secret = rest_principal
     rest_user = Principal(user_id=user_id, is_local=True, disabled=False)
     default_pack = resolve_write_pack(ctx.sql, rest_user, None)
-    list_ctx = {"neo4j": ctx.graph, "mongo": ctx.docs, "sql": ctx.sql}
+    list_ctx = {"graph": ctx.graph, "docs": ctx.docs, "sql": ctx.sql}
     with principal_scope(rest_user), patch("opencrab.mcp.tools._get_context", return_value=list_ctx):
         listing = ontology_list_nodes(pack_id=default_pack)
     assert any(n["node_id"] == "src-rest-1" for n in listing["nodes"]), listing
@@ -1314,7 +1314,7 @@ def test_cli_ingest_materialises_graph_node_and_all_store_rows(cli74_bootstrappe
 
         cli_principal = Principal(user_id=cli74_bootstrapped, is_local=True, disabled=False)
         default_pack = resolve_write_pack(sql, cli_principal, None)
-        list_ctx = {"neo4j": graph, "mongo": docs, "sql": sql}
+        list_ctx = {"graph": graph, "docs": docs, "sql": sql}
         with principal_scope(cli_principal), \
              patch("opencrab.mcp.tools._get_context", return_value=list_ctx):
             listing = ontology_list_nodes(pack_id=default_pack)
@@ -1338,15 +1338,15 @@ def test_mcp_legacy_ingest_materialises_graph_node(mcp_ctx):
         )
 
     assert result["status"] == "ok", result
-    node = mcp_ctx["neo4j"].get_node("TextUnit", "src-mcp-1")
+    node = mcp_ctx["graph"].get_node("TextUnit", "src-mcp-1")
     assert node is not None
     assert node["text"] == "MCP 본문"
     assert node["title"] == "MCP 제목"
 
     # 설계 §9-1: doc_sources·doc_nodes·sql 레지스트리·벡터 네 축 모두 확인한다.
-    assert mcp_ctx["mongo"].get_source("src-mcp-1") is not None
-    assert mcp_ctx["mongo"].get_node_doc("evidence", "src-mcp-1") is not None
-    assert mcp_ctx["chroma"].get_by_id("src-mcp-1") is not None
+    assert mcp_ctx["docs"].get_source("src-mcp-1") is not None
+    assert mcp_ctx["docs"].get_node_doc("evidence", "src-mcp-1") is not None
+    assert mcp_ctx["vector"].get_by_id("src-mcp-1") is not None
     assert _sql_registry_has({"sql": mcp_ctx["sql"]}, "src-mcp-1")
 
     # 설계 §9-1(b): `ontology_list_nodes(pack_id=...)` 축에서도 보여야 한다.
@@ -1380,7 +1380,7 @@ def test_rest_ingest_reports_failure_receipt_when_graph_write_is_rejected(
     assert body["stores"]["graph"].startswith("unavailable ("), body["stores"]
     assert "down for maintenance" not in resp.text
     assert body["stores"]["documents"] == "skipped (graph write failed)", body["stores"]
-    assert body["stores"]["chromadb"] == "skipped (graph write failed)", body["stores"]
+    assert body["stores"]["vector"] == "skipped (graph write failed)", body["stores"]
     # 설계 §9-2/§9-4: 리셉트만이 아니라 doc_sources·벡터에 실제로 아무것도
     # 없는지도 확인한다.
     assert ctx.docs.get_source("src-rest-fail") is None
@@ -1434,9 +1434,9 @@ def test_mcp_legacy_ingest_reports_partial_when_graph_write_is_rejected(stack):
 
     double_graph = _GraphThatRejectsTheWrite(GraphWriteUnavailable("down for maintenance"))
     ctx = {
-        "neo4j": double_graph,
-        "chroma": stack["vector"],
-        "mongo": stack["docs"],
+        "graph": double_graph,
+        "vector": stack["vector"],
+        "docs": stack["docs"],
         "sql": stack["sql"],
         "builder": OntologyBuilder(double_graph, stack["docs"], stack["sql"], vec=stack["vector"]),
         "rebac": ReBACEngine(double_graph, stack["sql"]),
@@ -1482,9 +1482,9 @@ def _mcp_ctx_with_billing_spy(stack):
     billing = MagicMock()
     billing.on_ingest.return_value = {"ok": True}
     return {
-        "neo4j": g,
-        "chroma": stack["vector"],
-        "mongo": stack["docs"],
+        "graph": g,
+        "vector": stack["vector"],
+        "docs": stack["docs"],
         "sql": s,
         "builder": stack["builder"],
         "rebac": rebac,
@@ -1531,11 +1531,11 @@ def test_14b_graph_ok_documents_error_does_not_bill(stack, monkeypatch):
     # 깔게 된다.
     assert result["stores"]["graph"] == "ok", result["stores"]
     assert result["stores"]["documents"].startswith("error:"), result["stores"]
-    assert result["stores"]["chromadb"] == "skipped (source record failed)", result["stores"]
+    assert result["stores"]["vector"] == "skipped (source record failed)", result["stores"]
     billing.on_ingest.assert_not_called()
 
 
-def test_14c_long_id_carve_out_but_documents_and_chromadb_succeed_bills(stack):
+def test_14c_long_id_carve_out_but_documents_and_vector_succeed_bills(stack):
     """(c) 예산 초과 id 는 카브아웃으로 그래프 노드가 없어도
 
     doc_sources/벡터가 둘 다 성공하므로 `legacy_text_landed` 가 참 — 청구돼야
@@ -1554,7 +1554,7 @@ def test_14c_long_id_carve_out_but_documents_and_chromadb_succeed_bills(stack):
         "skipped (id exceeds the node id limit after fork remap)"
     ), result["stores"]
     assert result["stores"]["documents"].startswith("ok"), result["stores"]
-    assert result["stores"]["chromadb"].startswith("ok"), result["stores"]
+    assert result["stores"]["vector"].startswith("ok"), result["stores"]
     billing.on_ingest.assert_called_once()
 
 
@@ -1562,7 +1562,7 @@ def test_14d_residue_only_ok_under_docs_sql_keys_does_not_bill(stack):
     """(d) 그래프가 흡수형 `RuntimeError` 로 실패하면 청구하지 않는다.
 
     #495 이전에는 doc_nodes/sql 레지스트리에 잔여(`docs`/`sql` 키의 "ok")가
-    남았다. 지금은 그 다리를 건너뛴다. 어느 쪽이든 `documents`/`chromadb`
+    남았다. 지금은 그 다리를 건너뛴다. 어느 쪽이든 `documents`/`vector`
     키가 성공이 아니므로 `legacy_text_landed` 는 참이 되면 안 된다.
     """
     from unittest.mock import MagicMock
@@ -1575,9 +1575,9 @@ def test_14d_residue_only_ok_under_docs_sql_keys_does_not_bill(stack):
     billing = MagicMock()
     billing.on_ingest.return_value = {"ok": True}
     ctx = {
-        "neo4j": double_graph,
-        "chroma": stack["vector"],
-        "mongo": stack["docs"],
+        "graph": double_graph,
+        "vector": stack["vector"],
+        "docs": stack["docs"],
         "sql": stack["sql"],
         "builder": OntologyBuilder(double_graph, stack["docs"], stack["sql"], vec=stack["vector"]),
         "rebac": ReBACEngine(double_graph, stack["sql"]),
@@ -1594,7 +1594,7 @@ def test_14d_residue_only_ok_under_docs_sql_keys_does_not_bill(stack):
     assert result["stores"].get("docs") == "skipped (graph write failed)", result["stores"]
     assert result["stores"].get("sql") == "skipped (graph write failed)", result["stores"]
     assert result["stores"]["documents"] == "skipped (graph write failed)", result["stores"]
-    assert result["stores"]["chromadb"] == "skipped (graph write failed)", result["stores"]
+    assert result["stores"]["vector"] == "skipped (graph write failed)", result["stores"]
     billing.on_ingest.assert_not_called()
 
 
@@ -1623,7 +1623,7 @@ def test_16_added_nodes_and_evidence_node_match_actual_writes_including_carve_ou
 
 
 def test_16b_a_single_store_error_zeroes_added_nodes_and_marks_partial(stack, monkeypatch):
-    """`graph: ok` 인데 `documents`/`sql`/`documents`/`chromadb` 중 하나라도
+    """`graph: ok` 인데 `documents`/`sql`/`documents`/`vector` 중 하나라도
 
     error 면 `added_nodes==0`, `evidence_node is None`, `status=="partial"` 이어야
     한다 — 그래프만 보고 added_nodes 를 올리면 부분 실패가 성공으로 보고된다.
@@ -1663,9 +1663,9 @@ def mcp_ctx_from(stack):
     rebac = ReBACEngine(g, s)
     stack["hybrid"]._rebac = rebac
     return {
-        "neo4j": g,
-        "chroma": stack["vector"],
-        "mongo": stack["docs"],
+        "graph": g,
+        "vector": stack["vector"],
+        "docs": stack["docs"],
         "sql": s,
         "builder": stack["builder"],
         "rebac": rebac,
@@ -2123,16 +2123,16 @@ def test_468_derivation_gate_admits_only_a_readable_same_pack_evidence_source(
 ):
     from opencrab.mcp.tools.pack import _derivable_source
 
-    ctx = {"neo4j": _FakeGraph(rows=rows, error=error)}
+    ctx = {"graph": _FakeGraph(rows=rows, error=error)}
     assert _derivable_source(ctx, "x", "pack-a") is expected
 
 
 def test_480_derivation_gate_without_a_read_method_cannot_tell():
     from opencrab.mcp.tools.pack import _derivable_source
 
-    assert _derivable_source({"neo4j": object()}, "x", "pack-a") is None
+    assert _derivable_source({"graph": object()}, "x", "pack-a") is None
     assert _derivable_source({}, "x", "pack-a") is None
-    assert _derivable_source({"neo4j": object()}, "x", "") is False
+    assert _derivable_source({"graph": object()}, "x", "") is False
 
 
 def test_468_derived_id_stays_inside_the_node_id_column_after_two_forks():

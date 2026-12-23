@@ -148,7 +148,7 @@ def env(tmp_path, monkeypatch):
     sql = SQLStore(f"sqlite:///{tmp_path}/opencrab.db")
     user_id, secret = bootstrap_local_user(sql)
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     get_settings.cache_clear()
     monkeypatch.setattr(tools_mod, "_context", {"stub": object()})
 
@@ -671,7 +671,7 @@ def cold_real(tmp_path, monkeypatch):
     sql = SQLStore(f"sqlite:///{tmp_path}/opencrab.db")
     user_id, secret = bootstrap_local_user(sql)
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.setenv("WRITE_LOCK_TIMEOUT", "1")
     get_settings.cache_clear()
     monkeypatch.setattr(tools_mod, "_context", {})
@@ -853,15 +853,15 @@ def real_env(tmp_path, monkeypatch):
     sql = SQLStore(f"sqlite:///{tmp_path}/opencrab.db")
     user_id, secret = bootstrap_local_user(sql)
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
-    monkeypatch.setenv("OPENCRAB_STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
+    monkeypatch.setenv("OPENCRAB_STORAGE_MODE", "sqlite")
     get_settings.cache_clear()
     ef = _HookEF()
     monkeypatch.setattr(factory, "_make_kure_embedding_function", lambda settings: ef)
     monkeypatch.setattr(tools_mod, "_context", {})
     yield _Env(_State(), secret, user_id, []), ef
     ctx = tools_mod._context
-    for key in ("neo4j", "chroma", "mongo", "sql", "billing"):
+    for key in ("graph", "vector", "docs", "sql", "billing"):
         close = getattr(ctx.get(key), "close", None)
         if callable(close):
             with contextlib.suppress(Exception):

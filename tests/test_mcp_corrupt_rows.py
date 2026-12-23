@@ -60,7 +60,7 @@ def _corrupt_edge(graph, from_id):
 
 def _call(fn, graph, sql, **kw):
     with patch("opencrab.mcp.tools._get_context") as ctx:
-        ctx.return_value = {"neo4j": graph, "sql": sql}
+        ctx.return_value = {"graph": graph, "sql": sql}
         return fn(**kw)
 
 

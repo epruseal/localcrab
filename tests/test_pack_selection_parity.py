@@ -28,7 +28,7 @@ from opencrab.services.pack_selection import AUTO_PACK_FAILED, resolve_packs  # 
 def world(tmp_path, monkeypatch):
     from opencrab.stores import factory
 
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("OPENCRAB_BM25_DEBOUNCE", "0")
     monkeypatch.delenv("OPENCRAB_AUTO_PACK_MIN_SCORE", raising=False)
@@ -72,7 +72,7 @@ def _pack(world, pack_id: str, *, title=None, description=None, anchor: dict[str
 def _listed(world, query: str, graph=None) -> list[tuple[str, float, list[str]]]:
     from opencrab.mcp import tools
 
-    ctx = {"neo4j": graph or world.graph, "sql": world.sql}
+    ctx = {"graph": graph or world.graph, "sql": world.sql}
     with principal_scope(world.principal), patch.object(tools, "_get_context", return_value=ctx):
         out = tools.content_pack_list(query=query)
     return [(p["pack_id"], p["score"], p["matched"]) for p in out["packs"]]
@@ -233,7 +233,7 @@ def test_list_search_survives_an_anchor_read_failure(world):
 
     _pack(world, "p-one", anchor={"title": "Harbor pilot handbook"})
     _pack(world, "p-row", title="Harbor tables", anchor={"title": "unused"})
-    ctx = {"neo4j": _SpyGraph(world.graph, fail=True), "sql": world.sql}
+    ctx = {"graph": _SpyGraph(world.graph, fail=True), "sql": world.sql}
     with principal_scope(world.principal), patch.object(tools, "_get_context", return_value=ctx):
         out = tools.content_pack_list(query="harbor")
     assert out["node_count_known"] is True
@@ -258,7 +258,7 @@ def test_title_from_other_nodes_is_shown_but_not_scored(world):
     _pack(world, "p-one")
     world.graph.upsert_node("Document", "n1", {"pack_id": "p-one", "source_package_title": "Harbor pilot handbook"},
                             space_id="resource")
-    ctx = {"neo4j": world.graph, "sql": world.sql}
+    ctx = {"graph": world.graph, "sql": world.sql}
     with principal_scope(world.principal), patch.object(tools, "_get_context", return_value=ctx):
         shown = {p["pack_id"]: p["title"] for p in tools.content_pack_list()["packs"]}
     assert shown["p-one"] == "Harbor pilot handbook"
@@ -352,7 +352,7 @@ def test_query_without_a_graph_in_the_context_still_answers(world):
     _pack(world, "p-one", title="Tide office tables")
     ctx = tools._assemble_context(world.graph, world.vec, world.docs, world.sql, world.sql)
     ctx["hybrid"] = MagicMock(query=MagicMock(return_value=SimpleNamespace(results=[], warnings=[])))
-    del ctx["neo4j"]
+    del ctx["graph"]
     with principal_scope(world.principal), patch.object(tools, "_get_context", return_value=ctx):
         out = tools.ontology_query(question="tide office tables", auto_pack=True)
     assert [p["pack_id"] for p in out["selected_packs"]] == ["p-one"]

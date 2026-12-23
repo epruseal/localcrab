@@ -18,7 +18,7 @@ from tests._vector_sink_scan import REPO, call_sites, classify_sql, fingerprint
 ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/mcp/http_app.py', 'mcp_delete', 'vector_method'): ('128a110318afe9aa', 'untouched: FastAPI route decorator, not a vector store'),
     ('opencrab/ontology/builder.py', '_write_node_legs', 'vector_method'): ('f16aef13ed0b2057', 'checked: calls a vector store method that runs _require_version_free'),
-    ('opencrab/ontology/query.py', 'ingest', 'vector_method'): ('121f452756306b78', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/ontology/query.py', 'ingest', 'vector_method'): ('733b8d3b20ca66e2', 'checked: calls a vector store method that runs _require_version_free'),
     ('opencrab/pack/audit.py', '__init__', 'vector_sql'): ('9d06d29c5d3d6ee7', 'untouched: 읽기 전용(mode=ro) 연결의 SELECT, PRAGMA와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
     ('opencrab/pack/audit.py', '_data_versions', 'vector_sql'): ('8415d69bd6c6d1c0', 'untouched: 읽기 전용(mode=ro) 연결의 SELECT, PRAGMA와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
     ('opencrab/pack/audit.py', '_reading', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: 읽기 전용(mode=ro) 연결의 SELECT, PRAGMA와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
@@ -365,7 +365,7 @@ MUTATIONS = {
     "context_mapping_alias_dynamic_update": (
         {"opencrab/ontology/ctx_touch.py": (
             "def touch(ctx, table, blob, node_id):\n"
-            "    c = ctx['chroma']._conn\n"
+            "    c = ctx['vector']._conn\n"
             "    c.execute(f'UPDATE {table} SET embedding = ? WHERE node_id = ?', (blob, node_id))\n")},
         ("opencrab/ontology/ctx_touch.py", "touch", "vector_handle_sql")),
     # 새 모듈이 설정의 벡터 표 이름으로 f-string DELETE를 만든다.

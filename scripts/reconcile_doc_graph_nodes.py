@@ -108,6 +108,7 @@ from opencrab.common.graph_identity import (
     prepare_node,
     thaw_json,
 )
+from opencrab.config import canonical_storage_mode
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -617,9 +618,9 @@ def format_report(report: DiagnosisReport, heal_results: list[HealResult] | None
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--local-data-dir", default=None, metavar="D", help="local 모드 데이터 디렉터리")
+    p.add_argument("--local-data-dir", default=None, metavar="D", help="sqlite 모드 데이터 디렉터리")
     p.add_argument("--pg-url", default=None, metavar="URL", help="pg 모드 접속 문자열")
-    p.add_argument("--storage-mode", choices=["local", "pg"], default=None, help="기본값: --pg-url 유무로 판단")
+    p.add_argument("--storage-mode", type=canonical_storage_mode, choices=["sqlite", "pg"], default=None, help="기본값: --pg-url 유무로 판단")
     p.add_argument("--apply", action="store_true", help="진단만 하지 않고 실제로 치유한다")
     p.add_argument("--promote-doc-only", action="store_true", help="문서 전용 노드를 그래프로 승격한다")
     p.add_argument("--backup-to", default=None, metavar="DEST", help="--apply 전 backup_data_dir() 백업 대상 경로")
@@ -632,7 +633,7 @@ def _build_stores(args: argparse.Namespace) -> tuple[Any, Any, str, str]:
     from opencrab.config import Settings
     from opencrab.stores.factory import make_doc_store, make_graph_store
 
-    storage_mode = args.storage_mode or ("pg" if args.pg_url else "local")
+    storage_mode = args.storage_mode or ("pg" if args.pg_url else "sqlite")
     kwargs: dict[str, Any] = {"STORAGE_MODE": storage_mode}
     if args.local_data_dir:
         kwargs["LOCAL_DATA_DIR"] = args.local_data_dir

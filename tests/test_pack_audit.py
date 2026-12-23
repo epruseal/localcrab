@@ -62,7 +62,7 @@ class World:
             self.root = tmp_path / "five"
             self.root.mkdir()
             _point_at(monkeypatch, self.root)
-            self.settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(self.root),
+            self.settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(self.root),
                                      EMBEDDING_BACKEND="openai", EMBED_DIM=_DIM)
             self.open()
             self.user_id = create_user(self.stores[3], "owner", is_local=True)
@@ -78,7 +78,7 @@ class World:
                                                     for name in ("graph", "doc", "vector", "sql"))
         billing = MagicMock()
         billing.on_ingest.return_value = {"ok": True}
-        self.ctx = {"neo4j": graph, "mongo": docs, "chroma": vec, "sql": sql, "billing": billing,
+        self.ctx = {"graph": graph, "docs": docs, "vector": vec, "sql": sql, "billing": billing,
                     "builder": OntologyBuilder(graph, docs, sql, vec=vec),
                     "hybrid": HybridQuery(vec, graph, doc_store=docs)}
         return self
@@ -152,9 +152,9 @@ def _write_source(world: World, pack: str, source_id: str) -> None:
 
     ctx = world.ctx
     with principal_scope(world.principal):
-        receipt = write_source(ctx["sql"], ctx["hybrid"], ctx["mongo"], ctx["chroma"], graph=ctx["neo4j"],
+        receipt = write_source(ctx["sql"], ctx["hybrid"], ctx["docs"], ctx["vector"], graph=ctx["graph"],
                                text=f"{source_id[:20]} {SECRET}", source_id=source_id, pack_id=pack)
-    assert all(str(receipt["stores"][leg]).startswith("ok") for leg in ("documents", "chromadb")), receipt
+    assert all(str(receipt["stores"][leg]).startswith("ok") for leg in ("documents", "vector")), receipt
 
 
 def _title_anchor(world: World, pack: str) -> None:

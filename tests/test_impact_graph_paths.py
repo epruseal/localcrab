@@ -124,7 +124,7 @@ class TestAnalyseNormal:
         ]
         graph = FakeGraphStore(available=True, node=node, neighbors=neighbors)
         sql = FakeSQLStore(available=True)
-        engine = ImpactEngine(neo4j=graph, sql=sql)
+        engine = ImpactEngine(graph=graph, sql=sql)
 
         result = engine.analyse("pol-1", change_type="update", depth=2, pack_ids=PACK_IDS)
 
@@ -162,7 +162,7 @@ class TestAnalyseNormal:
             },
         )
         sql = FakeSQLStore(available=True)
-        engine = ImpactEngine(neo4j=graph, sql=sql)
+        engine = ImpactEngine(graph=graph, sql=sql)
 
         result = engine.lever_simulate("lev-1", direction="raises", magnitude=0.5, pack_ids=PACK_IDS)
 
@@ -183,7 +183,7 @@ class TestAnalyseAndSimulateErrors:
     def test_analyse_degrades_when_save_impact_raises(self):
         graph = FakeGraphStore(available=False)
         sql = FakeSQLStore(available=True, raise_on_save_impact=True)
-        engine = ImpactEngine(neo4j=graph, sql=sql)
+        engine = ImpactEngine(graph=graph, sql=sql)
 
         result = engine.analyse("n-1", change_type="update", pack_ids=PACK_IDS)
 
@@ -193,7 +193,7 @@ class TestAnalyseAndSimulateErrors:
     def test_lever_simulate_degrades_when_save_simulation_raises(self):
         graph = FakeGraphStore(available=False)
         sql = FakeSQLStore(available=True, raise_on_save_simulation=True)
-        engine = ImpactEngine(neo4j=graph, sql=sql)
+        engine = ImpactEngine(graph=graph, sql=sql)
 
         result = engine.lever_simulate("lev-1", direction="lowers", magnitude=0.3, pack_ids=PACK_IDS)
 
@@ -208,7 +208,7 @@ class TestAnalyseAndSimulateErrors:
         graph = FakeGraphStore(available=True)
         graph._raise_on_get_node = True
         sql = FakeSQLStore(available=False)
-        engine = ImpactEngine(neo4j=graph, sql=sql)
+        engine = ImpactEngine(graph=graph, sql=sql)
 
         result = engine.analyse("n-1", pack_ids=PACK_IDS)
 
@@ -219,7 +219,7 @@ class TestAnalyseAndSimulateErrors:
         graph = FakeGraphStore(available=True, node={"id": "n-1", "node_type": "Lever"})
         graph._raise_on_find_neighbors = True
         sql = FakeSQLStore(available=False)
-        engine = ImpactEngine(neo4j=graph, sql=sql)
+        engine = ImpactEngine(graph=graph, sql=sql)
 
         result = engine.analyse("n-1", pack_ids=PACK_IDS)
 
@@ -234,7 +234,7 @@ class TestAnalyseAndSimulateErrors:
         graph = FakeGraphStore(available=True, node={"id": "lev-1", "node_type": "Lever"})
         graph._raise_on_find_by_relations = True
         sql = FakeSQLStore(available=False)
-        engine = ImpactEngine(neo4j=graph, sql=sql)
+        engine = ImpactEngine(graph=graph, sql=sql)
 
         result = engine.lever_simulate("lev-1", direction="raises", magnitude=0.5, pack_ids=PACK_IDS)
 
@@ -251,7 +251,7 @@ class TestAnalyseAndSimulateEdges:
     def test_analyse_node_not_found_and_zero_neighbors(self):
         graph = FakeGraphStore(available=True, node=None, neighbors=[])
         sql = FakeSQLStore(available=False)
-        engine = ImpactEngine(neo4j=graph, sql=sql)
+        engine = ImpactEngine(graph=graph, sql=sql)
 
         # unmapped change_type exercises the ["I1", "I2"] default (line ~144)
         result = engine.analyse("missing-node", change_type="unmapped_change", pack_ids=PACK_IDS)
@@ -269,7 +269,7 @@ class TestAnalyseAndSimulateEdges:
             available=True, node={"id": "lev-1", "node_type": "Lever"}, relations={}
         )
         sql = FakeSQLStore(available=True)
-        engine = ImpactEngine(neo4j=graph, sql=sql)
+        engine = ImpactEngine(graph=graph, sql=sql)
 
         result = engine.lever_simulate("lev-1", direction="optimizes", magnitude=0.2, pack_ids=PACK_IDS)
 

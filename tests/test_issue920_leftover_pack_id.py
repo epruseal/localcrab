@@ -72,7 +72,7 @@ def call(env, tool: str, principal: Principal | None = None, **args: Any) -> dic
     billing = MagicMock()
     billing.on_ingest.return_value = {"ok": True}
     context = {
-        "neo4j": env.graph, "mongo": env.docs, "chroma": env.vec, "sql": env.sql,
+        "graph": env.graph, "docs": env.docs, "vector": env.vec, "sql": env.sql,
         "hybrid": HybridQuery(env.vec, env.graph, doc_store=env.docs), "billing": billing,
         "rebac": MagicMock(), "impact": MagicMock(),
         "builder": OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec),

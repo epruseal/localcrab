@@ -41,7 +41,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     for name in ("OPENCRAB_API_KEY", "LOCALCRAB_MCP_TOKEN", "LOCALCRAB_MCP_TOKEN_FILE"):
         monkeypatch.delenv(name, raising=False)
     from opencrab.config import get_settings
@@ -184,7 +184,7 @@ def _run_module(env_dir, extra_env=None):
     In-process calls cannot demonstrate that the standalone entry point is
     gated -- that gap is why this is here.
     """
-    e = {**os.environ, "LOCAL_DATA_DIR": str(env_dir), "STORAGE_MODE": "local",
+    e = {**os.environ, "LOCAL_DATA_DIR": str(env_dir), "STORAGE_MODE": "sqlite",
          "PYTHONDONTWRITEBYTECODE": "1"}
     for name in ("OPENCRAB_API_KEY", "LOCALCRAB_MCP_TOKEN", "LOCALCRAB_MCP_TOKEN_FILE"):
         e.pop(name, None)
@@ -207,7 +207,7 @@ def _run_serve_stdio(env_dir, extra_env=None):
     """Run ``opencrab serve --transport stdio`` as a real console-script
     subprocess, mirroring ``_run_module`` for the sibling stdio entry point.
     """
-    e = {**os.environ, "LOCAL_DATA_DIR": str(env_dir), "STORAGE_MODE": "local",
+    e = {**os.environ, "LOCAL_DATA_DIR": str(env_dir), "STORAGE_MODE": "sqlite",
          "PYTHONDONTWRITEBYTECODE": "1"}
     for name in ("OPENCRAB_API_KEY", "LOCALCRAB_MCP_TOKEN", "LOCALCRAB_MCP_TOKEN_FILE"):
         e.pop(name, None)
@@ -595,8 +595,7 @@ class TestReservedIdentityKeysInPayloads:
     travelled inside `properties` / `metadata`. `stamp_properties` uses
     setdefault, so a caller-supplied tenant_id or created_by survived to the
     store, and `ontology_add_edge` does not stamp at all so anything passed
-    through. The Mongo store additionally mirrors properties.owner_id to a
-    top-level column that REST reads as ownership.
+    through.
 
     The check walks the whole argument structure rather than guarding the call
     sites. There are six of them today and every hand-written list of "places
@@ -771,7 +770,7 @@ class TestBootstrapStorageModeGate:
         get_settings.cache_clear()
         from opencrab.auth import maybe_bootstrap_on_empty
 
-        with pytest.raises(RuntimeError, match=r"requires STORAGE_MODE=local"):
+        with pytest.raises(RuntimeError, match=r"requires STORAGE_MODE=sqlite"):
             maybe_bootstrap_on_empty()
         assert sorted(os.listdir(env)) == []
 
@@ -787,7 +786,7 @@ class TestBootstrapDataDirGate:
         """AC3 (G3, unspecified source): the built-in default derivation must
         never be treated as an explicit opt-in target."""
         monkeypatch.setenv("OPENCRAB_BOOTSTRAP_ON_EMPTY", "1")
-        monkeypatch.setenv("STORAGE_MODE", "local")
+        monkeypatch.setenv("STORAGE_MODE", "sqlite")
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.delenv("LOCAL_DATA_DIR", raising=False)
         from opencrab.config import get_settings
@@ -860,7 +859,7 @@ class TestBootstrapDataDirGate:
         real_dir.mkdir()
         truncated = tmp_path / "a"
         monkeypatch.setenv("OPENCRAB_BOOTSTRAP_ON_EMPTY", "1")
-        monkeypatch.setenv("STORAGE_MODE", "local")
+        monkeypatch.setenv("STORAGE_MODE", "sqlite")
         monkeypatch.setenv("LOCAL_DATA_DIR", str(real_dir))
         from opencrab.config import get_settings
 
@@ -882,7 +881,7 @@ class TestBootstrapDirectoryMustExist:
         """AC3 (G4)."""
         missing = tmp_path / "does-not-exist"
         monkeypatch.setenv("OPENCRAB_BOOTSTRAP_ON_EMPTY", "1")
-        monkeypatch.setenv("STORAGE_MODE", "local")
+        monkeypatch.setenv("STORAGE_MODE", "sqlite")
         monkeypatch.setenv("LOCAL_DATA_DIR", str(missing))
         from opencrab.config import get_settings
 
@@ -1615,7 +1614,7 @@ class TestConcurrentSubprocessBootstrap:
 
     def test_two_children_converge_to_one_user(self, env):
         """AC6."""
-        e = {**os.environ, "LOCAL_DATA_DIR": str(env), "STORAGE_MODE": "local",
+        e = {**os.environ, "LOCAL_DATA_DIR": str(env), "STORAGE_MODE": "sqlite",
              "PYTHONDONTWRITEBYTECODE": "1", "OPENCRAB_BOOTSTRAP_ON_EMPTY": "1"}
         for name in ("OPENCRAB_API_KEY", "LOCALCRAB_MCP_TOKEN", "LOCALCRAB_MCP_TOKEN_FILE"):
             e.pop(name, None)

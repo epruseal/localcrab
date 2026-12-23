@@ -45,7 +45,7 @@ dependencies = [
 ]
 
 # Runtime SQLite version note:
-#   Local mode requires SQLite >= 3.24.0 (2018-06-04) AND a build with the
+#   STORAGE_MODE=sqlite requires SQLite >= 3.24.0 (2018-06-04) AND a build with the
 #   JSON functions enabled.
 #     - 3.24.0 is the version floor: SQLite's UPSERT clause
 #       ("INSERT ... ON CONFLICT (...) DO UPDATE SET" and "... DO NOTHING").

@@ -1038,7 +1038,7 @@ def main(argv: list[str] | None = None) -> int:
     input_root = Path(args.pack_input_root).expanduser().resolve()
     from opencrab.config import Settings
 
-    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(data_dir))
+    settings = Settings(STORAGE_MODE="sqlite", LOCAL_DATA_DIR=str(data_dir))
     vector_table = settings.vector_collection
     try:
         if args.check_guard:

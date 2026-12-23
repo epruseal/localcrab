@@ -88,7 +88,7 @@ class Rest:
             "graph": self.graph.get_node("TextUnit", source_id),
             "docs": self.docs.get_node_doc("evidence", source_id),
             "documents": self.docs.get_source(source_id),
-            "chromadb": self.vec.get_by_id(source_id),
+            "vector": self.vec.get_by_id(source_id),
         }
         return {name for name, row in found.items() if row is not None}
 
@@ -143,7 +143,7 @@ def _rest(monkeypatch, tmp_path, *, single):
         **({"shared": shared} if single else {}),
     )
     hybrid = HybridQuery(vec, env.graph, doc_store=env.docs)
-    env.ctx.update(chroma=vec, hybrid=hybrid)
+    env.ctx.update(vector=vec, hybrid=hybrid)
     ctx = SimpleNamespace(graph=env.graph, docs=env.docs, sql=env.ctx["sql"], vector=vec, hybrid=hybrid)
     principal = Principal(user_id="test-user", is_local=True, disabled=False)
     auth = api.AuthContext(user_id="test-user", tier="api", principal=principal)
@@ -199,9 +199,9 @@ def test_a_saved_source_is_a_metered_200(either):
     assert response.status_code == 200, response.text
     assert set(response.json()) == {"source_id", "stores", "vector_id", "tier", "usage"}
     stores = response.json()["stores"]
-    assert set(stores) == {"graph", "docs", "sql", "audit", "documents", "chromadb"}
+    assert set(stores) == {"graph", "docs", "sql", "audit", "documents", "vector"}
     assert all(status.startswith("ok") for key, status in stores.items() if key != "audit")
-    assert either.where() == {"graph", "docs", "documents", "chromadb"}
+    assert either.where() == {"graph", "docs", "documents", "vector"}
     assert either.events() == ["/api/ingest"]
     assert len(either.events("ingest")) == 1
 
@@ -211,7 +211,7 @@ def test_an_id_too_long_for_a_graph_node_is_a_metered_200(either):
     response = either.ingest(source_id=source_id)
     assert response.status_code == 200, response.text
     assert response.json()["stores"]["graph"].startswith("skipped (id exceeds")
-    assert either.where(source_id) == {"documents", "chromadb"}
+    assert either.where(source_id) == {"documents", "vector"}
     assert either.events() == ["/api/ingest"]
 
 
@@ -219,7 +219,7 @@ def test_only_the_vector_fails_in_separate_files(five, monkeypatch):
     monkeypatch.setattr(five.vec, "upsert_texts", _raise)
     response = five.ingest()
     assert response.status_code == 200, response.text
-    assert response.json()["stores"]["chromadb"] == "error: RuntimeError"
+    assert response.json()["stores"]["vector"] == "error: RuntimeError"
     assert five.where() == {"graph", "docs", "documents"}
     assert five.events() == ["/api/ingest"]
 
@@ -240,7 +240,7 @@ def test_the_vector_store_has_the_text_when_there_is_no_document_store(five, mon
     response = five.ingest()
     assert response.status_code == 200, response.text
     assert response.json()["stores"]["documents"] == "unavailable"
-    assert five.where() >= {"chromadb"}
+    assert five.where() >= {"vector"}
     assert five.events() == ["/api/ingest"]
 
 
@@ -252,7 +252,7 @@ def test_the_vector_store_has_the_text_when_there_is_no_document_store(five, mon
 def test_a_failed_embedding_that_rolls_back_is_a_500(single, monkeypatch):
     monkeypatch.setattr(single.vec, "_ef", _raise)
     stores = _assert_refused(single, single.ingest(), 500, SOURCE_NOT_CONFIRMED)
-    assert stores["documents"] == ROLLED_BACK and stores["chromadb"] == "error: RuntimeError"
+    assert stores["documents"] == ROLLED_BACK and stores["vector"] == "error: RuntimeError"
     assert single.where() == set()
     _assert_no_record(single)
 
@@ -284,7 +284,7 @@ def test_a_graph_that_refuses_all_writes_is_a_503(either, monkeypatch, error):
     ("docs", "upsert_node_doc", "docs"),
     ("sql", "register_node", "sql"),
     ("docs", "upsert_source", "documents"),
-    ("vec", "upsert_precomputed", "chromadb"),
+    ("vec", "upsert_precomputed", "vector"),
 ])
 def test_a_failed_store_that_rolls_back_the_source_is_a_500(single, monkeypatch, store, method, leg):
     monkeypatch.setattr(getattr(single, store), method, _raise)
@@ -306,7 +306,7 @@ def test_a_graph_node_without_the_text_is_a_500(five, monkeypatch):
 
     # The same request completes the source.
     assert five.ingest().status_code == 200
-    assert five.where() == {"graph", "docs", "documents", "chromadb"}
+    assert five.where() == {"graph", "docs", "documents", "vector"}
 
 
 @pytest.mark.parametrize(("vector_fails", "code"), [(False, 503), (True, 500)])
@@ -315,7 +315,7 @@ def test_no_document_store_and_no_vector(five, monkeypatch, vector_fails, code):
     if vector_fails:
         monkeypatch.setattr(five.vec, "upsert_texts", _raise)
     else:
-        monkeypatch.setattr(five.hybrid, "_chroma", MagicMock(available=False))
+        monkeypatch.setattr(five.hybrid, "_vector", MagicMock(available=False))
     stores = _assert_refused(five, five.ingest(), code, SOURCE_NOT_CONFIRMED)
     assert stores["documents"] == "unavailable"
     _assert_no_record(five)
@@ -334,7 +334,7 @@ def test_an_embedding_without_one_vector_for_each_text_is_not_a_saved_vector(fiv
     monkeypatch.setattr(five.vec, "_ef", lambda _texts: vectors)
     source_id = "s" * (SOURCE_NODE_ID_BUDGET + 1)
     stores = _assert_refused(five, five.ingest(source_id=source_id), 500, SOURCE_NOT_CONFIRMED)
-    assert stores["chromadb"] == "error: RuntimeError"
+    assert stores["vector"] == "error: RuntimeError"
     assert five.where(source_id) == set()
     _assert_no_record(five)
 
@@ -342,7 +342,7 @@ def test_an_embedding_without_one_vector_for_each_text_is_not_a_saved_vector(fiv
 @pytest.mark.parametrize("stores", [
     {}, None, {"documents": None}, {"documents": "okay"}, {"graph": "ok"},
     # The vector counts only when there is no document store.
-    {"documents": "error: RuntimeError", "chromadb": "ok"}, {"chromadb": "ok"},
+    {"documents": "error: RuntimeError", "vector": "ok"}, {"vector": "ok"},
 ])
 def test_an_unknown_receipt_is_a_500(either, monkeypatch, stores):
     monkeypatch.setattr(source_writer, "write_source",

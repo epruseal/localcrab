@@ -89,7 +89,7 @@ def _reads(world: World, pack: str) -> dict[str, Any]:
         nodes = json.dumps(tools.ontology_list_nodes(limit=200), default=str)
     return {"listed": pack in listed, "query": f'"{pack}-' in found, "node": node["found"],
             "nodes": f'"{pack}-' in nodes,
-            "source": world.ctx["mongo"].get_source(f"{pack}-src") is not None}
+            "source": world.ctx["docs"].get_source(f"{pack}-src") is not None}
 
 
 ALL, NONE = (dict.fromkeys(("listed", "query", "node", "nodes", "source"), value) for value in (True, False))
@@ -147,7 +147,7 @@ def test_plan_reads_only_and_apply_deletes_that_pack(world):
 
 def test_deletion_by_the_real_command_is_seen_by_an_open_service(world):
     """다른 프로세스가 명령으로 지운 팩은 이미 열려 있고 색인을 데운 저장소의 읽기에서도 사라진다."""
-    env = {**os.environ, "STORAGE_MODE": "local", "LOCAL_DATA_DIR": str(world.root), "EMBED_DIM": str(_DIM),
+    env = {**os.environ, "STORAGE_MODE": "sqlite", "LOCAL_DATA_DIR": str(world.root), "EMBED_DIM": str(_DIM),
            "SINGLE_SQLITE_FILE": str(world.root / "single.db"), "EMBEDDING_BACKEND": "openai"}
 
     def command(*args: str) -> dict[str, Any]:
@@ -604,7 +604,7 @@ def test_a_failed_anchor_is_deleted_as_a_registered_pack(world, monkeypatch):
     world.open()
     monkeypatch.setattr(tools, "_get_context", lambda: world.ctx)
     with monkeypatch.context() as patched, principal_scope(world.principal):
-        patched.setattr(type(world.ctx["neo4j"]), "upsert_node", _raise(RuntimeError("graph is down")))
+        patched.setattr(type(world.ctx["graph"]), "upsert_node", _raise(RuntimeError("graph is down")))
         out = tools.pack_create(title="broken", pack_id="broken", nodes=[], edges=[])
     world.close()
     assert out.get("error") and world.run("sql", "SELECT status FROM packs WHERE pack_id = 'broken'") != [("ready",)]

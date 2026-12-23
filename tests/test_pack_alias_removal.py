@@ -192,15 +192,15 @@ def _mcp_ctx(graph):
     builder = MagicMock()
     builder.add_node.return_value = {"stores": {"graph": "ok"}}
     builder.add_edge.return_value = {"stores": {"graph": "ok"}}
-    mongo = MagicMock()
-    mongo.available = True
-    mongo.get_node_doc.return_value = None
-    mongo.get_source.return_value = None
-    chroma = MagicMock()
-    chroma.available = True
-    chroma.get_by_id.return_value = None
+    docs = MagicMock()
+    docs.available = True
+    docs.get_node_doc.return_value = None
+    docs.get_source.return_value = None
+    vector = MagicMock()
+    vector.available = True
+    vector.get_by_id.return_value = None
     return {
-        "neo4j": graph, "mongo": mongo, "chroma": chroma, "sql": MagicMock(),
+        "graph": graph, "docs": docs, "vector": vector, "sql": MagicMock(),
         "builder": builder, "hybrid": MagicMock(), "billing": MagicMock(),
     }
 

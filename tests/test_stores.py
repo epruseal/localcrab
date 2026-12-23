@@ -361,7 +361,7 @@ class TestLocalGraphStore:
 
     def test_builder_edge_preserves_real_node_type_in_local_mode(self, tmp_path):
         """Regression: OntologyBuilder.add_edge used to flatten from_type/to_type
-        to per-space defaults in local mode, so edges between two
+        to per-space defaults in sqlite mode, so edges between two
         Team nodes — or any subject-space pair other than the per-space
         default — would end up with the default label on both ends and
         graph traversal could not match the real types.

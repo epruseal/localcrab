@@ -41,7 +41,7 @@ def _make_builder(docs: MagicMock) -> tuple:
     sql = SQLStore("sqlite:///:memory:")
     ensure_test_user(sql, "test-user")
     pack_id = create_pack(sql, "test-user", "audit-test-pack")
-    builder = OntologyBuilder(neo4j=_AvailableGraphStub(), mongo=docs, sql=sql)
+    builder = OntologyBuilder(graph=_AvailableGraphStub(), docs=docs, sql=sql)
     return builder, pack_id
 
 

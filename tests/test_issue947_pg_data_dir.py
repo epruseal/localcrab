@@ -78,7 +78,7 @@ def call(env, tool: str, **args: Any) -> Any:
     billing = MagicMock()
     billing.on_ingest.return_value = {"ok": True}
     hybrid = HybridQuery(env.vec, env.graph, doc_store=env.docs)
-    context = {"neo4j": env.graph, "mongo": env.docs, "chroma": env.vec, "sql": env.sql, "hybrid": hybrid,
+    context = {"graph": env.graph, "docs": env.docs, "vector": env.vec, "sql": env.sql, "hybrid": hybrid,
                "billing": billing, "rebac": MagicMock(), "impact": MagicMock(), "builder": builder(env)}
     env.monkeypatch.setattr(tools, "_get_context", lambda: context)
     with principal_scope(env.principal):
@@ -658,7 +658,7 @@ def test_the_command_refuses_a_configuration_without_postgresql(tmp_path, monkey
     from opencrab.config import get_settings
 
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path / "none"))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
     get_settings.cache_clear()
     try:
         result = CliRunner().invoke(main, ["claim-data-dir", "--apply"])
