@@ -146,6 +146,7 @@ _SECOND_NODES = [
     _node("c9", label="청크와 id가 같은 노드"),
     _node("bad", node_type="CrawlRun"),  # 필수 속성이 없어 문법 위반이다.
     _node("ver:reserved"), _node("new", label="같은 id를 다시 적은 행"),
+    _node("changed", label="다시 바뀐 이름"),
 ]
 _SECOND_CHUNKS = [
     _chunk(1), _chunk(2, "바뀐 본문"), dict(_chunk(3), document_id="other"), _chunk(4),
@@ -177,11 +178,11 @@ def test_a_prepared_load_stores_the_same_and_embeds_nothing_under_the_lock(world
     assert loads.held == []
     if incremental:
         nodes, chunks = counts
-        assert nodes[:3] == (2, 5, 1), "같은 행은 하나다"
+        assert nodes[:5] == (1, 7, 1, 3, 0), "같은 행은 하나다"
         assert chunks[:4] == (2, 3, 1, 2)
-        # 다시 돌리면 임베딩할 글이 없다. 같은 id를 두 번 적은 노드는 두 행이 번갈아 저장되므로 뺀다.
-        again = [row for row in _SECOND_NODES if row["id"] != "new"]
-        loads(again, _SECOND_CHUNKS, prepared=True)
+        # 바뀐 것이 없으면 임베딩하지 않는다. 같은 id를 다르게 되풀이한 두 행은 늘 내용을 바꾸므로 뺀다.
+        for _ in range(2):
+            loads(_SECOND_NODES[:-2], _SECOND_CHUNKS, prepared=True)
         assert loads.texts == []
 
 
@@ -379,7 +380,7 @@ def test_the_preparation_stops_at_the_limit(world, caplog, spare, prepared):
     nodes = [_node(f"a{i}") for i in range(5)]
     plain = world()
     counts = plain(nodes, [], prepared=False)
-    text = plain.texts[0][0]
+    text = plain.texts[0][0].encode().decode()  # 저장하면서 붙은 UTF-8 사본이 크기에 들지 않게 새로 만든다.
     one = sys.getsizeof(text) + DIM_BYTES(plain) + embeddings._ENTRY_BYTES
     loads = world()
     assert loads(nodes, [], prepared=True, max_bytes=2 * one + spare) == counts

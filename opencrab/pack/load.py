@@ -4889,6 +4889,7 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
         live = live_pack_state(pack_name, graph, docs, vec)
         doc_fps = _doc_node_fingerprints(docs, pack_name) if item.nodes_file is not None else None
         vec_set = live["vec_ids"] if live["vec_ids_confirmed"] else None
+    new_nodes: set[Any] = set()
 
     def node_text(row) -> str:
         """이 행을 적재할 때 임베딩할 글. 임베딩하지 않으면 빈 글이다."""
@@ -4904,10 +4905,15 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
                     return ""
             if _same_pack_source(docs, node_id, pack_name):
                 return ""  # 원문이 같은 id의 벡터를 갖는다(#529). 전량 적재는 이 구분 없이 쓴다.
-        return planned_node(
+        if node_id in new_nodes:
+            return ""  # 앞 행이 새로 저장할 노드다. 내용이 같으면 글도 같고, 다르면 신원 충돌로 거부된다.
+        text = planned_node(
             graph, principal, pack_name,
             {"space": space, "node_type": node_type, "node_id": node_id, "properties": props},
             origin="server", replaces=stored is not None)[0]
+        if stored is None:
+            new_nodes.add(node_id)
+        return text
 
     for row in iter_jsonl(item.nodes_file) if item.nodes_file is not None else ():
         try:
