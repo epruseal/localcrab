@@ -185,6 +185,16 @@ class TestOrder:
                         )
                         assert _related(got) == want[:limit]
 
+    def test_a_long_relation_list_is_one_order(self, store):
+        """SQLite refuses a statement of more than 500 SELECTs."""
+        relations = [f"r{k:03d}" for k in range(300)]
+        _seed(store, [("hub", "p", "s"), ("a", "p", "s"), ("b", "p", "s")],
+              [("hub", r, "a", "p") for r in relations[::60]] + [("b", r, "hub", "p") for r in relations[::60]])
+        want = [(r, "a") for r in relations[::60]] + [(r, "b") for r in relations[::60]]
+        for limit in (1, 4, 7, 100):
+            assert _related(store.find_by_relations("hub", relations, "both", limit)) == want[:limit]
+            assert _related(store.find_by_relations_scoped("hub", relations, ["p"], "both", limit)) == want[:limit]
+
     def test_an_update_that_moves_a_row_does_not_change_the_choice(self, store):
         """On PostgreSQL the long value moves the row to another page."""
         ids = [f"n{i:02d}" for i in range(30)]
@@ -567,6 +577,16 @@ class TestListTools:
     def test_a_limit_of_zero_or_less_is_an_empty_page(self, local, list_edges, limit):
         self._seed(local, readable=2)
         assert list_edges(limit=limit) == {"edges": [], "total": 0, "pack_id_filter": None}
+
+    def test_a_whole_float_is_a_limit(self, local, list_edges):
+        """JSON Schema lets a client send 2.0 for an integer."""
+        from opencrab.mcp import tools
+
+        self._seed(local, readable=130)
+        for limit in (2, 101):
+            assert list_edges(limit=float(limit)) == list_edges(limit=limit)
+            nodes = tools.ontology_list_nodes(limit=float(limit))
+            assert nodes == tools.ontology_list_nodes(limit=limit) and len(nodes["nodes"]) == limit
 
     @pytest.mark.parametrize("damaged", ["n0", "n2"])
     def test_a_damaged_edge_does_not_hide_the_cut(self, local, list_edges, damaged):

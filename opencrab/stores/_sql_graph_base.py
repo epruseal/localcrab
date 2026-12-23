@@ -406,6 +406,9 @@ _WALK_ROWS = 10_000
 _LEAST_ID_PAGE = 100
 _MOST_ID_PAGE = 5000
 
+# SELECTs in one ``_relation_rows`` statement. SQLite allows 500 by default.
+_RELATION_BRANCHES = 100
+
 # The columns of ``_edge_entry``. The alias a is the source and b is the target.
 _EDGE_COLUMNS = (
     "a.node_type, a.properties, b.node_type, b.properties, e.properties, e.relation, a.space_id, b.space_id"
@@ -4200,12 +4203,12 @@ class _SqlGraphStoreBase(abc.ABC):
         #809 10.1: a revision node (``vrev:``) is neither an anchor nor a
         result. The other-endpoint condition runs ahead of ``LIMIT``.
 
-        #995: the order is that of ``_relation_rows``.
+        #995: the order is that of ``_find_by_relations``.
         """
         self._require_available()
         if not relations or not pack_ids or limit <= 0 or is_content_id(node_id):
             return []
-        return self._relation_rows(node_id, relations, direction, limit, sorted(set(pack_ids)))
+        return self._find_by_relations(node_id, relations, direction, limit, sorted(set(pack_ids)))
 
     def find_by_relations(
         self,
@@ -4220,19 +4223,34 @@ class _SqlGraphStoreBase(abc.ABC):
         self._require_available()
         if not relations or limit <= 0 or is_content_id(node_id):
             return []
-        return self._relation_rows(node_id, relations, direction, limit, None)
+        return self._find_by_relations(node_id, relations, direction, limit, None)
 
-    def _relation_rows(
+    def _find_by_relations(
         self, node_id: str, relations: list[str], direction: str, limit: int, packs: list[str] | None
     ) -> list[dict[str, Any]]:
         """The edges of ``node_id`` in the order: outgoing edges first, then relation,
         then the id of the other node, by code point (#995). ``packs=None`` applies
-        no scope.
+        no scope. More than ``_RELATION_BRANCHES`` relations take more than one statement."""
+        ends = [("from", "to")] * (direction in ("out", "both")) + [("to", "from")] * (direction in ("in", "both"))
+        branches = [(own, other, relation) for own, other in ends for relation in sorted(set(relations))]
+        results: list[dict[str, Any]] = []
+        for start in range(0, len(branches), _RELATION_BRANCHES):
+            part = branches[start:start + _RELATION_BRANCHES]
+            results += self._relation_rows(node_id, part, limit - len(results), packs)
+            if len(results) >= limit:
+                break
+        return results
 
-        One statement reads everything, with one branch for each direction and
-        relation. A branch stops at ``limit``. On SQLite the key index already gives
-        the order of an outgoing branch, so a hub is not read whole. The other node's
-        properties come from the same row that passed the scope condition.
+    def _relation_rows(
+        self, node_id: str, branches: list[tuple[str, str, str]], limit: int, packs: list[str] | None
+    ) -> list[dict[str, Any]]:
+        """The rows of ``_find_by_relations`` for some branches: (own side, other side,
+        relation).
+
+        One statement reads them, with one SELECT for each branch. A branch stops
+        at ``limit``. On SQLite the key index already gives the order of an outgoing
+        branch, so a hub is not read whole. The other node's properties come from
+        the same row that passed the scope condition.
 
         The far node, the edge and the anchor are each skipped when their stored
         properties do not decode (#402). The JOIN matches the anchor by type as well,
@@ -4241,10 +4259,6 @@ class _SqlGraphStoreBase(abc.ABC):
         of a cut branch, the read runs again with a higher limit. So a caller that asks for
         one row more than it shows learns whether more exist."""
         nodes, edges = self._table("graph_nodes"), self._table("graph_edges")
-        ends = [("from", "to")] * (direction in ("out", "both")) + [("to", "from")] * (direction in ("in", "both"))
-        branches = [(own, other, relation) for own, other in ends for relation in sorted(set(relations))]
-        if not branches:
-            return []
         # An unscoped edge whose anchor row is missing still counts.
         anchor_join = "LEFT JOIN" if packs is None else "JOIN"
 

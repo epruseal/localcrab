@@ -323,7 +323,8 @@ class SqlDialect:
 
     def code_point_order(self, expr: str) -> str:
         """``expr`` as an ``ORDER BY`` term that sorts text by code point (#995).
-        SQLite does so by default. PostgreSQL follows the collation of the database,
+        SQLite does so in a UTF-8 file, and every file that this package creates is
+        one. PostgreSQL follows the collation of the database,
         and in UTF-8 the "C" collation compares bytes, which is code point order."""
         return expr if self.name == "sqlite" else f'{expr} COLLATE "C"'
 

@@ -74,7 +74,7 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
         "exclude", "unscoped relation lookup in the graph protocol; no product caller today",
     ),
     ("opencrab/stores/_sql_graph_base.py", "_relation_rows"): (
-        "exclude", "body of find_by_relations_scoped and find_by_relations",
+        "exclude", "statement of find_by_relations_scoped and find_by_relations",
     ),
     ("opencrab/stores/_sql_graph_base.py", "_scope_id_pages"): (
         "exclude", "node ids of the scoped node and edge lists in key order (#995)",

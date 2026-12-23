@@ -103,6 +103,7 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 | 같음 | `affected_spaces`와 영향 분류는 이웃 50개 | 같음 | `affected_spaces_truncated: true` |
 | `ontology_lever_simulate` | 결과 관계 20개, 개념 10개 | 관계, 노드 id | `predicted_outcome_changes_truncated: true`, `affected_concepts_truncated: true` |
 
+- `limit`이 0이나 음수면 빈 쪽이다. 이때는 `truncated`를 넣지 않는다.
 - 순서는 모두 코드 포인트 순서이고 SQLite와 PostgreSQL이 같다.
 - `ontology_impact`의 `affected_spaces`에는 `affected_nodes`에 나오지 않은 이웃의 공간도 들 수 있다.
 - `ontology_list_edges`는 읽을 수 없는 행을 빼기 전에 잘림을 정한다. 그래서 `total`이 `limit`보다 작아도

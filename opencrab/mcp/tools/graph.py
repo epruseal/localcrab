@@ -447,6 +447,11 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
     return response
 
 
+def _whole(limit: Any) -> Any:
+    """JSON Schema counts 2.0 as an integer, and some clients send it."""
+    return int(limit) if isinstance(limit, float) and limit.is_integer() else limit
+
+
 @tool(
     "ontology_list_nodes",
     {
@@ -462,7 +467,7 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
             "can be corrupt too, and the tool withholds those. Alternatively the tool "
             "withheld corrupt rows (see `property_decode_error_count`). A larger `limit` "
             "never returns those. COUNT and the page are separate queries, so concurrent "
-            "writes can also make them differ. Row order is not guaranteed. Useful for inspecting a pack's contents after ingest. "
+            "writes can also make them differ. Rows are ordered by node id. Useful for inspecting a pack's contents after ingest. "
             "Version revision nodes (ids starting with vrev:) are left out of the rows and of "
             "total, so content_pack_list node_count can be larger; read versions with "
             "ontology_versions or ontology_get_node (#841). "
@@ -577,6 +582,7 @@ def ontology_list_nodes(
     scope = _current_read_scope(ctx)
     effective, _ = narrow(scope, [pack_id] if pack_id else None)
 
+    limit = _whole(limit)
     graph_store = ctx["neo4j"]
     # True match count, independent of `limit` (issue #54's core
     # requirement -- see this function's docstring).
@@ -683,6 +689,7 @@ def ontology_list_edges(
     # is a wiring defect and must surface as one, so AttributeError is
     # re-raised rather than folded into the operational-error branch below.
     try:
+        limit = _whole(limit)
         rows = graph.export_edges_scoped(effective, limit=limit + 1)
         edges, decode_errors = _drop_decode_errors(rows[:limit])
         response: dict[str, Any] = {
