@@ -21,7 +21,7 @@ import pytest
 from opencrab.auth import principal_scope
 from opencrab.locking import write_lock
 from opencrab.pack import load as pack_load
-from opencrab.pack.jsonl_io import seal_jsonl
+from opencrab.pack.jsonl_io import count_jsonl, seal_jsonl
 from opencrab.pack.load import LoadInput, prepared_load
 from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, create_pack
 from opencrab.pack.prepared_write import PackReplacedError
@@ -30,7 +30,7 @@ from opencrab.stores.sql_store import shared_write_unit
 from tests._version_env import DIM, PACK
 from tests._version_pg_env import PG_URL
 from tests._write_entry_env import Deployment
-from tests.test_single_incremental_load import _chunk, _node, _write_jsonl
+from tests.test_single_incremental_load import _chunk, _edge, _node, _write_jsonl
 
 SECOND = "p-second"
 _MODES = ["five", "single",
@@ -191,6 +191,42 @@ def test_a_load_that_is_not_prepared_embeds_under_the_lock(world):
     loads = world()
     loads([_node("a")], [_chunk(1)], prepared=False)
     assert len(loads.held) == 2
+
+
+def test_the_order_in_the_document_loads_and_finalizes_two_packs(world):
+    """``docs/pack-contract-layer.md`` 6-4절의 예와 같은 순서다."""
+    loads = world()
+    dep = loads.dep
+    loads([_node("a1"), _node("gone")], [_chunk(1), _chunk(2)], prepared=False)
+    before = len(dep.embedder.calls)
+    packs = [
+        SimpleNamespace(name=PACK, nodes=loads.file([_node("a1"), _node("a2")]), chunks=loads.file([_chunk(1)]),
+                        edges=loads.file([_edge("e1", "a1", "a2")])),
+        SimpleNamespace(name=SECOND, nodes=loads.file([_node("b1"), _node("b2")]), chunks=loads.file([_chunk(3)]),
+                        edges=loads.file([_edge("e1", "b1", "b2")])),
+    ]
+    with principal_scope(dep.principal):
+        with loads.lock():
+            create_pack(dep.sql, dep.user_id, SECOND)
+        inputs = [LoadInput(p.name, p.nodes, p.chunks) for p in packs]
+        with prepared_load(inputs, builder=dep.builder, lock=loads.lock):
+            for p in packs:
+                live = pack_load.live_pack_state(p.name, dep.graph, dep.docs, dep.vec)
+                id_map, applied = {}, set()
+                nodes = pack_load.load_nodes_incremental(
+                    p.name, p.nodes, dep.builder, id_map, live["nodes"], dep.graph, dep.docs,
+                    live["doc_node_spaces"], vec=dep.vec, sql=dep.sql)
+                pack_load.load_edges(p.name, p.edges, dep.builder, id_map, applied)
+                chunks = pack_load.load_chunks_incremental(
+                    p.name, p.chunks, dep.vec, dep.docs, live["chunks"], sql=dep.sql)
+                # 문서의 예는 삭제 안전핀을 켠 채 둔다. 이 자료는 절반을 지우므로 끈다.
+                pack_load.incremental_finalize(
+                    p.name, dep.graph, dep.docs, dep.vec, live, nodes[5], chunks[5], applied, True,
+                    count_jsonl(p.nodes), count_jsonl(p.chunks), sql=dep.sql)
+    assert set(loads.rows()["vectors"]) == {"a1", "a2", "c1"}
+    assert set(loads.rows(SECOND)["vectors"]) == {"b1", "b2", "c3"}
+    assert ("a1", "cites", "a2") in pack_load.live_pack_state(PACK, dep.graph, dep.docs, dep.vec)["edges"]
+    assert [held for _texts, held in dep.embedder.calls[before:]] == [False] * 4
 
 
 def test_the_first_load_of_a_pack_is_prepared_in_the_batches_of_the_loader(world, monkeypatch):

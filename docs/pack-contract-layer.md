@@ -901,12 +901,36 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 
 적재기는 저장하는 자리에서 임베딩한다. 적재 스크립트가 실행 내내 `write.lock`을 쥐면 임베딩하는 시간만큼 다른 쓰기가 기다린다. `prepared_load`는 임베딩할 글을 먼저 정해 임베딩하고, 그다음에 잠금을 잡고 블록을 실행한다. 블록 안은 지금의 적재와 같다.
 
-    from opencrab.pack.load import LoadInput, prepared_load
+```python
+# 1. 저장소를 연다. 아직 write.lock을 잡지 않는다.
+graph, docs, vec, sql = (make(settings) for make in (
+    make_graph_store, make_doc_store, make_vector_store, make_sql_store))
+builder = OntologyBuilder(graph, docs, sql, vec=vec)
 
-    # 저장소를 열고 팩을 등록한 뒤, principal_scope 안에서 부른다.
-    inputs = [LoadInput(pack, nodes_file, chunks_file, incremental=True) for ...]
+with principal_scope(principal):
+    # 2. 없는 팩을 등록한다. 이 잠금은 바로 놓는다.
+    with write_lock():
+        for pack in new_packs:
+            create_pack(sql, principal.user_id, pack)
+
+    # 3. 임베딩할 글을 정해 임베딩한다(잠금 없음). 4. 잠금을 잡고 팩이 그대로인지 확인한 뒤 블록에 들어간다.
+    inputs = [LoadInput(p.name, p.nodes, p.chunks) for p in packs]
     with prepared_load(inputs, builder=builder, lock=write_lock):
-        ...  # live_pack_state, 노드, 엣지, 청크, 마감을 지금처럼 부른다.
+        for p in packs:
+            # 5. 라이브 상태를 잠금 안에서 읽는다.
+            live = live_pack_state(p.name, graph, docs, vec)
+            # 6. 지금처럼 적재한다.
+            id_map, applied = {}, set()
+            nodes = load_nodes_incremental(p.name, p.nodes, builder, id_map, live["nodes"], graph, docs,
+                                           live["doc_node_spaces"], vec=vec, sql=sql)
+            load_edges(p.name, p.edges, builder, id_map, applied)
+            chunks = load_chunks_incremental(p.name, p.chunks, vec, docs, live["chunks"], sql=sql)
+            # 7. 팩의 전체 입력으로 한 번 마감한다.
+            incremental_finalize(p.name, graph, docs, vec, live, nodes[5], chunks[5], applied, False,
+                                 count_jsonl(p.nodes), count_jsonl(p.chunks), sql=sql)
+```
+
+모든 팩의 노드를 먼저 쓰고 그다음 엣지로 넘어가는 순서도 된다. `load_nodes`와 `load_chunks`로 처음 적재하는 팩은 `LoadInput(..., incremental=False)`로 적는다. 단일 SQLite 파일이나 임베딩 함수를 잠금 앞에서 여는 다른 절차가 이미 있으면 1을 그것으로 바꾼다.
 
 부르는 쪽이 지킬 것은 다음과 같다.
 
