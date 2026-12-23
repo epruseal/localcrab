@@ -298,7 +298,7 @@ def _content_texts(
             props = dict(_clean_meta(item.get("properties") or {}))
             apply_pack_tag(props, pack_id)
             node["properties"] = props
-            made, digest = planned_node(graph, principal, pack_id, node)
+            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"])
         except (ValueError, TypeError, AttributeError, NodeIdentityConflict):
             continue
         if _node_probe_conflict(ctx, node["space"], node["node_type"], node["node_id"], pack_id):
@@ -324,7 +324,7 @@ def _content_texts(
         }
         first = planned.get(slot)  # 같은 요청의 노드가 먼저 이 id를 쓴다.
         try:
-            made, digest = planned_node(graph, principal, pack_id, node)
+            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"])
             taken = first is not None and first[0] != digest
         except NodeIdentityConflict:
             taken = True
@@ -332,7 +332,8 @@ def _content_texts(
             return
         if not taken:
             embeddings.expect("text", slot)
-            yield [made]
+            if made:
+                yield [made]
             return
         if slot == source_id and not (
             _derivable_source(ctx, slot, pack_id) if first is None

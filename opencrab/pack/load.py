@@ -69,7 +69,13 @@ from opencrab.grammar.manifest import SPACES, space_for_node_type
 from opencrab.grammar.validator import GrammarValidationError
 from opencrab.locking import file_lock, lock_data_dir, write_lock_data_dir
 from opencrab.observability import db_errors
-from opencrab.ontology.builder import OntologyBuilder, load_write_failures
+from opencrab.ontology.bm25 import _node_text
+from opencrab.ontology.builder import (
+    VECTOR_OF_SOURCE,
+    OntologyBuilder,
+    load_write_failures,
+    node_vector_metadata,
+)
 from opencrab.pack import delete_journal, delete_rows
 from opencrab.pack.delete_rows import ALL_ROWS
 from opencrab.pack.jsonl_io import iter_jsonl, jsonl_sealed, shard_paths
@@ -84,6 +90,8 @@ from opencrab.pack.normalize import (
     with_chunk_space,
 )
 from opencrab.pack.ownership import assert_writable, get_pack, in_open_unit, record_pack_write
+from opencrab.pack.ownership import same_pack_source as _same_pack_source
+from opencrab.pack.ownership import source_owner as _source_owner
 from opencrab.pack.prepared_write import PackReplacedError, WritePlan, planned_node, prepared_write
 from opencrab.pack.write_gate import (
     IdentityUnverifiableError,
@@ -2974,44 +2982,6 @@ def _version_owned_now(graph, ids: set[str]) -> set[str]:
     return owned_node_ids(conn, ids) | owned_source_ids(conn, ids)
 
 
-def _same_pack_source(docs, source_id: str, pack_name: str) -> bool:
-    """Return whether `source_id` names this pack's authoritative source.
-
-    This mirrors `_doc_owner_pred`: a non-empty string `pack_id` is the
-    owner. Only missing/null/false/numeric-zero/empty-string scalar values
-    use the string `source` fallback. Unknown source shapes stop the caller
-    instead of permitting a node vector overwrite.
-    """
-    getter = getattr(docs, "get_source", None)
-    if not callable(getter):
-        raise RuntimeError("doc store cannot read a source for vector collision protection")
-    record = getter(source_id)
-    if record is None:
-        return False
-    if not isinstance(record, dict) or record.get("property_decode_error"):
-        raise RuntimeError("doc source is malformed for vector collision protection")
-    metadata = record.get("metadata")
-    if not isinstance(metadata, dict):
-        raise RuntimeError("doc source metadata is malformed for vector collision protection")
-    return _source_owner(metadata) == pack_name
-
-
-def _source_owner(metadata: Mapping) -> str | None:
-    """해석된 청크 원본 메타데이터의 소유 팩. 소유 팩이 없으면 `None`.
-
-    `pack_id` 가 비어 있지 않은 문자열이면 그 값이다. `pack_id` 가 없거나 `null`, `false`,
-    `""`, 숫자 0 이면 문자열 `source` 다. 그 밖의 값에는 소유 팩이 없다. 단일 모드 원본
-    가드(`_require_owner`)와 `_doc_owner_pred` 의 스칼라 판정이 쓰는 규칙이다.
-    """
-    pack_id = metadata.get("pack_id")
-    if isinstance(pack_id, str) and pack_id:
-        return pack_id
-    absent = pack_id is None or pack_id is False or pack_id == "" or (
-        isinstance(pack_id, (int, float)) and not isinstance(pack_id, bool) and pack_id == 0)
-    source = metadata.get("source")
-    return source if absent and isinstance(source, str) else None
-
-
 def _require_bound_principal():
     """바인딩된 principal 을 돌려준다. 이 로더들은 principal 을 **스스로
     바인딩하지 않는다**(#148).
@@ -3481,11 +3451,28 @@ def _vector_lost(vec_set, item_id) -> bool:
     return vec_set is not None and item_id not in vec_set
 
 
-def _chunk_text_change(live, text) -> str | None:
-    """청크를 새로 임베딩할 이유. 저장된 행이 없으면 ``"new"``, 본문이 다르면 ``"txt"``다."""
+def _chunk_text_change(live, text, slot_differs: bool = False) -> str | None:
+    """청크를 새로 임베딩할 이유. 저장된 행이 없으면 ``"new"``, 본문이나 벡터 칸의 글이 다르면 ``"txt"``다."""
     if live is None:
         return "new"
-    return "txt" if live[0] != text else None
+    return "txt" if live[0] != text or slot_differs else None
+
+
+def _slots_of_other_text(vec, pack_name: str, live_chunks: Mapping) -> set[str]:
+    """벡터 칸의 글이 저장된 원문의 글과 다른 청크 id(#1165). 적재가 칸을 원문의 글로 다시 쓴다.
+
+    같은 id의 노드를 쓴 옛 쓰기가 칸을 노드의 글로 바꿔 놓은 것이다. 읽지 못하면 빈 집합이다.
+    """
+    read = getattr(vec, "pack_documents", None)
+    if not callable(read) or not live_chunks or not getattr(vec, "available", False):
+        return set()
+    try:
+        return {chunk_id for chunk_id, text in read(pack_name)
+                if chunk_id in live_chunks and text != live_chunks[chunk_id][0]}
+    except Exception as exc:  # noqa: BLE001 -- 적재는 계속한다. 다음 적재가 다시 본다.
+        log.warning("벡터 칸의 글을 읽지 못함(%s) reason=vector_text_read_failed error=%s",
+                    pack_name, type(exc).__name__)
+        return set()
 
 
 @_loader_write_boundary
@@ -3868,7 +3855,7 @@ def load_nodes_incremental(
                         raise RuntimeError(f"current node digest unavailable: {node_id}")
             res = builder.add_node(space, node_type, node_id, properties=props,
                                      pack_id=pack_name, origin="server",
-                                     write_vector=not shared_source,
+                                     _vector_hold=VECTOR_OF_SOURCE if shared_source else "",
                                      _expected_current_digest=expected_current_digest,
                                      **({"_expected_pack_incarnation": incarnation, "_loader_write": True} if shared is not None else {}))
             # **영수증을 본다.** `add_node` 는 스토어 실패를 예외로 올리지 않고 반환
@@ -4654,6 +4641,7 @@ def load_chunks_incremental(
     # 경우 txt 경로로 재임베딩시킨다 — 1회 계산, None 이면(벡터 축 없는 배포)
     # 검사 전체를 skip 한다(현행 동작 보존).
     vec_set, vec_enum_failed = _live_vec_ids_or_unconfirmed(vec, pack_name)
+    other_text = _slots_of_other_text(vec, pack_name, live_chunks)
 
     # #332: vec_set 이 None(열거 불가)이어도 백엔드가 단건 조회를 지원하면
     # recover_vectors=True 로 그 수단을 켠다. `_vec_backend` 와 같은 이유로
@@ -4800,8 +4788,10 @@ def load_chunks_incremental(
                 transform_chunk_meta(pack_name, row),
                 resolve_chunk_space(row, live[1] if live is not None else None))
 
-            change = _chunk_text_change(live, row["text"])
+            change = _chunk_text_change(live, row["text"], chunk_id in other_text)
             if change is not None:
+                if chunk_id in other_text:
+                    log.warning("벡터 칸의 글이 원문과 달라 다시 쓴다(%s) %s", pack_name, chunk_id)
                 b_ids.append(chunk_id)
                 b_texts.append(row["text"])
                 b_metas.append(meta)
@@ -5006,10 +4996,12 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
     pack_name = item.pack_name
     live = {"nodes": {}, "chunks": {}, "doc_node_spaces": {}}
     doc_fps = vec_set = None
+    other_text: set[str] = set()
     if item.incremental:
         live = live_pack_state(pack_name, graph, docs, vec)
         doc_fps = _doc_node_fingerprints(docs, pack_name) if item.nodes_file is not None else None
         vec_set = live["vec_ids"] if live["vec_ids_confirmed"] else None
+        other_text = _slots_of_other_text(vec, pack_name, live["chunks"]) if item.chunks_file is not None else set()
 
     def node_text(row) -> str:
         """이 행을 적재할 때 임베딩할 글. 임베딩하지 않으면 빈 글이다."""
@@ -5023,14 +5015,14 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
                 if (state.same and not state.doc_missing and not state.doc_stale
                         and not _vector_lost(vec_set, node_id)):
                     return ""
-            if _same_pack_source(docs, node_id, pack_name):
-                return ""  # 원문이 같은 id의 벡터를 갖는다(#529). 전량 적재는 이 구분 없이 쓴다.
         return planned_node(
             graph, principal, pack_name,
             {"space": space, "node_type": node_type, "node_id": node_id, "properties": props},
-            origin="server", replaces=stored is not None)[0]
+            origin="server", replaces=stored is not None, docs=docs)[0]
 
+    file_nodes: set[str] = set()
     for row in iter_jsonl(item.nodes_file) if item.nodes_file is not None else ():
+        file_nodes.add(row.get("id"))
         try:
             text = node_text(row)
         except Exception:  # noqa: BLE001 -- 적재기가 건너뛰거나 오류로 셀 행이다.
@@ -5045,13 +5037,59 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
         if chunk_id in seen or is_reserved_id(chunk_id):
             continue
         seen.add(chunk_id)
-        if _chunk_text_change(live["chunks"].get(chunk_id), row["text"]) or _vector_lost(vec_set, chunk_id):
+        change = _chunk_text_change(live["chunks"].get(chunk_id), row["text"], chunk_id in other_text)
+        if change or _vector_lost(vec_set, chunk_id):
             texts.append(row["text"])
         if len(texts) >= CHUNK_BATCH:
             yield texts
             texts = []
     if texts:
         yield texts
+    if item.chunks_file is None:
+        return
+    # 마감이 파일에서 빠진 청크를 지우고 그 id의 노드가 남으면 칸을 노드의 글로 다시 쓴다(#1165).
+    dropped = [node_id for node_id in sorted((live["chunks"].keys() - seen) & live["nodes"].keys())
+               if node_id in file_nodes or _is_anchor_node(node_id, live["nodes"][node_id][2])]
+    for batch in _batched(dropped, CHUNK_BATCH):
+        yield [_stored_node_text(node_id, live["nodes"][node_id][0], live["nodes"][node_id][2]) for node_id in batch]
+
+
+def _stored_node_text(node_id: str, node_type: str, props: Mapping) -> str:
+    """그래프에 저장된 노드로 임베딩할 글. 그래프가 더한 ``id``와 ``space``는 노드의 글이 아니다."""
+    return _node_text({"node_id": node_id, "node_type": node_type,
+                       "properties": {key: value for key, value in props.items() if key not in ("id", "space")}})
+
+
+def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written) -> tuple[int, int]:
+    """지운 청크의 칸을 남은 노드의 글로 다시 쓴다(#1165). 반환은 쓴 수와 쓰지 못한 수다.
+
+    칸은 이미 비어 있다. 쓰지 못하면 빈 채로 남고, 다음 증분 적재가 유실된 벡터로 보고 채운다.
+    """
+    nodes = []
+    for batch in _batched(sorted(ids)):
+        names, params = _in_names("nid", batch)
+        for node_type, node_id, space, raw in graph._fetch_all(
+            f"SELECT node_type, node_id, space_id, properties FROM {graph._table('graph_nodes')} "
+            f"WHERE node_id IN ({names})", params,
+        ):
+            props = _readable_props(raw)
+            if props is not None and props.get("pack_id") == pack_name:
+                text = _stored_node_text(node_id, node_type, props)
+                nodes.append((node_id, text, node_vector_metadata(props.get("space") or space, node_id, pack_name)))
+    done = failed = 0
+    for batch in _batched(nodes, CHUNK_BATCH):
+        node_ids, texts, metas = (list(column) for column in zip(*batch, strict=True))
+        try:
+            vectors = vec.prepare_upsert_vectors(texts)
+            with write_unit():
+                vec.upsert_precomputed(texts, metas, node_ids, vectors)
+                written()
+            done += len(batch)
+        except Exception as exc:  # noqa: BLE001 -- 칸은 비어 있다. 실패로 세고 마감을 끝낸다.
+            failed += len(batch)
+            log.warning("지운 청크의 칸을 노드의 글로 쓰지 못함(%s) %d건 reason=node_vector_write_failed error=%s",
+                        pack_name, len(batch), type(exc).__name__)
+    return done, failed
 
 
 def _current_graph_rows(graph, ids) -> dict[str, list[tuple[str, object]]]:
@@ -5711,12 +5749,10 @@ def incremental_finalize(
                     if orphan:
                         count_orphans(deleted)
 
-        # 청크 벡터 삭제: 입력 노드 id 와 재판정 시점에 남는 id(`remaining`)의 슬롯은
-        # 그 노드가 소유하므로 남긴다(#724). 입력 노드 id 가 아니고 그래프 행도 없는 id 는 원본과
-        # 슬롯을 함께 지운다. 입력 노드 id 인데 그래프 행이 없는 id(`held`)는 원본도 남긴다.
-        vec_del_ids = [
-            i for i in chunk_del_candidates if i not in bypack_node_ids and i not in remaining
-        ]
+        # 청크 벡터 삭제: 원본을 지울 청크의 슬롯에는 그 청크의 글이 들어 있다. 노드가 남는 id 도
+        # 지우고, 원본을 지운 뒤 노드의 글로 다시 쓴다(#1165). 원본을 남기는 id(`held`, `source_hold`)의
+        # 슬롯은 그대로 둔다. 다른 팩의 슬롯은 `delete` 가 건너뛴다.
+        vec_del_ids = sorted(chunk_del_candidates - held - set(source_hold))
         delete_vectors(sorted(shared_vectors), orphan=True, owned_only=True)
         if shared is not None:
             delete_vectors(vec_orphans, orphan=True)
@@ -5785,6 +5821,7 @@ def incremental_finalize(
         i for i in chunk_targets if not (keep_owners or i in vec_failed)
     ]
     chunk_vec_deferred = len(chunk_targets) - len(chunk_del_list)
+    chunk_deleted: set[str] = set()
     for batch in _batched(chunk_del_list):
         try:
             # 삭제 경계의 예외는 경고로 남기고 계속한다.
@@ -5795,6 +5832,7 @@ def incremental_finalize(
                 deleted_sources = delete_sources(batch)
                 removed(deleted_sources)
             chunk_del += deleted_sources
+            chunk_deleted.update(batch)
         except Exception as exc:
             if shared is None:
                 delete_failed += len(batch)
@@ -5806,9 +5844,15 @@ def incremental_finalize(
                         deleted_sources = delete_sources([sid])
                         removed(deleted_sources)
                     chunk_del += deleted_sources
+                    chunk_deleted.add(sid)
                 except Exception:
                     delete_failed += 1
                     log.warning("청크 삭제 오류(%s) %s reason=source_delete_failed", pack_name, sid)
+    slot_rewritten = 0
+    if vec_mode == "ready" and (slots := (chunk_deleted & set(current)) - deleted_nodes):
+        slot_rewritten, slot_failed = _rewrite_node_slots(
+            graph, vec, pack_name, slots, write_unit, lambda: removed(None))
+        delete_failed += slot_failed
     if node_vec_deferred or chunk_vec_deferred:
         log.warning(
             "벡터 삭제 미확인 보류(%s): 그래프 노드 %d건, 청크 원본 %d건. 벡터를 먼저 "
@@ -5888,6 +5932,7 @@ def incremental_finalize(
     print(
         f"  [{pack_name}] 증분 삭제: 노드 {node_del} / 청크 {chunk_del} / 엣지 {edge_del} / "
         f"벡터고아 {'미확인' if vec_orphan_del is None else vec_orphan_del} / doc고아 {doc_orphan_del} / "
+        f"노드 글로 다시 쓴 칸 {slot_rewritten} / "
         f"실패 {delete_failed} / 보류 {'미확인' if delete_deferred is None else delete_deferred}",
         flush=True,
     )

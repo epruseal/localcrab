@@ -62,7 +62,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from opencrab.stores import _prepared_embeddings
@@ -679,6 +679,16 @@ class PgVectorStore:
     # ------------------------------------------------------------------
     # 팩 단위 raw export/import (#200)
     # ------------------------------------------------------------------
+
+    def pack_documents(self, pack_id: str) -> Iterator[tuple[str, str | None]]:
+        """팩 하나의 모든 벡터의 id와 글(#1165)."""
+        self._require_available()
+        from sqlalchemy import text
+
+        with self._pg_connection() as conn:
+            rows = conn.execute(text(f"SELECT node_id, document FROM {self._table} WHERE pack_id = :pack"),
+                                {"pack": pack_id})
+            yield from ((row.node_id, row.document) for row in rows)
 
     def export_pack_vectors(self, pack_id: str) -> list[dict[str, Any]]:
         """이 팩이 소유한 벡터 전량(임베딩 포함). 계약은 ``_vector_base.py`` 의

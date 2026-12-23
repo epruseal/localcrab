@@ -52,7 +52,8 @@ def _plan_promotion(
     promo = PromotionPackage.model_validate(package)
     ctx = get_context()
     return plan_nodes(
-        graph=ctx["graph"], vector=ctx["vector"], sql=ctx["sql"], principal=current_principal(), pack_id=pack_id,
+        graph=ctx["graph"], docs=ctx["docs"], vector=ctx["vector"], sql=ctx["sql"], principal=current_principal(),
+        pack_id=pack_id,
         nodes=[
             {"space": n.space, "node_type": n.node_type, "node_id": n.node_id, "properties": n.properties or {}}
             for n in promo.nodes

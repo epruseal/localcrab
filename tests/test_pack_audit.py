@@ -341,6 +341,10 @@ def _vector_orphan(w):
     w.run("docs", "DELETE FROM doc_sources WHERE source_id = ?", (RAW,))
 
 
+def _vector_text(w, node_id: str = f"{A}-src", text: str = "지운 글"):
+    w.run("vec", f"UPDATE {VEC} SET document = ? WHERE node_id = ?", (text, node_id))
+
+
 def _claim_without_evidence(w):
     w.open()
     w.call("ontology_add_node", space="claim", node_type="Claim", node_id=f"{A}-claim",
@@ -393,6 +397,7 @@ DEFECTS = {
     "source_owner_differs": (_source_owner, "fail", f"{A}-src", {A, B}),
     "vector_owner_differs": (_vector_owner, "fail", f"{A}-e3", {A, B}),
     "vector_orphan": (_vector_orphan, "fail", RAW, {A}),
+    "vector_text_differs": (_vector_text, "fail", f"{A}-src", {A}),
     "registry_missing": (_registry_missing, "warn", f"{A}-e3", {A}),
     "registry_type_differs": (_registry_type, "warn", f"{A}-e3", {A}),
     "pack_unregistered": (_unregistered, "fail", A, {A}),
@@ -443,6 +448,32 @@ def test_vector_metadata_owner_is_checked(world, node_id, pack):
     world.set_vector_metadata_owner(node_id, pack)
     assert _hits(world.audit()) == {"vector_owner_differs": 1} == _hits(world.audit(A))
     assert _hits(world.audit(B)) == {}
+
+
+@pytest.mark.parametrize("node_id, text, hits", [
+    (f"{A}-e3", "지운 글", 1),
+    (f"{A}-e3", f"{A} e3 Entity 옛 속성", 0),  # 노드의 글은 id로 시작한다. 속성은 견주지 않는다.
+    (f"{A}-src", f"{A} src TextUnit", 1),  # 원문이 있는 id에 노드의 글이 들어 있다.
+    (RAW, "", 1),
+])
+def test_the_text_of_a_vector_is_that_of_its_source_or_node(world, node_id, text, hits):
+    """원문이 있으면 원문의 글이고, 없으면 노드의 글이다(#1165)."""
+    _vector_text(world, node_id, text)
+    for scope in (None, A):
+        assert _hits(world.audit(scope)) == ({"vector_text_differs": 1} if hits else {})
+    assert _hits(world.audit(B)) == {}
+
+
+def test_a_forked_node_keeps_the_text_of_the_original_id(world):
+    """포크는 벡터를 다시 만들지 않고 복사한다. 원문의 글은 그대로 견준다."""
+    world.open()
+    fork = world.call("pack_fork", pack_id=B, title="fork")["pack_id"]
+    world.close()
+    assert _hits(world.audit(fork)) == {}
+    [(source_id,)] = world.run("docs", "SELECT source_id FROM doc_sources WHERE json_extract(metadata, '$.pack_id') = ?",
+                               (fork,))
+    _vector_text(world, source_id)
+    assert _hits(world.audit(fork)) == {"vector_text_differs": 1}
 
 
 @pytest.mark.parametrize("axis", ["vector", "source"])
@@ -976,4 +1007,4 @@ def test_other_vector_backend_skips_only_the_vector_checks(tmp_path, monkeypatch
     out = audit.audit_packs(settings, A)
     assert out["gate"] == "pass" and "vectors" not in out["counts"]
     assert {"name": "vectors", "reason": "backend_not_supported"} in out["not_checked"]
-    assert not {"vector_orphan", "vector_owner_differs"} & set(out["checks"])
+    assert not {"vector_orphan", "vector_owner_differs", "vector_text_differs"} & set(out["checks"])

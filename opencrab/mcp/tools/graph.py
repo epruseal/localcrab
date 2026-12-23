@@ -100,7 +100,7 @@ def _plan_add_node(
         "properties": _clean_meta(properties or {}),
     }
     return plan_nodes(
-        graph=ctx["graph"], vector=ctx["vector"], sql=ctx["sql"], principal=current_principal(),
+        graph=ctx["graph"], docs=ctx["docs"], vector=ctx["vector"], sql=ctx["sql"], principal=current_principal(),
         pack_id=_clean_str(pack_id) if pack_id else None, nodes=[node],
     )
 

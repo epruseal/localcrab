@@ -102,7 +102,7 @@ import stat
 import struct
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -227,6 +227,12 @@ def _vec0_layout(conn: Any, table: str) -> tuple[str, str] | None:
     if not {partition, "chunk_id"} <= chunk_cols or auxiliary not in aux_cols:
         return None
     return partition, auxiliary
+
+
+def vec0_auxiliary(conn: Any, table: str, name: str) -> str | None:
+    """The column of ``{table}_auxiliary`` that holds the auxiliary column ``name``, or None."""
+    names = [column[1:].split()[0] for column in _vec0_columns(conn, table) if column.startswith("+")]
+    return f"value{names.index(name):02d}" if name in names else None
 
 
 # The columns that this store and scripts/migrate_add_binary_quantization.py declare.
@@ -2606,6 +2612,24 @@ class SqliteVecStore(_SqliteConnMixin):
     # Pack-scoped raw export/import (#200)
     # ------------------------------------------------------------------
 
+    def _pack_rows(self, columns: str, pack_id: str) -> Any:
+        """A cursor over the rows of one pack. The rows have the alias ``v``."""
+        self._require_available()
+        shadow = _pack_rows_in_shadow(self._conn, self._table)
+        if shadow is None:
+            source = f"{self._table} v WHERE v.pack_id = ?"
+        else:
+            # Point reads in the order of a full scan. LIMIT keeps the ORDER BY of the inner
+            # query, which sorts the ids only and not the vectors.
+            source = (f"(SELECT node_id {shadow} ORDER BY chunk_id, chunk_offset LIMIT -1) p"  # noqa: S608
+                      f" CROSS JOIN {self._table} v ON v.node_id = p.node_id")
+        return self._conn.execute(f"SELECT {columns} FROM {source}", (pack_id,))  # noqa: S608
+
+    def pack_documents(self, pack_id: str) -> Iterator[tuple[str, str | None]]:
+        """The id and the text of every vector of one pack (#1165). Read all of it before the next write."""
+        for row in self._pack_rows("v.node_id, v.document", pack_id):
+            yield row["node_id"], row["document"]
+
     def export_pack_vectors(self, pack_id: str) -> list[dict[str, Any]]:
         """Every vector this pack owns, embeddings included. See
         ``_vector_base.py``'s "pack-scoped raw vector export/import" contract.
@@ -2624,19 +2648,7 @@ class SqliteVecStore(_SqliteConnMixin):
         the ``embedding_bit`` table shapes), and it keeps ``embedding`` the
         same type across all three backends.
         """
-        self._require_available()
-        shadow = _pack_rows_in_shadow(self._conn, self._table)
-        if shadow is None:
-            source = f"{self._table} v WHERE v.pack_id = ?"
-        else:
-            # Point reads in the order of a full scan. LIMIT keeps the ORDER BY of the inner
-            # query, which sorts the ids only and not the vectors.
-            source = (f"(SELECT node_id {shadow} ORDER BY chunk_id, chunk_offset LIMIT -1) p"  # noqa: S608
-                      f" CROSS JOIN {self._table} v ON v.node_id = p.node_id")
-        rows = self._conn.execute(
-            f"SELECT v.node_id, v.embedding, v.document, v.metadata FROM {source}",  # noqa: S608
-            (pack_id,),
-        ).fetchall()
+        rows = self._pack_rows("v.node_id, v.embedding, v.document, v.metadata", pack_id).fetchall()
         records: list[dict[str, Any]] = []
         for row in rows:
             blob = bytes(row["embedding"])
