@@ -535,11 +535,14 @@ class Identity:
         if isinstance(found, dict):
             return found
         # 노드 BM25는 문서 표를 읽으므로 그래프에 없는 노드도 결과에 나온다(#951, #1204).
+        rows = []
         for space in self.spaces():
             props = (self.ctx["docs"].get_node_doc(space, node_id) or {}).get("properties")
             if isinstance(props, dict) and props.get("pack_id") == pack:
-                return {"space": space, **props}
-        return None
+                rows.append({**props, "space": space})  # 검색은 속성이 아니라 표의 공간으로 거른다
+        if len(rows) > 1:  # 결과에 공간이 없어 어느 행인지 정할 수 없다
+            raise EvalError("ambiguous_node")
+        return rows[0] if rows else None
 
     def _spaces(self) -> list[str]:
         """문서 표의 공간. 키가 (공간, id)라서 공간마다 물으면 표를 훑지 않는다."""
@@ -598,7 +601,9 @@ class Identity:
             pack = (item.metadata or {}).get("pack_id")
             if not (isinstance(pack, str) and pack and item.node_id):
                 continue
-            shown = [i for i, text in pieces.get((pack, item.node_id), {}).items()
+            # 재정렬은 글의 앞뒤 빈칸을 떼고 잇는다(reranker.py). 견줄 글도 뗀다.
+            found = {i: text.strip() for i, text in pieces.get((pack, item.node_id), {}).items()}
+            shown = [i for i, text in found.items()
                      if item.text and text and (self.node_row(i) or text[:200] in item.text)]
             groups = [self.group(i) for i in shown] or [self.group((pack, "node", item.node_id))]
             seen |= {same for same, _ in groups if same}
