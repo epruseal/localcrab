@@ -419,6 +419,10 @@ def _match_docs(
     ``row_cond`` (#810 HS1) is a SQL condition on ``d.node_id`` without binds.
     It is the only candidate entry, so the pruner never takes a document that
     the condition rejects (design 6.3).
+
+    ``CROSS JOIN`` keeps the full-text table as the outer loop (#1193). With a space
+    condition, SQLite can start at the (space, node_id) index of the documents instead. It
+    then opens the full-text search again for each node of the space.
     """
     match = '"' + term.replace('"', '""') + '"'
     # ?1 is the MATCH term, which appears twice. ?2 is the pack list (#914).
@@ -433,7 +437,7 @@ def _match_docs(
     row = conn.execute(
         f"SELECT (SELECT count(*) FROM {fts} WHERE {fts} MATCH ?1), count(*), "
         f"group_concat(d.doc_key, ' '), group_concat(d.dl, ' '){pack_col} "
-        f"FROM {fts} f JOIN {docs} d ON d.doc_key = f.rowid "
+        f"FROM {fts} f CROSS JOIN {docs} d ON d.doc_key = f.rowid "
         f"WHERE {fts} MATCH ?1 AND {cond}",
         params,
     ).fetchone()
