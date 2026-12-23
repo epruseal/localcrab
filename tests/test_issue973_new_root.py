@@ -146,7 +146,7 @@ def test_a_set_with_versions_gets_a_new_epoch(tmp_path, monkeypatch):
 @pytest.mark.parametrize("name", [
     "ledger.json", "single.db", "opencrab.db", "vectors.db", "single.db-wal", "single.db.lifetime.lock",
     "single.db.restore-saved-1", "data-dir-id", "delete-pack-journals", "packs/a.json", "graph.kuzu", "notes.txt",
-    "single-root.new", "single-root.new/MANIFEST.json",
+    "single-root.new", "single-root.new/MANIFEST.json", "write.lock/a.txt", "billing.db.lock/a.txt",
 ])
 def test_a_folder_with_any_other_file_is_not_new(lost, name):
     target = lost.folder / name
@@ -303,11 +303,59 @@ def test_a_file_made_during_the_copy_is_refused(lost, monkeypatch):
     assert set(os.listdir(lost.folder)) - LOCKS == {"opencrab.db"}
 
 
-def test_a_file_made_during_the_moves_is_reported(lost, monkeypatch):
-    """마지막 확인 뒤에 다른 프로세스가 다섯 파일을 만들면 성공이라고 하지 않는다."""
+@pytest.mark.parametrize("name", ["opencrab.db", "vectors.db", "notes.txt", "single-root.new/notes.txt"])
+def test_a_file_made_during_the_moves_is_reported(lost, monkeypatch, name):
+    """마지막 확인 뒤에 다른 프로세스가 파일을 만들면 성공이라고 하지 않는다. 치우고 다시 실행하면 끝난다."""
     from opencrab.stores import _single_layout as layout
 
-    patched(monkeypatch, layout, "_move_all", before=lambda: (lost.folder / "opencrab.db").write_bytes(b"x"))
+    with monkeypatch.context() as patch:
+        patched(patch, layout, "_move_all", before=lambda: (lost.folder / name).write_bytes(b"x"))
+        rc, said = restore(lost.set_dir, settings_for(lost.folder))
+    assert rc == 2 and name in said
+    assert (lost.folder / name).read_bytes() == b"x"
+    (lost.folder / name).unlink()
+    rc, said = restore(lost.set_dir, settings_for(lost.folder))
+    assert rc == 0, said
+    assert set(os.listdir(lost.folder)) - LOCKS == ROOT_FILES
+
+
+def test_a_copy_that_disappears_before_its_move_is_reported(lost, monkeypatch):
+    from opencrab.stores import _single_layout as layout
+
+    patched(monkeypatch, layout, "_move_all", before=lambda: (lost.folder / "single-root.new" / "billing.db").unlink())
+    rc, said = restore(lost.set_dir, settings_for(lost.folder))
+    assert rc == 2 and "billing.db is missing" in said
+
+
+def test_the_exit_code_tells_whether_a_file_was_placed(lost, monkeypatch):
+    """첫 파일의 자리를 남이 먼저 차지하면 1, 모두 놓은 뒤에 잠금을 풀다 실패하면 2다."""
+    from opencrab.stores import _single_layout as layout
+    from opencrab.stores import single_restore
+
+    with monkeypatch.context() as patch:
+        patched(patch, layout, "_move_all", before=lambda: (lost.folder / "ledger.json").write_text("mine"))
+        rc, said = restore(lost.set_dir, settings_for(lost.folder))
+    assert rc == 1 and "ledger.json" in said
+    assert set(os.listdir(lost.folder)) - LOCKS == {"ledger.json"} and (lost.folder / "ledger.json").read_text() == "mine"
+    (lost.folder / "ledger.json").unlink()
+
+    @contextlib.contextmanager
+    def failing_release(*_args, **_kwargs):
+        yield
+        raise OSError("release failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(single_restore, "file_lock", failing_release)
+        rc, said = restore(lost.set_dir, settings_for(lost.folder))
+    assert rc == 2 and "release failed" in said
+    _close_all(_make_four(settings_for(lost.folder)))
+
+
+def test_a_root_that_is_not_found_after_the_moves_is_not_a_success(lost, monkeypatch):
+    """잠금을 푼 뒤 결속을 확인하기 전에 다른 프로세스가 다섯 파일을 만든 경우다."""
+    from opencrab.stores import _single_layout as layout
+
+    patched(monkeypatch, layout, "place", after=lambda: (lost.folder / "opencrab.db").write_bytes(b"x"))
     rc, said = restore(lost.set_dir, settings_for(lost.folder))
     assert rc == 2 and "opencrab.db must not be" in said
 
@@ -374,6 +422,7 @@ def test_init_refuses_a_folder_that_a_restore_is_making(lost, monkeypatch, state
     result = CliRunner().invoke(cli.main, ["init"])
     assert result.exit_code == 1 and "Cannot set up" in result.output, result.output
     assert not {"opencrab.db", "graph.db"} & set(os.listdir(lost.folder))
+    assert os.listdir(work) == []  # 데이터 폴더에서 실행할 수도 있으므로 .env도 잠금 안에서만 만든다.
 
 
 def test_a_busy_layout_lock_is_refused(lost, monkeypatch):
@@ -600,12 +649,31 @@ def lose_waiting(folder):
     (folder / "single-root.new" / "marker.json").unlink()
 
 
+def add_a_file_to_the_copies(folder):
+    (folder / "single-root.new" / "notes.txt").write_text("mine")
+
+
+def link_the_list(folder):
+    moves = folder / "single-root.new" / "moves.json"
+    shutil.copy(moves, folder.parent / "moves.json")
+    moves.unlink()
+    moves.symlink_to(folder.parent / "moves.json")
+
+
+def folder_as_the_marker(folder):
+    marker = folder / "single-root.new" / "made-by-localcrab"
+    marker.unlink()
+    marker.mkdir()
+
+
 def add_a_registry(folder):
     (folder / "opencrab.db").write_bytes(b"")
 
 
-@pytest.mark.parametrize("change", [damage_waiting, link_waiting, change_ledger, empty_list, lose_waiting, add_a_registry],
-                         ids=lambda change: change.__name__)
+@pytest.mark.parametrize("change", [
+    damage_waiting, link_waiting, change_ledger, empty_list, lose_waiting, add_a_registry, add_a_file_to_the_copies,
+    link_the_list, folder_as_the_marker,
+], ids=lambda change: change.__name__)
 def test_a_changed_folder_is_not_finished(lost, monkeypatch, change):
     stop_midway(lost, monkeypatch)
     change(lost.folder)
@@ -778,7 +846,8 @@ def test_backup_reads_the_layout_of_the_folder_it_is_given(tmp_path, monkeypatch
     get_settings.cache_clear()
     assert get_settings().local_data_dir == str(default)
     assert _main(["--data-dir", str(target), "--list"]) == 0
-    assert ("graph.db" in capsys.readouterr().out) is (given == "five")
+    listed = capsys.readouterr().out
+    assert ("graph.db" in listed, "single.db" in listed) == (given == "five", given == "single")
     assert _main(["--data-dir", str(target), "--to", str(dest)]) == 0, capsys.readouterr().err
     (made,) = dest.iterdir()
     assert (made / "single.db").exists() is (given == "single")

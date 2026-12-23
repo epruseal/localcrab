@@ -331,8 +331,9 @@ def _verify_binding(settings: Any, say: Callable[[str], None]) -> int:
     from opencrab.stores.factory import hold_single_file
 
     try:
-        with hold_single_file(settings):
-            pass
+        with hold_single_file(settings) as shared:
+            if shared is None:  # 폴더에서 찾은 값이 비었다. 단일 root로 읽히지 않는다.
+                raise RuntimeError(layout.refusal_advice(settings.local_data_dir) or "the folder is not a single root")
     except Exception as exc:
         say(f"결속 검증 실패: {exc}")
         return RC_FAILED
@@ -438,6 +439,21 @@ def _build_staging(root: Path, files: dict[str, tuple[Path, str]]) -> None:
         raise _RefusedError("임시 복사본이 세트와 다르다: " + "; ".join(problems))
 
 
+def _place_new_root(root: Path, files: dict[str, tuple[Path, str]]) -> None:
+    """빈 폴더에 root를 만든다. 첫 파일을 놓기 전에 실패하면 임시 폴더를 치운다."""
+    _refuse_used_folder(root)
+    try:
+        _build_staging(root, files)
+        _refuse_used_folder(root)  # 복사하는 동안 다른 프로세스가 파일을 만들었을 수 있다.
+        layout.place(root, "restore")
+    except layout.StartedError:
+        raise
+    except Exception:
+        with suppress(OSError, layout.LayoutError):
+            layout.discard_staging(root)
+        raise
+
+
 def _restore_into_new_folder(set_dir: Path, settings: Any, *, apply: bool, say: Callable[[str], None]) -> int:
     """새 폴더에 root를 만든다. 첫 파일을 옮기기 전의 실패는 거부(1)이고 그 뒤는 오류(2)다."""
     root = _new_root_folder(settings)
@@ -456,28 +472,24 @@ def _restore_into_new_folder(set_dir: Path, settings: Any, *, apply: bool, say: 
         say("dry-run이다. 폴더를 바꾸지 않았다. 적용하려면 --apply를 붙인다.")
         return RC_OK
     root.mkdir(parents=True, exist_ok=True)
-    with file_lock(layout.LAYOUT_LOCK, str(root), timeout=_WRITE_LOCK_TIMEOUT):
-        try:
-            if layout.unfinished(root):  # 잠금을 기다리는 동안 다른 명령이 끊겼거나 끝났을 수 있다.
+    started = False
+    try:
+        with file_lock(layout.LAYOUT_LOCK, str(root), timeout=_WRITE_LOCK_TIMEOUT):
+            started = layout.unfinished(root)  # 잠금을 기다리는 동안 다른 명령이 끊겼거나 끝났을 수 있다.
+            if started:
                 say(f"끊긴 명령을 마쳤다: {layout.finish_stopped(root)}")
             else:
-                _refuse_used_folder(root)
-                _build_staging(root, files or _set_files(set_dir)[1])
-                _refuse_used_folder(root)  # 복사하는 동안 다른 프로세스가 파일을 만들었을 수 있다.
-                layout.place(root, "restore")
-            if not layout.detected_single_file(str(root)):
-                raise layout.LayoutError(layout.refusal_advice(str(root)) or "the new folder is not a complete root")
-        except Exception as exc:
-            if isinstance(exc, _RefusedError) or not os.path.lexists(root / layout.LEDGER):
-                with suppress(OSError, layout.LayoutError):
-                    layout.discard_staging(root)
-                say(f"거부: 파일을 놓기 전에 실패했다: {exc}")
-                return RC_REFUSED
-            say(
-                f"오류: 파일을 놓다가 실패했다: {exc}. 원인을 없앤 뒤 같은 명령을 다시 실행한다. "
-                "그래도 되지 않으면 폴더를 비우고 세트를 다시 복원한다"
-            )
-            return RC_FAILED
+                _place_new_root(root, files or _set_files(set_dir)[1])
+                started = True
+    except Exception as exc:
+        if not started and not isinstance(exc, layout.StartedError):
+            say(f"거부: 파일을 놓기 전에 실패했다: {exc}")
+            return RC_REFUSED
+        say(
+            f"오류: 파일을 놓기 시작한 뒤에 실패했다: {exc}. 원인을 없앤 뒤 같은 명령을 다시 실행한다. "
+            "그래도 되지 않으면 폴더를 비우고 세트를 다시 복원한다"
+        )
+        return RC_FAILED
     settings.detect_single_file()
     rc = _verify_binding(settings, say)
     if rc == RC_OK:

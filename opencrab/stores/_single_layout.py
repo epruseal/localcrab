@@ -31,12 +31,22 @@ _LIFETIME_LOCK = "single.db.lifetime.lock"
 # 옮기는 순서다. 대장이 처음이고 DB가 마지막이다.
 NEW_ROOT_FILES = (LEDGER, "manifest.json", "marker.json", _LIFETIME_LOCK, BILLING, SINGLE)
 
-_FIVE_FILE_STORES = ("graph.db", "doc_store.db", "opencrab.db")
 _SIDECARS = ("-wal", "-shm", "-journal")
+# 임시 폴더에 있을 수 있는 이름의 전부다.
+_STAGED = frozenset({
+    _OWNER, _MOVES, f"{_MOVES}.tmp", *NEW_ROOT_FILES,
+    *(f"{name}{suffix}" for name in (SINGLE, BILLING) for suffix in _SIDECARS),
+})
+
+_FIVE_FILE_STORES = ("graph.db", "doc_store.db", "opencrab.db")
 
 
 class LayoutError(RuntimeError):
     """폴더의 상태가 새 root를 놓는 규칙과 맞지 않는다."""
+
+
+class StartedError(LayoutError):
+    """첫 파일을 놓은 뒤에 실패했다."""
 
 
 def detected_single_file(folder: str) -> str:
@@ -85,29 +95,44 @@ def refusal_advice(folder: str) -> str:
 
 
 def other_names(root: Path, known: tuple[str, ...] = ()) -> list[str]:
-    """폴더에서 잠금 파일, 이 모듈의 임시 폴더, ``known``이 아닌 이름을 찾는다. 하나라도 있으면 새 폴더가 아니다."""
-    names = set(os.listdir(root)) if os.path.lexists(root) else set()
-    found = names - {*_LOCKS, STAGING, *known}
-    if not _own_staging(root / STAGING):
-        found.add(STAGING)
-    return sorted(found)
+    """``root``와 임시 폴더에서 이 모듈의 것이 아닌 이름을 찾는다. 하나라도 있으면 새 폴더가 아니다.
+
+    잠금 파일, ``known``, 임시 폴더의 정해진 파일만 이 모듈의 것이다. 이름이 같아도 일반 파일이 아니면 아니다.
+    """
+    if not os.path.lexists(root):
+        return []
+    return [name for name in _strangers(root, {*_LOCKS, *known}) if name != STAGING] + _strangers_in_staging(root)
 
 
-def _own_staging(staging: Path) -> bool:
-    """임시 폴더가 없거나 이 모듈이 만든 것이면 참이다. 빈 폴더는 표식을 쓰기 전에 끊긴 것이다."""
+def _strangers(folder: Path, known: set[str] | frozenset[str]) -> list[str]:
+    def regular(name: str) -> bool:
+        try:
+            return stat.S_ISREG(os.lstat(folder / name).st_mode)
+        except FileNotFoundError:  # 새 root를 연 프로세스가 곁파일을 지웠다.
+            return True
+
+    return sorted(name for name in os.listdir(folder) if name not in known or not regular(name))
+
+
+def _strangers_in_staging(root: Path) -> list[str]:
+    staging = root / STAGING
     if not os.path.lexists(staging):
-        return True
+        return []
     if staging.is_symlink() or not staging.is_dir():
-        return False
-    names = os.listdir(staging)
-    return not names or _OWNER in names
+        return [STAGING]
+    if not os.listdir(staging):
+        return []  # 표식을 쓰기 전에 끊긴 것이다.
+    if not os.path.lexists(staging / _OWNER):
+        return [STAGING]
+    return [f"{STAGING}/{name}" for name in _strangers(staging, _STAGED)]
 
 
 def discard_staging(root: Path) -> None:
     """이 모듈이 만든 임시 폴더를 지운다. 목록을 처음, 표식을 마지막에 지워 끊겨도 다시 지울 수 있다."""
     staging = root / STAGING
-    if not _own_staging(staging):
-        raise LayoutError(f"{STAGING} was not made by this command. Move it away, then run the command again.")
+    foreign = _strangers_in_staging(root)
+    if foreign:
+        raise LayoutError(f"{', '.join(foreign)} was not made by this command. Move it away, then run the command again.")
     if os.path.lexists(staging):
         for path in sorted(staging.iterdir(), key=lambda item: (item.name == _OWNER, item.name != _MOVES)):
             os.unlink(path)
@@ -213,21 +238,33 @@ def place(root: Path, command: str) -> None:
 
 
 def _move_all(root: Path) -> None:
-    staging = root / STAGING
-    for name in NEW_ROOT_FILES:
-        old, new = staging / name, root / name
-        if not os.path.lexists(old):
-            continue
-        # 링크를 걸고 옛 이름을 지운다. rename과 달리 그 사이에 생긴 파일을 덮어쓰지 않는다.
-        try:
-            os.link(old, new)
-        except FileExistsError:
-            if not os.path.samestat(os.lstat(old), os.lstat(new)):
-                raise LayoutError(f"another process made {name} in {root}") from None
-        _fsync(root)
-        os.unlink(old)
-        _fsync(staging)
-    with suppress(OSError):  # 남아도 root는 온전하다.
+    staging, started = root / STAGING, False
+    try:
+        for name in NEW_ROOT_FILES:
+            old, new = staging / name, root / name
+            if not os.path.lexists(old):
+                if not os.path.lexists(new):
+                    raise LayoutError(f"{name} is missing")
+                continue
+            # 링크를 걸고 옛 이름을 지운다. rename과 달리 그 사이에 생긴 파일을 덮어쓰지 않는다.
+            try:
+                os.link(old, new)
+            except FileExistsError:
+                if not os.path.samestat(os.lstat(old), os.lstat(new)):
+                    raise LayoutError(f"another process made {name} in {root}") from None
+            started = True
+            _fsync(root)
+            os.unlink(old)
+            _fsync(staging)
+        # 잠금을 지키지 않는 프로세스가 마지막 확인 뒤에 만든 파일을 찾는다. 새 root를 이미 연 프로세스의 곁파일은 괜찮다.
+        found = other_names(root, (*NEW_ROOT_FILES, *(f"{name}{suffix}" for name in (SINGLE, BILLING) for suffix in _SIDECARS)))
+        if found:
+            raise LayoutError(f"another process made {', '.join(found)} in {root}")
+    except Exception as exc:
+        if started:
+            raise StartedError(str(exc)) from exc
+        raise
+    with suppress(OSError, LayoutError):  # 남아도 root는 온전하다.
         discard_staging(root)
 
 

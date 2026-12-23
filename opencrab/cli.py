@@ -390,32 +390,68 @@ def init(force: bool) -> None:
         _say((str(exc), "red"), to=err_console)
         raise SystemExit(1) from exc
 
-    if dst.exists() and not force:
-        console.print(
-            "[yellow].env already exists. Use --force to overwrite.[/yellow]"
-        )
-    else:
-        if src.exists():
-            shutil.copy(src, dst)
-            _say((f"Created {dst}", "green"))
+    with _folder_for_setup(cfg):
+        if dst.exists() and not force:
+            console.print(
+                "[yellow].env already exists. Use --force to overwrite.[/yellow]"
+            )
         else:
-            _write_default_env(dst)
-            _say((f"Created default {dst}", "green"))
+            if src.exists():
+                shutil.copy(src, dst)
+                _say((f"Created {dst}", "green"))
+            else:
+                _write_default_env(dst)
+                _say((f"Created default {dst}", "green"))
 
-    console.print(
-        Panel(
-            "[bold]Next steps:[/bold]\n\n"
-            "1. Optional: edit [cyan].env[/cyan] to change LOCAL_DATA_DIR.\n"
-            "2. Add to Claude Code MCP config:\n"
-            "   [cyan]claude mcp add opencrab -- opencrab serve[/cyan]\n"
-            "3. Seed example data:\n"
-            "   [cyan]python scripts/seed_ontology.py[/cyan]",
-            title="OpenCrab Setup",
-            border_style="green",
+        console.print(
+            Panel(
+                "[bold]Next steps:[/bold]\n\n"
+                "1. Optional: edit [cyan].env[/cyan] to change LOCAL_DATA_DIR.\n"
+                "2. Add to Claude Code MCP config:\n"
+                "   [cyan]claude mcp add opencrab -- opencrab serve[/cyan]\n"
+                "3. Seed example data:\n"
+                "   [cyan]python scripts/seed_ontology.py[/cyan]",
+                title="OpenCrab Setup",
+                border_style="green",
+            )
         )
-    )
 
-    _bootstrap_local_user(cfg)
+        _bootstrap_local_user(cfg)
+
+
+@contextlib.contextmanager
+def _folder_for_setup(cfg: Settings) -> Iterator[None]:
+    """로컬 데이터 폴더를 만들고 그 ``bootstrap.lock``을 쥔다. ``init``은 이 안에서만 파일을 쓴다.
+
+    같은 폴더에 root를 만드는 복원과 번갈아 돈다. ``.env``도 그 폴더에 생길 수 있다. 기다리는 동안 배치가 바뀌었을 수
+    있으므로 잠금을 얻은 뒤 거부 검사를 다시 한다.
+    """
+    if not cfg.is_local:
+        yield
+        return
+    from opencrab.locking import file_lock
+
+    # SQL 저장소는 읽기 명령도 열므로 폴더를 만들지 않는다(#990). 처음 쓰는 상태를 준비하는 init이 만든다.
+    try:
+        os.makedirs(cfg.local_data_dir, exist_ok=True)
+    except OSError as exc:
+        err_console.print(
+            f"Cannot create the data folder {cfg.local_data_dir}: {exc.strerror or exc}. "
+            "Set LOCAL_DATA_DIR to a folder that you can write, then run 'opencrab init' again.",
+            style="red",
+            markup=False,
+            soft_wrap=True,
+        )
+        raise SystemExit(1) from exc
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(file_lock("bootstrap.lock", cfg.local_data_dir, timeout=30))
+            cfg.detect_single_file()
+            _refuse_init_settings(cfg)
+        except (OSError, RuntimeError) as exc:
+            _say((f"Cannot set up {cfg.local_data_dir}: {exc}", "red"), to=err_console)
+            raise SystemExit(1) from exc
+        yield
 
 
 def _settings_after_init(dst: Path, src: Path, force: bool) -> Any:
@@ -470,36 +506,6 @@ def _bootstrap_local_user(cfg: Settings) -> None:
 
     ``cfg`` is the settings object that ``init`` checked. ``get_settings()`` can
     still hold the settings from before ``init`` wrote the .env file."""
-    if cfg.is_local:
-        # SQL 저장소는 읽기 명령도 열므로 폴더를 만들지 않는다(#990). 처음 쓰는 상태를 준비하는 init이 만든다.
-        try:
-            os.makedirs(cfg.local_data_dir, exist_ok=True)
-        except OSError as exc:
-            err_console.print(
-                f"Cannot create the data folder {cfg.local_data_dir}: {exc.strerror or exc}. "
-                "Set LOCAL_DATA_DIR to a folder that you can write, then run 'opencrab init' again.",
-                style="red",
-                markup=False,
-                soft_wrap=True,
-            )
-            raise SystemExit(1) from exc
-    with contextlib.ExitStack() as stack:
-        if cfg.is_local:
-            from opencrab.locking import file_lock
-
-            try:
-                # 같은 폴더에 root를 만드는 복원과 번갈아 돈다. 기다리는 동안 배치가 바뀌었을 수 있으므로 다시 본다.
-                stack.enter_context(file_lock("bootstrap.lock", cfg.local_data_dir, timeout=30))
-                cfg.detect_single_file()
-                _refuse_init_settings(cfg)
-            except (OSError, RuntimeError) as exc:
-                _say((f"Cannot set up {cfg.local_data_dir}: {exc}", "red"), to=err_console)
-                raise SystemExit(1) from exc
-        _create_local_user(cfg)
-
-
-def _create_local_user(cfg: Settings) -> None:
-    """``_bootstrap_local_user``의 본문이다. 로컬 폴더이면 호출자가 ``bootstrap.lock``을 쥔다."""
     from opencrab.auth import bootstrap_local_user_idempotent, get_local_user
     from opencrab.stores.factory import make_sql_store
 

@@ -329,7 +329,7 @@ _FIXED_INVENTORY: tuple[BackupTarget, ...] = (
 )
 
 
-def local_data_dir_inventory(settings: Any | None = None) -> list[BackupTarget]:
+def local_data_dir_inventory(settings: Any | None = None, *, data_dir: str | None = None) -> list[BackupTarget]:
     """Every artifact known to live under LOCAL_DATA_DIR, and what to do with it.
 
     This is the canonical list. ``docs/ARCHITECTURE.md`` points here instead
@@ -337,7 +337,8 @@ def local_data_dir_inventory(settings: Any | None = None) -> list[BackupTarget]:
     ``vectors.db`` fall out of the backup (#123).
 
     ``settings`` may only ADD a target. See the module docstring for why
-    filtering on the active backend is wrong.
+    filtering on the active backend is wrong. Without ``settings``, ``data_dir``
+    names the folder whose layout the configured settings must follow (#973).
     """
     targets = list(_FIXED_INVENTORY)
     known = {t.location for t in targets}
@@ -347,6 +348,8 @@ def local_data_dir_inventory(settings: Any | None = None) -> list[BackupTarget]:
             from opencrab.config import get_settings
 
             settings = get_settings()
+            if data_dir is not None:
+                settings = settings.at_folder(data_dir)
         except Exception as exc:
             # Fail closed. Falling back to the fixed list here would drop a
             # renamed VECTOR_DB_FILE and still report a complete backup --
@@ -2314,7 +2317,10 @@ def _main(argv: list[str] | None = None) -> int:
         # printed a traceback instead of the reason. local_data_dir_inventory
         # raises BackupError for that case on its own.
         try:
-            targets = list(_SINGLE_TARGETS) if _single_mode_settings(args.data_dir) is not None else local_data_dir_inventory(settings)
+            if _single_mode_settings(args.data_dir) is not None:
+                targets = list(_SINGLE_TARGETS)
+            else:
+                targets = local_data_dir_inventory(settings, data_dir=args.data_dir)
         except BackupError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
