@@ -108,7 +108,7 @@ def _plan_add_node(
 @tool(
     "ontology_add_node",
     {
-        "description": "Add or update a node in the MetaOntology graph.",
+        "description": "Add or update a node in the MetaOntology graph. A new Claim cannot have the status promoted.",
         "inputSchema": {
             "type": "object",
             "properties": {

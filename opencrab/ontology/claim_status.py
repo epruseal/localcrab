@@ -10,7 +10,7 @@ pack, decides the status there.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from typing import Any
 
 CLAIM = "Claim"
@@ -48,16 +48,24 @@ def status_of(properties: Mapping[str, Any]) -> Any:
     return CANDIDATE if status is None else status
 
 
-def shown_status(node_type: Any, properties: Mapping[str, Any] | None) -> str | None:
-    """The status that a search result shows: that of a claim that is no longer a candidate."""
-    if node_type != CLAIM or not properties:
-        return None
-    status = status_of(properties)
-    return status if isinstance(status, str) and status != CANDIDATE else None
+def show_status(metadata: MutableMapping[str, Any], node_type: Any, properties: Mapping[str, Any] | None) -> None:
+    """Put the status of the claim with these stored properties into the metadata of its search result.
+
+    A candidate gets no new key. The metadata can hold the ``status`` of a source with the same
+    id, which says nothing about the claim, so the claim decides. ``properties`` is None when the
+    query did not read the node.
+    """
+    if node_type != CLAIM or properties is None:
+        return
+    status = properties.get("status")
+    if status is None:
+        metadata.pop("status", None)
+    elif status != CANDIDATE or "status" in metadata:
+        metadata["status"] = status
 
 
 def is_promoted(node_type: Any, properties: Mapping[str, Any] | None) -> bool:
-    return shown_status(node_type, properties) == PROMOTED
+    return node_type == CLAIM and (properties or {}).get("status") == PROMOTED
 
 
 def refuse_new_promoted(node_type: str, properties: Mapping[str, Any] | None) -> None:
@@ -89,7 +97,7 @@ def evidence_rules() -> list[Any]:
     """The items of the ``relations`` section of the schema that ask for evidence (#1093)."""
     from opencrab.grammar.requirements import requirements_of
 
-    return [rule for rule in requirements_of(CLAIM) if rule.space == "evidence" and rule.min]
+    return [rule for rule in requirements_of(CLAIM) if rule.asks_evidence]
 
 
 def check_evidence(graph: Any, node_id: str, pack_id: str) -> None:

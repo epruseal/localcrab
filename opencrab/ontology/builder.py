@@ -443,8 +443,9 @@ class OntologyBuilder:
             properties, space=space, node_type=node_type,
             principal=principal, pack_id=pack_id, origin=origin,
         )
-        # The identity rule decides for an id that the graph has: the same claim again succeeds (#1090).
-        if origin == "client" and claim_status.is_promoted(node_type, props) and not self._graph_has_id(node_id):
+        # The identity rule decides for a node that this pack has: the same claim again succeeds (#1090).
+        # A node of another pack gets the answer of an absent one.
+        if origin == "client" and claim_status.is_promoted(node_type, props) and not self._pack_has_node(node_id, pack_id):
             claim_status.refuse_new_promoted(node_type, props)
 
         # Identity slot guard (#146, promoted to the gate in #148). Node
@@ -808,12 +809,15 @@ class OntologyBuilder:
         pack_id = str(stored.get("pack_id") or "")
         before = claim_status.status_of(stored)
         claim_status.check_change(before, status)
-        # The graph adds the id and the space to the properties. The other stores do not have them there.
-        properties = {key: value for key, value in stored.items() if key not in ("id", "space")}
+        space = stored.get("space") or "claim"
+        # The graph adds the id and the space to the properties. The document has them only when the writer gave them.
+        row = self._docs.get_node_doc(space, node_id) or {}
+        given = row.get("properties") or {}
+        properties = {key: value for key, value in stored.items() if key not in ("id", "space") or key in given}
         if before != status:
             properties["status"] = status
         return ClaimStatusChange(
-            node_id=node_id, before=before, after=status, space=stored.get("space") or "claim", pack_id=pack_id,
+            node_id=node_id, before=before, after=status, space=space, pack_id=pack_id,
             properties=properties, digest=digest,
             # A source with the id of the claim owns the vector of that id (#529).
             write_vector=not _same_pack_source(self._docs, node_id, pack_id),
@@ -837,20 +841,25 @@ class OntologyBuilder:
             _audit_details={"status_from": change.before, "status_to": change.after},
         )
         stores = receipt["stores"]
+        landed = not graph_write_failed(stores)
+        # An unavailable store keeps the old status too, so it counts here.
+        missed = store_write_failures(stores) or not store_write_succeeded(stores, "docs") or (
+            change.write_vector and not store_write_succeeded(stores, "vector"))
         return {
-            "node_id": node_id, "pack_id": change.pack_id, "previous_status": change.before, "status": change.after,
+            "node_id": node_id, "pack_id": change.pack_id, "previous_status": change.before,
+            "status": change.after if landed else change.before,
             "receipt_id": receipt["receipt_id"], "receipt_ts": receipt["receipt_ts"], "stores": stores,
             **({"refused": receipt["refused"]} if "refused" in receipt else {}),
-            **({"partial": True, "retry": claim_status.SEND_AGAIN} if store_write_failures(stores) else {}),
+            **({"partial": True, "retry": claim_status.SEND_AGAIN} if landed and missed else {}),
             "note": claim_status.FILE_WINS,
         }
 
-    def _graph_has_id(self, node_id: str) -> bool:
-        """Does the graph have a node with this id? An unreadable graph gives False."""
+    def _pack_has_node(self, node_id: str, pack_id: str) -> bool:
+        """Does the graph have a node with this id in this pack? An unreadable graph gives False."""
         try:
-            return bool(self._graph.get_node_digest(node_id))
-        except Exception as exc:  # noqa: BLE001 -- the graph write reports the failure of the store
-            logger.warning("graph digest read failed for %s: %s", node_id, type_or_action(exc))
+            return self._graph.get_node_by_id_scoped(node_id, [pack_id]) is not None
+        except Exception as exc:  # noqa: BLE001 -- the write is refused, so nothing is lost
+            logger.warning("graph node read failed for %s: %s", node_id, type_or_action(exc))
             return False
 
     def _graph_holds_node(

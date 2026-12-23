@@ -168,7 +168,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
         requirements.judge(node_id, node_type)
 
     def evidence_rules(rules):
-        return [rule for rule in rules if rule.space == "evidence" and rule.min]
+        return [rule for rule in rules if rule.asks_evidence]
 
     def traced(row):
         return (is_ref(row.get("id"), stored)

@@ -11,7 +11,6 @@ from sqlalchemy import text
 from opencrab.auth import Principal, create_user, principal_scope
 from opencrab.common.graph_identity import NodeIdentityConflict
 from opencrab.ontology import claim_status as rules
-from opencrab.pack import load as pack_load
 from opencrab.pack.gates.relations import count_rows
 from opencrab.pack.ownership import create_pack, get_pack, set_visibility
 from opencrab.schemas.loader import load_type_schema
@@ -22,6 +21,7 @@ from tests._version_env import OTHER, PACK, batch, law_item
 from tests._write_entry_env import Deployment
 from tests.test_issue1092_provenance import MODES, SQLITE_MODES, _World
 from tests.test_relation_requirements_1093 import _audited, _grade, _link, _row
+from tests.test_versions_write import _expected
 
 STATUSES = ("candidate", "validated", "promoted", "rejected")
 ALLOWED = {("candidate", "validated"), ("candidate", "rejected"), ("validated", "promoted"), ("validated", "rejected"),
@@ -277,6 +277,57 @@ def test_the_same_request_repairs_a_store_that_failed(dep, entry, store, name, m
     assert now["graph"]["status"] == now["docs"]["status"] == "promoted" and "promoted" in now["vector"][0]
 
 
+@pytest.mark.parametrize("dep", ["five"], indirect=True)
+def test_a_store_that_is_not_available_is_partial(dep, monkeypatch):
+    load(dep, [claim("c")])
+    monkeypatch.setattr(dep.vec, "_available", False)
+    out = change(dep, "mcp", "c", "validated")
+    assert out["partial"] and out["stores"]["vector"] == "unavailable" and out["status"] == "validated"
+    monkeypatch.undo()
+    assert "partial" not in change(dep, "mcp", "c", "validated")
+    assert "validated" in stores_of(dep, "c")["vector"][0]
+
+
+@one_store
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_write_that_is_rolled_back_keeps_the_status(dep, entry, monkeypatch):
+    load(dep, [claim("c")])
+    old = stores_of(dep, "c")
+    monkeypatch.setattr(dep.vec, "upsert_precomputed", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("secret")))
+    out = change(dep, entry, "c", "validated")
+    if entry == "rest":
+        assert out["code"] == 500 and "secret" not in json.dumps(out)
+    else:
+        assert out["error"] and (out["previous_status"], out["status"], "partial" in out) == ("candidate", "candidate", False)
+    assert stores_of(dep, "c") == old
+
+
+@every_store
+def test_the_document_keeps_the_id_and_the_space_that_the_writer_gave(dep):
+    given = {"statement": "c 밸브", "id": "c", "space": "claim"}
+    node = {"space": "claim", "node_type": "Claim", "node_id": "c", "properties": given}
+    assert dep.mcp("ontology_add_node", pack_id=PACK, **node)["stores"]["graph"] == "ok"
+    old = stores_of(dep, "c")
+    assert old["docs"].keys() >= given.keys()
+    change(dep, "mcp", "c", "validated")
+    assert stores_of(dep, "c")["docs"] == {**old["docs"], "status": "validated"}
+
+
+@every_store
+def test_the_keyword_index_has_the_new_status(dep):
+    load(dep, [claim("c"), claim("d", "validated")])
+
+    def found():
+        hits, _warnings = dep.make_hybrid(dep.vec, dep.graph, doc_store=dep.docs)._bm25_search_with_warnings(
+            "validated", None, 10, pack_ids=[PACK])
+        return {hit["node_id"] for hit in hits}
+
+    assert found() == {"d"}
+    for key, status in (("c", "validated"), ("d", "rejected")):
+        change(dep, "mcp", key, status)
+    assert found() == {"c"}
+
+
 @every_store
 def test_a_source_with_the_same_id_keeps_its_vector(dep):
     body = "밸브를 잠그는 원문"
@@ -420,6 +471,40 @@ def test_a_client_does_not_record_a_promoted_version(dep):
     assert out["items"][0]["result"] == "recorded"
 
 
+@one_store
+def test_a_stored_promoted_claim_keeps_its_version_writes(dep):
+    """대상이나 개정본을 새로 만들지 않는 요청은 저장된 상태가 무엇이든 앞과 같다."""
+    def record(given, channel, **change):
+        given["items"][0] |= change
+        with principal_scope(dep.principal):
+            return version_write.record_versions(given, graph=dep.graph, docs=dep.docs, vec=dep.vec, sql=dep.sql,
+                                                 principal=dep.principal, channel=channel)
+
+    [first] = record(_version("promoted", "promoted"), "loader")["items"]
+    assert record(_version("promoted", "promoted"), "mcp")["items"][0]["result"] == "unchanged"
+    later = law_item(version_key="rev2", body="다음 본문", valid_from="2027-01-01")
+    later["target"] = _version("promoted", None)["items"][0]["target"]
+    later["content"] |= {"node_type": "Claim", "properties": {"statement": "x"}}
+    preview = record(batch(later, dry_run=True), "mcp")["items"][0]
+    assert preview["result"] == "recorded", preview
+    assert record(batch(later), "mcp")["items"][0]["result"] == "recorded"
+    later["version"]["version_key"], later["content"]["properties"]["status"] = "rev3", "promoted"
+    preview = record(batch(later, dry_run=True), "mcp")["items"][0]
+    assert preview["result"] == "invalid_request" and REFUSED in preview["detail"]
+    gone = law_item(op="retract", expected=_expected(dep.env, first["version_id"]))
+    gone["target"] = later["target"]
+    assert record(batch(gone), "mcp")["items"][0]["result"] == "retracted"
+
+
+@every_store
+def test_the_refusal_does_not_show_the_node_of_another_pack(dep):
+    other = create_user(dep.sql, "someone")
+    create_pack(dep.sql, other, "hidden")
+    raw_write(dep.sql, lambda: dep.graph.upsert_node("Claim", "taken", {"pack_id": "hidden", "statement": "x"}, "claim"), "hidden")
+    taken, absent = (dep.mcp("ontology_add_node", pack_id=PACK, **_node(key, "promoted")) for key in ("taken", "absent"))
+    assert taken == absent and REFUSED in taken["error"]
+
+
 @every_store
 def test_a_load_writes_the_status_of_the_file(dep):
     pack = SimpleNamespace(nodes=[claim("c", "promoted")], chunks=[])
@@ -446,6 +531,11 @@ def test_a_search_result_shows_a_status_that_is_not_the_default(dep):
             assert found[key].get("status") in ({status} if key != "candidate" else {None, "candidate"}), (key, options)
     dep.mcp("ontology_set_claim_status", node_id="promoted", status="rejected")
     assert dep.world.results("밸브는 잠겨 있다", use_bm25=False)["promoted"]["status"] == "rejected"
+    # 같은 id의 원문이 제 메타데이터에 적은 status는 주장의 상태가 아니다.
+    chunk = {"id": "none", "document_id": "none", "text": "밸브는 잠겨 있다 none 원문",
+             "metadata": {"space": "claim", "evidence_index": 2, "status": "promoted"}}
+    dep.world.load(SimpleNamespace(nodes=[], chunks=[chunk]))
+    assert "status" not in dep.world.results("밸브는 잠겨 있다")["none"]
     lines = _run(dep, "query", "밸브는 잠겨 있다", "--pack-id", PACK, "--limit", "20").output.splitlines()
     [line] = [each for each in lines if "node=validated " in each]
     assert line.rstrip().endswith("status=validated")
@@ -489,7 +579,3 @@ def test_a_pack_without_a_promoted_claim_has_no_new_line(tmp_path):
     assert graded["promoted_without_evidence"] == {"count": 0, "samples": []}
     assert not any("promoted" in line for line in graded["report"])
 
-
-def test_the_loader_module_keeps_its_source_check():
-    """상태 변경은 적재기와 같은 검사로 원문의 벡터를 지킨다."""
-    assert callable(pack_load._same_pack_source)

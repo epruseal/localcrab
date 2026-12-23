@@ -348,6 +348,12 @@ def _claim_without_evidence(w):
     w.close()
 
 
+def _promoted_without_evidence(w):
+    _claim_without_evidence(w)
+    w.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.status', 'promoted') "
+                   "WHERE node_id = ?", (f"{A}-claim",))
+
+
 def _registry_missing(w):
     w.run("sql", "DELETE FROM ontology_nodes WHERE node_id = ?", (f"{A}-e3",))
 
@@ -378,6 +384,7 @@ DEFECTS = {
     "edge_endpoint_owner_differs": (_edge_owner, "warn", f"{B}-e3", {A, B}),
     "edge_not_in_grammar": (_edge_grammar, "warn", f"{A}-e1 -[supports]-> {A}-e2", {A}),
     "relation_requirement": (_claim_without_evidence, "warn", f"{A}-claim", {A}),
+    "claim_promoted_without_evidence": (_promoted_without_evidence, "warn", f"{A}-claim", {A}),
     "graph_missing": (_graph_missing, "fail", f"{A}-e3", {A}),
     "document_missing": (_document_missing, "fail", f"{A}-e3", {A}),
     "document_type_differs": (_document_type, "fail", f"{A}-e3", {A}),

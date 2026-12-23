@@ -1611,8 +1611,7 @@ class HybridQuery:
             if origin:
                 metadata[_provenance.KEY] = origin
             node_type = (parts.node_type if parts is not None else None) or (node_props or {}).get("node_type")
-            if status := _claim_status.shown_status(node_type, node_props):
-                metadata["status"] = status  # #1090: a claim without one here is a candidate.
+            _claim_status.show_status(metadata, node_type, node_props)  # #1090
             members = item.get(_FOLDED_MEMBERS) or []
             member_results = [to_result(member) for member in members]
             if members:

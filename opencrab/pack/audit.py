@@ -517,7 +517,7 @@ class _Audit:
         for node_id, node_type, raw in self.store.nodes.of_types(types, self.pack):
             if (owner := _owner(raw)) is not None and (unmet := self.requirements.judge(node_id, node_type)):
                 self.found.add("relation_requirement", {owner}, node_id)
-                if node_type == CLAIM and any(rule.space == "evidence" and rule.min for rule in unmet):
+                if node_type == CLAIM and any(rule.asks_evidence for rule in unmet):
                     no_evidence[node_id] = owner
         # 상태는 근거가 없는 주장만 읽는다(#1090). 거의 모든 주장에는 근거가 있다.
         status = SQLITE.json_get_safe("properties", "status")
