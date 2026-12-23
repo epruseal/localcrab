@@ -312,7 +312,7 @@ class _SqliteConnMixin:
             if immediate and exclusive:
                 raise ValueError("immediate and exclusive transactions are mutually exclusive")
             if (immediate or exclusive) and conn.in_transaction:
-                raise RuntimeError("nested graph transaction is not allowed")
+                raise RuntimeError("nested transaction is not allowed: this connection has a transaction that has not ended")
             try:
                 if immediate:
                     conn.execute("BEGIN IMMEDIATE")

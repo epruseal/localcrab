@@ -56,7 +56,7 @@ def _report(store, version=None):
 
 
 def _search(store, version=None):
-    return store.search_nodes("beam", ["name"], pack_ids=["p"], version=version or _Version())
+    return store.search_nodes("beam", pack_ids=["p"], fields=("name",), version=version or _Version())
 
 
 def _packs(store, version=None):
@@ -82,7 +82,7 @@ def test_a_refused_transaction_keeps_the_writes_of_the_caller(tmp_path, cls, mod
     conn.commit()
     conn.execute("BEGIN")
     conn.execute("INSERT INTO mine VALUES (1)")
-    with pytest.raises(error, match="nested|mutually exclusive"):
+    with pytest.raises(error, match="a transaction that has not ended|mutually exclusive"):
         with store._tx(**mode):
             raise AssertionError("the block must not run")
     assert conn.in_transaction
