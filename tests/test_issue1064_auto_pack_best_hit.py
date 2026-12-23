@@ -233,6 +233,9 @@ def test_a_short_question_in_a_title_still_counts():
     texts = {"right": ["Zephyr badge score: 80"], "other": ["badge of honour"], "third": ["the score"]}
     for question in ("zephyr badge score", "zephyr badge score?", "zephyr badge score ?", "- zephyr badge score !"):
         assert choose(question, texts) == ("right", ["badge", "score", "zephyr"])
+    # 가운데의 문장부호도 낱말로 세지 않는다.
+    texts["right"] = ["Zephyr badge - score: 80"]
+    assert choose("zephyr badge - score", texts) == ("right", ["badge", "score", "zephyr"])
 
 
 def test_a_name_with_a_particle_in_the_text_counts():
