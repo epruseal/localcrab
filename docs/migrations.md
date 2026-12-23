@@ -895,7 +895,7 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 | `VECTOR_BACKEND=pgvector`, `STORAGE_MODE=pg`, Windows, `?`가 있는 경로, 하드 링크가 없는 파일 시스템 | 전과 같다 |
 | 앞의 `init`이나 복원이 파일을 놓다 끊겼다 | 남은 파일을 마저 놓는다. 다른 파일이 끼어들었거나 내용이 바뀌었으면 거부한다 |
 
-- **`init` 전의 다른 명령은 새 폴더에 파일을 만들지 않는다.** `status`, `user add`, `user list`, `token list`, `packs repair-registry`, `packs repair-anchors`는 전에 빈 DB를 만들었다. 이제 종료 코드 1로 끝나고 `opencrab init`을 안내한다. 위 표에서 전과 같은 설정은 그대로다.
+- **`init` 전의 다른 명령은 새 폴더에 파일을 만들지 않는다.** `status`, `user add`, `user list`, `token list`, `packs repair-registry`, `packs repair-anchors`, `extract --dry-run`은 전에 빈 DB를 만들었다. 이제 `extract --dry-run`은 저장소를 열지 않고 미리보기를 하고, 나머지는 종료 코드 1로 끝나고 `opencrab init`을 안내한다. 위 표에서 전과 같은 설정은 그대로다.
 - 단일 파일은 노드와 원문을 벡터까지 한 번에 저장한다. 임베딩 서버도 `gguf`도 없으면 쓰기를 거부한다. 다섯 파일은 벡터 없이 저장했다. `scripts/import_obsidian_vault.py`는 전부터 벡터를 만들지 않으므로 임베딩 없이도 저장한다.
 - 단일 파일로 시작한 뒤에는 `VECTOR_BACKEND=pgvector`를 켤 수 없다. PostgreSQL 이관 도구는 아직 단일 파일을 읽지 않는다. PostgreSQL을 쓸 계획이면 그 설정으로 시작한다.
 - 벡터 표는 벡터 저장소를 처음 열 때 만든다. `opencrab status`나 질의도 연다. 그 전에는 `EMBED_DIM`과 `VECTOR_COLLECTION`을 바꿀 수 있다. 그 뒤에 바꾸면 거부한다. 아직 쓴 것이 없으면 폴더를 비우고 `opencrab init`을 다시 실행한다. `VECTOR_ANN=binary`가 쓰는 열도 이때만 생긴다. 나중에 더하는 스크립트는 단일 파일을 거부한다. 빈 표 `vector_table_pending`이 아직 만들지 않았다는 표식이다. 이 표식도 벡터 표도 없으면 유실로 보고 열지 않는다.

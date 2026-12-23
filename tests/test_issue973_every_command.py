@@ -76,7 +76,8 @@ def test_only_init_makes_a_database_in_a_new_folder(tmp_path, state) -> None:
     assert {name: r["made"] for name, r in report.items() if r["made"]} == {}
     for name in _OPENS_STORES:
         got = report[name]
-        assert got["code"] == 1 and "opencrab init" in got["output"] and got["crash"] == "", (name, got)
+        reason = "local_principal" if name == "packs register" else "opencrab init"
+        assert got["code"] == 1 and reason in got["output"] and got["crash"] == "", (name, got)
     folders = [path for path in tmp_path.glob("*/data") if any(path.glob("*.db*"))]
     assert len(folders) == 1 and (folders[0] / "single.db").exists()  # init의 폴더다.
 

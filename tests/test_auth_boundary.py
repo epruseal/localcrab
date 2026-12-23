@@ -274,10 +274,13 @@ class TestCliWriteActor:
         """--dry-run writes nothing; requiring a principal there would break a
         command that works today."""
         (src_dir / "a.md").write_text("x")
+        before = os.listdir(env)
         result = CliRunner().invoke(
             main, ["extract", str(src_dir / "a.md"), "--dry-run", "--api-key", "sk-test"]
         )
+        assert "Extracting ontology from 1 file(s)" in result.output, result.output
         assert "opencrab init" not in result.output
+        assert os.listdir(env) == before
 
     def test_admin_commands_need_no_local_user(self, env):
         """They are how a local user comes to exist -- gating them would be a

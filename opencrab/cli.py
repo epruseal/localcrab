@@ -1130,11 +1130,13 @@ def extract(
             raise SystemExit(1) from exc
 
     cfg = get_settings()
-    stores = _make_stores(cfg, graph=True, doc=True, sql=True)
-    graph, doc, sql = stores.graph, stores.doc, stores.sql
-    builder = OntologyBuilder(graph, doc, sql)
+    graph = doc = sql = builder = target_pack_id = None
+    if not dry_run:  # 미리보기는 저장소를 쓰지 않는다. 새 폴더에 파일을 만들지 않게 열지도 않는다(#973).
+        stores = _make_stores(cfg, graph=True, doc=True, sql=True)
+        graph, doc, sql = stores.graph, stores.doc, stores.sql
+        builder = OntologyBuilder(graph, doc, sql)
+        target_pack_id = resolve_write_pack(sql, principal, pack_id)
     extractor = LLMExtractor(api_key=api_key, model=model)
-    target_pack_id = resolve_write_pack(sql, principal, pack_id) if principal else None
 
     extensions = [e.strip() for e in extension.split(",")]
     files, refused = _discover_source_files(path, recursive, extension, cfg.local_data_dir)
