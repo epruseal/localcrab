@@ -59,12 +59,17 @@ def _plan(world: World, pack: str = A, **kwargs: Any) -> delete_plan.Plan:
     return delete_plan.plan(world.settings, world.principal, pack, **kwargs)
 
 
+def _stores(world: World) -> SimpleNamespace:
+    """열린 저장소 넷을 명령이 주는 모양으로 낸다."""
+    graph, docs, vec, sql = world.stores
+    return SimpleNamespace(graph=graph, doc=docs, vector=vec, sql=sql)
+
+
 def _apply(world: World, plan: delete_plan.Plan, sha: str | None = None) -> dict[str, Any]:
     world.open()
-    graph, docs, vec, sql = world.stores
     try:
-        return delete_plan.apply(world.settings, SimpleNamespace(graph=graph, doc=docs, vector=vec, sql=sql), plan,
-                                 plan_sha256=sha or plan.sha256, backup_to=str(world.backups))
+        return delete_plan.apply(world.settings, _stores(world), plan, plan_sha256=sha or plan.sha256,
+                                 backup_to=str(world.backups))
     finally:
         world.close()
 
