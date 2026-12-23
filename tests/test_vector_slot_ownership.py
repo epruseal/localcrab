@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from _vec_helpers import build_vector_store
 
@@ -370,6 +372,55 @@ class TestNonePackIdIsStoredAsUnowned:
         store.upsert_texts(texts=["값"], metadatas=[{"pack_id": None}], ids=["n"])
         store.upsert_texts(texts=["값 v2"], metadatas=[{"pack_id": None}], ids=["n"])
         assert store.get_by_id("n")["document"] == "값 v2"
+
+
+class TestLegacyNoneOwnerRow:
+    """옛 pgvector 적재가 남긴 `'None'` 소유 태그 행을 찾고 고치는 문서의 순서를 확인한다(#306, #364).
+
+    게이트는 저장된 값을 그대로 읽으므로 그 행 위의 재적재를 거부한다. 그 행을 지우면 재적재가 통과한다.
+    """
+
+    WHERE = """WHERE pack_id = 'None' AND metadata @> '{"pack_id": null}'::jsonb"""
+
+    @pytest.fixture
+    def legacy(self, tmp_path):
+        from sqlalchemy import text
+
+        store = build_vector_store("pg", tmp_path)
+        assert store.available
+        try:
+            store.upsert_texts(
+                texts=["옛 행", "None 팩", "A 팩", "미소유"],
+                metadatas=[{"pack_id": ""}, {"pack_id": "None"}, {"pack_id": "A"}, {"pack_id": ""}],
+                ids=["legacy", "named", "owned", "unowned"])
+            with store._engine.begin() as conn:
+                conn.exec_driver_sql(
+                    f"UPDATE {store._table} SET pack_id = 'None', "
+                    """metadata = metadata || '{"pack_id": null}'::jsonb WHERE node_id = 'legacy'""")
+            yield store
+        finally:
+            with store._engine.begin() as conn:
+                conn.execute(text(f"DROP TABLE IF EXISTS {store._table}"))
+            store.close()
+
+    def test_the_documented_query_finds_only_the_legacy_row(self, legacy):
+        doc = (Path(__file__).resolve().parent.parent / "docs" / "vector-backends.md").read_text(encoding="utf-8")
+        assert self.WHERE in doc
+        with legacy._engine.connect() as conn:
+            found = conn.exec_driver_sql(f"SELECT node_id FROM {legacy._table} {self.WHERE} ORDER BY node_id").all()
+        assert [row[0] for row in found] == ["legacy"]
+
+    def test_the_gate_refuses_the_row_until_it_is_deleted(self, legacy):
+        write = {"texts": ["새 글"], "metadatas": [{"pack_id": "A"}], "ids": ["legacy"]}
+        with pytest.raises(ValueError):
+            legacy.upsert_texts(**write)
+        assert legacy.delete(["legacy"], pack_id="A") == 0
+        assert legacy.get_by_id("legacy")["document"] == "옛 행"
+        with legacy._engine.begin() as conn:
+            assert conn.exec_driver_sql(f"DELETE FROM {legacy._table} {self.WHERE}").rowcount == 1
+        legacy.upsert_texts(**write)
+        assert legacy.get_by_id("legacy")["document"] == "새 글"
+        assert [legacy.get_by_id(i)["document"] for i in ("named", "owned", "unowned")] == ["None 팩", "A 팩", "미소유"]
 
 
 class TestTheOriginalErrorSurvivesAFailedOwnerLookup:

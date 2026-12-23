@@ -565,6 +565,8 @@ python3 scripts/probe_version_write_contract.py --sqlite-dir <존재하는 상�
   --pg-url <Makefile test-pg 타깃의 URL>
 ```
 
+(#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/probe_version_write_contract.py`로 지운 커밋을 찾고 `git show <커밋>^:scripts/probe_version_write_contract.py`로 꺼낸다.)
+
 운영 장치에서는 `docs/gate-recipes.md`의 주소공간 상한 실행 형태로 감싼다.
 
 사례:

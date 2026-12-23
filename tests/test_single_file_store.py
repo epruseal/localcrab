@@ -19,7 +19,7 @@ import pytest
 import sqlite_vec
 
 from opencrab.pack.ownership import get_pack
-from opencrab.stores._single_file import SharedSqliteFile, unit_of_work_for
+from opencrab.stores._single_file import SharedSqliteFile, is_single_file
 from opencrab.stores.local_graph_store import LocalGraphStore
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from opencrab.stores.sql_store import SQLStore
@@ -4600,19 +4600,7 @@ def test_close_of_one_store_keeps_the_connection_for_the_others(tmp_path, monkey
     assert shared.all_conns == []
 
 
-def test_unit_of_work_for_is_a_noop_without_a_shared_file(tmp_path, monkeypatch):
-    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    docs = LocalSQLDocStore(str(tmp_path / "doc.db"))
-    vec = SqliteVecStore(str(tmp_path / "vec.db"), embedding_function=_embed, dim=DIM)
-    try:
-        assert docs.shared_file is None
-        assert isinstance(unit_of_work_for(vec, docs), contextlib.nullcontext)
-    finally:
-        docs.close()
-        vec.close()
-
-
-def test_unit_of_work_for_requires_the_same_shared_file(tmp_path, monkeypatch):
+def test_is_single_file_requires_the_same_shared_file(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     a = SharedSqliteFile(str(tmp_path / "a.db"))
     b = SharedSqliteFile(str(tmp_path / "b.db"))
@@ -4620,7 +4608,7 @@ def test_unit_of_work_for_requires_the_same_shared_file(tmp_path, monkeypatch):
     vec = SqliteVecStore(str(tmp_path / "b.db"), embedding_function=_embed, dim=DIM, shared=b)
     try:
         with pytest.raises(RuntimeError, match="shared"):
-            unit_of_work_for(vec, docs)
+            is_single_file(vec, docs)
     finally:
         docs.close()
         vec.close()

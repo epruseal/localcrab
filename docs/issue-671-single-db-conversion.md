@@ -154,7 +154,7 @@ Settings와 factory 연결은 시제품에 넣지 않았다. 3단계에서 넣�
 - 강제 중단 시험: `python -m pytest tests/test_single_db_crash.py`.
 - 예외 주입 시험: `python -m pytest tests/test_load_chunks_single_file.py`.
 - 공유 연결 시험: `python -m pytest tests/test_single_file_store.py`.
-- 측정 도구: `python scripts/bench_single_db.py <samples|latency|judge|concurrent|maintenance> --help`.
+- 측정 도구: `python scripts/bench_single_db.py <samples|latency|judge|concurrent|maintenance> --help`. (#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/bench_single_db.py`로 지운 커밋을 찾고 `git show <커밋>^:scripts/bench_single_db.py`로 꺼낸다.)
 
 ## 7. factory 연결과 전환 전제
 

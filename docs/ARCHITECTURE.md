@@ -172,9 +172,8 @@ handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽�
 `over_limit`는 메모리 상한에서 준비를 멈춘 것이다.
 
 임베딩하는 쓰기 도구를 더할 때는 `@tool(..., writes=True, plan=<계획 함수>)`로 등록한다. 계획 함수를 주지 않아도
-저장 결과는 같지만 임베딩이 잠금 안에서 돈다. 정비 명령 셋은 잠금 안에서 임베딩한다. 정비 구간에서 도는 `versions migrate`, 서비스가 떠 있으면
-거부하는 `scripts/repair_store_mismatch_499.py`, 등록부가 없던 자료를 한 번 옮기는
-`scripts/migrate_pack_ownership.py`다. 재현 명령: `pytest tests/test_embed_outside_write_lock.py`.
+저장 결과는 같지만 임베딩이 잠금 안에서 돈다. 정비 명령 둘은 잠금 안에서 임베딩한다. 정비 구간에서 도는
+`versions migrate`와 등록부가 없던 자료를 한 번 옮기는 `scripts/migrate_pack_ownership.py`다. 재현 명령: `pytest tests/test_embed_outside_write_lock.py`.
 
 저장소마다 따로 커밋하는 배치(다섯 파일, 저장소 생성 함수가 만드는 PostgreSQL)도 첫 커밋 앞에서 임베딩한다(#934).
 임베딩하는 동안 프로세스가 죽으면 어느 저장소에도 행이 남지 않는다. `versions load`는 줄마다 임베딩하고 줄마다
@@ -865,11 +864,8 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 `iter_graph_node_identities()`의 배치 경계 스트리밍, `node_id=""` 노드 누락
 방지, 실제 페이지 단위 fetch 수행(단일 무제한 fetch로의 회귀 방지)을 검증한다.
 
-**유형 불일치와 문서 전용 행의 일회성 정리(#499)**: 그래프와 노드 문서 저장소의
-유형이 어긋난 id와 그래프 노드 없는 문서 행의 기존분은
-`scripts/repair_store_mismatch_499.py`가 정리한다. 이 도구는 서비스를 멈춘 상태에서만
-쓰기를 한다. 기본 실행은 쓰기 없는 선택과 보고이고, 문서 전용 행은 승인 파일에 든
-삭제만 처리한다. 분류, 상태 검사, 재개 규칙의 정본은 그 모듈의 docstring이다.
+단일 SQLite에서 어긋난 노드 행을 찾고 고치는 명령은 `opencrab packs audit`와 `opencrab packs repair-rows`다. 정본은
+[pack-contract-layer.md](pack-contract-layer.md)에 있다.
 
 ## 10. 질의 결과의 동일 본문 접기 (#482)
 

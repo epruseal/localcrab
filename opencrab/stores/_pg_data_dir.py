@@ -187,11 +187,6 @@ def _compare(conn: Any, names: tuple[str, ...]) -> None:
         raise DataDirMismatchError
 
 
-def require_data_dir(conn: Any) -> None:
-    """이미 연 PostgreSQL 연결로 대조한다. 트랜잭션을 직접 관리하는 호출자가 쓴다."""
-    _compare(conn, _prepare(conn.engine))
-
-
 def check_data_dir(*stores: Any) -> None:
     """저장소들이 쓸 PostgreSQL마다 팩을 바꾸지 않고 미리 대조한다. 다른 저장소는 지나친다.
 

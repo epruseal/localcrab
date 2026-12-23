@@ -66,7 +66,7 @@
 - BM25 캐시를 끈 실행(기록용, 키 종류는 BM25 세 가지만)에서도 S와 F1은 같은 수준이다. 이 실행은 다른 질의 종류가 페이지 캐시를 밀어내지 않으므로 캐시 켬 실행의 절대값과 비교하지 않는다.
 - ANN 실행 프로세스의 최대 RSS는 운영 상한(1 GiB)의 약 0.61배다(전체 벡터의 양자화 캐시를 메모리에 올린다).
 - ANN 실행은 A/A 독립 사본을 이미 지운 뒤에 했다. 폭은 하한 규칙(라운드별 F1 편차)이고 판정 규칙의 "충족" 구간에서 벗어나지 않았다. 처음 돌린 ANN 실행은 보충 실행이 남긴 시험 행 때문에 두 구조의 결과 지문이 달라 무효로 버리고, 시험 행을 복원한 뒤 다시 돌렸다.
-- 재현: `python scripts/bench_single_db.py latency --help`와 `judge --help`.
+- 재현: `python scripts/bench_single_db.py latency --help`와 `judge --help`. (#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/bench_single_db.py`로 지운 커밋을 찾고 `git show <커밋>^:scripts/bench_single_db.py`로 꺼낸다.)
 
 ### 2.4 재인입 중 읽기 (기준 2, 22:06~22:23)
 
@@ -166,5 +166,5 @@
 
 - 병합과 검증: `python scripts/merge_sqlite_stores.py --source-dir <디렉터리> --out <새 파일> --apply --verify --immutable-source`
 - 강제 중단과 주입 시험: `python -m pytest tests/test_single_db_crash.py tests/test_load_chunks_single_file.py tests/test_single_file_store.py`
-- 질의 표본과 지연, 쓰기 중 읽기, 백업과 VACUUM: `python scripts/bench_single_db.py <samples|latency|judge|concurrent|restore|maintenance> --help`
+- 질의 표본과 지연, 쓰기 중 읽기, 백업과 VACUUM: `python scripts/bench_single_db.py <samples|latency|judge|concurrent|restore|maintenance> --help` (#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/bench_single_db.py`로 지운 커밋을 찾고 `git show <커밋>^:scripts/bench_single_db.py`로 꺼낸다.)
 - 병합 도구 시험: `python -m pytest tests/test_merge_sqlite_stores.py tests/test_bench_single_db.py`

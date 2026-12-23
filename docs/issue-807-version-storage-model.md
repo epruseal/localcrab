@@ -558,6 +558,8 @@ python3 scripts/probe_version_storage_model.py --sqlite-dir <존재하는 상위
   --pg-url <Makefile test-pg 타깃의 URL>
 ```
 
+(#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/probe_version_storage_model.py`로 지운 커밋을 찾고 `git show <커밋>^:scripts/probe_version_storage_model.py`로 꺼낸다.)
+
 운영 장치에서는 `docs/gate-recipes.md`의 주소공간 상한 실행 형태로 감싼다. 탐침은 상위 디렉터리 아래에 새 임시 디렉터리를 만들어 쓰고 끝나면 지운다. PostgreSQL 스키마는 이번 실행이 만든 경우에만 지운다.
 
 탐침은 모델의 성질을 확인하는 축소판이다. 그래프, 원문 표는 필요한 열만 둔 대역이다. 팩 삭제 표식은 `pack_delete_operations` 대신 대역 표를 쓴다. digest는 `graph_identity.canonical_json_bytes` 대신 같은 성질의 정렬 JSON을 쓴다. 트리거는 8.1절 표의 대표만 만든다. 실제 문장은 #808이 정한다.

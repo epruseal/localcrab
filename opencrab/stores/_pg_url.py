@@ -10,11 +10,10 @@ PostgreSQL server is even reachable.
 ``normalize_pg_url`` closes this gap at every ``create_engine()`` call site
 in this project (see ``docs/gate-recipes.md`` for the full call-site list).
 
-#713: parse failures raise ``UnparseableDatabaseURLError`` without the URL text,
-and ``connect_psycopg2`` raises ``DatabaseConnectError`` without the DSN text.
+#713: parse failures raise ``UnparseableDatabaseURLError`` without the URL text.
 ``normalize_pg_url`` also refuses a psycopg2 URL whose nested ``dsn=`` value
 libpq cannot parse, before an engine exists (see ``_check_libpq_conninfo``).
-Both keep passwords out of messages, tracebacks and exception chains.
+This keeps passwords out of messages, tracebacks and exception chains.
 """
 
 from __future__ import annotations
@@ -127,24 +126,3 @@ def pg_connect_args(url: str) -> dict[str, str]:
     if not _parse(url).drivername.startswith(("postgresql", "postgres")):
         return {}
     return {"application_name": application_name()}
-
-
-class DatabaseConnectError(RuntimeError):
-    """A direct psycopg2 connection failed. The message never contains the DSN (#713)."""
-
-
-def connect_psycopg2(url: str, **kwargs: Any) -> Any:
-    """``psycopg2.connect(url)`` whose failure names the error class and SQLSTATE only.
-
-    libpq quotes parts of the DSN in its errors. A bad percent-encoding in a
-    ``?dsn=`` value, for example, puts the text after it, password included,
-    into the message. The new error is raised outside the ``except`` block,
-    so the original error is not kept as ``__context__``.
-    """
-    import psycopg2
-
-    try:
-        return psycopg2.connect(url, **kwargs)
-    except Exception as exc:  # noqa: BLE001 -- UnicodeEncodeError and others can quote the DSN too
-        failure = " ".join(part for part in (type(exc).__name__, getattr(exc, "pgcode", None)) if part)
-    raise DatabaseConnectError(f"PostgreSQL connection failed: {failure} (message withheld)")
