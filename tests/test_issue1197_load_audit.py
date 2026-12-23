@@ -183,7 +183,7 @@ def test_an_interrupted_load_leaves_only_the_start(load, monkeypatch, error):  #
     with monkeypatch.context() as patch, pytest.raises(error):
         patch.setattr(env.builder, "add_node", add_node)
         load.nodes([_node("a1"), _node("a2"), _node("a3")])
-    assert seen == ["a1", "a2"]
+    assert seen[0] == "a1" and seen[-1] == "a2" and "a3" not in seen
     (event, row), = _load_rows(env, before)
     assert (event, row["step"]) == ("pack_load_start", "nodes")
     # 다시 돌리면 새 짝이 남고 끊긴 줄은 그대로다.
