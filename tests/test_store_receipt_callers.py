@@ -46,7 +46,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 # ---------------------------------------------------------------------------
 # optional 스토어(docs/sql)는 항상 ok — "아무 스토어나 ok 면 통과"하는 naive
 # 구현으로는 이 fixture를 통과시킬 수 없게 만드는 비공허성 보강이다.
-OK_RECEIPT = {"stores": {"graph": "ok", "docs": "ok (id=d1)", "sql": "ok"}}
+OK_RECEIPT = {"stores": {"graph": "ok", "docs": "ok (id=d1)", "sql": "ok", "audit": "ok", "vector": "unavailable"}}
 FAIL_RECEIPT = {"stores": {"graph": "error: boom", "docs": "ok (id=d1)", "sql": "ok"}}
 FAIL_RECEIPT_UNAVAILABLE = {
     "stores": {"graph": "unavailable", "docs": "ok (id=d1)", "sql": "ok"}
@@ -359,10 +359,9 @@ class TestSeedOntology:
             monkeypatch, tmp_path, add_node_receipt=MALFORMED_RECEIPT, add_edge_receipt=OK_RECEIPT
         )
         assert f"Nodes: 0 ok, {n_nodes} failed" in output
-        # 카운트만 보면 정규화를 지운 구현도 통과한다: store_write_failures("oops") 가
-        # AttributeError 를 내고 바깥 except 가 그것을 잡아 같은 실패 수를 만들기 때문이다.
-        # 정규화 경로를 지난 영수증만 이 문구를 낸다.
-        assert "no store confirmed the write" in output
+        # 카운트만 보면 영수증을 정규화하지 않는 구현도 통과한다: 바깥 except 가 AttributeError 를
+        # 잡아 같은 실패 수를 만들기 때문이다. 정규화 경로를 지난 영수증만 이 문구를 낸다.
+        assert "graph: missing from the receipt" in output
         assert "object has no attribute" not in output
 
 

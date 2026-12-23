@@ -13,12 +13,15 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 # Allow running directly from scripts/ directory
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
@@ -41,7 +44,7 @@ NODES: list[tuple[str, str, str, dict]] = [
 
     # Resources
     ("resource", "Project",  "proj-analytics", {"name": "Analytics Platform", "status": "active"}),
-    ("resource", "Document", "doc-spec",        {"name": "Platform Spec",      "version": "2.1"}),
+    ("resource", "Document", "doc-spec",        {"title": "Platform Spec", "name": "Platform Spec", "version": "2.1"}),
     ("resource", "Dataset",  "ds-events",       {"name": "User Events Dataset","rows": 1000000}),
     ("resource", "Tool",     "tool-dbt",        {"name": "dbt",                "version": "1.7"}),
     ("resource", "API",      "api-query",       {"name": "Query API",          "endpoint": "/v2/query"}),
@@ -52,7 +55,7 @@ NODES: list[tuple[str, str, str, dict]] = [
     ("evidence", "Evidence",  "ev-001",   {"summary": "Error rate increased 40% in January 2026", "confidence": 0.92}),
 
     # Concepts
-    ("concept", "Entity",  "ent-user-behaviour", {"name": "User Behaviour",    "domain": "analytics"}),
+    ("concept", "Entity",  "ent-user-behaviour", {"name": "User Behaviour", "entity_type": "other", "domain": "analytics"}),
     ("concept", "Concept", "con-error-rate",      {"name": "Error Rate",        "unit": "percentage"}),
     ("concept", "Topic",   "top-performance",     {"name": "System Performance","category": "reliability"}),
     ("concept", "Class",   "cls-kpi",             {"name": "KPI Class",         "definition": "Measurable business indicator"}),
@@ -75,7 +78,7 @@ NODES: list[tuple[str, str, str, dict]] = [
     ("lever", "Lever", "lever-query-limit",  {"name": "Query Result Limit", "unit": "rows",    "current": 10000, "min": 1000, "max": 100000}),
 
     # Policies
-    ("policy", "Policy",      "pol-data-access",   {"name": "Data Access Policy",   "version": "1.3"}),
+    ("policy", "Policy",      "pol-data-access",   {"name": "Data Access Policy", "rule_type": "access", "version": "1.3"}),
     ("policy", "Sensitivity", "sens-pii",           {"name": "PII Sensitivity",      "level": "restricted"}),
     ("policy", "ApprovalRule","rule-prod-deploy",   {"name": "Production Deployment","approvers_required": 2}),
 ]
@@ -179,21 +182,34 @@ INGEST_TEXTS: list[tuple[str, str, dict]] = [
 # ---------------------------------------------------------------------------
 
 
-def seed(pack_id: str | None = None) -> None:
+def _failure_text(receipt: Any, kind: str) -> str:
+    """The stores that did not take this write, and why. An empty text means that it is stored."""
+    from opencrab.ontology.builder import load_write_failures
+
+    failures = [f"{store}: {status}" for store, status in load_write_failures(receipt, kind)]
+    if failures and receipt.get("refused"):
+        failures.append(f"refused: {receipt['refused']}")
+    return "; ".join(failures)
+
+
+def seed(pack_id: str | None = None) -> int:
+    """Write the example data and return the exit code.
+
+    0: every item is in every store. 1: no store opened, and nothing was written.
+    3: an item failed (the code of the CLI for a partial failure).
+    """
     console.print("\n[bold magenta]OpenCrab Seed Script[/bold magenta]")
     console.print("[dim]Populating example analytics platform ontology...[/dim]\n")
 
     from opencrab.auth import principal_scope, require_local_principal
+    from opencrab.cli import EXIT_PARTIAL_FAILURE
     from opencrab.config import get_settings
     from opencrab.locking import write_lock
-    from opencrab.ontology.builder import (
-        OntologyBuilder,
-        store_write_failures,
-        store_write_succeeded_for,
-    )
+    from opencrab.ontology.builder import OntologyBuilder, store_write_succeeded
     from opencrab.ontology.query import HybridQuery
     from opencrab.pack.ownership import resolve_write_pack
-    from opencrab.pack.prepared_write import WritePlan, prepared_write
+    from opencrab.pack.prepared_write import plan_source, prepared_write
+    from opencrab.pack.source_writer import write_source
     from opencrab.stores.factory import (
         make_doc_store,
         make_graph_store,
@@ -205,7 +221,7 @@ def seed(pack_id: str | None = None) -> None:
 
     # Init stores via factory to respect STORAGE_MODE
     # Built inside a boundary that closes them (#140).
-    graph = vector = docs = sql = None
+    graph = vector = docs = sql = hybrid = None
     try:
         graph = make_graph_store(cfg)
         vector = make_vector_store(cfg)
@@ -223,10 +239,10 @@ def seed(pack_id: str | None = None) -> None:
 
         if not any([graph.available, vector.available, docs.available, sql.available]):
             console.print("\n[red]All stores unavailable. Check STORAGE_MODE and the store settings.[/red]")
-            return
+            return 1
 
         builder = OntologyBuilder(graph, docs, sql)
-        hybrid = HybridQuery(vector, graph)
+        hybrid = HybridQuery(vector, graph, doc_store=docs)
 
         # #148: builder.add_node/add_edge now require a bound principal + pack_id.
         # This script is a standalone entry point, so bind the local user here
@@ -244,13 +260,10 @@ def seed(pack_id: str | None = None) -> None:
                 try:
                     with write_lock(cfg.local_data_dir):
                         result = builder.add_node(space, node_type, node_id, props, pack_id=target_pack_id)
-                    stores = result.get("stores") if isinstance(result, dict) else None
-                    if not isinstance(stores, dict):
-                        stores = {}
-                    if store_write_succeeded_for(stores, "node"):
+                    detail = _failure_text(result, "node")
+                    if not detail:
                         node_ok += 1
                     else:
-                        detail = "; ".join(store_write_failures(stores)) or "no store confirmed the write"
                         console.print(f"  [red]FAIL[/red] {node_id}: {detail}")
                         node_fail += 1
                 except Exception as exc:
@@ -270,17 +283,14 @@ def seed(pack_id: str | None = None) -> None:
                 try:
                     with write_lock(cfg.local_data_dir):
                         result = builder.add_edge(from_space, from_id, relation, to_space, to_id, pack_id=target_pack_id)
-                    stores = result.get("stores") if isinstance(result, dict) else None
-                    if not isinstance(stores, dict):
-                        stores = {}
-                    if store_write_succeeded_for(stores, "edge"):
+                    detail = _failure_text(result, "edge")
+                    if not detail:
                         edge_ok += 1
                     else:
-                        detail = "; ".join(store_write_failures(stores)) or "no store confirmed the write"
-                        console.print(f"  [red]FAIL[/red] {from_id}-[{relation}]->{to_id}: {detail}")
+                        console.print("  [red]FAIL[/red]", escape(f"{from_id}-[{relation}]->{to_id}: {detail}"))
                         edge_fail += 1
                 except Exception as exc:
-                    console.print(f"  [red]FAIL[/red] {from_id}-[{relation}]->{to_id}: {exc}")
+                    console.print("  [red]FAIL[/red]", escape(f"{from_id}-[{relation}]->{to_id}: {exc}"))
                     edge_fail += 1
                 progress.advance(task)
 
@@ -290,13 +300,24 @@ def seed(pack_id: str | None = None) -> None:
         console.print(f"\n[bold]Ingesting {len(INGEST_TEXTS)} text documents...[/bold]")
         ingest_ok = 0
         for text, source_id, meta in INGEST_TEXTS:
+            plan = partial(
+                plan_source, docs=docs, vector=vector, sql=sql, principal=principal, pack_id=target_pack_id,
+                text=text, source_id=source_id, metadata=meta,
+            )
             try:
-                with prepared_write(
-                    "seed", lambda text=text: WritePlan(vector, [[text]]), lambda: write_lock(cfg.local_data_dir)
+                with principal_scope(principal), prepared_write(
+                    "seed", plan, lambda: write_lock(cfg.local_data_dir)
                 ):
-                    hybrid.ingest(text=text, source_id=source_id, metadata=meta)
-                    if docs.available:
-                        docs.upsert_source(source_id, text, meta)
+                    receipt = write_source(
+                        sql, hybrid, docs, vector, graph=graph, text=text, source_id=source_id,
+                        metadata=meta, pack_id=target_pack_id,
+                    )
+                # The receipt of a source has the stores of its graph node and also "documents".
+                detail = _failure_text(receipt, "node")
+                if not detail and not store_write_succeeded(receipt["stores"], "vector"):
+                    detail = f"vector: {receipt['stores'].get('vector')}"
+                if detail:
+                    raise RuntimeError(detail)
                 ingest_ok += 1
                 console.print(f"  [green]OK[/green] {source_id} ({len(text)} chars)")
             except Exception as exc:
@@ -305,7 +326,11 @@ def seed(pack_id: str | None = None) -> None:
         console.print(f"  Ingested: [green]{ingest_ok}/{len(INGEST_TEXTS)}[/green]")
 
         # --- Summary ---
-        console.print("\n[bold green]Seed complete![/bold green]")
+        failed = node_fail + edge_fail + len(INGEST_TEXTS) - ingest_ok
+        if failed:
+            console.print(f"\n[bold red]Seed incomplete: {failed} failure(s), see above.[/bold red]")
+        else:
+            console.print("\n[bold green]Seed complete![/bold green]")
         if sql.available:
             counts = sql.table_counts()
             summary = Table(title="SQL Table Counts")
@@ -334,16 +359,21 @@ def seed(pack_id: str | None = None) -> None:
         console.print(
             "\n[dim]Run 'opencrab query \"system performance\"' to test the ontology.[/dim]"
         )
+        return EXIT_PARTIAL_FAILURE if failed else 0
     finally:
         from opencrab.locking import close_quietly
 
+        # Without the database index of nodes, a write starts a thread that reads the stores.
+        # The stores stay open when that thread does not stop.
+        idle = hybrid is None or hybrid.stop_bm25_worker(timeout=10)
         for _store, _what in (
             (vector, "vector store"),
             (docs, "doc store"),
             (graph, "graph store"),
             (sql, "sql store"),
         ):
-            close_quietly(_store, _what)
+            if idle:
+                close_quietly(_store, _what)
 
 
 if __name__ == "__main__":
@@ -355,4 +385,4 @@ if __name__ == "__main__":
         help="Destination pack_id. Defaults to the local user's default pack.",
     )
     args = parser.parse_args()
-    seed(pack_id=args.pack_id)
+    raise SystemExit(seed(pack_id=args.pack_id))
