@@ -4028,9 +4028,9 @@ def _endpoint_reader(graph, id_map):
     """엣지 끝점의 `(space, node_type)`을 찾는 함수를 돌려준다. 저장소에도 입력에도 없는 노드는 None이다(#1048).
 
     저장된 공간이 먼저다. 관계는 끝점의 공간으로 정해지고, 노드 입력에는 없거나 저장이 거부된 노드가 있다.
-    `id_map`은 저장된 공간이 없을 때만 쓴다. 노드가 저장소에 있는데 어느 쪽도 공간을 주지 못하면 예외다.
-    저장된 유형의 공간이 `id_map`과 달라도 예외다. 빌더는 유형의 공간으로 확인하므로(#1103), 어느 쪽으로 정해도
-    새 엣지가 거부되고 마감이 옛 엣지를 지울 수 있다.
+    저장된 공간이 없으면 저장된 유형의 공간이고, 유형으로도 모르면 `id_map`이다. 노드가 저장소에 있는데 어느
+    쪽도 공간을 주지 못하면 예외다. 유형의 공간과 `id_map`의 공간이 서로 달라도 예외다. 어느 쪽이 맞는지 알 수
+    없고, 틀린 쪽으로 정하면 관계가 바뀌어 마감이 옛 엣지를 지운다(#1103).
     그래서 None인 끝점은 저장소에 없는 노드뿐이고, 그 엣지는 반영 목록에서 빠져도 된다. id마다 한 번만
     읽는다. 예외로 끝나면 호출자가 연 작업 단위도 커밋되지 않는다.
     """
@@ -4045,7 +4045,10 @@ def _endpoint_reader(graph, id_map):
             if len(rows) == 1 and isinstance(rows[0].get("space"), str) and rows[0]["space"]:
                 return rows[0]["space"], rows[0]["node_type"]
             typed = space_for_node_type(rows[0]["node_type"]) if len(rows) == 1 else None
-            if rows and (given is None or given[0] not in SPACES or typed not in (None, given[0])):
+            known = given is not None and given[0] in SPACES
+            if typed and (not known or given[0] == typed):
+                return typed, rows[0]["node_type"]
+            if rows and (typed or not known):
                 raise EdgeEndpointUnresolvedError(
                     f"엣지의 끝점 노드 {node_id!r}가 저장소에 있지만 공간을 알 수 없다({len(rows)}행). "
                     "이 노드를 맞는 공간으로 노드 입력에 넣거나 저장된 공간을 고친 뒤 다시 적재한다.")
