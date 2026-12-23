@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 from pathlib import Path
@@ -131,13 +132,48 @@ def test_a_copy_that_changes_after_its_hash_is_not_published(built, tmp_path, mo
             return manifest
 
         monkeypatch.setattr(bk, "_write_manifest", write)
-    reason = f"changed during the verification: {name}" if moment == "after the last hash" else rf"{name}: (size|sha256) differs"
+    reason = {
+        "during the check": f"{name} changed during its check",
+        "after the last hash": f"changed during the verification: {name}",
+    }.get(moment, rf"{name}: (size|sha256) differs")
     with pytest.raises(bk.BackupError, match=reason):
         _backup(built, dest)
     assert list(dest.iterdir()) == []
 
 
-@pytest.mark.parametrize("change", ["touch", "remove", "replace"])
+def test_the_hash_and_the_check_cover_the_same_bytes(built, tmp_path, monkeypatch):
+    """검사하는 동안만 다른 내용이었다가 돌아온 사본. ``sha256``은 앞뒤가 같다."""
+    original = bk._readonly_integrity
+
+    def check(path):
+        held = path.read_bytes()
+        path.write_bytes(held)
+        original(path)
+
+    monkeypatch.setattr(bk, "_readonly_integrity", check)
+    dest = tmp_path / "bk"
+    with pytest.raises(bk.BackupError, match="changed during its check"):
+        _backup(built, dest)
+    assert list(dest.iterdir()) == []
+
+
+def test_the_default_checks_the_recovery_files_last(built, tmp_path, monkeypatch):
+    """파일의 상태에 나타나지 않는 변경도, 복구 블록이 읽기 전이면 검사가 찾는다."""
+    set_dir = _backup(built, tmp_path / "bk").set_dir
+    broken = _damaged(set_dir, tmp_path / "broken") / "single.db"
+    original = bk._verify_single_db_recovery
+
+    def recovery(root, *args):
+        shutil.copyfile(broken, root / "single.db")
+        original(root, *args)
+
+    monkeypatch.setattr(bk, "_stat_mark", lambda path: (0,))
+    monkeypatch.setattr(bk, "_verify_single_db_recovery", recovery)
+    with pytest.raises(bk.BackupError, match="integrity_check|does not open"):
+        bk.verify_backup_set(set_dir)
+
+
+@pytest.mark.parametrize("change", ["touch", "rewrite", "remove", "replace"])
 @pytest.mark.parametrize("trust", [False, True])
 def test_a_set_that_changes_during_a_verification_fails(built, tmp_path, monkeypatch, trust, change):
     """발행한 세트의 ``--verify``도 같은 함수다. 내용과 크기가 같아도 다른 파일이거나 다시 쓴 파일이면 실패한다."""
@@ -149,6 +185,10 @@ def test_a_set_that_changes_during_a_verification_fails(built, tmp_path, monkeyp
         path = root / "billing.db"
         if change == "touch":
             path.touch()
+        elif change == "rewrite":
+            before = path.stat()
+            path.write_bytes(path.read_bytes())
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
         elif change == "remove":
             path.unlink()
         else:
@@ -176,19 +216,25 @@ def test_a_file_that_changes_while_the_next_one_is_read_fails(built, tmp_path, m
 
 
 @pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
-@pytest.mark.parametrize("name", FILES)
-def test_a_set_with_a_side_file_of_sqlite_is_not_published(built, tmp_path, monkeypatch, name, suffix):
+@pytest.mark.parametrize("moment", ["backup_sqlite", "_write_manifest", "verify_backup_set"])
+def test_a_set_with_a_side_file_of_sqlite_is_not_published(built, tmp_path, monkeypatch, moment, suffix):
     """``-wal``이 있으면 SQLite가 읽는 내용이 검사한 파일과 다르다. 정상 WAL이 손상된 본체를 가리는 경우도 거부한다."""
     dest = tmp_path / "bk"
-    original = bk.backup_sqlite
+    original = getattr(bk, moment)
 
-    def copy(source, destination, **kwargs):
-        original(source, destination, **kwargs)
-        if destination.name == name:
-            Path(f"{destination}{suffix}").write_bytes(b"")
+    def leave() -> None:
+        (next(dest.glob(".backup-staging*")) / f"billing.db{suffix}").write_bytes(b"")
 
-    monkeypatch.setattr(bk, "backup_sqlite", copy)
-    with pytest.raises(bk.BackupError, match="unexpected files beside the copies"):
+    def step(*args, **kwargs):
+        if moment == "_write_manifest":  # 매니페스트에 함께 적힌다.
+            leave()
+        result = original(*args, **kwargs)
+        if moment != "_write_manifest":
+            leave()
+        return result
+
+    monkeypatch.setattr(bk, moment, step)
+    with pytest.raises(bk.BackupError, match=f"unexpected files beside the copies: billing.db{suffix}"):
         _backup(built, dest)
     assert list(dest.iterdir()) == []
 
@@ -258,15 +304,31 @@ def test_the_recovery_files_are_checked_without_their_entries(built, tmp_path, c
     set_dir = _backup(built, tmp_path / "bk").set_dir
     _edit(set_dir, lambda manifest: [entry.pop("capture") for entry in manifest["entries"]])
     checks.clear()
-    bk.verify_backup_set(set_dir, trust_recorded_check=trust)
-    assert sorted(checks) == FILES
+    report = bk.verify_backup_set(set_dir, trust_recorded_check=trust)
+    assert sorted(checks) == ([] if trust else FILES)
+    assert sorted(report["sqlite_integrity_recorded" if trust else "sqlite_integrity_checked"]) == FILES
 
 
-def test_a_repeated_entry_is_checked_once(built, tmp_path, checks):
-    set_dir = _backup(built, tmp_path / "bk").set_dir
+def test_a_repeated_entry_is_checked_once(live_dir, checks):  # noqa: F811
+    outcome = bk.backup_data_dir(live_dir, settings=_Settings())
+    copies = sorted(entry["path"] for entry in outcome.manifest["entries"] if "capture" in entry)
+    set_dir = _set_dir(live_dir)
     _edit(set_dir, lambda manifest: manifest["entries"].extend(list(manifest["entries"])))
     checks.clear()
-    assert sorted(bk.verify_backup_set(set_dir)["sqlite_integrity_checked"]) == FILES == sorted(checks)
+    assert sorted(bk.verify_backup_set(set_dir)["sqlite_integrity_checked"]) == copies == sorted(checks)
+
+
+def test_a_five_file_set_that_changes_during_a_verification_fails(live_dir, monkeypatch):  # noqa: F811
+    bk.backup_data_dir(live_dir, settings=_Settings())
+    set_dir, original = _set_dir(live_dir), bk._readonly_integrity
+
+    def check(path):
+        original(path)
+        path.touch()
+
+    monkeypatch.setattr(bk, "_readonly_integrity", check)
+    with pytest.raises(bk.BackupError, match="changed during the verification"):
+        bk.verify_backup_set(set_dir)
 
 
 def test_the_five_file_layout_is_as_before(live_dir, checks):  # noqa: F811

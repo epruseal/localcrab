@@ -857,8 +857,10 @@ def _stat_mark(path: Path) -> tuple[int, ...]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set[str], sound: set[str]) -> None:
-    """Check the recovery block. ``sound`` holds the files that need no more ``integrity_check``."""
+def _verify_single_db_recovery(
+    root: Path, manifest: dict[str, Any], intact: set[str], check: Callable[[str], None]
+) -> None:
+    """Check the recovery block. ``check`` runs the one ``integrity_check`` of a file."""
     recovery = manifest.get("single_db_recovery")
     if not isinstance(recovery, dict):
         raise BackupError("single SQLite recovery manifest is malformed")
@@ -884,8 +886,7 @@ def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set
             if cursor.is_symlink():
                 raise BackupError("single SQLite recovery path contains a symlink")
     for rel in (database, billing):
-        if rel not in sound:
-            _readonly_integrity(root / rel)
+        check(rel)
     try:
         conn = sqlite3.connect((root / database).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
         try:
@@ -978,7 +979,7 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
     sizes and sha256 match, and that every SQLite entry that declares a
     ``capture`` passes ``integrity_check`` (opened immutable and read-only). A
     file that is in the set but not in the manifest is reported as ``unlisted``
-    and is not a failure: other tools add their own state beside a set. Raises
+    and is not a failure (except in a single-file set): other tools add their own state beside a set. Raises
     ``BackupError`` naming every mismatch. A file is integrity-checked at most once.
     A file whose stat values change between its hash and the end of this call is a failure.
 
@@ -987,10 +988,10 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
     that was just made. The result names those files in ``sqlite_integrity_recorded``. A set
     without the mark is checked as before.
 
-    Limits (the stronger structural checks are tracked in issue #522): a copy that changed to
-    other sound content before the backup hashed it passes.
+    Limits: a copy that changed to other sound content before the backup hashed it passes.
+    A change that leaves every stat value as it was is found only if a later read sees it.
     The manifest is trusted for its own structure. An entry whose ``capture`` is
-    missing is not integrity-checked, an entry's ``path`` is not required to
+    missing is not integrity-checked (except the two databases of a single-file set), an entry's ``path`` is not required to
     appear in ``files``, a directory inside the set replaced by a link is not detected (a set root
     that is a link is refused),
     and a file removed from both the set and ``files`` goes unnoticed. The
@@ -1052,21 +1053,29 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
 
     checked: list[str] = []
     recorded: list[str] = []
+
+    def check(rel: str) -> None:
+        if rel in checked or rel in recorded:
+            return
+        if trust_recorded_check and files[rel].get(_CHECK_MARK) == "ok":
+            recorded.append(rel)
+            return
+        _readonly_integrity(root / rel)
+        checked.append(rel)
+
+    # The recovery block checks its two files itself, as the last step that reads them whole.
+    recovery = manifest.get("single_db_recovery")
+    later = [recovery.get("database"), recovery.get("billing")] if isinstance(recovery, dict) else []
     for e in entries:
         if not isinstance(e, dict) or "capture" not in e or "path" not in e:
             continue
         rel = e["path"]
-        if rel not in intact or rel in checked or rel in recorded:
-            continue  # already reported above, or named by another entry
-        if trust_recorded_check and files[rel].get(_CHECK_MARK) == "ok":
-            recorded.append(rel)
-            continue
+        if rel not in intact or rel in later:
+            continue  # already reported above, or checked below
         try:
-            _readonly_integrity(root / rel)
+            check(rel)
         except BackupError as exc:
             problems.append(str(exc))
-        else:
-            checked.append(rel)
 
     unlisted = sorted(
         p.relative_to(root).as_posix()
@@ -1078,7 +1087,7 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
     if problems:
         raise BackupError(f"backup set {root.name} failed verification: " + "; ".join(problems))
     if "single_db_recovery" in manifest:
-        _verify_single_db_recovery(root, manifest, intact, {*checked, *recorded})
+        _verify_single_db_recovery(root, manifest, intact, check)
         if unlisted:
             raise BackupError("single SQLite recovery set has unlisted files")
     else:
@@ -1756,13 +1765,14 @@ def backup_single_root(
                 def check_once(copy: Path) -> None:
                     # #1115: the only integrity_check of this copy. ``immutable`` reads the database
                     # file alone, so the check sees the bytes that the sha256 before it covers.
+                    # The same stat values before both and after both tie the two together.
+                    mark = _stat_mark(copy)
                     checked[copy.name] = _hash_file(copy)
                     _readonly_integrity(copy)
+                    if _stat_mark(copy) != mark:
+                        raise BackupError(f"{copy.name} changed during its check")
 
                 _finish_jobs(jobs, pins, staging, say, timeout, verify=check_once)
-                if {path.name for path in staging.iterdir()} != set(checked):
-                    # A -wal, -shm or -journal file changes what SQLite reads from the checked file.
-                    raise BackupError("unexpected files beside the copies of the single SQLite set")
                 conn = sqlite3.connect((staging / "single.db").resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
                 try:
                     shared.require_source_tables(conn)
@@ -1782,6 +1792,10 @@ def backup_single_root(
                 verify_backup_set(staging, trust_recorded_check=True)
                 shutil.copymode(data_dir, staging)
                 _fsync_tree(staging)
+                extra = {path.name for path in staging.iterdir()} - {*checked, MANIFEST_NAME}
+                if extra:
+                    # A -wal, -shm or -journal file changes what SQLite reads from the checked file.
+                    raise BackupError(f"unexpected files beside the copies: {', '.join(sorted(extra))}")
             except BaseException:
                 pins.close_all()
                 if staging_owned:
