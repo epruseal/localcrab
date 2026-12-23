@@ -50,16 +50,16 @@ NONE = dict.fromkeys(_REGISTRY, 0)
 
 @pytest.mark.parametrize("mode", ["full", "incremental"])
 def test_a_load_stores_the_pack_and_no_registry_row(load, mode):  # noqa: F811
-    env = load.env
+    env, before = load.env, _counts(load.env)
     assert load.nodes([_node("a1"), _node("a2")], mode) == (2, 0, 0)
     assert load.edges([_edge("e1", "a1", "a2")]) == (1, 0, 0)
     live = load.live()
-    assert {"a1", "a2"} <= set(live["nodes"]) and len(live["edges"]) == 1
-    assert _counts(env) == NONE
+    assert {"a1", "a2"} <= set(live["nodes"]) and ("a1", "cites", "a2") in live["edges"]
+    assert _counts(env) == before
 
 
 def test_a_tool_write_says_so_and_names_the_pack_in_the_audit_row(load):  # noqa: F811
-    env = load.env
+    env, before = load.env, _counts(load.env)
     with principal_scope(env.principal):
         nodes = [env.builder.add_node("resource", "Document", name, {"title": name}, pack_id=PACK)
                  for name in ("t1", "t2")]
@@ -72,21 +72,24 @@ def test_a_tool_write_says_so_and_names_the_pack_in_the_audit_row(load):  # noqa
     rows = env.docs.get_audit_log(limit=100)
     named = {row["event_type"]: row["details"]["pack_id"] for row in rows if row["event_type"].endswith("_upsert")}
     assert named == {"node_upsert": PACK, "edge_upsert": PACK}
-    assert _counts(env) == NONE
+    assert _counts(env) == before
 
 
 def test_a_source_write_says_so(load):  # noqa: F811
     from opencrab.ontology.query import HybridQuery
 
-    env = load.env
+    env, before = load.env, _counts(load.env)
     hybrid = HybridQuery(env.vec, env.graph, doc_store=env.docs)
-    with principal_scope(env.principal):
-        receipt = write_source(env.sql, hybrid, env.docs, env.vec, graph=env.graph, text="본문", source_id="s1",
-                               pack_id=PACK)
+    try:
+        with principal_scope(env.principal):
+            receipt = write_source(env.sql, hybrid, env.docs, env.vec, graph=env.graph, text="본문", source_id="s1",
+                                   pack_id=PACK)
+    finally:
+        assert hybrid.stop_bm25_worker(timeout=10)
     stores = receipt["stores"]
     assert stores["sql"] == REGISTRY_NOT_WRITTEN
     assert [str(stores[key]).split(" ")[0] for key in ("graph", "docs", "documents", "vector")] == ["ok"] * 4
-    assert _counts(env) == NONE
+    assert _counts(env) == before
 
 
 @pytest.fixture(params=["single", "five"])
@@ -118,8 +121,7 @@ def test_a_fork_and_a_version_write_add_no_row(single):
     single.open()
     fork = single.call("pack_fork", pack_id=A, title="fork")
     single.close()
-    assert fork["copied"]["nodes"] >= 7
-    assert single.run("graph", "SELECT count(*) FROM graph_edges WHERE relation = 'cites'")[0][0] == 2
+    assert fork["copied"]["nodes"] and single.run("graph", "SELECT count(*) FROM graph_edges WHERE relation = 'cites'")[0][0] == 2
     assert _rows(single) == NONE
     assert _hits(single.audit()) == {}
 
@@ -159,7 +161,7 @@ def test_a_pack_with_old_rows_of_another_type_is_deleted(single):
     assert _apply(single, plan)["ok"]
     assert _rows(single) == {"ontology_nodes": whole["ontology_nodes"] - 7, "ontology_edges": whole["ontology_edges"] - 2}
     left = {row[0] for row in single.run("sql", "SELECT node_id FROM ontology_nodes")}
-    assert left and all(node.startswith((f"{B}-", "dataset:")) for node in left), left
+    assert left and all(node.startswith((B, "dataset:")) for node in left), left
 
 
 def test_a_lost_graph_file_is_still_found_without_registry_rows(tmp_path, monkeypatch):

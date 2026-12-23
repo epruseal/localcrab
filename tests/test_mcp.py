@@ -1160,7 +1160,7 @@ class TestOntologyBuilder:
         assert result["stores"] == {
             "graph": "unavailable",
             "docs": "skipped (graph unavailable)",
-            "sql": "skipped (graph unavailable)",
+            "sql": "skipped (registry not written)",
             "vector": "skipped (graph unavailable)",
             "audit": "skipped (graph unavailable)",
         }
@@ -1186,7 +1186,7 @@ class TestOntologyBuilder:
         assert result["stores"] == {
             "graph": "unavailable",
             "docs": "skipped (graph unavailable)",
-            "sql": "skipped (graph unavailable)",
+            "sql": "skipped (registry not written)",
         }
 
     def test_add_edge_invalid_relation(self, builder, pack_id):

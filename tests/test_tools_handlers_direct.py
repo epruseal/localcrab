@@ -662,7 +662,7 @@ class TestIngestIntoPack:
         # sees). `vector`/`documents` are the two this test is actually
         # about and are still an exact, not a partial, comparison.
         assert result["stores"] == {
-            "graph": "ok", "docs": "unavailable", "sql": "ok",
+            "graph": "ok", "docs": "unavailable", "sql": "skipped (registry not written)",
             "vector": "unavailable", "documents": "unavailable",
             "audit": "unavailable",
         }

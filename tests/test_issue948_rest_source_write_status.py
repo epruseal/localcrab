@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 from apps.api import main as api
 from opencrab.auth import Principal, create_user
 from opencrab.common.graph_identity import GraphSchemaMigrationRequired, GraphWriteUnavailable
+from opencrab.ontology.builder import REGISTRY_NOT_WRITTEN
 from opencrab.ontology.query import HybridQuery
 from opencrab.pack import source_writer
 from opencrab.pack.fork_remap import SOURCE_NODE_ID_BUDGET
@@ -201,7 +202,7 @@ def test_a_saved_source_is_a_metered_200(either):
     stores = response.json()["stores"]
     assert set(stores) == {"graph", "docs", "sql", "audit", "documents", "vector"}
     assert all(status.startswith("ok") for key, status in stores.items() if key not in ("audit", "sql"))
-    assert stores["sql"] == "skipped (registry not written)"
+    assert stores["sql"] == REGISTRY_NOT_WRITTEN
     assert either.where() == {"graph", "docs", "documents", "vector"}
     assert either.events() == ["/api/ingest"]
     assert len(either.events("ingest")) == 1
@@ -402,7 +403,7 @@ def test_a_write_to_a_pack_in_deletion_is_a_409(single, path, body):
     single.start_deletion(pack_id)
     stores = _assert_refused(single, single.post(path, body), 409, PACK_CHANGED)
     # The source endpoint reads the default pack first. It has no receipt then.
-    assert set(stores.values()) == (set() if path == "/api/ingest" else {ROLLED_BACK})
+    assert set(stores.values()) == (set() if path == "/api/ingest" else {ROLLED_BACK, REGISTRY_NOT_WRITTEN})
     assert single.where() == set()
     assert (single.events(), single.events("ingest")) == records
     assert "op952" not in single.post(path, body).text
@@ -456,7 +457,7 @@ def test_mcp_says_why_the_pack_refused_the_write(single, era, tool, arguments, b
     assert result["isError"] is True
     body = _body(result)
     assert body["refused"] == "pack_changed"
-    assert set(body["stores"].values()) == {ROLLED_BACK}
+    assert set(body["stores"].values()) == {ROLLED_BACK, REGISTRY_NOT_WRITTEN}
     getattr(single.env.ctx["billing"], bill).assert_not_called()
 
 

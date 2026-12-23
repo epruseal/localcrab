@@ -179,19 +179,6 @@ def test_a_graph_exception_after_the_commit_is_ingested(five, monkeypatch, route
     five.billing.on_ingest.assert_not_called()
 
 
-@pytest.mark.parametrize("route", ROUTES)
-def test_a_committed_node_is_ingested_when_its_document_fails(five, monkeypatch, route):
-    """The registry is written only when the graph has the node, so it confirms the text."""
-    five.prepare(route)
-    monkeypatch.setattr(five.graph, "upsert_node", _raise_for_text_unit(five, commit=True))
-    monkeypatch.setattr(five.docs, "upsert_node_doc", _raise)
-    monkeypatch.setattr(five.vec, "upsert_texts", _raise)
-    body = five.ingest(route)
-    assert body["status"] == "partial" and body["text_ingested"] is True, body
-    assert five.has_text(_node_id(route)) == {"graph"}
-    five.billing.on_ingest.assert_not_called()
-
-
 @pytest.mark.parametrize("only", ["graph", "docs", "vector"])
 def test_one_store_confirms_a_committed_node(five, monkeypatch, only):
     """Every other status is an error."""

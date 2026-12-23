@@ -4218,8 +4218,9 @@ def test_builder_edge_lost_transaction_rolls_back_graph(stores, monkeypatch):
             for node in ("n1", "n2"):
                 builder.add_node("resource", "Document", node, {"title": node}, pack_id="p")
             def lose(*_args, **_kwargs):
-                shared.connection().rollback()
-                raise RuntimeError("the audit write ended the transaction")
+                with shared.joined_tx() as conn:
+                    conn.rollback()
+                    raise RuntimeError("the audit write ended the transaction")
             monkeypatch.setattr(docs, "log_event", lose)
             receipt = builder.add_edge("resource", "n1", "cites", "resource", "n2", pack_id="p")
         assert receipt["stores"]["graph"].startswith("error:")

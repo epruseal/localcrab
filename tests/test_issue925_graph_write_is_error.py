@@ -156,8 +156,9 @@ def _assert_success(result, era):
 def lose_transaction(sql):
     """An audit write during which SQLite ends the whole shared transaction (#822). It is the last write of an edge."""
     def lose(*_args, **_kwargs):
-        sql.shared_file.connection().rollback()
-        raise sqlite3.OperationalError(SECRET)
+        with sql.shared_file.joined_tx() as conn:
+            conn.rollback()
+            raise sqlite3.OperationalError(SECRET)
 
     return lose
 
