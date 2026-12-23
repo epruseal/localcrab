@@ -1824,7 +1824,7 @@ def packs_list() -> None:
     """
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
-    from opencrab.ontology.pack_registry import load_candidates
+    from opencrab.ontology.pack_registry import candidate_titles, load_candidates
     from opencrab.pack.ownership import list_packs_for, origin_fields
     from opencrab.pack.read_scope import assert_registry_covers_graph
 
@@ -1860,7 +1860,9 @@ def packs_list() -> None:
     if not rows:
         _say((f"No readable packs in the pack registry of {cfg.local_data_dir}", "yellow"))
         return
-    registry = load_candidates([rows[pack_id] for pack_id in sorted(rows)], cfg.local_data_dir, graph)
+    readable = [rows[pack_id] for pack_id in sorted(rows)]
+    registry = load_candidates(readable, cfg.local_data_dir, graph)
+    titles = candidate_titles(readable, cfg.local_data_dir, graph, registry)
 
     table = Table(title="OpenCrab Packs", show_header=True, header_style="bold cyan")
     table.add_column("pack_id", style="bold")
@@ -1872,7 +1874,7 @@ def packs_list() -> None:
 
     for pack in registry:
         missing = "?" if pack.has_manifest else ""
-        cells = (pack.pack_id, (pack.title or pack.pack_id)[:60], pack.version, pack.counts.get("nodes", missing),
+        cells = (pack.pack_id, titles[pack.pack_id][:60], pack.version, pack.counts.get("nodes", missing),
                  pack.counts.get("edges", missing), pack.path if pack.has_manifest else "")
         table.add_row(*(Text(str(cell)) for cell in cells))
     console.print(table)
@@ -1894,7 +1896,7 @@ def packs_show(pack_id: str) -> None:
     """
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
-    from opencrab.ontology.pack_registry import load_candidates
+    from opencrab.ontology.pack_registry import candidate_titles, load_candidates
     from opencrab.pack.ownership import list_packs_for
     from opencrab.pack.read_scope import assert_registry_covers_graph
 
@@ -1928,7 +1930,7 @@ def packs_show(pack_id: str) -> None:
 
     info = {
         "pack_id": pack.pack_id,
-        "title": pack.title or pack.pack_id,
+        "title": candidate_titles([row], cfg.local_data_dir, graph, [pack])[pack_id],
         "version": pack.version if pack.has_manifest else None,
         "description": pack.description,
         "source": {
@@ -2692,13 +2694,11 @@ def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...],
         raise SystemExit(1)
 
 
-@packs.command("register")
-@click.argument("pack_id")
-@click.option("--apply", "apply_changes", is_flag=True, help="등록한다. 없으면 계획만 낸다.")
-def packs_register(pack_id: str, apply_changes: bool) -> None:
-    """등록부에 없는 팩 id 하나를 로컬 사용자의 비공개 팩으로 등록한다(#1044). 기본은 읽기 전용 계획이다.
+def _owner_pack_command(action: Callable[..., dict[str, Any]], **content_stores: bool) -> None:
+    """로컬 사용자의 팩 하나를 다루는 명령을 실행하고 JSON을 낸다. 거부와 실패는 종료 코드 1이다.
 
-    등록부 행만 쓴다. 내용 행은 바꾸지 않는다. 지울 내용이면 packs delete --unregistered를 쓴다.
+    ``action``은 연 저장소, 로컬 사용자와 데이터 디렉터리를 받는다. 등록부는 늘 열고, ``content_stores``는
+    ``_make_stores``에 넘겨 내용 저장소를 연다.
     """
     from opencrab.auth import (
         LocalPrincipalDisabledError,
@@ -2707,7 +2707,6 @@ def packs_register(pack_id: str, apply_changes: bool) -> None:
     )
     from opencrab.config import get_settings
     from opencrab.observability.error_origin import OperatorActionError
-    from opencrab.pack.register import register
     from opencrab.versions.admin import AdminError
 
     cfg = get_settings()
@@ -2715,8 +2714,8 @@ def packs_register(pack_id: str, apply_changes: bool) -> None:
     failure: dict[str, Any] | None = None
     try:
         principal = require_local_principal()
-        stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, json_errors=True, create_doc=False)
-        result = register(stores, principal, pack_id, data_dir=cfg.local_data_dir, apply=apply_changes)
+        stores = _make_stores(cfg, sql=True, json_errors=True, **content_stores)
+        result = action(stores, principal, data_dir=cfg.local_data_dir)
     except AdminError as exc:
         failure = exc.payload()
     except LocalPrincipalDisabledError:
@@ -2736,6 +2735,35 @@ def packs_register(pack_id: str, apply_changes: bool) -> None:
     click.echo(json.dumps(failure or result, ensure_ascii=False, indent=2))
     if failure:
         raise SystemExit(1)
+
+
+@packs.command("register")
+@click.argument("pack_id")
+@click.option("--apply", "apply_changes", is_flag=True, help="등록한다. 없으면 계획만 낸다.")
+def packs_register(pack_id: str, apply_changes: bool) -> None:
+    """등록부에 없는 팩 id 하나를 로컬 사용자의 비공개 팩으로 등록한다(#1044). 기본은 읽기 전용 계획이다.
+
+    등록부 행만 쓴다. 내용 행은 바꾸지 않는다. 지울 내용이면 packs delete --unregistered를 쓴다.
+    """
+    from opencrab.pack.register import register
+
+    _owner_pack_command(partial(register, pack_id=pack_id, apply=apply_changes),
+                        graph=True, vector=True, doc=True, create_doc=False)
+
+
+@packs.command("set-title")
+@click.argument("pack_id")
+@click.option("--title", default=None, help="새 제목. 빈 제목은 거부한다.")
+@click.option("--description", default=None, help="새 설명. 빈 값은 설명을 지운다.")
+@click.option("--apply", "apply_changes", is_flag=True, help="바꾼다. 없으면 지금 값과 새 값만 낸다.")
+def packs_set_title(pack_id: str, title: str | None, description: str | None, apply_changes: bool) -> None:
+    """등록된 팩의 제목과 설명을 등록부에서 바꾼다(#1119). 기본은 읽기 전용 계획이다. 로컬 사용자의 팩만 받는다.
+
+    앵커 노드의 제목은 바꾸지 않는다. 팩 파일을 고쳐 다시 적재하면 바뀐다.
+    """
+    from opencrab.pack.register import set_title
+
+    _owner_pack_command(partial(set_title, pack_id=pack_id, title=title, description=description, apply=apply_changes))
 
 
 @packs.command("delete")
