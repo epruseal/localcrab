@@ -187,11 +187,21 @@ def test_null_distance_loses_no_match(opened, caplog, mode):
 
 
 @pytest.mark.parametrize("mode", MODES)
+def test_short_result_above_the_exact_cap_is_served(opened, caplog, mode):
+    """정확 경로는 상한보다 큰 요청을 보충하지 못하므로, 후보가 빠져도 ANN의 결과로 답한다."""
+    store = opened(mode)
+    zeros = [(f"zero{i}", "far", [0.0] * DIM) for i in range(2)]
+    _write(store, NEAR + zeros + FAR)
+    assert _far(store, n=K_CAP + 1) == FAR_IDS
+    assert _codes(caplog) == []
+
+
+@pytest.mark.parametrize("mode", MODES)
 def test_query_on_the_cache_logs_no_exact_path(opened, caplog, mode):
     store = opened(mode)
     _write(store, NEAR + FAR)
-    assert _far(store) == FAR_IDS
-    assert _far(store) == FAR_IDS
+    for n in (6, 8):  # 8: fewer matches than requested, and no candidate dropped out
+        assert _far(store, n=n) == FAR_IDS
     assert _codes(caplog) == []
 
 
@@ -352,6 +362,28 @@ def test_rerank_holds_the_float_rows_of_one_step_only():
     assert peaks[1] - peaks[0] < one_step
 
 
+def test_rerank_drops_the_float_rows_before_the_next_step():
+    """조각마다 처음 읽는 `slots`의 자리에서, 앞 조각의 역양자화한 행이 남아 있지 않다."""
+    dim = 256
+    step = sqlite_vec_store._ANN_RERANK_ROWS
+    cache = _quantized(4 * step, dim)
+    slots, held = cache.slots, []
+
+    class Slots:
+        def __getitem__(self, rows):
+            held.append(tracemalloc.get_traced_memory()[0])
+            return slots[rows]
+
+    cache.slots = Slots()
+    tracemalloc.start()
+    try:
+        SqliteVecStore._ann_rerank_candidates(None, cache, np.arange(4 * step), [1.0] * dim, 10)
+    finally:
+        tracemalloc.stop()
+    assert len(held) == 4
+    assert max(held) - held[0] < step * dim * 4 / 2
+
+
 # ---------------------------------------------------------------------------
 # 짧은 결과, 겹친 실패, 판본이 없는 범위의 개정본 행
 # ---------------------------------------------------------------------------
@@ -372,6 +404,48 @@ def test_rows_deleted_before_the_refine_lose_no_match(opened, monkeypatch, caplo
     where = {"pack_id": {"$in": PACKS}}
     assert [h["id"] for h in store.query(QUESTION, n_results=n, where=where)] == FAR_IDS[:n]
     assert _codes(caplog) == ["ann_result_short"]
+
+
+def test_rows_rewritten_out_of_the_filter_lose_no_match(opened, monkeypatch, caplog):
+    """다섯 파일 모드에서 다른 연결이 앞쪽 후보의 공간을 바꿔 다시 쓰면 후필터가 그 행을 뺀다."""
+    store, other = opened("five"), opened("five")
+    _write(store, [(rid, "far", vec) for rid, _s, vec in NEAR] + FAR)
+    refine = store._ann_refine_exact
+
+    def rewrite_first(qvec, ids):
+        _write(other, NEAR)
+        return refine(qvec, ids)
+
+    monkeypatch.setattr(store, "_ann_refine_exact", rewrite_first)
+    assert _far(store, n=3) == FAR_IDS[:3]
+    assert _codes(caplog) == ["ann_result_short"]
+
+
+@pytest.mark.parametrize("n", [6, 8])
+def test_short_result_with_no_other_match_is_the_answer(opened, monkeypatch, caplog, n):
+    """맞는 행이 모두 정밀 재계산에 들었으면 하나가 지워진 짧은 결과가 정답이다.
+
+    이때 정확 경로로 가면, 다른 연결이 커밋을 이어 가는 동안 잘린 KNN의 빈 답을 낼 수 있다(#739의 예외).
+    """
+    store, other = opened("five"), opened("five")
+    _write(store, NEAR + FAR)
+    refine, matching = store._ann_refine_exact, store._knn_matching
+    commits = []
+
+    def delete_one(qvec, ids):
+        other.delete(["far0"])
+        return refine(qvec, ids)
+
+    def commit_after(*args, **kwargs):
+        found = matching(*args, **kwargs)
+        commits.append(1)
+        _write(other, [(f"unrelated{len(commits)}", "near", _at(30, 3))])
+        return found
+
+    monkeypatch.setattr(store, "_ann_refine_exact", delete_one)
+    monkeypatch.setattr(store, "_knn_matching", commit_after)
+    assert _far(store, n=n) == FAR_IDS[1:]
+    assert _codes(caplog) == []
 
 
 @pytest.mark.parametrize("mode", MODES)

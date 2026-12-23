@@ -2186,9 +2186,9 @@ class SqliteVecStore(_SqliteConnMixin):
            distances are exact — same contract as :meth:`_knn`.
 
         Returns None when the cache failed or changed while the query waited, when
-        the candidate stage failed, or when candidates that dropped out in the refine
-        step left the result short → caller uses the exact path. Each case logs one line with a
-        fixed code (#742). A candidate-stage failure keeps the cache: global
+        the candidate stage failed, or when candidates dropped out in the refine step
+        and other matching rows can replace them → caller uses the exact path. Each
+        case logs one line with a fixed code (#742). A candidate-stage failure keeps the cache: global
         queries still use it. ``query()`` applies the full filter to the result
         rows in every case (#671 I4); the candidate stage only decides recall
         and speed. Candidates the first stage misses cannot be recovered; int8
@@ -2231,10 +2231,17 @@ class SqliteVecStore(_SqliteConnMixin):
                 return []
         refine_ids = self._ann_rerank_candidates(cache, cand, qvec, n_results)
         rows = self._ann_refine_exact(qvec, refine_ids)
-        if len(rows) < n_results and len(rows) < len(refine_ids):
-            # The refine step drops a candidate only when its distance is NULL (#768) or when another
-            # connection deleted it since the freshness check (five-file mode). Rows behind the
-            # pool can match, so a short result is not an answer (#742).
+        kept = len(self._post_filter(rows, predicate, n_results))
+        if (
+            kept < min(n_results, len(refine_ids))
+            and (len(refine_ids) < len(cand) or len(cand) >= coarse_k)
+            and n_results <= _VEC0_K_MAX
+        ):
+            # Candidates dropped out: a NULL distance (#768), or a row that another connection
+            # deleted or moved out of the filter since the candidate stage (five-file mode). Matching
+            # rows can lie behind the pool or behind the candidate budget, so the result can miss
+            # them (#742). Without such rows the short result is the answer. The exact path cannot
+            # serve a request above `_VEC0_K_MAX` rows.
             logger.info(
                 "ANN candidates dropped out and left the result short, exact search serves the "
                 "query: code=ann_result_short"
@@ -2411,6 +2418,7 @@ class SqliteVecStore(_SqliteConnMixin):
             denom = np.linalg.norm(sub, axis=1) * q_norm
             denom[denom == 0] = 1.0
             sims[start:start + _ANN_RERANK_ROWS] = (sub @ q) / denom
+            del sub  # else it lives until the next step has made its own rows
         r = min(len(cand), max(3 * int(n_results), int(n_results) + 20))
         top_local = (
             np.argpartition(-sims, r - 1)[:r] if r < len(cand) else np.arange(len(cand))
