@@ -27,6 +27,7 @@ from tests.test_pack_load_r22_finalize_protect import (
 )
 from tests.test_single_incremental_load import (
     _FIRST,
+    OTHER,
     PACK,
     _chunk,
     _connection,
@@ -152,6 +153,19 @@ def test_an_unverified_vector_backend_shows_up_as_deferred(five):
     assert _counts(res) == (0, 0, 1, 0, 2, 0, 5), res
     assert {"n6", "n7"} <= _graph_ids(five) and {"c6", "c7"} <= _source_ids(five)
     assert {"n6", "n7", "c6", "c7", "ownerless"} <= _vector_ids(five)
+
+
+def test_unverified_backend_counts_a_reclaimable_shared_slot_but_not_a_protected_one(five):
+    """다른 팩 원본만 남은 id의 우리 슬롯은 회수 대상이라 센다. 앵커가 된 노드의 슬롯은 지우면 안 되므로 뺀다."""
+    five.docs.upsert_source("shared", "다른 팩 본문", {"pack_id": OTHER})
+    five.vec.upsert_texts(["우리 슬롯"], [{"pack_id": PACK}], ["shared"])
+    live = _live(five)
+    _set_props(five, "graph_nodes", "node_id='n6'", (), created_by="title-backfill")
+    down = _Unavailable(five.vec)
+    res = _finalize(five, live, set(live["nodes"]) - {"n6"}, set(live["chunks"]), vec=down)
+    assert _counts(res) == (0, 0, 0, 0, 0, 0, 1), res
+    res = _finalize(five, _live(five), set(live["nodes"]) - {"n6"}, set(live["chunks"]))
+    assert res["vec_orphan_del"] == 1 and "shared" not in _vector_ids(five), "저장소가 돌아온 다음 실행은 회수한다"
 
 
 def test_unlisted_vectors_make_the_deferred_count_unknown(env, capsys):

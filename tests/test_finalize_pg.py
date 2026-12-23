@@ -147,7 +147,8 @@ def test_failed_vector_batch_is_counted_and_keeps_the_owners(pg, monkeypatch):
 
 
 def _anchor(pg):
-    pg.graph.upsert_node("Document", "n6", {"pack_id": PACK, "title": "n6", "created_by": "title-backfill"}, "resource")
+    pg.q("UPDATE graph_nodes SET properties = jsonb_set(properties, '{created_by}', to_jsonb(CAST(:v AS text))) "
+         "WHERE node_id = 'n6'", v="title-backfill")
 
 
 def _owner_changed(pg):

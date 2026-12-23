@@ -1086,6 +1086,24 @@ def test_properties_deeper_than_the_recursion_limit_are_kept(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("layout", _LAYOUTS)
+def test_candidate_kept_for_its_depth_is_deleted_under_a_higher_limit(tmp_path, monkeypatch, layout):
+    """회수: 깊이 때문에 보호된 후보는 재귀 한도가 더 높은 다음 실행이 지운다(#758)."""
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        nodes = set(live["nodes"]) - {"n6"}
+        _set_props(env, "graph_nodes", "node_id=?", ("n6",), deep=_nested_list(_LOW_LIMIT_SPAN + 50))
+        events, handler = _capture(env)
+        _run_with_low_limit(env, live, nodes, events, handler)
+        assert _reasons(events, "n6") == ["props_unreadable"] and "n6" in _graph_ids(env), events
+        _finalize(env, _live(env), nodes, set(live["chunks"]))
+        assert "n6" not in _graph_ids(env) | _vector_ids(env) and _doc_spaces(env, "n6") == set()
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
 def test_no_depth_leaves_a_graph_row_without_its_doc_rows_and_slot(tmp_path, monkeypatch, layout):
     """경계: 깊이 3부터 `_LOW_LIMIT_SPAN` 까지 어느 깊이에서도 그래프 행만 남지 않는다(#750).
 
