@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from types import MappingProxyType
 
@@ -182,28 +183,56 @@ LABEL_SPACE_OVERRIDE: Mapping[tuple[str, str, str], tuple[str, bool]] = MappingP
     ("SCOPES",       "resource", "concept"):  ("mentions",   False),  # resource→concept: mentions
 })
 
+def _json_text(value) -> str | None:
+    """값의 JSON 글. JSON이나 UTF-8로 적을 수 없으면 None이다."""
+    try:
+        text = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        text.encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return text
+
+
 def flatten_props(d: dict) -> dict:
-    """Node props: primitives 유지, nested dict → str."""
+    """노드와 엣지의 속성 값(#1108). 원시값과 원시값의 목록은 그대로, null은 빈 글, 나머지는 JSON 글이다.
+
+    NaN이나 고립 서러게이트가 든 목록은 그래프 저장소가 거부하므로 글로 적는다.
+    """
     out: dict = {}
     for k, v in d.items():
         if isinstance(v, (str, int, float, bool)):
             out[k] = v
         elif v is None:
             out[k] = ""
-        elif isinstance(v, list):
-            if all(isinstance(i, (str, int, float, bool)) for i in v):
+        else:
+            text = _json_text(v)
+            if text is None:
+                out[k] = str(v)
+            elif isinstance(v, list) and all(isinstance(i, (str, int, float, bool)) for i in v):
                 out[k] = v
             else:
-                out[k] = str(v)
-        else:
-            out[k] = str(v)
+                out[k] = text
     return out
+
+
+def edge_properties(pack_name: str, row: dict, label: str) -> dict:
+    """팩 소스 엣지 행 → 저장할 속성. 적재와 판본 이관이 함께 쓴다(#1108). 두 끝과 관계는 넣지 않는다.
+
+    팩 태그는 행의 속성을 합친 뒤에 붙인다. 파일에 든 다른 팩의 `pack_id`가 소유를 바꾸지 못하며, 그 값은
+    `origin_pack_id`로 남는다. 파일의 `source_label`이 비어 있으면 행의 라벨을 적는다.
+    """
+    props = flatten_props(row.get("properties") or {})
+    props["source_label"] = props.get("source_label") or label
+    if props.get("pack_id") and props["pack_id"] != pack_name:
+        props["origin_pack_id"] = props["pack_id"]
+    apply_pack_tag(props, pack_name)
+    return props
 
 
 def scalar_meta(d: dict) -> dict:
     """청크 메타데이터를 스칼라(str/int/float/bool)만 남도록 정제한다.
 
-    flatten_props와 달리 list 도 str() 직렬화하고 None 은 키를 제거한다. 저장된 벡터와
+    flatten_props와 달리 list 와 객체를 str() 로 직렬화하고 None 은 키를 제거한다. 저장된 벡터와
     doc_sources(JSON TEXT)가 이 규칙으로 만들어졌으므로 규칙을 바꾸면 다음 적재가 모든 행을
     바뀐 것으로 본다.
     """
@@ -297,8 +326,8 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
     # 이 함수가 중첩 "properties"만 읽어 그 필드들이 라이브에 하나도 실리지 않았다
     # (실측 확인). 재빌드 없이 회수하려면 최상위도 흡수해야 한다.
     # 중첩 값이 우선한다 — 정본 위치가 중첩이기 때문이다(schema.absorb_legacy_top_level 정본,
-    # cloud.py 도 같은 함수를 쓴다 — 22c82c6). flatten_props 는 값 단위 변환(nested
-    # dict/list/None → 스칼라)이라 흡수 전/후 어느 시점에 적용해도 최종 승자 값은 같다.
+    # cloud.py 도 같은 함수를 쓴다 — 22c82c6). flatten_props 는 값 단위
+    # 변환이라 흡수 전/후 어느 시점에 적용해도 최종 승자 값은 같다.
     # statement 폴백은 흡수 전 값(_nested_only)만 본다(아래 사유).
     _nested_only = flatten_props(row.get("properties") or {})
     props = flatten_props(absorb_legacy_top_level(row))

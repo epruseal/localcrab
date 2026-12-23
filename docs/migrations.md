@@ -595,6 +595,13 @@ opencrab status
 - 문법이 1.2.0이다. `evidence`에서 `resource`로 가는 `cites`와 `evidence`에서 `subject`로 가는 `mentions`를 받아들인다(#788). 전에는 쓰기가 거부됐고, 팩 적재는 이런 `CITES`, `MENTIONS`, `HAS_TOKEN_CATEGORY` 엣지와 `subject`에서 `evidence`로 가는 `SHOWN_IN` 엣지를 건너뛰었다. 건너뛴 엣지를 넣으려면 그 팩을 다시 적재한다. `ontology_manifest`, `GET /api/manifest`, `opencrab manifest`는 `space`와 `relation`을 받고, 인자가 없으면 전과 같은 키로 답한다(#1089).
 - `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
 
+### 팩을 다시 적재하면 바뀌는 것
+
+저장된 행을 고치는 도구는 없다. 아래 변화는 그 팩을 증분 적재할 때 한 번 반영되고 두 번째 적재에서는 없다. 이미 있는 팩을 지우지 않고 전체 적재하면 값이 달라진 행이 신원 충돌로 거부된다. 판본으로 옮길 팩은 먼저 증분 적재를 한다. 그러지 않으면 계획이 `preserved_row_changed`나 `preserved_edge_changed`를 낸다.
+
+- 엣지 속성의 목록이 목록으로 저장된다(#1108). 전에는 파이썬 표기의 글(`"['a', 'b']"`)이었다. `null`은 노드와 같이 빈 글이다. 전에는 `"None"`이었다.
+- 노드와 엣지 속성의 객체와 객체가 든 목록은 JSON 글로 저장된다(#1108). 전에는 파이썬 표기의 글이라 JSON으로 읽을 수 없었다. 이런 값이 있는 노드는 다시 임베딩한다.
+
 ### 저장된 분석 기록
 
 `impact_records`와 `lever_simulations` 표와 이미 있는 행은 그대로 둔다. 이 행을 읽는 제품 코드는 없다. `impact_records`의 행에는 분석할 때 본 이웃 노드 속성의 사본이 있으므로, 그 노드를 지워도 사본은 남는다. 남기지 않으려면 백업한 뒤 서비스를 멈추고 다음 SQL을 실행한다. 표는 지우지 않는다.

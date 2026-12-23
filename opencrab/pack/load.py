@@ -64,7 +64,7 @@ from opencrab.common.graph_identity import (
     GraphPropertyValidationError,
     prepare_node,
 )
-from opencrab.common.pack_tags import RETIRED_KEYS, apply_pack_tag, strip_retired_keys
+from opencrab.common.pack_tags import RETIRED_KEYS, strip_retired_keys
 from opencrab.grammar.manifest import SPACES
 from opencrab.grammar.validator import GrammarValidationError
 from opencrab.locking import file_lock, lock_data_dir, write_lock_data_dir
@@ -74,6 +74,7 @@ from opencrab.pack import delete_journal
 from opencrab.pack.jsonl_io import iter_jsonl, jsonl_sealed, shard_paths
 from opencrab.pack.live_data import require_live_data
 from opencrab.pack.normalize import (
+    edge_properties,
     resolve_chunk_space,
     resolve_edge,
     transform_chunk_meta,
@@ -4235,17 +4236,7 @@ def load_edges(
             # stale_delete_would_run=True, 2026-08-11 적대 검증).
             applied.add((src_id, relation, tgt_id))
 
-        props: dict = {}
-        props["source_label"] = raw_label   # 원본 라벨 보존
-        if row.get("properties"):
-            props.update({k: str(v) if not isinstance(v, (str, int, float, bool)) else v
-                          for k, v in row["properties"].items()})
-        # pack_id는 row properties 병합 "후" 강제 — 덤프에 내장된 원본 pack_id가
-        # 덮어쓰는 버그 방지 (2026-07-05: 한 팩의 엣지가
-        # 다른 로컬 팩의 id로 오염됐던 사례; 원본은 origin_pack_id로 보존)
-        if props.get("pack_id") and props["pack_id"] != pack_name:
-            props["origin_pack_id"] = props["pack_id"]
-        apply_pack_tag(props, pack_name)   # 폐기 별칭도 함께 정리한다(#171)
+        props = edge_properties(pack_name, row, raw_label)
 
         # 같은 호출에서 이미 처리한 최종 키는 교체 후보가 아니다(위 docstring).
         edge_key = (src_id, relation, tgt_id)

@@ -49,12 +49,7 @@ def _edge(pack, row, nodes):
     _, rel, _, reverse = normalize.resolve_edge(label, nodes[src][0], nodes[dst][0])
     if reverse:
         src, dst = dst, src
-    props = {'source_label': label}
-    props.update({k: v if isinstance(v, (str, int, float, bool)) else str(v)
-                  for k, v in (row.get('properties') or {}).items()})
-    if props.get('pack_id') and props['pack_id'] != pack:
-        props['origin_pack_id'] = props['pack_id']
-    normalize.apply_pack_tag(props, pack)
+    props = normalize.edge_properties(pack, row, label)
     props.update(from_id=src, relation=rel, to_id=dst)
     return (src, rel, dst), props
 
