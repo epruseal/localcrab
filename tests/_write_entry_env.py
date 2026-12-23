@@ -126,7 +126,10 @@ class Deployment:
             return tools.dispatch_tool(name, arguments)
 
     def seed(self, monkeypatch) -> tuple[int, str]:
-        """예시 자료 스크립트를 이 저장소로 실행하고 종료 코드와 화면 글을 준다."""
+        """예시 자료 스크립트를 이 저장소로 실행하고 종료 코드와 화면 글을 준다.
+
+        저장소는 닫지 않고, 스크립트가 닫으려 한 이름을 ``closed``에 순서대로 둔다.
+        """
         from rich.console import Console
 
         from opencrab import auth
@@ -135,11 +138,12 @@ class Deployment:
         from scripts import seed_ontology
 
         out = io.StringIO()
+        self.closed: list[str] = []
         get_settings.cache_clear()
         with monkeypatch.context() as patch:
             for name, store in (("graph", self.graph), ("vector", self.vec), ("doc", self.docs), ("sql", self.sql)):
                 patch.setattr(factory, f"make_{name}_store", lambda cfg, store=store: store)
-                patch.setattr(store, "close", lambda: None)
+                patch.setattr(store, "close", lambda name=name: self.closed.append(name))
             patch.setattr(auth, "require_local_principal", lambda: self.principal)
             patch.setattr("opencrab.ontology.query.HybridQuery", self.make_hybrid)
             patch.setattr(seed_ontology, "console", Console(file=out, width=200, no_color=True))

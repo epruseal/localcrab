@@ -220,8 +220,14 @@ def test_a_resumed_run_checks_the_recovered_source_again(single, tmp_path, capsy
 
 @pytest.mark.parametrize("text", ["stale text", None])
 def test_a_stop_between_the_commit_and_the_record_needs_a_new_plan(single, tmp_path, capsys, text):
-    good = _damage(single, text=text)
+    """``None``은 임베딩 값만 틀린 행이다. 복구가 적는 metadata로 맞춘 뒤에 값만 바꾼다."""
+    good = _damage(single)
     tool = Tool(single, tmp_path, capsys)
+    if text is None:
+        assert tool()[0] == 0 and tool.apply()[0] == 0
+        tool.run_dir = tmp_path / "first-run"
+        recovered = _damage(single, text=None)
+        assert _vector(single)[3] == recovered[3]
     assert tool()[0] == 0
     real = recovery.write_manifest
 
@@ -234,6 +240,7 @@ def test_a_stop_between_the_commit_and_the_record_needs_a_new_plan(single, tmp_p
         patch.setattr(recovery, "write_manifest", stop)
         assert tool.apply()[0] == 1
     assert _vector(single)[:3] == good[:3]
+    assert text is not None or _vector(single) == recovered
     code, _out, err = tool.apply()
     assert code == 1 and "changed after dry-run" in err, err
     tool.run_dir = tmp_path / "second-run"
@@ -241,14 +248,19 @@ def test_a_stop_between_the_commit_and_the_record_needs_a_new_plan(single, tmp_p
     assert _vector(single)[:3] == good[:3]
 
 
-def test_a_plan_without_the_pack_generation_is_refused(single, tmp_path, capsys):
+@pytest.mark.parametrize("generations", [None, {}, {A: None}, {A: ""}])
+def test_a_plan_without_the_pack_generation_is_refused(single, tmp_path, capsys, generations):
     """앞 판이 만든 실행 기록에는 세대가 없다."""
     _damage(single)
     tool = Tool(single, tmp_path, capsys)
     assert tool()[0] == 0
     path = tool.run_dir / "manifest.json"
     value = json.loads(path.read_text("utf-8"))
-    del value["pack_incarnations"]
+    assert value["pack_incarnations"][A]
+    if generations is None:
+        del value["pack_incarnations"]
+    else:
+        value["pack_incarnations"] = generations
     path.write_text(json.dumps(value), encoding="utf-8")
     code, _out, err = tool.apply()
     assert code == 1 and "no pack generations" in err and list(tool.sets.iterdir()) == [], err
@@ -384,12 +396,24 @@ def test_the_rebuild_worker_stops_before_the_stores_close(dep, monkeypatch):
     """DB 노드 색인이 없으면 쓰기가 재구축 스레드를 띄운다. 닫은 저장소를 읽지 않게 먼저 멈춘다."""
     monkeypatch.setenv("OPENCRAB_BM25_DB_INDEX", "0")
     monkeypatch.setenv("OPENCRAB_BM25_DEBOUNCE", "0")
-    seen: list[bool] = []
+    seen: list[tuple[bool, list[str]]] = []
     real = HybridQuery.stop_bm25_worker
-    monkeypatch.setattr(HybridQuery, "stop_bm25_worker",
-                        lambda self, timeout=None: seen.append(real(self, timeout)) or seen[-1])
+
+    def stop(self: HybridQuery, timeout: float | None = None) -> bool:
+        seen.append((real(self, timeout), list(dep.closed)))
+        return seen[-1][0]
+
+    monkeypatch.setattr(HybridQuery, "stop_bm25_worker", stop)
     assert dep.seed(monkeypatch)[0] == 0
-    assert seen == [True]
+    assert seen == [(True, [])] and sorted(dep.closed) == ["doc", "graph", "sql", "vector"]
+
+
+@pytest.mark.parametrize("dep", ["five"], indirect=True)
+def test_the_stores_stay_open_under_a_worker_that_does_not_stop(dep, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(HybridQuery, "stop_bm25_worker", lambda self, timeout=None: False)
+        assert dep.seed(monkeypatch)[0] == 0
+    assert dep.closed == []
 
 
 @pytest.mark.parametrize("dep", ["five"], indirect=True)
@@ -397,6 +421,16 @@ def test_an_unavailable_store_changes_the_exit_code(dep, monkeypatch):
     monkeypatch.setattr(dep.vec, "_available", False)
     code, out = dep.seed(monkeypatch)
     assert code == 3 and "Ingested: 0/" in out and "vector: unavailable" in out, out
+
+
+@pytest.mark.parametrize("dep", ["five"], indirect=True)
+def test_a_registry_that_did_not_open_changes_the_exit_code(dep, monkeypatch):
+    """SQL 저장소만 열리지 않아도 팩의 소유를 확인하지 못하므로 어느 쓰기도 성공으로 세지 않는다."""
+    monkeypatch.setattr(dep.sql, "_available", False)
+    code, out = dep.seed(monkeypatch)
+    assert code == 3 and "Seed incomplete" in out and "Seed complete!" not in out, out
+    assert "Nodes: 0 ok" in out and "Edges: 0 ok" in out and "Ingested: 0/" in out, out
+    assert dep.graph.count_nodes() == 0
 
 
 def test_no_store_at_all_ends_the_script_with_one(tmp_path, monkeypatch):

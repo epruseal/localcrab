@@ -343,9 +343,8 @@ def apply(
     if manifest.get("vector_identity") != vector_identity(vector):
         raise RecoveryError("vector store does not match dry-run manifest")
     single = getattr(sql, "shared_file", None) is not None
-    if single and (
-            not isinstance(manifest.get("pack_incarnations"), dict)
-            or {target["pack_id"] for target in targets} - set(manifest["pack_incarnations"])):
+    generations = manifest.get("pack_incarnations")
+    if single and not (isinstance(generations, dict) and all(generations.get(t["pack_id"]) for t in targets)):
         raise RecoveryError("recovery manifest has no pack generations; run a new dry-run")
     backup = backup_runner(backup_to)
     if not isinstance(backup, dict) or not backup.get("verified"):
