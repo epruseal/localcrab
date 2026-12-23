@@ -351,7 +351,7 @@ def test_rest_gives_the_same_answers(dep, monkeypatch):
     assert code == 200 and answer["results"] == [] and "offset 2 is not less than limit 2" in answer["warnings"][-1]
     code, answer = ask(spaces=["Evidence"])
     assert code == 200 and "no space has the name 'Evidence'" in answer["warnings"][0]
-    assert not [line for line in ask(spaces=["evidence"])[1]["warnings"] if "no space has the name" in line]
+    assert "warnings" not in ask(spaces=["evidence"])[1]  # #1191
     code, answer = ask(spaces=["Evidence"], pack_ids=None, pack_family="missing")  # 찾을 팩이 없어도 말한다.
     assert code == 200 and "no space has the name 'Evidence'" in answer["warnings"][0]
     code, answer = _rest(dep, monkeypatch, "/api/impact", {"node_id": "ev-full", "change_type": "remove"})

@@ -27,6 +27,8 @@
 21. [REST 앱이 읽는 설정 파일](#21-rest-앱이-읽는-설정-파일)
 22. [개념으로 저장된 TextUnit 근거](#22-개념으로-저장된-textunit-근거)
 23. [새 설치의 단일 파일](#23-새-설치의-단일-파일)
+24. [원문과 노드가 같은 id를 쓰는 벡터](#24-원문과-노드가-같은-id를-쓰는-벡터)
+25. [있는 폴더를 그 자리에서 단일 파일로](#25-있는-폴더를-그-자리에서-단일-파일로)
 
 ## 1. 버전 규칙
 
@@ -86,7 +88,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 절차 | 바꾸는 것 | 절 |
 |---|---|---|
 | 0.1.0에서 1.0.0 | 코드와 설치 메타데이터. 배치는 그대로 | 4 |
-| 다섯 파일에서 단일 파일 | 데이터 디렉터리를 단일 root로 | 5 |
+| 다섯 파일에서 단일 파일 | 데이터 디렉터리를 단일 root로. 25절은 같은 폴더에서 명령 하나로, 5절은 새 폴더에 게시하고 승인해서 바꾼다 | 25, 5 |
 | Chroma에서 sqlite-vec | 벡터 저장소. 2.0.0 전의 코드로 옮긴다 | 6 |
 | SQLite에서 PostgreSQL | 문서, SQL, 벡터 저장소(그래프는 팩을 다시 적재한다) | 7 |
 | 지운 백엔드에서 SQLite | Neo4j, MongoDB, Chroma HTTP, Kuzu의 데이터를 로컬 SQLite로 | 8 |
@@ -150,7 +152,7 @@ opencrab --version
 
 ## 5. 다섯 파일에서 단일 파일로
 
-운영 데이터 디렉터리를 root 하나로 바꾼다. 실행표 전체는 `docs/issue-671-single-db-conversion.md` 8.9절에 있다. 아래는 이 색인의 틀에 맞춘 요약이다.
+운영 데이터 디렉터리를 root 하나로 바꾼다. 멈춘 동안 같은 폴더에서 바꿔도 되면 [25절](#25-있는-폴더를-그-자리에서-단일-파일로)의 명령이 더 짧다. 실행표 전체는 `docs/issue-671-single-db-conversion.md` 8.9절에 있다. 아래는 이 색인의 틀에 맞춘 요약이다.
 
 - 사전 조건: 서비스 매니저로 모든 쓰기 주체를 멈출 수 있다. 데이터 디렉터리와 그 부모가 같은 파일시스템이고 마운트 지점이 아니다. 디스크 여유가 다섯 DB 크기 합의 5.3배에 30 GiB를 더한 값 이상이다. 독립 검증 PASS와 사본 시험 PASS 두 파일이 있다(8.8절). 병합이 쓰는 임시 디렉터리가 tmpfs가 아니다. 전환 전에 운영 데이터의 일관된 사본으로 같은 표를 끝까지 한 번 돌려 사본 시험 PASS를 만든다.
 - 정지 범위: 데이터 디렉터리를 여는 모든 서비스와 재인입 타이머. 정지부터 쓰기 개방까지다. 읽기 질의도 이 구간에는 받지 못한다.
@@ -654,6 +656,7 @@ opencrab status
 - `provenance.source_ref`에 `doi:`, `pmid:`, `pmcid:`로 시작하는 값이 있을 수 있다(#1156).
 - 이 팩에 이미 있는 노드를 다른 내용으로 쓴 요청의 거부 문장이 바뀌었다(#1170). `<노드 id>: this pack already has this node; ...`로 시작하고 다른 속성의 이름과, 공간이나 유형이 다르면 저장된 것을 적는다. MCP, REST, `pack_ingest`, 승격이 같은 문장을 쓴다. `node identity conflict`나 `node id already names a different node`를 찾던 코드는 `reject_codes`의 `node_identity_conflict`나 이 문장을 본다. 다른 팩의 노드와 `pack_id`가 없는 노드의 문장은 그대로다.
 - 판본 쓰기의 응답에 `warnings`가 있을 수 있다(#1170). 저장된 논리 대상의 속성이 보낸 `target.properties`와 다를 때다.
+- 공간을 지정한 질의의 `warnings`에 백필을 기다리라는 두 줄이 없다(#1191). 원문을 적재할 때 공간을 적지 않으면 `evidence`로 저장한다. 공간이 없는 행은 전처럼 공간을 지정한 질의에 나오지 않는다. 공간 이름이 틀렸다는 줄은 그대로다.
 - `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
 
 ### 팩을 다시 적재하면 바뀌는 것
@@ -921,7 +924,7 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 
 ## 23. 새 설치의 단일 파일
 
-2.0.0 뒤의 `opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 첫 시작은 단일 파일로 시작한다(#973). 전에는 `opencrab.db`를 만들고 나머지 파일은 처음 쓸 때 만들었다. **이미 있는 데이터 폴더는 바뀌지 않는다.**
+2.0.0 뒤의 `opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 첫 시작은 단일 파일로 시작한다(#973). 전에는 `opencrab.db`를 만들고 나머지 파일은 처음 쓸 때 만들었다. **이미 있는 데이터 폴더는 바뀌지 않는다.** 그 폴더를 바꾸는 명령은 [25절](#25-있는-폴더를-그-자리에서-단일-파일로)에 있다.
 
 | 데이터 폴더와 설정 | 결과 |
 |---|---|
@@ -939,7 +942,7 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 - `scripts/import_obsidian_vault.py`는 `--local-data-dir`로 받은 폴더의 사용자로 쓴다. 전에는 설정의 폴더에서 사용자를 찾아, 두 폴더의 사용자가 다르면 실패했다.
 - `scripts/import_obsidian_vault.py`는 위키링크 엣지를 노트를 모두 쓴 뒤에 쓴다(#1159). 전에는 뒤에 처리하는 노트로 가는 링크를 첫 가져오기에서 저장하지 못했다. 한 번만 가져온 vault는 다시 가져오면 빠진 링크가 채워진다.
 - 데이터 폴더에서 `opencrab.db`를 찾던 확인 스크립트는 `single.db`를 보게 고친다.
-- 롤백: 새로 만든 root를 옛 코드로 열려면 `SINGLE_SQLITE_FILE`에 `single.db`의 절대 경로를 적는다. 다섯 파일로 시작하려면 데이터가 없는 폴더에서 옛 코드의 `opencrab init`을 실행한다. 단일 파일을 다섯 파일로 나누는 도구는 없다.
+- 롤백: 새로 만든 root를 옛 코드로 열려면 `SINGLE_SQLITE_FILE`에 `single.db`의 절대 경로를 적는다. 다섯 파일로 시작하려면 데이터가 없는 폴더에서 옛 코드의 `opencrab init`을 실행한다. 단일 파일을 다섯 파일로 나누는 도구는 없다. `opencrab storage import --undo`는 가져오기 전의 옛 파일을 되돌릴 뿐이다.
 
 재현 명령: `pytest tests/test_issue973_new_install.py -q`.
 
@@ -951,3 +954,44 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 - 단일 SQLite에서는 `opencrab packs repair-rows`로 고친다([절차](pack-contract-layer.md#어긋난-행의-수리-951-305)). 임베딩 서버가 있어야 한다. 다섯 파일과 PostgreSQL에서는 그 팩의 파일을 `load_nodes`와 `load_chunks`로 전량 적재한다. PostgreSQL에는 이런 id를 세는 명령이 없다.
 - 노드를 쓰는 도구의 응답에서 `stores.vector`가 `skipped (the source with this id owns the vector)`일 수 있다. 실패가 아니다. `pack_ingest`의 글이 그렇게 저장되면 `warnings`에 나온다. 의미 검색은 이미 있던 원문의 글을 찾으므로, 다른 글이면 다른 `source_id`로 보낸다.
 - 롤백: 데이터 형식은 바뀌지 않는다. 옛 코드로 노드를 쓰면 칸이 다시 바뀐다.
+
+## 25. 있는 폴더를 그 자리에서 단일 파일로
+
+`opencrab storage import`는 다섯 파일 폴더를 같은 자리에서 단일 파일로 바꾼다(#973). 설정은 바꾸지 않는다. 새 폴더에 게시하고 증거 파일로 승인하는 절차가 필요하면 [5절](#5-다섯-파일에서-단일-파일로)을 쓴다.
+
+- 사전 조건: 백업이 있다. `STORAGE_MODE=sqlite`와 sqlite-vec이다. 데이터 폴더의 파일 시스템에 원본 DB 크기 합의 두 배와 64 MiB가 비어 있고 하드 링크를 만들 수 있다. Windows에서는 쓸 수 없다. 단일 파일은 임베딩하지 못한 노드와 원문의 쓰기를 거부하므로 임베딩을 준비한다([23절](#23-새-설치의-단일-파일)).
+- 정지 범위: 데이터 폴더를 쓰는 모든 서비스, 타이머, 명령. 명령은 `graph.db`, `doc_store.db`, 벡터 DB를 연 프로세스를 찾으면 거부한다. **`opencrab.db`만 연 채 쉬는 2.0.0 이하의 프로세스는 찾지 못한다.** 그런 프로세스가 남아 있으면 그 뒤의 쓰기가 실패하고, 새 연결이 빈 `opencrab.db`를 만들어 폴더 전체가 거부된다. 그때는 그 프로세스를 끝내고 빈 파일을 치운다.
+- 명령: 첫 줄은 확인만 하고 아무것도 바꾸지 않는다. 옮길 DB를 출력한다. 서비스가 쓰는 `VECTOR_DB_FILE`과 같은 값으로 실행한다. 벡터 DB가 없으면 그 경로를 알린다.
+
+```bash
+opencrab storage import
+opencrab storage import --apply
+```
+
+- 검증: `opencrab status`의 저장소가 모두 연결되고, `opencrab user list`와 질의가 전과 같은 결과를 낸다. 확인 단계는 원본을 복사하지 않으므로 벡터 표의 차원, 그래프의 형식, 원본 표의 유무는 `--apply`가 옮기기 전에 본다. 명령은 옮기기 전에 표마다 행 수, 무결성, 벡터 표본을 원본의 사본과 대조하고, 옮긴 뒤 새 DB를 한 번 연다.
+- 롤백: 서비스를 멈추고 아래 명령을 실행한다. 가져온 뒤에 쓴 내용은 다섯 파일로 돌아가지 않는다. `single-root.undone-<시각>/`의 `single.db`에만 남는다. 사용량(`billing.db`)은 두 방향 모두 제자리에 있으므로 이어진다.
+
+```bash
+opencrab storage import --undo
+opencrab storage import --undo --apply
+```
+
+| 종료 코드 | 뜻 |
+|---|---|
+| 0 | 끝났다. `--apply`가 없으면 확인을 통과했다는 뜻이다 |
+| 1 | 거부했다. DB 파일을 옮기지 않았다. `--apply` 없이 실행했으면 도중에 끊긴 폴더라는 뜻일 수도 있다. 이유를 출력한다 |
+| 2 | 옮기는 도중에 멈췄거나 새 DB를 열지 못했다. 출력의 이유를 없애고 같은 명령을 다시 실행한다 |
+
+- **옛 파일은 `five-files.before-import/`에 남는다.** 내용을 확인한 뒤 직접 지운다. 지우면 `--undo`를 쓸 수 없다. 남겨 두면 디스크를 원본만큼 더 쓴다. 백업에는 들지 않는다. 다시 가져오기 전에는 이 폴더를 다른 곳으로 옮긴다.
+- 끊겼으면(전원 손실, 강제 종료) 같은 명령을 다시 실행한다. 첫 파일을 옮기기 전이면 처음부터 하고, 그 뒤이면 남은 파일을 마저 옮긴다. 그동안 다른 명령은 이 폴더를 열지 않고 실행할 명령을 알린다. 강제로 종료했으면 `single-root.work-`로 시작하는 폴더가 남을 수 있다. 지워도 된다.
+- 끊긴 사이에 옮길 파일이 바뀌었으면 다시 실행해도 옮기지 않고 종료 코드 2로 끝난다. 그때는 서비스를 멈춘 채 손으로 다섯 파일로 돌린다. `single.db`는 `single-root.undone-<시각>/`이나 `single-root.new/`에만 있어야 한다. 보존 폴더의 파일과 같은 이름이 제자리에도 있으면 링크가 둘인 같은 파일이다. 그때는 보존 폴더의 것을 지운다.
+  - 가져오기: `five-files.before-import/`의 파일을 제자리로 옮긴다. 그다음 `manifest.json`, `marker.json`, `single.db.lifetime.lock`, `single-root.new/`, `ledger.json`을 지운다. 새 DB는 아직 아무도 쓰지 않았다.
+  - 되돌리기: `five-files.before-import/`에 남은 파일을 제자리로 옮긴다. 그다음 `single-root.new/`를 지우고 `ledger.json`을 `single-root.undone-<시각>/`으로 옮긴다.
+- 거부하는 폴더: 이미 단일 파일이다, `SINGLE_SQLITE_FILE`을 적었다, DB 파일이 없어졌거나 사용자가 없다([19절](#19-덜-갖춰진-데이터-폴더의-거부)), DB 파일이 링크이거나 링크 수가 둘 이상이다, `delete-pack-journals/`에 저널이 있다, 두 DB에 이름이 같은 객체가 있다, 벡터 표가 `EMBED_DIM`이나 `VECTOR_COLLECTION`과 다르다, 그래프가 옛 형식이다(`scripts/migrate_graph_identity.py`를 먼저 실행한다), 원본 표가 없다, 보존 폴더에 파일이 있다, 단일 파일 배치의 이름(`manifest.json` 등)이나 설정이 쓰지 않는 `vectors.db`가 있다, 폴더 안의 벡터 DB가 다른 파일 시스템에 있다.
+- 새 파일의 권한은 소유자만 읽고 쓰는 0600이다. 다른 사용자가 폴더를 함께 쓰고 있었으면 가져온 뒤 권한을 맞춘다.
+- `VECTOR_DB_FILE`이 데이터 폴더 밖이면 내용만 복사하고 그 파일은 제자리에 둔다. 가져온 뒤의 코드는 그 파일을 읽지 않는다. 되돌리면 다시 읽는다.
+- 되돌리기는 이 명령이 만든 단일 파일과 보존 폴더의 옛 파일이 모두 있을 때만 된다. `opencrab init`이나 `scripts/merge_sqlite_stores.py`가 만든 root는 거부한다.
+- 다른 폴더나 옛 백업 세트를 가져오려면 그 다섯 파일을 새 폴더에 되돌리고 `LOCAL_DATA_DIR`로 그 폴더를 가리킨 뒤 실행한다.
+- 다섯 파일을 연 프로세스가 돌고 있을 때 가져오기가 끝나면, 2.0.0 뒤의 코드는 다음 연결에서 거부한다. 그 프로세스를 다시 시작한다.
+
+재현 명령: `pytest tests/test_issue973_import.py -q`.

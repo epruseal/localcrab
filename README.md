@@ -16,7 +16,7 @@ LocalCrab은 **로컬에서 실행하는 온톨로지 지식 서비스**입니�
 - **한국어 검색 품질**: OpenAI 호환 임베딩 서버(LM Studio 등) + 로컬 GGUF 폴백으로 KURE-v1 등 한국어 특화 모델 지원.
 - **MCP 서버**: Claude Code·IDE·원격 클라이언트에 stdio 또는 직접 Streamable HTTP(`serve --transport http`)로 연결.
 - **팩 내보내기** (선택): 구축한 그래프를 OpenCrab Pack v1 ZIP으로 내보내기 가능.
-- **단일 파일 배치** (새 설치의 기본): 그래프, 문서, 벡터, SQL을 데이터 폴더의 `single.db` 하나에 둔다. 다섯 파일로 쓰던 폴더는 그대로 쓸 수 있고, 합치는 절차는 [마이그레이션](#마이그레이션)에 있다.
+- **단일 파일 배치** (새 설치의 기본): 그래프, 문서, 벡터, SQL을 데이터 폴더의 `single.db` 하나에 둔다. 다섯 파일로 쓰던 폴더는 그대로 쓸 수 있고, `opencrab storage import`로 합칠 수 있다([절차](./docs/migrations.md#25-있는-폴더를-그-자리에서-단일-파일로)).
 
 버전 2.0.0. 버전 규칙은 [Semantic Versioning 2.0.0](https://semver.org/)이고, 공개 API 범위와 버전별 저장소 배치는 [docs/migrations.md](./docs/migrations.md)에 있다.
 
@@ -59,7 +59,7 @@ opencrab serve
 | SQL | SQLStore (SQLite) | `single.db` | `opencrab.db` |
 | 사용량 | SQLStore (SQLite) | `billing.db` | `billing.db` |
 
-`opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 첫 시작은 데이터 폴더에 이 제품의 DB 파일이 없으면 단일 파일로 시작한다. 이미 다섯 파일이 있는 폴더는 그대로 쓴다. `VECTOR_BACKEND=pgvector`처럼 단일 파일을 쓸 수 없는 설정은 다섯 파일로 시작한다. 단일 파일로 시작한 뒤에는 `VECTOR_BACKEND=pgvector`를 켤 수 없고, PostgreSQL 이관 도구는 아직 단일 파일을 읽지 않는다. PostgreSQL을 쓸 계획이면 처음부터 그 설정으로 시작한다.
+`opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 첫 시작은 데이터 폴더에 이 제품의 DB 파일이 없으면 단일 파일로 시작한다. 이미 다섯 파일이 있는 폴더는 그대로 쓴다. `opencrab storage import`가 그 폴더를 단일 파일로 바꾼다. `VECTOR_BACKEND=pgvector`처럼 단일 파일을 쓸 수 없는 설정은 다섯 파일로 시작한다. 단일 파일로 시작한 뒤에는 `VECTOR_BACKEND=pgvector`를 켤 수 없고, PostgreSQL 이관 도구는 아직 단일 파일을 읽지 않는다. PostgreSQL을 쓸 계획이면 처음부터 그 설정으로 시작한다.
 
 **단일 파일 배치:** graph, doc, vector, sql 저장소가 한 SQLite 파일을 나눠 쓴다. `LOCAL_DATA_DIR`이 단일 root이면 스스로 알아보므로 `SINGLE_SQLITE_FILE`은 비워 두어도 된다. root에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`이 있고 `STORAGE_MODE=sqlite`, sqlite-vec 벡터 백엔드, `LOCAL_DATA_DIR`=root가 전제다. 다섯 파일 디렉터리를 root로 바꾸는 절차와 도구는 [마이그레이션](#마이그레이션)을 본다. 지원 스키마의 단일 모드는 팩 증분 노드, 청크와 마감 삭제를 처리한다. 운영자 `delete_pack`은 콘텐츠와 등록부 및 팩 세대를 한 트랜잭션으로 삭제하며 외부 저널을 만들지 않는다. 명령은 `opencrab packs delete`이고 MCP와 REST 삭제 도구는 없다. 로더는 진입과 실제 쓰기 단위에서 필요한 구성을 확인한다. 노드 빌더는 임베딩 뒤 실제 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 직접 청크는 미사용 노드 등록부와 BM25를 요구하지 않는다. 행별 소유 충돌은 해당 행을 보존하고 전체 요청 키와 고정 사유 코드로 경고한다. 설계와 지원하지 않는 기능은 [docs/issue-671-single-db-conversion.md](./docs/issue-671-single-db-conversion.md)에 있다.
 
@@ -179,6 +179,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab user add\|list\|disable\|enable` | 사용자 관리 (`add --local`은 stdio/CLI 로컬 주체로 묶음) |
 | `opencrab token issue\|list\|revoke` | 사용자별 토큰 관리 (`issue --name`으로 라벨, 평문은 발급 시 1회만 출력). 없는 id를 취소하면 종료 코드 1 |
 | `opencrab status` | 모든 스토어 연결 상태 확인 |
+| `opencrab storage import` | 다섯 파일 데이터 폴더를 그 자리에서 단일 파일로 바꾼다. 서비스를 먼저 멈춘다. 기본은 확인만 하고 `--apply`로 적용한다. `--undo`는 보존한 옛 파일을 되돌린다. 거부는 종료 코드 1, 도중에 멈춤은 2다([절차](./docs/migrations.md#25-있는-폴더를-그-자리에서-단일-파일로)) |
 | `opencrab ingest <path>` | 파일을 벡터와 문서 스토어에 인제스트 (`--recursive`, `--extension`(기본 `.txt,.md,.py`), `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3. `--pack-id`나 경로로 정한 팩이 도중에 지워지고 다시 만들어지면 남은 파일은 실패다(단일 SQLite, `extract`도 같다) |
 | `opencrab extract <path>` | LLM으로 노드와 엣지를 추출해 그래프에 적재 (`--recursive`, `--extension`(기본 `.md,.txt,.py`), `--model`, `--dry-run`, `--api-key`, `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3 |
 | `opencrab query "<질문>"` | 하이브리드 검색 (`--spaces`, `--limit`, `--offset`, `--pack-id`, `--pack-family`(같은 계열 팩 묶음, #585), `--auto-pack`, `--show-pack`/`--hide-pack`, `--include-unpackaged`(무시됨, #147), `--json-output`, `--json-envelope`, 시점 좌표 `--valid-at`, `--known-at`과 다음 창 재현 `--known-seq`, `--epoch`, `--valid-window`(#810, #868)) |
@@ -423,7 +424,7 @@ opencrab serve
 | 절차 | 문서 |
 |------|------|
 | 0.1.0에서 1.0.0으로 올리기 | [4절](./docs/migrations.md#4-010에서-100으로-올리기) |
-| 다섯 파일에서 단일 파일로 | [5절](./docs/migrations.md#5-다섯-파일에서-단일-파일로), 실행표는 [docs/issue-671-single-db-conversion.md 8.9절](./docs/issue-671-single-db-conversion.md#89-일반화-실행표) |
+| 다섯 파일에서 단일 파일로 | 같은 폴더에서 명령 하나로 바꾸면 [25절](./docs/migrations.md#25-있는-폴더를-그-자리에서-단일-파일로). 새 폴더에 게시하고 승인하면 [5절](./docs/migrations.md#5-다섯-파일에서-단일-파일로), 실행표는 [docs/issue-671-single-db-conversion.md 8.9절](./docs/issue-671-single-db-conversion.md#89-일반화-실행표) |
 | Chroma에서 sqlite-vec로 | [6절](./docs/migrations.md#6-chroma에서-sqlite-vec로) |
 | SQLite에서 PostgreSQL로 | [7절](./docs/migrations.md#7-sqlite에서-postgresql로) |
 | 지운 저장소 모드(`docker`, `kuzu`)에서 SQLite로 | [8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로) |
@@ -431,7 +432,7 @@ opencrab serve
 | 판본 쓰기 켜기(단일 SQLite, 판본 이관 포함) | [11절](./docs/migrations.md#11-판본-쓰기-켜기) |
 | PostgreSQL 판본 설치와 복원 | [12절](./docs/migrations.md#12-postgresql-판본-설치와-복원), 백업은 [docs/live-backup.md](./docs/live-backup.md#postgresql-판본-저장소) |
 
-단일 파일 전환에 쓰는 보조 도구는 `scripts/`에 있다.
+5절의 단일 파일 전환에 쓰는 보조 도구는 `scripts/`에 있다.
 
 | 도구 | 용도 |
 |------|------|

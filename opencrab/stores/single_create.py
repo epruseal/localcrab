@@ -14,9 +14,10 @@ import os
 import shutil
 import sqlite3
 import tempfile
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
     from opencrab.config import Settings
 
 COMMAND = "init"
-_SOURCES = ["graph.db", "doc_store.db", "opencrab.db"]
+SOURCES = ["graph.db", "doc_store.db", "opencrab.db"]
 _NO_LINKS = {errno.EPERM, errno.EACCES, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}
 
 
@@ -68,15 +69,18 @@ def create_root(settings: Settings, *, issue_token: bool) -> tuple[str, str | No
 
 
 def _create(root: Path, settings: Settings, issue_token: bool) -> tuple[str, str | None] | None:
+    from opencrab.auth import bootstrap_local_user
+
     # 데이터 폴더 안에서 만든다. 경로와 파일 시스템의 조건을 한 번만 보면 된다.
     with tempfile.TemporaryDirectory(prefix="single-root.work-", dir=root) as folder:
-        if not _has_links(Path(folder)):
+        if not has_links(Path(folder)):
             return None
         merged = Path(folder, layout.SINGLE)
         source = Path(folder, "five")
         source.mkdir()
-        user = _empty_stores(settings.at_folder(source), issue_token)
-        _merge(source, merged)
+        with separate_stores(settings.at_folder(source)) as sql:
+            user = bootstrap_local_user(sql, issue_token=issue_token)
+        merge_files(source, merged, SOURCES, vectors=False)
         with layout.staged(root) as staging:
             shutil.copyfile(merged, staging / layout.SINGLE)
             shutil.copyfile(source / layout.BILLING, staging / layout.BILLING)
@@ -86,7 +90,8 @@ def _create(root: Path, settings: Settings, issue_token: bool) -> tuple[str, str
     return user
 
 
-def _has_links(folder: Path) -> bool:
+def has_links(folder: Path) -> bool:
+    """``folder``의 파일 시스템이 하드 링크를 지원하면 참이다. 파일 둘을 남기므로 임시 폴더를 준다."""
     probe = folder / "link"
     probe.touch()
     try:
@@ -98,8 +103,9 @@ def _has_links(folder: Path) -> bool:
     return True
 
 
-def _empty_stores(settings: Settings, issue_token: bool) -> tuple[str, str | None]:
-    from opencrab.auth import bootstrap_local_user
+@contextmanager
+def separate_stores(settings: Settings) -> Iterator[Any]:
+    """그래프, 문서, SQL, 사용량 저장소를 열어 없는 파일과 표를 만들고 SQL 저장소를 준다."""
     from opencrab.billing.hooks import BillingHooks
     from opencrab.stores.factory import (
         make_billing_sql_store,
@@ -114,21 +120,42 @@ def _empty_stores(settings: Settings, issue_token: bool) -> tuple[str, str | Non
             stores.append(make(settings))
         stores.append(make_billing_sql_store(settings, stores[0]))
         if not all(store.available for store in stores) or not BillingHooks(stores[-1]).tables_ready:
-            raise layout.LayoutError("the empty stores of the new folder could not be made")
-        return bootstrap_local_user(stores[0], issue_token=issue_token)
+            raise layout.LayoutError("the stores that become the single database could not be opened")
+        if stores[1].schema_state != "target":  # 합친 뒤에는 이관 도구가 단일 파일을 받지 않는다.
+            raise layout.LayoutError(
+                "graph.db has an old schema. Run scripts/migrate_graph_identity.py on it first (docs/migrations.md section 9)"
+            )
+        yield stores[0]
     finally:
         for store in reversed(stores):
             store.close()
 
 
-def _merge(source: Path, merged: Path) -> None:
-    from opencrab.stores.single_merge import finalize, merge, plan
+def merge_files(source: Path, merged: Path, files: list[str], *, vectors: bool, cache_kib: int = 2048) -> None:
+    """``source``의 DB들을 새 파일 ``merged`` 하나로 합치고 원본과 대조한다. ``vectors``는 vec0 표가 있다는 뜻이다."""
+    from opencrab.stores.single_merge import (
+        finalize,
+        merge,
+        plan,
+        refuse_missing_source_tables,
+        verify,
+    )
 
-    checked = plan(source, _SOURCES, immutable=False)
+    def quiet(_line: str) -> None:
+        return None
+
+    checked = plan(source, files, immutable=False)
     if checked["collisions"]:
-        raise layout.LayoutError("the empty stores of the new folder have the same name twice")
-    report = merge(source, merged, _SOURCES, checked, immutable=False, cache_kib=2048, min_free_gib=0, log=lambda _line: None)
-    with closing(sqlite3.connect(report["partial"])) as conn:
-        conn.execute(f"CREATE TABLE {VECTOR_TABLE_PENDING} (note TEXT)")
-        conn.commit()
-    finalize(Path(report["partial"]), merged)
+        names = ", ".join(sorted({item["object"] for item in checked["collisions"]}))
+        raise layout.LayoutError(f"two source databases have an object with the same name: {names}")
+    refuse_missing_source_tables(checked)
+    report = merge(source, merged, files, checked, immutable=False, cache_kib=cache_kib, min_free_gib=0, log=quiet)
+    partial = Path(report["partial"])
+    found = verify(source, partial, files, checked, report, immutable=False, cache_kib=cache_kib, log=quiet)
+    if not found["ok"]:
+        raise layout.LayoutError(f"the merged database differs from its sources: {found}")
+    if not vectors:
+        with closing(sqlite3.connect(partial)) as conn:
+            conn.execute(f"CREATE TABLE {VECTOR_TABLE_PENDING} (note TEXT)")
+            conn.commit()
+    finalize(partial, merged)

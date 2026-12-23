@@ -711,11 +711,16 @@ def _reading(paths: dict[str, Path], *, immutable: bool) -> Iterator[dict[str, s
     with contextlib.ExitStack() as stack:
         conns: dict[Path, sqlite3.Connection] = {}
         watch: list[sqlite3.Connection] = []
-        if len(set(paths.values())) > 1:
-            for path in dict.fromkeys(paths.values()):
-                watch.append(admin.connect_read(path, immutable=False))
-                stack.callback(watch[-1].close)
-        before = _data_versions(watch)
+        several = len(set(paths.values())) > 1
+        try:
+            if several:
+                for path in dict.fromkeys(paths.values()):
+                    watch.append(admin.connect_read(path, immutable=False))
+                    stack.callback(watch[-1].close)
+            before = _data_versions(watch)  # 이 읽기부터 가져오기의 독점 잠금을 막는다(#973).
+        finally:
+            if several:  # 그 앞에 단일 파일이 되었으면, 옛 파일을 읽지 못한 오류보다 이것을 먼저 알린다.
+                _refuse_single_root(paths["graph"].parent)
         for path in paths.values():
             if path not in conns:
                 conns[path] = conn = admin.connect_read(path, immutable=immutable)
@@ -737,14 +742,18 @@ def _data_versions(conns: list[sqlite3.Connection]) -> list[int]:
 _ROLES = ("graph", "docs", "sql", "vec")
 
 
-def _five_files(settings: Any) -> dict[str, Path]:
+def _refuse_single_root(root: Path) -> None:
     from opencrab.stores._single_file import reject_single_root
 
-    root = Path(settings.local_data_dir)
     try:
         reject_single_root(str(root))
     except RuntimeError as exc:
         raise AdminError("store_binding_refused", str(exc)) from exc
+
+
+def _five_files(settings: Any) -> dict[str, Path]:
+    root = Path(settings.local_data_dir)
+    _refuse_single_root(root)
     paths = {"graph": root / "graph.db", "docs": root / "doc_store.db", "sql": root / "opencrab.db"}
     if settings.vector_backend_resolved == "sqlite-vec":
         paths["vec"] = root / settings.vector_db_file

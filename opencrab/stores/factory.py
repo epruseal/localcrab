@@ -188,6 +188,23 @@ def _build_on_single_file(shared: Any, build: Any) -> Any:
             raise
 
 
+def _refuse_new_root(settings: Settings, store: Any) -> Any:
+    """저장소를 여는 동안 폴더가 단일 파일이 되었으면 닫고 거부한다(#973). 아니면 그대로 돌려준다.
+
+    생성자는 이 거부를 비가용으로 바꾼다. 여기서 이유를 알린다. 벡터 파일이 폴더 밖에 있으면 생성자가 보지 못한다.
+    """
+    from opencrab.stores._single_file import UnreadableFolderError, reject_single_root
+
+    try:
+        reject_single_root(settings.local_data_dir)
+    except UnreadableFolderError:
+        pass  # 볼 수 없는 폴더의 저장소는 비가용이다(#700).
+    except BaseException:
+        store.close()
+        raise
+    return store
+
+
 def make_graph_store(settings: Settings) -> Any:
     """Return PGGraphStore (pg) or LocalGraphStore (sqlite).
 
@@ -211,7 +228,7 @@ def make_graph_store(settings: Settings) -> Any:
     else:
         from opencrab.stores.local_graph_store import LocalGraphStore
 
-        graph = LocalGraphStore(db_path=os.path.join(settings.local_data_dir, "graph.db"))
+        graph = _refuse_new_root(settings, LocalGraphStore(db_path=os.path.join(settings.local_data_dir, "graph.db")))
     try:
         refuse_unmigrated_graph(settings, graph)
     except BaseException:
@@ -348,7 +365,7 @@ def make_vector_store(settings: Settings) -> Any:
         refuse_missing_store_files(settings)
         db_path = os.path.join(settings.local_data_dir, settings.vector_db_file)
         ef = _make_kure_embedding_function(settings)
-        return SqliteVecStore(
+        return _refuse_new_root(settings, SqliteVecStore(
             db_path=db_path,
             embedding_function=ef,
             dim=settings.embed_dim,
@@ -356,7 +373,7 @@ def make_vector_store(settings: Settings) -> Any:
             ann=settings.vector_ann,
             ann_coarse_k=settings.vector_ann_coarse_k,
             guard_existing_table=True,
-        )
+        ))
 
     if backend == "pgvector":
         from opencrab.stores.pg_vector_store import PgVectorStore
@@ -405,7 +422,7 @@ def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
 
         refuse_missing_store_files(settings)
         db_path = Path(settings.local_data_dir) / "doc_store.db"
-        docs: Any = LocalSQLDocStore(str(db_path))
+        docs = _refuse_new_root(settings, LocalSQLDocStore(str(db_path)))
         warn_unread_json_documents(settings, docs)
         return docs
     from opencrab.stores.pg_doc_store import PgDocStore
