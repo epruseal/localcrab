@@ -175,10 +175,10 @@ def test_an_installed_type_is_judged_too(env):
     assert _after(env) == _before(nodes, []) == {
         ("Obligation", "at least 1 cites or supports to evidence"): (1, 1, ["duty"])}
 
-    # 필수 속성이 없는 근거는 적재기가 버린다.
+    # 필수 속성이 없는 근거는 적재기가 버린다. 라벨이 있으면 적재기가 그것을 이름으로 채운다.
     cited = [_link("duty", "CITES", "clause")]
-    for properties, unmet in (({"name": "clause"}, 0), ({}, 1)):
-        clause = _row("clause", "evidence", "Clause", properties=properties)
+    for given, unmet in (({"properties": {"name": "clause"}}, 0), ({"label": "clause"}, 0), ({}, 1)):
+        clause = _row("clause", "evidence", "Clause", **{"label": ""} | given)
         assert [found[1] for found in _before([*nodes, clause], cited).values()] == [unmet]
 
 
