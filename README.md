@@ -188,12 +188,12 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs audit PACK_ID\|--all` | 팩의 그래프, 노드 문서, 원문, 등록부, 벡터가 서로 맞는지 읽기 전용으로 진단한다(`--limit`, `--json-values`, `--file <세트>/single.db`, [검사 표](./docs/pack-contract-layer.md#팩-정합성-진단-237)) |
 | `opencrab packs repair-rows PACK_ID\|--all` | 진단이 찾은 어긋난 노드 행을 고친다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. 단일 SQLite 배치만 받는다 |
 | `opencrab packs delete PACK_ID` | 팩 하나를 모든 저장소와 등록부에서 지운다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. `--unregistered`는 등록 행 없이 남은 내용을 지운다. 단일 SQLite 배치만 받는다([절차](./docs/pack-contract-layer.md#팩-삭제-명령-178-179)) |
-| `opencrab packs backfill-pack-id` | 노드와 엣지에 `pack_id` 역보충 (기본 dry-run, `--dry-run/--no-dry-run`, `--apply`로 적용, `--assume-pack-id`) |
+| `opencrab packs backfill-pack-id` | 그래프의 노드와 엣지에 `pack_id` 역보충 (기본 dry-run, `--dry-run/--no-dry-run`, `--apply`로 적용, `--assume-pack-id`). 단일 SQLite도 받는다([절차와 거부](./docs/pack-contract-layer.md#팩-소속의-역보충-686)) |
 | `opencrab packs move-nodes` | 단일 SQLite 모드에서 노드 id와 임베딩을 유지해 팩 소속을 이동한다. 기본 동작은 dry run이다. |
 | `opencrab packs reindex-bm25` | BM25 캐시 강제 재구성 |
 | `opencrab packs bm25-index status\|backfill\|verify\|rebuild\|drop` | 영속 노드 BM25 색인 관리. 단일 SQLite는 `rebuild`로, 다섯 파일은 `drop`과 `backfill`로 다시 만든다([issue-541](./docs/issue-541-db-bm25.md)) |
 | `opencrab packs incoming-edge-index` | 들어오는 엣지가 많은 노드의 이웃 조회를 빠르게 하는 그래프 색인의 상태를 낸다. `--apply`로 만들고 `--drop --apply`로 지운다. 로컬 SQLite만 받는다([절차](./docs/migrations.md#18-들어오는-엣지-색인)) |
-| `opencrab packs source-fts-orphans` | `doc_sources` 행이 없는 소스 FTS 행을 보고하고 `--apply`로 지움([issue-642](./docs/issue-642-source-fts-lookup.md)) |
+| `opencrab packs source-fts-orphans` | `doc_sources` 행이 없는 소스 FTS 행을 보고하고 `--apply`로 지움. 단일 SQLite도 받는다([issue-642](./docs/issue-642-source-fts-lookup.md)) |
 | `opencrab packs repair-registry` | 생성이 끝나지 않은 팩 등록부 행을 판정·해소 (`--older-than`, `--promote`, `--apply`)[^repair] |
 | `opencrab packs repair-anchors` | `ready` 팩이 잃어버린 graph 앵커를 다시 만듦 (`--pack-id`, `--apply`)[^anchors] |
 | `opencrab versions record --input PATH` | 단일 SQLite 또는 판본을 설치한 PostgreSQL 저장소에 판본 묶음 하나를 기록한다(#882). `-`는 표준 입력이다. `--dry-run`은 쓰지 않고 예상 결과를 낸다 |

@@ -511,12 +511,13 @@ def test_t11_n6_under_root_check_walks_every_ancestor_of_the_target(tmp_path):
 # ----------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("apply", [False, True])
 @pytest.mark.parametrize("command", ["backfill-pack-id", "source-fts-orphans"])
-def test_t11_e23_pack_admin_cli_rejects_before_write_lock(tmp_path, monkeypatch, command):
-    """T11-E23: packs backfill-pack-id와 source-fts-orphans의 --apply가 write.lock을 잡기 전에 거부한다.
+def test_t11_e23_pack_admin_cli_rejects_before_write_lock(tmp_path, monkeypatch, command, apply):
+    """T11-E23: packs backfill-pack-id와 source-fts-orphans가 write.lock을 잡기 전에 거부한다.
 
-    두 명령은 graph.db나 doc_store.db가 있어야 잠금에 닿는다. 표식이 있는 디렉터리에 그 파일을 함께 둔 혼합
-    디렉터리로 시험한다.
+    표식이 있는 디렉터리에 graph.db와 doc_store.db를 함께 둔 혼합 디렉터리로 시험한다. dry-run도 옛 파일을
+    읽어 틀린 보고를 내지 않는다(#686).
     """
     from click.testing import CliRunner
 
@@ -525,7 +526,7 @@ def test_t11_e23_pack_admin_cli_rejects_before_write_lock(tmp_path, monkeypatch,
     root = _synthetic_root(tmp_path, ("ledger.json", "graph.db", "doc_store.db"))
     _env(monkeypatch, root)
     before = _snapshot(root)
-    result = CliRunner().invoke(main, ["packs", command, "--apply"])
+    result = CliRunner().invoke(main, ["packs", command, *(["--apply"] if apply else [])])
     assert result.exit_code != 0
     assert isinstance(result.exception, RuntimeError), repr(result.exception)
     assert _msg() in str(result.exception)
@@ -597,12 +598,9 @@ def test_t11_e25_crabharness_apply_rejects_before_write_lock(tmp_path, monkeypat
 def test_t11_g10_single_mode_still_reaches_write_lock(tmp_path, monkeypatch, _real_crabharness, entry):
     """T11-G10: 단일 모드에서는 root의 write.lock이 정상 구성원이다.
 
-    crabharness apply는 SINGLE_SQLITE_FILE이 있을 때 B11 거부 지점을 건너뛰고(hold_single_file 뒤) 잠금에
-    닿는다. write_lock을 가로채 닿았는지 본다. packs source-fts-orphans --apply는 B1~B3 이후 단일 모드에서
-    명시 문구로 write.lock 앞에서 거부한다(#671 D10). 이 경우 잠금에 닿지 않는다.
+    crabharness apply와 packs source-fts-orphans --apply(#686)는 SINGLE_SQLITE_FILE이 있을 때 B11 거부 지점을
+    건너뛰고(hold_single_file 뒤) 잠금에 닿는다. write_lock을 가로채 닿았는지 본다.
     """
-    import shutil
-
     from opencrab import locking
     from tests.test_factory_single_file import _single_env
 
@@ -613,13 +611,9 @@ def test_t11_g10_single_mode_still_reaches_write_lock(tmp_path, monkeypatch, _re
     class _ReachedLockError(Exception):
         pass
 
-    real_write_lock = locking.write_lock
-
     def spy(*args, **kwargs):
         reached.append(1)
-        if entry == "crabharness_apply":
-            raise _ReachedLockError
-        return real_write_lock(*args, **kwargs)
+        raise _ReachedLockError
 
     monkeypatch.setattr(locking, "write_lock", spy)
     if entry == "crabharness_apply":
@@ -632,12 +626,8 @@ def test_t11_g10_single_mode_still_reaches_write_lock(tmp_path, monkeypatch, _re
 
         from opencrab.cli import main
 
-        shutil.copy2(tmp_path / "live" / "doc_store.db", built.root / "doc_store.db")
         result = CliRunner().invoke(main, ["packs", "source-fts-orphans", "--apply"])
-        assert result.exit_code == 1, (result.exit_code, result.output, result.exception)
-        assert "SINGLE_SQLITE_FILE is set" in " ".join(result.output.split())
-        assert not reached
-        return
+        assert isinstance(result.exception, _ReachedLockError), (result.output, result.exception)
     assert reached
 
 

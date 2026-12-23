@@ -21,10 +21,12 @@ Inference order:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
 import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -301,14 +303,35 @@ def resolve_row_pack_id(
     return None, "skipped-unresolvable"
 
 
+@contextlib.contextmanager
+def graph_reader(source: str | Path | sqlite3.Connection) -> Iterator[sqlite3.Cursor]:
+    """Yield a read cursor for a graph file, or for an open connection (#686).
+
+    A path opens one read-only snapshot and does not create a missing file. A
+    connection stays open: its owner chose the transaction of the reads.
+    """
+    if isinstance(source, sqlite3.Connection):
+        cursor = source.cursor()
+        cursor.row_factory = sqlite3.Row
+        yield cursor
+        return
+    path = Path(source).absolute()
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        with graph_reader(conn) as cursor:
+            yield cursor
+
+
 def _backfill_pack_ids_unlocked(
-    db_path: str | Path,
+    source: str | Path | sqlite3.Connection,
     *,
     assume_pack_id: str | None = None,
     dry_run: bool = True,
 ) -> dict[str, Any]:
     """Back-fill ``properties.pack_id`` on ``graph_nodes``/``graph_edges``
-    rows in the local SQLite graph store at ``db_path``.
+    rows in the local SQLite graph store at ``source`` (see ``graph_reader``).
 
     Infers pack_id from any ``/packs/<id>/`` path stored in
     ``properties.source_path`` / ``source_id`` / ``id``, falling back to the
@@ -330,17 +353,7 @@ def _backfill_pack_ids_unlocked(
         "edges_skipped": 0,
     }
 
-    source_path = Path(db_path).absolute()
-    if not source_path.is_file():
-        raise FileNotFoundError(source_path)
-    # This helper is an inspection path now.  A normal sqlite3.connect would
-    # create a missing file before the explicit check and would also make the
-    # read-only contract depend on callers never changing this function back
-    # into a writer by accident.
-    conn = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True)
-    try:
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
+    with graph_reader(source) as cur:
 
         def _process(table: str, key_cols: tuple[str, ...]) -> None:
             cur.execute(f"SELECT {', '.join(key_cols)}, properties FROM {table}")
@@ -356,9 +369,6 @@ def _backfill_pack_ids_unlocked(
 
         _process("graph_nodes", ("node_type", "node_id"))
         _process("graph_edges", ("from_type", "from_id", "relation", "to_type", "to_id"))
-
-    finally:
-        conn.close()
 
     return summary
 
@@ -383,7 +393,7 @@ def backfill_pack_ids(
 
 
 def inspect_pack_ids(
-    db_path: str | Path,
+    source: str | Path | sqlite3.Connection,
     *,
     assume_pack_id: str | None = None,
 ) -> dict[str, Any]:
@@ -391,7 +401,8 @@ def inspect_pack_ids(
 
     The returned ``records`` are accepted only by an explicitly configured
     graph store's ``backfill_pack_provenance`` method.  This function opens
-    SQLite read-only and never issues an UPDATE.
+    a path read-only and never issues an UPDATE. A caller that writes the plan
+    in its own transaction gives that connection.
     """
     from opencrab.common.graph_identity import (
         canonical_edge_digest,
@@ -403,12 +414,10 @@ def inspect_pack_ids(
     from opencrab.stores._graph_common import _merge_space
     from opencrab.stores._sql_graph_base import GRAPH_STORE_SCHEMA
 
-    conn = sqlite3.connect(f"file:{Path(db_path).absolute()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    try:
+    with graph_reader(source) as cur:
         node_items: list[list[str]] = []
         edge_items: list[list[str]] = []
-        for row in conn.execute("SELECT node_id, node_type, space_id, properties FROM graph_nodes"):
+        for row in cur.execute("SELECT node_id, node_type, space_id, properties FROM graph_nodes"):
             props = parse_properties_object(row["properties"])
             effective = _merge_space(props, row["space_id"])
             node_items.append([
@@ -417,7 +426,7 @@ def inspect_pack_ids(
                     row["node_type"], row["space_id"] or effective.get("space"), effective
                 ),
             ])
-        for row in conn.execute("SELECT from_id, relation, to_id, from_type, to_type, properties FROM graph_edges"):
+        for row in cur.execute("SELECT from_id, relation, to_id, from_type, to_type, properties FROM graph_edges"):
             props = normalize_edge_properties(
                 row["from_id"], row["relation"], row["to_id"],
                 parse_properties_object(row["properties"]),
@@ -444,7 +453,7 @@ def inspect_pack_ids(
             + canonical_json_bytes({"schema_fingerprint": schema_fp, "nodes": sorted(node_items), "edges": sorted(edge_items)})
         ).hexdigest()
         records: list[dict[str, Any]] = []
-        for row in conn.execute("SELECT node_type, node_id, space_id, properties FROM graph_nodes"):
+        for row in cur.execute("SELECT node_type, node_id, space_id, properties FROM graph_nodes"):
             props = parse_properties_object(row["properties"])
             effective = _merge_space(props, row["space_id"])
             owner, reason = resolve_row_pack_id(row["properties"], row, assume_pack_id)
@@ -466,7 +475,7 @@ def inspect_pack_ids(
                 "allowed_properties_delta": {"set": {} if reason == "existing" else {"pack_id": owner}, "remove": (["pack"] if has_alias else [])},
                 "node_id": row["node_id"], "node_type": row["node_type"],
             })
-        for row in conn.execute("SELECT from_type, from_id, relation, to_type, to_id, properties FROM graph_edges"):
+        for row in cur.execute("SELECT from_type, from_id, relation, to_type, to_id, properties FROM graph_edges"):
             props = normalize_edge_properties(row["from_id"], row["relation"], row["to_id"], parse_properties_object(row["properties"]))
             owner, reason = resolve_row_pack_id(row["properties"], row, assume_pack_id)
             if owner is None:
@@ -482,5 +491,3 @@ def inspect_pack_ids(
                 "from_type": row["from_type"], "to_type": row["to_type"],
             })
         return {"target_fingerprint": target, "records": tuple(records)}
-    finally:
-        conn.close()

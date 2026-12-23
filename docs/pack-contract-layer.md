@@ -1365,6 +1365,36 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 - 유효한 space가 이미 있는 레코드는 그래프 값과 달라도 덮어쓰지 않는다. 문자열 `"[]"` 같은 컨테이너형 문자열은 무효로 보고 교체한다.
 - 재현: `pytest tests/test_backfill_space.py`.
 
+## 팩 소속의 역보충 (#686)
+
+`opencrab packs backfill-pack-id`는 `pack_id`가 없는 그래프 노드와 엣지에 팩을 준다. 팩은 행의 경로(`/packs/<팩>/`)에서 추론하고, 추론하지 못한 행은 `--assume-pack-id`의 팩을 받는다. 옛 별칭 `pack` 키는 지운다. 기본은 dry-run이다.
+
+이 명령은 그래프만 쓴다. 같은 id의 문서, 벡터와 등록부는 이어서 맞춘다.
+
+1. `opencrab packs backfill-pack-id`로 계획을 보고, `--apply`로 적용한다.
+2. `opencrab packs audit --all`로 남은 불일치를 본다.
+3. 다섯 파일에서는 그 행을 원래의 적재로 다시 쓴다. 단일 SQLite에서는 [`packs repair-rows`](#어긋난-행의-수리-951-305)로 고친다.
+
+**단일 SQLite의 한계.** 팩을 받을 노드의 문서, 원문이나 벡터에 소유 팩이 없거나 다른 팩이 적혀 있으면 적용을 거부한다(`owner_conflicts`). 그래프만 팩을 얻으면 `packs audit`이 실패로 판정하고, 그 팩의 `packs delete`가 막힐 수 있기 때문이다. 문서에 적힌 팩이 맞고 `--assume-pack-id`로 준 팩이 틀렸으면 맞는 팩으로 다시 돌린다. 경로에서 추론한 팩은 이 선택지로 바뀌지 않는다. 그 밖에는 그런 행을 제자리에서 고치는 명령이 아직 없다. `repair-rows`는 소유 팩이 없는 문서와 원문을 `row_without_pack`과 `source_without_pack_id`로 건너뛰고, 적재는 소유 팩이 다른 행을 바꾸지 않는다. 그때 할 수 있는 일은 둘이다.
+
+- 모든 팩의 입력이 있으면 빈 저장소에 전부 다시 적재한다.
+- 전환 전의 다섯 파일을 계속 쓸 수 있으면, 거기서 역보충하고 다시 적재한 뒤 단일 파일로 옮긴다.
+
+둘 다 안 되면 지금은 고칠 방법이 없다. 저장소를 그대로 둔다.
+
+**단일 SQLite의 적용.** 계획, 확인, 그래프의 쓰기와 팩의 시각(#504)이 한 트랜잭션이다. 거부하거나 쓰기가 실패하면 행은 하나도 바뀌지 않고 종료 코드 1이다. 바뀔 엣지의 끝점 노드가 없어도 거부한다. 출력을 받지 못해 적용됐는지 모르면 dry-run을 다시 돌린다. 다시 적용해도 이미 바뀐 행은 바뀌지 않는다. 출력에 아래 항목이 더 있다.
+
+| 항목 | 뜻 | `--apply` |
+|---|---|---|
+| `refused_packs` | 바뀌는 행의 팩 가운데 쓰기를 받지 않는 팩과 이유. `not_registered`(등록부에 없음), `not_ready`(생성이 끝나지 않음), `deletion_pending`(삭제 중), `incarnation_missing`(세대 없음) | 하나라도 있으면 거부 |
+| `new_cross_pack_edges` | 적용하면 엣지와 끝점의 소유가 새로 갈리는 엣지. 이런 엣지는 그 팩의 조회에 나오지 않는다. 이미 갈려 있던 엣지는 없다 | 하나라도 있으면 거부 |
+| `owner_conflicts` | 팩을 받을 노드 가운데 문서, 원문이나 벡터의 소유 팩이 없거나 그 팩과 다른 것. [진단](#팩-정합성-진단-237)의 검사 이름(`document_owner_differs`, `source_owner_differs`, `vector_owner_differs`)마다 수(`count`)와 예시 id(`samples`)다. 이 표를 읽지 못하면 명령이 실패한다 | 하나라도 있으면 거부 |
+| `version_owned_skipped` | 판본이 소유해서 건너뛴 행의 수. 논리 대상, 개정본과 개정본에서 나가는 엣지다 | 건너뜀 |
+
+`receipt`에는 바뀐 행만 있고, 바뀔 행이 없으면 `null`이다. 다섯 파일의 `receipt`에는 이미 팩이 있던 행도 있다. 다섯 파일은 위의 거부를 하지 않는다.
+
+적용하는 동안 다른 쓰기는 `write.lock`을 기다린다. 읽기는 계속된다. 기다리는 시간은 바뀌는 행이 아니라 그래프의 전체 행 수에 비례하므로, 적재가 없는 때에 적용한다.
+
 ## 어긋난 행의 수리 (#951, #305)
 
 `opencrab packs repair-rows`는 `packs audit`이 찾은 노드 행을 고친다. 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다. id 하나의 그래프, 문서, 색인, 등록부와 벡터를 한 트랜잭션에서 바꿀 수 있는 배치이기 때문이다. 다른 배치는 `unsupported_backend`(종료 코드 2)다.

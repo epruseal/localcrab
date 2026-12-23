@@ -58,6 +58,20 @@ def require_layout(conn: Any) -> None:
         raise RuntimeError(f"{FTS} does not have the layout that LocalSQLDocStore creates")
 
 
+def require_definitions(conn: sqlite3.Connection) -> None:
+    """Raise unless the FTS table and its lookup index have the definitions of this store.
+
+    ``layout_ok`` compares the column names only. A regular table can have the
+    same names.
+    """
+    from opencrab.stores._single_file import _schema_matches
+
+    for name, kind, ddl in ((FTS, "table", FTS_DDL), (INDEX, "index", INDEX_DDL)):
+        found = conn.execute("SELECT type, sql FROM main.sqlite_master WHERE name = ?", (name,)).fetchone()
+        if found is None or found[0] != kind or not _schema_matches(name, kind, found[1], ddl):
+            raise RuntimeError(f"{name} does not have the definition that LocalSQLDocStore creates")
+
+
 def delete_sql(source_id_condition: str) -> str:
     """Return the FTS delete for the rows whose source_id meets the condition.
 
@@ -282,11 +296,14 @@ def prune_orphans(conn: sqlite3.Connection) -> dict[str, Any]:
     """Delete the orphan FTS rows. The caller holds a write transaction.
 
     The orphan set comes from this transaction. Returns the number of deleted
-    rows and their rowid bounds.
+    rows and their rowid bounds. Without an orphan it writes nothing.
     """
+    require_layout(conn)
     count, low, high = conn.execute(
         f"SELECT count(*), min(c.id), max(c.id) FROM {CONTENT} AS c WHERE {ORPHAN_CONDITION}"
     ).fetchone()
+    if not count:
+        return {"deleted": 0, "rowid_min": None, "rowid_max": None}
     certificate = _rowid_guard.load(conn, FTS)
     deleted = conn.execute(
         f"DELETE FROM {FTS} WHERE rowid IN "

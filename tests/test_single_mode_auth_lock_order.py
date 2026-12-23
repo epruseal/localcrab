@@ -841,31 +841,6 @@ def test_t12_e2_bad_settings_are_refused_before_write_lock(
     assert "write.lock" not in _listing(built.root)
 
 
-@pytest.mark.parametrize("command", ["backfill-pack-id", "source-fts-orphans"])
-def test_t12_e5_packs_commands_refuse_in_single_mode(tmp_path, monkeypatch, single_registry, command):
-    """T12-E5: 단일 모드의 packs --apply 둘은 명시 문구로 거부되고 root는 그대로다."""
-    import shutil
-
-    from click.testing import CliRunner
-
-    from opencrab.cli import main
-
-    built = _authorized_and_pointed(tmp_path, monkeypatch)
-    _single_env(monkeypatch, built.root)
-    for name in ("graph.db", "doc_store.db"):
-        shutil.copy2(tmp_path / "live" / name, built.root / name)
-    before = _listing(built.root)
-    hashes = _file_hashes(built.root)
-    result = CliRunner().invoke(main, ["packs", command, "--apply"])
-    assert result.exit_code == 1, (result.exit_code, result.output, result.exception)
-    flat = " ".join(result.output.split())
-    assert "SINGLE_SQLITE_FILE is set" in flat, flat
-    assert "writes are not supported in single mode" in flat, flat
-    assert _listing(built.root) == before
-    assert _file_hashes(built.root) == hashes
-    assert "write.lock" not in _listing(built.root)
-
-
 def test_t12_g1_hold_makes_first_call_work(tmp_path, monkeypatch, single_registry):
     """T12-G1: hold_single_file 아래에서는 write.lock을 쥔 채 첫 factory 호출이 통과한다. 대조군은 거부된다."""
     from opencrab.locking import write_lock

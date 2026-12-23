@@ -1112,12 +1112,18 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
 
         One write transaction finds and deletes the rows. Only the operator
         command ``packs source-fts-orphans --apply`` calls this method, under
-        write.lock.
+        write.lock. An orphan row has no pack, so the single SQLite file opens
+        the unit of work itself, as ``node_bm25_rebuild`` does (#686).
         """
         self._require_available()
         if not self._fts_ok:
             raise RuntimeError("the source FTS index is not available")
-        with self._tx(immediate=True) as conn:
+        shared = self._shared
+        transaction = self._tx(immediate=True) if shared is None else shared.unit_of_work()
+        with self._bootstrap_lock(), transaction as conn:
+            if shared is not None:
+                shared._require_unshadowed_storage(conn)
+                _sfts.require_definitions(conn)
             return _sfts.prune_orphans(conn)
 
     def keyword_search(

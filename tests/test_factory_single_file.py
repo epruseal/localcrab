@@ -1564,37 +1564,6 @@ def test_single_backfill_space_stays_refused(tmp_path, monkeypatch, capsys):
     assert _names(built.root) == before
 
 
-def test_single_admin_cli_backfill_pack_id_refusals(tmp_path, monkeypatch):
-    """T-E8(c)(d): 관리 CLI backfill-pack-id는 단일 모드에서 거부된다. 이 거부를 고정한다.
-
-    (c) graph.db가 없으면 종료 코드 1이고 graph.db를 만들지 않는다.
-    (d) graph.db가 있으면 write.lock 앞에서 명시 문구(SINGLE_SQLITE_FILE is set)로 종료 코드 1이고 graph.db가
-        그대로다. 옛 파일로 만든 계획을 단일 그래프에 쓰는 오사용을 막는 거부다(#671 D10).
-    """
-    import hashlib
-
-    from click.testing import CliRunner
-
-    from opencrab.cli import main
-
-    built = _authorized_root(tmp_path, monkeypatch)
-    _single_env(monkeypatch, built.root)
-    runner = CliRunner()
-    before = _names(built.root)
-    result = runner.invoke(main, ["packs", "backfill-pack-id", "--apply"])
-    assert result.exit_code == 1, (result.exit_code, result.output)
-    assert not (built.root / "graph.db").exists()
-    assert _names(built.root) == before
-
-    shutil.copy2(tmp_path / "live" / "graph.db", built.root / "graph.db")
-    digest = hashlib.sha256((built.root / "graph.db").read_bytes()).hexdigest()
-    result = runner.invoke(main, ["packs", "backfill-pack-id", "--apply"])
-    assert result.exit_code == 1, (result.exit_code, result.output, result.exception)
-    assert "SINGLE_SQLITE_FILE is set" in " ".join(result.output.split())
-    assert not (built.root / "write.lock").exists()
-    assert hashlib.sha256((built.root / "graph.db").read_bytes()).hexdigest() == digest
-
-
 def test_single_delete_and_fork_preflight_on_the_published_root(tmp_path, monkeypatch):
     """게시 root에서 fork가 일반 사전 검사를 거치고(#844), 원본 팩의 원자 삭제를 확인한다.
 
