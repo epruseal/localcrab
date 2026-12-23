@@ -143,6 +143,7 @@ def running(clean_state, monkeypatch):  # noqa: F811
     closed: list[str] = []
     monkeypatch.setattr(tools_mod, "close_context", lambda timeout: closed.append("mcp"))
     monkeypatch.setattr(api, "_close_context", lambda ctx: closed.append(ctx))
+    monkeypatch.setattr(api, "refuse_unready_folder", lambda cfg: None)
     monkeypatch.setattr(api, "_build_context", lambda: SimpleNamespace(sql=None, graph=None, records=api._RecordQueue()))
     monkeypatch.setattr(api, "assert_registry_covers_graph", lambda *a: None)
     return closed

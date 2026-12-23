@@ -18,6 +18,11 @@ import threading
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
+from opencrab.stores._data_folder import (
+    refuse_folder_without_user,
+    refuse_missing_registry,
+    refuse_missing_store_files,
+)
 from opencrab.stores._legacy_data import (
     legacy_data_present,
     refuse_empty_store_files,
@@ -196,6 +201,7 @@ def make_graph_store(settings: Settings) -> Any:
         with _reserved_single_file(path) as shared:
             return _build_on_single_file(shared, lambda: LocalGraphStore(db_path=path, shared=shared))
     refuse_empty_store_files(settings)
+    refuse_missing_store_files(settings)
     refuse_empty_vector_table(settings, make_vector_store)
     if settings.storage_mode == "pg":
         from opencrab.stores.pg_graph_store import PGGraphStore
@@ -217,10 +223,34 @@ def refuse_unmigrated_setup(settings: Settings) -> None:
     """로컬 사용자를 만들거나 만들라고 안내하기 전에 시작 검사를 먼저 한다(#773).
 
     안내대로 ``opencrab init``을 실행하면 옮기지 않은 옛 데이터 옆에 빈 저장소가 생긴다. 옛 데이터가
-    없으면 저장소를 열지 않는다. 단일 파일 배치는 사용자를 만들지 않으므로 대상이 아니다.
+    없으면 저장소를 열지 않는다. 단일 파일 배치는 사용자를 만들지 않으므로 대상이 아니다. 로컬 SQLite는
+    파일을 읽기만 해서 답하므로 이 검사가 잠금 파일을 남기지 않는다.
     """
-    if not settings.single_sqlite_file and legacy_data_present(settings):
+    if settings.single_sqlite_file or not legacy_data_present(settings):
+        return
+    if settings.is_local:
+        refuse_empty_store_files(settings)
+        refuse_empty_vector_table(settings, make_vector_store)
+    else:
         make_graph_store(settings).close()
+
+
+def refuse_unready_folder(settings: Settings, *, need_user: bool = True) -> None:
+    """덜 갖춰진 데이터 폴더로 시작하지 않는다. 저장소를 하나라도 열기 전에 부른다(#973).
+
+    순서가 안내를 정한다. 단일 root와 옛 데이터가 있는 폴더에 ``opencrab init``을 권하지 않는다.
+    ``need_user=False``는 사용자 없이도 도는 진단 명령이 쓴다.
+    """
+    if settings.is_local and not settings.single_sqlite_file:
+        from opencrab.stores._single_file import reject_single_root
+
+        reject_single_root(settings.local_data_dir)
+    refuse_unmigrated_setup(settings)
+    if need_user:
+        refuse_folder_without_user(settings)
+    else:
+        refuse_missing_registry(settings)
+    refuse_missing_store_files(settings)
 
 
 def _make_kure_embedding_function(settings: Settings) -> Any:
@@ -308,6 +338,7 @@ def make_vector_store(settings: Settings) -> Any:
 
                 return _build_on_single_file(shared, build)
 
+        refuse_missing_store_files(settings)
         db_path = os.path.join(settings.local_data_dir, settings.vector_db_file)
         ef = _make_kure_embedding_function(settings)
         return SqliteVecStore(
@@ -317,6 +348,7 @@ def make_vector_store(settings: Settings) -> Any:
             collection_name=settings.vector_collection,
             ann=settings.vector_ann,
             ann_coarse_k=settings.vector_ann_coarse_k,
+            guard_existing_table=True,
         )
 
     if backend == "pgvector":
@@ -364,6 +396,7 @@ def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
 
         from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
+        refuse_missing_store_files(settings)
         db_path = Path(settings.local_data_dir) / "doc_store.db"
         docs: Any = LocalSQLDocStore(str(db_path))
         warn_unread_json_documents(settings, docs)

@@ -562,7 +562,7 @@ def serve(
         from opencrab.stores.factory import (
             make_graph_store,
             make_sql_store,
-            refuse_unmigrated_setup,
+            refuse_unready_folder,
         )
 
         cfg = get_settings()
@@ -571,7 +571,7 @@ def serve(
         # already exists.
         startup_sql = startup_graph = None
         try:
-            refuse_unmigrated_setup(cfg)  # 거부할 폴더에 SQL 파일을 만들지 않는다(#773).
+            refuse_unready_folder(cfg)  # 거부할 폴더에 SQL 파일을 만들지 않는다(#773).
             startup_sql = make_sql_store(cfg)
             startup_graph = make_graph_store(cfg)
             assert_registry_covers_graph(startup_sql, startup_graph)
@@ -598,8 +598,16 @@ def serve(
     # transport == "http"
     from opencrab.config import get_settings
     from opencrab.mcp.http_app import create_app
+    from opencrab.stores.factory import refuse_unready_folder
 
     cfg = get_settings()
+    if cfg.is_local:
+        # lifespan도 같은 검사를 한다. 여기서 먼저 하면 uvicorn의 traceback 없이 이유만 보인다(#1006).
+        try:
+            refuse_unready_folder(cfg)
+        except RuntimeError as exc:
+            err_console.print(str(exc), style="red", markup=False, highlight=False, soft_wrap=True)
+            raise SystemExit(1) from exc
     bind_host = host or cfg.mcp_http_host
     bind_port = port or cfg.mcp_http_port
 
@@ -643,14 +651,15 @@ def status() -> None:
     """Check connectivity to all configured data stores."""
     from opencrab.config import get_settings
     from opencrab.observability.url_text import redacted_url
+    from opencrab.stores._data_folder import MissingStoreFileError
     from opencrab.stores._legacy_data import UnmigratedDataError
-    from opencrab.stores.factory import refuse_unmigrated_setup
+    from opencrab.stores.factory import refuse_unready_folder
 
     cfg = get_settings()
     try:
-        # 저장소를 열면 빈 파일이 생긴다. 옮기지 않은 옛 데이터가 있으면 열기 전에 이유를 보이고 끝낸다(#773).
-        refuse_unmigrated_setup(cfg)
-    except UnmigratedDataError as exc:
+        # 저장소를 열면 빈 파일이 생긴다. 옮기지 않은 옛 데이터나 없어진 파일이 있으면 열기 전에 끝낸다(#773, #973).
+        refuse_unready_folder(cfg, need_user=False)
+    except (UnmigratedDataError, MissingStoreFileError) as exc:
         err_console.print(f"[red]{escape(str(exc))}[/red]")
         raise SystemExit(1) from exc
     except Exception:  # noqa: BLE001, S110 - 연결 실패는 아래 표가 UNAVAILABLE로 보인다.
@@ -2069,8 +2078,10 @@ def _optional_store(cfg: Any, kind: str) -> Any:
     try:
         return getattr(_make_stores(cfg, **{kind: True}), kind)
     except Exception as exc:  # noqa: BLE001 -- a store we cannot build is one we cannot ask
+        from opencrab.observability.error_origin import type_or_action
+
         console.print(
-            f"[yellow]{kind} store unavailable ({type(exc).__name__}); "
+            f"[yellow]{kind} store unavailable ({escape(type_or_action(exc))}); "
             f"rows needing it will be reported as unverifiable.[/yellow]"
         )
         return None

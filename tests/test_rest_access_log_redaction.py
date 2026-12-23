@@ -28,6 +28,7 @@ from pathlib import Path
 import pytest
 
 from opencrab.mcp.http_app import AccessLogTokenRedactor, mcp_router
+from tests._data_folder import add_first_user
 
 _UVICORN_LOGGERS = ("uvicorn.access", "uvicorn.asgi", "uvicorn.error")
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -134,6 +135,7 @@ def rest_process(tmp_path):
     data = tmp_path / "data"
     home.mkdir()
     data.mkdir()
+    add_first_user(data)
     port = _free_port()
     out = tmp_path / "stdout.log"
     err = tmp_path / "stderr.log"

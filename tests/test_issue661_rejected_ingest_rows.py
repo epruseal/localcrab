@@ -27,6 +27,7 @@ from opencrab.auth import bootstrap_local_user, create_user, issue_token
 from opencrab.cli import main as _cli_main
 from opencrab.pack.fork_remap import SOURCE_NODE_ID_BUDGET
 from opencrab.pack.ownership import create_pack
+from tests._data_folder import add_first_user
 
 _NODE_ID_DETAIL = "metadata.node_id must equal the source id"
 _ALIAS_DETAIL = "retired alias of pack_id"
@@ -92,6 +93,7 @@ def rest(data_dir):
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    add_first_user(data_dir)
     with TestClient(module.app, raise_server_exceptions=False) as client:
         yield client, module.app.state.context
 

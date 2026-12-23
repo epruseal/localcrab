@@ -298,6 +298,7 @@ def test_rows_that_the_server_leaves_behind_are_named(reason, ctx, clean_state, 
     monkeypatch.setattr(http_mod, "_running", {})
     monkeypatch.setattr(http_mod, "_CLEANUP_SECONDS", 0.1)
     monkeypatch.setattr(tools_mod, "close_context", lambda timeout: True)  # noqa: ARG005
+    monkeypatch.setattr(api, "refuse_unready_folder", lambda cfg: None)
     monkeypatch.setattr(api, "_build_context", lambda: ctx)
     monkeypatch.setattr(api, "assert_registry_covers_graph", lambda *a: None)
 

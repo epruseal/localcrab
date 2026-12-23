@@ -388,7 +388,7 @@ curl -s -H "Authorization: Bearer <token>" http://<host>:<port>/status
 |----------|--------|------|
 | `VECTOR_BACKEND` | _(미설정 = 저장소 모드를 따름)_ | `sqlite-vec` \| `pgvector` |
 | `VECTOR_DB_FILE` | `vectors.db` | sqlite-vec 벡터 DB 파일명(`LOCAL_DATA_DIR` 하위) |
-| `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. 단일 모드(`SINGLE_SQLITE_FILE`)에서는 게시 DB의 vec0 표 이름이나 `EMBED_DIM`이 다르면 벡터 저장소 생성을 거부한다(`docs/vector-backends.md`) |
+| `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. DB에 있는 vec0 표와 이름이나 `EMBED_DIM`이 다르면 벡터 저장소 생성을 거부한다(`docs/vector-backends.md`) |
 | `VECTOR_ANN` | _(미설정 = off)_ | `binary` = 전역 검색과 큰 팩 범위(팩 32개 초과) 검색의 2단계 양자화 가속(sqlite-vec 전용) |
 | `VECTOR_ANN_COARSE_K` | `512` | binary 2단계 coarse 후보 수(recall 튜닝). 큰 팩 범위 검색은 범위 안에서 조건에 맞는 행 `max(이 값, 4096)`개를 후보 예산으로 쓴다 |
 | `PG_EF_SEARCH` | `500` | pgvector HNSW 쿼리 세션 파라미터(recall/속도 트레이드오프, pgvector 전용) |

@@ -351,6 +351,7 @@ def test_mcp_http_lifespan_startup_failure(records, monkeypatch, control):
     def failing_store(cfg: Any) -> Any:
         raise _pg_error(secret)
 
+    monkeypatch.setattr(factory, "refuse_unready_folder", lambda cfg: None)
     monkeypatch.setattr(factory, "make_sql_store", failing_store)
     if control:
         monkeypatch.setattr(db_errors, "reraise_redacted", _null_reraise)
@@ -374,6 +375,7 @@ def test_rest_api_lifespan_startup_failure(records, monkeypatch, control):
     def failing_context() -> Any:
         raise _pg_error(secret)
 
+    monkeypatch.setattr(api, "refuse_unready_folder", lambda cfg: None)
     monkeypatch.setattr(api, "_build_context", failing_context)
     if control:
         monkeypatch.setattr(db_errors, "reraise_redacted", _null_reraise)
@@ -801,6 +803,7 @@ def test_pg_lifespan_reconciliation_query_failure(records, monkeypatch, app_kind
             from opencrab.pack import read_scope
             from opencrab.stores import factory
 
+            monkeypatch.setattr(factory, "refuse_unready_folder", lambda cfg: None)
             monkeypatch.setattr(factory, "make_sql_store", lambda cfg: _ClosableStub())
             monkeypatch.setattr(factory, "make_graph_store", lambda cfg: _ClosableStub())
             monkeypatch.setattr(read_scope, "assert_registry_covers_graph", failing_check)
@@ -809,6 +812,7 @@ def test_pg_lifespan_reconciliation_query_failure(records, monkeypatch, app_kind
             import apps.api.main as api
 
             ctx = type("Ctx", (), {"sql": None, "graph": None, "records": api._RecordQueue()})()
+            monkeypatch.setattr(api, "refuse_unready_folder", lambda cfg: None)
             monkeypatch.setattr(api, "_build_context", lambda: ctx)
             monkeypatch.setattr(api, "_close_context", lambda ctx: None)
             monkeypatch.setattr(api, "assert_registry_covers_graph", failing_check)

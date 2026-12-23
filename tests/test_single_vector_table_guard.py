@@ -322,7 +322,7 @@ def test_t11_get_context_refuses_then_succeeds(tmp_path, monkeypatch, _fresh_sin
 
 
 # ---------------------------------------------------------------------------
-# 다섯 파일 모드 불변(T12, T13)
+# 다섯 파일 모드(T12)
 # ---------------------------------------------------------------------------
 
 
@@ -341,23 +341,14 @@ def _five_file_vec(data: Path, monkeypatch, **overrides):
     return factory.make_vector_store(Settings(**values))
 
 
-def test_t12_five_file_mode_does_not_refuse_name_change(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("change", "reason"), [({"VECTOR_COLLECTION": "vectors_other"}, "name"), ({"EMBED_DIM": 8}, "dim")], ids=["name", "dim"]
+)
+def test_t12_five_file_mode_refuses_the_same_changes(tmp_path, monkeypatch, change, reason):
+    """#693: 다섯 파일도 다른 표를 새로 만들지 않고 거부한다."""
     data = tmp_path / "data"
     data.mkdir()
     _five_file_vec(data, monkeypatch).close()
-    vec = _five_file_vec(data, monkeypatch, VECTOR_COLLECTION="vectors_other")
-    try:
-        assert vec.available is True
-    finally:
-        vec.close()
-
-
-def test_t13_five_file_mode_does_not_refuse_dim_change(tmp_path, monkeypatch):
-    data = tmp_path / "data"
-    data.mkdir()
-    _five_file_vec(data, monkeypatch).close()
-    vec = _five_file_vec(data, monkeypatch, EMBED_DIM=8)
-    try:
-        assert vec.available is True
-    finally:
-        vec.close()
+    with pytest.raises(VectorTableMismatchError) as caught:
+        _five_file_vec(data, monkeypatch, **change)
+    assert caught.value.reason == reason
