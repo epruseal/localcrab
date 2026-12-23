@@ -267,7 +267,7 @@ def _collect_notes(vault_root: Path) -> tuple[list[NoteRecord], list[dict[str, s
 
 
 def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[NoteRecord] | None = None, pack_id: str | None = None) -> dict[str, Any]:
-    settings = get_settings().model_copy(update={"local_data_dir": str(local_data_dir)})
+    settings = get_settings().at_folder(local_data_dir)
     stores: list[Any] = []
     try:
         for make in (make_graph_store, make_doc_store, make_sql_store):

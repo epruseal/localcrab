@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, ValidationInfo, field_validator
+from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -286,6 +286,39 @@ class Settings(BaseSettings):
     def _fix_data_folder(cls, v: str) -> str:
         """데이터 폴더를 한 번만 고정한다. 빈 값은 그대로 둔다. ``init``과 자동 생성이 거부한다."""
         return resolve_data_folder(v) if v.strip() else v
+
+    _single_file_detected: bool = PrivateAttr(default=False)
+
+    @property
+    def single_file_detected(self) -> bool:
+        """``single_sqlite_file``이 설정에 적은 값이 아니라 폴더에서 찾은 값이면 참이다."""
+        return self._single_file_detected
+
+    @model_validator(mode="after")
+    def _detect_after_load(self) -> Settings:
+        self.detect_single_file()
+        return self
+
+    def detect_single_file(self) -> None:
+        """``SINGLE_SQLITE_FILE``을 적지 않았으면 데이터 폴더가 단일 root인지 보고 값을 채운다(#973).
+
+        적은 값은 바꾸지 않는다. 폴더의 배치를 바꾼 명령은 이미 쥔 이 객체에서 다시 부른다.
+        """
+        from opencrab.stores._single_layout import detected_single_file
+
+        if self.single_sqlite_file and not self._single_file_detected:
+            return
+        usable = self.storage_mode == "sqlite" and self.local_data_dir.strip()
+        found = detected_single_file(self.local_data_dir) if usable else ""
+        if found != self.single_sqlite_file:
+            self.single_sqlite_file = found
+        self._single_file_detected = bool(found)
+
+    def at_folder(self, folder: str | Path) -> Settings:
+        """같은 설정으로 다른 데이터 폴더를 본다. 배치는 그 폴더에서 다시 찾는다."""
+        other = self.model_copy(update={"local_data_dir": resolve_data_folder(folder)})
+        other.detect_single_file()
+        return other
 
     # ------------------------------------------------------------------
     # 벡터 스토어 백엔드 (VECTOR_BACKEND 환경변수) — 임베딩 백엔드와 독립 축.

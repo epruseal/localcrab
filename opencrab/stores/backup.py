@@ -1464,7 +1464,7 @@ def backup_data_dir(
             try:
                 from opencrab.config import get_settings
 
-                settings = get_settings()
+                settings = get_settings().at_folder(data_dir)
             except Exception as exc:
                 raise BackupError(f"cannot read backup configuration, including vector settings ({exc})") from exc
         targets = local_data_dir_inventory(settings)
@@ -1734,7 +1734,7 @@ def backup_single_root(
             try:
                 from opencrab.config import get_settings
 
-                settings = get_settings()
+                settings = get_settings().at_folder(data_dir)
             except Exception as exc:
                 raise BackupError(f"cannot read backup configuration ({exc})") from exc
         single_file = getattr(settings, "single_sqlite_file", "")
@@ -2182,12 +2182,17 @@ def _directory_note(target: BackupTarget, destination: Path, source: Path) -> st
 # ---------------------------------------------------------------------------
 
 
-def _single_mode_settings() -> Any | None:
-    """단일 SQLite 설정이면 그 settings를, 아니거나 읽지 못하면 None을 돌려준다."""
+def _single_mode_settings(data_dir: str | None = None) -> Any | None:
+    """단일 SQLite 설정이면 그 settings를, 아니거나 읽지 못하면 None을 돌려준다.
+
+    ``data_dir``을 주면 그 폴더의 배치를 본다. 설정의 폴더와 배치가 다를 수 있다(#973).
+    """
     try:
         from opencrab.config import get_settings
 
         settings = get_settings()
+        if data_dir is not None:
+            settings = settings.at_folder(data_dir)
     except Exception:
         return None
     return settings if getattr(settings, "single_sqlite_file", "") else None
@@ -2335,7 +2340,7 @@ def _main(argv: list[str] | None = None) -> int:
     # With --json, stdout carries only the final object; progress goes to stderr.
     progress_stream = sys.stderr if args.json else None
 
-    single_settings = settings if getattr(settings, "single_sqlite_file", "") else _single_mode_settings()
+    single_settings = settings if getattr(settings, "single_sqlite_file", "") else _single_mode_settings(args.data_dir)
     if single_settings is not None and args.exclude:
         print("ERROR: 단일 모드 백업은 --exclude를 지원하지 않는다", file=sys.stderr)
         return 1

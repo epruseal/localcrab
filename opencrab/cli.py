@@ -353,7 +353,8 @@ def _single_mode_requested() -> bool:
     """
     from opencrab.config import Settings
 
-    return bool(Settings().single_sqlite_file)
+    settings = Settings()
+    return bool(settings.single_sqlite_file) and not settings.single_file_detected
 
 
 _INIT_SINGLE_REFUSAL = (
@@ -440,7 +441,7 @@ def _refuse_init_settings(cfg: Settings) -> None:
     """init이 사용자를 만들 수 없는 설정을 첫 쓰기 전에 거부한다."""
     from opencrab.stores.factory import refuse_unmigrated_setup
 
-    if cfg.single_sqlite_file:
+    if cfg.single_sqlite_file and not cfg.single_file_detected:
         raise RuntimeError(_INIT_SINGLE_REFUSAL)
     if cfg.is_local:
         # SQLite URL은 "?" 뒤를 경로로 읽지 않는다. 사용자가 다른 폴더에 생겨 serve가 찾지 못한다.
