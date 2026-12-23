@@ -187,7 +187,7 @@ def window_warnings(offset: int, limit: int) -> list[str]:
         return []
     return [
         f"offset {offset} is not less than limit {limit}, so there are no results: offset is a position "
-        "inside the window of the first `limit` results. Use a larger limit to read more."
+        "inside the window of the first `limit` results. Only a larger limit can show more results."
     ]
 
 

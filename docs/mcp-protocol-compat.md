@@ -72,7 +72,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 도구 본문이 던진 예외는 종전대로 ERROR와 Traceback으로 기록한다. 대조의 전제인 스키마와 함수 시그니처의 일치는 레지스트리 계약 시험이 고정한다.
 
-재현: `pytest tests/test_issue627_tool_argument_validation.py tests/test_tool_registry_contract.py::TestInputSchemaMatchesHandlerSignature`.
+재현: `pytest tests/test_issue627_tool_argument_validation.py tests/test_issue1148_argument_values.py tests/test_tool_registry_contract.py::TestInputSchemaMatchesHandlerSignature`.
 
 ## harness_promotion_apply의 일부 저장 (#613)
 

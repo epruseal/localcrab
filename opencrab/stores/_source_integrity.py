@@ -309,7 +309,7 @@ def _character_start(raw: bytes, at: int) -> int:
 def _invalid_range(raw: bytes, start: int, end: int, offset_bytes: int) -> dict[str, Any]:
     """The error of a range that does not start and end on characters of ``raw`` (#1148).
 
-    ``offset_bytes`` and ``length_bytes`` give the nearest range that can be read. The end
+    ``offset_bytes`` and ``length_bytes`` give the nearest range on character boundaries. The end
     moves back to a character start, but the range keeps at least one character.
     """
     error: dict[str, Any] = {"error": "invalid_source_range", "total_bytes": len(raw)}
@@ -342,7 +342,7 @@ def source_range_from_record(
     without the response size cap, or an error object whose ``error`` is
     ``source_not_found``, ``full_text_unavailable``, ``stale_source_locator``
     or ``invalid_source_range``. The last one also tells the reason and the nearest
-    range that the text has (#1148).
+    range on character boundaries (#1148).
     """
     if not isinstance(record, Mapping):
         return {"error": "source_not_found"}

@@ -21,7 +21,9 @@ from opencrab.mcp.tools import _registry
 from opencrab.ontology import impact as impact_mod
 from opencrab.ontology import query as query_mod
 from opencrab.ontology.impact import ImpactEngine
+from opencrab.pack.ownership import VISIBILITIES
 from opencrab.stores._source_integrity import source_range_from_record, strict_utf8_digest
+from opencrab.versions import read_args
 from tests._version_env import PACK
 from tests._write_entry_env import Deployment
 from tests.test_issue1092_provenance import _pack, _World
@@ -236,6 +238,8 @@ def test_a_whole_number_reaches_the_tool_as_an_integer(calls):
     [arguments], _ = calls("ontology_lever_simulate", magnitude=1.0)
     assert isinstance(arguments["magnitude"], float)
     assert calls("ontology_query", limit=5.5)[0] == []
+    [arguments], _ = calls("tool_search", limit=2.0)  # The type is a list with null.
+    assert isinstance(arguments["limit"], int)
 
 
 @pytest.mark.parametrize("value", [math.nan, math.inf])
@@ -247,7 +251,12 @@ def test_an_empty_optional_name_still_means_no_filter(dep, calls):
     assert call(dep, "ontology_list_nodes", space="", pack_id=PACK)["total"] > 0
     assert call(dep, "tool_search", access="")["total_matched"] == call(dep, "tool_search")["total_matched"]
     assert calls("ontology_lever_simulate", direction="")[0] == []  # 필수 인자의 빈 글자는 거부한다.
-    assert "Valid change types: create" in call(dep, "ontology_impact", node_id="ev-full", change_type="")["error"]
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_a_change_type_that_says_nothing_is_the_default(dep, value):
+    default = call(dep, "ontology_impact", node_id="ev-full")
+    assert default["found"] and call(dep, "ontology_impact", node_id="ev-full", change_type=value) == default
 
 
 def test_a_null_minimum_lists_every_pack(dep):
@@ -270,6 +279,9 @@ def test_the_allowed_values_come_from_the_tables():
     assert allowed("ontology_impact", "change_type") == list(impact_mod._CHANGE_TYPE_IMPACTS)
     assert allowed("ontology_lever_simulate", "direction") == list(impact_mod.LEVER_DIRECTIONS)
     assert allowed("tool_search", "access") == [*_registry.AccessTier, None]
+    assert allowed("pack_publish", "visibility") == list(VISIBILITIES)
+    assert allowed("ontology_versions", "mode") == list(read_args.MODES)
+    assert allowed("ontology_versions", "axis") == list(read_args.AXES)
 
 
 # --- 엔진, REST, CLI ---------------------------------------------------------------------

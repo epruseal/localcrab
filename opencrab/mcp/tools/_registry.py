@@ -210,12 +210,12 @@ class ForbiddenArgumentError(ValueError):
 
 
 class ToolArgumentError(TypeError):
-    """호출 인자 이름이 도구의 ``inputSchema``와 맞지 않을 때 dispatch_tool()이 던진다(#627).
+    """호출 인자가 도구의 ``inputSchema``와 맞지 않을 때 dispatch_tool()이 던진다(#627, #1148).
 
-    스키마의 ``properties``에 없는 이름과 ``required``에 있는데 빠진 이름이
-    대상이다. 도구 함수를 부르기 전에 거르므로 호출자의 실수가 함수 바인딩의
+    스키마의 ``properties``에 없는 이름, ``required``에 있는데 빠진 이름과 스키마의
+    규칙을 어긴 값이 대상이다. 도구 함수를 부르기 전에 거르므로 호출자의 실수가 함수 바인딩의
     TypeError와 ERROR, Traceback 기록으로 바뀌지 않는다. 메시지는 도구 이름과
-    거부된 인자 이름을 담고, 스키마 밖 이름이 있으면 그 도구가 받는 인자 이름도
+    거부된 인자 이름과 어긴 규칙을 담고, 스키마 밖 이름이 있으면 그 도구가 받는 인자 이름도
     담는다. 받는 인자 이름은 이 호출자에게 tools/list로 이미 보이는 스키마
     이름이다.
 
@@ -578,8 +578,8 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
                                    the SAME tools_for_principal(principal)
                                    "Available" list
         3. client-argument validation -- _FORBIDDEN_ARGS / reserved-identity,
-                                   이어서 인자 이름과 inputSchema 대조
-                                   (ToolArgumentError, #627)
+                                   이어서 인자의 이름과 값을 inputSchema와 대조
+                                   (ToolArgumentError, #627, #1148)
         4. handler execution
 
     Step 2 running before step 3 is the fix: the earlier ordering validated
@@ -679,7 +679,7 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
             "caller does not believe its value was stored."
         )
 
-    # #627: 인자 이름을 inputSchema와 대조한다. 권한 확인 뒤에 두므로 숨긴
+    # #627, #1148: 인자의 이름과 값을 inputSchema와 대조한다. 권한 확인 뒤에 두므로 숨긴
     # 도구의 스키마 이름은 메시지로 새지 않는다. 실행(write.lock 획득 포함)
     # 앞에 두므로 거부된 호출은 도구 함수에 닿지 않는다.
     argument_error = _tool_argument_error(name, spec.schema.get("inputSchema", {}), arguments)

@@ -197,7 +197,7 @@ logger = logging.getLogger(__name__)
         "offset": (
             "Position inside the window of the first `limit` results (default 0). Keep the same "
             "limit for the next page. An offset that is not less than limit gives no results and "
-            "a warning, also when more results match: use a larger limit to read them. (#1148)"
+            "a warning, also when more results match. Only a larger limit can show them. (#1148)"
         ),
         "pack_family": (
             "Search a family of packs with one value. Members are the packs "
@@ -598,7 +598,7 @@ def ontology_impact(
     node_id:
         ID of the node being changed.
     change_type:
-        Nature of the change, one of ``CHANGE_TYPES``.
+        Nature of the change, one of ``CHANGE_TYPES``. None and an empty text mean the default.
     """
     from opencrab.mcp.tools import _current_read_scope, _get_context
     from opencrab.services.settled_scope import settle
@@ -608,12 +608,10 @@ def ontology_impact(
     try:
         # #1072: several reads without a lock, so a pack can leave the scope between them.
         return settle(lambda: _current_read_scope(ctx), lambda scope: ctx["impact"].analyse(
-            node_id=node_id, change_type=change_type, pack_ids=sorted(scope),
+            node_id=node_id, change_type=change_type or "update", pack_ids=sorted(scope),
         )).to_dict()
     except ReadError as exc:
         return exc.payload()
-    except ValueError as exc:
-        return {"error": client_error_text("ontology_impact", exc)}
     except Exception as exc:
         logger.error("ontology_impact failed: %s", exc)
         return {"error": safe_tool_error("ontology_impact", exc)}
@@ -818,7 +816,8 @@ def ontology_get_source_range(
     ``error`` is ``invalid_source_locator``, ``invalid_source_range``,
     ``source_not_found``, ``full_text_unavailable``, ``stale_source_locator``
     or ``response_too_large``. An ``invalid_source_range`` about the text also has
-    ``message``, ``total_bytes`` and the nearest ``offset_bytes`` and ``length_bytes``.
+    ``message``, ``total_bytes`` and the nearest ``offset_bytes`` and ``length_bytes`` on
+    character boundaries. That range can still be larger than the response budget.
     """
     from opencrab.mcp.tools import _current_read_scope, _get_context
 
