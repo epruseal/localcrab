@@ -533,8 +533,8 @@ def ontology_query(
         },
     },
     details=(
-        "Analyse the I1–I7 impact of a change to a node. found is false when the node is not "
-        "in the packs that you can read; then there are no impacts. "
+        "Analyse the I1–I7 impact of a change to a node. found is false when no node that "
+        "you can read has this id; then there are no impacts. "
         "affected_nodes lists at most 20 "
         "neighbours; affected_nodes_truncated is true when more exist. affected_spaces and "
         "the triggered impacts come from the first 50 neighbours, so a space can come from "
@@ -605,8 +605,8 @@ def ontology_impact(
         },
     },
     details=(
-        "Simulate downstream outcome changes from a lever movement. found is false when the "
-        "node is not in the packs that you can read. is_lever is false when the node is not a "
+        "Simulate downstream outcome changes from a lever movement. found is false when no "
+        "node that you can read has this id. is_lever is false when the node is not a "
         "lever; node_type tells what it is. Both have no prediction. predicted_delta is the "
         "sign of the relation times magnitude: it gives a direction and a relative size, not "
         "a measured value. name is null when a node has no name, title or label. "
