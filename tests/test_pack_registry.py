@@ -546,19 +546,21 @@ def test_t400_content_fallback_spaces_actually_exclude_out_of_space_hits() -> No
 
 
 def test_t400_content_fallback_tiebreak_prefers_higher_summed_score() -> None:
-    """설계 §7 항목11. 매치된 고유 토큰 수가 같으면(둘 다 1개) 누적 BM25/FTS
-    점수 합이 더 큰 팩이 선택된다."""
+    """설계 §7 항목11. 맞은 낱말이 같으면 적중의 점수가 더 큰 팩이 선택된다.
+    모든 후보에 있는 낱말로는 고르지 않으므로(#1064) 그 낱말이 없는 팩을 하나 둔다."""
     low = PackInfo(pack_id="low-pack", title="", description="")
     high = PackInfo(pack_id="high-pack", title="", description="")
+    other = PackInfo(pack_id="other-pack", title="", description="")
     hybrid = _FakeHybrid(
         bm25_by_pack={
             "low-pack": [{"pack_id": "low-pack", "text": "고유토큰", "score": 1.0}],
             "high-pack": [{"pack_id": "high-pack", "text": "고유토큰", "score": 9.0}],
         },
     )
-    candidates, _ = _choose_by_content("고유토큰", [low, high], hybrid, spaces=None)
+    candidates, _ = _choose_by_content("고유토큰", [low, high, other], hybrid, spaces=None)
     assert len(candidates) == 1
     assert candidates[0][0].pack_id == "high-pack"
+    assert _choose_by_content("고유토큰", [low, high], hybrid, spaces=None)[0] == []
 
 
 def test_t400_content_fallback_reported_score_follows_min_score_override() -> None:

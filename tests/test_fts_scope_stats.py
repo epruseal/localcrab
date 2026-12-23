@@ -950,9 +950,9 @@ def _capture_scores(monkeypatch):
     captured: list[dict] = []
     real = pack_registry._accumulate
 
-    def spy(question, pid, bm25_hits, fts_hits, pack_hits, pack_hit_scores):
-        real(question, pid, bm25_hits, fts_hits, pack_hits, pack_hit_scores)
-        captured.append(dict(pack_hit_scores))
+    def spy(question, pid, bm25_hits, fts_hits, found):
+        real(question, pid, bm25_hits, fts_hits, found)
+        captured.append({p: dict(hits) for p, hits in found.items()})
 
     monkeypatch.setattr(pack_registry, "_accumulate", spy)
     return captured
