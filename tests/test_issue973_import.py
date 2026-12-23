@@ -202,6 +202,8 @@ def test_a_folder_that_only_ran_init_is_imported(new) -> None:  # noqa: F811
     code, said = command("--apply")
     assert code == 0, said
     assert os.listdir(new / KEPT) == ["opencrab.db"] and usage(new) == 0
+    with closing(sqlite3.connect(new / "single.db")) as conn:  # 표가 없어진 DB와 아직 만들지 않은 DB를 가르는 표식이다.
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'vector_table_pending'").fetchone()
     stores = _make_four(settings_for(new, EMBED_DIM=8))
     try:
         assert [store.available for store in stores] == [True] * 4
@@ -678,6 +680,25 @@ def test_a_write_after_a_stop_before_the_first_move_is_imported(five, monkeypatc
     code, said = command("--apply")
     assert code == 0, said
     assert node_ids(five.folder / "single.db") == {"n1", "wal"}
+
+
+def test_a_run_after_a_stop_before_the_first_move_waits_for_a_writer(five, monkeypatch) -> None:
+    """대장을 놓기 전의 폴더에는 다섯 파일 서비스가 다시 시작해 쓸 수 있다. 잠금 없이 마저 옮기지 않는다."""
+    from opencrab.stores import single_import
+
+    run_killed(monkeypatch, lambda: single_import.import_folder(settings_for(five.folder)), 1, after=True)
+    monkeypatch.setattr(single_import, "_LOCK_WAIT", 0.2)
+    code = ("import sys\nfrom opencrab.locking import write_lock\n"
+            "with write_lock(sys.argv[1]):\n    print(True, flush=True); sys.stdin.read()\n")
+    writer = subprocess.Popen([sys.executable, "-c", code, str(five.folder)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, env=_ENV)
+    try:
+        assert writer.stdout.readline().strip() == "True"
+        assert command("--apply")[0] == 1
+        assert set(OLD) <= names(five.folder) and not (five.folder / "ledger.json").exists()
+    finally:
+        writer.communicate("")
+    assert command("--apply")[0] == 0
 
 
 def test_commits_that_are_only_in_the_wal_survive_a_real_kill(five) -> None:
