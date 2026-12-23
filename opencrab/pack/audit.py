@@ -38,7 +38,7 @@ from opencrab.pack.gates.relations import RequirementCount
 from opencrab.pack.load import _json_string_present
 from opencrab.pack.ownership import anchor_node_id
 from opencrab.schemas.loader import installed_types
-from opencrab.stores._graph_common import _valid_space
+from opencrab.stores._graph_common import _valid_space, decode_properties
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.versions import admin
 from opencrab.versions.admin import RC_UNSUPPORTED, AdminError
@@ -401,15 +401,6 @@ class _Store:
 # ---------------------------------------------------------------------------
 
 
-def _basis_of(raw: Any) -> dict[str, Any]:
-    """인과 엣지의 저장된 속성. 읽을 수 없는 행은 빈 dict다. 그 행은 다른 검사가 센다."""
-    try:
-        value = json.loads(raw) if raw else {}
-    except (TypeError, ValueError, RecursionError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
 class _Audit:
     def __init__(self, store: _Store, pack: str | None, limit: int) -> None:
         self.store = store
@@ -419,7 +410,7 @@ class _Audit:
         self.expected: Counter[str] = Counter()
         self._endpoints: dict[str, tuple[str, Owner, str | None]] = {}
         self.requirements = RequirementCount(limit)
-        self.basis = causal.BasisCount()
+        self.basis = causal.BasisCount(limit)
 
     def _in_scope(self, owner: Owner) -> bool:
         return self.pack is None or owner == self.pack
@@ -496,7 +487,7 @@ class _Audit:
         cache = self._endpoints
         if len(cache) > _ENDPOINT_CACHE:
             cache.clear()
-        bases = [_basis_of(row[5]) for row in batch]
+        bases = [decode_properties(row[5])[0] for row in batch]  # 손상된 행은 빈 속성이고 근거가 없는 것으로 센다
         named = {node_id for props in bases for node_id in causal.evidence_ids(props)}
         missing = ({row[i] for row in batch for i in (0, 2)} | named) - cache.keys()
         cache.update((node_id, (node_type, _owner(raw), node_space(_valid_space(given) or space, node_type)))

@@ -281,7 +281,10 @@ class LLMExtractor:
             for e in data.get("edges", [])
         ]
         # #1091: a model took these relations out of the text, whatever the model says about them.
+        # An edge with a value of a wrong type stays as it is. The write refuses that edge only.
         for edge in edges:
-            if causal.is_causal(edge.from_space, edge.relation, edge.to_space):
+            triple = (edge.from_space, edge.relation, edge.to_space)
+            if (all(isinstance(name, str) for name in triple) and causal.is_causal(*triple)
+                    and (not edge.properties or isinstance(edge.properties, dict))):
                 edge.properties = {**(edge.properties or {}), causal.METHOD: causal.MODEL_EXTRACTION}
         return nodes, edges

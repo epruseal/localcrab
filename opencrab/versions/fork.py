@@ -20,7 +20,7 @@ from typing import Any
 
 from opencrab.grammar import causal
 from opencrab.grammar.validator import validate_node
-from opencrab.pack.fork_remap import REFERENCE_KEYS, remap_id
+from opencrab.pack.fork_remap import REFERENCE_KEYS, remap_evidence_ids, remap_id
 from opencrab.pack.ownership import record_pack_write
 from opencrab.versions import identity as vid
 from opencrab.versions import owned
@@ -221,7 +221,9 @@ def _evidence_count(col: Collected, rev: Revision, relation: str, to_old: str, e
     """개정본의 인과 엣지가 적은 근거 id의 수(#1091). 개정본의 엣지는 바꾸지 않고 베끼므로 모두 확인하지 못한 것이다."""
     to_target = to_old if to_old in col.targets else col.copies[col.revisions[to_old].version_old].target_old
     from_space = col.targets[col.copies[rev.version_old].target_old].space
-    return len(causal.evidence_ids(eprops)) if causal.is_causal(from_space, relation, col.targets[to_target].space) else 0
+    if not causal.is_causal(from_space, relation, col.targets[to_target].space):
+        return 0
+    return remap_evidence_ids(eprops, {}, set())[1]
 
 
 def remap(col: Collected, salt: str) -> None:

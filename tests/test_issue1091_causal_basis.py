@@ -228,6 +228,20 @@ def test_an_edge_outside_the_grammar_is_not_a_causal_edge(layout, tmp_path, monk
     assert found() == (0, 0, 1)
 
 
+def test_the_audit_does_not_trust_a_corrupted_row_and_hides_every_sample_with_limit_0(tmp_path, monkeypatch):
+    stored = World("single", tmp_path, monkeypatch).open()
+    stored.call("pack_create", title=A, pack_id=A, nodes=NODES, edges=[_body("lever", "raises", "outcome", "o-0", **BOTH)])
+    stored.close()
+    assert stored.audit()["checks"]["causal_basis_missing"]["count"] == 0
+    # 같은 이름이 둘인 행은 저장소의 읽기가 손상으로 본다. 뒤의 값을 믿지 않는다.
+    stored.run("graph", """UPDATE graph_edges SET properties = '{"method": "wrong", ' || substr(properties, 2)
+                           WHERE relation = 'raises'""")
+    for limit, sample in ((20, "x-lever -[raises]-> o-0"), (0, None)):
+        check = stored.audit(limit=limit)["checks"]["causal_basis_missing"]
+        assert (check["count"], check["samples"]) == (1, [sample] if sample else [])
+        assert [row["sample"] for row in check["relations"]] == [sample]
+
+
 # ───────────────────── 시뮬레이션 ─────────────────────
 
 
@@ -260,6 +274,30 @@ def test_a_simulation_with_a_basis_has_the_old_note(load):  # noqa: F811
     assert got["note"] == "Lever 'l' moved in direction 'raises' with magnitude 0.50."
 
 
+@pytest.mark.parametrize("lever_type", ["Lever", "Odd"])
+def test_a_simulation_marks_only_the_edges_of_a_causal_pair(lever_type):
+    """도착 노드의 실제 공간이 정한다. 공간을 모르면 표시하지 않는다. 예측은 그대로다."""
+    def row(node_id, node_type, relation, **props):
+        return {"properties": {"id": node_id}, "node_type": node_type, "relation_type": relation, "edge_properties": props}
+
+    predicted = [row("o", "Outcome", "raises"), row("c", "Concept", "raises"), row("u", "Odd", "raises")]
+    affected = [row("o-2", "KPI", "affects", **BOTH), row("c-2", "Concept", "affects"),
+                row("d", "Document", "affects", **BOTH), row("u-2", "Odd", "affects")]
+    graph = SimpleNamespace(
+        available=True, get_node_by_id_scoped=lambda *_: {"id": "l", "node_type": lever_type},
+        find_by_relations_scoped=lambda _id, relations, *_: affected if relations == ["affects"] else predicted)
+    got = ImpactEngine(graph).lever_simulate("l", "raises", 0.5, pack_ids=[PACK])
+    items = {name: {item["node_id"]: item for item in got[name]}
+             for name in ("predicted_outcome_changes", "affected_outcomes", "affected_concepts")}
+    assert {key: item["predicted_delta"] for key, item in items["predicted_outcome_changes"].items()} == {
+        "o": 0.5, "c": 0.5, "u": 0.5}
+    marks = {key: {name: item[name] for name in ("method", "evidence_ids", "basis_missing") if name in item}
+             for group in items.values() for key, item in group.items()}
+    nothing = {"basis_missing": ["method", "evidence_ids"]}
+    known = {"o": nothing, "o-2": BOTH, "c-2": nothing} if lever_type == "Lever" else {}
+    assert marks == {key: known.get(key, {}) for key in ("o", "c", "u", "o-2", "c-2", "d", "u-2")}
+
+
 # ───────────────────── 추출기 ─────────────────────
 
 
@@ -279,6 +317,23 @@ def test_the_extractor_says_that_a_model_took_the_relation_out(monkeypatch):
     assert [edge.properties for edge in edges] == [
         {"method": "model_extraction", "note": "n"}, {"method": "model_extraction"}, {"method": "model_extraction"},
         {}, {"method": "experiment"}]
+
+
+def test_a_wrong_edge_of_the_model_does_not_drop_the_others(world):  # noqa: F811
+    """모양이 틀린 엣지는 쓰기가 그것만 거부한다. 같은 조각의 노드와 다른 엣지는 저장된다."""
+    good = _body("lever", "raises", "outcome", "o-0")
+    wrong = [{**good, "to_id": "o-1", "properties": "strong"}, {**good, "to_id": "o-1", "properties": ["strong"]},
+             {**good, "to_id": "o-1", "relation": ["raises"]}]
+    nodes = [_item(key, space) for key, space in (("x-lever", "lever"), ("o-0", "outcome"), ("o-1", "outcome"))]
+    source = world.root.parent / "note.md"
+    source.write_text("text", encoding="utf-8")
+    world.monkeypatch.setitem(sys.modules, "anthropic", MagicMock())
+    world.monkeypatch.setattr(extractor.LLMExtractor, "_call_llm",
+                              lambda *_: json.dumps({"nodes": nodes, "edges": [good, *wrong]}))
+    result = _cli(world, "extract", str(source), "--api-key", "k", "--pack-id", A)
+    text = " ".join(result.output.split())
+    assert result.exit_code == 3, result.output
+    assert "nodes=3 attempted (0 not stored) edges=4 attempted (3 not stored) errors=0" in text
 
 
 def test_the_extraction_prints_each_warning_once(world):  # noqa: F811
@@ -354,7 +409,8 @@ def test_a_fork_that_keeps_an_old_evidence_id_is_not_ready(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("value,want,unverified", [
-    (["a", "b"], ["a~1", "b~1"], 0), (["a", "x", 3, "s"], ["a~1", "x", 3, "s"], 3), ([], [], 0),
+    (["a", "b"], ["a~1", "b~1"], 0), (["a", "x", "s"], ["a~1", "x", "s"], 2), ([], [], 0),
+    (["a", 3], ["a", 3], 1), (["a", ""], ["a", ""], 1),
     ("a", "a", 1), ("", "", 0), (None, None, 0),
 ])
 def test_a_fork_rewrites_each_id_of_a_copied_node(value, want, unverified):
@@ -419,14 +475,17 @@ def test_the_versions_of_a_pack_are_counted_and_read_too(versioned, tmp_path):
 
 
 @pytest.mark.parametrize("lines", [
-    [], ["not json"], [{"build": {"id": "b"}, "items": []}],
+    [], ["not json"], [{"build": {"id": "b"}, "items": []}], [b"\xff\xfe"],
+    [{"build": {"id": "b", "built_at": "2026-12-01T00:00:00Z"}, "items": [_concept("\ud800")]}],
+    ['{"build": ' + "[" * 100_000 + "]" * 100_000 + "}"],
     [{"build": {"id": "b", "built_at": "2026-12-01T00:00:00Z"}, "items": [{"op": "record"}]}],
 ])
 def test_a_versions_file_that_the_load_refuses_adds_nothing(tmp_path, lines):
     folder = tmp_path / "graded"
     folder.mkdir()
-    (folder / "versions.jsonl").write_text(
-        "".join((line if isinstance(line, str) else json.dumps(line)) + "\n" for line in lines), encoding="utf-8")
+    (folder / "versions.jsonl").write_bytes(b"".join(
+        line if isinstance(line, bytes) else ((line if isinstance(line, str) else json.dumps(line)) + "\n").encode()
+        for line in lines))
     assert _grade(tmp_path, [_node("l", "lever")], [])["causal_edges"] == []
 
 
@@ -438,6 +497,8 @@ def test_a_fork_counts_the_evidence_of_a_revision(versioned):
         "relation": "related_to", "to_id": "b", "properties": {"evidence_ids": ["ev"]}})))
     second = fork(env, PACK)
     assert first["unverified_refs"] == second["unverified_refs"] == 2
+    env.record(batch(_concept("e", _influences("b", evidence_ids=["ev", 3]))))
+    assert fork(env, PACK)["unverified_refs"] == 3
 
 
 # ───────────────────── 그대로인 것 ─────────────────────

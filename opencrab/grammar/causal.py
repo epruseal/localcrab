@@ -76,9 +76,12 @@ def fold_warnings(warnings: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
 
 
 class BasisCount:
-    """Counts the causal edges of a pack, and those without a basis, for each relation."""
+    """Counts the causal edges of a pack, and those without a basis, for each relation.
 
-    def __init__(self) -> None:
+    ``limit`` is the number of samples that the caller shows. With 0 there is no sample."""
+
+    def __init__(self, limit: int = 20) -> None:
+        self._limit = limit
         self._rows: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     def add(
@@ -95,7 +98,7 @@ class BasisCount:
         row["edges"] += 1
         row["without_method"] += METHOD in lacking
         row["without_evidence_ids"] += EVIDENCE_IDS in lacking
-        if lacking and row["sample"] is None:
+        if lacking and row["sample"] is None and self._limit > 0:
             row["sample"] = edge_text(from_id, relation, to_id)
         return lacking
 

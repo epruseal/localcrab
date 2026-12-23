@@ -1238,14 +1238,14 @@ relations:
 
 | 읽는 곳 | 하는 일 |
 |---|---|
-| 엣지의 쓰기(MCP, REST, CLI 추출) | 저장하고 답의 `warnings`에 빠진 것을 적는다. `pack_create`, `pack_ingest`, `opencrab extract`는 같은 문장을 한 번만 싣고 엣지 수를 붙인다 |
-| 적재 전 검사(`grade_pack`의 `causal_edges`) | 적재기가 저장할 엣지를 관계별로 센다. `versions.jsonl`이 있으면 개정본의 내용 엣지도 센다. 감점하지 않는다 |
+| 엣지의 쓰기(MCP, REST, CLI 추출) | 저장하고 답의 `warnings`에 빠진 것을 적는다. `pack_create`, `pack_ingest`, `opencrab extract`는 같은 문장을 한 번만 싣고 엣지 수를 붙인다. `opencrab extract`는 파일마다 따로 센다. 판본을 기록하는 도구(`ontology_record_versions`, `POST /api/versions`)와 적재기의 답에는 이 경고가 없다 |
+| 적재 전 검사(`grade_pack`의 `causal_edges`) | 적재기가 저장할 엣지를 관계별로 센다. `versions.jsonl`이 있으면 개정본의 내용 엣지도 센다. 감점하지 않는다. `nodes.jsonl`에 읽을 노드가 없어 채점하지 못하는 팩은 판본만 있어도 세지 않는다 |
 | `packs audit` | 저장된 엣지를, 개정본에서 나가는 것까지 같은 규칙으로 세고(`causal_basis_missing`), 근거 노드가 있는지 본다(`causal_evidence_missing`) |
 | `ontology_list_edges`, `ontology_lever_simulate`, `ontology_versions`의 `content_edges` | 빠진 엣지에 `basis_missing`을 싣는다 |
 
 `opencrab extract`는 뽑은 인과 엣지의 `method`를 늘 `model_extraction`으로 적는다. 프롬프트에서는 이런 관계에 `(causal)`을 붙이고, 글이 그렇게 말할 때만 쓰라고 한다.
 
-포크는 인과 엣지의 `evidence_ids`에서 사본에도 노드로 있는 id만 새 id로 바꾼다. 노드 없이 원문만 있는 id와 팩 밖의 id는 그대로 두고 `unverified_refs`로 센다. 개정본의 엣지는 바꾸지 않고 세기만 한다. 노드와 다른 엣지에 있는 같은 이름의 속성은 보지 않는다.
+포크는 인과 엣지의 `evidence_ids`에서 사본에도 노드로 있는 id만 새 id로 바꾼다. id의 목록이 아닌 값(글이 아닌 항목이 섞인 목록도 그렇다)은 통째로 그대로 두고 하나로 센다. 노드 없이 원문만 있는 id와 팩 밖의 id는 그대로 두고 `unverified_refs`로 센다. 개정본의 엣지는 바꾸지 않고 세기만 한다. 노드와 다른 엣지에 있는 같은 이름의 속성은 보지 않는다.
 
 적재 전 검사와 진단은 새 팩이나 전체 교체 적재가 실패와 건너뜀 없이 끝났을 때 같은 수를 낸다. 판본은 `versions load`가 모든 줄을 저장했을 때다. 적재 전 검사는 적재기가 거부하는 줄에서 세기를 멈춘다.
 

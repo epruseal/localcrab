@@ -143,10 +143,14 @@ def check_change_type(change_type: str) -> str:
     return change_type
 
 
-def _edge_basis(row: dict[str, Any], to_space: str) -> dict[str, Any]:
-    """What the edge from a lever to this node tells about its basis, and what it does not tell (#1091)."""
-    props = row.get("edge_properties") or {}
-    lacking = causal.missing("lever", row.get("relation_type", ""), to_space, props)
+def _edge_basis(row: dict[str, Any], from_space: str | None, to_space: str | None) -> dict[str, Any]:
+    """What a causal edge tells about its basis, and what it does not tell (#1091).
+
+    Empty for another relation, and when the space of an end is unknown."""
+    relation, props = row.get("relation_type", ""), row.get("edge_properties") or {}
+    if not causal.is_causal(from_space, relation, to_space):
+        return {}
+    lacking = causal.missing(from_space, relation, to_space, props)
     return {**causal.basis(props), **({"basis_missing": lacking} if lacking else {})}
 
 
@@ -345,8 +349,8 @@ class ImpactEngine:
         when the space of the node is unknown; its relations still give a prediction.
         ``predicted_delta`` gives a direction and a relative size, not a measured value.
 
-        An item has the valid ``method`` and ``evidence_ids`` of its edge, and
-        ``basis_missing`` names what the edge does not have (#1091). ``note`` counts the
+        The item of a causal edge has the valid ``method`` and ``evidence_ids`` of the edge,
+        and ``basis_missing`` names what the edge does not have (#1091). ``note`` counts the
         predictions with something missing.
         """
         if direction not in LEVER_DIRECTIONS:
@@ -381,17 +385,18 @@ class ImpactEngine:
                 for r in rows[:OUTCOME_CAP]:
                     props = r.get("properties") or {}
                     rel = r.get("relation_type", "")
+                    other_type = r.get("node_type") or (r.get("labels") or ["Outcome"])[0]
                     outcomes.append({
                         "node_id": props.get("id", "?"),
-                        "node_type": r.get("node_type") or (r.get("labels") or ["Outcome"])[0],
+                        "node_type": other_type,
                         "name": _node_name(props),
                         "relation": rel,
                         "predicted_delta": _predict_delta(direction, rel, magnitude),
-                        **_edge_basis(r, "outcome"),
+                        **_edge_basis(r, space, _node_space({**props, "node_type": other_type})),
                     })
 
                 # lever → affects → concept, outcome. 방향이 없으므로 예측 수치를 내지 않는다(#1114).
-                to_outcomes, to_concepts = self._affected_by(lever_id, pack_ids)
+                to_outcomes, to_concepts = self._affected_by(lever_id, space, pack_ids)
                 if len(to_outcomes) > OUTCOME_CAP:
                     notes["affected_outcomes_truncated"] = True
                 if len(to_concepts) > CONCEPT_CAP:
@@ -430,7 +435,7 @@ class ImpactEngine:
         }
 
     def _affected_by(
-        self, lever_id: str, pack_ids: list[str]
+        self, lever_id: str, lever_space: str | None, pack_ids: list[str]
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """The outcomes and the other nodes at the end of ``affects``, one more than each cap when more exist.
 
@@ -444,10 +449,10 @@ class ImpactEngine:
             for r in rows:
                 props = r.get("properties") or {}
                 node_type = r.get("node_type") or (r.get("labels") or ["Concept"])[0]
-                space = "outcome" if _node_space({**props, "node_type": node_type}) == "outcome" else "concept"
+                space = _node_space({**props, "node_type": node_type})
                 (outcomes if space == "outcome" else others).append({
                     "node_id": props.get("id", "?"), "node_type": node_type, "name": _node_name(props),
-                    **_edge_basis(r, space),
+                    **_edge_basis(r, lever_space, space),
                 })
             if len(rows) < limit or (len(outcomes) > OUTCOME_CAP and len(others) > CONCEPT_CAP):
                 return outcomes[:OUTCOME_CAP + 1], others[:CONCEPT_CAP + 1]

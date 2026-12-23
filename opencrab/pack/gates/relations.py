@@ -59,7 +59,7 @@ class RequirementCount:
         self._types: dict[str, list[_Tally]] = {}
         self._judged: Counter[str] = Counter()
         self.promoted: list[str] = []  # the promoted claims that ``count_rows`` read (#1090)
-        self.basis = BasisCount()  # the causal edges that ``count_rows`` read (#1091)
+        self.basis = BasisCount(limit)  # the causal edges that ``count_rows`` read (#1091)
 
     def _tallies(self, node_type: str) -> list[_Tally]:
         """One count reads the schema of a type once."""
@@ -195,5 +195,5 @@ def count_version_edges(path: Path | str, stored: dict[str, End], basis: BasisCo
                 revisions.add(item.content.content_id)
                 for relation, to_id, props in item.content.edges:
                     basis.add((item.content.content_id, item.space), relation, (to_id, spaces.get(to_id)), props)
-    except (FileNotFoundError, VersionWriteError):
-        return
+    except (FileNotFoundError, VersionWriteError, ValueError, RecursionError):
+        return  # the load also stops for a text that is not UTF-8 or JSON that is too deep
