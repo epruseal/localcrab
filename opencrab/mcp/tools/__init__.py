@@ -132,14 +132,14 @@ def _write_lock(purpose: str | None = None, timeout: float | None = None):
     a part of that bound (``_planned_write_lock``).
     """
     from opencrab.config import get_settings
-    from opencrab.locking import default_lock_wait_timeout, write_lock
+    from opencrab.locking import WriteLockBusyError, default_lock_wait_timeout, write_lock
     from opencrab.stores.factory import hold_single_file
 
     if timeout is None:
         timeout = default_lock_wait_timeout()
     started = monotonic()
     if not _context_init_lock.acquire(timeout=timeout):
-        raise TimeoutError("write.lock entry timed out at context initialisation lock")
+        raise WriteLockBusyError("write.lock entry timed out at context initialisation lock")
     try:
         remaining = max(0.0, timeout - (monotonic() - started))
         with hold_single_file(get_settings()), write_lock(

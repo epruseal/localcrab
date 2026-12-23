@@ -142,7 +142,7 @@ SQLite 문서 저장소는 첫 원문 저장이 원문 변경 기록 `doc_source
 MCP 쓰기 도구는 컨텍스트 초기화 잠금을 `write.lock`보다 먼저 얻는다(#684).
 handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽기는 이 잠금을 거치지 않는다.
 초기화 잠금 대기와 `write.lock` 대기는 `WRITE_LOCK_TIMEOUT`의 상한을 나눠 쓴다.
-초기화 잠금에서 상한을 넘기면 호출은 `TimeoutError`로 끝나고 handler는 실행되지 않는다.
+초기화 잠금에서 상한을 넘기면 호출은 `WriteLockBusyError`로 끝나고 handler는 실행되지 않는다.
 재현 명령: `pytest tests/test_mcp_context_lock_order_684.py`.
 
 ### 쓰기는 임베딩한 뒤 `write.lock`을 잡는다 (#331)
@@ -1275,8 +1275,13 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | 팩이 삭제 대기이거나 쓰는 동안 새 세대로 바뀜(단일 SQLite) | 409 | 팩을 다시 읽는다. 삭제가 끝나기 전에는 다시 보내도 실패한다 |
 | 이미 있는 행의 소유자를 읽을 수 없음(손상된 행, 읽기 실패) | 503 | 저장소를 확인한다. 요청은 고칠 것이 없다 |
 | 다른 팩이 소유한 id | 422 | 다른 id를 쓴다 |
+| `write.lock`을 얻지 못해 시작하지 못함(#1054) | 503과 `Retry-After` | 그 시간 뒤에 같은 요청을 다시 보낸다 |
 
 `POST /api/packs/{pack_id}/visibility`도 삭제 대기인 팩이면 같은 409다(#1009). 등록부의 행은 바뀌지 않는다.
+
+시작하지 못한 쓰기는 요청한 내용을 하나도 저장하지 않았다. 팩을 지정하지 않은 첫 쓰기는 기본 팩 행을 먼저 만들 수
+있고, 다시 보내면 그 팩을 쓴다. `POST /api/versions`와 단일 SQLite의 팩 공개 범위 변경도 같은 503이다. 잠금을 얻은
+뒤의 시한 초과는 저장한 뒤일 수 있으므로 503이 아니라 500이다. 다른 이름 있는 잠금을 쥔 채 기다린 작업도 같다.
 
 단일 SQLite의 노드 쓰기는 팩의 상태를 보기 전에 임베딩한다. 삭제 대기와 임베딩 실패가 겹치면 409가 아니라
 500이다. 두 경우 모두 저장하지 않는다.
@@ -1287,8 +1292,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   `IdentityUnverifiableError`)으로 가른다. 영수증이 나오기 전의 거부는 `stores`가 빈 객체다.
 - 실패 본문은 `{"detail": {"error": <고정 문구>, "stores": <저장소 상태>}}`다. 예외 문장은 싣지 않는다.
 - 빌더가 영수증 없이 예외로 끝나도 본문 모양은 같다. 그래프가 쓰기를 거부한 예외
-  (`GraphSchemaMigrationRequired`, `GraphWriteUnavailable`)는 503, 그 밖은 500이다. `write.lock`
-  대기가 끝나 시작하지 못한 쓰기도 500이며 `error: <오류 형>`이다. 원인은 운영 기록에 있다.
+  (`GraphSchemaMigrationRequired`, `GraphWriteUnavailable`)는 503, 그 밖은 500이다. 원인은 운영 기록에 있다.
 - 500은 저장되지 않았다는 뜻이 아니라 확인되지 않았다는 뜻이다. 커밋 뒤에 예외가 나면 행이 남을 수
   있다(#495). 같은 내용으로 다시 보내면 같은 결과가 된다.
 - 문법과 속성 오류, 이미 쓰인 id나 엣지에 다른 내용을 보낸 신원 충돌은 422다. 팩이 없으면 404, 남의
@@ -1297,7 +1301,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ### 재현 명령
 
 ```bash
-.venv/bin/pytest tests/test_issue927_rest_write_status.py tests/test_issue948_rest_source_write_status.py -q
+.venv/bin/pytest tests/test_issue927_rest_write_status.py tests/test_issue948_rest_source_write_status.py \
+  tests/test_write_not_started.py -q
 ```
 
 ## 16. REST 요청 본문의 입력 오류 (#644, #678, #1010)
