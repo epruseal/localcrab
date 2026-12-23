@@ -780,6 +780,37 @@ def test_chunk_of_a_node_is_pooled_with_its_text_and_scored(world):
     assert qe.score(world.questions, [world.tmp / "run.json"])["runs"][0]["all"]["hit@10"]["value"] == 1
 
 
+def test_a_node_that_only_the_document_table_has_is_pooled_and_scored(world):
+    """노드 BM25는 문서 표를 읽는다. 그래프에 없는 노드도 결과에 나오므로 id로 판정할 수 있어야 한다(#1204)."""
+    _prepare(world)
+    root, _ = qe._check_copy(world.copy)
+    with sqlite3.connect(world.copy / "single.db") as conn:
+        assert conn.execute("DELETE FROM graph_nodes WHERE node_id = 'n1'").rowcount == 1
+        (space,), = conn.execute("SELECT space FROM doc_nodes WHERE node_id = 'n1'")
+    conn.close()
+    _write(world.questions, world.rows[:1])
+    assert qe.main(_args(world, "pool", "pool")) == 0 and qe.main(_args(world, "run", "run.json")) == 0
+    shown = {tuple(i): c["text"] for c in json.loads((world.tmp / "pool/candidates.jsonl").read_text())["candidates"]
+             for i in c["ids"]}
+    assert "node one" in shown[world.pack, "node", "n1"]
+    result = qe.score(world.questions, [world.tmp / "run.json"])["runs"][0]
+    assert result["all"]["hit@10"] == {"value": 1.0, "n": 1}
+    with qe._store(root, None) as ctx:
+        identity = qe.Identity(ctx)
+        assert identity.read((world.pack, "node", "n1")) and identity.read(("other", "node", "n1")) is None
+        assert identity.in_scope((world.pack, "node", "n1"), {world.pack}, [space])
+        assert not identity.in_scope((world.pack, "node", "n1"), {world.pack}, ["other"])
+
+
+def test_a_result_that_no_store_names_fails_the_run(world, monkeypatch, capsys):
+    _prepare(world)
+    monkeypatch.setattr(qe.Identity, "result", lambda *_: {"seen": [], "of": []})
+    assert qe.main(_args(world, "run", "run.json")) == 1
+    err = capsys.readouterr().err
+    assert "node unknown_result" in err and "source unknown_result" in err
+    assert not (world.tmp / "run.json").exists()
+
+
 def test_answer_scope_is_the_scope_of_the_question(world, capsys):
     _prepare(world)
     for change in ({"args": {"spaces": ["없는 공간"]}}, {"args": {"pack_ids": ["other"]}}):
