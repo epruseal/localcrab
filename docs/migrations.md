@@ -580,6 +580,12 @@ opencrab status
 - `pack_ingest`의 partial 결과에 `refused`가 더 있을 수 있다. `retryable`과 `reject_codes`는 그대로다.
 - `ontology_add_edge`와 `pack_ingest`의 엣지 식별 충돌은 예외 형 이름 대신 `edge identity conflict: (<출발 id>, <관계>, <도착 id>)`를 담아 알린다(#993). 형 이름으로 충돌을 가리던 코드는 이 문구를 본다.
 - `tools/list`와 `include_schema` 없는 `tool_search`의 `description`은 짧은 글이다(#531). 전체 글은 `tool_search(query="<도구 이름>", include_schema=true, limit=1)`이 같은 키로 돌려준다. 도구, 인자, 응답의 키는 그대로다. [도구 카탈로그 문서](mcp-tool-catalog.md#짧은-목록과-상세-조회-531)에 있다.
+- `ontology_get_node`의 응답에 `node`가 없다(#1068). 같은 내용인 `properties`를 읽는다.
+- 팩을 정하지 않은 `ontology_query`의 `pack_filter.pack_ids`는 `null`이고 `pack_count`와 `scope: "all_readable"`이 있다(#1068). 목록이 필요하면 `content_pack_list`를 부른다. 팩을 정한 질의, REST와 CLI는 그대로다.
+- 읽기 응답의 노드, 엣지, 결과의 `metadata`에 `owner_id`와 `user_id`가 없다(#1068). REST의 `/api/query`, `/api/nodes`, `/api/impact`도 같다. 소유 여부는 `content_pack_list`의 `is_owner`로 본다.
+- REST `/api/ingest`가 `source_id` 없는 요청에 만드는 id는 `src-`로 시작하고 사용자 id를 담지 않는다(#1068). id에서 사용자를 읽던 코드는 응답의 `source_id`를 자기 기록에 남겨 쓴다. 전에 만든 id는 그대로다.
+- 노드가 맞은 질의 결과의 `text`는 색인용 글이 아니라 본문 속성과 나머지 속성을 줄바꿈으로 이은 글이다(#1068). 이 글에서 속성을 가려내던 코드는 `ontology_get_node`의 `properties`를 읽는다. 노드 형과 공간은 적지 않으므로 MCP에서는 `canonical`로, REST와 CLI에서는 노드를 읽어 안다. 규칙은 [ARCHITECTURE 11절](ARCHITECTURE.md#11-질의-응답-크기-처리-511)에 있다. 이 글이 잘리면 `truncation.full_text_tool`이 `ontology_get_node`다. 전에는 `full_text_unavailable`이었다.
+- `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
 
 ## 15. 원문 변경 기록과 옛 코드로 되돌리기
 
@@ -591,7 +597,6 @@ opencrab status
 - 표는 최근 16384행만 남긴다. 파일 크기는 더 늘지 않는다.
 - 표를 만들면 `schema_version`이 바뀌지만, 그때 유효한 FTS rowid 보호의 인증(#918)은 같은 트랜잭션에서 이어 적는다. 그래서 배포 뒤 첫 쓰기가 FTS 색인 전체를 다시 읽지 않는다. 아래 문장으로 기록을 지우는 일은 인증을 무효로 만든다. 그 뒤의 첫 노드 쓰기와 첫 원문 쓰기는 한 번씩 색인 전체를 읽는다. 시점과 규모를 재는 방법은 [13절](#13-엣지-팩-색인과-옛-코드로-되돌리기)과 같다.
 - 표만 지우면 트리거가 남아 원문의 삭제, 팩 이동과 직접 수정이 `no such table`로 실패한다. 다음 원문 저장이 표와 트리거를 다시 만들면 풀린다. 지울 때는 아래 문장을 모두 쓴다.
-- 다섯 파일 배치의 대화 기록 정리 도구([openclaw-heartbeat-cleanup.md](openclaw-heartbeat-cleanup.md))는 트리거가 있는 DB를 거부한다. 쓰기 프로세스를 멈추고 아래 문장으로 기록을 지운 뒤 돌린다. 노드 BM25 색인처럼 다른 트리거가 있으면 그것도 지워야 한다. 다음 원문 저장이 기록을 다시 만든다.
 
 단일 SQLite의 쓰기 검사는 모르는 트리거가 있는 저장소의 쓰기를 거부한다. 그래서 기록을 받아들이는 판정이 만드는 코드보다 먼저 들어갔다.
 
@@ -702,7 +707,6 @@ opencrab packs incoming-edge-index --drop --apply   # 지운다
   ```
 
 - 단일 파일에서는 `schema_version`이 바뀌어 다른 캐시가 무효가 된다. 원문 FTS의 행 지도는 다음 키워드 질의가, 벡터 검색의 행 파일(`*.anncache`)은 다음에 시작한 프로세스의 첫 벡터 질의가 한 번 다시 만든다. 결과는 같고 그 질의가 늦다. 이미 열린 프로세스는 메모리의 벡터 캐시를 계속 쓴다. 유효한 FTS rowid 보호의 인증(#918)은 명령이 이어 적는다. 다섯 파일 배치의 문서와 벡터 DB는 바뀌지 않는다.
-- 색인을 바꾸기 앞에 만든 대화 기록 정리 도구([openclaw-heartbeat-cleanup.md](openclaw-heartbeat-cleanup.md))의 계획은 다시 만든다. 그 계획은 스키마를 지문에 넣는다.
 - 규모는 저장소 사본에서 잰다. [백업](./live-backup.md)을 새 폴더에 복원하고 명령을 실행하면 출력의 `seconds`가 잠금을 기다린 시간을 포함한 값이다.
 
 이 색인을 모르는 코드는 색인이 있는 저장소를 읽기만 하고 그래프 쓰기를 거부한다. 단일 파일에서는 이미 열어 둔 프로세스의 다음 노드 쓰기와 적재도 거부된다. 코드에 색인 이름이 있는지로 가른다.

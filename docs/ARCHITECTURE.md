@@ -172,9 +172,8 @@ handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽�
 `over_limit`는 메모리 상한에서 준비를 멈춘 것이다.
 
 임베딩하는 쓰기 도구를 더할 때는 `@tool(..., writes=True, plan=<계획 함수>)`로 등록한다. 계획 함수를 주지 않아도
-저장 결과는 같지만 임베딩이 잠금 안에서 돈다. 정비 명령 셋은 잠금 안에서 임베딩한다. 정비 구간에서 도는 `versions migrate`, 서비스가 떠 있으면
-거부하는 `scripts/repair_store_mismatch_499.py`, 등록부가 없던 자료를 한 번 옮기는
-`scripts/migrate_pack_ownership.py`다. 재현 명령: `pytest tests/test_embed_outside_write_lock.py`.
+저장 결과는 같지만 임베딩이 잠금 안에서 돈다. 정비 명령 둘은 잠금 안에서 임베딩한다. 정비 구간에서 도는
+`versions migrate`와 등록부가 없던 자료를 한 번 옮기는 `scripts/migrate_pack_ownership.py`다. 재현 명령: `pytest tests/test_embed_outside_write_lock.py`.
 
 저장소마다 따로 커밋하는 배치(다섯 파일, 저장소 생성 함수가 만드는 PostgreSQL)도 첫 커밋 앞에서 임베딩한다(#934).
 임베딩하는 동안 프로세스가 죽으면 어느 저장소에도 행이 남지 않는다. `versions load`는 줄마다 임베딩하고 줄마다
@@ -723,6 +722,9 @@ make_vector_store(settings)
   filter가 URL 자리를 `<url redacted>`로 바꾼다. 이 filter는 프로세스 안의 다른 httpx 요청 기록에도
   적용된다. httpcore의 DEBUG 기록(호스트와 포트)과 서버가 정한 응답 사유 문구(reason phrase)는 대상이 아니다. 재현:
   `.venv/bin/pytest tests/test_issue593_embed_failure_log_redaction.py -q`.
+- **응답과 글의 짝(#1074)**: 원격 응답의 항목은 `index`로 제자리에 놓는다. 모든 항목의 `index`가 없거나
+  `null`이면 배열 순서를 쓴다. 항목 수가 글 수와 다르거나, `index`가 일부에만 있거나, 겹치거나, 범위 밖이거나, 정수가 아니면 그
+  엔드포인트의 실패로 센다. 그래서 다음 엔드포인트를 시도하고, 남은 것이 없으면 로컬 GGUF가 임베딩한다. 재현: `.venv/bin/pytest tests/test_issue1074_embedding_index.py -q`.
 - **폴백 질의 경고(#709)**: 로컬 GGUF 폴백의 벡터는 원격 서버의 벡터와 약간 다를 수 있다. 그래서
   폴백이 질의 문장을 임베딩하면 같은 데이터에서도 벡터 점수와 가까운 순위가 달라질 수 있다. 폴백은
   한 호출에서 성공한 primary가 없을 때 쓰인다. 이때 각 primary는 시도했다가 실패했거나, 건너뜀 기간
@@ -865,11 +867,8 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 `iter_graph_node_identities()`의 배치 경계 스트리밍, `node_id=""` 노드 누락
 방지, 실제 페이지 단위 fetch 수행(단일 무제한 fetch로의 회귀 방지)을 검증한다.
 
-**유형 불일치와 문서 전용 행의 일회성 정리(#499)**: 그래프와 노드 문서 저장소의
-유형이 어긋난 id와 그래프 노드 없는 문서 행의 기존분은
-`scripts/repair_store_mismatch_499.py`가 정리한다. 이 도구는 서비스를 멈춘 상태에서만
-쓰기를 한다. 기본 실행은 쓰기 없는 선택과 보고이고, 문서 전용 행은 승인 파일에 든
-삭제만 처리한다. 분류, 상태 검사, 재개 규칙의 정본은 그 모듈의 docstring이다.
+단일 SQLite에서 어긋난 노드 행을 찾고 고치는 명령은 `opencrab packs audit`와 `opencrab packs repair-rows`다. 정본은
+[pack-contract-layer.md](pack-contract-layer.md)에 있다.
 
 ## 10. 질의 결과의 동일 본문 접기 (#482)
 
@@ -965,11 +964,37 @@ docstring은 이 절을 가리킨다.
 `docs/issue-511-query-text-cap.md`에 있고 코드는 `opencrab/services/result_caps.py`다.
 세 구조화 응답은 같은 항목 상한을 적용한다.
 
+### 결과의 글 (#1068)
+
+순위, 접기와 원문 증명은 색인에 든 글로 계산한다. 그 글에는 노드 id 조각, `pack id`, `owner id`처럼 읽는 쪽에 필요 없는
+말이 있다. `HybridQuery.query`는 계산이 모두 끝난 뒤 노드가 맞은 결과의 `text`를 읽을 글로 바꾼다
+(`opencrab/ontology/result_text.py`). MCP, REST, CLI가 같은 글을 받는다.
+
+- 순서는 원문의 글, 본문 속성(`_TEXT_FIELDS`)의 글, 나머지 속성의 `이름: 값`이고 줄바꿈으로 잇는다. 본문 속성의 값이 글이 아니면
+  (숫자, 거짓, 목록) 나머지 속성처럼 적는다. 나머지 속성은 그 결과의 `metadata`에 같은 이름과 같은 값으로 있으면 적지 않는다. 다만 원문도
+  본문 속성도 없으면 모두 적는다. BM25와 벡터가 찾은 결과의 `metadata`에는 노드의 속성이 없다.
+- 본문 속성의 값이 앞에 나온 글과 같으면 다시 적지 않는다. 40자 이상인 값은 다른 본문 속성이나 원문에 들어 있기만 해도 적지 않는다.
+- 노드 id, 노드 형, 공간, 팩, `degree`, 소유자 id는 적지 않는다. 노드 형과 공간은 MCP의 `canonical`에 있다.
+- 원문의 글은 고치지 않는다. 원문만 맞은 결과는 글, 증명, 이어 읽기가 이 단계와 무관하다. 원문이 항목 상한에 닿으면 노드의 글을
+  붙이지 않는다.
+- 벡터 행이 노드의 색인용 글인지는 글이 아니라 메타데이터의 키로 가른다(`is_node_document`). 포크는 옛 id가 든 글을 그대로 복사하고,
+  원문도 자기 id로 시작할 수 있기 때문이다. 한계: 팩 파일의 청크가 `document_id` 없이 `metadata`에 자기 id와 같은 `node_id`만 가지면
+  키가 노드와 같다. 이런 청크는 벡터만 찾았고 원문의 증명도 읽지 못했을 때 노드로 보인다.
+- 벡터만 찾은 노드는 질의한 팩 안에서 노드를 한 번 읽는다. 읽지 못하면 `text`를 비우고 `full_text_unavailable`을 붙인다.
+
+읽기 응답에는 소유자의 id(`owner_id`, `user_id`)가 없다(`opencrab/pack/write_gate.py`의 `public_properties`). 질의 결과의
+`metadata`, 노드와 엣지를 읽는 도구, `ontology_impact`, REST의 노드 목록, 영향 분석과 키워드 대체 결과가 이 규칙을 쓴다. 소유 여부는
+`content_pack_list`의 `is_owner`로 안다. 저장된 값과 쓰기의 소유 확인은 그대로다. 최상위 속성만 뺀다. 두 이름은 서버의
+예약어라서 팩 파일이 같은 이름으로 넣은 값도 나오지 않는다. 다른 속성 안에 든 값은 호출자의 자료로 두고 그대로 낸다. REST `/api/ingest`가 만드는 원문 id에도 사용자 id를 넣지 않는다. 전에 만든 원문 id는 그대로다.
+
+호출자가 팩을 정하지 않고 자동 선택도 고르지 못한 MCP 질의의 `pack_filter`는 팩 목록 대신 수를 낸다: `pack_ids: null`,
+`pack_count`, `scope: "all_readable"`. REST와 CLI는 목록을 낸다.
+
 ### 항목 상한
 
 결과 항목의 `text`, `metadata`, `graph_context`에 든 문자열은 `QUERY_FIELD_CHAR_LIMIT`(글자 수)을 넘을 때만 `cap_query_item`이 앞부분만 싣는다. 접힌 결과의
 `metadata.folded_duplicates.members`는 각각 결과 항목으로 처리한다.
-`selected_packs[i]`의 문자열도 같은 상한을 받는다. 항목의 `truncation` 키는 문자열이 잘렸거나 `text`가 변형됐을 때만 붙는다.
+`selected_packs[i]`의 문자열도 같은 상한을 받는다. 항목의 `truncation` 키는 문자열이 잘렸거나 `text`가 변형됐을 때만 붙는다. 원문과 노드의 글을 함께 실은 `text`는 잘리지 않았으면 변형으로 치지 않는다(#1068).
 
 ```json
 {"limit_chars": 4000,
@@ -980,9 +1005,10 @@ docstring은 이 절을 가리킨다.
 
 - 식별자 자리(`node_id`, `canonical`, `graph_context`의 `anchor_id`와
   `edge_endpoints`와 `edge`, `selected_packs[i].pack_id`)와 객체 키는 자르지 않는다.
-- 항목의 `truncation`은 다음 네 모양 중 하나이거나 없다: 키 없음, `limit_chars`와 `fields`만 가진 모양, 그 모양에 `source_locator`와 `full_text_tool`을 더한 모양, 그 모양에 `full_text_unavailable`을 더한 모양.
-- `source_locator`와 `full_text_tool`은 다음 조건을 모두 만족할 때만 붙는다. `text`가 잘렸다. `text`에 변형 표지가 없다. 증명 무효화 표지가 없다. 현재 정확한 source row가 존재하고, 실제 row의 string `metadata.pack_id`가 읽기 범위와 질의 팩 범위에 있으며, backend-owned complete state의 digest와 본문이 일치한다. 표시되는 `text`가 source 본문과 바이트 단위로 같거나 증명된 본문의 앞 4000자와 글자 단위로 같다.
-- `full_text_unavailable`은 `text`가 잘렸거나 변형된 항목에서 locator가 붙지 않았을 때만 붙는다.
+- 항목의 `truncation`은 다음 네 모양 중 하나이거나 없다: `limit_chars`와 `fields`만 가진 모양, 그 모양에 `source_locator`와 `full_text_tool`을 더한 모양, 그 모양에 `full_text_tool: "ontology_get_node"`를 더한 모양, 그 모양에 `full_text_unavailable`을 더한 모양.
+- `full_text_tool: "ontology_get_node"`는 잘린 부분이 노드의 글이고 그 노드를 읽을 수 있을 때 붙는다(#1068). 항목의 `node_id`를 넘기면 지금 저장된 속성을 자르지 않고 돌려준다.
+- `source_locator`와 `full_text_tool: "ontology_get_source_range"`는 다음 조건을 모두 만족할 때만 붙는다. `text`가 잘렸다. `text`에 변형 표지가 없다. 증명 무효화 표지가 없다. 현재 정확한 source row가 존재하고, 실제 row의 string `metadata.pack_id`가 읽기 범위와 질의 팩 범위에 있으며, backend-owned complete state의 digest와 본문이 일치한다. 표시되는 `text`가 source 본문과 바이트 단위로 같거나 증명된 본문의 앞 4000자와 글자 단위로 같다.
+- `full_text_unavailable`은 `text`가 잘렸거나 변형된 항목에서 locator도 노드를 읽는 도구도 붙지 않았을 때만 붙는다.
 - 변형 표지는 병합이 대표 `text`를 바꾼 경우에만 선다.
 - 병합 전 본문과 source 본문의 일치는 `validate_source_row_payload`가 판정하고, 앞 4000자와의 일치는 병합이 증명된 본문에서 값으로 계산한다. source row의 판정은 `opencrab/stores/_source_integrity.py`의 `validate_source_row_payload` 한 곳이 맡는다.
 - `ontology_get_source_range(source_locator, offset_bytes, length_bytes)`는 다음 중 하나를 돌려준다: `source_id`, `offset_bytes`, `length_bytes`, `total_bytes`, `source_digest`, `text`를 가진 strict UTF-8 구간(남은 바이트가 있으면 `next_offset_bytes`도 가진다), 또는 `error`가 `invalid_source_locator`, `invalid_source_range`, `source_not_found`, `full_text_unavailable`, `stale_source_locator`, `response_too_large` 중 하나인 오류.

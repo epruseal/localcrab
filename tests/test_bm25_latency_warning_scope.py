@@ -196,7 +196,8 @@ def worlds(tmp_path, monkeypatch):
 def _pack_filter(resp: dict) -> dict:
     """``pack_filter`` without each world's own default pack id (a random name per user)."""
     out = dict(resp["pack_filter"])
-    out["pack_ids"] = [p for p in out["pack_ids"] if not p.startswith("default-")]
+    if out["pack_ids"] is not None:  # the size of the whole scope is in pack_count (#1068)
+        out["pack_ids"] = [p for p in out["pack_ids"] if not p.startswith("default-")]
     return out
 
 

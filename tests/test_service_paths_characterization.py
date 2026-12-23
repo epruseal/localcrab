@@ -355,12 +355,12 @@ class TestPackSelectionMCP:
             resp = tools.ontology_query("totally unrelated random words", auto_pack=True)
 
         assert resp["selected_packs"] == []
-        # #147: effective_pack_ids is never None -- "no explicit pack_ids"
-        # resolves to the caller's whole readable scope, which here is
-        # exactly the one owned pack (auto_pack couldn't select FROM it, but
-        # the fallback filter is still "everything you may read", not "no
-        # filter").
-        assert resp["pack_filter"]["pack_ids"] == ["lantern-pack"]
+        # #147: "no explicit pack_ids" resolves to the caller's whole readable
+        # scope, here the one owned pack. #1068: the response gives the size of
+        # that scope, not the list.
+        assert resp["pack_filter"]["pack_ids"] is None
+        assert resp["pack_filter"]["pack_count"] == 1
+        assert resp["pack_filter"]["scope"] == "all_readable"
         assert resp["pack_filter"]["auto_pack"] is True
         # #147: wording changed -- there is no more "full-store search" state
         # to fall back to; the fallback is the caller's own readable scope.
@@ -379,8 +379,9 @@ class TestPackSelectionMCP:
             resp = tools.ontology_query("anything", auto_pack=True)
 
         assert resp["selected_packs"] == []
-        # #147: never None -- an empty readable scope is a concrete empty list.
-        assert resp["pack_filter"]["pack_ids"] == []
+        # #147, #1068: an empty readable scope has the size 0.
+        assert resp["pack_filter"]["pack_ids"] is None
+        assert resp["pack_filter"]["pack_count"] == 0
         assert "warnings" in resp["pack_filter"]
 
     def test_include_unpackaged_without_pack_filter_warns(self, local_env):

@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from _vec_helpers import build_vector_store
 
@@ -370,6 +372,71 @@ class TestNonePackIdIsStoredAsUnowned:
         store.upsert_texts(texts=["값"], metadatas=[{"pack_id": None}], ids=["n"])
         store.upsert_texts(texts=["값 v2"], metadatas=[{"pack_id": None}], ids=["n"])
         assert store.get_by_id("n")["document"] == "값 v2"
+
+
+class TestLegacyNoneOwnerRow:
+    """옛 pgvector 적재가 남긴 `'None'` 소유 태그 행을 찾고 고치는 문서의 순서를 확인한다(#306, #364).
+
+    게이트는 저장된 값을 그대로 읽으므로 그 행 위의 재적재를 거부한다. 소유 열만 비우면
+    행이 그대로 남고 재적재가 통과한다.
+    """
+
+    TABLE = "opencrab_vectors_kure"
+
+    @pytest.fixture
+    def legacy(self, tmp_path):
+        from sqlalchemy import text
+
+        store = build_vector_store("pg", tmp_path)
+        assert store.available
+        try:
+            store.upsert_texts(
+                texts=["옛 행", "None 팩", "A 팩", "미소유"],
+                metadatas=[{"pack_id": ""}, {"pack_id": "None"}, {"pack_id": "A"}, {"pack_id": ""}],
+                ids=["legacy", "named", "owned", "unowned"])
+            with store._engine.begin() as conn:
+                conn.exec_driver_sql(
+                    f"UPDATE {store._table} SET pack_id = 'None', "
+                    """metadata = metadata || '{"pack_id": null}'::jsonb WHERE node_id = 'legacy'""")
+            yield store
+        finally:
+            with store._engine.begin() as conn:
+                conn.execute(text(f"DROP TABLE IF EXISTS {store._table}"))
+            store.close()
+
+    def _documented(self, store, start: str) -> str:
+        """문서에 적힌 SQL 한 문장을 시험 표의 이름으로 바꿔 낸다."""
+        doc = (Path(__file__).resolve().parent.parent / "docs" / "vector-backends.md").read_text(encoding="utf-8")
+        begin = doc.index(f"{start} {self.TABLE}")
+        return doc[begin : doc.index(";", begin)].replace(self.TABLE, store._table)
+
+    def test_the_documented_query_finds_only_the_legacy_row(self, legacy):
+        with legacy._engine.connect() as conn:
+            found = conn.exec_driver_sql(self._documented(legacy, "SELECT node_id FROM")).all()
+        assert [row[0] for row in found] == ["legacy"]
+
+    @pytest.mark.parametrize("pack", ["", "A"], ids=["unowned", "pack"])
+    def test_the_documented_update_keeps_the_row_and_lets_the_reload_pass(self, legacy, pack):
+        write = {"texts": ["새 글"], "metadatas": [{"pack_id": pack}], "ids": ["legacy"]}
+        with pytest.raises(ValueError):
+            legacy.upsert_texts(**write)
+        assert legacy.delete(["legacy"], pack_id="A") == 0
+
+        def rows():
+            with legacy._engine.connect() as conn:
+                return {row[0]: tuple(row[1:]) for row in conn.exec_driver_sql(
+                    f"SELECT node_id, pack_id, document, embedding::text, metadata::text FROM {legacy._table}")}
+
+        before = rows()
+        with legacy._engine.begin() as conn:
+            assert conn.exec_driver_sql(self._documented(legacy, "UPDATE")).rowcount == 1
+        after = rows()
+        assert after == {**before, "legacy": ("", *before["legacy"][1:])}
+
+        legacy.upsert_texts(**write)
+        stored = rows()
+        assert stored.pop("legacy")[:2] == (pack, "새 글")
+        assert stored == {key: value for key, value in after.items() if key != "legacy"}
 
 
 class TestTheOriginalErrorSurvivesAFailedOwnerLookup:

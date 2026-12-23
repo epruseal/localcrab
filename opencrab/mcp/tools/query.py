@@ -138,6 +138,8 @@ logger = logging.getLogger(__name__)
     },
     details=(
         "Hybrid vector + BM25 + graph search with RRF reranking. "
+        "The text of a node result is its body properties, then its other properties as "
+        "name: value lines. Stored source text comes first and is not changed. (#1068) "
         "A string inside a result's text, metadata or graph_context is cut only "
         "when it is longer than 4000 characters; a `truncation` key with the cut "
         "paths and original lengths appears only on a result with a cut or a "
@@ -146,8 +148,11 @@ logger = logging.getLogger(__name__)
         "and object keys are not cut. A cut source result has a source locator only "
         "when its current scoped source row proves that it retains the full text. "
         "Use ontology_get_source_range to read that source by UTF-8 byte range. "
+        "When node text is cut and the node can be read, truncation.full_text_tool is "
+        "ontology_get_node: with the node_id of the result it gives the properties "
+        "that are stored now. "
         "full_text_unavailable appears only on a result whose text is cut or "
-        "transformed and that has no locator. "
+        "transformed and that names no full_text_tool. "
         "When the response would pass its size budget, "
         "results are dropped from the tail: `total` is the number of results "
         "returned, `results_truncated` is true, `omitted_results` is the number "
@@ -159,6 +164,8 @@ logger = logging.getLogger(__name__)
         "(\"conv\" takes \"conv-a\", not \"convx\"). Packs you cannot read never join. "
         "It is joined with pack_ids. A family with no readable pack returns empty "
         "results and a warning; it never widens to all your packs. (#585) "
+        "When nothing chose a pack, pack_filter has pack_ids null, scope all_readable "
+        "and pack_count, the number of packs searched. (#1068) "
         "In a store with version writes, every leg returns only the versions that are "
         "valid in their period at valid_at (default: now) as the store knew them at "
         "known_at (default: now). The response then has an as_of block, and a revision "
@@ -239,9 +246,9 @@ def ontology_query(
     and the proof is neither missing nor invalidated. Read the whole source with
     ``ontology_get_source_range(source_locator, offset_bytes, length_bytes)``.
     ``truncation.full_text_unavailable`` appears only on an item whose ``text``
-    is cut or transformed and that carries no locator.
-    ``ontology_get_node(node_id)`` keeps its graph-node meaning and is not the
-    way to read the source text.
+    is cut or transformed and that names no ``full_text_tool``.
+    ``ontology_get_node(node_id)`` is that tool when the cut part is node text
+    (#1068). It is not the way to read the source text.
 
     Response budget (#546): ``result_caps.apply_response_budget`` gives one of
     three responses. A response within ``QUERY_RESPONSE_CHAR_BUDGET`` is not
@@ -490,8 +497,11 @@ def ontology_query(
                 )
                 for pack in selected_packs
             ]
+            # #1068: a call that named no pack did not ask for the list of all packs.
+            whole = selection.whole_scope
             response["pack_filter"] = {
-                "pack_ids": effective_pack_ids,
+                "pack_ids": None if whole else effective_pack_ids,
+                **({"pack_count": len(effective_pack_ids), "scope": "all_readable"} if whole else {}),
                 "auto_pack": bool(auto_pack),
                 "include_unpackaged": selection.include_unpackaged_effective,
             }
@@ -574,7 +584,7 @@ def ontology_impact(
             change_type=change_type,
             pack_ids=sorted(_current_read_scope(ctx)),
         )
-        return result.to_dict()
+        return result.public_dict()
     except Exception as exc:
         logger.error("ontology_impact failed: %s", exc)
         return {"error": safe_tool_error("ontology_impact", exc)}
