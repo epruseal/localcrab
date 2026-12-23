@@ -256,7 +256,7 @@ def test_the_node_list_has_no_gap_at_the_limit_of_pydantic(single):
 
 def test_a_stored_deep_node_does_not_fail_the_impact_analysis(single):
     _store_deep_node(single)
-    single.ctx.impact = ImpactEngine(single.graph, single.sql)
+    single.ctx.impact = ImpactEngine(single.graph)
     response = single.client.post("/api/impact", json={"node_id": "from925"})
     assert response.status_code == 200, response.text[:300]
     (deep,) = response.json()["affected_nodes"]

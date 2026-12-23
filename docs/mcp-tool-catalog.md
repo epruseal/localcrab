@@ -144,11 +144,28 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
   `truncated`가 있을 수 있다. 뺀 수는 `property_decode_error_count`다.
 - `ontology_impact`와 `ontology_lever_simulate`는 그래프를 읽지 못하면 `graph_error`를 넣는다. 이때 빈
   목록은 이웃이 없다는 뜻이 아니다. 없는 노드와 읽을 수 없는 노드는 같은 응답이고 `graph_error`가 없다.
+  그 밖의 키는 아래 절에 있다.
 - REST `POST /api/impact`의 응답은 `ontology_impact`와 같다. REST `GET /api/nodes`와 `GET /api/edges`도
   고정 상한에서 잘리면 `truncated: true`를 넣는다.
 
 재현: `"<워크트리>/.venv/bin/python" -m pytest tests/test_capped_graph_reads.py -q`(PostgreSQL 시험은
 `OPENCRAB_PG_TEST_URL`이 필요하다).
+
+## 분석 도구의 답 (#1072)
+
+`ontology_impact`와 `ontology_lever_simulate`는 아무것도 저장하지 않으며 다른 프로세스의 쓰기를 기다리지 않는다. 다만
+서버가 저장소를 여는 첫 호출은 다섯 파일 배치에서 `write.lock`을 기다릴 수 있다. 계산하는 동안 읽을 수 있는 팩이
+줄면 다시 계산하고, 계속 줄면 `{"error": "read_scope_changed", ...}`로 답한다.
+
+| 키 | 뜻 |
+|---|---|
+| `found` | `true`: 읽을 수 있는 팩에 노드가 있다. `false`: 없다. 영향 분류, 이웃, 예측이 비어 있다. `null`: 조회가 실패해 모른다. `graph_error`가 함께 있다 |
+| `node_type` | 찾은 노드의 유형 |
+| `is_lever`(레버) | `false`: 레버 공간의 노드가 아니다. 예측이 비어 있고 `note`가 유형을 알린다. `null`: 노드가 없거나 공간을 알 수 없다. 공간만 모르는 노드는 관계로 예측한다 |
+| `name`(레버의 결과와 개념) | `name`, `title`, `label` 가운데 글이 있는 첫 값. id와 같은 값은 이름이 아니다. 없으면 `null` |
+| `predicted_delta`(레버) | 관계의 부호에 `magnitude`를 곱한 값. 방향과 상대 크기만 뜻하고 잰 값이 아니다 |
+
+재현: `"<워크트리>/.venv/bin/python" -m pytest tests/test_analysis_reads_only.py tests/test_impact_graph_paths.py -q`.
 
 ## 노드 목록의 정렬, 조건, 계열 (#583, #779)
 

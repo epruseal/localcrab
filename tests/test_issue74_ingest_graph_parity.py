@@ -206,7 +206,7 @@ def test_mcp_pack_ingest_rejects_before_write_source_when_graph_unavailable(stac
         "docs": stack["docs"],
         "sql": stack["sql"],
         "builder": OntologyBuilder(double_graph, stack["docs"], stack["sql"], vec=stack["vector"]),
-        "impact": ImpactEngine(double_graph, stack["sql"]),
+        "impact": ImpactEngine(double_graph),
         "hybrid": stack["hybrid"],
         "billing": BillingHooks(stack["sql"]),
     }
@@ -1196,7 +1196,7 @@ def mcp_ctx(stack):
         "docs": stack["docs"],
         "sql": s,
         "builder": stack["builder"],
-        "impact": ImpactEngine(g, s),
+        "impact": ImpactEngine(g),
         "hybrid": stack["hybrid"],
         "billing": BillingHooks(s),
     }
@@ -1432,7 +1432,7 @@ def test_mcp_legacy_ingest_reports_partial_when_graph_write_is_rejected(stack):
         "docs": stack["docs"],
         "sql": stack["sql"],
         "builder": OntologyBuilder(double_graph, stack["docs"], stack["sql"], vec=stack["vector"]),
-        "impact": ImpactEngine(double_graph, stack["sql"]),
+        "impact": ImpactEngine(double_graph),
         "hybrid": stack["hybrid"],
         "billing": BillingHooks(stack["sql"]),
     }
@@ -1476,7 +1476,7 @@ def _mcp_ctx_with_billing_spy(stack):
         "docs": stack["docs"],
         "sql": s,
         "builder": stack["builder"],
-        "impact": ImpactEngine(g, s),
+        "impact": ImpactEngine(g),
         "hybrid": stack["hybrid"],
         "billing": billing,
     }, billing
@@ -1567,7 +1567,7 @@ def test_14d_residue_only_ok_under_docs_sql_keys_does_not_bill(stack):
         "docs": stack["docs"],
         "sql": stack["sql"],
         "builder": OntologyBuilder(double_graph, stack["docs"], stack["sql"], vec=stack["vector"]),
-        "impact": ImpactEngine(double_graph, stack["sql"]),
+        "impact": ImpactEngine(double_graph),
         "hybrid": stack["hybrid"],
         "billing": billing,
     }
@@ -1651,7 +1651,7 @@ def mcp_ctx_from(stack):
         "docs": stack["docs"],
         "sql": s,
         "builder": stack["builder"],
-        "impact": ImpactEngine(g, s),
+        "impact": ImpactEngine(g),
         "hybrid": stack["hybrid"],
         "billing": BillingHooks(s),
     }

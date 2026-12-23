@@ -540,7 +540,7 @@ def _build_context() -> ApiContext:
             docs=docs,
             sql=sql,
             hybrid=HybridQuery(vector, graph, doc_store=docs),
-            impact=ImpactEngine(graph, sql),
+            impact=ImpactEngine(graph),
         )
     except BaseException:
         for store in reversed(built):
@@ -1120,23 +1120,29 @@ def analyse_impact(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
-    with write_lock():
-        result = ctx.impact.analyse(
+    from opencrab.services.settled_scope import settle
+    from opencrab.versions.coords import ReadError
+
+    # #1072: several reads without a lock, so a pack can leave the scope between them.
+    try:
+        result = settle(lambda: read_scope(ctx.sql, auth.principal), lambda scope: ctx.impact.analyse(
             node_id=payload.node_id,
             change_type=payload.change_type,
             depth=payload.depth,
-            pack_ids=sorted(read_scope(ctx.sql, auth.principal)),
-        ).to_dict()
-        _log_event(
-            ctx.docs,
-            "impact",
-            auth.user_id,
-            {
-                "node_id": payload.node_id,
-                "change_type": payload.change_type,
-            },
-        )
-        _meter_call(ctx, auth, "/api/impact", in_write_lock=True)
+            pack_ids=sorted(scope),
+        )).to_dict()
+    except ReadError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=exc.payload()) from exc
+    ctx.records.add(
+        ctx.docs,
+        "impact",
+        auth.user_id,
+        {
+            "node_id": payload.node_id,
+            "change_type": payload.change_type,
+        },
+    )
+    _meter_call(ctx, auth, "/api/impact")
     return _with_stored_rows(result)
 
 

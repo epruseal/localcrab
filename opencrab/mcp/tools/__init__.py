@@ -437,7 +437,7 @@ def _assemble_context(graph, vector, docs, sql, billing_sql) -> dict[str, Any]:
     from opencrab.ontology.query import HybridQuery
 
     builder = OntologyBuilder(graph, docs, sql, vec=vector)
-    impact = ImpactEngine(graph, sql)
+    impact = ImpactEngine(graph)
     hybrid = HybridQuery(vector, graph, doc_store=docs)
 
     # Phase 5: billing hooks
@@ -581,8 +581,8 @@ dispatch_tool = _registry_dispatch_tool
 # *Derived* from each handler's `@tool(..., writes=True)` declaration (see
 # _registry.tool) rather than hand-copied here. Issue #65: a hand-maintained
 # WRITE_TOOLS set silently missed ontology_impact / ontology_lever_simulate,
-# which persist rows via save_impact/save_simulation, so dispatch_tool never
-# locked around them. Deriving it means a future write handler that forgets
+# which wrote a row until #1072, so dispatch_tool never locked around them.
+# Deriving it means a future write handler that forgets
 # `writes=True` fails the registry contract test instead of silently
 # bypassing the lock.
 #

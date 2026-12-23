@@ -436,7 +436,8 @@ table 교체 없이 receipt만 기록하고, 다른 상태는 target conflict로
   chroma/           # 2.0.0 전의 Chroma 벡터(있으면). 서비스는 읽지 않는다
   docs/             # 2.0.0 전의 JSON 문서 파일(있으면). 서비스는 읽지 않는다
   opencrab.db       # SQLStore (SQLite) — ontology_nodes/edges, impact_records,
-                     # lever_simulations, rebac_policies(행을 쓰는 제품 코드는 없다. #1083)
+                     # lever_simulations, rebac_policies(뒤의 셋은 행을 쓰는 제품 코드가
+                     # 없다. #1072, #1083)
   billing.db        # billing_events 전용 (issue #105부터 opencrab.db 분리 —
                      # write.lock 쓰기와 SQLite 파일 잠금이 경합하지 않도록)
   packs/            # 외부에서 채워 넣는 팩 스테이징 콘텐츠 (백업 대상에서 제외)
@@ -1403,10 +1404,10 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ### REST 읽기의 응답은 기록을 기다리지 않는다
 
 단일 SQLite 파일 배치에서 감사 행의 쓰기는 `write.lock`을 기다린다. 읽기 요청이 이 기록을 기다리면 다른
-프로세스의 큰 적재가 끝날 때까지 응답이 늦어진다. 그래서 `write.lock`을 쥐지 않은 요청(`/api/query`,
+프로세스의 큰 적재가 끝날 때까지 응답이 늦어진다. 그래서 `write.lock`을 쥐지 않은 요청(`/api/query`, `/api/impact`,
 `/api/manifest`, `/api/usage`, `/api/packs`, 팩 공개 범위 변경, `/api/versions`)은 기록을 프로세스 안의 대기열에
 넣고 바로 응답한다. 스레드 하나가 넣은 순서대로 쓴다. 응답은 기록 때문에 `write.lock`을 기다리지 않는다.
-세 배치가 같다. `/api/ingest`, `/api/impact`, `/api/nodes`, `/api/edges`는 전과 같이 쓰기와 같은 잠금 안에서
+세 배치가 같다. `/api/ingest`, `/api/nodes`, `/api/edges`는 전과 같이 쓰기와 같은 잠금 안에서
 기록하고 나서 응답한다.
 
 - 행의 `timestamp`는 저장한 시각이 아니라 요청이 기록을 넘긴 시각이다.

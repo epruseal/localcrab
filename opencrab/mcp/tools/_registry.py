@@ -142,7 +142,8 @@ def tool(
     future handler performs a store mutation that a shared file's write
     lock is the only thing protecting, it must be `writes=True` regardless
     of how "read-shaped" the tool's name looks (this is exactly how #65 was
-    missed for ontology_impact/ontology_lever_simulate).
+    missed for ontology_impact/ontology_lever_simulate, which wrote a row
+    until #1072).
 
     `access` (#150) is required and keyword-only with NO default: a missing
     value fails the call with ``TypeError`` before ``deco`` even runs, i.e.

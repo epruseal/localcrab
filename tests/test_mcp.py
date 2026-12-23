@@ -619,7 +619,7 @@ class TestToolDispatch:
             impact_engine = MagicMock()
             impact_engine.lever_simulate.return_value = {
                 "lever_id": "lev1", "direction": "raises", "magnitude": 0.8,
-                "predicted_outcome_changes": [], "confidence": 0.86,
+                "predicted_outcome_changes": [],
             }
             # #147: same read-scope derivation as ontology_impact above.
             mock_ctx.return_value = {
@@ -630,8 +630,7 @@ class TestToolDispatch:
             result = dispatch_tool("ontology_lever_simulate", {
                 "lever_id": "lev1", "direction": "raises", "magnitude": 0.8
             })
-            assert result["lever_id"] == "lev1"
-            assert result["confidence"] == 0.86
+            assert result == impact_engine.lever_simulate.return_value
 
     def test_ontology_ingest_not_exposed_via_mcp(self):
         """ontology_ingest is no longer dispatched via MCP (pack_ingest로 일원화).
@@ -1197,65 +1196,3 @@ class TestOntologyBuilder:
     def test_add_edge_invalid_space_pair(self, builder, pack_id):
         with pytest.raises(ValueError):
             builder.add_edge("outcome", "o1", "owns", "subject", "u1", pack_id=pack_id)
-
-
-# ---------------------------------------------------------------------------
-# ImpactEngine unit tests (with SQLite, no graph)
-# ---------------------------------------------------------------------------
-
-
-class TestImpactEngine:
-    @pytest.fixture
-    def engine(self, unavailable_graph):
-        from opencrab.ontology.impact import ImpactEngine
-        from opencrab.stores.sql_store import SQLStore
-
-        sql = SQLStore("sqlite:///:memory:")
-        from tests._pack_fixtures import ensure_test_user
-        ensure_test_user(sql, "test-user")
-        return ImpactEngine(unavailable_graph, sql)
-
-    # #147: pack_ids is now a required keyword-only argument on both
-    # analyse() and lever_simulate(). Every test in this class builds its
-    # ImpactEngine on an unavailable graph store
-    # (self._graph.available is False), so the pack-scoped branches inside
-    # analyse()/lever_simulate() (anchor lookup, neighbour traversal) never
-    # execute -- pack_ids=[] is passed for call-shape only and does not
-    # change any of these tests' observed behaviour.
-    def test_analyse_returns_impact_result(self, engine):
-        from opencrab.ontology.impact import ImpactResult
-
-        result = engine.analyse("n1", "update", pack_ids=[])
-        assert isinstance(result, ImpactResult)
-        assert result.node_id == "n1"
-        assert result.change_type == "update"
-        assert len(result.triggered) > 0
-
-    def test_analyse_always_triggers_i1(self, engine):
-        result = engine.analyse("n2", "create", pack_ids=[])
-        triggered_ids = {t["id"] for t in result.triggered}
-        assert "I1" in triggered_ids
-
-    def test_analyse_delete_triggers_multiple(self, engine):
-        result = engine.analyse("n3", "delete", pack_ids=[])
-        triggered_ids = {t["id"] for t in result.triggered}
-        # Delete should trigger data, relation, and logic impacts
-        assert len(triggered_ids) >= 3
-
-    def test_analyse_persists_to_sql(self, engine):
-
-        engine.analyse("n4", "update", pack_ids=[])
-        records = engine._sql.get_impacts("n4")
-        assert len(records) >= 1
-
-    def test_lever_simulate_invalid_direction(self, engine):
-        with pytest.raises(ValueError, match="invalid_dir"):
-            engine.lever_simulate("lev1", "invalid_dir", 0.5, pack_ids=[])
-
-    def test_lever_simulate_returns_dict(self, engine):
-        result = engine.lever_simulate("lev1", "raises", 0.7, pack_ids=[])
-        assert result["lever_id"] == "lev1"
-        assert result["direction"] == "raises"
-        assert result["magnitude"] == 0.7
-        assert "confidence" in result
-        assert result["confidence"] > 0

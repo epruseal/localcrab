@@ -548,5 +548,5 @@ def test_mcp_lever_simulate_foreign_and_authored(monkeypatch):
     assert query_tools.ontology_lever_simulate("lev-1", "raises", 0.5) == {
         "error": "ontology_lever_simulate failed (ValueError)"}
     # 대조군: 이 저장소가 쓴 방향 안내는 그대로다.
-    monkeypatch.setattr(tools_pkg, "_get_context", lambda: {"impact": ImpactEngine(MagicMock(), MagicMock())})
+    monkeypatch.setattr(tools_pkg, "_get_context", lambda: {"impact": ImpactEngine(MagicMock())})
     assert "Invalid direction 'sideways'" in query_tools.ontology_lever_simulate("lev-1", "sideways", 0.5)["error"]

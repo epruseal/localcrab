@@ -61,7 +61,6 @@ REST 요청은 `RunningRequests`(`opencrab/mcp/http_app.py`)가 시작부터 끝
 | `harness_promotion_apply` | 노드나 엣지 하나 | `pack_ingest`와 같다. | 나머지가 저장된다. |
 | `ontology_record_versions` | 묶음 전체 | 온전히 되돌려진다. | 저장된 항목은 `unchanged`다. |
 | `pack_publish` | 등록부 갱신 하나 | 되돌려진다. | 같은 결과가 된다. |
-| `ontology_impact`, `ontology_lever_simulate` | 분석 기록 행 하나 | 되돌려진다. | 새로 분석한다. |
 | `pack_create` | 예약 행, 앵커, 내용 항목(`pack_ingest`와 같다), `ready` 전환 각각 | 팩이 `creating`으로 남는다. 앞 항목만 있어도 읽기에 보이지 않는다(#939). | 같은 요청이면 그 팩을 이어서 끝낸다. 내용이 다른 요청이거나 PostgreSQL이면 다른 id의 새 팩이 만들어진다. |
 | `pack_ingest`의 `create_if_missing` | `pack_create`와 같다 | `pack_create`와 같다. | 같은 요청이면 그 팩을 이어서 끝낸다. 내용이 다르거나, 회수가 `partial`로 낮춘 뒤거나, PostgreSQL이면 없는 팩으로 거부된다. |
 | `pack_fork` | 예약 행 뒤에 노드, 엣지, 원문, 벡터 단계별 | 복사하던 `creating` 팩이 남는다. 읽기에 보이지 않는다. | 이어지지 않고 새 팩을 만든다. 남은 행은 회수 경로가 `partial`로 낮춘다. |

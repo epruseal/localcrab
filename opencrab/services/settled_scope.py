@@ -4,7 +4,7 @@ A query derives the caller's readable packs once and then runs the pack selectio
 search legs one after the other. A pack that becomes private, or that is deleted, in between
 stays in the old pack list. Its rows, and the BM25 statistics computed with it, would then
 reach the answer. ``settle`` reads the scope again after the computation and computes again
-when a pack is gone. The three query entries (MCP, REST and CLI) use it.
+when a pack is gone. The three query entries (MCP, REST and CLI) and the impact analysis use it.
 
 The check is at the end of the whole query and not inside each leg. A leg that checks its own
 snapshot cannot take back the rows of an earlier leg, and only the single SQLite file holds

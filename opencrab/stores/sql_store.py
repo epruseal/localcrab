@@ -1,8 +1,7 @@
 """
 SQLAlchemy relational store adapter (PostgreSQL / SQLite).
 
-Manages structured ontology metadata: impact records, lever
-simulations, and configuration tables.
+Manages structured ontology metadata, users, tokens and the pack registry.
 Falls back to SQLite for development if Postgres is unavailable.
 """
 
@@ -160,7 +159,8 @@ _TABLES_SQL = [
         UNIQUE (from_space, from_id, relation, to_space, to_id)
     )
     """,
-    # Impact analysis records
+    # No product code uses the rows of impact_records and lever_simulations (#1072).
+    # The tables stay because an earlier version and the migration scripts expect them.
     """
     CREATE TABLE IF NOT EXISTS impact_records (
         id          SERIAL PRIMARY KEY,
@@ -170,7 +170,6 @@ _TABLES_SQL = [
         analyzed_at TIMESTAMPTZ  DEFAULT NOW()
     )
     """,
-    # Lever simulation records
     """
     CREATE TABLE IF NOT EXISTS lever_simulations (
         id          SERIAL PRIMARY KEY,
@@ -1062,146 +1061,6 @@ class SQLStore:
         else:
             with self._pg_connection(write=True) as conn:
                 conn.execute(sql, params)
-
-    # ------------------------------------------------------------------
-    # Impact records
-    # ------------------------------------------------------------------
-
-    def save_impact(
-        self, node_id: str, change_type: str, impact: dict[str, Any]
-    ) -> int:
-        """Persist an impact analysis result. Returns the row id."""
-        self._require_available()
-
-        import json
-
-        from sqlalchemy import text
-
-        sql = text(
-            "INSERT INTO impact_records (node_id, change_type, impact_json) "
-            "VALUES (:node_id, :change_type, :json) "
-            "RETURNING id"
-        )
-        if self._shared is not None:
-            with shared_write_unit(self) as conn:
-                cursor = conn.execute(
-                    "INSERT INTO impact_records (node_id, change_type, impact_json) "
-                    "VALUES (:node_id, :change_type, :json)",
-                    {"node_id": node_id, "change_type": change_type, "json": json.dumps(impact)},
-                )
-                return int(cursor.lastrowid)
-        if self._is_sqlite:
-            with self._engine.begin() as conn:
-                conn.execute(
-                    text(
-                        "INSERT INTO impact_records (node_id, change_type, impact_json) "
-                        "VALUES (:node_id, :change_type, :json)"
-                    ),
-                    {"node_id": node_id, "change_type": change_type, "json": json.dumps(impact)},
-                )
-                result = conn.execute(text("SELECT last_insert_rowid()"))
-                row = result.fetchone()
-                return int(row[0]) if row else -1
-        else:
-            with self._engine.begin() as conn:
-                result = conn.execute(
-                    sql,
-                    {"node_id": node_id, "change_type": change_type, "json": json.dumps(impact)},
-                )
-                row = result.fetchone()
-                return int(row[0]) if row else -1
-
-    def get_impacts(self, node_id: str, limit: int = 20) -> list[dict[str, Any]]:
-        """Retrieve recent impact records for a node.
-
-        ``limit <= 0`` (issue #139): returns ``[]`` immediately, without
-        issuing a query -- same contract as ``opencrab.stores._graph_protocol``'s
-        ``export_nodes`` (issue #120), extended here even though this method
-        sits outside the graph/doc surface that module enumerates (its
-        docstring lists this method under COVERED explicitly for that
-        reason).
-        """
-        self._require_available()
-        if limit <= 0:
-            return []
-
-        import json
-
-        from sqlalchemy import text
-
-        sql = text(
-            "SELECT id, node_id, change_type, impact_json, analyzed_at "
-            "FROM impact_records WHERE node_id = :node_id "
-            "ORDER BY analyzed_at DESC LIMIT :limit"
-        )
-        with self._engine.connect() as conn:
-            rows = conn.execute(sql, {"node_id": node_id, "limit": limit}).fetchall()
-        return [
-            {
-                "id": r[0],
-                "node_id": r[1],
-                "change_type": r[2],
-                "impact": json.loads(r[3]),
-                "analyzed_at": str(r[4]),
-            }
-            for r in rows
-        ]
-
-    # ------------------------------------------------------------------
-    # Lever simulations
-    # ------------------------------------------------------------------
-
-    def save_simulation(
-        self, lever_id: str, direction: str, magnitude: float, results: dict[str, Any]
-    ) -> int:
-        """Persist a lever simulation result."""
-        self._require_available()
-
-        import json
-
-        from sqlalchemy import text
-
-        if self._shared is not None:
-            with shared_write_unit(self) as conn:
-                cursor = conn.execute(
-                    "INSERT INTO lever_simulations (lever_id, direction, magnitude, results) "
-                    "VALUES (:lever_id, :direction, :magnitude, :results)",
-                    {"lever_id": lever_id, "direction": direction, "magnitude": magnitude,
-                     "results": json.dumps(results)},
-                )
-                return int(cursor.lastrowid)
-        if self._is_sqlite:
-            with self._engine.begin() as conn:
-                conn.execute(
-                    text(
-                        "INSERT INTO lever_simulations (lever_id, direction, magnitude, results) "
-                        "VALUES (:lever_id, :direction, :magnitude, :results)"
-                    ),
-                    {
-                        "lever_id": lever_id,
-                        "direction": direction,
-                        "magnitude": magnitude,
-                        "results": json.dumps(results),
-                    },
-                )
-                row = conn.execute(text("SELECT last_insert_rowid()")).fetchone()
-                return int(row[0]) if row else -1
-        else:
-            sql = text(
-                "INSERT INTO lever_simulations (lever_id, direction, magnitude, results) "
-                "VALUES (:lever_id, :direction, :magnitude, :results) RETURNING id"
-            )
-            with self._engine.begin() as conn:
-                row = conn.execute(
-                    sql,
-                    {
-                        "lever_id": lever_id,
-                        "direction": direction,
-                        "magnitude": magnitude,
-                        "results": json.dumps(results),
-                    },
-                ).fetchone()
-                return int(row[0]) if row else -1
 
     # ------------------------------------------------------------------
     # Stats

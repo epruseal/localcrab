@@ -2340,42 +2340,6 @@ def test_single_file_writer_reenters_existing_write_lock(stores):
         sql.close()
 
 
-@pytest.mark.parametrize("kind", ["impact", "simulation"])
-def test_single_file_sql_writer_waits_for_backup_lock(stores, kind):
-    from opencrab.locking import write_lock
-
-    path, shared, _graph, _docs, _vec = stores
-    sql = SQLStore(f"sqlite:///{path}", shared=shared)
-    started, completed = threading.Event(), threading.Event()
-    errors = []
-
-    def writer():
-        try:
-            started.set()
-            if kind == "impact":
-                sql.save_impact("n", "update", {})
-            else:
-                sql.save_simulation("n", "up", 1.0, {})
-            completed.set()
-        except Exception as exc:
-            errors.append(exc)
-
-    try:
-        with write_lock(os.path.dirname(path)):
-            thread = threading.Thread(target=writer)
-            thread.start()
-            assert started.wait(5)
-            assert not completed.wait(0.2)
-        thread.join(5)
-        assert not thread.is_alive()
-        assert not errors
-        assert completed.is_set()
-        table = {"impact": "impact_records", "simulation": "lever_simulations"}[kind]
-        assert shared.connection().execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 1
-    finally:
-        sql.close()
-
-
 @pytest.mark.parametrize("kind", ["create", "default", "ready", "visibility"])
 def test_single_file_pack_writer_waits_for_backup_lock(supported_stores, kind):
     from opencrab.auth import Principal, create_user
@@ -4357,62 +4321,6 @@ def test_precomputed_vector_rejects_mismatched_count_before_write(stores):
     with pytest.raises(ValueError, match="vectors"):
         vec.upsert_precomputed(["a", "b"], [{"pack_id": "p"}] * 2, ["a", "b"], [[1.0] * DIM])
     assert _counts(path) == (0, 0, 0)
-
-
-@pytest.mark.parametrize("kind", ["impact", "simulation"])
-def test_operational_sql_writes_join_shared_unit(stores, kind):
-    path, shared, _graph, _docs, _vec = stores
-    sql = SQLStore(f"sqlite:///{path}", shared=shared)
-    writes = {
-        "impact": lambda: sql.save_impact("n", "update", {}),
-        "simulation": lambda: sql.save_simulation("n", "up", 1.0, {}),
-    }
-    tables = {"impact": "impact_records", "simulation": "lever_simulations"}
-    try:
-        with pytest.raises(RuntimeError, match="rollback"):
-            with shared.unit_of_work():
-                writes[kind]()
-                assert shared.connection().execute(f"SELECT count(*) FROM {tables[kind]}").fetchone()[0] == 1
-                raise RuntimeError("rollback")
-        with sqlite3.connect(path) as conn:
-            assert conn.execute(f"SELECT count(*) FROM {tables[kind]}").fetchone()[0] == 0
-        writes[kind]()
-        with sqlite3.connect(path) as conn:
-            assert conn.execute(f"SELECT count(*) FROM {tables[kind]}").fetchone()[0] == 1
-    finally:
-        sql.close()
-
-
-def test_operational_sql_independent_write_waits_for_backup_lock(stores):
-    from opencrab.locking import write_lock
-
-    path, _shared, _graph, _docs, _vec = stores
-    sql = SQLStore(f"sqlite:///{path}", shared=_shared)
-    started = threading.Event()
-    finished = threading.Event()
-    errors = []
-
-    def write():
-        try:
-            started.set()
-            sql.save_impact("n", "update", {})
-        except Exception as exc:
-            errors.append(exc)
-        finally:
-            finished.set()
-
-    try:
-        with write_lock(os.path.dirname(path)):
-            thread = threading.Thread(target=write)
-            thread.start()
-            assert started.wait(2)
-            assert not finished.wait(0.2)
-        thread.join(5)
-        assert not thread.is_alive()
-        assert not errors
-        assert finished.is_set()
-    finally:
-        sql.close()
 
 
 def test_four_stores_commit_and_rollback_together(stores):
