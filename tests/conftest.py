@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import warnings
 
 import pytest
@@ -156,6 +157,24 @@ def _run_from_repo_root():
     os.chdir(_REPO_ROOT)
     yield
     os.chdir(started_in)
+
+
+def _rebuild_threads() -> set[threading.Thread]:
+    return {thread for thread in threading.enumerate() if thread.name == "bm25-rebuild"}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _no_rebuild_thread_left():
+    """시험 파일이 끝날 때 BM25 재구축 스레드가 늘었으면 실패로 알린다(이슈 #534).
+
+    남은 스레드는 닫은 저장소를 읽고, 전체 실행에서는 쌓여 주소 공간을 채운다. ``HybridQuery``를
+    만든 쪽이 저장소를 닫기 전에 ``stop_bm25_worker()``를 부른다.
+    """
+    before = _rebuild_threads()
+    yield
+    left = len(_rebuild_threads() - before)
+    if left:
+        pytest.fail(f"{left} bm25-rebuild thread(s) left: call HybridQuery.stop_bm25_worker() before the stores close")
 
 
 @pytest.fixture(autouse=True)

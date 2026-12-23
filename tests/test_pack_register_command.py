@@ -41,6 +41,7 @@ class PgWorld(World):
         from opencrab.config import Settings
 
         self.layout, self.monkeypatch, self.root = "postgres", monkeypatch, tmp_path
+        self.stores = ()
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
         self.env = PgVersionEnv(prefix="t1044")
         self.env.install()
@@ -58,6 +59,8 @@ class PgWorld(World):
         return self
 
     def close(self) -> None:
+        if self.stores:
+            assert self.ctx["hybrid"].stop_bm25_worker(timeout=10)
         self.stores = ()
 
     def run(self, role: str, sql: str, params: Any = None) -> list[tuple]:
@@ -162,15 +165,9 @@ def _cli(world: World, *args: str):
     if _pg(world):
         # 팩토리는 public 스키마를 쓴다. 이 시험의 스키마에서 연 저장소를 준다.
         env = world.env
-        kept = [SimpleNamespace(**{name: getattr(store, name) for name in ("has_pack_rows",)}, close=lambda: None)
-                for store in (env.graph, env.docs, env.vec)]
-        env.sql.close, close = (lambda: None), env.sql.close
+        kept = [SimpleNamespace(has_pack_rows=store.has_pack_rows) for store in (env.graph, env.docs, env.vec)]
         world.monkeypatch.setattr(cli, "_make_stores", lambda *a, **k: SimpleNamespace(
-            graph=kept[0], doc=kept[1], vector=kept[2], sql=env.sql))
-        try:
-            return CliRunner().invoke(cli.main, ["packs", "register", *args])
-        finally:
-            env.sql.close = close
+            graph=kept[0], doc=kept[1], vector=kept[2], sql=env.sql, close=lambda: None))
     return CliRunner().invoke(cli.main, ["packs", "register", *args])
 
 
@@ -500,6 +497,17 @@ def test_the_refusal_shows_an_odd_id_as_it_is(tmp_path, monkeypatch):
     for command in (["packs", "list"], ["packs", "show", B], ["query", "anything"]):
         result = CliRunner().invoke(cli.main, command)
         assert result.exit_code == 1 and odd in result.output, (command, result.output)
+
+
+@pytest.mark.parametrize("layout", ["single", "five"])
+def test_the_shared_world_stops_the_rebuild_thread(tmp_path, monkeypatch, layout):
+    """DB 노드 색인을 끄면 쓰기가 재구축 스레드를 띄운다. ``World.close``가 멈춘다(#534)."""
+    monkeypatch.setenv("OPENCRAB_BM25_DB_INDEX", "0")
+    w = World(layout, tmp_path, monkeypatch).open()
+    w.call("pack_create", title=A, pack_id=A, **_content(A))
+    worker = w.ctx["hybrid"]._bm25_worker
+    w.close()
+    assert worker is not None and not worker.is_alive()
 
 
 def test_every_message_names_a_command_that_exists(tmp_path, monkeypatch, caplog):

@@ -36,6 +36,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import os
 import statistics
 import sys
 import time
@@ -577,7 +578,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     b = sub.add_parser("build")
-    b.add_argument("dir")
+    b.add_argument("dir", type=os.path.expanduser)
     b.add_argument("--articles", type=int, default=400)
     b.add_argument("--versions", type=int, default=5)
     b.add_argument("--chunks", type=int, default=2)
@@ -587,20 +588,20 @@ def main() -> None:
     b.add_argument("--accepted-only", action="store_true")
     b.add_argument("--no-install", action="store_true")
     m = sub.add_parser("measure")
-    m.add_argument("dir")
-    m.add_argument("out")
+    m.add_argument("dir", type=os.path.expanduser)
+    m.add_argument("out", type=os.path.expanduser)
     m.add_argument("--runs", type=int, default=5)
     m.add_argument("--queries", type=int, default=30)
-    m.add_argument("--accepted")
+    m.add_argument("--accepted", type=os.path.expanduser)
     m.add_argument("--scope-packs", type=int, default=1)
     p = sub.add_parser("plain")
-    p.add_argument("dir")
-    p.add_argument("out")
+    p.add_argument("dir", type=os.path.expanduser)
+    p.add_argument("out", type=os.path.expanduser)
     p.add_argument("--runs", type=int, default=5)
     p.add_argument("--queries", type=int, default=30)
     c = sub.add_parser("compare")
-    c.add_argument("base")
-    c.add_argument("head")
+    c.add_argument("base", type=os.path.expanduser)
+    c.add_argument("head", type=os.path.expanduser)
     args = parser.parse_args()
     {"build": cmd_build, "measure": cmd_measure, "plain": cmd_plain, "compare": cmd_compare}[args.command](args)
 

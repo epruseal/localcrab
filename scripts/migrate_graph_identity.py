@@ -69,7 +69,7 @@ from opencrab.common.graph_identity import (
     plan_sha256,
     thaw_json,
 )
-from opencrab.config import canonical_storage_mode
+from opencrab.config import canonical_storage_mode, expand_user_path, user_path
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -77,7 +77,7 @@ def _parser() -> argparse.ArgumentParser:
         description="Inspect and migrate a SQL graph to global node identity."
     )
     parser.add_argument(
-        "--db-path",
+        "--db-path", type=expand_user_path,
         default=None,
         help="SQLite graph database (default: LOCAL_DATA_DIR/graph.db).",
     )
@@ -89,21 +89,21 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--pg-schema", default="public")
     parser.add_argument(
         "--mapping-file",
-        type=Path,
+        type=user_path,
         help="JSON file containing mappings and property_resolutions for dry-run.",
     )
     parser.add_argument("--source-fingerprint", default=None)
     parser.add_argument(
-        "--plan-out", type=Path,
+        "--plan-out", type=user_path,
         help="Write exact canonical dry-run plan bytes to this file.",
     )
     parser.add_argument("--apply", action="store_true", help="Apply an exact saved plan.")
     parser.add_argument("--request-id", help="Unique apply request ID.")
-    parser.add_argument("--plan-file", type=Path, help="Exact canonical plan bytes for apply.")
+    parser.add_argument("--plan-file", type=user_path, help="Exact canonical plan bytes for apply.")
     parser.add_argument("--plan-sha256", default=None)
-    parser.add_argument("--backup-path", type=Path)
+    parser.add_argument("--backup-path", type=user_path)
     parser.add_argument("--backup-sha256", default=None)
-    parser.add_argument("--receipt-out", type=Path)
+    parser.add_argument("--receipt-out", type=user_path)
     return parser
 
 
@@ -224,9 +224,13 @@ def _store(args: argparse.Namespace) -> Any:
 
     engine = create_engine(normalize_pg_url(args.pg_url), hide_parameters=True,
                            connect_args=pg_connect_args(args.pg_url))
-    # #808 10.4, #881: version rows own graph rows. This tool does not know them.
-    reject_version_tables(engine, args.pg_schema)
-    return PGGraphStore(engine, schema=args.pg_schema)
+    try:
+        # #808 10.4, #881: version rows own graph rows. This tool does not know them.
+        reject_version_tables(engine, args.pg_schema)
+        return PGGraphStore(engine, schema=args.pg_schema)
+    except BaseException:
+        engine.dispose()
+        raise
 
 
 def _json_value(value: Any) -> Any:
@@ -286,6 +290,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         store.close()
+        if args.backend == "pg":
+            store._engine.dispose()  # The store does not own an engine that it got (#985).
 
 
 if __name__ == "__main__":

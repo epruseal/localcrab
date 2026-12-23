@@ -1055,7 +1055,7 @@ with principal_scope(principal):
 
 ## 팩의 소유 여부와 세 시각 (#504)
 
-MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 같은 네 값을 낸다. 값은 등록부 `packs` 행에서만 읽는다. 목록을 부를 때 내용을 훑지 않는다.
+MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 같은 네 값을 낸다. 값은 등록부 `packs` 행에서만 읽는다. 목록을 부를 때 내용을 훑지 않는다. 세 목록 모두 매니페스트 파일이 없는 팩도 낸다(#1057).
 
 | 값 | 뜻 |
 |---|---|

@@ -233,11 +233,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-remote", action="store_true", help="루프백이 아닌 호스트를 허용한다")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--token-env", help="토큰이 든 환경변수 이름")
-    source.add_argument("--client-config", help="mcpServers.<이름>.headers.Authorization이 있는 JSON 파일")
+    source.add_argument("--client-config", type=os.path.expanduser, help="mcpServers.<이름>.headers.Authorization이 있는 JSON 파일")
     parser.add_argument("--server", default="localcrab", help="--client-config의 서버 이름")
     saving = parser.add_mutually_exclusive_group()
-    saving.add_argument("--save-expected", type=Path)
-    saving.add_argument("--expected", type=Path)
+    saving.add_argument("--save-expected", type=lambda v: Path(os.path.expanduser(v)))
+    saving.add_argument("--expected", type=lambda v: Path(os.path.expanduser(v)))
     args = parser.parse_args(argv)
     try:
         if not 0 < args.port < 65536:

@@ -751,6 +751,7 @@ def test_cli_status_backfill_verify_drop(tmp_path, monkeypatch):
     class _Stores:
         def __init__(self):
             self.doc = _store(tmp_path)
+            cli_mod._close_with_command(self.doc)
 
     monkeypatch.setattr(cli_mod, "_make_stores", lambda *a, **k: _Stores())
     runner = CliRunner()

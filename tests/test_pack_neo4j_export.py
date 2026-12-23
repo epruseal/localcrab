@@ -139,3 +139,34 @@ def test_requested_pack_inside_the_scope_exports_it(tmp_path) -> None:
         assert pack_ids == ["pack-mine"]
     assert out.read_text(encoding="utf-8").strip()
 
+
+def test_a_node_limit_keeps_only_the_edges_between_written_nodes(tmp_path) -> None:
+    """#1008: the store shrinks after the rows are read. The later count must not hide the cut."""
+
+    class Shrinking:
+        available = True
+
+        def export_nodes_scoped(self, _pack_ids: list[str], limit: int):
+            return [{"props": {"id": node, "space": "concept", "node_type": "Entity"}, "labels": ["Entity"]}
+                    for node in "abc"][:limit]
+
+        def export_edges_scoped(self, _pack_ids: list[str], limit: int):
+            return [{"source_props": {"id": "a"}, "source_labels": [], "target_props": {"id": to},
+                     "target_labels": [], "rel_props": {}, "relation": "RELATED_TO"} for to in "bc"][:limit]
+
+        def count_exported_nodes_scoped(self, _pack_ids: list[str]) -> int:
+            return 2
+
+        def count_exported_edges_scoped(self, _pack_ids: list[str]) -> int:
+            return 1
+
+    out = tmp_path / "x.jsonl"
+    status = export_neo4j_opencrab_ingest(Shrinking(), out, scope=frozenset({"p"}), node_limit=2)
+
+    rows = [json.loads(line)["payload"] for line in out.read_text(encoding="utf-8").splitlines()]
+    assert [row["id"] for row in rows[:2]] == ["a", "b"]
+    assert [(row["from_id"], row["to_id"]) for row in rows[2:]] == [("a", "b")]
+    assert (status["truncated"], status["nodes"], status["edges"], status["edges_without_nodes"]) == (True, 2, 1, 1)
+
+    whole = export_neo4j_opencrab_ingest(Shrinking(), out, scope=frozenset({"p"}), node_limit=3, edge_limit=2)
+    assert "truncated" not in whole and (whole["nodes"], whole["edges"]) == (3, 2)

@@ -485,8 +485,11 @@ def token_store_unavailable_reason(exc: BaseException) -> str | None:
     return None
 
 
-def revoke_token(sql: Any, token_id: str) -> None:
-    """Mark a token revoked (sets ``revoked_at``). Idempotent."""
+def revoke_token(sql: Any, token_id: str) -> bool:
+    """Mark a token revoked (sets ``revoked_at``). Returns False if no such token (#1076).
+
+    Idempotent: a token that is already revoked keeps its first ``revoked_at`` and returns True.
+    """
     from sqlalchemy import text
 
     from opencrab.execution._sql import now_expr
@@ -496,19 +499,19 @@ def revoke_token(sql: Any, token_id: str) -> None:
         from opencrab.stores.sql_store import shared_write_unit
 
         with shared_write_unit(sql) as conn:
-            conn.execute(
-                "UPDATE api_tokens SET revoked_at=datetime('now') WHERE token_id=? AND revoked_at IS NULL",
+            return conn.execute(
+                "UPDATE api_tokens SET revoked_at=COALESCE(revoked_at, datetime('now')) WHERE token_id=?",
                 (token_id,),
-            )
-        return
+            ).rowcount > 0
     with sql._engine.begin() as conn:
-        conn.execute(
+        result = conn.execute(
             text(
-                f"UPDATE api_tokens SET revoked_at = {now_expr(sql)} "
-                "WHERE token_id = :token_id AND revoked_at IS NULL"
+                f"UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, {now_expr(sql)}) "
+                "WHERE token_id = :token_id"
             ),
             {"token_id": token_id},
         )
+    return result.rowcount > 0
 
 
 def list_tokens(sql: Any, user_id: str) -> list[dict[str, Any]]:

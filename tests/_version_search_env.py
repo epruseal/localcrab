@@ -123,6 +123,10 @@ class SearchEnv(VersionEnv):
         self.sql = SQLStore(f"sqlite:///{self.path}", **kw)
         self.hybrid = HybridQuery(self.vec, self.graph, doc_store=self.docs)
 
+    def close(self) -> None:
+        assert self.hybrid.stop_bm25_worker(timeout=10)
+        super().close()
+
     def context(self) -> dict[str, Any]:
         return {"graph": self.graph, "docs": self.docs, "vector": self.vec, "sql": self.sql,
                 "hybrid": self.hybrid, "billing": self.billing}

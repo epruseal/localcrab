@@ -636,16 +636,7 @@ def _five_files(settings: Any) -> dict[str, Path]:
     return paths
 
 
-@contextlib.contextmanager
-def readable_store() -> Iterator[None]:
-    """SQLite의 오류를 거부로 바꾼다. 잠긴 파일, 깨진 파일과 옛 열 구성이 여기에 든다. 오류의 문장은 싣지 않는다."""
-    try:
-        yield
-    except sqlite3.Error as exc:
-        raise AdminError("store_unreadable", type(exc).__name__, RC_UNSUPPORTED) from exc
-
-
-@readable_store()
+@admin.readable_store()
 def audit_packs(settings: Any, pack: str | None, *, file: str | None = None, limit: int = DEFAULT_LIMIT,
                 json_values: bool = False) -> dict[str, Any]:
     """설정이 가리키는 저장소, 또는 백업 세트의 ``single.db``(``file``)를 진단한다."""

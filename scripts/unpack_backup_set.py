@@ -106,8 +106,8 @@ def _copy_one(src: Path, dest: Path, entry: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="백업 세트에서 DB 다섯 파일만 sha256 대조해 푼다.")
-    parser.add_argument("set_dir", type=Path, help="백업 세트 디렉터리(MANIFEST.json이 있다)")
-    parser.add_argument("dest_dir", type=Path, help="새로 만들 대상 디렉터리(없어야 한다)")
+    parser.add_argument("set_dir", type=lambda v: Path(os.path.expanduser(v)), help="백업 세트 디렉터리(MANIFEST.json이 있다)")
+    parser.add_argument("dest_dir", type=lambda v: Path(os.path.expanduser(v)), help="새로 만들 대상 디렉터리(없어야 한다)")
     args = parser.parse_args(argv)
     try:
         wanted, skipped = _read_manifest(args.set_dir, _db_names())

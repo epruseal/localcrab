@@ -73,6 +73,11 @@ def expand_user_path(value: str) -> str:
     return os.path.expanduser(value) if value else value
 
 
+def user_path(value: str) -> Path:
+    """명령행이 받은 경로를 ``Path``로 만든다. ``~``는 ``expand_user_path``가 펼친다(#349)."""
+    return Path(expand_user_path(value))
+
+
 # LOCAL_DATA_DIR/LOCAL_GGUF_PATH 처럼 사용자가 파일시스템 경로를 직접 입력하는
 # 필드 이름 목록. 새 path 성격 필드가 생기면 여기에 이름만 추가하면
 # _expand_path_fields validator 가 자동으로 적용된다(개별 validator 반복 없음).

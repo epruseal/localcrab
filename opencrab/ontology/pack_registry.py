@@ -60,6 +60,11 @@ class PackInfo:
     tags: list[str] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def has_manifest(self) -> bool:
+        """False for a pack that only the SQL registry has. Then the manifest fields have no value."""
+        return self.manifest_path != Path()
+
     def to_summary(self) -> dict[str, Any]:
         return {
             "pack_id": self.pack_id,

@@ -674,19 +674,19 @@ def _recover_backups(clone: Path) -> list[str]:
 def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
-    clone = Path(sys.argv[1])
+    clone = Path(os.path.expanduser(sys.argv[1]))
     _install_signal_handlers()
     for line in _recover_backups(clone):
         print(f"[복구] 지난 실행이 비정상 종료했다: {line}")
 
     if sys.argv[2] == "--all":
         targets = _all_targets(clone)
-        out_json = sys.argv[3] if len(sys.argv) > 3 else None
+        out_json = os.path.expanduser(sys.argv[3]) if len(sys.argv) > 3 else None
     else:
         if len(sys.argv) < 4:
             sys.exit(__doc__)
         targets = [(sys.argv[2], tuple(sys.argv[3].split(",")))]
-        out_json = sys.argv[4] if len(sys.argv) > 4 else None
+        out_json = os.path.expanduser(sys.argv[4]) if len(sys.argv) > 4 else None
 
     results = [sweep(clone, m, t) for m, t in targets]
 

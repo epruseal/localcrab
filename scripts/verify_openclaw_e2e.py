@@ -102,10 +102,10 @@ def write_client_config(home: Path, port: int) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--plugin-dist", required=True, help="빌드된 plugin root (build_agent_plugin.py 산출물)")
-    ap.add_argument("--opencrab-bin", required=True, help="실제 opencrab 실행 파일의 절대 경로")
-    ap.add_argument("--client-bin", required=True, help="실 클라이언트 실행 파일의 절대 경로")
-    ap.add_argument("--scratch", required=True, help="스크래치 루트. 매 실행 초기화된다")
+    ap.add_argument("--plugin-dist", type=os.path.expanduser, required=True, help="빌드된 plugin root (build_agent_plugin.py 산출물)")
+    ap.add_argument("--opencrab-bin", type=os.path.expanduser, required=True, help="실제 opencrab 실행 파일의 절대 경로")
+    ap.add_argument("--client-bin", type=os.path.expanduser, required=True, help="실 클라이언트 실행 파일의 절대 경로")
+    ap.add_argument("--scratch", type=os.path.expanduser, required=True, help="스크래치 루트. 매 실행 초기화된다")
     ap.add_argument("--no-recorder", action="store_true",
                     help="경계 기록기를 빼고 돈다. 기동 경로에 하네스 코드가 남지 않으므로 "
                          "부작용 실재가 곧 인과 증거가 된다")
