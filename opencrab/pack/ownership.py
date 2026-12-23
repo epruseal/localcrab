@@ -30,7 +30,7 @@ from __future__ import annotations
 import logging
 import re
 import secrets
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -1594,3 +1594,41 @@ def set_visibility(sql: Any, principal: Principal, pack_id: str, visibility: str
     pack = get_pack(sql, pack_id)
     assert pack is not None  # just wrote it inside this same function
     return pack
+
+
+def same_pack_source(docs: Any, source_id: str, pack_name: str) -> bool:
+    """Return whether `source_id` names this pack's authoritative source.
+
+    This mirrors `_doc_owner_pred`: a non-empty string `pack_id` is the
+    owner. Only missing/null/false/numeric-zero/empty-string scalar values
+    use the string `source` fallback. Unknown source shapes stop the caller
+    instead of permitting a node vector overwrite.
+    """
+    getter = getattr(docs, "get_source", None)
+    if not callable(getter):
+        raise RuntimeError("doc store cannot read a source for vector collision protection")
+    record = getter(source_id)
+    if record is None:
+        return False
+    if not isinstance(record, dict) or record.get("property_decode_error"):
+        raise RuntimeError("doc source is malformed for vector collision protection")
+    metadata = record.get("metadata")
+    if not isinstance(metadata, dict):
+        raise RuntimeError("doc source metadata is malformed for vector collision protection")
+    return source_owner(metadata) == pack_name
+
+
+def source_owner(metadata: Mapping[str, Any]) -> str | None:
+    """해석된 청크 원본 메타데이터의 소유 팩. 소유 팩이 없으면 `None`.
+
+    `pack_id` 가 비어 있지 않은 문자열이면 그 값이다. `pack_id` 가 없거나 `null`, `false`,
+    `""`, 숫자 0 이면 문자열 `source` 다. 그 밖의 값에는 소유 팩이 없다. 단일 모드 원본
+    가드(`_require_owner`)와 `_doc_owner_pred` 의 스칼라 판정이 쓰는 규칙이다.
+    """
+    pack_id = metadata.get("pack_id")
+    if isinstance(pack_id, str) and pack_id:
+        return pack_id
+    absent = pack_id is None or pack_id is False or pack_id == "" or (
+        isinstance(pack_id, (int, float)) and not isinstance(pack_id, bool) and pack_id == 0)
+    source = metadata.get("source")
+    return source if absent and isinstance(source, str) else None

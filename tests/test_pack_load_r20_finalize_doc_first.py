@@ -81,6 +81,13 @@ class _FileVec(_SqliteVecLike):
             f"CREATE TABLE {self._table} (node_id TEXT PRIMARY KEY, pack_id TEXT)")
         self._conn.commit()
 
+    def upsert_texts(self, texts, metadatas=None, ids=None):
+        self._conn.executemany(
+            f"INSERT OR REPLACE INTO {self._table} VALUES (?, ?)",
+            [(node_id, meta["pack_id"]) for node_id, meta in zip(ids, metadatas, strict=True)])
+        self._conn.commit()
+        return list(ids)
+
 
 def _edge(src, tgt):
     return {"id": f"{src}-{tgt}", "source_id": src, "target_id": tgt, "label": "CITES"}

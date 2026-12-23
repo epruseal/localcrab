@@ -232,6 +232,12 @@ def _vec0_layout(conn: Any, table: str) -> tuple[str, str] | None:
     return partition, auxiliary
 
 
+def vec0_auxiliary(conn: Any, table: str, name: str) -> str | None:
+    """The column of ``{table}_auxiliary`` that holds the auxiliary column ``name``, or None."""
+    names = [column[1:].split()[0] for column in _vec0_columns(conn, table) if column.startswith("+")]
+    return f"value{names.index(name):02d}" if name in names else None
+
+
 # The columns that this store and scripts/migrate_add_binary_quantization.py declare.
 _PRODUCT_COLUMNS = re.compile(
     r"node_id text primary key,pack_id text partition key,embedding float\[\d+\] distance_metric=cosine,"

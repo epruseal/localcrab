@@ -1295,7 +1295,8 @@ def add_node(
 
         def plan() -> WritePlan | None:
             return plan_nodes(
-                graph=ctx.graph, vector=ctx.vector, sql=ctx.sql, principal=auth.principal, pack_id=target_pack_id,
+                graph=ctx.graph, docs=ctx.docs, vector=ctx.vector, sql=ctx.sql, principal=auth.principal,
+                pack_id=target_pack_id,
                 nodes=[payload.model_dump(include={"space", "node_type", "node_id", "properties"})],
             )
 

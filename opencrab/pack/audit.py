@@ -31,8 +31,10 @@ from typing import Any
 from opencrab.common.provenance import Coverage
 from opencrab.grammar.manifest import NODE_TYPE_SPACE, node_space
 from opencrab.grammar.validator import validate_edge
+from opencrab.ontology.bm25 import _node_text
 from opencrab.ontology.claim_status import CLAIM, PROMOTED
 from opencrab.pack import delete_rows
+from opencrab.pack.fork_remap import ids_before_forks
 from opencrab.pack.gates.relations import RequirementCount
 from opencrab.pack.load import _json_string_present
 from opencrab.pack.ownership import anchor_node_id
@@ -70,10 +72,11 @@ CHECKS: dict[str, str] = {
     "registry_type_differs": WARN,
     "vector_owner_differs": FAIL,
     "vector_orphan": FAIL,
+    "vector_text_differs": FAIL,
     "rows_without_pack": WARN,
     "json_not_standard": FAIL,
 }
-_VECTOR_CHECKS = ("vector_owner_differs", "vector_orphan")
+_VECTOR_CHECKS = ("vector_owner_differs", "vector_orphan", "vector_text_differs")
 # 이 명령이 보지 않는 것. pass를 "모두 맞다"로 읽지 않게 결과에 싣는다.
 _NEVER_CHECKED = (
     {"name": "source_coverage", "reason": "no_manifest"},
@@ -105,6 +108,7 @@ class NodeState:
     has_vector: bool = False
     vector: Owner = None  # 파티션
     vector_meta: Owner = None  # 메타데이터의 pack_id. 파티션과 다른 벡터는 팩으로 한정한 검색에 나오지 않는다.
+    vector_text_differs: bool = False  # 벡터의 글이 그 id의 원문이나 노드의 글이 아니다(#1165).
     has_source: bool = False
     source: Owner = None
     title_anchor: bool = False  # 제목 백필이 만든 앵커. 문서와 등록부 행을 만들지 않는다.
@@ -114,9 +118,29 @@ class NodeState:
         return self.graph is None and not self.docs and self.has_source
 
 
+def text_differs(node_id: str, vector: str, source: str | None) -> bool:
+    """벡터의 글이 그 id의 원문의 글이, 원문이 없으면 노드의 글이 아닌가(#1165).
+
+    노드의 글은 id로 시작한다(``bm25._node_text``). 그래서 노드의 속성을 읽지 않고 정한다. fork가 복사한 벡터의
+    글에는 원본의 id가 있다.
+    """
+    if source is not None:
+        return vector != source
+    heads = [_node_text({"node_id": known}) for known in ids_before_forks(node_id)]
+    return not any(vector == head or vector.startswith(head + " ") for head in heads)
+
+
+def other_text(node_id: str, state: NodeState, vector: str, source: str | None) -> bool:
+    """벡터에 다른 쪽의 글이 있는가. 칸의 주인과 벡터의 소유 팩이 다르면 다른 검사가 센다."""
+    owner = state.source if state.has_source else state.graph[0] if state.graph else None
+    return owner is not None and owner == state.vector and text_differs(node_id, vector, source)
+
+
 def judge(state: NodeState) -> dict[str, set[Owner]]:
     """어긋난 검사 이름마다 그 어긋남에 걸친 소유 팩을 돌려준다. 맞으면 빈 dict다."""
     found: dict[str, set[Owner]] = defaultdict(set)
+    if state.vector_text_differs:
+        found["vector_text_differs"].add(state.vector)
     if state.graph is None:
         owners = {owner for owner, _, _ in state.docs}
         if state.docs:
@@ -264,12 +288,14 @@ class _Vectors:
     번호다. 지운 행의 번호도 남을 수 있으므로 행 표의 ``chunk_id``가 같은 것만 읽는다.
     """
 
-    def __init__(self, conn: sqlite3.Connection, table: str, partition: str, metadata: str) -> None:
+    def __init__(self, conn: sqlite3.Connection, table: str, partition: str, metadata: str,
+                 document: str | None) -> None:
         self.conn = conn
         quoted = table.replace('"', '""')
         self.chunks, self.rowids = f'"{quoted}_chunks"', f'"{quoted}_rowids"'
         self.auxiliary, self.meta_owner = f'"{quoted}_auxiliary"', SQLITE.json_get_safe(f"a.{metadata}", "pack_id")
         self.partition = partition
+        self.has_text, self.text = document is not None, f"a.{document}" if document else "NULL"
         self.owners = {chunk: _owner(owner) for chunk, owner in conn.execute(
             f"SELECT chunk_id, {partition} FROM {self.chunks}")}
 
@@ -286,12 +312,12 @@ class _Vectors:
                         (json.dumps(batch), chunk)):
                     yield node_id, pack
 
-    def lookup(self, ids: str) -> Iterator[tuple[str, Owner, Owner]]:
-        """id마다 파티션의 소유 팩과 메타데이터의 소유 팩."""
-        for node_id, chunk, raw in self.conn.execute(
-                f"SELECT r.id, r.chunk_id, {self.meta_owner} FROM {self.rowids} r "
+    def lookup(self, ids: str) -> Iterator[tuple[str, Owner, Owner, str]]:
+        """id마다 파티션의 소유 팩, 메타데이터의 소유 팩과 벡터의 글."""
+        for node_id, chunk, raw, text in self.conn.execute(
+                f"SELECT r.id, r.chunk_id, {self.meta_owner}, {self.text} FROM {self.rowids} r "
                 f"LEFT JOIN {self.auxiliary} a ON a.rowid = r.rowid WHERE {_in('r.id')}", (ids,)):
-            yield node_id, self.owners.get(chunk), _owner(raw)
+            yield node_id, self.owners.get(chunk), _owner(raw), text or ""
 
 
 def _spaces(conn: sqlite3.Connection, table: str) -> str:
@@ -376,12 +402,16 @@ class _Store:
                 f"SELECT node_id, node_type, space FROM ontology_nodes WHERE {_in('node_id')} AND {_in('space')}",
                 (wanted, self.registry_spaces)):
             out[node_id].registry.append((node_type, space))
-        for source_id, tag, raw in self.sources.lookup(self._source_tag, wanted):
+        texts = {}
+        for source_id, tag, text, raw in self.sources.lookup(f"{self._source_tag}, text", wanted):
             out[source_id].has_source, out[source_id].source = True, self._source_owner(raw, tag)
+            texts[source_id] = text
         if self.vectors is not None:
-            for node_id, owner, meta_owner in self.vectors.lookup(wanted):
+            for node_id, owner, meta_owner, text in self.vectors.lookup(wanted):
                 state = out[node_id]
                 state.has_vector, state.vector, state.vector_meta = True, owner, meta_owner
+                if self.vectors.has_text:
+                    state.vector_text_differs = other_text(node_id, state, text, texts.get(node_id))
         bare = [node_id for node_id, state in out.items() if state.graph is not None and not state.docs]
         if bare:
             for (node_id,) in self.nodes.conn.execute(
@@ -612,6 +642,8 @@ def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT,
         raise AdminError("pack_not_found", "no registered pack and no stored row has this pack_id", RC_UNSUPPORTED)
     audit.packs(registered)
     skipped = [] if store.vectors is not None else [{"name": "vectors", "reason": vectors_reason or "unavailable"}]
+    if store.vectors is not None and not store.vectors.has_text:
+        skipped.append({"name": "vector_text_differs", "reason": "no_document_column"})
     unowned = None
     if pack is None:
         unowned = audit.rows_without_pack()
@@ -639,7 +671,7 @@ def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT,
 
 
 def _vectors(conn: sqlite3.Connection, table: str | None) -> tuple[_Vectors | None, str | None]:
-    from opencrab.stores.sqlite_vec_store import SqliteVecStore
+    from opencrab.stores.sqlite_vec_store import SqliteVecStore, vec0_auxiliary
 
     # SQLite의 표 이름은 대소문자를 가리지 않는다. 벡터 저장소도 그런 설정으로 열린다.
     table = next((name for name in admin.vec_tables(conn) if table is not None and name.lower() == table.lower()),
@@ -649,7 +681,7 @@ def _vectors(conn: sqlite3.Connection, table: str | None) -> tuple[_Vectors | No
     layout = SqliteVecStore._ann_layout(types.SimpleNamespace(_table=table), conn)  # type: ignore[arg-type]
     if layout is None:
         return None, "vector_layout_unknown"
-    return _Vectors(conn, table, *layout), None
+    return _Vectors(conn, table, *layout, vec0_auxiliary(conn, table, "document")), None
 
 
 @contextlib.contextmanager

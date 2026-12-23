@@ -373,7 +373,7 @@ def _content_texts(
             props = dict(item.get("properties") or {})
             apply_pack_tag(props, pack_id)
             node = {**item, "properties": props}
-            made, digest = planned_node(graph, principal, pack_id, node)
+            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"])
         except (ValueError, TypeError, NodeIdentityConflict):
             continue
         if _node_probe_conflict(ctx, node["space"], node["node_type"], node["node_id"], pack_id):
@@ -401,7 +401,7 @@ def _content_texts(
             "properties": slot_props if slot == source_id else {**slot_props, "source_id": source_id},
         }
         try:
-            made, digest = planned_node(graph, principal, pack_id, node)
+            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"])
         except NodeIdentityConflict:
             return None
         return made if planned.get(slot, digest) == digest else None  # 같은 요청의 노드가 먼저 이 id를 쓴다.
@@ -416,7 +416,8 @@ def _content_texts(
             return
         if made is not None:
             embeddings.expect("text", slot)
-            yield [made]
+            if made:
+                yield [made]
             return
         if len(slots) == 1:  # 원문 id가 충돌했다. 쓰기와 같은 함수로 다음 자리를 정한다.
             view = {**ctx, "graph": seen}
@@ -694,7 +695,11 @@ def _ingest_into_pack(
     )
     from opencrab.grammar.validator import validate_edge, validate_node
     from opencrab.mcp.tools import _get_context
-    from opencrab.ontology.builder import store_write_failures, store_write_succeeded
+    from opencrab.ontology.builder import (
+        VECTOR_OF_SOURCE,
+        store_write_failures,
+        store_write_succeeded,
+    )
     from opencrab.ontology.claim_status import ClaimStatusError
 
     ctx = _get_context()
@@ -1047,6 +1052,11 @@ def _ingest_into_pack(
                     )
                     refused = refused or _refused(evidence_result)
                     text_ingested = _text_landed(evidence_stores or {})
+                    if (evidence_stores or {}).get("vector") == VECTOR_OF_SOURCE:
+                        warnings.append(
+                            f"{source_id}: a source with this id is already stored, so semantic search finds the "
+                            "text of that source. If your text is different, send it with another source_id"
+                        )
                     failures = store_write_failures(evidence_stores or {})
                     if failures:
                         node_errors.append(
@@ -2181,7 +2191,8 @@ def _creation_plan(
     from opencrab.pack.prepared_write import WritePlan, anchor_texts, read_generation
 
     embeddings.expect("pack", pack_id)
-    anchor = anchor_texts(ctx["graph"], principal, pack_id, anchor_properties(pack_id, title, description))
+    anchor = anchor_texts(
+        ctx["graph"], principal, pack_id, anchor_properties(pack_id, title, description), docs=ctx["docs"])
     groups = chain(anchor, _content_texts(ctx, principal, pack_id, **content))
     if not resumed:
         return WritePlan(ctx["vector"], groups)
