@@ -903,7 +903,8 @@ def _range_result(docs: Any, scope: list[str], loc: dict[str, Any], offset: Any,
         offset, length = 0, sys.maxsize
     got = source_range_from_record(record, locator, scope, int(offset), int(length))
     if "error" in got:
-        return got
+        # digest에는 오류 이름만 넣는다. 안내 글(#1148)을 넣으면 같은 자료의 digest가 판마다 달라진다.
+        return {"error": got["error"]}
     text = got.pop("text")
     got["text_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return got

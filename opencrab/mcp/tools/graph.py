@@ -19,6 +19,7 @@ from collections.abc import Callable
 from typing import Any
 
 from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
+from opencrab.grammar.manifest import SPACES
 from opencrab.pack.write_gate import public_properties
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
@@ -492,13 +493,11 @@ def _checked_limit(limit: Any) -> int:
     return limit
 
 
-def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, Any]:
-    """Response fields of a list call that gave pack_family, and of no other call (#779)."""
+def _pack_choice_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, Any]:
+    """The pack_family that a list call gave (#779), and the warnings of its pack choice (#1148)."""
     from opencrab.services.pack_selection import mcp_warning_text
 
-    if pack_family is None:
-        return {}
-    fields: dict[str, Any] = {"pack_family_filter": pack_family}
+    fields: dict[str, Any] = {} if pack_family is None else {"pack_family_filter": pack_family}
     if warnings:
         fields["warnings"] = [mcp_warning_text(w) for w in warnings]
     return fields
@@ -515,7 +514,7 @@ def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, An
         "inputSchema": {
             "type": "object",
             "properties": {
-                "space": {"type": "string", "description": "Optional MetaOntology space filter (e.g. evidence, concept)."},
+                "space": {"type": "string", "enum": list(SPACES), "description": "Optional MetaOntology space filter."},
                 "pack_id": {"type": "string", "description": "Optional pack_id filter."},
                 "pack_family": {
                     "type": ["string", "null"],
@@ -598,10 +597,7 @@ def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, An
             "Maximum number of `nodes` rows returned (default 100). Does NOT cap "
             "`total`, which is the full match count regardless of `limit`, whether "
             "or not pack_id is given. 0 or negative values are not an error -- they "
-            "return an empty `nodes` page (issue #120). This server does not "
-            "validate `limit` against this schema before calling the handler, so a "
-            "negative value is never rejected outright; it is simply defined to "
-            "mean 'no rows'."
+            "return an empty `nodes` page (issue #120)."
         ),
     },
     order=5,
@@ -755,7 +751,7 @@ def ontology_list_nodes(
         "total": total,
         "space_filter": space,
         "pack_id_filter": pack_id,
-        **_family_fields(pack_family, warnings),
+        **_pack_choice_fields(pack_family, warnings),
     }
     if decode_errors:
         response["property_decode_error_count"] = decode_errors
@@ -838,7 +834,7 @@ def ontology_list_edges(
 
     scope = _current_read_scope(ctx)
     effective, _, warnings = narrow_to_named(scope, [pack_id] if pack_id else None, pack_family)
-    family = _family_fields(pack_family, warnings)
+    choice = _pack_choice_fields(pack_family, warnings)
 
     # #147: no hasattr() guard around export_edges_scoped, deliberately. The
     # old guard around export_edges was harmless because its fallback was a
@@ -855,7 +851,7 @@ def ontology_list_edges(
             for e in edges
         ]
         response: dict[str, Any] = {
-            "edges": edges, "total": len(edges), "pack_id_filter": pack_id, **family,
+            "edges": edges, "total": len(edges), "pack_id_filter": pack_id, **choice,
         }
         if len(rows) > limit > 0:
             response["truncated"] = True
@@ -873,5 +869,5 @@ def ontology_list_edges(
             "edges": [], "total": 0,
             "error": safe_tool_error("ontology_list_edges", exc),
             "pack_id_filter": pack_id,
-            **family,
+            **choice,
         }

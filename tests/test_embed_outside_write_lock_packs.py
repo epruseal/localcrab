@@ -11,6 +11,7 @@ import logging
 import pytest
 
 from opencrab.auth import create_user, principal_scope
+from opencrab.mcp.tools import ToolArgumentError
 from opencrab.pack import ownership
 from opencrab.pack.lifecycle import repair_missing_anchors
 from opencrab.pack.ownership import begin_pack_creation, create_pack, get_pack
@@ -133,9 +134,15 @@ def test_a_refused_creation_does_not_embed(dep, request_change):
     assert dep.embedder.calls == []
 
 
-@pytest.mark.parametrize("change", [{"pack_id": ""}, {"pack_id": "bad id"}, {"nodes": ["bad"]}])
+@pytest.mark.parametrize("change", [{"pack_id": ""}, {"pack_id": "bad id"}])
 def test_a_refused_pack_create_does_not_embed(dep, change):
     assert "error" in dep.mcp("pack_create", **{**CREATE, **change})
+    assert dep.embedder.calls == []
+
+
+def test_an_item_that_is_not_an_object_does_not_embed(dep):
+    with pytest.raises(ToolArgumentError, match="'nodes' item 1 must be object"):
+        dep.mcp("pack_create", **{**CREATE, "nodes": [*NODES[:1], "bad"]})
     assert dep.embedder.calls == []
 
 

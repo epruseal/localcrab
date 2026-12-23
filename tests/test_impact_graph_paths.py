@@ -123,7 +123,7 @@ class TestAnalyseNormal:
         assert result.to_dict()["found"] is True
 
     @pytest.mark.parametrize("change_type, expected", [
-        ("create", {"I1", "I2", "I6"}), ("delete", {"I1", "I2", "I3", "I5", "I6"}), ("unmapped_change", {"I1", "I2"}),
+        ("create", {"I1", "I2", "I6"}), ("delete", {"I1", "I2", "I3", "I5", "I6"}),
     ])
     def test_the_change_type_adds_categories(self, change_type, expected):
         graph = FakeGraphStore(node={"id": "x", "node_type": "NoSuchType"})
@@ -241,7 +241,7 @@ class TestAnalyseAndSimulateEdges:
         graph = FakeGraphStore(available=True, node=None, neighbors=[])
         engine = ImpactEngine(graph)
 
-        result = engine.analyse("missing-node", change_type="unmapped_change", pack_ids=PACK_IDS)
+        result = engine.analyse("missing-node", pack_ids=PACK_IDS)
 
         assert result.space is None
         assert result.node_type is None

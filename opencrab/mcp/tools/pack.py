@@ -1255,7 +1255,8 @@ _QUERY_DEFAULT_LIMIT = 10
         "created_at, ingested_at (last write that put content in) and updated_at (last change of any "
         "kind). null means the time is not known. Without `query` this is the full list; with `query` the "
         "packs are filtered and ranked by deterministic keyword relevance (pack_id, title, "
-        "description, source label, keywords/tags/category)."
+        "description, source label, keywords/tags/category). `total` is the number of returned "
+        "packs; `truncated` is true when more packs match."
     ),
     argument_details={
         "min_nodes": "Only return packs with at least this many nodes, when node counts are known (default 0 -- see node_count_known in the response).",
@@ -1367,7 +1368,7 @@ def content_pack_list(
         agg = graph_agg.get(pid)
         if node_count_known:
             node_count = agg["node_count"] if agg else 0
-            if node_count < min_nodes:
+            if node_count < (min_nodes or 0):
                 continue
         else:
             node_count = None
@@ -2590,7 +2591,7 @@ def _plan_ingest(
     argument_details={
         "create_if_missing": (
             "Create the pack when it does not exist, then ingest in the same call. "
-            "Only the boolean true enables this; any other value keeps the default behaviour. "
+            "Only the boolean true enables this. "
             "pack_id must be a string. The server uses exactly pack_id and never negotiates another id. "
             "A new pack is private, and the response has created=true. "
             "If you already own a ready pack with that id, the server ingests into it and returns "
@@ -2620,8 +2621,7 @@ def _plan_ingest(
         ),
         "create_title": (
             "Title of a new pack. The server uses it only when create_if_missing is exactly "
-            "the boolean true and the pack does not exist. Defaults to pack_id; a value that "
-            "is not a string is ignored. "
+            "the boolean true and the pack does not exist. Defaults to pack_id. "
             "The new pack gets exactly the requested pack_id, never another id, and is private. "
             "If you already own a ready pack with that id, the server does not create a pack, "
             "ingests into it, and does not change its title. "
