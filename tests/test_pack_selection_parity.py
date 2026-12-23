@@ -132,9 +132,15 @@ def test_outer_blanks_do_not_split_the_two_paths(world):
     """질의와 제목의 바깥 공백은 점수를 바꾸지 않는다."""
     _pack(world, "p-a", title="cedar ")
     _pack(world, "p-b", title="cedar")
-    for query in ("cedar", " cedar ", "cedar\ud800"):
+    for query in ("cedar", " cedar "):
         assert [(p, s) for p, s, _m in _listed(world, query)] == [("p-a", 55.0), ("p-b", 55.0)]
         assert [(p, s) for p, s, _m in _auto_top(world, query)] == [("p-a", 55.0)]
+
+
+def test_lone_surrogate_in_the_query_does_not_split_the_two_paths(world):
+    _pack(world, "p-a", title="cedar?")
+    assert [(p, s) for p, s, _m in _listed(world, "cedar\ud800")] == [("p-a", 55.0)]
+    assert [(p, s) for p, s, _m in _auto_top(world, "cedar\ud800")] == [("p-a", 55.0)]
 
 
 def test_full_order_is_the_same_for_several_candidates(world):

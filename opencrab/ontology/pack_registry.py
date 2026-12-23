@@ -282,9 +282,9 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     Callers that only want the ranking (not auto_pack's 10.0 threshold) apply
     their own cutoff to the returned score.
     """
-    # Both callers get the same text here. Outer blanks and lone surrogates of
-    # the raw question must not change a score (#91).
-    question = (question or "").encode("utf-8", "replace").decode("utf-8").strip()
+    # content_pack_list cleans lone surrogates before this call and auto-pack
+    # does not. Clean them here, so both paths score the same text (#91).
+    question = (question or "").encode("utf-8", "replace").decode("utf-8")
     q_lower = question.lower()
     if not q_lower:
         return 0.0, []
