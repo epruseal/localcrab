@@ -824,14 +824,13 @@ PostgreSQL은 `VACUUM`이 지나간 페이지만 색인만으로 읽는다. 엣�
 | `graph.db`나 `doc_store.db`가 있는데 `opencrab.db`가 없다 | 백업에서 되살린다. 원래 등록부가 없던 옛 설치이면 `opencrab init`을 실행한다. `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`은 이 폴더에 사용자를 만들지 않는다 |
 | 벡터 표의 이름이나 차원이 `VECTOR_COLLECTION`, `EMBED_DIM`과 다르다 | 설정을 DB에 맞춘다. 다른 컬렉션을 새로 만들려면 `VECTOR_DB_FILE`로 다른 파일을 고른다. 옛 `chroma/`가 남아 있으면 [6절](#6-chroma에서-sqlite-vec로)의 거부가 먼저다 |
 | `LOCAL_DATA_DIR`에 심볼릭 링크와 그 뒤의 `..`가 있어 두 폴더로 읽힌다(#702). 살펴볼 권한이 없는 폴더 뒤에 `..`가 있는 값도 같다 | 전에는 `opencrab.db`, `billing.db`, `write.lock`, `delete-pack-journals/`가 `..`를 글자로 접은 폴더에, 나머지가 링크를 푼 폴더에 생겼다. 서비스를 멈추고 두 폴더를 각각 `LOCAL_DATA_DIR`에 절대 경로로 적어 백업한다. DB는 곁파일(`-wal`, `-journal`)까지, `delete-pack-journals/`는 통째로 한 폴더에 모으고 그 절대 경로를 `LOCAL_DATA_DIR`에 적는다. 양쪽에 같은 이름의 파일이 있으면 어느 것이 쓰던 것인지 확인하기 전에는 덮어쓰지 않는다 |
-| 링크를 푼 폴더의 이름에 `?`가 있다 | 폴더의 이름을 바꾼다. SQL 저장소가 `?` 뒤를 경로로 읽지 않아 다른 자리에 파일을 만든다 |
 | 폴더를 살펴볼 수 없다(#700) | 문장 끝의 괄호가 이유다. 권한이면 프로세스의 사용자가 그 폴더를 읽고 상위 폴더를 지날 수 있게 한다. 순환하는 링크이면 링크를 고친다 |
 
-- 앞의 셋과 뒤의 셋은 시작할 때 본다. 저장소를 여는 `opencrab` 명령과 `crabharness promotion-apply`도 같은 검사를 먼저 하되, 첫째 상태(사용자가 없음)는 사용자가 필요한 명령만 거부한다. 저장소를 하나씩 여는 스크립트는 `opencrab.db`의 기록만 근거로 둘째 상태를 본다. 벡터 표는 벡터 저장소를 처음 열 때 나온다. REST는 시작할 때, MCP 서버는 저장소가 필요한 첫 도구 호출에서 벡터 저장소를 연다. 벡터 표 검사는 `STORAGE_MODE=pg`에 `VECTOR_BACKEND=sqlite-vec`를 쓰는 구성에도 적용된다.
+- 앞의 셋과 뒤의 둘은 시작할 때 본다. 저장소를 여는 `opencrab` 명령과 `crabharness promotion-apply`도 같은 검사를 먼저 하되, 첫째 상태(사용자가 없음)는 사용자가 필요한 명령만 거부한다. 저장소를 하나씩 여는 스크립트는 `opencrab.db`의 기록만 근거로 둘째 상태를 본다. 벡터 표는 벡터 저장소를 처음 열 때 나온다. REST는 시작할 때, MCP 서버는 저장소가 필요한 첫 도구 호출에서 벡터 저장소를 연다. 벡터 표 검사는 `STORAGE_MODE=pg`에 `VECTOR_BACKEND=sqlite-vec`를 쓰는 구성에도 적용된다.
 - `opencrab status`는 둘째와 셋째 상태에서 이유를 보이고 1로 끝난다. 전에는 빈 파일을 만들고 `OK`로 보였다.
 - 한계: `vectors.db`가 없는 것은 거부하지 않는다. 벡터를 쓰지 않는 적재 경로가 있어 유실과 구별되지 않는다. 파일은 있는데 비어 있는 것도 거부하지 않는다. `packs backfill-pack-id`, `packs source-fts-orphans`, `packs document-indexes`, `packs incoming-edge-index`는 파일 하나만 읽으므로 다른 파일이 없어져도 계획을 낸다. `--apply`도 없는 DB 파일을 만들지 않는다. `packs backfill-pack-id --apply`는 등록부가 있으면 팩의 기록 시각도 적는다.
 - 새 폴더에서 `packs bm25-index`처럼 등록부를 열지 않는 명령을 먼저 실행하면 `opencrab init`을 안내하고 끝난다. 전에는 `doc_store.db`만 만들어 다음 시작이 셋째 상태로 거부됐다.
-- `LOCAL_DATA_DIR`은 설정을 읽을 때 링크를 푼 절대 경로로 고정된다. 상대 경로는 그때의 작업 폴더를 기준으로 한다.
+- `LOCAL_DATA_DIR`은 설정을 읽을 때 절대 경로로 고정된다. 상대 경로는 그때의 작업 폴더를 기준으로 한다. 링크의 이름은 그대로 남는다. 백업의 `--data-dir`과 `scripts/import_obsidian_vault.py`의 `--local-data-dir`도 같은 규칙으로 고정하고, 두 폴더로 읽히는 값을 거부한다.
 - 롤백: 옛 코드로 돌아가면 검사가 없어진다. 되돌릴 데이터 변경은 없다.
 
 재현 명령: `pytest tests/test_issue973_first_start.py tests/test_issue973_every_command.py -q`.

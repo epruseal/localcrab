@@ -31,7 +31,7 @@
 - `OPENCRAB_BM25_MAX_NODE_CHARS`(기본 65536): 노드마다 `_node_text`의 앞 이 글자 수만 토큰화한다. 노드를 제외하지 않는다. `0` 이하이면 자르지 않는다.
 - `OPENCRAB_BM25_CHAR_BUDGET`(기본 200_000_000): 아래 예산 알고리즘의 `budget`이다. `0` 이하이면 `None`이다.
 
-**색인.** `BM25Index.build`는 `max_text_chars`를 받는다. 값이 있으면 노드마다 `_node_text(노드)`로 만든 평문의 앞 `max_text_chars`자만 토큰화한다. 인덱스가 보관하는 노드(`_docs`)는 원본 객체 그대로다. 검색 결과의 `text`와 `properties`도 이전과 같다. 점수의 문서 길이와 평균 길이는 토큰화한 앞부분으로 계산한다. 서버는 `max_text_chars`로 `MAX_NODE_CHARS`를 넘긴다. CLI `packs reindex-bm25`는 넘기지 않으므로 자르지 않는다.
+**색인.** `BM25Index.build`는 `max_text_chars`를 받는다. 값이 있으면 노드마다 `_node_text(노드)`로 만든 평문의 앞 `max_text_chars`자만 토큰화한다. 인덱스가 보관하는 노드(`_docs`)는 원본 객체 그대로다. 검색 결과의 `text`와 `properties`도 이전과 같다. 점수의 문서 길이와 평균 길이는 토큰화한 앞부분으로 계산한다. 서버는 `max_text_chars`로 `MAX_NODE_CHARS`를 넘긴다. CLI `packs reindex-bm25`는 넘기지 않아 자르지 않았다. 이 명령은 #973에서 지웠다.
 
 **recall 영향.** 평문이 `MAX_NODE_CHARS`보다 긴 노드에서 그 길이 뒤에 나오는 단어는 BM25로 찾을 수 없다. 앞부분의 단어는 계속 찾는다. 노드는 인덱스에서 빠지지 않으므로 `covered_pack_ids`와 커버리지 경고는 이전과 같다. 벡터 경로와 그래프 경로는 바뀌지 않는다. `_node_text`는 `_TEXT_FIELDS` 밖 값을 1200자로 이미 줄이므로 이 상한에 걸리는 노드는 `text` 같은 긴 지정 필드를 가진 노드와, 일반 속성 여러 개(값마다 1200자, 목록은 50개까지 모은다)의 평문이 합쳐져 긴 노드다. 라이브 doc 스토어에서 이 노드가 몇 건인지는 읽기 전용 통계로 센다(PR 본문에 측정 시점과 함께 기록한다).
 
@@ -86,7 +86,7 @@ SQL 경로는 같은 선택을 `SUM(plen) OVER (ORDER BY updated_at DESC, space,
 
 ## 호출자와 형제 경로
 
-- `BM25Index.build`의 호출자: `_make_state`(서버), `packs reindex-bm25` CLI. 둘 다 어휘 공유를 받는다. CLI는 `list_nodes(limit=200000)` 결과를 그대로 넘기며 크기 상한과 예산을 받지 않는다. 일회성 프로세스이고 서버 상주 메모리와 무관하다. 후속 후보로 남긴다.
+- `BM25Index.build`의 호출자: `_make_state`(서버), `packs reindex-bm25` CLI(#973에서 지웠다). 둘 다 어휘 공유를 받는다. CLI는 `list_nodes(limit=200000)` 결과를 그대로 넘기며 크기 상한과 예산을 받지 않는다. 일회성 프로세스이고 서버 상주 메모리와 무관하다. 후속 후보로 남긴다.
 - `list_nodes`는 그대로 둔다. 다른 호출자의 계약이 변하지 않는다.
 - `_bm25_probe_fingerprint`의 legacy 경로는 건수 상한만 받는 전체 목록을 읽는다. 이 변경은 그 경로를 건드리지 않는다. 상주 서버가 쓰는 SQL 계열 스토어에는 네이티브 지문이 있어 이 경로를 타지 않는다. 후속 후보로 남긴다.
 - 쓰기 핸들러의 `invalidate_bm25_cache()` 호출은 그대로다.

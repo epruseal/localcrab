@@ -9,6 +9,7 @@ import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
@@ -18,8 +19,10 @@ from opencrab.config import Settings, get_settings
 from opencrab.stores import factory
 from opencrab.stores._data_folder import MissingStoreFileError
 from opencrab.stores._single_file import UnreadableFolderError
+from opencrab.stores.backup import BackupError, backup_data_dir, backup_single_root
 from opencrab.stores.local_graph_store import LocalGraphStore
 from opencrab.stores.sql_store import SQLStore
+from scripts.import_obsidian_vault import import_vault
 from tests.test_issue973_first_start import (
     _CLI,
     _SERVERS,
@@ -168,15 +171,28 @@ def test_a_link_that_cannot_be_read_does_not_choose_a_folder(tmp_path, before) -
     assert list((tmp_path / "a/data").iterdir()) == list((tmp_path / "b/data").iterdir()) == []
 
 
-@pytest.mark.parametrize("args", [("status",), ("user", "list"), ("packs", "bm25-index", "status")])
-def test_a_link_to_a_folder_with_a_question_mark_is_refused(tmp_path, args) -> None:
-    """SQLite URL은 ``?``에서 끊긴다. 링크를 풀면 링크 이름에 없던 ``?``가 나타난다."""
+def test_a_link_to_a_folder_with_a_question_mark_still_works(tmp_path) -> None:
+    """SQLite URL은 ``?``에서 끊긴다. 링크를 풀면 링크 이름에 없던 ``?``가 나타나 다른 파일이 열린다."""
     (tmp_path / "data?old").mkdir()
     (tmp_path / "link").symlink_to(tmp_path / "data?old")
-    code, text = _command(tmp_path / "home", tmp_path / "link", *args)
-    assert code == 1 and "has a '?'" in text and "Traceback" not in text, text[-3000:]
+    for args in (("init",), ("status",), ("packs", "list")):
+        code, text = _command(tmp_path / "home", tmp_path / "link", *args)
+        assert code == 0, text[-3000:]
     assert sorted(p.name for p in tmp_path.iterdir()) == ["data?old", "home", "link"]
-    assert list((tmp_path / "data?old").iterdir()) == []
+    assert {"opencrab.db", "graph.db", "doc_store.db", "write.lock"} <= set(_files(tmp_path / "data?old"))
+
+
+def test_a_folder_argument_with_two_meanings_is_refused(tmp_path) -> None:
+    """백업과 가져오기는 폴더를 인자로도 받는다. 전에는 읽는 폴더와 잠그는 폴더가 갈렸다."""
+    value, real, folded = _two_meanings(tmp_path)
+    five, single = _settings(real), SimpleNamespace(single_sqlite_file=str(real / "single.db"))
+    with pytest.raises(BackupError, match="can mean two folders"):
+        backup_data_dir(value, tmp_path, settings=five)
+    with pytest.raises(BackupError, match="can mean two folders"):
+        backup_single_root(value, tmp_path, settings=single)
+    with pytest.raises(ValueError, match="can mean two folders"):
+        import_vault(tmp_path, Path(value))
+    assert list(real.iterdir()) == list(folded.iterdir()) == []
 
 
 @pytest.mark.parametrize("form", ["link", "relative", "absent_parent"])
@@ -187,7 +203,7 @@ def test_every_store_and_the_lock_use_one_folder(tmp_path, monkeypatch, form) ->
     monkeypatch.chdir(tmp_path)
     value = {"link": f"{tmp_path}/link", "relative": "data", "absent_parent": f"{tmp_path}/absent/../data"}[form]
     cfg = Settings(_env_file=None, LOCAL_DATA_DIR=value)
-    assert cfg.local_data_dir == str(data)
+    assert cfg.local_data_dir == str(tmp_path / ("link" if form == "link" else "data"))
     for make in (factory.make_graph_store, factory.make_doc_store, factory.make_vector_store, factory.make_sql_store):
         make(cfg).close()
     with closing(factory.make_billing_sql_store(cfg, None)) as billing:
