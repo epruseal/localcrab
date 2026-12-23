@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import fcntl
+import io
 import sqlite3
 from pathlib import Path
 from unittest import mock
@@ -123,6 +124,28 @@ class Deployment:
     def mcp(self, name: str, **arguments):
         with mock.patch.object(tools, "_get_context", lambda: self.context), principal_scope(self.principal):
             return tools.dispatch_tool(name, arguments)
+
+    def seed(self, monkeypatch) -> tuple[int, str]:
+        """예시 자료 스크립트를 이 저장소로 실행하고 종료 코드와 화면 글을 준다."""
+        from rich.console import Console
+
+        from opencrab import auth
+        from opencrab.config import get_settings
+        from opencrab.stores import factory
+        from scripts import seed_ontology
+
+        out = io.StringIO()
+        get_settings.cache_clear()
+        with monkeypatch.context() as patch:
+            for name, store in (("graph", self.graph), ("vector", self.vec), ("doc", self.docs), ("sql", self.sql)):
+                patch.setattr(factory, f"make_{name}_store", lambda cfg, store=store: store)
+                patch.setattr(store, "close", lambda: None)
+            patch.setattr(auth, "require_local_principal", lambda: self.principal)
+            patch.setattr("opencrab.ontology.query.HybridQuery", self.make_hybrid)
+            patch.setattr(seed_ontology, "console", Console(file=out, width=200, no_color=True))
+            code = seed_ontology.seed(PACK)
+        get_settings.cache_clear()
+        return code, out.getvalue()
 
     def recreate_pack(self, pack_id: str = PACK, *, owner: str = "same") -> None:
         """다른 연결이 팩 행을 지우고 다시 만든 상태다. ``owner``가 ``other``이면 소유자도 달라진다."""

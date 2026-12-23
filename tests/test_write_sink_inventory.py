@@ -133,7 +133,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("scripts/probe_time_migration.py", "write"): (
         "#811 probe; writes one synthetic node into its own new probe schema, dropped at exit"
     ),
-    ("scripts/seed_ontology.py", "seed"): "operator seeding tool, binds a principal",
     ("scripts/import_obsidian_vault.py", "_import_vault_unlocked"): (
         "operator import tool, binds a principal"
     ),

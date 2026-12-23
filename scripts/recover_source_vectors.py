@@ -3,6 +3,11 @@
 
 The tool defaults to dry-run. It reads only IDs in an approved JSONL file.
 Use --apply with --backup-to only after the prevention fix is deployed.
+
+In the single SQLite layout the tool reads and writes only that file. It commits
+one source at a time, together with the check that reads the new vector back. A
+source that failed keeps its old vector, and the same --apply command tries it again.
+The directory of --backup-to must exist outside the data directory there.
 """
 from __future__ import annotations
 
@@ -24,7 +29,10 @@ from opencrab.locking import write_lock
 from opencrab.pack.prepared_write import WritePlan, prepared_write
 from opencrab.pack.write_gate import authorize
 from opencrab.stores._graph_common import decode_properties
+from opencrab.stores._single_file import PackWriteRejectedError
 from opencrab.stores._vector_base import sanitize_metadata, slot_owner
+from opencrab.stores.sql_store import shared_write_unit
+from opencrab.versions.owned import check_vector_write
 
 MANIFEST_VERSION = 1
 
@@ -44,8 +52,8 @@ class SourceRow:
 class SourceReader:
     """Read one current source row through a fresh SQLite mode=ro connection."""
 
-    def __init__(self, data_dir: Path) -> None:
-        self._path = (data_dir / "doc_store.db").resolve(strict=False)
+    def __init__(self, database: Path) -> None:
+        self._path = database.resolve(strict=False)
 
     def get_source(self, source_id: str) -> SourceRow | None:
         uri = self._path.as_uri() + "?mode=ro"
@@ -126,6 +134,12 @@ def checked_vector(vector: Any, ident: str, pack_id: str) -> tuple[dict[str, Any
         raise RecoveryError("approved vector is absent or malformed")
     if slot_owner(row["metadata"]) != pack_id:
         raise RecoveryError("approved vector owner does not match source")
+    shared = getattr(vector, "shared_file", None)
+    if shared is not None:
+        try:
+            check_vector_write(shared.connection(), [ident])
+        except ValueError as exc:
+            raise RecoveryError("approved source belongs to a version record") from exc
     return row, _vector_digest(row)
 
 
@@ -189,12 +203,16 @@ def plan(
         raise RecoveryError("run directory already exists")
     ids, raw_digest, semantic_digest = read_approved(approved)
     targets = []
+    shared = getattr(sql, "shared_file", None)
+    incarnations: dict[str, str] = {}
     with principal_scope(principal):
         for ident in ids:
             _event(event, "source_read")
             source, pack_id, source_digest = checked_source(reader, ident)
             _event(event, "authorized")
             authorize(sql, principal, pack_id)
+            if shared is not None:
+                incarnations.setdefault(pack_id, shared.pack_incarnation(pack_id))
             _event(event, "vector_read")
             _row, vector_digest = checked_vector(vector, ident, pack_id)
             targets.append({
@@ -215,6 +233,8 @@ def plan(
         "targets": targets,
         "backup": None,
     }
+    if shared is not None:
+        manifest["pack_incarnations"] = incarnations
     write_manifest(run_dir / "manifest.json", manifest)
     return manifest
 
@@ -275,6 +295,24 @@ def planned_texts(
             yield [source.text]
 
 
+@contextlib.contextmanager
+def _row_unit(sql: Any, pack_id: str, manifest: dict[str, Any]) -> Iterator[None]:
+    """One transaction for the vector of one source in the single SQLite layout.
+
+    That layout accepts a pack row only after the unit checks the pack generation
+    and the delete reservation. The generation is the one of the dry-run, so an
+    approval does not apply to a pack that was made again. An error in the block
+    rolls the row back.
+    """
+    shared = getattr(sql, "shared_file", None)
+    if shared is None:
+        yield
+        return
+    with shared_write_unit(sql):
+        shared.validate_pack_writes({pack_id: manifest["pack_incarnations"][pack_id]})
+        yield
+
+
 def apply(
     approved: Path,
     run_dir: Path,
@@ -333,12 +371,15 @@ def apply(
                 continue
             if source_digest != target["source_digest"] or vector_digest != target["vector_digest"]:
                 raise RecoveryError("approved source or vector changed after dry-run")
-            target["state"] = "written"
-            write_manifest(manifest_path, manifest)
+            if getattr(sql, "shared_file", None) is None:
+                # A failed check cannot undo this write, so a new run must not write again.
+                target["state"] = "written"
+                write_manifest(manifest_path, manifest)
             metadata = sanitize_metadata(source.metadata)
             _event(event, "upsert")
-            vector.upsert_texts(texts=[source.text], ids=[target["id"]], metadatas=[metadata])
-            verify_current_target(vector, target["id"], source, pack_id)
+            with _row_unit(sql, pack_id, manifest):
+                vector.upsert_texts(texts=[source.text], ids=[target["id"]], metadatas=[metadata])
+                verify_current_target(vector, target["id"], source, pack_id)
             target["state"] = "verified"
             write_manifest(manifest_path, manifest)
     return manifest
@@ -365,8 +406,15 @@ def _main(argv: list[str] | None = None) -> int:
     if not _supported_settings(settings):
         print("refused: local sqlite-vec recovery is required", file=sys.stderr)
         return 1
+    single = getattr(settings, "single_sqlite_file", "")
+    if single and args.apply:
+        destination = args.backup_to.resolve()
+        if not destination.is_dir() or destination.is_relative_to(Path(settings.local_data_dir).resolve()):
+            print("refused: --backup-to must be an existing directory outside the data directory", file=sys.stderr)
+            return 1
     principal = require_local_principal()
-    reader = SourceReader(Path(settings.local_data_dir))
+    # An old doc_store.db can stay in a single root. Its text must not replace a current vector.
+    reader = SourceReader(Path(settings.local_data_dir) / (single or "doc_store.db"))
     sql = make_sql_store(settings)
     vector = make_vector_store(settings)
     try:
@@ -384,7 +432,8 @@ def _main(argv: list[str] | None = None) -> int:
                 check=False, capture_output=True, text=True,
             )
             if completed.returncode != 0:
-                raise RecoveryError("online backup command failed")
+                reason = (completed.stderr.strip().splitlines() or ["no message"])[-1]
+                raise RecoveryError(f"online backup command failed: {reason}")
             try:
                 payload = json.loads(completed.stdout)
                 set_dir = Path(payload["set_dir"])
@@ -399,7 +448,7 @@ def _main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps({"verified": sum(t["state"] == "verified" for t in manifest["targets"])}))
         return 0
-    except RecoveryError as exc:
+    except (RecoveryError, PackWriteRejectedError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
     finally:

@@ -200,22 +200,10 @@ def test_the_first_mcp_write_builds_the_context_and_embeds_outside_the_lock(five
         get_settings.cache_clear()
 
 
-@pytest.mark.parametrize("dep", ["five", MODES[2]], indirect=True)  # 단일 파일에서는 이 원문 쓰기가 실패한다(별도 이슈).
 def test_the_seed_script_embeds_its_texts_outside_the_lock(dep, monkeypatch):
-    from opencrab import auth
-    from opencrab.config import get_settings
-    from opencrab.stores import factory
     from scripts import seed_ontology
 
-    get_settings.cache_clear()
-    with monkeypatch.context() as patch:
-        for name, store in (("graph", dep.graph), ("vector", dep.vec), ("doc", dep.docs), ("sql", dep.sql)):
-            patch.setattr(factory, f"make_{name}_store", lambda cfg, store=store: store)
-            patch.setattr(store, "close", lambda: None)
-        patch.setattr(auth, "require_local_principal", lambda: dep.principal)
-        patch.setattr("opencrab.ontology.query.HybridQuery", dep.make_hybrid)
-        seed_ontology.seed(PACK)
-    get_settings.cache_clear()
+    dep.seed(monkeypatch)
     dep.embedder.assert_outside(len(seed_ontology.INGEST_TEXTS))
     assert dep.vec.get_by_id(seed_ontology.INGEST_TEXTS[0][1]) is not None
 
