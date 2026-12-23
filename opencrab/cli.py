@@ -1724,7 +1724,7 @@ def packs_list() -> None:
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
     from opencrab.ontology.pack_registry import load_pack_registry
-    from opencrab.pack.ownership import list_packs_for, pack_origin_fields
+    from opencrab.pack.ownership import list_packs_for, origin_fields
     from opencrab.pack.read_scope import assert_registry_covers_graph
 
     # #147: auto_pack candidate selection (pack_selection.resolve_packs)
@@ -1755,7 +1755,7 @@ def packs_list() -> None:
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")
         raise SystemExit(1) from exc
-    rows = {row["pack_id"]: pack_origin_fields(row, principal.user_id) for row in list_packs_for(sql, principal)}
+    rows = {row["pack_id"]: origin_fields(row, principal.user_id) for row in list_packs_for(sql, principal)}
     registry = [p for p in load_pack_registry(cfg.local_data_dir) if p.pack_id in rows]
     if not registry:
         console.print(f"[yellow]No packs under {cfg.local_data_dir}/packs/[/yellow]")

@@ -1400,11 +1400,11 @@ def list_packs(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
-    from opencrab.pack.ownership import list_packs_for, pack_origin_fields
+    from opencrab.pack.ownership import list_packs_for, origin_fields
 
     rows = list_packs_for(ctx.sql, auth.principal)
     packs = sorted(
-        ({**_pack_view(row, auth.user_id), **pack_origin_fields(row, auth.user_id)} for row in rows),
+        ({**_pack_view(row, auth.user_id), **origin_fields(row, auth.user_id)} for row in rows),
         key=lambda p: p["pack_id"],
     )
     _meter_call(ctx, auth, "/api/packs")

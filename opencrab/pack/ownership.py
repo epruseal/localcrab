@@ -174,7 +174,7 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
     }
 
 
-def pack_origin_fields(row: dict[str, Any], user_id: str) -> dict[str, Any]:
+def origin_fields(row: dict[str, Any], user_id: str) -> dict[str, Any]:
     """Return the owner flag and the three times that every pack list shows (#504).
 
     ``ingested_at`` is the last write that put content in. ``updated_at`` is the last change of

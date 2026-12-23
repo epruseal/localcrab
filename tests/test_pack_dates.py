@@ -27,7 +27,7 @@ from opencrab.pack.ownership import (
     get_pack,
     list_packs_for,
     mark_pack_partial,
-    pack_origin_fields,
+    origin_fields,
     record_pack_write,
     set_visibility,
 )
@@ -1193,11 +1193,11 @@ def test_origin_fields_name_no_owner(env):
     age(env.sql, ingested_at=None)
     row = next(r for r in list_packs_for(env.sql, Principal(user_id=stranger, is_local=False, disabled=False))
                if r["pack_id"] == PACK)
-    shown = pack_origin_fields(row, stranger)
+    shown = origin_fields(row, stranger)
     assert shown == {"is_owner": False, "created_at": OLD, "ingested_at": None, "updated_at": OLD}
     assert env.user_id not in json.dumps(shown)
     env.node("n1")
-    mine = pack_origin_fields(get_pack(env.sql, PACK), env.user_id)
+    mine = origin_fields(get_pack(env.sql, PACK), env.user_id)
     assert mine["is_owner"] and all(ISO.fullmatch(mine[k]) for k in ("created_at", "ingested_at", "updated_at"))
 
 
@@ -1215,7 +1215,7 @@ def test_three_lists_give_the_same_values(tmp_path, monkeypatch):
         monkeypatch.setenv("STORAGE_MODE", "local")
         config.get_settings.cache_clear()
         e.node("n1")
-        want = pack_origin_fields(get_pack(e.sql, PACK), e.user_id)
+        want = origin_fields(get_pack(e.sql, PACK), e.user_id)
         monkeypatch.setattr(tools, "_get_context", lambda: {"neo4j": e.graph, "sql": e.sql})
         with principal_scope(e.principal):
             listed = tools.dispatch_tool("content_pack_list", {})
@@ -1235,7 +1235,7 @@ def test_three_lists_give_the_same_values(tmp_path, monkeypatch):
         stage = e.d / "packs" / PACK / "stage"
         stage.mkdir(parents=True)
         (stage / "manifest.json").write_text(json.dumps({"pack_id": PACK, "title": PACK, "version": "1"}))
-        want = pack_origin_fields(get_pack(e.sql, PACK), e.user_id)
+        want = origin_fields(get_pack(e.sql, PACK), e.user_id)
         out = CliRunner().invoke(main, ["packs", "list"])
         assert out.exit_code == 0, out.output
         line = (f"{PACK}: is_owner=true created_at={want['created_at']} ingested_at={want['ingested_at']} "

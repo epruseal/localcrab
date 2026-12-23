@@ -1034,7 +1034,7 @@ def content_pack_list(
       quantity would be arbitrary) -- every readable pack is returned.
 
     Each pack also has ``is_owner``, ``created_at``, ``ingested_at`` and
-    ``updated_at`` (#504, see ``ownership.pack_origin_fields``). They come from
+    ``updated_at`` (#504, see ``ownership.origin_fields``). They come from
     the registry row, so the list does not read the content for them.
 
     Parameters
@@ -1058,7 +1058,7 @@ def content_pack_list(
     """
     from opencrab.auth import current_principal
     from opencrab.mcp.tools import _clean_str, _get_context
-    from opencrab.pack.ownership import list_packs_for, pack_origin_fields
+    from opencrab.pack.ownership import list_packs_for, origin_fields
 
     ctx = _get_context()
     graph = ctx["neo4j"]
@@ -1103,7 +1103,7 @@ def content_pack_list(
             "pack_id": pid,
             "node_count": node_count,
             "title": display_title or pid,
-            **pack_origin_fields(row, principal.user_id),
+            **origin_fields(row, principal.user_id),
         })
 
     # Whitespace-only query == no query (an empty filter must not return an
