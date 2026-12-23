@@ -700,14 +700,44 @@ def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any) -> dict[str
     return {"dry_run": True, "epoch": planner.epoch, "items": items}
 
 
+def start_incarnation(pack_id: str, *, graph: Any, docs: Any, vec: Any, sql: Any) -> str | int:
+    """묶음 여럿을 쓰는 호출이 시작할 때의 팩 세대(#1001). 모든 ``record_versions``에 그대로 넘긴다.
+
+    팩이 없거나 저장소가 판본 쓰기를 받지 않으면 빈 문자열이다. 어느 세대와도 같지 않으므로 그 뒤에 생긴
+    팩에도 쓰지 않는다. 거부의 이유는 첫 ``record_versions``가 지금의 순서대로 알린다. 인가도 거기서 한다.
+    """
+    from opencrab.pack.ownership import PackNotFoundError
+    from opencrab.versions import pg_delete
+
+    try:
+        if pg_delete.applies(graph):
+            from opencrab.versions import pg_write
+
+            with pg_write.transaction(pg_write.stores_for_call(graph, docs, vec, sql), preview=True) as db:
+                return pg_write.incarnation(db, pack_id)
+        return _shared_file(graph, docs, vec, sql).pack_incarnation(pack_id) or ""
+    except (VersionWriteError, PackNotFoundError, RuntimeError):  # 단일 SQLite는 없는 팩에 RuntimeError를 낸다.
+        return ""
+
+
+def require_incarnation(found: str | int, expected: str | int | None) -> None:
+    """``expected``가 있으면 읽은 세대가 그 값이어야 한다(#1001)."""
+    if expected is not None and found != expected:
+        from opencrab.stores._single_file import PackWriteRejectedError
+
+        raise PackWriteRejectedError("the pack was made again after the call started")
+
+
 def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any,
                     channel: str, hybrid: Any = None, loader_build: Any = None,
-                    migration: Any = None) -> dict[str, Any]:
+                    migration: Any = None, expected_incarnation: str | int | None = None) -> dict[str, Any]:
     """판본 묶음 하나를 쓴다. 거부는 ``VersionWriteError``다(#808 계약 14절).
 
     ``loader_build``는 by-pack 적재기(채널 ``loader``)만 넘긴다(#848). 검증된 빌드 식별
     (``loader_build.LoaderBuild``)이다. 쓰기 트랜잭션 안에서 팩의 빌드 기록과 대조하고 이 빌드로 둔다.
     모든 항목이 ``unchanged``이어도 기록 갱신은 확정한다. ``dry_run``은 대조만 한다.
+    ``expected_incarnation``은 묶음 여럿을 쓰는 호출이 넘기는 ``start_incarnation``의 값이다. 지금 팩의 세대가
+    다르면 ``PackWriteRejectedError``다.
     """
     if channel not in CHANNELS:
         raise ValueError(f"unsupported channel: {channel!r}")
@@ -725,7 +755,8 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
         from opencrab.versions import pg_write
 
         return pg_write.record(batch, graph=graph, docs=docs, vec=vec, sql=sql, principal=principal,
-                               channel=channel, hybrid=hybrid, loader_build=loader_build)
+                               channel=channel, hybrid=hybrid, loader_build=loader_build,
+                               expected_incarnation=expected_incarnation)
     shared = _shared_file(graph, docs, vec, sql)
     from opencrab.pack.write_gate import authorize
 
@@ -742,6 +773,7 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
         incarnation = shared.pack_incarnation(parsed.pack_id, snapshot=snapshot)
         if incarnation is None:
             raise _unavailable("the single SQLite store has no pack incarnation")
+        require_incarnation(incarnation, expected_incarnation)
         if loader_build is not None:
             loader_builds.check(snapshot, parsed.pack_id, loader_build)
         if parsed.dry_run:

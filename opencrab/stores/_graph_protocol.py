@@ -406,9 +406,19 @@ class GraphStoreExtended(Protocol):
         ``sample_title`` prefers the pack_create anchor node's title, then any
         node's ``source_package_title``, else ``""``. ``sample_description`` is
         the anchor node's ``description`` only (no node-level fallback exists),
-        else ``""`` — it is projected inside this same aggregation so
-        pack-relevance scoring (``content_pack_list(query=...)``) needs no
-        per-pack follow-up lookup.
+        else ``""``. Pack relevance scoring does not read these fields. It
+        reads ``pack_anchor_texts`` (#91).
+        """
+        ...
+
+    def pack_anchor_texts(self, pack_ids: list[str]) -> dict[str, tuple[str, str]]:
+        """``{pack_id: (title, description)}`` from the ``dataset:<pack_id>``
+        anchor nodes of ``pack_ids``.
+
+        An anchor that is not a row of the pack is not read. A pack without an
+        anchor is absent. A missing text is ``""``. The lookup uses the
+        ``node_id`` key, so each auto-pack query can call it. The legacy schema
+        has no such key, and the lookup can scan the table there.
         """
         ...
 

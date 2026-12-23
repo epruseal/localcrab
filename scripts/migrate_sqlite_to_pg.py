@@ -889,6 +889,19 @@ def main() -> int:
             print(f"! version guard could not run: {mt.safe_error_text(exc)}")
             return 1
 
+        # #947: 서비스가 쓰는 데이터베이스는 그 데이터 디렉터리에 묶여 있다. 이 스크립트는 write.lock을 잡지 않으므로
+        # 다른 디렉터리에 묶인 대상에는 쓰지 않는다. 묶이지 않은 새 대상은 묶지 않고 채운다.
+        from opencrab.stores import _pg_data_dir
+
+        try:
+            bound_to = _pg_data_dir.binding(engine, data_dir, args.pg_schema)["bound_to"]
+        except Exception as exc:
+            print(f"! data directory guard could not run: {mt.safe_error_text(exc)}")
+            return 1
+        if bound_to == "other":
+            print(f"! {_pg_data_dir.DataDirMismatchError()}")
+            return 2
+
     if engine is not None and "sql" in only and not args.allow_target_only_auth:
         try:
             check_target_only_auth(engine, sql_db)

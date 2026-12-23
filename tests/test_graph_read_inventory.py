@@ -111,6 +111,9 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
         "direct", "the one-id query of get_node_by_id_scoped; the get_node version read runs it in its snapshot",
     ),
     ("opencrab/stores/_sql_graph_base.py", "get_node_by_id"): ("direct", "one node_id, unscoped"),
+    ("opencrab/stores/_sql_graph_base.py", "pack_anchor_texts"): (
+        "direct", "dataset: anchors of the named packs, never a revision id (#91)",
+    ),
     ("opencrab/stores/_sql_graph_base.py", "get_nodes_by_id"): (
         "direct", "every row of one node_id (legacy homonym diagnosis)",
     ),
