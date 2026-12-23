@@ -99,10 +99,7 @@ def test_the_index_side_does_not_change():
 
 @pytest.mark.parametrize("text", ["건축 설계의 변경 이유", "ZX90R manual page 3", "제23조의2 2026년 개정", "혈자리를 찾는다", ""])
 def test_queries_without_a_joined_word_do_not_change(text):
-    terms, forms = query_terms(text)
-    assert [t for t in terms if t not in forms] == tokenize(text)
-    # #1063: 조사 없이 적은 이름에도 붙은 꼴을 더한다.
-    assert all(form.joined and form.name in terms for form in forms.values())
+    assert query_terms(text) == (tokenize(text), {})
     assert [w.token for w in phrases(text)] == re.findall(r"\w+", text)
 
 
@@ -375,7 +372,7 @@ def test_a_name_gets_one_share():
                              for k, t in texts.items()])
     scores = {h["node_id"]: h["score"] for h in index.search("Docker에서", limit=5, pack_ids=["p"])}
     bare = {h["node_id"]: h["score"] for h in index.search("Docker", limit=5, pack_ids=["p"])}
-    assert set(scores) == set(bare) == {"alone", "joined", "all"}
+    assert set(scores) == {"alone", "joined", "all"} and set(bare) == {"alone", "all"}
     assert scores["alone"] == bare["alone"]
     assert name_slots(query_terms("Docker에서")[1])["docker"][0] == "docker"
 

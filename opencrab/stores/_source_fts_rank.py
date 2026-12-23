@@ -19,6 +19,7 @@ transaction: every statement of one search must see one snapshot.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import sqlite3
@@ -36,6 +37,8 @@ from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS
 from opencrab.versions.judge import RESERVED_REVISION_PREFIX as REVISION_PREFIX
+
+logger = logging.getLogger(__name__)
 
 # FTS5 bm25() constants (sqlite fts5_aux.c, fts5Bm25Function).
 K1 = 1.2
@@ -57,7 +60,6 @@ COMMON_ROWS = 300
 COMMON_SHARE = 0.01
 # The words of the index. It is a TEMP table of the read connection of the store (``open_word_list``).
 WORD_LIST = "source_fts_words"
-LAST_CHAR = "\U0010ffff"
 # FTS5 keeps such a word as it is. It splits a word at "_" and takes the accent off "é".
 _PLAIN_RE = re.compile(r"[a-z0-9가-힣]+")
 
@@ -287,8 +289,18 @@ class _Bound:
 
 
 def open_word_list(conn: sqlite3.Connection) -> None:
-    """Make the word list on a connection that only the searches use. It reads the index at each query."""
-    conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS temp.{WORD_LIST} USING fts5vocab(main, '{FTS}', 'instance')")
+    """Make the word list on a connection that only the searches use. It reads the index at each query.
+
+    A connection can refuse a new table (``PRAGMA query_only``). The searches then look for each form alone.
+    """
+    try:
+        conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS temp.{WORD_LIST} USING fts5vocab(main, '{FTS}', 'instance')")
+    except sqlite3.Error as exc:
+        logger.warning("no word list for the source search, so a question with particles is slower: %s", exc)
+
+
+def has_word_list(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM temp.sqlite_master WHERE name = ?", (WORD_LIST,)).fetchone() is not None
 
 
 def phrases(query: str) -> list[Word]:
@@ -559,8 +571,7 @@ class _Forms:
         self._found: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._limit = max(COMMON_ROWS, math.ceil(COMMON_SHARE * len(in_scope.rowids)))
         # Only the read connection of the store has the word list. Without it every form is looked up.
-        self._listed = conn.execute(
-            "SELECT 1 FROM temp.sqlite_master WHERE name = ?", (WORD_LIST,)).fetchone() is not None
+        self._listed = has_word_list(conn)
 
     def _execute(self, sql: str, params: Any) -> sqlite3.Cursor:
         cursor = self._conn.cursor()
@@ -584,14 +595,13 @@ class _Forms:
         self._found[form] = (where, counts)
         return self._found[form]
 
-    def _listed_rows(self, stem: str, forms: list[str], have: np.ndarray, limit: int) -> list[np.ndarray] | None:
-        """The rows in scope of each occurrence of ``forms`` in the word list. Each form starts with ``stem``.
+    def _listed_rows(self, forms: list[str], have: np.ndarray, limit: int) -> list[np.ndarray] | None:
+        """The rows in scope of each occurrence of ``forms`` in the word list.
 
         ``None`` when these rows and ``have`` are ``limit`` different rows or more. The read stops there.
         """
         cursor = self._execute(
-            f"SELECT doc FROM temp.{WORD_LIST} WHERE term >= ? AND term < ? AND +term IN ({','.join('?' * len(forms))})",
-            (stem, stem + LAST_CHAR, *forms))
+            f"SELECT doc FROM temp.{WORD_LIST} WHERE term IN ({','.join('?' * len(forms))})", forms)
         found: list[np.ndarray] = []
         most = len(have)
         size = limit - most + 1
@@ -609,7 +619,7 @@ class _Forms:
         finally:
             cursor.close()  # An open statement would hold the snapshot.
 
-    def _searched_rows(self, _stem: str, forms: list[str], have: np.ndarray, limit: int) -> list[np.ndarray] | None:
+    def _searched_rows(self, forms: list[str], have: np.ndarray, limit: int) -> list[np.ndarray] | None:
         """``_listed_rows`` with one search per form."""
         found = [np.repeat(where, counts.astype(np.int64)) for where, counts in map(self.rows, forms)]
         return None if len(np.unique(np.concatenate([have, *found]))) >= limit else found
@@ -639,9 +649,9 @@ class _Forms:
         for i, stem in enumerate(stems):
             shorter = {form for other in stems[i + 1:] for form in word_forms(other)}
             own = [form for form in word_forms(stem) if form not in shorter]  # ``token`` is in ``shorter``.
-            if not shorter or (own and read(stem, own, none, 1) is None):
+            if not shorter or (own and read(own, none, 1) is None):
                 break
-        others = read(stem, [form for form in word_forms(stem) if form not in written], where, self._limit)
+        others = read([form for form in word_forms(stem) if form not in written], where, self._limit)
         if others is None:
             return where, counts, max(self._limit, len(where))
         if not others:

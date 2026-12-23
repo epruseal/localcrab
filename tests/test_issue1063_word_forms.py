@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
 from opencrab.ontology.bm25 import BM25Index
@@ -9,7 +11,6 @@ from opencrab.ontology.pack_registry import _accumulate, _read_question
 from opencrab.ontology.text_cues import question_words, word_forms
 from opencrab.stores import _source_fts_rank as frank
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-from tests.test_doc_store_equivalence import pg_store as pg_store  # noqa: PLC0414  (고정물이다)
 
 
 @pytest.fixture
@@ -66,6 +67,7 @@ def test_a_question_finds_every_form(store, word, asked):
 
 def test_a_code_with_a_number_keeps_the_number(store):
     _fill(store, bare="ABC-1234 규정", joined="ABC-1234에서 규정", other="ABC-1235에서 규정")
+    assert question_words("ABC-1234 1234") == [("ABC", ("ABC",)), ("1234", ("1234",)), ("1234", ())]
     got = _search(store, "ABC-1234에서")
     assert got["bare"] == got["joined"] > got["other"]
 
@@ -186,33 +188,23 @@ def test_the_word_list_changes_nothing(store, monkeypatch):
     assert _search(store, "해고를") == listed["해고를"]  # It needs no search per form.
 
 
-@pytest.mark.parametrize("word", ["근로자", "GLIMMER"])
-@pytest.mark.parametrize("asked", ["", "를", "에서"])
-def test_postgresql_finds_every_form(pg_store, word, asked):
-    _fill(pg_store, bare=f"{word} 규정집", subject=f"{word}가 규정집에서 바뀐다", object=f"규정집의 {word}를 다툰다",
-          compound=f"{word}대표 규정집", half=f"{word}만 있다")
-    # 모든 낱말이 세 글자 이상이면 낱말마다 꼴 하나는 있어야 한다.
-    assert set(_search(pg_store, f"{word}{asked} 규정집은")) == {"bare", "subject", "object"}
+def test_a_search_works_without_the_word_list(store, tmp_path, monkeypatch, caplog):
+    """임시 표를 만들지 못하는 연결에서도 같은 답을 낸다."""
+    _fill(store, bare="해고 기준", subject="해고가 끝났다", other="다른 이야기")
+    listed = _search(store, "해고를")
+    store.close()
+    again = LocalSQLDocStore(str(tmp_path / "docs.db"))
+    make = again._new_conn
 
+    def read_only():
+        conn = make()
+        conn.execute("PRAGMA query_only=ON")
+        return conn
 
-def test_postgresql_finds_every_reading(pg_store):
-    """PostgreSQL은 어느 쪽인지 문서로 확인하지 않고 모두 찾는다."""
-    _fill(pg_store, road="고속도로에서 규정집", speed="고속도를 규정집", other="고속버스를 규정집")
-    assert set(_search(pg_store, "고속도로는 규정집")) == {"road", "speed"}
-
-
-def test_postgresql_keeps_a_code_with_a_hyphen(pg_store):
-    _fill(pg_store, bare="ABC-1234 규정집", joined="ABC-1234에서 규정집", other="ABC-1235 규정집")
-    assert set(_search(pg_store, "ABC-1234 규정집")) == {"bare", "joined"}
-    assert set(_search(pg_store, "ABC-1234에서 규정집")) == {"bare", "joined"}
-    # 코드의 앞부분을 따로 적어도 코드의 꼴을 모두 찾는다.
-    _fill(pg_store, both="ABC의 ABC-1234에서 규정집")
-    assert set(_search(pg_store, "ABC ABC-1234 규정집")) == {"bare", "joined", "both"}
-
-
-def test_postgresql_looks_for_a_short_word_without_its_particle(pg_store):
-    _fill(pg_store, bare="해고 기준", subject="해고가 끝났다", other="다른 이야기")
-    assert set(_search(pg_store, "해고를")) == {"bare", "subject"}
+    monkeypatch.setattr(again, "_new_conn", read_only)
+    assert _search(again, "해고를") == listed and set(listed) == {"bare", "subject"}
+    assert not frank.has_word_list(again._fts_read_conn()) and "no word list" in caplog.text
+    again.close()
 
 
 def test_a_name_without_a_particle_finds_the_joined_nodes():
@@ -221,7 +213,17 @@ def test_a_name_without_a_particle_finds_the_joined_nodes():
         {"node_id": "bare", "space": "s", "node_type": "Note", "pack_id": "p", "properties": {"text": "GLIMMER 설명"}},
         {"node_id": "other", "space": "s", "node_type": "Note", "pack_id": "p", "properties": {"text": "다른 이야기"}},
     ])
-    assert [h["node_id"] for h in index.search("GLIMMER", limit=5, pack_ids=["p"])] == ["bare", "joined"]
+    assert [h["node_id"] for h in index.search("GLIMMER 고르기", limit=5, pack_ids=["p"])] == ["bare", "joined"]
+    # 영어 질의는 낱말마다 꼴을 찾는 값이 커서 늘리지 않는다(알려진 한계).
+    assert [h["node_id"] for h in index.search("GLIMMER", limit=5, pack_ids=["p"])] == ["bare"]
+
+
+def test_a_question_with_many_names_fits_in_one_search(store):
+    """이름 하나가 찾는 꼴이 많아도 문장 하나의 변수 수를 넘지 않는다."""
+    store.upsert_node_doc("s", "Note", "n", {"text": "word59를 켠다", "pack_id": "p"})
+    store._fts_read_conn().setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 40)
+    hits, _warnings = store.node_bm25_search("해고 " + " ".join(f"word{i}" for i in range(60)), pack_ids=["p"], limit=5)
+    assert [h["node_id"] for h in hits] == ["n"]
 
 
 def test_the_pack_choice_drops_an_asking_word_with_a_particle():

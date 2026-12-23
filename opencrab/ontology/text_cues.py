@@ -130,27 +130,14 @@ def _stems(token: str) -> tuple[str, ...]:
     return (token, *sorted((s for s in shorter if re.search(r"\w[가-힣]$", s)), key=len, reverse=True))
 
 
-def _unit_words(unit: str) -> list[Word]:
-    words = [Word(token, (name,) if name else _stems(token)) for token, name in words_and_names(unit)]
-    last = words[-1]
-    if len(words) > 1 and last.token.isdecimal() and re.search(r"[A-Za-z]", unit):
-        words[-1] = Word(last.token, (last.token,))  # The number is a part of a code, so what follows is no unit.
-    return words
-
-
 def question_words(text: str) -> list[Word]:
     """Return each ``\\w+`` token of a QUERY with its readings, in query order (#1063)."""
-    return [word for unit in _UNIT_RE.findall(text) for word in _unit_words(unit)]
-
-
-def question_units(text: str) -> list[tuple[str, list[str]]]:
-    """Return each word or whole code ("ABC-1234에서") of a QUERY with the forms of all its readings (#1063)."""
-    out = []
+    out: list[Word] = []
     for unit in _UNIT_RE.findall(text):
-        last = _unit_words(unit)[-1]
-        before = unit[:len(unit) - len(last.token)]
-        forms = dict.fromkeys((last.token, *(form for stem in last.stems for form in word_forms(stem))))
-        out.append((unit, [before + form for form in forms]))
+        out += [Word(token, (name,) if name else _stems(token)) for token, name in words_and_names(unit)]
+        number = out[-1].token
+        if number != unit and number.isdecimal() and re.search(r"[A-Za-z]", unit):
+            out[-1] = Word(number, (number,))  # The number is a part of a code, so what follows is no unit.
     return out
 
 
@@ -182,6 +169,10 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     or three characters is a fragment itself and needs only the joined form
     that the question has.
 
+    A name without a particle gets the joined forms too, when the question has
+    Hangul (#1063). An English question keeps the ``tokenize`` output. Else each
+    of its words would cost a search for each particle.
+
     Hangul that is not a particle can be a part of the name ("LG전자"). Such a
     token keeps the ``tokenize`` output, and its ASCII words are added.
 
@@ -191,13 +182,14 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     text = text.lower()
     tokens: list[str] = []
     forms: dict[str, Form] = {}
+    korean = HANGUL_RE.search(text)
     for token, name in words_and_names(text):
         if name is None:
             tokens += tokenize(token)
             if HANGUL_RE.search(token):
                 tokens += _ASCII_PART_RE.findall(token)
-            elif len(token) > 3 and _ASCII_PART_RE.fullmatch(token):
-                # #1063: documents can hold the name only with a particle ("JSON을").
+            elif korean and len(token) > 3 and _ASCII_PART_RE.fullmatch(token):
+                # Documents can hold the name only with a particle ("JSON을").
                 forms.update((token + particle, Form(token, JOINED_WEIGHT, True)) for particle in _COMMON_PARTICLES)
             continue
         tokens.append(name)
