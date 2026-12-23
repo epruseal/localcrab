@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 from opencrab.auth import Principal, create_user, principal_scope
 from opencrab.common.graph_identity import NodeIdentityConflict
+from opencrab.mcp.tools import ToolArgumentError
 from opencrab.ontology import claim_status as rules
 from opencrab.pack.gates.relations import count_rows
 from opencrab.pack.ownership import create_pack, get_pack, set_visibility
@@ -207,10 +208,14 @@ def test_what_is_not_a_claim_of_the_caller_is_refused(dep):
         assert ask("hidden-c") == ask("absent") == ("no claim with this node_id", code(404))
         assert ask("shown-c") == ("PACK_NOT_WRITABLE: not the pack owner", code(403))
         assert ask("doc") == ("only a node of the type Claim has this status", code(422))
-        if entry != "cli":  # 명령은 이름을 인자에서 거른다.
+        if entry == "rest":  # 도구와 명령은 이름을 인자에서 거른다.
             assert ask("mine", "done") == ("status must be one of candidate, validated, promoted, rejected", code(422))
     assert dep.graph.get_node("Claim", "mine").get("status") is None
-    assert dep.mcp("ontology_set_claim_status", node_id="mine", status=["validated"])["error"]
+    for status in ("done", ["validated"]):
+        with pytest.raises(ToolArgumentError, match="'status' must be"):
+            dep.mcp("ontology_set_claim_status", node_id="mine", status=status)
+        with principal_scope(dep.principal), pytest.raises(rules.ClaimStatusError, match="status must be one of"):
+            dep.builder.set_claim_status("mine", status)
     assert dep.embedder.calls == []  # 거부할 요청은 임베딩하지 않는다.
 
 

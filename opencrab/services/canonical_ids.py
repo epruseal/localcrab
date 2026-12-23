@@ -21,12 +21,25 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from opencrab.services.result_caps import ROW_DOCUMENT_ID
+
 logger = logging.getLogger(__name__)
 
-# Node property keys that carry a document identity, in precedence order.
-# Deliberately NOT including "source" (a file path on TextUnit nodes): turning
-# a path into a document id is inference, not resolution.
-_DOCUMENT_ID_KEYS = ("document_id", "source_id")
+
+def _document_id(resolver: _Resolver, props: dict[str, Any], item: dict[str, Any]) -> str | None:
+    """The first declared document id that an exact lookup finds (#1150).
+
+    The node and the source row of the result declare ``document_id``. An older node has
+    it as ``source_id``, which can also hold a key that is no node. "source" (a file path
+    on TextUnit nodes) is not a candidate: turning a path into a document id is inference,
+    not resolution.
+    """
+    metadata = item.get("metadata")
+    shown = metadata.get("document_id") if isinstance(metadata, dict) else None
+    for candidate in (props.get("document_id"), shown, item.get(ROW_DOCUMENT_ID), props.get("source_id")):
+        if isinstance(candidate, str) and candidate and resolver.props(candidate) is not None:
+            return candidate
+    return None
 
 
 def _node_ref(props: dict[str, Any], node_id: str) -> dict[str, Any]:
@@ -97,9 +110,7 @@ def _canonical_for(resolver: _Resolver, item: dict[str, Any]) -> dict[str, Any]:
 
     canonical: dict[str, Any] = {"resolved": True, **_node_ref(props, node_id)}
 
-    document_id = next(
-        (props[key] for key in _DOCUMENT_ID_KEYS if props.get(key)), None
-    )
+    document_id = _document_id(resolver, props, item)
     canonical["document_id"] = document_id
     unresolved = [] if document_id else ["document_id"]
     if canonical["pack_id"] is None:

@@ -129,6 +129,17 @@ _CHANGE_TYPE_IMPACTS: dict[str, list[str]] = {
     "relationship_remove": ["I2", "I3", "I5"],
     "bulk_import": ["I1", "I2", "I3", "I6", "I7"],
 }
+CHANGE_TYPES = tuple(_CHANGE_TYPE_IMPACTS)
+
+# A lever moves in one of these directions. They are also the relations from a lever to an outcome.
+LEVER_DIRECTIONS = ("raises", "lowers", "stabilizes", "optimizes")
+
+
+def check_change_type(change_type: str) -> str:
+    """Return ``change_type``, or raise ``ValueError`` with the known values (#1148)."""
+    if change_type not in _CHANGE_TYPE_IMPACTS:
+        raise ValueError(f"Invalid change_type '{change_type}'. Valid change types: {', '.join(CHANGE_TYPES)}.")
+    return change_type
 
 
 class ImpactEngine:
@@ -165,7 +176,7 @@ class ImpactEngine:
         node_id:
             The ID of the node being changed.
         change_type:
-            Nature of the change (create, update, delete, permission_change, etc.).
+            Nature of the change, one of ``CHANGE_TYPES``. Another value raises ``ValueError``.
         depth:
             Graph traversal depth for finding affected neighbours.
         pack_ids:
@@ -196,7 +207,7 @@ class ImpactEngine:
         """
         result = ImpactResult(
             node_id=node_id,
-            change_type=change_type,
+            change_type=check_change_type(change_type),
             space=None,
             node_type=None,
         )
@@ -218,7 +229,7 @@ class ImpactEngine:
         triggered_ids.update(space_impacts)
 
         # Additional from change type
-        change_impacts = _CHANGE_TYPE_IMPACTS.get(change_type, ["I1", "I2"])
+        change_impacts = _CHANGE_TYPE_IMPACTS[change_type]
         triggered_ids.update(change_impacts)
 
         # Always trigger I1 (data) for any change
@@ -300,9 +311,9 @@ class ImpactEngine:
         lever_id:
             ID of the Lever node.
         direction:
-            "raises", "lowers", "stabilizes", or "optimizes".
+            One of ``LEVER_DIRECTIONS``.
         magnitude:
-            Numeric strength of the lever action (0.0–1.0 scale recommended).
+            Strength of the lever action, from 0.0 to 1.0. Another value raises ``ValueError``.
         pack_ids:
             REQUIRED (#147). The caller's readable pack scope. A lever
             outside it is treated as absent: ``found`` is false and the lists
@@ -330,12 +341,13 @@ class ImpactEngine:
         when the space of the node is unknown; its relations still give a prediction.
         ``predicted_delta`` gives a direction and a relative size, not a measured value.
         """
-        valid_directions = {"raises", "lowers", "stabilizes", "optimizes"}
-        if direction not in valid_directions:
+        if direction not in LEVER_DIRECTIONS:
             raise ValueError(
                 f"Invalid direction '{direction}'. "
-                f"Valid directions: {', '.join(sorted(valid_directions))}."
+                f"Valid directions: {', '.join(sorted(LEVER_DIRECTIONS))}."
             )
+        if not 0 <= magnitude <= 1:  # NaN also fails this test.
+            raise ValueError(f"Invalid magnitude {magnitude}. It must be from 0.0 to 1.0.")
 
         outcomes: list[dict[str, Any]] = []
         concepts: list[dict[str, Any]] = []
@@ -353,9 +365,8 @@ class ImpactEngine:
         if lever and is_lever is not False:
             try:
                 # Outcome 탐색: lever → (raises|lowers|stabilizes|optimizes) → outcome
-                _lever_relations = ["raises", "lowers", "stabilizes", "optimizes"]
                 rows = self._graph.find_by_relations_scoped(
-                    lever_id, _lever_relations, pack_ids, "out", OUTCOME_CAP + 1
+                    lever_id, list(LEVER_DIRECTIONS), pack_ids, "out", OUTCOME_CAP + 1
                 )
                 if len(rows) > OUTCOME_CAP:
                     notes["predicted_outcome_changes_truncated"] = True
@@ -445,4 +456,4 @@ def _predict_delta(action_direction: str, edge_relation: str, magnitude: float) 
     edge_sign = {"raises": +1.0, "lowers": -1.0, "stabilizes": 0.0, "optimizes": +0.8}.get(
         edge_relation, +1.0
     )
-    return round(direction_sign * edge_sign * magnitude, 4)
+    return round(direction_sign * edge_sign * magnitude, 4) + 0.0  # -0.0 becomes 0.0.

@@ -996,6 +996,17 @@ docstring은 이 절을 가리킨다.
 - 값 전체가 16진수 32자 이상인 속성(제목 같은 본문 속성도, 앞에 `sha256:` 같은 이름이 붙은 것도 같다)은 읽는 쪽에 뜻이 없어 적지 않는다(#1116). MCP가
   `canonical`을 붙이는 질의에서는 `document_id`도 적지 않는다. 이 둘을 빼면 보일 글이 하나도 없을 때는 적는다. 뺀 값은
   `ontology_get_node`에 그대로 있다. 한계: 색인에는 있고 그래프에는 없는 노드는 `canonical`이 풀리지 않아 그 `document_id`가 결과에 없다.
+- `canonical.document_id`는 노드의 `document_id`, 결과의 `metadata.document_id`, 원문 행의 `document_id`, 노드의 `source_id` 가운데 호출자가 읽을 수 있는 노드가 있는 첫 값이다(#1150).
+  옛 노드의 `source_id`에는 원본 자료의 열쇠가 들어 있을 수 있어 노드가 없는 값은 건너뛴다. 하나도 없으면 `null`이고 `unresolved_fields`에
+  적는다. 이때 노드에 적힌 값은 `text`에도 나오지 않는다. `ontology_get_node`에는 있다.
+- 근거의 본문과 출처는 어느 갈래로 맞았는지에 달리지 않는다(#1149). 노드로만 맞은 `evidence` 공간의 노드와 개정본은 같은 id, 같은 팩의 원문 행을
+  기본 키로 한 번 읽고, 원문 검색과 같은 검증을 거친 본문을 맨 앞에 둔다. `source_locator`와 `truncation`, 행에만 있는 `document_id`도 함께 맞은
+  결과와 같다. 원문 행이 없거나 검증을 통과하지 못하면 노드의 글만 준다. 원문으로만 맞았고 보이는 원문 행에 주소가 하나도 없으면 같은 id, 같은 팩의
+  노드를 한 번 읽어 행이 적지 않은 출처의 필드를 채운다. 제목 같은 노드의 다른 속성은 붙이지 않는다. `spaces`를 정한 질의에서는 원문 검색처럼 그 공간을
+  적은 행만, 그 공간의 노드만 쓴다. 원문 저장소가 답하지 않아 원문을 증명하지 못한 결과에는 노드의 출처를 붙이지 않는다. `metadata.node_id`로만 노드를 가리키는 원문 행은 찾지 않는다.
+  원문의 글이 앞에 오므로, 본문이 항목 상한보다 길면 제목으로 맞은 결과에도 노드의 글이 보이지 않는다. 응답 예산에 드는 결과의 수도 준다.
+- 이 보충은 순위와 접기가 끝난 뒤에 돌려줄 결과와 접힌 구성원에만 한다. id, 순서, 점수는 그대로다. 보충한 뒤 본문이 같아진 두 결과는 접지 않고
+  둘 다 준다.
 - 원문의 글은 고치지 않는다. 원문만 맞은 결과는 글, 증명, 이어 읽기가 이 단계와 무관하다. 원문이 항목 상한에 닿으면 노드의 글을
   붙이지 않는다.
 - 벡터 행이 노드의 색인용 글인지는 글이 아니라 메타데이터의 키로 가른다(`is_node_document`). 포크는 옛 id가 든 글을 그대로 복사하고,
@@ -1033,7 +1044,7 @@ docstring은 이 절을 가리킨다.
 - `full_text_unavailable`은 `text`가 잘렸거나 변형된 항목에서 locator도 노드를 읽는 도구도 붙지 않았을 때만 붙는다.
 - 변형 표지는 병합이 대표 `text`를 바꾼 경우에만 선다.
 - 병합 전 본문과 source 본문의 일치는 `validate_source_row_payload`가 판정하고, 앞 4000자와의 일치는 병합이 증명된 본문에서 값으로 계산한다. source row의 판정은 `opencrab/stores/_source_integrity.py`의 `validate_source_row_payload` 한 곳이 맡는다.
-- `ontology_get_source_range(source_locator, offset_bytes, length_bytes)`는 다음 중 하나를 돌려준다: `source_id`, `offset_bytes`, `length_bytes`, `total_bytes`, `source_digest`, `text`를 가진 strict UTF-8 구간(남은 바이트가 있으면 `next_offset_bytes`, 출처가 있으면 `provenance`도 가진다), 또는 `error`가 `invalid_source_locator`, `invalid_source_range`, `source_not_found`, `full_text_unavailable`, `stale_source_locator`, `response_too_large` 중 하나인 오류.
+- `ontology_get_source_range(source_locator, offset_bytes, length_bytes)`는 다음 중 하나를 돌려준다: `source_id`, `offset_bytes`, `length_bytes`, `total_bytes`, `source_digest`, `text`를 가진 strict UTF-8 구간(남은 바이트가 있으면 `next_offset_bytes`, 출처가 있으면 `provenance`도 가진다), 또는 `error`가 `invalid_source_locator`, `invalid_source_range`, `source_not_found`, `full_text_unavailable`, `stale_source_locator`, `response_too_large` 중 하나인 오류. 원문과 맞지 않는 구간의 `invalid_source_range`는 까닭을 적은 `message`, `total_bytes`와 글자 경계에 맞는 가까운 구간의 `offset_bytes`, `length_bytes`를 함께 준다(#1148).
 - 구간은 다음 조건을 모두 만족할 때만 돌려준다. locator의 모양이 유효하다. offset은 0 이상 정수이고 length는 양의 정수이다. 현재 source row가 `validate_source_row_payload`를 통과한다. locator의 digest가 현재 source digest와 같다. 시작점과 끝점이 UTF-8 코드포인트 경계이다. 구간 응답이 응답 예산 이하이다.
 - 응답에는 private 증거(`_query_provenance` 계열 키, `source_integrity`, `_source_classification`)가 어느 깊이에도 실리지 않는다. 모든 공개 cap(결과 항목, 접힌 member, `selected_packs`, REST keyword fallback)은 같은 재귀 sanitizer를 거친다.
 - 앞 4000자만 남은 경우의 `original_chars`(source 전체 길이)는 병합이 만든 값이며 cap은 그 값과 저장 원문의 관계를 따로 인증하지 않는다.

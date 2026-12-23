@@ -1046,7 +1046,7 @@ class TestMCPServer:
     def test_query_invalid_limit_error_envelope(self, server, modern):
         from opencrab.mcp import tools
 
-        params = {"name": "ontology_query", "arguments": {"question": "q", "limit": 0}}
+        params = {"name": "ontology_query", "arguments": {"question": "q", "limit": None}}
         with patch.object(tools, "_get_context") as context:
             result = server._modern_tools_call(params) if modern else server._handle_tools_call(params)
         assert json.loads(result["content"][0]["text"]) == {

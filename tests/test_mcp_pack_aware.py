@@ -91,7 +91,12 @@ def test_query_limit_rejected_before_context(limit):
     from opencrab.mcp import tools
 
     with patch.object(tools, "_get_context") as context:
-        response = tools.dispatch_tool("ontology_query", {"question": "q", "limit": limit})
+        response = tools.ontology_query("q", limit=limit)
+        if limit is None:  # The null of an optional argument reaches the function.
+            assert tools.dispatch_tool("ontology_query", {"question": "q", "limit": limit}) == response
+        else:
+            with pytest.raises(tools.ToolArgumentError, match="'limit' must be"):
+                tools.dispatch_tool("ontology_query", {"question": "q", "limit": limit})
 
     assert response == {"error": "limit must be an integer >= 1"}
     context.assert_not_called()

@@ -51,7 +51,10 @@ _PRIVATE_TRANSFORMED = "_query_text_transformed"
 _PRIVATE_SOURCE_CHARS = "_query_text_source_chars"
 # #1068: the cut part of the text is node text, so ontology_get_node returns it.
 _PRIVATE_NODE_HAS_REST = "_query_node_has_rest"
+# The document id of the source row (#1150). ``canonical_ids`` reads it.
+ROW_DOCUMENT_ID = "_query_row_document_id"
 _PRIVATE_KEYS = (
+    ROW_DOCUMENT_ID,
     _PRIVATE_PROVENANCE,
     _PRIVATE_PROVENANCE_INVALIDATED,
     _PRIVATE_TRANSFORMED,
@@ -176,6 +179,19 @@ def _valid_locator(provenance: Any) -> dict[str, str] | None:
     if not all(isinstance(provenance.get(key), str) for key in keys):
         return None
     return {"version": _SOURCE_LOCATOR_VERSION, **{key: provenance[key] for key in keys}}
+
+
+def window_warnings(offset: int, limit: int) -> list[str]:
+    """The warning of a window that holds no result by its position (#1148).
+
+    A caller that turns pages until an empty one must not read this page as the end.
+    """
+    if offset < limit:
+        return []
+    return [
+        f"offset {offset} is not less than limit {limit}, so there are no results: offset is a position "
+        "inside the window of the first `limit` results. Only a larger limit can show more results."
+    ]
 
 
 def cap_query_item(
