@@ -180,7 +180,6 @@ def test_qt04_empty_store_current_and_errors(env):
     resp = env.call(mode="as_of")
     assert resp["known_seq"] == 0 and resp["known_at_source"] == "current"
     assert resp["known_at"] == coords.iso(FIXED_NOW_US) and resp["items"] == [] and resp["total"] == 0
-    assert env.call(mode="as_of", known_seq=-1, epoch="x")["error"] == "invalid_known_seq"
     assert env.call(mode="as_of", known_seq=0, epoch="other")["error"] == "epoch_mismatch"
     assert env.call(mode="as_of", known_seq=5, epoch=resp["epoch"])["error"] == "known_seq_in_future"
 

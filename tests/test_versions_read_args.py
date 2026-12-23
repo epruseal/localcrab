@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import pytest
 
+from opencrab.auth import principal_scope
+from opencrab.mcp import tools
 from opencrab.mcp.tools import TOOLS, ToolArgumentError
 from opencrab.mcp.tools._registry import _REGISTRY
 from opencrab.versions import cursor as vcursor
@@ -93,7 +95,12 @@ PURE = [
 
 @pytest.mark.parametrize(("args", "error"), PURE)
 def test_qt16_pure_argument_errors_read_nothing(env, tags, args, error):
-    resp = env.call(**args)
+    try:
+        resp = env.call(**args)
+    except ToolArgumentError:
+        # #1148: the schema refuses some of these values first. The function keeps its own rule for the other entries.
+        with principal_scope(env.principal):
+            resp = tools.ontology_versions(**args)
     assert resp["error"] == error and isinstance(resp["detail"], str)
     seen, opened = tags
     assert seen == [] and opened == []

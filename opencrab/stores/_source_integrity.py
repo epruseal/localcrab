@@ -299,6 +299,34 @@ def validate_source_row_payload(
     return source_id, pack_id, text, digest
 
 
+def _character_start(raw: bytes, at: int) -> int:
+    """The start of the UTF-8 character that holds byte ``at``. The end of ``raw`` is a start."""
+    while 0 < at < len(raw) and raw[at] & 0xC0 == 0x80:
+        at -= 1
+    return at
+
+
+def _invalid_range(raw: bytes, start: int, end: int, offset_bytes: int) -> dict[str, Any]:
+    """The error of a range that does not start and end on characters of ``raw`` (#1148).
+
+    ``offset_bytes`` and ``length_bytes`` give the nearest range that can be read. The end
+    moves back to a character start, but the range keeps at least one character.
+    """
+    error: dict[str, Any] = {"error": "invalid_source_range", "total_bytes": len(raw)}
+    if not raw:
+        return {**error, "message": "the source text is empty"}
+    if offset_bytes >= len(raw):
+        error["message"] = f"offset_bytes must be less than total_bytes ({len(raw)})"
+    else:
+        error["message"] = "offset_bytes and the end of the range must be at the start of a UTF-8 character"
+    end = _character_start(raw, end)
+    if end <= start:
+        end = start + 1
+        while end < len(raw) and raw[end] & 0xC0 == 0x80:
+            end += 1
+    return {**error, "offset_bytes": start, "length_bytes": end - start}
+
+
 def source_range_from_record(
     record: Any,
     locator: Mapping[str, str],
@@ -313,7 +341,8 @@ def source_range_from_record(
     integers are already range-checked. The result is the range object
     without the response size cap, or an error object whose ``error`` is
     ``source_not_found``, ``full_text_unavailable``, ``stale_source_locator``
-    or ``invalid_source_range``.
+    or ``invalid_source_range``. The last one also tells the reason and the nearest
+    range that the text has (#1148).
     """
     if not isinstance(record, Mapping):
         return {"error": "source_not_found"}
@@ -331,17 +360,11 @@ def source_range_from_record(
     if digest != locator["source_digest"]:
         return {"error": "stale_source_locator"}
     raw = text.encode("utf-8")
-    if offset_bytes >= len(raw):
-        return {"error": "invalid_source_range"}
     end = min(len(raw), offset_bytes + length_bytes)
-    if raw[offset_bytes] & 0xC0 == 0x80 or (end < len(raw) and raw[end] & 0xC0 == 0x80):
-        return {"error": "invalid_source_range"}
-    try:
-        chunk = raw[offset_bytes:end].decode("utf-8", "strict")
-    except UnicodeDecodeError:
-        return {"error": "invalid_source_range"}
-    if not chunk:
-        return {"error": "invalid_source_range"}
+    start = _character_start(raw, min(offset_bytes, len(raw) - 1))
+    if offset_bytes != start or end != _character_start(raw, end) or end <= start:
+        return _invalid_range(raw, start, end, offset_bytes)
+    chunk = raw[start:end].decode("utf-8", "strict")
     response: dict[str, Any] = {
         "source_id": source_id,
         "offset_bytes": offset_bytes,

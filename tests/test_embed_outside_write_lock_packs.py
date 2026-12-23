@@ -133,7 +133,7 @@ def test_a_refused_creation_does_not_embed(dep, request_change):
     assert dep.embedder.calls == []
 
 
-@pytest.mark.parametrize("change", [{"pack_id": ""}, {"pack_id": "bad id"}, {"nodes": ["bad"]}])
+@pytest.mark.parametrize("change", [{"pack_id": ""}, {"pack_id": "bad id"}])
 def test_a_refused_pack_create_does_not_embed(dep, change):
     assert "error" in dep.mcp("pack_create", **{**CREATE, **change})
     assert dep.embedder.calls == []

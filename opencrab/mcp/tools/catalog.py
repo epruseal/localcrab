@@ -19,8 +19,6 @@ from typing import Any
 
 from ._registry import AccessTier, get_tool_catalog, tool
 
-_ACCESS_VALUES = ("read", "write", "admin")
-
 _NOTE = (
     "invoke via standard tools/call with the exact name; "
     "search grants no execution rights"
@@ -54,10 +52,8 @@ _NOTE = (
                 },
                 "access": {
                     "type": ["string", "null"],
-                    "description": (
-                        "Filter by access tier: 'read', 'write' or 'admin'. "
-                        "Null means no filter."
-                    ),
+                    "enum": [*(tier.value for tier in AccessTier), None],
+                    "description": "Filter by access tier. Null means no filter.",
                 },
                 "include_schema": {
                     "type": ["boolean", "null"],
@@ -96,27 +92,13 @@ def tool_search(
     earlier response; they grant no execution rights -- invocation
     still goes through ``tools/call`` and ``dispatch_tool``'s own gate.
     """
-    # Explicit JSON null == omitted for every parameter (design [R2-1]).
-    # Non-null values are strictly type-checked here because the server
-    # deliberately does not validate tool inputSchema ([R1-3]).
-    if query is None:
-        query = ""
-    if not isinstance(query, str):
-        raise ValueError("'query' must be a string (or null).")
-    if access is not None and (not isinstance(access, str) or access not in _ACCESS_VALUES):
-        raise ValueError("'access' must be one of 'read', 'write', 'admin' (or null).")
-    if include_schema is None:
-        include_schema = False
-    if not isinstance(include_schema, bool):
-        raise ValueError("'include_schema' must be a boolean (or null).")
-    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
-        raise ValueError("'limit' must be an integer >= 1 (or null).")
-
+    # Explicit JSON null == omitted for every parameter (design [R2-1]). ``dispatch_tool``
+    # compares the other values with the inputSchema (#1148).
     from opencrab.auth import current_principal
 
     catalog = get_tool_catalog(current_principal())
-    pool = [e for e in catalog["tools"] if access is None or e["access"] == access]
-    q = query.lower()
+    pool = [e for e in catalog["tools"] if not access or e["access"] == access]
+    q = (query or "").lower()
     if q:
         name_hits = [e for e in pool if q in e["name"].lower()]
         desc_hits = [

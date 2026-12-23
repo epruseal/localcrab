@@ -14,6 +14,8 @@ from typing import Any
 
 from opencrab.common import provenance
 from opencrab.common.json_transport import serialize_tool_result
+from opencrab.grammar.manifest import SPACES
+from opencrab.ontology.impact import CHANGE_TYPES, LEVER_DIRECTIONS
 from opencrab.ontology.result_text import node_origin
 from opencrab.services import result_caps
 from opencrab.services.result_caps import _SOURCE_LOCATOR_VERSION
@@ -39,8 +41,8 @@ logger = logging.getLogger(__name__)
                 "question": {"type": "string", "description": "Natural language query."},
                 "spaces": {
                     "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional list of spaces to filter results.",
+                    "items": {"type": "string", "enum": list(SPACES)},
+                    "description": "Optional list of spaces to filter results and related nodes.",
                 },
                 "limit": {
                     "type": "integer",
@@ -51,7 +53,10 @@ logger = logging.getLogger(__name__)
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Start index in the fixed result window (default 0).",
+                    "description": (
+                        "Position inside the window of the first `limit` results (default 0). Keep "
+                        "the same limit for the next page."
+                    ),
                     "default": 0,
                 },
                 "use_bm25": {
@@ -181,6 +186,19 @@ logger = logging.getLogger(__name__)
         "answers time arguments with version_read_unavailable. (#810)"
     ),
     argument_details={
+        "spaces": (
+            "Optional list of spaces to filter results. The relation search also stays inside "
+            "these spaces (#52): to see relations between two spaces, give both."
+        ),
+        "limit": (
+            "Maximum number of results (default 10). A query with reranking returns at most 80; "
+            "a warning tells when more matched. (#1148)"
+        ),
+        "offset": (
+            "Position inside the window of the first `limit` results (default 0). Keep the same "
+            "limit for the next page. An offset that is not less than limit gives no results and "
+            "a warning, also when more results match: use a larger limit to read them. (#1148)"
+        ),
         "pack_family": (
             "Search a family of packs with one value. Members are the packs "
             "you can read whose id equals this value or starts with it "
@@ -334,7 +352,9 @@ def ontology_query(
         return {"error": "limit must be an integer >= 1"}
 
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-        raise ValueError("offset must be an integer >= 0")
+        return {"error": "offset must be an integer >= 0"}
+    if not question.strip():
+        return {"error": "question must have text"}
 
     # #585: checked before the selection and the search, so a rejected value
     # never reaches the billing event below.
@@ -493,9 +513,9 @@ def ontology_query(
         # 동시 요청 간 공유 상태 경합이 없다(QueryOutcome 참조).
         # #667: 경고는 spaces 필터 밖의 것(BM25 커버리지, 지연)도 싣는다. 내용에 맞는
         # 이름은 `warnings`이고, 기존 소비자를 위해 옛 키도 같은 목록으로 남긴다.
-        if outcome.warnings:
-            response["spaces_filter_warnings"] = list(outcome.warnings)
-            response["warnings"] = list(outcome.warnings)
+        if warnings := [*outcome.warnings, *result_caps.window_warnings(offset, limit)]:
+            response["spaces_filter_warnings"] = warnings
+            response["warnings"] = list(warnings)
         if include_pack_provenance:
             response["selected_packs"] = [
                 result_caps.cap_selected_pack(
@@ -541,7 +561,8 @@ def ontology_query(
                 "node_id": {"type": "string", "description": "ID of the node being changed."},
                 "change_type": {
                     "type": "string",
-                    "description": "Type of change: create, update, delete, etc.",
+                    "enum": list(CHANGE_TYPES),
+                    "description": "Type of change (default update).",
                     "default": "update",
                 },
             },
@@ -577,8 +598,7 @@ def ontology_impact(
     node_id:
         ID of the node being changed.
     change_type:
-        Nature of the change: create, update, delete, permission_change,
-        relationship_add, relationship_remove, bulk_import.
+        Nature of the change, one of ``CHANGE_TYPES``.
     """
     from opencrab.mcp.tools import _current_read_scope, _get_context
     from opencrab.services.settled_scope import settle
@@ -592,6 +612,8 @@ def ontology_impact(
         )).to_dict()
     except ReadError as exc:
         return exc.payload()
+    except ValueError as exc:
+        return {"error": client_error_text("ontology_impact", exc)}
     except Exception as exc:
         logger.error("ontology_impact failed: %s", exc)
         return {"error": safe_tool_error("ontology_impact", exc)}
@@ -610,10 +632,13 @@ def ontology_impact(
                 "lever_id": {"type": "string", "description": "ID of the Lever node."},
                 "direction": {
                     "type": "string",
-                    "description": "Direction: raises, lowers, stabilizes, optimizes.",
+                    "enum": list(LEVER_DIRECTIONS),
+                    "description": "Direction of the lever movement.",
                 },
                 "magnitude": {
                     "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
                     "description": "Strength of the lever movement (0.0–1.0).",
                 },
             },
@@ -654,9 +679,9 @@ def ontology_lever_simulate(
     lever_id:
         ID of the Lever node.
     direction:
-        One of: raises, lowers, stabilizes, optimizes.
+        One of ``LEVER_DIRECTIONS``.
     magnitude:
-        Strength of the lever movement (recommended 0.0–1.0).
+        Strength of the lever movement (0.0–1.0).
     """
     from opencrab.mcp.tools import _current_read_scope, _get_context
     from opencrab.services.settled_scope import settle
@@ -742,7 +767,10 @@ def _revision_origin(ctx: Mapping[str, Any], source_id: str, pack_id: str) -> di
 @tool(
     "ontology_get_source_range",
     {
-        "description": "Read a UTF-8 byte range from an exact scoped source locator.",
+        "description": (
+            "Read a UTF-8 byte range from an exact scoped source locator. The range must start and "
+            "end between characters; the invalid_source_range error gives the nearest such range."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -789,7 +817,8 @@ def ontology_get_source_range(
     ``next_offset_bytes`` when more bytes follow), or an error object whose
     ``error`` is ``invalid_source_locator``, ``invalid_source_range``,
     ``source_not_found``, ``full_text_unavailable``, ``stale_source_locator``
-    or ``response_too_large``.
+    or ``response_too_large``. An ``invalid_source_range`` about the text also has
+    ``message``, ``total_bytes`` and the nearest ``offset_bytes`` and ``length_bytes``.
     """
     from opencrab.mcp.tools import _current_read_scope, _get_context
 

@@ -178,6 +178,19 @@ def _valid_locator(provenance: Any) -> dict[str, str] | None:
     return {"version": _SOURCE_LOCATOR_VERSION, **{key: provenance[key] for key in keys}}
 
 
+def window_warnings(offset: int, limit: int) -> list[str]:
+    """The warning of a window that holds no result by its position (#1148).
+
+    A caller that turns pages until an empty one must not read this page as the end.
+    """
+    if offset < limit:
+        return []
+    return [
+        f"offset {offset} is not less than limit {limit}, so there are no results: offset is a position "
+        "inside the window of the first `limit` results. Use a larger limit to read more."
+    ]
+
+
 def cap_query_item(
     item: dict[str, Any],
     *,

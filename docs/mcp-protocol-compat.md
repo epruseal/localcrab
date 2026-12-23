@@ -58,13 +58,19 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 **`tools/call` 형상 검증(#251)**: legacy 도 modern 과 **같은** 공유 검증기(`validate_tools_call_params`)를 dispatch 이전에 통과한다 — 비문자열 `name`, truthy 비객체 `arguments`, 비객체 `params` 는 -32602 다. 전에는 이 형상들이 dispatch 안에서 터져 내부 TypeError 가 JSON-RPC **성공 봉투**에 실려 나가거나(-32601 로 갈리거나) -32603 이 됐다. 도구를 실행시키던 입력은 하나도 바뀌지 않았다. 남은 era 차이는 정확히 하나: legacy 는 present + **falsy** 비객체 `arguments`(`null`/`[]`/`0`/`0.0`/`false`/`""`)를 종전대로 `{}` 로 정규화해 **도구를 실행한다**(modern 은 -32602). 그 형상은 오늘 성공하는 호출이므로 legacy 경로와 함께 유지한다(`docs/mcp-legacy-transition.md` §3).
 
-## tools/call 인자 이름 검증 (#627)
+## tools/call 인자 검증 (#627, #1148)
 
-두 세대 모두 `dispatch_tool`이 도구 함수를 부르기 전에 인자 이름을 그 도구의 `inputSchema`와 대조한다. 이 대조는 권한 확인과 `tenant_id`/`subject_id` 거부 뒤, write.lock 획득 앞에서 한다. `properties`에 없는 이름이나 `required`에 있는데 빠진 이름이 있으면 도구 함수를 부르지 않는다.
+두 세대 모두 `dispatch_tool`이 도구 함수를 부르기 전에 인자의 이름과 값을 그 도구의 `inputSchema`와 대조한다. 이 대조는 권한 확인과 `tenant_id`/`subject_id` 거부 뒤, write.lock 획득 앞에서 한다. `properties`에 없는 이름이나 `required`에 있는데 빠진 이름이 있거나, 값이 아래 규칙에 어긋나면 도구 함수를 부르지 않는다.
 
-`id`가 있는 요청의 응답은 거부된 이름을 담은 최상위 `{"error": ...}` 도구 결과다. 스키마 밖 이름이 있으면 그 도구가 받는 이름도 함께 담는다. JSON-RPC 오류가 아니며, 두 세대 모두 위 규칙대로 `isError`가 true다. 거부 기록은 WARNING 수준이고 호출자가 보낸 키 이름을 싣지 않으며 ERROR와 Traceback을 남기지 않는다.
+`id`가 있는 요청의 응답은 거부된 이름과 어긴 규칙을 담은 최상위 `{"error": ...}` 도구 결과다. 스키마 밖 이름이 있으면 그 도구가 받는 이름도 함께 담는다. JSON-RPC 오류가 아니며, 두 세대 모두 위 규칙대로 `isError`가 true다. 거부 기록은 WARNING 수준이고 호출자가 보낸 키 이름과 값을 싣지 않으며 ERROR와 Traceback을 남기지 않는다.
 
-값의 타입과 중첩 객체 안의 키는 대조하지 않는다. 도구 본문이 던진 예외는 종전대로 ERROR와 Traceback으로 기록한다. 대조의 전제인 스키마와 함수 시그니처의 일치는 레지스트리 계약 시험이 고정한다.
+값은 최상위 인자의 `type`, `enum`, `minimum`, `maximum`과 목록 원소의 `type`, `enum`만 대조한다. 객체 안은 대조하지 않는다.
+
+- 글자 자리의 수, 참거짓 자리의 0과 1, 목록 자리의 글자를 바꿔 주지 않는다. 참거짓은 정수나 수가 아니다. 5.0은 정수이고 도구는 5로 받는다.
+- 선택 인자의 `null`은 도구에 그대로 넘긴다. `enum`이 있는 선택 인자의 빈 글자도 같다. `ontology_list_nodes`의 빈 `space`는 거르지 않는다는 뜻이다.
+- 공간, `change_type`, 레버의 `direction`과 `tool_search`의 `access`에 적힌 허용 값은 코드의 표에서 만든다.
+
+도구 본문이 던진 예외는 종전대로 ERROR와 Traceback으로 기록한다. 대조의 전제인 스키마와 함수 시그니처의 일치는 레지스트리 계약 시험이 고정한다.
 
 재현: `pytest tests/test_issue627_tool_argument_validation.py tests/test_tool_registry_contract.py::TestInputSchemaMatchesHandlerSignature`.
 

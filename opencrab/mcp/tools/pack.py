@@ -1142,7 +1142,8 @@ _QUERY_DEFAULT_LIMIT = 10
         "created_at, ingested_at (last write that put content in) and updated_at (last change of any "
         "kind). null means the time is not known. Without `query` this is the full list; with `query` the "
         "packs are filtered and ranked by deterministic keyword relevance (pack_id, title, "
-        "description, source label, keywords/tags/category)."
+        "description, source label, keywords/tags/category). `total` is the number of returned "
+        "packs; `truncated` is true when more packs match."
     ),
     argument_details={
         "min_nodes": "Only return packs with at least this many nodes, when node counts are known (default 0 -- see node_count_known in the response).",
@@ -1254,7 +1255,7 @@ def content_pack_list(
         agg = graph_agg.get(pid)
         if node_count_known:
             node_count = agg["node_count"] if agg else 0
-            if node_count < min_nodes:
+            if node_count < (min_nodes or 0):
                 continue
         else:
             node_count = None
