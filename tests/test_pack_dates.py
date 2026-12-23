@@ -888,6 +888,41 @@ def test_old_postgresql_table_gains_the_column():
         e.close()
 
 
+def _reopen_an_old_single_file(e):
+    """세대 열까지 있는 옛 파일로 되돌린 뒤 새 코드로 연다. 더한 열은 맨 뒤에 온다."""
+    conn = e.sql.shared_file.connection()
+    conn.execute("ALTER TABLE packs DROP COLUMN ingested_at")
+    conn.commit()
+    SQLStore(f"sqlite:///{conn.execute('PRAGMA database_list').fetchone()[2]}", shared=e.sql.shared_file)
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(packs)")]
+    assert columns[-1] == "ingested_at" and "incarnation" in columns
+    return columns
+
+
+def test_every_loader_step_writes_after_the_column_is_added_last(tmp_path, monkeypatch):
+    """운영 중인 단일 파일은 열을 차례로 더해 온 표다. 이관 뒤에도 적재, 마감과 삭제가 거부되지 않는다."""
+    e = DatesEnv("single", tmp_path / "store", monkeypatch)
+    try:
+        _reopen_an_old_single_file(e)
+        assert get_pack(e.sql, PACK)["ingested_at"] is None
+        e.load_nodes([node_row("n1")])
+        e.load_chunks([chunk_row("c1", "one")])
+        assert get_pack(e.sql, PACK)["ingested_at"]
+        e.finalize(drop_nodes=["n1"])
+        assert e.graph.get_node("Document", "n1") is None
+        e.delete()
+        assert get_pack(e.sql, PACK) is None
+    finally:
+        e.close()
+
+
+def test_version_write_after_the_column_is_added_last(venv):
+    columns = _reopen_an_old_single_file(venv)
+    assert "member_gen" in columns
+    assert venv.record(batch(law_item("law:A")))["seq"] is not None
+    assert get_pack(venv.sql, PACK)["ingested_at"]
+
+
 @pytest.mark.parametrize("member_gen", [False, True])
 def test_write_layout_accepts_the_table_with_and_without_the_column(member_gen):
     from opencrab.stores._single_file import packs_layout
