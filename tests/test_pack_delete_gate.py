@@ -56,7 +56,7 @@ class _Spy:
 class _NoVec:
     available = False
 
-    def delete(self, ids):
+    def delete(self, ids, pack_id=None):
         raise AssertionError("vector delete reached")
 
 

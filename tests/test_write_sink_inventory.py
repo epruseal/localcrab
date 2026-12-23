@@ -45,11 +45,11 @@ SCANNED_ROOTS = ("opencrab", "apps", "scripts", "crabharness")
 # a new direct write slip into an already-blessed file.
 ALLOWED: dict[tuple[str, str], str] = {
     # --- writer 1: the ontology builder ---
-    ("opencrab/ontology/builder.py", "add_node"): "writer 1 -- gate runs here",
+    ("opencrab/ontology/builder.py", "_write_node_legs"): "writer 1 -- gate runs here",
     ("opencrab/ontology/builder.py", "add_edge"): "writer 1 -- gate runs here",
     ("scripts/migrate_graph_identity.py", "main"): "operator migration tool; explicit apply request",
     # --- writer 2: the source writer, and the vector leg it drives ---
-    ("opencrab/pack/source_writer.py", "write_source"): "writer 2 -- gate runs here",
+    ("opencrab/pack/source_writer.py", "_write_source_legs"): "writer 2 -- gate runs here",
     ("opencrab/ontology/query.py", "ingest"): (
         "vector leg of writer 2; reachable only through write_source, which "
         "authorizes and stamps before calling it"
@@ -202,8 +202,8 @@ def test_allowlist_has_no_stale_entries():
 def test_the_scan_actually_finds_the_writers():
     """Guards the guard: a broken walk would make both tests above vacuous."""
     sites = _call_sites()
-    assert ("opencrab/ontology/builder.py", "add_node") in sites
-    assert ("opencrab/pack/source_writer.py", "write_source") in sites
+    assert ("opencrab/ontology/builder.py", "_write_node_legs") in sites
+    assert ("opencrab/pack/source_writer.py", "_write_source_legs") in sites
 
 
 @pytest.mark.parametrize("writer", [

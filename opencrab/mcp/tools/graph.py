@@ -15,6 +15,7 @@ rationale.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
@@ -70,6 +71,29 @@ def ontology_manifest() -> dict[str, Any]:
     return describe_grammar()
 
 
+def _plan_add_node(
+    get_context: Callable[[], dict[str, Any]],
+    space: str,
+    node_type: str,
+    node_id: str,
+    properties: dict[str, Any] | None = None,
+    pack_id: str | None = None,
+) -> Any:
+    from opencrab.auth import current_principal
+    from opencrab.mcp.tools import _clean_meta, _clean_str
+    from opencrab.pack.prepared_write import plan_nodes
+
+    ctx = get_context()
+    node = {
+        "space": _clean_str(space), "node_type": _clean_str(node_type), "node_id": _clean_str(node_id),
+        "properties": _clean_meta(properties or {}),
+    }
+    return plan_nodes(
+        graph=ctx["neo4j"], vector=ctx["chroma"], sql=ctx["sql"], principal=current_principal(),
+        pack_id=_clean_str(pack_id) if pack_id else None, nodes=[node],
+    )
+
+
 @tool(
     "ontology_add_node",
     {
@@ -104,6 +128,7 @@ def ontology_manifest() -> dict[str, Any]:
     order=1,
     access=AccessTier.WRITE,
     writes=True,
+    plan=_plan_add_node,
 )
 def ontology_add_node(
     space: str,

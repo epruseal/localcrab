@@ -282,4 +282,5 @@ class TestWorkflowTransitionsPg:
             with pytest.raises(ValueError):
                 engine.advance(run_id, "pending")
         finally:
+            store.close()
             _drop_pg_schema(admin_engine, schema)

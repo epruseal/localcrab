@@ -88,6 +88,7 @@ from opencrab.stores._pg_uow import common_pg_uow
 from opencrab.stores._single_file import is_single_file
 from opencrab.stores._sql_dialect import SQLITE, SqlDialect, json_valid_expr
 from opencrab.stores._vector_base import slot_owner
+from opencrab.stores.sqlite_vec_store import pack_rows_from
 from opencrab.versions.owned import is_reserved as is_reserved_id
 
 # 로거 이름은 `__name__` 이다. 이관 전에는 호출자 스크립트 파일명으로 고정돼 있었는데
@@ -814,7 +815,7 @@ def _live_vec_ids(
     kind, handle, table = backend if backend is not None else _vec_backend(vec)
     if kind == "sql":
         for (node_id,) in handle.execute(
-            f"SELECT node_id FROM {table} WHERE pack_id = ?", (pack_name,)
+            f"SELECT node_id {pack_rows_from(handle, table)}", (pack_name,)
         ).fetchall():
             vec_ids.add(node_id)
     elif kind == "sqlalchemy":
@@ -1113,7 +1114,7 @@ def pack_live_counts(pack_name: str, graph, docs, vec) -> dict[str, int | None]:
         kind, handle, table = _vec_backend(vec)
         if kind == "sql":
             v = handle.execute(
-                f"SELECT COUNT(*) FROM {table} WHERE pack_id = ?", (pack_name,)
+                f"SELECT COUNT(*) {pack_rows_from(handle, table)}", (pack_name,)
             ).fetchone()[0]
         elif kind == "sqlalchemy":
             from sqlalchemy import text as _sa_text
@@ -1662,7 +1663,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
         if not isinstance(owner, str) or owner != pack_name:
             raise RuntimeError("delete source owner differs")
     vectors = [tuple(row) for row in conn.execute(
-        f"SELECT node_id FROM {vec._table} WHERE pack_id=?", (pack_name,)
+        f"SELECT node_id {pack_rows_from(conn, vec._table)}", (pack_name,)
     ).fetchall()]
     return {"nodes": nodes, "edges": list(edges), "doc_twins": list(twins),
             "doc_extras": list(extras), "sources": sources, "vectors": vectors}
@@ -1730,6 +1731,7 @@ def _independent_single_file_delete_keys(conn, pack_name, vec, *, atomic=False):
             owner = None
         if owner == pack_name:
             sources.add((source_id,))
+    # 범위 읽기(`pack_rows_from`)는 그림자 표를 읽는다. 여기서는 가상 표를 직접 읽어 그 답을 따로 확인한다(#989).
     vectors = {tuple(row) for row in conn.execute(f"SELECT node_id FROM {vec._table} WHERE pack_id=?", (pack_name,))}
     return {"nodes": nodes, "edges": edges, "doc_twins": twins,
             "doc_extras": extras, "sources": sources, "vectors": vectors}
@@ -5121,8 +5123,8 @@ def incremental_finalize(
     remaining = (set(current) - node_del_candidates) | version_now
     # 보류: 입력 노드 id 인데 현재 그래프 행이 없는 청크 후보. 그 슬롯은 입력 노드 id 라서 두 벡터
     # 삭제에서 빠진다. 원본까지 지우면 슬롯이 소유 행 없이 남으므로 원본도 남긴다. 같은 입력의
-    # 다음 실행은 노드 적재가 그래프 행을 다시 쓴 뒤 원본만 지운다. 슬롯 삭제 범위는 넓히지 않는다.
-    # 슬롯이 그 사이 다른 팩 것이 됐을 수 있어서다.
+    # 다음 실행은 노드 적재가 그래프 행을 다시 쓴 뒤 원본만 지운다. 슬롯은 그 노드가 다시 쓸 자리라서
+    # 함께 지우지 않는다.
     held = {i for i in chunk_del_candidates if i in bypack_node_ids and i not in current}
     for source_id in sorted(held):
         log.warning("마감 보류(%s) chunk/%s reason=input_node_missing", pack_name, source_id)
@@ -5210,6 +5212,8 @@ def incremental_finalize(
             confirmed = _confirmed_rowcount(deleted)
             vec_orphan_del = None if confirmed is None or vec_orphan_del is None else vec_orphan_del + confirmed
 
+        # 마감의 모든 벡터 삭제가 `pack_id` 를 준다. 후보는 우리 팩의 id 이지만 그 슬롯의 주인은 다른 팩일 수
+        # 있다(#307). 그 슬롯은 건너뛰고, 우리 원본은 우리 슬롯이 없는 것으로 보아 그대로 지운다.
         def delete_vectors(ids, *, orphan, owned_only=False):
             for batch in _batched(ids):
                 # 소유를 읽지 못하면 후보 전체가 실패다. 읽은 뒤에는 실제로 요청한 id만 실패다.
@@ -5218,7 +5222,7 @@ def incremental_finalize(
                     with write_unit():
                         if owned_only:
                             requested = owned_vectors(batch)
-                        deleted = vec.delete(requested) if requested else 0
+                        deleted = vec.delete(requested, pack_id=pack_name) if requested else 0
                 except Exception as exc:
                     if shared is None:
                         vec_failed.update(requested)
@@ -5228,7 +5232,7 @@ def incremental_finalize(
                         try:
                             with write_unit():
                                 own = owned_vectors([sid]) if owned_only else [sid]
-                                deleted = vec.delete(own) if own else 0
+                                deleted = vec.delete(own, pack_id=pack_name) if own else 0
                         except Exception:
                             vec_failed.add(sid)
                             log.warning("벡터 삭제 오류(%s) %s reason=vector_delete_failed", pack_name, sid)
@@ -5252,13 +5256,13 @@ def incremental_finalize(
         else:
             for batch in _batched(vec_orphans):
                 try:
-                    count_orphans(vec.delete(batch))
+                    count_orphans(vec.delete(batch, pack_id=pack_name))
                 except Exception as exc:
                     vec_failed.update(batch)
                     log.warning("벡터 고아 삭제 오류(%s): %s", pack_name, exc)
             try:
                 if vec_del_ids:
-                    vec.delete(vec_del_ids)
+                    vec.delete(vec_del_ids, pack_id=pack_name)
             except Exception as exc:
                 vec_failed.update(vec_del_ids)
                 log.warning("청크 벡터 삭제 오류(%s): %s", pack_name, exc)

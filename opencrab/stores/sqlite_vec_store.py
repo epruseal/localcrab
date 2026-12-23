@@ -108,6 +108,7 @@ from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
 from opencrab.observability.db_errors import safe_error_text
+from opencrab.stores import _prepared_embeddings
 from opencrab.stores._ann_rows import (
     AnnBuffer,
     AnnFileWriter,
@@ -174,6 +175,97 @@ def _is_vec0(sql: str | None) -> bool:
         return False
     pattern = r"^\s*CREATE\s+VIRTUAL\s+TABLE\b.*?" + _VEC0_USING
     return re.match(pattern, sql, re.IGNORECASE | re.DOTALL) is not None
+
+
+def _vec0_columns(conn: Any, table: str) -> list[str]:
+    """The column declarations of a ``vec0`` table, or an empty list for another table."""
+    row = conn.execute(
+        # SQLite identifiers ignore ASCII case, and the store accepts a table name that
+        # differs from the created one only in case.
+        "SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+        (table,),
+    ).fetchone()
+    match = re.search(_VEC0_USING + r"(.*)\)\s*$", (row[0] if row else "") or "",
+                      re.IGNORECASE | re.DOTALL)
+    return [column.strip() for column in match.group(1).split(",")] if match else []
+
+
+def _vec0_layout(conn: Any, table: str) -> tuple[str, str] | None:
+    """Locate the shadow-table columns of the ``pack_id`` partition key and the
+    ``metadata`` auxiliary column, as ``(chunks column, auxiliary column)``.
+
+    vec0 names partition columns ``partitionNN`` in ``{table}_chunks`` and
+    auxiliary columns ``valueNN`` in ``{table}_auxiliary``, numbered in
+    declaration order (verified on 0.1.9). Returns None when the declaration
+    or the shadow tables do not match; the cache is then built without pack
+    values and scoped queries take the exact path (#705).
+
+    vec0 reads a column as a partition key only when the two words follow the type at once. A
+    comment or another word before them leaves a normal column (#989).
+    """
+    partition = auxiliary = None
+    n_partition = n_auxiliary = 0
+    for column in _vec0_columns(conn, table):
+        if column.startswith("+"):
+            if column[1:].split()[0:1] == ["metadata"]:
+                auxiliary = f"value{n_auxiliary:02d}"
+            n_auxiliary += 1
+        elif re.match(r"\w+\s+\w+\s+partition\s+key\b", column, re.IGNORECASE):
+            if column.split()[0:1] == ["pack_id"]:
+                partition = f"partition{n_partition:02d}"
+            n_partition += 1
+    if partition is None or auxiliary is None:
+        return None
+    chunk_cols = {r[1] for r in conn.execute(f'PRAGMA main.table_info("{table}_chunks")')}
+    aux_cols = {r[1] for r in conn.execute(f'PRAGMA main.table_info("{table}_auxiliary")')}
+    if not {partition, "chunk_id"} <= chunk_cols or auxiliary not in aux_cols:
+        return None
+    return partition, auxiliary
+
+
+# The columns that this store and scripts/migrate_add_binary_quantization.py declare.
+_PRODUCT_COLUMNS = re.compile(
+    r"node_id text primary key,pack_id text partition key,embedding float\[\d+\] distance_metric=cosine,"
+    r"(embedding_bit bit\[\d+\],)?\+document text,\+metadata text",
+    re.IGNORECASE,
+)
+
+
+def _pack_rows_in_shadow(conn: Any, table: str) -> str | None:
+    """``FROM ... WHERE`` that selects the rows of one pack from the shadow tables of a ``vec0`` table (#989).
+
+    ``vec0`` ignores a ``pack_id`` condition outside a KNN: SQLite then reads the partition value
+    of every row. The row table has the id and the chunk of each row, and a chunk has one partition
+    value. One statement reads both, so the answer comes from one commit state.
+
+    The columns are ``node_id``, ``chunk_id`` and ``chunk_offset``, and the one parameter is the
+    pack id. Returns None for a declaration that the product does not make: the row table holds the
+    primary key, which must be ``node_id``, and another partition column must not take its place.
+
+    A row without its chunk is damage. vec0 raises an error for it, so None sends the caller to
+    the virtual table: a fork must stop there and not copy a part of the pack.
+    """
+    declared = ",".join(" ".join(column.split()) for column in _vec0_columns(conn, table))
+    layout = _vec0_layout(conn, table) if _PRODUCT_COLUMNS.fullmatch(declared) else None
+    if layout is None:
+        return None
+    name = table.replace('"', '""')
+    columns = {r[1] for r in conn.execute(f'PRAGMA main.table_info("{name}_rowids")')}
+    if not {"id", "chunk_id", "chunk_offset"} <= columns:
+        return None
+    if conn.execute(f'SELECT 1 FROM main."{name}_rowids" r WHERE NOT EXISTS'  # noqa: S608
+                    f' (SELECT 1 FROM main."{name}_chunks" c WHERE c.chunk_id = r.chunk_id) LIMIT 1').fetchone():
+        return None
+    return (f'FROM (SELECT id AS node_id, chunk_id, chunk_offset FROM main."{name}_rowids")'  # noqa: S608
+            f' WHERE chunk_id IN (SELECT c.chunk_id FROM main."{name}_chunks" c WHERE c.{layout[0]} = ?)')
+
+
+def pack_rows_from(conn: Any, table: str) -> str:
+    """``FROM ... WHERE`` for the count or the ``node_id`` list of one pack's vectors.
+
+    The one parameter is the pack id. A table that the product did not declare is read directly.
+    """
+    return _pack_rows_in_shadow(conn, table) or f"FROM {table} WHERE pack_id = ?"
 
 
 def _declared_dim(sql: str | None) -> int | None:
@@ -579,7 +671,9 @@ class SqliteVecStore(_SqliteConnMixin):
     # ------------------------------------------------------------------
 
     def _embed(self, texts: list[str]) -> list[list[float]]:
-        return embed_and_validate(self._ef, self._dim, texts)
+        return _prepared_embeddings.embed(
+            self, texts, lambda missing: embed_and_validate(self._ef, self._dim, missing)
+        )
 
     def _serialize(self, vec: list[float]) -> Any:
         import sqlite_vec
@@ -824,18 +918,32 @@ class SqliteVecStore(_SqliteConnMixin):
         ).fetchall()
         return {row["node_id"]: row["pack_id"] for row in rows}
 
-    def delete(self, ids: list[str]) -> int | None:
-        """``ids``의 벡터를 지우고 실제로 지운 행 수를 낸다. 드라이버가 세지 않았으면 ``None``이다."""
+    def delete(self, ids: list[str], pack_id: str | None = None) -> int | None:
+        """``ids``의 벡터를 지우고 실제로 지운 행 수를 낸다. 드라이버가 세지 않았으면 ``None``이다.
+
+        ``pack_id``를 주면 그 팩의 행과 주인 없는 행만 지우고 남의 행은 건너뛴다(#307). ``upsert_texts``가
+        다시 쓸 수 있는 행과 같다. 주지 않으면 소유로 거르지 않는다. 단일 파일의 쓰기 단위 안에서는 어느
+        쪽이든 요청 팩의 것이 아닌 행을 지우려는 호출 전체를 거부한다."""
         self._require_available()
         if not ids:
             return 0
         counts = []
+        scope, params = "", ()
         with self._tx() as conn:
+            in_unit = self._shared is not None and self._shared.in_unit_of_work
+            owners = self._slot_owners(conn, ids) if in_unit or pack_id is not None else {}
+            if pack_id is not None:
+                # 지우지 않을 행 때문에 아래 두 검사가 예외를 내지 않게 한다. 지우는 조건은 문장에도 둔다.
+                ids = [_id for _id in ids if (owners.get(_id) or "") in ("", pack_id)]
+                if not ids:
+                    return 0
+                scope, params = " AND (pack_id IS NULL OR pack_id = '' OR pack_id = ?)", (pack_id,)
             self._require_version_free(conn, ids, inserting=False)
-            if self._shared is not None and self._shared.in_unit_of_work:
-                self._require_pack_owners(list(self._slot_owners(conn, ids).values()))
+            if in_unit:
+                self._require_pack_owners([owners[_id] for _id in ids if _id in owners])
             for _id in ids:
-                counts.append(conn.execute(f"DELETE FROM {self._table} WHERE node_id = ?", (_id,)).rowcount)
+                counts.append(conn.execute(
+                    f"DELETE FROM {self._table} WHERE node_id = ?{scope}", (_id, *params)).rowcount)  # noqa: S608
         self._invalidate_ann_after_write()  # in-process write: invalidate ANN cache
         return None if min(counts) < 0 else sum(counts)
 
@@ -1499,46 +1607,9 @@ class SqliteVecStore(_SqliteConnMixin):
         return True
 
     def _ann_layout(self, conn: Any, table: str | None = None) -> tuple[str, str] | None:
-        """Locate the shadow-table columns of the ``pack_id`` partition key and the
-        ``metadata`` auxiliary column, as ``(chunks column, auxiliary column)``.
-
-        vec0 names partition columns ``partitionNN`` in ``{table}_chunks`` and
-        auxiliary columns ``valueNN`` in ``{table}_auxiliary``, numbered in
-        declaration order (verified on 0.1.9). Returns None when the declaration
-        or the shadow tables do not match; the cache is then built without pack
-        values and scoped queries take the exact path (#705). ``table`` names another
-        ``vec0`` table of the same database (#920).
-        """
-        table = table or self._table
-        row = conn.execute(
-            # SQLite identifiers ignore ASCII case, and the store accepts a table name that
-            # differs from the created one only in case.
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
-            (table,),
-        ).fetchone()
-        match = re.search(_VEC0_USING + r"(.*)\)\s*$", (row[0] if row else "") or "",
-                          re.IGNORECASE | re.DOTALL)
-        if match is None:
-            return None
-        partition = auxiliary = None
-        n_partition = n_auxiliary = 0
-        for column in match.group(1).split(","):
-            column = column.strip()
-            if column.startswith("+"):
-                if column[1:].split()[0:1] == ["metadata"]:
-                    auxiliary = f"value{n_auxiliary:02d}"
-                n_auxiliary += 1
-            elif re.search(r"\bpartition\s+key\b", column, re.IGNORECASE):
-                if column.split()[0:1] == ["pack_id"]:
-                    partition = f"partition{n_partition:02d}"
-                n_partition += 1
-        if partition is None or auxiliary is None:
-            return None
-        chunk_cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}_chunks")')}
-        aux_cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}_auxiliary")')}
-        if partition not in chunk_cols or auxiliary not in aux_cols:
-            return None
-        return partition, auxiliary
+        """``_vec0_layout`` of this store's table, or of another ``vec0`` table of the same
+        database (#920)."""
+        return _vec0_layout(conn, table or self._table)
 
     def _quantize_rows(self, sub: Any) -> tuple[Any, Any, Any]:
         """Derive sign-bit packing + symmetric int8 quantization for a batch of
@@ -2548,9 +2619,16 @@ class SqliteVecStore(_SqliteConnMixin):
         same type across all three backends.
         """
         self._require_available()
+        shadow = _pack_rows_in_shadow(self._conn, self._table)
+        if shadow is None:
+            source = f"{self._table} v WHERE v.pack_id = ?"
+        else:
+            # Point reads in the order of a full scan. LIMIT keeps the ORDER BY of the inner
+            # query, which sorts the ids only and not the vectors.
+            source = (f"(SELECT node_id {shadow} ORDER BY chunk_id, chunk_offset LIMIT -1) p"  # noqa: S608
+                      f" CROSS JOIN {self._table} v ON v.node_id = p.node_id")
         rows = self._conn.execute(
-            f"SELECT node_id, embedding, document, metadata FROM {self._table}"
-            " WHERE pack_id = ?",
+            f"SELECT v.node_id, v.embedding, v.document, v.metadata FROM {source}",  # noqa: S608
             (pack_id,),
         ).fetchall()
         records: list[dict[str, Any]] = []

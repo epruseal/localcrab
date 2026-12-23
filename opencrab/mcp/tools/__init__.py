@@ -103,7 +103,7 @@ def _lock_data_dir() -> str:
 
 
 @contextmanager
-def _write_lock(purpose: str | None = None):
+def _write_lock(purpose: str | None = None, timeout: float | None = None):
     """Hold an exclusive cross-process lock for the duration of a write tool.
 
     컨텍스트 초기화 잠금을 먼저 잡아 첫 읽기와 쓰기의 잠금 역전을 막는다(#684).
@@ -127,12 +127,16 @@ def _write_lock(purpose: str | None = None):
     meeting the lifetime-lock order rule, and a refused (unauthorized) root
     leaves no write.lock behind. It does nothing when SINGLE_SQLITE_FILE is
     empty.
+
+    ``timeout`` replaces WRITE_LOCK_TIMEOUT for a request that already spent
+    a part of that bound (``_planned_write_lock``).
     """
     from opencrab.config import get_settings
     from opencrab.locking import default_lock_wait_timeout, write_lock
     from opencrab.stores.factory import hold_single_file
 
-    timeout = default_lock_wait_timeout()
+    if timeout is None:
+        timeout = default_lock_wait_timeout()
     started = monotonic()
     if not _context_init_lock.acquire(timeout=timeout):
         raise TimeoutError("write.lock entry timed out at context initialisation lock")
@@ -144,6 +148,37 @@ def _write_lock(purpose: str | None = None):
             yield
     finally:
         _context_init_lock.release()
+
+
+@contextmanager
+def _planned_write_lock(purpose: str, plan: Callable[[Callable[[], dict[str, Any]]], Any]):
+    """임베딩을 잠금 앞에서 끝내고 쓰기 도구의 잠금을 잡는다(#331).
+
+    계획 함수는 필요할 때만 컨텍스트를 얻는다. 첫 쓰기에는 컨텍스트가 없다. 그때는 전과 같이 잠금 안에서
+    만들고, 잠금을 푼 뒤 임베딩한다. 두 번의 잠금 대기는 WRITE_LOCK_TIMEOUT 하나를 나눠 쓴다. 임베딩에
+    걸린 시간은 이 상한에 들지 않는다.
+    """
+    from opencrab.locking import default_lock_wait_timeout
+    from opencrab.pack.prepared_write import StoresNotOpenedError, prepared_write
+
+    remaining = default_lock_wait_timeout()
+
+    def context() -> dict[str, Any]:
+        nonlocal remaining
+        if _context:
+            return _get_context()
+        started = monotonic()
+        try:
+            with _write_lock(purpose=purpose):
+                remaining = max(0.0, remaining - (monotonic() - started))
+                return _get_context()
+        except Exception as exc:
+            raise StoresNotOpenedError from exc
+
+    with prepared_write(
+        purpose, lambda: plan(context), lambda: _write_lock(purpose=purpose, timeout=remaining)
+    ):
+        yield
 
 
 def _clean_str(s: str) -> str:
