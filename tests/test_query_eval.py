@@ -704,7 +704,7 @@ def test_result_names_the_pieces_it_shows(world):
         assert identity.result(_item(world, "n1", "node one"), {(pack, "n1"): {own: "n1 Document node one"}}) == {
             "seen": [[node, own]], "of": []}
         # 읽을 노드가 없어 글이 비면 그 행이 보인 것이 아니다.
-        assert [own] not in identity.result(_item(world, "n1", ""), {(pack, "n1"): {own: "n1"}})["seen"]
+        assert identity.result(_item(world, "n1", ""), {(pack, "n1"): {own: "n1"}})["seen"] == [[node]]
         ctx["vector"].get_by_id = real
         # 글이 보이지 않는 조각은 세지 않는다.
         assert identity.result(_item(world, "n1", "node one"), pieces) == {"seen": [[node]], "of": []}
