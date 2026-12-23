@@ -39,7 +39,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 _ONE_FILE = ("packs backfill-pack-id", "packs document-indexes", "packs incoming-edge-index", "packs source-fts-orphans")
 _OPENS_STORES = (
     "status", "user list", "user add", "user enable", "user disable", "token issue", "token list", "token revoke",
-    "packs list", "packs show", "packs register", "packs repair-registry", "packs repair-anchors", "query", "ingest",
+    "packs list", "packs show", "packs register", "packs repair-registry", "packs repair-anchors", "query", "ingest", "claim-status",
     "packs bm25-index status", "packs bm25-index verify", "packs bm25-index backfill", "packs bm25-index drop --yes",
 )
 

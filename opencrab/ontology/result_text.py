@@ -43,6 +43,7 @@ class ResultParts:
     props: dict[str, Any] | None = None
     # (row id, body) -> where that row came from (#1092).
     origins: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
+    node_type: str | None = None
     # The space of the node. A source row with the same id can have another one.
     space: str | None = None
 

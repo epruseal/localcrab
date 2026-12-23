@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.common.provenance import Coverage
+from opencrab.ontology.claim_status import CLAIM
 from opencrab.pack.gates.chunk_bindings import (
     blank_unusable_spaces,
     chunk_binding_violations,
@@ -174,8 +175,9 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
                 and not evidence_rules(requirements.unmet(row["id"], _type_after_load(row))))
     # 분모는 기대치이므로 입력 행으로 센다. 연결 판정(분자)만 문자열 id를 요구한다. 판정하지 않는 id는 뺀다.
     need = [n for n in given_nodes if evidence_rules(requirements.requirements(_type_after_load(n)))
-            and not is_own_row(str(n.get("id")))]
+            and not is_own_row(str(n.get("id")), _type_after_load(n))]
     unlinked = [n for n in need if not traced(n)]
+    unsupported = [node_id for node_id in requirements.promoted if evidence_rules(requirements.unmet(node_id, CLAIM))]
     linked = len(need) - len(unlinked)
     rate = linked / max(1, len(need))
     s4 = 20 if rate >= 0.90 else max(0, round(20 * rate / 0.90))
@@ -284,6 +286,8 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     if relations:
         line("   관계 요구 미달(감점 없음): " + "; ".join(
             f"{r['node_type']} {r['requires']} {r['unmet']}/{r['nodes']}" for r in relations))
+    if unsupported:
+        line(f"   근거 없는 promoted 주장(감점 없음): {len(unsupported)}건 예: {unsupported[:8]}")
     coverage = Coverage()
     for n in object_nodes:
         if n["space"] == "evidence":
@@ -312,5 +316,6 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
         "gaps": gaps,
         "counts": counts,
         "relations": relations,
+        "promoted_without_evidence": {"count": len(unsupported), "samples": unsupported[:20]},
         "provenance": origin,
     }

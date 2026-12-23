@@ -18,6 +18,7 @@ import logging
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from opencrab.common.graph_identity import (
@@ -37,6 +38,7 @@ from opencrab.grammar.manifest import node_space
 from opencrab.grammar.validator import validate_edge, validate_node
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text, type_or_action
+from opencrab.ontology import claim_status
 from opencrab.pack.ownership import in_open_unit, record_pack_write
 from opencrab.pack.write_gate import (
     EDGE_STAMPED,
@@ -166,6 +168,26 @@ def node_write_conflicts(
         return False
 
 
+@dataclass(frozen=True)
+class ClaimStatusChange:
+    """A checked change of the status of one stored claim (#1090)."""
+
+    node_id: str
+    before: str
+    after: str
+    space: str
+    pack_id: str
+    properties: dict[str, Any]
+    digest: str
+    write_vector: bool
+
+    def text(self) -> str:
+        """The text that the write embeds."""
+        from opencrab.ontology.bm25 import _node_text
+
+        return _node_text({"node_id": self.node_id, "node_type": claim_status.CLAIM, "properties": self.properties})
+
+
 class OntologyBuilder:
     """Coordinates multi-store writes for ontology nodes and edges."""
 
@@ -212,6 +234,7 @@ class OntologyBuilder:
         _precomputed_vector: Any = None,
         _expected_pack_incarnation: str | None = None,
         _loader_write: bool = False,
+        _audit_details: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Add or update a node in all stores.
@@ -420,6 +443,9 @@ class OntologyBuilder:
             properties, space=space, node_type=node_type,
             principal=principal, pack_id=pack_id, origin=origin,
         )
+        # The identity rule decides for an id that the graph has: the same claim again succeeds (#1090).
+        if origin == "client" and claim_status.is_promoted(node_type, props) and not self._graph_has_id(node_id):
+            claim_status.refuse_new_promoted(node_type, props)
 
         # Identity slot guard (#146, promoted to the gate in #148). Node
         # identity is not qualified by pack on any backend, so writing an id
@@ -495,7 +521,7 @@ class OntologyBuilder:
                         _expected_current_digest=_expected_current_digest,
                         _atomic_inner=True, _precomputed_vector=prepared,
                         _expected_pack_incarnation=incarnation,
-                        _loader_write=_loader_write,
+                        _loader_write=_loader_write, _audit_details=_audit_details,
                     )
                     stores = output["stores"]
                     mandatory = ["graph", "docs", "sql"]
@@ -530,7 +556,7 @@ class OntologyBuilder:
                 principal, space, node_type, node_id, props, text, pack_id=pack_id, pack_row=pack_row,
                 pack_anchor=pack_anchor, write_vector=write_vector,
                 _expected_current_digest=_expected_current_digest, _atomic_inner=_atomic_inner,
-                _precomputed_vector=_precomputed_vector, _loader_write=_loader_write,
+                _precomputed_vector=_precomputed_vector, _loader_write=_loader_write, _audit_details=_audit_details,
             )
 
     def _write_node_legs(
@@ -550,6 +576,7 @@ class OntologyBuilder:
         _atomic_inner: bool,
         _precomputed_vector: Any,
         _loader_write: bool,
+        _audit_details: dict[str, Any] | None,
     ) -> dict[str, Any]:
         """검사를 마친 노드를 저장소마다 차례로 쓴다. 실패는 영수증에 적는다."""
         receipt_id = f"rcpt_{uuid.uuid4().hex[:12]}"
@@ -674,7 +701,7 @@ class OntologyBuilder:
                         self._docs.log_event(
                             "node_upsert",
                             subject_id=principal.user_id,
-                            details={"space": space, "node_type": node_type, "node_id": node_id},
+                            details={"space": space, "node_type": node_type, "node_id": node_id, **(_audit_details or {})},
                         )
                         output["stores"]["audit"] = "ok"
                     else:
@@ -751,6 +778,80 @@ class OntologyBuilder:
             record_pack_write(self._sql, pack_id, ingested=not pack_anchor, row=pack_row)
         logger.info("Node added: %s/%s (%s)", space, node_id, node_type)
         return output
+
+    def claim_status_change(self, node_id: str, status: str) -> ClaimStatusChange:
+        """Read a stored claim and check the change of its status (#1090). It writes nothing.
+
+        ``set_claim_status`` checks the evidence of a promotion, because that check needs the
+        write lock. The digest is read before the properties: when the node changes after
+        that, the write finds another digest and refuses.
+        """
+        from opencrab.auth import current_principal
+        from opencrab.pack.load import _same_pack_source
+        from opencrab.pack.read_scope import read_scope
+
+        claim_status.check_name(status)
+        principal = current_principal()
+        # A node of a pack that the caller cannot read gives the answer of an absent node.
+        row = self._graph.get_node_by_id_scoped(node_id, sorted(read_scope(self._sql, principal)))
+        if row is None:
+            raise claim_status.ClaimNotFoundError("no claim with this node_id")
+        if is_reserved(node_id):
+            raise claim_status.ClaimStatusError("a recorded revision does not change")
+        if row["node_type"] != claim_status.CLAIM:
+            raise claim_status.ClaimStatusError("only a node of the type Claim has this status")
+        authorize(self._sql, principal, str(row.get("pack_id") or ""))
+        digest = self._graph.get_node_digest(node_id)
+        stored = self._graph.get_node(claim_status.CLAIM, node_id)
+        if stored is None or not digest:
+            raise claim_status.ClaimStatusConflictError("the stored claim cannot be read; read it again and retry")
+        pack_id = str(stored.get("pack_id") or "")
+        before = claim_status.status_of(stored)
+        claim_status.check_change(before, status)
+        # The graph puts the space into the properties. The other stores do not have it there.
+        properties = {key: value for key, value in stored.items() if key != "space"}
+        if before != status:
+            properties["status"] = status
+        return ClaimStatusChange(
+            node_id=node_id, before=before, after=status, space=stored.get("space") or "claim", pack_id=pack_id,
+            properties=properties, digest=digest,
+            # A source with the id of the claim owns the vector of that id (#529).
+            write_vector=not _same_pack_source(self._docs, node_id, pack_id),
+        )
+
+    def set_claim_status(self, node_id: str, status: str) -> dict[str, Any]:
+        """Change the status of a stored claim, and nothing else of it (#1090).
+
+        Call it with the write lock held. The same status again writes the documents and the
+        vector again, so a request that some store refused can be sent again. Returns the
+        receipt of ``add_node`` with ``previous_status``, ``status`` and notes for the caller.
+        Raises ``ClaimStatusError`` when a rule refuses the change, and ``NodeIdentityConflict``
+        when the claim changed after it was read. Then nothing was written.
+        """
+        change = self.claim_status_change(node_id, status)
+        if change.before != change.after and change.after == claim_status.PROMOTED:
+            claim_status.check_evidence(self._graph, node_id, change.pack_id)
+        receipt = self.add_node(
+            change.space, claim_status.CLAIM, node_id, change.properties, pack_id=change.pack_id, origin="server",
+            write_vector=change.write_vector, _expected_current_digest=change.digest,
+            _audit_details={"status_from": change.before, "status_to": change.after},
+        )
+        stores = receipt["stores"]
+        return {
+            "node_id": node_id, "pack_id": change.pack_id, "previous_status": change.before, "status": change.after,
+            "receipt_id": receipt["receipt_id"], "receipt_ts": receipt["receipt_ts"], "stores": stores,
+            **({"refused": receipt["refused"]} if "refused" in receipt else {}),
+            **({"partial": True, "retry": claim_status.SEND_AGAIN} if store_write_failures(stores) else {}),
+            "note": claim_status.FILE_WINS,
+        }
+
+    def _graph_has_id(self, node_id: str) -> bool:
+        """Does the graph have a node with this id? An unreadable graph gives False."""
+        try:
+            return bool(self._graph.get_node_digest(node_id))
+        except Exception as exc:  # noqa: BLE001 -- the graph write reports the failure of the store
+            logger.warning("graph digest read failed for %s: %s", node_id, type_or_action(exc))
+            return False
 
     def _graph_holds_node(
         self, node_type: str, node_id: str, props: dict[str, Any], space: str, *, _safe_log: bool = False

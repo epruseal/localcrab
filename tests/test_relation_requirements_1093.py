@@ -244,7 +244,9 @@ def test_only_the_named_direction_and_space_count(declare):
 def test_the_rows_of_the_store_itself_are_not_judged():
     count = RequirementCount()
     evidence = ("e", "Evidence", "evidence")
-    for own in ("vrev:1", "ver:1", "evt:1", "dataset:p"):
+    count.add_edge("supports", ("dataset:p", "Dataset", "evidence"), ("c", "Claim", "claim"))
+    assert count.judge("dataset:p", "Dataset") == []
+    for own in ("vrev:1", "ver:1", "evt:1"):
         count.add_edge("supports", evidence, (own, "Claim", "claim"))
         count.add_edge("supports", (own, "Evidence", "evidence"), ("c", "Claim", "claim"))
         assert (count.unmet(own, "Claim"), count.judge(own, "Claim")) == ([], [])
@@ -252,6 +254,8 @@ def test_the_rows_of_the_store_itself_are_not_judged():
     assert [str(rule) for rule in count.judge("c", "Claim")] == ["at least 1 supports from evidence"]
     count.add_edge("supports", evidence, ("c", "Claim", "claim"))
     assert count.unmet("c", "Claim") == []
+    # 앵커와 같은 꼴의 id를 가진 다른 유형은 보통 노드다(#1090).
+    assert [str(rule) for rule in count.unmet("dataset:c", "Claim")] == ["at least 1 supports from evidence"]
 
 
 @pytest.mark.parametrize("env", ["single", "five"], indirect=True)
@@ -330,8 +334,8 @@ def test_the_score_counts_what_the_loader_stores(tmp_path):
     assert _grade(tmp_path, nodes, [_link("ev-1", "SUPPORTS", "c")])["sections"]["trace"] == 11
     assert _grade(tmp_path, nodes, [_link("p", "EVIDENCED_BY", "ev-1")])["sections"]["trace"] == 0
     refused = _row("c2", "claim", "Claim", properties={"node_digest": "x"})  # 저장되지 않는 노드는 채운 것이 아니다
-    own = [_row("vrev:1", "claim", "Claim"), _row("dataset:x", "claim", "Claim")]  # 판정하지 않는 노드는 분모에도 없다
-    links = [_link("ev-1", "SUPPORTS", key) for key in ("c", "c2", "vrev:1", "dataset:x")]
+    own = [_row("vrev:1", "claim", "Claim")]  # 판정하지 않는 노드는 분모에도 없다
+    links = [_link("ev-1", "SUPPORTS", key) for key in ("c", "c2", "vrev:1")]
     assert "(1/2 = 50%)" in _grade(tmp_path, [*nodes[:2], refused, *own], links)["report"][3]
     nodes[0]["node_type"] = "TextUnit"  # 파일의 이 유형은 개념 공간의 Topic으로 저장된다
     assert _grade(tmp_path, nodes, [_link("ev-1", "SUPPORTS", "c")])["sections"]["trace"] == 0

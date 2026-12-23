@@ -478,6 +478,7 @@ from .graph import (  # noqa: E402
     ontology_list_edges,
     ontology_list_nodes,
     ontology_manifest,
+    ontology_set_claim_status,
 )
 from .harness import harness_promotion_apply  # noqa: E402
 from .pack import (  # noqa: E402
@@ -539,6 +540,7 @@ __all__ = [
     "ontology_manifest",
     "ontology_query",
     "ontology_record_versions",
+    "ontology_set_claim_status",
     "ontology_versions",
     "pack_create",
     "pack_diagnose_residue",

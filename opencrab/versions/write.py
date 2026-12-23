@@ -741,6 +741,19 @@ def require_incarnation(found: str | int, expected: str | int | None) -> None:
         raise PackWriteRejectedError("the pack was made again after the call started")
 
 
+def _refuse_promoted(batch: Batch) -> None:
+    """클라이언트는 새 주장을 promoted로 기록하지 못한다(#1090). 파일의 적재는 파일이 정본이라 보지 않는다."""
+    from opencrab.ontology.claim_status import ClaimStatusError, refuse_new_promoted
+
+    for item in batch.items:
+        try:
+            refuse_new_promoted(item.node_type, item.target_properties)
+            if item.content is not None:
+                refuse_new_promoted(item.content.node_type, item.content.properties)
+        except ClaimStatusError as exc:
+            raise VersionWriteError("invalid_request", item=item.index, version_id=item.version_id, detail=str(exc)) from exc
+
+
 def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any,
                     channel: str, hybrid: Any = None, loader_build: Any = None,
                     migration: Any = None, expected_incarnation: str | int | None = None) -> dict[str, Any]:
@@ -757,6 +770,8 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
     if loader_build is not None and channel != "loader":
         raise ValueError("loader_build is only for the loader channel")
     parsed = parse_batch(batch)
+    if channel != "loader":
+        _refuse_promoted(parsed)
     if migration is not None and (loader_build is None or parsed.dry_run):
         raise _unavailable("migration requires an approved loader build")
     from opencrab.versions import pg_delete
