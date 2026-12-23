@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from opencrab.ontology.query import HybridQuery
 from opencrab.stores.sqlite_vec_store import SqliteVecStore
 from opencrab.versions import admin
 from scripts import recover_source_vectors as recovery
@@ -212,6 +213,19 @@ def test_a_stop_between_the_commit_and_the_record_needs_a_new_plan(single, tmp_p
     assert _vector(single)[:3] == good[:3]
 
 
+def test_a_plan_without_the_pack_generation_is_refused(single, tmp_path, capsys):
+    """앞 판이 만든 실행 기록에는 세대가 없다."""
+    _damage(single)
+    tool = Tool(single, tmp_path, capsys)
+    assert tool()[0] == 0
+    path = tool.run_dir / "manifest.json"
+    value = json.loads(path.read_text("utf-8"))
+    del value["pack_incarnations"]
+    path.write_text(json.dumps(value), encoding="utf-8")
+    code, _out, err = tool.apply()
+    assert code == 1 and "no pack generations" in err and list(tool.sets.iterdir()) == [], err
+
+
 def test_a_version_source_is_not_planned(single, tmp_path, capsys):
     assert admin.install_apply(single.settings)["result"] == "installed"
     single.admin.record(batch(law_item(body="body", chunks=["one chunk"]), pack=A))
@@ -310,17 +324,41 @@ def test_a_source_without_a_pack_stays_in_the_single_file(dep, monkeypatch):
 
 
 @pytest.mark.parametrize(("name", "line"), [
-    ("documents", "Ingested: 0/"), ("nodes", "Nodes: 0 ok"), ("vectors", "Ingested: 0/"), ("policies", "Policy seed failed"),
+    ("documents", "Ingested: 0/"), ("nodes", "Nodes: 0 ok"), ("vectors", "Ingested: 0/"),
+    ("policies", "Policy seed failed"), ("edges", "FAIL user-alice-[owns]->doc-spec"),
 ])
 def test_a_failed_store_changes_the_exit_code(dep, monkeypatch, name, line):
     def fail(*args: Any, **kwargs: Any) -> None:
         raise RuntimeError("injected")
 
     target, method = {"documents": (dep.docs, "upsert_source"), "nodes": (dep.docs, "upsert_node_doc"),
-                      "vectors": (dep.embedder, "before"), "policies": (dep.sql, "set_policy")}[name]
+                      "vectors": (dep.embedder, "before"), "policies": (dep.sql, "set_policy"),
+                      "edges": (dep.graph, "upsert_edge")}[name]
     monkeypatch.setattr(target, method, fail)
     code, out = dep.seed(monkeypatch)
     assert code == 3 and line in out and "Seed incomplete" in out and "Seed complete!" not in out, out
+
+
+@pytest.mark.parametrize("dep", ["single"], indirect=True)
+def test_a_pack_that_takes_no_writes_is_named_as_the_reason(dep, monkeypatch):
+    dep.rows("INSERT INTO pack_delete_operations(operation_id, pack_id, incarnation, state) "
+             f"SELECT 'op', pack_id, incarnation, 'pending' FROM packs WHERE pack_id = '{PACK}'")
+    code, out = dep.seed(monkeypatch)
+    assert code == 3 and "Nodes: 0 ok" in out and "Ingested: 0/" in out, out
+    assert out.count("refused: pack_changed") >= len(seed_ontology.NODES) + len(seed_ontology.INGEST_TEXTS), out
+
+
+@pytest.mark.parametrize("dep", ["five", PG_MODE], indirect=True)
+def test_the_rebuild_worker_stops_before_the_stores_close(dep, monkeypatch):
+    """DB 노드 색인이 없으면 쓰기가 재구축 스레드를 띄운다. 닫은 저장소를 읽지 않게 먼저 멈춘다."""
+    monkeypatch.setenv("OPENCRAB_BM25_DB_INDEX", "0")
+    monkeypatch.setenv("OPENCRAB_BM25_DEBOUNCE", "0")
+    seen: list[bool] = []
+    real = HybridQuery.stop_bm25_worker
+    monkeypatch.setattr(HybridQuery, "stop_bm25_worker",
+                        lambda self, timeout=None: seen.append(real(self, timeout)) or seen[-1])
+    assert dep.seed(monkeypatch)[0] == 0
+    assert seen == [True]
 
 
 @pytest.mark.parametrize("dep", ["five"], indirect=True)

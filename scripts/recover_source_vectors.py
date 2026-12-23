@@ -338,6 +338,10 @@ def apply(
         raise RecoveryError("principal does not match dry-run manifest")
     if manifest.get("vector_identity") != vector_identity(vector):
         raise RecoveryError("vector store does not match dry-run manifest")
+    if getattr(sql, "shared_file", None) is not None and (
+            not isinstance(manifest.get("pack_incarnations"), dict)
+            or {target["pack_id"] for target in targets} - set(manifest["pack_incarnations"])):
+        raise RecoveryError("recovery manifest has no pack generations; run a new dry-run")
     backup = backup_runner(backup_to)
     if not isinstance(backup, dict) or not backup.get("verified"):
         raise RecoveryError("backup did not verify")
@@ -370,7 +374,7 @@ def apply(
                 write_manifest(manifest_path, manifest)
                 continue
             if source_digest != target["source_digest"] or vector_digest != target["vector_digest"]:
-                raise RecoveryError("approved source or vector changed after dry-run")
+                raise RecoveryError("approved source or vector changed after dry-run; run a new dry-run")
             if getattr(sql, "shared_file", None) is None:
                 # A failed check cannot undo this write, so a new run must not write again.
                 target["state"] = "written"

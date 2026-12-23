@@ -15,11 +15,13 @@ import logging
 import sys
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 # Allow running directly from scripts/ directory
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
@@ -180,6 +182,16 @@ INGEST_TEXTS: list[tuple[str, str, dict]] = [
 # ---------------------------------------------------------------------------
 
 
+def _failure_text(receipt: Any, kind: str) -> str:
+    """The stores that did not take this write, and why. An empty text means that it is stored."""
+    from opencrab.ontology.builder import load_write_failures
+
+    failures = [f"{store}: {status}" for store, status in load_write_failures(receipt, kind)]
+    if failures and receipt.get("refused"):
+        failures.append(f"refused: {receipt['refused']}")
+    return "; ".join(failures)
+
+
 def seed(pack_id: str | None = None) -> int:
     """Write the example data and return the exit code.
 
@@ -193,7 +205,7 @@ def seed(pack_id: str | None = None) -> int:
     from opencrab.cli import EXIT_PARTIAL_FAILURE
     from opencrab.config import get_settings
     from opencrab.locking import write_lock
-    from opencrab.ontology.builder import OntologyBuilder, load_write_failures
+    from opencrab.ontology.builder import OntologyBuilder
     from opencrab.ontology.query import HybridQuery
     from opencrab.ontology.rebac import ReBACEngine
     from opencrab.pack.ownership import resolve_write_pack
@@ -210,7 +222,7 @@ def seed(pack_id: str | None = None) -> int:
 
     # Init stores via factory to respect STORAGE_MODE
     # Built inside a boundary that closes them (#140).
-    graph = vector = docs = sql = None
+    graph = vector = docs = sql = hybrid = None
     try:
         graph = make_graph_store(cfg)
         vector = make_vector_store(cfg)
@@ -252,11 +264,10 @@ def seed(pack_id: str | None = None) -> int:
                 try:
                     with write_lock(cfg.local_data_dir):
                         result = builder.add_node(space, node_type, node_id, props, pack_id=target_pack_id)
-                    failures = load_write_failures(result, "node")
-                    if not failures:
+                    detail = _failure_text(result, "node")
+                    if not detail:
                         node_ok += 1
                     else:
-                        detail = "; ".join(f"{store}: {status}" for store, status in failures)
                         console.print(f"  [red]FAIL[/red] {node_id}: {detail}")
                         node_fail += 1
                 except Exception as exc:
@@ -276,15 +287,14 @@ def seed(pack_id: str | None = None) -> int:
                 try:
                     with write_lock(cfg.local_data_dir):
                         result = builder.add_edge(from_space, from_id, relation, to_space, to_id, pack_id=target_pack_id)
-                    failures = load_write_failures(result, "edge")
-                    if not failures:
+                    detail = _failure_text(result, "edge")
+                    if not detail:
                         edge_ok += 1
                     else:
-                        detail = "; ".join(f"{store}: {status}" for store, status in failures)
-                        console.print(f"  [red]FAIL[/red] {from_id}-[{relation}]->{to_id}: {detail}")
+                        console.print("  [red]FAIL[/red]", escape(f"{from_id}-[{relation}]->{to_id}: {detail}"))
                         edge_fail += 1
                 except Exception as exc:
-                    console.print(f"  [red]FAIL[/red] {from_id}-[{relation}]->{to_id}: {exc}")
+                    console.print("  [red]FAIL[/red]", escape(f"{from_id}-[{relation}]->{to_id}: {exc}"))
                     edge_fail += 1
                 progress.advance(task)
 
@@ -324,9 +334,9 @@ def seed(pack_id: str | None = None) -> int:
                         metadata=meta, pack_id=target_pack_id,
                     )
                 # The receipt of a source has the stores of its graph node and also "documents".
-                failures = load_write_failures(receipt, "node")
-                if failures:
-                    raise RuntimeError("; ".join(f"{store}: {status}" for store, status in failures))
+                detail = _failure_text(receipt, "node")
+                if detail:
+                    raise RuntimeError(detail)
                 ingest_ok += 1
                 console.print(f"  [green]OK[/green] {source_id} ({len(text)} chars)")
             except Exception as exc:
@@ -372,13 +382,17 @@ def seed(pack_id: str | None = None) -> int:
     finally:
         from opencrab.locking import close_quietly
 
+        # Without the database index of nodes, a write starts a thread that reads the stores.
+        # The stores stay open when that thread does not stop.
+        idle = hybrid is None or hybrid.stop_bm25_worker(timeout=10)
         for _store, _what in (
             (vector, "vector store"),
             (docs, "doc store"),
             (graph, "graph store"),
             (sql, "sql store"),
         ):
-            close_quietly(_store, _what)
+            if idle:
+                close_quietly(_store, _what)
 
 
 if __name__ == "__main__":
