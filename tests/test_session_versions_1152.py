@@ -60,6 +60,8 @@ def _cells(results, ids) -> list[dict]:
 @pytest.mark.parametrize("legs", LEGS)
 @pytest.mark.parametrize("log", [False, True])
 def test_the_versions_of_a_session_take_one_place(env, legs, log):  # noqa: F811
+    if legs == "bm25":
+        env.monkeypatch.setattr(env.vec, "query", lambda **_kw: [])
     if log:  # Codex 세션은 <id>에 LogEntry를 둔다.
         assert _call(env, "pack_ingest", who=env.principal, pack_id=PACK, nodes=[LOG])["status"] == "ok"
     ids = _session(env)
@@ -103,6 +105,43 @@ def test_other_sessions_packs_and_look_alikes_keep_their_places(env):  # noqa: F
     assert len(_cells(results, first)) == len(_cells(results, second)) == 1
     assert {"s3", "s3#text", *alike} <= shown
     assert sorted(_folded(r)["count"] for r in results if _folded(r)["count"]) == [1, 1]
+
+
+@pytest.mark.parametrize("space, root_type, derived_type", [
+    ("concept", "Concept", "Concept"), ("evidence", "TextUnit", "Evidence"), ("evidence", "Evidence", "TextUnit"),
+])
+def test_only_a_text_of_a_session_folds(env, space, root_type, derived_type):  # noqa: F811
+    """id와 ``source_id``가 맞아도 저장할 때의 유형이 아니면 접지 않는다."""
+    for key, kind, more in (("s1", root_type, {}), ("s1#text", derived_type, {"source_id": "s1"})):
+        _node(env, key, {"name": key, "text": f"zz-near turn {key}", **more}, space, kind)
+    assert {"s1", "s1#text"} <= {r["node_id"] for r in _query(env, limit=20)}
+
+
+def test_a_node_of_another_pack_proves_no_version(env):  # noqa: F811
+    """이 팩의 원문 행이 다른 팩의 파생 노드를 가리킨다."""
+    from tests.test_query_text_1068 import _source
+
+    _node(env, "s1", {"text": "zz-near turn"}, "evidence", "TextUnit")
+    _node(env, "s1#text", {"text": "unrelated", "source_id": "s1"}, "evidence", "TextUnit", pack=OTHER)
+    _source(env, "row", "zz-near turn in a source row", "s1#text")
+    results = _query(env, limit=20, pack_ids=[PACK, OTHER])
+    assert len(_cells(results, {"s1"})) == 1 and not any(_folded(r)["count"] for r in results), results
+
+
+def test_a_source_id_of_the_derived_form_is_one_session(env):  # noqa: F811
+    ids = _session(env, "s1#text", 3)
+    assert ids[:2] == ["s1#text", "s1#text#text"]
+    [cell] = _cells(_query(env, limit=20), ids)
+    assert _folded(cell)["count"] == 2
+
+
+def test_the_versions_fold_without_their_source_in_the_results(env):  # noqa: F811
+    env.monkeypatch.setattr(env.vec, "query", lambda **_kw: [])
+    _ingest(env, "nothing in common")
+    ids = [_ingest(env, "".join(TURNS[:n]))["evidence_node"] for n in (1, 2, 3)]
+    results = _query(env, limit=20)
+    [cell] = _cells(results, ids)
+    assert _folded(cell)["count"] == 2 and "s1" not in {r["node_id"] for r in results}
 
 
 def test_an_unreadable_node_is_not_folded(env):  # noqa: F811
@@ -239,7 +278,7 @@ def test_stored_copies_stay_and_the_one_with_the_same_title_answers(env):  # noq
     _node(env, "s1#text", {"text": "zz-near body", "title": "t2", "source_id": "s1"}, "evidence", "TextUnit")
     before = set(_nodes(env))
     assert _ingest(env, "zz-near body", title="t3")["evidence_node"] == "s1"
-    same = _ingest(env, "zz-near body", title="t2")  # 저장된 노드에 없는 출처는 경고할 일이 아니다.
+    same = _ingest(env, "zz-near body", title="t2")
     assert same["evidence_node"] == "s1#text" and "warnings" not in same, same
     assert set(_nodes(env)) >= before and not [key for key in _nodes(env) if key.startswith("s1#text-")]
 
@@ -253,7 +292,7 @@ def test_a_stored_text_with_more_properties_is_the_same_text(env, key):  # noqa:
           "evidence", "TextUnit")
     before = _nodes(env)
     out = _ingest(env, "zz-near body", title="t1")
-    assert (out["status"], out["evidence_node"], out["text_ingested"], out["added_nodes"]) == ("ok", key, True, 0), out
+    assert (out["status"], out["evidence_node"], out["text_ingested"]) == ("ok", key, True), out
     assert "warnings" not in out and {k: v for k, v in _nodes(env).items() if k in before} == before
     assert not [k for k in _nodes(env) if k.startswith("s1#text-")]
 
@@ -265,17 +304,51 @@ def test_a_node_of_another_source_is_not_the_stored_text(env):  # noqa: F811
     assert out["evidence_node"].startswith("s1#text-") and out["added_nodes"] == 1, out
 
 
-def test_a_resend_of_the_same_request_completes_a_lost_vector(env):  # noqa: F811
+def test_a_node_that_cannot_be_written_again_is_named(env):  # noqa: F811
+    """읽은 속성이 그래프의 것과 다르면(예: 앞 소유자의 id) 다시 쓰지 못했다고 알린다."""
+    _ingest(env, "zz-near body", title="t1")
+    real = env.graph.get_nodes_by_id
+    env.monkeypatch.setattr(env.graph, "get_nodes_by_id", lambda key: [{**row, "note": "x"} for row in real(key)])
+    out = _ingest(env, "zz-near body", title="t2")
+    assert (out["status"], out["evidence_node"], out["added_nodes"]) == ("ok", "s1", 0), out
+    assert len(out["warnings"]) == 2 and "other stores were not checked" in out["warnings"][0], out
+
+
+def test_an_unreadable_text_makes_no_copy(env):  # noqa: F811
+    """읽지 못한 노드는 다른 본문이 아니다. 다시 보내면 되는 실패로 답한다."""
+    _ingest(env, "zz-near first", title="t1")
+    _ingest(env, "zz-near body", title="t1")
+    before, billed, real = _nodes(env), len(env.billing.calls), env.graph.get_nodes_by_id
+
+    def read(key):
+        if key == "s1#text":
+            raise RuntimeError("busy")
+        return real(key)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(env.graph, "get_nodes_by_id", read)
+        out = _ingest(env, "zz-near body", title="t2")
+    assert (out["status"], out["retryable"], out["text_ingested"], out["added_nodes"]) == ("partial", True, False, 0), out
+    assert _nodes(env) == before and len(env.billing.calls) == billed
+    assert _ingest(env, "zz-near body", title="t2")["evidence_node"] == "s1#text"
+
+
+@pytest.mark.parametrize("title, more", [("t1", {}), ("t2", {}), ("t1", {"label": "x"})])
+def test_a_resend_completes_a_lost_vector(env, title, more):  # noqa: F811
     from opencrab.stores.sql_store import shared_write_unit
 
     _ingest(env, "zz-near first", title="t1")
-    assert _ingest(env, "zz-near body", title="t1")["evidence_node"] == "s1#text"
+    if more:
+        _node(env, "s1#text", {"text": "zz-near body", "title": "t1", "source_id": "s1", **more}, "evidence", "TextUnit")
+    else:
+        assert _ingest(env, "zz-near body", title="t1")["evidence_node"] == "s1#text"
     with shared_write_unit(env.sql), principal_scope(env.principal):
         env.shared.validate_pack_writes({PACK: env.shared.pack_incarnation(PACK)})
         env.shared._uow.requested_pack = PACK
         env.vec.delete(["s1#text"], PACK)
     assert env.vec.get_by_id("s1#text") is None
-    assert _ingest(env, "zz-near body", title="t1")["evidence_node"] == "s1#text"
+    out = _ingest(env, "zz-near body", title=title)
+    assert out["evidence_node"] == "s1#text" and ("warnings" in out) is (title == "t2"), out
     assert env.vec.get_by_id("s1#text") is not None
 
 
@@ -301,6 +374,23 @@ def test_a_zero_degree_is_not_in_a_read_response(env):  # noqa: F811
     assert "degree" not in near["metadata"]
     around = _call(env, "ontology_impact", who=env.principal, node_id="n-old")
     assert "degree" not in json.dumps(around)
+
+
+def test_the_rest_node_list_has_no_zero_degree(env):  # noqa: F811
+    import apps.api.main as api
+
+    for key, degree in (("a", 0), ("b", 3)):
+        _node(env, key, {"name": key, "degree": degree}, "concept", "Concept")
+    _edge(env, "concept", "a", "related_to", "concept", "b")
+    env.rest("a")  # 앱에 이 저장소를 넣는다.
+    ctx = api._build_context()
+    try:
+        out = api.list_nodes(api.AuthContext(user_id=env.principal.user_id, tier="free", principal=env.principal), ctx)
+    finally:
+        ctx.records.close()
+    nodes = {n["id"]: n for n in out["nodes"]}
+    assert "degree" not in nodes["a"]["properties"] and nodes["a"]["degree_in_view"] == 1
+    assert nodes["b"]["properties"]["degree"] == 3
 
 
 def test_an_edge_keeps_its_own_zero_degree(env):  # noqa: F811

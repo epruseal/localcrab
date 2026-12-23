@@ -27,7 +27,7 @@ from opencrab.common.graph_identity import (
 from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.common.text import slugify
 from opencrab.observability.error_origin import receipt_text, type_or_action
-from opencrab.pack.fork_remap import TEXT_DIGEST_CHARS, derive_text_id
+from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, TEXT_DIGEST_CHARS, derive_text_id
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
     REJECT_DERIVED_CONFLICT,
@@ -222,12 +222,6 @@ def _edge_probe_conflict(ctx: dict[str, Any], from_type: str, from_id: str, rela
 _identity_reject_message = identity_reject_message
 
 
-# #470, #488: node types at ``source_id`` that may have text stored next to them
-# under a derived id. A LogEntry is the Codex session record. A TextUnit is an
-# earlier text of the same source, for example the first text of a Claude session.
-_DERIVABLE_SOURCE_TYPES = ("LogEntry", "TextUnit")
-
-
 def _derivable_source(ctx: dict[str, Any], node_id: str, pack_id: str) -> bool | None:
     """Is ``node_id`` a readable same-pack evidence LogEntry or TextUnit? (#470, #480, #488)
 
@@ -235,7 +229,7 @@ def _derivable_source(ctx: dict[str, Any], node_id: str, pack_id: str) -> bool |
     other conflict stays a rejection.
 
     ``True``: exactly one readable row, a same-pack evidence node of a type in
-    ``_DERIVABLE_SOURCE_TYPES``.
+    ``DERIVABLE_SOURCE_TYPES``.
     ``False``: the answer is final. The call has no pack id, or exactly one
     readable row is another type, space or pack.
     ``None``: cannot tell. The read method is missing or raised, the result is
@@ -257,7 +251,7 @@ def _derivable_source(ctx: dict[str, Any], node_id: str, pack_id: str) -> bool |
     if row.get("property_decode_error"):
         return None
     return (
-        row.get("node_type") in _DERIVABLE_SOURCE_TYPES
+        row.get("node_type") in DERIVABLE_SOURCE_TYPES
         and row.get("space") == "evidence"
         and row.get("pack_id") == pack_id
     )
@@ -277,34 +271,62 @@ def _text_node_props(pack_id: str, text: str, meta: dict[str, Any]) -> dict[str,
     }
 
 
+class _TextUnreadableError(RuntimeError):
+    """A node that can hold the text of the request could not be read (#1152)."""
+
+
 def _same_text_node(
     ctx: dict[str, Any], pack_id: str, source_id: str, node_props: dict[str, Any],
-) -> tuple[str, bool] | None:
+) -> tuple[str, dict[str, Any]] | None:
     """The stored TextUnit of this source that already has the request's text (#1152).
 
-    Return its id and whether it has the request's title. A node with that title comes
-    first. ``None``: no such node, or it could not be read.
+    Return its id and its stored properties. The caller writes these properties again, so
+    the graph accepts the node and the other stores get what an earlier write missed. A
+    node with the request's title comes first. ``None``: no such node.
+    Raise ``_TextUnreadableError`` when a node could not be read and no other one has the text.
     """
-    found: tuple[str, bool] | None = None
+    found: tuple[str, dict[str, Any]] | None = None
+    unread = False
     for slot in (source_id, *_derived_text_ids(source_id, node_props["text"])):
+        if slot is None:
+            continue
         try:
-            rows = ctx["graph"].get_nodes_by_id(slot) if slot is not None else []
-        except Exception:  # noqa: BLE001 -- the ordinary write then decides
+            rows = ctx["graph"].get_nodes_by_id(slot)
+        except Exception:  # noqa: BLE001 -- cannot tell
+            unread = True
             continue
-        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        if not isinstance(rows, list) or len(rows) > 1 or any(row.get("property_decode_error") for row in rows):
+            unread = True
             continue
-        row = rows[0]
+        if not rows:
+            continue
+        kept = dict(rows[0])
+        place = (kept.pop("space", None), kept.pop("node_type", None), kept.pop("pack_id", None))
+        kept.pop("owner_id", None)  # The write gate sets it again.
         if (
-            row.get("property_decode_error")
-            or (row.get("space"), row.get("node_type"), row.get("pack_id")) != ("evidence", "TextUnit", pack_id)
-            or row.get("text") != node_props["text"]
-            or (slot != source_id and row.get("source_id") != source_id)
+            place != ("evidence", "TextUnit", pack_id)
+            or kept.get("text") != node_props["text"]
+            or (slot != source_id and kept.get("source_id") != source_id)
         ):
             continue
-        if row.get("title") == node_props.get("title"):
-            return slot, True
-        found = found or (slot, False)
+        if kept.get("title") == node_props.get("title"):
+            return slot, kept
+        found = found or (slot, kept)
+    if found is None and unread:
+        raise _TextUnreadableError(source_id)
     return found
+
+
+class _PlannedRows:
+    """The graph as the text of a request sees it: the nodes of the request come first."""
+
+    def __init__(self, graph: Any) -> None:
+        self._graph = graph
+        self.rows: dict[str, dict[str, Any]] = {}
+
+    def get_nodes_by_id(self, node_id: str) -> list[dict[str, Any]]:
+        row = self.rows.get(node_id)
+        return self._graph.get_nodes_by_id(node_id) if row is None else [row]
 
 
 def _content_texts(
@@ -321,7 +343,8 @@ def _content_texts(
     from opencrab.pack.prepared_write import planned_node
 
     graph = ctx["graph"]
-    planned: dict[str, tuple[str | None, str, str]] = {}  # id마다 먼저 쓸 노드의 지문, 공간, 형
+    planned: dict[str, str | None] = {}  # id마다 먼저 쓸 노드의 지문
+    seen = _PlannedRows(graph)
     for item in nodes or []:
         try:
             node = {key: _clean_str(item.get(key, "")) for key in ("space", "node_type", "node_id")}
@@ -333,8 +356,10 @@ def _content_texts(
             continue
         if _node_probe_conflict(ctx, node["space"], node["node_type"], node["node_id"], pack_id):
             continue
-        first = planned.setdefault(node["node_id"], (digest, node["space"], node["node_type"]))
-        if made and first[0] == digest:  # 다르면 앞 노드가 먼저 쓰여 그래프가 이 노드를 거부한다.
+        if node["node_id"] not in planned:
+            planned[node["node_id"]] = digest
+            seen.rows[node["node_id"]] = {**props, "space": node["space"], "node_type": node["node_type"]}
+        if made and planned[node["node_id"]] == digest:  # 다르면 앞 노드가 먼저 쓰여 그래프가 이 노드를 거부한다.
             yield [made]
 
     if not (text and source_id) or is_reserved_id(source_id):
@@ -345,34 +370,40 @@ def _content_texts(
             yield [text]
         return
     props = _text_node_props(pack_id, text, _clean_meta(metadata))
-    for slot in (source_id, *_derived_text_ids(source_id, text)):
-        if slot is None or _node_probe_conflict(ctx, "evidence", "TextUnit", slot, pack_id):
-            return
+
+    def made_at(slot: str, slot_props: dict[str, Any]) -> str | None:
+        """이 자리에 쓸 때 임베딩할 글. ``None``이면 그래프가 신원 충돌로 거부한다."""
         node = {
             "space": "evidence", "node_type": "TextUnit", "node_id": slot,
-            "properties": props if slot == source_id else {**props, "source_id": source_id},
+            "properties": slot_props if slot == source_id else {**slot_props, "source_id": source_id},
         }
-        first = planned.get(slot)  # 같은 요청의 노드가 먼저 이 id를 쓴다.
         try:
             made, digest = planned_node(graph, principal, pack_id, node)
-            taken = first is not None and first[0] != digest
         except NodeIdentityConflict:
-            taken = True
+            return None
+        return made if planned.get(slot, digest) == digest else None  # 같은 요청의 노드가 먼저 이 id를 쓴다.
+
+    slots: list[tuple[str | None, dict[str, Any]]] = [(source_id, props)]
+    for slot, slot_props in slots:
+        if slot is None or _node_probe_conflict(ctx, "evidence", "TextUnit", slot, pack_id):
+            return
+        try:
+            made = made_at(slot, slot_props)
         except ValueError:
             return
-        if not taken:
+        if made is not None:
             embeddings.expect("text", slot)
             yield [made]
             return
-        if slot == source_id and not (
-            _derivable_source(ctx, slot, pack_id) if first is None
-            else first[1] == "evidence" and first[2] in _DERIVABLE_SOURCE_TYPES
-        ):
-            return
-        if slot == source_id and first is None:
-            stored = _same_text_node(ctx, pack_id, source_id, props)
-            if stored is not None and (stored[0] == source_id or not stored[1]):
-                return  # 저장된 글이다. 쓰기가 새 노드를 만들지 않는다(#1152).
+        if len(slots) == 1:  # 원문 id가 충돌했다. 쓰기와 같은 함수로 다음 자리를 정한다.
+            view = {**ctx, "graph": seen}
+            if not _derivable_source(view, source_id, pack_id):
+                return
+            try:
+                stored = _same_text_node(view, pack_id, source_id, props)
+            except _TextUnreadableError:
+                return
+            slots += [stored] if stored is not None else [(key, props) for key in _derived_text_ids(source_id, text)]
 
 
 # The receipt keys that confirm a saved text. ``sql`` (the registry) holds ids only, but the
@@ -397,12 +428,12 @@ def _store_text_under_derived_id(
     *, defer_conflict: bool = False,
     create_load: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """Write ``node_props`` as a new evidence/TextUnit at ``derived_id`` (#470).
+    """Write ``node_props`` as an evidence/TextUnit at ``derived_id`` (#470).
 
     The write is the ordinary ``add_node`` path. Ownership, the graph
     create-or-verify rule and the doc and vector fan-out do not change. The node
     carries ``source_id`` (the id of the source LogEntry or TextUnit), a key that
-    a pack fork remaps.
+    a pack fork remaps. A node at ``source_id`` itself does not carry it (#1152).
 
     Return ``(outcome, receipt)``. The receipt is the result of ``add_node``, or an
     empty dict when no call returned one. The outcome is one of five values.
@@ -422,7 +453,7 @@ def _store_text_under_derived_id(
     """
     from opencrab.ontology.builder import store_write_failures
 
-    props = {**node_props, "source_id": source_id}
+    props = node_props if derived_id == source_id else {**node_props, "source_id": source_id}
     embeddings.decide("text", derived_id)
     try:
         reason = _node_probe_conflict(ctx, "evidence", "TextUnit", derived_id, pack_id)
@@ -539,12 +570,13 @@ def _ingest_into_pack(
         is idempotent and ``evidence_node`` is ``source_id``.
 
         A stored TextUnit of this source can have the same text and another
-        title (#1152). Then the function writes nothing for the text.
-        ``evidence_node`` is that node, ``text_ingested`` is True and
-        ``warnings`` says that its title did not change. When the title is the
-        same too, the write to a derived id runs again and completes a store
-        that an earlier write missed. A node that differs only in other
-        properties stays as it is, without a warning.
+        title or other properties (#1152). Then the function adds no node. It
+        writes that node again with its stored properties, which completes a
+        store that an earlier write missed. ``evidence_node`` is that node and
+        ``text_ingested`` is True. When the title differs, ``warnings`` says
+        that the stored title did not change, and ``added_nodes`` and the
+        billing do not count the write. When a node that can hold the text
+        cannot be read, the function rejects the text and a resend can succeed.
 
         Slot 1 is ``derive_text_id(source_id)``. When that id is too long to
         build, the function rejects the item with ``node_identity_conflict``.
@@ -953,18 +985,12 @@ def _ingest_into_pack(
                 # text to a new TextUnit under a derived id and leaves that node
                 # unchanged.
                 derivable = _derivable_source(ctx, source_id, pack_id)
-                stored = _same_text_node(ctx, pack_id, source_id, node_props) if derivable else None
+                try:
+                    stored = _same_text_node(ctx, pack_id, source_id, node_props) if derivable else None
+                except _TextUnreadableError:
+                    derivable, stored = None, None
                 derived_id, slot2_id = _derived_text_ids(source_id, text) if derivable else (None, None)
-                if stored is not None and (stored[0] == source_id or not stored[1]):
-                    evidence_node = stored[0]
-                    text_ingested = True
-                    stores["evidence_node"] = "ok (text already stored)"
-                    if not stored[1]:
-                        warnings.append(
-                            f"{source_id}: node '{evidence_node}' already has this text, so no node was added "
-                            "and its stored title did not change"
-                        )
-                elif derived_id is None:
+                if stored is None and derived_id is None:
                     # The marker is fixed. store_write_failures() does not read it
                     # as a failure because it has no "error:" or "no match" prefix.
                     # The caller's id spelling cannot change that.
@@ -982,40 +1008,52 @@ def _ingest_into_pack(
                     # ``<id>#text-<digest of the text>``. Each text of a continued
                     # session gets its own TextUnit. A foreign pack at slot 1 stays
                     # a final refusal.
-                    if stored is not None:
-                        derived_id = stored[0]
+                    # #1152: when a node already has the text, that node is written
+                    # again as it is. No other slot is tried.
+                    slot, slot_props = stored or (derived_id, node_props)
+                    retitled = stored is not None and slot_props.get("title") != node_props.get("title")
                     outcome, receipt = _store_text_under_derived_id(
-                        ctx, pack_id, source_id, derived_id, node_props,
+                        ctx, pack_id, source_id, slot, slot_props,
                         node_errors, stores, defer_conflict=True, create_load=create_load,
                     )
-                    if outcome == "occupied" and stored is not None:
-                        # #1152: the node has other properties that the request does not have.
-                        evidence_node = derived_id
-                        stores["evidence_node"] = "ok (text already stored)"
-                    elif outcome == "occupied":
+                    if outcome == "occupied" and stored is None:
                         if slot2_id is None:
-                            node_errors.append(derived_conflict_message(source_id, derived_id))
+                            node_errors.append(derived_conflict_message(source_id, slot))
                             stores["evidence_node"] = "rejected (derived id conflict)"
                             logger.warning(
                                 "_ingest_into_pack: derived id conflict for %s", source_id
                             )
                             outcome = "conflict"
                         else:
-                            derived_id = slot2_id
+                            slot = slot2_id
                             outcome, receipt = _store_text_under_derived_id(
-                                ctx, pack_id, source_id, derived_id, node_props,
+                                ctx, pack_id, source_id, slot, node_props,
                                 node_errors, stores, create_load=create_load,
                             )
                     text_rejected = outcome in ("rejected", "conflict")
                     if outcome == "conflict":
                         final_rejections.append(REJECT_DERIVED_CONFLICT)
-                    if outcome == "stored":
-                        evidence_node = derived_id
+                    if outcome in ("stored", "occupied"):
+                        evidence_node = slot
+                    if outcome == "stored" and not retitled:
                         added_nodes += 1
+                    if outcome == "occupied":
+                        # The stored node has another owner id, for example.
+                        warnings.append(
+                            f"{source_id}: node '{slot}' already has this text, but it could not be written "
+                            "again, so the other stores were not checked"
+                        )
+                    if evidence_node is not None and (retitled or outcome == "occupied"):
+                        stores["evidence_node"] = "ok (text already stored)"
+                    if evidence_node is not None and retitled:
+                        warnings.append(
+                            f"{source_id}: node '{slot}' already has this text, so no node was added "
+                            "and its stored title did not change"
+                        )
                     derived_stores = receipt.get("stores") or {}
                     refused = refused or _refused(receipt)
                     text_ingested = outcome == "occupied" or _text_landed(derived_stores)
-                    if store_write_succeeded(derived_stores, "graph"):
+                    if store_write_succeeded(derived_stores, "graph") and not retitled:
                         billable_write = True
             except Exception as exc:
                 node_errors.append(f"{source_id} (evidence/TextUnit): {safe_tool_error('_ingest_into_pack', exc)}")

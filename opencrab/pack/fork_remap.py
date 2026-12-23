@@ -139,6 +139,10 @@ def remap_id(old: str, salt: str) -> str:
 # #470, #488: suffix of the TextUnit id that stores text rejected because the
 # client's own id already names a LogEntry or another text (a TextUnit).
 TEXT_ID_SUFFIX = "#text"
+# The evidence node types at a source id that can have such a TextUnit. A LogEntry is the
+# Codex session record. A TextUnit is an earlier text of the same source, for example the
+# first text of a Claude session.
+DERIVABLE_SOURCE_TYPES = ("LogEntry", "TextUnit")
 # #483: length of the text digest in the id of slot 2.
 TEXT_DIGEST_CHARS = 16
 

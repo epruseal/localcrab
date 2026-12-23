@@ -205,7 +205,8 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - **`degree`.** 팩의 생산자가 적은 이웃 수다. 서버는 세지 않고, 엣지를 더하거나 지워도 고치지 않는다. 주지 않은
   팩의 노드에는 없다(#1155). 전에 적재한 노드에는 0이 저장되어 있을 수 있다. 이웃이 없다는 뜻이 아니므로 읽기
   응답은 0을 내지 않는다. `where`와 `order_by`는 저장된 값을 본다. 그래서 `{"degree": 0}`은 이런 노드를 고르고,
-  정렬은 0의 자리에 놓는다. 이웃을 보려면 `ontology_impact`나 `ontology_list_edges`를 쓴다.
+  정렬은 0의 자리에 놓는다. `ontology_query`는 그래프로 닿은 결과의 `metadata`에만 노드의 속성을 싣는다. 벡터나 색인이
+  찾은 결과에는 이 값이 없다. 이웃을 보려면 `ontology_impact`나 `ontology_list_edges`를 쓴다.
 - **시각 속성.** 문자열로 견준다. 그래서 한 형식(예: UTC의 ISO 8601)으로 적힌 속성만 시간 순서가 된다.
   `2024. 3. 5.`처럼 자릿수를 채우지 않은 날짜는 시간 순서가 아니다.
 - **`$updated_at`.** 이 저장소가 그 노드의 문서를 마지막으로 쓴 시각이다. 기록의 시각이 아니다. 노드를 다시 쓰면

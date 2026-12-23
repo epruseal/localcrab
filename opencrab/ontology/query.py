@@ -21,6 +21,7 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import chain, zip_longest
@@ -38,7 +39,7 @@ from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
-from opencrab.pack.fork_remap import text_id_source
+from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, text_id_source
 from opencrab.pack.write_gate import public_properties
 from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT
 from opencrab.stores._graph_protocol import GraphStoreExtended
@@ -1524,7 +1525,7 @@ class HybridQuery:
 
         # --- Stage 5: Fold identical stored bodies (#482) and versions of a session (#1152) ---
         # Contract: docs/ARCHITECTURE.md, "질의 결과의 동일 본문 접기".
-        self._tag_sessions(merged, parts_by_node, pack_ids)
+        self._tag_sessions(merged)
         merged = _fold_identical_bodies(merged)
 
         # --- Stage 6: Keep leg top hits in the returned window (#556, #571) ---
@@ -1657,36 +1658,38 @@ class HybridQuery:
             warnings.append(_leg_failure.revisions_unread(len(unread)))
         return QueryOutcome(results=results, warnings=warnings)
 
-    def _tag_sessions(
-        self, items: list[dict[str, Any]], parts: Mapping[str, _result_text.ResultParts], pack_ids: list[str],
-    ) -> None:
+    def _tag_sessions(self, items: list[dict[str, Any]]) -> None:
         """Mark the results that hold versions of one session's text (#1152).
 
         ``pack_ingest`` stores a later text of ``<id>`` under an id of ``derive_text_id``
-        and writes ``<id>`` to its ``source_id``. The id form finds the candidates and the
-        property proves them, because a caller can choose such an id for another node.
+        and writes ``<id>`` to its ``source_id``. The id form finds the candidates. The node
+        in the pack of the result proves them, because a caller can choose such an id for
+        another node. A node that is not a proven version stands for its own id.
         """
-        groups: dict[tuple[str, str], list[tuple[dict[str, Any], str | None]]] = {}
-        for item in items:
-            node_id, pack_id = item.get("node_id"), scope_pack_id(item)
-            if isinstance(node_id, str) and pack_id:
-                source = text_id_source(node_id)
-                groups.setdefault((pack_id, source or node_id), []).append((item, source))
-        for key, group in groups.items():
-            if len(group) < 2:
-                continue
-            found = []
-            for item, source in group:
-                node_id = item["node_id"]
-                if source is not None:
-                    known = parts[node_id].props if node_id in parts else None
-                    if (known or {}).get("source_id") != source:
-                        known = self._read_node(node_id, pack_ids)
-                    if (known or {}).get("source_id") != source:
-                        continue
-                found.append(item)
-            if len(found) > 1:
-                for item in found:
+        named = [
+            (item, node_id, pack_id, text_id_source(node_id)) for item in items
+            if isinstance(node_id := item.get("node_id"), str) and (pack_id := scope_pack_id(item))
+        ]
+        claims = Counter((pack_id, key) for _, node_id, pack_id, source in named for key in (node_id, source) if key)
+
+        def evidence_type(node_id: str, pack_id: str) -> tuple[str | None, dict[str, Any]]:
+            node = self._read_node(node_id, [pack_id]) or {}
+            return node.get("node_type") if node.get("space") == "evidence" else None, node
+
+        versions: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        sources: dict[tuple[str, str], dict[str, Any]] = {}
+        for item, node_id, pack_id, source in named:
+            if source is not None and max(claims[pack_id, source], claims[pack_id, node_id]) > 1:
+                node_type, node = evidence_type(node_id, pack_id)
+                if node_type == "TextUnit" and node.get("source_id") == source:
+                    versions.setdefault((pack_id, source), []).append(item)
+                    continue
+            sources[pack_id, node_id] = item
+        for key, group in versions.items():
+            if key in sources and evidence_type(key[1], key[0])[0] in DERIVABLE_SOURCE_TYPES:
+                group.append(sources[key])
+            if len(group) > 1:
+                for item in group:
                     item[_FOLD_SESSION] = key
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:

@@ -908,10 +908,10 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   검색용으로 합성한 문자열이라 키가 되지 않는다. 키는 병합이 끝난 결과가 모은 본문
   집합이다. 그래서 BM25나 그래프 leg에서 온 결과도 같은 node_id의 벡터나 FTS 결과와
   병합되면 그 본문 키를 받아 접힐 수 있다. 병합이 끝난 뒤 본문 키가 없는 결과는
-  접히지 않는다.
+  본문으로는 접히지 않는다.
 - 한 노드가 병합 동안 저장 본문 여럿을 모으면 키는 그 집합 전체다. rerank 병합과
   flat 병합은 같은 node_id의 저장 본문을 합집합으로 합친다. 두 결과는 pack_id가
-  같고 저장 본문 집합이 정확히 같을 때만 접힌다.
+  같고 저장 본문 집합이 정확히 같을 때만 본문으로 접힌다.
 - 접기는 병합 뒤에 한 번 돈다. rerank 경로에서는 rerank 결과
   상한(`_profile_for_query`의 `rerank_limit`)을 접기 뒤에 적용한다. 그래서 상한은 접은
   뒤의 결과를 센다. 그다음 limit을 적용한다.
@@ -937,8 +937,9 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 
 - 한 팩에서 `<id>`와, 그 본문을 담은 파생 노드(`<id>#text`, `<id>#text-<요약값>`)가 한 세션이다. id를 만드는
   규칙(`opencrab/pack/fork_remap.py`의 `derive_text_id`)의 역으로 `<id>`를 찾는다. 글이 비슷한지는 보지 않는다.
-  id의 모양은 호출자가 다른 노드에도 쓸 수 있으므로, 파생 노드의 `source_id` 속성이 `<id>`일 때만 판으로 본다.
-  속성을 읽지 못한 노드는 접지 않는다. `<id>`가 LogEntry여도 그 세션이다.
+  id의 모양은 호출자가 다른 노드에도 쓸 수 있으므로 그 결과의 팩에서 노드를 읽어 저장할 때의 조건을 본다. 파생
+  노드는 evidence의 TextUnit이고 `source_id` 속성이 `<id>`일 때만 판이다. `<id>`는 evidence의 LogEntry나 TextUnit일
+  때만 그 세션이다. 읽지 못한 노드는 접지 않는다. `<id>`가 결과에 없어도 판끼리는 접힌다.
 - 한 결과가 두 까닭에 모두 맞으면 세션을 먼저 본다. 세션의 대표와 저장 본문까지 같은 판은 `members`에, 나머지
   판은 `versions`에 남긴다. 다른 노드에 접힌 판은 세션을 대표하지 않는다. 그 세션의 다음 판이 자기 칸을 갖는다.
 - `versions`의 항목은 `node_id`와 `score`다. 대부분 같은 글이라 본문을 다시 싣지 않는다. 글은
@@ -1026,7 +1027,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 `metadata`, 노드와 엣지를 읽는 도구, `ontology_impact`, REST의 노드 목록, 영향 분석과 키워드 대체 결과가 이 규칙을 쓴다. 소유 여부는
 `content_pack_list`의 `is_owner`로 안다. 저장된 값과 쓰기의 소유 확인은 그대로다. 최상위 속성만 뺀다. 두 이름은 서버의
 예약어라서 팩 파일이 같은 이름으로 넣은 값도 나오지 않는다. 노드의 `degree`도 값이 0이면 내지 않는다(#1155,
-[노드 목록](mcp-tool-catalog.md#노드-목록의-정렬-조건-계열-583-779)). 다른 속성 안에 든 값은 호출자의 자료로 두고 그대로 낸다. REST `/api/ingest`가 만드는 원문 id에도 사용자 id를 넣지 않는다. 전에 만든 원문 id는 그대로다.
+[노드 목록](mcp-tool-catalog.md#노드-목록의-정렬-조건-계열-583-779)). 질의 결과의 `metadata`에서는 원문 청크가 가진 0도 내지 않는다. 다른 속성 안에 든 값은 호출자의 자료로 두고 그대로 낸다. REST `/api/ingest`가 만드는 원문 id에도 사용자 id를 넣지 않는다. 전에 만든 원문 id는 그대로다.
 
 호출자가 팩을 정하지 않고 자동 선택도 고르지 못한 MCP 질의의 `pack_filter`는 팩 목록 대신 수를 낸다: `pack_ids: null`,
 `pack_count`, `scope: "all_readable"`. REST와 CLI는 목록을 낸다.
