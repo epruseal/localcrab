@@ -175,11 +175,12 @@ def test_a_row_with_any_origin_hides_the_origin_of_the_node(world, tmp_path, mon
     # 이어 읽기도 그 결과의 노드에서 채운다.
     assert world.range("part-1")["provenance"] == world.range("part-2")["provenance"] == FROM_NODE
     # 쪽이 달라 버린 위치를 노드의 위치로 채우지 않는다. 두 행에서 같은 조는 남는다.
-    for page, chunk in enumerate(pack.chunks, 1):
-        chunk["metadata"].update(page=page, article="제3조")
-    world.load(pack, incremental=True)
-    assert _evidence(_ask(world, "source", "나사"))["ev-whole"]["metadata"]["provenance"] == {
-        "source_ref": "node.pdf", "location": {"article": "제3조"}}
+    for old, want in (({}, {}), ({"article": "제3조"}, {"location": {"article": "제3조"}})):
+        for page, chunk in enumerate(pack.chunks, 1):
+            chunk["metadata"].update(page=page, **old)
+        world.load(pack, incremental=True)
+        assert _evidence(_ask(world, "source", "나사"))["ev-whole"]["metadata"]["provenance"] == {
+            "source_ref": "node.pdf", **want}
 
 
 @pytest.mark.parametrize("row, want", [
