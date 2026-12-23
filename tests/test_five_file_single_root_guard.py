@@ -282,14 +282,13 @@ def test_t11_e8_bootstrap_on_empty_rejects_before_lock_and_database(tmp_path, mo
     assert "bootstrap.lock" not in names and "opencrab.db" not in names
 
 
-@pytest.mark.parametrize("state", ["authorized", "ready"])
+@pytest.mark.parametrize("state", ["staged", "ready"])
 def test_t11_e9_published_root_rejects_all_five_factories(tmp_path, monkeypatch, state):
-    """T11-E9: 실제 게시한 root(ready와 authorized)를 SINGLE_SQLITE_FILE 없이 받으면 다섯 factory가 거부한다."""
+    """T11-E9: 게시했지만 인가하지 않은 root를 SINGLE_SQLITE_FILE 없이 받으면 다섯 factory가 거부한다(#973)."""
     from tests.test_factory_single_file import _write_ledger_state
 
     built = _authorized(tmp_path, monkeypatch)
-    if state == "ready":
-        _write_ledger_state(built.root, "ready")
+    _write_ledger_state(built.root, state)
     _env(monkeypatch, built.root)
     settings = _settings(built.root)
     ledger_before = (built.root / "ledger.json").read_bytes()
@@ -454,10 +453,11 @@ def test_t11_e14_init_rejects_single_root_without_touching_it(tmp_path, monkeypa
     monkeypatch.chdir(cwd)
     before = _snapshot(root)
     result = CliRunner().invoke(main, ["init"])
-    assert result.exit_code != 0
-    assert isinstance(result.exception, RuntimeError), repr(result.exception)
-    assert _msg() in str(result.exception)
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), repr(result.exception)
+    # rich는 화면 폭에서 줄을 바꾼다. 공백을 빼고 비교한다.
+    assert "".join(_msg().split()) in "".join(result.output.split()), result.output
     assert _snapshot(root) == before
+    assert list(cwd.iterdir()) == []  # .env를 쓰기 전에 거부한다(#973).
 
 
 def _script(name: str):
@@ -476,7 +476,7 @@ def test_t11_e17_import_obsidian_vault_rejects_before_lock_and_docs(tmp_path, mo
     root = _synthetic_root(tmp_path)
     vault = tmp_path / "vault"
     vault.mkdir()
-    monkeypatch.setattr(auth, "require_local_principal", lambda: object())
+    monkeypatch.setattr(auth, "require_local_principal", lambda _settings: object())
     monkeypatch.setattr(auth, "principal_scope", lambda principal: contextlib.nullcontext())
 
     def run():
@@ -507,48 +507,17 @@ def test_t11_n6_under_root_check_walks_every_ancestor_of_the_target(tmp_path):
 
 
 # ----------------------------------------------------------------------------------------------
-# 오류: 설계 4판이 유보했던 스크립트 넷(R-B11-12)
+# 오류: 설계 4판이 유보했던 스크립트(R-B11-12)
 # ----------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("flag", ["--apply", "--check-guard"], ids=["apply", "check_guard"])
-def test_t11_e18_repair_store_mismatch_rejects_before_write_lock(tmp_path, monkeypatch, flag):
-    """T11-E18: repair_store_mismatch_499의 apply와 --check-guard가 write.lock을 만들기 전에 거부한다."""
-    module = _script("repair_store_mismatch_499")
-    root = _synthetic_root(tmp_path)
-    _env(monkeypatch, root)
-    argv = [
-        "--local-data-dir", str(root),
-        "--run-dir", str(tmp_path / "run"),
-        "--pack-input-root", str(tmp_path / "inputs"),
-        flag,
-    ]  # fmt: skip
-    _expect_rejected_and_unchanged(root, lambda: module.main(argv))
-    assert not (root / "write.lock").exists()
-
-
-@pytest.mark.parametrize("entry", ["apply", "prepare_rollback", "rollback"])
-def test_t11_e19_cleanup_heartbeat_rejects_before_load_and_write_lock(tmp_path, monkeypatch, entry):
-    """T11-E19: cleanup_openclaw_heartbeat_493의 apply, prepare_rollback, rollback이 write.lock 앞에서 거부한다."""
-    module = _script("cleanup_openclaw_heartbeat_493")
-    root = _synthetic_root(tmp_path)
-    _env(monkeypatch, root)
-    run_dir, backup_dir = tmp_path / "run", tmp_path / "backup"
-    calls = {
-        "apply": lambda: module.apply(root, run_dir, "vec", None, backup_dir),
-        "prepare_rollback": lambda: module.prepare_rollback(root, run_dir, backup_dir),
-        "rollback": lambda: module.rollback(root, run_dir, backup_dir),
-    }
-    _expect_rejected_and_unchanged(root, calls[entry])
-    assert not (root / "write.lock").exists()
-
-
+@pytest.mark.parametrize("apply", [False, True])
 @pytest.mark.parametrize("command", ["backfill-pack-id", "source-fts-orphans"])
-def test_t11_e23_pack_admin_cli_rejects_before_write_lock(tmp_path, monkeypatch, command):
-    """T11-E23: packs backfill-pack-id와 source-fts-orphans의 --apply가 write.lock을 잡기 전에 거부한다.
+def test_t11_e23_pack_admin_cli_rejects_before_write_lock(tmp_path, monkeypatch, command, apply):
+    """T11-E23: packs backfill-pack-id와 source-fts-orphans가 write.lock을 잡기 전에 거부한다.
 
-    두 명령은 graph.db나 doc_store.db가 있어야 잠금에 닿는다. 표식이 있는 디렉터리에 그 파일을 함께 둔 혼합
-    디렉터리로 시험한다.
+    표식이 있는 디렉터리에 graph.db와 doc_store.db를 함께 둔 혼합 디렉터리로 시험한다. dry-run도 옛 파일을
+    읽어 틀린 보고를 내지 않는다(#686).
     """
     from click.testing import CliRunner
 
@@ -557,7 +526,7 @@ def test_t11_e23_pack_admin_cli_rejects_before_write_lock(tmp_path, monkeypatch,
     root = _synthetic_root(tmp_path, ("ledger.json", "graph.db", "doc_store.db"))
     _env(monkeypatch, root)
     before = _snapshot(root)
-    result = CliRunner().invoke(main, ["packs", command, "--apply"])
+    result = CliRunner().invoke(main, ["packs", command, *(["--apply"] if apply else [])])
     assert result.exit_code != 0
     assert isinstance(result.exception, RuntimeError), repr(result.exception)
     assert _msg() in str(result.exception)
@@ -629,12 +598,9 @@ def test_t11_e25_crabharness_apply_rejects_before_write_lock(tmp_path, monkeypat
 def test_t11_g10_single_mode_still_reaches_write_lock(tmp_path, monkeypatch, _real_crabharness, entry):
     """T11-G10: 단일 모드에서는 root의 write.lock이 정상 구성원이다.
 
-    crabharness apply는 SINGLE_SQLITE_FILE이 있을 때 B11 거부 지점을 건너뛰고(hold_single_file 뒤) 잠금에
-    닿는다. write_lock을 가로채 닿았는지 본다. packs source-fts-orphans --apply는 B1~B3 이후 단일 모드에서
-    명시 문구로 write.lock 앞에서 거부한다(#671 D10). 이 경우 잠금에 닿지 않는다.
+    crabharness apply와 packs source-fts-orphans --apply(#686)는 SINGLE_SQLITE_FILE이 있을 때 B11 거부 지점을
+    건너뛰고(hold_single_file 뒤) 잠금에 닿는다. write_lock을 가로채 닿았는지 본다.
     """
-    import shutil
-
     from opencrab import locking
     from tests.test_factory_single_file import _single_env
 
@@ -645,13 +611,9 @@ def test_t11_g10_single_mode_still_reaches_write_lock(tmp_path, monkeypatch, _re
     class _ReachedLockError(Exception):
         pass
 
-    real_write_lock = locking.write_lock
-
     def spy(*args, **kwargs):
         reached.append(1)
-        if entry == "crabharness_apply":
-            raise _ReachedLockError
-        return real_write_lock(*args, **kwargs)
+        raise _ReachedLockError
 
     monkeypatch.setattr(locking, "write_lock", spy)
     if entry == "crabharness_apply":
@@ -664,12 +626,8 @@ def test_t11_g10_single_mode_still_reaches_write_lock(tmp_path, monkeypatch, _re
 
         from opencrab.cli import main
 
-        shutil.copy2(tmp_path / "live" / "doc_store.db", built.root / "doc_store.db")
         result = CliRunner().invoke(main, ["packs", "source-fts-orphans", "--apply"])
-        assert result.exit_code == 1, (result.exit_code, result.output, result.exception)
-        assert "SINGLE_SQLITE_FILE is set" in " ".join(result.output.split())
-        assert not reached
-        return
+        assert isinstance(result.exception, _ReachedLockError), (result.output, result.exception)
     assert reached
 
 
@@ -680,7 +638,7 @@ def test_t11_g10_single_mode_still_reaches_write_lock(tmp_path, monkeypatch, _re
 
 def test_t11_g1_unreadable_directory_fails_closed_and_missing_passes(tmp_path, monkeypatch):
     """T11-G1: lstat이 PermissionError를 내면 거부한다. FileNotFoundError와 NotADirectoryError는 없음으로 본다."""
-    from opencrab.stores._single_file import reject_single_root
+    from opencrab.stores._single_file import UnreadableFolderError, reject_single_root
 
     plain = tmp_path / "plain"
     plain.mkdir()
@@ -696,7 +654,7 @@ def test_t11_g1_unreadable_directory_fails_closed_and_missing_passes(tmp_path, m
         return real(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "lstat", denied)
-    with pytest.raises(RuntimeError, match=re.escape(_msg())):
+    with pytest.raises(UnreadableFolderError, match="cannot be inspected"):
         reject_single_root(str(plain))
 
 

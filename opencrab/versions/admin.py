@@ -69,6 +69,15 @@ class AdminError(Exception):
         return {"error": self.error, "detail": self.detail, **self.extra}
 
 
+@contextlib.contextmanager
+def readable_store() -> Iterator[None]:
+    """SQLite의 오류를 거부로 바꾼다. 잠긴 파일, 깨진 파일과 옛 열 구성이 여기에 든다. 오류의 문장은 싣지 않는다."""
+    try:
+        yield
+    except sqlite3.Error as exc:
+        raise AdminError("store_unreadable", type(exc).__name__, RC_UNSUPPORTED) from exc
+
+
 # ---------------------------------------------------------------------------
 # 연결과 잠금
 # ---------------------------------------------------------------------------
@@ -137,8 +146,9 @@ def bound_store(settings: Any) -> Iterator[tuple[Path, tuple[int, int]]]:
     path = single_db_path(settings)
     with contextlib.ExitStack() as stack:
         try:
-            stack.enter_context(hold_single_file(settings))
-        except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+            with readable_store():  # 결속이 어긋난 것과 읽지 못한 것을 나눈다(#996).
+                stack.enter_context(hold_single_file(settings))
+        except (ValueError, RuntimeError, OSError) as exc:
             raise AdminError("store_binding_refused", str(exc)) from exc
         st = os.lstat(path)
         yield path, (st.st_dev, st.st_ino)
@@ -893,7 +903,8 @@ def _range_result(docs: Any, scope: list[str], loc: dict[str, Any], offset: Any,
         offset, length = 0, sys.maxsize
     got = source_range_from_record(record, locator, scope, int(offset), int(length))
     if "error" in got:
-        return got
+        # digest에는 오류 이름만 넣는다. 안내 글(#1148)을 넣으면 같은 자료의 digest가 판마다 달라진다.
+        return {"error": got["error"]}
     text = got.pop("text")
     got["text_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return got
@@ -982,6 +993,7 @@ def results_digest(db: Db, reader: Any, docs: Any, user_id: str, pack: str | Non
 def _verify_conn(conn: sqlite3.Connection, *, pack: str | None, as_user: str | None,
                  vector_collection: str | None) -> dict[str, Any]:
     from opencrab.stores import _source_fts_sqlite as sfts
+    from opencrab.stores._source_tables import VECTOR_TABLE_PENDING
     from opencrab.versions import verify as vverify
 
     _require_layout(conn)
@@ -1000,7 +1012,7 @@ def _verify_conn(conn: sqlite3.Connection, *, pack: str | None, as_user: str | N
         problems.append("source_fts_inconsistent")
     if installed:
         vt = _primary_vec_table(conn, vector_collection)
-        if vt is None:
+        if vt is None and VECTOR_TABLE_PENDING not in _tables(conn):
             problems.append("vector_table_unknown")
         integrity = vverify.verify(conn, vt)
         out["integrity"] = integrity
@@ -1022,6 +1034,7 @@ def _verify_conn(conn: sqlite3.Connection, *, pack: str | None, as_user: str | N
     return out
 
 
+@readable_store()
 def verify_store(settings: Any, *, file: str | None = None, pack: str | None = None,
                  as_user: str | None = None,
                  export: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:

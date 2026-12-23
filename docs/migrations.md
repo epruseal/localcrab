@@ -19,9 +19,16 @@
 13. [엣지 팩 색인과 옛 코드로 되돌리기](#13-엣지-팩-색인과-옛-코드로-되돌리기)
 14. [1.4.0에서 2.0.0으로 올리기](#14-140에서-200으로-올리기)
 15. [원문 변경 기록과 옛 코드로 되돌리기](#15-원문-변경-기록과-옛-코드로-되돌리기)
-16. [문서 팩 색인](#16-문서-팩-색인)
+16. [문서 저장소의 선택 색인](#16-문서-저장소의-선택-색인)
 17. [팩 주입 시각 열과 옛 코드로 되돌리기](#17-팩-주입-시각-열과-옛-코드로-되돌리기)
 18. [들어오는 엣지 색인](#18-들어오는-엣지-색인)
+19. [덜 갖춰진 데이터 폴더의 거부](#19-덜-갖춰진-데이터-폴더의-거부)
+20. [스키마 팩의 설치 자리](#20-스키마-팩의-설치-자리)
+21. [REST 앱이 읽는 설정 파일](#21-rest-앱이-읽는-설정-파일)
+22. [개념으로 저장된 TextUnit 근거](#22-개념으로-저장된-textunit-근거)
+23. [새 설치의 단일 파일](#23-새-설치의-단일-파일)
+24. [원문과 노드가 같은 id를 쓰는 벡터](#24-원문과-노드가-같은-id를-쓰는-벡터)
+25. [있는 폴더를 그 자리에서 단일 파일로](#25-있는-폴더를-그-자리에서-단일-파일로)
 
 ## 1. 버전 규칙
 
@@ -43,7 +50,7 @@
 | MINOR | 호환되는 기능을 더한다. 기본이 꺼진 새 배치를 더하는 것도 여기에 든다 |
 | PATCH | 호환되는 결함 수정만 한다 |
 
-1.0.0은 위 다섯 범위를 공개 API로 선언한 첫 버전이다(SemVer 5항). 이후 공개 API를 지우거나 호환되지 않게 바꾸는 변경은 MAJOR다. 지우기 전에는 MINOR에서 폐기를 예고하고 다음 MAJOR에서 지운다(SemVer 7항). 2.0.0의 저장소 백엔드 제거는 이 예고를 거치지 않은 예외다(#773). 옛 데이터가 있는 설정은 시작할 때 거부하고 [8절](#8-지운-백엔드에서-sqlite로)로 안내한다.
+1.0.0은 위 다섯 범위를 공개 API로 선언한 첫 버전이다(SemVer 5항). 이후 공개 API를 지우거나 호환되지 않게 바꾸는 변경은 MAJOR다. 지우기 전에는 MINOR에서 폐기를 예고하고 다음 MAJOR에서 지운다(SemVer 7항). 2.0.0의 저장소 백엔드 제거(#773), `ontology_manifest`의 `rebac` 제거(#1083), `ontology_lever_simulate`의 `confidence` 제거(#1072)는 이 예고를 거치지 않은 예외다. 옛 데이터가 있는 설정은 시작할 때 거부하고 [8절](#8-지운-백엔드에서-sqlite로)로 안내한다.
 
 버전을 정하는 변경은 아래 위치를 한 번에 맞춘다. 맞는지는 이 명령으로 센다.
 
@@ -60,7 +67,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 0.1.0 | 다섯 파일 배치(`STORAGE_MODE=local`): `graph.db`, `doc_store.db`, `vectors.db`, `opencrab.db`, `billing.db`와 `write.lock`. 벡터가 Chroma이면 `chroma/` 디렉터리가 `vectors.db`를 대신한다. PostgreSQL 통합(`STORAGE_MODE=pg`)과 docker 혼합(`STORAGE_MODE=docker`)도 같은 버전의 배치다 | `VECTOR_BACKEND`, `STORAGE_MODE` |
 | 1.0.0 | 위 배치 전부와 단일 파일 배치. 단일 파일 배치는 root 디렉터리 하나에 `single.db`와 `billing.db`가 있다. 기본은 꺼짐이다 | `SINGLE_SQLITE_FILE`(root 안 `single.db`의 절대 경로) |
 | 1.4.0 | 위 배치 전부와 판본 배치. 단일 SQLite 파일이나 PostgreSQL에 선택 설치하는 판본 표와 보호 트리거, 판본 읽기와 쓰기 도구, `opencrab versions` 명령, 시점 검색 인자(#839~#882). `opencrab versions install` 계획의 `schema_state`로 판정한다. 구조는 [ARCHITECTURE 14절](./ARCHITECTURE.md#14-판본-저장-구조와-켜짐-판정-839882) | 기본은 꺼짐이다. [11절](#11-판본-쓰기-켜기)과 [12절](#12-postgresql-판본-설치와-복원) 참고 |
-| 2.0.0 | `STORAGE_MODE`는 `sqlite`(다섯 파일이나 단일 파일. 2.0.0 앞의 이름은 `local`)와 `pg`(PostgreSQL)뿐이다. `docker`(Neo4j, MongoDB, Chroma HTTP, PostgreSQL)와 `kuzu` 배치, 벡터가 Chroma인 배치(`chroma/`)를 지웠다. 남은 두 배치의 파일과 표는 1.4.0과 같고 `packs`에 열 `ingested_at`이 더 있다([17절](#17-팩-주입-시각-열과-옛-코드로-되돌리기)) | 지운 값은 시작할 때 거부한다. [14절](#14-140에서-200으로-올리기) |
+| 2.0.0 | `STORAGE_MODE`는 `sqlite`(다섯 파일이나 단일 파일. 2.0.0 앞의 이름은 `local`)와 `pg`(PostgreSQL)뿐이다. `docker`(Neo4j, MongoDB, Chroma HTTP, PostgreSQL)와 `kuzu` 배치, 벡터가 Chroma인 배치(`chroma/`)를 지웠다. 남은 두 배치의 파일과 표는 1.4.0과 같고 `packs`에 열 `ingested_at`이 더 있다([17절](#17-팩-주입-시각-열과-옛-코드로-되돌리기)). 스키마 팩을 설치하면 모든 배치의 데이터 폴더에 `schemas/types/`가 생긴다([20절](#20-스키마-팩의-설치-자리)) | 지운 값은 시작할 때 거부한다. [14절](#14-140에서-200으로-올리기) |
 
 0.1.0 표기 아래에는 여러 커밋이 있었다. 이 표는 배치의 종류만 가른다. 같은 0.1.0 안의 개별 변경(예: 등록부 복구, 백필)은 각 이슈 문서가 다룬다.
 
@@ -74,14 +81,14 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | `graph.db`, `doc_store.db`, `opencrab.db`가 있고 위 넷이 없음 | 다섯 파일 배치 |
 | `chroma/` 디렉터리 | 벡터가 Chroma인 다섯 파일 배치. 2.0.0부터 읽지 못한다([6절](#6-chroma에서-sqlite-vec로)). sqlite-vec로 옮긴 뒤 남겨 둔 폴더일 수도 있다 |
 
-단일 root를 가리키는데 `SINGLE_SQLITE_FILE`이 비어 있는 프로세스는 root를 바꾸기 전에 거부된다(`docs/issue-671-single-db-conversion.md` 7.2의 7번). 반대로 다섯 파일 디렉터리에 `SINGLE_SQLITE_FILE`을 설정하면 결속 검증에서 거부된다.
+2.0.0 뒤의 코드는 `SINGLE_SQLITE_FILE`이 비어 있으면 위 표로 배치를 정한다(#973). 새 설치는 단일 root로 시작한다([23절](#23-새-설치의-단일-파일)). 단일 root로 보는 조건은 `single.db`와 `state`가 `authorized`인 `ledger.json`이 있고 `graph.db`, `doc_store.db`, `opencrab.db`가 없는 것이다. 2.0.0까지의 코드와, 이 조건에 맞지 않는데 `ledger.json`이나 `single.db`가 있는 폴더는 root를 바꾸기 전에 거부된다(`docs/issue-671-single-db-conversion.md` 7.2의 7번). `STORAGE_MODE=pg`의 `claim-data-dir --apply`는 예외다. root에 `write.lock`과 식별자 파일을 만든다. 반대로 다섯 파일 디렉터리에 `SINGLE_SQLITE_FILE`을 설정하면 결속 검증에서 거부된다.
 
 ## 3. 이관 절차 색인
 
 | 절차 | 바꾸는 것 | 절 |
 |---|---|---|
 | 0.1.0에서 1.0.0 | 코드와 설치 메타데이터. 배치는 그대로 | 4 |
-| 다섯 파일에서 단일 파일 | 데이터 디렉터리를 단일 root로 | 5 |
+| 다섯 파일에서 단일 파일 | 데이터 디렉터리를 단일 root로. 25절은 같은 폴더에서 명령 하나로, 5절은 새 폴더에 게시하고 승인해서 바꾼다 | 25, 5 |
 | Chroma에서 sqlite-vec | 벡터 저장소. 2.0.0 전의 코드로 옮긴다 | 6 |
 | SQLite에서 PostgreSQL | 문서, SQL, 벡터 저장소(그래프는 팩을 다시 적재한다) | 7 |
 | 지운 백엔드에서 SQLite | Neo4j, MongoDB, Chroma HTTP, Kuzu의 데이터를 로컬 SQLite로 | 8 |
@@ -90,9 +97,11 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 엣지 팩 색인과 옛 코드로 되돌리기 | SQLite 그래프 저장소의 선택 색인 하나. 명령 없이 첫 그래프 쓰기가 만든다 | 13 |
 | 1.4.0에서 2.0.0 | 코드와 설정값. 남은 배치는 그대로 | 14 |
 | 원문 변경 기록과 옛 코드로 되돌리기 | SQLite 문서 저장소의 표 하나와 트리거 셋. 명령 없이 첫 원문 저장이 만든다 | 15 |
-| 문서 팩 색인 | 문서 저장소의 선택 색인 셋. 새 팩을 만드는 호출의 시간을 줄인다 | 16 |
+| 문서 저장소의 선택 색인 | 팩과 사용자의 문서 조회에 쓰는 선택 색인 여섯. 운영자의 명령이 만들고 지운다 | 16 |
 | 팩 주입 시각 열 | 팩 등록부의 열 하나. 명령 없이 새 코드가 저장소를 열 때 더한다 | 17 |
 | 들어오는 엣지 색인 | 그래프 저장소의 선택 색인 하나. 운영자의 명령이 만들고 지운다 | 18 |
+| 덜 갖춰진 데이터 폴더의 거부 | 없음. 다섯 파일 배치에서 사용자나 저장소 파일이 없는 폴더로 시작하지 않는다 | 19 |
+| 스키마 팩의 설치 자리 | 설치한 유형의 YAML 파일. 데이터 폴더의 `schemas/types/`에 다시 설치한다 | 20 |
 
 모든 절차는 이 틀을 따른다. 틀에 없는 항목은 각 절에서 따로 적는다.
 
@@ -143,7 +152,7 @@ opencrab --version
 
 ## 5. 다섯 파일에서 단일 파일로
 
-운영 데이터 디렉터리를 root 하나로 바꾼다. 실행표 전체는 `docs/issue-671-single-db-conversion.md` 8.9절에 있다. 아래는 이 색인의 틀에 맞춘 요약이다.
+운영 데이터 디렉터리를 root 하나로 바꾼다. 멈춘 동안 같은 폴더에서 바꿔도 되면 [25절](#25-있는-폴더를-그-자리에서-단일-파일로)의 명령이 더 짧다. 실행표 전체는 `docs/issue-671-single-db-conversion.md` 8.9절에 있다. 아래는 이 색인의 틀에 맞춘 요약이다.
 
 - 사전 조건: 서비스 매니저로 모든 쓰기 주체를 멈출 수 있다. 데이터 디렉터리와 그 부모가 같은 파일시스템이고 마운트 지점이 아니다. 디스크 여유가 다섯 DB 크기 합의 5.3배에 30 GiB를 더한 값 이상이다. 독립 검증 PASS와 사본 시험 PASS 두 파일이 있다(8.8절). 병합이 쓰는 임시 디렉터리가 tmpfs가 아니다. 전환 전에 운영 데이터의 일관된 사본으로 같은 표를 끝까지 한 번 돌려 사본 시험 PASS를 만든다.
 - 정지 범위: 데이터 디렉터리를 여는 모든 서비스와 재인입 타이머. 정지부터 쓰기 개방까지다. 읽기 질의도 이 구간에는 받지 못한다.
@@ -179,7 +188,21 @@ python scripts/migrate_chroma_to_sqlite_vec.py
 
 ## 7. SQLite에서 PostgreSQL로
 
-`STORAGE_MODE=pg`로 가기 위해 로컬 SQLite의 데이터를 PostgreSQL로 복사한다. 스크립트는 원본 SQLite에 쓰는 문을 보내지 않는다. 연결을 읽기 전용으로 열지는 않으므로 WAL 모드 파일에는 곁파일(`-wal`, `-shm`)이 생길 수 있다.
+`STORAGE_MODE=pg`로 가기 위해 로컬 SQLite의 데이터를 PostgreSQL로 복사한다. 스크립트는 원본 SQLite에 쓰는 문을 보내지 않는다. WAL 모드 파일에는 곁파일(`-wal`, `-shm`)이 생길 수 있다.
+
+원본은 다섯 파일이나 단일 파일(`single.db`)이다(#973). 스크립트는 데이터 폴더(`--data-dir`나 설정의 `LOCAL_DATA_DIR`)에서 배치를 스스로 찾는다. `STORAGE_MODE`를 먼저 `pg`로 바꿨어도 원본은 그 폴더의 SQLite다. 옮기는 범위는 두 배치가 같다. 단일 파일에서는 아래가 더해진다.
+
+- 읽는 동안 수명 잠금을 쥔다. 그동안 `storage import --undo`와 복원은 거부된다.
+- 다음이면 대상에 접속하기 전에 종료 코드 2로 거부한다: 판본 표가 있다(`version_migration_unsupported`), 끝나지 않은 팩 삭제나 `delete-pack-journals/`의 저널이 있다(백업과 같은 조건이다), 결속이 어긋났거나 원본 표가 없다. `ledger.json`이 손상된 폴더도 같다. 판본 표는 [11절](#11-판본-쓰기-켜기)의 설치 명령이 만든다. 판본 이력을 PostgreSQL로 옮기는 방법은 없다. 끝나지 않은 팩 삭제는 같은 삭제를 다시 실행해 끝낸다.
+- 백업 세트의 `single.db`는 받지 않는다. 새 폴더에 복원한 뒤 그 폴더를 준다.
+- 벡터를 아직 쓰지 않아 벡터 표가 없으면 벡터를 건너뛴다. 다섯 파일에 `vectors.db`가 없을 때와 같다.
+- `packs.incarnation`은 단일 파일의 쓰기 보호가 쓰는 값이라 복사하지 않는다.
+
+따로 준 경로가 없거나 폴더에 원본이 하나도 없으면 종료 코드 2로 거부한다. `--only`의 모르는 이름도 거부한다. 전에는 아무것도 옮기지 않고 `RESULT: PASS`로 끝났다. 폴더에 있는 원본이 하나라도 있으면 없는 것은 건너뛰고 알린다. 벡터는 저장된 float32와 같은 값으로 옮긴다. 전에는 소수점 아래 여섯 자리로 반올림했다. 이미 옮긴 PostgreSQL의 벡터는 그대로 두어도 검색할 수 있다. 같은 값으로 다시 옮기려면 대상의 벡터 표를 비우고 `--only vector`를 실행한다. 행 수가 같으면 건너뛰기 때문이다.
+
+두 배치 모두 사용량(`billing.db`)과 노드 별칭, 승인 대기, 실행 기록 표는 옮기지 않는다.
+
+옮긴 뒤의 설정은 두 배치가 같다. `STORAGE_MODE=pg`와 `POSTGRES_URL`을 적는다. `SINGLE_SQLITE_FILE`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY`는 지운다. 둘 다 SQLite에서만 쓴다. `VECTOR_BACKEND`는 지우거나 `pgvector`로 바꾼다. `sqlite-vec`이 남아 있으면 PostgreSQL이 아니라 원본의 벡터를 찾고, 단일 파일이면 거부한다. `LOCAL_DATA_DIR`은 그대로 쓸 수 있다. 그 폴더에 옛 Kuzu나 Chroma 데이터가 있으면 비어 있는 PostgreSQL 저장소로 시작하지 않는다([8절](#8-지운-백엔드에서-sqlite로)).
 
 - 한계: 그래프 저장소(`graph.db`)는 이 스크립트로 옮기지 못한다. 그래프 적용은 거부되고(`graph apply is fixture-only`) `--dry-run`만 된다. 지원하는 범위는 `--only doc,sql,vector`다. 그래프가 필요한 운영은 [팩을 다시 적재한다](#그래프는-옮기지-않고-팩을-다시-적재한다).
 - 사전 조건: 새 PostgreSQL 데이터베이스(pgvector 확장을 쓸 수 있다)와 그 접속 문자열을 담은 `POSTGRES_URL` 설정. `pip install ".[pg]"`. 백업이 있다. 대상에 소스가 모르는 `users`와 `api_tokens` 행이 있으면 거부된다(`--allow-target-only-auth`로 허용). 소스에 이 이관이 복사하지 않는 SQLStore 표가 있으면 거부된다(`--allow-unmigrated`로 허용하고 요약에 제외 목록이 나온다).
@@ -193,7 +216,7 @@ python scripts/migrate_sqlite_to_pg.py --only doc,sql,vector --verify
 
 - 옵션: `--data-dir`와 `--graph-db`, `--doc-db`, `--sql-db`, `--vector-db`는 원본 경로를 바꾼다. `--pg-schema`는 그래프와 문서 대상 스키마다. 접속 문자열은 `POSTGRES_URL` 설정(환경변수나 환경 파일)에서 읽는다. `--pg-url`로 명령줄에 쓰면 프로세스 목록에 노출되므로 쓰지 않는다. 실행 머리의 `# pg-url` 줄은 방식, 사용자, 호스트, 포트, DB 이름만 보인다. 비밀번호는 `***`이고 질의 문자열은 싣지 않는다. 해석하지 못하는 접속 문자열은 전체를 가린다. 그런 문자열로 실제 실행(`--dry-run` 아님)을 하면 엔진을 만들기 전에 종료 코드 2로 끝난다. `--dry-run`은 대상에 접속하지 않으므로 그대로 진행한다(#713). `--vector-src-table`과 `--vector-dst-table`은 벡터 표 이름이다. `--batch`와 `--limit`은 복사 단위와 시험용 상한이다.
 - 검증: `--verify`가 표마다 `source`와 `pg` 건수를 비교하고(자연 키가 있는 SQL 표는 `missing_keys`도 낸다) `RESULT: PASS`를 낸다. 다시 돌리는 동작은 표마다 다르다(스크립트 docstring의 IDEMPOTENCY 절이 정본이다). 자연 키가 있는 SQL 표는 건수가 같아도 건너뛰지 않고 매번 모든 행을 upsert한다. 그래서 서비스가 PostgreSQL에 쓴 뒤에 다시 돌리면 대상 행이 원본 값으로 덮인다. 서비스가 PostgreSQL을 쓰기 시작한 뒤에는 이 스크립트를 다시 돌리지 않는다. `doc_nodes`, `audit_log`, 벡터는 건수가 같고 0보다 크면 건너뛰고, `doc_sources`는 건너뛰지 않는다. 서비스를 `STORAGE_MODE=pg POSTGRES_URL=<접속 문자열>`로 시작하고 읽기 검증 도구가 `RESULT: PASS`를 낸다.
-- 롤백: `STORAGE_MODE=sqlite`로 되돌리고 서비스를 다시 시작한다. 원본 SQLite 파일은 바뀌지 않았다. PostgreSQL에만 쓴 데이터는 SQLite에 없다. 대상 데이터베이스는 필요하면 통째로 지운다.
+- 롤백: `STORAGE_MODE=sqlite`로 되돌리고, 위에서 바꾼 다른 설정도 되돌린 뒤 서비스를 다시 시작한다. 원본 SQLite 파일은 바뀌지 않았다. PostgreSQL에만 쓴 데이터는 SQLite에 없다. 대상 데이터베이스는 필요하면 통째로 지운다.
 
 ### 그래프는 옮기지 않고 팩을 다시 적재한다
 
@@ -277,7 +300,7 @@ SQLite의 그래프를 PostgreSQL로 옮기는 기능은 만들지 않는다(#71
 
 ### 절차
 
-이 절차는 `docker` 모드에서 옮기는 것이다. `kuzu` 모드는 위 표대로 벡터만 확인하고 그래프를 다시 적재한다.
+이 절차는 `docker` 모드에서 옮기는 것이다. `kuzu` 모드는 위 표대로 벡터만 확인하고 그래프를 다시 적재한다. 다시 적재하기 전에 `graph.kuzu`의 이름을 바꾸고 빈 `graph.db`를 만든다.
 
 이 절차는 외부 서비스를 모두 띄운 합성 데이터로 끝까지 돌리지 못했다. 명령과 인자는 옛 코드의 `--help`와 소스로 대조했다. 운영에 적용하기 전에 사본으로 한 번 돌린다.
 
@@ -301,7 +324,7 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 
   - `<옛 코드 경로>`에 `.env`가 없는지 확인한다. 접속 인자는 `--mongo-uri`, `--mongo-db`, `--chroma-host`, `--chroma-port`, `--pg-url`, `--neo4j-uri`, `--neo4j-user`, `--neo4j-pass`다. 이 도구는 접속 정보를 설정에서 읽지 않으므로 비밀번호가 실행하는 동안 프로세스 목록에 보인다. 다른 사용자가 없는 장치에서만 돌린다.
   - `--chroma-collection`은 1024차원 컬렉션 이름이다. `EMBED_COLLECTION`을 바꿔 썼으면 그 이름을 주고 두 스크립트에 같은 `EMBED_COLLECTION`을 설정한다. 벡터가 384차원이면 `--skip-vectors`를 주고 벡터 스크립트는 돌리지 않는다.
-  - 그래프는 2.0.0 코드로 새 데이터 디렉터리에 원본 자료를 다시 적재해 만든다. 같은 적재가 문서와 벡터도 쓴다. 모든 자료를 다시 적재할 수 있으면 옛 도구를 쓰지 않고 적재만 해도 된다. 그때는 사용자와 토큰, 팩 등록부를 새로 만든다.
+  - 그래프는 2.0.0 코드로 새 데이터 디렉터리에 원본 자료를 다시 적재해 만든다. 그 전에 빈 `graph.db`를 만든다(`touch <새 데이터 디렉터리>/graph.db`). 등록부에 내용이 있는데 이 파일이 없으면 새 버전은 유실로 보고 저장소를 열지 않는다([19절](#19-덜-갖춰진-데이터-폴더의-거부)). 같은 적재가 문서와 벡터도 쓴다. 모든 자료를 다시 적재할 수 있으면 옛 도구를 쓰지 않고 적재만 해도 된다. 그때는 사용자와 토큰, 팩 등록부를 새로 만든다.
 - 검증: `migrate_to_local.py`가 끝에 저장소별 원본과 대상 건수를 보인다. 문서, SQL, 벡터의 두 건수가 같아야 한다. 그래프는 다시 적재한 도구가 보고한 팩별 노드와 엣지 건수를 옛 저장소의 건수나 원본 자료의 건수와 대조한다. 읽기 검증 도구(`scripts/check_read_endpoints.py`)는 팩 id만 비교하고 그 목록은 등록부에서 나오므로, 팩 안의 노드나 엣지가 빠진 것은 찾지 못한다. **새 버전의 시작 검사는 새 저장소가 완전히 빈 경우만 잡는다. 일부만 옮긴 상태는 이 대조로만 찾는다.**
 - 롤백: 원본 서비스의 데이터는 바뀌지 않는다. 옛 코드와 옛 설정으로 돌아간다.
 - PostgreSQL로 가려면 이 절차로 SQLite 저장소를 만든 뒤 [7절](#7-sqlite에서-postgresql로)의 문서와 벡터 이관(`--only doc,vector`)을 돌리고 그래프는 `STORAGE_MODE=pg`에서 다시 적재한다. SQL 표는 옛 `docker` 모드가 이미 같은 PostgreSQL에 두었다. `kuzu` 모드의 SQL 표는 로컬 SQLite에 있으므로 7절에서 함께 옮긴다.
@@ -309,21 +332,51 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 ### 시작할 때 거부되는 경우
 
 - `STORAGE_MODE=docker`와 `STORAGE_MODE=kuzu`는 설정 오류다. `docker compose`는 `COMPOSE_STORAGE_MODE`를 정하지 않으면 `docker`를 넘기므로 같은 오류로 멈춘다. 새 배포는 `.env`에 `COMPOSE_STORAGE_MODE=pg`를 적는다.
-- `LOCAL_DATA_DIR`에 `graph.kuzu`가 있고 그래프 저장소가 비어 있으면 거부한다. 빈 저장소로 시작하는 것이 의도이면 `graph.kuzu`의 이름을 먼저 바꾼다. 그래프에 노드가 하나라도 있으면 거부하지 않는다. `opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 자동 생성도 사용자나 파일을 만들기 전에 같은 이유로 거부한다.
+- `LOCAL_DATA_DIR`에 `graph.kuzu`가 있고 그래프 저장소가 비어 있으면 거부한다. 빈 저장소로 시작하는 것이 의도이면 `graph.kuzu`의 이름을 먼저 바꾼다. 다른 파일에 내용이 있으면 빈 `graph.db`도 만든다([19절](#19-덜-갖춰진-데이터-폴더의-거부)). 그래프에 노드가 하나라도 있으면 거부하지 않는다. `opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 자동 생성도 사용자나 파일을 만들기 전에 같은 이유로 거부한다.
 - `LOCAL_DATA_DIR/chroma`에 벡터가 있고 벡터 저장소가 비어 있는 경우는 [6절](#6-chroma에서-sqlite-vec로)에 있다.
-- `LOCAL_DATA_DIR/docs/`에 옛 JSON 문서가 있고 문서 저장소가 비어 있으면 경고만 남긴다. 서비스는 이 파일을 전에도 읽지 않았다.
+- `LOCAL_DATA_DIR/docs/`에 옛 JSON 문서가 있고 문서 저장소가 비어 있으면 경고만 남긴다. 서비스는 이 파일을 전에도 읽지 않았다. 다른 파일에 내용이 있는데 `doc_store.db`가 아예 없으면 19절의 거부가 먼저다.
 
 ## 9. 그 밖의 일회성 스크립트
 
 배치를 바꾸지 않는 데이터 보정 스크립트다. 모두 먼저 `--help`로 인자를 읽고 `--dry-run`이나 `--apply` 없는 기본 모드로 계획을 본다.
 
-| 스크립트 | 용도 |
+| 스크립트 | 용도 | 단일 파일 |
+|---|---|---|
+| `scripts/migrate_graph_identity.py` | SQL 그래프를 전역 노드 식별 방식으로 계획하고 적용한다 | 거부한다. 새 설치와 `storage import`는 새 형식의 그래프만 만든다. 옛 형식의 그래프는 병합하기 전에 다섯 파일에서 이관한다 |
+| `scripts/migrate_add_binary_quantization.py` | 기존 vec0 표에 binary 양자화 벡터를 채운다 | 거부한다. [23절](#23-새-설치의-단일-파일)을 본다 |
+| `scripts/backfill_space.py` | 벡터와 문서 소스 기록에 `space`를 채운다 | 거부한다. 옛 적재가 남긴 다섯 파일의 행만 고친다 |
+| `scripts/reconcile_doc_graph_nodes.py` | 그래프와 문서 저장소의 노드 키 집합을 진단하고 보정한다 | 진단만 한다. 고치는 명령은 `opencrab packs repair-rows --all`이다 |
+
+`migrate_graph_identity.py`는 `--db-path`가 없으면 설정의 `LOCAL_DATA_DIR`에서 `graph.db`를 찾는다. 전에는 환경 변수만 보고, 없으면 현재 폴더의 `opencrab_data`를 찾았다.
+
+데이터 폴더를 읽는 다른 스크립트는 다음과 같다.
+
+| 스크립트 | 받는 배치 |
 |---|---|
-| `scripts/migrate_pack_ownership.py` | 팩 등록부가 없던 시기의 데이터를 부트스트랩 소유자에게 귀속한다 |
-| `scripts/migrate_graph_identity.py` | SQL 그래프를 전역 노드 식별 방식으로 계획하고 적용한다 |
-| `scripts/migrate_add_binary_quantization.py` | 기존 vec0 표에 binary 양자화 벡터를 채운다 |
-| `scripts/backfill_space.py` | 벡터와 문서 소스 기록에 `space`를 채운다 |
-| `scripts/reconcile_doc_graph_nodes.py` | 그래프와 문서 저장소의 노드 키 집합을 진단하고 보정한다 |
+| `import_obsidian_vault.py`, `seed_ontology.py`, `recover_source_vectors.py`, `migrate_sqlite_to_pg.py` | 둘 다 |
+| `census_time_fields.py`, `find_truncated_vectors.py` | 폴더가 아니라 DB 파일 하나를 받는다. 뒤의 것은 백업 사본만 읽는다 |
+| `query_eval.py` | 단일 파일의 백업 세트 |
+| `unpack_backup_set.py`, `make_publication_evidence.py` | 다섯 파일의 백업 세트. 5절의 절차에서 쓴다 |
+| `merge_sqlite_stores.py` | 다섯 파일. `authorize`는 게시한 단일 root를 받는다 |
+
+### 팩 등록부가 없던 시기의 데이터
+
+팩 등록부(#146) 전에 만든 저장소는 팩 id가 등록부에 없어 서비스가 시작을 거부한다. 데이터를 먼저 백업하고 아래 순서로 옮긴다.
+
+1. 로컬 사용자를 만든다. 다섯 파일과 PostgreSQL은 `opencrab init`이다. `SINGLE_SQLITE_FILE`을 적은 배포는 `init`을 거부하므로 `opencrab user add NAME --local`이다.
+2. 시작을 거부하는 문장에 나온 id를 **모두** 등록하거나 지운다. 하나라도 남으면 서비스가 뜨지 않는다. 문장은 id를 열 개까지만 보이므로, 더 있으면 처리한 뒤 다시 띄워 나머지를 본다.
+   - 살릴 id는 `opencrab packs register PACK_ID --apply`로 하나씩 등록한다. 거부와 할 일은 [팩 계약 계층의 등록 절](pack-contract-layer.md#등록부-밖-팩-id의-등록-1044)에 있다.
+   - 지울 id는 단일 SQLite에서 `opencrab packs delete PACK_ID --unregistered`로 계획을 보고, 같은 명령에 `--apply --plan-sha256 HEX --backup-to DIR`를 더해 지운다. `HEX`는 계획의 `plan_sha256`이다. 다른 배치에는 등록부 밖 id를 지우는 명령이 없다. 등록한 뒤 소유자로 `delete_pack`을 부른다.
+   - 이 문장은 그래프의 id만 알린다. 문서나 벡터에만 남은 id는 서비스를 막지 않지만 그 팩은 보이지 않는다. SQLite 배치에서는 `opencrab packs audit --all`의 `pack_unregistered`로 찾는다.
+3. 서비스를 띄운다.
+4. `pack_id`가 없는 행은 서비스를 막지 않지만 아무에게도 보이지 않는다. `opencrab packs backfill-pack-id`로 계획을 보고 `--apply`로 그래프의 행에 팩을 준다. SQLite 배치만 받는다. 거부와 한계는 [팩 소속의 역보충](pack-contract-layer.md#팩-소속의-역보충-686)에 있다.
+   - 단일 SQLite는 등록부에 있는 팩만 받는다(`not_registered`). 그 id의 행이 아직 없으면 `packs register`도 `no_content`로 거부한다. MCP 도구 `pack_create`로 그 id의 팩을 먼저 만든다.
+   - 다섯 파일은 등록 여부를 보지 않는다. 채운 뒤 새로 생긴 id를 서비스를 다시 띄우기 전에 2번처럼 등록한다.
+   - 경로에서 추론한 이름이 지금의 팩 id 형식(첫 글자는 영문자나 숫자이고 나머지는 영문자, 숫자, `.`, `_`, `-`이며, 마침표가 이어지지 않고 239자를 넘지 않는다)에 맞지 않으면 단일 SQLite에서는 이 길로 채울 수 없다. 그 팩을 만들 수 없기 때문이다. 빈 저장소에 모든 팩의 원본을 다시 적재한다.
+
+없어진 기능도 있다. `migrate_pack_ownership.py`는 문서와 벡터의 소유 팩도 채웠다. 지금의 명령은 그래프만 채운다. 다섯 파일에서는 원래의 적재를 다시 실행해 문서와 벡터를 맞춘다. 단일 SQLite에서 소유 팩이 없는 문서와 벡터를 맞추는 일은 #1082에 있다. PostgreSQL에는 `pack_id`가 없는 행을 제자리에서 채우는 명령이 없다. 빈 데이터베이스에 모든 팩의 원본을 다시 적재한다.
+
+쓰던 저장소에 그대로 다시 적재해서는 `pack_id`가 없는 노드가 고쳐지지 않는다. 적재할 노드에는 `pack_id`가 있어 남은 노드와 내용이 다르므로 `node identity conflict`로 거부된다.
 
 ## 10. 배포 절차와 editable 설치
 
@@ -390,10 +443,18 @@ python -m pip install -e <체크아웃 경로> --no-deps
 `nodes.jsonl`에는 기존 대상의 id와 유지할 속성만 남긴다. `chunks.jsonl`에 옛 원문 id를 다시 넣지 않는다. 시각 근거가 없으면 판본 항목을 만들지 않는다. 경계가 미상이면 `unknown`으로 명시한다. 나머지 일반 노드, 원문과 구조 엣지는 기존 행과 같게 낸다. 이관은 보존 행을 다시 쓰지 않는다. 일반 행의 추가, 변경과 삭제는 별도 적재로 분리한다.
 
 1. `opencrab versions plan --pack PACK --input DIR > PLAN.json`으로 계획을 저장한다. 쓰기 잠금은 잡지 않는다. 설치 전에는 읽기 전용 연결의 임시 표로 미등록 상태를 판정한다.
-2. `ok`, `classes`, `targets`, `preserved`, `delete_sources`, `finalize`, `undecidable`을 검토한다. `targets`의 항목 번호와 판본별 `state`, `result`, `expected`를 입력과 대조한다. 정정이 필요하면 제안한 `expected`를 빌드에 명시하고 다시 계획한다. `not_preserved`는 대상 안의 미보존 행 번호다. 삭제한 일반 원문의 기존 locator는 더 이상 읽을 수 없다.
+2. `ok`, `classes`, `targets`, `preserved`, `delete_sources`, `attributes_lost`, `finalize`, `undecidable`을 검토한다. `targets`의 항목 번호와 판본별 `state`, `result`, `expected`를 입력과 대조한다. 정정이 필요하면 제안한 `expected`를 빌드에 명시하고 다시 계획한다. `not_preserved`는 대상 안의 미보존 행 번호다. 삭제한 일반 원문의 기존 locator는 더 이상 읽을 수 없다.
 3. 계획 전체와 입력을 별도로 승인받는다. 정비 구간을 열고 백업한다. 위 절차에 따라 판본 쓰기를 설치한다. 이미 설치된 저장소에서는 빌드 기록 표도 확인한다.
 4. `opencrab versions migrate --pack PACK --input DIR --plan PLAN.json --apply`를 실행한다. `ready` 팩의 소유자만 적용한다. 최초 설치로 생긴 빈 기록선 외에 계획이 달라지면 시작하지 않는다. `expected`는 자동으로 채우지 않는다. 전환은 옛 행의 소유, 지문과 본문 보존을 다시 확인한다. 모든 전환이 성공해야 마감한다. 이관의 마감 삭제 집합은 비어 있어야 한다.
 5. 중단된 실행은 같은 명령에 `--restart`를 더한다. 이미 확정한 대상만 건너뛴다. 입력이나 보존 행이 바뀌었으면 원인을 확인하고 다시 계획과 승인을 받는다. `versions verify`와 시점 조회를 확인한 뒤 서비스를 시작한다. 되돌림은 [설계 7.6절](issue-811-time-migration.md#76-실패와-재시작)을 따른다.
+
+**없어지는 속성** (#1120): 전환은 옛 원문 행과 벡터 행을 지운다. 본문은 개정본에 있지만 그 행의 속성은 개정본의 원문 행으로 옮기지 않는다. `attributes_lost`는 전환 뒤 어디에도 남지 않는 속성의 이름과 행의 수다. 대상마다 하나, 모두 합친 것 하나가 있다. 값은 내지 않고 이관을 막지도 않는다. 0이 아닌 이름은 옮길 것인지 정한 뒤 승인받는다.
+
+- 출처는 개정본의 내용 속성 `content.properties.provenance`에 [출처 필드](pack-contract-layer.md#출처-필드-1092)의 모양으로 적는다. 옛 이름의 주소(`source_url`, `url`, `source_doc` 등)는 `source_ref`에, 위치(`article`, `section` 등)는 `location`의 같은 이름에 같은 값으로 적으면 남은 것으로 센다. 논문 번호(`doi`, `pmid`, `pmcid`)는 `source_ref`에 `doi:`처럼 이름을 앞에 붙여 적는다(#1156). `https://doi.org/`로 시작하는 원래 값을 그대로 적어도 된다. 모양이 틀린 번호는 옮겨도 남은 것으로 세지 않는다. 검색 결과와 `ontology_get_source_range`는 개정본 노드의 출처를 준다.
+- 다른 속성은 내용 속성에 같은 이름과 같은 값으로 적는다. 내용 속성은 개정본 id를 정하므로 이관 전에 정한다. 남는 노드가 이미 같은 값을 가지면 그대로 센다. 노드에 없던 속성을 이관 입력의 `nodes.jsonl`에 더하면 `preserved_row_changed`로 거부하므로, 노드에 적으려면 먼저 일반 적재로 적는다.
+- 같은 글을 담은 개정본이 여럿이면 모두에 적어야 남은 것으로 센다. id가 같은 원문 행과 벡터 행은 하나로 센다. 행의 `provenance` 객체는 필드마다 센다(`provenance.location` 등). 이름이 `provenance.`로 시작하는 보통 속성은 따옴표로 감싸 구별한다. 개정본 하나에는 위치를 하나만 적으므로 청크마다 다른 위치는 남은 건수로 나온다.
+- 빈 값, 적재기와 쓰기 도구가 붙이는 이름(`pack_id`, `node_id`, `space`, `document_id`, `evidence_index`, `char_start`, `char_end`, `user_id`, `owner_id`), 행의 id를 적은 `source_id`, 팩 이름이나 쓰기 도구의 이름을 적은 `source`는 세지 않는다. `Pack.ev`가 적는 `source_package_title`은 팩이 값을 정할 수 있으므로 센다. 판본 항목의 시각이나 `source_dates`로 옮긴 날짜는 견주지 않으므로 이름이 나온다.
+- 이 키가 없는 옛 계획은 `migration_plan_changed`로 거부한다. 다시 계획하고 승인받는다.
 
 **계획의 한계**: `dry_run`은 키별 판정이다. 같은 출처와 적용 조건에서 확정 유효 기간이 겹치면 적용 중 `version_period_overlap`으로 그 대상만 되돌린다. 앞 대상은 이미 확정됐을 수 있다. 설치 전 여러 팩을 계획한 경우 첫 적용이 전역 순번을 바꾼다. 다음 팩은 새 계획을 승인받는다. `store_in_use`이면 정비 구간의 다른 작성자를 확인한다.
 
@@ -524,19 +585,25 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 | 설정값 | `VECTOR_BACKEND=chroma` | 비워 두거나 `sqlite-vec`, `pgvector`. 벡터는 [6절](#6-chroma에서-sqlite-vec로) |
 | 설정값 | `EMBEDDING_BACKEND=local`(minilm 384차원) | `openai`. 차원이 달라 원본 자료를 다시 적재한다 |
 | 설정 키 | `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`, `NEO4J_DATABASE`, `MONGODB_URI`, `MONGODB_DB`, `CHROMA_HOST`, `CHROMA_PORT`, `CHROMA_COLLECTION`, `CHROMA_LOCK_TIMEOUT` | 없음. 남아 있어도 무시한다 |
+| 설정 파일 | REST 앱이 저장소 루트의 `.env`와 `apps/.env`를 환경변수로 올리던 것(#88) | 현재 디렉터리의 `.env`나 표준 환경 파일. [21절](#21-rest-앱이-읽는-설정-파일) |
 | 스크립트 | `migrate_to_local.py`, `migrate_graph_to_ladybug.py`, `bench_graph_backends.py`, `export_pack_graph_from_neo4j.py`, `import_pack_graph_to_neo4j.py`, `backfill_owner_id.py`, `migrate_chroma_to_sqlite_vec.py` | 팩 내보내기는 `opencrab export-neo4j-pack`(이름은 Pack v1 형식에서 온다) |
+| 스크립트 | `migrate_pack_ownership.py` | `opencrab packs register`와 `opencrab packs backfill-pack-id`(#1044). 순서는 [9절](#팩-등록부가-없던-시기의-데이터) |
 | 스크립트 인자 | `import_obsidian_vault.py`의 `--neo4j-*` | 설정이 고른 저장소에 쓴다. 문서도 이제 `docs/` JSON이 아니라 서비스가 읽는 문서 저장소에 쓴다 |
 | 스크립트 인자 | `scripts/qa/bench_vector_backend.py`의 `--mode chroma-parity` | 없음. `--mode`가 필수가 되었다 |
 | compose | `neo4j`, `mongodb`, `chromadb` 서비스 | `postgres` 하나와 `COMPOSE_STORAGE_MODE=pg` |
 | 응답 키 | 원문 적재 응답(`pack_create`와 `pack_ingest`의 `text_as_node=false`, `POST /api/ingest`)의 `stores.chromadb` | `stores.vector`. 값의 뜻은 같다. 이 키를 읽는 호출자는 함께 고친다 |
 | 응답 값 | `GET /api/status`의 `storage_mode`가 내던 `local` | `sqlite`. 설정에 옛 이름을 적어도 `sqlite`를 낸다. 이 값을 비교하는 호출자는 함께 고친다 |
 | 파이썬 설정 값 | `get_settings().storage_mode`의 `local` | `sqlite`. `settings.is_local`은 그대로다 |
-| 파이썬 인자 | `OntologyBuilder(neo4j=, mongo=)`, `HybridQuery(chroma=, neo4j=)`, `ImpactEngine(neo4j=)`, `ReBACEngine(neo4j=)` | `graph=`, `docs=`, `vector=`. 위치 인자의 순서는 같다 |
+| 파이썬 인자 | `OntologyBuilder(neo4j=, mongo=)`, `HybridQuery(chroma=, neo4j=)`, `ImpactEngine(neo4j=)` | `graph=`, `docs=`, `vector=`. 위치 인자의 순서는 같다 |
+| 파이썬 인자와 함수 | `ImpactEngine(sql=)`, `SQLStore`의 `save_impact`, `get_impacts`, `save_simulation` | `ImpactEngine(graph)`. 분석은 저장하지 않는다(#1072) |
+| 응답 키 | `ontology_lever_simulate`의 `confidence` | 없음. 준 크기만으로 만든 수였고 근거가 없었다(#1072) |
+| 응답 키 | `ontology_manifest`, `GET /api/manifest`, `opencrab manifest --json-output`의 `rebac`. `opencrab manifest`가 그리던 ReBAC 칸 | 없음. 이 설정을 적용하던 입구가 없었다(#1083). 읽을 수 있는 팩은 준비가 끝난(`ready`) 팩 가운데 자기 것과 공개된 것이다 |
+| 파이썬 모듈 | `opencrab.ontology`의 `rebac`, `identity`, `canonicalize`. `opencrab.execution`의 `approvals`, `workflow`, `action_registry`. `opencrab.grammar.glossary`. `SQLStore`의 정책 함수와 `HybridQuery.query(subject_id=)` | 없음. 제품이 부르지 않던 코드다(#1083). 이미 있는 표와 행은 지우지 않는다. `rebac_policies` 표는 새 저장소에도 계속 만든다 |
 
 - 사전 조건: 데이터 백업이 있다. `STORAGE_MODE`가 `docker`나 `kuzu`이면 8절을, 벡터가 Chroma이면 6절을 먼저 끝낸다.
 - PostgreSQL에 팩을 쓰는 배포: 이 버전부터 한 데이터베이스에 쓰는 `LOCAL_DATA_DIR`은 하나다(#947). 처음 쓴 디렉터리가 주인이 되고 다른 디렉터리의 쓰기는 거부된다. 그 디렉터리의 `data-dir-id` 파일을 보존한다. 컨테이너에서는 `LOCAL_DATA_DIR`을 볼륨에 둔다. 옮기는 방법은 [팩 계약 문서 8절](./pack-contract-layer.md#8-한-postgresql의-팩에-쓰는-데이터-디렉터리는-하나다-947)에 있다.
 - 정지 범위: 코드를 바꾸는 동안 서비스를 멈춘다.
-- 명령: 코드를 옮긴 뒤 의존성까지 다시 설치한다. 의존 목록이 바뀌었으므로 `--no-deps`를 쓰지 않는다. PostgreSQL을 쓰면 `".[pg]"`를 설치한다.
+- 명령: 코드를 옮긴 뒤 의존성까지 다시 설치한다. 의존 목록이 바뀌었으므로 `--no-deps`를 쓰지 않는다. PostgreSQL을 쓰면 `".[pg]"`를 설치한다. `crabharness`를 설치했으면 같은 커밋의 것으로 함께 올린다. 하나만 올리면 승격은 저장되지만 과금 기록이 실패한다(#115).
 
 ```bash
 python -m pip install -e .
@@ -559,6 +626,8 @@ opencrab status
 | `POST /api/ingest`의 `metadata`에 `NaN`이나 `Infinity`가 있다 | 422 | 그 값을 빼거나 `null`이나 문자열로 바꾼다 |
 | 본문이 100단계보다 깊이 중첩됐다 | 422. JSON 해석기가 읽지 못할 만큼 깊으면 400이다. 예전에는 원문과 엣지가 950단계 근처까지 200이었다. 노드는 250단계 근처까지 200이었고, 그보다 깊으면 저장한 뒤 500이었다 | 속성을 얕게 바꾸거나 깊은 값을 JSON 문자열로 넣는다 |
 | 문서나 벡터 저장소가 PostgreSQL이고 `POST /api/ingest`의 `metadata`에 NUL(U+0000)이 있다 | 422 | NUL을 뺀다 |
+| `POST /api/edges`에 적은 공간이 끝점 노드의 실제 공간과 다르다(#1103) | 422. `detail`이 노드의 실제 공간을 알린다. 두 id가 바뀐 것 같으면 그것도 알린다 | 실제 공간으로 고쳐 보낸다. 전에 저장된 틀린 엣지를 같은 내용으로 다시 보내도 422다. 저장된 틀린 엣지는 `opencrab packs audit`의 `edge_not_in_grammar`로 찾는다 |
+| `POST /api/edges`의 엣지가 유형 스키마의 최대 개수를 넘고 선언이 `reject`다(#1093) | 422. `detail`이 요구와 지금 개수를 알린다 | 옛 엣지를 정리하거나 선언을 고친다. 배포하는 스키마에는 최대 개수가 없다 |
 | 그래프가 노드나 엣지 쓰기를, 또는 어느 저장소도 원문을 확인하지 않았다 | 409, 500이나 503. `detail`은 `error`와 `stores`가 있는 객체다 | 2xx만 저장으로 본다. `stores`를 읽던 코드는 실패일 때 `detail.stores`를 읽는다 |
 
 아래 거부는 예전에도 저장하지 않았고 이제 상태 코드와 본문이 다르다.
@@ -568,15 +637,76 @@ opencrab status
 | 삭제 대기이거나 쓰는 동안 새 세대로 바뀐 팩의 쓰기 | 200과 영수증. 저장소 상태만 실패를 알렸다. 기본 팩이 삭제 대기인 원문은 500 | 409. `detail`은 `error`와 `stores`가 있는 객체다 |
 | 삭제 대기인 팩의 공개 범위 변경 | 500. 본문이 없다 | 409. `detail`은 `error`와 `stores`가 있는 객체다 |
 | 소유자를 읽을 수 없는 id의 쓰기 | 422. `detail`은 문자열이다 | 503. `detail`은 `error`와 `stores`가 있는 객체다 |
+| `write.lock`을 얻지 못해 시작하지 못한 쓰기(#1054) | 500 | 503과 `Retry-After`. `detail.error`가 다시 보내라고 알린다. `/api/versions`는 `detail.detail`이 알린다 |
 
-첫째 거부를 200으로 받던 호출자는 그 쓰기가 저장되지 않았으므로 다시 보낸다. 소유자를 읽을 수 없는 거부의 `detail`을 문자열로 읽던 호출자는 `detail.error`를 읽는다.
+첫째 거부를 200으로 받던 호출자는 그 쓰기가 저장되지 않았으므로 다시 보낸다. 소유자를 읽을 수 없는 거부의 `detail`을 문자열로 읽던 호출자는 `detail.error`를 읽는다. `Retry-After`가 있는 503은 그 시간 뒤에 같은 요청을 다시 보내면 된다.
+
+`POST /api/impact`의 응답은 아래 `ontology_impact`와 같이 바뀐다. 계산하는 동안 읽을 수 있는 팩이 계속 줄면 503이고 `detail.error`가 `read_scope_changed`다.
+
+`POST /api/query`는 실행한 검색이 모두 실패하면 503이고 `detail.error`가 `search_failed`다(#1128). 예전에는 200과 빈 결과였다. 일부만 실패하면 200이고 `warnings`에 실패한 단계의 줄이 있다.
+
+`POST /api/query`의 공백뿐인 `question`과 `POST /api/impact`의 표에 없는 `change_type`은 422다(#1148). 예전에는 관련 없는 결과나 기본 분류로 200이었다. `spaces`에 문법에 없는 이름이 있거나 `offset`이 `limit` 이상이면 `warnings`가 알린다.
 
 ### MCP 호출자가 확인할 것
 
+- 인자의 값도 도구의 `inputSchema`와 대조한다(#1148). 글자 자리의 수, 참거짓 자리의 0과 1이나 `"true"`, 목록 자리의 글자, 허용 값에 없는 공간 이름과 `change_type`은 실행하기 전에 오류다. 예전에는 글자로 바꿔 쓰거나 0건, 다른 답을 주었다. 5.0 같은 정수는 그대로 받는다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#toolscall-인자-검증-627-1148)에 있다.
+- 공백뿐인 `question`은 오류다. `offset`이 `limit` 이상이거나 80보다 큰 `limit`으로 재순위의 상한 80건이 차면 `ontology_query`의 `warnings`가 알린다. `ontology_list_nodes`와 `ontology_list_edges`에 쓸 수 없는 `pack_id`를 주면 `warnings`가 있다(#1148).
+- 선택 인자의 `null`은 생략과 같다(#1177). `ontology_query`의 `use_bm25`, `use_fts`, `use_rerank`, `include_pack_provenance`, `include_canonical_ids`와 `pack_create`, `pack_ingest`의 `text_as_node`는 기본값이 참인데 예전에는 `null`을 거짓으로 읽었다. 끄려면 `false`를 보낸다. `limit`과 `offset`의 `null`은 오류였고 이제 기본값이다.
+- `pack_ingest`와 `pack_create`는 `nodes`와 `edges`의 항목에서 모르는 키, 빠진 키, 글자가 아닌 id, 유한하지 않은 수, 짝이 없는 서로게이트를 거부하고 자리와 까닭을 알린다(#1166). 예전에는 `properties` 밖의 속성을 버리고 성공으로 답했고, `null`인 id를 `None`으로, 서로게이트를 물음표로 바꿔 저장했다. `pack_ingest`는 나머지 항목을 저장하고 `reject_codes`에 `invalid_item`을 준다. `ontology_add_node`, `ontology_add_edge`, `harness_promotion_apply`, `crabharness promotion-apply`도 같다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#항목의-모양-1166)에 있다.
+- `pack_ingest`에서 엣지 식별 충돌(`edge_identity_conflict`), 다른 팩의 노드에 닿은 엣지(`foreign_pack_identity`, #1158), 다른 유형의 노드가 쓰는 id의 `text_as_node: false` 본문(`node_identity_conflict`)은 이제 `retryable: false`다(#1166). 예전에는 다시 보내라고 답했다.
 - 도구 인자를 100단계보다 깊이 중첩하면 저장하지 않고 이유가 있는 오류를 돌려준다(#1010). 예전에는 950단계 근처까지 저장했다.
 - `pack_ingest`와 `pack_create`의 `text_ingested`는 이제 저장소가 본문을 확인했을 때만 true다(#1011). 1.4.0은 저장을 시도하기만 해도 true였다. 새로 false가 되는 결과는 모두 전에도 `status: "partial"`이었다. 뜻은 [MCP 문서](./mcp-protocol-compat.md#pack_ingest의-text_ingested와-refused)에 있다.
 - `pack_ingest`의 partial 결과에 `refused`가 더 있을 수 있다. `retryable`과 `reject_codes`는 그대로다.
+- `ontology_add_edge`, `pack_ingest`, `harness_promotion_apply`는 엣지에 적은 공간이 끝점 노드의 실제 공간과 다르면 저장하지 않고 실제 공간을 알린다(#1103). 예전에는 문법에 없는 방향으로 저장하고 성공으로 답했다. `pack_ingest`에서는 다시 보내지 않을 거부(`grammar_rejected`)다.
 - `ontology_add_edge`와 `pack_ingest`의 엣지 식별 충돌은 예외 형 이름 대신 `edge identity conflict: (<출발 id>, <관계>, <도착 id>)`를 담아 알린다(#993). 형 이름으로 충돌을 가리던 코드는 이 문구를 본다.
+- 다른 팩의 노드에 닿은 엣지를 거부하는 문장은 엣지가 아니라 그 끝 노드를 가리키고 해소 방법을 담는다(#353). `pack_ingest`의 `edge_errors`는 이 거부를 예외 형 이름 대신 같은 문장으로 알린다. `already attributed to a different pack`은 두 문장에 그대로 있다.
+- `tools/list`와 `include_schema` 없는 `tool_search`의 `description`은 짧은 글이다(#531). 전체 글은 `tool_search(query="<도구 이름>", include_schema=true, limit=1)`이 같은 키로 돌려준다. 도구, 인자, 응답의 키는 그대로다. [도구 카탈로그 문서](mcp-tool-catalog.md#짧은-목록과-상세-조회-531)에 있다.
+- `ontology_impact`와 `ontology_lever_simulate`는 읽기만 한다(#1072). 부를 때마다 행 하나를 저장하던 것을 없앴고, 서버가 저장소를 연 뒤에는 `write.lock`을 기다리지 않는다. 저장소를 여는 첫 호출은 다른 읽기 도구와 같이 기다릴 수 있다. 응답에 `found`가 더 있다. 읽을 수 있는 팩에 노드가 없으면 `false`이고 영향 분류와 예측이 비어 있다. 1.4.0은 없는 노드에도 분류를 채워 답했다. 응답 키의 뜻은 [도구 카탈로그 문서](mcp-tool-catalog.md#분석-도구의-답-1072)에 있다.
+- `ontology_query`는 같은 세션의 판을 한 결과로 접는다(#1152). 다른 판은 `metadata.folded_duplicates.versions`에 `node_id`와 `score`로 있다. `count`를 `members`의 길이로 쓰던 코드는 `members`를 센다. REST와 CLI도 같다.
+- `pack_ingest`에 같은 본문을 제목만 바꿔 다시 보내면 사본을 만들지 않고 `warnings`로 알린다(#1152). `#text` 자리까지 다른 제목이 있던 요청은 전에 `derived_id_conflict`였고 이제 성공이다.
+- 읽기 응답의 노드 속성에 값이 0인 `degree`가 없다(#1155). 생산자가 값을 주지 않은 노드이고, 이웃이 없다는 뜻이 아니었다. 이 이름을 늘 읽던 코드는 없는 경우를 다룬다.
+- `write.lock`을 얻지 못한 쓰기 도구의 오류는 `WriteLockBusyError`이고 `the write did not start; send it again`을 담는다(#1054). 예전에는 `TimeoutError`였다. 이 형 이름으로 가리던 코드는 새 이름을 본다.
+- `ontology_get_node`의 응답에 `node`가 없다(#1068). 같은 내용인 `properties`를 읽는다.
+- 팩을 정하지 않은 `ontology_query`의 `pack_filter.pack_ids`는 `null`이고 `pack_count`와 `scope: "all_readable"`이 있다(#1068). 목록이 필요하면 `content_pack_list`를 부른다. 팩을 정한 질의, REST와 CLI는 그대로다.
+- 읽기 응답의 노드, 엣지, 결과의 `metadata`에 `owner_id`와 `user_id`가 없다(#1068). REST의 `/api/query`, `/api/nodes`, `/api/impact`도 같다. 소유 여부는 `content_pack_list`의 `is_owner`로 본다.
+- REST `/api/ingest`가 `source_id` 없는 요청에 만드는 id는 `src-`로 시작하고 사용자 id를 담지 않는다(#1068). id에서 사용자를 읽던 코드는 응답의 `source_id`를 자기 기록에 남겨 쓴다. 전에 만든 id는 그대로다.
+- 노드가 맞은 질의 결과의 `text`는 색인용 글이 아니라 본문 속성과 나머지 속성을 줄바꿈으로 이은 글이다(#1068). 이 글에서 속성을 가려내던 코드는 `ontology_get_node`의 `properties`를 읽는다. 노드 형과 공간은 적지 않으므로 MCP에서는 `canonical`로, REST와 CLI에서는 노드를 읽어 안다. 규칙은 [ARCHITECTURE 11절](ARCHITECTURE.md#11-질의-응답-크기-처리-511)에 있다. 이 글이 잘리면 `truncation.full_text_tool`이 `ontology_get_node`다. 전에는 `full_text_unavailable`이었다.
+- 문법이 1.3.0이다. `evidence`에서 `resource`로 가는 `cites`와 `evidence`에서 `subject`로 가는 `mentions`를 받아들인다(#788). 전에는 쓰기가 거부됐고, 팩 적재는 이런 `CITES`, `MENTIONS`, `HAS_TOKEN_CATEGORY` 엣지와 `subject`에서 `evidence`로 가는 `SHOWN_IN` 엣지를 건너뛰었다. 건너뛴 엣지를 넣으려면 그 팩을 다시 적재한다. `ontology_manifest`, `GET /api/manifest`, `opencrab manifest`는 `space`와 `relation`을 받고, 인자가 없으면 전과 같은 키로 답한다(#1089).
+- 문법에 `claim`에서 `concept`으로 가는 `describes`, `community`에서 `resource`로 가는 `clusters`와 `summarizes`, `lever`에서 `outcome`으로 가는 `affects`가 더 있다(#1114). `ontology_lever_simulate`의 응답에 `affected_outcomes`가 더 있다. `affects`로 이은 결과이고 방향을 모르므로 예측 수치가 없다. `affected_concepts`에는 결과 노드가 들지 않는다.
+- 문법이 1.4.0이 되면서 인과를 뜻하는 관계에 `causal` 표시가 있다(#1091). 이런 엣지에 `method`와 `evidence_ids`가 없으면 쓰기의 답에 `warnings`가, `ontology_list_edges`와 `ontology_lever_simulate`의 항목에 `basis_missing`이 있다. 저장과 건수는 그대로다. 기존 팩은 `packs audit`에서 경고가 는다. 고치려면 파일에 두 속성을 적고, 바뀐 엣지를 교체하는 적재를 한다. `opencrab extract`가 `method`를 적으므로, 앞 판의 `extract`가 저장한 인과 엣지를 같은 글에서 다시 뽑으면 그 엣지는 식별 충돌로 거부되고 종료 코드가 0이 아니다(#1179). 저장된 엣지는 그대로다. 규칙은 [팩 계약 문서](pack-contract-layer.md#인과-관계의-방법과-근거-1091)에 있다.
+- 검색 결과의 `metadata`와 `ontology_get_source_range`의 응답에 `provenance`가 있을 수 있다(#1092). 옛 이름의 값은 그대로 있다.
+- `ontology_query`는 실행한 검색이 모두 실패하면 빈 결과 대신 `{"error": "search_failed", ...}`로 답한다(#1128). 일부만 실패하면 `warnings`에 실패한 단계의 줄이 있다. CLI `query`는 모두 실패하면 종료 코드가 1이고, 일부만 실패하면 표준 오류에 `warning:` 줄을 쓴다. 줄의 뜻은 [ARCHITECTURE 20절](ARCHITECTURE.md#20-검색-단계의-실패-1128)에 있다.
+- 노드가 맞은 질의 결과의 `text`에 지문(16진수 32자 이상)인 속성을 적지 않는다. MCP가 `canonical`을 붙이는 질의에서는 `document_id`도 적지 않는다(#1116). 값은 `ontology_get_node`에 있고, 그 id의 노드가 있으면 `canonical`에도 있다.
+- `canonical.document_id`는 읽을 수 있는 노드가 있는 값만 준다(#1150). 전에는 노드에 적힌 `source_id`를 확인 없이 주었다. 노드가 없으면 `null`이고 `unresolved_fields`에 적는다.
+- 제목만 맞은 근거의 `text`가 저장된 본문으로 시작하고, `metadata`에 그 본문의 `provenance`와 `document_id`가 있다(#1149). 본문이 항목 상한보다 길면 제목은 `text`에 없다. 본문만 맞은 근거에도 같은 id의 노드에 적힌 출처가 있다.
+- `provenance.source_ref`에 `doi:`, `pmid:`, `pmcid:`로 시작하는 값이 있을 수 있다(#1156).
+- 이 팩에 이미 있는 노드를 다른 내용으로 쓴 요청의 거부 문장이 바뀌었다(#1170). `<노드 id>: this pack already has this node; ...`로 시작하고 다른 속성의 이름과, 공간이나 유형이 다르면 저장된 것을 적는다. MCP, REST, `pack_ingest`, 승격이 같은 문장을 쓴다. `node identity conflict`나 `node id already names a different node`를 찾던 코드는 `reject_codes`의 `node_identity_conflict`나 이 문장을 본다. 다른 팩의 노드와 `pack_id`가 없는 노드의 문장은 그대로다.
+- 판본 쓰기의 응답에 `warnings`가 있을 수 있다(#1170). 저장된 논리 대상의 속성이 보낸 `target.properties`와 다를 때다.
+- 공간을 지정한 질의의 `warnings`에 백필을 기다리라는 두 줄이 없다(#1191). 원문을 적재할 때 공간을 적지 않으면 `evidence`로 저장한다. 공간이 없는 행은 전처럼 공간을 지정한 질의에 나오지 않는다. 공간 이름이 틀렸다는 줄은 그대로다.
+- `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
+
+### 팩을 다시 적재하면 바뀌는 것
+
+저장된 행을 고치는 도구는 없다. 아래 변화는 그 팩을 증분 적재할 때 한 번 반영되고 두 번째 적재에서는 없다. 엣지는 `load_edges(..., replace_changed=True)`로 적재한다. 이 인자가 없으면 값이 달라진 엣지가 바뀌지 않고 신원 충돌로 요약에 나온다. 이미 있는 팩을 지우지 않고 전체 적재하면 값이 달라진 행이 신원 충돌로 거부된다. 판본으로 옮길 팩은 먼저 증분 적재를 한다. 그러지 않으면 계획이 `preserved_row_changed`, `preserved_edge_changed`, `preserved_edge_missing`이나 `ordinary_addition`을 낸다.
+
+- 엣지 속성의 목록이 목록으로 저장된다(#1108). 전에는 파이썬 표기의 글(`"['a', 'b']"`)이었다. `null`은 노드와 같이 빈 글이다. 전에는 `"None"`이었다. PostgreSQL의 JSONB는 `1e16` 이상의 실수와 `-0.0`을 다르게 적으므로, 이런 수가 든 목록은 새로 저장되지 않거나 적재할 때마다 교체된다. NUL 문자가 든 목록은 거부된다. 원시값 속성과 노드의 목록은 전부터 이렇다. 이런 값은 파일에서 글로 적는다.
+- 노드와 엣지 속성의 객체와 객체가 든 목록은 JSON 글로 저장된다(#1108). 전에는 파이썬 표기의 글이라 JSON으로 읽을 수 없었다. 이런 값이 있는 노드는 다시 임베딩한다.
+- 전에 건너뛰던 엣지가 저장된다(#1114). `evidence`에서 `resource`로 가는 `LINKS_TO`와 `HAS_ATTACHMENT`는 `cites`이고 속성 `kind`가 `link`나 `attachment`다. 같은 두 노드에 두 라벨이 있으면 둘째 행은 신원 충돌로 요약에 나온다. `opencrab.pack.build`의 빌더는 같은 엣지의 둘째 호출을 알리지 않고 뺀다. 둘 다 남기려면 `CITES` 한 행에 `kind`를 `["attachment", "link"]`로 적는다. `policy`에서 `evidence`로 가는 `SUPPORTED_BY`는 `supports`, `claim`에서 `concept`으로 가는 `ABOUT`은 `describes`, `lever`에서 `outcome`으로 가는 `INFLUENCES`는 `affects`다. `community`에서 `resource`로 가는 `HAS_SESSION`은 `clusters`, `SUMMARIZES`는 `summarizes`다.
+- 세 라벨은 저장되는 관계 이름이 바뀐다(#1114). `concept` 사이의 `DEPENDS_ON`은 `related_to`에서 `depends_on`으로, `policy`에서 `evidence`로 가는 `SUPPORTS`는 `cites`에서 `supports`로, `lever`에서 `outcome`으로 가는 `AFFECTS`는 `optimizes`에서 `affects`로 바뀐다. 옛 이름의 엣지는 증분 적재의 마감이 그래프에서 지운다. 엣지 등록부(`ontology_edges`)의 옛 행은 지금까지처럼 남는다. 마감하지 않으면 두 이름이 함께 남는다. 이 라벨의 행이 저장되지 않으면 옛 엣지가 남고, 그 행은 요약에 나온다. 속성에 옛 관계 이름을 `relation`으로 적은 행과, 같은 두 노드에 `SUPPORTED_BY`나 `INFLUENCES`가 먼저 저장된 행이 그렇다. 앞의 것은 파일에서 그 속성을 지우고, 뒤의 것은 두 행을 하나로 합친 뒤 다시 적재한다.
+- 빌더의 `Pack.ev()`는 청크의 `metadata`에 자기 길이인 `char_start`와 `char_end`를 더 적지 않는다(#1092). 새 빌더로 다시 만든 팩은 청크의 속성이 한 번 다시 쓰인다. 본문이 같으면 다시 임베딩하지 않는다.
+- `opencrab.pack.build`의 빌더로 만든 팩 파일은 재적재만으로 바뀌지 않는다(#1114). 빌더는 이미 바꾼 관계를 `label`에 적고, 문법에 없던 엣지는 파일에 넣지 않는다. 이런 팩은 원본에서 다시 빌드한 뒤 증분 적재한다. 엣지의 `label`이 소문자 관계이고 `properties.source_label`이 `AFFECTS`, `DEPENDS_ON`, `SUPPORTS` 같은 원래 라벨이면 이 경우다.
+- 빌더가 `contradicts`를 저장한다(#1167). `claim`에서 `evidence`나 근거가 있는 `resource`로 적은 `contradicts`는 `evidence`에서 `claim`으로 가는 `contradicts`가 된다. 전에는 `EVIDENCED_BY`였다. 반박이 근거로 저장된 팩은 원본에서 다시 빌드한 뒤 증분 적재하고 마감한다.
+- 빌더가 만드는 파일이 `edge()`와 `ev()`의 호출 순서에 달리지 않는다(#1167). `edge()`의 두 끝은 전처럼 먼저 등록한다. `validate()`와 `save()`가 엣지의 대상을 정한다. 근거를 뒤에 더한 `resource`를 가리킨 근거 추적 엣지도 그 `resource`의 첫 근거로 간다. `evidence`와는 문법에 맞지 않고 `resource`와는 맞는 라벨은 `resource`로 가는 엣지로 남는다. 전에는 빠졌다.
+- 빌더의 `validate()`와 `save()`가 `뜻이 바뀐 라벨`을 라벨마다 센다(#1167). 근거를 뜻하지 않는 라벨이 `EVIDENCED_BY`로 저장되거나, 근거를 뜻하는 라벨이 근거가 없는 `resource`를 가리켜 다른 관계로 저장되는 경우다. 결과는 전과 같다. 다른 라벨을 쓰거나 `ev()`로 근거를 더한다.
+- 같은 파일에 id가 같고 내용이 다른 노드 행이 있으면 첫 행만 저장한다(#1168). 전에는 증분 적재를 돌릴 때마다 저장된 값이 두 행 사이를 오갔다. 이런 노드 행과 청크 행은 적재할 때마다 `err`로 세고 요약에 id를 적는다. 게이트 `dangling`은 엣지와 청크 행의 최상위 필드 가운데 저장되지 않는 것이 있으면 위반으로 답한다. 요약의 줄은 [팩 계약 6-3절](pack-contract-layer.md#요약이-알리는-것-1168)에 있다.
+
+### 저장된 분석 기록
+
+`impact_records`와 `lever_simulations` 표와 이미 있는 행은 그대로 둔다. 이 행을 읽는 제품 코드는 없다. `impact_records`의 행에는 분석할 때 본 이웃 노드 속성의 사본이 있으므로, 그 노드를 지워도 사본은 남는다. 남기지 않으려면 백업한 뒤 서비스를 멈추고 다음 SQL을 실행한다. 표는 지우지 않는다.
+
+```sql
+DELETE FROM impact_records; DELETE FROM lever_simulations;
+```
 
 ## 15. 원문 변경 기록과 옛 코드로 되돌리기
 
@@ -588,7 +718,6 @@ opencrab status
 - 표는 최근 16384행만 남긴다. 파일 크기는 더 늘지 않는다.
 - 표를 만들면 `schema_version`이 바뀌지만, 그때 유효한 FTS rowid 보호의 인증(#918)은 같은 트랜잭션에서 이어 적는다. 그래서 배포 뒤 첫 쓰기가 FTS 색인 전체를 다시 읽지 않는다. 아래 문장으로 기록을 지우는 일은 인증을 무효로 만든다. 그 뒤의 첫 노드 쓰기와 첫 원문 쓰기는 한 번씩 색인 전체를 읽는다. 시점과 규모를 재는 방법은 [13절](#13-엣지-팩-색인과-옛-코드로-되돌리기)과 같다.
 - 표만 지우면 트리거가 남아 원문의 삭제, 팩 이동과 직접 수정이 `no such table`로 실패한다. 다음 원문 저장이 표와 트리거를 다시 만들면 풀린다. 지울 때는 아래 문장을 모두 쓴다.
-- 다섯 파일 배치의 대화 기록 정리 도구([openclaw-heartbeat-cleanup.md](openclaw-heartbeat-cleanup.md))는 트리거가 있는 DB를 거부한다. 쓰기 프로세스를 멈추고 아래 문장으로 기록을 지운 뒤 돌린다. 노드 BM25 색인처럼 다른 트리거가 있으면 그것도 지워야 한다. 다음 원문 저장이 기록을 다시 만든다.
 
 단일 SQLite의 쓰기 검사는 모르는 트리거가 있는 저장소의 쓰기를 거부한다. 그래서 기록을 받아들이는 판정이 만드는 코드보다 먼저 들어갔다.
 
@@ -624,35 +753,64 @@ COMMIT;
 SELECT count(*) FROM sqlite_master WHERE name LIKE 'doc_source_changes%';
 ```
 
-## 16. 문서 팩 색인
+## 16. 문서 저장소의 선택 색인
 
-새 팩을 만드는 호출은 요청한 id의 내용이 어느 저장소에도 남지 않았는지 먼저 확인한다(#920). 노드 문서와 원문의 표에는 팩 태그 색인이 기본으로 없어서, 이 확인은 새 id마다 두 표를 끝까지 읽는다. 시간은 행 수에 비례한다. 기존 팩에 대한 적재, 읽기와 삭제에는 이 확인이 없다.
+문서 저장소는 팩이나 사용자 하나의 행을 찾을 때 색인이 없으면 표 전체를 읽는다. 원문 표의 메타데이터는 본문 뒤에 있어 본문까지 지나간다. 아래 색인이 이 조회의 시간을 다른 팩과 사용자의 양에서 떼어 놓는다(#975, #1056). 색인이 없어도 결과와 쓰기는 같고 느릴 뿐이다. 새 SQLite 저장소는 처음부터 색인을 가진다. 있는 저장소를 열거나 쓰는 일은 색인을 만들지 않는다. 운영자가 때를 골라 만든다.
 
-남은 내용이 있으면 서버 기록에 `has rows with this tag` 경고가 남고, 어느 저장소인지 적혀 있다. 벡터 표이면 지금 설정한 표만이 아니라 같은 데이터베이스의 옛 컬렉션 표도 본다. 옛 표를 더 쓰지 않으면 백업한 뒤 `DROP TABLE`로 지운다.
+| 색인 | 표를 읽지 않게 되는 일 |
+|---|---|
+| `idx_doc_nodes_pack` | 팩 하나의 노드 문서 수, 적재의 노드 비교, 새 팩 id에 남은 내용이 있는지의 확인(#920), 팩 진단 |
+| `idx_doc_sources_pack`, `idx_doc_sources_source` | 팩 하나의 원문 목록과 수, 같은 확인과 진단. `source`는 팩 태그가 없는 원문의 소속이다. 원문의 목록과 수는 둘이 모두 있어야 빨라진다 |
+| `idx_doc_nodes_owner`, `idx_doc_sources_user` | `GET /api/usage`의 노드와 원문 수. 무료 등급의 원문 수 제한은 `write.lock` 안에서도 센다 |
+| `idx_audit_subject` | `GET /api/usage`의 질의 수와 최근 활동 |
 
-큰 저장소에서 새 팩을 자주 만들면 아래 색인을 만든다. 만들지 않아도 결과는 같다.
+```bash
+opencrab packs document-indexes                              # 여섯 색인의 유무. DB의 내용을 바꾸지 않는다
+opencrab packs document-indexes --apply                      # 없는 것을 모두 만든다
+opencrab packs document-indexes idx_doc_nodes_pack --apply   # 적은 것만 만든다. 여럿을 적을 수 있다
+opencrab packs document-indexes idx_audit_subject --drop --apply   # 적은 것만 지운다. 이름이 없으면 모두 지운다
+```
 
-SQLite(다섯 파일이면 `doc_store.db`, 단일 파일이면 그 파일):
+서비스와 같은 환경 변수로 실행한다. 단일 파일과 다섯 파일 배치에서 같다. 이미 그 상태인 색인은 그대로 둔다. 이름이나 띄어쓰기가 달라도 정의가 같은 색인이 있으면 있는 것으로 보고, 지울 때 함께 지운다. `--apply` 없는 실행의 `names`가 그런 색인의 이름을 모두 내고, `--apply`의 `changed`가 실제로 만들거나 지운 이름을 낸다. 정한 이름을 다른 정의가 쓰고 있으면 아무것도 바꾸지 않고 종료 코드 1로 끝난다.
+
+- 정지 범위: 다섯 파일 배치에서는 서비스를 멈추고 실행한다. REST의 감사와 사용량 기록은 이 배치에서 `write.lock` 없이 `doc_store.db`에 쓴다. 만드는 시간이 SQLite의 잠금 대기 상한(5초)을 넘으면 그 기록을 잃는다. 단일 파일에서는 이 기록도 `write.lock`을 기다리므로 멈추지 않아도 된다.
+- 백업: 만들기 전에 [백업](./live-backup.md)을 만든다. 도중에 끊기면 색인은 앞 상태로 돌아간다. 한 번의 실행이 한 트랜잭션이다. 다섯 파일 배치의 명령은 그 앞에 서비스와 같은 방법으로 저장소를 열므로, 빠진 검색 색인을 채우는 일은 따로 확정될 수 있다. 새 저장소를 처음 만들다가 끊기면 이 색인들이 빠질 수 있다. 그때도 이 명령으로 만든다.
+- 잠금: 걸리는 시간은 세 표의 행 수와 원문 본문의 크기에 비례한다. 그동안 `write.lock`을 쥔다. 서비스와 CLI의 쓰기는 `WRITE_LOCK_TIMEOUT`까지 기다리고, 이미 연 저장소의 읽기는 이어진다. 잠금 시간을 나누려면 색인을 나눠 만든다. 규모는 저장소 사본에서 잰다. 출력의 `seconds`는 잠금을 기다린 시간을 포함한다.
+- 크기: 색인은 행마다 태그 값과 행 번호를 담는다. `idx_audit_subject`는 시각과 종류도 담고 행이 가장 많은 표에 있어 보통 가장 크다. REST 사용량을 쓰지 않으면 이 색인과 사용자 색인 둘을 만들지 않아도 된다. 만드는 동안 WAL과 임시 폴더에도 색인의 크기만큼 더 쓴다. 지워도 파일은 줄지 않고 빈 페이지를 다시 쓴다.
+- 쓰기: 노드 문서, 원문과 감사 기록의 쓰기가 색인의 항목도 고친다.
+- 손상 JSON: 고른 색인의 표에 SQLite가 JSON으로 읽지 못하는 행(1000단계를 넘게 중첩된 값도 든다)이 있으면 표 이름을 내고 실패하며 색인은 생기지 않는다. 그 행은 `SELECT rowid FROM doc_nodes WHERE NOT json_valid(properties)`로 찾는다(원문은 `doc_sources`와 `metadata`). 고치거나 지운 뒤 다시 만든다. 색인이 생긴 뒤에는 SQLite가 그런 행의 삽입과 수정을 거부한다. 감사 기록의 색인은 JSON을 읽지 않는다.
+- 통계: 표에 `ANALYZE`의 통계가 있으면 명령이 그 표의 통계를 다시 만들고, 이 색인들의 통계는 값 하나에 열 행이라고 적는다. `ANALYZE`는 값 하나의 평균 행 수만 적는다. 팩이나 사용자가 적거나 `source`가 없는 원문이 많으면 평균이 커져 SQLite가 색인 대신 표를 훑는다. 통계가 없는 저장소에는 만들지 않는다. 명령 뒤에 `ANALYZE`를 직접 실행하면 평균으로 돌아간다. 그때는 이 색인들을 지우고 다시 만든다. 제품은 `ANALYZE`를 스스로 실행하지 않는다.
+- 캐시: 단일 파일에서는 `schema_version`이 바뀌어 원문 FTS의 행 지도와 벡터 검색의 행 파일(`*.anncache`)을 [18절](#18-들어오는-엣지-색인)과 같이 한 번 다시 만든다. 두 절의 명령을 이어서 실행하고 그 사이에 질의가 없으면 다시 만드는 일도 한 번이다. 유효한 FTS rowid 보호의 인증(#918)은 명령이 이어 적는다.
+- 옛 코드: 이 색인을 모르는 코드도 저장소를 그대로 읽고 쓴다. 되돌리기 전에 지우지 않아도 된다.
+- 남는 훑기: 색인은 태그 값을 그대로 담는다. 팩 id가 소수나 지수 모양이거나, 63비트를 넘는 수이거나, `Inf`이면 남은 내용의 확인과 노드 문서 수는 숫자로 저장된 태그를 찾느라 표를 읽는다. PostgreSQL에서는 정수 모양의 id와 `True`도 그렇다. 여러 팩의 노드 문서 목록은 최신순 색인으로 읽고, 여러 팩의 수를 한 번에 세는 조회는 표를 읽는다.
+
+새 팩 id에 남은 내용이 있으면 서버 기록에 `has rows with this tag` 경고가 남고, 어느 저장소인지 적혀 있다. 벡터 표이면 지금 설정한 표만이 아니라 같은 데이터베이스의 옛 컬렉션 표도 본다. 옛 표를 더 쓰지 않으면 백업한 뒤 `DROP TABLE`로 지운다.
+
+명령을 쓸 수 없으면 서비스를 멈추고 아래 문장을 실행한다(다섯 파일이면 `doc_store.db`, 단일 파일이면 그 파일). 이때는 FTS 인증이 무효가 되어 다음 쓰기가 [13절](#13-엣지-팩-색인과-옛-코드로-되돌리기)의 비용을 한 번 치른다. `DROP INDEX IF EXISTS`로 되돌린다.
 
 ```sql
 CREATE INDEX IF NOT EXISTS idx_doc_nodes_pack ON doc_nodes(json_extract(properties, '$.pack_id'));
 CREATE INDEX IF NOT EXISTS idx_doc_sources_pack ON doc_sources(json_extract(metadata, '$.pack_id'));
 CREATE INDEX IF NOT EXISTS idx_doc_sources_source ON doc_sources(json_extract(metadata, '$.source'));
+CREATE INDEX IF NOT EXISTS idx_doc_nodes_owner ON doc_nodes(json_extract(properties, '$.owner_id'), json_type(properties, '$.owner_id'));
+CREATE INDEX IF NOT EXISTS idx_doc_sources_user ON doc_sources(json_extract(metadata, '$.user_id'), json_type(metadata, '$.user_id'));
+CREATE INDEX IF NOT EXISTS idx_audit_subject ON audit_log(subject_id, timestamp DESC, event_type);
 ```
 
-- 시점과 백업: 서비스를 멈추고 [백업](./live-backup.md)을 만든 뒤 실행한다. 색인을 만드는 동안 다른 쓰기는 기다린다. `schema_version`이 바뀌므로 다음 적재가 [13절](#13-엣지-팩-색인과-옛-코드로-되돌리기)의 FTS 인증 비용을 한 번 치른다.
-- 손상 JSON 행이 있으면 `malformed JSON`으로 실패하고 색인은 생기지 않는다. 그 행을 고치거나 지운 뒤 다시 만든다. 색인이 생긴 뒤에는 SQLite가 그런 행의 삽입과 수정을 거부한다. 그래서 스키마 정의에 넣지 않았다. 넣으면 손상 행 하나가 문서 저장소 전체를 열지 못하게 한다.
-- 롤백: `DROP INDEX IF EXISTS`로 세 색인을 지운다.
-
-PostgreSQL에서는 식만 다르다. 문서 저장소의 스키마에서 실행한다. `CONCURRENTLY`를 쓰면 쓰기를 막지 않는다.
+PostgreSQL 저장소에서 명령은 `unsupported_backend`로 끝난다. 아래 문장으로 만든다. 문서 저장소의 스키마에서 실행한다. `CONCURRENTLY`는 트랜잭션 밖에서 실행하고 쓰기를 막지 않는다. 도중에 실패하면 쓰이지 않는 색인이 남으므로 지우고 다시 만든다. 만든 뒤 세 표를 `ANALYZE`한다.
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_nodes_pack ON doc_nodes ((properties->>'pack_id'));
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_sources_pack ON doc_sources ((metadata->>'pack_id'));
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_sources_source ON doc_sources ((metadata->>'source'));
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_nodes_owner ON doc_nodes ((properties->>'owner_id'));
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_sources_user ON doc_sources ((metadata->>'user_id'));
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_audit_subject ON audit_log (subject_id, "timestamp" DESC, event_type);
 ```
 
-검증: `pytest tests/test_issue920_leftover_pack_id.py -k documented_indexes`가 위 SQLite 문장을 실행하고 확인 조회가 표를 끝까지 읽지 않는지 본다.
+PostgreSQL의 B-tree 색인은 한 항목의 크기를 약 2700바이트로 제한한다. 색인이 있으면 그보다 긴 `source`나 태그를 가진 행의 저장이 오류로 끝난다. 긴 값을 넣는 저장소에는 그 색인을 만들지 않는다.
+
+검증: `pytest tests/test_document_indexes.py`가 색인이 있을 때와 없을 때의 답, 실행 계획과 명령을 확인하고 위 문장을 실행한다. 실제 옛 코드는 `pytest tests/test_versions_admin.py -k old_code`다.
 
 ## 17. 팩 주입 시각 열과 옛 코드로 되돌리기
 
@@ -699,7 +857,6 @@ opencrab packs incoming-edge-index --drop --apply   # 지운다
   ```
 
 - 단일 파일에서는 `schema_version`이 바뀌어 다른 캐시가 무효가 된다. 원문 FTS의 행 지도는 다음 키워드 질의가, 벡터 검색의 행 파일(`*.anncache`)은 다음에 시작한 프로세스의 첫 벡터 질의가 한 번 다시 만든다. 결과는 같고 그 질의가 늦다. 이미 열린 프로세스는 메모리의 벡터 캐시를 계속 쓴다. 유효한 FTS rowid 보호의 인증(#918)은 명령이 이어 적는다. 다섯 파일 배치의 문서와 벡터 DB는 바뀌지 않는다.
-- 색인을 바꾸기 앞에 만든 대화 기록 정리 도구([openclaw-heartbeat-cleanup.md](openclaw-heartbeat-cleanup.md))의 계획은 다시 만든다. 그 계획은 스키마를 지문에 넣는다.
 - 규모는 저장소 사본에서 잰다. [백업](./live-backup.md)을 새 폴더에 복원하고 명령을 실행하면 출력의 `seconds`가 잠금을 기다린 시간을 포함한 값이다.
 
 이 색인을 모르는 코드는 색인이 있는 저장소를 읽기만 하고 그래프 쓰기를 거부한다. 단일 파일에서는 이미 열어 둔 프로세스의 다음 노드 쓰기와 적재도 거부된다. 코드에 색인 이름이 있는지로 가른다.
@@ -727,3 +884,140 @@ DROP INDEX CONCURRENTLY IF EXISTS public.idx_edges_in;  -- 되돌릴 때
 PostgreSQL은 `VACUUM`이 지나간 페이지만 색인만으로 읽는다. 엣지를 많이 고친 뒤 `VACUUM` 전에는 표의 행도 읽으므로 이득이 줄어든다.
 
 검증: 재현 명령은 `pytest tests/test_issue1033_incoming_edge_index.py`, 실제 옛 코드는 `pytest tests/test_versions_admin.py -k old_code`다.
+
+## 19. 덜 갖춰진 데이터 폴더의 거부
+
+다섯 파일 배치는 저장소를 여는 것만으로 빈 파일을 만든다. 그래서 전에는 없어진 파일이 0건인 정상 저장소로 보였고, 사용자가 없는 HTTP 서버와 REST 앱이 떴다. 이제 아래 상태에서는 저장소를 열기 전에 이유를 알리고 끝낸다(#973, #1006, #693). 데이터 형식은 바뀌지 않는다. 단일 파일 배치와 PostgreSQL의 등록부, 그래프, 문서는 대상이 아니다.
+
+| 폴더의 상태 | 할 일 |
+|---|---|
+| 사용자가 없다 | 같은 `LOCAL_DATA_DIR`로 `opencrab init`을 실행한다. 초기화한 폴더가 따로 있으면 경로를 고친다 |
+| 남은 파일에 내용이나 그 등록이 있는데 `graph.db`나 `doc_store.db`가 없다 | 백업에서 되살린다. 그 내용 없이 계속하려면 그 이름의 빈 파일을 직접 만들고 서비스를 한 번 시작한다. 표는 그때 생긴다 |
+| `graph.db`나 `doc_store.db`가 있는데 `opencrab.db`가 없다 | 백업에서 되살린다. 원래 등록부가 없던 옛 설치이면 `opencrab init`을 실행한다. `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`은 이 폴더에 사용자를 만들지 않는다 |
+| 벡터 표의 이름이나 차원이 `VECTOR_COLLECTION`, `EMBED_DIM`과 다르다 | 설정을 DB에 맞춘다. 다른 컬렉션을 새로 만들려면 `VECTOR_DB_FILE`로 다른 파일을 고른다. 옛 `chroma/`가 남아 있으면 [6절](#6-chroma에서-sqlite-vec로)의 거부가 먼저다 |
+| `LOCAL_DATA_DIR`에 심볼릭 링크와 그 뒤의 `..`가 있어 두 폴더로 읽힌다(#702). 살펴볼 권한이 없는 폴더 뒤에 `..`가 있는 값도 같다 | 전에는 `opencrab.db`, `billing.db`, `write.lock`, `delete-pack-journals/`가 `..`를 글자로 접은 폴더에, 나머지가 링크를 푼 폴더에 생겼다. 서비스를 멈추고 두 폴더를 각각 `LOCAL_DATA_DIR`에 절대 경로로 적어 백업한다. DB는 곁파일(`-wal`, `-journal`)까지, `delete-pack-journals/`는 통째로 한 폴더에 모으고 그 절대 경로를 `LOCAL_DATA_DIR`에 적는다. 양쪽에 같은 이름의 파일이 있으면 어느 것이 쓰던 것인지 확인하기 전에는 덮어쓰지 않는다 |
+| 폴더를 살펴볼 수 없다(#700) | 문장 끝의 괄호가 이유다. 권한이면 프로세스의 사용자가 그 폴더를 읽고 상위 폴더를 지날 수 있게 한다. 순환하는 링크이면 링크를 고친다 |
+
+- 앞의 셋과 뒤의 둘은 시작할 때 본다. 저장소를 여는 `opencrab` 명령과 `crabharness promotion-apply`도 같은 검사를 먼저 하되, 첫째 상태(사용자가 없음)는 사용자가 필요한 명령만 거부한다. 저장소를 하나씩 여는 스크립트는 `opencrab.db`의 기록만 근거로 둘째 상태를 본다. 벡터 표는 벡터 저장소를 처음 열 때 나온다. REST는 시작할 때, MCP 서버는 저장소가 필요한 첫 도구 호출에서 벡터 저장소를 연다. 벡터 표 검사는 `STORAGE_MODE=pg`에 `VECTOR_BACKEND=sqlite-vec`를 쓰는 구성에도 적용된다.
+- `opencrab status`는 둘째와 셋째 상태에서 이유를 보이고 1로 끝난다. 전에는 빈 파일을 만들고 `OK`로 보였다.
+- 한계: `vectors.db`가 없는 것은 거부하지 않는다. 벡터를 쓰지 않는 적재 경로가 있어 유실과 구별되지 않는다. 파일은 있는데 비어 있는 것도 거부하지 않는다. `packs backfill-pack-id`, `packs source-fts-orphans`, `packs document-indexes`, `packs incoming-edge-index`는 파일 하나만 읽으므로 다른 파일이 없어져도 계획을 낸다. `--apply`도 없는 DB 파일을 만들지 않는다. `packs backfill-pack-id --apply`는 등록부가 있으면 팩의 기록 시각도 적는다.
+- 새 폴더에서 `packs bm25-index`처럼 등록부를 열지 않는 명령을 먼저 실행하면 `opencrab init`을 안내하고 끝난다. 전에는 `doc_store.db`만 만들어 다음 시작이 셋째 상태로 거부됐다.
+- `LOCAL_DATA_DIR`은 설정을 읽을 때 절대 경로로 고정된다. 상대 경로는 그때의 작업 폴더를 기준으로 한다. 링크의 이름은 그대로 남는다. 백업의 `--data-dir`과 `scripts/import_obsidian_vault.py`의 `--local-data-dir`도 같은 규칙으로 고정하고, 두 폴더로 읽히는 값을 거부한다.
+- 롤백: 옛 코드로 돌아가면 검사가 없어진다. 되돌릴 데이터 변경은 없다.
+
+재현 명령: `pytest tests/test_issue973_first_start.py tests/test_issue973_every_command.py -q`.
+
+## 20. 스키마 팩의 설치 자리
+
+스키마 팩은 이제 `LOCAL_DATA_DIR/schemas/types/`에 설치한다(#1088). 전에는 패키지 폴더의 `opencrab/schemas/types/`에 썼고, 설치한 유형으로 노드를 쓸 수 없었다.
+
+- 전에 설치한 팩은 `schema_pack_install`로 다시 설치한다. `LOCAL_DATA_DIR`이 다른 폴더로 바뀌는 이관과 복원 뒤에도 다시 설치한다. 패키지 폴더에 남은 파일로는 유형을 받아들이지 않는다. 손댄 내용이 있으면 새 파일에 옮긴다. 옛 파일은 지워도 된다.
+- 이미 적재한 팩에 설치한 유형이 있으면 같은 원본을 **증분으로** 적재한다. 기본 유형으로 바뀌어 있던 노드가 원래 유형이 된다. 바뀌지 않는 노드는 [적재 계약](./pack-contract-layer.md)의 "유형을 바꾼 노드"에 적었다.
+- 도구의 답이 바뀐다. 설치의 `total_types`, `skipped`, `migrated`, `preserved_extra_fields`, `revived_manifest_fields`가 없어지고 `updated`, `unchanged`, `kept`가 생긴다. 제거의 `kept_user_customised`는 `kept`가 되고, 목록이 아니라 유형마다 경로를 담는다. 뜻은 [도구 카탈로그](./mcp-tool-catalog.md#스키마-팩-1088)에 있다.
+- 매니페스트(`opencrab/schemas/packs/*.yaml`)는 유형마다 `type_specs`에 공간을 선언한다. 선언이 없으면 설치하지 않는다. 한 유형을 두 번 적은 매니페스트의 정본은 처음 나온 순서로 한 번씩 적은 목록이다. 유형 하나가 파일 하나이므로 실제로 설치되는 것과 같기 때문이다(#345). `spaces` 목록은 읽지 않는다.
+- `type_specs`에 모르는 키나 `types`에 없는 유형이 있는 매니페스트는 이제 설치하지 않는다(#1093). 목록에서도 빠지고 제거도 거부하므로 매니페스트를 먼저 고친다. 전에는 조용히 버렸다. 배포하는 세 팩에는 그런 항목이 없다.
+- 롤백: 옛 코드로 돌아가면 설치한 유형의 노드를 읽을 수 있고 쓸 수 없다. 옛 코드로 팩을 증분 적재하면 그 노드는 기본 유형으로 돌아간다. 새 자리의 파일은 옛 코드가 읽지 않는다.
+
+## 21. REST 앱이 읽는 설정 파일
+
+REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88). 순서는 환경변수, 현재 디렉터리의 `.env`, 표준 환경 파일(`LOCALCRAB_ENV_FILE`)이다. 전에는 저장소 루트의 `.env`와 `apps/.env`를 환경변수로 올려, 같은 서버가 CLI와 다른 값으로 뜰 수 있었다. 데이터 형식은 바뀌지 않는다.
+
+| 지금의 사용 | 할 일 |
+|---|---|
+| 저장소 루트를 작업 폴더로 띄우고 그 폴더의 `.env`를 쓴다 | 없다. 단, 아래의 두 줄에 해당하는 값이 있는지 본다 |
+| 다른 폴더에서 띄우면서 저장소 루트의 `.env`에 기댄다 | 그 파일의 경로를 `LOCALCRAB_ENV_FILE`에 적거나, 값을 표준 환경 파일이나 서비스의 환경변수로 옮긴다 |
+| `apps/.env`를 쓴다 | 값을 위의 세 곳 가운데 하나로 옮긴다. 이 파일은 더는 읽지 않는다 |
+| `.env`에 `EMBED_WINDOW_CHARS`, `OPENCRAB_AUTO_PACK_MIN_SCORE`, `OPENCRAB_BM25_*`, `OPENCRAB_BACKUP_LOCK_TIMEOUT`처럼 코드가 환경변수로만 읽는 값을 적었다 | 서비스의 환경변수로 옮긴다. `.env`에 적으면 CLI처럼 듣지 않고, 경고 없이 기본값을 쓴다 |
+
+- `LOG_LEVEL`, `OPENCRAB_TIER`, `OPENCRAB_CORS_ORIGINS`, `PORT`는 이름과 기본값이 그대로다. 이제 표준 환경 파일에 적어도 REST 앱에 듣는다. 전에 그 파일에 적어 두고 듣지 않던 값이 있으면 시작하기 전에 확인한다.
+- 폐지한 공유 비밀(`OPENCRAB_API_KEY`, `LOCALCRAB_MCP_TOKEN`, `LOCALCRAB_MCP_TOKEN_FILE`)이 `.env`에만 남아 있으면 REST 앱도 이제 시작한다. 이 값은 어디에도 쓰이지 않으므로 지운다. 환경변수에 있으면 지금처럼 시작을 거부한다.
+- uvicorn CLI로 직접 띄우는 REST 앱에는 `--ws none`을 준다. 없으면 DEBUG 로그에 WebSocket 요청의 `Authorization` 헤더가 남는다(#609).
+- 롤백: 옛 코드로 돌아가면 두 `.env`를 다시 읽는다. 되돌릴 데이터 변경은 없다.
+
+재현 명령: `pytest tests/test_issue88_one_settings_source.py -q`.
+
+## 22. 개념으로 저장된 TextUnit 근거
+
+팩 파일의 `evidence`/`TextUnit` 노드를 전에는 적재기가 `concept`/`Topic`으로 저장하고 그 노드의 근거 엣지를 버렸다(#1140). 이제 근거로 저장한다. MCP나 REST로 쓴 노드는 처음부터 근거였으므로 할 일이 없다.
+
+- 대상은 파일에 그런 노드가 있는 팩이다. 저장된 노드는 유형이 `Topic`이고 `original_type`이 `TextUnit`이다. 파일에 `concept`/`TextUnit`이라고 적은 노드도 이렇게 남으며 그 노드는 바뀌지 않는다.
+- 같은 원본을 **증분으로** 적재한다. 노드의 유형과 공간, 노드 문서, 등록부 행과 벡터가 함께 바뀌고 버려졌던 엣지가 저장된다. 옛 공간의 노드 문서와 등록부 행은 지운다. 전량 적재는 저장된 노드의 유형을 바꾸지 못한다.
+- 파일에 그 노드가 더는 없으면 다시 적재해도 바뀌지 않는다. 증분 적재의 마감은 파일에 없는 노드를 지울 후보로 본다. `packs audit`은 이런 노드를 알리지 않는다. 저장된 유형과 공간이 서로 맞기 때문이다. `original_type`으로 찾는다.
+- 노드가 개념일 때만 문법에 맞던 엣지는 이제 저장되지 않고 요약에 문법 위반으로 나온다. 문서에서 이 노드로 가는 `ABOUT`이나 이 노드에서 개념으로 가는 `RELATED_TO`가 그렇다. 전에 저장된 엣지는, 라벨이 다른 관계 이름으로 풀리게 되면(`ABOUT`, `DESCRIBES`, `PART_OF`, `DEPENDS_ON`, `DEFINES`, `TARGETS` 등) 마감이 지우고, 이름이 그대로이면(`RELATED_TO`, 문서의 `MENTIONS`) 문법에 맞지 않은 채 남아 `packs audit`의 `edge_not_in_grammar`에 나온다. 적재 전에 `predict_grammar_fit`이 이런 행을 센다. 근거에 맞는 라벨로 파일을 고치고 적재한다.
+- 노드와 id가 같은 청크가 있으면 노드의 벡터 대신 그 청크의 벡터를 쓴다. 청크의 `metadata.space`가 파일이나 저장소에 `concept`으로 적혀 있으면 청크는 그대로 남는다. `scripts/backfill_space.py`가 옛 청크에 적은 값이 그럴 수 있다. 파일에서 그 청크의 `metadata.space`를 `evidence`로 적고 증분 적재한다.
+- 개정본의 엣지가 가리키는 노드는 바뀌지 않고 `err`로 센다. 다른 팩의 엣지가 닿은 노드도 단일 파일에서는 같다. 다섯 파일과 PostgreSQL에서는 노드가 바뀌고 그 엣지는 남는다. 새 공간에서 문법에 맞지 않으면 그 엣지의 팩에서 `edge_not_in_grammar`로 나온다. `packs audit`은 로컬 SQLite만 읽는다.
+- 롤백: 옛 코드로 같은 팩을 증분 적재하면 그 노드는 `Topic`으로 돌아간다. 주장의 `EVIDENCED_BY`로 저장한 `supports`처럼 관계 이름이 달라지는 엣지는 빠지고, 나머지 근거 엣지는 문법에 맞지 않은 채 남는다. 새 코드로 다시 적재하면 돌아온다. 적재하지 않으면 근거로 남는다.
+
+## 23. 새 설치의 단일 파일
+
+2.0.0 뒤의 `opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 첫 시작은 단일 파일로 시작한다(#973). 전에는 `opencrab.db`를 만들고 나머지 파일은 처음 쓸 때 만들었다. **이미 있는 데이터 폴더는 바뀌지 않는다.** 그 폴더를 바꾸는 명령은 [25절](#25-있는-폴더를-그-자리에서-단일-파일로)에 있다.
+
+| 데이터 폴더와 설정 | 결과 |
+|---|---|
+| 이 제품의 DB 파일이 없다. `.env`나 `packs/` 같은 다른 파일은 있어도 된다 | `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`과 로컬 사용자를 만든다 |
+| `graph.db`, `doc_store.db`, `opencrab.db` 가운데 하나라도 있다 | 전처럼 다섯 파일을 쓴다 |
+| 그 셋은 없고 `billing.db`, `VECTOR_DB_FILE`의 파일, `manifest.json`, `marker.json`, DB의 곁파일, `delete-pack-journals/`의 저널 가운데 하나라도 있다 | 유실로 보고 거부한다. 백업에서 되돌리거나, 내용이 필요 없으면 그 파일을 치운 뒤 다시 한다 |
+| `VECTOR_BACKEND=pgvector`, `STORAGE_MODE=pg`, Windows, `?`가 있는 경로, 하드 링크가 없는 파일 시스템 | 전과 같다 |
+| 앞의 `init`이나 복원이 파일을 놓다 끊겼다 | 남은 파일을 마저 놓는다. 다른 파일이 끼어들었거나 내용이 바뀌었으면 거부한다 |
+
+- **`init` 전의 다른 명령은 새 폴더에 파일을 만들지 않는다.** `status`, `user add`, `user list`, `token list`, `packs repair-registry`, `packs repair-anchors`, `extract --dry-run`은 전에 빈 DB를 만들었다. 이제 `extract --dry-run`은 저장소를 열지 않고 미리보기를 하고, 나머지는 종료 코드 1로 끝난다. 위 표에서 전과 같은 설정은 그대로다.
+- 단일 파일은 노드와 원문을 벡터까지 한 번에 저장한다. 임베딩 서버도 `gguf`도 없으면 쓰기를 거부한다. 다섯 파일은 벡터 없이 저장했다. `scripts/import_obsidian_vault.py`는 전부터 벡터를 만들지 않으므로 임베딩 없이도 저장한다.
+- 단일 파일로 시작한 뒤에는 `VECTOR_BACKEND=pgvector`를 켤 수 없다. 저장소 전체를 PostgreSQL로 옮기는 절차는 [7절](#7-sqlite에서-postgresql로)에 있고 단일 파일도 받는다. 벡터만 PostgreSQL에 둘 계획이면 그 설정으로 시작한다.
+- 벡터 표는 벡터 저장소를 처음 열 때 만든다. `opencrab status`나 질의도 연다. 그 전에는 `EMBED_DIM`과 `VECTOR_COLLECTION`을 바꿀 수 있다. 그 뒤에 바꾸면 거부한다. 아직 쓴 것이 없으면 위 표의 여섯 파일을 치우고 `opencrab init`을 다시 실행한다. `VECTOR_ANN=binary`가 쓰는 열도 이때만 생긴다. 나중에 더하는 스크립트는 단일 파일을 거부한다. 빈 표 `vector_table_pending`이 아직 만들지 않았다는 표식이다. 이 표식도 벡터 표도 없으면 유실로 보고 열지 않는다.
+- `opencrab init`이 토큰을 보이기 전에 끊겼으면 다시 실행한 뒤 `opencrab user list`로 사용자를 찾아 `opencrab token issue <사용자 id>`로 새 토큰을 만든다. 강제로 종료했으면 데이터 폴더에 `single-root.work-`로 시작하는 폴더가 남을 수 있다. 지워도 된다.
+- `scripts/import_obsidian_vault.py`는 `--local-data-dir`로 받은 폴더의 사용자로 쓴다. 전에는 설정의 폴더에서 사용자를 찾아, 두 폴더의 사용자가 다르면 실패했다.
+- `scripts/import_obsidian_vault.py`는 위키링크 엣지를 노트를 모두 쓴 뒤에 쓴다(#1159). 전에는 뒤에 처리하는 노트로 가는 링크를 첫 가져오기에서 저장하지 못했다. 한 번만 가져온 vault는 다시 가져오면 빠진 링크가 채워진다.
+- 데이터 폴더에서 `opencrab.db`를 찾던 확인 스크립트는 `single.db`를 보게 고친다.
+- 롤백: 새로 만든 root를 옛 코드로 열려면 `SINGLE_SQLITE_FILE`에 `single.db`의 절대 경로를 적는다. 다섯 파일로 시작하려면 데이터가 없는 폴더에서 옛 코드의 `opencrab init`을 실행한다. 단일 파일을 다섯 파일로 나누는 도구는 없다. `opencrab storage import --undo`는 가져오기 전의 옛 파일을 되돌릴 뿐이다.
+
+재현 명령: `pytest tests/test_issue973_new_install.py -q`.
+
+## 24. 원문과 노드가 같은 id를 쓰는 벡터
+
+벡터의 칸은 id마다 하나다. 전에는 같은 id의 노드를 MCP나 REST로 쓰거나 전량 적재하면 원문의 벡터가 노드의 글로 바뀌었고, 파일에서 청크를 빼면 그 글이 의미 검색에 남았다(#1165). 이제 두 일은 일어나지 않는다. 이미 어긋난 칸은 저절로 고쳐지지 않는다.
+
+- `opencrab packs audit --all`의 `vector_text_differs`가 그런 id를 센다. 0이면 할 일이 없다. 원문이 없는 노드는 벡터의 글이 id로 시작하는지로 판정하므로, 지운 글이 우연히 id의 낱말로 시작하면 세지 않는다.
+- 단일 SQLite에서는 `opencrab packs repair-rows`로 고친다([절차](pack-contract-layer.md#어긋난-행의-수리-951-305)). 임베딩 서버가 있어야 한다. 다섯 파일과 PostgreSQL에서는 그 팩의 파일을 `load_nodes`와 `load_chunks`로 전량 적재한다. PostgreSQL에는 이런 id를 세는 명령이 없다.
+- 노드를 쓰는 도구의 응답에서 `stores.vector`가 `skipped (the source with this id owns the vector)`일 수 있다. 실패가 아니다. `pack_ingest`의 글이 그렇게 저장되면 `warnings`에 나온다. 의미 검색은 이미 있던 원문의 글을 찾으므로, 다른 글이면 다른 `source_id`로 보낸다.
+- 롤백: 데이터 형식은 바뀌지 않는다. 옛 코드로 노드를 쓰면 칸이 다시 바뀐다.
+
+## 25. 있는 폴더를 그 자리에서 단일 파일로
+
+`opencrab storage import`는 다섯 파일 폴더를 같은 자리에서 단일 파일로 바꾼다(#973). 설정은 바꾸지 않는다. 새 폴더에 게시하고 증거 파일로 승인하는 절차가 필요하면 [5절](#5-다섯-파일에서-단일-파일로)을 쓴다.
+
+- 사전 조건: 백업이 있다. `STORAGE_MODE=sqlite`와 sqlite-vec이다. 데이터 폴더의 파일 시스템에 원본 DB 크기 합의 두 배와 64 MiB가 비어 있고 하드 링크를 만들 수 있다. Windows에서는 쓸 수 없다. 단일 파일은 임베딩하지 못한 노드와 원문의 쓰기를 거부하므로 임베딩을 준비한다([23절](#23-새-설치의-단일-파일)).
+- 정지 범위: 데이터 폴더를 쓰는 모든 서비스, 타이머, 명령. 명령은 `graph.db`, `doc_store.db`, 벡터 DB를 연 프로세스를 찾으면 거부한다. **`opencrab.db`만 연 채 쉬는 2.0.0 이하의 프로세스는 찾지 못한다.** 그런 프로세스가 남아 있으면 그 뒤의 쓰기가 실패하고, 새 연결이 빈 `opencrab.db`를 만들어 폴더 전체가 거부된다. 그때는 그 프로세스를 끝내고 빈 파일을 치운다.
+- 명령: 첫 줄은 확인만 하고 아무것도 바꾸지 않는다. 옮길 DB를 출력한다. 서비스가 쓰는 `VECTOR_DB_FILE`과 같은 값으로 실행한다. 벡터 DB가 없으면 그 경로를 알린다.
+
+```bash
+opencrab storage import
+opencrab storage import --apply
+```
+
+- 검증: `opencrab status`의 저장소가 모두 연결되고, `opencrab user list`와 질의가 전과 같은 결과를 낸다. 확인 단계는 원본을 복사하지 않으므로 벡터 표의 차원, 그래프의 형식, 원본 표의 유무는 `--apply`가 옮기기 전에 본다. 명령은 옮기기 전에 표마다 행 수, 무결성, 벡터 표본을 원본의 사본과 대조하고, 옮긴 뒤 새 DB를 한 번 연다.
+- 롤백: 서비스를 멈추고 아래 명령을 실행한다. 가져온 뒤에 쓴 내용은 다섯 파일로 돌아가지 않는다. `single-root.undone-<시각>/`의 `single.db`에만 남는다. 사용량(`billing.db`)은 두 방향 모두 제자리에 있으므로 이어진다.
+
+```bash
+opencrab storage import --undo
+opencrab storage import --undo --apply
+```
+
+| 종료 코드 | 뜻 |
+|---|---|
+| 0 | 끝났다. `--apply`가 없으면 확인을 통과했다는 뜻이다 |
+| 1 | 거부했다. DB 파일을 옮기지 않았다. `--apply` 없이 실행했으면 도중에 끊긴 폴더라는 뜻일 수도 있다. 이유를 출력한다 |
+| 2 | 옮기는 도중에 멈췄거나 새 DB를 열지 못했다. 출력의 이유를 없애고 같은 명령을 다시 실행한다 |
+
+- **옛 파일은 `five-files.before-import/`에 남는다.** 내용을 확인한 뒤 직접 지운다. 지우면 `--undo`를 쓸 수 없다. 남겨 두면 디스크를 원본만큼 더 쓴다. 백업에는 들지 않는다. 다시 가져오기 전에는 이 폴더를 다른 곳으로 옮긴다.
+- 끊겼으면(전원 손실, 강제 종료) 같은 명령을 다시 실행한다. 첫 파일을 옮기기 전이면 처음부터 하고, 그 뒤이면 남은 파일을 마저 옮긴다. 그동안 다른 명령은 이 폴더를 열지 않고 실행할 명령을 알린다. 강제로 종료했으면 `single-root.work-`로 시작하는 폴더가 남을 수 있다. 지워도 된다.
+- 끊긴 사이에 옮길 파일이 바뀌었으면 다시 실행해도 옮기지 않고 종료 코드 2로 끝난다. 그때는 서비스를 멈춘 채 손으로 다섯 파일로 돌린다. `single.db`는 `single-root.undone-<시각>/`이나 `single-root.new/`에만 있어야 한다. 보존 폴더의 파일과 같은 이름이 제자리에도 있으면 링크가 둘인 같은 파일이다. 그때는 보존 폴더의 것을 지운다.
+  - 가져오기: `five-files.before-import/`의 파일을 제자리로 옮긴다. 그다음 `manifest.json`, `marker.json`, `single.db.lifetime.lock`, `single-root.new/`, `ledger.json`을 지운다. 새 DB는 아직 아무도 쓰지 않았다.
+  - 되돌리기: `five-files.before-import/`에 남은 파일을 제자리로 옮긴다. 그다음 `single-root.new/`를 지우고 `ledger.json`을 `single-root.undone-<시각>/`으로 옮긴다.
+- 거부하는 폴더: 이미 단일 파일이다, `SINGLE_SQLITE_FILE`을 적었다, DB 파일이 없어졌거나 사용자가 없다([19절](#19-덜-갖춰진-데이터-폴더의-거부)), DB 파일이 링크이거나 링크 수가 둘 이상이다, `delete-pack-journals/`에 저널이 있다, 두 DB에 이름이 같은 객체가 있다, 벡터 표가 `EMBED_DIM`이나 `VECTOR_COLLECTION`과 다르다, 그래프가 옛 형식이다(`scripts/migrate_graph_identity.py`를 먼저 실행한다), 원본 표가 없다, 보존 폴더에 파일이 있다, 단일 파일 배치의 이름(`manifest.json` 등)이나 설정이 쓰지 않는 `vectors.db`가 있다, 폴더 안의 벡터 DB가 다른 파일 시스템에 있다.
+- 새 파일의 권한은 소유자만 읽고 쓰는 0600이다. 다른 사용자가 폴더를 함께 쓰고 있었으면 가져온 뒤 권한을 맞춘다.
+- `VECTOR_DB_FILE`이 데이터 폴더 밖이면 내용만 복사하고 그 파일은 제자리에 둔다. 가져온 뒤의 코드는 그 파일을 읽지 않는다. 되돌리면 다시 읽는다.
+- 되돌리기는 이 명령이 만든 단일 파일과 보존 폴더의 옛 파일이 모두 있을 때만 된다. `opencrab init`이나 `scripts/merge_sqlite_stores.py`가 만든 root는 거부한다.
+- 다른 폴더나 옛 백업 세트를 가져오려면 그 다섯 파일을 새 폴더에 되돌리고 `LOCAL_DATA_DIR`로 그 폴더를 가리킨 뒤 실행한다.
+- 다섯 파일을 연 프로세스가 돌고 있을 때 가져오기가 끝나면, 2.0.0 뒤의 코드는 다음 연결에서 거부한다. 그 프로세스를 다시 시작한다.
+
+재현 명령: `pytest tests/test_issue973_import.py -q`.

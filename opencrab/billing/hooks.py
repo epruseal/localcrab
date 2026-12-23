@@ -15,6 +15,11 @@ Billable event types:
 Each event stores: tenant_id, subject_id, event_type, count, metadata, ts.
 Aggregation queries can sum counts by (tenant_id, event_type, day) for billing.
 
+One promotion is one operation, and its size is the number of saved nodes
+(#115). So ``harness_apply`` does not count edges, unlike one ``edge_write``
+for each ``ontology_add_edge`` call. Its metadata keeps the number of saved
+edges as ``edge_count``. A promotion that saved only edges has ``count`` 0.
+
 Only events for writes that actually landed are billed: `graph` is the
 system of record (opencrab/ontology/builder.py's module docstring), so a
 call whose write failed there is not billed even though add_node/add_edge
@@ -30,7 +35,7 @@ per-node_id signature — see git history / the PR discussion for why).
 
 STORAGE (issue #105): in local (SQLite) mode this table lives in its
 OWN file, ``billing.db`` — NOT ``opencrab.db``, which ontology_nodes /
-impact_records / lever_simulations / rebac_policies share. Those tables are
+impact_records / lever_simulations / rebac_policies share. Its tables are
 written under the cross-process ``write.lock``; ``opencrab.db``'s SQLAlchemy
 engine does not enable WAL (see ``sql_store.py``), so it uses SQLite's
 default rollback journal, which takes a whole-FILE write lock — any two
@@ -309,10 +314,11 @@ class BillingHooks:
         return self.emit("ingest", tenant_id, subject_id, metadata={"source_id": source_id})
 
     def on_harness_apply(
-        self, tenant_id: str, subject_id: str | None, package_id: str, node_count: int
+        self, tenant_id: str, subject_id: str | None, package_id: str, node_count: int, edge_count: int
     ) -> dict[str, Any]:
         return self.emit(
-            "harness_apply", tenant_id, subject_id, count=node_count, metadata={"package_id": package_id}
+            "harness_apply", tenant_id, subject_id, count=node_count,
+            metadata={"package_id": package_id, "edge_count": edge_count},
         )
 
     # ------------------------------------------------------------------

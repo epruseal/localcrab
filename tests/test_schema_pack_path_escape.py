@@ -1,8 +1,7 @@
 """#109: schema pack type/pack names must never address a path outside their directory.
 
-Every test here works ONLY inside ``tmp_path``: ``_TYPES_DIR``/``_PACKS_DIR``
-are monkeypatched to temporary directories, so the repository's real
-``opencrab/schemas/types/`` is never read or written.
+Every test here works ONLY inside ``tmp_path``: ``loader.installed_dir`` and
+``_PACKS_DIR`` are monkeypatched to temporary directories.
 
 The "nothing escaped" assertion is a before/after snapshot of the WHOLE tmp
 tree, not a bare "no file outside the types dir" check -- the pack manifests
@@ -24,7 +23,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-from opencrab.execution import action_registry
 from opencrab.schemas import loader, pack_registry
 
 # --------------------------------------------------------------------------
@@ -79,21 +77,16 @@ def packs_env(tmp_path, monkeypatch):
     packs_dir = tmp_path / "packs"
     types_dir.mkdir()
     packs_dir.mkdir()
-    monkeypatch.setattr(pack_registry, "_TYPES_DIR", types_dir)
+    monkeypatch.setattr(loader, "installed_dir", lambda: types_dir)
     monkeypatch.setattr(pack_registry, "_PACKS_DIR", packs_dir)
-    monkeypatch.setattr(loader, "SCHEMAS_DIR", types_dir)
-    # Both loaders are process-global @cache; clear each side before and after.
-    loader.load_type_schema.cache_clear()
-    action_registry.load_action_schema.cache_clear()
     yield tmp_path, types_dir, packs_dir
-    loader.load_type_schema.cache_clear()
-    action_registry.load_action_schema.cache_clear()
 
 
 def write_manifest(packs_dir: Path, name: str, types: list[str]) -> None:
     (packs_dir / f"{name}.yaml").write_text(
         yaml.safe_dump(
-            {"name": name, "version": "1.0.0", "spaces": ["concept"], "types": types},
+            {"name": name, "version": "1.0.0", "types": types,
+             "type_specs": {t: {"space": "concept"} for t in types}},
             allow_unicode=True,
         ),
         encoding="utf-8",
@@ -111,8 +104,7 @@ UNSAFE_NAMES = [
     "CON .txt",
     # Trailing dot/space. Refused on the LOGICAL name, which is stricter than
     # the "<name>.yaml" filename needs -- see safe_schema_name for why that is
-    # deliberate. TestUninstallMarkerRoundTrip below pins the secondary reason
-    # and shows it does NOT apply uniformly: "Foo." round-trips, "Foo " does not.
+    # deliberate.
     "Foo.", "Foo ",
 ]
 
@@ -135,30 +127,30 @@ EXPECTED_RESERVED_NAMES = frozenset(
 
 
 class TestNormalTypeNamesStillWork:
-    def test_ascii_and_unicode_type_names_install_inside_types_dir(self, packs_env):
+    def test_type_names_install_inside_types_dir(self, packs_env):
         tmp_root, types_dir, packs_dir = packs_env
-        write_manifest(packs_dir, "ok", ["Normal", "한글타입"])
+        write_manifest(packs_dir, "ok", ["Normal", "Second_1"])
 
         result = pack_registry.install_pack("ok")
 
         assert "error" not in result, result
-        assert sorted(result["created"]) == sorted(["Normal", "한글타입"])
+        assert sorted(result["created"]) == sorted(["Normal", "Second_1"])
         assert (types_dir / "Normal.yaml").is_file()
-        assert (types_dir / "한글타입.yaml").is_file()
+        assert (types_dir / "Second_1.yaml").is_file()
         # Round-trips through the loader, i.e. the file is where the loader looks.
-        assert loader.load_yaml_schema(types_dir, "한글타입")["type"] == "한글타입"
+        assert loader.load_yaml_schema(types_dir, "Second_1")["type"] == "Second_1"
 
     def test_normal_type_names_uninstall_cleanly(self, packs_env):
         tmp_root, types_dir, packs_dir = packs_env
-        write_manifest(packs_dir, "ok", ["Normal", "한글타입"])
+        write_manifest(packs_dir, "ok", ["Normal", "Second_1"])
         pack_registry.install_pack("ok")
 
         result = pack_registry.uninstall_pack("ok")
 
         assert "error" not in result, result
-        assert sorted(result["removed"]) == sorted(["Normal", "한글타입"])
+        assert sorted(result["removed"]) == sorted(["Normal", "Second_1"])
         assert not (types_dir / "Normal.yaml").exists()
-        assert not (types_dir / "한글타입.yaml").exists()
+        assert not (types_dir / "Second_1.yaml").exists()
 
     def test_every_bundled_pack_type_name_is_accepted(self):
         """The three shipped packs must not be rejected by the new check.
@@ -213,7 +205,7 @@ class TestInstallRejectsEscapingTypeNames:
     def test_one_unsafe_name_rejects_the_whole_manifest(self, packs_env):
         """No partial install: a safe type in a bad manifest is not written either."""
         tmp_root, types_dir, packs_dir = packs_env
-        write_manifest(packs_dir, "mixed", ["Normal", "../escape", "한글타입"])
+        write_manifest(packs_dir, "mixed", ["Normal", "../escape", "Second_1"])
         before = snapshot(tmp_root)
 
         result = pack_registry.install_pack("mixed")
@@ -221,7 +213,7 @@ class TestInstallRejectsEscapingTypeNames:
         assert "error" in result, result
         assert "../escape" in result["error"]
         assert not (types_dir / "Normal.yaml").exists()
-        assert not (types_dir / "한글타입.yaml").exists()
+        assert not (types_dir / "Second_1.yaml").exists()
         assert_outside_unchanged(before, snapshot(tmp_root), "types")
 
 
@@ -264,59 +256,14 @@ class TestUninstallRejectsEscapingTypeNames:
 # --------------------------------------------------------------------------
 
 
-class TestUninstallMarkerRoundTrip:
-    """Characterisation of today's generated-file marker, not a wish about it.
-
-    ``safe_schema_name``'s docstring gives, as a secondary reason for refusing
-    trailing dot/space names, that some of them break their own uninstall:
-    the marker is the raw substring ``pack: <name>`` and PyYAML quotes a value
-    it cannot leave bare. These cases pin that claim -- including the case
-    where it does NOT hold -- so the docstring cannot quietly go stale. When
-    the marker is changed to compare the parsed value, these fail and the
-    docstring has to be revisited with them.
-
-    The name guard is bypassed on purpose: these names cannot reach
-    install_pack otherwise, and the point is to characterise what would
-    happen if they did.
-    """
-
-    @pytest.mark.parametrize(
-        ("pack_name", "quoted_by_yaml"),
-        [("Foo.", False), ("Foo ", True), ("...", True)],
-    )
-    def test_marker_matches_only_when_yaml_leaves_the_value_bare(
-        self, packs_env, monkeypatch, pack_name, quoted_by_yaml
-    ):
-        tmp_root, types_dir, packs_dir = packs_env
-        monkeypatch.setattr(pack_registry, "safe_schema_name", lambda _name: True)
-        write_manifest(packs_dir, pack_name, ["Normal"])
-
-        assert pack_registry.install_pack(pack_name)["created"] == ["Normal"]
-        schema = types_dir / "Normal.yaml"
-        content = schema.read_text(encoding="utf-8")
-        assert (f"pack: '{pack_name}'" in content) is quoted_by_yaml, content
-        assert (f"pack: {pack_name}" in content) is not quoted_by_yaml, content
-
-        result = pack_registry.uninstall_pack(pack_name)
-
-        if quoted_by_yaml:
-            assert result["removed"] == []
-            assert result["kept_user_customised"] == ["Normal"]
-            assert schema.exists(), "quoted marker: the file install created survives"
-        else:
-            assert result["removed"] == ["Normal"]
-            assert not schema.exists()
-
-
 class TestSchemaListingsOmitRefusedNames:
     """A listing must not advertise a stem the name check will refuse.
 
-    ``list_registered_types`` and ``list_registered_actions`` glob their
-    directory and hand back the stem, and that stem goes straight back in as
-    the load argument. Advertising one the check refuses makes the listing
-    claim a schema is registered while the load returns None -- and for
-    actions that silently drops every required-parameter check, because
-    validate_action_params treats a missing schema as "unregistered, allowed".
+    ``list_registered_types`` globs its directory and hands back the stem, and
+    that stem goes straight back in as the load argument. Advertising one the
+    check refuses makes the listing claim a schema is registered while the
+    load returns None -- and ``validate_node_properties`` skips every property
+    check for a type without a schema.
     """
 
     @staticmethod
@@ -331,20 +278,8 @@ class TestSchemaListingsOmitRefusedNames:
         schemas.mkdir()
         self._populate(schemas)
         monkeypatch.setattr(loader, "SCHEMAS_DIR", schemas)
-        loader.load_type_schema.cache_clear()
 
         assert loader.list_registered_types() == ["Normal"]
-
-    def test_action_listing_omits_refused_stems(self, monkeypatch, tmp_path):
-        actions = tmp_path / "act"
-        actions.mkdir()
-        self._populate(actions)
-        monkeypatch.setattr(action_registry, "ACTIONS_DIR", actions)
-        action_registry.load_action_schema.cache_clear()
-        try:
-            assert action_registry.list_registered_actions() == ["Normal"]
-        finally:
-            action_registry.load_action_schema.cache_clear()
 
     def test_every_listed_name_passes_the_name_check(self, monkeypatch, tmp_path):
         """The contract this establishes -- deliberately not "every listed name loads".
@@ -353,29 +288,17 @@ class TestSchemaListingsOmitRefusedNames:
         listed and still loads as None. Name safety is what this pins.
         """
         schemas = tmp_path / "sch"
-        actions = tmp_path / "act"
         schemas.mkdir()
-        actions.mkdir()
         self._populate(schemas)
-        self._populate(actions)
         monkeypatch.setattr(loader, "SCHEMAS_DIR", schemas)
-        monkeypatch.setattr(action_registry, "ACTIONS_DIR", actions)
-        loader.load_type_schema.cache_clear()
-        action_registry.load_action_schema.cache_clear()
-        try:
-            listed = loader.list_registered_types() + action_registry.list_registered_actions()
-            assert listed, "expected the fixture to leave something listed"
-            assert [n for n in listed if not loader.safe_schema_name(n)] == []
-        finally:
-            loader.load_type_schema.cache_clear()
-            action_registry.load_action_schema.cache_clear()
+        listed = loader.list_registered_types()
+        assert listed, "expected the fixture to leave something listed"
+        assert [n for n in listed if not loader.safe_schema_name(n)] == []
 
     def test_the_repositorys_own_schemas_all_survive_the_filter(self):
         """Nothing shipped is dropped. Compared against the glob, not a list."""
         on_disk = sorted(p.stem for p in loader.SCHEMAS_DIR.glob("*.yaml"))
         assert loader.list_registered_types() == on_disk
-        actions_on_disk = sorted(p.stem for p in action_registry.ACTIONS_DIR.glob("*.yaml"))
-        assert action_registry.list_registered_actions() == actions_on_disk
 
 
 class TestListingAndLookupAgree:
@@ -455,55 +378,6 @@ class TestListingAndLookupAgree:
         write_manifest(packs_dir, "late", [f"Safe{i}" for i in range(10)] + ["../escape"])
 
         assert [p["name"] for p in pack_registry.list_packs()] == ["ok"]
-
-    def test_the_whole_type_list_is_vetted_not_a_slice_of_it(self, packs_env, monkeypatch):
-        """Pin that the listing hands _unsafe_names the parsed list ITSELF.
-
-        Two things are pinned, and the spy records both at call time:
-
-        - identity: the argument IS the parsed list object. Every copy and
-          slice builds a new object, so any check that passes a copied or
-          sliced list fails this, whatever its length;
-        - a snapshot of the contents: the object still equals what was
-          declared when the check runs, so an in-place edit of the list is
-          caught up to the length of this fixture.
-
-        What this does not pin: an in-place cut past this fixture's length
-        (del types[10:]) leaves a five-type list intact and passes here. No
-        single finite fixture pins every in-place cut at every position; the
-        eleven-type regression above pins the one that was observed.
-        """
-        tmp_root, types_dir, packs_dir = packs_env
-        declared = ["A", "B", "C", "D", "E"]
-        write_manifest(packs_dir, "wide", declared)
-
-        parsed: list = []
-        real_safe_load = yaml.safe_load
-
-        def capture(stream):
-            data = real_safe_load(stream)
-            parsed.append(data)
-            return data
-
-        seen: list = []
-        real_unsafe_names = pack_registry._unsafe_names
-
-        def spy(names):
-            seen.append((names, list(names)))
-            return real_unsafe_names(names)
-
-        monkeypatch.setattr(yaml, "safe_load", capture)
-        monkeypatch.setattr(pack_registry, "_unsafe_names", spy)
-        pack_registry.list_packs()
-
-        assert parsed and parsed[-1]["types"] == declared, parsed
-        assert any(
-            arg is parsed[-1]["types"] and snapshot == declared
-            for arg, snapshot in seen
-        ), (
-            "the type list was copied, sliced or edited before being vetted; "
-            f"got {seen!r} for {parsed[-1]['types']!r}"
-        )
 
     def test_a_refused_manifest_is_named_in_the_warning(self, packs_env, caplog):
         """Hiding it from the listing must not hide WHY -- the log carries both.
@@ -647,11 +521,10 @@ class TestLoaderRejectsEscapingNames:
         )
         assert loader.load_yaml_schema(schemas, "한글타입") == {"type": "한글타입"}
 
-    def test_is_pack_installed_treats_unsafe_type_names_as_not_installed(self, packs_env):
-        tmp_root, types_dir, packs_dir = packs_env
-        (tmp_root / "escape.yaml").write_text("outside\n", encoding="utf-8")
-
-        assert pack_registry._is_pack_installed("whatever", ["../escape"]) is False
+    def test_load_yaml_schema_raises_on_malformed_yaml(self, tmp_path):
+        (tmp_path / "Broken.yaml").write_text("properties: [unclosed\n", encoding="utf-8")
+        with pytest.raises(yaml.YAMLError):
+            loader.load_yaml_schema(tmp_path, "Broken")
 
 
 # --------------------------------------------------------------------------
@@ -676,7 +549,7 @@ class TestSymlinkContainment:
         result = pack_registry.install_pack("sym")
 
         assert not target.exists(), "install wrote through a symlink to outside the types dir"
-        assert result.get("skipped") == ["Broken"], result
+        assert list(result["kept"]) == ["Broken"], result
         assert not result.get("created")
         assert_outside_unchanged(before, snapshot(tmp_root), "types")
 
@@ -691,7 +564,7 @@ class TestSymlinkContainment:
 
         assert target.exists(), "uninstall removed a link whose target is outside"
         assert result.get("removed") == []
-        assert result.get("kept_user_customised") == ["Linked"]
+        assert list(result["kept"]) == ["Linked"]
 
     def test_resolves_inside_returns_a_bool_for_a_symlink_loop(self, tmp_path):
         """A self-referential link must not leak an exception out of the check."""

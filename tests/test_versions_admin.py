@@ -19,11 +19,13 @@ import tarfile
 import time
 from datetime import timedelta, tzinfo
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from opencrab.versions import admin
 from tests import _version_read_cases as cases
+from tests._document_indexes import NAMES, present
 from tests._version_env import OTHER, PACK, batch, law_item
 from tests._versions_admin_env import AdminWorld
 from tests.test_factory_single_file import _DIM, _write_ledger_state
@@ -490,7 +492,7 @@ def test_binding_refusal_writes_nothing(world, variant):
 def test_non_single_settings_are_unsupported(world):
     from tests.test_factory_single_file import _single_settings
 
-    multi = _single_settings(world.root, SINGLE_SQLITE_FILE="")
+    multi = _single_settings(world.root.parent, SINGLE_SQLITE_FILE="")  # 단일 root가 아닌 폴더다.
     for call in (admin.install_plan, admin.install_apply, admin.rotate_plan, admin.verify_store):
         with pytest.raises(admin.AdminError) as caught:
             call(multi)
@@ -1034,6 +1036,8 @@ def test_it16_it19_old_code_after_install_and_after_restore(world, tmp_path, old
             assert conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (name,)).fetchone()
             conn.execute(drop)
+    # #975, #1056: 문서 저장소의 선택 색인은 옛 코드를 막지 않는다.
+    assert present(world.db) == NAMES
     accepted = _old(old_tree, world, tmp_path, "load", pack, "old-after-restore")
     assert _old_ok(accepted), (accepted.stdout, accepted.stderr)
     assert world.scalar("SELECT count(*) FROM graph_nodes WHERE node_id = 'old-after-restore'") == 1
@@ -1121,6 +1125,8 @@ def test_source_range_judgment_cuts_and_staleness():
     whole = source_range_from_record(record, locator, [PACK], 0, 9)
     assert (whole.get("text"), whole.get("total_bytes")) == (text, 9), whole
     assert source_range_from_record(record, locator, [PACK], 1, 3)["error"] == "invalid_source_range"
+    docs = SimpleNamespace(get_source_scoped_exact=lambda *_args: record)
+    assert admin._range_result(docs, [PACK], locator, 1, 3) == {"error": "invalid_source_range"}  # #1148: digest input
     assert source_range_from_record(record, {**locator, "source_digest": "0" * 64}, [PACK], 0, 3)["error"] == \
         "stale_source_locator"
     assert source_range_from_record(None, locator, [PACK], 0, 3)["error"] == "source_not_found"

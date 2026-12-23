@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 from time import monotonic, sleep
 from typing import BinaryIO
 
+from opencrab.observability.error_origin import NotStartedError
+
 if os.name == "nt":
     import msvcrt
 else:
@@ -388,12 +390,18 @@ def _record_holder(fh: BinaryIO) -> None:
             pass
 
 
-class WriteLockWaitCancelledError(TimeoutError):
-    """The server is stopping, so a write gave up its wait for write.lock (#932).
+class WriteLockBusyError(NotStartedError, TimeoutError):
+    """The wait for write.lock ended without the lock (#1054).
 
-    The write has not started. The caller can send it again. The class is a
-    ``TimeoutError`` so that every handler of a busy lock still catches it.
+    The write has not started, and the thread held no other named lock. The caller
+    can send the write again. The class is a ``TimeoutError`` so that every handler
+    of a busy lock still catches it. The message names the lock file, so a response
+    carries only ``ADVICE``.
     """
+
+
+class WriteLockWaitCancelledError(WriteLockBusyError):
+    """The server is stopping, so a write gave up its wait for write.lock (#932)."""
 
 
 # #932: a server that stops sets this flag. It is a plain attribute because a
@@ -648,6 +656,10 @@ def write_lock(
     block itself must keep its own message, or an unrelated failure would be
     misreported as "another process holds write.lock".
 
+    The converted error is a :class:`WriteLockBusyError` (#1054). A thread that
+    holds another named lock gets a plain ``TimeoutError``: its operation can be
+    half done, so the caller must not read the error as "nothing was written".
+
     ``purpose`` (#352) is carried only into the diagnostic holder record.
     ``file_lock``'s signature is frozen (three other call sites depend on its
     exact shape), so it cannot be passed through that. Instead it travels
@@ -678,7 +690,8 @@ def write_lock(
             raise  # not a timeout: keep its own message
         except TimeoutError as exc:
             resolved = timeout if timeout is not None else default_lock_wait_timeout()
-            raise TimeoutError(write_lock_busy_message(path, resolved)) from exc
+            failure = TimeoutError if held else WriteLockBusyError
+            raise failure(write_lock_busy_message(path, resolved)) from exc
         finally:
             _held.pending_purpose = None
         yield

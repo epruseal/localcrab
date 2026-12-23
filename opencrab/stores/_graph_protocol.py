@@ -27,6 +27,7 @@ from opencrab.common.graph_identity import (
     GraphInventory,
     LegacyNodeRow,
     MigrationReceipt,
+    NodeIdentityConflict,
     NodeWriteReceipt,
     ProvenanceBatchReceipt,
 )
@@ -75,12 +76,20 @@ class GraphStore(Protocol):
         *,
         return_receipt: bool = False,
     ) -> dict[str, Any] | NodeWriteReceipt:
-        """Create or update one node; returns its stored properties dict.
+        """Create one node, or confirm that the same node is stored; returns its stored properties dict.
+
+        A stored node with other content is refused with ``NodeIdentityConflict`` and does not change.
 
         The returned dict always contains at least ``{"id": node_id, **properties}``.
         The dedicated space column is merged into the returned shape.
         Raises an availability exception when the store is down.
         """
+        ...
+
+    def node_write_conflict(
+        self, node_type: str, node_id: str, properties: dict[str, Any], space_id: str | None = None,
+    ) -> NodeIdentityConflict | None:
+        """The refusal that ``upsert_node`` gives for this node now, or None. Writes nothing."""
         ...
 
     def get_node(self, node_type: str, node_id: str) -> dict[str, Any] | None:
@@ -401,13 +410,8 @@ class GraphStoreExtended(Protocol):
     def list_packs(self, min_nodes: int = 1) -> list[dict[str, Any]]:
         """Aggregate node counts per ``pack_id``; packs below ``min_nodes`` omitted.
 
-        Returns ``[{"pack_id": str, "node_count": int, "sample_title": str,
-        "sample_description": str}, ...]`` ordered by node_count descending.
-        ``sample_title`` prefers the pack_create anchor node's title, then any
-        node's ``source_package_title``, else ``""``. ``sample_description`` is
-        the anchor node's ``description`` only (no node-level fallback exists),
-        else ``""``. Pack relevance scoring does not read these fields. It
-        reads ``pack_anchor_texts`` (#91).
+        Returns ``[{"pack_id": str, "node_count": int}, ...]`` ordered by
+        node_count descending. The titles come from ``pack_anchor_texts`` (#1119).
         """
         ...
 
@@ -434,9 +438,8 @@ class GraphStoreExtended(Protocol):
 
         Same shape, but the anchor, the other endpoint AND the edge itself
         must all be in ``pack_ids``, and all three are constrained before
-        ``LIMIT``. ``find_by_relations`` never returns edge properties, so a
-        caller cannot reproduce the edge half of that rule by post-filtering
-        its results. Empty ``pack_ids`` or ``relations`` -> ``[]``. The order is
+        ``LIMIT``, so a filter on the results cannot give the same rows. Each
+        row has the properties of the edge in ``edge_properties`` (#1091). Empty ``pack_ids`` or ``relations`` -> ``[]``. The order is
         that of ``find_by_relations``.
         """
         ...
@@ -531,14 +534,6 @@ class GraphStoreExtended(Protocol):
           - ``keyword_search`` (issue #139) on the 2 doc stores that
             implement it, separately (NOT shared via ``_sql_doc_base.py``):
             ``local_sql_doc_store.py`` and ``pg_doc_store.py``.
-          - ``sql_store.py``'s ``get_impacts`` (issue #139) -- a single
-            shared Local/PG class outside the graph/doc protocol surface
-            this module otherwise enumerates (it belongs to a different
-            subsystem: impact records, ReBAC policy assignments, lever
-            simulations, per that module's own docstring). Included here
-            as COVERED, not because this issue redefines that module's
-            domain, but because #139 explicitly names this method as a
-            target for the same ``limit <= 0 -> []`` contract.
           - Five scope-authorized variants that already carry this exact
             guard, unrelated to this round's changes: ``export_nodes_scoped``,
             ``export_edges_scoped``, ``find_by_relations_scoped``
@@ -732,6 +727,17 @@ class GraphStoreExtended(Protocol):
         #809 10.1: revision nodes (``vrev:``) are not counted, the same
         as ``export_nodes_scoped``. ``include_revisions=True`` counts
         them; only the residue diagnosis (#407) passes it.
+        """
+        ...
+
+    def edges_among_scoped(
+        self, node_ids: list[str], pack_ids: list[str], spaces: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """The edges with both ends in ``node_ids`` that a caller of ``pack_ids`` may read (#1151).
+
+        Both nodes pass the pack and space rules of ``find_neighbors``, and so does the
+        edge. An edge of a node to itself and an edge of a revision node are left out.
+        Each entry has ``from_id``, ``relation``, ``to_id``, ``from_type`` and ``to_type``.
         """
         ...
 

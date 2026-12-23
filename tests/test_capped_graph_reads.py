@@ -420,10 +420,6 @@ class TestCost:
 # ---------------------------------------------------------------------------
 
 
-class _NoSql:
-    available = False
-
-
 class _Broken:
     """A graph store whose reads fail with a text that must not reach the caller."""
 
@@ -459,14 +455,14 @@ def star(local):
 
 
 class TestImpact:
-    KEYS = {"node_id", "change_type", "space", "node_type", "triggered_impacts", "affected_nodes",
+    KEYS = {"node_id", "change_type", "found", "space", "node_type", "triggered_impacts", "affected_nodes",
             "affected_spaces", "summary"}
 
     @pytest.mark.parametrize("count, nodes_cut, spaces_cut", [
         (1, False, False), (20, False, False), (21, True, False), (50, True, False), (51, True, True),
     ])
     def test_tells_which_list_is_cut(self, star, count, nodes_cut, spaces_cut):
-        got = ImpactEngine(star(count, hidden=60), _NoSql()).analyse("lev", pack_ids=["p"]).to_dict()
+        got = ImpactEngine(star(count, hidden=60)).analyse("lev", pack_ids=["p"]).to_dict()
 
         assert len(got["affected_nodes"]) == min(count, 20)
         assert got.get("affected_nodes_truncated") is (True if nodes_cut else None)
@@ -477,7 +473,7 @@ class TestImpact:
     def test_the_extra_neighbour_does_not_change_the_spaces(self, star):
         """The 51st neighbour only tells that more exist."""
         graph = star(50)
-        engine = ImpactEngine(graph, _NoSql())
+        engine = ImpactEngine(graph)
         before = engine.analyse("lev", pack_ids=["p"]).to_dict()
         graph.upsert_node("Policy", "zzz", {"pack_id": "p"}, space_id="policy")
         graph.upsert_edge("Lever", "lev", "raises", "Policy", "zzz", {})
@@ -489,37 +485,41 @@ class TestImpact:
 
     def test_a_failed_read_differs_from_no_neighbours(self, star, caplog):
         graph = star(2)
-        absent = ImpactEngine(graph, _NoSql()).analyse("missing", pack_ids=["p"]).to_dict()
+        absent = ImpactEngine(graph).analyse("missing", pack_ids=["p"]).to_dict()
         assert "graph_error" not in absent
         for broken in (["find_neighbors"], ["get_node_by_id_scoped"], ["find_neighbors", "get_node_by_id_scoped"]):
             caplog.clear()
-            got = ImpactEngine(_Broken(graph, *broken), _NoSql()).analyse("lev", pack_ids=["p"]).to_dict()
+            got = ImpactEngine(_Broken(graph, *broken)).analyse("lev", pack_ids=["p"]).to_dict()
             assert got["graph_error"] == "graph read failed (OperationalError)"
             assert "secret" not in json.dumps(got)
-            assert "none detected" not in got["summary"]
+            assert "none detected" not in got["summary"] and "not found" not in got["summary"]
+            # Without the node there is nothing to classify (#1072).
+            read = "get_node_by_id_scoped" not in broken
+            assert got["found"] is (True if read else None) and bool(got["triggered_impacts"]) is read
             assert any(r.levelname == "WARNING" for r in caplog.records)
 
     def test_an_unavailable_store_is_not_an_empty_graph(self):
         graph = MagicMock(available=False)
-        got = ImpactEngine(graph, _NoSql()).analyse("lev", pack_ids=["p"]).to_dict()
-        assert got["graph_error"] == "graph store is unavailable"
-        assert got["affected_nodes"] == []
+        got = ImpactEngine(graph).analyse("lev", pack_ids=["p"]).to_dict()
+        assert got["graph_error"] == "graph store is unavailable" and got["found"] is None
+        assert got["affected_nodes"] == got["triggered_impacts"] == []
 
     def test_an_unreadable_node_looks_absent(self, star):
-        engine = ImpactEngine(star(3, hidden=1), _NoSql())
+        engine = ImpactEngine(star(3, hidden=1))
         hidden = engine.analyse("o003", pack_ids=["p"]).to_dict()
         absent = engine.analyse("nope", pack_ids=["p"]).to_dict()
         assert json.dumps(hidden).replace("o003", "nope") == json.dumps(absent)
+        assert absent["found"] is False and absent["triggered_impacts"] == []
 
     def test_mcp_and_rest_return_the_same_body(self, star, monkeypatch):
         from apps.api import main as api
         from opencrab.mcp import tools
 
-        engine = ImpactEngine(star(51), _NoSql())
+        engine = ImpactEngine(star(51))
         monkeypatch.setattr(tools, "_get_context", lambda: {"impact": engine})
         monkeypatch.setattr(tools, "_current_read_scope", lambda _ctx: {"p"})
         monkeypatch.setattr(api, "read_scope", lambda _sql, _principal: {"p"})
-        for name in ("write_lock", "_log_event", "_meter_call"):
+        for name in ("_log_event", "_meter_call"):
             monkeypatch.setattr(api, name, MagicMock())
         rest = api.analyse_impact(api.ImpactRequest(node_id="lev", change_type="update"), auth=MagicMock(),
                                   ctx=MagicMock(impact=engine))
@@ -530,25 +530,47 @@ class TestImpact:
 class TestLever:
     @pytest.mark.parametrize("relation, field, listed, cap", [
         ("raises", "predicted_outcome_changes_truncated", "predicted_outcome_changes", 20),
-        ("affects", "affected_concepts_truncated", "affected_concepts", 10),
+        ("affects", "affected_outcomes_truncated", "affected_outcomes", 20),
     ])
     @pytest.mark.parametrize("extra", [0, 1])
     def test_tells_when_a_list_is_cut(self, star, relation, field, listed, cap, extra):
-        engine = ImpactEngine(star(cap + extra, hidden=30, relation=relation), _NoSql())
+        engine = ImpactEngine(star(cap + extra, hidden=30, relation=relation))
         got = engine.lever_simulate("lev", "raises", 0.5, pack_ids=["p"])
         assert [r["node_id"] for r in got[listed]] == [f"o{i:03d}" for i in range(cap)]
         assert {k for k in got if k.endswith("_truncated")} == ({field} if extra else set())
 
+    @pytest.mark.parametrize("outcomes, concepts", [(0, 10), (0, 11), (20, 200), (21, 200), (200, 3), (200, 200)])
+    def test_affects_lists_outcomes_and_concepts_apart(self, star, outcomes, concepts):
+        # 개념의 id가 앞이라, 한 번에 자르면 결과가 목록에 들지 못한다.
+        graph = star(outcomes, relation="affects")
+        graph.upsert_nodes_batch([
+            {"node_type": "Concept", "node_id": f"c{i:03d}", "space_id": "concept", "properties": {"pack_id": "p"}}
+            for i in range(concepts)])
+        graph.upsert_edges_batch([
+            {"from_type": "Lever", "from_id": "lev", "relation": "affects", "to_type": "Concept",
+             "to_id": f"c{i:03d}", "properties": {}} for i in range(concepts)])
+        got = ImpactEngine(graph).lever_simulate("lev", "raises", 0.5, pack_ids=["p"])
+        assert got["predicted_outcome_changes"] == []
+        assert [r["node_id"] for r in got["affected_outcomes"]] == [f"o{i:03d}" for i in range(min(outcomes, 20))]
+        assert [r["node_id"] for r in got["affected_concepts"]] == [f"c{i:03d}" for i in range(min(concepts, 10))]
+        assert all(set(r) == {"node_id", "node_type", "name", "basis_missing"} for r in got["affected_outcomes"])
+        assert {k for k in got if k.endswith("_truncated")} == {
+            *(["affected_outcomes_truncated"] if outcomes > 20 else []),
+            *(["affected_concepts_truncated"] if concepts > 10 else [])}
+
     def test_a_failed_read_differs_from_no_relations(self, star):
         graph = star(2)
-        absent = ImpactEngine(graph, _NoSql()).lever_simulate("missing", "raises", 0.5, pack_ids=["p"])
+        absent = ImpactEngine(graph).lever_simulate("missing", "raises", 0.5, pack_ids=["p"])
         assert "graph_error" not in absent
         for name in ("find_by_relations_scoped", "get_node_by_id_scoped"):
-            got = ImpactEngine(_Broken(graph, name), _NoSql()).lever_simulate("lev", "raises", 0.5, pack_ids=["p"])
+            got = ImpactEngine(_Broken(graph, name)).lever_simulate("lev", "raises", 0.5, pack_ids=["p"])
             assert got["graph_error"] == "graph read failed (OperationalError)"
             assert "secret" not in json.dumps(got)
-        down = ImpactEngine(MagicMock(available=False), _NoSql()).lever_simulate("lev", "raises", 0.5, pack_ids=["p"])
-        assert down["graph_error"] == "graph store is unavailable"
+            read = name != "get_node_by_id_scoped"
+            assert (got["found"], got["is_lever"], got["node_type"]) == (
+                (True, True, "Lever") if read else (None, None, None))
+        down = ImpactEngine(MagicMock(available=False)).lever_simulate("lev", "raises", 0.5, pack_ids=["p"])
+        assert down["graph_error"] == "graph store is unavailable" and down["found"] is None
 
 
 class TestListTools:

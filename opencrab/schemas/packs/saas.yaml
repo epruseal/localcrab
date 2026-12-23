@@ -9,8 +9,24 @@ types:
   - ChurnSignal
   - PricingTier
   - ProductEvent
-spaces:
-  - subject
-  - resource
-  - outcome
-  - lever
+type_specs:
+  Subscription:
+    space: resource
+    required: [name]
+    optional: [description, status]
+  Feature:
+    space: resource
+    required: [name]
+    optional: [description, status]
+  ChurnSignal:
+    space: outcome
+    required: [name]
+    optional: [description, status]
+  PricingTier:
+    space: lever
+    required: [name]
+    optional: [description, status]
+  ProductEvent:
+    space: evidence
+    required: [name]
+    optional: [description, status]

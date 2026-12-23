@@ -7,7 +7,7 @@
 이 모듈은 세 가지를 건다.
 
 1. 축 제거 — 생산자와 소비자 양쪽(T1~T3b).
-2. 소유 태그를 쓰는 모든 경로가 정규화를 지난다(T4~T6, T14~T15).
+2. 소유 태그를 쓰는 모든 경로가 정규화를 지난다(T4~T6).
 3. 그 상태를 **만들 수 없다**는 불변식이 범용 진입점에 걸려 있다(T11~T13).
 
 여기에 회수 술어가 `pack_id` 단일 키라는 사실을 #171 의 과삭제/누락 반례로 고정하고
@@ -601,80 +601,6 @@ def test_t13b_rest_ingest_maps_the_invariant_violation_to_422(monkeypatch, tmp_p
     )
     assert exc.value.status_code == 422, (
         f"불변식 위반이 클라이언트 오류가 아니라 {exc.value.status_code} 로 나갔다")
-
-
-# ---------------------------------------------------------------------------
-# T14 / T14b / T15 — 스크립트 writer
-# ---------------------------------------------------------------------------
-
-
-def test_t14_doc_backfill_sql_removes_the_alias_in_the_same_statement():
-    """`_missing_and_set_sql` 의 set 식이 별칭까지 지운다(두 방언 모두).
-
-    이 backfill 은 `pack_id` 가 **없는** 행만 고른다 — 별칭만 달고 있던 행이
-    그대로 통과하면 나오는 것이 정확히 #171 의 혼합 상태다.
-    """
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "_mpo", REPO_ROOT / "scripts" / "migrate_pack_ownership.py")
-    mpo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mpo)
-
-    _missing, sqlite_set = mpo._missing_and_set_sql("properties", is_pg=False)
-    _missing_pg, pg_set = mpo._missing_and_set_sql("properties", is_pg=True)
-    assert "json_remove" in sqlite_set and "'$.pack'" in sqlite_set
-    assert "- 'pack'" in pg_set
-
-    # 방언 식이 실제로 어떻게 도는지 SQLite 로 확인한다(키 부재는 no-op).
-    conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE t (properties TEXT)")
-    conn.execute("INSERT INTO t VALUES (?)", (json.dumps({"pack": "A"}),))
-    conn.execute("INSERT INTO t VALUES (?)", (json.dumps({"other": 1}),))
-    conn.execute(f"UPDATE t SET properties = {sqlite_set.replace(':pid', '?')}",
-                 ("target",))
-    rows = [json.loads(r[0]) for r in conn.execute("SELECT properties FROM t")]
-    conn.close()
-    assert rows[0] == {"pack_id": "target"}, "별칭이 남아 혼합 행이 됐다"
-    assert rows[1] == {"other": 1, "pack_id": "target"}, "키가 없을 때 no-op 이 아니다"
-
-
-class _FullReplaceVec:
-    """`upsert_texts` 가 메타를 **통째로 교체**하는 벡터 스토어(sqlite-vec/pgvector)."""
-
-    available = True
-
-    def __init__(self, stored: dict[str, dict]) -> None:
-        self.stored = stored
-
-    def get_by_id(self, node_id):
-        row = self.stored.get(node_id)
-        return None if row is None else {"document": "본문", "metadata": dict(row)}
-
-    def upsert_texts(self, documents, metadatas, ids):    # noqa: ARG002
-        for node_id, meta in zip(ids, metadatas, strict=True):
-            self.stored[node_id] = dict(meta)
-
-
-def test_t16_vector_backfill_drops_the_alias():
-    """벡터 축 backfill 도 별칭을 남기지 않는다.
-
-    이 축은 SQL set 식(T14)과 다른 경로다 — 파이썬 dict 를 읽어 고쳐 되쓴다.
-    """
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "_mpo_vec", REPO_ROOT / "scripts" / "migrate_pack_ownership.py")
-    mpo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mpo)
-
-    vec = _FullReplaceVec({"n1": {"pack": "A"}})
-    summary = mpo._backfill_vector(vec, ["n1"], {"n1": "B"}, apply=True)
-
-    assert summary == {"checked": 1, "missing": 1, "updated": 1}, (
-        f"backfill 이 이 행을 처리하지 않았다 — 단언이 무의미해진다: {summary}")
-    assert vec.stored["n1"] == {"pack_id": "B"}, (
-        "벡터 메타에 폐기 별칭이 남았다 — pack_id 와 어긋난 혼합 행이다")
 
 
 # ---------------------------------------------------------------------------

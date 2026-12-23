@@ -12,6 +12,7 @@ from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores import _source_fts_sqlite as sfts
 from opencrab.stores._single_file import SharedSqliteFile
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests._document_indexes import drop_document_indexes
 
 
 @pytest.fixture
@@ -383,6 +384,7 @@ def test_source_temp_vocab_definition_checked_every_call(guarded_docs):
 @pytest.mark.parametrize("target", ["node", "source"])
 def test_owner_guards_reject_duplicate_and_deep_json(guarded_docs, caplog, raw, target):
     docs, shared, conn = guarded_docs
+    drop_document_indexes(conn)
     if target == "node":
         conn.execute("INSERT INTO doc_nodes VALUES ('s', 'target', 'Document', ?, 'old')", (raw,))
     else:
@@ -704,6 +706,7 @@ def test_shared_source_corrupt_metadata_uses_one_decoder_read(guarded_docs, monk
     from opencrab.common import graph_identity
 
     docs, shared, conn = guarded_docs
+    drop_document_indexes(conn)
     conn.execute("INSERT INTO doc_sources VALUES ('target', 'body', ?, 'old')", (raw,))
     conn.commit()
     original = graph_identity.json.loads

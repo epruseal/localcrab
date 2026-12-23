@@ -31,7 +31,7 @@ _WAIT = 30.0
 
 _CONTEXT_KEYS = {
     "graph", "vector", "docs", "sql",
-    "builder", "rebac", "impact", "hybrid", "billing",
+    "builder", "impact", "hybrid", "billing",
 }
 
 

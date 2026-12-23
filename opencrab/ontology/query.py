@@ -16,26 +16,39 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import functools
 import logging
 import os
 import re
 import threading
 import time
-from dataclasses import dataclass, field
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from itertools import chain, zip_longest
 from typing import Any
 
+from opencrab.common import provenance as _provenance
 from opencrab.common.pack_tags import canonicalize_pack_alias
+from opencrab.grammar.manifest import SPACES
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import type_or_action
 from opencrab.observability.search_trace import observed, span
 from opencrab.ontology import bm25 as _bm25_mod
+from opencrab.ontology import claim_status as _claim_status
+from opencrab.ontology import leg_failure as _leg_failure
+from opencrab.ontology import result_text as _result_text
+from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
+from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, text_id_source
+from opencrab.pack.write_gate import public_properties
+from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT, ROW_DOCUMENT_ID
 from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores._source_integrity import validate_source_row_payload
 from opencrab.stores.resilient_embedding import fallback_trace
+from opencrab.versions.coords import ReadError
 from opencrab.versions.search import DEGRADED_WARNING as _VERSION_DEGRADED_WARNING
 from opencrab.versions.search import PREFIX as _REVISION_PREFIX
 from opencrab.versions.search import VersionEpochMismatchError, is_revision
@@ -156,6 +169,10 @@ class QueryResult:
     source_chars: int | None = field(default=None, repr=False)
     folded_members: list[QueryResult] = field(default_factory=list, repr=False)
     source_id: str | None = field(default=None, repr=False)
+    # #1068: ontology_get_node returns what a cut of ``text`` takes away.
+    node_has_rest: bool = field(default=False, repr=False)
+    # #1150: the document id of the source row, when ``metadata`` can hold the one of the node.
+    row_document_id: Any = field(default=None, repr=False)
     # #810 HS1: the version block of a revision result (design 8.2) and the arrival
     # interpretations of a node that a revision anchor reached (design 6.5). Both stay
     # None outside a version store, and to_dict() then has the same keys as before.
@@ -199,6 +216,10 @@ class QueryResult:
             item[_PRIVATE_TRANSFORMED] = True
         if self.source_chars is not None:
             item[_PRIVATE_SOURCE_CHARS] = self.source_chars
+        if self.node_has_rest:
+            item[_PRIVATE_NODE_HAS_REST] = True
+        if self.row_document_id:
+            item[ROW_DOCUMENT_ID] = self.row_document_id
         return item
 
 
@@ -216,7 +237,7 @@ class QueryOutcome:
     Delegates ``__iter__``/``__len__``/``__getitem__`` to ``results`` so
     existing call sites that treat the return value as ``list[QueryResult]``
     (``for r in results``, ``len(results)``, ``results[0]``) keep working
-    unchanged; only code that wants the transitional warnings needs to know
+    unchanged; only code that wants the warnings needs to know
     about this type.
     """
 
@@ -301,6 +322,10 @@ def _degraded(version: Any) -> list[str]:
     return [_VERSION_DEGRADED_WARNING] if version is not None and version.present else []
 
 
+# A step never takes these for its own failure (#147 3.4(c), #810): they end the query.
+_ENDS_THE_QUERY = (MemoryError, RecursionError, VersionEpochMismatchError)
+
+
 def _merge_keys(version: Any, hits: list[dict[str, Any]]) -> Any:
     """#810 HS1 (design 7.1): the merge key function of one leg result.
 
@@ -371,6 +396,9 @@ def _ordered_unique(values: list[str | None], limit: int) -> list[str]:
 # 본문 접기".
 _FOLD_BODIES = "_fold_bodies"
 _FOLDED_MEMBERS = "_folded_members"
+# #1152: the session that a version of its text belongs to, and the versions a result folds.
+_FOLD_SESSION = "_fold_session"
+_FOLDED_VERSIONS = "_folded_versions"
 # #571: This constant sets how many hits of each lexical leg (BM25, FTS) the
 # query passes to _reserve_leg_tops as candidates. The contract is in
 # docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
@@ -380,6 +408,31 @@ _PRIVATE_PROVENANCE = "_query_provenance"
 _PRIVATE_PROVENANCE_INVALIDATED = "_query_provenance_invalidated"
 _PRIVATE_TRANSFORMED = "_query_text_transformed"
 _PRIVATE_SOURCE_CHARS = "_query_text_source_chars"
+_PRIVATE_NODE_HAS_REST = "_query_node_has_rest"
+# #1068: marks a vector hit whose document is the index text of a node.
+_NODE_DOCUMENT = "_node_document"
+# #1092: the id of the source row that a vector hit holds. A keyword hit has ``source_id``.
+_ROW_ID = "_source_row_id"
+# #1092: the metadata of the stored source row that proves the text of a hit.
+_ROW_METADATA = "_source_row_metadata"
+
+
+class _SourceRows:
+    """The exact source rows of one query. The store gives each row once, also when the read failed (#1149).
+
+    Each caller asks with the same packs.
+    """
+
+    def __init__(self, doc_store: Any) -> None:
+        self._read = getattr(doc_store, "get_source_scoped_exact", None)
+        self._rows: dict[str, Any] = {}
+
+    def get_source_scoped_exact(self, source_id: str, pack_ids: list[str]) -> Any:
+        if source_id not in self._rows:
+            self._rows[source_id] = None
+            if callable(self._read):
+                self._rows[source_id] = self._read(source_id, pack_ids)
+        return self._rows[source_id]
 
 
 def _source_provenance(
@@ -388,13 +441,23 @@ def _source_provenance(
     text: Any,
     *,
     permitted_packs: set[str],
-) -> dict[str, str] | None:
-    """Return private proof only for one unchanged, scoped source row.
+) -> tuple[dict[str, str], Mapping[str, Any]] | None:
+    """Return private proof and the stored metadata only for one unchanged, scoped source row."""
+    if not isinstance(text, str):
+        return None
+    found = _proven_source(doc_store, source_id, permitted_packs, expected_text=text)
+    return None if found is None else (found[0], found[1]["metadata"])
+
+
+def _proven_source(
+    doc_store: Any, source_id: Any, permitted_packs: set[str], **expected: str
+) -> tuple[dict[str, str], Mapping[str, Any]] | None:
+    """Read one scoped source row. Return its private proof and the row, or None when the row proves nothing.
 
     The row-payload judgment is one shared G1 function. This function only
     reads the scoped row and shapes the proof.
     """
-    if not isinstance(source_id, str) or not isinstance(text, str) or not permitted_packs:
+    if not isinstance(source_id, str) or not permitted_packs:
         return None
     read_exact = getattr(doc_store, "get_source_scoped_exact", None)
     if not callable(read_exact):
@@ -408,12 +471,12 @@ def _source_provenance(
         row,
         permitted_packs=permitted_packs,
         expected_source_id=source_id,
-        expected_text=text,
+        **expected,
     )
     if validated is None:
         return None
     proof_source_id, pack_id, _text, digest = validated
-    return {"source_id": proof_source_id, "pack_id": pack_id, "source_digest": digest}
+    return {"source_id": proof_source_id, "pack_id": pack_id, "source_digest": digest}, row
 
 
 def _add_provenance(
@@ -423,14 +486,101 @@ def _add_provenance(
     permitted_packs: set[str],
 ) -> dict[str, Any]:
     """Attach non-public evidence to a source result without mutating it."""
-    proof = _source_provenance(
+    proven = _source_provenance(
         doc_store, source_id, item.get("text"), permitted_packs=permitted_packs
     )
-    if proof is None:
+    if proven is None:
         return item
     out = dict(item)
-    out[_PRIVATE_PROVENANCE] = proof
+    out[_PRIVATE_PROVENANCE], out[_ROW_METADATA] = proven
     return out
+
+
+def _row_origin(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Where the text of one source row came from (#1092). A merge must not mix the rows.
+
+    A vector row can hold other metadata than the stored row, so the row that proves the text comes first.
+    """
+    metadata = item.get(_ROW_METADATA) or item.get("metadata") or {}
+    return _provenance.read(metadata, scope_pack_id(item), item.get(_ROW_ID) or item.get("source_id"))
+
+
+def _collect_parts(
+    result_lists: list[list[dict[str, Any]]], *, first_only: bool
+) -> dict[str, _result_text.ResultParts]:
+    """Keep the source bodies and the node of each result apart (#1068).
+
+    The merge joins their texts for the ranking, and the parts cannot be told
+    apart after it. ``first_only`` follows the merge without reranking, which
+    keeps the first hit of a node.
+    """
+    collected: dict[str, _result_text.ResultParts] = {}
+    for items in result_lists:
+        for item in items:
+            node_id = item.get("node_id")
+            if not node_id or (first_only and node_id in collected):
+                continue
+            parts = collected.setdefault(node_id, _result_text.ResultParts())
+            text = item.get("text")
+            source = item.get("source")
+            if source == "keyword" or (source == "vector" and not item.get(_NODE_DOCUMENT)):
+                if isinstance(text, str) and text:
+                    parts.bodies.append((text, item.get(_PRIVATE_PROVENANCE)))
+                    # Two legs can find one row.
+                    row = (item.get(_ROW_ID) or item.get("source_id") or node_id, text)
+                    if row not in parts.origins:
+                        parts.origins[row] = _row_origin(item)
+                    row_metadata = item.get(_ROW_METADATA) or item.get("metadata") or {}
+                    parts.document_id = parts.document_id or row_metadata.get("document_id")
+                continue
+            parts.from_node = True
+            # A source row with the same id can have another space.
+            parts.space = parts.space or (item.get("metadata") or {}).get("space") or item.get("space")
+            # A graph hit carries the node's properties as its metadata.
+            props = item.get("metadata" if source == "graph" else "properties")
+            if parts.props is None and props:
+                parts.props = props
+            labels = (item.get("graph_context") or {}).get("labels") or [None]
+            parts.node_type = parts.node_type or item.get("node_type") or labels[0]
+    return collected
+
+
+def _with_own_source(
+    node_id: str,
+    parts: _result_text.ResultParts,
+    metadata: dict[str, Any],
+    read_node: Callable[[], dict[str, Any] | None],
+    source_rows: _SourceRows,
+    permitted_packs: set[str],
+    *,
+    spaces: list[str] | None,
+    revision: bool,
+) -> _result_text.ResultParts:
+    """``parts`` with the stored body of a node that no source leg found (#1149).
+
+    The body of an evidence node or a revision is the source row with the id of the node
+    and the same pack. The row passes the check that a found row passes, and it must name
+    a space in ``spaces``, as the source search asks. ``metadata`` gets the document id that only the row holds.
+    """
+    space = parts.space or (parts.props or {}).get("space")
+    if not (revision or (space or (read_node() or {}).get("space")) == "evidence"):
+        return parts
+    found = _proven_source(source_rows, node_id, permitted_packs)
+    if found is None:
+        return parts
+    proof, row = found
+    text, row_metadata = row["text"], row["metadata"]
+    if (
+        not text or proof["pack_id"] != metadata.get("pack_id")
+        or (spaces and row_metadata.get("space") not in spaces)
+    ):
+        return parts
+    if not metadata.get("document_id") and row_metadata.get("document_id"):
+        metadata["document_id"] = row_metadata["document_id"]
+    origin = _provenance.read(row_metadata, proof["pack_id"], node_id)
+    return replace(
+        parts, bodies=[(text, proof)], origins={(node_id, text): origin}, document_id=row_metadata.get("document_id"),
+    )
 
 
 def _tag_fold_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -450,39 +600,40 @@ def _tag_fold_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 @observed("fold")
 def _fold_identical_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Fold results with the same pack and the same set of stored bodies.
+    """Fold results of one pack that have the same stored bodies or are versions of one session.
 
     ``items`` is in final score order, so the first item of a group is its
-    representative. The other items of the group move, unchanged, to the
-    representative's ``_folded_members`` list. A group is not folded when
-    its representative's metadata already has ``folded_duplicates``, so a
-    caller-written value is never overwritten. Items without stored-body
-    keys stay as they are. The input dicts are not changed.
+    representative. An item with the same set of stored bodies moves,
+    unchanged, to the representative's ``_folded_members`` list. Another
+    version of the same session (#1152) moves to ``_folded_versions``. A
+    folded item represents no group, so its own session or bodies can still
+    take one place. A group is not folded when its representative's metadata
+    already has ``folded_duplicates``, so a caller-written value is never
+    overwritten. Items without a key stay as they are. The input dicts are
+    not changed.
     """
-    groups: dict[tuple[str | None, frozenset[str]], list[int]] = {}
-    keys: list[tuple[str | None, frozenset[str]] | None] = []
-    for index, item in enumerate(items):
-        bodies = item.get(_FOLD_BODIES)
-        key = (scope_pack_id(item), bodies) if bodies else None
-        keys.append(key)
-        if key is not None:
-            groups.setdefault(key, []).append(index)
-
     output: list[dict[str, Any]] = []
-    for index, item in enumerate(items):
-        key = keys[index]
-        group = groups.get(key) if key is not None else None
-        folds = (
-            group is not None
-            and len(group) > 1
-            and _FOLD_METADATA_KEY not in (items[group[0]].get("metadata") or {})
-        )
-        if not folds:
+    first: dict[tuple[str, Any], int] = {}  # The place of each group's representative in ``output``.
+    for item in items:
+        bodies = item.get(_FOLD_BODIES)
+        keys = [
+            key for key in (
+                ("session", item.get(_FOLD_SESSION)),
+                ("bodies", (scope_pack_id(item), bodies) if bodies else None),
+            ) if key[1] is not None
+        ]
+        home = next((
+            first[key] for key in keys
+            if key in first and _FOLD_METADATA_KEY not in (output[first[key]].get("metadata") or {})
+        ), None)
+        if home is None:
+            for key in keys:
+                first.setdefault(key, len(output))
             output.append(item)
-        elif index == group[0]:
-            representative = dict(item)
-            representative[_FOLDED_MEMBERS] = [items[i] for i in group[1:]]
-            output.append(representative)
+            continue
+        same = bool(bodies) and output[home].get(_FOLD_BODIES) == bodies
+        kind = _FOLDED_MEMBERS if same else _FOLDED_VERSIONS
+        output[home] = {**output[home], kind: [*output[home].get(kind, ()), item]}
     return output
 
 
@@ -503,14 +654,13 @@ def _reserve_leg_tops(
     unprotected candidate can also be inside. ``warn_ids`` are the vector and
     graph top hits. This function does not move them. The second
     return value counts the ids of both lists that are in ``items`` but
-    outside the new window. The count skips an id that is not in ``items``
-    (for example, an id that the policy filter removed). This function
-    changes only the order and keeps the same result objects.
+    outside the new window. The count skips an id that is not in ``items``.
+    This function changes only the order and keeps the same result objects.
     Contract: docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
     """
     position: dict[str, int] = {}
     for index, item in enumerate(items):
-        for member in [item, *(item.get(_FOLDED_MEMBERS) or [])]:
+        for member in [item, *(item.get(_FOLDED_MEMBERS) or []), *(item.get(_FOLDED_VERSIONS) or [])]:
             node_id = member.get("node_id")
             if node_id and node_id not in position:
                 position[node_id] = index
@@ -591,7 +741,7 @@ def _property_text(props: dict[str, Any], relation_type: str = "") -> str:
         if value:
             parts.append(str(value))
     if len(parts) <= 1:
-        parts.append(str(props))
+        parts.append(str(_provenance.without_object(props)))
     return " ".join(parts)[:4000]
 
 
@@ -976,8 +1126,6 @@ class HybridQuery:
         # server contexts (REST _build_context, MCP _assemble_context) pass it
         # here (#568). Without it, query() skips those three steps.
         self._doc_store: Any = doc_store
-        # _assemble_context() in tools.py sets this at runtime.
-        self._rebac: Any = None
         # BM25 index cache — rebuilt off the query hot path by a background
         # worker thread (debounced). Queries serve the (possibly slightly
         # stale) cached index immediately; a write or an out-of-band
@@ -1169,11 +1317,11 @@ class HybridQuery:
         spaces: list[str] | None = None,
         limit: int = 10,
         graph_depth: int = 1,
-        subject_id: str | None = None,
         use_bm25: bool = True,
         use_rerank: bool = True,
         use_fts: bool = True,
         version: Any = None,
+        canonical_ids: bool = False,
     ) -> QueryOutcome:
         """
         Execute a hybrid query: vector + BM25 + graph expansion, then rerank.
@@ -1188,13 +1336,13 @@ class HybridQuery:
             Maximum number of results to return.
         graph_depth:
             Neighbourhood expansion depth from vector-hit anchors.
-        subject_id:
-            If set, policy-aware filter: removes nodes the subject cannot view.
-            Requires self._rebac to be attached (done by _get_context in tools.py).
         use_bm25:
             Include BM25 keyword results in the merge (default True).
         use_rerank:
             Apply RRF + BM25 cross-score reranking (default True).
+        canonical_ids:
+            The caller adds a ``canonical`` block to each result, so the text of a
+            node does not repeat its ``document_id`` (#1116).
         pack_ids:
             REQUIRED (#147). The caller's readable pack scope, already
             resolved -- see ``opencrab.pack.read_scope``. There is no
@@ -1217,8 +1365,9 @@ class HybridQuery:
         QueryOutcome — ``.results`` (list[QueryResult], descending score) plus
         ``.warnings`` (list[str]). Acts like the old bare list[QueryResult] for
         iteration/len/indexing (see QueryOutcome docstring), so existing callers
-        that only care about results are unaffected. Results with the same
-        pack and the same stored bodies can be folded into one. The rules
+        that only care about results are unaffected. Results of one pack with the
+        same stored bodies, or with versions of one session's text, can be folded
+        into one. The rules
         and the exceptions are in docs/ARCHITECTURE.md, "질의 결과의 동일
         본문 접기". A later step can reorder the results to keep some BM25
         and FTS hits in the returned results. That step can also add a
@@ -1243,14 +1392,15 @@ class HybridQuery:
         # the searched packs as the only bound.
         proof_packs = set(pack_ids) & (full_scope if full_scope is not None else set(pack_ids))
 
-        # #51: 벡터 store 는 "space" 키가 없는 메타데이터를 매치 실패로 처리한다(무시가
-        # 아님 — sqlite_vec_store.py 참조).
-        # builder.py 는 이 픽스 이후 신규 벡터에만 space 를 기록하므로, 백필 전까지는
-        # 기존 벡터가 space 필터에서 조용히 빠진다. "0건"과 "필터 미적용"을 호출자가
-        # 구분할 수 있도록 지역 변수에 담아 반환값(QueryOutcome)으로 전달한다 — 인스턴스
-        # 상태(self.*)는 프로세스 수명 싱글턴 + 스레드풀 실행 환경에서 요청 간 경합이
-        # 생기므로 쓰지 않는다(BM25/FTS 레그는 영향 없음).
+        # #51: the warnings are a local list. This object serves many requests at once, so a
+        # list on the instance would mix their warnings.
         warnings: list[str] = []
+        if unknown := [name for name in spaces or [] if name not in SPACES]:
+            # #1148: the REST and CLI entries have no schema that refuses the name.
+            warnings.append(
+                f"spaces filter: no space has the name {', '.join(map(repr, unknown))}; "
+                f"the spaces are {', '.join(SPACES)}"
+            )
 
         # #147: an empty scope is answered here, before any store call. Two
         # reasons it has to be this early rather than inside each leg:
@@ -1262,42 +1412,10 @@ class HybridQuery:
         if not pack_ids:
             return QueryOutcome([], warnings)
 
-        if spaces:
-            warnings.append(
-                "spaces filter: vectors ingested before this fix carry no 'space' "
-                "metadata and are excluded from the vector search leg until a "
-                "backfill runs (see issue #51); BM25 leg is unaffected (reads "
-                "doc_nodes.space, a real column builder.add_node has always "
-                "populated)."
-            )
-            # #52 follow-up (verifier, round 3): doc_sources (the
-            # FTS/keyword_search leg's table) has NO space column — space is
-            # read from the JSON `metadata` blob (see
-            # LocalSQLDocStore.keyword_search). Only ONE writer is fixed by
-            # this change: opencrab/mcp/tools/pack.py's legacy ingestion path
-            # (text_as_node=False) now defaults meta.setdefault("space",
-            # "evidence") before writing the SAME meta dict to both
-            # hybrid.ingest (vector leg) and upsert_source (this leg).
-            # apps/api/main.py's REST /api/ingest endpoint does NOT go
-            # through pack.py at all — it calls hybrid.ingest +
-            # docs.upsert_source directly with no space default (main.py
-            # :199-204, :507-521) — so a REST caller who doesn't set
-            # metadata["space"] themselves still produces an untagged row
-            # today. That surface is intentionally out of this fix's scope
-            # (#66 left it unwired too; tracked under #110's backfill
-            # instead). So the accurate claim is narrower than "everything
-            # ingested since this fix is tagged": only rows written via
-            # pack.py's ingest tools are tagged by default; rows written
-            # before this fix OR via the REST endpoint without an explicit
-            # space are still excluded until backfilled/fixed there.
-            warnings.append(
-                "spaces filter: doc_sources rows written before this fix, or "
-                "via apps/api/main.py's REST ingest endpoint without an "
-                "explicit 'space' in metadata, carry no 'space' tag and are "
-                "excluded from the FTS/keyword leg until a backfill runs (see "
-                "issue #52/#110); rows ingested through pack.py's ingest tools "
-                "are tagged by default and match normally."
-            )
+        source_rows = _SourceRows(self._doc_store)
+        # #1128: a leg that could not search adds its line, and the other legs go on. A leg
+        # that was not asked for, or that the store does not have, is in neither count.
+        searched = failed = 0
 
         # --- Stage 1: Vector similarity search ---
         # #709: every vector store embeds the question in this thread, so the
@@ -1305,25 +1423,34 @@ class HybridQuery:
         # vector leg retries only after a failed store call, so when it returns
         # hits, the last successful embedding is the one behind them. Without
         # hits there are no vector scores, so there is nothing to warn about.
+        vector_hits: list[QueryResult] = []
         with fallback_trace() as embed_trace:
-            vector_hits = self._vector_search(
-                question, spaces, profile.vector_limit,
-                pack_ids=pack_ids, include_unpackaged=include_unpackaged,
-                warnings=warnings, **vkw,
-            )
+            try:
+                vector_hits = self._vector_search(
+                    question, spaces, profile.vector_limit,
+                    pack_ids=pack_ids, include_unpackaged=include_unpackaged,
+                    warnings=warnings, **vkw,
+                )
+                searched += 1
+            except LegFailedError as exc:
+                warnings.append(exc.warning)
+                failed += 1
         if vector_hits and embed_trace.last_from_fallback:
             warnings.append(_EMBED_FALLBACK_WARNING)
         if vector_hits:
             vector_items = [r.to_dict() for r in vector_hits]
             for result, item in zip(vector_hits, vector_items):
-                proof = _source_provenance(
-                    self._doc_store,
+                item[_ROW_ID] = result.source_id
+                proven = _source_provenance(
+                    source_rows,
                     result.source_id,
                     result.text,
                     permitted_packs=proof_packs,
                 )
-                if proof is not None:
-                    item[_PRIVATE_PROVENANCE] = proof
+                if proven is not None:
+                    item[_PRIVATE_PROVENANCE], item[_ROW_METADATA] = proven
+                elif _result_text.is_node_document(result.source_id, result.metadata):
+                    item[_NODE_DOCUMENT] = True
             result_lists.append(_tag_fold_bodies(vector_items))
 
         # --- Stage 2: BM25 keyword search ---
@@ -1334,22 +1461,34 @@ class HybridQuery:
                 pack_ids=pack_ids, include_unpackaged=include_unpackaged, **vkw,
             )
             warnings.extend(bm25_warnings)
+            if _leg_failure.bm25_failure(bm25_warnings):
+                failed += 1
+            else:
+                searched += 1
             if bm25_hits:
                 result_lists.append(bm25_hits)
 
         # --- Stage 2b: FTS5 keyword search over doc bodies (capability-gated) ---
         fts_hits: list[dict[str, Any]] = []
         if use_fts:
-            fts_hits = self._fts_search(
-                question, spaces, profile.bm25_limit,
-                pack_ids=pack_ids, include_unpackaged=include_unpackaged, **vkw,
-            )
+            try:
+                fts_hits = self._fts_search(
+                    question, spaces, profile.bm25_limit,
+                    pack_ids=pack_ids, include_unpackaged=include_unpackaged, **vkw,
+                )
+                searched += bool(getattr(self._doc_store, "supports_keyword", False))
+            except LegFailedError as exc:
+                warnings.append(exc.warning)
+                failed += 1
             if fts_hits:
                 fts_hits = [
-                    _add_provenance(hit, self._doc_store, hit.get("source_id"), proof_packs)
+                    _add_provenance(hit, source_rows, hit.get("source_id"), proof_packs)
                     for hit in fts_hits
                 ]
                 result_lists.append(_tag_fold_bodies(fts_hits))
+
+        if failed and not searched:
+            raise ReadError(_leg_failure.SEARCH_FAILED, _leg_failure.SEARCH_FAILED_DETAIL)
 
         # --- Stage 3: Graph expansion from vector/BM25/FTS anchor nodes ---
         graph_results: list[QueryResult] = []
@@ -1359,21 +1498,23 @@ class HybridQuery:
             + [hit.get("node_id") for hit in fts_hits],
             profile.anchor_limit,
         )
-        if anchor_ids and self._graph.available:
+        if anchor_ids:
             graph_results = self._graph_expand(
                 anchor_ids, profile.graph_depth, profile.graph_limit,
                 pack_ids=pack_ids, include_unpackaged=include_unpackaged,
-                spaces=spaces, max_anchors=profile.max_expand_anchors,
+                spaces=spaces, max_anchors=profile.max_expand_anchors, warnings=warnings,
                 **({"version": version, "arrivals": arrivals_by_node} if version is not None else {}),
             )
             if graph_results:
                 result_lists.append([r.to_dict() for r in graph_results])
 
+        parts_by_node = _collect_parts(result_lists, first_only=not use_rerank)
+
         # --- Stage 4: Rerank ---
         if use_rerank and result_lists:
             reranker = _get_reranker()()
-            # #482: no cut here. The rerank cap applies after the policy
-            # filter and the fold below, so it counts folded results.
+            # #482: no cut here. The rerank cap applies after the fold
+            # below, so it counts folded results.
             merged = reranker.rerank(question, result_lists, top_k=None)
             rerank_cap: int | None = profile.rerank_limit
         else:
@@ -1424,17 +1565,12 @@ class HybridQuery:
                         merged.append(item)
                 merged.sort(key=lambda x: x.get("score", 0.0), reverse=True)
 
-        # --- Stage 5: Policy-aware filter ---
-        if subject_id and self._rebac is not None:
-            merged = self._policy_filter(merged, subject_id)
-
-        # --- Stage 6: Fold results with identical stored bodies (#482) ---
-        # After the policy filter step. When that filter runs (subject_id and a
-        # ReBAC engine are set), every folded member already passed it.
+        # --- Stage 5: Fold identical stored bodies (#482) and versions of a session (#1152) ---
         # Contract: docs/ARCHITECTURE.md, "질의 결과의 동일 본문 접기".
+        self._tag_sessions(merged)
         merged = _fold_identical_bodies(merged)
 
-        # --- Stage 7: Keep leg top hits in the returned window (#556, #571) ---
+        # --- Stage 6: Keep leg top hits in the returned window (#556, #571) ---
         # Contract: docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
         if limit >= 1:
             window = limit if rerank_cap is None else min(limit, rerank_cap)
@@ -1460,6 +1596,9 @@ class HybridQuery:
                     f"fusion: {outside} leg top hit(s) fall outside the returned results"
                 )
         if rerank_cap is not None:
+            # A search leg can stop at the same number, so the full list does not tell whether more match.
+            if limit > rerank_cap and len(merged) >= rerank_cap:
+                warnings.append(f"limit: a query with reranking returns at most {rerank_cap} results; more can match")
             merged = merged[:rerank_cap]
 
         # #810 HS1 (design 8.2): one version block per revision result of the returned
@@ -1471,8 +1610,14 @@ class HybridQuery:
             ids += [m.get("node_id") for item in shown for m in (item.get(_FOLDED_MEMBERS) or [])]
             blocks = version.blocks(i for i in ids if is_revision(i))
 
+        links = self._result_links(merged[:limit], pack_ids, spaces, warnings)
+
+        unread: set[str] = set()  # The revisions whose node gave no answer about its origin.
+
         def to_result(item: dict[str, Any]) -> QueryResult:
             metadata = dict(item.get("metadata") or {})
+            # #1092: the merged metadata can hold the origin of another row, so the shown rows give it below.
+            metadata.pop(_provenance.KEY, None)
             if "pack_id" not in metadata:
                 # #147: scope_pack_id, not infer_pack_id. Every result here
                 # already passed a strict pack check; reporting an id derived
@@ -1481,35 +1626,88 @@ class HybridQuery:
                 pid = scope_pack_id(item)
                 if pid:
                     metadata["pack_id"] = pid
-            members = item.get(_FOLDED_MEMBERS) or []
-            member_results = [to_result(member) for member in members]
-            if members:
-                metadata[_FOLD_METADATA_KEY] = {
-                    "count": len(members),
-                    "members": [member.to_dict() for member in member_results],
-                }
             provenance = item.get(_PRIVATE_PROVENANCE)
             source_chars = item.get(_PRIVATE_SOURCE_CHARS)
             if isinstance(source_chars, bool) or not isinstance(source_chars, int):
                 source_chars = None
+            text = item.get("text")
+            invalidated = bool(item.get(_PRIVATE_PROVENANCE_INVALIDATED))
+            transformed = bool(item.get(_PRIVATE_TRANSFORMED))
+            node_has_rest = False
+            node_id = item.get("node_id")
+            parts = parts_by_node.get(node_id) if node_id else None
+            node_props: dict[str, Any] | None = None
+            revision = node_id in blocks
+            read_node = functools.cache(lambda: self._read_node(node_id, pack_ids))
+            if parts is not None and parts.from_node:
+                if not parts.bodies:
+                    parts = _with_own_source(
+                        node_id, parts, metadata, read_node, source_rows, proof_packs,
+                        spaces=None if revision else spaces, revision=revision,
+                    )
+                # #1068: the ranking text of a node is not for a reader.
+                shown_text = _result_text.show(
+                    node_id, parts, metadata, read_node, QUERY_FIELD_CHAR_LIMIT, canonical_ids,
+                )
+                text, provenance = shown_text.text, shown_text.proof
+                transformed, node_has_rest = shown_text.incomplete, shown_text.node_has_rest
+                invalidated, source_chars = False, None
+                node_props = shown_text.props
+            metadata = public_properties(metadata)
+            if parts is None:
+                origin = _row_origin(item)
+            else:
+                if (
+                    node_props is None and (revision or parts.all_proven())
+                    and not _provenance.tells_address(parts.visible_origins(QUERY_FIELD_CHAR_LIMIT))
+                ):
+                    # #1120, #1149: the source rows tell no address. The node with the id of the result can.
+                    node_props = read_node()
+                    if node_props is None and revision:
+                        unread.add(node_id)
+                    elif node_props and spaces and not revision and node_props.get("space") not in spaces:
+                        node_props = None
+                pack_id = metadata.get("pack_id")
+                if node_props is not None and not parts.of_pack(node_props.get("pack_id") or pack_id):
+                    node_props = None
+                origin = _result_text.origin(node_id, parts, node_props, pack_id, QUERY_FIELD_CHAR_LIMIT)
+            if origin:
+                metadata[_provenance.KEY] = origin
+            node_type = (parts.node_type if parts is not None else None) or (node_props or {}).get("node_type")
+            _claim_status.show_status(metadata, node_type, node_props)  # #1090
+            members = item.get(_FOLDED_MEMBERS) or []
+            member_results = [to_result(member) for member in members]
+            # #1152: the versions share most of their text, so only the ids are given.
+            versions = [
+                {"node_id": other["node_id"], "score": other.get("rerank_score") or other.get("score", 0.0)}
+                for other in item.get(_FOLDED_VERSIONS) or []
+            ]
+            if members or versions:
+                metadata[_FOLD_METADATA_KEY] = {
+                    "count": len(members) + len(versions),
+                    "members": [member.to_dict() for member in member_results],
+                    **({"versions": versions} if versions else {}),
+                }
             return QueryResult(
                 source=item.get("source", "hybrid"),
-                node_id=item.get("node_id"),
+                node_id=node_id,
                 score=item.get("rerank_score") or item.get("score", 0.0),
-                text=item.get("text"),
+                text=text,
                 metadata=metadata,
-                graph_context=item.get("graph_context"),
+                graph_context=links.get(node_id) or item.get("graph_context"),
                 # #61: only the flat-merge branch sets "raw_score" on the
                 # item dict. A reranked item has no single per-leg raw
                 # score, so this is None for use_rerank=True results.
                 raw_score=item.get("raw_score"),
-                folded_count=len(members),
+                folded_count=len(members) + len(versions),
                 provenance=dict(provenance) if isinstance(provenance, dict) else None,
-                provenance_invalidated=bool(item.get(_PRIVATE_PROVENANCE_INVALIDATED)),
-                text_transformed=bool(item.get(_PRIVATE_TRANSFORMED)),
+                provenance_invalidated=invalidated,
+                text_transformed=transformed,
                 source_chars=source_chars,
+                node_has_rest=node_has_rest,
                 folded_members=member_results,
                 source_id=item.get("source_id"),
+                row_document_id=parts.document_id if parts is not None and parts.of_pack(metadata.get("pack_id")) else None,
                 version=blocks.get(item.get("node_id")) if blocks else None,
                 arrivals=arrivals_by_node.get(item.get("node_id")) if arrivals_by_node else None,
             )
@@ -1517,7 +1715,118 @@ class HybridQuery:
         # Convert back to QueryResult
         with span("result_convert"):
             results = [to_result(item) for item in merged[:limit]]
+        if unread and self._graph.available:  # A closed store has its own line already.
+            warnings.append(_leg_failure.revisions_unread(len(unread)))
         return QueryOutcome(results=results, warnings=warnings)
+
+    @observed("query.links")
+    def _result_links(
+        self, shown: list[dict[str, Any]], pack_ids: list[str], spaces: list[str] | None, warnings: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """The graph context of each result that has a stored edge to another result (#1151).
+
+        The graph leg drops a neighbour that another leg already found, and its edge too.
+        This runs after the rank is final, because the reranker reads ``graph_context``.
+        A folded result is a result here. A result without a context gets one edge: an edge
+        that no result shows yet comes first, then the heavier relation, then the edge to the
+        higher result. A context of the graph leg keeps its values. In both, ``more_edges``
+        counts the other edges of the node to results of this query.
+        """
+        items = [each for item in shown for each in (item, *(item.get(_FOLDED_MEMBERS) or []))]
+        ranks: dict[str, int] = {}
+        for item in items:
+            node_id = item.get("node_id")
+            if isinstance(node_id, str) and node_id and not is_revision(node_id):
+                ranks.setdefault(node_id, len(ranks))
+        if len(ranks) < 2 or not self._graph.available:
+            return {}
+        try:
+            edges = self._graph.edges_among_scoped(list(ranks), pack_ids, spaces)
+        except Exception as exc:
+            logger.warning("Reading the edges between the results failed: %s", type(exc).__name__)
+            warnings.append(_leg_failure.LINKS_FAILED)
+            return {}
+        by_node: dict[str, list[tuple[tuple[str, str, str], str, str]]] = {}
+        for edge in edges:
+            key = (edge["from_id"], edge["relation"], edge["to_id"])
+            by_node.setdefault(key[0], []).append((key, key[2], edge["from_type"]))
+            by_node.setdefault(key[2], []).append((key, key[0], edge["to_type"]))
+        given = {
+            (ends.get("from_id"), context.get("relation_type"), ends.get("to_id"))
+            for item in items if (context := item.get("graph_context")) and (ends := context.get("edge_endpoints"))
+        }
+        links: dict[str, dict[str, Any]] = {}
+        for item in items:
+            node_id = item.get("node_id")
+            own = by_node.get(node_id)
+            if not own:
+                continue
+            context = item.get("graph_context")
+            if context:
+                ends = context.get("edge_endpoints") or {}
+                key = (ends.get("from_id"), context.get("relation_type"), ends.get("to_id"))
+            else:
+                key, other, node_type = min(own, key=lambda entry: (
+                    entry[0] in given, -_EDGE_WEIGHTS.get(entry[0][1].upper(), _DEFAULT_EDGE_SCORE),
+                    ranks[entry[1]], entry[0],
+                ))
+                given.add(key)
+                context = {
+                    "anchor_id": other,
+                    "labels": [node_type],
+                    "relation_type": key[1],
+                    "relationship_types": [key[1]],
+                    "depth": 1,
+                    "edge_endpoints": {"from_id": key[0], "to_id": key[2]},
+                }
+            more = sum(entry[0] != key for entry in own)
+            links[node_id] = {**context, "more_edges": more} if more else context
+        return links
+
+    def _tag_sessions(self, items: list[dict[str, Any]]) -> None:
+        """Mark the results that hold versions of one session's text (#1152).
+
+        ``pack_ingest`` stores a later text of ``<id>`` under an id of ``derive_text_id``
+        and writes ``<id>`` to its ``source_id``. The id form finds the candidates. The node
+        in the pack of the result proves them, because a caller can choose such an id for
+        another node. A node that is not a proven version stands for its own id.
+        """
+        named = [
+            (item, node_id, pack_id, text_id_source(node_id)) for item in items
+            if isinstance(node_id := item.get("node_id"), str) and (pack_id := scope_pack_id(item))
+        ]
+        claims = Counter((pack_id, key) for _, node_id, pack_id, source in named for key in (node_id, source) if key)
+
+        def evidence_type(node_id: str, pack_id: str) -> tuple[str | None, dict[str, Any]]:
+            node = self._read_node(node_id, [pack_id]) or {}
+            return node.get("node_type") if node.get("space") == "evidence" else None, node
+
+        versions: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        sources: dict[tuple[str, str], dict[str, Any]] = {}
+        for item, node_id, pack_id, source in named:
+            if source is not None and max(claims[pack_id, source], claims[pack_id, node_id]) > 1:
+                node_type, node = evidence_type(node_id, pack_id)
+                if node_type == "TextUnit" and node.get("source_id") == source:
+                    versions.setdefault((pack_id, source), []).append(item)
+                    continue
+            sources[pack_id, node_id] = item
+        for key, group in versions.items():
+            if key in sources and evidence_type(key[1], key[0])[0] in DERIVABLE_SOURCE_TYPES:
+                group.append(sources[key])
+            if len(group) > 1:
+                for item in group:
+                    item[_FOLD_SESSION] = key
+
+    def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
+        """The stored properties of a node in ``pack_ids``, or None when no node can be read (#1068)."""
+        if not self._graph.available:
+            return None
+        try:
+            props = self._graph.get_node_by_id_scoped(node_id, pack_ids)
+        except Exception as exc:
+            logger.debug("Node read for a result text failed: %s", type(exc).__name__)
+            return None
+        return props if isinstance(props, dict) and not props.get("property_decode_error") else None
 
     def _bm25_probe_fingerprint(self) -> tuple[int, str] | None:
         """Return a native fingerprint or a legacy capped-input marker."""
@@ -1650,7 +1959,7 @@ class HybridQuery:
             return hits, self._coverage_warnings(state, pack_ids) + degraded
         except Exception as exc:
             logger.warning("BM25 search error: %s", exc)
-            return [], degraded
+            return [], [_leg_failure.BM25_FAILED]
 
     def _bm25_search_per_pack(
         self,
@@ -1694,7 +2003,9 @@ class HybridQuery:
         """``_bm25_search_per_pack`` plus the coverage warnings of that probe.
 
         #541 design 4.5: the auto-pack probe forwards these warnings to the
-        pack selection, so a probe on a partial index stays visible.
+        pack selection, so a probe on a partial index stays visible. #1128: ``None``
+        with ``BM25_FAILED`` means that the search failed. ``None`` alone means that
+        this store has no such search.
         """
         if self.__dict__.get("_bm25_search") is not None:
             return None, []
@@ -1727,7 +2038,7 @@ class HybridQuery:
             return out, self._coverage_warnings(state, pack_ids) + degraded
         except Exception as exc:
             logger.warning("BM25 per-pack search error: %s", exc)
-            return None, degraded
+            return None, [_leg_failure.BM25_FAILED, *degraded]
 
     @observed("query.bm25")
     def _bm25_search_with_warnings(
@@ -1769,8 +2080,8 @@ class HybridQuery:
         include_unpackaged: bool = False,
         version: Any = None,
     ) -> list[dict[str, Any]]:
-        """Return BM25 hits with the existing private hit-list contract."""
-        hits, _warnings = self._bm25_search_state(
+        """Return BM25 hits only. A search that failed raises ``LegFailedError`` (#1128)."""
+        hits, warnings = self._bm25_search_state(
             question,
             spaces,
             limit,
@@ -1778,6 +2089,8 @@ class HybridQuery:
             include_unpackaged=include_unpackaged,
             version=version,
         )
+        if line := _leg_failure.bm25_failure(warnings):
+            raise LegFailedError(line)
         return hits
 
     @observed("query.fts")
@@ -1794,7 +2107,7 @@ class HybridQuery:
         """FTS5 키워드 검색 레그(본문 다중어/약어/표준번호 정확매칭).
 
         백엔드-중립: doc store가 ``supports_keyword`` capability를 노출할 때만 사용.
-        미지원·예외 시 빈 리스트로 graceful fallback(기존 하이브리드 무손상).
+        미지원이면 빈 리스트다. 저장소를 쓸 수 없거나 조회가 실패하면 ``LegFailedError``다(#1128).
 
         issue #52: ``spaces`` was accepted here but never forwarded to
         ``keyword_search`` — this leg silently ignored the caller's space
@@ -1802,9 +2115,12 @@ class HybridQuery:
         its own SQL WHERE clause (see ``LocalSQLDocStore.keyword_search``).
         """
         ds = self._doc_store
-        if ds is None or not getattr(ds, "supports_keyword", False):
+        if ds is None or not pack_ids:
             return []
-        if not pack_ids:
+        # A store that did not open also says that it has no keyword search.
+        if getattr(ds, "available", True) is False:
+            raise LegFailedError(_leg_failure.FTS_FAILED)
+        if not getattr(ds, "supports_keyword", False):
             return []
         try:
             hits = ds.keyword_search(
@@ -1815,12 +2131,12 @@ class HybridQuery:
                 spaces=spaces,
                 **({"version": version} if version is not None else {}),
             )
-        except VersionEpochMismatchError:
+            key = _merge_keys(version, hits)
+        except _ENDS_THE_QUERY:
             raise
         except Exception as exc:
             logger.warning("FTS keyword search error: %s", exc)
-            return []
-        key = _merge_keys(version, hits)
+            raise LegFailedError(_leg_failure.FTS_FAILED) from None
         out: list[dict[str, Any]] = []
         for h in hits:
             out.append({
@@ -1847,9 +2163,9 @@ class HybridQuery:
 
         Returns ``{pack_id: hits}`` shaped like ``_fts_search`` hits (packs
         without a hit are absent), or ``None`` when the caller must loop over
-        ``_fts_search`` instead: the doc store has no
-        ``keyword_search_per_pack`` or the call raised. ``None`` keeps the
-        per-pack loop's own error handling (one bad pack probe becomes ``[]``).
+        ``_fts_search`` instead, because the doc store has no
+        ``keyword_search_per_pack``. A call that failed raises ``LegFailedError``
+        (#1128): the caller also loops, but the scores of the loop differ.
         """
         ds = self._doc_store
         per_pack = getattr(ds, "keyword_search_per_pack", None)
@@ -1862,14 +2178,14 @@ class HybridQuery:
                 question, pack_ids=pack_ids, per_pack_limit=limit, spaces=spaces,
                 **({"version": version} if version is not None else {}),
             )
-        except VersionEpochMismatchError:
+            if not isinstance(raw, dict):
+                return None
+            key = _merge_keys(version, [h for hits in raw.values() for h in hits])
+        except _ENDS_THE_QUERY:
             raise
         except Exception as exc:
             logger.warning("FTS per-pack keyword search error: %s", exc)
-            return None
-        if not isinstance(raw, dict):
-            return None
-        key = _merge_keys(version, [h for hits in raw.values() for h in hits])
+            raise LegFailedError(_leg_failure.FTS_FAILED) from None
         return {
             pid: [
                 {
@@ -1884,62 +2200,6 @@ class HybridQuery:
             ]
             for pid, hits in raw.items()
         }
-
-    @observed("policy")
-    def _policy_filter(
-        self,
-        results: list[dict[str, Any]],
-        subject_id: str,
-    ) -> list[dict[str, Any]]:
-        """
-        Remove results the subject cannot view.
-
-        Uses ReBAC 'view' permission check. A result with no node ID is not
-        policy-checked and always passes through (pre-existing, out of
-        scope for #288 -- see test_item_without_node_id_passes_through).
-        For a result with a node ID, a denial drops it, and so does a
-        policy evaluation that raises: only an explicit grant
-        (``decision.granted is True``) passes it through.
-
-        Failure contract (#288): policy evaluation -- the rebac.check()
-        call and reading its decision -- is a fail-closed boundary here,
-        matching ReBACEngine.check's own contract (#78). If it raises, the
-        result is dropped like an explicit deny. The WARNING names the
-        exception type and the subject/permission/resource identifiers
-        only; the full traceback is logged at DEBUG, because the exception
-        text can carry a DSN or a server message.
-        """
-        filtered = []
-        for item in results:
-            nid = item.get("node_id")
-            if not nid:
-                filtered.append(item)
-                continue
-            try:
-                decision = self._rebac.check(
-                    subject_id=subject_id,
-                    permission="view",
-                    resource_id=nid,
-                )
-                granted = decision.granted is True
-            except Exception as exc:
-                logger.warning(
-                    "Policy filter: policy evaluation failed with %s for "
-                    "subject=%s permission=view resource=%s; default deny "
-                    "applied (fail-closed).",
-                    type(exc).__name__, subject_id, nid,
-                )
-                logger.debug(
-                    "Policy filter policy evaluation traceback", exc_info=exc
-                )
-                continue
-            if granted:
-                filtered.append(item)
-            else:
-                logger.debug(
-                    "Policy filter: %s denied view on %s", subject_id, nid
-                )
-        return filtered
 
     @observed("query.vector")
     def _vector_search(
@@ -1963,11 +2223,11 @@ class HybridQuery:
         저장소 인자로 넘긴다. 재시도 조회도 같은 좌표의 판정을 받는다. 재시도의 메타데이터
         ``space`` 사후 필터는 개정본이 아닌 행에만 건다(6.1절).
         """
-        if not self._vector.available:
-            logger.debug("Vector store unavailable, skipping vector search.")
-            return []
         if not pack_ids:
             return []
+        if not self._vector.available:
+            logger.debug("Vector store unavailable, skipping vector search.")
+            raise LegFailedError(_leg_failure.VECTOR_FAILED)
 
         def store_kw() -> dict[str, Any]:
             if version is None:
@@ -1985,6 +2245,7 @@ class HybridQuery:
                 effective_pack_filter = None
 
             fallback_spaces: set[str] | None = None
+            retried = False
             n_results = _vector_request_size(limit, overfetch=use_post_filter)
             try:
                 hits = self._vector.query(
@@ -1998,10 +2259,6 @@ class HybridQuery:
             except Exception as exc:
                 # 제한 창 뒤의 사후 필터는 정답을 놓칠 수 있으므로 팩 조건은 유지한다.
                 logger.warning("Vector search failed (%s); using scoped fallback.", exc)
-                if warnings is not None:
-                    warnings.append(
-                        "vector: the initial search failed; fallback results may be incomplete"
-                    )
                 fallback_where = _build_where(pack_ids=pack_ids)
                 fallback_spaces = set(spaces) if spaces else None
                 hits = self._vector.query(
@@ -2012,6 +2269,7 @@ class HybridQuery:
                     where=fallback_where,
                     **store_kw(),
                 )
+                retried = True
                 effective_pack_filter = list(pack_ids) if pack_ids else None
 
             key = _merge_keys(version, [{"source_id": h.get("id")} for h in hits] if version is not None else [])
@@ -2047,8 +2305,10 @@ class HybridQuery:
                         source_id=hit.get("id"),
                     )
                 )
+            if retried and warnings is not None:
+                warnings.append(_leg_failure.VECTOR_FALLBACK)
             return results
-        except (MemoryError, RecursionError, VersionEpochMismatchError):
+        except _ENDS_THE_QUERY:
             # #147 §3.4(c): a scope-sized blow-up must not be absorbed as
             # "no results". The vector leg receives the caller's whole
             # readable scope now, so an oversized query fails loudly rather
@@ -2057,7 +2317,7 @@ class HybridQuery:
             raise
         except Exception as exc:
             logger.warning("Vector search error: %s", exc)
-            return []
+            raise LegFailedError(_leg_failure.VECTOR_FAILED) from None
 
     @observed("query.graph")
     def _graph_expand(
@@ -2072,6 +2332,7 @@ class HybridQuery:
         max_anchors: int | None = None,
         version: Any = None,
         arrivals: dict[str, list[dict[str, Any]]] | None = None,
+        warnings: list[str] | None = None,
     ) -> list[QueryResult]:
         """Expand graph neighbourhood from anchor node IDs.
 
@@ -2093,8 +2354,15 @@ class HybridQuery:
         ``find_neighbors`` (real ``space``/``space_id`` column or property
         on every backend, so no post-filter-after-LIMIT class of bug — see
         each store's ``find_neighbors`` docstring).
+
+        #1128: a failure adds one line to ``warnings``. The leg starts from the hits of the
+        other legs, so it never makes the query fail.
         """
+        if warnings is None:
+            warnings = []
         if not self._graph.available:
+            logger.warning("Graph store unavailable, skipping graph expansion.")
+            warnings.append(_leg_failure.GRAPH_UNAVAILABLE)
             return []
         # #147: an empty scope means nothing is readable, and find_neighbors
         # would have to be trusted to agree. Answer it here instead.
@@ -2108,10 +2376,13 @@ class HybridQuery:
         hop_decay = 0.85 ** (depth - 1)
 
         revision_anchors: list[str] = []
+        tried = failed = 0
+        errors: set[str] = set()
         for anchor_id in anchor_ids[:max_anchors]:
             if version is not None and is_revision(anchor_id):
                 revision_anchors.append(anchor_id)
                 continue
+            tried += 1
             try:
                 # pack_ids/include_unpackaged stay conditional (pre-existing
                 # pattern, out of #52's scope — see #54 for why conditional
@@ -2175,10 +2446,19 @@ class HybridQuery:
                             )
                         )
             except Exception as exc:
-                logger.debug("Graph expand error for anchor %s: %s", anchor_id, exc)
+                failed += 1
+                errors.add(type(exc).__name__)
 
         if revision_anchors:
-            found, table = version.expand(revision_anchors, packs=list(pack_ids), spaces=spaces, limit=limit)
+            tried += len(revision_anchors)
+            found, table = [], {}
+            try:
+                found, table = version.expand(revision_anchors, packs=list(pack_ids), spaces=spaces, limit=limit)
+            except _ENDS_THE_QUERY:
+                raise
+            except Exception as exc:  # One read for all the revisions, so they fail together.
+                failed += len(revision_anchors)
+                errors.add(type(exc).__name__)
             if arrivals is not None:
                 for node_id, rows in table.items():
                     arrivals.setdefault(node_id, []).extend(rows)
@@ -2211,6 +2491,9 @@ class HybridQuery:
                     )
                 )
 
+        if failed:
+            logger.warning("Graph expansion failed for %d of %d anchors: %s", failed, tried, sorted(errors))
+            warnings.append(_leg_failure.graph_failed(failed, tried))
         return expanded
 
     def ingest(

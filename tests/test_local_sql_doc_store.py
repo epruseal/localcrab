@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 
+from tests._document_indexes import drop_document_indexes
+
 
 @pytest.fixture
 def store(tmp_path):
@@ -417,6 +419,7 @@ class TestGetNodeDocsById:
     def test_malformed_json_preserved_as_raw_string_not_coerced(self, store):
         """같은 반례의 다른 모양: JSON 파싱 자체가 실패하는 값(닫히지 않은
         중괄호)도 {} 로 치환하지 않고 원본 문자열 그대로 돌려준다."""
+        drop_document_indexes(store._conn)
         store.upsert_node_doc("s1", "T", "n1", {"placeholder": True})
         store._exec_write(
             f"UPDATE {store._table('doc_nodes')} SET properties=:properties"
@@ -1269,6 +1272,7 @@ class TestCountMalformedProperties:
         }
 
     def test_counts_exactly_the_corrupted_rows_per_table(self, store):
+        drop_document_indexes(store._conn)
         store.upsert_node_doc("s1", "T", "good", {"pack_id": "p1"})
         store.upsert_node_doc("s1", "T", "bad1", {"pack_id": "p1"})
         store.upsert_node_doc("s1", "T", "bad2", {"pack_id": "p1"})

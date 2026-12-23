@@ -21,20 +21,30 @@ from typing import Any
 
 from opencrab.common.graph_identity import (
     EdgeIdentityConflict,
+    GraphPropertyValidationError,
     GraphReadCapabilityUnavailable,
     NodeIdentityConflict,
 )
 from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.common.text import slugify
+from opencrab.grammar.validator import GrammarValidationError
 from opencrab.observability.error_origin import receipt_text, type_or_action
-from opencrab.pack.fork_remap import derive_text_id
+from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, TEXT_DIGEST_CHARS, derive_text_id
+from opencrab.pack.request_items import item_problem, request_problems, text_problem
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
     REJECT_DERIVED_CONFLICT,
+    REJECT_EDGE_CONFLICT,
     REJECT_FOREIGN_PACK,
     REJECT_GRAMMAR,
+    REJECT_ITEM,
     REJECT_NODE_CONFLICT,
     REJECT_RESERVED_ID,
+    REJECT_SOURCE_INPUT,
+    EdgeSpaceMismatchError,
+    IdentityUnverifiableError,
+    IdentityWriteRejectedError,
+    RelationLimitError,
     derived_conflict_message,
     edge_identity_conflict,
     identity_reject_message,
@@ -132,7 +142,8 @@ def _nine_space_hint() -> str:
             desc = spec.get("description", "")
             lines.append(f"  {space_id:<10} — {desc}: {types}")
         lines.append(
-            "For valid edge relations between spaces, call ontology_manifest."
+            "For the node types of installed schema packs and for valid edge relations between spaces, "
+            "call ontology_manifest."
         )
         return "\n".join(lines)
     except Exception:
@@ -217,12 +228,6 @@ def _edge_probe_conflict(ctx: dict[str, Any], from_type: str, from_id: str, rela
 _identity_reject_message = identity_reject_message
 
 
-# #470, #488: node types at ``source_id`` that may have text stored next to them
-# under a derived id. A LogEntry is the Codex session record. A TextUnit is an
-# earlier text of the same source, for example the first text of a Claude session.
-_DERIVABLE_SOURCE_TYPES = ("LogEntry", "TextUnit")
-
-
 def _derivable_source(ctx: dict[str, Any], node_id: str, pack_id: str) -> bool | None:
     """Is ``node_id`` a readable same-pack evidence LogEntry or TextUnit? (#470, #480, #488)
 
@@ -230,7 +235,7 @@ def _derivable_source(ctx: dict[str, Any], node_id: str, pack_id: str) -> bool |
     other conflict stays a rejection.
 
     ``True``: exactly one readable row, a same-pack evidence node of a type in
-    ``_DERIVABLE_SOURCE_TYPES``.
+    ``DERIVABLE_SOURCE_TYPES``.
     ``False``: the answer is final. The call has no pack id, or exactly one
     readable row is another type, space or pack.
     ``None``: cannot tell. The read method is missing or raised, the result is
@@ -252,15 +257,29 @@ def _derivable_source(ctx: dict[str, Any], node_id: str, pack_id: str) -> bool |
     if row.get("property_decode_error"):
         return None
     return (
-        row.get("node_type") in _DERIVABLE_SOURCE_TYPES
+        row.get("node_type") in DERIVABLE_SOURCE_TYPES
         and row.get("space") == "evidence"
         and row.get("pack_id") == pack_id
     )
 
 
+def _other_node_holds(ctx: dict[str, Any], source_id: str) -> bool:
+    """Does a node of another type have the id of a source (#1166)?
+
+    ``write_source`` replaces a TextUnit of the source, so a conflict on a TextUnit is a
+    race and a resend can succeed. It never replaces a node of another type. A read
+    that cannot tell gives False.
+    """
+    try:
+        rows = ctx["graph"].get_nodes_by_id(source_id)
+    except Exception:  # noqa: BLE001 -- cannot tell
+        return False
+    return isinstance(rows, list) and len(rows) == 1 and rows[0].get("node_type") not in (None, "TextUnit")
+
+
 def _derived_text_ids(source_id: str, text: str) -> tuple[str | None, str | None]:
     """The two derived ids for a text whose source id is taken, in the order of use (#470, #483)."""
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:TEXT_DIGEST_CHARS]
     return derive_text_id(source_id), derive_text_id(source_id, digest)
 
 
@@ -270,6 +289,64 @@ def _text_node_props(pack_id: str, text: str, meta: dict[str, Any]) -> dict[str,
         "pack_id": pack_id, "text": text,
         **{key: meta[key] for key in ("title", "source") if meta.get(key)},
     }
+
+
+class _TextUnreadableError(RuntimeError):
+    """A node that can hold the text of the request could not be read (#1152)."""
+
+
+def _same_text_node(
+    ctx: dict[str, Any], pack_id: str, source_id: str, node_props: dict[str, Any],
+) -> tuple[str, dict[str, Any]] | None:
+    """The stored TextUnit of this source that already has the request's text (#1152).
+
+    Return its id and its stored properties. The caller writes these properties again, so
+    the graph accepts the node and the other stores get what an earlier write missed. A
+    node with the request's title comes first. ``None``: no such node.
+    Raise ``_TextUnreadableError`` when a node could not be read and no other one has the text.
+    """
+    found: tuple[str, dict[str, Any]] | None = None
+    unread = False
+    for slot in (source_id, *_derived_text_ids(source_id, node_props["text"])):
+        if slot is None:
+            continue
+        try:
+            rows = ctx["graph"].get_nodes_by_id(slot)
+        except Exception:  # noqa: BLE001 -- cannot tell
+            unread = True
+            continue
+        if not isinstance(rows, list) or len(rows) > 1 or any(row.get("property_decode_error") for row in rows):
+            unread = True
+            continue
+        if not rows:
+            continue
+        kept = dict(rows[0])
+        place = (kept.pop("space", None), kept.pop("node_type", None), kept.pop("pack_id", None))
+        kept.pop("owner_id", None)  # The write gate sets it again.
+        if (
+            place != ("evidence", "TextUnit", pack_id)
+            or kept.get("text") != node_props["text"]
+            or (slot != source_id and kept.get("source_id") != source_id)
+        ):
+            continue
+        if kept.get("title") == node_props.get("title"):
+            return slot, kept
+        found = found or (slot, kept)
+    if found is None and unread:
+        raise _TextUnreadableError(source_id)
+    return found
+
+
+class _PlannedRows:
+    """The graph as the text of a request sees it: the nodes of the request come first."""
+
+    def __init__(self, graph: Any) -> None:
+        self._graph = graph
+        self.rows: dict[str, dict[str, Any]] = {}
+
+    def get_nodes_by_id(self, node_id: str) -> list[dict[str, Any]]:
+        row = self.rows.get(node_id)
+        return self._graph.get_nodes_by_id(node_id) if row is None else [row]
 
 
 def _content_texts(
@@ -282,58 +359,75 @@ def _content_texts(
     다른 글을 임베딩할 수 있다.
     """
     from opencrab.common.graph_identity import NodeIdentityConflict
-    from opencrab.mcp.tools import _clean_meta, _clean_str
     from opencrab.pack.prepared_write import planned_node
 
     graph = ctx["graph"]
-    planned: dict[str, tuple[str | None, str, str]] = {}  # id마다 먼저 쓸 노드의 지문, 공간, 형
+    planned: dict[str, str | None] = {}  # id마다 먼저 쓸 노드의 지문
+    seen = _PlannedRows(graph)
+    invalid: set[str | None] = set()
     for item in nodes or []:
+        if item_problem("node", item):
+            invalid.add(_item_id(item))
+            continue
         try:
-            node = {key: _clean_str(item.get(key, "")) for key in ("space", "node_type", "node_id")}
-            props = dict(_clean_meta(item.get("properties") or {}))
+            props = dict(item.get("properties") or {})
             apply_pack_tag(props, pack_id)
-            node["properties"] = props
-            made, digest = planned_node(graph, principal, pack_id, node)
-        except (ValueError, TypeError, AttributeError, NodeIdentityConflict):
+            node = {**item, "properties": props}
+            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"])
+        except (ValueError, TypeError, NodeIdentityConflict):
             continue
         if _node_probe_conflict(ctx, node["space"], node["node_type"], node["node_id"], pack_id):
             continue
-        first = planned.setdefault(node["node_id"], (digest, node["space"], node["node_type"]))
-        if made and first[0] == digest:  # 다르면 앞 노드가 먼저 쓰여 그래프가 이 노드를 거부한다.
+        if node["node_id"] not in planned:
+            planned[node["node_id"]] = digest
+            seen.rows[node["node_id"]] = {**props, "space": node["space"], "node_type": node["node_type"]}
+        if made and planned[node["node_id"]] == digest:  # 다르면 앞 노드가 먼저 쓰여 그래프가 이 노드를 거부한다.
             yield [made]
 
-    if not (text and source_id) or is_reserved_id(source_id):
+    if not (text and source_id) or is_reserved_id(source_id) or _text_errors(text, source_id, metadata):
         return
-    text = _clean_str(text)
+    if source_id in invalid - planned.keys():
+        return
     if not text_as_node:
         if not _source_probe_conflict(ctx, source_id, pack_id):
             yield [text]
         return
-    props = _text_node_props(pack_id, text, _clean_meta(metadata))
-    for slot in (source_id, *_derived_text_ids(source_id, text)):
-        if slot is None or _node_probe_conflict(ctx, "evidence", "TextUnit", slot, pack_id):
-            return
+    props = _text_node_props(pack_id, text, metadata)
+
+    def made_at(slot: str, slot_props: dict[str, Any]) -> str | None:
+        """이 자리에 쓸 때 임베딩할 글. ``None``이면 그래프가 신원 충돌로 거부한다."""
         node = {
             "space": "evidence", "node_type": "TextUnit", "node_id": slot,
-            "properties": props if slot == source_id else {**props, "source_id": source_id},
+            "properties": slot_props if slot == source_id else {**slot_props, "source_id": source_id},
         }
-        first = planned.get(slot)  # 같은 요청의 노드가 먼저 이 id를 쓴다.
         try:
-            made, digest = planned_node(graph, principal, pack_id, node)
-            taken = first is not None and first[0] != digest
+            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"])
         except NodeIdentityConflict:
-            taken = True
+            return None
+        return made if planned.get(slot, digest) == digest else None  # 같은 요청의 노드가 먼저 이 id를 쓴다.
+
+    slots: list[tuple[str | None, dict[str, Any]]] = [(source_id, props)]
+    for slot, slot_props in slots:
+        if slot is None or _node_probe_conflict(ctx, "evidence", "TextUnit", slot, pack_id):
+            return
+        try:
+            made = made_at(slot, slot_props)
         except ValueError:
             return
-        if not taken:
+        if made is not None:
             embeddings.expect("text", slot)
-            yield [made]
+            if made:
+                yield [made]
             return
-        if slot == source_id and not (
-            _derivable_source(ctx, slot, pack_id) if first is None
-            else first[1] == "evidence" and first[2] in _DERIVABLE_SOURCE_TYPES
-        ):
-            return
+        if len(slots) == 1:  # 원문 id가 충돌했다. 쓰기와 같은 함수로 다음 자리를 정한다.
+            view = {**ctx, "graph": seen}
+            if not _derivable_source(view, source_id, pack_id):
+                return
+            try:
+                stored = _same_text_node(view, pack_id, source_id, props)
+            except _TextUnreadableError:
+                return
+            slots += [stored] if stored is not None else [(key, props) for key in _derived_text_ids(source_id, text)]
 
 
 # The receipt keys that confirm a saved text. ``sql`` (the registry) holds ids only, but the
@@ -354,27 +448,24 @@ def _text_landed(stores: dict[str, Any]) -> bool:
 
 def _store_text_under_derived_id(
     ctx: dict[str, Any], pack_id: str, source_id: str, derived_id: str,
-    node_props: dict[str, Any], node_errors: list[str], stores: dict[str, Any],
+    node_props: dict[str, Any], node_errors: list[str], stores: dict[str, Any], final_rejections: list[str],
     *, defer_conflict: bool = False,
     create_load: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """Write ``node_props`` as a new evidence/TextUnit at ``derived_id`` (#470).
+    """Write ``node_props`` as an evidence/TextUnit at ``derived_id`` (#470).
 
     The write is the ordinary ``add_node`` path. Ownership, the graph
     create-or-verify rule and the doc and vector fan-out do not change. The node
     carries ``source_id`` (the id of the source LogEntry or TextUnit), a key that
-    a pack fork remaps.
+    a pack fork remaps. A node at ``source_id`` itself does not carry it (#1152).
 
     Return ``(outcome, receipt)``. The receipt is the result of ``add_node``, or an
-    empty dict when no call returned one. The outcome is one of five values.
+    empty dict when no call returned one. The outcome is one of four values.
     ``"stored"``: the receipt reports no store failures. Optional stores can
     still be unavailable.
     ``"failed"``: ``add_node`` reported a store failure. The graph write may have landed.
-    ``"rejected"``: an exception in this stage, or an identity check that could
-    not verify ownership, refused the item. A resend can succeed.
-    ``"conflict"``: a foreign pack owns the derived id, or the graph refused it
-    with an identity conflict (#480). Callers treat it as ``"rejected"`` and
-    count it as a final rejection.
+    ``"rejected"``: an identity check or an exception refused the item. When a
+    resend cannot succeed (#480), the code is added to ``final_rejections``.
     ``"occupied"``: only with ``defer_conflict`` true (#483). The ownership probe
     passed and the graph refused the id with an identity conflict. The function
     then reports nothing, so the caller can try the next slot.
@@ -383,7 +474,7 @@ def _store_text_under_derived_id(
     """
     from opencrab.ontology.builder import store_write_failures
 
-    props = {**node_props, "source_id": source_id}
+    props = node_props if derived_id == source_id else {**node_props, "source_id": source_id}
     embeddings.decide("text", derived_id)
     try:
         reason = _node_probe_conflict(ctx, "evidence", "TextUnit", derived_id, pack_id)
@@ -391,7 +482,9 @@ def _store_text_under_derived_id(
             msg = _identity_reject_message("node", source_id, reason)
             node_errors.append(msg)
             stores["evidence_node"] = msg
-            return ("rejected" if reason == CONFLICT_UNVERIFIABLE else "conflict"), {}
+            if reason != CONFLICT_UNVERIFIABLE:
+                final_rejections.append(REJECT_DERIVED_CONFLICT)
+            return "rejected", {}
         result = ctx["builder"].add_node(
             space="evidence", node_type="TextUnit", node_id=derived_id,
             properties=props, pack_id=pack_id,
@@ -403,10 +496,12 @@ def _store_text_under_derived_id(
         node_errors.append(derived_conflict_message(source_id, derived_id))
         stores["evidence_node"] = "rejected (derived id conflict)"
         logger.warning("_ingest_into_pack: derived id conflict for %s", source_id)
-        return "conflict", {}
+        final_rejections.append(REJECT_DERIVED_CONFLICT)
+        return "rejected", {}
     except ValueError as exc:
         node_errors.append(f"{source_id} (evidence/TextUnit): {client_error_text('_ingest_into_pack', exc)}")
         stores["evidence_node"] = f"error: {type_or_action(exc)}"
+        final_rejections.extend(_final_codes(exc))
         return "rejected", {}
     except Exception as exc:  # noqa: BLE001 -- per-item report, as the text branch does
         node_errors.append(
@@ -422,6 +517,37 @@ def _store_text_under_derived_id(
         return "failed", receipt
     stores["evidence_node"] = f"ok (derived id for {source_id})"
     return "stored", receipt
+
+
+def _final_codes(exc: Exception) -> list[str]:
+    """The reject code of an exception that the same input always meets, or none (#480, #1158, #1166).
+
+    An exception that is not in this list can come from the state of a store. A
+    resend can then succeed.
+    """
+    if isinstance(exc, IdentityUnverifiableError):
+        return []
+    for types, code in (
+        (IdentityWriteRejectedError, REJECT_FOREIGN_PACK),
+        ((GrammarValidationError, EdgeSpaceMismatchError, RelationLimitError), REJECT_GRAMMAR),
+        (GraphPropertyValidationError, REJECT_ITEM),
+        (EdgeIdentityConflict, REJECT_EDGE_CONFLICT),
+    ):
+        if isinstance(exc, types):
+            return [code]
+    return []
+
+
+def _item_id(item: Any) -> str | None:
+    """The id of a node item that the shape check refused, when it has a usable one."""
+    node_id = item.get("node_id") if isinstance(item, dict) else None
+    return node_id if isinstance(node_id, str) and node_id else None
+
+
+def _text_errors(text: Any, source_id: Any, metadata: dict[str, Any]) -> list[str]:
+    """Why the text of a request cannot be stored as sent (#1166). It reads no store."""
+    named = {**{key: value for key, value in metadata.items() if isinstance(value, str)}, "text": text, "source_id": source_id}
+    return [f"{name}: {problem}" for name, value in named.items() if (problem := text_problem(value))]
 
 
 def _refused(receipt: Any) -> str | None:
@@ -499,6 +625,15 @@ def _ingest_into_pack(
         A TextUnit with the same text and metadata does not conflict. The write
         is idempotent and ``evidence_node`` is ``source_id``.
 
+        A stored TextUnit of this source can have the same text and another
+        title, source or other properties (#1152). Then the function adds no node. It
+        writes that node again with its stored properties, which completes a
+        store that an earlier write missed. ``evidence_node`` is that node and
+        ``text_ingested`` is True. When the title or the source differs,
+        ``warnings`` says that the stored title and source did not change, and
+        ``added_nodes`` and the billing do not count the write. When a node that can hold the text
+        cannot be read, the function rejects the text and a resend can succeed.
+
         Slot 1 is ``derive_text_id(source_id)``. When that id is too long to
         build, the function rejects the item with ``node_identity_conflict``.
         Slot 1 can already hold another node or another text after the
@@ -536,6 +671,8 @@ def _ingest_into_pack(
         is ``"deferred (node with this id not written)"``. When another item
         with that id landed in the graph, the function stores the text as usual.
         A resend that writes the node stores the text by the rules above.
+        The text also waits when the shape check refused that node (#1166). That
+        refusal is final: the caller corrects the node and sends both again.
 
         A partial result carries ``retryable`` and, when it is False,
         ``reject_codes`` (#480). The table "pack_ingest partial 결과의 retryable
@@ -556,15 +693,23 @@ def _ingest_into_pack(
         GraphWriteUnavailable,
         NodeIdentityConflict,
     )
-    from opencrab.grammar.validator import GrammarValidationError, validate_edge, validate_node
-    from opencrab.mcp.tools import _clean_meta, _clean_str, _get_context
-    from opencrab.ontology.builder import store_write_failures, store_write_succeeded
+    from opencrab.grammar.causal import fold_warnings
+    from opencrab.grammar.validator import validate_edge, validate_node
+    from opencrab.mcp.tools import _get_context
+    from opencrab.ontology.builder import (
+        VECTOR_OF_SOURCE,
+        store_write_failures,
+        store_write_succeeded,
+    )
+    from opencrab.ontology.claim_status import ClaimStatusError
 
     ctx = _get_context()
     added_nodes = 0
     added_edges = 0
     node_errors: list[str] = []
     edge_errors: list[str] = []
+    warnings: list[str] = []
+    edge_warnings: list[tuple[str, str]] = []
     stores: dict[str, Any] = {}
     evidence_node: str | None = None
     # Billing-only signal (issue #66 codex review, findings [4]/[6]): kept
@@ -592,17 +737,23 @@ def _ingest_into_pack(
     # an id that a node of this request still needs.
     landed_ids: set[str] = set()
     unsettled_ids: set[str] = set()
+    # #1166: the reject code of a node item that is final and can name a node that does not exist.
+    refused_nodes: dict[str, str] = {}
 
-    for item in nodes or []:
-        item_node_id = ""
+    for index, item in enumerate(nodes or []):
+        problem = item_problem("node", item)
+        if problem:
+            node_errors.append(f"nodes[{index}]: {problem}")
+            final_rejections.append(REJECT_ITEM)
+            if node_id := _item_id(item):
+                refused_nodes[node_id] = REJECT_ITEM
+            continue
+        item_space, item_node_type, item_node_id = item["space"], item["node_type"], item["node_id"]
         try:
-            item_space = _clean_str(item.get("space", ""))
-            item_node_type = _clean_str(item.get("node_type", ""))
-            item_node_id = _clean_str(item.get("node_id", ""))
             # Grammar validation BEFORE the probes, not just inside
             # builder.add_node afterwards: no store sees a node_type that the
-            # whitelist did not accept. validate_node is a pure membership test against the 9-space
-            # manifest, so builder.add_node re-running it costs nothing.
+            # whitelist did not accept. validate_node reads no store, so
+            # builder.add_node re-running it is cheap.
             try:
                 validate_node(item_space, item_node_type).raise_if_invalid()
             except ValueError as exc:
@@ -615,6 +766,7 @@ def _ingest_into_pack(
                 # below that this fix targets.
                 node_errors.append(f"{item_node_id}: {exc}")
                 final_rejections.append(REJECT_GRAMMAR)
+                refused_nodes.setdefault(item_node_id, REJECT_GRAMMAR)
                 continue
             if is_reserved_id(item_node_id):
                 node_errors.append(_reserved_message("node", item_node_id))
@@ -632,7 +784,7 @@ def _ingest_into_pack(
                 else:
                     unsettled_ids.add(item_node_id)
                 continue
-            props = dict(_clean_meta(item.get("properties") or {}))
+            props = dict(item.get("properties") or {})
             _warn_dropped_alias(apply_pack_tag(props, pack_id), "node", item_node_id)
             node_result = ctx["builder"].add_node(
                 space=item_space,
@@ -650,9 +802,7 @@ def _ingest_into_pack(
             refused = refused or _refused(node_result)
             failures = store_write_failures(node_stores or {})
             if failures:
-                node_errors.append(
-                    f"{item.get('node_id', '?')}: " + "; ".join(failures)
-                )
+                node_errors.append(f"{item_node_id}: " + "; ".join(failures))
             else:
                 added_nodes += 1
             if store_write_succeeded(node_stores or {}, "graph"):
@@ -660,30 +810,39 @@ def _ingest_into_pack(
                 landed_ids.add(item_node_id)
             else:
                 unsettled_ids.add(item_node_id)
-        except NodeIdentityConflict:
+        except NodeIdentityConflict as exc:
             # #468: global node identity rejects an id that already names a
             # different node. This is an intended per-item rejection.
             # ontology_add_node and the legacy text branch report it the same
             # way. Log no traceback for it.
-            node_errors.append(node_conflict_message(item.get("node_id", "?")))
+            node_errors.append(node_conflict_message(item_node_id, exc))
             final_rejections.append(REJECT_NODE_CONFLICT)
-            logger.warning("_ingest_into_pack: node identity conflict for %s", item.get("node_id", "?"))
-        except GrammarValidationError as exc:
-            # #480: the builder's grammar verdict on the node (a property check) is
-            # final. The text stays the generic safe text.
-            node_errors.append(f"{item.get('node_id', '?')}: {safe_tool_error('_ingest_into_pack', exc)}")
+            logger.warning("_ingest_into_pack: node identity conflict for %s", item_node_id)
+        except ClaimStatusError as exc:
+            # #1090: the text is a fixed rule, and a resend gets the same answer.
+            node_errors.append(f"{item_node_id}: {exc}")
             final_rejections.append(REJECT_GRAMMAR)
+            refused_nodes.setdefault(item_node_id, REJECT_GRAMMAR)
         except Exception as exc:
-            node_errors.append(f"{item.get('node_id', '?')}: {safe_tool_error('_ingest_into_pack', exc)}")
-            unsettled_ids.add(item_node_id)
+            # #480: the builder's grammar verdict on the node (a property check) is
+            # final. Its text can quote a property value, so the generic safe text stays.
+            node_errors.append(f"{item_node_id}: {safe_tool_error('_ingest_into_pack', exc)}")
+            codes = _final_codes(exc)
+            final_rejections.extend(codes)
+            if codes:
+                refused_nodes.setdefault(item_node_id, codes[0])
+            else:
+                unsettled_ids.add(item_node_id)
 
-    for item in edges or []:
+    for index, item in enumerate(edges or []):
+        problem = item_problem("edge", item)
+        if problem:
+            edge_errors.append(f"edges[{index}]: {problem}")
+            final_rejections.append(REJECT_ITEM)
+            continue
+        item_from_space, item_from_id, item_relation = item["from_space"], item["from_id"], item["relation"]
+        item_to_space, item_to_id = item["to_space"], item["to_id"]
         try:
-            item_from_space = _clean_str(item.get("from_space", ""))
-            item_from_id = _clean_str(item.get("from_id", ""))
-            item_relation = _clean_str(item.get("relation", ""))
-            item_to_space = _clean_str(item.get("to_space", ""))
-            item_to_id = _clean_str(item.get("to_id", ""))
             # Same ordering rule as the node loop above: `relation` must clear
             # the whitelist before any store sees it.
             try:
@@ -727,7 +886,21 @@ def _ingest_into_pack(
             except GraphReadCapabilityUnavailable as exc:
                 edge_errors.append(f"{item_from_id}->{item_to_id}: {receipt_text(exc)}")
                 continue
-            if from_type is None or to_type is None:
+            missing = [
+                (space, node_id) for space, node_id, node_type in (
+                    (item_from_space, item_from_id, from_type), (item_to_space, item_to_id, to_type),
+                ) if node_type is None
+            ]
+            if missing and lookup is not None:
+                # #1166: the same words as the receipt of ``ontology_add_edge``.
+                edge_errors.append(
+                    f"{item_from_id}->{item_to_id}: no match (missing node: {', '.join(map('/'.join, missing))}); "
+                    "write the node first, then send the edge again"
+                )
+                # The same request writes this node, and it always refuses it.
+                final_rejections.extend([refused_nodes[key] for _, key in missing if key in refused_nodes][:1])
+                continue
+            if missing:
                 edge_errors.append(
                     _identity_reject_message(
                         "edge", f"{item_from_id}->{item_to_id}", "unverifiable"
@@ -747,7 +920,7 @@ def _ingest_into_pack(
                     final_rejections.append(REJECT_FOREIGN_PACK)
                 continue
 
-            props = dict(_clean_meta(item.get("properties") or {}))
+            props = dict(item.get("properties") or {})
             _warn_dropped_alias(apply_pack_tag(props, pack_id), "edge", item.get("id") or "?")
             edge_result = ctx["builder"].add_edge(
                 from_space=item_from_space,
@@ -766,33 +939,47 @@ def _ingest_into_pack(
             refused = refused or _refused(edge_result)
             failures = store_write_failures(edge_stores or {})
             if failures:
-                edge_errors.append(
-                    f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
-                    + "; ".join(failures)
-                )
+                edge_errors.append(f"{item_from_id}→{item_to_id}: " + "; ".join(failures))
             else:
                 added_edges += 1
+            if isinstance(edge_result, dict):
+                edge_warnings.extend(("", text) for text in edge_result.get("warnings", []))
             if store_write_succeeded(edge_stores or {}, "graph"):
                 billable_write = True
-        except EdgeIdentityConflict as exc:
-            # #993: the text names the edge of the request only.
-            edge_errors.append(
-                f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
-                f"{client_error_text('_ingest_into_pack', exc)}"
-            )
+        except (
+            EdgeIdentityConflict, IdentityWriteRejectedError, EdgeSpaceMismatchError, RelationLimitError,
+            GraphPropertyValidationError,
+        ) as exc:
+            # The text names the edge of the request (#993) and its endpoints, and never the other pack (#353).
+            # Both endpoints passed the owner check before it names their spaces and edges (#1103, #1093).
+            edge_errors.append(f"{item_from_id}→{item_to_id}: {client_error_text('_ingest_into_pack', exc)}")
+            final_rejections.extend(_final_codes(exc))
             logger.warning(
-                "_ingest_into_pack: edge identity conflict for %s -> %s",
-                item.get("from_id", "?"), item.get("to_id", "?"),
+                "_ingest_into_pack: edge refused for %s -> %s (%s)", item_from_id, item_to_id, type(exc).__name__,
             )
         except Exception as exc:
-            edge_errors.append(
-                f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
-                f"{safe_tool_error('_ingest_into_pack', exc)}"
-            )
+            edge_errors.append(f"{item_from_id}→{item_to_id}: {safe_tool_error('_ingest_into_pack', exc)}")
+            final_rejections.extend(_final_codes(exc))
 
     text_ingested = False
     text_rejected = False
-    if text and source_id and source_id in unsettled_ids - landed_ids:
+    text_errors = _text_errors(text, source_id, metadata or {}) if text and source_id else []
+    if text_errors:
+        # #1166: the text is stored as sent or not at all.
+        node_errors.append("; ".join(text_errors))
+        stores["evidence_node"] = "rejected (invalid text)"
+        text_rejected = True
+        final_rejections.append(REJECT_ITEM)
+    elif text and source_id and source_id not in landed_ids and refused_nodes.get(source_id) == REJECT_ITEM:
+        # #1166: as below, but the caller must correct the node first.
+        node_errors.append(
+            f"{source_id} (evidence/TextUnit): not written because the node with "
+            "this id in the same request is invalid; correct the node and send both again"
+        )
+        stores["evidence_node"] = "rejected (node with this id is invalid)"
+        text_rejected = True
+        final_rejections.append(REJECT_ITEM)
+    elif text and source_id and source_id in unsettled_ids - landed_ids:
         # #484: a node of this request with this id did not reach the graph,
         # and a resend can write it. Storing the text now would take the id and
         # make that resend a final identity conflict. The text waits for the
@@ -810,8 +997,7 @@ def _ingest_into_pack(
         text_rejected = True
         final_rejections.append(REJECT_RESERVED_ID)
     elif text and source_id:
-        text = _clean_str(text)
-        meta = _clean_meta(metadata or {})
+        meta = dict(metadata or {})
         _warn_dropped_alias(apply_pack_tag(meta, pack_id), "source", source_id)
         # issue #52 follow-up: the legacy branch below (text_as_node=False)
         # writes this same `meta` into both the vector store (hybrid.ingest)
@@ -868,6 +1054,11 @@ def _ingest_into_pack(
                     )
                     refused = refused or _refused(evidence_result)
                     text_ingested = _text_landed(evidence_stores or {})
+                    if (evidence_stores or {}).get("vector") == VECTOR_OF_SOURCE:
+                        warnings.append(
+                            f"{source_id}: a source with this id is already stored, so semantic search finds the "
+                            "text of that source. If your text is different, send it with another source_id"
+                        )
                     failures = store_write_failures(evidence_stores or {})
                     if failures:
                         node_errors.append(
@@ -880,18 +1071,22 @@ def _ingest_into_pack(
                         stores["evidence_node"] = "ok"
                     if store_write_succeeded(evidence_stores or {}, "graph"):
                         billable_write = True
-            except NodeIdentityConflict:
+            except NodeIdentityConflict as exc:
                 # #468: the id already names a different node. #470, #488: when that
                 # node is a same-pack LogEntry or TextUnit, this function writes the
                 # text to a new TextUnit under a derived id and leaves that node
                 # unchanged.
                 derivable = _derivable_source(ctx, source_id, pack_id)
+                try:
+                    stored = _same_text_node(ctx, pack_id, source_id, node_props) if derivable else None
+                except _TextUnreadableError:
+                    derivable, stored = None, None
                 derived_id, slot2_id = _derived_text_ids(source_id, text) if derivable else (None, None)
-                if derived_id is None:
+                if stored is None and derived_id is None:
                     # The marker is fixed. store_write_failures() does not read it
                     # as a failure because it has no "error:" or "no match" prefix.
                     # The caller's id spelling cannot change that.
-                    node_errors.append(node_conflict_message(source_id))
+                    node_errors.append(node_conflict_message(source_id, exc))
                     stores["evidence_node"] = "rejected (node identity conflict)"
                     logger.warning("_ingest_into_pack: node identity conflict for %s", source_id)
                     text_rejected = True
@@ -905,37 +1100,59 @@ def _ingest_into_pack(
                     # ``<id>#text-<digest of the text>``. Each text of a continued
                     # session gets its own TextUnit. A foreign pack at slot 1 stays
                     # a final refusal.
-                    outcome, receipt = _store_text_under_derived_id(
-                        ctx, pack_id, source_id, derived_id, node_props,
-                        node_errors, stores, defer_conflict=True, create_load=create_load,
+                    # #1152: when a node already has the text, that node is written
+                    # again as it is. No other slot is tried.
+                    slot, slot_props = stored or (derived_id, node_props)
+                    kept_as_is = stored is not None and any(
+                        slot_props.get(key) != node_props.get(key) for key in ("title", "source")
                     )
-                    if outcome == "occupied":
+                    outcome, receipt = _store_text_under_derived_id(
+                        ctx, pack_id, source_id, slot, slot_props,
+                        node_errors, stores, final_rejections, defer_conflict=True, create_load=create_load,
+                    )
+                    if outcome == "occupied" and stored is None:
                         if slot2_id is None:
-                            node_errors.append(derived_conflict_message(source_id, derived_id))
+                            node_errors.append(derived_conflict_message(source_id, slot))
                             stores["evidence_node"] = "rejected (derived id conflict)"
                             logger.warning(
                                 "_ingest_into_pack: derived id conflict for %s", source_id
                             )
-                            outcome = "conflict"
+                            final_rejections.append(REJECT_DERIVED_CONFLICT)
+                            outcome = "rejected"
                         else:
-                            derived_id = slot2_id
+                            slot = slot2_id
                             outcome, receipt = _store_text_under_derived_id(
-                                ctx, pack_id, source_id, derived_id, node_props,
-                                node_errors, stores, create_load=create_load,
+                                ctx, pack_id, source_id, slot, node_props,
+                                node_errors, stores, final_rejections, create_load=create_load,
                             )
-                    text_rejected = outcome in ("rejected", "conflict")
-                    if outcome == "conflict":
-                        final_rejections.append(REJECT_DERIVED_CONFLICT)
-                    if outcome == "stored":
-                        evidence_node = derived_id
+                    text_rejected = outcome == "rejected"
+                    if outcome in ("stored", "occupied"):
+                        evidence_node = slot
+                    if outcome == "stored" and not kept_as_is:
                         added_nodes += 1
+                    if outcome == "occupied":
+                        # The stored node has another owner id, for example.
+                        warnings.append(
+                            f"{source_id}: node '{slot}' already has this text, but it could not be written "
+                            "again, so the other stores were not checked"
+                        )
+                    if evidence_node is not None and (kept_as_is or outcome == "occupied"):
+                        stores["evidence_node"] = "ok (text already stored)"
+                    if evidence_node is not None and kept_as_is:
+                        warnings.append(
+                            f"{source_id}: node '{slot}' already has this text, so no node was added "
+                            "and its stored title and source did not change"
+                        )
                     derived_stores = receipt.get("stores") or {}
                     refused = refused or _refused(receipt)
-                    text_ingested = _text_landed(derived_stores)
-                    if store_write_succeeded(derived_stores, "graph"):
+                    text_ingested = outcome == "occupied" or _text_landed(derived_stores)
+                    if store_write_succeeded(derived_stores, "graph") and not kept_as_is:
                         billable_write = True
             except Exception as exc:
                 node_errors.append(f"{source_id} (evidence/TextUnit): {safe_tool_error('_ingest_into_pack', exc)}")
+                codes = _final_codes(exc)
+                final_rejections.extend(codes)
+                text_rejected = bool(codes)
                 # Same shape as builder.py's _safe_store_status(exc) -- the
                 # exception's type name only, never str(exc) -- kept inline
                 # here (not imported) since this is the only pack.py site
@@ -954,7 +1171,8 @@ def _ingest_into_pack(
                 if reason != CONFLICT_UNVERIFIABLE:
                     final_rejections.append(REJECT_FOREIGN_PACK)
             else:
-                from opencrab.pack.source_writer import write_source
+                from opencrab.auth import current_principal
+                from opencrab.pack.source_writer import validate_source_input, write_source
 
                 # #74: only these four become a response. NOT `except
                 # Exception` like the evidence branch above -- write_source now
@@ -967,7 +1185,14 @@ def _ingest_into_pack(
                 # The two graph types are defensive only: write_source turns
                 # them into a `stores["graph"]` failure itself, so in the normal
                 # flow they never arrive here.
+                invalid_input = True
                 try:
+                    # #662: write_source runs this check too. It reads no store, so a refusal
+                    # here is final. A ValueError after it can come from the stores.
+                    validate_source_input(
+                        meta, source_id=source_id, principal=current_principal(), pack_id=pack_id
+                    )
+                    invalid_input = False
                     write_result = write_source(
                         ctx["sql"], ctx["hybrid"], ctx["docs"], ctx["vector"],
                         graph=ctx["graph"],
@@ -981,6 +1206,13 @@ def _ingest_into_pack(
                     GraphWriteUnavailable,
                 ) as exc:
                     node_errors.append(f"{source_id} (evidence/TextUnit): {client_error_text('_ingest_into_pack', exc)}")
+                    if invalid_input:
+                        final_rejections.append(REJECT_SOURCE_INPUT)
+                    elif isinstance(exc, NodeIdentityConflict):
+                        if _other_node_holds(ctx, source_id):
+                            final_rejections.append(REJECT_NODE_CONFLICT)
+                    else:
+                        final_rejections.extend(_final_codes(exc))
                 else:
                     stores.update(write_result.get("stores", {}))
 
@@ -1089,6 +1321,7 @@ def _ingest_into_pack(
         "stores": stores,
         "text_ingested": text_ingested,
         "evidence_node": evidence_node,
+        **({"warnings": told} if (told := [text for _edge, text in fold_warnings(edge_warnings)] + warnings) else {}),
         **result_extra,
     }
 
@@ -1100,22 +1333,34 @@ _QUERY_DEFAULT_LIMIT = 10
     "content_pack_list",
     {
         "description": (
-            "List content packs loaded in the localcrab ontology graph. Returns pack_id, node count, "
-            "and display title for each pack, whether you own it (is_owner), and three UTC times: "
-            "created_at, ingested_at (last write that put content in) and updated_at (last change of any "
-            "kind). null means the time is not known. Without `query` this is the full list; with `query` the "
-            "packs are filtered and ranked by deterministic keyword relevance (pack_id, title, "
-            "description, source label, keywords/tags/category)."
+            "List content packs with pack_id, title, node count, is_owner and the UTC times of "
+            "creation, last ingest and last change. With query, rank them by keyword relevance. Use "
+            "it to find a pack_id. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "min_nodes": {"type": "integer", "description": "Only return packs with at least this many nodes, when node counts are known (default 0 -- see node_count_known in the response).", "default": 0},
+                "min_nodes": {"type": "integer", "description": (
+                    "Only return packs with at least this many nodes, when node counts are known "
+                    "(default 0)."
+                ), "default": 0},
                 "query": {"type": "string", "description": "Optional search text. When given, only packs scoring above zero are returned, ordered by relevance."},
                 "limit": {"type": "integer", "description": "Maximum packs to return. Defaults to 10 when `query` is given, unlimited otherwise."},
             },
             "required": [],
         },
+    },
+    details=(
+        "List content packs loaded in the localcrab ontology graph. Returns pack_id, node count, "
+        "and display title for each pack, whether you own it (is_owner), and three UTC times: "
+        "created_at, ingested_at (last write that put content in) and updated_at (last change of any "
+        "kind). null means the time is not known. Without `query` this is the full list; with `query` the "
+        "packs are filtered and ranked by deterministic keyword relevance (pack_id, title, "
+        "description, source label, keywords/tags/category). `total` is the number of returned "
+        "packs; `truncated` is true when more packs match."
+    ),
+    argument_details={
+        "min_nodes": "Only return packs with at least this many nodes, when node counts are known (default 0 -- see node_count_known in the response).",
     },
     order=9,
     access=AccessTier.READ,
@@ -1139,7 +1384,7 @@ def content_pack_list(
     legacy data before the backfill migration runs) is dropped rather than
     surfaced with no known owner.
 
-    graph.list_packs(0) is consulted only as an AUXILIARY node-count/title
+    graph.list_packs(0) is consulted only as an AUXILIARY node-count
     source, joined onto the registry rows by pack_id. When the graph store
     is unavailable, or the aggregation call itself raises, node counts are
     simply unknown for every pack in this response (never a partial mix,
@@ -1183,7 +1428,9 @@ def content_pack_list(
     reject packs that really exist.
     """
     from opencrab.auth import current_principal
+    from opencrab.config import get_settings
     from opencrab.mcp.tools import _clean_str, _get_context
+    from opencrab.ontology.pack_registry import candidate_titles, load_candidates
     from opencrab.pack.ownership import list_packs_for, origin_fields
 
     ctx = _get_context()
@@ -1209,6 +1456,13 @@ def content_pack_list(
             node_count_known = False
     min_nodes_applied = node_count_known
 
+    # Whitespace-only query == no query (an empty filter must not return an
+    # empty pack list). This is input normalisation, not term correction.
+    query = _clean_str(query).strip() if query else ""
+    # A query reads the texts of every pack once, for the titles and for the scores.
+    data_dir = get_settings().local_data_dir
+    candidates = load_candidates(registry_rows, data_dir, graph) if query else None
+    titles = candidate_titles(registry_rows, data_dir, graph, candidates)
     enriched = []
     for row in registry_rows:
         pid = row["pack_id"]
@@ -1219,22 +1473,13 @@ def content_pack_list(
                 continue
         else:
             node_count = None
-        # #146: registry title/description win (they're the authority for
-        # this pack's identity); the graph anchor node is only a fallback
-        # for a pack the registry has no title for yet. This is the DISPLAY
-        # title only. ``_rank_packs`` scores the texts of ``load_candidates``.
-        raw_title = str(row.get("title") or (agg.get("sample_title") if agg else "") or "")
-        display_title = raw_title.replace(" ontology pack", "").replace(" ontology Pack", "").strip()
         enriched.append({
             "pack_id": pid,
             "node_count": node_count,
-            "title": display_title or pid,
+            "title": titles[pid],
             **origin_fields(row, principal.user_id),
         })
 
-    # Whitespace-only query == no query (an empty filter must not return an
-    # empty pack list). This is input normalisation, not term correction.
-    query = _clean_str(query).strip() if query else ""
     if not query:
         if node_count_known:
             enriched.sort(key=lambda p: (-p["node_count"], p["pack_id"]))
@@ -1255,7 +1500,7 @@ def content_pack_list(
         return response
 
     scanned = len(enriched)
-    ranked = _rank_packs(query, enriched, registry_rows, graph)
+    ranked = _rank_packs(query, enriched, candidates or [])
     effective_limit = _QUERY_DEFAULT_LIMIT if limit is None else limit
     truncated = effective_limit >= 0 and len(ranked) > effective_limit
     if truncated:
@@ -1273,27 +1518,22 @@ def content_pack_list(
     return response
 
 
-def _rank_packs(
-    query: str, enriched: list[dict[str, Any]], registry_rows: list[dict[str, Any]], graph: Any
-) -> list[dict[str, Any]]:
+def _rank_packs(query: str, enriched: list[dict[str, Any]], candidates: list[Any]) -> list[dict[str, Any]]:
     """Score candidate packs against ``query``; deterministic ordering.
 
-    ``enriched`` is content_pack_list's per-pack display list. The scored
-    texts come from ``load_candidates``, the function auto_pack uses, so the
+    ``enriched`` is content_pack_list's per-pack display list. ``candidates``
+    come from ``load_candidates``, the function auto_pack uses, so the
     two paths give one pack the same score and order (#91).
     """
-    from opencrab.config import get_settings
-    from opencrab.ontology.pack_registry import load_candidates, score_packs
+    from opencrab.ontology.pack_registry import score_packs
 
     shown = {item["pack_id"]: item for item in enriched}
-    rows = [row for row in registry_rows if row["pack_id"] in shown]
     # (score desc, pack_id asc) -- same ordering whether node counts are
     # known or not (#146 C: node_count is no longer part of the tie-break,
     # since it can be null).
     return [
         {**shown[info.pack_id], "score": score, "matched": matched}
-        for info, score, matched in score_packs(
-            query, load_candidates(rows, get_settings().local_data_dir, graph))
+        for info, score, matched in score_packs(query, [info for info in candidates if info.pack_id in shown])
     ]
 
 
@@ -1726,6 +1966,12 @@ _PARTIAL_HINT = (
 )
 
 
+#: The fixed text of a ``pack_create`` with an item that can never be stored (#1166).
+_CREATE_REFUSED_ERROR = (
+    "no pack was created and nothing was written: correct the items in node_errors and edge_errors, "
+    "then send the whole request again"
+)
+
 #: The fixed text of a ``pack_create`` whose content was only partly stored (#928).
 _CREATE_PARTIAL_ERROR = (
     "the pack was created, but some of its content was not stored; see node_errors, edge_errors "
@@ -1865,10 +2111,10 @@ def _load_reserved_pack(
         ctx, slug, subject_id, title, description, tool_name=tool_name,
     )
     if error is not None:
-        # The caller must also see the items of its request that failed.
+        # The caller must also see the items of its request that failed, and the warnings of the stored edges.
         error.update({
             key: ingest_result[key]
-            for key in ("node_errors", "edge_errors") if ingest_result.get(key)
+            for key in ("node_errors", "edge_errors", "warnings") if ingest_result.get(key)
         })
         if anchor_failures:
             error["anchor_errors"] = anchor_failures
@@ -1947,7 +2193,8 @@ def _creation_plan(
     from opencrab.pack.prepared_write import WritePlan, anchor_texts, read_generation
 
     embeddings.expect("pack", pack_id)
-    anchor = anchor_texts(ctx["graph"], principal, pack_id, anchor_properties(pack_id, title, description))
+    anchor = anchor_texts(
+        ctx["graph"], principal, pack_id, anchor_properties(pack_id, title, description), docs=ctx["docs"])
     groups = chain(anchor, _content_texts(ctx, principal, pack_id, **content))
     if not resumed:
         return WritePlan(ctx["vector"], groups)
@@ -1971,7 +2218,7 @@ def _plan_create(
 
     principal = current_principal()
     slug, error = _requested_pack_id(title, pack_id)
-    if error is not None or not _object_items(nodes, edges):
+    if error is not None or request_problems(nodes, edges, text=text, title=title, description=description):
         return None
     ctx = get_context()
     if not getattr(ctx["graph"], "available", False):
@@ -1990,34 +2237,14 @@ def _plan_create(
     }, resumed=unfinished is not None)
 
 
-def _object_items(*groups: Any) -> bool:
-    """Is each given group a list of objects? None and an empty group count as absent."""
-    return all(
-        not items or (isinstance(items, list) and all(isinstance(item, dict) for item in items))
-        for items in groups
-    )
-
-
 @tool(
     "pack_create",
     {
         "description": (
-            "Create a new localcrab ontology pack and ingest content into it. "
-            "Caller supplies pre-extracted nodes/edges (same shape as ontology_add_node/ontology_add_edge); "
-            "the server does NOT call any LLM. pack_id is auto-slugged from title unless provided. "
-            "Optional `text` is embedded locally into the vector/doc store (no external API). "
-            "The pack becomes readable only after its content is loaded. "
-            "If the call ends without a response, it can still be running and no list shows its pack. Wait until "
-            "it cannot run any more, then call content_pack_list. If it does not list the pack, "
-            "send the same request again: the server continues your unfinished pack and returns resumed=true. "
-            "It continues a pack only when the title, description and pack_id are the same and the request "
-            "contains all items already stored. Otherwise it creates another pack. "
-            "A server on PostgreSQL never continues an unfinished pack. Its stored items keep their ids, so an "
-            "operator must remove it before you send the request again. "
-            "An operator can remove an unfinished pack with delete_pack. "
-            "If the response has an error and registry_status ready, the pack exists but some content was not "
-            "stored: send only the failed items to pack_ingest.\n\n"
-            + _NINE_SPACE_HINT
+            "Create a new pack from nodes, edges and text. If a call ends without a response, "
+            "read the details before you send it again: a retry can make a second pack, and on "
+            "PostgreSQL an operator must first remove the unfinished one. ontology_manifest has "
+            "the valid values. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -2029,8 +2256,8 @@ def _object_items(*groups: Any) -> bool:
                 "pack_id": {
                     "type": "string",
                     "description": (
-                        "Optional explicit pack_id slug. Auto-slugged from title if omitted. If the id is not "
-                        "free, the pack gets the id with a random suffix. The response has the id."
+                        "Optional pack_id. Made from title if omitted. Gets a random suffix if "
+                        "the id is not free."
                     ),
                 },
                 "description": {
@@ -2069,16 +2296,51 @@ def _object_items(*groups: Any) -> bool:
                 },
                 "text": {
                     "type": "string",
-                    "description": "Optional raw text. With text_as_node=true, write an evidence/TextUnit node. When source_id names a same-pack evidence LogEntry, or a same-pack evidence TextUnit with other content, use the derived id <source_id>#text before any fork suffix. If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then use <source_id>#text-<digest> instead, where the digest is the first 16 hex of the sha256 of the text. A node of another pack at <source_id>#text refuses the text. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response returns the id in evidence_node.",
+                    "description": (
+                        "Optional raw text. It is embedded and, by default, stored as an "
+                        "evidence/TextUnit node."
+                    ),
                 },
                 "text_as_node": {
                     "type": "boolean",
                     "default": True,
-                    "description": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. One exception: with false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
+                    "description": (
+                        "False adds a doc_sources row and embeds the raw text. It makes no node "
+                        "for a too long source id."
+                    ),
                 },
             },
             "required": ["title"],
         },
+    },
+    details=(
+        "Create a new localcrab ontology pack and ingest content into it. "
+        "Caller supplies pre-extracted nodes/edges (same shape as ontology_add_node/ontology_add_edge); "
+        "the server does NOT call any LLM. pack_id is auto-slugged from title unless provided. "
+        "Optional `text` is embedded locally into the vector/doc store (no external API). "
+        "The pack becomes readable only after its content is loaded. "
+        "If the call ends without a response, it can still be running and no list shows its pack. Wait until "
+        "it cannot run any more, then call content_pack_list. If it does not list the pack, "
+        "send the same request again: the server continues your unfinished pack and returns resumed=true. "
+        "It continues a pack only when the title, description and pack_id are the same and the request "
+        "contains all items already stored. Otherwise it creates another pack. "
+        "A server on PostgreSQL never continues an unfinished pack. Its stored items keep their ids, so an "
+        "operator must remove it before you send the request again. "
+        "An operator can remove an unfinished pack with delete_pack. "
+        "If the response has an error and registry_status ready, the pack exists but some content was not "
+        "stored: send only the failed items to pack_ingest. "
+        "An item with an unknown key, a missing key, an id that is not a string, or a value that is not JSON "
+        "stops the whole request before a pack exists: put attributes inside properties. node_errors and "
+        "edge_errors name each such item.\n\n"
+        + _NINE_SPACE_HINT
+    ),
+    argument_details={
+        "pack_id": (
+            "Optional explicit pack_id slug. Auto-slugged from title if omitted. If the id is not "
+            "free, the pack gets the id with a random suffix. The response has the id."
+        ),
+        "text": "Optional raw text. With text_as_node=true, write an evidence/TextUnit node. When source_id names a same-pack evidence LogEntry, or a same-pack evidence TextUnit with other content, use the derived id <source_id>#text before any fork suffix. If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then use <source_id>#text-<digest> instead, where the digest is the first 16 hex of the sha256 of the text. If one of these nodes already has the same text with another title, the server adds no node, keeps the stored title and says so in warnings. A node of another pack at <source_id>#text refuses the text. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response returns the id in evidence_node.",
+        "text_as_node": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. One exception: with false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
     },
     order=13,
     access=AccessTier.WRITE,
@@ -2150,10 +2412,11 @@ def pack_create(
     slug, error = _requested_pack_id(title, pack_id)
     if error is not None:
         return error
-    if not _object_items(nodes, edges):
-        # #939: such an item stops the content load, and the same request would
-        # stop at it again. Refuse it before the reservation.
-        return {"error": "nodes and edges must be arrays of objects"}
+    problems = request_problems(nodes, edges, text=text, title=title, description=description)
+    if problems:
+        # #939, #1166: an item with a wrong form is never stored. Refuse the request before the
+        # reservation, so that the caller corrects it and sends it again as a whole.
+        return {"error": _CREATE_REFUSED_ERROR, **problems}
 
     ctx = _get_context()
     graph = ctx["graph"]
@@ -2287,6 +2550,7 @@ def _plan_ingest(
     except PackNotFoundError:
         if (
             create_if_missing is not True or not isinstance(requested, str)
+            or _creation_problems(nodes, edges, text, title, source_id, create_title)
             or not _creatable(pack_id, nodes, edges, text)
         ):
             return None
@@ -2316,34 +2580,9 @@ def _plan_ingest(
     "pack_ingest",
     {
         "description": (
-            "Add content into a localcrab ontology pack that you own. "
-            "Caller supplies pre-extracted nodes/edges and/or raw text; the server does NOT call any LLM. "
-            "Without create_if_missing, the call fails if the pack does not exist. Use pack_create first. "
-            "With create_if_missing=true, one call creates a missing pack and ingests into it. "
-            "The server creates a pack only when create_if_missing is exactly the boolean true "
-            "and pack_id is a string. "
-            "It creates the pack only under the requested pack_id and never picks a different id. "
-            "A new pack is private. "
-            "If you already own a ready pack with that id, the server does not create a pack. "
-            "It ingests into the existing pack and returns created=false. "
-            "A call without content on that pack gets the usual 'no content provided' error. "
-            "If a creation of your pack with that id ended before it finished, send the same request again. "
-            "The server continues the pack when the request contains all items already stored. "
-            "It keeps the title of the pack and returns created=true and resumed=true. "
-            "A server on PostgreSQL never continues an unfinished pack: an operator must remove it with "
-            "delete_pack, and then you create the content again with pack_create. "
-            "In the other cases the server creates no pack, writes nothing, and gives the same response "
-            "as a call without the flag. These cases are a pack of another owner, "
-            "a pack of yours in registry status partial, an unfinished pack of yours that the server does "
-            "not continue, "
-            "an unfinished fork, "
-            "a pack of another owner under deletion, an id that leftover content still uses, "
-            "an invalid pack_id, and a missing pack with no valid content. "
-            "That response is the not-found error, except for a public ready pack of another owner, "
-            "which gets PACK_NOT_WRITABLE. "
-            "The tool lists a node or text whose id already names a different node in node_errors. "
-            "It does not write that item. It still processes the rest of the request.\n\n"
-            + _NINE_SPACE_HINT
+            "Add nodes, edges or text to a pack that you own. The call fails if the pack does "
+            "not exist, unless create_if_missing is true. ontology_manifest has the valid "
+            "space, node_type and relation values. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -2356,48 +2595,15 @@ def _plan_ingest(
                     "type": "boolean",
                     "default": False,
                     "description": (
-                        "Create the pack when it does not exist, then ingest in the same call. "
-                        "Only the boolean true enables this; any other value keeps the default behaviour. "
-                        "pack_id must be a string. The server uses exactly pack_id and never negotiates another id. "
-                        "A new pack is private, and the response has created=true. "
-                        "If you already own a ready pack with that id, the server ingests into it and returns "
-                        "created=false. The created key appears only when this flag is the boolean true and "
-                        "the call reaches the ingest. "
-                        "The server creates nothing and gives the same response as without the flag for: "
-                        "a pack of another owner, a pack of yours in registry status partial, an unfinished "
-                        "pack of yours with items that are not in the request or on PostgreSQL, an unfinished "
-                        "fork, a pack of another owner "
-                        "under deletion, an id that leftover content still uses, an invalid pack_id, "
-                        "and a missing pack with no valid content. "
-                        "A call without content on your ready pack gets the usual 'no content provided' error. "
-                        "Valid content is a string text, or nodes or edges as lists of objects, "
-                        "with at least one of them non-empty. "
-                        "That response is the not-found error, except PACK_NOT_WRITABLE for a public ready pack "
-                        "of another owner. "
-                        "Creation adds no billing event beyond the one for the ingest. "
-                        "If another request takes the pack_id first, the response is the not-found error. "
-                        "If the registry insert raises an error, the server reads the row again. "
-                        "When the row is the one this call wrote, the call continues and can succeed. "
-                        "Otherwise the response is 'pack registration failed'. "
-                        "If creation stops after the reservation, the error response names pack_id and "
-                        "registry_status. No read shows such a pack. In registry_status creating, the error tells "
-                        "if the same request continues it or an operator must remove it with delete_pack. "
-                        "In registry_status partial, an operator must remove it "
-                        "with delete_pack or promote it with 'packs repair-registry --promote'."
+                        "Only the boolean true creates a missing pack. It gets exactly pack_id "
+                        "and is private."
                     ),
                 },
                 "create_title": {
                     "type": "string",
                     "description": (
-                        "Title of a new pack. The server uses it only when create_if_missing is exactly "
-                        "the boolean true and the pack does not exist. Defaults to pack_id; a value that "
-                        "is not a string is ignored. "
-                        "The new pack gets exactly the requested pack_id, never another id, and is private. "
-                        "If you already own a ready pack with that id, the server does not create a pack, "
-                        "ingests into it, and does not change its title. "
-                        "For a pack of another owner, including one under deletion, the server creates nothing "
-                        "and gives the same response as a call without create_if_missing. "
-                        "The 'title' argument stays the document title."
+                        "Title of a pack that create_if_missing creates. Defaults to pack_id. An "
+                        "existing pack keeps its title."
                     ),
                 },
                 "nodes": {
@@ -2432,12 +2638,18 @@ def _plan_ingest(
                 },
                 "text": {
                     "type": "string",
-                    "description": "Optional raw text. Materialised as a 9-space evidence/TextUnit graph node by default (text_as_node=true). Use to append conversation content to a loaded pack. If source_id already names an evidence LogEntry of the same pack, or an evidence TextUnit of the same pack with other content, the TextUnit gets the derived id <source_id>#text (before any fork suffix). If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then the TextUnit gets <source_id>#text-<digest>, where the digest is the first 16 hex of the sha256 of the text. A node of another pack at <source_id>#text refuses the text. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response reports the id in evidence_node.",
+                    "description": (
+                        "Optional raw text. It is embedded and, by default, stored as an "
+                        "evidence/TextUnit node."
+                    ),
                 },
                 "text_as_node": {
                     "type": "boolean",
                     "default": True,
-                    "description": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. One exception: with false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
+                    "description": (
+                        "False adds a doc_sources row and embeds the raw text. It makes no node "
+                        "for a too long source id."
+                    ),
                 },
                 "title": {
                     "type": "string",
@@ -2450,6 +2662,84 @@ def _plan_ingest(
             },
             "required": ["pack_id"],
         },
+    },
+    details=(
+        "Add content into a localcrab ontology pack that you own. "
+        "Caller supplies pre-extracted nodes/edges and/or raw text; the server does NOT call any LLM. "
+        "Without create_if_missing, the call fails if the pack does not exist. Use pack_create first. "
+        "With create_if_missing=true, one call creates a missing pack and ingests into it. "
+        "The server creates a pack only when create_if_missing is exactly the boolean true "
+        "and pack_id is a string. "
+        "It creates the pack only under the requested pack_id and never picks a different id. "
+        "A new pack is private. "
+        "If you already own a ready pack with that id, the server does not create a pack. "
+        "It ingests into the existing pack and returns created=false. "
+        "A call without content on that pack gets the usual 'no content provided' error. "
+        "If a creation of your pack with that id ended before it finished, send the same request again. "
+        "The server continues the pack when the request contains all items already stored. "
+        "It keeps the title of the pack and returns created=true and resumed=true. "
+        "A server on PostgreSQL never continues an unfinished pack: an operator must remove it with "
+        "delete_pack, and then you create the content again with pack_create. "
+        "In the other cases the server creates no pack, writes nothing, and gives the same error "
+        "as a call without the flag. These cases are a pack of another owner, "
+        "a pack of yours in registry status partial, an unfinished pack of yours that the server does "
+        "not continue, "
+        "an unfinished fork, "
+        "a pack of another owner under deletion, an id that leftover content still uses, "
+        "an invalid pack_id, and a missing pack with no valid content. "
+        "That response is the not-found error, except for a public ready pack of another owner, "
+        "which gets PACK_NOT_WRITABLE. "
+        "An item of nodes does not change a stored node. node_errors lists a node or text whose id already "
+        "names another node, and names the properties that differ when that node is in this pack. "
+        "The tool does not write that item. It still processes the rest of the request. "
+        "An item with an unknown key, a missing key, an id that is not a string, or a value that is not JSON "
+        "is also refused: put attributes inside properties. When the pack must be created, one such "
+        "item stops the whole request, and the response names it in node_errors or edge_errors.\n\n"
+        + _NINE_SPACE_HINT
+    ),
+    argument_details={
+        "create_if_missing": (
+            "Create the pack when it does not exist, then ingest in the same call. "
+            "Only the boolean true enables this. "
+            "pack_id must be a string. The server uses exactly pack_id and never negotiates another id. "
+            "A new pack is private, and the response has created=true. "
+            "If you already own a ready pack with that id, the server ingests into it and returns "
+            "created=false. The created key appears only when this flag is the boolean true and "
+            "the call reaches the ingest. "
+            "The server creates nothing and gives the error of a call without the flag for: "
+            "a pack of another owner, a pack of yours in registry status partial, an unfinished "
+            "pack of yours with items that are not in the request or on PostgreSQL, an unfinished "
+            "fork, a pack of another owner "
+            "under deletion, an id that leftover content still uses, an invalid pack_id, "
+            "and a missing pack with no valid content. "
+            "A call without content on your ready pack gets the usual 'no content provided' error. "
+            "Valid content is a string text, or nodes or edges as lists of objects, "
+            "with at least one of them non-empty. "
+            "That response is the not-found error, except PACK_NOT_WRITABLE for a public ready pack "
+            "of another owner. "
+            "Creation adds no billing event beyond the one for the ingest. "
+            "If another request takes the pack_id first, the response is the not-found error. "
+            "If the registry insert raises an error, the server reads the row again. "
+            "When the row is the one this call wrote, the call continues and can succeed. "
+            "Otherwise the response is 'pack registration failed'. "
+            "If creation stops after the reservation, the error response names pack_id and "
+            "registry_status. No read shows such a pack. In registry_status creating, the error tells "
+            "if the same request continues it or an operator must remove it with delete_pack. "
+            "In registry_status partial, an operator must remove it "
+            "with delete_pack or promote it with 'packs repair-registry --promote'."
+        ),
+        "create_title": (
+            "Title of a new pack. The server uses it only when create_if_missing is exactly "
+            "the boolean true and the pack does not exist. Defaults to pack_id. "
+            "The new pack gets exactly the requested pack_id, never another id, and is private. "
+            "If you already own a ready pack with that id, the server does not create a pack, "
+            "ingests into it, and does not change its title. "
+            "For a pack of another owner, including one under deletion, the server creates nothing "
+            "and gives the same response as a call without create_if_missing. "
+            "The 'title' argument stays the document title."
+        ),
+        "text": "Optional raw text. Materialised as a 9-space evidence/TextUnit graph node by default (text_as_node=true). Use to append conversation content to a loaded pack. If source_id already names an evidence LogEntry of the same pack, or an evidence TextUnit of the same pack with other content, the TextUnit gets the derived id <source_id>#text (before any fork suffix). If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then the TextUnit gets <source_id>#text-<digest>, where the digest is the first 16 hex of the sha256 of the text. If one of these nodes already has the same text with another title, the server adds no node, keeps the stored title and says so in warnings. A node of another pack at <source_id>#text refuses the text. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response reports the id in evidence_node.",
+        "text_as_node": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. One exception: with false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
     },
     order=14,
     access=AccessTier.WRITE,
@@ -2641,34 +2931,23 @@ def _pack_ingest_content(
     )
 
 
-def _creatable_content(nodes: Any, edges: Any, text: Any) -> bool:
-    """Is this content enough to create a pack for (#584)?
+def _creatable(pack_id: str, *content: Any) -> bool:
+    """Does the request name a valid pack id and give any content (#584)?
 
-    Two separate checks. Form: each given argument (not None) has its
-    schema shape -- ``text`` is a str, ``nodes`` and ``edges`` are lists of
-    dicts (an empty list included). Presence: at least one of them is
-    non-empty. A value that fails the form check would reach the ingest
-    converted (``text=41`` stored as "41") after the pack already exists.
-
-    The existing-pack path keeps its own looser check and its per-item
-    error reports. JSON null counts as an omitted argument, as it does there.
+    ``request_problems`` checks the form of the content.
     """
-    if text is not None and not isinstance(text, str):
-        return False
-    for items in (nodes, edges):
-        if items is not None and not (
-            isinstance(items, list) and all(isinstance(item, dict) for item in items)
-        ):
-            return False
-    return bool(text or nodes or edges)
-
-
-def _creatable(pack_id: str, nodes: Any, edges: Any, text: Any) -> bool:
-    """Can ``create_if_missing`` make this pack, as far as the request itself tells?"""
     from opencrab.pack.ownership import PACK_ID_BUDGET, validate_pack_id_format
 
-    return _creatable_content(nodes, edges, text) and (
-        validate_pack_id_format(pack_id, max_len=PACK_ID_BUDGET) is None
+    return any(content) and validate_pack_id_format(pack_id, max_len=PACK_ID_BUDGET) is None
+
+
+def _creation_problems(
+    nodes: Any, edges: Any, text: Any, title: Any, source_id: Any, create_title: Any,
+) -> dict[str, list[str]]:
+    """The wrong items and texts of a request that must create its pack. A title that is no string is ignored."""
+    return request_problems(
+        nodes, edges, text=text, title=title, source_id=source_id,
+        create_title=create_title if isinstance(create_title, str) else None,
     )
 
 
@@ -2686,9 +2965,7 @@ def _missing_pack_names(
 
 def _ingest_metadata(title: str | None) -> dict[str, Any]:
     """The metadata that ``pack_ingest`` records with its text."""
-    from opencrab.mcp.tools import _clean_str
-
-    return {"title": _clean_str(title or ""), "source": "pack_ingest"}
+    return {"title": title or "", "source": "pack_ingest"}
 
 
 def _create_and_ingest(
@@ -2717,7 +2994,9 @@ def _create_and_ingest(
     The function returns ``not_found`` unchanged, and writes nothing, in these
     cases:
 
-    - the content fails ``_creatable_content``;
+    - the request gives no content;
+    - an item or a text of the request has a wrong form. The response then adds
+      ``node_errors`` and ``edge_errors`` (#1166). They come from the request only;
     - the id fails the ``pack_create`` explicit-id format check;
     - the registry has a row under the id, or the registry read fails. The one
       exception is, in SQLite, the caller's own ``creating`` row that no fork reserved and
@@ -2744,8 +3023,9 @@ def _create_and_ingest(
     """
     from opencrab.pack.ownership import reserve_exact_pack_id
 
-    if not _creatable(pack_id, nodes, edges, text):
-        return not_found
+    problems = _creation_problems(nodes, edges, text, title, source_id, create_title)
+    if problems or not _creatable(pack_id, nodes, edges, text):
+        return {**not_found, **problems}
 
     interrupted = _unfinished_creation(
         ctx, subject_id, pack_id, nodes=nodes, edges=edges, text=text, title=title, source_id=source_id,
@@ -2801,13 +3081,8 @@ def _create_and_ingest(
     "pack_publish",
     {
         "description": (
-            "Set a content pack's visibility. Owner-only. `visibility` is one of: "
-            "private (default — only the owner can see or use it), "
-            "public-read (anyone can read/query it), or "
-            "public-fork (same read access as public-read; other users can "
-            "also fork it with pack_fork into a new private pack that they "
-            "own). Other users can fork only a public-fork pack. The owner "
-            "can fork their own pack at any visibility."
+            "Set who can read a pack that you own: only you, everyone, or everyone with the "
+            "right to copy it with pack_fork. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -2825,6 +3100,15 @@ def _create_and_ingest(
             "required": ["pack_id", "visibility"],
         },
     },
+    details=(
+        "Set a content pack's visibility. Owner-only. `visibility` is one of: "
+        "private (default — only the owner can see or use it), "
+        "public-read (anyone can read/query it), or "
+        "public-fork (same read access as public-read; other users can "
+        "also fork it with pack_fork into a new private pack that they "
+        "own). Other users can fork only a public-fork pack. The owner "
+        "can fork their own pack at any visibility."
+    ),
     order=16,
     # WRITE, not ADMIN: publishing is an owner-scoped operation on the
     # caller's own pack (assert_writable gates it) -- remote principals
@@ -2936,36 +3220,9 @@ def _fork_arguments(
     "pack_fork",
     {
         "description": (
-            "Copy a public-fork-enabled pack's nodes, edges, sources, and "
-            "vectors into a brand-new pack you own. Vectors are copied raw "
-            "(never re-embedded). Two documented limitations: (1) NOT "
-            "idempotent -- retrying a call that already succeeded creates a "
-            "SECOND pack, it does not resume or dedupe the first; (2) "
-            "reference rewriting only covers exact top-level scalar "
-            "references (e.g. a node's own 'id', a doc's 'source_id'), not "
-            "references nested in a list/dict or held in a non-standard "
-            "key -- anything else is left as-is and counted in the "
-            "response's `unverified_refs`, not silently rewritten. On "
-            "success or partial completion, response is `{\"status\": "
-            "\"ok\"|\"partial\", \"pack_id\", \"forked_from\", "
-            "\"visibility\", \"copied\", \"skipped\", \"errors\", "
-            "\"unverified_refs\", \"registry_status_observed\", "
-            "\"registry_transition_confirmed\"}`; `\"partial\"` additionally "
-            "carries an \"error\" describing what stopped the write phase, "
-            "with \"copied\" reporting the number of logical units this "
-            "call itself confirmed every required leg of (not raw row "
-            "counts). `registry_status_observed` is what a post-write "
-            "registry re-read observed (one of \"ready\"/\"partial\"/"
-            "\"creating\"/\"missing\"/\"unknown\"); `registry_transition_"
-            "confirmed` is true only when that matches the status this "
-            "call was trying to leave behind -- false means the outcome "
-            "could not be verified, not that it failed. In a single "
-            "SQLite store, a versioned pack also gets the current state of "
-            "each version with its revision, sources, and vectors, and "
-            "`copied.versions` gives their number. Past states and past "
-            "revisions are not copied. A reference that the copy cannot "
-            "resolve stops the fork before it writes anything "
-            "(`version_fork_unresolved_reference`)."
+            "Copy a public-fork pack, or your own pack, into a new pack that you own. NOT "
+            "idempotent: a call sent again after success creates a second pack. Details: "
+            "tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -2976,7 +3233,10 @@ def _fork_arguments(
                 },
                 "new_pack_id": {
                     "type": "string",
-                    "description": "Optional explicit pack_id slug for the new pack. Auto-derived from pack_id (as \"{pack_id}-fork\") if omitted. Unlike pack_create, an explicitly supplied value that is too long is rejected rather than truncated.",
+                    "description": (
+                        "Optional pack_id of the new pack. Defaults to \"{pack_id}-fork\". A value "
+                        "that is too long is rejected."
+                    ),
                 },
                 "title": {
                     "type": "string",
@@ -2989,6 +3249,41 @@ def _fork_arguments(
             },
             "required": ["pack_id"],
         },
+    },
+    details=(
+        "Copy a public-fork-enabled pack's nodes, edges, sources, and "
+        "vectors into a brand-new pack you own. Vectors are copied raw "
+        "(never re-embedded). Two documented limitations: (1) NOT "
+        "idempotent -- retrying a call that already succeeded creates a "
+        "SECOND pack, it does not resume or dedupe the first; (2) "
+        "reference rewriting only covers exact top-level scalar "
+        "references (e.g. a node's own 'id', a doc's 'source_id'), not "
+        "references nested in a list/dict or held in a non-standard "
+        "key -- anything else is left as-is and counted in the "
+        "response's `unverified_refs`, not silently rewritten. On "
+        "success or partial completion, response is `{\"status\": "
+        "\"ok\"|\"partial\", \"pack_id\", \"forked_from\", "
+        "\"visibility\", \"copied\", \"skipped\", \"errors\", "
+        "\"unverified_refs\", \"registry_status_observed\", "
+        "\"registry_transition_confirmed\"}`; `\"partial\"` additionally "
+        "carries an \"error\" describing what stopped the write phase, "
+        "with \"copied\" reporting the number of logical units this "
+        "call itself confirmed every required leg of (not raw row "
+        "counts). `registry_status_observed` is what a post-write "
+        "registry re-read observed (one of \"ready\"/\"partial\"/"
+        "\"creating\"/\"missing\"/\"unknown\"); `registry_transition_"
+        "confirmed` is true only when that matches the status this "
+        "call was trying to leave behind -- false means the outcome "
+        "could not be verified, not that it failed. In a single "
+        "SQLite store, a versioned pack also gets the current state of "
+        "each version with its revision, sources, and vectors, and "
+        "`copied.versions` gives their number. Past states and past "
+        "revisions are not copied. A reference that the copy cannot "
+        "resolve stops the fork before it writes anything "
+        "(`version_fork_unresolved_reference`)."
+    ),
+    argument_details={
+        "new_pack_id": "Optional explicit pack_id slug for the new pack. Auto-derived from pack_id (as \"{pack_id}-fork\") if omitted. Unlike pack_create, an explicitly supplied value that is too long is rejected rather than truncated.",
     },
     order=17,
     access=AccessTier.WRITE,
@@ -3052,21 +3347,8 @@ def pack_fork(
     "pack_diagnose_residue",
     {
         "description": (
-            "Read-only diagnostic for one of your readable packs (issue #407). "
-            "`content_pack_list`'s node_count=0 only confirms graph nodes are "
-            "absent -- it says nothing about doc_sources, doc_nodes, or vector "
-            "residue, so a ready pack with node_count=0 could be either harmless "
-            "registry hygiene or genuine data-loss residue from a partial write. "
-            "This tool counts all five axes (graph nodes, graph edges, "
-            "doc_sources, doc_nodes, vectors) and reports one of four "
-            "classifications: not_candidate (not a residue candidate at all -- "
-            "unreadable/nonexistent/non-ready, or the graph already has nodes), "
-            "confirmed_empty (every axis confirmed zero -- hygiene, not loss, "
-            "NOT an automatic deletion candidate), content_residue (graph is "
-            "empty but another axis has confirmed data -- potential loss, cause "
-            "not attributed), or incomplete_observation (at least one axis could "
-            "not be counted, so no empty/residue verdict can be trusted yet). "
-            "Never deletes, repairs, or modifies anything."
+            "Check whether a pack that shows no nodes is really empty or still has other content. "
+            "Counts nodes, edges, sources, documents and vectors. Read-only. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -3079,6 +3361,23 @@ def pack_fork(
             "required": ["pack_id"],
         },
     },
+    details=(
+        "Read-only diagnostic for one of your readable packs (issue #407). "
+        "`content_pack_list`'s node_count=0 only confirms graph nodes are "
+        "absent -- it says nothing about doc_sources, doc_nodes, or vector "
+        "residue, so a ready pack with node_count=0 could be either harmless "
+        "registry hygiene or genuine data-loss residue from a partial write. "
+        "This tool counts all five axes (graph nodes, graph edges, "
+        "doc_sources, doc_nodes, vectors) and reports one of four "
+        "classifications: not_candidate (not a residue candidate at all -- "
+        "unreadable/nonexistent/non-ready, or the graph already has nodes), "
+        "confirmed_empty (every axis confirmed zero -- hygiene, not loss, "
+        "NOT an automatic deletion candidate), content_residue (graph is "
+        "empty but another axis has confirmed data -- potential loss, cause "
+        "not attributed), or incomplete_observation (at least one axis could "
+        "not be counted, so no empty/residue verdict can be trusted yet). "
+        "Never deletes, repairs, or modifies anything."
+    ),
     order=19,
     access=AccessTier.READ,
 )

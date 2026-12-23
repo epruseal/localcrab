@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 from apps.api import main as api
+from opencrab.config import get_settings
 from opencrab.mcp import http_app as http_mod
 from opencrab.mcp import tools as tools_mod
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
@@ -103,6 +104,7 @@ def test_reads_answer_while_another_process_holds_the_write_lock(start):  # noqa
 def test_only_requests_outside_the_write_lock_use_the_queue(client, monkeypatch):  # noqa: F811
     """A write request answers after its rows are stored, as before."""
     monkeypatch.setenv("OPENCRAB_TIER", "api")
+    get_settings.cache_clear()  # the fixture has read the settings
     queued: list[str] = []
     monkeypatch.setattr(
         client.ctx.records, "add",
@@ -113,19 +115,18 @@ def test_only_requests_outside_the_write_lock_use_the_queue(client, monkeypatch)
         ("/api/nodes", {**NODE, "node_id": "a-644", "pack_id": client.pack_id}),
         ("/api/nodes", {**NODE, "node_id": "b-644", "pack_id": client.pack_id}),
         ("/api/edges", {**EDGE, "pack_id": client.pack_id}),
-        ("/api/impact", {**IMPACT, "node_id": "a-644"}),
     ):
         assert client.post(path, body).status_code == 200
         newest = client.ctx.docs.get_audit_log(limit=1, event_type="api_meter")
         assert [row["details"]["endpoint"] for row in newest] == [path]
-    for event in ("ingest", "impact"):
-        assert len(client.ctx.docs.get_audit_log(event_type=event)) == 1
+    assert len(client.ctx.docs.get_audit_log(event_type="ingest")) == 1
     assert queued == []
 
     before = client.ctx.docs.collection_stats()["audit_log"]
     assert client.post("/api/query", QUERY).status_code == 200
+    assert client.post("/api/impact", {**IMPACT, "node_id": "a-644"}).status_code == 200
     assert client.post("/api/packs/PACK/visibility", VISIBILITY).status_code == 200
-    assert queued == ["query", "/api/query", "/api/packs/{pack_id}/visibility"]
+    assert queued == ["query", "/api/query", "impact", "/api/impact", "/api/packs/{pack_id}/visibility"]
     assert client.ctx.docs.collection_stats()["audit_log"] == before
 
 
@@ -299,6 +300,7 @@ def test_rows_that_the_server_leaves_behind_are_named(reason, ctx, clean_state, 
     monkeypatch.setattr(http_mod, "_running", {})
     monkeypatch.setattr(http_mod, "_CLEANUP_SECONDS", 0.1)
     monkeypatch.setattr(tools_mod, "close_context", lambda timeout: True)  # noqa: ARG005
+    monkeypatch.setattr(api, "refuse_unready_folder", lambda cfg: None)
     monkeypatch.setattr(api, "_build_context", lambda: ctx)
     monkeypatch.setattr(api, "assert_registry_covers_graph", lambda *a: None)
 

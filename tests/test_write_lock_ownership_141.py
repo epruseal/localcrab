@@ -1,5 +1,5 @@
 """
-issue #141: write.lock 소유권 지도에 남은 구멍 5건(+ 검증 중 발견한 6번째) 회귀.
+issue #141: write.lock 소유권 지도에 남은 구멍의 회귀. 스크립트에 있던 둘은 스크립트와 함께 지웠다(#1044).
 
 각 테스트는 "잠금이 없으면 통과하지 않는다"는 검출력을 갖도록, 보호 대상
 동작이 이미 write.lock 을 쥔 스레드가 있는 동안 진행되지 않고 대기함을
@@ -176,7 +176,7 @@ def test_bootstrap_lock_is_reentrant_inside_held_write_lock(tmp_path: Path) -> N
 
 
 # ---------------------------------------------------------------------------
-# 항목 2 (SQLStore 어댑터) + 항목 6 (execution/_sql.py, IdentityEngine)
+# 항목 2 (SQLStore 어댑터) + 항목 6 (execution/_sql.py)
 # ---------------------------------------------------------------------------
 
 
@@ -361,21 +361,6 @@ def test_ensure_tables_own_file_lock_serializes_same_file(tmp_path: Path) -> Non
     assert not error, error
 
 
-def test_identity_engine_ensure_tables_waits_for_write_lock(tmp_path: Path) -> None:
-    from opencrab.ontology.identity import IdentityEngine
-    from opencrab.stores.sql_store import SQLStore
-
-    db_path = tmp_path / "opencrab.db"
-    store = SQLStore(url=f"sqlite:///{db_path}")
-    assert store.available
-    with _LockHolder(str(tmp_path)) as holder:
-        t, done, error = _assert_blocks_then_completes(lambda: IdentityEngine(store))
-        holder.release.set()
-        t.join(timeout=5)
-    assert done.is_set()
-    assert not error, error
-
-
 # ---------------------------------------------------------------------------
 # 항목 1: crabharness apply_promotion_package
 # ---------------------------------------------------------------------------
@@ -416,12 +401,7 @@ def test_apply_promotion_package_holds_write_lock_across_live_write(tmp_path, mo
     lock_held_during_construction = threading.Event()
     checked = threading.Event()
 
-    class _FakeSettings:
-        local_data_dir = str(tmp_path)
-        # B11: 적용 함수가 단일 모드 여부를 읽는다. 실제 Settings의 기본값과 같다.
-        single_sqlite_file = ""
-        # 잠금 획득이 대기 시간을 읽는다(#683). 실제 Settings의 기본값과 같다.
-        write_lock_timeout = config_mod.Settings.model_fields["write_lock_timeout"].default
+    settings = config_mod.Settings(_env_file=None, LOCAL_DATA_DIR=str(tmp_path))
 
     def fake_make_graph_store(settings):
         # 별도 스레드에서 같은 디렉터리 write.lock 을 즉시(0.05s 타임아웃)
@@ -447,7 +427,7 @@ def test_apply_promotion_package_holds_write_lock_across_live_write(tmp_path, mo
         def __init__(self, **kwargs) -> None:
             pass
 
-    monkeypatch.setattr(config_mod, "Settings", lambda: _FakeSettings())
+    monkeypatch.setattr(config_mod, "Settings", lambda: settings)
     monkeypatch.setattr(factory_mod, "make_graph_store", fake_make_graph_store)
     monkeypatch.setattr(factory_mod, "make_doc_store", lambda settings: object())
     monkeypatch.setattr(factory_mod, "make_sql_store", lambda settings: object())
@@ -460,175 +440,4 @@ def test_apply_promotion_package_holds_write_lock_across_live_write(tmp_path, mo
     assert checked.is_set(), "락 점검 프로브가 실행되지 않았다"
     assert lock_held_during_construction.is_set(), (
         "apply_promotion_package 이 스토어 생성 시점에 write.lock 을 쥐고 있지 않다"
-    )
-
-
-
-
-# ---------------------------------------------------------------------------
-# 항목 4/5: scripts/migrate_pack_ownership.py 의 write.lock 미획득과 sql 미종료
-# ---------------------------------------------------------------------------
-
-@pytest.fixture
-def mpo_env(tmp_path: Path, monkeypatch):
-    """scripts/ 는 패키지가 아니므로 sys.path 에 얹어 직접 import 한다
-    (tests/test_migrate_pack_ownership.py 의 동일 관례). LOCAL_DATA_DIR 을
-    격리된 tmp_path 로 고정하고 settings 캐시를 앞뒤로 비운다."""
-    import sys as _sys
-
-    scripts_dir = str(Path(__file__).parent.parent / "scripts")
-    if scripts_dir not in _sys.path:
-        _sys.path.insert(0, scripts_dir)
-
-    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("STORAGE_MODE", "sqlite")
-    from opencrab.auth import bootstrap_local_user
-    from opencrab.config import get_settings
-    from opencrab.stores.factory import make_sql_store
-
-    get_settings.cache_clear()
-    # main() 은 이미 부트스트랩된 로컬 사용자가 있어야 진행한다 -- 없으면
-    # write.lock 진입 전에 SystemExit(2) 로 끝나 이 테스트들의 관찰 대상
-    # (락 획득, sql 종료)에 도달하지 못한다.
-    bootstrap_local_user(make_sql_store(get_settings()))
-    yield tmp_path
-    get_settings.cache_clear()
-
-
-def test_migrate_pack_ownership_apply_waits_for_write_lock(mpo_env: Path, monkeypatch) -> None:
-    """--apply 실행이 5단계 시퀀스를 main() 자신의 write.lock 으로 감쌈을
-    확인한다(항목 4). 스토어 생성(SQLStore/LocalGraphStore/...)은 그 자체로도
-    각자 write.lock 을 잠깐씩 잡았다 놓으므로(항목 2), 실스토어를 쓰면 그
-    부수 효과가 먼저 걸려 main() 자신의 잠금이 실제로 기여하는지 가려진다
-    (역변이로 확인: main() 의 잠금만 없애도 실스토어 버전은 여전히 통과했다).
-    그래서 스토어 생성과 5단계 함수를 전부 가짜로 바꿔, 관찰되는 대기가
-    오직 main() 이 그 시퀀스 둘레에 두른 write.lock 에서만 나오게 한다."""
-    import migrate_pack_ownership as migrate  # type: ignore[import-not-found]
-
-    import opencrab.stores.factory as factory_mod
-
-    class _FakeStore:
-        available = True
-
-        def __getattr__(self, _name: str):
-            def _noop(*_a, **_kw):
-                return {}
-
-            return _noop
-
-    monkeypatch.setattr(migrate, "_bootstrap_owner_id", lambda sql: "owner-141")
-    monkeypatch.setattr(factory_mod, "make_sql_store", lambda settings: _FakeStore())
-    monkeypatch.setattr(factory_mod, "make_graph_store", lambda settings: _FakeStore())
-    monkeypatch.setattr(factory_mod, "make_doc_store", lambda settings: _FakeStore())
-    monkeypatch.setattr(factory_mod, "make_vector_store", lambda settings: _FakeStore())
-    monkeypatch.setattr(migrate, "_ensure_default_pack", lambda sql, owner_id, apply: ("default", 0))
-    monkeypatch.setattr(migrate, "_graph_missing_node_ids", lambda graph: [])
-    monkeypatch.setattr(migrate, "_local_graph_db_path", lambda settings: None)
-    monkeypatch.setattr(migrate, "_backfill_graph", lambda settings, pack_id, apply: {})
-    monkeypatch.setattr(migrate, "_stage_outcome", lambda stats, keys: ("clean", "nothing to do"))
-    monkeypatch.setattr(migrate, "_register_graph_packs", lambda *a, **kw: {"candidates": []})
-    monkeypatch.setattr(migrate, "_register_doc_packs", lambda *a, **kw: {"unregistered": 0})
-    monkeypatch.setattr(migrate, "_backfill_doc", lambda docs, graph, pack_id, apply: {})
-    monkeypatch.setattr(migrate, "_docs_stage_outcome", lambda stats: ("clean", "nothing to do"))
-    monkeypatch.setattr(migrate, "_backfill_vector", lambda *a, **kw: {})
-
-    with _LockHolder(str(mpo_env)) as holder:
-        t, done, error = _assert_blocks_then_completes(lambda: migrate.main(["--apply", "--skip-backup"]))
-        holder.release.set()
-        t.join(timeout=10)
-    assert done.is_set()
-    assert not error, error
-
-
-def test_migrate_pack_ownership_creates_vector_store_before_write_lock(
-    mpo_env: Path, monkeypatch
-) -> None:
-    """항목 4 회귀 확인: 독립 검증(codex + fable verifier, 2026-09-05)이
-    이전 버전에서 ``make_vector_store(settings)`` 가 ``write_lock`` 블록
-    "안"에서 호출됨을 잡았다. 저장소를 여는 시간 동안 다른 쓰기를 막지 않게
-    저장소를 먼저 만든다. 이 테스트는 두 호출을 실제 순서 그대로
-    관찰해, make_vector_store 가 write_lock 진입보다 먼저 일어남을 직접
-    확인한다(이전 테스트는 vector 생성 자체를 가짜로 뭉뚱그려 이 순서를
-    검출하지 못했다 -- 그 공백이 이번 회귀를 놓친 근본 원인이었다)."""
-    import migrate_pack_ownership as migrate  # type: ignore[import-not-found]
-
-    import opencrab.locking as locking_mod
-    import opencrab.stores.factory as factory_mod
-
-    order: list[str] = []
-
-    class _FakeStore:
-        available = True
-
-        def __getattr__(self, _name: str):
-            def _noop(*_a, **_kw):
-                return {}
-
-            return _noop
-
-    real_write_lock = locking_mod.write_lock
-
-    def _tracking_write_lock(*a, **kw):
-        order.append("write_lock_enter")
-        return real_write_lock(*a, **kw)
-
-    def _tracking_make_vector_store(settings):
-        order.append("make_vector_store")
-        return _FakeStore()
-
-    monkeypatch.setattr(migrate, "_bootstrap_owner_id", lambda sql: "owner-141")
-    monkeypatch.setattr(factory_mod, "make_sql_store", lambda settings: _FakeStore())
-    monkeypatch.setattr(factory_mod, "make_graph_store", lambda settings: _FakeStore())
-    monkeypatch.setattr(factory_mod, "make_doc_store", lambda settings: _FakeStore())
-    monkeypatch.setattr(factory_mod, "make_vector_store", _tracking_make_vector_store)
-    monkeypatch.setattr(locking_mod, "write_lock", _tracking_write_lock)
-    monkeypatch.setattr(migrate, "_ensure_default_pack", lambda sql, owner_id, apply: ("default", 0))
-    monkeypatch.setattr(migrate, "_graph_missing_node_ids", lambda graph: [])
-    monkeypatch.setattr(migrate, "_local_graph_db_path", lambda settings: None)
-    monkeypatch.setattr(migrate, "_backfill_graph", lambda settings, pack_id, apply: {})
-    monkeypatch.setattr(migrate, "_stage_outcome", lambda stats, keys: ("clean", "nothing to do"))
-    monkeypatch.setattr(migrate, "_register_graph_packs", lambda *a, **kw: {"candidates": []})
-    monkeypatch.setattr(migrate, "_register_doc_packs", lambda *a, **kw: {"unregistered": 0})
-    monkeypatch.setattr(migrate, "_backfill_doc", lambda docs, graph, pack_id, apply: {})
-    monkeypatch.setattr(migrate, "_docs_stage_outcome", lambda stats: ("clean", "nothing to do"))
-    monkeypatch.setattr(migrate, "_backfill_vector", lambda *a, **kw: {})
-
-    rc = migrate.main(["--apply", "--skip-backup"])
-
-    assert rc == 0
-    assert order == ["make_vector_store", "write_lock_enter"], (
-        f"벡터 스토어 생성이 write.lock 보다 먼저여야 하는데 실제 호출 순서는 {order} 였다"
-    )
-
-
-def test_migrate_pack_ownership_closes_sql_store_on_every_exit_path(mpo_env: Path, monkeypatch) -> None:
-    """sql 스토어가 (성공 경로뿐 아니라) 스테이지 실패로 인한 조기 반환
-    경로에서도 닫힘을 확인한다(항목 5). SQLStore.close() 가 엔진을
-    dispose 하므로, close 뒤에는 그 엔진의 커넥션 풀이 새 커넥션을 열
-    수 없다 -- close 호출 여부를 이 관찰 가능한 부작용으로 검증한다."""
-    import migrate_pack_ownership as migrate  # type: ignore[import-not-found]
-
-    from opencrab.stores.sql_store import SQLStore
-
-    created: list[SQLStore] = []
-    real_init = SQLStore.__init__
-
-    def _tracking_init(self, *a, **kw):
-        real_init(self, *a, **kw)
-        created.append(self)
-
-    monkeypatch.setattr(SQLStore, "__init__", _tracking_init)
-
-    def _boom(*a, **kw):
-        raise RuntimeError("injected stage failure (issue #141 mutation probe)")
-
-    monkeypatch.setattr(migrate, "_ensure_default_pack", _boom)
-
-    rc = migrate.main(["--apply", "--skip-backup"])
-    assert rc == 1
-    assert created, "SQLStore 가 생성되지 않았다 -- 테스트 전제가 깨졌다"
-    sql = created[0]
-    assert sql._engine is not None
-    assert sql._engine.pool.checkedin() == 0 or sql._available is False, (
-        "스테이지 실패 후에도 sql 스토어가 닫히지 않았다(engine 이 여전히 살아 있다)"
     )

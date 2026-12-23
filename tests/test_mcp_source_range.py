@@ -147,7 +147,11 @@ def test_range_rejects_scope_stale_and_invalid_bounds(stack, case):
     else:
         locator = {**locator, "source_digest": "f" * 64}
         expected = "stale_source_locator"
-    assert _range(stack, locator, offset, length) == {"error": expected}
+    answer = _range(stack, locator, offset, length)
+    if case in ("past-end", "inside-code-point", "end-inside-code-point"):  # #1148: the text is known, so it tells more.
+        assert set(answer) == {"error", "message", "total_bytes", "offset_bytes", "length_bytes"}
+        answer = {"error": answer["error"]}
+    assert answer == {"error": expected}
 
 
 def test_range_hides_a_source_outside_the_read_scope(stack):

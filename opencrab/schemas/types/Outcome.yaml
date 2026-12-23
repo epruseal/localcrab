@@ -23,3 +23,8 @@ properties:
     required: false
     nullable: true
     description: Current measured value for the metric.
+relations:
+  - relation: evidenced_by
+    direction: out
+    space: evidence
+    min: 1

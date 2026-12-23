@@ -143,8 +143,8 @@ class _Env:
         _assert_round_logs(self, records)
         assert _other_rows(self) == other_before
         assert set(audit_before).issubset(set(_audit_rows(self)))
-        if n_res[0] + n_res[1] + e_res[0]:
-            assert len(_audit_rows(self)) > len(audit_before)
+        # 노드, 엣지, 청크와 마감이 시작과 끝을 한 줄씩 남긴다. 행의 수와 무관하다(#1197).
+        assert len(_audit_rows(self)) == len(audit_before) + 8
         return {"node_errors": (n_res.ingest_err, n_res.cleanup_err),
                 "nodes": _result(n_res), "edges": tuple(e_res),
                 "chunks": _result(c_res), "finalize": fin}
@@ -774,6 +774,27 @@ def test_each_public_delete_has_independent_authorized_outcome(tmp_path, monkeyp
         env.close()
 
 
+@pytest.mark.parametrize("layout", ["five", "single"])
+def test_a_zero_degree_of_an_earlier_load_is_not_a_change(tmp_path, monkeypatch, layout):
+    """생산자가 주지 않은 ``degree``를 0으로 적던 때의 행은 파일이 그대로면 다시 쓰지 않는다(#1155)."""
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        rows = [_node(f"n{i}") for i in range(4)]
+        env.run([{**row, "degree": 0} for row in rows], [], [], env.d / "a")
+        before = env.snapshot()
+        same = env.run(rows, [], [], env.d / "b")
+        assert same["nodes"][:3] == (0, 0, 4) and env.snapshot() == before
+        rows = [_node("n0", label="바뀐 이름"), {**rows[1], "degree": 2}, *rows[2:]]
+        changed = env.run(rows, [], [], env.d / "c")
+        assert changed["nodes"][:3] == (0, 2, 2)
+        stored = pack_load.live_pack_state(PACK, env.graph, env.docs, env.vec)["nodes"]
+        assert {key: row[2].get("degree") for key, row in stored.items()} == {"n0": None, "n1": 2, "n2": 0, "n3": 0}
+        doc = {key: env.docs.get_node_doc("resource", key)["properties"].get("degree") for key in stored}
+        assert doc == {"n0": None, "n1": 2, "n2": 0, "n3": 0}
+    finally:
+        env.close()
+
+
 @pytest.mark.parametrize("site", list(_DELETE_SITES))
 def test_delete_prefix_interrupt_matches_modes_and_reexecution_recovers(tmp_path, monkeypatch, site):
     import contextlib
@@ -868,6 +889,12 @@ def test_delete_prefix_interrupt_matches_modes_and_reexecution_recovers(tmp_path
         finally:
             env.close()
     assert prefixes[0] == prefixes[1]
+    if site == "node_old_doc":
+        # 떠난 공간의 등록부 행은 문서 행과 한 단위로 먼저 지운다(#1140). 단일 파일은 함께 되돌리고,
+        # 다섯 파일은 등록부 행만 없어진다. 문서 행이 남아 다음 증분이 다시 지운다.
+        five, single = (state.pop("ontology_nodes") for state in prefix_states)
+        assert set(five) < set(single)
+        assert [(row["space"], row["node_id"]) for row in map(dict, set(single) - set(five))] == [("resource", "n1")]
     assert prefix_states[0] == prefix_states[1]
     assert rerun_results[0] == rerun_results[1]
     assert final_results[0] == final_results[1]
@@ -926,7 +953,6 @@ def test_same_generation_owner_change_rejects_next_unit(tmp_path, monkeypatch, b
                     return pack_load.load_chunks_incremental(PACK, path, env.vec, env.docs, {}, sql=env.sql)
             target_unit = None
         before = env.snapshot()
-        audit_before = _audit_rows(env)
         incarnation = env.shared.pack_incarnation(PACK)
         changed = []
         denied = []
@@ -977,11 +1003,13 @@ def test_same_generation_owner_change_rejects_next_unit(tmp_path, monkeypatch, b
         assert (env.principal, PACK, True, PACK, {PACK: incarnation}) in denied
         assert all(row[:2] == (env.principal, PACK) for row in denied)
         assert env.shared.pack_incarnation(PACK) == incarnation
-        # 삭제 전 선행 단위는 커밋될 수 있다. 거부 뒤에는 기반 행과 감사가 바뀌지 않는다.
-        assert (env.snapshot(), _audit_rows(env)) == at_revoke[0]
+        # 삭제 전 선행 단위는 커밋될 수 있다. 거부 뒤에는 기반 행이 바뀌지 않는다. 감사에는 끝난 줄만 더해진다.
+        assert env.snapshot() == at_revoke[0][0]
+        assert set(at_revoke[0][1]) <= set(_audit_rows(env))
+        added = set(_audit_rows(env)) - set(at_revoke[0][1])
+        assert {row[1] for row in added} <= {"pack_load_end"} and len(added) <= 1
         if target_unit is None:
             assert env.snapshot() == before
-            assert _audit_rows(env) == audit_before
         assert _other_rows(env)
         assert not env.shared.in_unit_of_work
         assert not env.shared.connection().in_transaction

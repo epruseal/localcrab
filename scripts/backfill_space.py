@@ -93,8 +93,7 @@ longer qualify. Each run takes its own backup set.
 
 Stop every other writer first. The scheduled conversation reingest and its
 graph import scripts, and these manual scripts, must not run in the window:
-reconcile_doc_graph_nodes, repair_pgvector_legacy_none_owner,
-migrate_sqlite_to_pg, migrate_add_binary_quantization. A writer that skips
+reconcile_doc_graph_nodes, migrate_sqlite_to_pg, migrate_add_binary_quantization. A writer that skips
 write.lock shows up only as a reconcile mismatch.
 
 Restore:
@@ -127,6 +126,7 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.common.hashing import file_sha256
+from opencrab.config import expand_user_path, user_path
 from opencrab.grammar.manifest import SPACES as _GRAMMAR
 
 GRAMMAR_SPACES = frozenset(_GRAMMAR)
@@ -2008,15 +2008,15 @@ def run_apply(
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--data-dir", help="local data directory (default LOCAL_DATA_DIR)")
+    p.add_argument("--data-dir", type=expand_user_path, help="local data directory (default LOCAL_DATA_DIR)")
     p.add_argument("--apply", action="store_true", help="write (needs --backup-to)")
-    p.add_argument("--backup-to", help="existing directory that receives a backup set")
+    p.add_argument("--backup-to", type=expand_user_path, help="existing directory that receives a backup set")
     p.add_argument("--max-batches", type=int, help="stop after this many batches")
     p.add_argument("--batch-size", type=int, default=500)
     p.add_argument("--list-ids", action="store_true", help="list held ids (capped per class)")
     p.add_argument(
         "--dry-run-scratch",
-        type=Path,
+        type=user_path,
         help="existing non-/tmp directory for report-only dry-run state",
     )
     p.add_argument(

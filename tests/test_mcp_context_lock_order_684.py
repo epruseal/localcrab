@@ -11,6 +11,7 @@ import pytest
 
 from opencrab.auth import Principal, principal_scope
 from opencrab.config import get_settings
+from opencrab.locking import WriteLockBusyError
 from opencrab.mcp import tools
 from opencrab.stores import factory
 from tests.test_factory_single_file import (
@@ -167,7 +168,7 @@ def test_context_wait_uses_the_remaining_write_budget(monkeypatch, tmp_path, loc
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("WRITE_LOCK_TIMEOUT", "1")
     get_settings.cache_clear()
-    ticks = iter([10.0, 10.25])
+    ticks = iter([10.0, 10.25, 10.25, 10.25])
     probe = _ObservedLock()
     monkeypatch.setattr(tools, "_context_init_lock", probe)
     import opencrab.locking as locking
@@ -289,7 +290,7 @@ def test_external_write_lock_timeout_releases_context_lock(monkeypatch, tmp_path
         with pytest.raises(TimeoutError, match="write.lock") as caught:
             with tools._write_lock():
                 pytest.fail("외부 쓰기 잠금과 겹쳐 실행됐다")
-        assert type(caught.value) is TimeoutError
+        assert type(caught.value) is WriteLockBusyError
         assert "context initialisation lock" not in str(caught.value)
     finally:
         holder.stdin.close()

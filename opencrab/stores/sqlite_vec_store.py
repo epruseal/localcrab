@@ -138,9 +138,10 @@ logger = logging.getLogger(__name__)
 
 
 class VectorTableMismatchError(RuntimeError):
-    """설정의 컬렉션 이름이나 차원이 게시 DB의 vec0 표와 다르다(#671 B7).
+    """설정의 컬렉션 이름이나 차원이 DB의 vec0 표와 다르다(#671 B7, #693).
 
-    ``guard_existing_table=True``인 생성(단일 모드)에서만 난다. 표를 새로 만들지 않고 거부한다.
+    ``guard_existing_table=True``인 생성(저장소 팩토리)에서만 난다. 표를 새로 만들지 않고 거부한다. ``shared``가
+    참이면 단일 파일이고, 고칠 방법의 안내가 다르다.
     ``reason``은 ``name``(같은 이름이 없고 다른 vec0 표만 있음), ``kind``(같은 이름이 vec0 표가 아님),
     ``unreadable``(같은 이름의 vec0 표에서 차원을 읽지 못함), ``dim``(차원이 다름) 중 하나다.
     ``found``는 DB의 vec0 표 이름과 차원(읽지 못하면 ``None``) 쌍의 목록이다.
@@ -152,16 +153,24 @@ class VectorTableMismatchError(RuntimeError):
         table: str,
         expected_dim: int,
         found: list[tuple[str, int | None]],
+        *,
+        shared: bool = True,
     ) -> None:
         self.reason = reason
         self.table = table
         self.expected_dim = expected_dim
         self.found = list(found)
         listing = ", ".join(f"{name}(차원 {dim})" for name, dim in self.found) or "없음"
+        advice = (
+            "설정을 DB에 맞추거나 DB를 설정에 맞게 다시 게시한다. 아직 쓴 것이 없는 새 설치이면 single.db, billing.db, "
+            "ledger.json, manifest.json, marker.json, single.db.lifetime.lock을 치우고 'opencrab init'을 다시 실행해도 된다."
+        ) if shared else (
+            "설정을 DB에 맞춘다. 다른 컬렉션을 새로 만들려면 VECTOR_DB_FILE로 다른 파일을 고른다."
+        )
         super().__init__(
             f"벡터 표가 설정과 다르다(사유 {reason}): 설정 VECTOR_COLLECTION={table!r}, "
             f"EMBED_DIM={expected_dim}, DB의 vec0 표 {listing}. 표를 새로 만들지 않았다. "
-            "설정을 DB에 맞추거나 DB를 설정에 맞게 다시 게시한다."
+            f"{advice}"
         )
 
 
@@ -221,6 +230,12 @@ def _vec0_layout(conn: Any, table: str) -> tuple[str, str] | None:
     if not {partition, "chunk_id"} <= chunk_cols or auxiliary not in aux_cols:
         return None
     return partition, auxiliary
+
+
+def vec0_auxiliary(conn: Any, table: str, name: str) -> str | None:
+    """The column of ``{table}_auxiliary`` that holds the auxiliary column ``name``, or None."""
+    names = [column[1:].split()[0] for column in _vec0_columns(conn, table) if column.startswith("+")]
+    return f"value{names.index(name):02d}" if name in names else None
 
 
 # The columns that this store and scripts/migrate_add_binary_quantization.py declare.
@@ -453,9 +468,9 @@ class SqliteVecStore(_SqliteConnMixin):
             ``_PACK_KNN_MAX``) uses ``max(C, 4096)`` as its candidate budget of
             matching rows. No upper clamp applies; the cache size bounds C.
         guard_existing_table:
-            #671 B7: True이면 표를 만들기 전에 게시 DB의 vec0 표와 이름 및 차원을 대조하고, 다르면
+            #671 B7: True이면 표를 만들기 전에 DB의 vec0 표와 이름 및 차원을 대조하고, 다르면
             ``VectorTableMismatchError``로 거부한다(빈 표를 조용히 만들지 않는다). 기본 False는 종전 동작이다.
-            factory의 단일 모드만 True를 넘긴다.
+            factory는 배치와 무관하게 True를 넘긴다(#693).
         """
         if embedding_function is None:
             raise ValueError("SqliteVecStore requires an embedding_function.")
@@ -570,16 +585,37 @@ class SqliteVecStore(_SqliteConnMixin):
         ]
         if not named:
             if found:
-                raise VectorTableMismatchError("name", self._table, self._dim, found)
+                raise VectorTableMismatchError("name", self._table, self._dim, found, shared=self._shared is not None)
             return
         _, kind, sql = named[0]
         if kind != "table" or not _is_vec0(sql):
-            raise VectorTableMismatchError("kind", self._table, self._dim, found)
+            raise VectorTableMismatchError("kind", self._table, self._dim, found, shared=self._shared is not None)
         declared = _declared_dim(sql)
         if declared is None:
-            raise VectorTableMismatchError("unreadable", self._table, self._dim, found)
+            raise VectorTableMismatchError("unreadable", self._table, self._dim, found, shared=self._shared is not None)
         if declared != self._dim:
-            raise VectorTableMismatchError("dim", self._table, self._dim, found)
+            raise VectorTableMismatchError("dim", self._table, self._dim, found, shared=self._shared is not None)
+
+    def _is_pending(self, conn: Any) -> bool:
+        """새 설치의 "벡터 표가 아직 없음" 표식이 있으면 참이다(#973)."""
+        from opencrab.stores._source_tables import VECTOR_TABLE_PENDING
+
+        return self._shared is not None and conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?", (VECTOR_TABLE_PENDING,)
+        ).fetchone() is not None
+
+    def _create_table(self, conn: Any) -> None:
+        """vec0 표를 만든다. 새 설치의 표식은 같은 트랜잭션에서 지운다. 옛 코드가 표만 만들었으면 표식만 지운다."""
+        from opencrab.stores._source_tables import VECTOR_TABLE_PENDING
+
+        create = self._create_table_sql(with_bit=(self._ann == "binary"))
+        if not self._is_pending(conn):
+            conn.execute(create)
+            conn.commit()
+            return
+        with self._own_tx(conn, "BEGIN IMMEDIATE"):
+            conn.execute(create)
+            conn.execute(f"DROP TABLE {VECTOR_TABLE_PENDING}")
 
     def _detect_bit_column(self, conn: Any) -> bool:
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({self._table})")]
@@ -595,7 +631,7 @@ class SqliteVecStore(_SqliteConnMixin):
 
         self._check_existing_table(conn)
         has_bit = self._detect_bit_column(conn)
-        if not ddl_is_noop(conn, [self._create_table_sql(with_bit=has_bit)]):
+        if self._is_pending(conn) or not ddl_is_noop(conn, [self._create_table_sql(with_bit=has_bit)]):
             return None
         return {"_has_bit_column": has_bit, "_available": True}
 
@@ -616,8 +652,7 @@ class SqliteVecStore(_SqliteConnMixin):
                     # EXISTING float-only table is left untouched (IF NOT EXISTS) — vec0
                     # cannot ALTER TABLE ADD COLUMN, so pre-existing DBs are upgraded by
                     # scripts/migrate_add_binary_quantization.py (rebuild pattern).
-                    conn.execute(self._create_table_sql(with_bit=(self._ann == "binary")))
-                    conn.commit()
+                    self._create_table(conn)
                     # Gate the write path on the ACTUAL schema, not the config flag:
                     # once embedding_bit exists vec0 rejects INSERTs without it, and a
                     # never-migrated DB must keep the original INSERT byte-for-byte.
@@ -1108,11 +1143,8 @@ class SqliteVecStore(_SqliteConnMixin):
         # the residual field is filtered in Python. When a matching row can lie past
         # that cut, `_select_query_mode` answers with `_knn_matching`, an exact KNN
         # over the ids of the matching rows (#739). Localcrab only
-        # emits pack (exact, pushed down) and space filters; space is only written
-        # to vector metadata starting with builder.py's #51 fix, so vectors ingested
-        # before that fix still have no "space" key and match nothing here (missing
-        # key = _MISSING = no match) —
-        # query.py surfaces a transitional warning for this until a backfill runs.
+        # emits pack (exact, pushed down) and space filters. A row
+        # without the "space" key matches nothing here (missing key = _MISSING = no match).
         # The residual path itself is a correctness safety net, not a hot path.
         #
         # The large-scope pack fallback above has two paths. With ann="binary" the ANN

@@ -5,7 +5,6 @@ Contract: docs/ARCHITECTURE.md, "질의 결과의 동일 본문 접기".
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -206,7 +205,8 @@ def test_member_keeps_every_field_it_had_unfolded(rerank):
     # Same stored body, different BM25-joined text and different raw scores.
     legs = dict(
         vector=[_vec("a", "S", 0.9, doc="RED"), _vec("b", "S", 0.6, doc="BLUE")],
-        bm25=[_bm("a", "DETAIL_RED", 5.0), _bm("b", "DETAIL_BLUE", 3.0)],
+        bm25=[{**_bm("a", "a DETAIL_RED", 5.0), "properties": {"text": "DETAIL_RED"}},
+              {**_bm("b", "b DETAIL_BLUE", 3.0), "properties": {"text": "DETAIL_BLUE"}}],
     )
     folded = _run(_hq_with_legs(**legs), rerank)
     unfolded = _run(_hq_with_legs(**legs), rerank, fold=False)
@@ -220,8 +220,8 @@ def test_member_keeps_every_field_it_had_unfolded(rerank):
     member = block["members"][0]
     assert member["metadata"]["doc"] == "BLUE"
     if rerank:
-        # The reranker joins the BM25 text onto the vector body.
-        assert "DETAIL_BLUE" in member["text"]
+        # The text of the node follows the vector body (#1068).
+        assert member["text"] == "S\nDETAIL_BLUE"
     else:
         # The flat merge keeps the first occurrence's text (pre-existing rule).
         assert member["raw_score"] is not None
@@ -262,19 +262,6 @@ def test_fold_key_survives_a_bm25_first_merge(rerank):
     )
     out = _run(hq, rerank)
     assert len(out) == 1 and out[0].folded_count == 1
-
-
-@pytest.mark.parametrize("rerank", [True, False])
-def test_policy_filter_runs_before_the_fold(rerank):
-    legs = dict(vector=[_vec("a", "S", 0.9), _vec("b", "S", 0.8), _vec("c", "S", 0.7)])
-    hq = _hq_with_legs(**legs)
-    hq._rebac = MagicMock()
-    hq._rebac.check = lambda subject_id, permission, resource_id: SimpleNamespace(
-        granted=resource_id != "a"
-    )
-    out = _run(hq, rerank, subject_id="u1")
-    assert [r.node_id for r in out] == ["b"]
-    assert [m["node_id"] for m in out[0].metadata["folded_duplicates"]["members"]] == ["c"]
 
 
 def test_to_dict_top_level_keys_do_not_change():
@@ -366,8 +353,7 @@ def test_mcp_enriches_members_and_leaves_caller_metadata_alone():
 
 
 # ---------------------------------------------------------------------------
-# #482 follow-up: the rerank cap applies after the policy filter and the
-# fold. So copies in a folded group cannot use up the capped slots. A group that the fold leaves unfolded (see the metadata exception
+# #482 follow-up: the rerank cap applies after the fold. So copies in a folded group cannot use up the capped slots. A group that the fold leaves unfolded (see the metadata exception
 # in docs/ARCHITECTURE.md section 10) still takes one slot per copy.
 # ---------------------------------------------------------------------------
 
@@ -423,20 +409,6 @@ def test_copies_beyond_the_rerank_cap_do_not_shrink_the_result(stack_factory, co
     assert len(out) == limit, texts
     assert texts.count(DUP) == 1
     assert sum(1 for r in out if r.node_id.startswith("evidence:real:")) == limit - 1
-
-
-def test_policy_filter_sees_candidates_beyond_the_rerank_cap():
-    limit = 5
-    cap = query_mod._profile_for_query("question", limit, 1).rerank_limit
-    vector = [_vec(f"s{i:02d}", "S", 1.0 - i / 100) for i in range(cap + 5)]
-    hq = _hq_with_legs(vector=vector)
-    allowed = vector[-1]["node_id"]
-    hq._rebac = MagicMock()
-    hq._rebac.check = lambda subject_id, permission, resource_id: SimpleNamespace(
-        granted=resource_id == allowed
-    )
-    out = hq.query("question", pack_ids=[PACK], use_rerank=True, limit=limit, subject_id="u1")
-    assert [r.node_id for r in out] == [allowed]
 
 
 def test_rerank_path_keeps_its_result_cap():

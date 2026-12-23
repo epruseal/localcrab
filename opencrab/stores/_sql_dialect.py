@@ -463,7 +463,7 @@ class SqlDialect:
         json_columns: Sequence[str] = (),
     ) -> str:
         """Plain INSERT (no conflict handling) — e.g. audit_log's log_event,
-        which always writes a fresh uuid4 PK and never conflicts."""
+        which always writes a fresh PK and never conflicts."""
         col_list = ", ".join(columns)
         values = ", ".join(self._value_exprs(columns, json_columns))
         return f"INSERT INTO {table}({col_list})\nVALUES ({values})"

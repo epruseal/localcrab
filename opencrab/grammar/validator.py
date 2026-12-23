@@ -80,7 +80,7 @@ def _is_nullable(spec: dict[str, Any]) -> bool:
     opencrab/schemas/types/ declare it on every property, mostly as that
     pairing but also as ``required: false, nullable: false`` (an enum field
     with a ``default``). The schemas that pack_registry generates omit the
-    key with the derived meaning documented (see ``_build_type_schema``).
+    key and rely on the derivation.
     So the derivation changes no schema's declared meaning (#49, #106).
     """
     return bool(spec.get("nullable", not spec.get("required", False)))
@@ -133,9 +133,14 @@ class ValidationResult:
 # ---------------------------------------------------------------------------
 
 
-def validate_node(space_id: str, node_type: str) -> ValidationResult:
+def validate_node(
+    space_id: str, node_type: str, properties: dict[str, Any] | None = None
+) -> ValidationResult:
     """
     Check that *node_type* is a valid type within *space_id*.
+
+    A type that an installed schema pack declares is valid in its own space
+    (#1088). When *properties* is given, the same schema read also checks them.
 
     Parameters
     ----------
@@ -157,8 +162,12 @@ def validate_node(space_id: str, node_type: str) -> ValidationResult:
             reason=("node", "space", "known", _safe_reason_token(type(space_id).__name__)),
         )
 
-    if node_type not in _SPACE_NODE_TYPES[space_id]:
-        allowed = ", ".join(sorted(_SPACE_NODE_TYPES[space_id]))
+    from opencrab.schemas.loader import installed_schema, installed_types, load_type_schema
+
+    known_type = node_type in _SPACE_NODE_TYPES[space_id]
+    schema = None if known_type else installed_schema(node_type)
+    if not known_type and (schema is None or schema["space"] != space_id):
+        allowed = ", ".join(sorted(_SPACE_NODE_TYPES[space_id] | set(installed_types(space_id))))
         return ValidationResult(
             valid=False,
             error=(
@@ -167,8 +176,9 @@ def validate_node(space_id: str, node_type: str) -> ValidationResult:
             ),
             reason=("node", "node_type", "allowed", _safe_reason_token(type(node_type).__name__)),
         )
-
-    return ValidationResult(valid=True)
+    if properties is None:
+        return ValidationResult(valid=True)
+    return _check_properties(schema or load_type_schema(node_type), properties)
 
 
 def validate_edge(from_space: str, to_space: str, relation: str) -> ValidationResult:
@@ -259,21 +269,6 @@ def validate_metadata_layer(layer: str, attribute: str) -> ValidationResult:
     return ValidationResult(valid=True)
 
 
-def validate_rebac_permission(permission: str) -> ValidationResult:
-    """Check that *permission* is a known ReBAC permission."""
-    from opencrab.grammar.manifest import REBAC_PERMISSIONS
-
-    if permission not in REBAC_PERMISSIONS:
-        return ValidationResult(
-            valid=False,
-            error=(
-                f"Unknown permission '{permission}'. "
-                f"Allowed: {', '.join(REBAC_PERMISSIONS)}."
-            ),
-        )
-    return ValidationResult(valid=True)
-
-
 def validate_node_properties(node_type: str, properties: dict[str, Any]) -> ValidationResult:
     """
     Validate node properties against the Type Schema Registry.
@@ -299,12 +294,12 @@ def validate_node_properties(node_type: str, properties: dict[str, Any]) -> Vali
     -------
     ValidationResult
     """
-    try:
-        from opencrab.schemas.loader import load_type_schema
-    except ImportError:
-        return ValidationResult(valid=True)
+    from opencrab.schemas.loader import load_type_schema
 
-    schema = load_type_schema(node_type)
+    return _check_properties(load_type_schema(node_type), properties)
+
+
+def _check_properties(schema: dict[str, Any] | None, properties: dict[str, Any]) -> ValidationResult:
     if schema is None:
         return ValidationResult(valid=True)
 
@@ -369,25 +364,31 @@ def validate_node_properties(node_type: str, properties: dict[str, Any]) -> Vali
     return ValidationResult(valid=True)
 
 
-def describe_grammar() -> dict[str, Any]:
-    """Return a JSON-serialisable summary of the full MetaOntology grammar."""
+def describe_grammar(space: str | None = None, relation: str | None = None) -> dict[str, Any]:
+    """Return the full grammar, or the meanings for a space, a relation, or both.
+
+    The full grammar carries names and structure only, because the meanings
+    make it several times longer. MCP, REST, and the CLI all answer from here.
+    """
+    if space is not None or relation is not None:
+        from opencrab.grammar.meanings import describe_meanings
+
+        return describe_meanings(space, relation)
+
     from opencrab.grammar.manifest import (
         ACTIVE_METADATA_LAYERS,
         GRAMMAR_VERSION,
         IMPACT_CATEGORIES,
-        REBAC_OBJECT_TYPES,
-        REBAC_PERMISSIONS,
         SPACES,
     )
+    from opencrab.schemas.loader import installed_types
 
+    installed = installed_types()
     return {
         "version": GRAMMAR_VERSION,
         "spaces": SPACES,
         "meta_edges": META_EDGES,
         "impact_categories": IMPACT_CATEGORIES,
         "active_metadata_layers": ACTIVE_METADATA_LAYERS,
-        "rebac": {
-            "object_types": REBAC_OBJECT_TYPES,
-            "permissions": REBAC_PERMISSIONS,
-        },
+        **({"installed_types": installed} if installed else {}),
     }

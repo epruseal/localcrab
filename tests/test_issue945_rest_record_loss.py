@@ -36,12 +36,10 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _LOST = "REST audit record lost"
 _QUESTION = "sentinel945 private question"
 
-# The app of ``python -m apps.api.main``, on the loopback address. No ``.env`` file is
-# read. The port is the last argument of the harness.
+# The app of ``python -m apps.api.main``, on the loopback address. The port is
+# the last argument of the harness.
 _RUNNER = (
-    "import sys, dotenv; "
-    "dotenv.load_dotenv = lambda *a, **k: False; "
-    "import uvicorn; "
+    "import sys, uvicorn; "
     "uvicorn.run('apps.api.main:app', host='127.0.0.1', port=int(sys.argv[-1]))"
 )
 
@@ -54,14 +52,18 @@ class _Rest:
             SINGLE_SQLITE_FILE=str(self.db), OPENCRAB_TIER="api", **env,
         )
 
-    def post(self, path, body):
+    def send(self, path, body):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=_WAIT * 4)
         with contextlib.closing(conn):
             conn.request("POST", path, json.dumps(body), {
                 "authorization": f"Bearer {self.secret}", "content-type": "application/json",
             })
             response = conn.getresponse()
-            return response.status, json.loads(response.read())
+            return response.status, response.headers, json.loads(response.read())
+
+    def post(self, path, body):
+        status, _, answer = self.send(path, body)
+        return status, answer
 
     def query(self):
         return self.post("/api/query", {"question": _QUESTION, "pack_ids": [self.pack_id]})
@@ -94,7 +96,7 @@ def start(tmp_path, monkeypatch, serve, embedding):  # noqa: F811
 
 @pytest.mark.parametrize(("ending", "error"), [
     ("stop", "WriteLockWaitCancelledError"),
-    ("timeout", "TimeoutError"),
+    ("timeout", "WriteLockBusyError"),
 ])
 def test_a_busy_write_lock_leaves_a_warning_and_the_same_answer(start, ending, error):
     rest = start(**({"WRITE_LOCK_TIMEOUT": "1"} if ending == "timeout" else {}))
@@ -126,7 +128,7 @@ def test_a_busy_write_lock_leaves_a_warning_and_the_same_answer(start, ending, e
 
 
 def test_a_write_that_cannot_get_the_lock_is_refused_with_the_fixed_body(start):
-    """#927: a request without a pack_id waits for the lock before the builder runs."""
+    """#1054: the caller can send it again. A request without a pack_id waits before the builder runs."""
     rest = start(WRITE_LOCK_TIMEOUT="1")
     node = {"space": "resource", "node_type": "Document", "node_id": "doc-927", "properties": {"title": "t"}}
     edge = {"from_space": "resource", "from_id": "doc-945", "relation": "cites",
@@ -136,12 +138,9 @@ def test_a_write_that_cannot_get_the_lock_is_refused_with_the_fixed_body(start):
         fcntl.flock(holder, fcntl.LOCK_EX)
         for path, body in (("/api/nodes", node), ("/api/edges", edge)):
             for pack in ({}, {"pack_id": rest.pack_id}):
-                status, answer = rest.post(path, {**body, **pack})
-                assert status == 500, answer
-                assert answer == {"detail": {
-                    "error": "the graph store did not confirm this write; see stores.graph for its status",
-                    "stores": {"graph": "error: TimeoutError"},
-                }}
+                status, headers, answer = rest.send(path, {**body, **pack})
+                assert (status, headers["Retry-After"]) == (503, "5"), answer
+                assert answer == {"detail": {"error": "the write did not start; send it again", "stores": {}}}
     assert rest.rows() == before
 
 

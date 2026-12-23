@@ -355,7 +355,8 @@ class TestProcessEndsDuringTheContentLoad:
 def test_an_item_that_is_no_object_is_refused_before_the_reservation(env, bad):
     """The load would stop at it, and so would each retry of the same request."""
     result = env.call("pack_create", {"title": "Pack 939", "pack_id": "p939", **bad})
-    assert result == {"error": "nodes and edges must be arrays of objects"}
+    assert set(result) == {"error", "edge_errors" if "edges" in bad else "node_errors"}
+    assert result["error"].startswith("no pack was created and nothing was written")
     assert env.rows() == [] and env.stored_nodes() == {}
 
 

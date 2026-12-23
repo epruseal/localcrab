@@ -181,14 +181,14 @@ class TestEdge:
         assert (pack.edges[0]["source_id"], pack.edges[0]["target_id"]) == ("e", "c")
         assert pack._eskip == {}
 
-    def test_invalid_retargeted_edge_uses_the_retargeted_key(self, pack):
+    def test_invalid_retargeted_edge_uses_the_key_of_the_caller(self, pack):
         pack.node("lv", "L", "Lever", "lever")
         pack.node("r", "R", "Document", "resource")
         pack.node("e", "E", "Evidence", "evidence")
         pack._ev_of["r"] = ["e"]
         pack.edge("lv", "r", "invalid")
         assert pack.edges == []
-        assert pack._eskip == {("invalid", "lever", "evidence"): 1}
+        assert pack._eskip == {("invalid", "lever", "resource"): 1}
 
     def test_claim_to_evidence_keeps_direction_for_loader_reversal(self, pack):
         """KEEP 공간쌍. 파일에는 claim->evidence 로 적히고 적재기가 뒤집는다 —
@@ -232,7 +232,7 @@ class TestEdgeUsesLoaderMappingBeforeFix:
     """
 
     MANIFEST_AUDIT_ROWS = [
-        ("lever", "outcome", "AFFECTS", "optimizes", False),
+        ("lever", "outcome", "AFFECTS", "affects", False),
         ("concept", "concept", "HAS_ASSEMBLY", "part_of", True),
         ("concept", "concept", "HAS_PART", "part_of", True),
         ("concept", "concept", "INSTANCE_OF", "subclass_of", False),
@@ -246,9 +246,9 @@ class TestEdgeUsesLoaderMappingBeforeFix:
         ("policy", "resource", "CONSTRAINS", "restricts", False),
         ("resource", "evidence", "CITES", "derived_from", False),
         ("resource", "evidence", "SUPPORTS", "derived_from", False),
-        ("concept", "concept", "DEPENDS_ON", "related_to", False),
+        ("concept", "concept", "DEPENDS_ON", "depends_on", False),
         ("lever", "outcome", "STABILIZES", "stabilizes", False),
-        ("policy", "evidence", "SUPPORTS", "cites", False),
+        ("policy", "evidence", "SUPPORTS", "supports", False),
     ]
 
     @pytest.mark.parametrize(
@@ -481,11 +481,11 @@ class TestEv:
         pack.ev("e2", doc, "2", "b")
         assert [c["metadata"]["evidence_index"] for c in pack.chunks] == [1, 2]
 
-    def test_char_end_is_untrimmed_length(self, pack):
-        """text 는 strip 해서 싣지만 char_end 는 원문 길이다(characterization)."""
+    def test_text_is_trimmed_and_its_own_length_is_not_a_place(self, pack):
+        """청크 자신의 길이를 원본의 자리처럼 적지 않는다(#1092)."""
         doc = pack.resource("d", "문서")
         pack.ev("e1", doc, "라벨", "  ab  ")
-        assert pack.chunks[0]["metadata"]["char_end"] == 6
+        assert not {"char_start", "char_end"} & pack.chunks[0]["metadata"].keys()
         assert pack.chunks[0]["text"] == "ab"
 
     def test_contains_edge_is_an_exact_match_so_no_source_label(self, pack):
@@ -526,24 +526,25 @@ class TestValidateRemapHazard:
         `except Exception: _NTO = None` 으로 삼켰기 때문에, 적재기를 import 할 수 없는
         빌드 환경(= 대부분)에서는 통째로 건너뛰었다. 표가 schema 로 오면서 항상 돈다.
         """
-        assert NODE_TYPE_OVERRIDE["TextUnit"] == ("concept", "Topic")
-        pack.node("n1", "L", "TextUnit", "evidence")
+        assert NODE_TYPE_OVERRIDE["Entity"] == ("concept", "Concept")
+        pack.node("n1", "L", "Entity", "evidence")
         pack.validate()
         assert "remap 함정" in capsys.readouterr().out
 
     def test_hazard_blocks_in_strict_mode(self, pack):
-        pack.node("n1", "L", "TextUnit", "evidence")
+        pack.node("n1", "L", "Entity", "evidence")
         with pytest.raises(ValueError, match="remap 함정"):
             pack.validate(strict=True)
 
-    def test_matching_type_is_not_a_hazard(self, pack, capsys):
-        pack.node("n1", "L", "TextEvidence", "evidence")
+    @pytest.mark.parametrize("node_type", ["TextEvidence", "TextUnit"])
+    def test_matching_type_is_not_a_hazard(self, pack, capsys, node_type):
+        pack.node("n1", "L", node_type, "evidence")
         pack.validate()
         assert "remap 함정" not in capsys.readouterr().out
 
     def test_strict_can_be_enabled_by_env(self, pack, monkeypatch):
         monkeypatch.setenv("PACK_LIB_STRICT", "1")
-        pack.node("n1", "L", "TextUnit", "evidence")
+        pack.node("n1", "L", "Entity", "evidence")
         with pytest.raises(ValueError):
             pack.validate()
 
@@ -719,7 +720,7 @@ class TestSave:
         assert len(list(iter_jsonl(pack.out / "edges.jsonl"))) == 1
 
     def test_save_runs_validate(self, pack):
-        pack.node("n1", "L", "TextUnit", "evidence")
+        pack.node("n1", "L", "Entity", "evidence")
         with pytest.raises(ValueError, match="remap 함정"):
             pack.validate(strict=True)
 
@@ -781,9 +782,7 @@ class TestRecordStructureMatchesTheSchema:
 
     def test_chunk_metadata_carries_the_documented_fields(self, built):
         meta = built.chunks[0]["metadata"]
-        assert set(meta) == {"evidence_index", "char_start", "char_end",
-                             "source_package_title", "page"}
-        assert meta["char_start"] == 0
+        assert set(meta) == {"evidence_index", "source_package_title", "page"}
         assert meta["source_package_title"] == built.title
 
     def test_edge_endpoints_are_not_swapped(self, pack):
@@ -954,8 +953,8 @@ class TestDiagnosticsReportRealNumbers:
                 assert f"'{sp}'" in line, f"{sp} 가 빈 space 목록에서 빠졌다"
 
     def test_remap_hazard_count_is_reported(self, pack, capsys):
-        pack.node("n1", "L", "TextUnit", "evidence")
-        pack.node("n2", "L", "TextUnit", "evidence")
+        pack.node("n1", "L", "Entity", "evidence")
+        pack.node("n2", "L", "Entity", "evidence")
         pack.validate()
         assert "remap 함정 2건" in capsys.readouterr().out
 
@@ -1119,7 +1118,7 @@ class TestDiagnosticsReportRealNumbers:
         else:
             # hazard 키는 (선언 space, node_type, 로더 space) 라 **서로 다른 node_type** 9종이
             # 필요하다. 같은 타입 9개는 1종으로 합쳐져 캡이 관측되지 않는다.
-            types = [nt for nt, v in NODE_TYPE_OVERRIDE.items() if v[0] != "evidence"][:9]
+            types = [nt for nt, v in NODE_TYPE_OVERRIDE.items() if v[0] != "evidence" and nt != "TextUnit"][:9]
             assert len(types) == 9
             for i, nt in enumerate(types):
                 pack.node(f"n{i}", f"L{i}", nt, "evidence")
@@ -1139,7 +1138,7 @@ class TestDiagnosticsReportRealNumbers:
         pack.node("a", "A", "Concept", "concept")
         pack.node("b", "B", "Evidence", "evidence")
         pack.edge("a", "b", "SHOWN_IN")            # 정규화
-        pack.node("n1", "L", "TextUnit", "evidence")   # remap 함정
+        pack.node("n1", "L", "Entity", "evidence")   # remap 함정
         pack.edge("ghost-a", "ghost-b", "related_to")
         pack.node("ghost-a", "A", "Concept", "concept")
         pack.node("ghost-b", "B", "Evidence", "evidence")   # grammar 위반(우회 통과분)
@@ -1147,7 +1146,7 @@ class TestDiagnosticsReportRealNumbers:
         out = capsys.readouterr().out
         assert "concept→evidence" in out, "위반·치환 줄에 공간쌍이 나와야 한다"
         assert "SHOWN_IN" in out, "치환 줄에 원본 라벨이 나와야 한다"
-        assert "node_type='TextUnit'" in out, "함정 줄에 문제의 node_type 이 나와야 한다"
+        assert "node_type='Entity'" in out, "함정 줄에 문제의 node_type 이 나와야 한다"
 
     def test_fix_detail_line_shows_the_pair_in_the_edge_direction(self, pack, capsys):
         """정규화 상세줄의 공간쌍 방향을 **그 줄만 특정해** 못박는다.
@@ -1203,15 +1202,15 @@ class TestDiagnosticsReportRealNumbers:
     def test_hazard_detail_names_the_loader_space_not_the_declared_one(
             self, pack, capsys):
         """함정 줄은 `선언 space -> 로더 space` 를 보여준다. 두 값이 뒤바뀌면 무의미하다."""
-        pack.node("n1", "L", "TextUnit", "evidence")
+        pack.node("n1", "L", "Entity", "evidence")
         pack.validate()
         line = next(ln for ln in capsys.readouterr().out.splitlines()
-                    if "node_type='TextUnit'" in ln)
+                    if "node_type='Entity'" in ln)
         assert "선언 evidence" in line and "로더 concept" in line
 
     def test_multiple_errors_are_joined_not_truncated(self, pack):
         """차단 사유가 여럿이면 전부 보여야 한다 — 하나만 고치고 다시 도는 낭비를 막는다."""
-        pack.node("n1", "L", "TextUnit", "evidence")
+        pack.node("n1", "L", "Entity", "evidence")
         pack.nodes[0]["brand"] = "Yamaha"
         with pytest.raises(ValueError) as ei:
             pack.validate(strict=True)
@@ -1315,7 +1314,8 @@ class TestDefaults:
         "__init__": {"source_type": "reference-public", "out_root": None},
         "node": {"props": None},
         "edge": {"props": None},
-        "ev": {"extra": None, "ntype": "TextEvidence", "node_props": None},
+        "ev": {"extra": None, "ntype": "TextEvidence", "node_props": None,
+               "provenance": None},
         "resource": {"nt": "Document", "props": None},
         "subject": {"nt": "Org", "props": None},
         "concept": {"desc": ""},

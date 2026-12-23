@@ -83,12 +83,14 @@ from typing import Any
 
 from opencrab.auth import Principal
 from opencrab.common.pack_tags import canonicalize_pack_alias, strip_retired_keys
-from opencrab.grammar.validator import validate_edge, validate_node, validate_node_properties
+from opencrab.grammar import causal
+from opencrab.grammar.validator import validate_edge, validate_node
 from opencrab.observability.error_origin import type_or_action
 from opencrab.pack.fork_remap import (
     REFERENCE_KEYS,
     build_mapping,
     new_salt,
+    remap_evidence_ids,
     remap_id,
     remap_props,
     remap_vector_metadata,
@@ -386,6 +388,11 @@ def _import_vectors(
         return landed
 
 
+def _edge_triple(row: dict[str, Any]) -> tuple[str | None, str, str | None]:
+    """The space, the relation and the space of an exported edge row."""
+    return (row.get("source_props") or {}).get("space"), row.get("relation") or "", (row.get("target_props") or {}).get("space")
+
+
 def _h4_verify(
     graph: Any, docs: Any, vector: Any, *,
     dst: str, mapping: dict[str, str],
@@ -395,6 +402,7 @@ def _h4_verify(
     version_sources: int = 0,
     version_revisions: set[str] | None = None,
     version_edges: int = 0,
+    copied_nodes: set[str] | None = None,
 ) -> list[str]:
     """Re-read the just-written copy and confirm design §4-A predicates 1-2
     against it. Returns a list of hit descriptions (empty = clean). Limits
@@ -407,6 +415,9 @@ def _h4_verify(
     ``version_edges`` is the number of their edges. With revisions, the edge read also gets the
     edges at revisions, so a general edge to a revision is read again. The scan skips the edges
     from a revision, because the version path copies them without change.
+
+    ``copied_nodes`` are the source ids of all copied graph nodes. The ``evidence_ids`` of a causal
+    edge must not have one of them (#1091).
     """
     mapping_keys = set(mapping.keys())
     hits: list[str] = []
@@ -431,6 +442,9 @@ def _h4_verify(
                 continue
             rel_props = row.get("rel_props") or {}
             hits.extend(_h4_scan(rel_props, mapping_keys, src_pack_id))
+            if causal.is_causal(*_edge_triple(row)):
+                hits.extend(f"evidence_ids has {node_id!r} (unremapped source-space id)"
+                            for node_id in causal.evidence_ids(rel_props) if node_id in (copied_nodes or ()))
             for endpoint_key in ("source_props", "target_props"):
                 endpoint_id = (row.get(endpoint_key) or {}).get("id")
                 if isinstance(endpoint_id, str) and endpoint_id in mapping_keys:
@@ -996,11 +1010,7 @@ def _fork_pack_inner(
                 f"({seen_node_types[node_id]!r} and {node_type!r})"
             )
         seen_node_types[node_id] = node_type
-        grammar = validate_node(space, node_type)
-        if grammar.valid:
-            prop_result = validate_node_properties(node_type, props)
-            grammar = prop_result
-        if not grammar.valid:
+        if not validate_node(space, node_type, props).valid:
             node_errors.append(f"node {node_id!r} failed grammar validation; skipped (Tier 1)")
             continue
         try:
@@ -1232,6 +1242,8 @@ def _fork_pack_inner(
     if vcol is not None:
         # General content that refers to a version row gets the id of the copied row.
         mapping.update(vcol.mapping)
+    # The graph nodes of the copy. ``mapping`` also has ids that are only sources.
+    copied_nodes = surviving_node_ids | (set(vcol.targets) | set(vcol.revisions) if vcol is not None else set())
 
     # ---------------- §5-1 step 6b: vector classification (uses mapping) ----------------
     # Positive-check philosophy per record, mirroring _fork_leg_ok's own
@@ -2011,6 +2023,9 @@ def _fork_pack_inner(
                 # already used for the §5-1 step 6 validate_edge() call above.
                 from_space = (record.get("source_props") or {}).get("space")
                 to_space = (record.get("target_props") or {}).get("space")
+                if causal.is_causal(from_space, record["relation"], to_space):
+                    rel_props, not_copied = remap_evidence_ids(rel_props, mapping, copied_nodes)
+                    unverified += not_copied
                 receipt = builder.add_edge(
                     from_space, new_from, record["relation"],
                     to_space, new_to,
@@ -2132,6 +2147,7 @@ def _fork_pack_inner(
                 version_sources=0 if vcol is None else len(vcol.new_sources),
                 version_revisions=set() if vcol is None else vcol.new_revisions,
                 version_edges=0 if vcol is None else vcol.revision_edges,
+                copied_nodes=copied_nodes,
             )
             if leaked:
                 tier2_failure = f"H4 post-write verification found leaked references: {leaked[:5]}"

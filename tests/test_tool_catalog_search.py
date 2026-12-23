@@ -48,6 +48,7 @@ _PACK_QUERY_EXPECTED = [
     "ontology_list_edges",
     "harness_promotion_apply",
     "ontology_record_versions",
+    "ontology_set_claim_status",
 ]
 
 
@@ -183,8 +184,9 @@ class TestToolSearchNormal:
 
     def test_result_carries_all_contract_fields(self):
         result = _search(_LOCAL, query="tool_search")
-        for field in ("catalog_version", "generated_at", "total_matched", "returned", "tools", "note"):
-            assert field in result
+        assert set(result) == {
+            "catalog_version", "generated_at", "total_matched", "returned", "tools", "note",
+        }
         entry = result["tools"][0]
         assert set(entry) == {"name", "description", "access", "requires_write_lock"}
 

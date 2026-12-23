@@ -80,7 +80,6 @@ def _stub_context(sql, **overrides):
         "docs": MagicMock(),
         "sql": sql,
         "builder": MagicMock(),
-        "rebac": MagicMock(),
         "impact": MagicMock(),
         "hybrid": MagicMock(),
         "billing": MagicMock(),
@@ -323,6 +322,28 @@ class TestDualConfigurationPins:
         )
         assert resp.status_code == 200
         assert resp.json()["result"]["protocolVersion"] == "2025-03-26"
+
+    @pytest.mark.parametrize("raw", ['"hello"', "null", "42", "true"], ids=["string", "null", "number", "bool"])
+    def test_scalar_body_400_invalid_request(self, client_dual, bootstrapped, raw):
+        """#1051: the legacy era gave this shape a 500."""
+        _, _, secret = bootstrapped
+        resp = client_dual.post(
+            "/mcp", content=raw, headers={**_auth(secret), "Content-Type": "application/json"}
+        )
+        assert resp.status_code == 400
+        assert resp.json() == _error_envelope(None, -32600, NON_OBJECT_BODY_MSG)
+
+    def test_a_batch_item_that_is_not_an_object_gets_its_own_error(self, client_dual, bootstrapped):
+        """#1051: one such item gave the whole batch a 500."""
+        _, _, secret = bootstrapped
+        resp = client_dual.post(
+            "/mcp", json=[1, {"jsonrpc": "2.0", "id": 7, "method": "ping"}, [], None], headers=_auth(secret)
+        )
+        assert resp.status_code == 200
+        refused = _error_envelope(None, -32600, "Invalid Request: the request must be a JSON object")
+        first, ping, *rest = resp.json()
+        assert [first, *rest] == [refused] * 3
+        assert ping["id"] == 7 and "result" in ping
 
     def test_legacy_batch_still_200_array(self, client_dual, bootstrapped):
         _, _, secret = bootstrapped

@@ -54,6 +54,7 @@ GOLDEN_TOOL_NAMES = [
     "ontology_get_source_range",
     "ontology_versions",
     "ontology_record_versions",
+    "ontology_set_claim_status",
 ]
 
 
@@ -153,8 +154,8 @@ class TestDispatchContract:
 class TestWriteLockCoverage:
     """Issue #65: WRITE_TOOLS used to be a hand-copied set in __init__.py that
     silently drifted from what handlers actually did — ontology_impact and
-    ontology_lever_simulate call save_impact()/save_simulation() (SQL INSERTs)
-    but were absent from the set, so dispatch_tool never locked around them.
+    ontology_lever_simulate wrote a row (until #1072) but were absent from the
+    set, so dispatch_tool never locked around them.
 
     WRITE_TOOLS is now *derived* from each handler's `@tool(..., writes=True)`
     declaration (see opencrab/mcp/tools/_registry.py). These tests pin that
@@ -191,8 +192,6 @@ class TestWriteLockCoverage:
     GOLDEN_WRITE_TOOL_NAMES = {
         "ontology_add_node",
         "ontology_add_edge",
-        "ontology_impact",
-        "ontology_lever_simulate",
         "schema_pack_install",
         "schema_pack_uninstall",
         "pack_create",
@@ -201,6 +200,7 @@ class TestWriteLockCoverage:
         "pack_publish",
         "pack_fork",
         "ontology_record_versions",
+        "ontology_set_claim_status",
     }
 
     def test_write_tools_matches_golden_list(self):
@@ -217,12 +217,12 @@ class TestWriteLockCoverage:
         declared_writers = {name for name, spec in _REGISTRY.items() if spec.writes}
         assert WRITE_TOOLS == declared_writers
 
-    def test_ontology_impact_and_lever_simulate_declared_as_writes(self):
-        """Regression pin for the exact #65 omission."""
-        from opencrab.mcp.tools._registry import _REGISTRY
+    def test_the_analysis_tools_are_read_tools(self):
+        """#1072: they store nothing, so they must not wait for a writer."""
+        from opencrab.mcp.tools._registry import _REGISTRY, AccessTier
 
-        assert _REGISTRY["ontology_impact"].writes is True
-        assert _REGISTRY["ontology_lever_simulate"].writes is True
+        for name in ("ontology_impact", "ontology_lever_simulate"):
+            assert (_REGISTRY[name].access, _REGISTRY[name].writes) == (AccessTier.READ, False)
 
     def test_dispatch_tool_holds_write_lock_iff_tool_declares_writes(self):
         """Behavioral: dispatch_tool must hold _write_lock while calling any

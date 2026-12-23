@@ -5,9 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+from collections import Counter
 from dataclasses import dataclass, field
 
+from opencrab.common import provenance
 from opencrab.pack import write_gate
+from opencrab.pack.schema import has_unknown_degree
 from opencrab.stores import _source_fts_sqlite
 from opencrab.versions.errors import VersionWriteError
 
@@ -26,6 +29,51 @@ def metadata(raw):
     except (TypeError, ValueError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+# 적재기와 쓰기 도구가 원문 행과 벡터 행에 붙이는 이름. 팩이 적은 뜻이 없어 없어져도 세지 않는다.
+_ROW_STAMPS = frozenset({*write_gate.SOURCE_STAMPED, *write_gate.NODE_STAMPED, 'pack', 'node_id', 'space', 'document_id', 'evidence_index',
+                         'char_start', 'char_end'})
+
+
+def _row_attributes(raw, slot, pack):
+    """행이 적은 속성의 자리와 값. 자리는 ``(이름, 출처 객체의 필드)``이고 보통 속성의 필드는 ``None``이다."""
+    for name, value in metadata(raw).items():
+        if name == provenance.KEY and isinstance(value, dict):
+            yield from (((name, part), v) for part, v in value.items() if not provenance.is_empty(v))
+        elif not (name in _ROW_STAMPS or provenance.is_empty(value) or (name == 'source_id' and value == slot)
+                  or (name == 'source' and value in (pack, *provenance.WRITER_NAMES))):
+            yield (name, None), value
+
+
+def _equal(kept, value):
+    return json.dumps(kept, sort_keys=True) == json.dumps(value, sort_keys=True)
+
+
+def _holds(props, place, value):
+    """``props``가 같은 이름이나 출처의 새 자리에 같은 값을 적었는지 본다."""
+    name, part = place
+    origin = provenance.stored(props)
+    if part is not None:
+        kept = origin.get(part)
+        if isinstance(kept, dict) and isinstance(value, dict):  # 옛 이름의 위치를 더해 적은 객체도 남은 것이다.
+            return all(k in kept and _equal(kept[k], v) for k, v in value.items())
+        return _equal(kept, value)
+    kept = props.get(name)
+    there, moved = provenance.new_place(name, origin), provenance.as_moved(name, value)
+    # 적재기는 원문 행의 목록과 객체를 글로 바꿔 적었다(``normalize.scalar_meta``).
+    return (_equal(kept, value) or (isinstance(kept, (list, dict)) and str(kept) == value)
+            or (moved is not None and _equal(there, moved)) or (provenance.is_url(there) and there == value))
+
+
+def _label(place):
+    """출력에 적는 이름. 객체의 필드와 같아 보이는 보통 이름은 따옴표로 감싸고, 글로 쓸 수 없는 문자는 이스케이프한다."""
+    name, part = place
+    if part is not None:
+        name = f'{name}.{part}'
+    elif name.startswith(f'{provenance.KEY}.'):
+        name = json.dumps(name)
+    return name.encode('utf-8', 'backslashreplace').decode()
 
 
 class Slots:
@@ -107,6 +155,23 @@ class Legacy:
         values = [row[0] for row in (*self.sources.values(), *self.vectors.values())] + self.removed
         return [i for i, text in enumerate(values) if text not in texts]
 
+    def attributes_lost(self, contents):
+        """전환이 지울 행에만 있는 속성의 이름과 행의 수(#1120). id가 같은 원문 행과 벡터 행은 하나로 센다.
+
+        행의 글을 담은 개정본이 모두 적었거나 남는 노드가 적은 속성은 없어지지 않는다.
+        """
+        revisions = [(content.properties, set(content.texts())) for content in contents]
+        lost = Counter()
+        for slot in self.sources.keys() | self.vectors.keys():
+            places = set()
+            for text, raw, _ in filter(None, (self.sources.get(slot), self.vectors.get(slot))):
+                holders = [props for props, texts in revisions if text in texts]
+                places.update(place for place, value in _row_attributes(raw, slot, self.pack)
+                              if not _holds(self.keep, place, value)
+                              and not (holders and all(_holds(props, place, value) for props in holders)))
+            lost.update(map(_label, places))
+        return dict(sorted(lost.items()))
+
     def reduce(self, wanted):
         if not self.nodes:
             if self.docs:
@@ -121,6 +186,8 @@ class Legacy:
         for name in ('owner_id', 'created_by'):
             if name in props:
                 self.keep[name] = props[name]
+        if 'degree' not in self.keep and has_unknown_degree(props):
+            self.keep['degree'] = props['degree']  # 입력에 없는 0은 바뀐 값도 없어질 글도 아니다(#1155).
         for index, (_, _, raw) in enumerate(self.nodes + self.docs):
             current = metadata(raw)
             if index == 0:

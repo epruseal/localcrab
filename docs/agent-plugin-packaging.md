@@ -28,7 +28,7 @@ pytest tests/test_agent_plugin_packaging.py tests/test_agent_plugin_smoke.py
 **자동(기본 경로)**: 이 패키지의 `mcp.json` 은 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`
 을 함께 실어 보낸다. 빈 `<DATA>` 에서 mcp.json env 그대로 최초 stdio 기동만
 하면 로컬 유저와 빈 스토어가 자체 생성된다. 게이트(opt-in="1", STORAGE_MODE=sqlite,
-LOCAL_DATA_DIR 명시·비공백·`?` 미포함, `<DATA>` 디렉터리 실재) 중 하나라도
+LOCAL_DATA_DIR 명시·비공백·`?` 미포함, `<DATA>` 디렉터리 실재, 없어진 저장소 파일 없음) 중 하나라도
 위반하면 조용한 폴백 대신 전용 오류로 기동을 거부한다. 생성 시 stderr 로
 경로·user_id 1줄 공지가 남는다.
 
@@ -143,14 +143,14 @@ CI 게이트는 항상 레퍼런스 클라이언트 스모크다(`tests/test_age
    조회 식별자는 설치 디렉터리명이 아니라 `plugin.json` 의 `name` 이다.
 3. **프로비저닝** — 자동 경로(기본): mcp.json 이 실어 보내는
    `OPENCRAB_BOOTSTRAP_ON_EMPTY=1` 그대로, **미리 만들어 둔 빈** `PLUGIN_DATA`
-   에서 최초 stdio 기동만 실행해 `<PLUGIN_DATA>/opencrab.db` 실재를 확인한다
+   에서 최초 stdio 기동만 실행해 `<PLUGIN_DATA>/single.db` 실재를 확인한다
    (수동 init 없이 기동만으로 성립). 두 가지를 주의한다. **디렉터리는 미리
    있어야 한다** — 서버는 자기 데이터 디렉터리를 만들지 않고, 클라이언트도 최초
    기동 전에는 만들어 두지 않아 없으면 기동이 실패한다(실측). 그리고 **서버가
    stderr 로 내는 생성 공지는 판정 근거로 쓰지 않는다** — 클라이언트가 MCP 서버
    자식의 stderr 를 호출자에게 넘겨주지 않아 관측할 수 없다(실측). 관측 가능한
    증거는 생성된 파일이다. 수동 경로도 병기 검증한다: 위 정본 `opencrab init`
-   명령을 별도의 빈 `PLUGIN_DATA` 에서 실행해 같은 `opencrab.db` 실재로 대체
+   명령을 별도의 빈 `PLUGIN_DATA` 에서 실행해 같은 `single.db` 실재로 대체
    경로가 여전히 유효함을 확인한다
 4. **실행+도구 노출** — **embedded agent turn 으로만 확인한다.**
    `mcp list`/`mcp probe` 는 쓰지 않는다: 두 명령은 설정 파일의 관리형
@@ -207,7 +207,7 @@ python scripts/verify_openclaw_e2e.py \
 러너는 격리 계약(스크래치 `HOME`, 스크래치 CWD, 허용목록 환경, 임시 루프백
 포트)을 스스로 지킨다. 수행 범위는 **1·2·4·5단계와 3단계의 자동 경로**다:
 설치, 발견, 빈 데이터 루트 확인, embedded turn, 자동 부트스트랩으로
-`opencrab.db` 가 생겼는지 확인, 사후 독립 조회, 증거 판정.
+`single.db` 가 생겼는지 확인, 사후 독립 조회, 증거 판정.
 
 **러너가 하지 않는 것 하나.** 3단계의 수동 `opencrab init` 병기 검증은 하지
 않는다 — 그 경로는 위 정본 명령으로 별도의 빈 데이터 루트에서 직접 확인한다.

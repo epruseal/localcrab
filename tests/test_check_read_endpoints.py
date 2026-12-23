@@ -282,11 +282,24 @@ def test_save_expected_writes_list_and_refuses_overwrite(server, tmp_path):
     assert saved.read_text() == "pack-a\npack-b\n"
 
 
-def test_empty_pack_list_round_trips_through_expected(server, tmp_path):
+@pytest.mark.parametrize("shape", ["mcp", "api"])
+def test_empty_pack_list_is_not_saved(server, tmp_path, capsys, shape):
     server.packs = []
     saved = tmp_path / "saved.txt"
-    assert _run(server, "mcp", "--save-expected", str(saved)) == 0
-    assert _run(server, "mcp", "--expected", str(saved)) == 0
+    assert _run(server, shape, "--save-expected", str(saved)) == 2
+    assert not saved.exists()
+    captured = capsys.readouterr()
+    assert "비어" in captured.err and "RESULT" not in captured.out
+    assert _run(server, shape) == 0  # 저장하지 않는 검사는 빈 목록을 거부하지 않는다
+
+
+@pytest.mark.parametrize("text", ["", "\n", " \n\n"])
+def test_empty_expected_file_is_refused_before_any_request(server, tmp_path, capsys, text):
+    expected = tmp_path / "expected.txt"
+    expected.write_text(text)
+    assert _run(server, "mcp", "--expected", str(expected)) == 2
+    assert server.requests == []
+    assert "팩 id가 없다" in capsys.readouterr().err
 
 
 def test_token_from_client_config(server, tmp_path, capsys):

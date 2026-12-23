@@ -38,6 +38,7 @@ if str(_TOOLS_PARENT) not in sys.path:
     sys.path.insert(0, str(_TOOLS_PARENT))
 
 from tools.openclaw_e2e import (  # noqa: E402  (sys.path 삽입 후 의도된 임포트 순서)
+    EMBED_DIM,
     MODEL_ID,
     DeterministicProvider,
     check_persisted,
@@ -102,10 +103,10 @@ def write_client_config(home: Path, port: int) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--plugin-dist", required=True, help="빌드된 plugin root (build_agent_plugin.py 산출물)")
-    ap.add_argument("--opencrab-bin", required=True, help="실제 opencrab 실행 파일의 절대 경로")
-    ap.add_argument("--client-bin", required=True, help="실 클라이언트 실행 파일의 절대 경로")
-    ap.add_argument("--scratch", required=True, help="스크래치 루트. 매 실행 초기화된다")
+    ap.add_argument("--plugin-dist", type=os.path.expanduser, required=True, help="빌드된 plugin root (build_agent_plugin.py 산출물)")
+    ap.add_argument("--opencrab-bin", type=os.path.expanduser, required=True, help="실제 opencrab 실행 파일의 절대 경로")
+    ap.add_argument("--client-bin", type=os.path.expanduser, required=True, help="실 클라이언트 실행 파일의 절대 경로")
+    ap.add_argument("--scratch", type=os.path.expanduser, required=True, help="스크래치 루트. 매 실행 초기화된다")
     ap.add_argument("--no-recorder", action="store_true",
                     help="경계 기록기를 빼고 돈다. 기동 경로에 하네스 코드가 남지 않으므로 "
                          "부작용 실재가 곧 인과 증거가 된다")
@@ -183,13 +184,16 @@ def main(argv: list[str] | None = None) -> int:
         # 원자적으로 하게 하고, 실제 bind 된 포트를 돌려받아 쓴다.
         port = provider.start(0)
         write_client_config(home, port)
+        # 단일 파일은 임베딩하지 못한 노드를 저장하지 않는다(#973). 운영자가 적는 자리에 가짜 임베딩 서버를 적는다.
+        env_file = plugin_data / "localcrab.env"
+        env_file.write_text(f"OPENAI_API_BASE=http://127.0.0.1:{port}/v1\nEMBED_DIM={EMBED_DIM}\n", encoding="utf-8")
 
         # 사전 조회를 여기서 하면 안 된다. 조회 자체가 스토어를 부트스트랩해버려서
         # "클라이언트의 최초 stdio 기동이 프로비저닝한다"(문서 3단계)는 관측 대상을
         # 없앤다. 대신 데이터 루트가 비었음을 확인한다 -- 스토어가 없으면 난수 노드도
         # 있을 수 없으므로 부재 확인으로 충분하고, 자동 부트스트랩 관측은 남는다.
         print("3/6 프로비저닝 -- 빈 데이터 루트에서 자동 부트스트랩이 되는지 본다")
-        leftover = sorted(p.name for p in plugin_data.iterdir())
+        leftover = sorted(p.name for p in plugin_data.iterdir() if p != env_file)
         if leftover:
             print(f"FAIL: 데이터 루트가 비어 있지 않다: {leftover}", file=sys.stderr)
             return 1
@@ -229,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     # 문서 3단계: 수동 init 없이 클라이언트의 최초 기동만으로 스토어가 생겼는가.
     # 서버가 stderr 로 내는 생성 공지는 여기서 관측할 수 없다 -- 클라이언트가 MCP 서버
     # 자식의 stderr 를 호출자에게 넘겨주지 않는다. 관측 가능한 증거는 생성된 파일이다.
-    db = plugin_data / "opencrab.db"
+    db = plugin_data / "single.db"
     print(f"     자동 프로비저닝: {db.name} 실재={db.exists()}")
     if not db.exists():
         print("FAIL: 클라이언트 기동만으로 스토어가 생기지 않았다", file=sys.stderr)

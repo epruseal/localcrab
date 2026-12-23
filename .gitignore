@@ -66,7 +66,7 @@ startmcp.sh
 # benchmark outputs (not part of source)
 outputs/
 
-# schema_pack_install 산출물 (biomedical)
+# 1.4.0까지의 schema_pack_install 산출물. 지금은 데이터 폴더에 쓴다(#1088)
 opencrab/schemas/types/Biomarker.yaml
 opencrab/schemas/types/ClinicalTrial.yaml
 opencrab/schemas/types/Disease.yaml

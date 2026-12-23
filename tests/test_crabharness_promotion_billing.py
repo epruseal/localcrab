@@ -144,7 +144,9 @@ class TestApplyPromotionPackageSubjectIdAudit:
         ):
             from crabharness.apply import apply_promotion_package
 
-            apply_promotion_package(package_path, dry_run=False, tenant_id="acme", subject_id="u1")
+            builder_instance.add_edge.return_value["warnings"] = ["one too many"]
+            result = apply_promotion_package(package_path, dry_run=False, tenant_id="acme", subject_id="u1")
+        assert result["edge_receipts"][0]["warnings"] == ["one too many"]  # #1093
         node_pack_id = builder_instance.add_node.call_args.kwargs["pack_id"]
         assert node_pack_id is not None
         assert builder_instance.add_edge.call_args.kwargs["pack_id"] == node_pack_id
@@ -182,7 +184,7 @@ class TestApplyPromotionPackageSubjectIdAudit:
             apply_promotion_package(package_path, dry_run=False)
         assert "subject_id" not in builder_instance.add_node.call_args.kwargs
         assert "subject_id" not in builder_instance.add_edge.call_args.kwargs
-        billing_instance.on_harness_apply.assert_called_once_with("default", None, "pkg-1", 1)
+        billing_instance.on_harness_apply.assert_called_once_with("default", None, "pkg-1", 1, 1)
 
 
 class TestApplyPromotionPackageBilling:
@@ -210,7 +212,7 @@ class TestApplyPromotionPackageBilling:
 
             result = apply_promotion_package(package_path, dry_run=False, tenant_id="acme", subject_id="u1")
         assert result["summary"]["nodes_written"] == 1
-        billing_instance.on_harness_apply.assert_called_once_with("acme", "u1", "pkg-1", 1)
+        billing_instance.on_harness_apply.assert_called_once_with("acme", "u1", "pkg-1", 1, 0)
         assert result["billing"] == {"billed_node_count": 1, "ok": True}
 
     def test_normal_billing_persist_failure_is_visible_in_result_not_just_a_log(self, tmp_path, monkeypatch, caplog):

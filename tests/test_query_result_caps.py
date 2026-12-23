@@ -650,12 +650,12 @@ _BASELINE_SHORT_RESPONSE = {
 
 
 class TestOntologyQueryDescription:
-    """The tool description is searched by ``tool_search`` and read by clients."""
+    """The full description is searched and returned by ``tool_search`` (#531)."""
 
     def _description(self) -> str:
-        from opencrab.mcp.tools import TOOL_SCHEMAS
+        from opencrab.mcp.tools._registry import _REGISTRY
 
-        return TOOL_SCHEMAS["ontology_query"]["description"]
+        return _REGISTRY["ontology_query"].details
 
     def test_description_states_the_pack_family_behavior(self):
         # #585: clients read this description, not the README, so it states the
@@ -773,8 +773,7 @@ class TestOntologyQueryHandler:
 
     @pytest.mark.parametrize("offset", [-1, True, "0"])
     def test_invalid_offset_is_rejected_by_handler(self, offset):
-        with pytest.raises(ValueError, match="offset must be an integer >= 0"):
-            _query([_qr("n1", "t")], offset=offset)
+        assert _query([_qr("n1", "t")], offset=offset) == {"error": "offset must be an integer >= 0"}
 
 
 # ---------------------------------------------------------------------------
@@ -1005,11 +1004,12 @@ class TestRealStores:
         response = _ask(stack, "gammatoken")
         item = _by_id(response, "src:nbr")
         assert item["source"] == "graph"
-        assert len(item["text"]) <= LIMIT
-        assert item["metadata"]["text"] == (BIG + " nbr")[:LIMIT]
+        assert item["text"] == item["metadata"]["text"] == (BIG + " nbr")[:LIMIT]
+        # #1068: the text is the stored body, not a copy that the leg had cut.
         assert item["truncation"]["fields"] == [
-            {"path": ["metadata", "text"], "original_chars": len(BIG + " nbr")}
+            {"path": path, "original_chars": len(BIG + " nbr")} for path in (["text"], ["metadata", "text"])
         ]
+        assert item["truncation"]["full_text_tool"] == "ontology_get_node"
         _assert_bounded(response)
         assert _get(stack, "src:nbr")["properties"]["text"] == BIG + " nbr"
 

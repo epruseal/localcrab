@@ -527,7 +527,7 @@ def test_import_vault_merges_collection_failures(import_mod, tmp_path, monkeypat
 
     monkeypatch.setattr(
         auth_mod, "require_local_principal",
-        lambda: Principal(user_id="test-user", is_local=True, disabled=False),
+        lambda _settings: Principal(user_id="test-user", is_local=True, disabled=False),
     )
 
     result = import_mod.import_vault(
@@ -550,11 +550,13 @@ def test_note_text_is_stored_under_the_target_pack(import_mod, tmp_path, monkeyp
     from opencrab.config import Settings
     from opencrab.pack.ownership import create_pack
     from opencrab.stores.factory import make_doc_store, make_sql_store
+    from tests._data_folder import add_empty_content_files
     from tests._pack_fixtures import ensure_test_user
 
     vault, data = tmp_path / "vault", tmp_path / "data"
     vault.mkdir()
     data.mkdir()
+    add_empty_content_files(data)
     note = _write_note(vault, "a.md")
     settings = Settings(LOCAL_DATA_DIR=str(data))
     monkeypatch.setattr(import_mod, "get_settings", lambda: settings)

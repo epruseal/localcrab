@@ -61,7 +61,6 @@ def _stub_context(hybrid_mock: MagicMock, sql: Any = None) -> dict:
         "docs": MagicMock(),
         "sql": sql if sql is not None else MagicMock(),
         "builder": MagicMock(),
-        "rebac": MagicMock(),
         "impact": MagicMock(),
         "hybrid": hybrid_mock,
         "billing": billing,
@@ -92,7 +91,10 @@ def test_query_limit_rejected_before_context(limit):
     from opencrab.mcp import tools
 
     with patch.object(tools, "_get_context") as context:
-        response = tools.dispatch_tool("ontology_query", {"question": "q", "limit": limit})
+        response = tools.ontology_query("q", limit=limit)
+        if limit is not None:  # The null of an optional argument is an omitted argument (#1177).
+            with pytest.raises(tools.ToolArgumentError, match="'limit' must be"):
+                tools.dispatch_tool("ontology_query", {"question": "q", "limit": limit})
 
     assert response == {"error": "limit must be an integer >= 1"}
     context.assert_not_called()

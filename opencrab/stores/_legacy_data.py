@@ -15,13 +15,15 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from opencrab.observability.error_origin import OperatorActionError
+
 if TYPE_CHECKING:
     from opencrab.config import Settings
 
 logger = logging.getLogger(__name__)
 
 
-class UnmigratedDataError(RuntimeError):
+class UnmigratedDataError(OperatorActionError):
     """데이터 폴더에 지운 백엔드의 데이터가 있고 그 자리를 이은 저장소는 비어 있다."""
 
 
@@ -56,8 +58,9 @@ def _connect_read_only(path: str | Path) -> sqlite3.Connection:
     """SQLite 파일을 만들거나 고치지 않고 연다.
 
     쓰는 프로세스가 없으면 -wal과 -journal이 없다. 그때 immutable로 열어야 WAL 모드 파일을 읽기만 해도
-    생기는 -shm과 -wal이 남지 않는다.
+    생기는 -shm과 -wal이 남지 않는다. 파일이 링크이면 SQLite는 곁파일을 링크가 가리키는 파일 옆에 둔다.
     """
+    path = os.path.realpath(path)
     in_use = any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-journal"))
     return sqlite3.connect(f"{Path(path).absolute().as_uri()}?{'mode=ro' if in_use else 'immutable=1'}", uri=True)
 

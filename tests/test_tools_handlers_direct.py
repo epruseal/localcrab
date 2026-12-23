@@ -10,10 +10,8 @@ tests/test_mcp_pack_aware.py:
   - schema_pack_list/install/uninstall, content_pack_list
   - _get_context's real body (no mocking of _get_context itself)
 
-schema_pack_install/uninstall write to a hardcoded real directory
-(opencrab/schemas/types/) with no dependency injection — tests here patch
-opencrab.schemas.pack_registry's functions rather than calling them for
-real, so the MCP wrapper's delegation is verified without mutating the repo.
+The schema_pack tests here patch opencrab.schemas.pack_registry and look only
+at the delegation. tests/test_schema_packs_1088.py runs the real functions.
 """
 from __future__ import annotations
 
@@ -53,7 +51,6 @@ def _base_ctx(**overrides):
         "docs": MagicMock(),
         "sql": MagicMock(),
         "builder": MagicMock(),
-        "rebac": MagicMock(),
         "impact": MagicMock(),
         "hybrid": MagicMock(),
         "billing": MagicMock(),
@@ -131,7 +128,7 @@ def _real_local_graph(tmp_path):
 def _reg_row(pack_id, title="", description=""):
     """A ``list_packs_for`` row shape (opencrab.pack.ownership._row_to_dict)
     -- see tests/test_content_pack_list_query.py for the full query/ranking
-    contract; this module's tests only cover the plumbing (title-stripping,
+    contract; this module's tests only cover the plumbing (title,
     fallback, the #146 registry-is-the-source join)."""
     return {
         "pack_id": pack_id,
@@ -147,15 +144,15 @@ def _reg_row(pack_id, title="", description=""):
 
 
 class TestContentPackList:
-    def test_normal_strips_pack_suffix_from_title(self):
+    def test_normal_shows_the_registry_title_as_it_is(self):
         graph = MagicMock()
         graph.available = True
         graph.list_packs.return_value = [
-            {"pack_id": "biomed", "node_count": 5, "sample_title": "Biomed ontology pack"},
+            {"pack_id": "biomed", "node_count": 5},
         ]
         with (
             patch("opencrab.mcp.tools._get_context") as mock_ctx,
-            patch("opencrab.pack.ownership.list_packs_for", return_value=[_reg_row("biomed")]),
+            patch("opencrab.pack.ownership.list_packs_for", return_value=[_reg_row("biomed", "Biomed ontology pack")]),
         ):
             mock_ctx.return_value = _base_ctx(graph=graph)
             result = content_pack_list(min_nodes=1)
@@ -163,14 +160,14 @@ class TestContentPackList:
             "total": 1,
             "node_count_known": True,
             "min_nodes_applied": True,
-            "packs": [{"pack_id": "biomed", "node_count": 5, "title": "Biomed", "is_owner": True,
+            "packs": [{"pack_id": "biomed", "node_count": 5, "title": "Biomed ontology pack", "is_owner": True,
                        "created_at": None, "ingested_at": None, "updated_at": None}],
         }
 
     def test_normal_falls_back_to_pack_id_when_no_title(self):
         graph = MagicMock()
         graph.available = True
-        graph.list_packs.return_value = [{"pack_id": "p1", "node_count": 2, "sample_title": ""}]
+        graph.list_packs.return_value = [{"pack_id": "p1", "node_count": 2}]
         with (
             patch("opencrab.mcp.tools._get_context") as mock_ctx,
             patch("opencrab.pack.ownership.list_packs_for", return_value=[_reg_row("p1")]),
@@ -186,8 +183,8 @@ class TestContentPackList:
         graph = MagicMock()
         graph.available = True
         graph.list_packs.return_value = [
-            {"pack_id": "mine", "node_count": 1, "sample_title": ""},
-            {"pack_id": "not-mine", "node_count": 1, "sample_title": ""},
+            {"pack_id": "mine", "node_count": 1},
+            {"pack_id": "not-mine", "node_count": 1},
         ]
         with (
             patch("opencrab.mcp.tools._get_context") as mock_ctx,
@@ -243,13 +240,13 @@ class TestSchemaPackDelegation:
                 "schema_pack_uninstall", {"name": "biomedical", "force": True}
             )
         assert result == {"removed": ["Gene.yaml"], "kept": []}
-        mock_uninstall.assert_called_once_with("biomedical", True)
+        assert mock_uninstall.call_args.args[:2] == ("biomedical", True)
 
     def test_schema_pack_uninstall_defaults_force_false(self):
         with patch("opencrab.schemas.pack_registry.uninstall_pack") as mock_uninstall:
             mock_uninstall.return_value = {"removed": [], "kept": ["Gene.yaml"]}
             dispatch_tool("schema_pack_uninstall", {"name": "biomedical"})
-        mock_uninstall.assert_called_once_with("biomedical", False)
+        assert mock_uninstall.call_args.args[:2] == ("biomedical", False)
 
 
 # ---------------------------------------------------------------------------
@@ -1785,7 +1782,7 @@ class TestHarnessPromotionApply:
             mock_ctx.return_value = _base_ctx(builder=builder, billing=billing, sql=sql)
             with principal_scope(Principal(user_id="u1", is_local=True, disabled=False)):
                 harness_promotion_apply(_VALID_PACKAGE, dry_run=False)
-        billing.on_harness_apply.assert_called_once_with("default", "u1", "pkg-1", 1)
+        billing.on_harness_apply.assert_called_once_with("default", "u1", "pkg-1", 1, 0)
 
     def test_normal_pack_id_reaches_every_node_and_edge_write(self):
         """Issue #119: subject_id reached on_harness_apply (billing) but never
@@ -1963,7 +1960,7 @@ class TestHarnessPromotionApply:
             )
             result = harness_promotion_apply(package, dry_run=False)
         assert len(result["node_receipts"]) == 2
-        billing.on_harness_apply.assert_called_once_with("default", "test-user", "pkg-1", 1)
+        billing.on_harness_apply.assert_called_once_with("default", "test-user", "pkg-1", 1, 0)
 
     def test_error_apply_node_and_edge_write_failures_recorded(self):
         """Real (non-dry-run) write failures for both nodes and edges are
@@ -2119,17 +2116,21 @@ class TestHarnessPromotionApply:
         assert {k: stored[k] for k in props} == props
 
     def test_normal_edge_properties_match_ontology_add_edge(self, real_stack):
-        """Same input, surrogate character included, stores the same
-        properties through the promotion path and through ontology_add_edge."""
+        """The same input stores the same properties through the promotion path and through
+        ontology_add_edge. Both refuse a lone surrogate (#1166)."""
         from opencrab.mcp.tools import ontology_add_edge, ontology_add_node
 
         ctx, graph = real_stack
-        props = {"confidence": 0.5, "note": "a\ud800b", "nested": {"s": "x\ud800y"}}
+        props = {"confidence": 0.5, "note": "ab", "nested": {"s": "xy"}}
         with patch("opencrab.mcp.tools._get_context", return_value=ctx):
             promoted = harness_promotion_apply(self._edge_package("b1", "b2", props))
             ontology_add_node("resource", "Dataset", "c1")
             ontology_add_node("resource", "Dataset", "c2")
             direct = ontology_add_edge("resource", "c1", "cites", "resource", "c2", props)
+            lone = {"note": "a\ud800b"}
+            [refused] = harness_promotion_apply(self._edge_package("b1", "b2", lone))["errors"]
+            assert refused["error"] == (
+                "edges[0]: " + ontology_add_edge("resource", "c1", "cites", "resource", "c2", lone)["error"])
         assert promoted["errors"] == []
         assert "error" not in direct
 
@@ -2138,7 +2139,7 @@ class TestHarnessPromotionApply:
 
         via_harness = own(self._stored(graph, "b1", "b2"))
         via_tool = own(self._stored(graph, "c1", "c2"))
-        assert via_harness["note"] == "a?b"
+        assert via_harness["note"] == "ab"
         assert via_harness == via_tool
 
     def test_error_edge_reserved_property_is_rejected_by_store_rule(self, real_stack):
@@ -2150,7 +2151,7 @@ class TestHarnessPromotionApply:
                 self._edge_package("d1", "d2", {"edge_key": "forged"})
             )
         assert result["summary"]["edges_written"] == 0
-        assert [e["edge"] for e in result["errors"]] == ["d1-[cites]->d2"]
+        assert result["errors"] == [{"index": 0, "error": "edges[0]: property 'edge_key': reserved graph property"}]
         assert self._stored(graph, "d1", "d2") is None
 
     def test_normal_edge_without_properties_matches_ontology_add_edge(self, real_stack):
@@ -2324,7 +2325,7 @@ class TestGetContextRealWiring:
             assert result["packs"] == []
             assert set(tools_mod._context.keys()) == {
                 "graph", "vector", "docs", "sql",
-                "builder", "rebac", "impact", "hybrid", "billing",
+                "builder", "impact", "hybrid", "billing",
             }
         finally:
             tools_mod._context.clear()

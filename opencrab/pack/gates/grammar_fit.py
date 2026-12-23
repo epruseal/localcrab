@@ -42,12 +42,12 @@ def resolve_effective_space(space: str, node_type: str) -> str:
 
 
 def effective_spaces(nodes) -> dict[str, str]:
-    """id -> effective space 맵."""
-    return {
-        n["id"]: resolve_effective_space(n.get("space", "concept"),
-                                         n.get("node_type", "Concept"))
-        for n in nodes
-    }
+    """id -> effective space 맵. 같은 id의 행이 여럿이면 적재기처럼 첫 행을 쓴다(#1168)."""
+    spaces: dict[str, str] = {}
+    for n in nodes:
+        spaces.setdefault(n["id"], resolve_effective_space(n.get("space", "concept"),
+                                                          n.get("node_type", "Concept")))
+    return spaces
 
 
 def fits(label: str, ss: str, ts: str) -> bool:

@@ -10,6 +10,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import uuid
@@ -382,9 +383,9 @@ def test_no_sort_directory_skips_the_build(pair, monkeypatch, caplog):
     from opencrab.stores import local_graph_store
 
     graph, _docs = pair
-    assert local_graph_store._sort_file_dir_writable()
+    assert local_graph_store.sort_file_dir_writable()
     monkeypatch.setattr(local_graph_store.os, "access", lambda *_args, **_kwargs: False)
-    assert not local_graph_store._sort_file_dir_writable()
+    assert not local_graph_store.sort_file_dir_writable()
     with caplog.at_level(logging.WARNING, logger="opencrab.stores.local_graph_store"):
         for i in range(2):
             graph.upsert_node("Document", f"n{i}", {"pack_id": "p"})
@@ -511,7 +512,7 @@ def test_single_file_delete_scope_is_equal_and_searches_the_index(root, atomic):
             finally:
                 conn.set_trace_callback(None)
             return ({key: sorted(rows) for key, rows in result.items()},
-                    [sql for sql in seen if "FROM graph_edges WHERE" in sql and "json_extract" in sql])
+                    [sql for sql in seen if re.search(r"FROM (main\.)?graph_edges WHERE", sql) and "json_extract" in sql])
 
         with_index, statements = scope()
         assert len(statements) == (1 if atomic else 0), statements
@@ -787,7 +788,9 @@ def test_product_writer_reports_a_lost_build_and_a_resend_is_stored(tmp_path, mo
                 assert lost.ingest_err == 1
             else:
                 assert not any(store_write_succeeded(lost, key) for key in lost), lost
-            assert rows() == before and not conn.in_transaction
+            # 적재기는 행을 저장하지 못해도 시작과 끝을 한 줄씩 남긴다(#1197).
+            kept = {**before, "audit_log": before["audit_log"] + (2 if kind == "loader" else 0)}
+            assert rows() == kept and not conn.in_transaction
             sent = write()
             if kind == "loader":
                 assert sent.ingest_err == 0
@@ -795,7 +798,7 @@ def test_product_writer_reports_a_lost_build_and_a_resend_is_stored(tmp_path, mo
                 assert store_write_succeeded(sent, "graph"), sent
             after = rows()
         # audit_log는 성공한 쓰기마다 늘고, 같은 노드의 재전송은 새 행을 만들지 않는다.
-        assert after["audit_log"] > before["audit_log"]
+        assert after["audit_log"] > kept["audit_log"]
         grown = {"node": "graph_nodes", "edge": "graph_edges", "source": "doc_sources", "loader": "graph_nodes"}
         if kind in grown:
             assert after[grown[kind]] == before[grown[kind]] + 1

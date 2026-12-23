@@ -1564,37 +1564,6 @@ def test_single_backfill_space_stays_refused(tmp_path, monkeypatch, capsys):
     assert _names(built.root) == before
 
 
-def test_single_admin_cli_backfill_pack_id_refusals(tmp_path, monkeypatch):
-    """T-E8(c)(d): 관리 CLI backfill-pack-id는 단일 모드에서 거부된다. 이 거부를 고정한다.
-
-    (c) graph.db가 없으면 종료 코드 1이고 graph.db를 만들지 않는다.
-    (d) graph.db가 있으면 write.lock 앞에서 명시 문구(SINGLE_SQLITE_FILE is set)로 종료 코드 1이고 graph.db가
-        그대로다. 옛 파일로 만든 계획을 단일 그래프에 쓰는 오사용을 막는 거부다(#671 D10).
-    """
-    import hashlib
-
-    from click.testing import CliRunner
-
-    from opencrab.cli import main
-
-    built = _authorized_root(tmp_path, monkeypatch)
-    _single_env(monkeypatch, built.root)
-    runner = CliRunner()
-    before = _names(built.root)
-    result = runner.invoke(main, ["packs", "backfill-pack-id", "--apply"])
-    assert result.exit_code == 1, (result.exit_code, result.output)
-    assert not (built.root / "graph.db").exists()
-    assert _names(built.root) == before
-
-    shutil.copy2(tmp_path / "live" / "graph.db", built.root / "graph.db")
-    digest = hashlib.sha256((built.root / "graph.db").read_bytes()).hexdigest()
-    result = runner.invoke(main, ["packs", "backfill-pack-id", "--apply"])
-    assert result.exit_code == 1, (result.exit_code, result.output, result.exception)
-    assert "SINGLE_SQLITE_FILE is set" in " ".join(result.output.split())
-    assert not (built.root / "write.lock").exists()
-    assert hashlib.sha256((built.root / "graph.db").read_bytes()).hexdigest() == digest
-
-
 def test_single_delete_and_fork_preflight_on_the_published_root(tmp_path, monkeypatch):
     """게시 root에서 fork가 일반 사전 검사를 거치고(#844), 원본 팩의 원자 삭제를 확인한다.
 
@@ -1642,10 +1611,10 @@ _REFUSAL = "single SQLite file requires shared connection"
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 _GUARD_TARGETS = [
     "guard", "sqlstore", "graph", "doc", "vector",
-    "fwd_sqlite_conn", "fwd_vec_sqlite_conn", "cleanup_rw", "quantization_connect",
+    "fwd_sqlite_conn", "fwd_vec_sqlite_conn", "quantization_connect",
 ]
 _RECOVERY_TARGETS = [
-    "guard", "sqlstore", "fwd_sqlite_conn", "fwd_vec_sqlite_conn", "cleanup_rw", "quantization_connect",
+    "guard", "sqlstore", "fwd_sqlite_conn", "fwd_vec_sqlite_conn", "quantization_connect",
 ]
 # 다섯 파일 저장소 생성자는 판정 불가에서 예외를 올리지 않고 비가용이 된다(#671). 나머지는 예외를 그대로 받는다.
 _CTOR_TARGETS = ["sqlstore", "graph", "doc", "vector"]
@@ -1933,8 +1902,6 @@ def _call_target(target: str, path, *, create_tables: bool = True):
         return _script("migrate_sqlite_to_pg")._sqlite_conn(text)
     if target == "fwd_vec_sqlite_conn":
         return _script("migrate_sqlite_to_pg")._vec_sqlite_conn(text)
-    if target == "cleanup_rw":
-        return _script("cleanup_openclaw_heartbeat_493")._rw(Path(text))
     if target == "quantization_connect":
         return _script("migrate_add_binary_quantization")._connect(text)
     raise AssertionError(target)
@@ -1948,7 +1915,7 @@ def _close_result(result) -> None:
 
 @pytest.mark.parametrize("target", _GUARD_TARGETS)
 def test_unmanaged_check_refuses_locked_marker_db(tmp_path, monkeypatch, fast_guard, target):
-    """V1: 롤백 DB가 잠겨 있어도 표식이 있으면 아홉 진입점이 모두 거부한다. 파일은 그대로다.
+    """V1: 롤백 DB가 잠겨 있어도 표식이 있으면 모든 진입점이 거부한다. 파일은 그대로다.
 
     호출자가 받은 예외는 검사 자신의 예외 객체다.
     """
@@ -2273,7 +2240,10 @@ def test_five_file_store_still_refuses_marked_file(tmp_path, fast_guard, target,
 
 
 def test_single_mode_billing_check_stays_strict(tmp_path, fast_guard):
-    """T7: allow_single_root=True로 만드는 단일 모드 billing은 판정 불가에서 예외를 올리고 listener를 갖지 않는다."""
+    """T7: allow_single_root=True로 만드는 단일 모드 billing은 판정 불가에서 예외를 올리고 listener를 갖지 않는다.
+
+    보통의 저장소는 폴더가 단일 파일이 되었는지 보는 listener 하나만 갖는다(#973).
+    """
     from opencrab.stores.sql_store import SQLStore
 
     corrupt = tmp_path / "corrupt.db"
@@ -2281,11 +2251,11 @@ def test_single_mode_billing_check_stays_strict(tmp_path, fast_guard):
     with pytest.raises(sqlite3.DatabaseError):
         SQLStore(f"sqlite:///{corrupt}", create_tables=False, allow_single_root=True)
     plain = _make_db(tmp_path / "plain.db", "delete", False)
-    for kwargs in ({}, {"allow_single_root": True}):
+    for kwargs, listeners in (({}, 1), ({"allow_single_root": True}, 0)):
         store = SQLStore(f"sqlite:///{plain}", create_tables=False, **kwargs)
         try:
             assert store.available is True
-            assert len(store._engine.dialect.dispatch.do_connect) == 0
+            assert len(store._engine.dialect.dispatch.do_connect) == listeners
         finally:
             store.close()
 
@@ -2309,7 +2279,7 @@ def test_refused_marked_billing_file_is_not_written_after_lock_release(tmp_path,
     try:
         assert store.available is False
         assert store._open_refusal is not None
-        assert len(store._engine.dialect.dispatch.do_connect) == 1
+        assert len(store._engine.dialect.dispatch.do_connect) == 2  # 폴더 검사(#973)와 파일 검사
         hooks = BillingHooks(store)
         assert hooks.tables_ready is False
         assert hooks.emit("node_write")["ok"] is False
@@ -2369,7 +2339,7 @@ def _build_refused_with_relative_url(tmp_path, monkeypatch, *, marker_in_a: bool
     finally:
         holder.stop()
     assert store._open_refusal is not None
-    assert len(store._engine.dialect.dispatch.do_connect) == 1
+    assert len(store._engine.dialect.dispatch.do_connect) == 2  # 폴더 검사(#973)와 파일 검사
     return store, a_path, b_dir
 
 

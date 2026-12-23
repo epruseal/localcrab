@@ -974,7 +974,8 @@ def test_loader_builder_rechecks_layout_after_embedding(tmp_path, monkeypatch, d
         assert result.ingest_err == 1 and result[:2] == (0, 0)
         assert calls
         conn = env.sql.shared_file.connection()
-        for table in ("graph_nodes", "doc_nodes", "vectors_kure", "ontology_nodes", "audit_log"):
+        for table in ("graph_nodes", "doc_nodes", "vectors_kure", "ontology_nodes",
+                      "audit_log WHERE event_type NOT LIKE 'pack_load_%'"):
             assert conn.execute(f"SELECT count(*) FROM main.{table}").fetchone()[0] == 0
     finally:
         graph.close()
@@ -1040,7 +1041,7 @@ def test_node_loader_reports_real_identity_conflict(tmp_path, monkeypatch, caplo
         env.close()
 
 
-@pytest.mark.parametrize("failure", ["embedding", "graph", "digest", "docs", "audit", "registry", "vector", "getter"])
+@pytest.mark.parametrize("failure", ["embedding", "graph", "digest", "docs", "registry", "vector", "getter"])
 def test_real_node_loader_logs_no_exception_text(tmp_path, monkeypatch, caplog, failure):
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.stores.local_graph_store import LocalGraphStore
@@ -1060,7 +1061,7 @@ def test_real_node_loader_logs_no_exception_text(tmp_path, monkeypatch, caplog, 
     target, method = {
         "embedding": (env.vec, "prepare_upsert_vectors"),
         "graph": (graph, "upsert_node"), "digest": (graph, "get_node_digest"),
-        "docs": (env.docs, "upsert_node_doc"), "audit": (env.docs, "log_event"),
+        "docs": (env.docs, "upsert_node_doc"),
         "registry": (env.sql, "register_node"), "vector": (env.vec, "upsert_precomputed"),
         "getter": (env.docs, "get_source"),
     }[failure]
@@ -1084,7 +1085,7 @@ def test_real_node_loader_logs_no_exception_text(tmp_path, monkeypatch, caplog, 
         env.close()
 
 
-@pytest.mark.parametrize("failure", ["endpoint", "graph", "edge_probe", "held_probe", "registry", "audit"])
+@pytest.mark.parametrize("failure", ["endpoint", "graph", "edge_probe", "held_probe", "registry"])
 def test_real_edge_loader_logs_no_exception_text(tmp_path, monkeypatch, caplog, failure):
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.stores.local_graph_store import LocalGraphStore
@@ -1110,7 +1111,7 @@ def test_real_edge_loader_logs_no_exception_text(tmp_path, monkeypatch, caplog, 
     target, method = {
         "endpoint": (graph, "lookup_node_type"), "graph": (graph, "upsert_edge"),
         "edge_probe": (graph, "get_edge"), "held_probe": (graph, "upsert_edge"),
-        "registry": (env.sql, "register_edge"), "audit": (env.docs, "log_event"),
+        "registry": (env.sql, "register_edge"),
     }[failure]
     monkeypatch.setattr(target, method, fail)
     if failure == "held_probe":
@@ -1283,7 +1284,8 @@ def test_builder_actual_insert_and_owner_reprobe_keep_original(tmp_path, monkeyp
         for error in (insertion, reprobe, savepoint):
             assert str(error) not in caplog.text
         assert "reason=" in caplog.text
-        for table in ("graph_nodes", "doc_nodes", "vectors_kure", "ontology_nodes", "audit_log"):
+        for table in ("graph_nodes", "doc_nodes", "vectors_kure", "ontology_nodes",
+                      "audit_log WHERE event_type NOT LIKE 'pack_load_%'"):
             assert conn.execute(f"SELECT count(*) FROM main.{table}").fetchone()[0] == 0
     finally:
         conn.rollback()

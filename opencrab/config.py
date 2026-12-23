@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, ValidationInfo, field_validator
+from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -71,6 +71,39 @@ def expand_user_path(value: str) -> str:
     후자는 빈 문자열을 그대로 ``""`` 로 둔다(#67).
     """
     return os.path.expanduser(value) if value else value
+
+
+def user_path(value: str) -> Path:
+    """명령행이 받은 경로를 ``Path``로 만든다. ``~``는 ``expand_user_path``가 펼친다(#349)."""
+    return Path(expand_user_path(value))
+
+
+def resolve_data_folder(value: str | Path) -> str:
+    """데이터 폴더를 ``..``가 없는 절대 경로 하나로 고정한다(#702).
+
+    SQLite는 링크를 푼 뒤 ``..``를 처리하고 SQLAlchemy는 ``..``를 글자로 먼저 지운다. ``..``가 없으면
+    저장소, 잠금, 검사가 같은 폴더를 본다. 두 방식이 다른 폴더를 가리키는 값은 거부한다. 한쪽을 고르면
+    다른 폴더에 있던 사용자와 토큰이 조용히 바뀐다. 링크의 이름은 남긴다. 링크가 가리키는 폴더의 이름에
+    ``?``가 있으면 SQLite URL이 그 자리에서 끊긴다.
+    """
+    folder = os.path.abspath(value)
+    known = True
+    parts = Path(value).parts
+    for index, part in enumerate(parts):
+        if part == "..":
+            try:
+                os.stat(os.path.realpath(Path(*parts[:index])))
+            except (FileNotFoundError, NotADirectoryError):
+                pass  # 아직 만들지 않은 폴더다.
+            except OSError:
+                known = False  # 살펴볼 수 없는 구간은 링크여도 글자로 풀린다. 어느 폴더인지 알 수 없다.
+    if not known or os.path.realpath(folder) != os.path.realpath(value):
+        raise ValueError(
+            "The data folder path has '..' after a symbolic link or after a folder that cannot be read, so it can mean "
+            "two folders, and earlier versions used both. Read docs/migrations.md section 19, then use the absolute path "
+            "of one folder."
+        )
+    return folder
 
 
 # LOCAL_DATA_DIR/LOCAL_GGUF_PATH 처럼 사용자가 파일시스템 경로를 직접 입력하는
@@ -248,6 +281,52 @@ class Settings(BaseSettings):
         """
         return expand_user_path(v)
 
+    @field_validator("local_data_dir", mode="after")
+    @classmethod
+    def _fix_data_folder(cls, v: str) -> str:
+        """데이터 폴더를 한 번만 고정한다. 빈 값은 그대로 둔다. ``init``과 자동 생성이 거부한다."""
+        return resolve_data_folder(v) if v.strip() else v
+
+    _single_file_detected: bool = PrivateAttr(default=False)
+    _folder_given: bool = PrivateAttr(default=False)
+
+    @property
+    def single_file_detected(self) -> bool:
+        """``single_sqlite_file``이 설정에 적은 값이 아니라 폴더에서 찾은 값이면 참이다."""
+        return self._single_file_detected
+
+    @property
+    def folder_given(self) -> bool:
+        """데이터 폴더가 설정이 아니라 명령의 인자에서 왔으면 참이다(``at_folder``)."""
+        return self._folder_given
+
+    @model_validator(mode="after")
+    def _detect_after_load(self) -> Settings:
+        self.detect_single_file()
+        return self
+
+    def detect_single_file(self) -> None:
+        """``SINGLE_SQLITE_FILE``을 적지 않았으면 데이터 폴더가 단일 root인지 보고 값을 채운다(#973).
+
+        적은 값은 바꾸지 않는다. 폴더의 배치를 바꾼 명령은 이미 쥔 이 객체에서 다시 부른다.
+        """
+        from opencrab.stores._single_layout import detected_single_file
+
+        if self.single_sqlite_file and not self._single_file_detected:
+            return
+        usable = self.storage_mode == "sqlite" and self.local_data_dir.strip()
+        found = detected_single_file(self.local_data_dir) if usable else ""
+        if found != self.single_sqlite_file:
+            self.single_sqlite_file = found
+        self._single_file_detected = bool(found)
+
+    def at_folder(self, folder: str | Path) -> Settings:
+        """같은 설정으로 다른 데이터 폴더를 본다. 배치는 그 폴더에서 다시 찾는다."""
+        other = self.model_copy(update={"local_data_dir": resolve_data_folder(folder)})
+        other._folder_given = True
+        other.detect_single_file()
+        return other
+
     # ------------------------------------------------------------------
     # 벡터 스토어 백엔드 (VECTOR_BACKEND 환경변수) — 임베딩 백엔드와 독립 축.
     #
@@ -360,6 +439,17 @@ class Settings(BaseSettings):
     # Logging
     # ------------------------------------------------------------------
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+
+    # ------------------------------------------------------------------
+    # REST 앱(apps/api)만 읽는 값(#88)
+    # ------------------------------------------------------------------
+    opencrab_tier: str = Field(default="free", alias="OPENCRAB_TIER")
+    opencrab_cors_origins: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000", alias="OPENCRAB_CORS_ORIGINS"
+    )
+    # PORT는 다른 프로그램도 쓰는 이름이다. 정수로 두면 현재 디렉터리의 .env에 있는 남의 값이 모든 명령을
+    # 막는다. REST 앱이 띄울 때만 정수로 바꾼다.
+    port: str = Field(default="8001", alias="PORT")
 
     # ------------------------------------------------------------------
     # Derived helpers

@@ -9,9 +9,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from functools import lru_cache
+from functools import cache, lru_cache
+from importlib import resources
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
+
+import tzdata
 
 from opencrab.versions.errors import VersionWriteError
 
@@ -26,35 +29,29 @@ _DT_RE = re.compile(
 DATE_PRECISIONS = ("year", "month", "day")
 
 
-@lru_cache(maxsize=1)
 def tzdata_version() -> str:
-    """서버 IANA 자료의 판. 상태의 ``attrs``에 남긴다(#807 모델 4.1절)."""
-    try:
-        import tzdata  # type: ignore[import-not-found]
+    """시간대를 여는 ``tzdata`` 패키지의 판. 상태의 ``attrs``에 남긴다(#807 모델 4.1절)."""
+    return str(tzdata.IANA_VERSION)
 
-        return str(tzdata.IANA_VERSION)
-    except Exception:  # noqa: BLE001 -- 선택 패키지다.
-        pass
-    from zoneinfo import TZPATH
 
-    for root in TZPATH:
-        try:
-            with open(f"{root}/tzdata.zi", encoding="utf-8") as fh:
-                first = fh.readline().strip()
-            if first.startswith("# version "):
-                return first.removeprefix("# version ").strip()
-        except OSError:
-            continue
-    return "unknown"
+@lru_cache(maxsize=1)
+def _zone_names() -> frozenset[str]:
+    return frozenset((resources.files(tzdata) / "zones").read_text(encoding="utf-8").split())
+
+
+@cache
+def _open_zone(name: str) -> ZoneInfo:
+    """패키지의 자료로 연다. ``ZoneInfo(이름)``은 시스템 자료를 먼저 읽어 적어 두는 판과 다를 수 있다(#982)."""
+    with resources.files(tzdata).joinpath("zoneinfo", *name.split("/")).open("rb") as fh:
+        return ZoneInfo.from_file(fh, key=name)
 
 
 def zone(name: Any, *, item: int | None = None) -> ZoneInfo:
     if not isinstance(name, str) or not name or name != name.strip():
         raise VersionWriteError("invalid_time_zone", item=item, detail="time zone must be an IANA name")
-    try:
-        return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
-        raise VersionWriteError("invalid_time_zone", item=item, detail="unknown IANA time zone") from exc
+    if name not in _zone_names():
+        raise VersionWriteError("invalid_time_zone", item=item, detail="unknown IANA time zone")
+    return _open_zone(name)
 
 
 def _us(dt: datetime) -> int:

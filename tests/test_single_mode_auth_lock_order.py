@@ -446,17 +446,23 @@ def test_t12_g3_non_single_mode_unchanged(tmp_path, monkeypatch, single_registry
 
 
 def test_t12_g6_bootstrap_scope(tmp_path, monkeypatch):
-    """T12-G6: 비단일 모드는 단일 root를 B11 문구로 거부하고 단일 모드는 같은 root에서 거부하지 않는다."""
+    """T12-G6: 설정이 없으면 인가되지 않은 root를 B11 문구로 거부한다. 인가된 root는 설정이 있든 없든 연다(#973)."""
     from opencrab import auth
     from opencrab.config import get_settings
+    from tests.test_factory_single_file import _write_ledger_state
 
     built = _authorized_and_pointed(tmp_path, monkeypatch)
+    _write_ledger_state(built.root, "ready")
     monkeypatch.setenv("OPENCRAB_BOOTSTRAP_ON_EMPTY", "1")
     monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
     get_settings.cache_clear()
     with pytest.raises(RuntimeError, match="single SQLite root requires SINGLE_SQLITE_FILE"):
         auth.maybe_bootstrap_on_empty()
+    _write_ledger_state(built.root, "authorized")
+    get_settings.cache_clear()
+    principal = auth.maybe_bootstrap_on_empty()
+    assert principal is not None and principal.user_id == built.owner
     _single_env(monkeypatch, built.root)
     principal = auth.maybe_bootstrap_on_empty()
     assert principal is not None and principal.user_id == built.owner
@@ -838,31 +844,6 @@ def test_t12_e2_bad_settings_are_refused_before_write_lock(
     with pytest.raises(RuntimeError, match="requires LOCAL_DATA_DIR to be the database directory"):
         _run_entry(entry, built, tmp_path)
     assert _listing(built.root) == before
-    assert "write.lock" not in _listing(built.root)
-
-
-@pytest.mark.parametrize("command", ["backfill-pack-id", "source-fts-orphans"])
-def test_t12_e5_packs_commands_refuse_in_single_mode(tmp_path, monkeypatch, single_registry, command):
-    """T12-E5: 단일 모드의 packs --apply 둘은 명시 문구로 거부되고 root는 그대로다."""
-    import shutil
-
-    from click.testing import CliRunner
-
-    from opencrab.cli import main
-
-    built = _authorized_and_pointed(tmp_path, monkeypatch)
-    _single_env(monkeypatch, built.root)
-    for name in ("graph.db", "doc_store.db"):
-        shutil.copy2(tmp_path / "live" / name, built.root / name)
-    before = _listing(built.root)
-    hashes = _file_hashes(built.root)
-    result = CliRunner().invoke(main, ["packs", command, "--apply"])
-    assert result.exit_code == 1, (result.exit_code, result.output, result.exception)
-    flat = " ".join(result.output.split())
-    assert "SINGLE_SQLITE_FILE is set" in flat, flat
-    assert "writes are not supported in single mode" in flat, flat
-    assert _listing(built.root) == before
-    assert _file_hashes(built.root) == hashes
     assert "write.lock" not in _listing(built.root)
 
 

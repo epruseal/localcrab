@@ -10,11 +10,6 @@ types:
   - ClinicalTrial
   - Biomarker
   - Pathway
-spaces:
-  - concept
-  - resource
-  - evidence
-  - claim
 type_specs:
   Disease:
     space: concept

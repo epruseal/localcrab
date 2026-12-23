@@ -1,8 +1,7 @@
 """
 SQLAlchemy relational store adapter (PostgreSQL / SQLite).
 
-Manages structured ontology metadata: impact records, ReBAC policy
-assignments, lever simulations, and configuration tables.
+Manages structured ontology metadata, users, tokens and the pack registry.
 Falls back to SQLite for development if Postgres is unavailable.
 """
 
@@ -160,7 +159,8 @@ _TABLES_SQL = [
         UNIQUE (from_space, from_id, relation, to_space, to_id)
     )
     """,
-    # Impact analysis records
+    # No product code uses the rows of impact_records and lever_simulations (#1072).
+    # The tables stay because an earlier version and the migration scripts expect them.
     """
     CREATE TABLE IF NOT EXISTS impact_records (
         id          SERIAL PRIMARY KEY,
@@ -170,7 +170,6 @@ _TABLES_SQL = [
         analyzed_at TIMESTAMPTZ  DEFAULT NOW()
     )
     """,
-    # Lever simulation records
     """
     CREATE TABLE IF NOT EXISTS lever_simulations (
         id          SERIAL PRIMARY KEY,
@@ -181,7 +180,8 @@ _TABLES_SQL = [
         simulated_at TIMESTAMPTZ DEFAULT NOW()
     )
     """,
-    # ReBAC policy table
+    # No product code uses the rows of rebac_policies (#1083). The table stays
+    # because an earlier version and the migration scripts expect it.
     """
     CREATE TABLE IF NOT EXISTS rebac_policies (
         id           SERIAL PRIMARY KEY,
@@ -288,11 +288,8 @@ _TABLES_SQL_SQLITE = [
         simulated_at TEXT DEFAULT (datetime('now'))
     )
     """,
-    # granted gets the same value-domain CHECK as users/packs below (#152).
-    # Only a table created by this DDL has it: CREATE TABLE IF NOT EXISTS
-    # leaves a pre-#152 table untouched, and SQLite has no ADD CONSTRAINT.
-    # The read path is fail-closed for that case (see _decode_granted);
-    # the table-rebuild migration for existing databases is a follow-up.
+    # No product code uses the rows of rebac_policies (#1083). The table stays
+    # because an earlier version and the migration scripts expect it.
     """
     CREATE TABLE IF NOT EXISTS rebac_policies (
         id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -368,70 +365,6 @@ _PACKS_ONE_DEFAULT_INDEX_SQLITE = (
 _PACKS_STATUS_INDEX = "CREATE INDEX IF NOT EXISTS idx_packs_status ON packs (status)"
 
 
-# ---------------------------------------------------------------------------
-# rebac_policies.granted value domain (#152)
-# ---------------------------------------------------------------------------
-#
-# PostgreSQL stores `granted` as BOOLEAN, so the type constrains the domain.
-# SQLite has no BOOLEAN: the column is INTEGER, and a pre-#152 table has no
-# CHECK, so a row can hold 2, -1, 1.5 or 'yes'. The old read path used
-# bool(), which turned every such value into a grant (fail-open). One
-# predicate below decides validity for the write path, the read path and the
-# diagnostic, so the three layers cannot drift apart.
-
-
-def _is_valid_granted(value: Any) -> bool:
-    """True only for ``bool`` or an exact ``int`` 0/1.
-
-    ``bool`` is checked first because it subclasses ``int``. The second branch
-    uses ``type(value) is int`` on purpose: ``1.0 == 1`` and ``Decimal(1) == 1``
-    are true, so an equality test would let a REAL or a Decimal through.
-    """
-    if isinstance(value, bool):
-        return True
-    return type(value) is int and value in (0, 1)
-
-
-def _coerce_granted_input(value: Any) -> bool:
-    """Normalize a ``set_policy`` argument to ``bool`` or raise ``ValueError``.
-
-    Rejecting here, before SQLAlchemy binds the value, gives SQLite and
-    PostgreSQL the same behaviour: PostgreSQL already refused a non-boolean at
-    the database (with a driver error), SQLite silently stored it.
-    """
-    if not _is_valid_granted(value):
-        raise ValueError(
-            "rebac_policies.granted must be True, False, 0 or 1; "
-            f"got {type(value).__name__}"
-        )
-    return bool(value)
-
-
-def _decode_granted(
-    raw: Any, *, subject_id: str, permission: str, resource_id: str
-) -> bool:
-    """Interpret a stored ``granted`` value, fail-closed.
-
-    A valid value maps to its ``bool``. Anything else is treated as an explicit
-    DENY and logged. It is ``False`` rather than ``None`` because
-    ``ReBACEngine.check`` reads ``None`` as "no policy" and falls through to the
-    graph traversal, which may grant. A corrupted row must not widen access.
-    The warning names the row so an operator can find it; see
-    ``SQLStore.list_invalid_policies`` for the rows that were never looked up.
-    """
-    if _is_valid_granted(raw):
-        return bool(raw)
-    logger.warning(
-        "rebac_policies.granted holds a non-boolean value (%s) for "
-        "subject=%s permission=%s resource=%s; treating as DENY (#152)",
-        type(raw).__name__,
-        subject_id,
-        permission,
-        resource_id,
-    )
-    return False
-
-
 class SQLStore:
     """SQLAlchemy adapter supporting PostgreSQL and SQLite."""
 
@@ -477,6 +410,9 @@ class SQLStore:
             )
 
             db_path = make_url(url).database
+            if db_path and db_path != ":memory:":
+                # 엔진은 경로를 abspath로 푼 뒤 연다. 보호 검사도 같은 파일을 보게 한다(#702).
+                db_path = os.path.abspath(db_path)
             if db_path:
                 if allow_single_root:
                     # 단일 모드 billing은 엄격하게 거부한다(예외를 그대로 올린다).
@@ -571,6 +507,9 @@ class SQLStore:
             if self._is_sqlite:
                 enable_sqlite_fk(self._engine)
 
+            if self._provided_engine is None and self._refusal_db_path not in (None, ":memory:"):
+                self._register_root_check()
+
             if self._open_refusal is not None:
                 # 판정하지 못한 파일은 열지 않는다. 엔진은 남긴다(REST 인증이 `_engine`을 직접 쓴다). 이 엔진의
                 # 새 연결마다 검사를 다시 해서 `_engine`을 쓰는 모든 호출자가 표식 있는 파일을 열지 못하게 한다.
@@ -625,6 +564,24 @@ class SQLStore:
             return None
         return {}
 
+    def _register_root_check(self) -> None:
+        """새 연결을 만들거나 풀에서 꺼낼 때마다 폴더가 단일 파일이 되었는지 본다(#973).
+
+        롤백 저널의 DB는 쉬는 연결이 잠금을 쥐지 않는다. 그래서 가져오기가 이 프로세스를 알아보지 못한다. 검사하지
+        않으면 옮긴 파일을 계속 읽고, 새 연결은 옛 이름의 빈 파일을 만들어 폴더 전체를 거부되게 한다.
+        """
+        from sqlalchemy import event
+
+        db_path = self._refusal_db_path
+
+        def refuse(*_args: Any) -> None:
+            from opencrab.stores import _single_file
+
+            _single_file.reject_root_of(db_path)
+
+        event.listen(self._engine, "do_connect", refuse)
+        event.listen(self._engine, "checkout", refuse)
+
     def _register_refusal_recheck(self) -> None:
         """거부를 기록한 엔진이 새 DBAPI 연결을 만들기 전에 보호 검사를 다시 부른다(#671).
 
@@ -633,8 +590,8 @@ class SQLStore:
         """
         from sqlalchemy import event
 
-        # 엔진 생성 때의 절대 경로로 고정해, 뒤의 chdir이 있어도 검사 대상이 엔진이 여는 파일과 같게 한다.
-        db_path = os.path.abspath(self._refusal_db_path) if self._refusal_db_path else None
+        # 생성자가 절대 경로로 고정했다. 뒤에 chdir이 있어도 검사 대상이 엔진이 여는 파일과 같다.
+        db_path = self._refusal_db_path
 
         def _recheck(dialect: Any, conn_rec: Any, cargs: Any, cparams: Any) -> None:
             from opencrab.stores import _single_file
@@ -647,13 +604,8 @@ class SQLStore:
     def close(self) -> None:
         """Dispose the underlying SQLAlchemy engine's connection pool.
 
-        issue #141 항목 5: ``scripts/migrate_pack_ownership.py`` 는 ``sql``
-        을 (graph/docs/vector 와 달리) 어떤 종료 경로에서도 닫지 않았다.
-        ``opencrab.locking.close_quietly`` 는 대상에 ``close`` 가 없으면
-        그냥 지나치므로(no-op), 그 finally 블록이 실제로 무엇을 닫으려면
-        ``SQLStore`` 자신에 ``close`` 가 있어야 한다 -- 이 메서드가 그
-        빠진 반쪽이다. SQLite 로컬 파일이면 커넥션 풀이 열어 둔 파일
-        핸들을 반환하고, PostgreSQL 이면 풀의 소켓 연결을 반환한다.
+        SQLite 로컬 파일이면 커넥션 풀이 열어 둔 파일 핸들을 반환하고,
+        PostgreSQL 이면 풀의 소켓 연결을 반환한다(#141).
         """
         try:
             if self._engine is not None and self._owns_engine:
@@ -1057,7 +1009,20 @@ class SQLStore:
             f"node_type = EXCLUDED.node_type, updated_at = {now}"
         )
 
-        params = {"space": space, "node_type": node_type, "node_id": node_id}
+        self._write_node_row(sql, {"space": space, "node_type": node_type, "node_id": node_id})
+
+    def unregister_node(self, space: str, node_id: str) -> None:
+        """Delete the registry row of a space that the node has left (#1140). A missing row is not an error."""
+        self._require_available()
+
+        from sqlalchemy import text
+
+        self._write_node_row(text("DELETE FROM ontology_nodes WHERE space = :space AND node_id = :node_id"),
+                             {"space": space, "node_id": node_id})
+
+    def _write_node_row(self, sql: Any, params: dict[str, Any]) -> None:
+        """Run one write on ``ontology_nodes``. In a single file the requested pack must own the graph node."""
+        node_id = params["node_id"]
         self._require_guarded_registry_write()
         if self._shared is not None and self._shared.in_unit_of_work:
             with self._shared.joined_tx() as conn:
@@ -1128,288 +1093,6 @@ class SQLStore:
         else:
             with self._pg_connection(write=True) as conn:
                 conn.execute(sql, params)
-
-    # ------------------------------------------------------------------
-    # Impact records
-    # ------------------------------------------------------------------
-
-    def save_impact(
-        self, node_id: str, change_type: str, impact: dict[str, Any]
-    ) -> int:
-        """Persist an impact analysis result. Returns the row id."""
-        self._require_available()
-
-        import json
-
-        from sqlalchemy import text
-
-        sql = text(
-            "INSERT INTO impact_records (node_id, change_type, impact_json) "
-            "VALUES (:node_id, :change_type, :json) "
-            "RETURNING id"
-        )
-        if self._shared is not None:
-            with shared_write_unit(self) as conn:
-                cursor = conn.execute(
-                    "INSERT INTO impact_records (node_id, change_type, impact_json) "
-                    "VALUES (:node_id, :change_type, :json)",
-                    {"node_id": node_id, "change_type": change_type, "json": json.dumps(impact)},
-                )
-                return int(cursor.lastrowid)
-        if self._is_sqlite:
-            with self._engine.begin() as conn:
-                conn.execute(
-                    text(
-                        "INSERT INTO impact_records (node_id, change_type, impact_json) "
-                        "VALUES (:node_id, :change_type, :json)"
-                    ),
-                    {"node_id": node_id, "change_type": change_type, "json": json.dumps(impact)},
-                )
-                result = conn.execute(text("SELECT last_insert_rowid()"))
-                row = result.fetchone()
-                return int(row[0]) if row else -1
-        else:
-            with self._engine.begin() as conn:
-                result = conn.execute(
-                    sql,
-                    {"node_id": node_id, "change_type": change_type, "json": json.dumps(impact)},
-                )
-                row = result.fetchone()
-                return int(row[0]) if row else -1
-
-    def get_impacts(self, node_id: str, limit: int = 20) -> list[dict[str, Any]]:
-        """Retrieve recent impact records for a node.
-
-        ``limit <= 0`` (issue #139): returns ``[]`` immediately, without
-        issuing a query -- same contract as ``opencrab.stores._graph_protocol``'s
-        ``export_nodes`` (issue #120), extended here even though this method
-        sits outside the graph/doc surface that module enumerates (its
-        docstring lists this method under COVERED explicitly for that
-        reason).
-        """
-        self._require_available()
-        if limit <= 0:
-            return []
-
-        import json
-
-        from sqlalchemy import text
-
-        sql = text(
-            "SELECT id, node_id, change_type, impact_json, analyzed_at "
-            "FROM impact_records WHERE node_id = :node_id "
-            "ORDER BY analyzed_at DESC LIMIT :limit"
-        )
-        with self._engine.connect() as conn:
-            rows = conn.execute(sql, {"node_id": node_id, "limit": limit}).fetchall()
-        return [
-            {
-                "id": r[0],
-                "node_id": r[1],
-                "change_type": r[2],
-                "impact": json.loads(r[3]),
-                "analyzed_at": str(r[4]),
-            }
-            for r in rows
-        ]
-
-    # ------------------------------------------------------------------
-    # Lever simulations
-    # ------------------------------------------------------------------
-
-    def save_simulation(
-        self, lever_id: str, direction: str, magnitude: float, results: dict[str, Any]
-    ) -> int:
-        """Persist a lever simulation result."""
-        self._require_available()
-
-        import json
-
-        from sqlalchemy import text
-
-        if self._shared is not None:
-            with shared_write_unit(self) as conn:
-                cursor = conn.execute(
-                    "INSERT INTO lever_simulations (lever_id, direction, magnitude, results) "
-                    "VALUES (:lever_id, :direction, :magnitude, :results)",
-                    {"lever_id": lever_id, "direction": direction, "magnitude": magnitude,
-                     "results": json.dumps(results)},
-                )
-                return int(cursor.lastrowid)
-        if self._is_sqlite:
-            with self._engine.begin() as conn:
-                conn.execute(
-                    text(
-                        "INSERT INTO lever_simulations (lever_id, direction, magnitude, results) "
-                        "VALUES (:lever_id, :direction, :magnitude, :results)"
-                    ),
-                    {
-                        "lever_id": lever_id,
-                        "direction": direction,
-                        "magnitude": magnitude,
-                        "results": json.dumps(results),
-                    },
-                )
-                row = conn.execute(text("SELECT last_insert_rowid()")).fetchone()
-                return int(row[0]) if row else -1
-        else:
-            sql = text(
-                "INSERT INTO lever_simulations (lever_id, direction, magnitude, results) "
-                "VALUES (:lever_id, :direction, :magnitude, :results) RETURNING id"
-            )
-            with self._engine.begin() as conn:
-                row = conn.execute(
-                    sql,
-                    {
-                        "lever_id": lever_id,
-                        "direction": direction,
-                        "magnitude": magnitude,
-                        "results": json.dumps(results),
-                    },
-                ).fetchone()
-                return int(row[0]) if row else -1
-
-    # ------------------------------------------------------------------
-    # ReBAC policies
-    # ------------------------------------------------------------------
-
-    def set_policy(
-        self,
-        subject_id: str,
-        permission: str,
-        resource_id: str,
-        granted: bool = True,
-    ) -> None:
-        """Upsert a ReBAC policy row.
-
-        Re-setting an existing ``(subject_id, permission, resource_id)``
-        updates the existing row's ``granted`` rather than deleting and
-        reinserting it: the row keeps its ``id`` and ``created_at``. Same fix and same reasoning as ``register_node`` above
-        (issue #81) — the SQLite branch's REPLACE form destroyed both.
-        ``rebac_policies`` has no ``updated_at`` column, so this statement needs
-        no dialect-specific fragment at all and is shared verbatim.
-
-        Assumes the ``UNIQUE (subject_id, permission, resource_id)`` constraint
-        from this store's own DDL; see ``register_node``.
-
-        ``granted`` must be ``True``, ``False`` or an exact ``int`` 0/1 (#152).
-        Any other value raises ``ValueError`` before the statement runs, so
-        nothing is written and an existing row keeps its value.
-        """
-        self._require_available()
-        granted_value = _coerce_granted_input(granted)
-
-        from sqlalchemy import text
-
-        sql = text(
-            "INSERT INTO rebac_policies (subject_id, permission, resource_id, granted) "
-            "VALUES (:sid, :perm, :rid, :granted) "
-            "ON CONFLICT (subject_id, permission, resource_id) DO UPDATE SET "
-            "granted = EXCLUDED.granted"
-        )
-        params = {
-            "sid": subject_id,
-            "perm": permission,
-            "rid": resource_id,
-            "granted": granted_value,
-        }
-        if self._shared is not None:
-            with shared_write_unit(self) as conn:
-                conn.execute(str(sql), params)
-        else:
-            with self._engine.begin() as conn:
-                conn.execute(sql, params)
-
-    def check_policy(
-        self, subject_id: str, permission: str, resource_id: str
-    ) -> bool | None:
-        """
-        Look up a stored ReBAC policy.
-
-        Returns True/False if a policy exists, None if no policy row found.
-        A stored value that is not exactly 0/1 (possible in a pre-#152 SQLite
-        table) is returned as ``False`` and logged, never as ``True`` or
-        ``None``; see ``_decode_granted``.
-        """
-        self._require_available()
-
-        from sqlalchemy import text
-
-        sql = text(
-            "SELECT granted FROM rebac_policies "
-            "WHERE subject_id=:sid AND permission=:perm AND resource_id=:rid"
-        )
-        with self._engine.connect() as conn:
-            row = conn.execute(
-                sql,
-                {"sid": subject_id, "perm": permission, "rid": resource_id},
-            ).fetchone()
-        if row is None:
-            return None
-        return _decode_granted(
-            row[0], subject_id=subject_id, permission=permission, resource_id=resource_id
-        )
-
-    def list_policies(self, subject_id: str) -> list[dict[str, Any]]:
-        """List all policies for a given subject.
-
-        ``granted`` is decoded fail-closed like ``check_policy``: a row whose
-        stored value is not exactly 0/1 is reported as ``False`` and logged.
-        """
-        self._require_available()
-
-        from sqlalchemy import text
-
-        sql = text(
-            "SELECT subject_id, permission, resource_id, granted, created_at "
-            "FROM rebac_policies WHERE subject_id=:sid"
-        )
-        with self._engine.connect() as conn:
-            rows = conn.execute(sql, {"sid": subject_id}).fetchall()
-        return [
-            {
-                "subject_id": r[0],
-                "permission": r[1],
-                "resource_id": r[2],
-                "granted": _decode_granted(
-                    r[3], subject_id=r[0], permission=r[1], resource_id=r[2]
-                ),
-                "created_at": str(r[4]),
-            }
-            for r in rows
-        ]
-
-    def list_invalid_policies(self) -> list[dict[str, Any]]:
-        """Diagnostic: rows whose ``granted`` is not exactly 0/1 (#152).
-
-        The fail-closed read path only logs the rows it is asked about. This
-        scans every row so an operator can find the ones that were never
-        looked up. ``granted`` is the raw stored value and ``granted_type`` its
-        Python type name; the value is not normalized.
-
-        On PostgreSQL the column is BOOLEAN under this store's DDL, so the
-        result is empty unless the schema was changed outside this store.
-        Full table scan, diagnostic use only; no index helps because SQLite
-        cannot express "not a boolean" in a dialect-neutral WHERE clause.
-        """
-        self._require_available()
-
-        from sqlalchemy import text
-
-        sql = text("SELECT subject_id, permission, resource_id, granted FROM rebac_policies")
-        with self._engine.connect() as conn:
-            rows = conn.execute(sql).fetchall()
-        return [
-            {
-                "subject_id": r[0],
-                "permission": r[1],
-                "resource_id": r[2],
-                "granted": r[3],
-                "granted_type": type(r[3]).__name__,
-            }
-            for r in rows
-            if not _is_valid_granted(r[3])
-        ]
 
     # ------------------------------------------------------------------
     # Stats

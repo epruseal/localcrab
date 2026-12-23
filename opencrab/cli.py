@@ -18,8 +18,10 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
+from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +29,6 @@ from typing import TYPE_CHECKING, Any
 
 import click
 from rich.console import Console
-from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -35,7 +36,7 @@ from rich.text import Text
 if TYPE_CHECKING:
     from opencrab.config import Settings
 
-console = Console()
+console = Console(emoji=False)  # A value can have a :name: code (#911).
 # #245: stdout is the JSON-RPC channel for `serve --transport stdio`, so its
 # startup rejection diagnostics (stale secret, --allow-query-token, missing
 # principal, registry violation) must never share `console`'s stream -- a
@@ -46,7 +47,7 @@ console = Console()
 # process that fails to start is equally an operator-facing rejection, not
 # JSON-RPC traffic; `serve`'s own normal (non-rejection) output and every
 # other command keep using `console`.
-err_console = Console(stderr=True)
+err_console = Console(stderr=True, emoji=False)
 
 
 def _console_error_text(exc: BaseException, style: str = "") -> Text:
@@ -64,6 +65,53 @@ def _console_error_text(exc: BaseException, style: str = "") -> Text:
     from opencrab.observability.db_errors import log_safe_text
 
     return Text(log_safe_text(exc), style=style)
+
+
+def _say(*parts: str | Text | tuple[str, str], to: Console | None = None) -> None:
+    """Print one line. A string is literal text, also with brackets or ``:name:`` codes (#911).
+
+    A ``(text, style)`` pair gives a style to literal text. Use this function for
+    a line that has a value: a file name, an id, a title, a path or stored text.
+    ``console.print`` reads markup in a value and removes it or raises an error.
+    """
+    (to or console).print(Text.assemble(*parts), soft_wrap=True)
+
+
+class _PathArg(click.Path):
+    """A path argument that expands a leading ``~``, which a shell does not always do (#349)."""
+
+    def convert(self, value: Any, param: click.Parameter | None, ctx: click.Context | None) -> Any:
+        from opencrab.config import expand_user_path
+
+        return super().convert(expand_user_path(value), param, ctx)
+
+
+def _close_with_command(*stores: Any, opened: SimpleNamespace | None = None) -> Callable[[], None]:
+    """Close these stores when the running command ends, also after an error (#985).
+
+    A failed close is logged. It does not change the output or the exit code.
+    Without a click context the caller owns the stores. The result closes them
+    now, for a command that must close before it prints. A second call does nothing.
+
+    ``opened.hybrid`` is the ``HybridQuery`` of the command. Without the database index of
+    nodes it can have a thread that reads the stores, so that thread stops first (#534).
+    The stores stay open when it does not stop.
+    """
+    from opencrab.locking import close_quietly
+
+    left = list(stores)
+
+    def close() -> None:
+        hybrid = opened.hybrid if opened is not None else None
+        if hybrid is not None and not hybrid.stop_bm25_worker(timeout=10):
+            return
+        while left:
+            close_quietly(left.pop(), "command store")
+
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None:
+        ctx.call_on_close(close)
+    return close
 
 
 # #189: `extract`/`ingest` each process a batch of files and previously
@@ -128,11 +176,20 @@ def _discover_source_files(
 def _report_refused_sources(refused: list[Path], data_dir: str) -> None:
     """Print one line for the files `_discover_source_files` refused."""
     if refused:
-        console.print(
-            f"[yellow]Skipped {len(refused)} file(s) under the data directory "
-            f"{data_dir}: files there are store or pipeline output and are not "
-            "ingested as documents (#520).[/yellow]"
-        )
+        _say((f"Skipped {len(refused)} file(s) under the data directory "
+              f"{data_dir}: files there are store or pipeline output and are not "
+              "ingested as documents (#520).", "yellow"))
+
+
+def _refuse_folder(cfg: Settings, *, need_registry: bool = False) -> None:
+    """저장소를 열기 전에 덜 갖춰진 폴더를 거부한다. 새 폴더에 빈 파일을 만들면 ``init``이 단일 파일로 시작하지 못한다(#973)."""
+    from opencrab.stores._data_folder import refuse_folder_without_registry
+    from opencrab.stores.factory import refuse_unready_folder
+    from opencrab.stores.single_create import starts_as_one_file
+
+    refuse_unready_folder(cfg, need_user=False)
+    if need_registry or starts_as_one_file(cfg):
+        refuse_folder_without_registry(cfg)
 
 
 def _make_stores(
@@ -143,6 +200,7 @@ def _make_stores(
     doc: bool = False,
     sql: bool = False,
     json_errors: bool = False,
+    create_doc: bool = True,
 ) -> SimpleNamespace:
     """Construct only the store backends a command actually needs.
 
@@ -151,6 +209,17 @@ def _make_stores(
     would e.g. load an embedding model for a command like
     ``export-neo4j-pack`` that never touches vectors. Callers request only
     the stores they use; unrequested attributes are ``None``.
+
+    ``create_doc=False`` opens the document store of a single SQLite file
+    without the creation of missing tables and indexes (``make_doc_store``).
+
+    A folder that lost a store file is refused before the first store opens,
+    because an open makes an empty file that hides the loss (#973).
+
+    The stores close when the command ends (``_close_with_command``). A command
+    that must close them before it prints calls ``close`` of the result, so a
+    blocked output pipe does not keep the single file in use. A command that
+    makes a ``HybridQuery`` puts it in ``hybrid`` of the result.
     """
     from opencrab.stores._source_tables import SourceTablesMissingError
     from opencrab.stores.factory import (
@@ -160,6 +229,8 @@ def _make_stores(
         make_vector_store,
     )
 
+    if cfg.is_local:  # PostgreSQL에는 없어질 파일이 없다. 연결하지 못한 저장소는 아래에서 비가용이 된다.
+        _refuse_folder(cfg, need_registry=not sql)
     # #140: construction is failure-atomic. A partly built namespace that
     # is abandoned mid-construction must not leave stores open. Build in order,
     # and close what exists if a later factory raises.
@@ -167,7 +238,7 @@ def _make_stores(
     requested = (
         (graph, make_graph_store),
         (vector, make_vector_store),
-        (doc, make_doc_store),
+        (doc, make_doc_store if create_doc else partial(make_doc_store, create=False)),
         (sql, make_sql_store),
     )
     made: list[Any] = []
@@ -193,11 +264,13 @@ def _make_stores(
             # traceback. The vector-store call sits outside every command's
             # `except RuntimeError` block, so the translation belongs here --
             # one place that all vector-using commands pass through.
-            err_console.print(f"[red]{exc}[/red]")
+            _say((str(exc), "red"), to=err_console)
             raise SystemExit(1) from exc
         raise
 
-    return SimpleNamespace(graph=made[0], vector=made[1], doc=made[2], sql=made[3])
+    opened = SimpleNamespace(graph=made[0], vector=made[1], doc=made[2], sql=made[3], hybrid=None)
+    opened.close = _close_with_command(*built, opened=opened)
+    return opened
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +325,10 @@ def claim_data_dir(apply_changes: bool) -> None:
         before = _pg_data_dir.binding(engine, data_dir, schema)
         changed = apply_changes and before["bound_to"] != "this"
         if changed:
+            if cfg.is_local:
+                from opencrab.stores._single_file import reject_single_root
+
+                reject_single_root(data_dir)  # 단일 root에 잠금과 식별자 파일을 만들지 않는다(#973).
             os.makedirs(data_dir, exist_ok=True)
             with write_lock(data_dir, purpose="claim-data-dir"):
                 _pg_data_dir.claim(engine, data_dir, schema)
@@ -283,7 +360,8 @@ def _single_mode_requested() -> bool:
     """
     from opencrab.config import Settings
 
-    return bool(Settings().single_sqlite_file)
+    settings = Settings()
+    return bool(settings.single_sqlite_file) and not settings.single_file_detected
 
 
 _INIT_SINGLE_REFUSAL = (
@@ -303,6 +381,8 @@ def init(force: bool) -> None:
         # input (#671), so the refusal comes before the first write.
         err_console.print(f"[red]{_INIT_SINGLE_REFUSAL}[/red]")
         raise SystemExit(1)
+    from opencrab.stores._single_layout import made_meanwhile
+
     here = Path.cwd()
     src = here / ".env.example"
     dst = here / ".env"
@@ -312,39 +392,88 @@ def init(force: bool) -> None:
         pkg_dir = Path(__file__).parent.parent
         src = pkg_dir / ".env.example"
 
+    cfg = None
     try:
         cfg = _settings_after_init(dst, src, force)
         _refuse_init_settings(cfg)
     except RuntimeError as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        raise SystemExit(1) from exc
+        # 끊긴 폴더와 그 사이에 다른 프로세스가 만든 root는 잠금 안에서 다시 본다.
+        if cfg is None or not cfg.is_local or not made_meanwhile(cfg):
+            _say((str(exc), "red"), to=err_console)
+            raise SystemExit(1) from exc
 
-    if dst.exists() and not force:
-        console.print(
-            "[yellow].env already exists. Use --force to overwrite.[/yellow]"
-        )
-    else:
-        if src.exists():
-            shutil.copy(src, dst)
-            console.print(f"[green]Created {dst}[/green]")
+    with _folder_for_setup(cfg):
+        if dst.exists() and not force:
+            console.print(
+                "[yellow].env already exists. Use --force to overwrite.[/yellow]"
+            )
         else:
-            _write_default_env(dst)
-            console.print(f"[green]Created default {dst}[/green]")
+            if src.exists():
+                shutil.copy(src, dst)
+                _say((f"Created {dst}", "green"))
+            else:
+                _write_default_env(dst)
+                _say((f"Created default {dst}", "green"))
 
-    console.print(
-        Panel(
-            "[bold]Next steps:[/bold]\n\n"
-            "1. Optional: edit [cyan].env[/cyan] to change LOCAL_DATA_DIR.\n"
-            "2. Add to Claude Code MCP config:\n"
-            "   [cyan]claude mcp add opencrab -- opencrab serve[/cyan]\n"
-            "3. Seed example data:\n"
-            "   [cyan]python scripts/seed_ontology.py[/cyan]",
-            title="OpenCrab Setup",
-            border_style="green",
+        console.print(
+            Panel(
+                "[bold]Next steps:[/bold]\n\n"
+                "1. Optional: edit [cyan].env[/cyan] to change LOCAL_DATA_DIR.\n"
+                "2. Prepare embeddings before you write content:\n"
+                "   start the server at OPENAI_API_BASE, or run [cyan]pip install 'opencrab\\[gguf]'[/cyan]\n"
+                "3. Add to Claude Code MCP config:\n"
+                "   [cyan]claude mcp add opencrab -- opencrab serve[/cyan]\n"
+                "4. Seed example data:\n"
+                "   [cyan]python scripts/seed_ontology.py[/cyan]",
+                title="OpenCrab Setup",
+                border_style="green",
+            )
         )
-    )
 
-    _bootstrap_local_user(cfg)
+        _bootstrap_local_user(cfg)
+
+
+@contextlib.contextmanager
+def _folder_for_setup(cfg: Settings) -> Iterator[None]:
+    """로컬 데이터 폴더를 만들고 그 ``bootstrap.lock``을 쥔다. ``init``은 이 안에서만 파일을 쓴다.
+
+    같은 폴더에 root를 만드는 복원과 번갈아 돈다. ``.env``도 그 폴더에 생길 수 있다. 기다리는 동안 배치가 바뀌었을 수
+    있으므로 잠금을 얻은 뒤 거부 검사를 다시 한다. root를 놓다 끊긴 폴더이면 먼저 마저 놓는다.
+    """
+    if not cfg.is_local:
+        yield
+        return
+    from opencrab.locking import file_lock
+    from opencrab.stores import _single_layout as layout
+
+    # SQL 저장소는 읽기 명령도 열므로 폴더를 만들지 않는다(#990). 처음 쓰는 상태를 준비하는 init이 만든다.
+    try:
+        os.makedirs(cfg.local_data_dir, exist_ok=True)
+    except OSError as exc:
+        err_console.print(
+            f"Cannot create the data folder {cfg.local_data_dir}: {exc.strerror or exc}. "
+            "Set LOCAL_DATA_DIR to a folder that you can write, then run 'opencrab init' again.",
+            style="red",
+            markup=False,
+            soft_wrap=True,
+        )
+        raise SystemExit(1) from exc
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(file_lock("bootstrap.lock", cfg.local_data_dir, timeout=30))
+            root = Path(os.path.realpath(cfg.local_data_dir))
+            if layout.unfinished(root):
+                layout.finish_stopped(root)
+                console.print(
+                    "Finished the folder that a stopped command was making. If its token was not shown, "
+                    "find the user with 'opencrab user list', then run 'opencrab token issue <user id>'."
+                )
+            cfg.detect_single_file()
+            _refuse_init_settings(cfg)
+        except (OSError, RuntimeError) as exc:
+            _say((f"Cannot set up {cfg.local_data_dir}: {exc}", "red"), to=err_console)
+            raise SystemExit(1) from exc
+        yield
 
 
 def _settings_after_init(dst: Path, src: Path, force: bool) -> Any:
@@ -370,14 +499,12 @@ def _refuse_init_settings(cfg: Settings) -> None:
     """init이 사용자를 만들 수 없는 설정을 첫 쓰기 전에 거부한다."""
     from opencrab.stores.factory import refuse_unmigrated_setup
 
-    if cfg.single_sqlite_file:
+    if cfg.single_sqlite_file and not cfg.single_file_detected:
         raise RuntimeError(_INIT_SINGLE_REFUSAL)
     if cfg.is_local:
         # SQLite URL은 "?" 뒤를 경로로 읽지 않는다. 사용자가 다른 폴더에 생겨 serve가 찾지 못한다.
         if not cfg.local_data_dir.strip() or "?" in cfg.local_data_dir:
             raise RuntimeError("LOCAL_DATA_DIR must be a folder path that is not blank and has no '?'.")
-        # "없는폴더/../옛폴더"는 폴더를 만든 뒤에야 열린다. 만들기 전의 검사가 옛 데이터를 놓치지 않게 푼다.
-        cfg.local_data_dir = os.path.realpath(cfg.local_data_dir)
     refuse_unmigrated_setup(cfg)
 
 
@@ -402,29 +529,27 @@ def _bootstrap_local_user(cfg: Settings) -> None:
     ``cfg`` is the settings object that ``init`` checked. ``get_settings()`` can
     still hold the settings from before ``init`` wrote the .env file."""
     from opencrab.auth import bootstrap_local_user_idempotent, get_local_user
+    from opencrab.stores.factory import make_sql_store
+    from opencrab.stores.single_create import create_root, starts_as_one_file
 
-    if cfg.is_local:
-        # SQL 저장소는 읽기 명령도 열므로 폴더를 만들지 않는다(#990). 처음 쓰는 상태를 준비하는 init이 만든다.
-        try:
-            os.makedirs(cfg.local_data_dir, exist_ok=True)
-        except OSError as exc:
-            err_console.print(
-                f"Cannot create the data folder {cfg.local_data_dir}: {exc.strerror or exc}. "
-                "Set LOCAL_DATA_DIR to a folder that you can write, then run 'opencrab init' again.",
-                style="red",
-                markup=False,
-                emoji=False,
-                soft_wrap=True,
-            )
-            raise SystemExit(1) from exc
-    sql = _make_stores(cfg, sql=True).sql
+    try:
+        made = create_root(cfg, issue_token=True) if starts_as_one_file(cfg) else None  # 새 설치다(#973).
+    except RuntimeError as exc:
+        _say((f"Cannot set up {cfg.local_data_dir}: {exc}. Run 'opencrab init' again after you fix it.", "red"), to=err_console)
+        raise SystemExit(1) from exc
+    if made:
+        _show_bootstrap_token(*made)
+        return
+
+    # init은 없는 등록부를 만드는 명령이다. _make_stores는 그 상태를 유실로 보고 거부한다(#973).
+    sql = make_sql_store(cfg)
     if not sql.available:
         console.print("[red]SQL store unavailable -- skipping user bootstrap.[/red]")
         raise SystemExit(1)
 
     existing = get_local_user(sql)
     if existing is not None:
-        console.print(f"[dim]Local user already bootstrapped ({existing.user_id}).[/dim]")
+        _say((f"Local user already bootstrapped ({existing.user_id}).", "dim"))
         return
 
     try:
@@ -440,12 +565,13 @@ def _bootstrap_local_user(cfg: Settings) -> None:
         raise SystemExit(1) from None
 
     if not created:
-        console.print(
-            f"[dim]Local user already bootstrapped ({user_id}) "
-            "(lost a concurrent init race).[/dim]"
-        )
+        _say((f"Local user already bootstrapped ({user_id}) (lost a concurrent init race).", "dim"))
         return
 
+    _show_bootstrap_token(user_id, secret)
+
+
+def _show_bootstrap_token(user_id: str, secret: str | None) -> None:
     console.print(
         Panel(
             f"[bold]Local user created:[/bold] {user_id}\n\n"
@@ -511,7 +637,7 @@ def serve(
     try:
         refuse_stale_shared_secret_env()
     except RuntimeError as exc:
-        err_console.print(f"[red]{exc}[/red]")
+        _say((str(exc), "red"), to=err_console)
         raise SystemExit(1) from exc
 
     if transport == "stdio":
@@ -540,7 +666,7 @@ def serve(
             # through to the unchanged require_local_principal() diagnostic.
             principal = maybe_bootstrap_on_empty() or require_local_principal()
         except RuntimeError as exc:
-            err_console.print(f"[red]{exc}[/red]")
+            _say((str(exc), "red"), to=err_console)
             raise SystemExit(1) from exc
 
         # #147 §3.11: this command instantiates MCPServer directly rather than
@@ -556,7 +682,7 @@ def serve(
         from opencrab.stores.factory import (
             make_graph_store,
             make_sql_store,
-            refuse_unmigrated_setup,
+            refuse_unready_folder,
         )
 
         cfg = get_settings()
@@ -565,12 +691,12 @@ def serve(
         # already exists.
         startup_sql = startup_graph = None
         try:
-            refuse_unmigrated_setup(cfg)  # 거부할 폴더에 SQL 파일을 만들지 않는다(#773).
+            refuse_unready_folder(cfg)  # 거부할 폴더에 SQL 파일을 만들지 않는다(#773).
             startup_sql = make_sql_store(cfg)
             startup_graph = make_graph_store(cfg)
             assert_registry_covers_graph(startup_sql, startup_graph)
         except RuntimeError as exc:
-            err_console.print(f"[red]{exc}[/red]")
+            err_console.print(_console_error_text(exc, "red"), soft_wrap=True)
             raise SystemExit(1) from exc
         finally:
             for store in (startup_sql, startup_graph):
@@ -592,8 +718,16 @@ def serve(
     # transport == "http"
     from opencrab.config import get_settings
     from opencrab.mcp.http_app import create_app
+    from opencrab.stores.factory import refuse_unready_folder
 
     cfg = get_settings()
+    if cfg.is_local:
+        # lifespan도 같은 검사를 한다. 여기서 먼저 하면 uvicorn의 traceback 없이 이유만 보인다(#1006).
+        try:
+            refuse_unready_folder(cfg)
+        except RuntimeError as exc:
+            err_console.print(str(exc), style="red", markup=False, highlight=False, soft_wrap=True)
+            raise SystemExit(1) from exc
     bind_host = host or cfg.mcp_http_host
     bind_port = port or cfg.mcp_http_port
 
@@ -636,22 +770,24 @@ def serve(
 def status() -> None:
     """Check connectivity to all configured data stores."""
     from opencrab.config import get_settings
+    from opencrab.observability.error_origin import OperatorActionError
     from opencrab.observability.url_text import redacted_url
-    from opencrab.stores._legacy_data import UnmigratedDataError
-    from opencrab.stores.factory import refuse_unmigrated_setup
 
     cfg = get_settings()
     try:
-        # 저장소를 열면 빈 파일이 생긴다. 옮기지 않은 옛 데이터가 있으면 열기 전에 이유를 보이고 끝낸다(#773).
-        refuse_unmigrated_setup(cfg)
-    except UnmigratedDataError as exc:
-        err_console.print(f"[red]{escape(str(exc))}[/red]")
-        raise SystemExit(1) from exc
+        # 저장소를 열면 빈 파일이 생긴다. 새 폴더, 옮기지 않은 옛 데이터, 없어진 파일은 열기 전에 끝낸다(#773, #973).
+        _refuse_folder(cfg)
+    except OperatorActionError:
+        raise  # _MainGroup이 문장을 보인다.
     except Exception:  # noqa: BLE001, S110 - 연결 실패는 아래 표가 UNAVAILABLE로 보인다.
-        pass
+        pass  # 단일 root의 거부는 _make_stores가 다시 올린다.
+    if cfg.is_local and not cfg.single_sqlite_file:
+        # SQL 저장소만 폴더를 만들지 않는다(#990). 없는 폴더에서 등록부만 빠지면 다음 시작이 유실로 거부한다.
+        with contextlib.suppress(OSError):
+            os.makedirs(cfg.local_data_dir, exist_ok=True)
     pg_url = redacted_url(cfg.postgres_url)
-    console.print(f"\n[bold cyan]STORAGE_MODE={cfg.storage_mode}[/bold cyan] - "
-                  f"storage at: {escape(cfg.local_data_dir if cfg.is_local else pg_url)}\n")
+    _say("\n", (f"STORAGE_MODE={cfg.storage_mode}", "bold cyan"),
+         f" - storage at: {cfg.local_data_dir if cfg.is_local else pg_url}\n")
 
     # Use _optional_store for vector/docs so a single optional-store
     # construction failure (e.g., embedding backend mismatch) does not hide
@@ -663,15 +799,15 @@ def status() -> None:
 
     engine = "SQLite" if cfg.is_local else "PostgreSQL"
 
-    def location(file_name: str, sqlite: bool = cfg.is_local) -> str:
+    def location(file_name: str, sqlite: bool = cfg.is_local) -> Text:
         # 경로와 URL의 대괄호는 서식이 아니다. 감싸지 않으면 "[redacted URL]"이 빈칸이 된다.
         if not sqlite:
-            return escape(pg_url)
+            return Text(pg_url)
         # VECTOR_DB_FILE은 절대 경로일 수 있으므로 저장소 팩토리와 같은 규칙으로 잇는다.
-        return escape(cfg.single_sqlite_file or os.path.join(cfg.local_data_dir, file_name))
+        return Text(cfg.single_sqlite_file or os.path.join(cfg.local_data_dir, file_name))
 
     vector_backend = cfg.vector_backend_resolved
-    store_rows: list[tuple[str, str, Any]] = [
+    store_rows: list[tuple[str, Text, Any]] = [
         (f"Graph ({engine})", location("graph.db"), graph),
         (f"Vector ({vector_backend})", location(cfg.vector_db_file, vector_backend == "sqlite-vec"), vector),
         (f"Docs ({engine})", location("doc_store.db"), docs),
@@ -710,6 +846,7 @@ def status() -> None:
 
     billing_store = make_billing_sql_store(cfg, sql)
     if billing_store is not sql:
+        _close_with_command(billing_store)
         billing_hooks = BillingHooks(billing_store)
         if not billing_store.available:
             billing_status = "[red]UNAVAILABLE[/red]"
@@ -721,7 +858,7 @@ def status() -> None:
                 billing_status = "[green]OK[/green]" if ok else "[yellow]CONNECTED (ping failed)[/yellow]"
             except Exception:
                 billing_status = "[yellow]CONNECTED[/yellow]"
-        table.add_row("Billing (SQLite)", escape(os.path.join(cfg.local_data_dir, "billing.db")), billing_status)
+        table.add_row("Billing (SQLite)", Text(os.path.join(cfg.local_data_dir, "billing.db")), billing_status)
 
     console.print(table)
 
@@ -757,7 +894,7 @@ def _require_same_pack(started: dict[str, Any], builder: Any, principal: Any, pa
 
 
 @main.command()
-@click.argument("path", type=click.Path(exists=True))
+@click.argument("path", type=_PathArg(exists=True))
 @click.option("--recursive", "-r", is_flag=True, default=False)
 @click.option("--extension", "-e", default=".txt,.md,.py", show_default=True)
 @click.option(
@@ -793,13 +930,13 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
     try:
         principal = require_local_principal()
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        _say((str(exc), "red"))
         raise SystemExit(1) from exc
 
     cfg = get_settings()
     stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
     vector, graph, docs = stores.vector, stores.graph, stores.doc
-    hybrid = HybridQuery(vector, graph, doc_store=docs)
+    hybrid = stores.hybrid = HybridQuery(vector, graph, doc_store=docs)
 
     extensions = [e.strip() for e in extension.split(",")]
     files, refused = _discover_source_files(path, recursive, extension, cfg.local_data_dir)
@@ -807,7 +944,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
 
     if not files:
         if not refused:
-            console.print(f"[yellow]No files with extensions {extensions} found in {path}[/yellow]")
+            _say((f"No files with extensions {extensions} found in {path}", "yellow"))
         return
 
     # A refused data directory stops the run here. Later it would be one failure for each file (#947).
@@ -904,10 +1041,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                     raise RuntimeError(f"source record failed: {doc_status}{cause}")
                 vector_status = receipt["stores"].get("vector")
                 if vector_status and str(vector_status).startswith("error"):
-                    console.print(
-                        f"  [yellow]vector leg failed for {source_id}: "
-                        f"{vector_status}[/yellow]"
-                    )
+                    _say((f"  vector leg failed for {source_id}: {vector_status}", "yellow"))
 
                 if docs.available:
                     # Audit row carries the same actor as the source metadata.
@@ -922,16 +1056,13 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                         # must not lose an otherwise-good ingest. But it must
                         # not vanish either -- silently swallowing it lets an
                         # actor-less ingest report success.
-                        console.print(
-                            f"  [yellow]audit record failed for {source_id}:[/yellow]",
-                            _console_error_text(exc, "yellow"),
-                        )
+                        _say((f"  audit record failed for {source_id}: ", "yellow"), _console_error_text(exc, "yellow"))
 
             ok_count += 1
-            console.print(f"  [green]OK[/green] {file.name} ({len(text)} chars) pack={target_pack_id}")
+            _say("  ", ("OK", "green"), f" {file.name} ({len(text)} chars) pack={target_pack_id}")
         except Exception as exc:
             fail_count += 1
-            console.print(f"  [red]FAIL[/red] {file.name}:", _console_error_text(exc))
+            _say("  ", ("FAIL", "red"), f" {file.name}: ", _console_error_text(exc))
 
     console.print(f"\n[bold green]Ingested {ok_count}/{len(files)} files.[/bold green]")
     _report_embedding_usage(usage_before, PROCESS_USAGE.snapshot())
@@ -941,12 +1072,71 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
 
 
 # ---------------------------------------------------------------------------
+# claim-status
+# ---------------------------------------------------------------------------
+
+
+@main.command("claim-status")
+@click.argument("node_id")
+@click.argument("status", type=click.Choice(["candidate", "validated", "promoted", "rejected"]))
+def claim_status(node_id: str, status: str) -> None:
+    """Change the STATUS of the stored claim NODE_ID.
+
+    candidate goes to validated, validated to promoted, any status to rejected, and rejected
+    to candidate. promoted needs evidence with supports in the same pack. The result is one
+    line of JSON. A refused change writes nothing and exits with 1. When a store does not
+    have the new status yet, the command exits with 3: run it again.
+    """
+    from opencrab.auth import principal_scope, require_local_principal
+    from opencrab.common.graph_identity import NodeIdentityConflict
+    from opencrab.config import get_settings
+    from opencrab.locking import write_lock
+    from opencrab.ontology.builder import (
+        GRAPH_WRITE_NOT_CONFIRMED,
+        OntologyBuilder,
+        graph_write_failed,
+    )
+    from opencrab.ontology.claim_status import STALE, ClaimStatusError
+    from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError
+    from opencrab.pack.prepared_write import plan_claim_status, prepared_write
+    from opencrab.stores._pg_data_dir import check_data_dir
+
+    try:
+        principal = require_local_principal()
+    except RuntimeError as exc:
+        _say((str(exc), "red"))
+        raise SystemExit(1) from exc
+    stores = _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True)
+    try:
+        check_data_dir(stores.sql, stores.graph, stores.doc, stores.vector)
+        builder = OntologyBuilder(stores.graph, stores.doc, stores.sql, vec=stores.vector)
+        plan = partial(plan_claim_status, builder, vector=stores.vector, sql=stores.sql, node_id=node_id, status=status)
+        with principal_scope(principal), prepared_write("cli: claim-status", plan, write_lock):
+            result = builder.set_claim_status(node_id, status)
+        if graph_write_failed(result["stores"]):
+            result = {"error": GRAPH_WRITE_NOT_CONFIRMED, **result}
+    except NodeIdentityConflict:
+        result = {"error": STALE, "node_id": node_id}
+    except ClaimStatusError as exc:
+        result = {"error": str(exc), "node_id": node_id}
+    except (PackForbiddenError, PackNotFoundError):
+        result = {"error": "PACK_NOT_WRITABLE: not the pack owner", "node_id": node_id}
+    except Exception as exc:  # noqa: BLE001 -- the store text can hold values (#897)
+        _say(("claim-status failed: ", "red"), _console_error_text(exc))
+        raise SystemExit(1) from exc
+    click.echo(json.dumps(result, ensure_ascii=False))
+    if "error" in result:
+        raise SystemExit(1)
+    _exit_if_partial_failure("partial" in result)
+
+
+# ---------------------------------------------------------------------------
 # extract
 # ---------------------------------------------------------------------------
 
 
 @main.command()
-@click.argument("path", type=click.Path(exists=True))
+@click.argument("path", type=_PathArg(exists=True))
 @click.option("--recursive", "-r", is_flag=True, default=False)
 @click.option("--extension", "-e", default=".md,.txt,.py", show_default=True)
 @click.option("--model", default="claude-haiku-4-5-20251001", show_default=True, help="Claude model for extraction.")
@@ -970,6 +1160,7 @@ def extract(
     """LLM-extract ontology nodes/edges from files and write to the graph."""
     from opencrab.auth import principal_scope, require_local_principal
     from opencrab.config import get_settings
+    from opencrab.grammar.causal import fold_warnings
     from opencrab.locking import write_lock
     from opencrab.ontology.builder import (
         OntologyBuilder,
@@ -997,15 +1188,17 @@ def extract(
         try:
             principal = require_local_principal()
         except RuntimeError as exc:
-            console.print(f"[red]{exc}[/red]")
+            _say((str(exc), "red"))
             raise SystemExit(1) from exc
 
     cfg = get_settings()
-    stores = _make_stores(cfg, graph=True, doc=True, sql=True)
-    graph, doc, sql = stores.graph, stores.doc, stores.sql
-    builder = OntologyBuilder(graph, doc, sql)
+    builder = target_pack_id = None
+    if not dry_run:  # 미리보기는 저장소를 쓰지 않는다. 새 폴더에 파일을 만들지 않게 열지도 않는다(#973).
+        stores = _make_stores(cfg, graph=True, doc=True, sql=True)
+        graph, doc, sql = stores.graph, stores.doc, stores.sql
+        builder = OntologyBuilder(graph, doc, sql)
+        target_pack_id = resolve_write_pack(sql, principal, pack_id)
     extractor = LLMExtractor(api_key=api_key, model=model)
-    target_pack_id = resolve_write_pack(sql, principal, pack_id) if principal else None
 
     extensions = [e.strip() for e in extension.split(",")]
     files, refused = _discover_source_files(path, recursive, extension, cfg.local_data_dir)
@@ -1013,7 +1206,7 @@ def extract(
 
     if not files:
         if not refused:
-            console.print(f"[yellow]No files with extensions {extensions} found.[/yellow]")
+            _say((f"No files with extensions {extensions} found.", "yellow"))
         return
 
     if not dry_run:
@@ -1029,7 +1222,7 @@ def extract(
     started: dict[str, Any] = {}
 
     for file in files:
-        console.print(f"\n[bold]{file.name}[/bold]")
+        _say("\n", (file.name, "bold"))
         try:
             if not dry_run:
                 # The extraction takes long, so the first read of the incarnation comes before it.
@@ -1059,12 +1252,13 @@ def extract(
                                 stores = {}
                             if not store_write_succeeded_for(stores, "node"):
                                 detail = "; ".join(store_write_failures(stores)) or "no store confirmed the write"
-                                console.print(f"    [red]node {node.node_id} not stored: {detail}[/red]")
+                                _say((f"    node {node.node_id} not stored: {detail}", "red"))
                                 total_node_write_failures += 1
                         except Exception as exc:
-                            console.print(f"    [red]node {node.node_id}:[/red]", _console_error_text(exc, "red"))
+                            _say((f"    node {node.node_id}: ", "red"), _console_error_text(exc, "red"))
                             total_node_write_failures += 1
 
+                    edge_warnings: list[tuple[str, str]] = []
                     for edge in result.edges:
                         try:
                             res = builder.add_edge(
@@ -1081,14 +1275,16 @@ def extract(
                                 stores = {}
                             if not store_write_succeeded_for(stores, "edge"):
                                 detail = "; ".join(store_write_failures(stores)) or "no store confirmed the write"
-                                console.print(f"    [red]edge {edge.from_id}→{edge.to_id} not stored: {detail}[/red]")
+                                _say((f"    edge {edge.from_id}→{edge.to_id} not stored: {detail}", "red"))
                                 total_edge_write_failures += 1
+                            elif warnings := res.get("warnings"):
+                                edge_warnings.extend((f"{edge.from_id}→{edge.to_id}", text) for text in warnings)
                         except Exception as exc:
-                            console.print(
-                                f"    [yellow]edge {edge.from_id}→{edge.to_id}:[/yellow]",
-                                _console_error_text(exc, "yellow"),
-                            )
+                            _say((f"    edge {edge.from_id}→{edge.to_id}: ", "yellow"),
+                                 _console_error_text(exc, "yellow"))
                             total_edge_write_failures += 1
+                    for name, text in fold_warnings(edge_warnings):
+                        _say((f"    edge {name}: {text}", "yellow"))
 
             total_nodes += len(result.nodes)
             total_edges += len(result.edges)
@@ -1130,7 +1326,10 @@ def extract(
 @click.argument("question")
 @click.option("--spaces", "-s", default=None, help="Comma-separated space IDs to filter.")
 @click.option("--limit", "-n", type=click.IntRange(min=1), default=10, show_default=True)
-@click.option("--offset", type=click.IntRange(min=0), default=0, show_default=True)
+@click.option(
+    "--offset", type=click.IntRange(min=0), default=0, show_default=True,
+    help="Position inside the window of the first --limit results. Keep the same --limit for the next page.",
+)
 @click.option("--json-output", is_flag=True, default=False, help="Output raw JSON (legacy list format).")
 @click.option(
     "--pack-id",
@@ -1242,6 +1441,8 @@ def query(
     from opencrab.versions import search as vsearch
     from opencrab.versions.coords import ReadError
 
+    if not question.strip():
+        raise click.BadParameter("it must have text.", param_hint="QUESTION")
     # #585: a bad family name is a usage error, before any store is opened.
     try:
         pack_family = validate_pack_family(pack_family)
@@ -1253,7 +1454,7 @@ def query(
         if json_envelope or json_output:
             click.echo(json.dumps(exc.payload(), ensure_ascii=False))
         else:
-            console.print(f"[red]{exc.error}: {exc.detail}[/red]")
+            _say((f"{exc.error}: {exc.detail}", "red"))
         raise SystemExit(1)
 
     # Text that is not JSON goes to the common check as the raw string. So the pair check
@@ -1284,15 +1485,14 @@ def query(
     try:
         principal = require_local_principal()
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        _say((str(exc), "red"))
         raise SystemExit(1) from exc
 
     cfg = get_settings()
     stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
     vector, graph, docs, sql = stores.vector, stores.graph, stores.doc, stores.sql
-    hybrid = HybridQuery(vector, graph)
-    if docs.available:
-        hybrid._doc_store = docs  # noqa: SLF001 — same wiring tools.py uses
+    # #1128: also a document store that did not open, so the answer says which steps failed.
+    hybrid = stores.hybrid = HybridQuery(vector, graph, doc_store=docs)
 
     # #147 §3.11: every CLI command that reads data checks the registry/graph
     # reconciliation, not just the 4 server entry points -- this command
@@ -1304,7 +1504,7 @@ def query(
     try:
         assert_registry_covers_graph(sql, graph)
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(_console_error_text(exc, "red"), soft_wrap=True)
         raise SystemExit(1) from exc
 
     space_filter = [s.strip() for s in spaces.split(",")] if spaces else None
@@ -1360,9 +1560,8 @@ def query(
         )
 
     results = outcome.results[offset:limit]
-    # #51: spaces 필터의 과도기 경고(백필 전 기존 벡터 제외)를 pack 경고와 동일하게 echo.
-    # outcome.warnings 는 query() 의 반환값(지역 변수)이라 인스턴스 상태 경합이 없다.
-    for warning in outcome.warnings:
+    # 질의의 경고도 pack 경고와 같은 모양으로 쓴다(#51).
+    for warning in (*outcome.warnings, *result_caps.window_warnings(offset, limit)):
         click.echo(f"warning: {warning}", err=True)
 
     result_dicts = [
@@ -1412,12 +1611,10 @@ def query(
         console.print("[yellow]No results found.[/yellow]")
         return
 
-    console.print(f"\n[bold]Query:[/bold] {question}")
+    _say("\n", ("Query:", "bold"), f" {question}")
     if selected_packs:
         sp = selected_packs[0]
-        console.print(
-            f"[dim]Auto-pack selected pack={sp['pack_id']} score={sp['score']:.1f}[/dim]"
-        )
+        _say((f"Auto-pack selected pack={sp['pack_id']} score={sp['score']:.1f}", "dim"))
     console.print(f"[dim]Found {len(results)} result(s)[/dim]\n")
 
     for i, result in enumerate(results, 1):
@@ -1425,16 +1622,15 @@ def query(
         if show_pack:
             pid = (result.metadata or {}).get("pack_id") or "?"
             pack_label = f"pack={pid} "
-        console.print(
-            f"[bold cyan]{i}.[/bold cyan] "
-            f"[{result.source}] "
-            f"{pack_label}"
-            f"node={result.node_id or '?'} "
-            f"score={result.score:.3f}"
+        claim_status = (result.metadata or {}).get("status")
+        status_label = f" status={claim_status}" if isinstance(claim_status, str) else ""
+        _say(
+            (f"{i}.", "bold cyan"),
+            f" [{result.source}] {pack_label}node={result.node_id or '?'} score={result.score:.3f}{status_label}",
         )
         if result.text:
             preview = result.text[:200].replace("\n", " ")
-            console.print(f"   [dim]{preview}...[/dim]")
+            _say((f"   {preview}...", "dim"))
         console.print()
 
 
@@ -1443,16 +1639,51 @@ def query(
 # ---------------------------------------------------------------------------
 
 
+def _print_meanings(meanings: dict[str, Any]) -> None:
+    def line(name: str, entry: dict[str, Any]) -> None:
+        standard = entry.get("standard", "")
+        if isinstance(standard, list):
+            standard = "; ".join(
+                f"{case['term']} from {' or '.join(case['from_type'])} to {' or '.join(case['to_type'])}"
+                for case in standard
+            )
+        click.echo(name + (f" ({standard})" if standard else ""))
+        click.echo(f"    {entry['meaning']}")
+        if "note" in entry:
+            click.echo(f"    {entry['note']}")
+
+    if "space" in meanings:
+        line(meanings["space"]["name"], meanings["space"])
+        for node_type in meanings["space"]["node_types"]:
+            line(node_type["name"], node_type)
+        for name, spec in meanings["space"].get("installed_types", {}).items():
+            line(name, {"meaning": f"A type of the schema pack {spec['pack']}. Required: {', '.join(spec['required'])}."})
+    for name, entry in meanings.get("provenance", {}).items():
+        line(f"provenance.{name}", entry)
+    for edge in meanings["relations"]:
+        line(f"{edge['from_space']} {edge['relation']} {edge['to_space']}", edge)
+
+
 @main.command()
+@click.option("--space", default=None, help="Explain one space: its node types and its relations.")
+@click.option("--relation", default=None, help="Explain one relation in every space pair that accepts it.")
 @click.option("--json-output", is_flag=True, default=False)
-def manifest(json_output: bool) -> None:
-    """Print the full MetaOntology OS grammar."""
+def manifest(space: str | None, relation: str | None, json_output: bool) -> None:
+    """Print the MetaOntology OS grammar, or the meaning of a space or a relation."""
+    from opencrab.grammar.meanings import GrammarNameError
     from opencrab.grammar.validator import describe_grammar
 
-    grammar = describe_grammar()
+    try:
+        grammar = describe_grammar(space, relation)
+    except GrammarNameError as exc:
+        raise click.UsageError(str(exc)) from exc
 
     if json_output:
         click.echo(json.dumps(grammar, indent=2))
+        return
+
+    if space is not None or relation is not None:
+        _print_meanings(grammar)
         return
 
     console.print(
@@ -1474,6 +1705,14 @@ def manifest(json_output: bool) -> None:
             spec["description"],
         )
     console.print(table)
+
+    if installed := grammar.get("installed_types"):
+        installed_table = Table(title="Installed Schema Packs", show_header=True)
+        for column in ("Node Type", "Space ID", "Pack", "Required"):
+            installed_table.add_column(column)
+        for name, spec in installed.items():
+            installed_table.add_row(name, spec["space"], str(spec["pack"]), ", ".join(spec["required"]))
+        console.print(installed_table)
 
     # Meta-edges
     edge_table = Table(title="Meta-Edges", show_header=True)
@@ -1497,16 +1736,6 @@ def manifest(json_output: bool) -> None:
         impact_table.add_row(cat["id"], cat["name"], cat["question"])
     console.print(impact_table)
 
-    # ReBAC
-    rebac = grammar["rebac"]
-    console.print(
-        Panel(
-            f"[bold]Object types:[/bold] {', '.join(rebac['object_types'])}\n"
-            f"[bold]Permissions:[/bold] {', '.join(rebac['permissions'])}",
-            title="ReBAC",
-        )
-    )
-
 
 # ---------------------------------------------------------------------------
 # media adapters
@@ -1514,8 +1743,8 @@ def manifest(json_output: bool) -> None:
 
 
 @main.command("ocr")
-@click.argument("path", type=click.Path(exists=True))
-@click.option("--output", "output", "-o", default=None, type=click.Path(), help="Optional evidence JSON output path.")
+@click.argument("path", type=_PathArg(exists=True))
+@click.option("--output", "output", "-o", default=None, type=_PathArg(), help="Optional evidence JSON output path.")
 @click.option("--backend", default="auto", show_default=True, type=click.Choice(["auto", "easyocr", "tesseract", "metadata"]))
 @click.option("--lang", default="eng+kor", show_default=True, help="OCR language list: EasyOCR accepts en/ko, Tesseract accepts eng/kor.")
 def ocr_command(path: str, output: str | None, backend: str, lang: str) -> None:
@@ -1530,8 +1759,8 @@ def ocr_command(path: str, output: str | None, backend: str, lang: str) -> None:
 
 
 @main.command("image-context")
-@click.argument("path", type=click.Path(exists=True))
-@click.option("--output", "output", "-o", default=None, type=click.Path(), help="Optional evidence JSON output path.")
+@click.argument("path", type=_PathArg(exists=True))
+@click.option("--output", "output", "-o", default=None, type=_PathArg(), help="Optional evidence JSON output path.")
 @click.option("--backend", default="auto", show_default=True, type=click.Choice(["auto", "sentence-transformers", "fingerprint"]))
 @click.option("--model-name", default="clip-ViT-B-32", show_default=True, help="sentence-transformers model name when available.")
 def image_context_command(path: str, output: str | None, backend: str, model_name: str) -> None:
@@ -1555,22 +1784,30 @@ def image_context_command(path: str, output: str | None, backend: str, model_nam
     "--output",
     "-o",
     required=True,
-    type=click.Path(),
+    type=_PathArg(),
     help="Output JSONL path, usually neo4j/opencrab_ingest.jsonl.",
 )
 @click.option("--pack-id", default=None, help="Optional pack_id/source filter.")
-@click.option("--node-limit", default=500_000, show_default=True, type=int)
-@click.option("--edge-limit", default=1_000_000, show_default=True, type=int)
+@click.option("--node-limit", default=None, type=int, help="Export at most this many nodes. Default: all nodes.")
+@click.option("--edge-limit", default=None, type=int, help="Export at most this many edges. Default: all edges.")
 def export_neo4j_pack(
     output: str,
     pack_id: str | None,
-    node_limit: int,
-    edge_limit: int,
+    node_limit: int | None,
+    edge_limit: int | None,
 ) -> None:
     """Export graph store snapshot to OpenCrab Pack v1 JSONL.
 
     Reads the SQLite or PostgreSQL graph that STORAGE_MODE selects. The
     ``neo4j`` in the command and path names is part of the Pack v1 format.
+
+    When a limit leaves rows out, the output and ``export_status.json`` have
+    ``truncated: true`` and the full counts, and the exit code stays 0. If the
+    node limit leaves nodes out, the file has no edge to a node that is not in
+    the file. ``edges_without_nodes`` counts those edges (#1008).
+
+    The nodes, the edges and the counts come from separate reads. They can
+    disagree when another process writes during the export.
     """
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
@@ -1584,7 +1821,7 @@ def export_neo4j_pack(
     try:
         principal = require_local_principal()
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        _say((str(exc), "red"))
         raise SystemExit(1) from exc
 
     cfg = get_settings()
@@ -1596,7 +1833,7 @@ def export_neo4j_pack(
     try:
         assert_registry_covers_graph(sql, graph)
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(_console_error_text(exc, "red"), soft_wrap=True)
         raise SystemExit(1) from exc
     scope = read_scope(sql, principal)
     status = export_neo4j_opencrab_ingest(
@@ -1616,8 +1853,8 @@ def export_neo4j_pack(
 
 
 @main.command("assemble-pack-v1")
-@click.argument("source_dir", type=click.Path(exists=True, file_okay=False, dir_okay=True))
-@click.option("--output", "output", "-o", required=True, type=click.Path(), help="Output ZIP path.")
+@click.argument("source_dir", type=_PathArg(exists=True, file_okay=False, dir_okay=True))
+@click.option("--output", "output", "-o", required=True, type=_PathArg(), help="Output ZIP path.")
 @click.option("--pack-id", required=True, help="OpenCrab Pack id.")
 @click.option("--title", default=None, help="Human-readable pack title.")
 def assemble_pack_v1_command(source_dir: str, output: str, pack_id: str, title: str | None) -> None:
@@ -1642,16 +1879,16 @@ def packs() -> None:
 @click.option("--from", "source", default=None, help="원 팩 id를 지정한다.")
 @click.option("--to", "target", default=None, help="목적 팩 id를 지정한다.")
 @click.option("--node-id", "node_ids", multiple=True, help="이동할 노드 id를 지정한다.")
-@click.option("--node-ids-file", type=click.Path(exists=True, dir_okay=False), default=None)
+@click.option("--node-ids-file", type=_PathArg(exists=True, dir_okay=False), default=None)
 @click.option("--node-type", default=None)
 @click.option("--space", default=None)
 @click.option("--where", "conditions", multiple=True, help="최상위 속성 조건 KEY=VALUE를 지정한다.")
 @click.option("--with-neighbors", is_flag=True)
 @click.option("--batch-rows", type=click.IntRange(min=1), default=500, show_default=True)
 @click.option("--apply", "apply_changes", is_flag=True)
-@click.option("--manifest", type=click.Path(dir_okay=False), default=None)
+@click.option("--manifest", type=_PathArg(dir_okay=False), default=None)
 @click.option("--manifest-sha256", default=None, help="적용 결과의 외부 원장 SHA256을 지정한다.")
-@click.option("--backup-to", type=click.Path(), default=None)
+@click.option("--backup-to", type=_PathArg(), default=None)
 @click.option("--resume", is_flag=True)
 @click.option("--reverse", is_flag=True)
 def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, conditions,
@@ -1692,7 +1929,6 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
         if not key or not separator:
             raise click.UsageError("--where는 KEY=VALUE 형식이다.")
         where.append((key, value))
-    stores = None
     try:
         if replay and hashlib.sha256(Path(manifest).read_bytes()).hexdigest() != manifest_sha256:
             raise ValueError("manifest_digest_mismatch")
@@ -1732,22 +1968,21 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
             failure.update(manifest=exc.manifest_path, manifest_sha256=exc.manifest_sha256)
         console.print_json(json.dumps(failure, ensure_ascii=False))
         raise SystemExit(1) from exc
-    finally:
-        if stores:
-            for store in (stores.sql, stores.doc, stores.vector, stores.graph):
-                store.close()
 
 
 @packs.command("list")
 def packs_list() -> None:
-    """List packs found under <local_data_dir>/packs/.
+    """List the packs that you can read.
+
+    The pack registry gives the packs. The version, the counts and the path come
+    from the manifest under <local_data_dir>/packs/ and stay empty without one (#1057).
 
     A line per pack follows the table: is_owner, created_at, ingested_at and
     updated_at from the pack registry (#504). The times are UTC. null is not known.
     """
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
-    from opencrab.ontology.pack_registry import load_pack_registry
+    from opencrab.ontology.pack_registry import candidate_titles, load_candidates
     from opencrab.pack.ownership import list_packs_for, origin_fields
     from opencrab.pack.read_scope import assert_registry_covers_graph
 
@@ -1761,7 +1996,7 @@ def packs_list() -> None:
     try:
         principal = require_local_principal()
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        _say((str(exc), "red"))
         raise SystemExit(1) from exc
 
     cfg = get_settings()
@@ -1777,13 +2012,15 @@ def packs_list() -> None:
     try:
         assert_registry_covers_graph(sql, graph)
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(_console_error_text(exc, "red"), soft_wrap=True)
         raise SystemExit(1) from exc
-    rows = {row["pack_id"]: origin_fields(row, principal.user_id) for row in list_packs_for(sql, principal)}
-    registry = [p for p in load_pack_registry(cfg.local_data_dir) if p.pack_id in rows]
-    if not registry:
-        console.print(f"[yellow]No packs under {cfg.local_data_dir}/packs/[/yellow]")
+    rows = {row["pack_id"]: row for row in list_packs_for(sql, principal)}
+    if not rows:
+        _say((f"No readable packs in the pack registry of {cfg.local_data_dir}", "yellow"))
         return
+    readable = [rows[pack_id] for pack_id in sorted(rows)]
+    registry = load_candidates(readable, cfg.local_data_dir, graph)
+    titles = candidate_titles(readable, cfg.local_data_dir, graph, registry)
 
     table = Table(title="OpenCrab Packs", show_header=True, header_style="bold cyan")
     table.add_column("pack_id", style="bold")
@@ -1794,21 +2031,16 @@ def packs_list() -> None:
     table.add_column("path")
 
     for pack in registry:
-        nodes = pack.counts.get("nodes", "?")
-        edges = pack.counts.get("edges", "?")
-        table.add_row(
-            pack.pack_id,
-            (pack.title or "")[:60],
-            pack.version,
-            str(nodes),
-            str(edges),
-            str(pack.path),
-        )
+        missing = "?" if pack.has_manifest else ""
+        cells = (pack.pack_id, titles[pack.pack_id][:60], pack.version, pack.counts.get("nodes", missing),
+                 pack.counts.get("edges", missing), pack.path if pack.has_manifest else "")
+        table.add_row(*(Text(str(cell)) for cell in cells))
     console.print(table)
     # The table has no room for three timestamps on a narrow terminal.
     for pack in registry:
         fields = " ".join(
-            f"{name}={json.dumps(value).strip(chr(34))}" for name, value in rows[pack.pack_id].items()
+            f"{name}={json.dumps(value).strip(chr(34))}"
+            for name, value in origin_fields(rows[pack.pack_id], principal.user_id).items()
         )
         console.print(f"{pack.pack_id}: {fields}", markup=False, highlight=False, soft_wrap=True)
 
@@ -1816,16 +2048,20 @@ def packs_list() -> None:
 @packs.command("show")
 @click.argument("pack_id")
 def packs_show(pack_id: str) -> None:
-    """Show full manifest summary for one pack."""
+    """Show the registry texts and the manifest summary of one pack that you can read.
+
+    A value that only the manifest has is null for a pack without one (#1057).
+    """
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
-    from opencrab.ontology.pack_registry import get_pack
-    from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
+    from opencrab.ontology.pack_registry import candidate_titles, load_candidates
+    from opencrab.pack.ownership import list_packs_for
+    from opencrab.pack.read_scope import assert_registry_covers_graph
 
     try:
         principal = require_local_principal()
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        _say((str(exc), "red"))
         raise SystemExit(1) from exc
 
     cfg = get_settings()
@@ -1837,34 +2073,73 @@ def packs_show(pack_id: str) -> None:
     try:
         assert_registry_covers_graph(sql, graph)
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(_console_error_text(exc, "red"), soft_wrap=True)
         raise SystemExit(1) from exc
-    scope = read_scope(sql, principal)
-
-    pack = get_pack(cfg.local_data_dir, pack_id)
     # #147: a pack outside the caller's scope must produce the SAME "not
     # found" message and exit code as a pack_id that does not exist at all
-    # (#143 invariant 7) -- so the scope check happens in this one `is None`
-    # branch, not a separate "forbidden" branch that would let the two cases
-    # be told apart from the outside.
-    if pack is None or pack_id not in scope:
-        console.print(f"[red]Pack '{pack_id}' not found under {cfg.local_data_dir}/packs/[/red]")
+    # (#143 invariant 7) -- so only the readable rows are searched, and there
+    # is no separate "forbidden" branch that would let the two cases be told
+    # apart from the outside.
+    row = next((row for row in list_packs_for(sql, principal) if row["pack_id"] == pack_id), None)
+    if row is None:
+        _say((f"Pack '{pack_id}' not found in the packs that you can read.", "red"))
         raise SystemExit(1)
+    [pack] = load_candidates([row], cfg.local_data_dir, graph)
 
     info = {
         "pack_id": pack.pack_id,
-        "title": pack.title,
-        "version": pack.version,
+        "title": candidate_titles([row], cfg.local_data_dir, graph, [pack])[pack_id],
+        "version": pack.version if pack.has_manifest else None,
         "description": pack.description,
         "source": {
             "label": pack.source_label,
             "url": pack.source_url,
         },
-        "counts": pack.counts,
-        "path": str(pack.path),
-        "manifest_path": str(pack.manifest_path),
+        "counts": pack.counts if pack.has_manifest else None,
+        "path": str(pack.path) if pack.has_manifest else None,
+        "manifest_path": str(pack.manifest_path) if pack.has_manifest else None,
     }
     console.print_json(json.dumps(info, ensure_ascii=False, default=str))
+
+
+@contextlib.contextmanager
+def _pack_file(cfg: Any, legacy_name: str, purpose: str | None) -> Iterator[tuple[Path, Any]]:
+    """Bind the SQLite file that a pack maintenance command reads (#686).
+
+    Yields the legacy file and None, or with ``SINGLE_SQLITE_FILE`` the single
+    file and its open shared object. Single mode does not read legacy files in
+    the root. ``purpose`` also holds write.lock to the end of the block. A
+    refused binding or root leaves no write.lock.
+    """
+    from opencrab.locking import write_lock
+    from opencrab.stores._single_file import reject_single_root
+    from opencrab.stores.factory import hold_single_file
+
+    path = Path(cfg.local_data_dir) / legacy_name
+    if not cfg.single_sqlite_file:
+        reject_single_root(cfg.local_data_dir)
+        if not path.exists():
+            _say((f"{legacy_name} not found: {path}", "red"))
+            raise SystemExit(1)
+    with contextlib.ExitStack() as stack:
+        try:
+            # The single file opens before write.lock (assert_lifetime_lock_order).
+            shared = stack.enter_context(hold_single_file(cfg))
+            if purpose is not None:
+                stack.enter_context(write_lock(cfg.local_data_dir, purpose=purpose))
+            if shared is None:
+                reject_single_root(cfg.local_data_dir)  # 잠금을 기다리는 동안 단일 파일이 되었을 수 있다(#973).
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            err_console.print(_console_error_text(exc, "red"))
+            raise SystemExit(1) from exc
+        if shared is None:
+            yield path, None
+            return
+        try:
+            yield Path(shared.db_path), shared
+        except Exception as exc:  # noqa: BLE001 -- the unit of work rolled back; report and fail
+            err_console.print("[red]The command failed:[/red]", _console_error_text(exc, "red"))
+            raise SystemExit(1) from exc
 
 
 @packs.command("backfill-pack-id")
@@ -1901,105 +2176,94 @@ def packs_backfill_pack_id(
     ``--apply`` holds write.lock from the plan to the end of the write (#630).
     It waits for another holder up to WRITE_LOCK_TIMEOUT and exits 1 with the
     holder message on timeout. Other writers wait for this command in turn.
-    A dry run takes no lock.
+    A dry run does not take write.lock.
+
+    The command writes the graph only. With ``SINGLE_SQLITE_FILE`` it writes
+    nothing and exits 1 when a changed row belongs to a pack that cannot take
+    writes (``refused_packs``), when the plan makes a cross-pack edge
+    (``new_cross_pack_edges``), or when a document, source or vector of a node
+    has no pack or another pack (``owner_conflicts``). It leaves version rows
+    alone (#686).
     """
     from opencrab.config import get_settings
-    from opencrab.ontology.pack_provenance import inspect_pack_ids, resolve_backfill_dry_run
+    from opencrab.ontology.pack_provenance import resolve_backfill_dry_run
+    from opencrab.pack import provenance_backfill
 
     cfg = get_settings()
-    db_path = Path(cfg.local_data_dir) / "graph.db"
-    if not db_path.exists():
-        console.print(f"[red]graph.db not found: {db_path}[/red]")
-        raise SystemExit(1)
-
     effective_dry_run, warning = resolve_backfill_dry_run(apply_changes, dry_run)
     if warning:
-        console.print(f"[yellow]{warning}[/yellow]")
+        _say((str(warning), "yellow"))
 
-    # Keep the historical summary counters in the CLI response while the
-    # graph mutation itself is now driven by a frozen, tagged plan. Both
-    # helpers are read-only here; the target store is the only write path.
-    from opencrab.ontology.pack_provenance import _backfill_pack_ids_unlocked
+    # #630: hold write.lock from the plan to the close of the store.
+    # Another writer then cannot change the graph between the plan and
+    # the write, and cannot see this write inside its own hold. The store
+    # bootstrap takes the same lock file again on this thread, which
+    # file_lock allows.
+    refused = False
+    with _pack_file(cfg, "graph.db", None if effective_dry_run else "packs backfill-pack-id") as (db_path, shared):
+        if shared is not None:
+            if effective_dry_run:
+                with shared.read_transaction() as conn:
+                    plan = provenance_backfill.plan_single(conn, assume_pack_id, cfg.vector_collection)
+                summary = plan.summary
+            else:
+                plan, summary = provenance_backfill.apply_single(cfg, shared, assume_pack_id)
+            refused = plan.refused
+        elif effective_dry_run:
+            summary = provenance_backfill.read_plan(db_path, assume_pack_id)
+        else:
+            summary = _backfill_five_files(cfg, provenance_backfill.read_plan(db_path, assume_pack_id))
 
-    def read_plan() -> tuple[dict[str, Any], dict[str, Any]]:
-        counts = _backfill_pack_ids_unlocked(
-            db_path, assume_pack_id=assume_pack_id, dry_run=True
-        )
-        return counts, inspect_pack_ids(db_path, assume_pack_id=assume_pack_id)
-
-    if effective_dry_run:
-        counts, plan = read_plan()
-        summary = {**counts, "dry_run": True, **plan}
-    else:
-        from contextlib import ExitStack
-        from dataclasses import asdict
-
-        from opencrab.locking import write_lock
-        from opencrab.stores._single_file import reject_single_root
-        from opencrab.stores.factory import make_graph_store
-
-        # #671: this command plans from the legacy graph.db and doc_store.db files in the root, but the
-        # factory returns stores on the single file. Applying that plan there would write a plan built from
-        # other data. Single mode refuses before write.lock exists.
-        if cfg.single_sqlite_file:
-            err_console.print(
-                "[red]SINGLE_SQLITE_FILE is set: packs backfill-pack-id writes are not supported in "
-                "single mode yet.[/red]"
-            )
+    # The plan has one record for each owned row. Rich highlighting multiplies the memory of a large plan.
+    click.echo(json.dumps(summary, ensure_ascii=False, indent=2))
+    if refused:
+        why = "see refused_packs, new_cross_pack_edges and owner_conflicts."
+        if summary["owner_conflicts"]:
+            counts = ", ".join(f"{name}={entry['count']}" for name, entry in summary["owner_conflicts"].items())
+            why += (f" Nodes with a document, source or vector of no pack or of another pack: {counts}."
+                    " If you gave --assume-pack-id and those rows have the correct pack, give that pack."
+                    " The option does not change a pack that a path gives."
+                    " This command cannot repair the other rows, because it writes the graph only."
+                    " If you have the input of every pack, load all packs into a new empty store."
+                    " If you do not, no command repairs these rows now, and the store stays as it is.")
+        if not effective_dry_run:
+            _say((f"Nothing was written: {why}", "red"), to=err_console)
             raise SystemExit(1)
-        # B11: without SINGLE_SQLITE_FILE a single root is refused before the lock exists.
-        reject_single_root(cfg.local_data_dir)
-        # #630: hold write.lock from the plan to the close of the store.
-        # Another writer then cannot change the graph between the plan and
-        # the write, and cannot see this write inside its own hold. The store
-        # bootstrap takes the same lock file again on this thread, which
-        # file_lock allows. Only the acquisition timeout is converted.
-        with ExitStack() as stack:
-            try:
-                stack.enter_context(
-                    write_lock(cfg.local_data_dir, purpose="packs backfill-pack-id")
-                )
-            except TimeoutError as exc:
-                err_console.print(f"[red]{exc}[/red]")
-                raise SystemExit(1) from exc
-            counts, plan = read_plan()
-            graph = make_graph_store(cfg)
-            try:
-                if not graph.available:
-                    raise RuntimeError("target graph store is not available")
-                receipt = (
-                    graph.backfill_pack_provenance(plan["records"])
-                    if plan["records"]
-                    else None
-                )
-                summary = {
-                    **counts,
-                    "dry_run": False,
-                    "receipt": asdict(receipt),
-                    **plan,
-                }
-                # #504: the rows now belong to these packs. A missing registry file has no pack row.
-                gained = {r["proposed_pack_id"] for r in plan["records"]
-                          if "pack_id" in r["allowed_properties_delta"]["set"]}
-                if gained and (Path(cfg.local_data_dir) / "opencrab.db").exists():
-                    from opencrab.pack.ownership import record_pack_write
-                    from opencrab.stores.factory import make_sql_store
-
-                    try:
-                        with contextlib.closing(make_sql_store(cfg)) as sql:
-                            for pack_id in sorted(gained):
-                                record_pack_write(sql, pack_id, ingested=True)
-                    except Exception as exc:  # noqa: BLE001 -- the rows are already stored
-                        err_console.print(
-                            f"[yellow]Pack write times were not recorded: {type(exc).__name__}[/yellow]")
-            finally:
-                graph.close()
-
-    console.print_json(json.dumps(summary, ensure_ascii=False))
-    if effective_dry_run:
+        _say((f"Dry-run only. --apply refuses this plan: {why}", "yellow"))
+    elif effective_dry_run:
         console.print(
             "[dim]Dry-run only. Re-run with --apply to persist these changes.[/dim]"
         )
+
+
+def _backfill_five_files(cfg: Any, plan: dict[str, Any]) -> dict[str, Any]:
+    """Write one ``backfill-pack-id`` plan to graph.db. The caller holds write.lock."""
+    from dataclasses import asdict
+
+    from opencrab.stores.factory import make_graph_store
+
+    graph = make_graph_store(cfg)
+    try:
+        if not graph.available:
+            raise RuntimeError("target graph store is not available")
+        receipt = asdict(graph.backfill_pack_provenance(plan["records"])) if plan["records"] else None
+        # #504: the rows now belong to these packs. A missing registry file has no pack row.
+        gained = {r["proposed_pack_id"] for r in plan["records"]
+                  if "pack_id" in r["allowed_properties_delta"]["set"]}
+        if gained and (Path(cfg.local_data_dir) / "opencrab.db").exists():
+            from opencrab.pack.ownership import record_pack_write
+            from opencrab.stores.factory import make_sql_store
+
+            try:
+                with contextlib.closing(make_sql_store(cfg)) as sql:
+                    for pack_id in sorted(gained):
+                        record_pack_write(sql, pack_id, ingested=True)
+            except Exception as exc:  # noqa: BLE001 -- the rows are already stored
+                err_console.print(
+                    f"[yellow]Pack write times were not recorded: {type(exc).__name__}[/yellow]")
+    finally:
+        graph.close()
+    return {**plan, "dry_run": False, "receipt": receipt}
 
 
 def _optional_store(cfg: Any, kind: str) -> Any:
@@ -2015,10 +2279,12 @@ def _optional_store(cfg: Any, kind: str) -> Any:
     try:
         return getattr(_make_stores(cfg, **{kind: True}), kind)
     except Exception as exc:  # noqa: BLE001 -- a store we cannot build is one we cannot ask
-        console.print(
-            f"[yellow]{kind} store unavailable ({type(exc).__name__}); "
-            f"rows needing it will be reported as unverifiable.[/yellow]"
-        )
+        from opencrab.observability.error_origin import type_or_action
+        from opencrab.stores.sqlite_vec_store import VectorTableMismatchError
+
+        # 벡터 표 오류의 문장은 설정과 표의 이름이다. 운영자의 화면에만 싣는다(#693).
+        why = f"{type(exc).__name__}: {exc}" if isinstance(exc, VectorTableMismatchError) else type_or_action(exc)
+        _say((f"{kind} store unavailable ({why}); rows needing it will be reported as unverifiable.", "yellow"))
         return None
 
 
@@ -2085,6 +2351,9 @@ def packs_repair_registry(
     # construction (a mismatched embedding backend, an uninstalled driver)
     # would block a repair whose decision rests only on the graph probe.
     sql = _make_stores(cfg, sql=True).sql
+    if not sql.available:
+        console.print("[red]SQL store unavailable.[/red]")
+        raise SystemExit(1)
     graph = _optional_store(cfg, "graph")
     doc = _optional_store(cfg, "doc")
     vector = _optional_store(cfg, "vector")
@@ -2196,28 +2465,6 @@ def packs_repair_anchors(
         )
 
 
-@packs.command("reindex-bm25")
-def packs_reindex_bm25() -> None:
-    """Rebuild the BM25 cache once (escape hatch; lazy rebuild is the default)."""
-    from opencrab.config import get_settings
-    from opencrab.ontology.bm25 import BM25Index
-
-    cfg = get_settings()
-    docs = _make_stores(cfg, doc=True).doc
-    if not docs.available:
-        console.print("[red]Doc store unavailable.[/red]")
-        raise SystemExit(1)
-    nodes = docs.list_nodes(limit=200_000)
-    index = BM25Index.build(nodes)
-    console.print_json(
-        json.dumps(
-            {"rebuilt": True, "node_count": len(nodes), "fingerprint": index.fingerprint},
-            ensure_ascii=False,
-            default=str,
-        )
-    )
-
-
 @packs.group("bm25-index")
 def packs_bm25_index() -> None:
     """Manage the persisted node BM25 index (#541, docs/issue-541-db-bm25.md)."""
@@ -2258,16 +2505,14 @@ def _refuse_on_single_index(command: str) -> None:
 
 def _node_index_doc_store():
     from opencrab.config import get_settings
-    from opencrab.locking import close_quietly
     from opencrab.stores.factory import make_doc_store
 
     if _single_index_mode():
         # 보통의 열기는 빠진 색인 객체를 만든다. 진단 명령은 DB를 바꾸지 않는다.
         docs = make_doc_store(get_settings(), create=False)
+        _close_with_command(docs)
     else:
         docs = _make_stores(get_settings(), doc=True).doc
-    # 명령이 어떻게 끝나든 닫는다(#978). 닫기의 실패는 이미 낸 결과와 종료 코드를 바꾸지 않는다.
-    click.get_current_context().call_on_close(lambda: close_quietly(docs, "node index document store"))
     if not getattr(docs, "available", False):
         console.print("[red]Doc store unavailable.[/red]")
         raise SystemExit(1)
@@ -2394,18 +2639,17 @@ def packs_bm25_index_drop(yes: bool) -> None:
 def packs_source_fts_orphans(apply_changes: bool) -> None:
     """Report or delete source FTS rows without a doc_sources row (#642).
 
-    Without ``--apply`` the command opens doc_store.db read-only, takes no
-    lock and changes nothing. ``--apply`` holds write.lock from the first
-    report to the last one, as ``backfill-pack-id`` does (#630). It waits for
-    another holder up to WRITE_LOCK_TIMEOUT and exits 1 on timeout. The JSON
-    output holds flags, counts, rowid ranges and the plan of the delete
-    statement. It holds no body text and no source_id values. A dry run
-    prints one hint line after the JSON. Exit code 3 means that the
-    store cannot use its FTS index, or that the final report is not
-    consistent. See docs/issue-642-source-fts-lookup.md.
+    Without ``--apply`` the command opens the doc store file read-only, does
+    not take write.lock and changes nothing. ``--apply`` holds write.lock from
+    the first report to the last one, as ``backfill-pack-id`` does (#630). It
+    also takes the single SQLite file (#686). It waits for another holder up to
+    WRITE_LOCK_TIMEOUT and exits 1 on timeout. The JSON output holds flags,
+    counts, rowid ranges and the plan of the delete statement. It holds no body
+    text and no source_id values. A dry run prints one hint line after the
+    JSON. Exit code 3 means that the store cannot use its FTS index, or that
+    the final report failed or is not consistent after the delete. A refusal or
+    a failed delete exits 1 and changes nothing. See docs/issue-642-source-fts-lookup.md.
     """
-    from contextlib import ExitStack
-
     from opencrab.config import get_settings
     from opencrab.stores import _source_fts_sqlite as sfts
 
@@ -2413,42 +2657,23 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
     if not cfg.is_local:
         console.print("[red]source-fts-orphans supports the local SQLite doc store only.[/red]")
         raise SystemExit(1)
-    db_path = Path(cfg.local_data_dir) / "doc_store.db"
-    if not db_path.exists():
-        console.print(f"[red]doc_store.db not found: {db_path}[/red]")
-        raise SystemExit(1)
-
-    if not apply_changes:
-        console.print_json(json.dumps({"dry_run": True, **sfts.read_only_report(str(db_path))}))
-        console.print("[dim]Dry-run only. Re-run with --apply to delete the orphan rows.[/dim]")
-        return
-
-    from opencrab.locking import write_lock
-    from opencrab.stores._single_file import reject_single_root
+    from opencrab.locking import close_quietly
+    from opencrab.stores.factory import make_doc_store
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
-    # #671: same rule as backfill-pack-id. The command reads the legacy doc_store.db in the root, so
-    # single mode refuses before write.lock exists.
-    if cfg.single_sqlite_file:
-        err_console.print(
-            "[red]SINGLE_SQLITE_FILE is set: packs source-fts-orphans writes are not supported in "
-            "single mode yet.[/red]"
-        )
-        raise SystemExit(1)
-    # B11: same rule as backfill-pack-id. A single root is refused before write.lock exists.
-    reject_single_root(cfg.local_data_dir)
-    # #630 pattern: take write.lock first. The store bootstrap takes the same
-    # lock file again on this thread, which file_lock allows. Only the
-    # acquisition timeout is converted.
-    with ExitStack() as stack:
-        try:
-            stack.enter_context(
-                write_lock(cfg.local_data_dir, purpose="packs source-fts-orphans")
-            )
-        except TimeoutError as exc:
-            err_console.print(f"[red]{exc}[/red]")
-            raise SystemExit(1) from exc
-        docs = LocalSQLDocStore(str(db_path))
+    # #630 pattern: --apply takes write.lock first. The store bootstrap takes
+    # the same lock file again on this thread, which file_lock allows.
+    with _pack_file(cfg, "doc_store.db", "packs source-fts-orphans" if apply_changes else None) as (db_path, shared):
+        if not apply_changes:
+            if shared is None:
+                report = sfts.read_only_report(str(db_path))
+            else:
+                with shared.read_transaction() as conn:
+                    report = sfts.report(conn)
+            console.print_json(json.dumps({"dry_run": True, **report}))
+            console.print("[dim]Dry-run only. Re-run with --apply to delete the orphan rows.[/dim]")
+            return
+        docs = LocalSQLDocStore(str(db_path)) if shared is None else make_doc_store(cfg, create=False)
         try:
             if not docs.supports_keyword:
                 console.print_json(json.dumps(
@@ -2457,9 +2682,14 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
                 raise SystemExit(3)
             before = docs.source_fts_report()
             deleted = docs.prune_orphan_source_fts()
-            after = docs.source_fts_report()
+            try:
+                after = docs.source_fts_report()
+            except Exception as exc:  # noqa: BLE001 -- the delete is committed; do not report a failed write
+                err_console.print("[red]The delete is stored, but the final report failed:[/red]",
+                                  _console_error_text(exc, "red"))
+                after = {}
         finally:
-            docs.close()
+            close_quietly(docs, "doc store")
 
     console.print_json(json.dumps(
         {"dry_run": False, "before": before, "deleted": deleted, "after": after}
@@ -2495,15 +2725,50 @@ def packs_incoming_edge_index(drop: bool, apply_changes: bool) -> None:
     click.echo(json.dumps({"mode": "apply" if apply_changes else "plan", **result}, ensure_ascii=False))
 
 
+@packs.command("document-indexes")
+@click.argument("names", metavar="[INDEX]...", nargs=-1)
+@click.option("--drop", is_flag=True, help="색인을 지운다. 없으면 만든다.")
+@click.option("--apply", "apply_changes", is_flag=True, help="실행한다. 없으면 지금 상태만 낸다.")
+def packs_document_indexes(names: tuple[str, ...], drop: bool, apply_changes: bool) -> None:
+    """문서 저장소의 선택 색인을 만들거나 지운다(#975, #1056). 기본은 읽기 전용이다. 로컬 SQLite 저장소만 받는다.
+
+    INDEX를 적으면 그 색인만 다룬다. 없으면 모두 다룬다. 만드는 동안 다른 쓰기는 기다린다. 이미 그 상태인
+    색인은 그대로 둔다. 색인의 표와 절차는 docs/migrations.md의 "문서 저장소의 선택 색인" 절에 있다.
+    """
+    from opencrab.config import get_settings
+    from opencrab.observability.db_errors import log_safe_text
+    from opencrab.pack import document_indexes
+    from opencrab.versions.admin import AdminError
+
+    unknown = sorted(set(names) - set(document_indexes.NAMES))
+    if unknown:
+        raise click.BadParameter(f"{', '.join(unknown)}. 받는 이름: {', '.join(document_indexes.NAMES)}")
+    chosen = names or document_indexes.NAMES
+    cfg = get_settings()
+    try:
+        result = document_indexes.change(cfg, chosen, present=not drop) if apply_changes else (
+            document_indexes.status(cfg, chosen))
+    except AdminError as exc:
+        click.echo(json.dumps(exc.payload(), ensure_ascii=False))
+        raise SystemExit(exc.rc) from exc
+    except Exception as exc:  # noqa: BLE001 -- 트랜잭션은 되돌려졌다. 원인을 내고 실패로 끝난다.
+        click.echo(json.dumps({"error": log_safe_text(exc)}, ensure_ascii=False))
+        raise SystemExit(1) from exc
+    click.echo(json.dumps({"mode": "apply" if apply_changes else "plan", **result}, ensure_ascii=False))
+
+
 @packs.command("audit")
 @click.argument("pack_id", required=False)
 @click.option("--all", "whole", is_flag=True, help="모든 팩과 소유 팩이 없는 행을 진단한다.")
 @click.option("--limit", type=click.IntRange(min=0), default=20, show_default=True,
               help="검사마다 싣는 예시 id의 수. 건수는 언제나 전량이다.")
 @click.option("--json-values", is_flag=True, help="저장된 JSON이 표준 JSON인지도 본다. 속성 본문을 모두 읽는다.")
-@click.option("--file", "file_path", type=click.Path(dir_okay=False), default=None,
+@click.option("--provenance", is_flag=True,
+              help="근거 노드와 원문에 출처 필드가 채워진 수를 팩마다 센다. 판정하지 않는다. 속성 본문을 모두 읽는다.")
+@click.option("--file", "file_path", type=_PathArg(dir_okay=False), default=None,
               help="백업 세트의 single.db를 불변 읽기로 진단한다.")
-def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool, file_path: str | None) -> None:
+def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool, provenance: bool,
+                file_path: str | None) -> None:
     """팩의 그래프, 노드 문서, 원문, 등록부, 벡터가 서로 맞는지 읽기 전용으로 진단한다(#237).
 
     결과는 JSON이다. 종료 코드 0은 통과나 경고, 1은 실패 판정, 2는 진단하지 못함이다. 검사 표는
@@ -2516,7 +2781,8 @@ def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool,
     from opencrab.versions.admin import AdminError
 
     try:
-        result = audit.audit_packs(get_settings(), pack_id, file=file_path, limit=limit, json_values=json_values)
+        result = audit.audit_packs(get_settings(), pack_id, file=file_path, limit=limit, json_values=json_values,
+                                   provenance=provenance)
     except AdminError as exc:
         click.echo(json.dumps(exc.payload(), ensure_ascii=False, default=str))
         raise SystemExit(2) from exc
@@ -2532,7 +2798,7 @@ def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool,
               help="공유 id의 그래프 소유 팩을 맞는 소유로 확인한다. 반복할 수 있다.")
 @click.option("--apply", "apply_changes", is_flag=True, help="계획을 적용한다. 없으면 계획만 낸다.")
 @click.option("--plan-sha256", default=None, help="승인한 계획의 plan_sha256이다.")
-@click.option("--backup-to", type=click.Path(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
+@click.option("--backup-to", type=_PathArg(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
 def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...], apply_changes: bool,
                       plan_sha256: str | None, backup_to: str | None) -> None:
     """어긋난 노드 행을 고친다(#951, #305). 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다.
@@ -2567,11 +2833,82 @@ def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...],
         raise SystemExit(1) from exc
     finally:
         if stores is not None:
-            for store in (stores.vector, stores.doc, stores.graph, stores.sql):
-                store.close()
+            stores.close()
     click.echo(json.dumps(result, ensure_ascii=False, indent=2))
     if result.get("ok") is False:
         raise SystemExit(1)
+
+
+def _owner_pack_command(action: Callable[..., dict[str, Any]], **content_stores: bool) -> None:
+    """로컬 사용자의 팩 하나를 다루는 명령을 실행하고 JSON을 낸다. 거부와 실패는 종료 코드 1이다.
+
+    ``action``은 연 저장소, 로컬 사용자와 데이터 디렉터리를 받는다. 등록부는 늘 열고, ``content_stores``는
+    ``_make_stores``에 넘겨 내용 저장소를 연다.
+    """
+    from opencrab.auth import (
+        LocalPrincipalDisabledError,
+        LocalPrincipalRequiredError,
+        require_local_principal,
+    )
+    from opencrab.config import get_settings
+    from opencrab.observability.error_origin import OperatorActionError
+    from opencrab.versions.admin import AdminError
+
+    cfg = get_settings()
+    stores = None
+    failure: dict[str, Any] | None = None
+    try:
+        principal = require_local_principal()
+        stores = _make_stores(cfg, sql=True, json_errors=True, **content_stores)
+        result = action(stores, principal, data_dir=cfg.local_data_dir)
+    except AdminError as exc:
+        failure = exc.payload()
+    except LocalPrincipalDisabledError:
+        failure = {"error": "local_principal_disabled",
+                   "detail": "find the user in 'opencrab user list', then run 'opencrab user enable USER_ID'"}
+    except LocalPrincipalRequiredError:
+        failure = {"error": "local_principal_required"}
+    except TimeoutError:
+        failure = {"error": "store_in_use", "detail": "timed out; usually another process holds write.lock"}
+    except OperatorActionError:
+        raise  # 할 일을 적은 고정 문장이다. _MainGroup이 보여 준다.
+    except Exception as exc:  # noqa: BLE001 -- 예외의 문장에는 경로와 설정 값이 있다.
+        failure = {"error": "store_unavailable", "detail": type(exc).__name__}
+    finally:
+        if stores is not None:
+            stores.close()
+    click.echo(json.dumps(failure or result, ensure_ascii=False, indent=2))
+    if failure:
+        raise SystemExit(1)
+
+
+@packs.command("register")
+@click.argument("pack_id")
+@click.option("--apply", "apply_changes", is_flag=True, help="등록한다. 없으면 계획만 낸다.")
+def packs_register(pack_id: str, apply_changes: bool) -> None:
+    """등록부에 없는 팩 id 하나를 로컬 사용자의 비공개 팩으로 등록한다(#1044). 기본은 읽기 전용 계획이다.
+
+    등록부 행만 쓴다. 내용 행은 바꾸지 않는다. 지울 내용이면 packs delete --unregistered를 쓴다.
+    """
+    from opencrab.pack.register import register
+
+    _owner_pack_command(partial(register, pack_id=pack_id, apply=apply_changes),
+                        graph=True, vector=True, doc=True, create_doc=False)
+
+
+@packs.command("set-title")
+@click.argument("pack_id")
+@click.option("--title", default=None, help="새 제목. 빈 제목은 거부한다.")
+@click.option("--description", default=None, help="새 설명. 빈 값은 설명을 지운다.")
+@click.option("--apply", "apply_changes", is_flag=True, help="바꾼다. 없으면 지금 값과 새 값만 낸다.")
+def packs_set_title(pack_id: str, title: str | None, description: str | None, apply_changes: bool) -> None:
+    """등록된 팩의 제목과 설명을 등록부에서 바꾼다(#1119). 기본은 읽기 전용 계획이다. 로컬 사용자의 팩만 받는다.
+
+    앵커 노드의 제목은 바꾸지 않는다. 팩 파일을 고쳐 다시 적재하면 바뀐다.
+    """
+    from opencrab.pack.register import set_title
+
+    _owner_pack_command(partial(set_title, pack_id=pack_id, title=title, description=description, apply=apply_changes))
 
 
 @packs.command("delete")
@@ -2582,9 +2919,11 @@ def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...],
               help="pack_id 없이 source만 이 팩인 원문도 이 팩의 것으로 확인한다.")
 @click.option("--apply", "apply_changes", is_flag=True, help="계획을 적용한다. 없으면 계획만 낸다.")
 @click.option("--plan-sha256", default=None, help="승인한 계획의 plan_sha256이다.")
-@click.option("--backup-to", type=click.Path(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
+@click.option("--backup-to", type=_PathArg(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
+@click.option("--use-backup", type=_PathArg(file_okay=False), default=None, metavar="SET",
+              help="새로 만들지 않고 되돌릴 자리로 쓸 백업 세트다. 이 저장소의 세트이고 지울 행이 그대로 있어야 한다.")
 def packs_delete(pack_id: str, unregistered: bool, as_user: str | None, accept_untagged: bool, apply_changes: bool,
-                 plan_sha256: str | None, backup_to: str | None) -> None:
+                 plan_sha256: str | None, backup_to: str | None, use_backup: str | None) -> None:
     """팩 하나를 모든 저장소와 등록부에서 지운다(#178). 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다.
 
     되돌리기는 백업 세트의 복원뿐이다. 쓰는 서비스를 멈추고 적용한다. 절차는 docs/pack-contract-layer.md의
@@ -2592,8 +2931,9 @@ def packs_delete(pack_id: str, unregistered: bool, as_user: str | None, accept_u
     """
     if unregistered and as_user is not None:
         raise click.UsageError("--unregistered와 --as는 함께 쓰지 않는다.")
-    if apply_changes != bool(plan_sha256 and backup_to) or (not apply_changes and (plan_sha256 or backup_to)):
-        raise click.UsageError("--apply, --plan-sha256, --backup-to는 함께 준다.")
+    given = (bool(plan_sha256), bool(backup_to) + bool(use_backup))
+    if given != ((True, 1) if apply_changes else (False, 0)):
+        raise click.UsageError("--apply, --plan-sha256과, --backup-to나 --use-backup 하나를 함께 준다.")
     from opencrab.auth import LocalPrincipalRequiredError, require_local_principal
     from opencrab.config import get_settings
     from opencrab.pack import delete_plan
@@ -2607,7 +2947,9 @@ def packs_delete(pack_id: str, unregistered: bool, as_user: str | None, accept_u
         result = plan.public()
         if apply_changes:
             stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, json_errors=True)
-            result = delete_plan.apply(cfg, stores, plan, plan_sha256=str(plan_sha256), backup_to=str(backup_to))
+            result = delete_plan.apply(cfg, stores, plan, plan_sha256=str(plan_sha256),
+                                       backup_to=str(backup_to) if backup_to else None,
+                                       use_backup=str(use_backup) if use_backup else None)
     except AdminError as exc:
         click.echo(json.dumps(exc.payload(), ensure_ascii=False, default=str))
         raise SystemExit(exc.rc) from exc
@@ -2619,8 +2961,7 @@ def packs_delete(pack_id: str, unregistered: bool, as_user: str | None, accept_u
         raise SystemExit(1) from exc
     finally:
         if stores is not None:
-            for store in (stores.vector, stores.doc, stores.graph, stores.sql):
-                store.close()
+            stores.close()
     click.echo(json.dumps(result, ensure_ascii=False, indent=2))
 
 
@@ -2678,7 +3019,7 @@ def versions_rotate_epoch(apply_changes: bool) -> None:
 
 @versions.command("verify")
 @click.option("--pack", "pack_id", default=None, help="판본 행과 구성 행을 이 팩으로 한정한다.")
-@click.option("--file", "file_path", type=click.Path(dir_okay=False), default=None,
+@click.option("--file", "file_path", type=_PathArg(dir_okay=False), default=None,
               help="백업 세트의 single.db를 불변 읽기로 검증한다.")
 @click.option("--as", "as_user", default=None, help="이 사용자의 읽기 범위로 결과 대조 digest를 낸다.")
 @click.option("--export-snapshot", is_flag=True,
@@ -2713,11 +3054,11 @@ def versions_verify(pack_id: str | None, file_path: str | None, as_user: str | N
         raise SystemExit(1)
 
 
-def _versions_emit(payload: dict[str, Any], *, failed: bool) -> None:
-    """판본 쓰기 명령의 결과를 JSON 한 줄로 낸다. 거부와 실패는 종료 코드 1이다(#848)."""
+def _versions_emit(payload: dict[str, Any], *, failed: bool, rc: int = 1) -> None:
+    """판본 쓰기 명령의 결과를 JSON 한 줄로 낸다. 거부와 실패는 종료 코드 1이다(#848). 다루지 못하는 저장소는 2다(#996)."""
     click.echo(json.dumps(payload, ensure_ascii=False, default=str))
     if failed:
-        raise SystemExit(1)
+        raise SystemExit(rc)
 
 
 def _versions_principal():
@@ -2751,12 +3092,13 @@ def _migration_failure(exc: Exception) -> None:
         error = "invalid_request"
     else:
         error = entry.failure("cli", exc)["error"]
-    _versions_emit({"ok": False, "error": error}, failed=True)
+    _versions_emit({"ok": False, "error": error}, failed=True,
+                   rc=exc.rc if isinstance(exc, admin.AdminError) else 1)
 
 
 @versions.command("plan")
 @click.option("--pack", "pack_id", required=True)
-@click.option("--input", "folder", required=True, type=click.Path(file_okay=False))
+@click.option("--input", "folder", required=True, type=_PathArg(file_okay=False))
 def versions_plan(pack_id: str, folder: str) -> None:
     """단일 SQLite의 판본 이관 계획을 읽기 전용으로 계산한다."""
     from opencrab.config import get_settings
@@ -2772,8 +3114,8 @@ def versions_plan(pack_id: str, folder: str) -> None:
 
 @versions.command("migrate")
 @click.option("--pack", "pack_id", required=True)
-@click.option("--input", "folder", required=True, type=click.Path(file_okay=False))
-@click.option("--plan", "plan_path", required=True, type=click.Path(dir_okay=False))
+@click.option("--input", "folder", required=True, type=_PathArg(file_okay=False))
+@click.option("--plan", "plan_path", required=True, type=_PathArg(dir_okay=False))
 @click.option("--apply", "apply_changes", is_flag=True, required=True, help="승인한 계획을 정비 구간에서 적용한다.")
 @click.option("--restart", is_flag=True, help="같은 승인 계획으로 중단된 실행을 재개한다.")
 def versions_migrate(pack_id: str, folder: str, plan_path: str, apply_changes: bool, restart: bool) -> None:
@@ -2809,7 +3151,7 @@ def versions_migrate(pack_id: str, folder: str, plan_path: str, apply_changes: b
 
 
 @versions.command("record")
-@click.option("--input", "input_path", required=True, help="판본 묶음 JSON 파일. -는 표준 입력이다.")
+@click.option("--input", "input_path", required=True, type=_PathArg(allow_dash=True, readable=False), help="판본 묶음 JSON 파일. -는 표준 입력이다.")
 @click.option("--dry-run", is_flag=True, help="쓰지 않고 항목마다 저장 상태와 예상 결과를 낸다.")
 def versions_record(input_path: str, dry_run: bool) -> None:
     """판본 묶음 하나를 쓴다(#808 U2, #848). 묶음 형식은 docs/issue-808-write-contract.md 7절이다.
@@ -2848,7 +3190,7 @@ def versions_record(input_path: str, dry_run: bool) -> None:
 
 @versions.command("load")
 @click.option("--pack", "pack_id", required=True, help="판본을 적재할 팩.")
-@click.option("--input", "input_path", required=True, help="팩 빌드의 versions.jsonl(샤드 포함).")
+@click.option("--input", "input_path", required=True, type=_PathArg(readable=False), help="팩 빌드의 versions.jsonl(샤드 포함).")
 @click.option("--fill-expected", is_flag=True,
               help="쓰기 전에 dry_run으로 빠진 expected를 채운다. 원자료를 권위로 삼는 전량 재적재용이다.")
 @click.option("--dry-run", is_flag=True, help="쓰지 않고 줄마다 저장 상태와 예상 결과를 낸다.")
@@ -2946,7 +3288,7 @@ def user_list() -> None:
     table.add_column("created_at")
     for u in users:
         table.add_row(
-            u["user_id"], u["display_name"], str(u["is_local"]), str(u["disabled"]), str(u["created_at"])
+            *(Text(str(u[name])) for name in ("user_id", "display_name", "is_local", "disabled", "created_at"))
         )
     console.print(table)
 
@@ -2964,9 +3306,9 @@ def user_disable(user_id: str) -> None:
         console.print("[red]Could not disable user:[/red]", _console_error_text(exc, "red"))
         raise SystemExit(1) from exc
     if not disabled:
-        console.print(f"[red]No such user: {user_id}[/red]")
+        _say((f"No such user: {user_id}", "red"))
         raise SystemExit(1)
-    console.print(f"[green]Disabled {user_id}[/green]")
+    _say((f"Disabled {user_id}", "green"))
 
 
 @user.command("enable")
@@ -2978,9 +3320,9 @@ def user_enable(user_id: str) -> None:
 
     sql = _require_sql()
     if not enable_user(sql, user_id):
-        console.print(f"[red]No such user: {user_id}[/red]")
+        _say((f"No such user: {user_id}", "red"))
         raise SystemExit(1)
-    console.print(f"[green]Enabled {user_id}[/green]")
+    _say((f"Enabled {user_id}", "green"))
 
 
 # ---------------------------------------------------------------------------
@@ -3004,7 +3346,7 @@ def token_issue(user_id: str, name: str | None) -> None:
     try:
         token_id, secret = issue_token(sql, user_id, name=name)
     except ValueError as exc:
-        console.print(f"[red]Could not issue token: {exc}[/red]")
+        _say((f"Could not issue token: {exc}", "red"))
         raise SystemExit(1) from exc
     console.print(
         Panel(
@@ -3025,7 +3367,7 @@ def token_list(user_id: str) -> None:
 
     sql = _require_sql()
     tokens = list_tokens(sql, user_id)
-    table = Table(title=f"Tokens for {user_id}", show_header=True, header_style="bold cyan")
+    table = Table(title=Text(f"Tokens for {user_id}"), show_header=True, header_style="bold cyan")
     table.add_column("token_id", style="bold")
     table.add_column("name")
     table.add_column("created_at")
@@ -3033,7 +3375,8 @@ def token_list(user_id: str) -> None:
     table.add_column("revoked_at")
     for t in tokens:
         table.add_row(
-            t["token_id"], t["name"] or "", str(t["created_at"]), str(t["last_used_at"]), str(t["revoked_at"])
+            *(Text(str(value)) for value in
+              (t["token_id"], t["name"] or "", t["created_at"], t["last_used_at"], t["revoked_at"]))
         )
     console.print(table)
 
@@ -3044,9 +3387,67 @@ def token_revoke(token_id: str) -> None:
     """Revoke a token."""
     from opencrab.auth import revoke_token
 
-    sql = _require_sql()
-    revoke_token(sql, token_id)
-    console.print(f"[green]Revoked {token_id}[/green]")
+    if not revoke_token(_require_sql(), token_id):
+        _say((f"No such token: {token_id}", "red"))
+        raise SystemExit(1)
+    _say((f"Revoked {token_id}", "green"))
+
+
+# ---------------------------------------------------------------------------
+# storage
+# ---------------------------------------------------------------------------
+
+
+@main.group()
+def storage() -> None:
+    """Change how the data folder keeps its databases."""
+
+
+@storage.command("import")
+@click.option("--undo", is_flag=True, help="Move the separate files back. Content written after the import stays aside.")
+@click.option("--apply", "apply_changes", is_flag=True, help="Change the folder. The default only checks it.")
+def storage_import(undo: bool, apply_changes: bool) -> None:
+    """Move the separate database files of LOCAL_DATA_DIR into one file.
+
+    Stop every service and command that uses the folder first. The default
+    only checks the folder. The old files stay in the folder
+    'five-files.before-import'. Exit code 1 means that nothing was moved. Exit
+    code 2 means that the command stopped midway: run the same command again.
+    """
+    from opencrab.config import get_settings
+    from opencrab.stores import _single_layout as layout
+    from opencrab.stores import single_import
+
+    cfg = get_settings()
+    said: list[str] = []
+    try:
+        if apply_changes and undo:
+            single_import.undo_import(cfg)
+            said = ["The separate files are back. The single database is in a folder with the name single-root.undone-<time>."]
+        elif apply_changes:
+            done = single_import.import_folder(cfg)
+            said = [f"The folder uses one file now. The old files are in {layout.KEPT}. Start the services and check the content. "
+                    "Then delete that folder, or go back with 'opencrab storage import --undo --apply'."]
+            if done != layout.IMPORT:
+                said = [f"Finished the folder that a stopped command was making ({done}). There were no separate files to import."]
+        elif undo:
+            names = single_import.check_undo(cfg)
+            said = [f"These files go back: {', '.join(names)}.",
+                    "Content that was written after the import stays only in the folder single-root.undone-<time>.",
+                    "Nothing was changed. Stop the services, then add --apply."]
+        else:
+            sources = single_import.check_import(cfg)
+            said = [f"{item.path} ({item.size:,} bytes){'' if item.kept else ' stays where it is'}" for item in sources]
+            vectors = single_import.missing_vectors(cfg)
+            if vectors:
+                said.append(f"There is no vector database at {vectors}. If the services use another VECTOR_DB_FILE, set it here too.")
+            said.append("Nothing was changed. Stop the services, then add --apply.")
+    except (layout.LayoutError, KeyboardInterrupt) as exc:
+        _say((f"Cannot change {cfg.local_data_dir}: {str(exc) or 'interrupted'}", "red"), to=err_console)
+        midway = isinstance(exc, layout.StartedError) or layout.stopped_midway(cfg.local_data_dir)
+        raise SystemExit(2 if midway and apply_changes else 1) from exc
+    for line in said:
+        _say(line)
 
 
 # ---------------------------------------------------------------------------

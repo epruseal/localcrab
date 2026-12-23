@@ -180,7 +180,6 @@ def test_qt04_empty_store_current_and_errors(env):
     resp = env.call(mode="as_of")
     assert resp["known_seq"] == 0 and resp["known_at_source"] == "current"
     assert resp["known_at"] == coords.iso(FIXED_NOW_US) and resp["items"] == [] and resp["total"] == 0
-    assert env.call(mode="as_of", known_seq=-1, epoch="x")["error"] == "invalid_known_seq"
     assert env.call(mode="as_of", known_seq=0, epoch="other")["error"] == "epoch_mismatch"
     assert env.call(mode="as_of", known_seq=5, epoch=resp["epoch"])["error"] == "known_seq_in_future"
 
@@ -375,6 +374,19 @@ def test_qt22_two_zones_window_and_replay(env):
         set_zone_provider(None)
     missing = {k: v for k, v in resp["valid_window"].items() if k != "America/New_York"}
     assert env.call(mode="as_of", valid_window=missing)["error"] == "valid_window_zone_missing"
+
+
+def test_stored_zone_missing_from_the_package_is_an_error_response(env, monkeypatch):
+    """전에는 시스템 자료에만 있는 이름도 저장됐다. 날짜 질의는 예외가 아니라 오류 응답을 낸다(#982)."""
+    from opencrab.versions import timevalue
+
+    first = run(env, cases.qt22)["qt22:list"]
+    names = timevalue._zone_names() - {"America/New_York"}
+    monkeypatch.setattr(timevalue, "_zone_names", lambda: names)
+    assert env.call(mode="as_of", valid_at="2026-03-01")["error"] == "invalid_time_zone"
+    replay = env.call(mode="as_of", valid_window=first["valid_window"])
+    assert replay["error"] == "invalid_time_zone"
+    assert env.call(mode="as_of", valid_at="2026-03-01T00:00:00Z")["total"] == first["total"]
 
 
 def test_qt22_second_zone_first_met_on_later_page(env):

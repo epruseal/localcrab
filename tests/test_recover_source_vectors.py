@@ -166,7 +166,7 @@ def test_source_reader_reads_latest_wal_value(tmp_path):
     assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
     writer.execute("UPDATE doc_sources SET text=? WHERE source_id=?", ("new", "id-a"))
     writer.commit()
-    row = recovery.SourceReader(tmp_path).get_source("id-a")
+    row = recovery.SourceReader(db).get_source("id-a")
     assert row is not None and row.text == "new"
     writer.close()
 
@@ -460,8 +460,7 @@ def test_source_reader_encodes_special_path_and_is_read_only(tmp_path, name):
     writer.execute("INSERT INTO doc_sources VALUES (?, ?, ?)", ("id-a", "source", '{"pack_id":"pack-a"}'))
     writer.commit()
     writer.close()
-    reader = recovery.SourceReader(db.parent)
-    reader._path = db.resolve()
+    reader = recovery.SourceReader(db)
     row = reader.get_source("id-a")
     assert row is not None and row.text == "source"
     uri = db.resolve().as_uri() + "?mode=ro"
@@ -556,8 +555,7 @@ def test_source_reader_actual_connection_is_encoded_read_only_and_closed(tmp_pat
             observed.append((database, proxy))
             return proxy
         monkeypatch.setattr(recovery.sqlite3, "connect", wrapped)
-        row = recovery.SourceReader(db.parent)
-        row._path = db.resolve()
+        row = recovery.SourceReader(db)
         assert row.get_source("id-a").text == "source"
         uri, proxy = observed.pop()
         assert uri == db.resolve().as_uri() + "?mode=ro"

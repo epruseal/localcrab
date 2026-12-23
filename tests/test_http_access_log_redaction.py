@@ -28,6 +28,7 @@ import pytest
 from click.testing import CliRunner
 
 from opencrab.mcp.http_app import AccessLogTokenRedactor, install_access_log_redaction
+from tests._data_folder import add_first_user
 
 # ---------------------------------------------------------------------------
 # Unit: the filter
@@ -99,8 +100,13 @@ def test_install_is_idempotent_and_attaches_both_loggers():
 # ---------------------------------------------------------------------------
 
 
-def test_serve_http_disables_websocket_protocol():
+def test_serve_http_disables_websocket_protocol(tmp_path, monkeypatch):
     from opencrab.cli import main
+    from opencrab.config import get_settings
+
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    get_settings.cache_clear()
+    add_first_user(tmp_path)
 
     with patch("uvicorn.run") as run, patch("opencrab.mcp.http_app.create_app", return_value=MagicMock()):
         result = CliRunner().invoke(
@@ -153,6 +159,7 @@ def served(request, tmp_path):
     data = tmp_path / "data"
     home.mkdir()
     data.mkdir()
+    add_first_user(data)
     port = _free_port()
     out = tmp_path / "stdout.log"
     err = tmp_path / "stderr.log"

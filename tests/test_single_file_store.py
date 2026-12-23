@@ -19,11 +19,12 @@ import pytest
 import sqlite_vec
 
 from opencrab.pack.ownership import get_pack
-from opencrab.stores._single_file import SharedSqliteFile, unit_of_work_for
+from opencrab.stores._single_file import SharedSqliteFile, is_single_file, unit_of_work_for
 from opencrab.stores.local_graph_store import LocalGraphStore
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from opencrab.stores.sql_store import SQLStore
 from opencrab.stores.sqlite_vec_store import SqliteVecStore
+from tests._document_indexes import drop_document_indexes
 
 DIM = 4
 
@@ -2340,192 +2341,6 @@ def test_single_file_writer_reenters_existing_write_lock(stores):
         sql.close()
 
 
-@pytest.mark.parametrize("operation", ["request", "resolve", "create_run", "advance"])
-def test_single_file_execution_writer_waits_for_backup_lock(stores, operation):
-    from opencrab.execution.approvals import ApprovalEngine
-    from opencrab.execution.workflow import WorkflowEngine
-    from opencrab.locking import write_lock
-
-    path, shared, _graph, _docs, _vec = stores
-    sql = SQLStore(f"sqlite:///{path}", shared=shared)
-    approvals, workflow = ApprovalEngine(sql), WorkflowEngine(sql)
-    approval_id = approvals.request("test", "subject", {})["approval_id"]
-    run_id = workflow.create_run("test", {})["run_id"]
-    started, completed = threading.Event(), threading.Event()
-    errors = []
-
-    def writer():
-        try:
-            started.set()
-            if operation == "request":
-                approvals.request("other", "subject", {})
-            elif operation == "resolve":
-                approvals.resolve(approval_id, "approved")
-            elif operation == "create_run":
-                workflow.create_run("other", {})
-            else:
-                workflow.advance(run_id, "running")
-            completed.set()
-        except Exception as exc:
-            errors.append(exc)
-
-    try:
-        with write_lock(os.path.dirname(path)):
-            thread = threading.Thread(target=writer)
-            thread.start()
-            assert started.wait(5)
-            assert not completed.wait(0.2)
-        thread.join(5)
-        assert not thread.is_alive()
-        assert not errors
-        assert completed.is_set()
-        conn = shared.connection()
-        if operation == "request":
-            assert conn.execute("SELECT count(*) FROM approval_queue").fetchone()[0] == 2
-        elif operation == "resolve":
-            assert conn.execute("SELECT status FROM approval_queue WHERE approval_id=?", (approval_id,)).fetchone()[0] == "approved"
-        elif operation == "create_run":
-            assert conn.execute("SELECT count(*) FROM workflow_runs").fetchone()[0] == 2
-        else:
-            assert conn.execute("SELECT status FROM workflow_runs WHERE run_id=?", (run_id,)).fetchone()[0] == "running"
-    finally:
-        sql.close()
-
-
-def test_single_file_execution_writes_join_outer_rollback(stores):
-    from opencrab.execution.approvals import ApprovalEngine
-    from opencrab.execution.workflow import WorkflowEngine
-
-    path, shared, _graph, _docs, _vec = stores
-    sql = SQLStore(f"sqlite:///{path}", shared=shared)
-    approvals, workflow = ApprovalEngine(sql), WorkflowEngine(sql)
-    approval_id = approvals.request("test", "subject", {})["approval_id"]
-    run_id = workflow.create_run("test", {})["run_id"]
-    try:
-        with pytest.raises(ValueError, match="abort"):
-            with shared.unit_of_work():
-                approvals.request("other", "subject", {})
-                approvals.resolve(approval_id, "approved")
-                workflow.create_run("other", {})
-                workflow.advance(run_id, "running")
-                raise ValueError("abort")
-        conn = shared.connection()
-        assert conn.execute("SELECT count(*) FROM approval_queue").fetchone()[0] == 1
-        assert conn.execute("SELECT status FROM approval_queue").fetchone()[0] == "pending"
-        assert conn.execute("SELECT count(*) FROM workflow_runs").fetchone()[0] == 1
-        assert conn.execute("SELECT status FROM workflow_runs").fetchone()[0] == "pending"
-        assert conn.execute("SELECT count(*) FROM action_log").fetchone()[0] == 1
-    finally:
-        sql.close()
-
-
-@pytest.mark.parametrize("operation", ["alias", "propose", "resolve"])
-def test_single_file_identity_writer_waits_for_backup_lock(stores, operation):
-    from opencrab.locking import write_lock
-    from opencrab.ontology.identity import IdentityEngine
-
-    path, shared, _graph, _docs, _vec = stores
-    sql = SQLStore(f"sqlite:///{path}", shared=shared)
-    identity = IdentityEngine(sql)
-    candidate_id = identity.propose_duplicate("a", "b")["candidate_id"]
-    started, completed = threading.Event(), threading.Event()
-    errors = []
-
-    def writer():
-        try:
-            started.set()
-            if operation == "alias":
-                identity.add_alias("c", "d")
-            elif operation == "propose":
-                identity.propose_duplicate("c", "d")
-            else:
-                identity.resolve_duplicate(candidate_id, "accepted")
-            completed.set()
-        except Exception as exc:
-            errors.append(exc)
-
-    try:
-        with write_lock(os.path.dirname(path)):
-            thread = threading.Thread(target=writer)
-            thread.start()
-            assert started.wait(5)
-            assert not completed.wait(0.2)
-        thread.join(5)
-        assert not thread.is_alive()
-        assert not errors
-        assert completed.is_set()
-        conn = shared.connection()
-        if operation == "alias":
-            assert conn.execute("SELECT count(*) FROM node_aliases WHERE canonical_id='c'").fetchone()[0] == 1
-        elif operation == "propose":
-            assert conn.execute("SELECT count(*) FROM duplicate_candidates").fetchone()[0] == 2
-        else:
-            assert conn.execute("SELECT status FROM duplicate_candidates WHERE candidate_id=?", (candidate_id,)).fetchone()[0] == "accepted"
-            assert conn.execute("SELECT count(*) FROM node_aliases WHERE alias_type='merge'").fetchone()[0] == 1
-    finally:
-        sql.close()
-
-
-def test_single_file_identity_writes_join_outer_rollback(stores):
-    from opencrab.ontology.identity import IdentityEngine
-
-    path, shared, _graph, _docs, _vec = stores
-    sql = SQLStore(f"sqlite:///{path}", shared=shared)
-    identity = IdentityEngine(sql)
-    candidate_id = identity.propose_duplicate("a", "b")["candidate_id"]
-    try:
-        with pytest.raises(ValueError, match="abort"):
-            with shared.unit_of_work():
-                identity.add_alias("c", "d")
-                identity.propose_duplicate("e", "f")
-                identity.resolve_duplicate(candidate_id, "accepted")
-                raise ValueError("abort")
-        conn = shared.connection()
-        assert conn.execute("SELECT count(*) FROM node_aliases").fetchone()[0] == 0
-        assert conn.execute("SELECT count(*) FROM duplicate_candidates").fetchone()[0] == 1
-        assert conn.execute("SELECT status FROM duplicate_candidates").fetchone()[0] == "pending"
-    finally:
-        sql.close()
-
-
-@pytest.mark.parametrize("kind", ["impact", "simulation", "policy"])
-def test_single_file_sql_writer_waits_for_backup_lock(stores, kind):
-    from opencrab.locking import write_lock
-
-    path, shared, _graph, _docs, _vec = stores
-    sql = SQLStore(f"sqlite:///{path}", shared=shared)
-    started, completed = threading.Event(), threading.Event()
-    errors = []
-
-    def writer():
-        try:
-            started.set()
-            if kind == "impact":
-                sql.save_impact("n", "update", {})
-            elif kind == "simulation":
-                sql.save_simulation("n", "up", 1.0, {})
-            else:
-                sql.set_policy("u", "read", "n")
-            completed.set()
-        except Exception as exc:
-            errors.append(exc)
-
-    try:
-        with write_lock(os.path.dirname(path)):
-            thread = threading.Thread(target=writer)
-            thread.start()
-            assert started.wait(5)
-            assert not completed.wait(0.2)
-        thread.join(5)
-        assert not thread.is_alive()
-        assert not errors
-        assert completed.is_set()
-        table = {"impact": "impact_records", "simulation": "lever_simulations", "policy": "rebac_policies"}[kind]
-        assert shared.connection().execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 1
-    finally:
-        sql.close()
-
-
 @pytest.mark.parametrize("kind", ["create", "default", "ready", "visibility"])
 def test_single_file_pack_writer_waits_for_backup_lock(supported_stores, kind):
     from opencrab.auth import Principal, create_user
@@ -3319,6 +3134,7 @@ def test_delete_rejects_invalid_reference_atomically(stores, target, raw):
         conn.execute("DROP INDEX IF EXISTS idx_edges_pack")
         conn.execute("UPDATE graph_edges SET properties=?", (raw,))
     else:
+        drop_document_indexes(conn)
         conn.execute("UPDATE doc_nodes SET properties=?", (raw,))
     conn.execute("ALTER TABLE packs ADD COLUMN incarnation TEXT")
     conn.execute("UPDATE packs SET incarnation=pack_id")
@@ -4509,66 +4325,11 @@ def test_precomputed_vector_rejects_mismatched_count_before_write(stores):
     assert _counts(path) == (0, 0, 0)
 
 
-@pytest.mark.parametrize("kind", ["impact", "simulation", "policy"])
-def test_operational_sql_writes_join_shared_unit(stores, kind):
-    path, shared, _graph, _docs, _vec = stores
-    sql = SQLStore(f"sqlite:///{path}", shared=shared)
-    writes = {
-        "impact": lambda: sql.save_impact("n", "update", {}),
-        "simulation": lambda: sql.save_simulation("n", "up", 1.0, {}),
-        "policy": lambda: sql.set_policy("subject", "read", "resource"),
-    }
-    tables = {"impact": "impact_records", "simulation": "lever_simulations", "policy": "rebac_policies"}
-    try:
-        with pytest.raises(RuntimeError, match="rollback"):
-            with shared.unit_of_work():
-                writes[kind]()
-                assert shared.connection().execute(f"SELECT count(*) FROM {tables[kind]}").fetchone()[0] == 1
-                raise RuntimeError("rollback")
-        with sqlite3.connect(path) as conn:
-            assert conn.execute(f"SELECT count(*) FROM {tables[kind]}").fetchone()[0] == 0
-        writes[kind]()
-        with sqlite3.connect(path) as conn:
-            assert conn.execute(f"SELECT count(*) FROM {tables[kind]}").fetchone()[0] == 1
-    finally:
-        sql.close()
-
-
-def test_operational_sql_independent_write_waits_for_backup_lock(stores):
-    from opencrab.locking import write_lock
-
-    path, _shared, _graph, _docs, _vec = stores
-    sql = SQLStore(f"sqlite:///{path}", shared=_shared)
-    started = threading.Event()
-    finished = threading.Event()
-    errors = []
-
-    def write():
-        try:
-            started.set()
-            sql.save_impact("n", "update", {})
-        except Exception as exc:
-            errors.append(exc)
-        finally:
-            finished.set()
-
-    try:
-        with write_lock(os.path.dirname(path)):
-            thread = threading.Thread(target=write)
-            thread.start()
-            assert started.wait(2)
-            assert not finished.wait(0.2)
-        thread.join(5)
-        assert not thread.is_alive()
-        assert not errors
-        assert finished.is_set()
-    finally:
-        sql.close()
-
-
-def test_four_stores_commit_and_rollback_together(stores):
+@pytest.mark.parametrize("opened_by", ["file", "stores"])
+def test_four_stores_commit_and_rollback_together(stores, opened_by):
     path, shared, graph, docs, vec = stores
     sql = SQLStore(f"sqlite:///{path}", shared=shared)
+    unit = shared.unit_of_work if opened_by == "file" else lambda: unit_of_work_for(vec, docs, graph, sql)
     try:
         def write():
             graph.upsert_node("Thing", "n1", {"name": "first"}, "concept")
@@ -4582,13 +4343,13 @@ def test_four_stores_commit_and_rollback_together(stores):
                         conn.execute("SELECT count(*) FROM ontology_nodes").fetchone()[0])
 
         with pytest.raises(RuntimeError, match="rollback"):
-            with shared.unit_of_work():
+            with unit():
                 write()
                 assert counts() == (0, 0, 0)
                 raise RuntimeError("rollback")
         assert counts() == (0, 0, 0)
         assert _counts(path)[2] == 0
-        with shared.unit_of_work():
+        with unit():
             write()
         assert counts() == (1, 1, 1)
         assert _counts(path)[2] == 1
@@ -4772,6 +4533,20 @@ def test_unit_of_work_for_requires_the_same_shared_file(tmp_path, monkeypatch):
     try:
         with pytest.raises(RuntimeError, match="shared"):
             unit_of_work_for(vec, docs)
+    finally:
+        docs.close()
+        vec.close()
+
+
+def test_is_single_file_requires_the_same_shared_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    a = SharedSqliteFile(str(tmp_path / "a.db"))
+    b = SharedSqliteFile(str(tmp_path / "b.db"))
+    docs = LocalSQLDocStore(str(tmp_path / "a.db"), shared=a)
+    vec = SqliteVecStore(str(tmp_path / "b.db"), embedding_function=_embed, dim=DIM, shared=b)
+    try:
+        with pytest.raises(RuntimeError, match="shared"):
+            is_single_file(vec, docs)
     finally:
         docs.close()
         vec.close()
@@ -4995,6 +4770,7 @@ def test_single_source_real_decode_depth_and_original_error(supported_stores, tm
     source_id = "complete-source-identifier-with-decoder-depth"
     metadata = '{"pack_id":"p","deep":' + '[' * 2000 + '0' + ']' * 2000 + '}'
     conn = shared.connection()
+    drop_document_indexes(conn)
     conn.execute("INSERT INTO doc_sources(source_id, text, metadata, ingested_at) VALUES (?, 'text', ?, 'fixed')",
                  (source_id, metadata if failure == "decoder" else '{"pack_id":"p"}'))
     conn.commit()

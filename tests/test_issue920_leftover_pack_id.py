@@ -28,6 +28,7 @@ from opencrab.pack import load as pack_load
 from opencrab.pack.ownership import get_pack, readable_pack_ids
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from opencrab.stores.sqlite_vec_store import SqliteVecStore
+from tests._document_indexes import NAMES, drop_document_indexes, present
 from tests._version_env import VersionEnv
 from tests._version_pg_env import PG_URL, PgVersionEnv
 from tests.test_issue776_unregistered_pack_id import TAGS, assert_suffixed, not_found, without_id
@@ -74,12 +75,15 @@ def call(env, tool: str, principal: Principal | None = None, **args: Any) -> dic
     context = {
         "graph": env.graph, "docs": env.docs, "vector": env.vec, "sql": env.sql,
         "hybrid": HybridQuery(env.vec, env.graph, doc_store=env.docs), "billing": billing,
-        "rebac": MagicMock(), "impact": MagicMock(),
+        "impact": MagicMock(),
         "builder": OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec),
     }
     env.monkeypatch.setattr(tools, "_get_context", lambda: context)
-    with principal_scope(principal or env.principal):
-        return tools.dispatch_tool(tool, args)
+    try:
+        with principal_scope(principal or env.principal):
+            return tools.dispatch_tool(tool, args)
+    finally:
+        assert context["hybrid"].stop_bm25_worker(timeout=10)
 
 
 def ensure(env, pack_id: str, principal: Principal | None = None) -> dict[str, Any]:
@@ -189,7 +193,9 @@ def test_leftover_content_looks_like_a_taken_id(env, kind, caplog):
     assert_suffixed(taken, "taken")
     assert_suffixed(left, "left")
     assert without_id(taken) == without_id(left)
-    assert [r for r in caplog.records if "'left'" in r.getMessage()]
+    warned = [r.getMessage() for r in caplog.records if "'left'" in r.getMessage()]
+    # A register command refuses an id without content. The warning then names what to do instead (#1044).
+    assert warned and all(("use another id" in text) is (kind == "loader record") for text in warned)
     assert_suffixed(call(env, "pack_create", title="again", pack_id="left"), "left")
     assert get_pack(env.sql, "left") is None
 
@@ -379,6 +385,7 @@ def test_the_node_tag_does_not_use_the_source_rule(docs):
 def test_a_malformed_document_does_not_hide_the_good_rows(tmp_path, where):
     store = LocalSQLDocStore(str(tmp_path / "docs.db"))
     try:
+        drop_document_indexes(store._conn)
         put(store, where, {"pack_id": "gone"})
         store._conn.execute("UPDATE doc_nodes SET properties = '{bad'")
         store._conn.execute("UPDATE doc_sources SET metadata = '{bad'")
@@ -393,14 +400,16 @@ def test_a_malformed_document_does_not_hide_the_good_rows(tmp_path, where):
 def test_the_documented_indexes_serve_the_document_check(tmp_path):
     """docs/migrations.md gives the statements. The check then reads no table whole."""
     guide = (Path(__file__).parent.parent / "docs" / "migrations.md").read_text(encoding="utf-8")
-    statements = re.findall(r"^CREATE INDEX IF NOT EXISTS \w+ ON doc_(?:nodes|sources)\(json_extract.*;$", guide, re.MULTILINE)
-    assert len(statements) == 3
+    statements = re.findall(r"^CREATE INDEX IF NOT EXISTS \w+ ON (?:doc_nodes|doc_sources|audit_log)\(.*;$", guide, re.MULTILINE)
+    assert [statement.split()[5] for statement in statements] == NAMES
     store = LocalSQLDocStore(str(tmp_path / "docs.db"))
     try:
+        drop_document_indexes(store._conn)
         put(store, "source", {"pack_id": "p"})
         for statement in statements:
             store._conn.execute(statement)
         store._conn.commit()
+        assert present(store._conn) == NAMES
         asked: list[str] = []
         store._conn.set_trace_callback(asked.append)
         assert store.has_pack_rows("absent") is False

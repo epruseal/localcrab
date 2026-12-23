@@ -15,6 +15,7 @@ import pytest
 from opencrab.ontology.pack_registry import PER_PACK_PROBE_LIMIT, PackInfo, _choose_by_content
 from opencrab.ontology.query import HybridQuery
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests._document_indexes import drop_document_indexes
 
 
 @pytest.fixture()
@@ -142,6 +143,7 @@ def test_valid_call_on_a_fresh_thread_does_create_a_connection(store, monkeypatc
 def test_malformed_metadata_row_does_not_crash(store, tmp_path):
     _seed(store)
     con = sqlite3.connect(str(tmp_path / "doc.db"))
+    drop_document_indexes(con)
     con.execute(
         "INSERT INTO doc_sources(source_id, text, metadata, ingested_at) "
         "VALUES ('bad', 'common rareword', '{not json', '2026-01-01')"

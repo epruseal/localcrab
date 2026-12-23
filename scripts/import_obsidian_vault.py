@@ -6,6 +6,7 @@ import logging
 import re
 import sys
 from collections import defaultdict
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,14 +15,15 @@ from typing import Any
 from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
 from opencrab.common.ids import stable_id
 from opencrab.common.text import slugify as _common_slugify
-from opencrab.config import get_settings
-from opencrab.locking import write_lock
+from opencrab.config import expand_user_path, get_settings
+from opencrab.locking import close_quietly, write_lock
 from opencrab.ontology.builder import (
     OntologyBuilder,
     store_write_failures,
     store_write_succeeded_for,
 )
 from opencrab.stores.factory import make_doc_store, make_graph_store, make_sql_store
+from opencrab.stores.sql_store import shared_write_unit
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +269,30 @@ def _collect_notes(vault_root: Path) -> tuple[list[NoteRecord], list[dict[str, s
 
 
 def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[NoteRecord] | None = None, pack_id: str | None = None) -> dict[str, Any]:
+    settings = get_settings().at_folder(local_data_dir)
+    stores: list[Any] = []
+    try:
+        for make in (make_graph_store, make_doc_store, make_sql_store):
+            stores.append(make(settings))
+        return _write_vault(vault_root, stores, notes, pack_id)
+    finally:
+        for store in reversed(stores):  # #985: 거부와 실패로 끝나도 닫는다.
+            close_quietly(store, "vault import store")
+
+
+@contextmanager
+def _source_unit(sql: Any, pack_id: str) -> Iterator[None]:
+    """원문 한 건을 쓰는 단위. 단일 파일의 쓰기는 팩을 확인한 작업 단위 안에서만 된다."""
+    shared = getattr(sql, "shared_file", None)
+    if shared is None:
+        yield
+        return
+    with shared_write_unit(sql):
+        shared.validate_pack_writes({pack_id: shared.pack_incarnation(pack_id)})
+        yield
+
+
+def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | None, pack_id: str | None) -> dict[str, Any]:
     # notes=None 분기는 실제 호출자가 없는 죽은 코드다(테스트 편의용 시그니처로
     # 남겨둔다 -- #190 범위 밖). 도달할 경우에 대비해 튜플 언패킹만 안전하게
     # 고치고, 그 경로의 수집 실패는 버려진다(도달 불가능하므로 무해).
@@ -278,10 +304,7 @@ def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[N
     for note in notes:
         note_by_basename[note.path.stem].append(note)
 
-    settings = get_settings().model_copy(update={"local_data_dir": str(local_data_dir)})
-    graph = make_graph_store(settings)
-    docs = make_doc_store(settings)
-    sql = make_sql_store(settings)
+    graph, docs, sql = stores
     builder = OntologyBuilder(graph, docs, sql)
 
     # #148: builder.add_node/add_edge now require a bound principal + pack_id.
@@ -396,6 +419,7 @@ def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[N
                 link,
             )
 
+    written: list[NoteRecord] = []
     for note in notes:
         with _isolate_item_error(f"note:{note.rel_path}", failed_notes, isolate=_WRITE_ISOLATE):
             theme = note_theme(note)
@@ -474,20 +498,21 @@ def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[N
             conflict = source_identity_conflict(docs, None, source_id=source_id, pack_id=target_pack_id)
             if conflict is not None:
                 raise ValueError(identity_reject_message("source", source_id, conflict))
-            docs.upsert_source(
-                source_id=source_id,
-                text=note.text,
-                metadata={
-                    "pack_id": target_pack_id,
-                    "source": "obsidian",
-                    "workspace_id": workspace_id,
-                    "workspace_label": vault_root.name,
-                    "relative_path": note.rel_path,
-                    "title": title,
-                    "tags": note.tags,
-                    "wikilinks": note.wikilinks,
-                },
-            )
+            with _source_unit(sql, target_pack_id):
+                docs.upsert_source(
+                    source_id=source_id,
+                    text=note.text,
+                    metadata={
+                        "pack_id": target_pack_id,
+                        "source": "obsidian",
+                        "workspace_id": workspace_id,
+                        "workspace_label": vault_root.name,
+                        "relative_path": note.rel_path,
+                        "title": title,
+                        "tags": note.tags,
+                        "wikilinks": note.wikilinks,
+                    },
+                )
 
             edges.record(
                 builder.add_edge(
@@ -543,7 +568,14 @@ def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[N
                     f"{note.rel_path}-[mentions]->{tag}",
                 )
 
-            for link in note.wikilinks:
+            written.append(note)
+
+    # 엣지는 끝 노드가 있어야 저장된다. 뒤에 쓰는 노트로 가는 링크도 있으므로 노트를 모두 쓴 뒤에 쓴다(#1159).
+    # 다른 팩이 가진 노트로 가는 링크는 예외가 되므로 링크마다 격리한다.
+    for note in written:
+        for link in note.wikilinks:
+            label = f"{note.rel_path}-[related_to]->{link}"
+            with _isolate_item_error(f"link:{label}", failed_items, isolate=_WRITE_ISOLATE):
                 target = note_by_rel.get(link)
                 if target is None:
                     basename_matches = note_by_basename.get(Path(link).name, [])
@@ -560,7 +592,7 @@ def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[N
                         properties={**edge_props, "source_path": note.rel_path},
                         pack_id=target_pack_id,
                     ),
-                    f"{note.rel_path}-[related_to]->{link}",
+                    label,
                 )
 
     return {
@@ -581,10 +613,15 @@ def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[N
 def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = None) -> dict[str, Any]:
     """Import one vault under the same cross-process write boundary as APIs."""
     from opencrab.auth import principal_scope, require_local_principal
+    from opencrab.config import resolve_data_folder
     from opencrab.stores._single_file import reject_single_root
+    from opencrab.stores.factory import hold_single_file
 
-    # 단일 SQLite root는 write.lock과 DB 파일을 만들기 전에 거부한다(B11).
-    reject_single_root(str(local_data_dir))
+    local_data_dir = Path(resolve_data_folder(local_data_dir))  # 저장소와 잠금이 같은 폴더를 본다(#702).
+    settings = get_settings().at_folder(local_data_dir)
+    if not settings.single_sqlite_file:
+        # 열 수 없는 단일 SQLite root는 write.lock과 DB 파일을 만들기 전에 거부한다(B11).
+        reject_single_root(str(local_data_dir))
 
     # 잠금 밖에서 먼저 수집한다(#190) -- vault 파싱은 순수 파일 읽기이므로 다른
     # 프로세스의 쓰기를 그 시간만큼 막을 이유가 없다. 이 순서는 수정 전 코드와
@@ -593,8 +630,9 @@ def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = N
     # #148: builder.add_node/add_edge now require a bound principal -- this
     # is a standalone process entry point, so bind the local user here (same
     # as opencrab.cli's write paths) rather than assume one is already bound.
-    principal = require_local_principal()
-    with write_lock(str(local_data_dir)), principal_scope(principal):
+    # The user is the one of the folder that takes the notes (#973).
+    principal = require_local_principal(settings)
+    with hold_single_file(settings), write_lock(str(local_data_dir)), principal_scope(principal):
         result = _import_vault_unlocked(
             vault_root, local_data_dir, notes, pack_id=pack_id
         )
@@ -605,8 +643,8 @@ def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = N
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Import an Obsidian vault into the OpenCrab ontology.")
-    parser.add_argument("--vault-root", required=True)
-    parser.add_argument("--local-data-dir", default=None, help="Defaults to LOCAL_DATA_DIR.")
+    parser.add_argument("--vault-root", type=expand_user_path, required=True)
+    parser.add_argument("--local-data-dir", type=expand_user_path, default=None, help="Defaults to LOCAL_DATA_DIR.")
     parser.add_argument(
         "--pack-id",
         dest="pack_id",

@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from opencrab.auth import Principal, create_user, principal_scope
+from opencrab.grammar.manifest import SPACES
 from opencrab.mcp import tools
 from opencrab.mcp.tools._registry import _REGISTRY
 from opencrab.pack.ownership import create_pack
@@ -482,9 +483,11 @@ def test_a_call_without_the_new_arguments_answers_as_before(world):
     assert [n["node_id"] for n in answer["nodes"]] == want
     assert world.list(where={}, order_by=None, pack_family=None, offset=0, direction="asc") == answer
     assert list(world.call("ontology_list_edges")) == ["edges", "total", "pack_id_filter"]
-    # No warning tells an unreadable pack apart, and none is added without a family.
-    assert list(world.list(pack_id=FOREIGN)) == list(answer)
-    assert list(world.call("ontology_list_edges", pack_id=FOREIGN)) == ["edges", "total", "pack_id_filter"]
+    # An unreadable pack and an absent pack get the same warning (#1148).
+    for tool in ("ontology_list_nodes", "ontology_list_edges"):
+        foreign, absent = (world.call(tool, pack_id=name) for name in (FOREIGN, "no-such-pack"))
+        assert foreign.pop("pack_id_filter") == FOREIGN and absent.pop("pack_id_filter") == "no-such-pack"
+        assert foreign == absent and foreign["warnings"] and "pack_family_filter" not in foreign
 
 
 def test_a_limit_above_the_integer_range_reads_all(world):
@@ -569,7 +572,7 @@ def test_schema_of_the_new_arguments():
     nodes = _REGISTRY["ontology_list_nodes"].schema["inputSchema"]
     edges = _REGISTRY["ontology_list_edges"].schema["inputSchema"]
     assert {k: _shape(v) for k, v in nodes["properties"].items()} == {
-        "space": {"type": "string"},
+        "space": {"type": "string", "enum": list(SPACES)},
         "pack_id": {"type": "string"},
         "pack_family": {"type": ["string", "null"]},
         "where": {
@@ -588,7 +591,7 @@ def test_schema_of_the_new_arguments():
         "limit": {"type": "integer", "default": 200},
     }
     assert nodes["required"] == edges["required"] == []
-    order_by = nodes["properties"]["order_by"]["description"]
+    order_by = _REGISTRY["ontology_list_nodes"].argument_details["order_by"]
     assert "ISO 8601" in order_by and "last wrote" in order_by
 
 

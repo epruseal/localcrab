@@ -279,6 +279,7 @@ def test_it24_preserve_every_row(env):
 
     before = snapshot()
     args = {'nodes': [node('x'), node('y')], 'chunks': [chunk], 'edges': [edge]}
+    assert plan(env, build(env, item, **{**args, 'nodes': [node('x'), {**node('y'), 'degree': 0}]}))['ok']
     path = build(env, item, **args)
     approved = plan(env, path)
     assert approved['ok'], approved

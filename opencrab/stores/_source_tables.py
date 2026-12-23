@@ -36,6 +36,10 @@ PUBLISHED_SOURCE_TABLES = (
 _VEC0_SHADOW_SUFFIXES = ("_vector_chunks00", "_chunks", "_rowids")
 VECTOR_TABLE_LABEL = "vec0 vector table"
 
+# 새 설치의 빈 root에만 있는 표다(#973). 벡터 저장소가 vec0 표를 처음 만드는 트랜잭션에서 지운다. 그래서 manifest에만
+# 있고 DB에 없으면 vec0 표를 만든 적이 있다는 뜻이다. 이 판정이 없으면 그 표의 유실이 빈 새 표로 가려진다.
+VECTOR_TABLE_PENDING = "vector_table_pending"
+
 SCHEMA_QUERY = "SELECT name, sql FROM main.sqlite_master WHERE type='table'"
 
 
@@ -70,6 +74,7 @@ def missing_source_tables(schema: Iterable[tuple[str, str | None]], manifest: di
     first = _VEC0_SHADOW_SUFFIXES[0]
     bases = [name.removesuffix(first) for name in published if name.endswith(first)]
     had_vector = any(all(base + suffix in published for suffix in _VEC0_SHADOW_SUFFIXES) for base in bases)
+    had_vector = had_vector or (VECTOR_TABLE_PENDING in published and VECTOR_TABLE_PENDING not in present)
     if had_vector and not any(_is_vec0(sql) for _, sql in rows):
         missing.append(VECTOR_TABLE_LABEL)
     return tuple(missing)

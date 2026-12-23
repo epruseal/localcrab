@@ -54,7 +54,9 @@ INTERNAL_ERROR = -32603
 INSTRUCTIONS = (
     "OpenCrab exposes the MetaOntology OS grammar. "
     "Use ontology_manifest to explore the full grammar, "
-    "then add nodes/edges and query the ontology."
+    "then add nodes/edges and query the ontology. "
+    "The tool descriptions are short. For the full contract of a tool, call "
+    "tool_search with query=<tool name>, include_schema=true and limit=1."
 )
 
 
@@ -150,7 +152,7 @@ class MCPServer:
 
         try:
             request = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except ValueError as exc:  # JSONDecodeError, or an integer with too many digits
             logger.error("Parse error: %s", exc)
             return self._error_response(None, PARSE_ERROR, f"Parse error: {exc}")
         except RecursionError:
@@ -168,6 +170,11 @@ class MCPServer:
         or None for notifications (which must NOT be answered). Shared by the
         stdio loop (``_handle_raw``) and the HTTP transport (``http_app``).
         """
+        # #1051: valid JSON can be a scalar or an array. An array gets here from stdio,
+        # which has no batches, or as an item of an HTTP batch.
+        if not isinstance(request, dict):
+            return self._error_response(None, INVALID_REQUEST, "Invalid Request: the request must be a JSON object")
+
         # JSON-RPC notifications have no "id" field — must NOT be responded to
         is_notification = "id" not in request
         req_id = request.get("id")
@@ -675,7 +682,7 @@ def main() -> None:
     # first tools/call still builds its own long-lived stores lazily.
     from opencrab.config import get_settings
     from opencrab.pack.read_scope import assert_registry_covers_graph
-    from opencrab.stores.factory import make_graph_store, make_sql_store, refuse_unmigrated_setup
+    from opencrab.stores.factory import make_graph_store, make_sql_store, refuse_unready_folder
 
     cfg = get_settings()
     # Build both stores inside the try (#578). A constructor raises when
@@ -683,7 +690,7 @@ def main() -> None:
     # already exists.
     startup_sql = startup_graph = None
     try:
-        refuse_unmigrated_setup(cfg)  # 거부할 폴더에 SQL 파일을 만들지 않는다(#773).
+        refuse_unready_folder(cfg)  # 거부할 폴더에 SQL 파일을 만들지 않는다(#773, #1006).
         startup_sql = make_sql_store(cfg)
         startup_graph = make_graph_store(cfg)
         assert_registry_covers_graph(startup_sql, startup_graph)

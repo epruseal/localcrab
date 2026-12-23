@@ -32,6 +32,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from opencrab.ontology.query import QueryOutcome, QueryResult
+from tests._data_folder import add_empty_content_files
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -52,6 +53,7 @@ pytestmark = pytest.mark.usefixtures("bind_test_principal")
 @pytest.fixture()
 def local_env(tmp_path, monkeypatch):
     """LOCAL_DATA_DIR/STORAGE_MODE를 tmp_path sqlite 모드로 고정하고 settings 캐시를 초기화."""
+    add_empty_content_files(tmp_path)
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.setenv("OPENCRAB_STORAGE_MODE", "sqlite")
@@ -130,22 +132,18 @@ def mcp_local_ctx(local_stores, builder, local_principal):
     from opencrab.billing.hooks import BillingHooks
     from opencrab.ontology.impact import ImpactEngine
     from opencrab.ontology.query import HybridQuery
-    from opencrab.ontology.rebac import ReBACEngine
 
     g = local_stores["graph"]
     s = local_stores["sql"]
     hybrid = HybridQuery(local_stores["vector"], g)
     hybrid._doc_store = local_stores["docs"]
-    rebac = ReBACEngine(g, s)
-    hybrid._rebac = rebac
     ctx = {
         "graph": g,
         "vector": local_stores["vector"],
         "docs": local_stores["docs"],
         "sql": s,
         "builder": builder,
-        "rebac": rebac,
-        "impact": ImpactEngine(g, s),
+        "impact": ImpactEngine(g),
         "hybrid": hybrid,
         "billing": BillingHooks(s),
     }
@@ -213,7 +211,6 @@ def _mock_query_ctx(results, sql=None):
         "docs": MagicMock(),
         "sql": sql,
         "builder": MagicMock(),
-        "rebac": MagicMock(),
         "impact": MagicMock(),
         "hybrid": hybrid,
         "billing": billing,
@@ -260,7 +257,7 @@ def api_module():
 
 
 @pytest.fixture()
-def http_client(local_env, api_module, monkeypatch):
+def http_client(local_env, api_module, local_principal, monkeypatch):
     """TestClient with lifespan entered. raise_server_exceptions=False로 500도 응답으로 관찰.
 
     #145: OPENCRAB_API_KEY no longer configures anything -- setting it would
@@ -360,12 +357,12 @@ class TestPackSelectionMCP:
             resp = tools.ontology_query("totally unrelated random words", auto_pack=True)
 
         assert resp["selected_packs"] == []
-        # #147: effective_pack_ids is never None -- "no explicit pack_ids"
-        # resolves to the caller's whole readable scope, which here is
-        # exactly the one owned pack (auto_pack couldn't select FROM it, but
-        # the fallback filter is still "everything you may read", not "no
-        # filter").
-        assert resp["pack_filter"]["pack_ids"] == ["lantern-pack"]
+        # #147: "no explicit pack_ids" resolves to the caller's whole readable
+        # scope, here the one owned pack. #1068: the response gives the size of
+        # that scope, not the list.
+        assert resp["pack_filter"]["pack_ids"] is None
+        assert resp["pack_filter"]["pack_count"] == 1
+        assert resp["pack_filter"]["scope"] == "all_readable"
         assert resp["pack_filter"]["auto_pack"] is True
         # #147: wording changed -- there is no more "full-store search" state
         # to fall back to; the fallback is the caller's own readable scope.
@@ -384,8 +381,9 @@ class TestPackSelectionMCP:
             resp = tools.ontology_query("anything", auto_pack=True)
 
         assert resp["selected_packs"] == []
-        # #147: never None -- an empty readable scope is a concrete empty list.
-        assert resp["pack_filter"]["pack_ids"] == []
+        # #147, #1068: an empty readable scope has the size 0.
+        assert resp["pack_filter"]["pack_ids"] is None
+        assert resp["pack_filter"]["pack_count"] == 0
         assert "warnings" in resp["pack_filter"]
 
     def test_include_unpackaged_without_pack_filter_warns(self, local_env):
@@ -967,7 +965,7 @@ class TestNodeEdgeWriteMCP:
         assert "Unknown space 'badspace'" in result["error"]
 
     def test_add_node_duplicate_id_rejects_a_conflicting_payload(self, mcp_local_ctx):
-        """전역 node_id의 다른 payload는 MCP에서 identity conflict로 거부한다."""
+        """전역 node_id의 다른 payload는 MCP에서 거부하고 다른 속성의 이름을 알린다(#1170)."""
         from opencrab.mcp import tools
 
         valid_props = {"name": "Alice", "email": "a@ex.com", "role": "admin"}
@@ -979,7 +977,7 @@ class TestNodeEdgeWriteMCP:
 
         assert first["node_id"] == "u1"
         assert second["valid"] is False
-        assert "identity conflict" in second["error"]
+        assert "these properties differ: 'name';" in second["error"]
 
     def test_add_edge_success_shape(self, mcp_local_ctx):
         from opencrab.mcp import tools
@@ -1102,7 +1100,7 @@ class TestNodeEdgeWriteHTTP:
         )
         assert first.status_code == 200
         assert second.status_code == 422
-        assert "identity conflict" in second.json()["detail"]
+        assert "these properties differ: 'name';" in second.json()["detail"]
 
     def test_add_edge_success_shape(self, http_client, http_auth):
         http_client.post(

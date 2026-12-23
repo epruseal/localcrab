@@ -16,36 +16,31 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from opencrab.grammar import causal
+from opencrab.grammar.manifest import SPACES
+from opencrab.grammar.meanings import NODE_TYPE_MEANINGS, describe_meanings
+from opencrab.schemas.loader import installed_types
+
 logger = logging.getLogger(__name__)
 
-# Grammar summary injected into the extraction prompt
-_GRAMMAR_SUMMARY = """
-MetaOntology 9-Space grammar:
 
-SPACES and valid node types:
-  subject  → User, Team, Org, Agent
-  resource → Project, Document, File, Dataset, Tool, API
-  evidence → TextUnit, LogEntry, Evidence
-  concept  → Entity, Concept, Topic, Class
-  claim    → Claim, Covariate
-  community→ Community, CommunityReport
-  outcome  → Outcome, KPI, Risk
-  lever    → Lever
-  policy   → Policy, Sensitivity, ApprovalRule
-
-Valid meta-edges (from_space → to_space: [relations]):
-  subject  → resource  : owns, member_of, manages, can_view, can_edit, can_execute, can_approve
-  resource → evidence  : contains, derived_from, logged_as
-  evidence → concept   : mentions, describes, exemplifies
-  evidence → claim     : supports, contradicts, timestamps
-  concept  → concept   : related_to, subclass_of, part_of, influences, depends_on
-  concept  → outcome   : contributes_to, constrains, predicts, degrades
-  lever    → outcome   : raises, lowers, stabilizes, optimizes
-  lever    → concept   : affects
-  community→ concept   : clusters, summarizes
-  policy   → resource  : protects, classifies, restricts
-  policy   → subject   : permits, denies, requires_approval
-""".strip()
+def _grammar_text() -> str:
+    """The grammar for the extraction prompt: the canonical tables and the installed types (#1135)."""
+    installed = installed_types()
+    lines = ["Spaces and their node types:"]
+    for space, spec in SPACES.items():
+        lines.append(f"{space}: {spec['description']}")
+        lines.extend(f"  {name}: {NODE_TYPE_MEANINGS[name]['meaning']}" for name in spec["node_types"])
+        lines.extend(
+            f"  {name}: type of the schema pack {own['pack'] or '(no name)'}"
+            + (f", required properties: {', '.join(own['required'])}" if own["required"] else "")
+            for name, own in installed.items() if own["space"] == space
+        )
+    lines += ["", "Relations, written as: from_space relation to_space: meaning"]
+    for edge in describe_meanings()["relations"]:
+        note = f" {edge['note']}" if "note" in edge else ""
+        lines.append(f"  {edge['from_space']} {edge['relation']} {edge['to_space']}: {edge['meaning']}{' (causal)' if edge.get('causal') else ''}{note}")
+    return "\n".join(lines)
 
 
 @dataclass
@@ -216,7 +211,7 @@ class LLMExtractor:
         prompt = textwrap.dedent(f"""
             You are an expert knowledge graph builder using the MetaOntology OS grammar.
 
-            {_GRAMMAR_SUMMARY}
+            {_grammar_text()}
 
             Source file: {source_id}
 
@@ -227,6 +222,7 @@ class LLMExtractor:
             - node_id must be a stable snake_case identifier (e.g. "alexlee_agent", "albabot_project")
             - Only use spaces and node_types listed in the grammar
             - Only use relations listed in the grammar for the given space pair
+            - Use a relation marked (causal) only when the text says that one thing changes the other
             - Extract at least 3-5 nodes if there is meaningful content
             - If no clear entities exist, return empty arrays
 
@@ -284,4 +280,11 @@ class LLMExtractor:
             )
             for e in data.get("edges", [])
         ]
+        # #1091: a model took these relations out of the text, whatever the model says about them.
+        # An edge with a value of a wrong type stays as it is. The write refuses that edge only.
+        for edge in edges:
+            triple = (edge.from_space, edge.relation, edge.to_space)
+            if (all(isinstance(name, str) for name in triple) and causal.is_causal(*triple)
+                    and (not edge.properties or isinstance(edge.properties, dict))):
+                edge.properties = {**(edge.properties or {}), causal.METHOD: causal.MODEL_EXTRACTION}
         return nodes, edges

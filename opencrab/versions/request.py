@@ -210,11 +210,10 @@ def _content(raw: Any, item: int, space: str, version_id: str) -> tuple[InlineCo
             raise _bad("content.edges has a duplicate (relation, to_id)", item)
         seen.add((relation, to_id))
         edges.append((relation, to_id, dict(eprops)))
-    from opencrab.grammar.validator import validate_node, validate_node_properties
+    from opencrab.grammar.validator import validate_node
 
     try:
-        validate_node(space, node_type).raise_node_grammar_error()
-        validate_node_properties(node_type, props).raise_node_grammar_error()
+        validate_node(space, node_type, props).raise_node_grammar_error()
     except ValueError as exc:
         raise _bad(f"content node is not valid for the grammar: {exc}", item) from exc
     try:

@@ -215,8 +215,9 @@ def _state_row(item: Item, source_zone: str | None, unit_zone: str | None,
 
 
 class _Planner:
-    def __init__(self, conn: sqlite3.Connection, batch: Batch, principal: Any = None) -> None:
+    def __init__(self, conn: sqlite3.Connection, batch: Batch, principal: Any = None, channel: str = "loader") -> None:
         self.conn = conn
+        self.channel = channel
         self.principal = principal
         self.target_props: dict[str, dict[str, Any]] = {}
         self.batch = batch
@@ -239,6 +240,9 @@ class _Planner:
         self.batch_targets = {it.logical_id for it in batch.items if it.op == "record"}
         # fork 사본 재입력 검사를 마친 논리 대상 id.
         self.fork_checked: set[str] = set()
+        # 저장된 논리 대상의 속성이 보낸 것과 다르다는 경고(#1170). 같은 말은 한 번만 적는다. 적재기에는 없다.
+        # 적재기의 팩은 노드 파일이 속성을 정하고, 증분 적재가 그 값을 쓴다.
+        self.warnings: dict[str, None] = {}
 
     # 참조 해석 --------------------------------------------------------------
 
@@ -319,9 +323,10 @@ class _Planner:
             from opencrab.common.graph_identity import parse_properties_object
 
             try:
-                owner = parse_properties_object(node[2]).get("pack_id")
+                kept = parse_properties_object(node[2])
             except Exception:  # noqa: BLE001
-                owner = None
+                kept = {}
+            owner = kept.get("pack_id")
             if owner != self.pack:
                 from opencrab.pack.write_gate import identity_reject_message
 
@@ -334,6 +339,14 @@ class _Planner:
             if stored[0] != self.pack:
                 raise VersionWriteError("version_owner_mismatch", item=i, version_id=item.version_id,
                                         detail="the logical target belongs to a different pack")
+        if node is not None and self.channel != "loader":
+            from opencrab.common.graph_identity import different_properties
+
+            sent = {k: v for k, v in (item.target_properties or {}).items() if (k, v) != ("pack", self.pack)}
+            if names := different_properties(kept, sent, sent):
+                self.warnings[f"{item.logical_id}: a version write does not change the properties of a stored target; "
+                              f"these differ from target.properties: {names}"] = None
+        if stored is not None:
             if stored[1] != axis:
                 raise VersionWriteError("axis_kind_conflict", item=i, version_id=item.version_id,
                                         detail="the logical target has a different axis kind")
@@ -352,6 +365,8 @@ class _Planner:
             elif first[:3] != decl:
                 raise VersionWriteError("logical_target_mismatch", item=i, version_id=item.version_id,
                                         detail=f"item {first[3]} declares the new target differently")
+        if node is None:
+            self.refuse_promoted(item, item.node_type, item.target_properties)
         if node is None and item.logical_id not in self.target_props:
             from opencrab.ontology.builder import validate_node_input
 
@@ -362,6 +377,17 @@ class _Planner:
             except ValueError as exc:
                 raise VersionWriteError("invalid_request", item=i, detail=f"target node is not valid: {exc}") from exc
         return axis, True
+
+    def refuse_promoted(self, item: Item, node_type: str, properties: dict[str, Any] | None) -> None:
+        """클라이언트는 새 주장 노드를 promoted로 만들지 못한다(#1090). 적재기의 파일은 정본이라 보지 않는다."""
+        from opencrab.ontology.claim_status import ClaimStatusError, refuse_new_promoted
+
+        if self.channel == "loader":
+            return
+        try:
+            refuse_new_promoted(node_type, properties)
+        except ClaimStatusError as exc:
+            raise VersionWriteError("invalid_request", item=item.index, version_id=item.version_id, detail=str(exc)) from exc
 
     def unit(self, item: Item, axis: str) -> tuple[str | None, bool]:
         key = (item.logical_id, item.jurisdiction)
@@ -439,6 +465,7 @@ class _Planner:
                                         detail="content_id names a revision of a different version")
             planned.new_content = exists is None
             if planned.new_content:
+                self.refuse_promoted(item, item.content.node_type, item.content.properties)
                 for _relation, to_id, _props in item.content.edges:
                     self.check_endpoint(to_id, item)
         else:
@@ -693,8 +720,8 @@ def _embed(batch: Batch, vec: Any, copies: dict[str, list[float]] | None = None)
     return out
 
 
-def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any) -> dict[str, Any]:
-    planner = _Planner(conn, batch, principal)
+def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any, channel: str = "loader") -> dict[str, Any]:
+    planner = _Planner(conn, batch, principal, channel)
     items = []
     for item in batch.items:
         entry: dict[str, Any] = {"item": item.index, "version_id": item.version_id, "content_id": item.content_id}
@@ -710,7 +737,11 @@ def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any) -> dict[str
             entry["result"] = exc.error
             entry["detail"] = exc.detail
         items.append(entry)
-    return {"dry_run": True, "epoch": planner.epoch, "items": items}
+    return {"dry_run": True, "epoch": planner.epoch, "items": items, **_warned(planner)}
+
+
+def _warned(planner: _Planner) -> dict[str, list[str]]:
+    return {"warnings": list(planner.warnings)} if planner.warnings else {}
 
 
 def start_incarnation(pack_id: str, *, graph: Any, docs: Any, vec: Any, sql: Any) -> str | int:
@@ -790,7 +821,7 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
         if loader_build is not None:
             loader_builds.check(snapshot, parsed.pack_id, loader_build)
         if parsed.dry_run:
-            return _dry_run(snapshot, parsed, principal)
+            return _dry_run(snapshot, parsed, principal, channel)
         copies = None
         if migration:
             old = migration.check(snapshot, parsed, principal)
@@ -842,7 +873,7 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
 
 def _write(conn: sqlite3.Connection, batch: Batch, stores: _Stores, principal: Any, channel: str,
            vectors: dict[str, list[list[float]]], current: list[Item | None]) -> dict[str, Any]:
-    planner = _Planner(conn, batch, principal)
+    planner = _Planner(conn, batch, principal, channel)
     plans: list[Planned] = []
     for item in batch.items:
         current[0] = item
@@ -855,7 +886,8 @@ def _write(conn: sqlite3.Connection, batch: Batch, stores: _Stores, principal: A
                   "result": p.result} for p in plans]
     changing = [p for p in plans if p.result != "unchanged"]
     if not changing:
-        return {"epoch": planner.epoch, "seq": None, "recorded_at": None, "items": items_out}
+        return {"epoch": planner.epoch, "seq": None, "recorded_at": None, "items": items_out,
+                **_warned(planner)}
     seq = planner.last_seq + 1
     conn.execute("UPDATE record_clock SET last_seq = ? WHERE id = 1", (seq,))
     pack = batch.pack_id
@@ -913,4 +945,5 @@ def _write(conn: sqlite3.Connection, batch: Batch, stores: _Stores, principal: A
     record_pack_write(stores.sql, pack, ingested=True)
     if _before_commit_hook is not None:
         _before_commit_hook(conn)
-    return {"epoch": planner.epoch, "seq": seq, "recorded_at": _iso(recorded_us), "items": items_out}
+    return {"epoch": planner.epoch, "seq": seq, "recorded_at": _iso(recorded_us), "items": items_out,
+            **_warned(planner)}

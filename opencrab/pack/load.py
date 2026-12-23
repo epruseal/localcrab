@@ -55,25 +55,36 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from functools import cache, wraps
+from functools import cache, partial, wraps
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from opencrab.common.graph_identity import (
     GraphMigrationConflict,
     GraphPropertyValidationError,
+    NodeIdentityConflict,
     prepare_node,
 )
-from opencrab.common.pack_tags import RETIRED_KEYS, apply_pack_tag, strip_retired_keys
-from opencrab.grammar.manifest import SPACES
-from opencrab.grammar.validator import GrammarValidationError
+from opencrab.common.ids import time_ordered_id
+from opencrab.common.pack_tags import RETIRED_KEYS, strip_retired_keys
+from opencrab.grammar.manifest import SPACES, space_for_node_type
+from opencrab.grammar.validator import GrammarValidationError, validate_edge
 from opencrab.locking import file_lock, lock_data_dir, write_lock_data_dir
 from opencrab.observability import db_errors
-from opencrab.ontology.builder import OntologyBuilder, load_write_failures
-from opencrab.pack import delete_journal
+from opencrab.ontology.bm25 import _node_text
+from opencrab.ontology.builder import (
+    VECTOR_OF_SOURCE,
+    OntologyBuilder,
+    load_write_failures,
+    node_vector_metadata,
+)
+from opencrab.pack import delete_journal, delete_rows
+from opencrab.pack.delete_rows import ALL_ROWS
 from opencrab.pack.jsonl_io import iter_jsonl, jsonl_sealed, shard_paths
 from opencrab.pack.live_data import require_live_data
 from opencrab.pack.normalize import (
+    FORMER_RELATION,
+    edge_properties,
     resolve_chunk_space,
     resolve_edge,
     transform_chunk_meta,
@@ -81,7 +92,15 @@ from opencrab.pack.normalize import (
     with_chunk_space,
 )
 from opencrab.pack.ownership import assert_writable, get_pack, in_open_unit, record_pack_write
+from opencrab.pack.ownership import same_pack_source as _same_pack_source
+from opencrab.pack.ownership import source_owner as _source_owner
 from opencrab.pack.prepared_write import PackReplacedError, WritePlan, planned_node, prepared_write
+from opencrab.pack.schema import (
+    EDGE_KEY_ALIASES,
+    has_unknown_degree,
+    unread_chunk_fields,
+    unread_edge_fields,
+)
 from opencrab.pack.write_gate import (
     IdentityUnverifiableError,
     IdentityWriteRejectedError,
@@ -103,6 +122,8 @@ log = logging.getLogger(__name__)
 
 # 청크 적재가 한 번에 임베딩하는 건수의 기본값. ``prepared_load``도 같은 묶음으로 준비한다.
 CHUNK_BATCH = 256
+# 엣지 적재가 그대로인 엣지를 한 번에 가려내는 행 수(#1078).
+EDGE_BATCH = 256
 
 
 class ChunkTransactionUncertainError(RuntimeError):
@@ -254,6 +275,28 @@ def _loader_write_unit(shared, sql, principal, pack_name, incarnation, *,
         raise
 
 
+def _audit_load(docs, principal, pack_name, step) -> Callable[..., None]:
+    """적재 함수 호출의 시작을 감사 기록에 한 줄 남기고, 끝을 남기는 함수를 준다(#1197).
+
+    두 줄은 ``details.load_id``가 같다. 예외나 강제 종료로 끊긴 호출은 시작한 줄만 남는다. 기록하지 못해도 적재의
+    결과를 바꾸지 않고 경고만 남긴다. 호출자가 연 쓰기 단위 안이면 그 단위와 함께 남거나 사라진다.
+    """
+    load_id = time_ordered_id()
+
+    def record(event, **counts):
+        if not getattr(docs, "available", False):
+            return
+        try:
+            docs.log_event(event, subject_id=principal.user_id,
+                           details={"pack_id": pack_name, "step": step, "load_id": load_id, **counts})
+        except Exception as exc:  # noqa: BLE001 -- 감사 행의 실패는 적재의 실패가 아니다(#375)
+            log.warning("적재 감사 기록 유실(%s) step=%s event=%s reason=audit_write_failed error=%s",
+                        pack_name, step, event, db_errors.safe_error_text(exc))
+
+    record("pack_load_start")
+    return partial(record, "pack_load_end")
+
+
 def _other_owner_map(graph, docs, keys, pack_name) -> tuple[dict[str, set[str]], dict[tuple[str, str], str]]:
     """노드 ``keys``((space, node_id))에 닿는 엣지와 그 노드 문서 가운데 다른 팩이 소유한 것(#504).
 
@@ -348,7 +391,10 @@ def _start_incarnation(builder, principal, pack_name) -> dict[str, str]:
 
 
 class NodeIncrementalResult(tuple):
-    """Keep the seven-value node loader contract and expose error classes."""
+    """Keep the seven-value node loader contract and expose error classes.
+
+    ``repeated_same``와 ``repeated_other``는 앞에 나온 id를 되풀이해 쓰지 않은 행의 수다(#1168). 내용이 다른 행은
+    ``ingest_err``에도 센다."""
 
     def __new__(
         cls,
@@ -356,6 +402,8 @@ class NodeIncrementalResult(tuple):
         *,
         ingest_err: int | None = None,
         cleanup_err: int | None = None,
+        repeated_same: int = 0,
+        repeated_other: int = 0,
     ):
         values = tuple(values)
         if len(values) != 7:
@@ -363,6 +411,8 @@ class NodeIncrementalResult(tuple):
         result = super().__new__(cls, values)
         result.ingest_err = values[4] if ingest_err is None else ingest_err
         result.cleanup_err = 0 if cleanup_err is None else cleanup_err
+        result.repeated_same = repeated_same
+        result.repeated_other = repeated_other
         return result
 
 # 증분 비교의 키 제외는 두 질문으로 판정한다.
@@ -1654,24 +1704,28 @@ def _single_file_delete_history_references(conn, pack_name, current_scope, incar
                 raise delete_journal.DeletePackJournalConflict("historical twin lacks current authority")
 
 
-def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False, unregistered=False):
-    """같은 트랜잭션에서 대상과 정확한 참조 키를 고정한다. ``unregistered``는 등록부 밖 id의 회수다(#179)."""
+def _single_file_delete_scope(conn, pack_name, graph, docs, vec, rows=ALL_ROWS, *, atomic=False, unregistered=False):
+    """같은 트랜잭션에서 대상과 정확한 참조 키를 고정한다. ``unregistered``는 등록부 밖 id의 회수다(#179).
+
+    ``rows``는 같은 트랜잭션에서 고른 후보다(#1133). 없으면 표 전체를 본다.
+    """
     from opencrab.stores._graph_common import decode_properties
 
+    binds = {"pack": pack_name, **rows.params}
     for table, column, keys in (
         ("graph_nodes", "properties", ("pack_id",)),
         *((("graph_edges", "properties", ("pack_id",)),) if atomic else ()),
         ("doc_nodes", "properties", ("pack_id",)),
         ("doc_sources", "metadata", ("pack_id", "source")),
     ):
-        placeholders = ",".join("?" for _ in keys)
-        rows = conn.execute(
-            f"SELECT {column} FROM {table} WHERE EXISTS ("
+        names = ",".join(f"'{key}'" for key in keys)
+        tagged = conn.execute(
+            f"SELECT {column} FROM {rows.table(table)} WHERE EXISTS ("
             f"SELECT 1 FROM json_each(CASE WHEN json_valid({column}) THEN {column} ELSE '{{}}' END) "
-            f"WHERE key IN ({placeholders}) AND type='text' AND value=?)",
-            (*keys, pack_name),
+            f"WHERE key IN ({names}) AND type='text' AND value=:pack)",
+            binds,
         )
-        for (raw,) in rows:
+        for (raw,) in tagged:
             _, corrupt = decode_properties(raw)
             if corrupt:
                 raise RuntimeError("delete owner properties are invalid")
@@ -1679,24 +1733,25 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
     space_expr = graph._dialect.json_get_safe("properties", "space")
     nodes = [tuple(row) for row in graph._fetch_all(
         f"SELECT node_type, node_id, COALESCE({space_expr}, 'concept') "
-        f"FROM {graph._table('graph_nodes')} WHERE {node_pred}", {"pack": pack_name}
+        f"FROM {rows.table('graph_nodes')} WHERE {node_pred}", binds
     )]
     if atomic:
         nodes = [(node_type, node_id, _atomic_delete_space(raw, column_space))
                  for node_type, node_id, column_space, raw in conn.execute(
-                     f"SELECT node_type,node_id,space_id,properties FROM graph_nodes WHERE {node_pred}",
-                     {"pack": pack_name})]
+                     f"SELECT node_type,node_id,space_id,properties FROM {rows.table('graph_nodes')} "
+                     f"WHERE {node_pred}", binds)]
     edges = set()
     twins = set()
     references = []
     if atomic:
         edge_pred = _json_str_eq(graph._dialect, "properties", "pack_id", "pack")
         for row in conn.execute(
-            f"SELECT from_id,relation,to_id,properties FROM graph_edges WHERE {edge_pred}",
-            {"pack": pack_name},
+            f"SELECT from_id,relation,to_id,properties FROM {rows.table('graph_edges')} WHERE {edge_pred}",
+            binds,
         ):
             edges.add(tuple(row[:3]))
             references.append(row[3])
+    ends = delete_rows.edges_at(conn, "from_id, relation, to_id, properties")
     for node_type, node_id, space in nodes:
         node_row = conn.execute(
             "SELECT properties FROM graph_nodes WHERE node_type=? AND node_id=?", (node_type, node_id)
@@ -1704,11 +1759,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
         identity = _single_file_delete_owner(conn, node_row[0], unregistered=unregistered) if node_row is not None else None
         if identity is None or identity[0] != pack_name:
             raise RuntimeError("delete node owner differs")
-        edge_rows = conn.execute(
-            "SELECT from_id, relation, to_id, properties FROM graph_edges WHERE from_id=? OR to_id=?",
-            (node_id, node_id),
-        ).fetchall()
-        for row in edge_rows:
+        for row in (row for sql in ends for row in conn.execute(sql, (node_id,))):
             edges.add(tuple(row[:3]))
             references.append(row[3])
         doc_row = conn.execute(
@@ -1730,7 +1781,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
             raise RuntimeError("delete reference pack is pending")
     doc_pred = _json_str_eq(docs._dialect, "properties", "pack_id", "pack")
     extras = {tuple(row) for row in docs._fetch_all(
-        f"SELECT space, node_id FROM {docs._table('doc_nodes')} WHERE {doc_pred}", {"pack": pack_name}
+        f"SELECT space, node_id FROM {rows.table('doc_nodes')} WHERE {doc_pred}", binds
     )} - twins
     for space, node_id in extras:
         row = conn.execute("SELECT properties FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
@@ -1740,7 +1791,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
             raise RuntimeError("delete document owner differs")
     source_pred = _doc_owner_pred(docs._dialect)
     sources = [tuple(row) for row in docs._fetch_all(
-        f"SELECT source_id FROM {docs._table('doc_sources')} WHERE {source_pred}", {"pack": pack_name}
+        f"SELECT source_id FROM {rows.table('doc_sources')} WHERE {source_pred}", binds
     )]
     for (source_id,) in sources:
         row = conn.execute("SELECT metadata FROM doc_sources WHERE source_id=?", (source_id,)).fetchone()
@@ -1758,8 +1809,8 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
             "doc_extras": list(extras), "sources": sources, "vectors": vectors}
 
 
-def _independent_single_file_delete_keys(conn, pack_name, vec, *, atomic=False):
-    """원시 행에서 삭제 키를 별도로 산출한다."""
+def _independent_single_file_delete_keys(conn, pack_name, vec, rows=ALL_ROWS, *, atomic=False):
+    """원시 행에서 삭제 키를 별도로 산출한다. ``rows``는 ``_single_file_delete_scope``에 준 것과 같은 후보다."""
     from opencrab.stores._graph_common import decode_properties
 
     def properties(raw):
@@ -1769,8 +1820,11 @@ def _independent_single_file_delete_keys(conn, pack_name, vec, *, atomic=False):
         return value
 
     nodes = set()
-    query = "SELECT node_type,node_id,properties" + (",space_id" if atomic else "") + " FROM graph_nodes"
-    for row in conn.execute(query):
+
+    def stored(columns, table):
+        return conn.execute(f"SELECT {columns} FROM {rows.table(table)}", rows.params)
+
+    for row in stored("node_type,node_id,properties" + (",space_id" if atomic else ""), "graph_nodes"):
         node_type, node_id, raw = row[:3]
         try:
             props = properties(raw)
@@ -1781,23 +1835,24 @@ def _independent_single_file_delete_keys(conn, pack_name, vec, *, atomic=False):
             nodes.add((node_type, node_id, space))
     ids = {node_id for _, node_id, _ in nodes}
     edges = set()
-    query = "SELECT from_id,relation,to_id" + (",properties" if atomic else "") + " FROM graph_edges"
-    for row in conn.execute(query):
-        owned = False
-        if atomic:
-            try:
-                owned = properties(row[3]).get("pack_id") == pack_name
-            except RuntimeError:
-                pass
-        if row[0] in ids or row[2] in ids or owned:
+    for row in stored("from_id,relation,to_id,properties", "graph_edges") if atomic else ():
+        try:
+            owned = properties(row[3]).get("pack_id") == pack_name
+        except RuntimeError:
+            continue
+        if owned:
             edges.add(tuple(row[:3]))
+    ends = delete_rows.edges_at(conn, "from_id, relation, to_id")
+    for node_id in ids:
+        for sql in ends:
+            edges.update(map(tuple, conn.execute(sql, (node_id,))))
     twins = set()
     extras = set()
-    node_pairs = {(space, node_id) for _, node_id, space in nodes}
-    for space, node_id, raw in conn.execute("SELECT space, node_id, properties FROM doc_nodes"):
+    for pair in {(space, node_id) for _, node_id, space in nodes}:
+        twins.update(map(tuple, conn.execute("SELECT space, node_id FROM doc_nodes WHERE space=? AND node_id=?", pair)))
+    for space, node_id, raw in stored("space, node_id, properties", "doc_nodes"):
         key = (space, node_id)
-        if key in node_pairs:
-            twins.add(key)
+        if key in twins:
             continue
         try:
             props = properties(raw)
@@ -1806,7 +1861,7 @@ def _independent_single_file_delete_keys(conn, pack_name, vec, *, atomic=False):
         if props.get("pack_id") == pack_name:
             extras.add(key)
     sources = set()
-    for source_id, raw in conn.execute("SELECT source_id, metadata FROM doc_sources"):
+    for source_id, raw in stored("source_id, metadata", "doc_sources"):
         try:
             props = properties(raw)
         except RuntimeError:
@@ -1846,6 +1901,9 @@ def _atomic_delete_registry_keys(conn, scope):
     nodes = []
     edges = []
     endpoints = set()
+    # 등록부의 키는 (from_space, from_id, relation, ...)이다. 공간을 주지 않으면 엣지마다 표 전체를 읽는다(#1133).
+    # PostgreSQL의 삭제도 이 함수를 부른다. 두 방언에 있는 문장만 쓴다.
+    spaces_in_use = delete_rows.distinct(conn, "ontology_edges", "from_space")
     for node_type, node_id, space in scope["nodes"]:
         if conn.execute("SELECT 1 FROM ontology_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone():
             row = conn.execute("SELECT node_type FROM ontology_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
@@ -1853,10 +1911,9 @@ def _atomic_delete_registry_keys(conn, scope):
                 raise RuntimeError("delete registry node type differs")
             nodes.append((space, node_id))
     for from_id, relation, to_id in scope["edges"]:
-        registered = conn.execute(
-            "SELECT from_space,from_id,relation,to_space,to_id FROM ontology_edges WHERE from_id=? AND relation=? AND to_id=?",
-            (from_id, relation, to_id),
-        ).fetchall()
+        registered = {tuple(row) for space in spaces_in_use for row in conn.execute(
+            "SELECT from_space,from_id,relation,to_space,to_id FROM ontology_edges "
+            "WHERE from_space=? AND from_id=? AND relation=? AND to_id=?", (space, from_id, relation, to_id))}
         if not registered:
             continue
         spaces = []
@@ -1866,7 +1923,7 @@ def _atomic_delete_registry_keys(conn, scope):
                 raise RuntimeError("delete registry edge identity is unknown")
             spaces.append(_atomic_delete_space(*row))
         key = (spaces[0], from_id, relation, spaces[1], to_id)
-        if key in map(tuple, registered):
+        if key in registered:
             edges.append(key)
             endpoints.update(((spaces[0], from_id), (spaces[1], to_id)))
     return {"nodes": sorted(nodes), "edges": sorted(edges), "endpoints": sorted(endpoints)}
@@ -2053,20 +2110,27 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
         shared.validate_delete_operation(pack_name, journal["incarnation"], journal["operation_id"])
         if not all((graph.available, docs.available, vec.available)):
             raise RuntimeError("delete store is unavailable")
-        scope = _single_file_delete_scope(conn, pack_name, graph, docs, vec,
+        rows = delete_rows.find(conn, pack_name)
+        scope = _single_file_delete_scope(conn, pack_name, graph, docs, vec, rows,
                                           **({"atomic": True, "unregistered": unregistered} if atomic else {}))
         if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pack_delete_active'"
         ).fetchone():
             if not atomic:
                 _single_file_delete_history_references(conn, pack_name, scope, journal["incarnation"])
-        confirmation = _independent_single_file_delete_keys(conn, pack_name, vec, atomic=atomic)
+        confirmation = _independent_single_file_delete_keys(conn, pack_name, vec, rows, atomic=atomic)
         registry = _atomic_delete_registry_keys(conn, scope) if atomic else None
         if set(scope) != set(confirmation) or any(set(map(tuple, scope[kind])) != confirmation[kind] for kind in scope):
             raise RuntimeError("delete scope changed before mutation")
         if review is not None:
-            review.before(conn, scope)
-        changed_packs = _other_owners(graph, docs, {(n[2], n[1]) for n in scope["nodes"]}, pack_name)
+            review.before(conn, scope, rows)
+        # 행을 잃는 다른 팩(#504). 범위에 그 엣지와 노드 문서의 키가 모두 있다.
+        owner = graph._dialect.json_get_safe("properties", "pack_id")
+        changed_packs = sorted({row[0] for sql_text, keys in (
+            (f"SELECT {owner} FROM graph_edges WHERE from_id=? AND relation=? AND to_id=?", scope["edges"]),
+            (f"SELECT {owner} FROM doc_nodes WHERE space=? AND node_id=?", scope["doc_twins"]),
+        ) for key in keys for row in conn.execute(sql_text, key)
+            if isinstance(row[0], str) and row[0] and row[0] != pack_name})
         # 판본 이력을 먼저 지운다(#808 계약 11.1절). 그 뒤 구성 행은 보호 대상이 아니다.
         from opencrab.versions.owned import delete_pack_versions
 
@@ -2108,8 +2172,9 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
                 params = key[:2] if kind == "nodes" else key
                 if conn.execute(query, params).fetchone() is not None:
                     raise RuntimeError("pack deletion has remaining records")
-        remaining = _single_file_delete_scope(conn, pack_name, graph, docs, vec,
-                                          **({"atomic": True, "unregistered": unregistered} if atomic else {}))
+        rows = delete_rows.find(conn, pack_name)
+        remaining = _single_file_delete_scope(conn, pack_name, graph, docs, vec, rows,
+                                              **({"atomic": True, "unregistered": unregistered} if atomic else {}))
         if any(remaining[kind] for kind in ("nodes", "doc_extras", "sources", "vectors", *(('edges',) if atomic else ()))):
             raise RuntimeError("pack deletion left owned records")
         result = [len(scope["doc_extras"]) + len(scope["nodes"]), len(scope["sources"]), len(scope["vectors"])]
@@ -2149,7 +2214,7 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
             if conn.execute("DELETE FROM packs WHERE pack_id=? AND incarnation=?", (pack_name, journal["incarnation"])).rowcount != 1:
                 raise RuntimeError("delete pack registry changed")
         if review is not None:
-            review.after(conn)
+            review.after(conn, rows)
     return tuple(result)
 
 
@@ -2262,8 +2327,9 @@ def delete_pack(
 ) -> tuple[int, int, int | None]:
     """기존 팩 노드·엣지(cascade)·청크를 삭제. 반환: (node_del, chunk_sql_del, chunk_vec_del)
 
-    ``review``는 단일 SQLite에서만 받는다(#178). ``before(conn, scope)``는 지울 행을 정한 뒤 첫 삭제 앞에서,
-    ``after(conn)``은 확정하기 앞에서 같은 트랜잭션으로 부른다. 예외를 던지면 전부 되돌린다.
+    ``review``는 단일 SQLite에서만 받는다(#178). ``before(conn, scope, rows)``는 지울 행을 정한 뒤 첫 삭제 앞에서,
+    ``after(conn, rows)``는 확정하기 앞에서 같은 트랜잭션으로 부른다. ``rows``는 그때 고른 후보 행이다
+    (``delete_rows.find``). 예외를 던지면 전부 되돌린다.
 
     지원 단일 SQLite에서는 콘텐츠와 등록부, 팩 세대 및 완료 이력을 함께 커밋한다.
     외부 저널은 만들지 않는다. ``resume=True``는 새 삭제를 시작하지 않고 거부한다.
@@ -2953,44 +3019,6 @@ def _version_owned_now(graph, ids: set[str]) -> set[str]:
     return owned_node_ids(conn, ids) | owned_source_ids(conn, ids)
 
 
-def _same_pack_source(docs, source_id: str, pack_name: str) -> bool:
-    """Return whether `source_id` names this pack's authoritative source.
-
-    This mirrors `_doc_owner_pred`: a non-empty string `pack_id` is the
-    owner. Only missing/null/false/numeric-zero/empty-string scalar values
-    use the string `source` fallback. Unknown source shapes stop the caller
-    instead of permitting a node vector overwrite.
-    """
-    getter = getattr(docs, "get_source", None)
-    if not callable(getter):
-        raise RuntimeError("doc store cannot read a source for vector collision protection")
-    record = getter(source_id)
-    if record is None:
-        return False
-    if not isinstance(record, dict) or record.get("property_decode_error"):
-        raise RuntimeError("doc source is malformed for vector collision protection")
-    metadata = record.get("metadata")
-    if not isinstance(metadata, dict):
-        raise RuntimeError("doc source metadata is malformed for vector collision protection")
-    return _source_owner(metadata) == pack_name
-
-
-def _source_owner(metadata: Mapping) -> str | None:
-    """해석된 청크 원본 메타데이터의 소유 팩. 소유 팩이 없으면 `None`.
-
-    `pack_id` 가 비어 있지 않은 문자열이면 그 값이다. `pack_id` 가 없거나 `null`, `false`,
-    `""`, 숫자 0 이면 문자열 `source` 다. 그 밖의 값에는 소유 팩이 없다. 단일 모드 원본
-    가드(`_require_owner`)와 `_doc_owner_pred` 의 스칼라 판정이 쓰는 규칙이다.
-    """
-    pack_id = metadata.get("pack_id")
-    if isinstance(pack_id, str) and pack_id:
-        return pack_id
-    absent = pack_id is None or pack_id is False or pack_id == "" or (
-        isinstance(pack_id, (int, float)) and not isinstance(pack_id, bool) and pack_id == 0)
-    source = metadata.get("source")
-    return source if absent and isinstance(source, str) else None
-
-
 def _require_bound_principal():
     """바인딩된 principal 을 돌려준다. 이 로더들은 principal 을 **스스로
     바인딩하지 않는다**(#148).
@@ -3023,7 +3051,8 @@ def _require_bound_principal():
 
 
 def _safe_summary_token(value: str) -> str:
-    """Return a bounded token that cannot add a log line."""
+    """Return a bounded token that cannot add a log line and that every output can encode."""
+    value = value.encode("utf-8", errors="replace").decode()
     return re.sub(r"[\x00-\x1f\x7f\x85  ]", "?", value)[:80]
 
 
@@ -3046,6 +3075,105 @@ def _print_node_skip_reasons(pack_name: str, reasons: Counter) -> None:
     )
 
 
+def _print_changed_types(pack_name: str, changed: Counter) -> None:
+    """유형을 바꿔 저장하려 한 노드를 원래 유형마다 센다(#1088)."""
+    if not changed:
+        return
+    shown = changed.most_common(40)
+    summary = "; ".join(
+        f"{_safe_summary_token(old)} -> {_safe_summary_token(new)} x{count}" for (old, new), count in shown)
+    if len(changed) > len(shown):
+        summary += f"; other-kinds={len(changed) - len(shown)} " \
+                   f"other-items={sum(changed.values()) - sum(count for _, count in shown)}"
+    print(f"    [{_safe_summary_token(pack_name)}] node types changed ({sum(changed.values())}): {summary}", flush=True)
+
+
+def _counted(counts: Counter, limit: int = 8) -> str:
+    """``이름 x건수``를 많은 순서로 잇는다. 넘친 몫은 합계로 적는다."""
+    shown = counts.most_common(limit)
+    text = "; ".join(f"{name} x{count}" for name, count in shown)
+    if len(counts) > len(shown):
+        text += f"; 그 외 {len(counts) - len(shown)}종 {sum(counts.values()) - sum(n for _, n in shown)}건"
+    return text
+
+
+def _refusal(exc: ValueError) -> str:
+    """값 검증이 행을 거부한 까닭(#1168). 입력의 값은 적지 않는다."""
+    if isinstance(exc, IdentityWriteRejectedError):
+        return "신원 충돌"
+    if isinstance(exc, GraphPropertyValidationError):
+        return "예약된 속성 이름 " + ", ".join(f"`{name}`" for name in exc.names) if exc.names else f"값 거부({exc})"
+    return f"값 거부({type(exc).__name__})"
+
+
+def _print_refused_nodes(pack_name: str, refused: Counter, unchangeable: int = 0) -> None:
+    """문법이 아닌 까닭으로 쓰지 않은 노드. ``unchangeable``은 전량 적재가 저장된 노드와 달라 거부당한 수다(#1168)."""
+    name = _safe_summary_token(pack_name)
+    if refused:
+        print(f"    [{name}] 노드 거부 {sum(refused.values())}건: {_counted(refused)}", flush=True)
+    if unchangeable:
+        print(f"    [{name}] 저장된 노드와 내용이 다르다 {unchangeable}건. 전량 적재는 저장된 노드를 바꾸지 않는다. "
+              "증분으로 적재한다", flush=True)
+
+
+def _print_unread_fields(pack_name: str, kind: str, home: str, fields: Counter) -> None:
+    """저장하지 않은 최상위 필드를 이름마다 센다(#1168)."""
+    stray, aliases = Counter(), Counter()
+    for key, count in fields.items():
+        if key in EDGE_KEY_ALIASES and kind == "엣지":
+            aliases[f"{key}({EDGE_KEY_ALIASES[key]}의 값과 다르다)"] += count
+        else:
+            stray[_safe_summary_token(str(key))] += count
+    name = _safe_summary_token(pack_name)
+    if stray:
+        print(f"    [{name}] {kind} 행의 최상위 필드를 저장하지 않았다({home}에 넣는다): {_counted(stray, 40)}", flush=True)
+    if aliases:
+        print(f"    [{name}] {kind} 행의 다른 이름을 읽지 않았다: {_counted(aliases)}", flush=True)
+
+
+def _node_content(space, node_type, node_id, props: dict) -> object:
+    """같은 id의 노드 행을 견줄 값. 저장되는 노드의 지문이고, 서버가 채우는 소유자는 뺀다(#1168)."""
+    given = {key: value for key, value in props.items() if key != "owner_id"}
+    try:
+        return prepare_node(node_type, node_id, given, space_id=space)[3]
+    except (ValueError, RecursionError):
+        return space, node_type, given  # 저장이 거부될 행이다.
+
+
+class _FirstRows:
+    """한 번의 적재에서 id마다 첫 행만 쓴다(#1168). 뒤 행은 첫 행과 내용이 같은지만 본다."""
+
+    def __init__(self) -> None:
+        self._first: dict[Any, object] = {}
+        self.same = 0
+        self.other: list[str] = []
+
+    def repeats(self, row_id, content) -> str | None:
+        """처음 나온 id면 ``None``, 아니면 첫 행과 견준 ``same``이나 ``other``다."""
+        try:
+            digest: object = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).digest()
+        except RecursionError:
+            digest = object()  # 견줄 수 없으면 다른 것으로 본다.
+        first = self._first.setdefault(row_id, digest)
+        if first is digest:
+            return None
+        if first == digest:
+            self.same += 1
+            return "same"
+        self.other.append(str(row_id))
+        return "other"
+
+    def report(self, pack_name: str, kind: str) -> None:
+        name = _safe_summary_token(pack_name)
+        if self.same:
+            print(f"    [{name}] 앞 행과 같은 {kind} 행 {self.same}건을 넘어갔다", flush=True)
+        if self.other:
+            ids = ", ".join(_safe_summary_token(row_id) for row_id in self.other[:8])
+            more = f" 그 외 {len(self.other) - 8}건" if len(self.other) > 8 else ""
+            print(f"    [{name}] id가 같고 내용이 다른 {kind} 행 {len(self.other)}건을 쓰지 않았다(id마다 첫 행만 쓴다): "
+                  f"{ids}{more}", flush=True)
+
+
 class _SkippedNode(tuple):
     """문법 위반으로 건너뛴 노드의 `id_map` 값이다. 보통의 `(space, node_type)`과 같게 비교되고 풀린다.
 
@@ -3063,10 +3191,9 @@ def _only_blocked_by_skipped_node(res, failures, *endpoints: tuple[str, tuple[st
     """건너뛴 노드가 없다는 것이 이 엣지가 저장되지 않은 유일한 까닭인가. `endpoints`는 `(id, (space, node_type))`이다.
 
     빌더는 없는 끝점을 `missing_nodes`에 `공간/id`로 적는다. 하나라도 건너뛴 노드면 다른 끝점을 고쳐도 이
-    엣지는 저장되지 않는다. 그래프의 거부에 따라오는 실패는 원자 단위가 되돌린 감사뿐이다. 다른 실패나
-    모르는 상태가 함께 있으면 거짓이다."""
+    엣지는 저장되지 않는다. 다른 실패나 모르는 상태가 함께 있으면 거짓이다."""
     statuses = dict(failures)
-    if not statuses.pop("graph", "").startswith("no match") or statuses not in ({}, {"docs": "error: rolled back"}):
+    if not statuses.pop("graph", "").startswith("no match") or statuses:
         return False
     missing = res.get("missing_nodes") or ()
     return any(isinstance(info, _SkippedNode) and f"{info[0]}/{node_id}" in missing for node_id, info in endpoints)
@@ -3086,6 +3213,19 @@ def _iter_input(path):
     return iter_jsonl(path)
 
 
+def _node_with_zero_degree(write, props: dict):
+    """``write(props)``의 답. 저장된 행과 다르다고 거부되면 ``degree`` 0을 붙여 한 번 더 부른다(#1155).
+
+    적재기는 전에 생산자가 주지 않은 ``degree``를 0으로 적었다. 그것만 다른 노드는 같은 노드다. 전량 적재는 저장된
+    행을 읽지 않으므로 거부된 뒤에 안다."""
+    try:
+        return write(props)
+    except NodeIdentityConflict:
+        if "degree" in props:
+            raise
+        return write({**props, "degree": 0})
+
+
 def load_nodes(
     pack_name: str,
     nodes_file: Path,
@@ -3096,20 +3236,36 @@ def load_nodes(
 
     단일 SQLite에서 도중에 팩이 다시 만들어지면 남은 행은 저장되지 않고 err로 센다(#732). 문법이나 식별 검증에
     걸린 행은 그때도 skip이다. 쓸 수 없는 팩이면 첫 행 전에 ``PackNotFoundError``나 ``PackForbiddenError``로
-    끝난다."""
-    require_live_data("load_nodes")
-    ok = skip = err = 0
-    grammar_reasons: Counter = Counter()
+    끝난다.
 
-    started = _start_incarnation(builder, _require_bound_principal(), pack_name)
+    id마다 첫 행만 쓴다. 내용이 같은 뒤 행은 세지 않고, 다른 뒤 행은 쓰지 않고 err로 센다(#1168). 저장된 노드와
+    내용이 다른 노드도 err다. 전량 적재는 저장된 노드를 바꾸지 않는다."""
+    require_live_data("load_nodes")
+    ok = skip = err = unchangeable = 0
+    grammar_reasons: Counter = Counter()
+    refused: Counter = Counter()
+    changed_types: Counter = Counter()
+    first_rows = _FirstRows()
+
+    principal = _require_bound_principal()
+    started = _start_incarnation(builder, principal, pack_name)
     check_data_dir(builder._sql, builder._graph, builder._docs, builder._vec)
+    finished = _audit_load(builder._docs, principal, pack_name, "nodes")
     for row in _iter_input(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
         space, node_type, node_id, props = transform_node(pack_name, row)
+        if repeated := first_rows.repeats(node_id, _node_content(space, node_type, node_id, props)):
+            if repeated == "other":
+                err += 1
+                log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, _safe_summary_token(str(node_id)))
+            continue
         id_map[node_id] = (space, node_type)
+        if (given := row.get("node_type", "Concept")) != node_type:
+            changed_types[str(given), node_type] += 1
 
         try:
-            res = builder.add_node(space, node_type, node_id, properties=props,
-                                     pack_id=pack_name, origin="server", **started)
+            res = _node_with_zero_degree(
+                lambda given, key=(space, node_type, node_id): builder.add_node(
+                    *key, properties=given, pack_id=pack_name, origin="server", _row_audit=False, **started), props)
             # **영수증을 본다.** `add_node`는 스토어 실패를 예외로 올리지 않고 반환
             # dict에 적는다. `load_write_failures()`가 비어 있을 때만
             # 저장된 것이다. 모르는 상태와 빠진 키도 실패다(#1023).
@@ -3130,7 +3286,12 @@ def load_nodes(
             log.warning("노드 신원 확인 실패 %s: %s", node_id, exc)
         except ValueError as ve:
             skip += 1
+            refused[_refusal(ve)] += 1
             log.debug("노드 검증 skip %s (%s/%s): %s", node_id, space, node_type, ve)
+        except NodeIdentityConflict:
+            err += 1
+            unchangeable += 1
+            log.warning("노드 %s/%s/%s reason=stored_node_differs", space, node_type, _safe_summary_token(str(node_id)))
         except Exception as exc:
             err += 1
             log.warning("노드 오류 %s: %s", node_id, exc)
@@ -3140,6 +3301,10 @@ def load_nodes(
             print(f"    …노드 {done} (ok={ok} skip={skip} err={err})", flush=True)
 
     _print_node_skip_reasons(pack_name, grammar_reasons)
+    _print_refused_nodes(pack_name, refused, unchangeable)
+    first_rows.report(pack_name, "노드")
+    _print_changed_types(pack_name, changed_types)
+    finished(stored=ok, skipped=skip, failed=err)
     return ok, skip, err
 
 
@@ -3240,31 +3405,38 @@ def _doc_node_fingerprints(
     않는다. 쓰기 게이트가 고칠 수 있는 행도 같이 빠지는 것은 의도한 한계다(게이트를
     부르지 않고는 둘을 못 가른다). 페이지 조회 자체가 실패하면(드라이버 디코딩 실패
     등) 맵 전체를 쓸 수 없으므로 `None` 을 돌려주고 호출자가 비교를 건너뛴다. 부분
-    맵은 돌려주지 않는다. properties 를 한 번에 올리지 않도록
-    `(space, node_id)` 키셋으로 나눠 읽고 행마다 지문만 남긴다. 의도한 모서리: 맵은
+    맵은 돌려주지 않는다. properties 를 한 번에 올리지 않도록 키셋으로 나눠 읽고
+    행마다 지문만 남긴다. SQLite 의 키는 `rowid` 다. 팩 색인의 항목은 그 순서이고 색인이
+    없으면 표가 그 순서라서, 어느 쪽이든 앞 묶음의 행을 다시 읽지 않는다. `(space, node_id)`
+    로 나누면 팩 색인이 있을 때 묶음마다 팩의 모든 행을 읽고 정렬한다(#975). 의도한 모서리: 맵은
     팩의 문서 행 수만큼 상주한다. 팩이 메모리를 넘기면 입력 샤드의 node_id 로
     범위를 좁히는 것이 업그레이드 경로다.
     """
     table = docs._table("doc_nodes")
     pred = _json_str_eq(docs._dialect, "properties", "pack_id", "pack")
     anchor_sql = build_anchor_sql(docs._dialect)
-    sql = f"""
-        SELECT space, node_id, node_type, properties
+    by_rowid = docs._dialect.name == "sqlite"
+    key = ("rowid",) if by_rowid else ("space", "node_id")
+    binds = [f"last_{column}" for column in key]
+    # 첫 묶음은 하한도 읽는다. SQLite의 가장 작은 rowid가 그 값이다.
+    first, following = (f"""
+        SELECT space, node_id, node_type, properties{", rowid AS row_number" if by_rowid else ""}
         FROM {table}
         WHERE {pred}
           AND NOT {anchor_sql}
-          AND (space, node_id) > (:last_space, :last_node_id)
-        ORDER BY space, node_id
+          AND ({", ".join(key)}) {after} ({", ".join(f":{bind}" for bind in binds)})
+        ORDER BY {", ".join(key)}
         LIMIT :batch
-    """
+    """ for after in (">=", ">"))
+    sql = first
     out: dict[tuple[str, str], tuple[str, bytes] | None] = {}
-    last_space = last_node_id = ""
+    last: tuple[Any, ...] = (-(2**63),) if by_rowid else ("", "")
     while True:
         try:
             rows = docs._fetch_all(sql, {
-                "pack": pack_name, "last_space": last_space,
-                "last_node_id": last_node_id, "batch": _DOC_FP_BATCH,
+                "pack": pack_name, "batch": _DOC_FP_BATCH, **dict(zip(binds, last, strict=True)),
             })
+            sql = following
         except Exception as exc:
             if getattr(docs, "shared_file", None) is not None:
                 log.warning("doc 지문 조회 실패(%s) reason=doc_fingerprint_unavailable", pack_name)
@@ -3275,7 +3447,8 @@ def _doc_node_fingerprints(
         for row in rows:
             space = docs._row_get(row, "space")
             node_id = docs._row_get(row, "node_id")
-            last_space, last_node_id = space, node_id  # 예외 경로에서도 커서가 전진한다
+            # 예외 경로에서도 커서가 전진한다
+            last = (docs._row_get(row, "row_number"),) if by_rowid else (space, node_id)
             try:
                 out[(space, node_id)] = _doc_content_fingerprint(
                     docs._row_get(row, "node_type"),
@@ -3360,6 +3533,9 @@ def _node_state(node_type, node_id, space, props, live, doc_node_spaces, doc_fps
     # 쪽에서만 빠진다(#378 관찰 유지).
     file_cmp = {k: v for k, v in cmp_props.items()
                 if k not in FILE_NODE_IGNORED_KEYS}
+    if "degree" not in file_cmp and has_unknown_degree(live[2]):
+        # #1155: 전에 적은 0은 파일이 바뀐 것이 아니다. 이것만으로 팩의 노드를 모두 다시 쓰지 않는다.
+        file_cmp["degree"] = live[2]["degree"]
     live_cmp = {k: v for k, v in live[2].items()
                 if k not in STORED_NODE_IGNORED_KEYS}
     # 싱크 완전성 표(#358 재리뷰, 리드 요청). `add_node`
@@ -3558,9 +3734,8 @@ def load_nodes_incremental(
 
     성능 요구치(판정 비용, 코드가 바뀌어도 유지되는 상한): 열거 조회
     (`_live_vec_ids`)는 실행당 정확히 1회. 단건 조회(opt-in, 열거 불가일
-    때만)는 판정 루프가 처리하는 입력 행당 최대 1회(파일에 같은 node_id가
-    중복되면 그 행 수만큼 반복 — 이 함수가 이미 갖고 있던 "행 단위, dedup
-    없음" 성질이며 #377이 새로 만드는 것이 아니다). 실제 회수 "쓰기"는
+    때만)는 판정 루프가 처리하는 입력 노드 id당 최대 1회(#1168부터 id마다
+    첫 행만 다룬다). 실제 회수 "쓰기"는
     기존 `builder.add_node` 경로(`write_gate.node_identity_conflict`가
     자신의 `get_by_id` 프로브를 이미 호출함, #377 이전부터 모든 chg 행에
     있던 비용)를 그대로 타므로 이 요구치에 포함하지 않는다.
@@ -3568,6 +3743,9 @@ def load_nodes_incremental(
     require_live_data("load_nodes_incremental")
     n_new = n_chg = n_same = skip = ingest_err = cleanup_err = 0
     grammar_reasons: Counter = Counter()
+    refused: Counter = Counter()
+    first_rows = _FirstRows()
+    changed_types: Counter = Counter()
     n_doc_recovered = 0
     vec_unrecovered = 0  # #377: 판정 시점에 벡터 존재를 확인 못 한 same-후보 입력 행 수
     bypack_ids: set[str] = set()
@@ -3575,6 +3753,18 @@ def load_nodes_incremental(
     # 행 스윕이 대조 기준으로 쓴다. same-continue **앞**에서 수집해야 same
     # 판정 노드(정확히 목표 상태)도 스윕이 놓치지 않는다.
     file_types: dict[str, str] = {}
+
+    def _drop_space(other_space: str, node_id: str) -> bool:
+        """노드가 떠난 space 의 등록부 행과 doc 행을 지운다. doc 행을 지웠으면 True 다(#1140).
+
+        등록부 행을 먼저 지운다. 실패하면 doc 행이 남아 다음 증분이 `doc_node_spaces` 로 다시 시도한다.
+        """
+        with write_unit():
+            sql.unregister_node(other_space, node_id)
+            deleted = docs.delete_node_doc(other_space, node_id)
+            if deleted:
+                record_pack_write(sql, pack_name, ingested=False, row=pack_row)
+        return deleted
 
     def _cleanup_stale_doc_spaces(
         node_id: str, space: str, already_deleted_spaces: frozenset[str] = frozenset(),
@@ -3595,10 +3785,7 @@ def load_nodes_incremental(
         stale = doc_node_spaces.get(node_id, set()) - {space} - already_deleted_spaces
         for other_space in stale:
             try:
-                with write_unit():
-                    ok_del = docs.delete_node_doc(other_space, node_id)
-                    if ok_del:
-                        record_pack_write(sql, pack_name, ingested=False, row=pack_row)
+                ok_del = _drop_space(other_space, node_id)
             except Exception as exc:
                 cleanup_err += 1
                 if shared is not None:
@@ -3638,6 +3825,8 @@ def load_nodes_incremental(
     def write_unit():
         return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
                                   docs=docs, graph=graph, vec=vec, node_indexes=True)
+
+    finished = _audit_load(docs, principal, pack_name, "nodes")
 
     # 판본 소유 id(#808 계약 10.2절). 이종 공간 정리와 구 타입 행 정리가 건너뛴다.
     version_owned = version_owned_ids(graph, pack_name)["nodes"]
@@ -3679,6 +3868,12 @@ def load_nodes_incremental(
 
     for row in _iter_input(nodes_file):  # shard-aware 논리 스트림
         space, node_type, node_id, props = transform_node(pack_name, row)
+        if repeated := first_rows.repeats(node_id, _node_content(space, node_type, node_id, props)):
+            # 뒤 행을 쓰면 적재할 때마다 첫 행과 서로를 바꾼다(#1168).
+            if repeated == "other":
+                ingest_err += 1
+                log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, _safe_summary_token(str(node_id)))
+            continue
         if is_reserved_id(node_id):
             # 판본 소유 id의 접두사는 판본 쓰기만 쓴다. DB 트리거보다 먼저 거부한다(#808 계약 10.3절).
             skip += 1
@@ -3690,6 +3885,8 @@ def load_nodes_incremental(
             continue
         id_map[node_id] = (space, node_type)
         bypack_ids.add(node_id)  # add 성공 여부와 무관하게 항상(엣지 endpoint·삭제 대조용)
+        if (given := row.get("node_type", "Concept")) != node_type:
+            changed_types[str(given), node_type] += 1
         file_types[node_id] = node_type  # same-continue 앞 — same 판정 노드도 스윕 대상에 든다
 
         live = live_nodes.get(node_id)
@@ -3809,8 +4006,8 @@ def load_nodes_incremental(
                     if not expected_current_digest:
                         raise RuntimeError(f"current node digest unavailable: {node_id}")
             res = builder.add_node(space, node_type, node_id, properties=props,
-                                     pack_id=pack_name, origin="server",
-                                     write_vector=not shared_source,
+                                     pack_id=pack_name, origin="server", _row_audit=False,
+                                     _vector_hold=VECTOR_OF_SOURCE if shared_source else "",
                                      _expected_current_digest=expected_current_digest,
                                      **({"_expected_pack_incarnation": incarnation, "_loader_write": True} if shared is not None else {}))
             # **영수증을 본다.** `add_node` 는 스토어 실패를 예외로 올리지 않고 반환
@@ -3856,10 +4053,8 @@ def load_nodes_incremental(
                     # 필요하게 만들었다.
                     if stale_typed[1] != space:
                         try:
-                            with write_unit():
-                                if docs.delete_node_doc(stale_typed[1], node_id):
-                                    already_deleted_spaces = frozenset({stale_typed[1]})
-                                    record_pack_write(sql, pack_name, ingested=False, row=pack_row)
+                            if _drop_space(stale_typed[1], node_id):
+                                already_deleted_spaces = frozenset({stale_typed[1]})
                         except Exception as exc:
                             cleanup_err += 1
                             if shared is not None:
@@ -3892,12 +4087,14 @@ def load_nodes_incremental(
                 log.warning("노드 신원 확인 실패 %s: %s", node_id, exc)
         except IdentityWriteRejectedError as ve:
             skip += 1
+            refused[_refusal(ve)] += 1
             if shared is not None:
                 log.warning("노드 신원 충돌 %s/%s/%s reason=node_identity_conflict", space, node_type, node_id)
             else:
                 log.debug("노드 검증 skip %s (%s/%s): %s", node_id, space, node_type, ve)
         except ValueError as ve:
             skip += 1
+            refused[_refusal(ve)] += 1
             if shared is not None:
                 log.debug("노드 검증 %s/%s/%s reason=validation_rejected", space, node_type, node_id)
             else:
@@ -4001,11 +4198,17 @@ def load_nodes_incremental(
                 log.warning("구 타입 행 스윕 삭제(%s) %s(%s)", pack_name, node_id, stale_type)
 
     _print_node_skip_reasons(pack_name, grammar_reasons)
+    _print_refused_nodes(pack_name, refused)
+    first_rows.report(pack_name, "노드")
+    _print_changed_types(pack_name, changed_types)
     err = ingest_err + cleanup_err
+    finished(new=n_new, changed=n_chg, same=n_same, skipped=skip, failed=err)
     return NodeIncrementalResult(
         (n_new, n_chg, n_same, skip, err, bypack_ids, vec_unrecovered),
         ingest_err=ingest_err,
         cleanup_err=cleanup_err,
+        repeated_same=first_rows.same,
+        repeated_other=len(first_rows.other),
     )
 
 
@@ -4017,7 +4220,9 @@ def _endpoint_reader(graph, id_map):
     """엣지 끝점의 `(space, node_type)`을 찾는 함수를 돌려준다. 저장소에도 입력에도 없는 노드는 None이다(#1048).
 
     저장된 공간이 먼저다. 관계는 끝점의 공간으로 정해지고, 노드 입력에는 없거나 저장이 거부된 노드가 있다.
-    `id_map`은 저장된 공간이 없을 때만 쓴다. 노드가 저장소에 있는데 어느 쪽도 공간을 주지 못하면 예외다.
+    저장된 공간이 없으면 저장된 유형의 공간이고, 유형으로도 모르면 `id_map`이다. 노드가 저장소에 있는데 어느
+    쪽도 공간을 주지 못하면 예외다. 유형의 공간과 `id_map`의 공간이 서로 달라도 예외다. 어느 쪽이 맞는지 알 수
+    없고, 틀린 쪽으로 정하면 관계가 바뀌어 마감이 옛 엣지를 지운다(#1103).
     그래서 None인 끝점은 저장소에 없는 노드뿐이고, 그 엣지는 반영 목록에서 빠져도 된다. id마다 한 번만
     읽는다. 예외로 끝나면 호출자가 연 작업 단위도 커밋되지 않는다.
     """
@@ -4031,7 +4236,11 @@ def _endpoint_reader(graph, id_map):
             rows = graph.get_nodes_by_id(node_id)
             if len(rows) == 1 and isinstance(rows[0].get("space"), str) and rows[0]["space"]:
                 return rows[0]["space"], rows[0]["node_type"]
-            if rows and (given is None or given[0] not in SPACES):
+            typed = space_for_node_type(rows[0]["node_type"]) if len(rows) == 1 else None
+            known = given is not None and given[0] in SPACES
+            if typed and (not known or given[0] == typed):
+                return typed, rows[0]["node_type"]
+            if rows and (typed or not known):
                 raise EdgeEndpointUnresolvedError(
                     f"엣지의 끝점 노드 {node_id!r}가 저장소에 있지만 공간을 알 수 없다({len(rows)}행). "
                     "이 노드를 맞는 공간으로 노드 입력에 넣거나 저장된 공간을 고친 뒤 다시 적재한다.")
@@ -4054,6 +4263,17 @@ def _can_be_stored(graph, node_id) -> bool:
     except UnicodeEncodeError:
         return False
     return "\x00" not in node_id or graph._dialect.name == "sqlite"
+
+
+def _unchanged_edges(builder, rows, pack_name, started) -> list[bool]:
+    """행마다 ``add_edge``로 보내지 않아도 되는가. 저장소가 받지 못하는 id의 행은 묻지 않는다."""
+    ask = [i for i, row in enumerate(rows)
+           if _can_be_stored(builder._graph, row[2]) and _can_be_stored(builder._graph, row[5])]
+    answer = [False] * len(rows)
+    for i, same in zip(ask, builder.unchanged_edges(
+            [rows[i][1:7] for i in ask], pack_id=pack_name, **started), strict=True):
+        answer[i] = same
+    return answer
 
 
 def load_edges(
@@ -4089,9 +4309,14 @@ def load_edges(
     `EdgeEndpointUnresolvedError`로, 조회가 실패하면 그 예외로 끝난다. `applied`가 온전하지 않으므로
     호출자는 마감을 돌리지 않는다(#1048).
 
+    저장된 것과 같은 엣지는 `add_edge`로 보내지 않고 ok 로 센다(#1078). 입력을 `EDGE_BATCH` 행씩 모아 한 번에
+    가린다. 그래서 입력을 읽다가 예외로 끝나면 그 묶음의 앞 행도 저장되지 않는다. 가려낸 행은 그때 저장되어 있던
+    것이다. 같은 묶음을 쓰는 동안 팩이 다시 만들어져도 `ok`로 남고, 쓰려던 행은 err다.
+
     `counters`는 출력 인자다(`applied`, `reasons`와 같은 관용). 교체한 행 수를
-    `counters["replaced"]`에 더한다. 교체 행은 ok 에도 센다(replaced 는 ok 의 부분집합).
-    교체가 있으면 요약 한 줄을 출력한다.
+    `counters["replaced"]`에 더한다. 교체 행은 ok 에도 센다(replaced 는 ok 의 부분집합). 보내지 않은 행 수는
+    `counters["same"]`에 더한다. 건수가 있으면 각각 요약 한 줄을 출력한다. 저장하지 않은 최상위 필드의 수는
+    `counters["unread_fields"]`에 더하고 요약에 이름마다 적는다(#1168).
 
     skip·err 사유를 (종류, 원라벨, from_space, to_space)로 집계해 **호출부와 무관하게** 요약을
     출력한다 — 사유가 log.debug 뿐이라 미적재 엣지가 카운트만 남고 원인이 증발하던 것을 막는다
@@ -4101,16 +4326,99 @@ def load_edges(
     reasons를 넘기면 집계 Counter를 그대로 돌려받는다(호출부 추가 가공용).
     """
     require_live_data("load_edges")
-    ok = skip = err = n_replaced = n_blocked = 0
+    ok = skip = err = n_replaced = n_blocked = n_same = 0
     if reasons is None:
         reasons = Counter()
     handled_keys: set[tuple[str, str, str]] = set()
 
     shared_edges = getattr(builder._graph, "shared_file", None) is not None
-    started = _start_incarnation(builder, _require_bound_principal(), pack_name)
+    principal = _require_bound_principal()
+    started = _start_incarnation(builder, principal, pack_name)
     check_data_dir(builder._sql, builder._graph, builder._docs)
+    finished = _audit_load(builder._docs, principal, pack_name, "edges")
     endpoint = _endpoint_reader(builder._graph, id_map)
+    # 관계 이름이 바뀐 라벨의 행이 전에 쓰던 키(#1114). 그런 행이 하나도 저장되지 않은 키는 끝에서 보호한다.
+    # 새 키로 가리지 않는다. 다른 라벨의 행이 같은 새 키를 먼저 차지하면 옛 엣지의 속성을 잃는다.
+    former_keys: set[tuple[str, str, str]] = set()
+    moved: set[tuple[str, str, str]] = set()
+
+    def send(rows) -> None:
+        nonlocal ok, skip, err, n_replaced, n_blocked, n_same
+        same = _unchanged_edges(builder, rows, pack_name, started)
+        sent: set[tuple[str, str, str]] = set()
+        for (raw_label, from_space, src_id, relation, to_space, tgt_id, props, src_info, tgt_info,
+                replace_own, former_key), unchanged in zip(rows, same, strict=True):
+            edge_key = (src_id, relation, tgt_id)
+            if unchanged and edge_key not in sent:
+                ok += 1
+                n_same += 1
+                moved.add(former_key)
+                continue
+            sent.add(edge_key)  # 이 엣지를 읽어 둔 값은 낡았다. 같은 키의 뒤 행도 보낸다.
+            try:
+                res = builder.add_edge(from_space, src_id, relation, to_space, tgt_id,
+                                         properties=props, pack_id=pack_name, origin="server",
+                                         replace_own=replace_own, _row_audit=False, **started,
+                                         **({"_loader_write": True} if shared_edges else {}))
+                # **영수증을 본다.** `add_edge`도 `add_node`와 같은 계약이다 — 스토어
+                # 실패를 예외로 올리지 않고 반환 dict에 적으므로, 호출자가 이것을 불러야
+                # 실제 성공 여부를 안다(`load_write_failures()`).
+                fails = load_write_failures(res, "edge")
+                if fails and _only_blocked_by_skipped_node(res, fails, (src_id, src_info), (tgt_id, tgt_info)):
+                    skip += 1
+                    n_blocked += 1
+                    reasons[("끝점 노드 건너뜀", f"{raw_label}:{relation}", from_space, to_space)] += 1
+                    log.debug("엣지 끝점 노드 건너뜀 skip %s->%s (%s)", src_id, tgt_id, raw_label)
+                elif fails:
+                    err += 1
+                    reasons[('저장 실패', f'{raw_label}→{relation}', from_space, to_space)] += 1
+                    if shared_edges:
+                        for store, _status in fails:
+                            log.warning("엣지 저장 실패 %s/%s-%s->%s/%s store=%s reason=store_write_failed",
+                                        from_space, src_id, relation, to_space, tgt_id, store)
+                    else:
+                        log.warning("엣지 저장 실패 %s->%s [%s→%s]: %s",
+                                    src_id[:8], tgt_id[:8], raw_label, relation, _failure_text(fails))
+                else:
+                    ok += 1
+                    moved.add(former_key)
+                    if isinstance(res, dict) and res.get("replaced"):
+                        n_replaced += 1
+            except IdentityUnverifiableError as exc:
+                err += 1
+                reasons[("신원 확인 실패", f"{raw_label}:{relation}", from_space, to_space)] += 1
+                if shared_edges:
+                    log.warning("엣지 신원 확인 실패 %s/%s-%s->%s/%s reason=edge_identity_unverifiable",
+                                from_space, src_id, relation, to_space, tgt_id)
+                else:
+                    log.warning("엣지 신원 확인 실패 %s->%s: %s", src_id, tgt_id, exc)
+            except ValueError as ve:
+                skip += 1
+                identity = shared_edges and isinstance(ve, IdentityWriteRejectedError)
+                legal = validate_edge(from_space, to_space, relation)
+                reasons[(_refusal(ve) if legal else "grammar 위반",
+                         f'{raw_label}→{relation}', from_space, to_space)] += 1
+                if identity:
+                    log.warning("엣지 신원 충돌 %s/%s-%s->%s/%s reason=edge_identity_conflict", from_space, src_id, relation, to_space, tgt_id)
+                else:
+                    if shared_edges:
+                        log.debug("엣지 검증 %s/%s-%s->%s/%s reason=validation_rejected",
+                                  from_space, src_id, relation, to_space, tgt_id)
+                    else:
+                        log.debug("엣지 거부 skip %s->%s [%s→%s]: %s", src_id[:8], tgt_id[:8], raw_label, relation, ve)
+            except Exception as exc:
+                err += 1
+                # err도 사유를 남긴다 — skip만 집계하면 예외 경로가 감시 밖에 남는다
+                reasons[('예외', f'{raw_label}: {type(exc).__name__}', from_space, to_space)] += 1
+                if shared_edges:
+                    log.warning("엣지 오류 %s/%s-%s->%s/%s reason=edge_write_failed", from_space, src_id, relation, to_space, tgt_id)
+                else:
+                    log.warning("엣지 오류 %s->%s: %s", src_id[:8], tgt_id[:8], exc)
+
+    rows: list[tuple] = []
+    unread: Counter = Counter()
     for row in _iter_input(edges_file):  # shard-aware 논리 스트림
+        unread.update(unread_edge_fields(row))
         raw_label = row.get("label") or row.get("relation") or ""
         src_id    = row.get("source_id") or row.get("from_id") or ""
         tgt_id    = row.get("target_id") or row.get("to_id")   or ""
@@ -4147,80 +4455,34 @@ def load_edges(
             # stale_delete_would_run=True, 2026-08-11 적대 검증).
             applied.add((src_id, relation, tgt_id))
 
-        props: dict = {}
-        props["source_label"] = raw_label   # 원본 라벨 보존
-        if row.get("properties"):
-            props.update({k: str(v) if not isinstance(v, (str, int, float, bool)) else v
-                          for k, v in row["properties"].items()})
-        # pack_id는 row properties 병합 "후" 강제 — 덤프에 내장된 원본 pack_id가
-        # 덮어쓰는 버그 방지 (2026-07-05: 한 팩의 엣지가
-        # 다른 로컬 팩의 id로 오염됐던 사례; 원본은 origin_pack_id로 보존)
-        if props.get("pack_id") and props["pack_id"] != pack_name:
-            props["origin_pack_id"] = props["pack_id"]
-        apply_pack_tag(props, pack_name)   # 폐기 별칭도 함께 정리한다(#171)
+        props = edge_properties(pack_name, row, raw_label, from_space, to_space)
 
         # 같은 호출에서 이미 처리한 최종 키는 교체 후보가 아니다(위 docstring).
         edge_key = (src_id, relation, tgt_id)
         replace_own = replace_changed and edge_key not in handled_keys
         handled_keys.add(edge_key)
+        former = FORMER_RELATION.get((raw_label.upper(), from_space, to_space))
+        former_key = (src_id, former, tgt_id) if former else None
+        if former_key:
+            former_keys.add(former_key)
 
-        try:
-            res = builder.add_edge(from_space, src_id, relation, to_space, tgt_id,
-                                     properties=props, pack_id=pack_name, origin="server",
-                                     replace_own=replace_own, **started,
-                                     **({"_loader_write": True} if shared_edges else {}))
-            # **영수증을 본다.** `add_edge`도 `add_node`와 같은 계약이다 — 스토어
-            # 실패를 예외로 올리지 않고 반환 dict에 적으므로, 호출자가 이것을 불러야
-            # 실제 성공 여부를 안다(`load_write_failures()`).
-            fails = load_write_failures(res, "edge")
-            if fails and _only_blocked_by_skipped_node(res, fails, (src_id, src_info), (tgt_id, tgt_info)):
-                skip += 1
-                n_blocked += 1
-                reasons[("끝점 노드 건너뜀", f"{raw_label}:{relation}", from_space, to_space)] += 1
-                log.debug("엣지 끝점 노드 건너뜀 skip %s->%s (%s)", src_id, tgt_id, raw_label)
-            elif fails:
-                err += 1
-                reasons[('저장 실패', f'{raw_label}→{relation}', from_space, to_space)] += 1
-                if shared_edges:
-                    for store, _status in fails:
-                        log.warning("엣지 저장 실패 %s/%s-%s->%s/%s store=%s reason=store_write_failed",
-                                    from_space, src_id, relation, to_space, tgt_id, store)
-                else:
-                    log.warning("엣지 저장 실패 %s->%s [%s→%s]: %s",
-                                src_id[:8], tgt_id[:8], raw_label, relation, _failure_text(fails))
-            else:
-                ok += 1
-                if isinstance(res, dict) and res.get("replaced"):
-                    n_replaced += 1
-        except IdentityUnverifiableError as exc:
-            err += 1
-            reasons[("신원 확인 실패", f"{raw_label}:{relation}", from_space, to_space)] += 1
-            if shared_edges:
-                log.warning("엣지 신원 확인 실패 %s/%s-%s->%s/%s reason=edge_identity_unverifiable",
-                            from_space, src_id, relation, to_space, tgt_id)
-            else:
-                log.warning("엣지 신원 확인 실패 %s->%s: %s", src_id, tgt_id, exc)
-        except ValueError as ve:
-            skip += 1
-            identity = shared_edges and isinstance(ve, IdentityWriteRejectedError)
-            reasons[("신원 충돌" if identity else "grammar 위반",
-                     f'{raw_label}→{relation}', from_space, to_space)] += 1
-            if identity:
-                log.warning("엣지 신원 충돌 %s/%s-%s->%s/%s reason=edge_identity_conflict", from_space, src_id, relation, to_space, tgt_id)
-            else:
-                if shared_edges:
-                    log.debug("엣지 검증 %s/%s-%s->%s/%s reason=validation_rejected",
-                              from_space, src_id, relation, to_space, tgt_id)
-                else:
-                    log.debug("엣지 문법위반 skip %s->%s [%s→%s]: %s", src_id[:8], tgt_id[:8], raw_label, relation, ve)
-        except Exception as exc:
-            err += 1
-            # err도 사유를 남긴다 — skip만 집계하면 예외 경로가 감시 밖에 남는다
-            reasons[('예외', f'{raw_label}: {type(exc).__name__}', from_space, to_space)] += 1
-            if shared_edges:
-                log.warning("엣지 오류 %s/%s-%s->%s/%s reason=edge_write_failed", from_space, src_id, relation, to_space, tgt_id)
-            else:
-                log.warning("엣지 오류 %s->%s: %s", src_id[:8], tgt_id[:8], exc)
+        rows.append((raw_label, from_space, src_id, relation, to_space, tgt_id, props, src_info, tgt_info, replace_own,
+                     former_key))
+        if len(rows) >= EDGE_BATCH:
+            send(rows)
+            rows = []
+    send(rows)
+    if applied is not None:
+        applied |= former_keys - moved
+
+    _print_unread_fields(pack_name, "엣지", "properties", unread)
+    if unread and counters is not None:
+        counters["unread_fields"] += unread.total()
+
+    if n_same:
+        if counters is not None:
+            counters["same"] += n_same
+        print(f"    [{pack_name}] 엣지 그대로 {n_same}건", flush=True)
 
     if n_replaced:
         if counters is not None:
@@ -4247,6 +4509,7 @@ def load_edges(
         if rest:
             print(f"    … 그 외 {len(reasons) - len(shown)}종 {rest}건", flush=True)
 
+    finished(stored=ok - n_same, replaced=n_replaced, same=n_same, skipped=skip, failed=err)
     return ok, skip, err
 
 
@@ -4263,6 +4526,8 @@ def load_chunks(
     sql,
 ) -> tuple[int, int]:
     """청크 적재. 반환: (ok, err)
+
+    id마다 첫 행만 쓴다. 글과 메타데이터가 같은 뒤 행은 세지 않고, 다른 뒤 행은 err로 센다(#1168).
 
     `sql`(등록부 스토어)은 **키워드 전용 필수 인자**다(#205). 기본값을 주는 순간
     "주어지면 인가한다" 가 되는데, 그건 #204 에서 신원 축에서 되돌린 fail-open 과
@@ -4310,6 +4575,7 @@ def load_chunks(
         raise RuntimeError("chunk loader cannot run inside a shared unit of work")
     shared, incarnation = _loader_shared_entry(
         sql, principal, pack_name, docs=docs, vec=vec, incremental=False)
+    finished = _audit_load(docs, principal, pack_name, "chunks")
 
     def write_unit():
         return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
@@ -4318,7 +4584,8 @@ def load_chunks(
     def ingested():
         record_pack_write(sql, pack_name, ingested=True, row=pack_row)
 
-    seen_ids: set[str]  = set()   # 중복 청크 ID dedup
+    first_rows = _FirstRows()
+    unread: Counter = Counter()
     b_texts: list[str]  = []
     b_ids:   list[str]  = []
     b_metas: list[dict] = []
@@ -4434,21 +4701,22 @@ def load_chunks(
 
     for row in _iter_input(chunks_file):  # shard-aware 논리 스트림
             chunk_id = row["id"]
-            # 중복 ID skip (첫 등장만 유지)
-            if chunk_id in seen_ids:
-                log.debug("청크 중복 ID skip: %s", chunk_id)
+            unread.update(unread_chunk_fields(row))
+            meta: dict = transform_chunk_meta(pack_name, row)
+            # #110: 전량 적재기는 라이브 값을 읽지 않는다. 유효한 원본 space, 없으면 evidence 를 넣고
+            # 기존 레코드 위 재적재는 라이브의 비기본 space 를 이 결과로 바꾼다.
+            # 결정기는 원본 row 를 읽고 변환 사본의 space 는 참조하지 않는다.
+            with_chunk_space(meta, resolve_chunk_space(row))
+            if repeated := first_rows.repeats(chunk_id, (row["text"], meta)):
+                if repeated == "other":
+                    err += 1
+                    log.warning("청크(%s) %s reason=duplicate_id", pack_name, _safe_summary_token(str(chunk_id)))
                 continue
-            seen_ids.add(chunk_id)
             if is_reserved_id(chunk_id):
                 # 판본 소유 id의 접두사는 판본 쓰기만 쓴다. 쓰기 전에 거부한다(#808 계약 W-07).
                 err += 1
                 log.warning("청크(%s) %s reason=reserved_id", pack_name, chunk_id)
                 continue
-            # #110: 전량 적재기는 라이브 값을 읽지 않는다. 유효한 원본 space, 없으면 evidence 를 넣고
-            # 기존 레코드 위 재적재는 라이브의 비기본 space 를 이 결과로 바꾼다.
-            # 결정기는 원본 row 를 읽고 변환 사본의 space 는 참조하지 않는다.
-            meta: dict = with_chunk_space(
-                transform_chunk_meta(pack_name, row), resolve_chunk_space(row))
             b_texts.append(row["text"])
             b_ids.append(chunk_id)
             b_metas.append(meta)
@@ -4456,6 +4724,9 @@ def load_chunks(
                 flush()
 
     flush()
+    _print_unread_fields(pack_name, "청크", "metadata", unread)
+    first_rows.report(pack_name, "청크")
+    finished(stored=ok, failed=err)
     return ok, err
 
 
@@ -4475,7 +4746,7 @@ def load_chunks_incremental(
 
     반환: (c_new, c_txt, c_meta, c_same, err, bypack_ids, vec_unrecovered)
     - c_meta: 텍스트 불변·메타 변경 행 중 `rewrite_source_metadata` 가 정상 반환한 행만 센다.
-    - err: 처리하지 못한 청크 수.
+    - err: 처리하지 못한 청크 수. 앞에 나온 id를 되풀이했고 글이나 메타데이터가 다른 행도 센다(#1168).
 
     열거 실패(#425): 시작 열거가 백엔드 오류로 실패하면 `_live_vec_ids_or_unconfirmed`
     가 "벡터 상태 미확인"으로 접는다. 적재는 끝까지 가고, 열거 결과로 존재를
@@ -4528,6 +4799,7 @@ def load_chunks_incremental(
         raise RuntimeError("chunk loader cannot run inside a shared unit of work")
     shared, incarnation = _loader_shared_entry(
         sql, principal, pack_name, docs=docs, vec=vec, incremental=True)
+    finished = _audit_load(docs, principal, pack_name, "chunks")
 
     def write_unit():
         return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
@@ -4536,7 +4808,8 @@ def load_chunks_incremental(
     def ingested():
         record_pack_write(sql, pack_name, ingested=True, row=pack_row)
 
-    seen_ids: set[str]  = set()   # 중복 청크 ID dedup
+    first_rows = _FirstRows()
+    unread: Counter = Counter()
     bypack_ids: set[str] = set()
     b_texts: list[str]  = []
     b_ids:   list[str]  = []
@@ -4674,25 +4947,24 @@ def load_chunks_incremental(
 
     for row in _iter_input(chunks_file):  # shard-aware 논리 스트림
             chunk_id = row["id"]
-            # 중복 ID skip (첫 등장만 유지)
-            if chunk_id in seen_ids:
-                log.debug("청크 중복 ID skip: %s", chunk_id)
+            unread.update(unread_chunk_fields(row))
+            meta: dict = transform_chunk_meta(pack_name, row)
+            live = live_chunks.get(chunk_id)
+            # #110: 라이브 조회 직후, 분기 선택 앞에서 space 를 한 번 결정한다. 비교와
+            # 모든 쓰기 큐가 같은 meta 를 쓴다(원본 유효값 > 라이브 유효값 > evidence).
+            # 결정기는 원본 row 를 읽고 변환 사본의 space 는 참조하지 않는다.
+            with_chunk_space(meta, resolve_chunk_space(row, live[1] if live is not None else None))
+            if repeated := first_rows.repeats(chunk_id, (row["text"], meta)):
+                if repeated == "other":
+                    err += 1
+                    log.warning("청크(%s) %s reason=duplicate_id", pack_name, _safe_summary_token(str(chunk_id)))
                 continue
-            seen_ids.add(chunk_id)
             if is_reserved_id(chunk_id):
                 # 판본 소유 id의 접두사는 판본 쓰기만 쓴다(#808 계약 10.3절).
                 reserved_skips += 1
                 log.warning("청크(%s) %s reason=reserved_id", pack_name, chunk_id)
                 continue
             bypack_ids.add(chunk_id)  # 중복 제외 후
-
-            live = live_chunks.get(chunk_id)
-            # #110: 라이브 조회 직후, 분기 선택 앞에서 space 를 한 번 결정한다. 비교와
-            # 모든 쓰기 큐가 같은 meta 를 쓴다(원본 유효값 > 라이브 유효값 > evidence).
-            # 결정기는 원본 row 를 읽고 변환 사본의 space 는 참조하지 않는다.
-            meta = with_chunk_space(
-                transform_chunk_meta(pack_name, row),
-                resolve_chunk_space(row, live[1] if live is not None else None))
 
             change = _chunk_text_change(live, row["text"])
             if change is not None:
@@ -4781,6 +5053,8 @@ def load_chunks_incremental(
                 flush()
 
     flush()
+    _print_unread_fields(pack_name, "청크", "metadata", unread)
+    first_rows.report(pack_name, "청크")
     if reserved_skips:
         print(f"    청크(증분) reason=reserved_id 건너뜀 {reserved_skips}", flush=True)
     if vec_unrecovered:
@@ -4805,6 +5079,7 @@ def load_chunks_incremental(
             log.warning(
                 "벡터 유실 회수 미확인(%s): %d건 — 단건 조회 오류로 확인하지 못했다",
                 pack_name, vec_unrecovered)
+    finished(new=c_new, changed=c_txt, metadata=c_meta, same=c_same, skipped=reserved_skips, failed=err)
     return c_new, c_txt, c_meta, c_same, err, bypack_ids, vec_unrecovered
 
 
@@ -4904,10 +5179,16 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
         live = live_pack_state(pack_name, graph, docs, vec)
         doc_fps = _doc_node_fingerprints(docs, pack_name) if item.nodes_file is not None else None
         vec_set = live["vec_ids"] if live["vec_ids_confirmed"] else None
+    changed: dict[str, str] = {}  # 청크가 칸을 가진 노드의 새 글. 그 청크를 지우면 칸에 쓴다(#1165).
+
+    written: set = set()
 
     def node_text(row) -> str:
         """이 행을 적재할 때 임베딩할 글. 임베딩하지 않으면 빈 글이다."""
         space, node_type, node_id, props = transform_node(pack_name, row)
+        if node_id in written:
+            return ""  # 적재기는 id마다 첫 행만 쓴다(#1168).
+        written.add(node_id)
         stored = live["nodes"].get(node_id)
         if item.incremental:
             if stored is not None:
@@ -4917,14 +5198,19 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
                 if (state.same and not state.doc_missing and not state.doc_stale
                         and not _vector_lost(vec_set, node_id)):
                     return ""
-            if _same_pack_source(docs, node_id, pack_name):
-                return ""  # 원문이 같은 id의 벡터를 갖는다(#529). 전량 적재는 이 구분 없이 쓴다.
-        return planned_node(
+        of_chunk = node_id in live["chunks"]
+        text = _node_with_zero_degree(lambda given: planned_node(
             graph, principal, pack_name,
-            {"space": space, "node_type": node_type, "node_id": node_id, "properties": props},
-            origin="server", replaces=stored is not None)[0]
+            {"space": space, "node_type": node_type, "node_id": node_id, "properties": given},
+            origin="server", replaces=stored is not None, docs=None if of_chunk else docs)[0], props)
+        if of_chunk:
+            changed[node_id] = text
+            return ""
+        return text
 
+    file_nodes: set[str] = set()
     for row in iter_jsonl(item.nodes_file) if item.nodes_file is not None else ():
+        file_nodes.add(row.get("id"))
         try:
             text = node_text(row)
         except Exception:  # noqa: BLE001 -- 적재기가 건너뛰거나 오류로 셀 행이다.
@@ -4946,6 +5232,72 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
             texts = []
     if texts:
         yield texts
+    if item.chunks_file is None:
+        return
+    # 마감이 파일에서 빠진 청크를 지우고 그 id의 노드가 남으면 칸을 노드의 글로 다시 쓴다(#1165).
+    dropped = [node_id for node_id in sorted(live["chunks"].keys() - seen) if node_id in changed or (
+        node_id in live["nodes"] and (
+            node_id in file_nodes or _is_anchor_node(node_id, live["nodes"][node_id][2])))]
+    for batch in _batched(dropped, CHUNK_BATCH):
+        yield [changed.get(node_id) or _stored_node_text(node_id, live["nodes"][node_id][0], live["nodes"][node_id][2])
+               for node_id in batch]
+
+
+def _stored_node_text(node_id: str, node_type: str, props: Mapping) -> str:
+    """그래프에 저장된 노드로 임베딩할 글. 그래프가 더한 ``id``와 ``space``는 노드의 글이 아니다."""
+    return _node_text({"node_id": node_id, "node_type": node_type,
+                       "properties": {key: value for key, value in props.items() if key not in ("id", "space")}})
+
+
+def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written) -> tuple[int, int]:
+    """지운 청크의 칸을 남은 노드의 글로 다시 쓴다(#1165). 반환은 쓴 수와 쓰지 못한 수다.
+
+    칸은 이미 비어 있다. 쓰지 못한 칸은 빈 채로 남는다. 다음 증분 적재가 입력에 있는 노드의 빈 칸을 채운다.
+    """
+    nodes: dict[str, tuple[str, dict]] = {}
+    done = failed = 0
+
+    def fail(count: int, reason: str, error: str = "-") -> None:
+        nonlocal failed
+        failed += count
+        log.warning("지운 청크의 칸을 노드의 글로 쓰지 못함(%s) %d건 reason=%s error=%s",
+                    pack_name, count, reason, error)
+
+    def write_slots(batch: list[tuple[str, tuple[str, dict]]]) -> None:
+        nonlocal done
+        texts = [text for _node_id, (text, _meta) in batch]
+        with embeddings.embedded_first(vec, texts), write_unit():
+            vec.upsert_texts(texts=texts, metadatas=[meta for _node_id, (_text, meta) in batch],
+                             ids=[node_id for node_id, _slot in batch])
+            written()
+        done += len(batch)
+
+    for ids_batch in _batched(sorted(ids)):
+        names, params = _in_names("nid", ids_batch)
+        try:
+            rows = graph._fetch_all(
+                f"SELECT node_type, node_id, space_id, properties FROM {graph._table('graph_nodes')} "
+                f"WHERE node_id IN ({names})", params)
+        except Exception as exc:  # noqa: BLE001 -- 청크는 이미 지웠다. 실패로 세고 마감을 끝낸다.
+            fail(len(ids_batch), "node_read_failed", type(exc).__name__)
+            continue
+        for node_type, node_id, space, raw in rows:
+            props = _readable_props(raw)
+            if props is None:
+                fail(1, "props_unreadable")
+            elif props.get("pack_id") == pack_name:
+                nodes[node_id] = (_stored_node_text(node_id, node_type, props),
+                                  node_vector_metadata(props.get("space") or space, node_id, pack_name))
+    for batch in _batched(list(nodes.items()), CHUNK_BATCH):
+        try:
+            write_slots(batch)
+        except Exception:  # noqa: BLE001 -- 한 글의 실패가 같은 묶음의 칸을 비우지 않게 하나씩 다시 쓴다.
+            for item in batch:
+                try:
+                    write_slots([item])
+                except Exception as exc:  # noqa: BLE001
+                    fail(1, "node_vector_write_failed", type(exc).__name__)
+    return done, failed
 
 
 def _current_graph_rows(graph, ids) -> dict[str, list[tuple[str, object]]]:
@@ -5316,7 +5668,8 @@ def incremental_finalize(
     현재 상태 재판정(#724, #725, #728): 안전핀 다음, 첫 데이터 삭제 전에 후보 id 의 현재 그래프
     행을 한 번 읽는다. 스냅샷 뒤 앵커가 되거나 타입이나 소유가 바뀐 노드, 속성을 해석하지 못하는
     노드, 단일 모드 그래프 가드가 거부할 노드는 `reason=` 경고를 남기고 doc 축, 벡터, 그래프
-    삭제에서 모두 뺀다. 재판정 시점에 남는 id 의 슬롯은 두 벡터 삭제가 남긴다.
+    삭제에서 모두 뺀다. 재판정 시점에 남는 id 의 슬롯은 벡터 고아 정리가 남긴다. 청크를 지우고 노드가
+    남는 id 의 슬롯은 지운 뒤 노드의 글로 다시 쓴다(#1165).
     입력 노드 id 인데 현재 그래프 행이 없는 청크 후보는 `reason=input_node_missing` 경고를 남기고
     원본과 슬롯을 모두 남긴다. 입력 청크 id 인데 현재 원본 행이 없는 노드 후보는
     `reason=input_chunk_missing` 으로 보호한다. 청크 후보의 현재 원본 행은 해석기와 SQL 소유
@@ -5442,13 +5795,16 @@ def incremental_finalize(
                 "--force-delete 로 강행하십시오."
             )
 
+    # 안전핀이 멈춘 호출은 아무것도 지우지 않으므로 시작한 줄도 남기지 않는다.
+    finished = _audit_load(docs, principal, pack_name, "finalize")
+
     # ── 현재 상태 재판정: 첫 데이터 삭제 전에 지우지 않을 id 를 정한다(#724, #725, #728) ──
     # 후보는 스냅샷(`live`)으로 정했다. 스냅샷 뒤 앵커가 되거나 타입이나 소유가 바뀐 노드,
     # 단일 모드 그래프 가드가 거부할 노드를 여기서 거른다. 예전에는 거부가 그래프 노드 삭제
     # 단계에서야 드러나 그 노드의 doc 행과 벡터가 이미 지워진 뒤였다(#725). 보호 id 는 doc 축,
-    # 두 벡터 삭제, 그래프 노드 삭제에서 모두 빠진다. `remaining` 은 재판정 시점에 남는 id 다
+    # 벡터 고아 정리, 그래프 노드 삭제에서 모두 빠진다. `remaining` 은 재판정 시점에 남는 id 다
     # (현재 그래프 행 가운데 노드 삭제 대상이 아닌 id). 슬롯은 남는 소유 행을 따라 남으므로
-    # (6-2절 공유 id) 두 벡터 삭제 목록이 함께 뺀다(#724). 노드 삭제 대상의 doc 삭제만 실패하면
+    # (6-2절 공유 id) 벡터 고아 정리가 뺀다(#724). 청크를 지우는 id 의 슬롯은 지우고 다시 쓴다(#1165). 노드 삭제 대상의 doc 삭제만 실패하면
     # 그 그래프 행은 남지만 `remaining` 에 들지 않는다. 그 id 가 입력 청크 id 가 아니고 재판정이
     # 남긴 원본 행도 없으면 고아 정리가 슬롯을 지운다. 입력 청크 id 이면 고아 후보가 아니고, 재판정이
     # 남긴 원본 행이 있으면 `remaining` 에 들므로(#762) 슬롯이 남는다(6-1절).
@@ -5480,10 +5836,8 @@ def incremental_finalize(
     doc_del_candidates = doc_del_candidates - set(protected)
     chunk_del_candidates = chunk_del_candidates - version_held
     remaining = (set(current) - node_del_candidates) | version_now
-    # 보류: 입력 노드 id 인데 현재 그래프 행이 없는 청크 후보. 그 슬롯은 입력 노드 id 라서 두 벡터
-    # 삭제에서 빠진다. 원본까지 지우면 슬롯이 소유 행 없이 남으므로 원본도 남긴다. 같은 입력의
-    # 다음 실행은 노드 적재가 그래프 행을 다시 쓴 뒤 원본만 지운다. 슬롯은 그 노드가 다시 쓸 자리라서
-    # 함께 지우지 않는다.
+    # 보류: 입력 노드 id 인데 현재 그래프 행이 없는 청크 후보. 원본도 슬롯도 남긴다. 같은 입력의
+    # 다음 실행은 노드 적재가 그래프 행을 다시 쓴 뒤 둘을 지우고 슬롯을 노드의 글로 다시 쓴다.
     held = {i for i in chunk_del_candidates if i in bypack_node_ids and i not in current}
     for source_id in sorted(held):
         log.warning("마감 보류(%s) chunk/%s reason=input_node_missing", pack_name, source_id)
@@ -5605,12 +5959,10 @@ def incremental_finalize(
                     if orphan:
                         count_orphans(deleted)
 
-        # 청크 벡터 삭제: 입력 노드 id 와 재판정 시점에 남는 id(`remaining`)의 슬롯은
-        # 그 노드가 소유하므로 남긴다(#724). 입력 노드 id 가 아니고 그래프 행도 없는 id 는 원본과
-        # 슬롯을 함께 지운다. 입력 노드 id 인데 그래프 행이 없는 id(`held`)는 원본도 남긴다.
-        vec_del_ids = [
-            i for i in chunk_del_candidates if i not in bypack_node_ids and i not in remaining
-        ]
+        # 청크 벡터 삭제: 원본을 지울 청크의 슬롯에는 그 청크의 글이 들어 있다. 노드가 남는 id 도
+        # 지우고, 원본을 지운 뒤 노드의 글로 다시 쓴다(#1165). 원본을 남기는 id(`held`, `source_hold`)의
+        # 슬롯은 그대로 둔다. 다른 팩의 슬롯은 `delete` 가 건너뛴다. 공유 슬롯 회수가 다루는 id 는 뺀다.
+        vec_del_ids = sorted(chunk_del_candidates - held - set(source_hold) - shared_vectors)
         delete_vectors(sorted(shared_vectors), orphan=True, owned_only=True)
         if shared is not None:
             delete_vectors(vec_orphans, orphan=True)
@@ -5679,6 +6031,7 @@ def incremental_finalize(
         i for i in chunk_targets if not (keep_owners or i in vec_failed)
     ]
     chunk_vec_deferred = len(chunk_targets) - len(chunk_del_list)
+    chunk_deleted: set[str] = set()
     for batch in _batched(chunk_del_list):
         try:
             # 삭제 경계의 예외는 경고로 남기고 계속한다.
@@ -5689,6 +6042,7 @@ def incremental_finalize(
                 deleted_sources = delete_sources(batch)
                 removed(deleted_sources)
             chunk_del += deleted_sources
+            chunk_deleted.update(batch)
         except Exception as exc:
             if shared is None:
                 delete_failed += len(batch)
@@ -5700,9 +6054,15 @@ def incremental_finalize(
                         deleted_sources = delete_sources([sid])
                         removed(deleted_sources)
                     chunk_del += deleted_sources
+                    chunk_deleted.add(sid)
                 except Exception:
                     delete_failed += 1
                     log.warning("청크 삭제 오류(%s) %s reason=source_delete_failed", pack_name, sid)
+    slot_rewritten = 0
+    if vec_mode == "ready" and (slots := (chunk_deleted & set(current)) - deleted_nodes):
+        slot_rewritten, slot_failed = _rewrite_node_slots(
+            graph, vec, pack_name, slots, write_unit, lambda: removed(None))
+        delete_failed += slot_failed
     if node_vec_deferred or chunk_vec_deferred:
         log.warning(
             "벡터 삭제 미확인 보류(%s): 그래프 노드 %d건, 청크 원본 %d건. 벡터를 먼저 "
@@ -5782,7 +6142,8 @@ def incremental_finalize(
     print(
         f"  [{pack_name}] 증분 삭제: 노드 {node_del} / 청크 {chunk_del} / 엣지 {edge_del} / "
         f"벡터고아 {'미확인' if vec_orphan_del is None else vec_orphan_del} / doc고아 {doc_orphan_del} / "
-        f"실패 {delete_failed} / 보류 {'미확인' if delete_deferred is None else delete_deferred}",
+        f"실패 {delete_failed} / 보류 {'미확인' if delete_deferred is None else delete_deferred}"
+        + (f" / 노드 글로 다시 쓴 칸 {slot_rewritten}" if slot_rewritten else ""),
         flush=True,
     )
     result = {
@@ -5794,6 +6155,7 @@ def incremental_finalize(
         "delete_failed": delete_failed,
         "delete_deferred": delete_deferred,
     }
+    finished = partial(finished, **result)
     try:
         version_owned, absent_targets, absent_versions = _finalize_version_report(
             graph, pack_name, owned_live, version_now, bypack_node_ids, version_input)
@@ -5803,6 +6165,7 @@ def incremental_finalize(
         log.warning("마감 판본 보고 미확인(%s) reason=version_report_failed error=%s",
                     pack_name, type(exc).__name__)
         # 키를 빼면 "판본 없음"으로 읽힌다.
+        finished()
         return {**result, "version_owned": None, "version_targets_absent": None, "versions_absent": None}
     if any(version_owned.values()):
         print(
@@ -5818,4 +6181,5 @@ def incremental_finalize(
         # 판본 소유 행이 없는 팩은 이 세 키를 받지 않는다.
         result.update(version_owned=version_owned, version_targets_absent=absent_targets,
                       versions_absent=absent_versions)
+    finished()
     return result

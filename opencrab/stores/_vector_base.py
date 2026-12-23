@@ -72,7 +72,7 @@ CONTRACT — an owned slot may only be rewritten by its owner [#197]:
 
     This layer does not fold that string to unowned on its own. Not because it
     could not tell the two apart -- the stored ``metadata``'s ``pack_id`` being
-    SQL NULL separates a legacy row from a pack genuinely named ``None``, and
+    JSON null separates a legacy row from a pack genuinely named ``None``, and
     the repair in ``docs/vector-backends.md`` uses exactly that. It is because
     reading that second column on every write would put a one-off legacy shape
     into the permanent contract, and because rewriting stored rows is a data
@@ -157,6 +157,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from opencrab.common.pack_tags import LEGACY_PACK_ALIAS_KEY, strip_retired_keys
+from opencrab.common.provenance import KEY as PROVENANCE_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -168,13 +169,14 @@ def sanitize_metadata(meta: dict[str, Any]) -> dict[str, Any]:
     through (localcrab#82's vector-store sibling of the doc-store finding --
     see ``opencrab.stores._json.dump_props`` for the SQL-JSON-column choke
     point used by the doc/graph/PG-vector stores). ``None`` becomes ``""`` and
-    a nested value becomes its ``str()``.
+    a nested value becomes its ``str()``. The ``provenance`` object stays an object (#1092), so a
+    search hit has the same value as the stored source row.
     """
     clean: dict[str, Any] = {}
     for k, v in meta.items():
         if isinstance(v, float) and not math.isfinite(v):
             raise ValueError(f"metadata[{k!r}] must be a finite number, got {v!r}")
-        if isinstance(v, (str, int, float, bool)):
+        if isinstance(v, (str, int, float, bool)) or (k == PROVENANCE_KEY and isinstance(v, dict)):
             clean[k] = v
         elif v is None:
             clean[k] = ""
@@ -288,9 +290,8 @@ def reject_foreign_slot_writes(
     owner. Spelled out per id:
 
     - no existing row                      -> pass (a brand-new slot)
-    - existing row is UNOWNED (``""``)     -> pass (backfill and migration
-      take over these on purpose; ``scripts/migrate_pack_ownership.py``'s
-      ``_backfill_vector`` writes ONLY rows whose ``pack_id`` is falsy)
+    - existing row is UNOWNED (``""``)     -> pass (in the five-file layout,
+      a load of the same content takes over these on purpose)
     - existing owner == incoming pack      -> pass (a pack re-ingesting itself)
     - existing owner != incoming pack      -> RAISE, the incoming pack being
       unowned included
