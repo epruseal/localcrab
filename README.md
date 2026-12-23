@@ -174,7 +174,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab user add\|list\|disable\|enable` | 사용자 관리 (`add --local`은 stdio/CLI 로컬 주체로 묶음) |
 | `opencrab token issue\|list\|revoke` | 사용자별 토큰 관리 (`issue --name`으로 라벨, 평문은 발급 시 1회만 출력) |
 | `opencrab status` | 모든 스토어 연결 상태 확인 |
-| `opencrab ingest <path>` | 파일을 벡터와 문서 스토어에 인제스트 (`--recursive`, `--extension`(기본 `.txt,.md,.py`), `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3 |
+| `opencrab ingest <path>` | 파일을 벡터와 문서 스토어에 인제스트 (`--recursive`, `--extension`(기본 `.txt,.md,.py`), `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3. `--pack-id`나 경로로 정한 팩이 도중에 지워지고 다시 만들어지면 남은 파일은 실패다(단일 SQLite, `extract`도 같다) |
 | `opencrab extract <path>` | LLM으로 노드와 엣지를 추출해 그래프에 적재 (`--recursive`, `--extension`(기본 `.md,.txt,.py`), `--model`, `--dry-run`, `--api-key`, `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3 |
 | `opencrab query "<질문>"` | 하이브리드 검색 (`--spaces`, `--limit`, `--offset`, `--pack-id`, `--pack-family`(같은 계열 팩 묶음, #585), `--auto-pack`, `--show-pack`/`--hide-pack`, `--include-unpackaged`(무시됨, #147), `--json-output`, `--json-envelope`, 시점 좌표 `--valid-at`, `--known-at`과 다음 창 재현 `--known-seq`, `--epoch`, `--valid-window`(#810, #868)) |
 | `opencrab manifest` | MetaOntology 전체 문법 출력 (`--json-output`) |
