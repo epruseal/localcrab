@@ -2427,6 +2427,33 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
         raise SystemExit(3)
 
 
+@packs.command("incoming-edge-index")
+@click.option("--drop", is_flag=True, help="색인을 지운다. 없으면 만든다.")
+@click.option("--apply", "apply_changes", is_flag=True, help="실행한다. 없으면 지금 상태만 낸다.")
+def packs_incoming_edge_index(drop: bool, apply_changes: bool) -> None:
+    """들어오는 엣지 색인을 만들거나 지운다(#1033). 기본은 읽기 전용이다. 로컬 SQLite 저장소만 받는다.
+
+    만드는 동안 다른 쓰기는 기다린다. 이미 그 상태면 아무것도 바꾸지 않고 0으로 끝난다. 절차는
+    docs/migrations.md의 "들어오는 엣지 색인" 절에 있다.
+    """
+    from opencrab.config import get_settings
+    from opencrab.observability.db_errors import log_safe_text
+    from opencrab.pack import incoming_edge_index
+    from opencrab.versions.admin import AdminError
+
+    cfg = get_settings()
+    try:
+        result = incoming_edge_index.change(cfg, present=not drop) if apply_changes else (
+            incoming_edge_index.status(cfg))
+    except AdminError as exc:
+        click.echo(json.dumps(exc.payload(), ensure_ascii=False))
+        raise SystemExit(exc.rc) from exc
+    except Exception as exc:  # noqa: BLE001 -- 트랜잭션은 되돌려졌다. 원인을 내고 실패로 끝난다.
+        click.echo(json.dumps({"error": log_safe_text(exc)}, ensure_ascii=False))
+        raise SystemExit(1) from exc
+    click.echo(json.dumps({"mode": "apply" if apply_changes else "plan", **result}, ensure_ascii=False))
+
+
 @packs.command("audit")
 @click.argument("pack_id", required=False)
 @click.option("--all", "whole", is_flag=True, help="모든 팩과 소유 팩이 없는 행을 진단한다.")

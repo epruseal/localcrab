@@ -1014,14 +1014,17 @@ def test_it16_it19_old_code_after_install_and_after_restore(world, tmp_path, old
         assert conn.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE 'doc_source_changes%'").fetchone()[0]
         conn.executescript(remove)
     assert world.scalar("SELECT count(*) FROM sqlite_master WHERE name LIKE 'doc_source_changes%'") == 0
-    # #822: 백업에 든 엣지 팩 색인도 옛 코드를 막는다. 문서의 되돌리기 문장을 실행하면 쓴다.
-    indexed = _old(old_tree, world, tmp_path, "load", pack, "old-with-index")
-    assert not _old_ok(indexed), (indexed.stdout, indexed.stderr)
-    assert "single SQLite graph schema is unavailable" in indexed.stdout + indexed.stderr
-    drop = "DROP INDEX IF EXISTS idx_edges_pack;"
-    assert drop in guide.splitlines()
-    with contextlib.closing(sqlite3.connect(world.db)) as conn:
-        conn.execute(drop)
+    # #822, #1033: 백업에 든 선택 색인도 하나씩 옛 코드를 막는다. 문서의 되돌리기 문장을 실행하면 쓴다.
+    for name in ("idx_edges_pack", "idx_edges_in"):
+        indexed = _old(old_tree, world, tmp_path, "load", pack, "old-with-index")
+        assert not _old_ok(indexed), (name, indexed.stdout, indexed.stderr)
+        assert "single SQLite graph schema is unavailable" in indexed.stdout + indexed.stderr
+        drop = f"DROP INDEX IF EXISTS {name};"
+        assert drop in guide.splitlines()
+        with contextlib.closing(sqlite3.connect(world.db)) as conn:
+            assert conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (name,)).fetchone()
+            conn.execute(drop)
     accepted = _old(old_tree, world, tmp_path, "load", pack, "old-after-restore")
     assert _old_ok(accepted), (accepted.stdout, accepted.stderr)
     assert world.scalar("SELECT count(*) FROM graph_nodes WHERE node_id = 'old-after-restore'") == 1

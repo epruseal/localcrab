@@ -120,23 +120,19 @@ def install(conn: sqlite3.Connection, certified: tuple[str, ...] = ()) -> None:
 
     ``certified``는 rowid 보호의 인증(#918)을 둘 수 있는 FTS 색인이다. 이 DDL은 ``schema_version``만
     바꾸고 색인을 건드리지 않는다. 그래서 바로 앞에서 유효했던 인증을 새 값으로 이어 적는다. 유효하지
-    않은 인증은 그대로 두며 다음 보호 쓰기가 색인을 읽어 다시 만든다.
+    않은 인증은 지우며 다음 보호 쓰기가 색인을 읽어 다시 만든다(``kept_over_ddl``).
     """
     conn.execute("SAVEPOINT source_change_log")
     try:
-        held = [_rowid_guard.load(conn, fts) for fts in certified if conn.execute(
-            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?", (f"{fts}_data",)).fetchone()]
-        for name in TRIGGERS:
-            conn.execute(f"DROP TRIGGER IF EXISTS main.{name}")
-        conn.execute(f"DROP TABLE IF EXISTS main.{TABLE}")
-        conn.execute(TABLE_DDL)
-        for sql in TRIGGERS.values():
-            conn.execute(sql)
-        conn.execute(f"INSERT INTO main.{TABLE}(tag) VALUES (random())")
-        conn.execute(f"REPLACE INTO main.{FTS}_data(id, block) VALUES (?, x'')", (_MARK_ID,))
-        for certificate in held:
-            if certificate is not None:
-                _rowid_guard.save(conn, certificate)
+        with _rowid_guard.kept_over_ddl(conn, certified):
+            for name in TRIGGERS:
+                conn.execute(f"DROP TRIGGER IF EXISTS main.{name}")
+            conn.execute(f"DROP TABLE IF EXISTS main.{TABLE}")
+            conn.execute(TABLE_DDL)
+            for sql in TRIGGERS.values():
+                conn.execute(sql)
+            conn.execute(f"INSERT INTO main.{TABLE}(tag) VALUES (random())")
+            conn.execute(f"REPLACE INTO main.{FTS}_data(id, block) VALUES (?, x'')", (_MARK_ID,))
     except BaseException:
         # SQLite가 트랜잭션 전체를 이미 되돌렸으면 저장점도 없다.
         if conn.in_transaction:

@@ -50,8 +50,9 @@ NEIGHBOUR TRAVERSAL (find_neighbors, #937):
     trips follows the rejected candidates, not the size of the frontier.
 
     A hub costs one key read of all its edges. The outgoing side reads the
-    primary key index only. The incoming side also reads the table rows,
-    because ``idx_edges_to`` holds ``to_id`` alone.
+    primary key index only. The incoming side reads ``EDGE_IN_INDEX`` only.
+    A store without that optional index also reads one table row per edge,
+    because ``idx_edges_to`` holds ``to_id`` alone (#1033).
 
 PACK_ID TYPE UNIFICATION (Stage 6b Deliverable 2, user-approved: unify to
     str): ``list_packs()`` projects pack_id via a raw JSON-field extraction.
@@ -280,6 +281,18 @@ GRAPH_STORE_SCHEMA = SchemaSpec(
 # fingerprint hashes that spec, and a new entry would invalidate existing
 # migration plans.
 EDGE_PACK_INDEX = IndexSpec("idx_edges_pack", "graph_edges", json_key=("properties", "pack_id"))
+
+# issue #1033: covering index for the incoming edge keys that ``_edge_groups``
+# reads. It is optional and stays out of ``GRAPH_STORE_SCHEMA`` for the same
+# reasons as ``EDGE_PACK_INDEX``.
+#
+# ``LocalGraphStore`` builds it with the empty tables of a new database. An
+# existing database gets it only from ``opencrab packs incoming-edge-index
+# --apply``: the build holds the write lock and changes ``schema_version``, so
+# the operator chooses the time. ``PGGraphStore`` accepts it but does not build it.
+#
+# ``idx_edges_to`` stays, because older code refuses graph writes without it.
+EDGE_IN_INDEX = IndexSpec("idx_edges_in", "graph_edges", expr="to_id, relation, from_id")
 
 
 _GRAPH_SQL_CONTROLS = frozenset({

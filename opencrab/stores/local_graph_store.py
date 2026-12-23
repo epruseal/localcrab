@@ -34,6 +34,7 @@ from opencrab.locking import StoreBootstrapLockTimeoutError
 from opencrab.stores._json import parse_props  # noqa: F401 — re-exported for tests/callers
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.stores._sql_graph_base import (
+    EDGE_IN_INDEX,
     EDGE_PACK_INDEX,
     GRAPH_STORE_SCHEMA,
     GraphTx,
@@ -52,9 +53,12 @@ def _sort_file_dir_writable() -> bool:
     return any(path and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK) for path in candidates)
 
 
-# #822: SQLite가 ``sqlite_master``에 두는 엣지 팩 색인의 원문. JSON 경로는 대소문자와 공백을
-# 구분하므로 다듬지 않고 그대로 비교한다.
-_EDGE_PACK_INDEX_SQL = SQLITE.render_index(EDGE_PACK_INDEX).replace("IF NOT EXISTS ", "")
+# 있어도 되고 없어도 되는 색인(#822, #1033)과 SQLite가 ``sqlite_master``에 두는 그 원문. JSON 경로는
+# 대소문자와 공백을 구분하므로 다듬지 않고 그대로 비교한다.
+_OPTIONAL_INDEX_SQL = {
+    index.name: SQLITE.render_index(index).replace("IF NOT EXISTS ", "")
+    for index in (EDGE_PACK_INDEX, EDGE_IN_INDEX)
+}
 
 
 class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
@@ -334,7 +338,7 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
                 state = self._classify_schema(conn)
                 if state == "fresh":
                     with self._tx(immediate=True) as tx_conn:
-                        for ddl in SQLITE.render_ddl(GRAPH_STORE_SCHEMA):
+                        for ddl in (*SQLITE.render_ddl(GRAPH_STORE_SCHEMA), SQLITE.render_index(EDGE_IN_INDEX)):
                             tx_conn.execute(ddl)
                     state = self._classify_schema(conn)
                 self._schema_state = "target" if state == "target" else ("legacy_migration_required" if state == "legacy" else "partial_or_unknown")
@@ -404,6 +408,47 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
             conn.execute("RELEASE SAVEPOINT edge_pack_index")
             return
         conn.execute("RELEASE SAVEPOINT edge_pack_index")
+
+    @staticmethod
+    def _edges_have_statistics(conn: sqlite3.Connection) -> bool:
+        """``graph_edges``에 ``ANALYZE``의 통계가 있는가."""
+        return conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='sqlite_stat1'"
+        ).fetchone() is not None and conn.execute(
+            "SELECT 1 FROM main.sqlite_stat1 WHERE tbl='graph_edges'"
+        ).fetchone() is not None
+
+    def set_incoming_edge_index(self, present: bool) -> bool:
+        """들어오는 엣지 색인을 만들거나 지운다(#1033). 바꾼 것이 있으면 참이다.
+
+        ``write.lock``과 트랜잭션 하나에서 한다. 끊기면 앞 상태로 돌아간다. 팩 하나의 쓰기가 아니므로 단일
+        SQLite에서는 ``_tx()`` 대신 작업 단위를 직접 연다. 이 DDL은 FTS 색인을 건드리지 않으므로 유효했던
+        rowid 보호의 인증(#918)을 이어 적는다.
+        """
+        from opencrab.stores import _fts_rowid_guard as rowid_guard
+        from opencrab.stores._node_bm25_sqlite import FTS as NODE_FTS
+        from opencrab.stores._source_fts_sqlite import FTS as SOURCE_FTS
+
+        transaction = self._tx(immediate=True) if self._shared is None else self._shared.unit_of_work()
+        with self._bootstrap_lock(), transaction as conn:
+            if self._classify_schema(conn) != "target":
+                raise GraphSchemaMigrationRequired("graph schema is not current")
+            found = conn.execute(
+                "SELECT 1 FROM main.sqlite_master WHERE type='index' AND name=?", (EDGE_IN_INDEX.name,)
+            ).fetchone() is not None
+            if found == present:
+                return False
+            if present and not _sort_file_dir_writable():
+                raise RuntimeError("no writable temporary directory for the index sort")
+            with rowid_guard.kept_over_ddl(conn, (SOURCE_FTS, NODE_FTS)):
+                conn.execute(
+                    SQLITE.render_index(EDGE_IN_INDEX) if present else f"DROP INDEX main.{EDGE_IN_INDEX.name}"
+                )
+                if present and self._edges_have_statistics(conn):
+                    # 다른 색인에만 통계가 있으면 SQLite가 새 색인을 고르지 않을 수 있다. 병합 도구는 원본의
+                    # 통계를 옮긴다. 다른 색인의 통계는 그대로 두어 다른 질의의 계획을 바꾸지 않는다.
+                    conn.execute(f"ANALYZE main.{EDGE_IN_INDEX.name}")
+        return True
 
     def _classify_schema(self, conn: sqlite3.Connection) -> str:
         all_objects = conn.execute(
@@ -493,11 +538,11 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
                     actual.append((name, table, unique, partial, 0 if origin == "c" else 1, columns, (sql_row[0] or "") if sql_row else ""))
             if any(a[2] != 0 or a[3] != 0 or a[4] != 0 for a in actual):
                 return False
-            # #822: 엣지 팩 색인은 있어도 되고 없어도 된다. 그 이름의 정의가 다르면 거부한다.
+            # #822, #1033: 선택 색인은 있어도 되고 없어도 된다. 그 이름의 정의가 다르면 거부한다.
             # 빼고 나서 필수 네 개를 따로 본다.
-            if any(a[0] == EDGE_PACK_INDEX.name and a[6] != _EDGE_PACK_INDEX_SQL for a in actual):
+            if any(a[6] != _OPTIONAL_INDEX_SQL.get(a[0], a[6]) for a in actual):
                 return False
-            actual = [a for a in actual if a[0] != EDGE_PACK_INDEX.name]
+            actual = [a for a in actual if a[0] not in _OPTIONAL_INDEX_SQL]
             if len(actual) != 4:
                 return False
             matched: set[str] = set()

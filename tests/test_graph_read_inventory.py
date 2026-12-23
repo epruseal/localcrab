@@ -165,6 +165,12 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/local_graph_store.py", "_init_db"): ("maintenance", "schema creation and check"),
     ("opencrab/stores/local_graph_store.py", "_classify_schema"): ("maintenance", "schema state check"),
     ("opencrab/stores/local_graph_store.py", "_current_schema_state"): ("maintenance", "schema state check"),
+    ("opencrab/stores/local_graph_store.py", "set_incoming_edge_index"): (
+        "maintenance", "builds or drops an optional index; reads no graph row (#1033)",
+    ),
+    ("opencrab/stores/local_graph_store.py", "_edges_have_statistics"): (
+        "maintenance", "looks for planner statistics; reads no graph row (#1033)",
+    ),
     ("opencrab/stores/pg_graph_store.py", "__init__"): ("maintenance", "store open and schema check"),
     ("opencrab/stores/pg_graph_store.py", "_init_db"): ("maintenance", "schema creation and check"),
     ("opencrab/stores/pg_graph_store.py", "_classify_schema"): ("maintenance", "schema state check"),
