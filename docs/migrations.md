@@ -904,3 +904,12 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 - 노드와 id가 같은 청크가 있으면 노드의 벡터 대신 그 청크의 벡터를 쓴다. 청크의 `metadata.space`가 파일이나 저장소에 `concept`으로 적혀 있으면 청크는 그대로 남는다. `scripts/backfill_space.py`가 옛 청크에 적은 값이 그럴 수 있다. 파일에서 그 청크의 `metadata.space`를 `evidence`로 적고 증분 적재한다.
 - 개정본의 엣지가 가리키는 노드는 바뀌지 않고 `err`로 센다. 다른 팩의 엣지가 닿은 노드도 단일 파일에서는 같다. 다섯 파일과 PostgreSQL에서는 노드가 바뀌고 그 엣지는 남는다. 새 공간에서 문법에 맞지 않으면 그 엣지의 팩에서 `edge_not_in_grammar`로 나온다. `packs audit`은 로컬 SQLite만 읽는다.
 - 롤백: 옛 코드로 같은 팩을 증분 적재하면 그 노드는 `Topic`으로 돌아간다. 주장의 `EVIDENCED_BY`로 저장한 `supports`처럼 관계 이름이 달라지는 엣지는 빠지고, 나머지 근거 엣지는 문법에 맞지 않은 채 남는다. 새 코드로 다시 적재하면 돌아온다. 적재하지 않으면 근거로 남는다.
+
+## 23. 원문과 노드가 같은 id를 쓰는 벡터
+
+벡터의 칸은 id마다 하나다. 전에는 같은 id의 노드를 MCP나 REST로 쓰거나 전량 적재하면 원문의 벡터가 노드의 글로 바뀌었고, 파일에서 청크를 빼면 그 글이 의미 검색에 남았다(#1165). 이제 두 일은 일어나지 않는다. 이미 어긋난 칸은 저절로 고쳐지지 않는다.
+
+- `opencrab packs audit --all`의 `vector_text_differs`가 그런 id를 센다. 0이면 할 일이 없다.
+- 단일 SQLite에서는 `opencrab packs repair-rows`로 고친다([절차](pack-contract-layer.md#어긋난-행의-수리-951-305)). 임베딩 서버가 있어야 한다. 다섯 파일과 PostgreSQL에서는 그 팩의 파일을 `load_nodes`와 `load_chunks`로 전량 적재한다. PostgreSQL에는 이런 id를 세는 명령이 없다.
+- 노드를 쓰는 도구의 응답에서 `stores.vector`가 `skipped (the source with this id owns the vector)`일 수 있다. 실패가 아니다.
+- 롤백: 데이터 형식은 바뀌지 않는다. 옛 코드로 노드를 쓰면 칸이 다시 바뀐다.
