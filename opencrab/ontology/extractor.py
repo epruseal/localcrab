@@ -18,16 +18,23 @@ from typing import Any
 
 from opencrab.grammar.manifest import SPACES
 from opencrab.grammar.meanings import NODE_TYPE_MEANINGS, describe_meanings
+from opencrab.schemas.loader import installed_types
 
 logger = logging.getLogger(__name__)
 
 
 def _grammar_text() -> str:
-    """The grammar for the extraction prompt, built from the canonical tables."""
+    """The grammar for the extraction prompt: the canonical tables and the installed types (#1135)."""
+    installed = installed_types()
     lines = ["Spaces and their node types:"]
     for space, spec in SPACES.items():
         lines.append(f"{space}: {spec['description']}")
         lines.extend(f"  {name}: {NODE_TYPE_MEANINGS[name]['meaning']}" for name in spec["node_types"])
+        lines.extend(
+            f"  {name}: type of the schema pack {own['pack'] or '(no name)'}"
+            + (f", required properties: {', '.join(own['required'])}" if own["required"] else "")
+            for name, own in installed.items() if own["space"] == space
+        )
     lines += ["", "Relations, written as: from_space relation to_space: meaning"]
     for edge in describe_meanings()["relations"]:
         note = f" {edge['note']}" if "note" in edge else ""

@@ -135,7 +135,8 @@ def _nine_space_hint() -> str:
             desc = spec.get("description", "")
             lines.append(f"  {space_id:<10} — {desc}: {types}")
         lines.append(
-            "For valid edge relations between spaces, call ontology_manifest."
+            "For the node types of installed schema packs and for valid edge relations between spaces, "
+            "call ontology_manifest."
         )
         return "\n".join(lines)
     except Exception:
