@@ -1,0 +1,144 @@
+"""What the nodes of a pack lack in edges, before a load and after it (#1093).
+
+``RequirementCount`` counts edges against the requirements of the type schemas
+(``opencrab.grammar.requirements``). ``count_rows`` fills it from the rows of a
+pack file, and ``packs audit`` fills it from the stored graph. Both give the
+same nodes when a new pack, or a full replacement, loads with no failed and no
+skipped row. An incremental load can leave old edges, which only the audit sees.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any
+
+from opencrab.common.graph_identity import normalize_edge_properties, normalize_node_properties
+from opencrab.grammar.requirements import Requirement, requirements_of
+from opencrab.grammar.validator import validate_edge, validate_node
+from opencrab.pack.normalize import edge_properties, resolve_edge, transform_node
+from opencrab.pack.ownership import anchor_node_id
+from opencrab.versions.schema import RESERVED_PREFIXES
+
+# The rows that the store makes itself: revision nodes and the anchor of a pack. No file declares them.
+_OWN_ROWS = (*RESERVED_PREFIXES, anchor_node_id(""))
+
+End = tuple[str, str, str | None]  # id, node type, space
+
+
+@dataclass
+class _Tally:
+    rule: Requirement
+    edges: Counter[str] = field(default_factory=Counter)  # node id, only of nodes with a matching edge
+    unmet: int = 0
+    samples: list[str] = field(default_factory=list)
+
+
+class RequirementCount:
+    """Counts the edges that the requirements of their end nodes name.
+
+    The caller gives each edge once, and only an edge of the same pack as both
+    of its nodes. It then judges the nodes that it wants to judge.
+    """
+
+    def __init__(self, limit: int = 20) -> None:
+        self.limit = limit
+        self._types: dict[str, list[_Tally]] = {}
+        self._judged: Counter[str] = Counter()
+
+    def _tallies(self, node_type: str) -> list[_Tally]:
+        """One count reads the schema of a type once."""
+        if node_type not in self._types:
+            self._types[node_type] = [_Tally(rule) for rule in requirements_of(node_type)]
+        return self._types[node_type]
+
+    def requirements(self, node_type: str) -> list[Requirement]:
+        return [tally.rule for tally in self._tallies(node_type)]
+
+    def add_edge(self, relation: str, source: End, target: End) -> None:
+        if source[0].startswith(_OWN_ROWS) or target[0].startswith(_OWN_ROWS):
+            return
+        for direction, (node_id, node_type, _space), other in (("out", source, target), ("in", target, source)):
+            for tally in self._tallies(node_type):
+                if tally.rule.matches(relation, direction, other[2]):
+                    tally.edges[node_id] += 1
+
+    def unmet(self, node_id: str, node_type: str) -> list[Requirement]:
+        """Return the requirements that the node does not meet."""
+        if node_id.startswith(_OWN_ROWS):
+            return []
+        return [tally.rule for tally in self._tallies(node_type) if not tally.rule.met_by(tally.edges[node_id])]
+
+    def judge(self, node_id: str, node_type: str) -> list[Requirement]:
+        """Return the requirements that the node does not meet, and put them in the report."""
+        if node_id.startswith(_OWN_ROWS):
+            return []
+        self._judged[node_type] += 1
+        lacking = self.unmet(node_id, node_type)
+        for tally in self._tallies(node_type):
+            if tally.rule in lacking:
+                tally.unmet += 1
+                if len(tally.samples) < self.limit:
+                    tally.samples.append(node_id)
+        return lacking
+
+    def report(self) -> list[dict[str, Any]]:
+        """Return one entry for each requirement of the judged types."""
+        return [
+            {"node_type": node_type, "requires": str(tally.rule), "severity": tally.rule.severity,
+             "nodes": self._judged[node_type], "unmet": tally.unmet, "samples": tally.samples}
+            for node_type, tallies in sorted(self._types.items()) if self._judged[node_type] for tally in tallies
+        ]
+
+
+def _stored_node(row: Any) -> End | None:
+    """The node that the loader stores for a row, or None when it refuses the row."""
+    try:
+        space, node_type, node_id, props = transform_node("pack", row)
+        if not validate_node(space, node_type, props).valid or node_id.startswith(RESERVED_PREFIXES):
+            return None
+        normalize_node_properties(node_id, props)
+    except Exception:  # noqa: BLE001 -- the loader counts any error of a row as a row that it did not store
+        return None
+    return node_id, node_type, space
+
+
+def _stored_edge(row: Any, nodes: dict[str, End]) -> tuple[End, str, End] | None:
+    """The edge that the loader stores for a row, or None when it refuses the row."""
+    try:
+        label = row.get("label") or row.get("relation") or ""
+        source = nodes[row.get("source_id") or row.get("from_id")]
+        target = nodes[row.get("target_id") or row.get("to_id")]
+        from_space, relation, to_space, turned = resolve_edge(label, source[2], target[2])
+        if turned:
+            source, target = target, source
+        if not validate_edge(from_space, to_space, relation).valid:
+            return None
+        props = edge_properties("pack", row, label, from_space, to_space)
+        normalize_edge_properties(source[0], relation, target[0], props, reject_reserved_marker=True)
+    except Exception:  # noqa: BLE001 -- as in _stored_node
+        return None
+    return source, relation, target
+
+
+def count_rows(nodes: Iterable[Any], edges: Iterable[Any]) -> tuple[RequirementCount, dict[str, End]]:
+    """Count the edges that the loader stores, and return the nodes that it stores by id.
+
+    The functions of the loader decide on the names, the directions and the
+    refused rows. The first row of an id counts, and equal edges count once.
+    """
+    stored: dict[str, End] = {}
+    for row in nodes:
+        if (node := _stored_node(row)) is not None:
+            stored.setdefault(node[0], node)
+    count = RequirementCount()
+    seen = set()
+    for row in edges:
+        if (edge := _stored_edge(row, stored)) is None:
+            continue
+        source, relation, target = edge
+        if (key := (source[0], relation, target[0])) not in seen:
+            seen.add(key)
+            count.add_edge(relation, source, target)
+    return count, stored

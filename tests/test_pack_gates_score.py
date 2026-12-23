@@ -141,7 +141,8 @@ class TestRubricSumsToOneHundred:
         edges = []
         for sp in trace:
             for k, nid in enumerate(ids[sp]):
-                edges.append(_e(nid, ids["evidence"][k % len(ids["evidence"])], "EVIDENCED_BY"))
+                edges.append(_e(nid, ids["evidence"][k % len(ids["evidence"])],
+                                "CITES" if sp == "policy" else "EVIDENCED_BY"))
         assert len(edges) == 60
         for i in range(240):  # 규모 임계(edges>=300) 채우는 필러 — 무결성엔 영향 없음
             edges.append(_e(ids["subject"][i % 10], ids["community"][(i + 1) % 10], "MENTIONS"))
@@ -316,8 +317,10 @@ def _gn(i, sp, **extra):
     return {"id": i, "label": i, "node_type": "Concept", "space": sp, **extra}
 
 
-def _ge(i, s, t, label="EVIDENCED_BY"):
-    return {"id": i, "source_id": s, "target_id": t, "label": label}
+def _ge(i, s, t, label=None):
+    """근거 엣지. 문법은 policy의 근거를 CITES나 SUPPORTS로만 받는다."""
+    return {"id": i, "source_id": s, "target_id": t,
+            "label": label or ("CITES" if s.startswith("policy") else "EVIDENCED_BY")}
 
 
 def _base(**counts):
@@ -1427,7 +1430,8 @@ class TestBindingCounterexamples716:
                     nodes[3].pop("id")
                 else:
                     nodes[3]["id"] = {"numeric": 2, "empty": "", "list": []}[fault]
-            return grade_pack(_pack(tmp_path / sub, nodes, [_e("q1", "e")], [_chunk("e", 1)]))["sections"]
+            return grade_pack(_pack(tmp_path / sub, nodes, [_e("q1", "e", "EVIDENCED_BY")],
+                                    [_chunk("e", 1)]))["sections"]
         good, bad = build("good", False), build("bad", True)
         assert good["trace"] == 11
         assert bad["trace"] == good["trace"]

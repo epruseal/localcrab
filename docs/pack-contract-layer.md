@@ -1120,6 +1120,7 @@ opencrab packs audit --all --file <백업 세트>/single.db
 | `edge_endpoint_type_differs` | 엣지에 적힌 끝점의 형이 노드의 형과 다르다 | 실패 |
 | `edge_endpoint_owner_differs` | 끝점의 소유 팩이 엣지의 팩과 다르다 | 경고 |
 | `edge_not_in_grammar` | 관계가 두 끝점의 실제 공간 사이에 문법이 허용하지 않는 것이다. 예시는 `출발 id -[관계]-> 도착 id`다 | 경고 |
+| `relation_requirement` | 유형 스키마가 요구하는 관계의 개수를 채우지 못하거나 넘은 노드다(#1093). 노드 하나가 요구 둘을 어기면 둘로 센다. `requirements`에 요구마다의 노드 수(`nodes`), 어긴 수(`unmet`)와 예시가 있다. 선언과 세는 규칙은 [관계의 요구](#관계의-요구-1093)에 있다 | 경고 |
 | `graph_missing` | 노드 문서만 있고 그래프 노드가 없다 | 실패 |
 | `document_missing` | 그래프 노드의 문서가 없다 | 실패 |
 | `document_type_differs` | 같은 공간의 문서와 그래프 노드의 형이 다르다 | 실패 |
@@ -1159,11 +1160,44 @@ opencrab packs audit --all --file <백업 세트>/single.db
 
 - 단일 SQLite 파일은 읽기 트랜잭션 하나에서 모든 표를 본다(`snapshot`이 `single`). 진단하는 동안 확정된 쓰기는 결과에 섞이지 않는다. 진단하는 동안 WAL 체크포인트는 그 스냅숏 뒤의 프레임을 되돌려 쓰지 못한다.
 - 다섯 파일 배치는 파일 사이에 공통 스냅숏이 없다(`snapshot`이 `per_file`). 읽기 트랜잭션을 열지 않으므로 서비스의 쓰기를 막지 않는다. 진단하는 동안 어느 파일이든 커밋이 있으면 `store_changed`(종료 코드 2)로 끝난다. 쓰는 프로세스가 없을 때 다시 실행한다. 쓰는 프로세스가 파일 하나를 확정하고 다음 파일을 아직 확정하지 않은 사이에 진단이 시작하고 끝나면 이 검사로도 알 수 없다. 결함이 나오면 쓰기가 끝난 뒤 다시 확인한다.
-- 팩 하나의 진단은 그 팩의 행과, 그 팩의 노드에 닿은 엣지만 읽는다. 벡터는 청크마다 파티션 값 하나를 더 읽는다. 팩 색인이 없는 표는 한 번 전체를 훑고 `full_scans`에 이름을 적는다. 메모리는 id 수가 아니라 묶음, 벡터 청크와 팩의 수를 따른다. 판정은 같다. 노드 문서와 원문의 팩 색인은 새 저장소에 처음부터 있고, 있는 저장소에는 `opencrab packs document-indexes --apply`가 만든다([절차](migrations.md#16-문서-저장소의-선택-색인)).
-- 전체 진단은 모든 행을 읽는다. 서비스가 도는 저장소 대신 백업 세트를 `--file`로 볼 수 있다.
+- 팩 하나의 진단은 그 팩의 행과, 그 팩의 노드에 닿은 엣지만 읽는다. 벡터는 청크마다 파티션 값 하나를 더 읽는다. 팩 색인이 없는 표는 한 번 전체를 훑고 `full_scans`에 이름을 적는다. 메모리는 id 수가 아니라 묶음, 벡터 청크와 팩의 수를 따른다. `relation_requirement`만 요구에 맞는 엣지가 있는 노드마다 수 하나를 쥐므로 그 노드의 수에 비례한다. 판정은 같다. 노드 문서와 원문의 팩 색인은 새 저장소에 처음부터 있고, 있는 저장소에는 `opencrab packs document-indexes --apply`가 만든다([절차](migrations.md#16-문서-저장소의-선택-색인)).
+- 전체 진단은 모든 행을 읽는다. 서비스가 도는 저장소 대신 백업 세트를 `--file`로 볼 수 있다. 백업에는 설치한 스키마가 없으므로 `relation_requirement`는 이때도 지금 프로세스의 선언을 쓴다.
 - PostgreSQL 배치는 지원하지 않는다(종료 코드 2). pgvector를 쓰는 로컬 배치는 벡터 검사만 빠진다.
 
 시험: `pytest tests/test_pack_audit.py -q`. 검사마다 양성 대조군이 있다.
+
+## 관계의 요구 (#1093)
+
+"주장에는 근거가 하나 이상 있어야 한다" 같은 요구는 유형 스키마(`opencrab/schemas/types/*.yaml`)의 `relations` 절에 적는다. 적재 전 검사, `packs audit`, 엣지 하나의 쓰기가 같은 선언을 읽는다.
+
+```yaml
+relations:
+  - relation: [cites, supports]   # 이 가운데 아무 관계나 센다. 하나면 이름만 적는다
+    direction: out                # 이 노드에서 나간다. in이면 들어온다
+    space: evidence               # 상대 노드의 공간
+    min: 1                        # min과 max 가운데 하나는 적는다
+    severity: warn                # warn(기본)이나 reject. reject는 max를 넘는 단건 쓰기를 막는다
+```
+
+- 관계와 방향은 저장된 그래프의 것이다. 교환 파일의 라벨과 방향은 적재기의 함수로 풀어서 견준다.
+- 절이 없는 유형은 그 공간의 기본 유형(`SPACE_DEFAULT_TYPE`)의 절을 쓴다. 스키마 팩이 설치한 유형도 같다. 요구를 없애려면 `relations: []`를 적는다.
+- 지금 선언은 넷이다. `Claim`은 들어오는 `supports`, `Policy`는 나가는 `cites`나 `supports`, `Outcome`과 `Lever`는 나가는 `evidenced_by`가 `evidence`와 하나 이상 있어야 한다. 모두 경고다.
+
+세는 규칙은 하나다(`opencrab.pack.gates.relations.RequirementCount`). 서로 다른 엣지를 세고, 엣지와 양 끝 노드가 같은 팩일 때만 센다. 개정본 노드(예약 id)와 앵커(`dataset:`으로 시작하는 id)는 세지 않고 판정하지도 않는다.
+
+| 읽는 곳 | 보는 것 |
+|---|---|
+| 적재 전 검사(`count_rows`, `grade_pack`의 `relations`) | 적재기가 저장할 노드와 엣지로 `min`과 `max`를 본다. 적재기가 거부할 행은 근거가 아니다 |
+| `packs audit`의 `relation_requirement` | 저장된 그래프에서 `min`과 `max`를 본다 |
+| 엣지 하나의 쓰기(MCP, REST, CLI 추출) | 양 끝 노드의 `max`를 본다. 넘으면 `reject`는 저장하지 않고 이유를 알리며, `warn`은 저장하고 답에 `warnings`를 싣는다. `min`은 노드를 엣지보다 먼저 쓰므로 알리지 않는다 |
+
+적재 전 검사와 진단은 새 팩이나 전체 교체 적재가 실패와 건너뜀 없이 끝났을 때 같은 노드를 낸다. 한계는 이렇다.
+
+- 증분 적재에 남은 옛 엣지는 진단만 본다. 판본 입력이 만든 논리 대상도 진단에만 나온다.
+- 적재기와 복제의 쓰기(`origin="server"`)에서는 `max`를 보지 않는다. 증분 적재는 새 엣지를 쓴 뒤 옛 엣지를 지우므로, 거부하면 둘 다 없어진다.
+- 단일 SQLite와 PostgreSQL의 공유 단위는 엣지를 쓰는 트랜잭션 안에서 센다. 다섯 파일에서는 `write.lock`을 잡는 공개 입구끼리만 동시 쓰기가 막힌다.
+
+시험: `pytest tests/test_relation_requirements_1093.py -q`.
 
 ## 호출자가 반드시 아는 계약 — `gates/score.py`
 
@@ -1207,6 +1241,7 @@ evidence 노드는 같은 id의 청크를 가져야 하고, 같은 id의 evidenc
 
 `gates.score`의 resource `document_id` 검사와 `evidence_index` 연속성 검사는 이 본문 청크에도 적용된다.
 규칙 본문은 근거를 대체하지 않으므로 근거 추적성은 기존 evidence 연결로 판정한다.
+근거 추적성의 분모는 유형 스키마가 `evidence`를 하나 이상 요구하는 노드이고, 분자는 그 요구를 채운 노드다([관계의 요구](#관계의-요구-1093)). 적재기가 버릴 엣지는 근거가 아니다. 예를 들어 `policy`에서 `evidence`로 가는 `EVIDENCED_BY`는 문법에 없어 저장되지 않으므로 세지 않는다. 파일에 `evidence`에서 `claim`으로 가는 `SUPPORTS`를 바로 적은 근거는 센다.
 `gates.dangling(..., ev_lt_ok=True)`는 기존 evidence 수와 청크 수의 단방향 개수 판정을 유지한다.
 이 레거시 완화 경로는 청크 결속을 검사하지 않는다.
 

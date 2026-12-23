@@ -48,6 +48,7 @@ from opencrab.pack.write_gate import (
     edge_space_mismatch,
     identity_rejection,
     node_identity_conflict,
+    relation_limit_warnings,
     resolved_endpoint,
     stamp,
 )
@@ -870,7 +871,10 @@ class OntologyBuilder:
             If the edge relation is invalid for the given spaces, a given space
             is not the space of the stored node (``EdgeSpaceMismatchError``), or
             ``replace_own`` is combined with ``origin="client"`` or
-            ``fork_copy``.
+            ``fork_copy``. Also when a client edge exceeds a maximum that the
+            type schema of an endpoint declares with ``severity: reject``
+            (``RelationLimitError``). With ``warn`` the edge is stored and the
+            result has ``warnings``.
         """
         edge_result = validate_edge(from_space, to_space, relation)
         edge_result.raise_if_invalid()
@@ -917,6 +921,7 @@ class OntologyBuilder:
                                 output["stores"][key] = "error: rolled back"
                         if output["stores"].get("docs") == "audited":
                             output["stores"]["docs"] = "error: rolled back"
+                        output.pop("warnings", None)
             except PackWriteRejectedError as exc:
                 return {
                     "from": {"space": from_space, "id": from_id},
@@ -933,6 +938,7 @@ class OntologyBuilder:
                         output["stores"][key] = "error: rolled back"
                 if output["stores"].get("docs") == "audited":
                     output["stores"]["docs"] = "error: rolled back"
+                output.pop("warnings", None)
             return output
         receipt_id = f"rcpt_{uuid.uuid4().hex[:12]}"
         receipt_ts = now_iso()
@@ -1053,11 +1059,13 @@ class OntologyBuilder:
         # refusal never tells the space of a node of another pack.
         if not missing:
             spaces: list[str | None] = []
+            owners = set()
             for endpoint_type, endpoint_id in ((from_type, from_id), (to_type, to_id)):
                 reason, row = resolved_endpoint(self._graph, endpoint_type, endpoint_id, pack_id)
                 if reason:
                     raise identity_rejection("edge", endpoint_id, reason)
                 spaces.append(node_space((row or {}).get("space"), endpoint_type))
+                owners.add((row or {}).get("pack_id"))
             mismatch = edge_space_mismatch((from_space, to_space), (from_id, to_id), (spaces[0], spaces[1]))
             if mismatch:
                 raise mismatch
@@ -1076,6 +1084,14 @@ class OntologyBuilder:
             )
             if reason:
                 raise identity_rejection("edge", from_id, reason)
+
+        # #1093: the maximum of the type schemas. The loader and the fork write with
+        # origin "server" and are not checked: an incremental load writes the new edge
+        # before it removes the old one, so a refusal here would lose both.
+        warnings: list[str] = []
+        if not missing and origin == "client" and owners == {pack_id}:
+            warnings = relation_limit_warnings(
+                self._graph, (from_id, relation, to_id), (from_type, to_type), (spaces[0], spaces[1]), pack_id)
 
         # --- Graph write ---
         edge_changed = True
@@ -1208,6 +1224,8 @@ class OntologyBuilder:
         else:
             output["stores"]["docs"] = "unavailable"
 
+        if warnings and output["stores"]["graph"] == "ok":
+            output["warnings"] = warnings
         # An edge that the graph already held is not a change (#504).
         if edge_changed and store_write_succeeded(output["stores"], "graph"):
             record_pack_write(self._sql, pack_id, ingested=True, row=pack_row)

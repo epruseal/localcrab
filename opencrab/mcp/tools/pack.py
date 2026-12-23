@@ -36,6 +36,7 @@ from opencrab.pack.write_gate import (
     REJECT_NODE_CONFLICT,
     REJECT_RESERVED_ID,
     EdgeSpaceMismatchError,
+    RelationLimitError,
     derived_conflict_message,
     edge_identity_conflict,
     identity_reject_message,
@@ -566,6 +567,7 @@ def _ingest_into_pack(
     added_edges = 0
     node_errors: list[str] = []
     edge_errors: list[str] = []
+    edge_warnings: list[str] = []
     stores: dict[str, Any] = {}
     evidence_node: str | None = None
     # Billing-only signal (issue #66 codex review, findings [4]/[6]): kept
@@ -773,6 +775,8 @@ def _ingest_into_pack(
                 )
             else:
                 added_edges += 1
+            if isinstance(edge_result, dict):
+                edge_warnings.extend(edge_result.get("warnings", []))
             if store_write_succeeded(edge_stores or {}, "graph"):
                 billable_write = True
         except EdgeIdentityConflict as exc:
@@ -785,8 +789,8 @@ def _ingest_into_pack(
                 "_ingest_into_pack: edge identity conflict for %s -> %s",
                 item.get("from_id", "?"), item.get("to_id", "?"),
             )
-        except EdgeSpaceMismatchError as exc:
-            # #1103: both endpoints passed the owner check, so the text can name their spaces.
+        except (EdgeSpaceMismatchError, RelationLimitError) as exc:
+            # #1103, #1093: both endpoints passed the owner check, so the text can name their spaces and edges.
             edge_errors.append(
                 f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
                 f"{client_error_text('_ingest_into_pack', exc)}"
@@ -1097,6 +1101,7 @@ def _ingest_into_pack(
         "stores": stores,
         "text_ingested": text_ingested,
         "evidence_node": evidence_node,
+        **({"warnings": edge_warnings} if edge_warnings else {}),
         **result_extra,
     }
 

@@ -30,17 +30,29 @@ from opencrab.pack.gates.chunk_bindings import (
     split_rows,
     split_unusable_nodes,
 )
+from opencrab.pack.gates.relations import count_rows
 from opencrab.pack.jsonl_io import iter_jsonl
+from opencrab.pack.normalize import resolve_node_space_type
+from opencrab.pack.schema import SPACE_DEFAULT_TYPE
 
 NSPACES = ["subject", "community", "policy", "claim", "concept",
            "resource", "evidence", "lever", "outcome"]
+
+
+def _type_after_load(row: dict) -> str:
+    """적재기가 저장할 노드 유형. 글이 아닌 유형은 공간의 기본 유형이고, 문법에 없는 공간이면 빈 글이다."""
+    node_type = row.get("node_type", "Concept")
+    if not isinstance(node_type, str):
+        node_type = SPACE_DEFAULT_TYPE.get(row["space"], ("", ""))[1]
+    space, node_type = resolve_node_space_type(row["space"], node_type)
+    return node_type if space in SPACE_DEFAULT_TYPE else ""
 
 
 def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dict[str, Any]:
     """팩 하나를 채점한다. `nodes.jsonl` 이 없으면 `None`.
 
     반환 dict: `total`(0~100) · `sections`(항목별 점수) · `report`(표시용 줄 목록) ·
-    `gaps`(감점 사유) · `counts`.
+    `gaps`(감점 사유) · `counts` · `relations`(유형 스키마의 관계 요구마다 노드 수와 채우지 못한 수, #1093).
 
     `expected_sources` 생략 시 resource 노드 수로 자동 산정한다.
     """
@@ -78,7 +90,6 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     for n in object_nodes:
         by_space[n['space']].append(n)
     res_ids = {n["id"] for n in nodes if n["space"] == "resource"}
-    ev_ids  = {n["id"] for n in nodes if n["space"] == "evidence"}
 
     report, gaps = [], []
     def line(s):
@@ -142,26 +153,28 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
         gaps.append(f"[source] 청크 보유 소스 {got}/{expected_src}")
     line(f"3. 소스 커버리지        : {s3}/20   (청크 보유 소스 {got}/{expected_src})")
 
-    # ── 4. 근거 추적성 (20) — claim/lever/outcome/policy → evidence 연결 ──
-    # 2026-07-16 전수감사: 황금률(추적 타깃=evidence, resource 금지 — generation-rules §③)을
-    # 코드로 강제. 종전엔 res_ids도 인정해 claim→resource 팩이 만점을 받았으나 적재 시 해당
-    # 엣지는 grammar skip되어 추적성이 실제로는 깨져 있었다(실물: 한 팩의 CITES→resource).
-    trace_spaces = {"claim","lever","outcome","policy"}
-    trace_targets = ev_ids
-    linked_from = defaultdict(set)
-    for e in edges:
-        if is_ref(e["source_id"], nid) and is_ref(e["target_id"], trace_targets):
-            linked_from[e["source_id"]].add(e["target_id"])
+    # ── 4. 근거 추적성 (20) — 유형 스키마가 요구하는 evidence 연결(#1093) ──
+    # 적재한 뒤의 그래프에 남을 엣지만 센다. claim→resource처럼 적재기가 버리는 엣지는 근거가 아니다.
+    requirements, stored = count_rows(object_nodes, edges)
+    for node_id, node_type, _space in stored.values():
+        requirements.judge(node_id, node_type)
+
+    def evidence_rules(rules):
+        return [rule for rule in rules if rule.space == "evidence" and rule.min]
+
+    def traced(row):
+        return (is_ref(row.get("id"), stored)
+                and not evidence_rules(requirements.unmet(row["id"], _type_after_load(row))))
     # 분모는 기대치이므로 입력 행으로 센다. 연결 판정(분자)만 문자열 id를 요구한다.
-    need = [n for n in object_nodes if n["space"] in trace_spaces]
-    linked = [n for n in need if is_ref(n.get("id"), linked_from)]
-    rate = len(linked) / max(1, len(need))
+    need = [n for n in object_nodes if evidence_rules(requirements.requirements(_type_after_load(n)))]
+    unlinked = [n for n in need if not traced(n)]
+    linked = len(need) - len(unlinked)
+    rate = linked / max(1, len(need))
     s4 = 20 if rate >= 0.90 else max(0, round(20 * rate / 0.90))
     if rate < 0.90:
         # 적재기처럼 label이 없으면 id를 쓴다. 걸러진 끝점 때문에 새로 이 줄에 오는 노드도 있다.
-        unl = [n.get("label", n.get("id")) for n in need if not is_ref(n.get("id"), linked_from)][:8]
-        gaps.append(f"[trace] 추적성 {rate:.0%}(<90%) 미연결 예: {unl}")
-    line(f"4. 근거 추적성          : {s4}/20   ({len(linked)}/{len(need)} = {rate:.0%})")
+        gaps.append(f"[trace] 추적성 {rate:.0%}(<90%) 미연결 예: {[n.get('label', n.get('id')) for n in unlinked[:8]]}")
+    line(f"4. 근거 추적성          : {s4}/20   ({linked}/{len(need)} = {rate:.0%})")
 
     # ── 5. 참조 무결성 (15) ──
     details = unusable_nodes + unusable_edges + unusable_chunks + node_type_violations(nodes)
@@ -259,6 +272,10 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     unhashable_types = sum(1 for t in types if not is_hashable(t))
     if unhashable_types:
         line(f"   node_type 해시 불가 {unhashable_types}건")
+    relations = requirements.report()
+    if relations:
+        line("   관계 요구 미달(감점 없음): " + "; ".join(
+            f"{r['node_type']} {r['requires']} {r['unmet']}/{r['nodes']}" for r in relations))
     if gaps:
         line("\n[갭 목록]")
         for g in gaps:
@@ -271,4 +288,5 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
         "report": report,
         "gaps": gaps,
         "counts": counts,
+        "relations": relations,
     }

@@ -4465,6 +4465,28 @@ class _SqlGraphStoreBase(abc.ABC):
                 nodes[from_id] = (from_type, _merge_space(props, to_id))  # 노드 행의 셋째 열은 공간이다
         return edges, nodes
 
+    def related_nodes(
+        self, node_id: str, relations: Iterable[str], *, out: bool
+    ) -> dict[tuple[str, str, str], tuple[dict[str, Any], str, dict[str, Any]]]:
+        """한 노드의 엣지 가운데 관계가 ``relations``에 드는 것과 상대 노드(#1093).
+
+        키 ``(from_id, relation, to_id)``마다 ``(엣지 속성, 상대 유형, 상대 속성)``이다. ``out``이면 나가는
+        엣지다. 끝점이 없는 엣지는 없다. 쓰기와 같은 트랜잭션에서 읽는다.
+        """
+        self._require_write_available()
+        own, other = ("from_id", "to_id") if out else ("to_id", "from_id")
+        member, transform = self._dialect.in_string_array("e.relation", ":relations")
+        rows = self._run_mutation_tx(lambda tx: tx.fetchall(
+            "SELECT e.from_id, e.relation, e.to_id, e.properties, n.node_type, n.space_id, n.properties"
+            f" FROM {self._table('graph_edges')} e JOIN {self._table('graph_nodes')} n ON n.node_id = e.{other}"
+            f" WHERE e.{own} = :node_id AND {member}",
+            {"node_id": node_id, "relations": transform(list(relations))}))
+        return {
+            (from_id, relation, to_id): (
+                decode_properties(edge)[0], node_type, _merge_space(decode_properties(node)[0], space))
+            for from_id, relation, to_id, edge, node_type, space, node in rows
+        }
+
     def _export_nodes_where(
         self, pack_id: str | None, space: str | None
     ) -> tuple[str, dict[str, Any]]:
