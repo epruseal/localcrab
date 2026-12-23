@@ -138,9 +138,10 @@ logger = logging.getLogger(__name__)
 
 
 class VectorTableMismatchError(RuntimeError):
-    """설정의 컬렉션 이름이나 차원이 게시 DB의 vec0 표와 다르다(#671 B7).
+    """설정의 컬렉션 이름이나 차원이 DB의 vec0 표와 다르다(#671 B7, #693).
 
-    ``guard_existing_table=True``인 생성(단일 모드)에서만 난다. 표를 새로 만들지 않고 거부한다.
+    ``guard_existing_table=True``인 생성(저장소 팩토리)에서만 난다. 표를 새로 만들지 않고 거부한다. ``shared``가
+    참이면 단일 파일이고, 고칠 방법의 안내가 다르다.
     ``reason``은 ``name``(같은 이름이 없고 다른 vec0 표만 있음), ``kind``(같은 이름이 vec0 표가 아님),
     ``unreadable``(같은 이름의 vec0 표에서 차원을 읽지 못함), ``dim``(차원이 다름) 중 하나다.
     ``found``는 DB의 vec0 표 이름과 차원(읽지 못하면 ``None``) 쌍의 목록이다.
@@ -152,16 +153,21 @@ class VectorTableMismatchError(RuntimeError):
         table: str,
         expected_dim: int,
         found: list[tuple[str, int | None]],
+        *,
+        shared: bool = True,
     ) -> None:
         self.reason = reason
         self.table = table
         self.expected_dim = expected_dim
         self.found = list(found)
         listing = ", ".join(f"{name}(차원 {dim})" for name, dim in self.found) or "없음"
+        advice = "설정을 DB에 맞추거나 DB를 설정에 맞게 다시 게시한다." if shared else (
+            "설정을 DB에 맞춘다. 다른 컬렉션을 새로 만들려면 VECTOR_DB_FILE로 다른 파일을 고른다."
+        )
         super().__init__(
             f"벡터 표가 설정과 다르다(사유 {reason}): 설정 VECTOR_COLLECTION={table!r}, "
             f"EMBED_DIM={expected_dim}, DB의 vec0 표 {listing}. 표를 새로 만들지 않았다. "
-            "설정을 DB에 맞추거나 DB를 설정에 맞게 다시 게시한다."
+            f"{advice}"
         )
 
 
@@ -453,9 +459,9 @@ class SqliteVecStore(_SqliteConnMixin):
             ``_PACK_KNN_MAX``) uses ``max(C, 4096)`` as its candidate budget of
             matching rows. No upper clamp applies; the cache size bounds C.
         guard_existing_table:
-            #671 B7: True이면 표를 만들기 전에 게시 DB의 vec0 표와 이름 및 차원을 대조하고, 다르면
+            #671 B7: True이면 표를 만들기 전에 DB의 vec0 표와 이름 및 차원을 대조하고, 다르면
             ``VectorTableMismatchError``로 거부한다(빈 표를 조용히 만들지 않는다). 기본 False는 종전 동작이다.
-            factory의 단일 모드만 True를 넘긴다.
+            factory는 배치와 무관하게 True를 넘긴다(#693).
         """
         if embedding_function is None:
             raise ValueError("SqliteVecStore requires an embedding_function.")
@@ -570,16 +576,16 @@ class SqliteVecStore(_SqliteConnMixin):
         ]
         if not named:
             if found:
-                raise VectorTableMismatchError("name", self._table, self._dim, found)
+                raise VectorTableMismatchError("name", self._table, self._dim, found, shared=self._shared is not None)
             return
         _, kind, sql = named[0]
         if kind != "table" or not _is_vec0(sql):
-            raise VectorTableMismatchError("kind", self._table, self._dim, found)
+            raise VectorTableMismatchError("kind", self._table, self._dim, found, shared=self._shared is not None)
         declared = _declared_dim(sql)
         if declared is None:
-            raise VectorTableMismatchError("unreadable", self._table, self._dim, found)
+            raise VectorTableMismatchError("unreadable", self._table, self._dim, found, shared=self._shared is not None)
         if declared != self._dim:
-            raise VectorTableMismatchError("dim", self._table, self._dim, found)
+            raise VectorTableMismatchError("dim", self._table, self._dim, found, shared=self._shared is not None)
 
     def _detect_bit_column(self, conn: Any) -> bool:
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({self._table})")]

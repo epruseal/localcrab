@@ -1149,7 +1149,7 @@ def rest_module(rest_env):
 
 
 @pytest.fixture()
-def rest_client(rest_env, rest_module, monkeypatch):
+def rest_client(rest_env, rest_module, rest_principal, monkeypatch):
     monkeypatch.setenv("OPENCRAB_TIER", "free")
     from fastapi.testclient import TestClient
 

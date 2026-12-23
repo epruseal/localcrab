@@ -621,7 +621,8 @@ def require_local_principal() -> Principal:
     that lost the table and names it (#954).
     """
     from opencrab.config import get_settings
-    from opencrab.stores.factory import make_auth_sql_store, refuse_unmigrated_setup
+    from opencrab.stores._data_folder import lost_registry_advice
+    from opencrab.stores.factory import make_auth_sql_store, refuse_unready_folder
 
     settings = get_settings()
     if settings.single_sqlite_file:
@@ -639,9 +640,9 @@ def require_local_principal() -> Principal:
         )
 
     def not_bootstrapped() -> LocalPrincipalRequiredError:
-        # #773: 옮기지 않은 옛 데이터가 있으면 init을 안내하지 않고 그 이유로 거부한다.
-        refuse_unmigrated_setup(settings)
-        return LocalPrincipalRequiredError(message)
+        # #773, #973: 옮기지 않은 옛 데이터나 없어진 파일이 있으면 init을 안내하지 않고 그 이유로 거부한다.
+        refuse_unready_folder(settings, need_user=False)
+        return LocalPrincipalRequiredError(lost_registry_advice(settings) + message)
 
     # make_auth_sql_store keeps the no-create rule: no DDL, and on SQLite no connect to a missing
     # opencrab.db. None means there is demonstrably nothing to look up.
@@ -858,7 +859,7 @@ def maybe_bootstrap_on_empty() -> Principal | None:
     from opencrab.config import get_settings
     from opencrab.locking import file_lock
     from opencrab.stores._single_file import reject_single_root
-    from opencrab.stores.factory import make_auth_sql_store, refuse_unmigrated_setup
+    from opencrab.stores.factory import make_auth_sql_store, refuse_unready_folder
     from opencrab.stores.sql_store import SQLStore
 
     settings = get_settings()
@@ -924,8 +925,9 @@ def maybe_bootstrap_on_empty() -> Principal | None:
         if outcome is not _NOT_FOUND:
             return outcome  # Principal, or None to delegate.
 
-    # #773: 옮기지 않은 옛 데이터 옆에 빈 저장소를 만들지 않는다. 잠금 파일을 만들기 전에 거부한다.
-    refuse_unmigrated_setup(settings)
+    # #773, #973: 옮기지 않은 옛 데이터나 없어진 파일이 있는 폴더에 사용자를 만들지 않는다. 잠금 파일을
+    # 만들기 전에 거부한다.
+    refuse_unready_folder(settings, need_user=False)
 
     with ExitStack() as stack:
         # Step 1: acquire the cross-process creation lock. Only ACQUISITION

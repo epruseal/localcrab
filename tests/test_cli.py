@@ -30,6 +30,7 @@ from click.testing import CliRunner
 
 from opencrab.cli import main
 from tests import _issue516_flow as _flow
+from tests._data_folder import add_empty_content_files
 
 # ---------------------------------------------------------------------------
 # Shared fixtures
@@ -40,6 +41,7 @@ from tests import _issue516_flow as _flow
 def cli_env(tmp_path, monkeypatch):
     """LOCAL_DATA_DIR/STORAGE_MODE fixed to an isolated tmp dir; settings cache
     cleared before/after so other test modules' env leakage can't bleed in."""
+    add_empty_content_files(tmp_path)
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("STORAGE_MODE", "sqlite")
     from opencrab.config import get_settings
@@ -1070,6 +1072,7 @@ class TestPacksBackfillPackId:
 
     # --- Error ---
     def test_missing_graph_db_exits_nonzero(self, cli_env, runner):
+        (cli_env / "graph.db").unlink()
         result = runner.invoke(main, ["packs", "backfill-pack-id"])
         assert result.exit_code != 0
         assert "not found" in result.output

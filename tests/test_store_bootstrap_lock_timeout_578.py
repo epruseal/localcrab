@@ -446,6 +446,7 @@ def _install_guard_fakes(monkeypatch, *, error: BaseException):
 
     sql = _ClosableSql()
     monkeypatch.setattr(factory_mod, "make_sql_store", lambda cfg: sql)
+    monkeypatch.setattr(factory_mod, "refuse_unready_folder", lambda cfg: None)
 
     def failing_graph(cfg):
         raise error

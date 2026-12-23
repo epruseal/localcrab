@@ -57,6 +57,9 @@ silently doing nothing:
 - The directory it names already exists. The server never creates the
   directory itself, only the database file inside one that's already
   there — creating `${PLUGIN_DATA}` remains this package's client's job.
+- No store file is missing. If `graph.db` or `doc_store.db` is there without
+  `opencrab.db`, or a file is gone from a directory that had content, the
+  server names the file and creates nothing.
 
 When bootstrap actually creates the local user and store, the server prints
 one line to stderr naming the path and the new user id. A directory that's

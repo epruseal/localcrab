@@ -28,7 +28,7 @@ pytest tests/test_agent_plugin_packaging.py tests/test_agent_plugin_smoke.py
 **자동(기본 경로)**: 이 패키지의 `mcp.json` 은 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`
 을 함께 실어 보낸다. 빈 `<DATA>` 에서 mcp.json env 그대로 최초 stdio 기동만
 하면 로컬 유저와 빈 스토어가 자체 생성된다. 게이트(opt-in="1", STORAGE_MODE=sqlite,
-LOCAL_DATA_DIR 명시·비공백·`?` 미포함, `<DATA>` 디렉터리 실재) 중 하나라도
+LOCAL_DATA_DIR 명시·비공백·`?` 미포함, `<DATA>` 디렉터리 실재, 없어진 저장소 파일 없음) 중 하나라도
 위반하면 조용한 폴백 대신 전용 오류로 기동을 거부한다. 생성 시 stderr 로
 경로·user_id 1줄 공지가 남는다.
 

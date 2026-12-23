@@ -93,6 +93,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 문서 저장소의 선택 색인 | 팩과 사용자의 문서 조회에 쓰는 선택 색인 여섯. 운영자의 명령이 만들고 지운다 | 16 |
 | 팩 주입 시각 열 | 팩 등록부의 열 하나. 명령 없이 새 코드가 저장소를 열 때 더한다 | 17 |
 | 들어오는 엣지 색인 | 그래프 저장소의 선택 색인 하나. 운영자의 명령이 만들고 지운다 | 18 |
+| 덜 갖춰진 데이터 폴더의 거부 | 없음. 다섯 파일 배치에서 사용자나 저장소 파일이 없는 폴더로 시작하지 않는다 | 19 |
 
 모든 절차는 이 틀을 따른다. 틀에 없는 항목은 각 절에서 따로 적는다.
 
@@ -277,7 +278,7 @@ SQLite의 그래프를 PostgreSQL로 옮기는 기능은 만들지 않는다(#71
 
 ### 절차
 
-이 절차는 `docker` 모드에서 옮기는 것이다. `kuzu` 모드는 위 표대로 벡터만 확인하고 그래프를 다시 적재한다.
+이 절차는 `docker` 모드에서 옮기는 것이다. `kuzu` 모드는 위 표대로 벡터만 확인하고 그래프를 다시 적재한다. 다시 적재하기 전에 `graph.kuzu`의 이름을 바꾸고 빈 `graph.db`를 만든다.
 
 이 절차는 외부 서비스를 모두 띄운 합성 데이터로 끝까지 돌리지 못했다. 명령과 인자는 옛 코드의 `--help`와 소스로 대조했다. 운영에 적용하기 전에 사본으로 한 번 돌린다.
 
@@ -301,7 +302,7 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 
   - `<옛 코드 경로>`에 `.env`가 없는지 확인한다. 접속 인자는 `--mongo-uri`, `--mongo-db`, `--chroma-host`, `--chroma-port`, `--pg-url`, `--neo4j-uri`, `--neo4j-user`, `--neo4j-pass`다. 이 도구는 접속 정보를 설정에서 읽지 않으므로 비밀번호가 실행하는 동안 프로세스 목록에 보인다. 다른 사용자가 없는 장치에서만 돌린다.
   - `--chroma-collection`은 1024차원 컬렉션 이름이다. `EMBED_COLLECTION`을 바꿔 썼으면 그 이름을 주고 두 스크립트에 같은 `EMBED_COLLECTION`을 설정한다. 벡터가 384차원이면 `--skip-vectors`를 주고 벡터 스크립트는 돌리지 않는다.
-  - 그래프는 2.0.0 코드로 새 데이터 디렉터리에 원본 자료를 다시 적재해 만든다. 같은 적재가 문서와 벡터도 쓴다. 모든 자료를 다시 적재할 수 있으면 옛 도구를 쓰지 않고 적재만 해도 된다. 그때는 사용자와 토큰, 팩 등록부를 새로 만든다.
+  - 그래프는 2.0.0 코드로 새 데이터 디렉터리에 원본 자료를 다시 적재해 만든다. 그 전에 빈 `graph.db`를 만든다(`touch <새 데이터 디렉터리>/graph.db`). 등록부에 내용이 있는데 이 파일이 없으면 새 버전은 유실로 보고 저장소를 열지 않는다([19절](#19-덜-갖춰진-데이터-폴더의-거부)). 같은 적재가 문서와 벡터도 쓴다. 모든 자료를 다시 적재할 수 있으면 옛 도구를 쓰지 않고 적재만 해도 된다. 그때는 사용자와 토큰, 팩 등록부를 새로 만든다.
 - 검증: `migrate_to_local.py`가 끝에 저장소별 원본과 대상 건수를 보인다. 문서, SQL, 벡터의 두 건수가 같아야 한다. 그래프는 다시 적재한 도구가 보고한 팩별 노드와 엣지 건수를 옛 저장소의 건수나 원본 자료의 건수와 대조한다. 읽기 검증 도구(`scripts/check_read_endpoints.py`)는 팩 id만 비교하고 그 목록은 등록부에서 나오므로, 팩 안의 노드나 엣지가 빠진 것은 찾지 못한다. **새 버전의 시작 검사는 새 저장소가 완전히 빈 경우만 잡는다. 일부만 옮긴 상태는 이 대조로만 찾는다.**
 - 롤백: 원본 서비스의 데이터는 바뀌지 않는다. 옛 코드와 옛 설정으로 돌아간다.
 - PostgreSQL로 가려면 이 절차로 SQLite 저장소를 만든 뒤 [7절](#7-sqlite에서-postgresql로)의 문서와 벡터 이관(`--only doc,vector`)을 돌리고 그래프는 `STORAGE_MODE=pg`에서 다시 적재한다. SQL 표는 옛 `docker` 모드가 이미 같은 PostgreSQL에 두었다. `kuzu` 모드의 SQL 표는 로컬 SQLite에 있으므로 7절에서 함께 옮긴다.
@@ -309,9 +310,9 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 ### 시작할 때 거부되는 경우
 
 - `STORAGE_MODE=docker`와 `STORAGE_MODE=kuzu`는 설정 오류다. `docker compose`는 `COMPOSE_STORAGE_MODE`를 정하지 않으면 `docker`를 넘기므로 같은 오류로 멈춘다. 새 배포는 `.env`에 `COMPOSE_STORAGE_MODE=pg`를 적는다.
-- `LOCAL_DATA_DIR`에 `graph.kuzu`가 있고 그래프 저장소가 비어 있으면 거부한다. 빈 저장소로 시작하는 것이 의도이면 `graph.kuzu`의 이름을 먼저 바꾼다. 그래프에 노드가 하나라도 있으면 거부하지 않는다. `opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 자동 생성도 사용자나 파일을 만들기 전에 같은 이유로 거부한다.
+- `LOCAL_DATA_DIR`에 `graph.kuzu`가 있고 그래프 저장소가 비어 있으면 거부한다. 빈 저장소로 시작하는 것이 의도이면 `graph.kuzu`의 이름을 먼저 바꾼다. 다른 파일에 내용이 있으면 빈 `graph.db`도 만든다([19절](#19-덜-갖춰진-데이터-폴더의-거부)). 그래프에 노드가 하나라도 있으면 거부하지 않는다. `opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 자동 생성도 사용자나 파일을 만들기 전에 같은 이유로 거부한다.
 - `LOCAL_DATA_DIR/chroma`에 벡터가 있고 벡터 저장소가 비어 있는 경우는 [6절](#6-chroma에서-sqlite-vec로)에 있다.
-- `LOCAL_DATA_DIR/docs/`에 옛 JSON 문서가 있고 문서 저장소가 비어 있으면 경고만 남긴다. 서비스는 이 파일을 전에도 읽지 않았다.
+- `LOCAL_DATA_DIR/docs/`에 옛 JSON 문서가 있고 문서 저장소가 비어 있으면 경고만 남긴다. 서비스는 이 파일을 전에도 읽지 않았다. 다른 파일에 내용이 있는데 `doc_store.db`가 아예 없으면 19절의 거부가 먼저다.
 
 ## 9. 그 밖의 일회성 스크립트
 
@@ -798,3 +799,21 @@ DROP INDEX CONCURRENTLY IF EXISTS public.idx_edges_in;  -- 되돌릴 때
 PostgreSQL은 `VACUUM`이 지나간 페이지만 색인만으로 읽는다. 엣지를 많이 고친 뒤 `VACUUM` 전에는 표의 행도 읽으므로 이득이 줄어든다.
 
 검증: 재현 명령은 `pytest tests/test_issue1033_incoming_edge_index.py`, 실제 옛 코드는 `pytest tests/test_versions_admin.py -k old_code`다.
+
+## 19. 덜 갖춰진 데이터 폴더의 거부
+
+다섯 파일 배치는 저장소를 여는 것만으로 빈 파일을 만든다. 그래서 전에는 없어진 파일이 0건인 정상 저장소로 보였고, 사용자가 없는 HTTP 서버와 REST 앱이 떴다. 이제 아래 상태에서는 저장소를 열기 전에 이유를 알리고 끝낸다(#973, #1006, #693). 데이터 형식은 바뀌지 않는다. 단일 파일 배치와 PostgreSQL의 등록부, 그래프, 문서는 대상이 아니다.
+
+| 폴더의 상태 | 할 일 |
+|---|---|
+| 사용자가 없다 | 같은 `LOCAL_DATA_DIR`로 `opencrab init`을 실행한다. 초기화한 폴더가 따로 있으면 경로를 고친다 |
+| 남은 파일에 내용이나 그 등록이 있는데 `graph.db`나 `doc_store.db`가 없다 | 백업에서 되살린다. 그 내용 없이 계속하려면 그 이름의 빈 파일을 직접 만들고 서비스를 한 번 시작한다. 표는 그때 생긴다 |
+| `graph.db`나 `doc_store.db`가 있는데 `opencrab.db`가 없다 | 백업에서 되살린다. 원래 등록부가 없던 옛 설치이면 `opencrab init`을 실행한다. `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`은 이 폴더에 사용자를 만들지 않는다 |
+| 벡터 표의 이름이나 차원이 `VECTOR_COLLECTION`, `EMBED_DIM`과 다르다 | 설정을 DB에 맞춘다. 다른 컬렉션을 새로 만들려면 `VECTOR_DB_FILE`로 다른 파일을 고른다. 옛 `chroma/`가 남아 있으면 [6절](#6-chroma에서-sqlite-vec로)의 거부가 먼저다 |
+
+- 앞의 셋은 시작할 때 본다. 서버를 거치지 않고 저장소를 하나씩 여는 명령과 스크립트는 `opencrab.db`의 기록만 근거로 둘째 상태를 본다. 벡터 표는 벡터 저장소를 처음 열 때 나온다. REST는 시작할 때, MCP 서버는 저장소가 필요한 첫 도구 호출에서 벡터 저장소를 연다. 벡터 표 검사는 `STORAGE_MODE=pg`에 `VECTOR_BACKEND=sqlite-vec`를 쓰는 구성에도 적용된다.
+- `opencrab status`는 둘째와 셋째 상태에서 이유를 보이고 1로 끝난다. 전에는 빈 파일을 만들고 `OK`로 보였다.
+- 한계: `vectors.db`가 없는 것은 거부하지 않는다. 벡터를 쓰지 않는 적재 경로가 있어 유실과 구별되지 않는다. 파일은 있는데 비어 있는 것도 거부하지 않는다. `opencrab user list`처럼 등록부만 여는 명령은 이 검사를 하지 않아 없어진 `opencrab.db` 자리에 빈 파일을 만든다. 그 뒤의 안내도 백업을 먼저 말하지만 자동 생성은 막지 않는다. 새 폴더에서 `opencrab packs bm25-index status`를 먼저 실행하면 `doc_store.db`만 생겨 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 자동 생성이 셋째 상태로 거부된다. `opencrab init`을 한 번 실행하면 풀린다.
+- 롤백: 옛 코드로 돌아가면 검사가 없어진다. 되돌릴 데이터 변경은 없다.
+
+재현 명령: `pytest tests/test_issue973_first_start.py -q`.

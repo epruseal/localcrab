@@ -45,6 +45,7 @@ from opencrab.pack.ownership import (
     create_pack,
     get_pack,
 )
+from tests._data_folder import add_empty_content_files
 
 ANCHOR_SPACE = "resource"
 ANCHOR_TYPE = "Dataset"
@@ -477,6 +478,7 @@ class TestCLIRepairAnchorsApply:
 
     @pytest.fixture()
     def cli_env(self, tmp_path, monkeypatch):
+        add_empty_content_files(tmp_path)
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
         monkeypatch.setenv("STORAGE_MODE", "sqlite")
         from opencrab.config import get_settings
@@ -1049,6 +1051,7 @@ class TestCLIDryRunStillPlans:
 
     @pytest.fixture()
     def cli_env(self, tmp_path, monkeypatch):
+        add_empty_content_files(tmp_path)
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
         monkeypatch.setenv("STORAGE_MODE", "sqlite")
         from opencrab.config import get_settings

@@ -32,6 +32,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from opencrab.ontology.query import QueryOutcome, QueryResult
+from tests._data_folder import add_empty_content_files
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -52,6 +53,7 @@ pytestmark = pytest.mark.usefixtures("bind_test_principal")
 @pytest.fixture()
 def local_env(tmp_path, monkeypatch):
     """LOCAL_DATA_DIR/STORAGE_MODE를 tmp_path sqlite 모드로 고정하고 settings 캐시를 초기화."""
+    add_empty_content_files(tmp_path)
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.setenv("OPENCRAB_STORAGE_MODE", "sqlite")
@@ -255,7 +257,7 @@ def api_module():
 
 
 @pytest.fixture()
-def http_client(local_env, api_module, monkeypatch):
+def http_client(local_env, api_module, local_principal, monkeypatch):
     """TestClient with lifespan entered. raise_server_exceptions=False로 500도 응답으로 관찰.
 
     #145: OPENCRAB_API_KEY no longer configures anything -- setting it would
