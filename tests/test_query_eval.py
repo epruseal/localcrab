@@ -307,6 +307,54 @@ def test_a_failing_leg_fails_the_run(world, monkeypatch, capsys, leg, store, met
     assert json.loads((world.tmp / "run.json").read_text())["meta"]["complete"] is False
 
 
+def test_a_leg_that_was_not_called_or_not_ready_fails_the_run(world, monkeypatch, capsys):
+    from opencrab.ontology.query import HybridQuery
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+
+    _prepare(world)
+    with monkeypatch.context() as patch:
+        patch.setattr(HybridQuery, "_fts_search", lambda *_a, **_k: [])
+        assert qe.main(_args(world, "run", "a.json")) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(LocalSQLDocStore, "node_bm25_search", lambda *_a, **_k: None)
+        assert qe.main(_args(world, "run", "b.json")) == 1
+    error = capsys.readouterr().err
+    assert "node leg_missing_fts" in error and "node leg_error_bm25" in error
+
+
+def test_a_response_in_another_order_fails_the_run(world, monkeypatch, capsys):
+    from opencrab.mcp import tools
+
+    _prepare(world)
+    dispatch = tools.dispatch_tool
+
+    def reverse(name, arguments):
+        answer = dispatch(name, arguments)
+        return {**answer, "results": answer["results"][::-1]}
+
+    monkeypatch.setattr(tools, "dispatch_tool", reverse)
+    assert qe.main(_args(world, "run", "run.json")) == 1
+    assert "node order_differs" in capsys.readouterr().err
+
+
+def test_direct_lookup_stays_in_the_scope_of_the_question(world):
+    _prepare(world)
+    root, _ = qe._check_copy(world.copy)
+    with qe._store(root, None) as ctx:
+        found = qe._direct(ctx, world.rows, {"node": {world.pack}, "source": {"other"}})
+    assert (world.pack, "node", "n1") in found["node"] and found["source"] == []
+
+
+def test_unexpected_error_does_not_print_its_text(monkeypatch, capsys, tmp_path):
+    def fail(_path):
+        raise RuntimeError("비밀 자료")
+
+    monkeypatch.setattr(qe, "load_questions", fail)
+    assert qe.main(["score", "--questions", str(tmp_path / "q"), str(tmp_path / "r")]) == 2
+    error = capsys.readouterr().err
+    assert error.startswith("ERROR unexpected RuntimeError at ") and "비밀" not in error
+
+
 def test_pending_index_rows_are_settled_before_the_queries(world, capsys):
     from opencrab.stores import _node_bm25_sqlite as nbm
 
