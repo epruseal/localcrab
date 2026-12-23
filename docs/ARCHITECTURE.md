@@ -1488,6 +1488,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | `BM25 coverage unavailable`, `bm25: the keyword search failed` | 앞의 것은 DB 색인, 뒤의 것은 메모리 색인의 실패다. 키워드 적중이 없다 |
 | `fts: the source text search failed` | 문서 저장소를 쓸 수 없거나 조회가 실패했다. 원문 적중이 없다 |
 | `graph: neighbour search failed for N of M anchors` | 앵커 M개 가운데 N개의 이웃을 읽지 못했다. 나머지 앵커의 이웃은 결과에 있다 |
+| `graph: N revision nodes could not be read` | 원문으로만 맞은 개정본 N개의 노드를 읽지 못했다. 결과는 있고 `provenance`가 없다 |
 | `graph: the store is not available` | 그래프 저장소를 쓸 수 없다. 이웃이 없고, 노드에서 읽는 글과 `canonical`도 빠진다 |
 
 - **모두 실패하면 오류다.** 실행한 검색(벡터, 키워드, 원문)이 모두 실패하면 결과가 없다고 답하지 않고 `search_failed`

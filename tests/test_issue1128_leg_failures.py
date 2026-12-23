@@ -415,6 +415,23 @@ def test_a_failed_keyword_step_of_a_version_scope_has_one_line(versions, monkeyp
     assert found["results"] and [line for line in found["warnings"] if "bm25" in line.lower()] == [leg_failure.BM25_FAILED]
 
 
+def test_a_revision_whose_node_could_not_be_read_says_so(versions, monkeypatch):
+    crowded(versions)
+    plain(versions)
+    options = {"use_bm25": False}  # 노드 색인을 끄면 개정본은 원문 행으로만 맞는다.
+    before = versions.query("zz-near alpha", **options)
+    revision, = [hit["node_id"] for hit in before["results"] if "version" in hit]
+    read = versions.graph.get_node_by_id_scoped
+    monkeypatch.setattr(versions.graph, "get_node_by_id_scoped",
+                        lambda node_id, *args, **kwargs: _boom() if node_id == revision else read(node_id, *args, **kwargs))
+    found = versions.query("zz-near alpha", **options)
+    assert [hit["node_id"] for hit in found["results"]] == [hit["node_id"] for hit in before["results"]]
+    assert found["warnings"] == [*before.get("warnings", []), leg_failure.revisions_unread(1)]
+    monkeypatch.setattr(versions.graph, "_available", False)
+    assert [line for line in versions.query("zz-near alpha", **options)["warnings"] if line.startswith("graph")] == [
+        leg_failure.GRAPH_UNAVAILABLE]
+
+
 def test_a_graph_that_the_baseline_turned_off_is_not_a_failure():
     from scripts.search_baseline import NoGraph
 

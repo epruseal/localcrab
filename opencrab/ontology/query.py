@@ -1557,6 +1557,8 @@ class HybridQuery:
             ids += [m.get("node_id") for item in shown for m in (item.get(_FOLDED_MEMBERS) or [])]
             blocks = version.blocks(i for i in ids if is_revision(i))
 
+        unread: set[str] = set()  # The revisions whose node gave no answer about its origin.
+
         def to_result(item: dict[str, Any]) -> QueryResult:
             metadata = dict(item.get("metadata") or {})
             # #1092: the merged metadata can hold the origin of another row, so the shown rows give it below.
@@ -1599,7 +1601,10 @@ class HybridQuery:
                 )
             if not origin and node_props is None and node_id in blocks:
                 # #1120: the source rows of a revision hold no origin. Its node does.
-                origin = _result_text.node_origin(node_id, self._read_node(node_id, pack_ids), metadata.get("pack_id"))
+                revision_props = self._read_node(node_id, pack_ids)
+                if revision_props is None:
+                    unread.add(node_id)
+                origin = _result_text.node_origin(node_id, revision_props, metadata.get("pack_id"))
             if origin:
                 metadata[_provenance.KEY] = origin
             members = item.get(_FOLDED_MEMBERS) or []
@@ -1635,6 +1640,8 @@ class HybridQuery:
         # Convert back to QueryResult
         with span("result_convert"):
             results = [to_result(item) for item in merged[:limit]]
+        if unread and self._graph.available:  # A closed store has its own line already.
+            warnings.append(_leg_failure.revisions_unread(len(unread)))
         return QueryOutcome(results=results, warnings=warnings)
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:

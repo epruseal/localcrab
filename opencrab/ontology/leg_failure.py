@@ -26,6 +26,10 @@ def graph_failed(failed: int, tried: int) -> str:
     return f"graph: neighbour search failed for {failed} of {tried} anchors; related nodes may be missing"
 
 
+def revisions_unread(count: int) -> str:
+    return f"graph: {count} revision nodes could not be read; their results have no provenance"
+
+
 def bm25_failure(warnings: Iterable[str]) -> str | None:
     """Return the line that says that the keyword leg could not search."""
     # The import is here because that module imports query.py, which imports this one.
