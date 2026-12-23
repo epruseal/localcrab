@@ -18,8 +18,10 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -1867,6 +1869,44 @@ def packs_show(pack_id: str) -> None:
     console.print_json(json.dumps(info, ensure_ascii=False, default=str))
 
 
+@contextlib.contextmanager
+def _pack_file(cfg: Any, legacy_name: str, purpose: str | None) -> Iterator[tuple[Path, Any]]:
+    """Bind the SQLite file that a pack maintenance command reads (#686).
+
+    Yields the legacy file and None, or with ``SINGLE_SQLITE_FILE`` the single
+    file and its open shared object. Single mode does not read legacy files in
+    the root. ``purpose`` also holds write.lock to the end of the block. A
+    refused binding or root leaves no write.lock.
+    """
+    from opencrab.locking import write_lock
+    from opencrab.stores._single_file import reject_single_root
+    from opencrab.stores.factory import hold_single_file
+
+    path = Path(cfg.local_data_dir) / legacy_name
+    if not cfg.single_sqlite_file:
+        reject_single_root(cfg.local_data_dir)
+        if not path.exists():
+            console.print(f"[red]{legacy_name} not found: {path}[/red]")
+            raise SystemExit(1)
+    with contextlib.ExitStack() as stack:
+        try:
+            # The single file opens before write.lock (assert_lifetime_lock_order).
+            shared = stack.enter_context(hold_single_file(cfg))
+            if purpose is not None:
+                stack.enter_context(write_lock(cfg.local_data_dir, purpose=purpose))
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            err_console.print(_console_error_text(exc, "red"))
+            raise SystemExit(1) from exc
+        if shared is None:
+            yield path, None
+            return
+        try:
+            yield Path(shared.db_path), shared
+        except Exception as exc:  # noqa: BLE001 -- the unit of work rolled back; report and fail
+            err_console.print("[red]The command failed:[/red]", _console_error_text(exc, "red"))
+            raise SystemExit(1) from exc
+
+
 @packs.command("backfill-pack-id")
 @click.option(
     "--assume-pack-id",
@@ -1901,105 +1941,83 @@ def packs_backfill_pack_id(
     ``--apply`` holds write.lock from the plan to the end of the write (#630).
     It waits for another holder up to WRITE_LOCK_TIMEOUT and exits 1 with the
     holder message on timeout. Other writers wait for this command in turn.
-    A dry run takes no lock.
+    A dry run does not take write.lock.
+
+    The command writes the graph only. With ``SINGLE_SQLITE_FILE`` it writes
+    nothing and exits 1 when a changed row belongs to a pack that cannot take
+    writes (``refused_packs``) or when the plan makes a cross-pack edge
+    (``new_cross_pack_edges``). It leaves version rows alone (#686).
     """
     from opencrab.config import get_settings
-    from opencrab.ontology.pack_provenance import inspect_pack_ids, resolve_backfill_dry_run
+    from opencrab.ontology.pack_provenance import resolve_backfill_dry_run
+    from opencrab.pack import provenance_backfill
 
     cfg = get_settings()
-    db_path = Path(cfg.local_data_dir) / "graph.db"
-    if not db_path.exists():
-        console.print(f"[red]graph.db not found: {db_path}[/red]")
-        raise SystemExit(1)
-
     effective_dry_run, warning = resolve_backfill_dry_run(apply_changes, dry_run)
     if warning:
         console.print(f"[yellow]{warning}[/yellow]")
 
-    # Keep the historical summary counters in the CLI response while the
-    # graph mutation itself is now driven by a frozen, tagged plan. Both
-    # helpers are read-only here; the target store is the only write path.
-    from opencrab.ontology.pack_provenance import _backfill_pack_ids_unlocked
-
-    def read_plan() -> tuple[dict[str, Any], dict[str, Any]]:
-        counts = _backfill_pack_ids_unlocked(
-            db_path, assume_pack_id=assume_pack_id, dry_run=True
-        )
-        return counts, inspect_pack_ids(db_path, assume_pack_id=assume_pack_id)
-
-    if effective_dry_run:
-        counts, plan = read_plan()
-        summary = {**counts, "dry_run": True, **plan}
-    else:
-        from contextlib import ExitStack
-        from dataclasses import asdict
-
-        from opencrab.locking import write_lock
-        from opencrab.stores._single_file import reject_single_root
-        from opencrab.stores.factory import make_graph_store
-
-        # #671: this command plans from the legacy graph.db and doc_store.db files in the root, but the
-        # factory returns stores on the single file. Applying that plan there would write a plan built from
-        # other data. Single mode refuses before write.lock exists.
-        if cfg.single_sqlite_file:
-            err_console.print(
-                "[red]SINGLE_SQLITE_FILE is set: packs backfill-pack-id writes are not supported in "
-                "single mode yet.[/red]"
-            )
-            raise SystemExit(1)
-        # B11: without SINGLE_SQLITE_FILE a single root is refused before the lock exists.
-        reject_single_root(cfg.local_data_dir)
-        # #630: hold write.lock from the plan to the close of the store.
-        # Another writer then cannot change the graph between the plan and
-        # the write, and cannot see this write inside its own hold. The store
-        # bootstrap takes the same lock file again on this thread, which
-        # file_lock allows. Only the acquisition timeout is converted.
-        with ExitStack() as stack:
-            try:
-                stack.enter_context(
-                    write_lock(cfg.local_data_dir, purpose="packs backfill-pack-id")
-                )
-            except TimeoutError as exc:
-                err_console.print(f"[red]{exc}[/red]")
-                raise SystemExit(1) from exc
-            counts, plan = read_plan()
-            graph = make_graph_store(cfg)
-            try:
-                if not graph.available:
-                    raise RuntimeError("target graph store is not available")
-                receipt = (
-                    graph.backfill_pack_provenance(plan["records"])
-                    if plan["records"]
-                    else None
-                )
-                summary = {
-                    **counts,
-                    "dry_run": False,
-                    "receipt": asdict(receipt),
-                    **plan,
-                }
-                # #504: the rows now belong to these packs. A missing registry file has no pack row.
-                gained = {r["proposed_pack_id"] for r in plan["records"]
-                          if "pack_id" in r["allowed_properties_delta"]["set"]}
-                if gained and (Path(cfg.local_data_dir) / "opencrab.db").exists():
-                    from opencrab.pack.ownership import record_pack_write
-                    from opencrab.stores.factory import make_sql_store
-
-                    try:
-                        with contextlib.closing(make_sql_store(cfg)) as sql:
-                            for pack_id in sorted(gained):
-                                record_pack_write(sql, pack_id, ingested=True)
-                    except Exception as exc:  # noqa: BLE001 -- the rows are already stored
-                        err_console.print(
-                            f"[yellow]Pack write times were not recorded: {type(exc).__name__}[/yellow]")
-            finally:
-                graph.close()
+    # #630: hold write.lock from the plan to the close of the store.
+    # Another writer then cannot change the graph between the plan and
+    # the write, and cannot see this write inside its own hold. The store
+    # bootstrap takes the same lock file again on this thread, which
+    # file_lock allows.
+    refused = False
+    with _pack_file(cfg, "graph.db", None if effective_dry_run else "packs backfill-pack-id") as (db_path, shared):
+        if shared is not None:
+            if effective_dry_run:
+                with shared.read_transaction() as conn:
+                    plan = provenance_backfill.plan_single(conn, assume_pack_id)
+                summary = plan.summary
+            else:
+                plan, summary = provenance_backfill.apply_single(cfg, assume_pack_id)
+            refused = plan.refused
+        elif effective_dry_run:
+            summary = provenance_backfill.read_plan(db_path, assume_pack_id)
+        else:
+            summary = _backfill_five_files(cfg, provenance_backfill.read_plan(db_path, assume_pack_id))
 
     console.print_json(json.dumps(summary, ensure_ascii=False))
-    if effective_dry_run:
+    if refused:
+        why = "see refused_packs and new_cross_pack_edges."
+        if not effective_dry_run:
+            err_console.print(f"[red]Nothing was written: {why}[/red]")
+            raise SystemExit(1)
+        console.print(f"[yellow]Dry-run only. --apply refuses this plan: {why}[/yellow]")
+    elif effective_dry_run:
         console.print(
             "[dim]Dry-run only. Re-run with --apply to persist these changes.[/dim]"
         )
+
+
+def _backfill_five_files(cfg: Any, plan: dict[str, Any]) -> dict[str, Any]:
+    """Write one ``backfill-pack-id`` plan to graph.db. The caller holds write.lock."""
+    from dataclasses import asdict
+
+    from opencrab.stores.factory import make_graph_store
+
+    graph = make_graph_store(cfg)
+    try:
+        if not graph.available:
+            raise RuntimeError("target graph store is not available")
+        receipt = asdict(graph.backfill_pack_provenance(plan["records"])) if plan["records"] else None
+        # #504: the rows now belong to these packs. A missing registry file has no pack row.
+        gained = {r["proposed_pack_id"] for r in plan["records"]
+                  if "pack_id" in r["allowed_properties_delta"]["set"]}
+        if gained and (Path(cfg.local_data_dir) / "opencrab.db").exists():
+            from opencrab.pack.ownership import record_pack_write
+            from opencrab.stores.factory import make_sql_store
+
+            try:
+                with contextlib.closing(make_sql_store(cfg)) as sql:
+                    for pack_id in sorted(gained):
+                        record_pack_write(sql, pack_id, ingested=True)
+            except Exception as exc:  # noqa: BLE001 -- the rows are already stored
+                err_console.print(
+                    f"[yellow]Pack write times were not recorded: {type(exc).__name__}[/yellow]")
+    finally:
+        graph.close()
+    return {**plan, "dry_run": False, "receipt": receipt}
 
 
 def _optional_store(cfg: Any, kind: str) -> Any:
@@ -2394,18 +2412,17 @@ def packs_bm25_index_drop(yes: bool) -> None:
 def packs_source_fts_orphans(apply_changes: bool) -> None:
     """Report or delete source FTS rows without a doc_sources row (#642).
 
-    Without ``--apply`` the command opens doc_store.db read-only, takes no
-    lock and changes nothing. ``--apply`` holds write.lock from the first
-    report to the last one, as ``backfill-pack-id`` does (#630). It waits for
-    another holder up to WRITE_LOCK_TIMEOUT and exits 1 on timeout. The JSON
+    Without ``--apply`` the command opens the doc store file read-only, does
+    not take write.lock and changes nothing. ``--apply`` holds write.lock from
+    the first report to the last one, as ``backfill-pack-id`` does (#630). It
+    also takes the single SQLite file (#686). It waits for another holder up to WRITE_LOCK_TIMEOUT and exits 1 on timeout. The JSON
     output holds flags, counts, rowid ranges and the plan of the delete
     statement. It holds no body text and no source_id values. A dry run
     prints one hint line after the JSON. Exit code 3 means that the
     store cannot use its FTS index, or that the final report is not
-    consistent. See docs/issue-642-source-fts-lookup.md.
+    consistent after the delete. A refusal or a failed delete exits 1 and
+    changes nothing. See docs/issue-642-source-fts-lookup.md.
     """
-    from contextlib import ExitStack
-
     from opencrab.config import get_settings
     from opencrab.stores import _source_fts_sqlite as sfts
 
@@ -2413,42 +2430,22 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
     if not cfg.is_local:
         console.print("[red]source-fts-orphans supports the local SQLite doc store only.[/red]")
         raise SystemExit(1)
-    db_path = Path(cfg.local_data_dir) / "doc_store.db"
-    if not db_path.exists():
-        console.print(f"[red]doc_store.db not found: {db_path}[/red]")
-        raise SystemExit(1)
-
-    if not apply_changes:
-        console.print_json(json.dumps({"dry_run": True, **sfts.read_only_report(str(db_path))}))
-        console.print("[dim]Dry-run only. Re-run with --apply to delete the orphan rows.[/dim]")
-        return
-
-    from opencrab.locking import write_lock
-    from opencrab.stores._single_file import reject_single_root
+    from opencrab.stores.factory import make_doc_store
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
-    # #671: same rule as backfill-pack-id. The command reads the legacy doc_store.db in the root, so
-    # single mode refuses before write.lock exists.
-    if cfg.single_sqlite_file:
-        err_console.print(
-            "[red]SINGLE_SQLITE_FILE is set: packs source-fts-orphans writes are not supported in "
-            "single mode yet.[/red]"
-        )
-        raise SystemExit(1)
-    # B11: same rule as backfill-pack-id. A single root is refused before write.lock exists.
-    reject_single_root(cfg.local_data_dir)
-    # #630 pattern: take write.lock first. The store bootstrap takes the same
-    # lock file again on this thread, which file_lock allows. Only the
-    # acquisition timeout is converted.
-    with ExitStack() as stack:
-        try:
-            stack.enter_context(
-                write_lock(cfg.local_data_dir, purpose="packs source-fts-orphans")
-            )
-        except TimeoutError as exc:
-            err_console.print(f"[red]{exc}[/red]")
-            raise SystemExit(1) from exc
-        docs = LocalSQLDocStore(str(db_path))
+    # #630 pattern: --apply takes write.lock first. The store bootstrap takes
+    # the same lock file again on this thread, which file_lock allows.
+    with _pack_file(cfg, "doc_store.db", "packs source-fts-orphans" if apply_changes else None) as (db_path, shared):
+        if not apply_changes:
+            if shared is None:
+                report = sfts.read_only_report(str(db_path))
+            else:
+                with shared.read_transaction() as conn:
+                    report = sfts.report(conn)
+            console.print_json(json.dumps({"dry_run": True, **report}))
+            console.print("[dim]Dry-run only. Re-run with --apply to delete the orphan rows.[/dim]")
+            return
+        docs = LocalSQLDocStore(str(db_path)) if shared is None else make_doc_store(cfg)
         try:
             if not docs.supports_keyword:
                 console.print_json(json.dumps(

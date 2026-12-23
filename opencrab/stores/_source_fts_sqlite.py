@@ -282,11 +282,14 @@ def prune_orphans(conn: sqlite3.Connection) -> dict[str, Any]:
     """Delete the orphan FTS rows. The caller holds a write transaction.
 
     The orphan set comes from this transaction. Returns the number of deleted
-    rows and their rowid bounds.
+    rows and their rowid bounds. Without an orphan it writes nothing.
     """
+    require_layout(conn)
     count, low, high = conn.execute(
         f"SELECT count(*), min(c.id), max(c.id) FROM {CONTENT} AS c WHERE {ORPHAN_CONDITION}"
     ).fetchone()
+    if not count:
+        return {"deleted": 0, "rowid_min": None, "rowid_max": None}
     certificate = _rowid_guard.load(conn, FTS)
     deleted = conn.execute(
         f"DELETE FROM {FTS} WHERE rowid IN "

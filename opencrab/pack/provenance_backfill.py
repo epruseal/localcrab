@@ -1,0 +1,130 @@
+"""``packs backfill-pack-id``의 계획과 단일 SQLite 파일의 적용(#686).
+
+이 명령은 그래프의 ``pack_id``만 채운다. 단일 파일에서는 계획, 확인, 쓰기와 팩의 시각이 트랜잭션 하나다.
+단일 파일의 보통 쓰기가 지키는 것을 이 쓰기도 지킨다. 바뀌는 행의 팩은 쓰기를 받는 팩이어야 하고, 판본이
+소유한 행은 건너뛰며(#808 계약 10절), 엣지와 끝점의 소유가 갈리는 새 엣지를 만들지 않는다(#148).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from opencrab.ontology import pack_provenance
+from opencrab.versions.owned import owned_content_ids, owned_node_ids
+
+
+def read_plan(source: str | Path | sqlite3.Connection, assume_pack_id: str | None) -> dict[str, Any]:
+    """추론 수와 고정한 계획. 둘을 한 스냅숏에서 읽는다."""
+    with pack_provenance.graph_reader(source) as cursor:
+        conn = cursor.connection
+        return {
+            **pack_provenance._backfill_pack_ids_unlocked(conn, assume_pack_id=assume_pack_id),
+            **pack_provenance.inspect_pack_ids(conn, assume_pack_id=assume_pack_id),
+        }
+
+
+@dataclass(frozen=True)
+class SinglePlan:
+    """단일 파일의 계획. ``summary``는 명령의 출력이고 나머지는 적용에 쓴다."""
+
+    summary: dict[str, Any]
+    changes: list[dict[str, Any]]  # 실제로 바뀌는 행. 판본 소유 행은 없다
+    incarnations: dict[str, str]  # 바뀌는 행의 팩 가운데 쓰기를 받는 팩의 세대
+    gained: set[str]  # 새 행을 받는 팩. 옛 별칭만 지우는 팩은 없다
+
+    @property
+    def refused(self) -> bool:
+        return bool(self.summary["refused_packs"] or self.summary["new_cross_pack_edges"])
+
+
+def _gains(record: dict[str, Any]) -> bool:
+    return "pack_id" in record["allowed_properties_delta"]["set"]
+
+
+def _changes(conn: sqlite3.Connection, records: tuple[dict[str, Any], ...]) -> tuple[list[dict[str, Any]], int]:
+    """바뀌는 행과, 판본이 소유해서 건너뛴 행의 수."""
+    changed = [r for r in records if any(r["allowed_properties_delta"].values())]
+    nodes = owned_node_ids(conn, [r["node_id"] for r in changed if r["kind"] == "node"])
+    # 엣지는 개정본에서 나가는 것만 판본 소유다.
+    contents = owned_content_ids(conn, [r["from_id"] for r in changed if r["kind"] == "edge"])
+    kept = [r for r in changed if (r["node_id"] not in nodes if r["kind"] == "node" else r["from_id"] not in contents)]
+    return kept, len(changed) - len(kept)
+
+
+def _pack_states(conn: sqlite3.Connection, packs: set[str]) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """쓰기를 받는 팩의 세대와, 받지 못하는 팩의 이유."""
+    from opencrab.pack.ownership import PACK_STATUS_READY
+
+    rows = {row[0]: tuple(row)[1:] for row in conn.execute(
+        "SELECT p.pack_id, p.status, p.incarnation, EXISTS (SELECT 1 FROM main.pack_delete_operations AS o "
+        "WHERE o.pack_id = p.pack_id AND o.state = 'pending') FROM main.packs AS p")}
+    incarnations, refused = {}, []
+    for pack in sorted(packs):
+        if pack not in rows:
+            refused.append({"pack_id": pack, "reason": "not_registered"})
+            continue
+        status, incarnation, deleting = rows[pack]
+        if status != PACK_STATUS_READY or deleting or not incarnation:
+            reason = "deletion_pending" if deleting else "not_ready" if status != PACK_STATUS_READY else (
+                "incarnation_missing")
+            refused.append({"pack_id": pack, "reason": reason})
+        else:
+            incarnations[pack] = str(incarnation)
+    return incarnations, refused
+
+
+def _new_cross_pack_edges(records: tuple[dict[str, Any], ...]) -> list[dict[str, str]]:
+    """적용하면 엣지와 끝점의 소유가 새로 갈리는 엣지. 이미 갈려 있던 엣지는 세지 않는다.
+
+    계획의 행은 적용 뒤에 소유 팩이 있는 모든 행이다. 갈림이 새로 생기려면 엣지나 그 끝점이 팩을 새로 받아야 한다.
+    """
+    owners = {r["node_id"]: (r["proposed_pack_id"], _gains(r)) for r in records if r["kind"] == "node"}
+    out = []
+    for record in records:
+        if record["kind"] != "edge":
+            continue
+        pack = record["proposed_pack_id"]
+        for end in ("from_id", "to_id"):
+            owner, gained = owners.get(record[end], (pack, False))
+            if owner != pack and (gained or _gains(record)):
+                out.append({"from_id": record["from_id"], "relation": record["relation"], "to_id": record["to_id"],
+                            "pack_id": pack, "endpoint_id": record[end], "endpoint_pack_id": owner})
+    return out
+
+
+def plan_single(conn: sqlite3.Connection, assume_pack_id: str | None) -> SinglePlan:
+    """``conn``의 트랜잭션에서 계획을 만들고 거부할 것을 찾는다. 읽기만 한다."""
+    plan = read_plan(conn, assume_pack_id)
+    changes, skipped = _changes(conn, plan["records"])
+    incarnations, refused = _pack_states(conn, {r["proposed_pack_id"] for r in changes})
+    summary = {**plan, "version_owned_skipped": skipped, "refused_packs": refused,
+               "new_cross_pack_edges": _new_cross_pack_edges(plan["records"])}
+    return SinglePlan(summary, changes, incarnations, {r["proposed_pack_id"] for r in changes if _gains(r)})
+
+
+def apply_single(settings: Any, assume_pack_id: str | None) -> tuple[SinglePlan, dict[str, Any]]:
+    """계획을 다시 만들어 한 작업 단위에서 쓴다. 거부할 것이 있으면 아무것도 쓰지 않는다.
+
+    호출자는 ``hold_single_file`` 아래에서 부른다. 돌려주는 것은 계획과 명령의 출력이다.
+    """
+    from opencrab.pack.ownership import record_pack_write
+    from opencrab.stores.factory import make_graph_store, make_sql_store
+    from opencrab.stores.sql_store import shared_write_unit
+
+    # 저장소는 작업 단위를 열기 전에 만든다.
+    with closing(make_sql_store(settings)) as sql, closing(make_graph_store(settings)) as graph:
+        if not (graph.available and sql.available):
+            raise RuntimeError("the graph store or the pack registry is not available")
+        receipt = None
+        with shared_write_unit(sql) as conn:
+            plan = plan_single(conn, assume_pack_id)
+            if plan.changes and not plan.refused:
+                sql.shared_file.validate_pack_writes(plan.incarnations)
+                receipt = asdict(graph.backfill_pack_provenance(plan.changes))
+                for pack in sorted(plan.gained):
+                    record_pack_write(sql, pack, ingested=True)
+    return plan, {**plan.summary, "dry_run": False, "receipt": receipt}
