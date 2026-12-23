@@ -136,7 +136,9 @@ def test_a_label_that_changed_its_meaning_is_counted(pack, capsys, label, target
 def test_a_citation_of_a_resource_without_evidence_is_counted(pack, capsys):
     pack.edge("p", "d", "CITES")
     pack.edge("p", "l", "constrains")
-    assert "policy→resource  CITES → classifies" in _saved(pack, capsys)
+    out = _saved(pack, capsys)
+    # 같은 라벨은 정규화 목록에도 나오므로 이 목록의 머리도 본다.
+    assert "뜻이 바뀐 라벨 1건" in out and "policy→resource  CITES → classifies" in out
     pack.ev("e", "d", "근거", "본문")
     assert "뜻이 바뀐 라벨" not in _saved(pack, capsys)
 
