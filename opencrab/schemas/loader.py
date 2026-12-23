@@ -21,12 +21,14 @@ from typing import Any
 
 import yaml
 
+from opencrab.common.graph_identity import is_valid_node_type_label
 from opencrab.config import get_settings
 from opencrab.grammar.manifest import NODE_TYPE_SPACE, SPACES
 
 logger = logging.getLogger(__name__)
 
 SCHEMAS_DIR = Path(__file__).parent / "types"
+TYPE_NAME_LIMIT = 64  # the registry column of the PostgreSQL store
 
 
 def installed_dir() -> Path:
@@ -80,10 +82,9 @@ def safe_schema_name(name: Any) -> bool:
     that joins a caller-supplied name onto a directory has to check the name
     first, or the resulting path can address a file outside that directory.
 
-    This is a deny-list, not a character allow-list: unicode type names work
-    today (a pack may legitimately declare a Korean type) and an allow-list
-    would break them. Only what stops the name from denoting an ordinary file
-    inside the directory is rejected.
+    This is a deny-list, not a character allow-list: a pack name may be
+    unicode. Only what stops the name from denoting an ordinary file inside
+    the directory is rejected. ``usable_type_name`` is stricter for types.
 
     ``.`` and ``..`` are named explicitly rather than left to the
     ``PurePath.name`` comparison below: ``PurePosixPath(".").name`` is ``""``
@@ -201,13 +202,27 @@ def _parse(path: Path, _ino: int, _mtime_ns: int, _size: int) -> dict[str, Any] 
         return yaml.safe_load(f)
 
 
+def usable_type_name(name: Any) -> bool:
+    """Return True if a schema pack can declare *name*: the stores can hold it and the grammar does not have it.
+
+    A name from an input row meets this rule before any file is looked up, so a
+    malformed or a very long name is an unknown type and not a file error.
+    """
+    return (
+        safe_schema_name(name)
+        and is_valid_node_type_label(name)
+        and len(name) <= TYPE_NAME_LIMIT
+        and name not in NODE_TYPE_SPACE
+    )
+
+
 def installed_schema(node_type: Any) -> dict[str, Any] | None:
     """Return the schema that adds *node_type* to the grammar, or None.
 
     A type of the grammar never comes from an installed file. A file that does
     not declare its own name, a known space and a property mapping adds nothing.
     """
-    if not safe_schema_name(node_type) or node_type in NODE_TYPE_SPACE:
+    if not usable_type_name(node_type):
         return None
     try:
         schema = load_yaml_schema(installed_dir(), node_type)

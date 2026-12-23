@@ -244,6 +244,17 @@ def test_the_load_reports_changed_types_and_the_install_restores_them(load, caps
         assert "node types changed" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("name", ["\ud800X", "\ud800:X", "가" * 90, "W" * 300, "W" * 5000, "a/b", 7, None])
+@pytest.mark.parametrize("mode", ["full", "incremental"])
+def test_a_malformed_type_name_does_not_stop_the_load(load, capsys, home, name, mode):  # noqa: F811
+    home.mkdir(parents=True)  # 설치한 적이 있는 폴더에서는 긴 이름의 조회가 OSError다.
+    stored, _skipped, _failed = load.nodes([_node("c1", node_type=name), _node("a1")], mode=mode)
+    assert stored >= 1 and _types(load)["a1"] == "Document"
+    out = capsys.readouterr().out
+    assert "node types changed (1)" in out and out.encode()
+    assert not validate_node("resource", name).valid
+
+
 def test_a_full_load_keeps_and_counts_the_types(load, capsys):  # noqa: F811
     pack_registry.install_pack("legal")
     assert load.nodes([*ROWS, _node("s1", node_type="Subscription")]) == (4, 0, 0)

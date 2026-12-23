@@ -754,7 +754,7 @@ def test_the_request_body_and_a_throwaway_pack_id_reach_the_node_schema_check(
 
 
 def test_the_preflight_runs_the_node_schema_check_on_the_properties_of_the_request(schema_calls):
-    """스키마 팩이 TextUnit 스키마를 설치하면 add_node가 거부할 수 있다. 사전 검사도 같은 속성을 검사한다."""
+    """TextUnit에 스키마가 생기면 add_node가 거부할 수 있다. 사전 검사도 같은 속성을 검사한다."""
     from opencrab.pack.source_writer import preflight_source_write
 
     preflight_source_write(

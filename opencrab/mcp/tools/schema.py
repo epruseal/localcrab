@@ -63,7 +63,7 @@ def schema_pack_install(name: str) -> dict[str, Any]:
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Pack name to uninstall."},
-                "force": {"type": "boolean", "description": "Remove edited files, and types that stored nodes use (default false).", "default": False},
+                "force": {"type": "boolean", "description": "Remove edited files, files that another pack wrote, and types that stored nodes use (default false).", "default": False},
             },
             "required": ["name"],
         },

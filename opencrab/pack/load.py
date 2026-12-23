@@ -3027,7 +3027,8 @@ def _require_bound_principal():
 
 
 def _safe_summary_token(value: str) -> str:
-    """Return a bounded token that cannot add a log line."""
+    """Return a bounded token that cannot add a log line and that every output can encode."""
+    value = value.encode("utf-8", errors="replace").decode()
     return re.sub(r"[\x00-\x1f\x7f\x85  ]", "?", value)[:80]
 
 
