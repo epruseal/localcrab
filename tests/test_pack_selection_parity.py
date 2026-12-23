@@ -201,7 +201,7 @@ def _boom_graph(world, kind):
 
 
 @pytest.mark.parametrize("kind", ["none", "unavailable", "raises"])
-def test_unreadable_anchor_leaves_registry_and_manifest_only(world, kind):
+def test_unreadable_anchor_leaves_registry_and_manifest_only(world, kind, caplog):
     _pack(world, "p-one", anchor={"title": "Harbor pilot handbook"})
     _pack(world, "p-two", anchor={"title": "Harbor pilot handbook"})
     _pack(world, "p-row", title="Tide office tables")
@@ -210,6 +210,8 @@ def test_unreadable_anchor_leaves_registry_and_manifest_only(world, kind):
             [("p-one", None), ("p-two", None), ("p-row", "Tide office tables")]]
     infos = pack_registry.load_candidates(rows, str(world.dir), graph)
     assert [p.title for p in infos] == ["", "", "Tide office tables"]
+    # 그래프가 없는 것은 오류가 아니다. 읽기 실패만 경고한다.
+    assert ("pack anchor read failed" in caplog.text) is (kind == "raises")
     # 선택 자체는 실패하지 않는다.
     sel = resolve_packs(
         "tide office tables", None, True, False, str(world.dir), scope=read_scope(world.sql, world.principal),
