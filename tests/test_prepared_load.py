@@ -252,24 +252,24 @@ def test_a_node_dumped_by_another_owner_is_prepared(world, incremental):
 
 
 @pytest.mark.parametrize("incremental", [True, False])
-def test_a_repeated_new_node_with_another_order_of_properties_is_prepared(world, incremental):
-    """지문은 속성의 순서를 보지 않지만 임베딩할 글은 순서를 따른다. 둘째 행도 저장된다."""
+def test_a_repeated_new_node_with_another_order_of_properties_is_embedded_once(world, incremental):
+    """적재기는 id마다 첫 행만 쓴다(#1168). 속성의 순서만 다른 행은 같은 행이다."""
     loads = world()
     nodes = [_node("a", properties={"aa": 1, "bb": 2}), _node("a", properties={"bb": 2, "aa": 1})]
-    assert loads(nodes, [], prepared=True, incremental=incremental)[0][0] == 2
-    assert (len(loads.texts), loads.held) == (2, [])
+    assert loads(nodes, [], prepared=True, incremental=incremental)[0][0] == 1
+    assert (len(loads.texts), loads.held) == (1, [])
 
 
 @pytest.mark.parametrize("incremental", [True, False])
 def test_a_repeated_new_node_with_other_content_is_refused_by_the_loader(world, incremental):
-    """둘째 행은 신원 충돌이다. 헛되이 임베딩할 수 있지만 잠금 앞에서 하고, 결과는 준비하지 않은 적재와 같다."""
+    """적재기는 id마다 첫 행만 쓴다(#1168). 둘째 행의 글은 준비하지도 않는다."""
     results = []
     for prepared in (False, True):
         loads = world()
         results.append((loads([_node("a"), _node("a", label="다른 이름")], [], prepared=prepared,
                               incremental=incremental), loads.rows()))
     assert results[0] == results[1] and results[0][0][0][0] == 1
-    assert loads.held == []
+    assert (len(loads.texts), loads.held) == (1, [])
 
 
 @pytest.mark.parametrize("limit", [0, -1, None, 1.5])

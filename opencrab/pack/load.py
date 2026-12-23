@@ -67,7 +67,7 @@ from opencrab.common.graph_identity import (
 )
 from opencrab.common.pack_tags import RETIRED_KEYS, strip_retired_keys
 from opencrab.grammar.manifest import SPACES, space_for_node_type
-from opencrab.grammar.validator import GrammarValidationError
+from opencrab.grammar.validator import GrammarValidationError, validate_edge
 from opencrab.locking import file_lock, lock_data_dir, write_lock_data_dir
 from opencrab.observability import db_errors
 from opencrab.ontology.builder import OntologyBuilder, load_write_failures
@@ -86,7 +86,7 @@ from opencrab.pack.normalize import (
 )
 from opencrab.pack.ownership import assert_writable, get_pack, in_open_unit, record_pack_write
 from opencrab.pack.prepared_write import PackReplacedError, WritePlan, planned_node, prepared_write
-from opencrab.pack.schema import has_unknown_degree
+from opencrab.pack.schema import has_unknown_degree, unread_chunk_fields, unread_edge_fields
 from opencrab.pack.write_gate import (
     IdentityUnverifiableError,
     IdentityWriteRejectedError,
@@ -355,7 +355,10 @@ def _start_incarnation(builder, principal, pack_name) -> dict[str, str]:
 
 
 class NodeIncrementalResult(tuple):
-    """Keep the seven-value node loader contract and expose error classes."""
+    """Keep the seven-value node loader contract and expose error classes.
+
+    ``repeated_same``와 ``repeated_other``는 앞에 나온 id를 되풀이해 쓰지 않은 행의 수다(#1168). 내용이 다른 행은
+    ``ingest_err``에도 센다."""
 
     def __new__(
         cls,
@@ -363,6 +366,8 @@ class NodeIncrementalResult(tuple):
         *,
         ingest_err: int | None = None,
         cleanup_err: int | None = None,
+        repeated_same: int = 0,
+        repeated_other: int = 0,
     ):
         values = tuple(values)
         if len(values) != 7:
@@ -370,6 +375,8 @@ class NodeIncrementalResult(tuple):
         result = super().__new__(cls, values)
         result.ingest_err = values[4] if ingest_err is None else ingest_err
         result.cleanup_err = 0 if cleanup_err is None else cleanup_err
+        result.repeated_same = repeated_same
+        result.repeated_other = repeated_other
         return result
 
 # 증분 비교의 키 제외는 두 질문으로 판정한다.
@@ -3083,6 +3090,76 @@ def _print_changed_types(pack_name: str, changed: Counter) -> None:
     print(f"    [{_safe_summary_token(pack_name)}] node types changed ({sum(changed.values())}): {summary}", flush=True)
 
 
+def _counted(counts: Counter, limit: int = 8) -> str:
+    """``이름 x건수``를 많은 순서로 잇는다. 넘친 몫은 합계로 적는다."""
+    shown = counts.most_common(limit)
+    text = "; ".join(f"{name} x{count}" for name, count in shown)
+    if len(counts) > len(shown):
+        text += f"; 그 외 {len(counts) - len(shown)}종 {sum(counts.values()) - sum(n for _, n in shown)}건"
+    return text
+
+
+def _refusal(exc: ValueError) -> str:
+    """값 검증이 행을 거부한 까닭(#1168). 입력의 값은 적지 않는다."""
+    if isinstance(exc, IdentityWriteRejectedError):
+        return "신원 충돌"
+    if isinstance(exc, GraphPropertyValidationError):
+        return "예약된 속성 이름 " + ", ".join(f"`{name}`" for name in exc.names) if exc.names else f"값 거부({exc})"
+    return f"값 거부({type(exc).__name__})"
+
+
+def _print_refused_nodes(pack_name: str, refused: Counter, unchangeable: int = 0) -> None:
+    """문법이 아닌 까닭으로 쓰지 않은 노드. ``unchangeable``은 전량 적재가 저장된 노드와 달라 거부당한 수다(#1168)."""
+    name = _safe_summary_token(pack_name)
+    if refused:
+        print(f"    [{name}] 노드 거부 {sum(refused.values())}건: {_counted(refused)}", flush=True)
+    if unchangeable:
+        print(f"    [{name}] 저장된 노드와 내용이 다르다 {unchangeable}건. 전량 적재는 저장된 노드를 바꾸지 않는다. "
+              "증분으로 적재한다", flush=True)
+
+
+def _print_unread_fields(pack_name: str, kind: str, home: str, fields: Counter) -> None:
+    """저장하지 않은 최상위 필드를 이름마다 센다(#1168)."""
+    if fields:
+        named = Counter({_safe_summary_token(str(key)): count for key, count in fields.items()})
+        print(f"    [{_safe_summary_token(pack_name)}] {kind} 행의 최상위 필드를 저장하지 않았다({home}에 넣는다): "
+              f"{_counted(named, 40)}", flush=True)
+
+
+class _FirstRows:
+    """한 번의 적재에서 id마다 첫 행만 쓴다(#1168). 뒤 행은 첫 행과 내용이 같은지만 본다."""
+
+    def __init__(self) -> None:
+        self._first: dict[Any, object] = {}
+        self.same = 0
+        self.other: list[str] = []
+
+    def repeats(self, row_id, content) -> str | None:
+        """처음 나온 id면 ``None``, 아니면 첫 행과 견준 ``same``이나 ``other``다."""
+        try:
+            digest: object = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).digest()
+        except RecursionError:
+            digest = object()  # 견줄 수 없으면 다른 것으로 본다.
+        first = self._first.setdefault(row_id, digest)
+        if first is digest:
+            return None
+        if first == digest:
+            self.same += 1
+            return "same"
+        self.other.append(str(row_id))
+        return "other"
+
+    def report(self, pack_name: str, kind: str) -> None:
+        name = _safe_summary_token(pack_name)
+        if self.same:
+            print(f"    [{name}] 앞 행과 같은 {kind} 행 {self.same}건을 넘어갔다", flush=True)
+        if self.other:
+            ids = ", ".join(_safe_summary_token(row_id) for row_id in self.other[:8])
+            more = f" 그 외 {len(self.other) - 8}건" if len(self.other) > 8 else ""
+            print(f"    [{name}] id가 같고 내용이 다른 {kind} 행 {len(self.other)}건을 쓰지 않았다(첫 행을 쓴다): "
+                  f"{ids}{more}", flush=True)
+
+
 class _SkippedNode(tuple):
     """문법 위반으로 건너뛴 노드의 `id_map` 값이다. 보통의 `(space, node_type)`과 같게 비교되고 풀린다.
 
@@ -3145,16 +3222,26 @@ def load_nodes(
 
     단일 SQLite에서 도중에 팩이 다시 만들어지면 남은 행은 저장되지 않고 err로 센다(#732). 문법이나 식별 검증에
     걸린 행은 그때도 skip이다. 쓸 수 없는 팩이면 첫 행 전에 ``PackNotFoundError``나 ``PackForbiddenError``로
-    끝난다."""
+    끝난다.
+
+    id마다 첫 행만 쓴다. 내용이 같은 뒤 행은 세지 않고, 다른 뒤 행은 쓰지 않고 err로 센다(#1168). 저장된 노드와
+    내용이 다른 노드도 err다. 전량 적재는 저장된 노드를 바꾸지 않는다."""
     require_live_data("load_nodes")
-    ok = skip = err = 0
+    ok = skip = err = unchangeable = 0
     grammar_reasons: Counter = Counter()
+    refused: Counter = Counter()
     changed_types: Counter = Counter()
+    first_rows = _FirstRows()
 
     started = _start_incarnation(builder, _require_bound_principal(), pack_name)
     check_data_dir(builder._sql, builder._graph, builder._docs, builder._vec)
     for row in _iter_input(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
         space, node_type, node_id, props = transform_node(pack_name, row)
+        if repeated := first_rows.repeats(node_id, (space, node_type, props)):
+            if repeated == "other":
+                err += 1
+                log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, node_id)
+            continue
         id_map[node_id] = (space, node_type)
         if (given := row.get("node_type", "Concept")) != node_type:
             changed_types[str(given), node_type] += 1
@@ -3183,7 +3270,12 @@ def load_nodes(
             log.warning("노드 신원 확인 실패 %s: %s", node_id, exc)
         except ValueError as ve:
             skip += 1
+            refused[_refusal(ve)] += 1
             log.debug("노드 검증 skip %s (%s/%s): %s", node_id, space, node_type, ve)
+        except NodeIdentityConflict:
+            err += 1
+            unchangeable += 1
+            log.warning("노드 %s/%s/%s reason=stored_node_differs", space, node_type, node_id)
         except Exception as exc:
             err += 1
             log.warning("노드 오류 %s: %s", node_id, exc)
@@ -3193,6 +3285,8 @@ def load_nodes(
             print(f"    …노드 {done} (ok={ok} skip={skip} err={err})", flush=True)
 
     _print_node_skip_reasons(pack_name, grammar_reasons)
+    _print_refused_nodes(pack_name, refused, unchangeable)
+    first_rows.report(pack_name, "노드")
     _print_changed_types(pack_name, changed_types)
     return ok, skip, err
 
@@ -3633,6 +3727,8 @@ def load_nodes_incremental(
     require_live_data("load_nodes_incremental")
     n_new = n_chg = n_same = skip = ingest_err = cleanup_err = 0
     grammar_reasons: Counter = Counter()
+    refused: Counter = Counter()
+    first_rows = _FirstRows()
     changed_types: Counter = Counter()
     n_doc_recovered = 0
     vec_unrecovered = 0  # #377: 판정 시점에 벡터 존재를 확인 못 한 same-후보 입력 행 수
@@ -3762,6 +3858,12 @@ def load_nodes_incremental(
             # 아직 쓰지 않은 개정본으로 가는 엣지를 skip이 아니라 err로 세려고 끝점을 기억한다(#1023).
             # 저장된 개정본은 load_edges가 저장소에서 찾는다(#1048).
             id_map[node_id] = (space, node_type)
+            continue
+        if repeated := first_rows.repeats(node_id, (space, node_type, props)):
+            # 뒤 행을 쓰면 적재할 때마다 첫 행과 서로를 바꾼다(#1168).
+            if repeated == "other":
+                ingest_err += 1
+                log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, node_id)
             continue
         id_map[node_id] = (space, node_type)
         bypack_ids.add(node_id)  # add 성공 여부와 무관하게 항상(엣지 endpoint·삭제 대조용)
@@ -3967,12 +4069,14 @@ def load_nodes_incremental(
                 log.warning("노드 신원 확인 실패 %s: %s", node_id, exc)
         except IdentityWriteRejectedError as ve:
             skip += 1
+            refused[_refusal(ve)] += 1
             if shared is not None:
                 log.warning("노드 신원 충돌 %s/%s/%s reason=node_identity_conflict", space, node_type, node_id)
             else:
                 log.debug("노드 검증 skip %s (%s/%s): %s", node_id, space, node_type, ve)
         except ValueError as ve:
             skip += 1
+            refused[_refusal(ve)] += 1
             if shared is not None:
                 log.debug("노드 검증 %s/%s/%s reason=validation_rejected", space, node_type, node_id)
             else:
@@ -4076,12 +4180,16 @@ def load_nodes_incremental(
                 log.warning("구 타입 행 스윕 삭제(%s) %s(%s)", pack_name, node_id, stale_type)
 
     _print_node_skip_reasons(pack_name, grammar_reasons)
+    _print_refused_nodes(pack_name, refused)
+    first_rows.report(pack_name, "노드")
     _print_changed_types(pack_name, changed_types)
     err = ingest_err + cleanup_err
     return NodeIncrementalResult(
         (n_new, n_chg, n_same, skip, err, bypack_ids, vec_unrecovered),
         ingest_err=ingest_err,
         cleanup_err=cleanup_err,
+        repeated_same=first_rows.same,
+        repeated_other=len(first_rows.other),
     )
 
 
@@ -4188,7 +4296,8 @@ def load_edges(
 
     `counters`는 출력 인자다(`applied`, `reasons`와 같은 관용). 교체한 행 수를
     `counters["replaced"]`에 더한다. 교체 행은 ok 에도 센다(replaced 는 ok 의 부분집합). 보내지 않은 행 수는
-    `counters["same"]`에 더한다. 건수가 있으면 각각 요약 한 줄을 출력한다.
+    `counters["same"]`에 더한다. 건수가 있으면 각각 요약 한 줄을 출력한다. 저장하지 않은 최상위 필드의 수는
+    `counters["unread_fields"]`에 더하고 요약에 이름마다 적는다(#1168).
 
     skip·err 사유를 (종류, 원라벨, from_space, to_space)로 집계해 **호출부와 무관하게** 요약을
     출력한다 — 사유가 log.debug 뿐이라 미적재 엣지가 카운트만 남고 원인이 증발하던 것을 막는다
@@ -4265,7 +4374,8 @@ def load_edges(
             except ValueError as ve:
                 skip += 1
                 identity = shared_edges and isinstance(ve, IdentityWriteRejectedError)
-                reasons[("신원 충돌" if identity else "grammar 위반",
+                legal = validate_edge(from_space, to_space, relation)
+                reasons[(_refusal(ve) if legal else "grammar 위반",
                          f'{raw_label}→{relation}', from_space, to_space)] += 1
                 if identity:
                     log.warning("엣지 신원 충돌 %s/%s-%s->%s/%s reason=edge_identity_conflict", from_space, src_id, relation, to_space, tgt_id)
@@ -4285,7 +4395,9 @@ def load_edges(
                     log.warning("엣지 오류 %s->%s: %s", src_id[:8], tgt_id[:8], exc)
 
     rows: list[tuple] = []
+    unread: Counter = Counter()
     for row in _iter_input(edges_file):  # shard-aware 논리 스트림
+        unread.update(unread_edge_fields(row))
         raw_label = row.get("label") or row.get("relation") or ""
         src_id    = row.get("source_id") or row.get("from_id") or ""
         tgt_id    = row.get("target_id") or row.get("to_id")   or ""
@@ -4342,6 +4454,10 @@ def load_edges(
     if applied is not None:
         applied |= former_keys - moved
 
+    _print_unread_fields(pack_name, "엣지", "properties", unread)
+    if unread and counters is not None:
+        counters["unread_fields"] += unread.total()
+
     if n_same:
         if counters is not None:
             counters["same"] += n_same
@@ -4388,6 +4504,8 @@ def load_chunks(
     sql,
 ) -> tuple[int, int]:
     """청크 적재. 반환: (ok, err)
+
+    id마다 첫 행만 쓴다. 글과 메타데이터가 같은 뒤 행은 세지 않고, 다른 뒤 행은 err로 센다(#1168).
 
     `sql`(등록부 스토어)은 **키워드 전용 필수 인자**다(#205). 기본값을 주는 순간
     "주어지면 인가한다" 가 되는데, 그건 #204 에서 신원 축에서 되돌린 fail-open 과
@@ -4443,7 +4561,8 @@ def load_chunks(
     def ingested():
         record_pack_write(sql, pack_name, ingested=True, row=pack_row)
 
-    seen_ids: set[str]  = set()   # 중복 청크 ID dedup
+    first_rows = _FirstRows()
+    unread: Counter = Counter()
     b_texts: list[str]  = []
     b_ids:   list[str]  = []
     b_metas: list[dict] = []
@@ -4559,11 +4678,14 @@ def load_chunks(
 
     for row in _iter_input(chunks_file):  # shard-aware 논리 스트림
             chunk_id = row["id"]
-            # 중복 ID skip (첫 등장만 유지)
-            if chunk_id in seen_ids:
-                log.debug("청크 중복 ID skip: %s", chunk_id)
+            unread.update(unread_chunk_fields(row))
+            meta: dict = transform_chunk_meta(pack_name, row)
+            # 예약 id는 쓰지 않으므로 견주지 않는다.
+            if repeated := first_rows.repeats(chunk_id, None if is_reserved_id(chunk_id) else (row["text"], meta)):
+                if repeated == "other":
+                    err += 1
+                    log.warning("청크(%s) %s reason=duplicate_id", pack_name, chunk_id)
                 continue
-            seen_ids.add(chunk_id)
             if is_reserved_id(chunk_id):
                 # 판본 소유 id의 접두사는 판본 쓰기만 쓴다. 쓰기 전에 거부한다(#808 계약 W-07).
                 err += 1
@@ -4572,8 +4694,7 @@ def load_chunks(
             # #110: 전량 적재기는 라이브 값을 읽지 않는다. 유효한 원본 space, 없으면 evidence 를 넣고
             # 기존 레코드 위 재적재는 라이브의 비기본 space 를 이 결과로 바꾼다.
             # 결정기는 원본 row 를 읽고 변환 사본의 space 는 참조하지 않는다.
-            meta: dict = with_chunk_space(
-                transform_chunk_meta(pack_name, row), resolve_chunk_space(row))
+            with_chunk_space(meta, resolve_chunk_space(row))
             b_texts.append(row["text"])
             b_ids.append(chunk_id)
             b_metas.append(meta)
@@ -4581,6 +4702,8 @@ def load_chunks(
                 flush()
 
     flush()
+    _print_unread_fields(pack_name, "청크", "metadata", unread)
+    first_rows.report(pack_name, "청크")
     return ok, err
 
 
@@ -4600,7 +4723,7 @@ def load_chunks_incremental(
 
     반환: (c_new, c_txt, c_meta, c_same, err, bypack_ids, vec_unrecovered)
     - c_meta: 텍스트 불변·메타 변경 행 중 `rewrite_source_metadata` 가 정상 반환한 행만 센다.
-    - err: 처리하지 못한 청크 수.
+    - err: 처리하지 못한 청크 수. 앞에 나온 id를 되풀이했고 글이나 메타데이터가 다른 행도 센다(#1168).
 
     열거 실패(#425): 시작 열거가 백엔드 오류로 실패하면 `_live_vec_ids_or_unconfirmed`
     가 "벡터 상태 미확인"으로 접는다. 적재는 끝까지 가고, 열거 결과로 존재를
@@ -4661,7 +4784,8 @@ def load_chunks_incremental(
     def ingested():
         record_pack_write(sql, pack_name, ingested=True, row=pack_row)
 
-    seen_ids: set[str]  = set()   # 중복 청크 ID dedup
+    first_rows = _FirstRows()
+    unread: Counter = Counter()
     bypack_ids: set[str] = set()
     b_texts: list[str]  = []
     b_ids:   list[str]  = []
@@ -4799,11 +4923,14 @@ def load_chunks_incremental(
 
     for row in _iter_input(chunks_file):  # shard-aware 논리 스트림
             chunk_id = row["id"]
-            # 중복 ID skip (첫 등장만 유지)
-            if chunk_id in seen_ids:
-                log.debug("청크 중복 ID skip: %s", chunk_id)
+            unread.update(unread_chunk_fields(row))
+            meta: dict = transform_chunk_meta(pack_name, row)
+            # 예약 id는 쓰지 않으므로 견주지 않는다.
+            if repeated := first_rows.repeats(chunk_id, None if is_reserved_id(chunk_id) else (row["text"], meta)):
+                if repeated == "other":
+                    err += 1
+                    log.warning("청크(%s) %s reason=duplicate_id", pack_name, chunk_id)
                 continue
-            seen_ids.add(chunk_id)
             if is_reserved_id(chunk_id):
                 # 판본 소유 id의 접두사는 판본 쓰기만 쓴다(#808 계약 10.3절).
                 reserved_skips += 1
@@ -4815,9 +4942,7 @@ def load_chunks_incremental(
             # #110: 라이브 조회 직후, 분기 선택 앞에서 space 를 한 번 결정한다. 비교와
             # 모든 쓰기 큐가 같은 meta 를 쓴다(원본 유효값 > 라이브 유효값 > evidence).
             # 결정기는 원본 row 를 읽고 변환 사본의 space 는 참조하지 않는다.
-            meta = with_chunk_space(
-                transform_chunk_meta(pack_name, row),
-                resolve_chunk_space(row, live[1] if live is not None else None))
+            with_chunk_space(meta, resolve_chunk_space(row, live[1] if live is not None else None))
 
             change = _chunk_text_change(live, row["text"])
             if change is not None:
@@ -4906,6 +5031,8 @@ def load_chunks_incremental(
                 flush()
 
     flush()
+    _print_unread_fields(pack_name, "청크", "metadata", unread)
+    first_rows.report(pack_name, "청크")
     if reserved_skips:
         print(f"    청크(증분) reason=reserved_id 건너뜀 {reserved_skips}", flush=True)
     if vec_unrecovered:
@@ -5030,9 +5157,14 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
         doc_fps = _doc_node_fingerprints(docs, pack_name) if item.nodes_file is not None else None
         vec_set = live["vec_ids"] if live["vec_ids_confirmed"] else None
 
+    written: set = set()
+
     def node_text(row) -> str:
         """이 행을 적재할 때 임베딩할 글. 임베딩하지 않으면 빈 글이다."""
         space, node_type, node_id, props = transform_node(pack_name, row)
+        if node_id in written:
+            return ""  # 적재기는 id마다 첫 행만 쓴다(#1168).
+        written.add(node_id)
         stored = live["nodes"].get(node_id)
         if item.incremental:
             if stored is not None:

@@ -1148,7 +1148,7 @@ class TestLoadChunks:
                          [_chunk(1, "처음"), _chunk(1, "나중"), _chunk(2)])
         vec = _RecordingVec()
         ok, err = pack_load.load_chunks("pack-1", f, vec, docs, sql=pack_sql)
-        assert (ok, err) == (2, 0), "중복 ID 가 dedup 되지 않았다"
+        assert (ok, err) == (2, 1), "글이 다른 둘째 행은 쓰지 않고 err로 센다(#1168)"
         assert vec.ids == ["c1", "c2"]
 
     def test_batch_boundary_flushes(self, live, tmp_path, pack_sql):
