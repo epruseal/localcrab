@@ -1283,21 +1283,18 @@ def _rank_packs(
     two paths give one pack the same score and order (#91).
     """
     from opencrab.config import get_settings
-    from opencrab.ontology.pack_registry import load_candidates, score_pack
+    from opencrab.ontology.pack_registry import load_candidates, score_packs
 
     shown = {item["pack_id"]: item for item in enriched}
     rows = [row for row in registry_rows if row["pack_id"] in shown]
-    scored: list[dict[str, Any]] = []
-    for info in load_candidates(rows, get_settings().local_data_dir, graph):
-        score, matched = score_pack(query, info)
-        if score > 0.0:
-            scored.append({**shown[info.pack_id], "score": score, "matched": matched})
-
     # (score desc, pack_id asc) -- same ordering whether node counts are
     # known or not (#146 C: node_count is no longer part of the tie-break,
     # since it can be null).
-    scored.sort(key=lambda p: (-p["score"], p["pack_id"]))
-    return scored
+    return [
+        {**shown[info.pack_id], "score": score, "matched": matched}
+        for info, score, matched in score_packs(
+            query, load_candidates(rows, get_settings().local_data_dir, graph))
+    ]
 
 
 def _write_reserved_anchor(

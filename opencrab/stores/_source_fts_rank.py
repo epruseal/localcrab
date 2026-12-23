@@ -20,7 +20,6 @@ transaction: every statement of one search must see one snapshot.
 from __future__ import annotations
 
 import math
-import re
 import sqlite3
 import threading
 from array import array
@@ -31,6 +30,7 @@ from typing import Any
 
 import numpy as np
 
+from opencrab.ontology.text_cues import words_and_names
 from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS
@@ -43,6 +43,8 @@ B = 0.75
 # binary, so weight * count is exact, and the formula stays in its linear part
 # for every count that a row can hold.
 INVERT_WEIGHT = 2.0 ** -30
+# What a row that has only the joined form ("ZX90R에서") of a name gets, against a row with the name (#1062).
+JOINED_PHRASE_WEIGHT = 0.7
 # Largest distance from an integer that the inverted count may have. The
 # relative error of the inversion is a few ulp, so the absolute error stays far
 # below this value for counts up to about 10**9.
@@ -275,9 +277,14 @@ class _Bound:
         return rows
 
 
-def phrases(query: str) -> list[str]:
-    """Return the quoted FTS5 phrase of each ``\\w+`` token, in query order."""
-    return [f'"{token}"' for token in re.findall(r"\w+", query or "", flags=re.UNICODE)]
+def phrases(query: str) -> list[tuple[str, str | None]]:
+    """Return the quoted FTS5 phrase of each ``\\w+`` token, in query order.
+
+    A name with a particle ("ZX90R에서") gives the phrase of the name and the
+    phrase of the joined form (#1062). A row gets the better one. Another token
+    gives ``None`` as the second phrase. No phrase can hold a quote or an operator.
+    """
+    return [(f'"{name or token}"', f'"{token}"' if name else None) for token, name in words_and_names(query or "")]
 
 
 def idf(n_rows: int, n_hits: int) -> float:
@@ -574,7 +581,7 @@ def rank(
     avgdl_whole = float(tokens_whole) / float(n_whole)
     # Per distinct phrase: positions in ``in_scope`` of the matching rows and their counts.
     found: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for phrase in dict.fromkeys(quoted):
+    for phrase in dict.fromkeys(phrase for pair in quoted for phrase in pair if phrase):
         matched = conn.execute(
             f"SELECT rowid, bm25({FTS}, 0.0, :weight) FROM {FTS} WHERE {FTS} MATCH :match",
             {"weight": INVERT_WEIGHT, "match": phrase},
@@ -604,14 +611,23 @@ def rank(
     avgdl_scope = float(in_scope.tokens) / float(n_scope)
     norm = 1 - B + B * in_scope.lengths[candidates] / avgdl_scope
     scores = np.zeros(len(candidates))
-    for phrase in quoted:
+
+    def part(phrase: str, phrase_idf: float) -> np.ndarray:
         where, counts = found[phrase]
         freq = np.zeros(len(candidates))
         slot, present = _locate(candidates, where)
         freq[slot[present]] = counts[present]
-        phrase_idf = idf(n_scope, len(where))
         # FTS5 operation order: score += idf * ((f * (k1 + 1)) / (f + k1 * norm)).
-        scores = scores + phrase_idf * ((freq * (K1 + 1.0)) / (freq + K1 * norm))
+        return phrase_idf * ((freq * (K1 + 1.0)) / (freq + K1 * norm))
+
+    for phrase, joined in quoted:
+        phrase_idf = idf(n_scope, len(found[phrase][0]))
+        best = part(phrase, phrase_idf)
+        if joined is not None:
+            # The joined form is often rarer than the name, but it does not say more.
+            joined_idf = min(phrase_idf, idf(n_scope, len(found[joined][0])))
+            best = np.maximum(best, part(joined, JOINED_PHRASE_WEIGHT * joined_idf))
+        scores = scores + best
     rowids = in_scope.rowids[candidates]
     order = np.lexsort((rowids, -scores))
     return Ranked(rowids[order], scores[order], in_scope.pack_index[candidates][order],
