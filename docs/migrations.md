@@ -621,8 +621,9 @@ opencrab status
 
 ### MCP 호출자가 확인할 것
 
-- 인자의 값도 도구의 `inputSchema`와 대조한다(#1148). 글자 자리의 수, 참거짓 자리의 0과 1이나 `"true"`, 목록 자리의 글자, 허용 값에 없는 공간 이름과 `change_type`은 실행하기 전에 오류다. 예전에는 글자로 바꿔 쓰거나 0건, 다른 답을 주었다. 선택 인자의 `null`과 5.0 같은 정수는 그대로 받는다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#toolscall-인자-검증-627-1148)에 있다.
+- 인자의 값도 도구의 `inputSchema`와 대조한다(#1148). 글자 자리의 수, 참거짓 자리의 0과 1이나 `"true"`, 목록 자리의 글자, 허용 값에 없는 공간 이름과 `change_type`은 실행하기 전에 오류다. 예전에는 글자로 바꿔 쓰거나 0건, 다른 답을 주었다. 5.0 같은 정수는 그대로 받는다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#toolscall-인자-검증-627-1148)에 있다.
 - 공백뿐인 `question`은 오류다. `offset`이 `limit` 이상이거나 80보다 큰 `limit`으로 재순위의 상한 80건이 차면 `ontology_query`의 `warnings`가 알린다. `ontology_list_nodes`와 `ontology_list_edges`에 쓸 수 없는 `pack_id`를 주면 `warnings`가 있다(#1148).
+- 선택 인자의 `null`은 생략과 같다(#1177). `ontology_query`의 `use_bm25`, `use_fts`, `use_rerank`, `include_pack_provenance`, `include_canonical_ids`와 `pack_create`, `pack_ingest`의 `text_as_node`는 기본값이 참인데 예전에는 `null`을 거짓으로 읽었다. 끄려면 `false`를 보낸다. `limit`과 `offset`의 `null`은 오류였고 이제 기본값이다.
 - 도구 인자를 100단계보다 깊이 중첩하면 저장하지 않고 이유가 있는 오류를 돌려준다(#1010). 예전에는 950단계 근처까지 저장했다.
 - `pack_ingest`와 `pack_create`의 `text_ingested`는 이제 저장소가 본문을 확인했을 때만 true다(#1011). 1.4.0은 저장을 시도하기만 해도 true였다. 새로 false가 되는 결과는 모두 전에도 `status: "partial"`이었다. 뜻은 [MCP 문서](./mcp-protocol-compat.md#pack_ingest의-text_ingested와-refused)에 있다.
 - `pack_ingest`의 partial 결과에 `refused`가 더 있을 수 있다. `retryable`과 `reject_codes`는 그대로다.

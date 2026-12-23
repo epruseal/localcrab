@@ -411,12 +411,18 @@ def _value_rule(value: Any, schema: dict[str, Any]) -> str | None:
     return None
 
 
-def _whole_numbers(input_schema: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
-    """정수 자리의 2.0을 2로 바꾼 사본이다. 도구 함수는 정수만 받는다."""
+def _handler_arguments(input_schema: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+    """도구 함수에 넘길 인자의 사본이다.
+
+    선택 인자의 ``null``은 뺀다(#1177). 함수의 기본값이 뜻을 정하므로 ``null``과 생략이 같다.
+    정수 자리의 2.0은 2로 바꾼다. 함수는 정수만 받는다.
+    """
     properties = input_schema.get("properties", {})
+    required = input_schema.get("required", [])
     return {
         key: int(value) if isinstance(value, float) and "integer" in str(properties[key].get("type")) else value
         for key, value in arguments.items()
+        if value is not None or key in required
     }
 
 
@@ -441,7 +447,7 @@ def _tool_argument_error(
     unexpected = [key for key in arguments if key not in properties]
     required = input_schema.get("required", [])
     missing = [key for key in required if key not in arguments]
-    # 선택 인자의 null과, enum이 있는 선택 인자의 빈 글자는 도구가 판단한다. 클라이언트가 "없음"을 그렇게 적는다.
+    # 선택 인자의 null은 생략과 같다(#1177). enum이 있는 선택 인자의 빈 글자는 도구가 판단한다.
     invalid = {
         key: rule
         for key, value in arguments.items()
@@ -685,7 +691,7 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
     argument_error = _tool_argument_error(name, spec.schema.get("inputSchema", {}), arguments)
     if argument_error is not None:
         raise argument_error
-    arguments = _whole_numbers(spec.schema.get("inputSchema", {}), arguments)
+    arguments = _handler_arguments(spec.schema.get("inputSchema", {}), arguments)
 
     # Step 4: execute.
     try:

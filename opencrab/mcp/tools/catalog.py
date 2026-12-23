@@ -39,10 +39,9 @@ _NOTE = (
         "inputSchema": {
             "type": "object",
             "properties": {
-                # Every property allows explicit null: the handler treats
-                # JSON null as "omitted" (sibling-handler convention), and
-                # the PUBLIC schema must say so or schema-validating clients
-                # would reject calls the server accepts ([R3-1]).
+                # Every property allows explicit null. ``dispatch_tool`` reads
+                # null as "omitted" (#1177), and the PUBLIC schema must say so
+                # or schema-validating clients would reject the call ([R3-1]).
                 "query": {
                     "type": ["string", "null"],
                     "description": (
@@ -92,8 +91,7 @@ def tool_search(
     earlier response; they grant no execution rights -- invocation
     still goes through ``tools/call`` and ``dispatch_tool``'s own gate.
     """
-    # Explicit JSON null == omitted for every parameter (design [R2-1]). ``dispatch_tool``
-    # compares the other values with the inputSchema, but it passes an empty text (#1148).
+    # ``dispatch_tool`` compares the values with the inputSchema, but it passes an empty text (#1148).
     if access == "":
         return {"error": "access must be 'read', 'write', 'admin' or null"}
     from opencrab.auth import current_principal

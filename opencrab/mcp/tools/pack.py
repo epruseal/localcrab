@@ -1375,7 +1375,7 @@ def content_pack_list(
         agg = graph_agg.get(pid)
         if node_count_known:
             node_count = agg["node_count"] if agg else 0
-            if node_count < (min_nodes or 0):
+            if node_count < min_nodes:
                 continue
         else:
             node_count = None

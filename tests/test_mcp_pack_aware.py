@@ -92,9 +92,7 @@ def test_query_limit_rejected_before_context(limit):
 
     with patch.object(tools, "_get_context") as context:
         response = tools.ontology_query("q", limit=limit)
-        if limit is None:  # The null of an optional argument reaches the function.
-            assert tools.dispatch_tool("ontology_query", {"question": "q", "limit": limit}) == response
-        else:
+        if limit is not None:  # The null of an optional argument is an omitted argument (#1177).
             with pytest.raises(tools.ToolArgumentError, match="'limit' must be"):
                 tools.dispatch_tool("ontology_query", {"question": "q", "limit": limit})
 
