@@ -34,6 +34,7 @@ from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
 from opencrab.cli import main
+from opencrab.ontology.extractor import ExtractionResult
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -270,15 +271,18 @@ class TestCliWriteActor:
         assert "opencrab init" in result.output
         assert "Traceback" not in result.output
 
-    def test_extract_dry_run_needs_no_local_user(self, env, src_dir):
+    def test_extract_dry_run_needs_no_local_user(self, env, src_dir, monkeypatch):
         """--dry-run writes nothing; requiring a principal there would break a
         command that works today."""
         (src_dir / "a.md").write_text("x")
+        monkeypatch.setattr("opencrab.ontology.extractor.LLMExtractor.__init__", lambda self, **_options: None)
+        monkeypatch.setattr("opencrab.ontology.extractor.LLMExtractor.extract_from_file",
+                            lambda _self, path: ExtractionResult(source_id=str(path), nodes=[], edges=[]))
         before = os.listdir(env)
         result = CliRunner().invoke(
             main, ["extract", str(src_dir / "a.md"), "--dry-run", "--api-key", "sk-test"]
         )
-        assert "Extracting ontology from 1 file(s)" in result.output, result.output
+        assert result.exit_code == 0 and "nodes=0 edges=0" in result.output, result.output
         assert "opencrab init" not in result.output
         assert os.listdir(env) == before
 

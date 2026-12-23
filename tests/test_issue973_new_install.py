@@ -258,6 +258,24 @@ def test_what_starts_with_separate_files(new) -> None:
         assert not starts_as_one_file(settings_for(new, **values)), values
 
 
+def test_status_does_not_make_the_folder(new) -> None:
+    from click.testing import CliRunner
+
+    from opencrab.cli import main
+
+    new.rmdir()
+    result = CliRunner().invoke(main, ["status"])
+    assert result.exit_code == 1 and "opencrab init" in result.output, result.output
+    assert not new.exists()
+
+
+def test_the_settings_in_hand_see_the_new_root(new) -> None:
+    from opencrab.stores.single_create import create_root
+
+    settings = settings_for(new)
+    assert create_root(settings, issue_token=False) and settings.single_sqlite_file == str(new / "single.db")
+
+
 @pytest.mark.parametrize("start", ["init", "first_start", "status"])
 @pytest.mark.parametrize("name", ["mine.db", "vectors.db", "billing.db-journal", "delete-pack-journals/a", "manifest.json"])
 def test_a_folder_that_lost_its_databases_is_refused(new, monkeypatch, start, name) -> None:
