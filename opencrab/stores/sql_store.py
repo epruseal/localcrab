@@ -507,6 +507,9 @@ class SQLStore:
             if self._is_sqlite:
                 enable_sqlite_fk(self._engine)
 
+            if self._provided_engine is None and self._refusal_db_path not in (None, ":memory:"):
+                self._register_root_check()
+
             if self._open_refusal is not None:
                 # 판정하지 못한 파일은 열지 않는다. 엔진은 남긴다(REST 인증이 `_engine`을 직접 쓴다). 이 엔진의
                 # 새 연결마다 검사를 다시 해서 `_engine`을 쓰는 모든 호출자가 표식 있는 파일을 열지 못하게 한다.
@@ -560,6 +563,24 @@ class SQLStore:
         if not {"is_default", "status", "ingested_at"} <= columns:
             return None
         return {}
+
+    def _register_root_check(self) -> None:
+        """새 연결을 만들거나 풀에서 꺼낼 때마다 폴더가 단일 파일이 되었는지 본다(#973).
+
+        롤백 저널의 DB는 쉬는 연결이 잠금을 쥐지 않는다. 그래서 가져오기가 이 프로세스를 알아보지 못한다. 검사하지
+        않으면 옮긴 옛 파일에 쓴다.
+        """
+        from sqlalchemy import event
+
+        db_path = self._refusal_db_path
+
+        def refuse(*_args: Any) -> None:
+            from opencrab.stores import _single_file
+
+            _single_file.reject_root_of(db_path)
+
+        event.listen(self._engine, "do_connect", refuse)
+        event.listen(self._engine, "checkout", refuse)
 
     def _register_refusal_recheck(self) -> None:
         """거부를 기록한 엔진이 새 DBAPI 연결을 만들기 전에 보호 검사를 다시 부른다(#671).

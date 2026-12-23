@@ -2126,6 +2126,8 @@ def _pack_file(cfg: Any, legacy_name: str, purpose: str | None) -> Iterator[tupl
             shared = stack.enter_context(hold_single_file(cfg))
             if purpose is not None:
                 stack.enter_context(write_lock(cfg.local_data_dir, purpose=purpose))
+            if shared is None:
+                reject_single_root(cfg.local_data_dir)  # 잠금을 기다리는 동안 단일 파일이 되었을 수 있다(#973).
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             err_console.print(_console_error_text(exc, "red"))
             raise SystemExit(1) from exc
@@ -3388,6 +3390,58 @@ def token_revoke(token_id: str) -> None:
         _say((f"No such token: {token_id}", "red"))
         raise SystemExit(1)
     _say((f"Revoked {token_id}", "green"))
+
+
+# ---------------------------------------------------------------------------
+# storage
+# ---------------------------------------------------------------------------
+
+
+@main.group()
+def storage() -> None:
+    """Change how the data folder keeps its databases."""
+
+
+@storage.command("import")
+@click.option("--undo", is_flag=True, help="Move the separate files back. Content written after the import stays aside.")
+@click.option("--apply", "apply_changes", is_flag=True, help="Change the folder. The default only checks it.")
+def storage_import(undo: bool, apply_changes: bool) -> None:
+    """Move the separate database files of LOCAL_DATA_DIR into one file.
+
+    Stop every service and command that uses the folder first. The default
+    only checks the folder. The old files stay in the folder
+    'five-files.before-import'. Exit code 1 means that nothing was moved. Exit
+    code 2 means that the command stopped midway: run the same command again.
+    """
+    from opencrab.config import get_settings
+    from opencrab.stores import _single_layout as layout
+    from opencrab.stores import single_import
+
+    cfg = get_settings()
+    said: list[str] = []
+    try:
+        if apply_changes and undo:
+            single_import.undo_import(cfg)
+            said = ["The separate files are back. The single database is in a folder with the name single-root.undone-<time>."]
+        elif apply_changes:
+            single_import.import_folder(cfg)
+            said = [f"The folder uses one file now. The old files are in {layout.KEPT}. Start the services and check the content. "
+                    "Then delete that folder, or go back with 'opencrab storage import --undo --apply'."]
+        elif undo:
+            names = single_import.check_undo(cfg)
+            said = [f"These files go back: {', '.join(names)}.",
+                    "Content that was written after the import stays only in the folder single-root.undone-<time>.",
+                    "Nothing was changed. Stop the services, then add --apply."]
+        else:
+            sources = single_import.check_import(cfg)
+            said = [f"{item.path} ({item.size:,} bytes){'' if item.kept else ' stays where it is'}" for item in sources]
+            said.append("Nothing was changed. Stop the services, then add --apply.")
+    except layout.LayoutError as exc:
+        _say((f"Cannot change {cfg.local_data_dir}: {exc}", "red"), to=err_console)
+        midway = isinstance(exc, layout.StartedError) or layout.stopped_midway(cfg.local_data_dir)
+        raise SystemExit(2 if midway and apply_changes else 1) from exc
+    for line in said:
+        _say(line)
 
 
 # ---------------------------------------------------------------------------
