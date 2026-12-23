@@ -86,9 +86,7 @@ class TestPgGraphDocGuardMessagesUnchanged:
 # return 0` early return that test_stores.py:97-101 pins as an intentional,
 # tested contract. A genuine failure (locked DB, dropped table, connection
 # drop) during the count query was therefore indistinguishable from "0 rows",
-# unlike graph stores' count_nodes() (raises) or chroma_store.count() (no such
-# swallow around its own live `.count()` call — only the availability
-# early-return). Both vector stores now let a real query exception propagate;
+# unlike graph stores' count_nodes() (raises). Both vector stores now let a real query exception propagate;
 # these tests pin that contract (red→green).
 # ---------------------------------------------------------------------------
 

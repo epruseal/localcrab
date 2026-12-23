@@ -568,33 +568,3 @@ def test_parse_props_broken_json_returns_empty(parse_impls):
 # ===========================================================================
 # 7. EMBEDDING_FUNCTION_NAME == "kure_v1" (3 sources)
 # ===========================================================================
-
-
-def test_embedding_function_name_constant_matches():
-    """The shared ``EMBEDDING_FUNCTION_NAME`` constant is "kure_v1" and is
-    re-exported into both embedding modules' namespaces via import."""
-    from opencrab.stores.llamacpp_embedding import (
-        EMBEDDING_FUNCTION_NAME as llama_name,  # noqa: N811
-    )
-    from opencrab.stores.openai_embedding import EMBEDDING_FUNCTION_NAME as oai_name  # noqa: N811
-
-    assert oai_name == "kure_v1"
-    assert llama_name == "kure_v1"
-
-
-def test_embedding_name_method_returns_kure_v1():
-    """All three EF .name() methods return the same "kure_v1" string.
-
-    Constructors are I/O-free (no network/model load at construction time), so
-    we can instantiate directly. Resilient delegates to primary.name()."""
-    from opencrab.stores.llamacpp_embedding import LlamaCppEmbeddingFunction
-    from opencrab.stores.openai_embedding import OpenAIEmbeddingFunction
-    from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
-
-    oai = OpenAIEmbeddingFunction(api_base="http://localhost/v1", model="kure")
-    llama = LlamaCppEmbeddingFunction(gguf_path="/nonexistent/model.gguf")
-    resilient = ResilientEmbeddingFunction(primary=oai, fallback=llama)
-
-    assert oai.name() == "kure_v1"
-    assert llama.name() == "kure_v1"
-    assert resilient.name() == "kure_v1"

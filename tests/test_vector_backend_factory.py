@@ -1,10 +1,8 @@
 """Tests for make_vector_store() backend dispatch (VECTOR_BACKEND).
 
-Verifies the backend option is wired correctly, and that the conditional
-smart default (vector_backend_resolved) picks sqlite-vec only for local
-storage + openai embedding, falling back to chroma otherwise. See
-docs/vector-backends.md section 2 and config.py (vector_backend /
-vector_backend_resolved).
+Verifies the backend option is wired correctly, and that an unset option
+follows the storage mode. See docs/vector-backends.md section 2 and config.py
+(vector_backend / vector_backend_resolved).
 """
 
 from __future__ import annotations
@@ -31,39 +29,6 @@ def test_unset_local_openai_resolves_sqlite_vec(tmp_path) -> None:
         assert isinstance(store, SqliteVecStore)
     finally:
         store.close()
-
-
-def test_unset_local_embedding_local_resolves_chroma(tmp_path) -> None:
-    """VECTOR_BACKEND 미설정 + EMBEDDING_BACKEND=local(minilm) → chroma."""
-    from opencrab.config import Settings
-    from opencrab.stores.chroma_store import ChromaStore
-    from opencrab.stores.factory import make_vector_store
-
-    settings = Settings(
-        STORAGE_MODE="local",
-        EMBEDDING_BACKEND="local",
-        LOCAL_DATA_DIR=str(tmp_path),
-    )
-    assert settings.vector_backend_resolved == "chroma"
-    store = make_vector_store(settings)
-    assert isinstance(store, ChromaStore)
-
-
-def test_explicit_chroma_overrides_smart_default(tmp_path) -> None:
-    """local+openai 조합이어도 VECTOR_BACKEND 명시 설정이 항상 우선한다."""
-    from opencrab.config import Settings
-    from opencrab.stores.chroma_store import ChromaStore
-    from opencrab.stores.factory import make_vector_store
-
-    settings = Settings(
-        STORAGE_MODE="local",
-        EMBEDDING_BACKEND="openai",
-        VECTOR_BACKEND="chroma",
-        LOCAL_DATA_DIR=str(tmp_path),
-    )
-    assert settings.vector_backend_resolved == "chroma"
-    store = make_vector_store(settings)
-    assert isinstance(store, ChromaStore)
 
 
 def test_sqlite_vec_backend(tmp_path) -> None:
@@ -93,7 +58,7 @@ def test_pgvector_backend_instantiates_without_live_connection(tmp_path) -> None
 
     PgVectorStore.__init__ 은 연결을 시도하지만 실패해도 raise 하지 않고
     available=False 로 떨어진다(pg_vector_store.py의 가용성/폴백 가드,
-    ChromaStore/SqliteVecStore와 동일 패턴) — 그래서 실제 PG 서버 없이도
+    SqliteVecStore와 동일 패턴) — 그래서 실제 PG 서버 없이도
     인스턴스화가 가능하다(no-live-connection 게이트, OPENCRAB_PG_TEST_URL 불필요).
     """
     from opencrab.config import Settings
@@ -114,40 +79,8 @@ def test_pgvector_backend_instantiates_without_live_connection(tmp_path) -> None
         store.close()
 
 
-def test_pgvector_requires_openai_embedding(tmp_path) -> None:
-    """pgvector needs the app-side KURE EF; EMBEDDING_BACKEND=local (minilm,
-    no app-side EF, 384d) must raise a clear config error, not a cryptic crash."""
-    from opencrab.config import Settings
-    from opencrab.stores.factory import make_vector_store
-
-    settings = Settings(
-        VECTOR_BACKEND="pgvector",
-        EMBEDDING_BACKEND="local",
-        LOCAL_DATA_DIR=str(tmp_path),
-    )
-    with pytest.raises(ValueError):
-        make_vector_store(settings)
-
-
 def test_unknown_backend_raises(tmp_path) -> None:
     from opencrab.config import Settings
-    from opencrab.stores.factory import make_vector_store
 
-    settings = Settings(VECTOR_BACKEND="bogus", LOCAL_DATA_DIR=str(tmp_path))
-    with pytest.raises(ValueError):
-        make_vector_store(settings)
-
-
-def test_sqlite_vec_requires_openai_embedding(tmp_path) -> None:
-    """sqlite-vec needs the app-side KURE EF; EMBEDDING_BACKEND=local (minilm,
-    no app-side EF, 384d) must raise a clear config error, not a cryptic crash."""
-    from opencrab.config import Settings
-    from opencrab.stores.factory import make_vector_store
-
-    settings = Settings(
-        VECTOR_BACKEND="sqlite-vec",
-        EMBEDDING_BACKEND="local",
-        LOCAL_DATA_DIR=str(tmp_path),
-    )
-    with pytest.raises(ValueError):
-        make_vector_store(settings)
+    with pytest.raises(ValueError, match="sqlite-vec"):
+        Settings(VECTOR_BACKEND="bogus", LOCAL_DATA_DIR=str(tmp_path))

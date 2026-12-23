@@ -3615,8 +3615,9 @@ class _SqlGraphStoreBase(abc.ABC):
         all, because it backs AUTHORIZATION reads and data outside every
         pack is outside every read scope (#143 invariant 5). Neither of them
         touches ``source``/``source_id`` -- that is ``_export_nodes_where``,
-        the pack-EXPORT predicate, whose 3-way OR is unusable for an access
-        decision because those two properties are caller-written.
+        the predicate of the unscoped bulk export. Its 3-way OR is unusable
+        for an access decision because those two properties are
+        caller-written.
 
         TYPE PARITY, stated precisely (it is not uniform, and an earlier
         draft of this docstring overclaimed it): for a pack_id that is a
@@ -3687,8 +3688,9 @@ class _SqlGraphStoreBase(abc.ABC):
         self, pack_ids: list[str], limit: int, space: str | None = None
     ) -> list[dict[str, Any]]:
         """Authorization-scoped node export (issue #147 §3.4(b)) -- the
-        ``export_nodes``/``count_exported_nodes`` counterpart for a READ
-        path caller instead of a pack-export/fork tool. Differs from
+        ``export_nodes``/``count_exported_nodes`` counterpart. The MCP and
+        REST node lists, pack export and pack fork all call this scoped method.
+        Nothing under ``opencrab/`` or ``apps/`` calls ``export_nodes``. Differs from
         ``export_nodes`` in exactly the ways that matter for authorization:
         pack_id ONLY (never ``source``/``source_id`` -- ``export_nodes``'s
         3-way OR is deliberately loose for its bulk-export use case, but

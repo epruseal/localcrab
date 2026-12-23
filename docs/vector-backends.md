@@ -1,19 +1,22 @@
 # 벡터 백엔드 매트릭스
 
-`STORAGE_MODE` × `VECTOR_BACKEND` × `EMBEDDING_BACKEND` 세 축의 조합과 각 백엔드의
-장단점을 정리한다. 개별 축의 설정법은 [README](../README.md#임베딩-백엔드),
-[README 벡터 스토어 섹션](../README.md#벡터-스토어-백엔드-vector_backend),
+`STORAGE_MODE`와 `VECTOR_BACKEND`의 조합, 각 벡터 백엔드의 장단점을 정리한다. 개별 축의 설정법은
+[README](../README.md#임베딩-백엔드), [README 벡터 스토어 섹션](../README.md#벡터-스토어-백엔드-vector_backend),
 [ARCHITECTURE.md §8](./ARCHITECTURE.md) 참고.
 
 ---
 
-## 1. 세 축
+## 1. 두 축
 
 | 축 | 값 | 의미 |
 |----|----|------|
 | `STORAGE_MODE` | `local`(기본) / `pg` | 그래프·문서·SQL 스토어 위치. `local`은 SQLite, `pg`는 4스토어 전부 PostgreSQL(별도 분기, `is_local=False`)이다. |
-| `VECTOR_BACKEND` | 미설정(조건부) / `chroma` / `sqlite-vec` / `pgvector` | 벡터를 저장·검색하는 백엔드. 임베딩 축과 독립 |
-| `EMBEDDING_BACKEND` | `openai`(기본) / `local` | 텍스트를 벡터로 바꾸는 방식. 벡터 백엔드 축과 독립 |
+| `VECTOR_BACKEND` | 미설정(모드를 따름) / `sqlite-vec` / `pgvector` | 벡터를 저장·검색하는 백엔드 |
+
+임베딩은 고를 것이 없다. `EMBEDDING_BACKEND`의 값은 `openai` 하나다(§5).
+
+2.0.0에서 `VECTOR_BACKEND=chroma`와 `EMBEDDING_BACKEND=local`(minilm)을 지웠다. 두 값은 시작할 때
+거부된다. 옛 벡터를 옮기는 방법은 [마이그레이션 6절](./migrations.md#6-chroma에서-sqlite-vec로)에 있다.
 
 > **운영 권장**: `local`(SQLite 단일 규율)이 기본 권장이다. 실시간 동시 write(MCP 서빙 중 백그라운드 로더) 또는 벡터 수백만 스케일이 확정 요구이면 `pg`(PostgreSQL 단일 통합, MVCC 다중 라이터)로 이행한다. 다중 라이터 운영 기준을 따른다.
 
@@ -21,48 +24,20 @@
 
 ## 2. 기본값 해석 규칙
 
-`VECTOR_BACKEND`를 명시하지 않으면(`.env`에 값 없음) 다음 조건부 규칙으로 결정된다
-(`opencrab/config.py`의 `Settings.vector_backend_resolved`):
-
-```
-VECTOR_BACKEND 명시됨?
-  → 예: 그 값을 그대로 사용(항상 최우선)
-  → 아니오:
-      STORAGE_MODE == "pg"
-        → "pgvector"
-      STORAGE_MODE == "local" AND EMBEDDING_BACKEND == "openai"
-        → "sqlite-vec"
-      그 외 (EMBEDDING_BACKEND == "local")
-        → "chroma"
-```
-
-`EMBEDDING_BACKEND` 기본값이 `openai`이므로, **로컬 모드를 아무 설정 없이 그대로 실행하면
-`sqlite-vec`가 기본으로 선택된다.** 이것이 신규 기본 동작이다.
-
-**명시 조합 중 금지되는 하나:** `VECTOR_BACKEND=sqlite-vec` + `EMBEDDING_BACKEND=local`을
-동시에 명시하면 `opencrab/stores/factory.py`의 `make_vector_store`가 기동 시
-`ValueError`를 던진다 — sqlite-vec는 앱측에서 직접 임베딩해야 하는데 minilm(384d)은
-sqlite-vec 표준 차원(KURE 1024d)과 맞지 않기 때문이다. sqlite-vec를 쓰려면 반드시
-`EMBEDDING_BACKEND=openai`여야 한다.
+`VECTOR_BACKEND`를 명시하지 않으면(`.env`에 값 없음) 저장소 모드를 따른다
+(`opencrab/config.py`의 `Settings.vector_backend_resolved`). 명시한 값은 항상 그대로 쓴다.
 
 ---
 
 ## 3. 조합 매트릭스
 
-| STORAGE_MODE | EMBEDDING_BACKEND | VECTOR_BACKEND(명시 안 함) | 해석 결과 | 비고 |
-|---|---|---|---|---|
-| `local` | `openai`(기본) | _(미설정)_ | **`sqlite-vec`** | 아무 설정 없이 실행할 때의 기본 경로 |
-| `local` | `local` | _(미설정)_ | `chroma` | minilm 384d, ChromaDB PersistentClient |
-
-| STORAGE_MODE | EMBEDDING_BACKEND | VECTOR_BACKEND(명시) | 결과 | 가능 여부 |
-|---|---|---|---|---|
-| `local` | `openai` | `sqlite-vec` | 사용 | 가능(기본과 동일, 명시해도 무방) |
-| `local` | `openai` | `chroma` | 사용 | 가능(명시 롤백) |
-| `local` | `local` | `sqlite-vec` | **기동 실패** | **불가** — `ValueError`(minilm 384d는 sqlite-vec 미지원) |
-| `local` | `local` | `chroma` | 사용 | 가능(minilm 기본 조합) |
-| `pg` | `openai` | _(미설정)_ | **`pgvector`** | `STORAGE_MODE=pg`이면 자동 선택(4스토어 전부 PG) |
-| `pg` | `local` | 무관 | **기동 실패** | **불가** — `ValueError`(minilm 384d는 pgvector 미지원, sqlite-vec와 동일 가드) |
-| `local` | `openai` | `pgvector` | 사용(벡터만 PG) | 가능: `STORAGE_MODE!=pg`여도 명시하면 벡터만 PG로 보낼 수 있음 |
+| STORAGE_MODE | VECTOR_BACKEND | 결과 | 비고 |
+|---|---|---|---|
+| `local` | _(미설정)_ | **`sqlite-vec`** | 아무 설정 없이 실행할 때의 기본 경로 |
+| `local` | `sqlite-vec` | `sqlite-vec` | 기본과 같다 |
+| `local` | `pgvector` | `pgvector` | 벡터만 PostgreSQL에 둔다. 단일 파일 배치(`SINGLE_SQLITE_FILE`)에서는 거부한다 |
+| `pg` | _(미설정)_ | **`pgvector`** | 4스토어 전부 PostgreSQL |
+| `pg` | `sqlite-vec` | `sqlite-vec` | 벡터만 `LOCAL_DATA_DIR`의 SQLite 파일에 둔다 |
 
 ---
 
@@ -71,18 +46,15 @@ sqlite-vec 표준 차원(KURE 1024d)과 맞지 않기 때문이다. sqlite-vec�
 ### `sqlite-vec` (로컬 모드 기본)
 
 - **장점**
-  - graph/doc/sql과 **같은 SQLite WAL 규율**로 통일 — Chroma `PersistentClient`의
-    다중 프로세스 동시 쓰기 불가 제약(자작 flock 층)을 제거.
+  - graph/doc/sql과 **같은 SQLite WAL 규율**을 쓴다. 벡터만의 프로세스 간 잠금이 없다.
   - **무중단 ingest**: 벡터가 SQLite WAL이라 로더 쓰기와 serve 읽기가 동시 진행되고,
-    라이터는 `write.lock`/SQLite `busy_timeout(5s)`로 직렬화된다. `chroma.lock(LOCK_EX)`
-    선점을 위한 "적재 시 MCP 중지" 운영 절차가 불필요.
+    라이터는 `write.lock`/SQLite `busy_timeout(5s)`로 직렬화된다.
   - **pack-scoped 검색이 매우 빠르다** — 실측(약 18만 KURE 벡터) p95 약 8.3ms.
-  - **정확 검색(exact)**: 브루트포스 KNN이라 Chroma HNSW(근사)보다 recall이 높다.
+  - **정확 검색(exact)**: 브루트포스 KNN이라 근사 색인의 recall 손실이 없다.
 - **단점**
   - **전역(pack 미지정) 브루트포스 검색이 느리다** — 실측 p95 약 868ms(179k×1024d,
     CPU/메모리대역폭 바운드). 전역 고속화는 **binary 2단계 양자화(`VECTOR_ANN=binary`,
     아래 §4.1)로 해결**, 구현 완료.
-  - **KURE(1024d) 전용** — minilm(384d)과 조합 불가(위 §2 참고).
   - pre-v1(v0.1.x) 라이브러리 — 파괴적 변경 가능성.
   - metadata 필터는 vec0 제약(컬럼 최대 16개, `= != < <= > >=` 6연산자, partition key
     최대 4개)에 묶임 — `pack_id` 등가 필터에는 충분하나 임의 중첩 쿼리는 미지원.
@@ -255,20 +227,6 @@ opencrab serve
 `VECTOR_ANN=binary`를 다시 켜도 마이그레이션 재실행이 필요 없다. bit 컬럼 자체를
 제거하려면 마이그레이션 전 백업(`--backup-to`)으로 파일을 되돌린다(스키마 원복).
 
-### `chroma` (local+minilm 조합 기본)
-
-- **장점**
-  - **HNSW ANN**이라 전역(pack 미지정) 검색이 대규모에서도 빠르다.
-  - `STORAGE_MODE=pg`에서 명시하면 HTTP 서버(`CHROMA_HOST`/`CHROMA_PORT`)를 쓴다.
-  - **minilm 기본 임베딩 함수 내장** — 별도 서버·GGUF 없이 설정 0으로 바로 동작.
-  - 성숙도가 sqlite-vec보다 높음(오래된 프로덕션 사용 이력).
-- **단점**
-  - `PersistentClient`는 **동일 persist 경로에 대한 다중 프로세스 동시 쓰기를 지원하지
-    않는다** — 로컬 모드에서 오프라인 대량 재적재 시 로컬 chroma 를 연 프로세스를 모두 중지해야 한다. MCP 서버뿐 아니라 REST 앱과 벡터를 쓰는 CLI 명령도 포함된다(#140 이후 `chroma.lock` 을 잡는 주체가 `ChromaStore` 인스턴스이기 때문이다)(`chroma.lock`
-    배타 락으로 방어).
-  - HNSW는 근사 검색이라 recall이 sqlite-vec의 exact 검색보다 낮을 수 있다
-    (실측 recall@10 vs sqlite-vec 0.925).
-
 ### `pgvector` (`STORAGE_MODE=pg` 기본 — 구현 완료)
 
 - 스토어 4종(graph/doc/sql/vector)을 PostgreSQL 한 서버로 통합하는 경로.
@@ -285,10 +243,9 @@ opencrab serve
     binary 2단계 양자화(§4.1) 같은 별도 가속이 애초에 불필요하다.
   - `pg_dump`/`pg_restore`/PITR로 vectors·doc·sql·graph를 한 번에 정합성 있게 백업·복구.
 - **단점**
-  - 상시 서버 프로세스(RPi5에서 SQLite/Chroma 인프로세스 대비 자원 점유 증가),
+  - 상시 서버 프로세스(RPi5에서 인프로세스 SQLite 대비 자원 점유 증가),
     HNSW 빌드 시 CPU/메모리 스파이크(`maintenance_work_mem`/`max_parallel_maintenance_workers`
     튜닝 필요. 아래 §4.3 인프라 주의 참고).
-  - `EMBEDDING_BACKEND=local`(minilm)과 조합 불가(sqlite-vec와 동일 가드, `ValueError`).
 - **pack_id 전용 컬럼(JSONB GIN 미채택)**: `pack_id`를 `metadata` JSONB에 묻지 않고
   전용 컬럼 + btree 인덱스로 분리했다 — 프리플라이트 실증상 JSONB GIN 대비 이점이 없었고,
   `pack_id` 등가/멤버십(`$in`)이 필터의 지배적 패턴이라 btree 등가 조회가 더 단순하고 빠르다.
@@ -467,12 +424,11 @@ Raspberry Pi 5급 자원 제한 환경에서 확인된 제약이다. 값은 그 
 
 ---
 
-## 5. 임베딩 축 (`EMBEDDING_BACKEND`)
+## 5. 임베딩 (`EMBEDDING_BACKEND`)
 
-임베딩 백엔드는 벡터 스토어 백엔드와 독립이지만, 위 §2 규칙 때문에 로컬 모드의
-벡터 스토어 기본값에 간접적으로 영향을 준다.
+값은 `openai` 하나이고 기본값이다. 이 값을 적은 기존 설정은 그대로 쓴다.
 
-- **`openai` (기본)**: OpenAI 호환 `/v1/embeddings` 서버(LM Studio·Ollama·vLLM·실제
+- **`openai`**: OpenAI 호환 `/v1/embeddings` 서버(LM Studio·Ollama·vLLM·실제
   OpenAI 등)를 primary로, 로컬 GGUF를 fallback으로 쓰는 `ResilientEmbeddingFunction`
   구조. primary 서버가 죽으면 15초 TTL로 GGUF 폴백에 자동 전환하고 복구 후 자동 복귀한다.
   GGUF 폴백은 KURE-v1-Q8_0(약 635MB, 품질 우선 — Q4_K_M은 `LOCAL_GGUF_PATH`로 지정
@@ -480,9 +436,6 @@ Raspberry Pi 5급 자원 제한 환경에서 확인된 제약이다. 값은 그 
   `pip install "opencrab[gguf]"`로 `llama-cpp-python`을 설치해야 동작한다. 즉 외부 서버
   없이도 완전 로컬로 동작 가능하다. 한국어 검색 품질 실측: KURE-v1 MRR 1.000 (top-1 5/5)
   vs minilm MRR 0.285 (top-1 0/5).
-- **`local` (롤백 옵션)**: ChromaDB 내장 EF(all-MiniLM-L6-v2 ONNX, 384d). 설정 없이 바로
-  동작하지만 영어 특화 모델이라 한국어 검색 품질이 낮다. `VECTOR_BACKEND=sqlite-vec`와
-  조합 불가(§2 참고).
 
 ---
 
@@ -490,22 +443,13 @@ Raspberry Pi 5급 자원 제한 환경에서 확인된 제약이다. 값은 그 
 
 ### Chroma → sqlite-vec 전환
 
-전체 절차(사전 조건, 정지 범위, 명령, 검증, 롤백)는 [마이그레이션 문서의 6절](./migrations.md#6-chroma에서-sqlite-vec로)이 정본이다.
-
-```bash
-python scripts/migrate_chroma_to_sqlite_vec.py --dry-run
-python scripts/migrate_chroma_to_sqlite_vec.py   # 기존 chroma 컬렉션 → vectors.db, 원본 1:1 이관(재임베딩 없음)
-export EMBEDDING_BACKEND=openai VECTOR_BACKEND=sqlite-vec
-opencrab serve
-```
-
-- 스크립트는 **재임베딩하지 않는다** — KURE 벡터를 그대로 복사한다. `--dry-run`,
-  `--force`, `--batch` 옵션 지원. Chroma 원본은 삭제하지 않는(비파괴) 동작.
+이 버전은 Chroma 데이터를 읽지 못한다. 옮기는 도구는 지우기 전 버전에 있다. 절차는
+[마이그레이션 문서의 6절](./migrations.md#6-chroma에서-sqlite-vec로)이 정본이다.
 
 ### SQLite(local) → PG-unified (`STORAGE_MODE=pg`) 전환
 
 전체 절차는 [마이그레이션 문서의 7절](./migrations.md#7-sqlite에서-postgresql로)이 정본이다.
-그래프 저장소는 이 스크립트로 옮기지 못한다(그래프 적용은 자격 검증 전까지 거부된다).
+그래프 저장소는 이 스크립트로 옮기지 못한다. 그래프가 필요하면 팩을 다시 적재한다(같은 절).
 
 ```bash
 pip install ".[pg]"
@@ -523,51 +467,30 @@ opencrab serve
   `--verify`로 이관 후 행수 대조.
 - 재실행: 표마다 다르다. 자연 키가 있는 SQL 표는 행수가 같아도 매번 upsert하고, 벡터, `doc_nodes`, `audit_log`는 행수가 같고 0보다 크면 건너뛰며 `doc_sources`는 건너뛰지 않는다. 상세는 [마이그레이션 7절](./migrations.md#7-sqlite에서-postgresql로).
 
-### sqlite-vec → Chroma 롤백
-
-```bash
-export VECTOR_BACKEND=chroma
-opencrab serve
-```
-
-- 기존 Chroma 컬렉션이 그대로 남아 있으므로 설정만 되돌리면 즉시 복귀한다(비파괴).
-
-### openai → local(minilm) 임베딩 롤백
-
-```bash
-export EMBEDDING_BACKEND=local
-opencrab serve
-```
-
-- `VECTOR_BACKEND=sqlite-vec`가 명시돼 있으면 기동 실패(§2)하므로, minilm으로
-  롤백할 때는 `VECTOR_BACKEND=chroma`도 함께 지정해야 한다.
-
 ---
 
 ## 7. 관련 환경변수
 
 | 환경변수 | 기본값 | 설명 |
 |----------|--------|------|
-| `VECTOR_BACKEND` | _(미설정: §2 조건부 규칙)_ | `chroma` \| `sqlite-vec` \| `pgvector` |
+| `VECTOR_BACKEND` | _(미설정: 저장소 모드를 따름, §2)_ | `sqlite-vec` \| `pgvector` |
 | `VECTOR_DB_FILE` | `vectors.db` | sqlite-vec 벡터 DB 파일명(`LOCAL_DATA_DIR` 하위) |
 | `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. 단일 모드(`SINGLE_SQLITE_FILE`)에서는 게시 DB의 표와 이름이나 `EMBED_DIM`이 다르면 벡터 저장소 생성을 거부한다(MCP 서버는 첫 도구 호출에서, REST 앱은 기동할 때 실패한다) |
 | `VECTOR_ANN` | _(미설정 = off)_ | `binary` = 전역 검색과 큰 팩 범위(팩 32개 초과) 검색의 2단계 양자화 가속(§4.1, sqlite-vec 전용) |
 | `VECTOR_ANN_COARSE_K` | `512` | binary 2단계 coarse 후보 수 C(recall 튜닝 노브). 큰 팩 범위 검색의 후보 예산은 `max(C, 4096)`. 코드 상한 없음(캐시 행 수가 상한) |
 | `PG_EF_SEARCH` | `500` | pgvector HNSW 쿼리 세션 파라미터 `hnsw.ef_search`(recall/속도 트레이드오프, pgvector 전용). §4.2 재측정으로 값을 150에서 500으로 올렸다(recall@10 게이트 ≥0.95 확보) |
-| `EMBEDDING_BACKEND` | `openai` | `openai` = OpenAI 호환 서버+GGUF 폴백, `local` = minilm |
+| `EMBEDDING_BACKEND` | `openai` | OpenAI 호환 서버+GGUF 폴백. 다른 값은 없다 |
 | `OPENAI_API_BASE` | `http://<server-host>:1234/v1` | OpenAI 호환 서버 주소. 콤마로 여러 URL 을 나열하면 순서대로 시도하는 체인이 된다(예: `http://a:1234/v1,http://b:1234/v1`) — 첫 서버 장애 시 다음 서버, 전부 장애 시 GGUF 폴백. 단일 URL 이면 기존과 동일 |
 | `OPENAI_EMBED_MODEL` | `text-embedding-kure-v1` | 서버에 로드된 임베딩 모델 id |
 | `EMBED_DIM` | `1024` | 임베딩 차원(모델에 맞게 설정) |
 | `LOCAL_GGUF_PATH` | _(자동 다운로드)_ | 로컬 GGUF 폴백 경로 |
-| `EMBED_COLLECTION` | `opencrab_vectors_kure` | openai 백엔드 전용 Chroma 컬렉션명(`VECTOR_BACKEND=chroma`일 때) |
-| `CHROMA_HOST` / `CHROMA_PORT` | `localhost` / `8000` | `STORAGE_MODE=pg`에서 `VECTOR_BACKEND=chroma`를 고를 때의 Chroma HTTP 서버 주소 |
-| `CHROMA_COLLECTION` | `opencrab_vectors` | minilm(local) 임베딩 전용 Chroma 컬렉션명 |
+| `EMBED_COLLECTION` | `opencrab_vectors_kure` | pgvector 벡터 표 이름 |
 
 ---
 
 ## 8. 팩 단위 raw 벡터 export/import 계약 (#200)
 
-세 벡터 스토어(`chroma` / `sqlite-vec` / `pgvector`)는 **재임베딩 없이 한 팩의 벡터를 통째로
+두 벡터 스토어(`sqlite-vec` / `pgvector`)는 **재임베딩 없이 한 팩의 벡터를 통째로
 복제**하는 두 메서드를 공개한다. 소비자는 `pack_fork`(#201)다.
 
 ```python
@@ -575,38 +498,27 @@ store.export_pack_vectors(pack_id) -> list[record]
 store.import_vectors(records, *, pack_id) -> list[str]
 
 record = {"id": str, "embedding": list[float],
-          "document": str | None, "metadata": dict,
-          "uris": str | None}      # chroma 전용
+          "document": str | None, "metadata": dict}
 ```
 
 계약 본문(왜 그렇게 정했는지)은 `opencrab/stores/_vector_base.py` 모듈 docstring 의
 "pack-scoped raw vector export/import" 절이 정본이다. 여기에는 **백엔드별로 다른 것**만 적는다.
 
-### 8.1 왕복 충실도 — 백엔드마다 다르다
+### 8.1 왕복 충실도
 
 | 백엔드 | 임베딩 왕복 | 확인 방법 |
 |---|---|---|
 | `sqlite-vec` (float-only, `ann=binary` 공히) | **바이트 동일** | 저장된 blob 을 직접 대조 |
 | `pgvector` | **정확히 동일** | pgvector `=` 연산자 |
-| `chroma` | **동일하지 않다 — 성분당 최대 1 float32 ULP** | 성분별 ULP 허용오차 + KNN 순서 동일 |
-
-**chroma 가 어긋나는 이유는 `hnsw:space` 다.** `ChromaStore` 는 언제나 `cosine` 으로 컬렉션을
-만드는데, 그 공간에서는 정확히 float32 인 입력조차 되읽으면 일부 성분이 1 ULP 이동한다
-(`l2`/`ip` 는 바이트 동일). 결정적이고 재오픈에도 안정하며 KNN 순서는 보존되지만, **멱등은
-아니다** — 이미 저장된 값을 다시 넣어도 또 이동할 수 있다. 그래서 이 축을 "해시 동일"로
-검증하면 안 된다. 세 백엔드에 같은 해시 게이트를 걸 수 없다는 것이 이 표의 요지다.
-
-`sqlite-vec`/`pgvector` 축이 "backend raw 표현(저장된 blob·컬럼) 동일"인 반면 `chroma` 축은
-그 수준을 달성할 수 없어 **canonical float32 허용오차**로 판정한다.
 
 재현: `tests/test_vector_raw_contract.py::TestRoundTrip::test_embedding_survives_the_round_trip`
-(`sqlite-vec` 축은 확장 모듈이 없으면 skip 된다 — 아래 8.5).
+(`sqlite-vec` 축은 확장 모듈이 없으면 skip 된다 — 아래 8.4).
 
 ### 8.2 정체성 제약: 슬롯 키는 `node_id` 단독, 소유는 `pack_id` 가 지킨다 (#197)
 
 슬롯 키는 `node_id` 하나이고 **팩으로 한정되지 않는다.** 그래서 서로 다른 팩이 같은 `node_id` 를
 낼 수 있다. #197 이전에는 마지막에 쓴 팩이 그 슬롯을 통째로 가져갔고, 먼저 쓴 팩의 문서와
-임베딩이 조용히 사라졌으며 그 팩으로 스코프한 질의가 0건이 됐다. 세 백엔드 전부 같은 결과였다.
+임베딩이 조용히 사라졌으며 그 팩으로 스코프한 질의가 0건이 됐다. 모든 백엔드가 같은 결과였다.
 
 **`upsert_texts` 는 이제 그런 쓰기를 거부한다.** 계약은 한 문장이다: **소유된 슬롯은 그 소유자만
 다시 쓴다.**
@@ -627,7 +539,7 @@ record = {"id": str, "embedding": list[float],
 `str(meta.get("pack_id", ""))` 로 쓰면 리터럴 `"None"` 이 저장되는데, 선검사는 그 메타를 미소유로
 읽으므로 같은 메타의 재적재가 거부된다. 쓰기와 읽기가 같은 함수를 거쳐 그 어긋남이 생기지 않는다.
 
-**강제는 두 층이다.** 선검사가 배치를 판정하고 호출자가 보는 오류를 만든다. 그 위에 SQL 두
+**강제는 두 층이다.** 선검사가 배치를 판정하고 호출자가 보는 오류를 만든다. 그 위에 두
 백엔드는 쓰기문 자신에 소유권 술어를 둔다. vec0 은 자기 행이나 미소유 행만 지우고(남의 행이
 살아남아 뒤이은 INSERT 가 기본키 충돌로 실패한다), pgvector 는 `DO UPDATE` 에 저장된 `pack_id`
 술어를 걸고 `rowcount == 0` 을 위반으로 읽는다.
@@ -637,13 +549,8 @@ record = {"id": str, "embedding": list[float],
 두 백엔드 모두 이 컬럼이 NOT NULL 이 아니어서 외부 기록이 그 값을 남길 수 있다.
 
 층 2 는 선검사의 잠금 없는 SELECT 와 쓰기 사이에 다른 프로세스가 소유자를 바꾸는 창을 닫으며,
-둘 다 트랜잭션 안이라 배치가 롤백된다. chroma 는
-조건부 쓰기도 트랜잭션도 없고 프로세스 간 잠금이 공유 락이라 선검사와
-프로세스 내 락까지가 한계다. 공유 락은 보유자끼리 서로를 막지 않으므로 아무것도 직렬화하지
-않는다. #140 이 그 잠금을 `ChromaStore` 인스턴스 수명으로 옮겨 MCP 뿐 아니라 REST 앱과
-CLI 도 잡게 됐지만, 그 변화는 배타 요구자(오프라인 로더와 마이그레이션)를 상대로 한
-배제를 넓힌 것이지 공유 보유자끼리의 직렬화를 만들지는 않는다. 프로세스 간 직렬화는 종전에도 이 계층이 제공하지 않았고 지금도
-호출자의 `write.lock` 규율이다.
+둘 다 트랜잭션 안이라 배치가 롤백된다. 프로세스 간 쓰기 직렬화는 이 계층이 아니라 호출자의
+`write.lock` 규율이다.
 
 **업그레이드 단서: 레거시 `'None'` 소유 태그 행 (pgvector)**. 이 게이트 이전의 pgvector writer 는
 `metadata["pack_id"]` 가 `None` 일 때 소유 컬럼에 리터럴 문자열 `'None'` 을 넣었다.
@@ -652,10 +559,9 @@ CLI 도 잡게 됐지만, 그 변화는 배타 요구자(오프라인 로더와 
 그 행은 의도상 미소유인데 게이트는 `None` 이라는 이름의 팩이 소유한 것으로 읽는다. 그래서 **같은
 메타로 다시 적재하면 거부된다.** 새 정규화는 앞으로 쓰는 값만 고치고 이미 저장된 값은 건드리지 않는다.
 
-**다른 두 백엔드는 이 형태가 생기지 않는다.** sqlite-vec 은 같은 식을 썼지만 `_insert_params` 앞에서
-`_sanitize_metadata` 가 `None` 을 빈 문자열로 접는다(실측: 같은 입력에 pgvector 는 `'None'`,
-sqlite-vec 은 `''` 을 저장했다). chroma 는 소유 전용 컬럼이 없다. 그래서 아래 수리는 pgvector
-하나에만 필요하다.
+**sqlite-vec 에는 이 형태가 생기지 않는다.** 같은 식을 썼지만 `_insert_params` 앞에서
+`sanitize_metadata` 가 `None` 을 빈 문자열로 접는다(실측: 같은 입력에 pgvector 는 `'None'`,
+sqlite-vec 은 `''` 을 저장했다). 그래서 아래 수리는 pgvector 하나에만 필요하다.
 
 vec0 에 대한 사실 하나만 덧붙인다. 이 저장소의 writer 가 그 값을 만들지는 않지만, 외부에서 그
 테이블에 직접 넣은 행이 있다면 `pack_id` 가 partition key 라 `UPDATE` 로는 고칠 수 없다
@@ -713,21 +619,19 @@ python scripts/repair_pgvector_legacy_none_owner.py --pg-url <dsn> \
 것이 없다.
 
 **계약 밖**: 쓰기만 규율한다. `delete(ids)` 는 여전히 팩을 가리지 않고 그 id 의 행을 지운다.
-`add_texts` 도 게이트를 걸지 않는다(시간 소금 id 이고 SQL 두 백엔드가 중복 기본키를 이미 거부한다).
+`add_texts` 도 게이트를 걸지 않는다(시간 소금 id 이고 두 백엔드가 중복 기본키를 이미 거부한다).
 게이트 도입 이전에 이미 넘어간 슬롯은 치유하지 않는다.
 
-한 배치 안에서 같은 id 가 **같은 소유 상태**를 두 번 주장하는 것은 이 이슈와 무관해 백엔드별 현행
-동작을 그대로 둔다. 같은 팩을 두 번 대는 것도, 소유 없음을 두 번 대는 것도 여기 든다.
+한 배치 안에서 같은 id 가 **같은 소유 상태**를 두 번 주장하면 통과하고 마지막 값이 남는다. 같은 팩을
+두 번 대는 것도, 소유 없음을 두 번 대는 것도 여기 든다. 이것이 모든 백엔드의 계약이다(#308). 배치를
+나눠 차례로 upsert 한 결과와 같아야, 호출자가 배치 크기를 바꿔도 결과가 달라지지 않는다.
 
 | 백엔드 | 같은 상태 중복 id 한 배치 | 다른 팩에 같은 `node_id` 를 add |
 |---|---|---|
 | `sqlite-vec` | 통과, 마지막 값이 남는다 | 거부(`UNIQUE constraint failed`) |
 | `pgvector` | 통과, 마지막 값이 남는다 | 거부(`UniqueViolation`) |
-| `chroma` | 거부(`DuplicateIDError`) | **거부하지 않는다. 조용히 무시된다.** 기존 레코드가 이긴다 |
 
-`add` 축에서 chroma 만 fail-open 이라 `ChromaStore.import_vectors` 가 **스토어 안에서** 중복을
-선검사해 거부한다. 그래서 "이미 있는 id 는 예외"는 세 백엔드에서 모두 성립한다. **예외 타입은
-통일하지 않는다**(각 백엔드의 것이 그대로 올라온다). 호출자는 타입으로 분기하지 말고 "예외 =
+"이미 있는 id 는 예외"는 두 백엔드에서 모두 성립한다. **예외 타입은 통일하지 않는다**(각 백엔드의 것이 그대로 올라온다). 호출자는 타입으로 분기하지 말고 "예외 =
 이 배치 실패"로 다루고 보상한다. 쓰기 게이트가 내는 `ValueError` 는 이 계층 자신의 판정이라
 예외지만, 호출자 규칙은 같다.
 
@@ -760,32 +664,10 @@ python scripts/repair_pgvector_legacy_none_owner.py --pg-url <dsn> \
 `live_vec_ids - (노드 id | 청크 id)` 를 고아로 보고 **실제로 삭제**하므로, 벡터만 재매핑하고
 graph/doc 쪽을 그대로 두면 다음 적재에서 임포트한 벡터가 전량 사라진다.
 
-### 8.4 chroma 의 한계
-
-- **원자적이지 않다.** 트랜잭션이 없고, 클라이언트의 `get_max_batch_size()` 를 넘는 배치는
-  스토어가 나눠 넣으므로 중간 실패 시 앞 청크가 남는다(상한값은 클라이언트·버전마다 다르다 —
-  `python3 -c "import chromadb,tempfile;print(chromadb.PersistentClient(path=tempfile.mkdtemp()).get_max_batch_size())"`
-  로 지금 값을 확인한다). 보상은 호출자 몫이다
-  (`sqlite-vec` 은 `_tx()`, `pgvector` 는 `engine.begin()` 단일 트랜잭션이라 전량 롤백된다).
-- **선검사와 실제 쓰기 사이 창이 남는다.** 프로세스 안의 `ChromaStore` 공개 쓰기끼리만
-  직렬화되고, 프로세스 간은 호출자의 `write.lock` 규율이다. 그 창을 완전히 닫지는 못하므로
-  import 는 **쓰기 후 되읽어** 전 id 의 존재와 metadata·document·uri 일치를 확인한다 —
-  조용한 누락을 예외로 승격시키는 장치다. 임베딩은 대조하지 않는다(비용 + 8.1 의 ULP).
-- **import 하는 동안 그 컬렉션의 읽기가 밀린다.** 선검사부터 사후 확인까지 스토어 락을 쥐므로
-  같은 컬렉션의 `query`·`count`·`get_by_id`(miss 재확인)가 그 시간만큼 대기한다. 대형 배치에서는
-  초 단위다. `upsert_texts` 가 세운 기존 패턴의 연장이고 정확성 문제는 아니지만, fork 를 서빙
-  중에 돌리면 검색 지연으로 보인다.
-- **metadata 값은 그대로 보존되지 않는다.** `_sanitize_metadata` 가 비스칼라를 `str()` 로
-  바꾸고, 매우 큰 int 는 float 로 강등된다. NaN/Inf 값은 더 이상 조용히 사라지지 않고
-  `ValueError` 로 즉시 거부한다(localcrab#82 — 이전에는 키째 사라져 손실이 안 보였다). 나머지는
-  전부 `add_texts` 의 기존 관례와 같고 export→import 경로에서는 도달하지 않는다(export 값은
-  이미 chroma 가 저장한 것이다). 반면 `pgvector` 는 중첩 metadata 를 jsonb 로 그대로
-  보존하므로, 계약은 **metadata 값 타입을 좁히지 않는다**(좁히면 그런 pg 팩의 fork 가 막힌다).
-
-### 8.5 검증 실행
+### 8.4 검증 실행
 
 ```
-# 3백엔드 계약 전량 (sqlite-vec 확장이 없으면 그 축은 skip)
+# 두 백엔드 계약 전량 (sqlite-vec 확장이 없으면 그 축은 skip)
 PYTHONPATH=. python3 -m pytest -q tests/test_vector_raw_contract.py
 
 # sqlite-vec 축까지 태우려면 확장을 격리 설치해 PYTHONPATH 에 얹는다
@@ -797,10 +679,10 @@ OPENCRAB_PG_TEST_URL=postgresql://.../opencrab_test PYTHONPATH=. \
   python3 -m pytest -q tests/test_vector_raw_contract.py
 ```
 
-세 축 모두 **skip 이면 아무것도 증명하지 않는다** — 백엔드를 실제로 태운 결과인지 `-rs` 로
+두 축 모두 **skip 이면 아무것도 증명하지 않는다** — 백엔드를 실제로 태운 결과인지 `-rs` 로
 확인할 것.
 
-### 8.6 fork 소비자 (`opencrab/pack/fork.py`, #201)
+### 8.5 fork 소비자 (`opencrab/pack/fork.py`, #201)
 
 이 계약의 실제(유일한) 소비자는 `pack_fork` 다. 오케스트레이터가 이 계약 위에 얹는 것 네 가지만
 여기 적는다 — 나머지 정책(2단 오류 모델, 완전성 하한 등)은 `fork.py` 자체와 이슈 #201 설계
@@ -812,12 +694,9 @@ OPENCRAB_PG_TEST_URL=postgresql://.../opencrab_test PYTHONPATH=. \
   이미 점유한 id 에 `import_vectors` 가 부딪혀 8.2 의 "이미 있는 id 는 예외" 규칙대로 배치
   전체가 실패한다 — `pack_create` 로 만든 보통의 팩은 전부 자기 앵커 벡터를 갖고 있으므로, 이
   제외가 없으면 **모든** 평범한 팩의 fork 가 깨진다.
-- **배치 실패는 예외가 아니라 등록부 상태 강등으로 처리한다.** 8.4 가 말하는 "보상은 호출자
-  몫"은 여기서는 **보상 삭제**를 뜻하지 않는다 — `pack_fork` 는 부분 실패를 이미 쓴 것을
+- **배치 실패는 예외가 아니라 등록부 상태 강등으로 처리한다.** `pack_fork` 는 부분 실패를 이미 쓴 것을
   되돌리는 방식이 아니라, 등록부 행을 `partial` 로 강등하는 방식으로 흡수한다(#170 의 흡수
-  상태 모델과 정합; 근거는 `fork.py`의 §6-1 주석과 이슈 #201 설계 §6-1). `ChromaStore.import_vectors`
-  독스트링의 "Compensation belongs to the caller (pack_fork)"라는 문구를 문자 그대로 "fork 가
-  삭제로 보상한다"로 읽지 말 것 — 실제 보상은 상태 강등이다.
+  상태 모델과 정합; 근거는 `fork.py`의 §6-1 주석과 이슈 #201 설계 §6-1).
 - **한 배치 안에서 같은 `id` 는 슬롯을 하나만 갖고, 그 슬롯은 검사를 통과하는 첫 레코드가
   가진다 (계약 V-KF, #221).** `pack_fork` 는 `import_vectors` 를 부르기 전에 export 배치를
   2-pass 로 분해한다. pass 1 은 8.2 의 id 유일성과 8.1 의 차원 균일성을 배치 안에서 미리
@@ -830,12 +709,12 @@ OPENCRAB_PG_TEST_URL=postgresql://.../opencrab_test PYTHONPATH=. \
   조항과 각 조항을 고정하는 테스트는 `tests/test_pack_fork.py` 의
   `TestVectorBatchDecomposition` 에 있다.
 - **위 두 배치 검사가 실제로 발화하는 조건.** 스토어가 스스로 선언한 정규 스키마가 유지되는
-  인스턴스에서는 세 백엔드의 `export_pack_vectors` 로 중복 id 나 차원 혼재가 나오지 않는다.
-  chroma 는 컬렉션이 id 유일성과 차원을 강제하고, sqlite-vec 은 vec0 선언이, pgvector 는 PK 와
+  인스턴스에서는 두 백엔드의 `export_pack_vectors` 로 중복 id 나 차원 혼재가 나오지 않는다.
+  sqlite-vec 은 vec0 선언이, pgvector 는 PK 와
   `vector(n)` 이 강제하기 때문이다. 도달 경로는 세 가지다. 두 메서드만 요구하는 duck-typed
   스토어, 테스트의 export monkeypatch, 그리고 **기존 객체의 스키마를 시동 시 대사하지 않아
   생긴 비정규 스키마**(pgvector 의 기존 테이블, sqlite-vec 의 동명 객체 선점)다. 마지막 축은
-  이슈 #232 가 소유한다. 또한 세 백엔드 어느 것도 export 순서를 약속하지 않는다(어느 export
+  이슈 #232 가 소유한다. 또한 어느 백엔드도 export 순서를 약속하지 않는다(어느 export
   질의에도 `ORDER BY` 가 없다). 따라서 "같은 팩을 두 번 fork 하면 같은 벡터가 복사된다"는
   성질을 이 계약은 약속하지 않는다. 지금 상태를 직접 확인하려면
   `grep -n "ORDER BY" opencrab/stores/*_store.py` 와 각 스토어의 스키마 생성 함수를 보라.

@@ -256,7 +256,7 @@ def test_local_graph_store_space_filter_survives_hub_fanout_beyond_limit(graph_s
 # ---------------------------------------------------------------------------
 
 
-class _UnavailableChroma:
+class _UnavailableVector:
     available = False
 
 
@@ -264,7 +264,7 @@ class _UnavailableChroma:
 def hybrid(tmp_path):
     doc = LocalSQLDocStore(str(tmp_path / "doc.db"))
     graph = LocalGraphStore(str(tmp_path / "graph.db"))
-    hq = HybridQuery(_UnavailableChroma(), graph)  # type: ignore[arg-type]
+    hq = HybridQuery(_UnavailableVector(), graph)  # type: ignore[arg-type]
     hq._doc_store = doc
     return hq, doc, graph
 

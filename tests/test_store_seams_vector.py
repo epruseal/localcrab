@@ -1,4 +1,4 @@
-"""Seam tests for the vector-store trio (SqliteVecStore/PgVectorStore/ChromaStore)
+"""Seam tests for the two vector stores (SqliteVecStore/PgVectorStore)
 ahead of _vector_base/_SqliteConnMixin adoption (S3 mechanical refactor).
 
 Written to be green against the PRE-adoption code and to stay green after
@@ -89,8 +89,7 @@ class TestUpsertIdDeterminism:
 
 
 class TestDimMismatchMessage:
-    """Same message text on both app-side-embedding backends (chroma has no
-    equivalent check — see _vector_base module docstring)."""
+    """Same message text on both backends."""
 
     def _bad_ef(self, texts):
         return [[0.0, 0.0, 0.0] for _ in texts]  # dim 3, stores declare dim 16

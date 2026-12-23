@@ -250,17 +250,6 @@ def test_t11_e5_billing_factory_rejects_marked_directory(tmp_path, monkeypatch, 
     _factory_rejects(tmp_path, monkeypatch, variant, "billing")
 
 
-def test_t11_e6_chroma_branch_rejects_before_creating_anything(tmp_path, monkeypatch):
-    """T11-E6: chroma 분기가 거부한다. chroma 디렉터리와 chroma.lock이 생기지 않는다."""
-    root = _synthetic_root(tmp_path)
-    _env(monkeypatch, root)
-    settings = _settings(root, EMBEDDING_BACKEND="local", VECTOR_BACKEND="chroma")
-    assert settings.vector_backend_resolved == "chroma"
-    _expect_rejected_and_unchanged(root, lambda: _call("vector", settings))
-    assert not (root / "chroma").exists()
-    assert not (root / "chroma.lock").exists()
-
-
 @pytest.mark.parametrize("kind", ["graph", "doc", "vector", "sql"])
 def test_t11_e7_direct_constructors_reject_any_file_name_in_root(tmp_path, kind):
     """T11-E7: 직접 생성자 넷이 root 안 임의 파일 이름에서 거부한다."""
@@ -475,18 +464,6 @@ def _script(name: str):
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     return importlib.import_module(name)
-
-
-@pytest.mark.parametrize("argv", [[], ["--dry-run"]], ids=["apply", "dry_run"])
-def test_t11_e15_migrate_chroma_script_rejects_before_chroma_paths(tmp_path, monkeypatch, argv):
-    """T11-E15: migrate_chroma_to_sqlite_vec.main()이 chroma 디렉터리와 chroma.lock을 만들기 전에 거부한다."""
-    pytest.importorskip("sqlite_vec")
-    module = _script("migrate_chroma_to_sqlite_vec")
-    root = _synthetic_root(tmp_path)
-    _env(monkeypatch, root)
-    monkeypatch.setattr(sys, "argv", ["migrate_chroma_to_sqlite_vec.py", *argv])
-    _expect_rejected_and_unchanged(root, module.main)
-    assert not (root / "chroma").exists()
 
 
 def test_t11_e17_import_obsidian_vault_rejects_before_lock_and_docs(tmp_path, monkeypatch):

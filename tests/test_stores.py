@@ -9,45 +9,13 @@ from __future__ import annotations
 import pytest
 
 # ---------------------------------------------------------------------------
-# ChromaDB store unit tests
+# Vector metadata
 # ---------------------------------------------------------------------------
 
 
-class TestChromaStoreUnit:
-    def test_unavailable_when_connection_fails(self):
-        from opencrab.stores.chroma_store import ChromaStore
-
-        store = ChromaStore("invalid-host", 9999, "test_collection")
-        assert store.available is False
-
-    def test_ping_returns_false_when_unavailable(self):
-        from opencrab.stores.chroma_store import ChromaStore
-
-        store = ChromaStore("invalid-host", 9999, "test_collection")
-        assert store.ping() is False
-
-    def test_add_texts_raises_when_unavailable(self):
-        from opencrab.stores.chroma_store import ChromaStore
-
-        store = ChromaStore("invalid-host", 9999, "test_collection")
-        with pytest.raises(RuntimeError, match="not available"):
-            store.add_texts(["hello world"])
-
-    def test_query_raises_when_unavailable(self):
-        from opencrab.stores.chroma_store import ChromaStore
-
-        store = ChromaStore("invalid-host", 9999, "test_collection")
-        with pytest.raises(RuntimeError, match="not available"):
-            store.query("test query")
-
-    def test_count_returns_zero_when_unavailable(self):
-        from opencrab.stores.chroma_store import ChromaStore
-
-        store = ChromaStore("invalid-host", 9999, "test_collection")
-        assert store.count() == 0
-
+class TestVectorMetadata:
     def test_sanitize_metadata(self):
-        from opencrab.stores.chroma_store import _sanitize_metadata
+        from opencrab.stores._vector_base import sanitize_metadata
 
         meta = {
             "str_val": "hello",
@@ -58,7 +26,7 @@ class TestChromaStoreUnit:
             "list_val": [1, 2, 3],
             "dict_val": {"nested": "obj"},
         }
-        cleaned = _sanitize_metadata(meta)
+        cleaned = sanitize_metadata(meta)
         assert cleaned["str_val"] == "hello"
         assert cleaned["int_val"] == 42
         assert cleaned["float_val"] == 3.14
