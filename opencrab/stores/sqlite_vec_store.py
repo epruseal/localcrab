@@ -1143,11 +1143,9 @@ class SqliteVecStore(_SqliteConnMixin):
         # the residual field is filtered in Python. When a matching row can lie past
         # that cut, `_select_query_mode` answers with `_knn_matching`, an exact KNN
         # over the ids of the matching rows (#739). Localcrab only
-        # emits pack (exact, pushed down) and space filters; space is only written
-        # to vector metadata starting with builder.py's #51 fix, so vectors ingested
-        # before that fix still have no "space" key and match nothing here (missing
-        # key = _MISSING = no match) —
-        # query.py surfaces a transitional warning for this until a backfill runs.
+        # emits pack (exact, pushed down) and space filters; every
+        # writer gives a vector its "space". A row without the key matches nothing here
+        # (missing key = _MISSING = no match).
         # The residual path itself is a correctness safety net, not a hot path.
         #
         # The large-scope pack fallback above has two paths. With ann="binary" the ANN

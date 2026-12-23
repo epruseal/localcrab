@@ -237,7 +237,7 @@ class QueryOutcome:
     Delegates ``__iter__``/``__len__``/``__getitem__`` to ``results`` so
     existing call sites that treat the return value as ``list[QueryResult]``
     (``for r in results``, ``len(results)``, ``results[0]``) keep working
-    unchanged; only code that wants the transitional warnings needs to know
+    unchanged; only code that wants the warnings needs to know
     about this type.
     """
 
@@ -1392,13 +1392,8 @@ class HybridQuery:
         # the searched packs as the only bound.
         proof_packs = set(pack_ids) & (full_scope if full_scope is not None else set(pack_ids))
 
-        # #51: 벡터 store 는 "space" 키가 없는 메타데이터를 매치 실패로 처리한다(무시가
-        # 아님 — sqlite_vec_store.py 참조).
-        # builder.py 는 이 픽스 이후 신규 벡터에만 space 를 기록하므로, 백필 전까지는
-        # 기존 벡터가 space 필터에서 조용히 빠진다. "0건"과 "필터 미적용"을 호출자가
-        # 구분할 수 있도록 지역 변수에 담아 반환값(QueryOutcome)으로 전달한다 — 인스턴스
-        # 상태(self.*)는 프로세스 수명 싱글턴 + 스레드풀 실행 환경에서 요청 간 경합이
-        # 생기므로 쓰지 않는다(BM25/FTS 레그는 영향 없음).
+        # #51: the warnings are a local list. This object serves many requests at once, so a
+        # list on the instance would mix their warnings.
         warnings: list[str] = []
         if unknown := [name for name in spaces or [] if name not in SPACES]:
             # #1148: the REST and CLI entries have no schema that refuses the name.
@@ -1416,43 +1411,6 @@ class HybridQuery:
         # scope instead of relying on each of them to be defensive.
         if not pack_ids:
             return QueryOutcome([], warnings)
-
-        if spaces:
-            warnings.append(
-                "spaces filter: vectors ingested before this fix carry no 'space' "
-                "metadata and are excluded from the vector search leg until a "
-                "backfill runs (see issue #51); BM25 leg is unaffected (reads "
-                "doc_nodes.space, a real column builder.add_node has always "
-                "populated)."
-            )
-            # #52 follow-up (verifier, round 3): doc_sources (the
-            # FTS/keyword_search leg's table) has NO space column — space is
-            # read from the JSON `metadata` blob (see
-            # LocalSQLDocStore.keyword_search). Only ONE writer is fixed by
-            # this change: opencrab/mcp/tools/pack.py's legacy ingestion path
-            # (text_as_node=False) now defaults meta.setdefault("space",
-            # "evidence") before writing the SAME meta dict to both
-            # hybrid.ingest (vector leg) and upsert_source (this leg).
-            # apps/api/main.py's REST /api/ingest endpoint does NOT go
-            # through pack.py at all — it calls hybrid.ingest +
-            # docs.upsert_source directly with no space default (main.py
-            # :199-204, :507-521) — so a REST caller who doesn't set
-            # metadata["space"] themselves still produces an untagged row
-            # today. That surface is intentionally out of this fix's scope
-            # (#66 left it unwired too; tracked under #110's backfill
-            # instead). So the accurate claim is narrower than "everything
-            # ingested since this fix is tagged": only rows written via
-            # pack.py's ingest tools are tagged by default; rows written
-            # before this fix OR via the REST endpoint without an explicit
-            # space are still excluded until backfilled/fixed there.
-            warnings.append(
-                "spaces filter: doc_sources rows written before this fix, or "
-                "via apps/api/main.py's REST ingest endpoint without an "
-                "explicit 'space' in metadata, carry no 'space' tag and are "
-                "excluded from the FTS/keyword leg until a backfill runs (see "
-                "issue #52/#110); rows ingested through pack.py's ingest tools "
-                "are tagged by default and match normally."
-            )
 
         source_rows = _SourceRows(self._doc_store)
         # #1128: a leg that could not search adds its line, and the other legs go on. A leg
