@@ -354,7 +354,6 @@ done
 
 - [ ] Real Claude LLM integration for `semantic.score_bundle_semantically()`
 - [ ] Cron/loop runner for harvest missions
-- [ ] `crabharness promotion apply` — push packages into OpenCrab directly
 - [ ] Reference workers: guru_github, rss_feed
 - [ ] Worker test harness (mock adapters for CI)
 

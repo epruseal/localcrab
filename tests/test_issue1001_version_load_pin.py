@@ -227,25 +227,59 @@ def test_ingest_keeps_the_rest_of_the_files_out_of_the_new_pack(single, monkeypa
         assert len(stored) == 3
 
 
+@pytest.mark.parametrize("name", ["ingest", "extract"])
+@pytest.mark.parametrize("before", ["deleted", "partial"])
+def test_a_pack_that_the_first_file_could_not_use_stays_refused(single, monkeypatch, tmp_path, name, before):
+    """The first file sees no usable pack. Then somebody makes a new pack with the same name."""
+    real = pack_load._start_incarnation
+
+    def refused(*args, **kwargs):
+        monkeypatch.setattr(pack_load, "_start_incarnation", real)
+        if before == "deleted":
+            drop(single)
+        else:
+            single.conn.execute("UPDATE packs SET status = 'partial' WHERE pack_id = ?", (PACK,))
+            single.conn.commit()
+        try:
+            return real(*args, **kwargs)
+        finally:
+            if before == "partial":
+                drop(single)
+            create_pack(single.sql, single.user_id, PACK)
+
+    monkeypatch.setattr(pack_load, "_start_incarnation", refused)
+    extractor = mock.MagicMock()
+    extractor.extract_from_file.side_effect = extraction
+    monkeypatch.setattr("opencrab.ontology.extractor.LLMExtractor", lambda **kw: extractor)
+    extra = ("--api-key", "test-key") if name == "extract" else ()
+    got = command(single, monkeypatch, tmp_path / "in", name, *extra)
+    assert got.exit_code == 3 and got.output.count("was refused for an earlier file") == 2, got.output
+    assert not single.names("SELECT source_id FROM doc_sources") | single.names("SELECT node_id FROM graph_nodes")
+
+
+def extraction(path):
+    from opencrab.ontology.extractor import ExtractedEdge, ExtractedNode, ExtractionResult
+
+    ends = [f"{path.stem}{i}" for i in (1, 2)]
+    return ExtractionResult(
+        source_id=str(path),
+        nodes=[ExtractedNode(space="resource", node_type="Document", node_id=n, properties={"title": n})
+               for n in ends],
+        edges=[ExtractedEdge(from_space="resource", from_id=ends[0], relation="cites", to_space="resource",
+                             to_id=ends[1], properties={})],
+        errors=[])
+
+
 @pytest.mark.parametrize("during", [None, 0, 1])
 def test_extract_keeps_the_rest_of_the_files_out_of_the_new_pack(single, monkeypatch, tmp_path, during):
     """The pack is made again while the extraction of file number ``during`` runs."""
-    from opencrab.ontology.extractor import ExtractedEdge, ExtractedNode, ExtractionResult
-
     seen: list[str] = []
 
     def extract(path):
         if len(seen) == during:
             remake(single)
         seen.append(path.stem)
-        ends = [f"{path.stem}{i}" for i in (1, 2)]
-        return ExtractionResult(
-            source_id=str(path),
-            nodes=[ExtractedNode(space="resource", node_type="Document", node_id=n, properties={"title": n})
-                   for n in ends],
-            edges=[ExtractedEdge(from_space="resource", from_id=ends[0], relation="cites", to_space="resource",
-                                 to_id=ends[1], properties={})],
-            errors=[])
+        return extraction(path)
 
     extractor = mock.MagicMock()
     extractor.extract_from_file.side_effect = extract

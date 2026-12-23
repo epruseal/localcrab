@@ -119,11 +119,14 @@ def test_precomputed_vector_rejects_bad_shape_before_write(vectors) -> None:
 
 
 @pytest.mark.parametrize("vectors", [[], [[0.0] * 4, [0.0] * 4]])
-def test_upsert_preserves_embedding_count_behavior(vectors) -> None:
+@pytest.mark.parametrize("method", ["add_texts", "upsert_texts"])
+def test_a_write_needs_one_vector_for_each_text(vectors, method) -> None:
+    """#948: a missing vector left out a row, and the store returned its id as saved."""
     store, conn = _make_store()
     store._ef = lambda texts: vectors
-    assert store.upsert_texts(["a"], [{"pack_id": "p"}], ["x"]) == ["x"]
-    assert [s.split()[0] for s in _data_queries(conn)] == ['SELECT'] + ['INSERT'] * min(len(vectors), 1)
+    with pytest.raises(RuntimeError, match=f"Embedding returned {len(vectors)} vectors for 1 texts"):
+        getattr(store, method)(["a"], [{"pack_id": "p"}], ["x"])
+    assert _data_queries(conn) == []
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), True])

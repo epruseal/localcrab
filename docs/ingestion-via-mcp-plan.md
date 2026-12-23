@@ -56,11 +56,11 @@ VECTOR_BACKEND 명시됨?
 
 ## 1.5 적재 경로 인벤토리 / MCP 반영 범위
 
-`~/opencrab-dump` 전수조사 결과 **적재/삭제 경로는 `load_local_packs.py` 하나가 아니다.** "MCP 수정 시 함께 반영" 범위를 분명히 하기 위해 경로를 정리한다.
+외부 운영 경로 조사 결과 **적재/삭제 경로는 `load_local_packs.py` 하나가 아니다.** "MCP 수정 시 함께 반영" 범위를 분명히 하기 위해 경로를 정리한다.
 
 | # | 경로 | 적재 방식 | 본 계획 범위 |
 |---|---|---|---|
-| ① | `load_local_packs.py` (외부 ops 스크립트, `~/opencrab-dump/scripts/ops/`) | 로컬 스토어 **직접** 적재(`make_*_store`+`OntologyBuilder`) + `--fresh` 삭제(`delete_pack`). 로더는 백엔드 무관 **무조건** `chroma.lock(LOCK_EX)`을 flock한다 — 다만 sqlite-vec/pg 백엔드에서는 `ChromaStore` 자체가 만들어지지 않아 아무도 이 락의 SH를 잡지 않으므로 EX 획득이 항상 즉시 성공해 **결과적으로 MCP 중지가 불필요**하다. chroma 백엔드일 때만 EX 실패 → MCP 중지 안내 경로가 발동한다 | **MCP 모드 전환 대상** |
+| ① | `load_local_packs.py` (외부 운영 스크립트) | 로컬 스토어 **직접** 적재(`make_*_store`+`OntologyBuilder`) + `--fresh` 삭제(`delete_pack`). 로더는 백엔드 무관 **무조건** `chroma.lock(LOCK_EX)`을 flock한다 — 다만 sqlite-vec/pg 백엔드에서는 `ChromaStore` 자체가 만들어지지 않아 아무도 이 락의 SH를 잡지 않으므로 EX 획득이 항상 즉시 성공해 **결과적으로 MCP 중지가 불필요**하다. chroma 백엔드일 때만 EX 실패 → MCP 중지 안내 경로가 발동한다 | **MCP 모드 전환 대상** |
 | ② | 대화 reingest hook — `hooks/claude/localcrab-session-end.sh` + `hooks/claude/localcrab-lib.sh` | **이미 MCP `pack_ingest` 경유**(append-only, purge 없음). `lc_call`이 `initialize`→`tools/call` 핸드셰이크 + 3회 재시도 + outbox 재시도 큐 구현 | **호환성 회귀 검증 대상** (신규 도구가 기존 `pack_ingest` 동작을 깨지 않는지) |
 | ③ | `load_to_localcrab.py` | 옛 docker 모드(2.0.0에서 제거)의 벌크 적재. ①과 노드/엣지/청크 패스 **중복(복붙)** | **비목표**(별도 토폴로지, 영향분석만) |
 | 보조 | `backfill_kure.py`(vector/doc upsert만), `dump_*conversations.py` 3종(jsonl 변환 전단계, 스토어 미접근) | — | **비목표** |
@@ -166,7 +166,7 @@ VECTOR_BACKEND 명시됨?
 > 스토어를 만지는 작업이므로 **단계 0(백업)·단계 1(회귀 기준선 테스트)을 신규 코드 작성보다 먼저** 수행한다. 이는 선택이 아니라 필수 게이트다.
 
 0. **DB 백업** (작업 전 1회)
-   - `$LOCAL_DATA_DIR`(기본 `<LOCAL_DATA_DIR>`, 실행 사용자 HOME 파생)를 `~/opencrab-dump/localcrab-backup/<YYYYMMDD-HHMMSS>/`로 스냅샷.
+   - `$LOCAL_DATA_DIR`(기본 `<LOCAL_DATA_DIR>`, 실행 사용자 HOME 파생)를 `<운영 백업 경로>/<YYYYMMDD-HHMMSS>/`로 스냅샷.
    - 대상: `python -m opencrab.stores.backup --list`가 출력하는 정본 목록(코드가 정본이며 이 문서에 다시 적지 않는다). `-wal`/`-shm` 사이드카는 따로 복사하지 않고, `write.lock`/`chroma.lock`은 제외된다.
    - WAL 일관성: 서비스를 멈추지 않고 `python -m opencrab.stores.backup --to <경로>`로 백업한다(라이브 백업, [docs/live-backup.md](./live-backup.md)). 이 명령이 인벤토리의 SQLite 대상마다 일관 스냅샷을 만들고 `MANIFEST.json`을 남긴다(디렉터리형 대상 안의 파일은 이 보장에 들지 않는다). 파일을 직접 복사하지 않는다.
 1. **회귀 기준선 테스트** (신규 코드 작성 **전**)
@@ -230,7 +230,7 @@ VECTOR_BACKEND 명시됨?
 - `--via-mcp`를 끄고(또는 `--direct`) **직접 모드로 즉시 복귀**. 직접 모드는 단계 2~5 내내 보존되므로 코드 변경 없이 운영 절차만 되돌리면 된다.
 - 신규 도구 2개(`pack_purge`, `pack_ingest_chunks`)는 추가 전용(additive)이라 기존 도구/직접 적재 경로에 영향 없음.
 - 직접 모드 복귀 시(chroma 사용 환경이라면) 기존 "MCP 중지 → 적재 → 재시작" 절차(`chroma.lock(LOCK_EX)`)가 그대로 동작. sqlite-vec/pg 환경이라면 애초에 그 절차가 불필요.
-- 데이터 손상 시 §5 단계 0의 `~/opencrab-dump/localcrab-backup/<타임스탬프>/` 스냅샷으로 `$LOCAL_DATA_DIR`(및 pg 사용 시 해당 DB)를 복원.
+- 데이터 손상 시 §5 단계 0의 `<운영 백업 경로>/<타임스탬프>/` 스냅샷으로 `$LOCAL_DATA_DIR`(및 pg 사용 시 해당 DB)를 복원.
 
 ---
 
