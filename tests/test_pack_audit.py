@@ -57,6 +57,8 @@ class World:
             self.run("graph", "DELETE FROM graph_nodes WHERE node_id = 'n1'")
             self.run("docs", "DELETE FROM doc_nodes WHERE node_id = 'n1'")
             self.run("vec", f"DELETE FROM {VEC} WHERE node_id = 'v1'")
+            # 벡터가 없는 원문이다(#1129). 행을 지우면 FTS에 고아가 남으므로 글만 비운다.
+            self.run("docs", "UPDATE doc_sources SET text = '' WHERE source_id = 'src1'")
         else:
             from opencrab.config import Settings
 
@@ -251,48 +253,67 @@ def test_forked_and_versioned_packs_pass(single):
     assert single.run("sql", "SELECT count(*) FROM packs WHERE forked_from = ?", (B,)) == [(1,)]
 
 
-def test_incremental_loads_leave_no_findings(world, tmp_path):
-    """제품의 증분 적재로 노드를 바꾸고, 공간을 옮기고, 지운 뒤에도 0이다. 잃은 벡터도 같은 파일이 채운다(#1129)."""
+def _inc(name: str, space: str = "resource", node_type: str = "Document", **extra: Any) -> dict[str, Any]:
+    return {"id": f"inc-{name}", "label": name, "node_type": node_type, "space": space, **extra}
+
+
+def _load_inc(world: World, tmp_path: Path, nodes: list[dict[str, Any]], chunks: list[str]) -> dict[str, Any]:
+    """팩 ``inc``를 제품의 증분 적재로 파일과 맞추고 진단한다."""
     from opencrab.pack import load
 
-    def row(name: str, space: str = "resource", node_type: str = "Document", **extra: Any) -> dict[str, Any]:
-        return {"id": f"inc-{name}", "label": name, "node_type": node_type, "space": space, **extra}
-
-    rounds = [([row("n1"), row("n2"), row("n3"), row("n4")], ["c1", "c2"]),
-              ([row("n1", note="new"), row("n2", "concept", "Entity"), row("n4")], ["c1", "c3"])]
+    nodes_file, chunks_file = tmp_path / "nodes.jsonl", tmp_path / "chunks.jsonl"
+    nodes_file.write_text("".join(json.dumps(node) + "\n" for node in nodes), encoding="utf-8")
+    chunks_file.write_text("".join(
+        json.dumps({"id": f"inc-{name}", "document_id": "inc-n1", "text": f"text {name}"}) + "\n"
+        for name in chunks), encoding="utf-8")
+    new = not world.run("sql", "SELECT 1 FROM packs WHERE pack_id = 'inc'")
     world.open()
-    world.call("pack_create", title="inc", pack_id="inc", nodes=[], edges=[])
-
-    def load_round(number: int, nodes: list[dict[str, Any]], chunks: list[str]) -> None:
-        graph, docs, vec, sql = world.stores
-        nodes_file, chunks_file = tmp_path / f"n{number}.jsonl", tmp_path / f"c{number}.jsonl"
-        nodes_file.write_text("".join(json.dumps(node) + "\n" for node in nodes), encoding="utf-8")
-        chunks_file.write_text("".join(
-            json.dumps({"id": f"inc-{name}", "document_id": "inc-n1", "text": f"text {name}"}) + "\n"
-            for name in chunks), encoding="utf-8")
-        with principal_scope(world.principal):
-            state = load.live_pack_state("inc", graph, docs, vec)
-            loaded = load.load_nodes_incremental("inc", nodes_file, world.ctx["builder"], {}, state["nodes"], graph,
-                                                 docs, state["doc_node_spaces"], vec=vec, sql=sql)
-            done = load.load_chunks_incremental("inc", chunks_file, vec, docs, state["chunks"], sql=sql)
-            load.incremental_finalize("inc", graph, docs, vec, state, set(loaded[5]), set(done[5]), set(), True,
-                                      len(nodes), len(chunks), sql=sql)
-
-    for number, (nodes, chunks) in enumerate(rounds):
-        load_round(number, nodes, chunks)
+    graph, docs, vec, sql = world.stores
+    if new:
+        world.call("pack_create", title="inc", pack_id="inc", nodes=[], edges=[])
+    with principal_scope(world.principal):
+        state = load.live_pack_state("inc", graph, docs, vec)
+        loaded = load.load_nodes_incremental("inc", nodes_file, world.ctx["builder"], {}, state["nodes"], graph,
+                                             docs, state["doc_node_spaces"], vec=vec, sql=sql)
+        done = load.load_chunks_incremental("inc", chunks_file, vec, docs, state["chunks"], sql=sql)
+        load.incremental_finalize("inc", graph, docs, vec, state, set(loaded[5]), set(done[5]), set(), True,
+                                  len(nodes), len(chunks), sql=sql)
     world.close()
+    return world.audit("inc", json_values=True)
+
+
+def test_incremental_loads_leave_no_findings(world, tmp_path):
+    """제품의 증분 적재로 노드를 바꾸고, 공간을 옮기고, 지운 뒤에도 0이다."""
+    for nodes, chunks in (([_inc("n1"), _inc("n2"), _inc("n3"), _inc("n4")], ["c1", "c2"]),
+                          ([_inc("n1", note="new"), _inc("n2", "concept", "Entity"), _inc("n4")], ["c1", "c3"])):
+        assert _hits(_load_inc(world, tmp_path, nodes, chunks)) == {}
     assert world.run("graph", "SELECT count(*) FROM graph_nodes WHERE node_id = 'inc-n3'") == [(0,)]
-    for scope in (None, "inc"):
-        assert _hits(world.audit(scope, json_values=True)) == {}
+    assert _hits(world.audit(json_values=True)) == {}
+
+
+def test_the_same_file_repairs_what_the_audit_finds(world, tmp_path):
+    """#1129의 새 검사와 노드의 빈칸은 같은 파일의 증분 적재 뒤에 0이다."""
+    nodes, chunks = [_inc("n1"), _inc("n2"), _inc("n3")], ["c1", "c2"]
+    assert _hits(_load_inc(world, tmp_path, nodes, chunks)) == {}
     for lost in ("inc-c1", "inc-n1"):
         _drop_vector(world, lost)
+    _source_node(world, "inc-c2")
+    _set_type(world, "inc-n2", "OntologyAxis")
+    _set_type(world, "inc-n3", "Document", "claim")
     out = world.audit("inc")
-    assert (_hits(out), out["nodes_without_vector"]) == ({"vector_missing": 1}, {"Document": 1})
-    world.open()
-    load_round(2, *rounds[-1])
-    world.close()
-    out = world.audit("inc")
+    assert _hits(out) == {"vector_missing": 1, "source_node_missing": 1, "node_type_unknown": 1, "node_space_differs": 1}
+    assert out["nodes_without_vector"] == {"Document": 1}
+    out = _load_inc(world, tmp_path, nodes, chunks)
     assert (_hits(out), out["nodes_without_vector"]) == ({}, {})
+
+
+def test_a_wrong_space_only_in_the_properties_needs_a_changed_row(world, tmp_path):
+    """증분 적재는 열의 공간이 맞으면 같은 노드로 본다. 파일에서 그 노드의 속성을 바꾸면 공간도 함께 맞는다."""
+    _load_inc(world, tmp_path, [_inc("n1")], [])
+    world.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.space', 'claim') "
+                       "WHERE node_id = 'inc-n1'")
+    assert _hits(world.audit("inc")) == {"node_space_differs": 1}
+    assert _hits(_load_inc(world, tmp_path, [_inc("n1", note="new")], [])) == {}
 
 
 # ---------------------------------------------------------------------------
@@ -369,9 +390,9 @@ def _drop_vector(w, node_id: str = f"{A}-src"):
     w.run("vec", f"DELETE FROM {VEC} WHERE node_id = ?", (node_id,))
 
 
-def _source_node(w):
+def _source_node(w, source_id: str = f"{A}-src"):
     w.run("docs", "UPDATE doc_sources SET metadata = json_set(metadata, '$.node_id', 'nowhere') "
-                  "WHERE source_id = ?", (f"{A}-src",))
+                  "WHERE source_id = ?", (source_id,))
 
 
 def _claim_without_evidence(w):
@@ -820,19 +841,6 @@ def test_the_space_of_a_node_is_read_like_everywhere_else(world, column, given, 
     world.run("graph", "UPDATE graph_nodes SET space_id = ?, properties = json_set(properties, '$.space', json(?)) "
                        "WHERE node_id = ?", (column, json.dumps(given), f"{A}-e3"))
     assert world.audit(A)["checks"]["node_space_differs"]["count"] == count
-
-
-def test_a_node_write_repairs_the_space_in_the_properties(world):
-    """증분 적재는 속성의 공간만 다른 노드를 같은 노드로 본다. 노드를 다시 쓰면 맞는다."""
-    node_id = f"{A}-e3"
-    world.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.space', 'claim') WHERE node_id = ?",
-              (node_id,))
-    assert _hits(world.audit(A)) == {"node_space_differs": 1}
-    [node] = [node for node in _content(A)["nodes"] if node["node_id"] == node_id]
-    world.open()
-    world.call("ontology_add_node", **node, pack_id=A)
-    world.close()
-    assert _hits(world.audit(A)) == {}
 
 
 def test_the_names_of_unknown_types_are_limited_and_the_count_is_not(world):
