@@ -1527,6 +1527,8 @@ def _print_meanings(meanings: dict[str, Any]) -> None:
             line(node_type["name"], node_type)
         for name, spec in meanings["space"].get("installed_types", {}).items():
             line(name, {"meaning": f"A type of the schema pack {spec['pack']}. Required: {', '.join(spec['required'])}."})
+    for name, entry in meanings.get("provenance", {}).items():
+        line(f"provenance.{name}", entry)
     for edge in meanings["relations"]:
         line(f"{edge['from_space']} {edge['relation']} {edge['to_space']}", edge)
 
@@ -2628,9 +2630,12 @@ def packs_document_indexes(names: tuple[str, ...], drop: bool, apply_changes: bo
 @click.option("--limit", type=click.IntRange(min=0), default=20, show_default=True,
               help="검사마다 싣는 예시 id의 수. 건수는 언제나 전량이다.")
 @click.option("--json-values", is_flag=True, help="저장된 JSON이 표준 JSON인지도 본다. 속성 본문을 모두 읽는다.")
+@click.option("--provenance", is_flag=True,
+              help="근거 노드와 원문에 출처 필드가 채워진 수를 팩마다 센다. 판정하지 않는다. 속성 본문을 모두 읽는다.")
 @click.option("--file", "file_path", type=_PathArg(dir_okay=False), default=None,
               help="백업 세트의 single.db를 불변 읽기로 진단한다.")
-def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool, file_path: str | None) -> None:
+def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool, provenance: bool,
+                file_path: str | None) -> None:
     """팩의 그래프, 노드 문서, 원문, 등록부, 벡터가 서로 맞는지 읽기 전용으로 진단한다(#237).
 
     결과는 JSON이다. 종료 코드 0은 통과나 경고, 1은 실패 판정, 2는 진단하지 못함이다. 검사 표는
@@ -2643,7 +2648,8 @@ def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool,
     from opencrab.versions.admin import AdminError
 
     try:
-        result = audit.audit_packs(get_settings(), pack_id, file=file_path, limit=limit, json_values=json_values)
+        result = audit.audit_packs(get_settings(), pack_id, file=file_path, limit=limit, json_values=json_values,
+                                   provenance=provenance)
     except AdminError as exc:
         click.echo(json.dumps(exc.payload(), ensure_ascii=False, default=str))
         raise SystemExit(2) from exc

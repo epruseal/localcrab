@@ -21,6 +21,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from opencrab.common.provenance import Coverage
 from opencrab.pack.gates.chunk_bindings import (
     chunk_binding_violations,
     count_distinct_ids,
@@ -31,6 +32,7 @@ from opencrab.pack.gates.chunk_bindings import (
     split_unusable_nodes,
 )
 from opencrab.pack.jsonl_io import iter_jsonl
+from opencrab.pack.schema import absorb_legacy_top_level
 
 NSPACES = ["subject", "community", "policy", "claim", "concept",
            "resource", "evidence", "lever", "outcome"]
@@ -259,6 +261,21 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     unhashable_types = sum(1 for t in types if not is_hashable(t))
     if unhashable_types:
         line(f"   node_type 해시 불가 {unhashable_types}건")
+    coverage = Coverage()
+    for n in object_nodes:
+        if n["space"] == "evidence":
+            readable = isinstance(n.get("properties") or {}, dict)
+            coverage.add("evidence_nodes", absorb_legacy_top_level(n) if readable else {}, n.get("workspace_id"), n.get("id"))
+    for c in chunks:
+        if isinstance(c.get("metadata"), dict):
+            coverage.add("chunks", c["metadata"], c.get("workspace_id"), c.get("id"))
+        else:
+            coverage.add("chunks", {})
+    origin = coverage.report(("evidence_nodes", "chunks"))
+    line("   출처(감점 없음, 정한 자리+옛 이름): " + "; ".join(
+        f"{kind} " + ", ".join(f"{name} {count['stored']}+{count['old_names']}/{part['rows']}"
+                               for name, count in part["fields"].items())
+        for kind, part in origin.items()))
     if gaps:
         line("\n[갭 목록]")
         for g in gaps:
@@ -271,4 +288,5 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
         "report": report,
         "gaps": gaps,
         "counts": counts,
+        "provenance": origin,
     }

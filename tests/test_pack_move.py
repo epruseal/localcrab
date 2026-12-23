@@ -103,6 +103,33 @@ def test_move_round_trip_preserves_bytes_and_normal_self_reference(env):
         assert json.loads(row[0])["pack_id"] == "alpha"
 
 
+def test_a_move_changes_the_tags_and_keeps_the_references(env):
+    """값이 팩 이름이어도 ``source_id``는 행을 가리킬 수 있으므로 그대로 둔다(#1092)."""
+    names = {"source": "alpha", "source_doc": "alpha", "source_id": "alpha", "source_key": "alpha"}
+    with principal_scope(env.principal):
+        OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec).add_node(
+            "resource", "Document", "m", {"title": "searchable m", **names}, pack_id="alpha")
+    with env.shared.unit_of_work():
+        env.conn.execute("INSERT INTO doc_sources(source_id,text,metadata,ingested_at) VALUES (?,?,?,?)",
+                         ("m", "본문", json.dumps({"pack_id": "alpha", **names}), "2026-01-01"))
+        bm25.drain(env.conn, env.docs._row_to_node, 100)
+    assert _apply(env, env.mover.plan("alpha", "destination-long", node_ids=["m"]))["verified"]
+    row = env.docs.get_source_scoped_exact("m", ["destination-long"])
+    node = env.graph.get_node_by_id_scoped("m", ["destination-long"])
+    assert row["text"] == "본문"
+    for moved in (row["metadata"], node):
+        assert {name: moved[name] for name in names} == {
+            "source": "destination-long", "source_doc": "destination-long", "source_id": "alpha", "source_key": "alpha"}
+
+
+def test_a_row_named_as_the_pack_refuses_the_move(env):
+    with env.shared.unit_of_work():
+        env.conn.execute("INSERT INTO doc_sources(source_id,text,metadata,ingested_at) VALUES (?,?,?,?)",
+                         ("alpha", "본문", json.dumps({"pack_id": "alpha", "source_id": "alpha"}), "2026-01-01"))
+    with pytest.raises(MoveConflictError, match="content_name_collision"):
+        _plan(env)
+
+
 def test_dry_plan_does_not_write_or_backup(env):
     before = env.conn.total_changes
     plan = _plan(env)

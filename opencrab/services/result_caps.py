@@ -24,6 +24,7 @@ from collections.abc import Callable
 from typing import Any
 
 from opencrab.common.json_transport import serialize_tool_result
+from opencrab.common.provenance import KEY as PROVENANCE_KEY
 from opencrab.pack.write_gate import public_properties
 
 logger = logging.getLogger(__name__)
@@ -225,7 +226,8 @@ def cap_query_item(
             text_changed = True
 
     metadata = public_item.get("metadata")
-    metadata_skip = (_FOLD_KEY,) if folded else ()
+    # #1092: a cut address or place points nowhere, so the origin is whole or absent.
+    metadata_skip = (PROVENANCE_KEY, _FOLD_KEY) if folded else (PROVENANCE_KEY,)
     new_metadata, metadata_changed = _cap(
         metadata, ["metadata"], limit, cuts, metadata_skip
     )

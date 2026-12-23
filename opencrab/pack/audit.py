@@ -27,6 +27,7 @@ from itertools import chain, islice
 from pathlib import Path
 from typing import Any
 
+from opencrab.common.provenance import Coverage
 from opencrab.grammar.manifest import node_space
 from opencrab.grammar.validator import validate_edge
 from opencrab.pack.load import _json_string_present
@@ -330,6 +331,17 @@ class _Store:
             if pack is None or owner == pack:
                 yield source_id, valid, owner
 
+    def origins(self, pack: str | None) -> Iterator[tuple[str, Iterator[tuple[str, Any, Owner]]]]:
+        """출처를 적는 행의 갈래마다 (id, JSON 본문, 소유 팩)."""
+        nodes = self.nodes.rows(f"node_id, properties, node_type, space_id, {self.nodes.given_space}", pack)
+        yield "evidence_nodes", (
+            (node_id, raw, _owner(owner)) for node_id, raw, node_type, space, given, _valid, owner in nodes
+            if node_space(_valid_space(given) or space, node_type) == "evidence")
+        for batch in _batches(self.source_rows(pack)):
+            owners = {source_id: owner for source_id, _valid, owner in batch}
+            yield "sources", ((row[0], row[1], owners[row[0]]) for row in
+                              self.sources.lookup("metadata", json.dumps(list(owners))))
+
     def _source_owner(self, raw: Any, tag: Any) -> Owner:
         if raw:
             return _owner(raw)
@@ -481,6 +493,18 @@ class _Audit:
             for check, (node_id, owners) in hits.items():
                 self.found.add(check, owners, node_id)
 
+    def provenance(self) -> dict[Owner, Coverage]:
+        """근거 노드와 원문 행에 출처가 적힌 수를 소유 팩별로 센다(#1092). 판정하지 않는다."""
+        by_owner: dict[Owner, Coverage] = defaultdict(Coverage)
+        for kind, stream in self.store.origins(self.pack):
+            for row_id, raw, owner in stream:
+                try:
+                    values = json.loads(raw)
+                except (TypeError, ValueError, RecursionError):
+                    values = None
+                by_owner[owner].add(kind, values if isinstance(values, dict) else {}, owner, row_id)
+        return by_owner
+
     def packs(self, registered: dict[str, str]) -> None:
         used = {owner for rows in self.rows.values() for owner in rows if owner is not None}
         for pack in sorted(used - registered.keys()):
@@ -541,7 +565,7 @@ def _report(audit: _Audit, *, unowned: dict[str, dict[str, int]] | None, skipped
 
 
 def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT,
-                vectors_reason: str | None = None) -> dict[str, Any]:
+                vectors_reason: str | None = None, provenance: bool = False) -> dict[str, Any]:
     """열린 표를 진단한다. ``pack``이 ``None``이면 전체다."""
     if pack == "":  # 빈 값을 가진 행은 팩의 행이 아니다.
         raise AdminError("pack_not_found", "the pack id is empty", RC_UNSUPPORTED)
@@ -560,7 +584,18 @@ def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT,
         skipped.append({"name": "rows_without_pack", "reason": "whole_store_only", "command": "--all"})
     if not store.json_values:
         skipped.append({"name": "json_not_standard", "reason": "not_requested", "command": "--json-values"})
-    return _report(audit, unowned=unowned, skipped=skipped, status=registered.get(pack) if pack is not None else None)
+    if not provenance:
+        skipped.append({"name": "provenance", "reason": "not_requested", "command": "--provenance"})
+    out = _report(audit, unowned=unowned, skipped=skipped, status=registered.get(pack) if pack is not None else None)
+    if provenance:
+        by_owner = audit.provenance()
+        kinds = ("evidence_nodes", "sources")
+        if pack is not None:
+            out["provenance"] = by_owner[pack].report(kinds)
+        else:
+            owners = {*registered, *chain.from_iterable(audit.rows.values())} - {None}
+            out["provenance_by_pack"] = {owner: by_owner[owner].report(kinds) for owner in sorted(owners)}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -638,7 +673,7 @@ def _five_files(settings: Any) -> dict[str, Path]:
 
 @admin.readable_store()
 def audit_packs(settings: Any, pack: str | None, *, file: str | None = None, limit: int = DEFAULT_LIMIT,
-                json_values: bool = False) -> dict[str, Any]:
+                json_values: bool = False, provenance: bool = False) -> dict[str, Any]:
     """설정이 가리키는 저장소, 또는 백업 세트의 ``single.db``(``file``)를 진단한다."""
     started = time.monotonic()
     with contextlib.ExitStack() as stack:
@@ -660,7 +695,7 @@ def audit_packs(settings: Any, pack: str | None, *, file: str | None = None, lim
                 table = admin._primary_vec_table(conns["vec"], table)
             vectors, reason = _vectors(conns["vec"], table)
         store = _Store(conns["graph"], conns["docs"], conns["sql"], vectors, json_values=json_values)
-        out = audit_store(store, pack, limit=limit, vectors_reason=reason)
+        out = audit_store(store, pack, limit=limit, vectors_reason=reason, provenance=provenance)
     out["source"] = source
     out["snapshot"] = "single" if len(set(paths.values())) == 1 else "per_file"
     out["elapsed_ms"] = round((time.monotonic() - started) * 1000)

@@ -157,6 +157,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from opencrab.common.pack_tags import LEGACY_PACK_ALIAS_KEY, strip_retired_keys
+from opencrab.common.provenance import KEY as PROVENANCE_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -168,13 +169,14 @@ def sanitize_metadata(meta: dict[str, Any]) -> dict[str, Any]:
     through (localcrab#82's vector-store sibling of the doc-store finding --
     see ``opencrab.stores._json.dump_props`` for the SQL-JSON-column choke
     point used by the doc/graph/PG-vector stores). ``None`` becomes ``""`` and
-    a nested value becomes its ``str()``.
+    a nested value becomes its ``str()``. The ``provenance`` object stays an object (#1092), so a
+    search hit has the same value as the stored source row.
     """
     clean: dict[str, Any] = {}
     for k, v in meta.items():
         if isinstance(v, float) and not math.isfinite(v):
             raise ValueError(f"metadata[{k!r}] must be a finite number, got {v!r}")
-        if isinstance(v, (str, int, float, bool)):
+        if isinstance(v, (str, int, float, bool)) or (k == PROVENANCE_KEY and isinstance(v, dict)):
             clean[k] = v
         elif v is None:
             clean[k] = ""
