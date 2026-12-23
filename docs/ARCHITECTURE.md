@@ -1001,6 +1001,18 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 .venv/bin/pytest tests/test_query_lexical_reservation.py -q
 ```
 
+### 그래프 레그의 순서 (#1151)
+
+- 이웃의 점수는 관계의 가중치(`_EDGE_WEIGHTS`)에 첫 홉 뒤의 홉마다 0.85를 곱한 값이다. 요청한 깊이는 점수를 바꾸지 않는다.
+- 목록은 가까운 홉, 높은 점수, 출발 노드의 차례로 줄 세운다. 점수만 보면 세 홉 떨어진 `SUPPORTS`가 바로 이어진 약한 관계보다 앞선다.
+- 두 출발 노드에서 닿은 이웃은 이 차례로 앞선 엣지를 쓴다.
+
+재현 명령:
+
+```bash
+.venv/bin/pytest tests/test_query_graph_order_1151.py -q
+```
+
 ### 함께 찾은 결과 사이의 관계 (#1151)
 
 그래프 확장은 다른 레그가 이미 찾은 노드를 결과로 다시 만들지 않으므로 그 노드까지의 엣지도 버린다. 그래서 순위, 접기, 상한 자르기가 모두

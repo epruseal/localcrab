@@ -2382,13 +2382,19 @@ class HybridQuery:
         step over its content edges with the call's coordinates. A pinned
         revision arrival must pass the acceptance condition. The arrival
         interpretations go to ``arrivals`` (keyed by node id) for every arrival,
-        separately from the ``seen`` rule.
+        also when the node is an anchor or a nearer edge reached it.
 
         The method expands at most ``max_anchors`` anchors. The default is 3
         for depth > 1 (multi-hop) and 5 otherwise, which keeps result sets
         manageable. The query pipeline passes the profile's budget (#59).
-        Edge-type weights adjust the baseline score. A per-hop decay of 0.85
-        reduces scores for deeper neighbours.
+        Edge-type weights adjust the baseline score, and each hop after the first
+        multiplies it by 0.85.
+
+        #1151: the list goes from the nearest hop to the farthest, then from the highest
+        score to the lowest, then in the order of ``anchor_ids``. A strong relation three hops
+        away has a higher score than a weak one next to the anchor, so the score alone
+        does not put the direct neighbour first. A node that several anchors reach
+        takes the edge that comes first in this order.
 
         issue #52: this method previously had no ``spaces`` parameter at
         all — the graph leg silently ignored the caller's space filter and
@@ -2411,11 +2417,24 @@ class HybridQuery:
         if not pack_ids:
             return []
 
-        expanded: list[QueryResult] = []
-        seen: set[str] = set(anchor_ids)
+        anchors = {anchor_id: turn for turn, anchor_id in enumerate(anchor_ids)}
+        reached: dict[str, tuple[tuple[int, float, int], QueryResult]] = {}
+
+        def reach(node_id: str, hop: int, relation: Any, properties: dict[str, Any], context: dict[str, Any]) -> None:
+            score = _EDGE_WEIGHTS.get(str(relation).upper(), _DEFAULT_EDGE_SCORE) * 0.85 ** (hop - 1)
+            order = (hop, -score, anchors[context["anchor_id"]])
+            if node_id not in reached or order < reached[node_id][0]:
+                reached[node_id] = (order, QueryResult(
+                    source="graph",
+                    node_id=node_id,
+                    score=score,
+                    text=_property_text(properties, relation),
+                    metadata=properties,
+                    graph_context=context,
+                ))
+
         if max_anchors is None:
             max_anchors = 3 if depth > 1 else 5
-        hop_decay = 0.85 ** (depth - 1)
 
         revision_anchors: list[str] = []
         tried = failed = 0
@@ -2456,17 +2475,15 @@ class HybridQuery:
                 for n in neighbours:
                     props = n.get("properties", {})
                     nid = props.get("id")
-                    if nid and nid not in seen:
-                        seen.add(nid)
+                    if nid and nid not in anchors:
                         rel_type = n.get("relation_type") or n.get("relationship_type") or ""
-                        rel_key = str(rel_type).upper()
-                        base_score = _EDGE_WEIGHTS.get(rel_key, _DEFAULT_EDGE_SCORE) * hop_decay
+                        hop = n.get("depth") or depth
                         context: dict[str, Any] = {
                             "anchor_id": anchor_id,
                             "labels": n.get("labels", []),
                             "relation_type": rel_type,
                             "relationship_types": n.get("relationship_types"),
-                            "depth": n.get("depth") or depth,
+                            "depth": hop,
                         }
                         # anchor_id is the BFS root, NOT the traversed edge's
                         # source (they differ at every depth > 1, and even at
@@ -2477,16 +2494,7 @@ class HybridQuery:
                                 "from_id": n["from_id"],
                                 "to_id": n["to_id"],
                             }
-                        expanded.append(
-                            QueryResult(
-                                source="graph",
-                                node_id=nid,
-                                score=base_score,
-                                text=_property_text(props, rel_type),
-                                metadata=props,
-                                graph_context=context,
-                            )
-                        )
+                        reach(nid, hop, rel_type, props, context)
             except Exception as exc:
                 failed += 1
                 errors.add(type(exc).__name__)
@@ -2507,9 +2515,8 @@ class HybridQuery:
             for entry in found:
                 edge = entry["edge"]
                 nid = edge["to_id"]
-                if nid in seen:
+                if nid in anchors:
                     continue
-                seen.add(nid)
                 rel_type = edge["relation"]
                 context = {
                     "anchor_id": entry["anchor_id"],
@@ -2522,21 +2529,12 @@ class HybridQuery:
                 if edge["arrival"] == "revision":
                     context.update({k: edge[k] for k in ("pinned", "version_ref", "in_period",
                                                           "in_period_reason", "content_current")})
-                expanded.append(
-                    QueryResult(
-                        source="graph",
-                        node_id=nid,
-                        score=_EDGE_WEIGHTS.get(str(rel_type).upper(), _DEFAULT_EDGE_SCORE),
-                        text=_property_text(entry["props"], rel_type),
-                        metadata=entry["props"],
-                        graph_context=context,
-                    )
-                )
+                reach(nid, 1, rel_type, entry["props"], context)
 
         if failed:
             logger.warning("Graph expansion failed for %d of %d anchors: %s", failed, tried, sorted(errors))
             warnings.append(_leg_failure.graph_failed(failed, tried))
-        return expanded
+        return [result for _, result in sorted(reached.values(), key=lambda pair: pair[0])]
 
     def ingest(
         self,
