@@ -23,6 +23,7 @@ def _pack(folder):
 
 
 def _written(pack) -> set[tuple[str, str, str]]:
+    pack.validate()
     return {(e["source_id"], e["label"], e["target_id"]) for e in pack.edges} - {("d", "contains", "e"), ("d", "contains", "f")}
 
 
@@ -116,8 +117,50 @@ def test_two_moved_edges_with_one_target_become_one(pack):
     pack.edge("p", "d", "CITES")
     pack.edge("p", "l", "constrains")
     pack.ev("e", "d", "근거", "본문")
+    pack.validate()
     assert [(e["label"], e["target_id"]) for e in pack.edges] == [("cites", "e"), ("constrains", "l"), ("contains", "e")]
     assert not pack._eskip
+
+
+def _made(folder, calls, early):
+    """근거를 먼저 만들거나 나중에 만들고 같은 엣지를 같은 순서로 적은 팩의 엣지."""
+    pack = _pack(folder)
+    if early:
+        pack.ev("e", "d", "근거", "본문")
+    for call in calls:
+        pack.edge(*call)
+    if not early:
+        pack.ev("e", "d", "근거", "본문")
+    pack.validate()
+    pack.validate()  # 두 번 불러도 같다.
+    return ([(e["source_id"], e["label"], e["target_id"], e["properties"]) for e in pack.edges if e["label"] != "contains"],
+            pack._eskip)
+
+
+@pytest.mark.parametrize("calls", [
+    [("p", "d", "CITES", {"n": 1}), ("p", "d", "classifies", {"n": 2}), ("p", "l", "constrains")],
+    [("p", "d", "contradicts"), ("c", "d", "contradicts", {"n": 1}), ("c", "d", "cites"), ("p", "d", "restricts")],
+    [("p", "d", "SUPPORTS", {"n": 1}), ("d", "p", "classifies"), ("p", "l", "constrains"), ("p", "d", "supports")],
+    [("p", "d", "CITES", {"n": 1}), ("p", "e", "cites", {"n": 2})],
+    [("l", "d", "없는 라벨"), ("o", "d", "EVIDENCED_BY", {"n": 1}), ("o", "d", "SUPPORTED_BY", {"n": 2})],
+])
+def test_late_evidence_gives_the_same_edges_in_the_same_order(tmp_path, calls):
+    first, later = _made(tmp_path / "a", calls, True), _made(tmp_path / "b", calls, False)
+    assert first == later and first[0]
+
+
+def test_edges_that_the_caller_changed_stay_changed(pack):
+    pack.edge("p", "l", "constrains")
+    pack.edge("p", "d", "classifies")
+    pack.edge("p", "d", "CITES", {"n": 1})
+    pack.edges[0]["properties"]["note"] = "고침"
+    own = {"source_id": "l", "label": "직접", "target_id": "o"}
+    pack.edges.append(own)
+    del pack.edges[1]
+    pack.ev("e", "d", "근거", "본문")
+    pack.validate()
+    assert pack.edges[0]["properties"] == {"note": "고침"} and pack.edges[-1] is own
+    assert _written(pack) == {("p", "constrains", "l"), ("p", "cites", "e"), ("l", "직접", "o")}
 
 
 @pytest.mark.parametrize("label, target, counted", [

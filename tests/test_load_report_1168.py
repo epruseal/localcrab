@@ -12,6 +12,7 @@ import pytest
 from opencrab.auth import principal_scope
 from opencrab.pack import load as pack_load
 from opencrab.pack.gates.dangling import check_pack
+from opencrab.pack.gates.grammar_fit import predict_grammar_fit
 from tests.test_load_receipts import load, mode  # noqa: F401 -- fixture
 from tests.test_single_incremental_load import PACK, _chunk, _edge, _node, _write_jsonl
 
@@ -67,7 +68,14 @@ def test_another_name_of_a_key_is_dropped_only_when_the_key_says_otherwise(load,
     assert load.edges(rows) == (2, 0, 0)
     assert "최상위 필드" not in capsys.readouterr().out
     assert load.edges([{**_edge("e2", "a2", "a3"), "relation": "SUPPORTS"}]) == (1, 0, 0)
-    assert "relation x1" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "엣지 행의 다른 이름을 읽지 않았다: relation(label의 값과 다르다) x1" in out and "properties에" not in out
+
+
+def test_long_names_that_look_alike_are_all_counted(load, capsys):  # noqa: F811
+    assert load.nodes([_node("a1"), _node("a2")]) == (2, 0, 0)
+    assert load.edges([{**_edge("e1", "a1", "a2"), "x" * 90: 1, "x" * 91: 1}]) == (1, 0, 0)
+    assert f"{'x' * 80} x2" in capsys.readouterr().out
 
 
 def test_the_gate_refuses_a_field_that_the_loader_drops(tmp_path):
@@ -83,6 +91,8 @@ def test_the_gate_refuses_a_field_that_the_loader_drops(tmp_path):
     assert judge(edge={"properties": {"confidence": 0.9}}, chunk={"metadata": {"page": 3}}) == []
     [reason] = judge(edge={"confidence": 0.9})
     assert "엣지 행 1줄" in reason and "'confidence'" in reason
+    [reason] = judge(edge={"relation": "SUPPORTS"})
+    assert "'relation'" in reason and "'label'의 값과 다르다" in reason
     [reason] = judge(chunk={"page": 3})
     assert "청크 행 1줄" in reason and "'page'" in reason
 
@@ -127,7 +137,7 @@ def test_the_first_node_row_stays_however_often_it_is_loaded(load, capsys):  # n
     for _ in range(4):
         results.append(_incremental(load, rows))
         assert _stored_node(load, "a1")["note"] == "첫째"
-        assert "id가 같고 내용이 다른 노드 행 1건을 쓰지 않았다(첫 행을 쓴다): a1" in capsys.readouterr().out
+        assert "id가 같고 내용이 다른 노드 행 1건을 쓰지 않았다(id마다 첫 행만 쓴다): a1" in capsys.readouterr().out
     assert results[0][:5] == (2, 0, 0, 0, 1)
     assert [tuple(result[:5]) for result in results[1:]] == [(0, 0, 2, 0, 1)] * 3
     assert {(r.repeated_same, r.repeated_other, r.ingest_err) for r in results} == {(0, 1, 1)}
@@ -148,6 +158,40 @@ def test_a_node_row_that_repeats_the_first_is_passed_over(load, mode, capsys):  
     assert "앞 행과 같은 노드 행 1건을 넘어갔다" in out and "쓰지 않았다" not in out
 
 
+@pytest.mark.parametrize("second", [{"owner_id": "someone-else"}, {"space": "resource"}, {"id": "a1"}])
+def test_a_value_that_the_server_sets_does_not_make_another_row(load, mode, second):  # noqa: F811
+    assert load.nodes([_node("a1"), _node("a1", properties=second)], mode) == (1, 0, 0)
+
+
+@pytest.mark.parametrize("reserved", ["ver:x"])
+def test_a_repeated_reserved_id_is_judged_like_another_id(load, mode, reserved):  # noqa: F811
+    rows = [_node(reserved), _node(reserved), _node(reserved, space="concept", node_type="Concept")]
+    assert load.nodes(rows, mode) == (0, 1, 1)
+    assert load.id_map[reserved] == ("resource", "Document")
+
+
+def test_a_repeated_row_does_not_make_the_finalizer_delete_the_first(load):  # noqa: F811
+    env, chunks = load.env, [_chunk(11), _chunk(11, "나중 글"), _chunk(12)]
+    nodes = [_node("a1"), _node("a1", label="다른 이름"), _node("a2")]
+    for _ in range(2):
+        live = load.live()
+        result = _incremental(load, nodes)
+        load.edges([_edge("e1", "a1", "a2")])
+        with principal_scope(env.principal):
+            loaded = pack_load.load_chunks_incremental(
+                PACK, load._file(chunks), env.vec, env.docs, live["chunks"], sql=env.sql)
+            pack_load.incremental_finalize(
+                PACK, env.graph, env.docs, env.vec, live, result[5], loaded[5], load.applied, True, 2, 2, sql=env.sql)
+        stored = load.live()
+        assert {"a1", "a2"} <= set(stored["nodes"]) and {"c11", "c12"} <= set(stored["chunks"])
+        assert stored["chunks"]["c11"][0] == "본문 11"
+
+
+def test_the_grammar_gate_takes_the_first_row_too():
+    nodes = [_node("a1"), _node("a2"), _node("a2", space="concept", node_type="Concept")]
+    assert predict_grammar_fit(nodes, [_edge("e1", "a1", "a2")])["pass"]
+
+
 def test_the_row_after_a_refused_row_is_not_written(load, mode):  # noqa: F811
     """둘째 행을 쓰면 결과가 행의 순서가 아니라 첫 행의 거부에 달린다."""
     rows = [_node("a1", node_type="CrawlRun"), _node("a1")]
@@ -162,10 +206,21 @@ def test_the_row_after_a_refused_row_is_not_written(load, mode):  # noqa: F811
                          ids=["text", "metadata"])
 def test_another_chunk_of_the_same_id_is_an_error_with_its_id(load, mode, capsys, second):  # noqa: F811
     assert _chunks(load, [_chunk(11), second, _chunk(12)], mode) == (2, 0, 1)
-    assert "id가 같고 내용이 다른 청크 행 1건을 쓰지 않았다(첫 행을 쓴다): c11" in capsys.readouterr().out
+    assert "id가 같고 내용이 다른 청크 행 1건을 쓰지 않았다(id마다 첫 행만 쓴다): c11" in capsys.readouterr().out
     assert load.live()["chunks"]["c11"][0] == "본문 11"
     if mode == "incremental":
         assert _chunks(load, [_chunk(11), second, _chunk(12)], mode) == (0, 2, 1)
+
+
+def test_a_chunk_that_says_the_default_space_is_the_same_row(load, mode):  # noqa: F811
+    assert _chunks(load, [_chunk(11), {**_chunk(11), "metadata": {"space": "evidence"}}], mode) == (1, 0, 0)
+
+
+def test_a_repeated_reserved_chunk_with_another_text_is_not_called_the_same(load, mode, capsys):  # noqa: F811
+    rows = [{**_chunk(11), "id": "ver:x"}, {**_chunk(11, "다른 글"), "id": "ver:x"}]
+    assert _chunks(load, rows, mode)[0] == 0
+    out = capsys.readouterr().out
+    assert "내용이 다른 청크 행 1건" in out and "앞 행과 같은" not in out
 
 
 def test_a_chunk_row_that_repeats_the_first_is_passed_over(load, mode, capsys):  # noqa: F811

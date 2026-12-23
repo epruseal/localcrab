@@ -38,7 +38,7 @@ from opencrab.pack.gates.chunk_bindings import (
     split_unusable_nodes,
 )
 from opencrab.pack.jsonl_io import iter_jsonl, jsonl_exists
-from opencrab.pack.schema import unread_chunk_fields, unread_edge_fields
+from opencrab.pack.schema import EDGE_KEY_ALIASES, unread_chunk_fields, unread_edge_fields
 
 # 정본 키. 이 세 값이 이 모듈의 존재 이유다 — 추측 키로 인라인 점검하면 오탐이 난다.
 EDGE_SRC = "source_id"
@@ -92,8 +92,10 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
         if bindings and n_ev != n_chunk:
             reasons.append("evidence==chunks 위반")
         reasons.extend(bindings + node_type_violations(rows))
-    reasons.extend(f"{kind} 행 {count}줄의 최상위 필드 {name!r}은 저장되지 않는다. {home}에 넣는다"
-                   for (kind, home, name), count in sorted(unread.items()))
+    for (kind, home, name), count in sorted(unread.items()):
+        alias = EDGE_KEY_ALIASES.get(name) if kind == "엣지" else None
+        remedy = f"{alias!r}의 값과 다르다. 하나만 남긴다" if alias else f"{home}에 넣는다"
+        reasons.append(f"{kind} 행 {count}줄의 최상위 필드 {name!r}은 저장되지 않는다. {remedy}")
     return {
         "ok": not reasons,
         "nodes": n_nodes,

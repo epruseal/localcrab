@@ -86,7 +86,12 @@ from opencrab.pack.normalize import (
 )
 from opencrab.pack.ownership import assert_writable, get_pack, in_open_unit, record_pack_write
 from opencrab.pack.prepared_write import PackReplacedError, WritePlan, planned_node, prepared_write
-from opencrab.pack.schema import has_unknown_degree, unread_chunk_fields, unread_edge_fields
+from opencrab.pack.schema import (
+    EDGE_KEY_ALIASES,
+    has_unknown_degree,
+    unread_chunk_fields,
+    unread_edge_fields,
+)
 from opencrab.pack.write_gate import (
     IdentityUnverifiableError,
     IdentityWriteRejectedError,
@@ -3120,10 +3125,26 @@ def _print_refused_nodes(pack_name: str, refused: Counter, unchangeable: int = 0
 
 def _print_unread_fields(pack_name: str, kind: str, home: str, fields: Counter) -> None:
     """저장하지 않은 최상위 필드를 이름마다 센다(#1168)."""
-    if fields:
-        named = Counter({_safe_summary_token(str(key)): count for key, count in fields.items()})
-        print(f"    [{_safe_summary_token(pack_name)}] {kind} 행의 최상위 필드를 저장하지 않았다({home}에 넣는다): "
-              f"{_counted(named, 40)}", flush=True)
+    stray, aliases = Counter(), Counter()
+    for key, count in fields.items():
+        if key in EDGE_KEY_ALIASES and kind == "엣지":
+            aliases[f"{key}({EDGE_KEY_ALIASES[key]}의 값과 다르다)"] += count
+        else:
+            stray[_safe_summary_token(str(key))] += count
+    name = _safe_summary_token(pack_name)
+    if stray:
+        print(f"    [{name}] {kind} 행의 최상위 필드를 저장하지 않았다({home}에 넣는다): {_counted(stray, 40)}", flush=True)
+    if aliases:
+        print(f"    [{name}] {kind} 행의 다른 이름을 읽지 않았다: {_counted(aliases)}", flush=True)
+
+
+def _node_content(space, node_type, node_id, props: dict) -> object:
+    """같은 id의 노드 행을 견줄 값. 저장되는 노드의 지문이고, 서버가 채우는 소유자는 뺀다(#1168)."""
+    given = {key: value for key, value in props.items() if key != "owner_id"}
+    try:
+        return prepare_node(node_type, node_id, given, space_id=space)[3]
+    except (ValueError, RecursionError):
+        return space, node_type, given  # 저장이 거부될 행이다.
 
 
 class _FirstRows:
@@ -3156,7 +3177,7 @@ class _FirstRows:
         if self.other:
             ids = ", ".join(_safe_summary_token(row_id) for row_id in self.other[:8])
             more = f" 그 외 {len(self.other) - 8}건" if len(self.other) > 8 else ""
-            print(f"    [{name}] id가 같고 내용이 다른 {kind} 행 {len(self.other)}건을 쓰지 않았다(첫 행을 쓴다): "
+            print(f"    [{name}] id가 같고 내용이 다른 {kind} 행 {len(self.other)}건을 쓰지 않았다(id마다 첫 행만 쓴다): "
                   f"{ids}{more}", flush=True)
 
 
@@ -3237,7 +3258,7 @@ def load_nodes(
     check_data_dir(builder._sql, builder._graph, builder._docs, builder._vec)
     for row in _iter_input(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
         space, node_type, node_id, props = transform_node(pack_name, row)
-        if repeated := first_rows.repeats(node_id, (space, node_type, props)):
+        if repeated := first_rows.repeats(node_id, _node_content(space, node_type, node_id, props)):
             if repeated == "other":
                 err += 1
                 log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, node_id)
@@ -3717,9 +3738,8 @@ def load_nodes_incremental(
 
     성능 요구치(판정 비용, 코드가 바뀌어도 유지되는 상한): 열거 조회
     (`_live_vec_ids`)는 실행당 정확히 1회. 단건 조회(opt-in, 열거 불가일
-    때만)는 판정 루프가 처리하는 입력 행당 최대 1회(파일에 같은 node_id가
-    중복되면 그 행 수만큼 반복 — 이 함수가 이미 갖고 있던 "행 단위, dedup
-    없음" 성질이며 #377이 새로 만드는 것이 아니다). 실제 회수 "쓰기"는
+    때만)는 판정 루프가 처리하는 입력 노드 id당 최대 1회(#1168부터 id마다
+    첫 행만 다룬다). 실제 회수 "쓰기"는
     기존 `builder.add_node` 경로(`write_gate.node_identity_conflict`가
     자신의 `get_by_id` 프로브를 이미 호출함, #377 이전부터 모든 chg 행에
     있던 비용)를 그대로 타므로 이 요구치에 포함하지 않는다.
@@ -3850,6 +3870,12 @@ def load_nodes_incremental(
 
     for row in _iter_input(nodes_file):  # shard-aware 논리 스트림
         space, node_type, node_id, props = transform_node(pack_name, row)
+        if repeated := first_rows.repeats(node_id, _node_content(space, node_type, node_id, props)):
+            # 뒤 행을 쓰면 적재할 때마다 첫 행과 서로를 바꾼다(#1168).
+            if repeated == "other":
+                ingest_err += 1
+                log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, node_id)
+            continue
         if is_reserved_id(node_id):
             # 판본 소유 id의 접두사는 판본 쓰기만 쓴다. DB 트리거보다 먼저 거부한다(#808 계약 10.3절).
             skip += 1
@@ -3858,12 +3884,6 @@ def load_nodes_incremental(
             # 아직 쓰지 않은 개정본으로 가는 엣지를 skip이 아니라 err로 세려고 끝점을 기억한다(#1023).
             # 저장된 개정본은 load_edges가 저장소에서 찾는다(#1048).
             id_map[node_id] = (space, node_type)
-            continue
-        if repeated := first_rows.repeats(node_id, (space, node_type, props)):
-            # 뒤 행을 쓰면 적재할 때마다 첫 행과 서로를 바꾼다(#1168).
-            if repeated == "other":
-                ingest_err += 1
-                log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, node_id)
             continue
         id_map[node_id] = (space, node_type)
         bypack_ids.add(node_id)  # add 성공 여부와 무관하게 항상(엣지 endpoint·삭제 대조용)
@@ -4384,7 +4404,7 @@ def load_edges(
                         log.debug("엣지 검증 %s/%s-%s->%s/%s reason=validation_rejected",
                                   from_space, src_id, relation, to_space, tgt_id)
                     else:
-                        log.debug("엣지 문법위반 skip %s->%s [%s→%s]: %s", src_id[:8], tgt_id[:8], raw_label, relation, ve)
+                        log.debug("엣지 거부 skip %s->%s [%s→%s]: %s", src_id[:8], tgt_id[:8], raw_label, relation, ve)
             except Exception as exc:
                 err += 1
                 # err도 사유를 남긴다 — skip만 집계하면 예외 경로가 감시 밖에 남는다
@@ -4680,8 +4700,11 @@ def load_chunks(
             chunk_id = row["id"]
             unread.update(unread_chunk_fields(row))
             meta: dict = transform_chunk_meta(pack_name, row)
-            # 예약 id는 쓰지 않으므로 견주지 않는다.
-            if repeated := first_rows.repeats(chunk_id, None if is_reserved_id(chunk_id) else (row["text"], meta)):
+            # #110: 전량 적재기는 라이브 값을 읽지 않는다. 유효한 원본 space, 없으면 evidence 를 넣고
+            # 기존 레코드 위 재적재는 라이브의 비기본 space 를 이 결과로 바꾼다.
+            # 결정기는 원본 row 를 읽고 변환 사본의 space 는 참조하지 않는다.
+            with_chunk_space(meta, resolve_chunk_space(row))
+            if repeated := first_rows.repeats(chunk_id, (row["text"], meta)):
                 if repeated == "other":
                     err += 1
                     log.warning("청크(%s) %s reason=duplicate_id", pack_name, chunk_id)
@@ -4691,10 +4714,6 @@ def load_chunks(
                 err += 1
                 log.warning("청크(%s) %s reason=reserved_id", pack_name, chunk_id)
                 continue
-            # #110: 전량 적재기는 라이브 값을 읽지 않는다. 유효한 원본 space, 없으면 evidence 를 넣고
-            # 기존 레코드 위 재적재는 라이브의 비기본 space 를 이 결과로 바꾼다.
-            # 결정기는 원본 row 를 읽고 변환 사본의 space 는 참조하지 않는다.
-            with_chunk_space(meta, resolve_chunk_space(row))
             b_texts.append(row["text"])
             b_ids.append(chunk_id)
             b_metas.append(meta)
@@ -4925,8 +4944,12 @@ def load_chunks_incremental(
             chunk_id = row["id"]
             unread.update(unread_chunk_fields(row))
             meta: dict = transform_chunk_meta(pack_name, row)
-            # 예약 id는 쓰지 않으므로 견주지 않는다.
-            if repeated := first_rows.repeats(chunk_id, None if is_reserved_id(chunk_id) else (row["text"], meta)):
+            live = live_chunks.get(chunk_id)
+            # #110: 라이브 조회 직후, 분기 선택 앞에서 space 를 한 번 결정한다. 비교와
+            # 모든 쓰기 큐가 같은 meta 를 쓴다(원본 유효값 > 라이브 유효값 > evidence).
+            # 결정기는 원본 row 를 읽고 변환 사본의 space 는 참조하지 않는다.
+            with_chunk_space(meta, resolve_chunk_space(row, live[1] if live is not None else None))
+            if repeated := first_rows.repeats(chunk_id, (row["text"], meta)):
                 if repeated == "other":
                     err += 1
                     log.warning("청크(%s) %s reason=duplicate_id", pack_name, chunk_id)
@@ -4937,12 +4960,6 @@ def load_chunks_incremental(
                 log.warning("청크(%s) %s reason=reserved_id", pack_name, chunk_id)
                 continue
             bypack_ids.add(chunk_id)  # 중복 제외 후
-
-            live = live_chunks.get(chunk_id)
-            # #110: 라이브 조회 직후, 분기 선택 앞에서 space 를 한 번 결정한다. 비교와
-            # 모든 쓰기 큐가 같은 meta 를 쓴다(원본 유효값 > 라이브 유효값 > evidence).
-            # 결정기는 원본 row 를 읽고 변환 사본의 space 는 참조하지 않는다.
-            with_chunk_space(meta, resolve_chunk_space(row, live[1] if live is not None else None))
 
             change = _chunk_text_change(live, row["text"])
             if change is not None:

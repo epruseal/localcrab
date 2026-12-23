@@ -901,12 +901,13 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 
 | 요약의 줄 | 뜻 |
 |---|---|
-| `엣지 행의 최상위 필드를 저장하지 않았다(properties에 넣는다): confidence x2` | 엣지는 `properties`, 청크는 `metadata`의 값만 저장한다. 노드는 최상위의 값도 저장한다. 엣지의 `relation`, `from_id`, `to_id`는 본래 이름의 값이 없거나 같으면 버린 것이 아니다. 수는 `load_edges`의 `counters["unread_fields"]`에도 있다 |
+| `엣지 행의 최상위 필드를 저장하지 않았다(properties에 넣는다): confidence x2` | 엣지는 `properties`, 청크는 `metadata`의 값만 저장한다. 노드는 최상위의 값도 저장한다. 정해진 이름이지만 저장하지 않는 청크의 `source`와 `source_type`은 적지 않는다. 수는 `load_edges`의 `counters["unread_fields"]`에도 있다 |
+| `엣지 행의 다른 이름을 읽지 않았다: relation(label의 값과 다르다) x1` | `relation`, `from_id`, `to_id`는 `label`, `source_id`, `target_id`가 없을 때만 읽는다. 둘의 값이 다르면 하나만 남긴다 |
 | ``노드 거부 1건: 예약된 속성 이름 `id` x1`` | 그 이름의 속성을 지우거나 바꾼다. 다른 팩의 노드 id면 `신원 충돌`이다. `skip`이다 |
 | ``skip/err 사유: 예약된 속성 이름 `relation` CITES→cites ...`` | 엣지도 같다. `grammar 위반`은 관계가 두 공간에 맞지 않을 때만 나온다 |
-| `id가 같고 내용이 다른 노드 행 1건을 쓰지 않았다(첫 행을 쓴다): a1` | 청크도 같다. id는 8개까지 적고 나머지는 로그에 있다. `err`다 |
-| `앞 행과 같은 노드 행 1건을 넘어갔다` | 저장할 값이 같은 행이다. 세 수에 들지 않는다 |
-| `저장된 노드와 내용이 다르다 1건. ...` | 전량 적재에만 있다. `err`다 |
+| `id가 같고 내용이 다른 노드 행 1건을 쓰지 않았다(id마다 첫 행만 쓴다): a1` | 청크도 같다. 첫 행이 거부되어도 뒤 행을 대신 쓰지 않는다. id는 8개까지 적고 나머지는 로그에 있다. `err`다 |
+| `앞 행과 같은 노드 행 1건을 넘어갔다` | 저장할 값이 같은 행이다. 서버가 채우는 `owner_id`와 저장하지 않는 `created_at`은 보지 않는다. 세 수에 들지 않는다 |
+| `저장된 노드와 내용이 다르다 1건. ...` | 전량 적재에만 있다. `err`다. 소유 팩이 없는 옛 노드는 증분도 바꾸지 않는다 |
 
 `load_nodes_incremental`의 결과에는 되풀이된 행의 수가 `repeated_same`과 `repeated_other`로도 있다.
 
