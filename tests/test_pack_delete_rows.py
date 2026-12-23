@@ -397,6 +397,14 @@ def test_a_set_that_cannot_restore_the_rows_is_refused(world, tmp_path, monkeypa
     assert _dump(world) == before
 
 
+def test_a_creation_time_that_is_not_a_time_is_not_shown(world):
+    set_dir = _make_set(world)
+    path = Path(set_dir) / "MANIFEST.json"
+    path.write_text(json.dumps(json.loads(path.read_text(encoding="utf-8")) | {"created_at": SECRET}), encoding="utf-8")
+    out = _reuse(world, _plan(world), set_dir)
+    assert out["ok"] is True and out["backup_created_at"] is None
+
+
 def test_an_empty_pack_made_after_the_set_is_refused(world):
     """내용이 없는 팩도 등록 행은 되돌릴 수 있어야 한다."""
     set_dir = _make_set(world)

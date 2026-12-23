@@ -24,6 +24,7 @@ import uuid
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -379,7 +380,7 @@ class _ReusedSet:
     """새로 만들지 않고 되돌릴 자리로 쓸 백업 세트. 지울 행이 모두 지금의 내용 그대로 들어 있어야 한다."""
 
     folder: Path
-    created_at: str
+    created_at: str | None
     marks: dict[Path, tuple[int, ...]]
     content: str
     registered: str
@@ -413,7 +414,10 @@ def _reused_set(settings: Any, approved: Plan, set_dir: str) -> _ReusedSet:
             content = _RowDigests()
             for kind, row in _content(conn, settings.vector_collection, approved.pack_id, scope):
                 content.add(kind, row)
-            return _ReusedSet(folder, str(manifest["created_at"]), marks, content.hexdigest(),
+            created_at = None  # 시각이 아닌 값은 싣지 않는다.
+            with contextlib.suppress(TypeError, ValueError):
+                created_at = datetime.fromisoformat(manifest.get("created_at")).isoformat()
+            return _ReusedSet(folder, created_at, marks, content.hexdigest(),
                               _registered(conn, approved, scope))
     except Exception as exc:
         raise AdminError("backup_refused", "nothing was deleted; the set is missing, damaged, of another store "
