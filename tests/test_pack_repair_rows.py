@@ -328,13 +328,11 @@ def test_the_vector_of_a_shared_id_gets_the_text_of_the_source(world):
     node_id = f"{A}-src"
     query = f"SELECT pack_id, document, metadata, embedding FROM {VEC} WHERE node_id = ?"
     before = world.run("graph", query, (node_id,))
-    text = f"{A} src TextUnit"
-    world.open()
-    [vector] = world.ctx["vector"].prepare_upsert_vectors([text])
-    world.ctx["vector"].upsert_precomputed(
-        [text], [{"pack_id": A, "source": A, "node_id": node_id, "space": "evidence"}], [node_id], [vector])
-    world.close()
-    assert world.run("graph", query, (node_id,)) != before
+    [(other,)] = world.run("graph", f"SELECT embedding FROM {VEC} WHERE node_id = ?", (NODE,))
+    assert other != before[0][3]
+    world.run("graph", f"UPDATE {VEC} SET document = ?, metadata = ?, embedding = ? WHERE node_id = ?",
+              (f"{A} src TextUnit", json.dumps({"pack_id": A, "source": A, "node_id": node_id, "space": "evidence"}),
+               other, node_id))
     [action] = _plan(world, A).public()["repairs"]
     assert (action["id"], action["classes"], action["writes"]) == (node_id, ["vector_text_differs"], ["vector"])
     assert _apply(world, _plan(world, A))["ok"]
