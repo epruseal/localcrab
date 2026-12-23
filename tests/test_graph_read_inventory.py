@@ -72,6 +72,18 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/_sql_graph_base.py", "find_by_relations"): (
         "exclude", "unscoped relation lookup in the graph protocol; no product caller today",
     ),
+    ("opencrab/stores/_sql_graph_base.py", "_find_by_relations"): (
+        "exclude", "body of find_by_relations_scoped and find_by_relations",
+    ),
+    ("opencrab/stores/_sql_graph_base.py", "_relation_rows"): (
+        "exclude", "statement of _find_by_relations",
+    ),
+    ("opencrab/stores/_sql_graph_base.py", "_scope_id_pages"): (
+        "exclude", "node ids of the scoped node and edge lists in key order (#995)",
+    ),
+    ("opencrab/stores/_sql_graph_base.py", "_edges_by_id_pages"): (
+        "exclude", "edges of the sources that _scope_id_pages gave",
+    ),
     ("opencrab/stores/_sql_graph_base.py", "find_path"): (
         "exclude", "path traversal, same family as find_neighbors",
     ),
@@ -98,8 +110,14 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
         "direct", "the one-id query of get_node_by_id_scoped; the get_node version read runs it in its snapshot",
     ),
     ("opencrab/stores/_sql_graph_base.py", "get_node_by_id"): ("direct", "one node_id, unscoped"),
+    ("opencrab/stores/_sql_graph_base.py", "pack_anchor_texts"): (
+        "direct", "dataset: anchors of the named packs, never a revision id (#91)",
+    ),
     ("opencrab/stores/_sql_graph_base.py", "get_nodes_by_id"): (
         "direct", "every row of one node_id (legacy homonym diagnosis)",
+    ),
+    ("opencrab/stores/_sql_graph_base.py", "_nodes_by_id_pages"): (
+        "direct", "rows of the node ids that _scope_id_pages gave",
     ),
     ("opencrab/stores/_sql_graph_base.py", "_confirm_neighbors"): (
         "direct", "properties of the edge keys that _edge_groups returned",
@@ -126,6 +144,12 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ),
     ("opencrab/stores/_sql_graph_base.py", "_target_graph_matches_plan"): (
         "maintenance", "graph identity migration verification over every row",
+    ),
+    ("opencrab/stores/_sql_graph_base.py", "_in_one_snapshot"): (
+        "maintenance", "takes the read snapshot of the key order lists; returns no row",
+    ),
+    ("opencrab/stores/_sql_graph_base.py", "_node_keys_are_indexed"): (
+        "maintenance", "schema and index check for the key order lists; reads no node row",
     ),
     ("opencrab/stores/_sql_graph_base.py", "_pack_index_reads_exact"): (
         "maintenance", "schema and index gate of the #821 index-only reads; reads no node row",

@@ -557,7 +557,7 @@ def _lifespan(surface: str, monkeypatch, at_startup):
     import apps.api.main as api
 
     monkeypatch.setattr(api, "assert_registry_covers_graph", lambda *a: None)
-    monkeypatch.setattr(api, "_build_context", lambda: at_startup() or SimpleNamespace(sql=None, graph=None))
+    monkeypatch.setattr(api, "_build_context", lambda: at_startup() or SimpleNamespace(sql=None, graph=None, records=api._RecordQueue()))
     return api.lifespan(SimpleNamespace(state=SimpleNamespace()))
 
 

@@ -11,6 +11,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from opencrab.observability.error_origin import type_or_action
 from opencrab.versions.errors import VersionWriteError
 
 logger = logging.getLogger(__name__)
@@ -72,8 +73,11 @@ def refusal(exc: BaseException) -> Refusal | None:
 
 
 def failure(channel: str, exc: BaseException) -> dict[str, Any]:
-    """예상 밖 실패의 응답. 예외 원문과 입력은 응답과 기록에 싣지 않고 형 이름만 쓴다(관측 규칙)."""
-    name = type(exc).__name__
+    """예상 밖 실패의 응답. 예외 원문과 입력은 응답과 기록에 싣지 않고 형 이름만 쓴다(관측 규칙).
+
+    ``OperatorActionError``의 고정 문장만 예외다(#947).
+    """
+    name = type_or_action(exc)
     try:
         logger.warning("version write failed: channel=%s error_type=%s", channel, name)
     except Exception:  # 관측 실패가 원래 오류를 바꾸지 않는다.
@@ -98,10 +102,58 @@ def migrate(pack_id: str, folder: str, approved: dict[str, Any], *, stores: Any,
                                 vec=stores.vector, sql=stores.sql, restart=restart)
 
 
+def start_incarnation(pack_id: str, **stores: Any) -> str | int:
+    """묶음 여럿을 쓰는 입구가 시작할 때 읽는 팩 세대. ``record``의 ``expected_incarnation``에 넘긴다."""
+    from opencrab.versions import write
+
+    return write.start_incarnation(pack_id, **stores)
+
+
 def record(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any, channel: str,
-           hybrid: Any = None, loader_build: Any = None) -> dict[str, Any]:
+           hybrid: Any = None, loader_build: Any = None,
+           expected_incarnation: str | int | None = None) -> dict[str, Any]:
     """묶음 하나를 쓴다. 거부는 예외 그대로 올린다. 입구가 ``refusal``로 바꾼다."""
     from opencrab.versions.write import record_versions
 
     return record_versions(batch, graph=graph, docs=docs, vec=vec, sql=sql, principal=principal,
-                           channel=channel, hybrid=hybrid, loader_build=loader_build)
+                           channel=channel, hybrid=hybrid, loader_build=loader_build,
+                           expected_incarnation=expected_incarnation)
+
+
+def plan_versions(batch: Any, *, graph: Any, docs: Any, vector: Any, sql: Any, principal: Any) -> Any:
+    """판본 쓰기가 임베딩할 글이다(``opencrab.pack.prepared_write``, #331).
+
+    개정본 하나가 묶음 하나다. ``dry_run``과 판본을 설치하지 않은 저장소는 임베딩하지 않는다.
+    """
+    from opencrab.pack.prepared_write import WritePlan, writable_pack
+    from opencrab.versions import pg_delete
+    from opencrab.versions.request import parse_batch
+    from opencrab.versions.write import embedding_texts, require_installed
+
+    parsed = parse_batch(batch)
+    if parsed.dry_run or writable_pack(sql, principal, parsed.pack_id) is None:
+        return None
+    if not pg_delete.applies(graph):  # PostgreSQL은 세대를 읽을 때 설치를 확인한다.
+        require_installed(graph, docs, vector, sql)
+    generation = version_generation(parsed.pack_id, graph=graph, docs=docs, vector=vector, sql=sql)
+    return WritePlan(vector, embedding_texts(parsed).values(), generation, all_or_nothing=True)
+
+
+def version_generation(pack_id: str, *, graph: Any, docs: Any, vector: Any, sql: Any) -> Any:
+    """판본 쓰기의 팩 세대. PostgreSQL도 판본을 설치한 저장소에는 세대가 있다."""
+    from opencrab.pack.ownership import PackNotFoundError
+    from opencrab.pack.prepared_write import PackGeneration, read_generation
+    from opencrab.versions import pg_delete
+
+    if not pg_delete.applies(graph):
+        return read_generation(sql, pack_id)
+    from opencrab.versions import pg_write
+
+    def read() -> int | None:
+        with pg_write.transaction(pg_write.stores_for_call(graph, docs, vector, sql), preview=True) as db:
+            try:
+                return pg_write.incarnation(db, pack_id)
+            except PackNotFoundError:
+                return None
+
+    return PackGeneration(read)

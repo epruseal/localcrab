@@ -377,7 +377,7 @@ class _NoVec:
     def __init__(self):
         self.deleted: list[str] = []
 
-    def delete(self, ids):
+    def delete(self, ids, pack_id=None):
         self.deleted.extend(ids)
 
 
@@ -1079,7 +1079,7 @@ class _RecordingVec:
         for i, meta in zip(ids, metadatas):
             self.metas[i] = dict(meta or {})
 
-    def delete(self, ids):
+    def delete(self, ids, pack_id=None):
         """`incremental_finalize` 가 부른다. 이게 없으면 그 함수를 아예 호출할 수 없다."""
         self.deleted.extend(ids)
 
@@ -1612,8 +1612,7 @@ class TestIncrementalFinalize:
     def test_vec_orphan_del_does_not_count_a_failed_batch(self, live, tmp_path, pack_sql):
         """벡터 삭제가 예외를 던진 배치는 `vec_orphan_del`에 들어가면 안 된다.
 
-        `vec.delete()`에는 실제 삭제를 확인할 API가 없어 성공 시엔 "요청 수"를 셀
-        수밖에 없다(코드 주석 참조) — 그래도 **예외가 난 배치**까지 세면 안 된다.
+        성공한 호출이 하나도 없으므로 지운 수는 0이고, 실패는 `delete_failed`에 든다(#161).
         """
         builder, graph, docs = live
         self._seed(builder, docs, tmp_path, n=1)
@@ -1623,7 +1622,7 @@ class TestIncrementalFinalize:
         class _VecThatAlwaysFailsDelete(_NoVec):
             available = True
 
-            def delete(self, ids):
+            def delete(self, ids, pack_id=None):
                 raise RuntimeError("주입된 벡터 삭제 실패")
 
         vec = _VecThatAlwaysFailsDelete()
@@ -1636,6 +1635,7 @@ class TestIncrementalFinalize:
             {"n0"}, {"c1"}, set(), True, 1, 1, sql=pack_sql)
         assert res["vec_orphan_del"] == 0, (
             f"벡터 삭제가 예외를 던졌는데 vec_orphan_del 을 세었다: {res}")
+        assert res["delete_failed"] == 1, res
 
     # ── 5. had_write_failures 안전핀은 제거됐다(F5 설계 결정) ─────────────
     #
@@ -1999,21 +1999,22 @@ class _SqliteVecLike:
         return {(r[0], r[1]) for r in
                 self._conn.execute(f"SELECT node_id, pack_id FROM {self._table}")}
 
-    def delete(self, ids):
+    def delete(self, ids, pack_id=None):
         """`incremental_finalize` 의 벡터 고아 정리가 부르는 일반 삭제 경로.
 
         `delete_pack` 의 sql 분기는 `_vec_backend()` 를 거쳐 직접 SQL 을 실행하지만
         (위 클래스 docstring), `incremental_finalize` 의 고아 정리는 백엔드 종류와
-        무관하게 `vec.delete(ids)` 를 호출한다 — 진짜 sqlite 행을 지워야 "요청 목록"
+        무관하게 `vec.delete(ids, pack_id=...)` 를 호출한다 — 진짜 sqlite 행을 지워야 "요청 목록"
         이 아니라 **실제 backend row** 로 확인하는 양성 테스트가 성립한다.
         """
         ids = list(ids)
         if not ids:
-            return
+            return 0
         placeholders = ",".join("?" * len(ids))
-        self._conn.execute(
-            f"DELETE FROM {self._table} WHERE node_id IN ({placeholders})", ids)
+        deleted = self._conn.execute(
+            f"DELETE FROM {self._table} WHERE node_id IN ({placeholders})", ids).rowcount
         self._conn.commit()
+        return deleted
 
 
 class TestDeletePackVectorBranch:
@@ -4068,7 +4069,7 @@ class _VecMetaAlwaysFailsAndReembedAlsoFails:
     def upsert_texts(self, texts, metadatas=None, ids=None):
         raise RuntimeError("주입된 벡터 스토어 다운")
 
-    def delete(self, ids):
+    def delete(self, ids, pack_id=None):
         pass
 
 

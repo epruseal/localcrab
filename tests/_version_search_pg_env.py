@@ -116,7 +116,10 @@ class PgSearchEnv(PgVersionEnv):
         who = principal or self.principal
         auth = api.AuthContext(user_id=who.user_id, tier="free", principal=who)
         kw.setdefault("pack_ids", [PACK])
-        return api.query_ontology(api.QueryRequest(question=question, **kw), auth, ctx)
+        try:
+            return api.query_ontology(api.QueryRequest(question=question, **kw), auth, ctx)
+        finally:
+            ctx.records.close()  # the test closes the stores itself (#949)
 
     # CLI ``query``를 이 환경의 저장소로 부른다. 저장소만 바꾸므로 SQLite 환경의 메서드를 그대로 쓴다.
     cli = SearchEnv.cli

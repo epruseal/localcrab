@@ -27,6 +27,7 @@ from typing import Any
 
 from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.observability.db_errors import redacted_chain_text
+from opencrab.observability.error_origin import type_or_action
 from opencrab.observability.search_trace import observed, span
 from opencrab.ontology import bm25 as _bm25_mod
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
@@ -2275,7 +2276,7 @@ class HybridQuery:
             # #906: 이 쓰기가 임베딩을 하므로 운영 기록에도 예외 형 연쇄만
             # 싣고 추적은 싣지 않는다.
             logger.warning("Vector write failed: %s", redacted_chain_text(exc))
-            result["stores"]["vector"] = f"error: {type(exc).__name__}"
+            result["stores"]["vector"] = f"error: {type_or_action(exc)}"
 
         # Doc-store mutations happen outside ingest() today, but vector
         # additions still warrant a BM25 rebuild on the next query because

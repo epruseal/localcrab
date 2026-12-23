@@ -353,6 +353,7 @@ def test_auto_pack_selection_picks_the_pack_with_the_current_version(env, monkey
     def pick(version):
         sel = resolve_packs("omega", None, True, False, str(env.d), scope=read_scope(env.sql, env.principal),
                             raise_on_error=True, sql=env.sql, principal=env.principal, hybrid=env.hybrid,
+                            graph=env.graph,
                             **({"version": version} if version is not None else {}))
         return [p["pack_id"] for p in sel.selected_packs]
 
@@ -463,6 +464,7 @@ def test_auto_pack_selection_follows_the_space_filter(env, monkeypatch):
     def pick(spaces):
         sel = resolve_packs("omega", None, True, False, str(env.d), scope=read_scope(env.sql, env.principal),
                             raise_on_error=True, sql=env.sql, principal=env.principal, hybrid=env.hybrid,
+                            graph=env.graph,
                             spaces=spaces, version=env.scope())
         return [p["pack_id"] for p in sel.selected_packs]
 

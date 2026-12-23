@@ -64,11 +64,11 @@ from opencrab.common.graph_identity import (
 )
 from opencrab.common.pack_tags import RETIRED_KEYS, apply_pack_tag, strip_retired_keys
 from opencrab.grammar.validator import GrammarValidationError
-from opencrab.locking import file_lock, lock_data_dir
+from opencrab.locking import file_lock, lock_data_dir, write_lock_data_dir
 from opencrab.observability import db_errors
 from opencrab.ontology.builder import OntologyBuilder, store_write_failures
 from opencrab.pack import delete_journal
-from opencrab.pack.jsonl_io import iter_jsonl
+from opencrab.pack.jsonl_io import iter_jsonl, jsonl_sealed, shard_paths
 from opencrab.pack.live_data import require_live_data
 from opencrab.pack.normalize import (
     resolve_chunk_space,
@@ -78,10 +78,12 @@ from opencrab.pack.normalize import (
     with_chunk_space,
 )
 from opencrab.pack.write_gate import IdentityWriteRejectedError, authorize, authorize_delete
+from opencrab.stores._pg_data_dir import check_data_dir
 from opencrab.stores._pg_uow import common_pg_uow
 from opencrab.stores._single_file import is_single_file
 from opencrab.stores._sql_dialect import SQLITE, SqlDialect, json_valid_expr
 from opencrab.stores._vector_base import slot_owner
+from opencrab.stores.sqlite_vec_store import pack_rows_from
 from opencrab.versions.owned import is_reserved as is_reserved_id
 
 # 로거 이름은 `__name__` 이다. 이관 전에는 호출자 스크립트 파일명으로 고정돼 있었는데
@@ -627,7 +629,9 @@ def _vec_backend(vec):
     같은 열거를 두 곳에 두면 한쪽만 고쳐진다. 판별을 여기 하나로 두고,
     **지원하지 않는 백엔드는 `None` 으로 명시**해 호출자가 조용히 0 을 내지 않게 한다.
 
-    `available` 게이트는 여기서만 건다 — 모양 판별 자체는 `_vec_shape()` 가 한다.
+    `available` 이 거짓이면 모양을 보지 않고 `None` 을 낸다. 모양 판별 자체는 `_vec_shape()` 가 한다.
+    거짓과 읽기 실패를 갈라야 하는 삭제 경로(`delete_pack`, `incremental_finalize`)는 이 함수를 쓰지 않고
+    `available` 을 직접 한 번 읽어 `_vec_mode()` 에 넘긴다.
     """
     if not getattr(vec, "available", False):
         return (None, None, None)
@@ -647,7 +651,9 @@ def _vec_mode(vec, available: bool | None) -> str:
         없으므로 기다릴 것이 없다.
       - `"unavailable"`: 모양은 있는데 가용하지 않다(연결, 초기화 실패).
       - `"available-unknown"`: `available` 읽기가 실패했다.
-      - `"shape-unknown"`: 가용하지 않고 모양 판별 자체가 예외로 끝났다.
+      - `"shape-unknown"`: 가용하지 않고 모양 판별 자체가 예외로 끝났다. 형에 연결 속성이 선언돼 있는데
+        읽히지 않는 경우도 든다. `hasattr` 는 property 가 낸 `AttributeError` 를 속성 없음으로 접는다
+        (확장 적재를 지원하지 않는 sqlite3 빌드의 `SqliteVecStore`). 저장소가 없는 것과 다르다.
 
     뒤의 세 값은 "벡터 삭제를 확인할 수 없다"는 뜻이다. 모양 판별 실패를 모양
     없음으로 접으면 재시도할 상태가 구조적 미지원으로 굳는다(#327 P2). 실
@@ -660,10 +666,12 @@ def _vec_mode(vec, available: bool | None) -> str:
     if available:
         return "ready"
     try:
-        has_shape = _vec_shape(vec)[0] is not None
+        if _vec_shape(vec)[0] is not None:
+            return "unavailable"
+        declared = any(hasattr(type(vec), name) for name in ("_conn", "conn", "_engine"))
     except Exception:
         return "shape-unknown"
-    return "unavailable" if has_shape else "absent"
+    return "shape-unknown" if declared else "absent"
 
 
 # `_vec_backend()`가 실제로 내는 kind 전체(`None` 제외) — 새 백엔드가 추가되면
@@ -802,7 +810,7 @@ def _live_vec_ids(
     kind, handle, table = backend if backend is not None else _vec_backend(vec)
     if kind == "sql":
         for (node_id,) in handle.execute(
-            f"SELECT node_id FROM {table} WHERE pack_id = ?", (pack_name,)
+            f"SELECT node_id {pack_rows_from(handle, table)}", (pack_name,)
         ).fetchall():
             vec_ids.add(node_id)
     elif kind == "sqlalchemy":
@@ -929,7 +937,14 @@ def _vec_meta_update(vec, chunk_id: str, meta: dict, pack_id: str) -> bool:
     시끄러운 실패가 조용한 소실보다 낫다.
 
     두 분기 모두 메타데이터 열만 원자적으로 **치환**한다. 옛 키는 남지 않는다.
+
+    JSON 으로 저장할 수 없는 값(NaN, Infinity, 겹치는 키)은 `dump_props` 가 `ValueError` 로 거부한다(#334).
+    이 예외는 False 로 접지 않는다. False 는 "이 백엔드가 못 한다"는 뜻이라 호출자가 재임베딩을 하는데,
+    입력이 틀린 것이라 다시 써도 저장할 수 없다. 호출자는 그 청크를 `err` 로 센다. 벡터와 원본은 옛 값 그대로다.
     """
+    from opencrab.stores._json import dump_props
+
+    encoded = dump_props(meta, ensure_ascii=False)
     # 백엔드가 전용 API 를 내놓으면 그것을 쓴다 — 내부 속성을 뒤지는 것보다 낫고,
     # 테스트 더블도 이 축으로 실계약을 흉내낼 수 있다. **주의**: 이 지름길은
     # `pack_id` 를 전달하지 않는다 — 현재 어떤 실 스토어도 `update_metadata` 를
@@ -948,7 +963,6 @@ def _vec_meta_update(vec, chunk_id: str, meta: dict, pack_id: str) -> bool:
             return False
 
     kind, handle, table = _vec_backend(vec)
-    import json as _json
     try:
         if kind == "sql":
             shared = getattr(vec, "shared_file", None)
@@ -975,7 +989,7 @@ def _vec_meta_update(vec, chunk_id: str, meta: dict, pack_id: str) -> bool:
                 return False
             cur = handle.execute(
                 f"UPDATE {table} SET metadata = ? WHERE node_id = ? AND pack_id = ?",
-                (_json.dumps(meta, ensure_ascii=False), chunk_id, pack_id))
+                (encoded, chunk_id, pack_id))
             shared = getattr(vec, "shared_file", None)
             if shared is None or not shared.in_unit_of_work:
                 handle.commit()
@@ -991,7 +1005,7 @@ def _vec_meta_update(vec, chunk_id: str, meta: dict, pack_id: str) -> bool:
             with _vector_write_connection(vec, handle) as _c:
                 cur = _c.execute(
                     _sa_text(_sqlalchemy_meta_update_sql(table, handle.dialect.name)),
-                    {"meta": _json.dumps(meta), "id": chunk_id, "pid": pack_id},
+                    {"meta": encoded, "id": chunk_id, "pid": pack_id},
                 )
                 # sql 분기와 동일 계약: rowcount == 0(node_id 가 벡터 테이블에 없음,
                 # 또는 있어도 다른 팩 소유)이면 False — 조용히 True 를 내면 doc
@@ -1033,6 +1047,24 @@ def _require_sql_hooks(store, hooks: tuple[str, ...], label: str) -> None:
             f"({label} 이 {', '.join(missing)} 훅이 없습니다: {type(store).__name__})")
 
 
+def _read_failure_voids_writes(*stores) -> bool:
+    """방금 난 읽기 예외 때문에 앞서 끝낸 쓰기를 믿을 수 없는가. 참이면 호출자가 그 예외를 다시 던진다.
+
+    PostgreSQL 은 질의 하나가 실패하면 트랜잭션 전체를 버린다. 호출자가 연 작업 단위 안에서 예외를 접으면
+    되돌려질 삭제를 지웠다고 보고하게 된다. 바깥 호출자가 예외를 잡아도 커밋되지 않게 단위를 표시한다.
+    단일 SQLite 파일은 연결을 다시 얻어 본다. 파일이나 수명 잠금이 바뀌었으면 거기서 그 예외가 나간다.
+    """
+    for store in stores:
+        shared = getattr(store, "shared_file", None)
+        if shared is not None:
+            shared.connection()
+        unit = getattr(store, "_pg_uow", None)
+        if getattr(unit, "active", False) is True:
+            unit.mark_rollback_only()
+            return True
+    return False
+
+
 def pack_live_counts(pack_name: str, graph, docs, vec) -> dict[str, int | None]:
     """팩 하나의 **라이브 4축 카운트**. 적재 전후 대사의 정본이다.
 
@@ -1048,15 +1080,16 @@ def pack_live_counts(pack_name: str, graph, docs, vec) -> dict[str, int | None]:
 
     결손의 **원인**(grammar 공간쌍 미정의 등)은 판정하지 않는다 — 숫자만 낸다.
 
-    **`vectors` 는 `int | None`.** 벡터 카운트는 `available` 을 한 번 읽고 참일 때만
-    `_vec_shape()` 로 모양을 판별한다(`_vec_backend()` 와 같은 게이트를 펼친 형태) —
+    **`vectors` 는 `int | None`.** 벡터 카운트는 `_vec_backend()` 로 가용성과 모양을 함께 판별한다.
     종전에는 `getattr(vec, "_conn")` 를 직접 봐서 pgvector 에서 **항상 0**
     이었다(`_conn` 을 안 낸다). 팩 단위 카운트를 낼 수 있으면(`sql`/
     `sqlalchemy`) 실제로 세어 `int` 를 돌려주고(빈 스토어면 `0`), 낼 수
     없으면(백엔드 미지원·미가용) `None` 을 돌려준다. **`0` 과 `None` 은 다른
     사실이다** — `0` 은 "세어보니 없다", `None` 은 "셀 방법이 없어 모른다"다.
     이 둘을 섞으면 "벡터 0건"이라는 잘못된 결론이 조용히 보고서에 남는다.
-    `available` 읽기가 예외를 내도 `vectors` 는 `None` 이고 다른 세 축은 그대로 센다(#653).
+    벡터 단계의 예외(`available` 읽기, 모양 판별, 카운트 질의)도 `vectors` 만 `None` 으로 접고 예외 형
+    이름을 경고로 남긴다(#653, #749). 다른 세 축은 그대로 센다. 그래프와 문서 카운트의 예외는 전파한다.
+    앞선 쓰기를 믿을 수 없게 되는 예외는 벡터 것도 전파한다(`_read_failure_voids_writes`).
 
     graph/doc SQL 은 `build_count_sql()`(named 플레이스홀더, 방언 중립)을
     `_fetch_one` 으로 실행한다 — sqlite/PG 어느 쪽에서도 `_conn` 을 직접 열지
@@ -1072,28 +1105,26 @@ def pack_live_counts(pack_name: str, graph, docs, vec) -> dict[str, int | None]:
     d = docs._row_get(docs._fetch_one(doc_sql["docs"], {"pack": pack_name}), "n")
 
     v: int | None
-    # `available` 읽기의 예외는 벡터 칸만 미확인(`None`)으로 접는다(#653). 증분 마감은 삭제를
-    # 모두 마친 뒤 이 함수로 대사한다. 여기서 예외가 나가면 이미 끝난 삭제의 반환 dict 를
-    # 잃는다. `_vec_backend()` 와 같은 게이트를 한 번만 읽도록 여기서 펼친다. 그 밖의
-    # 예외(모양 판별, 카운트 질의, 컬렉션 조회)는 종전대로 호출자에게 전파한다.
     try:
-        available = bool(getattr(vec, "available", False))
-    except Exception:
-        available = False
-    kind, handle, table = _vec_shape(vec) if available else (None, None, None)
-    if kind == "sql":
-        v = handle.execute(
-            f"SELECT COUNT(*) FROM {table} WHERE pack_id = ?", (pack_name,)
-        ).fetchone()[0]
-    elif kind == "sqlalchemy":
-        from sqlalchemy import text as _sa_text
-        pg_uow = getattr(vec, "_pg_uow", None)
-        cm = pg_uow.connection() if pg_uow is not None else handle.connect()
-        with cm as _c:
-            v = _c.execute(
-                _sa_text(f"SELECT COUNT(*) FROM {table} WHERE pack_id = :p"), {"p": pack_name}
-            ).scalar()
-    else:
+        kind, handle, table = _vec_backend(vec)
+        if kind == "sql":
+            v = handle.execute(
+                f"SELECT COUNT(*) {pack_rows_from(handle, table)}", (pack_name,)
+            ).fetchone()[0]
+        elif kind == "sqlalchemy":
+            from sqlalchemy import text as _sa_text
+            pg_uow = getattr(vec, "_pg_uow", None)
+            cm = pg_uow.connection() if pg_uow is not None else handle.connect()
+            with cm as _c:
+                v = _c.execute(
+                    _sa_text(f"SELECT COUNT(*) FROM {table} WHERE pack_id = :p"), {"p": pack_name}
+                ).scalar()
+        else:
+            v = None
+    except Exception as exc:
+        if _read_failure_voids_writes(vec):
+            raise
+        log.warning("벡터 카운트 미확인(%s) reason=vector_count_failed error=%s", pack_name, type(exc).__name__)
         v = None
     return {"nodes": g, "edges": e, "docs": d, "vectors": v}
 
@@ -1402,8 +1433,8 @@ def _start_single_file_delete(shared, sql, principal, pack_name: str, data_dir: 
     return journal
 
 
-def _single_file_delete_owner(conn, raw):
-    """참조 행의 팩 태그를 엄격히 읽고 등록된 팩의 예약을 확인한다."""
+def _single_file_delete_owner(conn, raw, *, unregistered=False):
+    """참조 행의 팩 태그를 엄격히 읽고 등록된 팩의 예약을 확인한다. ``unregistered``면 등록 행이 없는 팩도 받는다."""
     from opencrab.stores._graph_common import decode_properties
 
     props, corrupt = decode_properties(raw)
@@ -1415,6 +1446,8 @@ def _single_file_delete_owner(conn, raw):
     if not isinstance(owner, str):
         raise RuntimeError("delete reference pack identity is invalid")
     row = conn.execute("SELECT incarnation FROM packs WHERE pack_id=?", (owner,)).fetchone()
+    if row is None and unregistered:
+        return owner, None
     if row is None or not row[0]:
         raise RuntimeError("delete reference pack incarnation is missing")
     return owner, str(row[0])
@@ -1527,8 +1560,8 @@ def _single_file_delete_history_references(conn, pack_name, current_scope, incar
                 raise delete_journal.DeletePackJournalConflict("historical twin lacks current authority")
 
 
-def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False):
-    """같은 트랜잭션에서 대상과 정확한 참조 키를 고정한다."""
+def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False, unregistered=False):
+    """같은 트랜잭션에서 대상과 정확한 참조 키를 고정한다. ``unregistered``는 등록부 밖 id의 회수다(#179)."""
     from opencrab.stores._graph_common import decode_properties
 
     for table, column, keys in (
@@ -1574,7 +1607,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
         node_row = conn.execute(
             "SELECT properties FROM graph_nodes WHERE node_type=? AND node_id=?", (node_type, node_id)
         ).fetchone()
-        identity = _single_file_delete_owner(conn, node_row[0]) if node_row is not None else None
+        identity = _single_file_delete_owner(conn, node_row[0], unregistered=unregistered) if node_row is not None else None
         if identity is None or identity[0] != pack_name:
             raise RuntimeError("delete node owner differs")
         edge_rows = conn.execute(
@@ -1593,7 +1626,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
     for raw in references:
         if raw is None:
             raise RuntimeError("delete reference properties are invalid")
-        identity = _single_file_delete_owner(conn, raw)
+        identity = _single_file_delete_owner(conn, raw, unregistered=unregistered)
         if identity is None or identity[0] == pack_name:
             continue
         pending = conn.execute(
@@ -1607,7 +1640,8 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
     )} - twins
     for space, node_id in extras:
         row = conn.execute("SELECT properties FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
-        identity = _single_file_delete_owner(conn, row[0]) if row is not None and row[0] is not None else None
+        identity = (_single_file_delete_owner(conn, row[0], unregistered=unregistered)
+                    if row is not None and row[0] is not None else None)
         if identity is None or identity[0] != pack_name:
             raise RuntimeError("delete document owner differs")
     source_pred = _doc_owner_pred(docs._dialect)
@@ -1624,7 +1658,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
         if not isinstance(owner, str) or owner != pack_name:
             raise RuntimeError("delete source owner differs")
     vectors = [tuple(row) for row in conn.execute(
-        f"SELECT node_id FROM {vec._table} WHERE pack_id=?", (pack_name,)
+        f"SELECT node_id {pack_rows_from(conn, vec._table)}", (pack_name,)
     ).fetchall()]
     return {"nodes": nodes, "edges": list(edges), "doc_twins": list(twins),
             "doc_extras": list(extras), "sources": sources, "vectors": vectors}
@@ -1692,6 +1726,7 @@ def _independent_single_file_delete_keys(conn, pack_name, vec, *, atomic=False):
             owner = None
         if owner == pack_name:
             sources.add((source_id,))
+    # 범위 읽기(`pack_rows_from`)는 그림자 표를 읽는다. 여기서는 가상 표를 직접 읽어 그 답을 따로 확인한다(#989).
     vectors = {tuple(row) for row in conn.execute(f"SELECT node_id FROM {vec._table} WHERE pack_id=?", (pack_name,))}
     return {"nodes": nodes, "edges": edges, "doc_twins": twins,
             "doc_extras": extras, "sources": sources, "vectors": vectors}
@@ -1811,6 +1846,10 @@ def _verify_atomic_delete_evidence(raw, operation_id, incarnation, result, pack_
         raise delete_journal.DeletePackJournalConflict("atomic delete evidence is invalid") from exc
 
 
+class RegisteredPackError(RuntimeError):
+    """등록부 밖 id의 삭제가 등록 행을 만났다."""
+
+
 def _atomic_delete_predecessor(conn, pack_name, incarnation):
     """이전 삭제 이력이 있는 같은 세대는 새 원자 삭제에서 거부한다."""
     rows = conn.execute(
@@ -1826,8 +1865,40 @@ def _atomic_delete_predecessor(conn, pack_name, incarnation):
     return None
 
 
-def _atomic_single_file_delete(shared, sql, principal, pack_name, graph, docs, vec, resume, lock_timeout):
-    """외부 저널 없이 삭제와 세대 종료를 한 번에 커밋한다."""
+def _other_vector_collections(conn, vec_table):
+    """설정한 벡터 표 밖의 가상 표. (따옴표를 씌운 이름, 소문자로 접은 열 이름)을 낸다."""
+    from sqlalchemy.dialects.sqlite import dialect
+
+    from opencrab.stores._single_file import ascii_identifier
+
+    tables = [(row[1], row[2]) for row in conn.execute("PRAGMA main.table_list") if row[0] == "main"]
+    if not any(ascii_identifier(name) == ascii_identifier(vec_table) and kind == "virtual" for name, kind in tables):
+        raise RuntimeError("selected vector collection metadata is missing")
+    quote = dialect().identifier_preparer.quote_identifier
+    for table, kind in tables:
+        if kind != "virtual" or ascii_identifier(table) == ascii_identifier(vec_table):
+            continue
+        columns = [row[1] for row in conn.execute(f"PRAGMA main.table_xinfo({quote(table)})")]
+        if not columns:
+            raise RuntimeError("vector collection metadata is missing")
+        yield quote(table), {ascii_identifier(column) for column in columns}
+
+
+def _refuse_other_vector_collections(conn, vec_table, pack_name):
+    """설정한 벡터 표 밖에 이 팩의 행이 있으면 거부한다. 삭제와 그 계획이 함께 쓴다."""
+    for table, columns in _other_vector_collections(conn, vec_table):
+        if "pack_id" in columns and conn.execute(
+                f"SELECT 1 FROM main.{table} WHERE pack_id=? LIMIT 1", (pack_name,)).fetchone():
+            raise RuntimeError("another vector collection contains pack records")
+
+
+def _atomic_single_file_delete(shared, sql, principal, pack_name, graph, docs, vec, resume, lock_timeout,
+                               *, review=None, unregistered=False):
+    """외부 저널 없이 삭제와 세대 종료를 한 번에 커밋한다.
+
+    ``unregistered``는 등록 행이 없는 팩 id를 지운다(#179). 세대를 여기서 정하고, 등록 행은 삭제 트랜잭션
+    안에서만 만든다.
+    """
     import uuid
 
     from opencrab.locking import write_lock
@@ -1836,9 +1907,12 @@ def _atomic_single_file_delete(shared, sql, principal, pack_name, graph, docs, v
         if shared.in_unit_of_work:
             shared.mark_rollback_only()
         raise RuntimeError("atomic delete requires a separate transaction")
-    with shared.unit_of_work():
-        authorize_delete(sql, principal, pack_name)
-        incarnation = shared.pack_incarnation(pack_name)
+    if unregistered:
+        incarnation = uuid.uuid4().hex
+    else:
+        with shared.unit_of_work():
+            authorize_delete(sql, principal, pack_name)
+            incarnation = shared.pack_incarnation(pack_name)
     if resume:
         raise delete_journal.DeletePackJournalConflict("atomic deletion cannot resume; inspect the completed operation")
     root = str(Path(shared.db_path).resolve().parent)
@@ -1849,10 +1923,12 @@ def _atomic_single_file_delete(shared, sql, principal, pack_name, graph, docs, v
                 if path.exists() or path.is_symlink():
                     raise delete_journal.DeletePackJournalConflict("external deletion journal exists")
                 journal = {"operation_id": uuid.uuid4().hex, "incarnation": incarnation}
-                return _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph, docs, vec, atomic=True)
+                return _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph, docs, vec,
+                                                 atomic=True, review=review, unregistered=unregistered)
 
 
-def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph, docs, vec, *, atomic=False):
+def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph, docs, vec, *, atomic=False,
+                              review=None, unregistered=False):
     """검증한 삭제 작업의 모든 저장소 변경과 완료 상태를 함께 커밋한다."""
     from opencrab.stores import _node_bm25_sqlite, _source_fts_sqlite
 
@@ -1861,30 +1937,21 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
         raise RuntimeError("delete apply requires a separate transaction")
     if any(getattr(store, "shared_file", None) is not shared for store in (graph, docs, vec, sql)):
         raise RuntimeError("delete stores do not share the same SQLite file")
-    with shared.unit_of_work() as conn:
+    with shared.unit_of_work(safe_log=review is not None) as conn:
+        if unregistered:
+            # 이 트랜잭션이 끝날 때 없어지는 등록 행이다. 있는 행은 지우지 않는다. 되돌리면 함께 사라진다.
+            from opencrab.pack.ownership import PACK_STATUS_CREATING, _insert_pack
+
+            if not _insert_pack(sql, pack_name, principal.user_id, None, None, None, status=PACK_STATUS_CREATING,
+                                incarnation=journal["incarnation"]):
+                raise RegisteredPackError("pack is registered")
         authorize_delete(sql, principal, pack_name)
         if atomic:
             shared.require_write_layout(node_indexes=True, graph=graph, docs=docs, vec=vec)
             if shared.pack_incarnation(pack_name) != journal["incarnation"]:
                 raise RuntimeError("delete pack incarnation changed")
             predecessor = _atomic_delete_predecessor(conn, pack_name, journal["incarnation"])
-            from sqlalchemy.dialects.sqlite import dialect
-
-            from opencrab.stores._single_file import ascii_identifier
-
-            tables = [(row[1], row[2]) for row in conn.execute("PRAGMA main.table_list") if row[0] == "main"]
-            if not any(ascii_identifier(name) == ascii_identifier(vec._table) and kind == "virtual" for name, kind in tables):
-                raise RuntimeError("selected vector collection metadata is missing")
-            quote = dialect().identifier_preparer.quote_identifier
-            for table, kind in tables:
-                if kind != "virtual" or ascii_identifier(table) == ascii_identifier(vec._table):
-                    continue
-                columns = [row[1] for row in conn.execute(f"PRAGMA main.table_xinfo({quote(table)})")]
-                if not columns:
-                    raise RuntimeError("vector collection metadata is missing")
-                if any(ascii_identifier(column) == "pack_id" for column in columns):
-                    if conn.execute(f'SELECT 1 FROM main.{quote(table)} WHERE pack_id=? LIMIT 1', (pack_name,)).fetchone():
-                        raise RuntimeError("another vector collection contains pack records")
+            _refuse_other_vector_collections(conn, vec._table, pack_name)
             conn.execute(
                 "INSERT INTO pack_delete_operations(operation_id,pack_id,incarnation,predecessor,state) VALUES (?,?,?,?,'pending')",
                 (journal["operation_id"], pack_name, journal["incarnation"], predecessor),
@@ -1892,7 +1959,8 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
         shared.validate_delete_operation(pack_name, journal["incarnation"], journal["operation_id"])
         if not all((graph.available, docs.available, vec.available)):
             raise RuntimeError("delete store is unavailable")
-        scope = _single_file_delete_scope(conn, pack_name, graph, docs, vec, **({"atomic": True} if atomic else {}))
+        scope = _single_file_delete_scope(conn, pack_name, graph, docs, vec,
+                                          **({"atomic": True, "unregistered": unregistered} if atomic else {}))
         if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pack_delete_active'"
         ).fetchone():
@@ -1902,6 +1970,8 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
         registry = _atomic_delete_registry_keys(conn, scope) if atomic else None
         if set(scope) != set(confirmation) or any(set(map(tuple, scope[kind])) != confirmation[kind] for kind in scope):
             raise RuntimeError("delete scope changed before mutation")
+        if review is not None:
+            review.before(conn, scope)
         # 판본 이력을 먼저 지운다(#808 계약 11.1절). 그 뒤 구성 행은 보호 대상이 아니다.
         from opencrab.versions.owned import delete_pack_versions
 
@@ -1943,7 +2013,8 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
                 params = key[:2] if kind == "nodes" else key
                 if conn.execute(query, params).fetchone() is not None:
                     raise RuntimeError("pack deletion has remaining records")
-        remaining = _single_file_delete_scope(conn, pack_name, graph, docs, vec, **({"atomic": True} if atomic else {}))
+        remaining = _single_file_delete_scope(conn, pack_name, graph, docs, vec,
+                                          **({"atomic": True, "unregistered": unregistered} if atomic else {}))
         if any(remaining[kind] for kind in ("nodes", "doc_extras", "sources", "vectors", *(('edges',) if atomic else ()))):
             raise RuntimeError("pack deletion left owned records")
         result = [len(scope["doc_extras"]) + len(scope["nodes"]), len(scope["sources"]), len(scope["vectors"])]
@@ -1980,6 +2051,8 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
             conn.execute("DELETE FROM pack_delete_active WHERE pack_id=? AND incarnation=?", (pack_name, journal["incarnation"]))
             if conn.execute("DELETE FROM packs WHERE pack_id=? AND incarnation=?", (pack_name, journal["incarnation"])).rowcount != 1:
                 raise RuntimeError("delete pack registry changed")
+        if review is not None:
+            review.after(conn)
     return tuple(result)
 
 
@@ -2065,6 +2138,20 @@ def _single_file_delete(shared, sql, principal, pack_name, graph, docs, vec, res
         return _resume_single_file_delete(shared, sql, principal, pack_name, data_dir, journal, graph, docs, vec)
 
 
+def delete_unregistered_pack(pack_name: str, graph, docs, vec, *, sql, review: Any) -> tuple[int, int, int]:
+    """등록 행이 없는 팩 id의 내용을 지운다(#179). 단일 SQLite 파일에서만 된다.
+
+    잠금과 삭제 본체는 ``delete_pack``과 같다. 등록 행이 있으면 상태와 무관하게 거부한다. 저장소 파일을 다루는
+    운영자의 경로다. 원격 호출자에게 내놓지 않는다.
+    """
+    require_live_data("delete_unregistered_pack")
+    principal = _require_bound_principal()
+    if not is_single_file(graph, docs, vec, sql):
+        raise RuntimeError("an unregistered pack id can be deleted in the single SQLite file only")
+    return _atomic_single_file_delete(sql.shared_file, sql, principal, pack_name, graph, docs, vec, False, None,
+                                      review=review, unregistered=True)
+
+
 def delete_pack(
     pack_name: str,
     graph,
@@ -2074,8 +2161,12 @@ def delete_pack(
     sql,
     resume: bool = False,
     lock_timeout: float | None = None,
+    review: Any = None,
 ) -> tuple[int, int, int | None]:
     """기존 팩 노드·엣지(cascade)·청크를 삭제. 반환: (node_del, chunk_sql_del, chunk_vec_del)
+
+    ``review``는 단일 SQLite에서만 받는다(#178). ``before(conn, scope)``는 지울 행을 정한 뒤 첫 삭제 앞에서,
+    ``after(conn)``은 확정하기 앞에서 같은 트랜잭션으로 부른다. 예외를 던지면 전부 되돌린다.
 
     지원 단일 SQLite에서는 콘텐츠와 등록부, 팩 세대 및 완료 이력을 함께 커밋한다.
     외부 저널은 만들지 않는다. ``resume=True``는 새 삭제를 시작하지 않고 거부한다.
@@ -2156,16 +2247,22 @@ def delete_pack(
         ).fetchone()
         if marker is not None:
             return _atomic_single_file_delete(
-                sql.shared_file, sql, principal, pack_name, graph, docs, vec, resume, lock_timeout,
+                sql.shared_file, sql, principal, pack_name, graph, docs, vec, resume, lock_timeout, review=review,
             )
-    # 비소유자는 스토어와 잠금 파일 및 저널에 닿기 전에 거부된다.
+    if review is not None:
+        raise RuntimeError("a reviewed deletion requires the single SQLite file")
+    # 비소유자는 스토어와 잠금 파일 및 저널에 닿기 전에 거부된다. 다른 데이터 디렉터리의 삭제도 여기서
+    # 거부한다. 저널을 먼저 쓰면 이 디렉터리에 끝낼 수 없는 저널이 남는다(#947). 삭제 잠금과 저널은 대조한
+    # 디렉터리에 둔다. 쥔 write.lock과 LOCAL_DATA_DIR이 다르면 그 잠금의 디렉터리다.
+    check_data_dir(sql, graph, docs, vec)
+    data_dir = write_lock_data_dir()
     pg_uow = getattr(sql, "_pg_uow", None)
     if pg_uow is not None and pg_uow.active:
         raise RuntimeError("delete_pack cannot run inside a PostgreSQL unit of work")
     _require_sql_hooks(graph, _GRAPH_SQL_HOOKS, "graph 스토어")
     _require_sql_hooks(docs, _DOC_SQL_HOOKS, "doc 스토어")
 
-    with file_lock(delete_journal.lock_filename(pack_name), timeout=lock_timeout):
+    with file_lock(delete_journal.lock_filename(pack_name), data_dir, timeout=lock_timeout):
         from opencrab.pack.ownership import PackNotFoundError
         from opencrab.versions import pg_delete, pg_schema
 
@@ -2174,7 +2271,6 @@ def delete_pack(
         # 잠금을 기다리는 동안 소유권이 바뀌었을 수 있다. 저널을 읽기 전에 다시 건다.
         # 동일성 스냅샷도 이 검사가 돌려준 행에서 만든다(별도 조회로 갈라지지 않게).
         row = authorize_delete(sql, principal, pack_name)
-        data_dir = lock_data_dir()
         journal = delete_journal.load_journal(data_dir, pack_name)
         existed_before = journal is not None
 
@@ -2580,6 +2676,8 @@ def live_pack_state(pack_name: str, graph, docs, vec) -> dict:
       chunks: {source_id: (text, metadata_dict)}
       edges: {(from_id, relation, to_id), ...}
       vec_ids: {node_id, ...}
+      vec_ids_confirmed: 벡터 id 를 실제로 열거했는가. 거짓이면 `vec_ids` 가 빈 것은 "없다"가 아니라
+        "모른다"다. 마감이 `delete_deferred` 를 미확인으로 낼지 이 값으로 정한다(#161).
       doc_node_spaces: {node_id: {space, ...}} — doc_nodes 축 대사용(F4). doc 축
         쿼리들은 각자 `docs._fetch_all` 로 독립 호출한다(PG 는 매 호출이 단명
         커넥션 — sqlite 처럼 하나의 커넥션을 계속 쥐고 있지 않는다). 앵커는
@@ -2644,7 +2742,9 @@ def live_pack_state(pack_name: str, graph, docs, vec) -> dict:
     # 이 함수의 기존 계약은 "vec_ids 는 항상 set"이다 — 헬퍼가 kind 미가용·
     # 미인식이면 None 을 돌려주므로(호출자가 검사를 skip 하도록) 여기서 빈
     # 집합으로 되접어 호환을 유지한다(게이트 ㉱: 이 함수의 vec_ids 결과 불변).
+    # 열거하지 못했다는 사실은 `vec_ids_confirmed` 로 따로 낸다.
     vec_ids = _live_vec_ids(vec, pack_name)
+    vec_ids_confirmed = vec_ids is not None
     if vec_ids is None:
         vec_ids = set()
 
@@ -2692,7 +2792,7 @@ def live_pack_state(pack_name: str, graph, docs, vec) -> dict:
 
     return {
         "nodes": nodes, "chunks": chunks, "edges": edges, "vec_ids": vec_ids,
-        "doc_node_spaces": doc_node_spaces, "version_owned": owned,
+        "vec_ids_confirmed": vec_ids_confirmed, "doc_node_spaces": doc_node_spaces, "version_owned": owned,
     }
 
 
@@ -2825,6 +2925,20 @@ def _print_node_skip_reasons(pack_name: str, reasons: Counter) -> None:
     )
 
 
+def _input_sealed(path) -> bool:
+    """적재 입력에 완결 표지가 있는가. 없으면 잘림을 확인할 수 없으므로 그 사실을 남긴다(#1022)."""
+    if jsonl_sealed(path):
+        return True
+    log.info("적재 입력의 완결을 확인하지 못했다 file=%s reason=input_unsealed", Path(path).name)
+    return False
+
+
+def _iter_input(path):
+    """적재 입력을 읽는다. 완결 표지와 다른 입력은 첫 행을 내기 전에 `RuntimeError` 다(#1022)."""
+    _input_sealed(path)
+    return iter_jsonl(path)
+
+
 def load_nodes(
     pack_name: str,
     nodes_file: Path,
@@ -2841,7 +2955,8 @@ def load_nodes(
     grammar_reasons: Counter = Counter()
 
     started = _start_incarnation(builder, _require_bound_principal(), pack_name)
-    for row in iter_jsonl(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
+    check_data_dir(builder._sql, builder._graph, builder._docs, builder._vec)
+    for row in _iter_input(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
         space, node_type, node_id, props = transform_node(pack_name, row)
         id_map[node_id] = (space, node_type)
 
@@ -3204,6 +3319,7 @@ def load_nodes_incremental(
         raise ValueError(
             "load_nodes_incremental: sql은 필수다(팩 소유권 인가, #424)")
     authorize(sql, principal, pack_name)
+    check_data_dir(sql, graph, docs, vec)
     required = [graph, docs, sql]
     if vec is not None:
         required.append(vec)
@@ -3252,7 +3368,7 @@ def load_nodes_incremental(
         if callable(_cand):
             vec_get_by_id = _cand
 
-    for row in iter_jsonl(nodes_file):  # shard-aware 논리 스트림
+    for row in _iter_input(nodes_file):  # shard-aware 논리 스트림
         space, node_type, node_id, props = transform_node(pack_name, row)
         if is_reserved_id(node_id):
             # 판본 소유 id의 접두사는 판본 쓰기만 쓴다. DB 트리거보다 먼저 거부한다(#808 계약 10.3절).
@@ -3748,7 +3864,8 @@ def load_edges(
 
     shared_edges = getattr(builder._graph, "shared_file", None) is not None
     started = _start_incarnation(builder, _require_bound_principal(), pack_name)
-    for row in iter_jsonl(edges_file):  # shard-aware 논리 스트림
+    check_data_dir(builder._sql, builder._graph, builder._docs)
+    for row in _iter_input(edges_file):  # shard-aware 논리 스트림
         raw_label = row.get("label") or row.get("relation") or ""
         src_id    = row.get("source_id") or row.get("from_id") or ""
         tgt_id    = row.get("target_id") or row.get("to_id")   or ""
@@ -3914,11 +4031,14 @@ def load_chunks(
     # 배포에서 비소유자 호출이 거부 대신 "0건 성공" 으로 보인다 — 거부 여부가
     # 배포 형태에 좌우돼선 안 된다.
     authorize(sql, principal, pack_name)
+    check_data_dir(sql, docs, vec)
     ok = err = 0
     # #671: 벡터와 doc 저장소가 같은 SharedSqliteFile을 나눠 쓰면 한 트랜잭션으로 쓴다.
     # 아니면(기본) 아래 기존 경로가 한 줄도 달라지지 않는다.
     sqlite_shared = is_single_file(vec, docs, sql)
     if not sqlite_shared and not vec.available:
+        if _input_sealed(chunks_file):
+            shard_paths(chunks_file)  # 잘린 입력은 건너뛴 0건이 아니라 오류다(#1022).
         print(f"  [{pack_name}] 벡터 저장소 미가용 -> 청크 skip", flush=True)
         return 0, 0
     pg_uow = common_pg_uow(vec, docs, sql)
@@ -4044,7 +4164,7 @@ def load_chunks(
         b_ids.clear()
         b_metas.clear()
 
-    for row in iter_jsonl(chunks_file):  # shard-aware 논리 스트림
+    for row in _iter_input(chunks_file):  # shard-aware 논리 스트림
             chunk_id = row["id"]
             # 중복 ID skip (첫 등장만 유지)
             if chunk_id in seen_ids:
@@ -4126,6 +4246,7 @@ def load_chunks_incremental(
     require_live_data("load_chunks_incremental")
     principal = _require_bound_principal()
     authorize(sql, principal, pack_name)
+    check_data_dir(sql, docs, vec)
     c_new = c_txt = c_meta = c_same = err = 0
     reserved_skips = 0  # #808 계약 10.3절: 예약 id 청크는 쓰지 않고 센다
     vec_unrecovered = 0  # #332: 열거 불가 백엔드에서 존재를 확인 못 한 c_same 후보 수
@@ -4275,7 +4396,7 @@ def load_chunks_incremental(
         b_metas.clear()
         b_kinds.clear()
 
-    for row in iter_jsonl(chunks_file):  # shard-aware 논리 스트림
+    for row in _iter_input(chunks_file):  # shard-aware 논리 스트림
             chunk_id = row["id"]
             # 중복 ID skip (첫 등장만 유지)
             if chunk_id in seen_ids:
@@ -4677,6 +4798,40 @@ def _finalize_shared_vector_ids(graph, docs, pack_name, ids, node_targets, sourc
     return reclaimable
 
 
+def _finalize_version_report(graph, pack_name: str, owned_live: dict, version_now: set[str],
+                             bypack_node_ids: set[str], version_input: set[str] | None):
+    """판본 소유로 건너뛴 수(축별), 입력에 없는 논리 대상, 입력에 없는 판본을 낸다(#808 계약 10.2절).
+
+    보고는 지금 팩의 전체 논리 대상과 판본으로 한다. 마감 진입 뒤에 등록된 판본도 빠지지 않는다.
+    """
+    targets_now = set(owned_live["targets"]) | version_owned_ids(graph, pack_name)["targets"]
+    version_owned = {
+        "targets": len(targets_now),
+        "contents": len(owned_live["contents"]),
+        "sources": len(owned_live["sources"]),
+        "rechecked": len(version_now),
+    }
+    absent_targets = sorted(targets_now - bypack_node_ids)
+    absent_versions: list[str] = []
+    shared_file = getattr(graph, "shared_file", None)
+    if shared_file is not None and targets_now:
+        from opencrab.versions.owned import pack_versions_of_targets
+
+        if version_input is not None:
+            every = pack_versions_of_targets(shared_file.connection(), pack_name, targets_now)
+            absent_versions = sorted(set(every) - set(version_input))
+        elif absent_targets:
+            absent_versions = pack_versions_of_targets(shared_file.connection(), pack_name, absent_targets)
+    elif targets_now:
+        from opencrab.versions import pg_delete
+
+        if pg_delete.applies(graph):
+            targets = targets_now if version_input is not None else set(absent_targets)
+            every = pg_delete.versions_of_targets(graph, pack_name, targets)
+            absent_versions = sorted(every - set(version_input or ()))
+    return version_owned, absent_targets, absent_versions
+
+
 @_loader_write_boundary
 def incremental_finalize(
     pack_name: str,
@@ -4698,10 +4853,21 @@ def incremental_finalize(
     """증분 삭제 + 3원 대사. live는 live_pack_state()의 반환 dict.
 
     반환: {"node_del":…, "chunk_del":…, "edge_del":…, "vec_orphan_del":…,
-           "doc_orphan_del":…}. 판본 소유 행이 있는 팩은 `version_owned`(축별 건너뛴 수),
+           "doc_orphan_del":…, "delete_failed":…, "delete_deferred":…}. 앞의 다섯은 지운 수다.
+           `vec_orphan_del`은 성공한 고아 정리 호출이 보고한 삭제 행 수의 합이고, 보고하지 않은 호출이
+           있으면 `None`(미확인)이다. `delete_failed`는 예외로 끝난 삭제의 수다(doc 행, 벡터 id, 노드, 청크
+           원본, 엣지를 하나씩 센다). `delete_deferred`는 앞 단계 때문에 시도하지 않고 남긴 삭제의 수고(남긴 노드나
+           원본과 id가 같은 벡터는 따로 세지 않는다),
+           스냅숏이 벡터 id를 열거하지 못했으면 `None`(미확인)이다. 둘 다 0이면 이 실행이 하려던 정리가
+           끝났다. 지우면 안 되는 행을 남긴 보호와 보류는 어느 쪽에도 들지 않는다.
+           판본 소유 행이 있는 팩은 `version_owned`(축별 건너뛴 수),
            `version_targets_absent`(이번 노드 입력에 없는 논리 대상 id)와 `versions_absent`(이번
-           입력에 없는 판본 id)를 더 받는다. 둘 다 보고만 한다. `version_input`은 이번 실행이 판본 쓰기
+           입력에 없는 판본 id)를 더 받는다. 셋 다 보고만 하고, 읽지 못하면 셋 다 `None`이다.
+           `version_input`은 이번 실행이 판본 쓰기
            함수에 넘긴 판본 id다. 없으면 노드 입력에 없는 논리 대상의 판본을 입력에 없는 판본으로 본다.
+
+    삭제를 끝낸 뒤의 대사와 판본 보고는 예외를 내도 반환 dict를 잃게 하지 않는다(#749). 읽지 못한 값을
+    미확인으로 낸다. 앞선 삭제를 믿을 수 없게 되는 예외는 전파한다(`_read_failure_voids_writes`).
 
     판본 소유 id(#808 계약 10.2절)는 진입에서 라이브 집합에서 빠지고, 재판정 시점에 판본 소유인
     id는 사유 `version_owned`로 doc 축, 두 벡터 삭제, 그래프 노드 삭제, 청크 원문 삭제에서 빠진다.
@@ -4753,6 +4919,7 @@ def incremental_finalize(
     require_live_data("incremental_finalize")
     principal = _require_bound_principal()
     authorize(sql, principal, pack_name)
+    check_data_dir(sql, graph, docs, vec)
     shared, incarnation = _loader_shared_entry(
         sql, principal, pack_name, docs=docs, graph=graph, vec=vec, node_indexes=True)
 
@@ -4782,7 +4949,10 @@ def incremental_finalize(
     def _is_anchor(node_id: str) -> bool:
         return _is_anchor_node(node_id, live_nodes.get(node_id, (None, None, {}))[2])
 
-    node_del = chunk_del = edge_del = vec_orphan_del = doc_orphan_del = 0
+    node_del = chunk_del = edge_del = doc_orphan_del = 0
+    vec_orphan_del: int | None = 0
+    delete_failed = 0
+    delete_deferred: int | None = 0
 
     # ── 안전핀 0: by-pack 파일 누락 의심 (0-항목인데 라이브엔 데이터 존재) ──
     # 입력 쪽도 판본 소유 id를 뺀 집합으로 센다. 입력에 논리 대상만 남아도 일반 노드 입력 0건을 잡는다.
@@ -4798,7 +4968,8 @@ def incremental_finalize(
                 or set(doc_node_spaces) - bypack_node_ids or live_edges - applied_edges
                 or live_vecids - bypack_node_ids - bypack_chunk_ids - set(live_nodes)):
             raise VersionWriteError("legacy_changed")
-        return {"node_del": 0, "chunk_del": 0, "edge_del": 0, "vec_orphan_del": 0, "doc_orphan_del": 0}
+        return {"node_del": 0, "chunk_del": 0, "edge_del": 0, "vec_orphan_del": 0, "doc_orphan_del": 0,
+                "delete_failed": 0, "delete_deferred": 0}
     if not pin_node_input and live_nodes:
         sys.exit(
             f"ERROR: [{pack_name}] by-pack 노드 0건 · 라이브 {len(live_nodes)}건 —"
@@ -4893,8 +5064,8 @@ def incremental_finalize(
     remaining = (set(current) - node_del_candidates) | version_now
     # 보류: 입력 노드 id 인데 현재 그래프 행이 없는 청크 후보. 그 슬롯은 입력 노드 id 라서 두 벡터
     # 삭제에서 빠진다. 원본까지 지우면 슬롯이 소유 행 없이 남으므로 원본도 남긴다. 같은 입력의
-    # 다음 실행은 노드 적재가 그래프 행을 다시 쓴 뒤 원본만 지운다. 슬롯 삭제 범위는 넓히지 않는다.
-    # 슬롯이 그 사이 다른 팩 것이 됐을 수 있어서다.
+    # 다음 실행은 노드 적재가 그래프 행을 다시 쓴 뒤 원본만 지운다. 슬롯은 그 노드가 다시 쓸 자리라서
+    # 함께 지우지 않는다.
     held = {i for i in chunk_del_candidates if i in bypack_node_ids and i not in current}
     for source_id in sorted(held):
         log.warning("마감 보류(%s) chunk/%s reason=input_node_missing", pack_name, source_id)
@@ -4926,6 +5097,7 @@ def incremental_finalize(
                     ok_del = docs.delete_node_doc(space, node_id)
             except Exception as exc:
                 doc_failed.add(node_id)
+                delete_failed += 1
                 if shared is not None:
                     log.warning("doc 고아 삭제 오류(%s) %s/%s reason=doc_delete_failed", pack_name, space, node_id)
                 else:
@@ -4947,71 +5119,70 @@ def incremental_finalize(
     vec_mode = _vec_mode(vec, vec_available)
     keep_owners = vec_mode in ("unavailable", "available-unknown", "shape-unknown")
     vec_failed: set[str] = set()
-    if keep_owners:
-        log.warning(
-            "벡터 백엔드 상태 미확인(%s, %s): 벡터 삭제를 확인할 수 없어 이번 실행은 그래프 "
-            "노드와 청크 원본을 지우지 않는다(#640)", pack_name, vec_mode)
-    elif vec_mode == "ready":
+    # 벡터 고아 정리: live vec_ids 가운데 이번 적재의 노드와 청크 어느 쪽 id 도 아닌 것.
+    # 스냅샷 앵커와 재판정 시점에 남는 id(`remaining`)는 뺀다.
+    vec_orphans = [
+        i for i in vec_orphan_candidates if not _is_anchor(i) and i not in remaining
+    ]
+    shared_vectors: set[str] = set()
+    if vec_mode != "absent":
         shared_candidates = (vec_orphan_candidates | chunk_del_candidates) & remaining
         shared_candidates -= bypack_node_ids | bypack_chunk_ids | set(protected) | version_now
         shared_candidates = {i for i in shared_candidates if not _is_anchor(i)}
         shared_vectors = _finalize_shared_vector_ids(
             graph, docs, pack_name, shared_candidates, node_del_candidates, source_kept)
-
-        def delete_owned_vectors(ids):
+    if keep_owners:
+        log.warning(
+            "벡터 백엔드 상태 미확인(%s, %s): 벡터 삭제를 확인할 수 없어 이번 실행은 그래프 "
+            "노드와 청크 원본을 지우지 않는다(#640)", pack_name, vec_mode)
+    elif vec_mode == "ready":
+        def owned_vectors(ids):
             kind, handle, _table = _vec_shape(vec)
             if kind == "sql":
                 owners = vec._slot_owners(handle, ids)
-                owned = [i for i in ids if owners.get(i) == pack_name]
-                if owned:
-                    vec.delete(owned)
-                return len(owned)
-            if kind == "sqlalchemy":
+            elif kind == "sqlalchemy":
                 with vec._pg_connection() as conn:
                     owners = vec._slot_owners(conn, ids)
-                owned = [i for i in ids if owners.get(i) == pack_name]
-                if owned:
-                    vec.delete(owned)
-                return len(owned)
-            raise RuntimeError("vector owner lookup is unsupported")
+            else:
+                raise RuntimeError("vector owner lookup is unsupported")
+            return [i for i in ids if owners.get(i) == pack_name]
 
-        # 벡터 고아 정리: live vec_ids 가운데 이번 적재의 노드와 청크 어느 쪽 id 도 아닌 것.
-        # 스냅샷 앵커와 재판정 시점에 남는 id(`remaining`)는 뺀다.
-        vec_orphans = [
-            i for i in vec_orphan_candidates if not _is_anchor(i) and i not in remaining
-        ]
-        def delete_vectors(ids, *, orphan, owned_only=False):
+        def count_orphans(deleted):
+            # 한 번이라도 저장소가 행 수를 보고하지 않으면 합 전체가 미확인이다.
             nonlocal vec_orphan_del
+            confirmed = _confirmed_rowcount(deleted)
+            vec_orphan_del = None if confirmed is None or vec_orphan_del is None else vec_orphan_del + confirmed
+
+        # 마감의 모든 벡터 삭제가 `pack_id` 를 준다. 후보는 우리 팩의 id 이지만 그 슬롯의 주인은 다른 팩일 수
+        # 있다(#307). 그 슬롯은 건너뛰고, 우리 원본은 우리 슬롯이 없는 것으로 보아 그대로 지운다.
+        def delete_vectors(ids, *, orphan, owned_only=False):
             for batch in _batched(ids):
+                # 소유를 읽지 못하면 후보 전체가 실패다. 읽은 뒤에는 실제로 요청한 id만 실패다.
+                requested = batch
                 try:
                     with write_unit():
                         if owned_only:
-                            deleted = delete_owned_vectors(batch)
-                        else:
-                            vec.delete(batch)
-                            deleted = len(batch)
+                            requested = owned_vectors(batch)
+                        deleted = vec.delete(requested, pack_id=pack_name) if requested else 0
                 except Exception as exc:
                     if shared is None:
-                        vec_failed.update(batch)
+                        vec_failed.update(requested)
                         log.warning("벡터 삭제 오류(%s): %s", pack_name, exc)
                         continue
                     for sid in batch:
                         try:
                             with write_unit():
-                                if owned_only:
-                                    deleted = delete_owned_vectors([sid])
-                                else:
-                                    vec.delete([sid])
-                                    deleted = 1
+                                own = owned_vectors([sid]) if owned_only else [sid]
+                                deleted = vec.delete(own, pack_id=pack_name) if own else 0
                         except Exception:
                             vec_failed.add(sid)
                             log.warning("벡터 삭제 오류(%s) %s reason=vector_delete_failed", pack_name, sid)
                         else:
                             if orphan:
-                                vec_orphan_del += deleted
+                                count_orphans(deleted)
                 else:
                     if orphan:
-                        vec_orphan_del += deleted
+                        count_orphans(deleted)
 
         # 청크 벡터 삭제: 입력 노드 id 와 재판정 시점에 남는 id(`remaining`)의 슬롯은
         # 그 노드가 소유하므로 남긴다(#724). 입력 노드 id 가 아니고 그래프 행도 없는 id 는 원본과
@@ -5026,24 +5197,25 @@ def incremental_finalize(
         else:
             for batch in _batched(vec_orphans):
                 try:
-                    vec.delete(batch)
-                    vec_orphan_del += len(batch)
+                    count_orphans(vec.delete(batch, pack_id=pack_name))
                 except Exception as exc:
                     vec_failed.update(batch)
                     log.warning("벡터 고아 삭제 오류(%s): %s", pack_name, exc)
             try:
                 if vec_del_ids:
-                    vec.delete(vec_del_ids)
+                    vec.delete(vec_del_ids, pack_id=pack_name)
             except Exception as exc:
                 vec_failed.update(vec_del_ids)
                 log.warning("청크 벡터 삭제 오류(%s): %s", pack_name, exc)
     # vec_mode == "absent": 벡터 저장소가 없다. 지울 벡터가 없으므로 부르지 않는다.
+    delete_failed += len(vec_failed)
 
     # ── 노드 삭제: doc 행과 벡터를 다 지운 노드만 ───────────────────────────
     # doc 삭제는 여기서 하지 않는다. 위 doc 축 정리(doc_del_candidates)가 이 node_id 의
     # 모든 space 를 한 번에 지운다. 예전엔 여기서 live_nodes 의 space_id 하나만 지워서
     # 다른 space 의 행을 놓쳤다(F4-d, 2026-08-11 설계 지적).
     cascaded_edges = set()
+    deleted_nodes = set()
     node_deferred = node_vec_deferred = 0
     for node_id in node_del_candidates:
         if node_id in doc_failed:
@@ -5064,6 +5236,7 @@ def incremental_finalize(
             if deleted and shared is not None:
                 cascaded_edges.update(incident)
         except Exception as exc:
+            delete_failed += 1
             if shared is not None:
                 log.warning("노드 삭제 오류(%s) %s/%s reason=node_delete_failed", pack_name, node_type, node_id)
             else:
@@ -5071,6 +5244,7 @@ def incremental_finalize(
             continue
         if deleted:
             node_del += 1
+            deleted_nodes.add(node_id)
     if node_deferred:
         log.warning(
             "그래프 노드 삭제 보류(%s): %d건. doc 행 삭제가 실패한 노드는 그래프에 남기고 "
@@ -5093,6 +5267,7 @@ def incremental_finalize(
             chunk_del += deleted_sources
         except Exception as exc:
             if shared is None:
+                delete_failed += len(batch)
                 log.warning("청크 삭제 오류(%s): %s", pack_name, exc)
                 continue
             for sid in batch:
@@ -5101,12 +5276,18 @@ def incremental_finalize(
                         deleted_sources = delete_sources([sid])
                     chunk_del += deleted_sources
                 except Exception:
+                    delete_failed += 1
                     log.warning("청크 삭제 오류(%s) %s reason=source_delete_failed", pack_name, sid)
     if node_vec_deferred or chunk_vec_deferred:
         log.warning(
             "벡터 삭제 미확인 보류(%s): 그래프 노드 %d건, 청크 원본 %d건. 벡터를 먼저 "
             "지우지 못한 행은 남기고 다음 증분이 다시 시도한다(#640)",
             pack_name, node_vec_deferred, chunk_vec_deferred)
+    delete_deferred += node_deferred + node_vec_deferred + chunk_vec_deferred
+    if keep_owners:
+        # 지우려던 노드와 청크 원본의 벡터는 그 행의 보류로 이미 셌다. 나머지 벡터만 더한다.
+        delete_deferred += len(((set(vec_orphans) | shared_vectors) & live_vecids)
+                               - node_del_candidates - chunk_targets)
 
     # ── 엣지 정리 (live에 있으나 이번 적재에서 재확인되지 않은 엣지) ──────
     # 안전핀: applied가 통째로 비었는데 live 엣지가 있으면 edges.jsonl 누락/전건
@@ -5118,6 +5299,9 @@ def incremental_finalize(
             flush=True,
         )
         stale_edges = set()
+        # 이번에 지운 노드의 엣지는 노드 삭제가 함께 지웠다.
+        delete_deferred += sum(1 for f_id, _r, t_id in live_edges
+                               if f_id not in deleted_nodes and t_id not in deleted_nodes)
     else:
         stale_edges = live_edges - applied_edges
     # per-edge `_exec_write` 유지(집합화 안 함) — 스테일 엣지는 평시 소량이고,
@@ -5138,59 +5322,62 @@ def incremental_finalize(
                                 f_id, r, t_id, "confirmed_node_cascade" if cascade else "missing_or_owner_conflict")
             edge_del += int(deleted_edge)
         except Exception as exc:
+            delete_failed += 1
             if shared is not None:
                 log.warning("엣지 삭제 오류(%s) %s-%s->%s reason=edge_delete_failed", pack_name, f_id, r, t_id)
             else:
                 log.warning("엣지 삭제 오류(%s) %s-%s->%s: %s", pack_name, f_id[:8], r, t_id[:8], exc)
 
-    # ── 3원 대사 출력 (assert 아님 — 숫자 보고) ────────────────────────────
-    counts = pack_live_counts(pack_name, graph, docs, vec)
-    graph_count, doc_count, vec_count = counts["nodes"], counts["docs"], counts["vectors"]
-    vec_expected = len(bypack_node_ids | bypack_chunk_ids)
+    if vec_mode != "absent" and not live.get("vec_ids_confirmed", True):
+        # 스냅숏이 벡터 id 를 열거하지 못했다. 남은 고아가 있는지조차 모르므로 수를 내지 않는다.
+        delete_deferred = None
 
-    # vec_count 는 `int | None` 이다(pack_live_counts 계약). `None` 은 "백엔드가
-    # 카운트를 못 낸다"는 뜻이라 vec_expected 와 뺄셈하면 TypeError 다 — 산술하지
-    # 않고 "미확인"이라고만 말한다.
-    vec_line = (f"vec {vec_count} (기대 {vec_expected} {vec_count - vec_expected:+d})"
-                if vec_count is not None else f"vec ? (기대 {vec_expected}, 미확인)")
+    # ── 3원 대사 출력 (assert 아님 — 숫자 보고) ────────────────────────────
+    # 삭제는 이미 끝났다. 여기서 예외가 나가면 호출자가 반환 dict 를 잃으므로 미확인으로 접는다(#749).
+    try:
+        counts = pack_live_counts(pack_name, graph, docs, vec)
+    except Exception as exc:
+        if _read_failure_voids_writes(graph, docs, vec):
+            raise
+        log.warning("마감 대사 미확인(%s) reason=live_count_failed error=%s", pack_name, type(exc).__name__)
+        counts = {"nodes": None, "docs": None, "vectors": None}
+
+    def count_line(count, basis, expected):
+        # 미확인(`None`)은 0 이 아니므로 산술하지 않는다.
+        return (f"? ({basis} {expected}, 미확인)" if count is None
+                else f"{count} ({basis} {expected} {count - expected:+d})")
+
     print(
-        f"  [{pack_name}] 3원 대사: graph {graph_count} (by-pack {nodes_total} {graph_count - nodes_total:+d}) / "
-        f"doc {doc_count} (by-pack {chunks_total} {doc_count - chunks_total:+d}) / "
-        f"{vec_line}",
+        f"  [{pack_name}] 3원 대사: graph {count_line(counts['nodes'], 'by-pack', nodes_total)} / "
+        f"doc {count_line(counts['docs'], 'by-pack', chunks_total)} / "
+        f"vec {count_line(counts['vectors'], '기대', len(bypack_node_ids | bypack_chunk_ids))}",
         flush=True,
     )
     print(
         f"  [{pack_name}] 증분 삭제: 노드 {node_del} / 청크 {chunk_del} / 엣지 {edge_del} / "
-        f"벡터고아 {vec_orphan_del} / doc고아 {doc_orphan_del}",
+        f"벡터고아 {'미확인' if vec_orphan_del is None else vec_orphan_del} / doc고아 {doc_orphan_del} / "
+        f"실패 {delete_failed} / 보류 {'미확인' if delete_deferred is None else delete_deferred}",
         flush=True,
     )
-    # 판본 소유로 건너뛴 수를 축별로 센다. 이번 입력에 없는 논리 대상은 보고만 한다(#808 계약 10.2절).
-    # 보고는 지금 팩의 전체 논리 대상과 판본으로 한다. 진입 뒤에 등록된 판본도 빠지지 않는다.
-    targets_now = set(owned_live["targets"]) | version_owned_ids(graph, pack_name)["targets"]
-    version_owned = {
-        "targets": len(targets_now),
-        "contents": len(owned_live["contents"]),
-        "sources": len(owned_live["sources"]),
-        "rechecked": len(version_now),
+    result = {
+        "node_del": node_del,
+        "chunk_del": chunk_del,
+        "edge_del": edge_del,
+        "vec_orphan_del": vec_orphan_del,
+        "doc_orphan_del": doc_orphan_del,
+        "delete_failed": delete_failed,
+        "delete_deferred": delete_deferred,
     }
-    absent_targets = sorted(targets_now - bypack_node_ids)
-    absent_versions: list[str] = []
-    shared_file = getattr(graph, "shared_file", None)
-    if shared_file is not None and targets_now:
-        from opencrab.versions.owned import pack_versions_of_targets
-
-        if version_input is not None:
-            every = pack_versions_of_targets(shared_file.connection(), pack_name, targets_now)
-            absent_versions = sorted(set(every) - set(version_input))
-        elif absent_targets:
-            absent_versions = pack_versions_of_targets(shared_file.connection(), pack_name, absent_targets)
-    elif targets_now:
-        from opencrab.versions import pg_delete
-
-        if pg_delete.applies(graph):
-            targets = targets_now if version_input is not None else set(absent_targets)
-            every = pg_delete.versions_of_targets(graph, pack_name, targets)
-            absent_versions = sorted(every - set(version_input or ()))
+    try:
+        version_owned, absent_targets, absent_versions = _finalize_version_report(
+            graph, pack_name, owned_live, version_now, bypack_node_ids, version_input)
+    except Exception as exc:
+        if _read_failure_voids_writes(graph, docs, vec):
+            raise
+        log.warning("마감 판본 보고 미확인(%s) reason=version_report_failed error=%s",
+                    pack_name, type(exc).__name__)
+        # 키를 빼면 "판본 없음"으로 읽힌다.
+        return {**result, "version_owned": None, "version_targets_absent": None, "versions_absent": None}
     if any(version_owned.values()):
         print(
             f"  [{pack_name}] 판본 소유 건너뜀: 논리 대상 {version_owned['targets']} / "
@@ -5202,17 +5389,7 @@ def incremental_finalize(
         # 입력에 없는 판본은 보고만 한다. 철회나 삭제가 아니다(W-05).
         for version_id in absent_versions:
             log.info("마감 보고(%s) 입력에 없는 판본 %s reason=version_owned", pack_name, version_id)
-
-    result = {
-        "node_del": node_del,
-        "chunk_del": chunk_del,
-        "edge_del": edge_del,
-        "vec_orphan_del": vec_orphan_del,
-        "doc_orphan_del": doc_orphan_del,
-    }
-    # 판본 소유 행이 없는 팩의 반환 모양은 그대로다.
-    if any(version_owned.values()):
-        result["version_owned"] = version_owned
-        result["version_targets_absent"] = absent_targets
-        result["versions_absent"] = absent_versions
+        # 판본 소유 행이 없는 팩은 이 세 키를 받지 않는다.
+        result.update(version_owned=version_owned, version_targets_absent=absent_targets,
+                      versions_absent=absent_versions)
     return result

@@ -406,9 +406,19 @@ class GraphStoreExtended(Protocol):
         ``sample_title`` prefers the pack_create anchor node's title, then any
         node's ``source_package_title``, else ``""``. ``sample_description`` is
         the anchor node's ``description`` only (no node-level fallback exists),
-        else ``""`` — it is projected inside this same aggregation so
-        pack-relevance scoring (``content_pack_list(query=...)``) needs no
-        per-pack follow-up lookup.
+        else ``""``. Pack relevance scoring does not read these fields. It
+        reads ``pack_anchor_texts`` (#91).
+        """
+        ...
+
+    def pack_anchor_texts(self, pack_ids: list[str]) -> dict[str, tuple[str, str]]:
+        """``{pack_id: (title, description)}`` from the ``dataset:<pack_id>``
+        anchor nodes of ``pack_ids``.
+
+        An anchor that is not a row of the pack is not read. A pack without an
+        anchor is absent. A missing text is ``""``. The lookup uses the
+        ``node_id`` key, so each auto-pack query can call it. The legacy schema
+        has no such key, and the lookup can scan the table there.
         """
         ...
 
@@ -426,7 +436,8 @@ class GraphStoreExtended(Protocol):
         must all be in ``pack_ids``, and all three are constrained before
         ``LIMIT``. ``find_by_relations`` never returns edge properties, so a
         caller cannot reproduce the edge half of that rule by post-filtering
-        its results. Empty ``pack_ids`` or ``relations`` -> ``[]``.
+        its results. Empty ``pack_ids`` or ``relations`` -> ``[]``. The order is
+        that of ``find_by_relations``.
         """
         ...
 
@@ -444,6 +455,12 @@ class GraphStoreExtended(Protocol):
         lever_simulate's ``["raises", "lowers", "stabilizes", "optimizes"]``).
         Returns ``[]`` immediately when ``relations`` is empty. Result shape:
             {"properties": dict, "labels": [str], "relation_type": str}
+
+        Order (#995): outgoing edges first, then relation, then the id of the
+        other node, all by code point. So ``limit`` cuts the same rows on every
+        backend, also after an update. A row whose stored properties do not
+        decode is skipped and does not use up the limit: ``limit`` readable rows
+        come back when that many exist.
         """
         ...
 
@@ -648,6 +665,10 @@ class GraphStoreExtended(Protocol):
         contract as ``export_nodes`` (issue #120).
 
         ``labels`` is a single-element ``[node_type]``.
+
+        Order (#995): ``node_id`` by code point, on every backend. The scope
+        itself can differ between backends for a ``pack_id`` that is not a
+        JSON string (see ``_scoped_node_where``).
         """
         ...
 
@@ -683,6 +704,8 @@ class GraphStoreExtended(Protocol):
         ``[]``, matching ``export_edges``' contract. Edges with a revision
         node at either end are left out unless ``include_revisions=True``
         (#841, #844).
+
+        Order (#995): source id, relation, target id, each by code point.
         """
         ...
 

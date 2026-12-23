@@ -264,7 +264,8 @@ def _reopen(tmp_path, pack_name: str, snapshot: dict, axis: str) -> None:
 class _FakeSqlVec:
     """`sql` 모양의 벡터 저장소 대역. 메모리 SQLite 표에 `{node_id: pack_id}` 행을 담는다.
 
-    `_conn` 이 이 객체 자신이다. 벡터 표의 조회와 삭제를 차례로 기록하고,
+    `_conn` 이 이 객체 자신이다. 벡터 표의 조회와 삭제를 차례로 기록하고(표 배치를 확인하는
+    스키마 조회는 세지 않는다, #989),
     `fail_selects` 에 든 순번(1부터)의 조회와 `fail_deletes` 인 동안의 삭제를 실패시킨다."""
 
     available = True
@@ -285,7 +286,7 @@ class _FakeSqlVec:
             self.deletes.append(params)
             if self.fail_deletes:
                 raise sqlite3.OperationalError("injected delete failure")
-        else:
+        elif "sqlite_master" not in sql:
             self.selects.append(params)
             if len(self.selects) in self.fail_selects:
                 raise sqlite3.OperationalError("injected select failure")
@@ -689,15 +690,16 @@ class TestDefaultResumeRequiresExplicitConfirmation:
         """[codex PR 리뷰 P2, 2026-09-07] 저널이 있고 `resume=False` 면
         `DeletePackJournalPending` 을 항상 던지는 것이 문서화된 계약이다.
         안내 문구를 짓는 `_delete_pack_pending_message` 가
-        `pack_live_counts()` 를 무방비로 부르면, 벡터스토어 접근 자체가
-        실패할 때(연결 끊김 등 `available` 읽기 실패) 그 예외가 대신 새
-        나가 호출자가 문서화된 예외 대신 raw 벡터스토어 예외를 받는다 —
-        `resume=True` 안내를 영영 못 받는다.
+        `pack_live_counts()` 를 무방비로 부르면, 그래프나 문서 카운트가
+        실패할 때 그 예외가 대신 새 나가 호출자가 문서화된 예외를 받지 못한다.
+        `resume=True` 안내를 영영 못 받는다. 벡터 단계의 실패는
+        `pack_live_counts()` 가 스스로 `None` 으로 접으므로(#653, #749) 다른
+        축의 수와 함께 미확인으로 나온다.
 
         역변이: `_delete_pack_pending_message` 의 `pack_live_counts()`
         호출을 감싼 `try/except` 를 지우면(무방비 호출로 되돌리면) 이
         테스트가 `DeletePackJournalPending` 대신 `RuntimeError` 가 새 나가는
-        것을 잡는다.
+        것을 잡는다(#747).
         """
         graph, docs = live
         node_ids = ["r1", "r2"]
@@ -719,10 +721,15 @@ class TestDefaultResumeRequiresExplicitConfirmation:
         with pytest.raises(delete_journal.DeletePackJournalPending) as exc_info:
             _delete("vecpendingfail-pack", graph, docs, vec, sql=_registry(tmp_path))
 
-        assert "미확인" in str(exc_info.value), (
-            "available 읽기 실패로 벡터 카운트를 못 냈는데 안내 문구에 "
-            f"'미확인' 표시가 없다: {exc_info.value!r}"
-        )
+        counts = pack_load.pack_live_counts("vecpendingfail-pack", graph, docs, vec)
+        assert counts["vectors"] is None and counts["nodes"] == 1, counts
+        message = str(exc_info.value)
+        assert "vectors=미확인" in message and "nodes=1" in message, message
+
+        with mock.patch.object(pack_load, "build_count_sql", side_effect=RuntimeError("시뮬레이션된 카운트 실패")):
+            with pytest.raises(delete_journal.DeletePackJournalPending) as exc_info:
+                _delete("vecpendingfail-pack", graph, docs, vec, sql=_registry(tmp_path))
+        assert "미확인" in str(exc_info.value), exc_info.value
 
     def test_resume_flag_with_vanished_registry_row_still_refuses_and_writes_nothing(
         self, live, tmp_path

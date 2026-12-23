@@ -27,10 +27,29 @@ from opencrab.stores.sql_store import SQLStore
 
 logger = logging.getLogger(__name__)
 
+# How many rows each response list shows. The engine reads one row more, so it can
+# tell that rows are left out without counting them (#994, #995).
+AFFECTED_NODE_CAP = 20
+NEIGHBOUR_CAP = 50
+OUTCOME_CAP = 20
+CONCEPT_CAP = 10
+
+_GRAPH_UNAVAILABLE = "graph store is unavailable"
+
+
+def _graph_read_failed(what: str, exc: Exception) -> str:
+    """The ``graph_error`` text of a failed read. The caller gets the type name only.
+    The cause goes to the log (docs/observability-rules.md)."""
+    logger.warning("%s failed: %s", what, exc)
+    return f"graph read failed ({type(exc).__name__})"
+
 
 @dataclass
 class ImpactResult:
-    """Structured result of an impact analysis."""
+    """Structured result of an impact analysis.
+
+    ``to_dict`` leaves the last three fields out when they say nothing, so a
+    complete result has the same keys as before (#994)."""
 
     node_id: str
     change_type: str
@@ -40,9 +59,12 @@ class ImpactResult:
     affected_nodes: list[dict[str, Any]] = field(default_factory=list)
     affected_spaces: list[str] = field(default_factory=list)
     summary: str = ""
+    affected_nodes_truncated: bool = False
+    affected_spaces_truncated: bool = False
+    graph_error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        body = {
             "node_id": self.node_id,
             "change_type": self.change_type,
             "space": self.space,
@@ -52,6 +74,10 @@ class ImpactResult:
             "affected_spaces": self.affected_spaces,
             "summary": self.summary,
         }
+        for name in ("affected_nodes_truncated", "affected_spaces_truncated", "graph_error"):
+            if getattr(self, name):
+                body[name] = getattr(self, name)
+        return body
 
 
 # Map: space → set of impact category IDs always triggered
@@ -132,6 +158,12 @@ class ImpactEngine:
         Returns
         -------
         ImpactResult
+            ``affected_nodes`` holds at most ``AFFECTED_NODE_CAP`` neighbours.
+            ``affected_spaces`` and the triggered categories come from the first
+            ``NEIGHBOUR_CAP`` neighbours, so a space can come from a neighbour that is
+            not listed. The ``*_truncated`` fields tell when more exist in the scope.
+            ``graph_error`` tells that a read failed, so an empty list does not mean
+            that there are no neighbours. An unreadable node sets none of them.
         """
         result = ImpactResult(
             node_id=node_id,
@@ -154,7 +186,9 @@ class ImpactEngine:
                         or space_for_node_type(result.node_type or "")
                     )
             except Exception as exc:
-                logger.debug("Impact engine: node lookup error: %s", exc)
+                result.graph_error = _graph_read_failed("Impact engine: node lookup", exc)
+        else:
+            result.graph_error = _GRAPH_UNAVAILABLE
 
         # --- Triggered impact categories ---
         triggered_ids: set[str] = set()
@@ -181,11 +215,14 @@ class ImpactEngine:
                     node_id=node_id,
                     direction="both",
                     depth=depth,
-                    limit=50,
+                    limit=NEIGHBOUR_CAP + 1,
                     pack_ids=pack_ids,
                     include_unpackaged=False,
                 )
-                result.affected_nodes = neighbours[:20]  # cap output size
+                result.affected_nodes_truncated = len(neighbours) > AFFECTED_NODE_CAP
+                result.affected_spaces_truncated = len(neighbours) > NEIGHBOUR_CAP
+                neighbours = neighbours[:NEIGHBOUR_CAP]
+                result.affected_nodes = neighbours[:AFFECTED_NODE_CAP]
 
                 # Collect affected spaces
                 affected_spaces: set[str] = set()
@@ -215,14 +252,15 @@ class ImpactEngine:
                             if i7:
                                 result.triggered.append(i7)
             except Exception as exc:
-                logger.debug("Impact engine: neighbor traversal error: %s", exc)
+                result.graph_error = _graph_read_failed("Impact engine: neighbor traversal", exc)
 
         # --- Build summary ---
         cat_names = [t["name"] for t in result.triggered]
+        no_spaces = "unknown (graph read failed)" if result.graph_error else "none detected"
         result.summary = (
             f"Change '{change_type}' on node '{node_id}' "
             f"(space={result.space or 'unknown'}) triggers: {', '.join(cat_names)}. "
-            f"Affected spaces: {', '.join(result.affected_spaces) or 'none detected'}."
+            f"Affected spaces: {', '.join(result.affected_spaces) or no_spaces}."
         )
 
         # --- Persist to SQL ---
@@ -266,6 +304,12 @@ class ImpactEngine:
             has no way to see that an edge belongs to a pack it may not
             read. Moving the whole rule into the store also removed the
             limit-then-filter recall loss the post-filter had.
+
+        The result lists at most ``OUTCOME_CAP`` outcome relations and ``CONCEPT_CAP``
+        concepts, in the order of relation and node id (#995).
+        ``predicted_outcome_changes_truncated`` and ``affected_concepts_truncated`` are
+        present and true when more exist in the scope. ``graph_error`` is present when
+        the graph could not be read (#994).
         """
         valid_directions = {"raises", "lowers", "stabilizes", "optimizes"}
         if direction not in valid_directions:
@@ -276,8 +320,11 @@ class ImpactEngine:
 
         outcomes: list[dict[str, Any]] = []
         concepts: list[dict[str, Any]] = []
+        notes: dict[str, Any] = {}
 
-        if self._graph.available:
+        if not self._graph.available:
+            notes["graph_error"] = _GRAPH_UNAVAILABLE
+        else:
             try:
                 # #147: gate on the anchor first. An unreadable lever must
                 # look exactly like an absent one, and an absent one reaches
@@ -288,9 +335,12 @@ class ImpactEngine:
 
                 # Outcome 탐색: lever → (raises|lowers|stabilizes|optimizes) → outcome
                 _lever_relations = ["raises", "lowers", "stabilizes", "optimizes"]
-                for r in self._graph.find_by_relations_scoped(
-                    lever_id, _lever_relations, pack_ids, "out", 20
-                ):
+                rows = self._graph.find_by_relations_scoped(
+                    lever_id, _lever_relations, pack_ids, "out", OUTCOME_CAP + 1
+                )
+                if len(rows) > OUTCOME_CAP:
+                    notes["predicted_outcome_changes_truncated"] = True
+                for r in rows[:OUTCOME_CAP]:
                     props = r.get("properties") or {}
                     rel = r.get("relation_type", "")
                     outcomes.append({
@@ -301,9 +351,12 @@ class ImpactEngine:
                     })
 
                 # Concept 탐색: lever → affects → concept
-                for r in self._graph.find_by_relations_scoped(
-                    lever_id, ["affects"], pack_ids, "out", 10
-                ):
+                rows = self._graph.find_by_relations_scoped(
+                    lever_id, ["affects"], pack_ids, "out", CONCEPT_CAP + 1
+                )
+                if len(rows) > CONCEPT_CAP:
+                    notes["affected_concepts_truncated"] = True
+                for r in rows[:CONCEPT_CAP]:
                     props = r.get("properties") or {}
                     concepts.append({
                         "node_id": props.get("id", "?"),
@@ -314,7 +367,7 @@ class ImpactEngine:
                 # readable relations. Same state as an unknown lever_id.
                 pass
             except Exception as exc:
-                logger.debug("Lever simulation graph query error: %s", exc)
+                notes["graph_error"] = _graph_read_failed("Lever simulation: graph query", exc)
 
         sim_result: dict[str, Any] = {
             "lever_id": lever_id,
@@ -328,6 +381,7 @@ class ImpactEngine:
                 f"Lever '{lever_id}' moved in direction '{direction}' "
                 f"with magnitude {magnitude:.2f}."
             ),
+            **notes,
         }
 
         # Persist

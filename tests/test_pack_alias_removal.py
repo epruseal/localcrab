@@ -79,7 +79,7 @@ class _CapturingVec:
 class _NoVec:
     available = False
 
-    def delete(self, ids):                            # noqa: ARG002
+    def delete(self, ids, pack_id=None):                            # noqa: ARG002
         return None
 
 

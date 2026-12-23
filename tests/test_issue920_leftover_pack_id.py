@@ -218,7 +218,8 @@ def test_an_occupied_id_reads_no_content(env, monkeypatch):
         assert ensure(env, pack_id, env.bob) == not_found(pack_id)
         assert asked == []
         assigned = call(env, "pack_create", env.bob, title="t", pack_id=pack_id)["pack_id"]
-        assert asked == [assigned] and assigned != pack_id
+        # The plan reads it before the lock and the reservation reads it again (#331).
+        assert asked == [assigned] * 2 and assigned != pack_id
         asked.clear()
 
 

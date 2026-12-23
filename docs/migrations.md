@@ -459,7 +459,7 @@ python -m pip install -e <체크아웃 경로> --no-deps
 
 ## 13. 엣지 팩 색인과 옛 코드로 되돌리기
 
-그래프 저장소의 색인 `idx_edges_pack`은 팩 하나의 엣지 조회가 표 전체를 훑지 않게 한다(#822). 이관 명령은 없다. 색인이 없는 SQLite 저장소에 처음으로 그래프를 쓰는 호출이 그 쓰기 트랜잭션 안에서 한 번 만든다. 그 호출은 엣지 수에 비례하는 시간만큼 늦어지고, 그동안 다른 쓰기는 기다린다. 저장소를 열거나 읽기만 하는 명령은 만들지 않는다. 색인이 없어도 조회 결과와 쓰기는 같다. PostgreSQL 저장소는 이 색인을 받아들이지만 만들지 않는다. PostgreSQL에서는 이 색인이 있으면 엣지 속성을 갱신할 때 정렬 없는 읽기(`export_edges`, `find_by_relations`)의 순서가 바뀐다. 이웃 조회(`find_neighbors`)는 스스로 순서를 정하므로 바뀌지 않는다(#937).
+그래프 저장소의 색인 `idx_edges_pack`은 팩 하나의 엣지 조회가 표 전체를 훑지 않게 한다(#822). 이관 명령은 없다. 색인이 없는 SQLite 저장소에 처음으로 그래프를 쓰는 호출이 그 쓰기 트랜잭션 안에서 한 번 만든다. 그 호출은 엣지 수에 비례하는 시간만큼 늦어지고, 그동안 다른 쓰기는 기다린다. 저장소를 열거나 읽기만 하는 명령은 만들지 않는다. 색인이 없어도 조회 결과와 쓰기는 같다. PostgreSQL 저장소는 이 색인을 받아들이지만 만들지 않는다. PostgreSQL에서는 이 색인이 있으면 엣지 속성을 갱신할 때 정렬 없는 읽기(`export_edges`)의 순서가 바뀐다. 이웃 조회(`find_neighbors`)는 스스로 순서를 정하므로 바뀌지 않는다(#937).
 
 - 만들지 못하면 `edge pack index not built` 경고를 남긴다. 손상 JSON 엣지 행이 있거나 SQLite의 임시 폴더(`SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/tmp`)에 쓸 수 없는 경우다. 원래 쓰기는 이어지고, 같은 저장소 객체는 다시 시도하지 않는다. 입출력 오류처럼 SQLite가 트랜잭션 전체를 되돌리는 실패에서는 그 쓰기도 실패로 보고된다. 다음 쓰기는 색인 없이 이어진다.
 - 손상 JSON 엣지 행이 있으면 색인은 그 행을 고칠 때까지 생기지 않는다. 그래프 저장소 객체마다 첫 그래프 쓰기에서 한 번 시도하고, 시도마다 엣지 표를 최대 한 번 읽으며 경고를 하나 남긴다. 그동안 쓰기 잠금을 쥔다. 조회, 쓰기, 삭제와 이동은 색인이 없던 때와 같다. 아래 문장으로 그런 행을 찾는다. SQLite 3.42 이상에서는 색인을 막지 않는 JSON5 행도 함께 나온다. SQL로 고치거나 지운 뒤 저장소를 여는 프로세스를 다시 시작하면 다음 쓰기가 색인을 만든다.
@@ -530,6 +530,7 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 | 파이썬 인자 | `OntologyBuilder(neo4j=, mongo=)`, `HybridQuery(chroma=, neo4j=)`, `ImpactEngine(neo4j=)`, `ReBACEngine(neo4j=)` | `graph=`, `docs=`, `vector=`. 위치 인자의 순서는 같다 |
 
 - 사전 조건: 데이터 백업이 있다. `STORAGE_MODE`가 `docker`나 `kuzu`이면 8절을, 벡터가 Chroma이면 6절을 먼저 끝낸다.
+- PostgreSQL에 팩을 쓰는 배포: 이 버전부터 한 데이터베이스에 쓰는 `LOCAL_DATA_DIR`은 하나다(#947). 처음 쓴 디렉터리가 주인이 되고 다른 디렉터리의 쓰기는 거부된다. 그 디렉터리의 `data-dir-id` 파일을 보존한다. 컨테이너에서는 `LOCAL_DATA_DIR`을 볼륨에 둔다. 옮기는 방법은 [팩 계약 문서 8절](./pack-contract-layer.md#8-한-postgresql의-팩에-쓰는-데이터-디렉터리는-하나다-947)에 있다.
 - 정지 범위: 코드를 바꾸는 동안 서비스를 멈춘다.
 - 명령: 코드를 옮긴 뒤 의존성까지 다시 설치한다. 의존 목록이 바뀌었으므로 `--no-deps`를 쓰지 않는다. PostgreSQL을 쓰면 `".[pg]"`를 설치한다.
 
@@ -562,6 +563,12 @@ opencrab status
 | 소유자를 읽을 수 없는 id의 쓰기 | 422. `detail`은 문자열이다 | 503. `detail`은 `error`와 `stores`가 있는 객체다 |
 
 첫째 거부를 200으로 받던 호출자는 그 쓰기가 저장되지 않았으므로 다시 보낸다. 둘째 거부의 `detail`을 문자열로 읽던 호출자는 `detail.error`를 읽는다.
+
+### MCP 호출자가 확인할 것
+
+- `pack_ingest`와 `pack_create`의 `text_ingested`는 이제 저장소가 본문을 확인했을 때만 true다(#1011). 1.4.0은 저장을 시도하기만 해도 true였다. 새로 false가 되는 결과는 모두 전에도 `status: "partial"`이었다. 뜻은 [MCP 문서](./mcp-protocol-compat.md#pack_ingest의-text_ingested와-refused)에 있다.
+- `pack_ingest`의 partial 결과에 `refused`가 더 있을 수 있다. `retryable`과 `reject_codes`는 그대로다.
+- `ontology_add_edge`와 `pack_ingest`의 엣지 식별 충돌은 예외 형 이름 대신 `edge identity conflict: (<출발 id>, <관계>, <도착 id>)`를 담아 알린다(#993). 형 이름으로 충돌을 가리던 코드는 이 문구를 본다.
 
 ## 15. 원문 변경 기록과 옛 코드로 되돌리기
 

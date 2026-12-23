@@ -548,4 +548,5 @@ class TestOntologyListEdgesWideShapeContract:
         # scope (a concrete list) positionally, not pack_id= by keyword —
         # the backend owns the a/b/r x pack_id filter
         # widening, not this dispatch function.
-        graph.export_edges_scoped.assert_called_once_with(["pack-a"], limit=200)
+        # #995: one more than the default limit, to tell whether more edges exist.
+        graph.export_edges_scoped.assert_called_once_with(["pack-a"], limit=201)

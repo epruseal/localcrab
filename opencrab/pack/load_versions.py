@@ -10,6 +10,8 @@
   ``expected``가 없는 ``record`` 항목만 채운다. 미등록은 ``"absent"``, 현재 상태는 digest와 무관하게 처음
   읽은 ``{epoch, recorded_from_seq}``다. 철회 상태와 ``retract`` 항목은 채우지 않는다. 철회의 복구는
   철회 순번을 적은 명시적 항목으로만 한다(W-05).
+- 한 호출의 모든 줄은 호출이 시작할 때의 팩 세대에만 쓴다. 그 뒤에 팩이 지워지고 다시 만들어지면 다음
+  줄에서 ``pack_write_rejected``로 멈춘다(#1001).
 - 첫 거부에서 멈춘다. 앞 줄의 확정은 그대로 남는다. 응답의 ``version_ids``는 쓴 판본과 ``unchanged`` 판본의
   id 전부다. 외부 적재 오케스트레이터가 이 목록을 ``incremental_finalize(version_input=...)``에 넘긴다.
 
@@ -31,7 +33,10 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
+from opencrab.locking import write_lock
 from opencrab.pack.live_data import require_live_data
+from opencrab.pack.prepared_write import WritePlan, prepared_write
+from opencrab.versions.entry import plan_versions
 from opencrab.versions.errors import VersionWriteError
 
 logger = logging.getLogger(__name__)
@@ -171,6 +176,8 @@ def load_versions(
     started = monotonic()
     mode = "dry_run" if dry_run else "apply"
     try:
+        # 입력을 읽는 동안 다시 만들어진 팩에도 쓰지 않도록 먼저 읽는다.
+        incarnation = entry.start_incarnation(pack_name, graph=graph, docs=docs, vec=vec, sql=sql)
         lines = _read_lines(path)
         build = _common_build(lines)
     except FileNotFoundError:
@@ -187,12 +194,27 @@ def load_versions(
         raise
     _event(logging.INFO, "versions load start run=%s mode=%s lines=%d fill_expected=%s",
                 run_id, mode, len(lines), bool(fill_expected))
-    stores = {"graph": graph, "docs": docs, "vec": vec, "sql": sql, "hybrid": hybrid}
+    stores = {"graph": graph, "docs": docs, "vec": vec, "sql": sql, "hybrid": hybrid,
+              "expected_incarnation": incarnation}
+
+    def write_line(raw: dict[str, Any]) -> dict[str, Any]:
+        batch = _batch(pack_name, raw)
+
+        def plan() -> WritePlan | None:
+            if incarnation == "":
+                return None  # 시작할 때 쓸 수 있는 팩이 없었다. ``record``가 모든 줄을 거부한다.
+            # 이 줄을 임베딩하는 동안의 변경은 잠금을 얻은 직후에, 시작한 뒤의 변경은 ``record``가 견준다. 잠금
+            # 직후의 비교가 없으면, 그동안 남의 팩이 됐을 때 인가가 먼저 "팩 없음"으로 거부한다.
+            return plan_versions(batch, graph=graph, docs=docs, vector=vec, sql=sql, principal=principal)
+
+        with prepared_write("versions load", plan, write_lock):
+            return entry.record(batch, principal=principal, channel="loader", loader_build=build, **stores)
+
     report: dict[str, Any] = {
         "run_id": run_id, "mode": mode, "pack_id": pack_name, "build": build.public(), "lines": len(lines),
         "fill_expected": bool(fill_expected), "filled": 0, "batches": [], "version_ids": [], "stopped": None,
     }
-    number = 0
+    number = lines[0][0]
     try:
         for number, raw in lines:
             if fill_expected or dry_run:
@@ -212,8 +234,7 @@ def load_versions(
                         run_id, mode, len(lines), _elapsed_ms(started))
             return report
         for number, raw in lines:
-            result = entry.record(_batch(pack_name, raw), principal=principal, channel="loader",
-                                  loader_build=build, **stores)
+            result = write_line(raw)
             report["batches"].append({"line": number, **result})
             report["version_ids"].extend(row["version_id"] for row in result["items"])
             counts = _count(result)

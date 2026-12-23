@@ -35,7 +35,7 @@ pip install -e ".[dev]"
 
 ```bash
 opencrab init
-# 현재 디렉토리에 .env 생성(LOCAL_DATA_DIR 등 기본 설정 포함) + 데이터 폴더(local 모드에서 없으면), 로컬 사용자와 첫 토큰 1회 생성
+# 현재 디렉토리에 .env 생성(LOCAL_DATA_DIR 등 기본 설정 포함) + 데이터 폴더(sqlite 모드에서 없으면), 로컬 사용자와 첫 토큰 1회 생성
 ```
 
 설정은 실제 환경변수, 현재 디렉터리의 `.env`, 표준 환경 파일(`~/.openclaw/localcrab-kure.env`, `LOCALCRAB_ENV_FILE`로 바꿀 수 있음) 순으로 읽는다. 앞의 것이 뒤의 것을 덮는다. `LOCAL_DATA_DIR`의 기본값은 `~/.local/share/localcrab`이다. `SINGLE_SQLITE_FILE`을 쓰는 단일 root에서는 `opencrab init`이 거부된다(사용자와 토큰은 병합 입력에서 온다).
@@ -56,7 +56,7 @@ opencrab serve
 | 벡터 | `SqliteVecStore` | `vectors.db` |
 | SQL | SQLStore (SQLite) | `opencrab.db` |
 
-**단일 파일 배치(선택, 기본 꺼짐):** `SINGLE_SQLITE_FILE`에 root 안 `single.db`의 절대 경로를 주면 graph, doc, vector, sql 저장소가 한 SQLite 파일을 나눠 쓴다. root에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`이 있고 `STORAGE_MODE=sqlite`, sqlite-vec 벡터 백엔드, `LOCAL_DATA_DIR`=root가 전제다. 다섯 파일 디렉터리를 root로 바꾸는 절차와 도구는 [마이그레이션](#마이그레이션)을 본다. 지원 스키마의 단일 모드는 팩 증분 노드, 청크와 마감 삭제를 처리한다. 운영자 `delete_pack`은 콘텐츠와 등록부 및 팩 세대를 한 트랜잭션으로 삭제하며 외부 저널을 만들지 않는다. 새 사용자 삭제 도구는 추가하지 않는다. 로더는 진입과 실제 쓰기 단위에서 필요한 구성을 확인한다. 노드 빌더는 임베딩 뒤 실제 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 직접 청크는 미사용 노드 등록부와 BM25를 요구하지 않는다. 행별 소유 충돌은 해당 행을 보존하고 전체 요청 키와 고정 사유 코드로 경고한다. 설계와 지원하지 않는 기능은 [docs/issue-671-single-db-conversion.md](./docs/issue-671-single-db-conversion.md)에 있다.
+**단일 파일 배치(선택, 기본 꺼짐):** `SINGLE_SQLITE_FILE`에 root 안 `single.db`의 절대 경로를 주면 graph, doc, vector, sql 저장소가 한 SQLite 파일을 나눠 쓴다. root에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`이 있고 `STORAGE_MODE=sqlite`, sqlite-vec 벡터 백엔드, `LOCAL_DATA_DIR`=root가 전제다. 다섯 파일 디렉터리를 root로 바꾸는 절차와 도구는 [마이그레이션](#마이그레이션)을 본다. 지원 스키마의 단일 모드는 팩 증분 노드, 청크와 마감 삭제를 처리한다. 운영자 `delete_pack`은 콘텐츠와 등록부 및 팩 세대를 한 트랜잭션으로 삭제하며 외부 저널을 만들지 않는다. 명령은 `opencrab packs delete`이고 MCP와 REST 삭제 도구는 없다. 로더는 진입과 실제 쓰기 단위에서 필요한 구성을 확인한다. 노드 빌더는 임베딩 뒤 실제 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 직접 청크는 미사용 노드 등록부와 BM25를 요구하지 않는다. 행별 소유 충돌은 해당 행을 보존하고 전체 요청 키와 고정 사유 코드로 경고한다. 설계와 지원하지 않는 기능은 [docs/issue-671-single-db-conversion.md](./docs/issue-671-single-db-conversion.md)에 있다.
 
 > 벡터 백엔드는 정하지 않으면 `STORAGE_MODE`를 따릅니다. 상세: [벡터 스토어 백엔드 섹션](#벡터-스토어-백엔드-vector_backend), [벡터 백엔드 매트릭스](./docs/vector-backends.md).
 
@@ -168,13 +168,13 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 
 | 명령어 | 설명 |
 |--------|------|
-| `opencrab init` | `.env` 생성(`--force`로 덮어쓰기) + 데이터 폴더(local 모드에서 없으면), 로컬 사용자와 첫 토큰 생성. 단일 root에서는 거부 |
+| `opencrab init` | `.env` 생성(`--force`로 덮어쓰기) + 데이터 폴더(sqlite 모드에서 없으면), 로컬 사용자와 첫 토큰 생성. 단일 root에서는 거부 |
 | `opencrab --version` | 설치 메타데이터의 패키지 버전 출력(editable 설치는 재설치 전까지 옛 값, [마이그레이션 10절](./docs/migrations.md#10-배포-절차와-editable-설치)) |
 | `opencrab serve` | MCP 서버 시작 (stdio 기본; `--transport http` 로 Streamable HTTP). 인증은 사용자별 토큰 필수 |
 | `opencrab user add\|list\|disable\|enable` | 사용자 관리 (`add --local`은 stdio/CLI 로컬 주체로 묶음) |
 | `opencrab token issue\|list\|revoke` | 사용자별 토큰 관리 (`issue --name`으로 라벨, 평문은 발급 시 1회만 출력) |
 | `opencrab status` | 모든 스토어 연결 상태 확인 |
-| `opencrab ingest <path>` | 파일을 벡터와 문서 스토어에 인제스트 (`--recursive`, `--extension`(기본 `.txt,.md,.py`), `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3 |
+| `opencrab ingest <path>` | 파일을 벡터와 문서 스토어에 인제스트 (`--recursive`, `--extension`(기본 `.txt,.md,.py`), `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3. `--pack-id`나 경로로 정한 팩이 도중에 지워지고 다시 만들어지면 남은 파일은 실패다(단일 SQLite, `extract`도 같다) |
 | `opencrab extract <path>` | LLM으로 노드와 엣지를 추출해 그래프에 적재 (`--recursive`, `--extension`(기본 `.md,.txt,.py`), `--model`, `--dry-run`, `--api-key`, `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3 |
 | `opencrab query "<질문>"` | 하이브리드 검색 (`--spaces`, `--limit`, `--offset`, `--pack-id`, `--pack-family`(같은 계열 팩 묶음, #585), `--auto-pack`, `--show-pack`/`--hide-pack`, `--include-unpackaged`(무시됨, #147), `--json-output`, `--json-envelope`, 시점 좌표 `--valid-at`, `--known-at`과 다음 창 재현 `--known-seq`, `--epoch`, `--valid-window`(#810, #868)) |
 | `opencrab manifest` | MetaOntology 전체 문법 출력 (`--json-output`) |
@@ -182,10 +182,12 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab image-context <path>` | 이미지 CLIP 스타일 증거 컨텍스트 빌드 (`--backend`, `--model-name`, `-o/--output`)[^media] |
 | `opencrab export-neo4j-pack` | 그래프 스냅샷을 OpenCrab Pack v1 JSONL로 내보내기 (`--output` 필수, `--pack-id`, `--node-limit`, `--edge-limit`) |
 | `opencrab assemble-pack-v1 <dir>` | 스테이징 디렉토리에서 Pack v1 ZIP 조립 (`--output`과 `--pack-id` 필수, `--title`) |
+| `opencrab claim-data-dir` | PostgreSQL에 팩을 쓰는 데이터 디렉터리를 지금 `LOCAL_DATA_DIR`로 바꾼다. 기본은 읽기 전용이고 `--apply`로 적용한다([절차](./docs/pack-contract-layer.md#8-한-postgresql의-팩에-쓰는-데이터-디렉터리는-하나다-947)) |
 | `opencrab packs list` | `<LOCAL_DATA_DIR>/packs/` 아래에서 찾은 팩 목록 |
 | `opencrab packs show <pack_id>` | 팩 매니페스트 상세 |
 | `opencrab packs audit PACK_ID\|--all` | 팩의 그래프, 노드 문서, 원문, 등록부, 벡터가 서로 맞는지 읽기 전용으로 진단한다(`--limit`, `--json-values`, `--file <세트>/single.db`, [검사 표](./docs/pack-contract-layer.md#팩-정합성-진단-237)) |
 | `opencrab packs repair-rows PACK_ID\|--all` | 진단이 찾은 어긋난 노드 행을 고친다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. 단일 SQLite 배치만 받는다 |
+| `opencrab packs delete PACK_ID` | 팩 하나를 모든 저장소와 등록부에서 지운다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. `--unregistered`는 등록 행 없이 남은 내용을 지운다. 단일 SQLite 배치만 받는다([절차](./docs/pack-contract-layer.md#팩-삭제-명령-178-179)) |
 | `opencrab packs backfill-pack-id` | 노드와 엣지에 `pack_id` 역보충 (기본 dry-run, `--dry-run/--no-dry-run`, `--apply`로 적용, `--assume-pack-id`) |
 | `opencrab packs move-nodes` | 단일 SQLite 모드에서 노드 id와 임베딩을 유지해 팩 소속을 이동한다. 기본 동작은 dry run이다. |
 | `opencrab packs reindex-bm25` | BM25 캐시 강제 재구성 |
@@ -259,13 +261,13 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | **조회** | `ontology_query` | 벡터+BM25+그래프 하이브리드 검색 (RRF 재랭킹, pack 필터, ReBAC 필터). 결과 문자열 길이 상한과 응답 예산은 [ARCHITECTURE.md 11절](docs/ARCHITECTURE.md#11-질의-응답-크기-처리-511) |
 | | `ontology_get_node` | node_id로 단일 노드 조회. 판본 개정본 id는 `version_ref`, 논리 대상 id는 `version_axis`를 더한다(#841) |
 | | `ontology_list_nodes` | 노드 목록 (space·pack_id 필터). 판본 개정본 노드(`vrev:`)는 행과 `total`에서 빠진다(#841) |
-| | `ontology_list_edges` | 엣지 목록 (pack_id 필터). 끝점 하나라도 개정본인 엣지는 빠진다(#841) |
+| | `ontology_list_edges` | 엣지 목록 (pack_id 필터). 끝점 하나라도 개정본인 엣지는 빠진다(#841). 상한에서 잘리면 `truncated`로 알린다 |
 | | `ontology_get_source_range` | 정확한 소스 위치(locator)의 UTF-8 바이트 구간 읽기 |
 | | `ontology_record_versions` | 판본과 사건을 묶음으로 기록하거나 철회한다. [입구와 적재기](docs/mcp-tool-catalog.md#ontology_record_versions와-판본-쓰기-입구-848-808-u2) |
 | | `ontology_versions` | 판본 읽기: 시점 조회(`as_of`), 전체 이력(`history`), 시계열(`timeline`). "그 기간에 유효함"만 판정하고 법적 적용 가능성은 판정하지 않는다. 판본 표가 있는 단일 SQLite 저장소와 판본 표와 등록부가 같은 PostgreSQL DB에서 읽는다 ([도구 카탈로그](docs/mcp-tool-catalog.md#ontology_versions-840-809-r1), #840) |
-| **분석** | `ontology_impact` | I1–I7 임팩트 분석 |
+| **분석** | `ontology_impact` | I1–I7 임팩트 분석. 영향받는 노드는 20개까지이고 더 있으면 알린다 |
 | | `ontology_lever_simulate` | 레버 조정 시 하위 outcome 변화 시뮬레이션 |
-| **콘텐츠 팩** | `content_pack_list` | 적재된 팩 목록 (노드 수·타이틀) |
+| **콘텐츠 팩** | `content_pack_list` | 적재된 팩 목록 (노드 수·타이틀). `query`를 주면 자동 팩 선택과 같은 팩 정보와 점수로 추리고 점수 순서로 보인다 |
 | | `pack_create` | 팩 신규 생성 + 노드·엣지·텍스트 인제스트. 내용 적재가 끝난 뒤에만 읽힌다. 도중에 끊기면 같은 요청으로 잇는다(PostgreSQL은 운영자가 지운 뒤 다시 만든다). 요청한 `pack_id`가 쓰이고 있거나 그 id의 내용이 어느 저장소에든 남아 있으면 임의 접미사를 붙인 id로 만든다. 저장소를 읽지 못해 이를 확인할 수 없으면 만들지 않는다 |
 | | `pack_ingest` | 기존 팩에 노드, 엣지, 텍스트 추가. `create_if_missing=true`이면 없는 팩을 요청한 `pack_id` 그대로 비공개로 만들고 같은 호출에서 적재. 자기 ready 팩이 이미 있으면 그 팩에 적재하고, 내용 없이 부르면 `no content provided`. 다른 소유자의 팩(삭제 대기 포함), 미완성 팩(같은 요청으로 끊긴 자기 팩은 이어서 끝낸다. PostgreSQL 제외), 등록되지 않은 내용이 남은 id, 잘못된 id, 유효한 내용 없이 없는 팩을 요청한 호출에는 팩을 만들지 않고 아무것도 쓰지 않으며 플래그 없는 호출과 같은 응답(not-found, 다른 소유자의 공개 ready 팩은 `PACK_NOT_WRITABLE`) |
 | | `pack_publish` | 팩 가시성 설정 (소유자 전용: private / public-read / public-fork) |
@@ -338,6 +340,22 @@ opencrab serve
 ```bash
 export OPENAI_API_BASE="http://embed-host-1:1234/v1,http://embed-host-2:1234/v1"
 ```
+
+**폴백 사용 확인**: 폴백이 임베딩한 질의 문장으로 찾은 결과에는 경고가 붙는다. 적재와 쓰기에는 그런 표시가 없으므로 얼마나 자주 폴백을 썼는지는 집계로 본다. HTTP로 실행한 서버(`opencrab serve --transport http`와 REST 앱)는 `GET /status`로 그 프로세스의 임베딩 호출 수를 보인다. 인증과 Origin 규칙은 `/mcp`와 같다.
+
+```bash
+curl -s -H "Authorization: Bearer <token>" http://<host>:<port>/status
+```
+
+| 값 | 뜻 |
+|---|---|
+| `primary_calls`, `primary_failures` | 원격이 처리한 호출과 실패한 호출. 건너뛴 원격은 세지 않는다 |
+| `fallback_calls`, `fallback_failures` | 로컬 폴백이 처리한 호출과 실패한 호출 |
+| `last_primary_at`, `last_primary_failure_at`, `last_fallback_at` | 마지막으로 처리하거나 실패한 시각(UTC). 없으면 `null` |
+| `fallback_since` | 원격이 마지막으로 처리한 뒤 폴백이 처음 처리한 시각. 원격이 다시 처리하면 `null`이다. 원격 장애가 시작한 시각이 아니다 |
+| `counting_since` | 세기 시작한 시각. 서버를 다시 시작하면 모든 수가 0이 된다 |
+
+값은 모두 `embedding` 아래에 있다. 호출 하나는 배치 하나를 엔드포인트에 맡긴 것이며 문장 수나 HTTP 요청 수가 아니다. 서버 프로세스마다 따로 세므로 각각 물어본다. `opencrab ingest`는 끝에 그 실행의 수를 한 줄로 낸다. stdio 서버, 다른 CLI 명령과 스크립트는 이 집계를 보이지 않는다.
 
 ## 벡터 스토어 백엔드 (`VECTOR_BACKEND`)
 
@@ -419,7 +437,7 @@ opencrab serve
 | 환경변수 | 기본값 | 설명 |
 |----------|--------|------|
 | `SINGLE_SQLITE_FILE` | _(비어 있음 = 다섯 파일 배치)_ | 단일 root 안 `single.db`의 절대 경로. 설정하면 `STORAGE_MODE=sqlite`, sqlite-vec, `LOCAL_DATA_DIR`=root가 전제다. [마이그레이션](#마이그레이션) |
-| `LOCAL_DATA_DIR` | `~/.local/share/localcrab` | SQLite 파일과 잠금 파일을 두는 데이터 디렉터리 |
+| `LOCAL_DATA_DIR` | `~/.local/share/localcrab` | 데이터 디렉터리. PostgreSQL 모드에서도 쓰기 잠금과 삭제 저널을 둔다. 한 PostgreSQL의 팩에 쓰는 프로세스는 모두 같은 디렉터리를 써야 하고, 다르면 쓰기를 거부한다(#947) |
 | `STORAGE_MODE` | `sqlite` | `sqlite` \| `pg`(PostgreSQL). 옛 이름 `local`도 받아 `sqlite`로 바꾸고 경고를 한 번 남긴다 |
 | `COMPOSE_STORAGE_MODE` | _(없음)_ | `docker compose`의 REST 앱이 쓰는 `STORAGE_MODE`. 새 배포는 `.env`에 `pg`를 적는다. 정하지 않으면 REST 앱이 시작을 거부한다 |
 | `POSTGRES_URL` | `postgresql://opencrab:opencrab@localhost:5432/opencrab` | PostgreSQL 접속 문자열(`STORAGE_MODE=pg`) |
@@ -432,7 +450,7 @@ opencrab serve
 | `MCP_SERVER_NAME` | `opencrab` | MCP `serverInfo`에 보이는 서버 이름 |
 | `MCP_SERVER_VERSION` | `2.0.0` | MCP `serverInfo`에 보이는 서버 버전 |
 | `MCP_PROTOCOL_VERSIONS` | _(비어 있음 = 내장 버전 전부)_ | `/mcp`(stdio 서버도 같다)가 받을 프로토콜 버전을 내장 집합의 부분집합으로 제한한다(쉼표 구분). 모르는 버전은 기동을 거부한다. [docs/mcp-protocol-compat.md](docs/mcp-protocol-compat.md) |
-| `MCP_ALLOWED_ORIGINS` | _(비어 있음 = loopback 출처만)_ | `/mcp` Origin 검사의 허용 목록(`http(s)://host[:port]`, 쉼표 구분). 형식이 틀리면 기동을 거부한다 |
+| `MCP_ALLOWED_ORIGINS` | _(비어 있음 = loopback 출처만)_ | `/mcp`와 `/status` Origin 검사의 허용 목록(`http(s)://host[:port]`, 쉼표 구분). 형식이 틀리면 기동을 거부한다 |
 | `OPENCRAB_CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | REST 앱(`apps/api`)의 CORS 허용 출처(쉼표 구분). 빈 값으로 두면 교차 출처 접근을 모두 막는다(wildcard로 열리지 않는다) |
 | `OPENCRAB_BOOTSTRAP_ON_EMPTY` | _(꺼짐)_ | `1`이면 stdio MCP 서버가 로컬 사용자가 없을 때 시작하면서 자동으로 만든다. `STORAGE_MODE=sqlite`와 명시한 `LOCAL_DATA_DIR`가 필요하다. 비어 있거나 `0`은 꺼짐이고 그 밖의 값은 기동을 거부한다. 단일 파일 배치에서는 사용자를 만들지 않는다 |
 | `OPENCRAB_TIER` | `free` | REST 앱의 등급(`free` \| `pro` \| `api`, 그 밖의 값은 `free`). `free`는 벡터와 소스 수에 상한을 둔다 |
@@ -450,7 +468,7 @@ opencrab serve
 | `OPENCRAB_BM25_DEBOUNCE` | `1.5` | BM25 백그라운드 재빌드 디바운스(초) — 연속 ingest를 1회 재빌드로 합침. 상세: [ARCHITECTURE.md](./docs/ARCHITECTURE.md) |
 | `OPENCRAB_BM25_MAX_NODE_CHARS` | `65536` | BM25가 노드마다 토큰화하는 평문(`_node_text`)의 앞 글자 수. 노드는 색인에서 빠지지 않고 뒷부분 단어만 BM25로 찾지 못한다(0 이하이면 자르지 않는다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
 | `OPENCRAB_BM25_CHAR_BUDGET` | `200_000_000` | BM25 창을 최신 노드부터 채울 때, 담은 노드의 `properties` 저장 길이 합이 이 값 이상이 되면 멈춘다(0 이하이면 끈다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
-| `OPENCRAB_AUTO_PACK_MIN_SCORE` | `10.0` | 자동 팩 선택(키워드 기반 결정적 스코어링)에서 top-1 후보를 채택하는 최소 점수. 미달 시 팩 필터 없이 조회 |
+| `OPENCRAB_AUTO_PACK_MIN_SCORE` | `10.0` | 자동 팩 선택(키워드 기반 결정적 스코어링)에서 top-1 후보를 채택하는 최소 점수. 점수는 팩의 id, 제목, 설명과 manifest의 `source.label`, `keywords`, `tags`, `category`에 있는 낱말로만 낸다. 미달이면 질의어가 본문에 있는 팩을 고르고, 그런 팩도 없으면 읽을 수 있는 모든 팩에서 조회한다. 다른 언어의 이름이나 줄임말로도 찾게 하려면 그 낱말을 팩의 설명과 manifest의 `keywords`, `tags`에 모두 적는다. 한 낱말로 받는 점수는 설명 3, `keywords` 5, `tags` 4라서 셋에 다 있어야 기본 최소 점수를 넘는다 |
 
 ---
 

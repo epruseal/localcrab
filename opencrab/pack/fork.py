@@ -84,6 +84,7 @@ from typing import Any
 from opencrab.auth import Principal
 from opencrab.common.pack_tags import canonicalize_pack_alias, strip_retired_keys
 from opencrab.grammar.validator import validate_edge, validate_node, validate_node_properties
+from opencrab.observability.error_origin import type_or_action
 from opencrab.pack.fork_remap import (
     REFERENCE_KEYS,
     build_mapping,
@@ -93,6 +94,7 @@ from opencrab.pack.fork_remap import (
     remap_vector_metadata,
     surviving_source_ids,
 )
+from opencrab.pack.lifecycle import anchor_properties
 from opencrab.pack.ownership import PACK_ID_BUDGET as _PACK_ID_BUDGET
 from opencrab.pack.ownership import PACK_ID_COLUMN_LIMIT as _PACK_ID_COLUMN_LIMIT
 from opencrab.pack.ownership import (
@@ -100,6 +102,7 @@ from opencrab.pack.ownership import (
     anchor_node_id,
     begin_pack_creation,
     delete_pack_row,
+    free_pack_id,
     get_pack,
     leftover_content,
     mark_pack_partial,
@@ -112,8 +115,10 @@ from opencrab.pack.write_gate import (
     node_identity_conflict,
     source_identity_conflict,
 )
+from opencrab.stores import _prepared_embeddings as embeddings
 from opencrab.stores._source_integrity import SourceCopyState, strict_utf8_digest
 from opencrab.stores._vector_base import validate_import_records
+from opencrab.stores.sqlite_vec_store import pack_rows_from
 from opencrab.versions import fork as vfork
 from opencrab.versions.errors import VersionWriteError
 
@@ -260,9 +265,7 @@ def count_pack_vectors(vec: Any, pack_id: str) -> int | None:
     """
     kind, handle, table = _vec_backend(vec)
     if kind == "sql":
-        row = handle.execute(
-            f"SELECT COUNT(*) FROM {table} WHERE pack_id = ?", (pack_id,)  # noqa: S608
-        ).fetchone()
+        row = handle.execute(f"SELECT COUNT(*) {pack_rows_from(handle, table)}", (pack_id,)).fetchone()  # noqa: S608
         return int(row[0]) if row else 0
     if kind == "sqlalchemy":
         import sqlalchemy
@@ -579,6 +582,95 @@ def fork_pack(
                                description=description, channel=channel, snapshot_type=_ReadSnapshot)
 
 
+def _forkable_source(sql: Any, principal: Any, src_pack_id: str) -> tuple[Any, dict[str, Any] | None]:
+    """The registry row of a pack that ``principal`` can fork, or the refusal response."""
+    src = get_pack(sql, src_pack_id)
+    if (
+        src is None
+        or src.get("status") != "ready"
+        or (src.get("owner_id") != principal.user_id and src.get("visibility") == "private")
+    ):
+        return None, {"error": "pack not found", "pack_id": src_pack_id}
+    is_owner = src.get("owner_id") == principal.user_id
+    if not is_owner and src.get("visibility") != "public-fork":
+        return None, {
+            "error": "pack is not fork-enabled",
+            "pack_id": src_pack_id,
+            "hint": "the owner has not published this pack with visibility=public-fork",
+        }
+    return src, None
+
+
+def _requested_slug(src_pack_id: str, new_pack_id: str | None) -> str:
+    """The pack id that the reservation tries first."""
+    if new_pack_id is not None:
+        # An explicitly-supplied empty string is a DECLARED override, not
+        # omission -- treating it as "not supplied" would silently fork to
+        # the auto-derived name the caller did not ask for (design §17:
+        # only `None` means "not supplied"; `is not None` is what actually
+        # enforces that, unlike a truthiness check, which conflates "" with
+        # omission).
+        if not new_pack_id:
+            raise _reject(
+                "new_pack_id was supplied as an empty string; omit the "
+                "argument entirely to derive a name from src_pack_id "
+                "instead"
+            )
+        requested_slug = new_pack_id
+        # #180: format (character-set) validation, not just length -- shared
+        # with pack_create via ownership.validate_pack_id_format so the two
+        # entry points reject the same slugs. `over_length_noun="budget"`
+        # preserves the exact "...character budget" wording T26/T50b pin
+        # (tests/test_pack_fork.py:2405,2489); the message text and the
+        # length check itself are otherwise unchanged from before this fix.
+        reason = validate_pack_id_format(
+            requested_slug, max_len=_PACK_ID_BUDGET, over_length_noun="budget"
+        )
+        if reason is not None:
+            raise _reject(reason)
+    else:
+        requested_slug = f"{src_pack_id}{_DEFAULT_SLUG_SUFFIX}"
+        if len(requested_slug) > _PACK_ID_BUDGET:
+            truncated_len = _PACK_ID_BUDGET - len(_DEFAULT_SLUG_SUFFIX)
+            requested_slug = f"{src_pack_id[:truncated_len]}{_DEFAULT_SLUG_SUFFIX}"
+    return requested_slug
+
+
+def plan_fork(
+    sql: Any, graph: Any, vector: Any, *, principal: Any, src_pack_id: str,
+    new_pack_id: str | None, title: str | None, description: str | None,
+) -> Any:
+    """The one embedding of a fork, its anchor, for ``prepared_write`` (#331).
+
+    A fork copies the other vectors. The plan reads only the registry. The content
+    checks of the fork run under the lock as before.
+    """
+    from opencrab.pack.prepared_write import WritePlan, anchor_texts
+
+    src, refusal = _forkable_source(sql, principal, src_pack_id)
+    if refusal is not None:
+        return None
+    try:
+        slug = _requested_slug(src_pack_id, new_pack_id)
+    except _RejectedError:
+        return None
+    dst = free_pack_id(sql, slug, None)
+    if dst is None:
+        return None
+    embeddings.expect("pack", dst)
+    return WritePlan(vector, anchor_texts(graph, principal, dst, anchor_properties(
+        dst, *_fork_labels(src, title, description), forked_from=src_pack_id,
+    )))
+
+
+def _fork_labels(src: dict[str, Any], title: str | None, description: str | None) -> tuple[str, str]:
+    """The title and the description on the anchor of a fork."""
+    return (
+        (title if title is not None else src.get("title")) or "",
+        (description if description is not None else src.get("description")) or "",
+    )
+
+
 def _fork_with_snapshot(sql, graph, docs, vector, hybrid, builder, *, principal, src_pack_id,
                         new_pack_id, title, description, channel, snapshot_type):
     # ---------------- §5-1 step 2: source pack authorization ----------------
@@ -586,20 +678,9 @@ def _fork_with_snapshot(sql, graph, docs, vector, hybrid, builder, *, principal,
     # return the SAME "pack not found" error. A public-read (not
     # public-fork) pack owned by someone else is already observable via
     # content_pack_list, so it gets its own, more specific message.
-    src = get_pack(sql, src_pack_id)
-    if (
-        src is None
-        or src.get("status") != "ready"
-        or (src.get("owner_id") != principal.user_id and src.get("visibility") == "private")
-    ):
-        return {"error": "pack not found", "pack_id": src_pack_id}
-    is_owner = src.get("owner_id") == principal.user_id
-    if not is_owner and src.get("visibility") != "public-fork":
-        return {
-            "error": "pack is not fork-enabled",
-            "pack_id": src_pack_id,
-            "hint": "the owner has not published this pack with visibility=public-fork",
-        }
+    src, refusal = _forkable_source(sql, principal, src_pack_id)
+    if refusal is not None:
+        return refusal
 
     if channel not in vfork.CHANNELS:
         raise ValueError(f"unsupported channel: {channel!r}")
@@ -901,10 +982,8 @@ def _fork_pack_inner(
             node_errors.append(f"node {node_id!r} missing space/type; skipped (Tier 1)")
             continue
         if node_id in seen_node_types and seen_node_types[node_id] != node_type:
-            # design §12-3: which of the two rows "wins" depends on
-            # export_nodes_scoped's row order, which is undeclared (no
-            # ORDER BY) -- there is no deterministic, lossless way to pick
-            # one, so this is a whole-fork rejection, not a Tier 1 drop of
+            # design §12-3: there is no lossless way to pick one of the two
+            # rows, so this is a whole-fork rejection, not a Tier 1 drop of
             # either row.
             raise _declared_limit_reject(
                 f"node {node_id!r} appears with more than one node_type "
@@ -1393,36 +1472,7 @@ def _fork_pack_inner(
     # collision suffix -- a pack whose only "fault" is a long name must
     # still be forkable via the default path without the caller having to
     # work around it by hand.
-    if new_pack_id is not None:
-        # An explicitly-supplied empty string is a DECLARED override, not
-        # omission -- treating it as "not supplied" would silently fork to
-        # the auto-derived name the caller did not ask for (design §17:
-        # only `None` means "not supplied"; `is not None` is what actually
-        # enforces that, unlike a truthiness check, which conflates "" with
-        # omission).
-        if not new_pack_id:
-            raise _reject(
-                "new_pack_id was supplied as an empty string; omit the "
-                "argument entirely to derive a name from src_pack_id "
-                "instead"
-            )
-        requested_slug = new_pack_id
-        # #180: format (character-set) validation, not just length -- shared
-        # with pack_create via ownership.validate_pack_id_format so the two
-        # entry points reject the same slugs. `over_length_noun="budget"`
-        # preserves the exact "...character budget" wording T26/T50b pin
-        # (tests/test_pack_fork.py:2405,2489); the message text and the
-        # length check itself are otherwise unchanged from before this fix.
-        reason = validate_pack_id_format(
-            requested_slug, max_len=_PACK_ID_BUDGET, over_length_noun="budget"
-        )
-        if reason is not None:
-            raise _reject(reason)
-    else:
-        requested_slug = f"{src_pack_id}{_DEFAULT_SLUG_SUFFIX}"
-        if len(requested_slug) > _PACK_ID_BUDGET:
-            truncated_len = _PACK_ID_BUDGET - len(_DEFAULT_SLUG_SUFFIX)
-            requested_slug = f"{src_pack_id[:truncated_len]}{_DEFAULT_SLUG_SUFFIX}"
+    requested_slug = _requested_slug(src_pack_id, new_pack_id)
 
     # ---------------- §5-1 step 8b: completeness floor per axis ----------------
     def _check_floor(name: str, total: int, dropped: int) -> None:
@@ -1501,7 +1551,9 @@ def _fork_pack_inner(
             "pack_fork: begin_pack_creation failed for requested_slug=%s: %s",
             requested_slug, exc, exc_info=True,
         )
-        raise _reject(f"pack registration failed ({type(exc).__name__})") from exc
+        raise _reject(f"pack registration failed ({type_or_action(exc)})") from exc
+
+    embeddings.decide("pack", dst)
 
     def _registry_kw() -> dict[str, Any]:
         return {} if incarnation is None else {"incarnation": incarnation}
@@ -1881,13 +1933,9 @@ def _fork_pack_inner(
         # step 13: anchor.
         anchor_receipt = builder.add_node(
             space="resource", node_type="Dataset", node_id=dst_anchor,
-            properties={
-                "pack_id": dst,
-                "title": fork_title or "",
-                "description": fork_description or "",
-                "created_by": "localcrab-mcp:pack_fork",
-                "forked_from": src_pack_id,
-            },
+            properties=anchor_properties(
+                dst, *_fork_labels(src, title, description), forked_from=src_pack_id,
+            ),
             pack_id=dst, pack_anchor=True, **incarnation_kw,
         )
         if not _fork_leg_ok(anchor_receipt, "anchor"):

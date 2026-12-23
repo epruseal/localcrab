@@ -39,7 +39,8 @@ NOT_CANDIDATE_RESPONSE_SHAPE = {"classification": "not_candidate", "axes": None}
 class _FakeVec:
     """Minimal vector-store double for ``_vec_backend``'s dispatch
     (``opencrab.pack.fork``): ``available=True`` plus a ``_conn`` whose
-    ``execute()`` answers the pack count. ``calls`` counts the queries."""
+    ``execute()`` answers the pack count. ``calls`` counts the queries and
+    ``counts`` the pack counts among them. The schema has no ``vec0`` table (#989)."""
 
     available = True
     _table = "vectors_kure"
@@ -49,9 +50,13 @@ class _FakeVec:
         self._count = count
         self._error = error
         self.calls = 0
+        self.counts = 0
 
-    def execute(self, _sql, _params):
+    def execute(self, sql, _params):
         self.calls += 1
+        if "sqlite_master" in sql:
+            return MagicMock(fetchone=lambda: None)
+        self.counts += 1
         if self._error is not None:
             raise self._error
         return self
@@ -193,6 +198,7 @@ class TestEndToEndResponseShape:
         result = _call(sql, ctx, ALICE, "alice-pack")
         assert result["classification"] == "not_candidate"
         assert result["axes"]["graph_nodes"] == {"state": "known", "count": 5}
+        assert result["axes"]["vectors"] == {"state": "known", "count": 1}
 
     def test_content_residue_shape(self, sql):
         ensure_test_user(sql, "alice")
@@ -240,5 +246,5 @@ class TestEndToEndResponseShape:
 
         assert result["axes"]["vectors"] == {"state": "unknown", "count": None}
         assert result["classification"] == "incomplete_observation"
-        assert ctx["vector"].calls == 1
+        assert ctx["vector"].counts == 1
 

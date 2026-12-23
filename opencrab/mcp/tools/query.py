@@ -288,6 +288,10 @@ def ontology_query(
         are checked before the selection, the search and the billing event.
         The call resolves them once; every leg uses the same values. An
         error returns ``{"error": name, "detail": ...}``.
+
+    #826: packs that leave the read scope while the query runs take their rows
+    with them (``services/settled_scope.py``). ``read_scope_changed`` means that
+    the scope shrank during every computation; the caller can send the query again.
     """
     from opencrab.auth import current_principal
     from opencrab.config import get_settings
@@ -298,6 +302,7 @@ def ontology_query(
         resolve_packs,
         validate_pack_family,
     )
+    from opencrab.services.settled_scope import settle
     from opencrab.versions import search as vsearch
     from opencrab.versions.coords import ReadError
 
@@ -328,17 +333,18 @@ def ontology_query(
     cfg = get_settings()
     principal = current_principal()
     tenant_id = "default"
-    scope = _current_read_scope(ctx)
-    # #810 HS1 (design 5.1): one resolution per call, before the selection and the legs.
-    try:
+
+    def compute(scope: frozenset[str]) -> dict[str, Any]:
+        """The answer for one read scope, or an error payload. #826: it can run again.
+
+        A ``ReadError`` passes through, so ``settle`` sees it as an error.
+        """
+        # #810 HS1 (design 5.1): one resolution per computation, before the selection and the legs.
         version = vsearch.resolve(
             graph=ctx.get("graph"), docs=ctx.get("docs"), vec=ctx.get("vector"), sql=ctx.get("sql"),
             full_scope=scope, args=version_args,
         )
-    except ReadError as exc:
-        return exc.payload()
-    vkw: dict[str, Any] = {"version": version} if version is not None else {}
-    try:
+        vkw: dict[str, Any] = {"version": version} if version is not None else {}
         selection = resolve_packs(
             question,
             list(pack_ids) if pack_ids else None,
@@ -350,13 +356,61 @@ def ontology_query(
             sql=ctx["sql"],
             principal=principal,
             hybrid=ctx["hybrid"],
+            graph=ctx.get("graph"),
             spaces=spaces,
             pack_family=pack_family,
             **vkw,
         )
+
+        try:
+            outcome = ctx["hybrid"].query(
+                question=question,
+                spaces=spaces,
+                limit=limit,
+                use_bm25=use_bm25,
+                use_rerank=use_rerank,
+                use_fts=use_fts,
+                pack_ids=selection.effective_pack_ids,
+                full_scope=scope,
+                **vkw,
+            )
+            results = outcome.results[offset:limit]
+            result_dicts = [r.to_cap_item() for r in results]
+            if include_canonical_ids:
+                # .get: a context without a graph store (test doubles, degraded
+                # deployments) must not turn a good query into an error.
+                # #147: the FULL readable scope, not effective_pack_ids. See
+                # enrich()'s docstring -- canonical identity must not change
+                # depending on which packs a particular query searched.
+                # #482: folded members get the same enrichment. folded_count,
+                # not the metadata key, marks a fold, so a caller-written
+                # "folded_duplicates" value is never touched.
+                members = [
+                    member
+                    for result, result_dict in zip(results, result_dicts)
+                    if result.folded_count
+                    for member in result_dict["metadata"]["folded_duplicates"]["members"]
+                ]
+                enrich_canonical(
+                    ctx.get("graph"), result_dicts + members, pack_ids=sorted(scope)
+                )
+        except ReadError:
+            raise
+        except Exception as exc:
+            logger.error("ontology_query failed: %s", exc)
+            return {"error": safe_tool_error("ontology_query", exc)}
+        return {"version": version, "selection": selection, "outcome": outcome,
+                "results": results, "result_dicts": result_dicts}
+
+    # #826: a pack that leaves the caller's scope during the search takes its rows with it.
+    try:
+        found = settle(lambda: _current_read_scope(ctx), compute)
     except ReadError as exc:
-        # #810 HS1: a probe snapshot with another record line ends the call.
         return exc.payload()
+    if "error" in found:
+        return found
+    version, selection, outcome = found["version"], found["selection"], found["outcome"]
+    results, result_dicts = found["results"], found["result_dicts"]
 
     effective_pack_ids = selection.effective_pack_ids
     selected_packs = selection.selected_packs
@@ -364,18 +418,6 @@ def ontology_query(
     pack_filter_warnings = [mcp_warning_text(w) for w in selection.warnings]
 
     try:
-        outcome = ctx["hybrid"].query(
-            question=question,
-            spaces=spaces,
-            limit=limit,
-            use_bm25=use_bm25,
-            use_rerank=use_rerank,
-            use_fts=use_fts,
-            pack_ids=effective_pack_ids,
-            full_scope=scope,
-            **vkw,
-        )
-        results = outcome.results[offset:limit]
         # This is a store write (billing_events INSERT), but ontology_query stays
         # writes=False. NOT because the insert is idempotent (issue #105: it
         # isn't -- BillingHooks.emit mints a fresh UUID per call, so
@@ -402,25 +444,6 @@ def ontology_query(
             logger.warning(
                 "on_query billing event failed to persist (tenant=%s, subject=%s): %s",
                 tenant_id, principal.user_id, billing_result.get("error"),
-            )
-        result_dicts = [r.to_cap_item() for r in results]
-        if include_canonical_ids:
-            # .get: a context without a graph store (test doubles, degraded
-            # deployments) must not turn a good query into an error.
-            # #147: the FULL readable scope, not effective_pack_ids. See
-            # enrich()'s docstring -- canonical identity must not change
-            # depending on which packs a particular query searched.
-            # #482: folded members get the same enrichment. folded_count,
-            # not the metadata key, marks a fold, so a caller-written
-            # "folded_duplicates" value is never touched.
-            members = [
-                member
-                for result, result_dict in zip(results, result_dicts)
-                if result.folded_count
-                for member in result_dict["metadata"]["folded_duplicates"]["members"]
-            ]
-            enrich_canonical(
-                ctx.get("graph"), result_dicts + members, pack_ids=sorted(scope)
             )
         # #511: cut long strings after the enrichment, so a folded member
         # keeps its canonical block and identifier places stay whole.
@@ -482,7 +505,14 @@ def ontology_query(
 @tool(
     "ontology_impact",
     {
-        "description": "Analyse the I1–I7 impact of a change to a node.",
+        "description": (
+            "Analyse the I1–I7 impact of a change to a node. affected_nodes lists at most 20 "
+            "neighbours; affected_nodes_truncated is true when more exist. affected_spaces and "
+            "the triggered impacts come from the first 50 neighbours, so a space can come from "
+            "a neighbour that is not listed; affected_spaces_truncated is true when more than "
+            "50 exist. graph_error means that the graph could not be read, so empty lists do "
+            "not mean that nothing is affected."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -539,7 +569,12 @@ def ontology_impact(
 @tool(
     "ontology_lever_simulate",
     {
-        "description": "Simulate downstream outcome changes from a lever movement.",
+        "description": (
+            "Simulate downstream outcome changes from a lever movement. Lists at most 20 outcome "
+            "relations and 10 concepts, ordered by relation and node id; "
+            "predicted_outcome_changes_truncated and affected_concepts_truncated are true when "
+            "more exist. graph_error means that the graph could not be read."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {

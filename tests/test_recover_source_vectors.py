@@ -317,6 +317,58 @@ def test_apply_orders_backup_lock_rechecks_and_upsert(tmp_path, monkeypatch):
     assert events == ["backup_verified", "lock_entered", "source_read", "authorized", "vector_read", "upsert"]
 
 
+@pytest.mark.parametrize("drifted", [False, True])
+def test_apply_embeds_before_the_lock(tmp_path, auth, drifted):
+    """#331: 벡터가 임베딩할 글을 잠금 앞에서 만든다. 원문이 바뀌어 거부될 대상의 글은 만들지 않는다."""
+    from opencrab.stores import _prepared_embeddings as embeddings
+
+    lock = RecordingLock([])
+    embedded = []
+
+    def make(texts):
+        embedded.append((list(texts), lock.held))
+        return [[0.0, 0.0] for _ in texts]
+
+    class EmbeddingVector(FakeVector):
+        available, _ef = True, staticmethod(make)
+
+        def prepare_upsert_vectors(self, texts):
+            return embeddings.embed(self, texts, self._ef)
+
+        def upsert_texts(self, *, texts, ids, metadatas):
+            self.prepare_upsert_vectors(texts)
+            super().upsert_texts(texts=texts, ids=ids, metadatas=metadatas)
+
+    reader = FakeReader({"id-a": source(text="one"), "id-b": source("id-b", text="two")})
+    vec = EmbeddingVector({**vector(), **vector("id-b")})
+    file = approved(tmp_path, "id-a", "id-b")
+    recovery.plan(file, tmp_path / "run", reader, vec, object(), principal())
+    if drifted:
+        reader.rows["id-b"] = source("id-b", text="changed")
+    with pytest.raises(recovery.RecoveryError, match="changed") if drifted else contextlib.nullcontext():
+        recovery.apply(file, tmp_path / "run", reader, vec, object(), principal(), tmp_path / "backup",
+                       lambda _: {"verified": True}, lambda: lock)
+    assert embedded == [(["one"], False)] + ([] if drifted else [(["two"], False)])
+
+
+def test_apply_does_not_embed_a_source_that_the_user_cannot_write(tmp_path, auth, monkeypatch):
+    """계획을 승인한 뒤 팩의 주인이 바뀌었다. 원문을 임베딩 서버에 보내지 않는다."""
+    reader, vec = FakeReader({"id-a": source(text="one")}), FakeVector(vector())
+    vec.available, embedded = True, []
+    vec.prepare_upsert_vectors = lambda texts: embedded.append(texts) or [[0.0, 0.0]]
+    file = approved(tmp_path, "id-a")
+    recovery.plan(file, tmp_path / "run", reader, vec, object(), principal())
+
+    def refuse(*_args):
+        raise PermissionError("not the owner")
+
+    monkeypatch.setattr(recovery, "authorize", refuse)
+    with pytest.raises(PermissionError):
+        recovery.apply(file, tmp_path / "run", reader, vec, object(), principal(), tmp_path / "backup",
+                       lambda _: {"verified": True}, contextlib.nullcontext)
+    assert embedded == [] and vec.calls == []
+
+
 def test_missing_representation_verifier_refuses_before_verified(tmp_path, auth):
     class NoVerifierVector:
         _db_path = "fake-vectors.db"

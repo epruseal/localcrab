@@ -50,7 +50,7 @@ from opencrab.common.graph_identity import (
 )
 from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.observability.db_errors import redacted_chain_text
-from opencrab.observability.error_origin import receipt_text
+from opencrab.observability.error_origin import receipt_text, type_or_action
 from opencrab.ontology.builder import SKIPPED_GRAPH_WRITE_FAILED, validate_node_input
 from opencrab.pack.fork_remap import SOURCE_NODE_ID_BUDGET
 from opencrab.pack.write_gate import (
@@ -65,6 +65,7 @@ from opencrab.pack.write_gate import (
 )
 from opencrab.stores._json import dump_props
 from opencrab.stores._pg_uow import common_pg_uow
+from opencrab.stores._prepared_embeddings import embedded_first
 from opencrab.stores._single_file import (
     REFUSED_GRAPH_UNAVAILABLE,
     PackWriteRejectedError,
@@ -402,14 +403,8 @@ def write_source(
     # A source_id is a global slot on both sinks -- the doc store upserts on
     # source_id with no pack predicate, and every vector store keys on the id
     # alone -- so writing someone else's id silently takes their row.
-    reason = source_identity_conflict(
-        docs, vector, source_id=source_id, pack_id=pack_id
-    )
-    if reason:
-        raise identity_rejection("source", source_id, reason)
-
-    meta = validate_source_input(
-        metadata, source_id=source_id, principal=principal, pack_id=pack_id,
+    meta = check_source(
+        docs, vector, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
         origin=origin,
     )
 
@@ -440,7 +435,7 @@ def write_source(
                 return {"source_id": source_id, "metadata": meta, "stores": {
                     "graph": "error: rolled back", "docs": "error: rolled back",
                     "sql": "error: rolled back", "documents": "error: rolled back",
-                    "vector": f"error: {type(exc).__name__}",
+                    "vector": f"error: {type_or_action(exc)}",
                 }}
         output = None
         try:
@@ -483,6 +478,51 @@ def write_source(
             output.pop("vector_id", None)
         return output
 
+    with embedded_first(vector if write_vector and not _atomic_inner else None, [text]):
+        return _write_source_legs(
+            sql, hybrid, docs, vector, graph=graph, text=text, source_id=source_id, meta=meta,
+            pack_id=pack_id, origin=origin, fork_copy=fork_copy, create_load=create_load,
+            write_vector=write_vector, write_graph=write_graph, source_copy_state=source_copy_state,
+            _atomic_inner=_atomic_inner, _precomputed_vectors=_precomputed_vectors,
+            _expected_pack_incarnation=_expected_pack_incarnation,
+        )
+
+
+def check_source(
+    docs: Any, vector: Any, *, source_id: str, metadata: Mapping[str, Any] | None,
+    principal: Any, pack_id: str, origin: Literal["client", "server"] = "client",
+) -> dict[str, Any]:
+    """임베딩하기 전에 원문을 거부하는 검사 둘이다. 저장할 메타데이터를 돌려준다."""
+    reason = source_identity_conflict(docs, vector, source_id=source_id, pack_id=pack_id)
+    if reason:
+        raise identity_rejection("source", source_id, reason)
+    return validate_source_input(
+        metadata, source_id=source_id, principal=principal, pack_id=pack_id, origin=origin,
+    )
+
+
+def _write_source_legs(
+    sql: Any,
+    hybrid: Any,
+    docs: Any,
+    vector: Any,
+    *,
+    graph: Any,
+    text: str,
+    source_id: str,
+    meta: dict[str, Any],
+    pack_id: str,
+    origin: Literal["client", "server"],
+    fork_copy: bool,
+    create_load: bool,
+    write_vector: bool,
+    write_graph: bool,
+    source_copy_state: SourceCopyState | None,
+    _atomic_inner: bool,
+    _precomputed_vectors: Any,
+    _expected_pack_incarnation: str | None,
+) -> dict[str, Any]:
+    """검사를 마친 원문을 저장소마다 차례로 쓴다. 실패는 영수증에 적는다."""
     receipt: dict[str, Any] = {"source_id": source_id, "metadata": meta, "stores": {}}
 
     # --- graph leg (#74), FIRST ---------------------------------------------
@@ -524,7 +564,7 @@ def write_source(
                 "doc-store upsert_source failed for source_id=%s: %s",
                 source_id, exc, exc_info=True,
             )
-            receipt["stores"]["documents"] = f"error: {type(exc).__name__}"
+            receipt["stores"]["documents"] = f"error: {type_or_action(exc)}"
             doc_failed = True
     else:
         receipt["stores"]["documents"] = "unavailable"
@@ -560,7 +600,7 @@ def write_source(
             "vector store ingest failed for source_id=%s: %s",
             source_id, redacted_chain_text(exc),
         )
-        receipt["stores"]["vector"] = f"error: {type(exc).__name__}"
+        receipt["stores"]["vector"] = f"error: {type_or_action(exc)}"
         return receipt
     receipt["stores"].update(vector_result.get("stores") or {})
     if "vector_id" in vector_result:
@@ -636,11 +676,8 @@ def preflight_source_write(
       pack gets an error receipt. This function raises for an invalid body or
       an existing node row.
     """
-    reason = source_identity_conflict(docs, vector, source_id=source_id, pack_id=pack_id)
-    if reason:
-        raise identity_rejection("source", source_id, reason)
-    meta = validate_source_input(
-        metadata, source_id=source_id, principal=principal, pack_id=pack_id,
+    meta = check_source(
+        docs, vector, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
     )
     rows = _existing_node_rows(graph, source_id)
     if _node_leg_skipped(source_id, rows):

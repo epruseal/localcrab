@@ -120,13 +120,14 @@ def test_a_taken_id_and_a_marked_id_cost_the_same_reads(env, monkeypatch):
         asked.clear()
         ensure(env, pack_id, env.bob)
         assert asked == []
-        # Only the new suffixed id needs the read, once for each of the two.
+        # Only the new suffixed id needs the read. Each request reads it once before
+        # the lock to prepare the embeddings and once to reserve the id (#331).
         assigned = call(env, "pack_create", env.bob, title="t", pack_id=pack_id)["pack_id"]
-        assert asked == [assigned] and assigned != pack_id
+        assert asked == [assigned] * 2 and assigned != pack_id
 
     asked.clear()
     assert call(env, "pack_create", env.bob, title="t", pack_id="free")["pack_id"] == "free"
-    assert asked == ["free"]
+    assert asked == ["free"] * 2
 
 
 def test_a_suffixed_id_with_leftover_content_is_not_given_out(env, orphan, monkeypatch):
@@ -153,16 +154,17 @@ def test_a_record_that_comes_after_the_check_still_makes_the_id_taken(env, monke
 def test_unreadable_registry_stops_the_creation(env, monkeypatch):
     real, calls = ownership.get_pack, []
 
-    def once_broken(sql, pack_id):
+    def broken_twice(sql, pack_id):
+        """The preparation and the reservation fail (#331). A third read would succeed."""
         calls.append(pack_id)
-        if len(calls) == 1:
+        if len(calls) <= 2:
             raise RuntimeError("registry read failed: secret detail")
         return real(sql, pack_id)
 
-    monkeypatch.setattr(ownership, "get_pack", once_broken)
+    monkeypatch.setattr(ownership, "get_pack", broken_twice)
     assert call(env, "pack_create", title="t", pack_id="fresh") == {
         "error": "pack registration failed (RuntimeError)"}
-    assert calls == ["fresh"]
+    assert calls == ["fresh"] * 2
     assert real(env.sql, "fresh") is None
 
 

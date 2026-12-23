@@ -65,8 +65,10 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+from opencrab.stores import _prepared_embeddings
 from opencrab.stores._graph_common import IDENT_RE as _IDENT_RE
 from opencrab.stores._json import dump_props
+from opencrab.stores._pg_data_dir import pack_write
 from opencrab.stores._sql_dialect import POSTGRES
 from opencrab.stores._vector_base import (
     default_metadatas,
@@ -172,7 +174,7 @@ class PgVectorStore:
     def _pg_connection(self, *, write: bool = False):
         uow = getattr(self, "_pg_uow", None)
         cm = uow.connection(write=write) if uow is not None else (
-            self._engine.begin() if write else self._engine.connect()
+            pack_write(self._engine) if write else self._engine.connect()
         )
         with cm as conn:
             if write:
@@ -317,7 +319,9 @@ class PgVectorStore:
     # ------------------------------------------------------------------
 
     def _embed(self, texts: list[str]) -> list[list[float]]:
-        return embed_and_validate(self._ef, self._dim, texts)
+        return _prepared_embeddings.embed(
+            self, texts, lambda missing: embed_and_validate(self._ef, self._dim, missing)
+        )
 
     def add_texts(
         self,
@@ -482,10 +486,14 @@ class PgVectorStore:
         ).fetchall()
         return {row[0]: row[1] for row in rows}
 
-    def delete(self, ids: list[str]) -> None:
+    def delete(self, ids: list[str], pack_id: str | None = None) -> int | None:
+        """``ids``의 벡터를 지우고 실제로 지운 행 수를 낸다. 드라이버가 세지 않았으면 ``None``이다.
+
+        ``pack_id``를 주면 그 팩의 행과 주인 없는 행만 지우고 남의 행은 건너뛴다(#307). ``upsert_texts``가
+        다시 쓸 수 있는 행과 같다. 주지 않으면 소유로 거르지 않는다."""
         self._require_available()
         if not ids:
-            return
+            return 0
         from sqlalchemy import text
 
         params: dict[str, Any] = {}
@@ -494,11 +502,16 @@ class PgVectorStore:
             pname = f"id{i}"
             params[pname] = _id
             names.append(f":{pname}")
+        scope = ""
+        if pack_id is not None:
+            scope = " AND (pack_id IS NULL OR pack_id = '' OR pack_id = :pack_id)"
+            params["pack_id"] = pack_id
         with self._pg_connection(write=True) as conn:
-            conn.execute(
-                text(f"DELETE FROM {self._table} WHERE node_id IN ({', '.join(names)})"),
+            deleted = conn.execute(
+                text(f"DELETE FROM {self._table} WHERE node_id IN ({', '.join(names)}){scope}"),
                 params,
-            )
+            ).rowcount
+        return None if deleted < 0 else deleted
 
     def reset_collection(self) -> None:
         """컬렉션 비우기(파괴적). DROP이 아닌 DELETE — 동시 리더가 "no such

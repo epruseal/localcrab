@@ -7,8 +7,10 @@ import logging
 import os
 import threading
 import time
+from collections import Counter, deque
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
@@ -18,6 +20,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, st
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import (
     AfterValidator,
@@ -47,6 +50,7 @@ from opencrab.grammar.validator import describe_grammar
 from opencrab.locking import close_quietly, write_lock
 from opencrab.mcp.tools import client_error_text, safe_tool_error
 from opencrab.observability import db_errors
+from opencrab.observability.error_origin import OperatorActionError, type_or_action
 from opencrab.ontology.builder import (
     GRAPH_WRITE_NOT_CONFIRMED,
     OntologyBuilder,
@@ -54,6 +58,12 @@ from opencrab.ontology.builder import (
 )
 from opencrab.ontology.impact import ImpactEngine
 from opencrab.ontology.query import HybridQuery
+from opencrab.pack.prepared_write import (
+    WritePlan,
+    plan_nodes,
+    plan_source,
+    prepared_write,
+)
 from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
@@ -66,6 +76,7 @@ from opencrab.services.pack_selection import (
     resolve_packs,
     validate_pack_family,
 )
+from opencrab.stores._pg_data_dir import DataDirMismatchError
 from opencrab.stores._single_file import (
     REFUSED_GRAPH_UNAVAILABLE,
     REFUSED_PACK_CHANGED,
@@ -88,7 +99,6 @@ if not logging.getLogger().handlers:
 security = HTTPBearer(auto_error=False)
 FREE_MAX_VECTORS = 1000
 FREE_MAX_SOURCES = 1
-QUERY_EVENTS = {"query"}
 # Fixed response texts of a write that the stores refused (#948, #952).
 _SOURCE_NOT_CONFIRMED = "no store confirmed the source text; see stores for the status of each store"
 _PACK_CHANGED = (
@@ -258,6 +268,7 @@ class ApiContext:
     sql: Any
     hybrid: HybridQuery
     impact: ImpactEngine
+    records: _RecordQueue = field(default_factory=lambda: _RecordQueue())
 
 
 def _tier() -> str:
@@ -325,90 +336,147 @@ def _source_owner(docs: Any, source_id: str) -> str | None:
 def _log_event(docs: Any, event_type: str, user_id: str, details: dict[str, Any]) -> None:
     """Write one audit or metering row. A lost row never changes the response.
 
-    #945: each lost row leaves one WARNING. It carries only fixed identifiers: the
-    event type, the metered endpoint and the error type. The details hold the
-    question and an exception text can hold a path or a row value, so neither is
-    logged.
+    In single SQLite file mode the write waits for ``write.lock``. A request that does
+    not hold that lock uses ``ApiContext.records`` instead (#949).
     """
+    reason = _write_event(docs, event_type, user_id, details)
+    if reason is not None:
+        _warn_event_lost(event_type, details, reason)
+
+
+def _write_event(
+    docs: Any, event_type: str, user_id: str, details: dict[str, Any], timestamp: datetime | None = None
+) -> str | None:
+    """Write the row. Return None, or the reason why it is lost."""
     if not _docs_available(docs):
-        _warn_event_lost(event_type, details, "unavailable")
-        return
-
+        return "unavailable"
     try:
-        docs.log_event(event_type, subject_id=user_id, details=details)
-        return
-    except TypeError:
-        pass
-    except Exception as exc:
-        _warn_event_lost(event_type, details, db_errors.safe_error_text(exc))
-        return
-
-    try:
-        docs.log_event(event_type, payload=details, actor=user_id)
-    except Exception as exc:
-        _warn_event_lost(event_type, details, db_errors.safe_error_text(exc))
+        docs.log_event(event_type, subject_id=user_id, details=details, timestamp=timestamp)
+    except Exception as exc:  # noqa: BLE001 -- the caller logs the reason
+        return db_errors.safe_error_text(exc)
+    return None
 
 
 def _warn_event_lost(event_type: str, details: dict[str, Any], reason: str) -> None:
+    """#945: each lost row leaves one WARNING. It carries only fixed identifiers: the
+    event type, the metered endpoint and the error type. The details hold the question
+    and an exception text can hold a path or a row value, so neither is logged.
+    """
     logger.warning(
         "REST audit record lost: event=%s endpoint=%s error=%s",
         event_type, details.get("endpoint", "-"), reason,
     )
 
 
-def _count_user_nodes(docs: Any, user_id: str) -> CountResult:
+# How many rows can wait for the writer. A row is small (the question is cut at 240
+# characters). The limit bounds the memory and the rows that a killed process loses.
+_RECORD_LIMIT = 1000
+
+
+class _RecordQueue:
+    """The audit and metering rows of requests that must not wait for them (#949).
+
+    One daemon thread writes the rows in the order of ``add``. Each row has the time of
+    its ``add``. ``_changed`` guards the state. No write and no thread wait runs under it.
+    """
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._waiting: deque[tuple[Any, str, str, dict[str, Any], datetime]] = deque()
+        self._writing: tuple[Any, str, str, dict[str, Any], datetime] | None = None
+        self._writer: threading.Thread | None = None
+        self._closed = False
+
+    def add(self, docs: Any, event_type: str, user_id: str, details: dict[str, Any]) -> None:
+        with self._changed:
+            reason = self._refusal()
+            if reason is None:
+                self._waiting.append((docs, event_type, user_id, details, datetime.now(UTC)))
+                self._changed.notify()
+        if reason is not None:
+            _warn_event_lost(event_type, details, reason)
+
+    def _refusal(self) -> str | None:
+        if self._closed:
+            return "server stopped"
+        if len(self._waiting) >= _RECORD_LIMIT:
+            return "queue full"
+        if self._writer is None or not self._writer.is_alive():  # a log handler can raise in the thread
+            writer = threading.Thread(target=self._write, name="rest-records", daemon=True)
+            try:
+                writer.start()
+            except RuntimeError as exc:  # the process has no thread left
+                return db_errors.safe_error_text(exc)
+            self._writer = writer
+        return None
+
+    def _write(self) -> None:
+        while True:
+            with self._changed:
+                self._changed.wait_for(lambda: self._waiting or self._closed)
+                if not self._waiting:
+                    return
+                row = self._writing = self._waiting.popleft()
+            reason = _write_event(*row)
+            with self._changed:
+                reported = self._writing is None  # ``abandon`` named this row
+                self._writing = None
+            if reason is not None and not reported:
+                _warn_event_lost(row[1], row[3], reason)
+
+    def close(self) -> None:
+        """Take no more rows. Return when the thread has written the waiting rows and ended.
+
+        The wait has no limit: no store closes under a write. The server ends this
+        cleanup at the limit of ``mcp_shutdown_scope`` and then calls ``abandon``.
+        """
+        with self._changed:
+            self._closed = True
+            self._changed.notify()
+            writer = self._writer
+        if writer is not None:
+            writer.join()
+
+    def abandon(self) -> None:
+        """Name the rows that have no result when the server ends.
+
+        A waiting row is lost: no thread takes it after this call. The row that the thread
+        writes now can still reach the store, so it is only not confirmed. This runs after
+        the limit of the cleanup, so lost rows with the same identifiers share one line.
+        """
+        with self._changed:
+            self._closed = True
+            writing, self._writing = self._writing, None
+            waiting = list(self._waiting)
+            self._waiting.clear()
+            self._changed.notify()
+        if writing is not None:
+            logger.warning(
+                "REST audit record not confirmed: event=%s endpoint=%s",
+                writing[1], writing[3].get("endpoint", "-"),
+            )
+        counts = Counter((row[1], row[3].get("endpoint", "-")) for row in waiting)
+        for (event_type, endpoint), count in counts.items():
+            _warn_event_lost(event_type, {"endpoint": endpoint}, f"server stopped count={count}")
+
+
+def _count_in_store(docs: Any, method: str, *args: str) -> CountResult:
+    """Count in the store. A listing has a limit, so its rows are not a total (#960)."""
     if not _docs_available(docs):
         return CountResult(value=0, status="unavailable")
+    return _safe_count(lambda: getattr(docs, method)(*args))
 
-    try:
-        rows = docs.list_nodes()
-    except Exception as exc:
-        return _classify_count_exc(exc)
 
-    matched = sum(
-        1
-        for row in rows
-        if row.get("owner_id") == user_id
-        or (row.get("properties") or {}).get("owner_id") == user_id
-    )
-    return CountResult(value=matched, status="ok")
+def _count_user_nodes(docs: Any, user_id: str) -> CountResult:
+    return _count_in_store(docs, "count_nodes_by_owner", user_id)
 
 
 def _count_user_sources(docs: Any, user_id: str) -> CountResult:
-    if not _docs_available(docs):
-        return CountResult(value=0, status="unavailable")
-
-    try:
-        rows = docs.list_sources()
-    except Exception as exc:
-        return _classify_count_exc(exc)
-
-    matched = sum(
-        1
-        for row in rows
-        if row.get("user_id") == user_id
-        or (row.get("metadata") or {}).get("user_id") == user_id
-    )
-    return CountResult(value=matched, status="ok")
+    return _count_in_store(docs, "count_sources_by_user", user_id)
 
 
 def _count_user_queries(docs: Any, user_id: str) -> CountResult:
-    if not _docs_available(docs):
-        return CountResult(value=0, status="unavailable")
-
-    try:
-        rows = docs.get_audit_log(limit=500)
-    except TypeError:
-        rows = docs.get_audit_log()
-    except Exception as exc:
-        return _classify_count_exc(exc)
-
-    matched = sum(
-        1
-        for row in rows
-        if row.get("subject_id") == user_id and row.get("event_type") in QUERY_EVENTS
-    )
-    return CountResult(value=matched, status="ok")
+    return _count_in_store(docs, "count_audit_events", user_id, "query")
 
 
 def _recent_activity(docs: Any, user_id: str, limit: int = 8) -> list[dict[str, Any]]:
@@ -416,33 +484,27 @@ def _recent_activity(docs: Any, user_id: str, limit: int = 8) -> list[dict[str, 
         return []
 
     try:
-        rows = docs.get_audit_log(limit=100)
-    except TypeError:
-        rows = docs.get_audit_log()
+        rows = docs.get_audit_log(limit=limit, subject_id=user_id)
     except Exception:
         return []
 
-    filtered = [row for row in rows if row.get("subject_id") == user_id][:limit]
     return [
         {
             "event_type": row.get("event_type"),
             "timestamp": row.get("timestamp"),
             "details": row.get("details") or {},
         }
-        for row in filtered
+        for row in rows
     ]
 
 
-def _meter_call(ctx: ApiContext, auth: AuthContext, endpoint: str) -> None:
+def _meter_call(ctx: ApiContext, auth: AuthContext, endpoint: str, *, in_write_lock: bool = False) -> None:
+    """Meter one request. A caller that holds ``write.lock`` writes the row at once (#949)."""
     if auth.tier != "api":
         return
 
-    _log_event(
-        ctx.docs,
-        "api_meter",
-        auth.user_id,
-        {"endpoint": endpoint, "tier": auth.tier},
-    )
+    record = _log_event if in_write_lock else ctx.records.add
+    record(ctx.docs, "api_meter", auth.user_id, {"endpoint": endpoint, "tier": auth.tier})
 
 
 def _build_context() -> ApiContext:
@@ -503,6 +565,7 @@ def _close_context(ctx: ApiContext | None) -> None:
         return
 
     _stop_bm25_worker(getattr(ctx, "hybrid", None))
+    ctx.records.close()
     for store_name in ("graph", "docs", "vector", "sql"):
         store = getattr(ctx, store_name, None)
         close = getattr(store, "close", None)
@@ -532,17 +595,23 @@ async def lifespan(app: FastAPI) -> Any:
     def close() -> None:
         _close_context(getattr(app.state, "context", None))
 
-    async with mcp_shutdown_scope(close):
-        # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
-        # 그래서 기동 단계만 감싼다. yield는 밖에 두어 종료 단계의 예외는 그대로 둔다.
-        with db_errors.reraise_redacted(logger, "API startup failed"):
-            app.state.context = _build_context()
-            # #147: the registry/graph reconciliation guard needs a live sql + graph
-            # store, so it cannot run before _build_context() the way
-            # refuse_stale_shared_secret_env() does -- there is nothing to check
-            # against yet at that point.
-            assert_registry_covers_graph(app.state.context.sql, app.state.context.graph)
-        yield
+    try:
+        async with mcp_shutdown_scope(close):
+            # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
+            # 그래서 기동 단계만 감싼다. yield는 밖에 두어 종료 단계의 예외는 그대로 둔다.
+            with db_errors.reraise_redacted(logger, "API startup failed"):
+                app.state.context = _build_context()
+                # #147: the registry/graph reconciliation guard needs a live sql + graph
+                # store, so it cannot run before _build_context() the way
+                # refuse_stale_shared_secret_env() does -- there is nothing to check
+                # against yet at that point.
+                assert_registry_covers_graph(app.state.context.sql, app.state.context.graph)
+            yield
+    finally:
+        # #949: a request that still runs, or a cleanup over its limit, leaves rows here.
+        ctx = getattr(app.state, "context", None)
+        if ctx is not None:
+            ctx.records.abandon()
 
 
 app = FastAPI(
@@ -581,6 +650,12 @@ async def _invalid_request(request: Request, exc: RequestValidationError) -> Res
     """
     errors = [{key: value for key, value in error.items() if key != "input"} for error in exc.errors()]
     return await request_validation_exception_handler(request, RequestValidationError(errors))
+
+
+@app.exception_handler(OperatorActionError)
+async def _operator_must_act(_request: Request, exc: OperatorActionError) -> Response:
+    """The server cannot do this write until its operator acts (#947). The text is a constant of this codebase."""
+    return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"detail": str(exc)})
 
 
 def get_context() -> ApiContext:
@@ -753,8 +828,18 @@ def ingest_text(
     metadata = dict(payload.metadata)
     metadata.setdefault("source_id", source_id)
 
+    def plan() -> WritePlan | None:
+        try:
+            _enforce_ingest_limits(ctx, auth, source_id)
+        except HTTPException:
+            return None  # the write refuses this request under the lock
+        return plan_source(
+            docs=ctx.docs, vector=ctx.vector, sql=ctx.sql, principal=auth.principal,
+            pack_id=None, text=payload.text, source_id=source_id, metadata=metadata,
+        )
+
     try:
-        with write_lock():
+        with prepared_write("rest: ingest", plan, write_lock):
             _enforce_ingest_limits(ctx, auth, source_id)
             # IngestRequest carries no pack_id field, so every REST ingest lands
             # in the caller's default pack (unlike /api/nodes /api/edges, which
@@ -792,7 +877,7 @@ def ingest_text(
                         "tier": auth.tier,
                     },
                 )
-                _meter_call(ctx, auth, "/api/ingest")
+                _meter_call(ctx, auth, "/api/ingest", in_write_lock=True)
     except HTTPException:
         raise
     except IdentityUnverifiableError as exc:
@@ -861,6 +946,7 @@ def query_ontology(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
+    from opencrab.services.settled_scope import SCOPE_CHANGED, settle
     from opencrab.versions import search as vsearch
     from opencrab.versions.coords import ReadError
 
@@ -874,14 +960,14 @@ def query_ontology(
     except ReadError as exc:
         raise HTTPException(status_code=400, detail=exc.payload()) from exc
 
-    # Pack selection shares the MCP/CLI service so the three query surfaces agree
-    # on the resolved filter and warning vocabulary (auto_pack failures degrade
-    # gracefully rather than failing the search).
-    scope = read_scope(ctx.sql, auth.principal)
-    try:
+    def compute(scope: frozenset[str]) -> tuple[Any, Any, Any, list[dict[str, Any]]]:
+        """The answer for one read scope. #826: it can run again."""
         version = vsearch.resolve(graph=ctx.graph, docs=ctx.docs, vec=ctx.vector, sql=ctx.sql,
                                   full_scope=scope, args=version_args)
         vkw: dict[str, Any] = {"version": version} if version is not None else {}
+        # Pack selection shares the MCP/CLI service so the three query surfaces agree
+        # on the resolved filter and warning vocabulary (auto_pack failures degrade
+        # gracefully rather than failing the search).
         selection = resolve_packs(
             payload.question,
             payload.pack_ids,
@@ -893,6 +979,7 @@ def query_ontology(
             sql=ctx.sql,
             principal=auth.principal,
             hybrid=ctx.hybrid,
+            graph=ctx.graph,
             spaces=payload.spaces,
             pack_family=payload.pack_family,
             **vkw,
@@ -907,23 +994,19 @@ def query_ontology(
             full_scope=scope,
             **vkw,
         )
-    except ReadError as exc:
-        raise HTTPException(status_code=400, detail=exc.payload()) from exc
-    primary_results = outcome.results
-    results = primary_results[payload.offset:payload.limit]
+        primary_results = outcome.results
 
-    keyword_fallback: list[dict[str, Any]] = []
-    # #585: a named family that matched no readable pack gets no whole-scope
-    # fallback, even when pack_ids added packs to search. A family with members
-    # keeps the fallback, the same as pack_ids naming the same packs.
-    if not primary_results and not selection.family_matched_nothing:
-        # #147: the CALLER'S FULL readable scope, not selection.effective_pack_ids.
-        # This fallback only fires when the primary (pack-filtered) search came
-        # up empty, and its job is to widen the search -- narrowing it to the
-        # same effective_pack_ids the primary leg already tried would make it
-        # search the identical space and always come up empty too. Widening
-        # stops at the caller's own read scope, never past it.
-        try:
+        keyword_fallback: list[dict[str, Any]] = []
+        # #585: a named family that matched no readable pack gets no whole-scope
+        # fallback, even when pack_ids added packs to search. A family with members
+        # keeps the fallback, the same as pack_ids naming the same packs.
+        if not primary_results and not selection.family_matched_nothing:
+            # #147: the CALLER'S FULL readable scope, not selection.effective_pack_ids.
+            # This fallback only fires when the primary (pack-filtered) search came
+            # up empty, and its job is to widen the search -- narrowing it to the
+            # same effective_pack_ids the primary leg already tried would make it
+            # search the identical space and always come up empty too. Widening
+            # stops at the caller's own read scope, never past it.
             keyword_fallback = ctx.hybrid.keyword_search(
                 keyword=payload.question,
                 spaces=payload.spaces,
@@ -940,8 +1023,16 @@ def query_ontology(
                     block = blocks.get(str((item.get("node") or {}).get("id")))
                     if block is not None:
                         item["version"] = block
-        except ReadError as exc:
-            raise HTTPException(status_code=400, detail=exc.payload()) from exc
+        return version, selection, outcome, keyword_fallback
+
+    # #826: a pack that leaves the caller's scope during the search takes its rows with it.
+    try:
+        version, selection, outcome, keyword_fallback = settle(
+            lambda: read_scope(ctx.sql, auth.principal), compute)
+    except ReadError as exc:
+        code = 503 if exc.error == SCOPE_CHANGED else 400
+        raise HTTPException(status_code=code, detail=exc.payload()) from exc
+    results = outcome.results[payload.offset:payload.limit]
 
     pack_filter: dict[str, Any] = {
         "pack_ids": selection.effective_pack_ids,
@@ -985,7 +1076,7 @@ def query_ontology(
         # #810 HS1 (design 8.1): a version store reserves the as_of block first.
         **({"reserve": ("as_of", version.as_of(), version.always_as_of())} if version is not None else {}),
     )
-    _log_event(
+    ctx.records.add(
         ctx.docs,
         "query",
         auth.user_id,
@@ -1021,7 +1112,7 @@ def analyse_impact(
                 "change_type": payload.change_type,
             },
         )
-        _meter_call(ctx, auth, "/api/impact")
+        _meter_call(ctx, auth, "/api/impact", in_write_lock=True)
     return result
 
 
@@ -1031,7 +1122,9 @@ def _refused_write(code: int, error: str, stores: Any) -> HTTPException:
 
 
 def _is_unavailable(state: Any) -> bool:
-    return isinstance(state, str) and (state == "unavailable" or state.startswith("unavailable ("))
+    """A refused data directory counts too (#947). The request is good, and only the operator can end the refusal."""
+    return isinstance(state, str) and (
+        state == "unavailable" or state.startswith(("unavailable (", f"error: {DataDirMismatchError.__name__}:")))
 
 
 def _write_not_confirmed(receipt: dict[str, Any]) -> HTTPException:
@@ -1065,6 +1158,7 @@ def _source_not_confirmed(receipt: dict[str, Any]) -> HTTPException:
         return _refused_write(status.HTTP_409_CONFLICT, _PACK_CHANGED, stores)
     failed = any(
         isinstance(state, str) and state.startswith("error:") and state != "error: rolled back"
+        and not _is_unavailable(state)
         for state in stores.values()
     )
     unavailable = any(_is_unavailable(stores.get(key)) for key in ("graph", "documents"))
@@ -1094,7 +1188,7 @@ def _write_raised(source: str, exc: Exception) -> HTTPException:
         return _refused_write(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc), {})
     refused = isinstance(exc, (GraphSchemaMigrationRequired, GraphWriteUnavailable))
     name = type(exc).__name__
-    state = f"unavailable ({name})" if refused else f"error: {name}"
+    state = f"unavailable ({name})" if refused else f"error: {type_or_action(exc)}"
     if source == "ingest":
         return _source_not_confirmed({"stores": {"documents": state}})
     return _write_not_confirmed({"stores": {"graph": state}})
@@ -1128,7 +1222,14 @@ def add_node(
     try:
         # Without a pack_id this waits for write.lock too, so it is inside the try (#927).
         target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
-        with principal_scope(auth.principal), write_lock():
+
+        def plan() -> WritePlan | None:
+            return plan_nodes(
+                graph=ctx.graph, vector=ctx.vector, sql=ctx.sql, principal=auth.principal, pack_id=target_pack_id,
+                nodes=[payload.model_dump(include={"space", "node_type", "node_id", "properties"})],
+            )
+
+        with principal_scope(auth.principal), prepared_write("rest: add_node", plan, write_lock):
             response = builder.add_node(
                 payload.space,
                 payload.node_type,
@@ -1140,7 +1241,7 @@ def add_node(
             # raise. Meter only a write that the graph confirmed, as MCP does (#66).
             landed = not graph_write_failed(response.get("stores") or {})
             if landed:
-                _meter_call(ctx, auth, "/api/nodes")
+                _meter_call(ctx, auth, "/api/nodes", in_write_lock=True)
     except IdentityUnverifiableError as exc:
         raise _write_raised("add_node", exc) from None
     except (ValueError, NodeIdentityConflict) as exc:
@@ -1201,7 +1302,7 @@ def add_edge(
             # #927: see add_node.
             landed = not graph_write_failed(response.get("stores") or {})
             if landed:
-                _meter_call(ctx, auth, "/api/edges")
+                _meter_call(ctx, auth, "/api/edges", in_write_lock=True)
     except IdentityUnverifiableError as exc:
         raise _write_raised("add_edge", exc) from None
     except (ValueError, NodeIdentityConflict, EdgeIdentityConflict) as exc:
@@ -1243,8 +1344,13 @@ def record_versions_endpoint(
     from opencrab.auth import principal_scope
     from opencrab.versions import entry
 
+    def plan() -> WritePlan | None:
+        return entry.plan_versions(
+            payload, graph=ctx.graph, docs=ctx.docs, vector=ctx.vector, sql=ctx.sql, principal=auth.principal
+        )
+
     try:
-        with principal_scope(auth.principal), write_lock():
+        with principal_scope(auth.principal), prepared_write("rest: record_versions", plan, write_lock):
             response = entry.record(payload, graph=ctx.graph, docs=ctx.docs, vec=ctx.vector, sql=ctx.sql,
                                     principal=auth.principal, channel="rest", hybrid=ctx.hybrid)
     except Exception as exc:  # noqa: BLE001 -- 예외 원문을 응답과 기록에 싣지 않는다(관측 규칙)
@@ -1321,6 +1427,9 @@ def list_nodes(
     That is deliberate: this payload drives a rendered subgraph, so sizing and
     "N links" labels should describe what is on screen. Callers needing true
     degree must count edges themselves.
+
+    ``truncated`` is present and true when the scope has more nodes than
+    ``NODE_VIZ_LIMIT`` (#995).
     """
     # export_nodes_scoped/export_edges_scoped are the #147 authorization-scoped
     # counterparts of export_nodes/export_edges (opencrab/stores/_graph_protocol.py)
@@ -1331,7 +1440,7 @@ def list_nodes(
         # #895: the scope read is a store read too, so its failure gets the
         # same safe 500 body as the graph reads below (as in list_edges).
         scope_list = sorted(read_scope(ctx.sql, auth.principal))
-        raw = ctx.graph.export_nodes_scoped(scope_list, limit=NODE_VIZ_LIMIT)
+        raw = ctx.graph.export_nodes_scoped(scope_list, limit=NODE_VIZ_LIMIT + 1) or []
 
         # Computed from the same edge set the graph view renders, so the two
         # endpoints stay consistent with each other.
@@ -1343,7 +1452,7 @@ def list_nodes(
                     degree_in_view[nid] = degree_in_view.get(nid, 0) + 1
 
         nodes = []
-        for item in (raw or []):
+        for item in raw[:NODE_VIZ_LIMIT]:
             props = item.get("props") or {}
             nid = _viz_node_id(props)
             if not nid:
@@ -1357,7 +1466,8 @@ def list_nodes(
                 "properties": visible,
                 "degree_in_view": degree_in_view.get(nid, 0),
             })
-        return {"nodes": nodes, "total": len(nodes)}
+        cut = {"truncated": True} if len(raw) > NODE_VIZ_LIMIT else {}
+        return {"nodes": nodes, "total": len(nodes), **cut}
     except Exception as exc:
         # #895: 응답에는 고정 문구와 형 이름만 싣는다(#168). 원인과 추적은 safe_tool_error가 운영 기록에 남긴다.
         raise HTTPException(status_code=500, detail=safe_tool_error("list_nodes", exc)) from None
@@ -1368,12 +1478,13 @@ def list_edges(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
-    """Return all edges for graph visualization."""
+    """Return at most ``EDGE_VIZ_LIMIT`` edges for graph visualization. ``truncated``
+    is present and true when the scope has more (#995)."""
     try:
         scope_list = sorted(read_scope(ctx.sql, auth.principal))
-        raw = ctx.graph.export_edges_scoped(scope_list, limit=EDGE_VIZ_LIMIT)
+        raw = ctx.graph.export_edges_scoped(scope_list, limit=EDGE_VIZ_LIMIT + 1) or []
         edges = []
-        for item in (raw or []):
+        for item in raw[:EDGE_VIZ_LIMIT]:
             src = item.get("source_props") or {}
             tgt = item.get("target_props") or {}
             from_id, to_id = _viz_node_id(src), _viz_node_id(tgt)
@@ -1386,7 +1497,8 @@ def list_edges(
                 "from_space": _viz_space(src),
                 "to_space": _viz_space(tgt),
             })
-        return {"edges": edges, "total": len(edges)}
+        cut = {"truncated": True} if len(raw) > EDGE_VIZ_LIMIT else {}
+        return {"edges": edges, "total": len(edges), **cut}
     except Exception as exc:
         # #895: list_nodes와 같은 응답 규칙이다.
         raise HTTPException(status_code=500, detail=safe_tool_error("list_edges", exc)) from None

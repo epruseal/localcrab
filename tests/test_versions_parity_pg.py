@@ -128,7 +128,8 @@ def test_finalize_reporting(written, mode):
                                                      set(), True, 1, 0, sql=env.sql, version_input=sent))
     assert reports[0] == reports[1]
     if mode == 'plain':
-        assert set(reports[1]) == {'node_del', 'chunk_del', 'edge_del', 'vec_orphan_del', 'doc_orphan_del'}
+        assert set(reports[1]) == {'node_del', 'chunk_del', 'edge_del', 'vec_orphan_del', 'doc_orphan_del',
+                                   'delete_failed', 'delete_deferred'}
     else:
         assert reports[1]['versions_absent'] == (sorted(ids) if mode == 'empty' else [ids[1]])
     assert pg.snapshot() == before

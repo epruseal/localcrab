@@ -31,7 +31,7 @@ from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.common.timefmt import now_iso
 from opencrab.grammar.validator import validate_edge, validate_node, validate_node_properties
 from opencrab.observability.db_errors import redacted_chain_text
-from opencrab.observability.error_origin import receipt_text
+from opencrab.observability.error_origin import receipt_text, type_or_action
 from opencrab.pack.write_gate import (
     EDGE_STAMPED,
     NODE_STAMPED,
@@ -46,6 +46,7 @@ from opencrab.pack.write_gate import (
 )
 from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores._pg_uow import common_pg_uow
+from opencrab.stores._prepared_embeddings import embedded_first
 from opencrab.stores._single_file import (
     PackWriteRejectedError,
     RollbackOnlyError,
@@ -78,8 +79,9 @@ def _safe_store_status(exc: Exception) -> str:
     being recognized there. 독립 호출의 경고는 기존 예외 정보를 유지한다.
     예외: 임베딩 준비 실패와 벡터 쓰기 실패의 경고는 예외 형 연쇄만 싣는다(#906).
     로더 내부 표식이 켜진 경로는 고정 사유 코드만 기록한다.
+    ``OperatorActionError``는 이 저장소가 쓴 고정 문장이므로 형 이름 뒤에 싣는다(#947).
     """
-    return f"error: {type(exc).__name__}"
+    return f"error: {type_or_action(exc)}"
 
 
 def validate_node_input(
@@ -125,6 +127,24 @@ def validate_node_input(
     prop_result = validate_node_properties(node_type, props)
     prop_result.raise_node_grammar_error()
     return props
+
+
+def node_write_conflicts(
+    graph: Any, node_type: str, node_id: str, props: dict[str, Any], space: str
+) -> bool:
+    """그래프가 이 노드를 신원 충돌로 거부할지 임베딩하기 전에 읽어 본다(#331).
+
+    읽기로 판정할 수 없으면 거짓이다. 판정은 그래프 쓰기가 다시 한다.
+    """
+    if graph is None or not graph.available:
+        return False
+    try:
+        # 쓰기를 받지 않는 그래프는 그 이유를 먼저 알린다. 그 오류는 그래프 쓰기가 낸다.
+        graph._require_write_available()
+        stored = graph.get_node_digest(node_id)
+        return isinstance(stored, str) and stored != prepare_node(node_type, node_id, props, space)[3]
+    except Exception:  # noqa: BLE001 -- 그래프 쓰기가 같은 오류를 정해진 자리에서 낸다.
+        return False
 
 
 class OntologyBuilder:
@@ -393,6 +413,15 @@ class OntologyBuilder:
         if reason:
             raise identity_rejection("node", node_id, reason)
 
+        embeds = write_vector and not _atomic_inner and self._vec is not None and self._vec.available
+        if embeds and _expected_current_digest is None and node_write_conflicts(
+            self._graph, node_type, node_id, props, space
+        ):
+            raise NodeIdentityConflict(f"node identity conflict: {node_id}")
+        from opencrab.ontology.bm25 import _node_text
+
+        text = _node_text({"node_id": node_id, "node_type": node_type, "properties": props})
+
         required = [self._graph, self._docs, self._sql]
         if self._vec is not None:
             required.append(self._vec)
@@ -407,12 +436,9 @@ class OntologyBuilder:
                 raise RuntimeError("builder vector must be prepared before the shared unit")
             prepared = None
             if write_vector and self._vec is not None and self._vec.available:
-                from opencrab.ontology.bm25 import _node_text
-
-                vector_text = _node_text({"node_id": node_id, "node_type": node_type, "properties": props})
-                if vector_text.strip():
+                if text.strip():
                     try:
-                        prepared = self._vec.prepare_upsert_vectors([vector_text])
+                        prepared = self._vec.prepare_upsert_vectors([text])
                     except Exception as exc:
                         if _loader_write:
                             logger.warning("노드 쓰기 %s/%s/%s reason=embedding_preparation_failed", space, node_type, node_id)
@@ -476,6 +502,30 @@ class OntologyBuilder:
                         output["stores"][key] = "error: rolled back"
             return output
 
+        embeds = embeds and bool(text.strip()) and self._graph is not None and self._graph.available
+        with embedded_first(self._vec if embeds else None, [text]):
+            return self._write_node_legs(
+                principal, space, node_type, node_id, props, text, write_vector=write_vector,
+                _expected_current_digest=_expected_current_digest, _atomic_inner=_atomic_inner,
+                _precomputed_vector=_precomputed_vector, _loader_write=_loader_write,
+            )
+
+    def _write_node_legs(
+        self,
+        principal: Any,
+        space: str,
+        node_type: str,
+        node_id: str,
+        props: dict[str, Any],
+        text: str,
+        *,
+        write_vector: bool,
+        _expected_current_digest: str | None,
+        _atomic_inner: bool,
+        _precomputed_vector: Any,
+        _loader_write: bool,
+    ) -> dict[str, Any]:
+        """검사를 마친 노드를 저장소마다 차례로 쓴다. 실패는 영수증에 적는다."""
         receipt_id = f"rcpt_{uuid.uuid4().hex[:12]}"
         receipt_ts = now_iso()
 
@@ -635,8 +685,6 @@ class OntologyBuilder:
             output["stores"]["vector"] = "skipped (raw copy)"
         elif self._vec is not None and self._vec.available:
             try:
-                from opencrab.ontology.bm25 import _node_text
-                text = _node_text({"node_id": node_id, "node_type": node_type, "properties": props})
                 if text.strip():
                     meta = {
                         "pack_id": str(props.get("pack_id") or ""),

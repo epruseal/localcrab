@@ -63,6 +63,18 @@ def lock_data_dir() -> str:
     return data_dir
 
 
+def write_lock_data_dir() -> str:
+    """The data directory whose ``write.lock`` this thread holds, else ``lock_data_dir()`` (#947).
+
+    Some callers name the directory of the lock. The directory that a write is checked
+    against must be the one whose lock excludes the other writers.
+    """
+    for path in reversed(getattr(_held, "locks", {})):
+        if os.path.basename(path) == "write.lock":
+            return os.path.dirname(path)
+    return lock_data_dir()
+
+
 def default_lock_wait_timeout() -> float:
     """Seconds to wait for a named file lock when the caller omits ``timeout``.
 
@@ -423,7 +435,7 @@ def cancel_write_lock_waits(cancelled: bool = True) -> None:
 
 
 def _acquire(
-    fh: BinaryIO, *, shared: bool, timeout: float | None, cancelled: TimeoutError | None = None
+    fh: BinaryIO, *, shared: bool, timeout: float, cancelled: TimeoutError | None = None
 ) -> None:
     # ``cancelled`` is the error of a wait that a stopping server ends. None means that
     # nothing but the timeout ends the wait.
@@ -434,12 +446,6 @@ def _acquire(
     # there is no single holder to name.
     if os.name != "nt":
         operation = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-        if timeout is None:
-            fcntl.flock(fh, operation)
-            if not shared:
-                _record_holder(fh)
-            return
-
         deadline = monotonic() + timeout
         while True:
             try:
@@ -465,7 +471,7 @@ def _acquire(
         fh.write(b"\0")
         fh.flush()
     fh.seek(0)
-    deadline = None if timeout is None else monotonic() + timeout
+    deadline = monotonic() + timeout
     while True:
         try:
             msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
@@ -475,9 +481,6 @@ def _acquire(
         except OSError as exc:
             if cancelled is not None and _write_lock_waits_cancelled:
                 raise cancelled from exc
-            if deadline is None:
-                sleep(0.1)
-                continue
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise TimeoutError("timed out waiting for Windows file lock") from exc

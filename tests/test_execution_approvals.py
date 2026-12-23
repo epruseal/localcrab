@@ -66,6 +66,7 @@ def sql_store(request, tmp_path):
         _drop_pg_schema(admin_engine, schema)
         pytest.skip(f"PG 테스트 DB 접속 불가: {dsn!r}")
     yield store
+    store.close()
     _drop_pg_schema(admin_engine, schema)
 
 

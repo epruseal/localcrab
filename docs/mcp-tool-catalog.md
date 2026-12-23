@@ -90,6 +90,32 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 
 재현 명령은 아래 "재현 명령" 절의 판본 읽기 항목이다.
 
+## 상한과 잘림 표시 (#994, #995)
+
+아래 도구는 상한까지만 돌려준다. 상한 안의 행은 저장 순서가 아니라 정해진 순서로 고른다. 읽을 수 있는
+범위에 행이 더 있으면 응답이 알린다. 표시 필드는 해당할 때만 생긴다.
+
+| 도구 | 상한 | 순서 | 더 있을 때 |
+|---|---|---|---|
+| `ontology_list_nodes` | `limit`(기본 100) | 노드 id | `total`이 전체 수다 |
+| `ontology_list_edges` | `limit`(기본 200) | 출발 id, 관계, 도착 id | `truncated: true`. `total`은 돌려준 수다 |
+| `ontology_impact` | `affected_nodes` 20개 | 두 방향과 여러 관계를 번갈아(#937) | `affected_nodes_truncated: true` |
+| 같음 | `affected_spaces`와 영향 분류는 이웃 50개 | 같음 | `affected_spaces_truncated: true` |
+| `ontology_lever_simulate` | 결과 관계 20개, 개념 10개 | 관계, 노드 id | `predicted_outcome_changes_truncated: true`, `affected_concepts_truncated: true` |
+
+- `limit`이 0이나 음수면 빈 쪽이다. 이때는 `truncated`를 넣지 않는다.
+- 순서는 모두 코드 포인트 순서이고 SQLite와 PostgreSQL이 같다.
+- `ontology_impact`의 `affected_spaces`에는 `affected_nodes`에 나오지 않은 이웃의 공간도 들 수 있다.
+- `ontology_list_edges`는 읽을 수 없는 행을 빼기 전에 잘림을 정한다. 그래서 `total`이 `limit`보다 작아도
+  `truncated`가 있을 수 있다. 뺀 수는 `property_decode_error_count`다.
+- `ontology_impact`와 `ontology_lever_simulate`는 그래프를 읽지 못하면 `graph_error`를 넣는다. 이때 빈
+  목록은 이웃이 없다는 뜻이 아니다. 없는 노드와 읽을 수 없는 노드는 같은 응답이고 `graph_error`가 없다.
+- REST `POST /api/impact`의 응답은 `ontology_impact`와 같다. REST `GET /api/nodes`와 `GET /api/edges`도
+  고정 상한에서 잘리면 `truncated: true`를 넣는다.
+
+재현: `"<워크트리>/.venv/bin/python" -m pytest tests/test_capped_graph_reads.py -q`(PostgreSQL 시험은
+`OPENCRAB_PG_TEST_URL`이 필요하다).
+
 ## 기존 읽기 도구와 판본 행 (#841, #809 R2)
 
 판본 쓰기(#839)는 개정본 노드(`vrev:`)와 그 내용 엣지를 일반 그래프 행으로 쓴다.
@@ -126,6 +152,7 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 - REST `/api/query`는 같은 인자 다섯을 요청 본문의 선택 필드로, CLI `query`는 `--valid-at`,
   `--known-at`, `--known-seq`, `--epoch`, `--valid-window`로 받는다(시간 인자는 #868). 세 입구는
   같은 해석 함수를 불러 같은 좌표에서 같은 판본을 고른다. 오류는 같은 이름이다. REST는 400 응답의 `detail`에 싣는다.
+  `read_scope_changed`만 503이다. 질의가 도는 동안 읽을 수 있는 팩이 거듭 빠졌다는 뜻이고, 다시 보내면 된다(#826).
   CLI는 종료 코드 1로 끝난다. `--json-envelope`나 `--json-output`을 주면 오류를 표준 출력
   JSON으로 내고, 주지 않으면 오류 이름과 설명을 한 줄로 낸다. `--known-seq`가 정수가
   아니어도 사용법 오류가 아니라 `invalid_known_seq`다.
@@ -157,6 +184,8 @@ by-pack 적재기)는 모두 `opencrab.versions.entry`를 거쳐 하나의 쓰�
   `{id, built_at}`, `built_at`은 오프셋을 적은 일시), `sources`, `items`다. 모든 줄의 `build`가 같아야
   한다. 팩마다 마지막 적재 빌드를 기록하고 그보다 옛 빌드(같은 시각의 다른 빌드 포함)는
   `version_build_stale`로 거부한다(W-T05b). 기록 대조와 갱신은 각 줄의 쓰기 트랜잭션 안에서 한다.
+  모든 줄은 호출이 시작할 때의 팩 세대에만 쓴다. 도중에 팩이 지워지고 다시 만들어지면 그 줄에서
+  `pack_write_rejected`로 멈춘다(#1001). 지워지기만 했거나 줄 사이에 남의 팩이 됐으면 `not_found`다.
   첫 거부에서 멈추고 앞 줄의 확정은 남는다. 보고의 `version_ids`는 쓴 판본과 `unchanged` 판본의 id
   전부이고, 외부 오케스트레이터가 `incremental_finalize(version_input=...)`에 넘긴다.
   `--fill-expected`는 원자료를 권위로 삼는 전량 재적재용이다. `expected`가 없는 `record` 항목만 채우고

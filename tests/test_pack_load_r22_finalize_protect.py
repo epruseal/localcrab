@@ -561,7 +561,8 @@ def test_no_conflict_means_no_precheck_output(tmp_path, monkeypatch, layout):
         assert _doc_spaces(env, "n3") == set() and "n3" not in _vector_ids(env)
         assert "c3" not in (_vector_ids(env) | _source_ids(env))
         assert res == {"node_del": 1, "chunk_del": 1, "edge_del": 0,
-                       "vec_orphan_del": 2, "doc_orphan_del": 1}, res
+                       "vec_orphan_del": 2, "doc_orphan_del": 1,
+                       "delete_failed": 0, "delete_deferred": 0}, res
     finally:
         env.close()
 
@@ -650,8 +651,8 @@ def test_candidate_whose_type_changed_after_the_snapshot_is_kept(tmp_path, monke
 def test_input_node_without_a_graph_row_holds_its_chunk_source_and_slot(tmp_path, monkeypatch, layout):
     """노드는 입력에 남고 같은 id 청크만 빠졌는데 재판정 전에 그래프 행이 사라지면 원본과 슬롯을 남긴다.
 
-    원본을 지우고 슬롯만 남기면 소유 행 없는 슬롯이 된다. 슬롯을 지우면 그 사이 다른 팩이 같은 id 로
-    쓴 슬롯을 지울 수 있다. 그래프 행이 돌아온 다음 실행은 원본만 지우고 슬롯을 남긴다.
+    원본을 지우고 슬롯만 남기면 소유 행 없는 슬롯이 된다. 그래프 행이 돌아온 다음 실행은 원본만 지우고
+    슬롯을 남긴다.
     """
     env = _Env(layout, tmp_path / layout, monkeypatch)
     try:
@@ -660,12 +661,15 @@ def test_input_node_without_a_graph_row_holds_its_chunk_source_and_slot(tmp_path
         live = _live(env)
         assert "n4" in live["chunks"] and "n4" in live["vec_ids"] and "n4" in live["nodes"], "전제"
         taken = _take_node_row(env, "n4")
-        # 정상 청크 c8 도 같은 실행에서 지워 경고와 첫 쓰기의 순서를 비교한다.
-        nodes, chunks = set(live["nodes"]), set(live["chunks"]) - {"n4", "c8"}
+        # 정상 청크 c8 과 정상 노드 n7 도 같은 실행에서 지워 경고와 첫 쓰기의 순서를 비교한다. n7 의 doc 행
+        # 삭제가 첫 쓰기이므로, 경고가 doc 축 뒤 벡터 단계 앞으로 밀려도 드러난다(#747).
+        nodes, chunks = set(live["nodes"]) - {"n7"}, set(live["chunks"]) - {"n4", "c8"}
 
         events, handler = _capture(env, monkeypatch)
         res = _run_logged(env, live, nodes, chunks, events, handler)
         assert _reasons(events, "n4") == ["input_node_missing"], events
+        first_write = next(e for e in events if e[0] == "write")
+        assert first_write[1] == "docs.delete_node_doc" and "n7" in first_write[2], events
         _assert_warning_precedes_writes(events, "n4", "input_node_missing", "c8")
         assert "n4" in _source_ids(env), "그래프 행 없는 입력 노드 id 의 원본을 지웠다"
         assert "n4" in _vector_ids(env), "입력 노드 id 의 슬롯을 지웠다"
@@ -810,6 +814,25 @@ def test_candidate_with_an_unreadable_incident_edge_is_kept(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("layout", _LAYOUTS)
+def test_unreadable_edge_wins_over_a_vanished_input_chunk(tmp_path, monkeypatch, layout):
+    """인접 엣지 해석 실패와 입력 청크 원본 소실이 겹치면 첫 사유 `owner_unreadable` 만 알린다(#747)."""
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _seed_write(env, lambda: env.docs.upsert_source("n5", "본문 n5", {"pack_id": PACK}))
+        live = _live(env)
+        _seed_write(env, lambda: env.docs.delete_sources_with_state(["n5"]))
+        assert "n5" in live["chunks"] and "n5" not in _source_ids(env), "전제"
+        _raw(env, "UPDATE graph_edges SET properties=? WHERE from_id='n4' AND to_id='n5'", (_DUPLICATE,))
+        events, handler = _capture(env)
+        _run_logged(env, live, set(live["nodes"]) - {"n5"}, set(live["chunks"]), events, handler)
+        assert _reasons(events, "n5") == ["owner_unreadable"], events
+        assert "n5" in _graph_ids(env) and _doc_spaces(env, "n5") == {"resource"} and "n5" in _vector_ids(env)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
 @pytest.mark.parametrize("change,expected", [("anchor", "anchor"), ("type", "type_changed")])
 def test_foreign_edge_on_a_protected_candidate_is_unchanged(tmp_path, monkeypatch, layout, change, expected):
     """보호 후보에 실제로 걸린 다른 팩 엣지는 마감 전후로 같다(A4)."""
@@ -889,7 +912,8 @@ def test_reconciliation_survives_a_second_available_read_failure(tmp_path, monke
         out = capsys.readouterr().out
         # 입력에서 빠진 노드와 청크의 벡터는 둘 다 고아 정리가 지운다.
         assert res == {"node_del": 1, "chunk_del": 1, "edge_del": 0,
-                       "vec_orphan_del": 2, "doc_orphan_del": 1}, res
+                       "vec_orphan_del": 2, "doc_orphan_del": 1,
+                       "delete_failed": 0, "delete_deferred": 0}, res
         assert "n8" not in _vector_ids(env) and "c8" not in _vector_ids(env)
         c = pack_load.pack_live_counts(PACK, env.graph, env.docs, env.vec)
         vec_part = ("vec ? (기대 14, 미확인)" if stateful
@@ -897,7 +921,8 @@ def test_reconciliation_survives_a_second_available_read_failure(tmp_path, monke
         assert out == (
             f"  [{PACK}] 3원 대사: graph {c['nodes']} (by-pack 7 {c['nodes'] - 7:+d}) / "
             f"doc {c['docs']} (by-pack 7 {c['docs'] - 7:+d}) / {vec_part}\n"
-            f"  [{PACK}] 증분 삭제: 노드 1 / 청크 1 / 엣지 0 / 벡터고아 2 / doc고아 1\n"
+            f"  [{PACK}] 증분 삭제: 노드 1 / 청크 1 / 엣지 0 / 벡터고아 2 / doc고아 1 / "
+            f"실패 0 / 보류 0\n"
         ), out
     finally:
         env.close()
@@ -982,6 +1007,24 @@ def _reopen(template, d, monkeypatch):
     return env
 
 
+def _finalize_with_deep_edge(tmp_path, monkeypatch, template, depth):
+    """n4-n5 엣지 속성의 중첩 깊이를 `depth` 로 만들고 n5 와 정상 후보 n7 을 입력에서 빼 마감한다.
+
+    반환: (n5 의 (그래프 행, doc 행, 슬롯) 존재 여부, 사건 목록).
+    """
+    env = _reopen(template, tmp_path / f"{template.layout}-edge-{depth}", monkeypatch)
+    try:
+        live = _live(env)
+        _set_props(env, "graph_edges", "from_id=? AND to_id=?", ("n4", "n5"), deep=_nested_list(depth - 1))
+        events, handler = _capture(env, monkeypatch)
+        _run_with_low_limit(env, live, set(live["nodes"]) - {"n5", "n7"}, events, handler)
+        state = ("n5" in _graph_ids(env), bool(_doc_spaces(env, "n5")), "n5" in _vector_ids(env))
+        assert "n7" not in _graph_ids(env), "정상 후보를 지우지 않았다"
+        return state, events
+    finally:
+        env.close()
+
+
 def _finalize_with_deep_node(tmp_path, monkeypatch, template, depth):
     """n6 속성 객체의 중첩 깊이를 `depth` 로 만들고 n6 과 정상 후보 n7 을 입력에서 빼 마감한다.
 
@@ -1043,6 +1086,24 @@ def test_properties_deeper_than_the_recursion_limit_are_kept(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("layout", _LAYOUTS)
+def test_candidate_kept_for_its_depth_is_deleted_under_a_higher_limit(tmp_path, monkeypatch, layout):
+    """회수: 깊이 때문에 보호된 후보는 재귀 한도가 더 높은 다음 실행이 지운다(#758)."""
+    env = _Env(layout, tmp_path / layout, monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        live = _live(env)
+        nodes = set(live["nodes"]) - {"n6"}
+        _set_props(env, "graph_nodes", "node_id=?", ("n6",), deep=_nested_list(_LOW_LIMIT_SPAN + 50))
+        events, handler = _capture(env)
+        _run_with_low_limit(env, live, nodes, events, handler)
+        assert _reasons(events, "n6") == ["props_unreadable"] and "n6" in _graph_ids(env), events
+        _finalize(env, _live(env), nodes, set(live["chunks"]))
+        assert "n6" not in _graph_ids(env) | _vector_ids(env) and _doc_spaces(env, "n6") == set()
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
 def test_no_depth_leaves_a_graph_row_without_its_doc_rows_and_slot(tmp_path, monkeypatch, layout):
     """경계: 깊이 3부터 `_LOW_LIMIT_SPAN` 까지 어느 깊이에서도 그래프 행만 남지 않는다(#750).
 
@@ -1056,6 +1117,32 @@ def test_no_depth_leaves_a_graph_row_without_its_doc_rows_and_slot(tmp_path, mon
         _assert_consistent(state, events, depth)
         seen[depth] = state
     assert set(seen.values()) == {_GONE, _KEPT}, seen
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_no_edge_depth_leaves_a_graph_row_without_its_doc_rows_and_slot(tmp_path, monkeypatch, layout):
+    """경계: 인접 엣지의 깊이도 노드 속성과 같다. 어느 깊이에서도 그래프 행만 남지 않는다(#758).
+
+    보호 경계를 이분 탐색으로 찾고 그 둘레를 차례로 검사한다. 노드 쪽 전수 시험이 단조성을 보인다.
+    """
+    template = _initial_template(tmp_path, monkeypatch, layout)
+    seen = {}
+
+    def probe(depth):
+        if depth not in seen:
+            state, events = _finalize_with_deep_edge(tmp_path, monkeypatch, template, depth)
+            assert state in (_GONE, _KEPT), f"깊이 {depth}: 혼합 상태 {state}, {events}"
+            assert _reasons(events, "n5") == (["owner_unreadable"] if state == _KEPT else []), (depth, events)
+            seen[depth] = state
+        return seen[depth]
+
+    low, high = 3, _LOW_LIMIT_SPAN
+    assert (probe(low), probe(high)) == (_GONE, _KEPT)
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (middle, high) if probe(middle) == _GONE else (low, middle)
+    for depth in range(max(3, low - 8), high + 9):
+        probe(depth)
 
 
 @pytest.mark.parametrize("layout", _LAYOUTS)
@@ -1335,10 +1422,10 @@ def test_foreign_graph_does_not_keep_owned_stale_chunk_slot(tmp_path, monkeypatc
             if slot == "lookup_failed" and "o1" in ids:
                 raise RuntimeError("injected owner lookup failure")
             return owners(conn, ids)
-        def remove(ids):
+        def remove(ids, **kwargs):
             if "o1" in ids and slot == "delete_failed":
                 raise RuntimeError("injected vector delete failure")
-            result = delete(ids)
+            result = delete(ids, **kwargs)
             if "o1" in ids and slot == "crash":
                 raise Interrupted()
             return result

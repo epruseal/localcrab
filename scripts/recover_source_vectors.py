@@ -14,13 +14,14 @@ import os
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from opencrab.auth import Principal, principal_scope, require_local_principal
 from opencrab.locking import write_lock
+from opencrab.pack.prepared_write import WritePlan, prepared_write
 from opencrab.pack.write_gate import authorize
 from opencrab.stores._graph_common import decode_properties
 from opencrab.stores._vector_base import sanitize_metadata, slot_owner
@@ -253,6 +254,27 @@ def validate_manifest_targets(manifest: dict[str, Any], approved_ids: list[str])
     return checked
 
 
+def planned_texts(
+    reader: SourceReader, vector: Any, sql: Any, principal: Principal, targets: list[dict[str, Any]]
+) -> Iterator[list[str]]:
+    """The texts that ``apply`` embeds. It embeds them before the lock (#331).
+
+    ``apply`` stops at the first target that these checks refuse, so the plan
+    stops there too. No text of a pack that the user cannot write is embedded.
+    """
+    for target in targets:
+        try:
+            source, pack_id, source_digest = checked_source(reader, target["id"])
+            authorize(sql, principal, pack_id)
+            _row, vector_digest = checked_vector(vector, target["id"], pack_id)
+        except (RecoveryError, PermissionError, LookupError):
+            return
+        if target["state"] == "planned":
+            if (source_digest, vector_digest) != (target["source_digest"], target["vector_digest"]):
+                return
+            yield [source.text]
+
+
 def apply(
     approved: Path,
     run_dir: Path,
@@ -284,7 +306,10 @@ def apply(
     manifest["backup"] = backup
     write_manifest(manifest_path, manifest)
     _event(event, "backup_verified")
-    with principal_scope(principal), lock_factory():
+    with principal_scope(principal), prepared_write(
+        "recover: source vectors", lambda: WritePlan(vector, planned_texts(reader, vector, sql, principal, targets)),
+        lock_factory,
+    ):
         _event(event, "lock_entered")
         if manifest.get("principal_digest") != _digest({"user_id": principal.user_id, "is_local": principal.is_local}):
             raise RecoveryError("principal changed before apply lock")

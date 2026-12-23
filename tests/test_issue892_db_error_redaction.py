@@ -808,7 +808,8 @@ def test_pg_lifespan_reconciliation_query_failure(records, monkeypatch, app_kind
         else:
             import apps.api.main as api
 
-            monkeypatch.setattr(api, "_build_context", lambda: type("Ctx", (), {"sql": None, "graph": None})())
+            ctx = type("Ctx", (), {"sql": None, "graph": None, "records": api._RecordQueue()})()
+            monkeypatch.setattr(api, "_build_context", lambda: ctx)
             monkeypatch.setattr(api, "_close_context", lambda ctx: None)
             monkeypatch.setattr(api, "assert_registry_covers_graph", failing_check)
             app = FastAPI(lifespan=api.lifespan)

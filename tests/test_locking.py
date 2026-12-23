@@ -5,10 +5,12 @@ from __future__ import annotations
 import errno
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 
 import pytest
 
@@ -35,49 +37,47 @@ def test_file_lock_releases_after_exception(tmp_path):
         pass
 
 
+# 잠금을 쥐려 할 때와 쥐었을 때 한 줄씩 알리고, 표준 입력이 닫힐 때까지 쥔다. 부모는 시간을 재지 않고
+# 그 줄을 기다리므로 자식의 기동이 느린 장치에서도 결과가 같다(이슈 #998). 시한을 직접 주어, 첫 줄 뒤에
+# 설정을 읽느라 늦어지지 않게 한다.
+_HOLDER = """
+import sys
+from opencrab.locking import file_lock
+print('trying', flush=True)
+with file_lock('write.lock', sys.argv[1], timeout=60):
+    print('held', flush=True)
+    sys.stdin.read()
+"""
+
+
+@contextmanager
+def _child_holder(data_dir):
+    # 부모의 환경을 물려주고 이 체크아웃을 절대경로로 가리킨다(이슈 #218).
+    env = {**os.environ, "PYTHONPATH": os.path.dirname(os.path.dirname(os.path.abspath(__file__)))}
+    child = subprocess.Popen([sys.executable, "-c", _HOLDER, str(data_dir)], env=env, text=True,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        yield child
+    finally:
+        child.stdin.close()
+        child.wait()
+        child.stdout.close()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX timeout behavior")
 def test_file_lock_honors_timeout(tmp_path):
-    script = """
-import sys, time
-from opencrab.locking import file_lock
-with file_lock('write.lock', sys.argv[1]):
-    open(sys.argv[2], 'w').close()
-    time.sleep(0.35)
-"""
-    marker = tmp_path / "held"
-    env = {"PYTHONPATH": "."}
-    first = subprocess.Popen([sys.executable, "-c", script, str(tmp_path), str(marker)], env=env)
-    try:
-        deadline = time.monotonic() + 2
-        while not marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert marker.exists()
+    with _child_holder(tmp_path) as child:
+        assert [child.stdout.readline(), child.stdout.readline()] == ["trying\n", "held\n"]
         with pytest.raises(TimeoutError):
             with file_lock("write.lock", str(tmp_path), timeout=0.05):
                 pass
-    finally:
-        first.wait(timeout=2)
 
 
 def test_file_lock_honors_timeout_for_other_thread(tmp_path):
-    ready = threading.Event()
-    release = threading.Event()
-
-    def hold_lock():
-        with file_lock("write.lock", str(tmp_path)):
-            ready.set()
-            release.wait(timeout=2)
-
-    holder = threading.Thread(target=hold_lock)
-    holder.start()
-    assert ready.wait(timeout=2)
-    try:
+    with _Holder("write.lock", str(tmp_path)):
         with pytest.raises(TimeoutError):
             with file_lock("write.lock", str(tmp_path), timeout=0.05):
                 pass
-    finally:
-        release.set()
-        holder.join(timeout=2)
 
 
 def test_file_lock_releases_process_guard_when_open_fails(tmp_path):
@@ -92,35 +92,23 @@ def test_file_lock_releases_process_guard_when_open_fails(tmp_path):
 
 
 def test_file_lock_serializes_subprocesses(tmp_path):
-    script = """
-import sys, time
-from opencrab.locking import file_lock
-with file_lock('write.lock', sys.argv[1]):
-    open(sys.argv[2], 'w').close()
-    time.sleep(0.35)
-"""
-    first_marker = tmp_path / "first"
-    second_marker = tmp_path / "second"
-    env = {"PYTHONPATH": "."}
-    first = subprocess.Popen(
-        [sys.executable, "-c", script, str(tmp_path), str(first_marker)], env=env
-    )
-    try:
-        deadline = time.monotonic() + 2
-        while not first_marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert first_marker.exists()
-
-        started = time.monotonic()
-        subprocess.run(
-            [sys.executable, "-c", script, str(tmp_path), str(second_marker)],
-            env=env,
-            check=True,
-        )
-        assert time.monotonic() - started >= 0.25
-        assert second_marker.exists()
-    finally:
-        first.wait(timeout=2)
+    with _child_holder(tmp_path) as first, _child_holder(tmp_path) as second:
+        # 둘 가운데 하나만 쥔다. 누가 먼저인지는 정해져 있지 않다.
+        assert [first.stdout.readline(), second.stdout.readline()] == ["trying\n", "trying\n"]
+        lines: queue.Queue = queue.Queue()
+        readers = [threading.Thread(target=lambda child=child: lines.put((child, child.stdout.readline())))
+                   for child in (first, second)]
+        for reader in readers:
+            reader.start()
+        holder, line = lines.get()
+        assert line == "held\n"
+        with pytest.raises(queue.Empty):
+            lines.get(timeout=0.3)
+        holder.stdin.close()
+        waiter, line = lines.get()
+        assert waiter is not holder and line == "held\n"
+        for reader in readers:
+            reader.join()
 
 
 def test_file_lock_creates_explicit_dir_and_normalizes_symlinks(tmp_path):
@@ -156,6 +144,10 @@ def test_file_lock_creates_explicit_dir_and_normalizes_symlinks(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# 부하가 큰 장치에서도 넉넉한 시한(초). 기본 잠금 시한(120초)보다는 짧다.
+_SLOW = 60
+
+
 class _Holder:
     """Hold a named file lock on a thread until told to let go."""
 
@@ -169,16 +161,17 @@ class _Holder:
     def _run(self) -> None:
         with file_lock(self.filename, self.data_dir):
             self.holding.set()
-            self.release.wait(timeout=5)
+            # 시한을 두지 않는다. 먼저 놓으면 부하가 큰 장치에서 재려는 호출이 잠금을 얻는다(이슈 #998).
+            self.release.wait()
 
     def __enter__(self) -> _Holder:
         self.thread.start()
-        assert self.holding.wait(timeout=5), "lock holder thread never acquired the lock"
+        assert self.holding.wait(timeout=_SLOW), "lock holder thread never acquired the lock"
         return self
 
     def __exit__(self, *exc: object) -> None:
         self.release.set()
-        self.thread.join(timeout=5)
+        self.thread.join(timeout=_SLOW)
 
 
 @pytest.fixture
@@ -200,7 +193,7 @@ def test_file_lock_omitted_timeout_is_bounded_not_infinite(tmp_path, short_write
             with file_lock("write.lock", str(tmp_path)):
                 pass
         elapsed = time.monotonic() - started
-        assert elapsed < 5, f"기본 타임아웃이 걸리지 않았다: {elapsed}s"
+        assert elapsed < _SLOW, f"기본 타임아웃이 걸리지 않았다: {elapsed}s"
 
 
 def test_acquire_file_lock_omitted_timeout_is_bounded(tmp_path, short_write_lock_timeout):
@@ -210,7 +203,7 @@ def test_acquire_file_lock_omitted_timeout_is_bounded(tmp_path, short_write_lock
         with pytest.raises(TimeoutError):
             acquire_file_lock("write.lock", str(tmp_path))
         elapsed = time.monotonic() - started
-        assert elapsed < 5, f"기본 타임아웃이 걸리지 않았다: {elapsed}s"
+        assert elapsed < _SLOW, f"기본 타임아웃이 걸리지 않았다: {elapsed}s"
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1.0])
@@ -279,7 +272,7 @@ def test_write_lock_for_own_file_lock_omitted_timeout_is_bounded(tmp_path, short
             with write_lock_for_store(_FakeStore(), own_file=True):
                 pass
         elapsed = time.monotonic() - started
-        assert elapsed < 5, f"own_file 락에 기본 타임아웃이 걸리지 않았다: {elapsed}s"
+        assert elapsed < _SLOW, f"own_file 락에 기본 타임아웃이 걸리지 않았다: {elapsed}s"
 
 
 def test_mcp_write_lock_uses_shared_default_timeout(tmp_path, short_write_lock_timeout, monkeypatch):
@@ -293,7 +286,7 @@ def test_mcp_write_lock_uses_shared_default_timeout(tmp_path, short_write_lock_t
             with _write_lock():
                 pass
         elapsed = time.monotonic() - started
-        assert elapsed < 5, f"_write_lock() 이 무제한으로 대기했다: {elapsed}s"
+        assert elapsed < _SLOW, f"_write_lock() 이 무제한으로 대기했다: {elapsed}s"
 
 
 # ---------------------------------------------------------------------------
@@ -319,47 +312,6 @@ def test_acquire_records_holder_on_polling_branch(tmp_path):
 
     datetime.fromisoformat(record["started_at"])  # 파싱되면 통과
     assert "purpose" not in record
-
-
-def test_acquire_records_holder_on_immediate_blocking_branch(tmp_path):
-    """정상(1b): `_acquire()`의 즉시 블로킹 분기(timeout=None)는 공개 진입점으로
-    도달 불가능하므로(둘 다 `_resolve_timeout()`이 항상 구체 float를 만들어
-    넘긴다), `_acquire()`를 직접 불러 이 분기를 강제로 태운다(v6 라운드 1 지적)."""
-    from opencrab.locking import _acquire, _lock_path, _open_lock, _release
-
-    lock_path = _lock_path("write.lock", str(tmp_path))
-    fh = _open_lock(lock_path)
-    try:
-        _acquire(fh, shared=False, timeout=None)
-        record = _read_raw_record(lock_path)
-    finally:
-        _release(fh)
-        fh.close()
-    assert record["pid"] == os.getpid()
-    from datetime import datetime
-
-    datetime.fromisoformat(record["started_at"])
-    assert "purpose" not in record
-
-
-def test_acquire_immediate_blocking_branch_shared_does_not_record(tmp_path):
-    """정상(1b의 shared 변형, 14절 c1의 유일한 검출 경로): `_acquire()`의 즉시
-    블로킹 분기(timeout=None)도, 공유 획득에서는 레코드를 쓰면 안 된다. 두
-    반환점의 `if not shared:` 가드는 서로 다른 두 줄이므로(v6 라운드 1 지적),
-    폴링 분기를 보는 테스트 3과는 별개로 이 분기 전용 검출 경로가 필요하다."""
-    from opencrab.locking import _acquire, _lock_path, _open_lock, _release
-
-    lock_path = _lock_path("reader.lock", str(tmp_path))
-    sentinel = b"untouched-bytes"
-    with open(lock_path, "wb") as f:
-        f.write(sentinel)
-    fh = _open_lock(lock_path)
-    try:
-        _acquire(fh, shared=True, timeout=None)
-    finally:
-        _release(fh)
-        fh.close()
-    assert open(lock_path, "rb").read() == sentinel
 
 
 def test_shared_acquisition_never_records_holder(tmp_path):
@@ -405,7 +357,7 @@ def test_dispatch_tool_write_purpose_reaches_the_record(tmp_path, monkeypatch, b
 
     def _blocking_write_tool(**kwargs):
         entered.set()
-        release.wait(timeout=5)
+        release.wait()
         return {"ok": True}
 
     name = "ontology_add_node"
@@ -423,12 +375,12 @@ def test_dispatch_tool_write_purpose_reaches_the_record(tmp_path, monkeypatch, b
         )
         worker.start()
         try:
-            assert entered.wait(timeout=5), "쓰기 도구 본문에 들어가지 않았다"
+            assert entered.wait(timeout=_SLOW), "쓰기 도구 본문에 들어가지 않았다"
             record = _read_raw_record(lock_path)
             assert record["purpose"] == f"mcp tool: {name}"
         finally:
             release.set()
-            worker.join(timeout=5)
+            worker.join(timeout=_SLOW)
     finally:
         _REGISTRY[name] = original
 

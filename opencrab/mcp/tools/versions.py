@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from ._registry import AccessTier, tool
@@ -150,7 +151,16 @@ def _record_error(exc: Exception) -> dict[str, Any]:
     return refused.payload if refused is not None else entry.failure("mcp", exc)
 
 
-@tool("ontology_record_versions", WRITE_SCHEMA, order=22, access=AccessTier.WRITE, writes=True,
+def _plan_record(get_context: Callable[[], dict[str, Any]], batch: Any) -> Any:
+    from opencrab.auth import current_principal
+    from opencrab.versions.entry import plan_versions
+
+    ctx = get_context()
+    return plan_versions(batch, graph=ctx["graph"], docs=ctx["docs"], vector=ctx["vector"], sql=ctx["sql"],
+                         principal=current_principal())
+
+
+@tool("ontology_record_versions", WRITE_SCHEMA, order=22, access=AccessTier.WRITE, writes=True, plan=_plan_record,
       execution_error=_record_error)
 def ontology_record_versions(batch: Any) -> dict[str, Any]:
     """판본 묶음 하나를 쓴다(#808 U2, #848). 성공 응답 또는 14절 오류 객체를 돌려준다.
