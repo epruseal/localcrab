@@ -321,6 +321,18 @@ def test_rerank_in_steps_picks_the_same_rows(extra):
     assert set(got) == _rerank_at_once(cache, cand, qvec, 10)
 
 
+def test_rerank_ranks_a_zero_row_above_opposite_rows():
+    """영벡터의 점수는 0이다. 나머지가 모두 질의의 반대쪽이면 영벡터가 가장 먼저 뽑힌다."""
+    cache = _quantized(200, 32)
+    cache.q8 = -np.abs(cache.q8.astype(np.int16)).astype(np.int8)
+    zero = int(np.flatnonzero(cache.slots == 100)[0])  # `_quantized` puts the zero vector in slot 100
+    cand, qvec = np.arange(200), [1.0] * 32
+    with np.errstate(all="raise"):
+        got = SqliteVecStore._ann_rerank_candidates(None, cache, cand, qvec, 10)
+    assert f"n{zero}" in got
+    assert set(got) == _rerank_at_once(cache, cand, qvec, 10)
+
+
 def test_rerank_holds_the_float_rows_of_one_step_only():
     dim = 256
     step = sqlite_vec_store._ANN_RERANK_ROWS
