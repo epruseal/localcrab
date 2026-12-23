@@ -17,7 +17,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 - `server/discover`: resultType/supportedVersions/capabilities/instructions/ttlMs/`cacheScope: "public"` + `_meta.serverInfo`.
 - `tools/list`: resultType, ttlMs, **`cacheScope: "private"`** (#150 — 목록이 principal 별로 달라 공유 캐시 금지), 결정적 순서(레지스트리 `order=` 고정), 단일 페이지(`nextCursor` 없음, 임의 cursor 제시는 -32602).
-- `tools/call`: resultType, `isError` (도구가 예외를 던진 경우와 예외 없이 최상위 `{"error": ...}` 를 반환한 경우, 또는 `pack_ingest`가 `status: "partial"`을 반환한 경우 true). `ontology_add_node`와 `ontology_add_edge`는 그래프 저장소가 쓰기를 확인하지 않으면(`stores.graph`가 `ok`나 `ok (...)`가 아니면) 영수증에 고정 문구의 최상위 `error`를 더해 돌려준다(#925). 그래서 이 규칙으로 실패가 된다. 영수증의 다른 필드는 그대로다. 필수 저장소는 그래프 하나다. 선택 저장소(docs, sql, vector)만 실패하고 그래프에 남은 쓰기는 성공이며 `stores`가 그 상태를 알린다. 단일 SQLite 파일과 PostgreSQL 작업 단위에서는 노드의 docs, sql, vector 실패와 엣지의 sql 실패가 그래프 쓰기까지 되돌리므로 실패다. 팩이 삭제 대기이거나 새 세대로 바뀌어 거부한 쓰기의 영수증에는 `refused: "pack_changed"`가 더 있다(#952). `pack_id`를 생략했고 기본 팩이 삭제 대기이면 쓰기를 시작하기 전에 거부하므로 영수증이 없다. 그때는 `error`에 예외 형 이름 `PackStateChangedError`가 있다. 재현: `pytest tests/test_issue925_graph_write_is_error.py tests/test_issue948_rest_source_write_status.py`. `pack_create`는 요청한 노드, 엣지, 원문 중 저장되지 않은 것이 있으면 최상위 `error`와 `registry_status: "ready"`를 더해 돌려주므로 두 세대 모두 실패가 된다(#928). 자세한 규칙은 아래 "pack_create의 일부 저장과 끊긴 생성"에 있다. `harness_promotion_apply`는 `dry_run`이 아닌 적용에서 저장되지 않은 노드나 엣지가 하나라도 있으면 최상위 `error`를 더해 돌려주므로 실패가 된다(#613). 자세한 규칙은 아래 "harness_promotion_apply의 일부 저장"에 있다. 미지 도구는 **-32602** (legacy 는 종전대로 -32601).
+- `tools/call`: resultType, `isError` (도구가 예외를 던진 경우와 예외 없이 최상위 `{"error": ...}` 를 반환한 경우, 또는 `pack_ingest`가 `status: "partial"`을 반환한 경우 true). `ontology_add_node`와 `ontology_add_edge`는 그래프 저장소가 쓰기를 확인하지 않으면(`stores.graph`가 `ok`나 `ok (...)`가 아니면) 영수증에 고정 문구의 최상위 `error`를 더해 돌려준다(#925). 그래서 이 규칙으로 실패가 된다. 영수증의 다른 필드는 그대로다. 필수 저장소는 그래프 하나다. 선택 저장소(docs, sql, vector)만 실패하고 그래프에 남은 쓰기는 성공이며 `stores`가 그 상태를 알린다. 단일 SQLite 파일과 PostgreSQL 작업 단위에서는 노드의 docs, sql, vector 실패와 엣지의 sql 실패가 그래프 쓰기까지 되돌리므로 실패다. 팩이 삭제 대기이거나 새 세대로 바뀌어 거부한 쓰기의 영수증에는 `refused: "pack_changed"`가 더 있다(#952). `pack_id`를 생략했고 기본 팩이 삭제 대기이면 쓰기를 시작하기 전에 거부하므로 영수증이 없다. 그때는 `error`에 예외 형 이름 `PackStateChangedError`가 있다. `ontology_add_edge`는 같은 엣지가 다른 속성으로 이미 있으면 영수증 없이 `error: "edge identity conflict: (<출발 id>, <관계>, <도착 id>)"`를 돌려준다(#993). 저장된 엣지는 그대로다. 재현: `pytest tests/test_issue925_graph_write_is_error.py tests/test_issue948_rest_source_write_status.py tests/test_issue1011_mcp_write_results.py`. `pack_create`는 요청한 노드, 엣지, 원문 중 저장되지 않은 것이 있으면 최상위 `error`와 `registry_status: "ready"`를 더해 돌려주므로 두 세대 모두 실패가 된다(#928). 자세한 규칙은 아래 "pack_create의 일부 저장과 끊긴 생성"에 있다. `harness_promotion_apply`는 `dry_run`이 아닌 적용에서 저장되지 않은 노드나 엣지가 하나라도 있으면 최상위 `error`를 더해 돌려주므로 실패가 된다(#613). 자세한 규칙은 아래 "harness_promotion_apply의 일부 저장"에 있다. 미지 도구는 **-32602** (legacy 는 종전대로 -32601).
 - `ping`·`initialize` 는 modern 에서 제거된 메서드 → -32601.
 - 오류: 미지원 버전 → **-32022** + `data.supported/requested`, `_meta` 필수 필드 누락·malformed → -32602.
 - 모든 modern result 에 `_meta.io.modelcontextprotocol/serverInfo` 를 싣는다(오류 응답에는 싣지 않음).
@@ -79,6 +79,17 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 재현: `pytest tests/test_issue939_pack_create_incomplete.py tests/test_issue920_leftover_pack_id.py`.
 
+## pack_ingest의 text_ingested와 refused
+
+`text_ingested`는 본문이 저장됐음을 저장소 상태가 확인했을 때만 true다(#1011). 그래프 노드, 노드 문서, 원문 문서와 벡터는 본문을 담으므로 그 `ok` 하나면 충분하다. 등록부(`sql`)는 id만 담지만 그래프에 그 노드가 있을 때만 쓰므로 그 `ok`도 확인이다. 거부된 본문, 저장 전에 실패한 본문, 되돌린 본문은 false다. 1.4.0까지는 저장을 시도하기만 해도 true였다.
+
+- partial 결과에서도 true일 수 있다. 본문은 저장됐고 다른 저장소나 다른 항목이 실패한 경우다. 전부 저장됐는지는 `status`로 판단한다.
+- 그래프가 커밋한 뒤 예외를 내면 나머지 저장소의 확인으로 true가 된다. 나머지가 모두 실패했거나 그래프를 다시 읽지 못했으면 확인한 상태가 없으므로, 그래프에 본문이 남았어도 false다. 다시 보내면 같은 노드로 확인된다.
+
+`refused`는 partial 결과에만 있고, 쓰기를 거부한 이유가 영수증에 있을 때 그 값을 그대로 싣는다(#952). 값은 `pack_changed`(팩이 삭제 대기이거나 새 세대로 바뀜)와 `graph_unavailable`(그래프가 모든 쓰기를 거부함. `text_as_node` false인 본문에서만 나온다)이다. 한 요청에 이유가 여럿이면 노드, 엣지, 본문 순서에서 처음 만난 값이다. `refused`는 `retryable`을 바꾸지 않는다. 삭제 대기는 입력을 고치지 않아도 끝나므로 재시도 대상이다. `pack_create` 응답에는 이 필드가 없다.
+
+재현: `pytest tests/test_issue1011_mcp_write_results.py`.
+
 ## pack_ingest partial 결과의 retryable 표
 
 `pack_ingest`의 partial 결과는 content에 `retryable`(불리언)을 싣는다. `isError`는 이 규칙과 무관하게 모든 partial에서 true다. 이 표가 `retryable`과 `reject_codes`를 정하는 유일한 문서이며, 다른 문서와 코드 주석은 이 표를 가리킨다.
@@ -97,7 +108,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 | 엣지 루프 | 출발 id가 판본 예약 접두사를 씀. 도착 쪽 예약 id는 막지 않는다 | 최종 | `reserved_id` |
 | 엣지 루프 | 소유권 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
 | 엣지 루프 | 문법 거부(관계 확인) | 최종 | `grammar_rejected` |
-| 엣지 루프 | probe 확인 불능, 끝점 미해결, 엣지 식별 충돌, 저장 실패, 그 밖의 예외 | 재시도 | |
+| 엣지 루프 | probe 확인 불능, 끝점 미해결, 엣지 식별 충돌(두 끝점 뒤에 `ontology_add_edge`와 같은 문장이 온다), 저장 실패, 그 밖의 예외 | 재시도 | |
 | 텍스트(두 분기) | `source_id`가 판본 예약 접두사를 씀. 본문을 쓰지 않는다 | 최종 | `reserved_id` |
 | 텍스트(`text_as_node` true) | 소유권 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
 | 텍스트 | 노드 식별 충돌이고 대상이 같은 팩의 evidence LogEntry나 TextUnit이 아님이 확정, 또는 첫 파생 id(`#text`)를 만들 수 없음 | 최종 | `node_identity_conflict` |

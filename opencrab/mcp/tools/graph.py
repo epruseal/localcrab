@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from opencrab.common.graph_identity import NodeIdentityConflict
+from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
@@ -323,7 +323,7 @@ def ontology_add_edge(
                 )
         ctx["hybrid"].invalidate_bm25_cache()
         return result if landed else {"error": GRAPH_WRITE_NOT_CONFIRMED, **result}
-    except ValueError as exc:
+    except (ValueError, NodeIdentityConflict, EdgeIdentityConflict) as exc:
         return {"error": client_error_text("ontology_add_edge", exc), "valid": False}
     except PackNotFoundError:
         # #148: same wording/contract as pack_ingest (opencrab/mcp/tools/pack.py)

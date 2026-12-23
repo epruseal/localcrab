@@ -18,7 +18,11 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from opencrab.common.graph_identity import GraphReadCapabilityUnavailable, NodeIdentityConflict
+from opencrab.common.graph_identity import (
+    EdgeIdentityConflict,
+    GraphReadCapabilityUnavailable,
+    NodeIdentityConflict,
+)
 from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.common.text import slugify
 from opencrab.observability.error_origin import receipt_text
@@ -252,12 +256,28 @@ def _derivable_source(ctx: dict[str, Any], node_id: str, pack_id: str) -> bool |
     )
 
 
+# The receipt keys that confirm a saved text. ``sql`` (the registry) holds ids only, but the
+# builder writes it only after the graph has the node with the text.
+_TEXT_CONFIRMATIONS = ("graph", "docs", "vector", "documents", "chromadb", "sql")
+
+
+def _text_landed(stores: dict[str, Any]) -> bool:
+    """True when a store status confirms that the text is saved (#1011).
+
+    The graph status alone is not enough. When the graph commits and then raises, the
+    builder finds the node and writes the other stores, but ``graph`` stays an error (#495).
+    """
+    from opencrab.ontology.builder import store_write_succeeded
+
+    return any(store_write_succeeded(stores, key) for key in _TEXT_CONFIRMATIONS)
+
+
 def _store_text_under_derived_id(
     ctx: dict[str, Any], pack_id: str, source_id: str, derived_id: str,
     node_props: dict[str, Any], node_errors: list[str], stores: dict[str, Any],
     *, defer_conflict: bool = False,
     create_load: bool = False,
-) -> tuple[str, bool]:
+) -> tuple[str, dict[str, Any]]:
     """Write ``node_props`` as a new evidence/TextUnit at ``derived_id`` (#470).
 
     The write is the ordinary ``add_node`` path. Ownership, the graph
@@ -265,7 +285,8 @@ def _store_text_under_derived_id(
     carries ``source_id`` (the id of the source LogEntry or TextUnit), a key that
     a pack fork remaps.
 
-    Return ``(outcome, billable)``. The outcome is one of five values.
+    Return ``(outcome, receipt)``. The receipt is the result of ``add_node``, or an
+    empty dict when no call returned one. The outcome is one of five values.
     ``"stored"``: the receipt reports no store failures. Optional stores can
     still be unavailable.
     ``"failed"``: ``add_node`` reported a store failure. The graph write may have landed.
@@ -280,7 +301,7 @@ def _store_text_under_derived_id(
     For the other outcomes the function reports the result in ``node_errors``
     and ``stores["evidence_node"]``. It never raises for a per-item failure.
     """
-    from opencrab.ontology.builder import store_write_failures, store_write_succeeded
+    from opencrab.ontology.builder import store_write_failures
 
     props = {**node_props, "source_id": source_id}
     try:
@@ -289,7 +310,7 @@ def _store_text_under_derived_id(
             msg = _identity_reject_message("node", source_id, reason)
             node_errors.append(msg)
             stores["evidence_node"] = msg
-            return ("rejected" if reason == CONFLICT_UNVERIFIABLE else "conflict"), False
+            return ("rejected" if reason == CONFLICT_UNVERIFIABLE else "conflict"), {}
         result = ctx["builder"].add_node(
             space="evidence", node_type="TextUnit", node_id=derived_id,
             properties=props, pack_id=pack_id,
@@ -297,30 +318,34 @@ def _store_text_under_derived_id(
         )
     except NodeIdentityConflict:
         if defer_conflict:
-            return "occupied", False
+            return "occupied", {}
         node_errors.append(derived_conflict_message(source_id, derived_id))
         stores["evidence_node"] = "rejected (derived id conflict)"
         logger.warning("_ingest_into_pack: derived id conflict for %s", source_id)
-        return "conflict", False
+        return "conflict", {}
     except ValueError as exc:
         node_errors.append(f"{source_id} (evidence/TextUnit): {client_error_text('_ingest_into_pack', exc)}")
         stores["evidence_node"] = f"error: {type(exc).__name__}"
-        return "rejected", False
+        return "rejected", {}
     except Exception as exc:  # noqa: BLE001 -- per-item report, as the text branch does
         node_errors.append(
             f"{source_id} (evidence/TextUnit): {safe_tool_error('_ingest_into_pack', exc)}"
         )
         stores["evidence_node"] = f"error: {type(exc).__name__}"
-        return "rejected", False
-    result_stores = result.get("stores") if isinstance(result, dict) else None
-    billable = store_write_succeeded(result_stores or {}, "graph")
-    failures = store_write_failures(result_stores or {})
+        return "rejected", {}
+    receipt = result if isinstance(result, dict) else {}
+    failures = store_write_failures(receipt.get("stores") or {})
     if failures:
         node_errors.append(f"{derived_id} (evidence/TextUnit): " + "; ".join(failures))
         stores["evidence_node"] = "; ".join(failures)
-        return "failed", billable
+        return "failed", receipt
     stores["evidence_node"] = f"ok (derived id for {source_id})"
-    return "stored", billable
+    return "stored", receipt
+
+
+def _refused(receipt: Any) -> str | None:
+    """The ``refused`` field of a write receipt (#952)."""
+    return receipt.get("refused") if isinstance(receipt, dict) else None
 
 
 def _warn_dropped_alias(dropped: str | None, kind: str, ident: str) -> None:
@@ -410,8 +435,16 @@ def _ingest_into_pack(
         names its source in its ``source_id`` property. A text stored at
         ``source_id`` itself has no such property, and its node id is the
         source. A different node type, space or pack still rejects the item.
-        So does a conflict on the final derived id. ``text_ingested`` is then
-        False.
+        So does a conflict on the final derived id.
+
+        ``text_ingested`` is True only when a store status confirms that the
+        text is saved (#1011). A rejected text, a write that failed before a store had
+        the text, and a write that was rolled back give False. It can be True
+        in a partial result: ``stores`` names the store that failed.
+
+        ``refused`` is in a partial result when a receipt of the builder or of
+        the source writer has it (#952). The first value in the order nodes,
+        edges, text is reported.
 
         A node item of the same request can have the id ``source_id``. That
         node can fail to land in the graph with a retryable error. Then the
@@ -426,7 +459,7 @@ def _ingest_into_pack(
         A partial result carries ``retryable`` and, when it is False,
         ``reject_codes`` (#480). The table "pack_ingest partial 결과의 retryable
         표" in docs/mcp-protocol-compat.md defines both. ``pack_create`` drops
-        both keys from its own response.
+        these keys and ``refused`` from its own response.
 
         Collapsing the two into one path would change ``added_nodes`` /
         ``evidence_node`` and the vector shape for existing callers, so it is
@@ -471,6 +504,8 @@ def _ingest_into_pack(
     # retryable. Errors outside the table in docs/mcp-protocol-compat.md
     # propagate and make no partial result.
     final_rejections: list[str] = []
+    # #952: the first ``refused`` value of the receipts, in the order nodes, edges, text.
+    refused: str | None = None
     # #484: node ids of this request that landed in the graph, and node ids
     # whose graph write failed for a retryable reason. The text must not take
     # an id that a node of this request still needs.
@@ -531,6 +566,7 @@ def _ingest_into_pack(
             # stores map instead, so a bare try/except here would count a
             # failed write as a success. Inspect the map explicitly.
             node_stores = node_result.get("stores") if isinstance(node_result, dict) else None
+            refused = refused or _refused(node_result)
             failures = store_write_failures(node_stores or {})
             if failures:
                 node_errors.append(
@@ -646,6 +682,7 @@ def _ingest_into_pack(
             # stores["graph"] = "no match (missing node: ...)" without
             # raising, so it must be read out of the stores map too.
             edge_stores = edge_result.get("stores") if isinstance(edge_result, dict) else None
+            refused = refused or _refused(edge_result)
             failures = store_write_failures(edge_stores or {})
             if failures:
                 edge_errors.append(
@@ -656,6 +693,16 @@ def _ingest_into_pack(
                 added_edges += 1
             if store_write_succeeded(edge_stores or {}, "graph"):
                 billable_write = True
+        except EdgeIdentityConflict as exc:
+            # #993: the text names the edge of the request only.
+            edge_errors.append(
+                f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
+                f"{client_error_text('_ingest_into_pack', exc)}"
+            )
+            logger.warning(
+                "_ingest_into_pack: edge identity conflict for %s -> %s",
+                item.get("from_id", "?"), item.get("to_id", "?"),
+            )
         except Exception as exc:
             edge_errors.append(
                 f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
@@ -711,9 +758,8 @@ def _ingest_into_pack(
                 node_props["title"] = meta["title"]
             if meta.get("source"):
                 node_props["source"] = meta["source"]
-            # #470: True when an identity check or the derived id refused the text.
-            # Such an item is not "ingested", as in the legacy branch below. A store
-            # failure does not set it: the write was attempted.
+            # #470: ``text_rejected`` is True when an identity check or the derived id
+            # refused the text. A store failure does not set it.
             try:
                 reason = _node_probe_conflict(
                     ctx, "evidence", "TextUnit", source_id, pack_id
@@ -742,6 +788,8 @@ def _ingest_into_pack(
                         if isinstance(evidence_result, dict)
                         else None
                     )
+                    refused = refused or _refused(evidence_result)
+                    text_ingested = _text_landed(evidence_stores or {})
                     failures = store_write_failures(evidence_stores or {})
                     if failures:
                         node_errors.append(
@@ -779,7 +827,7 @@ def _ingest_into_pack(
                     # ``<id>#text-<digest of the text>``. Each text of a continued
                     # session gets its own TextUnit. A foreign pack at slot 1 stays
                     # a final refusal.
-                    outcome, billed = _store_text_under_derived_id(
+                    outcome, receipt = _store_text_under_derived_id(
                         ctx, pack_id, source_id, derived_id, node_props,
                         node_errors, stores, defer_conflict=True, create_load=create_load,
                     )
@@ -795,7 +843,7 @@ def _ingest_into_pack(
                             outcome = "conflict"
                         else:
                             derived_id = slot2_id
-                            outcome, billed = _store_text_under_derived_id(
+                            outcome, receipt = _store_text_under_derived_id(
                                 ctx, pack_id, source_id, derived_id, node_props,
                                 node_errors, stores, create_load=create_load,
                             )
@@ -805,7 +853,11 @@ def _ingest_into_pack(
                     if outcome == "stored":
                         evidence_node = derived_id
                         added_nodes += 1
-                    billable_write = billable_write or billed
+                    derived_stores = receipt.get("stores") or {}
+                    refused = refused or _refused(receipt)
+                    text_ingested = _text_landed(derived_stores)
+                    if store_write_succeeded(derived_stores, "graph"):
+                        billable_write = True
             except Exception as exc:
                 node_errors.append(f"{source_id} (evidence/TextUnit): {safe_tool_error('_ingest_into_pack', exc)}")
                 # Same shape as builder.py's _safe_store_status(exc) -- the
@@ -814,7 +866,6 @@ def _ingest_into_pack(
                 # writing a `stores[...]` marker from a caught exception
                 # rather than from a builder.add_node/add_edge return value.
                 stores["evidence_node"] = f"error: {type(exc).__name__}"
-            text_ingested = not text_rejected
         else:
             # Legacy path: through the write_source chokepoint (#148/#74),
             # which now also materialises an evidence/TextUnit graph node
@@ -874,15 +925,12 @@ def _ingest_into_pack(
                         evidence_node = source_id
                         added_nodes += 1
 
-                    text_ingested = True
-                    if not store_write_failures(write_stores) and not any(
-                        store_write_succeeded(write_stores, key)
-                        for key in ("graph", "documents", "chromadb")
-                    ):
+                    refused = refused or _refused(write_result)
+                    text_ingested = _text_landed(write_stores)
+                    if not text_ingested and not store_write_failures(write_stores):
                         # #928: a source id too long for a graph node, with no
                         # document store and no vector store. "skipped" and
                         # "unavailable" are not failures, but no store has the text.
-                        text_ingested = False
                         node_errors.append(f"{source_id}: no store saved the text")
 
     # #66 codex re-review, findings [4]/[6]: the billing gate must be
@@ -952,6 +1000,8 @@ def _ingest_into_pack(
         result_extra["retryable"] = retryable
         if not retryable:
             result_extra["reject_codes"] = sorted(set(final_rejections))
+        if refused:
+            result_extra["refused"] = refused
 
     return {
         "status": status,
@@ -2054,11 +2104,11 @@ def pack_create(
     if error is not None:
         return error
 
-    # #480: retryable and reject_codes belong to the pack_ingest contract. The
+    # #480: retryable, reject_codes and refused belong to the pack_ingest contract. The
     # anchor errors below are not part of them, so pack_create does not repeat
-    # the two keys.
+    # the keys.
     ingest_result = {
-        k: v for k, v in ingest_result.items() if k not in ("retryable", "reject_codes")
+        k: v for k, v in ingest_result.items() if k not in ("retryable", "reject_codes", "refused")
     }
     result = {
         "status": "ok",
