@@ -255,9 +255,7 @@ def test_content_in_the_wal_of_a_linked_file_counts_as_content(tmp_path) -> None
 # ---------------------------------------------------------------------------
 
 
-def test_the_promotion_command_does_not_hide_a_lost_file(tmp_path, monkeypatch) -> None:
-    from tests.test_crabharness_promotion_billing import _real_crabharness_import_root
-
+def test_the_promotion_command_does_not_hide_a_lost_file(tmp_path) -> None:
     data, package = tmp_path / "data", tmp_path / "package.json"
     _init_only(data)
     with closing(sqlite3.connect(data / "doc_store.db")) as conn:
@@ -266,13 +264,12 @@ def test_the_promotion_command_does_not_hide_a_lost_file(tmp_path, monkeypatch) 
         conn.commit()
     package.write_text(json.dumps({"package_id": "p", "mission_id": "m", "run_id": "r", "nodes": [], "edges": []}),
                        encoding="utf-8")
-    monkeypatch.setenv("LOCAL_DATA_DIR", str(data))
     before = _files(data)
-    with _real_crabharness_import_root():
-        from crabharness.apply import apply_promotion_package
-
-        with pytest.raises(MissingStoreFileError, match="graph.db"):
-            apply_promotion_package(package, dry_run=False)
+    env = _env(tmp_path / "home", LOCAL_DATA_DIR=str(data))
+    env["PYTHONPATH"] = os.pathsep.join([str(_ROOT), str(_ROOT / "crabharness")])
+    done = subprocess.run([sys.executable, "-m", "crabharness", "promotion-apply", str(package)], cwd=tmp_path, env=env,
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 1 and "graph.db missing from LOCAL_DATA_DIR" in done.stderr, done.stderr[-3000:]
     assert _files(data) == before
 
 
