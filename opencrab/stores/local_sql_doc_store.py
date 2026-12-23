@@ -688,38 +688,8 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         with self._own_tx(conn, "BEGIN IMMEDIATE"):
             return step(conn)
 
-    @contextlib.contextmanager
-    def _own_tx(self, conn: Any, begin: str = "BEGIN") -> Iterator[None]:
-        """Run the block in a transaction that this method opens and always ends (#832).
-
-        An interrupt (progress handler) can stop ``BEGIN`` after it opened the transaction and
-        can stop ``COMMIT`` before it ended it. So both are inside the guard, and an error rolls
-        back. The first error goes to the caller. A transaction that the caller already holds
-        makes ``BEGIN`` fail and is left alone.
-        """
-        outer = conn.in_transaction
-        try:
-            conn.execute(begin)
-            yield
-            conn.commit()
-        except BaseException:
-            if not outer:
-                self._abort_tx(conn)
-            raise
-
-    def _abort_tx(self, conn: Any) -> None:
-        """Roll back. Drop the connection when that fails, so no later read joins the transaction."""
-        try:
-            conn.rollback()
-        except BaseException as exc:  # noqa: BLE001 -- the caller raises the first error
-            logger.warning("rollback failed: %s", type(exc).__name__)
-        try:
-            if not conn.in_transaction:
-                return  # An interrupted rollback can also end the transaction.
-        except sqlite3.ProgrammingError:
-            return  # ``close`` closed the connection. A closed store must not open a new one.
-        if self._private_db:
-            return  # The data exists only on this connection.
+    def _drop_stuck_conn(self, conn: Any) -> None:
+        """The search connection of the thread (``_fts_read_conn``) has its own holder."""
         holder = getattr(self._fts_read, "holder", None)
         if holder is not None and holder.conn is conn:
             self._drop_read_conn(conn)
@@ -1122,7 +1092,9 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
     def source_fts_report(self) -> dict[str, Any]:
         """#642: counts of the source FTS rows from one read snapshot."""
         self._require_available()
-        return _sfts.report(self._conn)
+        conn = self._conn
+        with contextlib.nullcontext() if conn.in_transaction else self._own_tx(conn):
+            return _sfts.report(conn)
 
     def prune_orphan_source_fts(self) -> dict[str, Any]:
         """#642: delete the FTS rows that have no doc_sources row.

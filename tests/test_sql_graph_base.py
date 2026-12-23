@@ -26,6 +26,7 @@ from opencrab.common.graph_identity import (
 )
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.stores._sql_graph_base import GRAPH_STORE_SCHEMA, _SqlGraphStoreBase
+from opencrab.stores._sqlite_base import _SqliteConnMixin
 
 
 class _SqliteGraphStoreDouble(_SqlGraphStoreBase):
@@ -34,6 +35,9 @@ class _SqliteGraphStoreDouble(_SqlGraphStoreBase):
     need them; proves the base's hook CONTRACT is sufficient on its own."""
 
     _dialect = SQLITE
+    _private_db = True
+    _own_tx = _SqliteConnMixin._own_tx
+    _abort_tx = _SqliteConnMixin._abort_tx
 
     def __init__(self) -> None:
         self._conn = sqlite3.connect(":memory:")
