@@ -897,6 +897,31 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 
 재현: `pytest tests/test_load_edge_endpoints.py -q`.
 
+### 6-4. 적재의 임베딩은 `write.lock`을 잡기 전에 끝낼 수 있다 (#1058)
+
+적재기는 저장하는 자리에서 임베딩한다. 적재 스크립트가 실행 내내 `write.lock`을 쥐면 임베딩하는 시간만큼 다른 쓰기가 기다린다. `prepared_load`는 임베딩할 글을 먼저 정해 임베딩하고, 그다음에 잠금을 잡고 블록을 실행한다. 블록 안은 지금의 적재와 같다.
+
+    from opencrab.pack.load import LoadInput, prepared_load
+
+    # 저장소를 열고 팩을 등록한 뒤, principal_scope 안에서 부른다.
+    inputs = [LoadInput(pack, nodes_file, chunks_file, incremental=True) for ...]
+    with prepared_load(inputs, builder=builder, lock=write_lock):
+        ...  # live_pack_state, 노드, 엣지, 청크, 마감을 지금처럼 부른다.
+
+부르는 쪽이 지킬 것은 다음과 같다.
+
+- **저장소는 앞에서 한 번만 연다.** 블록 안에서 다시 만들면 임베딩 함수 객체가 달라져 준비한 벡터를 모두 쓰지 못한다. 적재기에는 `builder`가 가진 저장소를 그대로 넘긴다. 단일 SQLite는 `write.lock`을 쥔 채 공유 파일을 처음 열 수 없으므로 이 순서가 필요하다.
+- **팩은 앞에서 등록한다.** 등록되지 않았거나 쓸 수 없는 팩은 준비하지 않는다. 오류는 적재기가 낸다.
+- **라이브 상태는 블록 안에서 읽는다.** 앞에서 읽은 `live_pack_state`를 넘기면 준비하는 동안 다른 쓰기가 바꾼 것을 놓친다.
+- **`PackReplacedError`이면 처음부터 다시 한다.** 준비하는 동안 대상 팩이 지워졌거나, 생겼거나, 같은 id로 다시 만들어졌다. 어느 팩에도 쓰지 않았다.
+- **큰 적재는 팩을 나눠 부른다.** 글과 벡터를 블록이 끝날 때까지 메모리에 둔다. `max_bytes`(기본 256 MiB)를 넘으면 남은 글은 잠금 안에서 임베딩한다. 한 팩의 입력을 조각내면 안 된다. 조각마다 마감하면 다른 조각의 행이 지워진다.
+
+잠금 안에서 임베딩하지 않는 것은 다음이 모두 맞을 때다. 준비한 뒤 저장소와 입력이 바뀌지 않았다. 임베딩이 실패하지 않았다. 글과 벡터가 `max_bytes` 안에 든다. 벡터 저장소가 팩의 벡터 id를 열거할 수 있다. 하나라도 아니면 빠진 글만 잠금 안에서 임베딩한다. 저장된 행, 벡터, 반환한 수는 준비하지 않은 적재와 같다. 실패한 글은 적재기가 잠금 안에서 다시 시도한다. 때나 요청의 크기에 따라 실패하는 서버라면 준비한 적재가 더 많은 행을 저장할 수 있다.
+
+실행마다 INFO `write embeddings: pack load texts= failed= seconds= under_lock= reasons=`가 한 줄 남는다. `under_lock`이 0이면 잠금 안에서 임베딩하지 않은 것이다. 이유의 뜻은 [구조 문서](ARCHITECTURE.md#쓰기는-임베딩한-뒤-writelock을-잡는다-331)에 있다.
+
+재현: `pytest tests/test_prepared_load.py -q`.
+
 ### 왜 "세는 집합"과 "지키는 집합"이 다른가
 
 `ok` 카운터는 *이번 실행이 실제로 저장한 수*이고, `applied_edges`·`bypack_ids` 는
@@ -1270,7 +1295,7 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 
 1. **빌드**: 호출자의 빌더가 `build.Pack`으로 `{nodes,edges,chunks}.jsonl` 3파일을 생성.
 2. **게이트**: `gates.dangling` / `gates.grammar_fit` / `gates.score`로 구조를 검증(호출자가 이 판정 위에 CLI 출력·종료코드를 얹는다).
-3. **적재**: `load`의 함수들로 4스토어에 반영. 재적재 대비 삭제(`delete_pack`), 증분 적재(`load_nodes_incremental`/`load_chunks_incremental`) 경로도 포함.
+3. **적재**: `load`의 함수들로 4스토어에 반영. 재적재 대비 삭제(`delete_pack`), 증분 적재(`load_nodes_incremental`/`load_chunks_incremental`) 경로도 포함. 다른 쓰기를 오래 막지 않으려면 `prepared_load`로 감싼다(6-4절).
 
    **적재 호출자의 계약(#148, #205).** 적재는 인가를 지난다. 진입점에서 `principal_scope(...)`를 열어야 하고(로더는 principal을 스스로 고르지 않는다), 청크 로더 두 개는 등록부 스토어를 **키워드 전용 필수 인자 `sql`**로 받는다. 노드·엣지는 `OntologyBuilder` 안에서 인가되므로 별도 인자가 없다.
 
