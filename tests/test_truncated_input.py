@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -67,7 +68,7 @@ def _read(path):
 
 
 def _temps(path):
-    return [q.name for q in path.parent.iterdir() if q.name.endswith(".tmp")]
+    return [q for q in path.parent.iterdir() if q.name.startswith(".")]
 
 
 # ───────────────────── 전량 다시 쓰기 ─────────────────────
@@ -119,6 +120,7 @@ def _stop_at(monkeypatch, step):
         return call
 
     monkeypatch.setattr(jsonl_io.os, "replace", guard(os.replace))
+    monkeypatch.setattr(jsonl_io.shutil, "rmtree", guard(shutil.rmtree))
     for name in ("unlink", "touch"):
         monkeypatch.setattr(Path, name, guard(getattr(Path, name)))
     return done
@@ -154,9 +156,10 @@ def test_stopping_anywhere_never_leaves_a_readable_mixture(tmp_path, monkeypatch
             except _Killed:
                 pass
         assert _read(p) in (before, rows, "rejected"), step
+        left = _temps(p)
         assert write_jsonl_sharded(p, rows, limit=_LIMIT) == shard_paths(p)
         assert _read(p) == rows
-        assert _temps(p) == []
+        assert _temps(p) == left, "자기가 만든 것만 지운다"
         assert jsonl_sealed(p) is (sealed and before is not None)
         if finished:
             break
@@ -203,13 +206,97 @@ def test_a_rewrite_keeps_the_mode_bits(p):
         assert stat.S_IMODE(path.stat().st_mode) == 0o640
 
 
-def test_a_leftover_temporary_file_is_not_read_and_goes_away(p):
-    write_jsonl_sharded(p, _rows("old", 2))
-    for index in ("00", "07"):
-        p.with_name(f".nodes.jsonl.{index}.tmp").write_text('{"id": "남은 줄"}\n', encoding="utf-8")
-    assert _read(p) == _rows("old", 2)
-    write_jsonl_sharded(p, _rows("new", 2))
-    assert _read(p) == _rows("new", 2) and _temps(p) == []
+def test_a_repeated_rewrite_keeps_the_mode_of_the_old_shards(p, monkeypatch):
+    """멈춘 쓰기가 남긴 빈 base 는 기본 권한이다. 그것을 옛 권한으로 읽으면 가려 둔 내용이 열린다."""
+    previous = os.umask(0o022)
+    try:
+        _seed(p, "two")
+        for path in shard_paths(p):
+            path.chmod(0o600)
+        with monkeypatch.context() as patch:
+            _stop_at(patch, 1)
+            with pytest.raises(_Killed):
+                write_jsonl_sharded(p, _rows("new", 6), limit=_LIMIT)
+        assert stat.S_IMODE(p.stat().st_mode) == 0o644, "전제: 빈 base 가 남았다"
+        for path in write_jsonl_sharded(p, _rows("new", 6), limit=_LIMIT):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    finally:
+        os.umask(previous)
+
+
+def test_only_the_owner_can_open_a_version_that_is_being_written(p):
+    seen = []
+
+    def rows():
+        yield from _rows("new", 2)
+        seen.extend(stat.S_IMODE(q.stat().st_mode) for q in _temps(p))
+
+    write_jsonl_sharded(p, rows())
+    assert seen == [0o700]
+
+
+def test_a_rewrite_does_not_touch_other_files_in_the_folder(p):
+    """임시 이름이 정해져 있으면 다른 논리 파일의 조각을 덮고 지울 수 있다."""
+    rows = _rows("old", 4)
+    other = p.with_name(".nodes.jsonl.tmp")
+    write_jsonl_sharded(p, rows)
+    files = write_jsonl_sharded(other, rows, limit=_LIMIT)
+    with pytest.raises(TypeError):
+        write_jsonl_sharded(p, _bad_value(), limit=_LIMIT)
+    assert _read(p) == rows
+    write_jsonl_sharded(p, _rows("new", 6), limit=_LIMIT)
+    assert shard_paths(other) == files and _read(other) == rows
+
+
+def test_a_long_file_name_can_be_rewritten(tmp_path):
+    p = tmp_path / ("n" * 244 + ".jsonl")
+    for count in (2, 1):
+        write_jsonl_sharded(p, _rows("new", count))
+        assert _read(p) == _rows("new", count)
+
+
+@pytest.mark.parametrize("broken", ["coexist", "gap"])
+@pytest.mark.parametrize("new", sorted(_NEW))
+def test_a_rewrite_closes_a_layout_that_was_already_broken(tmp_path, monkeypatch, new, broken):
+    """이미 거부되던 배치에서 시작해도, 끝날 때까지 거부되고 끝나면 새 판본이다."""
+    rows = _rows("new", _NEW[new])
+    for step in range(200):
+        p = tmp_path / str(step) / "nodes.jsonl"
+        _seed(p, "four")
+        if broken == "coexist":
+            p.write_text('{"id": "옛 base"}\n', encoding="utf-8")
+        else:
+            p.with_name("nodes.01.jsonl").unlink()
+        assert _read(p) == "rejected", "전제"
+        with monkeypatch.context() as patch:
+            _stop_at(patch, step)
+            try:
+                write_jsonl_sharded(p, rows, limit=_LIMIT)
+                break
+            except _Killed:
+                pass
+        assert _read(p) in (rows, "rejected"), step
+    assert step > 1 and _read(p) == rows
+
+
+def test_an_interrupted_read_modify_write_does_not_close_by_repeating(p, monkeypatch):
+    """문서에 적은 한계다. 읽기부터 멈추므로 원본에서 다시 써야 한다. 멈춘 쓰기의 새 조각은 지우지 않는다."""
+    _seed(p, "four")
+
+    def again():
+        return write_jsonl_sharded(p, (dict(row, tag="new") for row in iter_jsonl(p)), limit=_LIMIT)
+
+    with monkeypatch.context() as patch:
+        _stop_at(patch, 3)
+        with pytest.raises(_Killed):
+            again()
+    left = _temps(p)
+    assert [len(list(q.iterdir())) for q in left] == [2], "전제: 옮기지 못한 새 조각이 있다"
+    with pytest.raises(RuntimeError, match="원본에서 전량을 다시 쓴다"):
+        again()
+    assert _temps(p) == left and len(list(left[0].iterdir())) == 2
+    write_jsonl_sharded(p, _rows("new", 8), limit=_LIMIT)
+    assert _read(p) == _rows("new", 8)
 
 
 # ───────────────────── 완결 표지 ─────────────────────
@@ -257,12 +344,67 @@ def test_an_unsealed_input_reads_as_before(p):
     assert _read(p) == _rows("old", 6)
 
 
-@pytest.mark.parametrize("raw", [b"", b"{", b"[]", b"{}", b"\xff", b'{"files": 3}'])
+@pytest.mark.parametrize("raw", [b"", b"{", b"[]", b"{}", b"\xff", b'{"files": 3}', b'{"files": null}'])
 def test_an_unreadable_seal_is_not_a_missing_one(p, raw):
     _seed(p, "base")
     seal_jsonl(p).write_bytes(raw)
     with pytest.raises(RuntimeError, match="완결 표지"):
         shard_paths(p)
+
+
+def test_a_seal_that_cannot_be_read_is_not_a_missing_one(p):
+    """대상이 없어진 링크와, 파일 없이 빈 목록만 적힌 표지다."""
+    _seed(p, "base")
+    seal = seal_jsonl(p)
+    saved = seal.with_name("saved-seal")
+    seal.rename(saved)
+    seal.symlink_to(saved.name)
+    assert _read(p) == _rows("old", 2)
+    saved.unlink()
+    assert jsonl_sealed(p) and _read(p) == "rejected"
+    p.unlink()
+    seal.unlink()
+    seal.write_text('{"files": []}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="완결 표지"):
+        list(iter_jsonl(p, missing_ok=True))
+
+
+def test_a_shard_lost_after_a_stopped_rewrite_is_still_found(p, monkeypatch):
+    """새 판본의 앞 조각들이 옛 조각과 크기까지 같다. 새 표지를 쓰기 전에 멈추고, 그 뒤 마지막 조각이 없어진다."""
+    _seed(p, "four")
+    seal = seal_jsonl(p)
+    last = p.with_name("nodes.04.jsonl")
+    replace = os.replace
+
+    def stop(src, dst):
+        if dst == seal and last.exists():
+            raise OSError("표지를 쓰지 못했다")
+        return replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(jsonl_io.os, "replace", stop)
+        with pytest.raises(OSError, match="표지를 쓰지 못했다"):
+            write_jsonl_sharded(p, _rows("new", 10), limit=_LIMIT)
+    assert _read(p) == "rejected"
+    last.unlink()
+    assert _read(p) == "rejected"
+
+
+def test_a_copy_that_moves_the_seal_first_is_refused_until_it_ends(tmp_path):
+    """표지를 나중에 옮기면 끊긴 복사가 표지 없는 정상 입력으로 읽힌다."""
+    source = tmp_path / "source" / "nodes.jsonl"
+    files = write_jsonl_sharded(source, _rows("new", 8), limit=_LIMIT)
+    seal = seal_jsonl(source)
+    for name, order, partial in (("seal-last", [*files, seal], _rows("new", 6)),
+                                 ("seal-first", [seal, *files], "rejected")):
+        target = tmp_path / name / "nodes.jsonl"
+        target.parent.mkdir()
+        for path in order[:order.index(files[3])]:
+            shutil.copy2(path, target.parent / path.name)
+        assert _read(target) == partial, name
+        for path in order:
+            shutil.copy2(path, target.parent / path.name)
+        assert _read(target) == _rows("new", 8), name
 
 
 def test_a_rewrite_renews_a_seal_but_does_not_create_one(p):
@@ -386,17 +528,28 @@ def test_an_unsealed_input_leaves_a_record(env, caplog, name):
     assert f"file={_LOADERS[name]}.jsonl reason=input_unsealed" in caplog.text
 
 
-def test_skipping_chunks_without_a_vector_store_still_checks_the_input(tmp_path, monkeypatch):
+def test_skipping_chunks_without_a_vector_store_still_checks_the_input(tmp_path, monkeypatch, caplog):
     """벡터 저장소가 없으면 청크를 건너뛰고 0건을 돌려준다. 잘린 입력까지 0건 성공이 되면 안 된다."""
     env = _Env("five", tmp_path / "five", monkeypatch)
+    down = SimpleNamespace(available=False)
+    caplog.set_level(logging.INFO, logger=pack_load.log.name)
     try:
-        down = SimpleNamespace(available=False)
-        files = _inputs(env)
-        with principal_scope(env.principal):
-            assert pack_load.load_chunks(PACK, files["chunks"], down, env.docs, sql=env.sql) == (0, 0)
-            lines = files["chunks"].read_bytes().splitlines(keepends=True)
-            files["chunks"].write_bytes(b"".join(lines[:-1]))
-            with pytest.raises(RuntimeError, match="완결 표지와 파일이 다르다"):
-                pack_load.load_chunks(PACK, files["chunks"], down, env.docs, sql=env.sql)
+        path = _inputs(env)["chunks"]
+
+        def skipped():
+            with principal_scope(env.principal):
+                return pack_load.load_chunks(PACK, path, down, env.docs, sql=env.sql)
+
+        assert skipped() == (0, 0)
+        assert "reason=input_unsealed" not in caplog.text
+        lines = path.read_bytes().splitlines(keepends=True)
+        path.write_bytes(b"".join(lines[:-1]))
+        with pytest.raises(RuntimeError, match="완결 표지와 파일이 다르다"):
+            skipped()
+        # 표지가 없으면 종전과 같다. 배치가 잘못된 입력도 읽지 않고 건너뛴다. 확인하지 못했다는 기록만 는다.
+        path.with_name(path.name + ".seal").unlink()
+        path.with_name("chunks.03.jsonl").write_text("{}\n", encoding="utf-8")
+        assert skipped() == (0, 0)
+        assert "file=chunks.jsonl reason=input_unsealed" in caplog.text
     finally:
         env.close()

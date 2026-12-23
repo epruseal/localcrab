@@ -2858,13 +2858,17 @@ def _print_node_skip_reasons(pack_name: str, reasons: Counter) -> None:
     )
 
 
-def _iter_input(path):
-    """적재 입력을 읽는다. 완결 표지와 다른 입력은 첫 행을 내기 전에 `RuntimeError` 다(#1022).
+def _input_sealed(path) -> bool:
+    """적재 입력에 완결 표지가 있는가. 없으면 잘림을 확인할 수 없으므로 그 사실을 남긴다(#1022)."""
+    if jsonl_sealed(path):
+        return True
+    log.info("적재 입력의 완결을 확인하지 못했다 file=%s reason=input_unsealed", Path(path).name)
+    return False
 
-    표지가 없으면 잘림을 확인할 수 없다. 그대로 읽되 그 사실을 남긴다.
-    """
-    if not jsonl_sealed(path):
-        log.info("적재 입력의 완결을 확인하지 못했다 file=%s reason=input_unsealed", Path(path).name)
+
+def _iter_input(path):
+    """적재 입력을 읽는다. 완결 표지와 다른 입력은 첫 행을 내기 전에 `RuntimeError` 다(#1022)."""
+    _input_sealed(path)
     return iter_jsonl(path)
 
 
@@ -3962,7 +3966,8 @@ def load_chunks(
     # 아니면(기본) 아래 기존 경로가 한 줄도 달라지지 않는다.
     sqlite_shared = is_single_file(vec, docs, sql)
     if not sqlite_shared and not vec.available:
-        shard_paths(chunks_file)  # 잘린 입력은 건너뛴 0건이 아니라 오류다(#1022).
+        if _input_sealed(chunks_file):
+            shard_paths(chunks_file)  # 잘린 입력은 건너뛴 0건이 아니라 오류다(#1022).
         print(f"  [{pack_name}] 벡터 저장소 미가용 -> 청크 skip", flush=True)
         return 0, 0
     pg_uow = common_pg_uow(vec, docs, sql)

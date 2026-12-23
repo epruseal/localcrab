@@ -23,7 +23,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import tempfile
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -131,7 +134,9 @@ def _physical_files(path: Path) -> list[Path]:
             f"이 스킴은 `{path.stem}.NN{path.suffix}`(두 자리 zero-pad)만 shard 로 읽는다: {path}")
     shards.sort()
     if path.exists() and shards:
-        raise RuntimeError(f"base와 shard가 동시에 존재(부분 마이그레이션/롤백 잔재): {path}")
+        raise RuntimeError(
+            f"base와 shard가 동시에 존재(끝나지 않은 다시 쓰기/부분 마이그레이션/롤백 잔재): {path}\n"
+            "손으로 하나를 지우면 옛 조각과 새 조각이 섞인 채 읽힐 수 있다. 원본에서 전량을 다시 쓴다.")
     if path.exists():
         return [path]
     if shards:
@@ -157,32 +162,41 @@ def _seal_path(path: Path) -> Path:
     return path.with_name(path.name + ".seal")
 
 
-def _write_seal(path: Path, files: list[Path]) -> None:
-    listed = [[p.name, p.stat().st_size] for p in files]
-    seal = _seal_path(path)
-    tmp = path.with_name(f".{seal.name}.tmp")
+@contextmanager
+def _staging(path: Path) -> Iterator[Path]:
+    """`path` 와 같은 폴더에 새 판본을 쓸 임시 폴더를 만들고, 끝나면 지운다.
+
+    이름이 매번 새것이라 다른 파일을 덮거나 지우지 않는다. 소유자만 여는 폴더라 권한을 맞추기 전의 내용이
+    새지 않는다. 강제 종료하면 남고, 다음 쓰기는 그것을 지우지 않는다.
+    """
+    tmp = tempfile.mkdtemp(prefix=".jsonl-", dir=path.parent)
     try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        yield Path(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _write_seal(path: Path, files: list[Path] | None) -> None:
+    """`files` 를 전량으로 적는다. `None` 은 다시 쓰는 중이라는 뜻이고 어떤 파일과도 맞지 않는다."""
+    listed = None if files is None else [[p.name, p.stat().st_size] for p in files]
+    with _staging(path) as tmp:
+        with open(tmp / "seal", "w", encoding="utf-8", newline="\n") as f:
             json.dump({"files": listed}, f, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, seal)
-    finally:
-        tmp.unlink(missing_ok=True)
+        os.replace(tmp / "seal", _seal_path(path))
 
 
 def _check_seal(path: Path, found: list[Path]) -> None:
+    if not jsonl_sealed(path):
+        return
     seal = _seal_path(path)
     try:
-        raw = seal.read_bytes()
-    except FileNotFoundError:
-        return
-    try:
-        want = json.loads(raw)["files"]
-    except (ValueError, KeyError, TypeError) as exc:
+        want = json.loads(seal.read_bytes())["files"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError(f"완결 표지를 읽을 수 없다: {seal}") from exc
     have = [[p.name, p.stat().st_size] for p in found]
-    if have != want:
+    if not have or have != want:
         raise RuntimeError(
             f"완결 표지와 파일이 다르다: {path}\n"
             f"  표지: {want}\n  지금: {have}\n"
@@ -193,8 +207,8 @@ def _check_seal(path: Path, found: list[Path]) -> None:
 def seal_jsonl(path: Path | str) -> Path:
     """지금 있는 물리 파일을 전량으로 선언하고 표지를 만든다. 반환: 표지 경로.
 
-    전량을 다 쓴 것을 아는 쪽만 부른다. 이미 있는 표지는 바꾼다. 다른 곳으로 복사할 때는 표지를 마지막에
-    옮긴다. 크기만 적으므로 크기가 같은 손상은 찾지 못한다.
+    전량을 다 쓴 것을 아는 쪽만 부른다. 이미 있는 표지는 바꾼다. 다른 곳으로 복사할 때는 표지를 먼저
+    옮긴다. 표지가 없는 동안은 덜 옮긴 파일이 정상으로 읽힌다. 크기만 적으므로 크기가 같은 손상은 찾지 못한다.
     """
     path = Path(path)
     found = _physical_files(path)
@@ -205,8 +219,8 @@ def seal_jsonl(path: Path | str) -> Path:
 
 
 def jsonl_sealed(path: Path | str) -> bool:
-    """완결 표지가 있는가. 맞는지는 :func:`shard_paths` 가 본다."""
-    return _seal_path(Path(path)).exists()
+    """완결 표지가 있는가. 맞는지는 :func:`shard_paths` 가 본다. 대상이 없는 링크도 있는 것으로 본다."""
+    return os.path.lexists(_seal_path(Path(path)))
 
 
 def jsonl_exists(path: Path | str) -> bool:
@@ -366,10 +380,12 @@ def write_jsonl_sharded(path: Path | str, records, limit: int = None) -> list[Pa
     **새 판본을 임시 파일에 다 쓴 뒤에 바꿔 넣는다(#1022).** 종전에는 원래 파일을 비우고 썼다. 레코드 하나가
     직렬화되지 않으면 그 앞까지만 담긴 파일이 줄 경계에서 끝나 정상으로 읽혔다. 지금은 쓰는 도중에
     실패하거나 멈추면 구 판본이 그대로 남는다. 바꿔 넣는 도중에 멈추면 :func:`shard_paths` 가 거부하는
-    상태가 남고, 같은 쓰기를 다시 하면 닫힌다(:func:`_swap_in`). 표지가 있던 파일은 새 판본의 표지를 얻는다.
+    상태가 남고, 원본에서 같은 쓰기를 다시 하면 닫힌다(:func:`_swap_in`). 자기 파일을 읽어 고치는 쓰기는
+    그 상태를 읽지 못하므로 다시 해도 닫히지 않는다. 표지가 있던 파일은 새 판본의 표지를 얻는다.
 
-    보장은 프로세스의 중단까지다. 전원 상실 때 여러 이름 바꾸기의 순서까지 보장하지는 않는다. 심볼릭 링크는
-    따라가지 않고 그 자리를 새 파일로 바꾼다. 구 판본 첫 파일의 권한 비트를 이어받는다. 쓰는 쪽은 하나다."""
+    보장은 프로세스의 중단까지다. 전원 상실 때 여러 이름 바꾸기의 순서까지 보장하지는 않는다. 옮기기 전의
+    fsync 는 이름만 새것이고 내용이 빈 파일이 남는 것을 막는다. 심볼릭 링크는 따라가지 않고 그 자리를 새
+    파일로 바꾼다. 구 판본의 권한 비트를 이어받는다. 쓰는 쪽은 하나다."""
     path = Path(path)
     limit = limit if limit is not None else SHARD_LIMIT
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -378,26 +394,25 @@ def write_jsonl_sharded(path: Path | str, records, limit: int = None) -> list[Pa
     # 리뷰 지적). shard_paths 와 같은 scandir+정규식 열거를 공유하되, 여기서는 stray
     # 를 거부하지 않고(rewrite 정리는 raise 할 이유가 없다) 2자리 shard 집합만 쓴다.
     old_shards, _ = _scan_shard_candidates(path)
-    old = ([path] if path.exists() else []) + sorted(old_shards)
+    # 조각을 먼저 본다. 멈춘 다시 쓰기가 남긴 빈 base 의 권한은 구 판본의 것이 아니다.
+    old = sorted(old_shards) or ([path] if path.exists() else [])
     mode = old[0].stat().st_mode & 0o777 if old else None
+    staged: list[Path] = []
+    size, f = 0, None
 
-    # 이름이 정해져 있어 강제 종료로 남은 것을 다음 쓰기가 덮고 지운다. 숨김 이름이라 읽기에 걸리지 않는다.
-    staged = [path.with_name(f".{path.name}.{i:02d}.tmp") for i in range(_MAX_SHARDS)]
-    count, size, f = 0, 0, None
+    with _staging(path) as tmp:
+        def _open_next():
+            nonlocal f
+            if staged:
+                _shard_path(path, len(staged))       # 개수 상한 검사
+            staged.append(tmp / f"{len(staged):02d}")
+            f = open(staged[-1], "w", encoding="utf-8", newline="\n")
 
-    def _open_next():
-        nonlocal f, count
-        if count:
-            _shard_path(path, count)                 # 개수 상한 검사
-        f = open(staged[count], "w", encoding="utf-8", newline="\n")
-        count += 1
+        def _finish():
+            f.flush()
+            os.fsync(f.fileno())
+            f.close()
 
-    def _finish():
-        f.flush()
-        os.fsync(f.fileno())
-        f.close()
-
-    try:
         try:
             _open_next()
             for rec in records:
@@ -414,17 +429,17 @@ def write_jsonl_sharded(path: Path | str, records, limit: int = None) -> list[Pa
             if f is not None:
                 f.close()
         if mode is not None:
-            for tmp in staged[:count]:
-                os.chmod(tmp, mode)
-        written = _swap_in(path, staged[:count], old_shards)
-        # 옛 표지는 여기까지 그대로 둔다. 먼저 지우면 표지가 알리던 옛 파일의 잘림이 정상으로 돌아온다.
-        if jsonl_sealed(path):
+            for part in staged:
+                os.chmod(part, mode)
+        # 옛 표지를 지우면 그 표지가 알리던 옛 파일의 잘림이 정상으로 돌아온다. 그대로 두면 새 표지를 쓰기
+        # 전에 멈춘 새 판본이 뒤에 잘렸을 때 옛 표지와 맞을 수 있다. 그래서 다시 쓰는 중이라고 적는다.
+        sealed = jsonl_sealed(path)
+        if sealed:
+            _write_seal(path, None)
+        written = _swap_in(path, staged, old_shards)
+        if sealed:
             _write_seal(path, written)
         return written
-    finally:
-        for tmp in staged:
-            if tmp.exists():
-                tmp.unlink()
 
 
 def _swap_in(path: Path, staged: list[Path], old_shards: list[Path]) -> list[Path]:
