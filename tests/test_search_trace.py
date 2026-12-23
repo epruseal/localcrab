@@ -21,6 +21,19 @@ from opencrab.observability.search_trace import (
     span,
     validate,
 )
+from scripts import search_baseline as h
+from tests._search_memory_guard import read_no_machine_memory, skip_if_memory_was_low
+
+
+@pytest.fixture(autouse=True)
+def _no_machine_memory(monkeypatch):
+    read_no_machine_memory(monkeypatch)
+
+
+def test_low_machine_memory_does_not_end_pytest(tmp_path, monkeypatch):
+    """#563: the harness runs inside pytest here, and its guard ends the whole process."""
+    monkeypatch.setattr(h, "MEM_AVAILABLE_MIN", 1 << 62)
+    assert h.Watchdog("S0", "run", tmp_path / "abort", [])._condition() is None
 
 
 def test_nested_trace_and_terminal_error():
@@ -633,9 +646,10 @@ def _generate_corpus(source, corpus, *, temp=None):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(source))
     if temp is not None:
         env["TMPDIR"] = str(temp)
-    result = subprocess.run([sys.executable, "-B", str(source / "scripts/search_corpus.py"),
-                             "generate", "--preset", "S0", "--seed", "542", "--out", str(corpus)],
-                            cwd=source, env=env, capture_output=True, text=True, timeout=300)
+    result = skip_if_memory_was_low(subprocess.run(
+        [sys.executable, "-B", str(source / "scripts/search_corpus.py"),
+         "generate", "--preset", "S0", "--seed", "542", "--out", str(corpus)],
+        cwd=source, env=env, capture_output=True, text=True, timeout=300))
     assert result.returncode == 0, result.stdout + result.stderr
     timing = json.loads((corpus / "generate-timing.json").read_text())
     assert 0 <= timing["generate_seconds"] < float("inf")
@@ -714,11 +728,11 @@ def _completed_s0(tmp_path_factory):
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(temp))
     _generate_corpus(root, corpus, temp=temp)
-    result = subprocess.run(
+    result = skip_if_memory_was_low(subprocess.run(
         [sys.executable, "-B", str(root / "scripts/search_baseline.py"),
          "load", "--corpus", str(corpus), "--work", str(work)],
         cwd=root, env=env, capture_output=True, text=True, timeout=300,
-    )
+    ))
     assert result.returncode == 0, result.stdout + result.stderr
     marker = json.loads((work / "load-complete.json").read_text())
     expected = h.expected_state(corpus)

@@ -83,6 +83,11 @@ def _object(raw):
     return value
 
 
+# 값이 팩 이름이면 원본의 주소가 아니라 태그인 이름(#1092). 이동은 행의 id를 바꾸지 않으므로 행을 가리킬 수 있는
+# ``source_id``와 열쇠인 ``source_key``는 넣지 않는다.
+_TAG_NAMES = ("source", "source_doc", "source_url", "url", "source_ref")
+
+
 def _retag(raw, source, target):
     """최상위 태그 문자열만 교체하고 나머지 JSON 원문은 보존한다."""
     obj = _object(raw)
@@ -102,7 +107,7 @@ def _retag(raw, source, target):
             pos += 1
         start = pos
         _, pos = decoder.raw_decode(raw, pos)
-        if key == "pack_id" or (key == "source" and obj[key] == source):
+        if key == "pack_id" or (key in _TAG_NAMES and obj[key] == source):
             edits.append((start, pos, json.dumps(target, ensure_ascii=False)))
         while raw[pos].isspace():
             pos += 1

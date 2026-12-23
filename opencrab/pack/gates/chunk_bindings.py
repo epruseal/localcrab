@@ -36,14 +36,15 @@ def is_hashable(value) -> bool:
     return True
 
 
-def node_type_violations(nodes: list[dict]) -> list[str]:
+def node_type_violations(nodes: list) -> list[str]:
     """적재기가 처리하지 못하는 node_type을 노드 행마다 보고한다. 두 게이트가 함께 쓴다.
 
     적재기는 null과 정수 같은 미등록 값을 공간 기본 타입으로 바꾸고, 해시할 수 없는 값에서만
     예외를 낸다(`normalize.resolve_node_space_type`). 게이트도 같은 값만 위반으로 본다.
+    id가 잘못된 행도 센다. 빼면 id를 망가뜨린 행의 타입 오류가 사라져 점수가 오른다(#735).
     """
     return [f"node 타입 오류 {_short(node.get('id'))}" for node in nodes
-            if not is_hashable(node.get("node_type", "Concept"))]
+            if isinstance(node, dict) and not is_hashable(node.get("node_type", "Concept"))]
 
 
 def count_distinct_ids(rows: list) -> int:
@@ -86,6 +87,20 @@ def split_unusable_nodes(nodes: list) -> tuple[list[dict], list[str]]:
     return usable, violations
 
 
+def blank_unusable_spaces(nodes: list) -> tuple[list, list[str]]:
+    """space가 비어 있지 않은 문자열이 아닌 노드 행을 위반으로 돌려주고, 그 행은 space가 빈 사본으로 바꾼다.
+
+    두 게이트는 space를 키로 쓰고 비교하므로 그 전에 이 함수를 부른다. 객체가 아닌 행은 그대로 둔다.
+    """
+    rows, violations = [], []
+    for node in nodes:
+        if isinstance(node, dict) and not _valid_id(node.get("space")):
+            violations.append(f"node space 문자열 아님 또는 누락 {_short(node.get('id'))}")
+            node = {**node, "space": ""}
+        rows.append(node)
+    return rows, violations
+
+
 def _index_nodes(nodes: list[dict]):
     """문자열 id의 노드 행 전부와, 표현이 다른 행이 있는 id를 돌려준다."""
     rows = defaultdict(list)
@@ -108,6 +123,9 @@ def chunk_binding_violations(nodes: list[dict], chunks: list[dict]) -> list[str]
     for ident, count in counts.items():
         if count > 1:
             violations.append(f"chunk id 중복 {_short(ident)}")
+        # 노드의 결함이므로 청크마다가 아니라 id마다 한 번 센다(#735).
+        if ident in conflicting:
+            violations.append(f"chunk node id 충돌 {_short(ident)}")
     for chunk in chunks:
         ident = _chunk_id(chunk)
         if not _valid_id(ident):
@@ -118,8 +136,7 @@ def chunk_binding_violations(nodes: list[dict], chunks: list[dict]) -> list[str]
             violations.append(f"chunk id≠node {_short(ident)}")
             continue
         if ident in conflicting:
-            violations.append(f"chunk node id 충돌 {_short(ident)}")
-            continue
+            continue  # 위에서 셌다.
         node = group[0]
         node_type = node.get("node_type", "Concept")
         if not is_hashable(node_type):
