@@ -272,7 +272,9 @@ def backup(tmp_path_factory):
 def world(backup, tmp_path, monkeypatch):
     """환경 파일은 라이브 단일 DB를 가리킨다. 도구는 그 파일을 열지 않아야 한다."""
     from opencrab.config import get_settings
+    from opencrab.mcp import tools
 
+    monkeypatch.setattr(tools, "_context", {})  # 앞의 시험이 연 저장소가 남아 있을 수 있다
     env = tmp_path / "env"
     env.write_text(f"SINGLE_SQLITE_FILE={backup.live / 'single.db'}\nLOCAL_DATA_DIR={backup.live}\n")
     monkeypatch.setenv("LOCALCRAB_ENV_FILE", str(env))
