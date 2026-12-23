@@ -158,6 +158,27 @@ def _check_binding(root: Path, set_single: Path) -> None:
         raise _RefusedError("세트 single.db에 원본 표가 없다. 표가 모두 있는 다른 세트를 쓴다: " + ", ".join(missing))
 
 
+def checked_set(
+    root: Path, set_dir: Path, *, trust_recorded_check: bool = False
+) -> tuple[dict[str, Any], dict[str, tuple[Path, str]]]:
+    """``root``로 되돌릴 수 있는 온전한 세트인지 보고 매니페스트와 두 파일의 (경로, sha256)을 낸다. 쓰지 않는다."""
+    verify_backup_set(set_dir, trust_recorded_check=trust_recorded_check)
+    manifest = _read_manifest(set_dir)
+    block = manifest["single_db_recovery"]
+    names = (block.get("database"), block.get("billing"))
+    if names != (_SINGLE, _BILLING):
+        raise _RefusedError(f"세트 블록의 파일 이름이 단일 모드 규약과 다르다: {names}")
+    files: dict[str, tuple[Path, str]] = {}
+    for name in names:
+        meta = manifest.get("files", {}).get(name)
+        if not isinstance(meta, dict) or not meta.get("sha256"):
+            raise _RefusedError(f"매니페스트에 {name}의 sha256이 없다")
+        files[name] = (set_dir / name, meta["sha256"])
+
+    _check_binding(root, files[_SINGLE][0])
+    return manifest, files
+
+
 def _precheck(set_dir: Path, settings: Any) -> _Plan:
     """사전 점검 전량(P1~P6). 아무것도 쓰지 않는다."""
     from opencrab.stores.factory import _single_mode_checks
@@ -176,21 +197,7 @@ def _precheck(set_dir: Path, settings: Any) -> _Plan:
             RC_RESIDUE,
         )
 
-    verify_backup_set(set_dir)
-    manifest = _read_manifest(set_dir)
-    block = manifest["single_db_recovery"]
-    names = (block.get("database"), block.get("billing"))
-    if names != (_SINGLE, _BILLING):
-        raise _RefusedError(f"세트 블록의 파일 이름이 단일 모드 규약과 다르다: {names}")
-    files: dict[str, tuple[Path, str]] = {}
-    for name in names:
-        meta = manifest.get("files", {}).get(name)
-        if not isinstance(meta, dict) or not meta.get("sha256"):
-            raise _RefusedError(f"매니페스트에 {name}의 sha256이 없다")
-        files[name] = (set_dir / name, meta["sha256"])
-
-    _check_binding(root, files[_SINGLE][0])
-
+    _manifest, files = checked_set(root, set_dir)
     need = sum(path.stat().st_size for path, _ in files.values())
     free = shutil.disk_usage(root).free
     if free < need:
