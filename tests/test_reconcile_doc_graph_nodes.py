@@ -622,7 +622,7 @@ class TestSchemaStateRejection:
 
     def test_fresh_schema_state_rejects_apply_via_main(self, doc_store, monkeypatch):
         fake_graph = _FakeGraphStore(schema_state="fresh")
-        monkeypatch.setattr(recon, "_build_stores", lambda args: (fake_graph, doc_store, "sqlite", "/unused"))
+        monkeypatch.setattr(recon, "_build_stores", lambda settings: (fake_graph, doc_store))
 
         exit_code = recon.main(["--local-data-dir", "/unused", "--apply", "--skip-backup"])
         assert exit_code == recon.EXIT_REJECTED

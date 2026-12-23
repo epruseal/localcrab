@@ -188,7 +188,19 @@ python scripts/migrate_chroma_to_sqlite_vec.py
 
 ## 7. SQLite에서 PostgreSQL로
 
-`STORAGE_MODE=pg`로 가기 위해 로컬 SQLite의 데이터를 PostgreSQL로 복사한다. 스크립트는 원본 SQLite에 쓰는 문을 보내지 않는다. 연결을 읽기 전용으로 열지는 않으므로 WAL 모드 파일에는 곁파일(`-wal`, `-shm`)이 생길 수 있다.
+`STORAGE_MODE=pg`로 가기 위해 로컬 SQLite의 데이터를 PostgreSQL로 복사한다. 스크립트는 원본 SQLite에 쓰는 문을 보내지 않는다. WAL 모드 파일에는 곁파일(`-wal`, `-shm`)이 생길 수 있다.
+
+원본은 다섯 파일이나 단일 파일(`single.db`)이다(#973). 스크립트는 데이터 폴더(`--data-dir`나 설정의 `LOCAL_DATA_DIR`)에서 배치를 스스로 찾는다. `STORAGE_MODE`를 먼저 `pg`로 바꿨어도 원본은 그 폴더의 SQLite다. 옮기는 범위는 두 배치가 같다. 단일 파일에서는 아래가 더해진다.
+
+- 읽는 동안 수명 잠금을 쥔다. 그동안 `storage import --undo`와 복원은 거부된다.
+- 다음이면 대상에 접속하기 전에 종료 코드 2로 거부한다: 판본 표가 있다(`version_migration_unsupported`), 끝나지 않은 팩 삭제나 `delete-pack-journals/`의 저널이 있다(백업과 같은 조건이다), 결속이 어긋났거나 원본 표가 없다. `ledger.json`이 손상된 폴더도 거부한다. 판본 표는 [11절](#11-판본-쓰기-켜기)의 설치 명령이 만든다. 판본 이력을 PostgreSQL로 옮기는 방법은 없다. 끝나지 않은 팩 삭제는 같은 삭제를 다시 실행해 끝낸다.
+- 백업 세트의 `single.db`는 받지 않는다. 새 폴더에 복원한 뒤 그 폴더를 준다.
+- 벡터를 아직 쓰지 않아 벡터 표가 없으면 벡터를 건너뛴다. 다섯 파일에 `vectors.db`가 없을 때와 같다.
+- `packs.incarnation`은 단일 파일의 쓰기 보호가 쓰는 값이라 복사하지 않는다.
+
+두 배치 모두 사용량(`billing.db`)과 노드 별칭, 승인 대기, 실행 기록 표는 옮기지 않는다.
+
+옮긴 뒤의 설정은 두 배치가 같다. `STORAGE_MODE=pg`와 `POSTGRES_URL`을 적는다. `SINGLE_SQLITE_FILE`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY`는 지운다. 둘 다 SQLite에서만 쓴다. `VECTOR_BACKEND`는 지우거나 `pgvector`로 바꾼다. `sqlite-vec`이 남아 있으면 PostgreSQL이 아니라 원본의 벡터를 찾고, 단일 파일이면 거부한다. `LOCAL_DATA_DIR`은 그대로 쓸 수 있다. 그 폴더에 옛 Kuzu나 Chroma 데이터가 있으면 비어 있는 PostgreSQL 저장소로 시작하지 않는다([8절](#8-지운-백엔드에서-sqlite로)).
 
 - 한계: 그래프 저장소(`graph.db`)는 이 스크립트로 옮기지 못한다. 그래프 적용은 거부되고(`graph apply is fixture-only`) `--dry-run`만 된다. 지원하는 범위는 `--only doc,sql,vector`다. 그래프가 필요한 운영은 [팩을 다시 적재한다](#그래프는-옮기지-않고-팩을-다시-적재한다).
 - 사전 조건: 새 PostgreSQL 데이터베이스(pgvector 확장을 쓸 수 있다)와 그 접속 문자열을 담은 `POSTGRES_URL` 설정. `pip install ".[pg]"`. 백업이 있다. 대상에 소스가 모르는 `users`와 `api_tokens` 행이 있으면 거부된다(`--allow-target-only-auth`로 허용). 소스에 이 이관이 복사하지 않는 SQLStore 표가 있으면 거부된다(`--allow-unmigrated`로 허용하고 요약에 제외 목록이 나온다).
@@ -202,7 +214,7 @@ python scripts/migrate_sqlite_to_pg.py --only doc,sql,vector --verify
 
 - 옵션: `--data-dir`와 `--graph-db`, `--doc-db`, `--sql-db`, `--vector-db`는 원본 경로를 바꾼다. `--pg-schema`는 그래프와 문서 대상 스키마다. 접속 문자열은 `POSTGRES_URL` 설정(환경변수나 환경 파일)에서 읽는다. `--pg-url`로 명령줄에 쓰면 프로세스 목록에 노출되므로 쓰지 않는다. 실행 머리의 `# pg-url` 줄은 방식, 사용자, 호스트, 포트, DB 이름만 보인다. 비밀번호는 `***`이고 질의 문자열은 싣지 않는다. 해석하지 못하는 접속 문자열은 전체를 가린다. 그런 문자열로 실제 실행(`--dry-run` 아님)을 하면 엔진을 만들기 전에 종료 코드 2로 끝난다. `--dry-run`은 대상에 접속하지 않으므로 그대로 진행한다(#713). `--vector-src-table`과 `--vector-dst-table`은 벡터 표 이름이다. `--batch`와 `--limit`은 복사 단위와 시험용 상한이다.
 - 검증: `--verify`가 표마다 `source`와 `pg` 건수를 비교하고(자연 키가 있는 SQL 표는 `missing_keys`도 낸다) `RESULT: PASS`를 낸다. 다시 돌리는 동작은 표마다 다르다(스크립트 docstring의 IDEMPOTENCY 절이 정본이다). 자연 키가 있는 SQL 표는 건수가 같아도 건너뛰지 않고 매번 모든 행을 upsert한다. 그래서 서비스가 PostgreSQL에 쓴 뒤에 다시 돌리면 대상 행이 원본 값으로 덮인다. 서비스가 PostgreSQL을 쓰기 시작한 뒤에는 이 스크립트를 다시 돌리지 않는다. `doc_nodes`, `audit_log`, 벡터는 건수가 같고 0보다 크면 건너뛰고, `doc_sources`는 건너뛰지 않는다. 서비스를 `STORAGE_MODE=pg POSTGRES_URL=<접속 문자열>`로 시작하고 읽기 검증 도구가 `RESULT: PASS`를 낸다.
-- 롤백: `STORAGE_MODE=sqlite`로 되돌리고 서비스를 다시 시작한다. 원본 SQLite 파일은 바뀌지 않았다. PostgreSQL에만 쓴 데이터는 SQLite에 없다. 대상 데이터베이스는 필요하면 통째로 지운다.
+- 롤백: `STORAGE_MODE=sqlite`로 되돌리고, 위에서 바꾼 다른 설정도 되돌린 뒤 서비스를 다시 시작한다. 원본 SQLite 파일은 바뀌지 않았다. PostgreSQL에만 쓴 데이터는 SQLite에 없다. 대상 데이터베이스는 필요하면 통째로 지운다.
 
 ### 그래프는 옮기지 않고 팩을 다시 적재한다
 
@@ -326,12 +338,24 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 
 배치를 바꾸지 않는 데이터 보정 스크립트다. 모두 먼저 `--help`로 인자를 읽고 `--dry-run`이나 `--apply` 없는 기본 모드로 계획을 본다.
 
-| 스크립트 | 용도 |
+| 스크립트 | 용도 | 단일 파일 |
+|---|---|---|
+| `scripts/migrate_graph_identity.py` | SQL 그래프를 전역 노드 식별 방식으로 계획하고 적용한다 | 거부한다. 새 설치와 `storage import`는 새 형식의 그래프만 만든다. 옛 형식의 그래프는 병합하기 전에 다섯 파일에서 이관한다 |
+| `scripts/migrate_add_binary_quantization.py` | 기존 vec0 표에 binary 양자화 벡터를 채운다 | 거부한다. [23절](#23-새-설치의-단일-파일)을 본다 |
+| `scripts/backfill_space.py` | 벡터와 문서 소스 기록에 `space`를 채운다 | 거부한다. 옛 적재가 남긴 다섯 파일의 행만 고친다 |
+| `scripts/reconcile_doc_graph_nodes.py` | 그래프와 문서 저장소의 노드 키 집합을 진단하고 보정한다 | 진단만 한다. 고치는 명령은 `opencrab packs repair-rows --all`이다 |
+
+`migrate_graph_identity.py`는 `--db-path`가 없으면 설정의 `LOCAL_DATA_DIR`에서 `graph.db`를 찾는다. 전에는 환경 변수만 보고, 없으면 현재 폴더의 `opencrab_data`를 찾았다.
+
+데이터 폴더를 읽는 다른 스크립트는 다음과 같다.
+
+| 스크립트 | 받는 배치 |
 |---|---|
-| `scripts/migrate_graph_identity.py` | SQL 그래프를 전역 노드 식별 방식으로 계획하고 적용한다 |
-| `scripts/migrate_add_binary_quantization.py` | 기존 vec0 표에 binary 양자화 벡터를 채운다 |
-| `scripts/backfill_space.py` | 벡터와 문서 소스 기록에 `space`를 채운다 |
-| `scripts/reconcile_doc_graph_nodes.py` | 그래프와 문서 저장소의 노드 키 집합을 진단하고 보정한다 |
+| `import_obsidian_vault.py`, `seed_ontology.py`, `recover_source_vectors.py`, `migrate_sqlite_to_pg.py` | 둘 다 |
+| `census_time_fields.py`, `find_truncated_vectors.py` | 폴더가 아니라 DB 파일 하나를 받는다. 뒤의 것은 백업 사본만 읽는다 |
+| `query_eval.py` | 단일 파일의 백업 세트 |
+| `unpack_backup_set.py`, `make_publication_evidence.py` | 다섯 파일의 백업 세트. 5절의 절차에서 쓴다 |
+| `merge_sqlite_stores.py` | 다섯 파일. `authorize`는 게시한 단일 root를 받는다 |
 
 ### 팩 등록부가 없던 시기의 데이터
 
@@ -934,7 +958,7 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 
 - **`init` 전의 다른 명령은 새 폴더에 파일을 만들지 않는다.** `status`, `user add`, `user list`, `token list`, `packs repair-registry`, `packs repair-anchors`, `extract --dry-run`은 전에 빈 DB를 만들었다. 이제 `extract --dry-run`은 저장소를 열지 않고 미리보기를 하고, 나머지는 종료 코드 1로 끝난다. 위 표에서 전과 같은 설정은 그대로다.
 - 단일 파일은 노드와 원문을 벡터까지 한 번에 저장한다. 임베딩 서버도 `gguf`도 없으면 쓰기를 거부한다. 다섯 파일은 벡터 없이 저장했다. `scripts/import_obsidian_vault.py`는 전부터 벡터를 만들지 않으므로 임베딩 없이도 저장한다.
-- 단일 파일로 시작한 뒤에는 `VECTOR_BACKEND=pgvector`를 켤 수 없다. PostgreSQL 이관 도구는 아직 단일 파일을 읽지 않는다. PostgreSQL을 쓸 계획이면 그 설정으로 시작한다.
+- 단일 파일로 시작한 뒤에는 `VECTOR_BACKEND=pgvector`를 켤 수 없다. 저장소 전체를 PostgreSQL로 옮기는 절차는 [7절](#7-sqlite에서-postgresql로)에 있고 단일 파일도 받는다. 벡터만 PostgreSQL에 둘 계획이면 그 설정으로 시작한다.
 - 벡터 표는 벡터 저장소를 처음 열 때 만든다. `opencrab status`나 질의도 연다. 그 전에는 `EMBED_DIM`과 `VECTOR_COLLECTION`을 바꿀 수 있다. 그 뒤에 바꾸면 거부한다. 아직 쓴 것이 없으면 위 표의 여섯 파일을 치우고 `opencrab init`을 다시 실행한다. `VECTOR_ANN=binary`가 쓰는 열도 이때만 생긴다. 나중에 더하는 스크립트는 단일 파일을 거부한다. 빈 표 `vector_table_pending`이 아직 만들지 않았다는 표식이다. 이 표식도 벡터 표도 없으면 유실로 보고 열지 않는다.
 - `opencrab init`이 토큰을 보이기 전에 끊겼으면 다시 실행한 뒤 `opencrab user list`로 사용자를 찾아 `opencrab token issue <사용자 id>`로 새 토큰을 만든다. 강제로 종료했으면 데이터 폴더에 `single-root.work-`로 시작하는 폴더가 남을 수 있다. 지워도 된다.
 - `scripts/import_obsidian_vault.py`는 `--local-data-dir`로 받은 폴더의 사용자로 쓴다. 전에는 설정의 폴더에서 사용자를 찾아, 두 폴더의 사용자가 다르면 실패했다.
