@@ -77,7 +77,7 @@ from opencrab.pack.normalize import (
     transform_node,
     with_chunk_space,
 )
-from opencrab.pack.ownership import get_pack, record_pack_write
+from opencrab.pack.ownership import get_pack, in_open_unit, record_pack_write
 from opencrab.pack.write_gate import IdentityWriteRejectedError, authorize, authorize_delete
 from opencrab.stores._pg_data_dir import check_data_dir
 from opencrab.stores._pg_uow import common_pg_uow
@@ -292,9 +292,21 @@ def _pack_rows(sql, pack_ids) -> list[dict[str, Any]]:
     return [row for pack_id in sorted(pack_ids) if (row := get_pack(sql, pack_id)) is not None]
 
 
+def _read_for_times(sql, read, otherwise):
+    """다른 팩의 시각에만 쓰는 읽기. 열린 단위 밖에서 실패하면 경고만 남기고 삭제는 그대로 한다(#504)."""
+    if in_open_unit(sql):
+        return read()
+    try:
+        return read()
+    except Exception as exc:  # noqa: BLE001 -- 시각을 남기지 못해도 삭제를 막지 않는다
+        log.warning("다른 팩의 변경 시각을 남기지 못한다: %s", type(exc).__name__)
+        return otherwise
+
+
 def _delete_graph_node(graph, sql, pack_row, node_type, node_id) -> bool:
     """노드와 닿는 엣지를 지우고, 내용이 줄어든 팩마다 시각을 남긴다(#504)."""
-    others = _pack_rows(sql, _other_owners(graph, None, {(None, node_id)}, pack_row["pack_id"]))
+    others = _read_for_times(sql, lambda: _pack_rows(
+        sql, _other_owners(graph, None, {(None, node_id)}, pack_row["pack_id"])), [])
     deleted = graph.delete_node(node_type, node_id)
     if deleted:
         for row in (pack_row, *others):
@@ -2375,9 +2387,13 @@ def delete_pack(
             """,
             {"pack": pack_name},
         )
-        edge_owners, twin_owners = _other_owner_map(
-            graph, docs, {(space, node_id) for _type, node_id, space in rows}, pack_name)
-        other_rows = _pack_rows(sql, set(twin_owners.values()).union(*edge_owners.values()))
+
+        def _others():
+            edges, twins = _other_owner_map(
+                graph, docs, {(space, node_id) for _type, node_id, space in rows}, pack_name)
+            return edges, twins, _pack_rows(sql, set(twins.values()).union(*edges.values()))
+
+        edge_owners, twin_owners, other_rows = _read_for_times(sql, _others, ({}, {}, []))
 
         # ── 드리프트 감지용 라이브 카운트(PR #360 리뷰 지적 1) ──
         #

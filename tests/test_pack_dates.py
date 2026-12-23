@@ -878,6 +878,8 @@ def _moved_inside(e):
 @pytest.mark.parametrize("recreated", [False, True])
 def test_plain_fork_without_a_unit(tmp_path, monkeypatch, recreated):
     """다섯 파일 배치의 포크도 마지막 벡터 복사까지 시각을 남긴다."""
+    from sqlalchemy import text
+
     e = DatesEnv("five", tmp_path / "store", monkeypatch)
     try:
         real, copy, seen = forkmod._import_vectors, e.vec.import_vectors, []
@@ -885,7 +887,9 @@ def test_plain_fork_without_a_unit(tmp_path, monkeypatch, recreated):
         def imported(*args, **kw):
             out = copy(*args, **kw)
             if recreated:
-                age(e.sql, created_at="2021-01-01 00:00:00")
+                # 복사하는 사이 예약이 지워지고 같은 소유자가 같은 id로 새 팩을 만들었다.
+                with e.sql._engine.begin() as conn:
+                    conn.execute(text("UPDATE packs SET forked_from = NULL WHERE pack_id = 'copy'"))
             return out
 
         def run(*args, **kw):
@@ -902,6 +906,68 @@ def test_plain_fork_without_a_unit(tmp_path, monkeypatch, recreated):
                                     src_pack_id=PACK, new_pack_id="copy")
         assert out.get("status") == "ok", out
         assert seen == [set() if recreated else {"copy"}]
+    finally:
+        e.close()
+
+
+@pytest.mark.parametrize("change", [{"owner_id": "someone"}, {"forked_from": None}, {"status": "ready"}])
+def test_fork_record_changes_only_its_own_reservation(env, change):
+    """포크는 등록부를 다시 읽지 않는다. 예약할 때 아는 소유자, 출발 팩, 상태로 자기 행만 고른다."""
+    from sqlalchemy import text
+
+    from opencrab.execution._sql import write_connection
+
+    begin_pack_creation(env.sql, env.user_id, "copy", forked_from=PACK)
+    other = create_user(env.sql, "someone")
+    age(env.sql)
+    record_pack_write(env.sql, "copy", ingested=True, fork=(env.user_id, PACK))
+    assert env.moved() == {"copy": IN}
+    age(env.sql)
+    (column, value), = change.items()
+    with write_connection(env.sql) as conn:
+        conn.execute(text(f"UPDATE packs SET {column} = :value WHERE pack_id = 'copy'"),
+                     {"value": other if column == "owner_id" else value})
+    record_pack_write(env.sql, "copy", ingested=True, fork=(env.user_id, PACK))
+    assert env.moved() == {}
+
+
+@pytest.mark.parametrize("read", ["graph", "registry"])
+@pytest.mark.parametrize("layout", ["five", pytest.param("pg", marks=needs_pg)])
+def test_failed_read_for_the_times_does_not_stop_a_delete(tmp_path, monkeypatch, caplog, layout, read):
+    """다른 팩의 시각에만 쓰는 읽기가 실패해도 노드와 팩은 지워지고 이 팩의 시각은 남는다."""
+    e = DatesEnv(layout, tmp_path / "store", monkeypatch)
+    try:
+        e.cross_edge("o1", "a")
+        e.cross_edge("o1", "b")
+        age(e.sql)
+
+        def fail(*_a, **_k):
+            raise RuntimeError("secret detail")
+
+        monkeypatch.setattr(pack_load, "_other_owner_map" if read == "graph" else "get_pack", fail)
+        with caplog.at_level(logging.WARNING):
+            e.finalize(drop_nodes=["b"])
+            assert e.graph.get_node("Document", "b") is None
+            assert e.moved() == {PACK: OUT}
+            age(e.sql)
+            e.delete()
+        assert e.graph.get_node("Document", "a") is None
+        assert e.moved() == {PACK: OUT}
+        assert "RuntimeError" in caplog.text and "secret detail" not in caplog.text
+    finally:
+        e.close()
+
+
+def test_failed_read_for_the_times_rolls_back_an_atomic_delete(tmp_path, monkeypatch):
+    """원자 단위의 삭제는 시각과 함께 남거나 함께 사라진다."""
+    e = DatesEnv("single", tmp_path / "store", monkeypatch)
+    try:
+        def fail(*_a, **_k):
+            raise RuntimeError("store failure")
+
+        monkeypatch.setattr(pack_load, "_other_owner_map", fail)
+        e.finalize(drop_nodes=["b"])
+        assert e.graph.get_node("Document", "b") is not None
     finally:
         e.close()
 
