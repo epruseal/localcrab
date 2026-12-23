@@ -4840,11 +4840,11 @@ def prepared_load(
       입력을 나누면 안 된다. 마감은 팩의 전체 입력으로 한 번만 한다.
     """
     require_live_data("prepared_load")
+    if not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer")
     principal = _require_bound_principal()
     inputs = list(inputs)
     sql = builder._sql
-    if in_open_unit(sql):
-        raise RuntimeError("prepared_load cannot run inside an open unit of work")
     names = sorted({item.pack_name for item in inputs})
     before = _pack_identities(sql, names)
 
@@ -4904,7 +4904,6 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
         live = live_pack_state(pack_name, graph, docs, vec)
         doc_fps = _doc_node_fingerprints(docs, pack_name) if item.nodes_file is not None else None
         vec_set = live["vec_ids"] if live["vec_ids_confirmed"] else None
-    new_nodes: dict[Any, str | None] = {}  # 저장된 적이 없는 노드마다 첫 행의 지문
 
     def node_text(row) -> str:
         """이 행을 적재할 때 임베딩할 글. 임베딩하지 않으면 빈 글이다."""
@@ -4920,13 +4919,10 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
                     return ""
             if _same_pack_source(docs, node_id, pack_name):
                 return ""  # 원문이 같은 id의 벡터를 갖는다(#529). 전량 적재는 이 구분 없이 쓴다.
-        text, digest = planned_node(
+        return planned_node(
             graph, principal, pack_name,
             {"space": space, "node_type": node_type, "node_id": node_id, "properties": props},
-            origin="server", replaces=stored is not None)
-        if stored is None and new_nodes.setdefault(node_id, digest) != digest:
-            return ""  # 앞 행이 새로 저장할 노드와 내용이 다르다. 신원 충돌로 거부된다.
-        return text
+            origin="server", replaces=stored is not None)[0]
 
     for row in iter_jsonl(item.nodes_file) if item.nodes_file is not None else ():
         try:

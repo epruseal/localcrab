@@ -26,7 +26,6 @@ from opencrab.pack.load import LoadInput, prepared_load
 from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, create_pack, get_pack
 from opencrab.pack.prepared_write import PackReplacedError
 from opencrab.stores import _prepared_embeddings as embeddings
-from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
 from opencrab.stores.sql_store import shared_write_unit
 from tests._version_env import DIM, PACK
 from tests._version_pg_env import PG_URL
@@ -146,7 +145,7 @@ _SECOND_NODES = [
     _node("novec"), _node("nodoc"), _node("staledoc"), _node("new"),
     _node("c9", label="청크와 id가 같은 노드"),
     _node("bad", node_type="CrawlRun"),  # 필수 속성이 없어 문법 위반이다.
-    _node("ver:reserved"), _node("new", label="같은 id를 다시 적은 행"),
+    _node("ver:reserved"),
     _node("changed", label="다시 바뀐 이름"),
 ]
 _SECOND_CHUNKS = [
@@ -179,12 +178,11 @@ def test_a_prepared_load_stores_the_same_and_embeds_nothing_under_the_lock(world
     assert loads.held == []
     if incremental:
         nodes, chunks = counts
-        # 새 노드를 다른 내용으로 되풀이한 행은 신원 충돌이라 오류로 센다.
-        assert nodes[:5] == (1, 7, 1, 2, 1), "같은 행은 하나다"
+        assert nodes[:5] == (1, 7, 1, 2, 0), "같은 행은 하나다"
         assert chunks[:4] == (2, 3, 1, 2)
-        # 바뀐 것이 없으면 임베딩하지 않는다. 같은 id를 다르게 되풀이한 두 행은 늘 내용을 바꾸므로 뺀다.
+        # 바뀐 것이 없으면 임베딩하지 않는다. 같은 id를 다르게 되풀이한 마지막 행은 늘 내용을 바꾸므로 뺀다.
         for _ in range(2):
-            loads(_SECOND_NODES[:-2], _SECOND_CHUNKS, prepared=True)
+            loads(_SECOND_NODES[:-1], _SECOND_CHUNKS, prepared=True)
         assert loads.texts == []
 
 
@@ -211,7 +209,7 @@ def test_the_order_in_the_document_loads_and_finalizes_two_packs(world):
         with loads.lock():
             for p in packs:
                 if get_pack(dep.sql, p.name) is None:
-                    create_pack(dep.sql, dep.user_id, p.name)
+                    p.name = create_pack(dep.sql, dep.user_id, p.name)
         inputs = [LoadInput(p.name, p.nodes, p.chunks) for p in packs]
         with prepared_load(inputs, builder=dep.builder, lock=loads.lock):
             for p in packs:
@@ -251,6 +249,26 @@ def test_a_repeated_new_node_with_another_order_of_properties_is_prepared(world,
     assert (len(loads.texts), loads.held) == (2, [])
 
 
+@pytest.mark.parametrize("incremental", [True, False])
+def test_a_repeated_new_node_with_other_content_is_refused_by_the_loader(world, incremental):
+    """둘째 행은 신원 충돌이다. 헛되이 임베딩할 수 있지만 잠금 앞에서 하고, 결과는 준비하지 않은 적재와 같다."""
+    results = []
+    for prepared in (False, True):
+        loads = world()
+        results.append((loads([_node("a"), _node("a", label="다른 이름")], [], prepared=prepared,
+                              incremental=incremental), loads.rows()))
+    assert results[0] == results[1] and results[0][0][0][0] == 1
+    assert loads.held == []
+
+
+@pytest.mark.parametrize("limit", [0, -1, None, 1.5])
+def test_a_limit_that_is_not_a_positive_integer_is_refused(world, limit):
+    loads = world()
+    with pytest.raises(ValueError, match="max_bytes"):
+        loads([_node("a")], [], prepared=True, max_bytes=limit)
+    assert loads.dep.embedder.calls == []
+
+
 def test_a_full_load_prepares_a_node_that_shares_its_id_with_a_source(world):
     loads = world()
     loads([], [_chunk(9)], prepared=False, incremental=False)
@@ -280,7 +298,7 @@ def test_what_the_lock_block_makes_does_not_stay_in_the_table(world):
     dep, seen = loads.dep, []
     files = [loads.file([_node(f"a{i}") for i in range(5)]), loads.file([_chunk(1)])]
     with principal_scope(dep.principal), prepared_load(
-            [LoadInput(PACK, *files)], builder=dep.builder, lock=loads.lock, max_bytes=0):
+            [LoadInput(PACK, *files)], builder=dep.builder, lock=loads.lock, max_bytes=1):
         table = embeddings._current.get()
         seen.append((len(table.vectors), table.size))
         assert loads.plain(PACK, files, True)[0][:1] == (5,)
@@ -399,15 +417,6 @@ def test_another_time_zone_of_the_connection_is_not_another_pack(world, monkeypa
     assert len(set(seen)) == 2, "두 읽기의 시간대가 같아 아무것도 확인하지 못했다"
 
 
-def test_a_load_is_not_prepared_inside_an_open_unit(world):
-    loads = world()
-    if loads.dep.mode != "single":
-        pytest.skip("no shared unit")
-    with loads.raw(), pytest.raises(RuntimeError, match="open unit of work"):
-        loads([], [_chunk(1)], prepared=True, lock=nullcontext)
-    assert loads.dep.embedder.calls == []
-
-
 # ───────────────────── 임베딩의 실패 ─────────────────────
 
 
@@ -480,24 +489,6 @@ def test_a_stopped_embedding_server_ends_the_preparation(world, caplog):
     assert len(loads.texts) - len(loads.held) == 3
     line, = [r.getMessage() for r in caplog.records if r.getMessage().startswith("write embeddings: pack load")]
     assert "texts=3 failed=3" in line and f"under_lock={len(loads.held)} reasons=prepare_failed:" in line
-
-
-def test_a_remote_that_came_back_is_tried_again_under_the_lock(world):
-    """실제 임베딩 함수는 실패한 원격을 얼마 동안 건너뛴다. 준비할 때의 실패가 잠금 안의 시도를 막지 않는다."""
-    loads = world()
-    embedder = loads.dep.embedder
-
-    def remote(texts):
-        if not embedder.locked():
-            raise OSError("injected")
-        return embedder(texts)
-
-    def local(_texts):
-        raise OSError("no local model")
-
-    loads.dep.vec._ef = ResilientEmbeddingFunction(remote, local, clock=lambda: 100.0)
-    nodes, chunks = loads([_node("a")], [_chunk(1)], prepared=True)
-    assert (nodes[0], nodes[4], chunks[0], chunks[4]) == (1, 0, 1, 0)
 
 
 def test_one_success_starts_the_count_of_failures_again(world):

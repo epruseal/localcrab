@@ -10,8 +10,7 @@
 그 자리에서 임베딩이 실패한 것과 같게 처리한다.
 
 팩 적재의 표는 다르다(#1058). 글이 많고 적재가 실패한 글을 스스로 다시 시도하기 때문이다. ``prepare``에
-``max_bytes``를 준 표는 준비할 때 성공한 벡터만 갖고, 잠금 안에서는 읽기만 한다. 준비가 실패했으면 임베딩
-함수가 기억한 원격의 건너뛰기도 풀어, 잠금 안의 첫 시도가 준비하지 않은 적재와 같게 한다.
+``max_bytes``를 준 표는 준비할 때 성공한 벡터만 갖고, 잠금 안에서는 읽기만 한다.
 """
 
 from __future__ import annotations
@@ -122,7 +121,7 @@ def prepare(
     그 글에서 요청 전체를 거부한다. 쓸 수 없는 저장소는 건너뛴다.
 
     ``max_bytes``를 주면 표가 적재의 표가 된다(모듈 설명). 글과 벡터의 크기가 이 값을 넘거나 묶음이 잇달아
-    실패하면 준비를 그만둔다. 남은 글은 쓰기가 잠금 안에서 만든다. 넘긴 묶음의 벡터는 버리지 않는다.
+    실패하면 준비를 그만둔다. 남은 글은 쓰기가 잠금 안에서 만든다.
     """
     table = _current.get()
     if table is not None and max_bytes is not None:
@@ -153,14 +152,12 @@ def prepare(
                 if streak >= _STOP_AFTER_FAILURES:
                     break
     finally:
-        table.preparing, table.retry = before
-        table.seconds += monotonic() - started
-        if table.failed and hasattr(store._ef, "retry_now"):
-            store._ef.retry_now()
         # 끝까지 읽지 않은 계획이 팩의 상태를 계속 쥐지 않게 한다.
         close = getattr(groups, "close", None)
         if close is not None:
             close()
+        table.preparing, table.retry = before
+        table.seconds += monotonic() - started
 
 
 @contextmanager
