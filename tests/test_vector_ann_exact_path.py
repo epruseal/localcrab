@@ -389,10 +389,15 @@ def test_rerank_drops_the_float_rows_before_the_next_step():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("budget", [K_CAP, 1000])
 @pytest.mark.parametrize("n", [3, 6])
-def test_rows_deleted_before_the_refine_lose_no_match(opened, monkeypatch, caplog, n):
-    """다섯 파일 모드는 질의 전체의 스냅숏이 없다. 후보를 고른 뒤 다른 연결이 앞쪽 후보를 모두 지운다."""
+def test_rows_deleted_before_the_refine_lose_no_match(opened, monkeypatch, caplog, n, budget):
+    """다섯 파일 모드는 질의 전체의 스냅숏이 없다. 후보를 고른 뒤 다른 연결이 앞쪽 후보를 모두 지운다.
+
+    남은 맞는 행은 작은 예산에서는 후보 밖에, 큰 예산에서는 후보 안이지만 재계산하는 묶음 밖에 있다.
+    """
     store, other = opened("five"), opened("five")
+    store._ann_coarse_k = budget
     _write(store, NEAR + FAR)
     refine = store._ann_refine_exact
 
