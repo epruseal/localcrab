@@ -5076,9 +5076,8 @@ def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written) ->
     for batch in _batched(nodes, CHUNK_BATCH):
         node_ids, texts, metas = (list(column) for column in zip(*batch, strict=True))
         try:
-            vectors = vec.prepare_upsert_vectors(texts)
-            with write_unit():
-                vec.upsert_precomputed(texts, metas, node_ids, vectors)
+            with embeddings.embedded_first(vec, texts), write_unit():
+                vec.upsert_texts(texts=texts, metadatas=metas, ids=node_ids)
                 written()
             done += len(batch)
         except Exception as exc:  # noqa: BLE001 -- 칸은 비어 있다. 실패로 세고 마감을 끝낸다.
