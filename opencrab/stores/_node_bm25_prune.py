@@ -16,6 +16,7 @@ Every function reads inside the caller's read transaction. Nothing is written.
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from collections import Counter
@@ -25,6 +26,7 @@ from typing import Any
 import numpy as np
 
 from opencrab.ontology.bm25 import _B, _DELTA, _K1, bm25_score
+from opencrab.stores._sql_dialect import SQLITE
 
 # Entry conditions (design 6.1). FULL_SCAN_CF_MAX only chooses the cheaper path.
 FULL_SCAN_CF_MAX = 50_000
@@ -36,8 +38,6 @@ RETOK_BASE_US = 50.0     # re-tokenising one document
 RETOK_TOKEN_US = 1.0     # plus one stored token
 SEED_BUDGET_US = 30_000.0
 SEED_MAX = 400
-
-_SQL_CHUNK = 500
 
 
 class PruneFallbackError(Exception):
@@ -130,6 +130,29 @@ def _topk_index(values: np.ndarray, grp: np.ndarray, groups: int, k: int) -> np.
 
 def _retok_cost(dls: np.ndarray) -> float:
     return float(RETOK_BASE_US * dls.size + RETOK_TOKEN_US * float(dls.sum()))
+
+
+def pack_member(expr: str, placeholder: str) -> tuple[str, Callable[[list[str]], str]]:
+    """``expr IN`` the requested packs, and the transform of the pack list for its one bind (#914).
+
+    The pack list is one JSON array, so the count of SQL variables does not follow the count
+    of packs. Before that, a scope at the variable limit failed, and only when a query term was
+    in the index, so the warning told about packs outside the scope. A pack id has only the
+    characters of ``PACK_ID_RE``, and a search narrows the requested packs to registered ones.
+    So no id here has a NUL, which some SQLite versions cut in JSON text.
+    """
+    return SQLITE.in_string_array(expr, placeholder)
+
+
+def _doc_rows(conn: sqlite3.Connection, docs: str, columns: str, keys: list[int]) -> sqlite3.Cursor:
+    """``doc_key`` and ``columns`` of the documents in ``keys``.
+
+    The keys are one JSON array bind, so no key count reaches the SQL variable limit (#914).
+    """
+    return conn.execute(
+        f"SELECT doc_key, {columns} FROM {docs} WHERE doc_key IN (SELECT value FROM json_each(?))",
+        (json.dumps(keys),),
+    )
 
 
 class _Candidates:
@@ -236,13 +259,8 @@ def select(
     def retokenise(idx: np.ndarray, must_hold: str | None = None, first_new: int = -1) -> None:
         keys = [int(x) for x in cand.keys[idx]]
         where: dict[int, tuple[str, str]] = {}
-        for s in range(0, len(keys), _SQL_CHUNK):
-            chunk = keys[s:s + _SQL_CHUNK]
-            for key, space, node_id in conn.execute(
-                f"SELECT doc_key, space, node_id FROM {docs} "
-                f"WHERE doc_key IN ({','.join('?' * len(chunk))})", chunk
-            ):
-                where[int(key)] = (space, node_id)
+        for key, space, node_id in _doc_rows(conn, docs, "space, node_id", keys):
+            where[int(key)] = (space, node_id)
         for j, key in zip(idx, keys):
             if key not in where:
                 raise PruneFallbackError("docs row")
@@ -343,13 +361,8 @@ def select(
             scored_idx.append((score, int(cand.keys[j])))
     info: dict[int, tuple[str, str, str, str]] = {}
     keys = [key for _score, key in scored_idx]
-    for s in range(0, len(keys), _SQL_CHUNK):
-        chunk = keys[s:s + _SQL_CHUNK]
-        for key, upd, space, node_id, pid in conn.execute(
-            f"SELECT doc_key, updated_at, space, node_id, pack_id FROM {docs} "
-            f"WHERE doc_key IN ({','.join('?' * len(chunk))})", chunk
-        ):
-            info[int(key)] = (upd, space, node_id, pid)
+    for key, upd, space, node_id, pid in _doc_rows(conn, docs, "updated_at, space, node_id, pack_id", keys):
+        info[int(key)] = (upd, space, node_id, pid)
     if len(info) != len(keys):
         raise PruneFallbackError("docs info")
     scored = [(score, *info[key]) for score, key in scored_idx]
@@ -380,15 +393,11 @@ def _match_docs(
     the condition rejects (design 6.3).
     """
     match = '"' + term.replace('"', '""') + '"'
-    # #781: numbered parameters bind the MATCH term once (?1) though it appears twice, so the
-    # statement needs no more SQL variables than the full computation path.
-    n_packs = len(open_packs)
-    cond = "d.pack_id IN (" + ",".join(f"?{i}" for i in range(2, 2 + n_packs)) + ")"
-    params: list[Any] = [match, *open_packs]
+    # ?1 is the MATCH term, which appears twice. ?2 is the pack list as one JSON array (#914).
+    cond, bind = pack_member("d.pack_id", "?2")
+    params: list[Any] = [match, bind(open_packs)]
     if spaces:
-        first = 2 + n_packs
-        cond += " AND d.space IN (" + ",".join(
-            f"?{i}" for i in range(first, first + len(spaces))) + ")"
+        cond += " AND d.space IN (" + ",".join(f"?{i}" for i in range(3, 3 + len(spaces))) + ")"
         params += list(spaces)
     if row_cond is not None:
         cond += f" AND {row_cond}"

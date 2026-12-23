@@ -379,11 +379,13 @@ class _SqliteConnMixin:
         try:
             self._exec(conn, f"PRAGMA busy_timeout={int(old_timeout)}")
         except BaseException as exc:
-            self._discard_conn(conn)
+            # #832: 이름 없는 DB의 데이터는 이 연결에만 있다. 다른 연결이 없어 대기 시간의 뜻도 없으므로 버리지 않는다.
+            if not self._private_db:
+                self._discard_conn(conn)
             if isinstance(exc, Exception):
                 logger.warning(
-                    "%s._restore_busy_timeout: restore failed, discarded connection: %s",
-                    type(self).__name__,
+                    "%s._restore_busy_timeout: restore failed, %s connection: %s",
+                    type(self).__name__, "kept private" if self._private_db else "discarded",
                     "busy_timeout_restore_failed" if self._shared is not None and self._shared.safe_log_active else exc,
                 )
                 return

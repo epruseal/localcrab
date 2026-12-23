@@ -42,12 +42,13 @@ STAGE 6a (F1): the 13-method surface's SQL text and dict-shaping now live in
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -593,6 +594,11 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             # transaction. A drain here would BEGIN a nested transaction and roll the unit back.
             return
         conn = self._conn
+        if conn.in_transaction:
+            # #832: every batch needs its own BEGIN, which fails inside the caller's transaction.
+            # Leave before the timeout change: a failed restore closes the connection, and the
+            # caller would lose its writes.
+            return
         try:
             if not _nbm.has_pending(conn):
                 return
@@ -603,8 +609,9 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             return
         try:
             old_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-            conn.execute(f"PRAGMA busy_timeout={int(self._NODE_BM25_DRAIN_BUSY_MS)}")
             try:
+                # #832: inside the guard, because an interrupt can come after the value changed.
+                conn.execute(f"PRAGMA busy_timeout={int(self._NODE_BM25_DRAIN_BUSY_MS)}")
                 batch = self._NODE_BM25_DRAIN_BATCH
                 scope = sorted({p for p in pack_ids or () if p})
                 # One pass finds the keys of the scope; the batches below only take them.
@@ -639,24 +646,51 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         finally:
             self._lock.release()
 
-    @staticmethod
-    def _node_bm25_drain_tx(conn: Any, step: Callable[[Any], int]) -> int:
-        """Run one drain batch in its own write transaction. Returns the processed count.
+    def _node_bm25_drain_tx(self, conn: Any, step: Callable[[Any], int]) -> int:
+        """Run one drain batch in its own write transaction. Returns the processed count."""
+        with self._own_tx(conn, "BEGIN IMMEDIATE"):
+            return step(conn)
 
-        An interrupt (progress handler) can stop ``BEGIN IMMEDIATE`` after it opened the
-        transaction, so BEGIN is inside the rollback guard. A transaction that the caller
-        already holds makes BEGIN fail and is left alone.
+    @contextlib.contextmanager
+    def _own_tx(self, conn: Any, begin: str = "BEGIN") -> Iterator[None]:
+        """Run the block in a transaction that this method opens and always ends (#832).
+
+        An interrupt (progress handler) can stop ``BEGIN`` after it opened the transaction and
+        can stop ``COMMIT`` before it ended it. So both are inside the guard, and an error rolls
+        back. The first error goes to the caller. A transaction that the caller already holds
+        makes ``BEGIN`` fail and is left alone.
         """
         outer = conn.in_transaction
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            done = step(conn)
+            conn.execute(begin)
+            yield
             conn.commit()
         except BaseException:
-            if not outer and conn.in_transaction:
-                conn.rollback()
+            if not outer:
+                self._abort_tx(conn)
             raise
-        return done
+
+    def _abort_tx(self, conn: Any) -> None:
+        """Roll back. Drop the connection when that fails, so no later read joins the transaction."""
+        try:
+            conn.rollback()
+            if not conn.in_transaction:
+                return
+            reason = "still in a transaction"
+        except BaseException as exc:  # noqa: BLE001 -- the caller raises the first error
+            reason = type(exc).__name__
+        if self._private_db:
+            # The data exists only on this connection.
+            logger.warning("rollback failed (%s); the private database keeps its connection", reason)
+            return
+        logger.warning("rollback failed (%s); the connection is dropped", reason)
+        holder = getattr(self._fts_read, "holder", None)
+        if holder is not None and holder.conn is conn:
+            self._drop_read_conn(conn)
+            # Outside the lock: the finalizer of the holder takes it.
+            self._fts_read.holder = None
+        else:
+            self._discard_conn(conn)
 
     def node_bm25_search(
         self,
@@ -696,20 +730,14 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         if own and self._bm25_cache is not None and self._bm25_token is not None:
             scope = _ncache.Scope.before_begin(self._bm25_cache, self._bm25_token)
         try:
-            # BEGIN is inside the try: an interrupted BEGIN can leave the transaction open,
-            # and the commit below then closes it (a commit with no transaction does nothing).
-            if own:
-                conn.execute("BEGIN")
-            return _nbm.search(
-                conn, self._row_to_node, query,
-                pack_ids=pack_ids, spaces=spaces, limit=limit, per_pack=per_pack,
-                cache_scope=scope, version=version,
-            )
+            with self._own_tx(conn) if own else contextlib.nullcontext():
+                return _nbm.search(
+                    conn, self._row_to_node, query,
+                    pack_ids=pack_ids, spaces=spaces, limit=limit, per_pack=per_pack,
+                    cache_scope=scope, version=version,
+                )
         except _nbm.NotReadyError:
             return None
-        finally:
-            if own:
-                conn.commit()
 
     def node_bm25_sync_pending(self, *, max_seconds: float | None = None) -> int:
         """Drain pending keys (waiting for locks). Returns the remaining count."""
@@ -736,11 +764,8 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         if self._shared is not None and self._shared.in_unit_of_work:
             raise RuntimeError("BM25 verification cannot run inside a shared unit of work")
         conn = self._conn
-        conn.execute("BEGIN")
-        try:
+        with self._own_tx(conn):
             return _nbm.verify(conn, self._row_to_node)
-        finally:
-            conn.commit()
 
     def node_bm25_drop(self) -> None:
         with self._bootstrap_lock(), self._tx(immediate=True) as conn:
@@ -1257,11 +1282,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 version.check_epoch(conn)
             return self._keyword_rows(conn, scope, hits)
 
-        try:
-            # BEGIN is inside the try: an interrupted BEGIN can leave the transaction
-            # open, and the commit below then closes it.
-            if own:
-                conn.execute("BEGIN")
+        with self._own_tx(conn) if own else contextlib.nullcontext():
             try:
                 found = attempt(open_cache)
             except _frank.FrequencyInversionError:
@@ -1277,9 +1298,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 if found is None:
                     raise RuntimeError("source FTS rank does not match the snapshot")
             return found
-        finally:
-            if own:
-                conn.commit()
 
     def _fts_read_conn(self) -> Any:
         """This thread's read connection for the two FTS5 searches (#814, #851).
