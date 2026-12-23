@@ -429,6 +429,8 @@ def test_a_write_that_is_rolled_back_has_no_warning(two_sources, declare, monkey
 @pytest.mark.parametrize("owner", [[], {}])
 def test_an_end_node_whose_owner_is_an_empty_value_is_still_linked(two_sources, owner):
     env = two_sources
+    if env.layout == "single":
+        pytest.skip("이 저장소는 이런 노드를 새로 받지 않는다")
     env.raw(lambda: env.graph.upsert_node("Evidence", "odd", {"pack_id": owner, "title": "odd"}, "evidence"))
     assert _support(env, "odd")["stores"]["graph"] == "ok"
 
