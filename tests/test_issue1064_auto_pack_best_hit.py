@@ -16,6 +16,7 @@ from opencrab.ontology.pack_registry import (
     PackInfo,
     _choose_by_content,
     _whole_tokens,
+    choose_packs,
 )
 from opencrab.services.pack_selection import AUTO_PACK_BELOW_THRESHOLD, resolve_packs
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
@@ -114,6 +115,20 @@ def test_asking_words_do_not_count():
     for more in ({}, {"other": ["other notes"]}, {f"o{i}": ["other notes"] for i in range(99)}):
         assert choose(question, {**texts, **more}) == ("handbook", ["badge", "zephyr"])
     assert choose("왜 어떻게", {"a": ["왜 어떻게"], "b": ["바다"], "c": ["사과"]}) is None
+
+
+@pytest.mark.parametrize("title,question", [("무엇이든 상담소", "무엇이든 상담소 이용 시간"), ("What If", "what if chapter list"),
+                                           ("어떻게", "어떻게 자료 목록")])
+def test_a_pack_named_with_an_asking_word(title, question):
+    """물음의 꼴을 만드는 말은 본문으로 고를 때만 뺀다. 팩의 이름으로 고르는 앞 단계는 그대로다."""
+    named = PackInfo(pack_id="named", title=title)
+    assert choose_packs(question, [PackInfo(pack_id="other", title="바다"), named])[0][0] == named
+
+
+def test_only_the_whole_asking_word_is_left_out():
+    """"무엇이든"은 목록에 없는 다른 낱말이라 본문에서도 센다."""
+    texts = {"right": ["무엇이든 상담"], "other": ["상담 시간"], "third": ["바다"]}
+    assert choose("무엇이든 상담", texts) == ("right", ["무엇이든", "상담"])
 
 
 def test_two_candidates():
