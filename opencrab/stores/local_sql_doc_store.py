@@ -1322,7 +1322,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         """This thread's read connection for the two FTS5 searches (#814, #851).
 
         Only ``_keyword_ranked`` and ``node_bm25_search`` use it, one after the
-        other, and every statement there is read to the end. So no statement
+        other, and every statement there is read to the end or closed. So no statement
         holds an old snapshot between searches, and the first read of a search
         takes the latest snapshot. ``close`` closes it.
 

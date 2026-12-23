@@ -233,6 +233,7 @@ def _question_words(question: str) -> dict[str, str]:
     A word with a particle and the word alone are one word (#1062, #1063).
     Otherwise a pack with both forms gets two matches for one word. Nothing here
     shows which reading of a Hangul word is right, so the forms of all count.
+    Words with a common form ("고속도로", "고속도로에서") are one word.
     """
     words = {token: token for token in _whole_tokens(without_particles(question or ""))}
     for joined, name in words_and_names((question or "").lower()):
@@ -242,7 +243,9 @@ def _question_words(question: str) -> dict[str, str]:
     for word in question_words((question or "").lower()):
         if word.token in words and word.stems[:1] == (word.token,) and not word.token.isascii():
             forms = {form for stem in word.stems for form in word_forms(stem)}
-            words.update(dict.fromkeys(forms, word.stems[-1]))
+            same = {words[form] for form in forms & words.keys()} | {word.stems[-1]}
+            forms |= {form for form, counts_as in words.items() if counts_as in same}
+            words.update(dict.fromkeys(forms, min(same, key=lambda w: (len(w), w))))
     return words
 
 
@@ -497,6 +500,7 @@ class _Asked(NamedTuple):
     """What ``_accumulate`` looks for in the texts. It is read from the question once, not for each pack (#1064)."""
 
     words: dict[str, str]                # ``_question_words`` without the words that only ask
+    written: frozenset[str]              # the keys of ``words`` that the question has, with or without the particle of a name
     ascii_words: set[str]
     with_hangul: re.Pattern[str] | None  # one of ``ascii_words`` with Hangul after it
     record: re.Pattern[str] | None       # the whole question; None when it is short
@@ -512,11 +516,12 @@ def _read_question(question: str) -> _Asked:
     A record can have other text directly before and after the question.
     """
     words = {token: word for token, word in _question_words(question).items() if word not in _ASKING_WORDS}
+    written = {token for text in (question, without_particles(question)) for token in _whole_tokens(text)}
     ascii_words = {word for word in words.values() if word.isascii()}
     joined = "|".join(map(re.escape, sorted(ascii_words)))
     pieces = question.lower().rstrip(" \t\r\n?!.").split()
     long_enough = sum(any(map(str.isalnum, piece)) for piece in pieces) >= QUOTED_QUESTION_WORDS
-    return _Asked(words, ascii_words, re.compile(f"(?:{joined})[가-힣]") if ascii_words else None,
+    return _Asked(words, frozenset(words.keys() & written), ascii_words, re.compile(f"(?:{joined})[가-힣]") if ascii_words else None,
                   re.compile(r"\s+".join(map(re.escape, pieces))) if long_enough else None)
 
 
@@ -525,13 +530,13 @@ def _accumulate(
     pid: str,
     bm25_hits: list[dict[str, Any]],
     fts_hits: list[dict[str, Any]],
-    found: dict[str, dict[frozenset[str], float]],
+    found: dict[str, dict[frozenset[str], tuple[int, float]]],
     recorded: set[str],
 ) -> None:
     """``bm25_hits``/``fts_hits`` (원시 결과) 가운데 실제로 ``pid`` 팩에
     속하고 원문(text)이 질의의 낱말과 겹치는 것만 ``found[pid]``에 모은다.
-    적중 하나가 덮은 낱말의 집합마다 가장 높은 점수 하나를 남긴다. 여러 적중의
-    낱말을 합치지 않는다(#1064). 본문의 이름에 조사가 붙었으면 이름으로 센다.
+    적중 하나가 덮은 낱말의 집합마다, 질의에 적힌 꼴 그대로인 낱말의 수와 점수가 가장 높은 것 하나를 남긴다.
+    여러 적중의 낱말을 합치지 않는다(#1064). 본문의 이름에 조사가 붙었으면 이름으로 센다.
     질의를 그대로 적어 둔 본문과 물음의 꼴을 만드는 말은 세지 않는다. 그런 본문이 있는 팩은 ``recorded``에 적는다.
 
     substring 스캔이 아니라 토큰 집합 대 토큰 집합 비교다 -- "art"가
@@ -540,7 +545,7 @@ def _accumulate(
     ``metadata.pack_id``에 소속 팩이 실려 온다.
     """
     # 적중이 만 건을 넘을 수 있으므로 본문은 한 번만 나누고, 더 볼 까닭이 있을 때만 다시 본다.
-    words, ascii_words, with_hangul, record = asked
+    words, written, ascii_words, with_hangul, record = asked
     for hit in (*bm25_hits, *fts_hits):
         hit_pid = hit.get("pack_id") or (hit.get("metadata") or {}).get("pack_id")
         text = hit.get("text") or ""
@@ -550,21 +555,25 @@ def _accumulate(
         if record is not None and record.search(lower):
             recorded.add(pid)
             continue
-        matched = frozenset(words[token] for token in words.keys() & _WHOLE_TOKEN_RE.findall(lower))
+        tokens = words.keys() & _WHOLE_TOKEN_RE.findall(lower)
+        matched = frozenset(words[token] for token in tokens)
         if with_hangul is not None and not text.isascii() and not ascii_words <= matched and with_hangul.search(lower):
             matched |= {words[token] for token in words.keys() & _WHOLE_TOKEN_RE.findall(without_particles(lower))}
         if matched:
             best = found.setdefault(pid, {})
-            best[matched] = max(best.get(matched, 0.0), float(hit.get("score") or 0.0))
+            as_written = len({words[token] for token in tokens & written} | (matched & ascii_words))
+            best[matched] = max(best.get(matched, (0, 0.0)), (as_written, float(hit.get("score") or 0.0)))
 
 
 def _best_pack(
-    found: dict[str, dict[frozenset[str], float]], n_packs: int, recorded: set[str]
+    found: dict[str, dict[frozenset[str], tuple[int, float]]], n_packs: int, recorded: set[str]
 ) -> tuple[str, list[str]] | None:
     """Return the pack with the best single hit and the words of that hit, or None when unsure (#1064).
 
     A word weighs more when fewer candidate packs have it. The hit of a pack
-    counts by the weight of its words, then by its search score. The number of
+    counts by the weight of its words, then by the number of words that it has
+    as the question writes them, then by its search score. "마이크를" can be
+    another word than the "마이크로" of the question (#1063). The number of
     hits does not count, so a large pack gets no advantage from its size.
 
     None means that the evidence does not name one pack. Then the caller
@@ -658,7 +667,7 @@ def _choose_by_content_with_warnings(
     threshold = _env_min_score() if min_score is None else float(min_score)
 
     asked = _read_question(question)
-    found: dict[str, dict[frozenset[str], float]] = {}
+    found: dict[str, dict[frozenset[str], tuple[int, float]]] = {}
     recorded: set[str] = set()
     truncated_packs: list[str] = []
     # #437: FTS 는 가능하면 한 번의 MATCH 로 팩별 상위 N 을 받는다. 지원하지

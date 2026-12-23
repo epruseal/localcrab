@@ -32,7 +32,7 @@ from typing import Any
 
 import numpy as np
 
-from opencrab.ontology.text_cues import Word, question_words, word_forms
+from opencrab.ontology.text_cues import Word, question_words, stacked_forms, word_forms
 from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS
@@ -61,7 +61,7 @@ COMMON_SHARE = 0.01
 # The words of the index. It is a TEMP table of the read connection of the store (``open_word_list``).
 WORD_LIST = "source_fts_words"
 # FTS5 keeps such a word as it is. It splits a word at "_" and takes the accent off "é".
-_PLAIN_RE = re.compile(r"[a-z0-9가-힣]+")
+_PLAIN_RE = re.compile(r"[A-Za-z0-9가-힣]+")
 
 DOCSIZE = f"{FTS}_docsize"
 DATA = f"{FTS}_data"
@@ -601,7 +601,8 @@ class _Forms:
         ``None`` when these rows and ``have`` are ``limit`` different rows or more. The read stops there.
         """
         cursor = self._execute(
-            f"SELECT doc FROM temp.{WORD_LIST} WHERE term IN ({','.join('?' * len(forms))})", forms)
+            f"SELECT doc FROM temp.{WORD_LIST} WHERE term IN ({','.join('?' * len(forms))})",
+            [form.lower() for form in forms])
         found: list[np.ndarray] = []
         most = len(have)
         size = limit - most + 1
@@ -628,14 +629,17 @@ class _Forms:
         """The rows in scope with a form of ``word``, the count of its forms in each row, and the number of rows for its weight.
 
         The documents choose the reading: the longest stem with a form in scope that no shorter stem explains.
-        The rows outside the scope decide nothing.
+        A form that can also be a shorter stem with two particles ("서울에서만") shows nothing. It is a form of
+        the word in both readings, so it counts. The rows outside the scope decide nothing.
 
         A common word gets only the rows with the written form or the name (#1062). It weighs less than a
         rare word, and its rows cost the most. Its weight is that of ``_limit`` rows or more, because the
         written form alone can be rare.
         """
-        token = word.token.lower()
-        stems = [stem.lower() for stem in word.stems]
+        token, stems = word
+        if stems and stems[-1].endswith("_"):
+            token, stems = stems[-1], ()  # FTS5 drops the "_", so this phrase also matches each form ("__init__을").
+        # FTS5 folds the case. ``str.lower`` is not the same for each letter ("İ").
         # Always search the written form: the inverted counts prove that the row map fits the index.
         written = list(dict.fromkeys((token, *stems[:1])))
         where, counts = self.rows(token)
@@ -646,12 +650,16 @@ class _Forms:
         # FTS5 keeps a plain word as it is, so the word list holds the form itself. It splits another word ("my_code를").
         read = self._listed_rows if self._listed and _PLAIN_RE.fullmatch(token) else self._searched_rows
         none = np.zeros(0, dtype=np.int64)
+        unclear: list[str] = []
         for i, stem in enumerate(stems):
             shorter = {form for other in stems[i + 1:] for form in word_forms(other)}
+            stacked = {form for other in stems[i + 1:] for form in stacked_forms(other)}
             own = [form for form in word_forms(stem) if form not in shorter]  # ``token`` is in ``shorter``.
-            if not shorter or (own and read(own, none, 1) is None):
+            shown = [form for form in own if form not in stacked]
+            if not shorter or (shown and read(shown, none, 1) is None):
                 break
-        others = read([form for form in word_forms(stem) if form not in written], where, self._limit)
+            unclear += [form for form in own if form in stacked]
+        others = read([form for form in dict.fromkeys((*word_forms(stem), *unclear)) if form not in written], where, self._limit)
         if others is None:
             return where, counts, max(self._limit, len(where))
         if not others:
@@ -705,7 +713,8 @@ def rank(
 
     avgdl_whole = float(tokens_whole) / float(n_whole)
     forms = _Forms(conn, in_scope, n_whole, avgdl_whole)
-    grouped = [forms.word_rows(word) for word in words]
+    rows_of = {word: forms.word_rows(word) for word in dict.fromkeys(words)}
+    grouped = [rows_of[word] for word in words]
     candidates = np.unique(np.concatenate([where for where, _counts, _n in grouped]))
     if scope.exclude_revisions:
         # #842: the version scope has no version (prefix test only). The row map flags

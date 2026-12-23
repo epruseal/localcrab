@@ -7,7 +7,7 @@ import sqlite3
 import pytest
 
 from opencrab.ontology.bm25 import BM25Index
-from opencrab.ontology.pack_registry import _accumulate, _read_question
+from opencrab.ontology.pack_registry import _accumulate, _best_pack, _read_question
 from opencrab.ontology.text_cues import question_words, word_forms
 from opencrab.stores import _source_fts_rank as frank
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
@@ -28,6 +28,11 @@ def _fill(store, **texts):
 
 def _search(store, question):
     return {r["source_id"]: r["score"] for r in store.keyword_search(question, pack_ids=["p"], limit=50)}
+
+
+def _answer(store, question):
+    """The hits in order, as the caller gets them."""
+    return store.keyword_search(question, pack_ids=["p"], limit=50)
 
 
 @pytest.mark.parametrize("token, stems", [
@@ -111,6 +116,42 @@ def test_a_word_of_one_syllable_is_searched_as_written(store):
 def test_a_longer_particle_does_not_show_a_word(store):
     _fill(store, topic="회사로는 부족하다", bare="회사 규정")
     assert set(_search(store, "회사로")) == {"topic", "bare"}
+    _fill(store, defined="규정이란 무엇인가", subject="규정은 넓다")  # "이란", not "규정이" and "란".
+    assert set(_search(store, "규정이")) >= {"defined", "subject"}
+
+
+@pytest.mark.parametrize("asked, stacked", [
+    ("서울에서", "서울에서만"), ("회사로는", "회사로도"), ("근로자에게", "근로자에게도"), ("근로자로서", "근로자로서의"),
+    ("계약만", "계약만으로"), ("휴가까지", "휴가까지는"), ("창고에", "창고에만"),
+])
+def test_two_particles_do_not_show_a_word(store, asked, stacked):
+    """목록에 없는 조사 결합이 문서 하나에 있어도 조사만 다른 문서를 잃지 않는다. 그 문서도 찾는다."""
+    word = question_words(asked)[0].stems[-1]
+    _fill(store, bare=f"{word} 안내", of=f"{word}의 안내", stacked=f"{stacked} 다룬다", other="다른 이야기")
+    assert set(_search(store, asked)) == {"bare", "of", "stacked"}
+
+
+@pytest.mark.parametrize("asked, longer, shorter", [("고속도로는", "고속도로를", "고속도의"), ("정신과에서", "정신과를", "정신의")])
+def test_a_word_that_ends_like_a_particle_stays_whole(store, asked, longer, shorter):
+    _fill(store, longer=f"{longer} 찾는다", unclear=f"{longer[:-1]}만 있다", shorter=f"{shorter} 이야기")
+    assert set(_search(store, asked)) == {"longer", "unclear"}
+
+
+def test_a_letter_that_python_folds_in_another_way(store):
+    _fill(store, city="İstanbul 안내", other="다른 이야기")
+    assert set(_search(store, "İstanbul")) == {"city"}
+
+
+def test_a_name_that_ends_with_an_underscore_counts_once(store):
+    """FTS5는 밑줄을 버리므로 이름의 구절이 붙은 꼴에도 맞는다."""
+    _fill(store, bare="__init__ 실행 설명", joined="__init__을 실행")
+    got = _search(store, "__init__")
+    assert got["bare"] == got["joined"]
+
+
+def test_a_number_of_a_code_is_no_amount(store):
+    _fill(store, code="GPT-4는 모델이다", money="요금은 4만 원", heat="기온은 4도")
+    assert set(_search(store, "GPT-4")) == {"code"}
 
 
 def test_the_forms_add_up_to_one_word(store):
@@ -125,11 +166,11 @@ def test_a_rare_form_does_not_weigh_more(store):
     assert len(got) == 7 and len(set(got.values())) == 1
 
 
-def test_documents_outside_the_packs_change_nothing(store):
+def test_documents_outside_the_packs_change_nothing(store, caplog):
     _fill(store, a="해고는 어렵다", b="해고 수당", c="고양이 고양은")
-    before = {q: _search(store, q) for q in ("해고를", "고양이", "해고에서 고양이는")}
+    before = {q: _answer(store, q) for q in ("해고를", "고양이", "해고에서 고양이는")}
     _fill(store, **{f"secret{i}": "해고에서 해고를가 고양이가 고양이는 해고" for i in range(9)})
-    assert {q: _search(store, q) for q in before} == before
+    assert {q: _answer(store, q) for q in before} == before and not caplog.records
 
 
 @pytest.mark.parametrize("asked", ["해고", "해고를", "해고까지"])
@@ -175,17 +216,44 @@ def test_the_share_of_the_rows_makes_a_word_common(store, monkeypatch):
     assert set(_search(store, "해고")) == {"a"}
 
 
-def test_the_word_list_changes_nothing(store, monkeypatch):
+def test_the_word_list_changes_nothing(store, monkeypatch, caplog):
     """낱말 목록은 전용 읽기 연결에만 있다. 호출자의 트랜잭션에서는 꼴을 하나씩 찾는다."""
     _fill(store, a="해고는 어렵다 foo_bar를", b="해고 수당 café는", c="고양이가 고양은 해고수당은", d="ABC-1234에서 cafe를")
     questions = ("해고를", "고양이", "foo_bar", "foo_bar를", "foo_bar에서", "café", "CAFE의", "ABC-1234 해고", "해고수당")
-    listed = {q: _search(store, q) for q in questions}
+    listed = {q: _answer(store, q) for q in questions}
     assert all(listed.values())
     with store._own_tx(store._conn):
-        assert {q: _search(store, q) for q in questions} == listed
+        assert {q: _answer(store, q) for q in questions} == listed
     assert store._conn.execute("SELECT count(*) FROM temp.sqlite_master").fetchone()[0] == 0
     monkeypatch.setattr(frank._Forms, "_searched_rows", None)
-    assert _search(store, "해고를") == listed["해고를"]  # It needs no search per form.
+    assert _answer(store, "해고를") == listed["해고를"]  # It needs no search per form.
+    assert not caplog.records
+
+
+def test_the_word_list_reads_the_snapshot_of_the_search(store, tmp_path, monkeypatch):
+    """적힌 꼴을 찾은 뒤 다른 연결이 커밋해도 나머지 꼴은 같은 시점에서 읽는다."""
+    _fill(store, a="해고의 기준", b="해고를 다툰다")
+    before = _answer(store, "해고를")
+    writer = LocalSQLDocStore(str(tmp_path / "docs.db"))
+    read = frank._Forms._listed_rows
+
+    def write_first(self, *args):
+        writer.upsert_source("late", "해고는 어렵다", {"pack_id": "p"})
+        return read(self, *args)
+
+    monkeypatch.setattr(frank._Forms, "_listed_rows", write_first)
+    assert _answer(store, "해고를") == before
+    monkeypatch.undo()
+    assert set(_search(store, "해고를")) == {"a", "b", "late"}
+    writer.close()
+
+
+def test_a_repeated_word_is_read_once(store, monkeypatch):
+    _fill(store, a="해고의 기준")
+    seen = []
+    read = frank._Forms.word_rows
+    monkeypatch.setattr(frank._Forms, "word_rows", lambda self, word: seen.append(word.token) or read(self, word))
+    assert _search(store, "해고를 해고를 해고는")["a"] and seen == ["해고를", "해고는"]
 
 
 def test_a_search_works_without_the_word_list(store, tmp_path, monkeypatch, caplog):
@@ -236,3 +304,32 @@ def test_the_pack_choice_counts_every_form(asked):
     hits = [{"pack_id": "p", "text": "해고의 근거와 GLIMMER가 있다", "score": 1.0}]
     _accumulate(_read_question(asked), "p", hits, [], found, set())
     assert [len(words) for words in found["p"]] == [2]
+
+
+def _chosen(question, texts):
+    """The pack that the content probe chooses. ``texts`` maps a pack to its hits."""
+    asked, found = _read_question(question), {}
+    for pack, hits in texts.items():
+        _accumulate(asked, pack, [{"pack_id": pack, "text": text, "score": score} for text, score in hits], [], found, set())
+    best = _best_pack(found, 40, set())
+    return best and best[0]
+
+
+@pytest.mark.parametrize("question, right, wrong", [
+    ("마이크로 가공", "마이크로 드릴 장비 목록", "마이크를 켠다"), ("고양이 키우기", "고양이 사료", "고양은 넓다"),
+])
+def test_the_pack_choice_prefers_the_word_as_the_question_writes_it(question, right, wrong):
+    """조사로 읽은 끝이 낱말의 일부일 수 있다. 짧은 문서의 높은 점수가 이기지 않는다."""
+    assert _chosen(question, {"right": [(right, 0.2)], "wrong": [(wrong, 4.2)]}) == "right"
+
+
+def test_a_name_with_a_particle_is_written_as_asked():
+    assert _chosen("GLIMMER 해고", {"a": [("GLIMMER를 켠다", 2.0)], "b": [("GLIMMER 설명", 1.0)]}) == "a"
+
+
+def test_the_pack_choice_does_not_follow_the_order_of_the_question():
+    """묶음이 겹치는 낱말은 한 몫이다."""
+    texts = {"road": [("고속도로에서 달린다", 2.0)], "both": [("고속도 열차 고속도로", 1.0)], "bus": [("버스 요금", 0.0)]}
+    for question in ("고속도로 고속도로에서", "고속도로에서 고속도로"):
+        assert len(set(_read_question(question).words.values())) == 1
+        assert _chosen(question, texts) == "road"
