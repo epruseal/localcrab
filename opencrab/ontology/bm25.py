@@ -17,9 +17,11 @@ import logging
 import math
 import os
 from collections import Counter
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
+from opencrab.ontology.text_cues import Form
 from opencrab.ontology.text_cues import query_terms as _query_terms
 from opencrab.ontology.text_cues import tokenize as _tokenize
 
@@ -78,7 +80,7 @@ def bm25_idf(n: int, df: int) -> float:
     return math.log((n - df + 0.5) / (df + 0.5) + 1)
 
 
-def query_idf(n: int, df: dict[str, int], forms: dict[str, tuple[str, float]]) -> dict[str, float]:
+def query_idf(n: int, df: dict[str, int], forms: dict[str, Form]) -> dict[str, float]:
     """Return the IDF of each term in ``df``. ``forms`` comes from ``query_terms`` (#1062).
 
     A form of a name has the IDF of the name at most, times its weight. A form
@@ -88,9 +90,42 @@ def query_idf(n: int, df: dict[str, int], forms: dict[str, tuple[str, float]]) -
     for term, count in df.items():
         idf[term] = bm25_idf(n, count)
         if term in forms:
-            name, weight = forms[term]
-            idf[term] = weight * min(idf[term], bm25_idf(n, df.get(name, 0)))
+            form = forms[term]
+            idf[term] = form.weight * min(idf[term], bm25_idf(n, df.get(form.name, 0)))
     return idf
+
+
+# The places of a term in the share of a name.
+ALONE, JOINED, FRAGMENT = 0, 1, 2
+Slots = dict[str, tuple[str, int]]
+
+
+def name_slots(forms: dict[str, Form]) -> Slots:
+    """Map each term that says a name of the question to ``(name, place)`` (#1062)."""
+    slots = {term: (form.name, JOINED if form.joined else FRAGMENT) for term, form in forms.items()}
+    slots.update({form.name: (form.name, ALONE) for form in forms.values()})
+    return slots
+
+
+def name_share(alone: Any, joined: Any, fragments: Any, larger: Callable[[Any, Any], Any] = max) -> Any:
+    """Return what one document gets for one name, in any number of forms (#1062)."""
+    return larger(alone, joined + fragments)
+
+
+def add_up(parts: Iterable[tuple[str, float]], slots: Slots) -> float:
+    """Return the sum of the term scores of one document, with one share for each name (#1062)."""
+    score = 0.0
+    shares: dict[str, list[float]] = {}
+    for term, part in parts:
+        if term not in slots:
+            score += part
+            continue
+        name, place = slots[term]
+        share = shares.setdefault(name, [0.0, 0.0, 0.0])
+        share[place] = max(share[place], part) if place == JOINED else share[place] + part
+    for share in shares.values():
+        score += name_share(*share)
+    return score
 
 
 def bm25_score(
@@ -99,6 +134,7 @@ def bm25_score(
     idf: dict[str, float],
     dl: int,
     avgdl: float,
+    slots: Slots | None = None,
 ) -> float:
     """Return the BM25 score of one document (#541: shared by both indexes).
 
@@ -109,8 +145,10 @@ def bm25_score(
     #550: a term with ``tf > 0`` also adds ``idf * _DELTA`` (BM25+). A term
     with ``tf == 0`` adds nothing, so the set of documents that score above 0
     does not change.
+
+    ``slots`` (``name_slots``) are the terms that say one name (#1062).
     """
-    score = 0.0
+    parts = []
     for term in q_tokens:
         if term not in idf:
             continue
@@ -120,8 +158,8 @@ def bm25_score(
         term_idf = idf[term]
         numerator = tf * (_K1 + 1)
         denominator = tf + _K1 * (1 - _B + _B * dl / max(avgdl, 1))
-        score += term_idf * (numerator / denominator + _DELTA)
-    return score
+        parts.append((term, term_idf * (numerator / denominator + _DELTA)))
+    return add_up(parts, slots or {})
 
 
 def _flatten_property_text(value: Any, depth: int = 0) -> list[str]:
@@ -387,9 +425,10 @@ class BM25Index:
             return []
         avgdl = total_len / n_docs
         idf = query_idf(n_docs, df, forms)
+        slots = name_slots(forms)
         scores: list[tuple[int, float, str]] = []
         for i, pack_id, tf, dl in candidates:
-            score = bm25_score(q_tokens, tf, idf, dl, avgdl)
+            score = bm25_score(q_tokens, tf, idf, dl, avgdl, slots)
             if score > 0:
                 scores.append((i, score, pack_id))
 

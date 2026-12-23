@@ -44,7 +44,7 @@ import re
 from contextlib import contextmanager
 from typing import Any
 
-from opencrab.ontology.text_cues import names_before_particles, without_particles
+from opencrab.ontology.text_cues import without_particles, words_and_names
 from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._graph_common import decode_properties
 from opencrab.stores._pg_data_dir import pack_write
@@ -380,7 +380,7 @@ class PgDocStore(_SqlDocStoreBase):
 
         # #1062: a name with a particle ("ZX90R에서") also matches as the name alone. The branch and the
         # rank follow the question without the particle.
-        toks += [name for _joined, name in names_before_particles(query)]
+        toks += [name for _token, name in words_and_names(query) if name]
         bare = without_particles(query)
         short_token = any(len(t) < 3 for t in toks)
         table = self._table("doc_sources")

@@ -25,7 +25,7 @@ from typing import Any
 
 import numpy as np
 
-from opencrab.ontology.bm25 import _B, _DELTA, _K1, bm25_score
+from opencrab.ontology.bm25 import _B, _DELTA, _K1, JOINED, Slots, bm25_score, name_share
 from opencrab.stores._sql_dialect import SQLITE
 
 # Entry conditions (design 6.1). FULL_SCAN_CF_MAX only chooses the cheaper path.
@@ -218,6 +218,7 @@ def select(
     stats: dict[str, Any] | None = None,
     cache: Any | None = None,
     row_cond: str | None = None,
+    slots: Slots | None = None,
 ) -> list[tuple[float, str, str, str, str]]:
     """Return ``(score, updated_at, space, node_id, pack_id)`` in search order.
 
@@ -227,7 +228,9 @@ def select(
     ``cache`` is a ``_node_bm25_cache.Session`` or ``None``. With a session, a heavy
     term's posting arrays come from the cache and a scan of such a term costs nothing
     (#667 design 5.3). The cost changes the path only, never the result.
+    ``slots`` are the terms that say one name; a document gets one share for them (#1062).
     """
+    slots = slots or {}
     fts, vinst, docs = names["fts"], names["vinst"], names["docs"]
     groups = len(pack_set) if per_pack else 1
     pack_index = {p: (i if per_pack else 0) for i, p in enumerate(pack_set)}
@@ -283,15 +286,35 @@ def select(
                     raise PruneFallbackError("tf")
             if must_hold is not None and j >= first_new and tf_map.get(must_hold, 0) <= 0:
                 raise PruneFallbackError("match without term")
-            cand.exact[j] = bm25_score(q_terms, tf_map, idf, int(cand.dls[j]), avgdl)
+            cand.exact[j] = bm25_score(q_terms, tf_map, idf, int(cand.dls[j]), avgdl, slots)
             cand.has_exact[j] = True
         log["retokenised"] += len(keys)
 
+    def part_of(term: str, rows: np.ndarray) -> np.ndarray:
+        tf = cand.tfs[term][rows]
+        return np.where(tf > 0, _contrib(tf, cand.dls[rows], idf[term], mult[term], avgdl), 0.0)
+
+    def share_of(name: str, rows: np.ndarray) -> np.ndarray:
+        """``bm25.add_up``'s share of ``name`` from the terms that ``cand.tfs`` has."""
+        share = np.zeros((3, rows.size))
+        for term in cand.tfs:
+            if term in slots and slots[term][0] == name:
+                place = slots[term][1]
+                part = part_of(term, rows)
+                share[place] = np.maximum(share[place], part) if place == JOINED else share[place] + part
+        return name_share(*share, larger=np.maximum)
+
     def add_tf(term: str, tf: np.ndarray) -> None:
+        rows = np.flatnonzero((tf > 0) & ~cand.has_exact)
+        if term not in slots:
+            cand.tfs[term] = tf
+            cand.part[rows] += part_of(term, rows)
+            return
+        # The lower bound takes only what the share of the name grows by (#1062).
+        name = slots[term][0]
+        before = share_of(name, rows)
         cand.tfs[term] = tf
-        open_rows = (tf > 0) & ~cand.has_exact
-        cand.part[open_rows] += _contrib(tf[open_rows], cand.dls[open_rows], idf[term],
-                                         mult[term], avgdl)
+        cand.part[rows] += share_of(name, rows) - before
 
     while pending:
         rest = math.fsum(ub[t] for t in pending)
@@ -361,7 +384,7 @@ def select(
             score = float(cand.exact[j])
         else:
             tf_map = {t: int(tf[j]) for t, tf in cand.tfs.items() if tf[j] > 0}
-            score = bm25_score(q_terms, tf_map, idf, int(cand.dls[j]), avgdl)
+            score = bm25_score(q_terms, tf_map, idf, int(cand.dls[j]), avgdl, slots)
         if score > 0:
             scored_idx.append((score, int(cand.keys[j])))
     info: dict[int, tuple[str, str, str, str]] = {}

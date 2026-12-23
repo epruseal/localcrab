@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from opencrab.ontology.bm25 import BM25Index, bm25_idf, query_idf
+from opencrab.ontology.bm25 import BM25Index, bm25_idf, name_slots, query_idf
 from opencrab.ontology.pack_registry import (
     PackInfo,
     _choose_by_content,
@@ -26,10 +26,11 @@ from opencrab.ontology.reranker import Reranker
 from opencrab.ontology.text_cues import (
     FRAGMENTS_WEIGHT,
     JOINED_WEIGHT,
-    names_before_particles,
+    Form,
     query_terms,
     tokenize,
     without_particles,
+    words_and_names,
 )
 from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _node_bm25_sqlite as nbm
@@ -62,10 +63,11 @@ needs_node_bm25 = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0),
     ("ZX90R manual, page 3", [], None),
     ("", [], None),
 ])
-def test_names_before_particles(text, names, bare):
-    pairs = names_before_particles(text)
-    assert [name for _joined, name in pairs] == names
-    assert all(joined in re.findall(r"\w+", text) and joined.startswith(name) for joined, name in pairs)
+def test_words_and_names(text, names, bare):
+    pairs = words_and_names(text)
+    assert [token for token, _name in pairs] == re.findall(r"\w+", text)
+    assert [name for _token, name in pairs if name] == names
+    assert all(token.startswith(name) and token != name for token, name in pairs if name)
     assert without_particles(text) == (text if bare is None else bare)
 
 
@@ -98,7 +100,7 @@ def test_the_index_side_does_not_change():
 @pytest.mark.parametrize("text", ["건축 설계의 변경 이유", "ZX90R manual page 3", "제23조의2 2026년 개정", "혈자리를 찾는다", ""])
 def test_queries_without_a_joined_word_do_not_change(text):
     assert query_terms(text) == (tokenize(text), {})
-    assert phrases(text) == [(f'"{t}"', 1.0) for t in re.findall(r"\w+", text)]
+    assert phrases(text) == [(f'"{t}"', None) for t in re.findall(r"\w+", text)]
 
 
 @pytest.mark.parametrize("text,tokens", [
@@ -121,23 +123,27 @@ def test_the_other_forms_of_a_name():
     """조사가 붙은 낱말은 하나마다, 조각은 모두 합쳐서 이름보다 가볍다."""
     terms, forms = query_terms("ZX90R에서")
     assert terms == ["zx90r", *sorted(forms)]
-    assert {name for name, _weight in forms.values()} == {"zx90r"}
-    fragments = {t: w for t, (_name, w) in forms.items() if t in "zx90r"}
+    assert {form.name for form in forms.values()} == {"zx90r"}
+    fragments = {t: form.weight for t, form in forms.items() if not form.joined}
     assert set(fragments) == {"zx", "x9", "90", "0r", "zx9", "x90", "90r"}
     assert sum(fragments.values()) == pytest.approx(FRAGMENTS_WEIGHT)
     joined = set(forms) - set(fragments)
     assert {"zx90r에서", "zx90r은", "zx90r의"} <= joined
-    assert all(t.startswith("zx90r") and forms[t][1] == JOINED_WEIGHT for t in joined)
+    assert all(t.startswith("zx90r") and forms[t].weight == JOINED_WEIGHT for t in joined)
     # 조사의 조각("에서")은 같은 조사를 쓴 모든 문서와 맞으므로 없다.
     assert not {"에서", "r에", "r에서"} & set(forms)
     # 두세 글자 이름은 색인에 조각으로 들어 있어 다른 꼴이 필요 없다.
-    assert query_terms("RX7에서") == (["rx7", "rx7에서"], {"rx7에서": ("rx7", JOINED_WEIGHT)})
+    assert query_terms("RX7에서") == (["rx7", "rx7에서"], {"rx7에서": Form("rx7", JOINED_WEIGHT, True)})
     # 질의에 따로 있는 낱말은 온전히 센다.
     assert "90" not in query_terms("ZX90R에서 90 번")[1]
+    # 같은 글자라도 앞의 낱말에는 이름이 없다.
+    assert words_and_names("360도 ABC-360도") == [("360도", None), ("ABC", None), ("360도", "360")]
+    terms, forms = query_terms("360도 ABC-360도")
+    assert terms[:len(tokenize("360도"))] == tokenize("360도") and "360" in terms and "360도" not in forms
 
 
 def test_a_form_never_says_more_than_the_name():
-    forms = {"zx90r은": ("zx90r", 0.7)}
+    forms = {"zx90r은": Form("zx90r", 0.7, True)}
     common = query_idf(100, {"zx90r": 40, "zx90r은": 1, "표기": 3}, forms)
     assert common == {"zx90r": bm25_idf(100, 40), "zx90r은": 0.7 * bm25_idf(100, 40), "표기": bm25_idf(100, 3)}
     only_joined = query_idf(100, {"zx90r은": 1}, forms)
@@ -147,7 +153,7 @@ def test_a_form_never_says_more_than_the_name():
 def test_long_questions_stay_linear():
     """겹쳐 되짚는 정규식은 이 길이에서 몇 초가 걸린다."""
     started = time.perf_counter()
-    for text in ("가" * 20_000, "1-" * 10_000, "a_" * 10_000 + "é", "12" * 10_000 + "가", "A-" * 10_000 + "는"):
+    for text in ("가" * 20_000, "1-" * 10_000, "1--" * 30_000, "a_" * 10_000 + "é", "12" * 10_000 + "가", "A-" * 10_000 + "는"):
         query_terms(text)
         without_particles(text)
     assert time.perf_counter() - started < 5
@@ -220,6 +226,18 @@ CASES = {
          **{f"s{i}": " ".join(f"Docker{p} 바다" for p in ("는", "를", "의", "로", "가", "와")) for i in range(3)},
          **{f"w{i}": f"{w} 모음" for i, w in enumerate(["원인", "정리", "배포", "실패"])},
          **{f"b{i}": f"표지 {i} 쪽" for i in range(40)}}, "Docker에서 배포 실패 원인 정리"),
+    # 구현 재판정의 반례. 정답에도 이름이 따로 적혀 있다.
+    "both forms in every document": (
+        {"right": "Docker 안내 Docker에서 배포 설정",
+         **{f"s{i}": "Docker 소개 Docker는 도구 Docker를 설치 Docker의 역사 Docker와 가상화" for i in range(4)},
+         **{f"d{i}": "배포 안내" for i in range(12)}, **{f"o{i}": "기타 안내 설명" for i in range(3)}}, "Docker에서 배포"),
+    # 이름만 적힌 정답도, 이름을 여러 꼴로 적은 글에 지지 않는다.
+    "the name alone against many forms": (
+        {"right": "Docker 배포 안내", **{f"s{i}": "Docker 소개 Docker는 Docker를 Docker의 Docker와" for i in range(4)},
+         **{f"d{i}": "배포 안내" for i in range(12)}, **OTHERS}, "Docker에서 배포"),
+    "a unit before a code": (
+        {"right": "회전 360도 ABC-360 지원", "similar": "회전 360 ABC-360 지원", **{f"o{i}": "기타 안내 설명" for i in range(5)}},
+        "회전 360도 ABC-360도 지원"),
     "a lesson number": ({"right": "한국어 3과 본문", "a": "한국어 3 단원", "b": "한국어 5과 본문"}, "한국어 3과"),
     "a year": ({"right": "건축 허가 기준 변경", **{f"s{i}": f"2024 {w}" for i, w in enumerate(["소개", "설치", "요금"])}, **OTHERS},
                "2024부터 건축 허가 기준 변경"),
@@ -281,6 +299,61 @@ def test_the_stored_node_index_gives_the_same_result(tmp_path, monkeypatch, prun
         store.close()
 
 
+@needs_node_bm25
+@pytest.mark.parametrize("limit", [1, 3, 10])
+def test_pruning_keeps_the_full_order_when_a_name_has_many_forms(tmp_path, monkeypatch, limit):
+    """부분 점수가 꼴마다 더해지면 실제 점수보다 커져서, 가지치기가 맞는 문서를 버린다."""
+    rng = random.Random(1062)
+    forms = ["Docker", "Docker는", "Docker를", "Docker에서", "Docker의", "Docker용", "Dock3r에서", "RX7", "RX7에서", "RX70에서"]
+    words = "배포 실패 원인 정리 안내 설정 도구 바다 사과 가방".split()
+    store = LocalSQLDocStore(str(tmp_path / "doc.db"))
+    real, calls, done = prune.select, [], []
+
+    def select(*args, **kwargs):
+        calls.append(1)
+        stats: dict = {}
+        out = real(*args, stats=stats, **kwargs)
+        done.append(stats)
+        return out
+
+    monkeypatch.setattr(prune, "select", select)
+    try:
+        for i in range(150):
+            text = " ".join(rng.choices(forms, k=rng.randrange(0, 7)) + rng.choices(words, k=rng.randrange(1, 12)))
+            store.upsert_node_doc("s", "Note", f"n{i}", {"text": text, "pack_id": f"p{i % 3}"})
+        packs = ["p0", "p1", "p2"]
+        # 다시 토큰화하는 길은 정확한 점수를 바로 낸다. 비싸게 두면 부분 점수를 더하는 길로 간다.
+        for retok in (prune.RETOK_BASE_US, 10.0**9):
+            monkeypatch.setattr(prune, "RETOK_BASE_US", retok)
+            for question in ("Docker에서 배포 실패", "Docker는 RX7에서 원인", "Docker에서 Docker 설정", "RX7에서 도구", "Docker에서"):
+                for per_pack in (False, True):
+                    got = []
+                    for limit_cf in (-1, 10**9):
+                        monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", limit_cf)
+                        monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "1" if limit_cf < 0 else "0")
+                        hits, _warnings = store.node_bm25_search(question, pack_ids=packs, spaces=None, limit=limit, per_pack=per_pack)
+                        got.append(hits if per_pack else {"": hits})
+                    pruned, full = ({p: [(h["node_id"], h["score"]) for h in hits] for p, hits in g.items()} for g in got)
+                    assert pruned == full, (question, per_pack, retok)
+        assert len(done) == len(calls) == 20     # 전체 계산으로 물러난 질의가 없다
+        assert any(s["retokenised"] for s in done[:10]) and all(s["postings"] and not s["retokenised"] for s in done[10:])
+    finally:
+        store.close()
+
+
+def test_a_name_gets_one_share():
+    """이름이 따로 적힌 문서는 다른 꼴이 몇 개 더 있어도 이름 하나의 몫을 받는다."""
+    texts = {"alone": "Docker", "joined": "Docker는", "all": "Docker Docker는 Docker를 Docker의", "none": "바다"}
+    index = BM25Index.build([{"node_id": k, "space": "s", "node_type": "N", "pack_id": "p",
+                              "properties": {"text": " ".join(["채움"] * (9 - len(t.split())) + [t]), "pack_id": "p"}}
+                             for k, t in texts.items()])
+    scores = {h["node_id"]: h["score"] for h in index.search("Docker에서", limit=5, pack_ids=["p"])}
+    bare = {h["node_id"]: h["score"] for h in index.search("Docker", limit=5, pack_ids=["p"])}
+    assert set(scores) == {"alone", "joined", "all"} and set(bare) == {"alone", "all"}
+    assert scores["alone"] == bare["alone"]
+    assert name_slots(query_terms("Docker에서")[1])["docker"][0] == "docker"
+
+
 @pytest.fixture(params=["sqlite", "pg"])
 def sources(request, tmp_path):
     if request.param == "pg":
@@ -317,10 +390,29 @@ def test_the_source_index_counts_a_name_once(tmp_path):
     """이름의 두 꼴이 다 적힌 원문이 나머지 낱말까지 맞는 원문을 이기지 않는다."""
     store = LocalSQLDocStore(str(tmp_path / "doc.db"))
     try:
-        for key, text in {"both": "ZX90R에서 바다 ZX90R", "right": "ZX90R 측정오류 해설", **OTHERS}.items():
+        # 구현 재판정의 반례. 두 꼴만 있는 짧은 글이 정답을 이겼다.
+        for key, text in {"right": "ZX90R 측정오류 원인 분석 및 대책", "both": "ZX90R에서 ZX90R",
+                          "joined": "ZX90R에서 지원하는 기능", **{f"o{i}": "기타 안내 설명" for i in range(5)}}.items():
             store.upsert_source(key, text, {"pack_id": "p"})
         for question in ("ZX90R에서 측정오류", "ZX90R 측정오류", "ZX90R도 측정오류"):
-            assert store.keyword_search(question, pack_ids=["p"], limit=3)[0]["source_id"] == "right"
+            for hits in (store.keyword_search(question, pack_ids=["p"], limit=3),
+                         store.keyword_search_per_pack(question, pack_ids=["p"], per_pack_limit=3)["p"]):
+                assert hits[0]["source_id"] == "right"
+        found = [h["source_id"] for h in store.keyword_search("ZX90R에서", pack_ids=["p"], limit=9)]
+        assert set(found) == {"right", "both", "joined"}
+    finally:
+        store.close()
+
+
+def test_a_rare_joined_form_does_not_beat_the_name(tmp_path):
+    """붙은 꼴은 이름보다 드물어서 무게가 크지만, 이름보다 많은 것을 말하지 않는다."""
+    store = LocalSQLDocStore(str(tmp_path / "doc.db"))
+    try:
+        for key, text in {"joined": "ZX90R에서 안내", **{f"n{i}": "ZX90R 안내" for i in range(9)},
+                          **{f"o{i}": f"기타 설명 {i}" for i in range(40)}}.items():
+            store.upsert_source(key, text, {"pack_id": "p"})
+        found = [h["source_id"] for h in store.keyword_search("ZX90R에서", pack_ids=["p"], limit=20)]
+        assert len(found) == 10 and found[-1] == "joined"
     finally:
         store.close()
 
@@ -383,6 +475,17 @@ def test_the_particle_stays_out_when_no_title_has_it():
     """다른 팩의 이름이 질의에 있어도, 그 이름에 조사가 든 것이 아니면 조사를 뺀 질의도 본다."""
     named, other = PackInfo(pack_id="named", title="ZX90R"), PackInfo(pack_id="other", title="표기")
     assert [c[0] for c in choose_packs("ZX90R에서 표기", [other, named], limit=2)] == [named, other]
+
+
+def test_the_title_and_the_label_are_read_apart():
+    """맞은 것이 표지의 이름이면, 맞지 않은 제목에 조사 붙은 낱말이 있어도 조사를 뺀 질의를 본다."""
+    packs = [PackInfo(pack_id="zx90r"), PackInfo(pack_id="other", title="ZX90R에서 발생한 오류", source_label="표기")]
+    assert choose_packs("ZX90R에서 표기", packs)[0][0].pack_id == choose_packs("ZX90R 표기", packs)[0][0].pack_id == "zx90r"
+
+
+def test_a_name_that_is_a_stop_word():
+    packs = [PackInfo(pack_id="p", title="AS 접수")]
+    assert score_packs("AS에서 접수", packs) == score_packs("AS 접수", packs) != []
 
 
 def test_a_title_with_an_underscore():
