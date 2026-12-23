@@ -34,7 +34,7 @@ def _warm(env):
     """형태를 기억한 상태로 만든다. 첫 쓰기가 엣지 색인을 만들므로 두 번째 쓰기가 통과한 형태를 기억한다."""
     env.seed_node("w0")
     env.seed_node("w1")
-    assert env.shared.local.known_shape[:2] == (env.conn, single_file._schema_versions(env.conn))
+    assert env.shared.local.known_shape[:2] == (env.conn, _version(env))
 
 
 @pytest.fixture(params=[True, False], ids=["versions", "no-versions"])
@@ -67,7 +67,7 @@ def checks(monkeypatch):
 
         monkeypatch.setattr(owner, name, counted)
 
-    count(SharedSqliteFile, "_require_supported_shape", "shape")
+    count(SharedSqliteFile, "_protected_names", "shape")
     count(single_file, "_schema_tokens", "tokens")
     return calls
 
@@ -77,8 +77,8 @@ def _other_process(path, sql):
     subprocess.run([sys.executable, "-c", code, str(path), sql], check=True, timeout=60)
 
 
-def _versions(env):
-    return single_file._schema_versions(env.conn)
+def _version(env):
+    return single_file._schema_version(env.conn)
 
 
 def _refused(env, node_id, match):
@@ -163,30 +163,44 @@ def test_another_schema_with_the_number_of_a_rolled_back_one_is_refused(env, whe
     with pytest.raises(LookupError), env.shared.unit_of_work() as conn:
         conn.execute("CREATE TABLE spare (x)" if where == "main" else "CREATE TEMP TABLE spare (x)")
         env.seed_node("inner")
-        seen.append(_versions(env))
+        seen.append(_version(env))
         raise LookupError
     if where == "main":
         _other_process(env.path, ROGUE)
     else:
         env.conn.execute(ROGUE_TEMP)
-    assert _versions(env) == seen[0]
+    assert _version(env) == seen[0]
     _refused(env, "n2", "unexpected trigger" if where == "main" else "temporary object")
 
 
-def test_a_new_connection_is_checked_even_with_the_same_numbers(env):
-    main, temp = _versions(env)
-    old = env.conn
+def test_a_new_connection_is_checked_even_with_the_same_number(env, checks):
+    old, before = env.conn, _version(env)
     env.shared.local.conn = env.shared.new_conn()
-    env.conn.execute(ROGUE_TEMP)
-    env.conn.execute(f"PRAGMA temp.schema_version = {temp}")
-    assert env.conn is not old and _versions(env) == (main, temp)
-    _refused(env, "n2", "temporary object")
+    assert env.conn is not old and _version(env) == before
+    env.seed_node("n1")
+    env.seed_node("n2")
+    assert checks["shape"] == 1
+
+
+def test_a_reopened_store_is_checked_only_at_the_first_write(env, checks):
+    env.reopen()
+    seen = []
+    for i in range(3):
+        checks.update(shape=0)
+        env.seed_node(f"n{i}")
+        seen.append(checks["shape"])
+    assert seen == [1, 0, 0]
+
+
+def test_a_version_object_dropped_by_another_process_is_refused(versioned):
+    _other_process(versioned.path, f"DROP TRIGGER {sorted(vschema.expected_triggers())[0]}")
+    _refused(versioned, "n2", "partially installed")
 
 
 @pytest.mark.parametrize(("table", "trigger"), [("record_clock", "clock_del"), ("record_tx", "rtx_del")])
-def test_a_missing_version_row_is_refused_with_the_same_numbers(versioned, table, trigger):
+def test_a_missing_version_row_is_refused_with_the_same_number(versioned, table, trigger):
     env = versioned
-    before = _versions(env)
+    before = _version(env)
     other = sqlite3.connect(env.path)
     try:
         name, ddl = other.execute(
@@ -195,10 +209,10 @@ def test_a_missing_version_row_is_refused_with_the_same_numbers(versioned, table
         assert other.execute(f"DELETE FROM {table}").rowcount == 1  # noqa: S608
         other.execute(ddl)
         other.commit()
-        other.execute(f"PRAGMA schema_version = {before[0]}")
+        other.execute(f"PRAGMA schema_version = {before}")
     finally:
         other.close()
-    assert _versions(env) == before
+    assert _version(env) == before
     assert vschema.schema_state(env.conn) == vschema.VersionSchemaState.PARTIAL
     _refused(env, "n2", "partially installed")
 
@@ -211,12 +225,12 @@ def test_the_pack_rows_are_read_on_every_write(env):
 # ───────────────────── 단위 ─────────────────────
 
 
-def test_a_failure_to_read_the_numbers_releases_the_write_lock(env, monkeypatch):
+def test_a_failure_to_read_the_number_releases_the_write_lock(env, monkeypatch):
     def broken(_conn):
         raise sqlite3.OperationalError("cannot read")
 
     with monkeypatch.context() as patch:
-        patch.setattr(single_file, "_schema_versions", broken)
+        patch.setattr(single_file, "_schema_version", broken)
         with pytest.raises(sqlite3.OperationalError, match="cannot read"), env.shared.unit_of_work():
             raise AssertionError("the body must not run")
         assert not env.conn.in_transaction and not env.shared.in_unit_of_work
