@@ -230,5 +230,6 @@ def test_only_the_free_tier_counts_inside_the_write_lock(rest, monkeypatch, tier
     rest.set_tier(tier)
     assert rest.ingest().status_code == 200
     assert counts.count(True) == counted_in_lock
-    # The usage in the response is counted after the lock.
-    assert counts.count(False) == 1
+    # The usage in the response is counted after the lock. The free tier also counts before the
+    # request embeds its text, and that count does not hold the lock (#331).
+    assert counts.count(False) == 1 + counted_in_lock

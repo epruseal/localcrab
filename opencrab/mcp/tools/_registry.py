@@ -80,6 +80,8 @@ class ToolSpec:
     writes: bool = False
     # 도구 실행과 잠금 실패를 같은 응답으로 내는 도구만 지정한다. 인가와 인자 검사는 제외한다.
     execution_error: Callable[[Exception], dict[str, Any]] | None = None
+    # 쓰기 도구가 임베딩할 글을 잠금 앞에서 정하는 함수(#331). ``tool()``의 설명을 본다.
+    plan: Callable[..., Any] | None = None
 
 
 def tool(
@@ -90,6 +92,7 @@ def tool(
     order: int | None = None,
     writes: bool = False,
     execution_error: Callable[[Exception], dict[str, Any]] | None = None,
+    plan: Callable[..., Any] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register `fn` as the handler for MCP tool `name`, with its tools/list schema.
 
@@ -141,6 +144,14 @@ def tool(
     below — a default would let a new tool register with an unreviewed tier
     instead of failing loudly. See ``AccessTier`` for what each tier means
     and ``allowed_access_tiers`` for how a tier maps to who can see/call it.
+
+    `plan` (#331) is for a write handler that embeds text. `dispatch_tool`
+    calls ``plan(get_context, **arguments)`` before it takes write.lock, embeds
+    the texts of the returned ``WritePlan``, and then calls the handler under
+    the lock. A plan only reads. It must build the same texts as the handler. A
+    text that the plan misses is embedded under the lock and counted in the
+    log line of the request, so a wrong plan costs time, not data. A handler
+    that embeds and has no plan holds write.lock for the whole embedding call.
     """
 
     def deco(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -152,7 +163,7 @@ def tool(
             raise ValueError(f"tool {name!r} order={resolved_order} collides with {collision!r}")
         _REGISTRY[name] = ToolSpec(
             name=name, schema=schema, fn=fn, order=resolved_order, access=access, writes=writes,
-            execution_error=execution_error,
+            execution_error=execution_error, plan=plan,
         )
         return fn
 
@@ -525,7 +536,8 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
     # this import ran — verified empirically (tests/test_mcp.py's `_context.clear()`
     # started hitting a module object instead of a dict).
     from opencrab.auth import current_principal, principal_scope
-    from opencrab.mcp.tools import _write_lock
+    from opencrab.mcp.tools import _planned_write_lock, _write_lock
+    from opencrab.pack.prepared_write import PACK_REPLACED, PackReplacedError
 
     # Step 1: principal. LookupError propagates as-is (#143: no anonymous
     # fallback) -- nothing below may run without one.
@@ -580,10 +592,17 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
     try:
         with principal_scope(principal):
             if spec.writes:
-                with _write_lock(purpose=f"mcp tool: {name}"):
+                purpose = f"mcp tool: {name}"
+                lock = (
+                    _write_lock(purpose=purpose) if spec.plan is None
+                    else _planned_write_lock(purpose, lambda get_context: spec.plan(get_context, **arguments))
+                )
+                with lock:
                     return spec.fn(**arguments)
             return spec.fn(**arguments)
     except Exception as exc:
         if spec.execution_error is None:
+            if isinstance(exc, PackReplacedError):
+                return dict(PACK_REPLACED)
             raise
         return spec.execution_error(exc)

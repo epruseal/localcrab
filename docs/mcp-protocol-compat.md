@@ -79,6 +79,10 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 재현: `pytest tests/test_issue939_pack_create_incomplete.py tests/test_issue920_leftover_pack_id.py`.
 
+## 쓰는 동안 바뀐 팩 (#331)
+
+쓰기 도구는 임베딩을 끝낸 뒤 `write.lock`을 잡는다. 임베딩하는 동안 대상 팩을 지우고 같은 id로 다시 만들었으면 요청 전체를 거부하고 아무것도 쓰지 않는다. 응답은 최상위 `error: "pack_write_rejected"`이고 두 세대 모두 실패다. partial 결과가 아니므로 `refused`는 없다. 지워지기만 했으면 `pack not found; use pack_create first`다. `pack_ingest(create_if_missing=true)`와 끊긴 생성을 잇는 요청은 이때도 `pack_write_rejected`다. 팩을 다시 읽고 필요하면 요청을 다시 보낸다. 단일 SQLite 파일과 판본을 설치한 PostgreSQL의 판본 쓰기에만 있다. 재현: `pytest tests/test_embed_outside_write_lock.py tests/test_embed_outside_write_lock_packs.py -k "recreated or deleted"`.
+
 ## pack_ingest의 text_ingested와 refused
 
 `text_ingested`는 본문이 저장됐음을 저장소 상태가 확인했을 때만 true다(#1011). 그래프 노드, 노드 문서, 원문 문서와 벡터는 본문을 담으므로 그 `ok` 하나면 충분하다. 등록부(`sql`)는 id만 담지만 그래프에 그 노드가 있을 때만 쓰므로 그 `ok`도 확인이다. 거부된 본문, 저장 전에 실패한 본문, 되돌린 본문은 false다. 1.4.0까지는 저장을 시도하기만 해도 true였다.

@@ -49,7 +49,7 @@ class PgVersionEnv:
     """고유 스키마 하나와 그 위의 네 저장소. ``target``은 판본 운영 명령의 대상이다."""
 
     def __init__(self, *, prefix: str = "t881", vector_table: str | None = VEC) -> None:
-        from sqlalchemy import create_engine, text
+        from sqlalchemy import create_engine, event, text
 
         from opencrab.stores._pg_url import normalize_pg_url, pg_connect_args
         from opencrab.stores.pg_doc_store import PgDocStore
@@ -61,10 +61,13 @@ class PgVersionEnv:
         self.text = text
         self.schema = f"{prefix}_{uuid.uuid4().hex[:10]}"
         self._admin = admin_engine()
+        self._opened: list[Any] = []
+        event.listen(self._admin, "connect", self._remember)
         with self._admin.begin() as conn:
             conn.execute(text(f'CREATE SCHEMA "{self.schema}"'))
         self.url = scoped_url(self.schema)
         self.engine = create_engine(normalize_pg_url(self.url), connect_args=pg_connect_args(self.url))
+        event.listen(self.engine, "connect", self._remember)
         self.sql = SQLStore(self.url, engine=self.engine)
         self.graph = PGGraphStore(self.engine, schema=self.schema)
         self.docs = PgDocStore(self.engine, schema=self.schema)
@@ -91,14 +94,32 @@ class PgVersionEnv:
         with self.engine.begin() as conn:
             return pg_schema.schema_state(conn, self.schema)
 
-    def close(self) -> None:
+    def _remember(self, connection: Any, _record: Any) -> None:
+        self._opened.append(connection)
+
+    def close(self) -> int:
+        """저장소와 엔진을 닫고, 그때까지 돌려받지 못한 연결 수를 낸다. 그 연결도 닫는다.
+
+        닫은 엔진은 다시 접속하지 못한다. 엔진은 닫은 뒤에도 새 풀로 접속한다. 멈추지 않은 BM25 재빌드
+        스레드가 그렇게 접속하면, 그 연결은 프로세스가 끝날 때까지 남아 뒤 시험의 몫을 쓴다.
+        """
+        from sqlalchemy import event
+
+        def refuse(*_args: Any) -> None:
+            raise RuntimeError("this test environment is closed")
+
         for store in (self.vec, self.docs, self.graph, self.sql):
             with contextlib.suppress(Exception):
                 store.close()
+        event.listen(self.engine, "do_connect", refuse)
         self.engine.dispose()
         with self._admin.begin() as conn:
             conn.execute(self.text(f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE'))
         self._admin.dispose()
+        left = [connection for connection in self._opened if not connection.closed]
+        for connection in left:
+            connection.close()
+        return len(left)
 
 
 @contextlib.contextmanager

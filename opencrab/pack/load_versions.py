@@ -33,7 +33,10 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
+from opencrab.locking import write_lock
 from opencrab.pack.live_data import require_live_data
+from opencrab.pack.prepared_write import WritePlan, prepared_write
+from opencrab.versions.entry import plan_versions
 from opencrab.versions.errors import VersionWriteError
 
 logger = logging.getLogger(__name__)
@@ -193,11 +196,25 @@ def load_versions(
                 run_id, mode, len(lines), bool(fill_expected))
     stores = {"graph": graph, "docs": docs, "vec": vec, "sql": sql, "hybrid": hybrid,
               "expected_incarnation": incarnation}
+
+    def write_line(raw: dict[str, Any]) -> dict[str, Any]:
+        batch = _batch(pack_name, raw)
+
+        def plan() -> WritePlan | None:
+            if incarnation == "":
+                return None  # 시작할 때 쓸 수 있는 팩이 없었다. ``record``가 모든 줄을 거부한다.
+            # 이 줄을 임베딩하는 동안의 변경은 잠금을 얻은 직후에, 시작한 뒤의 변경은 ``record``가 견준다. 잠금
+            # 직후의 비교가 없으면, 그동안 남의 팩이 됐을 때 인가가 먼저 "팩 없음"으로 거부한다.
+            return plan_versions(batch, graph=graph, docs=docs, vector=vec, sql=sql, principal=principal)
+
+        with prepared_write("versions load", plan, write_lock):
+            return entry.record(batch, principal=principal, channel="loader", loader_build=build, **stores)
+
     report: dict[str, Any] = {
         "run_id": run_id, "mode": mode, "pack_id": pack_name, "build": build.public(), "lines": len(lines),
         "fill_expected": bool(fill_expected), "filled": 0, "batches": [], "version_ids": [], "stopped": None,
     }
-    number = 0
+    number = lines[0][0]
     try:
         for number, raw in lines:
             if fill_expected or dry_run:
@@ -217,8 +234,7 @@ def load_versions(
                         run_id, mode, len(lines), _elapsed_ms(started))
             return report
         for number, raw in lines:
-            result = entry.record(_batch(pack_name, raw), principal=principal, channel="loader",
-                                  loader_build=build, **stores)
+            result = write_line(raw)
             report["batches"].append({"line": number, **result})
             report["version_ids"].extend(row["version_id"] for row in result["items"])
             counts = _count(result)

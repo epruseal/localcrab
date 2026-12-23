@@ -7,6 +7,7 @@ function scope rather than at module level.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
@@ -33,6 +34,30 @@ def _refusal_text(exc: Exception) -> str:
         _, field, expected, actual = exc.reason
         return f"property '{field}' does not match the node type schema: expected {expected}, got {actual}"
     return client_error_text("harness_promotion_apply", exc)
+
+
+def _plan_promotion(
+    get_context: Callable[[], dict[str, Any]],
+    package: dict[str, Any],
+    dry_run: bool = False,
+    pack_id: str | None = None,
+) -> Any:
+    if dry_run:
+        return None
+    from crabharness.models import PromotionPackage
+
+    from opencrab.auth import current_principal
+    from opencrab.pack.prepared_write import plan_nodes
+
+    promo = PromotionPackage.model_validate(package)
+    ctx = get_context()
+    return plan_nodes(
+        graph=ctx["neo4j"], vector=ctx["chroma"], sql=ctx["sql"], principal=current_principal(), pack_id=pack_id,
+        nodes=[
+            {"space": n.space, "node_type": n.node_type, "node_id": n.node_id, "properties": n.properties or {}}
+            for n in promo.nodes
+        ],
+    )
 
 
 @tool(
@@ -75,6 +100,7 @@ def _refusal_text(exc: Exception) -> str:
     # remote (non-local) principals.
     access=AccessTier.ADMIN,
     writes=True,
+    plan=_plan_promotion,
 )
 def harness_promotion_apply(
     package: dict[str, Any],

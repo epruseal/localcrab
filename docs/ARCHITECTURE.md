@@ -138,6 +138,37 @@ handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽�
 초기화 잠금에서 상한을 넘기면 호출은 `TimeoutError`로 끝나고 handler는 실행되지 않는다.
 재현 명령: `pytest tests/test_mcp_context_lock_order_684.py`.
 
+### 쓰기는 임베딩한 뒤 `write.lock`을 잡는다 (#331)
+
+임베딩은 저장소를 읽지 않으면서 쓰기 시간의 대부분을 쓴다. 그래서 MCP 쓰기 도구, REST 쓰기 요청, CLI의
+`ingest`, `versions record`, `versions load`는 `opencrab/pack/prepared_write.py`의 `prepared_write`로 잠금을
+잡는다. 순서는 다음과 같다.
+
+1. 계획 함수가 쓸 글과 대상 팩의 세대를 읽는다. 아무것도 쓰지 않는다.
+2. 글을 임베딩해 요청의 표(`opencrab/stores/_prepared_embeddings.py`)에 둔다. 이때 다른 프로세스는 `write.lock`을
+   얻을 수 있다.
+3. 잠금을 얻고 팩 세대를 다시 읽는다. 그 사이 팩을 지우고 같은 id로 다시 만들었으면 요청 전체를
+   거부한다. MCP와 CLI 판본 명령은 `pack_write_rejected`, REST는 409다("노드, 엣지, 원문에 공통인 거부" 표). 있던 팩에 `create_if_missing=true`로 적재하거나 끊긴 생성을
+   잇는 요청은 팩이 지워지기만 했어도 거부한다. 옛 요청이 지운 팩을 되살리지 않는다. 세대는 단일 SQLite 파일과 판본을 설치한 PostgreSQL에만 있다.
+4. 쓰기 함수가 인가, 신원 확인과 저장을 한다. 벡터 저장소는 표에서 벡터를 꺼낸다.
+
+계획은 추측이다. 계획이 실패하거나 빗나가도 쓰기를 거부하지 않는다. 표에 없는 글은 잠금 안에서 임베딩한다.
+요청마다 INFO `write embeddings: <입구> texts= failed= seconds= under_lock= reasons=`가 한 줄 남는다. `under_lock`은
+잠금 안에서 임베딩한 글 수다. 이유는 `no_default_pack`(사용자의 첫 기본 팩), `prepare_failed`(계획 함수의 오류),
+`state_changed`(계획 뒤 다른 쓰기가 같은 id를 차지함), `mismatch`(그 밖)다. `mismatch`는 계획 함수가 실제 글과
+어긋난 결함을 뜻한다.
+
+임베딩하는 쓰기 도구를 더할 때는 `@tool(..., writes=True, plan=<계획 함수>)`로 등록한다. 계획 함수를 주지 않아도
+저장 결과는 같지만 임베딩이 잠금 안에서 돈다. 정비 명령 셋은 잠금 안에서 임베딩한다. 정비 구간에서 도는 `versions migrate`, 서비스가 떠 있으면
+거부하는 `scripts/repair_store_mismatch_499.py`, 등록부가 없던 자료를 한 번 옮기는
+`scripts/migrate_pack_ownership.py`다. 재현 명령: `pytest tests/test_embed_outside_write_lock.py`.
+
+저장소마다 따로 커밋하는 배치(다섯 파일, 저장소 생성 함수가 만드는 PostgreSQL)도 첫 커밋 앞에서 임베딩한다(#934).
+임베딩하는 동안 프로세스가 죽으면 어느 저장소에도 행이 남지 않는다. `versions load`는 줄마다 임베딩하고 줄마다
+잠근다. 팩 세대는 줄마다 임베딩 앞뒤로 견주고, 적재를 시작할 때의 값과도 쓰기 트랜잭션 안에서 견준다(#1001). 중간 줄에서 잠금을 얻지 못하면 앞 줄은 남고 오류로 끝난다. 같은 파일을 다시 적재하면 앞 줄은
+`unchanged`이고 나머지가 이어진다. 임베딩이 실패하면 결과는 배치마다 다르다.
+모든 저장소를 한 트랜잭션으로 묶는 배치는 아무것도 쓰지 않고, 나머지는 벡터만 빼고 쓴 뒤 그 상태를 응답에 적는다.
+
 ---
 
 ## 2. LocalSQLDocStore 선택 근거
@@ -689,7 +720,7 @@ make_vector_store(settings)
   `.venv/bin/pytest tests/test_query_embedding_fallback_warning.py -q`.
 - **폴백의 긴 입력(#657)**: 로컬 GGUF는 한 번에 512토큰까지 읽는다. 넘는 입력은 자르지 않고 줄바꿈이나
   공백 근처에서 창으로 나눠 임베딩한 뒤 토큰 수로 가중 평균해 벡터 하나로 합친다. 512토큰 안의 입력은
-  나누지 않는다. CPU 시간은 토큰 수에 비례해 늘고 상한은 없다. 쓰기 도구는 그동안 `write.lock`을 쥔다(#331).
+  나누지 않는다. CPU 시간은 토큰 수에 비례해 늘고 상한은 없다. 쓰기 도구는 그동안 `write.lock`을 쥐지 않는다(#331).
   나눈 호출은 창 수와 경과 시간을 INFO로 남긴다. 이 변경 전에 폴백으로 쓴 긴 문서의 벡터는 앞부분만
   반영한 채 남아 있다. 설계: `docs/issue-657-fallback-long-input.md`. 재현:
   `.venv/bin/pytest tests/test_llamacpp_embedding_windows.py -q`.
@@ -1319,7 +1350,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   않는다.
 - 노드, 원문과 감사 기록에는 사용자 색인이 없어 표 전체를 읽는다. SQLite의 원문 행은 본문까지 지나가므로
   시간이 전체 본문 크기에 비례한다. 무료 등급의 제한 확인은 `write.lock` 안에서 원문을 세므로 그동안 다른
-  쓰기가 기다린다. 색인을 두면 저장소 배치가 바뀐다. 이 집계는 이벤트 기록과 합치지 않고 남긴다(19절, #116).
+  쓰기가 기다린다. 임베딩하기 전에 잠금 밖에서도 한 번 세어, 제한을 넘은 요청은 임베딩하지 않는다(#331).
+  색인을 두면 저장소 배치가 바뀐다. 이 집계는 이벤트 기록과 합치지 않고 남긴다(19절, #116).
 - SQLite의 SQL은 저장소가 쓰지 않는 두 형태(같은 키가 두 번 있는 객체, 3.45 이상에서 JSON5)도 읽는다. 파일을
   밖에서 고친 행에만 생기고, 이 행도 센다. 팩 범위의 집계와 같다.
 

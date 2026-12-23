@@ -20,6 +20,7 @@ import os
 import shutil
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -757,7 +758,9 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.ontology.pack_provenance import infer_pack_id_from_path
     from opencrab.ontology.query import HybridQuery
+    from opencrab.pack.lifecycle import ensure_anchor
     from opencrab.pack.ownership import resolve_write_pack
+    from opencrab.pack.prepared_write import plan_source, prepared_write
     from opencrab.pack.source_writer import (
         preflight_source_write,
         source_write_confirmed,
@@ -835,12 +838,17 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                         ),
                     )
 
-            with principal_scope(principal), write_lock():
+            # The embeddings come before write.lock (#331), so the first read of the incarnation
+            # comes before them. A later file must not reach a pack made again in that time.
+            _require_same_pack(started, builder, principal, target_pack_id)
+            plan = partial(
+                plan_source, docs=mongo, vector=chroma, sql=stores.sql, principal=principal, pack_id=target_pack_id,
+                text=text, source_id=source_id, metadata=meta, anchor_builder=builder,
+            )
+            with principal_scope(principal), prepared_write("cli: ingest", plan, write_lock):
                 _require_same_pack(started, builder, principal, target_pack_id)
                 # #194: ensure anchor for ready packs that have lost it (best-effort)
                 try:
-                    from opencrab.pack.lifecycle import ensure_anchor
-
                     ensure_anchor(
                         stores.sql, builder, neo4j, mongo, chroma, target_pack_id, apply=True
                     )
@@ -2742,7 +2750,9 @@ def versions_record(input_path: str, dry_run: bool) -> None:
     """
     from opencrab.auth import principal_scope
     from opencrab.locking import write_lock
+    from opencrab.pack.prepared_write import prepared_write
     from opencrab.versions import entry
+    from opencrab.versions.entry import plan_versions
 
     try:
         text = sys.stdin.read() if input_path == "-" else Path(input_path).read_text(encoding="utf-8")
@@ -2756,7 +2766,9 @@ def versions_record(input_path: str, dry_run: bool) -> None:
     try:
         principal = _versions_principal()
         stores = _versions_write_stores()
-        with principal_scope(principal), write_lock():
+        plan = partial(plan_versions, batch, graph=stores.graph, docs=stores.doc, vector=stores.vector,
+                       sql=stores.sql, principal=principal)
+        with principal_scope(principal), prepared_write("cli: versions record", plan, write_lock):
             result = entry.record(batch, graph=stores.graph, docs=stores.doc, vec=stores.vector, sql=stores.sql,
                                   principal=principal, channel="cli")
     except Exception as exc:  # noqa: BLE001 -- 예외 원문을 출력과 기록에 싣지 않는다(관측 규칙)
@@ -2779,7 +2791,6 @@ def versions_load(pack_id: str, input_path: str, fill_expected: bool, dry_run: b
     JSON 한 줄이다. 멈춤과 거부는 종료 코드 1이다.
     """
     from opencrab.auth import principal_scope
-    from opencrab.locking import write_lock
     from opencrab.pack.live_data import require_live_data
     from opencrab.pack.load_versions import load_versions
     from opencrab.versions import entry
@@ -2794,7 +2805,7 @@ def versions_load(pack_id: str, input_path: str, fill_expected: bool, dry_run: b
     try:
         principal = _versions_principal()
         stores = _versions_write_stores()
-        with principal_scope(principal), write_lock():
+        with principal_scope(principal):
             report = load_versions(pack_id, input_path, graph=stores.graph, docs=stores.doc, vec=stores.vector,
                                    sql=stores.sql, fill_expected=fill_expected, dry_run=dry_run)
     except Exception as exc:  # noqa: BLE001 -- 예외 원문을 출력과 기록에 싣지 않는다(관측 규칙)
