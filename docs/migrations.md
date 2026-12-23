@@ -649,7 +649,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_sources_source ON doc_sources ((
 그래프 저장소의 색인 `idx_edges_in`은 들어오는 엣지가 많은 노드의 이웃 조회(`find_neighbors`)가 엣지마다 표의 행을 읽지 않게 한다(#1033). 영향 분석과 질의의 그래프 문맥이 이 조회를 쓴다. 색인이 없어도 결과와 쓰기는 같고 느릴 뿐이다. 새 SQLite 저장소는 처음부터 이 색인을 가진다. 있는 저장소를 열거나 쓰는 일은 색인을 만들지 않는다. 운영자가 때를 골라 만든다.
 
 ```bash
-opencrab packs incoming-edge-index                  # 색인의 유무와 엣지 수. 읽기 전용이다
+opencrab packs incoming-edge-index                  # 색인의 유무와 엣지 수. DB의 내용을 바꾸지 않는다
 opencrab packs incoming-edge-index --apply          # 만든다
 opencrab packs incoming-edge-index --drop --apply   # 지운다
 ```
@@ -660,7 +660,13 @@ opencrab packs incoming-edge-index --drop --apply   # 지운다
 - 파일은 엣지 표의 기본 키 색인(`sqlite_autoindex_graph_edges_1`)만큼 는다. 만드는 동안 WAL과 임시 폴더에도 그만큼 더 쓴다. 지워도 파일은 줄지 않고 빈 페이지를 다시 쓴다.
 - 엣지를 넣고 지우는 쓰기가 조금 느려진다. 엣지 속성만 바꾸는 쓰기는 같다.
 - 한 트랜잭션이므로 도중에 끊기면 앞 상태로 돌아간다. 다시 실행한다.
-- `graph_edges`에 `ANALYZE`의 통계가 있으면 명령이 새 색인의 통계도 만든다. 통계가 없는 새 색인은 SQLite가 고르지 않을 수 있다. 다른 색인의 통계는 바꾸지 않는다. 손으로 분석할 때는 새 색인만 분석하지 않고 `ANALYZE graph_edges`로 표 전체를 분석한다. 새 색인에만 통계가 있으면 SQLite가 옛 색인을 고를 수 있다.
+- `graph_edges`에 `ANALYZE`의 통계가 있으면 명령이 색인을 만든 뒤 `ANALYZE graph_edges`로 표의 통계를 모두 다시 만든다. 다른 색인의 통계가 묵은 채로 남으면 SQLite가 새 색인을 고르지 않을 수 있다. 엣지를 읽는 다른 질의의 실행 계획도 지금 자료에 맞게 바뀔 수 있다. 색인을 지울 때는 통계를 옛 값으로 되돌리지 않는다. 통계가 없는 저장소에는 만들지 않는다. 손으로 분석할 때도 색인 하나가 아니라 표 전체를 분석한다.
+- 색인이 쓰이는지는 아래 문장으로 확인한다. 답에 `USING COVERING INDEX idx_edges_in`이 있어야 한다. 옛 색인 `idx_edges_to`가 나오면 `ANALYZE graph_edges`를 실행한다.
+
+  ```sql
+  EXPLAIN QUERY PLAN SELECT to_id, relation, from_id FROM graph_edges WHERE to_id = 'any';
+  ```
+
 - 단일 파일에서는 `schema_version`이 바뀌어 다른 캐시가 무효가 된다. 원문 FTS의 행 지도는 다음 키워드 질의가, 벡터 검색의 행 파일(`*.anncache`)은 다음에 시작한 프로세스의 첫 벡터 질의가 한 번 다시 만든다. 결과는 같고 그 질의가 늦다. 이미 열린 프로세스는 메모리의 벡터 캐시를 계속 쓴다. 유효한 FTS rowid 보호의 인증(#918)은 명령이 이어 적는다. 다섯 파일 배치의 문서와 벡터 DB는 바뀌지 않는다.
 - 색인을 바꾸기 앞에 만든 대화 기록 정리 도구([openclaw-heartbeat-cleanup.md](openclaw-heartbeat-cleanup.md))의 계획은 다시 만든다. 그 계획은 스키마를 지문에 넣는다.
 - 규모는 저장소 사본에서 잰다. [백업](./live-backup.md)을 새 폴더에 복원하고 명령을 실행하면 출력의 `seconds`가 잠금을 기다린 시간을 포함한 값이다.

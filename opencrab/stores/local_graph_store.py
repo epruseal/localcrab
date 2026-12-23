@@ -433,10 +433,13 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
         with self._bootstrap_lock(), transaction as conn:
             if self._classify_schema(conn) != "target":
                 raise GraphSchemaMigrationRequired("graph schema is not current")
-            found = conn.execute(
-                "SELECT 1 FROM main.sqlite_master WHERE type='index' AND name=?", (EDGE_IN_INDEX.name,)
-            ).fetchone() is not None
-            if found == present:
+            owner = conn.execute(
+                "SELECT tbl_name FROM main.sqlite_master WHERE type='index' AND name=?", (EDGE_IN_INDEX.name,)
+            ).fetchone()
+            if owner is not None and owner[0] != "graph_edges":
+                # 만드는 문장은 IF NOT EXISTS라서 아무것도 만들지 않고 끝난다. 지우는 문장은 남의 색인을 지운다.
+                raise RuntimeError(f"another table has an index named {EDGE_IN_INDEX.name}")
+            if (owner is not None) == present:
                 return False
             if present and not _sort_file_dir_writable():
                 raise RuntimeError("no writable temporary directory for the index sort")
@@ -445,9 +448,9 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
                     SQLITE.render_index(EDGE_IN_INDEX) if present else f"DROP INDEX main.{EDGE_IN_INDEX.name}"
                 )
                 if present and self._edges_have_statistics(conn):
-                    # 다른 색인에만 통계가 있으면 SQLite가 새 색인을 고르지 않을 수 있다. 병합 도구는 원본의
-                    # 통계를 옮긴다. 다른 색인의 통계는 그대로 두어 다른 질의의 계획을 바꾸지 않는다.
-                    conn.execute(f"ANALYZE main.{EDGE_IN_INDEX.name}")
+                    # 다른 색인에만 통계가 있거나 그 통계가 새 색인의 것보다 묵었으면 SQLite가 새 색인을 고르지
+                    # 않을 수 있다. 병합 도구는 원본의 통계를 옮긴다. 그래서 표의 통계를 한 시점에서 다시 만든다.
+                    conn.execute("ANALYZE main.graph_edges")
         return True
 
     def _classify_schema(self, conn: sqlite3.Connection) -> str:

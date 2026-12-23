@@ -10,6 +10,8 @@ import contextlib
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -50,6 +52,7 @@ CREATE = SQLITE.render_index(EDGE_IN_INDEX)
 DROP = f"DROP INDEX IF EXISTS {NAME}"
 PACK_CREATE = SQLITE.render_index(EDGE_PACK_INDEX)
 PG_CREATE = POSTGRES.render_index(EDGE_IN_INDEX, schema_name="{s}").replace('"{s}"', "{s}")
+PG_PACK_CREATE = POSTGRES.render_index(EDGE_PACK_INDEX, schema_name="{s}").replace('"{s}"', "{s}")
 COVERED = f"SEARCH graph_edges USING COVERING INDEX {NAME} (to_id=?)"
 needs_pg = pytest.mark.skipif(not PG_URL, reason="OPENCRAB_PG_TEST_URL not set")
 
@@ -202,6 +205,39 @@ def test_answers_and_order_are_equal_and_no_read_starts_to_scan(pair, analyzed, 
     assert _ordered_reads(graph, docs, relations) == without
     conn.execute(DROP)
     assert _ordered_reads(graph, docs, relations) == without
+
+
+def test_the_product_reads_the_new_index_after_old_statistics(pair):
+    """통계를 낸 뒤 한 노드로 엣지가 몰린 저장소. 옛 통계가 남으면 SQLite가 ``idx_edges_to``를 고른다."""
+    graph, docs = pair
+    conn = graph._conn
+    conn.execute(DROP)
+    for i in range(500):
+        _raw_edge(conn, f"s{i}", f"t{i}", "{}")
+    conn.execute("ANALYZE main")
+    _seed(conn, background=600)
+    relations = _seed_hub(conn)
+    for i in range(3000):
+        _raw_edge(conn, f"late{i}", "p0", "{}")
+    conn.commit()
+    kept = ("neighbors", "relations", "relations_scoped")
+    without = {key: rows for key, rows in _ordered_reads(graph, docs, relations).items() if key[0] in kept}
+    assert graph.set_incoming_edge_index(True)
+    for direction in ("in", "both"):
+        statement, = _key_reads(graph, direction)
+        assert COVERED in _plan(conn, statement)
+    # 정렬이 없는 내보내기의 순서는 계약이 아니며 통계를 따른다. 순서를 약속한 조회만 견준다.
+    assert {key: rows for key, rows in _ordered_reads(graph, docs, relations).items() if key[0] in kept} == without
+    # 대조군: 새 색인만 분석하면 옛 통계와 어긋나 옛 색인을 고른다.
+    conn.execute(DROP)
+    conn.execute("DELETE FROM sqlite_stat1")
+    conn.executemany("INSERT INTO sqlite_stat1 VALUES ('graph_edges', ?, ?)", [
+        ("idx_edges_to", "500 1"), ("idx_edges_from", "500 1"), ("sqlite_autoindex_graph_edges_1", "500 1 1 1")])
+    conn.execute(CREATE)
+    conn.execute(f"ANALYZE main.{NAME}")
+    conn.commit()
+    with contextlib.closing(sqlite3.connect(graph._db_path)) as fresh:
+        assert COVERED not in _plan(fresh, statement)
 
 
 def test_incoming_relation_lookup_stops_at_the_limit(pair):
@@ -380,10 +416,9 @@ def test_the_index_is_used_right_after_the_build_in_a_store_with_statistics(stor
             assert conn.execute(has_stats).fetchone() == (0,)
         conn.execute("ANALYZE main")
         conn.commit()
-        before = conn.execute(stats).fetchall()
-        # 분석한 뒤에 들어온 엣지. 다른 색인을 다시 분석하면 그 통계가 바뀌어 아래 비교에 걸린다.
-        for i in range(500):
-            _raw_edge(conn, f"later{i}", f"u{i}", "{}")
+        # 분석한 뒤에 한 노드로 몰린 엣지. 옛 통계는 이것을 모른다.
+        for i in range(3000):
+            _raw_edge(conn, f"later{i}", "hub", "{}")
         conn.execute(CREATE)
         # 대조군: 통계 없이 만든 색인은 쓰이지 않는다.
         assert "idx_edges_to" in _plan(conn, query)
@@ -392,10 +427,13 @@ def test_the_index_is_used_right_after_the_build_in_a_store_with_statistics(stor
     _run("--apply")
     with contextlib.closing(sqlite3.connect(store_file)) as conn:
         assert COVERED in _plan(conn, query)
-        assert [row for row in conn.execute(stats) if row[1] != NAME] == before
+        built = conn.execute(stats).fetchall()
+        # 표의 통계가 모두 한 시점의 것이다.
+        rows = conn.execute("SELECT count(*) FROM graph_edges").fetchone()[0]
+        assert {int(stat.split()[0]) for _tbl, index, stat in built if index != EDGE_PACK_INDEX.name} == {rows}
     _run("--drop", "--apply")
     with contextlib.closing(sqlite3.connect(store_file)) as conn:
-        assert conn.execute(stats).fetchall() == before
+        assert conn.execute(stats).fetchall() == [row for row in built if row[1] != NAME]
 
 
 @pytest.mark.parametrize("present", [True, False])
@@ -461,6 +499,45 @@ def test_a_schema_changed_after_the_open_is_refused(tmp_path, present):
         graph.close()
 
 
+def test_an_index_of_another_table_with_the_same_name_is_left_alone(store_file):
+    _in_file(store_file, "CREATE TABLE other (id INTEGER)", f"CREATE UNIQUE INDEX {NAME} ON other(id)")
+    assert not _run()["present"]
+    assert not _run("--drop", "--apply")["changed"]
+    assert "another table" in _run("--apply", code=1)["error"]
+    with contextlib.closing(sqlite3.connect(store_file)) as conn:
+        assert conn.execute("SELECT tbl_name FROM sqlite_master WHERE name=?", (NAME,)).fetchall() == [("other",)]
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_the_store_refuses_a_name_that_another_table_took(tmp_path, present):
+    """명령의 앞 확인을 지나지 않고 저장소를 직접 부른 경우다."""
+    path = str(tmp_path / "graph.db")
+    graph = LocalGraphStore(path)
+    try:
+        _in_file(path, DROP, "CREATE TABLE other (id INTEGER)", f"CREATE UNIQUE INDEX {NAME} ON other(id)")
+        with pytest.raises(RuntimeError, match="another table"):
+            graph.set_incoming_edge_index(present)
+        assert _file_has_index(path)
+    finally:
+        graph.close()
+
+
+def test_a_plain_table_named_like_an_fts_shadow_keeps_its_rows(tmp_path):
+    """다섯 파일 배치의 ``graph.db``에는 FTS 색인이 없다. 이름만 같은 표는 인증이 아니다."""
+    from opencrab.stores import _fts_rowid_guard as guard
+    from opencrab.stores._source_fts_sqlite import FTS
+
+    graph = LocalGraphStore(str(tmp_path / "graph.db"))
+    try:
+        graph._conn.execute(f"CREATE TABLE {FTS}_data (id INTEGER PRIMARY KEY, block BLOB)")
+        graph._conn.execute(f"INSERT INTO {FTS}_data VALUES (?, 'kept')", (guard._MARK_ID,))
+        graph._conn.commit()
+        assert graph.set_incoming_edge_index(False) and graph.set_incoming_edge_index(True)
+        assert graph._conn.execute(f"SELECT count(*) FROM {FTS}_data").fetchone()[0] == 1
+    finally:
+        graph.close()
+
+
 def test_a_missing_store_is_not_created(tmp_path, monkeypatch):
     from opencrab.config import get_settings
 
@@ -487,7 +564,10 @@ def test_an_open_single_store_reads_and_writes_after_the_command(root):
         _guarded_single_write(stores, root.pack_id)
         before = stores[0].find_neighbors("e822-b", direction="in")
         for args in ((), ("--drop",)):
-            _run(*args, "--apply")
+            # 서비스가 연 채로 운영자가 다른 프로세스에서 실행하는 모양이다.
+            done = subprocess.run([sys.executable, "-m", "opencrab.cli", "packs", "incoming-edge-index", *args, "--apply"],
+                                  capture_output=True, text=True, timeout=120)
+            assert done.returncode == 0 and json.loads(done.stdout.strip().splitlines()[-1])["changed"], done.stderr
             assert stores[0].find_neighbors("e822-b", direction="in") == before and before
             shared = stores[0].shared_file
             incarnation = shared.pack_incarnation(root.pack_id)
@@ -545,6 +625,7 @@ def test_a_valid_certificate_goes_on_and_an_invalid_one_does_not_come_back(root,
 @pytest.mark.parametrize("statements,expected", [
     ((), "target"),
     ((PG_CREATE,), "target"),
+    ((PG_CREATE, PG_PACK_CREATE), "target"),
     ((f"CREATE INDEX {NAME} ON {{s}}.graph_edges (to_id, from_id, relation)",), "partial"),
     ((f"CREATE INDEX {NAME} ON {{s}}.graph_edges (to_id, relation, from_id DESC)",), "partial"),
     ((f"CREATE UNIQUE INDEX {NAME} ON {{s}}.graph_edges (to_id, relation, from_id)",), "partial"),

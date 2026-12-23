@@ -26,8 +26,9 @@ def _read(path: Path) -> dict[str, Any]:
         state = LocalGraphStore._classify_schema(None, conn)  # type: ignore[arg-type]
         if state != "target":
             raise AdminError("unsupported_layout", "the graph schema is not current", RC_UNSUPPORTED)
-        present = conn.execute("SELECT 1 FROM main.sqlite_master WHERE type = 'index' AND name = ?",
-                               (EDGE_IN_INDEX.name,)).fetchone() is not None
+        present = conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'index' AND name = ? AND tbl_name = 'graph_edges'",
+            (EDGE_IN_INDEX.name,)).fetchone() is not None
         edges = conn.execute("SELECT count(*) FROM main.graph_edges").fetchone()[0]
     return {"index": EDGE_IN_INDEX.name, "present": present, "edges": edges}
 
@@ -50,7 +51,10 @@ def status(settings: Any) -> dict[str, Any]:
 
 
 def change(settings: Any, *, present: bool) -> dict[str, Any]:
-    """색인을 만들거나 지운다. 이미 그 상태면 아무것도 바꾸지 않는다. ``seconds``는 잠금을 기다린 시간을 포함한다."""
+    """색인을 만들거나 지운다. 이미 그 상태면 아무것도 바꾸지 않는다.
+
+    ``seconds``는 잠금을 기다린 시간을 포함한다. ``edges``는 잠금을 잡기 전에 센 값이다.
+    """
     from opencrab.stores.factory import make_graph_store
 
     before = status(settings)
