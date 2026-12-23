@@ -34,7 +34,7 @@ from opencrab.common.graph_identity import (
 from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.common.timefmt import now_iso
 from opencrab.grammar.manifest import node_space
-from opencrab.grammar.validator import validate_edge, validate_node, validate_node_properties
+from opencrab.grammar.validator import validate_edge, validate_node
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text, type_or_action
 from opencrab.pack.ownership import in_open_unit, record_pack_write
@@ -143,12 +143,7 @@ def validate_node_input(
     # caller-controlled on the REST /api/nodes and MCP ontology_add_node
     # paths, so no store may see a value the whitelist did not accept.
     # Validation is pure and cheap; it belongs in front.
-    result = validate_node(space, node_type)
-    result.raise_node_grammar_error()
-
-    # Schema property validation (raises ValueError on failure)
-    prop_result = validate_node_properties(node_type, props)
-    prop_result.raise_node_grammar_error()
+    validate_node(space, node_type, props).raise_node_grammar_error()
     return props
 
 

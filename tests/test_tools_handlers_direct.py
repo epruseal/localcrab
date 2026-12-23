@@ -10,10 +10,8 @@ tests/test_mcp_pack_aware.py:
   - schema_pack_list/install/uninstall, content_pack_list
   - _get_context's real body (no mocking of _get_context itself)
 
-schema_pack_install/uninstall write to a hardcoded real directory
-(opencrab/schemas/types/) with no dependency injection — tests here patch
-opencrab.schemas.pack_registry's functions rather than calling them for
-real, so the MCP wrapper's delegation is verified without mutating the repo.
+The schema_pack tests here patch opencrab.schemas.pack_registry and look only
+at the delegation. tests/test_schema_packs_1088.py runs the real functions.
 """
 from __future__ import annotations
 
@@ -242,13 +240,13 @@ class TestSchemaPackDelegation:
                 "schema_pack_uninstall", {"name": "biomedical", "force": True}
             )
         assert result == {"removed": ["Gene.yaml"], "kept": []}
-        mock_uninstall.assert_called_once_with("biomedical", True)
+        assert mock_uninstall.call_args.args[:2] == ("biomedical", True)
 
     def test_schema_pack_uninstall_defaults_force_false(self):
         with patch("opencrab.schemas.pack_registry.uninstall_pack") as mock_uninstall:
             mock_uninstall.return_value = {"removed": [], "kept": ["Gene.yaml"]}
             dispatch_tool("schema_pack_uninstall", {"name": "biomedical"})
-        mock_uninstall.assert_called_once_with("biomedical", False)
+        assert mock_uninstall.call_args.args[:2] == ("biomedical", False)
 
 
 # ---------------------------------------------------------------------------

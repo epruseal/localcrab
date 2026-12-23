@@ -22,9 +22,7 @@ def tmp_schema_env(tmp_path, monkeypatch):
     types_dir = tmp_path / "types"
     types_dir.mkdir()
     monkeypatch.setattr(schema_loader, "SCHEMAS_DIR", types_dir)
-    schema_loader.load_type_schema.cache_clear()
     yield types_dir
-    schema_loader.load_type_schema.cache_clear()
 
 
 def _write_schema(types_dir, node_type: str, prop_type: str) -> None:

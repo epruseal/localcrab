@@ -1475,6 +1475,8 @@ def _print_meanings(meanings: dict[str, Any]) -> None:
         line(meanings["space"]["name"], meanings["space"])
         for node_type in meanings["space"]["node_types"]:
             line(node_type["name"], node_type)
+        for name, spec in meanings["space"].get("installed_types", {}).items():
+            line(name, {"meaning": f"A type of the schema pack {spec['pack']}. Required: {', '.join(spec['required'])}."})
     for edge in meanings["relations"]:
         line(f"{edge['from_space']} {edge['relation']} {edge['to_space']}", edge)
 
@@ -1520,6 +1522,14 @@ def manifest(space: str | None, relation: str | None, json_output: bool) -> None
             spec["description"],
         )
     console.print(table)
+
+    if installed := grammar.get("installed_types"):
+        installed_table = Table(title="Installed Schema Packs", show_header=True)
+        for column in ("Node Type", "Space ID", "Pack", "Required"):
+            installed_table.add_column(column)
+        for name, spec in installed.items():
+            installed_table.add_row(name, spec["space"], str(spec["pack"]), ", ".join(spec["required"]))
+        console.print(installed_table)
 
     # Meta-edges
     edge_table = Table(title="Meta-Edges", show_header=True)

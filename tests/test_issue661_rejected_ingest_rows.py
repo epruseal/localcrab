@@ -714,17 +714,17 @@ def test_the_cli_hook_runs_under_the_write_lock_with_the_request_and_a_throwaway
 
 @pytest.fixture()
 def schema_calls(monkeypatch):
-    """`validate_node_properties`가 받은 (node_type, 속성) 호출을 기록한다."""
+    """`validate_node`가 받은 (node_type, 속성) 호출을 기록한다."""
     import opencrab.ontology.builder as builder
 
     calls: list[tuple[str, dict[str, Any]]] = []
-    real = builder.validate_node_properties
+    real = builder.validate_node
 
-    def _record(node_type, props):
+    def _record(space, node_type, props):
         calls.append((node_type, dict(props)))
-        return real(node_type, props)
+        return real(space, node_type, props)
 
-    monkeypatch.setattr(builder, "validate_node_properties", _record)
+    monkeypatch.setattr(builder, "validate_node", _record)
     return calls
 
 

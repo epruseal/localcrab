@@ -33,7 +33,6 @@ from opencrab.pack import load as pack_load
 from opencrab.pack.normalize import transform_chunk_meta
 from opencrab.pack.ownership import create_pack
 from opencrab.schemas import loader as schema_loader
-from opencrab.schemas.pack_registry import _build_type_schema
 from opencrab.stores.local_graph_store import LocalGraphStore
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from opencrab.stores.sql_store import SQLStore
@@ -410,10 +409,7 @@ class TestNodeGrammarSkipSummary:
         assert len(pack_load._safe_summary_token("x" * 81)) == 80
 
     def test_generated_numeric_field_key_has_safe_summary(self, monkeypatch):
-        schema = _build_type_schema(
-            {"name": "test", "spaces": ["claim"], "type_specs": {"Claim": {"required": [17]}}},
-            "Claim",
-        )
+        schema = {"properties": {17: {"required": True}}}
         monkeypatch.setattr(schema_loader, "load_type_schema", lambda _type: schema)
         result = grammar_validator.validate_node_properties("Claim", {})
         assert result.reason == ("property", "17", "required", "missing")

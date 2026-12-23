@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 
 from opencrab.common.pack_tags import apply_pack_tag
-from opencrab.grammar.manifest import SPACES as _GRAMMAR_SPACES
+from opencrab.grammar.manifest import NODE_TYPE_SPACE, space_for_node_type
 from opencrab.pack.schema import (
     NODE_TYPE_OVERRIDE,
     SPACE_DEFAULT_TYPE,
@@ -27,10 +27,8 @@ from opencrab.pack.schema import (
 )
 from opencrab.stores._graph_common import _valid_space
 
-# grammar에서 허용 node_type 집합 동적 생성 (하드코딩 없이 manifest 기준)
-_GRAMMAR_NODE_TYPES: frozenset[str] = frozenset(
-    nt for s in _GRAMMAR_SPACES.values() for nt in s["node_types"]
-)
+# 저장소 밖의 적재 스크립트가 쓰는 이름이다(#1105).
+_GRAMMAR_NODE_TYPES: frozenset[str] = frozenset(NODE_TYPE_SPACE)
 
 # 세 표는 **불변**이다. 모듈 최상단의 평범한 dict/set 이면 소비자 한 곳이
 # `REL_MAP["X"] = ...` 한 줄로 적재기·게이트·리포트의 판정을 전역에서 바꿀 수 있다 —
@@ -291,21 +289,14 @@ def resolve_node_space_type(space: str, node_type: str) -> tuple[str, str]:
 
     순서가 계약이다:
       1. NODE_TYPE_OVERRIDE 명시 매핑이 최우선
-      2. grammar 미등록 타입은 space 기반 fallback
-      3. grammar 등록 타입이어도 그 space 에 무효하면 다시 fallback
-         (예: subject/Document — Document 는 resource 전용) → skip 방지
+      2. 그 space 의 타입이 아니면 space 기반 fallback → skip 방지
+         (미등록 타입, 그리고 subject/Document 처럼 다른 space 전용인 타입)
+         설치한 스키마 팩의 타입은 선언한 space 에서 그대로 둔다(#1088).
     """
     if node_type in NODE_TYPE_OVERRIDE:
         space, node_type = NODE_TYPE_OVERRIDE[node_type]
-    elif node_type not in _GRAMMAR_NODE_TYPES:
-        fallback = SPACE_DEFAULT_TYPE.get(space)
-        if fallback:
-            space, node_type = fallback
-    _allowed = _GRAMMAR_SPACES.get(space, {}).get("node_types", ())
-    if _allowed and node_type not in _allowed:
-        fallback = SPACE_DEFAULT_TYPE.get(space)
-        if fallback:
-            space, node_type = fallback
+    if space_for_node_type(node_type) != space:
+        return SPACE_DEFAULT_TYPE.get(space, (space, node_type))
     return space, node_type
 
 

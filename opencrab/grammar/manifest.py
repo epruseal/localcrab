@@ -415,12 +415,22 @@ def all_relations() -> list[str]:
     return sorted(relations)
 
 
-def space_for_node_type(node_type: str) -> str | None:
-    """Return the space_id that owns a given node_type, or None."""
-    for space_id, spec in SPACES.items():
-        if node_type in spec["node_types"]:
-            return space_id
-    return None
+# Each type of the grammar belongs to one space.
+NODE_TYPE_SPACE: dict[str, str] = {
+    node_type: space_id for space_id, spec in SPACES.items() for node_type in spec["node_types"]
+}
+
+
+def space_for_node_type(node_type: object) -> str | None:
+    """Return the space of a node type of the grammar or of an installed schema pack, or None."""
+    if not isinstance(node_type, str):
+        return None
+    if node_type in NODE_TYPE_SPACE:
+        return NODE_TYPE_SPACE[node_type]
+    from opencrab.schemas.loader import installed_schema
+
+    schema = installed_schema(node_type)
+    return schema["space"] if schema else None
 
 
 def node_space(stored: object, node_type: str) -> str | None:

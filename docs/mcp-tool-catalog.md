@@ -234,6 +234,18 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 
 `ontology_add_edge`, `pack_ingest`, `harness_promotion_apply`는 엣지에 적은 공간이 끝점 노드의 실제 공간과 다르면 저장하지 않고 실제 공간을 알린다.
 
+## 스키마 팩 (#1088)
+
+`schema_pack_install`로 설치한 팩의 노드 유형은 팩이 선언한 공간에서 문법의 유형처럼 쓴다. 설치한 유형이 있을 때만 `ontology_manifest`에
+`installed_types`(유형마다 공간, 팩, 필수 속성)가 나온다. 설치와 제거는 떠 있는 다른 프로세스에도 바로 적용된다.
+
+| 결과의 자리 | 뜻 |
+|---|---|
+| 설치의 `created`, `updated`, `unchanged` | 새로 쓴 유형, 새 내용으로 고친 유형, 그대로인 유형 |
+| 설치의 `kept` | 손댔거나 이 팩이 쓰지 않은 파일이라 두었다. 유형마다 `path`와 새 내용과의 `diff`가 있다. 새 내용을 받으려면 그 파일 하나를 지우고 다시 설치한다 |
+| 제거의 `removed`, `kept` | 지운 유형, 손댄 파일이라 둔 유형과 그 `path`. `force=true`면 손댄 파일도 지운다 |
+| 제거의 `error`와 `nodes` | 그 유형으로 저장된 노드가 있어 아무것도 지우지 않았다. `force=true`면 지운다. 남은 노드는 읽을 수 있고 고칠 수 없다 |
+
 ## ontology_query 결과의 글과 팩 범위 (#1068)
 
 - 노드 결과의 `text`는 본문 속성, 그 뒤에 나머지 속성의 `이름: 값`이다. 함께 맞은 원문은 맨 앞에 저장된 그대로 나온다. 색인용 글과 노드 id
