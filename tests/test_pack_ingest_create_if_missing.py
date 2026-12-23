@@ -93,11 +93,11 @@ def _ingest(ctx, principal=ALICE, **kwargs) -> dict[str, Any]:
 
 
 def _reserve(*args) -> bool:
-    from opencrab.pack.ownership import reserve_exact_pack_id
+    from opencrab.pack.ownership import ContentStores, reserve_exact_pack_id
 
-    graph = MagicMock()
-    graph.has_pack_rows.return_value = False
-    return reserve_exact_pack_id(*args, graph=graph)
+    empty = MagicMock()
+    empty.has_pack_rows.return_value = False
+    return reserve_exact_pack_id(*args, stores=ContentStores(empty, empty, empty))
 
 
 def _pack_rows(sql, prefix: str) -> list[tuple[str, str, str]]:
@@ -408,7 +408,8 @@ def _mock_ctx(sql, **overrides):
         "hybrid": MagicMock(), "billing": MagicMock(),
     }
     ctx["graph"].available = True
-    ctx["graph"].has_pack_rows.return_value = False
+    for name in ("graph", "docs", "vector"):
+        ctx[name].has_pack_rows.return_value = False
     ctx["graph"].get_node.return_value = None
     ctx["graph"].get_node_by_id.return_value = None
     ctx["graph"].get_nodes_by_id.return_value = []

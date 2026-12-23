@@ -39,7 +39,8 @@ dependencies = [
     "tzdata>=2024.1",
     "psycopg2-binary>=2.9",
     "fastapi>=0.110",
-    "uvicorn>=0.28",
+    # uvicorn: 0.28은 받은 정지 신호를 다시 올리지 않아 요청 스레드가 도는 동안 프로세스가 남는다(#933).
+    "uvicorn>=0.29",
     "httpx>=0.27",
 ]
 

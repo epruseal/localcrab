@@ -134,7 +134,11 @@ class _Served:
             },
         )
         self._threads: list[threading.Thread] = []
-        self.until(lambda: ready in self.text(), "startup", 90.0)
+        try:
+            self.until(lambda: ready in self.text(), "startup", 90.0)
+        except BaseException:
+            self.close()  # the fixture does not know this server yet
+            raise
 
     def text(self) -> str:
         return self.log.read_text(errors="replace")
@@ -147,14 +151,17 @@ class _Served:
             time.sleep(0.02)
 
     def polls_write_lock(self) -> bool:
-        """True while the process has write.lock open: it holds it or waits for it."""
+        return self.has_open("write.lock")
+
+    def has_open(self, name: str) -> bool:
+        """True while the process has the lock file open: it holds it or waits for it."""
         fds = Path(f"/proc/{self.proc.pid}/fd")
         if not fds.exists():  # no procfs: give the server time instead
             time.sleep(3.0)
             return True
         for fd in fds.iterdir():
             with contextlib.suppress(OSError):
-                if os.readlink(fd).endswith("write.lock"):
+                if os.readlink(fd).endswith(name):
                     return True
         return False
 

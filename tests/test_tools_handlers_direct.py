@@ -64,7 +64,8 @@ def _base_ctx(**overrides):
     # reject it. These defaults spell out this suite's original implicit
     # assumption -- "no conflicting store" -- explicitly; tests that DO
     # want to exercise a conflict override these return_values themselves.
-    ctx["graph"].has_pack_rows.return_value = False
+    for name in ("graph", "docs", "vector"):
+        ctx[name].has_pack_rows.return_value = False
     ctx["graph"].get_node.return_value = None
     ctx["graph"].get_node_by_id.return_value = None
     # #148: the by-id axis probe (write_gate._check_by_id_axis) calls

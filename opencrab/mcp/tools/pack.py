@@ -1826,7 +1826,10 @@ def _load_reserved_pack(
                 },
                 "pack_id": {
                     "type": "string",
-                    "description": "Optional explicit pack_id slug. Auto-slugged from title if omitted.",
+                    "description": (
+                        "Optional explicit pack_id slug. Auto-slugged from title if omitted. If the id is not "
+                        "free, the pack gets the id with a random suffix. The response has the id."
+                    ),
                 },
                 "description": {
                     "type": "string",
@@ -1934,6 +1937,7 @@ def pack_create(
     from opencrab.mcp.tools import _clean_str, _get_context
     from opencrab.pack.ownership import (
         PACK_STATUS_READY,
+        ContentStores,
         anchor_node_id,
         begin_pack_creation,
         find_interrupted_creation,
@@ -2018,7 +2022,7 @@ def pack_create(
             pack_id=slug,
             title=_clean_str(title),
             description=_clean_str(description or ""),
-            graph=graph,
+            stores=ContentStores(graph, ctx["docs"], ctx["vector"]),
         )
     except Exception as exc:
         # #168: str(exc) here would put backend registry text straight into
@@ -2106,7 +2110,7 @@ def pack_create(
             "a pack of yours in registry status partial, an unfinished pack of yours that the server does "
             "not continue, "
             "an unfinished fork, "
-            "a pack of another owner under deletion, an id that leftover graph content still uses, "
+            "a pack of another owner under deletion, an id that leftover content still uses, "
             "an invalid pack_id, and a missing pack with no valid content. "
             "That response is the not-found error, except for a public ready pack of another owner, "
             "which gets PACK_NOT_WRITABLE. "
@@ -2136,7 +2140,7 @@ def pack_create(
                         "a pack of another owner, a pack of yours in registry status partial, an unfinished "
                         "pack of yours with items that are not in the request or on PostgreSQL, an unfinished "
                         "fork, a pack of another owner "
-                        "under deletion, an id that leftover graph content still uses, an invalid pack_id, "
+                        "under deletion, an id that leftover content still uses, an invalid pack_id, "
                         "and a missing pack with no valid content. "
                         "A call without content on your ready pack gets the usual 'no content provided' error. "
                         "Valid content is a string text, or nodes or edges as lists of objects, "
@@ -2466,7 +2470,7 @@ def _create_and_ingest(
       that holds only content of this request: an earlier creation ended
       before it finished, and this call continues it with the title and
       description of the row (#939);
-    - the graph still has rows with the id as their tag (#776);
+    - a store still has content with the id as its tag (#776, #920);
     - the INSERT finds the id taken, by a row or by a pending delete record.
 
     So the flag never tells a caller more than the plain call does about
@@ -2487,6 +2491,7 @@ def _create_and_ingest(
     from opencrab.mcp.tools import _clean_str
     from opencrab.pack.ownership import (
         PACK_ID_BUDGET,
+        ContentStores,
         find_interrupted_creation,
         reserve_exact_pack_id,
         validate_pack_id_format,
@@ -2516,7 +2521,7 @@ def _create_and_ingest(
     try:
         reserved = interrupted is not None or reserve_exact_pack_id(
             ctx["sql"], subject_id, pack_id, title=new_title, description="",
-            graph=ctx["graph"],
+            stores=ContentStores(ctx["graph"], ctx["docs"], ctx["vector"]),
         )
     except Exception as exc:
         # #168: the response carries the type name only; the log has the rest.

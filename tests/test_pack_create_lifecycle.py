@@ -75,7 +75,8 @@ def _base_ctx(sql, **overrides):
         "hybrid": MagicMock(),
         "billing": MagicMock(),
     }
-    ctx["graph"].has_pack_rows.return_value = False
+    for name in ("graph", "docs", "vector"):
+        ctx[name].has_pack_rows.return_value = False
     ctx["graph"].get_node.return_value = None
     ctx["graph"].get_node_by_id.return_value = None
     ctx["graph"].get_nodes_by_id.return_value = []

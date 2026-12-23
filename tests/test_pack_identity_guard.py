@@ -44,6 +44,7 @@ def _ctx(graph, **overrides):
     vector = MagicMock()
     vector.available = True
     vector.get_by_id.return_value = None
+    docs.has_pack_rows.return_value = vector.has_pack_rows.return_value = False
     ctx = {
         "graph": graph,
         "docs": docs,

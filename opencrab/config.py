@@ -30,7 +30,7 @@ def _default_env_files() -> tuple[str, ...]:
     배선돼 있어, 서비스를 거치지 않는 실행 경로에서는 코드 기본값
     "http://localhost:1234/v1" 이 그대로 쓰였다. ssh 로 적재 CLI 를 직접 돌린
     실측에서 원격 GPU 두 대(도달 가능)를 못 보고 로컬 GGUF(CPU) 폴백으로
-    1,218건을 43분간 임베딩했다. 경고 로그 154줄 외에 눈에 띄는 신호가 없었다.
+    적재 전량을 오래 임베딩했다. 경고 로그 외에 눈에 띄는 신호가 없었다.
 
     같은 클래스가 두 번째다. 2026-07-07 에는 반대 방향으로 터졌다 — 서비스가
     repo .env 를 읽지 않아(WorkingDirectory=~) LOCAL_DATA_DIR 을 env 파일 쪽에
@@ -311,9 +311,9 @@ class Settings(BaseSettings):
     # pgvector HNSW 런타임 노브 (VECTOR_BACKEND=pgvector 전용, PG_EF_SEARCH 환경변수)
     #
     # 쿼리 세션 파라미터 hnsw.ef_search 값(recall/속도 트레이드오프). 프리플라이트
-    # (소규모)에서 정한 기본값 150은 Phase 2 통합 게이트(179,784행 KURE 1024d 전량,
+    # (소규모)에서 정한 기본값 150은 Phase 2 통합 게이트(약 18만 행 KURE 1024d 전량,
     # docs/vector-backends.md §4.2)에서 recall@10 0.9440으로 게이트(≥0.95) 미달
-    # 확인됨 — 500으로 상향. ef별 recall/global p95 실측 곡선(179,784행 전량,
+    # 확인됨 — 500으로 상향. ef별 recall/global p95 실측 곡선(약 18만 행 전량,
     # 200쿼리, seed=1234, RPi5):
     #   ef=150: recall=0.9370  p50/p95=5.11/10.48ms
     #   ef=300: recall=0.9490  p50/p95=7.99/15.52ms
@@ -339,11 +339,11 @@ class Settings(BaseSettings):
     # used to describe was deleted.
     mcp_http_host: str = Field(default="127.0.0.1", alias="MCP_HTTP_HOST")
     mcp_http_port: int = Field(default=8765, alias="MCP_HTTP_PORT")
-    # #932: seconds that `serve --transport http` waits for running requests
-    # after a stop signal. A running write is cut only after this time, so the
-    # value is as long as a stop allows. The cleanup after it has its own limit
-    # (http_app._CLEANUP_SECONDS). Keep the sum below the stop timeout of the
-    # service manager (systemd: TimeoutStopSec, 90 seconds by default).
+    # #932, #933: seconds that `serve --transport http` and `python -m apps.api.main`
+    # wait for running requests after a stop signal. A running write is cut only
+    # after this time, so the value is as long as a stop allows. The cleanup after
+    # it has its own limit (http_app._CLEANUP_SECONDS). Keep the sum below the stop
+    # timeout of the service manager (systemd: TimeoutStopSec, 90 seconds by default).
     mcp_http_shutdown_timeout: float = Field(default=70.0, gt=0, allow_inf_nan=False, alias="MCP_HTTP_SHUTDOWN_TIMEOUT")
     # #136: dual-era protocol gates. MCP_PROTOCOL_VERSIONS restricts the
     # built-in supported set (comma-separated; subset only -- an unknown

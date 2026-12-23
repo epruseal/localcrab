@@ -122,6 +122,34 @@ def pack_tag_value(pack_id: str) -> int | float | None:
     return number if number and math.isfinite(number) else None
 
 
+def pack_tag_where(dialect: Any, col: str, pack_id: str, *, safe: bool = False) -> tuple[str, dict[str, Any]]:
+    """WHERE fragment and binds for "the ``pack_id`` tag in ``col`` reads as
+    ``pack_id``" (#776, #920). The graph and the document stores share it.
+
+    The text comparison uses the bare extraction, so the pack index of the
+    table serves it. Malformed JSON then raises. ``safe`` skips such a row and
+    does not use the index (see ``SqlDialect.json_get_safe``).
+    """
+    raw = (dialect.json_get_safe if safe else dialect.json_get)(col, "pack_id")
+    as_text = dialect.json_truthy_text(col, "pack_id")
+    params: dict[str, Any] = {"pack_tag": pack_id}
+    match = f"{raw} = :pack_tag"
+    value = pack_tag_value(pack_id)
+    if value is not None and dialect.name == "postgres":
+        # ``->>`` gives text and drops the type, so the value needs a jsonb comparison.
+        match += f" OR {col}->'pack_id' = CAST(:pack_tag_value AS jsonb)"
+        params["pack_tag_value"] = json.dumps(value)
+    elif value is not None:
+        match += f" OR {raw} = :pack_tag_value"
+        params["pack_tag_value"] = value
+    if dialect.name != "postgres" and (isinstance(value, float) or pack_id in ("Inf", "-Inf")):
+        # SQLite writes a number with 15 digits, and a number too large for a double as
+        # ``Inf``. So a search reads such a stored number under another text than its value
+        # gives. No index serves this part.
+        match += f" OR {as_text} = :pack_tag"
+    return f"({match}) AND {as_text} IS NOT NULL", params
+
+
 def _node_passes(
     props: dict[str, Any],
     pack_set: set[str] | None,
@@ -299,8 +327,8 @@ def _normalize_space(props: dict[str, Any], space_id: str | None) -> tuple[dict[
     override it is not. Re-measured live 2026-08-06 (see PR
     description) across every combination the two values can disagree on
     (not just "both present and different" -- also JSON-truthy/column-NULL,
-    the case codex review [1] pointed out the first measurement missed): 0
-    of 252,604 graph_nodes actually diverge either way, so flipping the
+    the case codex review [1] pointed out the first measurement missed): no
+    graph_nodes row actually diverges either way, so flipping the
     precedence does not touch any existing data.
     tests/test_graph_protocol_contract.py::TestExportCarriesSpace's
     ``test_explicit_props_space_is_not_overwritten_by_column`` pinned the
@@ -324,16 +352,12 @@ def _normalize_space(props: dict[str, Any], space_id: str | None) -> tuple[dict[
     ``upsert_node``/``upsert_nodes_batch``
     from here on. It does NOT retroactively fix rows already divergent
     before this shipped (measured 0 live, so nothing to backfill), and it
-    does NOT cover writers that bypass these methods entirely -- two
-    scripts (``scripts/build_nemotron_personas_korea_pack.py``,
-    ``scripts/migrate_sqlite_to_pg.py``) INSERT into ``graph_nodes``
-    directly (codex review [4]/[7]); left as-is per that review (a
-    follow-up, not this fix's scope), noted here so this docstring does not
-    overstate the invariant's reach.
+    does NOT cover writers that bypass these methods entirely, such as a
+    direct edit of the ``graph_nodes`` table.
     # ponytail: SQL predicates (find_neighbors, export_nodes,
     # count_exported_nodes, _scan_space_matching) still filter on the raw
     # space_id column, not an effective-space expression -- a row written
-    # out-of-band (the two scripts above, a direct DB edit, a restored
+    # out-of-band (a direct DB edit, a restored
     # backup) could still be divergent and still starve a LIMIT-bound query
     # the way issue #118 describes. Upgrade path if that ever measures
     # nonzero again: either re-run the backfill query above, or push
@@ -372,14 +396,14 @@ def _merge_space(props: dict[str, Any], space_id: Any) -> dict[str, Any]:
     Consumers read the space from props (e.g. ``_resolve_space`` in
     opencrab/pack/neo4j_export.py, which the protocol's export docstring names
     as the shape's consumer), so they silently saw
-    nothing: measured 2026-07-29 on a live store, 206,817 of 248,304 nodes
-    (83.3%) had no ``space`` key, which dropped 88% of the candidates in the
+    nothing: measured 2026-07-29 on a live store, most nodes
+    had no ``space`` key, which dropped most of the candidates in the
     BM25 space filter (``ontology/query.py``), emptied the space field in
     ``ontology_list_nodes`` and pack export, and made the graph API fall back to
     "concept".
 
     Restoring it at read time is exact: on that same store the column was
-    non-NULL for all 248,304 rows and never disagreed with ``props["space"]``
+    non-NULL for every row and never disagreed with ``props["space"]``
     where both were present.
 
     Precedence: a **truthy, string** ``props["space"]`` wins, so an explicit

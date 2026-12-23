@@ -445,7 +445,8 @@ def _base_ctx(sql, **overrides):
     # these must be explicit ("no conflicting store" is this suite's
     # original implicit assumption; a bare MagicMock lookup returns a
     # truthy non-dict, which the probe treats as fail-closed/unverifiable).
-    ctx["graph"].has_pack_rows.return_value = False
+    for name in ("graph", "docs", "vector"):
+        ctx[name].has_pack_rows.return_value = False
     ctx["graph"].get_node.return_value = None
     ctx["graph"].get_node_by_id.return_value = None
     # #148: the by-id axis (write_gate._check_by_id_axis) calls
