@@ -58,11 +58,12 @@ def _scans(statements: list[str], conn: Any) -> Counter[str]:
 
 
 def _old_statistics(world: World) -> None:
-    """작을 때 낸 통계. 엣지가 모두 한 노드로 들어갔다고 적혀 있다. SQLite는 이런 통계가 있으면 표를 통째로 읽으려 한다."""
+    """엣지가 모두 한 노드로 들어가던 때의 묵은 통계. SQLite는 이런 통계가 있으면 표를 통째로 읽으려 한다."""
     for table in ("graph_nodes", "graph_edges", "doc_nodes", "doc_sources", "ontology_nodes", "ontology_edges"):
         world.run("graph", f"ANALYZE main.{table}")
-    world.run("graph", "UPDATE sqlite_stat1 SET stat = '2000 2000' WHERE idx IN ('idx_edges_to', 'idx_edges_from')")
-    world.run("graph", "UPDATE sqlite_stat1 SET stat = '2000 2000 2000 1' WHERE idx = 'sqlite_autoindex_graph_edges_1'")
+    for index, stat in (("sqlite_autoindex_graph_edges_1", "2000 1 1 1"), ("idx_edges_from", "2000 1"),
+                        ("idx_edges_to", "2000 2000"), ("idx_edges_in", "2000 2000 2000 1")):
+        world.run("graph", "UPDATE sqlite_stat1 SET stat = ? WHERE idx = ?", (stat, index))
     [(plan,)] = [row[3:] for row in world.run("graph", "EXPLAIN QUERY PLAN SELECT * FROM graph_edges WHERE to_id = 'x'")]
     assert plan.startswith("SCAN graph_edges"), plan
 
