@@ -1196,7 +1196,7 @@ def content_pack_list(
     from opencrab.auth import current_principal
     from opencrab.config import get_settings
     from opencrab.mcp.tools import _clean_str, _get_context
-    from opencrab.ontology.pack_registry import load_candidates, candidate_titles
+    from opencrab.ontology.pack_registry import candidate_titles, load_candidates
     from opencrab.pack.ownership import list_packs_for, origin_fields
 
     ctx = _get_context()
