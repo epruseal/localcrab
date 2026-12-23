@@ -288,9 +288,8 @@ def reject_foreign_slot_writes(
     owner. Spelled out per id:
 
     - no existing row                      -> pass (a brand-new slot)
-    - existing row is UNOWNED (``""``)     -> pass (backfill and migration
-      take over these on purpose; ``scripts/migrate_pack_ownership.py``'s
-      ``_backfill_vector`` writes ONLY rows whose ``pack_id`` is falsy)
+    - existing row is UNOWNED (``""``)     -> pass (in the five-file layout,
+      a load of the same content takes over these on purpose)
     - existing owner == incoming pack      -> pass (a pack re-ingesting itself)
     - existing owner != incoming pack      -> RAISE, the incoming pack being
       unowned included

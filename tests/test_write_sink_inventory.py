@@ -78,9 +78,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     # --- explicitly out of scope (issue #148 acceptance narrowed to pack
     #     content writes; these are operator tools run locally, not client
     #     surfaces) ---
-    ("scripts/migrate_pack_ownership.py", "_backfill_vector"): (
-        "migration tool, --apply gated"
-    ),
     ("scripts/reconcile_doc_graph_nodes.py", "_promote_one"): (
         "reconciliation tool (#317); --apply --promote-doc-only gated, and "
         "prepare_node() validates the row immediately before this call"

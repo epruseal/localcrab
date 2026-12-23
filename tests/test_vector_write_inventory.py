@@ -189,7 +189,6 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('scripts/migrate_add_binary_quantization.py', '_copy_rows', 'vector_sql'): ('d8f2b6a19e7ae1bd', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
     ('scripts/migrate_add_binary_quantization.py', '_has_column', 'vector_sql'): ('2f7a0e8def5a81c1', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
     ('scripts/migrate_add_binary_quantization.py', 'main', 'vector_sql'): ('3b6f927e02c41310', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
-    ('scripts/migrate_pack_ownership.py', '_backfill_vector', 'vector_method'): ('ac3396c6b62b160a', 'checked: calls a vector store method that runs _require_version_free'),
     ('scripts/migrate_sqlite_to_pg.py', '_copy', 'vector_sql'): ('bb52005019e96990', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
     ('scripts/migrate_sqlite_to_pg.py', '_copy_natural_key', 'vector_sql'): ('4a3ba334feb411ad', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
     ('scripts/migrate_sqlite_to_pg.py', '_fetch_batches', 'vector_sql'): ('18ba5c477fc5ca4c', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),

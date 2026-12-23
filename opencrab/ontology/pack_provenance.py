@@ -219,15 +219,6 @@ def _normalize_props(props_raw: Any) -> dict[str, Any] | None:
     rows; only a value that parses/normalizes to something that is not a
     ``dict`` at all (a bare JSON string, number, or array) returns ``None``.
 
-    Extracted as its own function so ``resolve_row_pack_id`` (below, the
-    ``graph_nodes``/``graph_edges``/doc self-inference path) and
-    ``scripts/migrate_pack_ownership.py``'s ``_graph_twin_pack_map`` (which
-    reads RAW ``_fetch_all`` rows straight off a graph store's own
-    ``properties`` column, bypassing ``resolve_row_pack_id`` entirely for
-    its ``actual=True`` ground-truth branch) share ONE normalization
-    routine -- duplicating this dict-or-string handling in both places
-    would give SQLite vs. PostgreSQL JSONB a chance to silently disagree
-    between the two call sites.
     """
     if isinstance(props_raw, dict):
         return props_raw
@@ -243,11 +234,8 @@ def resolve_row_pack_id(
 ) -> tuple[str | None, str]:
     """Decide the pack_id one ``graph_nodes``/``graph_edges``-shaped row
     should carry, using the EXACT precedence ``_process`` (below) has
-    always applied. Extracted as a module-level function (#146 M P1-1) so
-    the migration script's dry-run prediction and its post-apply
-    verification call this SAME logic instead of re-deriving it -- a
-    divergence between graph pack_id assignment and vector pack_id
-    assignment becomes structurally impossible.
+    always applied. The dry-run counts and the frozen plan
+    (``inspect_pack_ids``) call this same function, so they cannot disagree.
 
     ``props_raw`` may be a JSON **string** (SQLite storage -- always) OR an
     already-parsed **dict** (PostgreSQL JSONB via psycopg2) -- see ``_normalize_props`` above for the exact contract.
@@ -257,9 +245,7 @@ def resolve_row_pack_id(
 
     ``row`` must support ``row.keys()`` and ``row[key]`` (a ``sqlite3.Row``
     from the same ``SELECT <key_cols>, properties FROM <table>`` query
-    ``_process`` runs, or an equivalent mapping-like object -- the doc
-    backfill passes a plain ``{"node_id": ...}``/``{"source_id": ...}``
-    dict, which supports the same ``.keys()``/``[key]`` protocol) -- only
+    ``_process`` runs, or an equivalent mapping-like object) -- only
     its ``*_id``-suffixed columns are consulted, as a last-resort inference
     source after ``props``'s own source_path/source_id/id keys.
 

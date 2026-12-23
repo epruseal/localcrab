@@ -172,8 +172,8 @@ handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽�
 `over_limit`는 메모리 상한에서 준비를 멈춘 것이다.
 
 임베딩하는 쓰기 도구를 더할 때는 `@tool(..., writes=True, plan=<계획 함수>)`로 등록한다. 계획 함수를 주지 않아도
-저장 결과는 같지만 임베딩이 잠금 안에서 돈다. 정비 명령 둘은 잠금 안에서 임베딩한다. 정비 구간에서 도는
-`versions migrate`와 등록부가 없던 자료를 한 번 옮기는 `scripts/migrate_pack_ownership.py`다. 재현 명령: `pytest tests/test_embed_outside_write_lock.py`.
+저장 결과는 같지만 임베딩이 잠금 안에서 돈다. 정비 구간에서 도는
+`versions migrate`는 잠금 안에서 임베딩한다. 재현 명령: `pytest tests/test_embed_outside_write_lock.py`.
 
 저장소마다 따로 커밋하는 배치(다섯 파일, 저장소 생성 함수가 만드는 PostgreSQL)도 첫 커밋 앞에서 임베딩한다(#934).
 임베딩하는 동안 프로세스가 죽으면 어느 저장소에도 행이 남지 않는다. `versions load`는 줄마다 임베딩하고 줄마다

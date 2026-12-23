@@ -1224,7 +1224,7 @@ class TestStartupCheck:
         with pytest.raises(RegistryGraphMismatchError) as exc:
             assert_registry_covers_graph(sql, graph)
         assert "ghost-pack" in str(exc.value)
-        assert "migrate_pack_ownership" in str(exc.value)
+        assert "opencrab packs register PACK_ID --apply" in str(exc.value)
 
     def test_passes_when_the_registry_covers_every_graph_pack_id(self, sql, graph, seeded):
         assert_registry_covers_graph(sql, graph) is None
@@ -1233,8 +1233,8 @@ class TestStartupCheck:
         """The brick regression.
 
         Rows with no pack_id at all are invisible, but refusing on them
-        cannot be repaired on pg (the migration's graph backfill
-        is local-only) and is reachable through ordinary use until #148
+        cannot be repaired on pg (``packs backfill-pack-id``
+        is SQLite-only) and is reachable through ordinary use until #148
         stamps every writer. Two earlier revisions of this check refused
         here and would have bricked those deployments on first boot.
         """
@@ -1265,8 +1265,7 @@ class TestStartupCheck:
     def test_edge_only_pack_ids_are_enumerated(self, sql, graph, seeded):
         """An edge can carry a pack_id that appears on no node.
 
-        The migration's registry enumeration unions node and edge pack_ids,
-        so a guard that scans only nodes lets that pack go unregistered --
+        A guard that scans only nodes lets that pack go unregistered --
         after which scoped traversal and export drop the edge, because the
         caller's registry-derived scope cannot contain its pack.
         """
