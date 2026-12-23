@@ -141,11 +141,6 @@ def _resolve(built, question: str):
         _close_all(stores)
 
 
-def _squash(text: str) -> str:
-    """공백을 모두 지운 문자열. 출력이 줄을 접어도 경로 단언이 흔들리지 않는다."""
-    return "".join(text.split())
-
-
 # ---------------------------------------------------------------------------
 # 정상
 # ---------------------------------------------------------------------------
@@ -253,9 +248,7 @@ def test_t13_e1_packs_absent_is_enrichment_loss_only(tmp_path, monkeypatch):
     _wide_console(monkeypatch)
     listed = _invoke("packs", "list")
     assert listed.exit_code == 0, listed.output
-    squashed = _squash(listed.output)
-    assert "Nopacksunder" in squashed
-    assert _squash(f"{built.root}/packs/") in squashed
+    assert f"{built.pack_id}: is_owner=true" in listed.output  # 등록부의 팩은 매니페스트가 없어도 나온다(#1057)
     plain = _content_pack_list(built)
     assert [pack["pack_id"] for pack in plain["packs"]] == [built.pack_id], plain
     enriched = _content_pack_list(built, query=_TOKEN)

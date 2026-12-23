@@ -21,7 +21,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -66,6 +66,53 @@ def _console_error_text(exc: BaseException, style: str = "") -> Text:
     from opencrab.observability.db_errors import log_safe_text
 
     return Text(log_safe_text(exc), style=style)
+
+
+def _say(*parts: str | Text | tuple[str, str], to: Console | None = None) -> None:
+    """Print one line. A string is literal text, also with brackets or ``:name:`` codes (#911).
+
+    A ``(text, style)`` pair gives a style to literal text. Use this function for
+    a line that has a value: a file name, an id, a title, a path or stored text.
+    ``console.print`` reads markup in a value and removes it or raises an error.
+    """
+    (to or console).print(Text.assemble(*parts), soft_wrap=True)
+
+
+class _PathArg(click.Path):
+    """A path argument that expands a leading ``~``, which a shell does not always do (#349)."""
+
+    def convert(self, value: Any, param: click.Parameter | None, ctx: click.Context | None) -> Any:
+        from opencrab.config import expand_user_path
+
+        return super().convert(expand_user_path(value), param, ctx)
+
+
+def _close_with_command(*stores: Any, opened: SimpleNamespace | None = None) -> Callable[[], None]:
+    """Close these stores when the running command ends, also after an error (#985).
+
+    A failed close is logged. It does not change the output or the exit code.
+    Without a click context the caller owns the stores. The result closes them
+    now, for a command that must close before it prints. A second call does nothing.
+
+    ``opened.hybrid`` is the ``HybridQuery`` of the command. Without the database index of
+    nodes it can have a thread that reads the stores, so that thread stops first (#534).
+    The stores stay open when it does not stop.
+    """
+    from opencrab.locking import close_quietly
+
+    left = list(stores)
+
+    def close() -> None:
+        hybrid = opened.hybrid if opened is not None else None
+        if hybrid is not None and not hybrid.stop_bm25_worker(timeout=10):
+            return
+        while left:
+            close_quietly(left.pop(), "command store")
+
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None:
+        ctx.call_on_close(close)
+    return close
 
 
 # #189: `extract`/`ingest` each process a batch of files and previously
@@ -130,11 +177,9 @@ def _discover_source_files(
 def _report_refused_sources(refused: list[Path], data_dir: str) -> None:
     """Print one line for the files `_discover_source_files` refused."""
     if refused:
-        console.print(
-            f"[yellow]Skipped {len(refused)} file(s) under the data directory "
-            f"{data_dir}: files there are store or pipeline output and are not "
-            "ingested as documents (#520).[/yellow]"
-        )
+        _say((f"Skipped {len(refused)} file(s) under the data directory "
+              f"{data_dir}: files there are store or pipeline output and are not "
+              "ingested as documents (#520).", "yellow"))
 
 
 def _make_stores(
@@ -157,6 +202,11 @@ def _make_stores(
 
     ``create_doc=False`` opens the document store of a single SQLite file
     without the creation of missing tables and indexes (``make_doc_store``).
+
+    The stores close when the command ends (``_close_with_command``). A command
+    that must close them before it prints calls ``close`` of the result. A
+    blocked output pipe then does not keep the single file in use. A command that makes a ``HybridQuery`` puts it in
+    ``hybrid`` of the result.
     """
     from opencrab.stores._source_tables import SourceTablesMissingError
     from opencrab.stores.factory import (
@@ -199,11 +249,13 @@ def _make_stores(
             # traceback. The vector-store call sits outside every command's
             # `except RuntimeError` block, so the translation belongs here --
             # one place that all vector-using commands pass through.
-            err_console.print(f"[red]{exc}[/red]")
+            _say((str(exc), "red"), to=err_console)
             raise SystemExit(1) from exc
         raise
 
-    return SimpleNamespace(graph=made[0], vector=made[1], doc=made[2], sql=made[3])
+    opened = SimpleNamespace(graph=made[0], vector=made[1], doc=made[2], sql=made[3], hybrid=None)
+    opened.close = _close_with_command(*built, opened=opened)
+    return opened
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +374,7 @@ def init(force: bool) -> None:
         cfg = _settings_after_init(dst, src, force)
         _refuse_init_settings(cfg)
     except RuntimeError as exc:
-        err_console.print(f"[red]{exc}[/red]")
+        _say((str(exc), "red"), to=err_console)
         raise SystemExit(1) from exc
 
     if dst.exists() and not force:
@@ -332,10 +384,10 @@ def init(force: bool) -> None:
     else:
         if src.exists():
             shutil.copy(src, dst)
-            console.print(f"[green]Created {dst}[/green]")
+            _say((f"Created {dst}", "green"))
         else:
             _write_default_env(dst)
-            console.print(f"[green]Created default {dst}[/green]")
+            _say((f"Created default {dst}", "green"))
 
     console.print(
         Panel(
@@ -430,7 +482,7 @@ def _bootstrap_local_user(cfg: Settings) -> None:
 
     existing = get_local_user(sql)
     if existing is not None:
-        console.print(f"[dim]Local user already bootstrapped ({existing.user_id}).[/dim]")
+        _say((f"Local user already bootstrapped ({existing.user_id}).", "dim"))
         return
 
     try:
@@ -446,10 +498,7 @@ def _bootstrap_local_user(cfg: Settings) -> None:
         raise SystemExit(1) from None
 
     if not created:
-        console.print(
-            f"[dim]Local user already bootstrapped ({user_id}) "
-            "(lost a concurrent init race).[/dim]"
-        )
+        _say((f"Local user already bootstrapped ({user_id}) (lost a concurrent init race).", "dim"))
         return
 
     console.print(
@@ -725,6 +774,7 @@ def status() -> None:
 
     billing_store = make_billing_sql_store(cfg, sql)
     if billing_store is not sql:
+        _close_with_command(billing_store)
         billing_hooks = BillingHooks(billing_store)
         if not billing_store.available:
             billing_status = "[red]UNAVAILABLE[/red]"
@@ -772,7 +822,7 @@ def _require_same_pack(started: dict[str, Any], builder: Any, principal: Any, pa
 
 
 @main.command()
-@click.argument("path", type=click.Path(exists=True))
+@click.argument("path", type=_PathArg(exists=True))
 @click.option("--recursive", "-r", is_flag=True, default=False)
 @click.option("--extension", "-e", default=".txt,.md,.py", show_default=True)
 @click.option(
@@ -808,13 +858,13 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
     try:
         principal = require_local_principal()
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        _say((str(exc), "red"))
         raise SystemExit(1) from exc
 
     cfg = get_settings()
     stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
     vector, graph, docs = stores.vector, stores.graph, stores.doc
-    hybrid = HybridQuery(vector, graph, doc_store=docs)
+    hybrid = stores.hybrid = HybridQuery(vector, graph, doc_store=docs)
 
     extensions = [e.strip() for e in extension.split(",")]
     files, refused = _discover_source_files(path, recursive, extension, cfg.local_data_dir)
@@ -822,7 +872,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
 
     if not files:
         if not refused:
-            console.print(f"[yellow]No files with extensions {extensions} found in {path}[/yellow]")
+            _say((f"No files with extensions {extensions} found in {path}", "yellow"))
         return
 
     # A refused data directory stops the run here. Later it would be one failure for each file (#947).
@@ -919,10 +969,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                     raise RuntimeError(f"source record failed: {doc_status}{cause}")
                 vector_status = receipt["stores"].get("vector")
                 if vector_status and str(vector_status).startswith("error"):
-                    console.print(
-                        f"  [yellow]vector leg failed for {source_id}: "
-                        f"{vector_status}[/yellow]"
-                    )
+                    _say((f"  vector leg failed for {source_id}: {vector_status}", "yellow"))
 
                 if docs.available:
                     # Audit row carries the same actor as the source metadata.
@@ -937,16 +984,13 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                         # must not lose an otherwise-good ingest. But it must
                         # not vanish either -- silently swallowing it lets an
                         # actor-less ingest report success.
-                        console.print(
-                            f"  [yellow]audit record failed for {source_id}:[/yellow]",
-                            _console_error_text(exc, "yellow"),
-                        )
+                        _say((f"  audit record failed for {source_id}: ", "yellow"), _console_error_text(exc, "yellow"))
 
             ok_count += 1
-            console.print(f"  [green]OK[/green] {file.name} ({len(text)} chars) pack={target_pack_id}")
+            _say("  ", ("OK", "green"), f" {file.name} ({len(text)} chars) pack={target_pack_id}")
         except Exception as exc:
             fail_count += 1
-            console.print(f"  [red]FAIL[/red] {file.name}:", _console_error_text(exc))
+            _say("  ", ("FAIL", "red"), f" {file.name}: ", _console_error_text(exc))
 
     console.print(f"\n[bold green]Ingested {ok_count}/{len(files)} files.[/bold green]")
     _report_embedding_usage(usage_before, PROCESS_USAGE.snapshot())
@@ -961,7 +1005,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
 
 
 @main.command()
-@click.argument("path", type=click.Path(exists=True))
+@click.argument("path", type=_PathArg(exists=True))
 @click.option("--recursive", "-r", is_flag=True, default=False)
 @click.option("--extension", "-e", default=".md,.txt,.py", show_default=True)
 @click.option("--model", default="claude-haiku-4-5-20251001", show_default=True, help="Claude model for extraction.")
@@ -1012,7 +1056,7 @@ def extract(
         try:
             principal = require_local_principal()
         except RuntimeError as exc:
-            console.print(f"[red]{exc}[/red]")
+            _say((str(exc), "red"))
             raise SystemExit(1) from exc
 
     cfg = get_settings()
@@ -1028,7 +1072,7 @@ def extract(
 
     if not files:
         if not refused:
-            console.print(f"[yellow]No files with extensions {extensions} found.[/yellow]")
+            _say((f"No files with extensions {extensions} found.", "yellow"))
         return
 
     if not dry_run:
@@ -1044,7 +1088,7 @@ def extract(
     started: dict[str, Any] = {}
 
     for file in files:
-        console.print(f"\n[bold]{file.name}[/bold]")
+        _say("\n", (file.name, "bold"))
         try:
             if not dry_run:
                 # The extraction takes long, so the first read of the incarnation comes before it.
@@ -1074,10 +1118,10 @@ def extract(
                                 stores = {}
                             if not store_write_succeeded_for(stores, "node"):
                                 detail = "; ".join(store_write_failures(stores)) or "no store confirmed the write"
-                                console.print(f"    [red]node {node.node_id} not stored: {detail}[/red]")
+                                _say((f"    node {node.node_id} not stored: {detail}", "red"))
                                 total_node_write_failures += 1
                         except Exception as exc:
-                            console.print(f"    [red]node {node.node_id}:[/red]", _console_error_text(exc, "red"))
+                            _say((f"    node {node.node_id}: ", "red"), _console_error_text(exc, "red"))
                             total_node_write_failures += 1
 
                     for edge in result.edges:
@@ -1096,13 +1140,11 @@ def extract(
                                 stores = {}
                             if not store_write_succeeded_for(stores, "edge"):
                                 detail = "; ".join(store_write_failures(stores)) or "no store confirmed the write"
-                                console.print(f"    [red]edge {edge.from_id}→{edge.to_id} not stored: {detail}[/red]")
+                                _say((f"    edge {edge.from_id}→{edge.to_id} not stored: {detail}", "red"))
                                 total_edge_write_failures += 1
                         except Exception as exc:
-                            console.print(
-                                f"    [yellow]edge {edge.from_id}→{edge.to_id}:[/yellow]",
-                                _console_error_text(exc, "yellow"),
-                            )
+                            _say((f"    edge {edge.from_id}→{edge.to_id}: ", "yellow"),
+                                 _console_error_text(exc, "yellow"))
                             total_edge_write_failures += 1
 
             total_nodes += len(result.nodes)
@@ -1268,7 +1310,7 @@ def query(
         if json_envelope or json_output:
             click.echo(json.dumps(exc.payload(), ensure_ascii=False))
         else:
-            console.print(f"[red]{exc.error}: {exc.detail}[/red]")
+            _say((f"{exc.error}: {exc.detail}", "red"))
         raise SystemExit(1)
 
     # Text that is not JSON goes to the common check as the raw string. So the pair check
@@ -1299,13 +1341,13 @@ def query(
     try:
         principal = require_local_principal()
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        _say((str(exc), "red"))
         raise SystemExit(1) from exc
 
     cfg = get_settings()
     stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
     vector, graph, docs, sql = stores.vector, stores.graph, stores.doc, stores.sql
-    hybrid = HybridQuery(vector, graph)
+    hybrid = stores.hybrid = HybridQuery(vector, graph)
     if docs.available:
         hybrid._doc_store = docs  # noqa: SLF001 — same wiring tools.py uses
 
@@ -1427,12 +1469,10 @@ def query(
         console.print("[yellow]No results found.[/yellow]")
         return
 
-    console.print(f"\n[bold]Query:[/bold] {question}")
+    _say("\n", ("Query:", "bold"), f" {question}")
     if selected_packs:
         sp = selected_packs[0]
-        console.print(
-            f"[dim]Auto-pack selected pack={sp['pack_id']} score={sp['score']:.1f}[/dim]"
-        )
+        _say((f"Auto-pack selected pack={sp['pack_id']} score={sp['score']:.1f}", "dim"))
     console.print(f"[dim]Found {len(results)} result(s)[/dim]\n")
 
     for i, result in enumerate(results, 1):
@@ -1440,16 +1480,13 @@ def query(
         if show_pack:
             pid = (result.metadata or {}).get("pack_id") or "?"
             pack_label = f"pack={pid} "
-        console.print(
-            f"[bold cyan]{i}.[/bold cyan] "
-            f"[{result.source}] "
-            f"{pack_label}"
-            f"node={result.node_id or '?'} "
-            f"score={result.score:.3f}"
+        _say(
+            (f"{i}.", "bold cyan"),
+            f" [{result.source}] {pack_label}node={result.node_id or '?'} score={result.score:.3f}",
         )
         if result.text:
             preview = result.text[:200].replace("\n", " ")
-            console.print(f"   [dim]{preview}...[/dim]")
+            _say((f"   {preview}...", "dim"))
         console.print()
 
 
@@ -1550,8 +1587,8 @@ def manifest(space: str | None, relation: str | None, json_output: bool) -> None
 
 
 @main.command("ocr")
-@click.argument("path", type=click.Path(exists=True))
-@click.option("--output", "output", "-o", default=None, type=click.Path(), help="Optional evidence JSON output path.")
+@click.argument("path", type=_PathArg(exists=True))
+@click.option("--output", "output", "-o", default=None, type=_PathArg(), help="Optional evidence JSON output path.")
 @click.option("--backend", default="auto", show_default=True, type=click.Choice(["auto", "easyocr", "tesseract", "metadata"]))
 @click.option("--lang", default="eng+kor", show_default=True, help="OCR language list: EasyOCR accepts en/ko, Tesseract accepts eng/kor.")
 def ocr_command(path: str, output: str | None, backend: str, lang: str) -> None:
@@ -1566,8 +1603,8 @@ def ocr_command(path: str, output: str | None, backend: str, lang: str) -> None:
 
 
 @main.command("image-context")
-@click.argument("path", type=click.Path(exists=True))
-@click.option("--output", "output", "-o", default=None, type=click.Path(), help="Optional evidence JSON output path.")
+@click.argument("path", type=_PathArg(exists=True))
+@click.option("--output", "output", "-o", default=None, type=_PathArg(), help="Optional evidence JSON output path.")
 @click.option("--backend", default="auto", show_default=True, type=click.Choice(["auto", "sentence-transformers", "fingerprint"]))
 @click.option("--model-name", default="clip-ViT-B-32", show_default=True, help="sentence-transformers model name when available.")
 def image_context_command(path: str, output: str | None, backend: str, model_name: str) -> None:
@@ -1591,22 +1628,27 @@ def image_context_command(path: str, output: str | None, backend: str, model_nam
     "--output",
     "-o",
     required=True,
-    type=click.Path(),
+    type=_PathArg(),
     help="Output JSONL path, usually neo4j/opencrab_ingest.jsonl.",
 )
 @click.option("--pack-id", default=None, help="Optional pack_id/source filter.")
-@click.option("--node-limit", default=500_000, show_default=True, type=int)
-@click.option("--edge-limit", default=1_000_000, show_default=True, type=int)
+@click.option("--node-limit", default=None, type=int, help="Export at most this many nodes. Default: all nodes.")
+@click.option("--edge-limit", default=None, type=int, help="Export at most this many edges. Default: all edges.")
 def export_neo4j_pack(
     output: str,
     pack_id: str | None,
-    node_limit: int,
-    edge_limit: int,
+    node_limit: int | None,
+    edge_limit: int | None,
 ) -> None:
     """Export graph store snapshot to OpenCrab Pack v1 JSONL.
 
     Reads the SQLite or PostgreSQL graph that STORAGE_MODE selects. The
     ``neo4j`` in the command and path names is part of the Pack v1 format.
+
+    When a limit leaves rows out, the output and ``export_status.json`` have
+    ``truncated: true`` and the full counts, and the exit code stays 0. If the
+    node limit leaves nodes out, the file has no edge to a node that is not in
+    the file. ``edges_without_nodes`` counts those edges (#1008).
     """
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
@@ -1620,7 +1662,7 @@ def export_neo4j_pack(
     try:
         principal = require_local_principal()
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        _say((str(exc), "red"))
         raise SystemExit(1) from exc
 
     cfg = get_settings()
@@ -1652,8 +1694,8 @@ def export_neo4j_pack(
 
 
 @main.command("assemble-pack-v1")
-@click.argument("source_dir", type=click.Path(exists=True, file_okay=False, dir_okay=True))
-@click.option("--output", "output", "-o", required=True, type=click.Path(), help="Output ZIP path.")
+@click.argument("source_dir", type=_PathArg(exists=True, file_okay=False, dir_okay=True))
+@click.option("--output", "output", "-o", required=True, type=_PathArg(), help="Output ZIP path.")
 @click.option("--pack-id", required=True, help="OpenCrab Pack id.")
 @click.option("--title", default=None, help="Human-readable pack title.")
 def assemble_pack_v1_command(source_dir: str, output: str, pack_id: str, title: str | None) -> None:
@@ -1678,16 +1720,16 @@ def packs() -> None:
 @click.option("--from", "source", default=None, help="원 팩 id를 지정한다.")
 @click.option("--to", "target", default=None, help="목적 팩 id를 지정한다.")
 @click.option("--node-id", "node_ids", multiple=True, help="이동할 노드 id를 지정한다.")
-@click.option("--node-ids-file", type=click.Path(exists=True, dir_okay=False), default=None)
+@click.option("--node-ids-file", type=_PathArg(exists=True, dir_okay=False), default=None)
 @click.option("--node-type", default=None)
 @click.option("--space", default=None)
 @click.option("--where", "conditions", multiple=True, help="최상위 속성 조건 KEY=VALUE를 지정한다.")
 @click.option("--with-neighbors", is_flag=True)
 @click.option("--batch-rows", type=click.IntRange(min=1), default=500, show_default=True)
 @click.option("--apply", "apply_changes", is_flag=True)
-@click.option("--manifest", type=click.Path(dir_okay=False), default=None)
+@click.option("--manifest", type=_PathArg(dir_okay=False), default=None)
 @click.option("--manifest-sha256", default=None, help="적용 결과의 외부 원장 SHA256을 지정한다.")
-@click.option("--backup-to", type=click.Path(), default=None)
+@click.option("--backup-to", type=_PathArg(), default=None)
 @click.option("--resume", is_flag=True)
 @click.option("--reverse", is_flag=True)
 def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, conditions,
@@ -1728,7 +1770,6 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
         if not key or not separator:
             raise click.UsageError("--where는 KEY=VALUE 형식이다.")
         where.append((key, value))
-    stores = None
     try:
         if replay and hashlib.sha256(Path(manifest).read_bytes()).hexdigest() != manifest_sha256:
             raise ValueError("manifest_digest_mismatch")
@@ -1768,22 +1809,21 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
             failure.update(manifest=exc.manifest_path, manifest_sha256=exc.manifest_sha256)
         console.print_json(json.dumps(failure, ensure_ascii=False))
         raise SystemExit(1) from exc
-    finally:
-        if stores:
-            for store in (stores.sql, stores.doc, stores.vector, stores.graph):
-                store.close()
 
 
 @packs.command("list")
 def packs_list() -> None:
-    """List packs found under <local_data_dir>/packs/.
+    """List the packs that you can read.
+
+    The pack registry gives the packs. The version, the counts and the path come
+    from the manifest under <local_data_dir>/packs/ and stay empty without one (#1057).
 
     A line per pack follows the table: is_owner, created_at, ingested_at and
     updated_at from the pack registry (#504). The times are UTC. null is not known.
     """
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
-    from opencrab.ontology.pack_registry import load_pack_registry
+    from opencrab.ontology.pack_registry import load_candidates
     from opencrab.pack.ownership import list_packs_for, origin_fields
     from opencrab.pack.read_scope import assert_registry_covers_graph
 
@@ -1797,7 +1837,7 @@ def packs_list() -> None:
     try:
         principal = require_local_principal()
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        _say((str(exc), "red"))
         raise SystemExit(1) from exc
 
     cfg = get_settings()
@@ -1815,11 +1855,11 @@ def packs_list() -> None:
     except RuntimeError as exc:
         console.print(_console_error_text(exc, "red"), soft_wrap=True)
         raise SystemExit(1) from exc
-    rows = {row["pack_id"]: origin_fields(row, principal.user_id) for row in list_packs_for(sql, principal)}
-    registry = [p for p in load_pack_registry(cfg.local_data_dir) if p.pack_id in rows]
-    if not registry:
-        console.print(f"[yellow]No packs under {cfg.local_data_dir}/packs/[/yellow]")
+    rows = {row["pack_id"]: row for row in list_packs_for(sql, principal)}
+    if not rows:
+        _say((f"No readable packs in the pack registry of {cfg.local_data_dir}", "yellow"))
         return
+    registry = load_candidates([rows[pack_id] for pack_id in sorted(rows)], cfg.local_data_dir, graph)
 
     table = Table(title="OpenCrab Packs", show_header=True, header_style="bold cyan")
     table.add_column("pack_id", style="bold")
@@ -1830,21 +1870,16 @@ def packs_list() -> None:
     table.add_column("path")
 
     for pack in registry:
-        nodes = pack.counts.get("nodes", "?")
-        edges = pack.counts.get("edges", "?")
-        table.add_row(
-            pack.pack_id,
-            (pack.title or "")[:60],
-            pack.version,
-            str(nodes),
-            str(edges),
-            str(pack.path),
-        )
+        missing = "?" if pack.has_manifest else ""
+        cells = (pack.pack_id, (pack.title or pack.pack_id)[:60], pack.version, pack.counts.get("nodes", missing),
+                 pack.counts.get("edges", missing), pack.path if pack.has_manifest else "")
+        table.add_row(*(Text(str(cell)) for cell in cells))
     console.print(table)
     # The table has no room for three timestamps on a narrow terminal.
     for pack in registry:
         fields = " ".join(
-            f"{name}={json.dumps(value).strip(chr(34))}" for name, value in rows[pack.pack_id].items()
+            f"{name}={json.dumps(value).strip(chr(34))}"
+            for name, value in origin_fields(rows[pack.pack_id], principal.user_id).items()
         )
         console.print(f"{pack.pack_id}: {fields}", markup=False, highlight=False, soft_wrap=True)
 
@@ -1852,16 +1887,20 @@ def packs_list() -> None:
 @packs.command("show")
 @click.argument("pack_id")
 def packs_show(pack_id: str) -> None:
-    """Show full manifest summary for one pack."""
+    """Show the registry texts and the manifest summary of one pack that you can read.
+
+    A value that only the manifest has is null for a pack without one (#1057).
+    """
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
-    from opencrab.ontology.pack_registry import get_pack
-    from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
+    from opencrab.ontology.pack_registry import load_candidates
+    from opencrab.pack.ownership import list_packs_for
+    from opencrab.pack.read_scope import assert_registry_covers_graph
 
     try:
         principal = require_local_principal()
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        _say((str(exc), "red"))
         raise SystemExit(1) from exc
 
     cfg = get_settings()
@@ -1875,30 +1914,29 @@ def packs_show(pack_id: str) -> None:
     except RuntimeError as exc:
         console.print(_console_error_text(exc, "red"), soft_wrap=True)
         raise SystemExit(1) from exc
-    scope = read_scope(sql, principal)
-
-    pack = get_pack(cfg.local_data_dir, pack_id)
     # #147: a pack outside the caller's scope must produce the SAME "not
     # found" message and exit code as a pack_id that does not exist at all
-    # (#143 invariant 7) -- so the scope check happens in this one `is None`
-    # branch, not a separate "forbidden" branch that would let the two cases
-    # be told apart from the outside.
-    if pack is None or pack_id not in scope:
-        console.print(f"[red]Pack '{pack_id}' not found under {cfg.local_data_dir}/packs/[/red]")
+    # (#143 invariant 7) -- so only the readable rows are searched, and there
+    # is no separate "forbidden" branch that would let the two cases be told
+    # apart from the outside.
+    row = next((row for row in list_packs_for(sql, principal) if row["pack_id"] == pack_id), None)
+    if row is None:
+        _say((f"Pack '{pack_id}' not found in the packs that you can read.", "red"))
         raise SystemExit(1)
+    [pack] = load_candidates([row], cfg.local_data_dir, graph)
 
     info = {
         "pack_id": pack.pack_id,
-        "title": pack.title,
-        "version": pack.version,
+        "title": pack.title or pack.pack_id,
+        "version": pack.version if pack.has_manifest else None,
         "description": pack.description,
         "source": {
             "label": pack.source_label,
             "url": pack.source_url,
         },
-        "counts": pack.counts,
-        "path": str(pack.path),
-        "manifest_path": str(pack.manifest_path),
+        "counts": pack.counts if pack.has_manifest else None,
+        "path": str(pack.path) if pack.has_manifest else None,
+        "manifest_path": str(pack.manifest_path) if pack.has_manifest else None,
     }
     console.print_json(json.dumps(info, ensure_ascii=False, default=str))
 
@@ -1920,7 +1958,7 @@ def _pack_file(cfg: Any, legacy_name: str, purpose: str | None) -> Iterator[tupl
     if not cfg.single_sqlite_file:
         reject_single_root(cfg.local_data_dir)
         if not path.exists():
-            console.print(f"[red]{legacy_name} not found: {path}[/red]")
+            _say((f"{legacy_name} not found: {path}", "red"))
             raise SystemExit(1)
     with contextlib.ExitStack() as stack:
         try:
@@ -1991,7 +2029,7 @@ def packs_backfill_pack_id(
     cfg = get_settings()
     effective_dry_run, warning = resolve_backfill_dry_run(apply_changes, dry_run)
     if warning:
-        console.print(f"[yellow]{warning}[/yellow]")
+        _say((str(warning), "yellow"))
 
     # #630: hold write.lock from the plan to the close of the store.
     # Another writer then cannot change the graph between the plan and
@@ -2026,9 +2064,9 @@ def packs_backfill_pack_id(
                     " If you have the input of every pack, load all packs into a new empty store."
                     " If you do not, no command repairs these rows now, and the store stays as it is.")
         if not effective_dry_run:
-            err_console.print(f"[red]Nothing was written: {why}[/red]")
+            _say((f"Nothing was written: {why}", "red"), to=err_console)
             raise SystemExit(1)
-        console.print(f"[yellow]Dry-run only. --apply refuses this plan: {why}[/yellow]")
+        _say((f"Dry-run only. --apply refuses this plan: {why}", "yellow"))
     elif effective_dry_run:
         console.print(
             "[dim]Dry-run only. Re-run with --apply to persist these changes.[/dim]"
@@ -2326,16 +2364,14 @@ def _refuse_on_single_index(command: str) -> None:
 
 def _node_index_doc_store():
     from opencrab.config import get_settings
-    from opencrab.locking import close_quietly
     from opencrab.stores.factory import make_doc_store
 
     if _single_index_mode():
         # 보통의 열기는 빠진 색인 객체를 만든다. 진단 명령은 DB를 바꾸지 않는다.
         docs = make_doc_store(get_settings(), create=False)
+        _close_with_command(docs)
     else:
         docs = _make_stores(get_settings(), doc=True).doc
-    # 명령이 어떻게 끝나든 닫는다(#978). 닫기의 실패는 이미 낸 결과와 종료 코드를 바꾸지 않는다.
-    click.get_current_context().call_on_close(lambda: close_quietly(docs, "node index document store"))
     if not getattr(docs, "available", False):
         console.print("[red]Doc store unavailable.[/red]")
         raise SystemExit(1)
@@ -2586,7 +2622,7 @@ def packs_document_indexes(names: tuple[str, ...], drop: bool, apply_changes: bo
 @click.option("--limit", type=click.IntRange(min=0), default=20, show_default=True,
               help="검사마다 싣는 예시 id의 수. 건수는 언제나 전량이다.")
 @click.option("--json-values", is_flag=True, help="저장된 JSON이 표준 JSON인지도 본다. 속성 본문을 모두 읽는다.")
-@click.option("--file", "file_path", type=click.Path(dir_okay=False), default=None,
+@click.option("--file", "file_path", type=_PathArg(dir_okay=False), default=None,
               help="백업 세트의 single.db를 불변 읽기로 진단한다.")
 def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool, file_path: str | None) -> None:
     """팩의 그래프, 노드 문서, 원문, 등록부, 벡터가 서로 맞는지 읽기 전용으로 진단한다(#237).
@@ -2617,7 +2653,7 @@ def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool,
               help="공유 id의 그래프 소유 팩을 맞는 소유로 확인한다. 반복할 수 있다.")
 @click.option("--apply", "apply_changes", is_flag=True, help="계획을 적용한다. 없으면 계획만 낸다.")
 @click.option("--plan-sha256", default=None, help="승인한 계획의 plan_sha256이다.")
-@click.option("--backup-to", type=click.Path(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
+@click.option("--backup-to", type=_PathArg(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
 def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...], apply_changes: bool,
                       plan_sha256: str | None, backup_to: str | None) -> None:
     """어긋난 노드 행을 고친다(#951, #305). 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다.
@@ -2652,8 +2688,7 @@ def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...],
         raise SystemExit(1) from exc
     finally:
         if stores is not None:
-            for store in (stores.vector, stores.doc, stores.graph, stores.sql):
-                store.close()
+            stores.close()
     click.echo(json.dumps(result, ensure_ascii=False, indent=2))
     if result.get("ok") is False:
         raise SystemExit(1)
@@ -2699,8 +2734,7 @@ def packs_register(pack_id: str, apply_changes: bool) -> None:
         failure = {"error": "store_unavailable", "detail": type(exc).__name__}
     finally:
         if stores is not None:
-            for store in (stores.vector, stores.doc, stores.graph, stores.sql):
-                store.close()
+            stores.close()
     click.echo(json.dumps(failure or result, ensure_ascii=False, indent=2))
     if failure:
         raise SystemExit(1)
@@ -2714,7 +2748,7 @@ def packs_register(pack_id: str, apply_changes: bool) -> None:
               help="pack_id 없이 source만 이 팩인 원문도 이 팩의 것으로 확인한다.")
 @click.option("--apply", "apply_changes", is_flag=True, help="계획을 적용한다. 없으면 계획만 낸다.")
 @click.option("--plan-sha256", default=None, help="승인한 계획의 plan_sha256이다.")
-@click.option("--backup-to", type=click.Path(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
+@click.option("--backup-to", type=_PathArg(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
 def packs_delete(pack_id: str, unregistered: bool, as_user: str | None, accept_untagged: bool, apply_changes: bool,
                  plan_sha256: str | None, backup_to: str | None) -> None:
     """팩 하나를 모든 저장소와 등록부에서 지운다(#178). 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다.
@@ -2751,8 +2785,7 @@ def packs_delete(pack_id: str, unregistered: bool, as_user: str | None, accept_u
         raise SystemExit(1) from exc
     finally:
         if stores is not None:
-            for store in (stores.vector, stores.doc, stores.graph, stores.sql):
-                store.close()
+            stores.close()
     click.echo(json.dumps(result, ensure_ascii=False, indent=2))
 
 
@@ -2810,7 +2843,7 @@ def versions_rotate_epoch(apply_changes: bool) -> None:
 
 @versions.command("verify")
 @click.option("--pack", "pack_id", default=None, help="판본 행과 구성 행을 이 팩으로 한정한다.")
-@click.option("--file", "file_path", type=click.Path(dir_okay=False), default=None,
+@click.option("--file", "file_path", type=_PathArg(dir_okay=False), default=None,
               help="백업 세트의 single.db를 불변 읽기로 검증한다.")
 @click.option("--as", "as_user", default=None, help="이 사용자의 읽기 범위로 결과 대조 digest를 낸다.")
 @click.option("--export-snapshot", is_flag=True,
@@ -2888,7 +2921,7 @@ def _migration_failure(exc: Exception) -> None:
 
 @versions.command("plan")
 @click.option("--pack", "pack_id", required=True)
-@click.option("--input", "folder", required=True, type=click.Path(file_okay=False))
+@click.option("--input", "folder", required=True, type=_PathArg(file_okay=False))
 def versions_plan(pack_id: str, folder: str) -> None:
     """단일 SQLite의 판본 이관 계획을 읽기 전용으로 계산한다."""
     from opencrab.config import get_settings
@@ -2904,8 +2937,8 @@ def versions_plan(pack_id: str, folder: str) -> None:
 
 @versions.command("migrate")
 @click.option("--pack", "pack_id", required=True)
-@click.option("--input", "folder", required=True, type=click.Path(file_okay=False))
-@click.option("--plan", "plan_path", required=True, type=click.Path(dir_okay=False))
+@click.option("--input", "folder", required=True, type=_PathArg(file_okay=False))
+@click.option("--plan", "plan_path", required=True, type=_PathArg(dir_okay=False))
 @click.option("--apply", "apply_changes", is_flag=True, required=True, help="승인한 계획을 정비 구간에서 적용한다.")
 @click.option("--restart", is_flag=True, help="같은 승인 계획으로 중단된 실행을 재개한다.")
 def versions_migrate(pack_id: str, folder: str, plan_path: str, apply_changes: bool, restart: bool) -> None:
@@ -2941,7 +2974,7 @@ def versions_migrate(pack_id: str, folder: str, plan_path: str, apply_changes: b
 
 
 @versions.command("record")
-@click.option("--input", "input_path", required=True, help="판본 묶음 JSON 파일. -는 표준 입력이다.")
+@click.option("--input", "input_path", required=True, type=_PathArg(allow_dash=True, readable=False), help="판본 묶음 JSON 파일. -는 표준 입력이다.")
 @click.option("--dry-run", is_flag=True, help="쓰지 않고 항목마다 저장 상태와 예상 결과를 낸다.")
 def versions_record(input_path: str, dry_run: bool) -> None:
     """판본 묶음 하나를 쓴다(#808 U2, #848). 묶음 형식은 docs/issue-808-write-contract.md 7절이다.
@@ -2980,7 +3013,7 @@ def versions_record(input_path: str, dry_run: bool) -> None:
 
 @versions.command("load")
 @click.option("--pack", "pack_id", required=True, help="판본을 적재할 팩.")
-@click.option("--input", "input_path", required=True, help="팩 빌드의 versions.jsonl(샤드 포함).")
+@click.option("--input", "input_path", required=True, type=_PathArg(readable=False), help="팩 빌드의 versions.jsonl(샤드 포함).")
 @click.option("--fill-expected", is_flag=True,
               help="쓰기 전에 dry_run으로 빠진 expected를 채운다. 원자료를 권위로 삼는 전량 재적재용이다.")
 @click.option("--dry-run", is_flag=True, help="쓰지 않고 줄마다 저장 상태와 예상 결과를 낸다.")
@@ -3078,7 +3111,7 @@ def user_list() -> None:
     table.add_column("created_at")
     for u in users:
         table.add_row(
-            u["user_id"], u["display_name"], str(u["is_local"]), str(u["disabled"]), str(u["created_at"])
+            *(Text(str(u[name])) for name in ("user_id", "display_name", "is_local", "disabled", "created_at"))
         )
     console.print(table)
 
@@ -3096,9 +3129,9 @@ def user_disable(user_id: str) -> None:
         console.print("[red]Could not disable user:[/red]", _console_error_text(exc, "red"))
         raise SystemExit(1) from exc
     if not disabled:
-        console.print(f"[red]No such user: {user_id}[/red]")
+        _say((f"No such user: {user_id}", "red"))
         raise SystemExit(1)
-    console.print(f"[green]Disabled {user_id}[/green]")
+    _say((f"Disabled {user_id}", "green"))
 
 
 @user.command("enable")
@@ -3110,9 +3143,9 @@ def user_enable(user_id: str) -> None:
 
     sql = _require_sql()
     if not enable_user(sql, user_id):
-        console.print(f"[red]No such user: {user_id}[/red]")
+        _say((f"No such user: {user_id}", "red"))
         raise SystemExit(1)
-    console.print(f"[green]Enabled {user_id}[/green]")
+    _say((f"Enabled {user_id}", "green"))
 
 
 # ---------------------------------------------------------------------------
@@ -3136,7 +3169,7 @@ def token_issue(user_id: str, name: str | None) -> None:
     try:
         token_id, secret = issue_token(sql, user_id, name=name)
     except ValueError as exc:
-        console.print(f"[red]Could not issue token: {exc}[/red]")
+        _say((f"Could not issue token: {exc}", "red"))
         raise SystemExit(1) from exc
     console.print(
         Panel(
@@ -3157,7 +3190,7 @@ def token_list(user_id: str) -> None:
 
     sql = _require_sql()
     tokens = list_tokens(sql, user_id)
-    table = Table(title=f"Tokens for {user_id}", show_header=True, header_style="bold cyan")
+    table = Table(title=Text(f"Tokens for {user_id}"), show_header=True, header_style="bold cyan")
     table.add_column("token_id", style="bold")
     table.add_column("name")
     table.add_column("created_at")
@@ -3165,7 +3198,8 @@ def token_list(user_id: str) -> None:
     table.add_column("revoked_at")
     for t in tokens:
         table.add_row(
-            t["token_id"], t["name"] or "", str(t["created_at"]), str(t["last_used_at"]), str(t["revoked_at"])
+            *(Text(str(value)) for value in
+              (t["token_id"], t["name"] or "", t["created_at"], t["last_used_at"], t["revoked_at"]))
         )
     console.print(table)
 
@@ -3176,9 +3210,10 @@ def token_revoke(token_id: str) -> None:
     """Revoke a token."""
     from opencrab.auth import revoke_token
 
-    sql = _require_sql()
-    revoke_token(sql, token_id)
-    console.print(f"[green]Revoked {token_id}[/green]")
+    if not revoke_token(_require_sql(), token_id):
+        _say((f"No such token: {token_id}", "red"))
+        raise SystemExit(1)
+    _say((f"Revoked {token_id}", "green"))
 
 
 # ---------------------------------------------------------------------------

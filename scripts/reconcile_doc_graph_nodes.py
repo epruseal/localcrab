@@ -91,6 +91,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -108,7 +109,7 @@ from opencrab.common.graph_identity import (
     prepare_node,
     thaw_json,
 )
-from opencrab.config import canonical_storage_mode
+from opencrab.config import canonical_storage_mode, expand_user_path
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -618,14 +619,14 @@ def format_report(report: DiagnosisReport, heal_results: list[HealResult] | None
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--local-data-dir", default=None, metavar="D", help="sqlite 모드 데이터 디렉터리")
+    p.add_argument("--local-data-dir", type=expand_user_path, default=None, metavar="D", help="sqlite 모드 데이터 디렉터리")
     p.add_argument("--pg-url", default=None, metavar="URL", help="pg 모드 접속 문자열")
     p.add_argument("--storage-mode", type=canonical_storage_mode, choices=["sqlite", "pg"], default=None, help="기본값: --pg-url 유무로 판단")
     p.add_argument("--apply", action="store_true", help="진단만 하지 않고 실제로 치유한다")
     p.add_argument("--promote-doc-only", action="store_true", help="문서 전용 노드를 그래프로 승격한다")
-    p.add_argument("--backup-to", default=None, metavar="DEST", help="--apply 전 backup_data_dir() 백업 대상 경로")
+    p.add_argument("--backup-to", type=expand_user_path, default=None, metavar="DEST", help="--apply 전 backup_data_dir() 백업 대상 경로")
     p.add_argument("--skip-backup", action="store_true", help="백업을 명시적으로 생략한다")
-    p.add_argument("--record-to", default=None, metavar="PATH", help="실행 기록 파일 경로(기본: 타임스탬프 기반 파일명)")
+    p.add_argument("--record-to", type=expand_user_path, default=None, metavar="PATH", help="실행 기록 파일 경로(기본: 타임스탬프 기반 파일명)")
     return p.parse_args(argv)
 
 
@@ -651,7 +652,13 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
 
     graph_store, doc_store, storage_mode, local_data_dir = _build_stores(args)
+    # #985: 거부와 실패로 끝나도 두 저장소를 닫는다.
+    with contextlib.closing(graph_store), contextlib.closing(doc_store):
+        return _reconcile(args, graph_store, doc_store, storage_mode, local_data_dir)
 
+
+def _reconcile(args: argparse.Namespace, graph_store: Any, doc_store: Any, storage_mode: str,
+               local_data_dir: str) -> int:
     if storage_mode == "pg" and args.backup_to and not args.skip_backup:
         print(
             "STORAGE_MODE=pg 에서는 backup_data_dir() 이 실제 데이터를 보호하지 "

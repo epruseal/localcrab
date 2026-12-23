@@ -81,8 +81,11 @@ def call(env, tool: str, **args: Any) -> Any:
     context = {"graph": env.graph, "docs": env.docs, "vector": env.vec, "sql": env.sql, "hybrid": hybrid,
                "billing": billing, "impact": MagicMock(), "builder": builder(env)}
     env.monkeypatch.setattr(tools, "_get_context", lambda: context)
-    with principal_scope(env.principal):
-        return tools.dispatch_tool(tool, args)
+    try:
+        with principal_scope(env.principal):
+            return tools.dispatch_tool(tool, args)
+    finally:
+        hybrid.stop_bm25_worker(timeout=10)
 
 
 def builder(env) -> OntologyBuilder:
@@ -314,6 +317,7 @@ def test_the_rest_api_names_the_command(env):
     answers = [client.post(f"/api/packs/{PACK}/visibility", json={"visibility": "public-read"}),
                client.post("/api/nodes", json={**NODE, "node_id": "e-3", "pack_id": PACK}),
                client.post("/api/ingest", json={"text": "more", "source_id": "s-3"})]
+    assert ctx.hybrid.stop_bm25_worker(timeout=10)
     for answer in answers:
         assert answer.status_code == 503 and HINT in answer.text, answer.text
         assert str(env.a) not in answer.text and str(env.b) not in answer.text
@@ -329,6 +333,8 @@ def store_command(env, stores: Any, *args: str) -> tuple[int, str]:
     env.monkeypatch.setattr(module, "_make_stores", lambda *_a, **_k: stores)
     env.monkeypatch.setattr("opencrab.auth.require_local_principal", lambda: env.principal)
     result = CliRunner().invoke(module.main, list(args))
+    if hasattr(stores, "hybrid"):
+        assert stores.hybrid.stop_bm25_worker(timeout=10)
     return result.exit_code, " ".join(result.output.split())
 
 

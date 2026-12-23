@@ -7,6 +7,7 @@ readers of the ZIP depend on. No Neo4j server or driver takes part.
 
 from __future__ import annotations
 
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -89,8 +90,8 @@ def export_neo4j_opencrab_ingest(
     output_path: str | Path,
     *,
     pack_id: str | None = None,
-    node_limit: int = 500_000,
-    edge_limit: int = 1_000_000,
+    node_limit: int | None = None,
+    edge_limit: int | None = None,
     scope: frozenset[str],
 ) -> dict[str, Any]:
     """Export the stored graph into OpenCrab Pack v1 ingest JSONL.
@@ -111,6 +112,11 @@ def export_neo4j_opencrab_ingest(
     an edge by either endpoint's ``pack_id``/``source`` OR its own ``pack_id``.
     A caller can write ``source`` and ``source_id``, so the plain pair cannot
     decide what a caller is allowed to export (#147).
+
+    Without a limit the export has every row (#1008). When a limit leaves rows
+    out, the status also has ``truncated``, ``total_nodes``, ``total_edges``
+    and ``edges_without_nodes``. The last value counts the edges that the file
+    does not have because an endpoint is not in the file.
     """
     if not getattr(graph, "available", False):
         raise RuntimeError("Graph store is not available.")
@@ -129,8 +135,20 @@ def export_neo4j_opencrab_ingest(
     # as export_nodes()/export_edges(), so the JSONL this produces stays
     # byte-identical in shape to the pre-#147 export -- only which rows are
     # eligible changes.
-    node_rows = graph.export_nodes_scoped(effective_pack_ids, node_limit)
-    edge_rows = graph.export_edges_scoped(effective_pack_ids, edge_limit)
+    node_rows = graph.export_nodes_scoped(effective_pack_ids, sys.maxsize if node_limit is None else node_limit)
+    edge_rows = graph.export_edges_scoped(effective_pack_ids, sys.maxsize if edge_limit is None else edge_limit)
+
+    truncated: dict[str, Any] = {}
+    node_ids: set[str] | None = None
+    if any(limit is not None and len(rows) >= limit
+           for limit, rows in ((node_limit, node_rows), (edge_limit, edge_rows))):
+        total_nodes = graph.count_exported_nodes_scoped(effective_pack_ids)
+        total_edges = graph.count_exported_edges_scoped(effective_pack_ids)
+        if len(node_rows) < total_nodes:
+            node_ids = {_node_id(_clean_props(row.get("props"))) for row in node_rows}
+        if len(node_rows) < total_nodes or len(edge_rows) < total_edges:
+            truncated = {"truncated": True, "total_nodes": total_nodes, "total_edges": total_edges,
+                         "edges_without_nodes": 0}
 
     node_count = 0
     edge_count = 0
@@ -139,7 +157,11 @@ def export_neo4j_opencrab_ingest(
             handle.write(_stable_json(_normalise_node(row)) + "\n")
             node_count += 1
         for row in edge_rows:
-            handle.write(_stable_json(_normalise_edge(row)) + "\n")
+            edge = _normalise_edge(row)
+            if node_ids is not None and not {edge["payload"]["from_id"], edge["payload"]["to_id"]} <= node_ids:
+                truncated["edges_without_nodes"] += 1
+                continue
+            handle.write(_stable_json(edge) + "\n")
             edge_count += 1
 
     status = {
@@ -149,6 +171,7 @@ def export_neo4j_opencrab_ingest(
         "nodes": node_count,
         "edges": edge_count,
         "exported_at": datetime.now(UTC).isoformat(),
+        **truncated,
     }
     output.with_name("export_status.json").write_text(_stable_json(status) + "\n", encoding="utf-8")
     return status

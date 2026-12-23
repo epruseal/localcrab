@@ -999,7 +999,7 @@ class TestPacksListShow:
     def test_list_empty_registry_reports_none_found(self, bootstrapped, cli_env, runner):
         result = runner.invoke(main, ["packs", "list"])
         assert result.exit_code == 0
-        assert "No packs under" in result.output
+        assert "No readable packs in the pack registry" in result.output
 
     # --- Error ---
     def test_show_unknown_pack_id_exits_nonzero(self, bootstrapped, cli_env, runner):

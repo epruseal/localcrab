@@ -13,6 +13,7 @@ Run it in the resource wrapper of docs/gate-recipes.md on the operations device.
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import sys
@@ -114,7 +115,7 @@ def main() -> int:
     if len(sys.argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    path = sys.argv[1]
+    path = os.path.expanduser(sys.argv[1])
     present = tables(path)
 
     print("== server-written time columns: value formats")

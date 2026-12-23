@@ -41,6 +41,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import sqlite3
 import time
@@ -123,14 +124,14 @@ def _copy_rows(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--db-path", default=None,
+    ap.add_argument("--db-path", type=os.path.expanduser, default=None,
                     help="vectors.db path (default: <LOCAL_DATA_DIR>/<VECTOR_DB_FILE>)")
     ap.add_argument("--table", default=None,
                     help="vec0 table name (default: VECTOR_COLLECTION)")
     ap.add_argument("--dim", type=int, default=None,
                     help="vector dimension (default: EMBED_DIM)")
     ap.add_argument("--batch", type=int, default=5000)
-    ap.add_argument("--backup-to", default=None,
+    ap.add_argument("--backup-to", type=os.path.expanduser, default=None,
                     help="write an online .backup() copy here before migrating (REQUIRED)")
     ap.add_argument("--skip-backup", action="store_true",
                     help="explicitly skip the mandatory pre-migration backup")
@@ -150,16 +151,21 @@ def main() -> int:
         if args.dim is None:
             args.dim = settings.embed_dim
 
-    table = args.table
-    tmp = f"{table}__bitmig_tmp"
     print(f"# target db    : {args.db_path}")
-    print(f"# table / dim  : {table} / {args.dim}")
+    print(f"# table / dim  : {args.table} / {args.dim}")
 
     if not os.path.exists(args.db_path):
         print(f"! db not found: {args.db_path}")
         return 3
 
-    conn = _connect(args.db_path)
+    # #985: 일찍 돌아오거나 실패해도 닫는다.
+    with contextlib.closing(_connect(args.db_path)) as conn:
+        return _migrate(conn, args)
+
+
+def _migrate(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    table = args.table
+    tmp = f"{table}__bitmig_tmp"
 
     # ---- idempotency: already migrated? ----
     if _has_column(conn, table, "embedding_bit"):
@@ -237,7 +243,6 @@ def main() -> int:
         f" JOIN {table} t ON t.node_id = s.node_id"
         " WHERE vec_to_json(t.embedding_bit) != vec_to_json(vec_quantize_binary(t.embedding))"
     ).fetchone()[0]
-    conn.close()
 
     print(f"# done: {copied} rows in {time.perf_counter()-t0:.1f}s; "
           f"spot-check bit==sign(float) mismatches: {mismatch}/1000")

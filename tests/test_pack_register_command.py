@@ -41,6 +41,7 @@ class PgWorld(World):
         from opencrab.config import Settings
 
         self.layout, self.monkeypatch, self.root = "postgres", monkeypatch, tmp_path
+        self.stores = ()
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
         self.env = PgVersionEnv(prefix="t1044")
         self.env.install()
@@ -58,6 +59,8 @@ class PgWorld(World):
         return self
 
     def close(self) -> None:
+        if self.stores:
+            assert self.ctx["hybrid"].stop_bm25_worker(timeout=10)
         self.stores = ()
 
     def run(self, role: str, sql: str, params: Any = None) -> list[tuple]:

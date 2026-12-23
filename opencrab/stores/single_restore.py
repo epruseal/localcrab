@@ -402,11 +402,13 @@ class _Parser(argparse.ArgumentParser):
 
 
 def main(argv: list[str] | None = None) -> int:
+    from opencrab.config import expand_user_path
+
     parser = _Parser(
         prog="python -m opencrab.stores.single_restore",
         description="백업 세트로 단일 SQLite root의 single.db와 billing.db를 되돌린다. 기본은 dry-run이다.",
     )
-    parser.add_argument("set_dir", help="backup_single_root가 만든 세트 디렉터리")
+    parser.add_argument("set_dir", type=expand_user_path, help="backup_single_root가 만든 세트 디렉터리")
     parser.add_argument("--apply", action="store_true", help="root를 실제로 바꾼다(기본은 점검과 계획 출력만)")
     args = parser.parse_args(argv)
     try:

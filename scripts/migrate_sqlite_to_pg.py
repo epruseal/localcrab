@@ -83,6 +83,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -94,6 +95,7 @@ from typing import Any
 import _migration_tables as mt
 
 from opencrab.common.graph_identity import GraphMigrationFixtureOnlyError
+from opencrab.config import expand_user_path
 from opencrab.stores._source_integrity import (
     classify_integrity,
     complete_integrity,
@@ -257,10 +259,6 @@ def inspect_graph_source(db_path: str) -> dict[str, Any]:
 def migrate_doc(
     db_path: str, engine: Any, schema: str, batch: int, limit: int | None, dry_run: bool
 ) -> dict[str, int]:
-    from sqlalchemy import text
-
-    from opencrab.stores.pg_doc_store import PgDocStore
-
     if not os.path.exists(db_path):
         print(f"# [doc] source not found, skipping: {db_path}")
         return {}
@@ -269,7 +267,18 @@ def migrate_doc(
         from opencrab.versions.pg_schema import reject_version_tables
 
         reject_version_tables(engine, schema)
-    src = _sqlite_conn(db_path)
+    # #985: 거부나 실패로 끝나도 원본 연결을 닫는다.
+    with contextlib.closing(_sqlite_conn(db_path)) as src:
+        return _migrate_doc(src, engine, schema, batch, limit, dry_run)
+
+
+def _migrate_doc(
+    src: sqlite3.Connection, engine: Any, schema: str, batch: int, limit: int | None, dry_run: bool
+) -> dict[str, int]:
+    from sqlalchemy import text
+
+    from opencrab.stores.pg_doc_store import PgDocStore
+
     counts = {
         "doc_nodes": _count(src, "doc_nodes"),
         "doc_sources": _count(src, "doc_sources"),
@@ -279,7 +288,6 @@ def migrate_doc(
 
     if dry_run:
         print(f"# [doc] dry-run: would upsert into \"{schema}\".doc_nodes/doc_sources/audit_log")
-        src.close()
         return counts
 
     store = PgDocStore(engine, schema=schema)  # idempotent ensure-schema
@@ -379,7 +387,6 @@ def migrate_doc(
         "SELECT event_id, event_type, subject_id, details, timestamp FROM audit_log",
     )
 
-    src.close()
     store.close()
     return counts
 
@@ -493,10 +500,6 @@ def migrate_sql(
     dry_run: bool,
     allow_target_only_auth: bool = False,
 ) -> dict[str, int | None]:
-    from sqlalchemy import text
-
-    from opencrab.stores.sql_store import SQLStore
-
     if not os.path.exists(db_path):
         print(f"# [sql] source not found, skipping: {db_path}")
         return {}
@@ -505,8 +508,25 @@ def migrate_sql(
         from opencrab.versions.pg_schema import reject_version_tables
 
         reject_version_tables(engine)
-    src = _sqlite_conn(db_path)
-    source_tables = _sqlite_table_names(db_path)
+    with contextlib.closing(_sqlite_conn(db_path)) as src:
+        return _migrate_sql(src, _sqlite_table_names(db_path), engine, pg_url, batch, limit, dry_run,
+                            allow_target_only_auth)
+
+
+def _migrate_sql(
+    src: sqlite3.Connection,
+    source_tables: set[str],
+    engine: Any,
+    pg_url: str,
+    batch: int,
+    limit: int | None,
+    dry_run: bool,
+    allow_target_only_auth: bool,
+) -> dict[str, int | None]:
+    from sqlalchemy import text
+
+    from opencrab.stores.sql_store import SQLStore
+
     # None means "absent from source", not zero rows — keeps it out of the
     # int-count comparisons below (_pg_count etc.) and lets --verify report
     # [SKIP] instead of a false MISMATCH for a pre-#144 source.
@@ -535,7 +555,6 @@ def migrate_sql(
         names = ",".join(spec.name for spec in present_specs)
         print(f"# [sql] dry-run: would insert into public.{{{names}}} (SQLStore DDL)")
         print("# [sql] dry-run: target schema not validated (no target engine in dry-run)")
-        src.close()
         return counts
 
     # 검사한 대상에서만 등록부를 초기화한다. SQLStore가 URL과 엔진의 일치를 확인한다.
@@ -646,7 +665,6 @@ def migrate_sql(
     for spec in present_specs:
         _copy_natural_key(spec)
 
-    src.close()
     # Empty the connection pool of the engine that ``main`` shares between the
     # migrations. The next migration opens new connections on the same engine.
     if getattr(store, "_engine", None) is not None:
@@ -665,8 +683,6 @@ def migrate_vector(
     limit: int | None,
     dry_run: bool,
 ) -> dict[str, int]:
-    from sqlalchemy import text
-
     if not os.path.exists(db_path):
         print(f"# [vector] source not found, skipping: {db_path}")
         return {}
@@ -677,13 +693,28 @@ def migrate_vector(
         reject_version_tables(engine)
     _check_ident(src_table, "vector-src-table")
     _check_ident(dst_table, "vector-dst-table")
-    src = _vec_sqlite_conn(db_path)
+    with contextlib.closing(_vec_sqlite_conn(db_path)) as src:
+        return _migrate_vector(src, engine, src_table, dst_table, dim, ef_search, batch, limit, dry_run)
+
+
+def _migrate_vector(
+    src: sqlite3.Connection,
+    engine: Any,
+    src_table: str,
+    dst_table: str,
+    dim: int,
+    ef_search: int,
+    batch: int,
+    limit: int | None,
+    dry_run: bool,
+) -> dict[str, int]:
+    from sqlalchemy import text
+
     src_count = _count(src, src_table)
     print(f"# [vector] source '{src_table}' rows: {src_count} (dim={dim})")
 
     if dry_run:
         print(f"# [vector] dry-run: would upsert into public.{dst_table} (raw float copy, no re-embed)")
-        src.close()
         return {dst_table: src_count}
 
     # ---- base table only (no HNSW yet) — see module docstring rationale ----
@@ -761,7 +792,6 @@ def migrate_vector(
         raise RuntimeError("PgVectorStore is not available (connection failed) after bulk load.")
     store.close()
 
-    src.close()
     return {dst_table: src_count}
 
 
@@ -772,11 +802,11 @@ def migrate_vector(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--data-dir", default=None, help="dir with graph.db/doc_store.db/opencrab.db/vectors.db")
-    ap.add_argument("--graph-db", default=None, help="override graph.db path")
-    ap.add_argument("--doc-db", default=None, help="override doc_store.db path")
-    ap.add_argument("--sql-db", default=None, help="override opencrab.db path")
-    ap.add_argument("--vector-db", default=None, help="override vectors.db path")
+    ap.add_argument("--data-dir", type=expand_user_path, default=None, help="dir with graph.db/doc_store.db/opencrab.db/vectors.db")
+    ap.add_argument("--graph-db", type=expand_user_path, default=None, help="override graph.db path")
+    ap.add_argument("--doc-db", type=expand_user_path, default=None, help="override doc_store.db path")
+    ap.add_argument("--sql-db", type=expand_user_path, default=None, help="override opencrab.db path")
+    ap.add_argument("--vector-db", type=expand_user_path, default=None, help="override vectors.db path")
     ap.add_argument("--pg-url", default=None, help="target PostgreSQL DSN (default: settings.postgres_url)")
     ap.add_argument("--pg-schema", default="public", help="graph/doc target schema (default: public)")
     ap.add_argument(

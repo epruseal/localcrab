@@ -79,8 +79,11 @@ def call(env, tool: str, principal: Principal | None = None, **args: Any) -> dic
         "builder": OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec),
     }
     env.monkeypatch.setattr(tools, "_get_context", lambda: context)
-    with principal_scope(principal or env.principal):
-        return tools.dispatch_tool(tool, args)
+    try:
+        with principal_scope(principal or env.principal):
+            return tools.dispatch_tool(tool, args)
+    finally:
+        context["hybrid"].stop_bm25_worker(timeout=10)
 
 
 def ensure(env, pack_id: str, principal: Principal | None = None) -> dict[str, Any]:
