@@ -319,7 +319,7 @@ class TestRemoteCanStillCallReadTools:
             assert "ontology_get_source_range" in names
             result = dispatch_tool(
                 "ontology_get_source_range",
-                {"source_locator": "x", "offset_bytes": 0, "length_bytes": 1},
+                {"source_locator": {}, "offset_bytes": 0, "length_bytes": 1},
             )
             assert result == {"error": "invalid_source_locator"}
             with pytest.raises(UnknownToolError):

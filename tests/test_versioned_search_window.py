@@ -11,6 +11,7 @@ import sqlite3
 import pytest
 from fastapi import HTTPException
 
+from opencrab.mcp.tools import ToolArgumentError
 from opencrab.ontology.query import HybridQuery
 from opencrab.services import result_caps
 from opencrab.stores.sql_store import shared_write_unit
@@ -366,8 +367,12 @@ def test_mcp_argument_errors_skip_search_and_billing(env, monkeypatch, args, err
         return real(*a, **k)
 
     env.hybrid.query = spy
-    resp = env.query("omega", limit=5, **args)
-    assert resp["error"] == error, resp
+    if error == "invalid_known_seq":  # #1148: the schema refuses the value first.
+        with pytest.raises(ToolArgumentError, match="'known_seq' must be at least 0"):
+            env.query("omega", limit=5, **args)
+    else:
+        resp = env.query("omega", limit=5, **args)
+        assert resp["error"] == error, resp
     assert calls["n"] == 0 and env.billing.calls == []
 
 
@@ -514,12 +519,11 @@ def test_rest_and_cli_replay_errors_use_the_mcp_names(env, monkeypatch):
 
 @pytest.mark.parametrize("value", ["1.5", "x", "-1"])
 def test_cli_known_seq_that_is_not_a_count_is_invalid_known_seq(env, value):
-    """H-T14: CLI의 ``--known-seq``가 정수가 아니면 MCP와 같은 ``invalid_known_seq``다(사용법 오류가 아니다)."""
+    """H-T14: CLI의 ``--known-seq``가 0 이상의 정수가 아니면 ``invalid_known_seq``다(사용법 오류가 아니다)."""
     seed(env)
     res = env.cli("omega", "--known-seq", value, "--epoch", "x")
     assert res.exit_code == 1, res.output
     assert json.loads(res.stdout)["error"] == "invalid_known_seq"
-    assert env.query("omega", known_seq=-1, epoch="x")["error"] == "invalid_known_seq"
 
 
 def test_rest_and_cli_time_argument_errors_use_the_mcp_names(env, monkeypatch):
@@ -575,7 +579,6 @@ def test_rest_and_cli_time_argument_errors_use_the_mcp_names(env, monkeypatch):
     # CLI가 JSON이 아닌 --valid-window를 해석하기 전에 쌍 검사가 먼저다(MCP와 같은 순서).
     res = env.cli("omega", "--valid-at", "2025-03-01", "--valid-window", "not json")
     assert res.exit_code == 1 and json.loads(res.stdout)["error"] == "conflicting_coordinates"
-    assert env.query("omega", valid_at="2025-03-01", valid_window="not json")["error"] == "conflicting_coordinates"
 
 
 def test_rest_and_cli_argument_errors(env):

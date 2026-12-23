@@ -16,6 +16,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -209,12 +210,12 @@ class ForbiddenArgumentError(ValueError):
 
 
 class ToolArgumentError(TypeError):
-    """호출 인자 이름이 도구의 ``inputSchema``와 맞지 않을 때 dispatch_tool()이 던진다(#627).
+    """호출 인자가 도구의 ``inputSchema``와 맞지 않을 때 dispatch_tool()이 던진다(#627, #1148).
 
-    스키마의 ``properties``에 없는 이름과 ``required``에 있는데 빠진 이름이
-    대상이다. 도구 함수를 부르기 전에 거르므로 호출자의 실수가 함수 바인딩의
+    스키마의 ``properties``에 없는 이름, ``required``에 있는데 빠진 이름과 스키마의
+    규칙을 어긴 값이 대상이다. 도구 함수를 부르기 전에 거르므로 호출자의 실수가 함수 바인딩의
     TypeError와 ERROR, Traceback 기록으로 바뀌지 않는다. 메시지는 도구 이름과
-    거부된 인자 이름을 담고, 스키마 밖 이름이 있으면 그 도구가 받는 인자 이름도
+    거부된 인자 이름과 어긴 규칙을 담고, 스키마 밖 이름이 있으면 그 도구가 받는 인자 이름도
     담는다. 받는 인자 이름은 이 호출자에게 tools/list로 이미 보이는 스키마
     이름이다.
 
@@ -373,27 +374,82 @@ _FORBIDDEN_ARGS = ("tenant_id", "subject_id")
 _reserved_identity_violations = boundary_identity_violations
 
 
+# JSON Schema의 형. 2.0은 정수이고 bool은 수가 아니다. 파이썬의 JSON 해석기는 NaN과 Infinity도 받는다.
+_JSON_TYPES: dict[str, Callable[[Any], bool]] = {
+    "string": lambda v: isinstance(v, str),
+    "boolean": lambda v: isinstance(v, bool),
+    "integer": lambda v: not isinstance(v, bool) and (isinstance(v, int) or isinstance(v, float) and v.is_integer()),
+    "number": lambda v: not isinstance(v, bool) and (isinstance(v, int) or isinstance(v, float) and math.isfinite(v)),
+    "array": lambda v: isinstance(v, list),
+    "object": lambda v: isinstance(v, dict),
+    "null": lambda v: v is None,
+}
+
+
+def _value_rule(value: Any, schema: dict[str, Any]) -> str | None:
+    """``value``가 어긴 규칙의 문장이다. 맞으면 None이다(#1148).
+
+    ``type``, ``enum``, ``minimum``, ``maximum``을 보고, 목록은 원소도 본다. 객체 안은 보지 않는다.
+    """
+    declared = schema.get("type")
+    types = [declared] if isinstance(declared, str) else declared or []
+    if types and not any(_JSON_TYPES[name](value) for name in types):
+        return f"must be {' or '.join(types)}"
+    if value is None:
+        return None
+    if "enum" in schema and value not in schema["enum"]:
+        return f"must be one of {[name for name in schema['enum'] if name is not None]}"
+    if "minimum" in schema and value < schema["minimum"]:
+        return f"must be at least {schema['minimum']}"
+    if "maximum" in schema and value > schema["maximum"]:
+        return f"must be at most {schema['maximum']}"
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            rule = _value_rule(item, schema.get("items", {}))
+            if rule is not None:
+                return f"item {index} {rule}"
+    return None
+
+
+def _whole_numbers(input_schema: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+    """정수 자리의 2.0을 2로 바꾼 사본이다. 도구 함수는 정수만 받는다."""
+    properties = input_schema.get("properties", {})
+    return {
+        key: int(value) if isinstance(value, float) and "integer" in str(properties[key].get("type")) else value
+        for key, value in arguments.items()
+    }
+
+
 def _tool_argument_error(
     name: str, input_schema: dict[str, Any], arguments: dict[str, Any]
 ) -> ToolArgumentError | None:
-    """인자 이름이 스키마와 맞지 않으면 던질 예외를 만들어 돌려준다(#627).
+    """인자의 이름이나 값이 스키마와 맞지 않으면 던질 예외를 만들어 돌려준다(#627, #1148).
 
     돌려주기 전에 WARNING 수준 기록을 한 번 부른다.
 
-    최상위 인자 이름만 본다. 값의 타입과 중첩 객체 안의 키는 보지 않는다. 스키마
+    최상위 인자만 본다. 값의 규칙은 ``_value_rule``이고 객체 안은 보지 않는다. 스키마
     밖 이름은 호출자가 보낸 순서를, 빠진 필수 이름은 스키마의 순서를 따른다.
-    이름이 모두 맞으면 None을 돌려준다.
+    모두 맞으면 None을 돌려준다.
 
-    로그에는 도구 이름, 스키마 밖 이름의 개수, 빠진 필수 이름만 싣는다. 빠진
-    이름은 스키마가 정한 서버 쪽 이름이다. 호출자가 보낸 키 이름은 입력 원문이라
-    싣지 않는다(docs/observability-rules.md). 예외를 로그 호출보다 먼저 만들고
+    로그에는 도구 이름, 스키마 밖 이름의 개수, 빠진 필수 이름, 값이 틀린 인자의
+    이름만 싣는다. 뒤의 둘은 스키마가 정한 서버 쪽 이름이다. 호출자가 보낸 키 이름과
+    값은 입력 원문이라 싣지 않는다(docs/observability-rules.md). 예외를 로그 호출보다 먼저 만들고
     로그 호출의 Exception 계열 실패를 버리므로, 기록 경로의 예외가 이 입력 오류를
     대신하지 않는다(safe_tool_error의 로그 보호와 같은 방식).
     """
     properties = input_schema.get("properties", {})
     unexpected = [key for key in arguments if key not in properties]
-    missing = [key for key in input_schema.get("required", []) if key not in arguments]
-    if not unexpected and not missing:
+    required = input_schema.get("required", [])
+    missing = [key for key in required if key not in arguments]
+    # 선택 인자의 null과, enum이 있는 선택 인자의 빈 글자는 도구가 판단한다. 클라이언트가 "없음"을 그렇게 적는다.
+    invalid = {
+        key: rule
+        for key, value in arguments.items()
+        if key in properties
+        and (key in required or not (value is None or value == "" and "enum" in properties[key]))
+        and (rule := _value_rule(value, properties[key])) is not None
+    }
+    if not unexpected and not missing and not invalid:
         return None
     problems = []
     if unexpected:
@@ -404,12 +460,13 @@ def _tool_argument_error(
         )
     if missing:
         problems.append(f"missing required argument(s) {missing}")
+    problems += [f"argument {key!r} {rule}" for key, rule in invalid.items()]
     error = ToolArgumentError(f"tool {name!r}: " + "; ".join(problems))
     try:
         logger.warning(
             "tool %r: rejected call arguments before the handler ran "
-            "(unexpected=%d, missing=%s)",
-            name, len(unexpected), missing,
+            "(unexpected=%d, missing=%s, invalid=%s)",
+            name, len(unexpected), missing, list(invalid),
         )
     except Exception:  # noqa: BLE001
         pass
@@ -521,8 +578,8 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
                                    the SAME tools_for_principal(principal)
                                    "Available" list
         3. client-argument validation -- _FORBIDDEN_ARGS / reserved-identity,
-                                   이어서 인자 이름과 inputSchema 대조
-                                   (ToolArgumentError, #627)
+                                   이어서 인자의 이름과 값을 inputSchema와 대조
+                                   (ToolArgumentError, #627, #1148)
         4. handler execution
 
     Step 2 running before step 3 is the fix: the earlier ordering validated
@@ -622,12 +679,13 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
             "caller does not believe its value was stored."
         )
 
-    # #627: 인자 이름을 inputSchema와 대조한다. 권한 확인 뒤에 두므로 숨긴
+    # #627, #1148: 인자의 이름과 값을 inputSchema와 대조한다. 권한 확인 뒤에 두므로 숨긴
     # 도구의 스키마 이름은 메시지로 새지 않는다. 실행(write.lock 획득 포함)
     # 앞에 두므로 거부된 호출은 도구 함수에 닿지 않는다.
     argument_error = _tool_argument_error(name, spec.schema.get("inputSchema", {}), arguments)
     if argument_error is not None:
         raise argument_error
+    arguments = _whole_numbers(spec.schema.get("inputSchema", {}), arguments)
 
     # Step 4: execute.
     try:

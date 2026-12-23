@@ -19,6 +19,7 @@ import tarfile
 import time
 from datetime import timedelta, tzinfo
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1124,6 +1125,8 @@ def test_source_range_judgment_cuts_and_staleness():
     whole = source_range_from_record(record, locator, [PACK], 0, 9)
     assert (whole.get("text"), whole.get("total_bytes")) == (text, 9), whole
     assert source_range_from_record(record, locator, [PACK], 1, 3)["error"] == "invalid_source_range"
+    docs = SimpleNamespace(get_source_scoped_exact=lambda *_args: record)
+    assert admin._range_result(docs, [PACK], locator, 1, 3) == {"error": "invalid_source_range"}  # #1148: digest input
     assert source_range_from_record(record, {**locator, "source_digest": "0" * 64}, [PACK], 0, 3)["error"] == \
         "stale_source_locator"
     assert source_range_from_record(None, locator, [PACK], 0, 3)["error"] == "source_not_found"

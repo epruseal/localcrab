@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import pytest
 
+from opencrab.auth import principal_scope
+from opencrab.mcp import tools
 from opencrab.mcp.tools import TOOLS, ToolArgumentError
 from opencrab.mcp.tools._registry import _REGISTRY
 from opencrab.versions import cursor as vcursor
@@ -91,9 +93,22 @@ PURE = [
 ]
 
 
+# #1148: ``dispatch_tool`` refuses these values with the schema of the tool, before the function runs.
+SCHEMA_FIRST = [
+    {"mode": "now"}, {"mode": "timeline", "axis": "space"}, {"mode": "as_of", "known_seq": -1, "epoch": "e"},
+    {"mode": "as_of", "limit": 0}, {"mode": "as_of", "limit": "5"},
+]
+
+
 @pytest.mark.parametrize(("args", "error"), PURE)
 def test_qt16_pure_argument_errors_read_nothing(env, tags, args, error):
-    resp = env.call(**args)
+    if args in SCHEMA_FIRST:
+        with pytest.raises(ToolArgumentError, match="must be"):
+            env.call(**args)
+        with principal_scope(env.principal):  # The function keeps its own rule.
+            resp = tools.ontology_versions(**args)
+    else:
+        resp = env.call(**args)
     assert resp["error"] == error and isinstance(resp["detail"], str)
     seen, opened = tags
     assert seen == [] and opened == []

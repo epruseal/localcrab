@@ -52,7 +52,7 @@ from opencrab.ontology.builder import (
     OntologyBuilder,
     graph_write_failed,
 )
-from opencrab.ontology.impact import ImpactEngine
+from opencrab.ontology.impact import CHANGE_TYPES, ImpactEngine, check_change_type
 from opencrab.ontology.query import HybridQuery
 from opencrab.pack.fork_remap import OWNER_KEYS
 from opencrab.pack.prepared_write import (
@@ -151,10 +151,13 @@ class IngestRequest(ApiRequest):
 
 
 class QueryRequest(ApiRequest):
-    question: str = Field(..., min_length=1, description="Natural language query.")
+    question: str = Field(..., min_length=1, pattern=r"\S", description="Natural language query.")
     spaces: list[str] | None = Field(default=None, description="Optional space filter.")
     limit: int = Field(default=10, ge=1, le=25, description="Maximum result count.")
-    offset: StrictInt = Field(default=0, ge=0, description="Start index in the fixed result window.")
+    offset: StrictInt = Field(
+        default=0, ge=0,
+        description="Position inside the window of the first `limit` results. Keep the same limit for the next page.",
+    )
     graph_depth: int = Field(default=1, ge=1, le=4, description="Neighborhood expansion depth.")
     pack_ids: list[str] | None = Field(default=None, description="Restrict search to these content packs.")
     pack_family: StrictStr | None = Field(
@@ -198,8 +201,13 @@ class QueryRequest(ApiRequest):
 
 class ImpactRequest(ApiRequest):
     node_id: str = Field(..., min_length=1)
-    change_type: str = Field(default="update", min_length=1)
+    change_type: str = Field(default="update", min_length=1, description=f"One of: {', '.join(CHANGE_TYPES)}.")
     depth: int = Field(default=2, ge=1, le=5)
+
+    @field_validator("change_type")
+    @classmethod
+    def _check_change_type(cls, value: str) -> str:
+        return check_change_type(value)  # #1148: a ValueError here becomes a 422 response.
 
 
 class NodeRequest(ApiRequest):
@@ -1096,9 +1104,9 @@ def query_ontology(
     # 동일하게 노출한다. outcome.warnings 는 query() 반환값(지역 변수)이라
     # 스레드풀에서 동시 요청이 몰려도 서로의 경고를 훔쳐보지 않는다.
     # #667: MCP와 같은 이유로 새 키 `warnings`를 옛 키와 같은 목록으로 싣는다.
-    if outcome.warnings:
-        response["spaces_filter_warnings"] = list(outcome.warnings)
-        response["warnings"] = list(outcome.warnings)
+    if warnings := [*outcome.warnings, *result_caps.window_warnings(payload.offset, payload.limit)]:
+        response["spaces_filter_warnings"] = warnings
+        response["warnings"] = list(warnings)
     response = result_caps.apply_response_budget(
         response,
         offset=payload.offset,
