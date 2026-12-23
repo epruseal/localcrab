@@ -19,6 +19,7 @@
 13. [엣지 팩 색인과 옛 코드로 되돌리기](#13-엣지-팩-색인과-옛-코드로-되돌리기)
 14. [1.4.0에서 2.0.0으로 올리기](#14-140에서-200으로-올리기)
 15. [원문 변경 기록과 옛 코드로 되돌리기](#15-원문-변경-기록과-옛-코드로-되돌리기)
+16. [문서 팩 색인](#16-문서-팩-색인)
 
 ## 1. 버전 규칙
 
@@ -87,6 +88,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 엣지 팩 색인과 옛 코드로 되돌리기 | SQLite 그래프 저장소의 선택 색인 하나. 명령 없이 첫 그래프 쓰기가 만든다 | 13 |
 | 1.4.0에서 2.0.0 | 코드와 설정값. 남은 배치는 그대로 | 14 |
 | 원문 변경 기록과 옛 코드로 되돌리기 | SQLite 문서 저장소의 표 하나와 트리거 셋. 명령 없이 첫 원문 저장이 만든다 | 15 |
+| 문서 팩 색인 | 문서 저장소의 선택 색인 셋. 새 팩을 만드는 호출의 시간을 줄인다 | 16 |
 
 모든 절차는 이 틀을 따른다. 틀에 없는 항목은 각 절에서 따로 적는다.
 
@@ -582,3 +584,33 @@ COMMIT;
 ```sql
 SELECT count(*) FROM sqlite_master WHERE name LIKE 'doc_source_changes%';
 ```
+
+## 16. 문서 팩 색인
+
+새 팩을 만드는 호출은 요청한 id의 내용이 어느 저장소에도 남지 않았는지 먼저 확인한다(#920). 노드 문서와 원문의 표에는 팩 태그 색인이 기본으로 없어서, 이 확인은 새 id마다 두 표를 끝까지 읽는다. 시간은 행 수에 비례한다. 기존 팩에 대한 적재, 읽기와 삭제에는 이 확인이 없다.
+
+남은 내용이 있으면 서버 기록에 `has rows with this tag` 경고가 남고, 어느 저장소인지 적혀 있다. 벡터 표이면 지금 설정한 표만이 아니라 같은 데이터베이스의 옛 컬렉션 표도 본다. 옛 표를 더 쓰지 않으면 백업한 뒤 `DROP TABLE`로 지운다.
+
+큰 저장소에서 새 팩을 자주 만들면 아래 색인을 만든다. 만들지 않아도 결과는 같다.
+
+SQLite(다섯 파일이면 `doc_store.db`, 단일 파일이면 그 파일):
+
+```sql
+CREATE INDEX IF NOT EXISTS idx_doc_nodes_pack ON doc_nodes(json_extract(properties, '$.pack_id'));
+CREATE INDEX IF NOT EXISTS idx_doc_sources_pack ON doc_sources(json_extract(metadata, '$.pack_id'));
+CREATE INDEX IF NOT EXISTS idx_doc_sources_source ON doc_sources(json_extract(metadata, '$.source'));
+```
+
+- 시점과 백업: 서비스를 멈추고 [백업](./live-backup.md)을 만든 뒤 실행한다. 색인을 만드는 동안 다른 쓰기는 기다린다. `schema_version`이 바뀌므로 다음 적재가 [13절](#13-엣지-팩-색인과-옛-코드로-되돌리기)의 FTS 인증 비용을 한 번 치른다.
+- 손상 JSON 행이 있으면 `malformed JSON`으로 실패하고 색인은 생기지 않는다. 그 행을 고치거나 지운 뒤 다시 만든다. 색인이 생긴 뒤에는 SQLite가 그런 행의 삽입과 수정을 거부한다. 그래서 스키마 정의에 넣지 않았다. 넣으면 손상 행 하나가 문서 저장소 전체를 열지 못하게 한다.
+- 롤백: `DROP INDEX IF EXISTS`로 세 색인을 지운다.
+
+PostgreSQL에서는 식만 다르다. 문서 저장소의 스키마에서 실행한다. `CONCURRENTLY`를 쓰면 쓰기를 막지 않는다.
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_nodes_pack ON doc_nodes ((properties->>'pack_id'));
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_sources_pack ON doc_sources ((metadata->>'pack_id'));
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_sources_source ON doc_sources ((metadata->>'source'));
+```
+
+검증: `pytest tests/test_issue920_leftover_pack_id.py -k documented_indexes`가 위 SQLite 문장을 실행하고 확인 조회가 표를 끝까지 읽지 않는지 본다.

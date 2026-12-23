@@ -170,12 +170,13 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
 - **조각으로 나눠 돌리기(이슈 #971)**: CI는 시험 파일을 여러 작업으로 나눠 동시에
   돌린다. 조각마다 자기 PostgreSQL을 쓴다. 조각 수는 `ci.yml`의 `matrix.shard`가
   정본이다. CI의 조각 하나를 로컬에서 그대로 돌리는 명령은 아래와 같다(`2/5`는 다섯
-  조각 가운데 둘째다). 환경 변수 둘은 CI와 같은 시험을 돌리는 데 필요하다. 전용 시험
-  데이터베이스인지 먼저 확인한다:
+  조각 가운데 둘째다). 환경 변수 셋은 CI와 같은 시험을 같은 설치로 돌리는 데 필요하다.
+  전용 시험 데이터베이스인지 먼저 확인한다:
 
   ```bash
   cd "<워크트리>"
   OPENCRAB_PG_TEST_URL=<Makefile test-pg 타깃의 값> OPENCRAB_ISSUE80_SERVICE_APPLY=1 \
+    OPENCRAB_SMOKE_BIN_DIR="<워크트리>/.venv/bin" \
     .venv/bin/python -m pytest -o addopts='' -p tests._shard --shard 2/5 tests/
   ```
 
