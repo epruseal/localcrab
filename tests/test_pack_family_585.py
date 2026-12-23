@@ -131,7 +131,10 @@ def _mcp_ask(ctx, principal, question, **kw):
 
 def _rest_ask(ctx, principal, question, **kw):
     auth = api.AuthContext(user_id=principal.user_id, tier="free", principal=principal)
-    return api.query_ontology(api.QueryRequest(question=question, **kw), auth, ctx)
+    try:
+        return api.query_ontology(api.QueryRequest(question=question, **kw), auth, ctx)
+    finally:
+        ctx.records.close()  # the test closes the stores itself (#949)
 
 
 def _ids(response) -> list[str]:

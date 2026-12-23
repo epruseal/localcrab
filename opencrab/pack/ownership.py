@@ -477,7 +477,8 @@ def _claim_pack_id(
         logger.warning(
             "pack_id %r has no registry row but %s has rows with this tag; the creation treats it as "
             "taken. scripts/migrate_pack_ownership.py can register an id that the graph or the "
-            "document store has.", candidate, where,
+            "document store has. 'opencrab packs delete --unregistered' can delete the rows from a "
+            "single SQLite file.", candidate, where,
         )
         return False
     try:

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 from opencrab.versions.errors import ReservedIdError, VersionOwnedRowError
@@ -143,6 +143,20 @@ def check_vector_write(conn: sqlite3.Connection, ids: Iterable[Any], *, insertin
         raise ReservedIdError(reserved[0])
 
 
+_VERSIONS_OF_PACK = "(SELECT version_id FROM main.versions WHERE pack_id = :p)"
+# 팩 하나의 판본 행. 지우는 순서다.
+_PACK_ROWS = (
+    ("state_evidence", f"version_id IN {_VERSIONS_OF_PACK}"),
+    ("version_states", f"version_id IN {_VERSIONS_OF_PACK}"),
+    ("content_sources", "content_id IN (SELECT content_id FROM main.content_revisions "
+                        f"WHERE version_id IN {_VERSIONS_OF_PACK})"),
+    ("content_revisions", f"version_id IN {_VERSIONS_OF_PACK}"),
+    ("versions", "pack_id = :p"),
+    ("result_units", "logical_id IN (SELECT logical_id FROM main.logical_targets WHERE pack_id = :p)"),
+    ("logical_targets", "pack_id = :p"),
+)
+
+
 def delete_pack_versions(conn: sqlite3.Connection, pack_id: str) -> dict[str, int]:
     """팩 하나의 판본 이력을 지운다(#807 모델 10.3절, #808 계약 11.1절).
 
@@ -159,17 +173,15 @@ def delete_pack_versions(conn: sqlite3.Connection, pack_id: str) -> dict[str, in
                                          (pack_id,)).rowcount
     if not tables_present(conn):
         return out
-    versions = "(SELECT version_id FROM main.versions WHERE pack_id = :p)"
-    statements = (
-        ("state_evidence", f"DELETE FROM main.state_evidence WHERE version_id IN {versions}"),
-        ("version_states", f"DELETE FROM main.version_states WHERE version_id IN {versions}"),
-        ("content_sources", "DELETE FROM main.content_sources WHERE content_id IN (SELECT content_id FROM "
-                            f"main.content_revisions WHERE version_id IN {versions})"),
-        ("content_revisions", f"DELETE FROM main.content_revisions WHERE version_id IN {versions}"),
-        ("versions", "DELETE FROM main.versions WHERE pack_id = :p"),
-        ("result_units", "DELETE FROM main.result_units WHERE logical_id IN "
-                         "(SELECT logical_id FROM main.logical_targets WHERE pack_id = :p)"),
-        ("logical_targets", "DELETE FROM main.logical_targets WHERE pack_id = :p"),
-    )
-    out.update({table: conn.execute(sql, {"p": pack_id}).rowcount for table, sql in statements})
+    out.update({table: conn.execute(f"DELETE FROM main.{table} WHERE {where}", {"p": pack_id}).rowcount  # noqa: S608
+                for table, where in _PACK_ROWS})
     return out
+
+
+def pack_version_rows(conn: sqlite3.Connection, pack_id: str) -> Iterator[tuple[str, sqlite3.Cursor]]:
+    """``delete_pack_versions``가 지울 행을 표마다 읽는다."""
+    if loader_table_state(conn) == LoaderTableState.OK:
+        yield LOADER_TABLE, conn.execute(f"SELECT * FROM main.{LOADER_TABLE} WHERE pack_id = ?", (pack_id,))  # noqa: S608
+    if tables_present(conn):
+        for table, where in _PACK_ROWS:
+            yield table, conn.execute(f"SELECT * FROM main.{table} WHERE {where}", {"p": pack_id})  # noqa: S608

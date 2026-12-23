@@ -20,6 +20,7 @@
 16. [REST 요청 본문의 입력 오류 (#644, #678)](#16-rest-요청-본문의-입력-오류-644-678)
 17. [질의 도중 읽기 범위가 줄어드는 경우 (#826)](#17-질의-도중-읽기-범위가-줄어드는-경우-826)
 18. [REST 사용량 집계 (#960)](#18-rest-사용량-집계-960)
+19. [사용량을 나타내는 세 값의 역할 (#116, #949)](#19-사용량을-나타내는-세-값의-역할-116-949)
 
 ---
 
@@ -1318,10 +1319,44 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   않는다.
 - 노드, 원문과 감사 기록에는 사용자 색인이 없어 표 전체를 읽는다. SQLite의 원문 행은 본문까지 지나가므로
   시간이 전체 본문 크기에 비례한다. 무료 등급의 제한 확인은 `write.lock` 안에서 원문을 세므로 그동안 다른
-  쓰기가 기다린다. 색인을 두면 저장소 배치가 바뀐다. REST 집계를 남길지는 #116이 정한다.
+  쓰기가 기다린다. 색인을 두면 저장소 배치가 바뀐다. 이 집계는 이벤트 기록과 합치지 않고 남긴다(19절, #116).
 - SQLite의 SQL은 저장소가 쓰지 않는 두 형태(같은 키가 두 번 있는 객체, 3.45 이상에서 JSON5)도 읽는다. 파일을
   밖에서 고친 행에만 생기고, 이 행도 센다. 팩 범위의 집계와 같다.
 
 ```bash
 .venv/bin/pytest tests/test_issue960_usage_counts.py tests/test_counters.py -q
+```
+
+## 19. 사용량을 나타내는 세 값의 역할 (#116, #949)
+
+사용량을 나타내는 값은 셋이고 서로 다른 질문의 답이다. 합치지 않는다.
+
+| 값 | 답하는 질문 | 무엇에서 나오는가 |
+|---|---|---|
+| `GET /api/usage`의 수 | 지금 저장소에 이 사용자의 것이 얼마나 있는가. 무료 등급 제한의 기준이다 | 저장된 행을 센다. `queries`만 `query` 감사 행의 수다(18절) |
+| `billing_events` | MCP 도구와 `crabharness`의 성공한 쓰기와 검색이 언제 몇 번 있었는가. 추가만 한다 | `ontology_add_node`, `ontology_add_edge`, `pack_ingest`, 내용이 있는 `pack_create`, `harness_promotion_apply`, `ontology_query`와 `crabharness promotion-apply`. REST와 `opencrab` 명령은 쓰지 않는다 |
+| `api_meter` 감사 행 | `api` 등급의 REST 호출이 언제 있었는가 | 등급이 `api`인 서버에서 성공한 요청. 저장되지 않은 쓰기와 `GET /api/nodes`, `GET /api/edges`, `GET /api/status`는 남기지 않는다. `/api/usage`의 수는 이 행을 세지 않고, `recent_activity`에는 이 행도 나온다 |
+
+- 한 값으로 다른 값을 검산하지 않는다. 같은 일을 다르게 센다. 지우고 다시 쓴 노드는 `/api/usage`에서 하나이고
+  `billing_events`에서는 쓰기마다 하나다.
+- 지금은 어느 값으로도 요금을 청구하지 않는다. 청구를 시작할 때는 이벤트 쪽을 기준으로 다시 정한다.
+
+### REST 읽기의 응답은 기록을 기다리지 않는다
+
+단일 SQLite 파일 배치에서 감사 행의 쓰기는 `write.lock`을 기다린다. 읽기 요청이 이 기록을 기다리면 다른
+프로세스의 큰 적재가 끝날 때까지 응답이 늦어진다. 그래서 `write.lock`을 쥐지 않은 요청(`/api/query`,
+`/api/manifest`, `/api/usage`, `/api/packs`, 팩 공개 범위 변경, `/api/versions`)은 기록을 프로세스 안의 대기열에
+넣고 바로 응답한다. 스레드 하나가 넣은 순서대로 쓴다. 응답은 기록 때문에 `write.lock`을 기다리지 않는다.
+세 배치가 같다. `/api/ingest`, `/api/impact`, `/api/nodes`, `/api/edges`는 전과 같이 쓰기와 같은 잠금 안에서
+기록하고 나서 응답한다.
+
+- 행의 `timestamp`는 저장한 시각이 아니라 요청이 기록을 넘긴 시각이다.
+- `/api/usage`의 `queries`와 `recent_activity`는 그 순간까지 저장된 기록만 보인다. 직전 검색이나 이 요청
+  자신의 기록은 이미 저장됐으면 보이고, 아직 대기열에 있으면 저장된 뒤의 조회부터 보인다. 나머지 수는
+  감사 행을 세지 않으므로 관계없다.
+- 저장하지 못한 기록과 정지할 때의 처리는 [observability-rules.md](./observability-rules.md)의 "REST 감사와
+  사용량 기록의 경계"에 있다.
+
+```bash
+.venv/bin/pytest tests/test_issue949_rest_record_queue.py tests/test_issue945_rest_record_loss.py -q
 ```

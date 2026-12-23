@@ -104,7 +104,10 @@ def _rest_ask(ctx, world, question, **kw):
     auth = api.AuthContext(
         user_id=world["owner"].user_id, tier="free", principal=world["owner"]
     )
-    return api.query_ontology(api.QueryRequest(question=question, **kw), auth, ctx)
+    try:
+        return api.query_ontology(api.QueryRequest(question=question, **kw), auth, ctx)
+    finally:
+        ctx.records.close()  # the test closes the stores itself (#949)
 
 
 def _mcp_ask(mcp_ctx, world, question, **kw):
