@@ -509,8 +509,8 @@ def test_a_vault_goes_into_one_file(new, monkeypatch, beside) -> None:
         assert restore(made, settings_for(new).at_folder(target))[0] == 0
     vault = new.parent / "vault"
     vault.mkdir()
-    (vault / "a.md").write_text("# A\n\n[[b]] #tag\n")
-    (vault / "b.md").write_text("# B\n")
+    (vault / "a.md").write_text("# A\n")
+    (vault / "b.md").write_text("# B\n\n[[a]] #tag\n")
     get_settings.cache_clear()
     result = import_vault(vault, target)
     assert result["notes"] == 2 and not result["notes_failed"], result
