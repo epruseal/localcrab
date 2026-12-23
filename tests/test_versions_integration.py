@@ -811,8 +811,7 @@ def test_wt21_tools_refuse_a_single_root_with_version_tables(env):
         reject_single_root(str(env.d))
     with pytest.raises(RuntimeError):
         reject_unmanaged_single_file(str(env.path))
-    for script in ("migrate_sqlite_to_pg", "backfill_space", "cleanup_openclaw_heartbeat_493",
-                   "migrate_add_binary_quantization", "repair_store_mismatch_499"):
+    for script in ("migrate_sqlite_to_pg", "backfill_space", "migrate_add_binary_quantization"):
         text = (REPO / "scripts" / f"{script}.py").read_text(encoding="utf-8")
         assert "reject_single_root" in text or "reject_unmanaged_single_file" in text, script
     merge = (REPO / "scripts" / "merge_sqlite_stores.py").read_text(encoding="utf-8")
@@ -830,12 +829,12 @@ def _copy_single(env, dst: Path) -> None:
 
 
 def test_wt21_tool_entries_refuse_before_any_work(env, tmp_path, monkeypatch):
-    """실제 도구 진입: 백필과 정리, 병합, 이관이 판본 표가 있는 단일 SQLite를 시작 전에 거부한다(10.4절)."""
+    """실제 도구 진입: 백필, 병합, 이관이 판본 표가 있는 단일 SQLite를 시작 전에 거부한다(10.4절)."""
     from opencrab.config import get_settings
 
     env.record(batch(law_item("law:L:art1", chunks=["one"])))
     before = env.counts()
-    # 백필과 정리: 단일 root를 데이터 디렉터리로 받으면 열기 전에 거부한다.
+    # 백필: 단일 root를 데이터 디렉터리로 받으면 열기 전에 거부한다.
     from scripts import backfill_space
 
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
@@ -954,11 +953,11 @@ def _imported_names(clause: str | None) -> set[str]:
 # --- 판정과 시간 해석의 참조 대조 ------------------------------------------------------------
 
 
-def test_decide_matches_the_reference_probe():
+def test_decide_matches_the_reference():
     import itertools
 
     from opencrab.versions.decide import decide
-    from scripts.probe_version_write_contract import decide as reference
+    from tests._version_reference import decide as reference
 
     states = [
         {"kind": "absent"},
@@ -977,13 +976,13 @@ def test_decide_matches_the_reference_probe():
 
 
 @pytest.mark.parametrize("text", ["2026-03-08T02:30:00", "2026-11-01T01:30:00", "2026-06-01T12:00:00"])
-def test_resolve_local_matches_the_reference_probe(text):
+def test_resolve_local_matches_the_reference(text):
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
     from opencrab.versions.errors import VersionWriteError
     from opencrab.versions.timevalue import resolve_local
-    from scripts.probe_version_write_contract import resolve_local as reference
+    from tests._version_reference import resolve_local as reference
 
     expected, _attrs = reference(text, "America/New_York")
     try:

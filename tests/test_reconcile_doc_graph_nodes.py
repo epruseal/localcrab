@@ -16,8 +16,7 @@ from unittest.mock import patch
 
 import pytest
 
-# scripts/ is not a package (tests/test_repair_pgvector_legacy_none_owner.py's
-# identical pattern) -- import it directly off sys.path instead.
+# scripts/ is not a package -- import it directly off sys.path instead.
 SCRIPTS_DIR = Path(__file__).parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 

@@ -72,7 +72,7 @@ CONTRACT — an owned slot may only be rewritten by its owner [#197]:
 
     This layer does not fold that string to unowned on its own. Not because it
     could not tell the two apart -- the stored ``metadata``'s ``pack_id`` being
-    SQL NULL separates a legacy row from a pack genuinely named ``None``, and
+    JSON null separates a legacy row from a pack genuinely named ``None``, and
     the repair in ``docs/vector-backends.md`` uses exactly that. It is because
     reading that second column on every write would put a one-off legacy shape
     into the permanent contract, and because rewriting stored rows is a data

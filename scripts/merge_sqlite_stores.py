@@ -1869,7 +1869,6 @@ _PUBLISHED_NAMES = ("billing.db", "ledger.json", "manifest.json", "marker.json",
 def _rename_noreplace(src_dir_fd: int, src: str, dst_dir_fd: int, dst: str) -> None:
     """renameat2(RENAME_NOREPLACE)로 이름을 바꾼다. 실패하면 커널 errno를 담은 OSError를 낸다.
 
-    heartbeat 정리 스크립트의 같은 이름 함수는 AT_FDCWD 경로를 받고 그 스크립트의 예외를 내므로 쓰지 않는다.
     libc에 renameat2가 없으면 ENOSYS를 낸다. 일반 rename으로 되돌아가지 않는다(D3).
     """
     import ctypes

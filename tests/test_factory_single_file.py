@@ -1642,10 +1642,10 @@ _REFUSAL = "single SQLite file requires shared connection"
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 _GUARD_TARGETS = [
     "guard", "sqlstore", "graph", "doc", "vector",
-    "fwd_sqlite_conn", "fwd_vec_sqlite_conn", "cleanup_rw", "quantization_connect",
+    "fwd_sqlite_conn", "fwd_vec_sqlite_conn", "quantization_connect",
 ]
 _RECOVERY_TARGETS = [
-    "guard", "sqlstore", "fwd_sqlite_conn", "fwd_vec_sqlite_conn", "cleanup_rw", "quantization_connect",
+    "guard", "sqlstore", "fwd_sqlite_conn", "fwd_vec_sqlite_conn", "quantization_connect",
 ]
 # 다섯 파일 저장소 생성자는 판정 불가에서 예외를 올리지 않고 비가용이 된다(#671). 나머지는 예외를 그대로 받는다.
 _CTOR_TARGETS = ["sqlstore", "graph", "doc", "vector"]
@@ -1933,8 +1933,6 @@ def _call_target(target: str, path, *, create_tables: bool = True):
         return _script("migrate_sqlite_to_pg")._sqlite_conn(text)
     if target == "fwd_vec_sqlite_conn":
         return _script("migrate_sqlite_to_pg")._vec_sqlite_conn(text)
-    if target == "cleanup_rw":
-        return _script("cleanup_openclaw_heartbeat_493")._rw(Path(text))
     if target == "quantization_connect":
         return _script("migrate_add_binary_quantization")._connect(text)
     raise AssertionError(target)
@@ -1948,7 +1946,7 @@ def _close_result(result) -> None:
 
 @pytest.mark.parametrize("target", _GUARD_TARGETS)
 def test_unmanaged_check_refuses_locked_marker_db(tmp_path, monkeypatch, fast_guard, target):
-    """V1: 롤백 DB가 잠겨 있어도 표식이 있으면 아홉 진입점이 모두 거부한다. 파일은 그대로다.
+    """V1: 롤백 DB가 잠겨 있어도 표식이 있으면 모든 진입점이 거부한다. 파일은 그대로다.
 
     호출자가 받은 예외는 검사 자신의 예외 객체다.
     """

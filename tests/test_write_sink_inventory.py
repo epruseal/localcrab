@@ -90,19 +90,10 @@ ALLOWED: dict[tuple[str, str], str] = {
         "additive insert-if-absent (ON CONFLICT DO NOTHING) that "
         "never overwrites an existing doc row"
     ),
-    ("scripts/repair_store_mismatch_499.py", "execute_leg"): (
-        "one-off repair tool (#499) run offline: --apply gated, the guard holds "
-        "write.lock and refuses while another process holds the stores, P4 "
-        "deletes need an operator approval line, and every write is a "
-        "compare-and-set against the recorded candidate state"
-    ),
     ("scripts/recover_source_vectors.py", "apply"): (
         "approved local recovery writer; explicit apply requires verified backup, "
         "principal and ready-pack authorize, manifest-bound approved IDs, "
         "write.lock rechecks, and source-vector readback verification"
-    ),
-    ("scripts/bench_single_db.py", "writer_loop"): (
-        "#671 benchmark; writes synthetic rows (id prefix bench-w-) into its own test copy only"
     ),
     # #542: the harness writes synthetic rows into its own isolated work dir.
     # tests/test_search_baseline.py pins those rows to the real writers' rows.
@@ -124,14 +115,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     # the live stores.
     ("scripts/qa/bench_versioned_search.py", "_write_plain"): (
         "#842 benchmark; writes synthetic rows into its own new temporary DB only"
-    ),
-    # #811 probe (G7, G8): compares graph writes of a real PGGraphStore that
-    # connected before the trigger install with one that connected after it,
-    # so it must call the store directly. The store
-    # opens a new probe811g_ schema in the --pg-url database and the probe
-    # drops that schema at the end.
-    ("scripts/probe_time_migration.py", "write"): (
-        "#811 probe; writes one synthetic node into its own new probe schema, dropped at exit"
     ),
     ("scripts/seed_ontology.py", "seed"): "operator seeding tool, binds a principal",
     ("scripts/import_obsidian_vault.py", "_import_vault_unlocked"): (

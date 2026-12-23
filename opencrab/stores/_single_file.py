@@ -1427,11 +1427,3 @@ def is_single_file(*stores: Any) -> bool:
     파일을 쓰는 조합은 거부한다.
     """
     return _common_shared_file(stores) is not None
-
-
-def unit_of_work_for(*stores: Any) -> contextlib.AbstractContextManager[Any]:
-    """저장소들이 모두 같은 SharedSqliteFile을 쓰면 그 구간을, 아니면 빈 구간을 준다."""
-    shared = _common_shared_file(stores)
-    if shared is None:
-        return contextlib.nullcontext()
-    return shared.unit_of_work()
