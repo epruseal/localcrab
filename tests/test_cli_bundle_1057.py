@@ -264,6 +264,21 @@ def test_tables_and_messages_print_values_as_they_are(world):
         assert result.exit_code == 1 and ODD in result.output, (args, result.output, result.exception)
 
 
+def test_serve_prints_the_folder_of_a_refusal_as_it_is(tmp_path, monkeypatch):
+    """사용자를 찾지 못한 이유에는 데이터 폴더의 경로가 든다."""
+    folder = tmp_path / "data [red]x[red] :fire:"
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(folder))
+    monkeypatch.setattr("opencrab.auth.maybe_bootstrap_on_empty", _raise_text(f"no user in {folder} [/y]"))
+    refused = CliRunner().invoke(main, ["serve"])
+    assert refused.exit_code == 1 and f"no user in {folder} [/y]\n" in refused.output, refused.output
+
+
+def _raise_text(text: str) -> Any:
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError(text)
+    return fail
+
+
 # ---------------------------------------------------------------------------
 # versions verify의 종료 코드 (#996)
 # ---------------------------------------------------------------------------

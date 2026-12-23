@@ -566,7 +566,7 @@ def serve(
     try:
         refuse_stale_shared_secret_env()
     except RuntimeError as exc:
-        err_console.print(f"[red]{exc}[/red]")
+        _say((str(exc), "red"), to=err_console)
         raise SystemExit(1) from exc
 
     if transport == "stdio":
@@ -595,7 +595,7 @@ def serve(
             # through to the unchanged require_local_principal() diagnostic.
             principal = maybe_bootstrap_on_empty() or require_local_principal()
         except RuntimeError as exc:
-            err_console.print(f"[red]{exc}[/red]")
+            _say((str(exc), "red"), to=err_console)
             raise SystemExit(1) from exc
 
         # #147 §3.11: this command instantiates MCPServer directly rather than
