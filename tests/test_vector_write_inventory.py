@@ -178,6 +178,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('scripts/cleanup_openclaw_heartbeat_493.py', '_ensure_vector_table', 'vector_sql'): ('2f7a0e8def5a81c1', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
     ('scripts/cleanup_openclaw_heartbeat_493.py', '_registry_delete', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
     ('scripts/cleanup_openclaw_heartbeat_493.py', 'version', 'vector_sql'): ('8415d69bd6c6d1c0', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/find_truncated_vectors.py', '__init__', 'vector_sql'): ('557032bacdb62dd3', 'untouched: opens a backup copy read-only and never writes'),
+    ('scripts/find_truncated_vectors.py', '_incarnations', 'vector_sql'): ('b000c7c6d0c4dbbc', 'untouched: opens a backup copy read-only and never writes'),
     ('scripts/merge_sqlite_stores.py', '_authorize_preflight', 'vector_sql'): ('c21fff1dea8cab2b', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
     ('scripts/merge_sqlite_stores.py', '_columns', 'vector_sql'): ('1bbdcf6916e290a0', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
     ('scripts/merge_sqlite_stores.py', '_copy_table', 'vector_sql'): ('26783f13cb6daaef', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
