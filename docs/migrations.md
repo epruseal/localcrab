@@ -1047,7 +1047,7 @@ opencrab packs prune-audit --before 2026-12-01 --apply   # 지운다
 |---|---|
 | 0 | 끝났다. `--apply`가 없으면 계획을 냈다는 뜻이다 |
 | 1 | 저장소가 없거나 단일 파일의 결속이 어긋났다. 감사 표에 트리거가 있다. 도중에 실패했다. 출력의 `error`가 까닭이다 |
-| 2 | `--before`를 읽을 수 없다. 감사 표가 없다. `STORAGE_MODE=pg`인데 `POSTGRES_URL`이 PostgreSQL이 아니다 |
+| 2 | `--before`를 읽을 수 없다. 감사 표가 없다. 단일 파일이나 `POSTGRES_URL`의 설정이 배치와 맞지 않는다 |
 
 ### 파일은 줄지 않는다
 
