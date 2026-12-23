@@ -66,7 +66,8 @@ def test_another_name_of_a_key_is_dropped_only_when_the_key_says_otherwise(load,
     rows = [{"id": "e1", "from_id": "a1", "to_id": "a2", "relation": "CITES"},
             {**_edge("e2", "a2", "a3"), "from_id": "a2", "relation": "CITES"}]
     assert load.edges(rows) == (2, 0, 0)
-    assert "최상위 필드" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "최상위 필드" not in out and "다른 이름" not in out
     assert load.edges([{**_edge("e2", "a2", "a3"), "relation": "SUPPORTS"}]) == (1, 0, 0)
     out = capsys.readouterr().out
     assert "엣지 행의 다른 이름을 읽지 않았다: relation(label의 값과 다르다) x1" in out and "properties에" not in out
@@ -253,5 +254,5 @@ def test_a_sound_pack_has_no_new_line_in_its_summary(load, mode, capsys):  # noq
         assert load.edges([_edge("e1", "a1", "a2")]) == (1, 0, 0)
         assert _chunks(load, [_chunk(11), _chunk(12)], mode)[2] == 0
     out = capsys.readouterr().out
-    for text in ("거부", "최상위", "앞 행", "내용이 다", "skip/err"):
+    for text in ("거부", "최상위", "다른 이름", "앞 행", "내용이 다", "skip/err"):
         assert text not in out
