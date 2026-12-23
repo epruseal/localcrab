@@ -30,16 +30,13 @@ import pytest
 DURATIONS = Path(__file__).with_name("durations.json")
 # 시간표에 적는 가장 짧은 시간(초)이다. 시간표에 없는 파일은 이만큼 걸린다고 본다.
 SHORT = 1.0
-# 옆에서 다른 시험이 돌면 자식 프로세스의 시간 제한에 걸리는 파일이다(#1035). 늘 첫째 묶음에 넣는다.
-# ci.yml은 첫째 묶음을 같은 작업의 다른 묶음이 끝난 뒤에 혼자 돌린다.
-ALONE = "tests/test_search_faults.py"
 
 
 def split(files: list[str], durations: dict[str, float], shards: int) -> list[list[str]]:
-    """긴 파일부터 지금 가장 가벼운 조각에 넣는다. ``ALONE``이 맨 앞이다. 같은 입력은 늘 같은 결과를 낸다."""
+    """긴 파일부터 지금 가장 가벼운 조각에 넣는다. 같은 입력은 늘 같은 결과를 낸다."""
     groups: list[list[str]] = [[] for _ in range(shards)]
     loads = [0.0] * shards
-    for file in sorted(set(files), key=lambda name: (name != ALONE, -durations.get(name, SHORT), name)):
+    for file in sorted(set(files), key=lambda name: (-durations.get(name, SHORT), name)):
         lightest = loads.index(min(loads))
         groups[lightest].append(file)
         loads[lightest] += durations.get(file, SHORT)

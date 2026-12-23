@@ -61,10 +61,9 @@ jobs:
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ strategy.job-total }}
           PGPASSWORD: opencrab
-        # 조각 하나가 시험 파일의 묶음 넷을 네 프로세스로 동시에 돌린다(#1035). 조각 1은 셋이다. 둘을 동시에 돌린 뒤
-        # 첫째 묶음을 혼자 돌린다. 옆에서 다른 시험이 돌면 안 되는 파일이 거기 있다(tests/_shard.py의 ALONE).
+        # 조각 하나가 시험 파일의 묶음 넷을 네 프로세스로 동시에 돌린다(#1035).
         run: |
-          all=$((SHARDS * 4 - 1)) dir=.pytest_cache/shard failed=
+          all=$((SHARDS * 4)) dir=.pytest_cache/shard failed=
           mkdir -p "$dir"
           run_part() {
             export OPENCRAB_PG_TEST_URL="${OPENCRAB_PG_TEST_URL%/*}/opencrab_p$1_test"
@@ -79,18 +78,16 @@ jobs:
                 --durations=15 --junitxml="$dir/pytest-results-$1.xml" &&
               test -s "$dir/record-$1.json" && test -s "$dir/pytest-results-$1.xml" && test -s "$COVERAGE_FILE"
           }
-          finish() {  # 묶음의 출력은 끝난 뒤에 이어서 보인다. 통과한 묶음은 접는다.
-            if wait "$2"; then echo "::group::묶음 $1/$all 통과"; else failed="$failed $1"; echo "::error::묶음 $1/$all 실패"; fi
-            cat "$RUNNER_TEMP/out-$1.txt"
-            echo "::endgroup::"
-          }
           # 작업 제어가 없으면 셸은 뒤에서 도는 프로세스가 SIGINT를 무시하게 만들고 시험의 자식들이 그것을 물려받는다.
           set -m
-          if [ "$SHARD" = 1 ]; then parts="2 3"; else parts=$(seq $((SHARD * 4 - 4)) $((SHARD * 4 - 1))); fi
+          parts=$(seq $((SHARD * 4 - 3)) $((SHARD * 4)))
           declare -A pids
           for n in $parts; do run_part "$n" > "$RUNNER_TEMP/out-$n.txt" 2>&1 & pids[$n]=$!; done
-          for n in $parts; do finish "$n" "${pids[$n]}"; done
-          if [ "$SHARD" = 1 ]; then run_part 1 > "$RUNNER_TEMP/out-1.txt" 2>&1 & finish 1 $!; fi
+          for n in $parts; do  # 묶음의 출력은 끝난 뒤에 이어서 보인다. 통과한 묶음은 접는다.
+            if wait "${pids[$n]}"; then echo "::group::묶음 $n/$all 통과"; else failed="$failed $n"; echo "::error::묶음 $n/$all 실패"; fi
+            cat "$RUNNER_TEMP/out-$n.txt"
+            echo "::endgroup::"
+          done
           if [ -n "$failed" ]; then echo "실패한 묶음:$failed"; exit 1; fi
 
       - name: Upload test results
