@@ -7,7 +7,7 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 ## 짧은 목록과 상세 조회 (#531)
 
 `tools/list`는 연결마다 모델의 컨텍스트에 실린다. 그래서 목록에는 짧은 글만 싣고 긴 계약은 `tool_search`로
-조회한다. 허용된 도구, 인자의 이름, 형, 필수 여부, enum, 기본값은 모두 목록에 있다.
+조회한다. 허용된 도구와, 스키마에 선언한 인자의 이름, 형, 필수 여부, enum, 기본값은 모두 목록에 있다.
 
 상세 조회는 `tool_search(query="<도구 이름>", include_schema=true, limit=1)`이다. 도구와 인자의 전체 글이 같은
 `description` 키에 온다. 서버 안내(`instructions`)와 `tool_search`의 설명이 이 호출을 알린다. 전체 글이 따로 있는
@@ -284,7 +284,7 @@ by-pack 적재기)는 모두 `opencrab.versions.entry`를 거쳐 하나의 쓰�
 
 ```bash
 # 카탈로그·검색 계약 전체
-.venv/bin/pytest tests/test_tool_catalog_search.py -q
+.venv/bin/pytest tests/test_tool_catalog_search.py tests/test_tool_details_531.py -q
 
 # 골든 도구 목록(이름·순서·tier)
 .venv/bin/pytest tests/test_tool_registry_contract.py -q

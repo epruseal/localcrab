@@ -28,8 +28,8 @@ logger = logging.getLogger(__name__)
         "description": (
             "Search the packs that you can read with hybrid vector, BM25 and graph search, "
             "ranked by relevance. When results_truncated is true, continue from next_offset. If "
-            "the response has as_of, also send its known_seq, epoch and valid_window. "
-            "Details: tool_search."
+            "the response has as_of, send its known_seq, epoch and valid_window in place of "
+            "valid_at and known_at. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",

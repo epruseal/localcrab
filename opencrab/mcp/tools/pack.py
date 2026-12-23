@@ -2016,10 +2016,10 @@ def _object_items(*groups: Any) -> bool:
     "pack_create",
     {
         "description": (
-            "Create a new pack from nodes, edges and text that you supply. If a call ends "
-            "without a response, wait until it cannot run any more, then check content_pack_list "
-            "before you send it again. ontology_manifest has the valid space, node_type and "
-            "relation values. Details: tool_search."
+            "Create a new pack from nodes, edges and text. If a call ends without a response, "
+            "read the details before you send it again: a retry can make a second pack, and on "
+            "PostgreSQL an operator must first remove the unfinished one. ontology_manifest has "
+            "the valid values. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -2072,16 +2072,16 @@ def _object_items(*groups: Any) -> bool:
                 "text": {
                     "type": "string",
                     "description": (
-                        "Optional raw text. It is embedded and stored as an evidence/TextUnit "
-                        "node."
+                        "Optional raw text. It is embedded and, by default, stored as an "
+                        "evidence/TextUnit node."
                     ),
                 },
                 "text_as_node": {
                     "type": "boolean",
                     "default": True,
                     "description": (
-                        "True (default) embeds the text of the node. False also records a "
-                        "doc_sources row and embeds the raw text."
+                        "False adds a doc_sources row and embeds the raw text. It makes no node "
+                        "for a too long source id."
                     ),
                 },
             },
@@ -2409,16 +2409,16 @@ def _plan_ingest(
                 "text": {
                     "type": "string",
                     "description": (
-                        "Optional raw text. It is embedded and stored as an evidence/TextUnit "
-                        "node."
+                        "Optional raw text. It is embedded and, by default, stored as an "
+                        "evidence/TextUnit node."
                     ),
                 },
                 "text_as_node": {
                     "type": "boolean",
                     "default": True,
                     "description": (
-                        "True (default) embeds the text of the node. False also records a "
-                        "doc_sources row and embeds the raw text."
+                        "False adds a doc_sources row and embeds the raw text. It makes no node "
+                        "for a too long source id."
                     ),
                 },
                 "title": {
