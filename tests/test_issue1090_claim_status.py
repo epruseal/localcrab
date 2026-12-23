@@ -195,6 +195,7 @@ def test_what_is_not_a_claim_of_the_caller_is_refused(dep):
         raw_write(dep.sql, lambda pack=pack: dep.graph.upsert_node(
             "Claim", f"{pack}-c", {"pack_id": pack, "statement": "x"}, "claim"), pack)
         set_visibility(dep.sql, Principal(user_id=other, is_local=False, disabled=False), pack, visibility)
+    dep.embedder.calls.clear()
     for entry in ENTRIES:
         def ask(key, status="validated", entry=entry):
             out = change(dep, entry, key, status)
@@ -211,6 +212,7 @@ def test_what_is_not_a_claim_of_the_caller_is_refused(dep):
             assert ask("mine", "done") == ("status must be one of candidate, validated, promoted, rejected", code(422))
     assert dep.graph.get_node("Claim", "mine").get("status") is None
     assert dep.mcp("ontology_set_claim_status", node_id="mine", status=["validated"])["error"]
+    assert dep.embedder.calls == []  # 거부할 요청은 임베딩하지 않는다.
 
 
 @one_store
