@@ -54,7 +54,9 @@ INTERNAL_ERROR = -32603
 INSTRUCTIONS = (
     "OpenCrab exposes the MetaOntology OS grammar. "
     "Use ontology_manifest to explore the full grammar, "
-    "then add nodes/edges and query the ontology."
+    "then add nodes/edges and query the ontology. "
+    "The tool descriptions are short. For the full contract of a tool, call "
+    "tool_search with query=<tool name>, include_schema=true and limit=1."
 )
 
 

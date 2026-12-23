@@ -26,36 +26,10 @@ logger = logging.getLogger(__name__)
     "ontology_query",
     {
         "description": (
-            "Hybrid vector + BM25 + graph search with RRF reranking. "
-            "A string inside a result's text, metadata or graph_context is cut only "
-            "when it is longer than 4000 characters; a `truncation` key with the cut "
-            "paths and original lengths appears only on a result with a cut or a "
-            "transformed text. Identifier places (a result's "
-            "node_id and canonical, graph_context anchor_id, edge_endpoints and edge) "
-            "and object keys are not cut. A cut source result has a source locator only "
-            "when its current scoped source row proves that it retains the full text. "
-            "Use ontology_get_source_range to read that source by UTF-8 byte range. "
-            "full_text_unavailable appears only on a result whose text is cut or "
-            "transformed and that has no locator. "
-            "When the response would pass its size budget, "
-            "results are dropped from the tail: `total` is the number of results "
-            "returned, `results_truncated` is true, `omitted_results` is the number "
-            "dropped, and `next_offset` resumes the same query window. If no result can be "
-            "returned within the budget, the response is "
-            "{\"error\": \"response_too_large\", \"message\": ...}. (#511) "
-            "pack_family names a family of packs with one value: the packs you can read "
-            "whose id equals it or starts with it followed by '-', '.' or '_' "
-            "(\"conv\" takes \"conv-a\", not \"convx\"). Packs you cannot read never join. "
-            "It is joined with pack_ids. A family with no readable pack returns empty "
-            "results and a warning; it never widens to all your packs. (#585) "
-            "In a store with version writes, every leg returns only the versions that are "
-            "valid in their period at valid_at (default: now) as the store knew them at "
-            "known_at (default: now). The response then has an as_of block, and a revision "
-            "result has a version block. To read the next window of the same versions, drop "
-            "valid_at and known_at and give as_of.known_seq, as_of.epoch and "
-            "as_of.valid_window with the new offset. An offset alone resolves new "
-            "coordinates and can see versions recorded since. A store without version writes "
-            "answers time arguments with version_read_unavailable. (#810)"
+            "Search the packs that you can read with hybrid vector, BM25 and graph search, "
+            "ranked by relevance. When results_truncated is true, continue from next_offset. If "
+            "the response has as_of, send its known_seq, epoch and valid_window in place of "
+            "valid_at and known_at. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -102,14 +76,8 @@ logger = logging.getLogger(__name__)
                     # null is the same as omission (#585).
                     "type": ["string", "null"],
                     "description": (
-                        "Search a family of packs with one value. Members are the packs "
-                        "you can read whose id equals this value or starts with it "
-                        "followed by '-', '.' or '_' (\"conv\" takes \"conv-a\", not "
-                        "\"convx\"). Packs you cannot read never join. Joined with "
-                        "pack_ids (union). Wins over auto_pack. A family with no readable "
-                        "pack returns empty results and a warning; it never widens to all "
-                        "your packs. Null is the same as omission. Must not end with '-', "
-                        "'.' or '_'. (#585)"
+                        "One value for a family of packs: the pack with this id and ids that "
+                        "start with it plus '-', '.' or '_'."
                     ),
                 },
                 "auto_pack": {
@@ -119,7 +87,7 @@ logger = logging.getLogger(__name__)
                 },
                 "include_unpackaged": {
                     "type": "boolean",
-                    "description": ("IGNORED (#147). Reads are always scoped to the packs you can read, and data belonging to no pack is outside every scope. Passing true returns a warning, not unpackaged rows."),
+                    "description": "IGNORED (#147). Only packs that you can read are searched.",
                     "default": False,
                 },
                 "include_pack_provenance": {
@@ -129,7 +97,7 @@ logger = logging.getLogger(__name__)
                 },
                 "include_canonical_ids": {
                     "type": "boolean",
-                    "description": "Resolve each result against the graph (exact lookup) and attach canonical pack_id/node_id/node_type/space/document_id, plus canonical source/relation/target for graph edges. Unresolvable ids are reported as unresolved, never substituted.",
+                    "description": "Look up each result in the graph and attach its canonical ids.",
                     "default": True,
                 },
                 "valid_at": {
@@ -167,6 +135,54 @@ logger = logging.getLogger(__name__)
             },
             "required": ["question"],
         },
+    },
+    details=(
+        "Hybrid vector + BM25 + graph search with RRF reranking. "
+        "A string inside a result's text, metadata or graph_context is cut only "
+        "when it is longer than 4000 characters; a `truncation` key with the cut "
+        "paths and original lengths appears only on a result with a cut or a "
+        "transformed text. Identifier places (a result's "
+        "node_id and canonical, graph_context anchor_id, edge_endpoints and edge) "
+        "and object keys are not cut. A cut source result has a source locator only "
+        "when its current scoped source row proves that it retains the full text. "
+        "Use ontology_get_source_range to read that source by UTF-8 byte range. "
+        "full_text_unavailable appears only on a result whose text is cut or "
+        "transformed and that has no locator. "
+        "When the response would pass its size budget, "
+        "results are dropped from the tail: `total` is the number of results "
+        "returned, `results_truncated` is true, `omitted_results` is the number "
+        "dropped, and `next_offset` resumes the same query window. If no result can be "
+        "returned within the budget, the response is "
+        "{\"error\": \"response_too_large\", \"message\": ...}. (#511) "
+        "pack_family names a family of packs with one value: the packs you can read "
+        "whose id equals it or starts with it followed by '-', '.' or '_' "
+        "(\"conv\" takes \"conv-a\", not \"convx\"). Packs you cannot read never join. "
+        "It is joined with pack_ids. A family with no readable pack returns empty "
+        "results and a warning; it never widens to all your packs. (#585) "
+        "In a store with version writes, every leg returns only the versions that are "
+        "valid in their period at valid_at (default: now) as the store knew them at "
+        "known_at (default: now). The response then has an as_of block, and a revision "
+        "result has a version block. To read the next window of the same versions, drop "
+        "valid_at and known_at and give as_of.known_seq, as_of.epoch and "
+        "as_of.valid_window with the new offset. An offset alone resolves new "
+        "coordinates and can see versions recorded since. A store without version writes "
+        "answers time arguments with version_read_unavailable. (#810)"
+    ),
+    argument_details={
+        "pack_family": (
+            "Search a family of packs with one value. Members are the packs "
+            "you can read whose id equals this value or starts with it "
+            "followed by '-', '.' or '_' (\"conv\" takes \"conv-a\", not "
+            "\"convx\"). Packs you cannot read never join. Joined with "
+            "pack_ids (union). Wins over auto_pack. A family with no readable "
+            "pack returns empty results and a warning; it never widens to all "
+            "your packs. Null is the same as omission. Must not end with '-', "
+            "'.' or '_'. (#585)"
+        ),
+        "include_unpackaged": (
+            "IGNORED (#147). Reads are always scoped to the packs you can read, and data belonging to no pack is outside every scope. Passing true returns a warning, not unpackaged rows."
+        ),
+        "include_canonical_ids": "Resolve each result against the graph (exact lookup) and attach canonical pack_id/node_id/node_type/space/document_id, plus canonical source/relation/target for graph edges. Unresolvable ids are reported as unresolved, never substituted.",
     },
     order=3,
     # #150: WRITE, not READ, despite the read-shaped name and writes=False
@@ -506,12 +522,8 @@ def ontology_query(
     "ontology_impact",
     {
         "description": (
-            "Analyse the I1–I7 impact of a change to a node. affected_nodes lists at most 20 "
-            "neighbours; affected_nodes_truncated is true when more exist. affected_spaces and "
-            "the triggered impacts come from the first 50 neighbours, so a space can come from "
-            "a neighbour that is not listed; affected_spaces_truncated is true when more than "
-            "50 exist. graph_error means that the graph could not be read, so empty lists do "
-            "not mean that nothing is affected."
+            "Analyse the I1–I7 impact of a change to a node: affected neighbours, spaces and "
+            "impact categories. The lists are capped. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -526,6 +538,14 @@ def ontology_query(
             "required": ["node_id"],
         },
     },
+    details=(
+        "Analyse the I1–I7 impact of a change to a node. affected_nodes lists at most 20 "
+        "neighbours; affected_nodes_truncated is true when more exist. affected_spaces and "
+        "the triggered impacts come from the first 50 neighbours, so a space can come from "
+        "a neighbour that is not listed; affected_spaces_truncated is true when more than "
+        "50 exist. graph_error means that the graph could not be read, so empty lists do "
+        "not mean that nothing is affected."
+    ),
     order=7,
     # #65: analyse() persists a row via ImpactEngine -> save_impact() (SQL
     # INSERT into impact_records), so this "analysis" tool must be lock-covered
@@ -570,10 +590,8 @@ def ontology_impact(
     "ontology_lever_simulate",
     {
         "description": (
-            "Simulate downstream outcome changes from a lever movement. Lists at most 20 outcome "
-            "relations and 10 concepts, ordered by relation and node id; "
-            "predicted_outcome_changes_truncated and affected_concepts_truncated are true when "
-            "more exist. graph_error means that the graph could not be read."
+            "Simulate which outcomes and concepts change when a lever moves. The lists are "
+            "capped. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -591,6 +609,12 @@ def ontology_impact(
             "required": ["lever_id", "direction", "magnitude"],
         },
     },
+    details=(
+        "Simulate downstream outcome changes from a lever movement. Lists at most 20 outcome "
+        "relations and 10 concepts, ordered by relation and node id; "
+        "predicted_outcome_changes_truncated and affected_concepts_truncated are true when "
+        "more exist. graph_error means that the graph could not be read."
+    ),
     order=8,
     # #65: lever_simulate() persists a row via ImpactEngine -> save_simulation()
     # (SQL INSERT into lever_simulations); same rationale as ontology_impact above.

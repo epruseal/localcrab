@@ -278,7 +278,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | | `schema_pack_install` | 도메인 스키마 팩 설치 |
 | | `schema_pack_uninstall` | 스키마 팩 제거 |
 | **하니스** | `harness_promotion_apply` | CrabHarness PromotionPackage 적용 (`dry_run` 지원) |
-| **디스커버리** | `tool_search` | 도구 카탈로그 부분 문자열 검색 — catalog fingerprint 포함, 실행 권한은 부여하지 않음 (#135) |
+| **디스커버리** | `tool_search` | 도구 카탈로그 검색과 도구 하나의 전체 계약 조회. 도구 목록에는 짧은 설명만 있다 (#135, #531) |
 
 > ReBAC/identity/promotion_promote/billing_get_usage 등 MCP 툴은 실사용 이력이 없어 죽은 코드로 삭제됐습니다(git history에 보존, 필요 시 복원). `opencrab/mcp/tools.py`는 더 이상 존재하지 않으며, 핸들러는 `opencrab/mcp/tools/`(graph.py/query.py/pack.py/schema.py/harness.py/catalog.py) 아래로 물리 분할됐습니다. 참고로 과금 자체(`opencrab.billing.hooks.BillingHooks`, `billing_events` 테이블)는 별개로 계속 살아 있고 `ontology_add_node`/`ontology_add_edge`/`ontology_query`/`pack_create`/`pack_ingest`/`harness_promotion_apply`에서 배선되어 있습니다. 삭제된 것은 `billing_get_usage` 같은 조회용 MCP 툴 노출뿐입니다.
 
