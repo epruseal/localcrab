@@ -166,7 +166,7 @@ def test_a_record_of_the_question_is_not_the_answer(asked):
 def test_a_record_that_adds_hangul_to_the_last_word_is_not_the_answer(ending):
     """기록의 마지막 낱말에 다른 말이 붙으면 그 낱말은 맞지 않는다. 나머지가 모두 맞으면 기록으로 본다."""
     question = "zephyr 장비의 최근 점검 이력"
-    texts = {"talks": [question + ending], "handbook": ["zephyr 이력 표"], "third": ["최근 점검"]}
+    texts = {"talks": [question + ending], "handbook": ["zephyr 이력 표"], "third": ["최근 점검"], "fourth": ["최근 점검"]}
     assert choose(question, texts) == ("handbook", ["zephyr", "이력"])
 
 
