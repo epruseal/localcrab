@@ -284,9 +284,9 @@ def test_the_summary_names_every_changed_type(load, capsys):  # noqa: F811
     assert "other-kinds" not in line
 
 
-def test_an_installed_type_comes_before_the_override_table(packs, capsys):
+def test_an_installed_type_comes_before_the_override_table(packs, capsys, tmp_path):
     assert resolve_node_space_type("resource", "Law") == NODE_TYPE_OVERRIDE["Law"] != ("resource", "Law")
-    built = Pack("law", "법령")
+    built = Pack("law", "법령", out_root=tmp_path)
     built.node("n1", "법", "Law", "concept")
     built.validate()
     assert "remap 함정" in capsys.readouterr().out
