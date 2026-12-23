@@ -4544,7 +4544,7 @@ class _SqlGraphStoreBase(abc.ABC):
             " SELECT e.from_id, e.relation, e.to_id, e.from_type, e.to_type, e.properties"
             f" FROM k CROSS JOIN {self._table('graph_edges')} e"
             " WHERE e.from_id = k.f AND e.relation = k.r AND e.to_id = k.t"
-            " UNION ALL SELECT n.node_id, NULL, NULL, n.node_type, NULL, n.properties"
+            " UNION ALL SELECT n.node_id, NULL, n.space_id, n.node_type, NULL, n.properties"
             f" FROM {self._table('graph_nodes')} n WHERE n.node_id IN (SELECT f FROM k UNION SELECT t FROM k)", params))
         edges, nodes = {}, {}
         for from_id, relation, to_id, from_type, to_type, raw in found:
@@ -4554,7 +4554,7 @@ class _SqlGraphStoreBase(abc.ABC):
             if relation is not None:
                 edges[(from_id, relation, to_id)] = (from_type, to_type, props)
             elif is_valid_node_type_label(from_type):
-                nodes[from_id] = (from_type, props)
+                nodes[from_id] = (from_type, _merge_space(props, to_id))  # 노드 행의 셋째 열은 공간이다
         return edges, nodes
 
     def _export_nodes_where(

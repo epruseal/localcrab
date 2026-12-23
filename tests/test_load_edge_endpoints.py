@@ -160,15 +160,15 @@ def test_an_old_edge_to_a_node_of_another_pack_is_kept_and_a_new_one_is_refused(
 # ───────────────────── 정하지 못하면 멈춘다 ─────────────────────
 
 
-def _without_space(load, node_id, label="CITES"):  # noqa: F811
-    """공간 없는 노드와 그 노드로 가는 엣지를 적재기를 거치지 않고 둔다."""
+def _without_space(load, node_id, label="CITES", node_type="Unlisted"):  # noqa: F811
+    """공간 없는 노드(유형도 문법에 없다)와 그 노드로 가는 엣지를 적재기를 거치지 않고 둔다."""
     env, shared = load.env, getattr(load.env, "shared", None)
     with nullcontext() if shared is None else shared_write_unit(env.sql):
         if shared is not None:
             shared.validate_pack_writes({PACK: shared.pack_incarnation(PACK)})
             shared._uow.requested_pack = PACK
-        env.graph.upsert_node("Dataset", node_id, {"pack_id": PACK, "title": "t"})
-        env.graph.upsert_edge("Document", "a1", "cites", "Dataset", node_id, {"pack_id": PACK, "source_label": label})
+        env.graph.upsert_node(node_type, node_id, {"pack_id": PACK, "title": "t"})
+        env.graph.upsert_edge("Document", "a1", "cites", node_type, node_id, {"pack_id": PACK, "source_label": label})
     assert not env.graph.get_nodes_by_id(node_id)[0].get("space")
 
 
@@ -180,9 +180,26 @@ def test_a_stored_endpoint_without_a_space_stops_the_load(load):  # noqa: F811
     with pytest.raises(pack_load.EdgeEndpointUnresolvedError, match=ANCHOR):
         _round(load, pair, edges)
     assert ("a1", "cites", ANCHOR) in load.live()["edges"]
-    # 노드 입력이 공간을 말하면 적재가 끝까지 간다.
-    counts, left = _round(load, [*pair, _node(ANCHOR, node_type="Dataset")], edges)
-    assert counts == (2, 0, 0) and ("a1", "cites", ANCHOR) in left
+
+
+@pytest.mark.parametrize("given", [{}, {"space": "evidence", "node_type": "Evidence"}])
+def test_a_stored_endpoint_without_a_space_has_the_space_of_its_type(load, monkeypatch, given):  # noqa: F811
+    """입력이 공간을 다르게 적고 그 노드의 저장이 실패해도 관계가 바뀌지 않는다. 바뀌면 마감이 옛 엣지를 지운다(#1103)."""
+    pair = [_node("a1"), _node("a2")]
+    assert load.nodes(pair) == (2, 0, 0)
+    _without_space(load, ANCHOR, node_type="Dataset")
+    real = load.env.builder.add_node
+
+    def add_node(space, node_type, node_id, *args, **kwargs):
+        if node_id == ANCHOR:
+            raise OSError("injected")
+        return real(space, node_type, node_id, *args, **kwargs)
+
+    monkeypatch.setattr(load.env.builder, "add_node", add_node)
+    nodes = [*pair, _node(ANCHOR, **{"node_type": "Dataset", **given})]
+    counts, left = _round(load, nodes, [_edge("e1", "a1", "a2"), _edge("e2", "a1", ANCHOR)])
+    assert counts == (2, 0, 0)
+    assert {key for key in left if ANCHOR in key} == {("a1", "cites", ANCHOR)}
 
 
 @pytest.mark.parametrize("space", ["", None, "nowhere"])
@@ -248,6 +265,7 @@ class _Rows:
 
 
 _STORED, _BLANK = {"space": "resource", "node_type": "Document"}, {"node_type": "Document"}
+_UNLISTED = {"node_type": "Unlisted"}
 
 
 @pytest.mark.parametrize(("rows", "given", "expected"), [
@@ -255,9 +273,11 @@ _STORED, _BLANK = {"space": "resource", "node_type": "Document"}, {"node_type": 
     ([_STORED], ("evidence", "TextUnit"), ("resource", "Document")),
     ([], ("evidence", "TextUnit"), ("evidence", "TextUnit")),
     ([], None, None),
-    ([_BLANK], ("evidence", "TextUnit"), ("evidence", "TextUnit")),
+    ([_BLANK], ("evidence", "TextUnit"), ("resource", "Document")),
+    ([_BLANK], None, ("resource", "Document")),
+    ([_UNLISTED], ("evidence", "TextUnit"), ("evidence", "TextUnit")),
     ([_STORED, _STORED], ("evidence", "TextUnit"), ("evidence", "TextUnit")),
-    ([dict(_BLANK, space=5)], ("evidence", "TextUnit"), ("evidence", "TextUnit")),
+    ([dict(_BLANK, space=5)], ("evidence", "TextUnit"), ("resource", "Document")),
 ])
 def test_which_space_an_endpoint_gets(rows, given, expected):
     id_map = {} if given is None else {"n": given}
@@ -268,7 +288,7 @@ def test_which_space_an_endpoint_gets(rows, given, expected):
     assert id_map == ({} if given is None else {"n": given})
 
 
-@pytest.mark.parametrize("rows", [[_BLANK], [dict(_BLANK, space="")], [_STORED, _STORED]])
+@pytest.mark.parametrize("rows", [[_UNLISTED], [dict(_UNLISTED, space="")], [_STORED, _STORED]])
 def test_a_stored_endpoint_that_gives_no_space_is_an_error(rows):
     with pytest.raises(pack_load.EdgeEndpointUnresolvedError):
         pack_load._endpoint_reader(_Rows(n=rows), {})("n")
