@@ -146,7 +146,7 @@ def test_apply_deletes_only_the_old_rows_of_the_two_events(store, monkeypatch, b
 def test_a_stopped_run_keeps_its_batches_and_the_next_one_goes_on(store, monkeypatch, error, committed):
     monkeypatch.setattr(audit_prune, "BATCH", 4)
     store.seed()
-    real, calls = audit_prune._AuditTable.delete, []
+    real, calls = audit_prune._AuditTable.delete_rows, []
 
     def stop(self, before, ids):
         calls.append(len(ids))
@@ -156,11 +156,11 @@ def test_a_stopped_run_keeps_its_batches_and_the_next_one_goes_on(store, monkeyp
             real(self, before, ids)
         raise error
 
-    monkeypatch.setattr(audit_prune._AuditTable, "delete", stop)
+    monkeypatch.setattr(audit_prune._AuditTable, "delete_rows", stop)
     got = store.run("--apply", code=1)
     assert got["deleted"] == 8 and got["error"] in ("injected", "KeyboardInterrupt")
     assert "다시" in got["next"] and "빠졌을 수" in got["next"]  # 커밋 뒤에 끊긴 묶음은 수에 없다.
-    monkeypatch.setattr(audit_prune._AuditTable, "delete", real)
+    monkeypatch.setattr(audit_prune._AuditTable, "delete_rows", real)
     left = 2 if committed else 6
     assert store.run()["rows"] == left
     assert store.run("--apply")["deleted"] == left
@@ -205,7 +205,7 @@ def test_only_the_rows_that_still_match_are_deleted(store):
         rows = [row for row in docs.get_audit_log(limit=100_000) if str(row["timestamp"]).startswith("2001")]
     ids = [row["event_id"] for row in rows if row["event_type"] in KEPT or row["details"]["n"] in ("at", "after")]
     with audit_prune._open(get_settings(), "rw") as table:
-        assert table.delete(BEFORE, ids) == table.delete(BEFORE, []) == 0
+        assert table.delete_rows(BEFORE, ids) == table.delete_rows(BEFORE, []) == 0
     assert store.rows() == before
 
 

@@ -68,7 +68,7 @@ class _AuditTable:
             f"SELECT event_id, timestamp FROM {self.name} WHERE {self.where}{later}"  # noqa: S608
             " ORDER BY timestamp LIMIT :lim", params)]
 
-    def delete(self, before: datetime, event_ids: list[str]) -> int:
+    def delete_rows(self, before: datetime, event_ids: list[str]) -> int:
         chosen, transform = self.dialect.in_string_array("event_id", ":ids")
         return self.write(f"DELETE FROM {self.name} WHERE {chosen} AND {self.where}",  # noqa: S608
                           self._params(before) | {"ids": transform(event_ids)})
@@ -162,7 +162,7 @@ def prune(settings: Any, before: datetime) -> Iterator[int]:
     with _open(settings, "rw") as table:
         deleted, since = 0, None
         while rows := table.oldest(before, since):
-            deleted += table.delete(before, [event_id for event_id, _at in rows])
+            deleted += table.delete_rows(before, [event_id for event_id, _at in rows])
             since = rows[-1][1]
             yield deleted
             if len(rows) < BATCH:
