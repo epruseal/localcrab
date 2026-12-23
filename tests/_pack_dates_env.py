@@ -89,14 +89,18 @@ def old_edge(conn: Any, source: tuple[str, str], relation: str, target: tuple[st
                  "VALUES (?, ?, ?, ?, ?, ?)", (*source, relation, *target, json.dumps(props)))
 
 
-def cross_edge(e: Any, source: str, target: str) -> None:
-    """다른 팩이 소유한 엣지를 이 팩의 노드에 잇는다. 옛 저장소에 있는 모양이다."""
-    ends, props = (("Document", source), ("Document", target)), {"pack_id": OTHER, "owner_id": e.user_id}
+def store_edge(e: Any, source: tuple[str, str], relation: str, target: tuple[str, str], props: dict[str, Any]) -> None:
+    """끝 노드가 다른 팩의 것인 엣지를 배치에 맞게 넣는다. 저장소의 쓰기는 단일 파일에서만 이런 엣지를 거부한다."""
     if getattr(e.sql, "shared_file", None) is None:
-        e.graph.upsert_edge(*ends[0], "cites", *ends[1], props)
+        e.graph.upsert_edge(*source, relation, *target, props)
         return
     with shared_write_unit(e.sql) as conn:
-        old_edge(conn, ends[0], "cites", ends[1], props)
+        old_edge(conn, source, relation, target, props)
+
+
+def cross_edge(e: Any, source: str, target: str) -> None:
+    """다른 팩이 소유한 엣지를 이 팩의 노드에 잇는다. 옛 저장소에 있는 모양이다."""
+    store_edge(e, ("Document", source), "cites", ("Document", target), {"pack_id": OTHER, "owner_id": e.user_id})
 
 
 class DatesEnv:
