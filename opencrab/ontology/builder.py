@@ -1007,6 +1007,7 @@ class OntologyBuilder:
                 raise identity_rejection("edge", from_id, reason)
 
         # --- Graph write ---
+        edge_changed = True
         if missing:
             # Endpoint node absent -> refuse the write instead of inventing a type.
             logger.warning(
@@ -1018,7 +1019,9 @@ class OntologyBuilder:
         elif self._neo4j is not None and self._neo4j.available:
             try:
                 try:
-                    ok = self._neo4j.upsert_edge(from_type, from_id, relation, to_type, to_id, props)
+                    ok = self._neo4j.upsert_edge(
+                        from_type, from_id, relation, to_type, to_id, props, return_receipt=True)
+                    edge_changed = getattr(ok, "operation", None) != "idempotent"
                 except EdgeIdentityConflict:
                     if not replace_own:
                         raise
@@ -1123,7 +1126,8 @@ class OntologyBuilder:
         else:
             output["stores"]["docs"] = "unavailable"
 
-        if store_write_succeeded(output["stores"], "graph"):
+        # The loader sends every edge again. An edge that the graph already held is not a change (#504).
+        if edge_changed and store_write_succeeded(output["stores"], "graph"):
             record_pack_write(self._sql, pack_id, ingested=True, row=pack_row)
         logger.info("Edge added: %s/%s -[%s]-> %s/%s", from_space, from_id, relation, to_space, to_id)
         return output

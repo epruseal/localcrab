@@ -63,7 +63,7 @@ def env(request, tmp_path, monkeypatch):
 
 
 def _load_edges(env):
-    ids = {"a": ("resource", "Document"), "b": ("resource", "Document")}
+    ids = {key: ("resource", "Document") for key in ("a", "b", "n1", "n2")}
     assert env.load_edges([edge_row("e1", "b", "a")], ids)[0] == 1
 
 
@@ -114,6 +114,62 @@ def test_single_sqlite_records_inside_the_write_unit(tmp_path, monkeypatch, name
         e.close()
 
 
+def test_the_same_input_twice_moves_nothing(env):
+    """증분 적재의 세 단계와 마감을 같은 입력으로 다시 돌리면 어느 시각도 바뀌지 않는다."""
+    ids = {key: ("resource", "Document") for key in ("a", "b", "n1", "n2")}
+
+    def load():
+        env.load_nodes([node_row("n1"), node_row("n2")])
+        assert env.load_edges([edge_row("e1", "b", "a"), edge_row("e2", "n1", "n2")], ids)[0] == 2
+        env.load_chunks([chunk_row("c1", "one")])
+        env.finalize()
+
+    load()
+    assert env.moved() == {PACK: IN}
+    age(env.sql)
+    load()
+    assert env.moved() == {}
+
+
+def test_repeated_edge_moves_nothing_and_a_replaced_edge_does(env):
+    assert env.edge("a", "b")["stores"]["graph"] == "ok"
+    assert env.moved() == {}
+    with principal_scope(env.principal):
+        out = env.builder.add_edge("resource", "a", "cites", "resource", "b", {"note": "new"}, pack_id=PACK,
+                                   origin="server", replace_own=True)
+    assert out["replaced"] is True, out
+    assert env.moved() == {PACK: IN}
+
+
+@pytest.mark.parametrize("name", [*CONTENT_WRITES, "finalize"])
+@pytest.mark.parametrize("layout", ["five", pytest.param("pg", marks=needs_pg)])
+def test_every_write_leaves_a_recreated_pack_alone(tmp_path, monkeypatch, layout, name):
+    """내용과 시각을 따로 쓰는 배치에서, 그사이 다시 만든 팩의 시각은 바뀌지 않는다."""
+    import opencrab.execution._sql as execution_sql
+
+    e = DatesEnv(layout, tmp_path / "store", monkeypatch)
+    later = "2021-01-01 00:00:00" + ("" if e.sql._is_sqlite else "+00")
+    real, records = execution_sql.write_connection, []
+
+    def recreated(sql):
+        records.append(1)
+        monkeypatch.setattr(execution_sql, "write_connection", real)
+        age(sql, created_at=later)
+        monkeypatch.setattr(execution_sql, "write_connection", recreated)
+        return real(sql)
+
+    try:
+        monkeypatch.setattr(execution_sql, "write_connection", recreated)
+        (CONTENT_WRITES.get(name) or REMOVALS[name][0])(e)
+        monkeypatch.setattr(execution_sql, "write_connection", real)
+        assert records
+        row = times(e.sql)[PACK]
+        assert (row["ingested_at"], row["updated_at"]) == (OLD, OLD)
+    finally:
+        monkeypatch.setattr(execution_sql, "write_connection", real)
+        e.close()
+
+
 def test_anchor_write_is_not_content(env):
     """앵커는 팩 자체의 기록이다. 내용을 넣지 않은 팩의 주입일은 비어 있다."""
     with principal_scope(env.principal):
@@ -134,6 +190,19 @@ def test_incremental_chunks_move_only_on_change(env):
     result = env.load_chunks([{**rows[0], "document_id": "b"}, chunk_row("c2", "changed")])
     assert result[2] == 1, result
     assert env.moved() == {PACK: IN}
+
+
+def test_chunk_metadata_change_with_a_failed_source_write(env, monkeypatch):
+    """벡터만 바뀌고 원문 쓰기가 실패한 배치도 시각을 남긴다. 원자 단위는 둘 다 되돌린다."""
+    env.load_chunks([chunk_row("c1", "one")])
+    age(env.sql)
+
+    def fail(*_a, **_k):
+        raise RuntimeError("store failure")
+
+    monkeypatch.setattr(env.docs, "rewrite_source_metadata", fail)
+    env.load_chunks([{**chunk_row("c1", "one"), "document_id": "b"}])
+    assert env.moved() == ({} if env.atomic else {PACK: IN})
 
 
 @pytest.mark.parametrize("incremental", [False, True])
@@ -227,6 +296,61 @@ def test_delete_pack_touches_the_other_pack_only_when_it_loses_rows(env, cross):
     assert env.moved() == ({**expected, OTHER: OUT} if cross else expected)
 
 
+@pytest.mark.parametrize("layout", ["five", pytest.param("pg", marks=needs_pg)])
+def test_delete_marks_only_what_it_removed(tmp_path, monkeypatch, layout):
+    """축마다 지우는 배치는 실제로 행을 잃은 팩에만 시각을 남긴다."""
+    e = DatesEnv(layout, tmp_path / "store", monkeypatch)
+    try:
+        with principal_scope(e.principal):
+            create_pack(e.sql, e.user_id, "empty")
+        e.cross_edge("o1", "a")
+        age(e.sql)
+        e.delete("empty")
+        assert e.moved() == {}
+
+        def fail(*_a, **_k):
+            raise RuntimeError("store failure")
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(e.docs, "delete_node_doc", fail)
+            e.delete()
+        assert e.graph.get_node("Document", "a") is not None
+        assert e.moved() == {PACK: OUT}  # 벡터와 원문은 지웠다. 그래프는 보류했다.
+        age(e.sql)
+        real = e.graph.delete_node
+
+        def recreated(*args):
+            age(e.sql, created_at="2021-01-01 00:00:00" + ("" if e.sql._is_sqlite else "+00"))
+            return real(*args)
+
+        monkeypatch.setattr(e.graph, "delete_node", recreated)
+        with principal_scope(e.principal):
+            pack_load.delete_pack(PACK, e.graph, e.docs, e.vec, sql=e.sql, resume=True)
+        assert e.graph.get_node("Document", "a") is None
+        assert {(r["ingested_at"], r["updated_at"]) for r in times(e.sql).values()} == {(OLD, OLD)}
+    finally:
+        e.close()
+
+
+def test_owner_lookup_reads_no_whole_table(tmp_path, monkeypatch):
+    e = DatesEnv("five", tmp_path / "store", monkeypatch)
+    try:
+        plans = []
+        for store in (e.graph, e.docs):
+            real = store._fetch_all
+
+            def explain(sql, params=None, _real=real):
+                plans.extend(str(tuple(row)) for row in _real(f"EXPLAIN QUERY PLAN {sql}", params))
+                return _real(sql, params)
+
+            monkeypatch.setattr(store, "_fetch_all", explain)
+        e.cross_edge("o1", "a")
+        assert pack_load._other_owners(e.graph, e.docs, {("resource", "a")}, PACK) == [OTHER]
+        assert any("doc_nodes" in plan for plan in plans) and not [p for p in plans if "SCAN" in p], plans
+    finally:
+        e.close()
+
+
 def test_status_and_visibility_keep_the_ingest_time(env):
     begin_pack_creation(env.sql, env.user_id, "p3")
     age(env.sql)
@@ -273,6 +397,24 @@ def test_failed_store_writes_do_not_move_times(env, monkeypatch):
         monkeypatch.setattr(env.docs, "upsert_source", fail)
         env.source("s2")
         assert env.moved() == {}
+
+
+@needs_pg
+def test_loader_refuses_an_open_postgresql_unit(tmp_path, monkeypatch):
+    """이미 연 단위에서는 잠금 순서를 지킬 수 없으므로 아무것도 쓰지 않고 거부한다."""
+    e = DatesEnv("pg-unit", tmp_path / "store", monkeypatch)
+    try:
+        path, live = e.file([node_row("n1")]), e.live()
+        with principal_scope(e.principal), e.sql._pg_uow.unit_of_work():
+            with pytest.raises(RuntimeError, match="inside a PostgreSQL unit"):
+                pack_load.load_nodes_incremental(PACK, path, e.builder, {}, live["nodes"], e.graph, e.docs,
+                                                 live["doc_node_spaces"], vec=e.vec, sql=e.sql)
+            with pytest.raises(RuntimeError, match="inside a PostgreSQL unit"):
+                e.finalize(drop_nodes=["b"])
+        assert e.graph.get_node("Document", "b") is not None
+        assert e.moved() == {}
+    finally:
+        e.close()
 
 
 def test_atomic_write_and_time_roll_back_together(env, monkeypatch):
@@ -444,9 +586,11 @@ def test_fork_moves_only_the_copy(request, monkeypatch, backend, versions):
         real = getattr(module, name)
 
         def run(*args, **kw):
-            age(e.sql) if not _in_unit(e) else _age_inside(e)
+            # PostgreSQL의 포크는 복제한 저장소의 단위에 쓴다. ``e.sql``로 보면 그 단위의 팩 행 잠금을 기다린다.
+            used = SimpleNamespace(sql=args[0] if name == "_import_vectors" else args[3].sql)
+            age(used.sql) if not _in_unit(used) else _age_inside(used)
             out = real(*args, **kw)
-            steps[name] = _moved_inside(e) if _in_unit(e) else moved(e.sql)
+            steps[name] = _moved_inside(used) if _in_unit(used) else moved(used.sql)
             return out
 
         monkeypatch.setattr(module, name, run)
@@ -498,24 +642,33 @@ def _moved_inside(e):
     return out
 
 
-def test_plain_fork_without_a_unit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recreated", [False, True])
+def test_plain_fork_without_a_unit(tmp_path, monkeypatch, recreated):
     """다섯 파일 배치의 포크도 마지막 벡터 복사까지 시각을 남긴다."""
     e = DatesEnv("five", tmp_path / "store", monkeypatch)
     try:
-        real, seen = forkmod._import_vectors, []
+        real, copy, seen = forkmod._import_vectors, e.vec.import_vectors, []
+
+        def imported(*args, **kw):
+            out = copy(*args, **kw)
+            if recreated:
+                age(e.sql, created_at="2021-01-01 00:00:00")
+            return out
 
         def run(*args, **kw):
             age(e.sql)
             out = real(*args, **kw)
-            seen.append(e.moved())
+            seen.append({p for p, row in times(e.sql).items() if row["ingested_at"] != OLD})
             return out
+
+        monkeypatch.setattr(e.vec, "import_vectors", imported)
 
         monkeypatch.setattr(forkmod, "_import_vectors", run)
         with principal_scope(e.principal):
             out = forkmod.fork_pack(e.sql, e.graph, e.docs, e.vec, None, e.builder, principal=e.principal,
                                     src_pack_id=PACK, new_pack_id="copy")
         assert out.get("status") == "ok", out
-        assert seen == [{"copy": IN}]
+        assert seen == [set() if recreated else {"copy"}]
     finally:
         e.close()
 
@@ -608,6 +761,54 @@ def test_concurrent_writes_to_one_pack_finish(pgv, kinds):
         for job in [pool.submit(write, n, kind) for n, kind in enumerate(kinds)]:
             job.result(timeout=60)
     assert moved(pgv.sql) == {PACK: IN}
+
+
+def test_delete_and_writes_to_the_other_pack_finish(pgv):
+    """한 팩의 삭제가 다른 팩의 행에도 시각을 남긴다. 그 팩에 쓰는 단위와 서로 기다리지 않는다."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from opencrab.ontology.builder import OntologyBuilder
+    from opencrab.ontology.query import HybridQuery
+    from opencrab.pack.source_writer import write_source
+    from opencrab.stores._pg_uow import PgUnitOfWork
+    from opencrab.stores.pg_doc_store import PgDocStore
+    from opencrab.stores.pg_graph_store import PGGraphStore
+    from opencrab.stores.pg_vector_store import PgVectorStore
+    from tests._version_pg_env import DIM, VEC, embed
+
+    uow = PgUnitOfWork(pgv.engine)
+    sql = SQLStore(pgv.url, engine=pgv.engine, pg_uow=uow)
+    graph = PGGraphStore(pgv.engine, schema=pgv.schema, pg_uow=uow)
+    docs = PgDocStore(pgv.engine, schema=pgv.schema, pg_uow=uow)
+    vec = PgVectorStore(pgv.engine, embed, dim=DIM, collection_name=VEC, pg_uow=uow)
+    builder = OntologyBuilder(graph, docs, sql, vec=vec)
+    with principal_scope(pgv.principal):
+        for key in ("o1", "o2"):
+            builder.add_node("resource", "Document", key, {"title": key}, pack_id=OTHER)
+
+    def write():
+        with principal_scope(pgv.principal):
+            for i in range(12):
+                key = f"w{i}"
+                assert builder.add_node("resource", "Document", key, {"title": key}, pack_id=OTHER)[
+                    "stores"]["graph"] == "ok"
+                write_source(sql, HybridQuery(vec, graph, doc_store=docs), docs, vec, graph=graph, text="body",
+                             source_id=f"s{i}", pack_id=OTHER)
+
+    def delete():
+        with principal_scope(pgv.principal):
+            for i in range(4):
+                pack = f"gone{i}"
+                create_pack(sql, pgv.user_id, pack)
+                builder.add_node("resource", "Document", pack, {"title": pack}, pack_id=pack)
+                cross_edge(pgv, "o1", pack)
+                pack_load.delete_pack(pack, graph, docs, vec, sql=sql)
+                assert get_pack(sql, pack) is None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for job in [pool.submit(write), pool.submit(delete)]:
+            job.result(timeout=90)
+    assert moved(pgv.sql) == {OTHER: IN}
 
 
 # --- 원문 색인과 벡터 캐시 ---------------------------------------------------------------------------
@@ -790,6 +991,33 @@ def test_backfill_marks_the_packs_that_gained_rows(tmp_path, monkeypatch):
         out = CliRunner().invoke(main, ["packs", "backfill-pack-id", "--apply"])
         assert out.exit_code == 0, out.output
         assert e.moved() == {PACK: IN}
+    finally:
+        config.get_settings.cache_clear()
+        e.close()
+
+
+def test_backfill_succeeds_when_the_registry_cannot_be_opened(tmp_path, monkeypatch):
+    """행은 이미 저장됐다. 시각을 남기지 못해도 명령은 성공이고 경고를 낸다."""
+    from click.testing import CliRunner
+
+    from opencrab import config
+    from opencrab.cli import main
+
+    e = DatesEnv("five", tmp_path / "store", monkeypatch)
+    try:
+        monkeypatch.setenv("STORAGE_MODE", "local")
+        config.get_settings.cache_clear()
+        e.graph.upsert_node("Agent", "loose", {"source_path": f"/data/packs/{PACK}/x.md"})
+
+        def fail(_cfg):
+            raise RuntimeError("secret detail")
+
+        monkeypatch.setattr("opencrab.stores.factory.make_sql_store", fail)
+        out = CliRunner().invoke(main, ["packs", "backfill-pack-id", "--apply"])
+        assert out.exit_code == 0, out.output
+        assert "times were not recorded: RuntimeError" in out.output and "secret detail" not in out.output
+        assert e.graph.get_node("Agent", "loose")["pack_id"] == PACK
+        assert e.moved() == {}
     finally:
         config.get_settings.cache_clear()
         e.close()

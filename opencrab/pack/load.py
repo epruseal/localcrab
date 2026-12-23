@@ -77,7 +77,7 @@ from opencrab.pack.normalize import (
     transform_node,
     with_chunk_space,
 )
-from opencrab.pack.ownership import record_pack_write
+from opencrab.pack.ownership import get_pack, record_pack_write
 from opencrab.pack.write_gate import IdentityWriteRejectedError, authorize, authorize_delete
 from opencrab.stores._pg_uow import common_pg_uow
 from opencrab.stores._single_file import is_single_file
@@ -182,6 +182,10 @@ def _chunk_transaction(pg_uow, shared, sql=None):
 
 def _loader_shared_entry(sql, principal, pack_name, *, docs, graph=None, vec=None,
                          node_indexes=False, incremental=False):
+    pg_uow = getattr(sql, "_pg_uow", None)
+    if pg_uow is not None and pg_uow.active:
+        # 이미 연 단위에서는 그래프 잠금, 팩 행의 순서를 지킬 수 없다(#504).
+        raise RuntimeError("pack loader cannot run inside a PostgreSQL unit of work")
     stores = [docs, sql]
     if graph is not None:
         stores.append(graph)
@@ -235,39 +239,65 @@ def _loader_write_unit(shared, sql, principal, pack_name, incarnation, *,
         raise
 
 
-def _other_owners(graph, docs, keys, pack_name) -> list[str]:
-    """노드 ``keys``((space, node_id))를 지우면 함께 지워지는 엣지와 노드 문서의 다른 소유 팩(#504).
+def _other_owner_map(graph, docs, keys, pack_name) -> tuple[dict[str, set[str]], dict[tuple[str, str], str]]:
+    """노드 ``keys``((space, node_id))에 닿는 엣지와 그 노드 문서 가운데 다른 팩이 소유한 것(#504).
 
-    ``docs``가 None이면 엣지만 본다. 지우기 전에 부른다.
+    첫 값은 노드 id마다 엣지의 소유 팩이고 둘째 값은 노드 문서마다 소유 팩이다. ``docs``가 None이면 엣지만
+    본다. 지우기 전에 부른다.
     """
-    owners: set = set()
+    edges: dict[str, set[str]] = {}
+    twins: dict[tuple[str, str], str] = {}
     keys = set(keys)
+
+    def other(owner):
+        return isinstance(owner, str) and owner and owner != pack_name
+
     for batch in _batched(sorted({node_id for _space, node_id in keys}), 250):
+        members = set(batch)
         froms, from_params = _in_names("fid", batch)
         tos, to_params = _in_names("tid", batch)
-        owners.update(row[0] for row in graph._fetch_all(
-            f"SELECT DISTINCT {graph._dialect.json_get_safe('properties', 'pack_id')} "
-            f"FROM {graph._table('graph_edges')} WHERE from_id IN ({froms}) OR to_id IN ({tos})",
-            {**from_params, **to_params}))
+        owner = graph._dialect.json_get_safe("properties", "pack_id")
+        for row in graph._fetch_all(
+            f"SELECT DISTINCT from_id, to_id, {owner} FROM {graph._table('graph_edges')} "
+            f"WHERE (from_id IN ({froms}) OR to_id IN ({tos})) AND {owner} <> :pack",
+            {**from_params, **to_params, "pack": pack_name}):
+            if other(row[2]):
+                for node_id in {row[0], row[1]} & members:
+                    edges.setdefault(node_id, set()).add(row[2])
         if docs is None:
             continue
+        # 기본 키가 (space, node_id)이므로 공간을 함께 준다. id만 주면 표 전체를 읽는다.
         names, params = _in_names("nid", batch)
+        spaces, space_params = _in_names("spc", sorted({space for space, node_id in keys if node_id in members}))
+        owner = docs._dialect.json_get_safe("properties", "pack_id")
         for row in docs._fetch_all(
-            f"SELECT space, node_id, {docs._dialect.json_get_safe('properties', 'pack_id')} AS owner "
-            f"FROM {docs._table('doc_nodes')} WHERE node_id IN ({names})", params):
-            if (docs._row_get(row, "space"), docs._row_get(row, "node_id")) in keys:
-                owners.add(docs._row_get(row, "owner"))
-    return sorted(o for o in owners if isinstance(o, str) and o and o != pack_name)
+            f"SELECT space, node_id, {owner} AS owner FROM {docs._table('doc_nodes')} "
+            f"WHERE space IN ({spaces}) AND node_id IN ({names}) AND {owner} <> :pack",
+            {**params, **space_params, "pack": pack_name}):
+            key = (docs._row_get(row, "space"), docs._row_get(row, "node_id"))
+            if key in keys and other(docs._row_get(row, "owner")):
+                twins[key] = docs._row_get(row, "owner")
+    return edges, twins
+
+
+def _other_owners(graph, docs, keys, pack_name) -> list[str]:
+    """노드 ``keys``를 한 트랜잭션에서 지울 때 행을 잃는 다른 팩(#504)."""
+    edges, twins = _other_owner_map(graph, docs, keys, pack_name)
+    return sorted(set(twins.values()).union(*edges.values()))
+
+
+def _pack_rows(sql, pack_ids) -> list[dict[str, Any]]:
+    """등록된 팩의 등록부 행. 지우기 전에 읽어, 그사이 다시 만든 팩에 시각을 남기지 않게 한다(#504)."""
+    return [row for pack_id in sorted(pack_ids) if (row := get_pack(sql, pack_id)) is not None]
 
 
 def _delete_graph_node(graph, sql, pack_row, node_type, node_id) -> bool:
     """노드와 닿는 엣지를 지우고, 내용이 줄어든 팩마다 시각을 남긴다(#504)."""
-    others = _other_owners(graph, None, {(None, node_id)}, pack_row["pack_id"])
+    others = _pack_rows(sql, _other_owners(graph, None, {(None, node_id)}, pack_row["pack_id"]))
     deleted = graph.delete_node(node_type, node_id)
     if deleted:
-        record_pack_write(sql, pack_row["pack_id"], ingested=False, row=pack_row)
-        for other in others:
-            record_pack_write(sql, other, ingested=False)
+        for row in (pack_row, *others):
+            record_pack_write(sql, row["pack_id"], ingested=False, row=row)
     return deleted
 
 
@@ -2016,8 +2046,8 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
         ).rowcount
         if changed != 1:
             raise RuntimeError("delete operation changed during transaction")
-        for other in changed_packs if atomic else (pack_name, *changed_packs):
-            record_pack_write(sql, other, ingested=False)
+        for changed in changed_packs if atomic or not any(result) else (pack_name, *changed_packs):
+            record_pack_write(sql, changed, ingested=False)
         if atomic:
             conn.execute("DELETE FROM pack_delete_active WHERE pack_id=? AND incarnation=?", (pack_name, journal["incarnation"]))
             if conn.execute("DELETE FROM packs WHERE pack_id=? AND incarnation=?", (pack_name, journal["incarnation"])).rowcount != 1:
@@ -2270,11 +2300,12 @@ def delete_pack(
         def _commit_axis(name: str, entry: dict) -> None:
             axes[name] = entry
             delete_journal.save_journal(data_dir, pack_name, journal, **({"timeout": lock_timeout} if lock_timeout is not None else {}))
-            # #504: 등록부 행이 남는 배치다. 축마다 남겨서 도중에 멈춘 삭제도 반영한다.
-            record_pack_write(sql, pack_name, ingested=False, row=row)
-            if name in ("node_twin_loop", "graph_nodes"):
-                for other in changed_packs:
-                    record_pack_write(sql, other, ingested=False)
+
+        def _removed(count: int | None, others=()) -> None:
+            # #504: 등록부 행이 남는 배치다. 지운 자리마다 남겨서 도중에 멈춘 삭제도 반영한다.
+            # None은 몇 개를 지웠는지 모르는 벡터 삭제다. 지웠을 수 있으므로 남긴다.
+            for changed in ([row] if count != 0 else []) + [r for r in other_rows if r["pack_id"] in others]:
+                record_pack_write(sql, changed["pack_id"], ingested=False, row=changed)
 
         # ── graph_nodes/node_twin_loop 공용 조회: pack_id == pack_name 인 노드 ──
         #
@@ -2311,7 +2342,9 @@ def delete_pack(
             """,
             {"pack": pack_name},
         )
-        changed_packs = _other_owners(graph, docs, {(space, node_id) for _type, node_id, space in rows}, pack_name)
+        edge_owners, twin_owners = _other_owner_map(
+            graph, docs, {(space, node_id) for _type, node_id, space in rows}, pack_name)
+        other_rows = _pack_rows(sql, set(twin_owners.values()).union(*edge_owners.values()))
 
         # ── 드리프트 감지용 라이브 카운트(PR #360 리뷰 지적 1) ──
         #
@@ -2457,11 +2490,16 @@ def delete_pack(
         # 설계 그대로다 — 구현 커밋(`2999bd8`)에서 누락됐던 것을 채운다.
         if not _axis_done("node_twin_loop") or rows:
             any_doc_failed = False
+            own_twins, losers = 0, set()
             for _node_type, node_id, space in rows:
                 try:
-                    docs.delete_node_doc(space, node_id)
+                    if docs.delete_node_doc(space, node_id):
+                        owner = twin_owners.get((space, node_id))
+                        own_twins += owner is None
+                        losers |= {owner} - {None}
                 except Exception:
                     any_doc_failed = True
+            _removed(own_twins, losers)
             _commit_axis(
                 "node_twin_loop",
                 {"done": not any_doc_failed, "clean": not any_doc_failed},
@@ -2477,6 +2515,7 @@ def delete_pack(
             chunk_vec_del, kind, vec_confirmed = _delete_pack_vectors(
                 pack_name, vec, vec_available
             )
+            _removed(chunk_vec_del)
             _commit_axis(
                 "vectors",
                 {"done": vec_confirmed, "clean": vec_confirmed, "count": chunk_vec_del},
@@ -2509,6 +2548,7 @@ def delete_pack(
                 f"DELETE FROM {docs._table('doc_nodes')} WHERE {dn_pack_pred}",
                 {"pack": pack_name},
             )
+            _removed(doc_node_extra_del)
 
             chunk_sql_del = 0
             if vectors_done:
@@ -2530,6 +2570,7 @@ def delete_pack(
                         raise RuntimeError("doc store lacks source-state delete boundary")
                     deleted = delete_sources(batch)
                     chunk_sql_del += deleted
+                    _removed(deleted)
             _commit_axis(
                 "doc_node_extra_and_sources",
                 {"done": vectors_done, "count": doc_node_extra_del + chunk_sql_del},
@@ -2556,6 +2597,7 @@ def delete_pack(
         ):
             any_graph_failed = False
             graph_deleted = 0
+            losers = set()
             for node_type, node_id, _space in rows:
                 # delete_node: 노드 + 관련 엣지 cascade. bool을 돌려준다
                 # (_sql_graph_base.py 4백엔드 통일 계약, "Returns True iff the node
@@ -2570,6 +2612,8 @@ def delete_pack(
                     log.warning("노드 삭제 오류(%s) %s/%s: %s", pack_name, node_type, node_id, exc)
                 if deleted:
                     graph_deleted += 1
+                    losers |= edge_owners.get(node_id, set())
+            _removed(graph_deleted, losers)
             node_del += graph_deleted
             _commit_axis("graph_nodes", {"done": not any_graph_failed, "count": graph_deleted})
         # elif _axis_done("graph_nodes"): 이미 done 인 축은 이번 호출에서 아무
@@ -4379,12 +4423,12 @@ def load_chunks_incremental(
                     with (write_unit() if atomic else contextlib.nullcontext()):
                         updated = _vec_meta_update(vec, chunk_id, meta, pack_name)
                         if updated:
+                            ingested()  # 원자 단위가 아니면 아래 원문 쓰기가 실패해도 벡터는 이미 바뀌었다.
                             state_reader = getattr(docs, "read_source_state_exact", None)
                             metadata_rewriter = getattr(docs, "rewrite_source_metadata", None)
                             if not (callable(state_reader) and callable(metadata_rewriter)):
                                 raise RuntimeError("doc store lacks source-state rewrite boundary")
                             metadata_rewriter(chunk_id, meta, state_reader(chunk_id))
-                            ingested()
                     if updated:
                         c_meta += 1
                     else:

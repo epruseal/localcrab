@@ -1841,12 +1841,13 @@ def packs_backfill_pack_id(
                     from opencrab.pack.ownership import record_pack_write
                     from opencrab.stores.factory import make_sql_store
 
-                    sql = make_sql_store(cfg)
                     try:
-                        for pack_id in sorted(gained):
-                            record_pack_write(sql, pack_id, ingested=True)
-                    finally:
-                        sql.close()
+                        with contextlib.closing(make_sql_store(cfg)) as sql:
+                            for pack_id in sorted(gained):
+                                record_pack_write(sql, pack_id, ingested=True)
+                    except Exception as exc:  # noqa: BLE001 -- the rows are already stored
+                        err_console.print(
+                            f"[yellow]Pack write times were not recorded: {type(exc).__name__}[/yellow]")
             finally:
                 graph.close()
 
