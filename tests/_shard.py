@@ -9,7 +9,7 @@ pytest 플러그인으로 쓴다. 조각마다 전체를 모은 뒤 자기 몫�
 
 명령으로도 쓴다::
 
-    python -m pytest --collect-only -q -o addopts= tests/ > suite.txt
+    python -m pytest --collect-only -q --disable-warnings -o addopts= tests/ > suite.txt
     python -m tests._shard check suite.txt records/*.json
     python -m tests._shard durations records/*.json
 
@@ -113,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tests._shard")
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser("check", help="조각들이 전체를 정확히 한 번 돌렸는지 확인한다")
-    check.add_argument("suite", type=Path, help="pytest --collect-only -q의 출력")
+    check.add_argument("suite", type=Path, help="pytest --collect-only -q --disable-warnings의 출력")
     check.add_argument("records", nargs="+", type=Path)
     durations = commands.add_parser("durations", help="이 실행의 시간으로 durations.json을 다시 쓴다")
     durations.add_argument("records", nargs="+", type=Path)
