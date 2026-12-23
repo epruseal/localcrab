@@ -482,10 +482,11 @@ class PgVectorStore:
         ).fetchall()
         return {row[0]: row[1] for row in rows}
 
-    def delete(self, ids: list[str]) -> None:
+    def delete(self, ids: list[str]) -> int | None:
+        """``ids``의 벡터를 지우고 실제로 지운 행 수를 낸다. 드라이버가 세지 않았으면 ``None``이다."""
         self._require_available()
         if not ids:
-            return
+            return 0
         from sqlalchemy import text
 
         params: dict[str, Any] = {}
@@ -495,10 +496,11 @@ class PgVectorStore:
             params[pname] = _id
             names.append(f":{pname}")
         with self._pg_connection(write=True) as conn:
-            conn.execute(
+            deleted = conn.execute(
                 text(f"DELETE FROM {self._table} WHERE node_id IN ({', '.join(names)})"),
                 params,
-            )
+            ).rowcount
+        return None if deleted < 0 else deleted
 
     def reset_collection(self) -> None:
         """컬렉션 비우기(파괴적). DROP이 아닌 DELETE — 동시 리더가 "no such
