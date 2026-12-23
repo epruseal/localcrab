@@ -51,7 +51,7 @@ def api(rest, data_dir):  # noqa: F811
 
     class Api:
         def __init__(self):
-            self.client, self.ctx, self.pack_id = client, ctx, pack_id
+            self.client, self.ctx, self.pack_id, self.headers = client, ctx, pack_id, headers
 
         def post(self, path, body, *, headers=json_headers):
             raw = body if isinstance(body, str) else json.dumps(body)

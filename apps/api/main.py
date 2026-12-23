@@ -48,6 +48,7 @@ from opencrab.common.graph_identity import (
 )
 from opencrab.common.json_walk import MAX_REQUEST_DEPTH, nested_deeper_than
 from opencrab.config import get_settings
+from opencrab.grammar.meanings import GrammarNameError
 from opencrab.grammar.validator import describe_grammar
 from opencrab.locking import close_quietly, write_lock
 from opencrab.mcp.tools import client_error_text, safe_tool_error
@@ -799,10 +800,17 @@ def get_status(
 
 
 @app.get("/api/manifest")
-def get_manifest(auth: AuthContext = Depends(require_auth)) -> dict[str, Any]:
+def get_manifest(
+    space: str | None = None,
+    relation: str | None = None,
+    auth: AuthContext = Depends(require_auth),
+) -> dict[str, Any]:
     ctx = get_context()
     _meter_call(ctx, auth, "/api/manifest")
-    return describe_grammar()
+    try:
+        return describe_grammar(space, relation)
+    except GrammarNameError as exc:
+        raise HTTPException(status_code=422, detail=exc.payload()) from exc
 
 
 @app.post("/api/ingest")

@@ -177,7 +177,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab ingest <path>` | 파일을 벡터와 문서 스토어에 인제스트 (`--recursive`, `--extension`(기본 `.txt,.md,.py`), `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3. `--pack-id`나 경로로 정한 팩이 도중에 지워지고 다시 만들어지면 남은 파일은 실패다(단일 SQLite, `extract`도 같다) |
 | `opencrab extract <path>` | LLM으로 노드와 엣지를 추출해 그래프에 적재 (`--recursive`, `--extension`(기본 `.md,.txt,.py`), `--model`, `--dry-run`, `--api-key`, `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3 |
 | `opencrab query "<질문>"` | 하이브리드 검색 (`--spaces`, `--limit`, `--offset`, `--pack-id`, `--pack-family`(같은 계열 팩 묶음, #585), `--auto-pack`, `--show-pack`/`--hide-pack`, `--include-unpackaged`(무시됨, #147), `--json-output`, `--json-envelope`, 시점 좌표 `--valid-at`, `--known-at`과 다음 창 재현 `--known-seq`, `--epoch`, `--valid-window`(#810, #868)) |
-| `opencrab manifest` | MetaOntology 전체 문법 출력 (`--json-output`) |
+| `opencrab manifest` | MetaOntology 전체 문법 출력 (`--json-output`). `--space`나 `--relation`을 주면 그 이름의 뜻을 출력한다 |
 | `opencrab ocr <path>` | 이미지/문서 OCR (easyocr/tesseract/metadata 백엔드, `--backend`, `--lang`, `-o/--output`)[^media] |
 | `opencrab image-context <path>` | 이미지 CLIP 스타일 증거 컨텍스트 빌드 (`--backend`, `--model-name`, `-o/--output`)[^media] |
 | `opencrab export-neo4j-pack` | 그래프 스냅샷을 OpenCrab Pack v1 JSONL로 내보내기 (`--output` 필수, `--pack-id`, `--node-limit`, `--edge-limit`) |
@@ -256,7 +256,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 
 | 그룹 | 툴 | 설명 |
 |------|----|------|
-| **문법·노드** | `ontology_manifest` | MetaOntology OS 전체 문법 반환 |
+| **문법·노드** | `ontology_manifest` | MetaOntology OS 전체 문법 반환. `space`나 `relation`을 주면 그 이름의 뜻과 방향, 표준 용어를 반환 |
 | | `ontology_add_node` | 문법 검증 후 노드 추가/업데이트 |
 | | `ontology_add_edge` | 문법 검증 후 방향 엣지 추가 |
 | **조회** | `ontology_query` | 벡터+BM25+그래프 하이브리드 검색 (RRF 재랭킹, pack 필터). 결과 문자열 길이 상한과 응답 예산은 [ARCHITECTURE.md 11절](docs/ARCHITECTURE.md#11-질의-응답-크기-처리-511) |
@@ -493,9 +493,25 @@ opencrab serve
 
 팩 적재는 `lever`에서 `outcome`으로 가는 `stabilizes`와 `policy`에서 `lever`로 가는 `constrains`를 같은 관계로 보존합니다. 다른 공간쌍의 기존 정규화는 유지합니다. 기존 적재 데이터는 자동으로 바뀌지 않습니다.
 
+### 이름의 뜻과 표준 용어
+
+같은 관계 이름도 공간쌍마다 뜻이 다릅니다. 비슷한 관계 가운데 고를 때는 뜻을 먼저 조회합니다. 조회 방법은 MCP의 `ontology_manifest(space=..., relation=...)`, REST의 `GET /api/manifest?space=...&relation=...`, 아래 명령이고 세 답은 같습니다.
+
+```bash
+opencrab manifest --relation supports
+opencrab manifest --space evidence --json-output
+```
+
+- 관계의 뜻은 시작 노드를 주어로 읽습니다. `note`에는 헷갈리기 쉬운 다른 관계가 있습니다.
+- `standard`는 SKOS, PROV-O 등의 대응 용어이고 `prefixes`에 IRI가 있습니다. 뜻이 맞는 용어가 없으면 이 키가 없습니다. 노드 유형에 용어가 있으면 공간의 용어 대신 씁니다. 용어는 저장된 노드와 엣지에 적지 않습니다.
+- `subclass_of`의 `standard`는 양 끝의 유형을 조건으로 단 목록입니다. 양 끝이 `Class`이면 `rdfs:subClassOf`이고 전이적입니다. 양 끝이 `Concept`이나 `Topic`이면 `skos:broader`입니다. 그 밖에는 대응이 없습니다.
+- 없는 이름을 주면 오류 `unknown_grammar_name`과 쓸 수 있는 이름의 목록을 받습니다.
+
+관찰이 자료나 행위자를 가리키면 `evidence`에서 `resource`로 `cites`, `evidence`에서 `subject`로 `mentions`를 씁니다. 링크인지 첨부인지는 `cites` 엣지의 속성 `kind`에 `link`나 `attachment`로 적고, 둘 다이면 목록으로 적습니다. 관찰이 자료의 일부이면 `resource`에서 `evidence`로 `contains`입니다. 팩 파일의 `TextUnit` 노드는 적재할 때 `concept`의 `Topic`이 되므로 이 두 관계를 쓸 수 없습니다. 팩 파일에서는 `Evidence`나 `LogEntry`를 씁니다.
+
 ### 문법 확장
 
-`opencrab/grammar/manifest.py`의 `META_EDGES`·`SPACES`·`NODE_TYPES`를 수정해 도메인별 엣지 관계와 노드 타입을 추가할 수 있습니다. 기존 공개 문법은 `opencrab manifest`로 확인하세요.
+노드 타입과 엣지 관계는 `opencrab/grammar/manifest.py`의 `SPACES`와 `META_EDGES`에 더합니다. 뜻은 `opencrab/grammar/meanings.py`에 함께 적습니다. 새 공간쌍이면 `opencrab/pack/schema.py`의 `FIX`에 대표 관계도 적습니다. 빠뜨리면 시험이 실패합니다. 추출기가 모델에 주는 글은 이 표들에서 만들어집니다.
 
 ---
 

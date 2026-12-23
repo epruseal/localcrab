@@ -130,6 +130,8 @@ FIX: dict[tuple[str, str], str] = {
     ("concept", "policy"): "governs",
     ("policy", "concept"): "scopes",
     ("resource", "resource"): "cites",
+    ("evidence", "resource"): "cites",
+    ("evidence", "subject"): "mentions",
 }
 
 # 적재기가 방향을 뒤집어 저장하는 공간쌍. 생산자는 라벨을 그대로 두고

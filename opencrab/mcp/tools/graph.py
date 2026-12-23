@@ -48,28 +48,37 @@ def _drop_decode_errors(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]
     "ontology_manifest",
     {
         "description": (
-            "Return the full MetaOntology OS grammar: spaces, meta-edges, "
-            "impact categories, and active metadata layers."
+            "Return the MetaOntology OS grammar: spaces, node types, and the relations each "
+            "space pair accepts. Pass space, relation, or both to get what they mean instead, "
+            "with the direction of each relation. Use it before you choose between similar relations."
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "space": {
+                    "type": "string",
+                    "description": "Space whose node types and relations to explain.",
+                },
+                "relation": {
+                    "type": "string",
+                    "description": "Relation to explain in every space pair that accepts it.",
+                },
+            },
             "required": [],
         },
     },
     order=0,
     access=AccessTier.READ,
 )
-def ontology_manifest() -> dict[str, Any]:
-    """
-    Return the full MetaOntology OS grammar.
-
-    Includes spaces, meta-edges, impact categories, and active metadata
-    layers.
-    """
+def ontology_manifest(space: str | None = None, relation: str | None = None) -> dict[str, Any]:
+    """Return the full grammar, or the meanings for ``space`` and ``relation``."""
+    from opencrab.grammar.meanings import GrammarNameError
     from opencrab.grammar.validator import describe_grammar
 
-    return describe_grammar()
+    try:
+        return describe_grammar(space, relation)
+    except GrammarNameError as exc:
+        return exc.payload()
 
 
 def _plan_add_node(

@@ -1443,16 +1443,47 @@ def query(
 # ---------------------------------------------------------------------------
 
 
+def _print_meanings(meanings: dict[str, Any]) -> None:
+    def line(name: str, entry: dict[str, Any]) -> None:
+        standard = entry.get("standard", "")
+        if isinstance(standard, list):
+            standard = "; ".join(
+                f"{case['term']} from {' or '.join(case['from_type'])} to {' or '.join(case['to_type'])}"
+                for case in standard
+            )
+        click.echo(name + (f" ({standard})" if standard else ""))
+        click.echo(f"    {entry['meaning']}")
+        if "note" in entry:
+            click.echo(f"    {entry['note']}")
+
+    if "space" in meanings:
+        line(meanings["space"]["name"], meanings["space"])
+        for node_type in meanings["space"]["node_types"]:
+            line(node_type["name"], node_type)
+    for edge in meanings["relations"]:
+        line(f"{edge['from_space']} {edge['relation']} {edge['to_space']}", edge)
+
+
 @main.command()
+@click.option("--space", default=None, help="Explain one space: its node types and its relations.")
+@click.option("--relation", default=None, help="Explain one relation in every space pair that accepts it.")
 @click.option("--json-output", is_flag=True, default=False)
-def manifest(json_output: bool) -> None:
-    """Print the full MetaOntology OS grammar."""
+def manifest(space: str | None, relation: str | None, json_output: bool) -> None:
+    """Print the MetaOntology OS grammar, or the meaning of a space or a relation."""
+    from opencrab.grammar.meanings import GrammarNameError
     from opencrab.grammar.validator import describe_grammar
 
-    grammar = describe_grammar()
+    try:
+        grammar = describe_grammar(space, relation)
+    except GrammarNameError as exc:
+        raise click.UsageError(str(exc)) from exc
 
     if json_output:
         click.echo(json.dumps(grammar, indent=2))
+        return
+
+    if space is not None or relation is not None:
+        _print_meanings(grammar)
         return
 
     console.print(
