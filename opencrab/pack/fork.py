@@ -102,6 +102,7 @@ from opencrab.pack.ownership import (
     get_pack,
     mark_pack_partial,
     mark_pack_ready,
+    record_pack_write,
     validate_pack_id_format,
 )
 from opencrab.pack.source_writer import write_source
@@ -416,7 +417,10 @@ def _import_vectors(
     returns fewer ids than records, ``_ImportShortfallError`` rolls back the whole unit.
     """
     if incarnation is None:
-        return vector.import_vectors(records, pack_id=dst)
+        landed = vector.import_vectors(records, pack_id=dst)
+        if landed:
+            record_pack_write(sql, dst, ingested=True)
+        return landed
     from opencrab.pack.write_gate import authorize_fork_copy
     from opencrab.stores.sql_store import shared_write_unit
 
@@ -430,6 +434,7 @@ def _import_vectors(
         missing = [r["id"] for r in records if r["id"] not in landed_set]
         if missing:
             raise _ImportShortfallError(len(landed_set), len(records))
+        record_pack_write(sql, dst, ingested=True)
         return landed
 
 

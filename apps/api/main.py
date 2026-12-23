@@ -1313,8 +1313,8 @@ def list_edges(
 def _pack_view(row: dict[str, Any], user_id: str) -> dict[str, Any]:
     """Narrow an ``opencrab.pack.ownership`` registry row to the five-field
     screen contract (design #149 §5.2/§5.3). ``owner_id``, ``status``,
-    ``description``, ``forked_from`` and the timestamps are never forwarded
-    -- see the design note for why each is excluded. ``title`` falls back to
+    ``description`` and ``forked_from`` are never forwarded -- see the design
+    note for why each is excluded. The list adds the times itself (#504). ``title`` falls back to
     ``pack_id`` when the registry column is NULL/empty so the display-name
     fallback lives in exactly one place (the server), not in the client.
     ``is_owner`` is a display-only derivation, not an authorization
@@ -1334,10 +1334,13 @@ def list_packs(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
-    from opencrab.pack.ownership import list_packs_for
+    from opencrab.pack.ownership import list_packs_for, pack_origin_fields
 
     rows = list_packs_for(ctx.sql, auth.principal)
-    packs = sorted((_pack_view(row, auth.user_id) for row in rows), key=lambda p: p["pack_id"])
+    packs = sorted(
+        ({**_pack_view(row, auth.user_id), **pack_origin_fields(row, auth.user_id)} for row in rows),
+        key=lambda p: p["pack_id"],
+    )
     _meter_call(ctx, auth, "/api/packs")
     return {"packs": packs}
 

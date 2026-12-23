@@ -95,6 +95,10 @@ export interface OcPack {
   visibility: PackVisibility
   is_default: boolean
   is_owner: boolean
+  // Only the list has these (#504). ISO 8601 UTC, or null when the time is not known.
+  created_at?: string | null
+  ingested_at?: string | null
+  updated_at?: string | null
 }
 
 /* ── Status ──────────────────────────────────────────────── */

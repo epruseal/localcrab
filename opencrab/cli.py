@@ -1567,11 +1567,16 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
 
 @packs.command("list")
 def packs_list() -> None:
-    """List packs found under <local_data_dir>/packs/."""
+    """List packs found under <local_data_dir>/packs/.
+
+    A line per pack follows the table: is_owner, created_at, ingested_at and
+    updated_at from the pack registry (#504). The times are UTC. null is not known.
+    """
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
     from opencrab.ontology.pack_registry import load_pack_registry
-    from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
+    from opencrab.pack.ownership import list_packs_for, pack_origin_fields
+    from opencrab.pack.read_scope import assert_registry_covers_graph
 
     # #147: auto_pack candidate selection (pack_selection.resolve_packs)
     # already filters by scope, sourcing its candidates from the SQL packs
@@ -1601,8 +1606,8 @@ def packs_list() -> None:
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")
         raise SystemExit(1) from exc
-    scope = read_scope(sql, principal)
-    registry = [p for p in load_pack_registry(cfg.local_data_dir) if p.pack_id in scope]
+    rows = {row["pack_id"]: pack_origin_fields(row, principal.user_id) for row in list_packs_for(sql, principal)}
+    registry = [p for p in load_pack_registry(cfg.local_data_dir) if p.pack_id in rows]
     if not registry:
         console.print(f"[yellow]No packs under {cfg.local_data_dir}/packs/[/yellow]")
         return
@@ -1627,6 +1632,12 @@ def packs_list() -> None:
             str(pack.path),
         )
     console.print(table)
+    # The table has no room for three timestamps on a narrow terminal.
+    for pack in registry:
+        fields = " ".join(
+            f"{name}={json.dumps(value).strip(chr(34))}" for name, value in rows[pack.pack_id].items()
+        )
+        console.print(f"{pack.pack_id}: {fields}", markup=False, highlight=False, soft_wrap=True)
 
 
 @packs.command("show")
@@ -1794,6 +1805,19 @@ def packs_backfill_pack_id(
                     "receipt": asdict(receipt),
                     **plan,
                 }
+                # #504: the rows now belong to these packs. A missing registry file has no pack row.
+                gained = {r["proposed_pack_id"] for r in plan["records"]
+                          if "pack_id" in r["allowed_properties_delta"]["set"]}
+                if gained and (Path(cfg.local_data_dir) / "opencrab.db").exists():
+                    from opencrab.pack.ownership import record_pack_write
+                    from opencrab.stores.factory import make_sql_store
+
+                    sql = make_sql_store(cfg)
+                    try:
+                        for pack_id in sorted(gained):
+                            record_pack_write(sql, pack_id, ingested=True)
+                    finally:
+                        sql.close()
             finally:
                 graph.close()
 

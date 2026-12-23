@@ -252,7 +252,7 @@ def test_delete_waits_for_graph_lock(db):  # noqa: F811
     pids = {}
 
     def before(conn, cursor, statement, parameters, context, many):
-        if statement.startswith('SELECT incarnation FROM packs') and statement.endswith('FOR UPDATE'):
+        if statement.startswith('SELECT pg_advisory_xact_lock'):
             pids.setdefault('waiter', conn.connection.driver_connection.get_backend_pid())
 
     blocked = False

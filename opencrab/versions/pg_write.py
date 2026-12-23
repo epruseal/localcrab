@@ -15,7 +15,7 @@ from sqlalchemy import text
 
 from opencrab.pack.ownership import PackNotFoundError
 from opencrab.pack.write_gate import authorize
-from opencrab.stores._pg_uow import PgUnitOfWork, common_pg_uow
+from opencrab.stores._pg_uow import PgUnitOfWork, common_pg_uow, lock_graph
 from opencrab.versions import admin_pg, pg_schema, write
 from opencrab.versions.errors import TRIGGER_ERRORS, VersionWriteError
 from opencrab.versions.loader_build import LoaderBuild, check_order
@@ -112,11 +112,6 @@ def require_layout(conn: Any, stores: write._Stores) -> None:
             'path': f'{pg_schema.quoted(schema)}, pg_catalog, {pg_schema.quoted(extension)}, pg_temp'})
 
 
-def lock_graph(conn: Any, graph: Any) -> None:
-    conn.execute(text('SELECT pg_advisory_xact_lock(:namespace, :key)'),
-                 {'namespace': graph.GRAPH_WRITE_NAMESPACE, 'key': graph.GRAPH_WRITE_KEY})
-
-
 @contextmanager
 def transaction(stores: write._Stores, *, preview: bool = False) -> Iterator[Statements]:
     unit = stores.sql._pg_uow
@@ -133,7 +128,7 @@ def transaction(stores: write._Stores, *, preview: bool = False) -> Iterator[Sta
 
 def incarnation(db: Statements, pack: str, *, lock: bool = False) -> int:
     query = 'SELECT incarnation FROM packs WHERE pack_id = ?'
-    row = db.execute(query + (' FOR SHARE' if lock else ''), (pack,)).fetchone()
+    row = db.execute(query + (' FOR NO KEY UPDATE' if lock else ''), (pack,)).fetchone()
     if row is None:
         raise PackNotFoundError(pack)
     return int(row[0])
@@ -142,10 +137,10 @@ def incarnation(db: Statements, pack: str, *, lock: bool = False) -> int:
 @contextmanager
 def writing(stores: write._Stores, pack: str, generation: int, principal: Any) -> Iterator[Statements]:
     with transaction(stores) as db:
+        lock_graph(db.conn, stores.graph)  # 그래프 잠금, 팩 행의 순서다(``PgUnitOfWork.lock_pack``).
         if incarnation(db, pack, lock=True) != generation:
             raise PackNotFoundError(pack)
         authorize(stores.sql, principal, pack)
-        lock_graph(db.conn, stores.graph)
         db.execute('SELECT last_seq FROM record_clock WHERE id = 1 FOR UPDATE').one()
         yield db
 

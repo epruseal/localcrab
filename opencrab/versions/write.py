@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from opencrab.pack.ownership import record_pack_write
 from opencrab.versions import identity as vid
 from opencrab.versions import loader_build as loader_builds
 from opencrab.versions import schema as vschema
@@ -773,6 +774,8 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
             result = _write(wconn, parsed, stores, principal, channel, vectors, current)
             if old is not None:
                 old.finish(wconn, stores)
+                if any(old.counts.values()):
+                    record_pack_write(sql, parsed.pack_id, ingested=False)
                 for source_id in old.sources:
                     migration.sources.pop(source_id)
     except VersionWriteError:
@@ -863,6 +866,7 @@ def _write(conn: sqlite3.Connection, batch: Batch, stores: _Stores, principal: A
     user = getattr(principal, "user_id", None)
     conn.execute("INSERT INTO record_tx (seq, recorded_us, recorded_by, channel) VALUES (?, ?, ?, ?)",
                  (seq, recorded_us, user, channel))
+    record_pack_write(stores.sql, pack, ingested=True)
     if _before_commit_hook is not None:
         _before_commit_hook(conn)
     return {"epoch": planner.epoch, "seq": seq, "recorded_at": _iso(recorded_us), "items": items_out}

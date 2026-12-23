@@ -1001,7 +1001,9 @@ def _manifest_extras() -> dict[str, tuple[list[str], list[str]]]:
     {
         "description": (
             "List content packs loaded in the localcrab ontology graph. Returns pack_id, node count, "
-            "and display title for each pack. Without `query` this is the full list; with `query` the "
+            "and display title for each pack, whether you own it (is_owner), and three UTC times: "
+            "created_at, ingested_at (last write that put content in) and updated_at (last change of any "
+            "kind). null means the time is not known. Without `query` this is the full list; with `query` the "
             "packs are filtered and ranked by deterministic keyword relevance (pack_id, title, "
             "description, keywords/tags/category)."
         ),
@@ -1057,6 +1059,10 @@ def content_pack_list(
       defaulted to 0. ``min_nodes`` is NOT applied (filtering on an unknown
       quantity would be arbitrary) -- every readable pack is returned.
 
+    Each pack also has ``is_owner``, ``created_at``, ``ingested_at`` and
+    ``updated_at`` (#504, see ``ownership.pack_origin_fields``). They come from
+    the registry row, so the list does not read the content for them.
+
     Parameters
     ----------
     min_nodes:
@@ -1077,12 +1083,13 @@ def content_pack_list(
     """
     from opencrab.auth import current_principal
     from opencrab.mcp.tools import _clean_str, _get_context
-    from opencrab.pack.ownership import list_packs_for
+    from opencrab.pack.ownership import list_packs_for, pack_origin_fields
 
     ctx = _get_context()
     graph = ctx["neo4j"]
 
-    registry_rows = list_packs_for(ctx["sql"], current_principal())
+    principal = current_principal()
+    registry_rows = list_packs_for(ctx["sql"], principal)
 
     # Every backend implements list_packs() as a SQL GROUP BY — see
     # opencrab/stores/_graph_protocol.py.
@@ -1121,6 +1128,7 @@ def content_pack_list(
             "pack_id": pid,
             "node_count": node_count,
             "title": display_title or pid,
+            **pack_origin_fields(row, principal.user_id),
             "_raw_title": raw_title,
             "_description": description,
         })
@@ -1170,7 +1178,7 @@ def _display_pack(item: dict[str, Any]) -> dict[str, Any]:
     """Strip the internal scoring-only fields (``_raw_title``/
     ``_description``) an ``enriched`` entry carries, leaving the public
     response shape."""
-    return {"pack_id": item["pack_id"], "node_count": item["node_count"], "title": item["title"]}
+    return {key: value for key, value in item.items() if not key.startswith("_")}
 
 
 def _rank_packs(query: str, enriched: list[dict[str, Any]]) -> list[dict[str, Any]]:

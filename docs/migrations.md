@@ -18,6 +18,7 @@
 12. [PostgreSQL 판본 설치와 복원](#12-postgresql-판본-설치와-복원)
 13. [엣지 팩 색인과 옛 코드로 되돌리기](#13-엣지-팩-색인과-옛-코드로-되돌리기)
 14. [1.4.0에서 2.0.0으로 올리기](#14-140에서-200으로-올리기)
+15. [팩 주입 시각 열과 옛 코드로 되돌리기](#15-팩-주입-시각-열과-옛-코드로-되돌리기)
 
 ## 1. 버전 규칙
 
@@ -56,7 +57,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 0.1.0 | 다섯 파일 배치(`STORAGE_MODE=local`): `graph.db`, `doc_store.db`, `vectors.db`, `opencrab.db`, `billing.db`와 `write.lock`. 벡터가 Chroma이면 `chroma/` 디렉터리가 `vectors.db`를 대신한다. PostgreSQL 통합(`STORAGE_MODE=pg`)과 docker 혼합(`STORAGE_MODE=docker`)도 같은 버전의 배치다 | `VECTOR_BACKEND`, `STORAGE_MODE` |
 | 1.0.0 | 위 배치 전부와 단일 파일 배치. 단일 파일 배치는 root 디렉터리 하나에 `single.db`와 `billing.db`가 있다. 기본은 꺼짐이다 | `SINGLE_SQLITE_FILE`(root 안 `single.db`의 절대 경로) |
 | 1.4.0 | 위 배치 전부와 판본 배치. 단일 SQLite 파일이나 PostgreSQL에 선택 설치하는 판본 표와 보호 트리거, 판본 읽기와 쓰기 도구, `opencrab versions` 명령, 시점 검색 인자(#839~#882). `opencrab versions install` 계획의 `schema_state`로 판정한다. 구조는 [ARCHITECTURE 14절](./ARCHITECTURE.md#14-판본-저장-구조와-켜짐-판정-839882) | 기본은 꺼짐이다. [11절](#11-판본-쓰기-켜기)과 [12절](#12-postgresql-판본-설치와-복원) 참고 |
-| 2.0.0 | `STORAGE_MODE`는 `local`(SQLite 다섯 파일이나 단일 파일)과 `pg`(PostgreSQL)뿐이다. `docker`(Neo4j, MongoDB, Chroma HTTP, PostgreSQL)와 `kuzu` 배치를 지웠다. 남은 두 배치의 파일과 표는 1.4.0과 같다 | 지운 값은 시작할 때 거부한다. [14절](#14-140에서-200으로-올리기) |
+| 2.0.0 | `STORAGE_MODE`는 `local`(SQLite 다섯 파일이나 단일 파일)과 `pg`(PostgreSQL)뿐이다. `docker`(Neo4j, MongoDB, Chroma HTTP, PostgreSQL)와 `kuzu` 배치를 지웠다. 남은 두 배치의 파일과 표는 1.4.0과 같고 `packs`에 열 `ingested_at`이 더 있다([15절](#15-팩-주입-시각-열과-옛-코드로-되돌리기)) | 지운 값은 시작할 때 거부한다. [14절](#14-140에서-200으로-올리기) |
 
 0.1.0 표기 아래에는 여러 커밋이 있었다. 이 표는 배치의 종류만 가른다. 같은 0.1.0 안의 개별 변경(예: 등록부 복구, 백필)은 각 이슈 문서가 다룬다.
 
@@ -85,6 +86,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | PostgreSQL 판본 설치와 복원 | 판본 표와 보호 트리거, 등록부 세대 열과 적재 기록 표 | 12 |
 | 엣지 팩 색인과 옛 코드로 되돌리기 | SQLite 그래프 저장소의 선택 색인 하나. 명령 없이 첫 그래프 쓰기가 만든다 | 13 |
 | 1.4.0에서 2.0.0 | 코드와 설정값. 남은 배치는 그대로 | 14 |
+| 팩 주입 시각 열 | 팩 등록부의 열 하나. 명령 없이 새 코드가 저장소를 열 때 더한다 | 15 |
 
 모든 절차는 이 틀을 따른다. 틀에 없는 항목은 각 절에서 따로 적는다.
 
@@ -459,3 +461,24 @@ opencrab status
 
 - 검증: 두 버전 출력이 모두 2.0.0이다. `opencrab status`가 모든 저장소 `OK`를 낸다. 읽기 검증 도구가 `RESULT: PASS`를 낸다.
 - 롤백: 서비스를 멈추고 이전 커밋으로 되돌린 뒤 다시 설치한다. 데이터는 바뀌지 않으므로 데이터 롤백은 없다.
+
+## 15. 팩 주입 시각 열과 옛 코드로 되돌리기
+
+팩 등록부 `packs`에 null을 받는 열 `ingested_at`을 더한다(#504). 이관 명령은 없다. 새 코드가 저장소를 처음 열 때 열이 없으면 `ALTER TABLE ... ADD COLUMN`을 한 번 실행한다. 팩 행의 값을 다시 계산하지 않는다. 있던 팩의 값은 비어 있고, 그 팩에 다음에 내용을 넣을 때 채워진다. 값의 뜻은 [팩 계약 문서](./pack-contract-layer.md#팩의-소유-여부와-세-시각-504)에 있다.
+
+- 사전 조건: 데이터 백업이 있다. 다섯 파일 배치는 `opencrab.db`, 단일 파일 배치는 `single.db`, PostgreSQL은 등록부가 있는 DB다.
+- 정지 범위: 저장소를 여는 서비스, 작업자, 타이머와 CLI를 모두 새 코드로 바꾼다. 열이 생긴 뒤에 옛 코드가 남아 있으면 단일 SQLite의 적재와 판본 쓰기가 `unsupported single SQLite object: packs`로 거부된다. 읽기와 단건 쓰기는 그대로 된다.
+- 명령: 서비스를 새 코드로 다시 시작한다.
+- 검증: 아래 문장이 `ingested_at`을 낸다. 팩에 노드 하나를 쓴 뒤 `content_pack_list`에서 그 팩의 `ingested_at`이 지금으로 바뀐다.
+
+```sql
+SELECT name FROM pragma_table_info('packs') WHERE name = 'ingested_at';
+```
+
+- 롤백: 저장소를 여는 프로세스를 모두 멈추고, 옛 코드를 시작하기 전에 열을 지운다. 지운 주입 시각은 되살릴 수 없다. 새 코드가 하나라도 남아 있으면 다음에 저장소를 열 때 열을 다시 만든다. 열이 든 백업을 복원해 옛 코드로 여는 경우도 같다. PostgreSQL은 옛 코드도 이 열을 무시하므로 지우지 않아도 된다.
+
+```sql
+ALTER TABLE packs DROP COLUMN ingested_at;
+```
+
+재현 명령: `pytest tests/test_pack_dates.py -k "column or layout" -q`.

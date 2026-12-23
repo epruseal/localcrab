@@ -235,7 +235,8 @@ _TABLES_SQL = [
         status       VARCHAR(32)  NOT NULL DEFAULT 'ready'
                      CHECK (status IN ('creating', 'partial', 'ready')),
         created_at   TIMESTAMPTZ  DEFAULT NOW(),
-        updated_at   TIMESTAMPTZ  DEFAULT NOW()
+        updated_at   TIMESTAMPTZ  DEFAULT NOW(),
+        ingested_at  TIMESTAMPTZ
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_packs_owner ON packs (owner_id)",
@@ -349,7 +350,8 @@ _TABLES_SQL_SQLITE = [
         status       TEXT NOT NULL DEFAULT 'ready'
                      CHECK (status IN ('creating', 'partial', 'ready')),
         created_at   TEXT DEFAULT (datetime('now')),
-        updated_at   TEXT DEFAULT (datetime('now'))
+        updated_at   TEXT DEFAULT (datetime('now')),
+        ingested_at  TEXT
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_packs_owner ON packs (owner_id)",
@@ -611,14 +613,14 @@ class SQLStore:
     def _current_schema_state(conn: Any) -> dict[str, Any] | None:
         """#691: ``_create_tables()``가 아무것도 바꾸지 않는 SQLite 상태면 빈 dict를, 아니면 None을 돌려준다.
 
-        정적 DDL과 packs 이주의 두 색인이 아무것도 하지 않고, 두 ALTER가 건너뛰는 열이 모두 있어야 한다.
+        정적 DDL과 packs 이주의 두 색인이 아무것도 하지 않고, 세 ALTER가 건너뛰는 열이 모두 있어야 한다.
         """
         from opencrab.stores._sqlite_base import ddl_is_noop
 
         if not ddl_is_noop(conn, [*_TABLES_SQL_SQLITE, _PACKS_ONE_DEFAULT_INDEX_SQLITE, _PACKS_STATUS_INDEX]):
             return None
         columns = {row[1] for row in conn.execute("PRAGMA main.table_info(packs)")}
-        if not {"is_default", "status"} <= columns:
+        if not {"is_default", "status", "ingested_at"} <= columns:
             return None
         return {}
 
@@ -672,6 +674,7 @@ class SQLStore:
         logger.debug("SQL tables ensured.")
         self._migrate_packs_is_default()
         self._migrate_packs_status()
+        self._migrate_packs_ingested_at()
 
     def _migrate_packs_is_default(self) -> None:
         """Additive migration for pre-#148 ``packs`` tables that predate the
@@ -914,6 +917,38 @@ class SQLStore:
                         raise
 
             conn.execute(text(_PACKS_STATUS_INDEX))
+
+    def _migrate_packs_ingested_at(self) -> None:
+        """Add ``packs.ingested_at`` to a table that predates it (#504).
+
+        The value of an existing row stays NULL: the time of its last content write is
+        not known. The next content write sets it. See :meth:`_migrate_packs_status` for
+        the schema scope, the race and the savepoint. To go back to an older build, drop
+        the column first (``docs/migrations.md``): the loader and the version writer of
+        that build refuse a ``packs`` table with a column they do not know.
+        """
+        from sqlalchemy import text
+        from sqlalchemy.exc import DBAPIError
+
+        with self._engine.begin() as conn:
+            if self._is_sqlite:
+                cols = {row[1] for row in conn.execute(text("PRAGMA table_info(packs)"))}
+            else:
+                cols = set(conn.execute(text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'packs' AND table_schema = current_schema()"
+                )).scalars())
+            if "ingested_at" in cols:
+                return
+            kind = "TEXT" if self._is_sqlite else "TIMESTAMPTZ"
+            try:
+                with conn.begin_nested():
+                    conn.execute(text(f"ALTER TABLE packs ADD COLUMN ingested_at {kind}"))
+            except DBAPIError as exc:
+                message = str(getattr(exc, "orig", exc)).lower()
+                if "duplicate column" not in message and "already exists" not in message:
+                    logger.error("packs.ingested_at migration failed: %s", exc)
+                    raise
 
     @contextlib.contextmanager
     def _pg_connection(self, *, write: bool = False):

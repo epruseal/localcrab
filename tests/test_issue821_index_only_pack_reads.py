@@ -360,7 +360,8 @@ def test_content_pack_list_same_with_number_and_string_collision(monkeypatch, tm
         _insert(graph, "dataset:other", _props(pack_id="other", title="Other", description="O"))
         registry = [
             {"pack_id": pid, "owner_id": "u1", "visibility": "private", "title": "",
-             "description": "", "forked_from": None, "created_at": None, "updated_at": None}
+             "description": "", "forked_from": None, "created_at": None, "updated_at": None,
+             "ingested_at": None}
             for pid in ("1", "other")
         ]
         principal = Principal(user_id="u1", is_local=True, disabled=False)

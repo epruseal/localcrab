@@ -24,6 +24,14 @@ def common_pg_uow(*stores: Any) -> PgUnitOfWork | None:
     return actual[0]
 
 
+def lock_graph(conn: Any, graph: Any) -> None:
+    """그래프 쓰기의 전역 잠금을 트랜잭션이 끝날 때까지 잡는다."""
+    from sqlalchemy import text
+
+    conn.execute(text("SELECT pg_advisory_xact_lock(:namespace, :key)"),
+                 {"namespace": graph.GRAPH_WRITE_NAMESPACE, "key": graph.GRAPH_WRITE_KEY})
+
+
 class PgUnitOfWork:
     """한 엔진에서 스레드별 외부 트랜잭션을 관리한다."""
 
@@ -39,6 +47,22 @@ class PgUnitOfWork:
         if not self.active:
             raise RuntimeError("PostgreSQL unit of work is not active")
         self._state.rollback_only = True
+
+    def lock_pack(self, pack_id: str, *, graph: Any = None) -> None:
+        """팩 내용 쓰기의 잠금을 정한 순서로 잡는다(#504).
+
+        순서는 그래프 쓰기 잠금, 팩 행, 나머지 행이다. 쓰기의 끝에서 팩 행의 시각을 바꾸므로 팩 행을 다른
+        행보다 먼저 잡는다. ``graph``는 그래프에 쓰는 단위만 준다. 주지 않은 단위는 그 뒤로 그래프 잠금을
+        기다리지 않는다.
+        """
+        from sqlalchemy import text
+
+        if not self.active:
+            raise RuntimeError("PostgreSQL unit of work is not active")
+        conn = self._state.connection
+        if graph is not None:
+            lock_graph(conn, graph)
+        conn.execute(text("SELECT 1 FROM packs WHERE pack_id = :pid FOR NO KEY UPDATE"), {"pid": pack_id})
 
     def after_commit(self, callback: Callable[[], None]) -> None:
         if not self.active:

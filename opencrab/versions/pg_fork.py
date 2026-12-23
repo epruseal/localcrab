@@ -44,6 +44,7 @@ class Reservation(PgUnitOfWork):
             if outer:
                 conn.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
                 pg_write.require_layout(conn, self.stores)
+                pg_write.lock_graph(conn, self.stores.graph)
                 if pg_write.incarnation(pg_write.Statements(conn), self.pack, lock=True) != self.generation:
                     raise PackNotFoundError(self.pack)
                 authorize_fork_copy(self.stores.sql, self.principal, self.pack)
@@ -53,7 +54,6 @@ class Reservation(PgUnitOfWork):
         """묶음 하나를 쓴다. DB 오류는 이름만 남긴다. 원래 예외는 매개변수에 본문을 담을 수 있다."""
         try:
             with self.unit_of_work() as conn:
-                pg_write.lock_graph(conn, self.stores.graph)
                 conn.exec_driver_sql('SELECT last_seq FROM record_clock WHERE id=1 FOR UPDATE').one()
                 return fork._write_group(pg_write.Statements(conn), col, group, self.stores, self.principal,
                                          self.pack, channel)

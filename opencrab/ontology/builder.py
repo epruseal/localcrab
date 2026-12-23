@@ -32,6 +32,7 @@ from opencrab.common.timefmt import now_iso
 from opencrab.grammar.validator import validate_edge, validate_node, validate_node_properties
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text
+from opencrab.pack.ownership import record_pack_write
 from opencrab.pack.write_gate import (
     EDGE_STAMPED,
     NODE_STAMPED,
@@ -360,20 +361,20 @@ class OntologyBuilder:
                 # node, with no equivalent requirement, and nothing needs
                 # it: `ensure_anchor` refuses every non-`ready` pack before
                 # it reaches this call.
-                authorize(
+                pack_row = authorize(
                     self._sql,
                     principal,
                     pack_id,
                     allowed_statuses=(PACK_STATUS_READY,),
                 )
             else:
-                authorize(self._sql, principal, pack_id, allowed_statuses=(PACK_STATUS_CREATING,))
+                pack_row = authorize(self._sql, principal, pack_id, allowed_statuses=(PACK_STATUS_CREATING,))
         elif fork_copy:
-            authorize_fork_copy(self._sql, principal, pack_id)
+            pack_row = authorize_fork_copy(self._sql, principal, pack_id)
         elif create_load:
-            authorize_create_load(self._sql, principal, pack_id)
+            pack_row = authorize_create_load(self._sql, principal, pack_id)
         else:
-            authorize(self._sql, principal, pack_id)
+            pack_row = authorize(self._sql, principal, pack_id)
         # 판본 소유 id의 접두사는 판본 쓰기만 쓴다(#808 계약 W-07).
         reject_reserved(node_id)
         props = validate_node_input(
@@ -432,6 +433,8 @@ class OntologyBuilder:
             try:
                 manager = pg_uow.unit_of_work() if pg_uow is not None else shared_write_unit(self._sql, safe_log=_loader_write)
                 with manager:
+                    if pg_uow is not None:
+                        pg_uow.lock_pack(pack_id, graph=self._neo4j)
                     if _loader_write and shared is not None:
                         shared.require_write_layout(
                             node_indexes=True, docs=self._mongo, graph=self._neo4j, vec=self._vec,
@@ -668,6 +671,9 @@ class OntologyBuilder:
         else:
             output["stores"]["vector"] = "unavailable"
 
+        if any(store_write_succeeded(output["stores"], key) for key in ("graph", "docs", "vector")):
+            # The anchor is the record of the pack itself, not content of it (#504).
+            record_pack_write(self._sql, pack_id, ingested=not pack_anchor, row=pack_row)
         logger.info("Node added: %s/%s (%s)", space, node_id, node_type)
         return output
 
@@ -807,11 +813,11 @@ class OntologyBuilder:
         if create_load and fork_copy:
             raise ValueError("create_load and fork_copy are mutually exclusive")
         if fork_copy:
-            authorize_fork_copy(self._sql, principal, pack_id)
+            pack_row = authorize_fork_copy(self._sql, principal, pack_id)
         elif create_load:
-            authorize_create_load(self._sql, principal, pack_id)
+            pack_row = authorize_create_load(self._sql, principal, pack_id)
         else:
-            authorize(self._sql, principal, pack_id)
+            pack_row = authorize(self._sql, principal, pack_id)
         props = stamp(
             properties, principal=principal, pack_id=pack_id, keys=EDGE_STAMPED,
             origin=origin,
@@ -828,6 +834,8 @@ class OntologyBuilder:
             try:
                 manager = pg_uow.unit_of_work() if pg_uow is not None else shared_write_unit(self._sql, safe_log=_loader_write)
                 with manager:
+                    if pg_uow is not None:
+                        pg_uow.lock_pack(pack_id, graph=self._neo4j)
                     if incarnation is not None:
                         shared.validate_pack_writes({pack_id: incarnation})
                         shared._uow.requested_pack = pack_id
@@ -1115,6 +1123,8 @@ class OntologyBuilder:
         else:
             output["stores"]["docs"] = "unavailable"
 
+        if store_write_succeeded(output["stores"], "graph"):
+            record_pack_write(self._sql, pack_id, ingested=True, row=pack_row)
         logger.info("Edge added: %s/%s -[%s]-> %s/%s", from_space, from_id, relation, to_space, to_id)
         return output
 

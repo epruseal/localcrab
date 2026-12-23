@@ -38,6 +38,7 @@ def _reg(pack_id, title="", description="", owner_id="u1", visibility="private")
         "forked_from": None,
         "created_at": None,
         "updated_at": None,
+        "ingested_at": None,
     }
 
 
@@ -99,7 +100,8 @@ def test_no_query_known_counts_shape():
         "total": 1,
         "node_count_known": True,
         "min_nodes_applied": True,
-        "packs": [{"pack_id": "biomed", "node_count": 5, "title": "Biomed"}],
+        "packs": [{"pack_id": "biomed", "node_count": 5, "title": "Biomed", "is_owner": True,
+                   "created_at": None, "ingested_at": None, "updated_at": None}],
     }
     # 관련도 전용 키가 새어나오면 안 된다.
     assert "score" not in result["packs"][0]
