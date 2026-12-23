@@ -35,7 +35,7 @@ def _read(path: Path) -> dict[str, Any]:
 
 def status(settings: Any) -> dict[str, Any]:
     """색인의 유무와 엣지 수. 읽기 전용이고 ``write.lock``을 잡지 않는다."""
-    if settings.storage_mode != "local":
+    if not settings.is_local:
         raise AdminError("unsupported_backend", "the command supports the local SQLite stores; "
                          "docs/migrations.md has the PostgreSQL statements", RC_UNSUPPORTED)
     if settings.single_sqlite_file:

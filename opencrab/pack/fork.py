@@ -107,6 +107,7 @@ from opencrab.pack.ownership import (
     leftover_content,
     mark_pack_partial,
     mark_pack_ready,
+    record_pack_write,
     validate_pack_id_format,
 )
 from opencrab.pack.source_writer import write_source
@@ -353,7 +354,7 @@ class _ImportShortfallError(Exception):
 
 def _import_vectors(
     sql: Any, vector: Any, records: list[dict[str, Any]], *,
-    dst: str, incarnation: str | None, principal: Principal,
+    dst: str, src: str, incarnation: str | None, principal: Principal,
 ) -> list[str]:
     """Run step 17's raw vector import.
 
@@ -363,7 +364,11 @@ def _import_vectors(
     returns fewer ids than records, ``_ImportShortfallError`` rolls back the whole unit.
     """
     if incarnation is None:
-        return vector.import_vectors(records, pack_id=dst)
+        landed = vector.import_vectors(records, pack_id=dst)
+        if landed:
+            # No registry read here: a read that fails must not stop the copy for a time (#504).
+            record_pack_write(sql, dst, ingested=True, fork=(principal.user_id, src))
+        return landed
     from opencrab.pack.write_gate import authorize_fork_copy
     from opencrab.stores.sql_store import shared_write_unit
 
@@ -377,6 +382,7 @@ def _import_vectors(
         missing = [r["id"] for r in records if r["id"] not in landed_set]
         if missing:
             raise _ImportShortfallError(len(landed_set), len(records))
+        record_pack_write(sql, dst, ingested=True)
         return landed
 
 
@@ -2068,7 +2074,8 @@ def _fork_pack_inner(
             try:
                 with reservation.unit_of_work() if reservation is not None else contextlib.nullcontext():
                     landed_ids = _import_vectors(
-                        sql, vector, records, dst=dst, incarnation=incarnation, principal=principal,
+                        sql, vector, records, dst=dst, src=src_pack_id, incarnation=incarnation,
+                        principal=principal,
                     )
                     if reservation is not None and {r['id'] for r in records} - set(landed_ids or []):
                         raise _ImportShortfallError(len(landed_ids or []), len(records))

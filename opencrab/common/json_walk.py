@@ -1,0 +1,40 @@
+"""Checks of a decoded JSON value that do not recurse, so a deep value cannot stop them."""
+
+from __future__ import annotations
+
+from typing import Any
+
+# The deepest nesting that a request may have (#1010). The outer object of the request is
+# level 1. A response that repeats the value must stay under the limit of pydantic (255),
+# and the stores and the digests walk the value recursively.
+MAX_REQUEST_DEPTH = 100
+
+
+def _children(value: Any) -> Any:
+    if isinstance(value, dict):
+        return value.values()
+    return value if isinstance(value, (list, tuple)) else ()
+
+
+def nested_deeper_than(value: Any, limit: int) -> bool:
+    """True when ``value`` has more than ``limit`` levels of objects and lists."""
+    level = [value] if isinstance(value, (dict, list, tuple)) else []
+    for _ in range(limit):
+        if not level:
+            return False
+        level = [child for item in level for child in _children(item)
+                 if isinstance(child, (dict, list, tuple))]
+    return bool(level)
+
+
+def has_nul(value: Any) -> bool:
+    """True when a string or a key in ``value`` has U+0000. PostgreSQL cannot store one."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str) and "\x00" in item:
+            return True
+        if isinstance(item, dict):
+            stack.extend(item)
+        stack.extend(_children(item))
+    return False

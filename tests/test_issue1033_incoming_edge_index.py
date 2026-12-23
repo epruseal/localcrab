@@ -356,7 +356,7 @@ def store_file(request, tmp_path, monkeypatch):
     else:
         monkeypatch.setenv("LOCALCRAB_ENV_FILE", str(tmp_path / "no-such.env"))
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path / "data"))
-        monkeypatch.setenv("STORAGE_MODE", "local")
+        monkeypatch.delenv("STORAGE_MODE", raising=False)
         monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
         path = tmp_path / "data" / "graph.db"
         graph = LocalGraphStore(str(path))
@@ -543,7 +543,7 @@ def test_a_missing_store_is_not_created(tmp_path, monkeypatch):
 
     monkeypatch.setenv("LOCALCRAB_ENV_FILE", str(tmp_path / "no-such.env"))
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path / "empty"))
-    monkeypatch.setenv("STORAGE_MODE", "local")
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
     get_settings.cache_clear()
     try:

@@ -35,6 +35,7 @@ from opencrab.pack.ownership import (
 )
 
 _PACK_KEYS = {"pack_id", "title", "visibility", "is_default", "is_owner"}
+_LIST_KEYS = _PACK_KEYS | {"created_at", "ingested_at", "updated_at"}
 
 
 @pytest.fixture
@@ -127,7 +128,7 @@ class TestListScope:
 
 
 class TestResponseShape:
-    def test_exactly_five_keys_no_owner_id_leak_and_is_owner_both_ways(self, ctx, world):
+    def test_exact_keys_no_owner_id_leak_and_is_owner_both_ways(self, ctx, world):
         import json
 
         alice, bob = world["alice"], world["bob"]
@@ -138,7 +139,7 @@ class TestResponseShape:
         resp = api.list_packs(auth=_auth(alice), ctx=ctx)
         packs = resp["packs"]
         for p in packs:
-            assert set(p.keys()) == _PACK_KEYS
+            assert set(p.keys()) == _LIST_KEYS
 
         body_str = json.dumps(resp)
         assert "owner_id" not in body_str

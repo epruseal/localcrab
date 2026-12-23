@@ -151,7 +151,7 @@ class _Graph:
                 return t
         return None
 
-    def upsert_edge(self, from_type, from_id, relation, to_type, to_id, properties):  # noqa: ARG002
+    def upsert_edge(self, from_type, from_id, relation, to_type, to_id, properties, **_kw):  # noqa: ARG002
         self.edges.append(dict(properties))
         return True
 

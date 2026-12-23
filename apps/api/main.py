@@ -33,6 +33,7 @@ from pydantic import (
     model_validator,
 )
 from pydantic.functional_validators import ModelWrapValidatorHandler
+from pydantic_core import to_jsonable_python
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(REPO_ROOT / "apps" / ".env", override=False)
@@ -45,6 +46,7 @@ from opencrab.common.graph_identity import (
     GraphWriteUnavailable,
     NodeIdentityConflict,
 )
+from opencrab.common.json_walk import MAX_REQUEST_DEPTH, nested_deeper_than
 from opencrab.config import get_settings
 from opencrab.grammar.validator import describe_grammar
 from opencrab.locking import close_quietly, write_lock
@@ -106,12 +108,15 @@ _PACK_CHANGED = (
 )
 
 
-def _reject_lone_surrogates(value: Any) -> Any:
-    """Refuse a decoded body with a lone surrogate in a key or a value (#678).
+def _check_body(value: Any) -> Any:
+    """Refuse a decoded body that a store or a response cannot carry.
 
-    UTF-8 cannot carry one. A stored one makes every later response that
-    contains it fail.
+    A lone surrogate in a key or a value (#678): UTF-8 cannot carry one. A stored one
+    makes every later response that contains it fail. Deep nesting (#1010): the checks and
+    the stores below walk the value recursively.
     """
+    if nested_deeper_than(value, MAX_REQUEST_DEPTH):
+        raise ValueError(f"request body must not be nested deeper than {MAX_REQUEST_DEPTH} levels")
     try:
         json.dumps(value, ensure_ascii=False, default=str).encode("utf-8")
     except UnicodeEncodeError:
@@ -139,7 +144,7 @@ class ApiRequest(BaseModel):
             fields = {key.encode("utf-8", "replace").decode("utf-8"): value for key, value in data.items()}
         model = handler(fields)
         # `dict[str, Any]` and `Any` fields accept every string, so check the whole body.
-        _reject_lone_surrogates(data)
+        _check_body(data)
         return model
 
 
@@ -915,8 +920,27 @@ def ingest_text(
     return result
 
 
+# pydantic refuses to serialize a value with 255 levels. On Windows the limit is 99.
+_PYDANTIC_DEPTH = 90
+
+
+def _with_stored_rows(content: dict[str, Any]) -> Any:
+    """The response of an endpoint that returns stored properties (#1010).
+
+    ``MAX_REQUEST_DEPTH`` stops new requests only. The pack loader and older versions can
+    have stored a deeper row, and one such row must not fail the whole response.
+    """
+    if not nested_deeper_than(content, _PYDANTIC_DEPTH):
+        return content
+    body = json.dumps(content, ensure_ascii=False, separators=(",", ":"), default=to_jsonable_python)
+    return Response(body.encode("utf-8"), media_type="application/json")
+
+
 def _query_response_bytes(response: dict[str, Any]) -> bytes:
     """Serialize query data with the active default FastAPI route contract."""
+    deep = _with_stored_rows(response)
+    if isinstance(deep, Response):
+        return deep.body
     from fastapi.datastructures import DefaultPlaceholder
     from fastapi.routing import serialize_response
 
@@ -1087,7 +1111,7 @@ def query_ontology(
         },
     )
     _meter_call(ctx, auth, "/api/query")
-    return response
+    return _with_stored_rows(response)
 
 
 @app.post("/api/impact")
@@ -1113,7 +1137,7 @@ def analyse_impact(
             },
         )
         _meter_call(ctx, auth, "/api/impact", in_write_lock=True)
-    return result
+    return _with_stored_rows(result)
 
 
 def _refused_write(code: int, error: str, stores: Any) -> HTTPException:
@@ -1259,7 +1283,7 @@ def add_node(
 
     if not landed:
         raise _write_not_confirmed(response)
-    return response
+    return _with_stored_rows(response)
 
 
 @app.post("/api/edges")
@@ -1331,7 +1355,7 @@ _VERSION_STATUS = {
 @app.post("/api/versions")
 def record_versions_endpoint(
     # Body() stays inside Annotated: FastAPI drops the validator when Body() is the default value.
-    payload: Annotated[Any, AfterValidator(_reject_lone_surrogates), Body()],
+    payload: Annotated[Any, AfterValidator(_check_body), Body()],
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
@@ -1467,7 +1491,7 @@ def list_nodes(
                 "degree_in_view": degree_in_view.get(nid, 0),
             })
         cut = {"truncated": True} if len(raw) > NODE_VIZ_LIMIT else {}
-        return {"nodes": nodes, "total": len(nodes), **cut}
+        return _with_stored_rows({"nodes": nodes, "total": len(nodes), **cut})
     except Exception as exc:
         # #895: 응답에는 고정 문구와 형 이름만 싣는다(#168). 원인과 추적은 safe_tool_error가 운영 기록에 남긴다.
         raise HTTPException(status_code=500, detail=safe_tool_error("list_nodes", exc)) from None
@@ -1507,8 +1531,8 @@ def list_edges(
 def _pack_view(row: dict[str, Any], user_id: str) -> dict[str, Any]:
     """Narrow an ``opencrab.pack.ownership`` registry row to the five-field
     screen contract (design #149 §5.2/§5.3). ``owner_id``, ``status``,
-    ``description``, ``forked_from`` and the timestamps are never forwarded
-    -- see the design note for why each is excluded. ``title`` falls back to
+    ``description`` and ``forked_from`` are never forwarded -- see the design
+    note for why each is excluded. The list adds the times itself (#504). ``title`` falls back to
     ``pack_id`` when the registry column is NULL/empty so the display-name
     fallback lives in exactly one place (the server), not in the client.
     ``is_owner`` is a display-only derivation, not an authorization
@@ -1528,10 +1552,13 @@ def list_packs(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
-    from opencrab.pack.ownership import list_packs_for
+    from opencrab.pack.ownership import list_packs_for, origin_fields
 
     rows = list_packs_for(ctx.sql, auth.principal)
-    packs = sorted((_pack_view(row, auth.user_id) for row in rows), key=lambda p: p["pack_id"])
+    packs = sorted(
+        ({**_pack_view(row, auth.user_id), **origin_fields(row, auth.user_id)} for row in rows),
+        key=lambda p: p["pack_id"],
+    )
     _meter_call(ctx, auth, "/api/packs")
     return {"packs": packs}
 
@@ -1556,6 +1583,8 @@ def set_pack_visibility(
         raise HTTPException(status_code=404, detail="pack not found; use pack_create first") from None
     except PackForbiddenError:
         raise HTTPException(status_code=403, detail="PACK_NOT_WRITABLE: not the pack owner") from None
+    except PackStateChangedError as exc:
+        raise _write_raised("set_pack_visibility", exc) from None
 
     _meter_call(ctx, auth, "/api/packs/{pack_id}/visibility")
     return _pack_view(row, auth.user_id)

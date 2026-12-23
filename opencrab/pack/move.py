@@ -13,6 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from opencrab.locking import write_lock
+from opencrab.pack.ownership import record_pack_write
 from opencrab.stores import _fts_rowid_guard
 from opencrab.stores import _node_bm25_sqlite as bm25
 from opencrab.stores._node_bm25_postings import postings_match, scan_matches
@@ -750,6 +751,9 @@ class MoveNodes:
                         versions_move.require_consistent(conn, targets, self.table)
                 if pending:
                     self.vec._invalidate_ann_after_write()
+                if pending or targets:
+                    record_pack_write(None, target, ingested=True, conn=conn)
+                    record_pack_write(None, source, ingested=False, conn=conn)
                 result["moved"] += len(pending)
                 result["logical_targets"] += len(targets)
                 result["locators_invalidated"] |= any(item["table"] == "doc_sources" for item in pending)
