@@ -37,6 +37,13 @@ def test_split_balances_by_duration():
     assert _shard.split(list("hgfedcba"), {}, 2) == [list("aceg"), list("bdfh")]
 
 
+def test_the_file_that_must_run_alone_is_in_the_first_group():
+    """더 긴 파일이 있어도 첫째 묶음이다. ci.yml은 그 묶음만 혼자 돌린다."""
+    assert (_REPO_ROOT / _shard.ALONE).is_file()
+    groups = _shard.split(["a", "b", _shard.ALONE], {"a": 60.0, "b": 50.0, _shard.ALONE: 40.0}, 3)
+    assert groups == [[_shard.ALONE], ["a"], ["b"]]
+
+
 def test_check_accepts_a_complete_run_and_names_each_gap():
     suite = ["a::1", "a::2", "b::1"]
     assert _shard.problems(suite, _records(["a::1", "a::2"], ["b::1"])) == []
