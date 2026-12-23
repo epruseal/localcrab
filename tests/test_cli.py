@@ -940,7 +940,8 @@ class TestManifest:
         result = runner.invoke(main, ["manifest", "--json-output"])
         assert result.exit_code == 0
         grammar = json.loads(result.output)
-        assert {"spaces", "meta_edges", "impact_categories", "rebac"} <= grammar.keys()
+        assert {"spaces", "meta_edges", "impact_categories"} <= grammar.keys()
+        assert "rebac" not in grammar
 
 
 # ---------------------------------------------------------------------------

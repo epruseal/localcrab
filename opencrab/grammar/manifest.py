@@ -2,8 +2,8 @@
 MetaOntology OS — canonical grammar manifest.
 
 This module is the single source of truth for all space definitions,
-meta-edge relationship grammar, impact categories, active metadata layers,
-and ReBAC configuration.
+meta-edge relationship grammar, impact categories, and active metadata
+layers.
 """
 
 from typing import Any
@@ -369,30 +369,6 @@ ACTIVE_METADATA_LAYERS: dict[str, list[str]] = {
     "relational": ["dependency", "sensitivity", "maturity"],
     "behavioral": ["usage", "mutation", "effect"],
 }
-
-# ---------------------------------------------------------------------------
-# ReBAC Configuration
-# Relationship-Based Access Control object types and permissions.
-# ---------------------------------------------------------------------------
-
-REBAC_OBJECT_TYPES: list[str] = [
-    "user",
-    "team",
-    "org",
-    "project",
-    "document",
-    "lever",
-    "tool",
-]
-
-REBAC_PERMISSIONS: list[str] = [
-    "view",
-    "edit",
-    "execute",
-    "simulate",
-    "approve",
-    "admin",
-]
 
 # ---------------------------------------------------------------------------
 # Convenience helpers

@@ -176,11 +176,6 @@ def resolves_inside(path: Path, directory: Path) -> bool:
 def load_yaml_schema(directory: Path, name: str) -> dict[str, Any] | None:
     """Load ``directory/<name>.yaml``, or return None if it doesn't exist.
 
-    Shared by this module's ``load_type_schema`` and
-    ``opencrab.execution.action_registry``'s ``load_action_schema`` -- both
-    are otherwise-identical schema-optional @cache YAML loaders that only
-    differ in which directory and cache they use.
-
     A *name* that is not a safe path component (#109) is treated as "no such
     schema" rather than raising: the schema-optional contract already returns
     None for any unregistered name, and an unsafe name cannot name a schema

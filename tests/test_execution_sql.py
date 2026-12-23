@@ -1,11 +1,9 @@
 """
 Unit tests for opencrab.execution._sql — the shared DDL-ensure / now-expr /
-dialect-detection helper adopted by workflow.py, approvals.py, and
-billing/hooks.py.
+dialect-detection helper that billing, auth and the pack registry use.
 
 Runs against a real SQLStore: SQLite on a tmp file always, and PostgreSQL
-additionally when OPENCRAB_PG_TEST_URL is set (skipped otherwise), matching
-the pattern in test_execution_workflow.py.
+additionally when OPENCRAB_PG_TEST_URL is set (skipped otherwise).
 """
 
 from __future__ import annotations

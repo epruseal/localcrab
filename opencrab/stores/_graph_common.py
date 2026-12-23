@@ -161,9 +161,8 @@ def _node_passes(
     exactly the read-path authorization gap issue #147 closes. The two
     values now mean opposite things:
       - ``pack_set is None``: no filter at all. Reserved for the small set
-        of PRE-AUTHORIZATION callers this module still has (e.g.
-        ``rebac.py``'s policy traversal, #143-frozen) -- an authorized
-        read-path caller always passes a concrete (possibly empty)
+        of PRE-AUTHORIZATION callers this module still has (e.g. the
+        benchmarks) -- an authorized read-path caller always passes a concrete (possibly empty)
         collection, so ``None`` is never reachable from an authorized
         caller.
       - ``pack_set`` is an empty collection: a principal who cannot read

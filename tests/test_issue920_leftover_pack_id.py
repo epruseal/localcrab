@@ -74,7 +74,7 @@ def call(env, tool: str, principal: Principal | None = None, **args: Any) -> dic
     context = {
         "graph": env.graph, "docs": env.docs, "vector": env.vec, "sql": env.sql,
         "hybrid": HybridQuery(env.vec, env.graph, doc_store=env.docs), "billing": billing,
-        "rebac": MagicMock(), "impact": MagicMock(),
+        "impact": MagicMock(),
         "builder": OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec),
     }
     env.monkeypatch.setattr(tools, "_get_context", lambda: context)

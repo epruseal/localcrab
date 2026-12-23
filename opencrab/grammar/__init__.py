@@ -1,11 +1,9 @@
-"""MetaOntology grammar: manifest, validator, and glossary."""
+"""MetaOntology grammar: manifest and validator."""
 
 from opencrab.grammar.manifest import (
     ACTIVE_METADATA_LAYERS,
     IMPACT_CATEGORIES,
     META_EDGES,
-    REBAC_OBJECT_TYPES,
-    REBAC_PERMISSIONS,
     SPACES,
 )
 from opencrab.grammar.validator import (
@@ -19,8 +17,6 @@ __all__ = [
     "META_EDGES",
     "IMPACT_CATEGORIES",
     "ACTIVE_METADATA_LAYERS",
-    "REBAC_OBJECT_TYPES",
-    "REBAC_PERMISSIONS",
     "validate_node",
     "validate_edge",
     "get_allowed_relations",

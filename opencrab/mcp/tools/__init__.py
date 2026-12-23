@@ -435,15 +435,10 @@ def _assemble_context(graph, vector, docs, sql, billing_sql) -> dict[str, Any]:
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.ontology.impact import ImpactEngine
     from opencrab.ontology.query import HybridQuery
-    from opencrab.ontology.rebac import ReBACEngine
 
     builder = OntologyBuilder(graph, docs, sql, vec=vector)
-    rebac = ReBACEngine(graph, sql)
     impact = ImpactEngine(graph, sql)
     hybrid = HybridQuery(vector, graph, doc_store=docs)
-
-    # Attach the Phase 4 policy filter dependency to HybridQuery
-    hybrid._rebac = rebac
 
     # Phase 5: billing hooks
     # issue #105: billing_events gets its own SQLite file in sqlite mode
@@ -460,7 +455,6 @@ def _assemble_context(graph, vector, docs, sql, billing_sql) -> dict[str, Any]:
         "docs": docs,
         "sql": sql,
         "builder": builder,
-        "rebac": rebac,
         "impact": impact,
         "hybrid": hybrid,
         "billing": billing,

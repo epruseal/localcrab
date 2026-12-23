@@ -61,7 +61,6 @@ def _stub_context(hybrid_mock: MagicMock, sql: Any = None) -> dict:
         "docs": MagicMock(),
         "sql": sql if sql is not None else MagicMock(),
         "builder": MagicMock(),
-        "rebac": MagicMock(),
         "impact": MagicMock(),
         "hybrid": hybrid_mock,
         "billing": billing,
