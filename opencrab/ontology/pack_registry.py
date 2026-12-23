@@ -483,14 +483,15 @@ _ASKING_WORDS = frozenset("""
 QUOTED_QUESTION_WORDS = 4
 
 
-def _quotes_question(question: str, text: str) -> bool:
-    """True when ``text`` holds the whole question, as a record of an earlier conversation does (#1064).
+def _quotable(question: str) -> str:
+    """Return the question as ``_accumulate`` looks for it in a text, or "" when it is too short (#1064).
 
-    Such a text has every word of the question, so it would always be the best
-    hit. It shows where the question was asked, not where the answer is.
+    A text that holds the whole question is a record of an earlier
+    conversation. It has every word of the question, so it would always be the
+    best hit. It shows where the question was asked, not where the answer is.
     """
-    asked = " ".join(question.lower().split()).rstrip(" ?!.")
-    return len(asked.split()) >= QUOTED_QUESTION_WORDS and asked in " ".join(text.lower().split())
+    asked = question.lower().split()
+    return " ".join(asked).rstrip(" ?!.") if len(asked) >= QUOTED_QUESTION_WORDS else ""
 
 
 def _accumulate(
@@ -512,13 +513,23 @@ def _accumulate(
     ``metadata.pack_id``에 소속 팩이 실려 온다.
     """
     words = {token: word for token, word in _question_words(question).items() if word not in _ASKING_WORDS}
+    asked = _quotable(question)
+    # 적중이 만 건을 넘을 수 있으므로 본문은 한 번만 나누고, 더 볼 까닭이 있을 때만 다시 본다.
+    counted = set(words.values())
+    ascii_words = {word for word in counted if word.isascii()}
+    with_hangul = re.compile(f"(?:{'|'.join(map(re.escape, sorted(ascii_words)))})[가-힣]")
     for hit in (*bm25_hits, *fts_hits):
         hit_pid = hit.get("pack_id") or (hit.get("metadata") or {}).get("pack_id")
         text = hit.get("text") or ""
-        if hit_pid != pid or not text or _quotes_question(question, text):
+        if hit_pid != pid or not text:
             continue
-        tokens = _whole_tokens(text) | _whole_tokens(without_particles(text))
-        matched = frozenset(words[token] for token in tokens if token in words)
+        matched = frozenset(words[token] for token in _whole_tokens(text) if token in words)
+        lower = text.lower()
+        if not ascii_words <= matched and with_hangul.search(lower):
+            matched |= {words[token] for token in _whole_tokens(without_particles(text)) if token in words}
+        # 질의의 마지막 낱말에는 다른 말이 붙어 있을 수 있다("... badge라고 물었다").
+        if asked and len(matched) >= len(counted) - 1 and asked in " ".join(lower.split()):
+            continue
         if matched:
             best = found.setdefault(pid, {})
             best[matched] = max(best.get(matched, 0.0), float(hit.get("score") or 0.0))

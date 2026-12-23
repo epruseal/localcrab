@@ -153,7 +153,8 @@ def test_the_same_document_in_two_packs_is_no_doubt():
     assert choose("the zephyr score", texts) == ("copy_b", ["score", "zephyr"])
 
 
-@pytest.mark.parametrize("asked", [QUESTION, "what score is  required to earn\nthe zephyr badge", f"나: {QUESTION} 답: 모르겠습니다"])
+@pytest.mark.parametrize("asked", [QUESTION, "what score is  required to earn\nthe zephyr badge", f"나: {QUESTION} 답: 모르겠습니다",
+                                   f"{QUESTION[:-1]}라고 물었다"])
 def test_a_record_of_the_question_is_not_the_answer(asked):
     """질의를 그대로 적어 둔 기록은 낱말을 모두 덮으므로, 세면 늘 이긴다."""
     texts = {"talks": [asked, "other talk"], "handbook": ["A score of 80 percent earns the Zephyr badge."], "third": ["the score"]}
@@ -171,6 +172,7 @@ def test_a_name_with_a_particle_in_the_text_counts():
     texts = {"right": ["ZX90R은 표기 해설"], "other": ["표기 해설 모음"], "third": ["바다"]}
     for question in ("ZX90R 표기", "ZX90R에서 표기"):
         assert choose(question, texts) == ("right", ["zx90r", "표기"])
+    assert choose("1234 표기", {**texts, "right": ["ABC-1234에서 표기 해설"]}) == ("right", ["1234", "표기"])
 
 
 def test_the_probe_runs_once():
