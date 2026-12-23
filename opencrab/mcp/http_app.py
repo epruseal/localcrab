@@ -855,8 +855,12 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
         A job that has started finishes on its thread and its result is
         dropped. A single call that starts after a stop signal does not run and
         answers 503 (#932).
+
+        The context also carries the time of this call. A write tool subtracts
+        the time it waited in the queue from its lock wait limit (#986).
         """
         ctx = contextvars.copy_context()
+        ctx.run(tools_pkg.request_queued_at.set, time.monotonic())
         try:
             return await asyncio.get_running_loop().run_in_executor(
                 _pool(pool_name), ctx.run, fn, *args
