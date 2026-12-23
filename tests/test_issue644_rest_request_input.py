@@ -11,13 +11,11 @@
 """
 from __future__ import annotations
 
-import inspect
 import json
 import sys
 import typing
 
 import pytest
-from fastapi.params import Depends as DependsParam
 
 from tests.test_issue661_rejected_ingest_rows import (  # noqa: F401 -- 픽스처를 다시 쓴다
     _all_rows,
@@ -285,13 +283,7 @@ def test_every_api_body_passes_the_shared_check(rest):  # noqa: F811
         if not path.startswith("/api/"):
             continue
         hints = typing.get_type_hints(route.endpoint, include_extras=True)
-        defaults = {
-            name: parameter.default
-            for name, parameter in inspect.signature(route.endpoint).parameters.items()
-        }
-        for name, default in defaults.items():
-            if isinstance(default, DependsParam) or f"{{{name}}}" in path:
-                continue
+        for name in (field.name for field in route.dependant.body_params):
             hint = hints[name]
             validators = [getattr(m, "func", None) for m in getattr(hint, "__metadata__", ())]
             assert (

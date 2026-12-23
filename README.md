@@ -507,7 +507,7 @@ opencrab manifest --space evidence --json-output
 - `subclass_of`의 `standard`는 양 끝의 유형을 조건으로 단 목록입니다. 양 끝이 `Class`이면 `rdfs:subClassOf`이고 전이적입니다. 양 끝이 `Concept`이나 `Topic`이면 `skos:broader`입니다. 그 밖에는 대응이 없습니다.
 - 없는 이름을 주면 오류 `unknown_grammar_name`과 쓸 수 있는 이름의 목록을 받습니다.
 
-관찰이 자료나 행위자를 가리키면 `evidence`에서 `resource`로 `cites`, `evidence`에서 `subject`로 `mentions`를 씁니다. 링크인지 첨부인지는 `cites` 엣지의 속성 `kind`에 `link`나 `attachment`로 적고, 둘 다이면 목록으로 적습니다. 관찰이 자료의 일부이면 `resource`에서 `evidence`로 `contains`입니다. 팩 파일의 `TextUnit` 노드는 적재할 때 `concept`의 `Topic`이 되므로 이 두 관계를 쓸 수 없습니다. 팩 파일에서는 `Evidence`나 `LogEntry`를 씁니다.
+관찰이 자료나 행위자를 가리키면 `evidence`에서 `resource`로 `cites`, `evidence`에서 `subject`로 `mentions`를 씁니다. 링크인지 첨부인지는 `cites` 엣지의 속성 `kind`에 `link`나 `attachment`로 적고, 둘 다이면 목록으로 적습니다. 관찰이 자료의 일부이면 `resource`에서 `evidence`로 `contains`입니다. 팩 파일의 `TextUnit` 노드는 적재할 때 `concept`의 `Topic`이 되므로 이 두 관계를 쓸 수 없습니다. 팩 파일에서는 `Evidence`나 `LogEntry`를 씁니다. 팩 파일의 `kind`에 적은 목록은 아직 글자로 저장됩니다(#1108).
 
 ### 문법 확장
 

@@ -90,6 +90,8 @@ class FakeBilling:
         self.calls.append(args)
         return {"ok": True}
 
+    on_edge_write = on_query
+
 
 class SearchEnv(VersionEnv):
     """판본 저장소와 혼합 검색. ``install=False``면 판본 표가 없는 단일 파일이다.
