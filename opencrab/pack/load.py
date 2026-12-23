@@ -1675,7 +1675,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, rows=ALL_ROWS, 
     ):
         names = ",".join(f"'{key}'" for key in keys)
         tagged = conn.execute(
-            f"SELECT {column} FROM {table} WHERE {rows.narrow(table)}EXISTS ("
+            f"SELECT {column} FROM {rows.table(table)} WHERE EXISTS ("
             f"SELECT 1 FROM json_each(CASE WHEN json_valid({column}) THEN {column} ELSE '{{}}' END) "
             f"WHERE key IN ({names}) AND type='text' AND value=:pack)",
             binds,
@@ -1688,24 +1688,25 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, rows=ALL_ROWS, 
     space_expr = graph._dialect.json_get_safe("properties", "space")
     nodes = [tuple(row) for row in graph._fetch_all(
         f"SELECT node_type, node_id, COALESCE({space_expr}, 'concept') "
-        f"FROM {graph._table('graph_nodes')} WHERE {rows.narrow('graph_nodes')}{node_pred}", binds
+        f"FROM {rows.table('graph_nodes')} WHERE {node_pred}", binds
     )]
     if atomic:
         nodes = [(node_type, node_id, _atomic_delete_space(raw, column_space))
                  for node_type, node_id, column_space, raw in conn.execute(
-                     f"SELECT node_type,node_id,space_id,properties FROM graph_nodes "
-                     f"WHERE {rows.narrow('graph_nodes')}{node_pred}", binds)]
+                     f"SELECT node_type,node_id,space_id,properties FROM {rows.table('graph_nodes')} "
+                     f"WHERE {node_pred}", binds)]
     edges = set()
     twins = set()
     references = []
     if atomic:
         edge_pred = _json_str_eq(graph._dialect, "properties", "pack_id", "pack")
         for row in conn.execute(
-            f"SELECT from_id,relation,to_id,properties FROM graph_edges WHERE {rows.narrow('graph_edges')}{edge_pred}",
+            f"SELECT from_id,relation,to_id,properties FROM {rows.table('graph_edges')} WHERE {edge_pred}",
             binds,
         ):
             edges.add(tuple(row[:3]))
             references.append(row[3])
+    ends = delete_rows.edges_at(conn, "from_id, relation, to_id, properties")
     for node_type, node_id, space in nodes:
         node_row = conn.execute(
             "SELECT properties FROM graph_nodes WHERE node_type=? AND node_id=?", (node_type, node_id)
@@ -1713,11 +1714,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, rows=ALL_ROWS, 
         identity = _single_file_delete_owner(conn, node_row[0], unregistered=unregistered) if node_row is not None else None
         if identity is None or identity[0] != pack_name:
             raise RuntimeError("delete node owner differs")
-        edge_rows = conn.execute(
-            "SELECT from_id, relation, to_id, properties FROM graph_edges WHERE from_id=? OR to_id=?",
-            (node_id, node_id),
-        ).fetchall()
-        for row in edge_rows:
+        for row in (row for sql in ends for row in conn.execute(sql, (node_id,))):
             edges.add(tuple(row[:3]))
             references.append(row[3])
         doc_row = conn.execute(
@@ -1739,7 +1736,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, rows=ALL_ROWS, 
             raise RuntimeError("delete reference pack is pending")
     doc_pred = _json_str_eq(docs._dialect, "properties", "pack_id", "pack")
     extras = {tuple(row) for row in docs._fetch_all(
-        f"SELECT space, node_id FROM {docs._table('doc_nodes')} WHERE {rows.narrow('doc_nodes')}{doc_pred}", binds
+        f"SELECT space, node_id FROM {rows.table('doc_nodes')} WHERE {doc_pred}", binds
     )} - twins
     for space, node_id in extras:
         row = conn.execute("SELECT properties FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
@@ -1749,7 +1746,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, rows=ALL_ROWS, 
             raise RuntimeError("delete document owner differs")
     source_pred = _doc_owner_pred(docs._dialect)
     sources = [tuple(row) for row in docs._fetch_all(
-        f"SELECT source_id FROM {docs._table('doc_sources')} WHERE {rows.narrow('doc_sources')}{source_pred}", binds
+        f"SELECT source_id FROM {rows.table('doc_sources')} WHERE {source_pred}", binds
     )]
     for (source_id,) in sources:
         row = conn.execute("SELECT metadata FROM doc_sources WHERE source_id=?", (source_id,)).fetchone()
@@ -1780,7 +1777,7 @@ def _independent_single_file_delete_keys(conn, pack_name, vec, rows=ALL_ROWS, *,
     nodes = set()
 
     def stored(columns, table):
-        return conn.execute(f"SELECT {columns} FROM {table} WHERE {rows.narrow(table)}1", rows.params)
+        return conn.execute(f"SELECT {columns} FROM {rows.table(table)}", rows.params)
 
     for row in stored("node_type,node_id,properties" + (",space_id" if atomic else ""), "graph_nodes"):
         node_type, node_id, raw = row[:3]
@@ -1800,10 +1797,10 @@ def _independent_single_file_delete_keys(conn, pack_name, vec, rows=ALL_ROWS, *,
             continue
         if owned:
             edges.add(tuple(row[:3]))
+    ends = delete_rows.edges_at(conn, "from_id, relation, to_id")
     for node_id in ids:
-        for end in ("from_id", "to_id"):
-            edges.update(map(tuple, conn.execute(
-                f"SELECT from_id,relation,to_id FROM graph_edges WHERE {end}=?", (node_id,))))
+        for sql in ends:
+            edges.update(map(tuple, conn.execute(sql, (node_id,))))
     twins = set()
     extras = set()
     for pair in {(space, node_id) for _, node_id, space in nodes}:
@@ -1860,7 +1857,8 @@ def _atomic_delete_registry_keys(conn, scope):
     edges = []
     endpoints = set()
     # 등록부의 키는 (from_space, from_id, relation, ...)이다. 공간을 주지 않으면 엣지마다 표 전체를 읽는다(#1133).
-    spaces_in_use = json.dumps(delete_rows.distinct(conn, "ontology_edges", "from_space"))
+    # PostgreSQL의 삭제도 이 함수를 부른다. 두 방언에 있는 문장만 쓴다.
+    spaces_in_use = delete_rows.distinct(conn, "ontology_edges", "from_space")
     for node_type, node_id, space in scope["nodes"]:
         if conn.execute("SELECT 1 FROM ontology_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone():
             row = conn.execute("SELECT node_type FROM ontology_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
@@ -1868,11 +1866,9 @@ def _atomic_delete_registry_keys(conn, scope):
                 raise RuntimeError("delete registry node type differs")
             nodes.append((space, node_id))
     for from_id, relation, to_id in scope["edges"]:
-        registered = conn.execute(
+        registered = {tuple(row) for space in spaces_in_use for row in conn.execute(
             "SELECT from_space,from_id,relation,to_space,to_id FROM ontology_edges "
-            "WHERE from_space IN (SELECT value FROM json_each(?)) AND from_id=? AND relation=? AND to_id=?",
-            (spaces_in_use, from_id, relation, to_id),
-        ).fetchall()
+            "WHERE from_space=? AND from_id=? AND relation=? AND to_id=?", (space, from_id, relation, to_id))}
         if not registered:
             continue
         spaces = []
@@ -1882,7 +1878,7 @@ def _atomic_delete_registry_keys(conn, scope):
                 raise RuntimeError("delete registry edge identity is unknown")
             spaces.append(_atomic_delete_space(*row))
         key = (spaces[0], from_id, relation, spaces[1], to_id)
-        if key in map(tuple, registered):
+        if key in registered:
             edges.append(key)
             endpoints.update(((spaces[0], from_id), (spaces[1], to_id)))
     return {"nodes": sorted(nodes), "edges": sorted(edges), "endpoints": sorted(endpoints)}
@@ -2083,7 +2079,13 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
             raise RuntimeError("delete scope changed before mutation")
         if review is not None:
             review.before(conn, scope, rows)
-        changed_packs = _other_owners(graph, docs, {(n[2], n[1]) for n in scope["nodes"]}, pack_name)
+        # 행을 잃는 다른 팩(#504). 범위에 그 엣지와 노드 문서의 키가 모두 있다.
+        owner = graph._dialect.json_get_safe("properties", "pack_id")
+        changed_packs = sorted({row[0] for sql_text, keys in (
+            (f"SELECT {owner} FROM graph_edges WHERE from_id=? AND relation=? AND to_id=?", scope["edges"]),
+            (f"SELECT {owner} FROM doc_nodes WHERE space=? AND node_id=?", scope["doc_twins"]),
+        ) for key in keys for row in conn.execute(sql_text, key)
+            if isinstance(row[0], str) and row[0] and row[0] != pack_name})
         # 판본 이력을 먼저 지운다(#808 계약 11.1절). 그 뒤 구성 행은 보호 대상이 아니다.
         from opencrab.versions.owned import delete_pack_versions
 
@@ -2280,8 +2282,9 @@ def delete_pack(
 ) -> tuple[int, int, int | None]:
     """기존 팩 노드·엣지(cascade)·청크를 삭제. 반환: (node_del, chunk_sql_del, chunk_vec_del)
 
-    ``review``는 단일 SQLite에서만 받는다(#178). ``before(conn, scope)``는 지울 행을 정한 뒤 첫 삭제 앞에서,
-    ``after(conn)``은 확정하기 앞에서 같은 트랜잭션으로 부른다. 예외를 던지면 전부 되돌린다.
+    ``review``는 단일 SQLite에서만 받는다(#178). ``before(conn, scope, rows)``는 지울 행을 정한 뒤 첫 삭제 앞에서,
+    ``after(conn, rows)``는 확정하기 앞에서 같은 트랜잭션으로 부른다. ``rows``는 그때 고른 후보 행이다
+    (``delete_rows.find``). 예외를 던지면 전부 되돌린다.
 
     지원 단일 SQLite에서는 콘텐츠와 등록부, 팩 세대 및 완료 이력을 함께 커밋한다.
     외부 저널은 만들지 않는다. ``resume=True``는 새 삭제를 시작하지 않고 거부한다.

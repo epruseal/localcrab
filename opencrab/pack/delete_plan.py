@@ -17,6 +17,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import time
 import uuid
@@ -205,11 +206,12 @@ def _left_behind(conn: sqlite3.Connection, table: str, nodes: list[tuple], docum
     for batch in audit._batches(ids):
         chosen = json.dumps(batch)
         for sql, args, gone in (
-            (f"SELECT node_type, node_id FROM main.graph_nodes WHERE {audit._in('node_id')}", (chosen,), gone_nodes),
-            (f"SELECT space, node_id FROM main.doc_nodes WHERE {audit._in('node_id')} AND {audit._in('space')}",
-             (chosen, spaces), gone_documents),
-            (f"SELECT source_id, source_id FROM main.doc_sources WHERE {audit._in('source_id')}", (chosen,),
-             gone_sources),
+            ("SELECT node_type, node_id FROM json_each(?) AS id CROSS JOIN main.graph_nodes ON node_id = id.value",
+             (chosen,), gone_nodes),
+            ("SELECT space, node_id FROM json_each(?) AS id CROSS JOIN json_each(?) AS s CROSS JOIN main.doc_nodes "
+             "ON space = s.value AND node_id = id.value", (chosen, spaces), gone_documents),
+            ("SELECT source_id, source_id FROM json_each(?) AS id CROSS JOIN main.doc_sources ON source_id = id.value",
+             (chosen,), gone_sources),
         ):
             left.update(row[1] for row in conn.execute(sql, args) if tuple(row) not in gone)
     # 지울 벡터는 설정한 표의 이 팩 것뿐이다. 다른 표의 행은 모두 남는다.
@@ -221,8 +223,11 @@ def _left_behind(conn: sqlite3.Connection, table: str, nodes: list[tuple], docum
 
 
 def _unmatched(conn: sqlite3.Connection, pack_id: str, nodes: list[tuple], documents: list[tuple],
-               scope: dict[str, list], rows: delete_rows.DeleteRows) -> int:
-    """읽기는 이 팩의 것으로 보지만 삭제의 술어가 고르지 않는 행의 수. 숫자로 저장된 태그가 그렇다."""
+               scope: dict[str, list], rows: delete_rows.DeleteRows, *, by_source: bool = False) -> int:
+    """읽기는 이 팩의 것으로 보지만 삭제의 술어가 고르지 않는 행의 수. 숫자로 저장된 태그가 그렇다.
+
+    ``by_source``면 팩 태그가 없고 ``source``가 이 팩으로 읽히는 원문도 센다. 문서 저장소의 ``has_pack_rows``와 같다.
+    """
     count = 0
     for name, column, keys, gone in (
         ("graph_nodes", "properties", "node_type, node_id", nodes),
@@ -231,9 +236,12 @@ def _unmatched(conn: sqlite3.Connection, pack_id: str, nodes: list[tuple], docum
         ("doc_sources", "metadata", "source_id", scope["sources"]),
     ):
         where, params = pack_tag_where(SQLITE, column, pack_id, safe=True)
+        if by_source and name == "doc_sources":
+            where = (f"({where}) OR ({SQLITE.json_get_safe(column, 'source')} = :pack_tag "
+                     f"AND {SQLITE.json_truthy_text(column, 'pack_id')} IS NULL)")
         chosen = set(map(tuple, gone))
         count += sum(tuple(row) not in chosen for row in conn.execute(
-            f"SELECT {keys} FROM main.{name} WHERE {rows.narrow(name)}{where}", params | rows.params))  # noqa: S608
+            f"SELECT {keys} FROM {rows.table(name)} WHERE {where}", params | rows.params))  # noqa: S608
     return count
 
 
@@ -338,8 +346,8 @@ class _Review:
         """``rows``는 지운 뒤에 고른 행이다. 글자 태그가 남지 않은 것은 삭제가 이미 보았다. 여기서는 나머지를 본다."""
         pack_id = self.approved.pack_id
         others = ownership.ContentStores(None, None, self.stores.vector)
-        if _unmatched(conn, pack_id, [], [], {"edges": [], "sources": []}, rows) or ownership.leftover_content(
-                self.stores.sql, others, pack_id) is not None:
+        if _unmatched(conn, pack_id, [], [], {"edges": [], "sources": []}, rows, by_source=True) \
+                or ownership.leftover_content(self.stores.sql, others, pack_id) is not None:
             raise AdminError("rows_remain", "rows of the pack id would remain; nothing was deleted")
 
 
@@ -393,12 +401,15 @@ def _reused_set(settings: Any, approved: Plan, set_dir: str) -> _ReusedSet:
     """세트를 검증하고, 지울 행의 키로 세트의 같은 행을 읽는다. 거부의 문장에는 경로를 싣지 않는다."""
     from opencrab.stores.backup import MANIFEST_NAME, _stat_mark
     from opencrab.stores.single_restore import checked_set
+    from opencrab.versions.schema import VersionSchemaState, schema_state
 
-    folder, scope = Path(set_dir).resolve(), approved.survey.scope or {}
+    folder, scope = Path(os.path.abspath(set_dir)), approved.survey.scope or {}
     try:
         marks = {folder / name: _stat_mark(folder / name) for name in (MANIFEST_NAME, "single.db", "billing.db")}
         manifest, files = checked_set(admin.single_db_path(settings).parent, folder, trust_recorded_check=True)
         with contextlib.closing(admin.connect_read(files["single.db"][0], immutable=True)) as conn:
+            if schema_state(conn) == VersionSchemaState.PARTIAL:  # 복원이 판본의 epoch를 바꾸지 못한다.
+                raise AdminError("partial", "the version tables of the set are incomplete")
             content = _RowDigests()
             for kind, row in _content(conn, settings.vector_collection, approved.pack_id, scope):
                 content.add(kind, row)
@@ -412,6 +423,8 @@ def _reused_set(settings: Any, approved: Plan, set_dir: str) -> _ReusedSet:
 def apply(settings: Any, stores: Any, approved: Plan, *, plan_sha256: str, backup_to: str | None = None,
           use_backup: str | None = None) -> dict[str, Any]:
     """승인한 계획을 적용한다. ``approved``는 방금 다시 만든 계획이다. ``use_backup``은 새로 만들지 않고 쓸 세트다."""
+    if (backup_to is None) == (use_backup is None):
+        raise ValueError("give one of backup_to and use_backup")
     if approved.sha256 != plan_sha256:
         raise AdminError("plan_changed", "the plan is not the approved one; review a new plan")
     if approved.survey.blocked:
@@ -425,7 +438,7 @@ def apply(settings: Any, stores: Any, approved: Plan, *, plan_sha256: str, backu
         if reused is not None:
             out |= {"backup": str(reused.folder), "backup_created_at": reused.created_at}
         else:
-            out["backup"] = repair._backup(settings, str(backup_to))
+            out["backup"] = repair._backup(settings, backup_to)
         review = _Review(approved, stores, settings.vector_collection, reused)
         delete = load.delete_unregistered_pack if approved.unregistered else load.delete_pack
         try:

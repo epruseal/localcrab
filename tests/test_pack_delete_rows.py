@@ -49,15 +49,27 @@ def world(tmp_path, monkeypatch):
 def _scans(statements: list[str], conn: Any) -> Counter[str]:
     """실행한 문장 가운데 내용의 표와 등록부의 표를 통째로 읽은 횟수."""
     found: Counter[str] = Counter()
-    for sql, times in Counter(s for s in statements if s.startswith(("SELECT", "DELETE", "UPDATE", "INSERT"))).items():
+    kinds = ("SELECT", "WITH", "DELETE", "UPDATE", "INSERT")
+    for sql, times in Counter(s for s in statements if s.startswith(kinds)).items():
         for row in conn.execute("EXPLAIN QUERY PLAN " + sql):
             if match := _SCAN.match(row[3]):
                 found[match[1]] += times
     return found
 
 
-@pytest.mark.parametrize("unregistered", [False, True])
-def test_each_table_is_read_whole_once_in_the_plan_and_twice_in_the_transaction(world, monkeypatch, unregistered):
+def _old_statistics(world: World) -> None:
+    """작을 때 낸 통계. 엣지가 모두 한 노드로 들어갔다고 적혀 있다. SQLite는 이런 통계가 있으면 표를 통째로 읽으려 한다."""
+    for table in ("graph_nodes", "graph_edges", "doc_nodes", "doc_sources", "ontology_nodes", "ontology_edges"):
+        world.run("graph", f"ANALYZE main.{table}")
+    world.run("graph", "UPDATE sqlite_stat1 SET stat = '2000 2000' WHERE idx IN ('idx_edges_to', 'idx_edges_from')")
+    world.run("graph", "UPDATE sqlite_stat1 SET stat = '2000 2000 2000 1' WHERE idx = 'sqlite_autoindex_graph_edges_1'")
+    [(plan,)] = [row[3:] for row in world.run("graph", "EXPLAIN QUERY PLAN SELECT * FROM graph_edges WHERE to_id = 'x'")]
+    assert plan.startswith("SCAN graph_edges"), plan
+
+
+@pytest.mark.parametrize(("unregistered", "statistics"), [(False, False), (True, False), (False, True)])
+def test_each_table_is_read_whole_once_in_the_plan_and_twice_in_the_transaction(
+        world, monkeypatch, unregistered, statistics):
     """선택 색인이 없고 깨진 행이 있는 저장소에서도 계획은 표마다 한 번, 삭제 트랜잭션은 앞뒤로 한 번씩만 전체를 읽는다.
 
     등록부의 표는 한 번도 통째로 읽지 않는다.
@@ -67,6 +79,8 @@ def test_each_table_is_read_whole_once_in_the_plan_and_twice_in_the_transaction(
     _doc(world, "bad", "{")
     if unregistered:
         world.run("sql", "DELETE FROM packs WHERE pack_id = ?", (A,))
+    if statistics:
+        _old_statistics(world)
     seen: list[str] = []
     real = admin.connect_read
 
@@ -122,6 +136,13 @@ def _blob(world: World) -> None:
     world.run("docs", "UPDATE doc_nodes SET properties = CAST(properties AS BLOB) WHERE node_id = ?", (NODE,))
 
 
+def _source_array(world: World) -> str:
+    """팩 태그 없이 ``source``가 배열인 원문. 읽기는 그 배열의 글을 팩 이름으로 읽는다."""
+    _doc(world, "stray", '{"pack_id": "[1,2]"}')
+    world.run("docs", "UPDATE doc_sources SET metadata = ? WHERE source_id = ?", ('{"source": [1, 2]}', f"{B}-src"))
+    return "[1,2]"
+
+
 def _unregistered(pack: str, raw: Any):
     """등록 행이 없는 id의 문서 하나."""
     def inject(world: World) -> str:
@@ -140,6 +161,11 @@ STORES = {
     "duplicate_key_escaped": lambda w: _doc(w, "twice", '{"pack_id": "beta", "pack_id": "\\u0061lpha"}'),
     "json5_tag": lambda w: _doc(w, "json5", '{"pack_id": "\\x61lpha"}'),
     "json5_of_other": lambda w: _doc(w, "json5", "{pack_id: 'beta'}"),
+    "nul_in_the_key": lambda w: _doc(w, "nul", '{"pack_id\\u0000x": "alpha"}'),
+    "nul_in_the_key_number": _unregistered("5", '{"pack_id\\u0000x": 5}'),
+    "source_array": _source_array,
+    "blob_space_of_other": lambda w: w.run("sql", "UPDATE ontology_edges SET from_space = CAST(from_space AS BLOB) "
+                                                  "WHERE from_id = ?", (f"{B}-e0",)),
     "document_of_other": _doc_owner(NODE, B),
     "id_in_the_text_of_other": lambda w: _doc(w, "mention", json.dumps({"pack_id": B, "note": "alpha \u00b7 x"})),
     "source_only": lambda w: w.run("docs", "UPDATE doc_sources SET metadata = json_set(json_remove(metadata, "
@@ -164,8 +190,12 @@ def _answer(world: World, pack: str) -> tuple[Any, Any]:
     plan = _plan(world, pack, unregistered=unregistered, accept_untagged=True)
     if plan.survey.blocked:
         return plan.public(), None
-    out = _apply(world, plan)
-    assert out["ok"]
+    before = _dump(world)
+    try:
+        assert _apply(world, plan)["ok"]
+    except admin.AdminError as exc:
+        assert _dump(world) == before
+        return plan.public(), exc.error
     after = {name: rows for name, rows in _dump(world).items() if name not in ("packs", "pack_delete_operations")}
     return plan.public(), after
 
@@ -186,7 +216,11 @@ def test_the_filter_does_not_change_the_answer(world, monkeypatch, name):
     if name in ("korean_id", "korean_id_as_text", "number_text", "slash", "quote", "newline", "escaped_tags"):
         assert expected[1] is not None, expected[0]
         assert not [row for row in expected[1]["doc_nodes"] if row[1] == "stray"]
-    if name in ("number", "fraction", "true", "infinity", "array"):
+    if name == "source_array":
+        assert expected[1] == "rows_remain"
+    if name == "blob_space_of_other":
+        assert isinstance(expected[1], dict), expected
+    if name in ("number", "fraction", "true", "infinity", "array", "nul_in_the_key", "nul_in_the_key_number"):
         assert expected[1] is None, "글자가 아닌 태그는 막는다"
     if name in ("duplicate_key", "duplicate_key_escaped", "json5_tag"):
         assert [entry["reason"] for entry in expected[0]["blocked"]] == ["refused"]
@@ -286,6 +320,27 @@ def _changed_row(sql: str, *params: Any):
     return change
 
 
+def _without_clock(world: World, _set_dir: str, *_args: Any) -> str:
+    """판본의 시계 행이 없는 세트. 되돌리기가 판본의 epoch를 바꾸지 못해 끝나지 않는다."""
+    assert admin.install_apply(world.settings)["result"] == "installed"
+    set_dir = _make_set(world)
+    with contextlib.closing(sqlite3.connect(f"{set_dir}/single.db")) as conn:
+        [(name, ddl)] = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+                                     "AND tbl_name = 'record_clock' AND sql LIKE '%BEFORE DELETE%'").fetchall()
+        conn.execute(f"DROP TRIGGER {name}")
+        assert conn.execute("DELETE FROM record_clock").rowcount == 1
+        conn.execute(ddl)
+        conn.commit()
+    _rewrite_manifest_hashes(Path(set_dir))
+    return set_dir
+
+
+def _symlink(world: World, set_dir: str, *_args: Any) -> str:
+    link = world.backups / "link"
+    link.symlink_to(set_dir, target_is_directory=True)
+    return str(link)
+
+
 def _set_vanishes(world: World, set_dir: str, _tmp_path: Any, monkeypatch: Any) -> str:
     """검증을 마친 뒤, 지우기 앞에서 세트가 없어진다."""
     real = delete_plan._reused_set
@@ -311,6 +366,8 @@ REFUSED = {
     "missing": lambda w, s, *_: f"{s}-none",
     "other_store": _other_store,
     "damaged": _damaged,
+    "without_clock": _without_clock,
+    "symlink": _symlink,
     "not_a_set": lambda w, s, *_: str(w.backups),
     "node_changed": _changed_row("UPDATE graph_nodes SET properties = json_set(properties, '$.note', 'new') "
                                  "WHERE node_id = ?", NODE),
@@ -357,7 +414,11 @@ def test_an_empty_pack_made_after_the_set_is_refused(world):
 
 def test_the_command_takes_one_kind_of_backup(world):
     set_dir = _make_set(world)
-    sha = _plan(world).sha256
+    plan = _plan(world)
+    sha = plan.sha256
+    for given in ({}, {"backup_to": "a", "use_backup": "b"}):
+        with pytest.raises(ValueError, match="give one of"):
+            delete_plan.apply(world.settings, None, plan, plan_sha256=sha, **given)
     apply = (A, "--apply", "--plan-sha256", sha)
     for args in ((A, "--use-backup", set_dir), (*apply, "--use-backup", set_dir, "--backup-to", str(world.backups)),
                  (A, "--apply", "--use-backup", set_dir), apply):
