@@ -76,7 +76,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | `graph.db`, `doc_store.db`, `opencrab.db`가 있고 위 넷이 없음 | 다섯 파일 배치 |
 | `chroma/` 디렉터리 | 벡터가 Chroma인 다섯 파일 배치. 2.0.0부터 읽지 못한다([6절](#6-chroma에서-sqlite-vec로)). sqlite-vec로 옮긴 뒤 남겨 둔 폴더일 수도 있다 |
 
-단일 root를 가리키는데 `SINGLE_SQLITE_FILE`이 비어 있는 프로세스는 root를 바꾸기 전에 거부된다(`docs/issue-671-single-db-conversion.md` 7.2의 7번). `STORAGE_MODE=pg`의 `claim-data-dir --apply`는 예외다. root에 `write.lock`과 식별자 파일을 만든다. 반대로 다섯 파일 디렉터리에 `SINGLE_SQLITE_FILE`을 설정하면 결속 검증에서 거부된다.
+2.0.0 뒤의 코드는 `SINGLE_SQLITE_FILE`이 비어 있으면 위 표로 배치를 정한다(#973). 단일 root로 보는 조건은 `single.db`와 `state`가 `authorized`인 `ledger.json`이 있고 `graph.db`, `doc_store.db`, `opencrab.db`가 없는 것이다. 2.0.0까지의 코드와, 이 조건에 맞지 않는데 `ledger.json`이나 `single.db`가 있는 폴더는 root를 바꾸기 전에 거부된다(`docs/issue-671-single-db-conversion.md` 7.2의 7번). `STORAGE_MODE=pg`의 `claim-data-dir --apply`는 예외다. root에 `write.lock`과 식별자 파일을 만든다. 반대로 다섯 파일 디렉터리에 `SINGLE_SQLITE_FILE`을 설정하면 결속 검증에서 거부된다.
 
 ## 3. 이관 절차 색인
 

@@ -25,7 +25,8 @@ from tests.test_factory_single_file import (
 from tests.test_factory_single_file import _fresh_single_registry as single_registry  # noqa: F401
 from tests.test_single_backup import _backup
 
-LOCKS = {"write.lock", "bootstrap.lock", "billing.db.lock"}
+# 저장소를 열거나 명령을 돌리면 정상으로 생기는 이름이다.
+LOCKS = {"write.lock", "bootstrap.lock", "billing.db.lock", "single.db-wal", "single.db-shm"}
 ROOT_FILES = {"ledger.json", "manifest.json", "marker.json", "single.db", "billing.db", "single.db.lifetime.lock"}
 
 
